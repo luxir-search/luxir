@@ -26,6 +26,7 @@
 #include "test/QueryBuild.h"
 #include "test/SchemaBuilder.h"
 #include "test/TaskSpawnCounter.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/query/BooleanWeight.h"
 #include "luxir/query/ParseContext.h"
 #include "luxir/query/ProtobufQueryParser.h"
@@ -3379,6 +3380,7 @@ TEST_F(SearchEngineTest, uncacheableFieldSortKeepsItsOrdinarySource) {
     };
     auto inspection = makeRequest();
     auto* root = ProtobufSearchParser(*inspection).parse();
+    ReadFrameBinding inspectionReads(ReadFrame::independent(&inspection->readScope));
     inspection->materialize();
     auto* op = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
     ASSERT_NE(nullptr, op);
@@ -4784,6 +4786,7 @@ TEST_F(SearchEngineTest, structurallyEqualDomainsShareVariant) {
   req->reader = helper.getIndexWriter()->snapshots.readers.getReader();
   ProtobufSearchParser parser(*req);
   auto* root = parser.parse();
+  ReadFrameBinding reqReads(ReadFrame::independent(&req->readScope));
   req->materialize();
   auto* parsed = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
   ASSERT_NE(nullptr, parsed);
@@ -5621,6 +5624,46 @@ TEST_F(SearchEngineTest,
   EXPECT_EQ(1, routed.unionReroutes);
   EXPECT_GT(routed.disjunctionBatchScoreWindows, 0);
   EXPECT_EQ(0, pruned.reroutes);
+}
+
+// The reroute's filter cost counts only the segments the query can match:
+// a segment where the term is outside the dictionary bounds adds nothing,
+// however dense the filter is there. A query no segment can match is not
+// rerouted.
+TEST_F(SearchEngineTest, sparseFilteredTopKCostSkipsPrunedSegments) {
+  constexpr std::string_view collection = "sparse_filtered_topk_pruned";
+  CollectionHelper helper(collection);
+  indexSparseFilteredTopKDocs(helper);  // half "dense", no "zulu"
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < 16; doc++) {
+    docs.push_back(flatdoc("id", "zulu_" + std::to_string(doc), "body_w", "zulu",
+                           "filter_w", doc % 8 == 0 ? "dense" : "other"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto run = [&](std::string_view term) {
+    auto req = localReq(luxirNode->getSearchEngine());
+    req->collection(collection);
+    req->topDocs("q").getScores().fields({"id"}).limit(10).matchQuery("body_w", term).matchFilter("filter_w", "dense");
+    SkipStatsGuard statsGuard;
+    req->execute(false);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    return std::tuple(resultIds(*req, "q"), SkipStats::sparseFilteredTopKReroutes,
+                      SkipStats::sparseFilteredTopKShapeRejects);
+  };
+  std::vector<std::string> expected;
+  {
+    SparseFilteredTopKRerouteGuard guard(true);
+    expected = std::get<0>(run("zulu"));
+  }
+  SparseFilteredTopKRerouteGuard guard(false);
+  auto [ids, reroutes, shapeRejects] = run("zulu");
+  EXPECT_EQ(2u, ids.size());
+  EXPECT_EQ(expected, ids);
+  EXPECT_EQ(1, reroutes);
+  auto [none, noneReroutes, noneRejects] = run("zzzz");
+  EXPECT_TRUE(none.empty());
+  EXPECT_EQ(0, noneReroutes);
+  EXPECT_EQ(1, noneRejects);
 }
 
 TEST_F(SearchEngineTest, sparseFilteredTopKRerouteUsesFamilyDensityKnees) {
@@ -7917,6 +7960,7 @@ TEST_F(SearchEngineTest, forcedCountCompositionKeepsCanonicalScores) {
   req->schema = helper.collection().getSchema();
   req->topDocs("q").exprQuery("body_w:(+alpha +beta)").countLimit().getScores().limit(10);
   auto* root = ProtobufSearchParser(*req).parse();
+  ReadFrameBinding reqReads(ReadFrame::independent(&req->readScope));
   req->materialize();
   auto* top = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
   ASSERT_NE(nullptr, top);
@@ -8018,6 +8062,7 @@ TEST_F(SearchEngineTest, provedDensitySelectsSegmentsBeforeConstructingCompanion
   auto inspect = [&](std::string_view query, bool companions) {
     auto req = make(query);
     auto* root = ProtobufSearchParser(*req).parse();
+    ReadFrameBinding reqReads(ReadFrame::independent(&req->readScope));
     req->materialize();
     auto* op = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
     EXPECT_EQ(companions, op->countWeight != nullptr);
@@ -8072,6 +8117,7 @@ TEST_F(SearchEngineTest, provedDensitySelectsSegmentsBeforeConstructingCompanion
     disableTopDocsFilterFold = true;
     auto req = make("+wide -excluded", true);
     auto* root = ProtobufSearchParser(*req).parse();
+    ReadFrameBinding reqReads(ReadFrame::independent(&req->readScope));
     req->materialize();
     auto* op = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
     EXPECT_EQ(nullptr, op->countWeight);

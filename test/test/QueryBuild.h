@@ -58,6 +58,20 @@ inline api::Query match(std::pmr::memory_resource& mr, std::string_view field,
   return q;
 }
 
+// any_of over string values, copied into `mr`.
+inline api::Query anyOf(std::pmr::memory_resource& mr, std::string_view field,
+                        std::span<const std::string> values) {
+  api::Query q;
+  auto& a = q.kind.emplace<api::AnyOfQuery>();
+  a.field = build::arenaStr(mr, field);
+  auto* v = (api::Val*)mr.allocate(sizeof(api::Val), alignof(api::Val));
+  new (v) api::Val();
+  auto* strings = build::allocArray(v->kind.emplace<api::ArrStr>().v, values.size(), mr);
+  for (size_t i = 0; i < values.size(); ++i) strings[i] = build::arenaStr(mr, values[i]);
+  a.values = v;
+  return q;
+}
+
 inline api::Query prefix(std::pmr::memory_resource& mr, std::string_view field,
                          std::string_view prefix) {
   api::Query q;
@@ -221,6 +235,18 @@ inline api::Query phraseWords(std::pmr::memory_resource& mr, std::string_view fi
   std::string_view* a = build::allocArray(p.words, words.size(), mr);
   std::size_t i = 0;
   for (auto w : words) a[i++] = build::arenaStr(mr, w);
+  return q;
+}
+
+inline api::Query matchPhrasePrefix(std::pmr::memory_resource& mr, std::string_view field,
+                                    std::string_view text, int32_t slop = 0,
+                                    int32_t maxExpansions = 0) {
+  api::Query q;
+  auto& p = q.kind.emplace<api::MatchPhrasePrefixQuery>();
+  p.field = build::arenaStr(mr, field);
+  p.text = build::arenaStr(mr, text);
+  p.slop = slop;
+  p.max_expansions = maxExpansions;
   return q;
 }
 
@@ -392,6 +418,37 @@ inline OpCursor& sortVar(OpCursor& cur, std::string_view expr,
   api::Val* variable = build::mapSlot<api::Val>(spec.vars, 1, name, cur.mr());
   variable->kind = value;
   return cur;
+}
+
+// SparseQuery from a string-keyed map: {term -> weight}.
+inline api::Query sparse(std::pmr::memory_resource& mr, std::string_view field,
+                         std::initializer_list<std::pair<std::string_view, float>> entries) {
+  api::Query q;
+  auto& sq = q.kind.emplace<api::SparseQuery>();
+  sq.field = build::arenaStr(mr, field);
+  using Pair = std::pair<std::string_view, float>;
+  Pair* a = (Pair*)mr.allocate(sizeof(Pair) * entries.size(), alignof(Pair));
+  std::size_t i = 0;
+  for (const auto& [term, weight] : entries) {
+    a[i++] = {build::arenaStr(mr, term), weight};
+  }
+  sq.query = api::map_view<std::string_view, float>(
+      std::span<const Pair>(a, entries.size()));
+  return q;
+}
+
+// SparseQuery from parallel uint32 indices + float values arrays.
+inline api::Query sparseArrays(std::pmr::memory_resource& mr, std::string_view field,
+                               std::span<const uint32_t> indices,
+                               std::span<const float> values) {
+  api::Query q;
+  auto& sq = q.kind.emplace<api::SparseQuery>();
+  sq.field = build::arenaStr(mr, field);
+  uint32_t* ia = build::allocArray(sq.indices, indices.size(), mr);
+  std::copy(indices.begin(), indices.end(), ia);
+  float* va = build::allocArray(sq.values, values.size(), mr);
+  std::copy(values.begin(), values.end(), va);
+  return q;
 }
 
 }  // namespace luxir::test::qb

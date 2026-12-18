@@ -33,6 +33,7 @@ class FieldResolver {
   Memos* current = nullptr;
   std::string_view viewPath;
   boost::unordered_flat_map<FieldType*, std::unique_ptr<TokenChain>> chains;
+  boost::unordered_flat_map<const Analyzer*, std::unique_ptr<TokenChain>> analyzerChains;
 
   // Names the view in errors raised below the root.
   std::string where() const {
@@ -134,6 +135,14 @@ public:
       }
     }
     return entry->second.get();
+  }
+
+  TokenChain& analyzerChain(const Analyzer& analyzer) {
+    auto found = analyzerChains.find(&analyzer);
+    if (found == analyzerChains.end()) {
+      found = analyzerChains.emplace(&analyzer, analyzer.createChain()).first;
+    }
+    return *found->second;
   }
 };
 

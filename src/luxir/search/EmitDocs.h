@@ -242,52 +242,56 @@ inline uint8_t* allocStringColumn(luxir::api::Column& fieldCol, size_t columnSiz
 // segment and writes values into starget (single) or mtarget (multi).
 // No-op if the field isn't in the segment.  Extracted so the stored-fields
 // path can fall back here when a segment predates the STORED flag.
-template <typename Output>
-inline void loadStrColForSegment(SearchRequest& req, IndexReader& reader, const DecodedFieldRecord* info, FieldType& fieldType,
-                                 std::span<RowIndex> idxSpan, std::span<const segdoc> segDocs,
-                                 std::span<std::string_view> starget, std::span<luxir::api::ArrStr> mtarget,
-                                 uint8_t* present, std::pmr::memory_resource& mr, const Output& output)
-{
-  auto sortedSegDocs = idxSpan | std::views::transform([&segDocs](auto idx) { return segDocs[idx]; });
-  auto segNum = sortedSegDocs[0].segment();
-  auto sortedDocs = sortedSegDocs | std::views::transform([](const auto& sd) { return sd.docId(); });
+namespace retrieval {
+template<class Output>
+void loadMappedOrdinalArrays(SearchRequest& req, PostingsReader& postings, const DecodedFieldRecord& field,
+    std::span<const RowIndex> rows, std::span<const segdoc> docs, std::span<api::ArrStr> multiple,
+    std::pmr::memory_resource& memory, const Output& output);
 
-  if (!info) return;
-  const auto* ord = info->ordColumn();
-  const auto* bytes = info->bytesColumn();
-  if (!ord && !bytes) return;
-  auto& postingsReader = reader.segments()[segNum].postingsReader();
+template<class Output>
+void loadMappedRankOrdinals(SearchRequest& req, PostingsReader& postings, const DecodedFieldRecord& field,
+    std::span<const RowIndex> rows, std::span<const segdoc> docs, std::span<std::string_view> single,
+    std::span<api::ArrStr> multiple, uint8_t* present, std::pmr::memory_resource& memory, const Output& output);
+}
+
+
+template <typename Output>
+inline void loadMappedStrColForSegment(PostingsReader& postingsReader, const DecodedFieldRecord& info, FieldType& fieldType,
+    std::span<RowIndex> idxSpan, std::span<const segdoc> segDocs, std::span<std::string_view> starget,
+    std::span<api::ArrStr> mtarget, uint8_t* present, std::pmr::memory_resource& mr, const Output& output) {
+  const auto* ord = info.ordColumn();
+  if (!ord && !info.bytesColumn()) return;
+  auto sortedDocs = idxSpan | std::views::transform([segDocs](RowIndex row) { return segDocs[row].docId(); });
   auto poolGuard = MemPool::threadLocalPoolGuard();
 
   if (!fieldType.multiValued()) {
     if (ord) {
-      TermsEnum tenum(poolGuard.pool(), postingsReader, *info);
+      TermsEnum tenum(poolGuard.pool(), postingsReader, info);
       auto valHandler = [&](size_t idx, int32_t doc, int32_t val) {
         assert(segDocs[idxSpan[idx]].docId() == doc && val > 0);
         tenum.seekOrd((int32_t) val - 1);
         starget[idxSpan[idx]] = outputTerm((std::string_view)tenum.term(), mr, output);
         if (present) present[idxSpan[idx]] = 1;
       };
-      OrdColReader::getSingleValues(postingsReader, *info, sortedDocs, valHandler);
+      OrdColReader::getSingleValues(postingsReader, info, sortedDocs, valHandler);
     } else {
       auto valHandler = [&](size_t idx, int32_t doc, std::string_view val) {
         assert(segDocs[idxSpan[idx]].docId() == doc);
         starget[idxSpan[idx]] = outputTerm(val, mr, output);
         if (present) present[idxSpan[idx]] = 1;
       };
-      StrColReader::getValues(poolGuard.pool(), postingsReader, *info, sortedDocs, valHandler);
+      StrColReader::getValues(poolGuard.pool(), postingsReader, info, sortedDocs, valHandler);
     }
   } else {
     if (ord) {
-      TermsEnum tenum(poolGuard.pool(), postingsReader, *info);
-      auto valHandler = [&](size_t idx, int32_t doc, int32_t val, int64_t valIdx, int64_t numValues) {
+      TermsEnum tenum(poolGuard.pool(), postingsReader, info);
+      auto valHandler = [&](size_t idx, int32_t doc, int32_t val) {
         assert(segDocs[idxSpan[idx]].docId() == doc && val > 0);
-        luxir::api::ArrStr& target = mtarget[idxSpan[idx]];
-        if (valIdx == 0) build::allocArray(target.v, numValues, mr);
-        tenum.seekOrd((int32_t) val - 1);
-        const_cast<std::string_view*>(target.v.data())[valIdx] = outputTerm((std::string_view)tenum.term(), mr, output);
+        auto& target = mtarget[idxSpan[idx]];
+        tenum.seekOrd(val - 1);
+        *build::allocArray(target.v, 1, mr) = outputTerm((std::string_view)tenum.term(), mr, output);
       };
-      OrdColReader::getValues(postingsReader, *info, sortedDocs, valHandler);
+      OrdColReader::getSingleValues<true>(postingsReader, info, sortedDocs, valHandler);
     } else {
       auto valHandler = [&](size_t idx, int32_t doc, std::string_view val, int64_t valIdx, int64_t numValues) {
         assert(segDocs[idxSpan[idx]].docId() == doc);
@@ -295,9 +299,28 @@ inline void loadStrColForSegment(SearchRequest& req, IndexReader& reader, const 
         if (valIdx == 0) build::allocArray(target.v, numValues, mr);
         const_cast<std::string_view*>(target.v.data())[valIdx] = outputTerm(val, mr, output);
       };
-      StrColReader::getMultiValues(poolGuard.pool(), postingsReader, *info, sortedDocs, valHandler);
+      StrColReader::getMultiValues(poolGuard.pool(), postingsReader, info, sortedDocs, valHandler);
     }
   }
+}
+
+template <typename Output>
+inline void loadStrColForSegment(SearchRequest& req, IndexReader& reader, const DecodedFieldRecord* info, FieldType& fieldType,
+    std::span<RowIndex> rows, std::span<const segdoc> docs, std::span<std::string_view> single,
+    std::span<api::ArrStr> multiple, uint8_t* present, std::pmr::memory_resource& mr, const Output& output) {
+  if (!info) return;
+  auto& postings = reader.segments()[docs[rows.front()].segment()].postingsReader();
+  auto* column = info->ordColumn();
+  if (column && info->endValueRanks()) [[unlikely]] {
+    retrieval::loadMappedOrdinalArrays(req, postings, *info, rows, docs, multiple, mr, output);
+    return;
+  }
+  if (column && !info->endValueRanks() && info->docsWithField != postings.maxDoc() &&
+      column->indexing == field_parts::OrdIndexing::RANK) [[unlikely]] {
+    retrieval::loadMappedRankOrdinals(req, postings, *info, rows, docs, single, multiple, present, mr, output);
+    return;
+  }
+  loadMappedStrColForSegment(postings, *info, fieldType, rows, docs, single, multiple, present, mr, output);
 }
 
 // The same load for a reader with cached images: dictionary lookups go through the batch.
@@ -1113,7 +1136,7 @@ void loadMappedFields(SearchResponse& response, const ReturnField& field,
                       std::span<const segdoc> docs, std::span<RowIndex> rows,
                       api::DocList& output, uint64_t flags, RequestMemResource& mr);
 bool appendMappedSelector(SearchRequest& req, IndexReader& reader, std::string_view selector,
-                          std::vector<ReturnField>& picked);
+                          std::vector<ReturnField>& picked, bool discover);
 
 
 inline void resolveReturnFieldMetadata(IndexReader& reader, std::span<ReturnField> fields) {
@@ -1581,11 +1604,22 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
     floatColProto.missing_val = pickMissingVal<ColEmit<float>>({scores, (size_t)columnSize}, present);
   }
 
-  loadFields(tg, loaders, runs);
-  if (tg != nullptr) {
-    Signal::emit("emitDocsColumnsWait", &req, tg);
-    tg->join();
-  }
+  auto loadAndJoin = [&](SegmentRuns work, const char* signal) {
+    try {
+      loadFields(tg, loaders, work);
+      if (tg) {
+        Signal::emit(signal, &req, tg);
+        tg->join();
+      }
+    } catch (const RequestInterrupted& stop) {
+      req.control.taskFailed(stop);
+      throw;
+    } catch (...) {
+      req.control.taskFailed(std::current_exception());
+      throw;
+    }
+  };
+  loadAndJoin(runs, "emitDocsColumnsWait");
 
   if (retrieval) retrieval->resolve();
 
@@ -1633,11 +1667,7 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
     if (fittedIdx.empty()) continue;
     repaired = true;
     loadStoredFields(req, sourceReader, group.infos, reqs, sourceDocs, fittedRuns, pendingLoaders, mr, flags, retrieval);
-    loadFields(tg, loaders, fittedRuns);
-    if (tg != nullptr) {
-      Signal::emit("emitDocsStoredWait", &req, tg);
-      tg->join();
-    }
+    loadAndJoin(fittedRuns, "emitDocsStoredWait");
   }
   if (retrieval && repaired) retrieval->resolve();
 
@@ -1744,9 +1774,8 @@ public:
   void produce() override;
 
 private:
-  // Returns true when the stream is over (all batches produced, or cancelled);
-  // false when paused (a resume callback re-enters produce()).  May throw.
-  bool produceBatches(ReadScopeBinding& binding);
+  // A non-final response leaves a batch to produce after reply().
+  SearchResponse* produceBatch();
 };
 
 template <typename GetDocList, typename GetDoc, typename GetScore>
@@ -1756,102 +1785,95 @@ void DocEmitterImpl<GetDocList, GetDoc, GetScore>::produce() {
   // escaping exception would leave the stream registered and the final
   // response unsendable.  Record the error on the final response instead
   // (mirrors submitBody's catch) and end the stream normally.
-  bool finished = true;
-  ReadScopeBinding binding(&req.readScope);
   try {
-    finished = produceBatches(binding);
+    while (auto* response = produceBatch()) {
+      auto status = req.reply(*response);
+      if (status == SearchRequest::ReplyStatus::PAUSE) {
+        streamPauseCount++;
+        req.resumeWhenDrained([this] { produce(); });
+        return;  // An inline resume may have ended the stream and deleted the request.
+      }
+      if (status == SearchRequest::ReplyStatus::CANCEL) break;
+    }
+  } catch (const RequestInterrupted& stop) {
+    req.control.taskFailed(stop);
+    req.setFailure(ErrorKind::INTERNAL);
+  } catch (const std::exception& caught) {
+    auto error = std::current_exception();
+    req.control.taskFailed(error);
+    req.setFailure(ErrorKind::INTERNAL, error, &caught);
   } catch (...) {
-    // Emission is execution: an unclassified failure is the engine's.  The
-    // request-authored cases (an unknown returned field, an expression that
-    // cannot be evaluated) throw ApiErrors and keep their classification.
-    req.setError(currentExceptionInfo(ErrorKind::INTERNAL));
+    auto error = std::current_exception();
+    req.control.taskFailed(error);
+    req.setFailure(ErrorKind::INTERNAL, error);
   }
-  if (finished) {
-    // The final batch (assembled into req.lastResponse by produceBatches) is
-    // sent by the completion protocol; this may delete the request.
-    binding.restore();
-    req.streamEnded();
-  }
+  req.streamEnded();  // The final reply may delete the request.
 }
 
 template <typename GetDocList, typename GetDoc, typename GetScore>
-bool DocEmitterImpl<GetDocList, GetDoc, GetScore>::produceBatches(ReadScopeBinding& binding) {
-  // An empty page still produces exactly one final DocList. Resumption only
-  // happens after a non-final batch, with ranked documents left to emit.
-  do {
-    // A request that already failed (a sibling op threw while this stream
-    // was paused) emits nothing more; the error goes out in the final response.
-    {
-      std::lock_guard<std::mutex> lock(req.mutex);
-      if (req.lastResponse->proto.error.has_value()) return true;
-    }
-    int64_t batchEnd = batchStart + std::min<int64_t>(maxBatchSize, numCollected - batchStart);
-    int64_t batchSizeLocal = batchEnd - batchStart;
+SearchResponse* DocEmitterImpl<GetDocList, GetDoc, GetScore>::produceBatch() {
+  ReadFrameBinding binding({&req.readScope, &req.control});
+  req.control.check();
+  // An empty page still produces exactly one final DocList.
+  // A request that already failed (a sibling op threw while this stream
+  // was paused) emits nothing more; the error goes out in the final response.
+  {
+    std::lock_guard<std::mutex> lock(req.mutex);
+    if (req.lastResponse->proto.error.has_value()) return nullptr;
+  }
+  int64_t batchEnd = batchStart + std::min<int64_t>(maxBatchSize, numCollected - batchStart);
+  int64_t batchSizeLocal = batchEnd - batchStart;
 
-    bool lastResponse = batchEnd >= numCollected;
-    auto& response = lastResponse ? *req.lastResponse : *SearchResponse::create(req, lastResponse);
-    // A non-final batch has its own arena, released by reply()'s cleanup.  Until
-    // reply() takes over, this guard owns it so a throwing field lookup/loader
-    // (caught in produce()) does not leak the arena.
-    struct BatchArenaGuard {
-      google::protobuf::Arena* arena = nullptr;
-      ~BatchArenaGuard() { if (arena) releaseArena(arena); }
-    } batchArenaGuard;
-    if (!lastResponse) batchArenaGuard.arena = &response.arena;
-    auto& docListProto = getDocList(&response);
-    auto& mr = response.mr;  // arena backing this response's column data
-    // Absolute rank of this batch's first row. An empty page (offset past the
-    // collected list) echoes the requested offset instead.
-    docListProto.offset = std::max(offset, batchStart);
-    if (!lastResponse) {
-      docListProto.more = true;
-      response.proto.more = true;  // also set at the response level for easier client handling.
-    }
+  bool lastResponse = batchEnd >= numCollected;
+  auto& response = lastResponse ? *req.lastResponse : *SearchResponse::create(req, lastResponse);
+  // A non-final batch has its own arena, released by reply()'s cleanup.  Until
+  // reply() takes over, this guard owns it so a throwing field lookup/loader
+  // (caught in produce()) does not leak the arena.
+  struct BatchArenaGuard {
+    google::protobuf::Arena* arena = nullptr;
+    ~BatchArenaGuard() { if (arena) releaseArena(arena); }
+  } batchArenaGuard;
+  if (!lastResponse) batchArenaGuard.arena = &response.arena;
+  auto& docListProto = getDocList(&response);
+  auto& mr = response.mr;  // arena backing this response's column data
+  // Absolute rank of this batch's first row. An empty page (offset past the
+  // collected list) echoes the requested offset instead.
+  docListProto.offset = std::max(offset, batchStart);
+  if (!lastResponse) {
+    docListProto.more = true;
+    response.proto.more = true;  // also set at the response level for easier client handling.
+  }
 
-    if (emitCount) {
-      docListProto.found = totalHits;
-      docListProto.found_gte = foundGte;
-      docListProto.found_estimated = foundEstimated;
-    }
+  if (emitCount) {
+    docListProto.found = totalHits;
+    docListProto.found_gte = foundGte;
+    docListProto.found_estimated = foundEstimated;
+  }
 
-    // Materialize just this batch's docs from getDoc.  Field loaders need a
-    // contiguous span; the per-batch alloc is what the original code did too.
-    std::vector<segdoc> batchSegDocs;
-    batchSegDocs.reserve(batchSizeLocal);
-    for (int64_t i = batchStart; i < batchEnd; i++) {
-      batchSegDocs.push_back(getDoc(i));
-    }
-    std::span<const segdoc> segDocs(batchSegDocs);
-    int columnSize = (int)segDocs.size();
-    docListProto.row_count = columnSize;
-    if (columnSize > 0 && !fieldMetadataResolved) {
-      resolveReturnFieldMetadata(reader, fields);
-      fieldMetadataResolved = true;
-    }
-    if (metadata) metadata(docListProto, batchStart, batchEnd, mr);
+  // Materialize just this batch's docs from getDoc.  Field loaders need a
+  // contiguous span; the per-batch alloc is what the original code did too.
+  std::vector<segdoc> batchSegDocs;
+  batchSegDocs.reserve(batchSizeLocal);
+  for (int64_t i = batchStart; i < batchEnd; i++) {
+    batchSegDocs.push_back(getDoc(i));
+  }
+  std::span<const segdoc> segDocs(batchSegDocs);
+  int columnSize = (int)segDocs.size();
+  docListProto.row_count = columnSize;
+  if (columnSize > 0 && !fieldMetadataResolved) {
+    resolveReturnFieldMetadata(reader, fields);
+    fieldMetadataResolved = true;
+  }
+  if (metadata) metadata(docListProto, batchStart, batchEnd, mr);
 
-    loadDocuments(response, reader, segDocs, fields, docListProto, mr,
-                  {flags, fanout, placement, colCap, batchStart, getScores}, getScore, scratch);
+  loadDocuments(response, reader, segDocs, fields, docListProto, mr,
+                {flags, fanout, placement, colCap, batchStart, getScores}, getScore, scratch);
 
-    batchStart = batchEnd;
-    if (!lastResponse) {
-      batchArenaGuard.arena = nullptr;  // reply() owns the arena release from here
-      binding.restore();
-      switch (req.reply(response)) {
-        case SearchRequest::ReplyStatus::OK:
-          break;
-        case SearchRequest::ReplyStatus::PAUSE:
-          streamPauseCount++;
-          req.resumeWhenDrained([this] { produce(); });
-          return false;  // paused: the stream is NOT over; resume re-enters produce()
-        case SearchRequest::ReplyStatus::CANCEL:
-          batchStart = numCollected;  // client is gone; skip the remaining batches
-          break;
-      }
-      currentReadScope = &req.readScope;
-    }
-  } while (batchStart < numCollected);
-  return true;
+  req.control.check();
+  batchStart = batchEnd;
+  if (lastResponse) return nullptr;
+  batchArenaGuard.arena = nullptr;  // reply() owns the arena release from here.
+  return &response;
 }
 
 // Resolve the request's returned-field selectors.  An empty list projects the
@@ -1881,11 +1903,13 @@ bool DocEmitterImpl<GetDocList, GetDoc, GetScore>::produceBatches(ReadScopeBindi
 inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
                                std::span<const std::string_view> fields,
                                std::vector<ReturnField>& picked,
-                               std::span<const ExtraColumn> extraColumns = {}) {
+                               std::span<const ExtraColumn> extraColumns = {}, bool discover = true) {
   boost::unordered_flat_set<std::string_view, PackedTermHash, PackedTermEqual> extraNames;
   for (const auto& extra : extraColumns) {
     if (!extraNames.insert(extra.name).second) {
-      throw std::logic_error("Duplicate extra column '" + std::string(extra.name) + "'; extra column names must be unique");
+      // A plugin's columns collide: a server-side bug, not the client's.
+      throw ApiError(ErrorKind::INTERNAL, "internal",
+                     "Duplicate extra column '" + std::string(extra.name) + "'; extra column names must be unique");
     }
   }
   // The emitter synthesizes scores; retrieval also exposes virtual versions.
@@ -1911,7 +1935,7 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
     picked.push_back({output, field.name, field.type, ReturnField::Kind::PHYSICAL, true});
   };
   auto pushMapped = [&](std::string_view f) {
-    if (!appendMappedSelector(req, reader, f, picked)) return false;
+    if (!appendMappedSelector(req, reader, f, picked, discover)) return false;
     for (const auto& field : picked) {
       if (extraNames.contains(field.outputKey)) {
         throw RequestError("Extra column '" + std::string(field.outputKey) + "' conflicts with a returned field");
@@ -1953,7 +1977,9 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
         pushMapped(f);
         return;
       }
-      if (source.fieldType->type() == FieldType::TEXT && !source.fieldType->isStored()) {
+      auto type = source.fieldType->type();
+      if ((type == FieldType::TEXT || type == FieldType::SPARSE_VECTOR)
+          && !source.fieldType->isStored()) {
         auto* primary = source.owner ? source.owner->primary.get() : source.fieldType;
         std::string message = "Field '" + std::string(f) + "' has no retrievable value";
         bool storedSource = primary->isStored() && (primary->type() == FieldType::TEXT ||
@@ -1979,7 +2005,7 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
       throw;
     }
   };
-  if (fields.empty()) {
+  if (fields.empty() && discover) {
     auto catalog = reader.retrievableFields();
     picked.reserve(catalog.size());
     for (const auto& field : catalog) {
@@ -1991,7 +2017,6 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
     picked.reserve(fields.size());
     for (std::string_view f : fields) pushExplicit(f);
   } else {
-    auto catalog = reader.retrievableFields();
     boost::unordered_flat_set<std::string_view, PackedTermHash, PackedTermEqual> taken;
     for (std::string_view f : fields) {
       if (!isPattern(f)) taken.insert(f);
@@ -2009,7 +2034,8 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
         if (req.schema->isNestedPath(qualified)) { pushMapped(f); continue; }
       }
       resolver.requireLocalPattern(f);
-      forEachFieldPattern(catalog, f, [&](const auto& field) { return relative(field.name); },
+      if (!discover) continue;
+      forEachFieldPattern(reader.retrievableFields(), f, [&](const auto& field) { return relative(field.name); },
           [](const auto& field) { return field.derived; }, [&](const auto& field) {
             if (taken.insert(relative(field.name)).second) pushDiscovered(field);
           });
@@ -2030,9 +2056,9 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
 
 inline std::span<ReturnField> resolveReturnFields(SearchRequest& req, IndexReader& reader,
                                                 std::span<const std::string_view> fields,
-                                                std::span<const ExtraColumn> extraColumns = {}) {
+                                                std::span<const ExtraColumn> extraColumns = {}, bool discover = true) {
   std::vector<ReturnField> picked;
-  appendReturnFields(req, reader, fields, picked, extraColumns);
+  appendReturnFields(req, reader, fields, picked, extraColumns, discover);
   if (picked.empty()) return {};
   auto* out = (ReturnField*)req.arena.AllocateAligned(sizeof(ReturnField) * picked.size(),
                                                       alignof(ReturnField));
@@ -2089,7 +2115,7 @@ void emitDocsResponse(SearchRequest& req, IndexReader& reader, uint64_t flags,
           decorator->decorate(docs, rows, values, mr);
         }});
   }
-  std::span<ReturnField> rfields = resolveReturnFields(req, reader, fields, decoratedColumns);
+  std::span<ReturnField> rfields = resolveReturnFields(req, reader, fields, decoratedColumns, numCollected > offset);
 
   // DEFAULT resolves to the transport's preference (HTTP -> ROWS, gRPC ->
   // COLUMNS); an out-of-range wire value falls back to the default too.

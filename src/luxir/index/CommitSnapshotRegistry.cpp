@@ -13,7 +13,7 @@ namespace luxir {
 std::shared_ptr<const CommitSnapshot> CommitSnapshotRegistry::resolve(CommitSnapshot::Bytes bytes, Directory& source) {
   std::pmr::monotonic_buffer_resource arena;
   auto info = Manifest::decode(bytes, arena);
-  auto schema = schemas->load(source, info);
+  auto schema = schemas->load(source, info, true);
   return CommitSnapshot::fromBytes(std::move(bytes), std::move(schema));
 }
 
@@ -141,30 +141,52 @@ std::vector<std::string> CommitSnapshotRegistry::openLocalSnapshot(bool verify) 
   }
 }
 
-bool CommitSnapshotRegistry::refreshShared(Clock::time_point started, const std::function<bool()>& selected,
-                                           bool localWriter) {
+std::string CommitSnapshotRegistry::readSharedTip() {
   auto state = IncarnationState::read(dir);
   if (!state || state->value.tip.empty()) throw std::runtime_error("shared snapshot has no STATE tip");
+  return std::move(state->value.tip);
+}
+
+CommitSnapshotRegistry::SharedObservation CommitSnapshotRegistry::prepareShared(
+    Clock::time_point started, std::string_view incarnation, std::string_view tip, bool localWriter, bool verify) {
   auto current = snapshot();
   auto next = current;
   std::shared_ptr<IndexReader> reader;
-  auto name = std::string(Manifest::kPrefix) + state->value.tip;
+  auto name = std::string(Manifest::kPrefix) + std::string(tip);
   if (!current || current->manifestName() != name) {
     // The local publisher owns writer serialization. A poll never rolls it back or takes over publication.
-    if (localWriter) return false;
+    if (localWriter) return {nullptr, nullptr, started};
     auto [gen, epoch] = Manifest::candidate(name);
     if (!gen) throw std::runtime_error("invalid shared STATE tip");
     if (current && gen <= current->id.index_gen) throw std::runtime_error("shared STATE tip regressed");
     auto bytes = Manifest::read(dir, gen, epoch);
     if (!bytes) throw std::runtime_error("shared STATE tip is missing or invalid: " + name);
-    next = resolve(std::move(bytes));
-    if (current && next->id.incarnation != current->id.incarnation) throw std::runtime_error("shared snapshot incarnation changed");
-    reader = readers.prepare(*next);
+    auto checkIncarnation = [&](const CommitSnapshot& fixed) {
+      if (fixed.id.incarnation != incarnation) throw std::runtime_error("shared snapshot incarnation changed");
+    };
+    // Local layouts can carry persisted scrub markers. Whole-object stores
+    // do not support scrub or full verification.
+    if (!current && (verify || !(dir.capabilities() & Directory::WHOLE_GET))) {
+      auto fixed = CommitSnapshot::fromBytes(bytes);
+      checkIncarnation(*fixed);
+      auto markers = CorruptionMarker::read(dir);
+      FileVerification verification;
+      verification.open(dir, fixed->files, verify, markers.suspects);
+      verification.run();
+      VerifiedDirectory source(dir, verification);
+      next = resolve(std::move(bytes), source);
+      reader = readers.prepare(*next, source);
+    } else {
+      next = resolve(std::move(bytes));
+      checkIncarnation(*next);
+      reader = readers.prepare(*next);
+    }
   }
-  Signal::emit("sharedSnapshotConfirming", this);
-  // Requiring an unchanged tip across reader construction can starve a busy writer's readers.
-  // This tip was authoritative at started; only a superseded catalog selection invalidates it.
-  if (!selected()) return false;
+  return {std::move(next), std::move(reader), started};
+}
+
+bool CommitSnapshotRegistry::publishShared(SharedObservation observation) {
+  auto& [next, reader, started] = observation;
   Signal::emit("sharedSnapshotObserved", this);
   if (reader) {
     // Observers own no remote retirement holds; the writer's retention governs these files.
@@ -172,6 +194,17 @@ bool CommitSnapshotRegistry::refreshShared(Clock::time_point started, const std:
     notifyChange();
   }
   return readers.observed(next, started);
+}
+
+bool CommitSnapshotRegistry::refreshShared(Clock::time_point started, const std::function<bool()>& selected,
+                                           bool localWriter) {
+  auto current = snapshot();
+  auto observation = prepareShared(started, current ? current->id.incarnation : std::string_view(), readSharedTip(), localWriter);
+  // Requiring an unchanged tip across reader construction can starve a busy writer's readers.
+  // The tip was authoritative at started and needs confirmation of its catalog binding.
+  if (!observation.snapshot) return false;
+  Signal::emit("sharedSnapshotConfirming", this);
+  return selected() && publishShared(std::move(observation));
 }
 
 void CommitSnapshotRegistry::sweepOrphans(Manifest& manifest, uint64_t writerEpoch) {
@@ -259,12 +292,14 @@ std::shared_ptr<const CommitSnapshot> CommitSnapshotRegistry::acquire(std::stop_
   return commit;
 }
 
-std::shared_ptr<InputFile> CommitSnapshotRegistry::openFile(const CommitId& id, std::string_view name, std::stop_token* cancellation) {
+auto CommitSnapshotRegistry::openPinned(const CommitId& id, std::string_view name, std::stop_token* cancellation, auto&& open) {
+  using Handle = decltype(open(OpenOptions{}));
   struct PinnedFile {
-    std::shared_ptr<InputFile> file;
+    Handle file;
     std::shared_ptr<Pin::OpenFiles> lease;
   };
   auto owner = std::make_shared<PinnedFile>();
+  uint64_t size = 0;
   // Validate against revocation before opening; eviction may then revoke the
   // pin, but cannot unlink until this in-flight open owns its file.
   std::lock_guard retirementLock(retirementMutex);
@@ -275,16 +310,27 @@ std::shared_ptr<InputFile> CommitSnapshotRegistry::openFile(const CommitId& id, 
     expireLocked(retired);
     auto it = pins.find(id);
     if (closed || it == pins.end()) throw SnapshotExpiredError();
-    if (!it->second.files.contains(name)) {
+    auto descriptor = it->second.files.find(name);
+    if (descriptor == it->second.files.end()) {
       throw ApiError(ErrorKind::NOT_FOUND, "file_not_in_snapshot", "file is not in the pinned snapshot");
     }
+    size = descriptor->second->size;
     if (cancellation) *cancellation = it->second.cancellation.get_token();
     owner->lease = it->second.openFiles;
   }
-  auto file = dir.openFile(name, {.expectSynced = true});
+  auto file = open({.expectSynced = true, .allowDeferredMissing = true, .size = size});
   if (!file) throw std::runtime_error("pinned snapshot file is missing");
   owner->file = file;
-  return std::shared_ptr<InputFile>(std::move(owner), file.get());
+  return Handle(std::move(owner), file.get());
+}
+
+std::shared_ptr<InputFile> CommitSnapshotRegistry::openFile(const CommitId& id, std::string_view name, std::stop_token* cancellation) {
+  return openPinned(id, name, cancellation, [&](OpenOptions options) { return dir.openFile(name, options); });
+}
+
+std::shared_ptr<ReadSource> CommitSnapshotRegistry::openSource(const CommitId& id, std::string_view name,
+                                                               std::stop_token* cancellation) {
+  return openPinned(id, name, cancellation, [&](OpenOptions options) { return dir.openSource(name, options); });
 }
 
 void CommitSnapshotRegistry::requireHeld(const FileDescriptor& descriptor) {
@@ -308,7 +354,7 @@ std::shared_ptr<InputFile> CommitSnapshotRegistry::openFile(const FileDescriptor
   // the check and the open; once open, its bytes outlive an unlink.
   std::lock_guard retirementLock(retirementMutex);
   requireHeld(descriptor);
-  auto file = dir.openFile(descriptor.name, {.expectSynced = true, .size = descriptor.size});
+  auto file = dir.openFile(descriptor.name, {.expectSynced = true, .allowDeferredMissing = true, .size = descriptor.size});
   if (!file) throw std::runtime_error("held snapshot file is missing");
   return file;
 }
@@ -319,14 +365,19 @@ std::shared_ptr<ChecksumReader> CommitSnapshotRegistry::openChecksum(const FileD
   return dir.openChecksum(descriptor.name, direct);
 }
 
-bool CommitSnapshotRegistry::touch(const CommitId& id, uint64_t bytes) {
+bool CommitSnapshotRegistry::touch(const CommitId& id, bool activity) {
   std::lock_guard lock(mutex);
   auto it = pins.find(id);
   if (closed || it == pins.end()) return false;
   auto time = now();
   if (time - it->second.lastRead >= policy.idleTimeout) return false;
-  if (bytes != 0) it->second.lastRead = time;
+  if (activity) it->second.lastRead = time;
   return true;
+}
+
+std::chrono::milliseconds CommitSnapshotRegistry::pinIdleTimeout() {
+  std::lock_guard lock(mutex);
+  return policy.idleTimeout;
 }
 
 void CommitSnapshotRegistry::releaseLocked(const CommitId& id, std::vector<std::string>& retired) {
@@ -468,15 +519,31 @@ CommitSnapshotRegistry::Stats CommitSnapshotRegistry::stats(bool expire) {
 }
 
 void CommitSnapshotRegistry::retire(std::span<const std::string> names) {
-  std::vector<std::string> retired;
+  std::vector<std::string> retired, retries;
   retired.reserve(names.size());
-  auto cleanup = scope_guard([&] { unlink(retired); });
+  auto cleanup = scope_guard([&] {
+    unlink(retired);
+    if (retries.empty()) return;
+    std::lock_guard retirementLock(retirementMutex);
+    {
+      std::lock_guard lock(mutex);
+      if (closed) return;
+    }
+    unlinkFiles(retries);
+  });
   std::lock_guard lock(mutex);
   if (closed) return;
   expireLocked(retired);
-#ifndef NDEBUG
   auto published = snapshot();
-#endif
+  if (!unlinkFailures.empty()) {
+    // Names are never reused, but never unlink one a snapshot holds again.
+    boost::unordered_flat_set<std::string_view> current;
+    if (published) for (const auto& file : published->files) current.insert(file.name);
+    for (auto& name : unlinkFailures) {
+      if (!files.contains(name) && !current.contains(name)) retries.push_back(std::move(name));
+    }
+    unlinkFailures.clear();
+  }
   for (const auto& name : names) {
     assert(!published || std::ranges::none_of(published->files,
         [&](const auto& file) { return file.name == name; }));
@@ -490,36 +557,18 @@ void CommitSnapshotRegistry::retire(std::span<const std::string> names) {
   enforceBudgetLocked(retired);
 }
 
+bool CommitSnapshotRegistry::holds(std::string_view name) {
+  std::lock_guard lock(mutex);
+  return files.contains(std::string(name));
+}
+
 void CommitSnapshotRegistry::testReset() {
   close();
   std::lock_guard lock(mutex);
   closed = false;
   counters = {};
+  retirementOwner = std::stop_source();
   readers.testReset();
-}
-
-void CommitSnapshotRegistry::retirePrefix(std::string_view prefix) {
-  expire();
-  std::vector<std::string> names;
-  {
-    std::lock_guard retirementLock(retirementMutex);
-    bool unpinned;
-    {
-      std::lock_guard lock(mutex);
-      if (closed) return;
-      unpinned = pins.empty() && files.empty();
-    }
-    // New pins can only acquire current, which cannot contain this dead
-    // segment. Preserve the backend's cheap prefix erase with no pins.
-    if (unpinned) {
-      dir.deletePrefix(prefix);
-      return;
-    }
-    std::vector<Directory::FileInfo> listing;
-    dir.listFiles(listing);
-    for (auto& file : listing) if (file.name.starts_with(prefix)) names.push_back(std::move(file.name));
-  }
-  retire(names);
 }
 
 void CommitSnapshotRegistry::unlink(std::span<const std::string> names) noexcept {
@@ -529,15 +578,22 @@ void CommitSnapshotRegistry::unlink(std::span<const std::string> names) noexcept
     std::lock_guard lock(mutex);
     if (closed) return;
   }
-  unlinkFiles(names);
+  unlinkFiles(names, true);
 }
 
-void CommitSnapshotRegistry::unlinkFiles(std::span<const std::string> names) noexcept {
+void CommitSnapshotRegistry::unlinkFiles(std::span<const std::string> names, bool recordFailures) noexcept {
   for (const auto& name : names) {
     try {
-      dir.deleteFile(name);
+      dir.retireFile(name, retirementOwner.get_token());
     } catch (const std::exception& e) {
       LOG_WARN("Snapshot file cleanup failed for {}: {}", name, e.what());
+      // The next retire() tries once more; a writer's next open sweep also
+      // finds what is still left. Bounded so a dead store cannot grow it.
+      if (!recordFailures) continue;
+      try {
+        std::lock_guard lock(mutex);
+        if (!closed && unlinkFailures.size() < kMaxUnlinkRetries) unlinkFailures.push_back(name);
+      } catch (...) {}
     }
   }
 }
@@ -548,6 +604,7 @@ void CommitSnapshotRegistry::close() noexcept {
 }
 
 void CommitSnapshotRegistry::detach() noexcept {
+  retirementOwner.request_stop();
   {
     std::lock_guard lock(mutex);
     closed = true;
@@ -564,6 +621,7 @@ void CommitSnapshotRegistry::detach() noexcept {
     retired.swap(files);
     historyDeadline.reset();
     nextExpiry.reset();
+    unlinkFailures.clear();
     counters.retainedBytes = 0;
     // Admitted metadata requests can still hold the collection after close.
     // Keep its immutable current snapshot until the owner is destroyed.

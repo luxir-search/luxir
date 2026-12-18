@@ -1,8 +1,12 @@
 # Storage and Object Stores
 
-Status: design direction. Steps 1 and 2 below are built; steps 3 and 4 are
-not. This page records the plan and the contract that work on either step has
-to keep, so that contributions can be checked against it.
+Status: steps 1 and 2 below are built. Steps 3 and 4 work and are
+experimental: a writer copies its commits to a bucket, and read-only nodes
+serve from it through a cache ([operations
+guide](../guide/operations.md#bucket-sync-experimental)). Followers do not
+replicate from a bucket yet, and a writer needs all of its files locally. This
+page records the plan and the contract that further work has to keep, so that
+contributions can be checked against it.
 
 ## Roadmap
 
@@ -21,26 +25,58 @@ steps use the publication contract below.
 
 ## Publication contract
 
-Steps 3 and 4 share one layout in the store:
+Bucket sync and direct S3 writing use the same layout in the store.
 
-- Files are immutable and named by file name plus content digest (xxh3).
-  A file that exists in the store never changes.
-- Commit manifests are immutable objects.
-- Each collection has one HEAD that names its current manifest. HEAD is the
-  only object that is ever overwritten. Updates are conditional writes that
-  carry the writer's epoch, so a stale writer cannot publish over a newer one.
+- The store has the layout of a data directory: `t/<tenant>/CATALOG`, and
+  `t/<tenant>/i/<incarnation>/` with the files of one collection.
+- Data files and commit manifests are immutable and keep the names they have on
+  the writer's disk. An incarnation never uses a name for two contents, and an
+  upload only creates: it never replaces an object.
+- Two control objects are overwritten, always by a conditional write against
+  the version last read. `STATE` names the current manifest of an incarnation
+  and carries a revision. `CATALOG` maps collection names to incarnations.
+- A create-only `BUCKET_OWNER` reservation binds the prefix to one writer
+  mode and identity before the writer initializes the layout.
 
-Writes stay local. The writer indexes, flushes, merges and commits to its
-local storage as it does today. A syncer per collection publishes finished
-snapshots in order: the files the store does not have yet, then the
-manifest, then a conditional update of HEAD. While a snapshot is being
-published it is pinned, the same way a follower's fetch pins it. If the
-syncer falls behind, it finishes the snapshot it is on and then moves to the
-newest one, so snapshots that were superseded in between are never uploaded.
+With bucket sync, the writer indexes, flushes, merges and commits to local
+storage. The background syncer publishes
+finished snapshots in order: the files the store does not have yet, then the
+manifest, then `STATE`. While a snapshot is being published it is pinned, the
+same way a follower's fetch pins it. If the syncer falls behind, it finishes
+the snapshot it is on and then moves to the newest one, so snapshots that were
+superseded in between are never uploaded. A new collection appears in the
+bucket's `CATALOG` once its first snapshot is there, so a name never leads to
+missing files. A rename or swap is one `CATALOG` write.
+
+One writer owns a prefix. It claims the `CATALOG` at startup, and each control
+write is recorded on local disk before it is sent. When a reply is lost, the
+writer reads the object back: it finds its own write, or it repeats it against
+the same version. If it finds another writer's, it stops syncing and keeps
+serving and accepting local writes.
 
 Remote durability is reported separately from local visibility. Flushes and
-commits do not wait for the store. A commit request can ask to wait until
-HEAD covers it.
+commits do not wait for the store. A commit request can ask to wait until the
+bucket serves it. That is answered only after a check, later than the publication
+of the commit, that this writer still owns the names.
+
+A direct S3 writer claims CATALOG and STATE in the bucket. It creates each
+finished index file under its final key. The writer and readers fetch file
+ranges from those keys through their caches. Local scratch is disposable.
+Commit publishes the manifest and then conditionally advances STATE. A
+superseded writer stops accepting writes. The direct writer uses the snapshot
+retention window and local file handles to defer deletion of retired files.
+
+### Deleting from the bucket
+
+The syncer deletes objects that no commit uses, and the trees of collections
+that are gone. An object is a candidate if it is in the listing, but not in the
+confirmed commit, the newest local one or the writer's own directory. Before
+anything is deleted the writer rewrites the control object that covers the
+candidates, `STATE` for files and `CATALOG` for trees. The rewrite fails if
+another writer took over, and it makes every older conditional write fail, also
+one from a restored copy of this writer. Deletion starts a retention window
+later, which gives readers time to leave the old commit. Nothing about this is
+stored: after a restart, the next listing finds the same objects.
 
 ## Catalog ownership
 
@@ -62,8 +98,8 @@ generation if that write cannot apply. An unknown outcome can be observed and
 replayed with the same predecessor and bytes within the backend's budget. Only
 one conditional write can apply, and a refused condition leaves read-only
 recovery. The writer can confirm a visible candidate by syncing it. If a new
-owner retained the tip, confirmation leaves the old version fenced. A
-durability barrier failure after possible installation, or during confirmation,
+owner retained the tip, confirmation succeeds and the displaced writer stops
+admitting updates. A durability barrier failure after possible installation, or during confirmation,
 fails the writer and retains the candidate and its dependencies. An unresolved
 outcome also fails the writer and retains those files.
 
@@ -110,7 +146,16 @@ mapping, or an image backed by a cache and a positional `ReadSource`.
 `Directory::openSource` opens the immutable source, with its size and identity;
 RAM sources retain the allocation and pread sources retain the opened file.
 Source operations fill caller-owned destinations and complete independently.
-The cache handles residency, concurrent fill sharing and eviction.
+The cache handles residency, concurrent fill sharing and eviction. Each
+operation tells its source whether it is advisory and whether it includes
+metadata, so a remote source can schedule demand and metadata first. A fill
+becomes required when a required read joins it before the cache issues the
+next operation. A scope can carry a `ReadContext`: a deadline, a stop token and
+counters for the requests and bytes sources spend. A fill passes the context of
+the read that started it (or of the first demand to join it as unissued advice)
+to its operations and keeps it alive until they complete. The cache enforces
+neither the deadline nor the stop token; they tell a remote source when to stop
+waiting for connections, admission or retries on a reader's behalf.
 
 The built-in `cache` storage layer is opt-in: `--store.layer=cache` requires
 `--store.option cache.bytes=SIZE`. `CacheDirFactory` owns one production range
@@ -121,6 +166,29 @@ views advertise `CACHED` instead of `MEMORY_MAPPED`, preserving `REMOTE` for
 shared_fs. Positional sources and atomic publication reads bypass the cache;
 checksum verification streams from the source and hands its opened handle to
 the later cached image.
+
+The cache reserves the source's `queuedBytes` with the bookkeeping for each
+new fetch. Before calling completion on any outcome, the source stops
+accessing the destination and frees the storage counted in `queuedBytes`.
+Completion can reuse the reservation, reissue the range or destroy the fetch.
+The FS pread source reports one queue node per cache op. Inline RAM adds zero
+bytes.
+
+The cache issues up to the advertised concurrency per file, with at most one
+operation outstanding per fetch. The shared FS pread pool uses four workers
+and queues ordinary bursts without waiting for a worker slot. It drains
+accepted reads and reports stopping as ECANCELED.
+
+Within a round, the cache merges each file's missing runs into one fetch, up
+to 4 MiB or the source's smaller preference, across gaps of missing chunks. A
+gap is read through when the merged fetch stays within 1.25 times the bytes it
+was asked for, or when the gap is no wider than the source's declared
+`ReadSource::Shape::gapBytes` (overridden by `cache.merge-gap-bytes`). A ratio
+fits a local disk, whose cost is per byte; a remote source pays per request,
+so a scattered ask set (every other chunk, say) should be one request rather
+than one per run. Gap chunks become resident but unpinned, a gap through a
+resident or loading chunk is never read through, and the bytes read through
+count in the `gapBytes` stat. The built-in sources declare no gap.
 
 Readers name a `ReadPart` by file, extent and `PartKind`, then ask for its whole
 range or a checked subrange. Kinds describe structures such as term blocks,
@@ -154,23 +222,53 @@ catalog follows the data in file 0, so decoder over-reads have backing bytes.
 Empty ranges pin nothing. Cached views keep stable addresses for overlapping
 asks; a pin protects both the requested bytes and their readable slack.
 
-`ReadScope::tryPin` returns a resident view or a miss, or throws on admission
-failure; `pin` also fetches missing bytes. A `ReadRound` collects required and advisory
-ranges across files, submits them before waiting, and records a result for
-each required slot. `wait()` drains required work; callers inspect `ok`,
-`view` and `error`. `adopt()` transfers successful coverage into the scope.
-Destroying an unadopted round drains its required reads and drops its pins,
-including during exception unwinding. Advisory fills belong to the cache,
-never pin into the scope, and can finish after the round is gone. Advisory I/O
-failure does not fail required work. Direct advisory ranges use mmap advice.
+`ReadScope::tryPin` returns a resident view or a miss and throws on admission
+failure. `pin` also fetches missing bytes. A `ReadRound` collects required and
+advisory ranges across files and submits them before waiting. `wait()` drains
+the required fills, including live fills joined before a planning error, and
+settles pins on the owner's thread. Each fetch publishes its outcome at once,
+on the thread that brings it to a terminal state, so a completed read never
+waits behind the issuer's next source call. Within a slot a planning error takes
+precedence, followed by the first failing dependency in extent order and then
+any error from settling the pin. Callers inspect
+`ok`, `view` and `error`. `adopt()` transfers successful coverage into the scope.
+Destroying an unadopted round drops pending protection and releases its pins,
+including during exception unwinding. Call `wait()` explicitly to drain. The cache
+can continue submitted fills after their owners leave. Advisory reads fill the
+cache without charging scope pins. Advice has no result slot. A required slot
+that joins an advisory fill receives that fill's error if it fails.
+Direct advisory ranges use mmap advice.
+
+A round captures the caller at its first nonempty cached declaration, including advice.
+The caller and the scope are independent borrows. A signaled caller leaves
+an unpublished round by throwing RequestInterrupted and dropping all its
+unadopted protection, including settled slots. Repeated waits report the
+same interruption. The shared fill continues with its cache-owned outcome.
+A controlled wait sleeps for up to 32 ms at a time, clipped to its steady
+deadline. This bounds extra pin retention while asleep after a stop or
+sibling failure. Scheduling and cleanup follow the wake. Completion wakes registered
+owners immediately. Independent operations use an unbounded wait.
+
+A search over cached images reads its exact terms in waves. When the first
+weight misses, the request projects the reads its remaining queries declare
+and resolves them together: routing data, then term blocks, then postings and
+norms. Prefix, term range, wildcard, regexp and fuzzy queries scan their
+dictionaries, so they declare each segment's routing data and term blocks
+whole. Those join the first wave and stay pinned for the request, and the
+scans then read nothing more from the dictionaries. The terms a scan finds,
+and their docs streams, are read on demand. A scan never reads positions.
 
 Snapshot open puts headers and catalogs from all new segments in one transient
 round. It drains started reads and reports the lowest failing segment's error.
 Each core pins only its validated catalog into a dedicated persistent scope;
 headers are released with the round. Lazy resources own separate persistent
-scopes: versions, ownership columns, stored names and metadata, dictionaries,
-dense live docs and vector overlays. Sparse live docs release their operation
-pins after decoding. Failed builders publish nothing, and published objects
+scopes: versions, ownership columns, stored names and metadata, dictionaries
+and dense live docs. Sparse live docs release their operation pins after
+decoding. Vector overlays pin nothing for their life on cached storage: a kNN
+query loads the FAISS headers and list sizes of all its overlays in one
+operation round released after decoding, and each IVF round reads the lists it
+scans, of every segment, in one operation round released when the scan joins
+(at most `knn.list-round-bytes` at a time). Failed builders publish nothing, and published objects
 never borrow the constructing request's pins.
 
 Allocation accounts charge cache data and bookkeeping through `StorageMemory`
@@ -212,8 +310,8 @@ never falsely absent), the same hash whose low byte the term blocks keep.
 Every flush and merge rebuilds it from the terms it writes, so it has exactly
 one key per term. The writer checks an id against the exact dictionary bounds
 and then the filter, and looks up only the segments and ids that pass.
-Writers build no filter unless `--indexing.id-filter` names a kind (see the
-operations guide).
+Writers build `fuse16` unless `--indexing.id-filter` names another kind (see
+the operations guide).
 
 The part starts with a 24-byte header that names its kind and parameters, so
 a reader needs nothing else and the writer may choose them per segment. A
@@ -226,12 +324,18 @@ part that does not parse is a corrupt segment. Two kinds exist:
 - `fuse8` and `fuse16`: a 3-wise binary fuse filter with 8- or 16-bit
   fingerprints, 1.13 (millions of ids) to about 1.25 (thousands) fingerprints
   per id. 0.39% or 0.0015% of absent ids pass. It is static: the writer holds
-  every key's hash until the dictionary ends and then builds it.
+  every key's hash until the dictionary ends and then builds it, about 34
+  bytes per key in all. So a writer whose upper bound on the keys is above a
+  cap (`IdFilter::maxFuseKeysFor`: 2^24 keys, or fewer when a quarter of the
+  indexing RAM budget holds fewer) builds `bloom` at 32 or more bits per key
+  instead.
 
 A batch of ids skips a segment only when every id misses, so the false
 positive rate that matters is per batch: at 2,000 ids per commit, a 16-bit
-Bloom filter skips about 7% of segments and `fuse16` about 97%. Whether a
-kind should be on by default, and which, is to be settled by benchmarking.
+Bloom filter skips about 7% of segments and `fuse16` about 97%. Measured on
+40-44 segment layouts with 2,000 new random ids per commit, `fuse16` looks up
+1.0-1.4 segments, a 32-bit Bloom filter 1.8-2.3 and a 16-bit one 13-21, at
+2.28, 4.04 and 2.05 bytes per document. Hence the `fuse16` default.
 
 Each field record encodes the schema flags as an unsigned vint, excluding
 `ABSTRACT` and `DERIVED`. Bits 0-2 encode the cumulative postings level
@@ -254,13 +358,30 @@ end offset when frequencies are indexed. The dictionary stores the total
 group-frontier byte count for ranged reads of the group metadata. DOCS fields
 have implicit frequency 1 and no impact data.
 
-The first step-4 work is a prototype of range reads against MinIO or S3. It
-should show that eviction stays bounded with more data than the cache holds
-and that fetch failures propagate correctly. Its measurements set chunk
-sizes, prefetching and cache policy. They should count both the requests a
-query makes and the rounds of requests it waits on in sequence, since each
-read today depends on the one before it: the catalog, the term index, term
-blocks, then postings.
+The term dictionary stores consecutive blocks, packed field-relative block
+starts, and the trie with its decoder padding. When the starts and padded
+trie exceed 65,520 bytes, an unaligned term directory follows them. The
+Terms catalog record stores its byte length as an unsigned vlong, with
+zero for a dictionary without a directory.
+
+The directory greedily groups whole dictionary blocks into spans of at most
+65,520 bytes. Each entry encodes the same packed separator key as the trie,
+the span byte length as a little-endian u16, and the number of blocks as an
+unsigned vint. The first key is empty. The summed lengths and block counts
+cover the dictionary exactly. On a cold exact lookup, the reader batches
+directories across segments, then batches the spans selected by separator
+floor. A span is walked using the term block headers. Resident exact lookups
+keep using the trie and packed starts. Cold lookups read those whole in two
+cases: when both together take at most 1 MiB, about one request, and once the
+field's lookups have chosen as many bytes through the directory as the trie and
+starts take. A node that stays up thus gets resident routing back. Small
+dictionaries can still co-read their routing and blocks.
+
+Over an object store the rounds of requests that a query waits on in sequence
+decide its latency, so work on reads counts both requests and rounds. Each read
+depends on the one before it: the catalog, the term index, term blocks, then
+postings. What grows with the index and not with the query, such as a whole term
+index or norms column, decides the cost of a single query on a large index.
 
 Merging requests reduces their number but not the rounds, so the index
 format can change too. A later layout could let a reader know, from
@@ -287,7 +408,10 @@ That is needed only for one very large collection that keeps taking writes
 needs:
 
 - a merge policy that leaves old, large segments alone, or merges that fetch
-  their inputs through the cache;
+  their inputs through the cache. A collection on remote storage defaults to
+  1 GiB / 10M-doc merge caps (`merge_policy.max_merged_segment_bytes` and
+  `max_merged_segment_docs`, set per collection), and its delete-reclaim
+  rewrites are off until the writer can tell which segments are local;
 - id lookups for updates and deletes that skip cold segments without
   fetching them. Append-only collections need no lookups. Otherwise the
   exact id bounds in each segment's catalog do the skipping, and the id
@@ -327,6 +451,27 @@ whose bounds mix NaN and other values. The field record alone answers
 whole-column integer sums and averages over a constant field and most
 whole-column extrema. Floating sums and averages use the
 ordered additions of the ordinary value walk.
+
+A column-only string column is plain or a dictionary, chosen per segment. A
+plain column concatenates the values in rank order, with monotonic end offsets
+unless every value has one size. A dictionary column stores each distinct value
+once, sorted, with end offsets of its own, and the entry ordinal of every value
+rank in 4096-value predicted blocks (the ordinal column's layout), followed by
+one 32-byte block descriptor each. A single entry stores no ordinals. The record
+keeps the entry count and the values' plain size. Flush and merge write a
+dictionary when its entries and ordinals take at most half the plain bytes, and
+stop building one past that budget, 2^20 entries or 16 MiB of entry bytes. Before
+building, both sample 1/16 of the values as 16-value tiles spread over the whole
+column (merges sample their inputs, deleted values included) and keep the column
+plain when at most 1/64 of the sampled values, by count and by bytes, repeat one
+sampled before: the shape of ids and UUIDs. Columns under 8192 values are not
+sampled. A merge tries plain inputs as well,
+so values that repeat only across small flushes still become a dictionary.
+Vector columns are always plain. A merge input holds the dictionary entries
+whole and a 64 KiB window of the ordinals, or of the values of a plain column.
+Because entries sort as their bytes do, a top-k sort compares a candidate with
+a retained slot by entry ordinal, after one binary search per slot and segment;
+a slot copied from a dictionary segment knows its entry there.
 
 A planner can use the header without touching column or dictionary data.
 On a cold node the manifest's `SegmentInfo` identifies the catalog bytes
@@ -386,6 +531,17 @@ cache use still probes its slot and can publish raw empty membership.
 Field totals include every segment. A term's statistics omit a dictionary
 seek only where the field record proves that particular term absent.
 
+On cached files each clause below the root also has a set of segments: its
+parent's set, less those where the clause itself is proven empty. The
+clause reads docs, positions and norms only for that set. The same query
+under two parents has two sets, so a live sibling does not widen what
+another use reads. A conjunction of exact terms takes its proof from its own
+lookups, without another pass over the catalog. Other compound clauses
+check the field records, and an absence found during a lookup narrows the
+set further. Products wait until the set is settled. A segment excluded by
+a parent says nothing about the clause's own matches, so it cannot be
+published as empty raw membership in the filter cache.
+
 If every segment of a nonempty reader excludes a root, the planner selects
 the empty weight unless its context may require whole-index preparation.
 This also proves requests that fall in a gap between segments' bounds. The
@@ -426,8 +582,8 @@ prune.
 
 ## Open questions
 
-- Range-read chunk sizes, cache policy and writer layout, after the step-4
-  prototype.
+- Cache policy, and a layout that keeps a single cold query on a very large
+  index from reading whole term indexes and columns.
 - One very large collection over a long time span, as an alternative to
   rolling over to new collections. This needs cheap retention (deleting
   whole segments when a time predicate covers all of their documents, which
@@ -438,11 +594,10 @@ prune.
 - Shards within a collection. Today a collection is stored as one shard
   holding one index, and the shard level is a placeholder that appears in the
   stats and cache-control APIs. Splitting a collection into several shards
-  would need an atomic commit across them, a HEAD, syncer and lease per
+  would need an atomic commit across them, a STATE, syncer and lease per
   shard, routing of updates by id, and per-shard scoring statistics. The
   alternative is several collections behind one name: writes routed by a key
   such as time, searches over the group as above, retention by dropping a
   member, and later placement of members on different nodes.
   It may be better to just drop the shard concept...
-- The S3 client: an SDK, or a small client on the existing HTTP stack.
 - Whether RAM-backed writers wait for remote durability by default.

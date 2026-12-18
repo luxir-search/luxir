@@ -11,7 +11,7 @@
 #include <stdexcept>
 #include <utility>
 
-#include "Query.h"
+#include "BoostQuery.h"
 #include "QueryPrep.h"
 
 namespace luxir {
@@ -445,11 +445,11 @@ public:
     const auto& rhs = static_cast<const MinScoreQuery&>(other);
     return std::bit_cast<uint32_t>(minScore)
                == std::bit_cast<uint32_t>(rhs.minScore)
-        && child->equals(*rhs.child);
+        && sameScoringClause(child, rhs.child);
   }
 
   uint64_t hashImpl() const override {
-    return mixHash(mixHash(Query::hashImpl(), child->hash()),
+    return mixHash(mixHash(Query::hashImpl(), scoringClauseHash(child)),
                    std::bit_cast<uint32_t>(minScore));
   }
 
@@ -534,7 +534,7 @@ public:
            float multiplier)
       : Query::Weight(context, query, flags), minScore(query.minScore),
         multiplier(multiplier), scored((flags & NEED_SCORES) != 0) {
-      childWeight = context.buildChildWeight(
+      childWeight = context.buildForwardedChildWeight(
           query, *query.child, childFlags(flags),
           1.0f);
       // Only preparation traits carry over: match-all, constant

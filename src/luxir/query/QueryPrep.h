@@ -833,6 +833,10 @@ inline std::unique_ptr<DocSet> materializeRawFilter(
     throw std::logic_error(
         "raw filter materialization requires NEED_SCORES and ALLOW_PRUNING off");
   }
+  // A raw cache value needs the complete segment for its own query. An ancestor's
+  // restriction can skip an effective use but cannot certify empty raw membership.
+  assert((prepared ? prepared->rawMembershipComplete(segment) : weight.rawMembershipComplete(segment))
+      && "raw filter materialization outside its segment scope");
   return materialize(
       weight, prepared, segment, nullptr,
       Query::SupplierExecutionMode::RAW_MEMBERSHIP);

@@ -1,11 +1,13 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "ReadScopeAccess.h"
+#include "ReadScopeBinding.h"
 #include "CacheRound.h"
 #include "InputFile.h"
 #include "StorageReadError.h"
 #include "cache/CachedInputFile.h"
 #include "cache/PinPath.h"
+#include "luxir/util/Signal.h"
 
 namespace luxir {
 
@@ -38,7 +40,8 @@ ReadScopeAccess::Entry& ReadScopeAccess::create(ReadScope& scope, const std::sha
   }
 }
 
-ReadScope::ReadScope(Role role, std::shared_ptr<PinAccount> account) : scopeRole(role), account(std::move(account)) {}
+ReadScope::ReadScope(Role role, std::shared_ptr<PinAccount> account, ReadContextPtr context)
+    : scopeRole(role), account(std::move(account)), readContext(std::move(context)) {}
 ReadScope::~ReadScope() noexcept { delete impl.load(std::memory_order_relaxed); }
 
 const char* ReadScope::protection() const {
@@ -48,25 +51,63 @@ const char* ReadScope::protection() const {
   return state ? state->protection() : "none";
 }
 
+// Reports a typed probe after either pin path returns.
+static void observeProbe(const ReadRange& range, bool hit) {
+  if (Signal::observed()) [[unlikely]] Signal::emit("typedReadProbe", const_cast<ReadRange*>(&range), &hit);
+}
+
 std::optional<ReadView> ReadScope::tryPin(ReadRange range) {
   auto extent = range.extent();
   if (!extent.length()) return ReadView();
   auto& file = range.file();
   if (file.directImage) return file.directView(extent.offset(), extent.length());
-  try { return ReadScopeAccess::tryPin(*this, file, extent, range.kind()); }
-  catch (...) { rethrowStorageReadError(); }
+  try {
+    auto view = ReadScopeAccess::tryPin(*this, file, extent, range.kind());
+    observeProbe(range, view.has_value());
+    return view;
+  } catch (...) { rethrowStorageReadError(); }
 }
 
-std::optional<ReadView> ReadScopeAccess::tryPin(const ReadRange& range) {
+std::optional<ReadView> ReadScopeAccess::tryPin(const ReadRange& range, ScopedPin* loan) {
+  if (loan) loan->reset();
   auto extent = range.extent();
   if (!extent.length()) return ReadView();
   auto& file = range.file();
   if (file.directImage) return file.directView(extent.offset(), extent.length());
   try {
     check(file, extent, range.kind());
-    return tryChecked(owner(file), file, extent, range.kind());
+    auto view = loan ? loan->tryChecked(*this, file, extent, range.kind())
+                     : tryChecked(owner(file), file, extent, range.kind());
+    observeProbe(range, view.has_value());
+    return view;
   } catch (...) { rethrowStorageReadError(); }
 }
+
+std::optional<ReadView> ReadScopeAccess::tryHeld(const ReadRange& range) try {
+  const auto& extent = range.extent();
+  if (!extent.length()) return ReadView();
+  auto& file = range.file();
+  if (file.directImage) return file.directView(extent.offset(), extent.length());
+  auto* entry = enrolledOwner(file);
+  auto* image = file.pinImage;
+  if (!entry || !image) return {};
+  auto* nodes = entry->pinNodes();
+  if (!nodes) return {};
+  if (image->nodes != nodes || image->size != extent.fileSize()) {
+    throw std::invalid_argument("cache: extent names another file");
+  }
+  std::optional<ReadView> view;
+  if (entry->headroom()) {
+    view = cache::tryPinHeadroom(nodes, *image, extent);
+  } else if (entry->pin) {
+    auto [first, last] = image->protectedChunks(extent.offset(), extent.end());
+    if (entry->pin->holds(*image, first, last)) {
+      view.emplace(image->base + extent.offset(), (size_t)extent.length());
+    }
+  }
+  if (view) check(file, extent, range.kind());
+  return view;
+} catch (...) { rethrowStorageReadError(); }
 
 void ReadScopeAccess::ItemRead::open(ReadScopeAccess& pins, InputFile& input, uint32_t slots) {
   open(pins, input, slots, false);
@@ -76,8 +117,43 @@ namespace {
 bool fitsItemRange(const cache::PinFile& image, uint64_t offset, uint64_t end, uint64_t chunkLimit) noexcept {
   if (offset == end) return true;
   auto [first, last] = image.protectedChunks(offset, end);
-  return last - first < chunkLimit && image.chargeFor(first, last + 1) <= cache::kResidentReadBytes;
+  return last - first < chunkLimit && image.fitsResidentSlot(first, last);
 }
+}
+
+std::optional<ReadScopeAccess::ProtectedRange> ReadScopeAccess::protectedRange(const ReadRange& range) noexcept {
+  const auto& extent = range.extent();
+  if (range.file().directImage || !extent.length()) return ProtectedRange{};
+  auto* image = range.file().pinImage;
+  if (!image) return {};
+  auto [first, last] = image->protectedChunks(extent.offset(), extent.end());
+  auto begin = (uint64_t)first * image->chunkBytes();
+  return ProtectedRange{image, begin, begin + image->chargeFor(first, last + 1), (uint64_t)last - first + 1};
+}
+
+bool ReadScopeAccess::PinAdmission::add(const ReadRange& range) {
+  auto extent = protectedRange(range);
+  if (!extent || !extent->file) return true;
+  auto [first, end] = ranges.equal_range(extent->file);
+  uint64_t charge = extent->past - extent->first;
+  for (auto it = first; it != end; ++it) {
+    auto start = std::max(extent->first, it->second.first);
+    auto past = std::min(extent->past, it->second.past);
+    if (start < past) charge -= past - start;
+  }
+  if (charge > remaining) return false;
+  remaining -= charge;
+  for (auto it = first; it != end;) {
+    if (extent->past < it->second.first || extent->first > it->second.past) {
+      ++it;
+    } else {
+      extent->first = std::min(extent->first, it->second.first);
+      extent->past = std::max(extent->past, it->second.past);
+      it = ranges.erase(it);
+    }
+  }
+  ranges.emplace(extent->file, *extent);
+  return true;
 }
 
 bool ReadScopeAccess::fitsOneChunk(const ReadRange& range) noexcept {
@@ -100,7 +176,8 @@ bool ReadScopeAccess::ItemRead::fitsAdjacent(const ReadRange& first, const ReadR
   return fitsItemRange(*image, a.offset(), b.end(), chunkLimit);
 }
 
-void ReadScopeAccess::ItemRead::open(ReadScopeAccess& pins, InputFile& input, uint32_t slots, bool fittingAdjacent) try {
+void ReadScopeAccess::ItemRead::open(
+    ReadScopeAccess& pins, InputFile& input, uint32_t slots, bool fittingAdjacent) try {
   assert(!file && (slots == 1 || slots == 2));
   auto* image = input.pinImage;
   if (!pins.allowsResidentRead() || !image) return;
@@ -111,8 +188,10 @@ void ReadScopeAccess::ItemRead::open(ReadScopeAccess& pins, InputFile& input, ui
   if (image->size != input.imageBytes) throw std::invalid_argument("cache: the extent names another file size");
   if (entry.headroom()) headroom = image;
   // Exact reads use ordinary pins on oversized chunks. A fitted union may use just the tail.
-  else if ((!fittingAdjacent && image->chunkBytes() > cache::kResidentReadBytes) || !entry.pin ||
-           !records.tryCheckout(*entry.ledger, *input.imageState, slots)) return;
+  else {
+    if ((!fittingAdjacent && image->chunkBytes() > cache::kResidentReadBytes) || !entry.pin) return;
+    if (!records.tryCheckout(*entry.ledger, *input.imageState, slots)) return;
+  }
   file = &input;
   checksParts = dynamic_cast<CachedInputFile*>(&input) == nullptr;
 } catch (...) { rethrowStorageReadError(); }
@@ -151,6 +230,36 @@ const char* ReadScopeAccess::ItemRead::bindRecorded(const ReadPart& part, uint64
 template const char* ReadScopeAccess::ItemRead::bindRecorded<false>(const ReadPart&, uint64_t, uint64_t);
 template const char* ReadScopeAccess::ItemRead::bindRecorded<true>(const ReadPart&, uint64_t, uint64_t);
 
+std::optional<ReadView> ScopedReadPin::tryRecorded(
+    ReadScopeAccess& pins, cache::ScopeOwner& entry, InputFile& file, ReadExtent extent, PartKind kind) try {
+  owner = &entry;
+  if (auto* image = file.pinImage; entry.pin && image) {
+    if (image->nodes != entry.pin->nodes || image->size != extent.fileSize()) {
+      throw std::invalid_argument("cache: extent names another file");
+    }
+    auto view = borrowed.tryBind(*entry.pin, *image, extent, pins.allowsResidentRead());
+    if (view) return *view;
+    if (view.error() == cache::ResidentBorrow::Decline::MISS) return {};
+  }
+  child = entry.core->createLedger(pins.scope.scopeRole, pins.scope.account, entry.ledger);
+  auto view = entry.core->tryPin(*child, *file.imageState, extent, kind);
+  if (!view) reset();
+  return view;
+} catch (...) {
+  reset();
+  rethrowStorageReadError();
+}
+
+const char* ReadScopeAccess::ItemRead::bindScoped(ReadScopeAccess& pins, ScopedPin& fallback,
+                                                 const ReadPart& part, uint64_t start, uint64_t bytes) {
+  auto range = part.subrange(start, bytes);
+  if (headroom || (records && fitsSlot(range))) return nullptr;
+  auto view = fallback.tryPin(pins, range);
+  if (!view) return nullptr;
+  if (view->size() != bytes || !view->data()) throw std::out_of_range("item view does not match its extent");
+  return view->data();
+}
+
 void ReadScopeAccess::check(InputFile& file, uint64_t offset, uint64_t bytes, PartKind kind) {
   check(file, extent(file, offset, bytes), kind);
 }
@@ -165,7 +274,10 @@ ReadView ReadScope::pin(ReadRange range) {
 }
 
 ReadView ReadScopeAccess::fill(ReadScope& scope, Entry& owner, InputFile& file, ReadExtent extent, PartKind kind) {
-  cache::Round round(owner.core, owner.getLedger(scope.scopeRole, scope.account), scope.scopeRole, scope.account);
+  auto* caller = currentReadFrame.caller;
+  if (caller) caller->check();
+  cache::Round round(owner.core, owner.getLedger(scope.scopeRole, scope.account), scope.scopeRole, scope.account, caller,
+                     scope.readContext);
   auto slot = round.require({file.imageState, extent, kind});
   round.submit();
   round.wait();

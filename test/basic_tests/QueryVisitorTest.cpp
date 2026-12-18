@@ -146,3 +146,34 @@ TEST_F(QueryVisitorTest, explicitSetAndEmptyQueries) {
   EXPECT_EQ(2u, visitor.terms.size());
   EXPECT_TRUE(visitor.leaves.empty());
 }
+
+TEST_F(QueryVisitorTest, phraseKeepsItsTermsTogether) {
+  TestIndex ti;
+  TestField field(ti, "foo_w");
+  field.startIndexing();
+  field.add(0, "one two");
+  ti.flush();
+  field.startReading();
+  Query::Context context(ti.pool, *ti.reader);
+  struct PhraseVisitor : RecordingVisitor {
+    std::vector<std::string> phrases;
+    void phrase(std::string_view field, std::span<const std::string_view> terms,
+                std::span<const int32_t> positions, int32_t slop, float) override {
+      std::string out(field);
+      for (size_t i = 0; i < terms.size(); i++) {
+        out += " " + std::string(terms[i]) + "@" + std::to_string(positions[i]);
+      }
+      phrases.push_back(out + " ~" + std::to_string(slop));
+    }
+  };
+  std::string_view phraseTerms[] = {"one", "two"};
+  int32_t positions[] = {0, 1};
+  PhraseQuery phrase("foo_w", phraseTerms, positions, 2);
+  TermQuery term("foo_w", "one");
+  Query* should[] = {&phrase, &term};
+  BooleanQuery root({}, should, {}, {});
+  PhraseVisitor visitor;
+  root.visit(visitor, context, 1);
+  EXPECT_EQ((std::vector<std::string>{"foo_w one@0 two@1 ~2"}), visitor.phrases);
+  EXPECT_EQ((std::map<std::string, float>{{"foo_w:one", 1}}), visitor.terms);
+}

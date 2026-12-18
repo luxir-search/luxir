@@ -120,7 +120,7 @@ kinds; a reader skips block kinds it does not know. The parser refuses a block
 whose claimed record count its payload cannot hold before allocating for it.
 
 Record flags: minified JSON body, serialized `luxir.Map` body (gRPC and any
-transport that kept no bytes), tombstone, `allow_dups`, "missing" (a
+transport that kept no bytes), tombstone, "missing" (a
 placeholder for a doc indexed without a source, which keeps ordinal == doc ID),
 "filtered" (includes/excludes narrowed the body, so it is not the whole
 document and a rebuild from it would be narrower than the original), and
@@ -189,9 +189,9 @@ value. `_search?format=docs&source=true` with either field spelling emits one
 stored body per hit and fails if any hit has no readable source. Bodies that
 NDJSON ingest would treat as a control are emitted in an inline `_update_`
 document list, using the ingest classifier. Export preserves the returned
-bodies, including multiple hits with the same ID. Replay depends on the
-destination schema, ingest options, and which paths were captured. Re-ingest
-may coalesce rows with the same ID, including with `allow_dups: true`.
+bodies. Replay depends on the destination schema, ingest options, and which
+paths were captured. The body of a document with a generated ID (`id_mode`
+`generate`) is as submitted and has no `id`, so replaying it assigns a new ID.
 
 A fetch does not read a source file whole: a merged segment references up to
 `max_files + 1` files, so a few hits on remote or cached storage could
@@ -207,7 +207,20 @@ longer than the tail and each dictionary cost one more read each, made one
 after the other, once per file. A file at most the size of that first index
 read and a file whose footer does not verify (it is scanned) are read whole,
 pinned for the reader's lifetime. A restarted writer reads the dictionary it
-seeds from the same way. Merges read their input files whole.
+seeds from the same way.
+
+A merge reads its input files whole only where pins are free (a directly
+mapped file, on local storage or in RAM). On remote or cached storage it reads
+them by range as a fetch does, so one merge does not download and hold many
+whole files. A relocation reads each file's index, then verifies and copies one
+block at a time, pinning a block again for the copy rather than keeping it from
+the verification, so it holds a block of the file rather than the file; the
+cost is one more checksum per relocated block. A block that cannot be read or
+does not verify fails the verification as before, and the file stays
+referenced. Dictionary training reads each input file's index and only the
+blocks it samples, and trains the same dictionary as a whole read. A file at
+most the size of the first index read and a file whose footer does not verify
+are read whole, as by a fetch.
 
 ## Cost when off
 

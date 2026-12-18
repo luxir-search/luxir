@@ -34,9 +34,13 @@ message SearchRequest {
   // Index view freshness tolerance in milliseconds. 0 (the default) requires the
   // latest advertised commit: wait for an immediate commit's response, and a
   // freshness_ms=0 search is guaranteed to see it.
-  // A positive value lets the search reuse a reader up to this stale, avoiding
-  // reader churn under frequent commits. It is a tolerance, not a latency bound:
-  // there is no guaranteed time from ingest to visibility.
+  // Commits open their reader before the commit is advertised, so the current
+  // reader is normally the latest. A positive value lets the search keep a
+  // reader up to this stale when it lags (the collection was idle, or its open
+  // at commit failed) instead of reopening it or waiting for another search's
+  // reopen. A schema change always requires the new reader. It is a
+  // tolerance, not a latency bound: there is no guaranteed time from ingest to
+  // visibility.
   uint64 freshness_ms = 4;
 
   // Time zone for date math and date literals without an offset. Empty is UTC;
@@ -160,12 +164,17 @@ message Collapse {
   // Exhaustive group order by metrics in ops; missing/failed values last.
   // Ties use the best member under the list sort, then document order.
   repeated SortSpec sort = 6;
+  // In a nested child view (domain.to), "root" adds each row's owning root
+  // document as a structural key component. No field is named or decoded;
+  // field may then be empty.
+  string owner = 7;
 }
 
 // A document cap, applied before paging in the list's ordinary rank order.
 message Diversify {
   repeated string field = 1; // One field or an exact tuple, as in Collapse.
   Collapse.MissingPolicy missing = 3;
+  string owner = 4;          // "root": cap child rows per root document, as in Collapse.owner.
   oneof kind {
     int64 max_per_key = 2; // Positive cap; keeps each key's best documents.
   }
@@ -225,6 +234,14 @@ message TopDocs {
   optional float min_score = 14;
 
   map<string, SearchOp> ops = 15;  // sub-facets or search operations performed over docs that match this query.
+
+  // Return, for each document, the pseudo-field _matched_queries_ listing the
+  // names (Query.name) of the named clauses in query and filter that the
+  // document matches, ordered by name. A document matching none has no value.
+  bool get_matched_queries = 16;
+  // With get_matched_queries, return _matched_queries_ as a map of name to
+  // that clause's own score instead of a list of names.
+  bool include_named_queries_score = 17;
 }
 
 // Hybrid-search fusion: run several source queries (each a full TopDocs spec)
@@ -241,6 +258,9 @@ message TopDocs {
 //
 // The fusion-level `filter` is ANDed with each source's own filters.
 message Fusion {
+  // Operations evaluated on each returned fused row, as TopDocs.row_ops.
+  // domain.from_match may name a clause of any source.
+  map<string, SearchOp> row_ops = 28;
   // Plugin result decorators, executed only for emitted rows.
   map<string, Val> decorate = 27;
   // Named source queries. At least one source is required.
@@ -292,6 +312,12 @@ message Fusion {
   // not executed and its documents do not enter the fused list, found, or the
   // ops domain.
   map<string, double> weights = 16;
+
+  // As TopDocs.get_matched_queries, over the named clauses of every source
+  // (and fusion filters): a fused document lists the names it matches in any
+  // source. Per-source get_matched_queries is ignored.
+  bool get_matched_queries = 18;
+  bool include_named_queries_score = 19; // as TopDocs.include_named_queries_score
 }
 
 // Reciprocal Rank Fusion: fused_score(d) = sum over sources s of
@@ -308,16 +334,75 @@ message RrfFusion {
 // scores are normalized over its ranked list after merging across segments.
 // Sources must rank by relevance score: a source with a sort other than
 // score descending (optionally followed by _docid_ ascending) is rejected.
+//
+// normalization and its parameters apply to every source; per_source
+// replaces them for the named sources. In every normalization a NaN score
+// contributes 0 (the document stays a candidate) and statistics cover only
+// finite scores.
 message LinearFusion {
   enum Normalization {
     // (score - min) / (max - min) over the source's ranked list, so its best
     // document gets 1 and its worst gets 0. A list whose scores are all
     // equal (including a single document) normalizes every document to 1.
-    // NaN scores contribute 0 and are left out of min and max; +inf
-    // normalizes to 1 and -inf to 0.
+    // +inf normalizes to 1 and -inf to 0.
     MIN_MAX = 0;
+    // Raw scores, unchanged; +inf and -inf saturate to the largest finite
+    // float of their sign. For a transform of your own, put it in a rescore
+    // expression on the source.
+    NONE = 1;
+    // score / sqrt(sum of score^2). Signs are kept. A zero norm normalizes
+    // every document to 0; +inf normalizes to 1 and -inf to -1.
+    L2 = 2;
+    // score / sum of |score|. Signs are kept. A zero sum normalizes every
+    // document to 0; +inf normalizes to 1 and -inf to -1.
+    L1 = 3;
+    // score / max |score|. Signs are kept, so a list of negative scores maps
+    // into [-1, 0). A zero maximum normalizes every document to 0; +inf
+    // normalizes to 1 and -inf to -1.
+    MAX = 4;
+    // max(0, (score - mean) / stddev + 2), with the sample standard
+    // deviation (n - 1). The shift ranks a document the source did not
+    // return (which contributes 0) as two standard deviations below the
+    // mean rather than at it, so a returned document never ranks under a
+    // missing one, and results are non-negative. A list with fewer than two
+    // finite scores or a zero stddev normalizes every document to 2; +inf
+    // takes the list's highest result and -inf normalizes to 0.
+    Z_SCORE = 5;
+    // Distribution-based score fusion: min-max between mean - 3 * stddev and
+    // mean + 3 * stddev (sample stddev), clamped to [0, 1]. A list with fewer
+    // than two finite scores or a zero stddev normalizes every document to
+    // 0.5; +inf normalizes to 1 and -inf to 0.
+    DBSF = 6;
+    // (score - min) / (max - min) with the request's min and max, clamped to
+    // [0, 1]. Depends on no other document, so scores are stable across
+    // pages and source limits. +inf normalizes to 1 and -inf to 0.
+    FIXED = 7;
+    // 1 / (1 + exp(-(score - midpoint) / scale)). Depends on no other
+    // document. +inf normalizes to 1 and -inf to 0.
+    SIGMOID = 8;
   }
   Normalization normalization = 1;  // unset selects MIN_MAX
+  // FIXED bounds, both required with FIXED and rejected otherwise: finite,
+  // within float range, and max > min.
+  optional double min = 2;  // FIXED lower bound
+  optional double max = 3;  // FIXED upper bound
+  // SIGMOID parameters, rejected with other normalizations.
+  optional double scale = 4;     // SIGMOID: finite and > 0; unset selects 1
+  optional double midpoint = 5;  // SIGMOID: finite; unset selects 0
+  // Per-source normalization keyed by source name. An entry replaces the
+  // normalization and all of its parameters for that source; every key must
+  // name a source.
+  map<string, SourceNormalization> per_source = 6;
+}
+
+// One source's normalization in LinearFusion.per_source; the fields mean
+// what the LinearFusion fields of the same names mean.
+message SourceNormalization {
+  LinearFusion.Normalization normalization = 1;  // unset selects MIN_MAX
+  optional double min = 2;       // FIXED lower bound
+  optional double max = 3;       // FIXED upper bound
+  optional double scale = 4;     // SIGMOID: finite and > 0; unset selects 1
+  optional double midpoint = 5;  // SIGMOID: finite; unset selects 0
 }
 
 message SortSpec {
@@ -334,6 +419,7 @@ message SortSpec {
 
 message Query {
   // A request-unique reference to this clause; does not affect query identity.
+  // get_matched_queries reports it per returned document.
   optional string name = 28;
   // An unset kind selects all documents, same as `all`.
   oneof kind {
@@ -361,6 +447,9 @@ message Query {
     DisMaxQuery dis_max = 25;       // best query score plus tie times the other scores
     PluginQuery plugin = 26;        // a query type registered by a compiled-in plugin
     ToParentQuery to_parent = 27;   // reduces child matches onto their owners
+    SparseQuery sparse = 29;        // sparse dot-product query
+    RankFeatureQuery rank_feature = 30; // a function of one sparse_vector dimension
+    MatchPhrasePrefixQuery match_phrase_prefix = 31; // phrase whose last word is a prefix
   }
 }
 
@@ -472,6 +561,14 @@ message Match {
   // Mirrors BooleanQuery.min_match.
   int32 min_match = 4;
 
+  // Analyzes TEXT query input with this named analyzer (AnalyzerDef.name:
+  // "standard", "english", "whitespace", "keyword", or one a plugin
+  // provides) instead of the field's. Unset = the field's analyzer. An
+  // unknown name, or one set on a non-text field, is an error. With
+  // case_insensitive, simple Unicode case expansion starts from the tokens
+  // this analyzer emits, without further field analysis.
+  string analyzer = 6;
+
   // Match TEXT tokens and STRING/ID values regardless of simple Unicode case,
   // after query analysis/normalization. Indexed case variants score as one word,
   // with the query's exact case preferred slightly: frequency weight 1.0 for
@@ -481,6 +578,22 @@ message Match {
   // analyzed tokens; case-preserving stemmers can be asymmetric (KStem stems
   // lowercase only). Numeric and DATE fields ignore it.
   bool case_insensitive = 10;
+
+  // Fuzzy matching: when set, each analyzed term (the single term of a string
+  // or id field) matches like a FuzzyQuery on that term, with
+  // FuzzyQuery.fuzziness syntax ("AUTO", "AUTO:3,6", "0", "1", "2").
+  // operator and min_match combine the fuzzy terms as usual. Numeric and date
+  // fields reject it.
+  optional string fuzziness = 5;
+
+  // FuzzyQuery.prefix_length for each term. Only with fuzziness.
+  optional int32 prefix_length = 7;
+  // FuzzyQuery.max_expansions for each term. Only with fuzziness.
+  optional int32 max_expansions = 8;
+  // FuzzyQuery.transpositions for each term. Only with fuzziness.
+  optional bool transpositions = 9;
+  // FuzzyQuery.rewrite for each term. Only with fuzziness.
+  optional FuzzyRewrite fuzzy_rewrite = 11;
 
   enum Operator {
     OPERATOR_UNSPECIFIED = 0;  // treated as OR
@@ -596,6 +709,49 @@ message AnyOfQuery {
 message PluginQuery {
   string name = 1;
   map<string, Val> params = 2;
+}
+
+// Dot product over a sparse_vector field. Supply either a nonempty query map
+// or nonempty parallel arrays. Weights are finite and nonnegative. Dimensions
+// must be unique, including dimensions with zero weight.
+message SparseQuery {
+  string field = 1; // The sparse_vector field to search.
+  map<string, float> query = 2; // Dimension names and their query weights.
+  repeated uint32 indices = 3; // Dimension ids, equivalent to their shortest decimal names.
+  repeated float values = 4; // Query weights in the same order as indices.
+}
+
+// Scores documents by a function of their weight in one sparse_vector
+// dimension, as Elasticsearch's rank_feature query. Matches the documents that
+// have the dimension. Scores are nonnegative and nondecreasing in the weight;
+// wrap the query in boost to scale it. Unset function selects saturation with
+// the default pivot.
+message RankFeatureQuery {
+  string field = 1;     // The sparse_vector field.
+  string dimension = 2; // The dimension's key; an integer id uses its shortest decimal text.
+  oneof function {
+    RankFeatureSaturation saturation = 3;
+    RankFeatureLog log = 4;
+    RankFeatureSigmoid sigmoid = 5;
+  }
+}
+
+// weight / (weight + pivot), in [0, 1).
+message RankFeatureSaturation {
+  // Finite and > 0. Unset selects the weight at the dimension's mean binary16
+  // code over the searched segments, roughly its geometric mean weight.
+  optional float pivot = 1;
+}
+
+// ln(scaling_factor + weight).
+message RankFeatureLog {
+  float scaling_factor = 1; // Finite and >= 1, so scores stay nonnegative.
+}
+
+// weight^exponent / (weight^exponent + pivot^exponent), in [0, 1).
+message RankFeatureSigmoid {
+  float pivot = 1;    // Finite and > 0.
+  float exponent = 2; // Finite and > 0; pivot^exponent must be finite and > 0.
 }
 
 // Matches documents whose field value falls in the given range.  All bounds
@@ -783,17 +939,53 @@ message FuzzyQuery {
   string field = 1;
   string term = 2;
 
-  // Maximum edit distance, 0..2. Unset = AUTO by term length:
-  // 0 for <=2 bytes, 1 for <=5, else 2.
+  // Maximum edit distance, 0..2, counted in code points. Unset = AUTO by
+  // term length: 0 for <=2 code points, 1 for <=5, else 2.
   optional int32 max_edits = 3;
 
-  // Leading bytes that must match exactly. Unset = 1; 0 = no required prefix.
+  // Leading code points that must match exactly. Unset = 1; 0 = no required
+  // prefix.
   optional int32 prefix_length = 4;
 
   // Max term expansions, closest terms first. Unset/0 = default 50. A
   // positive value is honored as given, with no upper bound. Negative values
   // are rejected.
+  // Ignored by the CONSTANT_SCORE rewrite.
   int32 max_expansions = 5;
+
+  // Count an adjacent transposition ("ab" <-> "ba") as one edit (Damerau /
+  // optimal string alignment). Unset = true.
+  optional bool transpositions = 6;
+
+  // Elasticsearch-style fuzziness, instead of max_edits: "AUTO" (= AUTO:3,6),
+  // "AUTO:low,high" (0 edits below low code points, 1 below high, else 2), or
+  // "0", "1", "2". AUTO is case-insensitive. Setting both is an error.
+  optional string fuzziness = 7;
+
+  // How expanded terms become the query; see FuzzyRewrite.
+  FuzzyRewrite rewrite = 8;
+
+  // Top-terms rewrites: keep at most this many closest terms (Lucene
+  // top_terms_N). Unset/0 = max_expansions decides. Negative is rejected.
+  int32 rewrite_size = 9;
+}
+
+// How a fuzzy query turns its expanded terms into the query that runs. Edit
+// distance is counted in code points; terms are kept closest first.
+enum FuzzyRewrite {
+  // Disjunction of the closest terms, scored with one blended (max) document
+  // frequency so a rare misspelling does not outscore the common spelling;
+  // each term's score is scaled by its similarity.
+  TOP_TERMS_BLENDED_FREQS = 0;
+  // Disjunction of the closest terms, each scored with its own statistics
+  // and scaled by its similarity.
+  TOP_TERMS = 1;
+  // Disjunction of the closest terms, each contributing a constant of boost
+  // times its similarity.
+  TOP_TERMS_BOOST = 2;
+  // Every term within the distance, as one constant-score union: no closest-N
+  // selection (the operator's multi-term limits still apply).
+  CONSTANT_SCORE = 3;
 }
 
 message PhraseQuery {
@@ -810,6 +1002,27 @@ message PhraseQuery {
   // 2; this is not the number of words between terms. Zero is exact.
   int32 slop = 6;
   repeated int32 positions = 15; // optional positions of the terms
+
+  // Analyzes text or words with this named analyzer instead of the field's;
+  // the same names as Match.analyzer. Not valid with terms or terms_bin.
+  string analyzer = 7;
+}
+
+// A phrase whose last analyzed word is a prefix (search-as-you-type):
+// "quick bro" matches "quick brown" and "quick brother". The prefix expands
+// to the first max_expansions indexed terms in term order, and the phrase
+// matches with any of them in the last position. One analyzed word matches
+// documents containing any expansion.
+message MatchPhrasePrefixQuery {
+  string field = 1;
+  string text = 2;  // un-analyzed text; its last analyzed word is the prefix
+
+  // Same as PhraseQuery.slop. Must be nonnegative.
+  int32 slop = 3;
+
+  // Max terms the prefix expands to. Unset/0 = default 50. Negative values
+  // are rejected.
+  int32 max_expansions = 4;
 }
 
 // An expression in the Luxir query language, with strict syntax and precise
@@ -867,6 +1080,12 @@ message SimpleQuery {
   // name the schema cannot query does not make it work.  A field: token
   // outside the allowed set is literal text, never an error.
   repeated string allowed_fields = 5;
+
+  // Analyzes clauses on TEXT fields with this named analyzer instead of
+  // each field's; the same names as Match.analyzer. Clauses on other field
+  // types are unaffected. Prefix and fuzzy terms keep the field's
+  // normalization.
+  string analyzer = 6;
 }
 
 
@@ -888,6 +1107,8 @@ enum SelectionMode {
 // it is not the same as adding a filter to the search. Terms are tested as
 // indexed: prefix, regex, include, and exclude values are normalized the way
 // the field normalizes query text, and ID fields use them verbatim.
+// INT/DATE/FLOAT/DOUBLE fields accept only include and exclude, whose values
+// are coerced as the field's query values (a DATE value may be a date string).
 message TermFilter {
   // Keeps terms starting with this prefix. Empty = unset.
   string prefix = 1;
@@ -916,7 +1137,7 @@ message TermFilter {
 
 // Buckets of distinct field values, using the field's value binding.
 // STRING/ID, INT/DATE/FLOAT/DOUBLE, and TEXT support counts, limits, mincount,
-// missing, selections, sub-operations, and metric sorts. Distinct counts are
+// missing, selections, sub-operations, and sorts. Distinct counts are
 // supported except on TEXT; metric sorts with distinct counts are unsupported.
 message FieldFacet {
   enum CountUnit {
@@ -935,8 +1156,12 @@ message FieldFacet {
   optional int64 mincount = 3;
   bool missing = 4; // Return the count without a value, in the chosen count unit.
 
-  // One metric sub-operation name. Unset sorts by count
-  // descending, then bucket value ascending.
+  // Order of the ordinary buckets. Each key's expr is `_count` (the bucket
+  // count), `_key` (the bucket value), or the name of a metric sub-operation;
+  // dir DESC sorts descending, otherwise ascending. Later keys break ties, and
+  // the bucket value ascending breaks any tie left. A key may appear once.
+  // Unset sorts by count descending, then bucket value ascending. Strings
+  // order by indexed bytes; numbers, dates, and booleans by value.
   repeated SortSpec sort = 5;
   map<string, SearchOp> ops = 6;  // sub-facets or search operations performed per bucket
 
@@ -960,6 +1185,39 @@ message FieldFacet {
   // without a value, and selected buckets are returned whether or not they
   // pass the filter.
   TermFilter term_filter = 11;
+
+  // Starts the ordinary page after this bucket value, for paging in value
+  // order: requires sort to begin with `_key`, and keeps only values after it
+  // in that key's direction. Coerced as a selected value; the value need not
+  // exist.
+  Val after = 12;
+
+  // Return FacetResult.other_count.
+  bool other_count = 13;
+
+  // A composite facet when set, and `field` must then be empty: each bucket
+  // is a tuple of the sources' keys, one per source, and bucket_ids holds one
+  // array per bucket. Buckets order by the first source, then the next, each
+  // in its own direction; `after` is a whole tuple (an array, null for a
+  // missing component) and the page holds the tuples after it. limit,
+  // mincount (positive), and ops apply to the tuple buckets; sort, missing,
+  // selected, term_filter, other_count, and distinct counts are unsupported.
+  repeated CompositeSource sources = 14;
+}
+
+// One key of a composite field facet's tuple. The field must be single-valued
+// with a column, as a collapse key.
+message CompositeSource {
+  string field = 1;  // the key's field
+  SortSpec.SortDir order = 2;  // DESC sorts this key descending; otherwise ascending
+  // Documents without a value get a null key, ordered first ascending and
+  // last descending. Otherwise they are left out of every bucket.
+  bool missing_bucket = 3;
+  // Positive: histogram buckets over an INT, DATE, FLOAT, or DOUBLE field.
+  // The key is offset + k * interval, the lower bound of the bucket holding
+  // the value. INT and DATE take whole field units (DATE ticks, UTC).
+  double interval = 4;
+  double offset = 5;  // histogram origin, in the interval's units; default 0
 }
 
 message CalendarGap {
@@ -997,7 +1255,7 @@ message RangeFacet {
   optional int64 mincount = 5; // minimum bucket count; unset = 0; must be >= 0
   bool missing = 6; // Return the count without a value, in the chosen count unit.
   map<string, SearchOp> ops = 8;  // sub-facets or search operations performed per bucket
-  string time_zone = 9; // empty inherits SearchRequest.time_zone; DATE fields only
+  string time_zone = 9; // empty inherits SearchRequest.time_zone; DATE fields only; LOCAL_DATE ignores it
 
   // Scalar or array naming generated bucket lower bounds. Selected buckets
   // are returned even below mincount. Null, nongenerated bounds, and duplicate
@@ -1232,6 +1490,10 @@ message FacetResult {
   optional int64 missing = 4; // the number of documents that do not have this field
   map<string, Val> ops = 22;  // sub-operation results performed per bucket, like a sub-facet or statistics.
   int64 offset = 6;
+  // With FieldFacet.other_count: the summed counts of the values that could be
+  // ordinary buckets (passing term_filter and after, at any count) but are not
+  // on the ordinary page. Selected buckets appended after the page count here.
+  optional int64 other_count = 7;
 }
 
 //
@@ -1274,6 +1536,10 @@ message CommitParams {
   ReplicaRequirement wait_for_replicas = 5;
   // Visibility wait deadline. Absent defaults to 30000; timeout never undoes commit.
   optional uint64 wait_for_replicas_timeout_ms = 6;
+  // Forces an immediate commit and waits for its incarnation to be visible in the bucket.
+  bool wait_for_bucket = 7;
+  // Absent defaults to 30000. Zero checks existing proof without requesting publication.
+  optional uint64 wait_for_bucket_timeout_ms = 8;
 }
 
 // Exactly one requirement is required, including an explicit count of zero.
@@ -1297,12 +1563,25 @@ message ReplicaResult {
   optional Outcome outcome = 3; // independent of local commit success
 }
 
+message BucketResult {
+  enum Outcome {
+    SATISFIED = 0;
+    TIMED_OUT = 1;
+    CANCELLED = 2;
+  }
+  // Latest generation proven visible for the incarnation, if any.
+  optional uint64 generation = 1;
+  optional Outcome outcome = 2; // independent of local commit success
+  string reason = 3; // on cancellation: removed, stopped, on hold, or shutting down
+}
+
 message CollectionCommit {
   // Durable snapshot identity, retained even if the replica wait fails.
   string commit = 1;
   ReplicaResult replicas = 2;
   // Local commit failure for this collection.
   Error error = 3;
+  BucketResult bucket = 4;
 }
 
 // Index or delete documents, with an optional commit.
@@ -1321,10 +1600,8 @@ message UpdateRequest {
   // is a no-op.
   repeated string delete_ids = 6;
 
-  // Skip overwrite/dedupe for faster indexing when incoming IDs are known to be
-  // unique and do not already exist in the collection.
-  // Default (false) overwrites any existing document with the same ID.
-  bool allow_dups = 7;
+  reserved 7;  // allow_dups, removed: a document with an id always replaces the
+               // live document with that id
 
   // If true, all documents in this request must be successfully indexed or none will be.
   // Processing stops at the first failing document: documents already indexed by this
@@ -1359,6 +1636,39 @@ message UpdateRequest {
   repeated string source_excludes = 14;
 }
 
+// Fetch documents by id. Runs as a search with one top_docs op, "docs", whose
+// query is an any_of term lookup on the id field, so it sees what searches
+// see (documents become visible when committed) and returns the search
+// response shape. Documents come back in index order; an id with no live
+// document is absent from the results.
+message GetRequest {
+  // Optional opaque identifier, echoed in the response for correlation.
+  string request_id = 1;
+  string collection = 2; // empty selects the default collection, "main"
+  // Ids to fetch, in their indexed form (a numeric id as its canonical string,
+  // "123"). At least one.
+  repeated string ids = 3;
+  // Returned fields, as TopDocs.fields; empty returns the default set, and a
+  // list without "id" gains it.
+  repeated string fields = 4;
+  // As SearchRequest.min_commit and min_commit_timeout_ms: wait until the
+  // collection has published this commit token (from an UpdateResponse).
+  string min_commit = 5;
+  optional uint64 min_commit_timeout_ms = 6;
+}
+
+// Delete documents by id: an update with only delete_ids.
+message DeleteRequest {
+  // Optional opaque identifier, echoed in the response for correlation.
+  string request_id = 1;
+  string collection = 2; // empty selects the default collection, "main"
+  // Ids to delete, in their indexed form. Deleting an id with no document is a
+  // no-op. At least one.
+  repeated string ids = 3;
+  // Commit parameters.  If present, this request will commit.
+  CommitParams commit = 4;
+}
+
 // The response to an update request.  In streaming mode the server sends exactly one
 // response per request.
 message UpdateResponse {
@@ -1383,14 +1693,17 @@ message UpdateResponse {
 
   // ids of documents that were successfully indexed, if return_ids was set to true in the
   // request.  In request order; failed documents are omitted (align against docs by
-  // skipping errors[].index).  A successfully indexed doc without a string/bytes id
-  // contributes an empty string.  Only meaningful when status is OK or PARTIAL; on a
-  // request-level ERROR the listed documents may have been rolled back.
+  // skipping errors[].index).  Numbers are in their canonical string form, and a document
+  // indexed without an id in a collection with SchemaDef.id_mode GENERATE reports its
+  // generated id.  A document indexed without an id (id_mode ALLOW_MISSING) contributes
+  // an empty string.  An id over 255 bytes is reported as given; it is indexed and
+  // returned by searches in its long_terms form unless the id field is stored.  Only meaningful when status is
+  // OK or PARTIAL; on a request-level ERROR the listed documents may have been rolled back.
   repeated string ids = 4;
 
   message DocError {
-    // the id of the failed document as given in the request (empty if absent or not a
-    // string/bytes value)
+    // the id of the failed document as given in the request, numbers in their canonical
+    // string form (empty if absent, null, or not a scalar)
     string id = 1;
 
     // position of the failed document within the request's document list
@@ -1424,6 +1737,7 @@ message UpdateResponse {
   // commit and replica wait. Excludes serializing, queueing, and sending the
   // response. HTTP NDJSON stream acknowledgments do not carry this field.
   uint64 took_us = 11;
+  BucketResult bucket = 12;
 }
 
 
@@ -1596,12 +1910,16 @@ message CreateCollectionRequest {
   // collection, since none serves the new one yet.
   ReplicaRequirement wait_for_replicas = 4;
   optional uint64 wait_for_replicas_timeout_ms = 5; // absent = 30000
+  // As CommitParams.wait_for_bucket.
+  bool wait_for_bucket = 6;
+  optional uint64 wait_for_bucket_timeout_ms = 7; // absent = 30000
 }
 
 message CreateCollectionResponse {
   string commit = 2; // exact snapshot published by creation
   string name = 1;
   ReplicaResult replicas = 3;
+  BucketResult bucket = 4;
 }
 
 message DeleteCollectionRequest {
@@ -1625,6 +1943,32 @@ message SwapCollectionsRequest {
   string tenant = 3;
 }
 message SwapCollectionsResponse { string a = 1; string b = 2; }
+
+// Divides a collection's committed documents among new collections of its
+// tenant. The source commits first and is not changed; updates it accepts
+// later are in no part. Segment files are linked rather than copied, so a part
+// has the source's schema and update versions. Either every part is created or
+// none is.
+message SplitCollectionRequest {
+  string from = 1;
+  repeated string to = 2; // part names, each free; or
+  uint32 parts = 3;       // with no `to`: this many parts named <from>_0, <from>_1, ...
+  string tenant = 4;
+  // Empty: each part receives whole segments, balanced by live documents.
+  // Otherwise the id or a string field: a document goes to part
+  // xxh3_64(value, seed 0) % parts, by its least value if it has several, and
+  // to the first part if it has none. Route later updates the same way.
+  string key = 5;
+}
+message SplitCollectionPart {
+  string name = 1;
+  uint64 docs = 2;     // live documents
+  uint32 segments = 3;
+}
+message SplitCollectionResponse {
+  string from = 1;
+  repeated SplitCollectionPart parts = 2;
+}
 
 // Names of every collection of one tenant, sorted. HTTP-only: GET or POST
 // /collections/_list (also GET /collections) for the caller's tenant, or
@@ -1669,6 +2013,22 @@ message StatsRequest {
   bool host = 8;
 }
 
+message BucketSyncStatus {
+  uint64 local_generation = 1;
+  uint64 bucket_generation = 2;
+  uint64 bytes_pending = 3;
+  optional double seconds_since_in_sync = 4;
+  string state = 5;
+  string last_error = 6;
+}
+
+// Removal of superseded files and deleted collections from the bucket, since start.
+message BucketCleanupStatus {
+  uint64 keys_removed = 1;
+  uint64 bytes_removed = 2;
+  string last_error = 3; // kept after a later success
+}
+
 message StatsResponse {
   reserved 3, 6, 7;
   reserved "indexing_ram", "storage_ram", "big_buffer_ram";
@@ -1688,6 +2048,13 @@ message StatsResponse {
   double duration_seconds = 13;
   // Node-wide checksum scrub counters; set when store.scrub-interval-s is.
   ScrubStats scrub = 14;
+  BucketSyncStatus bucket_sync = 16;
+  BucketCleanupStatus bucket_cleanup = 17;
+  // Node-wide dropped retirement hints on a direct bucket writer.
+  optional uint64 object_retirement_dropped = 18;
+  // Node scope only. Set when the previous process on this data directory did
+  // not shut down cleanly, until a later start follows a clean shutdown.
+  UncleanExitStats unclean_exit = 30;
 }
 
 // Cumulative duration histogram. counts[i] is the number of observations at or
@@ -1723,6 +2090,32 @@ message TransportStats {
   uint64 stream_pauses = 5;  // response producers paused by flow control
   uint64 connections = 6;    // HTTP only: live sessions, including idle keep-alive
   int64 io_threads = 7;      // HTTP only: running connection shard threads
+  // HTTP only: connections closed on accept past server.http.max-connections.
+  uint64 rejected_connections = 8;
+  // HTTP only: failed accepts (such as EMFILE), each retried after a backoff.
+  uint64 accept_errors = 9;
+  // HTTP only: connections closed waiting on the client for request headers
+  // (or a new connection's first bytes), a request body, or the next request.
+  uint64 header_timeouts = 10;
+  uint64 body_timeouts = 11;
+  uint64 idle_timeouts = 12;
+  // HTTP only: bytes reserved by buffered request bodies being read or served.
+  uint64 buffered_body_bytes = 13;
+  // HTTP only: requests refused with 503 at server.http.max-buffered-body-bytes.
+  uint64 buffered_body_rejections = 14;
+}
+
+// Updates admitted and not yet complete, against indexing.max-inflight-updates
+// and indexing.max-inflight-update-bytes. Past either limit a unary gRPC
+// Update fails with RESOURCE_EXHAUSTED, a buffered HTTP update gets 429, and
+// streams (gRPC UpdateStream, NDJSON) stop reading until there is room.
+message UpdateAdmissionStats {
+  int64 in_flight = 1;        // updates admitted and not yet complete
+  int64 in_flight_bytes = 2;  // their raw request bytes
+  int64 max_in_flight = 3;    // zero is unlimited
+  int64 max_bytes = 4;        // zero is unlimited
+  uint64 rejected = 5;        // unary gRPC and buffered HTTP updates refused
+  uint64 paused = 6;          // times a stream stopped reading for want of room
 }
 
 // Process-wide service counters since start. Counters reset on restart and
@@ -1740,12 +2133,14 @@ message ServiceStats {
   // The BLAS kernels selected for this CPU at startup: the OpenBLAS core name,
   // or "Accelerate" on macOS.
   string blas_core = 25;
+  // Node-wide update admission across both transports.
+  UpdateAdmissionStats update_admission = 64;
   bool read_only = 2;
   // Upper bounds, in seconds, of the request, search execution and index batch
   // histograms.
   repeated double request_duration_bounds = 3;
   // Upper bounds, in seconds, of the flush, commit, delete pass, merge,
-  // vector build and reader refresh histograms.
+  // vector build, reader refresh and reader wait histograms.
   repeated double background_duration_bounds = 4;
   TransportStats http = 5;
   TransportStats grpc = 6;
@@ -1771,7 +2166,12 @@ message ServiceStats {
   ActivityStats delete_pass = 22;
   ActivityStats merge = 16;
   ActivityStats vector_build = 17;
+  // Reader opens: on publication (commits, schema updates, replicated
+  // snapshots) and, when that open was skipped or failed, by a search.
   ActivityStats reader_refresh = 18;
+  // Searches that waited for another thread's reader open because the
+  // published reader did not satisfy their freshness_ms or min_commit.
+  ActivityStats reader_wait = 90;
   // The control executor (server.control_threads): administration, schema
   // changes, collection lifecycle, replication transfers and timers, and
   // detailed stats.
@@ -2031,6 +2431,44 @@ message ScrubStats {
   uint64 errors = 6;          // other file check errors; retried on the next pass
 }
 
+// A request that was running when the previous process died.
+message InflightRequestStats {
+  string kind = 1;        // search, update or admin
+  string transport = 2;   // grpc, http or internal
+  string phase = 3;       // queued, running or replying
+  string tenant = 4;
+  string collection = 5;
+  string request_id = 6;
+  // Search: "name:kind" per op; update: document and delete counts; admin:
+  // the operation. Truncated to 87 bytes.
+  string operation = 7;
+  int32 max_parallel = 8; // search only
+  uint64 started = 9;     // Unix milliseconds
+}
+
+// The previous process on this data directory did not shut down cleanly.
+// Read from the request table it kept in a file in the data directory, which
+// survives SIGKILL; see the operations guide, "Post-mortem".
+message UncleanExitStats {
+  // signal, uncaught_exception, oom_kill (the cgroup's oom_kill counter rose),
+  // memory_limit (memory was within 10% of the limit at the last sample), or
+  // unknown (killed without a report).
+  string cause = 1;
+  string detail = 2;
+  uint32 pid = 3;
+  string version = 4;
+  uint64 started = 5;          // Unix milliseconds
+  uint64 last_sample = 6;      // Unix milliseconds of the last memory sample; 0 if none
+  uint64 resident_bytes = 7;   // at the last sample
+  uint64 resident_peak_bytes = 8;
+  int64 cgroup_bytes = 9;      // -1 when unknown
+  int64 cgroup_max_bytes = 10; // -1 when unknown or unlimited
+  uint64 detected = 11;        // Unix milliseconds this process found the record
+  // Requests that were running past a full table, not listed below.
+  uint64 untracked = 12;
+  repeated InflightRequestStats requests = 13;
+}
+
 // Cached field metadata payload, excluding allocator overhead and unused
 // hash-table capacity.
 message FieldMetadataStats {
@@ -2196,6 +2634,7 @@ message CollectionStats {
   uint64 storage_ram_bytes = 6;
   // Set for a serving collection.
   CollectionActivityStats activity = 8;
+  BucketSyncStatus bucket_sync = 9;
 }
 
 // Engine work that reached this collection since it was opened. The node's
@@ -2262,6 +2701,9 @@ message IndexStats {
   // catch-up, deduplicated across owners. Included in the node indexing
   // reservation.
   uint64 retained_delete_bytes = 19;
+  // Writer only: merges started to reclaim the deletes of segments the merge
+  // policy no longer merges (MergePolicyDef.deletes_pct_allowed).
+  uint64 reclaim_merges = 21;
 }
 
 // Ids and generations that appear in filenames are reported in their
@@ -2289,6 +2731,9 @@ message SegmentStats {
   repeated AuxStats overlays = 13;
   uint64 bytes = 14;
   repeated RowSpaceStats spaces = 15; // non-root spaces; bytes already included in the segment
+  // Over half of a merge cap (MergePolicyDef): background merges no longer
+  // select it; deletes past deletes_pct_allowed rewrite it.
+  bool terminal = 16;
   // The index sort the segment's documents are in, as "field[:desc|:hilbert]
   // [:missing_first]" per key joined by commas; empty when they are in no
   // recorded order (a flushed segment not yet merged or sorted).
@@ -2655,20 +3100,26 @@ message FieldDef {
     LONG_RANGE = 18;   // int64 endpoints
     DOUBLE_RANGE = 19; // double endpoints
     DATE_RANGE = 20;   // DATE endpoints (epoch millis, ISO-8601 or date math)
+    SPARSE_VECTOR = 10; // learned sparse weights (SPLADE, BGE-M3)
+    // calendar date with no time of day (birthday, invoice date), stored like
+    // DATE as the epoch millis of UTC midnight. Ingest rejects any other
+    // instant; query literals, date math and range facets resolve in UTC and
+    // ignore time_zone, so a date never shifts into a neighbouring day.
+    LOCAL_DATE = 21;
   }
   optional FieldClass type = 2; // required unless inherited from parent
 
   // Index acceleration. Numeric Match/Range and geographic predicates can
-  // scan a column with NONE. Term queries on STRING/TEXT/ID/IP require MATCH;
-  // STRING columns alone do not provide term-query support.
+  // scan a column with NONE. Term queries on STRING/TEXT/ID/IP and
+  // SPARSE_VECTOR require MATCH.
   enum IndexMode {
     NONE = 0;    // no index
-    MATCH = 1;   // term index for STRING/TEXT/ID, including term ranges
+    MATCH = 1;   // term or dimension index
     RANGE = 2;   // numeric Match/Range, GEO_POINT or range-field predicates; requires column=true
   }
 
-  // Unset inherits, falling back to MATCH for STRING/TEXT/ID and NONE
-  // for other types. Other type/mode combinations are rejected.
+  // Unset inherits, falling back to MATCH for STRING/TEXT/ID/IP and
+  // SPARSE_VECTOR, and NONE for other types.
   optional IndexMode index = 3;
 
   optional bool column = 4;      // store values in a per-field column
@@ -2821,6 +3272,18 @@ message FieldDef {
   // term query. Verified hits score as the conjunction of their distinct
   // terms. Changes take effect at query time and need no reindex.
   optional bool stored_phrases = 32;
+
+  // TEXT, STRING and ID fields. BM25 term frequency saturation: a larger k1
+  // lets repeated terms keep adding score, 0 scores presence only. Must be
+  // finite and >= 0. Unset inherits, else 1.2. Read at query time, so a change
+  // applies to existing segments without reindexing.
+  optional float k1 = 33;
+
+  // TEXT only. BM25 length normalization: 0 ignores field length, 1 scales
+  // fully by length relative to the field average. Must be in [0, 1]. Unset
+  // inherits, else 0.75. Read at query time like k1. Fields that are combined
+  // by a multi_match in combined mode must share k1 and b to share a group.
+  optional float b = 34;
 }
 
 // Chunk settings for one stored-field group (a FieldDef stored_resource).
@@ -2923,7 +3386,7 @@ message SchemaDef {
   // REPLACE_ALL that omits them gets the defaults; redefining them incompatibly, or
   // defining a second ID-class field, is an error. _version_ is fixed and
   // retrieval-only: it returns the update version of the request that indexed
-  // each document, including allow_dups and documents without an ID.
+  // each document, including documents without an ID.
   map<string, FieldDef> fields = 1;
 
   // Abstract definitions, keyed by template name.  Never directly usable as a
@@ -2982,6 +3445,23 @@ message SchemaDef {
   // mode=replace_all keeps the current one unless the replacement names it.
   map<string, StoredResourceDef> stored_resources = 4;
 
+  // What a document without an id (absent, JSON null, or the empty string) does. Explicit ids are
+  // used as given (numbers in their canonical string form) and a document with
+  // an id replaces the live document with that id. Absent in a SET request
+  // keeps the current setting.
+  enum IdMode {
+    // The document is indexed without an id: it can be searched, but not
+    // fetched, overwritten or deleted by id.
+    ALLOW_MISSING = 0;
+    // The engine assigns a unique id (13 characters, Crockford base32 of a
+    // 64-bit snowflake: 41 bits of milliseconds since 2026-01-01, 10 bits of
+    // writer lifetime, 12 bits of sequence; string order is creation order).
+    // Generated ids are returned by return_ids.
+    GENERATE = 1;
+    // The document is rejected with a document error.
+    REQUIRE = 2;
+  }
+  optional IdMode id_mode = 9;
   // Selects a registered merge policy and its params. The default is "log"
   // with the node's --indexing.merge-factor. A request that supplies an unknown
   // policy or invalid param fails. A mode=set update that omits merge_policy
@@ -2989,14 +3469,49 @@ message SchemaDef {
   // with a warning and use the default policy. Changes apply to subsequent
   // merge decisions.
   MergePolicyDef merge_policy = 6;
+
+  // Makes the collection append-only: documents bring no ids and nothing is
+  // deleted, so no write ever looks up existing documents. Absent in a SET
+  // request keeps the current setting; present with enabled=false clears it.
+  // Documents indexed before it was enabled keep their ids. With id_mode
+  // GENERATE the engine still assigns ids, which needs no lookup; id_mode
+  // REQUIRE cannot be combined with it.
+  AppendOnly append_only = 8;
+  message AppendOnly {
+    bool enabled = 1;  // true makes the collection append-only; false clears it
+    enum IdPolicy {
+      REJECT_IDS = 0;  // a document with an id is rejected (a document error)
+      DROP_IDS = 1;    // the id is dropped and the document indexed without it
+    }
+    IdPolicy ids = 2;  // what happens to a document that carries an id
+  }
 }
 
-// A merge policy selection (SchemaDef.merge_policy).
+// A merge policy selection (SchemaDef.merge_policy) and the size limits the
+// collection's merges respect under any policy.
 message MergePolicyDef {
-  string name = 1;
+  string name = 1; // empty selects "log"
   // Typed params, read by the policy's maker. "log" takes merge_factor:
   // the number of same-level segments that merge into one (>= 2).
   map<string, Val> params = 2;
+  // Live bytes a background merge may produce (0 = unlimited). A segment over
+  // half of either cap takes no further part in log policy merges. Absent: the
+  // node's --indexing.merge-max-bytes* for the collection's kind, by default
+  // 1 GiB on a remote directory, else 32 GiB when the schema has a vector field,
+  // else 5 GiB. Bytes are the segment's own data files prorated by its live
+  // docs; shared stored source files do not count. For multi-TB collections,
+  // raise it to about the collection's live bytes / 128 (a power of two,
+  // 5 to 64 GiB) to keep the segment count near a hundred.
+  optional uint64 max_merged_segment_bytes = 3;
+  // Live docs a background merge may produce (0 = unlimited, at most
+  // 2147483647). Absent: the node's --indexing.merge-max-docs* for the
+  // collection's kind, by default 10M on a remote directory, else 8M with a
+  // vector field, else 50M.
+  optional uint64 max_merged_segment_docs = 4;
+  // A segment no longer merged by the policy is rewritten once more than this
+  // percent of its docs are deleted (1 to 100; 100 never rewrites). Absent:
+  // 20. Not applied on a remote directory yet.
+  optional uint32 deletes_pct_allowed = 5;
 }
 
 message SchemaRequest {
@@ -3019,6 +3534,9 @@ message SchemaRequest {
   // Updates only: as CommitParams.wait_for_replicas.
   ReplicaRequirement wait_for_replicas = 5;
   optional uint64 wait_for_replicas_timeout_ms = 6; // absent = 30000
+  // Updates only: as CommitParams.wait_for_bucket.
+  bool wait_for_bucket = 7;
+  optional uint64 wait_for_bucket_timeout_ms = 8; // absent = 30000
 }
 
 message SchemaResponse {
@@ -3028,4 +3546,5 @@ message SchemaResponse {
   // Settings a schema update dropped without naming them, e.g.
   // "index_sort_cleared" when a REPLACE_ALL omits the current index_sort.
   repeated Warning warnings = 4;
+  BucketResult bucket = 5;
 }

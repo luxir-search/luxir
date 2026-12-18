@@ -11,19 +11,31 @@ credentials. Administration and snapshot routes may name another tenant under
 
 ## Endpoints
 
+Search, update, `GET /`, `/health`, the collection and tenant lists, and
+schema reads are on the data listener (port 9400). Collection create, rename,
+swap and delete, schema writes, `_stats`, `/metrics`, `_snapshot` and
+`/_replication` routes are on the admin listener (port 9402); the data
+listener answers them with 404 `wrong_listener`. See
+[Network ports and security](operations.md#network-ports-and-security).
+
 | Method and path | Purpose |
 |---|---|
 | `GET /` | Binary version, full source commit hash, and CPU target. |
 | `GET /health` | Process liveness. |
 | `GET` or `POST /collections/{collection}/_search` | Search; URL request fields and optional POST JSON body, chunked NDJSON response. |
 | `POST /collections/{collection}/_update` | Bounded JSON update or unbounded NDJSON ingest. |
+| `GET /collections/{collection}/_doc/{id}` | Fetch one document by ID, in the search response shape. See [Get by ID](indexing.md#get-by-id). |
+| `POST /collections/{collection}/_mget` | Fetch documents by ID (`{"ids":[...],"fields":[...]}`). |
+| `DELETE /collections/{collection}/_doc/{id}` | Delete one document by ID; takes the `_update` URL options such as `commit=true`. |
+| `POST /collections/{collection}/_delete` | Delete documents by ID (`{"ids":[...]}`). See [Delete by ID](indexing.md#delete-by-id). |
 | `GET /collections/{collection}/_schema` | Read the authored schema. |
 | `GET /collections/{collection}/_schema?view=resolved` | Read physical representations, bindings, and conservative schema coverage; HTTP only. |
-| `POST /collections/{collection}/_schema` | Set definitions or replace the schema; `wait_for_replicas` waits for [followers](replication.md#2-commit-and-wait-for-followers). |
+| `POST /collections/{collection}/_schema` | Set definitions or replace the schema; `wait_for_replicas` waits for [followers](replication.md#2-commit-and-wait-for-followers), `wait_for_bucket` for the [bucket](operations.md#bucket-sync-experimental). |
 | `GET /collections/_list` (or `POST`) | List collection names; `GET /collections` is a synonym. |
-| `POST /collections/_create` (or `PUT`) | Create a collection; body `{"name": "...", "schema": {...}}`; `wait_for_replicas` waits for [followers](replication.md#2-commit-and-wait-for-followers). |
+| `POST /collections/_create` (or `PUT`) | Create a collection; body `{"name": "...", "schema": {...}}`; `wait_for_replicas` waits for [followers](replication.md#2-commit-and-wait-for-followers), `wait_for_bucket` for the [bucket](operations.md#bucket-sync-experimental). |
 | `POST /collections/_rename` | Rename one collection; body `{"from":"old","to":"new"}`. The destination must be free. |
 | `POST /collections/_swap` | Exchange two collection names in one catalog update; body `{"a":"live","b":"staging"}`. |
+| `POST /collections/_split` | Divide a collection's committed documents among new collections; body `{"from":"big","parts":4}` or `{"from":"big","to":["a","b"]}`, optionally with a routing `"key"`. See [Splitting a collection](operations.md#splitting-a-collection). |
 | `POST /collections/_delete` | Delete a collection and its stored data; body `{"name": "..."}`. |
 | `GET /_stats` | Node statistics: service activity and memory by default; `collections`, `files`, `segments`, `system` and `host` opt in to costlier sections; `format=prometheus` renders Prometheus text. See [Stats and monitoring](operations.md#stats-and-monitoring). |
 | `GET /metrics` | The node's Prometheus scrape: `_stats` rendered as Prometheus text, with `collections` and `system` on by default. |
@@ -31,7 +43,7 @@ credentials. Administration and snapshot routes may name another tenant under
 | `GET /collections/{collection}/_snapshot` | Pin the current snapshot for copying; see [Replication](replication.md). |
 | `GET /collections/{collection}/_snapshot/files/{name}` | One file of a pinned snapshot. |
 | `GET /tenants` | Tenants that own a collection. |
-| `/tenants/{tenant}/collections/...` | The administration and snapshot routes above (`_list`, `_create`, `_delete`, `_rename`, `_swap`, `_schema`, `_stats`, `_snapshot`) for a named tenant; `GET /tenants/{tenant}/_stats` covers that tenant. |
+| `/tenants/{tenant}/collections/...` | The administration and snapshot routes above (`_list`, `_create`, `_delete`, `_rename`, `_swap`, `_split`, `_schema`, `_stats`, `_snapshot`) for a named tenant; `GET /tenants/{tenant}/_stats` covers that tenant. |
 | `GET /_replication/watch`, `POST /_replication/installed`, `GET /_replication/status` | Replication discovery, acknowledgments and status; see [Replication](replication.md). |
 
 Collection names occupy one URL path component. Names beginning with `_` are
@@ -258,16 +270,22 @@ when supplied in the body or as a URL parameter.
 
 | `kind` | HTTP status | Meaning |
 |---|---|---|
-| `invalid_request` | 400 (405 for `method_not_allowed`) | The request as written cannot be served. |
+| `invalid_request` | 400 (405 for `method_not_allowed`, 408 for `request_timeout`) | The request as written cannot be served. |
 | `not_found` | 404 | The route or the collection does not exist. |
 | `already_exists` | 409 | Creating a collection that already exists. |
 | `failed_precondition` | 403 (409 for `commit_incarnation_mismatch`) | The node's state forbids the operation, such as `--read-only`. |
 | `resource_exhausted` | 429 (413 for `request_too_large`) | A size or memory ceiling was exceeded. |
-| `unavailable` | 503 | The collection exists but cannot serve: it is being deleted or failed to load. |
+| `unavailable` | 503 | The collection exists but cannot serve: it is being deleted or failed to load, or the node is buffering too many request bodies (`buffered_body_limit`, with `Retry-After`). |
 | `internal` | 500 | A server-side failure the request did not cause. |
 
 A failure detected before output returns the kind's HTTP status and this
 body. A wrong method on a known path returns `405` with an `Allow` header.
+
+A buffered `_update` that arrives while the node has too many updates in
+flight returns `429` with `Retry-After: 1` and code `too_many_updates`; nothing
+in it was applied, so retry it after the delay. An NDJSON `_update` stream is
+never refused for load: it stops reading until there is room. See
+[Update admission](operations.md#update-admission).
 
 Once a chunked response has begun, its HTTP status cannot change, so a search
 that fails after output starts arrives with HTTP 200 as the final NDJSON line in
@@ -299,8 +317,21 @@ warnings declared before a failure ride along with the error.
 
 ## Connection and security boundary
 
-HTTP/1.1 keep-alive and request streaming are supported. A configured nonzero
-HTTP port currently binds all interfaces, and the server has no TLS,
-authentication, authorization, CORS policy, or tenant permission layer. Do not
-expose it directly to an untrusted network. See
-[Operating Luxir](operations.md#network-ports-and-security).
+HTTP/1.1 keep-alive and request streaming are supported, over plain HTTP or
+HTTPS (`--tls.cert` and `--tls.key`; see [Security](security.md)). Listeners
+bind `127.0.0.1` unless `--server.host` and `--server.admin.host` say
+otherwise. The server has no authentication, authorization, CORS policy, or
+tenant permission layer. Do not expose it directly to an untrusted network.
+See [Operating Luxir](operations.md#network-ports-and-security).
+
+The server closes a
+connection that waits too long on its client: 10 s for request headers (or a
+new connection's first bytes), 30 s without body bytes, and 60 s idle between
+keep-alive requests. Time the server spends executing a request, waiting for a
+commit, or pausing an NDJSON stream for backpressure never counts, so a long
+stream that keeps sending is not cut. A client that holds a stream open while
+it prepares more records should send them at least every 30 s. Past
+`--server.http.max-connections` new connections are closed on accept; a
+buffered body that would exceed the node's buffered body budget gets `503` and
+`Retry-After` before it is read. See
+[HTTP connection limits](operations.md#http-connection-limits).

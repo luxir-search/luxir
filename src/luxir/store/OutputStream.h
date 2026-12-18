@@ -130,6 +130,7 @@ class OutputStream {
 
   friend class RAMFile;
   friend class SizedRAMFile;
+  friend class ObjectFile;
   friend class FSFile;
 
   // the associated File object controls the lifetime of the buffer
@@ -425,6 +426,14 @@ public:
   void appendTo(OutputStream& out) const {
     for (const auto& buffer : buffers) {
       out.write(buffer.data.get(), buffer.used);
+    }
+  }
+
+  /// Visits the written bytes in order, one buffer at a time. Flush the
+  /// stream writing to this file first.
+  void forEachBuffer(auto&& visit) const {
+    for (const auto& buffer : buffers) {
+      if (buffer.used) visit(std::string_view(buffer.data.get(), buffer.used));
     }
   }
 

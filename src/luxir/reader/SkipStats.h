@@ -23,6 +23,38 @@ struct SkipStats {
 
   static inline bool enabled = false;
 
+  enum class Collector { COUNT_WINDOWS, SCORE_WINDOWS, PULL };
+  struct CollectorSelection {
+    int32_t segment;
+    int32_t maxDoc;
+    Collector collector;
+  };
+  struct ConjunctionSelection {
+    int32_t segment;
+    int64_t leadCost;
+    size_t clauses;
+    int route; // A negative route denotes the pull conjunction.
+  };
+  static inline int32_t collectingSegment = -1;
+  static inline bool trackAdvanceDfs = false;
+  static inline std::array<int32_t, 16> advanceDfs{};
+  static inline size_t advanceDfCount = 0;
+
+  static void countAdvance(int32_t df) {
+    ++advanceCalls;
+    if (!trackAdvanceDfs || advanceDfCount == advanceDfs.size()) return;
+    for (size_t i = 0; i < advanceDfCount; ++i) {
+      if (advanceDfs[i] == df) return;
+    }
+    advanceDfs[advanceDfCount++] = df;
+  }
+
+  // Catalog probes and words allocated for segment membership in weight planning.
+  static inline int64_t catalogVisits = 0;
+  static inline int64_t segmentMaskWords = 0;
+  static inline int64_t proofMemoEntries = 0;
+  static inline int64_t proofFrames = 0;
+
   // Calls to TermsEnum::seek(), including unsuccessful seeks.
   static inline int64_t termDictionarySeeks = 0;
 
@@ -384,6 +416,7 @@ struct SkipStats {
   static inline int64_t numericPredicateScanArms = 0;
   static inline int64_t numericPredicateClassifiedBlocks = 0;
   static inline int64_t numericPredicateProofIndexes = 0;
+  static inline int64_t numericPartRounds = 0;
   static inline int64_t rangeFacetPointsArms = 0;
   // Range facet zones (blocks or leaves) counted whole, without a decode.
   static inline int64_t rangeFacetZoneRuns = 0;
@@ -443,6 +476,9 @@ struct SkipStats {
   static void reset() {
     rowOperationRows = rowOperationLeafPlans = 0;
     docBlocksDecoded = 0;
+    catalogVisits = 0;
+    segmentMaskWords = 0;
+    proofMemoEntries = proofFrames = 0;
     termDictionarySeeks = 0;
     collapseDocsVisited = 0;
     ownershipReverseReads = 0;
@@ -721,6 +757,7 @@ struct SkipStats {
     numericPredicateScanArms = 0;
     numericPredicateClassifiedBlocks = 0;
     numericPredicateProofIndexes = 0;
+    numericPartRounds = 0;
     rangeFacetPointsArms = 0;
     rangeFacetZoneRuns = 0;
     rangeFacetZoneDomainRuns = 0;

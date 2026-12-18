@@ -8,7 +8,7 @@
 #include "luxir/reader/SegmentCore.h"
 #include "luxir/reader/DocsEnum.h"
 #include "luxir/reader/PosEnum.h"
-#include "luxir/query/ImpactsIndex.h"
+#include "luxir/query/TermQuery.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -338,6 +338,89 @@ TEST_F(PostingsGroupTableTest, warmedGroupsTightenSuffixBounds) {
   ASSERT_GT(first, third);
   EXPECT_EQ(std::max(second, third), index.maxGroupImpactFrom(1));
   EXPECT_LT(index.maxImpactFrom(32), first);
+}
+
+TEST_F(PostingsGroupTableTest, linearScoresAndImpacts) {
+  constexpr int32_t blockSize = Postings::DOCS_BLOCK_SIZE;
+  constexpr int32_t groupSize = DocsEnumMeta::L1_DOCS;
+  constexpr int32_t count = 2 * groupSize + blockSize + 17;
+  constexpr uint16_t codes[] = {0x0001, 0x03ff, 0x3c01, 0x4200, 0x7bff};
+  constexpr float weights[] = {0x1p-24f, 0x1.ff8p-15f, 1.0009765625f, 3.0f, 65504.0f};
+  constexpr float boost = 0.37f;
+  auto weightIndex = [](int32_t doc) {
+    return doc % blockSize == 1 ? 1 + (doc / blockSize) % 2 + doc / groupSize : 0;
+  };
+
+  PostingsWriter postings(dir, 0, 1, count);
+  {
+    TextWriter writer(postings);
+    auto& field = postings.addField(SpaceOrdinal::ROOT, "f");
+    field.header.type = FieldType::TEXT;
+    field.header.flags = FieldType::INDEX_DOCS_FREQS | FieldType::OMIT_NORMS;
+    writer.startField(field.space, field);
+    TermRef term(pool, "weighted");
+    writer.startTerm(term);
+    for (int32_t doc = 0; doc < count; doc++) writer.addDoc(doc, codes[weightIndex(doc)]);
+    writer.endTerm(term);
+    field.setPostings(writer.endField());
+    writeFieldPresence(postings, field, std::views::iota(0, count));
+  }
+  writeUnversionedRuns(postings);
+  postings.finish();
+  SegmentCore core(dir, 0, 1);
+  auto& reader = core.rootReader();
+  TermsEnum terms(pool, reader, *reader.fieldInfo("f"));
+  ASSERT_TRUE(terms.seek("weighted"));
+  DocsFreqEnum scalarDocs(terms), blockDocs(terms);
+  ASSERT_TRUE(scalarDocs.hasTermImpacts());
+  Similarity::FeatureScorer linear;
+  TermQuery::Scorer scalar(pool, scalarDocs, nullptr, &linear, boost);
+  TermQuery::Scorer bulk(blockDocs, nullptr, &linear, boost);
+
+  ASSERT_TRUE(scalar.hasImpacts());
+  auto& impacts = scalar.impacts;
+  std::vector<float> blockMax((size_t) impacts.blockCount());
+  std::vector<float> groupMax((size_t) impacts.numGroups());
+  int32_t docs[blockSize];
+  float scores[blockSize];
+  for (int32_t base = 0; base < count; base += blockSize) {
+    int32_t size = std::min(blockSize, count - base);
+    ASSERT_EQ(size, bulk.fillScoreBlock(docs, scores, blockSize, PostingsReader::END));
+    for (int32_t i = 0; i < size; i++) {
+      int32_t doc = base + i;
+      float expected = boost * weights[weightIndex(doc)];
+      ASSERT_EQ(doc, scalar.next());
+      ASSERT_EQ(doc, docs[i]);
+      ASSERT_EQ(expected, scalar.score()) << doc;
+      ASSERT_EQ(expected, scores[i]) << doc;
+      auto& blockBound = blockMax[(size_t) doc / blockSize];
+      auto& groupBound = groupMax[(size_t) doc / groupSize];
+      blockBound = std::max(blockBound, expected);
+      groupBound = std::max(groupBound, expected);
+    }
+  }
+  EXPECT_EQ(*std::max_element(groupMax.begin(), groupMax.end()),
+            scalar.getMaxScore(PostingsReader::END));
+  for (int32_t g = 0; g < impacts.numGroups(); g++) {
+    EXPECT_FALSE(impacts.groupParsed(g));
+    EXPECT_EQ(groupMax[(size_t) g], impacts.maxGroupImpactInRange(g, g));
+  }
+  for (int32_t b = 0; b < impacts.blockCount(); b++) {
+    EXPECT_EQ(blockMax[(size_t) b], impacts.impact(b));
+  }
+}
+
+TEST_F(PostingsGroupTableTest, positiveBinary16Codes) {
+  EXPECT_EQ(0x0001, encodePositiveBinary16(0x1p-40));
+  EXPECT_EQ(0x7bff, encodePositiveBinary16(MAX_BINARY16));
+  EXPECT_EQ(1.0009765625f, decodeBinary16(encodePositiveBinary16(1.000488281251)));
+  float previous = 0.0f;
+  for (uint16_t code = 1; code <= 0x7bff; code++) {
+    float decoded = decodeBinary16(code);
+    ASSERT_GT(decoded, previous) << code;
+    ASSERT_EQ(code, encodePositiveBinary16(decoded));
+    previous = decoded;
+  }
 }
 
 TEST_F(PostingsGroupTableTest, groupFrontiersAndCachedIntervals) {

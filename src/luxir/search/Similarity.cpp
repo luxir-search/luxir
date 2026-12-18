@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "Similarity.h"
+#include <limits>
 
 namespace luxir {
 
@@ -32,8 +33,14 @@ constinit const std::array<float, 256> SmallFloat::byteToLength{
 
 Similarity::BM25Scorer::BM25Scorer(float boost, float k1, float b, float idf, float avgdl,
                                  bool hasNorms)
-  : weight(boost*idf), boost(boost), k1(k1), b(b), idf(idf), avgdl(avgdl)
+  : TermScorer(Kind::BM25), weight(boost*idf), boost(boost), k1(k1), b(b), idf(idf), avgdl(avgdl)
 {
+  // k1 = 0 scores presence only. Filled directly: for a tiny avgdl,
+  // length / avgdl overflows and 0 * infinity would give NaN.
+  if (k1 == 0.0f) {
+    invNorm.fill(std::numeric_limits<float>::infinity());
+    return;
+  }
   if (!hasNorms) {
     invNorm.fill(1.0f / k1);
     return;

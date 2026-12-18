@@ -16,7 +16,7 @@ namespace luxir::test {
 
 class StrictReadObserver {
 public:
-  std::atomic<uint64_t> sourceReads = 0;
+  std::atomic<uint64_t> sourceReads = 0, sourceCalls = 0, sourceBytes = 0;
   std::atomic<uint64_t> pins = 0, rounds = 0, ledgers = 0;
   std::mutex mutex;
   std::function<void(std::span<const cache::CacheRead>)> observe;
@@ -45,6 +45,10 @@ class ObservedCore final : public cache::CacheCore {
     Shape shape() const override { return inner->shape(); }
     void read(std::span<const ReadOp> ops, ReadDone done) noexcept override {
       observer->sourceReads += ops.size();
+      ++observer->sourceCalls;
+      uint64_t bytes = 0;
+      for (const auto& op : ops) bytes += op.length;
+      observer->sourceBytes += bytes;
       inner->read(ops, std::move(done));
     }
   };
@@ -70,19 +74,22 @@ public:
     ++observer->pins;
     return inner->tryPin(ledger, file, extent, kind);
   }
-  void submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
-      std::span<const cache::CacheRead> advisory, cache::CacheDone done) noexcept override {
+  cache::SubmitResult submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
+      std::span<const cache::CacheRead> advisory, std::span<cache::CacheResult> results, RequestControl* caller,
+      const ReadContextPtr& context) noexcept override {
     try {
       ++observer->rounds;
       std::lock_guard lock(observer->mutex);
       if (observer->observe) observer->observe(required);
       if (observer->advice && !advisory.empty()) observer->advice(advisory);
+    } catch (const RequestInterrupted& stop) {
+      if (!caller) return {{}, std::current_exception()};
+      caller->taskFailed(stop);
+      return {{}, {}, caller->latchedReason()};
     } catch (...) {
-      auto error = std::current_exception();
-      for (size_t i = 0; i < required.size(); ++i) done(i, {}, error);
-      return;
+      return {{}, std::current_exception()};
     }
-    inner->submit(ledger, required, advisory, std::move(done));
+    return inner->submit(ledger, required, advisory, results, caller, context);
   }
   void adopt(cache::Ledger& parent, cache::Ledger& round) noexcept override { inner->adopt(parent, round); }
   void release(cache::Ledger& ledger) noexcept override { inner->release(ledger); }
@@ -90,7 +97,8 @@ public:
 }
 
 StrictStorageCounters::StrictStorageCounters(uint64_t chunkBytes, double mergeAmplification, bool headroom,
-                                             std::shared_ptr<AllocationAccount> account)
+                                             std::shared_ptr<AllocationAccount> account,
+                                             std::shared_ptr<AllocationAccount> metadata)
     : allocations(account ? std::move(account) : std::make_shared<StrictAllocations>()),
       observer(std::make_shared<StrictReadObserver>()) {
   constexpr uint64_t budget = 256ULL << 20;
@@ -101,7 +109,7 @@ StrictStorageCounters::StrictStorageCounters(uint64_t chunkBytes, double mergeAm
     options.mergeAmplification = mergeAmplification;
     options.capacityBytes = budget;
     options.reclaimReserveBytes = 0;
-    core = std::make_shared<cache::RangeCache>(options, allocations);
+    core = std::make_shared<cache::RangeCache>(options, metadata ? std::move(metadata) : allocations);
   } else core = makeReferenceCacheCore(budget, chunkBytes, allocations);
   engine = core;
   core = std::make_shared<ObservedCore>(std::move(core), observer);
@@ -110,6 +118,8 @@ std::shared_ptr<InputFile> StrictStorageCounters::image(std::shared_ptr<ReadSour
   return std::make_shared<InputFile>(core, std::move(source), allocations);
 }
 uint64_t StrictStorageCounters::sourceReads() const { return observer->sourceReads.load(); }
+uint64_t StrictStorageCounters::sourceCalls() const { return observer->sourceCalls.load(); }
+uint64_t StrictStorageCounters::sourceBytes() const { return observer->sourceBytes.load(); }
 StrictStorageCounters::ReadCounts StrictStorageCounters::readCounts() const {
   return {observer->pins.load(), observer->rounds.load(), observer->ledgers.load()};
 }
@@ -252,14 +262,7 @@ class StrictInputFile : public InputFile {
   std::shared_ptr<StrictFileState> state;
 
   void checkRead(ReadExtent extent, PartKind kind) const override {
-    bool metadata = false;
-    switch (kind) {
-      case PartKind::HEADER: case PartKind::CATALOG: case PartKind::CONTROL:
-      case PartKind::TERM_OFFSETS: case PartKind::TERM_TRIE: case PartKind::COLUMN_INDEX:
-      case PartKind::POINTS_INDEX: case PartKind::STORED_INDEX: case PartKind::ID_FILTER:
-      case PartKind::VERSIONS: metadata = true; break;
-      default: break;
-    }
+    bool metadata = isMetadata(kind);
     state->checkClass(extent.offset(), extent.length(), metadata);
     if (state->readsWholeFile(extent.offset(), extent.length(), extent.fileSize())) state->wholeFile();
     state->checked(extent, kind, metadata);

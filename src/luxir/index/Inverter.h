@@ -172,6 +172,9 @@ public:
   // Record an explicit delete-by-id. Routes through IdHandler's delete hash
   // so all deletes end up as sorted lists after flush.
   void deleteId(std::string_view id, uint64_t version);
+  // Indexes an engine-generated id for the current document. Generated ids are
+  // new by construction, so no older document is looked up or replaced.
+  void indexGeneratedId(std::string_view id);
   size_t retainedDeleteBytes() const;
   size_t deleteCount() const;
 
@@ -271,6 +274,13 @@ public:
     }
 
     virtual void flush(Inverter &inverter) = 0;
+
+    // Text handlers of a stored field record position checkpoints per
+    // document; the field's input handler stores them beside its value.
+    virtual void recordCheckpoints() {}
+    virtual void storeCheckpoints(Inverter& inverter, StoredFieldsWriter& writer) {
+      unused(inverter, writer);
+    }
 
     // Extra (non-pool) RAM accounting. A handler that holds memory outside the
     // inverter's pool tracks its current such size and calls accountExtraRam once

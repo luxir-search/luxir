@@ -13,6 +13,9 @@ namespace luxir::test {
 // Unset keeps the existing benchmark fixture; selected modes reopen the same immutable snapshot.
 std::string_view benchmarkReadMode();
 
+// Persist the fixture's segment layout across writer reopen and benchmark cells.
+void setBenchmarkSnapshotSchema(Collection& collection, api::SchemaDef schema = {});
+
 class BenchmarkReadIndex {
   std::filesystem::path temporary;
   std::shared_ptr<StorageMemory> node;
@@ -39,12 +42,12 @@ public:
 // Use the actual request entitlement, with fresh pins for each query, also in the direct baseline.
 class BenchmarkReadRequest {
   std::optional<LocalReqHandle> request;
-  std::optional<ReadScopeBinding> binding;
+  std::optional<ReadFrameBinding> binding;
 public:
   BenchmarkReadRequest() {
     if (!benchmarkReadMode().empty()) {
       request.emplace(localReq(LuxirTest::luxirNode->getSearchEngine()));
-      binding.emplace(&(*request)->readScope);
+      binding.emplace(ReadFrame{&(*request)->readScope, &(*request)->control});
     }
   }
 };

@@ -41,9 +41,8 @@ public:
   // A root's exact exclusions are intrinsic to the query, so every exact walk may use them.
   bool childProvenEmpty(const Query& query) const {
     if (!exact || !planning.pruning) return false;
-    const auto& memberships = planning.pruning->membershipMemo;
-    auto child = memberships.find({&planning, &query});
-    if (child == memberships.end() || !child->second.mask.excludedExactly((size_t)ord)) return false;
+    auto* mask = planning.pruning->findMask(query, planning);
+    if (!mask || !mask->excludedExactly((size_t)ord)) return false;
     prove("child proved empty by its dictionary facts");
     return true;
   }

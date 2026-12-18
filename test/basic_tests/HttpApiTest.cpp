@@ -25,6 +25,7 @@
 #include "test/TaskSpawnCounter.h"
 #include "test/HttpReq.h"
 #include "test/SchemaBuilder.h"
+#include "test/SignalGate.h"
 #include "luxir/api/build.h"
 #include "luxir/reader/Postings.h"
 #include "luxir/schema/Schema.h"
@@ -399,6 +400,26 @@ TEST_F(HttpApiTest, prettySearchError) {
   EXPECT_EQ("application/json", res[http::field::content_type]);
   expectJsonObject(res.body(), true);
   EXPECT_NE(std::string::npos, res.body().find("\"error\":"));
+}
+
+TEST_F(HttpApiTest, matchAnalyzer) {
+  ASSERT_TRUE(helper.index(flatdoc("id", "a1", "title_un", "Pony"), UpdateMessage::COMMIT).success);
+  auto search = [&](std::string_view analyzer) {
+    return httpRequest(port(), http::verb::post, "/collections/main/_search",
+        std::string(R"({"query":{"match":{"title_un":"PONIES","analyzer":")") +
+            std::string(analyzer) + R"("}}})");
+  };
+  auto res = search("english");
+  ASSERT_EQ(200, res.result_int()) << res.body();
+  EXPECT_NE(std::string::npos, res.body().find("\"a1\"")) << res.body();
+  res = search("standard");
+  ASSERT_EQ(200, res.result_int()) << res.body();
+  EXPECT_EQ(std::string::npos, res.body().find("\"a1\"")) << res.body();
+  res = search("title_un");
+  ASSERT_EQ(400, res.result_int()) << res.body();
+  EXPECT_NE(std::string::npos, res.body().find("unknown_analyzer")) << res.body();
+  EXPECT_NE(std::string::npos, res.body().find("unknown analyzer 'title_un'")) << res.body();
+  EXPECT_NE(std::string::npos, res.body().find("valid analyzers: ")) << res.body();
 }
 
 TEST_F(HttpApiTest, prettyNdjsonIngest) {
@@ -896,6 +917,30 @@ TEST_F(HttpApiTest, searchMinScore) {
   const std::string match = R"({"match":{"title_w":"cutoff"}})";
   EXPECT_NE(search(match, "0").find(R"("found":3)"), std::string::npos);
   EXPECT_NE(search(match, "1000.0").find(R"("found":0)"), std::string::npos);
+}
+
+// Elasticsearch-style "_name" on query clauses: each hit lists the named
+// clauses it matches, or maps them to their scores.
+TEST_F(HttpApiTest, searchNamedQueries) {
+  auto update = httpRequest(port(), http::verb::post, "/collections/main/_update",
+      R"({"docs":[{"id":"nq1","title_w":"named red"},)"
+      R"({"id":"nq2","title_w":"named blue"}],"commit":{}})");
+  ASSERT_EQ(200, update.result_int()) << update.body();
+  auto search = [&](const std::string& extra) {
+    auto res = httpRequest(port(), http::verb::post, "/collections/main/_search",
+        R"({"query":{"boolean":{"required":[{"match":{"title_w":"named"},"_name":"base"}],)"
+        R"("optional":[{"match":{"title_w":"red"},"_name":"red","boost":2}]}},)"
+        R"("sort":"id asc","fields":["id"],"get_matched_queries":true)" + extra + "}");
+    EXPECT_EQ(200, res.result_int()) << res.body();
+    return res.body();
+  };
+  auto names = search("");
+  EXPECT_NE(names.find(R"("id":"nq1","_matched_queries_":["base","red"])"), std::string::npos)
+      << names;
+  EXPECT_NE(names.find(R"("id":"nq2","_matched_queries_":["base"])"), std::string::npos) << names;
+  auto scores = search(R"(,"include_named_queries_score":true)");
+  EXPECT_NE(scores.find(R"("_matched_queries_":{"base":)"), std::string::npos) << scores;
+  EXPECT_NE(scores.find(R"(,"red":)"), std::string::npos) << scores;
 }
 
 // No "fields" in the request: every retrievable field of each hit comes back
@@ -1748,7 +1793,7 @@ TEST_F(HttpApiTest, ndjsonPipelinedMatchesSerialIncludingOverwrites) {
 
     static constexpr int kIds = 12;
     static constexpr int kRounds = 20;
-    std::string overwriteBody = R"({"_update_":{"allow_dups":false}})" "\n";
+    std::string overwriteBody = R"({"_update_":{}})" "\n";
     for (int round = 0; round < kRounds; round++) {
       for (int id = 0; id < kIds; id++) {
         overwriteBody += R"({"id":"overwrite-)" + std::to_string(id) +
@@ -1832,7 +1877,50 @@ TEST_F(HttpApiTest, ndjsonPipelinedInputFailureDrainsSubmittedPrefix) {
   localServer.shutdown();
 }
 
-// Batches complete in stream order, but a batch frees its admission slot once
+TEST_F(HttpApiTest, ndjsonMalformedBatchReportsLaterBatchesThatFinishedFirst) {
+  LuxirConfig config;
+  config.server.workers = 4;
+  config.ingest.stream_batch_docs = 1;
+  config.ingest.max_inflight_batches = 2;
+  LuxirNode node(config);
+  CollectionHelper docs(node);
+  HttpServer localServer(node, 2, 0);
+  localServer.start();
+
+  // Keep the body open. EOF would install a barrier that already drains all results.
+  net::io_context ioc;
+  beast::tcp_stream stream(ioc);
+  stream.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), (unsigned short)localServer.getPort()));
+  std::string header =
+      "POST /collections/main/_update HTTP/1.1\r\n"
+      "Host: 127.0.0.1\r\n"
+      "Content-Type: application/x-ndjson\r\n"
+      "Transfer-Encoding: chunked\r\n\r\n";
+  net::write(stream, net::buffer(header));
+
+  SignalGate first("httpBatchIndexing", 1);
+  writeRawHttpChunk(stream, R"({"id":"bad","title_w":})" "\n");
+  ASSERT_TRUE(first.wait());
+  // The shard releases the second batch's body when it receives its completion.
+  SignalGate second("httpBatchBodyDestroyed");
+  writeRawHttpChunk(stream, R"({"id":"good"})" "\n");
+  ASSERT_TRUE(second.wait());
+  first.open();
+
+  beast::flat_buffer buffer;
+  http::response<http::string_body> response;
+  beast::error_code readError;
+  stream.expires_after(std::chrono::seconds(10));
+  http::async_read(stream, buffer, response, [&](beast::error_code ec, std::size_t) { readError = ec; });
+  ioc.run();
+  ASSERT_FALSE(readError) << readError.message();
+  ASSERT_EQ(400, response.result_int()) << response.body();
+  EXPECT_NE(std::string::npos, response.body().find("docs_indexed_so_far=1")) << response.body();
+  docs.commit();
+  EXPECT_EQ(1, docs.getIndexWriter()->snapshots.readers.getReader()->liveDocs());
+}
+
+// Results are folded in stream order, but a batch frees its admission slot once
 // it is indexed: a stalled batch must not hold back the batches behind it.
 TEST_F(HttpApiTest, ndjsonStalledBatchDoesNotHoldBackLaterBatches) {
   LuxirConfig config;
@@ -2469,7 +2557,7 @@ TEST_F(HttpApiTest, ndjsonUpdateControlDecodesFullRequestAndInlineDeletes) {
   ASSERT_EQ(200, seed.result_int()) << seed.body();
 
   std::string body =
-      R"({"_update_":{"allow_dups":true,"return_ids":true}})" "\n"
+      R"({"_update_":{"return_ids":true}})" "\n"
       R"({"id":"dup-full","title_w":"fulldecode one"})" "\n"
       R"({"id":"dup-full","title_w":"fulldecode two"})" "\n"
       R"({"_update_":{"delete_ids":["del-mid"],"commit":{}}})" "\n";
@@ -2486,7 +2574,7 @@ TEST_F(HttpApiTest, ndjsonUpdateControlDecodesFullRequestAndInlineDeletes) {
   dupReq.collection("main").matchQuery("title_w", "fulldecode").fields({"id"})
       .limit(10).withStats().execute();
   ASSERT_EQ(200, dupReq.status()) << dupReq.rawResponse();
-  // Local id collisions keep the later document, including with allow_dups.
+  // Local id collisions keep the later document.
   EXPECT_EQ((int64_t)1, dupReq.found()) << dupReq.rawResponse();
 
   HttpReq delReq(port());

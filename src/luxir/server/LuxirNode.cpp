@@ -3,9 +3,16 @@
 
 #include "luxir/server/ReplicationSource.h"
 #include "CommitWaits.h"
+#include "luxir/util/BackgroundGate.h"
 #include "LuxirNode.h"
+#include "BucketSyncer.h"
 #include "ReplicationFollower.h"
 #include "Scrubber.h"
+#include "Stats.h"
+#include "UpdateSubmission.h"
+#include "luxir/api/build.h"
+#include "luxir/api/luxir_types.hpp"
+#include <format>
 #include "luxir/plugin/Plugin.h"
 #include "luxir/util/DateTime.h"
 #include "luxir/util/Uuid.h"
@@ -114,18 +121,56 @@ static std::string defaultNodeId(const ServerConfig& server, bool& random) {
   return std::string(host) + ":" + std::to_string(port);
 }
 
-LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock)
+namespace {
+class NodeCollectionEvents final : public CollectionEvents {
+  std::shared_ptr<ReplicationSource> source;
+  std::shared_ptr<CommitWaits> waits;
+  BucketSyncer* bucket = nullptr; // Set when bucket sync is configured. Its worker joins before the collections go away.
+public:
+  NodeCollectionEvents(std::shared_ptr<ReplicationSource> source, std::shared_ptr<CommitWaits> waits)
+      : source(std::move(source)), waits(std::move(waits)) {}
+  void setBucket(BucketSyncer& value) { bucket = &value; }
+  void registered(const CollectionId& id, const std::shared_ptr<Collection>& collection, uint64_t revision) noexcept override {
+    waits->registered(id, collection, revision);
+    source->registered(id, collection, revision);
+    if (bucket) bucket->changed(id.tenant);
+  }
+  void remapped(std::string_view tenant, uint64_t revision, std::span<const Binding> changes) noexcept override {
+    source->remapped(tenant, revision, changes);
+    waits->remapped(tenant, revision, changes);
+    if (bucket) bucket->changed(tenant);
+  }
+  void updated(const CollectionId& id, const Collection& collection,
+               const CommitSnapshotRegistry* registry) noexcept override {
+    waits->updated(id, collection);
+    source->updated(id, collection);
+    if (bucket) bucket->updated(id, registry);
+  }
+  void removed(const CollectionId& id, uint64_t revision) noexcept override {
+    waits->removed(id, revision);
+    source->removed(id, revision);
+    if (bucket) bucket->changed(id.tenant);
+  }
+};
+}  // namespace
+
+LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<ObjectStore> bucketTransport)
   : config(std::move(config)), mode(mode), clock(std::move(clock)), workers(std::max(1, this->config.server.resolveWorkers())),
     controlThreads(std::max(1, this->config.server.control_threads)),
+    pluginControlThreads(std::max(1, this->config.server.plugin_control_threads)),
     reservedSlots(reservedArenaSlots(this->config)),
     taskArena(workers + reservedSlots, reservedSlots,
               oneapi::tbb::task_arena::priority::normal, oneapi::tbb::task_arena::leave_policy::fast),
-    indexArena(workers + 1 + controlThreads, 1 + controlThreads, oneapi::tbb::task_arena::priority::low) {
+    indexArena(workers + 1 + controlThreads + pluginControlThreads, 1 + controlThreads + pluginControlThreads,
+               oneapi::tbb::task_arena::priority::low) {
   if (this->config.node.id.empty()) this->config.node.id = defaultNodeId(this->config.server, this->config.node.random);
   this->config.node.validate();
   if (!this->config.read_only) lifetime = newUuid();
   ensureWorkerPool(workers + 1);
+  // Process-wide, like the worker pool: the last node constructed sets it.
+  BackgroundGate::configure(this->config.index.resolveBackgroundThreads(workers));
   control = std::make_unique<ControlExecutor>(controlThreads);
+  pluginControl = std::make_unique<ControlExecutor>(pluginControlThreads, 0, "luxir_pctl_");
   if (following() && this->config.read_only) throw std::invalid_argument("replication.source cannot be combined with read-only");
   // A config assembled in code (tests, embedding) has not been through
   // normalize(), so resolve the RAM sentinels here too - before the writers
@@ -139,29 +184,41 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock)
   replication->onAcknowledgmentsChanged([weak = std::weak_ptr(commitWaits)](const CollectionId* id) {
     if (auto waits = weak.lock()) waits->acknowledged(id);
   });
-  class Events final : public CollectionEvents {
-    std::shared_ptr<ReplicationSource> source;
-    std::shared_ptr<CommitWaits> waits;
-  public:
-    Events(std::shared_ptr<ReplicationSource> source, std::shared_ptr<CommitWaits> waits)
-        : source(std::move(source)), waits(std::move(waits)) {}
-    void registered(const CollectionId& id, const std::shared_ptr<Collection>& collection, uint64_t revision) noexcept override {
-      waits->registered(id, collection, revision); source->registered(id, collection, revision);
-    }
-    void remapped(std::string_view tenant, uint64_t revision, std::span<const Binding> changes) noexcept override {
-      source->remapped(tenant, revision, changes); waits->remapped(tenant, revision, changes);
-    }
-    void updated(const CollectionId& id, const Collection& collection) noexcept override {
-      waits->updated(id, collection); source->updated(id, collection);
-    }
-    void removed(const CollectionId& id, uint64_t revision) noexcept override {
-      waits->removed(id, revision); source->removed(id, revision);
-    }
-  };
-  events = std::make_shared<Events>(replication, commitWaits);
+  auto hasBucket = this->config.bucket_sync.enabled();
+  if (hasBucket && (this->config.read_only || following() || this->config.store.backend != "fs")) {
+    throw std::invalid_argument("bucket sync requires a local exclusive fs writer");
+  }
+  auto nodeEvents = std::make_shared<NodeCollectionEvents>(replication, commitWaits);
+  events = nodeEvents;
   indexRamBudget.setTotalBytes(this->config.index.max_ram_mb * 1024 * 1024);
+  updateAdmission.setLimits(this->config.ingest.max_inflight_updates, this->config.ingest.max_inflight_update_bytes);
+  submissionGate = std::make_shared<UpdateSubmissionGate>(this);
   preWarmTimeZoneDatabase();
   collections_ = std::make_unique<Collections>(this->config, lifetime, *events, indexRamBudget, indexArena, metrics, this->clock);
+  {
+    // The storage owns the directory now (write lock), so no other process
+    // shares the request file.
+    InflightRegistry::Options inflightOptions;
+    if (auto* fs = collections_->storage().find<FSDirFactory>()) inflightOptions.directory = fs->nodePrivatePath();
+    if (!inflightOptions.directory.empty()) inflightOptions.cgroupDirectory = cgroupDirectoryPath();
+    inflightRegistry = std::make_unique<InflightRegistry>(std::move(inflightOptions));
+    inflightRegistry->holdPrevious();
+    if (const auto& exit = inflightRegistry->previousExit()) LOG_WARN("{}", exit->describe());
+  }
+
+  if (collections_->storage().freshness.enabled()) commitWaits->onFloorParked([this] { collections_->refreshSoon(); });
+  if (hasBucket) {
+    auto& storage = collections_->storage();
+    if (!storage.exclusive() || storage.diskPath().empty()) {
+      throw std::invalid_argument("bucket sync requires an exclusive on-disk writer");
+    }
+    bucketSyncer = std::make_unique<BucketSyncer>(*collections_, this->config.bucket_sync, this->clock, std::move(bucketTransport));
+    commitWaits->setBucket(*bucketSyncer);
+    bucketSyncer->onPublication([weak = std::weak_ptr(commitWaits)](std::optional<std::string_view> tenant) {
+      if (auto waits = weak.lock()) waits->bucketChanged(tenant);
+    });
+    nodeEvents->setBucket(*bucketSyncer);
+  }
 
   if (following()) {
     // The follower first checks that it owns the data directory.
@@ -171,12 +228,18 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock)
     // A follower directory becomes a writer only through offline promotion,
     // which completes for every collection before any writer opens one.
     // Only durable node metadata can outlive a follower process.
-    auto nodeDir = collections_->storage().directory(StorageRoot::NODE_PRIVATE, "");
-    if (!this->config.read_only && nodeDir->openFile("replication.json")) {
-      throw std::runtime_error("Follower data directory (" + collections_->storage().describe()
-                               + "): run 'luxir promote' on it to make it a writer");
+    if (!this->config.read_only) {
+      auto nodeDir = collections_->storage().directory(StorageRoot::NODE_PRIVATE, "");
+      if (nodeDir->openFile("replication.json")) {
+        throw std::runtime_error("Follower data directory (" + collections_->storage().describe()
+                                 + "): run 'luxir promote' on it to make it a writer");
+      }
     }
-    collections_->open(this->config.read_only ? Collections::Role::READ_ONLY : Collections::Role::WRITER);
+    if (this->config.read_only && collections_->storage().sharedReads()) {
+      collections_->refreshSharedStorage(*control, true).get();
+    } else {
+      collections_->open(this->config.read_only ? Collections::Role::READ_ONLY : Collections::Role::WRITER);
+    }
   }
   searchEngine = std::make_unique<SearchEngine>(*this);
   scrubber = std::make_unique<Scrubber>(*this);
@@ -184,18 +247,29 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock)
   if (follower && mode == Mode::SERVE) follower->start();
   pluginStates.create(*this, PluginRegistry::global());
   collections_->startRefresh(*control, mode == Mode::SERVE);
+  if (bucketSyncer) bucketSyncer->start();
+  if (mode == Mode::SERVE) inflightRegistry->served();
 }
 
 LuxirNode::~LuxirNode() {
+  if (bucketSyncer) bucketSyncer->stop();
   // Complete pending waits while they can still enqueue replies. A control
   // task registering a wait during the drain gets an immediate cancellation.
   commitWaits->close();
   // Drain before tearing down the node state used by queued control work.
+  // Plugin routes first: one may still queue engine control work.
+  pluginControl->stop();
   collections_->stopRefresh();
   control->stop();
   pluginStates.clear();
+  {
+    const std::unique_lock lock(submissionGate->mutex);
+    submissionGate->node = nullptr;
+  }
   scrubber->stop();
   if (follower) follower->stop();
+  // The data directory lock goes with the members below.
+  inflightRegistry->markClean();
 }
 
 std::shared_ptr<Collection> LuxirNode::checkLoaded(std::shared_ptr<Collection> collection) {
@@ -250,6 +324,29 @@ void LuxirNode::renameCollection(const CollectionId& from, const CollectionId& t
 void LuxirNode::swapCollections(const CollectionId& a, const CollectionId& b) {
   if (following() || config.read_only) throw ReadOnlyError("cannot swap collections on a read-only node or follower");
   collections_->swap(a, b);
+}
+std::vector<Collections::SplitPart> LuxirNode::splitCollection(const CollectionId& from, std::span<const CollectionId> to,
+                                                              std::string_view key) {
+  if (following() || config.read_only) throw ReadOnlyError("cannot split collections on a read-only node or follower");
+  return collections_->split(from, to, key);
+}
+
+api::SplitCollectionResponse LuxirNode::splitCollection(const api::SplitCollectionRequest& request, std::pmr::memory_resource& mr) {
+  auto from = adminTarget(request.tenant, request.from);
+  if (!request.to.empty() && request.parts != 0) throw RequestError("split takes either `to` or `parts`, not both");
+  std::vector<CollectionId> to;
+  for (auto name : request.to) to.push_back(adminTarget(request.tenant, name));
+  if (request.to.empty()) {
+    if (request.parts > Collections::kMaxSplitParts) throw RequestError(std::format("a split needs 2 to {} parts", Collections::kMaxSplitParts));
+    for (uint32_t i = 0; i < request.parts; i++) to.push_back(adminTarget(request.tenant, std::format("{}_{}", request.from, i)));
+  }
+  auto parts = splitCollection(from, to, request.key);
+  api::SplitCollectionResponse response{request.from, {}};
+  auto* out = api::build::allocArray(response.parts, parts.size(), mr);
+  for (size_t i = 0; i < parts.size(); i++) {
+    out[i] = {parts[i].docs, api::build::arenaStr(mr, parts[i].id.name), parts[i].segments};
+  }
+  return response;
 }
 
 void LuxirNode::deleteCollection(const CollectionId& id) {

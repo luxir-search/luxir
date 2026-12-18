@@ -1,7 +1,9 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/store/object/ObjectDirectory.h"
 #include "Stats.h"
+#include "BucketSyncer.h"
 #include "luxir/query/QueryStats.h"
 #include "luxir/util/ApiError.h"
 #include "luxir/util/ProcessAllocator.h"
@@ -177,7 +179,17 @@ void fillServiceStats(LuxirNode& node, api::ServiceStats& dst, std::pmr::memory_
   fillTransport(dst.http, counts, MetricTransport::HTTP, resource);
   dst.http.connections = (uint64_t)metrics.httpConnections.load(std::memory_order_relaxed);
   dst.http.io_threads = metrics.httpThreads.load(std::memory_order_relaxed);
+  dst.http.rejected_connections = metrics.count(MetricHttpEvent::CONNECTION_REJECTED);
+  dst.http.accept_errors = metrics.count(MetricHttpEvent::ACCEPT_ERROR);
+  dst.http.header_timeouts = metrics.count(MetricHttpEvent::HEADER_TIMEOUT);
+  dst.http.body_timeouts = metrics.count(MetricHttpEvent::BODY_TIMEOUT);
+  dst.http.idle_timeouts = metrics.count(MetricHttpEvent::IDLE_TIMEOUT);
+  dst.http.buffered_body_bytes = (uint64_t)std::max<int64_t>(0, metrics.httpBufferedBodyBytes.load(std::memory_order_relaxed));
+  dst.http.buffered_body_rejections = metrics.count(MetricHttpEvent::BODY_REJECTED);
   fillTransport(dst.grpc, counts, MetricTransport::GRPC, resource);
+  auto admission = node.getUpdateAdmission().snapshot();
+  dst.update_admission = {admission.updates, admission.bytes, admission.maxUpdates, admission.maxBytes,
+                          admission.rejected, admission.paused};
   fillActivity(dst.search, counts, metricActivity(MetricStage::SEARCH), resource);
   fillHistogram(dst.search_execution, counts.activities[metricActivity(MetricStage::SEARCH_EXECUTION)],
                 requestBounds, resource);
@@ -194,6 +206,7 @@ void fillServiceStats(LuxirNode& node, api::ServiceStats& dst, std::pmr::memory_
   fillActivity(dst.merge, counts, metricActivity(MetricStage::MERGE), resource);
   fillActivity(dst.vector_build, counts, metricActivity(MetricStage::VECTOR_BUILD), resource);
   fillActivity(dst.reader_refresh, counts, metricActivity(MetricStage::READER_REFRESH), resource);
+  fillActivity(dst.reader_wait, counts, metricActivity(MetricStage::READER_WAIT), resource);
   auto control = node.getControlExecutor().stats();
   dst.control_threads = control.threads;
   dst.control_busy = control.busy;
@@ -289,6 +302,7 @@ void fillIndexStats(api::IndexStats& dst, const Stats& src,
     dst.inverters_flushing = src.flushing;
     dst.commits = src.commits;
     dst.retained_delete_bytes = src.retainedDeleteBytes;
+    dst.reclaim_merges = src.reclaimMerges;
   }
 
   auto* aux = api::build::allocArray(dst.aux_indexes, src.auxIndexes.size(), resource);
@@ -315,6 +329,7 @@ void fillIndexStats(api::IndexStats& dst, const Stats& src,
     if constexpr (requires { in.merging; }) {
       out.merging = in.merging;
       out.merge_level = (uint32_t)in.mergeLevel;
+      out.terminal = in.terminal;
     }
     out.bytes = in.bytes;
     auto* spaces = api::build::allocArray(out.spaces, in.spaces.size(), resource);
@@ -334,6 +349,11 @@ void fillIndexStats(api::IndexStats& dst, const Stats& src,
 
 } // namespace
 
+static api::BucketSyncStatus bucketStatus(BucketSyncer::Status status, std::pmr::memory_resource& resource) {
+  return {status.local, status.remote, status.pending, status.secondsBehind,
+          api::build::arenaStr(resource, status.state), api::build::arenaStr(resource, status.error)};
+}
+
 void gatherStats(LuxirNode& node, const api::StatsRequest& request,
                  api::StatsResponse& response, std::pmr::memory_resource& resource) {
   auto start = std::chrono::steady_clock::now();
@@ -346,6 +366,15 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
     // Atomics and allocator statistics only: cheap enough to poll.
     fillServiceStats(node, response.service.emplace(), resource);
     fillMemoryStats(node, response.memory.emplace());
+    if (auto syncer = node.getBucketSyncer()) {
+      response.bucket_sync = bucketStatus(syncer->status(), resource);
+      auto cleanup = syncer->cleanupStatus();
+      response.bucket_cleanup = api::BucketCleanupStatus{
+          cleanup.removed, cleanup.bytes, api::build::arenaStr(resource, cleanup.error)};
+    }
+    if (auto* object = node.collections().storage().find<ObjectDirFactory>(); object && object->writesIndex()) {
+      response.object_retirement_dropped = object->droppedRetirementHints();
+    }
     if (request.system || request.host) {
       gatherSystemStats(request.system ? &response.system.emplace() : nullptr,
                         request.host ? &response.host.emplace() : nullptr,
@@ -372,6 +401,7 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
       auto& collectionStats = collections[i];
       collectionStats.name = api::build::arenaStr(resource, entry.id.name);
       collectionStats.tenant = api::build::arenaStr(resource, entry.id.tenant);
+      if (auto syncer = node.getBucketSyncer()) collectionStats.bucket_sync = bucketStatus(syncer->status(entry.id), resource);
       collectionStats.storage_ram_bytes = node.collections().storageBytes(*entry.collection);
       auto unavailable = [&](const ErrorInfo& info) {
         collectionStats.schema_gen = 0;
@@ -457,6 +487,31 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
   if (nodeScope && node.getScrubber().enabled()) {
     auto scrub = node.getScrubber().stats();
     response.scrub = api::ScrubStats{scrub.passes, scrub.files, scrub.bytes, scrub.mismatches, scrub.errors, scrub.lastPassEnd};
+  }
+  if (nodeScope) {
+    if (const auto& exit = node.inflight().previousExit()) {
+      using api::build::arenaStr;
+      auto& out = response.unclean_exit.emplace();
+      out.cause = arenaStr(resource, exit->cause);
+      out.detail = arenaStr(resource, exit->detail);
+      out.pid = exit->pid;
+      out.version = arenaStr(resource, exit->version);
+      out.started = (uint64_t)exit->startedMs;
+      out.last_sample = (uint64_t)exit->lastSampleMs;
+      out.resident_bytes = exit->residentBytes;
+      out.resident_peak_bytes = exit->residentPeakBytes;
+      out.cgroup_bytes = exit->cgroupBytes;
+      out.cgroup_max_bytes = exit->cgroupMaxBytes;
+      out.detected = (uint64_t)exit->detectedMs;
+      out.untracked = exit->untracked;
+      auto* rows = api::build::allocArray(out.requests, exit->requests.size(), resource);
+      for (size_t i = 0; i < exit->requests.size(); i++) {
+        const auto& src = exit->requests[i];
+        rows[i] = {(uint64_t)src.startedMs, inflightName(src.kind), inflightName(src.transport), inflightName(src.phase),
+                   arenaStr(resource, src.tenant), arenaStr(resource, src.collection), arenaStr(resource, src.requestId),
+                   arenaStr(resource, src.operation), src.maxParallel};
+      }
+    }
   }
   response.duration_seconds =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

@@ -197,8 +197,8 @@ with those dependencies first, then adding the preset back.
 
 Configure sizes `LUXIR_COMPILE_JOBS` from the machine with `tools/build-jobs`,
 which counts physical cores and memory, honoring cgroup CPU and memory limits:
-one compile per physical core, at most 16, and at most one per 3 GB of memory
-(4 GB with ASan).
+at most one compile per physical core and at most one per 3 GB of memory (4 GB
+with ASan).
 
 The limit is a Ninja pool, so a plain `cmake --build` needs no `-j`. Compiles
 also take one of that many machine-wide slots (lock files under
@@ -217,14 +217,16 @@ Shared state lives outside the checkout, so a new worktree reuses it:
   `deps/make_deps.sh` run, so a branch that changes dependencies affects every
   native worktree once it is installed.
 - ccache uses its normal cache directory. Objects are shared between worktrees
-  at different paths only when every checkout involved, including the main one,
-  is configured with `-DLUXIR_CCACHE_RELATIVE_PATHS=ON`. That sets
+  at different paths because `LUXIR_CCACHE_RELATIVE_PATHS` is on by default
+  (every checkout involved, including the main one, needs it). It sets
   `CCACHE_BASEDIR` to the checkout and maps the checkout to `.` in debug
   information, with two costs: compiler diagnostics and `__FILE__` name sources
   relative to the build directory (`../../src/...`), and debuggers resolve
   sources from the checkout root, so start GDB there or add it with
-  `directory`. Size the cache for several builds (one debug build is over
-  4 GB of objects), e.g. `ccache -M 20G`.
+  `directory`. Configure with `-DLUXIR_CCACHE_RELATIVE_PATHS=OFF` for absolute
+  paths in a checkout that never shares. Size the cache for several builds,
+  e.g. `ccache -M 40G`: a cache that is too small evicts objects before
+  another worktree can reuse them.
 - `LUXIR_CACHE_DIR` (default `~/.cache/luxir`, or `$XDG_CACHE_HOME/luxir`) holds
   the build slots, the [ARM64](arm64-build.md) toolchain, vcpkg checkout,
   downloads, and binary packages, and the development container's ccache.
@@ -233,7 +235,7 @@ Shared state lives outside the checkout, so a new worktree reuses it:
   corrupt it.
 
 Build directories and per-build installs (such as `build/arm64-deps`) stay in
-each worktree. With `-DLUXIR_CCACHE_RELATIVE_PATHS=ON` they must physically be
+each worktree. With `LUXIR_CCACHE_RELATIVE_PATHS` on they must physically be
 there: ccache rewrites paths relative to the real working directory, so a build
 directory outside the worktree (through `-B` or a `build/` symlink) puts the
 worktree's name in every hashed path and never hits another worktree's objects.
@@ -281,6 +283,15 @@ cmake --build --preset gcc-release
 ./build/gcc-release/bin/luxir
 ```
 
+In every preset, luxir_test and the generated proto code get line tables
+(`-g1`) rather than full debug info, which keeps test objects and the
+luxir_test link small. To inspect a test's local variables in a debugger,
+configure with `-DLUXIR_FULL_TEST_DEBUG_INFO=ON`.
+
+To build and run only the tests relevant to the current change while
+iterating, use `tools/affected-tests --run` (see its header for how it picks
+tests); run the whole suite before committing.
+
 Before committing memory-sensitive work, run the ASan build:
 
 The ASan presets use the instrumented dependencies in
@@ -298,6 +309,49 @@ ASAN_OPTIONS=detect_leaks=1 ./build/gcc-debug-asan/bin/luxir_test --gtest_brief=
 
 On macOS, run the tests without `ASAN_OPTIONS` (see
 [macOS](#macos-apple-silicon)).
+
+UndefinedBehaviorSanitizer has its own preset over the normal dependencies (it
+does not replace the allocator, so jemalloc stays). Any finding aborts the run
+with a report: signed overflow, out-of-bounds array indexing, bad shifts,
+invalid enum or bool values, float-to-integer overflow, and unreachable code.
+Some checks are left out:
+
+- `null`, `nonnull-attribute` and `returns-nonnull-attribute`: under GCC they
+  turn off null-pointer-check folding, which breaks compile-time checks that
+  compare function addresses with `nullptr`. A null dereference still crashes,
+  and ASan reports it.
+- `vptr`: oneTBB's flow graph, which runs every update, frees a task by
+  downcasting it after its destructor ran, and GCC cannot suppress a report
+  from inlined third-party code.
+- `alignment`: the term hash packs values unaligned in its memory pool to save
+  space, and segment decoding reads words at arbitrary offsets. Code that
+  reads unaligned data should use `loadUnaligned` and `storeUnaligned`
+  (`util/luxir_util.h`).
+
+UBSan also weakens GCC's value-range analysis, so the presets turn off
+`-Wformat-truncation`, which then reports false positives. They link the
+release builds of the dependencies: the debug oneTBB library is built with
+`TBB_USE_ASSERT`, which changes inline header code, and UBSan's out-of-line
+copies of that code would otherwise mix the two.
+
+```bash
+cmake --preset gcc-debug-ubsan
+cmake --build --preset gcc-debug-ubsan
+UBSAN_OPTIONS=print_stacktrace=1 ./build/gcc-debug-ubsan/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+```
+
+`gcc-debug-asan-ubsan` combines both over the ASan dependencies. Every
+sanitizer run also replays the fuzz corpora (`FuzzCorpusTest`); see
+[Fuzzing](fuzzing.md).
+
+`fips_mode_test` checks FIPS mode against the staged OpenSSL FIPS provider
+(`build/<preset>/lib/ossl-modules/fips.so`, built by the
+`openssl-fips-provider` port). It is a separate binary because FIPS mode
+cannot be turned off in a process:
+
+```bash
+./build/gcc-debug/bin/fips_mode_test --gtest_brief=1
+```
 
 The binaries for every preset are under `build/<preset>/bin/`.
 

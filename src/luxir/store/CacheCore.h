@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <functional>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <span>
 #include "ReadAccounts.h"
 #include "ReadSource.h"
 #include "ReadTypes.h"
+#include "RequestControl.h"
 
 namespace luxir::cache {
 class ScopeOwner;
@@ -38,15 +39,42 @@ struct CacheRead {
   PartKind kind;
 };
 
-// Exactly once for every required slot, even on partial scheduling failure; never throws.
-// Publishes storage results only. May reenter tryPin/submit, but must not wait for source I/O,
-// including a cold pin, round wait or draining destruction; hand that work back to the owner.
-using CacheDone = std::function<void(size_t slot, ReadView view, std::exception_ptr error)>;
+struct CacheResult {
+  ReadView view;
+  std::exception_ptr error;
+};
+
+// Only the submitting owner uses the handle. Drop pending protection before releasing the ledger.
+// The handle may be destroyed after release while the ledger object is still alive.
+class CacheSubmission {
+public:
+  // Called in declaration order with the matching result slot from submit.
+  virtual void finish(size_t slot, CacheResult& result, RequestControl* caller = nullptr) = 0;
+  virtual void dropPending() noexcept = 0;  // Remove pending protection before releasing the ledger.
+  virtual void discard() noexcept = 0;  // Drops pending protection and destroys the submission.
+protected:
+  ~CacheSubmission() = default;
+};
+
+struct DiscardSubmission {
+  void operator()(CacheSubmission* submission) const noexcept { submission->discard(); }
+};
+
+using SubmissionHandle = std::unique_ptr<CacheSubmission, DiscardSubmission>;
+
+struct SubmitResult {
+  SubmissionHandle pending;
+  std::exception_ptr error;  // Common setup failure.
+  // A planning interruption must match the caller's latched cause, including for advice.
+  RequestControl::StopReason interruption = RequestControl::StopReason::NONE;
+};
 
 // Both the independent test engine and the production core implement this protocol-neutral seam.
 class CacheCore {
 public:
   virtual ~CacheCore() = default;
+  // Capacity available to shared read planners. An opaque cache can decline speculation.
+  virtual uint64_t dataCapacity() const noexcept { return 0; }
   // Construct the selected root ownership once. The caller owns it through joined destruction.
   // The default uses a recorded ledger; cores with another protection mode may specialize it.
   // Transparent decorators forward admission with self retaining the outermost decorator.
@@ -62,13 +90,16 @@ public:
   // Check extent.fileSize against file and protect slack. Recorded owners charge their union;
   // an enrolled headroom request instead prevents eviction until its protection lifetime ends.
   virtual std::optional<ReadView> tryPin(Ledger& ledger, FileState& file, ReadExtent extent, PartKind kind) = 0;
-  // Borrow spans only for this call; advisory work must retain no ledger or callback references.
-  virtual void submit(Ledger& round, std::span<const CacheRead> required,
-      std::span<const CacheRead> advisory, CacheDone done) noexcept = 0;
+  // Fill immediate results and return the owner handle for unresolved slots, if any.
+  // Provide one fresh, value-initialized result slot per required declaration, in declaration order.
+  // Borrow spans and caller only for this call. Advice retains neither a ledger nor a submission.
+  // A fill this call starts carries `context` (which may be null) to its source ops; see ReadContext.
+  virtual SubmitResult submit(Ledger& round, std::span<const CacheRead> required,
+      std::span<const CacheRead> advisory, std::span<CacheResult> results, RequestControl* caller = nullptr, const ReadContextPtr& context = {}) noexcept = 0;
   // Transfer stable nodes without allocation or accounting changes; same role/account/engine only.
   // A child with a declared parent can only be adopted by that parent, after its own children finish.
   virtual void adopt(Ledger& parent, Ledger& round) noexcept = 0;
-  // Once, after users and required work join, for an unadopted ledger or an owning parent.
+  // Once, after users and submissions finish or discard, for an unadopted ledger or an owning parent.
   virtual void release(Ledger& ledger) noexcept = 0;
 };
 

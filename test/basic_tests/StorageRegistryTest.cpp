@@ -42,6 +42,7 @@ TEST(StorageRegistryTest, builtinsAreRegistered) {
   auto names = storage.backendNames();
   EXPECT_NE(std::ranges::find(names, std::string("ram")), names.end());
   EXPECT_NE(std::ranges::find(names, std::string("fs")), names.end());
+  EXPECT_NE(std::ranges::find(names, std::string("s3")), names.end());
   EXPECT_TRUE(std::ranges::is_sorted(names));
   auto ram = storage.makeBackend("ram", context());
   EXPECT_EQ("ram", ram->describe());
@@ -52,7 +53,9 @@ TEST(StorageRegistryTest, unknownNamesListRegisteredOnes) {
   registerBuiltinStorage(registry);
   registry.addLayer("zlayer", [](std::unique_ptr<DirectoryFactory> inner, const StorageContext&) { return inner; });
   registry.addLayer("alayer", [](std::unique_ptr<DirectoryFactory> inner, const StorageContext&) { return inner; });
-  EXPECT_NE(messageOf([&] { registry.makeBackend("s3", context()); }).find("valid backends: fs, ram"), std::string::npos);
+  auto backend = messageOf([&] { registry.makeBackend("nope", context()); });
+  EXPECT_NE(backend.find("'nope'"), std::string::npos);
+  EXPECT_NE(backend.find("valid backends: fs, ram, s3, shared_fs"), std::string::npos);
   auto layer = messageOf([&] { registry.makeLayer("nope", std::make_unique<RAMDirFactory>(), context()); });
   EXPECT_NE(layer.find("'nope'"), std::string::npos);
   EXPECT_NE(layer.find("valid layers: alayer, cache, zlayer"), std::string::npos);

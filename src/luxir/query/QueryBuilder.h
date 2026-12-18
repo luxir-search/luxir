@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <charconv>
 #include <cstring>
 #include <format>
 #include <limits>
@@ -23,6 +24,7 @@
 #include "luxir/query/FuzzyQuery.h"
 #include "luxir/query/MatchNoDocsQuery.h"
 #include "luxir/query/NumericPredicateQuery.h"
+#include "luxir/query/PhrasePrefixQuery.h"
 #include "luxir/query/PhraseQuery.h"
 #include "luxir/query/PrefixQuery.h"
 #include "luxir/query/Query.h"
@@ -129,6 +131,8 @@ class QueryBuilder {
   std::string_view opName;
   std::vector<api::Warning>* warnings;
   int32_t minLiteralPrefix;
+  // Analyzer override for TEXT match/phrase input (null = the field's).
+  const Analyzer* analyzer = nullptr;
 
   // Per-codepoint approximation of field folding for automaton literals.
   // Combining-sequence patterns may not compose exactly like whole terms.
@@ -268,7 +272,7 @@ private:
     const auto& field = target.physicalName;
     FieldType& fieldType = *target.fieldType;
     if (fieldType.type() != FieldType::Type::TEXT) {
-      throw std::runtime_error(std::format("Phrase query on non-text field: {}", field));
+      throw RequestError(std::format("Phrase query on non-text field: {}", field));
     }
     return (TextFieldType&)fieldType;
   }
@@ -306,6 +310,20 @@ private:
     }
   }
 
+  // The chain that analyzes TEXT match/phrase input: the query-named
+  // analyzer when one is set, else the field's own.
+  TokenChain& textChain(const ResolvedFieldHandle& target) {
+    return analyzer ? fields.analyzerChain(*analyzer) : *fields.chain(target);
+  }
+
+  void requireTextForAnalyzer(const ResolvedFieldHandle& target) {
+    if (analyzer && target.fieldType->type() != FieldType::TEXT) {
+      throw RequestError(std::format(
+          "Match 'analyzer' applies only to text fields; field '{}' is not text",
+          target.physicalName), "invalid_analyzer");
+    }
+  }
+
   std::string_view normalizeMultiterm(TokenChain& chain,
                                       std::string_view text) {
     std::string norm(text);
@@ -332,7 +350,7 @@ private:
   template<bool fit = true>
   std::vector<std::string_view> analyzeText(const ResolvedFieldHandle& target,
                                            std::string_view text) {
-    TokenChain& tc = *fields.chain(target);
+    TokenChain& tc = textChain(target);
     Token& tok = tc.getToken();
     TokenStream& tail = *tc.tail;
     std::vector<std::string_view> terms;
@@ -427,6 +445,9 @@ public:
       coerceContext(coerceContext), opName(opName),
       warnings(warnings), minLiteralPrefix(minLiteralPrefix) {}
 
+  // Null uses the field's analyzer.
+  void useAnalyzer(const Analyzer* override) { analyzer = override; }
+
   Query* matchNoDocs() {
     return pool.make<MatchNoDocsQuery>();
   }
@@ -455,12 +476,9 @@ public:
       const ResolvedFieldHandle& target, ValueSequence values,
       bool preserveInputOrder = false) {
     auto field = poolCopy(target.physicalName);
-    if (values.empty()) {
-      return CanonicalValueSet(target);
-    }
-
     FieldType& fieldType = *target.fieldType;
     fieldType.requireCapability(FieldType::ANY_OF, "any_of", field);
+    if (values.empty()) return CanonicalValueSet(target);
     if (FieldType::isNumericColumn(fieldType.type())) {
       std::vector<int64_t> encoded;
       encoded.reserve(values.size());
@@ -774,8 +792,8 @@ private:
                                      compiled.fittedPolicy, maxExpansions);
   }
 
-  // An already-normalized literal, escaped and compiled without a field folder
-  // so non-idempotent normalizers run only once. Prefix adds the wildcard last.
+  // Expand simple Unicode case from the supplied literal without field
+  // normalization. Prefix adds the wildcard after escaping the literal.
   Query* makeCaseInsensitiveTerm(AutomatonQuery::Kind kind, const ResolvedFieldHandle& target,
                                  std::string_view field, std::string_view term, float boost = 1.0f,
                                  int32_t maxExpansions = 0) {
@@ -795,64 +813,139 @@ private:
 
 public:
 
-  // OpenSearch-style AUTO fuzziness by byte length.
-  static int autoMaxEdits(size_t termLen) {
-    if (termLen <= 2) return 0;
-    if (termLen <= 5) return 1;
+  // How a fuzzy query (or a fuzzy match) expands its terms. Unset maxEdits is
+  // AUTO by code-point length: 0 edits below autoLow, 1 below autoHigh, else 2.
+  struct FuzzyOptions {
+    std::optional<int> maxEdits;
+    int autoLow = 3;
+    int autoHigh = 6;
+    std::optional<int> prefixLength;  // code points; unset = 1
+    int maxExpansions = 0;            // 0 = FuzzyQuery::DEFAULT_MAX_EXPANSIONS
+    bool transpositions = true;
+    FuzzyRewrite rewrite = FuzzyRewrite::TOP_TERMS_BLENDED_FREQS;
+    int rewriteSize = 0;
+  };
+
+  // Elasticsearch-style AUTO fuzziness by code-point length (AUTO = AUTO:3,6).
+  static int autoMaxEdits(int termUnits, int low = 3, int high = 6) {
+    if (termUnits < low) return 0;
+    if (termUnits < high) return 1;
     return 2;
+  }
+
+  // Parse an Elasticsearch fuzziness string into `opts`: "AUTO",
+  // "AUTO:low,high" (case-insensitive AUTO), or an edit count "0", "1", "2".
+  static void parseFuzziness(std::string_view text, FuzzyOptions& opts) {
+    auto fail = [&]() -> void {
+      throw std::runtime_error(std::format(
+          "fuzziness must be AUTO, AUTO:low,high, 0, 1, or 2 (got '{}')", text));
+    };
+    auto parseInt = [&](std::string_view digits) {
+      int v = 0;
+      auto [p, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), v);
+      if (digits.empty() || ec != std::errc() || p != digits.data() + digits.size()) fail();
+      return v;
+    };
+    auto upper = [](char c) { return c >= 'a' && c <= 'z' ? (char)(c - 'a' + 'A') : c; };
+    bool isAuto = text.size() >= 4;
+    for (size_t i = 0; isAuto && i < 4; i++) isAuto = upper(text[i]) == "AUTO"[i];
+    if (!isAuto) {
+      int edits = parseInt(text);
+      if (edits < 0 || edits > 2) fail();
+      opts.maxEdits = edits;
+      return;
+    }
+    opts.maxEdits.reset();
+    std::string_view rest = text.substr(4);
+    if (rest.empty()) return;
+    size_t comma = rest.find(',');
+    if (rest[0] != ':' || comma == std::string_view::npos) fail();
+    int low = parseInt(rest.substr(1, comma - 1));
+    int high = parseInt(rest.substr(comma + 1));
+    if (low < 0 || high < low) {
+      throw std::runtime_error(std::format(
+          "fuzziness AUTO:low,high needs 0 <= low <= high (got '{}')", text));
+    }
+    opts.autoLow = low;
+    opts.autoHigh = high;
   }
 
   // Build a fuzzy query over term-backed fields. The term is normalized (not
   // tokenized) for analyzed TEXT fields - AUTO edits are computed from the
-  // normalized bytes - and normalized for STRING; ID is verbatim.
-  // Defaults: maxEdits = AUTO, prefixLength = 1, maxExpansions = 0 (complete).
+  // normalized code points - and normalized for STRING; ID is verbatim.
+  // Defaults: maxEdits = AUTO, prefixLength = 1, maxExpansions = 0 (default 50).
   Query* createFuzzyQuery(std::string_view field, std::string_view term,
                           std::optional<int> maxEdits = std::nullopt,
                           std::optional<int> prefixLength = std::nullopt,
                           int maxExpansions = 0) {
-    return createFuzzyQuery(fields.resolveLocal(field, OpClass::SEARCH, opName), term, maxEdits, prefixLength, maxExpansions);
+    FuzzyOptions opts;
+    opts.maxEdits = maxEdits;
+    opts.prefixLength = prefixLength;
+    opts.maxExpansions = maxExpansions;
+    return createFuzzyQuery(field, term, opts);
+  }
+
+  Query* createFuzzyQuery(std::string_view field, std::string_view term,
+                          const FuzzyOptions& opts) {
+    return createFuzzyQuery(fields.resolveLocal(field, OpClass::SEARCH, opName), term, opts);
   }
 
   Query* createFuzzyQuery(const ResolvedFieldHandle& target, std::string_view term,
-                          std::optional<int> maxEdits = std::nullopt,
-                          std::optional<int> prefixLength = std::nullopt,
-                          int maxExpansions = 0) {
+                          const FuzzyOptions& opts) {
+    validateFuzzyOptions(opts);
+    target.fieldType->requireCapability(FieldType::FUZZY, "Fuzzy query", target.physicalName);
+    term = normalizeLiteral(target, term, false);
+    return makeFuzzyQuery(target, term, opts);
+  }
+
+private:
+  void validateFuzzyOptions(const FuzzyOptions& opts) {
+    if (opts.maxEdits && (*opts.maxEdits < 0 || *opts.maxEdits > 2)) {
+      // Keep fuzzy within the common 0..2 range; wider scans get expensive fast.
+      throw std::runtime_error(
+          std::format("Fuzzy query max_edits must be 0..2 (got {})", *opts.maxEdits));
+    }
+    if (opts.prefixLength && *opts.prefixLength < 0) {
+      throw std::runtime_error(std::format(
+          "Fuzzy query prefix_length must not be negative (got {})", *opts.prefixLength));
+    }
+    if (opts.maxExpansions < 0) {
+      throw std::runtime_error(std::format(
+          "Fuzzy query max_expansions must not be negative (got {})", opts.maxExpansions));
+    }
+    if (opts.rewriteSize < 0) {
+      throw std::runtime_error(std::format(
+          "Fuzzy query rewrite_size must not be negative (got {})", opts.rewriteSize));
+    }
+  }
+
+  // `term` is already in field form (normalized or analyzed), not yet fitted.
+  Query* makeFuzzyQuery(const ResolvedFieldHandle& target, std::string_view term,
+                        const FuzzyOptions& opts) {
     auto field = poolCopy(target.physicalName);
     FieldType& fieldType = *target.fieldType;
-    fieldType.requireCapability(FieldType::FUZZY, "Fuzzy query", field);
-    term = normalizeLiteral(target, term, false);
     size_t sourceLen = term.size();
-    term = fitTerm(target, term); // Edit distance is measured in indexed term bytes.
-    int resolvedEdits;
-    if (!maxEdits) {
-      resolvedEdits = autoMaxEdits(term.size());
-    } else if (*maxEdits < 0 || *maxEdits > 2) {
-      // Keep fuzzy within the common 0..2 range; wider scans get expensive fast.
-      throw std::runtime_error(std::format("Fuzzy query max_edits must be 0..2 (got {})", *maxEdits));
-    } else {
-      resolvedEdits = *maxEdits;
-    }
+    term = fitTerm(target, term); // Edit distance is measured in indexed term units.
+    int resolvedEdits = opts.maxEdits
+        ? *opts.maxEdits
+        : autoMaxEdits(fuzzy_units::count(term), opts.autoLow, opts.autoHigh);
     // The default prefix limits scans; explicit 0 allows a full-field scan.
-    int resolvedPrefix = prefixLength.value_or(1);
-    if (resolvedPrefix < 0) {
-      throw std::runtime_error(
-        std::format("Fuzzy query prefix_length must not be negative (got {})", resolvedPrefix));
-    }
-    if (maxExpansions < 0) {
-      throw std::runtime_error(
-        std::format("Fuzzy query max_expansions must not be negative (got {})", maxExpansions));
-    }
+    int resolvedPrefix = opts.prefixLength.value_or(1);
     // Edits can reach a fitted term, or the query term is fitted itself, and
     // distance over kept bytes misses near long values. Zero edits is an
-    // exact lookup, which applies the same transform as ingest.
+    // exact lookup, which applies the same transform as ingest. An inserted
+    // code point is up to 4 bytes.
     std::optional<TermPolicy> fittedPolicy;
     if (fieldType.longTerms != TermPolicy::REJECT && resolvedEdits > 0
-        && sourceLen + (size_t)resolvedEdits >= PackedTerm::MIN_FITTED_LEN) {
+        && sourceLen + (size_t)resolvedEdits * 4 >= PackedTerm::MIN_FITTED_LEN) {
       fittedPolicy = fieldType.longTerms;
     }
-    return pool.make<FuzzyQuery>(field, term, resolvedEdits, resolvedPrefix, maxExpansions,
-                                 1.0f, fittedPolicy);
+    return pool.make<FuzzyQuery>(field, term, resolvedEdits, resolvedPrefix, opts.maxExpansions,
+                                 1.0f, fittedPolicy, opts.transpositions, opts.rewrite,
+                                 opts.rewriteSize);
   }
+
+public:
 
   // Build a match query for `field` against raw value `value`.
   //   * TEXT field: run the field's analyzer and combine the resulting terms.
@@ -871,23 +964,40 @@ public:
   // `caseInsensitive` expands each analyzed/normalized token to indexed case
   // alternates, scored together as synonyms. Case-erasing analysis keeps terms.
   // Numeric and DATE fields ignore it.
+  //
+  // `fuzzy` (match fuzziness) turns each analyzed term, or the one STRING/ID
+  // term, into a FuzzyQuery on that term instead of a TermQuery; the
+  // combination rules above are unchanged. It needs a fuzzy-capable field and
+  // excludes caseInsensitive.
   Query* createMatchQuery(std::string_view field, std::string_view value,
                           Operator op = Operator::OR, int minMatch = 0, float boost = 1.0f,
-                          bool caseInsensitive = false) {
-    return createMatchQuery(fields.resolveLocal(field, OpClass::SEARCH, opName), value, op, minMatch, boost, caseInsensitive);
+                          bool caseInsensitive = false, const FuzzyOptions* fuzzy = nullptr) {
+    return createMatchQuery(fields.resolveLocal(field, OpClass::SEARCH, opName), value, op, minMatch,
+                            boost, caseInsensitive, fuzzy);
   }
 
   Query* createMatchQuery(const ResolvedFieldHandle& target, std::string_view value,
                           Operator op = Operator::OR, int minMatch = 0, float boost = 1.0f,
-                          bool caseInsensitive = false) {
+                          bool caseInsensitive = false, const FuzzyOptions* fuzzy = nullptr) {
+    requireTextForAnalyzer(target);
+    if (fuzzy != nullptr) requireFuzzyMatch(target, *fuzzy, caseInsensitive);
     if (value.empty() && FieldType::isNumericColumn(target.fieldType->type())) {
       target.fieldType->requireCapability(FieldType::MATCH, "Match query", target.physicalName);
       return matchNoDocs();
     }
-    return createMatchQuery(target, coerce::scalarVal(value), op, minMatch, boost, caseInsensitive);
+    return createMatchQuery(target, coerce::scalarVal(value), op, minMatch, boost, caseInsensitive, fuzzy);
   }
 
 private:
+  void requireFuzzyMatch(const ResolvedFieldHandle& target, const FuzzyOptions& fuzzy,
+                         bool caseInsensitive) {
+    validateFuzzyOptions(fuzzy);
+    target.fieldType->requireCapability(FieldType::FUZZY, "Match fuzziness", target.physicalName);
+    if (caseInsensitive) {
+      throw RequestError("Match fuzziness cannot be combined with case_insensitive");
+    }
+  }
+
   FieldType::TermWindow retainTermWindow(FieldType::TermWindow window, const char* buf) {
     if (window.lo.data() == buf) {
       bool point = window.point();
@@ -898,7 +1008,8 @@ private:
   }
 
   Query* createMatchQueryImpl(const ResolvedFieldHandle& target, FieldType::TermWindow window,
-                              Operator op, int minMatch, float boost, bool caseInsensitive) {
+                              Operator op, int minMatch, float boost, bool caseInsensitive,
+                              const FuzzyOptions* fuzzy = nullptr) {
     auto field = poolCopy(target.physicalName);
     FieldType& fieldType = *target.fieldType;
     if (!window.point()) {
@@ -906,10 +1017,20 @@ private:
       return boost == 1.0f ? query : pool.make<BoostQuery>(query, boost);
     }
     auto value = window.lo;
-    switch (FieldType::storage(fieldType.type())) {
-      case FieldType::Storage::TEXT: {
-        auto terms = caseInsensitive ? analyzeText<false>(target, value) : analyzeText(target, value);
+    switch (fieldType.type()) {
+      case FieldType::TEXT: {
+        // Case expansion and fuzzy expansion start from the unfitted token.
+        auto terms = caseInsensitive || fuzzy != nullptr ? analyzeText<false>(target, value)
+                                                         : analyzeText(target, value);
         if (terms.empty()) return matchNoDocs();
+        if (fuzzy != nullptr) {
+          auto clauses = pool.make_span<Query*>(terms.size());
+          for (size_t i = 0; i < terms.size(); i++) {
+            clauses[i] = makeFuzzyQuery(target, terms[i], *fuzzy);
+            if (boost != 1.0f) clauses[i] = pool.make<BoostQuery>(clauses[i], boost);
+          }
+          return combineAnalyzedClauses(clauses, op, minMatch);
+        }
         if (!caseInsensitive) {
           if (terms.size() == 1) return pool.make<TermQuery>(field, terms[0], boost);
           auto clauses = pool.make_span<Query*>(terms.size());
@@ -918,6 +1039,8 @@ private:
           }
           return combineAnalyzedClauses(clauses, op, minMatch);
         }
+        // The field's folding can make case expansion redundant. Otherwise
+        // expand simple Unicode case directly from the analyzed token.
         auto* chain = fields.chain(target);
         FieldCodepointFolder folder(chain);
         auto makeTerm = [&](std::string_view term) -> Query* {
@@ -934,7 +1057,15 @@ private:
         for (size_t i = 0; i < terms.size(); i++) clauses[i] = makeTerm(terms[i]);
         return combineAnalyzedClauses(clauses, op, minMatch);
       }
-      case FieldType::Storage::TERMS:
+      case FieldType::SPARSE_VECTOR:
+        return pool.make<TermQuery>(field, value, boost);
+      case FieldType::STRING:
+      case FieldType::ID:
+      case FieldType::IP:
+        if (fuzzy != nullptr) {
+          Query* query = makeFuzzyQuery(target, normalizeLiteral(target, value, false), *fuzzy);
+          return boost == 1.0f ? query : pool.make<BoostQuery>(query, boost);
+        }
         if (caseInsensitive) {
           checkIndexedField("Match", target);
           return makeCaseInsensitiveTerm(AutomatonQuery::Kind::MATCH, target, field,
@@ -942,7 +1073,7 @@ private:
         }
         return pool.make<TermQuery>(field, normalizeLiteral(target, value, true), boost);
       default:
-        throw std::logic_error("Unhandled match storage");
+        throw std::logic_error("Unhandled match field type");
     }
   }
 
@@ -955,17 +1086,19 @@ public:
   // maps) throw.
   Query* createMatchQuery(std::string_view field, const luxir::api::Val& val,
                           Operator op = Operator::OR, int minMatch = 0, float boost = 1.0f,
-                          bool caseInsensitive = false) {
+                          bool caseInsensitive = false, const FuzzyOptions* fuzzy = nullptr) {
     return createMatchQuery(fields.resolveLocal(field, OpClass::SEARCH, opName), val, op, minMatch,
-                            boost, caseInsensitive);
+                            boost, caseInsensitive, fuzzy);
   }
 
   Query* createMatchQuery(const ResolvedFieldHandle& target, const luxir::api::Val& val,
                           Operator op = Operator::OR, int minMatch = 0, float boost = 1.0f,
-                          bool caseInsensitive = false) {
+                          bool caseInsensitive = false, const FuzzyOptions* fuzzy = nullptr) {
+    requireTextForAnalyzer(target);
     target.fieldType->requireCapability(FieldType::MATCH
         | (caseInsensitive && !FieldType::isNumericColumn(target.fieldType->type()) ? FieldType::PATTERN : 0u),
         "Match query", target.physicalName);
+    if (fuzzy != nullptr) requireFuzzyMatch(target, *fuzzy, caseInsensitive);
     auto field = poolCopy(target.physicalName);
     FieldType& fieldType = *target.fieldType;
     if (fieldType.type() == FieldType::INTERVAL) {
@@ -984,7 +1117,8 @@ public:
     char buf[coerce::TEXT_BUF_SIZE];
     auto window = fieldType.coerceTermWindow(coerce::isNull(val) ? coerce::scalarVal(std::string_view{}) : val,
                                              field, buf);
-    return createMatchQueryImpl(target, retainTermWindow(window, buf), op, minMatch, boost, caseInsensitive);
+    return createMatchQueryImpl(target, retainTermWindow(window, buf), op, minMatch, boost, caseInsensitive,
+                                fuzzy);
   }
 
   struct WeightedField {
@@ -1137,7 +1271,8 @@ public:
           if (groups[group].target->fieldType->type() != FieldType::TEXT) continue;
           auto* other = (TextFieldType*)groups[group].target->fieldType;
           if (type->analyzer_->sameDefinitionAs(*other->analyzer_)
-              && type->longTerms == other->longTerms) break;
+              && type->longTerms == other->longTerms
+              && type->bm25.k1 == other->bm25.k1 && type->bm25.b == other->bm25.b) break;
         }
       }
       if (group == numGroups) groups[numGroups++] = {&target, {}, {}, 0};
@@ -1286,8 +1421,7 @@ public:
       throw std::runtime_error("Phrase query slop must be nonnegative");
     }
     textFieldType(target);
-    auto* chain = fields.chain(target);
-    TokenChain& tc = *chain;
+    TokenChain& tc = textChain(target);
     Token& tok = tc.getToken();
     TokenStream& tail = *tc.tail;
 
@@ -1336,6 +1470,63 @@ public:
     return buildPhrase(target,
                        std::span<std::string_view>(terms.data(), terms.size()),
                        std::span<const int64_t>(positions.data(), positions.size()), slop, boost);
+  }
+
+  // match_phrase_prefix: analyze `text` with the field's chain like a phrase
+  // and treat the last token as a prefix. The prefix expands against the
+  // index at weight creation (PhrasePrefixQuery). maxExpansions 0 selects
+  // the default cap.
+  Query* createMatchPhrasePrefixQuery(std::string_view field, std::string_view text,
+                                      int32_t slop = 0, int32_t maxExpansions = 0) {
+    return createMatchPhrasePrefixQuery(fields.resolveLocal(field, OpClass::SEARCH, opName), text,
+                                        slop, maxExpansions);
+  }
+
+  Query* createMatchPhrasePrefixQuery(const ResolvedFieldHandle& target, std::string_view text,
+                                      int32_t slop = 0, int32_t maxExpansions = 0) {
+    if (slop < 0) {
+      throw std::runtime_error("match_phrase_prefix slop must be nonnegative");
+    }
+    if (maxExpansions < 0) {
+      throw std::runtime_error(std::format(
+          "match_phrase_prefix max_expansions must not be negative (got {})", maxExpansions));
+    }
+    if (maxExpansions == 0) maxExpansions = PhrasePrefixQuery::DEFAULT_MAX_EXPANSIONS;
+    if (!textFieldType(target).hasPositions()) {
+      throw std::runtime_error(std::format(
+          "match_phrase_prefix requires indexed positions on field: {}", target.physicalName));
+    }
+    TokenChain& tc = textChain(target);
+    Token& tok = tc.getToken();
+    TokenStream& tail = *tc.tail;
+
+    std::vector<std::string_view> tokens;
+    std::vector<int64_t> tokenPositions;
+    int64_t pos = -1;  // first token's positionIncrement (>= 1) lands it at >= 0
+    tc.setValue(text);
+    tc.reset();
+    while (tail.incrementToken()) {
+      pos += (int64_t) tok.positionIncrement;
+      tokens.push_back(poolCopy(tok.text));
+      tokenPositions.push_back(pos);
+    }
+    if (tokens.empty()) return matchNoDocs();
+
+    auto terms = pool.make_span<std::string_view>(tokens.size() - 1);
+    auto positions = pool.make_span<int32_t>(tokens.size());
+    for (size_t i = 0; i < tokens.size(); i++) {
+      int64_t normalized = tokenPositions[i] - tokenPositions[0];
+      if (normalized > std::numeric_limits<int32_t>::max()) {
+        throw std::runtime_error(
+            "match_phrase_prefix normalized positions must be in [0, INT_MAX]");
+      }
+      positions[i] = (int32_t) normalized;
+      if (i + 1 < tokens.size()) terms[i] = fitTerm(target, tokens[i]);
+    }
+    // The prefix stays unfitted: a fitted (hashed or truncated) form would
+    // not be a prefix of the terms it should reach.
+    return pool.make<PhrasePrefixQuery>(poolCopy(target.physicalName), terms, positions,
+                                        tokens.back(), slop, maxExpansions);
   }
 
   // Build a phrase query from already-analyzed terms; the terms are used

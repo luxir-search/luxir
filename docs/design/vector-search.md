@@ -104,7 +104,11 @@ Exact scoring means exact over the stored values. `VectorScorer` is the single
 place a float query is scored against a stored row, used by the flat column
 engine and the terminal candidate rescore. `f16` and `bf16` rows are scored in
 place by FAISS's `ScalarQuantizer` distance computers (`QT_fp16` and
-`QT_bf16` read the layouts written here and need no training); cosine takes
+`QT_bf16` read the layouts written here and need no training). On CPUs with
+AVX512_BF16 and AVX512_FP16 (Sapphire Rapids and later) FAISS would score
+`bf16` in bf16 arithmetic, which rounds the query too and expands the squared
+distance into terms that cancel for near neighbors, so the scorer asks for
+FAISS's AVX-512 computers there (`VectorScorer::makeComputer`). Cosine takes
 the dot from an inner-product computer and `|x|^2` from an L2 computer against
 an all-zero query, a second pass over the row. `sq8` rows are scored in
 registers (`query/Sq8Kernel.h`): each code is widened and decoded as
@@ -256,6 +260,42 @@ A scorer takes the widest level its CPU supports, except that codes of at most
 scorer packs its query planes for the chosen kernel and dispatches once per
 block of rows.
 
+1-bit overlays also store their lists in 32-row blocks
+(`VectorAuxMeta::LIST_ROWS_AND_BLOCKS`, `RaBitQBlockLayout`): per code byte,
+32 bytes holding the two 4-dimension nibbles of every row, then the rows'
+`or_minus_c`, `dp_multiplier` and a uint16 code popcount. With query bits 1-4
+the scorer builds a 16-entry table of quantized-query subset sums per
+4-dimension group for each list and scores a block with byte shuffles
+(`pshufb`). The block kernel is compiled for AVX2 like the other vector levels,
+and `RaBitQScorer::blockKernel`, which both the planner and the scan read,
+selects it where AVX2 is the CPU's widest level. CPUs with the AVX-512 level
+(where it has not been measured against the row kernel), older x86-64 CPUs and
+AArch64 leave 1-bit lists on the row kernel; a scalar reference of the block
+kernel serves tests. A table entry is at most 4 * 15, so
+four add up in a byte before widening to 16-bit row sums. This is the row
+kernel's integer dot, not FAISS FastScan's quantized tables, and the float
+combine runs in the same order, so both kernels give bit-identical estimates.
+The scorer's file is built with `-ffp-contract=off` and spells out its fused
+operations, so neither kernel depends on the compiler's contraction choices.
+In a standalone test the block kernel scored 2-4.7x faster than the row kernel
+streaming codes from DRAM (128-1536 dimensions). The row codes stay beside the
+blocks: query bits 5-8 and filtered blocks with fewer than
+`RaBitQScorer::blockMinRows` selected rows use the row kernel, which reads only
+the selected rows, and query bits 0 use FAISS's computer. The threshold is
+where a whole block costs no more than its selected rows on the row kernel,
+measured with `Tuning/BM_RaBitQBlockDensity` over codes far beyond the
+last-level cache: 16 rows up to 192 dimensions, 12 up to 1024 and 10 above
+(codes in cache cross over at about 8). A filtered list builds the block
+kernel's tables, and the row kernel's bit planes, only when a selected row
+first needs them, and the scan notes where each block's selected rows start
+while it selects them, so finding dense blocks costs no pass over the rows;
+without dense blocks a filtered list costs what it did on row lists.
+Blocks add the sign bytes again (dims / 8 per vector) plus 10 bytes of factors
+and popcount, about doubling the 1-bit list bytes. Dropping the row codes
+would put every sparse block on the block kernel, which costs 2-3.7x a single
+row from DRAM (4-7x in cache) at 128-1536 dimensions, and would leave query
+bits 0 and 5-8 without a kernel, so both stay.
+
 RaBitQ's estimated squared L2 distance can be negative. Since 1.15, FAISS
 clamps its 1-bit L2 estimates at zero; the port patch
 `deps/ports/faiss/rabitq-negative-l2.diff` removes that clamp so negative
@@ -271,12 +311,9 @@ witnesses bypass the bounded approximate heap, so an inflated estimate cannot
 evict an exact candidate. Public L2 scoring remains `1 / (1 + squared_distance)`.
 
 FAISS also ships `IndexIVFRaBitQFastScan`, which block-packs codes 32 vectors
-at a time for SIMD lookups and measured about 1.5 to 2 times faster list scans
-in a standalone FAISS test. It is not used yet: its lists are
-`BlockInvertedLists` (padded 32-vector blocks with per-block factor regions),
-which needs a second mmapped list layout, and its `search_preassigned` rejects
-the per-call stats sink the parallel scan uses. The codec is recorded per
-overlay, so FastScan can arrive as another engine id.
+at a time like the block layout above, but quantizes its lookup tables, so its
+estimates differ from the row kernel's; Luxir's block kernel keeps exact tables
+instead.
 
 **IVF+PQ** (explicit, `ENGINE_IVFPQ`) uses FAISS `IndexIVFPQ` with `pq.m`
 sub-quantizers of `pq.bits` bits each, unrotated. PQ's automatic `m` is the
@@ -377,24 +414,42 @@ The Cohere-768 cosine comparison motivating PQ's automatic `m=96` is:
 ## Build Policy
 
 Build policy is per segment and size based. An IVF overlay is attempted only
-when the segment has enough vectors to satisfy the codec's training floor and
-enough `N * dims` scan cost to justify an ANN index. Segments below either
-threshold stay on the flat-over-column path. This mixed composition is normal:
-a query can use FAISS for large segments and exact column scan for small
-segments.
+when the segment has enough vectors to satisfy the codec's training floor.
+Segments below it stay on the flat-over-column path. This mixed composition is
+normal: a query can use FAISS for large segments and exact column scan for
+small segments.
 
-The floors differ per codec for different reasons. PQ must train 2^bits
-centroids per sub-quantizer, and FAISS wants 39 points per centroid, so 8-bit
-PQ needs about 10k vectors. RaBitQ trains only the IVF centroids, which 39
-points each cover from about 1.5k vectors, but training is not what binds. The
-original floor calibration also predates the dimensions-scaled probe policy:
-at `nlist = sqrt(N)`, `sqrt(nlist)` lists probed at every dimensionality and
-about 194 candidates rescored for k=10, a single-threaded standalone FAISS
-measurement found the exact scan faster than an IVF+RaBitQ probe plus rescore below
-roughly 8k vectors, at both 768 dims (4k vectors: 0.25 ms exact vs 0.61 ms
-IVF; 16k: 1.74 ms vs 0.38 ms) and 128 dims (4k: 0.04 ms vs 0.07 ms; 8k:
-0.10 ms vs 0.06 ms). The retained RaBitQ floor is 8192 vectors, close to the
-PQ floor, and the exact path keeps small segments exact.
+The floors differ per codec. PQ must train 2^bits centroids per sub-quantizer,
+and FAISS wants 39 points per centroid, so 8-bit PQ needs about 10k vectors.
+RaBitQ trains only the IVF centroids, which 39 points each cover from about
+1.5k vectors; its floor is 1024. There is no separate `N * dims` scan-cost
+threshold.
+
+An earlier RaBitQ floor of 8192 came from a standalone single-index
+measurement: below about 8k vectors an exact scan beat an IVF+RaBitQ probe
+plus rescore, because one probe pays the request's whole fixed IVF cost. Inside
+a larger collection that cost is already paid, and a small exact segment
+costs far more than its probe. A log-merge layout leaves up to nine segments
+per level unmerged, so after loading a large index typically carries tens of
+thousands of vectors in sub-8k segments. Scanned exactly they dominated kNN
+CPU. Per query at default effort, before and after this floor
+(`Tuning/BM_VectorKnnLayout`, one large segment plus log-merge tiers):
+4.11 ms vs 0.45 ms on Cohere 768-d (100k vectors, nine 5k segments), 7.32 ms
+vs 2.51 ms on GIST 960-d (1M, tiers of 49k, 4.7k and 443) and 0.98 ms vs
+0.61 ms on SIFT 128-d (same shape), with recall@10 equal or higher
+(0.957 vs 0.966, 0.965 vs 0.967, 0.969 vs 0.970). A merged index and
+segments that already had overlays do the same work as before.
+
+Two query-side rules keep small data at its previous recall. A field with
+fewer than `Tuning::exactBelowVectors` (8192) live vectors is routed exactly
+under AUTO routing, so a small collection keeps exact results. At default
+effort, an IVF segment under `Tuning::segmentMinListMaxVectors` (8192)
+vectors probes at least `segmentMinListScale * dimFactor * sqrt(nlist)` of its
+best lists (scale 0.5), outside the shared scan budget. The shared fraction
+is merge-stable in cost but not in recall: a small segment's few coarse lists
+approximate the query's neighborhood worse than a large index's many lists,
+so at the same fraction scanned it loses recall. Larger segments, and merged
+indexes, keep the shared fraction unchanged.
 
 The training set is a strided sample across the segment's vector values, not
 a prefix sample. This avoids training only on the oldest values when data
@@ -468,31 +523,67 @@ capped by available vectors, so scratch capacity scales with core count.
 The build subclasses serialize through FAISS's `dynamic_cast` dispatch as
 plain `IndexFlat` and `IndexIVFPQ`; readers need no build-specific types.
 
-## Memory-Mapped Index Layout
+## Overlay File Layout
 
-Index data stays memory-mapped at query time. The aux file holds a small FAISS
-header (index parameters, IVF centroids, and the PQ codebooks) followed by
-the inverted-list payloads (codes and vector ids) in Luxir's own layout; the
-reader decodes only the header into memory and serves list scans directly from
-the mmapped file. Residency of the bulk index data is therefore managed by the
-OS page cache, like the vector column itself, rather than forced into process
-RAM.
+The aux file holds a small FAISS header (index parameters, IVF centroids, and
+the PQ codebooks), the list sizes (int64 per list), then the inverted lists in
+Luxir's own layout, and a fixed footer. Each list is contiguous: its uint32
+vector ids, its codes (8-aligned), and for RaBitQ its amplitudes (8-aligned),
+padded to 8 bytes. A list's offset is the sum of the lengths of the lists
+before it, so there is no offset table. The overlay metadata records the FAISS
+header length, so the reader knows where the header, the sizes and the footer
+are before reading anything.
 
-RaBitQ overlays also store upward-rounded float32 error amplitudes after the
-codes in inverted-list order: sigma1 for 1-bit, sigmaB for multi-bit
-(4 bytes/vector for every width). The multi-bit gate reads sigma1 from the
-code's own f_error; the side amplitude is read only after that gate. PQ has
-no amplitude section.
+The reader decodes only the header into memory (`faiss::read_index` copies it
+onto the heap) and the list sizes; list scans read list bytes in place. On
+mapped or RAM files the whole file is a view and scans read it directly, so
+residency of the bulk index data is managed by the OS page cache, like the
+vector column itself. On cached storage (files read by range) the reader pins
+nothing for its life:
+
+- Opening an overlay reads nothing. The first kNN query that plans IVF on a
+  set of segments loads all of their unloaded overlays in one read round (each
+  overlay's header and sizes, and its footer), decodes them, and releases the
+  round. A failed load leaves the overlay unloaded and the next query retries.
+- Each breadth round reads the lists it selected, across all segments, in one
+  read round, with adjacent lists merged into one range. The pins belong to an
+  operation scope that is released when the round's scan joins. A DEPTH round
+  asks again; lists still in the cache cost no I/O.
+- Under deletes the allocator prices a list by its live ids. The engine first
+  projects the allocation with physical sizes standing in for live sizes it does
+  not know yet. Physical sizes are never smaller, so the projection is a prefix
+  of the real allocation. It reads the projected lists and the next head in one
+  round, counts live ids, and repeats until it needs no unknown size, so the
+  allocation, `nextFraction()` and the scan read nothing more. A projection
+  pass after the first reads only the lists it grew by. Results match the
+  mapped path exactly.
+- `knn.list-round-bytes` (default 64 MiB, counted in 64 KiB cache chunks)
+  caps what a round holds: larger rounds are split by scan unit into
+  consecutive reads, each released before the next.
+- FAISS's own list calls (tests, tools) copy a cached list through a blocking
+  pin, freed by `release_codes`.
+
+RaBitQ overlays also store upward-rounded float32 error amplitudes after each
+list's codes: sigma1 for 1-bit, sigmaB for multi-bit (4 bytes/vector for every
+width). The multi-bit gate reads sigma1 from the code's own f_error; the side
+amplitude is read only after that gate. PQ has no amplitude section.
 The builder computes these in the encoding row pipeline from the rotated
 original, assigned centroid and actual code. SigmaB is the residual
 reconstruction error norm divided by sqrt(max(1, D-1)), with a factor of two
 for squared L2. Sigma1 is computed from the sign reconstruction error before
 the fixed 1.9 confidence multiplier. These amplitudes support empirical
 confidence intervals; they are not deterministic error bounds. The reader
-exposes a mmap view, validates finite, non-negative amplitudes once at open and
-exposes per-list spans for sequential, unchecked scan loads. Metadata and footer
-version 4 validate the component count and file size;
-older formats fail on open and must be rebuilt.
+validates a list's amplitudes (finite, non-negative) on the list's first scan,
+which reads those bytes anyway, and marks the list in a per-overlay atomic
+bitset; scans then load them sequentially, unchecked. A corrupt amplitude fails
+only the queries whose scan reaches its list, as the segment's corruption.
+Metadata and footer version 5 validate the component count; the list sizes
+must sum to the vector count and the lists must end at the footer. A 1-bit
+list also holds its rows in 32-row blocks after its amplitudes, from a 64-byte
+aligned offset, so the block kernel reads them in the same range. A version
+mismatch in either fails the first use of the overlay the same way (the
+segment's corruption). Older formats do not load: the index format version is
+bumped, so indexes must be rebuilt.
 
 `VectorIndexBuilder::finishRaBitQCode` writes the sign-bit factors for every
 code: `dp_multiplier = ||r||^2 * sqrt(D) / sum(|r_i|)` (zero when the sum is
@@ -576,10 +667,11 @@ FAISS ids are segment-local vector value ranks, so the query path maps each
 returned value rank back through that segment's vector
 column metadata before liveDocs, filters, scoring, and multi-valued collapse.
 
-IndexReader opens and pins overlay files eagerly when it opens an index
-version, so cleanup can unlink old files without breaking existing readers.
-The FAISS index bytes are decoded lazily on first kNN use and then cached on
-the segment reader.
+IndexReader opens overlay files eagerly when it opens an index version, so
+cleanup can unlink old files without breaking existing readers. The FAISS
+header is decoded lazily on first kNN use, for all of the query's IVF segments
+together, and then cached on the segment reader; list bytes are read per round
+(see Overlay File Layout).
 
 Routing uses column and overlay metadata before loading FAISS or rank-liveness
 state. Filters covering every live row of a segment supply its canonical live
@@ -617,7 +709,13 @@ constant plus a term per dimension. Other costs cover list setup, coarse
 centroid dimensions, slot-rounds, terminal reads and terminal dimensions.
 RaBitQ re-quantizes the query residual for every list, so its list setup
 scales with dimensions; 1-bit and extended codes have separate unit costs
-for scoring and list setup, since only the former can use `RaBitQScorer`. PQ list
+for scoring and list setup, since only the former can use `RaBitQScorer`.
+On block
+lists, the block kernel is priced per row of each block it scores, selected or
+not, plus a term per dimension; the expected split between blocks and the row
+kernel follows from the eligible fraction, treated as an independent selection
+per row (binomial over 32 rows against `blockMinRows`). These two units are
+seeded from a standalone kernel measurement, not yet fitted. PQ list
 setup is zero for inner product and cosine. Under L2 it scales with subquantizers while the segment keeps FAISS's
 precomputed table; without it, FAISS computes a full distance table per list,
 priced as `2^bits * dims` distance dimensions with an unfitted seed equal to
@@ -852,7 +950,7 @@ interval witness state for the query. Task-local handlers batch admissions and
 canonical keys; group bounded handlers keep their local capped admission.
 Serialized updates publish monotone scalar floors. PQ uses its optimized
 kernel with floor refreshes between 256-code blocks. 1-bit RaBitQ scores a block
-and then admits its rows in order; extended RaBitQ uses its distance computer per
+(eight 32-row blocks on block lists) and then admits its rows in order; extended RaBitQ uses its distance computer per
 code in the common traversal. Peak and terminal retained counts, seed and
 remaining reads, gate rejections and extra-bit evaluations accompany the
 selector-passing scan count in the benchmark stats seam.

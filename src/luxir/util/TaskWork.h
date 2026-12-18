@@ -13,6 +13,8 @@
 #include <span>
 #include <boost/container/small_vector.hpp>
 
+#include "luxir/util/Clock.h"
+
 namespace luxir {
 
 inline constexpr uint64_t FANOUT_GRAIN_NEVER = UINT64_MAX;
@@ -136,7 +138,7 @@ struct TaskClock {
       return (uint64_t)testTime;
     }
     return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+        FineClock::now().time_since_epoch()).count();
   }
 };
 

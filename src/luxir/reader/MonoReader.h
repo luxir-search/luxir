@@ -21,6 +21,8 @@ class PostingsReader;
 class MonoReader {
   MonoColumn values;
 
+  void checkBlock(int64_t block, SegmentReadContext context) const;
+
 public:
   static constexpr uint32_t BLOCK_SIZE = MonoColumn::BLOCK_SIZE;
   static constexpr uint32_t BULK_SIZE = MonoColumn::BULK_SIZE;
@@ -63,6 +65,34 @@ public:
   [[nodiscard]] std::pair<int64_t, int64_t> valuesAt(int64_t index) const {
     return values.valuesAt(index);
   }
+
+  class BoundedPairs {
+    const MonoColumn& values;
+    SegmentReadContext context;
+    int64_t checked = -1; // Last descriptor whose payload fits the supplied view.
+
+    void check(int64_t block) {
+      const auto& info = values.blockInfo(block);
+      if (info.payloadOffset() + encodedNumericBlockBytes(info, values.valuesInBlock(block)) >
+          values.payloadBytes()) [[unlikely]] {
+        context.invalid("endpoint block exceeds its view");
+      }
+    }
+
+  public:
+    BoundedPairs(const MonoReader& reader, SegmentReadContext context) : values(reader.values), context(context) {}
+
+    std::pair<int64_t, int64_t> valuesAt(uint32_t rank) {
+      auto block = rank / BLOCK_SIZE;
+      if ((uint64_t)rank >= (uint64_t)values.numValues()) [[unlikely]] context.invalid("rank exceeds endpoint count");
+      if (rank && rank % BLOCK_SIZE == 0 && checked != (int64_t)block - 1) check(block - 1);
+      if (block != checked) [[unlikely]] {
+        check(block);
+        checked = block;
+      }
+      return values.valuesAt<false>(rank);
+    }
+  };
 
   // Decode a contiguous run. Full frames go straight to the destination;
   // only partial edge frames need a temporary and a copy.

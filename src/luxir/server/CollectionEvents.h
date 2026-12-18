@@ -10,6 +10,7 @@
 
 namespace luxir {
 class Collection;
+class CommitSnapshotRegistry;
 
 // Ordered feed of a node's name -> collection map for node-level consumers
 // (replication discovery, commit waits). Calls arrive in map-change order and
@@ -24,9 +25,11 @@ public:
   // `collection` is now registered under `id`: created, replaced, or an
   // unavailable placeholder.
   virtual void registered(const CollectionId& id, const std::shared_ptr<Collection>& collection, uint64_t revision = 0) noexcept = 0;
-  // `collection` published a snapshot or changed availability. Consumers re-read
-  // it, and ignore it unless it is the collection registered under `id`.
-  virtual void updated(const CollectionId& id, const Collection& collection) noexcept = 0;
+  // `collection` published a snapshot or changed availability. Name-based
+  // consumers must check that `id` still names this collection. The registry
+  // is borrowed from the publishing callback, when present.
+  virtual void updated(const CollectionId& id, const Collection& collection,
+                       const CommitSnapshotRegistry* registry = nullptr) noexcept = 0;
   // Nothing is registered under `id`.
   virtual void removed(const CollectionId& id, uint64_t revision = 0) noexcept = 0;
 };

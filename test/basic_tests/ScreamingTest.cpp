@@ -568,11 +568,11 @@ TEST_F(ScreamingTest, RejectsCorruptionInUnvisitedBitmapDescriptors) {
     return ranks;
   };
   EXPECT_EQ((std::array{1, -1, 9}), read(bytes, members));
-  enum { ORDER, CHAIN, END, DOMAIN, TOTAL };
-  for (auto check : {ORDER, CHAIN, END, DOMAIN, TOTAL}) {
+  enum { ORDER, CHAIN, END, DOC_DOMAIN, TOTAL };
+  for (auto check : {ORDER, CHAIN, END, DOC_DOMAIN, TOTAL}) {
     SCOPED_TRACE(check);
     auto damaged = bytes;
-    auto index = check == END || check == DOMAIN ? lastEntry : 64;
+    auto index = check == END || check == DOC_DOMAIN ? lastEntry : 64;
     char* address = damaged.data() + directory + index * sizeof(Descriptor);
     auto entry = loadUnaligned<Descriptor>(address);
     uint32_t cardinality = members;
@@ -580,7 +580,7 @@ TEST_F(ScreamingTest, RejectsCorruptionInUnvisitedBitmapDescriptors) {
       case ORDER: --entry.upperBits; break;
       case CHAIN: entry.offset += Bitmap::BLOCK_ALIGN; break;
       case END: entry.size = 4095; cardinality -= lastSize - 4096; break;
-      case DOMAIN: ++entry.size; ++cardinality; break;
+      case DOC_DOMAIN: ++entry.size; ++cardinality; break;
       case TOTAL: ++entry.size; break; // Five and six IDs have the same padded size.
     }
     std::memcpy(address, &entry, sizeof(entry));

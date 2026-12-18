@@ -10,9 +10,9 @@ namespace luxir::test {
 // Explicit owner for a test or benchmark that calls readers without SearchEngine.
 class TestReadScope {
   OperationReadScope reads;
-  ReadScopeBinding binding;
+  ReadFrameBinding binding;
 public:
-  TestReadScope() : binding(&reads.scope) {}
+  TestReadScope() : binding({&reads.scope, nullptr}) {}
 };
 
 } // namespace luxir::test

@@ -8,6 +8,8 @@ find_package(benchmark REQUIRED)
 # without a manual reconfigure (otherwise new files link as undefined symbols).
 file(GLOB_RECURSE Test_SOURCES CONFIGURE_DEPENDS *.cpp *.h)
 list(FILTER Test_SOURCES EXCLUDE REGEX "/allocation_tests/")
+# FIPS mode is process-wide and one-way; it gets its own executable.
+list(FILTER Test_SOURCES EXCLUDE REGEX "/fips_tests/")
 # Plugin sources build into their own libraries (luxir_add_plugin), not luxir_test.
 list(FILTER Test_SOURCES EXCLUDE REGEX "/test/plugins/")
 
@@ -27,13 +29,16 @@ list(FILTER Test_SOURCES EXCLUDE REGEX "/cache/standalone/")
 list(FILTER Test_SOURCES EXCLUDE REGEX "/blas_lapack_test\\.cpp$")
 if(NOT LUXIR_TEST_BENCHMARKS)
   list(FILTER Test_SOURCES EXCLUDE REGEX "/bench/[^/]*\\.cpp$")
+  # The object request harness also exercises a generated FS index in the ordinary suite.
+  list(APPEND Test_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/bench/ObjectStoreBM.cpp")
 endif()
 
 add_executable(luxir_test ${Test_SOURCES})
-set_source_files_properties(test/LuxirTest.cpp PROPERTIES
+set_source_files_properties(test/LuxirTest.cpp bench/ObjectStoreBM.cpp PROPERTIES
   COMPILE_DEFINITIONS "LUXIR_TEST_BENCHMARKS=$<BOOL:${LUXIR_TEST_BENCHMARKS}>")
 target_include_directories(luxir_test PRIVATE .)
 target_compile_options(luxir_test PRIVATE ${LUXIR_TEST_WARNING_OPTIONS})
+luxir_line_tables_only(luxir_test)
 target_link_libraries(luxir_test PRIVATE luxir_lib benchmark::benchmark GTest::gtest)
 # HttpApiTest's helper (test/HttpReq.h) parses NDJSON with glaze (via luxir_lib) and
 # drives the HTTP server with a header-only Boost.Beast client.
@@ -59,12 +64,23 @@ if(NOT APPLE)
   endif()
 endif()
 
-# gtest/benchmark are the dominant parse cost across the ~40 test TUs; add them
-# to the shared heavy-header set (LUXIR_PCH_COMMON comes from the root CMake).
+# gtest/benchmark and the shared test helpers join the heavy-header set
+# (LUXIR_PCH_COMMON comes from the root CMake). The helpers pull in most of the
+# engine's headers, which were nearly all of a test TU's compile: about 190 of
+# the ~290 test TUs include them, and an engine header edit rebuilds those
+# anyway; the other test TUs now rebuild with them. Precompiling them cut a
+# test-only rebuild from 3,900 to 2,800 CPU seconds and halved the compile of
+# a typical test file. A helper header in the PCH must include what it uses.
+# Name the helpers through the include path: an absolute path would put the
+# checkout's location in the PCH and stop worktrees sharing ccache objects.
 target_precompile_headers(luxir_test PRIVATE
   ${LUXIR_PCH_COMMON}
   <gtest/gtest.h>
   <benchmark/benchmark.h>
+  <test/LuxirTest.h>
+  <test/TestUtils.h>
+  <test/LocalReq.h>
+  <test/CollectionHelper.h>
 )
 
 # Isolate allocation failure injection from the main tests and benchmarks. GNU
@@ -76,6 +92,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cla
   target_link_libraries(response_allocation_failure_test PRIVATE luxir_plugins luxir_lib GTest::gtest_main)
   target_link_options(response_allocation_failure_test PRIVATE
     -Wl,--wrap=_Znwm -Wl,--wrap=_ZdlPv -Wl,--wrap=_ZdlPvm)
+endif()
+
+# FIPS mode against the staged, validated provider (CMakeLists.txt,
+# luxir_fips_module). Skips itself where the provider is not built.
+add_executable(fips_mode_test fips_tests/FipsModeTest.cpp)
+target_include_directories(fips_mode_test PRIVATE .)
+target_link_libraries(fips_mode_test PRIVATE luxir_lib GTest::gtest_main)
+target_compile_definitions(fips_mode_test PRIVATE LUXIR_FIPS_STAGE_DIR="${CMAKE_BINARY_DIR}")
+if(TARGET luxir_fips_module)
+  add_dependencies(fips_mode_test luxir_fips_module)
 endif()
 
 set(LUXIR_TEST_X86 OFF)
@@ -155,6 +181,7 @@ set_property(SOURCE test/TestData.cpp APPEND PROPERTY COMPILE_DEFINITIONS
 # In-repo fixtures are copied too, so tests do not depend on __FILE__, which
 # LUXIR_CCACHE_RELATIVE_PATHS makes relative.
 configure_file(basic_tests/data/kstem_examples.txt "${LUXIR_TEST_DATA_DIR}/kstem_examples.txt" COPYONLY)
+configure_file(bench/object-store-requests.json "${LUXIR_TEST_DATA_DIR}/object-store-requests.json" COPYONLY)
 download("${LUXIR_TEST_DATA_DIR}/book.txt" https://www.gutenberg.org/files/2600/2600-0.txt e4bcf9042609b62c7de72a6f1b311f54c412943a9d641b7efcf79a464b5f31c8)
 
 # Unicode 15.1.0 conformance files for AnalysisTest (must match uni-algo's

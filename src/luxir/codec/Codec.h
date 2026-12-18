@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cassert>
+#include <span>
 #include <stdexcept>
 #include <bit>
 #if defined(__aarch64__)
@@ -179,14 +180,15 @@ public:
     const uint32_t bitsinlane = (slot / 4) * bits; /* bits already used in lane */
     const uint32_t firstwordinlane = bitsinlane / 32;
     const uint32_t secondwordinlane = (bitsinlane + bits - 1) / 32;
-    const uint32_t firstpart = in[4 * firstwordinlane + lane] >> (bitsinlane % 32);
+    // `in` points into segment bytes at any offset: read its words unaligned.
+    const uint32_t firstpart = loadUnaligned<uint32_t>(in + 4 * firstwordinlane + lane) >> (bitsinlane % 32);
     const uint32_t mask = (uint32_t)((1ull << bits) - 1);  /* 64-bit shift avoids UB at bits==32 */
     if (firstwordinlane == secondwordinlane) {
       /* easy common case */
       return minval + (firstpart & mask);
     } else {
       /* harder case where we need to combine two words */
-      const uint32_t secondpart = in[4 * firstwordinlane + 4 + lane];
+      const uint32_t secondpart = loadUnaligned<uint32_t>(in + 4 * firstwordinlane + 4 + lane);
       const uint32_t usablebitsinfirstword = 32 - (bitsinlane % 32);
       return minval + ((firstpart | (secondpart << usablebitsinfirstword)) & mask);
     }
@@ -212,6 +214,9 @@ public:
   // header fully determines every section's size. Returns the encoded byte
   // length (the same value decodeBlock would return).
   uint32_t skipBlock(const char* in, uint32_t inSz);
+
+  // Frame a bounded block without unpacking it. Zero indicates corruption.
+  static uint32_t checkedBlockBytes(std::span<const char> in);
 };
 
 /// Delta-coded PForDelta -- the documents codec. Applies an adjacent delta over
@@ -228,6 +233,10 @@ public:
   // the first block of a term).  encodeBlock mutates `in`.
   void encodeBlock(uint32_t* in, uint32_t inSz, char* out, uint32_t& outSz, uint32_t base);
   uint32_t decodeBlock(const char* in, uint32_t inSz, uint32_t* out, uint32_t& outSz, uint32_t base);
+
+  // Decode one bounded block. Zero indicates bad framing or doc gaps.
+  static uint32_t decodeCheckedBlock(std::span<const char> in, uint32_t* out,
+                                     uint32_t base, uint32_t lastDoc, bool first);
 
   // U32Codec interface (base == 0): standalone, self-contained blocks, used by
   // the codec round-trip tests / benchmarks.

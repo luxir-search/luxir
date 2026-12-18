@@ -235,11 +235,6 @@ struct Target {
   uint64_t fsize = 0;
 };
 
-struct Settled {
-  std::atomic<uint32_t> done = 0;
-  ReadView view;
-  std::exception_ptr error;
-};
 
 // What ReadScope::tryPin does: the inline path when it has one, the seam otherwise or when that declines.
 inline std::optional<ReadView> pinVia(Target& target, Ledger& ledger, PinLedger* fast, uint64_t off, uint64_t len) {
@@ -265,15 +260,11 @@ template <class Call> auto insist(uint64_t& refusals, Call&& call) {
 
 // One required ask, waited for: what ReadScope::pin does after a tryPin miss.
 const char* demand(Target& target, Ledger& ledger, uint64_t off, uint64_t len, bool& refused) {
-  Settled settled;
+  CacheResult settled;
   CacheRead read = {target.file, ReadExtent(target.fsize, off, len), PartKind::DOCS};
-  target.core->submit(ledger, std::span<const CacheRead>(&read, 1), {}, [&settled](size_t, ReadView view, std::exception_ptr error) {
-    settled.view = view;
-    settled.error = error;
-    settled.done.store(1);
-    settled.done.notify_one();
-  });
-  settled.done.wait(0);
+  auto submitted = target.core->submit(ledger, std::span(&read, 1), {}, std::span(&settled, 1));
+  if (submitted.error) settled.error = std::move(submitted.error);
+  if (submitted.pending) submitted.pending->finish(0, settled);
   refused = false;
   if (!settled.error) return settled.view.data();
   try {
@@ -547,7 +538,7 @@ int main(int argc, char** argv) {
   if (useCore) {
     // Threads inherit the creator's affinity: read workers share the cold CPUs, the coordinator gets its own.
     if (cfg.pin) pinCpus(16, 14);
-    pool = std::make_shared<ReadIOPool>((uint32_t)cfg.io, 4096);
+    pool = std::make_shared<ReadIOPool>((uint32_t)cfg.io);
     PreadOptions pread;
     pread.direct = cfg.direct != 0;
     auto source = std::make_shared<PreadReadSource>(cfg.file, pool, ReadIdentity{"fs", "bench", "1", ""}, pread);

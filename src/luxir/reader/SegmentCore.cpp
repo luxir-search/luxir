@@ -6,6 +6,7 @@
 #include "luxir/store/ReadScopeAccess.h"
 
 #include <algorithm>
+#include <tuple>
 #include <cstring>
 #include <filesystem>
 #include <format>
@@ -43,6 +44,8 @@ field_parts::Slice headerOf(uint32_t fileNumber) {
   };
   try {
     std::rethrow_exception(error);
+  } catch (const RequestInterrupted&) {
+    throw;
   } catch (const std::bad_alloc&) {
     throw;
   } catch (const ApiError& e) {
@@ -112,7 +115,7 @@ SegmentCore::SegmentCore(uint64_t segId, uint64_t creatorEpoch)
 SegmentCore::~SegmentCore() = default;
 
 ReadView SegmentCore::pinSlice(InputFile& file, field_parts::Slice part, PartKind kind) {
-  auto* scope = currentReadScope;
+  auto* scope = currentReadScope();
   if (!scope) throw std::logic_error("cached segment read requires a bound ReadScope");
   try {
     return ReadScopeAccess::pin(*scope, file,
@@ -120,8 +123,8 @@ ReadView SegmentCore::pinSlice(InputFile& file, field_parts::Slice part, PartKin
   } catch (...) { rethrowStorageReadError(); }
 }
 
-template <typename FindOwner>
-bool SegmentCore::tryAdjacentSlices(std::span<const TypedSlice> parts, std::span<ReadView> views, FindOwner&& findOwner) {
+template <typename TryCover>
+bool SegmentCore::tryAdjacentSlices(std::span<const TypedSlice> parts, std::span<ReadView> views, TryCover&& tryCover) {
   assert(parts.size() == views.size());
   if (parts.empty()) return true;
 #ifndef NDEBUG
@@ -145,8 +148,7 @@ bool SegmentCore::tryAdjacentSlices(std::span<const TypedSlice> parts, std::span
       for (auto& view : views) view = {};
       return true;
     }
-    auto& owner = findOwner(file);
-    if (auto covering = ReadScopeAccess::tryChecked(owner, file, extent, parts.front().kind)) {
+    if (auto covering = tryCover(file, extent, parts.front().kind)) {
       for (size_t i = 0; i < parts.size(); ++i) {
         auto& part = parts[i].slice;
         views[i] = part.bytes ? covering->subspan(part.location.offset() - begin, part.bytes) : ReadView();
@@ -157,8 +159,12 @@ bool SegmentCore::tryAdjacentSlices(std::span<const TypedSlice> parts, std::span
   return false;
 }
 
-bool SegmentCore::tryAdjacentSlices(ReadScopeAccess& pins, std::span<const TypedSlice> parts, std::span<ReadView> views) {
-  if (!tryAdjacentSlices(parts, views, [&](InputFile& file) -> auto& { return pins.owner(file); })) return false;
+bool SegmentCore::tryAdjacentSlices(ReadScopeAccess& pins, std::span<const TypedSlice> parts, std::span<ReadView> views,
+                                    ScopedReadPin* loan) {
+  if (!tryAdjacentSlices(parts, views, [&](InputFile& file, ReadExtent extent, PartKind kind) {
+    if (loan) return loan->tryChecked(pins, file, extent, kind);
+    return ReadScopeAccess::tryChecked(pins.owner(file), file, extent, kind);
+  })) return false;
   if (auto* observer = ordinalReadObserver.load(std::memory_order_acquire)) [[unlikely]] {
     for (const auto& [part, kind] : parts) {
       if (!part.bytes || !isOrdinalRead(kind) || !isCached(part)) continue;
@@ -169,9 +175,11 @@ bool SegmentCore::tryAdjacentSlices(ReadScopeAccess& pins, std::span<const Typed
 }
 
 void SegmentCore::pinAdjacent(InputFile& file, std::span<const TypedSlice> parts, std::span<ReadView> views) {
-  auto* scope = currentReadScope;
+  auto* scope = currentReadScope();
   if (!scope) throw std::logic_error("cached segment read requires a bound ReadScope");
-  if (tryAdjacentSlices(parts, views, [&](InputFile& input) -> auto& { return ReadScopeAccess::owner(*scope, input); })) return;
+  if (tryAdjacentSlices(parts, views, [&](InputFile& input, ReadExtent extent, PartKind kind) {
+    return ReadScopeAccess::tryChecked(ReadScopeAccess::owner(*scope, input), input, extent, kind);
+  })) return;
   // Cold parts retain individual kinds and failure slots; successful slots are still adopted.
   std::optional<ReadRound> round;
   std::vector<std::pair<size_t, size_t>> missing;
@@ -282,10 +290,11 @@ SegmentCore::Source SegmentCore::source(uint64_t id, uint64_t epoch, CatalogRang
 }
 
 bool SegmentCore::openBaseFile(Directory& dir, std::string_view segment, uint32_t number, uint64_t expected,
-                               bool missingFileOK, bool expectSynced) {
+                               bool missingFileOK, OpenOptions options) {
   auto name = Postings::getIndexFileName(segment, number);
   // With the manifest's size, size() needs no request; see Directory::openFile.
-  auto file = dir.openFile(name, {.expectSynced = expectSynced, .size = expected});
+  options.size = expected;
+  auto file = dir.openFile(name, options);
   if (!file) {
     if (missingFileOK) return false;
     throw std::filesystem::filesystem_error(
@@ -305,8 +314,8 @@ bool SegmentCore::openBaseFile(Directory& dir, std::string_view segment, uint32_
   return true;
 }
 
-// Name every file's header and file 0's catalog before submitting the shared frontier.
-bool SegmentCore::beginOpen(Directory& dir, PendingOpen& pending, bool missingFileOK, bool expectSynced,
+// Name the eager headers and file 0's catalog before submitting the shared frontier.
+bool SegmentCore::beginOpen(Directory& dir, PendingOpen& pending, bool missingFileOK, OpenOptions options,
                             OpenRound& round) {
   constexpr uint32_t primary = Postings::PRIMARY_FILE;
   const auto& source = pending.source;
@@ -314,7 +323,7 @@ bool SegmentCore::beginOpen(Directory& dir, PendingOpen& pending, bool missingFi
   files.resize(source.files.size());
   for (uint32_t number = 0; number < files.size(); ++number) {
     if (!source.files[number]) continue;
-    if (!openBaseFile(dir, pending.name, number, source.files[number], missingFileOK, expectSynced)) {
+    if (!openBaseFile(dir, pending.name, number, source.files[number], missingFileOK, options)) {
       return false;
     }
   }
@@ -329,7 +338,9 @@ bool SegmentCore::beginOpen(Directory& dir, PendingOpen& pending, bool missingFi
     primaryContext.invalid("catalog starts inside file header", "invalid segment catalog");
   }
   for (uint32_t number = 0; number < files.size(); ++number) {
-    if (files[number].file) round.require(*this, headerOf(number), PartKind::HEADER);
+    const auto& file = files[number].file;
+    // The hashed catalog and manifest sizes identify the layout for cached files.
+    if (file && (file->directImage || !range.xxh3)) round.require(*this, headerOf(number), PartKind::HEADER);
   }
   round.require(*this, {{primary, range.offset}, range.length}, PartKind::CATALOG);
   return true;
@@ -339,7 +350,8 @@ void SegmentCore::finishOpen(const PendingOpen& pending, OpenRound& round) {
   constexpr uint32_t primary = Postings::PRIMARY_FILE;
   size_t slot = pending.firstSlot;
   for (uint32_t number = 0; number < files.size(); ++number) {
-    if (!files[number].file) continue;
+    const auto& file = files[number].file;
+    if (!file || (!file->directImage && range.xxh3)) continue;
     validateSegmentFileHeader(round.view(*this, headerOf(number), slot), pending.name, number);
   }
   SegmentReadContext primaryContext{this, PackedTerm(nullptr), primary};
@@ -357,7 +369,7 @@ void SegmentCore::finishOpen(const PendingOpen& pending, OpenRound& round) {
 // first that cannot open (a throw, or a missing file the caller retries on),
 // and after the wait the lowest segment that failed decides, whichever batch
 // completed first.
-void SegmentCore::openPending(Directory& dir, std::span<PendingOpen> opens, bool missingFileOK, bool expectSynced) {
+void SegmentCore::openPending(Directory& dir, std::span<PendingOpen> opens, bool missingFileOK, OpenOptions options) {
   size_t stop = opens.size();
   std::exception_ptr thrown;
   {
@@ -366,7 +378,8 @@ void SegmentCore::openPending(Directory& dir, std::span<PendingOpen> opens, bool
       auto& pending = opens[i];
       pending.firstSlot = round.slots;
       bool opened = false;
-      try { opened = pending.core->beginOpen(dir, pending, missingFileOK, expectSynced, round); }
+      try { opened = pending.core->beginOpen(dir, pending, missingFileOK, options, round); }
+      catch (const RequestInterrupted&) { throw; }
       catch (...) { thrown = std::current_exception(); }
       pending.endSlot = round.slots;
       if (opened) continue;
@@ -391,7 +404,7 @@ bool SegmentCore::initializeFromFiles(Directory& dir, bool missingFileOK, bool e
   constexpr uint32_t primary = Postings::PRIMARY_FILE;
   auto segment = segmentName();
   SegmentReadContext primaryContext{this, PackedTerm(nullptr), primary};
-  if (!openBaseFile(dir, segment, primary, 0, missingFileOK, expectSynced)) return false;
+  if (!openBaseFile(dir, segment, primary, 0, missingFileOK, {.expectSynced = expectSynced})) return false;
   OperationReadScope discovery;
   auto file0 = discovery.scope.pin(ReadPart::wholeFile(*files[primary].file, PartKind::CONTROL).whole());
   validateSegmentFileHeader(file0, segment, primary);
@@ -404,7 +417,7 @@ bool SegmentCore::initializeFromFiles(Directory& dir, bool missingFileOK, bool e
   sizes[primary] = files[primary].size;
   OpenRound round;
   for (auto number : numbers.subspan(1)) {
-    if (!openBaseFile(dir, segment, number, 0, missingFileOK, expectSynced)) return false;
+    if (!openBaseFile(dir, segment, number, 0, missingFileOK, {.expectSynced = expectSynced})) return false;
     sizes[number] = files[number].size;
     round.require(*this, headerOf(number), PartKind::HEADER);
   }
@@ -433,6 +446,71 @@ void SegmentCore::initializeSpaces() {
   }
 }
 
+void SegmentCore::listParts(const std::function<bool(std::string_view space, std::string_view field)>& data,
+                            const std::function<void(const ListedPart&)>& visit) {
+  // A part with no bytes asks nothing. A null location is not tested: file 0's
+  // header and any part at file 0 offset 0 are real parts.
+  auto emit = [&](field_parts::Slice slice, PartKind kind, std::string_view space, std::string_view field = {}) {
+    if (slice.bytes) visit({slice, kind, space, field});
+  };
+  forEachBaseFile([&](uint32_t number, uint64_t) { emit(headerOf(number), PartKind::HEADER, {}); });
+  emit({{Postings::PRIMARY_FILE, range.offset}, range.length}, PartKind::CATALOG, {});
+  emit(catalog.versionRuns().slice, PartKind::VERSIONS, {});
+  std::vector<std::tuple<std::string_view, int32_t, const DecodedFieldRecord*>> selected;
+  for (size_t ordinal = 0; ordinal < spaces().size(); ++ordinal) {
+    const auto& space = spaces()[ordinal];
+    std::string_view path = space.path;
+    emit(space.ownership.ends, PartKind::COLUMN_INDEX, path);
+    emit(space.ownership.owners, PartKind::COLUMN_INDEX, path);
+    auto* reader = spaceReader((SpaceOrdinal)ordinal);
+    for (int32_t i = 0; i < reader->numFields(); ++i) {
+      const auto* record = reader->fieldInfo(i);
+      if (!record) continue;
+      std::string_view name(record->name);
+      auto navigation = [&](field_parts::Slice slice, PartKind kind) { emit(slice, kind, path, name); };
+      navigation(record->termBlockOffsets(), PartKind::TERM_OFFSETS);
+      navigation(record->termTrie(), PartKind::TERM_TRIE);
+      if (const auto* number = record->numberColumn()) navigation(number->index(), PartKind::COLUMN_INDEX);
+      navigation(record->ordBlockMetadata(space.maxDoc), PartKind::COLUMN_INDEX);
+      navigation(record->endValueRanks(), PartKind::COLUMN_INDEX);
+      navigation(record->owners(), PartKind::COLUMN_INDEX);
+      if (record->points()) navigation(record->pointsDirectory(), PartKind::POINTS_INDEX);
+      if (const auto* stored = record->stored()) {
+        navigation(stored->names(), PartKind::STORED_INDEX);
+        navigation(stored->firstDocs, PartKind::STORED_INDEX);
+        navigation(stored->chunkOffsets, PartKind::STORED_INDEX);
+      }
+      navigation(record->idFilter(), PartKind::ID_FILTER);
+      if (data(path, name)) selected.emplace_back(path, space.maxDoc, record);
+    }
+  }
+  for (const auto& [path, maxDoc, record] : selected) {
+    std::string_view name(record->name);
+    auto extent = [&](field_parts::Slice slice, PartKind kind) { emit(slice, kind, path, name); };
+    if (const auto* terms = record->terms()) {
+      extent(terms->dictionaryBlocks(), PartKind::TERM_BLOCKS);
+      for (const auto& run : terms->runs) {
+        extent(run.docs, PartKind::DOCS);
+        extent(run.positions, PartKind::POSITIONS);
+      }
+    }
+    extent(record->docsBitmap(), PartKind::DOCS_BITMAP);
+    extent(record->normsValues(maxDoc), PartKind::NORMS);
+    if (const auto* number = record->numberColumn()) extent(number->blocks(), PartKind::COLUMN);
+    if (const auto* ord = record->ordColumn()) extent(ord->values(), PartKind::COLUMN);
+    if (const auto* bytes = record->bytesColumn()) {
+      extent(bytes->values, record->type == FieldType::VECTOR ? PartKind::VECTORS : PartKind::COLUMN);
+      extent(bytes->endOffsets, PartKind::COLUMN_INDEX);
+      extent(bytes->ordValues(record->numValues), PartKind::COLUMN);
+    }
+    if (const auto* points = record->points()) extent(points->leaves(), PartKind::POINTS);
+    if (const auto* stored = record->stored()) {
+      extent(stored->chunks(), PartKind::STORED);
+      extent(stored->dictionary(), PartKind::STORED);
+    }
+  }
+}
+
 std::optional<IdFilter> SegmentCore::idFilter() {
   const auto* info = root.fieldInfo("id");
   auto part = info ? info->idFilter() : field_parts::Slice();
@@ -452,12 +530,12 @@ std::shared_ptr<SegmentCore> SegmentCore::create(Directory& dir, const api::Segm
 std::shared_ptr<SegmentCore> SegmentCore::create(Directory& dir, uint64_t segId, uint64_t creatorEpoch,
                                                  const Source& source, bool missingFileOK, bool expectSynced) {
   PendingOpen pending(segId, creatorEpoch, source);
-  openPending(dir, std::span(&pending, 1), missingFileOK, expectSynced);
+  openPending(dir, std::span(&pending, 1), missingFileOK, {.expectSynced = expectSynced});
   return std::move(pending.core);
 }
 
 void SegmentCore::open(Directory& dir, std::span<const api::SegmentInfo> segments,
-                       std::span<std::shared_ptr<SegmentCore>> cores, bool missingFileOK, bool expectSynced) {
+                       std::span<std::shared_ptr<SegmentCore>> cores, bool missingFileOK, OpenOptions options) {
   assert(segments.size() == cores.size());
   auto missing = (size_t)std::ranges::count(cores, nullptr);
   if (!missing) return;  // A reopen that carries every core over allocates nothing.
@@ -470,7 +548,7 @@ void SegmentCore::open(Directory& dir, std::span<const api::SegmentInfo> segment
                        makeSource(segment.seg_id, segment.creator_epoch, catalogRangeFromManifest(segment.catalog),
                                   segment.max_doc, segment.files), i);
   }
-  openPending(dir, opens, missingFileOK, expectSynced);
+  openPending(dir, opens, missingFileOK, options);
   for (auto& pending : opens) cores[pending.slot] = std::move(pending.core);
 }
 

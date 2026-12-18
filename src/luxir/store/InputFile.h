@@ -20,6 +20,7 @@ class InputFile {
   friend class ReadPart;
   friend class ReadScope;
   friend class ReadScopeAccess;
+  friend struct ScopedReadPin;
   friend class ReadRound;
   friend class ReadAdvice;
   friend class SegmentCore;

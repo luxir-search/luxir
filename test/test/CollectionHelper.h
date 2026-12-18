@@ -16,6 +16,7 @@
 #include <future>
 #include <initializer_list>
 #include <memory_resource>
+#include <optional>
 
 #include "luxir/util/thread.h"
 
@@ -82,15 +83,15 @@ private:
 
   // Run a fully-built (arena-backed) concrete UpdateRequest synchronously. `request` and its
   // backing arena must outlive this call (they do: the caller holds them on the stack).
-  IndexResult runSync(const luxir::api::UpdateRequest& request) {
+  IndexResult runSync(const luxir::api::UpdateRequest& request, std::optional<int64_t> dateMathNow = std::nullopt) {
     auto writer = collection().getShard()->getIndexWriter();
 
     class BlockingProtoUpdateMessage : public ProtoUpdateMessage {
     public:
       Blocker blocker;
       IndexResult* out;
-      BlockingProtoUpdateMessage(const RequestProto* req, IndexResult* out)
-        : ProtoUpdateMessage(req), out(out) {}
+      BlockingProtoUpdateMessage(const RequestProto* req, IndexResult* out, std::optional<int64_t> dateMathNow)
+        : ProtoUpdateMessage(req, dateMathNow), out(out) {}
       void done(IndexWriter& iw) override {
         unused(iw);
         fillResult(*this, *out);
@@ -99,7 +100,7 @@ private:
     };
 
     IndexResult result;
-    BlockingProtoUpdateMessage msg(&request, &result);
+    BlockingProtoUpdateMessage msg(&request, &result, dateMathNow);
     bool ok = writer->submitUpdate(&msg);
     assert(ok);
     unused(ok);
@@ -197,8 +198,6 @@ public:
       deleteIds_.push_back(build::arenaStr(mr_, id));
       return *this;
     }
-    UpdateBuilder& overwrite(bool v = true) { request_.allow_dups = !v; return *this; }
-    UpdateBuilder& allowDups(bool v = true) { request_.allow_dups = v; return *this; }
     UpdateBuilder& allOrNone(bool v = true) { request_.all_or_none = v; return *this; }
     UpdateBuilder& returnIds(bool v = true) { request_.return_ids = v; return *this; }
     UpdateBuilder& fieldMap(std::initializer_list<std::pair<std::string_view, std::string_view>> entries) {
@@ -258,6 +257,8 @@ public:
     : node_(&node) {
     collection_ = node.getOrCreateCollection(id);
     getIndexWriter()->setMergeFactor(node.getConfig().index.merge_factor);
+    // Tests lay out segments one update message at a time (see LuxirTest.cpp).
+    getIndexWriter()->parallelUpdateChunkDocs = 0;
   }
 
   Collection& collection() { return *collection_; }
@@ -272,30 +273,32 @@ public:
   }
 
   IndexResult index(const Doc& doc, UpdateMessage::CommitType commitType = UpdateMessage::NO_COMMIT,
-                    bool overwrite = false, uint32_t maxSegments = 0) {
-    return indexAll({&doc, 1}, commitType, overwrite, maxSegments);
+                    uint32_t maxSegments = 0) {
+    return indexAll({&doc, 1}, commitType, maxSegments);
   }
 
   // Submit a fully-built UpdateBuilder (for cases the convenience methods don't cover:
   // all_or_none, return_ids, mixed adds + deletes); build docs with builder.add().
-  IndexResult submit(UpdateBuilder& builder) { return runSync(builder.finish()); }
+  // dateMathNow, when set, is the clock NOW-relative dates resolve against.
+  IndexResult submit(UpdateBuilder& builder, std::optional<int64_t> dateMathNow = std::nullopt) {
+    return runSync(builder.finish(), dateMathNow);
+  }
 
   // Distinct names keep a single document's braced fields unambiguous.
   // Consume initializer lists synchronously, before their backing array expires.
   IndexResult indexAll(std::initializer_list<Doc> docs,
                        UpdateMessage::CommitType commitType = UpdateMessage::NO_COMMIT,
-                       bool overwrite = false, uint32_t maxSegments = 0) {
+                       uint32_t maxSegments = 0) {
     return indexAll(std::span<const Doc>(docs.begin(), docs.size()),
-                    commitType, overwrite, maxSegments);
+                    commitType, maxSegments);
   }
 
   IndexResult indexAll(std::span<const Doc> docs,
                        UpdateMessage::CommitType commitType = UpdateMessage::NO_COMMIT,
-                       bool overwrite = false, uint32_t maxSegments = 0) {
+                       uint32_t maxSegments = 0) {
     UpdateBuilder b;
     for (const auto& doc : docs) b.add(doc);
     if (commitType != UpdateMessage::NO_COMMIT) b.commit(false, maxSegments);
-    b.overwrite(overwrite);
     return runSync(b.finish());
   }
 
@@ -323,16 +326,15 @@ public:
 
   // Async version of index.  Docs are copied into the update message's arena.
   void index(Doc&& doc, std::function<void(const IndexResult& result)>&& callback,
-             UpdateMessage::CommitType commitType = UpdateMessage::NO_COMMIT, bool overwrite = false) {
-    index(std::vector<Doc>{std::move(doc)}, std::move(callback), commitType, overwrite);
+             UpdateMessage::CommitType commitType = UpdateMessage::NO_COMMIT) {
+    index(std::vector<Doc>{std::move(doc)}, std::move(callback), commitType);
   }
 
   void index(std::vector<Doc>&& docs, std::function<void(const IndexResult& result)>&& callback,
-             UpdateMessage::CommitType commitType = UpdateMessage::NO_COMMIT, bool overwrite = false) {
+             UpdateMessage::CommitType commitType = UpdateMessage::NO_COMMIT) {
     runAsync([&](UpdateBuilder& builder) {
       for (const auto& doc : docs) builder.add(doc);
       if (commitType != UpdateMessage::NO_COMMIT) builder.commit();
-      builder.overwrite(overwrite);
     }, std::move(callback));
   }
 

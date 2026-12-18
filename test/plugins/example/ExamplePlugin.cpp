@@ -4,6 +4,7 @@
 #include "luxir/util/Signal.h"
 #include <algorithm>
 #include <optional>
+#include <future>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -17,6 +18,7 @@
 #include "luxir/plugin/Registries.h"
 #include "luxir/server/LuxirNode.h"
 #include "test/StrictStorage.h"
+#include "luxir/server/UpdateSubmission.h"
 
 namespace luxir::example {
 
@@ -139,6 +141,8 @@ public:
     std::vector<Range<std::string_view>> terms;
     for (const auto& segment : segments) {
       if (committedOnly && !segment.firstCommitTime) continue;
+      // A terminal segment is past half of a merge cap: leave it whole.
+      if (segment.terminal) continue;
       auto header = segment.summary->field(field);
       if (!header) continue;
       if (const auto* bounds = std::get_if<field_parts::ScalarBounds>(&header->bounds)) {
@@ -263,6 +267,7 @@ public:
     r.query.add("unscoped_value", ::example::unscopedDef());
     r.searchOps.add("sample_docs", ::example::makeSampleDocs);
     r.searchOps.add("query_count", ::example::makeQueryCount);
+    r.searchOps.add("domain_count", ::example::makeDomainCount);
     // Adds a "label" column holding the configured text to every emitted hit.
     r.hitDecorators.add("label", [](DecoratorContext&, const ParamReader& params) {
       struct Label : HitDecorator {
@@ -313,14 +318,49 @@ public:
     });
     r.http.add("GET", "/_plugins/example/ping", [](HttpPluginRequest& request, HttpPluginResponse& response) {
       request.node.pluginState<::example::NodeState>("example")->routes++;
+      if (request.queryParam("throw")) throw 42;  // not a std::exception
       const std::string* echo = request.queryParam("echo");
       response.body = R"({"pong":")" + (echo ? *echo : std::string()) + R"("})";
     });
+    // The same answer from a control thread and from the connection's I/O
+    // thread, so the tests can tell where each route runs.
+    for (auto [path, executor] : {std::pair{"/_plugins/example/control_ping", HttpRouteExecutor::CONTROL},
+                                  std::pair{"/_plugins/example/io_ping", HttpRouteExecutor::IO}}) {
+      r.http.add("GET", path, [](HttpPluginRequest& request, HttpPluginResponse& response) {
+        request.node.pluginState<::example::NodeState>("example")->routes++;
+        if (request.queryParam("throw")) throw 42;  // not a std::exception
+        response.body = R"({"pong":""})";
+      }, false, false, executor);
+    }
     // A collection route answered by a search: POST {"ids": [...]} runs sample_docs.
     r.http.add("POST", "/collections/{collection}/_sample", [](HttpPluginRequest& request, HttpPluginResponse& response) {
       response.searchCollection = *request.pathParam("collection");
       response.searchBody = R"({"ops":{"sample":{"sample_docs":)" + std::string(request.body) + "}}}";
     });
+    // A mutating collection route that writes through the in-process update
+    // path: POST an /update body, get its UpdateResponse back.  A request
+    // handler holds a worker while it waits, so it refuses over the node's
+    // admission limit (429) rather than parking.
+    r.http.add("POST", "/collections/{collection}/_example_index",
+               [](HttpPluginRequest& request, HttpPluginResponse& response) {
+      auto submission = std::make_unique<UpdateSubmission>();
+      submission->parseJson(request.body);
+      submission->request.collection = api::build::arenaStr(submission->arena, *request.pathParam("collection"));
+      submission->tenant = request.tenant;
+      auto finished = std::make_shared<std::promise<std::shared_ptr<UpdateResult>>>();
+      auto result = finished->get_future();
+      submitUpdate(request.node, std::move(submission),
+                   [finished](std::shared_ptr<UpdateResult> done) { finished->set_value(std::move(done)); },
+                   UpdateAdmissionPolicy::REFUSE);
+      auto done = result.get();
+      if (!done) throw std::runtime_error("update failed");
+      // Refused before indexing: answer with that error's status.
+      if (done->response.error && done->response.status == api::UpdateResponse_::Status::ERROR) {
+        auto info = api::build::errorInfo(*done->response.error);
+        throw ApiError(info.kind, info.code, info.message);
+      }
+      if (!api::write_json(done->response, response.body)) throw std::runtime_error("failed to serialize update response");
+    }, true);
   }
   std::unique_ptr<luxir::PluginNodeState> createNodeState(luxir::LuxirNode& node) override {
     if (throwOnNodeStateCreation.load()) throw std::runtime_error("example node state creation failed");

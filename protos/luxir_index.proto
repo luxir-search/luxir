@@ -16,7 +16,7 @@ message IndexInfo {
   uint64 commit_time = 2;             // Commit time of this index (microseconds since epoch)
   uint64 index_gen = 3;               // Generation of this index (incremented on each commit)
   uint64 core_gen = 4;                // Segment composition generation (incremented only when segments change, not deletes)
-  uint64 update_version = 5;          // Highest update version in this index (incremented on each update)
+  uint64 update_version = 5;          // Highest update version reflected: a high-water mark, lower versions may be absent
   FileDescriptor schema_file = 6;    // Immutable schema definition and introduction history
   SchemaReference schema = 7;        // Schema binding at commit
   string incarnation = 8;            // Timestamp lineage id, also the incarnation directory name
@@ -28,6 +28,9 @@ message IndexInfo {
   // SegmentInfo.overlays.
   repeated AuxIndexInfo aux_indexes = 16;
 
+  // Generated-id clock high-water mark (milliseconds since 2026-01-01): a
+  // reopened writer never generates an id timestamp below it.
+  uint64 id_clock_ms = 19;
   // Allocation high-water mark for source file names ("v<seq>.<epoch>"), including files
   // that are no longer referenced. Durable only at commit: the writer epoch in
   // the name keeps a sequence number reused after a crash from naming the same file.

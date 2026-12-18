@@ -168,7 +168,7 @@ public:
   // the file is missing and missingFileOK is set, so the caller can reload the manifest.
   static std::shared_ptr<SegmentLive> open(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uint64_t liveGen,
                                            uint64_t liveEpoch, int32_t maxDoc, int32_t numLive, uint64_t size,
-                                           bool missingFileOK, bool expectSynced);
+                                           bool missingFileOK, OpenOptions options);
 
   int32_t numLive() const noexcept { return liveCount; }
   int32_t size() const noexcept { return maxDoc; }
@@ -203,7 +203,7 @@ public:
   // Opens the entry's files. Null when one is missing and missingFileOK is
   // set, so the caller can reload the manifest.
   static std::shared_ptr<SegmentOverlay> open(Directory& dir, const luxir::api::AuxIndexInfo& entry,
-                                              std::string segment, bool missingFileOK);
+                                              std::string segment, bool missingFileOK, OpenOptions options = {.expectSynced = true});
 
   std::string_view name() const noexcept { return info.name; }
   std::string_view kind() const noexcept { return info.kind; }
@@ -401,6 +401,7 @@ public:
     bool exists() const noexcept;
     size_t size() const noexcept;
     const Similarity::FieldStats& stats() const;
+    FieldType::Type type() const;
     // Union of the segment-specific flags over the field's segments.
     uint8_t segFlags() const;
     // Some segment holds the field as text written without length norms.
@@ -487,6 +488,7 @@ private:
     std::string path;
     std::vector<Segment> segs;
     OnceFlag fieldNamesOnce;
+    OnceFlag physicalNamesOnce;
     std::vector<std::string_view> physicalNames;
     std::vector<ProjectableField> projectable;
     std::shared_ptr<FieldCache> fields;
@@ -500,9 +502,10 @@ private:
       return projectable;
     }
     std::span<const std::string_view> physicalFieldNames() {
-      buildFieldNameLists();
+      buildPhysicalNames();
       return physicalNames;
     }
+    void buildPhysicalNames();
   };
 
   struct PhysicalCore {
@@ -683,11 +686,37 @@ public:
   // on access. Unused fields never prevent opening or using a reader.
   FieldSegments field(std::string_view name) const;
 
+  // BM25 parameters of a physical field in this reader's schema; the defaults
+  // when the schema does not list it.
+  Bm25Params bm25(std::string_view name) const;
+
   struct FieldLookup {
     FieldSegments segments;
     FieldType* mismatchedSchemaType = nullptr;
   };
   FieldLookup lookupField(std::string_view name) const;
+
+  // A part of a segment file, as listParts() lists it.
+  struct ListedPart {
+    std::string file;  // The segment file's name.
+    uint64_t offset = 0;
+    uint64_t length = 0;
+    PartKind kind = PartKind::HEADER;  // isMetadata(kind) tells navigation from data.
+    std::string space;  // Row space path, empty for the root.
+    std::string field;  // Physical field name, empty for a part of the segment.
+  };
+  // Lists, for each segment of the snapshot, the file headers, the catalog,
+  // version runs and ownership columns, every field's navigation parts (term
+  // routing data, column and block indexes, points directories, stored
+  // indexes, id filters), and the data parts of the fields named in
+  // `dataFields` (physical names, in any row space), or of every field with
+  // allData. Reads nothing from storage: it walks the decoded catalogs.
+  std::vector<ListedPart> listParts(std::span<const std::string_view> dataFields = {}, bool allData = false);
+  // Advises the cache of every listed part through one ReadRound on an
+  // operation scope, so reads that follow find them resident or loading.
+  // Best effort and asynchronous: it does not wait for the fills. Returns
+  // the number of parts advised.
+  size_t warm(std::span<const std::string_view> dataFields = {}, bool allData = false);
 
   std::shared_ptr<OrdMap> getOrdMap(std::string_view name);
 

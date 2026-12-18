@@ -9,6 +9,7 @@
 #include "luxir/store/Manifest.h"
 #include "luxir/store/CorruptionMarker.h"
 #include "luxir/util/Signal.h"
+#include "luxir/server/Tls.h"
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
 #include <glaze/glaze.hpp>
@@ -44,10 +45,15 @@ void validateIncarnation(std::string_view value) {
 }
 
 struct Source {
-  std::string host, port, authority;
-  explicit Source(const std::string& url) {
-    if (!url.starts_with("http://")) throw std::invalid_argument("replication.source must be an http:// URL");
-    authority = url.substr(7);
+  std::string scheme, host, port, authority;
+  // https:// only: verifies the server and presents the client certificate.
+  std::shared_ptr<net::ssl::context> tls;
+  Source(const std::string& url, const TlsConfig& tlsConfig) {
+    if (url.starts_with("http://")) scheme = "http";
+    else if (url.starts_with("https://")) scheme = "https";
+    else throw std::invalid_argument("replication.source must be an http:// or https:// URL");
+    std::string defaultPort = scheme == "https" ? "443" : "80";
+    authority = url.substr(scheme.size() + 3);
     while (authority.ends_with('/')) authority.pop_back();
     if (authority.empty() || authority.find_first_of("/?#@") != std::string::npos) {
       throw std::invalid_argument("replication.source must name a host and optional port, without a path or credentials");
@@ -57,17 +63,19 @@ struct Source {
       auto bracket = authority.find(']');
       if (bracket == std::string::npos) throw std::invalid_argument("invalid IPv6 source URL");
       host = authority.substr(1, bracket - 1);
-      port = bracket + 1 == authority.size() ? "80" : authority.substr(bracket + 2);
+      port = bracket + 1 == authority.size() ? defaultPort : authority.substr(bracket + 2);
     } else {
       host = authority.substr(0, colon);
-      port = colon == std::string::npos ? "80" : authority.substr(colon + 1);
+      port = colon == std::string::npos ? defaultPort : authority.substr(colon + 1);
     }
     uint64_t portNumber = 0;
     auto [end, error] = std::from_chars(port.data(), port.data() + port.size(), portNumber);
     if (host.empty() || port.empty() || error != std::errc() || end != port.data() + port.size() || portNumber == 0 || portNumber > 65535) {
       throw std::invalid_argument("invalid replication source address");
     }
+    if (scheme == "https") tls = makeClientTlsContext(tlsConfig);
   }
+  std::string url() const { return scheme + "://" + authority; }
 };
 
 // Blocking only on dedicated follower threads. Asynchronous socket operations
@@ -75,7 +83,8 @@ struct Source {
 class Client {
   net::io_context io;
   net::ip::tcp::resolver resolver{io};
-  beast::tcp_stream stream{io};
+  // Recreated per connection: a TLS stream cannot be reused once closed.
+  std::optional<HttpStream> stream;
   beast::flat_buffer buffer;
   std::optional<std::stop_callback<std::function<void()>>> cancellation;
   const Source& source;
@@ -86,7 +95,8 @@ class Client {
   size_t responseBytes = 0;
   static bool disconnected(beast::error_code error) {
     return error == net::error::eof || error == http::error::end_of_stream ||
-           error == net::error::connection_reset || error == net::error::broken_pipe;
+           error == net::error::connection_reset || error == net::error::broken_pipe ||
+           error == net::ssl::error::stream_truncated;  // a TLS peer closing without close_notify
   }
   template<class Start> void readResponse(Start start) {
     for (;;) {
@@ -109,33 +119,40 @@ class Client {
   }
   void writeRequest() {
     connect();
-    stream.expires_after(10s);
-    wait([&](auto token) { return http::async_write(stream, outgoing, token); });
+    stream->expires_after(10s);
+    wait([&](auto token) { return http::async_write(*stream, outgoing, token); });
   }
 
 public:
   Client(const Source& source, std::stop_token stop) : source(source), stop(stop) {
     buffer.reserve(64 * 1024);
+    stream.emplace(net::ip::tcp::socket(io), source.tls.get());
     cancellation.emplace(stop, [this]() noexcept {
-      try { net::post(io, [this] { resolver.cancel(); stream.cancel(); }); }
+      try { net::post(io, [this] { resolver.cancel(); stream->tcp().cancel(); }); }
       catch (...) { LOG_WARN("Follower cancellation post failed"); }
     });
   }
   void reset() {
     beast::error_code error;
-    stream.socket().close(error);
+    stream->socket().close(error);
+    stream.emplace(net::ip::tcp::socket(io), source.tls.get());
     buffer.consume(buffer.size());
     endpoints = {};
   }
   void connect() {
     if (stop.stop_requested()) throw std::runtime_error("follower stopped");
-    if (stream.socket().is_open()) return;
+    if (stream->socket().is_open()) return;
     if (endpoints.empty()) endpoints = wait([&](auto token) { return resolver.async_resolve(source.host, source.port, token); });
-    stream.expires_after(5s);
-    wait([&](auto token) { return stream.async_connect(endpoints, token); });
+    stream->expires_after(5s);
+    wait([&](auto token) { return stream->tcp().async_connect(endpoints, token); });
+    if (stream->isTls()) {
+      setClientHost(stream->tls->native_handle(), source.host);
+      stream->expires_after(10s);
+      wait([&](auto token) { return stream->tls->async_handshake(net::ssl::stream_base::client, token); });
+    }
   }
   void send(http::verb method, const std::string& target, const std::string& body = {}, uint64_t offset = 0) {
-    retryFresh = stream.socket().is_open();
+    retryFresh = stream->socket().is_open();
     responseBytes = buffer.size();
     outgoing = http::request<http::string_body>(method, target, 11);
     auto& request = outgoing;
@@ -157,15 +174,15 @@ public:
   http::response<http::string_body> response(std::chrono::milliseconds timeout) {
     http::response_parser<http::string_body> parser;
     parser.body_limit(UINT64_MAX);
-    stream.expires_after(timeout);
-    readResponse([&](auto completion) { http::async_read(stream, buffer, parser, completion); });
+    stream->expires_after(timeout);
+    readResponse([&](auto completion) { http::async_read(*stream, buffer, parser, completion); });
     auto result = parser.release();
     if (!result.keep_alive()) reset();
     return result;
   }
   void header(http::response_parser<http::buffer_body>& parser) {
-    stream.expires_after(10s);
-    readResponse([&](auto completion) { http::async_read_header(stream, buffer, parser, completion); });
+    stream->expires_after(10s);
+    readResponse([&](auto completion) { http::async_read_header(*stream, buffer, parser, completion); });
   }
   // The header has validated an unchunked Content-Length. Consume any body
   // read with it, then read directly into the download buffer in one io.run().
@@ -183,8 +200,8 @@ public:
     std::function<void()> read;
     read = [&] {
       if (stop.stop_requested()) throw std::runtime_error("follower stopped");
-      stream.expires_after(10s);
-      stream.async_read_some(net::buffer(bytes.data(), (size_t)std::min<uint64_t>(remaining, bytes.size())),
+      stream->expires_after(10s);
+      stream->async_read_some(net::buffer(bytes.data(), (size_t)std::min<uint64_t>(remaining, bytes.size())),
           [&](beast::error_code error, size_t received) {
         try {
           Signal::emit("replicationBodyRead", &received, &length);
@@ -234,7 +251,6 @@ struct ReplicationFollower::Impl {
     std::optional<std::string> selectedName;
     std::shared_ptr<Collection> local;
     std::unique_ptr<Collections::Prepared> prepared;
-    std::optional<CommitId> ready;
     // advertised: the source's current commit; serving: installed locally;
     // acknowledged: last serving commit the source accepted. Independent.
     std::optional<CommitId> advertised, serving, acknowledged;
@@ -259,6 +275,15 @@ struct ReplicationFollower::Impl {
     std::string targetIncarnation;
     std::optional<Collections::Candidate> candidate;
     std::map<std::string, FileDescriptor> verified;
+    // The next advance sweeps unreferenced files: the first one in this
+    // process, or one after an advance that staged files and did not publish.
+    bool sweep = true;
+    bool needsSync(const Mapping& mapping) const {
+      return advertised && advertised != serving && !waiting && !prepared && !mapping.applying;
+    }
+    bool needsRemoval() const {
+      return retiring || (remove && !selectedName && !advertised);
+    }
     bool needsAck() const {
       return serving && selectedName == name.name && acknowledged != serving && advertised && advertised->incarnation == serving->incarnation;
     }
@@ -277,6 +302,7 @@ struct ReplicationFollower::Impl {
   std::condition_variable_any changed;
   std::map<Key, State> states;
   std::map<std::string, Mapping> mappings;
+  bool mappingPending = false; // a pass was skipped while another ran; an idle worker runs it
   std::mutex mappingMutex;
   bool connected = false, discovered = false;
   uint64_t lastContact = 0;
@@ -286,13 +312,13 @@ struct ReplicationFollower::Impl {
   std::vector<std::jthread> threads;
 
   explicit Impl(LuxirNode& node) : node(node), retryDelay(node.getConfig().replication.retry_ms),
-      source(node.getConfig().replication.source),
+      source(node.getConfig().replication.source, node.getConfig().replication.tls),
       tenants(node.getConfig().replication.tenantFilter()) {
-    for (const auto& peer : node.getConfig().replication.peerList()) peers.emplace_back(peer);
+    for (const auto& peer : node.getConfig().replication.peerList()) peers.emplace_back(peer, node.getConfig().replication.tls);
     if (node.getConfig().replication.downloads < 1 || node.getConfig().replication.downloads > 64) {
       throw std::invalid_argument("replication.downloads must be between 1 and 64");
     }
-    binding.source = "http://" + source.authority;
+    binding.source = source.url();
     metadata = node.collections().storage().directory(StorageRoot::NODE_PRIVATE, "");
     if (auto stored = metadata->readAll("replication.json")) {
       auto existing = ReplicationState::read(std::move(*stored));
@@ -302,7 +328,8 @@ struct ReplicationFollower::Impl {
       auto& storage = node.collections().storage();
       if (!TenantCatalog::empty(storage)) throw std::invalid_argument("replication requires an empty data directory or a follower data directory");
       for (const auto& entry : storage.children(StorageRoot::NODE_PRIVATE, "")) {
-        if (entry.name != "write.lock") throw std::invalid_argument("replication requires an empty data directory or a follower data directory");
+        if (entry.name != "write.lock" && entry.name != InflightRegistry::kFileName
+            && entry.name != InflightRegistry::kCrashFileName) throw std::invalid_argument("replication requires an empty data directory or a follower data directory");
       }
       binding.write(*metadata);
     }
@@ -392,7 +419,7 @@ struct ReplicationFollower::Impl {
     std::lock_guard lock(mutex);
     auto& state = states[key];
     state.serving.reset(); state.acknowledged.reset(); state.unreadable.reset();
-    state.local.reset(); state.selectedName.reset(); state.ready.reset(); state.prepared.reset();
+    state.local.reset(); state.selectedName.reset();
     state.verified.clear(); state.targetIncarnation.clear(); state.remove = state.retiring = false;
   }
 
@@ -415,11 +442,12 @@ struct ReplicationFollower::Impl {
       auto name = active->getId();
       if (active != failed) node.collections().fail(name, active, repair->reason, suspects);
       node.collections().unload(name, active, repair->reason);
+      std::unique_ptr<Collections::Prepared> discarded;
       std::lock_guard lock(mutex);
       auto& state = states[key];
       state.local = node.collections().get(name);
       state.unreadable = snapshot ? snapshot->id.incarnation : "";
-      state.serving.reset(); state.acknowledged.reset(); state.ready.reset(); state.prepared.reset();
+      state.serving.reset(); state.acknowledged.reset(); discarded = std::move(state.prepared);
       state.verified.clear(); state.targetIncarnation.clear(); state.error = repair->reason;
     }
     {
@@ -546,11 +574,21 @@ struct ReplicationFollower::Impl {
   // Ready bindings advance independently. A lagging name may keep its old
   // incarnation only if the source has not assigned that data to another name.
   // Storage I/O holds neither the scheduler mutex nor any lookup lock.
+  // A pass skipped because another is running is left for an idle worker, so
+  // a change the running pass read too early does not wait for the source.
   void applyMappings() {
     std::unique_lock applyLock(mappingMutex, std::try_to_lock);
-    if (!applyLock) return;
+    if (!applyLock) {
+      { std::lock_guard lock(mutex); mappingPending = true; }
+      Signal::emit("replicationMappingDeferred");
+      return;
+    }
     std::vector<std::string> tenants;
-    { std::lock_guard lock(mutex); for (const auto& [tenant, mapping] : mappings) tenants.push_back(tenant); }
+    {
+      std::lock_guard lock(mutex);
+      mappingPending = false;
+      for (const auto& [tenant, mapping] : mappings) tenants.push_back(tenant);
+    }
     for (const auto& tenant : tenants) {
       std::map<std::string, std::string> names, desired;
       std::vector<Collections::Prepared> prepared;
@@ -561,36 +599,41 @@ struct ReplicationFollower::Impl {
         if (!mapping.available || mapping.applying) continue;
         desired = mapping.names;
         std::map<std::string, std::string> current, owners;
+        // A worker hands its preparation over when it stops being busy.
+        auto activates = [](const State& state) { return state.prepared && !state.busy; };
         for (const auto& entry : node.collections().entries(tenant)) current[entry.id.name] = {};
         for (const auto& [key, state] : states) if (key.tenant == tenant && state.selectedName) current[*state.selectedName] = key.incarnation;
-        for (const auto& [name, id] : mapping.names) if (!id.empty()) owners[id] = name;
-        for (const auto& [name, id] : mapping.names) {
+        names = TenantCatalog::projectNames(desired, current, [&](const std::string& id) {
           auto it = states.find({tenant, id});
-          bool ready = it != states.end() && (it->second.prepared ||
+          return it != states.end() && (activates(it->second) ||
               (it->second.local && !it->second.local->isFailed() && it->second.serving));
-          if (ready) names[name] = id;
-          else {
-            auto old = current.find(name);
-            if (old != current.end() && (!owners.contains(old->second) || owners.at(old->second) == name)) names[name] = old->second;
-            else names[name] = {}; // Never serve data now assigned to another name.
-          }
+        });
+        for (const auto& [name, id] : desired) {
+          names.try_emplace(name); // Keep unavailable routes in the follower catalog.
+          if (!id.empty()) owners[id] = name;
         }
         for (const auto& [key, state] : states) if (key.tenant == tenant && state.selectedName && !state.advertised && !state.remove
             && !names.contains(*state.selectedName) && !owners.contains(key.incarnation))
           names[*state.selectedName] = key.incarnation; // orphan after a source reboot
+        // A route kept as a fallback or an orphan may have a repair prepared too.
         bool changed = current != names;
-        for (const auto& [name, id] : names) if (!id.empty() && states.at({tenant, id}).prepared) changed = true;
+        for (const auto& [name, id] : names) if (!id.empty() && activates(states.at({tenant, id}))) changed = true;
         if (!changed) continue;
+        // Transfer owners release their candidates before retirement can remove their directories.
+        for (const auto& [key, state] : states) if (key.tenant == tenant && (state.busy || state.candidate || state.prepared))
+          retained.push_back(key.incarnation);
+        prepared.reserve(names.size()); // nothing may throw once the tenant is marked
         mapping.applying = true;
-        for (const auto& [key, state] : states) if (key.tenant == tenant && state.busy) retained.push_back(key.incarnation);
         for (const auto& [name, id] : names) if (!id.empty()) {
           auto& state = states.at({tenant, id});
-          if (state.prepared) { prepared.push_back(std::move(*state.prepared)); state.prepared.reset(); }
+          if (activates(state)) { prepared.push_back(std::move(*state.prepared)); state.prepared.reset(); }
         }
       }
       try {
+        // The activation scope releases the candidates even if the hook throws.
+        auto activating = std::move(prepared);
         Signal::emit("replicationMappingReady", (void*)&tenant);
-        node.collections().applyMapping(tenant, names, desired, std::move(prepared), retained);
+        node.collections().applyMapping(tenant, names, desired, std::move(activating), retained);
         std::map<std::string, std::string> selected;
         for (const auto& [name, id] : names) if (!id.empty()) selected[id] = name;
         std::lock_guard lock(mutex);
@@ -612,7 +655,7 @@ struct ReplicationFollower::Impl {
             auto shard = state.local->getShard();
             if (shard) {
               state.serving = shard->getSnapshots().snapshot()->id;
-              if (installed) { state.ready.reset(); state.unreadable.reset(); state.error.clear(); state.verified.clear(); }
+              if (installed) { state.unreadable.reset(); state.error.clear(); state.verified.clear(); }
             }
           }
         }
@@ -622,7 +665,7 @@ struct ReplicationFollower::Impl {
         mappings[tenant].applying = false;
         for (const auto& [name, id] : names) if (!id.empty()) {
           auto& state = states.at({tenant, id});
-          state.ready.reset(); state.error = e.what();
+          state.error = e.what();
         }
       }
     }
@@ -793,9 +836,11 @@ struct ReplicationFollower::Impl {
 
   // Verifies every file of `snapshot` in the target directory, downloading what
   // is missing or suspect, and makes them durable. Returns the target markers read.
+  // `held`: the registry serving from `dir`, whose older snapshots may still hold files.
   std::vector<std::string> stageFiles(Clients& clients, const Key& key, const CollectionId& name, Directory& dir,
                                       const std::shared_ptr<const CommitSnapshot>& previous,
-                                      const CommitSnapshot& snapshot, const std::shared_ptr<Collection>& active) {
+                                      const CommitSnapshot& snapshot, const std::shared_ptr<Collection>& active,
+                                      CommitSnapshotRegistry* held = nullptr) {
     auto observed = CorruptionMarker::read(dir);
     std::map<std::string, FileDescriptor> verified;
     { std::lock_guard lock(mutex); verified = states[key].verified; }
@@ -839,8 +884,10 @@ struct ReplicationFollower::Impl {
         }
         if (local) {
           reuse = local->matches(file);
-          if (!reuse && previous) {
-            for (const auto& live : previous->files) if (live.name == file.name) throw std::runtime_error("source changed immutable file: " + file.name);
+          // A pin or time hold of an older snapshot may still read this name.
+          if (!reuse && ((previous && std::ranges::contains(previous->files, file.name, &FileDescriptor::name))
+                         || (held && held->holds(file.name)))) {
+            throw std::runtime_error("source changed immutable file: " + file.name);
           }
         }
       }
@@ -883,10 +930,12 @@ struct ReplicationFollower::Impl {
     };
     // This worker owns the incarnation's transfer state while busy.
     std::shared_ptr<Collection> installed;
+    bool sweep = false;
     if (decision.advance) {
       auto& registry = decision.active->getShard()->getSnapshots();
       auto previous = registry.snapshot();
-      stageFiles(clients, key, name, registry.dir, previous, *snapshot, decision.active);
+      { std::lock_guard lock(mutex); sweep = std::exchange(transfer->sweep, true); }
+      stageFiles(clients, key, name, registry.dir, previous, *snapshot, decision.active, &registry);
       snapshot = registry.resolve(snapshot->bytes);
       auto opened = registry.readers.prepare(*snapshot);
       stillAdvertised();
@@ -905,18 +954,25 @@ struct ReplicationFollower::Impl {
       if (stopping.stop_requested()) return;
       // An unregistered candidate's publication is invisible until activation.
       auto prepared = node.collections().prepare(*state.candidate, snapshot, markers);
-      { std::lock_guard lock(mutex); state.candidate.reset(); }
-      std::lock_guard lock(mutex);
-      state.prepared = std::make_unique<Collections::Prepared>(std::move(prepared));
-      state.ready = snapshot->id;
-      state.error.clear();
+      {
+        std::lock_guard lock(mutex);
+        state.candidate.reset();
+        state.prepared = std::make_unique<Collections::Prepared>(std::move(prepared));
+        state.error.clear();
+      }
+      Signal::emit("replicationPrepared", &name);
       return;
     }
-    try { installed->getShard()->getSnapshots().sweepOrphans(); }
-    catch (const std::exception& e) { LOG_WARN("Follower retirement failed: {}", e.what()); }
+    // commit() retired what only the previous snapshot referenced. A full
+    // listing is needed only for files staged by an attempt that never published.
+    if (sweep) {
+      try { installed->getShard()->getSnapshots().sweepOrphans(); sweep = false; }
+      catch (const std::exception& e) { LOG_WARN("Follower retirement failed: {}", e.what()); }
+    }
     {
       std::lock_guard lock(mutex);
       auto& state = states[key];
+      state.sweep = sweep;
       if (state.selectedName && state.local == installed && !installed->isFailed()) {
         state.serving = snapshot->id; state.unreadable.reset();
       } else state.serving.reset(); // Remapping may have unbound this worker's copy.
@@ -954,7 +1010,7 @@ struct ReplicationFollower::Impl {
           catch (const PinGone&) { if (attempt == 2) throw; result.downloaded += state.downloaded; }
         }
         persistState();
-        if (state.serving != state.advertised && state.ready != state.advertised) throw std::runtime_error("waiting for source data before replacing the local snapshot");
+        if (state.waiting) throw std::runtime_error("waiting for source data before replacing the local snapshot");
       } catch (const std::exception& e) { clients.source.reset(); result.error = errorMessage(e); }
       if (announced) {
         const auto& state = states[result.key]; result.downloaded += state.downloaded; result.reused = state.reused;
@@ -986,15 +1042,18 @@ struct ReplicationFollower::Impl {
     while (!stopping.stop_requested()) {
       Key key;
       uint64_t progress = 0;
+      bool retryMapping;
       {
         std::unique_lock lock(mutex);
         auto ready = [&] {
           State* selected = nullptr;
           for (auto& [candidate, state] : states) {
-            if (!includes({candidate.tenant, ""}) || mappings[candidate.tenant].applying) continue;
-            bool cleanup = state.retiring || (state.remove && !state.selectedName && !state.advertised);
-            bool work = cleanup || (connected && ((state.corrupt && (state.selectedName || !state.advertised)) || (state.advertised && ((state.advertised != state.serving && state.advertised != state.ready && !state.waiting)
-                    || state.needsAck()))));
+            if (!includes({candidate.tenant, ""})) continue;
+            const auto& mapping = mappings[candidate.tenant];
+            if (mapping.applying) continue;
+            bool cleanup = state.needsRemoval();
+            bool work = cleanup || (connected && ((state.corrupt && (state.selectedName || !state.advertised))
+                || state.needsSync(mapping) || state.needsAck()));
             if (!state.busy && (!state.unavailable || cleanup) && work && node.now() >= state.retry && (!selected || std::max(state.readySince, state.retry) < std::max(selected->readySince, selected->retry))) {
               key = candidate; selected = &state;
             }
@@ -1009,29 +1068,33 @@ struct ReplicationFollower::Impl {
         for (const auto& [key, state] : states) if (state.retry > now) recheck = std::min(recheck, state.retry - now);
         changed.wait_for(lock, stopping.get_token(), recheck, ready);
         if (stopping.stop_requested()) break;
-        if (key.incarnation.empty()) continue;
+        retryMapping = key.incarnation.empty() && std::exchange(mappingPending, false);
+      }
+      if (key.incarnation.empty()) {
+        if (retryMapping) applyMappings();
+        continue;
       }
       std::string error;
       try {
-        bool cleanup, needsSync;
+        bool remove;
         std::shared_ptr<const Repair> corrupt;
-        std::optional<CommitId> serving;
         {
           std::lock_guard lock(mutex);
           auto& state = states[key]; corrupt = state.corrupt;
-          cleanup = state.retiring || (state.remove && !state.selectedName && !state.advertised);
+          remove = state.needsRemoval();
         }
-        if (corrupt && !cleanup) unloadCorrupt(key, corrupt);
-        {
-          std::lock_guard lock(mutex);
-          auto& state = states[key];
-          needsSync = state.advertised && state.advertised != state.serving && state.advertised != state.ready && !state.waiting;
-        }
-        if (cleanup) eraseLocal(key);
+        if (remove) eraseLocal(key);
         else {
+          if (corrupt) unloadCorrupt(key, corrupt);
+          bool needsSync;
+          {
+            std::lock_guard lock(mutex);
+            needsSync = states[key].needsSync(mappings.at(key.tenant));
+          }
           auto acknowledge = [&] {
             std::string ackBoot;
             CollectionId name;
+            std::optional<CommitId> serving;
             {
               std::lock_guard lock(mutex);
               auto& state = states[key];

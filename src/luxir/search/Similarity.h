@@ -12,9 +12,25 @@
 #include <cstring>
 #include <span>
 #include "luxir/reader/Postings.h"
+#include "luxir/util/Binary16.h"
 #include "luxir/util/luxir_util.h"
 
 namespace luxir {
+
+/// A function of a stored feature weight x. All are nondecreasing in x, so
+/// with a nonnegative boost the largest code in a span gives that span's
+/// bound. LINEAR is boost * x. The others follow Lucene's FeatureField:
+/// SATURATION x / (x + pivot), LOG ln(scaling + x), SIGMOID
+/// x^exponent / (x^exponent + pivot^exponent), each times boost.
+struct FeatureFunction {
+  enum class Kind : uint8_t { LINEAR, SATURATION, LOG, SIGMOID };
+  Kind kind = Kind::LINEAR;
+  float pivot = 0.0f;    // SATURATION (0 derives it from term stats), SIGMOID
+  float scaling = 0.0f;  // LOG, at least 1 so scores stay nonnegative
+  float exponent = 0.0f; // SIGMOID
+
+  bool operator==(const FeatureFunction&) const = default;
+};
 
 //
 // Adapted directly from Lucene. See Lucene javadoc for more in-depth info.
@@ -91,6 +107,13 @@ public:
 
 
 
+// Per-field BM25 parameters: k1 bounds term frequency saturation, b scales
+// length normalization (0 none, 1 full).
+struct Bm25Params {
+  float k1 = 1.2f;
+  float b = 0.75f;
+};
+
 //
 // The same tradeoffs, quantization, and order-of-operations were used as Lucene here to make scores compatible.
 // See the Lucene javadoc for BM25Similarity for more info.
@@ -112,8 +135,12 @@ public:
   const float k1;
   const float b;
 
-  Similarity(float k1=1.2f, float b=0.75f)
+  Similarity(float k1=Bm25Params{}.k1, float b=Bm25Params{}.b)
   : k1(k1), b(b) {
+  }
+
+  explicit Similarity(const Bm25Params& params)
+  : k1(params.k1), b(params.b) {
   }
 
   /// Stats for the field, used in scoring. Represents the stats for a field across the entire collection.
@@ -151,19 +178,23 @@ public:
   };
 
 
-  /// Term-specific BM25 scorer for this Similarity.
-  /// Because this scorer partially precomputes scores, it needs to be different for each term.
-  ///
-  /// NOTE: This is a big object because of the norm cache (~1KB RAM)
-  class BM25Scorer {
-    // a cache of byte-encoded-field-length to inverse norm
-    std::array<float,256> invNorm{};
-    const float weight;
-    const float boost;
-    const float k1;
-    const float b;
-    const float idf;
-    const float avgdl;
+  class BM25Scorer;
+
+  class FeatureScorer;
+
+  /// Scores one term's postings: BM25 over term frequencies, or a feature
+  /// function of a binary16 weight held in the freq slot. Dispatch is a branch
+  /// on the kind, not a virtual call, so the BM25 paths still inline.
+  class TermScorer {
+  protected:
+    enum class Kind : uint8_t { BM25, FEATURE };
+
+  private:
+    const Kind kind;
+
+  protected:
+    explicit TermScorer(Kind kind) : kind(kind) {}
+    TermScorer(const TermScorer&) = default;
 
     static uint32_t readU16LE(const char* p) {
       uint8_t b[2];
@@ -179,13 +210,38 @@ public:
     }
 
   public:
+    bool isFeature() const { return kind == Kind::FEATURE; }
+    // Block scoring differs in its inputs (only BM25 reads norms), so callers
+    // pick the concrete loop.
+    const BM25Scorer& bm25() const;
+    const FeatureScorer& feature() const;
+    float score(int32_t tf, int64_t norm, float boost) const;
+    float scoreFrontier(std::span<const uint8_t> norms, std::span<const char> tfBytes,
+                        uint32_t tfWidth, float boost) const;
+  };
+
+  /// Term-specific BM25 scorer for this Similarity.
+  /// Because this scorer partially precomputes scores, it needs to be different for each term.
+  ///
+  /// NOTE: This is a big object because of the norm cache (~1KB RAM)
+  class BM25Scorer : public TermScorer {
+    // a cache of byte-encoded-field-length to inverse norm
+    std::array<float,256> invNorm{};
+    const float weight;
+    const float boost;
+    const float k1;
+    const float b;
+    const float idf;
+    const float avgdl;
+
+  public:
     // Without norms, score as fieldLength == avgdl: the same scale as a text
     // field at average length. The constant LUT keeps scalar, block and impact
     // scoring on the same path.
     BM25Scorer(float boost, float k1, float b, float idf, float avgdl,
                bool hasNorms = true);
 
-    float score(float termFreq, int64_t encodedNorm) {
+    float score(float termFreq, int64_t encodedNorm) const {
       luxir::unused(boost,k1,b,idf,avgdl); // already folded in
       // Adapted from lucene, see BM25Similarity.java for more details.
       auto normInverse = invNorm[ (uint8_t)encodedNorm ];
@@ -210,7 +266,7 @@ public:
     // frequencies of a combined-field query (with boost 1, as in score()).
     template<class Tf>
     void scoreBlock(const Tf* tf, const uint8_t* norms, float boost, float* out,
-                    int32_t count) {
+                    int32_t count) const {
       assert(count >= 0 && count <= Postings::DOCS_BLOCK_SIZE);
       float factor[Postings::DOCS_BLOCK_SIZE];
       for (int32_t i = 0; i < count; i++) {
@@ -260,6 +316,81 @@ public:
     float internalWeight() const { return weight; }
   };
 
+  using FeatureFunction = luxir::FeatureFunction;
+
+  /// Scores a feature function of the binary16 weight in the freq slot.
+  /// Nonlinear functions evaluate in double with IEEE operations that each
+  /// keep order, then round to float once, so scores stay nondecreasing in the
+  /// code and the bound stays exact. score() and scoreBlock() share scoreAs(),
+  /// so scores and bounds are bit-identical.
+  class FeatureScorer : public TermScorer {
+    using Fn = FeatureFunction::Kind;
+    FeatureFunction fn;
+    double pivotPow = 0.0; // SIGMOID: pivot^exponent
+
+  public:
+    explicit FeatureScorer(const FeatureFunction& fn = {})
+      : TermScorer(Kind::FEATURE), fn(fn),
+        pivotPow(fn.kind == Fn::SIGMOID ? sigmoidPivotPow(fn.pivot, fn.exponent) : 0.0) {
+      assert(fn.kind != Fn::SATURATION || (std::isfinite(fn.pivot) && fn.pivot > 0.0f));
+      assert(fn.kind != Fn::LOG || (std::isfinite(fn.scaling) && fn.scaling >= 1.0f));
+      assert(fn.kind != Fn::SIGMOID || (std::isfinite(pivotPow) && pivotPow > 0.0));
+    }
+
+    static double sigmoidPivotPow(float pivot, float exponent) {
+      return std::pow((double) pivot, (double) exponent);
+    }
+
+    const FeatureFunction& function() const { return fn; }
+
+    template<Fn K>
+    float scoreAs(int32_t tf, float boost) const {
+      float x = decodeBinary16((uint16_t) tf);
+      if constexpr (K == Fn::LINEAR) {
+        return boost * x;
+      } else if constexpr (K == Fn::SATURATION) {
+        double pivot = fn.pivot;
+        return (float) ((double) boost * (1.0 - pivot / ((double) x + pivot)));
+      } else if constexpr (K == Fn::LOG) {
+        return (float) ((double) boost * std::log((double) fn.scaling + (double) x));
+      } else {
+        double xa = std::pow((double) x, (double) fn.exponent);
+        return (float) ((double) boost * (1.0 - pivotPow / (xa + pivotPow)));
+      }
+    }
+
+    float score(int32_t tf, float boost) const {
+      switch (fn.kind) {
+        case Fn::LINEAR: return scoreAs<Fn::LINEAR>(tf, boost);
+        case Fn::SATURATION: return scoreAs<Fn::SATURATION>(tf, boost);
+        case Fn::LOG: return scoreAs<Fn::LOG>(tf, boost);
+        case Fn::SIGMOID: return scoreAs<Fn::SIGMOID>(tf, boost);
+      }
+      return 0.0f;
+    }
+
+    void scoreBlock(const int32_t* tf, float boost, float* out, int32_t count) const {
+      auto fill = [&]<Fn K>() {
+        for (int32_t i = 0; i < count; i++) out[i] = scoreAs<K>(tf[i], boost);
+      };
+      switch (fn.kind) {
+        case Fn::LINEAR: fill.template operator()<Fn::LINEAR>(); break;
+        case Fn::SATURATION: fill.template operator()<Fn::SATURATION>(); break;
+        case Fn::LOG: fill.template operator()<Fn::LOG>(); break;
+        case Fn::SIGMOID: fill.template operator()<Fn::SIGMOID>(); break;
+      }
+    }
+
+    float scoreFrontier(std::span<const char> tfBytes, uint32_t tfWidth, float boost) const {
+      assert(tfWidth == 2 || tfWidth == 4);
+      assert(tfBytes.size() >= tfWidth);
+      // The frontier ends at the largest tf, which is also the largest weight.
+      const char* last = tfBytes.data() + tfBytes.size() - tfWidth;
+      uint32_t maxTf = tfWidth == 2 ? readU16LE(last) : readU32LE(last);
+      return score((int32_t) maxTf, boost);
+    }
+  };
+
 
   // Pass in field stats and term stats to get a scorer for this Similarity
   BM25Scorer getScorer(float boost, const FieldStats& fieldStats, const TermStats& termStats,
@@ -303,7 +434,27 @@ public:
 
 };
 
+inline const Similarity::BM25Scorer& Similarity::TermScorer::bm25() const {
+  assert(!isFeature());
+  return static_cast<const BM25Scorer&>(*this);
+}
 
+inline const Similarity::FeatureScorer& Similarity::TermScorer::feature() const {
+  assert(isFeature());
+  return static_cast<const FeatureScorer&>(*this);
+}
+
+inline float Similarity::TermScorer::score(int32_t tf, int64_t norm, float boost) const {
+  if (isFeature()) return feature().score(tf, boost);
+  return boost * bm25().score((float) tf, norm);
+}
+
+inline float Similarity::TermScorer::scoreFrontier(std::span<const uint8_t> norms,
+                                                   std::span<const char> tfBytes,
+                                                   uint32_t tfWidth, float boost) const {
+  if (isFeature()) return feature().scoreFrontier(tfBytes, tfWidth, boost);
+  return bm25().scoreFrontier(norms, tfBytes, tfWidth, boost);
+}
 
 
 }

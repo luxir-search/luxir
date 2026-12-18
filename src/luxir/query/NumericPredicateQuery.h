@@ -27,6 +27,10 @@
 #include "luxir/query/NumericIndexPrice.h"
 #include "luxir/reader/IntColReader.h"
 #include "luxir/reader/PointsReader.h"
+#include "luxir/reader/SharedPartRound.h"
+#include "luxir/store/RequestControl.h"
+#include "luxir/store/ReadScopeBinding.h"
+#include "luxir/util/Once.h"
 #include "CatalogPredicates.h"
 #include "luxir/reader/DocsEnum.h"
 #include "luxir/util/NumericUtils.h"
@@ -1473,6 +1477,11 @@ public:
     NumericPredicateQuery& query;
     IndexReader::FieldSegments segInfos;
     float constantScore;
+    // Cached images only: the view and the segments its suppliers may build on.
+    // The first supplier binds all of their parts in one shared round.
+    IndexReader* cachedView = nullptr;
+    Context::ConsumerSegments cachedConsumers;
+    OnceFlag cachedPartsBound;
 
     // Crossing values cost about 2x a dense scan. Require at least
     // half the values to be structurally prunable before using zone maps.
@@ -1614,11 +1623,68 @@ public:
           constantScore(constantScore) {
       traits |= IS_CONSTANT_SCORING;
       segInfos = context.topReader.field(query.getField());
+      if (context.topReader.hasCachedBaseImages() && !query.forcedArm) {
+        cachedView = &context.topReader;
+        cachedConsumers = context.consumers();
+      }
     }
 
+    // The parts a supplier for this segment pins whole: the column (docs
+    // bitmap, blocks, index and end-value ranks) always, and the points when
+    // the supplier can reach them without first pricing numeric postings.
+    void addSupplierParts(SharedPartRound& round, IndexReader::Segment& segment,
+                          const DecodedFieldRecord& info) const {
+      auto& postings = segment.postingsReader();
+      auto& core = postings.core();
+      const auto& column = *info.numberColumn();
+      if (info.docsWithField != postings.maxDoc()) round.add(core, info.docsBitmap(), PartKind::DOCS_BITMAP);
+      round.add(core, column.blocks(), PartKind::COLUMN);
+      round.add(core, column.index(), PartKind::COLUMN_INDEX);
+      if (auto ranks = info.endValueRanks()) round.add(core, ranks, PartKind::COLUMN_INDEX);
+      const auto* bounds = info.scalarBounds();
+      if (!info.points() || !bounds || bounds->max < query.getLo() || query.getHi() < bounds->min) return;
+      if (info.terms() && !query.covers(bounds->min, bounds->max)) return;
+      round.add(core, info.points()->leaves(), PartKind::POINTS);
+      round.add(core, info.pointsDirectory(), PartKind::POINTS_INDEX);
+    }
+
+    // Without this, each segment's supplier waits on three to four dependent
+    // reads of its own. Waits until the root's proof settles which segments
+    // execution visits, so a pruned segment reads nothing.
+    void bindCachedParts() {
+      if (!cachedConsumers.settled()) return;
+      callOnce(cachedPartsBound, [this] {
+        if (auto* caller = currentReadFrame.caller) caller->check();
+        auto* scope = currentReadScope();
+        if (!scope) return;
+        try {
+          SharedPartRound round(*scope);
+          for (auto& segment : cachedView->segments()) {
+            if (!cachedConsumers.includes((size_t)segment.ord)) continue;
+            if (const auto* info = segmentInfo(segment)) addSupplierParts(round, segment, *info);
+          }
+          if (round.finish()) skipCount(SkipStats::numericPartRounds);
+        } catch (const RequestInterrupted&) {
+          throw;
+        } catch (...) {
+          // Best effort: each supplier still reads its own parts on demand.
+        }
+      });
+    }
+
+    // A single-valued column-only count may decode this many crossing values
+    // at supplier level: points decode up to two 512-value boundary leaves per
+    // interval there, and two blocks leave room for a few jittered leaves
+    // around each bound.
+    static constexpr int64_t SUPPLIER_CROSSING_VALUES =
+        2 * (int64_t)IntColReader::BLOCK_SIZE;
+
     // Bounds answer covering and disjoint ranges without opening points.
-    // Partial single-valued indexed counts resolve at supplier construction;
-    // other counts walk the column only at execution.
+    // Partial single-valued indexed counts resolve at supplier construction.
+    // A single-valued column without points or postings bounds its crossing
+    // values from the leaf zones: with none the count is exact, else the
+    // supplier decodes the crossing leaves, at supplier level while they are
+    // few. Other counts walk the column only at execution.
     CountShortcut countShortcutImpl(IndexReader::Segment& segment, DocSet* domain) override {
       if (query.forcedArm) return countBound(segment, domain, segment.maxDoc());
       if (query.getHi() < query.getLo()) return {0, CountHow::METADATA};
@@ -1637,8 +1703,20 @@ public:
           ? CountHow::METADATA
           : (info->points() || (info->flags & FieldType::INDEX_DOCS)) && !info->endValueRanks()
               ? CountHow::SUPPLIER : CountHow::ITERATE;
-      auto shortcut = countBound(segment, domain, info->docsWithField, how);
-      if (shortcut.how == CountHow::SUPPLIER) shortcut.resolver = this;
+      int64_t docs = info->docsWithField;
+      if (how == CountHow::ITERATE && !info->endValueRanks() && !query.isExactSet()) {
+        // Single-valued, so a value is a document.
+        IntColReader reader(segment.postingsReader(), *info);
+        auto summary = reader.leafMeta().summarizeRange(query.getLo(), query.getHi());
+        docs = reader.numValues() - summary.outside;
+        int64_t crossing = docs - summary.insideLower;
+        how = crossing == 0 ? CountHow::METADATA
+            : crossing <= SUPPLIER_CROSSING_VALUES ? CountHow::SUPPLIER : CountHow::INDEX_WALK;
+      }
+      auto shortcut = countBound(segment, domain, docs, how);
+      if (shortcut.how == CountHow::SUPPLIER || shortcut.how == CountHow::INDEX_WALK) {
+        shortcut.resolver = this;
+      }
       return shortcut;
     }
 
@@ -2449,6 +2527,7 @@ public:
       unused(executionMode);
       if (!query.forcedArm && query.getHi() < query.getLo()) return nullptr;
       const auto* segInfo = segmentInfo(segment);
+      if (cachedView && segInfo) bindCachedParts();
       auto* reader = segInfo ? targetPool.make<IntColReader>(segment.postingsReader(), *segInfo)
           : nullptr;
       const auto* bounds = segInfo ? segInfo->scalarBounds() : nullptr;

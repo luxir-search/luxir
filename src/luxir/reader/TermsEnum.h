@@ -26,6 +26,8 @@
 #include <vector>
 
 namespace luxir {
+class ReadRound;
+
 // Seeks and enumerates the terms of one field, loading postings metadata on demand.
 class TermsEnum {
   friend class DocsEnum;
@@ -44,9 +46,10 @@ class TermsEnum {
   // move a fixed COPY_SLACK bytes: gcc inlines that as one vector move, with no
   // libc call.
   static constexpr size_t COPY_SLACK = 16;
+  static_assert(COPY_SLACK <= kReadViewSlack);
   static constexpr size_t TERM_BUFFER_BYTES =
       PackedTerm::getMemSize(PackedTerm::MAX_BYTES) + COPY_SLACK;
-  void copyIntoTerm(char* dst, const char* src, size_t len) {
+  LUXIR_INLINE void copyIntoTerm(char* dst, const char* src, size_t len) {
     assert(dst >= (char*) currTerm.ptr()
            && dst + std::max(len, COPY_SLACK) <= (char*) currTerm.ptr() + TERM_BUFFER_BYTES);
     if (len <= COPY_SLACK) memcpy(dst, src, COPY_SLACK);
@@ -75,9 +78,8 @@ class TermsEnum {
   const char* prefixLens = nullptr;
   const char* suffixLens = nullptr;
   const char* suffixBlob = nullptr;
-  // Start of the suffix bytes for the next in-block advance.  Suffixes are
-  // stored back to back in dictionary order and every in-block movement steps
-  // exactly one ord, so a running cursor replaces a prefix-summed start table.
+  // Start of the next suffix. Advances consume consecutive suffix lengths
+  // and carry this cursor instead of keeping a table of starts.
   const char* suffixCursor = nullptr;
   const char* metadataRuns = nullptr;  // Start of the metadata run lengths.
   const char* blockLimit = nullptr;  // End of the supplied block: bounds the metadata runs.
@@ -229,6 +231,9 @@ public:
   }
 
   void bindRouting(ReadView offsets, ReadView trie);
+  void bindBlockOffsets(ReadView offsets);
+  void bindTrie(ReadView trie);
+  void discardRouting() noexcept { blockOffsets = trieBase = nullptr; }
   int32_t routeBlock(std::string_view target) const;
   BlockPart blockPart(int32_t blockOrdinal) const;
   void bindBlock(const BlockPart& part, ReadView view);
@@ -253,8 +258,17 @@ public:
     return {firstBit / 8, (endBit + 7) / 8 - firstBit / 8};
   }
 
+  struct BlockExtent {
+    uint64_t start = 0;
+    uint64_t bytes = 0; // Zero denotes an unresolved extent.
+  };
+
+  BlockExtent blockExtent(int32_t blockOrdinal, const char* offsets) const {
+    return blockExtent(blockOrdinal, offsets, offsetBit(blockOrdinal));
+  }
+
   // Offsets were checked when pinned. Return a validated extent relative to the blocks part.
-  std::pair<uint64_t, uint64_t> blockExtent(int32_t blockOrdinal, const char* offsets, uint64_t firstBit) const {
+  BlockExtent blockExtent(int32_t blockOrdinal, const char* offsets, uint64_t firstBit) const {
     uint64_t dictionaryBytes = termData->dictionaryBytes;
     uint64_t start = 0;
     uint64_t end = dictionaryBytes;
@@ -331,7 +345,7 @@ public:
   /// sumTotalTermFreq is a field-level stat:
   /// termFreq is the number of times the term appears in a single document.
   /// totalTermFreq is the number of times the term appears across all documents in this segment.
-  /// sumTotalTermFreq is the sum of totalTermFreq for all terms in this field (i.e. number of tokens indexed)
+  /// Sum of totalTermFreq for all terms: token counts for text, posting codes for sparse vectors.
   int64_t sumTotalTermFreq() const {
     return totals.sumTotalTermFreq;
   }
@@ -583,8 +597,15 @@ public:
     return capturePostings<true>();
   }
 
+  // For docs-only consumers: the run's positions stream is neither read nor
+  // bound, so the state supports only a DOCS-tier enum.
+  PostingsState docsState() {
+    assert(termsIS.ptr() != nullptr);
+    return capturePostings<true, false>();
+  }
+
 protected:
-  template<bool BindWhole>
+  template<bool BindWhole, bool BindPositions = true>
   [[gnu::always_inline]] PostingsState capturePostings() {
     assert(ordInBlock >= 0);
     decodePostings();
@@ -635,7 +656,7 @@ protected:
       state.docIS.seek(state.docsStart);
     }
     if (state.hasPositions && !inlinePosition) {
-      if constexpr (BindWhole) {
+      if constexpr (BindWhole && BindPositions) {
         if (!runPositionsHeld) [[unlikely]] acquireRunStream(runPositions, run->positions, PartKind::POSITIONS, runPositionsHeld);
         state.posStart = locOfPositionsForTermBlock + (int64_t) posOffsets[(size_t) ordInBlock];
         state.posIS = runPositions;
@@ -656,8 +677,17 @@ protected:
 
   // Byte length of a metadata run. Its alternate encoding flag goes to
   // `alternate`; runs without one never set it.
+  template<bool Checked>
   uint32_t readMetadataRunLen(const char*& p, const char* end, bool* alternate = nullptr) {
-    uint32_t code = InputStream::readVint(p, end);
+    uint32_t code;
+    if constexpr (Checked) {
+      InputStream input(p, end);
+      code = input.checkedVint();
+      p = input.ptr();
+      if (!alternate && (code & 1u)) throw SegmentCorruptError("invalid term metadata run flag");
+    } else {
+      code = InputStream::readVint(p, end);
+    }
     if (alternate) {
       *alternate = (code & 1u) != 0;
     } else {
@@ -680,6 +710,7 @@ protected:
   }
 
   // These lengths are at most three bytes on valid dictionary blocks.
+  template<bool Checked = false>
 #if defined(__GNUC__) && !defined(__clang__)
   [[gnu::optimize("no-tree-loop-vectorize")]]
 #endif
@@ -692,14 +723,14 @@ protected:
     // zero length only for the existing empty-payload case.
     const char* end = blockLimit;
     const char* p = metadataRuns;
-    docsSizeRunLen = readMetadataRunLen(p, end);
-    packedBlocksRunLen = readMetadataRunLen(p, end);
-    groupFrontierRunLen = FieldType::hasFreqs(flags) ? readMetadataRunLen(p, end) : 0;
-    dfRunLen = readMetadataRunLen(p, end);
-    ttfCodeRunLen = FieldType::hasFreqs(flags) ? readMetadataRunLen(p, end) : 0;
-    posOffRunLen = FieldType::hasPositions(flags) ? readMetadataRunLen(p, end) : 0;
-    termImpactRunLen = hasTermImpacts() ? readMetadataRunLen(p, end) : 0;
-    pulsedRunLen = readMetadataRunLen(p, end, &pulsedHasBase);
+    docsSizeRunLen = readMetadataRunLen<Checked>(p, end);
+    packedBlocksRunLen = readMetadataRunLen<Checked>(p, end);
+    groupFrontierRunLen = FieldType::hasFreqs(flags) ? readMetadataRunLen<Checked>(p, end) : 0;
+    dfRunLen = readMetadataRunLen<Checked>(p, end);
+    ttfCodeRunLen = FieldType::hasFreqs(flags) ? readMetadataRunLen<Checked>(p, end) : 0;
+    posOffRunLen = FieldType::hasPositions(flags) ? readMetadataRunLen<Checked>(p, end) : 0;
+    termImpactRunLen = hasTermImpacts() ? readMetadataRunLen<Checked>(p, end) : 0;
+    pulsedRunLen = readMetadataRunLen<Checked>(p, end, &pulsedHasBase);
 
     uint64_t packedBlocksOffset = docsSizeRunLen;
     uint64_t groupFrontierOffset = packedBlocksOffset + packedBlocksRunLen;
@@ -918,6 +949,7 @@ protected:
   }
 
   void checkBlockOrdinal(int32_t blockOrdinal) const;
+  size_t bindGuideBlock(int32_t blockOrdinal, ReadView remaining);
   BlockPart checkedBlockPart(int32_t blockOrdinal, uint64_t start, uint64_t end) const;
   const field_parts::TermRun* checkedRunForOrd(int32_t targetOrd) const;
   [[noreturn]] static void invalidBlockOffsets();
@@ -962,6 +994,7 @@ protected:
   }
 
   // Both entries decode the supplied stream; its end bounds the metadata runs.
+  template<bool Bounded = false>
   [[gnu::always_inline]] void decodeTermBlock(InputStream& input, const char* end) {
     blockLimit = end;
     if (termBlockIndex < run->firstBlockOrd
@@ -974,23 +1007,36 @@ protected:
                                                 runLastTermOrd - startingOrd);
 
     // see TextWriter::flushTerms
-    startingTerm = input.readPackedTerm();
-    locOfDocsForTermBlock = (int64_t)input.readVlong();
+    auto vlong = [&] {
+      if constexpr (Bounded) return input.checkedVlong();
+      else return input.readVlong();
+    };
+    startingTerm = (Bounded) ? input.checkedPackedTerm() : input.readPackedTerm();
+    locOfDocsForTermBlock = (int64_t)vlong();
     locOfPositionsForTermBlock = 0;
     if (FieldType::hasPositions(flags)) {
-      locOfPositionsForTermBlock = (int64_t) input.readVlong();
+      locOfPositionsForTermBlock = (int64_t)vlong();
     }
+    if constexpr (Bounded) input.require(2);
     blockPrefixLen = (uint8_t) input.readByte();
     uint8_t pulsedMaskCode = (uint8_t) input.readByte();
+    if constexpr (Bounded) {
+      if (pulsedMaskCode > Postings::PULSED_MASK_EXPLICIT) {
+        throw SegmentCorruptError("invalid term block pulse mask code");
+      }
+    }
     if (pulsedMaskCode == Postings::PULSED_MASK_EXPLICIT) {
+      if constexpr (Bounded) input.require(sizeof(pulsedMask));
       memcpy(&pulsedMask, input.ptr(), sizeof(pulsedMask));
       input.skip(sizeof(pulsedMask));
     } else {
-      assert(pulsedMaskCode == Postings::PULSED_MASK_NONE
-             || pulsedMaskCode == Postings::PULSED_MASK_ALL);
+      if constexpr (!Bounded) {
+        assert(pulsedMaskCode == Postings::PULSED_MASK_NONE || pulsedMaskCode == Postings::PULSED_MASK_ALL);
+      }
       pulsedMask = pulsedMaskCode == Postings::PULSED_MASK_ALL ? validPulsedMask() : 0;
     }
-    suffixBytesTotal = input.readVint();
+    suffixBytesTotal = (Bounded) ? input.checkedVint() : input.readVint();
+    if constexpr (Bounded) input.require(3 * maxOrdInBlock + 1 + (int64_t)suffixBytesTotal);
 
     copyIntoTerm((char*) currTerm.ptr(), (const char*) startingTerm.ptr(), startingTerm.memorySize());
     // The block's first term is not delta-coded against anything, so nothing is
@@ -1014,11 +1060,11 @@ protected:
 #ifndef NDEBUG
     // The cursor walks the blob by suffixLens alone, so the writer's declared
     // blob size has to be exactly what those lengths add up to.
-    uint32_t suffixBytes = 0;
-    for (int32_t i = 0; i < maxOrdInBlock; i++) {
-      suffixBytes += (uint8_t) suffixLens[i];
+    if constexpr (!Bounded) {
+      uint32_t suffixBytes = 0;
+      for (int32_t i = 0; i < maxOrdInBlock; i++) suffixBytes += (uint8_t)suffixLens[i];
+      assert(suffixBytes == suffixBytesTotal);
     }
-    assert(suffixBytes == suffixBytesTotal);
 #endif
 
     statsDecoded = false;
@@ -1028,13 +1074,12 @@ protected:
 
 private:
   // The scan loop steps repeatedly on rejection.
-  LUXIR_INLINE bool nextTermInScan() {
+  LUXIR_INLINE bool nextTermInScan(auto&& loadBlock) {
     if (ordInBlock == maxOrdInBlock) [[unlikely]] {
       if (termBlockIndex + 1 >= numTermBlocks) {
         return false;
       }
-      termBlockIndex++;
-      readTermBlock();
+      loadBlock(termBlockIndex + 1);
       return true;
     }
 
@@ -1042,10 +1087,59 @@ private:
     return true;
   }
 
+  LUXIR_INLINE bool nextTermInScan() {
+    return nextTermInScan([this](int32_t block) { termBlockIndex = block; readTermBlock(); });
+  }
 
 public:
   /// Advances to the next term, or returns false and leaves the ordinal alone.
   bool nextTerm() { return nextTermInScan(); }
+  // Each cursor owns the current windows and advises the next before crossing into it.
+  class Scan {
+    friend class TermsEnum;
+    struct Window {
+      ReadPart part;
+      uint64_t size;
+      uint64_t start = 0;
+      uint64_t advised = 0; // End of the latest advisory extent.
+      ReadView view = {};
+      std::optional<OperationReadScope> owner; // Protects a cached view until the next pin.
+
+      explicit Window(ReadPart part) : part(part), size(part.whole().extent().length()) {}
+      void reset();
+      void pin(uint64_t offset, uint64_t count);
+      bool covers(uint64_t offset, uint64_t count) const;
+      void advise(ReadRound& round, uint64_t offset, uint64_t count);
+    };
+    Window offsets;
+    Window blocks;
+    uint64_t width; // Zero keeps just one block pinned.
+    bool direct;
+    int32_t pastBlock = 0; // First block outside the current body window.
+
+    uint64_t offsetWidth() const;
+    void load(TermsEnum& terms, int32_t ordinal);
+    BlockExtent refill(TermsEnum& terms, int32_t ordinal, uint64_t offset, uint64_t count);
+    void adviseNext(const TermsEnum& terms);
+  public:
+    Scan(const TermsEnum& terms, uint64_t blockWindow);
+    void adviseFirst(ReadRound& round);
+  };
+
+  LUXIR_INLINE bool nextTerm(Scan& scan) {
+    return nextTermInScan([&](int32_t ordinal) { scan.load(*this, ordinal); });
+  }
+
+  template<class F>
+  void forEachDocFreq(Scan& scan, F&& callback) {
+    for (int32_t block = 0; block < numTermBlocks; ++block) {
+      scan.load(*this, block);
+      decodeStats();
+      for (int32_t i = 0; i <= maxOrdInBlock; ++i) {
+        callback(startingOrd + i, (int32_t)docFreqs[(size_t)i]);
+      }
+    }
+  }
 
 protected:
   // reads the next term in the block with no checking if one runs off the end of the block.
@@ -1176,23 +1270,11 @@ protected:
     char hash = (char)XXH3_64bits(target.data(), target.size());
     int lastOrd = ordInBlock - 1; // check the current term we are on.
     for(;;) {
-      int matchOrd;
-      // find the first matching hash
-      for(matchOrd = lastOrd+1; matchOrd <= maxOrdInBlock; matchOrd++) {
-        if (termHashes[matchOrd] == hash) break;
-      }
-      if (matchOrd > maxOrdInBlock) {
-        return false;  // we got lucky and no more hashes matched!
-      }
-
-      // Hash code matched for the matchOrd term.
-      // If we had a different term block structure, it might be easier to skip.  For now,
-      // just call nextTerm and we get to skip the compare.
-      while (ordInBlock < matchOrd) {
-        readNextTermInBlock();
-        // NOTE: there is one case where we do more work here than we should by skipping comparisons.
-        // if the term does not exist, we could return earlier if we hit a term larger.
-      }
+      const char* first = termHashes + (lastOrd + 1);
+      auto* match = (const char*)memchr(first, (uint8_t)hash, (size_t)(maxOrdInBlock - lastOrd));
+      if (!match) return false;
+      int32_t matchOrd = (int32_t)(match - termHashes);
+      if (ordInBlock < matchOrd) stepOrJump(matchOrd);
 
       // Since the hash code matched, do actual comparison.  A test for equality would be faster if it's a match, but
       // we also want to handle the case where we went too far.
@@ -1245,34 +1327,168 @@ public:
 
   // Positions at an existing zero-based term ordinal.
   void seekOrd(int64_t targetOrd) {
-    if (targetOrd < ord() || targetOrd > startingOrd + maxOrdInBlock) {
-      // even if we were in the right block, we don't have the capability to go backwards or rewind
-      if (!seekBlockOf(targetOrd)) return;
-    }
-    advanceOrdInBlock(targetOrd);
+    if (seekOrdInBoundBlock(targetOrd)) return;
+    if (seekBlockOf(targetOrd)) advanceOrdInBlock(targetOrd);
   }
 
   // Positions at a zero-based ordinal at or after the cursor in the bound block.
   void advanceOrdInBlock(int64_t targetOrd) {
-    assert(targetOrd >= ord() && targetOrd <= startingOrd + maxOrdInBlock);
-    while (ord() < targetOrd) {
-      readNextTermInBlock();
-    }
-    sharedLen = 0;
-    assert(ord() == targetOrd);
+    int64_t local = targetOrd - startingOrd;
+    assert(local >= ordInBlock && local <= maxOrdInBlock);
+    stepOrJump((int32_t)local);
   }
 
+private:
+  template<bool Check = false>
+  void advanceLocalOrd(int32_t local);
+
+  // Up to this many steps cost less than setting up a jump.
+  static constexpr int32_t MAX_STEPS = 4;
+
+  [[gnu::always_inline]] void stepOrJump(int32_t local) {
+    if (local - ordInBlock > MAX_STEPS) advanceLocalOrd(local);
+    else while (ordInBlock < local) readNextTermInBlock();
+    sharedLen = 0;
+  }
+
+public:
+
+  // The caller owns the complete dictionary views for this cursor.
+  void seekOrdCovered(int32_t ordinal, const char* blocks, const char* offsets) {
+    if (seekOrdInBoundBlock(ordinal)) return;
+    bindCoveredBlock(ordinal, blocks, offsets);
+  }
+
+  void bindCoveredBlock(int32_t ordinal, const char* blocks, const char* offsets);
+
+  // Pair one fresh TermsEnum with one BoundedOrdinals and fixed whole views, with no intervening ordinary seeks.
+  struct BoundedOrdinals {
+    struct Header {
+      PackedTerm firstTerm;
+      const char* hashes;
+      const char* prefixLengths;
+      const char* suffixLengths;
+      const char* suffixes;
+      const char* metadata;
+      const char* end;
+      int64_t firstOrdinal;
+      int64_t docsBase;
+      int64_t positionsBase;
+      int32_t lastLocalOrdinal;
+      uint32_t pulsed;
+      uint32_t suffixBytes;
+      uint8_t blockPrefix;
+    };
+
+    struct Block {
+      int32_t ordinal = -1;
+      int32_t through = -1; // Last term proved to fit, including the header at zero.
+      Header header; // Read only after the header has been proved.
+    };
+
+    std::array<Block, 8> blocks;
+    Block* current = nullptr;
+#ifndef NDEBUG
+    const TermsEnum* reader = nullptr;
+    ReadView blocksView;
+    const char* offsetsView = nullptr;
+    int32_t lastLocalOrdinal = -1;
+#endif
+
+    Block& select(int32_t ordinal) {
+      current = &blocks[(uint32_t)ordinal % blocks.size()];
+      if (current->ordinal != ordinal) {
+        current->ordinal = ordinal;
+        current->through = -1;
+        current->header.end = nullptr;
+      }
+      return *current;
+    }
+  };
+
+  // The immutable whole views include readable slack for short term copies.
+  [[gnu::always_inline]] void seekOrdBounded(
+      int32_t ordinal, ReadView blocks, const char* offsets, BoundedOrdinals& bounds) {
+#ifndef NDEBUG
+    if (!bounds.reader) {
+      assert(termBlockIndex == -1);
+      bounds.reader = this;
+      bounds.blocksView = blocks;
+      bounds.offsetsView = offsets;
+    }
+    assert(bounds.reader == this && bounds.blocksView.data() == blocks.data() &&
+           bounds.blocksView.size() == blocks.size() && bounds.offsetsView == offsets);
+    assert(bounds.lastLocalOrdinal == ordInBlock);
+    assert(!bounds.current || bounds.current->ordinal == termBlockIndex);
+#endif
+    int64_t local = ordinal - startingOrd;
+    if ((uint64_t)local >= (uint64_t)(maxOrdInBlock + 1)) {
+      bindBoundedBlock(ordinal, blocks, offsets, bounds);
+      local = ordinal - startingOrd;
+    }
+#ifndef NDEBUG
+    bounds.lastLocalOrdinal = (int32_t)local;
+#endif
+    if (local == ordInBlock) return;
+    if (local < ordInBlock) rewindBoundBlock();
+    auto& through = bounds.current->through;
+    if (local <= through) {
+      advanceLocalOrd<false>((int32_t)local);
+    } else {
+      if (ordInBlock < through) advanceLocalOrd<false>(through);
+      advanceLocalOrd<true>((int32_t)local);
+      through = (int32_t)local;
+    }
+  }
+
+private:
+  void bindUnprovedOrdinalBlock(ReadView blocks, const char* offsets, BoundedOrdinals::Block& proof);
+
+  [[gnu::always_inline]] void bindBoundedBlock(
+      int32_t ordinal, ReadView blocks, const char* offsets, BoundedOrdinals& bounds) {
+    auto block = blockForOrd(ordinal);
+    auto& proof = bounds.select(block.ordinal);
+    if (run != block.run) [[unlikely]] selectRun(block.run);
+    termBlockIndex = block.ordinal;
+    if (!proof.header.end) {
+      bindUnprovedOrdinalBlock(blocks, offsets, proof);
+      return;
+    }
+    const auto& header = proof.header;
+    startingTerm = header.firstTerm;
+    termHashes = header.hashes;
+    prefixLens = header.prefixLengths;
+    suffixLens = header.suffixLengths;
+    suffixBlob = header.suffixes;
+    metadataRuns = header.metadata;
+    blockLimit = header.end;
+    startingOrd = header.firstOrdinal;
+    locOfDocsForTermBlock = header.docsBase;
+    locOfPositionsForTermBlock = header.positionsBase;
+    maxOrdInBlock = header.lastLocalOrdinal;
+    pulsedMask = header.pulsed;
+    suffixBytesTotal = header.suffixBytes;
+    blockPrefixLen = header.blockPrefix;
+    rewindBoundBlock();
+    statsDecoded = false;
+    postingsDecoded = false;
+    metadataRunsParsed = false;
+  }
+
+  void rewindBoundBlock() {
+    copyIntoTerm((char*)currTerm.ptr(), (const char*)startingTerm.ptr(), startingTerm.memorySize());
+    ordInBlock = 0;
+    suffixCursor = suffixBlob;
+    sharedLen = 0;
+  }
+
+public:
   // Reposition using only the bound block, including a rewind to its saved first term.
   [[gnu::always_inline]] bool seekOrdInBoundBlock(int64_t targetOrd) {
-    int64_t local = targetOrd - startingOrd;
-    if ((uint64_t)local >= (uint64_t)(maxOrdInBlock + 1)) return false;
-    if (local == ordInBlock) return true;
-    if (local < ordInBlock) {
-      copyIntoTerm((char*)currTerm.ptr(), (const char*)startingTerm.ptr(), startingTerm.memorySize());
-      ordInBlock = 0;
-      suffixCursor = suffixBlob;
-    }
-    advanceOrdInBlock(targetOrd);
+    uint64_t local = (uint64_t)targetOrd - (uint64_t)startingOrd;
+    if (local >= (uint64_t)(maxOrdInBlock + 1)) return false;
+    if ((int32_t)local < ordInBlock) rewindBoundBlock();
+    stepOrJump((int32_t)local);
     return true;
   }
 

@@ -50,6 +50,13 @@ std::optional<std::string> Directory::readAll(std::string_view name, OpenOptions
   return bytes;
 }
 
+std::optional<std::string> Directory::readControl(std::string_view name) {
+  if (!(capabilities() & WHOLE_GET)) return readAll(name);
+  auto publication = readPublished(name);
+  if (!publication) return {};
+  return std::move(publication->bytes);
+}
+
 RAMDir::RAMDir(std::shared_ptr<StorageMemory> memory, ReadIdentity identity)
     : memory(std::move(memory)), identity(std::move(identity)) {
   if (this->identity.backend.empty()) this->identity = {"ram", newUuid(), "", ""};
@@ -249,7 +256,7 @@ std::optional<Directory::PublicationVersion> RAMDir::publishFile(std::string_vie
     key = name;
     published = std::to_string(entry.version);
   } catch (...) {
-    throw PublicationNotApplied(currentExceptionInfo(ErrorKind::INTERNAL));
+    throw PublicationNotApplied(rawExceptionInfo(ErrorKind::INTERNAL));
   }
   files[std::move(key)] = std::move(entry);
   materialized.store(true, std::memory_order_release);

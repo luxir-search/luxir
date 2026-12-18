@@ -81,7 +81,8 @@ public:
   void onAcknowledgmentsChanged(std::function<void(const CollectionId*)> callback) { acknowledgmentsChanged = std::move(callback); }
   void registered(const CollectionId& id, const std::shared_ptr<Collection>& collection, uint64_t revision = 0) noexcept override;
   void remapped(std::string_view tenant, uint64_t revision, std::span<const Binding> changes) noexcept override;
-  void updated(const CollectionId& id, const Collection& collection) noexcept override;
+  void updated(const CollectionId& id, const Collection& collection,
+               const CommitSnapshotRegistry* = nullptr) noexcept override;
   void removed(const CollectionId& id, uint64_t revision = 0) noexcept override;
   uint64_t watch(std::string_view cursor, std::string_view follower, std::function<void()> completion, std::span<const std::string> tenants = {});
   void cancel(uint64_t watch);

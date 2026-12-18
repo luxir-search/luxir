@@ -132,7 +132,7 @@ inline constexpr BoundsKind boundsKind(FieldType::Type type, FieldType::flag_typ
 struct IndexedTotals {
   int64_t numTerms = 0;          // Number of distinct terms.
   int64_t sumDocFreq = 0;        // Sum of the terms' doc frequencies.
-  int64_t sumTotalTermFreq = 0;  // Sum of the term frequencies, at least sumDocFreq.
+  int64_t sumTotalTermFreq = 0;  // Sum of the posting frequencies or codes, at least sumDocFreq.
 
   bool operator==(const IndexedTotals&) const = default;
 };

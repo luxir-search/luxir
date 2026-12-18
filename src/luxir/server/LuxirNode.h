@@ -16,11 +16,13 @@
 #include "Collections.h"
 #include "ControlExecutor.h"
 #include "PluginNodeState.h"
+#include "UpdateAdmission.h"
 #include "luxir/index/IndexRamBudget.h"
 #include "oneapi/tbb/task_arena.h"
 #include "oneapi/tbb/task_scheduler_observer.h"
 #include "luxir/search/SearchEngine.h"
 #include "luxir/LuxirConfig.h"
+#include "luxir/util/InflightRegistry.h"
 #include "luxir/util/Metrics.h"
 #include "luxir/util/SharedLazyMap.h"
 #include "luxir/util/thread.h"
@@ -34,7 +36,10 @@ class LuxirNode;
 class ReplicationSource;
 class CommitWaits;
 class ReplicationFollower;
+class BucketSyncer;
+class ObjectStore;
 class Scrubber;
+struct UpdateSubmissionGate;
 
 class LuxirNode {
 public:
@@ -49,7 +54,8 @@ public:
   LuxirNode() : LuxirNode(LuxirConfig{}) {}
   enum class Mode { SERVE, PULL };
   // `clock` times replication waits/retries and authoritative shared-store observation age.
-  explicit LuxirNode(LuxirConfig config, Mode mode = Mode::SERVE, Now clock = Clock::now);
+  explicit LuxirNode(LuxirConfig config, Mode mode = Mode::SERVE, Now clock = Clock::now,
+                     std::shared_ptr<ObjectStore> bucketTransport = {});
   ~LuxirNode();
 
   const LuxirConfig& getConfig() const { return config; }
@@ -62,12 +68,16 @@ public:
     return dynamic_cast<T*>(pluginStates.find(pluginName));
   }
   Clock::time_point now() const { return clock(); }
+  BucketSyncer* getBucketSyncer() const { return bucketSyncer.get(); }
   ReplicationFollower* getFollower() { return follower.get(); }
   // Checksum scrub of published snapshots; runs periodically only when
   // store.scrub-interval-s is set, but scrub() works on demand regardless.
   Scrubber& getScrubber() { return *scrubber; }
   bool following() const { return !config.replication.source.empty(); }
   ReplicationSource& getReplication() { return *replication; }
+  // The node's running requests; with an owned filesystem data directory the
+  // table survives the process, and previousExit() reports an unclean exit.
+  InflightRegistry& inflight() { return *inflightRegistry; }
   CommitWaits& getCommitWaits() { return *commitWaits; }
   Collections& collections() { return *collections_; }
 
@@ -113,6 +123,11 @@ public:
   void deleteCollection(const CollectionId& id);
   void renameCollection(const CollectionId& from, const CollectionId& to);
   void swapCollections(const CollectionId& a, const CollectionId& b);
+  std::vector<Collections::SplitPart> splitCollection(const CollectionId& from, std::span<const CollectionId> to,
+                                                      std::string_view key = {});
+  // The SplitCollection request: `to`, or `parts` names <from>_<i>. The
+  // response's strings live in `mr`.
+  api::SplitCollectionResponse splitCollection(const api::SplitCollectionRequest& request, std::pmr::memory_resource& mr);
   void deleteCollection(std::string_view name) { deleteCollection(CollectionId::of(name)); }
   void detachCollection(const CollectionId& id, std::string_view target);
   void detachCollection(std::string_view name, std::string_view target) { detachCollection(CollectionId::of(name), target); }
@@ -126,6 +141,9 @@ public:
   // Administration, collection lifecycle, schema changes, replication
   // transfers and timers, and detailed stats run off the search arena.
   ControlExecutor& getControlExecutor() { return *control; }
+  // Plugin HTTP routes registered with HttpRouteExecutor::CONTROL run here
+  // (server.plugin_control_threads), apart from the engine's control work.
+  ControlExecutor& getPluginControlExecutor() { return *pluginControl; }
 
   // The task arena's worker threads (server.workers, resolved).
   int getWorkers() const { return workers; }
@@ -149,6 +167,11 @@ public:
     return indexRamBudget;
   }
 
+  // Every transport admits updates through this before submitting them.
+  UpdateAdmission& getUpdateAdmission() { return updateAdmission; }
+  // For submitUpdate() (UpdateSubmission.h), the in-process update path.
+  const std::shared_ptr<UpdateSubmissionGate>& updateSubmissionGate() { return submissionGate; }
+
   SearchEngine& getSearchEngine() {
     return *searchEngine;
   }
@@ -161,6 +184,9 @@ private:
   std::string lifetime;
   const Mode mode;
   Now clock;
+  // Declared first among the node's state: requests hold entries in it until
+  // the very end, and destroying it marks the shutdown clean.
+  std::unique_ptr<InflightRegistry> inflightRegistry;
 
   // Query work.  Workers: server.workers (resolveWorkers(); at least
   // one, since an arena of only reserved slots never serves enqueued tasks).
@@ -175,6 +201,7 @@ private:
   // the search engine so they outlive the work those run in them.
   int workers;
   int controlThreads;
+  int pluginControlThreads;
   int reservedSlots;
   std::atomic<int> arenaEntrants{1};  // the embedding thread; see ArenaEntrants
   oneapi::tbb::task_arena taskArena;
@@ -211,13 +238,21 @@ private:
   // than either arena uses, so a query hop finds a free worker at once even
   // while indexing holds all of its own.  Reserved seats for threads waiting
   // on a graph: one for the embedding thread (tests), one per control thread
-  // (a collection's close).
+  // and plugin control thread (a collection's close).
   oneapi::tbb::task_arena indexArena;
-  ArenaThreadNamer indexThreadNamer{indexArena, "luxir_idx_", 1 + controlThreads, true};
+  ArenaThreadNamer indexThreadNamer{indexArena, "luxir_idx_", 1 + controlThreads + pluginControlThreads, true};
 
   IndexRamBudget indexRamBudget;
+  // Limits set from the resolved config in the constructor.  Declared ahead
+  // of the collections: tickets of messages a closing writer drains release
+  // into it.
+  UpdateAdmission updateAdmission{0, 0, &indexRamBudget};
+  // Closed first in the destructor, after the plugin states: a parked
+  // in-process update then completes with node_closing instead of submitting.
+  std::shared_ptr<UpdateSubmissionGate> submissionGate;
   std::shared_ptr<ReplicationSource> replication;
   std::shared_ptr<CommitWaits> commitWaits;
+  std::unique_ptr<BucketSyncer> bucketSyncer;
   std::shared_ptr<CollectionEvents> events; // ordered feed of the collection map
   std::unique_ptr<Collections> collections_;
   std::unique_ptr<ReplicationFollower> follower;
@@ -225,6 +260,7 @@ private:
   std::unique_ptr<SearchEngine> searchEngine;
   // Drained before tearing down the node state used by its tasks.
   std::unique_ptr<ControlExecutor> control;
+  std::unique_ptr<ControlExecutor> pluginControl;
   PluginNodeStates pluginStates;
 };
 

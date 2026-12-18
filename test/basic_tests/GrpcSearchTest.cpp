@@ -448,6 +448,89 @@ TEST_F(GrpcSearchTest, deadlineWhileSearchRunsOnWorker) {
   Signal::unlisten("searchRootChildStart");
 }
 
+// A cancelled or expired call and a stopping server each stop a search running on a worker.
+TEST_F(GrpcSearchTest, endedCallStopsItsSearch) {
+  using Reason = RequestControl::StopReason;
+  enum class End { CANCEL, DEADLINE, SHUTDOWN };
+  CollectionHelper ch("grpc_stop");
+  ch.index(flatdoc("id", "1"), UpdateMessage::COMMIT);
+  auto lreq = localReq(luxirNode->getSearchEngine());
+  lreq->collection("grpc_stop").topDocs("q").allQuery();
+
+  for (End end : {End::CANCEL, End::DEADLINE, End::SHUTDOWN}) {
+    SCOPED_TRACE((int)end);
+    GRPCServer server(*luxirNode, 1, 0);
+    std::thread serverThread([&] { server.run(); });
+    ASSERT_TRUE(server.waitForStart());
+    auto channel = grpc::CreateChannel("localhost:" + std::to_string(server.getPort()),
+                                       grpc::InsecureChannelCredentials());
+    std::promise<void> started;
+    std::promise<Reason> stopped;
+    Signal::listen("searchPrepare", [&](void* request, void*, void*) -> void* {
+      auto& control = static_cast<SearchRequest*>(request)->control;
+      started.set_value();
+      for (int i = 0; i < 2000 && control.observe() == Reason::NONE; i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      stopped.set_value(control.observe());
+      return nullptr;
+    });
+
+    grpc::ClientContext context;
+    if (end == End::DEADLINE) context.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(300));
+    std::thread client([&] { searchToCompletion(*channel, lreq->proto, context); });
+    bool running = started.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    EXPECT_TRUE(running);
+    auto seen = stopped.get_future();
+    if (end == End::CANCEL) context.TryCancel();
+    // Only the last case may be stopped by the shutdown.
+    if (running && end != End::SHUTDOWN) seen.wait();
+    server.shutdown();
+    if (running) {
+      auto reason = seen.get();
+      // The client's own deadline may reach the server as a cancel before the server's expires.
+      if (end == End::DEADLINE) EXPECT_NE(Reason::NONE, reason);
+      else EXPECT_EQ(Reason::EXTERNAL_STOP, reason);
+    }
+    serverThread.join();
+    client.join();
+    Signal::unlisten("searchPrepare");
+  }
+}
+
+// A search can outlive its client's call. The server still has that call's reply to send while it stops.
+TEST_F(GrpcSearchTest, shutdownWaitsForTheSearchOfAnEndedCall) {
+  CollectionHelper ch("grpc_stop_ended");
+  ch.index(flatdoc("id", "1"), UpdateMessage::COMMIT);
+  auto lreq = localReq(luxirNode->getSearchEngine());
+  lreq->collection("grpc_stop_ended").topDocs("q").allQuery();
+
+  GRPCServer server(*luxirNode, 1, 0);
+  std::thread serverThread([&] { server.run(); });
+  ASSERT_TRUE(server.waitForStart());
+  std::promise<void> started, release;
+  Signal::listen("searchPrepare", [&](void*, void*, void*) -> void* {
+    started.set_value();
+    release.get_future().wait();
+    return nullptr;
+  });
+  grpc::ClientContext context;
+  std::thread client([&] {
+    auto channel = grpc::CreateChannel("localhost:" + std::to_string(server.getPort()),
+                                       grpc::InsecureChannelCredentials());
+    searchToCompletion(*channel, lreq->proto, context);
+  });
+  started.get_future().wait();
+  context.TryCancel();
+  client.join();
+  auto stopped = std::async(std::launch::async, [&] { server.shutdown(); });
+  EXPECT_EQ(std::future_status::timeout, stopped.wait_for(std::chrono::milliseconds(300)));
+  release.set_value();
+  stopped.get();
+  serverThread.join();
+  Signal::unlisten("searchPrepare");
+}
+
 TEST_F(GrpcSearchTest, collectionRenameSwapUnary) {
   auto a = luxirNode->createCollection("grpc_rename_a"), b = luxirNode->createCollection("grpc_rename_b");
   api::RenameCollectionRequest rename{"grpc_rename_a", "grpc_renamed", {}};

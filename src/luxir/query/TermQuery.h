@@ -25,6 +25,8 @@ protected:
   std::string_view field;
   std::string_view term;
   Similarity::TermStats injectedTermStats = {};
+  // Scores a sparse_vector dimension; ignored by other fields.
+  Similarity::FeatureFunction feature;
   float boost;
   bool useFrontierBound;
   bool hasInjectedTermStats = false;
@@ -37,8 +39,8 @@ public:
   static inline bool disableCandidateLeapfrogForTests = false;
 
   TermQuery(std::string_view field, std::string_view term, float boost = 1.0f,
-            bool useFrontierBound = true)
-      : Query(QueryKind::TERM), field(field), term(term), boost(boost),
+            bool useFrontierBound = true, const Similarity::FeatureFunction& feature = {})
+      : Query(QueryKind::TERM), field(field), term(term), feature(feature), boost(boost),
         useFrontierBound(useFrontierBound) {}
 
   TermQuery(std::string_view field, std::string_view term,
@@ -52,12 +54,13 @@ public:
     const auto& rhs = static_cast<const TermQuery&>(other);
     return !hasInjectedTermStats && !rhs.hasInjectedTermStats
         && field == rhs.field && term == rhs.term
-        && useFrontierBound == rhs.useFrontierBound;
+        && useFrontierBound == rhs.useFrontierBound && feature == rhs.feature;
   }
 
   uint64_t hashImpl() const override {
     uint64_t value = mixHash(Query::hashImpl(), field);
     value = mixHash(value, term);
+    value = mixHash(value, (uint8_t) feature.kind);
     value = mixHash(value, useFrontierBound);
     return mixHash(value, hasInjectedTermStats);
   }
@@ -76,6 +79,10 @@ public:
 
   bool shouldUseFrontierBound() const {
     return useFrontierBound;
+  }
+
+  const Similarity::FeatureFunction& getFeature() const {
+    return feature;
   }
 
   bool hasInjectedStats() const {
@@ -122,7 +129,9 @@ public:
     luxir::CachedTermInfo* cachedTermInfo = nullptr;
     luxir::Similarity::BM25Scorer* simScorer = nullptr;
     luxir::Similarity::BM25Scorer* normFreeScorer = nullptr;  // segments without norms
+    const luxir::Similarity::FeatureScorer* featureScorer = nullptr; // sparse_vector fields
     float boost;
+    bool sparse = false;
   public:
     Weight(Context& context, TermQuery& query, int32_t flags, float multiplier)
             : Query::Weight(context, query, flags), query(query),
@@ -131,35 +140,31 @@ public:
       // Filter-style terms match normally but always score 0.
       if (!needScores) traits |= IS_CONSTANT_SCORING;
       cachedFieldInfo = context.getCachedFieldInfo(query.getField());
+      auto type = FieldType::NONE;
       if (cachedFieldInfo != nullptr) {
+        type = cachedFieldInfo->segInfos.type();
+        sparse = type == FieldType::SPARSE_VECTOR;
         cachedTermInfo = context.getDeferredTermInfo(query, *cachedFieldInfo, query.getTerm(),
-            TERM_STATS | TERM_DOCS | ((flags & NEED_SCORES) ? FIELD_NORMS : 0));
+            TERM_STATS | TERM_DOCS | ((needScores && !sparse) ? FIELD_NORMS : 0));
       }
+      if (needScores && sparse && cachedTermInfo != nullptr) featureScorer = makeFeatureScorer(context);
       // Only set up the BM25 sim scorer when this clause's score is actually
       // read. FuzzyQuery injects blended stats per clause, so those scorers are
       // weight-local; normal term queries keep sharing the cached scorer.
-      if (needScores && cachedTermInfo != nullptr) {
+      if (needScores && !sparse && cachedTermInfo != nullptr) {
         if (!query.hasInjectedStats()) simScorer = cachedTermInfo->simScorer;
         if (simScorer == nullptr) {
           // Segments decide norms, as in the supplier; the schema may no longer
           // list a field that older segments still hold.
-          bool hasNorms = false;
-          const auto& segInfos = cachedFieldInfo->segInfos;
-          for (size_t i = 0; i < segInfos.size(); i++) {
-            if (const auto* info = segInfos.at(i)) {
-              hasNorms = FieldType::storage(info->type) == FieldType::Storage::TEXT;
-              break;
-            }
-          }
           simScorer = context.pool.make<luxir::Similarity::BM25Scorer>(
-              luxir::Similarity().getScorer(
+              luxir::Similarity(cachedFieldInfo->bm25).getScorer(
                   1.0f, cachedFieldInfo->fieldStats, query.scoringTermStats(*cachedTermInfo),
-                  hasNorms));
+                  type == FieldType::TEXT));
           if (!query.hasInjectedStats()) cachedTermInfo->simScorer = simScorer;
         }
         // Only while some segment holds the field as text without norms.
         if (cachedFieldInfo->segInfos.hasNormFreeText()) {
-          luxir::Similarity similarity;
+          luxir::Similarity similarity(cachedFieldInfo->bm25);
           normFreeScorer = context.pool.make<luxir::Similarity::BM25Scorer>(
               similarity.getNormFreeScorer(1.0f, similarity.idf(
                   cachedFieldInfo->fieldStats, query.scoringTermStats(*cachedTermInfo))));
@@ -167,6 +172,22 @@ public:
       }
     }
 
+    // The default saturation pivot is the weight whose code is the term's mean
+    // code over the reader's segments, as Lucene's computePivotFeatureValue.
+    const luxir::Similarity::FeatureScorer* makeFeatureScorer(Context& context) {
+      using Fn = luxir::Similarity::FeatureFunction::Kind;
+      auto fn = query.getFeature();
+      if (fn.kind == Fn::LINEAR) {
+        static const luxir::Similarity::FeatureScorer linear;
+        return &linear;
+      }
+      if (fn.kind == Fn::SATURATION && fn.pivot == 0.0f) {
+        const auto& stats = query.scoringTermStats(*cachedTermInfo);
+        int64_t code = stats.docFreq > 0 ? stats.totalTermFreq / stats.docFreq : 1;
+        fn.pivot = decodeBinary16((uint16_t) std::clamp<int64_t>(code, 1, 0x7bff));
+      }
+      return context.pool.make<luxir::Similarity::FeatureScorer>(fn);
+    }
 
     Query::Scorer* createScorerImpl(luxir::MemPool& targetPool, luxir::IndexReader::Segment& segment) override {
       if (cachedTermInfo == nullptr) {
@@ -183,8 +204,12 @@ public:
       if ((inputFlags & NEED_SCORES) == 0) {
         // Matching does not need norms or BM25 when score() is never read.
         return targetPool.make<TermQuery::Scorer>(
-            *docsEnum, (luxir::NormsReader*)nullptr,
-            (luxir::Similarity::BM25Scorer*)nullptr, boost);
+            *docsEnum, nullptr, nullptr, boost);
+      }
+
+      if (sparse) {
+        return targetPool.make<TermQuery::Scorer>(targetPool, *docsEnum, nullptr, featureScorer, boost,
+                                                  query.shouldUseFrontierBound());
       }
 
       auto* fieldInfo = cachedFieldInfo->segInfos.at(segment.ord); // this fieldInfo can't be null at this point
@@ -194,7 +219,7 @@ public:
         cachedFieldInfo->assertNormsReady((size_t)segment.ord);
 #endif
         normsReader = targetPool.make<luxir::NormsReader>(segment.postingsReader(), *fieldInfo);
-      } else if (FieldType::storage(fieldInfo->type) == FieldType::Storage::TEXT) {
+      } else if (CachedFieldInfo::normFree(*fieldInfo)) {
         // A text segment written without norms (norms: false or index_options: docs).
         assert(normFreeScorer != nullptr);
         return targetPool.make<TermQuery::Scorer>(targetPool, *docsEnum, nullptr, normFreeScorer, boost,
@@ -356,11 +381,11 @@ public:
   class Scorer final : public Query::Scorer {
   public:
     luxir::DocsFreqEnum& docsEnum;
-    // Text fields use normsIter; non-text fields configure BM25 without norms.
+    // The linear kind and norm-free BM25 have no norms iterator.
     // simScorer is absent when scores are not needed; score() is then 0.
     std::optional<luxir::NormsReader::Iterator> normsIter;
     const uint8_t* flatNormsBase = nullptr;
-    luxir::Similarity::BM25Scorer* simScorer;
+    const luxir::Similarity::TermScorer* simScorer;
     ImpactsIndex impacts;
     float minCompetitiveScore = 0.0f;
     enum class ShallowGranularity { NONE, GROUP, BLOCK };
@@ -388,7 +413,7 @@ public:
     int32_t competitiveGroupCursor = -1;
 
     Scorer(luxir::DocsFreqEnum& docsEnum, luxir::NormsReader* normsReader,
-           luxir::Similarity::BM25Scorer* simScorer, float boost = 1.0f,
+           const luxir::Similarity::TermScorer* simScorer, float boost = 1.0f,
            bool useFrontierBound = true)
             : docsEnum(docsEnum), simScorer(simScorer), boost(boost) {
       unused(useFrontierBound);
@@ -401,7 +426,7 @@ public:
     }
 
     Scorer(luxir::MemPool& pool, luxir::DocsFreqEnum& docsEnum, luxir::NormsReader* normsReader,
-           luxir::Similarity::BM25Scorer* simScorer, float boost = 1.0f,
+           const luxir::Similarity::TermScorer* simScorer, float boost = 1.0f,
            bool useFrontierBound = true)
             : Scorer(docsEnum, normsReader, simScorer, boost, useFrontierBound) {
       buildImpacts(pool, useFrontierBound);
@@ -531,9 +556,7 @@ public:
       if (!docsEnum.matchScoredProbe(target, tf)) {
         return false;
       }
-      int64_t encodedNorm = flatNormsBase != nullptr ? flatNormsBase[target]
-                                                     : advanceNorm(target);
-      score = boost * simScorer->score((float) tf, encodedNorm);
+      score = scoreDoc(target, tf);
       return true;
     }
 
@@ -550,10 +573,10 @@ public:
       return doc < min ? docsEnum.advanceDocOnly(min) : doc;
     }
 
-    // Keep the norms advance out-of-line at the per-doc score() call site.
+    // Keep scoring without flat norms out-of-line at the per-doc score() call site.
     //
     // score() is the vtable target the per-doc disjunction path calls once per
-    // matching doc. Keep norm lookup out-of-line here so scorer code size stays
+    // matching doc. Keep the norm iterator out-of-line here so scorer code size stays
     // stable. Block scoring (fillScoresFromSpans) deliberately does NOT use this
     // helper, so the block/throughput path still inlines the lookup.
     //
@@ -580,20 +603,25 @@ public:
       return 0;
     }
 
-    int64_t LUXIR_NOINLINE advanceNorm(int32_t doc) {
-      return lookupNorm(doc);
+    float LUXIR_NOINLINE scoreWithoutFlatNorms(int32_t doc, int32_t tf) {
+      if (simScorer->isFeature()) return simScorer->feature().score(tf, boost);
+      return boost * simScorer->bm25().score((float) tf, lookupNorm(doc));
     }
 
     float score() override {
       if (simScorer == nullptr) return 0.0f;
       auto docid = docsEnum.docId();
       int32_t tf = docsEnum.termFreq();
-      // Keep the flat-norms load inline (it is one indexed byte read); the
-      // NOINLINE advanceNorm wrapper stays for the sparse iterator walk only,
-      // which is the inliner-sensitive code pulled into score().
-      int64_t encodedNorm = flatNormsBase != nullptr ? flatNormsBase[docid]
-                                                     : advanceNorm(docid);
-      return boost * simScorer->score((float) tf, encodedNorm);
+      return scoreDoc(docid, tf);
+    }
+
+    // Only BM25 has norms, so the flat-norms path (one indexed byte read, kept
+    // inline) does not test the scorer kind.
+    LUXIR_INLINE float scoreDoc(int32_t doc, int32_t tf) {
+      if (flatNormsBase != nullptr) {
+        return boost * simScorer->bm25().score((float) tf, flatNormsBase[doc]);
+      }
+      return scoreWithoutFlatNorms(doc, tf);
     }
 
     static void markCandidate(std::span<uint64_t> matchedWords, int32_t index) {
@@ -643,9 +671,7 @@ public:
         }
         if (matched && simScorer != nullptr) {
           int32_t tf = docsEnum.termFreq();
-          int64_t encodedNorm = flatNormsBase != nullptr ? flatNormsBase[target]
-                                                         : advanceNorm(target);
-          scores[i] += boost * simScorer->score((float) tf, encodedNorm);
+          scores[i] += scoreDoc(target, tf);
         }
         if (required && matched) {
           if (write != i) {
@@ -742,7 +768,7 @@ public:
           scores[filled] = 0.0f;
         } else {
           int32_t tf = docsEnum.termFreq();
-          scores[filled] = scoreFreqWithNorm(tf, lookupNorm(doc));
+          scores[filled] = scoreDoc(doc, tf);
         }
         filled++;
         doc = nextCompetitive();
@@ -764,7 +790,11 @@ public:
         for (int32_t i = 0; i < count; i++) {
           normBuf[i] = flatNormsBase[docs[i]];
         }
-        simScorer->scoreBlock(freqs, normBuf, boost, scores, count);
+        simScorer->bm25().scoreBlock(freqs, normBuf, boost, scores, count);
+        return;
+      }
+      if (simScorer->isFeature()) {
+        simScorer->feature().scoreBlock(freqs, boost, scores, count);
         return;
       }
       for (int32_t i = 0; i < count; i++) {
@@ -924,7 +954,7 @@ public:
 
     float scoreFreqWithNorm(int32_t freq, int64_t encodedNorm) const {
       assert(simScorer != nullptr);
-      return boost * simScorer->score((float) freq, encodedNorm);
+      return simScorer->score(freq, encodedNorm, boost);
     }
 
     void fillWindowBits(std::span<uint64_t> windowBits, int32_t windowStart,

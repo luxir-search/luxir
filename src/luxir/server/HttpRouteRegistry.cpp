@@ -51,7 +51,8 @@ const std::string* HttpPluginRequest::queryParam(std::string_view name) const {
   return found;
 }
 
-void HttpRouteRegistry::add(std::string method, std::string pattern, HttpHandler handler, bool mutating) {
+void HttpRouteRegistry::add(std::string method, std::string pattern, HttpHandler handler, bool mutating,
+                            bool admin, HttpRouteExecutor executor) {
   if (isFrozen) throw std::logic_error("http route registry is frozen; routes must be added during startup");
   constexpr std::array<std::string_view, 5> methods = {"GET", "POST", "PUT", "DELETE", "HEAD"};
   if (std::ranges::find(methods, std::string_view(method)) == methods.end())
@@ -71,9 +72,10 @@ void HttpRouteRegistry::add(std::string method, std::string pattern, HttpHandler
   if (segments.size() >= 2 && segments[0] == "_plugins") {
     if (isCapture(segments[1])) fail("the segment after /_plugins/ must be literal");
   } else if (segments.size() >= 3 && segments[0] == "collections" && segments[1] == "{collection}") {
-    constexpr std::array<std::string_view, 4> builtins = {"_search", "_update", "_schema", "_stats"};
+    constexpr std::array<std::string_view, 6> builtins = {"_search", "_update", "_schema", "_stats", "_mget", "_delete"};
     if (std::ranges::find(builtins, std::string_view(segments.back())) != builtins.end())
       fail("a built-in endpoint name cannot end a plugin route");
+    if (segments[2] == "_doc") fail("_doc paths are reserved");
     if (std::ranges::find(segments, std::string("_snapshot")) != segments.end())
       fail("_snapshot paths are reserved");
     if (isCapture(segments[2])) fail("the segment after {collection} must be literal");
@@ -99,7 +101,8 @@ void HttpRouteRegistry::add(std::string method, std::string pattern, HttpHandler
   auto& allow = allowByPattern[pattern];
   if (!allow.empty()) allow += ", ";
   allow += method;
-  list.push_back({std::move(method), std::move(pattern), std::move(segments), std::move(handler), mutating});
+  list.push_back({std::move(method), std::move(pattern), std::move(segments), std::move(handler), mutating, admin,
+                  executor});
 }
 
 std::optional<HttpRouteRegistry::Match> HttpRouteRegistry::match(std::string_view path) const {

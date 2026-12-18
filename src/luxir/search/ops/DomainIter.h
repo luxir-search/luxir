@@ -554,6 +554,20 @@ struct IntColBatchVisitor {
   }
 };
 
+// forEachIntColBatch with the caller's IntColBatchVisitor, which may also
+// define coveredLeaf (walkIntColZones) for the zone walks.
+template <class Visitor>
+void forEachIntColBatches(DocSet* domain, IntColReader& col, int32_t maxDoc,
+                          int64_t& missing_num, Visitor& visitor) {
+  if (disableColumnBatchWalkForTests || sparseIntColWalk(domain) ||
+      !forEachIntColZone(domain, col, maxDoc, missing_num, visitor)) {
+    forEachIntColValue(domain, col, maxDoc, missing_num, [&](int32_t doc, int64_t value) LUXIR_INLINE {
+      visitor.value(doc, value);
+    });
+  }
+  if (visitor.count != 0) visitor.flush();
+}
+
 // Feed the in-domain values in doc order, in batches of 1024 followed by
 // any partial batch. A null domain walks value ranks for any column shape.
 // A bitset can select those ranks directly on a dense single-valued column.
@@ -563,13 +577,7 @@ void forEachIntColBatch(DocSet* domain, IntColReader& col, int32_t maxDoc,
                         int64_t& missing_num, Consume&& consume) {
   int64_t buffer[IntColBatchVisitor<Consume>::BATCH];
   IntColBatchVisitor<Consume> visitor{buffer, consume};
-  if (disableColumnBatchWalkForTests || sparseIntColWalk(domain) ||
-      !forEachIntColZone(domain, col, maxDoc, missing_num, visitor)) {
-    forEachIntColValue(domain, col, maxDoc, missing_num, [&](int32_t doc, int64_t value) LUXIR_INLINE {
-      visitor.value(doc, value);
-    });
-  }
-  if (visitor.count != 0) visitor.flush();
+  forEachIntColBatches(domain, col, maxDoc, missing_num, visitor);
 }
 
 // A domain's walk over an ord column, decoded BATCH_SIZE values at a time.

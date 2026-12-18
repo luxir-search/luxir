@@ -18,6 +18,7 @@
 #include "luxir/index/handler/IntColHandler.h"
 #include "luxir/index/handler/StrHandler.h"
 #include "luxir/index/handler/FullTextHandler.h"
+#include "luxir/index/handler/SparseVectorHandler.h"
 
 namespace luxir {
 
@@ -73,6 +74,13 @@ void Inverter::deleteId(std::string_view id, uint64_t version) {
     assert(idHandler_ != nullptr);
   }
   static_cast<handler::IdHandler&>(*idHandler_).addDelete(*this, id, version);
+}
+
+void Inverter::indexGeneratedId(std::string_view id) {
+  bool previous = overwrite;
+  overwrite = false;
+  auto restore = scope_guard([&] { overwrite = previous; });
+  getIndexHandler("id").index(*this, id);
 }
 
 size_t Inverter::retainedDeleteBytes() const {
@@ -156,6 +164,9 @@ Inverter::InputHandler& Inverter::createInputHandler(std::string_view name) {
       addBranch(label, resolved.logicalName + "__" + label, type);
     }
   }
+  if (writer) {
+    for (const auto& branch : input->branches) branch.handler->recordCheckpoints();
+  }
   auto [iter, inserted] = inputHandlers.try_emplace(std::string(name), std::move(input));
   assert(inserted);
   return *iter->second;
@@ -172,6 +183,8 @@ Inverter::IndexHandler* Inverter::createPhysicalHandler(
   if (fieldType->type() == FieldType::ID) {
     fieldHandler = pool.make_unique<handler::IdHandler>(*this, name, fieldType, space);
     idHandler_ = fieldHandler.get();
+  } else if (fieldType->type() == FieldType::SPARSE_VECTOR) {
+    fieldHandler = pool.make_unique<handler::SparseVectorHandler>(*this, name, fieldType, space);
   } else if (fieldType->type() == FieldType::NESTED) {
     if (!nested) nested = std::make_unique<NestedState>(*this);
     fieldHandler = pool.make_unique<handler::NestedHandler>(*this, name, fieldType, space,
@@ -287,6 +300,9 @@ void Inverter::InputHandler::index(Inverter& inverter, const IndexVal& val) {
   // Capture the original value before any branch's analysis or normalization.
   if (writer) store(inverter, val);
   forEachBranch([&](IndexHandler& branch) { branch.index(inverter, val); });
+  if (writer) {
+    for (const auto& branch : branches) branch.handler->storeCheckpoints(inverter, *writer);
+  }
 }
 
 // Scalar overloads retain the submitted kind in a non-owning IndexVal. Every

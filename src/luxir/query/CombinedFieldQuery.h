@@ -74,6 +74,8 @@ private:
   std::span<const float> weights;
   std::span<const Term> terms;
 
+  Query& membershipQuery(PlanningContext& planning) const;
+
 public:
   CombinedFieldQuery(std::span<const std::string_view> fields,
                      std::span<const float> weights, std::span<const Term> terms)
@@ -439,8 +441,9 @@ public:
         auto lengths = context.pool.make_span<double>(n * 256);
         auto singleNorms = context.pool.make_span<uint8_t>(n * 256);
         for (size_t i = 0; i < n; i++) {
+          double weight = (double)query.weights[i];
           for (size_t code = 0; code < 256; code++) {
-            double length = (double)query.weights[i] * (double)SmallFloat::decodeLengthByte((uint8_t)code);
+            double length = weight * (double)SmallFloat::decodeLengthByte((uint8_t)code);
             lengths[i * 256 + code] = length;
             singleNorms[i * 256 + code] = encodeLength(length);
           }
@@ -523,7 +526,12 @@ public:
         }
       }
       if (anyTerm && docCount > 0) {
-        Similarity similarity;
+        // Fields of a group share one parameter set; the builder groups by it.
+        Bm25Params params;
+        for (auto* info : fieldInfos) {
+          if (info != nullptr) { params = info->bm25; break; }
+        }
+        Similarity similarity(params);
         float idf = similarity.idf(termStats.docFreq, docCount);
         float avgdl = (float)(sumTotalTermFreq / (double)docCount);
         // Keep membership even with empty statistics or float overflow from
@@ -633,7 +641,7 @@ public:
         if (fieldInfos[i] == nullptr) continue;
         const DecodedFieldRecord* segInfo = fieldInfos[i]->segInfos.at(segment);
         if (segInfo == nullptr) continue;
-        assert(FieldType::storage(segInfo->type) == FieldType::Storage::TEXT);
+        assert(segInfo->type == FieldType::TEXT);
 #ifndef NDEBUG
         fieldInfos[i]->assertNormsReady((size_t)segment.ord);
 #endif

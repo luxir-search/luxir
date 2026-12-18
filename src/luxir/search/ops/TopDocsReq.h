@@ -10,6 +10,7 @@
 #include <limits>
 #include <functional>
 #include "SearchOp.h"
+#include "luxir/util/Once.h"
 #include "luxir/util/Signal.h"
 #include "FacetExecution.h"
 #include "MetricGroup.h"
@@ -32,6 +33,8 @@
 #include "luxir/util/AtomicMerger.h"
 
 namespace luxir {
+
+struct RowVectorReplay;
 
 struct ParsedFilter {
   Query* query;
@@ -56,10 +59,11 @@ struct ParsedFilter {
 // Build weights for a filter list after serial logical validation.
 std::span<Query::Weight*> buildFilterWeights(
     std::span<ParsedFilter> filters, Query::Context& qcontext,
-    int32_t requestFlags);
+    int32_t requestFlags, Query::ReadEdge::Role role = Query::ReadEdge::Role::FILTER);
 
 void declareFilterReads(ReadDeclarer& reads, std::span<ParsedFilter> filters,
-                        Query::PlanningContext& planning, int32_t requestFlags);
+                        Query::PlanningContext& planning, int32_t requestFlags,
+                        Query::ReadEdge::Role role = Query::ReadEdge::Role::FILTER);
 
 enum class TopDocsPlacement : uint8_t {
   ROOT_OP,
@@ -180,8 +184,9 @@ public:
   std::optional<Query::ValueEnvelope> sortValues;
 
   class CalcBase;
-  std::vector<TopDocsReq*> rowOps;
-  std::span<ReturnField> rowFields;
+  std::span<ReturnField> emptyRowFields; // Explicit selectors validated without field discovery.
+  OnceFlag rowFieldsOnce;
+  std::span<ReturnField> rowFields; // Resolved by the first row operation with results.
   MetricGroupPlan* metricOrder = nullptr;
   boost::unordered_flat_map<std::string_view, SearchOp*> groupOps;
 
@@ -217,7 +222,9 @@ public:
   // Check execution traits after materializing a row operation.
   void validateRowExecution() const;
 
-  std::vector<ExtraColumn> rowColumns();
+  // A row operation replaying a named kNN clause (from_match) scores rows
+  // with this instead of its weight's score; see RowVectorReplay.
+  RowVectorReplay* vectorReplay = nullptr;
 
   // Exact COUNT + pruned TOP_100 over the 5M/301-union cohort crossed between
   // glass (0.758%, 1.008 compose/exhaustive) and philadelphia (0.861%, 0.977).
@@ -431,10 +438,18 @@ public:
     return result;
   }
 
-  static bool fieldSortCanUseMaskedBestFirst(const SortPlan& sortPlan) {
-    if (sortPlan.clauses.size() != 1
-        || sortPlan.clauses[0].getKind() != SortClause::COLUMN) {
+  // The exact-domain driver can serve the sort: a numeric primary column, and
+  // any later clause resolvable without scores (FieldCollector::keyColumn).
+  // Collapse keeps the group admission protocol on sole-clause sorts.
+  static bool fieldSortCanUseMaskedBestFirst(const SortPlan& sortPlan,
+                                             bool collapsed = false) {
+    if (sortPlan.clauses.empty()
+        || sortPlan.clauses[0].getKind() != SortClause::COLUMN
+        || (sortPlan.clauses.size() > 1 && collapsed)) {
       return false;
+    }
+    for (size_t i = 1; i < sortPlan.clauses.size(); i++) {
+      if (sortPlan.clauses[i].getKind() == SortClause::SCORE) return false;
     }
     return FieldType::isNumericColumn(const_cast<FieldType&>(
         sortPlan.clauses[0].getSortField().getFieldType()).type());
@@ -447,9 +462,9 @@ public:
   // segment's cached Field leaf metadata, as offered by the comparator.
   static std::vector<std::optional<SegmentKeys>> fieldSortSegmentKeys(
       IndexReader& reader, const SortPlan& sortPlan,
-      std::optional<Query::ValueEnvelope> envelope) {
+      std::optional<Query::ValueEnvelope> envelope, bool collapsed = false) {
     std::vector<std::optional<SegmentKeys>> keys;
-    if (!fieldSortCanUseMaskedBestFirst(sortPlan)) return keys;
+    if (!fieldSortCanUseMaskedBestFirst(sortPlan, collapsed)) return keys;
     const SortField& sortField = sortPlan.clauses[0].getSortField();
     auto fields = reader.field(sortField.getFieldName());
     keys.reserve(reader.segments().size());
@@ -558,8 +573,13 @@ public:
       return false;
     }
     int64_t filterCost = 0;
+    bool evaluated = false;
     MemPool pool;
     for (auto& segment : reader.segments()) {
+      // A segment the weight proves empty never runs the route, so it adds
+      // no filter cost, and its filters' readers are not opened there.
+      if (weight.provenEmpty(segment)) continue;
+      evaluated = true;
       auto savepoint = pool.getSavePoint();
       int64_t segmentCost =
           weight.sparseFilteredTopKCost(pool, segment);
@@ -569,6 +589,12 @@ public:
         return false;
       }
       filterCost += segmentCost;
+    }
+    // Proven empty everywhere (the empty weight of a root no segment can
+    // match): nothing to reroute, the verdict the weight's cost would give.
+    if (!evaluated) {
+      skipCount(SkipStats::sparseFilteredTopKShapeRejects);
+      return false;
     }
     bool admitted = filterCost <= std::max<int64_t>(
         1, reader.maxDoc() / densityInverse);
@@ -1404,7 +1430,8 @@ public:
           && op.sortPlan.useFieldSort && op.topCount > 0
           && !disableFieldSortPruning) {
         order = fieldSortVisitOrder(
-            fieldSortSegmentKeys(*op.view, op.sortPlan, op.sortValues),
+            fieldSortSegmentKeys(*op.view, op.sortPlan, op.sortValues,
+                                 op.collapse != nullptr),
             op.topCount, fieldSortMissingFirst(op.sortPlan, op.sortValues));
       }
       size_t n = domains.size();
@@ -2328,7 +2355,6 @@ public:
               if (maySkipNoncompetitiveDocs
                   && (!requiresWholeIndexPrepare || wholeFieldSortAvailable)
                   && !fieldCollector->needsScores
-                  && !fieldCollector->hasExpr
                   && fieldCollector->topCount > 0) {
                 DocSet* domainSet = nullptr;
                 bool allDocs = false;
@@ -2358,6 +2384,13 @@ public:
                   auto exactDomain = planExactDomainSort(
                       *fieldCollector, card, firstDoc, lastDoc);
                   if (exactDomain.available()) {
+                    // Expressions can break primary ties here; their cursors
+                    // tolerate the driver's out-of-order leaf visits.
+                    std::optional<typename ActiveFieldCollector::ExpressionBindings> expressionBindings;
+                    if (fieldCollector->hasExpr) {
+                      expressionBindings.emplace(
+                          *fieldCollector, poolGuard.pool(), seg);
+                    }
                     if (!allDocs && domainSet->type == DocSet::ARRAY) {
                       collectTopKArrayDomain(
                           segnum, ((ArrDocSet*)domainSet)->docs(),
@@ -2435,7 +2468,6 @@ public:
                   && maySkipNoncompetitiveDocs && !disableFieldSortSeeding
                   && !disableFieldSortBulk && !requiresWholeIndexPrepare
                   && !fieldCollector->needsScores
-                  && !fieldCollector->hasExpr
                   && fieldCollector->topCount > 0) {
                 auto plan = fieldCollector->maskedKeyBlockPlan();
                 if (plan.batch != nullptr && plan.blockCount > 0
@@ -2481,6 +2513,11 @@ public:
                         && !bulkPlan.hasConstantCount()) {
                       auto* bulk = supplier->buildBulk(poolGuard.pool(), bulkPlan);
                       if (bulk != nullptr) {
+                        std::optional<typename ActiveFieldCollector::ExpressionBindings> expressionBindings;
+                        if (fieldCollector->hasExpr) {
+                          expressionBindings.emplace(
+                              *fieldCollector, poolGuard.pool(), seg);
+                        }
                         if (fieldSortSeedBudgetPerMilleForTests > 0) {
                           seedBudget = std::max<int64_t>(
                               1, seedBudget
@@ -2680,11 +2717,18 @@ public:
                       *scoreCollector);
                 }
               } else if ((bulk = buildDeclaredBulk()) != nullptr) {
+                DocSetBuilder* observedCountBuilder = nullptr;
+                if (SkipStats::enabled) {
+                  SkipStats::CollectorSelection selected{seg.ord, seg.maxDoc(), scoreCollector->topCount == 0
+                      ? SkipStats::Collector::COUNT_WINDOWS : SkipStats::Collector::SCORE_WINDOWS};
+                  observedCountBuilder = static_cast<DocSetBuilder*>(Signal::emit("topDocsCollector", &selected, bulk));
+                }
                 if (scoreCollector->topCount == 0) {
                   (void)checkedRankingBound(nullptr);
                   // limit 0: the collector keeps nothing but the total, so count
                   // windows without materializing docs or scores.
-                  collectCountWindowed(bulk, collectorFilter, builderPtr, *scoreCollector,
+                  auto* countBuilder = builderPtr ? builderPtr : observedCountBuilder;
+                  collectCountWindowed(bulk, collectorFilter, countBuilder, *scoreCollector,
                                        seg.maxDoc());
                 } else if (!Collapsed && op.weight->isConstantScoring()
                            && !disableConstantWindowCaptureForTests) {
@@ -2735,13 +2779,22 @@ public:
                       seg.maxDoc(), allowPruning);
                 }
               } else {
+                if (SkipStats::enabled) SkipStats::collectingSegment = seg.ord;
                 auto* scorer = constantRoute
                         == ConstantScoreDisposition::LIMIT_ONLY
                     ? buildBoundedConstantScorer(
                           poolGuard.pool(), *supplier, collectorFilter,
                           Collapsed ? supplier->cost() : scoreCollector->topCount)
                     : buildPullScorer(poolGuard.pool(), *supplier);
+                if (SkipStats::enabled) SkipStats::collectingSegment = -1;
                 if (scorer != nullptr) {
+                  DocSetBuilder* observedCountBuilder = nullptr;
+                  if (SkipStats::enabled) {
+                    SkipStats::CollectorSelection selected{seg.ord, seg.maxDoc(), SkipStats::Collector::PULL};
+                    bool countOnly = scoreCollector->topCount == 0;
+                    observedCountBuilder = static_cast<DocSetBuilder*>(Signal::emit("topDocsCollector", &selected, scorer,
+                                                                                  &countOnly));
+                  }
                   if (constantRoute
                           == ConstantScoreDisposition::LIMIT_ONLY
                       || (!Collapsed && op.boundedCount
@@ -2752,8 +2805,9 @@ public:
                         scoreCollector->topCount,
                         checkedRankingBound(op.boundedCount ? &scoreAccumulator : nullptr));
                   } else {
+                    auto* pullBuilder = builderPtr ? builderPtr : observedCountBuilder;
                     collectTopK(
-                        segnum, scorer, collectorFilter, builderPtr,
+                        segnum, scorer, collectorFilter, pullBuilder,
                         *scoreCollector, allowPruning,
                         checkedRankingBound(&scoreAccumulator),
                         captureSharedRaw
@@ -2765,6 +2819,7 @@ public:
               }
             }
           }
+          if (SkipStats::enabled) Signal::emit("topDocsCollectorDone", &segnum);
           if (recordCount) {
             op.wholeMembershipPlan.recordCount(seg, scoreCollector->totalHits() - hitsBeforeSegment);
           }

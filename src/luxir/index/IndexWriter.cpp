@@ -43,6 +43,20 @@
 
 namespace luxir {
 
+namespace {
+
+// A segment's on-disk size, for log lines: base files, live docs and overlays.
+uint64_t segmentBytes(const SegInfo& seg) {
+  uint64_t bytes = seg.liveFile ? seg.liveFile->size : 0;
+  for (const auto& file : seg.baseFiles) bytes += file.size;
+  for (const auto& overlay : seg.auxOverlays) {
+    for (const auto& file : overlay.files) bytes += file.size;
+  }
+  return bytes;
+}
+
+} // namespace
+
 // The files a segment lists that are not under its own name prefix: held by
 // reference, so a merge output may list them too (see SegInfo::sharedFiles).
 static std::vector<FileDescriptor> sharedFilesOf(uint64_t segId, uint64_t creatorEpoch, const std::vector<FileDescriptor>& files) {
@@ -69,12 +83,31 @@ void setException(ErrorHolder& result, const std::exception_ptr& failure) {
   }
 }
 
+std::string failureMessage(const std::exception_ptr& failure) {
+  try {
+    std::rethrow_exception(failure);
+  } catch (const std::exception& e) {
+    return e.what();
+  } catch (...) {
+    return "unknown non-standard exception";
+  }
+}
+
+// A classified cause keeps its kind, code and text. Otherwise the client
+// learns that its data commit succeeded and the merge did not publish, and the
+// cause, whose text can name paths, goes to the log only.
 void setForceMergeError(UpdateMessage& origin, std::string_view detail, const ApiError* cause = nullptr) {
   std::string message =
-    "Data commit succeeded, but the merged layout was not durably published: ";
-  message.append(detail);
-  if (cause) setException(origin.result, std::make_exception_ptr(ApiError(cause->kind, cause->code, message)));
-  else setException(origin.result, std::make_exception_ptr(std::runtime_error(message)));
+    "Data commit succeeded, but the merged layout was not durably published";
+  if (cause && !cause->redact) {
+    message.append(": ").append(detail);
+    setException(origin.result, std::make_exception_ptr(ApiError(cause->kind, cause->code, message)));
+    return;
+  }
+  LOG_ERROR("{}: {}", message, detail);
+  message.append(" (see server log)");
+  setException(origin.result,
+               std::make_exception_ptr(ApiError(ErrorKind::INTERNAL, "merge_not_published", message)));
 }
 
 bool mayApplyDeletes(const SegInfo& seg, const SortedDeletes& packet) {
@@ -177,11 +210,13 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
     privateIndexRamBudget(sharedIndexRamBudget == nullptr ? std::make_unique<IndexRamBudget>() : nullptr),
     indexRamBudget(sharedIndexRamBudget == nullptr ? privateIndexRamBudget.get() : sharedIndexRamBudget),
     snapshots(snapshots) {
+  ReadFrameBinding binding(ReadFrame::independent());
   this->mergeFactor = std::max(2, mergeFactor);
   bool openedHere = !opened;
   if (!opened) opened.emplace(dir, IncarnationState::claim(dir));
   writerState = std::move(opened->state);
   writerEpoch = writerState.value.epoch;
+  idGenerator.reset(writerEpoch, 0);
   auto& manifest = opened->manifest;
   if (manifest.bytes && manifest.generation != manifest.highestGeneration) {
     throw std::runtime_error("snapshot fallback requires recovery into a new incarnation");
@@ -205,6 +240,7 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
     schemaGen_ = indexInfo.schema->version.generation();
     nextSchemaVersion = indexInfo.schema->version.local;
     updateNumber.store(indexInfo.update_version, std::memory_order_relaxed);
+    idGenerator.reset(writerEpoch, indexInfo.id_clock_ms);
     completedUpdateVersion = indexInfo.update_version;
     durableUpdateVersion = indexInfo.update_version;
     segInfos.reserve(indexInfo.segments.size());
@@ -314,6 +350,7 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
   startUpdateNode = std::make_unique<UpdateMessageMultiFunc>(*updateGraph, 1,
     [this](UpdateMessage* msg,
     UpdateMessageMultiFunc::output_ports_type& op) {
+      ReadFrameBinding binding(ReadFrame::independent());
       try {
         this->startUpdateBody(*msg);
       } catch (const std::exception& e) {
@@ -328,27 +365,27 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
 
   // next, the node to actually process the update, indexing documents, etc.
   processUpdateNode = std::make_unique<UpdateMessageFunc>(*updateGraph, tbb::flow::unlimited,
-    [this](UpdateMessage* msg) -> UpdateMessage* {
+    [this](UpdateMessage* msg) -> HandledUpdate {
+      ReadFrameBinding binding(ReadFrame::independent());
       // exceptions handled in processUpdateBody()
-      this->processUpdateBody(*msg);
-      return msg;
+      return this->processUpdateBody(*msg);
     });
 
   // then make sure that the updates are finished in order so all updates are done before a commit is processed.
-  updateSequencerNode = std::make_unique<tbb::flow::sequencer_node<UpdateMessage*>>(*updateGraph,
-    [](UpdateMessage* msg) -> size_t {
-      INDEX_DEBUG("updateSequencerNode: msg={} updateVersion={} updateOrdinal={}",
-                  (void*)msg, msg->updateVersion, msg->updateOrdinal);
-      return msg->updateOrdinal;
+  updateSequencerNode = std::make_unique<tbb::flow::sequencer_node<HandledUpdate>>(*updateGraph,
+    [](const HandledUpdate& handled) -> size_t {
+      INDEX_DEBUG("updateSequencerNode: updateVersion={} updateOrdinal={}", handled.version, handled.ordinal);
+      return handled.ordinal;
     });
 
   // updates flow into the updateFinishNode in order which is single threaded and ensures that updates are finished in order.
-  updateFinishNode = std::make_unique<UpdateMessageMultiFunc>(*updateGraph, 1,
-    [this](UpdateMessage* msg,
-    UpdateMessageMultiFunc::output_ports_type& op) {
+  updateFinishNode = std::make_unique<UpdateFinishFunc>(*updateGraph, 1,
+    [this](const HandledUpdate& handled,
+    UpdateFinishFunc::output_ports_type& op) {
+      ReadFrameBinding binding(ReadFrame::independent());
       unused(op);
       // exceptions handled in finishUpdateBody()
-      this->finishUpdateBody(*msg);
+      this->finishUpdateBody(handled);
       // std::get<0>(op).try_put(msg);
     });
 
@@ -367,6 +404,7 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
   segmentFlushNode = std::make_unique<InverterMultiFunc>(*updateGraph, tbb::flow::unlimited,
     [this](Inverter* inverter,
     InverterMultiFunc::output_ports_type& op) {
+      ReadFrameBinding binding(ReadFrame::independent());
       unused(op);
       // TODO: handle exceptions
       this->segmentFlushBody(*inverter);
@@ -410,10 +448,13 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
   commitFinishNode = std::make_unique<UpdateMessageMultiFunc>(*updateGraph, 1,
     [this](UpdateMessage* msg,
     UpdateMessageMultiFunc::output_ports_type& op) {
+      ReadFrameBinding binding(ReadFrame::independent());
       unused(op);
       bool dispatchCompletion = true;
       // Delete passes share this serial node with commits, not their metrics.
       MetricScope metric(*metrics, metricActivity(msg->applyOnly ? MetricStage::DELETE_PASS : MetricStage::COMMIT));
+      auto started = std::chrono::steady_clock::now();
+      bool applyOnly = msg->applyOnly;
       // Read before the body: a max_segments commit hands msg to the force
       // merge, which may complete and free it concurrently.
       bool forceIntent = !msg->applyOnly && !msg->publishOnly && msg->maxSegments > 0;
@@ -442,7 +483,12 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
         _requestMergeCheckLocked();
       }
 
-      metric.finish(dispatchCompletion && msg->result.errored() ? MetricOutcome::ERROR : MetricOutcome::OK);
+      bool errored = dispatchCompletion && msg->result.errored();
+      metric.finish(errored ? MetricOutcome::ERROR : MetricOutcome::OK);
+      if (auto nanos = nanosSince(started); logs::slow(logs::settings().slowIndexMs, nanos)) {
+        LOG_INFO("slow {}: collection='{}' took={:.0f}ms errored={}", applyOnly ? "delete pass" : "commit",
+                 logName, logs::millis(nanos), errored);
+      }
       if (dispatchCompletion) {
         try {
           msg->done(*this);
@@ -460,6 +506,7 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
   mergeSegmentsNode = std::make_unique<MergeMessageMultiFunc>(*updateGraph, 1,
     [this](MergeMessage* msg,
     MergeMessageMultiFunc::output_ports_type& op) {
+      ReadFrameBinding binding(ReadFrame::independent());
       unused(op);
       INDEX_DEBUG("mergeSegmentsNode: msg={}", (void*)&msg,  msg->commitNum);
       SelectionFailures skipped;
@@ -512,12 +559,23 @@ IndexWriter::~IndexWriter() {
 void IndexWriter::fail(std::string reason) {
   std::lock_guard publicationLock(publicationMutex);
   if (failed.load(std::memory_order_acquire)) return;
-  failureReason = std::make_shared<const std::string>(std::move(reason));
+  failLocked(std::make_shared<const std::string>(std::move(reason)));
+}
+
+void IndexWriter::latchFailureLocked(const std::shared_ptr<const std::string>& reason) noexcept {
+  if (failed.load(std::memory_order_acquire)) return;
+  failureReason = reason;
   failed.store(true, std::memory_order_release);
+  dir.stopWrites();
+}
+
+void IndexWriter::failLocked(const std::shared_ptr<const std::string>& reason) noexcept {
+  latchFailureLocked(reason);
   snapshots.fail();
 }
 
 void IndexWriter::close() {
+  Signal::emit("writerClosing", this);
   // No delete-pass retry fires once this returns; detach waits out a running one.
   DeadlineScheduler::global().detach(deletePassRetrySlot);
   DeadlineScheduler::global().detach(sortPassSlot);
@@ -742,18 +800,26 @@ public:
 
 namespace {
 
-MergeSegment mergeSegmentOf(const SegInfo& seg, const MergeSegmentSummary& summary) {
+MergeSegment mergeSegmentOf(const SegInfo& seg, const MergeSegmentSummary& summary, const MergeLimits& limits) {
   MergeSegment out;
   out.segId = seg.segId;
   out.maxDoc = seg.maxDoc;
   out.liveDocs = seg.liveDocs;
   out.rows = seg.mergeRows;
-  for (const auto& file : seg.baseFiles) out.bytes += file.size;
+  out.bytes = seg.mergeBytes();
   out.minVersion = seg.minVersion;
   out.maxVersion = seg.maxVersion;
   out.firstCommitTime = seg.firstCommitTime;
+  out.terminal = limits.terminal(out.liveBytes(), out.liveDocs);
   out.summary = &summary;
   return out;
+}
+
+bool hasVectorField(const Schema* schema) {
+  if (!schema) return false;
+  return std::ranges::any_of(schema->fieldTypeMap, [](const auto& entry) {
+    return entry.second && entry.second->type() == FieldType::VECTOR;
+  });
 }
 
 class PolicyMergeMessage : public MergeMessage {
@@ -776,23 +842,41 @@ void IndexWriter::setMergeFactor(int32_t factor) {
   _requestMergeCheckLocked();
 }
 
+void IndexWriter::setMergeLimitDefaults(const MergeLimitDefaults& defaults) {
+  const std::lock_guard<std::mutex> lock(indexMutex);
+  mergeLimitDefaults = defaults;
+  activeMergePolicy.policy.reset();  // rebuilt with the new limits
+  ++policyInputsGeneration;
+}
+
 MergePolicy& IndexWriter::_mergePolicyLocked() {
   auto snapshot = lastSnapshot.load();
-  std::shared_ptr<const MergePolicySpec> spec = snapshot && snapshot->schema ? snapshot->schema->mergePolicy : nullptr;
+  std::shared_ptr<const Schema> schema = snapshot ? snapshot->schema : nullptr;
   auto& active = activeMergePolicy;
-  if (!active.policy || active.spec != spec || active.nodeMergeFactor != mergeFactor) {
+  if (active.policy && active.schema == schema && active.nodeMergeFactor == mergeFactor) return *active.policy;
+  std::shared_ptr<const MergePolicySpec> spec = schema ? schema->mergePolicy : nullptr;
+  bool vectors = hasVectorField(schema.get());
+  active.schema = schema;
+  if (!active.policy || active.spec != spec || active.vectors != vectors || active.nodeMergeFactor != mergeFactor) {
+    MergeLimits limits = resolveMergeLimits(spec ? &spec->def : nullptr,
+                                            (dir.capabilities() & Directory::REMOTE) != 0, vectors, mergeLimitDefaults);
     std::unique_ptr<MergePolicy> policy;
     try {
-      policy = MergePolicyRegistry::global().make(spec.get(), mergeFactor);
+      policy = MergePolicyRegistry::global().make(spec.get(), mergeFactor, limits);
     } catch (const std::exception& e) {
       // The schema was validated when it was set; a maker can still refuse
       // it later (a plugin changed between restarts). Keep merging.
       LOG_ERROR("Merge policy '{}' could not be built; using the default: {}", spec ? spec->def.name : "",
                 e.what());
-      policy = std::make_unique<LogMergePolicy>(mergeFactor);
+      policy = std::make_unique<LogMergePolicy>(mergeFactor, limits);
     }
+    // Admission depends on the limits: let proposals it could not use try
+    // again.
+    if (active.policy) std::erase_if(stalledMerges, [](const StalledMerge& stall) { return stall.proposal; });
     active.spec = std::move(spec);
+    active.vectors = vectors;
     active.nodeMergeFactor = mergeFactor;
+    active.limits = limits;
     active.policy = std::move(policy);
   }
   return *active.policy;
@@ -846,8 +930,12 @@ namespace {
 struct VectorVoteChanged {};
 }
 
-std::vector<IndexWriter::MergeSource> IndexWriter::_admitMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs, bool singleton) {
+std::vector<IndexWriter::MergeSource> IndexWriter::_admitMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs, bool singleton,
+                                                                    bool force) {
   std::vector<MergeSource> sources;
+  // Read before the lock can drop: a schema change while it is released
+  // restarts selection.
+  const MergeLimits limits = _mergeLimitsLocked();
   // Pick a side for each vector field before admission, so an early
   // minority segment cannot keep the majority from merging.
   struct EncodingVote {
@@ -932,7 +1020,7 @@ std::vector<IndexWriter::MergeSource> IndexWriter::_admitMergeLocked(std::unique
             if (hasLiveFieldValue(reader, *field, captured[i].numLive, rootLive)) return false;
           } else {
             OperationReadScope reads;
-            ReadScopeBinding binding(&reads.scope);
+            ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
             std::vector<OwnershipShape::Cursor> parents;
             for (; !path.empty(); path = spaceParentPath(path)) parents.emplace_back(*core.ownership(path));
             DocsReader docs(reader, *field);
@@ -980,10 +1068,26 @@ std::vector<IndexWriter::MergeSource> IndexWriter::_admitMergeLocked(std::unique
   // Vector fields are summed by values (deleted ones included) against
   // MAX_SEGMENT_VECTORS, which multi-valued fields can reach before the
   // doc cap.
+  //
+  // A policy merge also respects the collection's MergeLimits, taking
+  // sources in order and stopping at the first that would carry the output
+  // past a cap (a later, smaller source would leapfrog it and interleave the
+  // segments' version ranges), and the merge working-set limit on its most
+  // expensive field. A client force merge is warned about instead. The first
+  // source always enters: rewriting it alone does not grow it.
+  int64_t workingSetLimit = maxMergeWorkingSetBytes > 0 ? maxMergeWorkingSetBytes
+      : indexRamBudget != nullptr ? indexRamBudget->totalBytes() : 0;
+  int64_t workingSet = 0;
+  uint64_t mergedBytes = 0;
   int64_t mergedDocs = 0;
   boost::unordered_flat_map<std::string, int64_t> ordTermSums;
   boost::unordered_flat_map<std::string, int64_t> vectorSums;
   boost::unordered_flat_map<std::string, int64_t> pathRows;
+  // Admitted sources' field infos per (row space path, field), to price each
+  // field's merge working set as candidates join. The records live in the
+  // candidates' cores.
+  boost::unordered_flat_map<std::string, std::vector<SegmentMerger::FieldCostSource>> sourceInfos;
+  const bool filesystemTemps = !dir.privateTemps.empty();
   sources.reserve(segs.size());
   for (size_t i = 0; i < segs.size(); ++i) {
     auto* seg = segs[i];
@@ -1001,12 +1105,25 @@ std::vector<IndexWriter::MergeSource> IndexWriter::_admitMergeLocked(std::unique
                   seg->name());
       continue;
     }
+    uint64_t segBytes = seg->liveMergeBytes();
+    if (!force && !sources.empty() && !limits.fits(mergedBytes + segBytes, mergedDocs + seg->liveDocs)) {
+      INDEX_DEBUG("mergeSegmentsBody: stopping before segment {} because the merged segment would exceed the merge caps",
+                  seg->name());
+      break;
+    }
     const auto& postingsReaderCore = candidate.core;
     boost::unordered_flat_map<std::string, int64_t> additions;
     boost::unordered_flat_map<std::string, int64_t> vectorAdditions;
-    auto fieldsFit = [&](PostingsReader& reader) {
+    std::vector<std::pair<std::string, SegmentMerger::FieldCostSource>> candidateInfos;
+    auto fieldsFit = [&](PostingsReader& reader, std::string_view path, int32_t rows) {
       for (int32_t ordinal = 0; ordinal < reader.numFields(); ++ordinal) {
         auto header = reader.fieldHeader(ordinal);
+        if (const auto* record = reader.fieldInfo(ordinal); !record->stored()) {
+          std::string key(path);
+          key += '\0';
+          key += std::string_view(header.name);
+          candidateInfos.emplace_back(std::move(key), SegmentMerger::FieldCostSource{record, record->numValues, rows});
+        }
         if (FieldType::storage(header.type) == FieldType::Storage::VECTOR) {
           std::string name(std::string_view(header.name));
           int64_t next = vectorAdditions[name] + header.numValues;
@@ -1029,7 +1146,7 @@ std::vector<IndexWriter::MergeSource> IndexWriter::_admitMergeLocked(std::unique
       }
       return true;
     };
-    bool fits = fieldsFit(postingsReaderCore->rootReader());
+    bool fits = fieldsFit(postingsReaderCore->rootReader(), {}, seg->maxDoc);
     std::vector<std::pair<std::string, int64_t>> nextRows;
     for (size_t j = 1; fits && j < postingsReaderCore->spaces().size(); j++) {
       const auto& space = postingsReaderCore->spaces()[j];
@@ -1038,7 +1155,7 @@ std::vector<IndexWriter::MergeSource> IndexWriter::_admitMergeLocked(std::unique
       // can be skipped.
       int64_t next = pathRows[std::string(space.path)] + space.maxDoc;
       fits = MergeCostModel::docsFit(0, next)
-          && fieldsFit(*postingsReaderCore->spaceReader(space.path));
+          && fieldsFit(*postingsReaderCore->spaceReader(space.path), space.path, space.maxDoc);
       nextRows.emplace_back(space.path, next);
     }
     if (!fits) {
@@ -1046,11 +1163,48 @@ std::vector<IndexWriter::MergeSource> IndexWriter::_admitMergeLocked(std::unique
                   seg->name());
       continue;
     }
+    int64_t candidateWorkingSet = workingSet;
+    std::vector<SegmentMerger::FieldCostSource> fieldSources;
+    for (const auto& [key, info] : candidateInfos) {
+      std::string_view path(key.data(), key.find('\0'));
+      auto rows = std::ranges::find(nextRows, path, &std::pair<std::string, int64_t>::first);
+      int64_t spaceDocs = path.empty() ? mergedDocs + seg->liveDocs
+          : rows != nextRows.end() ? rows->second : pathRows[std::string(path)];
+      auto admittedInfos = sourceInfos.find(key);
+      fieldSources.clear();
+      if (admittedInfos != sourceInfos.end()) fieldSources = admittedInfos->second;
+      fieldSources.push_back(info);
+      SegmentMerger::FieldCostContext context;
+      context.mergedMaxDoc = spaceDocs;
+      context.rootSpace = path.empty();
+      context.rootMaxDoc = mergedDocs + seg->liveDocs;
+      context.filesystemTemps = filesystemTemps;
+      context.ordMapSpillMinBytes = ordMapSpillMinBytes;
+      context.idFilter = idFilterOptions;
+      candidateWorkingSet = std::max(candidateWorkingSet, SegmentMerger::estimateFieldCost(fieldSources, context));
+    }
+    if (!force && workingSetLimit > 0 && !sources.empty() && candidateWorkingSet > workingSetLimit) {
+      INDEX_DEBUG("mergeSegmentsBody: skipping segment {} because the merge working set would reach {} bytes, over {}",
+                  seg->name(), candidateWorkingSet, workingSetLimit);
+      continue;
+    }
+    for (auto& [key, info] : candidateInfos) sourceInfos[key].push_back(info);
+    workingSet = candidateWorkingSet;
     for (const auto& [field, terms] : additions) ordTermSums[field] += terms;
     for (const auto& [field, vectors] : vectorAdditions) vectorSums[field] += vectors;
     for (const auto& [path, rows] : nextRows) pathRows[path] = rows;
+    mergedBytes += segBytes;
     mergedDocs += seg->liveDocs;
     sources.push_back({seg, candidate.core, seg->liveRecord()});
+  }
+  if (force && sources.size() > 1) {
+    if (!limits.fits(mergedBytes, mergedDocs)) {
+      LOG_WARN("Force merge builds a segment of {} live docs and about {} live bytes, over the collection's merge caps ({} docs, {} bytes; 0 is unlimited)",
+               mergedDocs, mergedBytes, limits.maxMergedSegmentDocs, limits.maxMergedSegmentBytes);
+    }
+    if (workingSetLimit > 0 && workingSet > workingSetLimit) {
+      LOG_WARN("Force merge has an estimated per-field working set of {} bytes, over {}", workingSet, workingSetLimit);
+    }
   }
   if (sources.size() < 2 && !singleton) sources.clear();
   std::ranges::sort(sources, {}, [](const MergeSource& source) { return source.seg->segId; });
@@ -1177,19 +1331,21 @@ std::optional<IndexWriter::PolicyMergeSelection> IndexWriter::_selectOrdinaryMer
     live.push_back(seg.get());
   }
   std::ranges::sort(live, {}, &SegInfo::segId);
+  auto& policy = _mergePolicyLocked();
+  const MergeLimits& limits = activeMergePolicy.limits;
   std::vector<PolicySegmentSummary> summaries;
   summaries.reserve(live.size());
   std::vector<MergeSegment> segments;
   segments.reserve(live.size());
   for (SegInfo* seg : live) {
     summaries.emplace_back(*this, *seg);
-    segments.push_back(mergeSegmentOf(*seg, summaries.back()));
+    segments.push_back(mergeSegmentOf(*seg, summaries.back(), limits));
   }
 
   std::vector<MergeSpec> merges;
   try {
     Signal::emit("mergePolicyCall", this);
-    merges = _mergePolicyLocked().findMerges(segments);
+    merges = policy.findMerges(segments);
   } catch (const std::exception& e) {
     auto error = std::current_exception();
     skipped.retryAtCutoff |= classifyMergeFailure(error) == MergeFailureKind::RETRY;
@@ -1224,7 +1380,7 @@ IndexSortEligibility IndexWriter::inspectIndexSort(SegInfo& seg, const SegInfo::
   const auto& cached = seg.sortInspection;
   if (cached && cached->liveGen == live.gen && (cached->keys == keys || *cached->keys == *keys)) return cached->result;
   OperationReadScope reads;
-  ReadScopeBinding binding(&reads.scope);
+  ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
   std::optional<IndexRamBudget::Guard> inspectionRam;
   std::shared_ptr<LiveDocs> loaded;
   auto membership = [&]() -> const LiveDocs& {
@@ -1301,6 +1457,17 @@ IndexWriter::PolicyMergeSelection IndexWriter::selectPolicyMerge(std::unique_loc
   skipped.scratchWake = DeadlineScheduler::Clock::time_point::max();
   auto ordinary = _selectOrdinaryMergeLocked(lock, retire, skipped);
   if (!ordinary || !ordinary->segments.empty()) return std::move(ordinary).value_or(PolicyMergeSelection{});
+  // No policy merge is due: rewrite segments the policy no longer merges if
+  // enough of them is deleted. Even one source: rewriting it drops its deletes.
+  if (auto reclaim = _selectReclaimMergeLocked(); !reclaim.empty()) {
+    auto admitted = _admitPolicyProposalLocked(lock, retire, reclaim, true, skipped);
+    if (!admitted.segments.empty()) {
+      admitted.sortPass = false;
+      admitted.reclaim = true;
+      return admitted;
+    }
+    if (!maySelect()) return {};
+  }
   while (_sortPassQuietLocked()) {
     const auto keys = getSchema()->indexSort;
     std::vector<std::pair<int32_t, uint64_t>> candidates;
@@ -1390,7 +1557,70 @@ void IndexWriter::postDeadlineWake(WriterWake reason, DeadlineScheduler::Slot& s
 
 int32_t IndexWriter::_mergeLevelLocked(SegInfo& seg) {
   PolicySegmentSummary summary(*this, seg);
-  return _mergePolicyLocked().level(mergeSegmentOf(seg, summary));
+  auto& policy = _mergePolicyLocked();
+  return policy.level(mergeSegmentOf(seg, summary, activeMergePolicy.limits));
+}
+
+std::vector<SegInfo*> IndexWriter::_selectReclaimMergeLocked() {
+  const MergeLimits& limits = _mergeLimitsLocked();
+  // A rewrite reads the whole segment: on a REMOTE directory that is a fetch
+  // of cold data.
+  // TODO: reclaim resident segments once the writer can tell which are.
+  if (limits.deletesPctAllowed >= 100 || (dir.capabilities() & Directory::REMOTE) != 0) return {};
+  std::vector<SegInfo*> live;
+  live.reserve(segInfos.size());
+  for (auto& [segId, seg] : segInfos) {
+    unused(segId);
+    if (seg->liveDocs > 0) live.push_back(seg.get());
+  }
+  std::ranges::sort(live, {}, &SegInfo::segId);
+  struct Candidate {
+    SegInfo* seg;
+    MergeSegment view;
+    bool eligible;
+  };
+  std::vector<PolicySegmentSummary> summaries;
+  summaries.reserve(live.size());
+  std::vector<Candidate> candidates;
+  candidates.reserve(live.size());
+  for (SegInfo* seg : live) {
+    summaries.emplace_back(*this, *seg);
+    MergeSegment view = mergeSegmentOf(*seg, summaries.back(), limits);
+    int64_t deleted = (int64_t)view.maxDoc - view.liveDocs;
+    // A segment that is not terminal drops its deletes in policy merges.
+    bool eligible = view.terminal && !seg->merging && !reclaimFailedSegIds.contains(seg->segId)
+        && deleted * 100 > (int64_t)limits.deletesPctAllowed * view.maxDoc;
+    candidates.push_back({seg, view, eligible});
+  }
+  auto deadBytes = [](const MergeSegment& view) { return view.bytes - view.liveBytes(); };
+  size_t best = candidates.size();
+  for (size_t i = 0; i < candidates.size(); i++) {
+    if (!candidates[i].eligible) continue;
+    if (best == candidates.size() || deadBytes(candidates[i].view) > deadBytes(candidates[best].view)) best = i;
+  }
+  if (best == candidates.size()) return {};
+  // Neighbors in segId order join while the output fits, so two half-dead
+  // terminal segments become one full one.
+  uint64_t bytes = candidates[best].view.liveBytes();
+  int64_t docs = candidates[best].view.liveDocs;
+  size_t lo = best, hi = best;
+  auto tryJoin = [&](size_t i) {
+    if (!candidates[i].eligible) return false;
+    uint64_t nextBytes = bytes + candidates[i].view.liveBytes();
+    int64_t nextDocs = docs + candidates[i].view.liveDocs;
+    if (!limits.fits(nextBytes, nextDocs)) return false;
+    bytes = nextBytes;
+    docs = nextDocs;
+    return true;
+  };
+  for (bool grew = true; grew;) {
+    grew = false;
+    if (lo > 0 && tryJoin(lo - 1)) { lo--; grew = true; }
+    if (hi + 1 < candidates.size() && tryJoin(hi + 1)) { hi++; grew = true; }
+  }
+  std::vector<SegInfo*> selected;
+  for (size_t i = lo; i <= hi; i++) selected.push_back(candidates[i].seg);
+  return selected;
 }
 
 void IndexWriter::_armMergeRetryLocked() {
@@ -1405,7 +1635,9 @@ void IndexWriter::_armMergeRetryLocked() {
 void IndexWriter::_requestMergeCheckLocked() {
   if (!mergeSegmentsNode || isClosed() || outstandingMerges > 0 || _forceMergePendingLocked()) return;
   try {
-    if (!ordinaryLayoutDue && !idleLayoutDue && (segInfos.empty() || (segInfos.size() == 1 && (sortPassIdleMs.load() < 0 || !getSchema()->indexSort)))) return;
+    // A lone segment can still need a sort pass or a delete reclaim.
+    if (!ordinaryLayoutDue && !idleLayoutDue && (segInfos.empty() || (segInfos.size() == 1 && (sortPassIdleMs.load() < 0 || !getSchema()->indexSort)
+                                                                      && _selectReclaimMergeLocked().empty()))) return;
     auto msg = std::make_unique<PolicyMergeMessage>();
     if (_submitMergeLocked(msg.get())) {
       msg.release();
@@ -1711,6 +1943,7 @@ void IndexWriter::pressureShedIdleLocked() {
       }
     }
     if (victim == nullptr) victim = deferred;
+    size_t victimBytes = victim ? victim->memSize() : 0;
     if (victim == nullptr) return;
     if (!startIdleFlushLocked(*victim, true)) {
       if (indexRamBudget->needsCompletionSpace() && !isClosed())
@@ -1718,6 +1951,12 @@ void IndexWriter::pressureShedIdleLocked() {
       return;
     }
     INDEX_DEBUG("indexing RAM pressure, flushing idle inverter={}", *victim);
+    LOG_LIMITED(LOG_INFO, "indexing RAM pressure: flushing an idle buffer of '{}' early ({:.1f}MiB); "
+                "budget reserved {:.0f} of {:.0f}MiB, draining {:.0f}MiB, merge demand {:.0f}MiB", logName,
+                logs::mib(victimBytes), logs::mib((uint64_t)std::max<int64_t>(0, indexRamBudget->reservedBytes())),
+                logs::mib((uint64_t)std::max<int64_t>(0, indexRamBudget->totalBytes())),
+                logs::mib((uint64_t)std::max<int64_t>(0, indexRamBudget->drainingBytesCount())),
+                logs::mib((uint64_t)std::max<int64_t>(0, indexRamBudget->pendingMergeDemandBytes())));
   }
 }
 
@@ -1842,7 +2081,14 @@ void IndexWriter::deferCommitWithin(int64_t withinMs, uint64_t updateVersion) {
     // after each commit arms the timer and every later one is just this
     // writer-local lock + compare.
     const bool tightened = !autoCommitPending || due < autoCommitDeadline;
-    if (tightened) autoCommitDeadline = due;
+    if (tightened) {
+      autoCommitDeadline = due;
+    } else if (autoCommitDeadline <= now && due < autoCommitLateDeadline) {
+      // The pending deadline already passed: the commit answering it may be
+      // past graph entry and not cover this update.  Keep this window for
+      // when that commit publishes.
+      autoCommitLateDeadline = due;
+    }
     autoCommitPending = true;
     autoCommitMaxVersion = updateVersion;  // monotonic: only the serial entry node calls this
     arm = tightened && !autoCommitInFlight;
@@ -1861,11 +2107,18 @@ void IndexWriter::deferCommitWithin(int64_t withinMs, uint64_t updateVersion) {
 // still covered by its own timer.
 void IndexWriter::deferredCommitPublished(uint64_t highestUpdateVersion) {
   const std::lock_guard<std::mutex> lock(autoCommitMutex);
-  if (autoCommitPending && autoCommitMaxVersion <= highestUpdateVersion) {
+  autoCommitPublished = true;
+  if (!autoCommitPending) return;
+  if (autoCommitMaxVersion <= highestUpdateVersion) {
     autoCommitPending = false;
     // The slot may still fire at the stale deadline; the callback no-ops on
     // !autoCommitPending.
+  } else if (autoCommitLateDeadline != DeadlineScheduler::Clock::time_point::max()) {
+    // Updates after this commit keep their own windows, not the answered
+    // deadline (which autoCommitFinished would take for a failed commit).
+    autoCommitDeadline = autoCommitLateDeadline;
   }
+  autoCommitLateDeadline = DeadlineScheduler::Clock::time_point::max();
 }
 
 // Runs on the DeadlineScheduler thread.
@@ -1878,6 +2131,7 @@ void IndexWriter::autoCommitTimerFired() {
       rearm = autoCommitDeadline;  // spurious early fire (stale tighter arm)
     } else {
       autoCommitInFlight = true;
+      autoCommitPublished = false;
     }
   }
   if (rearm != DeadlineScheduler::Clock::time_point{}) {
@@ -1909,12 +2163,15 @@ void IndexWriter::autoCommitFinished() {
     const std::lock_guard<std::mutex> lock(autoCommitMutex);
     autoCommitInFlight = false;
     // Pending here means either new deadline data arrived while this commit ran
-    // (future deadline - resume its timer exactly), or the commit FAILED and
-    // publication never cleared it (deadline now stale - floor the retry so a
-    // persistently failing commit pipeline is paced, not spun).
+    // (publication moved the deadline to its window, which may already have
+    // passed - resume its timer exactly, firing at once if due), or the commit
+    // FAILED and publication never cleared it (deadline now stale - floor the
+    // retry so a persistently failing commit pipeline is paced, not spun).
     if (autoCommitPending && !isClosed()) {
       const auto now = DeadlineScheduler::Clock::now();
-      if (autoCommitDeadline <= now) autoCommitDeadline = now + std::chrono::seconds(1);
+      if (autoCommitDeadline <= now && !autoCommitPublished) {
+        autoCommitDeadline = now + std::chrono::seconds(1);
+      }
       arm = true;
       due = autoCommitDeadline;
     }
@@ -2257,9 +2514,8 @@ void IndexWriter::deletePassFinished(bool succeeded) {
 // This is called in parallel.  The inverter will be deleted.
 void IndexWriter::segmentFlushBody(Inverter& inverter) {
   MetricWork metric(*metrics, MetricStage::FLUSH);
-  INDEX_DEBUG("segmentFlushBody: inverter={} commitInfo={} msg.leftToFlush={}", inverter,
-              (void*)inverter.commitInfo,
-              inverter.commitInfo == nullptr ? -1 : inverter.commitInfo->leftToFlush);
+  auto flushStarted = std::chrono::steady_clock::now();
+  INDEX_DEBUG("segmentFlushBody: inverter={}", inverter);
   // Test seam; emitted before any lock so a blocking listener can hold flushes
   // in flight without stalling releaseInverter.
   Signal::emit("segmentFlushBody", &inverter);
@@ -2269,7 +2525,8 @@ void IndexWriter::segmentFlushBody(Inverter& inverter) {
   bool success = false;
   CatalogRange catalog;
   std::optional<FileDescriptor> liveFile;
-  bool aborted = inverter.failed();
+  bool requestFailed = inverter.failed();
+  bool aborted = requestFailed;
   if (!aborted) {
     try {
       // uncomment to serialize inverter flushing (for testing purposes)
@@ -2293,6 +2550,31 @@ void IndexWriter::segmentFlushBody(Inverter& inverter) {
       inverter.fail(std::current_exception());
       aborted = true;
       success = false;
+    }
+  }
+
+  // An aborted inverter is never published, but other requests that shared it
+  // were already acknowledged. Fail the writer so no later commit can succeed
+  // without their updates. A request that failed on an inverter only it
+  // acquired (each acquisition records its unique version) loses nothing that
+  // was acknowledged, and its own error reports the loss. Fail before the
+  // commit below is released so it cannot publish either.
+  bool reportFlushError = false;
+  if (aborted) {
+    bool soleRequest = false;
+    {
+      // Commit admission can attach or disown this still-registered inverter.
+      const std::lock_guard lock(indexMutex);
+      bool ownVersion = requestFailed ? inverter.currVersion != 0
+          : inverter.commitInfo && inverter.commitInfo->updateMessage->updateVersion == inverter.maxVersion;
+      soleRequest = inverter.maxVersion == 0 || (inverter.minVersion == inverter.maxVersion && ownVersion);
+    }
+    // An adopting commit only waits for cleanup when the sole request already failed.
+    reportFlushError = !requestFailed || !soleRequest;
+    if (!soleRequest) {
+      LOG_ERROR("Aborted segment s{} with acknowledged updates: {}",
+                Postings::segmentKey(inverter.getPostingsWriter().segId, writerEpoch), failureMessage(inverter.failure()));
+      fail("a flush lost acknowledged updates");
     }
   }
 
@@ -2326,6 +2608,11 @@ void IndexWriter::segmentFlushBody(Inverter& inverter) {
     } else {
       segInfo->liveDocs = segInfo->maxDoc;
     }
+  }
+  if (auto nanos = nanosSince(flushStarted); logs::slow(logs::settings().slowIndexMs, nanos)) {
+    LOG_INFO("slow flush: collection='{}' seg={} docs={} size={:.1f}MiB took={:.0f}ms aborted={}", logName,
+             segInfo ? segInfo->name() : std::string("-"), segInfo ? segInfo->maxDoc : 0,
+             logs::mib(segInfo ? segmentBytes(*segInfo) : 0), logs::millis(nanos), aborted);
   }
 
   // A segment born with no live docs never becomes visible. Route it straight
@@ -2411,7 +2698,7 @@ void IndexWriter::segmentFlushBody(Inverter& inverter) {
     // Release inside the same lock block so a concurrent _requestMergeCheckLocked
     // can't bump leftToFlush back up between our 0-check and the try_put.
     if (inverter.commitInfo != nullptr) {
-      if (aborted) {
+      if (reportFlushError) {
         setException(inverter.commitInfo->updateMessage->result, inverter.failure());
       }
       if (--inverter.commitInfo->leftToFlush == 0) {
@@ -2426,7 +2713,7 @@ void IndexWriter::segmentFlushBody(Inverter& inverter) {
   inverterPtr.reset();
   if (aborted) {
     try {
-      dir.deletePrefix(Postings::getIndexFileNamePrefix(segId, writerEpoch));
+      dir.abandonPrefix(Postings::getIndexFileNamePrefix(segId, writerEpoch));
     } catch (const std::exception& e) {
       LOG_ERROR("Failed to clean files for aborted segment s{}: {}", Postings::segmentKey(segId, writerEpoch), e.what());
     }
@@ -2552,6 +2839,8 @@ void IndexWriter::collectSyncDependencies(std::span<SegInfo* const> segs, std::v
 // called from the commitFinishNode which has concurrency==1 (single-threaded)
 bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
   INDEX_DEBUG("finishCommitBody: msg={}", (void*)&msg);
+  using Clock = std::chrono::steady_clock;
+  const auto started = Clock::now();
   // A commit's claims end with it on every path; packets it did not retire
   // return to passes.
   auto endClaims = scope_guard([this, version = msg.updateVersion] {
@@ -2559,6 +2848,7 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
     completedCommitVersion = std::max(completedCommitVersion, version);
     requestDeletePassLocked();
   });
+  if (msg.result.errored()) return true;
   if (failed.load(std::memory_order_acquire)) throw IndexWriterClosedError("index writer has failed");
   // TODO: if nothing actually changed, we could skip writing a new commit at this point.
   // Not for a commit that waits for replicas: that wait relies on a generation
@@ -2602,6 +2892,7 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
               app.targets.size(), app.segs.size());
   applyDeletes(app);
   reconcileDeletes(app);
+  const auto deletesApplied = Clock::now();
 
   // Collect filenames that need to be fsynced before the commit point.
   std::vector<std::string> filesToSync;
@@ -2666,10 +2957,12 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
 
   // Make all dependencies durable before a root can reference them. Keep data
   // I/O outside publicationMutex so schema updates can publish independently.
+  const auto prepared = Clock::now();
   Signal::emit("commitDataSync", this);
   if (!filesToSync.empty()) {
     dir.sync(filesToSync);
   }
+  const auto synced = Clock::now();
   // Only manifest assembly and publication serialize with schema changes.
   // The schema may have advanced while these segments/overlays were built.
   std::unique_lock publicationLock(publicationMutex);
@@ -2692,6 +2985,7 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
     deletePassRetryDue.reset();
   }
   publicationLock.unlock();
+  const auto published = Clock::now();
   // publishOnly commits publish a merge layout without flushing later-arrived
   // inverter state, so they must not satisfy deferred-commit deadlines.
   if (!msg.publishOnly) deferredCommitPublished(msg.updateVersion);
@@ -2716,6 +3010,17 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
   // Delete segment files only after the IndexInfo file is written.
   app.unpin();
   tryDeleteSegments();
+
+  const auto finished = Clock::now();
+  const auto admitted = msg.commitInfo->admitted;
+  if (logs::slow(logs::settings().slowIndexMs, (uint64_t)std::chrono::nanoseconds(finished - admitted).count())) {
+    auto ms = [](Clock::duration d) { return std::chrono::duration_cast<std::chrono::milliseconds>(d).count(); };
+    // queued: flushes, merge waits and earlier commits. publish: manifest write and sync.
+    LOG_INFO("slow commit phases: collection='{}' index_gen={} total_ms={} queued_ms={} deletes_ms={} prepare_ms={} sync_ms={} "
+             "sync_files={} publish_ms={} cleanup_ms={}", logName, msg.resultingCommit->index_gen, ms(finished - admitted),
+             ms(started - admitted), ms(deletesApplied - started), ms(prepared - deletesApplied),
+             ms(synced - prepared), filesToSync.size(), ms(published - synced), ms(finished - published));
+  }
 
   if (msg.maxSegments > 0) {
     enqueueForceMerge(msg); // completion ownership transfers here; don't access msg below.
@@ -3188,7 +3493,12 @@ std::vector<AuxInfo> IndexWriter::buildConcreteVectorOverlays(
                           schema, overlayGen, writerEpoch, indexRamBudget, reservations);
     std::vector<std::string> oneSelector{overlayName};
     MetricWork metric(*metrics, MetricStage::VECTOR_BUILD);
+    auto started = std::chrono::steady_clock::now();
     auto newlyBuilt = vb.build(oneSelector, existingNames, outFiles, buildSite);
+    if (auto nanos = nanosSince(started); logs::slow(logs::settings().slowIndexMs, nanos)) {
+      LOG_INFO("slow vector build: collection='{}' seg={} overlay='{}' docs={} took={:.0f}ms built={}", logName,
+               seg.name(), overlayName, seg.maxDoc, logs::millis(nanos), newlyBuilt.size());
+    }
     for (auto& info : newlyBuilt) {
       existingNames.emplace(info.name);
       built.push_back(std::move(info));
@@ -3330,7 +3640,7 @@ IndexSortPtr IndexWriter::flushedIndexSort(SegInfo& seg, const Schema& schema) {
   if (!schema.indexSort || seg.maxDoc == 0) return nullptr;
   try {
     OperationReadScope reads;
-    ReadScopeBinding binding(&reads.scope);
+    ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
     auto core = cacheSegmentCore(seg);
     if (std::ranges::any_of(core->spaces().subspan(1), [](const auto& space) { return space.maxDoc > 0; })) return {};
     return indexSortPrefix(schema.indexSort, scanIndexSortPrefix(core->rootReader(), schema.indexSort->keys));
@@ -3357,6 +3667,7 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
   info.version = IndexFormat::VERSION;
   info.index_gen = ++nextManifestGen;
   info.writer_epoch = writerEpoch;
+  info.id_clock_ms = idGenerator.clockMs();
   if (schema != previousSchema) schema = snapshots.schemas->publish(dir, incarnation, std::move(schema));
   info.schema = schema->binding.wire();
   info.schema_file = {schema->file.name, schema->file.size, schema->file.xxh3};
@@ -3431,15 +3742,20 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
   manifestNames.push_back(Manifest::name(info.index_gen, info.writer_epoch));
   auto failure = std::make_shared<const std::string>("snapshot publication failed");
   auto superseded = std::make_shared<const std::string>("index writer was superseded");
+  auto failSuperseded = [&] {
+    failLocked(superseded);
+    try { if (onSuperseded) onSuperseded(); } catch (...) {}
+  };
   bool retainCandidate = false;
   try {
     Manifest::commit(dir, info.index_gen, *snapshot->bytes, info.writer_epoch);
     retainCandidate = true;
-    if (auto cause = writerState.advance(dir, tip)) {
+    auto advance = writerState.advance(dir, tip, [&] { latchFailureLocked(superseded); });
+    if (advance.notApplied) {
       retainCandidate = false;
-      std::rethrow_exception(cause);
+      std::rethrow_exception(advance.notApplied);
     }
-    Signal::emit("manifestDurable", this);
+    if (advance.ownsState) Signal::emit("manifestDurable", this);
     // Update dictionary formats before making the new schema visible.
     if (dictionarySlots) storedDictionaries.setSchema(std::move(*dictionarySlots));
     {
@@ -3483,29 +3799,51 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
         std::erase_if(stalledMerges, [](const StalledMerge& stalled) { return stalled.order || stalled.scratch; });
       }
       lastSnapshot.store(snapshot);
-      if (policyChanged || oldPolicy != schema->mergePolicy.get() || sortChanged) {
+      if (advance.ownsState && (policyChanged || oldPolicy != schema->mergePolicy.get() || sortChanged)) {
         ++policyInputsGeneration;
         _requestMergeCheckLocked();
       }
     }
-    snapshots.publish(snapshot);
+    if (!advance.ownsState) {
+      failSuperseded();
+      return;
+    }
+    // Open the reader on the publishing thread (the commit node or the schema
+    // caller), once durable so a failed publication does not pay for it, and
+    // before advertising, so searches find it on their lock-free path. An idle
+    // collection skips it and its next search reopens. Best-effort and
+    // nothrow: on failure searches reopen.
+    std::shared_ptr<IndexReader> opened;
+    auto& readers = snapshots.readers;
+    if (!readers.isClosed() && readers.searchedRecently()) {
+      try {
+        opened = readers.prepare(*snapshot);
+      } catch (const std::exception& e) {
+        if (!readers.isClosed()) LOG_WARN("Reader open on publication failed; searches will reopen: {}", e.what());
+      } catch (...) {
+        if (!readers.isClosed()) LOG_WARN("Reader open on publication failed; searches will reopen: unknown exception");
+      }
+    }
+    snapshots.publish(snapshot, std::move(opened));
   } catch (...) {
     if (retainCandidate) {
       try { throw; } catch (const WriterSupersededError&) {
-        failure = std::move(superseded);
-        try { if (onSuperseded) onSuperseded(); } catch (...) {}
+        failSuperseded();
+        throw;
       } catch (...) {}
-      failureReason = std::move(failure);
-      failed.store(true, std::memory_order_release);
-      snapshots.fail();
+      failLocked(failure);
     } else {
       // A failed candidate can be complete but unacknowledged. Its dependencies
       // are durable, so even a crash during cleanup is recoverable. Never reuse
       // its generation; a later successful publication also cleans its names.
       try {
-        std::array<std::string, 1> names{Manifest::name(info.index_gen, info.writer_epoch)};
         auto state = IncarnationState::read(dir);
-        if (state && state->value.tip != tip) dir.deleteDurably(names);
+        if (!state || state->value.epoch != writerState.value.epoch || state->value.owner != writerState.value.owner) {
+          failSuperseded();
+        }
+        if (state && state->value.tip != tip) {
+          dir.abandonFile(Manifest::name(info.index_gen, info.writer_epoch));
+        }
       } catch (const std::exception& e) {
         LOG_WARN("Failed snapshot cleanup: {}", e.what());
       } catch (...) {
@@ -3845,6 +4183,9 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
   // Started once there are sources to merge (or on a failure), so a pass that
   // finds nothing to merge does not count as a merge.
   std::optional<MetricWork> metric;
+  std::chrono::steady_clock::time_point mergeStarted;
+  uint64_t mergeInputDocs = 0, mergeInputBytes = 0, mergeOutputDocs = 0, mergeOutputBytes = 0;
+  std::string mergeOutputName = "-";
   auto metricFailed = [&] {
     if (!metric) metric.emplace(*metrics, MetricStage::MERGE);
     metric->failed = true;
@@ -3859,6 +4200,7 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
   bool clientOrigin = msg.forcedBy != nullptr;
   int32_t mergeLevel = -1;  // the policy level of a policy merge, for the mergeStart signal
   bool sortPass = false;  // a policy-idle rewrite of one segment into index sort order
+  bool reclaim = false;   // a delete-reclaim rewrite (_selectReclaimMergeLocked)
   bool outputPublished = false;
   bool swapCommitted = false;
   MergeFailureKind failureKind = MergeFailureKind::TERMINAL;
@@ -3917,12 +4259,13 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
           if (clientOrigin) {
             assert(msg.maxSegments > 0);
             auto segs = selectForceMerge(lock, (size_t)msg.maxSegments, retire);
-            sources = _admitMergeLocked(lock, retire, segs, segs.size() == 1);
+            sources = _admitMergeLocked(lock, retire, segs, segs.size() == 1, true);
           } else {
             auto selection = selectPolicyMerge(lock, retire, skipped);
             sources = std::move(selection.segments);
             admittedSources = std::move(selection.sources);
             sortPass = selection.sortPass;
+            reclaim = selection.reclaim;
             if (!sources.empty()) mergeLevel = _mergeLevelLocked(*sources.front().seg);
           }
           break;
@@ -3936,6 +4279,7 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
         }
       }
       mergeSchema = getSchema();
+      if (reclaim && !sources.empty()) reclaimMerges++;
       // Finish selection before marking any segment: the mark pins it through swap.
       for (const auto& source : sources) {
         INDEX_DEBUG("mergeSegmentsBody: will merge {}", *source.seg);
@@ -3953,6 +4297,11 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
         retire = false;
       }
       metric.emplace(*metrics, MetricStage::MERGE);
+      mergeStarted = std::chrono::steady_clock::now();
+      for (const auto& source : sources) {
+        mergeInputDocs += (uint64_t)source.seg->maxDoc;
+        mergeInputBytes += segmentBytes(*source.seg);
+      }
       failure.sourceSegIds.reserve(sources.size());
       for (const auto& source : sources) failure.sourceSegIds.push_back(source.seg->segId);
 
@@ -4006,7 +4355,8 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
       Signal::emit("mergeOrderStart", this);
       SegmentMerger merger(inputs, pwriter, reservations,
                            termPartitionMinBytes, termPartitionMinRangeBytes,
-                           termPartitionMaxRanges, *mergeSchema, storedDictionaries);
+                           termPartitionMaxRanges, *mergeSchema, storedDictionaries,
+                           ordMapSpillMinBytes);
       bool hasSources = std::ranges::any_of(sources, [](const auto& input) { return input.seg->sourceGen != 0; });
       if (hasSources && !mergeSchema->source.enabled) {
         // Open a discarded source only if a stored resource needs its values.
@@ -4053,7 +4403,7 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
         auto verified = inspectMergeRead(MergeReadOrigin::PRIVATE_OUTPUT, [&] {
           Signal::emit("verifyIndexSort", this);
           OperationReadScope reads;
-          ReadScopeBinding binding(&reads.scope);
+          ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
           auto output = cacheSegmentCore(*newSegInfo);
           return scanIndexSortPrefix(output->rootReader(), std::span(keys->keys).first(plan->prefix), plan->populated);
         });
@@ -4111,12 +4461,13 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
           auto name = Postings::getLiveDocsFileName(Postings::segmentKey(outputSegId, writerEpoch), newSegInfo->liveGen, writerEpoch);
           if (newSegInfo->liveGen) dir.deleteFile(name);
           std::erase(newSegInfo->unsyncedFiles, name);
+          auto newLiveGen = newSegInfo->allocateLiveGeneration();
           std::vector<FileDescriptor> descriptors;
           liveDocsBytesWritten += LiveDocsWriter::writeLiveDocs(dir, outputSegId, writerEpoch,
-              newSegInfo->liveGen + 1, writerEpoch, *outputLiveBits, newSegInfo->maxDoc, newSegInfo->liveDocs,
+              newLiveGen, writerEpoch, *outputLiveBits, newSegInfo->maxDoc, newSegInfo->liveDocs,
               newSegInfo->unsyncedFiles, &descriptors);
           newSegInfo->liveFile = std::move(descriptors.front());
-          newSegInfo->liveGen++;
+          newSegInfo->liveGen = newLiveGen;
         }
         Signal::emit("mergeLiveDocsDiff", newSegInfo.get());
         phase = "publish_swap_prepare";
@@ -4145,6 +4496,9 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
             if (overlay.kind == VectorIndexBuilder::KIND) activeVectorOverlayNames.emplace(overlay.name);
           }
         }
+        mergeOutputDocs = (uint64_t)newSegInfo->liveDocs;
+        mergeOutputBytes = segmentBytes(*newSegInfo);
+        mergeOutputName = newSegInfo->name();
 
         size_t personalDeleteCount = newSegInfo->personalDeletes.size();
         for (const auto& source : sources) {
@@ -4206,6 +4560,12 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
         break;
       } // end swap retry
       Signal::emit("mergeSwap", (void*)outputSegId, this);
+      if (auto nanos = nanosSince(mergeStarted); logs::slow(logs::settings().slowIndexMs, nanos)) {
+        LOG_INFO("slow merge: collection='{}' sources={} input_docs={} input={:.1f}MiB -> seg={} live_docs={} "
+                 "output={:.1f}MiB took={:.0f}ms forced={}", logName, sources.size(), mergeInputDocs,
+                 logs::mib(mergeInputBytes), mergeOutputName, mergeOutputDocs,
+                 logs::mib(mergeOutputBytes), logs::millis(nanos), clientOrigin);
+      }
     }
   } catch (...) {
     mergeError = std::current_exception();
@@ -4333,6 +4693,12 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
           if (!recheck) Signal::emit("scratchRetryParked", this);
         }
       } else {
+        // A reclaim that failed outright would fail the same way on its
+        // unchanged sources whatever their later deletes: never select them
+        // for a reclaim again.
+        if (reclaim && failureKind == MergeFailureKind::TERMINAL) {
+          for (const auto& source : admittedSources) reclaimFailedSegIds.insert(source.first);
+        }
         IndexSortPtr order = failureKind == MergeFailureKind::ORDER ? mergeSchema->indexSort : nullptr;
         auto current = getSchema()->indexSort;
         if (!order || (current && *current == *order))
@@ -4441,6 +4807,7 @@ void IndexWriter::testDeleteAllData() {
     for (const auto& file : files) if (file.name != "STATE" && file.name != getSchema()->file.name) dir.deleteFile(file.name);
     writerState = IncarnationState::claim(dir);
     writerEpoch = writerState.value.epoch;
+    idGenerator.reset(writerEpoch, idGenerator.clockMs());
 
     // Any operation that rewinds seg_id/coreGen/commitTime namespaces MUST
     // swap or epoch the filter cache before reusing those namespaces.
@@ -4556,6 +4923,7 @@ IndexWriter::Stats IndexWriter::stats(bool includeSegments, bool includeFiles) {
     out.updateVersion = updateNumber.load(std::memory_order_relaxed);
     out.schemaGen = schemaGen_;
     out.activeMerges = (uint64_t)outstandingMerges;
+    out.reclaimMerges = reclaimMerges;
     static_cast<DeletePassStats&>(out) = deletePassStats;
     out.completedUpdateVersion = completedUpdateVersion;
     out.minInverterDocVersion = minInverterDocVersion;
@@ -4614,6 +4982,7 @@ IndexWriter::Stats IndexWriter::stats(bool includeSegments, bool includeFiles) {
       dst.liveDocs = seg->liveDocs;
       dst.mergeLevel = std::max(0, _mergeLevelLocked(*seg));
       dst.merging = seg->merging;
+      dst.terminal = _mergeLimitsLocked().terminal(seg->liveMergeBytes(), seg->liveDocs);
     }
   }
 
@@ -4707,7 +5076,7 @@ struct IndexWriter::SegmentDeletes {
 // it left unheld are acquired on use.
 uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
   OperationReadScope reads;
-  ReadScopeBinding binding(&reads.scope);
+  ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
   std::atomic<uint64_t> applications = 0;
   // Apply deletes to segments in parallel.  Each task writes new liveDocs
   // filenames into its own segment's unsyncedFiles (single owner per task, no
@@ -4737,7 +5106,7 @@ uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
     // A core open or filter retry can block. Keep each segment in its own task.
     const oneapi::tbb::simple_partitioner perSegment;
     oneapi::tbb::parallel_for(size_t(0), work.size(), [&](size_t i) {
-      ReadScopeBinding binding(&reads.scope);
+      ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
       prepareDeletes(work[i]);
     }, perSegment);
 
@@ -4775,7 +5144,7 @@ uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
       if (target.field) require(target.field->idFilter(), PartKind::ID_FILTER);
     });
     oneapi::tbb::parallel_for(size_t(0), work.size(), [&](size_t i) {
-      ReadScopeBinding binding(&reads.scope);
+      ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
       auto& target = work[i];
       if (!target.field) return;
       // The id filter proves most absent ids absent: those skip the dictionary,
@@ -4796,7 +5165,7 @@ uint64_t IndexWriter::applyDeletes(const DeleteApplication& app) {
     oneapi::tbb::task_group tg;
     for (const auto& target : work) {
       if (target.lookup) tg.run([this, &target, &applications, readScope = &reads.scope] {
-        ReadScopeBinding binding(readScope);
+        ReadFrameBinding binding(ReadFrame::independent(readScope));
         applications.fetch_add(applyDeletes(target), std::memory_order_relaxed);
       });
     }
@@ -4887,9 +5256,9 @@ uint64_t IndexWriter::applyDeletes(const SegmentDeletes& target) {
     newDeletesCount.fetch_add(cleared, std::memory_order_relaxed);
     hits.clear();
   };
-  auto* readScope = currentReadScope;
+  auto* readScope = currentReadScope();
   auto apply = [&](SortedDeletes::EntrySpan span) {
-    ReadScopeBinding binding(readScope);
+    ReadFrameBinding binding(ReadFrame::independent(readScope));
     auto guard = MemPool::threadLocalPoolGuard();
     TermsEnum termsEnum(guard.pool(), reader, *target.field);
     std::vector<DeleteCandidate> hits;
@@ -4941,7 +5310,7 @@ uint64_t IndexWriter::applyDeletes(const SegmentDeletes& target) {
 
   // If we found any new documents to delete, write a new delete generation
   if (int32_t deleted = newDeletesCount.load(std::memory_order_relaxed); deleted > 0) {
-    auto newLiveGen = seg.liveGen + 1;
+    auto newLiveGen = seg.allocateLiveGeneration();
     numLiveDocs -= deleted;
 
     auto newLiveFile = Postings::getLiveDocsFileName(Postings::segmentKey(seg.segId, seg.creatorEpoch), newLiveGen, writerEpoch);
@@ -4955,7 +5324,7 @@ uint64_t IndexWriter::applyDeletes(const SegmentDeletes& target) {
                   deleted, seg.name(), newLiveGen, numLiveDocs);
 
       const std::lock_guard<std::mutex> lock(indexMutex);
-      assert(seg.liveGen + 1 == newLiveGen);
+      assert(seg.liveGen < newLiveGen);
       if (seg.liveGen > 0) seg.obsoleteLiveGens.push_back(seg.liveGen);
       oldLiveFile = std::exchange(seg.liveFile, std::move(descriptors.front()));
       seg.liveDocs = numLiveDocs;
@@ -4963,8 +5332,7 @@ uint64_t IndexWriter::applyDeletes(const SegmentDeletes& target) {
       ++policyInputsGeneration;
       if (getSchema()->indexSort) _requestMergeCheckLocked();
     } catch (...) {
-      // A retry uses the same generation and must be able to create its file.
-      try { dir.deleteFile(newLiveFile); } catch (...) {}
+      try { dir.abandonFile(newLiveFile); } catch (...) {}
       std::erase(seg.unsyncedFiles, newLiveFile);
       throw;
     }

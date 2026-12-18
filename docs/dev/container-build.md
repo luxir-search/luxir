@@ -47,6 +47,8 @@ Explorer archive; ARM64 builds the GCC 16.2.0 release source with a recorded
 SHA-512 checksum in its own stage. CMake uses a checksum-verified native archive. Ubuntu packages receive current security updates when that
 apt layer is rebuilt; the Dockerfile is not a bit-for-bit reproducibility claim.
 The vcpkg source pin is `builtin-baseline` in [the manifest](../../deps/vcpkg.json).
+Rebuild the dependency image when adopting the S3 client so both architectures
+get the manifest's OpenSSL libcurl build. The base includes TLS trust roots.
 The FAISS and OpenBLAS overlays retain the upstream port structure; OpenBLAS also
 keeps its upstream patches.
 The jemalloc overlay uses the release tarball, embeds allocator defaults, and
@@ -67,6 +69,10 @@ The copied port files use [vcpkg's MIT license](../../deps/ports/LICENSE.vcpkg).
 ./tools/dev-container cmake --preset container-asan
 ./tools/dev-container cmake --build --preset container-asan
 ./tools/dev-container env ASAN_OPTIONS=detect_leaks=1:allow_addr2line=1 build/container-asan/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+
+./tools/dev-container cmake --preset container-ubsan
+./tools/dev-container cmake --build --preset container-ubsan
+./tools/dev-container env UBSAN_OPTIONS=print_stacktrace=1 build/container-ubsan/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
 ```
 
 The compile job limit accounts for physical cores, container CPU and memory

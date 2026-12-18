@@ -71,7 +71,8 @@ representation's presence.
 
 ## Match
 
-`match` applies the field's query-time conversion and analyzer:
+`match` applies the field's query-time conversion and analyzer (or a
+[query-time analyzer](#query-time-analyzer)):
 
 ```json
 {
@@ -96,11 +97,27 @@ The HTTP dialect also accepts the field-name form:
 | `operator` | `or` (default) or `and` for several analyzed terms. |
 | `min_match` | Minimum analyzed terms that must match; overrides `operator` and is clamped to the term count. |
 | `case_insensitive` | Ignore simple Unicode case on indexed TEXT/STRING/ID; numeric/date ignore it. Default `false`. |
+| `analyzer` | Optional [registered analyzer name](#query-time-analyzer) for the value. Text fields only. |
+| `fuzziness` | Match each analyzed term fuzzily: `AUTO`, `AUTO:low,high`, `0`, `1`, or `2`, as in [Fuzzy](#fuzzy). Unset means exact terms. |
+| `prefix_length`, `max_expansions`, `transpositions` | The [Fuzzy](#fuzzy) options of the same names, per term. Only with `fuzziness`. |
+| `fuzzy_rewrite` | The fuzzy `rewrite` for each term. Only with `fuzziness`. |
 
 Text values are analyzed with the resolved field analyzer. String values use
 their normalizer, if configured, and match as exact terms. Numeric and date
 values are coerced through the same rules as indexing and matched through
 their columns.
+
+With `fuzziness`, each analyzed term (or the single STRING/ID term) becomes a
+fuzzy query on that term, and `operator` and `min_match` combine those fuzzy
+clauses exactly as they combine exact terms:
+
+```json
+{"match":{"title_t":"quikc brwon","operator":"and","fuzziness":"AUTO"}}
+```
+
+AUTO picks each term's edit distance from its own length. Numeric and date
+fields reject `fuzziness`. The expression form is
+`match(quikc brwon, field=title_t, operator=AND, fuzziness=AUTO)`.
 
 IP `match` literals accept an address or CIDR. Host bits are masked, so
 `10.1.2.3/8` matches `10.0.0.0/8`; `2001:db8::/32` matches that IPv6 network.
@@ -289,10 +306,41 @@ Set exactly one input form:
 | `terms_bin` | Already analyzed byte terms for typed protobuf callers. |
 | `positions` | Optional explicit positions aligned with `terms`/`terms_bin`. |
 | `slop` | Maximum spread of query-adjusted positions. Default `0`; must be non-negative. |
+| `analyzer` | Optional [registered analyzer name](#query-time-analyzer) for `text` or `words`. Incompatible with `terms` and `terms_bin`. |
 
 Slop is not simply the number of intervening words. An adjacent transposition
 costs `2`, and multi-valued text fields have a position gap of `100`. See
 [Query language: terms and phrases](query-language.md#terms-and-phrases).
+
+## Match phrase prefix
+
+A phrase whose last word is a prefix, for search-as-you-type:
+
+```json
+{"match_phrase_prefix":{"field":"title_t","text":"way of ki","slop":0,"max_expansions":50}}
+```
+
+| Field | Meaning |
+|---|---|
+| `field` | Positional TEXT field. Required. |
+| `text` | Unanalyzed text. The field analyzer produces the phrase terms; the last analyzed word is the prefix. |
+| `slop` | Same as `phrase` slop. Default `0`; must be non-negative. |
+| `max_expansions` | Maximum terms the prefix expands to. Unset or `0` uses the default `50`; negative values are rejected. |
+
+The prefix expands to the first `max_expansions` indexed terms that start
+with it, in term (byte) order across all segments, not the most frequent
+ones. A short prefix on a large vocabulary can therefore miss the words a
+user meant; type more of the word or raise the cap. The phrase then matches
+with any expansion in the last position: `"quick bro"` matches
+`quick brown` and `quick brother`. The phrase is matched once over the union
+of the expansions' postings rather than once per expansion, and the last
+position scores as one term whose document frequency is the expansions'
+combined. Phrases with an expanded position do not use block-max pruning.
+
+Text that analyzes to a single word matches documents containing any
+expansion. Text that analyzes to no words, or a prefix with no indexed
+expansion, matches nothing. The expression form is
+`match_phrase_prefix('way of ki', field=title_t, slop=1)`.
 
 ## Prefix
 
@@ -379,7 +427,7 @@ toward the pattern complexity budget.
   "fuzzy": {
     "field": "author_s",
     "term": "herbet",
-    "max_edits": 1,
+    "fuzziness": "AUTO",
     "prefix_length": 1,
     "max_expansions": 0
   }
@@ -390,14 +438,31 @@ toward the pattern complexity budget.
 |---|---|
 | `field` | Indexed term field. Required. |
 | `term` | Term to compare. TEXT normalizes/folds without tokenizing; STRING uses its normalizer if present; ID uses it verbatim. Required. |
-| `max_edits` | Byte-wise Levenshtein distance from `0` to `2`. Unset uses `0` for terms of at most 2 bytes, `1` through 5 bytes, then `2`. |
-| `prefix_length` | Leading bytes that must match exactly. Unset defaults to `1`; explicit `0` disables it. |
-| `max_expansions` | Maximum term expansions, closest first. Unset or `0` uses the default `50`; any positive value (no upper bound) pins the cap. |
+| `max_edits` | Edit distance from `0` to `2`. Unset means `AUTO`. |
+| `fuzziness` | Elasticsearch-style alternative to `max_edits` (set at most one): `AUTO` (the same as `AUTO:3,6`), `AUTO:low,high` (`0` edits for terms shorter than `low` code points, `1` for terms shorter than `high`, otherwise `2`), or `0`, `1`, `2`. `AUTO` is case-insensitive. |
+| `transpositions` | Count swapping two adjacent characters as one edit (Damerau, optimal string alignment). Default `true`. |
+| `prefix_length` | Leading code points that must match exactly. Unset defaults to `1`; explicit `0` disables it. |
+| `max_expansions` | Maximum term expansions, closest first. Unset or `0` uses the default `50`; a positive value pins the requested cap. |
+| `rewrite` | How the expanded terms run; see below. Default `top_terms_blended_freqs`. |
+| `rewrite_size` | For the `top_terms*` rewrites, keep at most this many terms. Unset or `0` leaves it to `max_expansions`. |
 
-Terms past the cap are dropped without a response warning. Scoring uses
-blended BM25 statistics; filter context is constant-scoring, but both use the
-same expansion set and match set. Simple-query syntax still warns when it
-clamps an unsupported edit distance before constructing the fuzzy query.
+Distance counts Unicode code points, not bytes: `cafe` is one edit from
+caf&eacute;, and `AUTO` and `prefix_length` count code points too. Bytes that are
+not well-formed UTF-8 count one each.
+
+| `rewrite` | Expansion | Scoring |
+|---|---|---|
+| `top_terms_blended_freqs` | Closest terms, capped. | BM25 with one blended (maximum) document frequency across the kept terms, scaled by each term's similarity, so a rare misspelling never outranks the common spelling. |
+| `top_terms` | Closest terms, capped. | BM25 with each term's own statistics, scaled by its similarity: a rare variant can outrank the exact term. |
+| `top_terms_boost` | Closest terms, capped. | A constant per term: the boost times the term's similarity (`1 - edits / length`). |
+| `constant_score` | Every term within the distance; `max_expansions` and `rewrite_size` do not apply. | One constant score. |
+
+Terms past the cap are dropped without a response warning, and no other cap
+applies to a fuzzy query's own expansion. `constant_score` keeps every term,
+so the operator's [expansion limits](#expansion-limits) apply to it. Filter
+context is constant-scoring, but uses the same expansion set and match set as
+scoring. Simple-query syntax still warns when it clamps an unsupported edit
+distance before constructing the fuzzy query.
 
 ## Range
 
@@ -567,6 +632,13 @@ The expression form is
 `rescore(title_t:dune, expr=score * log1p(popularity_i))`, whose `$vars`
 bind from the surrounding expression's `vars` map.
 
+Top-k requests ranked by the expression skip blocks of documents when the
+column statistics prove that none of them can reach the current top-k, even
+when the child query matches every document. Per-block statistics apply to
+single-valued numeric and DATE columns. Multi-valued columns use their
+segment-wide bounds, and an expression whose bounds cannot be proven scores
+every matching document.
+
 `min_score` is the counterpart of Elasticsearch's `function_score` and
 `script_score` `min_score`: it compares the expression output, before any
 enclosing `boost`, and removes the document from the match set, so it also
@@ -597,6 +669,7 @@ applies when the rescore is a non-scoring filter. In the expression form:
 | `operator` | Default adjacency: `or` (default) or `and`. |
 | `min_match` | Minimum top-level optional clauses when the parsed shape can apply it. |
 | `allowed_fields` | Optional allowlist for `field:value`; empty permits every queryable schema field. |
+| `analyzer` | Optional [registered analyzer name](#query-time-analyzer) for term and phrase clauses on text fields. Other fields and prefix and fuzzy clauses are unaffected. |
 
 Unsupported syntax in `q` degrades to literal terms or produces a search
 warning. The [Quickstart](quickstart.md#forgiving-end-user-search)
@@ -642,8 +715,8 @@ allowed. Fields resolve through their `search` bindings, like `match`.
 Duplicate physical targets keep the larger weight, and field order does not
 affect the query.
 
-In `combined` mode, TEXT fields with the same expanded analyzer definition
-and `long_terms` policy form a group scored as one field with BM25F, whether
+In `combined` mode, TEXT fields with the same expanded analyzer definition,
+`long_terms` policy, `k1` and `b` form a group scored as one field with BM25F, whether
 the analyzer is inherited from a common parent or declared inline on each
 field.
 Group membership is determined by the schema, independently of the query text.
@@ -824,6 +897,41 @@ form takes a list of query sub-expressions:
 dis_max(queries=[title_t:dune, description_t:dune], tie=0.3)
 ```
 
+## Query-time analyzer
+
+By default, query text is analyzed with the analyzer of the field it
+searches, so it matches what indexing produced. `match`, `phrase`, and
+`simple_query` take an optional `analyzer` that analyzes the query text with
+a different analyzer instead:
+
+```json
+{"match":{"title_t":"Dune Messiah","analyzer":"whitespace"}}
+```
+
+The name is a [named analyzer](schema.md#named-analyzers): `standard`,
+`english`, `whitespace` (split on whitespace, no folding), `keyword` (the
+whole value as one term), or one a plugin registers. Field, variant, and
+template names are not analyzer names, so another field's analyzer cannot be
+borrowed this way.
+
+An unknown name returns HTTP `400` with code `unknown_analyzer` and lists the
+registered names. Setting `analyzer` on a `match` against a non-text field,
+or on a `phrase` with already analyzed `terms` or `terms_bin`, returns
+HTTP `400` with code `invalid_analyzer`.
+
+The override changes only how the query text is tokenized and folded; terms
+must still exist in the field's index to match. Use it to search with less
+or different folding than the field applies, for example `whitespace` on a
+stemmed field to require the exact indexed token, or `keyword` to match a
+single-token value as a whole. In the expression language it is a named
+argument: `match(Dune, field=title_t, analyzer=whitespace)`.
+
+On `match`, `case_insensitive` matches simple Unicode case variants of the
+tokens produced by the override, without further analysis. For example,
+`whitespace` emits `PONIES` as-is. Case expansion can match the indexed term
+`ponies`. Matching an indexed stem such as `pony` requires an analyzer that
+produces that stem.
+
 ## Expression
 
 The `expr` arm holds a query-language string and its variables:
@@ -841,6 +949,124 @@ A bare JSON string is sugar for `expr.q`. Variables are substituted as values,
 not parsed as query syntax. See [Query language](query-language.md) for the full
 grammar and the function-call subset.
 
+## Sparse vector
+
+The `sparse` arm ([`SparseQuery`](../reference/protobuf.md#message-luxir.sparsequery))
+computes a dot product over a `sparse_vector` field. It can search learned sparse
+representations such as SPLADE, BGE-M3, and BM42.
+
+### Schema and document values
+
+Declare the field with `{"fields":{"splade":"sparse_vector"}}` or use the field
+definition object `{"type":"sparse_vector"}`. The field uses `index: "match"`.
+The schema rejects other index modes, `stored: true`, `multi`, `column: true`,
+`norms`, `index_options`, `long_terms`, analyzers, normalizers, and variants
+on or of a sparse field.
+
+Each document supplies an object mapping dimension names to weights, or an
+object with exactly two arrays, `indices` and `values`:
+
+```json
+{"id":"1", "splade":{"104":1.42, "2050":0.85}}
+{"id":"2", "splade":{"indices":[104,2050], "values":[1.42,0.85]}}
+```
+
+Documents and queries must use the same vocabulary. A string key is used
+verbatim. An integer id uses its shortest decimal text, so id `104` and
+token `"104"` are the same dimension. Token `"0104"` is a distinct dimension.
+Ids must fit `uint32` (0 through 4294967295). Scalar weights named `"indices"`
+or `"values"` are ordinary map entries.
+
+Document weights must be finite, nonnegative and at most 65504, the largest
+binary16 value; scale larger signals before indexing. Empty keys, keys longer than 255
+bytes, out-of-range indices, and unequal array lengths are errors even when an
+associated weight is zero. Valid zero weights are omitted, and a dimension
+with more than one nonzero weight is an error. An empty object, empty parallel arrays, and an all-zero vector
+are present for `exists`. A `null` value is absent.
+
+Positive document weights round to IEEE 754 binary16 (nearest, ties to even).
+Values that would round to zero clamp to the smallest positive binary16 value
+(`2^-24`), so a nonzero weight never makes its dimension absent.
+
+### Query syntax and scoring
+
+Supply a nonempty `query` map or parallel `indices` and `values` arrays:
+
+```json
+{"sparse":{"field":"splade", "query":{"104":1.5,"2050":0.5}}}
+```
+
+```json
+{"sparse":{"field":"splade", "indices":[104,2050], "values":[1.5,0.5]}}
+```
+
+The same dimension and weight validation applies to queries, except that a
+repeated dimension is an error whatever its weights. Protobuf represents
+explicitly empty maps and arrays the same way as omitted ones. A request without
+either form containing entries is an error. A valid query with all weights zero
+matches no documents. The target field must have type `sparse_vector`.
+
+The score sums query weight times document weight over shared dimensions.
+Query weights are float32, and document weights use the binary16 precision
+described above. Block and group maxima give exact per-dimension score bounds,
+which the MaxScore and WAND routes use to prune.
+
+A `match` query searches one exact dimension and scores it the same as a
+`sparse` query with weight 1. `any_of` tests dimension membership with a constant
+score. Both take keys verbatim and render JSON integer values as decimal text.
+`exists` tests whether the document supplied a vector. Explicit `multi_match`
+fields and field-qualified exact values in `simple_query` use the same
+one-dimension match. When `simple_query` sees prefix or fuzzy syntax on a
+sparse field, it treats the input as text over the default fields and warns.
+
+Sparse fields support these queries in boolean clauses and filters. `sparse`
+also composes with `boost`, nested child fields, and fusion. Sparse fields do
+not support prefix, pattern, fuzzy, phrase, free-text, or range queries,
+sorting, faceting, collapse, or value expressions.
+
+### Rank feature
+
+The `rank_feature` arm ([`RankFeatureQuery`](../reference/protobuf.md#message-luxir.rankfeaturequery))
+scores the documents that have one dimension of a `sparse_vector` field by a
+function of their weight in it, as Elasticsearch's `rank_feature` query. Use
+it for static signals such as popularity or link rank, combined with a text
+query as an `optional` clause:
+
+```json
+{"boolean":{
+  "required":[{"match":{"field":"title","val":"dune"}}],
+  "optional":[{"rank_feature":{"field":"signals","dimension":"pagerank",
+                               "saturation":{"pivot":8}},"boost":2}]}}
+```
+
+`dimension` is the key, with integer ids as their decimal text. Set at most
+one function; with none, `rank_feature` uses `saturation` with the default
+pivot. For a weight `x`:
+
+| Function | Score | Parameters |
+|---|---|---|
+| `saturation` | `x / (x + pivot)` | `pivot` finite and > 0; unset selects the default pivot |
+| `log` | `ln(scaling_factor + x)` | `scaling_factor` finite and >= 1 |
+| `sigmoid` | `x^exponent / (x^exponent + pivot^exponent)` | `pivot` and `exponent` finite and > 0 |
+
+The default pivot is the weight at the mean binary16 code of the dimension
+over the searched segments (Lucene's `computePivotFeatureValue`), roughly the
+geometric mean of its weights. Like BM25 statistics, it counts deleted
+documents and is computed per shard, so it can change as documents are
+indexed, deleted, and merged. Set an explicit pivot for stable scores.
+
+`x` is the stored binary16 weight. `saturation` and `sigmoid` scores lie in
+[0, 1), and all functions are nonnegative and nondecreasing in `x`. Wrap the
+query in `boost` to scale it. Block and group maxima give exact bounds, so a
+`rank_feature` clause takes part in MaxScore and WAND pruning; that helps most
+when large weights cluster in few blocks. A linear function is a `match` on
+the dimension, or a one-entry `sparse` query.
+
+For a few scalar signals, a numeric column with a `rescore` expression
+(`score + 2 * def(pagerank, 0) / (def(pagerank, 0) + 8)`) gives the same
+scores without a sparse field; `rank_feature` suits signals stored as many
+keys of one map, such as per-topic scores.
+
 ## Vector and geo
 
 Vector and geographic queries use the same `Query` node and are documented
@@ -855,11 +1081,66 @@ in their own guides:
   coordinate order, inclusive boundaries, dateline crossing, distance units,
   and unions of polygons with holes.
 
+## Named queries
+
+Any query object can carry a `_name` (`name` in the canonical request and
+over gRPC: `Query.name`). Set `get_matched_queries` on the result list
+(`top_docs` or `fusion`) and each returned document gets a
+`_matched_queries_` field listing the named clauses it matches, ordered by
+name, the same feature as Elasticsearch's named queries. A name must be unique
+within the request:
+
+```http
+POST /collections/books/_search
+
+{
+  "query": {
+    "boolean": {
+      "required": [{"match": {"title_t": "dune"}, "_name": "title"}],
+      "optional": [{"match": {"author_s": "Frank Herbert"}, "_name": "author"}]
+    }
+  },
+  "filter": [{"range": {"field": "year_i", "gte": 1960}, "_name": "modern"}],
+  "fields": ["id"],
+  "get_matched_queries": true
+}
+```
+
+```json
+{
+  "docs": [
+    {"id": "b1", "_matched_queries_": ["title", "author", "modern"]},
+    {"id": "b2", "_matched_queries_": ["title", "modern"]}
+  ]
+}
+```
+
+- A name may sit on any clause at any depth, including filters, wrapper
+  arms and the root query. Names in facet or domain queries are not reported.
+- A named clause is evaluated by itself, for the returned documents only:
+  a document lists every named clause it satisfies, whether or not that
+  clause decided the match (a named `prohibited` clause therefore never
+  appears). A named `knn` clause selects its own nearest neighbors among all
+  live documents, not within its enclosing filters.
+- `include_named_queries_score: true` turns the field into a map from name
+  to that clause's own score (the score it would get as the whole query,
+  before any enclosing boost). A `_name` beside a numeric `boost` sugar names
+  the boosted clause.
+- A document matching no named clause omits the field. Naming a clause does
+  not change matching or scoring.
+- Under `fusion`, the names come from every source's query and filters plus
+  the fusion filters; a fused document lists the names it matches in any
+  source. Per-source `get_matched_queries` is ignored.
+
+`_matched_queries_` is returned like any other field: in the row document or
+in a column, as `document_format` says, with no value for a document matching
+no named clause.
+
 ## Limits
 
-- `knn`, `geo_box`, `geo_distance`, and `geo_polygon` are structured-only:
-  expression functions cannot currently represent vector or coordinate-list
-  arguments, so use the objects shown in the vector and geo guides.
+- `knn`, `sparse`, `geo_box`, `geo_distance`, and `geo_polygon` are structured-only:
+  expression functions cannot currently represent vector, sparse-map, or
+  coordinate-list arguments, so use the structured query objects.
 - New structured arms are not automatically callable from the query language
   until their expression behavior is declared.
 - `except_ops` routing is not accepted on Fusion filters or Fusion source

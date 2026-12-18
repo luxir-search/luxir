@@ -74,9 +74,9 @@ public:
   // are opened with their recorded sizes, and the map is read on first use.
   // Without `files` the map is read now and the files it names are opened
   // unsized.  Anything missing or damaged only makes the docs it covers
-  // UNREADABLE.
+  // UNREADABLE. A bound snapshot can find out about absence on the first read.
   SourceReader(Directory& dir, std::string mapName, int32_t maxDoc,
-               std::span<const FileDescriptor> files = {});
+               std::span<const FileDescriptor> files = {}, bool bound = false);
 
   const std::string& name() const { return mapName; }
   // The map, reading it on the first call; null if it is unreadable.

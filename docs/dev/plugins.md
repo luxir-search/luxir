@@ -283,17 +283,74 @@ r.http.add("POST", "/collections/{collection}/_sample",
 });
 ```
 
-- The handler runs on a task-arena worker, so it may block on engine work through
-  `request.node`, which also supplies `pluginState<T>(name)`. It answers with
+- `add`'s last argument, a `HttpRouteExecutor`, says where the handler runs:
+  - `ARENA` (the default): a worker of the node's search arena, for work that
+    computes, as a search does. It shares the workers with searches, update
+    submission and (through the worker pool) indexing and commits, so it can
+    queue behind them, and while it blocks it holds a worker they need.
+  - `CONTROL`: a plugin control thread (`--server.plugin-control-threads`,
+    default 4). For a handler that waits on storage, a writer's close or a
+    lock: the wait takes no worker from searches or indexing, and no thread
+    from the engine's own control executor, so collection administration and
+    replication timers never queue behind a blocked plugin route. Plugin
+    control routes can queue behind each other.
+  - `IO`: the connection's I/O thread, without a hop. For a cheap handler that
+    only reads in-memory state (a status) and must answer while every worker is
+    busy, for instance while commits wait on slow storage. It must not block:
+    while it runs, the other connections on that thread wait.
+- The handler reaches the engine through `request.node`, which also supplies
+  `pluginState<T>(name)`. It answers with
   `status`, `contentType` and `body`, or sets
   `searchBody` to have the server run that body as a search with default URL
   options and answer as `_search` would (streaming, errors). The request's URL
   parameters are not applied to that search; they reach the handler as
   `queryParams`, so a route that wants `count_limit` or the like folds it into
   the body itself.
-- A thrown `ApiError` answers with its classification; other exceptions are 500.
+- A thrown `ApiError` answers with its classification; anything else thrown is 500.
 - A path with routes but not for the request's method answers 405 with `Allow`.
   Routes added with `mutating = true` are refused on a read-only node.
+
+## Writing documents
+
+Code in process - a plugin route, a node state's background job - writes to a
+collection with `luxir::submitUpdate` (`luxir/server/UpdateSubmission.h`). It takes
+the path a client `/update` takes: node-wide `UpdateAdmission`, the read-only and
+unavailable-collection checks, tenant and collection resolution (auto-creating as
+configured), and the collection's writer, whose handling counts the batch in the
+node and collection metrics. Do not subclass `ProtoUpdateMessage` and call
+`IndexWriter::submitUpdate` yourself: that skips all of the above.
+
+```cpp
+auto submission = std::make_unique<luxir::UpdateSubmission>();
+submission->parseJson(R"({"collection":"books","delete_ids":["b1"],"commit":{}})");
+// or build submission->request field by field, its strings and arrays in
+// submission->arena, and set submission->bytes to an estimate of its size
+luxir::submitUpdate(node, std::move(submission), [jobs](std::shared_ptr<luxir::UpdateResult> result) {
+  jobs->finished(result->response);  // status OK / PARTIAL / ERROR, errors, ids, commit
+});
+```
+
+- The submission owns the request until completion: `arena` backs what the request
+  views, `borrowed` keeps anything else alive, `tenant` names its tenant (empty is
+  the default). `parseJson` decodes an `/update` body into the arena and charges
+  its size to admission.
+- `done` runs exactly once for every outcome, with the `UpdateResponse` a client
+  would get. A refusal before indexing (over the admission limit with `REFUSE`, a
+  read-only node, a missing or unavailable collection, the node shutting down with
+  code `node_closing`) has status `ERROR` and `error` set; a closed writer, document
+  errors and success come from the writer. A commit with `wait_for_replicas`
+  completes after that wait.
+- `UpdateAdmissionPolicy::WAIT` (the default) parks an update over the admission
+  limit without holding a thread and submits it once a slot frees; use it for
+  background work. `REFUSE` completes at once with `too_many_updates`; use it where
+  the caller waits, such as an HTTP route handler.
+- `done` runs on whichever thread finished the update (often an indexing worker,
+  or the node's destructor at shutdown): keep it short, hand longer work to a task
+  arena, and capture shared ownership rather than the plugin's node state, which may
+  be gone by then.
+- Separate submissions are not ordered against each other (a parked one may reach
+  the writer after a later one), and interleave with client updates. When order
+  matters, submit the next one from the previous one's `done`.
 
 ## The example plugin
 
@@ -304,7 +361,8 @@ and `unscoped_value` to test rejection of a PLUGIN query without the base.
 It also registers a `sample_docs` search op
 (rank columns named by `rank_names`, defaulting to `_rank`, and nested ops over
 its documents), and a `query_count` leaf op that counts a segment-local query
-within its input domain. The plugin has two HTTP routes and a per-node state
+within its input domain. The plugin has three HTTP routes (one, `_example_index`,
+writes an `/update` body through `submitUpdate`) and a per-node state
 with query, op and route counters. The makers and handlers reach that state
 through their contexts.
 Its `example_bounds_overlap` merge policy is covered by `MergePolicyPluginTest`.
@@ -321,11 +379,14 @@ default merge factor. An unknown name or a param the maker refuses is an
 `invalid_schema` error. A `mode=set` update that omits `merge_policy` keeps it
 without re-checking it. Stored schemas with invalid policies load with a warning
 and use the default policy. Each writer caches its policy instance by the
-schema's policy spec and the node merge factor.
+schema's policy spec, whether the schema has a vector field (which sets the
+default limits) and the node merge factor.
 
-The maker receives a `MergePolicyContext` with `params` (a `ParamReader`) and
-`nodeMergeFactor` (the node's `--indexing.merge-factor` at runtime). It returns
-a `std::unique_ptr<MergePolicy>`. The registry rejects any unread params.
+The maker receives a `MergePolicyContext` with `params` (a `ParamReader`),
+`nodeMergeFactor` (the node's `--indexing.merge-factor` at runtime) and
+`limits`, the collection's resolved `MergeLimits` (merged-segment byte and doc
+caps, `deletesPctAllowed`). It returns a `std::unique_ptr<MergePolicy>`. The
+registry rejects any unread params.
 
 A policy (`src/luxir/index/MergePolicy.h`) implements one call:
 
@@ -333,10 +394,12 @@ A policy (`src/luxir/index/MergePolicy.h`) implements one call:
 std::vector<MergeSpec> findMerges(std::span<const MergeSegment> segments) const;
 ```
 
-`segments` are the collection's live segments in segId order, each with `maxDoc`,
+`segments` are all of the collection's live segments in segId order, each with `maxDoc`,
 `liveDocs`, `rows` (the largest physical row space: `maxDoc`, or more for nested child
-rows), `bytes`, the update version range (`minVersion`/`maxVersion`, which follows
-ingest order), `firstCommitTime` and a `summary`. `summary->field(name)` reads a
+rows), `bytes` (data files without the live docs file; `liveBytes()` and `liveRows()`
+prorate by live docs), the update version range (`minVersion`/`maxVersion`, which follows
+ingest order), `firstCommitTime`, `terminal` (over half of a cap, see
+`MergeLimits::terminal`) and a `summary`. `summary->field(name)` reads a
 root-level physical field's `FieldRecordHeader` from the catalog. It returns
 `nullopt` for an unavailable field, including fields of nested child rows.
 The header has the persisted type, flags, counts and typed bounds. Its counts
@@ -353,9 +416,14 @@ The writer asks after a flush, a merge, force-merge resume, or a change to the
 published policy selection or node merge factor. It asks again when a scheduled
 merge starts. It runs one merge at a time, trying specs in policy order. It
 trims unknown, empty, merging and duplicate sources and skips sets left with
-fewer than two segments. If admission leaves fewer than two sources or the
-merge fails, the writer skips that source set until a member leaves the live
-set or its deletes change.
+fewer than two segments. Admission takes a spec's segments in order and stops
+at the first that would carry the output past the collection's `MergeLimits`
+(so give specs in segId order), and applies the merged doc and ord-dictionary
+limits, the merge working-set limit and the RAM budget. If admission leaves
+fewer than two sources or the merge fails, the writer skips that source set
+until a member leaves the live set or its deletes change. When no policy merge
+can run it may run a delete-reclaim merge of terminal segments past
+`deletesPctAllowed`, whatever the policy.
 
 Calls hold the writer's index lock, so keep them to in-memory work beyond the
 summary reads. A policy that throws is logged and treated as choosing nothing.
@@ -414,6 +482,17 @@ Rules:
   unchanged input is borrowed and the base class records the edits, so
   `TokenChain::sourceOffset` maps token offsets back to the original text. A
   `normalizing` char filter also runs on multiterm literals.
+- Position checkpoints (see [Position checkpoints](#position-checkpoints)) are recorded
+  inside a value only when every stage can say where analysis may resume. A stateless
+  filter needs nothing. A tokenizer, or a stateful filter, opts in by overriding
+  `TokenStream::resumable()` and setting `resumable = true` on its factory: it returns true
+  only when analysis started fresh at the current token's start offset would emit this
+  token first and then the same later tokens. A buffering filter answers for the token it
+  is emitting (for example, a synonym filter: the token starts a new match attempt and no
+  earlier output is pending, and its source was resumable when it read the token). A char
+  filter opts in with `CharFilterFactory::resumable` and `CharFilter::scanPosition`, and
+  calls `consumed(start, end)` for input it skips over without editing. Without these, a
+  chain still records a checkpoint at each value's start.
 - `addAnalyzer` deep-copies the definition into registry-owned storage, so the
   `AnalyzerDef` and its arena views may die right after the call. A definition may not
   itself be a named analyzer. Its components are checked when the registries freeze, so
@@ -608,7 +687,16 @@ A source implements:
   and file version). A replacement under the same name needs a new identity;
   wrappers preserve the original identity and size.
 - `shape()`: preferred bytes (zero means no preference), maximum bytes (zero
-  means no limit), and concurrency of at least one. Bound work across files too.
+  means no limit), and concurrency of at least one per file. Bound active work
+  across files too. The cache snapshots `queuedBytes` at open as the upper
+  bound on extra retained bytes for one op, including wrapper storage and
+  separately allocated callback targets. Use zero for inline work or storage
+  budgeted by the source. `gapBytes` (default zero) is the widest run of
+  unasked bytes the source would rather read through than pay a second request
+  for, roughly its per-request latency times its throughput: at 25 ms and
+  40 MB/s, about 1 MiB. The cache then merges a round's missing runs across
+  such gaps, within the maximum read size, so a scattered set of asks costs one
+  request instead of one each.
 - `read(span<ReadOp>, ReadDone) noexcept`: each operation names an offset,
   length and destination. Fill the entire destination or report an error.
   Complete every supplied operation exactly once, including invalid ranges,
@@ -617,6 +705,28 @@ A source implements:
   order and concurrently; the callback must not throw. Copy descriptors needed
   after return. The caller keeps the destinations and source alive through
   completion. An empty submission has no callbacks.
+- Each operation also says why it is read. `advisory` means no required read
+  waited on the bytes when the operation was issued (cache advice or
+  readahead). `metadata` means the bytes include structures that readers navigate
+  before data, as `isMetadata(PartKind)` classifies them. Use them to order
+  or throttle work, for example to send metadata ahead of data and to queue
+  advice behind demand. They never change what must be delivered. A required
+  read can join advice already in flight, so complete advisory operations like
+  any other rather than dropping or parking them.
+- `context`, when not null, is the `ReadContext` of the scope whose read
+  started the fill (or of the first required read that joined advice before
+  its first operation). It stays valid until the operation's callback is
+  called. Past its `deadline`, or once `stop` is requested, nobody is waiting
+  for the bytes on its behalf: do not start or keep waiting to start work for
+  the operation (connection or admission waits, retries) and complete it with
+  an error, though a transfer already under way may finish. Count the requests
+  and bytes the source sends or receives into `requests` and `bytes`.
+
+The caller budgets pending work. Never wait for a worker slot in `read` or
+report ordinary queue depth as EAGAIN. Before invoking `done` on any outcome,
+stop accessing the destination, free the storage counted in `queuedBytes`
+and release locks needed for resubmission. The cache may reuse the reservation,
+reissue the range or destroy the fetch inside `done`.
 
 Retain the same opened immutable object; never reopen its pathname to satisfy
 a read. `ChecksumReader::source()` hands off that same verified object.
@@ -626,6 +736,9 @@ from a name missing at open. Retention and reader freshness bound remote
 snapshot lifetime; opening a source does not create a remote lease.
 
 Readers use typed `ReadPart` ranges, `ReadScope` pins and `ReadRound` batches.
+A scope's owner can pass a `ReadContext` when it creates the scope
+(`ReadScope`, `ResourceReadScope` or `OperationReadScope`), and the cache hands
+it to the sources of the fills the scope starts.
 The cache supplies contiguous, stable `ReadView` addresses, preserves file
 offsets modulo 16 and protects 16 bytes of readable slack up to EOF. A source
 only fills the requested destination bytes; it does not implement pinning or
@@ -633,6 +746,36 @@ reader lifetimes. Direct images provide the same view guarantees from their
 retained allocation or mapping. Advisory reads use `ReadRound::advise`; mmap
 images retain their kernel advice path. `Directory::readAll` returns optional
 owned bytes for copying callers, with missing distinct from empty.
+
+### Warming a snapshot
+
+`IndexReader::listParts(fields, allData)` lists the parts of every segment of
+a snapshot without reading anything from storage; it walks the decoded
+catalogs. Each entry gives the file name, offset and length, the `PartKind`
+the readers read it with, the row space and the field. `isMetadata(kind)`
+separates navigation from data. Navigation is every file header, the catalog,
+version runs, ownership columns, and each field's term routing data, column
+and block indexes, points directory, stored indexes and id filter. Data is
+the dictionary, postings, norms, columns, points leaves and stored chunks of
+the fields named in `fields` (physical names, in any row space), or of every
+field with `allData`. These are the ranges reads ask for, and they may
+overlap (a run's postings lie within the field's data). A part at file 0
+offset 0, such as that file's header, is listed like any other; only a part
+with no bytes is left out.
+
+`IndexReader::warm(fields, allData)` advises exactly those parts through one
+`ReadRound::advise` on an operation scope and returns the number advised. It
+is best effort and does not wait: the cache fills in the background under its
+normal budget, and a search that follows finds the parts resident or loading.
+
+```cpp
+auto reader = collection.getReaderManager().getReader();
+std::string_view fields[] = {"title", "body"};
+reader->warm(fields);        // all navigation, plus the data of two fields
+for (const auto& part : reader->listParts(fields)) {
+  // part.file, part.offset, part.length, part.kind, part.space, part.field
+}
+```
 
 ### Storage layers
 
@@ -736,12 +879,61 @@ change membership, order or scores. The output name must not collide with anothe
 extra column. Decorators are also invoked for nested top-doc lists, collapsed
 heads, and diversified lists.
 
+### Position checkpoints
+
+A decorator that maps postings positions back to stored text (a highlighter) can
+start analysis near a position instead of at the start of the value
+(`src/luxir/analysis/PositionCheckpoints.h`). For every stored text field, and
+each of its text variants, indexing records per document a checkpoint at the
+first resumable token at least 128 tokens after the previous one (a value's
+first token always resumes):
+`PositionCheckpoint{value, offset, position}` says that analysis of stored value
+`value` from byte `offset` yields first the token at `position`. A document
+whose field has at most 128 tokens records nothing. The checkpoints are one stored-field entry,
+`PositionCheckpoints::storedName(physicalField)` (`<field>$checkpoints`), in the
+document's stored resource next to the field's value, in the same stored chunk
+(a `StoredFieldsReader` decodes a chunk once for consecutive reads of it).
+Walkers of every entry (`readDoc`) can recognize them with
+`PositionCheckpoints::isEntry`. Mid-value checkpoints need resume points; with
+the built-in tokenizers that is a token right after an ASCII space, tab or line
+break, so text without spaces (CJK, Thai) gets checkpoints at value starts only.
+
+```cpp
+StoredFieldsReader stored(postings, *info);              // the field's stored resource
+int32_t valuesId = stored.fieldId("body");               // the logical field's values
+int32_t id = stored.fieldId(PositionCheckpoints::storedName("body__stem"));  // per segment
+auto chain = stemAnalyzer.createChain();                 // the physical field's analyzer
+std::vector<PositionCheckpoint> checkpoints;
+PositionCheckpoints::read(stored, doc, id, checkpoints); // a copy; empty when none
+stored.readFieldById(doc, valuesId, [&](std::span<const std::string_view> values) {
+  FieldTokenStream stream(*chain, values);               // views valid in this callback
+  if (auto* from = PositionCheckpoints::atOrBefore(checkpoints, firstMatch)) stream.start(*from);
+  else stream.start();
+  if (auto* until = PositionCheckpoints::after(checkpoints, lastMatch)) stream.stopAt(*until);
+  while (stream.next()) {
+    // stream.value, stream.position, stream.startOffset, stream.endOffset, stream.token()
+  }
+});
+```
+
+`FieldTokenStream` counts positions exactly as the indexer does (position
+increments, trailing holes, 100 between values), so a stream started at a
+checkpoint, or started at the beginning, yields the same tokens, positions and
+source offsets. `stopAt` ends before a later checkpoint's token, so analysis
+covers one span between checkpoints and does not filter or scan the rest of the
+value.
+
 ### Inspecting the ranking queries
 
 In `bind()`, call `source.query->visit(visitor, source.context)` for each
 source with a query. A null query means browse. `QueryVisitor`
 (`luxir/query/QueryVisitor.h`) reports indexed bytes through `term(field, text,
-boost)`. `sub(occur, parent)` chooses the visitor for a composite's children or
+boost)`. A phrase arrives whole through `phrase(field, terms, positions, slop,
+boost)`: its terms with their query positions, and the slop. The default
+reports each of its terms through `term()`, so a visitor that only collects
+terms overrides nothing; one that needs the terms together (a highlighter)
+overrides `phrase()` and is then not called through `term()` for them.
+`sub(occur, parent)` chooses the visitor for a composite's children or
 returns null to skip them; the default skips MUST_NOT. Inspectors interested only
 in ranking terms should also skip FILTER. `leaf(query)` means the term picture
 is incomplete. Plugin queries can override the protected `Query::visitImpl`
@@ -759,8 +951,9 @@ Boosts mirror logical validation and execution: filter children reset the
 multiplier; rescore and min_score inspect their matching child at multiplier 1.
 Rescore value expressions are not term queries and are not inspected. Combined
 field weights multiply term frequency before BM25 saturation; the reported
-path/field/term product is not a linear final-score contribution. Phrase terms
-omit positions. Explicit TermInSet terms are enumerable in query-size time.
+path/field/term product is not a linear final-score contribution. A phrase
+carries one boost for all of its terms. Explicit TermInSet terms are enumerable
+in query-size time.
 ALL and NONE report no terms and no leaf. Other opaque queries report leaf.
 Case-insensitive MATCH shows execution's representation: leaf until a scored
 weight has populated the shared case-variant rewrite, then its variant terms.

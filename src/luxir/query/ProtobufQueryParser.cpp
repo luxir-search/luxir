@@ -11,6 +11,8 @@
 #include <stdexcept>
 #include <variant>
 
+#include "luxir/analysis/AnalysisRegistry.h"
+
 // Reached through the `luxir/...` path (not dir-relative quotes) so they resolve via the
 // -isystem src include, matching how every other TU sees them. A dir-relative quote makes
 // them non-system headers and surfaces pre-existing -Wsign-compare noise the tree suppresses
@@ -34,6 +36,7 @@
 #include "luxir/query/PluginQueryBase.h"
 #include "luxir/query/Query.h"
 #include "luxir/query/RescoreQuery.h"
+#include "luxir/schema/SparseDimensions.h"
 #include "luxir/query/MinScoreQuery.h"
 #include "luxir/query/SimpleQueryParser.h"
 #include "luxir/query/TermQuery.h"
@@ -60,6 +63,29 @@ std::string_view ProtobufQueryParser::getString(const luxir::api::Val& val) {
   return {};
 }
 
+// The registered analyzer a query names with its "analyzer" option; null for
+// no name.
+static const Analyzer* queryAnalyzer(std::string_view name) {
+  if (name.empty()) return nullptr;
+  const auto& registry = globalAnalysisRegistry();
+  if (const auto& analyzer = registry.compiledAnalyzer(name)) return analyzer.get();
+  throw RequestError(registry.unknownAnalyzerMessage(name), "unknown_analyzer");
+}
+
+static luxir::FuzzyRewrite fuzzyRewrite(luxir::api::FuzzyRewrite rewrite) {
+  switch (rewrite) {
+    case luxir::api::FuzzyRewrite::TOP_TERMS_BLENDED_FREQS:
+      return luxir::FuzzyRewrite::TOP_TERMS_BLENDED_FREQS;
+    case luxir::api::FuzzyRewrite::TOP_TERMS:
+      return luxir::FuzzyRewrite::TOP_TERMS;
+    case luxir::api::FuzzyRewrite::TOP_TERMS_BOOST:
+      return luxir::FuzzyRewrite::TOP_TERMS_BOOST;
+    case luxir::api::FuzzyRewrite::CONSTANT_SCORE:
+      return luxir::FuzzyRewrite::CONSTANT_SCORE;
+  }
+  throw std::runtime_error(std::format("unknown fuzzy rewrite {}", (int)rewrite));
+}
+
 luxir::Query* ProtobufQueryParser::parseMatch(const luxir::api::Match& matchQuery, const ResolvedFieldHandle& target) {
 
   if (matchQuery.min_match < 0) {
@@ -72,15 +98,32 @@ luxir::Query* ProtobufQueryParser::parseMatch(const luxir::api::Match& matchQuer
 
   QueryBuilder builder(
       pool, schema, context.coerceContext, context.opName, context.warnings, &context.fields);
+  builder.useAnalyzer(queryAnalyzer(matchQuery.analyzer));
+  std::optional<QueryBuilder::FuzzyOptions> fuzzy;
+  if (matchQuery.fuzziness.has_value()) {
+    fuzzy.emplace();
+    QueryBuilder::parseFuzziness(*matchQuery.fuzziness, *fuzzy);
+    if (matchQuery.prefix_length.has_value()) fuzzy->prefixLength = *matchQuery.prefix_length;
+    fuzzy->maxExpansions = matchQuery.max_expansions.value_or(0);
+    fuzzy->transpositions = matchQuery.transpositions.value_or(true);
+    if (matchQuery.fuzzy_rewrite.has_value()) {
+      fuzzy->rewrite = fuzzyRewrite(*matchQuery.fuzzy_rewrite);
+    }
+  } else if (matchQuery.prefix_length.has_value() || matchQuery.max_expansions.has_value()
+             || matchQuery.transpositions.has_value() || matchQuery.fuzzy_rewrite.has_value()) {
+    throw std::runtime_error(
+        "Match prefix_length, max_expansions, transpositions and fuzzy_rewrite need fuzziness");
+  }
+  const QueryBuilder::FuzzyOptions* fuzzyOptions = fuzzy ? &*fuzzy : nullptr;
   if (matchQuery.val.has_value()) {
     // Val goes through the coercion contract: a numeric val against a
     // text/string field matches its canonical rendering (it used to
     // silently match nothing).
     return builder.createMatchQuery(target, *matchQuery.val, op, matchQuery.min_match,
-                                    1.0f, matchQuery.case_insensitive);
+                                    1.0f, matchQuery.case_insensitive, fuzzyOptions);
   }
   return builder.createMatchQuery(target, std::string_view{}, op, matchQuery.min_match,
-                                  1.0f, matchQuery.case_insensitive);
+                                  1.0f, matchQuery.case_insensitive, fuzzyOptions);
 }
 
 luxir::Query* ProtobufQueryParser::parseAnyOf(
@@ -143,6 +186,12 @@ luxir::Query* ProtobufQueryParser::parsePhrase(const luxir::api::PhraseQuery& ph
     throw std::runtime_error(
       "Phrase query must set exactly one of text / words / terms / terms_bin");
   }
+  if (!phraseQuery.analyzer.empty() && (hasTerms || hasTermsBin)) {
+    throw RequestError(
+      "Phrase query 'analyzer' cannot be combined with already-analyzed 'terms' / 'terms_bin'",
+      "invalid_analyzer");
+  }
+  builder.useAnalyzer(queryAnalyzer(phraseQuery.analyzer));
 
   if (hasText) {
     if (!positions.empty()) {
@@ -171,7 +220,14 @@ luxir::Query* ProtobufQueryParser::parsePhrase(const luxir::api::PhraseQuery& ph
   if (!positions.empty()) {
     throw std::runtime_error("Phrase query has 'positions' but no terms");
   }
-  return builder.matchNoDocs();
+  return builder.createPhraseFromTerms(target, {}, {}, phraseQuery.slop);
+}
+
+luxir::Query* ProtobufQueryParser::parseMatchPhrasePrefix(
+    const luxir::api::MatchPhrasePrefixQuery& query, const ResolvedFieldHandle& target) {
+  QueryBuilder builder(
+      pool, schema, context.coerceContext, context.opName, context.warnings, &context.fields);
+  return builder.createMatchPhrasePrefixQuery(target, query.text, query.slop, query.max_expansions);
 }
 
 luxir::Query* ProtobufQueryParser::parsePrefix(const luxir::api::PrefixQuery& prefixQuery, const ResolvedFieldHandle& target) {
@@ -271,12 +327,21 @@ luxir::Query* ProtobufQueryParser::parseFuzzy(const luxir::api::FuzzyQuery& fuzz
   }
   QueryBuilder builder(
       pool, schema, context.coerceContext, context.opName, context.warnings, &context.fields);
-  std::optional<int> maxEdits = fuzzyQuery.max_edits.has_value()
-      ? std::optional<int>(*fuzzyQuery.max_edits) : std::nullopt;
-  std::optional<int> prefixLength = fuzzyQuery.prefix_length.has_value()
-      ? std::optional<int>(*fuzzyQuery.prefix_length) : std::nullopt;
-  return builder.createFuzzyQuery(target, fuzzyQuery.term,
-                                  maxEdits, prefixLength, fuzzyQuery.max_expansions);
+  QueryBuilder::FuzzyOptions opts;
+  if (fuzzyQuery.fuzziness.has_value()) {
+    if (fuzzyQuery.max_edits.has_value()) {
+      throw std::runtime_error("Fuzzy query takes fuzziness or max_edits, not both");
+    }
+    QueryBuilder::parseFuzziness(*fuzzyQuery.fuzziness, opts);
+  } else if (fuzzyQuery.max_edits.has_value()) {
+    opts.maxEdits = *fuzzyQuery.max_edits;
+  }
+  if (fuzzyQuery.prefix_length.has_value()) opts.prefixLength = *fuzzyQuery.prefix_length;
+  opts.maxExpansions = fuzzyQuery.max_expansions;
+  opts.transpositions = fuzzyQuery.transpositions.value_or(true);
+  opts.rewrite = fuzzyRewrite(fuzzyQuery.rewrite);
+  opts.rewriteSize = fuzzyQuery.rewrite_size;
+  return builder.createFuzzyQuery(target, fuzzyQuery.term, opts);
 }
 
 luxir::Query* ProtobufQueryParser::parseKnn(const luxir::api::KnnQuery& knnQuery, const ResolvedFieldHandle& target) {
@@ -431,6 +496,8 @@ luxir::Query* ProtobufQueryParser::parseSimpleQuery(
   options.allowed_fields = sq.allowed_fields;
   options.operator_ = sq.operator_;
   options.min_match = sq.min_match;
+  queryAnalyzer(sq.analyzer);  // an unknown name is an error even with no TEXT clause
+  options.analyzer = sq.analyzer;
 
   SimpleQueryResult result = luxir::parseSimpleQuery(sq.q, options, pool);
   for (const auto& w : result.warnings) {
@@ -496,7 +563,8 @@ Query* ProtobufQueryParser::parseLeaf(const Leaf& leaf, Lower&& lower) {
   constexpr auto op = [] {
     if constexpr (std::is_same_v<Leaf, api::RangeQuery> || std::is_same_v<Leaf, api::AnyOfQuery>) return OpClass::VALUE;
     else if constexpr (std::is_same_v<Leaf, api::ExistsQuery>) return OpClass::EXISTS;
-    else if constexpr (std::is_same_v<Leaf, api::KnnQuery>
+    else if constexpr (std::is_same_v<Leaf, api::KnnQuery> || std::is_same_v<Leaf, api::SparseQuery>
+        || std::is_same_v<Leaf, api::RankFeatureQuery>
         || std::is_same_v<Leaf, api::GeoBoxQuery> || std::is_same_v<Leaf, api::GeoDistanceQuery>
         || std::is_same_v<Leaf, api::GeoPolygonQuery>) return OpClass::PRIMARY;
     else return OpClass::SEARCH;
@@ -713,6 +781,87 @@ luxir::Query* ProtobufQueryParser::parseDisMax(const luxir::api::DisMaxQuery& qu
   return luxir::DisMaxQuery::make(pool, parseQueryList(query.queries), tie);
 }
 
+luxir::Query* ProtobufQueryParser::parseSparse(const api::SparseQuery& query, const ResolvedFieldHandle& target) {
+  if (target.fieldType->type() != FieldType::SPARSE_VECTOR) {
+    throw RequestError(std::format("sparse requires a sparse_vector field: {}", target.physicalName));
+  }
+  auto field = api::build::arenaStr(pool, target.physicalName);
+  const bool hasMap = !query.query.empty();
+  const bool hasArrays = !query.indices.empty() || !query.values.empty();
+  if (hasMap == hasArrays) {
+    throw RequestError("sparse requires either a nonempty query map or nonempty indices and values arrays");
+  }
+  if (query.indices.size() != query.values.size()) {
+    throw RequestError("sparse indices and values must have equal length");
+  }
+
+  std::vector<std::pair<std::string_view, float>> entries;
+  entries.reserve(hasMap ? query.query.size() : query.indices.size());
+  auto add = [&](std::string_view term, float weight) {
+    term = sparse::checkTerm<RequestError>(term, field);
+    weight = sparse::checkWeight<RequestError>(weight, field);
+    entries.emplace_back(api::build::arenaStr(pool, term), weight);
+  };
+  if (hasMap) {
+    for (const auto& [key, weight] : query.query) add(key, weight);
+  } else {
+    char buf[coerce::TEXT_BUF_SIZE];
+    for (size_t i = 0; i < query.indices.size(); ++i) {
+      add(sparse::term(query.indices[i], buf), query.values[i]);
+    }
+  }
+  auto dimension = &std::pair<std::string_view, float>::first;
+  std::ranges::sort(entries, {}, dimension);
+  if (std::ranges::adjacent_find(entries, {}, dimension) != entries.end()) {
+    throw RequestError(std::format("Field '{}': duplicate sparse vector dimension", field));
+  }
+  std::vector<Query*> clauses;
+  clauses.reserve(entries.size());
+  for (auto [term, weight] : entries) {
+    if (weight != 0.0f) clauses.push_back(pool.make<TermQuery>(field, term, weight));
+  }
+  if (clauses.empty()) return pool.make<MatchNoDocsQuery>();
+  if (clauses.size() == 1) return clauses.front();
+  std::span<Query*> none;
+  return pool.make<BooleanQuery>(none, pool.copy_span(std::span(clauses)), none, none);
+}
+
+luxir::Query* ProtobufQueryParser::parseRankFeature(const api::RankFeatureQuery& query,
+                                                    const ResolvedFieldHandle& target) {
+  if (target.fieldType->type() != FieldType::SPARSE_VECTOR) {
+    throw RequestError(std::format("rank_feature requires a sparse_vector field: {}", target.physicalName));
+  }
+  auto field = api::build::arenaStr(pool, target.physicalName);
+  auto dimension = api::build::arenaStr(pool, sparse::checkTerm<RequestError>(query.dimension, field));
+  auto positive = [](float value) { return std::isfinite(value) && value > 0.0f; };
+  using Fn = Similarity::FeatureFunction::Kind;
+  Similarity::FeatureFunction fn{.kind = Fn::SATURATION};
+  std::visit(overloaded{
+    [](std::monostate) {},
+    [&](const api::RankFeatureSaturation& f) {
+      if (f.pivot && !positive(*f.pivot)) {
+        throw RequestError("rank_feature saturation pivot must be finite and > 0");
+      }
+      fn.pivot = f.pivot.value_or(0.0f);
+    },
+    [&](const api::RankFeatureLog& f) {
+      if (!std::isfinite(f.scaling_factor) || f.scaling_factor < 1.0f) {
+        throw RequestError("rank_feature log scaling_factor must be finite and >= 1");
+      }
+      fn = {.kind = Fn::LOG, .scaling = f.scaling_factor};
+    },
+    [&](const api::RankFeatureSigmoid& f) {
+      double pivotPow = Similarity::FeatureScorer::sigmoidPivotPow(f.pivot, f.exponent);
+      if (!positive(f.pivot) || !positive(f.exponent) || !std::isfinite(pivotPow) || pivotPow <= 0.0) {
+        throw RequestError("rank_feature sigmoid pivot and exponent must be finite and > 0, "
+                           "with a finite, positive pivot^exponent");
+      }
+      fn = {.kind = Fn::SIGMOID, .pivot = f.pivot, .exponent = f.exponent};
+    },
+  }, query.function);
+  return pool.make<TermQuery>(field, dimension, 1.0f, true, fn);
+}
+
 luxir::Query* ProtobufQueryParser::parsePlugin(const luxir::api::PluginQuery& query) {
   const auto& [name, def] = QueryRegistry::global().require(query.name);
   PluginQueryContext ctx(context, name, ParamReader(name, query.params),
@@ -743,6 +892,7 @@ luxir::Query* ProtobufQueryParser::parse(const luxir::api::Query& pquery) {
     [&](const luxir::api::Match& m) -> luxir::Query* { return parseLeaf(m, [&](const auto& target) { return parseMatch(m, target); }); },
     [&](const luxir::api::AnyOfQuery& a) -> luxir::Query* { return parseLeaf(a, [&](const auto& target) { return parseAnyOf(a, target); }); },
     [&](const luxir::api::PhraseQuery& p) -> luxir::Query* { return parseLeaf(p, [&](const auto& target) { return parsePhrase(p, target); }); },
+    [&](const luxir::api::MatchPhrasePrefixQuery& p) -> luxir::Query* { return parseLeaf(p, [&](const auto& target) { return parseMatchPhrasePrefix(p, target); }); },
     [&](const luxir::api::PrefixQuery& p) -> luxir::Query* { return parseLeaf(p, [&](const auto& target) { return parsePrefix(p, target); }); },
     [&](const luxir::api::WildcardQuery& w) -> luxir::Query* { return parseLeaf(w, [&](const auto& target) { return parseWildcard(w, target); }); },
     [&](const luxir::api::RegexQuery& r) -> luxir::Query* { return parseLeaf(r, [&](const auto& target) { return parseRegex(r, target); }); },
@@ -769,6 +919,8 @@ luxir::Query* ProtobufQueryParser::parse(const luxir::api::Query& pquery) {
     },
     [&](const luxir::api::MultiMatchQuery& m) -> luxir::Query* { return parseMultiMatch(m); },
     [&](const luxir::api::DisMaxQuery& d) -> luxir::Query* { return parseDisMax(d); },
+    [&](const luxir::api::SparseQuery& s) -> luxir::Query* { return parseLeaf(s, [&](const auto& target) { return parseSparse(s, target); }); },
+    [&](const luxir::api::RankFeatureQuery& r) -> luxir::Query* { return parseLeaf(r, [&](const auto& target) { return parseRankFeature(r, target); }); },
     [&](const luxir::api::PluginQuery& p) -> luxir::Query* { return parsePlugin(p); },
     // Unset oneof selects all documents, same as the explicit `all` arm.
     [&](std::monostate) -> luxir::Query* { return pool.make<luxir::AllQuery>(); },

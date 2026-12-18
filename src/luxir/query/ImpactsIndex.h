@@ -27,7 +27,7 @@ namespace luxir {
 // headers and queries touch a handful. The forced eager path is kept as the
 // test oracle and for fields without dictionary term frontiers.
 //
-// The simScorer defines what "score" means. A term scorer passes its own BM25
+// The simScorer defines what "score" means. A term scorer passes its similarity
 // scorer. Exact phrases also use scored impacts because exact phrase frequency
 // is bounded by every slot's term frequency. Sloppy phrases instead consume
 // the raw tf/norm range metadata and score one combined envelope; their phrase
@@ -66,7 +66,7 @@ private:
 
   MemPool* pool = nullptr;
   const DocsEnumMeta* docsEnum = nullptr;
-  Similarity::BM25Scorer* simScorer = nullptr;
+  const Similarity::TermScorer* simScorer = nullptr;
   float boost = 1.0f;
   bool useFrontierBound = true;
   bool lazyGroupHeaders = false;
@@ -90,7 +90,7 @@ private:
   }
 
   float scoreImpact(int32_t tf, int32_t norm) const {
-    return boost * simScorer->score((float) tf, (int64_t) norm);
+    return simScorer->score(tf, norm, boost);
   }
 
   float scoreFrontier(const DocsEnumMeta::GroupImpactBounds& header) const {
@@ -196,8 +196,9 @@ private:
 public:
   static inline bool forceEagerForTests = false;
 
-  void build(MemPool& pool_, DocsEnumMeta& docsEnum_, Similarity::BM25Scorer& simScorer_,
+  void build(MemPool& pool_, DocsEnumMeta& docsEnum_, const Similarity::TermScorer& simScorer_,
              float boost_, bool useFrontierBound_ = true) {
+    assert(!simScorer_.isFeature() || boost_ >= 0.0f);
     pool = &pool_;
     docsEnum = &docsEnum_;
     simScorer = &simScorer_;

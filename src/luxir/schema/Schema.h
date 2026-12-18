@@ -80,6 +80,8 @@ public:
   IndexSortPtr indexSort;
   // Introduction generations for declared concrete and template representations.
   std::map<std::string, api::SchemaVersion, std::less<>> introducedGen;
+  // SchemaDef.id_mode: what a document without an id does.
+  api::SchemaDef::IdMode idMode = api::SchemaDef::IdMode::ALLOW_MISSING;
   // The authored merge_policy selection. Null selects the default policy.
   // The writer builds its policy from this spec.
   std::shared_ptr<const MergePolicySpec> mergePolicy;
@@ -87,6 +89,10 @@ public:
   // response (code, message); not persisted.
   std::vector<std::pair<std::string, std::string>> updateWarnings;
   std::span<const api::Warning> responseWarnings(std::pmr::memory_resource& arena) const;
+  // SchemaDef.append_only: update requests carry no delete_ids, and documents
+  // no ids (rejected or dropped, per appendOnlyDropIds).
+  bool appendOnly = false;
+  bool appendOnlyDropIds = false;
 
 private:
   using logical_map = boost::unordered_flat_map<std::string, std::shared_ptr<const LogicalField>,
@@ -122,7 +128,6 @@ public:
   // absent declared fields and variants of observed roots are included.
   std::vector<std::string> searchableFields(std::span<const std::string_view> physicalNames = {},
                                              std::string_view path = {}) const;
-
   FieldSignatures signatures(bool includeTemplates = false) const;
   void inheritIntroductions(const Schema* previous);
   api::SchemaVersion introductionVersion(std::string_view physicalName) const;

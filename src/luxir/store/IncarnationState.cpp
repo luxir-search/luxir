@@ -18,7 +18,7 @@ void durable(Directory& dir) {
 
 std::optional<IncarnationState> writeOnce(Directory& dir, IncarnationState::Value value,
                                          const Directory::PublishCondition& condition) {
-  auto bytes = glz::write_json(value).value();
+  auto bytes = IncarnationState::encode(value);
   std::optional<Directory::PublicationVersion> version;
   try {
     version = dir.publishFile("STATE", std::as_bytes(std::span(bytes)), condition);
@@ -39,18 +39,20 @@ void increment(uint64_t& value) {
   value++;
 }
 
-IncarnationState decode(Directory::Publication publication) {
-  IncarnationState::Value value;
-  if (glz::read_json(value, publication.bytes) || !value.rev || value.owner.empty()) {
-    throw std::runtime_error("invalid incarnation STATE");
-  }
-  return {std::move(value), std::move(publication.version)};
-}
-
 std::string failureMessage(const std::exception_ptr& failure) {
   try { std::rethrow_exception(failure); }
   catch (...) { return currentExceptionInfo(ErrorKind::INTERNAL).message; }
 }
+}
+
+std::string IncarnationState::encode(const Value& value) { return glz::write_json(value).value(); }
+
+IncarnationState IncarnationState::decode(Directory::Publication publication) {
+  Value value;
+  if (glz::read_json(value, publication.bytes) || !value.rev || value.owner.empty()) {
+    throw std::runtime_error("invalid incarnation STATE");
+  }
+  return {std::move(value), std::move(publication.version)};
 }
 
 std::optional<IncarnationState> IncarnationState::read(Directory& dir) {
@@ -75,11 +77,12 @@ std::optional<IncarnationState> IncarnationState::claim(Directory& dir, const In
   return writeOnce(dir, std::move(next), Directory::PublishCondition::match(before.version));
 }
 
-std::exception_ptr IncarnationState::advance(Directory& dir, std::string_view tip) {
+IncarnationState::Advance IncarnationState::advance(Directory& dir, std::string_view tip,
+                                                      const std::function<void()>& lostOwner) {
   auto next = value;
   increment(next.rev);
   next.tip = tip;
-  const auto bytes = glz::write_json(next).value();
+  const auto bytes = encode(next);
   const auto payload = std::as_bytes(std::span(bytes));
   const auto condition = Directory::PublishCondition::match(version);
   bool refused = false;
@@ -104,7 +107,7 @@ std::exception_ptr IncarnationState::advance(Directory& dir, std::string_view ti
         applied = dir.publishFile("STATE", payload, condition);
         refused = !applied;
       } catch (const PublicationNotApplied&) {
-        if (rounds == 0) return std::current_exception();
+        if (rounds == 0) return {std::current_exception()};
         // An earlier attempt may still install the candidate.
         recordFailure("publish STATE");
       } catch (const PublicationNotDurable& e) {
@@ -129,18 +132,22 @@ std::exception_ptr IncarnationState::advance(Directory& dir, std::string_view ti
     try { publication = dir.readPublished("STATE"); }
     catch (...) { recordFailure("read STATE"); readFailed = true; }
     if (!readFailed) {
-      if (!publication) throw WriterSupersededError();
+      if (!publication) {
+        if (lostOwner) lostOwner();
+        throw WriterSupersededError();
+      }
       IncarnationState observed;
       try { observed = decode(std::move(*publication)); }
       catch (...) { recordFailure("decode STATE"); failClosed(); }
 
       bool sameOwner = observed.value.epoch == next.epoch && observed.value.owner == next.owner;
+      if (!sameOwner && lostOwner) lostOwner();
       if (observed.value.tip == next.tip) {
         try { durable(dir); }
         catch (...) { recordFailure("sync STATE"); failClosed(); }
         // A takeover can retain our tip. Keep our old fence in that case.
         if (sameOwner) *this = std::move(observed);
-        return {};
+        return {.notApplied = {}, .ownsState = sameOwner};
       }
       if (!sameOwner) throw WriterSupersededError();
       if (refused || observed.version != *condition.version) {

@@ -217,13 +217,6 @@ TEST_F(SourceHttpTest, sourceBackedStoredValuesStillValidate) {
   EXPECT_EQ("", post("/collections/src_validation/_search?format=docs", R"({"query":{"all":true},"fields":["id"]})"));
 }
 
-TEST_F(SourceHttpTest, exportIncludesEveryLiveDocumentWithADuplicateId) {
-  createWithSource("src_dups");
-  post("/collections/src_dups/_update?commit=true", R"({"allow_dups":true,"docs":[{"id":"same","n_i":1}]})");
-  post("/collections/src_dups/_update?commit=true", R"({"allow_dups":true,"docs":[{"id":"same","n_i":2}]})");
-  EXPECT_EQ(R"({"id":"same","n_i":1})" "\n" R"({"id":"same","n_i":2})" "\n", exportSources("src_dups"));
-}
-
 TEST_F(SourceHttpTest, sourceParamIsValidated) {
   createWithSource("src_param");
   post("/collections/src_param/_update?commit=true", R"({"docs":[{"id":"1"}]})");
@@ -328,7 +321,7 @@ TEST_F(SourceNodeTest, newSourceIsRequiredForFirstCommit) {
   {
     auto unlisten = scope_guard([] { Signal::unlisten("commitDataSync"); });
     auto failed = post(server, "/collections/fresh/_update?commit=true", R"({"docs":[{"id":"a"}]})");
-    EXPECT_NE(std::string::npos, failed.find("FSDirectory::sync")) << failed;
+    EXPECT_NE(std::string::npos, failed.find("internal error (ref")) << failed;
   }
   ASSERT_FALSE(source.empty());
   std::filesystem::rename(quarantined, source);

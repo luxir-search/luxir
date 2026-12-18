@@ -99,6 +99,7 @@ public:
   Shape form = {0, 0, 64};
   std::atomic<bool> gated = false;
   bool logging = true;
+  bool failShape = false;
   bool dry = false;    // Complete without writing: for sizes no test could back with memory.
   uint64_t served = 0; // Ops completed, in completion order: the number a fault sees.
   // Returns the error an op fails with, or null. Called once per completion.
@@ -107,7 +108,10 @@ public:
   GateSource(std::string name, uint64_t size) : fileIdentity{"test", "ns", "1", std::move(name)}, bytes(size) {}
   uint64_t size() const override { return bytes; }
   const ReadIdentity& identity() const override { return fileIdentity; }
-  Shape shape() const override { return form; }
+  Shape shape() const override {
+    if (failShape) throw std::runtime_error("injected shape failure");
+    return form;
+  }
 
   void read(std::span<const ReadOp> ops, ReadDone done) noexcept override {
     for (size_t i = 0; i < ops.size(); ++i) {

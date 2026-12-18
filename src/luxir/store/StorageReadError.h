@@ -8,6 +8,12 @@
 
 namespace luxir {
 
+// This read has spent its retry budget. A subsequent operation may attempt it again.
+class ReadRetryExhaustedError final : public std::runtime_error {
+public:
+  using std::runtime_error::runtime_error;
+};
+
 class StorageReadExpiredError final : public ApiError {
   ReadIdentity fileIdentity;
   std::error_code sourceCode;

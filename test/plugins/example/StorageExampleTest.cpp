@@ -51,7 +51,7 @@ protected:
     auto req = localReq(collection.getSearchEngine());
     req->reader = std::make_shared<IndexReader>(dir, snapshot);
     req->schema = req->reader->schema();
-    ReadScopeBinding binding(&req->readScope);
+    ReadFrameBinding binding({&req->readScope, &req->control});
     ASSERT_TRUE(api::read_json(req->rawRequest(), json, req->mr));
 
     auto asks = [&] { return counters->totalChecks(); };
@@ -202,11 +202,7 @@ TEST_F(StorageExampleTest, mergedReaderAcquiresOnlyOpenedParts) {
       EXPECT_EQ(metadata[number], stats.metadataParts) << name;
     });
   };
-  postings.core().forEachBaseFile([&](uint32_t number, uint64_t) {
-    expected[number].emplace(0, Postings::LUXIR_HEADER.size());
-    metadata[number].emplace(0, Postings::LUXIR_HEADER.size());
-  });
-  // The open acquires the headers and the catalog, nothing it can build later.
+  // A hashed, cached open acquires only the catalog.
   expectPart({{0, range.offset}, range.length}, true);
   check();
   auto asks = [&] { return counters->totalChecks(); };
@@ -308,7 +304,7 @@ TEST_F(StorageExampleTest, idLookupPrefetchColdAndWarm) {
       before[name] = index.counters.fileStats(name);
       versions[name] = seg.segmentCore().versionRunsPart();
     }
-    ASSERT_TRUE(index.h.indexAll(updates, UpdateMessage::COMMIT, true).success);
+    ASSERT_TRUE(index.h.indexAll(updates, UpdateMessage::COMMIT).success);
     EXPECT_EQ(2 * count + 1, index.writer->snapshots.readers.getReader()->liveDocs());
     for (const auto& seg : reader->segments()) {
       const auto* field = seg.postingsReader().fieldInfo("id");
@@ -339,7 +335,7 @@ TEST_F(StorageExampleTest, idLookupPrefetchColdAndWarm) {
     }
     updates.clear();
     for (int i = 0; i < targets; ++i) updates.push_back(flatdoc("id", std::to_string(i) + "z"));
-    ASSERT_TRUE(index.h.indexAll(updates, UpdateMessage::COMMIT, true).success);
+    ASSERT_TRUE(index.h.indexAll(updates, UpdateMessage::COMMIT).success);
     for (const auto& [name, was] : before) EXPECT_EQ(was.parts, index.counters.fileStats(name).parts);
     EXPECT_EQ(2 * count + 1, index.writer->snapshots.readers.getReader()->liveDocs());
   }
@@ -391,27 +387,6 @@ TEST_F(StorageExampleTest, idLookupPrefetchFailedBatchRetriesOnUse) {
   }
 }
 
-TEST_F(StorageExampleTest, idLookupPrefetchMergedDuplicatePostings) {
-  DeleteCostIndex index;
-  ASSERT_TRUE(index.h.index(flatdoc("id", "dup"), UpdateMessage::COMMIT).success);
-  ASSERT_TRUE(index.h.indexAll({flatdoc("id", "dup"), flatdoc("id", "keep")}, UpdateMessage::COMMIT).success);
-  index.writer->mergeSegments();
-  auto reader = index.writer->snapshots.readers.getReader();
-  ASSERT_EQ(1u, reader->segments().size());
-  const auto& seg = reader->segments().front();
-  auto docs = seg.postingsReader().fieldInfo("id")->terms()->runs.front().docs;
-  ASSERT_TRUE(docs);
-  auto name = Postings::getIndexFileName(seg.segmentCore().segmentName(), docs.location.filenum());
-  auto before = index.counters.fileStats(name);
-  auto range = std::pair(docs.location.offset(), docs.bytes);
-  ASSERT_FALSE(before.parts.contains(range));
-  ASSERT_TRUE(index.h.index(flatdoc("id", "dup"), UpdateMessage::COMMIT, true).success);
-  auto after = index.counters.fileStats(name);
-  EXPECT_TRUE(after.parts.contains(range));
-  EXPECT_FALSE(after.metadataParts.contains(range));
-  EXPECT_EQ((std::vector<std::string>{"dup", "keep"}), allIds(index.h));
-}
-
 TEST_F(StorageExampleTest, idLookupPrefetchUnpublishedLiveDocsOnDemand) {
   DeleteCostIndex index;
   ASSERT_TRUE(index.h.indexAll({flatdoc("id", "a"), flatdoc("id", "b"), flatdoc("id", "keep")},
@@ -439,9 +414,9 @@ TEST_F(StorageExampleTest, idLookupPrefetchUnpublishedLiveDocsOnDemand) {
   EXPECT_EQ((std::vector<std::string>{"keep"}), allIds(index.h));
 }
 
-// Open checks only headers and catalogs; first use checks the version runs.
+// Hashed cached opens check the catalogs. First use checks the version runs.
 // SegmentResourceTest gates real source fills to check the shared open frontier and failure draining.
-TEST_F(StorageExampleTest, snapshotOpenChecksOnlyHeadersAndCatalogs) {
+TEST_F(StorageExampleTest, snapshotOpenChecksOnlyCatalogs) {
   LuxirConfig config;
   LuxirNode node(config);
   CollectionHelper h(node, "main");
@@ -471,7 +446,7 @@ TEST_F(StorageExampleTest, snapshotOpenChecksOnlyHeadersAndCatalogs) {
   ASSERT_EQ(3u, reader->segments().size());
   for (const auto& name : dataFiles) {
     auto stats = counters->fileStats(name);
-    EXPECT_TRUE(stats.metadataParts.contains({0, Postings::LUXIR_HEADER.size()})) << name;
+    EXPECT_FALSE(stats.metadataParts.contains({0, Postings::LUXIR_HEADER.size()})) << name;
   }
   for (const auto& segment : info->segments) {
     auto name = Postings::getIndexFileName(Postings::segmentKey(segment.seg_id, segment.creator_epoch), 0);
@@ -479,7 +454,7 @@ TEST_F(StorageExampleTest, snapshotOpenChecksOnlyHeadersAndCatalogs) {
     EXPECT_TRUE(counters->fileStats(name).metadataParts.contains({range.offset, range.length})) << name;
   }
   // Each catalog is checked in the transient round and again for its persistent owner.
-  auto checks = dataFiles.size() + 2 * info->segments.size();
+  auto checks = 2 * info->segments.size();
   EXPECT_EQ(checks, counters->totalChecks());
   reader->segments().front().segmentCore().versionRuns();
   EXPECT_EQ(checks + 1, counters->totalChecks());
@@ -684,6 +659,8 @@ TEST_F(StorageExampleTest, writerOpensLiveDocsAtTheirRecordedSize) {
   LuxirNode node(config);
   CollectionHelper h(node, "main");
   auto writer = h.getIndexWriter();
+  writer->snapshots.readers.idleAfterUs = 0; // Only the writer opens live docs: commits open no reader.
+  auto created = writer->snapshots.readers.indexReader.load();
   for (int first : {0, 256}) {
     std::vector<Doc> docs;
     for (int i = first; i < first + 256; i++) docs.push_back(flatdoc("id", std::to_string(i)));
@@ -750,7 +727,7 @@ TEST_F(StorageExampleTest, writerOpensLiveDocsAtTheirRecordedSize) {
   if (HasFatalFailure()) return;
   expectReadsNoSize(second, 2, {{0, header + 8}});
   expectReadsNoSize(third, 2, {{0, header + 32}, {header, 32}});
-  ASSERT_FALSE(writer->snapshots.readers.indexReader.load());
+  ASSERT_EQ(created, writer->snapshots.readers.indexReader.load());
   auto reader = writer->snapshots.readers.getReader();
   ASSERT_EQ(1u, reader->segments().size());
   EXPECT_EQ(506, reader->liveDocs());
@@ -786,7 +763,11 @@ TEST_F(StorageExampleTest, unknownBackendAndLayerNamesListRegistered) {
     LuxirNode node(config);
     FAIL() << "expected an unknown layer error";
   } catch (const std::invalid_argument& e) {
-    EXPECT_NE(std::string(e.what()).find("valid layers: cache, counting"), std::string::npos) << e.what();
+    std::string_view error(e.what());
+    auto layers = error.find("valid layers: ");
+    ASSERT_NE(layers, error.npos) << e.what();
+    EXPECT_NE(error.find("cache", layers), error.npos) << e.what();
+    EXPECT_NE(error.find("counting", layers), error.npos) << e.what();
   }
 }
 

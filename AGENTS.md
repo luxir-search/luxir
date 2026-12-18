@@ -34,8 +34,9 @@ Builds size their compile parallelism from cores and memory, and
 concurrent builds (other worktrees, presets, or the dev container) share one
 machine-wide limit, so running several at once needs no manual `-j` or job
 caps. Native vcpkg dependencies and the ARM64 toolchain and packages are
-shared between worktrees; ccache objects are shared only when the checkouts are
-configured with `-DLUXIR_CCACHE_RELATIVE_PATHS=ON`.
+shared between worktrees, and so are ccache objects (`LUXIR_CCACHE_RELATIVE_PATHS`
+is on by default; keep the build directory inside the worktree). Create
+worktrees with `tools/worktree add NAME`.
 See [Parallelism and shared caches](docs/dev/build-setup.md#parallelism-and-shared-caches).
 
 ### Iterate (default): non-ASan, fastest edit-build-test
@@ -68,6 +69,14 @@ per-test/per-suite lines otherwise burn context on every green run.
 
 # Run specific test suite
 ./build/gcc-debug/bin/luxir_test --gtest_filter="IndexWriterTest.*" --gtest_brief=1 --gtest_print_time=0
+
+# While iterating: build luxir_test and run only the suites relevant to the
+# change (test files that changed, include a changed header, or are named after
+# a changed source; diffed against origin/main). Run the whole suite before
+# committing.
+tools/affected-tests --run
+tools/affected-tests            # just print the --gtest_filter
+tools/affected-tests --list     # just list the selected test files
 
 # Run benchmarks (NOTE: builds production-scale corpora - slow setup, use
 # gcc-release and memory caps appropriate to the machine for real measurements.

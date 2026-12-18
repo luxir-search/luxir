@@ -16,8 +16,12 @@ types share one namespace (for example, `luxir.SearchRequest`).
 For how `SearchRequest`, `SearchOp`, and `Query` fit together, see
 [Queries and search operations](searching.md#queries-and-search-operations).
 
-The default gRPC port is one greater than the HTTP port: `9401` when HTTP uses
-`9400`. Override it with `--server.grpc.port`.
+The data listener is one greater than the HTTP port: `9401` when HTTP uses
+`9400`. It serves `Indexer`, `Searcher` and `Admin/GetSchema`. The rest of
+`luxir.Admin` is on the admin listener, `9403` by default; the data listener
+answers it with `UNIMPLEMENTED`. Override the ports with `--server.grpc.port`
+and `--server.admin.grpc.port`. With `--tls.cert` both listeners require TLS;
+see [Security](security.md).
 
 ## Services
 
@@ -25,15 +29,17 @@ The default gRPC port is one greater than the HTTP port: `9401` when HTTP uses
 |---|---|---|
 | [`luxir.Indexer/Update`](../reference/protobuf.md#method-luxir.indexer.update) | unary | One bounded update request and response. |
 | [`luxir.Indexer/UpdateStream`](../reference/protobuf.md#method-luxir.indexer.updatestream) | bidirectional stream | A stream of independently acknowledged update requests. |
+| [`luxir.Indexer/Delete`](../reference/protobuf.md#method-luxir.indexer.delete) | unary | Delete documents by ID, with an optional commit. |
 | [`luxir.Searcher/Search`](../reference/protobuf.md#method-luxir.searcher.search) | bidirectional stream | Several search requests per call, with one or more response batches per request. |
+| [`luxir.Searcher/Get`](../reference/protobuf.md#method-luxir.searcher.get) | bidirectional stream | Fetch documents by ID; each request answers like a search, in op `docs`. |
 | [`luxir.Admin/SetSchema`](../reference/protobuf.md#method-luxir.admin.setschema) | unary | Set named definitions or replace a collection schema. |
 | [`luxir.Admin/GetSchema`](../reference/protobuf.md#method-luxir.admin.getschema) | unary | Read a collection schema. |
 | [`luxir.Admin/CreateCollection`](../reference/protobuf.md#method-luxir.admin.createcollection) | unary | Create a collection, optionally with a schema. |
 | [`luxir.Admin/DeleteCollection`](../reference/protobuf.md#method-luxir.admin.deletecollection) | unary | Delete a collection and its stored data. |
 | [`luxir.Admin/Stats`](../reference/protobuf.md#method-luxir.admin.stats) | unary | Read node, tenant or collection statistics (the structured form of HTTP `_stats`). |
 
-The server also registers the standard gRPC health service and descriptor
-reflection. Luxir implements the application services through gRPC's generic
+The server also registers the standard gRPC health service, and descriptor
+reflection when started with `--server.grpc.reflection`. Luxir implements the application services through gRPC's generic
 byte transport, so the stock reflection plugin can resolve known symbols but
 does not currently enumerate those services in `ListServices`. Ask for a known
 symbol directly when using a reflection client.
@@ -55,7 +61,8 @@ protoc -I protos \
 Use the equivalent `grpc_tools.protoc`, Gradle, Go, Rust, or other language
 plugin for your client. Luxir does not yet publish packaged generated clients.
 
-Reflection can inspect a known service without local proto files:
+With `--server.grpc.reflection`, a reflection client can inspect a known
+service without local proto files:
 
 ```bash
 grpcurl -plaintext localhost:9401 describe luxir.Searcher
@@ -90,6 +97,10 @@ One request contains:
   `--search.fanout-grain-us` (default 50 us); `-1` pins `0` to serial execution.
   `--search.fanout-sibling-grain-us` sets the minimum share with only idle SMT
   siblings (default 1000 us); `-1` disables publication in that tier.
+
+Cancelling a call, letting its deadline pass or stopping the server stops the
+call's searches and ends their waits for cold storage reads. Another search that
+shares such a read still gets its bytes.
 
 Unlike HTTP, gRPC does not have the root `top_docs` shorthand. Populate the
 `ops` map explicitly. It also does not use HTTP's document-line
@@ -140,6 +151,15 @@ queueing, and sending the response.
 
 Send documents through the repeated `docs` row maps. Row maps use the field
 coercion, update, and commit semantics described in [Indexing](indexing.md).
+
+A stream has at most `--indexing.max-inflight-batches` updates (default: the
+worker count plus two) admitted and not yet answered, and reads a further
+message only while the node's update admission has room. Otherwise the server
+stops reading until updates complete, and the client's writes back up through
+HTTP/2 flow control; a stream is never failed for load. A unary `Update` past
+the node's limit instead fails with `RESOURCE_EXHAUSTED` and code
+`too_many_updates`; retry it after a short backoff. See
+[Update admission](operations.md#update-admission).
 
 ## Message size
 
@@ -215,8 +235,14 @@ becomes, which is the message a generated client should build.
 
 ## Transport and deployment boundary
 
-The configured gRPC port listens on all interfaces with insecure server
-credentials. There is no built-in TLS, authentication, authorization, or
-request tenancy layer. Put it behind the same private network, proxy, or
-service-mesh security boundary as the HTTP port; see
+The server caps the calls one client connection may have open at once
+(`--server.grpc.max-concurrent-streams`, default 1024) and the memory gRPC's
+own buffers may use (`--server.grpc.resource-quota-mb`); see
+[Update admission](operations.md#update-admission).
+
+The gRPC ports bind `127.0.0.1` unless `--server.host` and
+`--server.admin.host` say otherwise; data and administration services are on
+separate ports. TLS and mutual TLS are supported (see [Security](security.md)).
+There is no authentication, authorization, or request tenancy layer. Put it
+behind the same network boundary as the HTTP ports; see
 [Operating Luxir](operations.md).

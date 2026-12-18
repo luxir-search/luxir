@@ -613,6 +613,118 @@ TEST_F(ReplicationFollowerTest, deletedStagedIncarnationIsRemoved) {
   EXPECT_THROW(follower->getCollection("staged"), CollectionNotFoundError);
 }
 
+TEST_F(ReplicationFollowerTest, preparedIncarnationActivatesBeforeAdvancing) {
+  // 1. snapshotRootDurable signals durable and holds N until finishPrepare.
+  // 2. After N+1 is advertised, replicationMappingReady signals mapping and
+  //    holds the watcher's rename pass until finishMapping. Let N prepare.
+  // 3. replicationDownloadStart signals probeStarted after N+1 has had a
+  //    scheduling opportunity. replicationMappingDeferred signals missedPass
+  //    when the probe's worker cannot take the mapping lock.
+  // 4. Release the rename pass. An idle worker runs the skipped pass, which
+  //    activates N with no new catalog response; then N+1 advances.
+  followerConfig.replication.downloads = 1;
+  followerConfig.replication.retry_ms = 1000;
+  sourceConfig.replication.follower_timeout_ms = 60'000;
+  const CollectionId blocker{"z", "blocker"}, renamed{"z", "renamed"}, probe{"zz", "probe"};
+  startSource();
+  source->getOrCreateCollection(blocker);
+  startFollower(); ASSERT_TRUE(caughtUp()); ASSERT_TRUE(caughtUp(blocker));
+  stopFollower();
+  std::optional<CollectionHelper> h(std::in_place, *source, "incoming"); // released before the source stops
+  ASSERT_TRUE(h->indexAll({flatdoc("id", "a"), flatdoc("id", "b")}, UpdateMessage::COMMIT).success);
+  auto first = h->collection().getShard()->getSnapshots().snapshot()->id;
+
+  std::latch durable(1), mapping(1), probeStarted(1), missedPass(1), finishPrepare(1), finishMapping(1);
+  std::atomic<bool> earlyDownload{false}, unacknowledged{false};
+  std::atomic<unsigned> catalogs{0};
+  Signal::listen("replicationCatalogReceived", [&](void*, void*, void*) -> void* { ++catalogs; return nullptr; });
+  Signal::listen("snapshotRootDurable", [&](void*, void*, void*) -> void* {
+    if (!durable.try_wait()) { durable.count_down(); finishPrepare.wait(); }
+    return nullptr;
+  });
+  Signal::listen("replicationMappingReady", [&](void* tenant, void*, void*) -> void* {
+    if (*(std::string*)tenant == blocker.tenant && !mapping.try_wait()) {
+      mapping.count_down(); finishMapping.wait();
+      // Leave the old route selected so a rename acknowledgment cannot drive another pass.
+      throw FileIOException("blocker mapping failed");
+    }
+    return nullptr;
+  });
+  Signal::listen("replicationDownloadStart", [&](void*, void* name, void*) -> void* {
+    auto& id = *(CollectionId*)name;
+    if (id.name == "incoming" && durable.try_wait()) {
+      if (!finishMapping.try_wait()) earlyDownload = true;
+      // N is acknowledged once its activation, sweep included, has returned.
+      else if (std::ranges::none_of(source->getReplication().status(), [&](const auto& row) {
+        return row.collection == id && row.commit == first;
+      })) unacknowledged = true;
+    }
+    if (id == probe) {
+      if (!probeStarted.try_wait()) probeStarted.count_down();
+      // The manual clock parks the probe in backoff for the rest of the test.
+      throw FileIOException("probe transfer failed");
+    }
+    return nullptr;
+  });
+  Signal::listen("replicationMappingDeferred", [&](void*, void*, void*) -> void* {
+    if (probeStarted.try_wait() && !missedPass.try_wait()) missedPass.count_down();
+    return nullptr;
+  });
+  auto cleanup = scope_guard([&] {
+    for (auto* gate : {&finishPrepare, &finishMapping}) if (!gate->try_wait()) gate->count_down();
+    stopFollower();
+  });
+  startFollower(manualClock());
+  ASSERT_TRUE(until([&] { return durable.try_wait(); }));
+  ASSERT_TRUE(h->deleteById("a", UpdateMessage::COMMIT).success);
+  auto next = h->collection().getShard()->getSnapshots().snapshot();
+  source->getOrCreateCollection(probe);
+  source->renameCollection(blocker, renamed);
+  ASSERT_TRUE(until([&] { return mapping.try_wait(); }));
+  finishPrepare.count_down();
+  // With equal scheduling times, t0 runs before zz if the advance is eligible.
+  ASSERT_TRUE(until([&] { return probeStarted.try_wait(); }));
+  ASSERT_FALSE(earlyDownload.load());
+  ASSERT_TRUE(until([&] { return missedPass.try_wait(); }));
+  auto beforeRetry = catalogs.load();
+  finishMapping.count_down();
+  ASSERT_TRUE(caughtUp("incoming"));
+  EXPECT_FALSE(unacknowledged.load());
+  EXPECT_EQ(beforeRetry, catalogs.load());
+  auto target = path / "follower" / "t" / "t0" / "i" / next->id.incarnation;
+  EXPECT_TRUE(std::filesystem::exists(target / next->manifestName()));
+  for (const auto& file : next->files) EXPECT_TRUE(std::filesystem::exists(target / file.name)) << file.name;
+
+  h.reset();
+  stopFollower(); stopSource();
+  startFollower();
+  EXPECT_EQ(next->id, follower->getCollection("incoming")->getShard()->getSnapshots().snapshot()->id);
+}
+
+TEST_F(ReplicationFollowerTest, deletedPreparedIncarnationIsRemoved) {
+  startSource();
+  CollectionHelper h(*source, "removed");
+  ASSERT_TRUE(h.index(flatdoc("id", "a"), UpdateMessage::COMMIT).success);
+  auto snapshot = h.collection().getShard()->getSnapshots().snapshot();
+  auto target = path / "follower" / "t" / "t0" / "i" / snapshot->id.incarnation;
+  std::latch prepared(1), resume(1);
+  Signal::listen("replicationPrepared", [&](void* name, void*, void*) -> void* {
+    if (((CollectionId*)name)->name == "removed") { prepared.count_down(); resume.wait(); }
+    return nullptr;
+  });
+  auto cleanup = scope_guard([&] { if (!resume.try_wait()) resume.count_down(); stopFollower(); });
+  startFollower();
+  ASSERT_TRUE(until([&] { return prepared.try_wait(); }));
+  source->deleteCollection("removed");
+  ASSERT_TRUE(until([&] { return status().find("removed") == std::string::npos; }));
+  EXPECT_TRUE(std::filesystem::exists(target / snapshot->manifestName()));
+  resume.count_down();
+  ASSERT_TRUE(until([&] {
+    return !follower->collections().get(CollectionId::of("removed")) && !std::filesystem::exists(target);
+  }));
+  EXPECT_THROW(follower->getCollection("removed"), CollectionNotFoundError);
+}
+
 TEST_F(ReplicationFollowerTest, writerAndReadOnlyOpenFollowerLayout) {
   startSource(); startFollower();
   { CollectionHelper h(*source, "main"); ASSERT_TRUE(h.index(flatdoc("id", "a"), UpdateMessage::COMMIT).success); }
@@ -841,7 +953,10 @@ TEST_F(ReplicationFollowerTest, barriersCountFsAndRamAndReadYourWrite) {
       R"({"docs":[{"id":"partial"}],"commit":{"wait_for_replicas":{"count":3},"wait_for_replicas_timeout_ms":100}})");
   glz::generic json; ASSERT_FALSE(glz::read_json(json, partial.body()));
   EXPECT_EQ(3, json["replicas"]["wanted"].get<double>());
-  EXPECT_EQ(2, json["replicas"]["serving"].get<double>());
+  // Three of two can never serve, so the barrier always runs out its timeout;
+  // how many replicas caught up inside it depends on load. The count-2 barrier
+  // below checks that both serve.
+  EXPECT_LE(json["replicas"]["serving"].get<double>(), 2);
   EXPECT_EQ("timed_out", json["replicas"]["outcome"].get<std::string>());
   auto ndjson = httpRequest(sourcePort, http::verb::post, "/collections/main/_update",
       "{\"id\":\"end\"}\n{\"_end_\":{\"commit\":{\"wait_for_replicas\":{\"count\":2},\"commit_within_ms\":60000}}}\n", "application/x-ndjson");

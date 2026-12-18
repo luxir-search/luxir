@@ -5,6 +5,7 @@
 #include "luxir/reader/Space.h"
 #include "luxir/util/log.h"
 #include <algorithm>
+#include <cmath>
 #include <memory_resource>
 #include "luxir/api/build.h"
 #include "luxir/api/padded_input.h"
@@ -78,6 +79,8 @@ struct ResolvedField {
   const luxir::api::VectorAnnDef* ann = nullptr;
   std::optional<bool> geoIgnoreMalformed;
   std::optional<bool> geoIgnoreZValue;
+  std::optional<float> bm25K1;
+  std::optional<float> bm25B;
   bool reverseMap = true;
 };
 
@@ -368,6 +371,8 @@ static ResolvedField physicalSettings(std::string_view name, const api::FieldDef
                                               : parentResolved.geoIgnoreMalformed;
   r.geoIgnoreZValue = def.ignore_z_value ? def.ignore_z_value
                                          : parentResolved.geoIgnoreZValue;
+  r.bm25K1 = def.k1 ? def.k1 : parentResolved.bm25K1;
+  r.bm25B = def.b ? def.b : parentResolved.bm25B;
   return r;
 }
 
@@ -539,6 +544,20 @@ static void validateDirectProps(const SourceEntry& entry, const ResolvedField& r
     throw SchemaError("ignore_malformed/ignore_z_value are only valid for geo_point fields (field: " +
                       name + ")");
   }
+  bool scored = r.type == FieldClass::TEXT || r.type == FieldClass::STRING || r.type == FieldClass::ID;
+  if (def.k1 && !scored) {
+    throw SchemaError("k1 is only valid for text, string or id fields (field: " + name + ")");
+  }
+  if (def.b && r.type != FieldClass::TEXT) {
+    throw SchemaError("b is only valid for text fields; other fields have no length norms (field: " +
+                      name + ")");
+  }
+  if (def.k1 && !(std::isfinite(*def.k1) && *def.k1 >= 0.0f)) {
+    throw SchemaError("k1 must be finite and >= 0 (field: " + name + ")");
+  }
+  if (def.b && !(*def.b >= 0.0f && *def.b <= 1.0f)) {
+    throw SchemaError("b must be in [0, 1] (field: " + name + ")");
+  }
 }
 
 // Reserved-field invariants.  "id" and "_version_" are operationally hard-coded
@@ -570,7 +589,7 @@ static void validateReservedFields(const sv_resolved_map& resolved, const owners
       if (logical.hasMulti && logical.multi != api::FieldDef::MultiMode::SINGLE) throw SchemaError("reserved field '_version_' cannot be multi-valued");
       if ((r.hasColumn && r.column) || (r.hasIndex && r.index != IndexMode::NONE)
           || logical.stored || logical.storedCopy || logical.hasStoredResource || r.analyzer || r.normalizer
-          || r.longTerms || logical.defaults) {
+          || r.longTerms || r.bm25K1 || r.bm25B || logical.defaults) {
         throw SchemaError("reserved field '_version_' is retrieval-only and cannot be configured");
       }
     } else if (r.hasType && r.type == FieldClass::ID) {
@@ -628,6 +647,16 @@ struct FieldCompiler {
     IndexMode index = r.index;
     if (name == "_version_") return std::make_shared<IntFieldType>(name, 0);
     bool column = r.column;
+    if (r.type == FieldClass::SPARSE_VECTOR) {
+      auto reject = [&](std::string_view option) {
+        throw SchemaError(std::format("{} is not supported for sparse_vector fields (field: {})", option, name));
+      };
+      if (column) reject("column=true");
+      if (logical.stored) reject("stored=true");
+      if (logical.hasMulti) reject("multi");
+      if (r.hasIndex && index != IndexMode::MATCH) reject("index other than match");
+      if (logical.variants) reject("variants");
+    }
     using MultiMode = api::FieldDef::MultiMode;
     MultiMode mode = resolveMultiMode(logical.multi, r.type, !derived, name);
     bool stored = logical.stored;
@@ -684,7 +713,8 @@ struct FieldCompiler {
     // ranges and 2-D GEO_POINT boxes; both require a column in this phase.
     bool numericClass = r.type == FieldClass::INT || r.type == FieldClass::FLOAT ||
                         r.type == FieldClass::DOUBLE || r.type == FieldClass::DATE ||
-                        r.type == FieldClass::BOOLEAN || r.type == FieldClass::DECIMAL;
+                        r.type == FieldClass::BOOLEAN || r.type == FieldClass::DECIMAL ||
+                        r.type == FieldClass::LOCAL_DATE;
     bool geoClass = r.type == FieldClass::GEO_POINT;
     bool rangeClass = r.type == FieldClass::LONG_RANGE || r.type == FieldClass::DOUBLE_RANGE ||
                       r.type == FieldClass::DATE_RANGE;
@@ -823,6 +853,9 @@ struct FieldCompiler {
         ft = std::make_shared<DateFieldType>(name, flags,
             r.dateUnit.value_or(ApiDateUnit::MS) == ApiDateUnit::NS ? DateUnit::NANOS : DateUnit::MILLIS);
         break;
+      case FieldClass::LOCAL_DATE:
+        ft = std::make_shared<DateFieldType>(name, flags, DateUnit::MILLIS, true);
+        break;
       case FieldClass::GEO_POINT:
         ft = std::make_shared<GeoPointFieldType>(name, flags, r.geoIgnoreMalformed.value_or(false),
                                                  r.geoIgnoreZValue.value_or(true));
@@ -835,6 +868,9 @@ struct FieldCompiler {
         break;
       case FieldClass::DATE_RANGE:
         ft = std::make_shared<RangeFieldType>(name, FieldType::DATE, flags);
+        break;
+      case FieldClass::SPARSE_VECTOR:
+        ft = std::make_shared<SparseVectorFieldType>(name);
         break;
       case FieldClass::VECTOR: {
         // VECTOR is always fixed-size (every value in a segment must share dims).
@@ -905,11 +941,13 @@ struct FieldCompiler {
         throw SchemaError("Unsupported type for field: " + std::string(name));
     }
 
-    switch (r.longTerms.value_or(LongTerms::HASH128)) {
+    if (r.longTerms) switch (*r.longTerms) {
       case LongTerms::HASH128: ft->longTerms = TermPolicy::HASH128; break;
       case LongTerms::TRUNCATE: ft->longTerms = TermPolicy::TRUNCATE; break;
       case LongTerms::REJECT: ft->longTerms = TermPolicy::REJECT; break;
     }
+    if (r.bm25K1) ft->bm25.k1 = *r.bm25K1;
+    if (r.bm25B) ft->bm25.b = *r.bm25B;
     if (r.isTemplate) ft->flags_ |= FieldType::ABSTRACT;
     // Apply any resolved storedResource_ override; empty means "keep default".
     if (!derived && !logical.storedResource.empty()) ft->storedResource_ = logical.storedResource;
@@ -1159,6 +1197,7 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
   if (def.merge_policy) {
     const auto& mergePolicy = *def.merge_policy;
     try {
+      validateMergeLimits(mergePolicy);
       MergePolicyRegistry::global().validate(mergePolicy.name, mergePolicy.params);
     } catch (const std::invalid_argument& e) {
       if (invalidStopWords == InvalidStopWords::REJECT) throw SchemaError(std::string("merge_policy: ") + e.what());
@@ -1229,7 +1268,23 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
       std::span<const std::pair<std::string_view, hpp_proto::indirect_view<api::FieldDef>>>(templatePairs.data(), templatePairs.size()));
     src.stored_resources = luxir::api::map_view<std::string_view, api::StoredResourceDef>(
       std::span<const ResourcePair>(resources.data(), resources.size()));
+    // A SET without id_mode keeps the base setting.
+    src.id_mode = def.id_mode ? def.id_mode : baseSrc.id_mode;
+    if (src.id_mode && (int)*src.id_mode > (int)api::SchemaDef::IdMode::REQUIRE) {
+      throw SchemaError("unknown id_mode " + std::to_string((int)*src.id_mode));
+    }
+    schema->idMode = src.id_mode.value_or(api::SchemaDef::IdMode::ALLOW_MISSING);
     src.merge_policy = def.merge_policy ? def.merge_policy : baseSrc.merge_policy;
+    // A SET without append_only keeps the base setting; enabled=false clears it.
+    auto appendOnly = def.append_only ? def.append_only : baseSrc.append_only;
+    if (appendOnly && appendOnly->enabled) {
+      src.append_only = appendOnly;
+      schema->appendOnly = true;
+      schema->appendOnlyDropIds = appendOnly->ids == api::SchemaDef::AppendOnly::IdPolicy::DROP_IDS;
+      if (schema->idMode == api::SchemaDef::IdMode::REQUIRE) {
+        throw SchemaError("append_only takes no ids, so it cannot be combined with id_mode REQUIRE");
+      }
+    }
     schema->sourceDef_ = serializeSchemaDef(src);
   }
 
@@ -1331,6 +1386,9 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
         }
         auto branch = physicalSettings(name, def, parent, analyzers);
         validateDirectProps({name, def, false}, branch);
+        if (branch.type == FieldClass::SPARSE_VECTOR) {
+          throw SchemaError("variants cannot have type sparse_vector: " + name);
+        }
         if (branch.type == FieldClass::ID) throw SchemaError("variant cannot have type id: " + name);
         if (shapeFamily(branch.type) != logical->shape) {
           throw SchemaError("variant must have the primary's shape family: " + name);
@@ -1598,7 +1656,7 @@ std::vector<std::string> Schema::searchableFields(
   auto termTarget = [](FieldType& type) {
     auto storage = FieldType::storage(type.type());
     return type.indexed() && type.supports(FieldType::MATCH)
-        && (storage == FieldType::Storage::TERMS || storage == FieldType::Storage::TEXT);
+        && (storage == FieldType::Storage::TERMS || type.type() == FieldType::TEXT);
   };
   std::vector<std::string> names;
   for (auto root : roots) {
@@ -1691,6 +1749,13 @@ std::shared_ptr<Schema> Schema::createDefaultSchema() {
   add(templates, "_dt", FieldClass::DATE).index = IndexMode::RANGE;
   {
     auto& f = add(templates, "_dts", FieldClass::DATE);
+    f.index = IndexMode::RANGE;
+    f.multi = api::FieldDef::MultiMode::DEFAULT;
+  }
+  // Local dates build it for the same reason as dates.
+  add(templates, "_ld", FieldClass::LOCAL_DATE).index = IndexMode::RANGE;
+  {
+    auto& f = add(templates, "_lds", FieldClass::LOCAL_DATE);
     f.index = IndexMode::RANGE;
     f.multi = api::FieldDef::MultiMode::DEFAULT;
   }

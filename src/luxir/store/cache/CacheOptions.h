@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <stdexcept>
@@ -43,7 +42,8 @@ enum class HookPoint : uint8_t {
   PRESSURE_ARM,    // Background reserve was sufficient, before arming; no lock is held.
   PRESSURE_WAIT,   // Armed, final reserve check sufficient, sampled kick current; immediately before wait.
   HEADROOM_GRACE,  // A close batch was sealed and the generation advanced; reclaimMu is held.
-  ADMISSION_RECLAIMED // A required admission spent its reclaim attempt; no lock is held.
+  ADMISSION_RECLAIMED, // A required admission spent its reclaim attempt; no lock is held.
+  RETRY_QUEUED        // A lone transient read was requeued; no lock is held.
 };
 
 struct CacheOptions {
@@ -66,8 +66,8 @@ struct CacheOptions {
   uint32_t restoredSkips = 8;  // Sweeps of the clock hand that pass over a chunk a scan found pinned.
   uint64_t maxReadBytes = 4 * 1024 * 1024;  // Size cap of one source op, merged runs included.
   double mergeAmplification = 1.25;  // Bytes read over bytes asked that a merge across a gap may reach.
+  uint64_t mergeGapBytes = 0;  // A gap a merge reads through whatever it amplifies. Zero: the source's.
   uint32_t transientRetries = 3;  // Reissues of one shared fetch whose op reported EAGAIN.
-  std::chrono::microseconds retryDelay = std::chrono::microseconds(1000);  // Before a reissue no completion paces.
   std::function<void(HookPoint)> testHook;  // Called at each HookPoint when set.
   std::function<bool()> testFailDiscard;    // When set and true, the next discard of chunk memory fails.
 };

@@ -88,7 +88,7 @@ struct FieldRecordHeader {
 // Segments sharing a schema field must agree on the persisted type and its parameters.
 inline void requireCompatibleType(const auto& field, const auto& other) {
   if (field.type != other.type || field.typeParameters != other.typeParameters) {
-    throw std::runtime_error(std::format(
+    throw RequestError(std::format(
         "Incompatible persisted types for field '{}': {} and {}",
         std::string_view(field.name), FieldType::describeType(field.type, field.typeParameters),
         FieldType::describeType(other.type, other.typeParameters)));

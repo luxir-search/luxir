@@ -31,7 +31,7 @@ public:
     return root(r).directory(r, path, std::move(options));
   }
   std::vector<Child> children(StorageRoot r, std::string_view path) override { operations++; return root(r).children(r, path); }
-  void removeTree(StorageRoot r, std::string_view path) override { operations++; root(r).removeTree(r, path); }
+  bool removeTree(StorageRoot r, std::string_view path) override { operations++; return root(r).removeTree(r, path); }
 };
 
 const bool registered = [] {
@@ -246,7 +246,8 @@ TEST_F(CollectionOwnershipTest, failedAttachKeepsThePlaceholderAndUpdatesItsReas
   EXPECT_THROW(b->attachCollection("c"), std::runtime_error);
   Signal::unlisten("collectionInitialized");
   EXPECT_EQ(placeholder, b->collections().get(CollectionId::of("c")));
-  EXPECT_NE(std::string::npos, placeholder->getUnavailableReason().find("injected open failure"));
+  // The reason is client-visible: it names the failure, the detail goes to the log.
+  EXPECT_EQ("failed to load (see server log)", placeholder->getUnavailableReason());
   EXPECT_NE(placeholder, b->attachCollection("c"));
 }
 
@@ -505,14 +506,14 @@ TEST_F(CollectionOwnershipTest, newOwnerRetainsThePreviousOwnersSnapshots) {
     ASSERT_TRUE(c.index(flatdoc("id", "first"), UpdateMessage::COMMIT).success);
     old = c.collection().getShard()->getSnapshots().snapshot();
     dir = c.collection().getShard()->getDirectory();
-    ASSERT_TRUE(c.index(flatdoc("id", "second"), UpdateMessage::COMMIT, false, 1).success);
+    ASSERT_TRUE(c.index(flatdoc("id", "second"), UpdateMessage::COMMIT, 1).success);
     incarnation = *a->collections().catalog().current("c");
   }
   ASSERT_TRUE(a->collections().catalog().assign(incarnation, "A", "B"));
   a.reset(); startB();
   ASSERT_TRUE(dir->openFile(old->manifestName()));
   CollectionHelper c(*b, "c");
-  ASSERT_TRUE(c.index(flatdoc("id", "third"), UpdateMessage::COMMIT, false, 1).success);
+  ASSERT_TRUE(c.index(flatdoc("id", "third"), UpdateMessage::COMMIT, 1).success);
   EXPECT_TRUE(dir->openFile(old->manifestName()));
   for (const auto& file : old->files) EXPECT_TRUE(dir->openFile(file.name));
   EXPECT_EQ(1, IndexReader(*dir, *old).liveDocs());
@@ -542,6 +543,50 @@ TEST_F(CollectionOwnershipTest, sharedFilesystemReopensOnlyTheAssignedCollection
   cfg.node.id = "A";
   a = std::make_unique<LuxirNode>(cfg);
   servedBy([&] { a->getCollection("c"); }, "B");
+}
+
+TEST_F(CollectionOwnershipTest, sharedFilesystemRecoversFromMissingTipByListing) {
+  auto cfg = config("A");
+  cfg.store.backend = "shared_fs";
+  auto path = std::filesystem::temp_directory_path() / ("luxir-shared-fs-" + newUuid());
+  auto cleanup = scope_guard([&] { a.reset(); std::filesystem::remove_all(path); });
+  cfg.store.data_dir = path;
+  a = std::make_unique<LuxirNode>(cfg, LuxirNode::Mode::PULL);
+  std::shared_ptr<Directory> dir;
+  std::string incarnation, missing;
+  {
+    CollectionHelper collection(*a);
+    ASSERT_TRUE(collection.index(flatdoc("id", "first"), UpdateMessage::COMMIT).success);
+    ASSERT_TRUE(collection.index(flatdoc("id", "second"), UpdateMessage::COMMIT).success);
+    auto shard = collection.collection().getShard();
+    auto latest = shard->getSnapshots().snapshot();
+    incarnation = latest->id.incarnation;
+    missing = latest->manifestName();
+    dir = shard->getDirectory();
+  }
+  a.reset();
+  ASSERT_TRUE(dir->deleteFile(missing));
+  a = std::make_unique<LuxirNode>(cfg, LuxirNode::Mode::PULL);
+  EXPECT_NE(incarnation, a->collections().catalog().current("main"));
+  EXPECT_EQ(1, a->getCollection("main")->getReaderManager().getReader()->liveDocs());
+}
+
+TEST_F(CollectionOwnershipTest, sharedFilesystemReassignmentFencesOldWriterOnRefresh) {
+  auto cfg = config("A");
+  cfg.store.backend = "shared_fs";
+  cfg.store.data_dir = std::filesystem::temp_directory_path() / ("luxir-shared-fs-" + newUuid());
+  auto cleanup = scope_guard([&] { b.reset(); a.reset(); std::filesystem::remove_all(cfg.store.data_dir); });
+  a = std::make_unique<LuxirNode>(cfg, LuxirNode::Mode::PULL);
+  CollectionHelper old(*a);
+  ASSERT_TRUE(old.index(flatdoc("id", "first"), UpdateMessage::COMMIT).success);
+  cfg.node.id = "B";
+  b = std::make_unique<LuxirNode>(cfg, LuxirNode::Mode::PULL);
+  ASSERT_TRUE(b->attachCollection("main", true));
+  ASSERT_FALSE(old.getIndexWriter()->isClosed());
+  a->collections().refreshSharedStorage(a->getControlExecutor()).get();
+  EXPECT_TRUE(old.getIndexWriter()->isClosed());
+  EXPECT_FALSE(old.index(flatdoc("id", "refused")).success);
+  EXPECT_EQ(1, b->getCollection("main")->getReaderManager().getReader()->liveDocs());
 }
 
 TEST_F(CollectionOwnershipTest, sharedFilesystemRefusesToFollow) {

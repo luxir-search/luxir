@@ -32,7 +32,7 @@ std::shared_ptr<Schema> SchemaCache::remember(const Key& key, std::shared_ptr<Sc
   return result;
 }
 
-std::shared_ptr<Schema> SchemaCache::load(Directory& dir, const api::IndexInfo& info) {
+std::shared_ptr<Schema> SchemaCache::load(Directory& dir, const api::IndexInfo& info, bool bound) {
   if (!info.schema) throw std::runtime_error("Missing schema reference");
   SchemaBinding binding(*info.schema);
   // Shared resolution will select the schema's tenant/name directory. This
@@ -52,7 +52,7 @@ std::shared_ptr<Schema> SchemaCache::load(Directory& dir, const api::IndexInfo& 
       }
     }
   }
-  auto contents = dir.readAll(desc.name);
+  auto contents = dir.readAll(desc.name, {.allowDeferredMissing = bound, .size = desc.size});
   if (!contents) throw std::runtime_error("Missing schema file: " + std::string(desc.name));
   auto size = contents->size();
   if (size != desc.size || size < 16)

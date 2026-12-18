@@ -3,6 +3,7 @@
 #pragma once
 
 #include <chrono>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -18,6 +19,9 @@ public:
     uint64_t round;
     uint64_t offset;
     uint64_t length;
+    bool advisory;
+    bool metadata;
+    const ReadContext* context;
   };
   struct Counts {
     uint64_t calls = 0;
@@ -49,7 +53,7 @@ public:
   const ReadIdentity& identity() const override { return inner->identity(); }
   Shape shape() const override { return inner->shape(); }
   void read(std::span<const ReadOp> ops, ReadDone done) noexcept override;
-  void setEnqueueLimit(size_t accepted);  // Per submission; excess ops fail inline without issue.
+  void setEnqueueLimit(size_t accepted);  // Excess ops fail inline without issue. Lowering applies to a submission under way.
   std::vector<uint64_t> pending() const;
   // Waits for the underlying op, then delivers its completion, optionally replacing its error.
   void complete(uint64_t ticket, std::exception_ptr error = {});
@@ -59,8 +63,8 @@ struct ReadDelay {
   std::chrono::microseconds latency = std::chrono::microseconds(0);
   uint64_t bytesPerSecond = 0;  // Zero means unlimited aggregate bandwidth.
   uint32_t concurrency = 1;
-  size_t queuedOps = 1024;
   uint64_t throttleEvery = 0;  // Every Nth op fails with EAGAIN; zero disables injection.
+  std::function<void(const ReadOp&)> onStart = nullptr;  // Runs on the worker before the simulated delay.
 };
 
 class DelayingReadSource final : public ReadSource {

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <map>
 #include <stdexcept>
 
 namespace luxir {
@@ -70,8 +71,27 @@ void service(Renderer& r, const api::ServiceStats& s) {
     r.counter("luxir_response_body_bytes_total", "Application payload bytes submitted for sending, including failed deliveries.", (double)transport->sent_bytes, t);
     r.counter("luxir_stream_pauses_total", "Response producers paused by flow control.", (double)transport->stream_pauses, t);
   }
+  const auto& admission = s.update_admission;
+  r.gauge("luxir_update_admission_in_flight", "Updates admitted node-wide and not yet complete.", (double)admission.in_flight);
+  r.gauge("luxir_update_admission_in_flight_bytes", "Raw request bytes of admitted, incomplete updates.", (double)admission.in_flight_bytes);
+  r.gauge("luxir_update_admission_max_in_flight", "Node-wide limit on admitted updates; zero means unlimited.", (double)admission.max_in_flight);
+  r.gauge("luxir_update_admission_max_bytes", "Node-wide limit on admitted update bytes; zero means unlimited.", (double)admission.max_bytes);
+  r.counter("luxir_update_admission_rejected_total", "Unary gRPC and buffered HTTP updates refused by node-wide admission.", (double)admission.rejected);
+  r.counter("luxir_update_admission_paused_total", "Times an update stream stopped reading for want of node-wide admission room.", (double)admission.paused);
   r.gauge("luxir_http_connections", "Live HTTP sessions, including idle keep-alive connections.", (double)s.http.connections);
   r.gauge("luxir_http_io_threads", "Running HTTP connection shard threads (excludes the accept thread).", (double)s.http.io_threads);
+  r.counter("luxir_http_rejected_connections_total", "HTTP connections closed on accept past server.http.max-connections.",
+            (double)s.http.rejected_connections);
+  r.counter("luxir_http_accept_errors_total", "Failed HTTP accepts (such as EMFILE), each retried after a backoff.",
+            (double)s.http.accept_errors);
+  for (auto [kind, count] : {std::pair{"header", s.http.header_timeouts}, {"body", s.http.body_timeouts},
+                             {"idle", s.http.idle_timeouts}})
+    r.counter("luxir_http_timeouts_total", "HTTP connections closed waiting on the client, by what they waited for.",
+              (double)count, PrometheusText::label("kind", kind));
+  r.gauge("luxir_http_buffered_body_bytes", "Bytes reserved by buffered HTTP request bodies being read or served.",
+          (double)s.http.buffered_body_bytes);
+  r.counter("luxir_http_buffered_body_rejections_total", "HTTP requests refused with 503 at server.http.max-buffered-body-bytes.",
+            (double)s.http.buffered_body_rejections);
   r.activity("luxir_searches", "luxir_search_duration_seconds", s.search, s.request_duration_bounds);
   r.histogram("luxir_search_execution_duration_seconds", "Search body execution, excluding scheduler waits and later streaming drains.",
               s.request_duration_bounds, s.search_execution);
@@ -94,7 +114,8 @@ void service(Renderer& r, const api::ServiceStats& s) {
               (double)count, PrometheusText::label("kind", kind));
   r.counter("luxir_ingest_delete_ids_total", "Accepted delete IDs, not the number of matching documents removed.", (double)s.delete_ids_accepted);
   for (auto [kind, activity] : {std::pair{"flush", &s.flush}, {"commit", &s.commit}, {"delete_pass", &s.delete_pass}, {"merge", &s.merge},
-                                {"vector_build", &s.vector_build}, {"reader_refresh", &s.reader_refresh}})
+                                {"vector_build", &s.vector_build}, {"reader_refresh", &s.reader_refresh},
+                                {"reader_wait", &s.reader_wait}})
     r.activity("luxir_background", "luxir_background_duration_seconds", *activity, s.background_duration_bounds,
                PrometheusText::label("kind", kind));
   r.gauge("luxir_control_threads", "Control executor threads (administration, replication transfers, detailed stats).", (double)s.control_threads);
@@ -151,6 +172,25 @@ void memory(Renderer& r, const api::MemoryStats& m) {
   }
 }
 
+void uncleanExit(Renderer& r, const api::UncleanExitStats& e) {
+  r.gauge("luxir_unclean_exit_info", "The previous process on this data directory did not shut down cleanly; cause is its likeliest reason.", 1,
+          PrometheusText::label("cause", e.cause) + "," + PrometheusText::label("version", e.version));
+  r.gauge("luxir_unclean_exit_timestamp_seconds", "Last sign of life of the previous process (its last memory sample, else its start), since Unix epoch.",
+          (double)(e.last_sample ? e.last_sample : e.started) / 1e3);
+  r.gauge("luxir_unclean_exit_resident_bytes", "Resident memory of the previous process at its last memory sample.", (double)e.resident_bytes);
+  if (e.cgroup_bytes >= 0)
+    r.gauge("luxir_unclean_exit_cgroup_memory_bytes", "Cgroup memory.current of the previous process at its last memory sample.", (double)e.cgroup_bytes);
+  if (e.cgroup_max_bytes > 0)
+    r.gauge("luxir_unclean_exit_cgroup_memory_max_bytes", "Cgroup memory.max of the previous process at its last memory sample.", (double)e.cgroup_max_bytes);
+  std::map<std::pair<std::string_view, std::string_view>, int> running;
+  for (const auto& request : e.requests) running[{request.tenant, request.collection}]++;
+  r.gauge("luxir_unclean_exit_requests", "Requests the previous process was running when it died, including untracked ones.",
+          (double)(e.requests.size() + e.untracked));
+  for (const auto& [id, count] : running)
+    r.gauge("luxir_unclean_exit_collection_requests", "Requests the previous process was running when it died, by collection.",
+            (double)count, PrometheusText::label("tenant", id.first) + "," + PrometheusText::label("collection", id.second));
+}
+
 void scrub(Renderer& r, const api::ScrubStats& s) {
   r.counter("luxir_scrub_passes_total", "Completed checksum scrub passes over every collection.", (double)s.passes);
   r.counter("luxir_scrub_files_total", "Files checked by the checksum scrub.", (double)s.files);
@@ -203,10 +243,23 @@ void collectionActivity(Renderer& r, const api::CollectionActivityStats& a, cons
   r.counter("luxir_collection_delete_ids_total", "Accepted delete IDs.", (double)a.delete_ids_accepted, labels);
 }
 
+void bucketSync(Renderer& r, const api::BucketSyncStatus& sync, std::string_view name, std::string_view collection = {}) {
+  auto gauge = [&](std::string_view measure, double value, std::string_view labels = {}) {
+    r.gauge(name, "Bucket snapshot synchronization status.", value,
+            join(join(PrometheusText::label("measure", measure), collection), labels));
+  };
+  gauge("local_generation", (double)sync.local_generation);
+  gauge("bucket_generation", (double)sync.bucket_generation);
+  gauge("bytes_pending", (double)sync.bytes_pending);
+  if (sync.seconds_since_in_sync) gauge("seconds_since_in_sync", *sync.seconds_since_in_sync);
+  gauge("state", 1, PrometheusText::label("state", sync.state));
+}
+
 void collections(Renderer& r, const api::StatsResponse& stats) {
   uint64_t available = 0, unavailable = 0;
   for (const auto& c : stats.collections) {
     auto labels = PrometheusText::label("tenant", c.tenant) + "," + PrometheusText::label("collection", c.name);
+    if (c.bucket_sync) bucketSync(r, *c.bucket_sync, "luxir_collection_bucket_sync", labels);
     bool ok = !c.error && !c.shards.empty();
     ++(ok ? available : unavailable);
     r.gauge("luxir_collection_available", "Collection is available for requests.", ok, labels);
@@ -246,6 +299,7 @@ void collections(Renderer& r, const api::StatsResponse& stats) {
     r.gauge("luxir_inverters", "Indexing inverters by state.", (double)index.inverters_idle, labels + ",state=\"idle\"");
     r.gauge("luxir_inverters", "Indexing inverters by state.", (double)index.inverters_flushing, labels + ",state=\"flushing\"");
     r.counter("luxir_index_commits_total", "Commits since the writer opened.", (double)index.commits, labels);
+    r.counter("luxir_merge_reclaims_total", "Merges started to reclaim deletes of segments the merge policy no longer merges.", (double)index.reclaim_merges, labels);
     r.gauge("luxir_index_retained_delete_bytes", "Delete packets retained by the writer, counted once per packet.", (double)index.retained_delete_bytes, labels);
     if (c.activity) collectionActivity(r, *c.activity, labels);
     cache(r, index.query_cache, labels);
@@ -452,6 +506,16 @@ std::string renderPrometheus(const api::StatsResponse& stats) {
   if (stats.system) systemStats(r, *stats.system);
   if (stats.host) hostStats(r, *stats.host);
   if (stats.scrub) scrub(r, *stats.scrub);
+  if (stats.bucket_sync) bucketSync(r, *stats.bucket_sync, "luxir_bucket_sync");
+  if (stats.object_retirement_dropped) {
+    r.counter("luxir_object_retirement_dropped_total", "Direct bucket file retirement hints dropped.",
+              (double)*stats.object_retirement_dropped);
+  }
+  if (const auto& cleanup = stats.bucket_cleanup) {
+    r.counter("luxir_bucket_cleanup_keys_removed_total", "Bucket keys removed by cleanup.", (double)cleanup->keys_removed);
+    r.counter("luxir_bucket_cleanup_bytes_removed_total", "Bucket bytes removed by cleanup.", (double)cleanup->bytes_removed);
+  }
+  if (stats.unclean_exit) uncleanExit(r, *stats.unclean_exit);
   r.counter("luxir_multiterm_expansion_refills_total", "Process-wide multi-term expansion refills.", (double)stats.multiterm_expansion_refills);
   r.gauge("luxir_stats_duration_seconds", "Time gathering this response, excluding serialization and transmission.", stats.duration_seconds);
   return out.str();

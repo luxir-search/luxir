@@ -18,7 +18,7 @@ bool hasLiveFieldValue(PostingsReader& reader, const DecodedFieldRecord& record,
   if (record.docsWithField > reader.maxDoc() - numLive) return true;
   // Release this presence bitmap before planning the next contribution.
   OperationReadScope reads;
-  ReadScopeBinding binding(&reads.scope);
+  ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
   Signal::emit("inspectFieldPresence", &reader, (void*)&record);
   DocsReader docs(reader, record);
   auto rows = docs.bitmapIterator();

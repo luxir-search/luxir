@@ -4,7 +4,9 @@
 #pragma once
 
 #include <faiss/impl/ScalarQuantizer.h>
+#include <faiss/impl/scalar_quantizer/distance_computers.h>
 #include <faiss/utils/distances.h>
+#include <faiss/utils/simd_levels.h>
 
 #include <cassert>
 #include <cmath>
@@ -40,16 +42,17 @@ namespace luxir {
 ///
 /// F16 and BF16 rows are scored in place by FAISS's ScalarQuantizer distance
 /// computers (QT_fp16 is IEEE binary16 and QT_bf16 the high half of the float
-/// bits, the layouts VectorCodec writes; neither needs training).  Cosine
-/// takes the dot from an inner-product computer and |x|^2 from an L2 computer
-/// against an all-zero query, which sums x[i]^2 directly.  SQ8 rows are
-/// scored in registers by the sq8 kernels (Sq8Kernel.h), which decode each
-/// element as offset + scale * code inside the distance or dot product (and,
-/// for COSINE, sum |x|^2 in the same pass).  Scoring the codes against
-/// per-vector offset and scale terms instead would cancel catastrophically
-/// for a query with a large dynamic range.  GCC x86-64 builds select AVX2
-/// or AVX-512 at run time.  With no supported kernel, SQ8 decodes into a
-/// scratch buffer for the FAISS float32 kernels.
+/// bits, the layouts VectorCodec writes; neither needs training).  The query
+/// stays float32, which FAISS does not do for BF16 on every CPU: see
+/// makeComputer.  Cosine takes the dot from an inner-product computer and
+/// |x|^2 from an L2 computer against an all-zero query, which sums x[i]^2
+/// directly.  SQ8 rows are scored in registers by the sq8 kernels
+/// (Sq8Kernel.h), which decode each element as offset + scale * code inside
+/// the distance or dot product (and, for COSINE, sum |x|^2 in the same pass).
+/// Scoring the codes against per-vector offset and scale terms instead would
+/// cancel catastrophically for a query with a large dynamic range.  GCC x86-64
+/// builds select AVX2 or AVX-512 at run time.  With no supported kernel, SQ8
+/// decodes into a scratch buffer for the FAISS float32 kernels.
 ///
 /// The computers and the scratch buffer make a scorer single-threaded: one per
 /// scanning task.
@@ -89,7 +92,7 @@ public:
   static void checkScorable(VectorEncoding encoding, int32_t metric, std::string_view field = {}) {
     if (!isScorable(encoding, metric)) {
       bool hamming = metric == (int32_t)api::VectorMetric::HAMMING;
-      throw std::runtime_error(std::format(
+      throw ApiError(ErrorKind::FAILED_PRECONDITION, "reindex_required", std::format(
           "vector segment encoding {} cannot be scored with metric {}{}; reindex the field",
           vcodec::name(encoding), hamming ? "hamming" : "l2/ip/cosine",
           field.empty() ? std::string() : std::format(" for field '{}'", field)));
@@ -117,11 +120,11 @@ public:
           (size_t)dims, encoding == VectorEncoding::F16 ? faiss::ScalarQuantizer::QT_fp16
                                                         : faiss::ScalarQuantizer::QT_bf16);
       bool l2 = metric == (int32_t)api::VectorMetric::L2;
-      distance.reset(quantizer->get_distance_computer(l2 ? faiss::METRIC_L2 : faiss::METRIC_INNER_PRODUCT));
+      distance = makeComputer(*quantizer, l2 ? faiss::METRIC_L2 : faiss::METRIC_INNER_PRODUCT);
       distance->set_query(query);
       if (metric == (int32_t)api::VectorMetric::COSINE) {
         zeros.assign((size_t)dims, 0.0f);
-        norm.reset(quantizer->get_distance_computer(faiss::METRIC_L2));
+        norm = makeComputer(*quantizer, faiss::METRIC_L2);
         norm->set_query(zeros.data());
       }
     }
@@ -166,6 +169,43 @@ public:
   }
 
 private:
+  /// A FAISS distance computer that scores a 16-bit row against the float32
+  /// query, whatever the CPU.
+  ///
+  /// get_distance_computer alone does not promise that.  At FAISS's AVX512_SPR
+  /// level (CPUs with AVX512_BF16 and AVX512_FP16, so Sapphire Rapids and
+  /// later), QT_bf16 with dims % 16 == 0 is scored by VDPBF16PS, which trades
+  /// accuracy for speed in two ways:
+  ///  - The query is rounded to bf16 as well, so the score is not exact over
+  ///    the stored row and close rows can swap.
+  ///  - L2 is expanded to |q|^2 - 2 q.x + |x|^2 in float32, which cancels for
+  ///    near neighbors.  [8192, 0, 2] against [8192, 0, 3] comes out as -8
+  ///    instead of 1, and 1 / (1 + distance) ranks that row last.  Clamping at
+  ///    0 would not help: many small distances would become perfect matches.
+  ///
+  /// BF16 therefore uses the AVX512 level's computers there.  They widen the
+  /// row to float32, subtract before squaring, and take any dims; every CPU at
+  /// the SPR level can run them.  The alternatives are worse: decoding the row
+  /// to a scratch buffer measured 2x to 3x slower in cache, and lowering
+  /// SIMDConfig's level would change every FAISS kernel in the process.
+  ///
+  /// sq_select_distance_computer is what get_distance_computer calls for each
+  /// level.  FAISS treats it as internal, so recheck this on a FAISS upgrade,
+  /// along with any new level that has its own bf16 arithmetic: FAISS main has
+  /// since added ARM_SVE_BF16, which rounds the query the same way.
+  static std::unique_ptr<DistanceComputer> makeComputer(const faiss::ScalarQuantizer& quantizer,
+                                                        faiss::MetricType metric) {
+#if defined(__x86_64__)
+    if (quantizer.qtype == faiss::ScalarQuantizer::QT_bf16
+        && faiss::SIMDConfig::get_level() == faiss::SIMDLevel::AVX512_SPR) {
+      return std::unique_ptr<DistanceComputer>(
+          faiss::scalar_quantizer::sq_select_distance_computer<faiss::SIMDLevel::AVX512>(
+              metric, quantizer.qtype, quantizer.d, quantizer.trained));
+    }
+#endif
+    return std::unique_ptr<DistanceComputer>(quantizer.get_distance_computer(metric));
+  }
+
   static float cosine(float dot, float normSq) {
     if (!std::isfinite(normSq) || normSq <= VectorFieldType::MIN_COSINE_NORM_SQ) return 0.0f;
     return finiteScore(dot / std::sqrt(normSq));

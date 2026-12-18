@@ -23,7 +23,7 @@ want() { [ -z "${ONLY:-}" ] || [ "$ONLY" = "$1" ]; }
 objects=""
 pids=""
 for file in "$core"/CacheEngine.cpp "$core"/CacheLoad.cpp "$core"/CacheReclaim.cpp "$core"/CacheHeadroom.cpp "$core"/CoverSet.cpp \
-    "$src"/luxir/store/ScopeOwner.cpp "$src"/luxir/store/ReadSource.cpp "$src"/luxir/store/RAMReadSource.cpp \
+    "$src"/luxir/store/ScopeOwner.cpp "$src"/luxir/store/CacheRound.cpp "$src"/luxir/store/ReadSource.cpp "$src"/luxir/store/RAMReadSource.cpp \
     "$src"/luxir/store/PreadReadSource.cpp "$src"/luxir/store/FSReadHandle.cpp "$src"/luxir/store/ReadIOPool.cpp; do
   object="$out/$(basename "$file" .cpp).o"
   $cxx $flags -c "$file" -o "$object" &
@@ -121,7 +121,7 @@ SHIM
   # The suite is the tree's test code: built with the test build's leniency, not this script's -Werror.
   gflags="$flags -Wno-error -Wno-sign-compare -I$out/shim -I$root/test -I$GTEST/include"
   for file in "$root"/test/basic_tests/CacheCoreConformanceTest.cpp "$root"/test/basic_tests/RangeCacheConformanceTest.cpp \
-      "$root"/test/test/ReadSources.cpp "$src"/luxir/store/CacheRound.cpp "$out/shim/main.cpp"; do
+      "$root"/test/test/ReadSources.cpp "$out/shim/main.cpp"; do
     object="$out/conf-$(basename "$file" .cpp).o"
     $cxx $gflags -c "$file" -o "$object" &
     pids="$pids $!"

@@ -1561,13 +1561,16 @@ TEST_F(FacetTest, zoneRangeFacetMatchesDocWalk) {
     }
     return list;
   };
+  // Column metrics fold into the count pass unless forced onto bucket
+  // domains, whose zone construction is then under test.
   auto check = [&](std::string_view filter, std::span<const Spec> list) {
+    bool domains = forcedFacetSubOpInline == FacetSubOpInlineMode::SORT_KEY_ONLY;
     Outcome zones = run(filter, true, list);
     Outcome walk = run(filter, false, list);
     EXPECT_TRUE(zones.ok) << zones.error;
     EXPECT_TRUE(walk.ok) << walk.error;
     EXPECT_GT(zones.zoneRuns, 0);
-    EXPECT_GT(zones.domainRuns, 0);
+    EXPECT_EQ(domains, zones.domainRuns > 0);
     EXPECT_EQ(0, walk.zoneRuns);
     EXPECT_EQ(0, walk.domainRuns);
     ASSERT_EQ(zones.results.size(), walk.results.size());
@@ -1583,11 +1586,17 @@ TEST_F(FacetTest, zoneRangeFacetMatchesDocWalk) {
   // their zone runs are counted apart.
   SkipStatsScope stats;
   SearchOverridesGuard overrides(IntFacetRangeReq::disableZoneRangeFacetForTests,
-                                 forcedRangeFacetBucketDomainByteBudget);
+                                 forcedRangeFacetBucketDomainByteBudget,
+                                 forcedFacetSubOpInline);
   const std::vector<Spec> explicitSpecs = pick(0), subSpecs = pick(SUB),
                           dataSpecs = pick(DATA);
-  for (std::string_view filter : {"", "third", "rare"}) {
-    SCOPED_TRACE(std::format("filter '{}'", filter));
+  using Mode = FacetSubOpInlineMode;
+  const std::array<std::pair<std::string_view, Mode>, 6> rounds{{
+      {"", Mode::SORT_KEY_ONLY}, {"third", Mode::SORT_KEY_ONLY}, {"rare", Mode::SORT_KEY_ONLY},
+      {"", Mode::AUTO}, {"third", Mode::AUTO}, {"rare", Mode::AUTO}}};
+  for (auto [filter, mode] : rounds) {
+    SCOPED_TRACE(std::format("filter '{}' fused {}", filter, mode == Mode::AUTO));
+    forcedFacetSubOpInline = mode;
     {
       SCOPED_TRACE("explicit");
       check(filter, explicitSpecs);
@@ -4176,11 +4185,11 @@ TEST_F(FacetTest, unsupportedFacetOptionsRejected) {
     {"int_unknown_sort", [](LocalReq& req) {
       qb::sort(req.facet("f", "foo_i"), "avg", qb::ASC);
     }, "unknown sort field 'avg'"},
-    {"int_two_sorts", [](LocalReq& req) {
+    {"int_duplicate_sort", [](LocalReq& req) {
       auto& facet = req.facet("f", "foo_i");
-      qb::sort(facet, "first", qb::ASC);
-      qb::sort(facet, "second", qb::DESC);
-    }, "multiple sort fields"},
+      qb::sort(facet, "_key", qb::ASC);
+      qb::sort(facet, "_key", qb::DESC);
+    }, "duplicate sort key"},
     {"int_noninline_sort", [](LocalReq& req) {
       auto& facet = req.facet("f", "foo_i");
       facet.facet("nested", "cat_s");
@@ -4204,11 +4213,11 @@ TEST_F(FacetTest, unsupportedFacetOptionsRejected) {
       auto& facet = req.facet("f", "cat_s");
       qb::sort(facet, "not_a_subop", qb::ASC);
     }, "unknown sort field"},
-    {"string_two_sorts", [](LocalReq& req) {
+    {"string_duplicate_sort", [](LocalReq& req) {
       auto& facet = req.facet("f", "cat_s");
-      qb::sort(facet, "first", qb::ASC);
-      qb::sort(facet, "second", qb::DESC);
-    }, "multiple sort fields"},
+      qb::sort(facet, "_key", qb::ASC);
+      qb::sort(facet, "_key", qb::DESC);
+    }, "duplicate sort key"},
     // A _sc field is column-stored with no term dictionary, so there are no
     // ordinals to count. This used to reach StrFacetOp and crash there.
     {"string_column_only", [](LocalReq& req) {
@@ -7868,7 +7877,12 @@ TEST_F(FacetTest, dataNumericParentUsesOwnExtentAfterFiltering) {
 }
 
 TEST_F(FacetTest, dataFanoutUsesObservedBytesBeforeMultiplyingWindows) {
-  SearchOverridesGuard guard(forcedRequestMemoryMaxBytes, forcedFacetBucketBlockBuckets, facetBucketBlockCounter);
+  FacetBucketFanoutStats fanouts;
+  SearchOverridesGuard guard(forcedRequestMemoryMaxBytes, forcedFacetBucketBlockBuckets, facetBucketBlockCounter,
+      forcedFacetBucketTaskWork, facetBucketFanoutStatsForTests);
+  // Parallel runs fan the histogram children out by segment.
+  forcedFacetBucketTaskWork = 1;
+  facetBucketFanoutStatsForTests = &fanouts;
   CollectionHelper helper;
   for (int segment = 0; segment < 2; segment++) {
     std::vector<Doc> docs;
@@ -7889,8 +7903,11 @@ TEST_F(FacetTest, dataFanoutUsesObservedBytesBeforeMultiplyingWindows) {
       auto& child = parent.rangeFacet("h", "n_i").rangeData(1).mincount(1);
       if (metric) child.avg("avg", "n_i");
       req->execute(parallel);
-      EXPECT_EQ(adaptive, req->ok()) << req->toString();
-      if (!adaptive) { EXPECT_NE(std::string::npos, req->errorMsg().find("request memory breaker")); }
+      // A serial block holds every binding's first-segment state at once.
+      // Parallel segment tasks complete each binding as soon as both
+      // segments reached it, so a forced block may fit there.
+      if (parallel == 1 || !req->ok()) { EXPECT_EQ(adaptive, req->ok()) << req->toString(); }
+      if (!req->ok()) { EXPECT_NE(std::string::npos, req->errorMsg().find("request memory breaker")); }
       else {
         const auto& p = rootFacetResult(*req, "p");
         auto histograms = metricValues(p, "h");
@@ -7905,12 +7922,13 @@ TEST_F(FacetTest, dataFanoutUsesObservedBytesBeforeMultiplyingWindows) {
             EXPECT_DOUBLE_EQ(8759, means[2].asDouble());
           }
         }
-        EXPECT_GT(blocks, 1u);
+        if (adaptive) { EXPECT_GT(blocks, 1u); }
         EXPECT_LT(req->memoryTracker.peak(), (size_t)(1 << 20));
       }
       EXPECT_EQ(0u, req->memoryTracker.bytes());
     }
   }
+  EXPECT_GT(fanouts.segments.load(), 0u);
 }
 
 TEST_F(FacetTest, piecewiseLayoutsFeedBucketDomains) {

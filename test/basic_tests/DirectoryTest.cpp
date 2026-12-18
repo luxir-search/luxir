@@ -178,7 +178,7 @@ protected:
 
     for (int iter=0; iter<iterations; iter++) {
       for (int i = 0; i < 65; i++) {
-        uint64_t mask = std::numeric_limits<uint64_t>::max() >> (64 - i);
+        uint64_t mask = i == 0 ? 0 : std::numeric_limits<uint64_t>::max() >> (64 - i);
         uint64_t val = r.rlong() & mask;
         os.writeStr(std::to_string(val));
         os.write((char) val);
@@ -204,7 +204,7 @@ protected:
     r = rng;  // replay same random numbers
     for (int iter=0; iter<iterations; iter++) {
       for (int i = 0; i < 65; i++) {
-        uint64_t mask = std::numeric_limits<uint64_t>::max() >> (64 - i);
+        uint64_t mask = i == 0 ? 0 : std::numeric_limits<uint64_t>::max() >> (64 - i);
         uint64_t val = r.rlong() & mask;
         ASSERT_EQ(std::to_string(val), is.readStr());
         ASSERT_EQ((char) val, is.readByte());

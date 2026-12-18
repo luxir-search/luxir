@@ -87,9 +87,11 @@ protected:
   static auto fusionOracle(const std::vector<Record>& rows) {
     std::vector<const Record*> matches, evidence;
     for (auto& row : rows) if (row.matches) matches.push_back(&row);
+    std::map<const Record*, double> sums;  // fusion sums in double and narrows once
+    for (size_t i = 0; i < 3; i++) sums[matches[i]] += 1.0 / (61 + i);
+    for (size_t i = 0; i < 2; i++) sums[matches[matches.size() - 1 - i]] += 1.0 / (61 + i);
     std::map<const Record*, float> scores;
-    for (size_t i = 0; i < 3; i++) scores[matches[i]] += 1.0f / (61 + i);
-    for (size_t i = 0; i < 2; i++) scores[matches[matches.size() - 1 - i]] += 1.0f / (61 + i);
+    for (auto [row, sum] : sums) scores[row] = (float)sum;
     for (auto* row : matches) if (scores.contains(row)) evidence.push_back(row);
     auto ranking = evidence;
     std::sort(ranking.begin(), ranking.end(), [&](auto* a, auto* b) {

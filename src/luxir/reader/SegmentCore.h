@@ -8,6 +8,7 @@
 #include "CatalogRange.h"
 #include "IdFilter.h"
 #include "VersionRuns.h"
+#include <functional>
 #include <span>
 #include <array>
 #include "luxir/store/Directory.h"
@@ -17,6 +18,7 @@
 namespace luxir {
 class OwnershipShape;
 class ReadScopeAccess;
+struct ScopedReadPin;
 namespace api { struct SegmentInfo; }
 
 // Immutable segment bundle. Shared across snapshots and with the writer;
@@ -70,15 +72,15 @@ private:
 
   SegmentCore(uint64_t segId, uint64_t creatorEpoch);
   bool openBaseFile(Directory& dir, std::string_view segment, uint32_t number, uint64_t expected,
-                    bool missingFileOK, bool expectSynced);
-  static void openPending(Directory& dir, std::span<PendingOpen> opens, bool missingFileOK, bool expectSynced);
-  bool beginOpen(Directory& dir, PendingOpen& pending, bool missingFileOK, bool expectSynced, OpenRound& round);
+                    bool missingFileOK, OpenOptions options);
+  static void openPending(Directory& dir, std::span<PendingOpen> opens, bool missingFileOK, OpenOptions options);
+  bool beginOpen(Directory& dir, PendingOpen& pending, bool missingFileOK, OpenOptions options, OpenRound& round);
   void finishOpen(const PendingOpen& pending, OpenRound& round);
   bool initializeFromFiles(Directory& dir, bool missingFileOK, bool expectSynced);
   void initializeSpaces();
   ReadView pinSlice(InputFile& file, field_parts::Slice part, PartKind kind);
-  template <typename FindOwner>
-  bool tryAdjacentSlices(std::span<const TypedSlice> parts, std::span<ReadView> views, FindOwner&& findOwner);
+  template <typename TryCover>
+  bool tryAdjacentSlices(std::span<const TypedSlice> parts, std::span<ReadView> views, TryCover&& tryCover);
   void pinAdjacent(InputFile& file, std::span<const TypedSlice> parts, std::span<ReadView> views);
   const VersionRuns& buildVersionRuns() const;
   const OwnershipShape* buildOwnership(SpaceOrdinal child) const;
@@ -101,7 +103,7 @@ public:
   // is set) the entries stay null.
   static void open(Directory& dir, std::span<const api::SegmentInfo> segments,
                    std::span<std::shared_ptr<SegmentCore>> cores, bool missingFileOK = false,
-                   bool expectSynced = false);
+                   OpenOptions options = {});
   explicit SegmentCore(Directory& dir, uint64_t segId, uint64_t creatorEpoch);
   ~SegmentCore();
   SegmentCore(const SegmentCore&) = delete;
@@ -139,6 +141,23 @@ public:
   // filter part. Throws SegmentCorruptError when the part does not parse.
   std::optional<IdFilter> idFilter();
 
+  // A part of the segment's files, as listParts() lists it.
+  struct ListedPart {
+    field_parts::Slice slice;
+    PartKind kind;
+    std::string_view space;  // Row space path, empty for the root.
+    std::string_view field;  // Empty for a part of the segment rather than of a field.
+  };
+  // Visits the file headers, the catalog and version runs, each row space's
+  // ownership columns, and each field's navigation parts (isMetadata kinds);
+  // with `data` accepting a field, also its data parts. Built on the decoded
+  // catalog, so it reads nothing from storage. A slice is listed when
+  // Slice::has_value(), so a header at file 0 offset 0 is listed while an
+  // absent part is not. Parts may overlap (a run's docs lie within a field's
+  // postings).
+  void listParts(const std::function<bool(std::string_view space, std::string_view field)>& data,
+                 const std::function<void(const ListedPart&)>& visit);
+
   void forEachBaseFile(auto&& visit) const {
     for (uint32_t number = 0; number < files.size(); ++number) {
       if (files[number].file) visit(number, files[number].size);
@@ -170,7 +189,8 @@ public:
   }
 
   // Pins one covering extent without waiting; each adjacent part keeps its own kind check.
-  bool tryAdjacentSlices(ReadScopeAccess& pins, std::span<const TypedSlice> parts, std::span<ReadView> views);
+  bool tryAdjacentSlices(ReadScopeAccess& pins, std::span<const TypedSlice> parts, std::span<ReadView> views,
+                         ScopedReadPin* loan = nullptr);
 
   // Direct images return their address before any scope or thread-local access.
   ReadView slice(field_parts::Slice part, PartKind kind) {

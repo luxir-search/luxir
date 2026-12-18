@@ -271,8 +271,7 @@ TEST_P(ConstrainedReadBaselineTest, RareAndSkipsDeadSiblingDocsAndSparseNorms) {
   });
 }
 
-TEST_P(ConstrainedReadBaselineTest, LiveDisjunctionStillAsksForDeadPhraseStreams) {
-  constexpr size_t deadPhraseAsks = 6;
+TEST_P(ConstrainedReadBaselineTest, LiveDisjunctionOmitsDeadPhraseStreams) {
   siblings(1, false, true);
   readers([&](auto direct, auto cached, auto& counts) {
     auto search = [&](auto reader) {
@@ -284,12 +283,12 @@ TEST_P(ConstrainedReadBaselineTest, LiveDisjunctionStillAsksForDeadPhraseStreams
     auto control = search(direct);
     control->execute(-2);
     auto req = search(cached);
-    auto expected = siblingAsks(*direct, 0, true);
+    auto deadOnly = siblingAsks(*direct, 0, true);
+    ASSERT_EQ(6u, deadOnly.size());
     auto actual = deadAsks(*req, counts, *cached, 0);
     Asks phraseAsks;
-    std::ranges::set_intersection(actual, expected, std::inserter(phraseAsks, phraseAsks.end()));
-    EXPECT_EQ(deadPhraseAsks, phraseAsks.size());
-    EXPECT_EQ(expected, phraseAsks);
+    std::ranges::set_intersection(actual, deadOnly, std::inserter(phraseAsks, phraseAsks.end()));
+    EXPECT_TRUE(phraseAsks.empty()) << testing::PrintToString(phraseAsks);
     compareAnswer(*req, *control, "q", 4);
     checkStats(*req, body, witness, 0, 0);
     checkStats(*req, body, first, 128, 256);

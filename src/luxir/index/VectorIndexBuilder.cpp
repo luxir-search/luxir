@@ -6,9 +6,9 @@
 #include "luxir/store/ReadScopeBinding.h"
 #include "MergeReservations.h"
 #include "MergeCostModel.h"
+#include "luxir/util/BackgroundGate.h"
 #include "luxir/util/thread.h"
 
-#include <oneapi/tbb/parallel_for.h>
 #include <oneapi/tbb/task_arena.h>
 #include <faiss/Clustering.h>
 #include <faiss/IndexFlat.h>
@@ -100,8 +100,8 @@ public:
 // Swaps an empty set of inverted lists into an IVF index for the duration of
 // faiss::write_index, so the serialized blob carries only the index "header"
 // (params + coarse quantizer + PQ codebooks); the list payloads are written
-// separately in Luxir's own layout (VectorAuxListsFooter) and served
-// zero-copy from the mmapped file by MmapInvertedLists at read time.  RAII:
+// separately in Luxir's own layout (VectorAuxListsFooter) and read per list
+// by OverlayInvertedLists at query time.  RAII:
 // the real lists pointer is restored even if write_index throws (the index
 // must never own the stack-resident empty lists).
 struct EmptyInvlistsSwap {
@@ -186,24 +186,23 @@ int64_t buildMinRowsPerTask(int32_t dims) {
 // each at least minRows rows, up to four per compute slot for balance; fewer
 // than two tasks' worth of rows runs inline.  OpenBLAS is serial, so GEMM
 // parallelism comes from these tasks. FAISS OpenMP is pinned to one thread
-// by the arena observer. The caller is isolated: while it waits it must not
-// pick up an unrelated merge or flush.
+// by the arena observer. Helpers beyond the caller run under BackgroundGate
+// permits, so the build narrows while searches run (backgroundFor isolates
+// the caller: while it waits it must not pick up an unrelated merge or flush).
 template <typename Fn>
 void forRowPartitions(int64_t n, int64_t minRows, Fn fn) {
-  auto* readScope = currentReadScope;
+  auto* readScope = currentReadScope();
   int64_t width = computeWidth(oneapi::tbb::this_task_arena::max_concurrency());
   int64_t tasks = std::min(n / std::max<int64_t>(1, minRows), width * 4);
   if (tasks <= 1) {
     withReadScope(readScope, [&] { fn((int64_t)0, n); });
     return;
   }
-  oneapi::tbb::this_task_arena::isolate([&] {
-    oneapi::tbb::parallel_for((int64_t)0, tasks, [&, readScope](int64_t task) {
-      ReadScopeBinding binding(readScope);
-      int64_t begin = n * task / tasks;
-      int64_t end = n * (task + 1) / tasks;
-      fn(begin, end);
-    });
+  backgroundFor(tasks, width, [&, readScope](int64_t task) {
+    ReadFrameBinding binding(ReadFrame::independent(readScope));
+    int64_t begin = n * task / tasks;
+    int64_t end = n * (task + 1) / tasks;
+    fn(begin, end);
   });
 }
 
@@ -236,19 +235,18 @@ public:
     assert(pq.train_type == faiss::ProductQuantizer::Train_default);
     assert(pq.assign_index == nullptr);
     assert(!do_polysemous_training && polysemous_training == nullptr);
-    oneapi::tbb::this_task_arena::isolate([&] {
-      oneapi::tbb::parallel_for((size_t)0, pq.M, [&](size_t m) {
-        std::vector<float> slice((size_t)n * pq.dsub);
-        for (faiss::idx_t j = 0; j < n; j++) {
-          std::memcpy(slice.data() + j * pq.dsub, x + j * d + m * pq.dsub,
-                      pq.dsub * sizeof(float));
-        }
-        faiss::Clustering clus((int)pq.dsub, (int)pq.ksub, pq.cp);
-        if (pq.verbose) clus.verbose = true;
-        faiss::IndexFlatL2 flat((int)pq.dsub);
-        clus.train(n, slice.data(), flat);
-        pq.set_params(clus.centroids.data(), m);
-      });
+    int64_t width = computeWidth(oneapi::tbb::this_task_arena::max_concurrency());
+    backgroundFor((int64_t)pq.M, width, [&](int64_t m) {
+      std::vector<float> slice((size_t)n * pq.dsub);
+      for (faiss::idx_t j = 0; j < n; j++) {
+        std::memcpy(slice.data() + j * pq.dsub, x + j * d + m * pq.dsub,
+                    pq.dsub * sizeof(float));
+      }
+      faiss::Clustering clus((int)pq.dsub, (int)pq.ksub, pq.cp);
+      if (pq.verbose) clus.verbose = true;
+      faiss::IndexFlatL2 flat((int)pq.dsub);
+      clus.train(n, slice.data(), flat);
+      pq.set_params(clus.centroids.data(), m);
     });
     if (by_residual) precompute_table();
   }
@@ -314,12 +312,15 @@ bool VectorIndexBuilder::buildFaissAuxIndexes = true;
 int64_t VectorIndexBuilder::ivfPqMinTrainingVectors =
     MIN_TRAINING_POINTS_PER_CENTROID * 256;
 // RaBitQ trains no codebook, only the IVF centroids (nlist = sqrt(N) by
-// default, so 39 points per centroid holds from N ~ 1.5k).  Training is not
-// what binds: below ~8k vectors the exact column scan measured faster than an
-// IVF+RaBitQ probe plus rescore at 128 and 768 dims, and it is exact (see
+// default, so 39 points per centroid holds from N ~ 1.5k).  A standalone
+// small index is faster scanned exactly, but inside a larger collection the
+// request's fixed IVF costs are already paid and a small exact segment costs
+// far more than its IVF probe. The planner keeps exact routing wherever it is
+// cheaper, and a field under KnnQuery::Tuning::exactBelowVectors is scanned
+// exactly, so the floor only bounds training quality (see
 // docs/design/vector-search.md).
-int64_t VectorIndexBuilder::ivfRaBitQMinTrainingVectors = 8192;
-int64_t VectorIndexBuilder::ivfBuildThresholdScanCost = 1'000'000;
+int64_t VectorIndexBuilder::ivfRaBitQMinTrainingVectors = 1024;
+int64_t VectorIndexBuilder::ivfBuildThresholdScanCost = 0;
 std::atomic<int64_t> VectorIndexBuilder::ivfBuildCountForTests{0};
 std::atomic<int64_t> VectorIndexBuilder::ivfMergeBuildCountForTests{0};
 int64_t VectorIndexBuilder::ivfTrainingPointsPerCentroid = 100;
@@ -398,7 +399,7 @@ VectorIndexBuilder::build(const std::vector<std::string>& selectors,
                           std::vector<std::string>& outFilesToSync,
                           BuildSite buildSite) {
   OperationReadScope reads;
-  ReadScopeBinding binding(&reads.scope);
+  ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
   std::vector<AuxInfo> result;
   if (selectors.empty()) return result;
   if (!buildFaissAuxIndexes) {
@@ -430,7 +431,7 @@ VectorIndexBuilder::build(const std::vector<std::string>& selectors,
 std::vector<std::string>
 VectorIndexBuilder::matchingOverlayNames(const std::vector<std::string>& selectors) {
   OperationReadScope reads;
-  ReadScopeBinding binding(&reads.scope);
+  ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
   std::vector<std::string> out;
   if (selectors.empty()) return out;
 
@@ -754,69 +755,82 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   outFilesToSync.push_back(faissFile);
 
   FileDescriptor descriptor;
+  const bool blocked = rabitq && rabitqBits == 1 && RaBitQBlockLayout::supports(dims)
+      && (size_t)index->code_size == RaBitQBlockLayout((size_t)dims).codeBytes + 2 * sizeof(float);
+  int64_t faissHeaderBytes;
   {
     auto file = dir_.createFile(faissFile);
     OutputStream os;
     os.setFile(&*file);
     FaissOutAdapter adapter(os);
-    int64_t faissHeaderBytes;
     {
       EmptyInvlistsSwap swap(*index);
       faiss::write_index(index.get(), &adapter);
       faissHeaderBytes = (int64_t)os.size();
     }
 
-    // List payloads in the layout VectorAuxListsFooter documents: sizes, ids,
-    // codes, amplitudes, footer. Sections land 8-aligned in the file so the
-    // reader's in-memory view can be indexed directly. Ids are value ranks
-    // below ntotal (checked against MAX_SEGMENT_VECTORS above), narrowed to uint32.
+    // List payloads in the layout VectorAuxListsFooter documents: sizes, then
+    // each list contiguous (ids, codes, amplitudes), then the footer. Sections
+    // land 8-aligned in the file so a list's bytes can be indexed directly.
+    // Ids are value ranks below ntotal (checked against MAX_SEGMENT_VECTORS
+    // above), narrowed to uint32.
     os.align(8);
     const faiss::InvertedLists& lists = *index->invlists;
     for (size_t i = 0; i < lists.nlist; i++) {
       os.writeLong((int64_t)lists.list_size(i));
     }
-    {
-      std::array<uint32_t, 4096> buffer;
-      for (size_t i = 0; i < lists.nlist; i++) {
-        size_t sz = lists.list_size(i);
-        if (sz == 0) continue;
-        faiss::InvertedLists::ScopedIds ids(&lists, i);
-        for (size_t off = 0; off < sz; off += buffer.size()) {
-          size_t count = std::min(buffer.size(), sz - off);
-          for (size_t row = 0; row < count; row++) {
-            assert(ids[off + row] >= 0 && ids[off + row] < ntotal);
-            buffer[row] = (uint32_t)ids[off + row];
-          }
-          os.write(buffer.data(), count * sizeof(uint32_t));
-        }
-      }
-    }
-    os.align(8);
+    std::array<uint32_t, 4096> idBuffer;
+    std::array<float, 4096> amplitudeBuffer;
+    RaBitQBlockLayout blockLayout((size_t)std::max(dims, 1));
+    std::vector<uint8_t> block(blocked ? blockLayout.bytes : 0);
     for (size_t i = 0; i < lists.nlist; i++) {
       size_t sz = lists.list_size(i);
       if (sz == 0) continue;
-      faiss::InvertedLists::ScopedCodes codes(&lists, i);
-      os.write(codes.get(), sz * lists.code_size);
-    }
-    os.align(8);
-    if (!amplitudes.empty()) {
-      // Encode in value-rank order, serialize beside each code's list position.
-      std::array<float, 4096> buffer;
-      for (size_t i = 0; i < lists.nlist; i++) {
-        faiss::InvertedLists::ScopedIds ids(&lists, i);
-        for (size_t off = 0; off < lists.list_size(i); off += buffer.size()) {
-          size_t count = std::min(buffer.size(), lists.list_size(i) - off);
-          for (size_t row = 0; row < count; row++) buffer[row] = amplitudes[ids[off + row]];
-          os.write(buffer.data(), count * sizeof(float));
+      faiss::InvertedLists::ScopedIds ids(&lists, i);
+      for (size_t off = 0; off < sz; off += idBuffer.size()) {
+        size_t count = std::min(idBuffer.size(), sz - off);
+        for (size_t row = 0; row < count; row++) {
+          assert(ids[off + row] >= 0 && ids[off + row] < ntotal);
+          idBuffer[row] = (uint32_t)ids[off + row];
         }
+        os.write(idBuffer.data(), count * sizeof(uint32_t));
+      }
+      os.align(8);
+      {
+        faiss::InvertedLists::ScopedCodes codes(&lists, i);
+        os.write(codes.get(), sz * lists.code_size);
+      }
+      os.align(8);
+      if (!amplitudes.empty()) {
+        // Encoded in value-rank order, serialized beside each code's list position.
+        for (size_t off = 0; off < sz; off += amplitudeBuffer.size()) {
+          size_t count = std::min(amplitudeBuffer.size(), sz - off);
+          for (size_t row = 0; row < count; row++) amplitudeBuffer[row] = amplitudes[ids[off + row]];
+          os.write(amplitudeBuffer.data(), count * sizeof(float));
+        }
+        os.align(8);
+      }
+      if (blocked) {
+        // The 1-bit codes again in 32-row blocks for the block kernel, from a
+        // 64-byte aligned file offset. The row codes stay for the row kernel
+        // (sparse filtered blocks, query bits above 4) and FAISS's distance
+        // computer (query bits 0).
+        os.align(VectorAuxListsFooter::BLOCK_ALIGN);
+        faiss::InvertedLists::ScopedCodes codes(&lists, i);
+        for (size_t off = 0; off < sz; off += RaBitQBlockLayout::ROWS) {
+          blockLayout.pack(codes.get() + off * lists.code_size, lists.code_size,
+                           std::min(RaBitQBlockLayout::ROWS, sz - off), block.data());
+          os.write(block.data(), block.size());
+        }
+        os.align(8);
       }
     }
-    os.align(8);
     VectorAuxListsFooter footer;
     footer.faissHeaderBytes = faissHeaderBytes;
     footer.nlist = (int64_t)lists.nlist;
     footer.codeSize = (int64_t)lists.code_size;
     footer.ntotal = ntotal;
+    footer.blockBytes = blocked ? (int64_t)blockLayout.bytes : 0;
     footer.amplitudeCount = amplitudeCount;
     footer.version = VectorAuxListsFooter::VERSION;
     footer.magic = VectorAuxListsFooter::MAGIC;
@@ -844,6 +858,8 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
     meta.rabitqBits = rabitq ? rabitqBits : 0;
     meta.rotationKind = rabitq ? VectorRotation::FHT_KAC : 0;
     meta.rotationSeed = rabitq ? RABITQ_ROTATION_SEED : 0;
+    meta.listLayout = blocked ? VectorAuxMeta::LIST_ROWS_AND_BLOCKS : VectorAuxMeta::LIST_ROWS;
+    meta.faissHeaderBytes = faissHeaderBytes;
     std::string bytes = meta.toBytes();
     info.opaque_meta.assign((const std::byte*)bytes.data(),
                             (const std::byte*)bytes.data() + bytes.size());

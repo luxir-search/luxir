@@ -6,6 +6,7 @@
 #include "luxir/analysis/Analyzer.h"
 #include "luxir/codec/VectorCodec.h"
 #include "luxir/reader/Postings.h"
+#include "luxir/search/Similarity.h"
 #include "luxir/util/DateTime.h"
 #include "luxir/util/StrRef.h"
 #include "luxir/value/ValueTypes.h"
@@ -62,7 +63,8 @@ public:
     // [min, max] interval (RangeFieldType); the column holds two encoded
     // int64 values per document, min then max.
     INTERVAL,
-    LAST_TYPE = INTERVAL
+    SPARSE_VECTOR, // f16-in-freq postings
+    LAST_TYPE = SPARSE_VECTOR
   };
 
   enum class Storage { NONE, TERMS, TEXT, BIN, INT64, VECTOR };
@@ -71,7 +73,7 @@ public:
     switch (type) {
       case NONE: case NESTED: return Storage::NONE;
       case STRING: case ID: case IP: return Storage::TERMS;
-      case TEXT: return Storage::TEXT;
+      case TEXT: case SPARSE_VECTOR: return Storage::TEXT;
       case BIN: return Storage::BIN;
       case INT: case FLOAT: case DOUBLE: case DATE: case GEO_POINT: case BOOLEAN: case DECIMAL: case INTERVAL: return Storage::INT64;
       case VECTOR: return Storage::VECTOR;
@@ -144,7 +146,7 @@ public:
   static constexpr flag_type MULTI_ARRAY = (1 << 7);
   static constexpr flag_type NUM_TOKENS_APPROX = (1 << 8);
   static constexpr flag_type NUM_TOKENS_EXACT = (1 << 9);
-  // TEXT only: no per-doc length norms. Fields without freqs never carry norms.
+  // TEXT storage: no per-doc length norms. Fields without freqs never carry norms.
   static constexpr flag_type OMIT_NORMS = (1 << 10);
 
   // Schema-only roles.
@@ -175,6 +177,8 @@ public:
   const bool rawTextTerms;
   // Determines indexed and query term bytes.
   TermPolicy longTerms = TermPolicy::HASH128;
+  // BM25 scoring parameters; read at query time, so changes need no reindex.
+  Bm25Params bm25;
   // When STORED is set, raw values are routed to the stored-fields resource
   // with this name (default: Postings::STORED_DEFAULT_RESOURCE).  Shared by
   // TEXT, STRING, and ID.  Ignored by field types that don't support STORED.
@@ -493,13 +497,38 @@ public:
 // DATE stores int64 epoch units directly in the standard int column. Signed
 // counts sort chronologically without a transform. Numeric ingest uses the
 // field's unit; ISO text is converted from milliseconds plus a sub-ms remainder.
+//
+// A local date (schema type LOCAL_DATE) is a calendar date with no time of
+// day: a birthday or an invoice date.  It stores the same int64 epoch millis
+// of UTC midnight in the same column, so segments, sorting, merging and
+// output are DATE's, and the segment records FieldType::DATE.  What differs
+// is the civil frame: ingest accepts only values at UTC midnight, and query
+// literals, date math and calendar range facets resolve in UTC whatever the
+// request or facet time_zone, so a date never shifts into a neighbouring day.
 class DateFieldType : public FieldType {
 public:
   DateUnit unit;
+  const bool local;
 
-  DateFieldType(std::string_view name, int flags=COLUMN_STORED, DateUnit unit=DateUnit::MILLIS)
-    : FieldType(name, FieldType::DATE, flags), unit(unit) {
+  DateFieldType(std::string_view name, int flags=COLUMN_STORED, DateUnit unit=DateUnit::MILLIS,
+                bool local=false)
+    : FieldType(name, FieldType::DATE, flags), unit(unit), local(local) {
     typeParametersForUnit(unit);
+    assert(!local || unit == DateUnit::MILLIS);
+  }
+
+  // Whether `fieldType` is a DATE field with calendar-date semantics.
+  static bool isLocal(FieldType& fieldType) {
+    return fieldType.type() == FieldType::DATE && ((DateFieldType&)fieldType).local;
+  }
+
+  // The civil frame this field resolves literals in: UTC for a local date,
+  // the request's zone otherwise.
+  CoerceContext frame(const CoerceContext& context) const {
+    if (!local) return context;
+    CoerceContext utc = context;
+    utc.timeZone = TimeZone::utc();
+    return utc;
   }
 
   static uint32_t typeParametersForUnit(DateUnit unit);
@@ -603,6 +632,20 @@ public:
   IntWindow coerceIngestBound(const api::Val& val, LiteralUse use, std::string_view fieldName,
       const CoerceContext& context) const;
 
+};
+
+class SparseVectorFieldType : public FieldType {
+public:
+  static constexpr flag_type FLAGS = INDEX_DOCS_FREQS | OMIT_NORMS;
+
+  explicit SparseVectorFieldType(std::string_view name)
+    : FieldType(name, SPARSE_VECTOR, FLAGS) {
+    longTerms = TermPolicy::REJECT;
+  }
+
+  uint32_t capabilities() const override { return MATCH | ANY_OF; }
+  std::string_view coerceTerm(const api::Val& val, std::string_view fieldName,
+                            std::span<char> buf) const override;
 };
 
 // Unique id field

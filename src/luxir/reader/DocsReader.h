@@ -157,7 +157,7 @@ public:
   }
 
   Range tail() const {
-    auto length = std::min(bytes, maxEntries() * sizeof(Bitmap::BucketDescriptor) + sizeof(uint16_t));
+    uint64_t length = std::min<uint64_t>(bytes, maxEntries() * sizeof(Bitmap::BucketDescriptor) + sizeof(uint16_t));
     return {bytes - length, length};
   }
 

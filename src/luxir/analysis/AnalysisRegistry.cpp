@@ -15,6 +15,7 @@ struct AnalysisRegistry::Preset {
   std::string json;
   std::pmr::monotonic_buffer_resource arena;
   api::AnalyzerDef def;
+  std::shared_ptr<const Analyzer> compiled;
 };
 
 AnalysisRegistry::AnalysisRegistry() { registerBuiltins(); }
@@ -141,6 +142,17 @@ const api::AnalyzerDef* AnalysisRegistry::findAnalyzer(std::string_view name) co
   return it == analyzers.end() ? nullptr : &it->second->def;
 }
 
+const std::shared_ptr<const Analyzer>& AnalysisRegistry::compiledAnalyzer(std::string_view name) const {
+  static const std::shared_ptr<const Analyzer> none;
+  if (!isFrozen) return none;
+  auto it = analyzers.find(name);
+  return it == analyzers.end() ? none : it->second->compiled;
+}
+
+std::string AnalysisRegistry::unknownAnalyzerMessage(std::string_view name) const {
+  return "unknown analyzer '" + std::string(name) + "'; valid analyzers: " + joined(analyzerNames());
+}
+
 std::vector<std::string> AnalysisRegistry::tokenizerNames() const { return keysOf(tokenizers); }
 std::vector<std::string> AnalysisRegistry::filterNames() const { return keysOf(filters); }
 std::vector<std::string> AnalysisRegistry::charFilterNames() const { return keysOf(charFilters); }
@@ -152,10 +164,9 @@ void AnalysisRegistry::freeze() {
   // register one) fails startup here rather than at the first schema using it.
   for (const auto& [name, preset] : analyzers) {
     try {
-      const api::AnalyzerDef& def = preset->def;
-      if (def.tokenizer) makeTokenizer(*def.tokenizer);
-      for (const auto& c : def.char_filters) makeCharFilter(c);
-      for (const auto& f : def.filters) makeFilter(f);
+      api::AnalyzerDef named;
+      named.name = name;
+      preset->compiled = Analyzer::compile(named, *this);
     } catch (const std::invalid_argument& e) {
       throw std::invalid_argument("analyzer '" + name + "': " + e.what());
     }

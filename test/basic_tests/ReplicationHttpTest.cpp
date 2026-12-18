@@ -315,7 +315,7 @@ TEST_F(ReplicationHttpTest, expiryBudgetAndInstalledStats) {
   EXPECT_EQ(410, get(fileUrl(*first, first->files.front().name)).result_int());
   registry.setPolicy({60s, UINT64_MAX});
   first = snapshot();
-  ASSERT_TRUE(h->index(flatdoc("id", "b"), UpdateMessage::COMMIT, false, 1).success);
+  ASSERT_TRUE(h->index(flatdoc("id", "b"), UpdateMessage::COMMIT, 1).success);
   registry.setPolicy({60s, 0});
   EXPECT_EQ(410, get(fileUrl(*first, first->files.front().name)).result_int());
   auto current = snapshot();
@@ -358,7 +358,7 @@ TEST_F(ReplicationHttpTest, slowDownloadSurvivesMerge) {
   response.body_limit(32 * 1024 * 1024);
   http::read_header(stream, buffer, response);
   ASSERT_EQ(200, response.get().result_int());
-  ASSERT_TRUE(h->index(flatdoc("id", "large", "payload", "replacement"), UpdateMessage::COMMIT, false, 1).success);
+  ASSERT_TRUE(h->index(flatdoc("id", "large", "payload", "replacement"), UpdateMessage::COMMIT, 1).success);
   auto& registry = h->collection().getShard()->getSnapshots();
   EXPECT_GT(registry.stats().retainedBytes, 0u);
   EXPECT_EQ(206, download(*first, file.name, "bytes=0-127").result_int());
@@ -391,7 +391,7 @@ TEST_F(ReplicationHttpTest, pausedCachedTransferKeepsPinsAndOriginalLeaseUntilFi
   ASSERT_EQ(200, response.get().result_int());
   EXPECT_GT(cache->pins(), 0u);
   EXPECT_FALSE(cache->released());
-  ASSERT_TRUE(h->index(flatdoc("id", "large", "payload", "replacement"), UpdateMessage::COMMIT, false, 1).success);
+  ASSERT_TRUE(h->index(flatdoc("id", "large", "payload", "replacement"), UpdateMessage::COMMIT, 1).success);
   cache->discard();
   EXPECT_GT(cache->pins(), 0u);
   EXPECT_EQ(200, get("/health").result_int());
@@ -421,8 +421,8 @@ TEST_F(ReplicationHttpTest, wholeFileOverCacheCapFailsWithoutBypass) {
   cache->install();
   auto response = get(fileUrl(*first, file.name));
   EXPECT_EQ(500, response.result_int());
-  EXPECT_NE(std::string::npos, response.body().find("cache resource exhausted"));
-  EXPECT_NE(std::string::npos, response.body().find("budget=4194304"));
+  // The cache's diagnostics go to the server log.
+  EXPECT_NE(std::string::npos, response.body().find("internal error (ref")) << response.body();
   EXPECT_TRUE(waitForTransferRelease(*cache));
 }
 
@@ -437,7 +437,7 @@ TEST_F(ReplicationHttpTest, deleteAbortsStalledReader) {
 
 TEST_F(ReplicationHttpTest, budgetEvictionAbortsStalledReader) {
   stalledTransfer([&](const auto&) {
-    ASSERT_TRUE(h->index(flatdoc("id", "large", "payload", "replacement"), UpdateMessage::COMMIT, false, 1).success);
+    ASSERT_TRUE(h->index(flatdoc("id", "large", "payload", "replacement"), UpdateMessage::COMMIT, 1).success);
     h->collection().getShard()->getSnapshots().setPolicy({60s, 0});
   });
 }
@@ -735,7 +735,14 @@ TEST_F(ReplicationHttpTest, createSchemaAndSearchReturnPublicationTokens) {
   EXPECT_EQ(initial, collection->getShard()->requireIndexWriter()->initialCommit());
   auto reader = collection->getReaderManager().getReader(0);
   CollectionHelper helper(*node, "tokens");
-  ASSERT_TRUE(helper.index(flatdoc("id", "new"), UpdateMessage::COMMIT).success);
+  {
+    // The commit's reader fails to open, so a tolerant search keeps the old one.
+    Signal::listen("indexReaderPreparing", [](void*, void*, void*) -> void* {
+      throw std::runtime_error("injected publication open failure");
+    });
+    auto unlisten = scope_guard([] { Signal::unlisten("indexReaderPreparing"); });
+    ASSERT_TRUE(helper.index(flatdoc("id", "new"), UpdateMessage::COMMIT).success);
+  }
   auto search = get("/collections/tokens/_search?freshness_ms=60000");
   ASSERT_EQ(200, search.result_int()) << search.body();
   ASSERT_FALSE(glz::read_json(result, search.body()));

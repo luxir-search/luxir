@@ -285,18 +285,21 @@ the facet's `limit: 10` returns up to ten categories.
 
 | Field | Meaning |
 |---|---|
-| `field` | Field to group. Required. |
+| `field` | Field to group. Required unless `sources` is set. |
 | `limit` | Maximum returned buckets. Default `5`; `-1` returns all. |
 | `mincount` | Drop buckets below this count. |
 | `missing` | Also return the count of documents with no value in the field. |
-| `sort` | Sort buckets by one of the facet's metric sub-operations: a one-element list such as `["name desc"]` or `["name asc"]`. Default: count descending. |
+| `sort` | Bucket order: a list of keys, each `_count`, `_key` (the bucket value), or a metric sub-operation name, with `asc` (default) or `desc`. See [Bucket order and paging](#bucket-order-and-paging). Default: count descending. |
 | `ops` | Per-bucket sub-facets, metrics, or `top_docs` / `fusion` lists. |
 | `selected` | Values that refine the result set and stay visible as buckets. See [Multi-select navigation](#multi-select-navigation). |
 | `selection_mode` | `any` (default) or `all`: match any selected value, or require every one. |
-| `term_filter` | String and ID fields only. Restricts which terms can become buckets; counts stay exact. See [Filtering bucket terms](#filtering-bucket-terms). |
+| `term_filter` | Restricts which values can become buckets; counts stay exact. Numeric, boolean, and date fields accept only `include` and `exclude`. See [Filtering bucket terms](#filtering-bucket-terms). |
+| `after` | Start the page after this bucket value. Requires `sort` to begin with `_key`. |
+| `other_count` | Also return `other_count`, the summed counts of the values left off the page. |
+| `sources` | Bucket by a tuple of fields instead of one field. See [Composite buckets](#composite-buckets). |
 
-String and ID facets return buckets in count-descending order, with bucket
-value ascending as a deterministic tie break. Default bucket counts are
+By default buckets return in count-descending order, with bucket value
+ascending as a deterministic tie break. Default bucket counts are
 document counts in either [multi-valued mode](schema.md#multi-valued-modes).
 `mincount: 0` includes values that exist in the collection but have zero
 matches in the current result set, which keeps a sidebar stable while the user
@@ -333,6 +336,91 @@ should be bucketed rather than enumerated.
 A string facet needs indexed terms and a column. Facets return the term as
 stored. For fields with multiple representations, see
 [Field variants](#field-variants).
+
+### Bucket order and paging
+
+`sort` lists the keys that order the buckets. `_count` is the bucket count,
+`_key` the bucket value, and any other name a metric sub-operation (see
+[Expression metrics](#expression-metrics)). Each key may appear once; a later
+key breaks ties of the earlier ones, and value ascending breaks any tie left.
+Values are unique, so keys after `_key` never decide and are ignored.
+Strings order by their indexed bytes, numbers, dates, and booleans by value.
+
+```json
+{"field": "category_s", "limit": 10, "sort": ["_count asc", "_key desc"]}
+```
+
+The count-descending default can stop reading counts as soon as the page is
+certain; other orders read every counted value. `mincount: 0` zero-count
+buckets compete for the page in any order, so `_count asc` returns them first.
+
+To walk all values in value order, sort by `_key` and pass the last value of
+the previous page as `after`. The next page holds the values after it in the
+sort direction; the value itself need not exist, and a value past the last
+one returns an empty page. `after` is coerced like a `selected` value, and
+must be exactly one value of the field: a text value that analyzes to no term
+or to several is a request error.
+
+```json
+{"field": "category_s", "limit": 100, "sort": ["_key"], "after": "classic"}
+```
+
+A page in value order of a string field, or of a numeric, boolean, or date
+field with `index: "match"`, is read from the term dictionary: the facet
+starts at `after` and counts the values it passes, one at a time, until the
+page is full. A page then costs about what it skips over (values with no
+match in the result set), not the field's number of values, and a later page
+costs no more than the first. When the result set is so small that most
+values have no match in it, counting the result set is cheaper, and the
+facet switches to it once the walk would cost more. Value-ordered pages with
+`other_count`, with metric sort keys, or over text fields count the whole
+result set.
+
+Range and query facets have a fixed bucket order (by bound, and as listed)
+and no `after`; they return every bucket, and `mincount` drops empty ones.
+
+`other_count: true` adds `other_count` to the result: the summed counts of
+the values that could be buckets but are not on the page. Values that pass
+`term_filter` and `after` count at any count, including those below
+`mincount`, while selected buckets appended after the page are counted as
+other. With `missing`, documents without a value are not part of it. The
+count-descending default skips some shortcuts when `other_count` is set, as
+it must read every count.
+
+### Composite buckets
+
+`sources` buckets documents by a tuple of keys, one per source, for paging
+through every combination in key order. Each source names a single-valued
+field with a column (a string, ID, numeric, boolean, or date field); `order`
+`desc` sorts that key descending. `interval` (with optional `offset`) turns a
+numeric or date source into histogram keys: the key of a value is
+`offset + k * interval`, the lower bound of the bucket holding it, in field
+units (DATE ticks, UTC; INT and DATE take whole numbers).
+
+```json
+{"field_facet": {
+  "limit": 100,
+  "sources": [{"field": "brand_s"}, {"field": "price_i", "interval": 10, "order": "desc"}],
+  "after": ["acme", 40],
+  "ops": {"rating": "avg(rating_d)"}
+}}
+```
+
+`bucket_ids` holds one array per bucket, the keys in source order. Buckets
+order by the first source, then the next, each in its own direction. To page,
+send the last bucket's array as `after`: the page holds the tuples after it.
+A document without a value in a source is left out, unless that source sets
+`missing_bucket: true`, which gives it a `null` key, first ascending and last
+descending; `after` then takes `null` for that key.
+
+`limit`, `mincount` (positive), and `ops` apply to the tuple buckets. With
+the default `mincount` the facet keeps only the page while it reads the
+result set, so memory does not grow with the number of combinations; a
+larger `mincount` counts every combination after `after` first. `sort`,
+`missing`, `selected`, `term_filter`, `other_count`, and distinct counts are
+not supported with `sources`, and calendar intervals are not available (use a
+fixed `interval`, or a range facet with `calendar_gap`). A composite facet
+reads every document of the result set on each page.
 
 ### Filtering bucket terms
 
@@ -383,7 +471,9 @@ The filter changes only the ordinary buckets:
 - `selected` buckets are always returned, whether or not they pass the filter.
 - Sub-operations and nested facets run on the buckets that pass.
 
-`term_filter` is rejected on numeric, boolean, date, and text fields.
+Numeric, boolean, and date fields accept `include` and `exclude` only; their
+values are strings coerced as the field's query values, such as `"42"` or a
+date string. `term_filter` is rejected on text fields.
 
 ## Expression metrics
 
@@ -394,12 +484,36 @@ shortest form is a bare expression string in an operation position:
 "average_price": "avg(price_f)"
 ```
 
-The aggregates are `avg`, `sum`, `min`, `max`, `cardinality`, `percentile`, and
-`percentile_rank`. Their value arguments use the same expression language as
-[sort expressions](searching.md#sorting):
+The aggregates are `avg`, `sum`, `min`, `max`, `value_count`, `cardinality`,
+`percentile`, and `percentile_rank`. Their value arguments use the same expression
+language as [sort expressions](searching.md#sorting):
 arithmetic, parentheses, `def`, unary math, and per-document array reducers.
-`sum(count(field))` counts values, like Elasticsearch `value_count`, for
-numeric, boolean, date, STRING, ID and GEO_POINT fields alike.
+
+`value_count(field)` counts values like Elasticsearch `value_count`, for
+numeric, boolean, date, IP, decimal, STRING, ID and GEO_POINT fields alike: a
+multi-valued document adds each of its values and a document without the
+field adds nothing. Repeats within one document follow Elasticsearch too: a
+STRING, ID or IP field counts each distinct value of a document once
+(Elasticsearch keeps `keyword` and `ip` values as a sorted set), while numeric,
+boolean, date and GEO_POINT fields count every repeat. A
+[set](schema.md#multi-valued-modes) already holds a repeated value once; an
+array keeps repeats, so `["a", "a"]` in a STRING or IP array counts 1. A nested
+row is its own document. A NaN in a FLOAT or DOUBLE field is not a value. The
+count is an int64 and is `0`, not null, when nothing matches. On a bare field
+other than a STRING, ID or IP array it reads only how many values each document
+holds, never the values: a whole segment answers from metadata, and a filter or
+deletes intersect the field's documents or walk their value ranks. A FLOAT or
+DOUBLE segment that holds NaN reads its values instead, and a STRING, ID or IP
+array reads each document's values to find the distinct ones. Either way it
+joins the fused per-facet column pass beside `avg`, `sum`, `min`, and `max`.
+Over any other expression it counts the present values the expression yields
+per document.
+
+`sum(count(field))` counts every stored value of a bare field, repeats
+included: `["a", "a"]` counts 2. It runs as a native value count that reads only
+each document's value count, so it also joins the fused column pass; like
+`value_count` it is `0`, not null, when no document matches. Any other `count()`
+argument (`sum(count(price_i * 2))`) is evaluated per document.
 A composite metric is a single expression:
 
 ```json
@@ -489,9 +603,10 @@ Sort a field facet by one of its metrics:
 ```
 
 Field facet `sort` names a sort-capable metric operation of that facet; `asc`
-and `desc` are both supported. `percentile_rank` supports metric sorting. A
-bucket whose metric is missing or failed sorts last either way. See
-[Limits](#limits) for restrictions.
+and `desc` are both supported, and further keys (another metric, `_count`, or
+`_key`) break ties. `percentile_rank` supports metric sorting. A bucket whose
+metric is missing or failed sorts last either way. See [Limits](#limits) for
+restrictions.
 
 The typing rules:
 
@@ -547,6 +662,28 @@ sibling metrics that use exactly the same sketches share them too: `p50`,
 allocations count against the request memory limit. `percentile_rank` uses
 two counters and is exact regardless of the number of values.
 
+Sibling metrics over the same documents whose inputs are bare numeric
+columns, or `sum(count(field))` of one, read each column they share in one
+pass: `sum(count(x))`, `min(x)`, `max(x)`, `avg(x)` and `sum(x)` walk `x`
+once instead of five times. Metrics a segment's stored column summary can
+answer on its own, such as `min` and `max` over every document, still take
+that shortcut first, and over a filtered domain a block of 512 values wholly
+inside it is read from its summary by the metrics that can use one and decoded
+once for the others. This applies at the request root, under a document
+list (with or without a query or filters), to metrics with the same `domain`,
+and under query facets. Results and failures stay per metric.
+
+Below field and range facets, metrics whose inputs are bare single-valued
+numeric columns (or `sum(count(field))` of one) are computed in the facet's
+own counting pass rather than over a document set per returned bucket. Every
+such metric of the facet shares one read of each column per batch of
+documents. Range facets and date histograms do this for every bucket. Field
+facets do it when the page holds much of the facet: an integer field with no
+`limit`, a sort by a metric, or values spanning at most four pages of the
+`limit`; a string field with at most 256 values within four pages of the
+`limit`. Other metrics, such as expression inputs or sketches, still run over
+each returned bucket's documents.
+
 ## Nested facets
 
 Facets can contain other facets. Each sub-facet
@@ -591,6 +728,18 @@ sees only the documents in its parent bucket:
 
 Nesting is not limited to one level, and metrics sit beside sub-facets in the
 same `ops` map.
+
+Sub-ops that are not computed during the parent's own counting pass run after
+the parent selects its buckets. When the request runs in parallel (the
+default) and the buckets hold enough documents to pay for it, metrics run
+concurrently across segments and ranges of buckets, and leaf sub-facets run
+concurrently across segments. Results match a serial run exactly: a metric whose
+result depends on the order of its segments, such as a floating-point sum, is
+computed per segment and merged in segment order. `max_parallel: 1` runs them
+serially, and so does a request near its memory limit. A sub-op with sub-ops of
+its own, one that needs every segment at once (such as `top_docs`), or a metric
+with its own `domain` keeps its level serial, while their own children may still
+run in parallel.
 
 ## Top documents per bucket
 
@@ -752,7 +901,7 @@ float, double, or date field:
 | `missing` | Also return the count of documents with no value. |
 | `ops` | Per-bucket metrics, nested facets, or `top_docs`. |
 | `selected` | Lower fences of buckets that refine the result set. EXPLICIT only. See [Multi-select navigation](#multi-select-navigation). |
-| `time_zone` | DATE time zone for offset-less bounds and fixed or calendar stepping; empty inherits the request's. |
+| `time_zone` | DATE time zone for offset-less bounds and fixed or calendar stepping; empty inherits the request's. Ignored for `local_date` fields, which bucket in the UTC calendar. |
 
 Buckets return in lower-bound order; the default `mincount: 0` includes zero
 counts. With EXPLICIT bounds, the first fence is `start` and the last is
@@ -778,6 +927,8 @@ step per run rather than one per value. This holds for explicit and `data`
 bounds alike. Filtered facets, sub-operation facets and segments with deleted
 documents get this when the field has one stored value in every
 document of the segment; other shapes, and distinct counts, walk documents.
+Metrics computed in the counting pass take such a run's documents as one
+batch, with no bucket lookup per document.
 
 ### Data-derived bounds
 
@@ -1146,9 +1297,11 @@ primary, the bare field name counts words without needing `__self`.
 ## Limits
 
 - Facets cannot yet sort by metrics containing `cardinality` or `percentile`.
-- Field facet sorting takes one key, which must be a metric operation of that facet.
-  Custom count or bucket-value sort orders are not yet supported; omit `sort`
-  for the default count order.
+- Metric sort keys are not supported with distinct counts (`count_distinct`
+  or `count_unit: groups`); `_count` and `_key` are.
+- Range and query facets have no `sort` or `after`.
+- Composite sources must be single-valued fields with a column; histogram
+  sources take a fixed `interval` only.
 - `selected` is not accepted at the root of a full-form request, under a
   `fusion`, or on a nested facet.
 - Range facets may generate at most 100,000 buckets. With sub-operations,

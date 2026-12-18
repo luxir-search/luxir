@@ -44,7 +44,8 @@ and libm remain dynamic.
 Cross builds use the linker supplied by the toolchain. Native builds retain
 automatic selection of a faster host linker.
 
-The vcpkg manifest and overlay ports are shared with native builds. The ARM64
+The vcpkg manifest and overlay ports are shared with native builds, including
+the OpenSSL libcurl dependency and its asynchronous DNS resolver for S3. The ARM64
 triplet builds Release libraries only; native protobuf/gRPC tools have a
 separate host triplet. Like vcpkg's own Linux toolchain, the triplet compiles
 dependencies with `-fPIC`. Luxir itself keeps the compiler's default PIE code,

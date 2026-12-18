@@ -14,7 +14,7 @@ namespace luxir {
 
 std::shared_ptr<ReadIOPool> FSReadContext::pool() {
   std::lock_guard lock(mutex);
-  if (!ioPool) ioPool = std::make_shared<ReadIOPool>(4, 128);
+  if (!ioPool) ioPool = std::make_shared<ReadIOPool>(4);
   return ioPool;
 }
 

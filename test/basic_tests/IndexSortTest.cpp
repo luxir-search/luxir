@@ -411,7 +411,7 @@ TEST_P(IndexSortEquivalenceTest, randomizedResultsMatchUnsortedCollection) {
       int i = next > 0 && rng.rint(4) == 0 ? (int)rng.rint(next) : next++;
       batch.push_back(randomDoc(rng, i));
     }
-    for (auto* helper : both) ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT, true).success);
+    for (auto* helper : both) ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT).success);
   };
   auto deleteSome = [&](int count) {
     std::vector<std::string> ids;
@@ -563,7 +563,7 @@ TEST_F(IndexSortTest, finishedRowsVerifyThePrefixBeforeSwap) {
     CollectionHelper::UpdateBuilder force;
     auto result = h->submit(force.commit(true, 1));
     EXPECT_FALSE(result.success);
-    EXPECT_NE(std::string::npos, result.error_message.find("violates planned index sort"));
+    EXPECT_NE(std::string::npos, result.error_message.find("see server log"));
     EXPECT_EQ(original, readDurableIndexInfo(dir)->segments[0].seg_id);
   }
   forceMerge(*h);
@@ -719,7 +719,7 @@ TEST_F(IndexSortTest, laterKeysBreakTiesAndMissingGoesFirstOrLast) {
       if (rows[i].b) doc.push_back({"b_f", *rows[i].b});
       batch.push_back(doc);
     }
-    ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT, true).success);
+    ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT).success);
   }
   EXPECT_EQ((std::vector<std::string>{"", ""}), recordedSorts(*helper));
   forceMerge(*helper);
@@ -738,11 +738,11 @@ TEST_F(IndexSortTest, stringKeyOrdersByTermAcrossSources) {
   ASSERT_TRUE(helper->indexAll({flatdoc("id", "s0", "name_s", "pear", "n_i", (int64_t)1),
                                 flatdoc("id", "s1", "name_s", "apple", "n_i", (int64_t)1),
                                 flatdoc("id", "s2", "n_i", (int64_t)9)},
-                               UpdateMessage::COMMIT, true).success);
+                               UpdateMessage::COMMIT).success);
   ASSERT_TRUE(helper->indexAll({flatdoc("id", "s3", "name_s", "banana", "n_i", (int64_t)1),
                                 flatdoc("id", "s4", "name_s", "apple", "n_i", (int64_t)5),
                                 flatdoc("id", "s5", "name_s", "zebra", "n_i", (int64_t)1)},
-                               UpdateMessage::COMMIT, true).success);
+                               UpdateMessage::COMMIT).success);
   EXPECT_EQ((std::vector<std::string>{"", ""}), recordedSorts(*helper));
   forceMerge(*helper);
   std::vector<std::string> order;
@@ -754,7 +754,7 @@ TEST_F(IndexSortTest, stringKeyOrdersByTermAcrossSources) {
   ASSERT_TRUE(helper->indexAll({flatdoc("id", "s6", "name_s", "ant", "n_i", (int64_t)2),
                                 flatdoc("id", "s7", "name_s", "ant", "n_i", (int64_t)1),
                                 flatdoc("id", "s8", "name_s", "bee", "n_i", (int64_t)7)},
-                               UpdateMessage::COMMIT, true).success);
+                               UpdateMessage::COMMIT).success);
   EXPECT_EQ((std::vector<std::string>{"name_s,n_i:desc", "name_s,n_i:desc"}), recordedSorts(*helper));
 
 }
@@ -793,7 +793,7 @@ TEST_F(IndexSortTest, sortednessIsRecordedAtFlushAndMerge) {
   auto flush = [&](std::vector<int64_t> keys) {
     std::vector<Doc> batch;
     for (int64_t key : keys) batch.push_back(flatdoc("id", "f" + std::to_string(next++), "ts_i", key));
-    ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT, true).success);
+    ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT).success);
   };
   flush({9, 7, 7, 3});
   flush({1, 5, 2});
@@ -897,7 +897,7 @@ TEST_F(IndexSortTest, fullScratchGetsOneIdleRecheckAndForceCanRetry) {
     setSchema(h, R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
     auto w = h.getIndexWriter();
     ASSERT_TRUE(h.indexAll({flatdoc("id","hi","ts_i",2,"body_t","higher"),
-                            flatdoc("id","lo","ts_i",1,"body_t","lower")}, UpdateMessage::COMMIT, true).success);
+                            flatdoc("id","lo","ts_i",1,"body_t","lower")}, UpdateMessage::COMMIT).success);
     w->testDrain();
     std::atomic<int> failures = 0;
     bool recovered = false;
@@ -947,7 +947,7 @@ TEST_F(IndexSortTest, idleSortPassConvergesUnsortedSegments) {
   auto flush = [&](std::vector<int64_t> keys) {
     std::vector<Doc> batch;
     for (int64_t key : keys) batch.push_back(flatdoc("id", "p" + std::to_string(next++), "ts_i", key));
-    ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT, true).success);
+    ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT).success);
   };
   auto waitForMerges = [&] {
     CollectionHelper::UpdateBuilder request;
@@ -990,7 +990,7 @@ TEST_F(IndexSortTest, idleSortPassConvergesUnsortedSegments) {
   IndexWriter::sortPassIdleMs = -1;
   auto single = collection("isort_single", R"j("index_sort":{"keys":[{"field":"ts_i"}]})j");
   ASSERT_TRUE(single->indexAll({flatdoc("id", "a", "ts_i", (int64_t)2), flatdoc("id", "b", "ts_i", (int64_t)1)},
-                               UpdateMessage::COMMIT, true).success);
+                               UpdateMessage::COMMIT).success);
   EXPECT_EQ(std::vector<std::string>{""}, recordedSorts(*single));
   forceMerge(*single);
   EXPECT_EQ(std::vector<std::string>{"ts_i"}, recordedSorts(*single));
@@ -1507,7 +1507,7 @@ TEST_F(IndexSortTest, forceReportsResidentRunRefusalOnRam) {
   setSchema(h, R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
   std::vector<Doc> docs;
   for (int i = 4096; i; --i) docs.push_back(flatdoc("id",std::to_string(i),"ts_i",i));
-  ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT, true).success);
+  ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
   h.getIndexWriter()->testDrain();
   node.getIndexRamBudget().setTotalBytes(48000);
   CollectionHelper::UpdateBuilder req;
@@ -1744,10 +1744,10 @@ TEST_F(IndexSortTest, monotonePermutationTakesConcatenatingMerge) {
   for (int s = 0; s < 3; s++) {
     std::vector<Doc> batch;
     for (int i = 0; i < 5; i++) batch.push_back(flatdoc("id", "m" + std::to_string(s * 5 + i), "ts_i", (int64_t)(s * 5 + i)));
-    ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT, true).success);
+    ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT).success);
   }
   // Without a value: last, also after the merge.
-  ASSERT_TRUE(helper->index(flatdoc("id", "none"), UpdateMessage::COMMIT, true).success);
+  ASSERT_TRUE(helper->index(flatdoc("id", "none"), UpdateMessage::COMMIT).success);
   CollectionHelper::UpdateBuilder request;
   request.commit(true, 1);
   ASSERT_TRUE(helper->submit(request).success);
@@ -1851,7 +1851,7 @@ TEST_F(IndexSortTest, deletesDuringReorderingMergeMapThroughPermutation) {
   ASSERT_EQ(std::future_status::ready, atDiff[1].get_future().wait_for(10s));
   update = std::async(std::launch::async, [&] {
     CollectionHelper::UpdateBuilder request;
-    return helper->submit(request.add(doc("swap", 11, "replacement")).overwrite().remove("dropB").commit());
+    return helper->submit(request.add(doc("swap", 11, "replacement")).remove("dropB").commit());
   });
   ASSERT_EQ(std::future_status::ready, update.wait_for(10s));
   auto replacement = update.get();
@@ -1889,7 +1889,7 @@ TEST_F(IndexSortTest, reorderingPreservesPhraseMatchesAndScores) {
       batch.push_back(flatdoc("id", "d" + std::to_string(next), "seq_i", (int64_t)next,
                               "ts_i", (int64_t)rng.rint(50), "body_t", body));
     }
-    for (auto* helper : {plain.get(), sorted.get()}) ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT, true).success);
+    for (auto* helper : {plain.get(), sorted.get()}) ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT).success);
   }
   forceMerge(*plain);
   forceMerge(*sorted);
@@ -2283,7 +2283,7 @@ TEST_F(IndexSortTest, storedFieldsCopyRunsAndScratchTheRest) {
                               "note_t", "note " + words(rng, 10, 40, 25)));
       next++;
     }
-    for (auto* helper : {plain.get(), sorted.get()}) ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT, true).success);
+    for (auto* helper : {plain.get(), sorted.get()}) ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT).success);
   };
   auto range = [](int64_t from, int64_t to, bool shuffled, Rng& rng) {
     std::vector<int64_t> keys;
@@ -2528,7 +2528,7 @@ TEST_F(IndexSortTest, arrayOrdsFromSingleValuedDocIdIndexedSource) {
       if (!tags.empty()) doc.push_back({"tags_sa", tags});
       batch.push_back(doc);
     }
-    for (auto* helper : {plain.get(), sorted.get()}) ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT, true).success);
+    for (auto* helper : {plain.get(), sorted.get()}) ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT).success);
   }
   {
     auto reader = sorted->getIndexWriter()->snapshots.readers.getReader();
@@ -2557,7 +2557,7 @@ TEST_F(IndexSortTest, sourcesWithoutTheKeyColumnGoLast) {
   auto plain = collection("isort_kplain", "");
   auto sorted = collection("isort_ksorted", R"j("index_sort":{"keys":[{"field":"k_i"}]})j");
   auto ingest = [&](std::vector<Doc> batch) {
-    for (auto* helper : {plain.get(), sorted.get()}) ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT, true).success);
+    for (auto* helper : {plain.get(), sorted.get()}) ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT).success);
   };
   ingest({flatdoc("id", "s0", "seq_i", (int64_t)0), flatdoc("id", "s1", "seq_i", (int64_t)1)});
   ingest({flatdoc("id", "n0", "seq_i", (int64_t)2), flatdoc("id", "n1", "seq_i", (int64_t)3)});
@@ -2587,7 +2587,7 @@ TEST_F(IndexSortTest, changedIndexSortReordersTheNextMerge) {
       batch.push_back(flatdoc("id", "d" + std::to_string(next), "ts_i", (int64_t)rng.rint(1000),
                               "r_i", (int64_t)rng.rint(1000)));
     }
-    ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT, true).success);
+    ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT).success);
   };
   ingest();
   ingest();
@@ -2625,7 +2625,7 @@ TEST_F(IndexSortTest, reorderedSegmentSizeMatchesPresortedIngest) {
       std::vector<Doc> batch;
       for (int i = b; i < b + BATCH; i++) batch.push_back(docs[order[i]]);
       bool last = (b + BATCH) % PER_SEGMENT == 0;
-      ASSERT_TRUE(helper.indexAll(batch, last ? UpdateMessage::COMMIT : UpdateMessage::NO_COMMIT, true).success);
+      ASSERT_TRUE(helper.indexAll(batch, last ? UpdateMessage::COMMIT : UpdateMessage::NO_COMMIT).success);
     }
     forceMerge(helper);
   };
@@ -2768,7 +2768,7 @@ TEST_F(IndexSortTest, sortPassSkipsUnsortableSegmentsAcrossRestart) {
     ASSERT_TRUE(helper->submit(input).success);
   }
   ASSERT_TRUE(helper->indexAll({flatdoc("id", "p0", "rank_i", (int64_t)5), flatdoc("id", "p1", "rank_i", (int64_t)3)},
-                               UpdateMessage::COMMIT, true).success);
+                               UpdateMessage::COMMIT).success);
   auto converged = [&] { return recordedSorts(*helper) == std::vector<std::string>{"", "", "rank_i"}; };
   for (int i = 0; i < 400 && !converged(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(25));
   ASSERT_TRUE(converged());
@@ -2796,7 +2796,7 @@ TEST_F(IndexSortTest, reopenedWriterWaitsTheIdleTimeBeforeASortPass) {
   auto& helper = restart.helper;
   setSchema(*helper, R"({"index_sort":{"keys":[{"field":"ts_i"}]}})");
   ASSERT_TRUE(helper->indexAll({flatdoc("id", "a", "ts_i", (int64_t)2), flatdoc("id", "b", "ts_i", (int64_t)1)},
-                               UpdateMessage::COMMIT, true).success);
+                               UpdateMessage::COMMIT).success);
   auto original = readDurableIndexInfo(helper->getIndexWriter()->dir)->segments.front().seg_id;
   SignalGate publication("submitMergePublication", 0);
   IndexWriter::sortPassIdleMs = 40;
@@ -3049,7 +3049,7 @@ TEST_F(IndexSortTest, doubleKeysWithNanAndSignedZeroMatchUnsortedCollection) {
       batch.push_back(doc);
     }
     for (auto* helper : {plain.get(), sorted.get()}) {
-      ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT, true).success);
+      ASSERT_TRUE(helper->indexAll(batch, UpdateMessage::COMMIT).success);
     }
   }
   auto requests = [] {

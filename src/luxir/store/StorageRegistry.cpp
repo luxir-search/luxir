@@ -7,6 +7,8 @@
 
 #include "luxir/api/build.h"
 #include "luxir/store/cache/CacheDirFactory.h"
+#include "luxir/store/object/ObjectDirectory.h"
+#include "luxir/store/object/S3ObjectStore.h"
 
 namespace luxir {
 
@@ -49,8 +51,8 @@ std::string joined(const std::vector<std::string>& list) {
 
 }  // namespace
 
-StorageOptions::StorageOptions(const StoreConfig& config) {
-  for (const auto& [component, options] : config.options) {
+StorageOptions::StorageOptions(const ComponentOptions& settings) {
+  for (const auto& [component, options] : settings) {
     auto& map = components[component];
     for (const auto& [key, text] : options) {
       auto* val = api::build::mapSlot(map.fields, options.size(), api::build::arenaStr(arena, key), arena);
@@ -99,13 +101,36 @@ std::unique_ptr<DirectoryFactory> StorageRegistry::makeLayer(std::string_view na
   return it->second(std::move(inner), ctx);
 }
 
+S3Options readS3Options(const ParamReader& params) {
+  S3Options options;
+  options.endpoint = params.getString("endpoint");
+  options.region = params.getString("region", options.region);
+  options.bucket = params.getString("bucket");
+  options.pathStyle = params.getBool("path-style", options.pathStyle);
+  auto positive = [&](std::string_view key, int64_t fallback) {
+    auto value = params.getInt(key, fallback);
+    if (value <= 0 || value > INT32_MAX) params.fail(key, "must be a positive 32-bit integer");
+    return value;
+  };
+  options.activeTransfers = (uint32_t)positive("active-transfers", options.activeTransfers);
+  options.uploadTransfers = (uint32_t)positive("upload-transfers", options.uploadTransfers);
+  options.uploadTimeout = std::chrono::milliseconds(positive("upload-timeout-ms", options.uploadTimeout.count()));
+  options.maxAttempts = (uint32_t)positive("max-attempts", options.maxAttempts);
+  options.timeout = std::chrono::milliseconds(positive("timeout-ms", options.timeout.count()));
+  options.stallTimeout = std::chrono::seconds(positive("stall-timeout-s", options.stallTimeout.count()));
+  options.connectTimeout = std::chrono::milliseconds(positive("connect-timeout-ms", options.connectTimeout.count()));
+  return options;
+}
+
 void registerBuiltinStorage(StorageRegistry& registry) {
   registry.addLayer("cache", [](std::unique_ptr<DirectoryFactory> inner, const StorageContext& ctx) {
     auto bytes = ctx.params.getBytes("bytes", 0);
     auto pins = ctx.params.getBytes("request-pin-bytes", 0);
     if (!bytes) ctx.params.fail("bytes", "must be positive (required when the cache layer is enabled)");
+    auto gap = ctx.params.getBytes("merge-gap-bytes", 0);
+    if (gap > (1ULL << 30)) ctx.params.fail("merge-gap-bytes", "must be at most 1GiB");
     return std::make_unique<CacheDirFactory>(std::move(inner), bytes, pins,
-        ctx.params.getBool("headroom", true), ctx.params.getBytes("headroom-reserve-bytes", 0));
+        ctx.params.getBool("headroom", true), ctx.params.getBytes("headroom-reserve-bytes", 0), gap);
   });
   registry.addBackend("ram", [](const StorageContext& ctx) -> std::unique_ptr<DirectoryFactory> {
     if (ctx.config.read_only) {
@@ -118,6 +143,21 @@ void registerBuiltinStorage(StorageRegistry& registry) {
   });
   registry.addBackend("fs", [](const StorageContext& ctx) -> std::unique_ptr<DirectoryFactory> {
     return std::make_unique<FSDirFactory>(ctx.config.store.data_dir, ctx.config.read_only);
+  });
+  registry.addBackend("s3", [](const StorageContext& ctx) {
+    auto options = readS3Options(ctx.params);
+    bool write = ctx.params.getBool("write", false);
+    if (write && (ctx.config.read_only || !ctx.config.replication.source.empty() || ctx.config.bucket_sync.enabled())) {
+      throw std::invalid_argument("direct object writing cannot be combined with read-only, following, or bucket sync");
+    }
+    if (write && (ctx.config.node.id.empty() || ctx.config.node.random)) {
+      throw std::invalid_argument("direct object writing requires a stable node.id");
+    }
+    auto store = std::make_shared<S3ObjectStore>(std::move(options));
+    auto prefix = std::string(ctx.params.getString("prefix"));
+    if (!write) return std::make_unique<ObjectDirFactory>(store, "s3", store->nameSpace(), std::move(prefix));
+    return std::make_unique<ObjectDirFactory>(store, "s3", store->nameSpace(), std::move(prefix),
+        ObjectDirFactory::defaultMaxWholeBytes, ObjectAccess::WRITE, std::stop_token(), ctx.config.store.data_dir);
   });
   registry.addBackend("shared_fs", [](const StorageContext& ctx) -> std::unique_ptr<DirectoryFactory> {
     if (!ctx.config.replication.source.empty()) throw std::invalid_argument("shared_fs cannot run as a follower");

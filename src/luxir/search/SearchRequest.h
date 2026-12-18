@@ -4,7 +4,6 @@
 #pragma once
 
 #include <chrono>
-#include <stop_token>
 
 #include <atomic>
 #include <functional>
@@ -23,6 +22,7 @@
 #include "FilterCache.h"
 #include "RequestMemTracker.h"
 #include "luxir/store/ReadScope.h"
+#include "luxir/store/RequestControl.h"
 #include "luxir/query/Query.h"
 #include "luxir/query/ExecutionWarnings.h"
 #include "luxir/query/MultiTermBudget.h"
@@ -30,6 +30,8 @@
 #include "luxir/schema/Schema.h"
 #include "luxir/util/Clock.h"
 #include "luxir/util/DateTime.h"
+#include "luxir/util/log.h"
+#include "luxir/util/InflightRegistry.h"
 #include "luxir/util/proto.h"
 
 namespace luxir {
@@ -98,6 +100,7 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
     ~ReadPins() override { assert(bytes() == 0); }
     bool hasLimit() const { return limit != 0; }
     bool allowsResidentRead() const noexcept override { return !hasLimit(); }
+    uint64_t pinCeiling() const noexcept override { return hasLimit() ? limit : UINT64_MAX; }
     uint64_t bytes() const { return retained.load(std::memory_order_relaxed); }
     uint64_t peak() const {
       auto current = retained.load(std::memory_order_acquire);
@@ -119,6 +122,8 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
   friend class SearchEngine;
   friend class ProtobufSearchParser;
   void count(MetricOutcome outcome, std::chrono::steady_clock::time_point end);
+  void setErrorLocked(const ErrorInfo& info);
+  void logIfSlow(std::chrono::steady_clock::time_point end);
   void settleFilterUses(bool completed) noexcept;
   static void checkTermRead(void* request);
   void runMaterializationSteps(bool cachedBase);
@@ -126,7 +131,7 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
   void resolveRemainingTermReads(const TermReadBatch::Demand& initiating);
 
 public:
-  std::stop_source waitCancellation{std::nostopstate};
+  RequestControl control;  // Outlives the read scope and all request tasks.
   // The request's tenant, owned for asynchronous resolution; empty is the
   // default tenant.
   std::string tenant;
@@ -143,6 +148,11 @@ public:
   // Every returned document must have a stored _source (an export): one without
   // fails the request instead of coming back null.
   bool requireSource = false;
+  // The transport that received the request, as the in-flight table shows it.
+  InflightTransport transport = InflightTransport::INTERNAL;
+  // The request's slot in the node's in-flight table, claimed by dispatch()
+  // and released with the request.
+  InflightRegistry::Entry inflight;
   SearchEngine& engine;
   const SearchConfig searchConfig;
   RequestMemTracker memoryTracker;
@@ -194,12 +204,17 @@ public:
   // copied onto the FINAL response's SearchResponse.warnings.  Message views
   // point into requestPool, which outlives response serialization.
   std::vector<api::Warning> warnings;
+  // Log lines about this request (slow search, failure, slow reader refresh),
+  // written only after its final reply is sent so a blocked log write never
+  // delays the response.
+  logs::DeferredLog deferredLogs;
   // Optional sink for explain; filled by actual parse/lowering, never execution.
   std::vector<std::string>* resolvedFields = nullptr;
 
-  // Record the request's failure on its final response; the first failure
-  // wins.  Takes `mutex`: a paused emitter may be assembling its final batch
-  // into lastResponse concurrently.  A failed request reports no op results.
+  // Record the latched cause once on the final response. A paused emitter may
+  // be assembling that response, so both entry points take mutex.
+  std::optional<ErrorInfo> setFailure(ErrorKind fallback, const std::exception_ptr& escape = {},
+                                     const std::exception* caught = nullptr);
   void setError(const ErrorInfo& info);
   // Empty, with no backing allocation, unless an instrumented op observes
   // proto.profile=true during parsing.

@@ -1,7 +1,9 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include <atomic>
 #include <chrono>
+#include <future>
 #include <string>
 #include <thread>
 #include <vector>
@@ -9,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include "luxir/index/IndexWriter.h"
+#include "luxir/util/Signal.h"
 #include "test/CollectionHelper.h"
 #include "test/LuxirTest.h"
 #include "test/TestUtils.h"
@@ -78,6 +81,35 @@ TEST_F(CommitWithinTest, explicitCommitSatisfiesPendingDeadline) {
   // The satisfied deadline leaves nothing for a trailing auto-commit to do.
   std::lock_guard lock(writer->autoCommitMutex);
   EXPECT_FALSE(writer->autoCommitPending);
+}
+
+TEST_F(CommitWithinTest, updateDuringAutoCommitKeepsItsWindow) {
+  CollectionHelper helper("main");
+  // Hold the first auto-commit before publication while a second update with
+  // its own short window arrives. Once the held commit publishes, the second
+  // update's window has passed, so its commit must follow at once rather than
+  // be paced like a failed commit's retry.
+  std::promise<void> entered, release;
+  auto releasedFuture = release.get_future().share();
+  std::atomic<bool> first = true;
+  Signal::listen("commitDataSync", [&](void*, void*, void*) -> void* {
+    if (first.exchange(false)) {
+      entered.set_value();
+      releasedFuture.wait();
+    }
+    return nullptr;
+  });
+  ASSERT_TRUE(addWithin(helper, "d0", 1).success);
+  entered.get_future().wait();
+  auto start = std::chrono::steady_clock::now();
+  std::thread late([&] { EXPECT_TRUE(addWithin(helper, "d1", 50).success); });
+  std::this_thread::sleep_for(200ms);
+  release.set_value();
+  EXPECT_TRUE(waitForIds(helper, 2, 10s));
+  auto elapsed = std::chrono::steady_clock::now() - start;
+  late.join();
+  Signal::unlisten("commitDataSync");
+  EXPECT_LT(elapsed, 900ms);
 }
 
 }  // namespace luxir::test

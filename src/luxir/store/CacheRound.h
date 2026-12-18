@@ -10,20 +10,25 @@ namespace luxir::cache {
 
 // One engine's frontier; the public ReadRound will group these across engines.
 class Round {
-  enum class Phase { BUILDING, SUBMITTED, SETTLED, ADOPTED };
-  struct Results;
+  enum class Phase { BUILDING, SUBMITTED, SETTLED, ADOPTED, DISCARDED };
   std::shared_ptr<CacheCore> core;
   std::shared_ptr<Ledger> parent;
   std::shared_ptr<Ledger> ledger;
-  std::shared_ptr<Results> results;
-  CacheDone completion;  // Prepared before issue so submit cannot fail constructing its callback.
+  std::vector<CacheResult> results;
+  SubmissionHandle pending;
+  size_t nextSlot = 0;  // Earlier slots have been finished in declaration order.
   std::vector<CacheRead> required;
   std::vector<CacheRead> advisory;
   Phase phase = Phase::BUILDING;
+  RequestControl* caller;  // Borrowed by the owner through planning and wait.
+  RequestControl::StopReason interrupted = RequestControl::StopReason::NONE;
+  ReadContextPtr context;
+  void interrupt(RequestControl::StopReason reason) noexcept;
   void checkSettled() const;
 public:
   Round(std::shared_ptr<CacheCore> core, std::shared_ptr<Ledger> parent,
-        ReadRole role, std::shared_ptr<PinAccount> account);
+        ReadRole role, std::shared_ptr<PinAccount> account, RequestControl* caller = nullptr,
+        ReadContextPtr context = {});
   ~Round() noexcept;
   Round(const Round&) = delete;
   Round& operator=(const Round&) = delete;
@@ -32,7 +37,9 @@ public:
   size_t require(CacheRead read);
   void advise(CacheRead read);
   void submit() noexcept;
-  void wait() noexcept;
+  void finish(size_t slot);
+  void wait();
+  void discard() noexcept;
   bool ok(size_t slot) const;
   ReadView view(size_t slot) const;
   std::exception_ptr error(size_t slot) const;

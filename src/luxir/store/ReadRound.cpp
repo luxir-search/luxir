@@ -4,6 +4,7 @@
 #include "ReadScopeAccess.h"
 #include "CacheRound.h"
 #include "InputFile.h"
+#include "ReadScopeBinding.h"
 #include "StorageReadError.h"
 #include <cassert>
 #include <vector>
@@ -11,7 +12,7 @@
 namespace luxir {
 
 struct ReadRound::Impl {
-  enum class Phase { BUILDING, SUBMITTED, SETTLED, ADOPTED };
+  enum class Phase { BUILDING, SUBMITTED, SETTLED, ADOPTED, DISCARDED };
   struct Group {
     cache::ScopeOwner* owner;
     std::unique_ptr<cache::Round> round;
@@ -24,6 +25,9 @@ struct ReadRound::Impl {
   };
   ReadScope& scope;
   Phase phase = Phase::BUILDING;
+  bool captured = false;  // A captured null caller also survives changes to the ambient frame.
+  RequestControl* caller = nullptr;
+  RequestControl::StopReason interrupted = RequestControl::StopReason::NONE;
   std::vector<Group> groups;
   std::vector<Slot> slots;
   std::vector<ReadRange> directAdvice;  // Borrows files through submission, like direct required views.
@@ -35,6 +39,12 @@ struct ReadRound::Impl {
     if (phase != Phase::SETTLED && phase != Phase::ADOPTED) throw std::logic_error("round is not settled");
     return slots.at(slot);
   }
+  void captureCaller() noexcept {
+    if (!captured) {
+      caller = currentReadFrame.caller;
+      captured = true;
+    }
+  }
   Group& group(InputFile& file) {
     for (auto& group : groups) if (group.owner->core == file.imageCore) return group;
     auto& owner = ReadScopeAccess::owner(scope, file);
@@ -45,7 +55,8 @@ struct ReadRound::Impl {
     auto& batch = group(file);
     if (!batch.round) {
       auto& owner = *batch.owner;
-      batch.round = std::make_unique<cache::Round>(owner.core, owner.getLedger(scope.scopeRole, scope.account), scope.scopeRole, scope.account);
+      batch.round = std::make_unique<cache::Round>(owner.core, owner.getLedger(scope.scopeRole, scope.account),
+                                                   scope.scopeRole, scope.account, caller, scope.readContext);
     }
     return *batch.round;
   }
@@ -62,6 +73,7 @@ size_t ReadRound::require(ReadRange range) try {
   if (extent.length()) {
     if (file.directImage) slot.direct = file.directView(extent.offset(), extent.length());
     else {
+      impl->captureCaller();
       file.checkRead(extent, range.kind());
       slot.round = &impl->required(file);
     }
@@ -83,6 +95,7 @@ void ReadRound::advise(ReadRange range) {
     catch (...) { /* Advice is optional, including its plan allocation. */ }
     return;
   }
+  impl->captureCaller();
   file.checkRead(range.extent(), range.kind());
   try { impl->group(file).advice.push_back({file.imageState, range.extent(), range.kind()}); }
   catch (...) { /* Advisory admission, including ledger allocation, never fails demand. */ }
@@ -91,6 +104,14 @@ void ReadRound::advise(ReadRange range) {
 void ReadRound::submit() noexcept {
   assert(impl->phase == Impl::Phase::BUILDING);
   impl->phase = Impl::Phase::SUBMITTED;
+  auto stopped = [&] {
+    if (!impl->caller) return false;
+    impl->interrupted = impl->caller->observe();
+    if (impl->interrupted == RequestControl::StopReason::NONE) return false;
+    discard();
+    return true;
+  };
+  if (!impl->directAdvice.empty() && stopped()) return;
   for (auto range : impl->directAdvice) {
     try { range.file().adviseDirect(range.extent()); }
     catch (...) { /* A failed hint never fails the round. */ }
@@ -104,16 +125,39 @@ void ReadRound::submit() noexcept {
       group.round->submit();
     } else {
       auto& owner = *group.owner;
-      owner.advise(group.advice);
+      owner.advise(group.advice, impl->caller, impl->scope.readContext);
     }
+    if (stopped()) return;
   }
 }
 
-void ReadRound::wait() noexcept {
+void ReadRound::discard() noexcept {
+  if (impl->phase == Impl::Phase::ADOPTED) return;
+  impl->phase = Impl::Phase::DISCARDED;
+  impl->groups.clear();
+  impl->slots.clear();
+  impl->directAdvice.clear();
+}
+
+void ReadRound::wait() try {
+  if (impl->interrupted != RequestControl::StopReason::NONE) throw RequestInterrupted(impl->interrupted);
   assert(impl->phase != Impl::Phase::BUILDING);
   if (impl->phase != Impl::Phase::SUBMITTED) return;
-  for (auto& group : impl->groups) if (group.round) group.round->wait();
+  if (impl->groups.size() > 1) {
+    for (const auto& slot : impl->slots) if (slot.round) slot.round->finish(slot.index);
+    for (auto& group : impl->groups) if (group.round) group.round->wait();
+    if (impl->caller) impl->caller->check();
+  } else if (!impl->groups.empty() && impl->groups.front().round) {
+    // The only cached round checks before settling.
+    impl->groups.front().round->wait();
+  } else if (impl->caller) {
+    impl->caller->check();
+  }
   impl->phase = Impl::Phase::SETTLED;
+} catch (const RequestInterrupted& stop) {
+  impl->interrupted = stop.reason;
+  discard();
+  throw;
 }
 
 bool ReadRound::ok(size_t slot) const {

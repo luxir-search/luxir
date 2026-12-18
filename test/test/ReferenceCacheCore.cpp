@@ -1,6 +1,8 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "ReferenceCacheCore.h"
+#include "luxir/store/FetchOutcome.h"
+#include "luxir/store/ReadScopeBinding.h"
 
 #include <atomic>
 #include <cassert>
@@ -162,12 +164,14 @@ struct Chunk {
   Charge charge;
   std::shared_ptr<Fetch> fetch;
   size_t pins = 0;
+  size_t pending = 0;  // Extents protected by an owner before it pins the complete slot.
 };
 
 struct File final : FileState, std::enable_shared_from_this<File> {
   std::shared_ptr<State> owner;
   std::shared_ptr<Resource> resource;
   std::shared_ptr<ReadSource> source;
+  ReadSource::Shape shape;  // Captured at open before publishing the file to the worker.
   uint64_t size;
   uint64_t chunkBytes;
   uint64_t mappedBytes;
@@ -176,8 +180,8 @@ struct File final : FileState, std::enable_shared_from_this<File> {
   std::exception_ptr expired;
   uint32_t inflight = 0;
   File(std::shared_ptr<State> owner, std::shared_ptr<Resource> resource,
-       std::shared_ptr<ReadSource> source, uint64_t size, uint64_t chunkBytes)
-      : owner(std::move(owner)), resource(std::move(resource)), source(std::move(source)), size(size),
+       std::shared_ptr<ReadSource> source, ReadSource::Shape shape, uint64_t size, uint64_t chunkBytes)
+      : owner(std::move(owner)), resource(std::move(resource)), source(std::move(source)), shape(shape), size(size),
         chunkBytes(chunkBytes), mappedBytes(0), chunks(this->resource.get()) {
     if (size > SIZE_MAX || size > SIZE_MAX - (chunkBytes - 1)) throw std::out_of_range("cache image size overflow");
     mappedBytes = (size + chunkBytes - 1) / chunkBytes * chunkBytes;
@@ -198,29 +202,53 @@ struct Fetch {
   std::shared_ptr<File> file;
   size_t chunk;
   Charge charge;
+  std::shared_ptr<FetchOutcome> outcome;
   FetchList::iterator position;
   uint64_t completed = 0;
   unsigned retries = 0;
   Phase phase = Phase::QUEUED;
+  bool advisory = true;  // Until a required slot plans it; its next op says so.
+  bool metadata = false;
+  ReadContextPtr context;  // The starter's, or the first required slot's to join it as unissued advice.
   Clock::time_point due;
-  Fetch(std::shared_ptr<File> file, size_t chunk)
-      : file(std::move(file)), chunk(chunk), charge(this->file->resource, this->file->chunkBytes) {}
+  Fetch(std::shared_ptr<File> file, size_t chunk, const std::shared_ptr<Resource>& root)
+      : file(std::move(file)), chunk(chunk), charge(this->file->resource, this->file->chunkBytes),
+        outcome(allocated<FetchOutcome>(root)) {}
 };
 
-struct Submission {
-  CacheDone done;
-  explicit Submission(CacheDone done) : done(std::move(done)) {}
-};
-struct Slot {
-  std::shared_ptr<Submission> submission;
-  std::shared_ptr<RefLedger> ledger;
+struct Demand {
   std::shared_ptr<File> file;
   ReadExtent extent;
-  size_t index;
-  ReadView view;
-  std::exception_ptr error;
+  std::pmr::vector<std::shared_ptr<FetchOutcome>> dependencies;
+  bool protectedExtent = false;
+
+  Demand(const CacheRead& read, Resource* resource)
+      : file(std::dynamic_pointer_cast<File>(read.file)), extent(read.extent), dependencies(resource) {}
+  void protect() noexcept {
+    if (!extent.length()) return;
+    auto [first, last] = file->chunkRange(extent);
+    for (size_t i = first; i <= last; ++i) ++file->chunks[i].pending;
+    protectedExtent = true;
+  }
+  void drop() noexcept {
+    if (!protectedExtent) return;
+    auto [first, last] = file->chunkRange(extent);
+    for (size_t i = first; i <= last; ++i) --file->chunks[i].pending;
+    protectedExtent = false;
+  }
 };
-using SlotList = std::pmr::list<Slot>;
+
+struct Submission final : CacheSubmission {
+  State& state;  // Kept alive by the owner's active ledger.
+  RefLedger& ledger;
+  std::pmr::vector<Demand> demands;
+  size_t pending = 0;  // Slots whose owner still needs to finish.
+
+  Submission(RefLedger& ledger, std::span<const CacheRead> required);
+  void finish(size_t slot, CacheResult& result, RequestControl* caller) override;
+  void dropPending() noexcept override;
+  void discard() noexcept override;
+};
 
 struct Batch : std::enable_shared_from_this<Batch> {
   struct Completion {
@@ -261,13 +289,14 @@ struct State : std::enable_shared_from_this<State> {
   std::pmr::unordered_map<PinAccount*, std::weak_ptr<Account>> accounts;
   FetchList fetches;
   BatchList batches;
-  SlotList slots;
   std::thread worker;
+  std::atomic<size_t> liveSubmissions = 0;  // Test inspection across owner lifetimes.
   bool closing = false;
+  bool issuing = false;  // Source entry can outlive inline publication. Under mutex.
 
   State(std::shared_ptr<Resource> root, uint64_t chunkBytes)
       : root(std::move(root)), chunkBytes(chunkBytes), files(this->root.get()), accounts(this->root.get()),
-        fetches(this->root.get()), batches(this->root.get()), slots(this->root.get()) {}
+        fetches(this->root.get()), batches(this->root.get()) {}
   void check(const RefLedger& ledger) const {
     if (ledger.owner.get() != this || ledger.closed || ledger.adopted) throw std::logic_error("inactive or foreign ledger");
   }
@@ -294,28 +323,70 @@ struct State : std::enable_shared_from_this<State> {
     // Dropping the last parent handle can release that ledger; do it outside the mutex.
   }
   void prune(RefLedger& round, const RefLedger& parent) noexcept;
-  void plan(const std::shared_ptr<File>& file, ReadExtent extent);
-  void collect(SlotList& ready) noexcept;
-  static void publish(SlotList& ready) noexcept {
-    while (!ready.empty()) {
-      auto& slot = ready.front();
-      slot.submission->done(slot.index, slot.view, slot.error);
-      ready.pop_front();
-    }
-  }
-  void fail(Fetch& fetch, std::exception_ptr error) noexcept;
+  void plan(const std::shared_ptr<File>& file, ReadExtent extent, Demand* demand, RequestControl* caller, bool metadata, const ReadContextPtr& context);
+  void fail(Fetch& fetch) noexcept;
   void finish(const std::shared_ptr<Batch>& batch, size_t op, std::exception_ptr error) noexcept;
   std::shared_ptr<Batch> batch(const std::shared_ptr<Fetch>& first);
   void run() noexcept;
   void close() noexcept {
-    { std::lock_guard lock(mutex); closing = true; changed.notify_all(); }
+    bool active;
+    {
+      std::lock_guard lock(mutex);
+      closing = true;
+      active = issuing || !fetches.empty() || !batches.empty();
+      changed.notify_all();
+    }
     if (!worker.joinable()) return;
-    if (worker.get_id() == std::this_thread::get_id()) worker.detach();
+    if (active || worker.get_id() == std::this_thread::get_id()) worker.detach();
     else worker.join();
   }
 };
 
 RefLedger::~RefLedger() { if (!closed && !adopted) owner->release(*this); }
+
+Submission::Submission(RefLedger& ledger, std::span<const CacheRead> required)
+    : state(*ledger.owner), ledger(ledger), demands(state.root.get()) {
+  demands.reserve(required.size());
+  for (const auto& read : required) demands.emplace_back(read, state.root.get());
+  state.liveSubmissions.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Submission::finish(size_t slot, CacheResult& result, RequestControl* caller) {
+  auto& demand = demands[slot];
+  if (demand.dependencies.empty()) return;
+  for (const auto& dependency : demand.dependencies) {
+    auto error = dependency->wait(caller);
+    if (!result.error) result.error = std::move(error);
+  }
+  if (caller) caller->check();
+  {
+    std::lock_guard lock(state.mutex);
+    if (!result.error) {
+      try { result.view = state.pin(ledger, demand.file, demand.extent); }
+      catch (...) { result.error = std::current_exception(); }
+    }
+    demand.drop();
+  }
+  decltype(demand.dependencies)(state.root.get()).swap(demand.dependencies);
+  --pending;
+}
+
+void Submission::dropPending() noexcept {
+  if (pending) {
+    std::lock_guard lock(state.mutex);
+    for (auto& demand : demands) demand.drop();
+    pending = 0;
+  }
+}
+
+void Submission::discard() noexcept {
+  dropPending();
+  State& owner = state;
+  auto& resource = *owner.root;
+  this->~Submission();
+  resource.deallocate(this, sizeof(Submission), alignof(Submission));
+  owner.liveSubmissions.fetch_sub(1, std::memory_order_relaxed);
+}
 
 ReadView State::pin(RefLedger& ledger, const std::shared_ptr<File>& file, ReadExtent extent) {
   if (!extent.length()) return {};
@@ -384,14 +455,50 @@ void State::prune(RefLedger& round, const RefLedger& parent) noexcept {
   }
 }
 
-void State::plan(const std::shared_ptr<File>& file, ReadExtent extent) {
-  if (!extent.length() || resident(*file, extent)) return;
-  if (file->expired) std::rethrow_exception(file->expired);
+void State::plan(const std::shared_ptr<File>& file, ReadExtent extent, Demand* demand, RequestControl* caller, bool metadata,
+                 const ReadContextPtr& context) {
+  if (!extent.length()) return;
   auto [first, last] = file->chunkRange(extent);
+  auto serve = [&](Fetch& fetch, bool started) noexcept {
+    if (started || (demand && fetch.advisory && !fetch.completed && fetch.phase == Fetch::Phase::QUEUED)) {
+      fetch.context = context;
+    }
+    if (demand) fetch.advisory = false;
+    if (metadata) fetch.metadata = true;
+  };
   FetchList prepared(root.get());
-  for (size_t i = first; i <= last; ++i) {
-    if (file->chunks[i].status != Residency::ABSENT) continue;
-    prepared.push_back(allocated<Fetch>(file->resource, file, i));
+  try {
+    for (size_t i = first; i <= last; ++i) {
+      if (caller) caller->check();
+      auto& chunk = file->chunks[i];
+      if (chunk.status == Residency::RESIDENT) continue;
+      auto fetch = chunk.fetch;
+      bool started = !fetch;
+      if (started) {
+        if (file->expired) std::rethrow_exception(file->expired);
+        fetch = allocated<Fetch>(file->resource, file, i, root);
+        prepared.push_back(fetch);
+      }
+      serve(*fetch, started);
+      if (demand) demand->dependencies.push_back(fetch->outcome);
+    }
+  } catch (...) {
+    // Roll back the private fills, keeping published joins for explicit wait.
+    if (demand) {
+      auto& deps = demand->dependencies;
+      auto keep = deps.begin();
+      auto own = prepared.begin();
+      for (auto it = deps.begin(); it != deps.end(); ++it) {
+        if (own != prepared.end() && *it == (*own)->outcome) {
+          ++own;
+        } else {
+          if (keep != it) *keep = std::move(*it);
+          ++keep;
+        }
+      }
+      deps.erase(keep, deps.end());
+    }
+    throw;
   }
   // The whole plan rolls back on reservation/allocation failure before any chunk is published.
   for (auto it = prepared.begin(); it != prepared.end(); ++it) {
@@ -404,34 +511,19 @@ void State::plan(const std::shared_ptr<File>& file, ReadExtent extent) {
   fetches.splice(fetches.end(), prepared);
 }
 
-void State::collect(SlotList& ready) noexcept {
-  for (auto it = slots.begin(); it != slots.end();) {
-    auto current = it++;
-    if (!current->error && !resident(*current->file, current->extent)) continue;
-    if (!current->error) {
-      try { current->view = pin(*current->ledger, current->file, current->extent); }
-      catch (...) { current->error = std::current_exception(); }
-    }
-    ready.splice(ready.end(), slots, current);
-  }
-}
-
-void State::fail(Fetch& fetch, std::exception_ptr error) noexcept {
+void State::fail(Fetch& fetch) noexcept {
   auto& file = *fetch.file;
   auto& chunk = file.chunks[fetch.chunk];
   assert(chunk.pins == 0);
   // A failed fill is never published; discard its private pages before returning their charge.
   if (::madvise(file.base + fetch.chunk * chunkBytes, (size_t)chunkBytes, MADV_DONTNEED) == 0) fetch.charge.reset();
-  else chunk.charge = std::move(fetch.charge);  // Failed discard must not release still allocated bytes.
+  else {
+    fetch.charge.resident();
+    chunk.charge = std::move(fetch.charge);  // Failed discard must not release still allocated bytes.
+  }
   chunk.status = Residency::ABSENT;
   chunk.fetch.reset();
   fetch.phase = Fetch::Phase::DONE;
-  for (auto& slot : slots) {
-    if (slot.file.get() != &file || !slot.extent.length()) continue;
-    auto [first, last] = file.chunkRange(slot.extent);
-    if (first <= fetch.chunk && fetch.chunk <= last && !slot.error) slot.error = error;
-  }
-  fetches.erase(fetch.position);
 }
 
 static bool expired(std::exception_ptr error) noexcept {
@@ -446,13 +538,17 @@ static bool transient(std::exception_ptr error) noexcept {
   try { std::rethrow_exception(error); }
   catch (const ReadExpiredError&) { return false; }
   catch (const std::system_error& error) {
-    return error.code() == std::errc::resource_unavailable_try_again || error.code() == std::errc::timed_out
-        || error.code() == std::errc::device_or_resource_busy;
+    return error.code() == std::errc::resource_unavailable_try_again;
   } catch (...) { return false; }
 }
 
 void State::finish(const std::shared_ptr<Batch>& batch, size_t op, std::exception_ptr error) noexcept {
-  SlotList ready(root.get());
+  std::shared_ptr<FetchOutcome> outcome;
+  std::exception_ptr expiry;
+  std::exception_ptr displaced;
+  bool proof = expired(error);
+  bool retryable = transient(error);
+  FetchList cancelled(root.get());
   {
     std::lock_guard lock(mutex);
     if (op >= batch->jobs.size() || batch->jobs[op].done) std::terminate();
@@ -461,12 +557,18 @@ void State::finish(const std::shared_ptr<Batch>& batch, size_t op, std::exceptio
     auto& fetch = *job.fetch;
     auto& file = *fetch.file;
     --file.inflight;
-    if (expired(error)) file.expired = error;
-    if (error && transient(error) && !file.expired && fetch.retries < 3) {
+    if (!file.expired && proof) file.expired = error;
+    expiry = file.expired;
+    if (retryable && !expiry && fetch.retries < 3) {
       ++fetch.retries;
       fetch.due = Clock::now() + std::chrono::milliseconds(2);
       fetch.phase = Fetch::Phase::QUEUED;
-    } else if (error) fail(fetch, error);
+    } else if (error) {
+      if (expiry && (proof || retryable)) displaced = std::exchange(error, expiry);
+      fail(fetch);
+      outcome = fetch.outcome;
+      fetches.erase(fetch.position);
+    }
     else {
       fetch.completed += batch->ops[op].length;
       uint64_t length = std::min(chunkBytes, file.size - fetch.chunk * chunkBytes);
@@ -478,30 +580,36 @@ void State::finish(const std::shared_ptr<Batch>& batch, size_t op, std::exceptio
         chunk.charge.resident();
         chunk.fetch.reset();
         fetch.phase = Fetch::Phase::DONE;
+        outcome = fetch.outcome;
         fetches.erase(fetch.position);
       }
     }
-    if (file.expired) {
+    if (expiry) {
       for (auto it = fetches.begin(); it != fetches.end();) {
-        auto pending = *it++;
-        if (pending->file.get() == &file && pending->phase == Fetch::Phase::QUEUED) fail(*pending, file.expired);
+        auto current = it++;
+        auto& pending = **current;
+        if (pending.file.get() == &file && pending.phase == Fetch::Phase::QUEUED) {
+          fail(pending);
+          cancelled.splice(cancelled.end(), fetches, current);
+        }
       }
     }
     if (!--batch->remaining) batches.erase(batch->position);
-    collect(ready);
     changed.notify_all();
   }
-  publish(ready);
+  if (outcome) outcome->publish(std::move(error));
+  for (auto& fetch : cancelled) fetch->outcome->publish(expiry);
 }
 
 void Batch::Completion::operator()(size_t op, std::exception_ptr error) noexcept {
+  ReadFrameBinding binding(ReadFrame::independent());
   auto keep = batch->shared_from_this();
   keep->owner->finish(keep, op, error);
 }
 
 std::shared_ptr<Batch> State::batch(const std::shared_ptr<Fetch>& first) {
   auto file = first->file;
-  auto shape = file->source->shape();
+  auto shape = file->shape;
   auto result = allocated<Batch>(root, shared_from_this(), root.get());
   auto now = Clock::now();
   size_t available = shape.concurrency - file->inflight;
@@ -512,7 +620,7 @@ std::shared_ptr<Batch> State::batch(const std::shared_ptr<Fetch>& first) {
     uint64_t length = std::min(chunkBytes - fetch->completed, file->size - offset);
     if (shape.maxBytes) length = std::min(length, shape.maxBytes);
     result->jobs.push_back({fetch});
-    result->ops.push_back({offset, length, file->base + offset});
+    result->ops.push_back({offset, length, file->base + offset, fetch->advisory, fetch->metadata, fetch->context.get()});
     --available;
   }
   result->position = batches.insert(batches.end(), result);
@@ -524,12 +632,12 @@ std::shared_ptr<Batch> State::batch(const std::shared_ptr<Fetch>& first) {
 void State::run() noexcept {
   std::unique_lock lock(mutex);
   for (;;) {
-    if (closing && fetches.empty() && batches.empty() && slots.empty()) return;
+    if (closing && fetches.empty() && batches.empty()) return;
     std::shared_ptr<Fetch> first;
     auto wake = Clock::time_point::max();
     auto now = Clock::now();
     for (auto& fetch : fetches) {
-      if (fetch->phase != Fetch::Phase::QUEUED || fetch->file->inflight >= fetch->file->source->shape().concurrency) continue;
+      if (fetch->phase != Fetch::Phase::QUEUED || fetch->file->inflight >= fetch->file->shape.concurrency) continue;
       if (fetch->due <= now) { first = fetch; break; }
       wake = std::min(wake, fetch->due);
     }
@@ -541,18 +649,25 @@ void State::run() noexcept {
     std::shared_ptr<Batch> work;
     try { work = batch(first); }
     catch (...) {
-      SlotList ready(root.get());
-      fail(*first, std::current_exception());
-      collect(ready);
-      lock.unlock(); publish(ready); lock.lock();
+      auto error = std::current_exception();
+      fail(*first);
+      fetches.erase(first->position);
+      lock.unlock();
+      first->outcome->publish(std::move(error));
+      lock.lock();
       continue;
     }
+    issuing = true;
     lock.unlock();
     // reference_wrapper makes this callback allocation-free and keeps source work outside the mutex.
-    first->file->source->read(work->ops, std::ref(work->completion));
+    {
+      ReadFrameBinding binding(ReadFrame::independent());
+      first->file->source->read(work->ops, std::ref(work->completion));
+    }
     work.reset();
     first.reset();
     lock.lock();
+    issuing = false;
   }
 }
 
@@ -584,14 +699,7 @@ public:
       if (!file) continue;
       for (size_t i = 0; i < file->chunks.size(); ++i) {
         auto& chunk = file->chunks[i];
-        if (chunk.status != Residency::RESIDENT || chunk.pins) continue;
-        // A multi-chunk demand pins its extent only once every piece has arrived.
-        // Preserve resident pieces until collect() can deliver the complete view.
-        if (std::ranges::any_of(state->slots, [&](const auto& slot) {
-          if (slot.file != file || slot.error || !slot.extent.length()) return false;
-          auto [first, last] = file->chunkRange(slot.extent);
-          return first <= i && i <= last;
-        })) continue;
+        if (chunk.status != Residency::RESIDENT || chunk.pins || chunk.pending) continue;
         // Explicit churn erases bytes and releases their pages; automatic eviction remains absent.
         if (::madvise(file->base + i * file->chunkBytes, (size_t)file->chunkBytes, MADV_DONTNEED)) {
           throw std::system_error(errno, std::generic_category(), "discard reference chunk");
@@ -605,25 +713,34 @@ public:
   }
   std::shared_ptr<FileState> open(const ReadIdentity& identity, uint64_t size,
       std::shared_ptr<ReadSource> source, std::shared_ptr<AllocationAccount> account) override {
-    if (!source || !account || source->identity() != identity || source->size() != size || !source->shape().concurrency) {
-      throw std::invalid_argument("cache source identity, size or shape mismatch");
+    if (!source || !account || source->identity() != identity || source->size() != size) {
+      throw std::invalid_argument("cache source identity or size mismatch");
     }
-    std::lock_guard lock(state->mutex);
+    std::unique_lock lock(state->mutex);
     for (auto it = state->files.begin(); it != state->files.end();) {
       if (it->second.file.expired()) it = state->files.erase(it);
       else ++it;
     }
-    auto found = state->files.find(&identity);
-    if (found != state->files.end()) {
-      if (auto file = found->second.file.lock()) {
-        if (file->size != size || file->resource->account != account) throw std::invalid_argument("conflicting cache open");
-        return file;
+    auto existing = [&]() -> std::shared_ptr<File> {
+      auto found = state->files.find(&identity);
+      if (found != state->files.end()) {
+        if (auto file = found->second.file.lock()) {
+          if (file->size != size || file->resource->account != account) throw std::invalid_argument("conflicting cache open");
+          return file;
+        }
+        // The last owner may disappear after the sweep, independently of this mutex.
+        state->files.erase(found);
       }
-      // The last owner may disappear after the sweep, independently of this mutex.
-      state->files.erase(found);
-    }
+      return {};
+    };
+    if (auto file = existing()) return file;
+    lock.unlock();
+    auto shape = source->shape();
+    if (!shape.concurrency) throw std::invalid_argument("cache source concurrency must be positive");
+    lock.lock();
+    if (auto file = existing()) return file;
     auto resource = allocated<Resource>(state->root, state->root->budget, std::move(account));
-    auto file = allocated<File>(resource, state, resource, source, size, state->chunkBytes);
+    auto file = allocated<File>(resource, state, resource, source, shape, size, state->chunkBytes);
     state->files.emplace(&source->identity(), FileEntry{source, file});
     return file;
   }
@@ -661,47 +778,65 @@ public:
     if (!state->resident(input, extent)) return std::nullopt;
     return state->pin(owner, input.shared_from_this(), extent);
   }
-  void submit(Ledger& ledger, std::span<const CacheRead> required,
-      std::span<const CacheRead> advisory, CacheDone done) noexcept override {
-    std::shared_ptr<Submission> submission;
-    std::shared_ptr<RefLedger> owner;
+  SubmitResult submit(Ledger& ledger, std::span<const CacheRead> required,
+      std::span<const CacheRead> advisory, std::span<CacheResult> results, RequestControl* caller,
+      const ReadContextPtr& context) noexcept override {
+    assert(required.size() == results.size());
+    SubmitResult submitted;
+    auto interrupted = [&] {
+      if (!caller) return false;
+      submitted.interruption = caller->observe();
+      return submitted.interruption != RequestControl::StopReason::NONE;
+    };
+    if (interrupted()) return submitted;
+    Submission* submission = nullptr;
+    auto& resource = *state->root;
     try {
-      owner = dynamic_cast<RefLedger&>(ledger).shared_from_this();
-      if (!required.empty()) submission = allocated<Submission>(state->root, std::move(done));
-    } catch (...) {
-      auto error = std::current_exception();
-      for (size_t i = 0; i < required.size(); ++i) done(i, {}, error);
-      return;
-    }
-    SlotList ready(state->root.get());
+      if (!required.empty()) {
+        auto& owner = dynamic_cast<RefLedger&>(ledger);
+        if (owner.owner != state) throw std::invalid_argument("foreign ledger");
+        void* memory = resource.allocate(sizeof(Submission), alignof(Submission));
+        try { submission = new (memory) Submission(owner, required); }
+        catch (...) { resource.deallocate(memory, sizeof(Submission), alignof(Submission)); throw; }
+        submitted.pending.reset(submission);
+      }
+    } catch (...) { return {{}, std::current_exception()}; }
+
     std::unique_lock lock(state->mutex);
     for (size_t i = 0; i < required.size(); ++i) {
-      std::exception_ptr error;
+      if (interrupted()) break;
+      auto& demand = submission->demands[i];
       try {
-        state->check(*owner);
-        auto file = std::dynamic_pointer_cast<File>(required[i].file);
-        if (!file) throw std::invalid_argument("foreign cache file");
-        state->check(*file, required[i].extent);
-        state->slots.push_back({submission, owner, file, required[i].extent, i, {}, {}});
-        try { state->plan(file, required[i].extent); }
-        catch (...) { state->slots.back().error = std::current_exception(); }
-        continue;
-      } catch (...) { error = std::current_exception(); }
-      lock.unlock(); submission->done(i, {}, error); lock.lock();
+        state->check(submission->ledger);
+        if (!demand.file) throw std::invalid_argument("foreign cache file");
+        state->check(*demand.file, demand.extent);
+        demand.protect();
+        state->plan(demand.file, demand.extent, &demand, caller, isMetadata(required[i].kind), context);
+        if (demand.dependencies.empty()) results[i].view = state->pin(submission->ledger, demand.file, demand.extent);
+      } catch (const RequestInterrupted& stop) {
+        submitted.interruption = stop.reason;
+      } catch (...) {
+        results[i].error = std::current_exception();
+      }
+      if (demand.dependencies.empty()) demand.drop();
+      else ++submission->pending;
     }
     for (const auto& read : advisory) {
+      if (interrupted()) break;
       try {
-        state->check(*owner);
         auto file = std::dynamic_pointer_cast<File>(read.file);
         if (!file) throw std::invalid_argument("foreign advisory file");
         state->check(*file, read.extent);
-        state->plan(file, read.extent);
+        state->plan(file, read.extent, nullptr, caller, isMetadata(read.kind), context);
+      } catch (const RequestInterrupted& stop) {
+        submitted.interruption = stop.reason;
+        break;
       } catch (...) { /* Advisory admission and read failures have no recipient. */ }
     }
-    state->collect(ready);
     state->changed.notify_all();
     lock.unlock();
-    State::publish(ready);
+    if (submission && !submission->pending) submitted.pending.reset();
+    return submitted;
   }
   void adopt(Ledger& parent, Ledger& round) noexcept override {
     auto& target = dynamic_cast<RefLedger&>(parent);
@@ -735,6 +870,18 @@ std::vector<ReferenceChunk> referenceResidentChunks(cache::CacheCore& core) {
 }
 size_t discardReferenceUnpinned(cache::CacheCore& core) {
   return dynamic_cast<ReferenceCore&>(core).discardUnpinned();
+}
+
+ReferencePending referencePending(cache::FileState& input) {
+  auto& file = dynamic_cast<File&>(input);
+  std::lock_guard lock(file.owner->mutex);
+  size_t references = 0;
+  size_t sleepers = 0;
+  for (const auto& chunk : file.chunks) {
+    references += chunk.pending;
+    if (chunk.fetch) sleepers += chunk.fetch->outcome->parkedCountForTests();
+  }
+  return {file.owner->liveSubmissions.load(std::memory_order_relaxed), references, sleepers};
 }
 
 std::shared_ptr<CacheCore> makeReferenceCacheCore(uint64_t budget, uint64_t chunkBytes,

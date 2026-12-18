@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include "luxir/reader/SkipStats.h"
 #include "luxir/util/MemPool.h"
 
 namespace luxir {
@@ -35,6 +36,7 @@ class SegmentSet {
     }
     if (every) return {};
     if (!any) return empty();
+    if (SkipStats::enabled) SkipStats::segmentMaskWords += (int64_t)count;
     auto bits = pool.template make_span<uint64_t>(count);
     for (size_t i = 0; i < count; ++i) bits[i] = word(i);
     return SegmentSet(bits.data(), segments);
@@ -60,7 +62,9 @@ public:
     for (size_t i = 0; i < segments; ++i) count += includes(i);
     if (count == segments) return {};
     if (!count) return empty();
-    auto bits = pool.template make_span<uint64_t>((segments + 63) / 64);
+    size_t words = (segments + 63) / 64;
+    if (SkipStats::enabled) SkipStats::segmentMaskWords += (int64_t)words;
+    auto bits = pool.template make_span<uint64_t>(words);
     std::ranges::fill(bits, 0);
     for (size_t i = 0; i < segments; ++i) if (includes(i)) bits[i / 64] |= 1ULL << (i % 64);
     return SegmentSet(bits.data(), segments);

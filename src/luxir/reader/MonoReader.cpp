@@ -34,9 +34,12 @@ MonoReader MonoReader::openEndValueRanks(PostingsReader& reader, const DecodedFi
   return ranks;
 }
 
-int64_t MonoReader::checkedValueAt(int64_t rank, SegmentReadContext context) const {
-  auto block = rank / BLOCK_SIZE;
+void MonoReader::checkBlock(int64_t block, SegmentReadContext context) const {
   NumericPointBlock::monotonic(values.blockInfo(block), values.valuesInBlock(block), values.payloadBytes(), context);
+}
+
+int64_t MonoReader::checkedValueAt(int64_t rank, SegmentReadContext context) const {
+  checkBlock(rank / BLOCK_SIZE, context);
   return valueAt(rank);
 }
 

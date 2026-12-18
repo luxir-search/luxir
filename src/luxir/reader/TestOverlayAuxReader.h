@@ -53,14 +53,15 @@ public:
 
   static std::shared_ptr<TestOverlayAuxReader> open(Directory& dir,
                                                     const luxir::api::AuxIndexInfo& info,
-                                                    bool missingFileOK) {
+                                                    bool missingFileOK, OpenOptions options = {.expectSynced = true}) {
     if (info.files.size() != 1) {
       throw std::runtime_error(std::format(
         "TestOverlayAuxReader: expected 1 file, got {} for overlay '{}'",
         info.files.size(), info.name));
     }
     std::string_view fname = info.files[0].name;
-    auto file = dir.openFile(fname, {.expectSynced = true, .size = info.files[0].size});
+    options.size = info.files[0].size;
+    auto file = dir.openFile(fname, options);
     if (file == nullptr) {
       if (missingFileOK) {
         LOG_TRACE("TestOverlayAuxReader::open: file {} missing for overlay '{}', will retry",

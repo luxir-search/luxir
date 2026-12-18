@@ -11,6 +11,16 @@ std::string_view benchmarkReadMode() {
   return mode ? std::string_view(mode) : std::string_view();
 }
 
+void setBenchmarkSnapshotSchema(Collection& collection, api::SchemaDef schema) {
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef policy;
+  if (!api::read_json(policy, R"({"merge_policy":{"name":"log","params":{"merge_factor":1000}}})", arena)) {
+    throw std::logic_error("invalid benchmark snapshot merge policy");
+  }
+  schema.merge_policy = policy.merge_policy;
+  collection.updateSchema(schema, api::SchemaRequest_::Mode::SET);
+}
+
 BenchmarkReadIndex::BenchmarkReadIndex(IndexWriter& writer, std::string_view mode, uint64_t chunkBytes,
                                        uint64_t capacityBytes) {
   if (mode.empty()) { view = writer.snapshots.readers.getReader(); return; }

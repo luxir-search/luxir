@@ -272,7 +272,7 @@ void MergeOrder::sort(std::span<const MergeInput> inputs, std::span<const IndexS
   auto releaseWork = scope_guard([&] { ram.resize(ram.workspace, 0); });
   std::optional<ScratchBytes> spill;
   OperationReadScope reads;
-  ReadScopeBinding binding(&reads.scope);
+  ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
   MemPool pool;
   std::deque<SourceStream> runs;
   std::vector<SourceStream*> starts, inverted;

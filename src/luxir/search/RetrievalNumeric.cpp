@@ -158,7 +158,7 @@ struct RetrievalBatch::NumericState {
     std::span<const RankedRow> rows;
     size_t size() const { return rows.size(); }
     uint32_t row(size_t i) const { return rows[i].row; }
-    uint32_t rank(size_t i) const { return rows[i].rank; }
+    uint32_t rank(size_t i) const { return rows[i].index; }
   };
 
   struct RankedRun : NumericRun {
@@ -270,7 +270,7 @@ size_t RetrievalBatch::readNumericLocal(PostingsReader& reader, const DecodedFie
   });
 }
 
-size_t RetrievalBatch::readSparseNumeric(const SparseNumericInput& input,
+size_t RetrievalBatch::readSparseNumeric(const PresenceInput& input,
                                           const void* writer, NumericWriter write) try {
   checkCancelled();
   if (req.hasReadPinLimit() || input.rows.empty()) return 0;
@@ -467,7 +467,7 @@ void RetrievalBatch::resolveNumeric() {
   auto needsPresence = [](const Run& run) { return run.field.docsBitmap() && !run.rows.empty(); };
   auto& arrays = state->arrays;
   if (!arrays.empty() || std::ranges::any_of(runs, needsPresence)) {
-    std::pmr::vector<SparseNumericInput> inputs(&scratch);
+    std::pmr::vector<PresenceInput> inputs(&scratch);
     inputs.reserve(runs.size() + arrays.size());
     for (auto& run : arrays) {
       if (run.field.docsBitmap() && !run.rows.empty()) inputs.push_back({run.reader, run.field, run.rows, run.docs, run.ranked});

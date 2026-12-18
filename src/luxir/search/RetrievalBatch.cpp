@@ -24,6 +24,10 @@ namespace {
 
 } // namespace
 
+std::string_view RetrievalBatch::Destination::convert(std::string_view term) const {
+  return write ? write(term, *memory) : IpValueOutput(ValueOutputContext{std::string(source), *memory})(term);
+}
+
 RetrievalBatch::Dictionary::Dictionary(RetrievalBatch& batch, MemPool& pool, PostingsReader& reader,
                                       const DecodedFieldRecord& field, size_t rows)
     : reader(reader), field(field), terms(pool, reader, field, TermsEnum::Exact()),
@@ -36,7 +40,9 @@ RetrievalBatch::Dictionary::Dictionary(RetrievalBatch& batch, MemPool& pool, Pos
       coverChunks(2 * (uint32_t)std::clamp(std::min(rows, (size_t)field.termBlockCount()), (size_t)1, (size_t)64)),
       misses(&batch.scratch) {}
 
-RetrievalBatch::Dictionary::~Dictionary() = default;
+RetrievalBatch::Dictionary::~Dictionary() {
+  if (offsetPin || blockPins) terms.discardBlock();
+}
 
 void RetrievalBatch::Dictionary::bindDictionaryViews(ReadView blocks, ReadView offsets) {
   auto* blockBytes = checkedView(blocks, blockData.bytes).data();
@@ -71,69 +77,62 @@ void RetrievalBatch::Dictionary::tryCover() {
 }
 
 void RetrievalBatch::Dictionary::releaseCover() noexcept {
-  if (!cover && !itemRead) return;
+  if (!cover && !itemRead && !offsetPin && !blockPins) return;
   terms.discardBlock();
   lastAttemptedBlock = -1;
   attemptedExtent = {};
   itemRead.reset();
+  blockPins.reset();
+  if (offsetPin || cover) offsetData = nullptr;
+  offsetPin.reset();
   if (cover) {
     wholeBlocks = nullptr;
-    offsetData = nullptr;
     cover.reset();
   }
 }
 
-void RetrievalBatch::Dictionary::discardOnError() noexcept {
-  if (cover || itemRead) {
-    releaseCover();
-  } else {
-    terms.discardBlock();
-    lastAttemptedBlock = -1;
-    attemptedExtent = {};
-  }
-}
-
-[[gnu::noinline]] const char* RetrievalBatch::Dictionary::pinData(
-    const ReadPart& part, uint64_t start, uint64_t bytes) {
-  auto view = pins.tryPin(part.subrange(start, bytes));
-  return view ? checkedView(*view, bytes).data() : nullptr;
-}
-
 [[gnu::noinline]] void RetrievalBatch::Dictionary::selectExact() {
+  auto offsets = offsetPart.whole();
   if (wholeOffsets && offsetTable.bytes && !triedOffsets) {
-    auto range = offsetPart.whole();
-    if (auto view = pins.tryPin(range)) {
-      auto* data = checkedView(*view, offsetTable.bytes).data();
-      observeOrdinalRead([&] { return range; });
-      offsetData = data;
+    if (auto view = offsetPin.emplace().tryPin(pins, offsets)) {
+      offsetData = checkedView(*view, offsetTable.bytes).data();
+      observeOrdinalRead([&] { return offsets; });
     }
     triedOffsets = true;
   }
   auto& file = blockPart.whole().file();
-  if (entitled && &file == &offsetPart.whole().file()) itemRead.open(pins, file);
+  if (entitled && !blockPart.directlyMapped() && &file == &offsets.file()) itemRead.open(pins, file);
   choseExact = true;
 }
 
-[[gnu::noinline]] const char* RetrievalBatch::Dictionary::routeBlock(int32_t block, uint64_t firstBit) {
-  if (wholeOffsets && !entitled) return nullptr;
+[[gnu::noinline]] RetrievalBatch::BlockExtent RetrievalBatch::Dictionary::routeBlock(int32_t block, uint64_t firstBit) {
+  if (wholeOffsets && !entitled) return {};
   auto [start, bytes] = terms.offsetWindow(block, firstBit);
-  auto* data = itemRead.tryBindScratch(offsetPart, start, bytes, [&] { return pinData(offsetPart, start, bytes); });
-  if (data) observeOrdinalRead([&] { return offsetPart.subrange(start, bytes); });
-  return data;
+  auto range = offsetPart.subrange(start, bytes);
+  ReadScopeAccess::ScopedPin temporary;
+  auto* data = itemRead.tryBindScoped(pins, temporary, offsetPart, start, bytes);
+  if (!data) return {};
+  observeOrdinalRead([&] { return range; });
+  return terms.blockExtent(block, data, firstBit & 7);
 }
 
-void RetrievalBatch::Dictionary::seekCoveredBlock(int32_t ordinal, const char* blocks) {
-  auto block = terms.blockForOrd(ordinal);
-  auto [start, bytes] = terms.blockExtent(block.ordinal, offsetData, terms.offsetBit(block.ordinal));
-  terms.bindBlock(block, ReadView(blocks + start, (size_t)bytes));
-  terms.advanceOrdInBlock(ordinal);
+[[gnu::noinline]] const char* RetrievalBatch::Dictionary::pinBlock(uint64_t start, uint64_t bytes) {
+  auto& state = blockPins ? *blockPins : blockPins.emplace();
+  auto& next = state.slots[state.current ^ 1];
+  auto* data = itemRead.bindScoped(pins, next, blockPart, start, bytes);
+  if (!data) return nullptr;
+  // The next operation binds the new block. Preserve the old view on a miss.
+  itemRead.reset();
+  state.slots[state.current].reset();
+  state.current ^= 1;
+  return data;
 }
 
 bool RetrievalBatch::Dictionary::seekBlock(int32_t ordinal) {
   if (!choseExact) [[unlikely]] {
     if (!triedCover) tryCover();
     if (wholeBlocks) {
-      seekCoveredBlock(ordinal, wholeBlocks);
+      terms.bindCoveredBlock(ordinal, wholeBlocks, offsetData);
       return true;
     }
     selectExact();
@@ -142,19 +141,25 @@ bool RetrievalBatch::Dictionary::seekBlock(int32_t ordinal) {
   if (block.ordinal == lastAttemptedBlock) return false;
   lastAttemptedBlock = block.ordinal;
   uint64_t firstBit = terms.offsetBit(block.ordinal);
-  const char* offsets = offsetData;
-  if (!offsets && offsetTable.bytes) [[unlikely]] {
-    offsets = routeBlock(block.ordinal, firstBit);
-    if (!offsets) {
+  BlockExtent extent;
+  if (!offsetData && offsetTable.bytes) [[unlikely]] {
+    extent = routeBlock(block.ordinal, firstBit);
+    if (!extent.bytes) {
       attemptedExtent = {};
       return false;
     }
-    firstBit &= 7;
+  } else {
+    extent = terms.blockExtent(block.ordinal, offsetData, firstBit);
   }
-  auto [start, bytes] = terms.blockExtent(block.ordinal, offsets, firstBit);
-  auto* data = itemRead.tryBindCurrent(blockPart, start, bytes, [&] { return pinData(blockPart, start, bytes); });
+  auto [start, bytes] = extent;
+  auto* data = itemRead.tryBindCurrent(blockPart, start, bytes);
   if (!data) {
-    attemptedExtent = {start, bytes};
+    data = pinBlock(start, bytes);
+  } else if (blockPins) [[unlikely]] {
+    blockPins.reset();
+  }
+  if (!data) {
+    attemptedExtent = extent;
     return false;
   }
   ReadView view(data, (size_t)bytes);
@@ -167,8 +172,12 @@ bool RetrievalBatch::Dictionary::seekBlock(int32_t ordinal) {
   return true;
 }
 
+RetrievalBatch::Miss RetrievalBatch::missingTerm(Dictionary& dict, int32_t ordinal, Destination destination) {
+  return {&dict.reader, &dict.field, dict.lastAttemptedBlock, ordinal, destination, dict.attemptedExtent};
+}
+
 void RetrievalBatch::defer(Dictionary& dict, int32_t ord, Destination dest) {
-  dict.misses.push_back({&dict.reader, &dict.field, dict.lastAttemptedBlock, ord, dest, dict.attemptedExtent});
+  dict.misses.push_back(missingTerm(dict, ord, dest));
 }
 
 void RetrievalBatch::finish(Dictionary& dict) {

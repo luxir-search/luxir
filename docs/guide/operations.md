@@ -84,6 +84,9 @@ were created after the data pass. Keep the captured catalogs stable against
 collection deletion or replacement as well. A coherent filesystem snapshot can
 provide the frozen source; otherwise use `luxir pull`, which pins snapshots.
 Plain recursive copying of a running writer provides none of those protections.
+For an online copy, omit the `bucket-sync-*.json` journals or capture each
+before its local CATALOG or STATE. A stopped copy carrying these journals and
+the prefix reservation beside local LAYOUT can compete for a bucket claim.
 
 Readers ignore publication lock files, node-private temps and
 unrelated names, even if a raw copy included them. These are
@@ -95,13 +98,13 @@ restore should start a new lineage.
 
 ### Backends, layers and options
 
-`--store.backend` names the storage backend: `ram`, `fs` and `shared_fs` are built in, and a
+`--store.backend` names the storage backend: `ram`, `fs`, `shared_fs` and `s3` are built in, and a
 plugin build may add more (an unknown name fails startup with the list of
 registered ones). `--store.layer NAME` (repeatable, innermost first) wraps the
 backend in layers. The range `cache` layer is built in; plugins can add others.
 `--store.option COMPONENT.KEY=VALUE` (repeatable) passes settings to the named
 backend or layer. Unknown keys and components that are not configured fail
-startup. The built-in backends take no component options.
+startup.
 
 ```bash
 ./luxir --store.backend=shared_fs --store.data-dir=/srv/luxir/shared --node.id=search-a \
@@ -113,6 +116,91 @@ outside the layers. The effective stack is logged at startup as
 `storage: ...`. Storage plugin authors implement `Directory::openSource` and
 positional `ReadSource` operations; the image and scope layer supplies reader
 views and pinning. See [reading files in a storage plugin](../dev/plugins.md#reading-files).
+
+### S3 readers (experimental)
+
+Use `--read-only --store.backend=s3 --store.layer=cache --store.option cache.bytes=10G`
+over a bucket containing a published FS layout. Set `s3.bucket`, and optionally
+`s3.prefix`, `s3.region`, `s3.endpoint` and `s3.path-style=true` with
+`--store.option`. The default endpoint is regional AWS HTTPS. Use an explicit
+`http://` endpoint for a local HTTP fixture. HTTPS verifies certificates.
+
+Set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for session credentials,
+`AWS_SESSION_TOKEN`. The transport options are `s3.active-transfers`,
+`s3.max-attempts`, `s3.timeout-ms`, `s3.stall-timeout-s` and
+`s3.connect-timeout-ms`. The 60-second default request timeout includes queueing
+and retry delays. The default stall timeout is five seconds below one byte per second.
+Full verification and scrub are unavailable for this backend.
+
+### Direct S3 writer (experimental)
+
+Use `--store.backend=s3 --store.layer=cache --store.option cache.bytes=10G`
+with `--store.option s3.write=true` and a stable `--node.id`. Use a fresh bucket
+prefix and the same node id when reopening it. Keep bucket sync and followers
+on separate storage. `--store.data-dir` holds disposable node-private scratch.
+The index and its authoritative metadata live in the bucket.
+
+An ordinary commit returns after the conditional STATE update. Search the
+prefix from an independent read-only node after it refreshes. Set
+`store.retention-ms` on the writer at least as high as the readers' retention.
+This slice limits each physical segment file to 8 MiB. The credentials need
+conditional writes and delete permissions in addition to read and list.
+
+### Bucket sync (experimental)
+
+An exclusive FS writer can publish its collections to a fresh bucket prefix.
+Configure the target separately with repeated
+`--bucket-sync.option bucket=BUCKET`, `--bucket-sync.option prefix=PREFIX`, and
+the same endpoint, region and path-style options as the S3 reader. Open the
+published prefix using the read-only S3 backend above.
+
+Local commits return without waiting for the bucket by default. Set
+`commit.wait_for_bucket: true` or pass `?wait_for_bucket=true` on HTTP to wait
+for a bucket publication. Collection creation and gRPC schema updates put
+`wait_for_bucket` directly on the request. HTTP schema updates use the URL
+flag. The writer skips the snapshot interval for the requested generation,
+then verifies that CATALOG binds its incarnation. Use the returned
+commit token as `min_commit` on a reader under the collection's current name.
+The wait has its own deadline, `wait_for_bucket_timeout_ms` (30000 by default).
+Timeout or cancellation leaves the local commit intact and reports an outcome
+in `bucket`. A later rename or removal can change what the reader finds.
+
+The default minimum interval
+between published snapshots is 10 seconds (`--bucket-sync.interval-ms`). Node
+and collection stats include `bucket_sync`. Keep the journals beside the
+writer's local CATALOG and STATE for restart. Renames, swaps, and removals
+publish through CATALOG. Once the authorizing STATE or CATALOG swap confirms,
+bucket sync waits `--bucket-sync.retention-ms` (300000 by default) before
+deleting retired index files and collection trees. Set it at least as high as
+the largest `store.retention-ms` of any reader. A pull through a bucket reader
+must finish within this window, or pause bucket syncing on the writer until
+the pull finishes. The sync credentials need list and delete permissions.
+The node's `bucket_cleanup` stats show removed keys, bytes, and the last error.
+Cleanup retries independently and leaves unknown keys alone.
+
+If the local writer recovers an older snapshot into a new incarnation, the
+bucket keeps serving the last published incarnation under the collection's
+current name. That binding follows renames and swaps. The replica reports the
+recovered generation and the path to its `BUCKET_SYNC_HOLD` file. Remove that
+file to accept the rollback. The predecessor stays bound until the replacement
+has a confirmed bucket tip.
+
+To rebuild a lost writer, start a read-only node over the bucket, copy it with
+`luxir pull`, then promote the copy:
+
+```sh
+luxir pull http://reader:9400 /data/restored
+luxir promote /data/restored
+```
+
+The restored writer holds the last commit that reached the bucket. Later commits
+on the lost writer are gone. Give it a new, empty bucket prefix: syncing stops on
+a prefix that another writer has used.
+
+Set an S3 lifecycle rule with `AbortIncompleteMultipartUpload` for the sync
+prefix, for example after seven days. A process crash can leave incomplete parts
+that consume storage until the rule aborts the upload. Set the age longer than
+a normal upload of the largest expected file.
 
 ### Opt-in range cache
 
@@ -163,6 +251,15 @@ Choose a cap large enough for those owners plus simultaneous requests and fill
 bookkeeping. Unpinned chunks can be evicted; pinned chunks cannot. A whole part
 larger than available capacity fails rather than bypassing the cache.
 
+`--store.option cache.merge-gap-bytes=1MiB` makes one read stretch across a
+gap of chunks nobody asked for to reach the next missing run, whatever it
+amplifies, within the largest read (4 MiB, or the source's smaller preferred
+size). The default `0` uses the gap the source
+declares: zero for the built-in sources, so their reads merge only within 1.25
+times the bytes asked. Over a remote backend, such as S3, set it to roughly the
+per-request latency times the throughput, trading bytes for requests.
+At most `1GiB`.
+
 `--store.option cache.request-pin-bytes=256MiB` optionally caps each request's
 union of retained physical chunks, including readable slack. The default is
 `0` (unlimited). It applies to recording requests only; a headroom request is
@@ -208,8 +305,51 @@ read-only and checked wrappers remain outside the configured layers.
   the original error. Retry the request after freshness catches up; the failed
   request never substitutes a newer snapshot. This is distinct from replication's
   `NOT_FOUND` / `snapshot_expired`.
+- `UNAVAILABLE` / `deadline_exceeded`: the gRPC call deadline passed before the
+  search finished. A cancelled call, a connection the server has closed or a
+  stopping server ends the search as `request_cancelled`.
 
 ### Retention and freshness
+
+At startup the node opens its collections `--store.open-threads` at a time
+(default `8`; `1` opens them one after another), each on its own thread. On a
+remote store an open is a series of round trips, so this keeps a restart from
+growing with the number of collections times the store's latency. With
+`--store.verify-on-open=full` they open one at a time.
+
+On cached storage (the `cache` storage layer), an exact (flat) kNN scan never
+pins a vector column whole. A scan that reads most of the vectors pins windows
+of `--knn.scan-window-bytes` (default `8MB`, rounded down to whole vectors) in
+turn and advises the windows of the next `--knn.scan-ahead-bytes` (default
+`64MB`) while it scores, so their fills run together. A window is released when
+the next one loads, so a scanning thread pins one window per segment. A filtered
+scan that reads fewer than half of the vectors advises and pins only the vectors
+it reads. This bounds what a request pins and what a selective search fills;
+how long filled bytes stay resident is up to the cache. Mapped and RAM files
+are scanned in place.
+
+The exact rescoring of approximate (IVF) candidates on cached storage reads its
+candidates' vectors of every segment together: each of its two stages waits on
+one read round whatever the number of segments, and the first stage also asks
+for the vectors the second most likely needs, so that the second usually finds
+them resident. A stage whose vectors span more than
+`--knn.rescore-round-bytes` of cache chunks (default `64MB`), or than the
+request's pin limit, reads them in consecutive rounds of at most that much,
+releasing each before the next, which bounds what the rescore pins. Where a
+segment's candidates cover at least half of its column's chunks, the rescore
+reads them window by window, as a scan does, instead of vector by vector.
+These settings never change results.
+
+IVF vector overlays on cached storage are never pinned whole and hold no pins
+between queries, so the cache can be smaller than the overlays. A kNN query
+reads the FAISS headers and list sizes of all the overlays it searches in one
+read round, then each search round reads the inverted lists it probes, of every
+segment, in one read round, released once they are scanned. A round whose lists
+span more than `--knn.list-round-bytes` (default `64MB`, counted in whole 64 KiB
+cache chunks, at least one scan unit) reads them in consecutive rounds of at
+most that much, releasing each before the next. The setting never changes
+results. The FAISS header (centroids and codebooks) of each searched overlay is
+still decoded onto the heap and kept with the segment.
 
 `--store.retention-ms` keeps superseded commits and their files for that many
 milliseconds after their successor is published. After a restart, every older
@@ -224,6 +364,8 @@ Shared stores poll catalog selection and the selected `STATE` on the control
 executor. `--store.refresh-poll-ms` defaults to `min(1000, retention/4)`;
 `--store.refresh-margin-ms` defaults to `retention/2`. Values must satisfy
 `0 < poll < margin < retention`; shared storage cannot disable retention.
+A search with a `min_commit` that the node has not observed brings the next poll
+forward, to at most one every 100 ms.
 Use the same retention setting on all nodes sharing a store; readers do not
 negotiate the writer's retention window.
 A successful unchanged observation renews freshness. Observations are dated
@@ -394,6 +536,61 @@ with the recorded error and the delete can simply be retried. Deleting a
 collection that failed to load at startup is also the supported way to clear
 its broken on-disk state.
 
+### Splitting a collection
+
+`POST /collections/_split` (gRPC `luxir.Admin/SplitCollection`) divides a
+collection's documents among new collections of the same tenant, so a
+collection that keeps growing can be served, merged and retired in parts, or
+handed to other nodes:
+
+```sh
+curl -s localhost:9400/collections/_split -d '{"from":"logs","parts":2}'
+```
+
+```json
+{"from":"logs","parts":[{"name":"logs_0","docs":5120344,"segments":7},{"name":"logs_1","docs":5098771,"segments":8}]}
+```
+
+`parts` names the new collections `<from>_0`, `<from>_1`, and so on; `to`
+names them explicitly instead. Every name must be free. Either all parts are
+created or none is.
+
+- The source commits first, and the parts hold exactly that commit. The source
+  is not changed: delete it, or keep it, when the parts are in place. Updates
+  it accepts after the split began are in no part, so stop writing to it first.
+- Without a `key`, each part receives whole segments, largest first, each to
+  the part with the fewest documents so far. The collection needs at least as many segments with
+  documents as there are parts. Segment files are linked, not copied, on
+  backends that support hard links, so a split takes about as long as a commit
+  and needs no extra space until the parts merge.
+- A part keeps the source's schema and continues its update versions; it is
+  an ordinary collection and accepts updates, schema changes and merges of its
+  own.
+- Which part holds a document depends on the segment it landed in, not on its
+  ID. Use a segment split for data that is no longer updated (logs, events,
+  closed periods), or send each later update or delete to every part.
+- A follower downloads each part in full, since it is a new collection.
+
+With a `key`, each document goes to the part its key value selects, so later
+updates and deletes can be routed to the one part that holds the document:
+
+```sh
+curl -s localhost:9400/collections/_split -d '{"from":"users","parts":4,"key":"id"}'
+```
+
+- The part of a value is `xxh3_64(value) % parts`, with seed 0 over the value's
+  UTF-8 bytes as indexed. Numeric IDs use their canonical string form. Send each
+  later update to `<from>_<part>` (or the `to` name at that position).
+- The key is `id` or a string field. A document with several values goes with
+  its least one; a document without the key goes to the first part.
+- Every segment holding documents of several parts is linked into each of
+  them, with a live-documents file that hides the documents of the other parts.
+  The split itself writes only those files, but until a part rewrites its
+  segments it searches and stores the hidden rows too, and term statistics
+  still count them. Merges skip the largest segments, so reclaim that space
+  with a forced merge of each part once it is in place: an update request with
+  `"commit": {"max_segments": 1}` (see [Visibility and commits](indexing.md#visibility-and-commits)).
+
 ## Visibility policy
 
 Updates become visible to searches at commit. An
@@ -402,7 +599,14 @@ new index view is published. `commit_within_ms` can coalesce publication and
 return before the update is visible while still bounding staleness.
 
 Search `freshness_ms` expresses how stale a reader may be; `0` requires the
-latest commit. Decide these together:
+latest commit. The commit (or schema update) opens the new reader on the
+indexing side before it publishes the view, so searches start on it without
+reopening anything and the first search after a commit costs no more than
+the others. A collection with no search in the last minute skips that open,
+and if it fails (logged as a warning) the same applies: the first search that
+needs the view reopens it; meanwhile searches the previous reader still
+satisfies keep using it, and those that require the new view (by freshness, or
+after a schema change) wait, counted in `service.reader_wait`. Decide these together:
 
 - Interactive writes that must be read immediately should use an immediate
   commit.
@@ -416,21 +620,75 @@ continue.
 
 ## Network ports and security
 
-Defaults:
+Luxir listens on four ports: a data and an admin listener per protocol.
 
-| Surface | Port | Control |
-|---|---:|---|
-| HTTP/JSON | 9400 | `--server.http.port` or `-p` |
-| gRPC | 9401 | `--server.grpc.port` (defaults to HTTP port plus one) |
+| Surface | Port | Binds | Control |
+|---|---:|---|---|
+| HTTP/JSON data | 9400 | `--server.host` | `--server.http.port` or `-p` |
+| gRPC data | 9401 | `--server.host` | `--server.grpc.port` (HTTP port plus one) |
+| HTTP/JSON admin | 9402 | `--server.admin.host` | `--server.admin.http.port` (HTTP port plus two) |
+| gRPC admin | 9403 | `--server.admin.host` | `--server.admin.grpc.port` (gRPC port plus two) |
 
-A configured nonzero port binds `0.0.0.0`; there is no listen-address option
-yet. Disable HTTP with `--no-http`. The gRPC server always starts.
+Both hosts default to `127.0.0.1`. The data listeners serve search, update,
+and the read-only views clients need (collection lists, schema reads, health).
+The admin listeners serve collection lifecycle, schema changes, cache control,
+`_stats` and `/metrics`, and the replication and snapshot routes followers
+use; the data listeners answer those with 404 `wrong_listener` (gRPC:
+`UNIMPLEMENTED`). Disable HTTP with `--no-http`. `--server.admin.combined`
+serves both halves on the data listeners, for single-host development only.
 
-Luxir does **not** provide TLS, authentication, authorization, per-tenant
-quotas, or a permission model. Do not expose either port directly to an
-untrusted network. Network policy is mandatory: place the
-process in a private network namespace, firewall both ports, or front them with
-an authenticated TLS proxy/service mesh.
+### HTTP connection limits
+
+The HTTP server bounds what slow, idle or numerous clients can hold:
+
+```bash
+./luxir \
+  --server.http.header-timeout-ms=10000 \
+  --server.http.body-timeout-ms=30000 \
+  --server.http.idle-timeout-ms=60000 \
+  --server.http.max-connections=0 \
+  --server.http.max-buffered-body-bytes=0
+```
+
+| Option | Default | Effect |
+|---|---|---|
+| `header-timeout-ms` | 10000 | A new connection must send its first bytes, and a request its complete headers from their first byte, within this time. |
+| `body-timeout-ms` | 30000 | The longest a request body (buffered JSON or streaming NDJSON) may go without delivering bytes. It times inactivity, not duration: an NDJSON stream that keeps sending runs as long as it likes. |
+| `idle-timeout-ms` | 60000 | How long a keep-alive connection may wait for its next request. |
+| `max-connections` | `0` | Open HTTP connections. Past it, a new connection is closed as soon as it is accepted. `0` is half the process's soft `RLIMIT_NOFILE` (logged at startup); `-1` is unlimited. |
+| `max-buffered-body-bytes` | `0` | Node-wide bytes of buffered (non-streaming) request bodies being read or served. `0` is 8 x `--indexing.max-request-body` (256 MiB by default). |
+
+A timeout closes the connection; `0` disables one. A request whose headers
+have begun but not finished is first answered `408` (`request_timeout`); the
+other timeouts close without a response. The
+timeouts only count time the server spends waiting on the client: a request
+the server is executing, a commit or replica wait, and an NDJSON stream whose
+reads are paused for backpressure (`--indexing.max-inflight-batches`, a
+checkpoint, a commit) are never timed out, however long they take. Response
+delivery to a slow reader is bounded separately by flow control (see
+[Threads and streaming backpressure](#threads-and-streaming-backpressure)).
+
+A buffered body with a `Content-Length` reserves its whole length before any of
+it is read; a chunked body reserves as it arrives. A request that would take
+the node past `max-buffered-body-bytes` is answered `503` with error code
+`buffered_body_limit` and `Retry-After: 1` without reading its body, and the
+connection closes. A request is always admitted while no other request holds
+buffered bytes, so a cap below `--indexing.max-request-body` limits concurrency,
+not size. Reservations are held until the response completes. NDJSON streams
+do not reserve: their memory is bounded per connection by
+`--indexing.max-inflight-batches` and the stream batch sizes.
+
+A failed accept (for example `EMFILE`, out of descriptors) is retried after an
+exponential backoff from 10 ms to 1 s instead of immediately. Refused
+connections and accept failures log at most one warning per 10 s.
+
+Luxir does **not** provide authentication, authorization, per-tenant quotas,
+or a permission model. Whoever reaches a data listener can read and write
+every collection, and whoever reaches an admin listener can delete
+collections and download index files. Keep the admin listeners on loopback
+or a management network, firewall both, and enable TLS on any listener that
+leaves the host. [Security](security.md) covers TLS, mutual TLS, FIPS mode, and
+how errors are reported without internal detail.
 
 ## Health and logging
 
@@ -469,6 +727,8 @@ The first sweep after startup (a writer's at open, a follower's after its first
 advance) holds older manifests and their files for one full retention window;
 later sweeps do not extend it. Writer startup sweeps unreferenced index files
 from fenced, older epochs; it leaves files of newer epochs alone.
+A removal that fails is retried once with the next retirement; whatever is
+still left goes with the next writer startup's sweep.
 Exclusive startup adopts the catalog and cleans up abandoned trees. Shared
 startup cleans up only this node's entries and logs uncataloged trees.
 Once retention is due, removal durably deletes `STATE` first, fencing existing
@@ -518,7 +778,51 @@ Set log verbosity with:
 ```
 
 Valid spdlog levels include `trace`, `debug`, `info`, `warn`, `error`, and
-`critical`. Startup logs include the loaded time-zone database version.
+`critical` (release builds compile `trace` out). Startup logs include the
+loaded time-zone database version and the logging settings.
+
+### Log format
+
+Each line starts with a UTC timestamp in ISO 8601 with microseconds, the
+level, the thread id and the source location:
+
+```text
+2026-11-12T18:04:31.120488Z warning T4182 SearchRequest.cpp:180 slow search: tenant='t0' collection='logs' ...
+```
+
+`--log.format=json` writes one JSON object per line instead, for log
+collectors:
+
+```json
+{"ts":"2026-11-12T18:04:31.120488Z","level":"warning","thread":4182,"src":"SearchRequest.cpp:180","msg":"slow search: ..."}
+```
+
+`--log.level` is an alias of `--log-level`.
+
+### Operational logs
+
+These lines are meant for diagnosing a slow or struggling node. Thresholds are
+in milliseconds; a negative value disables a line and `0` logs every
+occurrence.
+
+| Option | Default | Lines |
+|---|---|---|
+| `--log.slow-search-ms` | 1000 | `slow search` (WARN): tenant, collection, `request_id`, total and queued time, outcome, segments, op names, warnings, and the request JSON |
+| `--log.slow-search-source-chars` | 1024 | Request JSON kept in a slow-search line; `0` omits it (requests can carry user data) |
+| `--log.slow-index-ms` | 5000 | `slow index batch`, `slow flush`, `slow commit`, `slow delete pass`, `slow merge`, `slow vector build`, `slow reader refresh` / `prepare` (INFO), with collection, sizes and duration |
+| `--log.slow-storage-ms` | 1000 | Threshold for storage plugins (a remote directory implementation) to log slow requests; the core engine does not log against it |
+| `--log.summary-interval-s` | 60 | `node summary` (INFO): search rate, mean and p50/p99 bucket, errors; ingest rate and rejections; background stage counts and mean times; indexing RAM, RSS, PSI `some avg10` for CPU, I/O and memory, and cgroup CPU throttling over the interval. `0` disables it |
+| `--log.rate-limit-ms` | 10000 | Minimum gap between two lines of one repeating warning. The next line reports how many were held back (`(+N similar held back)`) |
+
+Rate-limited lines: search rejections, update rejections, per-document engine
+faults, index batches with rejected documents (with the first error), indexing
+RAM pressure flushes, and HTTP/gRPC response stream pauses (a slow client).
+Plugins can rate-limit their own lines with `LOG_LIMITED` and read the
+thresholds from `logs::settings()` (`src/luxir/util/log.h`).
+
+Read `node summary` with the host's metrics: rising `psi_some_avg10 io` with
+flat search volume points at the disk's throughput or IOPS limits, and
+`cpu_throttled` and `psi cpu` at the container's CPU limit or CPU credits.
 
 ## Stats and monitoring
 
@@ -568,9 +872,9 @@ Flags accept exactly `true` or `false`; `format` accepts `json` or
 `prometheus`. Any other value is a 400.
 
 ```bash
-curl 'http://localhost:9400/_stats'                                  # cheap counters
-curl 'http://localhost:9400/_stats?collections=true&system=true'     # everything without directory listings
-curl 'http://localhost:9400/collections/docs/_stats?segments=true'   # one collection's layout
+curl 'http://localhost:9402/_stats'                                  # cheap counters (admin listener)
+curl 'http://localhost:9402/_stats?collections=true&system=true'     # everything without directory listings
+curl 'http://localhost:9402/collections/docs/_stats?segments=true'   # one collection's layout
 ```
 
 ### JSON response
@@ -608,7 +912,7 @@ Two byte counts measure different things and will disagree:
 
 `service` counters are process-wide and reset on restart. Each activity
 (`operations` per transport, `search`, `index_batches`, `flush`, `commit`,
-`delete_pass`, `merge`, `vector_build`, `reader_refresh`) reports `in_flight`, completions by outcome
+`delete_pass`, `merge`, `vector_build`, `reader_refresh`, `reader_wait`) reports `in_flight`, completions by outcome
 (`ok`, `error`, `cancelled`) and a `duration` histogram. Histogram `counts` are
 cumulative, aligned with `service.request_duration_bounds` (requests, search
 execution and index batches, from 10 microseconds) or
@@ -648,7 +952,9 @@ the response correlates directly with a directory listing: each segment's
 are the sortable strings embedded in filenames (segment `s0a` with `live_gen`
 `01` has its deletes in `s0a__L01`). These strings sort in generation order,
 and an absent field means none. `schema_gen`, `index_gen`, `core_gen`, and
-`update_version` are numeric. The `commit_<index_gen>.<epoch>` manifest selected
+`update_version` are numeric. `update_version` is a high-water mark: the
+highest update version the commit reflects, which does not imply that every
+lower-versioned update is in it. The `commit_<index_gen>.<epoch>` manifest selected
 by `STATE` references an immutable `schema_0.0.<local>.<epoch>` file in the
 incarnation. Schema files contain the authored definition and field introduction
 history, with the same length/xxh3 footer as manifests. They participate in the
@@ -679,7 +985,7 @@ scrape_configs:
   - job_name: luxir
     scrape_interval: 15s
     static_configs:
-      - targets: ["localhost:9400"]
+      - targets: ["localhost:9402"]  # the admin listener
 ```
 
 Prometheus supplies `up`, `job`, and `instance`. Aggregate service traffic over
@@ -708,9 +1014,14 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_ingest_documents_total`, `luxir_ingest_delete_ids_total` | Documents accepted into indexing or rejected/rolled back, and accepted delete IDs. Acceptance does not mean durability; commits can still fail. Deletes count submitted IDs, not matched documents. |
 | `luxir_ingest_document_errors_total` | Documents rejected with an error of their own, by `kind`: `invalid_request` is bad input, `internal` an engine fault on that document. Documents rolled back with a failed batch have no error of their own. |
 | `luxir_stream_pauses_total` | Response backpressure events by transport. |
+| `luxir_update_admission_in_flight`, `luxir_update_admission_in_flight_bytes`, `luxir_update_admission_max_in_flight`, `luxir_update_admission_max_bytes` | Updates admitted node-wide and not yet complete, their raw request bytes, and the two limits (`0` is unlimited). See [Update admission](#update-admission). |
+| `luxir_update_admission_rejected_total`, `luxir_update_admission_paused_total` | Unary gRPC and buffered HTTP updates refused by update admission, and times an update stream (gRPC `UpdateStream`, NDJSON) stopped reading for want of room. |
 | `luxir_http_connections`, `luxir_http_io_threads` | Live HTTP sessions and running connection-shard threads; the thread gauge excludes the accept thread. gRPC active calls are in `luxir_requests_in_flight`. |
+| `luxir_http_rejected_connections_total`, `luxir_http_accept_errors_total` | HTTP connections closed on accept past `--server.http.max-connections`, and failed accepts (each followed by a backoff). See [HTTP connection limits](#http-connection-limits). |
+| `luxir_http_timeouts_total` | HTTP connections closed waiting on the client, by `kind`: `header` (a new connection's first bytes or a request's headers), `body`, `idle` (between keep-alive requests). |
+| `luxir_http_buffered_body_bytes`, `luxir_http_buffered_body_rejections_total` | Bytes reserved by buffered HTTP request bodies, and requests refused with 503 at `--server.http.max-buffered-body-bytes`. |
 | `luxir_control_threads`, `luxir_control_busy`, `luxir_control_queued`, `luxir_control_tasks_total` | Control executor thread count, tasks running, tasks queued, and tasks completed. |
-| `luxir_background_total`, `luxir_background_in_flight`, `luxir_background_duration_seconds` | Flush, commit-finish, merge, vector-build, and reader-refresh stages by `kind`. These are stage attempts; a commit handing off to a forced merge can have multiple finish stages. |
+| `luxir_background_total`, `luxir_background_in_flight`, `luxir_background_duration_seconds` | Flush, commit-finish, delete-pass, merge, vector-build, reader-refresh (reader opens, normally on the publishing thread) and reader-wait (searches waiting for another thread's reader open) stages by `kind`. These are stage attempts; a commit handing off to a forced merge can have multiple finish stages. |
 | `luxir_node_memory_budget_bytes`, `luxir_search_request_memory_limit_bytes` | Configured managed-memory budget and tracked per-search ceiling. Neither is a process RSS limit. |
 | `luxir_index_ram_*_bytes` | Indexing reservations, budget, draining reservations, pending merge demand, and retained delete packets (part of the reservations, never freed by a flush). The budget is soft; pending demand is capped at that budget when limited. |
 | `luxir_storage_ram_bytes`, `luxir_storage_ram_limit_bytes` | RAM storage consumption and its cap, separate from filesystem usage. |
@@ -731,6 +1042,7 @@ With `collections=true`:
 | `luxir_index_committed_bytes`, `luxir_index_last_commit_timestamp_seconds` | Current snapshot descriptor bytes and publication timestamp. An old timestamp alone does not indicate a problem on an idle collection. |
 | `luxir_index_directory_bytes` | Directory-listing bytes; only with `files=true`. See the two byte counts above. |
 | `luxir_index_commits_total` | Commits since the writer opened. |
+| `luxir_merge_reclaims_total` | Merges started to reclaim deletes of segments the merge policy no longer merges. |
 | `luxir_index_retained_delete_bytes` | Delete packets the writer retains for its pending set and merge catch-up, counted once per packet; part of `luxir_index_ram_reserved_bytes`. |
 | `luxir_collection_searches_total`, `luxir_collection_search_seconds_total` | Searches that reached the collection, by `outcome`, and their summed duration from submission to the final response. The mean is the ratio of the two rates. |
 | `luxir_collection_index_batches_total`, `luxir_collection_index_batch_seconds_total` | The collection's index batches by `outcome`, and their summed processing time. |
@@ -840,6 +1152,23 @@ workers.
 ./luxir --server.workers=2
 ```
 
+Searches run ahead of indexing for idle workers, but a vector index build
+(IVF training and encoding) or a merge spreads over every worker, and its tasks
+keep their threads until they finish. While searches are running,
+`--indexing.background-threads` caps the threads such a job uses, its own
+included; helpers past the cap leave at their next unit of work (a slice of
+rows, a merge batch) and hand their workers back to the searches. Once no
+search has run for 250 ms the job widens to every worker again, so an
+ingest-only node builds and merges at full speed. The default (`0`) is half of
+`--server.workers`, at least one; `-1` never narrows. Every job always keeps
+its own thread, so concurrent jobs in several collections can together exceed
+the cap by one thread each. A narrowed build or merge takes longer: it trades
+build time for search latency.
+
+```bash
+./luxir --indexing.background-threads=2
+```
+
 HTTP searches with `max_parallel: 0` (the default) start on the receiving
 connection thread and adaptively use idle cores after earning work credit.
 `1` runs serially on an arena worker, keeping an expensive query off its
@@ -918,6 +1247,12 @@ lock still wait for the drain.
 ./luxir --server.control-threads=4
 ```
 
+Plugin HTTP routes that wait on storage or locks (registered as control
+routes) run on a separate pool, `--server.plugin-control-threads` (default `4`,
+minimum `1`), so a plugin route blocked on slow storage never holds a thread
+the engine's control work needs. Raise it when a plugin's control routes queue
+behind each other, for instance many concurrent detaches during a storage stall.
+
 `--server.stream_buffer_bytes` sets the per-HTTP-connection and per-gRPC-call
 high-water mark for serialized responses (default 1 MiB). Producers pause above
 it and resume after the buffer drains below half. Increase it only when more
@@ -964,12 +1299,34 @@ the node unlimited. The resolved values are logged at startup.
 - Lower `indexing.max-inverter-ram-mb` to trade merge work for flush latency and
   peak RSS: smaller flushes land sooner and cost less at once, at the price of
   more segments to merge.
+- `indexing.parallel-update-chunk-docs` (default 250) and
+  `indexing.parallel-update-max-chunks` (default 8) let one large update
+  request use several cores: a request that is not `all_or_none` and has at
+  least twice the chunk size is split into up to that many chunks, each indexed
+  into its own inverter in parallel. Every copy of an id stays in one chunk, so
+  results are the same as indexing the request whole. Each chunk flushes to its
+  own segment, so splitting adds merge work; `0` chunk docs turns it off.
 - A merge that cannot reserve its memory waits and asks indexing to give some
   back, but never more than half of `indexing.max-ram-mb`: idle inverters are
   flushed for it only while indexing holds more than that half, and only an
   inverter holding at least its share of the half (and at least
   `indexing.pressure-flush-floor-mb`, default 4). Without a waiting merge,
   inverters are flushed only once the whole budget is in use.
+- `indexing.max-merge-working-set-mb` (default `0`, meaning `indexing.max-ram-mb`)
+  bounds the estimated working set of a background merge's most expensive
+  field (ord column uninversion, term ord maps, geo and range point
+  rebuilds); sources that would push it past the limit wait for a later
+  merge. A force merge over the limit still runs, with a warning. The size of
+  the segments merges build is set per collection, in the schema's
+  `merge_policy` (see [Merge policy](schema.md#merge-policy)).
+- `indexing.merge-max-bytes` and `indexing.merge-max-docs` set this node's
+  default caps on merged segments; the `-vector` forms (for example
+  `indexing.merge-max-bytes-vector`) apply to schemas with a vector field and
+  the `-remote` forms to remote storage, which takes precedence. `0` is
+  unlimited. The defaults are those in [Merge policy](schema.md#merge-policy),
+  and a collection's `merge_policy` fields override them. The default schema
+  declares vector suffixes (`_v`, `_vs`), so its collections take the
+  `-vector` caps.
 
 `--indexing.source-default` (default off) keeps every document as submitted
 (the `_source_` stored resource) in each new collection whose schema does not
@@ -982,22 +1339,32 @@ collections are never changed by it.
 Applying a delete or an update by id looks up the id in every segment whose
 id range could hold it. An id filter on each segment rules most of those
 segments out without reading their id dictionaries, which matters most when
-those segments are on remote storage. Segments get no filter by default.
+those segments are on remote storage. New segments get a `fuse16` filter by
+default.
 
 ```bash
 ./luxir --indexing.id-filter=bloom
 ```
 
-- `indexing.id-filter` picks what new segments get: `none` (default),
-  `bloom`, `fuse8` or `fuse16`. Each segment records its own filter, so a
-  change needs no reindex; merged segments move to the current choice.
+- `indexing.id-filter` picks what new segments get: `none`, `bloom`, `fuse8`
+  or `fuse16` (default). Each segment records its own filter, so a change
+  needs no reindex; merged segments move to the current choice.
+- `fuse16` costs about 18-20 bits per id and lets 0.0015% of absent ids through,
+  so even a batch of thousands of ids usually skips a segment. Building it
+  holds about 34 bytes per id while a segment's id dictionary is written.
+- Key cap: a `fuse8` or `fuse16` builder whose segment can hold more than
+  min(2^24, `indexing.max-ram-mb` / 4 / 34 bytes) ids (16.8M ids, about
+  570 MB, once the indexing budget is 2.2 GB or more or unlimited) builds a
+  `bloom` filter instead, at max(32, `indexing.id-filter-bits-per-key`) bits
+  per id. That skips segments nearly as well (about 0.003% of absent ids pass)
+  at 4 bytes per document and needs no builder memory. Each such fallback is
+  logged at info level.
 - `indexing.id-filter-bits-per-key` (default 16) and `indexing.id-filter-min-kb`
-  (default 16) size a `bloom` filter. More bits per id lower its false
+  (default 16) size a `bloom` filter only: one chosen explicitly, the fallback
+  above the key cap (which uses at least 32 bits per id), and the rare fallback
+  when a fuse filter cannot be built. More bits per id lower its false
   positive rate (about 1.3% at 10, 0.13% at 16, 0.004% at 32) at that many
   bits of RAM and disk per document.
-- `fuse16` costs about 18-20 bits per id and lets 0.0015% of absent ids through,
-  so even a large batch of ids usually skips a segment. Building it holds
-  about 35 bytes per id while a segment's id dictionary is written.
 - With `none`, deletes look up every segment whose id range overlaps the
   batch.
 
@@ -1027,6 +1394,68 @@ The HTTP request limits distinguish bounded material from streams:
   (`--server.workers`) plus two; `1` indexes one batch at a time. Reads pause
   when the limit is reached and resume as batches are indexed, without waiting
   for earlier batches to complete. A larger limit uses more staging memory.
+  The same window bounds the updates one gRPC `UpdateStream` call has
+  admitted and not yet answered.
+
+### Update admission
+
+Every update request, on either transport and for every collection, is
+admitted node-wide before it reaches a writer, and holds its slot until it
+completes. Indexing runs at lower priority than search, so without a bound a
+client could queue updates faster than a busy node indexes them until memory
+ran out.
+
+```bash
+./luxir \
+  --indexing.max-inflight-updates=1024 \
+  --indexing.max-inflight-update-bytes=512MB
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `indexing.max-inflight-updates` | 32 per `--server.workers`, at least 256 | Updates admitted and not yet complete. `0` is unlimited. |
+| `indexing.max-inflight-update-bytes` | 25% of `--indexing.max-ram-mb` (12.5% of `--max-ram-mb` when that is unlimited), at least twice `--indexing.max-request-body` | Raw request bytes those updates hold. `0` is unlimited, as is the default when every RAM budget is. |
+
+An update counts its raw body: a buffered HTTP request, one gRPC message, or
+one internal NDJSON batch. A single update larger than the whole byte limit is
+admitted when nothing else is in flight, so the limit never makes a valid
+request impossible. The slot is released when the writer finishes with the
+update, whatever its outcome, before any replica wait.
+
+Past either limit:
+
+- a unary gRPC `Update` fails with `RESOURCE_EXHAUSTED` (code
+  `too_many_updates`);
+- a buffered HTTP `_update` gets `429 Too Many Requests` with `Retry-After: 1`
+  and the same code, before its body is decoded;
+- a gRPC `UpdateStream` call and an NDJSON stream stop reading and resume when
+  updates complete. Nothing is refused mid-stream: the client's writes back up
+  through TCP or HTTP/2 flow control. A message a stream has already read, and
+  an NDJSON group close or commit, still go ahead, so each stream can overshoot
+  by one update.
+
+No thread waits for room; a paused stream is resumed by the release that makes
+it. Refusing or pausing happens before the writer sees the update, so it never
+fails a writer or a shared inverter. Admitted bytes are also charged to the
+indexing RAM budget as draining reservations (`luxir_index_ram_draining_bytes`):
+merges wait for that RAM, but inverters are not flushed for it, since flushing
+would not free it.
+
+`_stats` reports the current state under `service.update_admission`.
+
+gRPC also bounds its transport:
+
+```bash
+./luxir --server.grpc.max-concurrent-streams=1024 --server.grpc.resource-quota-mb=4096
+```
+
+- `server.grpc.max-concurrent-streams` (default 1024) caps the calls one client
+  connection may have open at once (HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS`);
+  `0` uses gRPC's own default, unlimited.
+- `server.grpc.resource-quota-mb` caps the memory gRPC's own buffers may use
+  across connections; under it gRPC shrinks flow-control windows and refuses
+  new calls. It defaults to 25% of `--max-ram-mb`, at least 64, and is
+  unlimited when `--max-ram-mb` is. `0` is unlimited.
 
 gRPC has one request limit, on the size of each received message (a unary
 request or one message of a stream):
@@ -1188,6 +1617,30 @@ publishes it under a new incarnation so followers cannot confuse it with an
 older generation of their current source. File retirement does not fsync removals:
 reappearing obsolete files are harmless and a later sweep reclaims them.
 
+### Running under systemd
+
+The server speaks systemd's notification protocol without needing libsystemd,
+so a unit can use `Type=notify`. Luxir sends `READY=1` once the HTTP and gRPC
+servers accept connections, and `STOPPING=1` when a shutdown signal starts the
+drain. With `WatchdogSec=` set, Luxir sends `WATCHDOG=1` every quarter of the
+timeout. During startup it pings unconditionally; `TimeoutStartSec=` bounds
+startup. Once the server is ready, a ping first requires `GET /health` on the
+HTTP port to answer over loopback, with each probe given a quarter of the
+timeout. A server that accepts no connections or routes no requests for the
+whole timeout is therefore aborted (`SIGABRT` by default, which leaves a core
+that shows where it hung) and restarted under `Restart=`. Without HTTP, the
+pings only show that the process is alive. Outside systemd, none of this does
+anything.
+
+```ini
+[Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=300
+WatchdogSec=60
+Restart=always
+```
+
 At startup, a collection whose top-level index metadata cannot be parsed is
 kept as a tombstone rather than preventing healthy collections from loading.
 Queries and updates to that collection return the recorded load error as an
@@ -1195,6 +1648,103 @@ Queries and updates to that collection return the recorded load error as an
 will not silently recreate storage over it. Other segment corruption is
 detected when the affected reader is opened, or earlier with the
 [file integrity checks](#file-integrity-checks) below.
+
+## Crash reports
+
+On a fatal signal (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGABRT`) the
+server writes a report to stderr and then dies by the same signal, so a core
+dump is still produced when the core limit allows one. The report starts with
+the signal, the fault address, the thread name, the version and commit, the
+executable's build ID and load base, and the raw frame addresses, written with
+async-signal-safe calls only:
+
+```
+Luxir crashed: SIGSEGV (code 1, addr 0x10) in thread luxir_tbb_3 (tid 4242)
+Luxir 0.5.0 (armv8-a) commit 0123abcd...
+build-id 5f2c... load base 0xaaaab2c40000
+#0 0xaaaab3a1c7e4 (luxir+0xddc7e4)
+Running requests: 2, recorded in /data/node/inflight
+  search grpc running tenant=t0 collection=products request_id=r-17 max_parallel=0 age_ms=1532 tid=4242 op=q:top_docs [crashing thread]
+  update http queued tenant=t0 collection=logs age_ms=40 tid=4198 op=docs=500 deletes=0
+  memory 2210 ms ago: resident 1934622720 bytes, peak 2013265920 bytes, cgroup 2041577472 of 2147483648 bytes
+```
+
+The running requests follow the frames (see [Post-mortem](#post-mortem)
+below); `[crashing thread]` marks those last advanced by the thread that
+crashed. With a filesystem data directory, the same report is also written to
+`node/crash.txt` in it, replacing the previous one, so it survives a lost
+stderr.
+
+On Linux a symbolized stack trace follows: function names from the
+executable's symbol table, and source lines when it carries DWARF. It is
+abandoned after a few seconds (for example when the crash corrupted the
+allocator); the raw frames remain usable with the debug file whose build ID
+matches: `addr2line -f -C -e luxir.debug 0xddc7e4`. An uncaught exception is
+reported with its type and message before the abort. Threads the server names
+(request, search, accept and background threads) get an alternate signal
+stack, so a stack overflow on them is reported too. `--no-crash-handler`
+leaves fatal signals to their default action, for example under a debugger.
+AddressSanitizer builds keep ASan's own report.
+
+### Post-mortem
+
+Every node keeps a fixed table of its running requests: searches from
+dispatch to their final reply (`queued` while waiting for `min_commit`,
+`running`, then `replying`), update batches from admission until indexed
+(`queued` behind the writer, then `running`), and administration requests
+(collection create, delete, rename and swap, schema, stats, cache control and
+plugin routes) while their handler runs. Each entry records the kind,
+transport, tenant and collection, `request_id`, start time, thread, a short
+operation summary (a search's `name:kind` ops and its `max_parallel`, an
+update's document and delete counts) and its phase. Fields longer than the
+table's fixed width are truncated. The table has 256 entries; requests past a
+full table run normally and are counted as untracked.
+
+With a filesystem data directory the table lives in `node/inflight` (about
+64 KiB, mapped shared), so the kernel keeps its last state even when the
+process cannot report anything itself: `SIGKILL`, the kernel or cgroup OOM
+killer. The file also records whether the node shut down cleanly, the fatal
+signal or uncaught exception the crash handler saw, and a memory sample taken
+every 5 seconds: resident and peak resident bytes, and the cgroup's
+`memory.current`, `memory.max` and `memory.events` `oom_kill` count.
+
+When a node starts on a directory whose previous process did not shut down
+cleanly, it logs a warning naming the likeliest cause, the memory at the last
+sample, and every request and collection that was running:
+
+```
+The previous run on this data directory did not shut down cleanly: oom_kill (cgroup memory.events oom_kill rose from 0 to 1)
+  pid 812, Luxir 0.5.0 commit 0123abcd5678, started 2026-11-18T09:12:03Z; at the last memory sample (2026-11-18T10:40:51Z): resident 1953 MiB, peak 1990 MiB, cgroup 2040 MiB of 2048 MiB
+  2 requests were running; collections: t0/logs (1) t0/products (1)
+    search grpc running t0/products request_id=r-17 op=q:top_docs,f:field_facet started 2026-11-18T10:40:50Z
+    update http queued t0/logs op=docs=500 deletes=0 started 2026-11-18T10:40:52Z
+```
+
+The cause is the strongest evidence available:
+
+| `cause` | Evidence |
+|---|---|
+| `uncaught_exception` | `std::terminate` ran; `detail` has the exception's type and message |
+| `signal` | The crash handler saw a fatal signal; `detail` names it, and `node/crash.txt` has the report |
+| `oom_kill` | The cgroup's `oom_kill` count rose since the last sample (only where the cgroup and its counter survive the restart; a new unit or container cgroup starts at zero) |
+| `forced_exit` | The process was killed, or signalled a second time, while shutting down |
+| `memory_limit` | At the last sample, cgroup memory or resident memory was within 10% of the cgroup limit or of host memory |
+| `unknown` | Killed without a report: `SIGKILL`, an OOM kill in a cgroup this process cannot see (a container that was recreated), or power loss |
+
+The same record is in `/_stats` as `unclean_exit` (cause, detail, pid,
+version, start and last sample times, memory, and the `requests` that were
+running) and in Prometheus as `luxir_unclean_exit_info{cause,version}`,
+`luxir_unclean_exit_timestamp_seconds`, `luxir_unclean_exit_resident_bytes`,
+`luxir_unclean_exit_cgroup_memory_bytes`, `luxir_unclean_exit_cgroup_memory_max_bytes`,
+`luxir_unclean_exit_requests` and
+`luxir_unclean_exit_collection_requests{tenant,collection}`. They stay until
+the node restarts after a clean shutdown, so an alert on
+`luxir_unclean_exit_info` fires for the whole life of the process that
+followed a crash. The file is versioned and checked field by field: a record
+that does not validate is ignored with a warning, and the node starts
+normally. A RAM data directory and a read-only node keep the table in memory
+only: a crash report still lists the running requests, but nothing survives
+the process.
 
 ## File integrity checks
 
@@ -1269,7 +1819,7 @@ Before treating Luxir as a production service, account explicitly for the
 features it does not yet supply:
 
 - no automatic failover, leader election, or distributed query execution;
-- no built-in TLS/authentication/authorization;
+- no built-in authentication or authorization (TLS and mutual TLS are built in; see [Security](security.md));
 - no scheduled backups or automatic restore (use `luxir pull` and `luxir promote`);
 - pre-1.0 wire and schema interfaces that may change.
 

@@ -11,6 +11,30 @@
 
 namespace luxir {
 
+namespace {
+
+void checkPreadOp(ReadOp op, uint64_t size) {
+  checkReadOp(op, size);
+  uint64_t limit = (uint64_t)std::numeric_limits<off_t>::max();
+  if (op.offset > limit || op.length > limit - op.offset) throw std::out_of_range("pread offset exceeds off_t");
+}
+
+std::exception_ptr preadOp(FSReadHandle& file, const PreadOptions& options, ReadOp op) noexcept {
+  try { file.read(op, options); } catch (...) { return std::current_exception(); }
+  return nullptr;
+}
+
+struct PreadTask {
+  std::shared_ptr<FSReadHandle> file;
+  PreadOptions options;
+  ReadOp op;
+  ReadDone done;
+
+  void operator()() noexcept { done(0, preadOp(*file, options, op)); }
+};
+
+} // namespace
+
 PreadReadSource::PreadReadSource(const std::filesystem::path& path, std::shared_ptr<ReadIOPool> pool,
                                ReadIdentity identity, PreadOptions options)
     : pool(std::move(pool)), options(options) {
@@ -32,9 +56,26 @@ PreadReadSource::PreadReadSource(std::shared_ptr<FSReadHandle> file, std::shared
 PreadReadSource::~PreadReadSource() = default;
 uint64_t PreadReadSource::size() const { return file->size(); }
 const ReadIdentity& PreadReadSource::identity() const { return file->identity(); }
-ReadSource::Shape PreadReadSource::shape() const { return {256 * 1024, 0, pool->concurrency()}; }
+ReadSource::Shape PreadReadSource::shape() const {
+  return {256 * 1024, 0, pool->concurrency(), ReadIOPool::queuedBytes<PreadTask>()};
+}
 
 void PreadReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexcept {
+  if (ops.size() == 1) {
+    PreadTask task = {file, options, ops.front(), std::move(done)};
+    std::exception_ptr error;
+    try {
+      checkPreadOp(task.op, task.file->size());
+      if (task.op.length) {
+        if (pool->tryEnqueue(task)) return;
+        throw std::system_error(ECANCELED, std::generic_category(), "read I/O pool is stopping");
+      }
+    } catch (...) { error = std::current_exception(); }
+    task.done(0, error);
+    return;
+  }
+
+  if (ops.empty()) return;
   std::shared_ptr<ReadDone> completion;
   try { completion = std::make_shared<ReadDone>(done); }
   catch (...) {
@@ -46,15 +87,11 @@ void PreadReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexcept 
     std::exception_ptr error;
     try {
       ReadOp op = ops[i];
-      checkReadOp(op, file->size());
-      uint64_t limit = (uint64_t)std::numeric_limits<off_t>::max();
-      if (op.offset > limit || op.length > limit - op.offset) throw std::out_of_range("pread offset exceeds off_t");
+      checkPreadOp(op, file->size());
       if (op.length) {
         if (!pool->enqueue([file = file, options = options, op, completion, i]() noexcept {
-          std::exception_ptr failure;
-          try { file->read(op, options); } catch (...) { failure = std::current_exception(); }
-          (*completion)(i, failure);
-        })) throw std::system_error(EAGAIN, std::generic_category(), "read I/O queue is full");
+          (*completion)(i, preadOp(*file, options, op));
+        })) throw std::system_error(ECANCELED, std::generic_category(), "read I/O pool is stopping");
         continue;
       }
     } catch (...) { error = std::current_exception(); }

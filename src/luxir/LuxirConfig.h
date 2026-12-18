@@ -11,6 +11,8 @@
 #include <vector>
 #include <oneapi/tbb/info.h>
 
+#include "luxir/index/MergePolicy.h"
+
 namespace CLI { class App; }
 
 namespace luxir {
@@ -21,7 +23,62 @@ struct NodeConfig {
   void validate() const;
 };
 
+// TLS for a listener or a client.  An empty cert means plaintext.
+struct TlsConfig {
+  std::string cert;       // PEM certificate chain (leaf first)
+  std::string key;        // PEM private key
+  // PEM CA bundle.  On a server: present means clients must offer a
+  // certificate that chains to it (mutual TLS).  On a client: the CAs that
+  // may sign the server's certificate (empty: the system trust store).
+  std::string ca;
+  std::string min_version = "1.2";  // 1.2 or 1.3
+  // TLS 1.2 cipher list (OpenSSL syntax).  The default allows only forward
+  // secret AEAD suites, all of which are FIPS approved.
+  std::string ciphers =
+      "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+      "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256";
+  // TLS 1.3 suites.  ChaCha20 is left out because it is not FIPS approved.
+  std::string ciphersuites = "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256";
+
+  bool enabled() const { return !cert.empty(); }
+  // Throws std::invalid_argument naming the bad option; `prefix` is the
+  // option group ("tls" or "replication.tls").
+  void validate(const std::string& prefix, bool server) const;
+};
+
+// FIPS mode: load the OpenSSL FIPS provider and allow only approved algorithms.
+struct FipsConfig {
+  bool enabled = false;
+  // Directory holding fips.so; empty: <prefix>/lib/ossl-modules beside <prefix>/bin/luxir.
+  std::string module_dir;
+  // The fipsmodule.cnf that `openssl fipsinstall` wrote for this fips.so on
+  // this host; empty: <module_dir>/fipsmodule.cnf.
+  std::string config;
+};
+
 struct ServerConfig {
+  // Address the data listeners (search, update, get) bind.  Loopback by
+  // default: serving other hosts is an explicit choice.
+  std::string host = "127.0.0.1";
+
+  // The admin listeners serve collection lifecycle, schema changes, cache
+  // control, stats and metrics, and the replication and snapshot routes that
+  // followers use.  None of these are served on the data listeners, so the
+  // admin ports can be firewalled apart from the data ports.  Luxir has no
+  // authentication: whoever can reach the admin ports can delete collections
+  // and download index files.
+  struct Admin {
+    std::string host = "127.0.0.1";
+    // <0: two above the matching data port (http.port + 2, grpc.port + 2).
+    int http_port = -1;
+    int grpc_port = -1;
+    // Serve the admin surface on the data listeners too, as one listener per
+    // protocol.  For single-host development only.
+    bool combined = false;
+  } admin;
+
+  TlsConfig tls;
+
   // Cap on buffered (rendered/serialized) response bytes, per HTTP connection
   // and per gRPC call (an HTTP/2 connection can multiplex several calls, each
   // with its own cap).  Streaming producers pause above this high-water mark
@@ -44,6 +101,12 @@ struct ServerConfig {
   // At least 1.
   int control_threads = 2;
 
+  // Threads of the executor that runs plugin HTTP routes registered with
+  // HttpRouteExecutor::CONTROL. Separate from control_threads, so engine
+  // control work never queues behind a plugin route blocked on storage.
+  // At least 1.
+  int plugin_control_threads = 4;
+
   int resolveWorkers() const {
     if (workers > 0) return workers;
     int cores = std::max(1, oneapi::tbb::info::default_concurrency());
@@ -61,6 +124,17 @@ struct ServerConfig {
     // buffered-request ceilings move together.  Values above INT_MAX (gRPC's
     // own ceiling) are clamped by the server.
     int64_t max_receive_message_size = 0;
+    // Serve the gRPC reflection service.  Off by default: it lists the API to
+    // anyone who can connect.
+    bool reflection = false;
+    // HTTP/2 SETTINGS_MAX_CONCURRENT_STREAMS: calls one client connection
+    // may have open at once.  0 = gRPC's own default (unlimited).
+    int64_t max_concurrent_streams = 1024;
+    // Memory gRPC itself may use for transport buffers, across connections
+    // (grpc::ResourceQuota); under pressure it shrinks windows and refuses
+    // new calls.  -1 = auto: a quarter of the node budget (max_ram_mb), at
+    // least 64 MiB, or unlimited when that budget is.  0 = unlimited.
+    int64_t resource_quota_mb = -1;
 
     /// Resolve threads: 0 means auto (affinity-aware concurrency / 2, minimum 1).
     int resolveThreads() const {
@@ -73,6 +147,29 @@ struct ServerConfig {
     bool enabled = true;
     int port = 9400;
     int threads = 0;  // 0 = auto
+
+    // Client wait limits in milliseconds; 0 disables one. Each counts only
+    // time the server spends waiting on the client: a request the server is
+    // working on, a commit wait, or a stream it has paused for backpressure is
+    // never timed. A timeout closes the connection.
+    // Header: a new connection's first bytes, and a request's headers from
+    // their first byte.
+    int64_t header_timeout_ms = 10'000;
+    // Body: the longest gap between reads of a request body that make
+    // progress, buffered or streaming NDJSON. A long stream that keeps
+    // sending is never cut.
+    int64_t body_timeout_ms = 30'000;
+    // Idle: a keep-alive connection waiting for its next request.
+    int64_t idle_timeout_ms = 60'000;
+    // Open connections; past it a new connection is closed as accepted.
+    // 0 = auto: half the soft RLIMIT_NOFILE. -1 = unlimited.
+    int64_t max_connections = 0;
+    // Node-wide bytes of buffered (non-streaming) request bodies being read or
+    // served. A request that would exceed it is refused with 503 before its
+    // body is read; a request arriving while no other holds bytes is always
+    // admitted (indexing.max-request-body bounds it). 0 = auto: 8 x
+    // indexing.max-request-body.
+    int64_t max_buffered_body_bytes = 0;
 
     /// Resolve shards: 0 means auto (affinity-aware concurrency, minimum 1).
     int resolveThreads() const {
@@ -103,6 +200,9 @@ struct StoreConfig {
   // file sizes; full also reads every file the committed snapshot lists and
   // checks its size and xxh3, failing only that collection on a mismatch.
   std::string verify_on_open = "none";   // none, full
+  // Collections opened at a time at startup (each on its own thread); 1 opens
+  // them one after another. verify_on_open=full always opens one at a time.
+  uint32_t open_threads = 8;
   // Background re-verification of every published snapshot's files; a
   // mismatch makes the collection unavailable. Zero disables it.
   uint64_t scrub_interval_s = 0;
@@ -126,18 +226,49 @@ struct IndexConfig {
   // that shared cap - or from outgrowing pool addressability, which is what it
   // resolves to when the shared cap is unlimited.
   int64_t max_inverter_ram_mb = -1;              // RAM cap (MiB), -1 = auto
+  int64_t max_merge_working_set_mb = 0;          // 0 = the indexing RAM budget
   // Shared indexing RAM cap (MiB) for merge admission and inverter flushing.
   // -1 = auto: half of the node-wide max_ram_mb, or 0 on a read-only node (it
   // never indexes, so it carves out no indexing share).  0 = unlimited.
   // Resolved by LuxirConfig::resolveRamBudgets().
   int64_t max_ram_mb = -1;
   int64_t pressure_flush_floor_mb = 4;           // min idle-inverter size to shed when over the shared cap
+  // Intra-request parallelism: a large update message is split into chunks of at
+  // least this many docs indexed in parallel, at most parallel_update_max_chunks.
+  // See IndexWriter::parallelUpdateChunkDocs.  0 disables splitting.
+  int64_t parallel_update_chunk_docs = 250;
+  int parallel_update_max_chunks = 8;
   int merge_factor = 10;
+  // Node default merge size caps (0 = unlimited), by collection kind; a
+  // collection's merge_policy fields override them.  Read at launch.
+  uint64_t merge_max_bytes = MergeLimits::DEFAULT_MAX_BYTES;
+  int64_t merge_max_docs = MergeLimits::DEFAULT_MAX_DOCS;
+  uint64_t merge_max_bytes_vector = MergeLimits::VECTOR_MAX_BYTES;
+  int64_t merge_max_docs_vector = MergeLimits::VECTOR_MAX_DOCS;
+  uint64_t merge_max_bytes_remote = MergeLimits::REMOTE_MAX_BYTES;
+  int64_t merge_max_docs_remote = MergeLimits::REMOTE_MAX_DOCS;
+  MergeLimitDefaults mergeLimitDefaults() const {
+    return {merge_max_bytes, merge_max_docs, merge_max_bytes_vector, merge_max_docs_vector,
+            merge_max_bytes_remote, merge_max_docs_remote};
+  }
+  // Threads a vector index build or a merge may use while searches are
+  // running (its own thread included); with no search in the last 250 ms it
+  // uses every worker. 0 = auto: half of server.workers, at least 1. -1 =
+  // never narrowed. See BackgroundGate.
+  int background_threads = 0;
+  int resolveBackgroundThreads(int workers) const {
+    if (background_threads < 0) return 0;
+    if (background_threads > 0) return background_threads;
+    return std::max(1, workers / 2);
+  }
   // The membership filter flushes and merges write over each segment's ids
   // (reader/IdFilter.h): none, bloom, fuse8 or fuse16. Each segment records its
   // own choice, so changing it needs no reindex and merges move segments to it.
-  std::string id_filter = "none";
-  uint32_t id_filter_bits_per_key = 16;  // bloom only
+  // A fuse builder sized for more ids than IdFilter::maxFuseKeysFor(max_ram_mb)
+  // builds bloom at 32 or more bits per id instead.
+  std::string id_filter = "fuse16";
+  // Bloom only (an explicit bloom, and the fallback above the fuse key cap).
+  uint32_t id_filter_bits_per_key = 16;
   uint32_t id_filter_min_kb = 16;  // bloom only: smallest filter per segment
   // Whether a new collection keeps each document as submitted (the "_source_"
   // stored resource) when its schema does not declare it. Applied once, when the
@@ -178,12 +309,33 @@ struct IngestConfig {
   int64_t stream_batch_docs = 10000;
 
   // Maximum number of streaming NDJSON batches one connection has decoding or
-  // being indexed at once.  0 derives the window from the node's workers
+  // being indexed at once, and of updates one gRPC UpdateStream call has in
+  // flight (admitted, not yet answered).  0 derives the window from the node's workers
   // (server.workers) plus two; 1 indexes one batch at a time.  An indexed batch
   // frees its slot without waiting for earlier batches to complete.  Staging
   // memory grows roughly with this window, and live inverter memory grows with
   // min(window, workers).
   int64_t max_inflight_batches = 0;
+  // The resolved window: also the most updates one gRPC UpdateStream call
+  // has admitted and not yet answered.
+  int64_t inflightBatches(int workers) const {
+    return max_inflight_batches == 0 ? (int64_t)workers + 2 : max_inflight_batches;
+  }
+
+  // Node-wide admission of update requests (UpdateAdmission): updates that
+  // are admitted and not yet complete, across every transport and
+  // collection, and the raw request bytes they hold.  Past either limit a
+  // unary gRPC Update fails with RESOURCE_EXHAUSTED, a buffered HTTP update
+  // gets 429 with Retry-After, and gRPC UpdateStream calls and NDJSON streams
+  // stop reading until updates complete.  An update larger than the whole
+  // byte limit is admitted alone.
+  // Count: -1 = auto, 32 per task arena worker (server.workers), at least
+  // 256.  0 = unlimited.
+  int64_t max_inflight_updates = -1;
+  // Bytes: -1 = auto, a quarter of indexing.max-ram-mb (or an eighth of
+  // max-ram-mb when that is unlimited), at least two max_request_body; 0 =
+  // unlimited (also the auto value when every RAM budget is unlimited).
+  int64_t max_inflight_update_bytes = -1;
 
   // Effective per-record cap: max_record if set, else the buffered-body cap.
   int64_t maxRecordBytes() const { return max_record != 0 ? max_record : max_request_body; }
@@ -218,6 +370,27 @@ struct SearchConfig {
   int32_t multiterm_min_prefix_length = 0;
 };
 
+struct KnnConfig {
+  // A flat (exact) kNN scan that reads most of a vector column on cached
+  // storage reads it in windows of scan_window_bytes, rounded down to whole
+  // vectors, and advises the windows of the next scan_ahead_bytes while it
+  // scores. Mapped and RAM files are scanned in place. Applied to
+  // KnnQuery::tuning.scanWindowBytes and scanAheadBytes; they never change results.
+  int64_t scan_window_bytes = 8 * 1024 * 1024;
+  int64_t scan_ahead_bytes = 64 * 1024 * 1024;
+  // The exact rescoring of approximate (IVF) candidates on cached storage
+  // reads a stage's candidate vectors of every segment in one round, in
+  // rounds of at most this many bytes of cache chunks (at least one read),
+  // each released before the next. Applied to
+  // KnnQuery::tuning.rescoreRoundBytes; it never changes results.
+  int64_t rescore_round_bytes = 64 * 1024 * 1024;
+  // An IVF round on cached storage reads the inverted lists it scans, of
+  // every segment, in one round, in rounds of at most this many bytes (whole
+  // 64 KiB chunks, at least one scan unit), each released once scanned.
+  // Applied to KnnQuery::tuning.listRoundBytes; it never changes results.
+  int64_t list_round_bytes = 64 * 1024 * 1024;
+};
+
 struct ReplicationConfig {
   int64_t pin_idle_timeout_ms = 60'000;
   uint64_t pin_retained_bytes = 1024ULL * 1024 * 1024;
@@ -227,9 +400,12 @@ struct ReplicationConfig {
   int64_t retry_ms = 1000;
   std::string source;
   std::string tenants; // comma-separated; empty subscribes to every tenant
-  // Comma-separated http:// nodes that serve verified file copies, tried in
-  // order before the source; they never decide which commit is current.
+  // Comma-separated http:// or https:// nodes that serve verified file copies,
+  // tried in order before the source; they never decide which commit is current.
   std::string peers;
+  // Client TLS for https:// sources and peers: tls.ca verifies the server,
+  // tls.cert and tls.key are the client certificate for mutual TLS.
+  TlsConfig tls;
   uint64_t max_acknowledgments = 262144; // node-wide follower/collection rows
   int downloads = 2; // node-wide concurrent collection downloads
   std::vector<std::string> tenantFilter() const;
@@ -237,9 +413,30 @@ struct ReplicationConfig {
   void validate() const;
 };
 
+struct BucketSyncConfig {
+  std::map<std::string, std::string> options; // S3 target options, separate from local storage.
+  int64_t interval_ms = 10'000;
+  int64_t retention_ms = 300'000;
+  bool enabled() const { return !options.empty(); }
+};
+
+struct LogConfig {
+  std::string format = "text";  // text | json
+  // Thresholds for the slow-operation lines; <0 disables one, 0 logs every
+  // occurrence. Copied into logs::settings() by LuxirConfig::apply().
+  int64_t slow_search_ms = 1000;
+  int64_t slow_search_source_chars = 1024;  // request JSON in a slow-search line; 0 omits it
+  int64_t slow_index_ms = 5000;
+  int64_t slow_storage_ms = 1000;
+  int64_t rate_limit_ms = 10000;  // gap between two lines of one rate-limited call site
+  int64_t summary_interval_s = 60;  // node activity summary line; 0 disables it
+  void validate() const;
+};
+
 struct LuxirConfig {
   NodeConfig node;
   ReplicationConfig replication;
+  BucketSyncConfig bucket_sync;
   // Serve an existing data directory without owning it: the write lock is not taken,
   // nothing is written, and every mutating request is rejected.  Lets a second process
   // query a directory another instance is writing.  The view is the commit that was
@@ -255,18 +452,22 @@ struct LuxirConfig {
   int64_t max_ram_mb = -1;
 
   std::string log_level = "info";
+  LogConfig log;
   size_t queryCacheBytes = 64ULL * 1024 * 1024;
+  FipsConfig fips;
   ServerConfig server;
   StoreConfig store;
   IndexConfig index;
   IngestConfig ingest;
   SearchConfig search;
+  KnnConfig knn;
 
   /// Register common CLI options on an app, bound to this config's fields.
   void addOptions(CLI::App& app);
 
   /// Resolve the auto (-1) RAM sentinels: max_ram_mb to a share of system RAM,
-  /// index.max_ram_mb to a share of that.  Idempotent, and called both by
+  /// index.max_ram_mb to a share of that, and the budgets sized from them
+  /// (update admission, the gRPC resource quota).  Idempotent, and called both by
   /// normalize() and by LuxirNode, so a config built in code (tests, embedding)
   /// gets the same budgets as one parsed from the command line.
   void resolveRamBudgets();
@@ -274,7 +475,8 @@ struct LuxirConfig {
   /// Normalize and validate config after parsing.
   void normalize();
 
-  /// Apply non-node settings (e.g. spdlog level). Call after parse.
+  /// Apply non-node settings (spdlog level and format, logs::settings(), process-wide
+  /// kNN tuning). Call after parse.
   void apply() const;
 };
 

@@ -20,8 +20,21 @@ inline constexpr size_t kReadViewAlign = 16;
 enum class PartKind : uint8_t {
   HEADER, CATALOG, CONTROL, TERM_BLOCKS, TERM_OFFSETS, TERM_TRIE, DOCS, POSITIONS, NORMS,
   DOCS_BITMAP, COLUMN, COLUMN_INDEX, POINTS, POINTS_INDEX, STORED, STORED_INDEX, VECTORS,
-  VECTOR_LISTS, ID_FILTER, VERSIONS, LIVE_DOCS
+  VECTOR_LISTS, ID_FILTER, VERSIONS, LIVE_DOCS, TERM_GUIDE
 };
+
+// Metadata is what locates data: headers, the catalog, term routing, column and
+// block indexes, filters and version runs. Everything else is data.
+constexpr bool isMetadata(PartKind kind) noexcept {
+  switch (kind) {
+    case PartKind::HEADER: case PartKind::CATALOG: case PartKind::CONTROL: case PartKind::TERM_OFFSETS:
+    case PartKind::TERM_TRIE: case PartKind::TERM_GUIDE: case PartKind::COLUMN_INDEX: case PartKind::POINTS_INDEX:
+    case PartKind::STORED_INDEX: case PartKind::ID_FILTER: case PartKind::VERSIONS:
+      return true;
+    default:
+      return false;
+  }
+}
 
 using ReadView = std::span<const char>;
 

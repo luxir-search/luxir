@@ -37,6 +37,7 @@ struct CachedTermInfo {
     std::span<SegmentFacts> segments = {}; // Retained staged facts survive stream upgrades and retries.
     size_t remaining = 0; // Segments with unresolved dictionary facts.
     bool hasAbsence = false; // At least one segment has an exact miss.
+    bool hasNoPositions = false; // A found term's segment uses a docs-only layout.
     bool requestedReady = false; // All dependencies of the declaration union are ready.
     ReadDemand* requested = nullptr; // Declaration union, distinct from each consumer's binding mask.
   };
@@ -101,12 +102,14 @@ struct CachedFieldInfo {
     ReadDemand* requested = nullptr; // Field products independent of any term's presence.
     std::span<uint8_t> normsReady = {}; // Whole values and presence bitmap readiness per segment.
     std::span<uint8_t> exactBlockOnly = {}; // Whole-dictionary co-fetch previously failed.
-    bool requestedReady = false; // Unconditional norms declaration is ready.
+    std::span<uint8_t> dictionaryReady = {}; // Routing data and term blocks held per segment.
+    bool requestedReady = false; // Unconditional norms and dictionary declarations are ready.
     bool unresolved = false; // Declared field metadata opens only on a weight lookup.
     bool staged = false; // At least one field image needs range-cache acquisition.
   };
   IndexReader::FieldSegments segInfos;
   Similarity::FieldStats fieldStats = {};
+  Bm25Params bm25;  // from the reader's schema; defaults for fields it does not list
   // Mutable dictionary cursors used only by serial lookup.
   std::span<TermsEnum*> termsEnums = {};
   boost::unordered_node_map<std::string_view, CachedTermInfo, PackedTermHash, PackedTermEqual, MemPool::allocator<std::pair<const std::string_view, CachedTermInfo>>> termInfos;
@@ -145,10 +148,16 @@ struct StreamUse {
   CachedFieldInfo* field;
   CachedTermInfo* term; // Null for field-wide norms.
   std::string_view key;
-  const SegmentMask* membership;
+  const SegmentUse* membership;
   uint8_t wanted;
+#ifndef NDEBUG
+  const VerifiedRead* declaration = nullptr;
+#endif
 
   bool sameTarget(const StreamUse& other) const noexcept {
+#ifndef NDEBUG
+    if (declaration != other.declaration) return false;
+#endif
     return term == other.term && field == other.field && membership == other.membership;
   }
 };
@@ -170,13 +179,19 @@ void addStreamUse(Uses& uses, StreamUse use) {
 }
 
 // Serial construction keeps independent evidence separate from conditional product demand.
-struct RootTermReads {
+struct TermReadUse {
   using Uses = boost::container::small_vector<StreamUse, inlineStreamUses>;
 
-  const SegmentMask& mask;
-  RootTermReads* proofParent;
+  SegmentUse use;
+  TermReadUse* proofParent;
+  TermReadUse* bindingOwner; // Collector for one weight tree in this cache.
+  SegmentUse* retained = nullptr; // Shared when products outlive this frame.
   bool defer;
   bool independent = false;
+  size_t completedTermFacts = 0; // Completed required leaf lookups for a validated term conjunction.
+  bool collectRequiredTerms = false;
+  bool needsCatalog = false; // A phrase's local proof also depends on its stored source.
+  bool phraseTermMissing = false; // A required phrase term is absent across the view.
   Uses products;
   boost::container::small_vector<CachedTermInfo*, 4> absences; // Terms this build saw missing from some segment.
   boost::container::small_vector<TermFactsCache*, 2> witnessCaches; // Distinct owners of those terms.
@@ -184,10 +199,36 @@ struct RootTermReads {
   ExclusionRouting* routeHead = nullptr;
   ExclusionRouting** routeTail = &routeHead;
 
-  RootTermReads(const SegmentMask& mask, bool defer, RootTermReads* proofParent)
-      : mask(mask), proofParent(proofParent), defer(defer) {}
+  TermReadUse(const SegmentMask* mask, const SegmentUse* inherited, bool defer,
+                TermReadUse* proofParent, TermReadUse* bindingOwner)
+      : use{mask, inherited, mask == nullptr}, proofParent(proofParent),
+        bindingOwner(bindingOwner ? bindingOwner : this), defer(defer) {}
 
-  bool holdsProducts() const noexcept { return defer && !independent && !mask.proofFinal(); }
+  bool holdsProducts() const noexcept { return defer && !independent && !use.settled(); }
+  const SegmentUse* retain(MemPool& pool) {
+    if (use.ownProofFinal() && (!use.intrinsic || !use.intrinsic->prunesAny())) return use.inherited;
+    if (!retained) {
+      retained = pool.make<SegmentUse>(use);
+      retained->settle(pool);
+    }
+    return retained;
+  }
+  void setIntrinsic(const SegmentMask* mask) noexcept {
+    use.intrinsic = mask;
+    use.awaitingFacts = false;
+    if (retained) *retained = use;
+  }
+  void add(MemPool& pool, CachedFieldInfo& field, CachedTermInfo* term, std::string_view key, uint8_t wanted
+#ifndef NDEBUG
+           , const VerifiedRead* declaration = nullptr
+#endif
+           ) {
+    StreamUse stream{&field, term, key, retain(pool), wanted};
+#ifndef NDEBUG
+    stream.declaration = declaration;
+#endif
+    addStreamUse(bindingOwner->products, stream);
+  }
   void noteAbsence(TermFactsCache& cache, CachedTermInfo& term);
   void noteChildProof(const SegmentMask& child);
 };
@@ -285,7 +326,7 @@ public:
 
   const CachedTermInfo::SegmentFacts* exactFacts(size_t segment, std::string_view field,
                                                   std::string_view term) const;
-  void bindProducts(RootTermReads& root);
+  void bindProducts(TermReadUse& root);
   const IndexReader& ownerReader() const noexcept { return reader; }
 
   /// Returns nullptr if the field is not found in any segment.
@@ -308,6 +349,7 @@ private:
     result.segInfos = reader.field(field);
     if (result.segInfos.exists()) {
       result.fieldStats = result.segInfos.stats();
+      result.bm25 = reader.bm25(field);
       if (hasCachedParts(result)) result.coldState(pool).staged = true;
       else result.termsEnums = pool.make_span_zeroed<TermsEnum*>(numSegments());
     }
@@ -316,7 +358,11 @@ private:
 
   bool hasCachedParts(const CachedFieldInfo& field);
   CachedTermInfo* bindStaged(CachedFieldInfo& field, std::string_view term, uint8_t products,
-                            SegmentSet segments, RootTermReads* root = nullptr, bool canWait = false);
+                            SegmentSet segments, TermReadUse* root = nullptr, bool canWait = false
+#ifndef NDEBUG
+                            , const VerifiedRead* declaration = nullptr
+#endif
+                            );
   void bindKnown(CachedFieldInfo& field, std::string_view key, CachedTermInfo& term, uint8_t products,
                  SegmentSet segments);
   void bindNorms(CachedFieldInfo& field, SegmentSet segments);
@@ -339,8 +385,17 @@ public:
   // A shared staged bind can retain request-pool allocations for sibling weights.
   // Callers must not rewind the request pool across any staged bind.
   CachedTermInfo* getCachedTerminfo(CachedFieldInfo& cachedFieldInfo, std::string_view term,
-      uint8_t products, const SegmentSet& segments = {}, RootTermReads* root = nullptr, bool canWait = false) {
-    if (cachedFieldInfo.staged()) return bindStaged(cachedFieldInfo, term, products, segments, root, canWait);
+      uint8_t products, const SegmentSet& segments = {}, TermReadUse* root = nullptr, bool canWait = false
+#ifndef NDEBUG
+      , const VerifiedRead* declaration = nullptr
+#endif
+      ) {
+    if (cachedFieldInfo.staged()) return bindStaged(cachedFieldInfo, term, products, segments, root, canWait
+#ifndef NDEBUG
+                                                  , declaration
+#endif
+                                                  );
+    if (root && root->use.awaitingFacts) root->needsCatalog = true;
     // Direct states bind every physical stream for free, so every product/mask upgrade is already covered.
     auto [iter, inserted] = cachedFieldInfo.termInfos.try_emplace(term);
     CachedTermInfo& result = iter->second;
@@ -408,6 +463,9 @@ public:
   }
 
   void bindFieldNorms(CachedFieldInfo& field, SegmentSet segments = {});
+  // Holds the routing data and every term block of a staged field in the
+  // bound scope, so a dictionary scan in these segments reads nothing more.
+  void bindDictionaries(CachedFieldInfo& field, SegmentSet segments = {});
 
   bool lookupTermStats(std::string_view field, std::string_view term, Similarity::TermStats& result) {
     CachedFieldInfo* cachedFieldInfo = getCachedFieldInfo(field);
