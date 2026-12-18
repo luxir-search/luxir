@@ -122,7 +122,7 @@ struct KnnPlanner {
     int64_t k = 0, boundedTarget = 0, liveVectors = 1;
     int32_t nprobe = 0, referenceCap = DEFAULT_REFERENCE_CAP;
     double minScanFraction = 0, dimFactor = 1, alpha = 0.25, flatDensity = 0.6;
-    double examinedGrowth = DEFAULT_EXAMINED_GROWTH;
+    double examinedExponent = DEFAULT_EXAMINED_EXPONENT, examinedKGrowth = DEFAULT_EXAMINED_K_GROWTH;
     Selector selector = Selector::AUTO;
   };
   struct Price {
@@ -160,9 +160,14 @@ struct KnnPlanner {
   // index would have at most referenceCap lists (the builder's nlist cap).
   // Above it the fraction rule would scan a constant share of the collection,
   // so default effort becomes an examined-code target instead: the rule's
-  // count at the cap, growing by examinedGrowth per doubling of N and with k.
+  // count at the cap, growing as (N / cap^2)^examinedExponent and with k.
   static constexpr int32_t DEFAULT_REFERENCE_CAP = 4096;
-  static constexpr double DEFAULT_EXAMINED_GROWTH = 0.25;
+  // 0.75 continues the rule below the cap (dimFactor * N^0.75 codes): on Deep
+  // 100M, recall followed the examined count, and slower growth lost recall.
+  // The k growth is fitted there: recall@100 reaches recall@10's level at
+  // about 1.36x the codes.
+  static constexpr double DEFAULT_EXAMINED_EXPONENT = 0.75;
+  static constexpr double DEFAULT_EXAMINED_K_GROWTH = 0.11;
   static constexpr int64_t EXAMINED_REFERENCE_K = 10;
   static double referenceBreadth(const Request& request) {
     // sqrt(N) lists with no cap: explicit nprobe of it is about nprobe * sqrt(N)
@@ -176,9 +181,9 @@ struct KnnPlanner {
     double cap = (double)std::max(1, request.referenceCap);
     double atCap = request.dimFactor * cap * std::sqrt(cap);
     double live = (double)std::max((int64_t)1, request.liveVectors);
-    double doublings = std::max(0.0, std::log2(live / (cap * cap)));
+    double scale = std::pow(std::max(1.0, live / (cap * cap)), request.examinedExponent);
     double kDoublings = std::max(0.0, std::log2((double)request.k / EXAMINED_REFERENCE_K));
-    return atCap * (1 + request.examinedGrowth * doublings) * (1 + request.examinedGrowth * kDoublings);
+    return atCap * scale * (1 + request.examinedKGrowth * kDoublings);
   }
   static double initialScanFraction(const Request& request, double selectivity) {
     // Effort is a scan fraction of a hypothetical single IVF index over all

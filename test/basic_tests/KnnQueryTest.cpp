@@ -2295,7 +2295,8 @@ TEST_F(KnnQueryTest, defaultNProbeScalesWithDims) {
 TEST_F(KnnQueryTest, defaultEffortStopsOnExaminedTargetAboveCap) {
   ForceIvfGuard forceIvf;
   IvfTestGuard guard;
-  SearchOverridesGuard saved(KnnQuery::statsForTests, KnnQuery::tuning.referenceCap);
+  SearchOverridesGuard saved(KnnQuery::statsForTests, KnnQuery::tuning.referenceCap,
+                             KnnQuery::tuning.examinedExponent);
   CollectionHelper h("main");
   constexpr int32_t dims = 32;
   installVecSchema(h.collection(), api::VectorMetric::L2, rabitqAnn(64), dims);
@@ -2326,9 +2327,11 @@ TEST_F(KnnQueryTest, defaultEffortStopsOnExaminedTargetAboveCap) {
   auto [fractionTarget, fractionCoverage] = run(KnnPlanner::DEFAULT_REFERENCE_CAP);
   EXPECT_DOUBLE_EQ(4096.0 / 8, fractionTarget);
   EXPECT_GE(fractionCoverage + 1e-12, 1.0 / 8);
-  // Cap 16: 16^1.5 codes at 256 vectors, +25% per doubling: 64 * 2 = 128.
+  // Cap 16: 16^1.5 codes at 256 vectors, 16x fewer than here. A square root
+  // growth keeps the target below the fraction run's: 64 * 4 = 256.
+  KnnQuery::tuning.examinedExponent = 0.5;
   auto [examinedTarget, examinedCoverage] = run(16);
-  EXPECT_DOUBLE_EQ(128, examinedTarget);
+  EXPECT_DOUBLE_EQ(256, examinedTarget);
   EXPECT_LT(examinedCoverage, fractionCoverage);
 }
 

@@ -464,9 +464,10 @@ TEST(KnnPlannerTest, defaultEffortIsExaminedTargetAboveReferenceCap) {
   auto large = request(1e9);
   EXPECT_TRUE(KnnPlanner::examinedEffort(large));
   EXPECT_EQ(0, KnnPlanner::coverageFloor(large, 1));
-  EXPECT_LE(examined(1e8), 3 * examined(1e7));
-  EXPECT_LT(examined(1e9), 0.1 * 0.0383 * 1e9);
-  EXPECT_NEAR(examined(4e9) - examined(2e9), examined(2e9) - examined(1e9), 1);
+  // The rule below the cap, continued: dimFactor * N^0.75 codes.
+  EXPECT_NEAR(examined(1e8), std::sqrt(6.0) * std::pow(1e8, 0.75), 1);
+  EXPECT_LT(examined(1e9), 0.5 * 0.0383 * 1e9);
+  EXPECT_NEAR(examined(2e9) / examined(1e9), std::pow(2.0, 0.75), 1e-9);
   EXPECT_GT(examined(1e9, 100), examined(1e9));
   EXPECT_EQ(examined(1e9, 5), examined(1e9));
   // Filters keep the s^-1/4 expansion relative to the target.

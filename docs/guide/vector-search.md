@@ -992,13 +992,14 @@ The `sqrt(nlist)` rule uses a reference index of at most 4096 lists, so it
 applies up to about 16.7M live vectors. Above that, a fixed fraction would
 examine a constant share of the collection (3.8% at 768 dimensions, 38M
 vectors at 1B). Instead, the adaptive default targets a number of examined
-vectors: the rule's count at 16.7M vectors, raised by 25% for each doubling of
-the collection beyond it and for each doubling of `k` beyond 10. The query
+vectors: the rule's count at 16.7M vectors, raised by about 68% for each
+doubling of the collection beyond it (`N^0.75`) and by 11% of the base for each
+doubling of `k` beyond 10. The query
 starts at that target's fraction and stops once it has examined that many
 filter-passing vectors and filled its candidate obligations; it has no
 minimum list coverage, except `ivf.min_scan_fraction` when set. These growth
-constants are a starting point and have not been calibrated on collections
-of that size.
+constants have been checked at 100M vectors only; measure recall on larger
+collections.
 
 The reference size includes all live vectors; the scan fraction is charged
 only against segments searched through IVF. With default probes, a filter

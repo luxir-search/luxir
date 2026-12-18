@@ -728,17 +728,18 @@ the builder's cap, so the fraction rule holds up to 4096^2 (16.7M) live
 vectors. Above it the rule would fix the fraction at `dimFactor / 64` and scan
 a constant share of the index, so default effort switches to an examined-code
 target, `KnnPlanner::defaultExamined`:
-`dimFactor * cap^1.5 * (1 + g * log2(N / cap^2)) * (1 + g * log2(max(1, k / 10)))`
-with `g = tuning.examinedGrowth` (0.25). It equals the rule's count at the cap,
-so smaller collections are unchanged and the transition is continuous; above
-it the count grows like `log N` instead of `N`. That fraction (target / N)
+`dimFactor * cap^1.5 * (N / cap^2)^e * (1 + h * log2(max(1, k / 10)))`
+with `e = tuning.examinedExponent` (0.75) and `h = tuning.examinedKGrowth`
+(0.11). It equals the rule's count at the cap, so smaller collections are
+unchanged and the transition is continuous; above it the count keeps the
+sub-cap growth, `N^0.75`, instead of growing like `N`. That fraction (target / N)
 expands by `s^(-1/4)` as before. There it is only the round-one fraction and
 the ceiling of the initial request: the stop no longer requires reaching it as
 coverage, only the examined-code obligation below (plus bounded fill, units
-and `min_scan_fraction`). Production IVF systems behave the same way, scanning
-an absolute candidate count set by k and recall (a few hundred leaves per
-machine, or a few thousand postings at 1B in SPANN). `g` and the cap-continuity
-anchor are placeholders until a scale sweep above 16.7M vectors fits them.
+and `min_scan_fraction`). Recall followed the examined count on Deep 100M (96
+dimensions, 25 segments), so a logarithmic target (431K codes at k=10) gave
+recall@10 0.93 where 1.56M gave 0.99. The exponent is not fitted and nothing
+above 100M has been measured; `h` is fitted on the same data.
 Profiles report the rule as `effort=fraction|examined|nprobe` with
 `target_examined`. On SIFT
 1M and miracl 1M it keeps independent-filter recall at or above unfiltered

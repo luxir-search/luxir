@@ -227,7 +227,8 @@ public:
     // target (KnnPlanner::defaultExamined) rather than a scan fraction, and
     // that target's relative growth per doubling of N and of k.
     int32_t referenceCap = KnnPlanner::DEFAULT_REFERENCE_CAP;
-    double examinedGrowth = KnnPlanner::DEFAULT_EXAMINED_GROWTH;
+    double examinedExponent = KnnPlanner::DEFAULT_EXAMINED_EXPONENT;
+    double examinedKGrowth = KnnPlanner::DEFAULT_EXAMINED_K_GROWTH;
     // By default, score in place when at least 31/32 of a filtered PQ block
     // passes. Compact sparser blocks first. Scoring in place
     // saves the copy and scores the non-members, which breaks even near 96%
@@ -917,7 +918,8 @@ public:
     out.appendDouble(tuning.breadthHeadroom);
     out.appendDouble(tuning.breadthGrowth);
     out.appendInt32(tuning.referenceCap);
-    out.appendDouble(tuning.examinedGrowth);
+    out.appendDouble(tuning.examinedExponent);
+    out.appendDouble(tuning.examinedKGrowth);
     out.appendInt32(defaultAnnBreadthReferenceDims);
     // Test wrappers may alter candidate selection without a keyable semantic
     // contract.
@@ -1258,7 +1260,8 @@ public:
         .liveVectors = liveNTotal, .nprobe = query.getNProbe(), .referenceCap = tuning.referenceCap,
         .minScanFraction = query.getMinScanFraction(), .dimFactor = defaultAnnBreadthDimFactor(dims),
         .alpha = tuning.filteredCoverageAlpha, .flatDensity = tuning.flatDomainDensityThreshold,
-        .examinedGrowth = tuning.examinedGrowth, .selector = tuning.selector};
+        .examinedExponent = tuning.examinedExponent, .examinedKGrowth = tuning.examinedKGrowth,
+        .selector = tuning.selector};
       auto plan = KnnPlanner::choose(planSegments, planRequest, tuning.plannerCosts,
                                     query.getExact() ? Routing::FORCE_EXACT : tuning.routing);
       ExecutionProfileRun* profile = context.planningContext().profiles
