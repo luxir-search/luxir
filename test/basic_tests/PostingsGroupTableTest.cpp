@@ -373,7 +373,7 @@ TEST_F(PostingsGroupTableTest, linearScoresAndImpacts) {
   ASSERT_TRUE(terms.seek("weighted"));
   DocsFreqEnum scalarDocs(terms), blockDocs(terms);
   ASSERT_TRUE(scalarDocs.hasTermImpacts());
-  Similarity::LinearScorer linear;
+  Similarity::FeatureScorer linear;
   TermQuery::Scorer scalar(pool, scalarDocs, nullptr, &linear, boost);
   TermQuery::Scorer bulk(blockDocs, nullptr, &linear, boost);
 

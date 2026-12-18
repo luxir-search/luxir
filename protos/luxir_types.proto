@@ -425,6 +425,7 @@ message Query {
     PluginQuery plugin = 26;        // a query type registered by a compiled-in plugin
     ToParentQuery to_parent = 27;   // reduces child matches onto their owners
     SparseQuery sparse = 29;        // sparse dot-product query
+    RankFeatureQuery rank_feature = 30; // a function of one sparse_vector dimension
   }
 }
 
@@ -678,6 +679,39 @@ message SparseQuery {
   map<string, float> query = 2; // Dimension names and their query weights.
   repeated uint32 indices = 3; // Dimension ids, equivalent to their shortest decimal names.
   repeated float values = 4; // Query weights in the same order as indices.
+}
+
+// Scores documents by a function of their weight in one sparse_vector
+// dimension, as Elasticsearch's rank_feature query. Matches the documents that
+// have the dimension. Scores are nonnegative and nondecreasing in the weight;
+// wrap the query in boost to scale it. Unset function selects saturation with
+// the default pivot.
+message RankFeatureQuery {
+  string field = 1;     // The sparse_vector field.
+  string dimension = 2; // The dimension's key; an integer id uses its shortest decimal text.
+  oneof function {
+    RankFeatureSaturation saturation = 3;
+    RankFeatureLog log = 4;
+    RankFeatureSigmoid sigmoid = 5;
+  }
+}
+
+// weight / (weight + pivot), in [0, 1).
+message RankFeatureSaturation {
+  // Finite and > 0. Unset selects the weight at the dimension's mean binary16
+  // code over the searched segments, roughly its geometric mean weight.
+  optional float pivot = 1;
+}
+
+// ln(scaling_factor + weight).
+message RankFeatureLog {
+  float scaling_factor = 1; // Finite and >= 1, so scores stay nonnegative.
+}
+
+// weight^exponent / (weight^exponent + pivot^exponent), in [0, 1).
+message RankFeatureSigmoid {
+  float pivot = 1;    // Finite and > 0.
+  float exponent = 2; // Finite and > 0; pivot^exponent must be finite and > 0.
 }
 
 // Matches documents whose field value falls in the given range.  All bounds

@@ -552,7 +552,7 @@ private:
         auto* term = static_cast<TermQuery*>(core);
         core = pool.make<TermQuery>(
             term->getField(), term->getTerm(), duplicate.boost,
-            term->shouldUseFrontierBound());
+            term->shouldUseFrontierBound(), term->getFeature());
         core->markPlannerGenerated();
       } else {
         core = scoringClause(pool, core, duplicate.boost);

@@ -181,6 +181,10 @@ defaults and constraints are described in the comments and guides.
 - [`RangeCacheStats`](#message-luxir.rangecachestats)
 - [`RangeFacet`](#message-luxir.rangefacet)
 - [`RangeQuery`](#message-luxir.rangequery)
+- [`RankFeatureLog`](#message-luxir.rankfeaturelog)
+- [`RankFeatureQuery`](#message-luxir.rankfeaturequery)
+- [`RankFeatureSaturation`](#message-luxir.rankfeaturesaturation)
+- [`RankFeatureSigmoid`](#message-luxir.rankfeaturesigmoid)
 - [`RegexQuery`](#message-luxir.regexquery)
 - [`RenameCollectionRequest`](#message-luxir.renamecollectionrequest)
 - [`RenameCollectionResponse`](#message-luxir.renamecollectionresponse)
@@ -2063,6 +2067,7 @@ An unset kind selects all documents, same as \`all\`.
 | <a id="field-luxir.query.plugin"></a>[`plugin`](#field-luxir.query.plugin) | 26 | [`PluginQuery`](#message-luxir.pluginquery) | oneof [`kind`](#oneof-luxir.query.kind) | a query type registered by a compiled-in plugin |
 | <a id="field-luxir.query.to_parent"></a>[`to_parent`](#field-luxir.query.to_parent) | 27 | [`ToParentQuery`](#message-luxir.toparentquery) | oneof [`kind`](#oneof-luxir.query.kind) | reduces child matches onto their owners |
 | <a id="field-luxir.query.sparse"></a>[`sparse`](#field-luxir.query.sparse) | 29 | [`SparseQuery`](#message-luxir.sparsequery) | oneof [`kind`](#oneof-luxir.query.kind) | sparse dot-product query |
+| <a id="field-luxir.query.rank_feature"></a>[`rank_feature`](#field-luxir.query.rank_feature) | 30 | [`RankFeatureQuery`](#message-luxir.rankfeaturequery) | oneof [`kind`](#oneof-luxir.query.kind) | a function of one sparse\_vector dimension |
 
 <a id="message-luxir.querybucket"></a>
 
@@ -2195,6 +2200,63 @@ Matches documents whose field value falls in the given range. All bounds are opt
 | <a id="field-luxir.rangequery.lte"></a>[`lte`](#field-luxir.rangequery.lte) | 4 | [`Val`](#message-luxir.val) | singular | upper bound, inclusive (&lt;=) |
 | <a id="field-luxir.rangequery.lt"></a>[`lt`](#field-luxir.rangequery.lt) | 5 | [`Val`](#message-luxir.val) | singular | upper bound, exclusive (&lt;) |
 | <a id="field-luxir.rangequery.relation"></a>[`relation`](#field-luxir.rangequery.relation) | 15 | [`RangeQuery.Relation`](#enum-luxir.rangequery.relation) | singular | Range fields only; rejected on other field types unless INTERSECTS. |
+
+<a id="message-luxir.rankfeaturelog"></a>
+
+### luxir.RankFeatureLog
+
+ln(scaling\_factor + weight).
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.rankfeaturelog.scaling_factor"></a>[`scaling_factor`](#field-luxir.rankfeaturelog.scaling_factor) | 1 | `float` | singular | Finite and &gt;= 1, so scores stay nonnegative. |
+
+<a id="message-luxir.rankfeaturequery"></a>
+
+### luxir.RankFeatureQuery
+
+Scores documents by a function of their weight in one sparse\_vector dimension, as Elasticsearch's rank\_feature query. Matches the documents that have the dimension. Scores are nonnegative and nondecreasing in the weight; wrap the query in boost to scale it. Unset function selects saturation with the default pivot.
+
+[Source](../../protos/luxir_types.proto)
+
+<a id="oneof-luxir.rankfeaturequery.function"></a>
+
+**oneof `function`:** at most one member can be set.
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.rankfeaturequery.field"></a>[`field`](#field-luxir.rankfeaturequery.field) | 1 | `string` | singular | The sparse\_vector field. |
+| <a id="field-luxir.rankfeaturequery.dimension"></a>[`dimension`](#field-luxir.rankfeaturequery.dimension) | 2 | `string` | singular | The dimension's key; an integer id uses its shortest decimal text. |
+| <a id="field-luxir.rankfeaturequery.saturation"></a>[`saturation`](#field-luxir.rankfeaturequery.saturation) | 3 | [`RankFeatureSaturation`](#message-luxir.rankfeaturesaturation) | oneof [`function`](#oneof-luxir.rankfeaturequery.function) |  |
+| <a id="field-luxir.rankfeaturequery.log"></a>[`log`](#field-luxir.rankfeaturequery.log) | 4 | [`RankFeatureLog`](#message-luxir.rankfeaturelog) | oneof [`function`](#oneof-luxir.rankfeaturequery.function) |  |
+| <a id="field-luxir.rankfeaturequery.sigmoid"></a>[`sigmoid`](#field-luxir.rankfeaturequery.sigmoid) | 5 | [`RankFeatureSigmoid`](#message-luxir.rankfeaturesigmoid) | oneof [`function`](#oneof-luxir.rankfeaturequery.function) |  |
+
+<a id="message-luxir.rankfeaturesaturation"></a>
+
+### luxir.RankFeatureSaturation
+
+weight / (weight + pivot), in \[0, 1).
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.rankfeaturesaturation.pivot"></a>[`pivot`](#field-luxir.rankfeaturesaturation.pivot) | 1 | `float` | optional | Finite and &gt; 0. Unset selects the weight at the dimension's mean binary16 code over the searched segments, roughly its geometric mean weight. |
+
+<a id="message-luxir.rankfeaturesigmoid"></a>
+
+### luxir.RankFeatureSigmoid
+
+weight^exponent / (weight^exponent + pivot^exponent), in \[0, 1).
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.rankfeaturesigmoid.pivot"></a>[`pivot`](#field-luxir.rankfeaturesigmoid.pivot) | 1 | `float` | singular | Finite and &gt; 0. |
+| <a id="field-luxir.rankfeaturesigmoid.exponent"></a>[`exponent`](#field-luxir.rankfeaturesigmoid.exponent) | 2 | `float` | singular | Finite and &gt; 0; pivot^exponent must be finite and &gt; 0. |
 
 <a id="message-luxir.regexquery"></a>
 

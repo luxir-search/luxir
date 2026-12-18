@@ -955,6 +955,49 @@ also composes with `boost`, nested child fields, and fusion. Sparse fields do
 not support prefix, pattern, fuzzy, phrase, free-text, or range queries,
 sorting, faceting, collapse, or value expressions.
 
+### Rank feature
+
+The `rank_feature` arm ([`RankFeatureQuery`](../reference/protobuf.md#message-luxir.rankfeaturequery))
+scores the documents that have one dimension of a `sparse_vector` field by a
+function of their weight in it, as Elasticsearch's `rank_feature` query. Use
+it for static signals such as popularity or link rank, combined with a text
+query as an `optional` clause:
+
+```json
+{"boolean":{
+  "required":[{"match":{"field":"title","val":"dune"}}],
+  "optional":[{"rank_feature":{"field":"signals","dimension":"pagerank",
+                               "saturation":{"pivot":8}},"boost":2}]}}
+```
+
+`dimension` is the key, with integer ids as their decimal text. Set at most
+one function; with none, `rank_feature` uses `saturation` with the default
+pivot. For a weight `x`:
+
+| Function | Score | Parameters |
+|---|---|---|
+| `saturation` | `x / (x + pivot)` | `pivot` finite and > 0; unset selects the default pivot |
+| `log` | `ln(scaling_factor + x)` | `scaling_factor` finite and >= 1 |
+| `sigmoid` | `x^exponent / (x^exponent + pivot^exponent)` | `pivot` and `exponent` finite and > 0 |
+
+The default pivot is the weight at the mean binary16 code of the dimension
+over the searched segments (Lucene's `computePivotFeatureValue`), roughly the
+geometric mean of its weights. Like BM25 statistics, it counts deleted
+documents and is computed per shard, so it can change as documents are
+indexed, deleted, and merged. Set an explicit pivot for stable scores.
+
+`x` is the stored binary16 weight. `saturation` and `sigmoid` scores lie in
+[0, 1), and all functions are nonnegative and nondecreasing in `x`. Wrap the
+query in `boost` to scale it. Block and group maxima give exact bounds, so a
+`rank_feature` clause takes part in MaxScore and WAND pruning; that helps most
+when large weights cluster in few blocks. A linear function is a `match` on
+the dimension, or a one-entry `sparse` query.
+
+For a few scalar signals, a numeric column with a `rescore` expression
+(`score + 2 * def(pagerank, 0) / (def(pagerank, 0) + 8)`) gives the same
+scores without a sparse field; `rank_feature` suits signals stored as many
+keys of one map, such as per-topic scores.
+
 ## Vector and geo
 
 Vector and geographic queries use the same `Query` node and are documented

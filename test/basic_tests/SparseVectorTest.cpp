@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <format>
 #include <limits>
 #include <numeric>
@@ -14,6 +15,7 @@
 #include "luxir/query/ParseContext.h"
 #include "luxir/query/ProtobufQueryParser.h"
 #include "luxir/reader/SkipStats.h"
+#include "luxir/search/Similarity.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
@@ -457,3 +459,144 @@ TEST_F(SparseVectorTest, nestedBooleanAndFusion) {
 }
 
 } // namespace
+
+namespace {
+
+using Fn = Similarity::FeatureFunction::Kind;
+
+std::vector<Hit> topHits(CollectionHelper& ch, std::string_view json, int64_t k) {
+  auto req = localReq(ch.getSearchEngine());
+  auto& cur = req->topDocs().fields({"id"}).getScores().limit(k);
+  std::string error;
+  EXPECT_TRUE(api::read_json(cur.rawQuery(), json, cur.mr(), &error)) << error;
+  req->execute(1);
+  EXPECT_TRUE(req->ok()) << req->errorMsg();
+  std::vector<Hit> hits;
+  const auto* docs = req->docList("q");
+  if (docs == nullptr || docs->row_count == 0) return hits;
+  auto ids = std::get<api::ColStr>(docs->columns.find("id")->kind).v;
+  auto scores = std::get<api::ColFloat>(docs->columns.find("_score_")->kind).v;
+  for (size_t i = 0; i < ids.size(); ++i) hits.emplace_back(ids[i], scores[i]);
+  return hits;
+}
+
+} // namespace
+
+// Bounds take the largest code in a span, so scores must not decrease with the
+// code, and block scores must equal scalar scores bit for bit.
+TEST(FeatureScorerTest, scoresAreMonotoneAndBlockMatchesScalar) {
+  for (Similarity::FeatureFunction fn : std::initializer_list<Similarity::FeatureFunction>{
+           {}, {.kind = Fn::SATURATION, .pivot = 3}, {.kind = Fn::SATURATION, .pivot = 1e-7f},
+           {.kind = Fn::LOG, .scaling = 1}, {.kind = Fn::LOG, .scaling = 1e6f},
+           {.kind = Fn::SIGMOID, .pivot = 2, .exponent = 0.6f},
+           {.kind = Fn::SIGMOID, .pivot = 1000, .exponent = 3}}) {
+    Similarity::FeatureScorer scorer(fn);
+    SCOPED_TRACE((int)fn.kind);
+    float previous = 0.0f;
+    std::array<int32_t, Postings::DOCS_BLOCK_SIZE> tfs;
+    std::array<float, Postings::DOCS_BLOCK_SIZE> block;
+    for (int32_t code = 1; code <= 0x7bff; code += Postings::DOCS_BLOCK_SIZE) {
+      int32_t count = std::min<int32_t>(Postings::DOCS_BLOCK_SIZE, 0x7c00 - code);
+      std::iota(tfs.begin(), tfs.begin() + count, code);
+      scorer.scoreBlock(tfs.data(), 1.5f, block.data(), count);
+      for (int32_t i = 0; i < count; ++i) {
+        float score = scorer.score(tfs[i], 1.5f);
+        ASSERT_GE(score, previous) << tfs[i];
+        ASSERT_EQ(std::bit_cast<uint32_t>(score), std::bit_cast<uint32_t>(block[i])) << tfs[i];
+        uint16_t le = (uint16_t)tfs[i];
+        ASSERT_EQ(score, scorer.scoreFrontier({(const char*)&le, 2}, 2, 1.5f));
+        previous = score;
+      }
+    }
+  }
+}
+
+TEST_F(SparseVectorTest, rankFeatureFunctions) {
+  CollectionHelper ch;
+  Batch batch;
+  addDoc(batch, R"({"id":"a","sv":{"pr":1,"x":1}})");
+  addDoc(batch, R"({"id":"b","sv":{"pr":4}})");
+  addDoc(batch, R"({"id":"c","sv":{"7":2,"pr":16}})");
+  addDoc(batch, R"({"id":"d","sv":{"x":1}})");
+  ASSERT_TRUE(ch.submit(batch.commit()).success);
+  auto sat = [](double x, double pivot) { return (float)(1 - pivot / (x + pivot)); };
+  // The default pivot decodes the mean code of 1, 4 and 16, which is the code of 4.
+  search(ch, R"({"rank_feature":{"field":"sv","dimension":"pr"}})",
+         {{"a", sat(1, 4)}, {"b", 0.5f}, {"c", sat(16, 4)}});
+  search(ch, R"({"rank_feature":{"field":"sv","dimension":"pr","saturation":{"pivot":8}},"boost":3})",
+         {{"a", (float)(3 * (1 - 8 / 9.0))}, {"b", 1}, {"c", 2}});
+  search(ch, R"({"rank_feature":{"field":"sv","dimension":"pr","log":{"scaling_factor":2}}})",
+         {{"a", (float)std::log(3.0)}, {"b", (float)std::log(6.0)}, {"c", (float)std::log(18.0)}});
+  search(ch, R"({"rank_feature":{"field":"sv","dimension":"pr","sigmoid":{"pivot":4,"exponent":2}}})",
+         {{"a", (float)(1 - 16 / 17.0)}, {"b", 0.5f}, {"c", (float)(1 - 16 / 272.0)}});
+  search(ch, R"({"rank_feature":{"field":"sv","dimension":"7","saturation":{"pivot":2}}})", {{"c", 0.5f}});
+  // Clauses on one dimension merge only when their functions are equal.
+  search(ch, R"({"boolean":{"optional":[
+      {"rank_feature":{"field":"sv","dimension":"pr","saturation":{"pivot":4}}},
+      {"rank_feature":{"field":"sv","dimension":"pr","saturation":{"pivot":4}}}]}})",
+         {{"a", 2 * sat(1, 4)}, {"b", 1}, {"c", 2 * sat(16, 4)}});
+  search(ch, R"({"boolean":{"optional":[
+      {"rank_feature":{"field":"sv","dimension":"pr","saturation":{"pivot":4}}},
+      {"rank_feature":{"field":"sv","dimension":"pr","saturation":{"pivot":12}}},
+      {"match":{"sv":"pr"}}], "filter":[{"match":{"id":"b"}}]}})", {{"b", 0.5f + 0.25f + 4}});
+
+  for (auto json : {
+      R"({"rank_feature":{"field":"sv","dimension":"pr","saturation":{"pivot":0}}})",
+      R"({"rank_feature":{"field":"sv","dimension":"pr","saturation":{"pivot":-1}}})",
+      R"({"rank_feature":{"field":"sv","dimension":"pr","log":{"scaling_factor":0.5}}})",
+      R"({"rank_feature":{"field":"sv","dimension":"pr","sigmoid":{"pivot":4,"exponent":0}}})",
+      R"({"rank_feature":{"field":"sv","dimension":"pr","sigmoid":{"pivot":1e30,"exponent":100}}})",
+      R"({"rank_feature":{"field":"sv","dimension":""}})",
+      R"({"rank_feature":{"field":"id","dimension":"pr"}})"}) {
+    auto req = localReq(ch.getSearchEngine());
+    auto& cur = req->topDocs().fields({"id"});
+    std::string error;
+    ASSERT_TRUE(api::read_json(cur.rawQuery(), json, cur.mr(), &error)) << error;
+    req->execute(1);
+    EXPECT_FALSE(req->ok()) << json;
+  }
+}
+
+// A rank_feature clause prunes with block bounds; top-k must equal the
+// exhaustive ranking.
+TEST_F(SparseVectorTest, rankFeatureTopKMatchesExhaustive) {
+  CollectionHelper ch;
+  std::mt19937 rng(30);
+  std::vector<std::pair<int, int>> docs; // pr weight, x weight (0 if absent)
+  for (int seg = 0; seg < 2; ++seg) {
+    Batch batch;
+    for (int i = 0; i < 3000; ++i) {
+      // Integer weights stay exact in binary16; a few large ones per segment.
+      int pr = i % 997 == 0 ? 2000 + i % 7 : 1 + (int)(rng() % 200);
+      int x = rng() % 4 == 0 ? 1 + (int)(rng() % 8) : 0;
+      docs.emplace_back(pr, x);
+      addDoc(batch, std::format(R"({{"id":"{}","sv":{{"pr":{}{}}}}})", docs.size() - 1, pr,
+                                x ? std::format(R"(,"x":{})", x) : ""));
+    }
+    ASSERT_TRUE(ch.submit(batch.commit()).success);
+  }
+  struct Case { Similarity::FeatureFunction fn; const char* json; };
+  for (auto [fn, function] : {Case{{.kind = Fn::SATURATION, .pivot = 50}, R"("saturation":{"pivot":50})"},
+                              Case{{.kind = Fn::LOG, .scaling = 1}, R"("log":{"scaling_factor":1})"},
+                              Case{{.kind = Fn::SIGMOID, .pivot = 100, .exponent = 1.5f},
+                                   R"("sigmoid":{"pivot":100,"exponent":1.5})"}}) {
+    Similarity::FeatureScorer scorer(fn);
+    for (bool withText : {false, true}) {
+      auto json = withText
+          ? std::format(R"({{"boolean":{{"optional":[{{"sparse":{{"field":"sv","query":{{"x":0.25}}}}}},
+                {{"rank_feature":{{"field":"sv","dimension":"pr",{}}}}}]}}}})", function)
+          : std::format(R"({{"rank_feature":{{"field":"sv","dimension":"pr",{}}}}})", function);
+      SCOPED_TRACE(json);
+      std::vector<float> expected;
+      for (auto [pr, x] : docs) {
+        expected.push_back(scorer.score(encodePositiveBinary16(pr), 1.0f) + (withText ? 0.25f * (float)x : 0.0f));
+      }
+      std::ranges::sort(expected, std::greater{});
+      for (int k : {1, 10, 100}) {
+        auto top = topHits(ch, json, k);
+        ASSERT_EQ((size_t)k, top.size());
+        for (int i = 0; i < k; ++i) EXPECT_EQ(expected[(size_t)i], top[(size_t)i].second) << i;
+      }
+    }
+  }
+}

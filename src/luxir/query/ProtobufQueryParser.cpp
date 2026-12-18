@@ -518,6 +518,7 @@ Query* ProtobufQueryParser::parseLeaf(const Leaf& leaf, Lower&& lower) {
     if constexpr (std::is_same_v<Leaf, api::RangeQuery> || std::is_same_v<Leaf, api::AnyOfQuery>) return OpClass::VALUE;
     else if constexpr (std::is_same_v<Leaf, api::ExistsQuery>) return OpClass::EXISTS;
     else if constexpr (std::is_same_v<Leaf, api::KnnQuery> || std::is_same_v<Leaf, api::SparseQuery>
+        || std::is_same_v<Leaf, api::RankFeatureQuery>
         || std::is_same_v<Leaf, api::GeoBoxQuery> || std::is_same_v<Leaf, api::GeoDistanceQuery>
         || std::is_same_v<Leaf, api::GeoPolygonQuery>) return OpClass::PRIMARY;
     else return OpClass::SEARCH;
@@ -779,6 +780,42 @@ luxir::Query* ProtobufQueryParser::parseSparse(const api::SparseQuery& query, co
   return pool.make<BooleanQuery>(none, pool.copy_span(std::span(clauses)), none, none);
 }
 
+luxir::Query* ProtobufQueryParser::parseRankFeature(const api::RankFeatureQuery& query,
+                                                    const ResolvedFieldHandle& target) {
+  if (target.fieldType->type() != FieldType::SPARSE_VECTOR) {
+    throw RequestError(std::format("rank_feature requires a sparse_vector field: {}", target.physicalName));
+  }
+  auto field = api::build::arenaStr(pool, target.physicalName);
+  auto dimension = api::build::arenaStr(pool, sparse::checkTerm<RequestError>(query.dimension, field));
+  auto positive = [](float value) { return std::isfinite(value) && value > 0.0f; };
+  using Fn = Similarity::FeatureFunction::Kind;
+  Similarity::FeatureFunction fn{.kind = Fn::SATURATION};
+  std::visit(overloaded{
+    [](std::monostate) {},
+    [&](const api::RankFeatureSaturation& f) {
+      if (f.pivot && !positive(*f.pivot)) {
+        throw RequestError("rank_feature saturation pivot must be finite and > 0");
+      }
+      fn.pivot = f.pivot.value_or(0.0f);
+    },
+    [&](const api::RankFeatureLog& f) {
+      if (!std::isfinite(f.scaling_factor) || f.scaling_factor < 1.0f) {
+        throw RequestError("rank_feature log scaling_factor must be finite and >= 1");
+      }
+      fn = {.kind = Fn::LOG, .scaling = f.scaling_factor};
+    },
+    [&](const api::RankFeatureSigmoid& f) {
+      double pivotPow = Similarity::FeatureScorer::sigmoidPivotPow(f.pivot, f.exponent);
+      if (!positive(f.pivot) || !positive(f.exponent) || !std::isfinite(pivotPow) || pivotPow <= 0.0) {
+        throw RequestError("rank_feature sigmoid pivot and exponent must be finite and > 0, "
+                           "with a finite, positive pivot^exponent");
+      }
+      fn = {.kind = Fn::SIGMOID, .pivot = f.pivot, .exponent = f.exponent};
+    },
+  }, query.function);
+  return pool.make<TermQuery>(field, dimension, 1.0f, true, fn);
+}
+
 luxir::Query* ProtobufQueryParser::parsePlugin(const luxir::api::PluginQuery& query) {
   const auto& [name, def] = QueryRegistry::global().require(query.name);
   PluginQueryContext ctx(context, name, ParamReader(name, query.params),
@@ -836,6 +873,7 @@ luxir::Query* ProtobufQueryParser::parse(const luxir::api::Query& pquery) {
     [&](const luxir::api::MultiMatchQuery& m) -> luxir::Query* { return parseMultiMatch(m); },
     [&](const luxir::api::DisMaxQuery& d) -> luxir::Query* { return parseDisMax(d); },
     [&](const luxir::api::SparseQuery& s) -> luxir::Query* { return parseLeaf(s, [&](const auto& target) { return parseSparse(s, target); }); },
+    [&](const luxir::api::RankFeatureQuery& r) -> luxir::Query* { return parseLeaf(r, [&](const auto& target) { return parseRankFeature(r, target); }); },
     [&](const luxir::api::PluginQuery& p) -> luxir::Query* { return parsePlugin(p); },
     // Unset oneof selects all documents, same as the explicit `all` arm.
     [&](std::monostate) -> luxir::Query* { return pool.make<luxir::AllQuery>(); },

@@ -263,7 +263,7 @@ Anywhere a query goes, it can be a structured object or an expression string.
 - Request `min_score` (Elasticsearch-style): documents scoring below it are
   dropped from the returned list, the exact count, and facet and metric
   domains alike.
-- `knn` dense vector search, `sparse` dot-product search, `geo_box`,
+- `knn` dense vector search, `sparse` dot-product search, `rank_feature`, `geo_box`,
   `geo_distance`, and `geo_polygon`.
 - `multi_match`: search one text across weighted fields. `combined`
   (default) scores TEXT fields sharing an analyzer and long-term policy as
@@ -411,7 +411,8 @@ Anywhere a query goes, it can be a structured object or an expression string.
   serial run.
 - Sparse vector fields (`sparse_vector`) accept string keys and uint32 ids
   in one vocabulary. Document weights use binary16 precision. The `sparse`
-  query scores by dot product. See [Sparse vector](guide/query-reference.md#sparse-vector).
+  query scores by dot product, and `rank_feature` by a saturation, log or
+  sigmoid function of one dimension. See [Sparse vector](guide/query-reference.md#sparse-vector).
 
 ## Geo
 
