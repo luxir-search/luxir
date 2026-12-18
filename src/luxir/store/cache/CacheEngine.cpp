@@ -274,7 +274,8 @@ Engine::Engine(CacheOptions options, std::shared_ptr<AllocationAccount> account)
   if (chunk < pageBytes || (chunk & (chunk - 1)) || chunk > ((uint64_t)1 << 30)) {
     throw std::invalid_argument("cache chunk size must be a power of two between the page size and 1 GiB");
   }
-  if (opts.mergeAmplification < 1.0) throw std::invalid_argument("cache merge amplification is below one");
+  if (!(opts.mergeAmplification >= 1.0)) throw std::invalid_argument("cache merge amplification is below one");
+  if (!opts.maxReadBytes) throw std::invalid_argument("cache read size must be positive");
   if (!opts.reclaimBatchBytes) opts.reclaimBatchBytes = opts.chunkBytes;
   shift = (uint32_t)__builtin_ctzll(opts.chunkBytes);
   uint64_t floor = opts.bookkeepingReserveBytes ? opts.bookkeepingReserveBytes : opts.capacityBytes / 256;

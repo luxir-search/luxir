@@ -544,14 +544,22 @@ to `64KiB`). Smaller chunks waste less on scattered point reads, such as vector
 rescoring, and take more requests to the backend and more bookkeeping for the
 same bytes.
 
-`--store.option cache.merge-gap-bytes=1MiB` makes one read stretch across a
-gap of chunks nobody asked for to reach the next missing run, whatever it
-amplifies, within the largest read (4 MiB, or the source's smaller preferred
-size). The default `0` uses the gap the source
-declares: zero for the built-in sources, so their reads merge only within 1.25
-times the bytes asked. Over a remote backend, such as S3, set it to roughly the
-per-request latency times the throughput, trading bytes for requests.
-At most `1GiB`.
+These options shape how the cache reads its sources:
+
+- `cache.max-read-bytes` (default `4MiB`, at most `1GiB`): the largest single
+  source read, merged runs included. A source's own preference can lower it
+  (S3 prefers 1 MiB).
+- `cache.merge-amplification` (default `1.25`, 1 to 64): how far one read may
+  stretch across chunks nobody asked for, as bytes read over bytes asked.
+- `cache.merge-gap-bytes` (default `0`, at most `1GiB`): a gap of chunks nobody
+  asked for that one read always stretches across to reach the next missing
+  run, whatever it amplifies, within the largest read. `0` uses the gap the
+  source declares: zero for the built-in sources. Over a remote backend, such
+  as S3, set it to roughly the per-request latency times the throughput,
+  trading bytes for requests.
+- `cache.io-threads` (default `4`, 1 to 1024): threads of the `fs` and
+  `shared_fs` backends' pread pool, which is also how many reads each cached
+  file keeps in flight. Other backends ignore it.
 
 `--store.option cache.request-pin-bytes=256MiB` optionally caps each request's
 union of retained physical chunks, including readable slack. The default is
