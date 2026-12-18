@@ -5,6 +5,7 @@
 // queries without a .cpp of their own. Each is its class's key function; see
 // docs/dev/codebase-map.md.
 
+#include <format>
 #include <set>
 #include <type_traits>
 
@@ -26,6 +27,7 @@
 #include "luxir/query/MinScoreQuery.h"
 #include "luxir/query/MultiTermQuery.h"
 #include "luxir/query/NumericPredicateQuery.h"
+#include "luxir/query/PhrasePrefixQuery.h"
 #include "luxir/query/PhraseQuery.h"
 #include "luxir/query/PrefixQuery.h"
 #include "luxir/query/RangeFieldQuery.h"
@@ -223,6 +225,19 @@ Query* FuzzyQuery::rewriteToDisjunction(Context& context) const {
   truncateCandidates(candidates);
   if (candidates.empty()) return context.pool.make<MatchNoDocsQuery>();
 
+  if (rewrite == FuzzyRewrite::CONSTANT_SCORE) {
+    std::sort(candidates.begin(), candidates.end(),
+              [](const ExpansionCandidate& a, const ExpansionCandidate& b) {
+                return a.term < b.term;
+              });
+    auto terms = context.pool.make_span<std::string_view>(candidates.size());
+    for (size_t i = 0; i < candidates.size(); i++) {
+      terms[i] = copyTerm(context.pool, candidates[i].term);
+    }
+    return context.pool.make<ConstantScoreQuery>(
+        context.pool.make<TermInSetQuery>(getField(), terms), getBoost());
+  }
+
   Similarity::TermStats blendedStats = {};
   for (const ExpansionCandidate& candidate : candidates) {
     blendedStats.docFreq = std::max(
@@ -235,8 +250,22 @@ Query* FuzzyQuery::rewriteToDisjunction(Context& context) const {
   for (size_t i = 0; i < candidates.size(); i++) {
     const ExpansionCandidate& candidate = candidates[i];
     std::string_view termCopy = copyTerm(context.pool, candidate.term);
-    clauses[i] = context.pool.make<TermQuery>(
-        getField(), termCopy, blendedStats, getBoost() * candidate.damp);
+    float clauseBoost = getBoost() * candidate.damp;
+    switch (rewrite) {
+      case FuzzyRewrite::TOP_TERMS_BLENDED_FREQS:
+        clauses[i] = context.pool.make<TermQuery>(
+            getField(), termCopy, blendedStats, clauseBoost);
+        break;
+      case FuzzyRewrite::TOP_TERMS:
+        clauses[i] = context.pool.make<TermQuery>(
+            getField(), termCopy, candidate.termStats, clauseBoost);
+        break;
+      case FuzzyRewrite::TOP_TERMS_BOOST:
+      case FuzzyRewrite::CONSTANT_SCORE:
+        clauses[i] = context.pool.make<ConstantScoreQuery>(
+            context.pool.make<TermQuery>(getField(), termCopy), clauseBoost);
+        break;
+    }
   }
 
   return context.pool.make<BooleanQuery>(
@@ -353,6 +382,109 @@ Query::Weight* PhraseQuery::createWeight(Context& context, int32_t flags,
   return context.pool.make<PhraseQuery::Weight>(context, *this, flags, multiplier);
 }
 
+std::vector<PhrasePrefixQuery::Expansion> PhrasePrefixQuery::expand(
+    Context& context, MemPool& pool) const {
+  std::vector<Expansion> expansions;
+  CachedFieldInfo* fieldInfo = context.getCachedFieldInfo(field);
+  if (fieldInfo == nullptr) return expansions;
+  context.bindDictionaries(*fieldInfo);
+  MultiTermBudget& budget = context.multiTermBudget();
+  auto describe = [&] {
+    return std::format("match_phrase_prefix '{}' on field '{}'", prefix, field);
+  };
+
+  // Each segment's dictionary is sorted, so only its first maxExpansions
+  // matches can be among the merged first maxExpansions.
+  MemPool scratch;
+  std::vector<Expansion> found;
+  for (size_t s = 0; s < context.numSegments(); s++) {
+    auto* segFieldInfo = fieldInfo->segInfos.at(s);
+    if (segFieldInfo == nullptr) continue;
+    auto& postingsReader = context.topReader.segments()[s].postingsReader();
+    TermsEnum te(scratch, postingsReader, *segFieldInfo);
+    PrefixTermsEnum prefixEnum(te, prefix);
+    int32_t n = 0;
+    for (; n < maxExpansions && prefixEnum.next(); n++) {
+      std::string_view term = prefixEnum.termView();
+      char* bytes = scratch.alloc(term.size());
+      std::copy(term.begin(), term.end(), bytes);
+      found.push_back({{bytes, term.size()},
+                       {(int64_t) te.docFreq(), (int64_t) te.totalTermFreq()}});
+    }
+    if (budget.scanAllowance() != nullptr && budget.charge(n) == 0) {
+      budget.throwTermsExamined(describe());
+    }
+  }
+
+  std::sort(found.begin(), found.end(),
+            [](const Expansion& a, const Expansion& b) { return a.term < b.term; });
+  for (const Expansion& expansion : found) {
+    if (!expansions.empty() && expansions.back().term == expansion.term) {
+      expansions.back().termStats.add(expansion.termStats);
+      continue;
+    }
+    if ((int32_t) expansions.size() == maxExpansions) break;
+    char* bytes = pool.alloc(expansion.term.size());
+    std::copy(expansion.term.begin(), expansion.term.end(), bytes);
+    expansions.push_back({{bytes, expansion.term.size()}, expansion.termStats});
+  }
+  if ((int32_t) expansions.size() > budget.maxExpansions()) {
+    budget.throwTooManyExpansions(describe());
+  }
+  for (const Expansion& expansion : expansions) {
+    if (!budget.chargePostings(expansion.termStats.docFreq)) budget.throwPostings(describe());
+  }
+  return expansions;
+}
+
+Query* PhrasePrefixQuery::rewrite(Context& context) const {
+  std::vector<Expansion> expansions = expand(context, context.pool);
+  if (expansions.empty()) return context.pool.make<MatchNoDocsQuery>();
+
+  if (terms.empty()) {
+    // A lone prefix: the expansions share one slot's stats, as they would
+    // as the last slot of a phrase.
+    Similarity::TermStats slotStats = {};
+    for (const Expansion& expansion : expansions) slotStats.add(expansion.termStats);
+    CachedFieldInfo* fieldInfo = context.getCachedFieldInfo(field);
+    slotStats.docFreq = std::min(slotStats.docFreq, fieldInfo->fieldStats.docsWithField);
+    auto clauses = context.pool.make_span<Query*>(expansions.size());
+    for (size_t i = 0; i < expansions.size(); i++) {
+      clauses[i] = context.pool.make<TermQuery>(field, expansions[i].term, slotStats);
+    }
+    return context.pool.make<BooleanQuery>(
+        std::span<Query*>{}, clauses, std::span<Query*>{}, std::span<Query*>{});
+  }
+
+  auto slots = context.pool.make_span<std::span<std::string_view>>(terms.size() + 1);
+  for (size_t i = 0; i < terms.size(); i++) slots[i] = terms.subspan(i, 1);
+  auto last = context.pool.make_span<std::string_view>(expansions.size());
+  for (size_t i = 0; i < expansions.size(); i++) last[i] = expansions[i].term;
+  slots[terms.size()] = last;
+  return context.pool.make<PhraseQuery>(context.pool, field, slots, positions, slop);
+}
+
+Query& PhrasePrefixQuery::logicalRewrite(Context& context) const {
+  struct Rewrite {
+    Query* query;
+  };
+  Query* rewritten = context.getOrCreateLogicalPlan<Rewrite>(*this, [&]() {
+    return context.pool.make<Rewrite>(rewrite(context));
+  }).query;
+  return *rewritten;
+}
+
+Query::Weight* PhrasePrefixQuery::createWeight(
+    Context& context, int32_t flags, float multiplier) {
+  Query* rewritten = &logicalRewrite(context);
+#ifndef NDEBUG
+  if (context.logicalValidationActive()) {
+    rewritten->validateLogical(context.planningContext(), multiplier);
+  }
+#endif
+  return context.buildChildWeight(*this, *rewritten, flags, multiplier);
+}
+
 FilteredTermsEnum* PrefixQuery::createFilteredEnum(MemPool& pool, TermsEnum& te) {
   return pool.make<PrefixTermsEnum>(te, prefix);
 }
@@ -396,7 +528,18 @@ void TermQuery::visitImpl(QueryVisitor& visitor, Context&, float multiplier) con
 }
 
 void PhraseQuery::visitImpl(QueryVisitor& visitor, Context&, float boost) const {
+  // phrase() takes one term per position; term sets report their members.
+  if (!slotTerms.empty()) {
+    for (auto slot : slotTerms) {
+      for (auto term : slot) visitor.term(field, term, boost);
+    }
+    return;
+  }
   visitor.phrase(field, terms, positions, slop, boost);
+}
+
+void PhrasePrefixQuery::visitImpl(QueryVisitor& visitor, Context& context, float boost) const {
+  logicalRewrite(context).visit(visitor, context, boost);
 }
 
 void BooleanQuery::visitImpl(QueryVisitor& visitor, Context& context, float boost) const {

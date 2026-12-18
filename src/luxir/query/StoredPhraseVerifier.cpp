@@ -42,6 +42,9 @@ struct StoredPhrasePositions {
   std::vector<int32_t> ordinals;
   std::vector<int32_t> slotGroup;
   std::vector<Group> groups;
+  // Stored verification has one term per slot, so no slots overlap.
+  std::span<const int32_t> overlapGroup;
+  std::span<const std::span<int32_t>> overlaps;
   std::vector<ListPositionCursor> cursors;
   std::vector<ListPositionCursor*> slotPosEnums;
 

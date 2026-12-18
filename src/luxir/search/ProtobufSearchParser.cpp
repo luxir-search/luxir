@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/search/ProtobufSearchParser.h"
+#include "luxir/search/NamedQueries.h"
 
 #include "luxir/util/proto.h"
 #include <algorithm>
@@ -298,6 +299,30 @@ public:
   }
 
   // All request parse paths share the operator rules and field resolver.
+  // The named clauses one ranked list reports: those `selected` accepts, in the
+  // list's own document view. A prohibited clause never matches a hit.
+  template<class Selected>
+  std::vector<NamedQueries::Clause> matchedClauses(std::string_view path, Selected&& selected) const {
+    std::vector<NamedQueries::Clause> out;
+    for (const auto& [name, clause] : namedClauses) {
+      if (!clause.prohibited && clause.path == path && selected(name, clause)) {
+        out.emplace_back(name, clause.query);
+      }
+    }
+    return out;
+  }
+
+  static void addNamedQueries(std::vector<std::shared_ptr<HitDecorator>>& decorators,
+                              std::vector<NamedQueries::Clause> clauses, bool scores) {
+    if (clauses.empty()) return;
+    for (const auto& decorator : decorators) {
+      if (decorator->columnName() == NamedQueries::COLUMN) {
+        throw RequestError("a decorator already provides the _matched_queries_ column");
+      }
+    }
+    decorators.push_back(std::make_shared<NamedQueries>(std::move(clauses), scores));
+  }
+
   ParseContext createParseContext(std::string_view name) {
     ParseContext parseContext{req.requestPool, *req.schema, req.arena,
         coerceContext(*req.timeZone), name, &req.warnings, &parseView, &req.engine.getNode()};
@@ -2369,12 +2394,20 @@ public:
             .estimateCount = estimateCount,
         });
     req.addMaterializationStep(*qr);
-    if (placement != TopDocsPlacement::FUSION_SOURCE && !topDocsReq.decorate.empty()) {
-      DecoratorContext::QuerySource source{qr->resultQuery, qr->planning};
-      DecoratorContext dc{req, parseContext, {&source, 1}};
-      qr->decorators = HitDecoratorRegistry::global().make(topDocsReq.decorate, dc);
-      req.addMaterializationStep<&TopDocsReq::bindDecorators>(*qr);
-    } else if (placement == TopDocsPlacement::FUSION_SOURCE && !topDocsReq.decorate.empty()) {
+    if (placement != TopDocsPlacement::FUSION_SOURCE) {
+      if (!topDocsReq.decorate.empty()) {
+        DecoratorContext::QuerySource source{qr->resultQuery, qr->planning};
+        DecoratorContext dc{req, parseContext, {&source, 1}};
+        qr->decorators = HitDecoratorRegistry::global().make(topDocsReq.decorate, dc);
+      }
+      if (topDocsReq.get_matched_queries) {
+        addNamedQueries(qr->decorators,
+            matchedClauses(view()->path(), [&](std::string_view, const NamedClause& clause) {
+              return clause.list == &topDocsReq;
+            }), topDocsReq.include_named_queries_score);
+      }
+      if (!qr->decorators.empty()) req.addMaterializationStep<&TopDocsReq::bindDecorators>(*qr);
+    } else if (!topDocsReq.decorate.empty()) {
       throw RequestError("fusion sources cannot decorate; put decorate on fusion");
     }
     if (firstQuery == nullptr) {
@@ -2607,8 +2640,15 @@ public:
 
     auto parseContext = createParseContext(name);
     ProtobufQueryParser parser(parseContext);
+    // Clauses the fusion filters name are those new after parsing them.
+    boost::unordered_flat_set<std::string_view> earlierNames;
+    for (const auto& [clauseName, clause] : namedClauses) earlierNames.insert(clauseName);
     auto sharedFilters = parseFilters(
         parser, fusionProto.filter, nullptr, "fusion.filter");
+    boost::unordered_flat_set<std::string_view> filterNames;
+    for (const auto& [clauseName, clause] : namedClauses) {
+      if (!earlierNames.contains(clauseName)) filterNames.insert(clauseName);
+    }
     for (const auto& filter : sharedFilters) {
       filter.query->validateLogical(sources.front()->planning);
     }
@@ -2637,8 +2677,18 @@ public:
       }
       DecoratorContext dc{req, parseContext, resultQueries};
       fusion->decorators = HitDecoratorRegistry::global().make(fusionProto.decorate, dc);
-      req.addMaterializationStep<&FusionOp::bindDecorators>(*fusion);
     }
+    if (fusionProto.get_matched_queries) {
+      addNamedQueries(fusion->decorators,
+          matchedClauses(view()->path(), [&](std::string_view name, const NamedClause& clause) {
+            // Every source's query and filters, and the fusion filters.
+            if (clause.list == nullptr) return filterNames.contains(name);
+            return std::ranges::any_of(fusion->sources, [&](const TopDocsReq* source) {
+              return clause.list == &source->topDocsProto;
+            });
+          }), fusionProto.include_named_queries_score);
+    }
+    if (!fusion->decorators.empty()) req.addMaterializationStep<&FusionOp::bindDecorators>(*fusion);
     fusion->diverseSources = std::ranges::any_of(fusion->sources,
         [](const TopDocsReq* source) { return source->collapse != nullptr || source->diversify != nullptr; });
 
