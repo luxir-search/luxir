@@ -237,6 +237,15 @@ Choose a cap large enough for those owners plus simultaneous requests and fill
 bookkeeping. Unpinned chunks can be evicted; pinned chunks cannot. A whole part
 larger than available capacity fails rather than bypassing the cache.
 
+`--store.option cache.merge-gap-bytes=1MiB` makes one read stretch across a
+gap of chunks nobody asked for to reach the next missing run, whatever it
+amplifies, within the largest read (4 MiB, or the source's smaller preferred
+size). The default `0` uses the gap the source
+declares: zero for the built-in sources, so their reads merge only within 1.25
+times the bytes asked. Over a remote backend, such as S3, set it to roughly the
+per-request latency times the throughput, trading bytes for requests.
+At most `1GiB`.
+
 `--store.option cache.request-pin-bytes=256MiB` optionally caps each request's
 union of retained physical chunks, including readable slack. The default is
 `0` (unlimited). It applies to recording requests only; a headroom request is

@@ -170,6 +170,17 @@ operation outstanding per fetch. The shared FS pread pool uses four workers
 and queues ordinary bursts without waiting for a worker slot. It drains
 accepted reads and reports stopping as ECANCELED.
 
+Within a round, the cache merges each file's missing runs into one fetch, up
+to 4 MiB or the source's smaller preference, across gaps of missing chunks. A
+gap is read through when the merged fetch stays within 1.25 times the bytes it
+was asked for, or when the gap is no wider than the source's declared
+`ReadSource::Shape::gapBytes` (overridden by `cache.merge-gap-bytes`). A ratio
+fits a local disk, whose cost is per byte; a remote source pays per request,
+so a scattered ask set (every other chunk, say) should be one request rather
+than one per run. Gap chunks become resident but unpinned, a gap through a
+resident or loading chunk is never read through, and the bytes read through
+count in the `gapBytes` stat. The built-in sources declare no gap.
+
 Readers name a `ReadPart` by file, extent and `PartKind`, then ask for its whole
 range or a checked subrange. Kinds describe structures such as term blocks,
 block offsets, the trie, docs and positions; they do not change the bytes or

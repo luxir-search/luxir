@@ -622,7 +622,12 @@ A source implements:
   across files too. The cache snapshots `queuedBytes` at open as the upper
   bound on extra retained bytes for one op, including wrapper storage and
   separately allocated callback targets. Use zero for inline work or storage
-  budgeted by the source.
+  budgeted by the source. `gapBytes` (default zero) is the widest run of
+  unasked bytes the source would rather read through than pay a second request
+  for, roughly its per-request latency times its throughput: at 25 ms and
+  40 MB/s, about 1 MiB. The cache then merges a round's missing runs across
+  such gaps, within the maximum read size, so a scattered set of asks costs one
+  request instead of one each.
 - `read(span<ReadOp>, ReadDone) noexcept`: each operation names an offset,
   length and destination. Fill the entire destination or report an error.
   Complete every supplied operation exactly once, including invalid ranges,
