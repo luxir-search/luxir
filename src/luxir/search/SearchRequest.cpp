@@ -241,7 +241,7 @@ SearchRequest::SearchRequest(SearchEngine& engine, const ReqProto& proto,
       readPins(engine.requestPinBytes()),
       readContext(std::make_shared<ReadContext>()),
       readScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins), readContext,
-                &adviceBudget),
+                &adviceBudget, &readOwner),
       dateMathNowEpochMillis(
           forcedDateMathNowEpochMillis.value_or(currentEpochMillis())),
       startTime(startTime),

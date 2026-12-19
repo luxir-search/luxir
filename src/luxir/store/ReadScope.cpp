@@ -30,7 +30,8 @@ ReadScopeAccess::Entry& ReadScopeAccess::create(ReadScope& scope, const std::sha
     } else if (result) return *result;
     else if (scope.impl.compare_exchange_weak(result, creating(), std::memory_order_acquire)) {
       try {
-        result = core->admit(core, scope.scopeRole, scope.account);
+        result = scope.ownerStorage ? core->admitInto(core, scope.scopeRole, scope.account, *scope.ownerStorage)
+                                    : core->admit(core, scope.scopeRole, scope.account);
         publish(result);
         return *result;
       } catch (...) {
@@ -41,14 +42,20 @@ ReadScopeAccess::Entry& ReadScopeAccess::create(ReadScope& scope, const std::sha
   }
 }
 
-ReadScope::ReadScope(Role role, std::shared_ptr<PinAccount> account, ReadContextPtr context, AdviceBudget* adviceBudget)
-    : scopeRole(role), account(std::move(account)), readContext(std::move(context)), adviceBudget(adviceBudget) {}
+ReadScope::ReadScope(Role role, std::shared_ptr<PinAccount> account, ReadContextPtr context, AdviceBudget* adviceBudget,
+                     ReadOwnerStorage* ownerStorage)
+    : scopeRole(role), account(std::move(account)), readContext(std::move(context)), adviceBudget(adviceBudget),
+      ownerStorage(ownerStorage) {}
 ReadScope::ReadScope(Stage, const ReadScope& request)
     : ReadScope(request.scopeRole, request.account, request.readContext, request.adviceBudget) {
   auto* held = request.impl.load(std::memory_order_acquire);
   if ((uintptr_t)held > 2 && held->headroom()) lent = held;
 }
-ReadScope::~ReadScope() noexcept { delete impl.load(std::memory_order_relaxed); }
+ReadScope::~ReadScope() noexcept {
+  auto* owned = impl.load(std::memory_order_relaxed);
+  if (ownerStorage && (void*)owned == ownerStorage->bytes) owned->~ScopeOwner();
+  else delete owned;
+}
 
 const char* ReadScope::protection() const {
   auto* state = impl.load(std::memory_order_acquire);

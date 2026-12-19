@@ -37,6 +37,8 @@ public:
 
   ScopeOwner* admit(const std::shared_ptr<CacheCore>& self, ReadRole role,
       const std::shared_ptr<PinAccount>& account) override;
+  ScopeOwner* admitInto(const std::shared_ptr<CacheCore>& self, ReadRole role,
+      const std::shared_ptr<PinAccount>& account, ReadOwnerStorage& storage) override;
 
   // One state per identity for as long as a handle, a ledger record or a read in flight retains it:
   // an open in that time returns the same state, also when no handle was left, and must agree on
