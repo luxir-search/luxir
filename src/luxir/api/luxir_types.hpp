@@ -957,6 +957,10 @@ struct StatsResponse {
   std::optional<BucketSyncStatus> bucket_sync;
   std::optional<BucketCleanupStatus> bucket_cleanup;
   std::optional<uint64_t> object_retirement_dropped;
+  std::optional<uint64_t> object_upload_tail_bytes;
+  std::optional<uint64_t> object_upload_peak_tail_bytes;
+  std::optional<uint64_t> object_upload_flight_bytes;
+  std::optional<uint64_t> object_upload_peak_flight_bytes;
   std::optional<UncleanExitStats> unclean_exit;
 };
 struct CacheControlRequest {

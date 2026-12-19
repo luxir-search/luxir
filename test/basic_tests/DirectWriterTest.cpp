@@ -6,6 +6,7 @@
 #include "luxir/store/StorageRegistry.h"
 #include "luxir/server/BucketSyncer.h"
 #include "luxir/server/Stats.h"
+#include "luxir/server/Prometheus.h"
 #include "luxir/store/object/ObjectRetirement.h"
 #include "luxir/store/object/ObjectDirectory.h"
 #include "luxir/util/Signal.h"
@@ -15,6 +16,7 @@
 #include "test/S3FaultProxy.h"
 #include "test/SchemaBuilder.h"
 #include "test/SignalGate.h"
+#include <array>
 #include <future>
 
 namespace luxir::test {
@@ -42,44 +44,521 @@ LuxirConfig ramWriterConfig(const std::filesystem::path& scratch) {
   return config;
 }
 
-TEST(DirectWriterTest, FinishedFilesAndSizeLimit) {
+TEST(DirectWriterTest, WriterDestructionAfterItsDirectoryExpires) {
+  for (bool fenced : {false, true}) {
+    SCOPED_TRACE(fenced);
+    auto store = std::make_shared<RamObjectStore>();
+    fixtureReader = store->client();
+    auto clear = scope_guard([] { fixtureReader.reset(); });
+    Temp scratch;
+    auto config = ramWriterConfig(scratch.path);
+    config.index.max_inverter_ram_mb = 256;
+    LuxirNode writer(config, Mode::PULL);
+    largeStoredSchema(writer);
+    ASSERT_TRUE(largeStoredBatch(writer, 0, 40, false, false).success);
+    auto& workers = fixtureReader->uploadWorkers();
+    ASSERT_GT(workers.stats().tailBytes, 0u);
+    std::weak_ptr<Directory> directory;
+    std::shared_ptr<IndexWriter> index;
+    {
+      auto shard = writer.getCollection("main")->getShard();
+      directory = shard->getDirectory();
+      index = shard->requireIndexWriter();
+    }
+    if (fenced) index->fail("test fence before first close");
+    writer.deleteCollection(CollectionId::of("main"));
+    ASSERT_TRUE(directory.expired());
+    EXPECT_EQ(0u, workers.stats().allocatedBytes);
+    EXPECT_TRUE(std::ranges::any_of(store->takeRequests(), [](const auto& req) {
+      return req.operation == RamObjectStore::ABORT_UPLOAD;
+    }));
+    index.reset();
+  }
+}
+
+TEST(DirectWriterTest, VersityFileExtentsAndCursorContracts) {
+  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
   Temp scratch;
-  auto store = std::make_shared<RamObjectStore>();
-  ObjectDirFactory factory(store, "fixture", "writer", "direct", 32 << 20,
+  auto options = testS3Options();
+  S3FaultProxy proxy(options.endpoint);
+  options.endpoint = proxy.endpoint();
+  auto store = std::make_shared<S3ObjectStore>(options);
+  auto prefix = "direct-files-" + newUuid() + '/';
+  auto cleanup = scope_guard([&] { clean(*store, prefix); });
+  ObjectDirFactory factory(store, "fixture", "writer", prefix, 32 << 20,
                            ObjectAccess::WRITE, std::stop_token(), scratch.path);
   auto dir = factory.directory(StorageRoot::AUTHORITATIVE, "");
-  constexpr size_t limit = 8 << 20;
-  auto file = dir->createFile("full");
-  OutputStream out(file.get());
-  std::string data(limit, 'x');
-  RAMFile staged("tail");
-  OutputStream tail(&staged);
-  out.write(data.data(), limit / 2);
-  tail.write(data.data(), limit / 2);
-  tail.close();
-  out.appendFile(staged);
-  out.close();
-  EXPECT_FALSE(store->probe("direct/full"));
-  dir->finishFile(*file);
-  auto object = store->getWhole("direct/full", limit);
-  ASSERT_TRUE(object);
-  EXPECT_EQ(data, object->bytes);
-  EXPECT_EQ(limit, file->descriptor().size);
-  EXPECT_EQ(XXH3_64bits(data.data(), data.size()), file->descriptor().xxh3);
+  auto write = [&](OutputStream& out, std::string_view data) {
+    if (data.empty()) return;
+    auto first = std::min(data.size(), (size_t)objectSinglePutBytes - 2);
+    RAMFile staged("append");
+    OutputStream tail(&staged);
+    out.write(data.data(), first / 2);
+    tail.write(data.data() + first / 2, first - first / 2);
+    tail.close();
+    out.appendFile(staged);
+    EXPECT_EQ(0u, staged.size());
+    out.flush(true);
+    if (data.size() - first >= 3) {
+      ASSERT_GE(out.reserve(3), 3u);
+      memcpy(out.ptr(), data.data() + first, 3);
+      out.advance(3);
+      first += 3;
+    }
+    out.write(data.data() + first, data.size() - first);
+    out.flush(true);
+    EXPECT_EQ(data.size(), out.size());
+  };
+  for (auto size : std::array<uint64_t, 6>{0, objectSinglePutBytes - 1, objectSinglePutBytes, objectSinglePutBytes + 1,
+                    2 * objectSinglePutBytes, 3 * objectSinglePutBytes}) {
+    SCOPED_TRACE(size);
+    auto name = std::to_string(size);
+    auto key = prefix + name;
+    std::string data(size, 'x');
+    if (size) data.back() = 'z';
+    if (size > objectSinglePutBytes) data.replace(objectSinglePutBytes - 2, 3, "abc");
+    auto file = dir->createFile(name, {.expectedSize = size});
+    file->limitWriteBuffer(64 << 10);
+    OutputStream out(file.get());
+    write(out, data);
+    if (size > objectSinglePutBytes) {
+      ASSERT_TRUE(poll([&] {
+        return std::ranges::any_of(proxy.trace(), [&](const auto& request) {
+          return request.path.ends_with(key) && request.partNumber == 1;
+        });
+      }));
+    }
+    EXPECT_FALSE(store->probe(key));
+    out.close();
+    EXPECT_FALSE(store->probe(key));
+    dir->finishFile(*file);
+    EXPECT_THROW(dir->finishFile(*file), FileIOException);
+    EXPECT_EQ(size, file->descriptor().size);
+    EXPECT_EQ(XXH3_64bits(data.data(), data.size()), file->descriptor().xxh3);
+    std::vector<uint64_t> parts, expected;
+    for (const auto& request : proxy.trace()) {
+      if (request.path.ends_with(key) && request.partNumber) parts.push_back(request.length);
+    }
+    if (size > objectSinglePutBytes) {
+      for (uint64_t left = size; left;) {
+        auto length = std::min(left, objectSinglePutBytes);
+        expected.push_back(length);
+        left -= length;
+      }
+    }
+    EXPECT_EQ(expected, parts);
+    auto stored = readObjectRanges(*store, key);
+    ASSERT_TRUE(stored && *stored == data);
+    if (size == objectSinglePutBytes + 1) {
+      auto collision = dir->createFile(name);
+      OutputStream duplicate(collision.get());
+      write(duplicate, data);
+      duplicate.close();
+      EXPECT_THROW(dir->finishFile(*collision), FileIOException);
+      EXPECT_THROW(dir->finishFile(*collision), FileIOException);
+      stored = readObjectRanges(*store, key);
+      EXPECT_TRUE(stored && *stored == data);
+    }
+  }
+}
 
-  auto large = dir->createFile("large");
-  OutputStream tooLarge(large.get());
-  tooLarge.write(data.data(), data.size());
-  EXPECT_THROW(tooLarge.write('x'), FileIOException);
-  EXPECT_THROW(tooLarge.close(), FileIOException);
-  EXPECT_FALSE(store->probe("direct/large"));
+TEST(DirectWriterTest, FinalRamAppendDoesNotAllocateAnotherTail) {
+  Temp scratch;
+  auto store = std::make_shared<RamObjectStore>();
+  ObjectDirFactory factory(store, "fixture", "writer", "", 32 << 20,
+                           ObjectAccess::WRITE, std::stop_token(), scratch.path);
+  auto dir = factory.directory(StorageRoot::AUTHORITATIVE, "");
+  std::string data(2 * objectSinglePutBytes, 'r');
+  for (bool continued : {false, true}) {
+    auto name = std::to_string(continued);
+    auto file = dir->createFile(name);
+    RAMFile staged("append");
+    OutputStream tail(&staged), out(file.get());
+    tail.writeBytes(data);
+    tail.close();
+    out.appendFile(staged);
+    EXPECT_EQ(data.size(), out.size());
+    EXPECT_EQ(0u, out.reserved());
+    EXPECT_EQ(0u, file->pendingWriteBytes());
+    if (continued) out.write('s');
+    out.close();
+    dir->finishFile(*file);
+    auto stored = readObjectRanges(*store, name);
+    ASSERT_TRUE(stored && *stored == (continued ? data + 's' : data));
+  }
+}
 
-  auto conflicting = dir->createFile("full");
-  OutputStream different(conflicting.get());
-  different.write('y');
-  different.close();
-  EXPECT_THROW(dir->finishFile(*conflicting), FileIOException);
-  EXPECT_EQ(data, store->getWhole("direct/full", limit)->bytes);
+TEST(DirectWriterTest, VersityAbandonAndStopCancelActiveFiles) {
+  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  Temp scratch;
+  auto options = testS3Options();
+  S3FaultProxy proxy(options.endpoint);
+  options.endpoint = proxy.endpoint();
+  auto store = std::make_shared<S3ObjectStore>(options);
+  auto prefix = "direct-cancel-" + newUuid() + '/';
+  ObjectDirFactory factory(store, "fixture", "writer", prefix, 32 << 20,
+                           ObjectAccess::WRITE, std::stop_token(), scratch.path);
+  std::string data(objectSinglePutBytes + 1, 'x');
+  for (bool stop : {false, true}) {
+    auto dir = factory.directory(StorageRoot::AUTHORITATIVE, "");
+    auto name = std::to_string(stop);
+    auto key = prefix + name;
+    auto before = proxy.counts();
+    auto paused = proxy.pausedRequests();
+    proxy.next({.method = "PUT", .path = '/' + options.bucket + '/' + key, .partNumber = 1},
+               S3FaultProxy::DELAY_AND_DROP);
+    auto file = dir->createFile(name);
+    OutputStream out(file.get());
+    auto release = scope_guard([&] { proxy.releaseDelayed(); });
+    out.writeBytes(data);
+    out.flush(true);
+    ASSERT_TRUE(poll([&] { return proxy.pausedRequests() > paused; }));
+    if (stop) dir->stopWrites();
+    else dir->abandonFile(name);
+    EXPECT_THROW(out.close(), FileIOException);
+    file.reset();
+    EXPECT_EQ(before.aborts + 1, proxy.counts().aborts);
+    EXPECT_EQ(before.posts + 1, proxy.counts().posts);
+    EXPECT_FALSE(store->probe(key));
+    EXPECT_EQ(0u, store->uploadWorkers().stats().allocatedBytes);
+  }
+}
+
+TEST(DirectWriterTest, VersityAbandonPrefixCancelsSiblingsAndLeavesOtherFiles) {
+  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  Temp scratch;
+  auto options = testS3Options();
+  S3ObjectStore origin(options);
+  S3FaultProxy proxy(options.endpoint);
+  options.endpoint = proxy.endpoint();
+  auto store = std::make_shared<S3ObjectStore>(options);
+  auto prefix = "direct-abandon-prefix-" + newUuid() + '/';
+  auto cleanup = scope_guard([&] { clean(origin, prefix); });
+  ObjectDirFactory factory(store, "fixture", "writer", prefix, 32 << 20,
+                           ObjectAccess::WRITE, std::stop_token(), scratch.path);
+  auto dir = factory.directory(StorageRoot::AUTHORITATIVE, "");
+  std::string data(objectSinglePutBytes + 1, 'x');
+  std::array<std::unique_ptr<File>, 3> files;
+  std::array<OutputStream, 3> outputs{OutputStream(), OutputStream(), OutputStream()};
+  auto release = scope_guard([&] { proxy.releaseDelayed(); });
+  for (size_t i = 0; i < files.size(); ++i) {
+    auto name = i == 2 ? "keep" : "drop-" + std::to_string(i);
+    proxy.next({.method = "PUT", .path = '/' + options.bucket + '/' + prefix + name, .partNumber = 1},
+               S3FaultProxy::DELAY);
+    files[i] = dir->createFile(name, {.mergeOutput = true});
+    outputs[i].setFile(files[i].get());
+    outputs[i].writeBytes(data);
+    outputs[i].flush(true);
+  }
+  ASSERT_TRUE(poll([&] { return proxy.pausedRequests() == 3; }));
+  dir->abandonPrefix("drop-");
+  for (size_t i = 0; i < 2; ++i) {
+    EXPECT_THROW(outputs[i].close(), FileIOException);
+    files[i].reset();
+    EXPECT_FALSE(origin.probe(prefix + "drop-" + std::to_string(i)));
+  }
+  EXPECT_EQ(2u, proxy.counts().aborts);
+  proxy.releaseDelayed();
+  outputs[2].close();
+  dir->finishFile(*files[2]);
+  EXPECT_TRUE(origin.probe(prefix + "keep"));
+  dir->stopWrites();
+  auto late = dir->createFile("late");
+  OutputStream out(late.get());
+  EXPECT_THROW(out.write('x'), FileIOException);
+  EXPECT_FALSE(origin.probe(prefix + "late"));
+  EXPECT_EQ(0u, store->uploadWorkers().stats().allocatedBytes);
+}
+
+std::vector<std::string> largeStoredRow(LuxirNode& node, std::string_view id) {
+  auto req = localReq(node.getSearchEngine());
+  req->collection("main").topDocs("q").matchQuery("id", id).fields({"body_text", "notes_text"});
+  req->execute(-2);
+  EXPECT_TRUE(req->ok()) << req->errorMsg();
+  std::vector<std::string> values;
+  auto docs = req->getAllDocs();
+  EXPECT_EQ(1u, docs.size());
+  for (const auto& doc : docs) {
+    for (auto field : {"body_text", "notes_text"}) {
+      if (auto* value = find(doc, field)) values.push_back(std::get<std::string>(*value));
+    }
+  }
+  return values;
+}
+
+TEST(DirectWriterTest, RejectedIdleMultipartFlushKeepsAcknowledgedRows) {
+  auto store = std::make_shared<RamObjectStore>();
+  fixtureReader = store->client();
+  auto clear = scope_guard([] { fixtureReader.reset(); });
+  Temp scratch;
+  auto config = ramWriterConfig(scratch.path);
+  config.index.max_ram_mb = 0;
+  config.index.max_inverter_ram_mb = 256;
+  LuxirNode writer(config, Mode::PULL);
+  largeStoredSchema(writer);
+  ASSERT_TRUE(largeStoredBatch(writer, 0, 40, false).success);
+  ASSERT_TRUE(poll([&] {
+    return std::ranges::any_of(store->takeRequests(), [](const auto& req) {
+      return req.operation == RamObjectStore::PUT_PART;
+    });
+  }));
+  auto index = writer.getCollection("main")->getShard()->requireIndexWriter();
+  auto before = index->snapshots.snapshot()->id;
+  {
+    int rejections = 0;
+    Signal::listen("rejectIdleFlushSubmission", [&](void* owner, void* inverter, void*) -> void* {
+      if (owner != index.get()) return nullptr;
+      ++rejections;
+      return inverter;
+    });
+    auto unlisten = scope_guard([] { Signal::unlisten("rejectIdleFlushSubmission"); });
+    CollectionHelper::UpdateBuilder commit;
+    auto rejected = CollectionHelper(writer).submit(commit.commit());
+    EXPECT_FALSE(rejected.success);
+    EXPECT_FALSE(rejected.commit);
+    EXPECT_EQ(1, rejections);
+    EXPECT_EQ(before, index->snapshots.snapshot()->id);
+    EXPECT_FALSE(index->isClosed());
+  }
+  CollectionHelper::UpdateBuilder commit;
+  ASSERT_TRUE(CollectionHelper(writer).submit(commit.commit()).success);
+  std::vector<std::pair<std::string, std::string>> expected;
+  for (int i = 0; i < 40; ++i) expected.emplace_back(std::to_string(i), std::to_string(i));
+  std::ranges::sort(expected);
+  EXPECT_EQ(expected, searchRows(writer));
+}
+
+TEST(DirectWriterTest, VersityMultipartFlushAndMergeWithOneFreePartSlot) {
+  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  Temp scratch, localScratch;
+  auto options = testS3Options();
+  S3ObjectStore origin(options);
+  auto prefix = "direct-large-" + newUuid() + '/';
+  auto cleanup = scope_guard([&] { clean(origin, prefix); });
+  S3FaultProxy writerProxy(options.endpoint), readerProxy(options.endpoint);
+  auto config = directWriterConfig(scratch.path, prefix, writerProxy.endpoint());
+  config.store.options["s3"]["merge-tail-bytes"] = "64MiB";
+  config.store.options["s3"]["stall-timeout-s"] = "60";
+  config.index.max_inverter_ram_mb = 256;
+  config.index.background_threads = -1;
+  LuxirConfig localConfig;
+  localConfig.store.backend = "fs";
+  localConfig.store.data_dir = localScratch.path;
+  LuxirNode writer(config, Mode::PULL), local(localConfig, Mode::PULL);
+  largeStoredSchema(writer);
+  largeStoredSchema(local);
+  auto current = [&] { return writer.getCollection("main")->getShard()->getSnapshots().snapshot(); };
+  auto multipart = [](const auto& root) {
+    return std::ranges::count_if(root->files, [](const auto& file) { return file.size > objectSinglePutBytes; });
+  };
+  for (int first : {0, 40}) {
+    auto result = largeStoredBatch(writer, first, 40, first != 0);
+    ASSERT_TRUE(result.success) << result.error_message;
+    if (!first) {
+      api::StatsResponse stats;
+      std::pmr::monotonic_buffer_resource memory;
+      gatherStats(writer, {}, stats, memory);
+      auto tails = stats.object_upload_tail_bytes.value_or(0);
+      ASSERT_GT(tails, 0u);
+      ASSERT_TRUE(stats.memory);
+      EXPECT_GE(stats.memory->indexing_budget.reserved_bytes, tails);
+      CollectionHelper::UpdateBuilder commit;
+      ASSERT_TRUE(CollectionHelper(writer).submit(commit.commit()).success);
+    }
+    ASSERT_TRUE(largeStoredBatch(local, first, 40, true).success);
+    EXPECT_GE(multipart(current()), 1);
+  }
+  auto readConfig = readerConfig(writerConfig({}, prefix, true), true);
+  readConfig.store.options["s3"]["endpoint"] = readerProxy.endpoint();
+  LuxirNode reader(readConfig, Mode::PULL);
+  auto sameRows = [&] {
+    EXPECT_EQ(searchRows(local), searchRows(reader));
+    for (auto id : {"0", "79"}) {
+      auto expected = largeStoredRow(local, id);
+      ASSERT_EQ(2u, expected.size());
+      EXPECT_TRUE(expected == largeStoredRow(reader, id));
+    }
+  };
+  sameRows();
+  auto before = current();
+
+  std::atomic<int32_t> streams = 0;
+  Signal::listen("mergeOutputStreams", [&](void* count, void*, void*) -> void* {
+    streams = *(int32_t*)count;
+    return nullptr;
+  });
+  auto stopObserving = scope_guard([] { Signal::unlisten("mergeOutputStreams"); });
+  auto* factory = writer.collections().storage().find<ObjectDirFactory>();
+  auto& transport = factory->transport();
+  auto& workers = transport.uploadWorkers();
+  std::vector<ObjectUpload> held;
+  std::future<IndexResult> merging;
+  std::future<void> foreground;
+  auto release = scope_guard([&] {
+    for (auto& job : held) job.cancel();
+    writerProxy.releaseDelayed();
+  });
+  std::string part(objectSinglePutBytes + 1, 's');
+  for (int i = 0; i < 4; ++i) {
+    auto key = prefix + "held-" + std::to_string(i);
+    writerProxy.next({.method = "PUT", .path = '/' + options.bucket + '/' + key, .partNumber = 1},
+                     S3FaultProxy::DELAY);
+    held.push_back(createObject(transport, key, UploadLane::BULK));
+    appendUpload(held.back(), part);
+  }
+  ASSERT_TRUE(poll([&] { return writerProxy.pausedRequests() == 4; }));
+  ASSERT_EQ(4 * objectSinglePutBytes, workers.stats().flightBytes);
+  merging = std::async(std::launch::async, [&] {
+    CollectionHelper::UpdateBuilder merge;
+    return CollectionHelper(writer).submit(merge.commit(true, 1));
+  });
+  ASSERT_TRUE(poll([&] {
+    auto stats = workers.stats();
+    return stats.waitingForFlight > 0 && stats.flightBytes == 4 * objectSinglePutBytes;
+  }));
+  foreground = std::async(std::launch::async, [&] {
+    auto dir = factory->directory(StorageRoot::AUTHORITATIVE, "");
+    auto file = dir->createFile("foreground-test");
+    OutputStream out(file.get());
+    out.write('f');
+    out.close();
+    dir->finishFile(*file);
+  });
+  ASSERT_EQ(std::future_status::ready, foreground.wait_for(8s));
+  ASSERT_NO_THROW(foreground.get());
+  EXPECT_TRUE(origin.probe(prefix + "foreground-test"));
+  EXPECT_EQ(std::future_status::timeout, merging.wait_for(0s));
+  writerProxy.releaseDelayed(1);
+  auto merged = merging.get();
+  ASSERT_TRUE(merged.success) << merged.error_message;
+  ASSERT_NE(before->id, current()->id);
+  EXPECT_EQ(7, streams.load());
+  EXPECT_EQ(1u, writer.getCollection("main")->getShard()->getReaderManager().indexReader.load()->segments().size());
+  EXPECT_GE(multipart(current()), 2);
+  EXPECT_EQ(3 * objectSinglePutBytes, workers.stats().flightBytes);
+  EXPECT_EQ(4u, writerProxy.pausedRequests());
+
+  CollectionHelper::UpdateBuilder localMerge;
+  ASSERT_TRUE(CollectionHelper(local).submit(localMerge.commit(true, 1)).success);
+  auto gets = readerProxy.counts().gets;
+  reader.collections().refreshSharedStorage(reader.getControlExecutor()).get();
+  sameRows();
+  EXPECT_GT(readerProxy.counts().gets, gets);
+  auto fetched = readerProxy.trace();
+  auto mergedRoot = current();
+  EXPECT_TRUE(std::ranges::any_of(mergedRoot->files, [&](const auto& file) {
+    return file.size > objectSinglePutBytes && std::ranges::any_of(fetched, [&](const auto& request) {
+      return request.method == "GET" && request.path.ends_with('/' + file.name);
+    });
+  }));
+}
+
+TEST(DirectWriterTest, VersityMultipartPartFailureDiscardsAddAndKeepsMergeInputs) {
+  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  Temp scratch;
+  auto options = testS3Options();
+  S3ObjectStore origin(options);
+  auto prefix = "direct-part-error-" + newUuid() + '/';
+  auto cleanup = scope_guard([&] { clean(origin, prefix); });
+  S3FaultProxy proxy(options.endpoint);
+  auto config = directWriterConfig(scratch.path, prefix, proxy.endpoint());
+  config.store.options["s3"]["max-attempts"] = "1";
+  config.index.max_inverter_ram_mb = 256;
+  LuxirNode writer(config, Mode::PULL);
+  largeStoredSchema(writer);
+  ASSERT_TRUE(add(writer, "baseline"));
+  auto shard = writer.getCollection("main")->getShard();
+  auto failPart = [&] { proxy.next({.method = "PUT", .partNumber = 1}, S3FaultProxy::RESPONSE, 503); };
+  auto assertAborted = [&](size_t faultsBefore, size_t traceStart) {
+    EXPECT_EQ(faultsBefore + 1, proxy.faultedPuts());
+    auto trace = proxy.trace();
+    auto failed = std::find_if(trace.begin() + (ptrdiff_t)traceStart, trace.end(), [](const auto& request) {
+      return request.partNumber == 1 && request.injectedStatus == 503;
+    });
+    ASSERT_NE(trace.end(), failed);
+    ASSERT_FALSE(failed->uploadId.empty());
+    ASSERT_TRUE(poll([&] {
+      return std::ranges::any_of(proxy.trace(), [&](const auto& request) {
+        return request.method == "DELETE" && request.path == failed->path && request.uploadId == failed->uploadId;
+      });
+    }));
+    auto key = failed->path.substr(options.bucket.size() + 2);
+    EXPECT_FALSE(origin.probe(key));
+  };
+  auto before = shard->getSnapshots().snapshot()->id;
+  auto faults = proxy.faultedPuts();
+  auto traceStart = proxy.trace().size();
+  failPart();
+  auto failed = largeStoredBatch(writer, 100, 76, true);
+  EXPECT_FALSE(failed.success);
+  EXPECT_FALSE(failed.commit);
+  EXPECT_TRUE(failed.errors.empty());
+  EXPECT_EQ(before, shard->getSnapshots().snapshot()->id);
+  EXPECT_FALSE(shard->requireIndexWriter()->isClosed());
+  auto addTrace = proxy.trace();
+  EXPECT_TRUE(std::none_of(addTrace.begin() + (ptrdiff_t)traceStart, addTrace.end(), [](const auto& request) {
+    return request.method == "PUT" && request.path.ends_with("/STATE");
+  }));
+  assertAborted(faults, traceStart);
+
+  ASSERT_TRUE(largeStoredBatch(writer, 0, 20, true).success);
+  ASSERT_TRUE(largeStoredBatch(writer, 20, 20, true).success);
+  auto readConfig = readerConfig(writerConfig({}, prefix, true), true);
+  LuxirNode reader(readConfig, Mode::PULL);
+  auto rows = searchRows(reader);
+  ASSERT_EQ(41u, rows.size());
+  faults = proxy.faultedPuts();
+  traceStart = proxy.trace().size();
+  failPart();
+  CollectionHelper::UpdateBuilder merge;
+  auto result = CollectionHelper(writer).submit(merge.commit(true, 1));
+  EXPECT_FALSE(result.success);
+  assertAborted(faults, traceStart);
+  reader.collections().refreshSharedStorage(reader.getControlExecutor()).get();
+  EXPECT_EQ(rows, searchRows(reader));
+  auto after = CollectionHelper(writer).index(
+      flatdoc("id", "after", "text_w", "needle", "title_s", "stored after"), UpdateMessage::COMMIT);
+  ASSERT_TRUE(after.success);
+  ASSERT_TRUE(after.commit);
+  reader.collections().refreshSharedStorage(reader.getControlExecutor()).get();
+  auto readerRoot = reader.getCollection("main")->getShard()->getSnapshots().snapshot();
+  ASSERT_EQ(*after.commit, readerRoot->id);
+  rows.emplace_back("after", "stored after");
+  std::ranges::sort(rows);
+  EXPECT_EQ(rows, searchRows(reader));
+}
+
+TEST(DirectWriterTest, FailedMergeLeavesTheObjectThatWonTheName) {
+  auto store = std::make_shared<RamObjectStore>();
+  fixtureReader = store->client();
+  auto clear = scope_guard([] { fixtureReader.reset(); });
+  Temp scratch;
+  LuxirNode writer(ramWriterConfig(scratch.path), Mode::PULL);
+  ASSERT_TRUE(add(writer, "one"));
+  ASSERT_TRUE(add(writer, "two"));
+  auto shard = writer.getCollection("main")->getShard();
+  auto tree = "t/t0/i/" + shard->getSnapshots().snapshot()->id.incarnation + '/';
+  std::string key;
+  std::string_view winner = "preexisting private output";
+  {
+    Signal::listen("postingsBeforeCollapse", [&](void* data, void*, void*) -> void* {
+      auto& output = *(PostingsWriter*)data;
+      key = tree + Postings::getIndexFileName(Postings::segmentKey(output.getSegId(), output.creatorEpoch),
+                                             Postings::PRIMARY_FILE);
+      EXPECT_EQ(ObjectStore::Outcome::APPLIED,
+                store->put(key, std::as_bytes(std::span(winner)), ObjectStore::Condition::createOnly()).outcome);
+      return nullptr;
+    });
+    auto unlisten = scope_guard([] { Signal::unlisten("postingsBeforeCollapse"); });
+    CollectionHelper::UpdateBuilder merge;
+    EXPECT_FALSE(CollectionHelper(writer).submit(merge.commit(true, 1)).success);
+  }
+  ASSERT_FALSE(key.empty());
+  auto saved = readObjectRanges(*store, key);
+  ASSERT_TRUE(saved);
+  EXPECT_EQ(winner, *saved);
+  ASSERT_TRUE(add(writer, "three"));
+  EXPECT_EQ(3u, searchRows(writer).size());
 }
 
 TEST(DirectWriterTest, RetirementWaitsForTheWindowAndAnOldReader) {
@@ -206,6 +685,15 @@ TEST(DirectWriterTest, MarkerWithoutLayoutCanReopen) {
   ASSERT_TRUE(api::write_json(stats, json));
   EXPECT_EQ(0u, stats.object_retirement_dropped);
   EXPECT_TRUE(json.contains(R"("object_retirement_dropped":)"));
+  EXPECT_EQ(0u, stats.object_upload_tail_bytes);
+  EXPECT_EQ(0u, stats.object_upload_flight_bytes);
+  EXPECT_GT(stats.object_upload_peak_tail_bytes.value_or(0), 0u);
+  EXPECT_GT(stats.object_upload_peak_flight_bytes.value_or(0), 0u);
+  for (auto name : {"object_upload_tail_bytes", "object_upload_peak_tail_bytes",
+                    "object_upload_flight_bytes", "object_upload_peak_flight_bytes"}) {
+    EXPECT_TRUE(json.contains(name));
+    EXPECT_TRUE(renderPrometheus(stats).contains(std::string("luxir_") + name + ' '));
+  }
 }
 
 TEST(DirectWriterTest, SameIdTakeoverFencesOnRefreshWithUnchangedTip) {
