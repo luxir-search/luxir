@@ -53,7 +53,10 @@ struct SourceLog {
   // that is completing a watched op continues that op's wave (the cache issues
   // a round's queued fetches as earlier ones complete); any other op is one
   // past the last wave completed. A watched op completes after `delay`, so the
-  // ops a round issues together all start before any of them completes.
+  // ops a round issues together all start before any of them completes, unless
+  // the issuing thread stalls for longer than `delay` between them: the delay
+  // has to outlast the scheduling stalls of a loaded machine, or one round
+  // counts as two waves.
   std::set<std::string, std::less<>> watched;
   std::chrono::milliseconds delay{0};
   int completedWave = 0, waves = 0;
@@ -553,7 +556,7 @@ struct WatchedColumns {
     std::lock_guard lock(sourceLog().mutex);
     for (const auto& column : cols) sourceLog().watched.insert(column.name);
     for (const auto& file : files) sourceLog().watched.insert(file);
-    sourceLog().delay = std::chrono::milliseconds(5);
+    sourceLog().delay = std::chrono::milliseconds(25);
   }
   ~WatchedColumns() {
     std::lock_guard lock(sourceLog().mutex);
