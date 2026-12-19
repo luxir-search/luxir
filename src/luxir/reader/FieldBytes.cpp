@@ -38,7 +38,8 @@ void addField(const DecodedFieldRecord& info, int32_t maxDoc, FieldBytes& out) {
   if (const auto* column = info.bytesColumn()) {
     add(info.type == FieldType::VECTOR ? Kind::VECTORS : Kind::COLUMN, column->values);
     add(Kind::COLUMN_INDEX, column->endOffsets);
-    add(Kind::COLUMN, column->ords);
+    add(Kind::COLUMN, column->ordValues());
+    add(Kind::COLUMN, info.ordBlockMetadata(maxDoc));
   }
   if (const auto* points = info.points()) {
     add(Kind::POINTS, points->leaves());

@@ -501,7 +501,7 @@ void SegmentCore::listParts(const std::function<bool(std::string_view space, std
     if (const auto* bytes = record->bytesColumn()) {
       extent(bytes->values, record->type == FieldType::VECTOR ? PartKind::VECTORS : PartKind::COLUMN);
       extent(bytes->endOffsets, PartKind::COLUMN_INDEX);
-      extent(bytes->ordValues(record->numValues), PartKind::COLUMN);
+      extent(bytes->ordValues(), PartKind::COLUMN);
     }
     if (const auto* points = record->points()) extent(points->leaves(), PartKind::POINTS);
     if (const auto* stored = record->stored()) {

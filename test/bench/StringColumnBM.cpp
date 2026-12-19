@@ -92,7 +92,8 @@ double columnBytesPerValue(CollectionHelper& helper, std::string_view field) {
     const auto* info = seg.postingsReader().fieldInfo(field);
     if (!info || !info->bytesColumn()) continue;
     const auto& column = *info->bytesColumn();
-    bytes += (int64_t)(column.values.bytes + column.endOffsets.bytes + column.ords.bytes);
+    bytes += (int64_t)(column.values.bytes + column.endOffsets.bytes + column.ordValues().bytes
+                      + field_parts::ordBlockMetadata(column, info->numValues).bytes);
     values += info->numValues;
   }
   return values ? (double)bytes / (double)values : 0;
