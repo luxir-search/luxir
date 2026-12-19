@@ -83,10 +83,7 @@ private:
     uint64_t block = (uint64_t)index / BLOCK_SIZE;
     uint32_t rankInBlock = (uint32_t)((uint64_t)index % BLOCK_SIZE);
     PredictedBlockInfo info = blockInfo(block);
-    uint32_t residual = info.bits ? LinearPack::select32(blocks + info.payloadOffset,
-                                                        rankInBlock, info.bits,
-                                                        LinearPack::mask32(info.bits)) : 0;
-    int64_t value = OrdColumnFormat::predict(info, rankInBlock) + residual;
+    int64_t value = OrdColumnFormat::predictedValue(info, blocks + info.payloadOffset, rankInBlock);
     assert(value >= 0 && value <= INT32_MAX);
     return (uint32_t)value;
   }

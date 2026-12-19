@@ -11,8 +11,10 @@
 #include <optional>
 #include <span>
 #include <type_traits>
+#include <utility>
 
 #include "LinearFit.h"
+#include "LinearPack.h"
 #include "luxir/util/encoding.h"
 
 namespace luxir {
@@ -109,6 +111,21 @@ struct OrdColumnFormat {
     info.scaledSlope = fit->scaledSlope;
     info.bits = fit->bits;
     return info;
+  }
+
+  // The value at `rankInBlock` of a PREDICTED block, from its descriptor and
+  // its packed residuals (unused for a 0-bit block).
+  static int64_t predictedValue(const PredictedBlockInfo& info, const char* packed, uint32_t rankInBlock) {
+    uint32_t residual = info.bits ? LinearPack::select32(packed, rankInBlock, info.bits, LinearPack::mask32(info.bits)) : 0;
+    return predict(info, rankInBlock) + residual;
+  }
+
+  // Bounds [lo, hi] on the values of a PREDICTED block of `count` values,
+  // from its descriptor alone: the prediction's endpoints, the top one plus
+  // the largest residual.
+  static std::pair<int64_t, int64_t> blockBounds(const PredictedBlockInfo& info, uint64_t count) {
+    int64_t first = predict(info, 0), last = predict(info, count - 1);
+    return {std::min(first, last), std::max(first, last) + (int64_t)LinearPack::mask32(info.bits)};
   }
 
   template <class T>

@@ -43,11 +43,53 @@ public:
   }
 };
 
+// Streams ordinals as OrdColumnFormat PREDICTED blocks: every block's packed
+// residuals, then one descriptor per block. Ord columns and string
+// dictionary columns share it.
+class PredictedOrdsWriter {
+  OutputStream& out;
+  uint64_t start;
+  std::array<uint32_t, OrdColumnFormat::BLOCK_SIZE> block;
+  uint32_t count = 0;
+  std::vector<OrdColumnFormat::PredictedBlockInfo> infos;
+
+  void flush() {
+    if (count == 0) return;
+    auto plan = OrdColumnFormat::planBlock(std::span<const uint32_t>(block.data(), count));
+    plan.info.payloadOffset = out.size() - start;
+    if (plan.info.bits != 0) {
+      LinearPack::Writer writer(out, plan.info.bits);
+      for (uint32_t i = 0; i < count; i++) {
+        uint64_t residual = OrdColumnFormat::residual(plan.info, i, block[i]);
+        assert(residual <= LinearPack::mask32(plan.info.bits));
+        writer.append(residual);
+      }
+      writer.finish(false);  // blocks are contiguous; segment files reserve the pad
+    }
+    infos.push_back(plan.info);
+    count = 0;
+  }
+
+public:
+  explicit PredictedOrdsWriter(OutputStream& out) : out(out), start(out.size()) {}
+
+  void add(uint32_t ord) {
+    block[count++] = ord;
+    if (count == OrdColumnFormat::BLOCK_SIZE) flush();
+  }
+
+  // Writes the descriptors and returns the payload's length, where they start.
+  uint64_t finish() {
+    flush();
+    uint64_t payloadBytes = out.size() - start;
+    for (const auto& info : infos) out.write(&info, sizeof(info));
+    return payloadBytes;
+  }
+};
+
 // The collector supplies doc runs; the disk codec supports arbitrary ord order.
 template <class Collector>
 class BasicOrdColWriter : public OrdColWriterSettings {
-  using BlockPlan = OrdColumnFormat::PredictedBlockPlan;
-
   MemPool& pool;
   PostingsWriter& postingsWriter;
   SpaceOrdinal space;
@@ -112,21 +154,16 @@ class BasicOrdColWriter : public OrdColWriterSettings {
     assert(slot == ords.size());
   }
 
-  std::vector<BlockPlan> planPredicted(field_parts::OrdIndexing indexing,
-                                       std::span<const int32_t> rankToDoc,
-                                       uint64_t& byteSize) const {
-    std::vector<BlockPlan> plans;
+  // Bytes of the column as PREDICTED blocks, descriptors included.
+  uint64_t predictedBytes(field_parts::OrdIndexing indexing, std::span<const int32_t> rankToDoc) const {
+    uint64_t byteSize = 0;
     std::array<uint32_t, OrdColumnFormat::BLOCK_SIZE> block;
     uint32_t count = 0;
     auto flush = [&]() {
       if (count == 0) return;
-      BlockPlan plan = OrdColumnFormat::planBlock(
-          std::span<const uint32_t>(block.data(), count));
+      auto plan = OrdColumnFormat::planBlock(std::span<const uint32_t>(block.data(), count));
       byteSize += sizeof(OrdColumnFormat::PredictedBlockInfo);
-      if (plan.info.bits != 0) {
-        byteSize += LinearPack::packedByteSize(count, plan.info.bits);
-      }
-      plans.push_back(plan);
+      if (plan.info.bits != 0) byteSize += LinearPack::packedByteSize(count, plan.info.bits);
       count = 0;
     };
     forEachEncodedValue(indexing, rankToDoc, [&](uint32_t ord) {
@@ -134,7 +171,7 @@ class BasicOrdColWriter : public OrdColWriterSettings {
       if (count == OrdColumnFormat::BLOCK_SIZE) flush();
     });
     flush();
-    return plans;
+    return byteSize;
   }
 
   void writeDirect(OutputStream& out, field_parts::OrdIndexing indexing,
@@ -146,42 +183,10 @@ class BasicOrdColWriter : public OrdColWriterSettings {
   }
 
   int64_t writePredicted(OutputStream& out, field_parts::OrdIndexing indexing,
-                      std::span<const int32_t> rankToDoc,
-                      std::vector<BlockPlan>& plans, uint64_t start) const {
-    std::array<uint32_t, OrdColumnFormat::BLOCK_SIZE> block;
-    uint32_t count = 0;
-    size_t planIndex = 0;
-    auto flush = [&]() {
-      if (count == 0) return;
-      assert(planIndex < plans.size());
-      BlockPlan& plan = plans[planIndex++];
-      assert(plan.count == count);
-      plan.info.payloadOffset = out.size() - start;
-      if (plan.info.bits != 0) {
-        LinearPack::Writer writer(out, plan.info.bits);
-        for (uint32_t i = 0; i < count; i++) {
-          uint64_t residual = OrdColumnFormat::residual(
-              plan.info, i, block[i]);
-          assert(residual <=
-                 LinearPack::mask32(plan.info.bits));
-          writer.append(residual);
-        }
-        writer.finish(false);  // blocks are contiguous; file reserves the pad
-      }
-      count = 0;
-    };
-    forEachEncodedValue(indexing, rankToDoc, [&](uint32_t ord) {
-      block[count++] = ord;
-      if (count == OrdColumnFormat::BLOCK_SIZE) flush();
-    });
-    flush();
-    assert(planIndex == plans.size());
-
-    int64_t indexOffset = out.size() - start;
-    for (const BlockPlan& plan : plans) {
-      out.write(&plan.info, sizeof(plan.info));
-    }
-    return indexOffset;
+                         std::span<const int32_t> rankToDoc) const {
+    PredictedOrdsWriter writer(out);
+    forEachEncodedValue(indexing, rankToDoc, [&](uint32_t ord) { writer.add(ord); });
+    return (int64_t)writer.finish();
   }
 
 public:
@@ -223,8 +228,7 @@ public:
     uint8_t bits = OrdColumnFormat::width(numTerms);
     auto encodedValues = field_parts::OrdColumn::encodedCount(indexing, maxDoc, numValues);
     uint64_t directSize = (uint64_t)OrdColumnFormat::directBytes(encodedValues, bits);
-    uint64_t predictedSize = 0;
-    std::vector<BlockPlan> plans = planPredicted(indexing, rankToDoc, predictedSize);
+    uint64_t predictedSize = predictedBytes(indexing, rankToDoc);
 
     FormatOverride override = formatOverride.load();
     bool predicted = override == FormatOverride::PREDICTED ||
@@ -237,7 +241,7 @@ public:
     uint64_t start = out.size();
     std::optional<int64_t> predictedIndexOffset;
     if (predicted) {
-      predictedIndexOffset = writePredicted(out, indexing, rankToDoc, plans, start);
+      predictedIndexOffset = writePredicted(out, indexing, rankToDoc);
     } else {
       writeDirect(out, indexing, rankToDoc, bits);
     }
