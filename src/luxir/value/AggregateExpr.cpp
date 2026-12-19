@@ -365,7 +365,10 @@ namespace {
 // the column's bounds rule out non-finite values.
 bool rawSingleValue(const AggregateProducer& producer, const BoundValueProgram& values) {
   uint32_t column = values.nodes[producer.input->rootNode].singleValueColumn;
-  if (column == UINT32_MAX || producer.resolved.state.accumulateRawPoint == nullptr
+  // A counting state (countsValues, such as value_count) reads every raw
+  // input as a value count, never as a value.
+  if (column == UINT32_MAX || producer.resolved.state.countsValues
+      || producer.resolved.state.accumulateRawPoint == nullptr
       || producer.resolved.state.accumulateRawBatch == nullptr) {
     return false;
   }
