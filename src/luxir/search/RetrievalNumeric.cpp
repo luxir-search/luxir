@@ -185,7 +185,7 @@ void RetrievalBatch::DeleteNumeric::operator()(NumericState* state) const noexce
 
 bool RetrievalBatch::cachedNumericPoints(PostingsReader& reader, const DecodedFieldRecord& field) {
   const auto* number = field.numberColumn();
-  return FieldType::isNumericColumn(field.type) && !(field.flags & FieldType::MULTI_VALUED) &&
+  return FieldType::isInt64Column(field.type) && !(field.flags & FieldType::MULTI_VALUED) &&
       number && field.docsWithField == field.numValues && field.numValues == reader.maxDoc() &&
       !field.docsBitmap() && !field.endValueRanks() && reader.core().isCached(number->index());
 }
