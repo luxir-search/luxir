@@ -14,6 +14,59 @@ namespace {
 using namespace bucket_test;
 using Mode = LuxirNode::Mode;
 
+void closeDuringAutomaticRamRetry(LuxirNode& writer) {
+  ASSERT_NO_FATAL_FAILURE(buildMergeCorpus(writer, MergeCorpus::SMALL));
+  auto index = CollectionHelper(writer).getIndexWriter();
+  auto& ram = writer.getIndexRamBudget();
+  index->testDrain();
+  auto baseline = ram.reservedBytes();
+  ram.setTotalBytes(16 * MiB);
+  auto occupied = ram.forceAcquire(ram.totalBytes());
+  index->setMergeFactor(3);
+  index->testDrain();
+  ASSERT_GT(ram.pendingMergeDemandBytes(), 0);
+
+  std::future<void> closed;
+  SignalGate resume("beforeResumeMergePlan", 1, 1, index.get());
+  SignalGate draining("writerCloseDrain", 0, 0, index.get()), copies("mergeStageCopy");
+  ASSERT_TRUE(occupied.tryResize(0));
+  ASSERT_TRUE(resume.wait());
+  if (auto stage = writer.collections().objectMergeStageStats()) {
+    EXPECT_GT(stage->reserved_bytes, 0u);
+  }
+  closed = std::async(std::launch::async, [&] { index->close(); });
+  ASSERT_TRUE(draining.wait());
+  EXPECT_EQ(0, ram.pendingMergeDemandBytes());
+  resume.open();
+  closed.get();
+
+  EXPECT_EQ(baseline, ram.reservedBytes());
+  EXPECT_TRUE(copies.calls().empty());
+  if (auto stage = writer.collections().objectMergeStageStats()) {
+    EXPECT_EQ(0u, stage->reserved_bytes);
+    EXPECT_EQ(0u, stage->ranges);
+  }
+}
+
+TEST(DirectWriterTest, LocalCloseDuringAutomaticRamRetry) {
+  Temp scratch;
+  LuxirConfig config;
+  config.store.backend = "fs";
+  config.store.data_dir = scratch.path;
+  config.index.merge_factor = 1000;
+  LuxirNode writer(config, Mode::PULL);
+  closeDuringAutomaticRamRetry(writer);
+}
+
+TEST(DirectWriterTest, VersityCloseDuringAutomaticRamRetry) {
+  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  ColdMergeBucket bucket;
+  Temp scratch;
+  LuxirNode writer(bucket.config(scratch, 64 * MiB, 4 * MiB), Mode::PULL);
+  ASSERT_TRUE(writer.collections().objectMergeStageStats());
+  closeDuringAutomaticRamRetry(writer);
+}
+
 TEST(DirectWriterTest, VersityBusyStagingDefersAutomaticButForcedUsesCache) {
   if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
   ColdMergeBucket bucket;

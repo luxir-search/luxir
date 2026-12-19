@@ -4486,9 +4486,13 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
     const boost::unordered_flat_set<uint64_t> sourceIds(failure.sourceSegIds.begin(), failure.sourceSegIds.end());
     phase = "load_live_docs";
     MergeReservations reservations(*indexRamBudget);
-    if (!clientOrigin && parkedPlans && !parkedSources.empty() && parkedSources == admittedSources &&
-        (parkedOrder == mergeSchema->indexSort || (parkedOrder && mergeSchema->indexSort && *parkedOrder == *mergeSchema->indexSort)))
-      reservations.resume(parkedPlans);
+    if (!clientOrigin && !parkedSources.empty() && parkedSources == admittedSources &&
+        (parkedOrder == mergeSchema->indexSort || (parkedOrder && mergeSchema->indexSort && *parkedOrder == *mergeSchema->indexSort))) {
+      Signal::emit("beforeResumeMergePlan", this);
+      // Close can reset the registration before draining this worker.
+      const std::lock_guard lock(indexMutex);
+      if (parkedPlans) reservations.resume(parkedPlans);
+    }
     std::vector<std::shared_ptr<SegmentCore>> staged;
     if (stage.enabled()) {
       phase = "stage_inputs";
