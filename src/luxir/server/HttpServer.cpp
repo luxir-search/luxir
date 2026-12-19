@@ -2252,7 +2252,8 @@ private:
             !parseBoolParam(params, "collections", stats.collections, err) ||
             !parseBoolParam(params, "files", stats.files, err) ||
             !parseBoolParam(params, "system", stats.system, err) ||
-            !parseBoolParam(params, "host", stats.host, err)) {
+            !parseBoolParam(params, "host", stats.host, err) ||
+            !parseBoolParam(params, "field_bytes", stats.field_bytes, err)) {
           respondError(ErrorInfo::of(ErrorKind::INVALID_REQUEST, err));
           return;
         }
