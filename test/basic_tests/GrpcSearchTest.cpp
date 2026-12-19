@@ -531,6 +531,18 @@ TEST_F(GrpcSearchTest, shutdownWaitsForTheSearchOfAnEndedCall) {
   Signal::unlisten("searchPrepare");
 }
 
+// A listener stopped before it started (its sibling failed to start) must not start serving afterwards.
+TEST_F(GrpcSearchTest, runAfterShutdownDoesNotServe) {
+  GRPCServer server(*luxirNode, 1, 0);
+  server.shutdown();
+  auto ran = std::async(std::launch::async, [&] { return server.run(); });
+  bool returned = ran.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+  if (!returned) server.shutdown();  // unblocks a run() that went on to serve
+  EXPECT_TRUE(returned);
+  EXPECT_FALSE(ran.get());
+  EXPECT_FALSE(server.waitForStart());
+}
+
 TEST_F(GrpcSearchTest, collectionRenameSwapUnary) {
   auto a = luxirNode->createCollection("grpc_rename_a"), b = luxirNode->createCollection("grpc_rename_b");
   api::RenameCollectionRequest rename{"grpc_rename_a", "grpc_renamed", {}};

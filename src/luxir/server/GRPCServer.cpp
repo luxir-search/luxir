@@ -165,7 +165,18 @@ bool luxir::GRPCServer::run() {
       threadInfos.back().cq = builder.AddCompletionQueue(); // each thread gets it's own completion queue
     }
 
-    this->server = builder.BuildAndStart();
+    {
+      // A shutdown() that came first found no server to stop and would not stop
+      // one built now: a sibling listener failed while this one was starting.
+      std::lock_guard startLock(shutdownMutex);
+      if (stopping.stop_requested()) {
+        released = true;
+        startLatch.count_down();
+        startLatchThreads.count_down(nthreads);
+        return false;
+      }
+      this->server = builder.BuildAndStart();
+    }
     if (!server) {
       LOG_ERROR("GRPCServer failed to listen on {}", server_address);
       startupFailed.store(true);
@@ -1595,6 +1606,11 @@ void luxir::GRPCServer::shutdown() {
   if (!server) {
     return;
   }
+  // run() built the server and may still be starting its workers: shutting the
+  // queues down under a worker that has not armed its acceptors yet fails gRPC's
+  // RequestCall assertion. Every start path releases both latches.
+  startLatch.wait();
+  startLatchThreads.wait();
 
   // server should be shut down before completion queues
   server->Shutdown();
