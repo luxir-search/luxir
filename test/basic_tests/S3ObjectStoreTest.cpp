@@ -14,6 +14,7 @@
 #include "luxir/store/object/Crc64Nvme.h"
 #include "luxir/store/object/ObjectDirectory.h"
 #include "luxir/store/object/ObjectUpload.h"
+#include "test/S3TestAccess.h"
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -23,14 +24,6 @@
 #include <unistd.h>
 
 namespace luxir::test {
-
-class S3TestAccess {
-public:
-  static ObjectStore::Page list(S3ObjectStore& store, std::string_view prefix, char delimiter,
-                                 std::optional<std::string_view> token, uint32_t max) {
-    return store.listPage(prefix, delimiter, token, max);
-  }
-};
 
 namespace {
 using Kind = ObjectStoreError::Kind;

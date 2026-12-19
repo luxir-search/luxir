@@ -27,6 +27,7 @@ public:
     std::optional<uint32_t> partNumber = {}; // Zero matches no part number.
     size_t attempt = 0; // One-based per method and target. Zero matches any attempt.
     std::optional<uint64_t> offset = {}; // Match a Range header by its start.
+    std::optional<bool> ranged = {}; // Match by the presence of a Range header.
   };
   struct Request {
     std::string method;
@@ -57,6 +58,8 @@ public:
   // Match the basename of a PUT, leaving other traffic alone.
   void nextPut(std::string_view prefix, Fault fault, unsigned status = 0);
   void nextDelete(std::string_view prefix, Fault fault);
+  // Rules that no request has matched yet.
+  size_t pending() const;
   std::vector<std::string> putKeys() const;
   std::vector<unsigned> faultReplies() const;
   std::vector<Request> trace() const;

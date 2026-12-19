@@ -204,7 +204,8 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
             (!selector.uploadId || observed.uploadId == *selector.uploadId) &&
             (!selector.partNumber || observed.partNumber == *selector.partNumber) &&
             (!selector.attempt || observed.attempt == selector.attempt) &&
-            (!selector.offset || (observed.range && observed.range->offset == *selector.offset));
+            (!selector.offset || (observed.range && observed.range->offset == *selector.offset)) &&
+            (!selector.ranged || observed.range.has_value() == *selector.ranged);
       });
       if (match != proxy.rules.end()) {
         if (match->match.method == "PUT") ++proxy.faultedPuts;
@@ -527,6 +528,10 @@ void S3FaultProxy::nextDelete(std::string_view prefix, Fault fault) {
   std::lock_guard lock(impl->mutex);
   impl->rules.push_back({.fault = fault, .delay = std::chrono::hours(1),
                          .match = {.method = "DELETE", .uploadId = ""}, .keyPrefix = std::string(prefix)});
+}
+size_t S3FaultProxy::pending() const {
+  std::lock_guard lock(impl->mutex);
+  return impl->rules.size();
 }
 std::vector<std::string> S3FaultProxy::putKeys() const {
   std::lock_guard lock(impl->mutex);
