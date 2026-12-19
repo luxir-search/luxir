@@ -200,14 +200,16 @@ TEST_F(BoundedCountTest, conjunctionCountsApartFromRanking) {
 
 TEST_F(BoundedCountTest, aMetadataUpperBoundKeepsOneScorerPerSegment) {
   SearchOverridesGuard split(disableBoundedCountSplit);
-  std::string query = "body_w:beta AND n_i:[0 TO 1999]";
+  // The range covers the first three segments, which match their documents
+  // with a value, and crosses the last one's column.
+  std::string query = "body_w:beta AND n_i:[0 TO 1998]";
   SkipStatsScope stats;
   for (int64_t limit : {667, 668, 10000}) {
     disableBoundedCountSplit = false;
     SkipStats::reset();
     auto bounded = run(search(query, limit), 1);
     EXPECT_EQ(0, SkipStats::boundedCountSegments);
-    EXPECT_EQ(4, SkipStats::numericPredicateSparseVerifyArms + SkipStats::numericPredicateScanArms
+    EXPECT_EQ(1, SkipStats::numericPredicateSparseVerifyArms + SkipStats::numericPredicateScanArms
         + SkipStats::numericPredicateZoneArms);
     EXPECT_EQ(667, bounded->getMatchCount());
     if (limit > 667) { EXPECT_FALSE(bounded->docList()->found_gte); }
