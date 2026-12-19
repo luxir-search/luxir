@@ -265,13 +265,17 @@ term needs them, and a vector overlay retains its mapped lists for its lifetime.
 `Directory::readAll` copies control files into owned bytes, distinguishing a
 missing file from an empty one; its operation scopes bound each read to 4 MiB.
 
-Under a request pin ceiling, an unscored conjunction of exact terms whose
-whole docs in a segment would not fit what is left of the ceiling reads that
-segment by postings group windows: the rarest term's docs and the other terms'
-group entries in one wave, then only the groups its docs land in. All of these
-reads are released once decoded. The conjunction's weight iterates the
-matches, a sorted doc list per segment, and the terms' streams stay unbound
-there. It costs one dependent wait more than whole reads.
+Under a request pin ceiling, a conjunction of exact terms whose whole docs
+in a segment would not fit what is left of the ceiling reads that segment by
+postings group windows: one term's docs and the other terms' group entries in
+one wave, then only the groups its docs land in. Unscored, that term is the
+rarest and every read is released once decoded; the conjunction's weight
+iterates the matches, a sorted doc list per segment, and the terms' streams
+stay unbound there. A scored term with term filters is read and bound whole
+with its norms, as scoring needs them; the windows give its filters, whose
+streams stay unbound, and the matches become the filter domain. Consumers of
+one query share its windows. It costs one dependent wait more than whole
+reads.
 
 `SegmentCore::slice(part, kind)` returns a direct pointer on RAM and mmap before
 consulting a scope. On cached images it requires `currentReadScope`, which

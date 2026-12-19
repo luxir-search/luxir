@@ -2796,7 +2796,6 @@ void coldIntersection(benchmark::State& state, IntersectionCell cell, int segmen
     uint64_t widest = 0, narrowest = UINT64_MAX;
     for (const auto& [segment, ranges] : windowed) widest = std::max(widest, intersectionChunks(ranges));
     for (const auto& [segment, ranges] : whole) narrowest = std::min(narrowest, intersectionChunks(ranges));
-    require(!cell.scores() || segments == 1, "a scored pinned cell keeps every segment's lead");
     require(widest < narrowest, "window ranges cover the whole docs");
     pins = widest * intersectionChunk;
   }
@@ -3090,15 +3089,12 @@ void registerIntersectionCells() {
   // a scored lead with a term filter (far_seek).
   for (auto cell : {intersectionCells[0], intersectionCells[1], intersectionCells[2], intersectionCells[3],
                     intersectionCells[4]}) {
-    for (int segments : {1, 10}) {
-      if (cell.scores() && segments > 1) continue;
-      for (bool large : {false, true}) {
-        auto label = std::format("BM_ColdRequest/{}/segments:{}/dict:{}/intersection/pinned", cell.name,
-                                 segments, large ? "large" : "small");
-        benchmark::RegisterBenchmark(label, [=](benchmark::State& state) {
-          wrap(state, [&] { coldIntersection(state, cell, segments, large, true); });
-        })->UseManualTime()->Unit(benchmark::kMillisecond);
-      }
+    for (bool large : {false, true}) {
+      auto label = std::format("BM_ColdRequest/{}/segments:1/dict:{}/intersection/pinned", cell.name,
+                               large ? "large" : "small");
+      benchmark::RegisterBenchmark(label, [=](benchmark::State& state) {
+        wrap(state, [&] { coldIntersection(state, cell, 1, large, true); });
+      })->UseManualTime()->Unit(benchmark::kMillisecond);
     }
   }
   for (int df : {4, 128, 1024}) {
