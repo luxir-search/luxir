@@ -5258,6 +5258,16 @@ TEST_F(IndexWriterTest, deleteRetryConsumesOnlyTheCurrentDueDeadline) {
   EXPECT_FALSE(IndexWriter::takeDueDeleteRetry(deadline, due));
 }
 
+TEST_F(IndexWriterTest, storeRetryHoldDoublesToItsCap) {
+  using namespace std::chrono_literals;
+  std::chrono::milliseconds delay(0);
+  DeadlineScheduler::Clock::time_point now(1h);
+  for (auto expected : {30s, 60s, 120s, 240s, 300s, 300s}) {
+    EXPECT_EQ(now + expected, IndexWriter::holdStoreRetry(delay, now));
+    EXPECT_EQ(expected, delay);
+  }
+}
+
 TEST_F(IndexWriterTest, delayedDeleteWakeHonorsTheNextFailedPassDeadline) {
   using namespace luxir::test;
   LuxirConfig config;

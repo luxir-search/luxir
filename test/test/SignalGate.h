@@ -25,6 +25,7 @@ class SignalGate {
     std::mutex mutex;
     std::condition_variable cv;
     std::vector<std::array<uintptr_t, 3>> calls;
+    std::vector<std::chrono::steady_clock::time_point> arrivals; // When each call reached the listener.
     size_t released = 0;
   };
   std::shared_ptr<State> state = std::make_shared<State>();
@@ -36,6 +37,7 @@ public:
       if (subject && a != subject) return nullptr;
       std::unique_lock lock(s->mutex);
       s->calls.push_back({(uintptr_t)a, (uintptr_t)b, (uintptr_t)c});
+      s->arrivals.push_back(std::chrono::steady_clock::now());
       size_t n = s->calls.size();
       s->cv.notify_all();
       if (first && first <= n && n <= std::max(first, last)) {
@@ -59,6 +61,10 @@ public:
   auto calls() const {
     std::lock_guard lock(state->mutex);
     return state->calls;
+  }
+  auto arrival(size_t n) const { // One-based, as for wait().
+    std::lock_guard lock(state->mutex);
+    return state->arrivals.at(n - 1);
   }
 };
 

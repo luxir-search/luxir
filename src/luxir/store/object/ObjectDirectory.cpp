@@ -7,6 +7,7 @@
 #include "ObjectUpload.h"
 #include "luxir/store/FileIOException.h"
 #include "luxir/store/Manifest.h"
+#include "luxir/store/StorageReadError.h"
 #include "luxir/util/Uuid.h"
 #include <thread>
 
@@ -71,7 +72,14 @@ std::shared_ptr<ReadSource> ObjectDirectory::openSource(std::string_view name, O
   }
   uint64_t size = options.size;
   if (!options.allowDeferredMissing) {
-    auto found = store->probe(id.incarnation, stop);
+    std::optional<ObjectStore::Probe> found;
+    try {
+      found = store->probe(id.incarnation, stop);
+    } catch (const ObjectStoreError& failure) {
+      // The same typed error as a ranged read of the opened source.
+      if (failure.kind() != ObjectStoreError::Kind::RETRY_EXHAUSTED) throw;
+      throw ReadRetryExhaustedError(failure.what());
+    }
     if (!found) return {};
     if (options.size && options.size != found->size) {
       throw ObjectStoreError(ObjectStoreError::Kind::DAMAGED, "object size differs from expected size: " + id.incarnation);

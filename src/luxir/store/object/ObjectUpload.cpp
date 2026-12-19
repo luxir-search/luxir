@@ -49,13 +49,21 @@ void verifyTaken(ObjectStore& store, std::string_view key, const ObjectStore::Mu
   if (intent == UploadIntent::CREATE && result.outcome == ObjectStore::Outcome::REFUSED) {
     throw ObjectStoreError(ObjectStoreError::Kind::VERSION_CHANGED, "object already exists: " + std::string(key));
   }
-  auto unresolved = [&] {
-    return PublicationOutcomeUnknown("cannot confirm object upload: " + std::string(key) + result.diagnostic());
+  // An upload that only ran out of retries can be repeated on a new file, unless its proof read failed for good.
+  bool exhausted = result.lastFailure && result.lastFailure->kind == ObjectStoreError::Kind::RETRY_EXHAUSTED;
+  auto unresolved = [&](bool retry) {
+    return PublicationOutcomeUnknown("cannot confirm object upload: " + std::string(key) + result.diagnostic(),
+                                     retry ? FileIOException::Retry::FRESH_OUTPUT : FileIOException::Retry::NEVER);
   };
   auto observe = [&](auto&& read) {
     try { return read(); }
-    catch (...) {
-      if (result.outcome == ObjectStore::Outcome::UNKNOWN) throw unresolved();
+    catch (const ObjectStoreError& e) {
+      if (result.outcome == ObjectStore::Outcome::UNKNOWN) {
+        throw unresolved(exhausted && e.kind() == ObjectStoreError::Kind::RETRY_EXHAUSTED);
+      }
+      throw;
+    } catch (...) {
+      if (result.outcome == ObjectStore::Outcome::UNKNOWN) throw unresolved(false);
       throw;
     }
   };
@@ -75,7 +83,7 @@ void verifyTaken(ObjectStore& store, std::string_view key, const ObjectStore::Mu
       }
     }
   }
-  if (result.outcome == ObjectStore::Outcome::UNKNOWN) throw unresolved();
+  if (result.outcome == ObjectStore::Outcome::UNKNOWN) throw unresolved(exhausted);
   throw ObjectStoreError(ObjectStoreError::Kind::CONFIGURATION,
                          "cannot verify taken object without a full checksum or small body: " + std::string(key));
 }

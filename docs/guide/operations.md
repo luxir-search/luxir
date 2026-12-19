@@ -182,6 +182,15 @@ slowest expected transfer including queueing and retries. At 0.5 MiB/s
 aggregate, four 8 MiB ranges need 64 seconds before queueing. The default
 60-second timeout can expire and a later merge retry can download bytes again.
 
+When an automatic merge fails because the bucket did not answer within the
+retry budget, on its output files or on the reads that feed it, the writer
+keeps the inputs and holds all of its automatic merges for 30 seconds before
+it selects again. Each further failure doubles the hold, up to 300 seconds,
+and a successful automatic merge ends it. The merge failure log line carries
+`automatic_store_retry=true`. A forced merge does not wait and reports its
+own error. A clean 403 on an automatic merge's upload initiation parks those
+inputs until they change or the writer reopens.
+
 Give the writer `s3:AbortMultipartUpload` as well as the permissions for
 conditional writes, reads, listing and deletion. Configure an S3
 `AbortIncompleteMultipartUpload` lifecycle rule for the writer's prefix.

@@ -28,6 +28,7 @@ public:
     size_t attempt = 0; // One-based per method and target. Zero matches any attempt.
     std::optional<uint64_t> offset = {}; // Match a Range header by its start.
     std::optional<bool> ranged = {}; // Match by the presence of a Range header.
+    std::optional<bool> proof = {}; // Match a HEAD by whether it asks for the object's checksum.
   };
   struct Request {
     std::string method;

@@ -1,12 +1,10 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "MergeStage.h"
-#include "IndexSortEligibility.h"
 #include "MergeReservations.h"
 #include "luxir/reader/ReaderErrors.h"
 #include "luxir/store/FSDirectory.h"
 #include "luxir/store/StorageReadError.h"
-#include "luxir/store/object/ObjectStore.h"
 
 #include <unordered_set>
 #ifdef __linux__
@@ -188,10 +186,6 @@ std::vector<std::shared_ptr<SegmentCore>> MergeStage::load(Directory& source, st
         std::shared_ptr<ReadSource> held;
         try {
           held = source.openSource(file->name, {.size = file->size});
-        } catch (const ObjectStoreError& e) {
-          if (e.kind() == ObjectStoreError::Kind::RETRY_EXHAUSTED)
-            throw MergeInspectionFailure{MergeReadOrigin::INPUT, std::current_exception()};
-          throw;
         } catch (...) { rethrowStorageReadError(); }
         if (!held) throw SegmentCorruptError("merge staging input missing: " + file->name);
         if (!grant) {
@@ -203,11 +197,7 @@ std::vector<std::shared_ptr<SegmentCore>> MergeStage::load(Directory& source, st
             break;
           }
         }
-        try {
-          local->copyFile(std::move(held), *file, file->name, context, grant, copy);
-        } catch (const ReadRetryExhaustedError&) {
-          throw MergeInspectionFailure{MergeReadOrigin::INPUT, std::current_exception()};
-        }
+        local->copyFile(std::move(held), *file, file->name, context, grant, copy);
       }
     }
   } catch (...) {

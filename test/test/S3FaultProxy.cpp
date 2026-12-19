@@ -205,7 +205,8 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
             (!selector.partNumber || observed.partNumber == *selector.partNumber) &&
             (!selector.attempt || observed.attempt == selector.attempt) &&
             (!selector.offset || (observed.range && observed.range->offset == *selector.offset)) &&
-            (!selector.ranged || observed.range.has_value() == *selector.ranged);
+            (!selector.ranged || observed.range.has_value() == *selector.ranged) &&
+            (!selector.proof || observed.checksumHead == *selector.proof);
       });
       if (match != proxy.rules.end()) {
         if (match->match.method == "PUT") ++proxy.faultedPuts;

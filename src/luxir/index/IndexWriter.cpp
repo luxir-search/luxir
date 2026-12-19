@@ -910,7 +910,8 @@ MergePolicy& IndexWriter::_mergePolicyLocked() {
 }
 
 namespace {
-enum class MergeFailureKind { TERMINAL, RETRY, CACHE_LIMIT, ORDER, SCRATCH_FULL, SCRATCH_EOF, WORKSPACE_LIMIT };
+// STORE_RETRY: the object store did not answer within its retry budget.
+enum class MergeFailureKind { TERMINAL, RETRY, STORE_RETRY, CACHE_LIMIT, ORDER, SCRATCH_FULL, SCRATCH_EOF, WORKSPACE_LIMIT };
 
 MergeFailureKind classifyMergeFailure(std::exception_ptr& error, MergeReadOrigin origin = MergeReadOrigin::NONE) {
   try {
@@ -927,7 +928,11 @@ MergeFailureKind classifyMergeFailure(std::exception_ptr& error, MergeReadOrigin
     return MergeFailureKind::ORDER;
   } catch (const MergeBudgetLimit&) {
     return MergeFailureKind::WORKSPACE_LIMIT;
+  } catch (const ReadRetryExhaustedError&) {
+    return MergeFailureKind::STORE_RETRY;
   } catch (const ApiError& e) {
+    if (auto* file = dynamic_cast<const FileIOException*>(&e); file && file->retry == FileIOException::Retry::FRESH_OUTPUT)
+      return MergeFailureKind::STORE_RETRY;
     // A retry writes and verifies a new output file. The captured inputs
     // would still be opened at their original identities.
     if (e.code == "merge_run_fan_in" || e.code == "merge_posting_workspace_limit") return MergeFailureKind::WORKSPACE_LIMIT;
@@ -1284,6 +1289,7 @@ IndexWriter::PolicyMergeSelection IndexWriter::_admitPolicyProposalLocked(std::u
   } catch (...) {
     auto error = std::current_exception();
     auto kind = classifyMergeFailure(error);
+    if (kind == MergeFailureKind::STORE_RETRY) std::rethrow_exception(error); // The merge worker holds automatic merges.
     MetricWork failed(*metrics, MetricStage::MERGE);
     failed.failed = true;
     auto& failure = lastMergeFailure.emplace();
@@ -1400,10 +1406,14 @@ std::optional<IndexWriter::PolicyMergeSelection> IndexWriter::_selectOrdinaryMer
       merges = policy.findMerges(segments);
     } catch (const std::exception& e) {
       auto error = std::current_exception();
-      skipped.retryAtCutoff |= classifyMergeFailure(error) == MergeFailureKind::RETRY;
+      auto kind = classifyMergeFailure(error);
+      if (kind == MergeFailureKind::STORE_RETRY) throw;
+      skipped.retryAtCutoff |= kind == MergeFailureKind::RETRY;
       LOG_ERROR("Merge policy failed to choose merges: {}", e.what());
       return {};
     } catch (...) {
+      auto error = std::current_exception();
+      if (classifyMergeFailure(error) == MergeFailureKind::STORE_RETRY) throw;
       LOG_ERROR("Merge policy failed to choose merges: unknown exception");
       return {};
     }
@@ -1519,6 +1529,12 @@ IndexWriter::PolicyMergeSelection IndexWriter::selectPolicyMerge(std::unique_loc
   // physical turn. A force that only owns publication no longer blocks us.
   auto maySelect = [&] { return !isClosed() && !_forceMergePendingLocked() && outstandingMerges == 1; };
   if (!maySelect() || segInfos.empty()) return {};
+  // Every automatic merge waits out a store outage: each would fail the same way after paying
+  // for staging and a rebuild. Flushes, budget changes and stale timers also wake selection.
+  if (DeadlineScheduler::Clock::now() < storeRetryDue) {
+    DeadlineScheduler::global().arm(sortPassSlot, storeRetryDue);
+    return {};
+  }
   skipped.scratchWake = DeadlineScheduler::Clock::time_point::max();
   auto ordinary = _selectOrdinaryMergeLocked(lock, retire, skipped, stage);
   if (!ordinary || !ordinary->segments.empty()) return std::move(ordinary).value_or(PolicyMergeSelection{});
@@ -1556,6 +1572,7 @@ IndexWriter::PolicyMergeSelection IndexWriter::selectPolicyMerge(std::unique_loc
       } catch (...) {
         auto error = std::current_exception();
         auto kind = classifyMergeFailure(error, MergeReadOrigin::INPUT);
+        if (kind == MergeFailureKind::STORE_RETRY) std::rethrow_exception(error);
         try { std::rethrow_exception(error); }
         catch (const std::exception& e) { LOG_WARN("Sort inspection failed for segment {}: {}", id, e.what()); }
         catch (...) { LOG_WARN("Sort inspection failed for segment {}: unknown exception", id); }
@@ -4753,6 +4770,10 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
           if (sourceIds.contains(retired.mergedIntoSegId)) retired.mergedIntoSegId = outputSegId;
         }
         if (!sortPass && !clientOrigin) ordinaryLayoutDue = outputSegId;
+        if (!clientOrigin) {
+          storeRetryDue = DeadlineScheduler::Clock::time_point::min();
+          storeRetryDelay = std::chrono::milliseconds(0);
+        }
         swapCommitted = true;
         markedSegmentCount = 0;
         break;
@@ -4820,8 +4841,9 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
 
     bool parkForCache = failureKind == MergeFailureKind::CACHE_LIMIT && !clientOrigin && !swapCommitted && !admittedSources.empty();
     LOG_ERROR(
-      "Merge failed and was contained: sources=[{}] outputSegId={} outputPublished={} phase={} exceptionType={} message={}{}",
+      "Merge failed and was contained: sources=[{}] outputSegId={} outputPublished={} phase={}{} exceptionType={} message={}{}",
       sourceSegIdsString(), outputSegId, outputPublished, failure.phase,
+      failureKind == MergeFailureKind::STORE_RETRY && !clientOrigin ? " automatic_store_retry=true" : "",
       failure.exceptionType, failure.message,
       parkForCache ? ". Automatic merge parked for these inputs until they change or the writer reopens. If this persists, increase the cache" : "");
     if (clientOrigin) std::rethrow_exception(mergeError);
@@ -4852,7 +4874,8 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
     try {
       std::rethrow_exception(error);
     } catch (const std::exception& e) {
-      LOG_ERROR("Merge failed during {}: {}", phase, e.what());
+      LOG_ERROR("Merge failed during {}{}: {}", phase,
+                failureKind == MergeFailureKind::STORE_RETRY && !clientOrigin ? " automatic_store_retry=true" : "", e.what());
       if (clientOrigin) setForceMergeError(*msg.forcedBy, std::format("merge failed during {}: {}", phase,
                                           failure.message.empty() ? std::string_view(e.what()) : std::string_view(failure.message)),
                                           dynamic_cast<const ApiError*>(&e));
@@ -4866,7 +4889,17 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
 
   if (!tailLock.owns_lock()) tailLock.lock();
   if (!clientOrigin) {
-    bool stalled = !swapCommitted && !admittedSources.empty();
+    // A store outage is no property of these inputs: hold automatic merges instead of parking the set.
+    // The lock stays held through the drain below, so the timer's wake finds no counted merge.
+    bool held = failureKind == MergeFailureKind::STORE_RETRY && !swapCommitted;
+    if (held) {
+      if (!isClosed()) {
+        storeRetryDue = holdStoreRetry(storeRetryDelay, DeadlineScheduler::Clock::now());
+        DeadlineScheduler::global().arm(sortPassSlot, storeRetryDue);
+      }
+      skipped = {};
+    }
+    bool stalled = !held && !swapCommitted && !admittedSources.empty();
     if (stalled) {
       if (failureKind == MergeFailureKind::RETRY) {
         if (sortPass) {
@@ -5001,6 +5034,8 @@ void IndexWriter::testDeleteAllData() {
     // drop all segments
     segInfos.clear();
     stalledMerges.clear();
+    storeRetryDue = DeadlineScheduler::Clock::time_point::min();
+    storeRetryDelay = std::chrono::milliseconds(0);
 
     // drop segments to delete
     segmentsToDelete.clear();
@@ -5098,6 +5133,12 @@ void IndexWriter::testReseedActiveVectorOverlayNamesFromManifest() {
 bool IndexWriter::testMergeRunning() {
   std::lock_guard<std::mutex> lock(indexMutex);
   return outstandingMerges > 0;
+}
+
+IndexWriter::MergeHoldState IndexWriter::testMergeHold() {
+  std::lock_guard<std::mutex> lock(indexMutex);
+  auto merging = std::ranges::count_if(segInfos, [](const auto& entry) { return entry.second->merging; });
+  return {storeRetryDelay, storeRetryDue, stalledMerges.size(), (size_t)merging};
 }
 
 std::optional<IndexWriter::MergeFailureInfo> IndexWriter::testLastMergeFailure() {

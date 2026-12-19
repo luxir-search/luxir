@@ -10,11 +10,16 @@ namespace luxir {
 // must discard the in-progress segment instead of reusing its streams.
 class FileIOException : public ApiError {
 public:
+  // FRESH_OUTPUT: the store stopped answering within its retry budget, and the same work can
+  // succeed later on a new private output file.
+  enum class Retry { NEVER, FRESH_OUTPUT };
+  Retry retry = Retry::NEVER; // A hint for whoever owns the failed output. Only a private output file sets it.
+
   // Internal I/O failures name paths and OS errors: their text stays in the log.
-  explicit FileIOException(const std::string& message)
-      : ApiError(ErrorKind::INTERNAL, "internal", message) { redact = true; }
-  FileIOException(ErrorKind kind, std::string code, const std::string& message)
-      : ApiError(kind, std::move(code), message) { redact = kind == ErrorKind::INTERNAL; }
+  explicit FileIOException(const std::string& message, Retry retry = Retry::NEVER)
+      : ApiError(ErrorKind::INTERNAL, "internal", message), retry(retry) { redact = true; }
+  FileIOException(ErrorKind kind, std::string code, const std::string& message, Retry retry = Retry::NEVER)
+      : ApiError(kind, std::move(code), message), retry(retry) { redact = kind == ErrorKind::INTERNAL; }
 };
 
 // Preserve errno when the caller can recover from disk space exhaustion.
@@ -50,8 +55,8 @@ public:
 
 class PublicationOutcomeUnknown : public FileIOException {
 public:
-  explicit PublicationOutcomeUnknown(const std::string& message)
-      : FileIOException(ErrorKind::INTERNAL, "publication_unknown", message) {}
+  explicit PublicationOutcomeUnknown(const std::string& message, Retry retry = Retry::NEVER)
+      : FileIOException(ErrorKind::INTERNAL, "publication_unknown", message, retry) {}
 };
 
 class PublicationNotDurable : public FileIOException {

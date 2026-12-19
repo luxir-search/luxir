@@ -344,6 +344,10 @@ public:
     std::weak_ptr<const Schema> voteSchema{};
   };
   std::vector<StalledMerge> stalledMerges;
+  // An automatic merge that ran out of object store retries holds every automatic merge on this
+  // writer until storeRetryDue. Selection then starts again from the current inputs. indexMutex.
+  DeadlineScheduler::Clock::time_point storeRetryDue = DeadlineScheduler::Clock::time_point::min();
+  std::chrono::milliseconds storeRetryDelay = std::chrono::milliseconds(0); // The last hold. Zero after an automatic swap.
   // boost::unordered::unordered_flat_set<std::unique_ptr<SegInfo>, SegIdHash, SegIdEqual> segInfos;
   // boost::unordered::unordered_flat_set can't currently be used because it lacks an extract() method, which is
   // the only way of removing a move-only object from the set.
@@ -1065,6 +1069,14 @@ public:
   void activateIndexSort();
   static inline std::atomic<int64_t> sortPassIdleMs{5000};
   static inline std::chrono::milliseconds scratchRecheckDelay{30000};
+  // The first hold after an automatic merge ran out of store retries. Non-const so tests can shorten it.
+  static inline std::chrono::milliseconds storeRetryBase{30000};
+  // Each consecutive failure doubles the hold, up to ten times the base. Returns when it ends.
+  static DeadlineScheduler::Clock::time_point holdStoreRetry(std::chrono::milliseconds& delay,
+                                                             DeadlineScheduler::Clock::time_point now) {
+    delay = delay.count() == 0 ? storeRetryBase : std::min(2 * delay, 10 * storeRetryBase);
+    return now + delay;
+  }
 private:
   // The schema's index sort when the flushed segment's arrival order already
   // satisfies it, else null.
@@ -1138,6 +1150,14 @@ public:
   void testReseedActiveVectorOverlayNamesFromManifest();
   bool testMergeRunning();
   std::optional<MergeFailureInfo> testLastMergeFailure();
+  // The automatic merge hold and what a failed merge could leave behind, read in one critical section.
+  struct MergeHoldState {
+    std::chrono::milliseconds delay;
+    DeadlineScheduler::Clock::time_point due;
+    size_t stalls;  // Entries of stalledMerges.
+    size_t merging; // Segments marked as merge sources.
+  };
+  MergeHoldState testMergeHold();
 
   // Coherent writer-visible and committed state for operational introspection.
   Stats stats(bool includeSegments, bool includeFiles = true);

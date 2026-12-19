@@ -44,6 +44,14 @@ File::PendingWrite ObjectFile::pendingWrite() const noexcept {
   return {upload.firstBegin(), upload.firstFailure()};
 }
 
+namespace {
+FileIOException::Retry retryHint(const std::exception& error) {
+  auto* failure = dynamic_cast<const ObjectStoreError*>(&error);
+  return failure && failure->kind() == ObjectStoreError::Kind::RETRY_EXHAUSTED ? FileIOException::Retry::FRESH_OUTPUT
+                                                                                : FileIOException::Retry::NEVER;
+}
+} // namespace
+
 template<class Action> void ObjectFile::writing(Action&& action) {
   try {
     action();
@@ -52,7 +60,7 @@ template<class Action> void ObjectFile::writing(Action&& action) {
     throw;
   } catch (const std::exception& error) {
     upload.cancel();
-    throw FileIOException("object output " + name() + ": " + error.what());
+    throw FileIOException("object output " + name() + ": " + error.what(), retryHint(error));
   }
 }
 
@@ -136,8 +144,8 @@ void ObjectFile::finish() {
   } catch (const PublicationOutcomeUnknown&) {
     throw;
   } catch (const ObjectStoreError& error) {
-    if (error.kind() != ObjectStoreError::Kind::VERSION_CHANGED) throw;
-    throw FileIOException("object output " + name() + ": " + error.what());
+    if (error.kind() != ObjectStoreError::Kind::VERSION_CHANGED && error.kind() != ObjectStoreError::Kind::RETRY_EXHAUSTED) throw;
+    throw FileIOException("object output " + name() + ": " + error.what(), retryHint(error));
   }
 }
 

@@ -1,5 +1,7 @@
 // Copyright 2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
+#include "luxir/server/Stats.h"
+#include "luxir/store/StorageReadError.h"
 #include "test/ColdMergeFixture.h"
 #include "test/CollectionHelper.h"
 #include "test/NestedTestData.h"
@@ -13,6 +15,257 @@ namespace {
 
 using namespace bucket_test;
 using Mode = LuxirNode::Mode;
+using HoldClock = DeadlineScheduler::Clock;
+
+// Sets the first hold of a store outage for one test, and restores it however the test ends.
+struct HoldBase {
+  std::chrono::milliseconds saved;
+  explicit HoldBase(std::chrono::milliseconds base) : saved(std::exchange(IndexWriter::storeRetryBase, base)) {}
+  ~HoldBase() { IndexWriter::storeRetryBase = saved; }
+};
+
+// Two committed 5 MiB segments. Their merge stages both and writes one stored file in two parts.
+struct OutageWriter {
+  HoldBase base;
+  ColdMergeBucket bucket;
+  Temp scratch;
+  LuxirNode writer;
+  CollectionHelper helper;
+  std::shared_ptr<IndexWriter> index;
+  int64_t reserved = 0; // The writer's RAM reservation before any merge.
+
+  explicit OutageWriter(std::chrono::milliseconds hold)
+      : base(hold), writer(config(), Mode::PULL), helper(writer), index(helper.getIndexWriter()) {
+    largeStoredSchema(writer);
+    for (int first : {0, 20}) EXPECT_TRUE(largeStoredBatch(writer, first, 20, true, false).success);
+    index->testDrain();
+    reserved = writer.getIndexRamBudget().reservedBytes();
+  }
+  ~OutageWriter() { index->close(); }
+
+  LuxirConfig config() {
+    auto config = bucket.config(scratch, 64 * MiB, 64 * MiB);
+    config.store.options["s3"]["max-attempts"] = "2";
+    return config;
+  }
+
+  void fail(S3FaultProxy::Match match, S3FaultProxy::Fault fault = S3FaultProxy::UNAVAILABLE) {
+    for (int attempt = 0; attempt < 2; ++attempt) bucket.proxy.next(match, fault); // One exhausted request.
+  }
+
+  // Waits for a merge failure and for the worker to finish with it. Not for a worker held at a gate.
+  void failed() {
+    EXPECT_TRUE(poll([&] { return index->testLastMergeFailure().has_value(); }));
+    index->testDrain();
+  }
+
+  void select() { // Wakes merge selection without a write. A wake during a selection would only join it.
+    index->setMergeFactor(1000);
+    index->testDrain();
+    index->setMergeFactor(2);
+    index->testDrain();
+  }
+
+  // A failed merge leaves its inputs as they were and keeps nothing while the writer waits.
+  void expectIdle() {
+    EXPECT_FALSE(index->testMergeRunning());
+    auto hold = index->testMergeHold();
+    EXPECT_EQ(0u, hold.stalls);
+    EXPECT_EQ(0u, hold.merging);
+    EXPECT_EQ(2u, helper.durableSegmentCount());
+    EXPECT_EQ(0, writer.getIndexRamBudget().pendingMergeDemandBytes());
+    EXPECT_EQ(reserved, writer.getIndexRamBudget().reservedBytes());
+    EXPECT_EQ(0u, writer.collections().objectMergeStageStats()->reserved_bytes);
+    EXPECT_TRUE(std::filesystem::is_empty(index->dir.privateTemps));
+    api::StatsResponse stats;
+    std::pmr::monotonic_buffer_resource memory;
+    gatherStats(writer, {}, stats, memory);
+    EXPECT_EQ(0u, stats.object_upload_tail_bytes);
+    EXPECT_EQ(0u, stats.object_upload_flight_bytes);
+  }
+
+  void expectMerged(std::chrono::milliseconds delay = 0ms) { // A successful automatic merge ends the episode.
+    ASSERT_TRUE(poll([&] { return helper.durableSegmentCount() == 1; }));
+    EXPECT_EQ(delay, index->testMergeHold().delay);
+    auto rows = searchRows(writer);
+    ASSERT_EQ(40u, rows.size());
+    for (int i = 0; i < 40; ++i) EXPECT_TRUE(std::ranges::contains(rows, std::pair(std::to_string(i), std::to_string(i))));
+  }
+};
+
+// The timer alone starts each retry. Every start is held on arrival, so the hold before it is read at rest.
+TEST(DirectWriterTest, VersityAutomaticMergeWaitsOutAnOutage) {
+  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  for (bool staging : {false, true}) { // Whether the outage reaches the input copy of the first retry.
+    SCOPED_TRACE(staging);
+    OutageWriter outage(200ms);
+    auto& bucket = outage.bucket;
+    auto& index = outage.index;
+    SignalGate starts("mergeStart", 2, 3), swaps("mergeSwap");
+    auto begin = S3FaultProxy::Match{.method = "POST", .uploads = true};
+    outage.fail(begin);
+    if (!staging) outage.fail(begin);
+    index->setMergeFactor(2);
+
+    ASSERT_TRUE(starts.wait(2));
+    auto hold = index->testMergeHold();
+    EXPECT_EQ(200ms, hold.delay);
+    EXPECT_GE(starts.arrival(2), hold.due);
+    EXPECT_EQ(0u, hold.stalls);
+    if (staging) outage.fail({.method = "HEAD", .proof = false});
+    starts.open(2);
+
+    ASSERT_TRUE(starts.wait(3));
+    hold = index->testMergeHold();
+    EXPECT_EQ(400ms, hold.delay); // Doubled, and no shorter retry ran in between.
+    EXPECT_GE(starts.arrival(3), hold.due);
+    EXPECT_EQ(0u, hold.stalls);
+    EXPECT_EQ(staging ? "stage_inputs" : "segment_merge", index->testLastMergeFailure().value().phase);
+    starts.open();
+
+    ASSERT_TRUE(swaps.wait());
+    ASSERT_NO_FATAL_FAILURE(outage.expectMerged());
+    EXPECT_EQ(3u, starts.calls().size()); // Physical merges. The wire saw two attempts of each failed request.
+    EXPECT_EQ(1u, swaps.calls().size());
+    std::vector<std::string> refused, begun;
+    for (const auto& request : bucket.proxy.trace()) {
+      if (request.method != "POST" || !request.uploads || !request.path.contains("/i/")) continue;
+      (request.injectedStatus == 503 ? refused : begun).push_back(request.path);
+    }
+    ASSERT_EQ(staging ? 2u : 4u, refused.size());
+    ASSERT_EQ(1u, begun.size());
+    EXPECT_EQ(refused[0], refused[1]);
+    if (!staging) {
+      EXPECT_EQ(refused[2], refused[3]);
+      EXPECT_NE(refused[0], refused[2]);
+    }
+    EXPECT_FALSE(std::ranges::contains(refused, begun[0])); // Every start writes a new output.
+  }
+}
+
+TEST(DirectWriterTest, VersityMergeOutputFailuresHoldOrPark) {
+  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  enum Failure { PART, SMALL_PUT, COMPLETE_UNPROVEN, COMPLETE_PROVEN, DENIED, FORCED };
+  for (auto failure : {PART, SMALL_PUT, COMPLETE_UNPROVEN, COMPLETE_PROVEN, DENIED, FORCED}) {
+    SCOPED_TRACE(failure);
+    OutageWriter outage(failure == FORCED ? 30000ms : 200ms);
+    auto& bucket = outage.bucket;
+    auto& index = outage.index;
+    SignalGate starts("mergeStart", failure == FORCED ? 1 : 2), swaps("mergeSwap"), copies("mergeStageCopy");
+    SignalGate parked("mergeStalledInputs"), policy("mergePolicyCall"), waiting("commitWaitingForMerges");
+    auto begin = S3FaultProxy::Match{.method = "POST", .uploads = true};
+    auto complete = S3FaultProxy::Match{.method = "POST", .uploads = false};
+    if (failure == FORCED) outage.fail(begin);
+    if (failure == PART) outage.fail({.method = "PUT", .partNumber = 1});
+    if (failure == SMALL_PUT) outage.fail({.method = "PUT", .partNumber = 0});
+    if (failure == COMPLETE_UNPROVEN) {
+      outage.fail(complete);
+      outage.fail({.method = "HEAD", .proof = true});
+    }
+    if (failure == COMPLETE_PROVEN) outage.fail(complete, S3FaultProxy::LOSE_REPLY);
+    if (failure == DENIED) bucket.proxy.next(begin, S3FaultProxy::RESPONSE, 403, "<Error><Code>AccessDenied</Code></Error>");
+    index->setMergeFactor(2);
+    if (failure == COMPLETE_PROVEN) { // The checksum read proves the upload, so nothing failed.
+      ASSERT_TRUE(swaps.wait());
+      EXPECT_EQ(1u, starts.calls().size());
+      EXPECT_FALSE(index->testLastMergeFailure());
+      EXPECT_TRUE(std::ranges::any_of(bucket.proxy.trace(), [](const auto& request) {
+        return request.checksumHead && request.upstreamStatus == 200;
+      }));
+    } else if (failure == DENIED) { // A refusal is no outage: the inputs park as before.
+      outage.failed();
+      auto copied = copies.calls().size();
+      std::this_thread::sleep_for(2 * IndexWriter::storeRetryBase);
+      outage.select();
+      auto hold = index->testMergeHold();
+      EXPECT_EQ(0ms, hold.delay);
+      EXPECT_EQ(1u, hold.stalls);
+      EXPECT_FALSE(parked.calls().empty());
+      EXPECT_EQ(1u, starts.calls().size());
+      EXPECT_EQ(copied, copies.calls().size());
+      starts.open();
+      EXPECT_TRUE(forceMerge(outage.writer).success);
+    } else if (failure == FORCED) { // The hold is long: what it leaves, early wakes and forced merges, at rest.
+      ASSERT_TRUE(starts.wait());
+      auto commit = outage.helper.submitAsync([](auto& request) { request.commit(true); });
+      ASSERT_TRUE(waiting.wait());
+      starts.open();
+      outage.failed();
+      ASSERT_EQ(std::future_status::ready, commit.wait_for(10s)); // The waiting commit does not wait for the retry.
+      EXPECT_TRUE(commit.get().success);
+      outage.expectIdle();
+      auto planned = policy.calls().size(), copied = copies.calls().size(), requests = bucket.proxy.requests();
+      outage.select(); // Selection wakes early and neither plans nor reads.
+      EXPECT_EQ(std::tuple(1uz, planned, copied, requests),
+                std::tuple(starts.calls().size(), policy.calls().size(), copies.calls().size(), bucket.proxy.requests()));
+      auto held = index->testMergeHold();
+      EXPECT_EQ(30000ms, held.delay);
+      outage.fail(begin); // A forced merge neither waits for the hold nor changes it.
+      EXPECT_FALSE(forceMerge(outage.writer).success);
+      EXPECT_TRUE(forceMerge(outage.writer).success);
+      EXPECT_EQ(3u, starts.calls().size());
+      EXPECT_EQ(held.due, index->testMergeHold().due);
+      ASSERT_LT(HoldClock::now(), held.due) << "the test outlasted the hold";
+      ASSERT_NO_FATAL_FAILURE(outage.expectMerged(30000ms));
+      continue;
+    } else {
+      ASSERT_TRUE(starts.wait(2)); // Held at the retry.
+      auto hold = index->testMergeHold();
+      EXPECT_EQ(200ms, hold.delay);
+      EXPECT_GE(starts.arrival(2), hold.due);
+      EXPECT_TRUE(index->testLastMergeFailure().has_value());
+      starts.open();
+      ASSERT_TRUE(swaps.wait());
+      EXPECT_EQ(2u, starts.calls().size());
+    }
+    if (failure == COMPLETE_UNPROVEN) { // Both attempts of the Complete and of its proof read met the outage.
+      std::vector<std::string> completes, proofs;
+      for (const auto& request : bucket.proxy.trace()) {
+        if (request.injectedStatus != 503) continue;
+        if (request.method == "POST" && !request.uploads) completes.push_back(request.path);
+        if (request.checksumHead) proofs.push_back(request.path);
+      }
+      ASSERT_EQ(2u, completes.size());
+      EXPECT_EQ(completes[0], completes[1]);
+      EXPECT_EQ(completes, proofs);
+    }
+    ASSERT_NO_FATAL_FAILURE(outage.expectMerged());
+  }
+}
+
+TEST(DirectWriterTest, LocalSelectionOutageHoldsAutomaticMerges) {
+  HoldBase base(200ms);
+  Temp scratch;
+  LuxirConfig config;
+  config.store.backend = "fs";
+  config.store.data_dir = scratch.path;
+  config.index.merge_factor = 1000;
+  LuxirNode writer(config, Mode::PULL);
+  for (auto id : {"a", "b"}) ASSERT_TRUE(add(writer, id));
+  auto index = CollectionHelper(writer).getIndexWriter();
+  index->testDrain();
+  std::atomic<int> plans = 0;
+  Signal::listen("mergePolicyCall", [&](void* owner, void*, void*) -> void* {
+    if (owner == index.get() && ++plans == 1) throw ReadRetryExhaustedError("injected outage");
+    return nullptr;
+  });
+  auto restore = scope_guard([&] {
+    index->close();
+    Signal::unlisten("mergePolicyCall");
+  });
+  SignalGate starts("mergeStart", 1), swaps("mergeSwap");
+  index->setMergeFactor(2);
+  ASSERT_TRUE(starts.wait()); // The first physical merge is the retry: the failed selection admitted no sources.
+  auto hold = index->testMergeHold();
+  EXPECT_EQ(200ms, hold.delay);
+  EXPECT_GE(starts.arrival(1), hold.due);
+  EXPECT_EQ(0u, hold.stalls);
+  EXPECT_EQ(2, plans.load());
+  starts.open();
+  ASSERT_TRUE(swaps.wait());
+  ASSERT_TRUE(poll([&] { return index->stats(false, false).segments == 1; }));
+  EXPECT_EQ(0ms, index->testMergeHold().delay);
+}
 
 void closeDuringAutomaticRamRetry(LuxirNode& writer) {
   ASSERT_NO_FATAL_FAILURE(buildMergeCorpus(writer, MergeCorpus::SMALL));
