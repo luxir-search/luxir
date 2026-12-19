@@ -1869,26 +1869,28 @@ bool IndexWriter::startIdleFlushLocked(Inverter& inverter, bool pressure) {
 
   decltype(flushingInverters)::iterator flushingIt;
   try {
-    auto [inserted, success] =
-        flushingInverters.emplace(&inverter, std::move(it->second));
+    auto [inserted, success] = flushingInverters.try_emplace(&inverter);
     assert(success);
     flushingIt = inserted;
-    idleInverters.erase(it);
   } catch (...) {
     inverter.ramGuard.clearDraining();
     throw;
   }
 
+  // Keep the idle slot so a rejected submission can restore ownership without allocating.
+  flushingIt->second = std::move(it->second);
   bool accepted = false;
   try {
-    accepted = segmentFlushNode->try_put(&inverter);
+    accepted = !Signal::emit("rejectIdleFlushSubmission", this, &inverter) && segmentFlushNode->try_put(&inverter);
   } catch (...) {
   }
-  if (accepted) return true;
+  if (accepted) {
+    idleInverters.erase(it);
+    return true;
+  }
 
-  auto inverterPtr = std::move(flushingIt->second);
+  it->second = std::move(flushingIt->second);
   flushingInverters.erase(flushingIt);
-  idleInverters.emplace(&inverter, std::move(inverterPtr));
   inverter.ramGuard.clearDraining();
   return false;
 }
