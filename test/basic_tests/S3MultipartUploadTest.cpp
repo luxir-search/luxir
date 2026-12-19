@@ -620,6 +620,38 @@ TEST_F(S3MultipartUploadTest, ForegroundFinishesSmallAndMultipartWhileBulkIsStal
   expectStored(bulkKey);
 }
 
+TEST_F(S3MultipartUploadTest, ForegroundFullPartDrainsBeforeAnotherTinyPut) {
+  S3ObjectStore store(options);
+  auto firstKey = prefix + "first";
+  auto fullKey = prefix + "full";
+  auto laterKey = prefix + "later";
+  auto part = match("PUT", fullKey);
+  part.partNumber = 1;
+  proxy->next(match("PUT", firstKey), Proxy::DELAY);
+  proxy->next(part, Proxy::DELAY);
+  auto first = std::async(std::launch::async, [&] { uploadSmall(store, firstKey, "first"); });
+  std::future<void> full, later;
+  auto release = scope_guard([&] { proxy->releaseDelayed(); });
+  ASSERT_TRUE(poll([&] { return proxy->pausedRequests() == 1; }));
+  full = std::async(std::launch::async, [&] {
+    auto output = createObject(store, fullKey, UploadLane::FOREGROUND);
+    appendUpload(output, data);
+    output.seal();
+    output.finish();
+  });
+  ASSERT_TRUE(poll([&] { return store.uploadWorkers().stats().waitingForFlight == 1; }));
+  later = std::async(std::launch::async, [&] { uploadSmall(store, laterKey, "later"); });
+  ASSERT_TRUE(poll([&] { return store.uploadWorkers().stats().waitingForFlight == 2; }));
+  proxy->releaseDelayed(1);
+  ASSERT_TRUE(poll([&] { return proxy->pausedRequests() == 2; }));
+  EXPECT_TRUE(requestsFor(laterKey).empty());
+  proxy->releaseDelayed();
+  ASSERT_NO_THROW(first.get());
+  ASSERT_NO_THROW(full.get());
+  ASSERT_NO_THROW(later.get());
+  expectStored(fullKey);
+}
+
 TEST_F(S3MultipartUploadTest, OneWorkerArenaResumesWhenFlightCreditReturns) {
   S3ObjectStore store(options);
   UploadWorkers workers(store, {.bulkBytes = objectSinglePutBytes, .bulkWorkers = 1});

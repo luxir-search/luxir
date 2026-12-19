@@ -70,6 +70,7 @@ public:
   void accept(size_t count);
   uint64_t seal(); // Finalizes the XXH3 without publishing the object.
   void finish(); // A single attempt. Can wait for queued transfers and cleanup.
+  uint64_t size() const noexcept;
   size_t tailCapacity() const noexcept;
   std::optional<std::chrono::steady_clock::time_point> firstBegin() const noexcept;
   void checkFailure() const; // Checks the latched error and cancellation before more producer work.

@@ -8,6 +8,33 @@
 
 namespace luxir::test::bucket_test {
 
+std::optional<std::string> readObjectRanges(ObjectStore& store, std::string_view key) {
+  class RangeDone final : public ObjectStore::Completion {
+    std::promise<std::exception_ptr> done;
+  public:
+    std::future<std::exception_ptr> result() { return done.get_future(); }
+    void complete(std::exception_ptr error) noexcept override {
+      auto notify = std::move(done);
+      delete this;
+      notify.set_value(std::move(error));
+    }
+  };
+  auto found = store.probe(key);
+  if (!found) return {};
+  std::string bytes(found->size, '\0');
+  auto width = store.rangeShape().maxBytes;
+  for (uint64_t offset = 0; offset < found->size;) {
+    auto count = width ? std::min(width, found->size - offset) : found->size - offset;
+    auto done = std::make_unique<RangeDone>();
+    auto result = done->result();
+    store.getRange({key, found->version, found->size, {offset, count, bytes.data() + offset}},
+                   std::move(done));
+    if (auto error = result.get()) std::rethrow_exception(error);
+    offset += count;
+  }
+  return bytes;
+}
+
 std::string env(const char* key) {
   auto* value = std::getenv(key);
   return value ? value : "";

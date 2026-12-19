@@ -65,10 +65,10 @@ struct Versity {
     auto root = snapshot(reader);
     EXPECT_EQ(root->manifestName(), std::string(Manifest::kPrefix) + state(*root).value.tip);
     for (const auto& file : root->files) {
-      auto stored = store.getWhole(tree(*root) + file.name, file.size);
+      auto stored = readObjectRanges(store, tree(*root) + file.name);
       ASSERT_TRUE(stored) << file.name;
-      EXPECT_EQ(file.size, stored->bytes.size()) << file.name;
-      EXPECT_EQ(file.xxh3, XXH3_64bits(stored->bytes.data(), stored->bytes.size())) << file.name;
+      EXPECT_EQ(file.size, stored->size()) << file.name;
+      EXPECT_EQ(file.xxh3, XXH3_64bits(stored->data(), stored->size())) << file.name;
     }
   }
 };
@@ -267,9 +267,9 @@ TEST(DirectWriterTest, VersityCrashAtPublicationBoundaries) {
       auto after = objects(bucket.store, tree);
       for (const auto& key : after) {
         if (std::ranges::contains(before, key)) continue;
-        auto body = bucket.store.getWhole(key, 8 << 20);
+        auto body = readObjectRanges(bucket.store, key);
         ASSERT_TRUE(body) << key;
-        filesAtCrash.emplace(key, std::move(body->bytes));
+        filesAtCrash.emplace(key, std::move(*body));
       }
       ASSERT_FALSE(filesAtCrash.empty());
       EXPECT_EQ(boundary != BEFORE_MANIFEST && boundary != BITMAP, std::ranges::any_of(filesAtCrash, [&](const auto& item) {
@@ -294,8 +294,8 @@ TEST(DirectWriterTest, VersityCrashAtPublicationBoundaries) {
     else if (boundary == AFTER_STATE) bucket.expectVisible(reader, {"crashed", "first", "last"});
     else bucket.expectVisible(reader, {"first", "last"});
     for (const auto& [key, bytes] : filesAtCrash) {
-      if (auto found = bucket.store.getWhole(key, 8 << 20)) {
-        EXPECT_EQ(bytes, found->bytes) << key;
+      if (auto found = readObjectRanges(bucket.store, key)) {
+        EXPECT_EQ(bytes, *found) << key;
       }
       if (boundary != AFTER_STATE && boundary != MERGE) {
         EXPECT_FALSE(std::ranges::any_of(snapshot(reader)->files, [&](const auto& file) {
@@ -455,16 +455,16 @@ TEST(DirectWriterTest, VersityLateBitmapCannotReplaceRetry) {
   ASSERT_TRUE(helper->deleteById("b", UpdateMessage::COMMIT).success);
   auto selected = snapshot(*writer);
   EXPECT_TRUE(std::ranges::contains(selected->files, retry, &FileDescriptor::name));
-  auto installed = bucket.store.getWhole(tree + retry, 1024);
+  auto installed = readObjectRanges(bucket.store, tree + retry);
   ASSERT_TRUE(installed);
   bucket.proxy.releaseDelayed();
   ASSERT_TRUE(poll([&] { return bool(bucket.store.probe(tree + first)); }));
-  auto late = bucket.store.getWhole(tree + first, 1024);
+  auto late = readObjectRanges(bucket.store, tree + first);
   ASSERT_TRUE(late);
-  EXPECT_NE(late->bytes, installed->bytes);
-  auto after = bucket.store.getWhole(tree + retry, 1024);
+  EXPECT_NE(*late, *installed);
+  auto after = readObjectRanges(bucket.store, tree + retry);
   ASSERT_TRUE(after);
-  EXPECT_EQ(after->bytes, installed->bytes);
+  EXPECT_EQ(*after, *installed);
   bucket.expectVisible(reader, {"c"});
   helper.reset();
   writer.reset();

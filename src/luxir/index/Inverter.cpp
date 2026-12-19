@@ -469,8 +469,8 @@ void Inverter::flushSource(std::vector<std::string>* filenames, std::vector<File
     map.addRun(0, docs, map.fileIndex({name, (uint32_t)docs, file.size}), 0);
     map.write(dir, mapName, filenames, descriptors);
   } catch (...) {
-    try { dir.deleteFile(name); } catch (...) {}
-    try { dir.deleteFile(mapName); } catch (...) {}
+    try { dir.abandonFile(name); } catch (...) {}
+    try { dir.abandonFile(mapName); } catch (...) {}
     throw;
   }
   // IndexWriter syncs shared dependencies using the last committed inventory.

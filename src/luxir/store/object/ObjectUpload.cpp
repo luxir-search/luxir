@@ -4,6 +4,7 @@
 #include "ObjectUpload.h"
 #include "Crc64Nvme.h"
 #include "luxir/store/FileIOException.h"
+#include "luxir/util/Signal.h"
 #include "luxir/util/luxir_util.h"
 
 #include <algorithm>
@@ -114,7 +115,7 @@ struct UploadWorkers::State {
   struct Queue {
     uint64_t limit;
     uint64_t bytes = 0; // Charged during known-size fills, queued jobs and transfers including retries.
-    size_t oversizedWaiting = 0; // Let existing jobs drain before accepting a wide loan.
+    size_t drainWaiters = 0; // Let existing jobs drain before an exact fit or a wide loan.
     std::deque<std::move_only_function<void()>> jobs = {};
   };
   struct Flight {
@@ -162,18 +163,18 @@ struct UploadWorkers::State {
 
   Flight acquire(UploadLane lane, uint64_t bytes, std::stop_token stop, bool fromTail = false) {
     auto& queue = queueFor(lane);
-    bool oversized = bytes > queue.limit;
-    if (oversized && bytes <= objectSinglePutBytes) throw std::invalid_argument("upload flight window is too small");
+    if (bytes > queue.limit && bytes <= objectSinglePutBytes) throw std::invalid_argument("upload flight window is too small");
+    bool needsEmpty = bytes >= queue.limit;
     std::unique_lock lock(mutex);
-    if (oversized) ++queue.oversizedWaiting;
+    if (needsEmpty) ++queue.drainWaiters;
     auto forget = scope_guard([&] {
-      if (!oversized) return;
-      --queue.oversizedWaiting;
+      if (!needsEmpty) return;
+      --queue.drainWaiters;
       changed.notify_all();
     });
     auto ready = [&] {
-      if (oversized) return queue.bytes == 0;
-      return !queue.oversizedWaiting && queue.bytes <= queue.limit && bytes <= queue.limit - queue.bytes;
+      if (needsEmpty) return queue.bytes == 0;
+      return !queue.drainWaiters && queue.bytes <= queue.limit && bytes <= queue.limit - queue.bytes;
     };
     if (!ready()) {
       ++waitingForFlight;
@@ -287,6 +288,7 @@ struct ObjectUpload::State {
   size_t offered = 0;
   uint64_t size = 0;
   uint32_t nextPart = 1;
+  uint32_t widthOffset = 0; // Tests advance the width schedule without sending earlier tiers.
   std::byte overflow; // The first byte after 8 MiB triggers multipart only when accepted.
   Phase phase = Phase::OPEN;
   alignas(64) XXH3_state_t hash;
@@ -307,6 +309,7 @@ struct ObjectUpload::State {
     if (key.empty()) throw std::invalid_argument("object upload needs a key");
     checkStop(stop.get_token());
     XXH3_64bits_reset(&hash);
+    if (!knownSize) Signal::emit("objectStreamingWidthOffset", &widthOffset);
     if (knownSize && *knownSize > objectSinglePutBytes) {
       objectUploadPartBytes(*knownSize);
       existing = store.checksum(key, stop.get_token());
@@ -351,7 +354,7 @@ struct ObjectUpload::State {
 
   size_t width() const {
     if (existing) return (size_t)std::min<uint64_t>(1 << 20, workers.queueFor(check.lane).limit);
-    return (size_t)(knownSize ? objectUploadPartBytes(*knownSize) : objectStreamingPartBytes(nextPart));
+    return (size_t)(knownSize ? objectUploadPartBytes(*knownSize) : objectStreamingPartBytes(nextPart + widthOffset));
   }
 
   size_t tailCapacity() const noexcept { return tail ? tail->capacity : 0; }
@@ -560,6 +563,7 @@ void ObjectUpload::finish() {
   catch (...) { state->fail(std::current_exception()); state->checkFailure(); }
 }
 size_t ObjectUpload::tailCapacity() const noexcept { return state->tailCapacity(); }
+uint64_t ObjectUpload::size() const noexcept { return state->size; }
 std::optional<std::chrono::steady_clock::time_point> ObjectUpload::firstBegin() const noexcept {
   return state->beganAt;
 }

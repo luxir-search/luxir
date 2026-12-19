@@ -37,6 +37,7 @@ public:
     size_t length = 0; // Declared request body length.
     uint64_t bodyCrc = 0; // CRC64NVME over bytes read from the client.
     unsigned upstreamStatus = 0;
+    unsigned injectedStatus = 0; // A response sent by the proxy without contacting the origin.
     std::string initiatedId = "";
     bool checksumHead = false;
   };

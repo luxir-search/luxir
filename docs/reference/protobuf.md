@@ -2950,6 +2950,10 @@ Which statistics to gather. The node scope (no collection, no tenant) always ret
 | <a id="field-luxir.statsresponse.bucket_sync"></a>[`bucket_sync`](#field-luxir.statsresponse.bucket_sync) | 16 | [`BucketSyncStatus`](#message-luxir.bucketsyncstatus) | singular |  |
 | <a id="field-luxir.statsresponse.bucket_cleanup"></a>[`bucket_cleanup`](#field-luxir.statsresponse.bucket_cleanup) | 17 | [`BucketCleanupStatus`](#message-luxir.bucketcleanupstatus) | singular |  |
 | <a id="field-luxir.statsresponse.object_retirement_dropped"></a>[`object_retirement_dropped`](#field-luxir.statsresponse.object_retirement_dropped) | 18 | `uint64` | optional | Node-wide dropped retirement hints on a direct bucket writer. |
+| <a id="field-luxir.statsresponse.object_upload_tail_bytes"></a>[`object_upload_tail_bytes`](#field-luxir.statsresponse.object_upload_tail_bytes) | 19 | `uint64` | optional | Current and peak retained upload buffer capacity on a direct bucket writer. |
+| <a id="field-luxir.statsresponse.object_upload_peak_tail_bytes"></a>[`object_upload_peak_tail_bytes`](#field-luxir.statsresponse.object_upload_peak_tail_bytes) | 20 | `uint64` | optional |  |
+| <a id="field-luxir.statsresponse.object_upload_flight_bytes"></a>[`object_upload_flight_bytes`](#field-luxir.statsresponse.object_upload_flight_bytes) | 21 | `uint64` | optional | Current and peak upload capacity charged through transfers and retries. |
+| <a id="field-luxir.statsresponse.object_upload_peak_flight_bytes"></a>[`object_upload_peak_flight_bytes`](#field-luxir.statsresponse.object_upload_peak_flight_bytes) | 22 | `uint64` | optional |  |
 | <a id="field-luxir.statsresponse.unclean_exit"></a>[`unclean_exit`](#field-luxir.statsresponse.unclean_exit) | 30 | [`UncleanExitStats`](#message-luxir.uncleanexitstats) | singular | Node scope only. Set when the previous process on this data directory did not shut down cleanly, until a later start follows a clean shutdown. |
 
 <a id="message-luxir.statstotals"></a>

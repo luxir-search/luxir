@@ -16,6 +16,8 @@ namespace luxir {
 class DelegatingDirectory : public Directory {
 protected:
   std::shared_ptr<Directory> delegate;
+  // A scoped view can borrow a directory owned by its caller.
+  explicit DelegatingDirectory(Directory& inner) : Directory(inner.privateTemps), delegate(std::shared_ptr<Directory>(), &inner) {}
 
 public:
   explicit DelegatingDirectory(std::shared_ptr<Directory> inner) : Directory(inner->privateTemps), delegate(std::move(inner)) {}
@@ -53,6 +55,7 @@ public:
     return delegate->openChecksum(name, direct);
   }
   Capabilities capabilities() const override { return delegate->capabilities(); }
+  uint64_t preferredMergeOutputFiles() const override { return delegate->preferredMergeOutputFiles(); }
   ManifestRecovery manifestRecovery() const override { return delegate->manifestRecovery(); }
   void abandonFile(const std::string& name) override { delegate->abandonFile(name); }
   void abandonPrefix(std::string_view prefix) override { delegate->abandonPrefix(prefix); }

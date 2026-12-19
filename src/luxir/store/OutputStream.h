@@ -116,6 +116,8 @@ public:
   // Valid after close and Directory::finishFile.
   virtual uint64_t digest() const = 0;
   FileDescriptor descriptor() { return {name_, size(), digest()}; }
+  virtual size_t pendingWriteBytes() const noexcept { return 0; }
+  virtual void cancelWrite() noexcept {}
 
   /// Appends the input RAMFile by stealing its buffers. OutputStream::appendFile
   /// is the normal entry point because it also repairs the attached stream.

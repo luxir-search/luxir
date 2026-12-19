@@ -2052,6 +2052,12 @@ message StatsResponse {
   BucketCleanupStatus bucket_cleanup = 17;
   // Node-wide dropped retirement hints on a direct bucket writer.
   optional uint64 object_retirement_dropped = 18;
+  // Current and peak retained upload buffer capacity on a direct bucket writer.
+  optional uint64 object_upload_tail_bytes = 19;
+  optional uint64 object_upload_peak_tail_bytes = 20;
+  // Current and peak upload capacity charged through transfers and retries.
+  optional uint64 object_upload_flight_bytes = 21;
+  optional uint64 object_upload_peak_flight_bytes = 22;
   // Node scope only. Set when the previous process on this data directory did
   // not shut down cleanly, until a later start follows a clean shutdown.
   UncleanExitStats unclean_exit = 30;

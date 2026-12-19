@@ -13,6 +13,8 @@ namespace luxir::test::bucket_test {
 
 using namespace std::chrono_literals;
 
+std::optional<std::string> readObjectRanges(ObjectStore& store, std::string_view key);
+
 inline void appendUpload(ObjectUpload& upload, std::string_view data) {
   while (!data.empty()) {
     auto dest = upload.writable(data.size());

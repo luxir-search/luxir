@@ -73,6 +73,7 @@ public:
 
 private:
   Directory& directory;
+  const bool streamingOutput;
   std::vector<RowSpace> spaces;
   CatalogRange catalog;
   int64_t sizeInBytes = 0; // total size of all files written
@@ -117,8 +118,24 @@ public:
 
 public:
   PostingsWriter(Directory& dir, uint64_t segId, uint64_t creatorEpoch, int32_t maxDoc = -1)
-      : directory(dir), spaces{{"", maxDoc, {}}}, segStr(Postings::segmentKey(segId, creatorEpoch)),
+      : directory(dir), streamingOutput(dir.capabilities() & Directory::STREAMING_OUTPUT),
+        spaces{{"", maxDoc, {}}}, segStr(Postings::segmentKey(segId, creatorEpoch)),
         segId(segId), creatorEpoch(creatorEpoch) {}
+
+  ~PostingsWriter() {
+    if (!streamingOutput || finished) return;
+    // Signal every sibling before any file destructor can wait for a transfer.
+    if (primary) primary->file->cancelWrite();
+    for (auto& file : spillFiles) if (file) file->file->cancelWrite();
+  }
+
+  // The inverter's owner samples this at batch boundaries.
+  size_t retainedOutputBytes() const noexcept {
+    if (!streamingOutput) return 0;
+    size_t bytes = primary ? primary->file->pendingWriteBytes() : 0;
+    for (const auto& file : spillFiles) if (file) bytes += file->file->pendingWriteBytes();
+    return bytes;
+  }
 
   // The owner installs its accounting before writing any checkouts. Merge
   // checkouts may call it concurrently.

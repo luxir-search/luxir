@@ -447,6 +447,39 @@ TEST(ObjectUploadTest, FirstPartWaitsForAnAcceptedByteBeyondEightMiB) {
   EXPECT_TRUE(data + 'b' == result->bytes);
 }
 
+TEST(ObjectUploadTest, FirstTierChangeReturnsTheWideAllocationForReuse) {
+  Signal::listen("objectStreamingWidthOffset", [](void* number, void*, void*) -> void* {
+    *(uint32_t*)number = 999;
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("objectStreamingWidthOffset"); });
+  RamObjectStore store;
+  UploadWorkers workers(store, {.bulkBytes = objectSinglePutBytes, .bulkWorkers = 1});
+  auto output = createObject(workers, "wide", UploadLane::BULK);
+  std::string first(objectSinglePutBytes, 'a');
+  appendUpload(output, first);
+  appendUpload(output, "b");
+  auto width = (size_t)objectStreamingPartBytes(1001);
+  auto wide = output.writable(width);
+  ASSERT_EQ(width - 1, wide.size());
+  memset(wide.data(), 'b', wide.size());
+  output.accept(wide.size());
+  EXPECT_EQ(width, output.tailCapacity());
+  EXPECT_EQ(0u, workers.stats().flightBytes);
+  auto reused = output.writable();
+  EXPECT_EQ(wide.data() - 1, reused.data());
+  reused[0] = std::byte('c');
+  output.accept(1);
+  output.seal();
+  output.finish();
+  std::vector<size_t> parts;
+  for (const auto& request : store.takeRequests()) {
+    if (request.operation == RamObjectStore::PUT_PART) parts.push_back(request.length);
+  }
+  EXPECT_EQ((std::vector<size_t>{objectSinglePutBytes, width, 1}), parts);
+  EXPECT_EQ(0u, workers.stats().allocatedBytes);
+}
+
 INSTANTIATE_TEST_SUITE_P(Transport, ObjectStoreWriteTest,
     testing::Values(Backend::RAM, Backend::VERSITY, Backend::REAL_S3), [](const auto& info) {
       switch (info.param) {

@@ -261,6 +261,10 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
     }
     if (rule && rule->fault == RESPONSE) status = (http::status)rule->status;
     if (status != http::status::unknown) {
+      {
+        std::lock_guard lock(proxy.mutex);
+        proxy.trace[traceIndex].injectedStatus = (unsigned)status;
+      }
       reply = http::response<http::string_body>(status, 11);
       if (rule->fault == RESPONSE) {
         if (!request.starts_with("HEAD ")) reply.body() = rule->body;

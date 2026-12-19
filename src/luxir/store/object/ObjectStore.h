@@ -120,6 +120,7 @@ public:
   ObjectStore();
   virtual ~ObjectStore();
   UploadWorkers& uploadWorkers(); // Shared by sessions over every view of this transport.
+  const UploadWorkers* uploadWorkersIfStarted();
   // Whole and probe return nullopt only for confirmed absence. Enforce maxBytes before allocating the body.
   virtual std::optional<Whole> getWhole(std::string_view key, uint64_t maxBytes, std::stop_token stop = {}) = 0;
   virtual std::optional<Probe> probe(std::string_view key, std::stop_token stop = {}) = 0;

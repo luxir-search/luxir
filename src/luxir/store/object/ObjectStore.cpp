@@ -13,6 +13,11 @@ UploadWorkers& ObjectStore::uploadWorkers() {
   return *uploads;
 }
 
+const UploadWorkers* ObjectStore::uploadWorkersIfStarted() {
+  std::lock_guard lock(uploadMutex);
+  return uploads.get();
+}
+
 std::string ObjectStore::Failure::describe() const {
   std::string text;
   switch (kind) {

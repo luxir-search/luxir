@@ -21,6 +21,7 @@
 #include "luxir/api/luxir_index.hpp"
 #include "luxir/api/padded_input.h"
 #include "luxir/store/OutputStream.h"
+#include "luxir/store/DelegatingDirectory.h"
 #include "luxir/store/InputStream.h"
 #include "LiveDocsWriter.h"
 #include "luxir/schema/Schema.h"
@@ -44,6 +45,17 @@
 namespace luxir {
 
 namespace {
+
+class MergeOutputDirectory final : public DelegatingDirectory {
+public:
+  explicit MergeOutputDirectory(Directory& inner) : DelegatingDirectory(inner) {}
+
+  std::unique_ptr<File> createFile(std::string_view name) override { return createFile(name, {}); }
+  std::unique_ptr<File> createFile(std::string_view name, FileCreateOptions options) override {
+    options.mergeOutput = true;
+    return delegate->createFile(name, options);
+  }
+};
 
 // A segment's on-disk size, for log lines: base files, live docs and overlays.
 uint64_t segmentBytes(const SegInfo& seg) {
@@ -3402,7 +3414,7 @@ void IndexWriter::activateVectorOverlayNames(std::span<const std::string> names)
 
 // Matching and building use the same schema snapshot. The output is private,
 // so attachment needs no writer lock and becomes visible with the swap.
-void IndexWriter::prepareMergedVectorOverlays(SegInfo& output, MergeReservations& reservations,
+void IndexWriter::prepareMergedVectorOverlays(Directory& outputDir, SegInfo& output, MergeReservations& reservations,
                                              boost::unordered_flat_set<std::string>& attempted,
                                              boost::unordered_flat_set<std::string>& matchedSelectors,
                                              const char*& phase) {
@@ -3441,11 +3453,11 @@ void IndexWriter::prepareMergedVectorOverlays(SegInfo& output, MergeReservations
   // A name is built once even if another delete diff or selector arrives.
   attempted.insert(names.begin(), names.end());
   std::vector<std::string> stagedOverlayFiles;
-  auto cleanup = scope_guard([&] { deleteStagedOverlayFiles(stagedOverlayFiles, "merge vector overlay build failure"); });
+  auto cleanup = scope_guard([&] { abandonStagedOverlayFiles(stagedOverlayFiles, "merge vector overlay build failure"); });
   std::vector<AuxInfo> built;
   phase = "merge_vector_overlay";
   try {
-    built = buildConcreteVectorOverlays(output, *prCore, names, *schema,
+    built = buildConcreteVectorOverlays(outputDir, output, *prCore, names, *schema,
         VectorIndexBuilder::BuildSite::MERGE, stagedOverlayFiles, &reservations);
   } catch (const StorageReadExpiredError&) {
     throw MergeInspectionFailure{MergeReadOrigin::PRIVATE_OUTPUT, std::current_exception()};
@@ -3465,6 +3477,7 @@ uint64_t IndexWriter::nextSegmentOverlayGen(SegInfo& seg) {
 }
 
 std::vector<AuxInfo> IndexWriter::buildConcreteVectorOverlays(
+    Directory& outputDir,
     SegInfo& seg,
     SegmentCore& core,
     std::span<const std::string> overlayNames,
@@ -3491,7 +3504,7 @@ std::vector<AuxInfo> IndexWriter::buildConcreteVectorOverlays(
     if (!reader) continue;
     VectorIndexBuilder::SegInput input{seg.segId, reader, seg.creatorEpoch};
     uint64_t overlayGen = nextSegmentOverlayGen(seg);
-    VectorIndexBuilder vb(dir, std::span<const VectorIndexBuilder::SegInput>(&input, 1),
+    VectorIndexBuilder vb(outputDir, std::span<const VectorIndexBuilder::SegInput>(&input, 1),
                           schema, overlayGen, writerEpoch, indexRamBudget, reservations);
     std::vector<std::string> oneSelector{overlayName};
     MetricWork metric(*metrics, MetricStage::VECTOR_BUILD);
@@ -3509,16 +3522,16 @@ std::vector<AuxInfo> IndexWriter::buildConcreteVectorOverlays(
   return built;
 }
 
-void IndexWriter::deleteStagedOverlayFiles(std::span<const std::string> files,
+void IndexWriter::abandonStagedOverlayFiles(std::span<const std::string> files,
                                            std::string_view context) noexcept {
   for (const auto& file : files) {
     try {
-      dir.deleteFile(file);
+      dir.abandonFile(file);
     } catch (const std::exception& e) {
-      LOG_ERROR("Failed to delete staged vector overlay file {} after {}: {}",
+      LOG_ERROR("Failed to abandon staged vector overlay file {} after {}: {}",
                 file, context, e.what());
     } catch (...) {
-      LOG_ERROR("Failed to delete staged vector overlay file {} after {}: unknown exception",
+      LOG_ERROR("Failed to abandon staged vector overlay file {} after {}: unknown exception",
                 file, context);
     }
   }
@@ -3607,7 +3620,7 @@ void IndexWriter::buildSegmentOverlays(const UpdateMessage& msg,
         auto overlayNames = matcher.matchingOverlayNames(vectorSelectors);
         stagedActiveOverlayNames.insert(stagedActiveOverlayNames.end(),
                                         overlayNames.begin(), overlayNames.end());
-        auto built = buildConcreteVectorOverlays(*seg, *prCore, overlayNames, *schema,
+        auto built = buildConcreteVectorOverlays(dir, *seg, *prCore, overlayNames, *schema,
                                                  VectorIndexBuilder::BuildSite::COMMIT, stagedFiles);
         for (auto& info : built) {
           stagedOverlays.push_back({seg, std::move(info)});
@@ -3615,7 +3628,7 @@ void IndexWriter::buildSegmentOverlays(const UpdateMessage& msg,
       }
     }
   } catch (...) {
-    deleteStagedOverlayFiles(stagedFiles, "segment overlay build failure");
+    abandonStagedOverlayFiles(stagedFiles, "segment overlay build failure");
     throw;
   }
 
@@ -4078,7 +4091,7 @@ void IndexWriter::seedSourceDictionary(std::vector<FileDescriptor> files) {
 // mergeSources); the segment lists every source file its map names, so commit
 // pinning, retirement and replication follow the files. docMap is the merge's
 // own doc mapping.
-void IndexWriter::mergeSourceFiles(const std::vector<SegInfo*>& segs,
+void IndexWriter::mergeSourceFiles(Directory& outputDir, const std::vector<SegInfo*>& segs,
                                    const MergeOrder& order, MergeReservations& ram,
                                    const Schema& schema, SegInfo& out, std::string& relocatedFile) {
   auto release = scope_guard([&] { ram.returnWork(ram.workspace); });
@@ -4143,7 +4156,7 @@ void IndexWriter::mergeSourceFiles(const std::vector<SegInfo*>& segs,
       }
     }
   }
-  auto relocation = sourceFormatRelocation(dir, schema.source, [&] {
+  auto relocation = sourceFormatRelocation(outputDir, schema.source, [&] {
     relocatedFile = Postings::getSourceFileName(nextSourceSeq.fetch_add(1), writerEpoch);
     return relocatedFile;
   }, std::move(dictionary));
@@ -4156,7 +4169,7 @@ void IndexWriter::mergeSourceFiles(const std::vector<SegInfo*>& segs,
     relocatedFile.clear();
     return;
   }
-  merged.map.write(dir, Postings::getSourceMapFileName(Postings::segmentKey(out.segId, out.creatorEpoch), 1),
+  merged.map.write(outputDir, Postings::getSourceMapFileName(Postings::segmentKey(out.segId, out.creatorEpoch), 1),
                    &out.unsyncedFiles, &out.baseFiles);
   out.sourceGen = 1;
   for (const auto& ref : merged.map.files) {
@@ -4348,7 +4361,10 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
     phase = "prepare_merge_inputs";
     // Merge cursors borrow the space readers from the pinned cores.
     {
-      PostingsWriter pwriter(dir, outputSegId, writerEpoch);
+      std::optional<MergeOutputDirectory> bulk;
+      if (dir.capabilities() & Directory::STREAMING_OUTPUT) bulk.emplace(dir);
+      auto& outputDir = bulk ? (Directory&)*bulk : dir;
+      PostingsWriter pwriter(outputDir, outputSegId, writerEpoch);
       pwriter.idFilterOptions = idFilterOptions;
 
       phase = "segment_merge";
@@ -4397,7 +4413,8 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
         std::vector<SegInfo*> sourceSegments;
         sourceSegments.reserve(sources.size());
         for (const auto& input : sources) sourceSegments.push_back(input.seg);
-        mergeSourceFiles(sourceSegments, merger.placement(), reservations, *mergeSchema, *newSegInfo, relocatedSourceFile);
+        mergeSourceFiles(outputDir, sourceSegments, merger.placement(), reservations, *mergeSchema, *newSegInfo,
+                         relocatedSourceFile);
       }
       auto diffGuard = indexRamBudget->forceAcquire(0);
       if (plan && plan->prefix) {
@@ -4417,7 +4434,7 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
       std::unique_ptr<screaming::RAMFixedBitSet> outputLiveBits;
       boost::unordered_flat_set<std::string> attemptedOverlays, matchedSelectors;
       for (;;) {
-        prepareMergedVectorOverlays(*newSegInfo, reservations, attemptedOverlays, matchedSelectors, phase);
+        prepareMergedVectorOverlays(outputDir, *newSegInfo, reservations, attemptedOverlays, matchedSelectors, phase);
         {
           const std::lock_guard<std::mutex> lock(indexMutex);
           for (auto& source : sources) {
@@ -4465,7 +4482,7 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
           std::erase(newSegInfo->unsyncedFiles, name);
           auto newLiveGen = newSegInfo->allocateLiveGeneration();
           std::vector<FileDescriptor> descriptors;
-          liveDocsBytesWritten += LiveDocsWriter::writeLiveDocs(dir, outputSegId, writerEpoch,
+          liveDocsBytesWritten += LiveDocsWriter::writeLiveDocs(outputDir, outputSegId, writerEpoch,
               newLiveGen, writerEpoch, *outputLiveBits, newSegInfo->maxDoc, newSegInfo->liveDocs,
               newSegInfo->unsyncedFiles, &descriptors);
           newSegInfo->liveFile = std::move(descriptors.front());
@@ -4606,13 +4623,13 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
 
     if (!outputPublished) {
       try {
-        dir.deletePrefix(Postings::getIndexFileNamePrefix(outputSegId, writerEpoch));
-        if (!relocatedSourceFile.empty()) dir.deleteFile(relocatedSourceFile);
+        dir.abandonPrefix(Postings::getIndexFileNamePrefix(outputSegId, writerEpoch));
+        if (!relocatedSourceFile.empty()) dir.abandonFile(relocatedSourceFile);
       } catch (const std::exception& e) {
-        LOG_ERROR("Failed to delete merged segment files for segId={} after merge failure: {}",
+        LOG_ERROR("Failed to abandon merged segment files for segId={} after merge failure: {}",
                   outputSegId, e.what());
       } catch (...) {
-        LOG_ERROR("Failed to delete merged segment files for segId={} after merge failure: unknown exception",
+        LOG_ERROR("Failed to abandon merged segment files for segId={} after merge failure: unknown exception",
                   outputSegId);
       }
     }
@@ -4774,6 +4791,7 @@ void IndexWriter::testDeleteAllData() {
   INDEX_DEBUG("testDeleteAllData: deleting all data.");
   // wait for things in the execution graph to finish.
   updateGraph->wait_for_all();
+  decltype(idleInverters) discarded;
   std::unique_lock publicationLock(publicationMutex);
 
   {
@@ -4791,7 +4809,7 @@ void IndexWriter::testDeleteAllData() {
     }
 
     // drop all idle inverters (unflushed segments)
-    idleInverters.clear();
+    idleInverters.swap(discarded);
 
     // drop all segments
     segInfos.clear();
@@ -4842,6 +4860,7 @@ void IndexWriter::testDeleteAllData() {
   api::IndexInfo initial;
   publish(initial, arena);
   publicationLock.unlock();
+  discarded.clear();
   tryDeleteSegments();
 
 

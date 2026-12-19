@@ -1074,19 +1074,19 @@ private:
   void activateVectorOverlayNames(std::span<const std::string> names);
   // Builds outstanding active names and matches new in-flight selectors on the
   // private output. Failed names are attempted only once per merge.
-  void prepareMergedVectorOverlays(SegInfo& output, MergeReservations& reservations,
+  void prepareMergedVectorOverlays(Directory& outputDir, SegInfo& output, MergeReservations& reservations,
                                    boost::unordered_flat_set<std::string>& attempted,
                                    boost::unordered_flat_set<std::string>& matchedSelectors,
                                    const char*& phase);
   uint64_t nextSegmentOverlayGen(SegInfo& seg);
-  std::vector<AuxInfo> buildConcreteVectorOverlays(
+  std::vector<AuxInfo> buildConcreteVectorOverlays(Directory& outputDir,
       SegInfo& seg,
       SegmentCore& core,
       std::span<const std::string> overlayNames,
       const Schema& schema,
       VectorIndexBuilder::BuildSite buildSite,
       std::vector<std::string>& outFiles, MergeReservations* reservations = nullptr);
-  void deleteStagedOverlayFiles(std::span<const std::string> files,
+  void abandonStagedOverlayFiles(std::span<const std::string> files,
                                 std::string_view context) noexcept;
   // Release writer ownership; snapshot pins can retain the retired files.
   void tryDeleteSegments();
@@ -1104,7 +1104,7 @@ private:
   std::once_flag sourceDictionaryRecovered;
   std::optional<StoredDictionaryRegistry::Token> sourceSeedToken;  // set at open, then read-only
   void seedSourceDictionary(std::vector<FileDescriptor> files);
-  void mergeSourceFiles(const std::vector<SegInfo*>& segs, const MergeOrder& order, MergeReservations& ram,
+  void mergeSourceFiles(Directory& outputDir, const std::vector<SegInfo*>& segs, const MergeOrder& order, MergeReservations& ram,
                         const Schema& schema, SegInfo& out, std::string& relocatedFile);
   std::vector<std::string> unreferencedSharedFilesLocked(const std::vector<std::unique_ptr<SegInfo>>& dead);
 

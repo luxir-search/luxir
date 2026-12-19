@@ -2,35 +2,54 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "ObjectUpload.h"
 #include "luxir/store/OutputStream.h"
 
+#include <map>
+
 namespace luxir {
+
+struct ObjectFileWrites {
+  using Active = std::multimap<std::string, std::stop_source, std::less<>>;
+  std::mutex mutex;
+  Active active;
+  bool stopped = false; // Future files on this claim start cancelled.
+
+  void cancel(std::string_view name, bool prefix) noexcept;
+  void stop() noexcept;
+};
 
 class ObjectDirectory;
 
 class ObjectFile final : public File {
-  ObjectDirectory& directory; // The directory that can finish this file.
-  std::shared_ptr<StorageMemory> memory;
-  StorageCharge charge; // Covers the allocated buffer through the PUT.
-  std::unique_ptr<char[]> buffer;
-  size_t capacity = 0;
-  size_t written = 0; // Bytes before the attached stream's current window.
+  std::shared_ptr<ObjectStore> store; // Outlives the session, including its abort.
+  std::shared_ptr<ObjectFileWrites> owner;
+  std::stop_source cancellation;
+  ObjectUpload upload;
+  ObjectFileWrites::Active::iterator registration;
+  std::unique_ptr<char[]> cursor; // Contiguous reservation when a part boundary splits a span.
+  size_t cursorCapacity = 0;
+  bool usingCursor = false;
   uint64_t hash = 0;
   bool sealed = false;
-  bool tooLarge = false; // An over-limit stream cannot publish its buffered prefix.
-  bool installed = false; // The create-only PUT is confirmed.
+  bool finishAttempted = false;
 
   friend class ObjectDirectory;
-  [[noreturn]] void sizeLimit();
-  void grow(size_t needed);
+  void accept(OutputStream& out);
+  void append(std::span<const char> bytes);
   void flush(OutputStream& out, bool defer, size_t minCapacity) override;
   void close(OutputStream& out) override;
   void appendFile(OutputStream& out, RAMFile& in) override;
+  void finish();
+  template<class Action> void writing(Action&& action);
 public:
-  static constexpr size_t maxBytes = 8 << 20;
-  ObjectFile(std::string_view name, ObjectDirectory& directory, std::shared_ptr<StorageMemory> memory);
-  size_t size() override { return written; }
+  ObjectFile(std::string_view name, std::string_view key, std::shared_ptr<ObjectStore> store,
+             std::shared_ptr<ObjectFileWrites> owner, UploadLane lane);
+  ~ObjectFile() override;
+  size_t size() override { return upload.size(); }
   uint64_t digest() const override { return hash; }
+  size_t pendingWriteBytes() const noexcept override { return upload.tailCapacity() + cursorCapacity; }
+  void cancelWrite() noexcept override { upload.cancel(); }
   void destructiveAppend(RAMFile& in) override;
 };
 

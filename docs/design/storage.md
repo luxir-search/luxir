@@ -59,9 +59,15 @@ commits do not wait for the store. A commit request can ask to wait until the
 bucket serves it. That is answered only after a check, later than the publication
 of the commit, that this writer still owns the names.
 
-A direct S3 writer claims CATALOG and STATE in the bucket. It creates each
-finished index file under its final key. The writer and readers fetch file
-ranges from those keys through their caches. Local scratch is disposable.
+A direct S3 writer claims CATALOG and STATE in the bucket. Segment output up to 8 MiB
+uses one create-only PUT. Larger files stream multipart uploads up to 5 TiB,
+and create the final key on Complete. The writer and readers fetch file
+ranges through their caches. Local scratch is disposable.
+Direct output allocates tails lazily. Independent foreground and bulk flight
+windows charge queued and active transfers through retries. The
+`s3.merge-tail-bytes` option defaults to 128 MiB and limits concurrent streams
+per merge at ordinary part sizes. Node stats expose current and peak tail and
+flight bytes. Indexing RAM estimates include retained inverter tails.
 Commit publishes the manifest and then conditionally advances STATE. A
 superseded writer stops accepting writes. The direct writer uses the snapshot
 retention window and local file handles to defer deletion of retired files.

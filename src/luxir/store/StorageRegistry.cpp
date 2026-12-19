@@ -157,7 +157,8 @@ void registerBuiltinStorage(StorageRegistry& registry) {
     auto prefix = std::string(ctx.params.getString("prefix"));
     if (!write) return std::make_unique<ObjectDirFactory>(store, "s3", store->nameSpace(), std::move(prefix));
     return std::make_unique<ObjectDirFactory>(store, "s3", store->nameSpace(), std::move(prefix),
-        ObjectDirFactory::defaultMaxWholeBytes, ObjectAccess::WRITE, std::stop_token(), ctx.config.store.data_dir);
+        ObjectDirFactory::defaultMaxWholeBytes, ObjectAccess::WRITE, std::stop_token(), ctx.config.store.data_dir,
+        ctx.params.getBytes("merge-tail-bytes", defaultObjectMergeTailBytes));
   });
   registry.addBackend("shared_fs", [](const StorageContext& ctx) -> std::unique_ptr<DirectoryFactory> {
     if (!ctx.config.replication.source.empty()) throw std::invalid_argument("shared_fs cannot run as a follower");

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/store/object/ObjectDirectory.h"
+#include "luxir/store/object/ObjectUpload.h"
 #include "Stats.h"
 #include "BucketSyncer.h"
 #include "luxir/query/QueryStats.h"
@@ -363,7 +364,7 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
     throw RequestError("system and host stats are node-wide: request them without a collection or tenant");
   }
   if (nodeScope) {
-    // Atomics and allocator statistics only: cheap enough to poll.
+    // Node counters and allocator statistics only: cheap enough to poll.
     fillServiceStats(node, response.service.emplace(), resource);
     fillMemoryStats(node, response.memory.emplace());
     if (auto syncer = node.getBucketSyncer()) {
@@ -374,6 +375,12 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
     }
     if (auto* object = node.collections().storage().find<ObjectDirFactory>(); object && object->writesIndex()) {
       response.object_retirement_dropped = object->droppedRetirementHints();
+      auto* workers = object->transport().uploadWorkersIfStarted();
+      auto uploads = workers ? workers->stats() : UploadWorkers::Stats{};
+      response.object_upload_tail_bytes = uploads.tailBytes;
+      response.object_upload_peak_tail_bytes = uploads.peakTailBytes;
+      response.object_upload_flight_bytes = uploads.flightBytes;
+      response.object_upload_peak_flight_bytes = uploads.peakFlightBytes;
     }
     if (request.system || request.host) {
       gatherSystemStats(request.system ? &response.system.emplace() : nullptr,

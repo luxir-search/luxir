@@ -511,6 +511,22 @@ std::string renderPrometheus(const api::StatsResponse& stats) {
     r.counter("luxir_object_retirement_dropped_total", "Direct bucket file retirement hints dropped.",
               (double)*stats.object_retirement_dropped);
   }
+  if (stats.object_upload_tail_bytes) {
+    r.gauge("luxir_object_upload_tail_bytes", "Retained direct writer upload buffer capacity.",
+            (double)*stats.object_upload_tail_bytes);
+  }
+  if (stats.object_upload_peak_tail_bytes) {
+    r.gauge("luxir_object_upload_peak_tail_bytes", "Peak retained direct writer upload buffer capacity.",
+            (double)*stats.object_upload_peak_tail_bytes);
+  }
+  if (stats.object_upload_flight_bytes) {
+    r.gauge("luxir_object_upload_flight_bytes", "Direct writer upload capacity charged through retries.",
+            (double)*stats.object_upload_flight_bytes);
+  }
+  if (stats.object_upload_peak_flight_bytes) {
+    r.gauge("luxir_object_upload_peak_flight_bytes", "Peak direct writer upload capacity charged through retries.",
+            (double)*stats.object_upload_peak_flight_bytes);
+  }
   if (const auto& cleanup = stats.bucket_cleanup) {
     r.counter("luxir_bucket_cleanup_keys_removed_total", "Bucket keys removed by cleanup.", (double)cleanup->keys_removed);
     r.counter("luxir_bucket_cleanup_bytes_removed_total", "Bucket bytes removed by cleanup.", (double)cleanup->bytes_removed);

@@ -144,8 +144,12 @@ The index and its authoritative metadata live in the bucket.
 An ordinary commit returns after the conditional STATE update. Search the
 prefix from an independent read-only node after it refreshes. Set
 `store.retention-ms` on the writer at least as high as the readers' retention.
-This slice limits each physical segment file to 8 MiB. The credentials need
-conditional writes and delete permissions in addition to read and list.
+Segment files up to 8 MiB use one PUT. Larger files stream multipart uploads up to
+5 TiB. The credentials need conditional writes, multipart upload and abort,
+and delete permissions in addition to read and list. Set
+`s3.merge-tail-bytes` to adjust the per-merge stream limit (default 128 MiB).
+The option controls parallelism. Separate node stats and Prometheus gauges
+report current and peak retained tail bytes and upload flight bytes.
 
 ### Bucket sync (experimental)
 
