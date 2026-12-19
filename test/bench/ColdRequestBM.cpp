@@ -2914,8 +2914,9 @@ void coldIntersection(benchmark::State& state, IntersectionCell cell, int segmen
     require(sample.warmCalls == 0, "warm intersection made source reads");
     require(callsInWaves == sample.calls, "intersection source call escaped a resolver wave");
     uint64_t expectedWaits = (large ? 3 : 2) + windows;
-    require(cell.shape == IntersectionShape::DEAD_OR ? waits > 0 && waits <= expectedWaits : waits == expectedWaits,
-            "unexpected cold dependency depth");
+    // A limit below a small dictionary's blocks also splits the dictionary wave.
+    require(cell.shape == IntersectionShape::DEAD_OR ? waits > 0 && waits <= expectedWaits
+            : windows ? waits >= expectedWaits : waits == expectedWaits, "unexpected cold dependency depth");
     auto cachedIds = limit(intersectionRequest(engine, reader, cell, true));
     cachedIds->execute(-2);
     checkIntersectionIds(*cachedIds, ids);
