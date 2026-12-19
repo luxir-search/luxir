@@ -176,6 +176,7 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<O
   // normalize(), so resolve the RAM sentinels here too - before the writers
   // opened below take a pointer to the budget.
   this->config.resolveRamBudgets();
+  this->config.server.validate();
   auto& replicationConfig = this->config.replication;
   replicationConfig.validate();
   replication = std::make_shared<ReplicationSource>(std::chrono::milliseconds(
@@ -242,6 +243,8 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<O
     }
   }
   searchEngine = std::make_unique<SearchEngine>(*this);
+  memoryPressure = std::make_unique<MemoryPressure>(this->config.server, indexRamBudget,
+                                                    this->config.index.max_ram_mb * 1024 * 1024);
   scrubber = std::make_unique<Scrubber>(*this);
   if (mode == Mode::SERVE) scrubber->start();
   if (follower && mode == Mode::SERVE) follower->start();
@@ -252,6 +255,7 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<O
 }
 
 LuxirNode::~LuxirNode() {
+  memoryPressure.reset();
   if (bucketSyncer) bucketSyncer->stop();
   // Complete pending waits while they can still enqueue replies. A control
   // task registering a wait during the drain gets an immediate cancellation.

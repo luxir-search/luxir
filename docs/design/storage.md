@@ -198,6 +198,17 @@ shared_fs. Positional sources and atomic publication reads bypass the cache;
 checksum verification streams from the source and hands its opened handle to
 the later cached image.
 
+Each cached file has one anonymous `MAP_NORESERVE` address reservation the
+size of the file, and positional reads fill its chunks in place; a discarded
+chunk gives its pages back. Under the default heuristic overcommit the
+reservation costs no memory, and cgroup memory limits count only filled pages.
+Strict overcommit (`vm.overcommit_memory=2`) and an address space limit
+(`RLIMIT_AS`) count the whole reservation, so the open files' sizes must fit
+under them. The layer warns at startup when either is set, and a reservation
+that fails with ENOMEM names the setting. There is no reservation mode for
+strict hosts (one sized to the cache rather than to its files); it can be
+added if a deployment needs one.
+
 The cache reserves the source's `queuedBytes` with the bookkeeping for each
 new fetch. Before calling completion on any outcome, the source stops
 accessing the destination and frees the storage counted in `queuedBytes`.
