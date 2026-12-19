@@ -22,6 +22,7 @@
 #include <immintrin.h>
 #endif
 
+#include "luxir/query/ExistsQuery.h"
 #include "luxir/query/Query.h"
 #include "luxir/query/PointsMaterialize.h"
 #include "luxir/query/NumericIndexPrice.h"
@@ -1629,21 +1630,36 @@ public:
       }
     }
 
-    // The parts a supplier for this segment pins whole: the column (docs
-    // bitmap, blocks, index and end-value ranks) always, and the points when
-    // the supplier can reach them without first pricing numeric postings.
+    // What a supplier for this segment reads, settled from the column's
+    // bounds before anything is opened: nothing when the range misses them,
+    // the documents with a value when it covers them, else the column, with
+    // the points when the supplier reaches them without first pricing
+    // numeric postings.
+    enum class RangeParts : uint8_t { NONE, DOCS, COLUMN, COLUMN_POINTS };
+    RangeParts rangeParts(const DecodedFieldRecord& info) const {
+      const auto* bounds = info.scalarBounds();
+      if (info.docsWithField == 0 || !bounds || query.getHi() < query.getLo()
+          || !query.intersects(bounds->min, bounds->max)) {
+        return RangeParts::NONE;
+      }
+      if (query.covers(bounds->min, bounds->max)) return RangeParts::DOCS;
+      return info.points() && !info.terms() ? RangeParts::COLUMN_POINTS : RangeParts::COLUMN;
+    }
+
+    // The parts of rangeParts, which a supplier for this segment pins whole.
     void addSupplierParts(SharedPartRound& round, IndexReader::Segment& segment,
                           const DecodedFieldRecord& info) const {
+      auto parts = rangeParts(info);
+      if (parts == RangeParts::NONE) return;
       auto& postings = segment.postingsReader();
       auto& core = postings.core();
-      const auto& column = *info.numberColumn();
       if (info.docsWithField != postings.maxDoc()) round.add(core, info.docsBitmap(), PartKind::DOCS_BITMAP);
+      if (parts == RangeParts::DOCS) return;
+      const auto& column = *info.numberColumn();
       round.add(core, column.blocks(), PartKind::COLUMN);
       round.add(core, column.index(), PartKind::COLUMN_INDEX);
       if (auto ranks = info.endValueRanks()) round.add(core, ranks, PartKind::COLUMN_INDEX);
-      const auto* bounds = info.scalarBounds();
-      if (!info.points() || !bounds || bounds->max < query.getLo() || query.getHi() < bounds->min) return;
-      if (info.terms() && !query.covers(bounds->min, bounds->max)) return;
+      if (parts != RangeParts::COLUMN_POINTS) return;
       round.add(core, info.points()->leaves(), PartKind::POINTS);
       round.add(core, info.pointsDirectory(), PartKind::POINTS_INDEX);
     }
@@ -1705,10 +1721,11 @@ public:
               ? CountHow::SUPPLIER : CountHow::ITERATE;
       int64_t docs = info->docsWithField;
       if (how == CountHow::ITERATE && !info->endValueRanks() && !query.isExactSet()) {
-        // Single-valued, so a value is a document.
-        IntColReader reader(segment.postingsReader(), *info);
-        auto summary = reader.leafMeta().summarizeRange(query.getLo(), query.getHi());
-        docs = reader.numValues() - summary.outside;
+        // Single-valued, so a value is a document. The leaf zones are in the
+        // column index; the value blocks are read only if the count resolves.
+        IntColReader::Index index(segment.postingsReader(), *info);
+        auto summary = index.leafMeta().summarizeRange(query.getLo(), query.getHi());
+        docs = info->numValues - summary.outside;
         int64_t crossing = docs - summary.insideLower;
         how = crossing == 0 ? CountHow::METADATA
             : crossing <= SUPPLIER_CROSSING_VALUES ? CountHow::SUPPLIER : CountHow::INDEX_WALK;
@@ -2525,9 +2542,23 @@ public:
         MemPool& targetPool, IndexReader::Segment& segment,
         Query::SupplierExecutionMode executionMode) override {
       unused(executionMode);
-      if (!query.forcedArm && query.getHi() < query.getLo()) return nullptr;
       const auto* segInfo = segmentInfo(segment);
-      if (cachedView && segInfo) bindCachedParts();
+      if (!query.forcedArm) {
+        // A covered segment matches its documents with a value, so it reads
+        // only them; a missed one reads nothing.
+        auto parts = segInfo ? rangeParts(*segInfo) : RangeParts::NONE;
+        if (parts == RangeParts::NONE) return nullptr;
+        if (cachedView) bindCachedParts();
+        if (parts == RangeParts::DOCS) {
+          return targetPool.make<ExistsQuery::Weight::Supplier>(segment, *segInfo, constantScore, needsScores(), true);
+        }
+      }
+      return columnSupplier(targetPool, segment, segInfo);
+    }
+
+    // A supplier over the column, whatever the range's relation to its bounds.
+    Supplier* columnSupplier(MemPool& targetPool, IndexReader::Segment& segment,
+                             const DecodedFieldRecord* segInfo) {
       auto* reader = segInfo ? targetPool.make<IntColReader>(segment.postingsReader(), *segInfo)
           : nullptr;
       const auto* bounds = segInfo ? segInfo->scalarBounds() : nullptr;
@@ -2623,14 +2654,14 @@ public:
 
     Query::Scorer* createPointsScorerForTests(MemPool& targetPool,
                                               IndexReader::Segment& segment) {
-      auto* supplier = static_cast<Supplier*>(scorerSupplier(targetPool, segment));
+      auto* supplier = columnSupplier(targetPool, segment, segmentInfo(segment));
       return supplier == nullptr ? nullptr
           : supplier->createPointsScorerForTests(targetPool);
     }
 
     Query::Scorer* createComplementScorerForTests(
         MemPool& targetPool, IndexReader::Segment& segment) {
-      auto* supplier = static_cast<Supplier*>(scorerSupplier(targetPool, segment));
+      auto* supplier = columnSupplier(targetPool, segment, segmentInfo(segment));
       return supplier == nullptr ? nullptr
           : supplier->createComplementScorerForTests(targetPool);
     }
