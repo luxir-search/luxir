@@ -95,14 +95,14 @@ std::shared_ptr<Collection> Collection::placeholder(CollectionId id, std::string
   return collection;
 }
 
-void Collection::fail(const std::string& reason) {
+void Collection::fail(const std::string& reason, bool superseded) {
   {
     std::lock_guard lock(failureMutex);
     if (shard && failed.load(std::memory_order_relaxed)) return;
     failure = reason;
     failed.store(true, std::memory_order_release);
   }
-  if (shard && shard->iw) shard->iw->fail(reason);
+  if (shard && shard->iw) shard->iw->fail(reason, superseded);
 }
 
 std::string Collection::getUnavailableReason() const {
@@ -352,14 +352,14 @@ void Collections::refreshShared(bool startup) {
         if (map.get(name) != current) return false;
         if (previous && confirmed && confirmed->state == "active" && confirmed->id == previous->id.incarnation
             && confirmed->node == config.node.id) return true;
-        current->fail("collection binding no longer belongs to this writer");
+        current->fail("collection binding no longer belongs to this writer", true);
         registry.readers.close();
         return false;
       };
       if (!selected()) continue;
       if (!registry.refreshShared(started, selected, true)) registry.readers.observationFailed();
     } catch (const NodeSupersededError& e) {
-      if (current) current->fail(e.what());
+      if (current) current->fail(e.what(), true);
     } catch (const std::exception& e) {
       if (current && current->getShard()) current->getReaderManager().observationFailed();
       LOG_WARN("Shared-store observation of '{}' failed: {}", name.label(), e.what());
@@ -881,6 +881,13 @@ std::shared_ptr<Collection> Collections::initWriter(const CollectionId& name, st
     std::move(initialSchema), &indexRamBudget,
     config.index.merge_factor, creating ? selected : std::string{}, &arena, std::move(opened), mergeStagePool);
   col->shard->iw->onSuperseded = storage.supersededLogger(selected);
+  // Renames change the collection's name: the gate is asked with the current one.
+  col->shard->iw->admissionCheck = [slot = updateGate, collection = std::weak_ptr<Collection>(col)] {
+    if (!slot->installed.load(std::memory_order_acquire)) return;
+    auto gate = slot->gate.load(std::memory_order_acquire);
+    if (!gate) return;
+    if (auto current = collection.lock()) (*gate)(current->getId());
+  };
   col->shard->iw->metrics = metrics;
   col->shard->iw->collectionMetrics = col->metrics;
   col->shard->iw->logName = name.label();
@@ -1260,7 +1267,7 @@ std::vector<Collections::SplitPart> Collections::split(const CollectionId& from,
   if (!source) throw CollectionNotFoundError("collection '" + from.label() + "' does not exist");
   auto shard = source->getShard();
   if (!shard || source->isFailed()) throw CollectionUnavailableError("collection '" + from.label() + "' is unavailable");
-  if (!shard->iw) throw ReadOnlyError("collection '" + from.label() + "' is not written by this node");
+  if (shard->isReadOnly()) throw ReadOnlyError("collection '" + from.label() + "' is not written by this node");
 
   // Every acknowledged update is in the snapshot. Its pin keeps the files
   // linkable while the parts are made. One step (copying a part's files from a
@@ -1512,6 +1519,20 @@ void Collections::close(const CollectionId& key) {
   unload(transition, collection, "collection '" + key.label() + "' was closed on this node");
   LOG_INFO("Closed collection: {}", key.label());
   if (commitFailure) std::rethrow_exception(commitFailure);
+}
+
+void Collections::setUpdateGate(UpdateGate gate) {
+  // Cleared before the slot when removing, set after it when installing: a
+  // writer that sees the flag loads either a gate it then holds or nothing.
+  const bool installing = static_cast<bool>(gate);
+  if (!installing) updateGate->installed.store(false, std::memory_order_release);
+  auto previous = updateGate->gate.exchange(installing ? std::make_shared<const UpdateGate>(std::move(gate)) : nullptr,
+                                            std::memory_order_acq_rel);
+  if (installing) updateGate->installed.store(true, std::memory_order_release);
+  // Every call holds a copy loaded from the slot, and none can load this one
+  // any more: it is idle once this is the last reference.
+  while (previous && previous.use_count() > 1) std::this_thread::yield();
+  std::atomic_thread_fence(std::memory_order_acquire);
 }
 
 void Collections::demote(const CollectionId& key) {

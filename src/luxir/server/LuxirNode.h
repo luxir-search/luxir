@@ -68,6 +68,17 @@ public:
   T* pluginState(std::string_view pluginName) const {
     return dynamic_cast<T*>(pluginStates.find(pluginName));
   }
+  // Checks an update request's writer precondition (empty: none) with the
+  // plugins' node states before the request is admitted: a plugin's refusal
+  // propagates, and one no plugin checks is refused
+  // (FAILED_PRECONDITION writer_precondition_unchecked).
+  void checkWriterPrecondition(const CollectionId& id, std::string_view precondition) const;
+  // The update gate: asks every plugin state's PluginNodeState::checkUpdate
+  // about an update request or schema change to `id`; a refusal propagates.
+  void checkUpdate(const CollectionId& id) const { pluginStates.checkUpdate(id); }
+  // Whether any plugin state could refuse an update (checkUpdate): a
+  // transport can skip building the collection's id when none can.
+  bool gatesUpdates() const { return !pluginStates.empty(); }
   Clock::time_point now() const { return clock(); }
   BucketSyncer* getBucketSyncer() const { return bucketSyncer.get(); }
   ReplicationFollower* getFollower() { return follower.get(); }
