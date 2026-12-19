@@ -6,10 +6,12 @@
 #include <cassert>
 #include <cstddef>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <span>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 #ifndef NDEBUG
 #include <thread>
 #endif
@@ -150,6 +152,8 @@ struct CachedFieldInfo {
 };
 
 class Query;
+class DocSet;
+class ArrDocSet;
 
 // Intrusive construction state for the Boolean exclusion-routing phase.
 struct ExclusionRouting {
@@ -205,6 +209,9 @@ struct TermReadUse {
   bool independent = false;
   size_t completedTermFacts = 0; // Completed required leaf lookups for a validated term conjunction.
   bool collectRequiredTerms = false;
+  // An unscored term conjunction whose streams wait for bindProducts, which may window them.
+  const Query* windowOwner = nullptr;
+  size_t windowTerms = 0;
   bool needsCatalog = false; // A phrase's local proof also depends on its stored source.
   bool phraseTermMissing = false; // A required phrase term is absent across the view.
   Uses products;
@@ -238,7 +245,16 @@ struct TermReadUse {
            , const VerifiedRead* declaration = nullptr
 #endif
            ) {
-    StreamUse stream{&field, term, key, retain(pool), wanted};
+    auto* membership = retain(pool);
+    if (!membership) {
+      // A use settled before its products were collected: keep its own copy.
+      if (!retained) {
+        retained = pool.make<SegmentUse>(use);
+        retained->settle(pool);
+      }
+      membership = retained;
+    }
+    StreamUse stream{&field, term, key, membership, wanted};
 #ifndef NDEBUG
     stream.declaration = declaration;
 #endif
@@ -264,6 +280,14 @@ class TermFactsCache {
   // Borrowed request slot, armed only during serial materialization.
   TermReadBatch* batch;
   size_t retainedBytes = 0;
+  // Unscored exact-term conjunctions intersected from postings group windows.
+  // Their terms' streams are not bound in a segment that has a set here.
+  struct Windowed {
+    const Query* owner;
+    std::span<DocSet*> docs; // Per segment; null where the terms' streams are bound.
+  };
+  boost::container::small_vector<Windowed, 1> windowed;
+  std::vector<std::unique_ptr<ArrDocSet>> windowSets;
 #ifndef NDEBUG
   // Thread affinity for today's single-thread planning, set at first binding.
   // Resumable planning will need serial-stage ownership instead.
@@ -341,7 +365,18 @@ public:
 
   const CachedTermInfo::SegmentStatus* exactFacts(size_t segment, std::string_view field,
                                                    std::string_view term) const;
+  // An unscored conjunction of exact terms (the owner) binds none of its
+  // terms' streams in the segments it reads by windows.
   void bindProducts(TermReadUse& root);
+  // Sorted raw doc ids of the owner's conjunction in a windowed segment, or null.
+  DocSet* windowedDocs(const Query& owner, size_t segment) const {
+    for (const auto& entry : windowed) {
+      if (entry.owner == &owner) return entry.docs[segment];
+    }
+    return nullptr;
+  }
+  bool hasWindows() const noexcept { return !windowed.empty(); }
+  void publishWindow(const Query& owner, size_t segment, std::vector<int32_t> docs);
   const IndexReader& ownerReader() const noexcept { return reader; }
 
   /// Returns nullptr if the field is not found in any segment.

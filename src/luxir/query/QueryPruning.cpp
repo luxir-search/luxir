@@ -12,8 +12,26 @@
 #include "luxir/query/CatalogSummaryView.h"
 #include "luxir/query/Query.h"
 #include "luxir/query/ReadDeclarer.h"
+#include "luxir/query/TermReadResolver.h"
+#include "luxir/store/ReadScopeAccess.h"
+#include "luxir/store/ReadScopeBinding.h"
 
 namespace luxir {
+
+namespace {
+
+// Distinct exact terms of an unscored conjunction that a pin ceiling may make
+// read by postings group windows; 0 when it cannot.
+size_t windowTerms(Query& query, int32_t flags, const Query::PlanningContext& planning) {
+  if (query.getKind() != QueryKind::BOOLEAN || (flags & Query::NEED_SCORES) || TermReadResolver::disableWindowsForTests)
+    return 0;
+  auto* scope = currentReadScope();
+  if (!scope || ReadScopeAccess(*scope).pinCeiling() == UINT64_MAX) return 0;
+  auto& boolean = static_cast<BooleanQuery&>(query);
+  return boolean.mandatoryExactTerms(planning) ? boolean.requiredExactTermCount(planning) : 0;
+}
+
+} // namespace
 
 Query::Weight* Query::Context::createRootWeight(Query& query, int32_t flags, float multiplier) {
   if (!planning.pruning) planning.pruning = std::make_shared<QueryPruning>();
@@ -39,7 +57,7 @@ Query::Weight* Query::Context::createRootWeight(Query& query, int32_t flags, flo
       cachedMembership = previousMembership;
       cachedRootUse = previousUse;
     });
-    weight = !mask.proofFinal() || useReads
+    weight = !mask.proofFinal() || useReads || windowTerms(query, flags, planning)
         ? buildCachedUse(query, flags, multiplier, &mask)
         : buildDeferredWeight(query, flags, multiplier);
     rootUse = cachedRootUse;
@@ -116,6 +134,10 @@ Query::Weight* Query::Context::buildCachedUse(Query& query, int32_t flags, float
   TermReadUse pending(mask, inherited, query.getKind() != QueryKind::TERM, useReads, bindingOwner);
   skipCount(SkipStats::proofFrames);
   pending.collectRequiredTerms = requiredTermFacts != 0;
+  if (!bindingOwner) {
+    pending.windowTerms = windowTerms(query, flags, planning);
+    if (pending.windowTerms) pending.windowOwner = &query;
+  }
   auto* previous = std::exchange(useReads, &pending);
   auto restore = scope_guard([&] { useReads = previous; });
   auto* weight = buildDeferredWeight(query, flags, multiplier);

@@ -13,11 +13,13 @@
 
 namespace luxir {
 
+class Query;
 class ReadScope;
 class RequestMemTracker;
 class TermFactsCache;
 class ReadDeclarer;
 struct TermReadUse;
+struct StreamUse;
 struct CachedFieldInfo;
 struct CachedTermInfo;
 
@@ -47,6 +49,10 @@ class TermReadResolver {
   static BindResult bindTerm(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field,
                        std::string_view term, CachedTermInfo& info, uint8_t products, SegmentSet segments);
   static size_t tryProducts(ReadScope& scope, TermFactsCache& cache, TermReadUse& root);
+  // An unscored conjunction of exact terms reads by windows where its terms' whole docs
+  // would not fit the pin ceiling, and publishes its matches there.
+  static void bindWindows(ReadScope& scope, TermFactsCache& cache, std::span<const StreamUse> products,
+                          const Query& owner);
   static BindResult bindNorms(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field, SegmentSet segments);
   static BindResult bindDictionaries(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field,
                                      SegmentSet segments);
@@ -90,6 +96,8 @@ public:
   static constexpr uint64_t SMALL_DICTIONARY_BYTES = 64ULL << 10;
   // Leaves scanned dictionaries to the scans' on-demand reads, for comparisons.
   static inline bool disableDictionariesForTests = false;
+  // Binds a conjunction's whole docs even when they exceed the pin ceiling, for comparisons.
+  static inline bool disableWindowsForTests = false;
   // Leaves declared field parts to their suppliers' shared round, for comparisons.
   static inline bool disableFieldPartsForTests = false;
   // Trie plus block starts up to this size are read whole: about one request, and later lookups need no other.
