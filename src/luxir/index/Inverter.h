@@ -102,6 +102,10 @@ public:
   // Published at release under indexMutex; never inspect a busy builder.
   uint64_t minDocVersion = UINT64_MAX;
   int32_t acquisitionMaxDoc = 0;
+  // The version of the last request split across several inverters at once,
+  // 0 if none. A failed flush of such a request's inverter cannot be confined
+  // to that request: its other inverters may already be installed.
+  uint64_t splitVersion = 0;
 
   // When true, indexing an id field will automatically queue a delete for previous
   // versions. Set before indexing docs.

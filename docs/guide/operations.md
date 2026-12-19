@@ -1493,6 +1493,10 @@ sits at soft pressure while idle, the cause is not request load: look at
   into its own inverter in parallel. Every copy of an id stays in one chunk, so
   results are the same as indexing the request whole. Each chunk flushes to its
   own segment, so splitting adds merge work; `0` chunk docs turns it off.
+  A storage failure in one chunk while indexing rolls the other chunks back,
+  so the failed request leaves nothing behind. One while flushing the
+  request's own commit fails the writer instead, as when a flush loses
+  acknowledged updates, since the other chunks may already be installed.
 - A merge that cannot reserve its memory waits and asks indexing to give some
   back, but never more than half of `indexing.max-ram-mb`: idle inverters are
   flushed for it only while indexing holds more than that half, and only an

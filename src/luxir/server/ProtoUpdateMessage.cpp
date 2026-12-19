@@ -441,9 +441,15 @@ static void updateSplit(ProtoUpdateMessage& msg, IndexWriter& iw, const std::sha
   std::vector<std::string> ids(request.return_ids ? request.docs.size() : 0);
 
   std::vector<std::optional<ReleaseGuard>> guards((size_t)nChunks);
+  // Where each chunk's part of the request starts, to roll it back.
+  std::vector<Inverter::UndoMark> marks((size_t)nChunks);
+  std::vector<int32_t> firstDocs((size_t)nChunks);
   for (int32_t c = 0; c < nChunks; c++) {
     Inverter& inverter = iw.obtainInverter(msg.updateVersion, schema);
     guards[(size_t)c].emplace(iw, inverter);
+    marks[(size_t)c] = inverter.undoMark();
+    firstDocs[(size_t)c] = inverter.getMaxDoc();
+    inverter.splitVersion = msg.updateVersion;
     // As in handle(): append-only takes no client ids, so nothing is looked up.
     inverter.overwrite = !inverter.schema->appendOnly;
     inverter.coerceContext.dateMathNowEpochMillis = msg.dateMathNowEpochMillis;
@@ -475,35 +481,54 @@ static void updateSplit(ProtoUpdateMessage& msg, IndexWriter& iw, const std::sha
   // Isolated so a worker waiting here only runs this message's chunks, never an
   // unrelated flow-graph task (a commit or flush body) that could wait on this
   // message in turn.  A segment-fatal failure in one chunk fails only that chunk's
-  // inverter; parallel_for cancels unstarted chunks and rethrows it here.
-  oneapi::tbb::this_task_arena::isolate([&] {
-    oneapi::tbb::parallel_for(
-        oneapi::tbb::blocked_range<int32_t>(0, nChunks, 1),
-        [&](const oneapi::tbb::blocked_range<int32_t>& range) {
-          for (int32_t c = range.begin(); c != range.end(); c++) {
-            ReleaseGuard& guard = *guards[(size_t)c];
-            auto& chunkFailures = failures[(size_t)c];
-            try {
-              indexDocs(guard.inverter, request, fieldMap, iw.idGenerator, requestFilter, msg.rawDocs,
-                  msg.updateVersion, assignedIds, chunkDocs[(size_t)c],
-                  [&](int32_t docIndex, std::string_view id, ErrorInfo&& info) {
-                    chunkFailures.push_back({docIndex, std::string(id), std::move(info)});
-                    return false;
-                  },
-                  [&](int32_t docIndex, std::string_view id) {
-                    indexed[(size_t)docIndex] = 1;
-                    if (!ids.empty()) ids[(size_t)docIndex] = id;
-                  });
-              // See the end-of-batch flush check in handle().
-              guard.flushOnRelease = guard.inverter.shouldFlush(iw.perInverterRamBytes, iw.perInverterMaxDocs);
-            } catch (...) {
-              guard.failure = std::current_exception();
-              throw;
+  // inverter; parallel_for cancels unstarted chunks and rethrows it here once the
+  // running ones finish.  The request then reports an error, so the other chunks
+  // are rolled back as all_or_none rolls back a request: their inverters may hold
+  // acknowledged updates of earlier requests and go back to the pool.
+  try {
+    oneapi::tbb::this_task_arena::isolate([&] {
+      oneapi::tbb::parallel_for(
+          oneapi::tbb::blocked_range<int32_t>(0, nChunks, 1),
+          [&](const oneapi::tbb::blocked_range<int32_t>& range) {
+            for (int32_t c = range.begin(); c != range.end(); c++) {
+              ReleaseGuard& guard = *guards[(size_t)c];
+              auto& chunkFailures = failures[(size_t)c];
+              try {
+                indexDocs(guard.inverter, request, fieldMap, iw.idGenerator, requestFilter, msg.rawDocs,
+                    msg.updateVersion, assignedIds, chunkDocs[(size_t)c],
+                    [&](int32_t docIndex, std::string_view id, ErrorInfo&& info) {
+                      chunkFailures.push_back({docIndex, std::string(id), std::move(info)});
+                      return false;
+                    },
+                    [&](int32_t docIndex, std::string_view id) {
+                      indexed[(size_t)docIndex] = 1;
+                      if (!ids.empty()) ids[(size_t)docIndex] = id;
+                    });
+                // See the end-of-batch flush check in handle().
+                guard.flushOnRelease = guard.inverter.shouldFlush(iw.perInverterRamBytes, iw.perInverterMaxDocs);
+              } catch (...) {
+                guard.failure = std::current_exception();
+                throw;
+              }
             }
-          }
-        },
-        oneapi::tbb::simple_partitioner());
-  });
+          },
+          oneapi::tbb::simple_partitioner());
+    });
+  } catch (...) {
+    for (int32_t c = 0; c < nChunks; c++) {
+      ReleaseGuard& guard = *guards[(size_t)c];
+      if (guard.failure != nullptr) continue;
+      try {
+        guard.inverter.rollbackTo(marks[(size_t)c]);
+        for (int32_t docid = firstDocs[(size_t)c]; docid <= guard.inverter.getDoc(); docid++) {
+          guard.inverter.deleteDoc(docid);
+        }
+      } catch (...) {
+        guard.failure = std::current_exception();
+      }
+    }
+    throw;
+  }
 
   std::vector<DocFailure> allFailures;
   for (auto& chunk : failures) {

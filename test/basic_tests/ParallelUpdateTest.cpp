@@ -7,9 +7,15 @@
 // message indexed whole.  The chunk size is lowered so small inputs split.
 
 #include <gtest/gtest.h>
+#include <atomic>
+#include <random>
 #include <set>
 
 #include "luxir/index/IndexWriter.h"
+#include "luxir/store/FileIOException.h"
+#include "luxir/util/Signal.h"
+#include "luxir/util/log.h"
+#include "luxir/util/luxir_util.h"
 #include "test/LuxirTest.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
@@ -218,4 +224,108 @@ TEST_F(ParallelUpdateTest, commitAfterSplitRequestSeesAllDocs) {
   ASSERT_EQ(ResponseStatus::OK, helper.submit(b).status);
   helper.commit();
   EXPECT_EQ(N_DOCS, countAll(helper));
+}
+
+
+namespace {
+
+// Incompressible whitespace-separated text of about `bytes` bytes.
+std::string randomText(size_t bytes, uint64_t seed) {
+  static constexpr char alphabet[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  std::mt19937_64 rng(seed);
+  std::string out;
+  out.reserve(bytes + 32);
+  while (out.size() < bytes) {
+    for (int i = 0; i < 24; i++) out.push_back(alphabet[rng() % 62]);
+    out.push_back(' ');
+  }
+  return out;
+}
+
+}  // namespace
+
+
+// One chunk hits a segment-fatal error while indexing (its stored stream
+// spills to a file that cannot be created). The request reports an error, so
+// none of its other chunks may be published by a later commit.
+TEST_F(ParallelUpdateTest, chunkFailingWhileIndexingLeavesNoDocs) {
+  CollectionHelper helper("main");
+  auto iw = helper.getIndexWriter();
+  ChunkGuard guard(iw);
+
+  // Docs 36..39 share the last non-empty chunk for every chunk count, and only
+  // their stored text outgrows the in-memory staged stream.
+  CollectionHelper::UpdateBuilder b;
+  for (int i = 0; i < N_DOCS; i++) {
+    std::string text = "plain n" + std::to_string(i);
+    if (i == 36) text = randomText(10u << 20, 1);
+    else if (i > 36) text = randomText(1u << 20, (uint64_t)i);
+    b.add(flatdoc("id", "d" + std::to_string(i), "text_w", text));
+  }
+
+  std::atomic<int> injected{0}, releases{0};
+  Signal::listen("stagedStreamToFile", [&](void*, void*, void*) -> void* {
+    if (injected.fetch_add(1) == 0) throw FileIOException("injected spill failure");
+    return nullptr;
+  });
+  Signal::listen("beforeInverterRelease", [&](void* writer, void*, void*) -> void* {
+    if (writer == iw.get()) releases++;
+    return nullptr;
+  });
+  IndexResult result;
+  {
+    ExpectLog quiet("injected spill failure");
+    auto unlisten = scope_guard([] {
+      Signal::unlisten("stagedStreamToFile");
+      Signal::unlisten("beforeInverterRelease");
+    });
+    result = helper.submit(b);
+  }
+  ASSERT_GE(injected.load(), 1) << "no staged stream spilled while indexing";
+  ASSERT_GT(releases.load(), 1) << "the request was not split";
+  ASSERT_FALSE(result.success);
+
+  helper.commit();
+  EXPECT_EQ(nullptr, iw->getFailureReason());
+  EXPECT_EQ(0, countAll(helper));
+}
+
+
+// A split request carries its commit and one chunk's flush fails. The commit
+// reports the error, so no chunk of the request may be published later: the
+// other chunks may already be installed, so the writer fails.
+TEST_F(ParallelUpdateTest, chunkFailingAtFlushPublishesNoDocs) {
+  CollectionHelper helper("main");
+  auto iw = helper.getIndexWriter();
+  ChunkGuard guard(iw);
+
+  CollectionHelper::UpdateBuilder b;
+  addAll(b, docs("plain"));
+  b.commit();
+
+  std::atomic<int> flushes{0}, releases{0};
+  Signal::listen("postingsBeforeCollapse", [&](void*, void*, void*) -> void* {
+    if (flushes.fetch_add(1) == 0) throw FileIOException("injected flush failure");
+    return nullptr;
+  });
+  Signal::listen("beforeInverterRelease", [&](void* writer, void*, void*) -> void* {
+    if (writer == iw.get()) releases++;
+    return nullptr;
+  });
+  ExpectLog quiet("injected flush failure");
+  IndexResult result;
+  {
+    auto unlisten = scope_guard([] {
+      Signal::unlisten("postingsBeforeCollapse");
+      Signal::unlisten("beforeInverterRelease");
+    });
+    result = helper.submit(b);
+  }
+  ASSERT_GE(flushes.load(), 1);
+  ASSERT_GT(releases.load(), 1) << "the request was not split";
+  ASSERT_FALSE(result.success);
+  EXPECT_FALSE(result.commit);
+
+  EXPECT_FALSE(helper.index(flatdoc("id", "next", "text_w", "next"), UpdateMessage::COMMIT).success);
+  EXPECT_NE(nullptr, iw->getFailureReason());
 }

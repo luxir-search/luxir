@@ -2740,7 +2740,10 @@ void IndexWriter::segmentFlushBody(Inverter& inverter, std::exception_ptr submis
   // without their updates. A request that failed on an inverter only it
   // acquired (each acquisition records its unique version) loses nothing that
   // was acknowledged, and its own error reports the loss. Fail before the
-  // commit below is released so it cannot publish either.
+  // commit below is released so it cannot publish either. A request split
+  // across inverters is not alone in one: it rolls its other inverters back
+  // when it fails while indexing, but once indexed they flush on their own and
+  // may already be installed, so a failed flush of one of them fails the writer.
   bool reportFlushError = false;
   if (aborted) {
     bool soleRequest = false;
@@ -2748,7 +2751,8 @@ void IndexWriter::segmentFlushBody(Inverter& inverter, std::exception_ptr submis
       // Commit admission can attach or disown this still-registered inverter.
       const std::lock_guard lock(indexMutex);
       bool ownVersion = requestFailed ? inverter.currVersion != 0
-          : inverter.commitInfo && inverter.commitInfo->updateMessage->updateVersion == inverter.maxVersion;
+          : inverter.commitInfo && inverter.commitInfo->updateMessage->updateVersion == inverter.maxVersion
+              && inverter.splitVersion != inverter.maxVersion;
       soleRequest = inverter.maxVersion == 0 || (inverter.minVersion == inverter.maxVersion && ownVersion);
     }
     // An adopting commit only waits for cleanup when the sole request already failed.
