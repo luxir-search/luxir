@@ -3002,7 +3002,10 @@ TEST_F(KnnQueryTest, splitExactScanKeepsTopKPerSegment) {
 
   struct Run { std::vector<std::string> ids; size_t peak = 0; bool split = false; };
   auto run = [&] {
-    auto* req = makeKnnReq(*luxirNode, "embedding_v", queryVec, k, 0, 0, /*exact=*/true);
+    auto* req = LocalReq::create(luxirNode->getSearchEngine());
+    auto& cur = req->collection("main").topDocs("q");
+    configKnn(cur, "embedding_v", queryVec, k, 0, 0, /*exact=*/true, 0.0f);
+    cur.limit(-1);  // all k hits, not the default page
     int64_t scans = KnnQuery::parallelScanRoundsForTests.load();
     req->execute(-1);  // publishes every range, so a split shows in the counter
     Run out{resultIds(*req), req->memoryTracker.peak(), KnnQuery::parallelScanRoundsForTests.load() > scans};
