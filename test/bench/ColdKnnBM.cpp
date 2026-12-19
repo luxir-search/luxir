@@ -187,6 +187,7 @@ public:
     return core->tryPin(ledger, file, extent, kind);
   }
   uint64_t dataCapacity() const noexcept override { return core->dataCapacity(); }
+  uint64_t readThroughBytes(cache::FileState& file) const noexcept override { return core->readThroughBytes(file); }
   cache::SubmitResult submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
       std::span<const cache::CacheRead> advisory, std::span<cache::CacheResult> results,
       RequestControl* caller, const ReadContextPtr& context) noexcept override {

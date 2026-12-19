@@ -770,6 +770,14 @@ public:
     }
     return allocated<RefLedger>(state->root, state, group, role, state->root.get());
   }
+  // As the production engine: the declared gap within the preferred and maximum fetch, in whole chunks.
+  uint64_t readThroughBytes(FileState& state) const noexcept override {
+    auto& file = static_cast<File&>(state);
+    uint64_t fetch = 4ULL << 20;
+    for (uint64_t cap : {file.shape.preferredBytes, file.shape.maxBytes}) if (cap) fetch = std::min(fetch, cap);
+    uint64_t chunks = std::min(std::max<uint64_t>(1, fetch / file.chunkBytes), file.shape.gapBytes / file.chunkBytes);
+    return chunks * file.chunkBytes;
+  }
   std::optional<ReadView> tryPin(Ledger& ledger, FileState& file, ReadExtent extent, PartKind) override {
     auto& owner = dynamic_cast<RefLedger&>(ledger);
     auto& input = dynamic_cast<File&>(file);

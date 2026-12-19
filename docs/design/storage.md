@@ -238,6 +238,13 @@ than one per run. Gap chunks become resident but unpinned, a gap through a
 resident or loading chunk is never read through, and the bytes read through
 count in the `gapBytes` stat. The built-in sources declare no gap.
 
+Planners can ask for that width too (`CacheCore::readThroughBytes`, the gap
+within the file's fetch size). Retrieval reads a dictionary's block offset
+table whole when it is at most 8 KiB or no wider than that gap. The table needs
+no ordinal, so it joins the ordinals' wave and a cold returned string takes two
+waves (ordinals and table, then the block) rather than three. Without a gap a
+larger table is read as the window for each block, in a wave of its own.
+
 Readers name a `ReadPart` by file, extent and `PartKind`, then ask for its whole
 range or a checked subrange. Kinds describe structures such as term blocks,
 block offsets, the trie, docs and positions; they do not change the bytes or

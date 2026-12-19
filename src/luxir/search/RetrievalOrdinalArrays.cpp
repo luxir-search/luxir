@@ -448,7 +448,7 @@ void RetrievalBatch::OrdinalArrayTile::prepare(ArrayReadBudget& budget, ReadScop
     auto values = run.input.field.terms()->dictionaryBlocks();
     auto offsets = run.input.field.termBlockOffsets();
     bool whole = demandWholeDictionary(values, offsets);
-    if (!whole && offsets.bytes > WHOLE_OFFSETS_BYTES) continue;
+    if (!whole && !wholeOffsets(*core.getFile(offsets.location.filenum()), offsets)) continue;
     auto blockPart = core.part(values, PartKind::TERM_BLOCKS);
     auto offsetPart = core.part(offsets, PartKind::TERM_OFFSETS);
     // Recording releases its ordinal owners before taking a dictionary cover.

@@ -555,6 +555,8 @@ void coldRequest(benchmark::State& state, Shape shape, const char* name, int seg
   options.capacityBytes = 2 * indexBytes + (64ULL << 20);
   options.chunkBytes = 4096;
   options.reclaimReserveBytes = 0;
+  // The cache's merge gap in bytes (cache.merge-gap-bytes), standing in for a remote source's declared gap.
+  options.mergeGapBytes = envNumber("LUXIR_BENCH_COLD_GAP", "0");
   std::vector<Sample> samples;
   std::map<std::string_view, uint64_t> logicalBytes;
   std::array<uint64_t, logicalKindNames.size()> askedBytes{};
@@ -850,6 +852,7 @@ public:
                                 ReadExtent extent, PartKind kind) override {
     return core->tryPin(ledger, file, extent, kind);
   }
+  uint64_t readThroughBytes(cache::FileState& file) const noexcept override { return core->readThroughBytes(file); }
   cache::SubmitResult submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
       std::span<const cache::CacheRead> advisory, std::span<cache::CacheResult> results, RequestControl* caller,
       const ReadContextPtr& context) noexcept override {
@@ -1280,6 +1283,7 @@ void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t ch
   options.headroom = false;
   options.evict = true;
   options.reclaimReserveBytes = 0;
+  options.mergeGapBytes = envNumber("LUXIR_BENCH_COLD_GAP", "0");
   Footprints footprint;
   auto sample = [&](ReadDelay delay, bool probe, size_t iteration) {
     auto counted = std::make_shared<MeasuredDirectory>(ram, snapshot.files, delay);
@@ -1323,7 +1327,7 @@ void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t ch
     auto& cold = *coldOwner;
     BaselineSample result;
     {
-      if (cell.stored) {
+      if (cell.stored || ids) {
         Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* {
           ++result.retrievalWaves;
           return nullptr;
@@ -1334,7 +1338,7 @@ void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t ch
         });
       }
       auto unlisten = scope_guard([&] {
-        if (cell.stored) {
+        if (cell.stored || ids) {
           Signal::unlisten("retrievalReadWave");
           Signal::unlisten("retrievalStoredChunkDecoded");
         }
@@ -1469,10 +1473,8 @@ void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t ch
   state.counters["bytes"] = med.source.bytes;
   state.counters["term_rounds"] = med.termRounds;
   state.counters["source_rounds"] = med.sourceRounds;
-  if (cell.stored) {
-    state.counters["retrieval_waves"] = med.retrievalWaves;
-    state.counters["decodes"] = med.decodes;
-  }
+  if (cell.stored || ids) state.counters["retrieval_waves"] = med.retrievalWaves;
+  if (cell.stored) state.counters["decodes"] = med.decodes;
   state.counters["submit_rounds"] = med.rounds;
   state.counters["pinned_peak"] = med.pins;
   state.counters["cache_peak"] = med.charge;
