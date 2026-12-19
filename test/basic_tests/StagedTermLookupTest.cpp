@@ -927,6 +927,26 @@ TEST_P(StagedTermLookupTest, StatsAndCatalogAbsenceHaveNoStreamAsks) {
   EXPECT_FALSE(asked(*counts, core, field->segInfos.at(0)->normsValues(2)));
 }
 
+TEST_P(StagedTermLookupTest, TermRootTakesItsProofFromTheResolverNotACatalogWalk) {
+  CollectionHelper collection;
+  collection.getIndexWriter()->setMergeFactor(5);
+  for (std::string body : {"alpha zebra", "omega zebra"}) {
+    ASSERT_TRUE(collection.indexAll({flatdoc("id", body, "body_w", body)}, UpdateMessage::COMMIT).success);
+  }
+  CachedIndex index(collection, counters());
+  ASSERT_EQ(2u, index.reader.segments().size());
+  TestReadScope read;
+  MemPool pool;
+  Query::Context context(pool, index.reader);
+  TermQuery term("body_w", "alpha");
+  term.validateLogical(context.planningContext());
+  SkipStatsScope stats;
+  auto* weight = context.createRootWeight(term, Query::NEED_SCORES);
+  EXPECT_FALSE(weight->provenEmpty(index.reader.segments()[0]));
+  EXPECT_TRUE(weight->provenEmpty(index.reader.segments()[1]));
+  EXPECT_EQ(1, SkipStats::catalogVisits); // Only where the resolver found the term absent.
+}
+
 TEST_P(StagedTermLookupTest, TermNormsIntersectFoundSegmentsAndDoNotReadAbsentFields) {
   CollectionHelper collection;
   ASSERT_TRUE(collection.indexAll({flatdoc("id", "a", "body_w", "alpha beta"),

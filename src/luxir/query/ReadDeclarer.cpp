@@ -62,7 +62,7 @@ std::string formatPath(std::span<const Query::ReadEdge> path) {
 void ReadDeclarer::root(const Query& query, Query::PlanningContext& planning,
                         int32_t flags, float multiplier) {
   if (!planning.pruning) planning.pruning = std::make_shared<QueryPruning>();
-  auto& membership = planning.pruning->membership(query, planning);
+  auto& membership = planning.pruning->membership(query, planning, QueryPruning::rootProof(query, planning));
   auto previousPlanning = std::exchange(rootPlanning, &planning);
   auto previousMembership = std::exchange(rootMembership, &membership);
   auto* previousOccurrence = std::exchange(occurrence, nullptr);

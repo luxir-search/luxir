@@ -17,7 +17,7 @@ namespace luxir {
 
 Query::Weight* Query::Context::createRootWeight(Query& query, int32_t flags, float multiplier) {
   if (!planning.pruning) planning.pruning = std::make_shared<QueryPruning>();
-  auto& membership = planning.pruning->membership(query, planning);
+  auto& membership = planning.pruning->membership(query, planning, QueryPruning::rootProof(query, planning));
   auto& mask = membership.mask;
   bool firstWeight = !std::exchange(membership.weightAttempted, true);
   bool mayPrepare = query.mayRequirePreparation();
