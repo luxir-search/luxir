@@ -8267,6 +8267,107 @@ TEST_P(RetrievalBatchTest, SparseNumericProjection) {
   }
 }
 
+// Geo points and intervals use the int64 column paths: the same values as
+// the whole reader, dense, sparse and as arrays, without reading whole columns.
+TEST_P(RetrievalBatchTest, GeoPointAndIntervalProjection) {
+  using FieldClass = api::FieldDef::FieldClass;
+  CollectionHelper helper;
+  SchemaBuilder schema;
+  auto& rank = schema.field("rank");
+  rank.type = FieldClass::INT;
+  rank.column = true;
+  for (auto name : {"place", "places"}) {
+    auto& field = schema.field(name);
+    field.type = FieldClass::GEO_POINT;
+    field.column = true;
+    if (name == std::string_view("places")) field.multi = api::FieldDef::MultiMode::ARRAY;
+  }
+  schema.field("span").type = FieldClass::LONG_RANGE;
+  schema.field("price").type = FieldClass::DOUBLE_RANGE;
+  schema.set(helper.collection());
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(5);
+  constexpr int docsPerSegment = 700;
+  auto point = [](int i) {
+    return std::format("[{},{}]", (i * 37 % 3600) / 10.0 - 180, (i * 53 % 1800) / 10.0 - 90);
+  };
+  for (int seg = 0; seg < 2; ++seg) {
+    CollectionHelper::UpdateBuilder builder;
+    for (int i = 0; i < docsPerSegment; ++i) {
+      // Segment 0 is dense, segment 1 sparse. Both have missing arrays.
+      bool dense = seg == 0;
+      auto json = std::format(R"({{"id":"{}-{:04}","rank":{})", seg, i, i * 113 % docsPerSegment);
+      if (dense || i % 6 == 0) json += std::format(R"(,"place":{})", point(i + seg));
+      int count = dense ? i % 4 : (i % 5 == 0 ? 2 : 0);
+      if (count) {
+        json += R"(,"places":[)";
+        for (int p = 0; p < count; ++p) json += (p ? "," : "") + point(i * 3 + p);
+        json += "]";
+      }
+      if (dense || i % 4 == 0) {
+        json += i % 8 == 0 ? std::format(R"(,"span":{{"gte":{}}})", i - 350)
+                           : std::format(R"(,"span":{{"gte":{},"lte":{}}})", i - 350, i * 7);
+      }
+      if (dense || i % 9 == 0) json += std::format(R"(,"price":{{"gte":{},"lte":{}}})", i / 4.0, i * 1.5 + 0.25);
+      json += "}";
+      builder.addRaw([json](api::Map& doc, std::pmr::memory_resource& mr) {
+        ASSERT_TRUE(api::read_json(doc, api::build::arenaStr(mr, json), mr)) << json;
+      });
+    }
+    builder.commit();
+    ASSERT_TRUE(helper.submit(builder).success);
+  }
+  auto snapshot = reopenSnapshot(*writer);
+  auto source = sourceDirectory(writer);
+  auto direct = std::make_shared<IndexReader>(*source, snapshot);
+  ASSERT_EQ(2u, direct->segments().size());
+  std::set<std::pair<uint64_t, uint64_t>> wholeColumns;
+  for (auto& segment : direct->segments()) {
+    for (auto name : {"place", "places", "span", "price"}) {
+      auto blocks = segment.postingsReader().fieldInfo(name)->numberColumn()->blocks();
+      wholeColumns.emplace(blocks.location.offset(), blocks.bytes);
+    }
+  }
+  auto& sparse = *direct->segments()[1].postingsReader().fieldInfo("place");
+  ASSERT_TRUE(sparse.docsBitmap());
+  ASSERT_FALSE(sparse.endValueRanks());
+  ASSERT_TRUE(direct->segments()[0].postingsReader().fieldInfo("span")->endValueRanks());
+
+  for (bool headroom : {false, true}) {
+    auto counts = cache(headroom);
+    StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(directory, snapshot);
+    for (auto format : {api::DocFormat::ROWS, api::DocFormat::COLUMNS}) {
+      auto query = [&](const auto& reader) {
+        auto req = localReq(helper.getSearchEngine());
+        req->reader = reader;
+        auto& top = req->topDocs().allQuery().fields({"id", "place", "places", "span", "price"})
+            .limit(120).documentFormat(format);
+        qb::sort(top, "rank", qb::ASC);
+        req->execute(-1);
+        std::string json;
+        EXPECT_TRUE(req->ok()) << req->errorMsg();
+        EXPECT_TRUE(api::write_json(*req->docList(), json));
+        return json;
+      };
+      size_t whole = 0;
+      counts->observeChecks([&](std::string_view, ReadExtent extent, PartKind kind) {
+        if (kind == PartKind::COLUMN && wholeColumns.contains({extent.offset(), extent.length()})) ++whole;
+      });
+      auto expected = query(direct);
+      EXPECT_EQ(expected, query(cached));
+      counts->observeChecks({});
+      // Headroom may pin a whole column through the ranged path's own views.
+      if (!headroom) {
+        EXPECT_EQ(0u, whole);
+      }
+      auto before = counts->sourceReads();
+      EXPECT_EQ(expected, query(cached));
+      EXPECT_EQ(before, counts->sourceReads());
+    }
+  }
+}
+
 TEST_P(RetrievalBatchTest, SparseNumericPresenceWavesAndPinLimits) {
   CollectionHelper helper;
   auto dir = std::make_shared<RAMDir>();

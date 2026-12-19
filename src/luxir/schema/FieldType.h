@@ -87,6 +87,10 @@ public:
     return storage(type) == Storage::INT64 && type != GEO_POINT && type != INTERVAL;
   }
 
+  // Every type in the shared int64 column, also geo points and intervals:
+  // the column layout is the same, only the meaning of each value differs.
+  static constexpr bool isInt64Column(Type type) { return storage(type) == Storage::INT64; }
+
   static constexpr uint32_t DICTIONARY_BOUNDS_CAP = 32;
 
   static constexpr uint32_t dictionaryBoundsCap(Type type) noexcept {
