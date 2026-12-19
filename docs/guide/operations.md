@@ -819,8 +819,9 @@ Set log verbosity with:
 ```
 
 Valid spdlog levels include `trace`, `debug`, `info`, `warn`, `error`, and
-`critical` (release builds compile `trace` out). Startup logs include the
-loaded time-zone database version and the logging settings.
+`critical` (release builds compile `trace` out). Any other value fails
+startup instead of disabling diagnostics. Startup logs include the loaded
+time-zone database version and the logging settings.
 
 ### Log format
 
@@ -831,6 +832,10 @@ level, the thread id and the source location:
 2026-11-12T18:04:31.120488Z warning T4182 SearchRequest.cpp:180 slow search: tenant='t0' collection='logs' ...
 ```
 
+Newlines, other control characters and backslashes in the message are escaped
+(`\n`, `\x1b`, `\\`), so every record, including a stack trace or a value a
+client sent, is one physical line.
+
 `--log.format=json` writes one JSON object per line instead, for log
 collectors:
 
@@ -839,6 +844,16 @@ collectors:
 ```
 
 `--log.level` is an alias of `--log-level`.
+
+### Request failures
+
+A failed request logs one line with its `operation` (the HTTP target or gRPC
+method), `tenant`, `collection`, `request_id` and error `code`, where known.
+Internal failures are errors; rejected requests and resource limits are
+warnings, rate-limited like the lines below. An internal error's client-facing
+message carries a reference (`internal error (ref ...)`); the line with the
+full text logs the same reference. A server that cannot bind its port, or
+start its workers, exits with a nonzero status.
 
 ### Operational logs
 
