@@ -223,6 +223,9 @@ void fillServiceStats(LuxirNode& node, api::ServiceStats& dst, std::pmr::memory_
                 requestBounds, resource);
   dst.search_resource_exhausted = counter(MetricCounter::SEARCH_RESOURCE_EXHAUSTED);
   dst.search_warnings = counter(MetricCounter::SEARCH_WARNINGS);
+  dst.search_read_rounds = counter(MetricCounter::SEARCH_READ_ROUNDS);
+  dst.search_read_ranges = counter(MetricCounter::SEARCH_READ_RANGES);
+  dst.search_read_bytes = counter(MetricCounter::SEARCH_READ_BYTES);
   fillActivity(dst.index_batches, counts, metricActivity(MetricStage::INDEX_BATCH), resource);
   fillHistogram(dst.update_wait, counts.activities[metricActivity(MetricStage::UPDATE_WAIT)], requestBounds, resource);
   dst.documents_accepted = counter(MetricCounter::DOCUMENTS_ACCEPTED);

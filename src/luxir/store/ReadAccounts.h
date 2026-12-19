@@ -39,6 +39,21 @@ public:
   uint64_t bytes() const noexcept { return declared.load(std::memory_order_relaxed); }
 };
 
+// The cached reads an owner had to wait for: ranges its scopes could not serve from protection
+// they already held. Direct images never count. A cache round counts when submitted with at least
+// one such range, whatever the cache then does: a range may still be resident, join a fill
+// already in flight, or need a source read. Shared by sibling scopes of one owner.
+struct ReadCounts {
+  std::atomic<uint64_t> rounds = 0;
+  std::atomic<uint64_t> ranges = 0;
+  std::atomic<uint64_t> bytes = 0;  // The ranges' logical lengths, without slack or chunk rounding.
+  void count(uint64_t roundRanges, uint64_t roundBytes) noexcept {
+    rounds.fetch_add(1, std::memory_order_relaxed);
+    ranges.fetch_add(roundRanges, std::memory_order_relaxed);
+    bytes.fetch_add(roundBytes, std::memory_order_relaxed);
+  }
+};
+
 // Actual data, metadata and staging allocations, independent of any request's pin entitlement.
 class AllocationAccount {
 public:
