@@ -3,6 +3,8 @@
 
 #include <gtest/gtest.h>
 
+#include <faiss/IndexFlat.h>
+#include <faiss/IndexIVFFlat.h>
 #include <faiss/IndexIVFRaBitQ.h>
 #include <faiss/impl/DistanceComputer.h>
 #include <faiss/impl/RaBitQuantizer.h>
@@ -2976,6 +2978,47 @@ TEST_F(KnnQueryTest, exactScanOfOneSegmentSplitsIntoRankRanges) {
   ASSERT_EQ(after.size(), 10u);
   EXPECT_EQ(std::vector<std::string>(before.begin() + 1, before.begin() + 10),
             std::vector<std::string>(after.begin(), after.begin() + 9));
+}
+
+// A boolean filter around a kNN clause is materialized per segment during
+// prepare, concurrently for a request that publishes every task; the result
+// must match the serial run.
+TEST_F(KnnQueryTest, booleanFilterDomainsParallelMatchesSerial) {
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, std::nullopt, 4);
+  for (int seg = 0; seg < 4; seg++) {
+    for (int i = 0; i < 20; i++) {
+      int n = seg * 20 + i;
+      h.index(flatdoc("id", std::to_string(n), "foo_w", n == 39 ? "apple banana" : n % 3 == 0 ? "apple" : "pear",
+                      "embedding_v", std::vector<float>{(float)n, 0.0f, 0.0f, 0.0f}));
+    }
+    h.commit();
+  }
+  h.deleteByIds(std::vector<std::string>{"21", "42"}, UpdateMessage::COMMIT);
+  ASSERT_EQ(4u, h.getIndexWriter()->snapshots.readers.getReader()->segments().size());
+
+  auto run = [&](bool parallel) {
+    auto* req = LocalReq::create(luxirNode->getSearchEngine());
+    auto& cur = req->collection("main").topDocs("q");
+    cur.getScores().limit(10).countLimit().fields({"id"});
+    cur.rawQuery() = qb::boolean(cur.mr(),
+        /*required=*/{qb::knn(cur.mr(), "embedding_v", {40.2f, 0.0f, 0.0f, 0.0f}, 6)},
+        /*optional=*/{}, /*prohibited=*/{qb::match(cur.mr(), "foo_w", "banana")},
+        /*filter=*/{qb::match(cur.mr(), "foo_w", "apple")});
+    req->execute(parallel);
+    auto out = std::make_pair(resultIds(*req), resultScores(*req));
+    req->done();
+    return out;
+  };
+  auto serial = run(false);
+  auto parallel = run(true);
+  ASSERT_EQ(serial.first.size(), 6u);
+  EXPECT_EQ(serial.first, parallel.first);
+  EXPECT_EQ(serial.second, parallel.second);
+  for (const auto& id : serial.first) {
+    EXPECT_EQ(std::stoi(id) % 3, 0) << id;
+    EXPECT_NE("39", id);
+  }
 }
 
 // Unfiltered queries on a segment with deletes use the rank-space liveness
@@ -6542,4 +6585,47 @@ TEST_F(KnnQueryTest, smallFieldsScanExactlyAndSmallSegmentsProbeMinimumLists) {
   EXPECT_EQ(run()->segmentWork[1].listSetups, 8);
   KnnQuery::tuning.segmentMinListScale = 0;
   EXPECT_LT(run()->segmentWork[1].listSetups, 8);
+}
+
+// The lazy coarse ranking must reproduce FAISS's full k = nlist quantizer
+// search exactly (distances and order, ties included), however far it has
+// been advanced.  Duplicate centroids force exact distance ties on both
+// FAISS result paths (heap below 100 lists, reservoir above).
+TEST(KnnCoarseRanking, lazyRankingMatchesFullQuantizerSearch) {
+  std::mt19937 rng(7);
+  std::uniform_real_distribution<float> uni(-1.0f, 1.0f);
+  for (int d : {8, 128, 768}) for (auto metric : {faiss::METRIC_L2, faiss::METRIC_INNER_PRODUCT}) {
+    for (int nlist : {1, 50, 300}) {
+      faiss::IndexFlat quantizer(d, metric);
+      std::vector<float> centroids;
+      for (int j = 0; j < nlist; j++) {
+        if (j % 3 == 2) {
+          std::vector<float> prev(centroids.end() - d, centroids.end());
+          centroids.insert(centroids.end(), prev.begin(), prev.end());
+        } else {
+          for (int c = 0; c < d; c++) centroids.push_back(uni(rng));
+        }
+      }
+      quantizer.add(nlist, centroids.data());
+      faiss::IndexIVFFlat ivf(&quantizer, d, (size_t)nlist, metric);
+      for (int q = 0; q < 5; q++) {
+        std::vector<float> query(d);
+        for (auto& x : query) x = uni(rng);
+        std::vector<faiss::idx_t> ids((size_t)nlist);
+        std::vector<float> dists((size_t)nlist);
+        quantizer.search(1, query.data(), nlist, dists.data(), ids.data());
+        auto ranking = KnnQuery::rankCentroids(ivf, query.data());
+        ASSERT_EQ(ranking.ranked, 0u) << "a flat quantizer ranks lazily";
+        ASSERT_EQ(ranking.entries.size(), (size_t)nlist);
+        for (size_t i = 0; i < (size_t)nlist; i++) {
+          ASSERT_TRUE(ranking.valid(i));
+          ASSERT_EQ(ranking.entries[i].listId, ids[i])
+              << "d " << d << " metric " << (int)metric << " nlist " << nlist << " rank " << i;
+          ASSERT_EQ(std::bit_cast<uint32_t>(ranking.entries[i].dist),
+                    std::bit_cast<uint32_t>(dists[i]));
+        }
+        EXPECT_FALSE(ranking.valid((size_t)nlist));
+      }
+    }
+  }
 }
