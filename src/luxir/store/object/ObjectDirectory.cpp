@@ -207,9 +207,10 @@ void ObjectDirectory::reject() { throw ReadOnlyError("object store is read-only"
 ObjectDirFactory::ObjectDirFactory(std::shared_ptr<ObjectStore> store, std::string backend, std::string nameSpace,
                                    std::string prefix, uint64_t maxWholeBytes, ObjectAccess access, std::stop_token stop,
                                    std::filesystem::path privateRoot, uint64_t mergeTailAllowance,
-                                   std::chrono::milliseconds uploadAge)
+                                   std::chrono::milliseconds uploadAge, uint64_t mergeStageAllowance)
     : store(std::move(store)), prefix(std::move(prefix)), identity{std::move(backend), std::move(nameSpace), "", ""},
-      maxWholeBytes(maxWholeBytes), access(access), stop(stop), mergeTailAllowance(mergeTailAllowance), uploadAge(uploadAge) {
+      maxWholeBytes(maxWholeBytes), access(access), stop(stop), mergeTailAllowance(mergeTailAllowance),
+      mergeStageAllowance(mergeStageAllowance), uploadAge(uploadAge) {
   if (!this->store || identity.backend.empty() || identity.nameSpace.empty() || !maxWholeBytes) {
     throw std::invalid_argument("object storage requires a transport, identity and positive whole-get limit");
   }

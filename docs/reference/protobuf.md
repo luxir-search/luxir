@@ -169,6 +169,7 @@ defaults and constraints are described in the comments and guides.
 - [`MultiVector`](#message-luxir.multivector)
 - [`NetworkInterfaceStats`](#message-luxir.networkinterfacestats)
 - [`NormalizerDef`](#message-luxir.normalizerdef)
+- [`ObjectMergeStageStats`](#message-luxir.objectmergestagestats)
 - [`OutcomeStats`](#message-luxir.outcomestats)
 - [`PhraseOptions`](#message-luxir.phraseoptions)
 - [`PhraseQuery`](#message-luxir.phrasequery)
@@ -1975,6 +1976,32 @@ Whole-value STRING normalization using a keyword input and only normalizing filt
 |---|---|---|---|---|
 | <a id="field-luxir.normalizerdef.filters"></a>[`filters`](#field-luxir.normalizerdef.filters) | 1 | [`AnalyzerComponent`](#message-luxir.analyzercomponent) | repeated |  |
 
+<a id="message-luxir.objectmergestagestats"></a>
+
+### luxir.ObjectMergeStageStats
+
+Node-wide input staging on a direct bucket writer.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.objectmergestagestats.limit_bytes"></a>[`limit_bytes`](#field-luxir.objectmergestagestats.limit_bytes) | 1 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.reserved_bytes"></a>[`reserved_bytes`](#field-luxir.objectmergestagestats.reserved_bytes) | 2 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.peak_reserved_bytes"></a>[`peak_reserved_bytes`](#field-luxir.objectmergestagestats.peak_reserved_bytes) | 3 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.staged"></a>[`staged`](#field-luxir.objectmergestagestats.staged) | 4 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.fallback_limit"></a>[`fallback_limit`](#field-luxir.objectmergestagestats.fallback_limit) | 5 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.fallback_busy"></a>[`fallback_busy`](#field-luxir.objectmergestagestats.fallback_busy) | 6 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.fallback_space"></a>[`fallback_space`](#field-luxir.objectmergestagestats.fallback_space) | 7 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.fallback_ram"></a>[`fallback_ram`](#field-luxir.objectmergestagestats.fallback_ram) | 8 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.failures"></a>[`failures`](#field-luxir.objectmergestagestats.failures) | 9 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.ranges"></a>[`ranges`](#field-luxir.objectmergestagestats.ranges) | 10 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.read_bytes"></a>[`read_bytes`](#field-luxir.objectmergestagestats.read_bytes) | 11 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.files"></a>[`files`](#field-luxir.objectmergestagestats.files) | 12 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.mismatches"></a>[`mismatches`](#field-luxir.objectmergestagestats.mismatches) | 13 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.busy_deferrals"></a>[`busy_deferrals`](#field-luxir.objectmergestagestats.busy_deferrals) | 14 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.cleanup_errors"></a>[`cleanup_errors`](#field-luxir.objectmergestagestats.cleanup_errors) | 15 | `uint64` | singular |  |
+
 <a id="message-luxir.outcomestats"></a>
 
 ### luxir.OutcomeStats
@@ -2983,6 +3010,7 @@ Which statistics to gather. The node scope (no collection, no tenant) always ret
 | <a id="field-luxir.statsresponse.object_upload_peak_tail_bytes"></a>[`object_upload_peak_tail_bytes`](#field-luxir.statsresponse.object_upload_peak_tail_bytes) | 20 | `uint64` | optional |  |
 | <a id="field-luxir.statsresponse.object_upload_flight_bytes"></a>[`object_upload_flight_bytes`](#field-luxir.statsresponse.object_upload_flight_bytes) | 21 | `uint64` | optional | Current and peak upload capacity charged through transfers and retries. |
 | <a id="field-luxir.statsresponse.object_upload_peak_flight_bytes"></a>[`object_upload_peak_flight_bytes`](#field-luxir.statsresponse.object_upload_peak_flight_bytes) | 22 | `uint64` | optional |  |
+| <a id="field-luxir.statsresponse.object_merge_stage"></a>[`object_merge_stage`](#field-luxir.statsresponse.object_merge_stage) | 23 | [`ObjectMergeStageStats`](#message-luxir.objectmergestagestats) | singular |  |
 | <a id="field-luxir.statsresponse.unclean_exit"></a>[`unclean_exit`](#field-luxir.statsresponse.unclean_exit) | 30 | [`UncleanExitStats`](#message-luxir.uncleanexitstats) | singular | Node scope only. Set when the previous process on this data directory did not shut down cleanly, until a later start follows a clean shutdown. |
 
 <a id="message-luxir.statstotals"></a>

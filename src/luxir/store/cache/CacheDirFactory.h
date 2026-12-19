@@ -21,6 +21,7 @@ public:
   std::shared_ptr<Directory> directory(StorageRoot root, std::string_view path, ViewOptions options = {}) override;
   std::string describe() const override;
   cache::CacheStats stats() const { return storage->engine()->stats(); }
+  uint64_t capacityBytes() const { return capacity; }
   uint64_t requestPinBytes() const { return pinLimit; }
   const std::shared_ptr<CacheStorage>& cacheStorage() const { return storage; }
 };

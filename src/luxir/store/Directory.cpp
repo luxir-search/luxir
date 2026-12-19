@@ -74,7 +74,10 @@ CopyPlan planCopy(uint64_t size, const ReadSource& src, uint64_t available) {
   }
 }
 
-bool copyDiskFull(const std::exception_ptr& error) {
+} // namespace
+
+bool isFileSpaceError(const std::exception_ptr& error) {
+  if (!error) return false;
   try { std::rethrow_exception(error); }
   catch (const FileSystemIOError& e) { return e.errorNumber == ENOSPC || e.errorNumber == EDQUOT; }
   catch (const std::filesystem::filesystem_error& e) {
@@ -84,6 +87,7 @@ bool copyDiskFull(const std::exception_ptr& error) {
   catch (...) { return false; }
 }
 
+namespace {
 void copyRanges(ReadSource& source, uint64_t size, const ReadContext& context,
                 CopyPlan plan, OutputStream& out, CopyStats& stats) {
   if (!plan.depth) return;
@@ -157,11 +161,14 @@ void copyRanges(ReadSource& source, uint64_t size, const ReadContext& context,
       }
     } catch (...) {
       auto failure = std::current_exception();
-      std::lock_guard lock(state.mutex);
-      if (!state.error) {
-        state.diskFull = writing && copyDiskFull(failure);
-        state.error = std::move(failure);
+      {
+        std::lock_guard lock(state.mutex);
+        if (!state.error) {
+          state.diskFull = writing && isFileSpaceError(failure);
+          state.error = std::move(failure);
+        }
       }
+      if (writing) Signal::emit("copyWriteFailed");
     }
   }
   if (state.error) std::rethrow_exception(state.error);

@@ -80,6 +80,7 @@ class ObjectDirFactory final : public DirectoryFactory {
   std::shared_ptr<ObjectRetirement> retirement;
   std::stop_token stop; // Lifetime cancellation for this object client view.
   uint64_t mergeTailAllowance;
+  uint64_t mergeStageAllowance;
   std::chrono::milliseconds uploadAge;
 
   std::string directoryPrefix(StorageRoot root, std::string_view path) const;
@@ -90,7 +91,8 @@ public:
                    std::string prefix = {}, uint64_t maxWholeBytes = defaultMaxWholeBytes,
                    ObjectAccess access = ObjectAccess::READ_ONLY, std::stop_token stop = {},
                    std::filesystem::path privateRoot = {}, uint64_t mergeTailAllowance = defaultObjectMergeTailBytes,
-                   std::chrono::milliseconds uploadAge = defaultObjectUploadMaxAge);
+                   std::chrono::milliseconds uploadAge = defaultObjectUploadMaxAge, uint64_t mergeStageAllowance = 0);
+  uint64_t mergeStageBytes() const { return mergeStageAllowance; }
   static constexpr std::string_view writerReservation = "BUCKET_OWNER";
   bool writesIndex() const { return access == ObjectAccess::WRITE; }
   void reservePrefix(std::string_view owner);

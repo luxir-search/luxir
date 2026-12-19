@@ -213,6 +213,9 @@ struct HandledUpdate {
 
 /// The IndexWriter is a level above Inverter & PostingsWriter that coordinates
 /// indexing activity for a single index / directory.
+class MergeStage;
+class MergeStagePool;
+
 class IndexWriter {
   // Set once when closing, never cleared.
   std::atomic<bool> closed = false;
@@ -282,6 +285,8 @@ public:
 
   Directory& dir;
   const std::chrono::milliseconds uploadAge; // Zero for backends without streaming uploads.
+  const std::shared_ptr<MergeStagePool> mergeStagePool; // Shared by the node's direct writers.
+  std::stop_source mergeStageStop; // Has no stop state when staging is disabled.
   std::unique_ptr<IndexRamBudget> privateIndexRamBudget;
   IndexRamBudget* indexRamBudget;
   StoredDictionaryRegistry storedDictionaries;
@@ -614,7 +619,8 @@ public:
   explicit IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Schema> schema = {},
                        IndexRamBudget* indexRamBudget = nullptr,
                        int mergeFactor = LogMergePolicy::DEFAULT_MERGE_FACTOR, std::string initialIncarnation = {},
-                       oneapi::tbb::task_arena* arena = nullptr, std::optional<WriterOpen> opened = {});
+                       oneapi::tbb::task_arena* arena = nullptr, std::optional<WriterOpen> opened = {},
+                       std::shared_ptr<MergeStagePool> stagePool = {});
   ~IndexWriter();
   void close();
 
@@ -934,6 +940,7 @@ private:
     bool sortPass = false;  // one segment, rewritten in the schema's index sort order
     bool reclaim = false;   // a delete-reclaim merge (_selectReclaimMergeLocked)
   };
+  void admitStage(MergeStage& stage, std::span<const MergeSource> sources);
   // Retry failed physical reads after the current counted opportunity drains.
   struct SelectionFailures {
     struct Probe { uint64_t id; bool timedRetry; };
@@ -966,10 +973,12 @@ private:
   // Caller must hold indexMutex.
   std::vector<SegInfo*> _selectReclaimMergeLocked();
   PolicyMergeSelection _admitPolicyProposalLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs,
-                                                  bool singleton, SelectionFailures& skipped, const MergeSourceSet** blockedInputs = nullptr);
+                                                  bool singleton, SelectionFailures& skipped, MergeStage& stage,
+                                                  const MergeSourceSet** blockedInputs = nullptr);
   // Asks the policy in segId order, excluding sets it hits that are stalled.
   // Caller must hold indexMutex.
-  std::optional<PolicyMergeSelection> _selectOrdinaryMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire, SelectionFailures& skipped);
+  std::optional<PolicyMergeSelection> _selectOrdinaryMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire,
+                                                                 SelectionFailures& skipped, MergeStage& stage);
   // Release the lock for inspection and reacquire it before returning.
   // A missing result means the captured input changed.
   std::optional<bool> inspectSortCandidate(std::unique_lock<std::mutex>& lock, SegInfo& seg,
@@ -982,7 +991,8 @@ private:
   // sortPassIdleMs, so a segment an ordinary merge is about to absorb is not
   // written twice; until then the timer below asks again. A segment can get
   // another pass when its live rows make more of the requested order attainable.
-  PolicyMergeSelection selectPolicyMerge(std::unique_lock<std::mutex>& lock, bool& retire, SelectionFailures& skipped);
+  PolicyMergeSelection selectPolicyMerge(std::unique_lock<std::mutex>& lock, bool& retire,
+                                        SelectionFailures& skipped, MergeStage& stage);
   std::vector<SegInfo*> selectForceMerge(std::unique_lock<std::mutex>& lock, size_t target, bool& retire);
   bool _sortPassQuietLocked();
   void _wakeQuietSortLocked();

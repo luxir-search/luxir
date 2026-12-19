@@ -2029,6 +2029,25 @@ message BucketCleanupStatus {
   string last_error = 3; // kept after a later success
 }
 
+// Node-wide input staging on a direct bucket writer.
+message ObjectMergeStageStats {
+  uint64 limit_bytes = 1;
+  uint64 reserved_bytes = 2;
+  uint64 peak_reserved_bytes = 3;
+  uint64 staged = 4;
+  uint64 fallback_limit = 5;
+  uint64 fallback_busy = 6;
+  uint64 fallback_space = 7;
+  uint64 fallback_ram = 8;
+  uint64 failures = 9;
+  uint64 ranges = 10;
+  uint64 read_bytes = 11;
+  uint64 files = 12;
+  uint64 mismatches = 13;
+  uint64 busy_deferrals = 14;
+  uint64 cleanup_errors = 15;
+}
+
 message StatsResponse {
   reserved 3, 6, 7;
   reserved "indexing_ram", "storage_ram", "big_buffer_ram";
@@ -2058,6 +2077,7 @@ message StatsResponse {
   // Current and peak upload capacity charged through transfers and retries.
   optional uint64 object_upload_flight_bytes = 21;
   optional uint64 object_upload_peak_flight_bytes = 22;
+  ObjectMergeStageStats object_merge_stage = 23;
   // Node scope only. Set when the previous process on this data directory did
   // not shut down cleanly, until a later start follows a clean shutdown.
   UncleanExitStats unclean_exit = 30;

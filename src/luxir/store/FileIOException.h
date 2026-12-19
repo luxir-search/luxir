@@ -25,6 +25,8 @@ public:
       : FileIOException(message), errorNumber(errorNumber) {}
 };
 
+bool isFileSpaceError(const std::exception_ptr& error);
+
 // The kernel reported EIO: unlike resource or permission failures, this
 // makes the file suspect even when no checksum could be computed.
 class FileEIOError : public FileIOException {

@@ -403,6 +403,7 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
       response.object_upload_peak_tail_bytes = uploads.peakTailBytes;
       response.object_upload_flight_bytes = uploads.flightBytes;
       response.object_upload_peak_flight_bytes = uploads.peakFlightBytes;
+      response.object_merge_stage = node.collections().objectMergeStageStats();
     }
     if (request.system || request.host) {
       gatherSystemStats(request.system ? &response.system.emplace() : nullptr,

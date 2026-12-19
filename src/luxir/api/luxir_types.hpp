@@ -963,6 +963,23 @@ struct UncleanExitStats {
   std::span<const InflightRequestStats> requests;
   uint32_t pid = 0;
 };
+struct ObjectMergeStageStats {
+  uint64_t limit_bytes = 0;
+  uint64_t reserved_bytes = 0;
+  uint64_t peak_reserved_bytes = 0;
+  uint64_t staged = 0;
+  uint64_t fallback_limit = 0;
+  uint64_t fallback_busy = 0;
+  uint64_t fallback_space = 0;
+  uint64_t fallback_ram = 0;
+  uint64_t failures = 0;
+  uint64_t ranges = 0;
+  uint64_t read_bytes = 0;
+  uint64_t files = 0;
+  uint64_t mismatches = 0;
+  uint64_t busy_deferrals = 0;
+  uint64_t cleanup_errors = 0;
+};
 struct StatsResponse {
   std::optional<StatsTotals> totals;
   std::span<const CollectionStats> collections;
@@ -980,6 +997,7 @@ struct StatsResponse {
   std::optional<uint64_t> object_upload_peak_tail_bytes;
   std::optional<uint64_t> object_upload_flight_bytes;
   std::optional<uint64_t> object_upload_peak_flight_bytes;
+  std::optional<ObjectMergeStageStats> object_merge_stage;
   std::optional<UncleanExitStats> unclean_exit;
 };
 struct CacheControlRequest {

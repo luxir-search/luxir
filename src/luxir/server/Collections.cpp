@@ -3,6 +3,7 @@
 
 #include "Collections.h"
 #include "BucketSyncer.h"
+#include "luxir/index/MergeStage.h"
 #include "luxir/reader/Postings.h"
 #include <format>
 #include <thread>
@@ -33,6 +34,11 @@
 #include <thread>
 
 namespace luxir {
+
+std::optional<api::ObjectMergeStageStats> Collections::objectMergeStageStats() const {
+  if (!mergeStagePool) return {};
+  return mergeStagePool->stats();
+}
 
 static constexpr std::string_view DELETING_REASON = "being deleted";
 
@@ -198,11 +204,16 @@ Collections::Collections(const LuxirConfig& config, std::string lifetime, Collec
   for (const auto& reader : readers) reader.rejectUnknown();
   auto* objectStore = factory->find<ObjectDirFactory>();
   if (objectStore) {
-    if ((!config.read_only && !objectStore->writesIndex()) || !factory->find<CacheDirFactory>()) {
+    auto* cache = factory->find<CacheDirFactory>();
+    if ((!config.read_only && !objectStore->writesIndex()) || !cache) {
       throw std::invalid_argument("object storage requires the cache layer and read-only mode or s3.write=true");
     }
     if (verifyOnOpen || config.store.scrub_interval_s) {
       throw std::invalid_argument("full verification and scrub are unavailable on object storage");
+    }
+    if (objectStore->writesIndex()) {
+      auto scratch = factory->directory(StorageRoot::NODE_PRIVATE, "")->privateTemps;
+      mergeStagePool = std::make_shared<MergeStagePool>(objectStore->mergeStageBytes(), cache->capacityBytes(), scratch);
     }
   }
   if (config.store.checked_dir.sync != "off") {
@@ -844,7 +855,7 @@ std::shared_ptr<Collection> Collections::initWriter(const CollectionId& name, st
   }
   col->shard->iw = std::make_shared<IndexWriter>(*col->shard->snapshots,
     std::move(initialSchema), &indexRamBudget,
-    config.index.merge_factor, creating ? selected : std::string{}, &arena, std::move(opened));
+    config.index.merge_factor, creating ? selected : std::string{}, &arena, std::move(opened), mergeStagePool);
   col->shard->iw->onSuperseded = storage.supersededLogger(selected);
   col->shard->iw->metrics = metrics;
   col->shard->iw->collectionMetrics = col->metrics;

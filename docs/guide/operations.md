@@ -162,6 +162,26 @@ Set `s3.merge-tail-bytes` to adjust the per-merge stream limit (default 128 MiB)
 The option controls parallelism. Node stats and Prometheus gauges report
 current and peak retained tail bytes and upload flight bytes.
 
+Set `--store.option s3.merge-stage-bytes=4GiB` on a direct writer to let
+merges copy all numbered input files to local scratch and read them through
+mmap. The default of zero uses the range cache. The allowance is shared by
+the node. Leave disk space for sort and postings spills and other scratch
+users. Use a disk-backed scratch path. On tmpfs, staged files can consume RAM
+outside the indexing budget, so leave this option at zero there.
+
+An automatic merge defers when another merge holds the allowance and retries
+selection after a short delay. A forced merge uses the cache in that case.
+Inputs larger than the allowance and insufficient scratch or copy RAM also
+use the cache. Node stats and Prometheus report reservations, copy work,
+fallbacks, and deferrals. A restart clears abandoned private staging files.
+Merge selection can still read through the range cache before staging begins.
+
+With a full copy grant, each numbered input uses one HEAD and an 8 MiB GET
+per range, with up to four ranges in flight. Set `s3.timeout-ms` for the
+slowest expected transfer including queueing and retries. At 0.5 MiB/s
+aggregate, four 8 MiB ranges need 64 seconds before queueing. The default
+60-second timeout can expire and a later merge retry can download bytes again.
+
 Give the writer `s3:AbortMultipartUpload` as well as the permissions for
 conditional writes, reads, listing and deletion. Configure an S3
 `AbortIncompleteMultipartUpload` lifecycle rule for the writer's prefix.

@@ -1,8 +1,10 @@
 // Copyright 2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "luxir/store/cache/CacheDirFactory.h"
+#include "luxir/server/Stats.h"
+#include "luxir/server/Prometheus.h"
 #include "luxir/util/Signal.h"
-#include "test/BucketTestUtils.h"
+#include "test/ColdMergeFixture.h"
 #include "test/CollectionHelper.h"
 #include "test/QueryBuild.h"
 #include "test/SignalGate.h"
@@ -17,23 +19,76 @@ namespace {
 using namespace bucket_test;
 using Mode = LuxirNode::Mode;
 using Clock = std::chrono::steady_clock;
-constexpr uint64_t MiB = 1 << 20;
 
-struct ColdMergeBucket {
-  S3Options options = testS3Options();
-  S3ObjectStore origin;
-  std::string prefix = "cold-merge-" + newUuid() + '/';
-  S3FaultProxy proxy;
+void checkStageReads(const InputInventory& inputs, std::span<const S3FaultProxy::Request> trace) {
+  std::map<std::string_view, std::vector<S3FaultProxy::Request::Range>> ranges;
+  std::map<std::string_view, size_t> heads;
+  for (const auto& req : trace) {
+    auto path = std::string_view(req.path);
+    if (!path.starts_with(inputs.tree)) continue;
+    auto name = path.substr(inputs.tree.size());
+    auto file = inputs.files.find(name);
+    if (file == inputs.files.end() || !numbered(file->second)) continue;
+    if (req.method == "HEAD") {
+      EXPECT_EQ(200u, req.upstreamStatus);
+      ++heads[name];
+    }
+    if (req.method == "GET") {
+      ASSERT_EQ(206u, req.upstreamStatus);
+      ASSERT_TRUE(req.range);
+      ranges[name].push_back(*req.range);
+    }
+  }
+  constexpr uint64_t width = 8 * MiB;
+  for (const auto& [name, file] : inputs.files) {
+    if (!numbered(file)) continue;
+    SCOPED_TRACE(name);
+    EXPECT_EQ(1u, heads[name]);
+    auto& reads = ranges[name];
+    ASSERT_EQ(1 + (file.bytes - 1) / width, reads.size());
+    std::ranges::sort(reads, {}, &S3FaultProxy::Request::Range::offset);
+    for (size_t i = 0; i < reads.size(); ++i) {
+      EXPECT_EQ(i * width, reads[i].offset);
+      EXPECT_EQ(std::min(width, file.bytes - i * width), reads[i].length);
+    }
+  }
+}
 
-  ColdMergeBucket() : origin(options), proxy(options.endpoint) {}
-  ~ColdMergeBucket() { clean(origin, prefix); }
+struct MergeWindow {
+  ColdMergeBucket& bucket;
+  IndexWriter& writer;
+  CacheDirFactory& cache;
+  size_t first = 0, last = 0;
+  cache::CacheStats before, after;
 
-  LuxirConfig config(const Temp& scratch, uint64_t cacheBytes) {
-    auto config = directWriterConfig(scratch.path, prefix, proxy.endpoint());
-    config.store.options["cache"]["bytes"] = std::to_string(cacheBytes);
-    config.index.merge_factor = 1000; // Suppress automatic merges during ingest and cold open.
-    config.index.max_inverter_ram_mb = 256;
-    return config;
+  MergeWindow(ColdMergeBucket& bucket, LuxirNode& node, IndexWriter& writer)
+      : bucket(bucket), writer(writer), cache(*node.collections().storage().find<CacheDirFactory>()) {
+    Signal::listen("mergeStart", [this](void*, void*, void*) -> void* {
+      first = this->bucket.proxy.requests();
+      before = cache.stats();
+      return nullptr;
+    });
+    Signal::listen("mergeInputDone", [this](void* owner, void*, void*) -> void* {
+      if (owner == &this->writer) {
+        last = this->bucket.proxy.requests();
+        after = cache.stats();
+      }
+      return nullptr;
+    });
+  }
+  ~MergeWindow() {
+    writer.testDrain();
+    Signal::unlisten("mergeStart");
+    Signal::unlisten("mergeInputDone");
+  }
+  void check(const InputInventory& inputs) const {
+    ASSERT_GT(last, first);
+    auto trace = bucket.proxy.trace();
+    checkStageReads(inputs, std::span(trace).subspan(first, last - first));
+    EXPECT_EQ(before.fetches, after.fetches);
+    EXPECT_EQ(before.fetchBytes, after.fetchBytes);
+    EXPECT_EQ(before.admissionFailures, after.admissionFailures);
+    EXPECT_LE(after.residentBytes, before.residentBytes);
   }
 };
 
@@ -57,24 +112,45 @@ TEST(DirectWriterTest, VersityColdMergeMatchesFilesystem) {
   if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
   ColdMergeBucket bucket;
   Temp warmScratch, coldScratch, localScratch;
+  InputInventory inputs;
   {
     LuxirNode writer(bucket.config(warmScratch, 64 * MiB), Mode::PULL);
-    ASSERT_NO_FATAL_FAILURE(buildMergeCorpus(writer, MergeCorpus::SMALL));
+    ASSERT_NO_FATAL_FAILURE(buildMergeCorpus(writer, MergeCorpus::SMALL, 0, "main", true));
+    inputs = inputInventory(writer, bucket.options.bucket, bucket.prefix);
   }
   LuxirConfig localConfig;
   localConfig.store.backend = "fs";
   localConfig.store.data_dir = localScratch.path;
   localConfig.index.merge_factor = 1000;
   LuxirNode local(localConfig, Mode::PULL);
-  ASSERT_NO_FATAL_FAILURE(buildMergeCorpus(local, MergeCorpus::SMALL));
+  ASSERT_NO_FATAL_FAILURE(buildMergeCorpus(local, MergeCorpus::SMALL, 0, "main", true));
   ASSERT_TRUE(forceMerge(local).success);
 
-  LuxirNode cold(bucket.config(coldScratch, 64 * MiB), Mode::PULL);
+  auto allowance = numberedBytes(inputs);
+  LuxirNode cold(bucket.config(coldScratch, 64 * MiB, allowance), Mode::PULL);
   auto index = CollectionHelper(cold).getIndexWriter();
+  MergeWindow window(bucket, cold, *index);
   ASSERT_EQ(3u, index->stats(false, false).segments);
   auto before = bucket.proxy.requests();
   auto result = forceMerge(cold);
   ASSERT_TRUE(result.success) << result.error_code << " " << result.error_message;
+  index->testDrain();
+  window.check(inputs);
+  api::StatsResponse stats;
+  std::pmr::monotonic_buffer_resource memory;
+  gatherStats(cold, {}, stats, memory);
+  ASSERT_TRUE(stats.object_merge_stage);
+  EXPECT_EQ(1u, stats.object_merge_stage->staged);
+  EXPECT_EQ(allowance, stats.object_merge_stage->peak_reserved_bytes);
+  EXPECT_EQ(0u, stats.object_merge_stage->reserved_bytes);
+  EXPECT_EQ(allowance, stats.object_merge_stage->read_bytes);
+  std::string json;
+  ASSERT_TRUE(api::write_json(stats, json));
+  EXPECT_TRUE(json.contains("\"object_merge_stage\""));
+  EXPECT_TRUE(json.contains("\"read_bytes\""));
+  auto prometheus = renderPrometheus(stats);
+  EXPECT_TRUE(prometheus.contains("luxir_object_merge_stage_staged_total 1"));
+  EXPECT_TRUE(prometheus.contains(std::format("luxir_object_merge_stage_limit_bytes {}", allowance)));
   EXPECT_EQ(1u, index->stats(false, false).segments);
   EXPECT_TRUE(std::ranges::any_of(bucket.proxy.trace() | std::views::drop(before),
       [](const auto& request) { return request.range.has_value(); }));
@@ -91,7 +167,7 @@ TEST(DirectWriterTest, VersityColdMergeMatchesFilesystem) {
 TEST(DirectWriterTest, VersityCacheLimitedMergeWaitsForInputChange) {
   if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
   ColdMergeBucket bucket;
-  Temp warm, cold, larger;
+  Temp warm, cold, smallerAllowance, larger;
   InputInventory inputs;
   {
     LuxirNode writer(bucket.config(warm, 64 * MiB), Mode::PULL);
@@ -99,7 +175,7 @@ TEST(DirectWriterTest, VersityCacheLimitedMergeWaitsForInputChange) {
     inputs = inputInventory(writer, bucket.options.bucket, bucket.prefix);
   }
   ASSERT_GT(inputs.largestRun, 2 * MiB);
-  SignalGate starts("mergeStart");
+  SignalGate starts("mergeStart"), stageReads("mergeStageCopy");
   {
     LuxirNode writer(bucket.config(cold, 2 * MiB), Mode::PULL);
     CollectionHelper helper(writer);
@@ -116,13 +192,16 @@ TEST(DirectWriterTest, VersityCacheLimitedMergeWaitsForInputChange) {
     auto failure = index->testLastMergeFailure();
     ASSERT_TRUE(failure);
     EXPECT_NE(std::string::npos, failure->message.find("cache full"));
+    EXPECT_TRUE(failure->message.contains("staging=disabled"));
     auto parked = bucket.proxy.requests();
     select();
     select();
     EXPECT_FALSE(poll([&] { return starts.calls().size() > 1; }, 1s));
     auto trace = bucket.proxy.trace();
-    auto attempted = inputReads(inputs, std::span(trace).subspan(first, parked - first));
+    auto attemptedRequests = std::span(trace).subspan(first, parked - first);
+    auto attempted = inputReads(inputs, attemptedRequests);
     EXPECT_GT(attempted.total.getBytes, 0u);
+    EXPECT_TRUE(stageReads.calls().empty());
     auto blocked = inputReads(inputs, std::span(trace).subspan(parked));
     EXPECT_EQ(0u, blocked.total.gets());
     EXPECT_EQ(0u, blocked.total.getBytes);
@@ -137,11 +216,40 @@ TEST(DirectWriterTest, VersityCacheLimitedMergeWaitsForInputChange) {
     ASSERT_EQ(3u, starts.calls().size());
     EXPECT_EQ(23u, index->stats(false, false).liveDocs);
   }
+  {
+    uint64_t size = numberedBytes(inputs);
+    LuxirNode writer(bucket.config(smallerAllowance, 2 * MiB, size - 1), Mode::PULL);
+    auto index = CollectionHelper(writer).getIndexWriter();
+    index->setMergeFactor(3);
+    index->testDrain();
+    auto failure = index->testLastMergeFailure();
+    ASSERT_TRUE(failure);
+    EXPECT_TRUE(failure->message.contains("staging=limit"));
+    auto parked = bucket.proxy.requests();
+    index->setMergeFactor(1000);
+    index->testDrain();
+    index->setMergeFactor(3);
+    index->testDrain();
+    auto trace = bucket.proxy.trace();
+    EXPECT_EQ(0u, inputReads(inputs, std::span(trace).subspan(parked)).total.gets());
+    auto result = forceMerge(writer);
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ("cache_memory_limit", result.error_code);
+    EXPECT_TRUE(result.error_message.contains("staging=limit")) << result.error_message;
+    EXPECT_TRUE(result.error_message.contains("cache.bytes=2097152"));
+    EXPECT_TRUE(result.error_message.contains(std::format("stage_input_bytes={}", size)));
+    auto stats = writer.collections().objectMergeStageStats().value();
+    EXPECT_EQ(2u, stats.fallback_limit);
+    EXPECT_EQ(0u, stats.ranges);
+    EXPECT_EQ(0u, stats.reserved_bytes);
+    EXPECT_TRUE(stageReads.calls().empty());
+    EXPECT_EQ(3u, CollectionHelper(writer).durableSegmentCount());
+  }
   LuxirNode writer(bucket.config(larger, 64 * MiB), Mode::PULL);
   auto index = CollectionHelper(writer).getIndexWriter();
   index->setMergeFactor(3);
   index->testDrain();
-  EXPECT_EQ(4u, starts.calls().size());
+  EXPECT_EQ(6u, starts.calls().size());
   EXPECT_EQ(1u, index->stats(false, false).segments);
   EXPECT_EQ(23u, index->stats(false, false).liveDocs);
 }
@@ -158,10 +266,10 @@ void printReads(const InputReads& reads) {
 }
 
 std::optional<bool> measure(ColdMergeBucket& bucket, const InputInventory& inputs, uint64_t budget,
-                            std::string_view label, bool automatic = false) {
+                            std::string_view label, uint64_t stageBytes, bool automatic = false) {
   Temp scratch;
   auto open = bucket.proxy.counts();
-  LuxirNode cold(bucket.config(scratch, budget), Mode::PULL);
+  LuxirNode cold(bucket.config(scratch, budget, stageBytes), Mode::PULL);
   auto opened = bucket.proxy.counts();
   auto index = CollectionHelper(cold).getIndexWriter();
   auto* cache = cold.collections().storage().find<CacheDirFactory>();
@@ -173,6 +281,8 @@ std::optional<bool> measure(ColdMergeBucket& bucket, const InputInventory& input
   std::mutex mutex;
   std::vector<size_t> starts;
   size_t selection = 0;
+  size_t mergeFirst = 0, mergeLast = 0;
+  cache::CacheStats beforeMerge, afterMerge;
   Signal::listen("mergeSelection", [&](void* owner, void*, void*) -> void* {
     if (owner == index.get()) {
       const std::lock_guard lock(mutex);
@@ -183,6 +293,16 @@ std::optional<bool> measure(ColdMergeBucket& bucket, const InputInventory& input
   Signal::listen("mergeStart", [&](void*, void*, void*) -> void* {
     const std::lock_guard lock(mutex);
     starts.push_back(selection);
+    mergeFirst = bucket.proxy.requests();
+    beforeMerge = cache->stats();
+    return nullptr;
+  });
+  Signal::listen("mergeInputDone", [&](void* owner, void*, void*) -> void* {
+    if (owner == index.get()) {
+      const std::lock_guard lock(mutex);
+      mergeLast = bucket.proxy.requests();
+      afterMerge = cache->stats();
+    }
     return nullptr;
   });
   auto stop = scope_guard([&] {
@@ -190,6 +310,7 @@ std::optional<bool> measure(ColdMergeBucket& bucket, const InputInventory& input
     index->testDrain();
     Signal::unlisten("mergeSelection");
     Signal::unlisten("mergeStart");
+    Signal::unlisten("mergeInputDone");
   });
   auto metrics = [&] { return index->metrics->counts().activities[metricActivity(MetricStage::MERGE)]; };
   auto before = cache->stats();
@@ -202,6 +323,7 @@ std::optional<bool> measure(ColdMergeBucket& bucket, const InputInventory& input
     std::this_thread::sleep_until(start + 5s);
   } else {
     forced = forceMerge(cold);
+    index->testDrain();
   }
   auto seconds = std::chrono::duration<double>(Clock::now() - start).count();
   auto [trace, attempts] = [&] {
@@ -215,8 +337,8 @@ std::optional<bool> measure(ColdMergeBucket& bucket, const InputInventory& input
   if (automatic) index->setMergeFactor(1000);
   auto reads = inputReads(inputs, std::span(trace).subspan(first));
   auto failed = (size_t)MetricOutcome::ERROR;
-  std::cout << std::format("\n{}{}: cache {} bytes, largest {} run {} bytes, reopen GETs {} HEADs {}\n",
-                           label, automatic ? " automatic" : "", budget, inputs.largestKind, inputs.largestRun,
+  std::cout << std::format("\n{}{}: cache {} stage {} bytes, largest {} run {} bytes, reopen GETs {} HEADs {}\n",
+                           label, automatic ? " automatic" : "", budget, stageBytes, inputs.largestKind, inputs.largestRun,
                            opened.gets - open.gets, opened.heads - open.heads);
   if (!automatic) printReads(reads);
   std::cout << std::format("Wall {:.3f} s, completed merge work {:.3f} s, starts {}, merge errors {}, segments {}, active merges {}\n",
@@ -254,6 +376,29 @@ std::optional<bool> measure(ColdMergeBucket& bucket, const InputInventory& input
     std::cout << std::format("Client: {} {}\n", forced->success ? "success" : forced->error_code, forced->error_message);
     EXPECT_EQ(1u, attempts.size());
     EXPECT_EQ(forced->success ? 1u : 8u, stats.segments);
+    if (stageBytes && forced->success) {
+      EXPECT_GT(mergeLast, mergeFirst);
+      if (mergeLast > mergeFirst) {
+        checkStageReads(inputs, std::span(trace).subspan(mergeFirst, mergeLast - mergeFirst));
+        auto selected = inputReads(inputs, std::span(trace).subspan(first, mergeFirst - first));
+        auto merged = inputReads(inputs, std::span(trace).subspan(mergeFirst, mergeLast - mergeFirst));
+        auto published = inputReads(inputs, std::span(trace).subspan(mergeLast));
+        std::cout << std::format("Selection/staging/publication input GETs {}/{}/{}, HEADs {}/{}/{}; "
+                                 "merge cache deltas fetch {} bytes {} failures {} resident {} -> {}\n",
+                                 selected.total.gets(), merged.total.gets(), published.total.gets(),
+                                 selected.heads, merged.heads, published.heads,
+                                 afterMerge.fetches - beforeMerge.fetches, afterMerge.fetchBytes - beforeMerge.fetchBytes,
+                                 afterMerge.admissionFailures - beforeMerge.admissionFailures,
+                                 beforeMerge.residentBytes, afterMerge.residentBytes);
+        EXPECT_EQ(beforeMerge.fetches, afterMerge.fetches);
+        EXPECT_EQ(beforeMerge.fetchBytes, afterMerge.fetchBytes);
+        EXPECT_EQ(beforeMerge.admissionFailures, afterMerge.admissionFailures);
+        EXPECT_LE(afterMerge.residentBytes, beforeMerge.residentBytes);
+      }
+      Temp reopen;
+      LuxirNode reader(bucket.config(reopen, budget), Mode::PULL);
+      EXPECT_EQ(1u, CollectionHelper(reader).durableSegmentCount());
+    }
   }
   if (failure) {
     std::cout << std::format("Worker phase {}: {}\n", failure->phase, failure->message);
@@ -266,22 +411,25 @@ TEST(DirectWriterTest, VersityColdMergeMeasurement) {
   for (auto corpus : {MergeCorpus::STORED, MergeCorpus::POSTINGS}) {
     std::cout << "\nCorpus " << (corpus == MergeCorpus::STORED ? "stored" : "postings") << '\n';
     for (std::string_view label : {"roomy", "quarter", "below-run"}) {
-      SCOPED_TRACE(label);
-      ColdMergeBucket bucket;
-      InputInventory inputs;
-      {
-        Temp scratch;
-        LuxirNode warm(bucket.config(scratch, 256 * MiB), Mode::PULL);
-        ASSERT_NO_FATAL_FAILURE(buildMergeCorpus(warm, corpus));
-        inputs = inputInventory(warm, bucket.options.bucket, bucket.prefix);
+      for (bool stage : {false, true}) {
+        SCOPED_TRACE(std::format("{} stage={}", label, stage));
+        ColdMergeBucket bucket;
+        InputInventory inputs;
+        {
+          Temp scratch;
+          LuxirNode warm(bucket.config(scratch, 256 * MiB), Mode::PULL);
+          ASSERT_NO_FATAL_FAILURE(buildMergeCorpus(warm, corpus));
+          inputs = inputInventory(warm, bucket.options.bucket, bucket.prefix);
+        }
+        ASSERT_GT(inputs.largestRun, MiB);
+        uint64_t budget = label == "roomy" ? inputs.bytes * 2 :
+                          label == "quarter" ? inputs.bytes / 4 : std::min(2 * MiB, inputs.largestRun * 3 / 4);
+        auto allowance = stage ? (corpus == MergeCorpus::STORED ? 256 * MiB : 64 * MiB) : 0;
+        auto success = measure(bucket, inputs, budget, label, allowance);
+        ASSERT_TRUE(success);
+        ASSERT_TRUE((!stage && label != "roomy") || *success);
+        if (!*success) measure(bucket, inputs, budget, label, 0, true);
       }
-      ASSERT_GT(inputs.largestRun, MiB);
-      uint64_t budget = label == "roomy" ? inputs.bytes * 2 :
-                        label == "quarter" ? inputs.bytes / 4 : std::min(2 * MiB, inputs.largestRun * 3 / 4);
-      auto success = measure(bucket, inputs, budget, label);
-      ASSERT_TRUE(success);
-      ASSERT_TRUE(label != "roomy" || *success);
-      if (!*success) measure(bucket, inputs, budget, label, true);
     }
   }
 }

@@ -1,12 +1,13 @@
 # Storage and Object Stores
 
 Status: steps 1 and 2 below are built. Steps 3 and 4 work and are
-experimental: a writer copies its commits to a bucket, and read-only nodes
-serve from it through a cache ([operations
-guide](../guide/operations.md#bucket-sync-experimental)). Followers do not
-replicate from a bucket yet, and a writer needs all of its files locally. This
-page records the plan and the contract that further work has to keep, so that
-contributions can be checked against it.
+experimental. A [syncing writer](../guide/operations.md#bucket-sync-experimental)
+keeps its index locally and copies commits to a bucket. A
+[direct S3 writer](../guide/operations.md#direct-s3-writer-experimental)
+keeps its index in the bucket and needs only local scratch. Read-only
+nodes serve bucket snapshots through a cache. Replication followers
+currently copy from a writer. This page records the storage plan and the
+contract for publication and reads.
 
 ## Roadmap
 
@@ -29,9 +30,9 @@ Bucket sync and direct S3 writing use the same layout in the store.
 
 - The store has the layout of a data directory: `t/<tenant>/CATALOG`, and
   `t/<tenant>/i/<incarnation>/` with the files of one collection.
-- Data files and commit manifests are immutable and keep the names they have on
-  the writer's disk. An incarnation never uses a name for two contents, and an
-  upload only creates: it never replaces an object.
+- Data files and commit manifests are immutable. Bucket sync preserves their
+  local names. An incarnation uses each name for one content, and uploads
+  create objects under fresh names.
 - Two control objects are overwritten, always by a conditional write against
   the version last read. `STATE` names the current manifest of an incarnation
   and carries a revision. `CATALOG` maps collection names to incarnations.
@@ -81,6 +82,18 @@ same reclaim path immediately. A flush finishes private files. Commit
 publishes the manifest and then conditionally advances STATE. A superseded
 writer stops accepting writes and cancels its uploads. Snapshot retention
 and local file handles defer deletion of retired files.
+
+With staging enabled on a direct writer, merge admission reserves the
+physical bytes of the admitted numbered input files from one node
+allowance. Automatic and forced merges stage when they fit. When the
+allowance is busy, automatic merges defer and forced merges use the cache.
+Inputs larger than the usable allowance use the cache. The merge copies and
+verifies every input before opening private mmap cores. Live docs, source
+blobs, overlays and publication use their existing storage paths. Stage
+files are removed after the private cores are closed. A cleanup failure
+keeps those bytes charged and reduces the usable allowance until startup
+clears private scratch. A cache fallback proceeds even if removal of its
+incomplete stage fails.
 
 Restart loads the committed tip and can sweep unreferenced completed files
 from older writer epochs. It leaves incomplete multipart uploads to the
@@ -136,10 +149,11 @@ and a subsequent sync succeeds.
 
 ## Local storage and the cache
 
-Once a file is published, its local copy is a cache entry and can be
-evicted, since it can be fetched again by name and digest. Local storage on
-any node holds the files that are not published yet plus a cache of
-published files. For log-style data that rolls over to a new collection
+Proposed, not implemented for a writer that keeps a local copy: once a file
+is published, its local copy is a cache entry and can be evicted, since it
+can be fetched again by name and digest. Local storage on any node would
+then hold the files that are not published yet plus a cache of published
+files. For log-style data that rolls over to a new collection
 periodically, a writer keeps only the collection it is writing, and older
 collections are closed and read from the store, so its local storage scales
 with recent data rather than total history.
@@ -484,13 +498,13 @@ its catalog loaded and its data files closed. Planning and pruning work
 from the catalog, and a segment opens fully only when a query needs its
 data.
 
-### A writer over cold data (optional)
+### Local eviction for a syncing writer (proposed)
 
-Rolling over to new collections keeps the collection a writer is writing
-fully local, so most uses never need a writer over data it does not hold.
-That is needed only for one very large collection that keeps taking writes
-(see the open questions). A writer whose older segments are not local also
-needs:
+A syncing writer keeps its index locally today. One possible extension
+would let it evict older segments of a large collection that still accepts
+writes, using the bucket to recover those files. A direct S3 writer
+already keeps its authoritative files in the bucket and uses the cache
+and optional merge staging described above. Local eviction would need:
 
 - a merge policy that leaves old, large segments alone, or merges that fetch
   their inputs through the cache. A collection on remote storage defaults to

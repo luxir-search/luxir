@@ -34,13 +34,15 @@ FSFile::~FSFile() {
 
 FSDirectory::FSDirectory(const std::filesystem::path& path, std::filesystem::path root,
                      std::shared_ptr<ParentSync> parents,
-                     std::filesystem::path publishTemps, std::shared_ptr<FSReadContext> reads, ReadIdentity identity)
+                     std::filesystem::path publishTemps, std::shared_ptr<FSReadContext> reads, ReadIdentity identity,
+                     bool checkWriteback)
     : Directory(publishTemps.empty() ? std::filesystem::absolute(root.empty() ? path : root).lexically_normal() / "node/tmp"
                                      : std::move(publishTemps)),
       basePath_(std::filesystem::absolute(path).lexically_normal()),
       durabilityRoot(root.empty() ? basePath_ : std::filesystem::absolute(root).lexically_normal()),
       parents(std::move(parents)),
-      reads(reads ? std::move(reads) : std::make_shared<FSReadContext>()), identity(std::move(identity)) {
+      reads(reads ? std::move(reads) : std::make_shared<FSReadContext>()), identity(std::move(identity)),
+      checkWriteback(checkWriteback) {
   if (root.empty()) while (!std::filesystem::is_directory(durabilityRoot)) durabilityRoot = durabilityRoot.parent_path();
   if (this->identity.backend.empty()) {
     this->identity = {"fs", std::filesystem::weakly_canonical(basePath_).string(), "", ""};
@@ -51,11 +53,27 @@ FSDirectory::FSDirectory(const std::filesystem::path& path, std::filesystem::pat
 void FSDirectory::finishFile(File& file) {
   auto& fsFile = dynamic_cast<FSFile&>(file);
   fsFile.openFd(); // An empty file may not have flushed.
+  if (checkWriteback) {
+    if (::fsync(fsFile.fd) < 0) {
+      int error = errno;
+      throw FileSystemIOError("File writeback failed: " + fsFile.path.string() + ": " + strerror(error), error);
+    }
+    if (::close(std::exchange(fsFile.fd, -1)) < 0) {
+      int error = errno;
+      throw FileSystemIOError("File close failed: " + fsFile.path.string() + ": " + strerror(error), error);
+    }
+  }
   if (::link(fsFile.tempPath.c_str(), fsFile.path.c_str()) < 0) {
-    throw FileIOException("File install failed: " + fsFile.path.string() + ": " + strerror(errno));
+    int error = errno;
+    auto detail = "File install failed: " + fsFile.path.string() + ": " + strerror(error);
+    if (checkWriteback) throw FileSystemIOError(detail, error);
+    throw FileIOException(detail);
   }
   if (::unlink(fsFile.tempPath.c_str()) < 0) {
-    throw FileIOException("Cannot remove file temp: " + fsFile.tempPath.string() + ": " + strerror(errno));
+    int error = errno;
+    auto detail = "Cannot remove file temp: " + fsFile.tempPath.string() + ": " + strerror(error);
+    if (checkWriteback) throw FileSystemIOError(detail, error);
+    throw FileIOException(detail);
   }
   fsFile.tempPath.clear();
   fsFile.closeFd();

@@ -5,6 +5,7 @@
 #include "test/CollectionHelper.h"
 #include "test/ObjectQuery.h"
 #include "test/S3FaultProxy.h"
+#include "test/SignalGate.h"
 #include "luxir/store/ReadRound.h"
 #include "luxir/store/ReadScope.h"
 #include "luxir/store/StorageReadError.h"
@@ -312,12 +313,10 @@ TEST_F(S3VerifiedCopyTest, WriteFailureDrainsAndAReadFailureTakesPrecedenceOverD
   FSDirectory dest(scratch.path / "files", scratch.path, std::make_shared<FSDirectory::ParentSync>(), scratch.path / "tmp");
   for (auto [fd, failedRead] : {std::pair{full, false}, std::pair{full, true}, std::pair{readOnly, true}}) {
     SCOPED_TRACE(std::format("disk full {}, read failure {}", fd == full, failedRead));
-    std::promise<void> opened;
-    auto writing = opened.get_future();
+    SignalGate writeFailed("copyWriteFailed");
     Signal::listen("fsFileOpened", [&](void*, void* name, void* openedFd) -> void* {
       if (*(std::string_view*)name == "copy") {
         EXPECT_GE(::dup2(fd, *(int*)openedFd), 0);
-        opened.set_value();
       }
       return nullptr;
     });
@@ -329,8 +328,8 @@ TEST_F(S3VerifiedCopyTest, WriteFailureDrainsAndAReadFailureTakesPrecedenceOverD
     auto result = std::async(std::launch::async, [&] { return dest.copyFile(source, expected, "copy", context, grant, stats); });
     auto release = releaseOnExit();
     ASSERT_TRUE(waitForCache([&] { return proxy->pausedRequests() > paused; }));
-    ASSERT_EQ(std::future_status::ready, writing.wait_for(10s));
-    EXPECT_EQ(std::future_status::timeout, result.wait_for(25ms));
+    ASSERT_TRUE(writeFailed.wait());
+    EXPECT_EQ(std::future_status::timeout, result.wait_for(0s));
     release.func();
     try {
       result.get();

@@ -160,7 +160,8 @@ void registerBuiltinStorage(StorageRegistry& registry) {
     if (age <= 0 || age > INT32_MAX) ctx.params.fail("upload-max-age-ms", "must be a positive 32-bit integer");
     return std::make_unique<ObjectDirFactory>(store, "s3", store->nameSpace(), std::move(prefix),
         ObjectDirFactory::defaultMaxWholeBytes, ObjectAccess::WRITE, std::stop_token(), ctx.config.store.data_dir,
-        ctx.params.getBytes("merge-tail-bytes", defaultObjectMergeTailBytes), std::chrono::milliseconds(age));
+        ctx.params.getBytes("merge-tail-bytes", defaultObjectMergeTailBytes), std::chrono::milliseconds(age),
+        ctx.params.getBytes("merge-stage-bytes", 0));
   });
   registry.addBackend("shared_fs", [](const StorageContext& ctx) -> std::unique_ptr<DirectoryFactory> {
     if (!ctx.config.replication.source.empty()) throw std::invalid_argument("shared_fs cannot run as a follower");

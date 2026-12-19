@@ -200,7 +200,8 @@ IndexResult largeStoredBatch(LuxirNode& node, int first, int count, bool commit,
   return CollectionHelper(node).submit(update);
 }
 
-void buildMergeCorpus(LuxirNode& node, MergeCorpus corpus, int extraTerms) {
+void buildMergeCorpus(LuxirNode& node, MergeCorpus corpus, int extraTerms, std::string_view collection, bool sorted) {
+  CollectionHelper helper(node, collection);
   bool small = corpus == MergeCorpus::SMALL;
   bool postings = corpus == MergeCorpus::POSTINGS;
   SchemaBuilder schema;
@@ -227,7 +228,8 @@ void buildMergeCorpus(LuxirNode& node, MergeCorpus corpus, int extraTerms) {
   vector.column = true;
   vector.metric = api::VectorMetric::L2;
   vector.dims = 3;
-  schema.set(*node.getCollection("main"));
+  if (sorted) schema.indexSort("rank_i");
+  schema.set(helper.collection());
 
   static const ZipfText zipf;
   uint32_t random = 20261220;
@@ -251,18 +253,19 @@ void buildMergeCorpus(LuxirNode& node, MergeCorpus corpus, int extraTerms) {
       if (!postings) doc.push_back({"body_text", std::move(stored)});
       update.add(doc);
     }
-    auto result = CollectionHelper(node).submit(update.commit());
+    auto result = helper.submit(update.commit());
     ASSERT_TRUE(result.success) << result.error_message;
   }
 }
 
-IndexResult forceMerge(LuxirNode& node) {
+IndexResult forceMerge(LuxirNode& node, std::string_view collection) {
   CollectionHelper::UpdateBuilder update;
-  return CollectionHelper(node).submit(update.commit(true, 1));
+  return CollectionHelper(node, collection).submit(update.commit(true, 1));
 }
 
-InputInventory inputInventory(LuxirNode& writer, std::string_view bucket, std::string_view prefix) {
-  auto& snapshots = writer.getCollection("main")->getShard()->getSnapshots();
+InputInventory inputInventory(LuxirNode& writer, std::string_view bucket, std::string_view prefix,
+                              std::string_view collection) {
+  auto& snapshots = writer.getCollection(collection)->getShard()->getSnapshots();
   auto root = snapshots.snapshot();
   InputInventory out;
   out.tree = std::format("/{}/{}t/t0/i/{}/", bucket, prefix, root->id.incarnation);

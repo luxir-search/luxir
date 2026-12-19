@@ -547,6 +547,24 @@ std::string renderPrometheus(const api::StatsResponse& stats) {
     r.gauge("luxir_object_upload_peak_flight_bytes", "Peak direct writer upload capacity charged through retries.",
             (double)*stats.object_upload_peak_flight_bytes);
   }
+  if (stats.object_merge_stage) {
+    const auto& s = *stats.object_merge_stage;
+    r.gauge("luxir_object_merge_stage_limit_bytes", "Merge staging allowance.", (double)s.limit_bytes);
+    r.gauge("luxir_object_merge_stage_reserved_bytes", "Merge staging bytes reserved.", (double)s.reserved_bytes);
+    r.gauge("luxir_object_merge_stage_peak_reserved_bytes", "Peak merge staging bytes reserved.", (double)s.peak_reserved_bytes);
+    r.counter("luxir_object_merge_stage_staged_total", "Merge input sets staged.", (double)s.staged);
+    r.counter("luxir_object_merge_stage_fallback_limit_total", "Merge staging fallbacks over the allowance.", (double)s.fallback_limit);
+    r.counter("luxir_object_merge_stage_fallback_busy_total", "Forced merges falling back while staging is busy.", (double)s.fallback_busy);
+    r.counter("luxir_object_merge_stage_fallback_space_total", "Merge staging fallbacks for disk space.", (double)s.fallback_space);
+    r.counter("luxir_object_merge_stage_fallback_ram_total", "Merge staging fallbacks for copy RAM.", (double)s.fallback_ram);
+    r.counter("luxir_object_merge_stage_failures_total", "Failures before staged inputs reach the merge.", (double)s.failures);
+    r.counter("luxir_object_merge_stage_ranges_total", "Merge staging range requests.", (double)s.ranges);
+    r.counter("luxir_object_merge_stage_read_bytes_total", "Bytes read for merge staging.", (double)s.read_bytes);
+    r.counter("luxir_object_merge_stage_files_total", "Files installed for merge staging.", (double)s.files);
+    r.counter("luxir_object_merge_stage_mismatches_total", "Merge staging verification mismatches.", (double)s.mismatches);
+    r.counter("luxir_object_merge_stage_busy_deferrals_total", "Automatic merges deferred while staging is busy.", (double)s.busy_deferrals);
+    r.counter("luxir_object_merge_stage_cleanup_errors_total", "Failed merge staging directory removals.", (double)s.cleanup_errors);
+  }
   if (const auto& cleanup = stats.bucket_cleanup) {
     r.counter("luxir_bucket_cleanup_keys_removed_total", "Bucket keys removed by cleanup.", (double)cleanup->keys_removed);
     r.counter("luxir_bucket_cleanup_bytes_removed_total", "Bucket bytes removed by cleanup.", (double)cleanup->bytes_removed);

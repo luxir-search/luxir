@@ -23,8 +23,9 @@ void largeStoredSchema(LuxirNode& node);
 IndexResult largeStoredBatch(LuxirNode& node, int first, int count, bool commit, bool withNotes = true);
 
 enum class MergeCorpus { SMALL, STORED, POSTINGS };
-void buildMergeCorpus(LuxirNode& node, MergeCorpus corpus, int extraTerms = 0);
-IndexResult forceMerge(LuxirNode& node);
+void buildMergeCorpus(LuxirNode& node, MergeCorpus corpus, int extraTerms = 0, std::string_view collection = "main",
+                      bool sorted = false);
+IndexResult forceMerge(LuxirNode& node, std::string_view collection = "main");
 
 struct InputInventory {
   struct File { uint64_t bytes; std::string kind; };
@@ -35,7 +36,8 @@ struct InputInventory {
   std::string_view largestKind;
 };
 
-InputInventory inputInventory(LuxirNode& writer, std::string_view bucket, std::string_view prefix);
+InputInventory inputInventory(LuxirNode& writer, std::string_view bucket, std::string_view prefix,
+                              std::string_view collection = "main");
 
 struct InputReads {
   struct Kind {

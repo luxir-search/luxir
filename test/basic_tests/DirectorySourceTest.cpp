@@ -10,6 +10,7 @@
 #include "test/GatedStorage.h"
 #include "test/LuxirTest.h"
 #include "test/ReadSources.h"
+#include "test/CacheTestUtils.h"
 #include "test/ReferenceCacheCore.h"
 #include "test/StrictStorage.h"
 
@@ -122,6 +123,39 @@ TEST_F(DirectoryVerifiedCopyTest, GrantReducesDepthBeforeWidth) {
   RAMDir dest;
   EXPECT_THROW(dest.copyFile(source, expected, "copy", context, tooSmall, stats), ResourceExhaustedError);
   EXPECT_EQ(0u, source->snapshot().calls);
+  EXPECT_FALSE(dest.openFile("copy"));
+}
+
+TEST_F(DirectoryVerifiedCopyTest, InlineRefusalDrainsTheOtherSlot) {
+  std::string bytes(2 * copyWidth + 1, 'r');
+  auto expected = descriptor(bytes);
+  put(fs, expected.name, bytes);
+  auto gated = std::make_shared<GatedReadSource>(fs.openSource(expected.name));
+  auto source = std::make_shared<CountingReadSource>(gated);
+  auto grant = File::NORMAL_WRITE_BUFFER + 2 * (copyWidth + source->shape().queuedBytes);
+  RAMDir dest;
+  CopyStats stats;
+  auto result = std::async(std::launch::async, [&] { return dest.copyFile(source, expected, "copy", context, grant, stats); });
+  auto drain = scope_guard([&] {
+    gated->setEnqueueLimit(0);
+    for (auto ticket : gated->pending()) gated->complete(ticket);
+  });
+  ASSERT_TRUE(waitForCache([&] { return gated->pending().size() == 2; }));
+  auto tickets = gated->pending();
+  gated->setEnqueueLimit(0);
+  gated->complete(tickets.front());
+  ASSERT_TRUE(waitForCache([&] { return source->snapshot().calls == 3; }));
+  EXPECT_EQ(std::future_status::timeout, result.wait_for(0s));
+  gated->complete(tickets.back());
+  try {
+    result.get();
+    ADD_FAILURE() << "inline refusal succeeded";
+  } catch (const std::system_error& e) {
+    EXPECT_EQ(std::errc::resource_unavailable_try_again, e.code());
+  }
+  EXPECT_EQ(3u, stats.ranges);
+  EXPECT_EQ(2 * copyWidth, stats.readBytes);
+  EXPECT_EQ(0u, stats.files);
   EXPECT_FALSE(dest.openFile("copy"));
 }
 
