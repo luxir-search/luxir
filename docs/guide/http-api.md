@@ -266,7 +266,10 @@ Every failure has one shape, wherever it appears:
 ```
 
 `kind` classifies the failure and determines its HTTP status. `code` is the
-stable machine key; `message` is human-readable detail. `request_id` is echoed
+stable machine key; `message` is human-readable detail. Some errors also carry
+`fields`, an object of named string values that is part of the contract like
+`code` (for example the node a refused update should go to); it is absent when
+there are none. `request_id` is echoed
 when supplied in the body or as a URL parameter.
 
 | `kind` | HTTP status | Meaning |
@@ -274,7 +277,7 @@ when supplied in the body or as a URL parameter.
 | `invalid_request` | 400 (405 for `method_not_allowed`, 408 for `request_timeout`) | The request as written cannot be served. |
 | `not_found` | 404 | The route or the collection does not exist. |
 | `already_exists` | 409 | Creating a collection that already exists. |
-| `failed_precondition` | 403 (409 for `commit_incarnation_mismatch`) | The node's state forbids the operation, such as `--read-only`. |
+| `failed_precondition` | 403 (409 for `commit_incarnation_mismatch`, and for `not_writer` and `epoch_stale` from a storage plugin, see [Plugins](../dev/plugins.md#the-update-gate)) | The node's state forbids the operation, such as `--read-only`. |
 | `resource_exhausted` | 429 (413 for `request_too_large`) | A size or memory ceiling was exceeded. `memory_pressure` and `node_request_memory_exceeded` are transient and carry `Retry-After`. |
 | `unavailable` | 503 | The collection exists but cannot serve: it is being deleted or failed to load, or the node is buffering too many request bodies (`buffered_body_limit`, with `Retry-After`). |
 | `internal` | 500 | A server-side failure the request did not cause. |

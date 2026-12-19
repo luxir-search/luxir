@@ -139,8 +139,9 @@ public:
   // placeholder's reason, or a failure found while serving (a scrub mismatch).
   // A placeholder can update its reason after a failed open. On a writer the
   // first reason sticks and the IndexWriter fails too, so nothing
-  // more is read from or published over its files.
-  void fail(const std::string& reason);
+  // more is read from or published over its files. `superseded`: the writer
+  // failed because another took over (IndexWriter::wasSuperseded).
+  void fail(const std::string& reason, bool superseded = false);
   bool isFailed() const { return failed.load(std::memory_order_acquire); }
   // An unavailable entry: a failed load, delete or create, or a deletion in
   // progress. Resolution rejects it with `reason`.

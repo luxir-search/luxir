@@ -605,9 +605,10 @@ IndexWriter::~IndexWriter() {
   flushingInverters.clear();
 }
 
-void IndexWriter::fail(std::string reason) {
+void IndexWriter::fail(std::string reason, bool superseded) {
   std::lock_guard publicationLock(publicationMutex);
   if (failed.load(std::memory_order_acquire)) return;
+  if (superseded) supersededFailure.store(true, std::memory_order_release);
   LOG_ERROR("collection '{}': index writer failed: {}", logName, reason);
   failLocked(std::make_shared<const std::string>(std::move(reason)));
 }
@@ -618,6 +619,11 @@ void IndexWriter::latchFailureLocked(const std::shared_ptr<const std::string>& r
   failed.store(true, std::memory_order_release);
   if (mergeStagePool) mergeStageStop.request_stop();
   dir.stopWrites();
+}
+
+void IndexWriter::latchSupersededLocked(const std::shared_ptr<const std::string>& reason) noexcept {
+  supersededFailure.store(true, std::memory_order_release);
+  latchFailureLocked(reason);
 }
 
 void IndexWriter::failLocked(const std::shared_ptr<const std::string>& reason) noexcept {
@@ -2100,7 +2106,7 @@ std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
   std::unique_lock lock(publicationMutex);
   if (isClosed()) throw IndexWriterClosedError("index writer is closed");
   resolvePublicationLocked();
-  if (request && admissionStopped()) throw ReadOnlyError("collection no longer accepts updates on this node");
+  if (request) checkAdmission();
   auto previous = getSchema();
   auto schema = change(previous.get());
   if (!schema) throw std::invalid_argument("Schema change returned no schema");
@@ -4381,6 +4387,7 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
   manifestNames.push_back(Manifest::name(info.index_gen, info.writer_epoch));
   auto superseded = std::make_shared<const std::string>("index writer was superseded");
   auto failSuperseded = [&] {
+    supersededFailure.store(true, std::memory_order_release);
     failLocked(superseded);
     try { if (onSuperseded) onSuperseded(); } catch (...) {}
   };
@@ -4389,7 +4396,7 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
   try {
     Manifest::commit(dir, info.index_gen, *snapshot->bytes, info.writer_epoch);
     retainCandidate = true;
-    auto advance = writerState.advance(dir, tip, [&] { latchFailureLocked(superseded); });
+    auto advance = writerState.advance(dir, tip, [&] { latchSupersededLocked(superseded); });
     if (advance.notApplied) {
       retainCandidate = false;
       std::rethrow_exception(advance.notApplied);
@@ -4552,6 +4559,7 @@ void IndexWriter::failPublicationLocked(const std::exception_ptr& cause) {
   } catch (...) {}
   if (superseded) {
     LOG_WARN("collection '{}': index writer was superseded by another owner", logName);
+    supersededFailure.store(true, std::memory_order_release);
     failLocked(std::make_shared<const std::string>("index writer was superseded"));
     try { if (onSuperseded) onSuperseded(); } catch (...) {}
     return;
@@ -4570,7 +4578,7 @@ void IndexWriter::resolvePublicationLocked() {
   try {
     // Resumed: the swap either installs (now or by the earlier request) or
     // stays unknown; it never certifies non-application.
-    advance = writerState.advance(dir, pending.tip, [&] { latchFailureLocked(superseded); }, true);
+    advance = writerState.advance(dir, pending.tip, [&] { latchSupersededLocked(superseded); }, true);
     if (advance.notApplied) std::rethrow_exception(advance.notApplied);
   } catch (...) {
     auto cause = std::current_exception();

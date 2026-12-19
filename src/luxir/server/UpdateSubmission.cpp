@@ -25,10 +25,19 @@ void UpdateSubmission::parseJson(std::string_view json) {
 void submitUpdateMessage(LuxirNode& node, std::string_view tenant, std::unique_ptr<ProtoUpdateMessage> message,
                          InflightTransport transport) {
   if (node.readOnly()) throw ReadOnlyError("cannot update collections on a read-only node");
-  auto collection = node.getOrCreateCollection(LuxirNode::target(tenant, message->req->collection));
+  // The update gate first: a collection its writer failed on (superseded)
+  // answers the gate's refusal rather than unavailable. Then the writer
+  // precondition, also before resolution: a refused request creates nothing.
+  auto requested = LuxirNode::target(tenant, message->req->collection);
+  node.checkUpdate(requested);
+  node.checkWriterPrecondition(requested, message->req->writer_precondition);
+  auto collection = node.getOrCreateCollection(requested);
   message->target = collection->getId();
   message->track(node, transport);
   auto iw = collection->getShard()->requireIndexWriter();
+  // Again with the writer in hand: one opened since the check above must not
+  // take a request meant for its predecessor.
+  node.checkWriterPrecondition(requested, message->req->writer_precondition);
   message->prepare(*iw);
   if (!iw->submitUpdate(message.get())) throw std::runtime_error("update was not admitted");
   // The writer owns it now; it may already be done.

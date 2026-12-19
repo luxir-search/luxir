@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <atomic>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -151,6 +153,23 @@ private:
   // announcements, so a listing reads its tenant without visiting the others.
   std::mutex listingMutex;
   std::map<std::string, std::map<std::string, std::shared_ptr<Collection>>, std::less<>> listing;
+
+  // The update gate each writer asks when it admits an update request or a
+  // client schema change (IndexWriter::admissionCheck). LuxirNode installs
+  // its plugin states' PluginNodeState::checkUpdate here; the transports ask
+  // the states directly (LuxirNode::checkUpdate). Shared with the writers.
+  using UpdateGate = std::function<void(const CollectionId&)>;
+  struct UpdateGateSlot {
+    // A plain flag the writers read first, so a node without a gate pays no
+    // more per update than this load.
+    std::atomic<bool> installed = false;
+    std::atomic<std::shared_ptr<const UpdateGate>> gate;
+  };
+  std::shared_ptr<UpdateGateSlot> updateGate = std::make_shared<UpdateGateSlot>();
+  // Replaces the gate (null removes it) and returns once no writer is inside
+  // a call of the previous one, so what it captured may then be destroyed.
+  void setUpdateGate(UpdateGate gate);
+  friend class LuxirNode;
 
   std::shared_ptr<Collection> makeCollection(const CollectionId& id, std::shared_ptr<Directory> directory);
   std::shared_ptr<Schema> newCollectionSchema(const api::SchemaDef* requested) const;

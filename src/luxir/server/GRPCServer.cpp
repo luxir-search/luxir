@@ -350,6 +350,9 @@ static grpc::Status grpcStatus(const ErrorInfo& info) {
   wire.kind = (luxir::api::Error::Kind)info.kind;
   wire.code = info.code;
   wire.message = info.message;
+  std::vector<std::pair<std::string_view, std::string_view>> fields(info.fields.begin(), info.fields.end());
+  wire.fields = luxir::api::map_view<std::string_view, std::string_view>(
+      std::span<const std::pair<std::string_view, std::string_view>>(fields));
   return grpc::Status(code, info.message, encodeRpcStatusDetails((int32_t)code, info.message, wire));
 }
 
@@ -1123,6 +1126,15 @@ static void submitUpdate(GenericCallData& call, std::unique_ptr<HppRequestState<
                          std::shared_ptr<void> keepAlive, int64_t wireBytes,
                          std::chrono::steady_clock::time_point startTime) {
   using Work = MemoryPressure::Work;
+  // The update gate before any admission: a refused update is answered with
+  // the gate's error, never too_many_updates, and never waits for room.
+  try {
+    auto& node = call.server.getLuxirNode();
+    if (node.gatesUpdates()) node.checkUpdate(LuxirNode::target(kCallerTenant, request->proto.collection));
+  } catch (const std::exception& e) {
+    finishWithException(call, e, requestContext(request->proto));
+    return;
+  }
   if (auto rejected = call.server.getLuxirNode().getMemoryPressure().admit(
           std::exchange(call.updateAdmitted, true) ? Work::UPDATE_BATCH : Work::UPDATE)) {
     finishWithError(call, *rejected);
@@ -1427,7 +1439,11 @@ static void handleSetSchema(GenericCallData& call, grpc::ByteBuffer& readBuf) {
         };
         auto state = std::make_shared<State>();
         auto& proto = request->proto;
-        auto collection = call.server.getLuxirNode().getOrCreateCollection(LuxirNode::target(proto.tenant, proto.collection));
+        auto target = LuxirNode::target(proto.tenant, proto.collection);
+        // A schema change is an update: the gate refuses it before the
+        // collection is resolved (or created), as it refuses an update.
+        call.server.getLuxirNode().checkUpdate(target);
+        auto collection = call.server.getLuxirNode().getOrCreateCollection(target);
         auto newSchema = collection->updateSchema(*proto.schema, proto.mode);
         auto wait = call.server.getLuxirNode().getCommitWaits().preparePublication(collection->getId(), newSchema->id, options);
         newSchema->schema->toProto(&state->response.schema.emplace(), state->arena);
