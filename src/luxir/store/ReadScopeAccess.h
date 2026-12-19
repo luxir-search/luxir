@@ -205,8 +205,11 @@ public:
   // The caller already checked each logical part, including each kind of an adjacent run.
   [[gnu::always_inline]] static inline std::optional<ReadView> tryChecked(
       Entry& owner, InputFile& file, ReadExtent extent, PartKind kind) {
-    if (file.pinImage && owner.pin) {
-      if (auto view = cache::tryPinInline(*owner.pin, *file.pinImage, extent)) return view;
+    if (auto* image = file.pinImage) {
+      if (owner.residentNodes) [[likely]] return cache::tryPinResident(owner.residentNodes, *image, extent);
+      if (owner.pin) {
+        if (auto view = cache::tryPinInline(*owner.pin, *image, extent)) return view;
+      }
     }
     return owner.tryPin(*file.imageState, extent, kind);
   }

@@ -1582,6 +1582,11 @@ CacheStats Engine::stats() const {
 
 // ---- The inline path's way in, and RangeCache
 
+void throwForeignExtent(const NodeTable* nodes, const PinFile& file) {
+  if (file.nodes != nodes) throw std::invalid_argument("cache: file belongs to another cache");
+  Engine::throwSizeMismatch();
+}
+
 PinFile* pinFile(FileState& state) noexcept {
   FileImpl* file = dynamic_cast<FileImpl*>(&state);
   return file ? &file->pin : nullptr;
@@ -1621,9 +1626,11 @@ class HeadroomScope final : public ScopeOwner {
   std::atomic<bool> ready = false; // Release-publishes one materialization to concurrent first misses.
 public:
   HeadroomScope(const std::shared_ptr<CacheCore>& core, Engine& engine, HeadroomTicket ticket)
-      : ScopeOwner(core, {}), engine(&engine), ticket(std::move(ticket)) { pin = nullptr; }
+      : ScopeOwner(core, {}), engine(&engine), ticket(std::move(ticket)) {
+    pin = nullptr;
+    residentNodes = engine.pinNodes();
+  }
   ~HeadroomScope() override { if (ledger) engine->release(static_cast<LedgerImpl&>(*ledger)); }
-  bool headroom() const noexcept override { return true; }
   const NodeTable* pinNodes() const noexcept override { return engine->pinNodes(); }
   const std::shared_ptr<Ledger>& getLedger(ReadRole role, const std::shared_ptr<PinAccount>& account) override {
     if (!ready.load(std::memory_order_acquire)) {
@@ -1636,10 +1643,7 @@ public:
     return ledger;
   }
   std::optional<ReadView> tryPin(FileState& state, ReadExtent extent, PartKind) override {
-    auto& file = static_cast<FileImpl&>(state);
-    if (file.pin.nodes != engine->pinNodes()) throw std::invalid_argument("cache: file belongs to another cache");
-    if (extent.fileSize() != file.pin.size) Engine::throwSizeMismatch();
-    return tryPinHeadroom(engine->pinNodes(), file.pin, extent);
+    return tryPinResident(residentNodes, static_cast<FileImpl&>(state).pin, extent);
   }
   void advise(std::span<const CacheRead> reads, RequestControl* caller,
               const ReadContextPtr& context) noexcept override {
