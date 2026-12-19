@@ -4082,6 +4082,10 @@ TEST_F(AggregateExprTest, singleValueSegmentsBindReducersToTheColumn) {
       {"avg(max(n_is))", "avg(n_i)"},
       {"sum(sum(f_fs))", "sum(f_f)"},
       {"max(max(f_fs))", "max(f_f)"},
+      // A counting state reads raw inputs as counts, so these keep the array
+      // path and count the documents with a value.
+      {"value_count(max(n_is))", "value_count(n_i)"},
+      {"value_count(sum(a_ds))", "value_count(a_d)"},
   };
   auto opsJson = [&](bool multi) {
     std::string ops;
