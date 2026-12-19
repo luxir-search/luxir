@@ -12,7 +12,7 @@ namespace luxir {
 
 bool RetrievalBatch::cachedNumericArrays(PostingsReader& reader, const DecodedFieldRecord& field) {
   const auto* number = field.numberColumn();
-  if (!number || !FieldType::isNumericColumn(field.type)) return false;
+  if (!number || !FieldType::isInt64Column(field.type)) return false;
   auto& core = reader.core();
   return core.isCached(number->index()) || (field.docsBitmap() && core.isCached(field.docsBitmap())) ||
       (field.endValueRanks() && core.isCached(field.endValueRanks()));
