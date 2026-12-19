@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Cold kNN requests over a fresh range cache per iteration, fed by a counting
-// source behind a delayed source (LUXIR_BENCH_DELAY_US, LUXIR_BENCH_DELAY_CONCURRENCY,
-// as BM_ColdRequest). Every answer, cold and warm, must match the RAM image.
+// source behind a delayed source (LUXIR_BENCH_DELAY_US, LUXIR_BENCH_DELAY_CONCURRENCY and
+// LUXIR_BENCH_DELAY_MB_PER_S, as BM_ColdRequest). Every answer, cold and warm, must match the RAM image.
 //
 // Counters cover the request after the reader is open: calls/ops/bytes reach the
 // source, source_rounds counts cache submissions that issued source calls,
@@ -74,7 +74,7 @@ void require(bool condition, std::string_view message) {
 }
 
 // One DelayingReadSource serves every file, so latency and the concurrency limit
-// apply across the source. Zero latency reads the RAM image inline.
+// apply across the source. With neither latency nor a bandwidth limit, reads hit the RAM image inline.
 struct Dispatch {
   class Mux final : public ReadSource {
     std::map<uint64_t, std::shared_ptr<ReadSource>> files;
@@ -146,7 +146,7 @@ public:
       files.emplace(entry.name, std::make_shared<CountingReadSource>(
           std::make_shared<DispatchedFile>(std::move(file), dispatch)));
     }
-    if (delay.latency.count()) dispatch->delayed = std::make_unique<DelayingReadSource>(dispatch->mux, delay);
+    if (delay.slows()) dispatch->delayed = std::make_unique<DelayingReadSource>(dispatch->mux, delay);
   }
   std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options = {}) override {
     auto entry = files.find(name);
@@ -187,6 +187,7 @@ public:
     return core->tryPin(ledger, file, extent, kind);
   }
   uint64_t dataCapacity() const noexcept override { return core->dataCapacity(); }
+  uint64_t readThroughBytes(cache::FileState& file) const noexcept override { return core->readThroughBytes(file); }
   cache::SubmitResult submit(cache::Ledger& ledger, std::span<const cache::CacheRead> required,
       std::span<const cache::CacheRead> advisory, std::span<cache::CacheResult> results,
       RequestControl* caller, const ReadContextPtr& context) noexcept override {
@@ -344,6 +345,7 @@ struct Sample {
 void coldKnn(benchmark::State& state, Shape shape, int segments) {
   ReadDelay delay;
   delay.latency = std::chrono::microseconds(envNumber("LUXIR_BENCH_DELAY_US", "0"));
+  delay.bytesPerSecond = (uint64_t)envNumber("LUXIR_BENCH_DELAY_MB_PER_S", "0") * 1'000'000;
   delay.concurrency = envNumber("LUXIR_BENCH_DELAY_CONCURRENCY", "64");
   require(delay.concurrency > 0, "LUXIR_BENCH_DELAY_CONCURRENCY must be positive");
   auto corpus = corpusOf(shape);
@@ -476,6 +478,7 @@ void coldKnn(benchmark::State& state, Shape shape, int segments) {
   state.counters["index_bytes"] = (double)indexBytes;
   state.counters["overlay_file_bytes"] = (double)overlayFileBytes;
   state.counters["vcol_file_bytes"] = (double)columnBytes;
+  if (delay.bytesPerSecond) state.counters["mb_per_s"] = (double)delay.bytesPerSecond / 1e6;
 }
 
 const bool registered = [] {

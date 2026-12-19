@@ -50,12 +50,16 @@ public:
 
   bool capsExpansions() const override { return false; }
 
-  // Past this many terms a set reads its dictionary on demand: binding each
-  // term keeps per-segment facts, which a large set would not repay.
-  static constexpr size_t MAX_DECLARED_TERMS = 1024;
+  // Past this many terms a set walks its dictionary on demand. Binding saves
+  // the walk's dependent reads but costs a lookup per term in each segment:
+  // over 64 cold segments at 1 ms per read it stops winning between 4K and 8K
+  // terms (BM_TermSetLookup).
+  static constexpr size_t MAX_DECLARED_TERMS = 4096;
+  // Benchmarks compare the two paths by moving the cap.
+  static inline size_t maxDeclaredTermsForTests = MAX_DECLARED_TERMS;
 
   std::span<const std::string_view> declaredTerms() const override {
-    return terms.size() <= MAX_DECLARED_TERMS ? terms : std::span<const std::string_view>();
+    return terms.size() <= maxDeclaredTermsForTests ? terms : std::span<const std::string_view>();
   }
 
   void declareReads(ReadDeclarer&, PlanningContext&, int32_t, float) const override;

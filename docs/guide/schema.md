@@ -25,6 +25,7 @@ Choose a type based on how you want to search and use the values:
 | `vector` | Dense vector of floating-point values, such as an embedding. Set a similarity metric to enable nearest-neighbor search. See [Vector search](vector-search.md). |
 | `sparse_vector` | Learned sparse weights with binary16 precision for dot-product `sparse` queries. String keys and uint32 ids share one vocabulary. See [Sparse vector](query-reference.md#sparse-vector). |
 | `geo_point` | Geographic location supplied as `[longitude, latitude]`, an object, a string, or a geohash, for distance and bounding-box queries. See [Geo search](geo-search.md). |
+| `flattened` | A JSON object with open-ended keys, indexed as one field: labels, tags, and log or OpenTelemetry attributes. Query and facet a leaf by its key path. See [Flattened objects](#flattened-objects). |
 | `long_range`, `double_range`, `date_range` | An interval of `int`, `double`, or `date` endpoints, such as a validity window, a price band, or an event's duration. See [Range types](#range-types). |
 | `id` | Unique document identifier, reserved for the built-in `id` field. Used to identify documents for replacement and deletion. |
 
@@ -192,6 +193,71 @@ When one value needs both full-text search and whole-value
 sorting or faceting, use a `text` field with a `string`
 [variant](#field-variants). The built-in `_name` template provides this
 combination for names.
+
+### Flattened objects
+
+A `flattened` field takes a JSON object (or an array of objects) and indexes
+every leaf into one string field, however many distinct keys appear. Use it
+when key sets are open-ended, such as Kubernetes labels or OpenTelemetry
+attributes, so that they do not create one field per key:
+
+```json
+{"fields": {"labels": "flattened"}}
+```
+
+```json
+{"id": "pod-1", "labels": {"app": "web", "env": "prod", "tier": {"zone": "a"}, "port": 8080}}
+```
+
+Name a leaf by its key path: the field name, a `.`, and the object keys
+joined with `.`. Everything after the field name is the key path, so keys may
+hold any character, dots included (`labels.app.kubernetes.io/name`). A
+flattened field inside a [nested path](#nested-paths-and-qualified-field-names)
+works the same way: `items.tags.color`.
+
+| Query | Matches |
+|---|---|
+| `labels.app:web` | the leaf `app` equals `web` |
+| `labels.tier.zone:a` | a nested leaf |
+| `labels.app:=(web, db)` | any of the values (`any_of`) |
+| `labels.app:we*` | prefix |
+| `labels.app:[a TO m]`, `labels.port:>=8000` | ranges compare as strings |
+| `labels.port:*` | the leaf exists |
+| `labels:prod` | any leaf equals `prod` |
+| `labels:*` | the field has any value |
+
+A [field facet](faceting.md) on `labels.app` counts the values of that key,
+with bucket labels that leave out the key path; a facet on `labels` counts
+leaf values across all keys. `selected`, `mincount: 0`, `after` paging and
+`term_filter` `prefix`, `include`, `exclude` and partitions work on both.
+
+Leaves are strings: numbers and booleans index their text, as in a `string`
+field, so `8080` matches `labels.port:8080` and ranges compare text (`"10"`
+sorts before `"9"`). An array contributes each element under the same key
+path. A key path names leaves: `labels.tier:*` does not match `tier.zone`.
+A key that contains `.` is indistinguishable from nesting.
+
+Retrieving the field returns an object: in rows as the field's value, in
+column format as a `col_val` column with one object per document. With
+`"stored": true` it is the object as indexed. Without it, the object is
+rebuilt from the index: leaves come back as strings, keys in sorted order,
+several values under one key path as a sorted, deduplicated array, and a leaf
+whose key path and value exceed the 255-byte term limit in its fitted form
+(see [Long terms](#long-terms)). Key paths cannot be retrieved on their own.
+
+Flattened fields are always multi-valued (`set`), `index: match` and
+`column: true`; they cannot have variants or a normalizer. `depth_limit`
+(default 20) rejects a document whose objects nest deeper. `ignore_above`
+(default 0, no limit) skips leaves longer than that many bytes; a stored copy
+keeps them. Neither changes existing segments.
+
+The supported operations are those of the term dictionary. Sorting,
+collapse, value expressions, range facets, distinct counts, wildcard, regex
+and fuzzy queries, `case_insensitive`, `term_filter` regexes, `missing` on a
+key path facet, and free-text `simple_query` fields are rejected with an
+error. A flattened field is a set of terms, not a nested document, so a
+query cannot require two leaves to come from the same array element; use a
+[nested path](nested.md) for that.
 
 ## Read the schema
 
@@ -421,7 +487,7 @@ publication advances the schema generation.
 
 | Key | Meaning |
 |---|---|
-| `type` | The [field type](#field-types): `text`, `string`, `int`, `float`, `double`, `decimal`, `boolean`, `ip`, `date`, `local_date`, `vector`, `sparse_vector`, `geo_point`, `long_range`, `double_range`, `date_range`, `id` |
+| `type` | The [field type](#field-types): `text`, `string`, `int`, `float`, `double`, `decimal`, `boolean`, `ip`, `date`, `local_date`, `vector`, `sparse_vector`, `geo_point`, `flattened`, `long_range`, `double_range`, `date_range`, `id` |
 | `scale` | `decimal` only, required from 0 to 18; inherited from `parent`. |
 | `index` | `match`, `range`, or `none`; absent = the type's default (`text`/`string`/`sparse_vector` index for match, numerics don't) |
 | `column` | store values in a per-field column (sorting, faceting, analytics); supported and default-on for types other than `text` and `sparse_vector` |
@@ -443,6 +509,7 @@ publication advances the schema generation.
 | `parent` | inherit any unset properties from a field or template |
 | `dims`, `truncate_dims`, `metric`, `normalized`, `normalize_on_write`, `encoding` | `vector` only; `metric`: `l2`, `ip`, `cosine`, `hamming`, `none`; `encoding`: `f32`, `f16`, `bf16`, `sq8`, `bit` (`hamming` defaults to and requires `bit`); see [Vector search](vector-search.md) |
 | `ignore_malformed`, `ignore_z_value` | `geo_point` only; skip malformed points instead of failing the document, and accept and drop a third (altitude) coordinate. `ignore_malformed` defaults to `false`; `ignore_z_value` defaults to `true`. See [Malformed points and altitude](geo-search.md#malformed-points-and-altitude). |
+| `depth_limit`, `ignore_above` | `flattened` only: the deepest object nesting accepted (default 20), and the longest leaf indexed, in bytes (default 0, no limit). See [Flattened objects](#flattened-objects). |
 | `reverse_map` | `nested` only; defaults to `true`. Store each child row's owner in segments written from now on; see [Declaring nested paths](nested.md#declaring-nested-paths). |
 | `ann` | `vector` only; approximate index codec and parameters. RaBitQ is the default; PQ requires explicit `codec:"pq"`. See [Index settings](vector-search.md#index-settings). |
 

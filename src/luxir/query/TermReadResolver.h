@@ -90,6 +90,8 @@ public:
   static constexpr uint64_t SMALL_DICTIONARY_BYTES = 64ULL << 10;
   // Leaves scanned dictionaries to the scans' on-demand reads, for comparisons.
   static inline bool disableDictionariesForTests = false;
+  // Leaves declared field parts to their suppliers' shared round, for comparisons.
+  static inline bool disableFieldPartsForTests = false;
   // Trie plus block starts up to this size are read whole: about one request, and later lookups need no other.
   static constexpr uint64_t SMALL_ROUTING_BYTES = 1ULL << 20;
 

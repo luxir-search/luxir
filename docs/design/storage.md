@@ -249,6 +249,13 @@ than one per run. Gap chunks become resident but unpinned, a gap through a
 resident or loading chunk is never read through, and the bytes read through
 count in the `gapBytes` stat. The built-in sources declare no gap.
 
+Planners can ask for that width too (`CacheCore::readThroughBytes`, the gap
+within the file's fetch size). Retrieval reads a dictionary's block offset
+table whole when it is at most 8 KiB or no wider than that gap. The table needs
+no ordinal, so it joins the ordinals' wave and a cold returned string takes two
+waves (ordinals and table, then the block) rather than three. Without a gap a
+larger table is read as the window for each block, in a wave of its own.
+
 Readers name a `ReadPart` by file, extent and `PartKind`, then ask for its whole
 range or a checked subrange. Kinds describe structures such as term blocks,
 block offsets, the trie, docs and positions; they do not change the bytes or
@@ -316,6 +323,13 @@ dictionaries, so they declare each segment's routing data and term blocks
 whole. Those join the first wave and stay pinned for the request, and the
 scans then read nothing more from the dictionaries. The terms a scan finds,
 and their docs streams, are read on demand. A scan never reads positions.
+A numeric range declares the parts its suppliers read whole, settled by each
+segment's bounds: nothing where it misses them, the documents with a value
+where it covers them, else the number column (and the points where the
+supplier reaches them). They join the postings wave of the request's terms,
+in the segments the root's proof leaves possible, and stay pinned for the
+request. A request with no term to resolve reads them in one shared round
+when the first supplier is built.
 
 Snapshot open puts headers and catalogs from all new segments in one transient
 round. It drains started reads and reports the lowest failing segment's error.

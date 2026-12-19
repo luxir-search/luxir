@@ -3142,6 +3142,9 @@ message FieldDef {
     // instant; query literals, date math and range facets resolve in UTC and
     // ignore time_zone, so a date never shifts into a neighbouring day.
     LOCAL_DATE = 21;
+    // JSON object with open-ended keys, indexed into one string field as
+    // key-path and bare leaf terms. Query and facet a leaf as field.key.path.
+    FLATTENED = 17;
   }
   optional FieldClass type = 2; // required unless inherited from parent
 
@@ -3320,6 +3323,14 @@ message FieldDef {
   // inherits, else 0.75. Read at query time like k1. Fields that are combined
   // by a multi_match in combined mode must share k1 and b to share a group.
   optional float b = 34;
+
+  // FLATTENED only. The deepest object nesting accepted in one value; a
+  // deeper document is rejected. Must be >= 1. Unset inherits, else 20.
+  optional int32 depth_limit = 35;
+
+  // FLATTENED only. Leaf values longer than this many bytes are not indexed
+  // (a stored copy keeps them). Must be >= 0. Unset inherits, else 0 (no limit).
+  optional int32 ignore_above = 36;
 }
 
 // Chunk settings for one stored-field group (a FieldDef stored_resource).

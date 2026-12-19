@@ -1079,7 +1079,7 @@ TEST_P(TermReadResolverTest, SharedOptionalCompoundUsesBothProofs) {
       EXPECT_EQ(reference->score(), actual->score());
     }
     EXPECT_EQ(PostingsReader::END, actual->next());
-    auto part = alpha.cold->segments[ord].facts.positions;
+    auto part = alpha.foundFacts(ord).positions;
     auto name = Postings::getIndexFileName(segment.segmentCore().segmentName(), part.location.filenum());
     EXPECT_EQ(ord != 2, counter->fileStats(name).parts.contains({part.location.offset(), part.bytes}));
   }
@@ -1647,10 +1647,11 @@ TEST_P(TermReadResolverTest, EngineBatchesFusionSourcesSharedFilterAndFacetBucke
   }
 }
 
-TEST_P(TermReadResolverTest, EngineHeapBreakerChargesRetainedSpeculativeFacts) {
+TEST_P(TermReadResolverTest, EngineHeapBreakerChargesSpeculativeTermReads) {
   Corpus corpus(6);
   LuxirConfig config;
-  // Leave space for charged projection bookkeeping so retained facts trip the breaker.
+  // Leave space for charged projection bookkeeping so the speculative batch,
+  // its retained term state and its wave, trips the breaker before any round.
   config.search.request_memory_max_bytes = 128 << 10;
   LuxirNode node(config);
   auto counts = counters();
@@ -1667,7 +1668,7 @@ TEST_P(TermReadResolverTest, EngineHeapBreakerChargesRetainedSpeculativeFacts) {
   SkipStatsScope stats;
   req->execute(-2);
   EXPECT_EQ("request_memory_exceeded", req->errorCode());
-  EXPECT_NE(std::string::npos, req->errorMsg().find("retained term facts"));
+  EXPECT_NE(std::string::npos, req->errorMsg().find("breaker 'term reads'")) << req->errorMsg();
   EXPECT_EQ(1, SkipStats::termReadBatches);
   EXPECT_EQ(0, SkipStats::termReadRounds);
 }
@@ -2901,7 +2902,7 @@ TEST_P(TermReadResolverTest, MixedWaveRetainsStreamsAndCopiedFrontiers) {
   cursor.bindRouting(probe.scope.pin(offsets), probe.scope.pin(trie));
   auto block = cursor.blockPart(cursor.routeBlock(large));
   EXPECT_FALSE(probe.scope.tryPin(core.part(block.slice, PartKind::TERM_BLOCKS).whole()));
-  auto smallDocs = smallTerm.cold->segments[0].facts.docs;
+  auto smallDocs = smallTerm.foundFacts(0).docs;
   EXPECT_TRUE(probe.scope.tryPin(core.part(smallDocs, PartKind::DOCS).whole()));
   auto* positions = largeTerm.useDocsEnum<DocsEnumTier::POSITIONS>(declared.pool, segment);
   ASSERT_NE(nullptr, positions);
@@ -3401,7 +3402,7 @@ TEST_P(TermReadResolverTest, DocsStayPublishedWhenQueueingPositionsTripsHeapBrea
   const auto& key = corpus.large[80].name;
   auto* term = cache.getCachedTerminfo(field, key, TERM_STATS);
   ASSERT_NE(nullptr, term);
-  const auto& facts = term->cold->segments[0].facts;
+  const auto& facts = term->foundFacts(0);
   currentReadScope()->pin(core.part(facts.docs, PartKind::DOCS).whole());
   ASSERT_FALSE(currentReadScope()->tryPin(core.part(facts.positions, PartKind::POSITIONS).whole()));
   auto rest = memory.ceiling() - memory.bytes();
@@ -3413,6 +3414,34 @@ TEST_P(TermReadResolverTest, DocsStayPublishedWhenQueueingPositionsTripsHeapBrea
   auto* docs = term->useDocsEnum<DocsEnumTier::DOCS>(pool, segment);
   ASSERT_NE(nullptr, docs);
   EXPECT_EQ(0, docs->nextDoc());
+}
+
+// A term keeps three state pointers and a two-byte status per segment. Facts
+// are allocated only in the segments that hold the term, whether the catalog
+// or a block probe settles a miss.
+TEST_P(TermReadResolverTest, TermFactsAreAllocatedOnlyWhereFound) {
+  Corpus corpus(4);
+  StrictDirectory dir(corpus.ram, counters(), StrictWholeFiles::DENY);
+  IndexReader reader(dir, corpus.snapshot);
+  RequestMemTracker memory(1 << 20);
+  MemPool pool;
+  TestReadScope scope;
+  TermFactsCache cache(pool, reader, false, &memory);
+  auto& field = *cache.getCachedFieldInfo("large_w");
+  constexpr size_t perSegment = 3 * sizeof(void*) + sizeof(CachedTermInfo::SegmentStatus);
+  static_assert(perSegment == 26);
+  for (std::string_view absent : {std::string_view("t0080"), std::string_view("zzz")}) {
+    size_t before = memory.bytes();
+    EXPECT_EQ(nullptr, cache.getCachedTerminfo(field, absent, TERM_STATS));
+    EXPECT_EQ(before + 4 * perSegment, memory.bytes()) << absent;
+  }
+  size_t before = memory.bytes();
+  auto* found = cache.getCachedTerminfo(field, corpus.large[80].name, TERM_STATS);
+  ASSERT_NE(nullptr, found);
+  // A found term keeps its impact frontier after its dictionary block is released.
+  size_t frontiers = 0;
+  for (size_t i = 0; i < 4; ++i) frontiers += found->foundFacts(i).state.termImpactFrontier.len;
+  EXPECT_EQ(before + 4 * (perSegment + sizeof(TermsEnum::PostingsFacts)) + frontiers, memory.bytes());
 }
 
 

@@ -61,19 +61,41 @@ public:
   std::unique_ptr<custom_flag_formatter> clone() const override { return std::make_unique<JsonMessageFlag>(); }
 };
 
+// %w: the message on one physical line. Newlines, other control characters
+// and backslashes are escaped, so a client-supplied value or a stack trace
+// cannot forge or split a record.
+class TextMessageFlag final : public spdlog::custom_flag_formatter {
+public:
+  void format(const spdlog::details::log_msg& msg, const std::tm&, spdlog::memory_buf_t& dest) override {
+    static constexpr char hex[] = "0123456789abcdef";
+    for (char ch : std::string_view(msg.payload.data(), msg.payload.size())) {
+      auto c = (unsigned char)ch;
+      if (c == '\\') append(dest, "\\\\");
+      else if (c == '\n') append(dest, "\\n");
+      else if (c == '\r') append(dest, "\\r");
+      else if (c == '\t') append(dest, "\\t");
+      else if (c < 0x20 || c == 0x7f) {
+        char escaped[4] = {'\\', 'x', hex[c >> 4], hex[c & 0xf]};
+        dest.append(escaped, escaped + 4);
+      } else dest.push_back(ch);
+    }
+  }
+  std::unique_ptr<custom_flag_formatter> clone() const override { return std::make_unique<TextMessageFlag>(); }
+};
+
 } // namespace
 
 void setFormat(std::string_view format) {
   const char* pattern;
   if (format == "text") {
-    pattern = "%Y-%m-%dT%H:%M:%S.%fZ %l T%t %k %v";
+    pattern = "%Y-%m-%dT%H:%M:%S.%fZ %l T%t %k %w";
   } else if (format == "json") {
     pattern = R"({"ts":"%Y-%m-%dT%H:%M:%S.%fZ","level":"%l","thread":%t,"src":"%k","msg":"%q"})";
   } else {
     throw std::invalid_argument("log.format must be text or json, not '" + std::string(format) + "'");
   }
   auto formatter = std::make_unique<spdlog::pattern_formatter>(spdlog::pattern_time_type::utc);
-  formatter->add_flag<SourceFlag>('k').add_flag<JsonMessageFlag>('q').set_pattern(pattern);
+  formatter->add_flag<SourceFlag>('k').add_flag<JsonMessageFlag>('q').add_flag<TextMessageFlag>('w').set_pattern(pattern);
   spdlog::set_formatter(std::move(formatter));
 }
 

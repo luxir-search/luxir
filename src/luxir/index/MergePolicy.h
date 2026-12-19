@@ -137,8 +137,8 @@ public:
   virtual ~MergePolicy() = default;
 
   // Merges to run now, most urgent first; empty when none is due.
-  // `segments` are all of the collection's live segments in segId order,
-  // terminal ones included (MergeSegment::terminal).
+  // `segments` are in segId order, including terminal segments. The writer
+  // may ask again with members of a stalled set removed.
   virtual std::vector<MergeSpec> findMerges(std::span<const MergeSegment> segments) const = 0;
 
   // The tier of a segment, reported in segment stats (merge_level); 0 for a

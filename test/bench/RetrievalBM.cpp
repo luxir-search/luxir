@@ -438,6 +438,10 @@ static void runThreadedPressure(benchmark::State& state, const BenchmarkReadInde
   state.counters["request_p99_ns"] = percentile(latency, 990);
   state.counters["request_p999_ns"] = percentile(latency, 999);
   state.counters["request_heap_peak_bytes"] = heapPeak;
+  // Item loans: file-bound reads that record one pin per checkout. The peak is since the index opened.
+  state.counters["item_checkouts_per_request"] = (double)(after.itemCheckouts - before.itemCheckouts) / (work * threads);
+  state.counters["item_checkout_declines"] = after.itemCheckoutDeclines - before.itemCheckoutDeclines;
+  state.counters["item_loan_peak"] = after.itemLoanPeak;
   if (pressure.arrivals) {
     state.counters["offered_requests_per_second"] = pressure.arrivals;
     state.counters["schedule_p50_ns"] = percentile(scheduled, 500);
@@ -448,6 +452,7 @@ static void runThreadedPressure(benchmark::State& state, const BenchmarkReadInde
   }
   EXPECT_EQ(0u, totals[wrongResult]);
   EXPECT_EQ(0u, after.loadingBytes);
+  EXPECT_EQ(0u, after.itemLoans);
 #ifndef NDEBUG
   // The worker join follows destruction of each request's scope and the ReadPins zero-balance assertion.
   state.counters["checked_request_pin_balance"] = 1;

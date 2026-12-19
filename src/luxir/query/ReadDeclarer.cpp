@@ -18,7 +18,6 @@ bool undeclaredKind(QueryKind kind) {
     // Fuzzy and automaton rewrites look up the terms their scans find.
     case QueryKind::FUZZY:
     case QueryKind::AUTOMATON:
-    case QueryKind::NUMERIC_PREDICATE:
     case QueryKind::KNN:
     case QueryKind::EXISTS:
     case QueryKind::GEO_BOX:
@@ -129,8 +128,11 @@ void ReadDeclarer::term(Query::PlanningContext& planning, std::string_view field
   record(planning, field, term, products, segments);
 }
 
-void ReadDeclarer::field(Query::PlanningContext& planning, std::string_view field, uint8_t products) {
+void ReadDeclarer::field(Query::PlanningContext& planning, std::string_view field, uint8_t products,
+                         SegmentSet within) {
   auto segments = rootPlanning == &planning && rootMembership ? rootMembership->mask.consumers() : SegmentSet();
+  if (within.none()) return;
+  if (!within.all()) segments = segments.intersect(planning.pool, within);
   record(planning, field, std::nullopt, products, segments);
 }
 
@@ -142,14 +144,16 @@ void ReadDeclarer::record(Query::PlanningContext& planning, std::string_view fie
   cache.assertOwner();
 #endif
   if (!occurrence || segments.none() || QueryPruning::disableForTests ||
-      !(products & (TERM_DOCS | TERM_POSITIONS | FIELD_NORMS))) {
+      !(products & (TERM_DOCS | TERM_POSITIONS | FIELD_NORMS | FIELD_PARTS))) {
     if (term) cache.declareTerm(field, *term, products, segments);
     else cache.declareField(field, products, segments);
     return;
   }
   auto& fieldInfo = cache.declareField(field);
   auto* termInfo = term ? &cache.declareTerm(field, *term, TERM_STATS) : nullptr;
-  addStreamUse(occurrence->products, {&fieldInfo, termInfo, {}, &occurrence->use, products});
+  // Field parts keep the segments they were declared for; the guard narrows them further.
+  addStreamUse(occurrence->products, {&fieldInfo, termInfo, {}, &occurrence->use, products,
+                                      (products & FIELD_PARTS) ? segments : SegmentSet()});
 }
 
 void Query::declareReads(ReadDeclarer& reads, PlanningContext&, int32_t, float) const {

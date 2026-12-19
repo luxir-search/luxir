@@ -15,6 +15,12 @@ namespace luxir::retrieval {
 
 // A small table costs one bounded read and routes every requested block in that dictionary.
 inline constexpr uint64_t WHOLE_OFFSETS_BYTES = 8192;
+// A source that reads through a wider gap rather than pay a second request takes a table up to that
+// width whole as well. The table needs no ordinal, so it joins the ordinals' wave, and the blocks
+// follow in the next: no wave waits on an offset window.
+inline bool wholeOffsets(const InputFile& file, field_parts::Slice offsets) {
+  return offsets.bytes <= WHOLE_OFFSETS_BYTES || offsets.bytes <= file.readThroughBytes();
+}
 // Bound the combined block and offset bytes for an unlimited request's whole read.
 inline constexpr uint64_t COLD_WHOLE_DICTIONARY_BYTES = 64 * 1024;
 

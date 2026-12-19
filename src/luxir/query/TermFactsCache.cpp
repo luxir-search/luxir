@@ -23,13 +23,14 @@ bool cachedParts(PostingsReader& reader, const DecodedFieldRecord& field) {
   }
   if (auto* norms = field.norms(); norms && (cached(field_parts::normsValues(*norms, reader.maxDoc(), field.docsWithField))
       || (field.docsWithField != reader.maxDoc() && cached(field.docsBitmap())))) return true;
+  if (auto* column = field.numberColumn(); column && cached(column->blocks())) return true;
   return false;
 }
 
 } // namespace
 
 void CachedTermInfo::checkAbsent(size_t segment, DocsEnumTier tier) const {
-  if (cold && !cold->segments.empty() && cold->segments[segment].status != SegmentFacts::Status::ABSENT) {
+  if (cold && !cold->segments.empty() && cold->segments[segment].status != SegmentStatus::Status::ABSENT) {
     throw ApiError(ErrorKind::INTERNAL, "unbound_term_stream", tier == DocsEnumTier::POSITIONS
         ? "term positions consumed before binding" : "term docs consumed before binding");
   }
@@ -59,7 +60,7 @@ char* TermFactsCache::allocRetained(size_t bytes, size_t alignment, std::string_
   }
 }
 
-const CachedTermInfo::SegmentFacts* TermFactsCache::exactFacts(
+const CachedTermInfo::SegmentStatus* TermFactsCache::exactFacts(
     size_t segment, std::string_view field, std::string_view term) const {
   auto f = fieldInfoMap.find(field);
   if (f == fieldInfoMap.end()) return nullptr;
