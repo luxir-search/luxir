@@ -4,6 +4,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
+#include <latch>
 #include <stdexcept>
 #include <thread>
 #include <sys/resource.h>
@@ -62,6 +63,22 @@ TEST_F(CrashHandlerTest, segfaultReportsAndDiesBySignal) {
      "Luxir crashed: SIGSEGV \\(code [0-9]+, addr 0x10\\) in thread .*\n"
      "Luxir .* commit .*\nbuild-id [0-9a-f]+ load base 0x[0-9a-f]+\n#0 0x[0-9a-f]+ \\(luxir\\+0x"
      ".*Stack trace:.*crashHandlerTestFault");
+}
+
+// A second thread faulting while the first reports waits for that report
+// instead of killing the process in the middle of it.
+TEST_F(CrashHandlerTest, concurrentFaultsLetOneReportFinish) {
+  EXPECT_EXIT({
+    installWithoutCore();
+    std::latch go(2);
+    std::thread other([&] {
+      go.arrive_and_wait();
+      crashHandlerTestFault();
+    });
+    go.arrive_and_wait();
+    crashHandlerTestFault();
+    other.join();
+  }, ::testing::KilledBySignal(SIGSEGV), "Luxir crashed: SIGSEGV.*Stack trace:");
 }
 
 TEST_F(CrashHandlerTest, abortReports) {
