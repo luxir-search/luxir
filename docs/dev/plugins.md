@@ -710,7 +710,8 @@ A source implements:
   readahead). `metadata` means the bytes include structures that readers navigate
   before data, as `isMetadata(PartKind)` classifies them. Use them to order
   or throttle work, for example to send metadata ahead of data and to queue
-  advice behind demand. They never change what must be delivered. A required
+  advice behind demand; `ReadServiceQueue` is the order the built-in pread
+  pool uses. They never change what must be delivered. A required
   read can join advice already in flight, so complete advisory operations like
   any other rather than dropping or parking them.
 - `context`, when not null, is the `ReadContext` of the scope whose read
@@ -719,7 +720,9 @@ A source implements:
   called. Past its `deadline`, or once `stop` is requested, nobody is waiting
   for the bytes on its behalf: do not start or keep waiting to start work for
   the operation (connection or admission waits, retries) and complete it with
-  an error, though a transfer already under way may finish. Count the requests
+  the `ReadAbandonedError` that `ReadContext::check()` throws, though a
+  transfer already under way may finish. Other reads that joined the fill read
+  the range again under their own context. Count the requests
   and bytes the source sends or receives into `requests` and `bytes`.
 
 The caller budgets pending work. Never wait for a worker slot in `read` or

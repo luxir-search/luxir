@@ -60,6 +60,7 @@
 #include "PinPath.h"
 #include "Headroom.h"
 #include "luxir/store/FetchOutcome.h"
+#include "luxir/store/ReadServiceQueue.h"
 
 namespace luxir::cache {
 
@@ -100,7 +101,7 @@ inline constexpr uint32_t kPooledLedgers = 64;
 
 // One source read at a time for a run of chunks this fetch moved to LOADING: it publishes them
 // resident, or gives them back.
-struct Fetch {
+struct Fetch : ReadQueueLink {  // Queued with an op to issue: the file's queue, under loadMu.
   Engine& engine;                    // Kept alive by the handle.
   std::shared_ptr<FileState> handle;  // Keeps the file's cache state alive until the fetch is gone.
   uint32_t first;
@@ -114,7 +115,7 @@ struct Fetch {
   bool metadata = false;   // Some ask it serves reads metadata. Under loadMu.
   ReadContextPtr context;  // Its starter's, or the first demand's to join it as unissued advice. Under loadMu.
   uint64_t metaBytes = 0;  // Reserved for the fetch and one source work item.
-  Fetch* next = nullptr;          // The file's queue of fetches with an op to issue.
+  Fetch* planNext = nullptr;      // The plan that made it, until the plan joins the file's queue.
   std::shared_ptr<FetchOutcome> outcome;  // Shared with demands that joined this fill.
   Fetch(Engine& engine, std::shared_ptr<FileState> handle, uint32_t first) noexcept
       : engine(engine), handle(std::move(handle)), first(first) {}
@@ -135,8 +136,7 @@ public:
   // Loading. All under loadMu.
   std::mutex loadMu;
   std::map<uint32_t, Fetch*> active;  // Fetches queued or in flight, by first chunk.
-  Fetch* queueHead = nullptr;
-  Fetch* queueTail = nullptr;
+  ReadServiceQueue queue;      // Fetches with an op to issue, by class and context.
   uint32_t inflight = 0;       // Ops issued and not completed.
   bool hold = false;           // A queue-full retry waits for the next completion of this file.
   std::exception_ptr expired;  // Set once the source proves the file gone: missing chunks stay missing.

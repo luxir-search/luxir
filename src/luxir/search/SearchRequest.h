@@ -167,6 +167,9 @@ public:
 private:
   AdviceBudget adviceBudget;  // search.read-ahead-max-bytes, shared by every scope of the request.
   ReadPins readPins;  // Embedded account outlives readScope, with no shared control-block allocation.
+  // The request's deadline and stop token, for the sources of every fill its read scopes start.
+  // Taken from `control` when the body is submitted; fills keep it alive after the request ends.
+  std::shared_ptr<ReadContext> readContext;
 public:
   ReadScope readScope;  // Outlives calculators, caches and pools; releases before reader and tracker.
   // One Use per distinct filter key for the whole request, even with the shared
@@ -244,7 +247,7 @@ public:
   virtual ~SearchRequest();
 
   ReadScope makeReadScope() {
-    return ReadScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins), {},
+    return ReadScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins), readContext,
                      &adviceBudget);
   }
   uint64_t adviceDeclaredBytes() const { return adviceBudget.bytes(); }
