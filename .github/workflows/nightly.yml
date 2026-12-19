@@ -99,7 +99,7 @@ jobs:
           LUXIR_DEV_IMAGE=$(python3 -c 'import json, os; print(next(leg["dependency"] for leg in json.loads(os.environ["MATRIX"])["include"] if leg["platform"] == "linux-amd64"))')
           export LUXIR_DEV_IMAGE
           docker pull "$LUXIR_DEV_IMAGE"
-          tools/dev-container sh -c 'OUT=build/cache-standalone test/cache/standalone/build.sh && build/cache-standalone/cache_core_test'
+          tools/dev-container sh -c 'STD=c++26 OUT=build/cache-standalone test/cache/standalone/build.sh && build/cache-standalone/cache_core_test'
 
   # Add future platform build jobs to needs. Publishes whichever legs succeeded,
   # so one failed or unscheduled runner does not hold back the rest.
