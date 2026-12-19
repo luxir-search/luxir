@@ -295,7 +295,9 @@ TEST_F(ParallelUpdateTest, chunkFailingWhileIndexingLeavesNoDocs) {
 // reports the error, so no chunk of the request may be published later: the
 // other chunks may already be installed, so the writer fails.
 TEST_F(ParallelUpdateTest, chunkFailingAtFlushPublishesNoDocs) {
-  CollectionHelper helper("main");
+  // The writer fails here, so it must not be the node the other tests share.
+  LuxirNode node;
+  CollectionHelper helper(node);
   auto iw = helper.getIndexWriter();
   ChunkGuard guard(iw);
 
