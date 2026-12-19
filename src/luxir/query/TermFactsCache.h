@@ -115,7 +115,8 @@ struct CachedFieldInfo {
     std::span<uint8_t> normsReady = {}; // Whole values and presence bitmap readiness per segment.
     std::span<uint8_t> exactBlockOnly = {}; // Whole-dictionary co-fetch previously failed.
     std::span<uint8_t> dictionaryReady = {}; // Routing data and term blocks held per segment.
-    bool requestedReady = false; // Unconditional norms and dictionary declarations are ready.
+    std::span<uint8_t> partsReady = {}; // Field parts held per segment.
+    bool requestedReady = false; // Unconditional norms, dictionary and parts declarations are ready.
     bool unresolved = false; // Declared field metadata opens only on a weight lookup.
     bool staged = false; // At least one field image needs range-cache acquisition.
   };
@@ -158,10 +159,11 @@ struct ExclusionRouting {
 // One consumer's stream use. The term and its key borrow the view cache's stable nodes.
 struct StreamUse {
   CachedFieldInfo* field;
-  CachedTermInfo* term; // Null for field-wide norms.
+  CachedTermInfo* term; // Null for field-wide norms and parts.
   std::string_view key;
   const SegmentUse* membership;
   uint8_t wanted;
+  SegmentSet segments = {}; // Field parts only: the segments that read them.
 #ifndef NDEBUG
   const VerifiedRead* declaration = nullptr;
 #endif
@@ -170,7 +172,8 @@ struct StreamUse {
 #ifndef NDEBUG
     if (declaration != other.declaration) return false;
 #endif
-    return term == other.term && field == other.field && membership == other.membership;
+    return term == other.term && field == other.field && membership == other.membership
+        && segments == other.segments;
   }
 };
 
