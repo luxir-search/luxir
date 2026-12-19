@@ -3,6 +3,7 @@
 #include "luxir/server/Stats.h"
 #include "luxir/store/Manifest.h"
 #include "luxir/store/object/ObjectDirectory.h"
+#include "luxir/store/object/S3List.h"
 #include "test/ColdMergeFixture.h"
 #include "test/CollectionHelper.h"
 #include "test/NestedTestData.h"
@@ -131,6 +132,17 @@ uint64_t checkIdle(LuxirNode& writer) {
   return stage.staged;
 }
 
+// A Begin whose reply was lost leaves an empty upload, which the bucket's lifecycle rule aborts in production.
+void abortLostBegins(ColdMergeBucket& bucket) {
+  auto trace = bucket.proxy.trace();
+  for (const auto& begin : trace) {
+    if (!begin.lostReply || begin.initiatedId.empty()) continue;
+    auto used = [&](const auto& request) { return request.uploadId == s3::encode(begin.initiatedId); };
+    EXPECT_TRUE(std::ranges::none_of(trace, used)) << begin.path;
+    bucket.origin.abortUpload({begin.path.substr(bucket.options.bucket.size() + 2), begin.initiatedId});
+  }
+}
+
 // Once the retention window has passed, the bucket holds the current commit and nothing else.
 void checkBucket(ColdMergeBucket& bucket, LuxirNode& writer, CleanupTime& time) {
   auto index = indexOf(writer);
@@ -160,7 +172,7 @@ struct Transient {
   int met = 0; // Armed failures that a request ran into.
 };
 
-constexpr size_t multipartTransients = 4; // The last entries, which only the upload of a large row can meet.
+constexpr size_t multipartTransients = 6; // The last entries, which only the upload of a large row can meet.
 
 std::vector<Transient> transients() {
   using enum S3FaultProxy::Fault;
@@ -171,8 +183,10 @@ std::vector<Transient> transients() {
       {"lost reply to a manifest PUT", LOSE_REPLY, {}, Manifest::kPrefix},
       {"lost reply to the STATE write", LOSE_REPLY, {}, "STATE"},
       {"503 on a part PUT", UNAVAILABLE, {.method = "PUT", .partNumber = 1}},
-      // The client repeats a Begin only when it is throttled. After any other failure the upload may exist.
       {"429 on Begin", THROTTLED, {.method = "POST", .uploads = true}},
+      {"503 on Begin", UNAVAILABLE, {.method = "POST", .uploads = true}},
+      // The repeated Begin opens a second upload, and the first stays empty (see abortLostBegins).
+      {"lost reply to Begin", LOSE_REPLY, {.method = "POST", .uploads = true}},
       {"503 on Complete", UNAVAILABLE, {.method = "POST", .uploads = false}},
       {"lost reply to Complete", LOSE_REPLY, {.method = "POST", .uploads = false}}};
 }
@@ -352,6 +366,7 @@ void randomDifferential(bool transientErrors) {
   }
   ASSERT_NO_FATAL_FAILURE(commit(true, 1));
   staged += checkIdle(*writer);
+  abortLostBegins(bucket);
   ASSERT_NO_FATAL_FAILURE(checkBucket(bucket, *writer, time));
   if (ops >= 2 * deck.size()) {
     // Two decks are certain to have uploaded the large row in parts, and all but certain to have merged.

@@ -434,7 +434,7 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
       }
     }
     if (rule && !rule->match.method.empty()) proxy.faultReplies.push_back(status);
-    return rule && rule->fault == LOSE_REPLY;
+    return observed.lostReply = rule && rule->fault == LOSE_REPLY;
   }
 
   void received() {

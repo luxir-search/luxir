@@ -481,6 +481,7 @@ struct S3ObjectStore::State {
   std::atomic<uint64_t> attempts = 0;
   std::atomic<uint64_t> retries = 0;
   std::atomic<uint64_t> backoffs = 0;
+  std::atomic<uint64_t> ambiguousBegins = 0;
 
   State(std::shared_ptr<const CurlRuntime> runtime, S3Options options,
         std::shared_ptr<const S3CredentialProvider> credentials)
@@ -729,9 +730,9 @@ struct S3ObjectStore::State {
 
       // Error bodies must be complete before their status or S3 code is trusted.
       if (retryNetwork(code)) {
-        if (op == Operation::BEGIN && !beforeSend(code)) {
-          throw failure(Kind::RETRY_EXHAUSTED, request, "multipart initiation outcome unknown");
-        }
+        // A Begin that may have applied is repeated. Only the returned ID gets parts, so an attempt
+        // without a reply can leave one empty upload for the bucket's lifecycle rule.
+        if (op == Operation::BEGIN && !beforeSend(code)) ambiguousBegins.fetch_add(1, std::memory_order_relaxed);
         retry(request, now, curl_easy_strerror(code));
         return;
       }
@@ -771,7 +772,7 @@ struct S3ObjectStore::State {
           status == 408 || status == 429 || (status >= 500 && status <= 599))) {
         if (status != 429) request.markAmbiguous(Kind::RETRY_EXHAUSTED, (uint16_t)status);
         if (op == Operation::BEGIN && status != 429 && s3Code != "SlowDown") {
-          throw failure(Kind::RETRY_EXHAUSTED, request, "multipart initiation outcome unknown");
+          ambiguousBegins.fetch_add(1, std::memory_order_relaxed);
         }
         retry(request, now, statusDetail());
         return;
@@ -1018,7 +1019,8 @@ std::string S3ObjectStore::nameSpace() const { return state->baseUrl; }
 
 S3ObjectStore::Stats S3ObjectStore::stats() const {
   return {state->requests.load(std::memory_order_relaxed), state->attempts.load(std::memory_order_relaxed),
-          state->retries.load(std::memory_order_relaxed), state->backoffs.load(std::memory_order_relaxed)};
+          state->retries.load(std::memory_order_relaxed), state->backoffs.load(std::memory_order_relaxed),
+          state->ambiguousBegins.load(std::memory_order_relaxed)};
 }
 
 // A MiB takes about as long to transfer as a request waits for its first byte, so larger reads split into parallel ones.

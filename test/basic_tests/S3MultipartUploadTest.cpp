@@ -96,32 +96,72 @@ protected:
   }
 };
 
-TEST_F(S3MultipartUploadTest, LostBeginWithoutIdIsNeverReplayed) {
+TEST_F(S3MultipartUploadTest, AmbiguousBeginIsRepeatedAndOnlyTheWinnerIsUsed) {
   options.maxAttempts = 3;
-  for (auto fault : {Proxy::DELAY_AND_DROP, Proxy::LOSE_REPLY}) {
-    SCOPED_TRACE(fault);
-    auto key = prefix + std::to_string(fault);
+  struct Case {
+    Proxy::Fault fault;
+    unsigned status = 0;
+    const char* code = "";
+    bool ambiguous = true; // The failed attempt may have opened an upload.
+  };
+  int number = 0;
+  for (auto [fault, status, code, ambiguous] : {Case{Proxy::UNAVAILABLE}, Case{Proxy::TIMED_OUT},
+       Case{Proxy::RESPONSE, 400, "RequestTimeout"}, Case{Proxy::CLOSE_BEFORE_REPLY}, Case{Proxy::LOSE_REPLY},
+       Case{Proxy::THROTTLED, 0, "", false}, Case{Proxy::RESPONSE, 503, "SlowDown", false}}) {
+    SCOPED_TRACE(number);
+    auto key = prefix + std::to_string(number++);
     S3ObjectStore store(options);
-    proxy->next(post(key, true), fault);
-    auto paused = proxy->pausedRequests();
-    auto result = std::async(std::launch::async, [&] { upload(store, key); });
-    auto release = scope_guard([&] { proxy->releaseDelayed(); });
-    if (fault == Proxy::DELAY_AND_DROP) {
-      ASSERT_TRUE(poll([&] { return proxy->pausedRequests() > paused; }));
-      EXPECT_FALSE(origin->probe(key));
-      proxy->releaseDelayed();
+    proxy->next(post(key, true), fault, status, std::string("<Error><Code>") + code + "</Code></Error>");
+    ASSERT_NO_THROW(upload(store, key));
+    EXPECT_EQ(ambiguous ? 1u : 0u, store.stats().ambiguousBegins);
+    auto requests = requestsFor(key);
+    std::vector<Proxy::Request> begins;
+    std::ranges::copy_if(requests, std::back_inserter(begins), &Proxy::Request::uploads);
+    ASSERT_EQ(2u, begins.size());
+    EXPECT_EQ(fault == Proxy::LOSE_REPLY, !begins[0].initiatedId.empty());
+    ASSERT_FALSE(begins[1].initiatedId.empty());
+    EXPECT_NE(begins[0].initiatedId, begins[1].initiatedId);
+    size_t sent = 0;
+    for (const auto& request : requests) {
+      if (request.uploadId.empty()) continue;
+      EXPECT_EQ(s3::encode(begins[1].initiatedId), request.uploadId) << request.method;
+      ++sent;
     }
-    EXPECT_THROW(result.get(), ObjectStoreError);
-    auto request = proxy->trace().back();
-    EXPECT_TRUE(request.uploads);
-    EXPECT_EQ(1u, request.attempt);
-    EXPECT_EQ(fault == Proxy::LOSE_REPLY ? 200u : 0u, request.upstreamStatus);
-    EXPECT_EQ(fault == Proxy::LOSE_REPLY, !request.initiatedId.empty());
-    EXPECT_FALSE(origin->probe(key));
+    EXPECT_EQ(3u, sent); // Two parts and Complete.
+    expectStored(key);
   }
-  EXPECT_EQ(2u, proxy->counts().posts);
-  EXPECT_EQ(0u, proxy->counts().aborts);
+}
+
+TEST_F(S3MultipartUploadTest, BeginExhaustionSendsNoParts) {
+  options.maxAttempts = 3;
+  S3ObjectStore store(options);
+  auto key = prefix + "exhausted";
+  for (int attempt = 0; attempt < 3; ++attempt) proxy->next(post(key, true), Proxy::UNAVAILABLE);
+  try { upload(store, key); ADD_FAILURE() << "expected the retry budget to run out"; }
+  catch (const ObjectStoreError& e) { EXPECT_EQ(Kind::RETRY_EXHAUSTED, e.kind()); }
+  EXPECT_EQ(3u, store.stats().ambiguousBegins);
+  EXPECT_EQ(3u, proxy->counts().posts);
   EXPECT_EQ(0u, proxy->counts().puts);
+  EXPECT_EQ(0u, proxy->counts().aborts);
+  EXPECT_FALSE(origin->probe(key));
+}
+
+TEST_F(S3MultipartUploadTest, LostCompleteIsProvenThroughARetriedHead) {
+  options.maxAttempts = 3;
+  S3ObjectStore store(options);
+  auto key = prefix + "proof";
+  auto complete = post(key, false);
+  proxy->next(complete, Proxy::LOSE_REPLY);
+  complete.attempt = 2; // S3 can answer a repeated Complete as if the upload never existed.
+  proxy->next(complete, Proxy::RESPONSE, 404, "<Error><Code>NoSuchUpload</Code></Error>");
+  proxy->next(match("HEAD", key), Proxy::UNAVAILABLE);
+  ASSERT_NO_THROW(upload(store, key));
+  std::vector<unsigned> proofs;
+  for (const auto& request : requestsFor(key)) {
+    if (request.checksumHead) proofs.push_back(request.injectedStatus ? request.injectedStatus : request.upstreamStatus);
+  }
+  EXPECT_EQ((std::vector<unsigned>{503, 200}), proofs);
+  expectStored(key);
 }
 
 TEST_F(S3MultipartUploadTest, PartReplaysTheSameBytesAndIdentity) {

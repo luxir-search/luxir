@@ -48,6 +48,7 @@ public:
     uint64_t attempts;  // Transfer starts, including failed connects. Curl's internal stale-connection replay stays in one attempt.
     uint64_t retries;   // Extra attempts actually started.
     uint64_t backoffs;  // Delays scheduled, including ones cancelled before the next attempt.
+    uint64_t ambiguousBegins; // Multipart Begin attempts that failed after the server may have opened an upload.
   };
 private:
   enum class Operation { GET, HEAD, CHECKSUM, LIST, PUT, BEGIN, PART, COMPLETE, ABORT, REMOVE };

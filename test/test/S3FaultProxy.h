@@ -41,6 +41,7 @@ public:
     unsigned upstreamStatus = 0;
     unsigned injectedStatus = 0; // A response sent by the proxy without contacting the origin.
     std::string initiatedId = "";
+    bool lostReply = false; // The origin answered and the proxy dropped the reply.
     bool checksumHead = false;
     struct Range { uint64_t offset; uint64_t length; };
     std::optional<Range> range = {}; // The requested closed byte interval, if present.

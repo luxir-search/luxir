@@ -597,6 +597,53 @@ TEST(DirectWriterTest, VersityIdlePartFailureFencesAcknowledgedAdd) {
   bucket.expectVisible(reader, {"first"});
 }
 
+TEST(DirectWriterTest, VersityBeginFailureAfterAnAcknowledgedBatch) {
+  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  for (bool exhausted : {false, true}) {
+    SCOPED_TRACE(exhausted);
+    Versity bucket;
+    Temp scratch, restarted;
+    CommitId durable;
+    {
+      auto config = bucket.multipartWriter(scratch);
+      if (!exhausted) config.store.options["s3"]["max-attempts"] = "3";
+      LuxirNode writer(config, Mode::PULL);
+      largeStoredSchema(writer);
+      ASSERT_TRUE(add(writer, "first"));
+      durable = snapshot(writer)->id;
+      auto index = writer.getCollection("main")->getShard()->requireIndexWriter();
+      auto begins = [&] {
+        return std::ranges::count_if(bucket.proxy.trace(), [](const auto& request) {
+          return request.method == "POST" && request.uploads && request.path.contains("/i/");
+        });
+      };
+      ASSERT_TRUE(largeStoredBatch(writer, 0, 20, false, false).success); // 5 MiB stays in the first part.
+      ASSERT_EQ(0, begins());
+      bucket.proxy.next({.method = "POST", .uploads = true}, S3FaultProxy::UNAVAILABLE);
+      auto crossing = largeStoredBatch(writer, 20, 20, false, false); // The same file passes 8 MiB.
+      if (exhausted) {
+        EXPECT_FALSE(crossing.success);
+        ASSERT_TRUE(poll([&] { return index->isClosed(); }));
+        EXPECT_EQ(1, begins());
+        EXPECT_FALSE(bucket.segmentPart(1));
+      } else {
+        ASSERT_TRUE(crossing.success);
+        EXPECT_EQ(2, begins());
+        CollectionHelper::UpdateBuilder commit;
+        auto result = CollectionHelper(writer).submit(commit.commit());
+        ASSERT_TRUE(result.success);
+        ASSERT_TRUE(result.commit);
+        durable = *result.commit;
+      }
+    }
+    LuxirNode reopened(bucket.multipartWriter(restarted), Mode::PULL);
+    EXPECT_EQ(durable, snapshot(reopened)->id);
+    LuxirNode reader(bucket.reader(), Mode::PULL);
+    EXPECT_EQ(durable, snapshot(reader)->id);
+    EXPECT_EQ(exhausted ? 1u : 41u, searchRows(reader).size());
+  }
+}
+
 TEST(DirectWriterTest, VersityTakeoverAbortsAnActivePart) {
   if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
   Versity bucket;

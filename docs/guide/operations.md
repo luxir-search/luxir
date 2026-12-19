@@ -187,7 +187,9 @@ conditional writes, reads, listing and deletion. Configure an S3
 `AbortIncompleteMultipartUpload` lifecycle rule for the writer's prefix.
 Set it to at least one day and longer than the slowest expected full write
 from Begin to Complete, plus margin. A crash can leave uncompleted parts
-that consume storage until the rule aborts the upload. A file completed before
+that consume storage until the rule aborts the upload. If Begin succeeds but
+the client gets no upload ID, the AbortIncompleteMultipartUpload rule also
+cleans up that empty upload. A file completed before
 the crash is a normal object. A later writer claim can sweep unreferenced
 files from older epochs. [AWS multipart permissions](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html) and [AWS incomplete-upload lifecycle rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html).
 
@@ -247,7 +249,9 @@ a prefix that another writer has used.
 
 Set an S3 lifecycle rule with `AbortIncompleteMultipartUpload` for the sync
 prefix, for example after seven days. A process crash can leave incomplete parts
-that consume storage until the rule aborts the upload. Set the age longer than
+that consume storage until the rule aborts the upload. If Begin succeeds but
+the client gets no upload ID, the AbortIncompleteMultipartUpload rule also
+cleans up that empty upload. Set the age longer than
 a normal upload of the largest expected file.
 
 ### Opt-in range cache
