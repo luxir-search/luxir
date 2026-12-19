@@ -26,6 +26,7 @@ public:
     std::optional<std::string> uploadId = {}; // Encoded. Empty string matches no uploadId.
     std::optional<uint32_t> partNumber = {}; // Zero matches no part number.
     size_t attempt = 0; // One-based per method and target. Zero matches any attempt.
+    std::optional<uint64_t> offset = {}; // Match a Range header by its start.
   };
   struct Request {
     std::string method;

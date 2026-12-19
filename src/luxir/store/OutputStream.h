@@ -121,7 +121,7 @@ public:
   const std::string& name() { return name_; }
 
   virtual size_t size() = 0;
-  // Valid after close and Directory::finishFile.
+  // Valid once OutputStream::close() succeeds, before Directory::finishFile.
   virtual uint64_t digest() const = 0;
   FileDescriptor descriptor() { return {name_, size(), digest()}; }
   virtual size_t pendingWriteBytes() const noexcept { return 0; }

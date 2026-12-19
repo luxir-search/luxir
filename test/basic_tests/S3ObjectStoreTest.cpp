@@ -1,11 +1,13 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "test/CacheTestUtils.h"
+#include "test/BucketTestUtils.h"
 #include "test/CollectionHelper.h"
 #include "test/ObjectQuery.h"
 #include "test/S3FaultProxy.h"
 #include "luxir/store/ReadRound.h"
 #include "luxir/store/ReadScope.h"
+#include "luxir/store/StorageReadError.h"
 #include "luxir/store/cache/CacheDirFactory.h"
 #include "luxir/store/object/S3ObjectStore.h"
 #include "luxir/store/object/Crc64Nvme.h"
@@ -14,7 +16,10 @@
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <cerrno>
 #include <cstdlib>
+#include <fcntl.h>
+#include <unistd.h>
 
 namespace luxir::test {
 
@@ -162,6 +167,227 @@ protected:
     return result;
   }
 };
+
+class S3VerifiedCopyTest : public S3IntegrationTest {
+protected:
+  static constexpr uint64_t width = 8 << 20;
+  std::unique_ptr<S3FaultProxy> proxy;
+  std::shared_ptr<S3ObjectStore> remote;
+  std::shared_ptr<CacheStorage> cache;
+  std::unique_ptr<CacheDirectory> sourceDir;
+  bucket_test::Temp scratch;
+
+  void SetUp() override {
+    S3IntegrationTest::SetUp();
+    if (IsSkipped()) return;
+    if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+    proxy = std::make_unique<S3FaultProxy>(options.endpoint);
+    auto config = via(*proxy);
+    config.activeTransfers = 8;
+    config.maxAttempts = 3;
+    remote = std::make_shared<S3ObjectStore>(config);
+    luxir::cache::CacheOptions cacheOptions;
+    cacheOptions.capacityBytes = 1 << 20;
+    cache = std::make_shared<CacheStorage>(cacheOptions, std::make_shared<StorageMemory>());
+    sourceDir = std::make_unique<CacheDirectory>(
+        std::make_shared<ObjectDirectory>(remote, prefix, ReadIdentity{}, ObjectDirFactory::defaultMaxWholeBytes), cache);
+  }
+
+  void TearDown() override {
+    if (cache) {
+      auto stats = cache->engine()->stats();
+      EXPECT_EQ(0u, stats.fetches);
+      EXPECT_EQ(0u, stats.fetchBytes);
+      EXPECT_EQ(0u, stats.admissionFailures);
+      EXPECT_EQ(0u, stats.residentBytes);
+      EXPECT_EQ(0u, stats.files);
+    }
+    S3IntegrationTest::TearDown();
+  }
+
+  FileDescriptor uploadSource(std::string_view bytes) {
+    put("source", bytes);
+    return {"source", bytes.size(), XXH3_64bits(bytes.data(), bytes.size())};
+  }
+
+  auto releaseOnExit() {
+    return scope_guard([transport = proxy.get(), held = true]() mutable {
+      if (std::exchange(held, false)) transport->releaseDelayed();
+    });
+  }
+};
+
+TEST_F(S3VerifiedCopyTest, DelayedFirstRangeHoldsTheRingInOrder) {
+  std::string bytes(4 * width + 7, 'r');
+  for (uint64_t i = 0; i < bytes.size(); i += width) bytes[i] = '0' + (char)(i / width);
+  auto expected = uploadSource(bytes);
+  auto source = sourceDir->openSource(expected.name);
+  ASSERT_TRUE(source);
+  auto grant = Directory::copyGrant(*source, UINT64_MAX);
+  EXPECT_EQ(File::NORMAL_WRITE_BUFFER + 4 * (width + source->shape().queuedBytes), grant);
+  auto context = std::make_shared<ReadContext>();
+  proxy->next({.method = "GET", .offset = 0}, S3FaultProxy::DELAY);
+  FSDirectory dest(scratch.path / "files", scratch.path);
+  CopyStats stats;
+  auto result = std::async(std::launch::async, [&] { return dest.copyFile(source, expected, "copy", context, grant, stats); });
+  auto release = releaseOnExit();
+  ASSERT_TRUE(waitForCache([&] {
+    return proxy->pausedRequests() == 1 && proxy->counts().gets >= 4 && proxy->inFlight() == 1;
+  }));
+  EXPECT_EQ(4u, proxy->counts().gets); // Three ranges returned with their slots still occupied.
+  EXPECT_FALSE(dest.openFile("copy"));
+  release.func();
+  EXPECT_TRUE(result.get().matches(expected));
+  EXPECT_EQ(std::optional(bytes), dest.readAll("copy"));
+  EXPECT_EQ(5u, stats.ranges);
+  EXPECT_EQ(bytes.size(), stats.readBytes);
+  EXPECT_EQ(1u, stats.files);
+  EXPECT_EQ(1u, proxy->counts().heads);
+  EXPECT_EQ(0u, proxy->counts().lists);
+  EXPECT_EQ(0u, context->requests.load());
+  EXPECT_EQ(0u, context->bytes.load());
+  std::vector<uint64_t> offsets;
+  for (const auto& request : proxy->trace()) {
+    if (request.method != "GET") continue;
+    ASSERT_TRUE(request.range);
+    EXPECT_EQ(206u, request.upstreamStatus);
+    EXPECT_EQ(std::min(width, bytes.size() - request.range->offset), request.range->length);
+    offsets.push_back(request.range->offset);
+  }
+  std::ranges::sort(offsets);
+  EXPECT_EQ((std::vector<uint64_t>{0, width, 2 * width, 3 * width, 4 * width}), offsets);
+}
+
+TEST_F(S3VerifiedCopyTest, StopAndDeadlineDrainTheAcceptedRead) {
+  constexpr uint64_t narrow = 64 << 10;
+  auto expected = uploadSource(std::string(narrow + 1, 'r'));
+  auto source = sourceDir->openSource(expected.name);
+  ASSERT_TRUE(source);
+  auto grant = File::NORMAL_WRITE_BUFFER + narrow + source->shape().queuedBytes;
+  for (bool stop : {true, false}) {
+    SCOPED_TRACE(stop);
+    auto context = std::make_shared<ReadContext>();
+    std::stop_source cancel;
+    if (stop) context->stop = cancel.get_token();
+    else context->deadline = ReadContext::Clock::now() + 500ms;
+    auto paused = proxy->pausedRequests();
+    proxy->next({.method = "GET", .offset = 0}, S3FaultProxy::DELAY);
+    RAMDir dest;
+    CopyStats stats;
+    auto result = std::async(std::launch::async, [&] { return dest.copyFile(source, expected, "copy", context, grant, stats); });
+    auto release = releaseOnExit();
+    ASSERT_TRUE(waitForCache([&] { return proxy->pausedRequests() > paused; }));
+    if (stop) {
+      cancel.request_stop();
+      EXPECT_EQ(std::future_status::timeout, result.wait_for(25ms));
+    } else {
+      EXPECT_EQ(std::future_status::timeout, result.wait_until(context->deadline + 25ms));
+    }
+    release.func();
+    try {
+      result.get();
+      ADD_FAILURE() << "expired copy succeeded";
+    } catch (const ApiError& e) {
+      EXPECT_EQ(stop ? "request_cancelled" : "deadline_exceeded", e.code);
+    }
+    EXPECT_FALSE(dest.openFile("copy"));
+    EXPECT_EQ(0u, stats.files);
+    EXPECT_EQ(1u, stats.ranges);
+    EXPECT_EQ(narrow, stats.readBytes);
+  }
+}
+
+TEST_F(S3VerifiedCopyTest, WriteFailureDrainsAndAReadFailureTakesPrecedenceOverDiskFull) {
+  int full = ::open("/dev/full", O_WRONLY | O_CLOEXEC);
+  if (full < 0) GTEST_SKIP() << "/dev/full is unavailable";
+  auto closeFull = scope_guard([&] { ::close(full); });
+  int readOnly = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(readOnly, 0);
+  auto closeReadOnly = scope_guard([&] { ::close(readOnly); });
+  auto expected = uploadSource(std::string(2 * width + 1, 'r'));
+  auto source = sourceDir->openSource(expected.name);
+  ASSERT_TRUE(source);
+  auto grant = File::NORMAL_WRITE_BUFFER + 2 * (width + source->shape().queuedBytes);
+  auto context = std::make_shared<ReadContext>();
+  FSDirectory dest(scratch.path / "files", scratch.path, std::make_shared<FSDirectory::ParentSync>(), scratch.path / "tmp");
+  for (auto [fd, failedRead] : {std::pair{full, false}, std::pair{full, true}, std::pair{readOnly, true}}) {
+    SCOPED_TRACE(std::format("disk full {}, read failure {}", fd == full, failedRead));
+    std::promise<void> opened;
+    auto writing = opened.get_future();
+    Signal::listen("fsFileOpened", [&](void*, void* name, void* openedFd) -> void* {
+      if (*(std::string_view*)name == "copy") {
+        EXPECT_GE(::dup2(fd, *(int*)openedFd), 0);
+        opened.set_value();
+      }
+      return nullptr;
+    });
+    auto unlisten = scope_guard([] { Signal::unlisten("fsFileOpened"); });
+    auto paused = proxy->pausedRequests();
+    auto gets = proxy->counts().gets;
+    proxy->next({.method = "GET", .offset = width}, S3FaultProxy::DELAY, failedRead ? 412 : 0);
+    CopyStats stats;
+    auto result = std::async(std::launch::async, [&] { return dest.copyFile(source, expected, "copy", context, grant, stats); });
+    auto release = releaseOnExit();
+    ASSERT_TRUE(waitForCache([&] { return proxy->pausedRequests() > paused; }));
+    ASSERT_EQ(std::future_status::ready, writing.wait_for(10s));
+    EXPECT_EQ(std::future_status::timeout, result.wait_for(25ms));
+    release.func();
+    try {
+      result.get();
+      ADD_FAILURE() << "copy with a write error succeeded";
+    } catch (const FileSystemIOError& e) {
+      EXPECT_FALSE(fd == full && failedRead);
+      EXPECT_EQ(fd == full ? ENOSPC : EBADF, e.errorNumber);
+    } catch (const StorageReadExpiredError&) {
+      EXPECT_TRUE(fd == full && failedRead);
+    }
+    EXPECT_EQ(gets + 2, proxy->counts().gets);
+    EXPECT_EQ(2u, stats.ranges);
+    EXPECT_EQ((failedRead ? 1 : 2) * width, stats.readBytes);
+    EXPECT_EQ(0u, stats.files);
+    EXPECT_FALSE(dest.openFile("copy"));
+    EXPECT_TRUE(std::filesystem::is_empty(scratch.path / "tmp"));
+  }
+}
+
+TEST_F(S3VerifiedCopyTest, ValidationAndRetriesStayWithTheSource) {
+  auto expected = uploadSource(payload);
+  auto source = sourceDir->openSource(expected.name);
+  ASSERT_TRUE(source);
+  auto grant = Directory::copyGrant(*source, UINT64_MAX);
+  auto context = std::make_shared<ReadContext>();
+  RAMDir dest;
+  CopyStats stats;
+  auto copy = [&](std::string_view name) { return dest.copyFile(source, expected, name, context, grant, stats); };
+
+  proxy->next(S3FaultProxy::CLOSE_IN_BODY);
+  EXPECT_TRUE(copy("partial").matches(expected));
+  EXPECT_EQ(2u, proxy->counts().gets);
+  EXPECT_EQ(1u, remote->stats().retries);
+  proxy->next(S3FaultProxy::RANGE_INTERVAL);
+  try {
+    copy("invalid");
+    ADD_FAILURE() << "copy accepted an invalid Content-Range";
+  } catch (const ObjectStoreError& e) {
+    EXPECT_EQ(Kind::DAMAGED, e.kind());
+  }
+  EXPECT_EQ(3u, proxy->counts().gets);
+
+  proxy->next(S3FaultProxy::UNAVAILABLE, 3);
+  EXPECT_THROW(copy("exhausted"), ReadRetryExhaustedError);
+  EXPECT_EQ(6u, proxy->counts().gets);
+  EXPECT_EQ(3u, remote->stats().retries);
+  put("source", "ABCDEFGHIJKLMNO");
+  EXPECT_THROW(copy("replaced"), StorageReadExpiredError);
+  EXPECT_EQ(7u, proxy->counts().gets);
+  EXPECT_EQ(412u, proxy->trace().back().upstreamStatus);
+  EXPECT_EQ(1u, proxy->counts().heads);
+  for (auto name : {"invalid", "exhausted", "replaced"}) EXPECT_FALSE(dest.openFile(name));
+  EXPECT_EQ(4u, stats.ranges);
+  EXPECT_EQ(payload.size(), stats.readBytes);
+  EXPECT_EQ(1u, stats.files);
+  EXPECT_EQ(0u, stats.mismatches);
+}
 
 class S3NodeTest : public S3IntegrationTest, public ::testing::WithParamInterface<int> {};
 

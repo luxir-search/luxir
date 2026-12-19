@@ -174,7 +174,8 @@ class FSFile : public File {
     while (len > 0) {
       auto n = ::write(fd, data, len);
       if (n < 0) {
-        throw FileIOException("FSFile: write failed for: " + path.string() + ": " + strerror(errno));
+        int error = errno;
+        throw FileSystemIOError("FSFile: write failed for: " + path.string() + ": " + strerror(error), error);
       }
       if (n == 0) {
         throw FileIOException("FSFile: write returned zero for: " + path.string());

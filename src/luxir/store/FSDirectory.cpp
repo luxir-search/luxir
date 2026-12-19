@@ -11,7 +11,10 @@ int openPrivateTemp(const std::filesystem::path& directory, std::filesystem::pat
   std::filesystem::create_directories(directory);
   auto temp = directory / newUuid();
   int fd = ::open(temp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-  if (fd < 0) throw FileIOException("Cannot create publication temp: " + temp.string() + ": " + strerror(errno));
+  if (fd < 0) {
+    int error = errno;
+    throw FileSystemIOError("Cannot create publication temp: " + temp.string() + ": " + strerror(error), error);
+  }
   path = std::move(temp);
   return fd;
 }

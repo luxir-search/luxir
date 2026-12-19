@@ -19,6 +19,8 @@ using namespace std::chrono_literals;
 
 namespace {
 
+constexpr uint64_t copyWidth = 8 << 20;
+
 void put(Directory& dir, std::string_view name, std::string_view bytes) {
   auto file = dir.createFile(name, {.expectedSize = bytes.size()});
   OutputStream out(file.get());
@@ -35,6 +37,121 @@ std::string read(ReadSource& source) {
   source.read(std::span(&op, 1), [&](size_t, std::exception_ptr error) noexcept { completion.set_value(error); });
   if (auto error = result.get()) std::rethrow_exception(error);
   return bytes;
+}
+
+class DirectoryVerifiedCopyTest : public ::testing::Test {
+protected:
+  std::filesystem::path path = std::filesystem::temp_directory_path() / ("luxir-copy-" + newUuid());
+  FSDirectory fs;
+  std::shared_ptr<ReadContext> context = std::make_shared<ReadContext>();
+
+  DirectoryVerifiedCopyTest() : fs(path / "files", path, std::make_shared<FSDirectory::ParentSync>(), path / "tmp") {}
+  void TearDown() override { std::filesystem::remove_all(path); }
+
+  static FileDescriptor descriptor(std::string_view bytes) {
+    return {"source", bytes.size(), XXH3_64bits(bytes.data(), bytes.size())};
+  }
+};
+
+TEST_F(DirectoryVerifiedCopyTest, LocalSourcesKeepTheirVersionAndReadExactRanges) {
+  RAMDir ram;
+  for (Directory* dir : {static_cast<Directory*>(&ram), static_cast<Directory*>(&fs)}) {
+    for (uint64_t size : {(uint64_t)0, copyWidth - 1, copyWidth, copyWidth + 1, 2 * copyWidth, 4 * copyWidth + 1}) {
+      SCOPED_TRACE(size);
+      std::string bytes(size, 'r');
+      for (uint64_t i = 0; i < size; i += copyWidth) bytes[i] = 'a' + (char)(i / copyWidth);
+      auto expected = descriptor(bytes);
+      put(*dir, expected.name, bytes);
+      auto held = dir->openSource(expected.name);
+      ASSERT_TRUE(held);
+      ASSERT_TRUE(dir->deleteFile(expected.name));
+      auto source = std::make_shared<CountingReadSource>(std::move(held));
+      CopyStats stats;
+      RAMDir dest;
+      auto grant = Directory::copyGrant(*source, UINT64_MAX);
+      if (!size) {
+        EXPECT_EQ(File::NORMAL_WRITE_BUFFER, grant);
+        EXPECT_EQ(0u, Directory::copyGrant(*source, grant - 1));
+      }
+      EXPECT_TRUE(dest.copyFile(source, expected, "copy", context, grant, stats).matches(expected));
+      EXPECT_EQ(std::optional(bytes), dest.readAll("copy"));
+      auto trace = source->snapshot();
+      uint64_t ranges = (size + copyWidth - 1) / copyWidth;
+      ASSERT_EQ(ranges, trace.calls);
+      ASSERT_EQ(ranges, trace.submissions.size());
+      EXPECT_EQ(ranges, stats.ranges);
+      EXPECT_EQ(size, stats.readBytes);
+      EXPECT_EQ(1u, stats.files);
+      EXPECT_EQ(0u, stats.mismatches);
+      for (uint64_t i = 0; i < ranges; ++i) {
+        auto& op = trace.submissions[i];
+        EXPECT_EQ(i * copyWidth, op.offset);
+        EXPECT_EQ(std::min(copyWidth, size - op.offset), op.length);
+        EXPECT_EQ(context.get(), op.context);
+        EXPECT_FALSE(op.advisory);
+        EXPECT_FALSE(op.metadata);
+      }
+    }
+  }
+}
+
+TEST_F(DirectoryVerifiedCopyTest, GrantReducesDepthBeforeWidth) {
+  std::string bytes(2 * copyWidth + 1, 'r');
+  auto expected = descriptor(bytes);
+  put(fs, expected.name, bytes);
+  auto held = fs.openSource(expected.name);
+  ASSERT_TRUE(held);
+  ASSERT_GE(held->shape().concurrency, 3u);
+  uint64_t queued = held->shape().queuedBytes;
+  constexpr uint64_t fixed = File::NORMAL_WRITE_BUFFER;
+  EXPECT_EQ(fixed + 3 * (copyWidth + queued), Directory::copyGrant(*held, UINT64_MAX));
+  for (uint64_t width : {copyWidth, copyWidth / 2, (uint64_t)(64 << 10)}) {
+    uint64_t available = fixed + (width == copyWidth ? 2 : 1) * (width + queued);
+    auto source = std::make_shared<CountingReadSource>(held);
+    CopyStats stats;
+    RAMDir dest;
+    EXPECT_EQ(available, Directory::copyGrant(*source, available));
+    EXPECT_TRUE(dest.copyFile(source, expected, "copy", context, available, stats).matches(expected));
+    EXPECT_EQ((bytes.size() + width - 1) / width, stats.ranges);
+    EXPECT_EQ(width, source->snapshot().submissions.front().length);
+  }
+  uint64_t tooSmall = fixed + queued + (64 << 10) - 1;
+  EXPECT_EQ(0u, Directory::copyGrant(*held, tooSmall));
+  auto source = std::make_shared<CountingReadSource>(held);
+  CopyStats stats;
+  RAMDir dest;
+  EXPECT_THROW(dest.copyFile(source, expected, "copy", context, tooSmall, stats), ResourceExhaustedError);
+  EXPECT_EQ(0u, source->snapshot().calls);
+  EXPECT_FALSE(dest.openFile("copy"));
+}
+
+TEST_F(DirectoryVerifiedCopyTest, MismatchAndCollisionKeepTheDestinationIntact) {
+  RAMDir ram;
+  auto expected = descriptor("source bytes");
+  put(ram, expected.name, "source bytes");
+  auto source = ram.openSource(expected.name);
+  auto grant = Directory::copyGrant(*source, UINT64_MAX);
+  CopyStats stats;
+  for (auto wrong : {FileDescriptor{expected.name, expected.size + 1, expected.xxh3},
+                     FileDescriptor{expected.name, expected.size, 0}}) {
+    try {
+      fs.copyFile(source, wrong, "copy", context, grant, stats);
+      ADD_FAILURE() << "copy with the wrong descriptor succeeded";
+    } catch (const FileIOException& e) {
+      EXPECT_EQ("copy_mismatch", e.code);
+    }
+    EXPECT_FALSE(fs.openFile("copy"));
+  }
+  EXPECT_EQ(2u, stats.mismatches);
+  EXPECT_EQ(1u, stats.ranges);
+  EXPECT_EQ(expected.size, stats.readBytes);
+  put(fs, "copy", "winner");
+  EXPECT_THROW(fs.copyFile(source, expected, "copy", context, grant, stats), FileIOException);
+  EXPECT_EQ(std::optional<std::string>("winner"), fs.readAll("copy"));
+  EXPECT_EQ(0u, stats.files);
+  EXPECT_EQ(2u, stats.ranges);
+  EXPECT_EQ(2 * expected.size, stats.readBytes);
+  EXPECT_TRUE(std::filesystem::is_empty(path / "tmp"));
 }
 
 // Instrument the real engine's operation entitlement without changing its reads or ledgers.

@@ -17,6 +17,14 @@ public:
       : ApiError(kind, std::move(code), message) { redact = kind == ErrorKind::INTERNAL; }
 };
 
+// Preserve errno when the caller can recover from disk space exhaustion.
+class FileSystemIOError : public FileIOException {
+public:
+  const int errorNumber;
+  FileSystemIOError(const std::string& message, int errorNumber)
+      : FileIOException(message), errorNumber(errorNumber) {}
+};
+
 // The kernel reported EIO: unlike resource or permission failures, this
 // makes the file suspect even when no checksum could be computed.
 class FileEIOError : public FileIOException {
