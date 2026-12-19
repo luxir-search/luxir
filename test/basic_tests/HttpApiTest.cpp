@@ -4496,6 +4496,42 @@ TEST_F(HttpApiTest, disconnectWhilePausedCancelsEmitter) {
   SUCCEED();
 }
 
+// Nothing reads the connection while a search runs; a client that resets it still stops the search.
+TEST_F(HttpApiTest, clientResetStopsItsSearch) {
+  using Reason = RequestControl::StopReason;
+  helper.index(flatdoc("id", "reset"), UpdateMessage::COMMIT);
+  std::atomic<bool> held{false};
+  std::promise<void> started;
+  std::promise<Reason> stopped;
+  Signal::listen("searchPrepare", [&](void* request, void*, void*) -> void* {
+    if (held.exchange(true)) return nullptr;
+    auto& control = static_cast<SearchRequest*>(request)->control;
+    started.set_value();
+    for (int i = 0; i < 2000 && control.observe() == Reason::NONE; i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    stopped.set_value(control.observe());
+    return nullptr;
+  });
+
+  net::io_context cioc;
+  tcp::socket sock(cioc);
+  sock.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), (unsigned short)port()));
+  http::request<http::string_body> req(http::verb::post, "/collections/main/_search", 11);
+  req.set(http::field::host, "127.0.0.1");
+  req.set(http::field::content_type, "application/json");
+  req.body() = R"({"max_parallel":1,"query":{"all":true}})";
+  req.prepare_payload();
+  http::write(sock, req);
+  EXPECT_EQ(std::future_status::ready, started.get_future().wait_for(std::chrono::seconds(10)));
+  beast::error_code ec;
+  sock.set_option(net::socket_base::linger(true, 0), ec);
+  sock.close(ec);
+  auto seen = stopped.get_future();
+  if (held.load()) EXPECT_EQ(Reason::EXTERNAL_STOP, seen.get());
+  Signal::unlisten("searchPrepare");
+}
+
 TEST_F(HttpApiTest, ndjsonCachedWriterFailsCleanlyAfterCollectionDelete) {
   auto created = httpRequest(port(), http::verb::post, "/collections/_create",
                              R"({"name":"admin_stream_delete"})");

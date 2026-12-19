@@ -2526,6 +2526,10 @@ private:
     // sibling; -2 stays serial here.  1 moves the synchronous engine.submit()
     // onto the task arena so this io thread is not occupied for the query's
     // duration; reply() then posts results back here.
+    // Nothing reads the socket while the search runs: a client that resets the
+    // connection must still stop its search (and any min_commit wait). The
+    // response's end stops the watch (respondSimple, finishResponse).
+    watchWaitDisconnect();
     ownedArena.release();  // dispatch owns completion and cleanup, including a scheduling failure
     engine.dispatch(*sreq, sreq->proto.max_parallel, SearchEngine::Receiver::MAY_EXECUTE);
   }
@@ -4891,6 +4895,7 @@ private:
   }
 
   void finishResponse() {
+    stopWaitDisconnect();
     finishRequestMetric();
     if (keepAlive_) {
       // Reset streaming state and serve the next request on this connection.
