@@ -226,7 +226,8 @@ luxir::Query* ProtobufQueryParser::parsePhrase(const luxir::api::PhraseQuery& ph
 luxir::Query* ProtobufQueryParser::parseMatchPhrasePrefix(
     const luxir::api::MatchPhrasePrefixQuery& query, const ResolvedFieldHandle& target) {
   QueryBuilder builder(
-      pool, schema, context.coerceContext, context.opName, context.warnings, &context.fields);
+      pool, schema, context.coerceContext, context.opName, context.warnings,
+      &context.fields, context.view.get(), context.minLiteralPrefix);
   return builder.createMatchPhrasePrefixQuery(target, query.text, query.slop, query.max_expansions);
 }
 

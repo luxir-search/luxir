@@ -1736,8 +1736,9 @@ Search has its own limits:
   - `search.multiterm-max-postings`: request-wide estimate, the summed docFreq of
     selected terms, not postings decoded. Fuzzy's scored rewrite is excluded.
   - `search.multiterm-min-prefix-length`: pattern-only minimum literal prefix in
-    bytes for unbounded prefix, wildcard, and regex queries. Finite languages
-    are exempt. It never consults the index or cache. A type-ahead endpoint
+    bytes for unbounded prefix, wildcard, and regex queries, and for a
+    `match_phrase_prefix` whose `max_expansions` exceeds the default `50`.
+    Finite languages are exempt. It never consults the index or cache. A type-ahead endpoint
     using N rejects keystrokes shorter than N. Default `0` disables the rule.
 - `multi_match` field lists containing patterns may resolve to at most `64`
   distinct physical targets after resolving search bindings and deduplicating,

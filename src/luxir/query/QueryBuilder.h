@@ -1494,7 +1494,9 @@ public:
   // match_phrase_prefix: analyze `text` with the field's chain like a phrase
   // and treat the last token as a prefix. The prefix expands against the
   // index at weight creation (PhrasePrefixQuery). maxExpansions 0 selects
-  // the default cap.
+  // the default cap. Above it the expansion is the request's to size, so
+  // the prefix must meet the operator's minimum literal prefix, as a prefix
+  // query's does.
   Query* createMatchPhrasePrefixQuery(std::string_view field, std::string_view text,
                                       int32_t slop = 0, int32_t maxExpansions = 0) {
     return createMatchPhrasePrefixQuery(fields.resolveLocal(field, OpClass::SEARCH, opName), text,
@@ -1530,6 +1532,9 @@ public:
       tokenPositions.push_back(pos);
     }
     if (tokens.empty()) return matchNoDocs();
+    if (maxExpansions > PhrasePrefixQuery::DEFAULT_MAX_EXPANSIONS) {
+      checkLiteralPrefix("match_phrase_prefix", target.physicalName, tokens.back(), tokens.back().size());
+    }
 
     auto terms = pool.make_span<std::string_view>(tokens.size() - 1);
     auto positions = pool.make_span<int32_t>(tokens.size());

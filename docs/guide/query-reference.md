@@ -325,7 +325,7 @@ A phrase whose last word is a prefix, for search-as-you-type:
 | `field` | Positional TEXT field. Required. |
 | `text` | Unanalyzed text. The field analyzer produces the phrase terms; the last analyzed word is the prefix. |
 | `slop` | Same as `phrase` slop. Default `0`; must be non-negative. |
-| `max_expansions` | Maximum terms the prefix expands to. Unset or `0` uses the default `50`; negative values are rejected. |
+| `max_expansions` | Maximum terms the prefix expands to. Unset or `0` uses the default `50`; negative values are rejected. Operator [expansion limits](#expansion-limits) apply; above `50` the prefix must also meet `search.multiterm-min-prefix-length`. |
 
 The prefix expands to the first `max_expansions` indexed terms that start
 with it, in term (byte) order across all segments, not the most frequent

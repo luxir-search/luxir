@@ -403,17 +403,27 @@ std::vector<PhrasePrefixQuery::Expansion> PhrasePrefixQuery::expand(
     auto& postingsReader = context.topReader.segments()[s].postingsReader();
     TermsEnum te(scratch, postingsReader, *segFieldInfo);
     PrefixTermsEnum prefixEnum(te, prefix);
-    int32_t n = 0;
-    for (; n < maxExpansions && prefixEnum.next(); n++) {
+    // The operator limits bound the scan as it runs, not after a request's
+    // max_expansions terms: visits are reported a slice at a time, and a
+    // segment past the expansion cap rejects the query at once, since the
+    // merged expansion below would exceed it too.
+    int64_t unreported = 0;
+    auto report = [&] {
+      if (budget.scanAllowance() != nullptr && budget.charge(unreported) == 0) {
+        budget.throwTermsExamined(describe());
+      }
+      unreported = 0;
+    };
+    for (int32_t n = 0; n < maxExpansions && prefixEnum.next(); n++) {
+      if (n == budget.maxExpansions()) budget.throwTooManyExpansions(describe());
       std::string_view term = prefixEnum.termView();
       char* bytes = scratch.alloc(term.size());
       std::copy(term.begin(), term.end(), bytes);
       found.push_back({{bytes, term.size()},
                        {(int64_t) te.docFreq(), (int64_t) te.totalTermFreq()}});
+      if (++unreported == MultiTermBudget::SCAN_SLICE) report();
     }
-    if (budget.scanAllowance() != nullptr && budget.charge(n) == 0) {
-      budget.throwTermsExamined(describe());
-    }
+    report();
   }
 
   std::sort(found.begin(), found.end(),

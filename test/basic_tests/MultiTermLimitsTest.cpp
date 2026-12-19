@@ -295,6 +295,40 @@ TEST_F(MultiTermLimitsTest, facetTermFilterIsExemptFromMinLiteralPrefix) {
   ASSERT_TRUE(req->ok()) << req->errorMsg();
 }
 
+// match_phrase_prefix stops its scan at the operator's expansion cap, and a
+// request that widens max_expansions past the default meets the minimum
+// literal prefix.
+TEST_F(MultiTermLimitsTest, phrasePrefixHonorsOperatorLimits) {
+  LuxirNode node(config(10, 1'000'000, 2));
+  CollectionHelper helper(node);
+  std::vector<Doc> docs;
+  for (int32_t i = 0; i < TERMS; i++) {
+    docs.push_back(flatdoc("id", "d" + std::to_string(i), "body_w", std::format("lead t{:03}", i)));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto run = [&](std::string_view text, int32_t maxExpansions) {
+    auto req = localReq(helper.getSearchEngine());
+    auto& cur = req->collection("main").topDocs("q");
+    cur.rawQuery() = qb::matchPhrasePrefix(cur.mr(), "body_w", text, 0, maxExpansions);
+    cur.limit(200);
+    req->execute(false);
+    return req;
+  };
+  auto narrow = run("lead t00", 1000);
+  ASSERT_TRUE(narrow->ok()) << narrow->errorMsg();
+  EXPECT_EQ(10u, narrow->getDocs().size());
+
+  auto wide = run("lead t0", 1'000'000);
+  EXPECT_EQ("too_many_expansions", wide->errorCode());
+  EXPECT_LE(wide->multiTermBudget.termsExamined(), 11);  // not all 100 terms under "t0"
+
+  auto bounded = run("lead t", 0);  // the default cap of 50
+  EXPECT_EQ("too_many_expansions", bounded->errorCode());
+  auto widened = run("lead t", 1000);
+  EXPECT_EQ("pattern_prefix_too_short", widened->errorCode());
+  EXPECT_EQ(0, widened->multiTermBudget.termsExamined());
+}
+
 TEST_F(MultiTermLimitsTest, fuzzyExpansionSharesTheBudget) {
   LuxirNode node(config(1000, 5, 0));
   CollectionHelper helper(node);
