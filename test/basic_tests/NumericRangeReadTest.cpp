@@ -337,6 +337,9 @@ TEST(NumericRangeReadTest, DeclaresOnlyThePartsTheBoundsLeaveOpen) {
     reads.root(range, planning, 0);
     EXPECT_EQ(before, counts->sourceReads());
     std::vector<uint8_t> parts(3);
+    // A range that misses every segment declares nothing, so the request never
+    // creates its term facts.
+    if (!planning.sharedTermFacts || !*planning.sharedTermFacts) return parts;
     auto* field = (**planning.sharedTermFacts).getCachedFieldInfo(number);
     if (field && field->cold && field->cold->requested) {
       for (size_t i = 0; i < parts.size(); ++i) parts[i] = field->cold->requested->fieldParts(i);
