@@ -1031,7 +1031,7 @@ DecodedFieldRecord::DecodedFieldRecord(const FieldRecordHeader& header, int32_t 
 
 uint32_t DecodedFieldRecord::allocatedBytes() const noexcept {
   auto bounds = hasBounds ? boundsKind(type, flags) : BoundsKind::NONE;
-  BlockLayout layout(boundsOffset() + boundsBytes(bounds), parts, columnKind(type, flags));
+  BlockLayout layout(boundsOffset() + boundsBytes(bounds), parts, field_parts::columnKind(type, flags));
   const auto* dictionary = terms();
   return layout.allocationBytes(dictionary ? dictionary->runs.size() : 0);
 }

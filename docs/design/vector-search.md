@@ -88,12 +88,17 @@ encoding. This includes removing a declaration that exposes an incompatible
 template. An empty field can change encoding. Buffered writes pinned to an
 earlier schema can still publish old-side segments.
 
-When candidates span both sides for a field, merge admission picks the side
-with more candidates. A tie follows the current vector type, or the first
-candidate if there is no current vector type. Each side can merge
-independently. kNN fails if an eligible vector uses an encoding incompatible
-with the current metric. Once the old documents are deleted, queries can
-score the new vectors even before a merge.
+Merge admission groups segments with compatible live layouts across fields.
+Merges keep bit and float encodings separate, and keep different stored
+dimensions separate within each encoding side. Background merges try starting
+points in proposal order. A force merge fails before starting any merge when
+live vectors for a field have conflicting stored dimensions within one side.
+With both bit and float encodings present, force merge is best effort and can
+leave more segments than requested. It takes the largest compatible group
+selection finds, with ties favoring the current schema and then proposal order.
+kNN fails if an eligible vector uses an encoding incompatible with the current
+metric. Once the old documents are deleted, queries can score the new vectors
+even before a merge.
 
 Ingest validates the vector it will store. A cosine field that keeps raw
 vectors (`normalize_on_write: false`) checks the norm of the encoded vector

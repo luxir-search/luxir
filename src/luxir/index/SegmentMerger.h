@@ -13,6 +13,7 @@
 #include "luxir/reader/FieldCursor.h"
 #include "IndexWriter.h"
 #include "OwnershipWriter.h"
+#include "MergeCompatibility.h"
 #include "MergeCostModel.h"
 #include "MergeOrder.h"
 #include "MergePostings.h"
@@ -974,11 +975,10 @@ private:
         requireCompatibleType(*batch.fields.front().record, *field.record);
         // A merged string field keeps either its terms or its bytes column, so
         // mixed sources would lose the values of the column-only ones.
-        if (FieldType::storage(field.record->type) == FieldType::Storage::TERMS
-            && !field.record->bytesColumn() != !batch.fields.front().record->bytesColumn()) {
-          throw ApiError(ErrorKind::FAILED_PRECONDITION, "mixed_string_storage", std::format(
-              "Cannot merge segments that index the string field '{}' with segments that hold it column-only", batch.name));
-        }
+        if (FieldType::storage(field.record->type) == FieldType::Storage::TERMS &&
+            MergeFieldSignature::hasBytesColumn(*field.record) !=
+                MergeFieldSignature::hasBytesColumn(*batch.fields.front().record))
+          throw mixedStringStorage(batch.name);
       }
 
       // If merging would break any of the segment max constraints (i.e. number of unique terms in a field)
@@ -1293,6 +1293,9 @@ public:
     bool replay = false;
     int64_t arbitraryPointValues = 0;
     for (const auto& field : fields) {
+      assert(compatiblePersistedType(*fields.front().record, *field.record));
+      assert(storage != FieldType::Storage::TERMS ||
+             (field.record->bytesColumn() != nullptr) == (fields.front().record->bytesColumn() != nullptr));
       ordColumn = ordColumn && mergesOrdColumn(*field.record);
       replay = replay || replaysOrdColumn(*field.record);
       docsWithField += field.record->docsWithField;
@@ -1327,17 +1330,16 @@ public:
     if (fields.front().record->bytesColumn()) {
       // Different fixed strides can also require an output end-offset column.
       reorderBytes += MonoWriter::workspaceBytes(numValues);
-      // Strings may build a dictionary (mergeStrDictionary).
+      // For TERMS, both admission and field planning supply a single string
+      // layout. A bytes batch may build a dictionary (mergeStrDictionary).
       if (storage == FieldType::Storage::TERMS) {
         uint64_t plainBytes = 0, entries = 0, inputEntries = 0;
         for (const auto& field : fields) {
-          // Merge selection prices sources the merge may still refuse, among
-          // them indexed strings without the column the others have.
-          if (!field.record->bytesColumn()) continue;
-          const auto& column = *field.record->bytesColumn();
-          plainBytes += column.plainBytes();
-          entries += column.dictionary() ? column.entries : (uint64_t)field.record->numValues;
-          inputEntries += column.entries;
+          const auto* column = field.record->bytesColumn();
+          assert(column);
+          plainBytes += column->plainBytes();
+          entries += column->dictionary() ? column->entries : (uint64_t)field.record->numValues;
+          inputEntries += column->entries;
         }
         // Each input dictionary also maps its entries to insertion ids.
         reorderBytes += (int64_t)(StringDictionary::buildBytesBound(plainBytes, entries) + inputEntries * sizeof(uint32_t));
@@ -1349,7 +1351,10 @@ public:
       }
       if (storage == FieldType::Storage::VECTOR)
         for (const auto& field : fields) {
-          auto stride = field_parts::bytesStride(*field.record->bytesColumn(), field.record->numValues);
+          const auto* column = field.record->bytesColumn();
+          // A record without a column has no vector values to transcode.
+          if (!column) continue;
+          auto stride = field_parts::bytesStride(*column, field.record->numValues);
           // A floating input uses at least one byte per dimension. Two f32
           // buffers cover every conversion. BIT never converts to a float.
           if (VectorReader::encodingOf(*field.record) != VectorEncoding::BIT)

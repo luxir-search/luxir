@@ -8,6 +8,7 @@
 #include "test/TestUtils.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
+#include "test/NestedTestData.h"
 #include "test/SchemaBuilder.h"
 #include "test/QueryBuild.h"
 #include "luxir/codec/StringDictionary.h"
@@ -1642,14 +1643,140 @@ TEST_F(StrColTest, mergeRefusesToMixIndexedAndColumnOnlySegments) {
       auto doc = indexed ? flatdoc("id", "indexed", "value", "y") : flatdoc("id", "plain", "a_i", 1, "value", "x");
       ASSERT_TRUE(helper.index(doc, UpdateMessage::COMMIT).success);
     }
-    ExpectLog quiet("Cannot merge segments that index the string field 'value'");
+    auto writer = helper.getIndexWriter();
+    auto before = readDurableIndexInfo(writer->dir);
+    ASSERT_EQ(2u, before->segments.size());
     CollectionHelper::UpdateBuilder merge;
+    merge.add(flatdoc("id", "committed", "value", "z"));
+    ExpectLog quiet("Cannot merge segments that index the string field 'value'");
     auto refused = helper.submit(merge.commit(true, 1));
     EXPECT_FALSE(refused.success);
+    EXPECT_EQ(ErrorKind::FAILED_PRECONDITION, refused.error_kind);
+    EXPECT_EQ("mixed_string_storage", refused.error_code);
     EXPECT_TRUE(refused.error_message.contains("'value'")) << refused.error_message;
+    EXPECT_TRUE(refused.error_message.contains("Data commit succeeded")) << refused.error_message;
+    auto after = readDurableIndexInfo(writer->dir);
+    ASSERT_EQ(3u, after->segments.size());
+    for (const auto& seg : before->segments) {
+      EXPECT_TRUE(std::ranges::contains(after->segments, seg.seg_id, &api::SegmentInfo::seg_id));
+    }
+    auto failure = writer->testLastMergeFailure();
+    ASSERT_TRUE(failure);
+    EXPECT_EQ("select_sources", failure->phase);
+    EXPECT_EQ(0u, failure->outputSegId);
+    EXPECT_EQ(3u, failure->sourceSegIds.size());
+
+    writer->setMergeFactor(3);
+    writer->testDrain();
+    EXPECT_EQ(2u, helper.durableSegmentCount());
     auto values = fetchValues(helper, "value");
     EXPECT_EQ(vecs("x"), values["plain"]);
     EXPECT_EQ(vecs("y"), values["indexed"]);
+    EXPECT_EQ(vecs("z"), values["committed"]);
+  }
+}
+
+TEST_F(StrColTest, mixedLevelMergesBothLayouts) {
+  for (bool indexedFirst : {false, true}) {
+    SCOPED_TRACE(indexedFirst);
+    CollectionHelper helper;
+    helper.clear();
+    auto writer = helper.getIndexWriter();
+    writer->setMergeFactor(5);
+    SchemaBuilder schema;
+    auto& field = schema.field("value");
+    field.type = api::FieldDef::FieldClass::STRING;
+    field.column = true;
+    std::map<std::string, std::vector<std::string>> expected;
+    auto add = [&](int i) {
+      auto id = std::to_string(i);
+      auto value = "value" + id;
+      ASSERT_TRUE(helper.index(flatdoc("id", id, "value", value), UpdateMessage::COMMIT).success);
+      writer->testDrain();
+      expected[id] = vecs(value);
+    };
+    for (int i = 0; i < 5; ++i) {
+      if (i == 0 || i == 2) {
+        field.index = (i == 0 ? indexedFirst : !indexedFirst) ?
+            api::FieldDef::IndexMode::MATCH : api::FieldDef::IndexMode::NONE;
+        schema.set(helper.collection());
+      }
+      add(i);
+    }
+    auto layouts = [&] {
+      std::vector<std::pair<int32_t, bool>> out;
+      auto reader = writer->snapshots.readers.getReader();
+      for (const auto& seg : reader->segments()) {
+        const auto* info = seg.postingsReader().fieldInfo("value");
+        EXPECT_NE(nullptr, info);
+        if (info) out.emplace_back(seg.postingsReader().maxDoc(), (bool)info->ordColumn());
+      }
+      std::ranges::sort(out);
+      return out;
+    };
+    EXPECT_EQ((std::vector<std::pair<int32_t, bool>>{{1, !indexedFirst}, {1, !indexedFirst},
+                                                   {1, !indexedFirst}, {2, indexedFirst}}), layouts());
+    add(5);
+    EXPECT_EQ((std::vector<std::pair<int32_t, bool>>{{2, indexedFirst}, {4, !indexedFirst}}), layouts());
+    EXPECT_EQ(expected, fetchValues(helper, "value"));
+    EXPECT_FALSE(writer->testLastMergeFailure());
+  }
+}
+
+TEST_F(StrColTest, deletedLayoutDoesNotBlockMerge) {
+  for (bool indexedFirst : {false, true}) {
+    SCOPED_TRACE(indexedFirst);
+    CollectionHelper helper;
+    helper.clear();
+    auto writer = helper.getIndexWriter();
+    writer->setMergeFactor(100);
+    SchemaBuilder schema;
+    for (auto path : {"items", "items.parts"}) schema.field(path).type = api::FieldDef::FieldClass::NESTED;
+    auto& root = schema.field("value");
+    auto& child = schema.field("items.parts.value");
+    auto setLayout = [&](bool indexed, bool column) {
+      for (auto* field : {&root, &child}) {
+        field->type = api::FieldDef::FieldClass::STRING;
+        field->column = column;
+        field->index = indexed ? api::FieldDef::IndexMode::MATCH : api::FieldDef::IndexMode::NONE;
+      }
+      schema.set(helper.collection());
+    };
+    setLayout(indexedFirst, !indexedFirst);
+    CollectionHelper::UpdateBuilder old;
+    nested_test::add(old, R"({"id":"dead","value":"old","items":{"parts":{"value":"old"}}})");
+    old.add(flatdoc("id", "other"));
+    ASSERT_TRUE(helper.submit(old.commit(true)).success);
+    setLayout(!indexedFirst, true);
+    CollectionHelper::UpdateBuilder fresh;
+    nested_test::add(fresh, R"({"id":"kept","value":"new","items":{"parts":{"value":"new"}}})");
+    ASSERT_TRUE(helper.submit(fresh.commit(true)).success);
+    ASSERT_TRUE(helper.deleteById("dead", UpdateMessage::COMMIT).success);
+    if (indexedFirst) {
+      CollectionHelper::UpdateBuilder force;
+      ASSERT_TRUE(helper.submit(force.commit(true, 1)).success);
+    } else {
+      writer->setMergeFactor(2);
+      writer->testDrain();
+    }
+    ASSERT_EQ(1u, helper.durableSegmentCount());
+    auto reader = writer->snapshots.readers.getReader();
+    ASSERT_EQ(1u, reader->segments().size());
+    auto& core = reader->segments()[0].segmentCore();
+    auto* parts = core.spaceReader("items.parts");
+    ASSERT_NE(nullptr, parts);
+    EXPECT_EQ(1, parts->maxDoc());
+    for (const auto* info : {core.rootReader().fieldInfo("value"), parts->fieldInfo("items.parts.value")}) {
+      ASSERT_NE(nullptr, info);
+      EXPECT_EQ(indexedFirst, (bool)info->bytesColumn());
+      EXPECT_EQ(!indexedFirst, (bool)info->ordColumn());
+      EXPECT_EQ(1, info->docsWithField);
+    }
+    auto values = fetchValues(helper, "value");
+    EXPECT_EQ(2u, values.size());
+    EXPECT_EQ(vecs("new"), values.at("kept"));
+    EXPECT_TRUE(values.contains("other"));
+    EXPECT_FALSE(writer->testLastMergeFailure());
   }
 }
 

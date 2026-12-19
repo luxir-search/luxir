@@ -391,6 +391,51 @@ TEST_F(VectorBitTest, mergePrefersMajorityWhenSmallestSegmentIsOnOldSide) {
   installField(h.collection(), "other_v", api::VectorMetric::HAMMING, 16);
 }
 
+TEST_F(VectorBitTest, backgroundMergeSeparatesStoredDimensions) {
+  CollectionHelper h("main");
+  auto writer = h.getIndexWriter();
+  writer->setMergeFactor(100);
+  for (int i = 0; i < 3; ++i) {
+    int dims = i == 0 ? 8 : 16;
+    ASSERT_TRUE(h.index(flatdoc("id", std::to_string(i), "emb_v", Vec(dims, 0.5f)), UpdateMessage::COMMIT).success);
+  }
+  writer->setMergeFactor(3);
+  writer->testDrain();
+
+  ASSERT_EQ(2u, h.durableSegmentCount());
+  auto reader = writer->snapshots.readers.getReader();
+  const auto& old = *reader->segments()[0].postingsReader().fieldInfo("emb_v");
+  const auto& merged = *reader->segments()[1].postingsReader().fieldInfo("emb_v");
+  EXPECT_EQ(VectorReader::encodingOf(old), VectorReader::encodingOf(merged));
+  EXPECT_EQ(8, VectorReader::dimensionsOf(old, old.bytesStride()));
+  EXPECT_EQ(16, VectorReader::dimensionsOf(merged, merged.bytesStride()));
+  EXPECT_EQ(2, merged.docsWithField);
+  EXPECT_FALSE(writer->testLastMergeFailure());
+
+  writer->setMergeFactor(100);
+  auto before = readDurableIndexInfo(writer->dir);
+  CollectionHelper::UpdateBuilder request;
+  request.add(flatdoc("id", "committed"));
+  ExpectLog quiet("different stored dimensions for vector field 'emb_v'");
+  auto refused = h.submit(request.commit(true, 1));
+  EXPECT_FALSE(refused.success);
+  EXPECT_EQ(ErrorKind::FAILED_PRECONDITION, refused.error_kind);
+  EXPECT_EQ("mixed_vector_dimensions", refused.error_code);
+  EXPECT_TRUE(refused.error_message.contains("'emb_v'")) << refused.error_message;
+  EXPECT_TRUE(refused.error_message.contains("Data commit succeeded")) << refused.error_message;
+  writer->testDrain();
+  auto failure = writer->testLastMergeFailure();
+  ASSERT_TRUE(failure);
+  EXPECT_EQ("select_sources", failure->phase);
+  EXPECT_EQ(0u, failure->outputSegId);
+  auto after = readDurableIndexInfo(writer->dir);
+  ASSERT_EQ(3u, after->segments.size());
+  for (const auto& seg : before->segments) {
+    EXPECT_TRUE(std::ranges::contains(after->segments, seg.seg_id, &api::SegmentInfo::seg_id));
+  }
+  EXPECT_EQ(vecs("0", "1", "2", "committed"), allIds(h));
+}
+
 TEST_F(VectorBitTest, knnIgnoresDeletedVectorsAcrossBit) {
   CollectionHelper h("main");
   SchemaBuilder b;
@@ -424,7 +469,7 @@ TEST_F(VectorBitTest, knnIgnoresDeletedVectorsAcrossBit) {
   ASSERT_TRUE(h.deleteById("old", UpdateMessage::COMMIT).success);
   EXPECT_EQ((std::vector{VectorEncoding::F32, VectorEncoding::BIT}), segmentEncodings(h, "emb"));
   EXPECT_EQ((std::vector<Hit>{{"b0", 1.0f}, {"b1", 15.0f / 16.0f}}), knnHits("emb", signs(1), 2, true));
-  SignalGate membership("inspectVectorMembership", 1);
+  SignalGate membership("inspectMergeMembership", 1);
   auto force = std::async(std::launch::async, [&] { return forceMerge(h); });
   auto release = scope_guard([&] { membership.open(); });
   ASSERT_TRUE(membership.wait());

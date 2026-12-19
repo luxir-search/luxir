@@ -21,6 +21,7 @@
 #include "test/CollectionHelper.h"
 #include "test/LuxirTest.h"
 #include "test/SchemaBuilder.h"
+#include "test/SignalGate.h"
 #include "test/TestUtils.h"
 
 using namespace luxir;
@@ -246,6 +247,89 @@ TEST_F(MergeLimitsTest, reclaimRewritesTerminalSegmentPastDeletesPct) {
   EXPECT_EQ(1u, helper.getIndexWriter()->stats(false).reclaimMerges);
 }
 
+TEST_F(MergeLimitsTest, incompatibleReclaimKeepsWinner) {
+  CollectionHelper helper("incompatible_reclaim");
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(100);
+  SchemaBuilder schema;
+  auto& field = schema.field("value");
+  field.type = api::FieldDef::FieldClass::STRING;
+  field.column = true;
+  field.index = api::FieldDef::IndexMode::MATCH;
+  schema.set(helper.collection());
+  CollectionHelper::UpdateBuilder small;
+  for (int i = 0; i < 8; ++i) small.add(flatdoc("id", "small" + std::to_string(i), "value", "indexed"));
+  ASSERT_TRUE(helper.submit(small.commit(true)).success);
+
+  field.index = api::FieldDef::IndexMode::NONE;
+  schema.set(helper.collection());
+  CollectionHelper::UpdateBuilder large;
+  for (int i = 0; i < 4; ++i) {
+    large.add(flatdoc("id", "large" + std::to_string(i), "value", std::string(4096, (char)('a' + i))));
+  }
+  ASSERT_TRUE(helper.submit(large.commit(true)).success);
+  auto before = readDurableIndexInfo(writer->dir);
+  ASSERT_EQ(2u, before->segments.size());
+  auto bytes = [](const auto& seg) {
+    return std::accumulate(seg.files.begin(), seg.files.end(), uint64_t{0},
+                           [](uint64_t sum, const auto& file) { return sum + file.size; });
+  };
+  auto heavyBytes = bytes(before->segments[1]);
+  auto byteCap = 3 * heavyBytes / 4;
+  ASSERT_LT(bytes(before->segments[0]), heavyBytes / 4);
+  // After deletes the older segment is terminal by docs and the newer one
+  // by bytes. They fit together, but the newer one has more dead bytes.
+  setMergePolicy(helper, std::format(R"({{"max_merged_segment_docs":10,"max_merged_segment_bytes":{}}})", byteCap));
+  SignalGate swaps("mergeSwap");
+  deleteIds(helper, {"small0", "small1", "large0", "large1"});
+  writer->setMergeFactor(99);
+  writer->testDrain();
+  ASSERT_EQ(2u, swaps.calls().size());
+  auto rewritten = segments(helper);
+  ASSERT_EQ(2u, rewritten.size());
+  auto first = std::ranges::find(rewritten, swaps.calls()[0][0], &IndexWriter::SegmentStats::segId);
+  ASSERT_NE(rewritten.end(), first);
+  EXPECT_EQ(2, first->maxDoc);
+  EXPECT_EQ((std::vector<int32_t>{2, 6}), liveDocs(helper));
+  for (const auto& seg : rewritten) EXPECT_EQ(seg.liveDocs, seg.maxDoc);
+  EXPECT_EQ(2u, writer->stats(false).reclaimMerges);
+  EXPECT_FALSE(writer->testLastMergeFailure());
+}
+
+TEST_F(MergeLimitsTest, rightmostReclaimWinnerKeepsCompatibleLeftNeighbor) {
+  CollectionHelper helper("reclaim_left");
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(100);
+  addSegment(helper, "left", 8);
+  SchemaBuilder schema;
+  auto& field = schema.field("payload");
+  field.type = api::FieldDef::FieldClass::STRING;
+  field.column = true;
+  field.index = api::FieldDef::IndexMode::NONE;
+  schema.set(helper.collection());
+  CollectionHelper::UpdateBuilder right;
+  for (int i = 0; i < 4; ++i) {
+    right.add(flatdoc("id", "right" + std::to_string(i), "tag_s", "t", "payload", std::string(4096, (char)('a' + i))));
+  }
+  ASSERT_TRUE(helper.submit(right.commit(true)).success);
+  auto before = readDurableIndexInfo(writer->dir);
+  ASSERT_EQ(2u, before->segments.size());
+  auto bytes = [](const auto& seg) {
+    return std::accumulate(seg.files.begin(), seg.files.end(), uint64_t{0},
+                           [](uint64_t sum, const auto& file) { return sum + file.size; });
+  };
+  auto rightBytes = bytes(before->segments[1]);
+  ASSERT_LT(bytes(before->segments[0]), rightBytes / 4);
+  setMergePolicy(helper, std::format(R"({{"max_merged_segment_docs":10,"max_merged_segment_bytes":{}}})",
+                                     3 * rightBytes / 4));
+  deleteIds(helper, {"left0", "left1", "right0", "right1"});
+  writer->setMergeFactor(99);
+  writer->testDrain();
+  EXPECT_EQ(std::vector<int32_t>{8}, liveDocs(helper));
+  EXPECT_EQ(1u, writer->stats(false).reclaimMerges);
+  EXPECT_FALSE(writer->testLastMergeFailure());
+}
+
 TEST_F(MergeLimitsTest, reclaimLeavesSegmentUnderDeletesPct) {
   CollectionHelper helper("merge_limits_no_reclaim");
   buildTerminalSegment(helper, "");
@@ -367,6 +451,31 @@ TEST_F(MergeLimitsTest, workingSetLeavesOutAHeavyFirstSource) {
   setMergePolicy(helper, R"({"params":{"merge_factor":3}})");
   helper.getIndexWriter()->maxMergeWorkingSetBytes = together;  // fits the two light segments
   build(helper);
+  EXPECT_EQ((std::vector<int32_t>{2, 4}), liveDocs(helper));
+}
+
+TEST_F(MergeLimitsTest, lowerCapAdmitsSubsetOfStalledMerge) {
+  CollectionHelper helper("cap_after_stall");
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(100);
+  addSegments(helper, "a", 3);
+  auto before = readDurableIndexInfo(writer->dir);
+  ASSERT_EQ(3u, before->segments.size());
+  {
+    SignalGate fail("mergeStart", 1, 1, nullptr, true);
+    writer->setMergeFactor(3);
+    ASSERT_TRUE(fail.wait());
+    fail.open();
+    writer->testDrain();
+  }
+  auto failure = writer->testLastMergeFailure();
+  ASSERT_TRUE(failure);
+  EXPECT_EQ((std::vector{before->segments[0].seg_id, before->segments[1].seg_id, before->segments[2].seg_id}),
+            failure->sourceSegIds);
+  EXPECT_EQ((std::vector<int32_t>{2, 2, 2}), liveDocs(helper));
+
+  setMergePolicy(helper, R"({"params":{"merge_factor":3},"max_merged_segment_docs":4})");
+  writer->testDrain();
   EXPECT_EQ((std::vector<int32_t>{2, 4}), liveDocs(helper));
 }
 

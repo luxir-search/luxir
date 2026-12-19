@@ -706,14 +706,15 @@ The two size defaults can be changed per node with the
 [`--indexing.merge-max-*` flags](operations.md).
 
 A segment's bytes are its data files without its live docs file, prorated by
-its live docs. A merge takes its sources in segment order and stops before the
-first that would carry it past a cap. A segment over half of either cap is
-terminal: `log` no longer selects it, and stats report it as `terminal`.
+its live docs. A merge takes compatible sources in segment order and stops
+before the first that would carry it past a cap. A segment over half of either
+cap is terminal: `log` no longer selects it, and stats report it as `terminal`.
 Once more than `deletes_pct_allowed` of a terminal segment is deleted, the
-writer rewrites it, joined by adjacent such segments while the result fits,
-when no other merge can run. Other segments drop their deletes as they merge. These
-rewrites are not done on remote storage yet. A force merge (`max_segments`)
-ignores the caps and logs a warning when it passes one.
+writer rewrites it when no other merge can run. It picks adjacent candidates
+that fit the caps before checking compatibility, so an incompatible neighbor
+can use room a compatible one could have had. Other segments drop their
+deletes as they merge. These rewrites are not done on remote storage yet. A
+force merge (`max_segments`) ignores the caps and logs a warning when it passes one.
 
 The defaults suit collections up to a few hundred GB. A multi-TB collection
 would otherwise hold thousands of 5 GiB segments, and every segment adds
@@ -733,7 +734,7 @@ POST /collections/logs/_schema
 
 | Policy | Params | Behavior |
 |---|---|---|
-| `log` | `merge_factor` (integer, at least 2; default the node's `--indexing.merge-factor`) | A segment's level is how many times `merge_factor` divides into its live row count (its documents, or a nested field's child rows when there are more, prorated by its live documents). Once `merge_factor` segments share a level, that level's segments merge into one, lowest level first. A level also merges with fewer segments once their live size reaches a cap, building a terminal segment. Terminal segments take no part |
+| `log` | `merge_factor` (integer, at least 2; default the node's `--indexing.merge-factor`) | A segment's level is how many times `merge_factor` divides into its live row count (its documents, or a nested field's child rows when there are more, prorated by its live documents). Once `merge_factor` segments share a level, the policy proposes that level for merging, lowest level first. It also proposes a level with fewer segments once their live size reaches a cap. Compatibility can split a proposal, so a level can produce several merges and a cap-triggered merge can produce a nonterminal segment. Terminal segments take no part. |
 
 Plugins can register other policies, for example one that merges only
 segments with overlapping ranges on a timestamp or tenant field, so each
@@ -1578,14 +1579,22 @@ documents too. An in-place reindex can therefore need repeating until all
 segments have positions. With `stored_phrases: true` and stored source
 values, phrases keep matching throughout an upgrade or downgrade.
 
-A merge refuses to combine segments that index a `string` field with segments
-that hold it column-only (`index: "none"`), since it would lose the older
-values. The segments stay searchable and other merges proceed. Reindex the
-older documents after changing `index` on such a field.
+Changing a `string` field between indexed and column-only (`index: "none"`)
+storage leaves existing segments in their original layout. Background
+merges combine compatible segments of either layout. Segments with no live
+values for the field can join either group.
 
-Schema edits are not checked for compatibility with existing data. To change
-a field's type or analysis, use a new field or variant label and reindex.
-Removing and reusing a name does not erase its old indexed values.
+A force merge refuses selected sources with live values that disagree on a
+field's persisted type or type parameters. This check takes precedence over
+`mixed_string_storage`, which is the error for selected live values in both
+string layouts. The data commit still succeeds.
+
+Schema edits can leave segments with different persisted types or analysis.
+Some vector encoding changes are checked against existing segment data. Date
+unit changes are checked against the previous schema. Removing a field and
+then declaring it again bypasses the date unit check and leaves old indexed
+values in place. To change a field's type or analysis, use a new field or
+variant label and reindex.
 
 ## Limits
 

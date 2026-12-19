@@ -339,9 +339,11 @@ public:
     bool proposal; // admission could not select a usable source set
     IndexSortPtr order; // an order violation expires on an effective sort change
     std::optional<ScratchBackoff> scratch{};
-    // A larger proposal that admission reduced to these same stalled inputs.
+    // Only this admitted set reached the minimum source count for the proposal.
     MergeSourceSet votedProposal{};
     std::weak_ptr<const Schema> voteSchema{};
+    MergeLimits voteLimits{};
+    int64_t voteWorkingSetLimit = 0;
   };
   std::vector<StalledMerge> stalledMerges;
   // An automatic merge that ran out of object store retries holds every automatic merge on this
@@ -973,6 +975,7 @@ private:
     MergeSourceSet capacitySources;
     IndexSortPtr capacityOrder;
     std::vector<MergeSourceSet> proposals; // reads that failed before admission
+    std::vector<MergeSourceSet> noCompatiblePair; // ordinary proposals only
     std::vector<MergeSourceSet> reads;
     DeadlineScheduler::Clock::time_point scratchWake = DeadlineScheduler::Clock::time_point::max();
 
@@ -983,22 +986,26 @@ private:
       return true;
     }
   };
-  // Admits `segs` in order. Except for a client force merge (`force`), stops
-  // at the first source that would carry the output past the collection's
-  // MergeLimits and skips one that would push a field's estimated working set
-  // past maxMergeWorkingSetBytes; the first source always enters. A policy
-  // merge whose first source leaves room for no other retries without it.
-  std::vector<MergeSource> _admitMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs, bool singleton,
-                                             bool force = false);
+  struct MergeCandidate;
+  struct MergeCandidates;
+  struct MergeAdmission;
+  MergeCandidates _collectMergeCandidatesLocked(std::span<SegInfo* const> segs);
+  void _resolveLiveContributions(std::unique_lock<std::mutex>& lock, bool& retire, MergeCandidates& candidates);
+  int64_t _mergeWorkingSetLimit() const;
+  std::vector<MergeSource> _admitForceMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs);
   // A delete-reclaim merge, when no policy merge can run: the terminal segment
   // with the most deleted bytes past limits.deletesPctAllowed, plus
   // segId-adjacent such segments while the output fits the caps. Other
   // segments drop their deletes in policy merges. Empty on a REMOTE directory.
   // Caller must hold indexMutex.
   std::vector<SegInfo*> _selectReclaimMergeLocked();
-  PolicyMergeSelection _admitPolicyProposalLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs,
-                                                  bool singleton, SelectionFailures& skipped, MergeStage& stage,
-                                                  const MergeSourceSet** blockedInputs = nullptr);
+  // Admits a proposal, trying later starting points when a field is disputed
+  // or limits leave fewer than two sources. blockedInputs receives the first
+  // stalled set that blocked it.
+  PolicyMergeSelection _admitPolicyProposalLocked(std::unique_lock<std::mutex>& lock, bool& retire,
+      std::span<SegInfo* const> segs, SelectionFailures& skipped, MergeStage& stage, bool reclaim = false,
+      const MergeSourceSet** blockedInputs = nullptr);
+  bool _reapAffordableMergeStallsLocked();
   // Asks the policy in segId order, excluding sets it hits that are stalled.
   // Caller must hold indexMutex.
   std::optional<PolicyMergeSelection> _selectOrdinaryMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire,
