@@ -1126,10 +1126,13 @@ SplitPlan planByKey(IndexReader& reader, std::string_view key, size_t parts, con
     int32_t maxDoc = seg.maxDoc();
     std::vector<uint16_t> owner((size_t)maxDoc, SplitPlan::NONE);
     auto& postings = seg.postingsReader();
-    if (const auto* info = postings.fieldInfo(key); info && info->terms()) {
-      // A segment written before the field's current definition.
-      if (info->type != FieldType::ID && info->type != FieldType::STRING) {
-        throw RequestError("split key '" + std::string(key) + "' is not a string field in every segment");
+    if (const auto* info = postings.fieldInfo(key); info && (info->terms() || info->docsWithField > 0)) {
+      // A segment written before the field's current definition. Without
+      // postings its documents would all go to the first part, whatever
+      // their values, and later routed updates would miss them.
+      if ((info->type != FieldType::ID && info->type != FieldType::STRING) || !(info->flags & FieldType::INDEX_DOCS)
+          || !info->terms()) {
+        throw RequestError("split key '" + std::string(key) + "' is not an indexed string field in every segment");
       }
       auto guard = MemPool::threadLocalPoolGuard();
       TermsEnum terms(guard.pool(), postings, *info);
@@ -1202,14 +1205,17 @@ SnapshotEdit keepSegments(const SplitPlan& plan, size_t part) {
 }
 
 // A routing key must be a root-level id or indexed string field: a key under
-// a nested path holds the values of child rows, not of the document.
+// a nested path holds the values of child rows, not of the document, and a
+// flattened field indexes key paths with its leaves, not values a client can
+// hash.
 void requireSplitKey(const Schema* schema, std::string_view key) {
   auto* type = schema ? schema->getFieldTypePtr(key) : nullptr;
   bool nested = false;
   for (auto dot = key.find('.'); schema && dot != std::string_view::npos; dot = key.find('.', dot + 1)) {
     nested = nested || schema->isNestedPath(key.substr(0, dot));
   }
-  if (!type || nested || (type->type() != FieldType::ID && type->type() != FieldType::STRING) || !type->indexed()) {
+  if (!type || nested || (type->type() != FieldType::ID && type->type() != FieldType::STRING) || !type->indexed()
+      || flattenedType(type)) {
     throw RequestError("split key '" + std::string(key) + "' must be the id or an indexed string field of the document");
   }
 }

@@ -17,6 +17,7 @@
 #include "test/HttpReq.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
+#include "test/SchemaBuilder.h"
 #include "test/StorageTestUtils.h"
 #include "test/TestUtils.h"
 
@@ -259,5 +260,31 @@ TEST_F(CollectionSplitTest, keyFieldValuesAndMissingValues) {
                RequestError);
   EXPECT_THROW(node.splitCollection(CollectionId::of("big"), std::vector{CollectionId::of("q0"), CollectionId::of("q1")}, "absent_x"),
                RequestError);
+  EXPECT_FALSE(node.collections().catalog().find("q0"));
+}
+
+// A key a client cannot route by is refused: a flattened field indexes key
+// paths with its leaves, and a segment written before the key was indexed
+// would send all its documents to the first part.
+TEST_F(CollectionSplitTest, keyWithoutRoutableTermsIsRefused) {
+  std::vector<CollectionId> to{CollectionId::of("q0"), CollectionId::of("q1")};
+  SchemaBuilder flat;
+  flat.field("labels").type = api::FieldDef::FieldClass::FLATTENED;
+  flat.set(big.collection());
+  EXPECT_THROW(node.splitCollection(CollectionId::of("big"), to, "labels"), RequestError);
+
+  auto define = [&](api::FieldDef::IndexMode index) {
+    SchemaBuilder b;
+    auto& k = b.field("k");
+    k.type = api::FieldDef::FieldClass::STRING;
+    k.index = index;
+    k.column = true;
+    b.set(big.collection());
+  };
+  define(api::FieldDef::IndexMode::NONE);
+  ASSERT_TRUE(big.indexAll({flatdoc("id", "u1", "k", "red"), flatdoc("id", "u2", "k", "blue")}, UpdateMessage::COMMIT).success);
+  define(api::FieldDef::IndexMode::MATCH);
+  ASSERT_TRUE(big.indexAll({flatdoc("id", "u3", "k", "red")}, UpdateMessage::COMMIT).success);
+  EXPECT_THROW(node.splitCollection(CollectionId::of("big"), to, "k"), RequestError);
   EXPECT_FALSE(node.collections().catalog().find("q0"));
 }

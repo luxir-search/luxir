@@ -655,8 +655,11 @@ curl -s localhost:9400/collections/_split -d '{"from":"users","parts":4,"key":"i
 - The part of a value is `xxh3_64(value) % parts`, with seed 0 over the value's
   UTF-8 bytes as indexed. Numeric IDs use their canonical string form. Send each
   later update to `<from>_<part>` (or the `to` name at that position).
-- The key is `id` or a string field. A document with several values goes with
-  its least one; a document without the key goes to the first part.
+- The key is `id` or an indexed string field, not a flattened one. A document
+  with several values goes with its least one; a document without the key goes
+  to the first part. A segment that holds the key without indexing it (written
+  before the field was indexed) refuses the split: reindex those documents
+  first.
 - Every segment holding documents of several parts is linked into each of
   them, with a live-documents file that hides the documents of the other parts.
   The split itself writes only those files, but until a part rewrites its
