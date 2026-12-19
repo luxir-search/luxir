@@ -15,6 +15,7 @@
 #include "luxir/query/BooleanQuery.h"
 #include "luxir/query/NumericPredicateQuery.h"
 #include "luxir/query/PhraseQuery.h"
+#include "luxir/reader/DocsGroupEntries.h"
 #include "luxir/reader/NormsReader.h"
 #include "luxir/query/ReadDeclarer.h"
 #include "luxir/query/TermQuery.h"
@@ -158,8 +159,10 @@ class Trace {
       for (const auto& entry : event.frontier) {
         auto range = entry.range;
         auto kind = range.kind();
-        EXPECT_EQ(kind == PartKind::TERM_OFFSETS || kind == PartKind::TERM_TRIE || kind == PartKind::TERM_BLOCKS
-                  || kind == PartKind::TERM_GUIDE, entry.transient);
+        // Docs read by windows are transient too.
+        bool dictionary = kind == PartKind::TERM_OFFSETS || kind == PartKind::TERM_TRIE
+            || kind == PartKind::TERM_BLOCKS || kind == PartKind::TERM_GUIDE;
+        EXPECT_TRUE(dictionary ? entry.transient : !entry.transient || kind == PartKind::DOCS);
         const auto& name = names.at(&range.file());
         Logical ask(name, range.kind(), range.extent().offset(), range.extent().length());
         wave.slots.push_back({source.sources.at(name)->identity(), ask, entry.transient, {}});
@@ -1079,7 +1082,7 @@ TEST_P(TermReadResolverTest, SharedOptionalCompoundUsesBothProofs) {
       EXPECT_EQ(reference->score(), actual->score());
     }
     EXPECT_EQ(PostingsReader::END, actual->next());
-    auto part = alpha.cold->segments[ord].facts.positions;
+    auto part = alpha.foundFacts(ord).positions;
     auto name = Postings::getIndexFileName(segment.segmentCore().segmentName(), part.location.filenum());
     EXPECT_EQ(ord != 2, counter->fileStats(name).parts.contains({part.location.offset(), part.bytes}));
   }
@@ -1647,10 +1650,11 @@ TEST_P(TermReadResolverTest, EngineBatchesFusionSourcesSharedFilterAndFacetBucke
   }
 }
 
-TEST_P(TermReadResolverTest, EngineHeapBreakerChargesRetainedSpeculativeFacts) {
+TEST_P(TermReadResolverTest, EngineHeapBreakerChargesSpeculativeTermReads) {
   Corpus corpus(6);
   LuxirConfig config;
-  // Leave space for charged projection bookkeeping so retained facts trip the breaker.
+  // Leave space for charged projection bookkeeping so the speculative batch,
+  // its retained term state and its wave, trips the breaker before any round.
   config.search.request_memory_max_bytes = 128 << 10;
   LuxirNode node(config);
   auto counts = counters();
@@ -1667,7 +1671,7 @@ TEST_P(TermReadResolverTest, EngineHeapBreakerChargesRetainedSpeculativeFacts) {
   SkipStatsScope stats;
   req->execute(-2);
   EXPECT_EQ("request_memory_exceeded", req->errorCode());
-  EXPECT_NE(std::string::npos, req->errorMsg().find("retained term facts"));
+  EXPECT_NE(std::string::npos, req->errorMsg().find("breaker 'term reads'")) << req->errorMsg();
   EXPECT_EQ(1, SkipStats::termReadBatches);
   EXPECT_EQ(0, SkipStats::termReadRounds);
 }
@@ -2901,7 +2905,7 @@ TEST_P(TermReadResolverTest, MixedWaveRetainsStreamsAndCopiedFrontiers) {
   cursor.bindRouting(probe.scope.pin(offsets), probe.scope.pin(trie));
   auto block = cursor.blockPart(cursor.routeBlock(large));
   EXPECT_FALSE(probe.scope.tryPin(core.part(block.slice, PartKind::TERM_BLOCKS).whole()));
-  auto smallDocs = smallTerm.cold->segments[0].facts.docs;
+  auto smallDocs = smallTerm.foundFacts(0).docs;
   EXPECT_TRUE(probe.scope.tryPin(core.part(smallDocs, PartKind::DOCS).whole()));
   auto* positions = largeTerm.useDocsEnum<DocsEnumTier::POSITIONS>(declared.pool, segment);
   ASSERT_NE(nullptr, positions);
@@ -3401,7 +3405,7 @@ TEST_P(TermReadResolverTest, DocsStayPublishedWhenQueueingPositionsTripsHeapBrea
   const auto& key = corpus.large[80].name;
   auto* term = cache.getCachedTerminfo(field, key, TERM_STATS);
   ASSERT_NE(nullptr, term);
-  const auto& facts = term->cold->segments[0].facts;
+  const auto& facts = term->foundFacts(0);
   currentReadScope()->pin(core.part(facts.docs, PartKind::DOCS).whole());
   ASSERT_FALSE(currentReadScope()->tryPin(core.part(facts.positions, PartKind::POSITIONS).whole()));
   auto rest = memory.ceiling() - memory.bytes();
@@ -3413,6 +3417,34 @@ TEST_P(TermReadResolverTest, DocsStayPublishedWhenQueueingPositionsTripsHeapBrea
   auto* docs = term->useDocsEnum<DocsEnumTier::DOCS>(pool, segment);
   ASSERT_NE(nullptr, docs);
   EXPECT_EQ(0, docs->nextDoc());
+}
+
+// A term keeps three state pointers and a two-byte status per segment. Facts
+// are allocated only in the segments that hold the term, whether the catalog
+// or a block probe settles a miss.
+TEST_P(TermReadResolverTest, TermFactsAreAllocatedOnlyWhereFound) {
+  Corpus corpus(4);
+  StrictDirectory dir(corpus.ram, counters(), StrictWholeFiles::DENY);
+  IndexReader reader(dir, corpus.snapshot);
+  RequestMemTracker memory(1 << 20);
+  MemPool pool;
+  TestReadScope scope;
+  TermFactsCache cache(pool, reader, false, &memory);
+  auto& field = *cache.getCachedFieldInfo("large_w");
+  constexpr size_t perSegment = 3 * sizeof(void*) + sizeof(CachedTermInfo::SegmentStatus);
+  static_assert(perSegment == 26);
+  for (std::string_view absent : {std::string_view("t0080"), std::string_view("zzz")}) {
+    size_t before = memory.bytes();
+    EXPECT_EQ(nullptr, cache.getCachedTerminfo(field, absent, TERM_STATS));
+    EXPECT_EQ(before + 4 * perSegment, memory.bytes()) << absent;
+  }
+  size_t before = memory.bytes();
+  auto* found = cache.getCachedTerminfo(field, corpus.large[80].name, TERM_STATS);
+  ASSERT_NE(nullptr, found);
+  // A found term keeps its impact frontier after its dictionary block is released.
+  size_t frontiers = 0;
+  for (size_t i = 0; i < 4; ++i) frontiers += found->foundFacts(i).state.termImpactFrontier.len;
+  EXPECT_EQ(before + 4 * (perSegment + sizeof(TermsEnum::PostingsFacts)) + frontiers, memory.bytes());
 }
 
 
@@ -3495,6 +3527,306 @@ TEST_P(TermReadResolverTest, OverCapTermPreservesOtherResolvedFacts) {
   EXPECT_EQ(TERM_STATS | TERM_DOCS, term->available(0));
 }
 
+// A rare lead and two common followers that span many postings groups.
+class ConjunctionCorpus {
+  std::vector<std::unique_ptr<SegmentCore>> cores;
+public:
+  static constexpr int32_t DOCS = 1 << 18;
+  static constexpr std::array<int32_t, 3> LEAD = {513, 130002, 200003};
+  std::shared_ptr<RAMDir> ram = std::make_shared<RAMDir>();
+  CommitSnapshot snapshot;
+
+  explicit ConjunctionCorpus(int segments) {
+    std::vector<RawTermSpec> specs{{"a", {}}, {"b", {}}, {"lead", {}}};
+    for (int32_t doc = 0; doc < DOCS; ++doc) {
+      if (doc % 4) specs[0].docs.push_back({doc, 1});
+      if (doc % 4 == 1 || doc % 4 == 2) specs[1].docs.push_back({doc, 1});
+    }
+    for (int32_t doc : LEAD) specs[2].docs.push_back({doc, 1});
+    std::vector<SegmentCore*> pointers;
+    for (int i = 0; i < segments; ++i) {
+      MemPool pool;
+      PostingsWriter writer(*ram, i, 1, DOCS);
+      writeRawTermField(writer, pool, "and_w", FieldType::INDEX_DOCS, specs);
+      // A scored lead: its frequencies rank the matches.
+      std::vector<RawTermSpec> scored{{"lead", {}}};
+      for (size_t k = 0; k < LEAD.size(); ++k) scored[0].docs.push_back({LEAD[k], (int32_t)k + 1});
+      writeRawTermField(writer, pool, "scored_w", FieldType::INDEX_DOCS_FREQS | FieldType::OMIT_NORMS, scored);
+      PostingsWriter::VersionRunsWriter versions(writer);
+      for (uint32_t doc = 0; doc < (uint32_t)DOCS; ++doc) versions.add(doc, (uint64_t)i * DOCS + doc + 1);
+      versions.finish();
+      writer.finish();
+      cores.push_back(std::make_unique<SegmentCore>(*ram, i, 1));
+      pointers.push_back(cores.back().get());
+    }
+    snapshot = rawTermSnapshot(pointers);
+  }
+};
+
+// Under a pin limit that the followers' whole docs exceed, an unscored AND
+// reads the lead's docs and the followers' group entries, then only the
+// groups the lead lands in. With room for the whole docs it reads them whole.
+TEST_P(TermReadResolverTest, PinLimitedConjunctionReadsFollowerWindows) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
+  LuxirNode node;
+  for (int segments : {1, 3}) {
+    SCOPED_TRACE(segments);
+    ConjunctionCorpus corpus(segments);
+    auto direct = std::make_shared<IndexReader>(*corpus.ram, corpus.snapshot);
+    std::set<Logical> whole, first, second;
+    uint64_t followerChunks = 0;
+    for (auto& segment : direct->segments()) {
+      TestReadScope scope;
+      auto& core = segment.segmentCore();
+      auto& postings = segment.postingsReader();
+      MemPool pool;
+      TermsEnum terms(pool, postings, *postings.fieldInfo("and_w"));
+      for (auto key : {"lead", "a", "b"}) {
+        ASSERT_TRUE(terms.seek(key));
+        TermsEnum::PostingsFacts facts;
+        terms.postingsFacts(facts);
+        add(whole, core, facts.docs, PartKind::DOCS);
+        if (key == std::string_view("lead")) {
+          add(first, core, facts.docs, PartKind::DOCS);
+          continue;
+        }
+        if (segment.ord == 0) followerChunks += chargedChunks(facts.docs);
+        auto range = DocsGroupEntries::entryRange(facts, segment.maxDoc());
+        ASSERT_TRUE(range);
+        auto rows = facts.docs.subSlice(range->offset, range->length);
+        add(first, core, rows, PartKind::DOCS);
+        DocsGroupEntries entries(facts, segment.maxDoc(), core.slice(rows, PartKind::DOCS));
+        std::span<const int32_t> targets = ConjunctionCorpus::LEAD;
+        int32_t from = 0;
+        while (auto landing = entries.next(targets, from)) {
+          auto body = landing->group.bodyRange();
+          add(second, core, facts.docs.subSlice(body.offset, body.length), PartKind::DOCS);
+        }
+      }
+    }
+    ASSERT_EQ(6u * segments, second.size());
+    // Room for either window wave whole, not for one segment's followers.
+    auto chunks = [](const std::set<Logical>& reads) {
+      std::set<std::pair<std::string, uint64_t>> covered;
+      for (const auto& [file, kind, offset, bytes] : reads) {
+        for (uint64_t chunk = offset / CHUNK; chunk <= (offset + bytes + kReadViewSlack - 1) / CHUNK; ++chunk) {
+          covered.emplace(file, chunk);
+        }
+      }
+      return (uint64_t)covered.size();
+    };
+    const uint64_t limit = std::max(chunks(first), chunks(second)) * CHUNK;
+    ASSERT_GT(followerChunks * CHUNK, limit);
+
+    auto sources = std::make_shared<TrackedSources>(corpus.ram);
+    auto counts = counters();
+    StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(dir, corpus.snapshot);
+    auto request = [&](const std::shared_ptr<IndexReader>& reader, uint64_t pins) {
+      auto req = localReq(node.getSearchEngine());
+      req->reader = reader;
+      if (pins) req->setReadPinLimit(pins);
+      req->topDocs().limit(0).countLimit().rawQuery() = qb::boolean(req->mr, {qb::match(req->mr, "and_w", "a"),
+          qb::match(req->mr, "and_w", "lead"), qb::match(req->mr, "and_w", "b")});
+      return req;
+    };
+    auto control = request(direct, 0);
+    control->execute(-2);
+    ASSERT_TRUE(control->ok()) << control->errorMsg();
+    ASSERT_EQ(2 * segments, control->getMatchCount());
+
+    for (uint64_t pins : {(uint64_t)0, 2 * followerChunks * segments * CHUNK}) {
+      SCOPED_TRACE(pins);
+      counts->discardUnpinned();
+      SkipStatsScope stats;
+      Trace trace(*cached, *sources);
+      auto req = request(cached, pins);
+      req->execute(-2);
+      ASSERT_TRUE(req->ok()) << req->errorMsg();
+      EXPECT_EQ(control->getMatchCount(), req->getMatchCount());
+      EXPECT_EQ(0, SkipStats::termWindowSegments);
+      ASSERT_EQ(2u, trace.waves.size());
+      EXPECT_EQ(whole, trace.waves[1].asks);
+      for (const auto& slot : trace.waves[1].slots) EXPECT_FALSE(slot.transient);
+    }
+
+    {
+      counts->discardUnpinned();
+      auto previous = std::exchange(TermReadResolver::disableWindowsForTests, true);
+      auto restore = scope_guard([&] { TermReadResolver::disableWindowsForTests = previous; });
+      auto req = request(cached, limit);
+      req->execute(-2);
+      EXPECT_FALSE(req->ok());
+      EXPECT_EQ("request_pin_limit_exceeded", req->errorCode());
+    }
+
+    for (bool warm : {false, true}) {
+      SCOPED_TRACE(warm);
+      if (!warm) counts->discardUnpinned();
+      SkipStatsScope stats;
+      Trace trace(*cached, *sources);
+      auto req = request(cached, limit);
+      req->execute(-2);
+      ASSERT_TRUE(req->ok()) << req->errorMsg();
+      EXPECT_EQ(control->getMatchCount(), req->getMatchCount());
+      EXPECT_EQ(segments, SkipStats::termWindowSegments);
+      EXPECT_EQ(6 * segments, SkipStats::termWindowGroups);
+      EXPECT_LE(req->readPinnedPeak(), limit);
+      EXPECT_EQ(0u, req->readPinnedBytes());
+      // A warm repeat finds the dictionary resident and windows the same groups.
+      ASSERT_EQ(warm ? 2u : 3u, trace.waves.size());
+      size_t windows = trace.waves.size() - 2;
+      EXPECT_EQ(first, trace.waves[windows].asks);
+      EXPECT_EQ(second, trace.waves[windows + 1].asks);
+      for (size_t wave : {windows, windows + 1}) {
+        for (const auto& slot : trace.waves[wave].slots) EXPECT_TRUE(slot.transient);
+      }
+      if (warm) {
+        for (const auto& wave : trace.waves) EXPECT_EQ(0u, wave.bytes);
+      }
+    }
+  }
+}
+
+
+// A scored lead with term filters: under the same kind of limit the lead is
+// read and bound whole while the filters are read by windows, and the ranked
+// answer is the unlimited one.
+TEST_P(TermReadResolverTest, PinLimitedScoredLeadReadsFilterWindows) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
+  LuxirNode node;
+  for (int segments : {1, 3}) {
+    SCOPED_TRACE(segments);
+    ConjunctionCorpus corpus(segments);
+    auto direct = std::make_shared<IndexReader>(*corpus.ram, corpus.snapshot);
+    std::set<Logical> lead, first, second;
+    uint64_t followerChunks = 0;
+    for (auto& segment : direct->segments()) {
+      TestReadScope scope;
+      auto& core = segment.segmentCore();
+      auto& postings = segment.postingsReader();
+      MemPool pool;
+      TermsEnum leads(pool, postings, *postings.fieldInfo("scored_w"));
+      ASSERT_TRUE(leads.seek("lead"));
+      TermsEnum::PostingsFacts leadFacts;
+      leads.postingsFacts(leadFacts);
+      add(lead, core, leadFacts.docs, PartKind::DOCS);
+      TermsEnum terms(pool, postings, *postings.fieldInfo("and_w"));
+      for (auto key : {"a", "b"}) {
+        ASSERT_TRUE(terms.seek(key));
+        TermsEnum::PostingsFacts facts;
+        terms.postingsFacts(facts);
+        if (segment.ord == 0) followerChunks += chargedChunks(facts.docs);
+        auto range = DocsGroupEntries::entryRange(facts, segment.maxDoc());
+        ASSERT_TRUE(range);
+        auto rows = facts.docs.subSlice(range->offset, range->length);
+        add(first, core, rows, PartKind::DOCS);
+        DocsGroupEntries entries(facts, segment.maxDoc(), core.slice(rows, PartKind::DOCS));
+        std::span<const int32_t> targets = ConjunctionCorpus::LEAD;
+        int32_t from = 0;
+        while (auto landing = entries.next(targets, from)) {
+          auto body = landing->group.bodyRange();
+          add(second, core, facts.docs.subSlice(body.offset, body.length), PartKind::DOCS);
+        }
+      }
+    }
+    ASSERT_EQ(6u * segments, second.size());
+    auto chunks = [](const std::set<Logical>& reads) {
+      std::set<std::pair<std::string, uint64_t>> covered;
+      for (const auto& [file, kind, offset, bytes] : reads) {
+        for (uint64_t chunk = offset / CHUNK; chunk <= (offset + bytes + kReadViewSlack - 1) / CHUNK; ++chunk) {
+          covered.emplace(file, chunk);
+        }
+      }
+      return (uint64_t)covered.size();
+    };
+    // The lead stays pinned while the filters' windows are read.
+    std::set<Logical> withLead = first;
+    withLead.insert(lead.begin(), lead.end());
+    std::set<Logical> landingsWithLead = second;
+    landingsWithLead.insert(lead.begin(), lead.end());
+    // One segment's window waves at a time, beside every segment's pinned lead.
+    const uint64_t limit = (std::max(chunks(withLead), chunks(landingsWithLead)) / segments + chunks(lead)) * CHUNK;
+    ASSERT_GT(followerChunks * CHUNK, limit);
+
+    auto sources = std::make_shared<TrackedSources>(corpus.ram);
+    auto counts = counters();
+    StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(dir, corpus.snapshot);
+    auto request = [&](const std::shared_ptr<IndexReader>& reader, uint64_t pins) {
+      auto req = localReq(node.getSearchEngine());
+      req->reader = reader;
+      if (pins) req->setReadPinLimit(pins);
+      auto& top = req->topDocs();
+      top.limit(10).countLimit().fields({"_score_"}).getScores();
+      top.rawQuery() = qb::boolean(req->mr, {qb::match(req->mr, "scored_w", "lead")}, {}, {},
+          {qb::match(req->mr, "and_w", "a"), qb::match(req->mr, "and_w", "b")});
+      return req;
+    };
+    auto scores = [](LocalReq& req) {
+      const auto* docs = req.docList();
+      std::vector<float> out;
+      if (docs) {
+        const auto& values = std::get<api::ColFloat>(docs->columns.at("_score_").kind).v;
+        out.assign(values.begin(), values.end());
+      }
+      return out;
+    };
+    auto control = request(direct, 0);
+    control->execute(-2);
+    ASSERT_TRUE(control->ok()) << control->errorMsg();
+    ASSERT_EQ(2 * segments, control->getMatchCount());
+    auto expected = scores(*control);
+    ASSERT_EQ((size_t)(2 * segments), expected.size());
+    EXPECT_NE(expected.front(), expected.back());
+
+    {
+      counts->discardUnpinned();
+      SkipStatsScope stats;
+      auto req = request(cached, 0);
+      req->execute(-2);
+      ASSERT_TRUE(req->ok()) << req->errorMsg();
+      EXPECT_EQ(expected, scores(*req));
+      EXPECT_EQ(0, SkipStats::termWindowSegments);
+    }
+    {
+      counts->discardUnpinned();
+      auto previous = std::exchange(TermReadResolver::disableWindowsForTests, true);
+      auto restore = scope_guard([&] { TermReadResolver::disableWindowsForTests = previous; });
+      auto req = request(cached, limit);
+      req->execute(-2);
+      EXPECT_FALSE(req->ok());
+      EXPECT_EQ("request_pin_limit_exceeded", req->errorCode());
+    }
+    for (bool warm : {false, true}) {
+      SCOPED_TRACE(warm);
+      if (!warm) counts->discardUnpinned();
+      SkipStatsScope stats;
+      Trace trace(*cached, *sources);
+      auto req = request(cached, limit);
+      req->execute(-2);
+      ASSERT_TRUE(req->ok()) << req->errorMsg();
+      EXPECT_EQ(control->getMatchCount(), req->getMatchCount());
+      EXPECT_EQ(expected, scores(*req));
+      EXPECT_EQ(segments, SkipStats::termWindowSegments);
+      EXPECT_EQ(6 * segments, SkipStats::termWindowGroups);
+      EXPECT_LE(req->readPinnedPeak(), limit);
+      std::set<Logical> asked;
+      for (const auto& wave : trace.waves) {
+        for (const auto& ask : wave.asks) {
+          if (std::get<1>(ask) == PartKind::DOCS) asked.insert(ask);
+        }
+      }
+      std::set<Logical> windowed = withLead;
+      windowed.insert(second.begin(), second.end());
+      if (warm) {
+        for (const auto& wave : trace.waves) EXPECT_EQ(0u, wave.bytes);
+      } else {
+        EXPECT_EQ(windowed, asked);
+      }
+    }
+  }
+}
 TEST(TermReadResolverPressureTest, HeadroomDrainIsReturnedToTheDemandedTerm) {
   Corpus corpus(1);
   cache::CacheOptions options;

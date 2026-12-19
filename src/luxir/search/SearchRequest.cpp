@@ -228,7 +228,8 @@ SearchRequest::SearchRequest(SearchEngine& engine, const ReqProto& proto,
     : engine(engine), searchConfig(engine.searchConfig()),
       memoryTracker(forcedRequestMemoryMaxBytes != 0
                         ? forcedRequestMemoryMaxBytes
-                        : searchConfig.request_memory_max_bytes),
+                        : searchConfig.request_memory_max_bytes,
+                    &engine.nodeRequestMemory()),
       multiTermBudget(MultiTermLimits{
           .maxExpansions = searchConfig.multiterm_max_expansions,
           .maxTermsExamined = searchConfig.multiterm_max_terms_examined,
@@ -236,9 +237,11 @@ SearchRequest::SearchRequest(SearchEngine& engine, const ReqProto& proto,
       }),
       pruning(std::make_shared<QueryPruning>()),
       proto(proto), arena(arena),
+      adviceBudget(searchConfig.read_ahead_max_bytes),
       readPins(engine.requestPinBytes()),
       readContext(std::make_shared<ReadContext>()),
-      readScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins), readContext),
+      readScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins), readContext,
+                &adviceBudget, &readOwner),
       dateMathNowEpochMillis(
           forcedDateMathNowEpochMillis.value_or(currentEpochMillis())),
       startTime(startTime),

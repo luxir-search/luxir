@@ -90,7 +90,7 @@ struct CreateCollectionRequest; struct CreateCollectionResponse;
 struct DeleteCollectionRequest; struct DeleteCollectionResponse; struct ListCollectionsResponse; struct ListTenantsResponse;
 struct StatsRequest; struct StatsResponse; struct StatsTotals; struct CollectionStats;
 struct ShardStats; struct IndexStats; struct SegmentStats; struct FieldBytesStats; struct RowSpaceStats; struct AuxStats;
-struct QueryCacheStats; struct IndexRamStats; struct ArenaStats; struct JemallocStats; struct FieldMetadataStats; struct MemoryStats; struct ScrubStats; struct InflightRequestStats; struct UncleanExitStats;
+struct QueryCacheStats; struct IndexRamStats; struct ArenaStats; struct JemallocStats; struct FieldMetadataStats; struct MemoryPressureStats; struct MemoryStats; struct ScrubStats; struct InflightRequestStats; struct UncleanExitStats;
 struct HistogramStats; struct ActivityStats; struct TransportStats; struct UpdateAdmissionStats; struct ServiceStats; struct SystemStats;
 struct HostStats; struct SearchFanoutStats; struct OutcomeStats; struct CollectionActivityStats; struct ProcessIoStats;
 struct ProcessStats; struct CpuTimes; struct HostCpuStats; struct HostMemoryStats; struct NetworkInterfaceStats;
@@ -147,7 +147,7 @@ enum class FuzzyRewrite { TOP_TERMS_BLENDED_FREQS = 0, TOP_TERMS = 1, TOP_TERMS_
 BOOST_DESCRIBE_ENUM(FuzzyRewrite, TOP_TERMS_BLENDED_FREQS, TOP_TERMS, TOP_TERMS_BOOST, CONSTANT_SCORE)
 namespace FieldDef_ {
 enum class FieldClass { STRING = 0, TEXT = 1, INT = 2, FLOAT = 3, DOUBLE = 4, ID = 6, VECTOR = 7, DATE = 8, GEO_POINT = 9, SPARSE_VECTOR = 10, BOOLEAN = 11, IP = 12, DECIMAL = 13, NESTED = 14,
-                        LONG_RANGE = 18, DOUBLE_RANGE = 19, DATE_RANGE = 20, LOCAL_DATE = 21 };
+                        LONG_RANGE = 18, DOUBLE_RANGE = 19, DATE_RANGE = 20, LOCAL_DATE = 21, FLATTENED = 17 };
 enum class MultiMode { SINGLE = 0, DEFAULT = 1, SET = 2, ARRAY = 3 };
 enum class IndexMode { NONE = 0, MATCH = 1, RANGE = 2 };
 enum class LongTerms { TRUNCATE = 0, REJECT = 1, HASH128 = 2 };
@@ -369,6 +369,8 @@ struct FieldDef {
   std::optional<float> b;                                       // align 4
   std::optional<std::int32_t> dims;                             // align 4
   std::optional<std::int32_t> truncate_dims;                    // align 4
+  std::optional<std::int32_t> depth_limit;                      // align 4
+  std::optional<std::int32_t> ignore_above;                     // align 4
   std::optional<Metric> metric;                                 // align 4 (enum)
   std::optional<Encoding> encoding;                             // align 4 (enum)
   std::optional<MultiMode> multi;
@@ -475,14 +477,31 @@ struct RangeCacheStats {
   uint64_t drain_admission_failures = 0;
   uint64_t closed_grace_bytes = 0;
 };
+struct MemoryPressureStats {
+  std::string_view state;
+  std::string_view source;
+  uint64_t used_bytes = 0;
+  uint64_t limit_bytes = 0;
+  double soft_ratio = 0;
+  double hard_ratio = 0;
+  uint64_t transitions = 0;
+  uint64_t rejected_updates_soft = 0;
+  uint64_t rejected_updates_hard = 0;
+  uint64_t rejected_update_batches = 0;
+  uint64_t rejected_searches = 0;
+};
 struct MemoryStats {
   IndexRamStats indexing_budget;
   StorageRamStats storage_ram;
   std::optional<JemallocStats> jemalloc;
   FieldMetadataStats field_metadata;
+  MemoryPressureStats pressure;
   uint64_t node_budget_bytes = 0;
   uint64_t search_request_limit_bytes = 0;
   uint64_t schema_cache_bytes = 0;
+  uint64_t search_node_request_bytes = 0;
+  uint64_t search_node_request_limit_bytes = 0;
+  uint64_t search_node_request_rejected = 0;
   uint64_t live_docs_heaps = 0;
   uint64_t live_docs_heap_bytes = 0;
   std::optional<RangeCacheStats> range_cache;
@@ -970,6 +989,23 @@ struct UncleanExitStats {
   std::span<const InflightRequestStats> requests;
   uint32_t pid = 0;
 };
+struct ObjectMergeStageStats {
+  uint64_t limit_bytes = 0;
+  uint64_t reserved_bytes = 0;
+  uint64_t peak_reserved_bytes = 0;
+  uint64_t staged = 0;
+  uint64_t fallback_limit = 0;
+  uint64_t fallback_busy = 0;
+  uint64_t fallback_space = 0;
+  uint64_t fallback_ram = 0;
+  uint64_t failures = 0;
+  uint64_t ranges = 0;
+  uint64_t read_bytes = 0;
+  uint64_t files = 0;
+  uint64_t mismatches = 0;
+  uint64_t busy_deferrals = 0;
+  uint64_t cleanup_errors = 0;
+};
 struct StatsResponse {
   std::optional<StatsTotals> totals;
   std::span<const CollectionStats> collections;
@@ -983,6 +1019,11 @@ struct StatsResponse {
   std::optional<BucketSyncStatus> bucket_sync;
   std::optional<BucketCleanupStatus> bucket_cleanup;
   std::optional<uint64_t> object_retirement_dropped;
+  std::optional<uint64_t> object_upload_tail_bytes;
+  std::optional<uint64_t> object_upload_peak_tail_bytes;
+  std::optional<uint64_t> object_upload_flight_bytes;
+  std::optional<uint64_t> object_upload_peak_flight_bytes;
+  std::optional<ObjectMergeStageStats> object_merge_stage;
   std::optional<UncleanExitStats> unclean_exit;
 };
 struct CacheControlRequest {
@@ -1639,7 +1680,7 @@ LUXIR_TD(DeleteCollectionRequest) LUXIR_TD(DeleteCollectionResponse) LUXIR_TD(Li
 LUXIR_TD(ReplicationStatus) LUXIR_TD(ReplicationCollectionStatus) LUXIR_TD(FollowerStatus) LUXIR_TD(StatsRequest) LUXIR_TD(StatsResponse) LUXIR_TD(OutcomeStats) LUXIR_TD(CollectionActivityStats) LUXIR_TD(StatsTotals) LUXIR_TD(CollectionStats)
 LUXIR_TD(ShardStats) LUXIR_TD(IndexStats) LUXIR_TD(SnapshotFreshnessStats) LUXIR_TD(SegmentStats) LUXIR_TD(FieldBytesStats) LUXIR_TD(RowSpaceStats) LUXIR_TD(AuxStats)
 LUXIR_TD(RangeCacheStats) LUXIR_TD(QueryCacheStats) LUXIR_TD(StorageRamStats) LUXIR_TD(IndexRamStats) LUXIR_TD(ArenaStats)
-LUXIR_TD(JemallocStats) LUXIR_TD(FieldMetadataStats) LUXIR_TD(MemoryStats) LUXIR_TD(ScrubStats) LUXIR_TD(InflightRequestStats) LUXIR_TD(UncleanExitStats)
+LUXIR_TD(JemallocStats) LUXIR_TD(FieldMetadataStats) LUXIR_TD(MemoryPressureStats) LUXIR_TD(MemoryStats) LUXIR_TD(ScrubStats) LUXIR_TD(InflightRequestStats) LUXIR_TD(UncleanExitStats)
 LUXIR_TD(HistogramStats) LUXIR_TD(ActivityStats) LUXIR_TD(TransportStats) LUXIR_TD(UpdateAdmissionStats) LUXIR_TD(ServiceStats) LUXIR_TD(HostStats) LUXIR_TD(SystemStats) LUXIR_TD(ProcessIoStats) LUXIR_TD(ProcessStats) LUXIR_TD(CpuTimes) LUXIR_TD(HostCpuStats) LUXIR_TD(HostMemoryStats) LUXIR_TD(NetworkInterfaceStats) LUXIR_TD(TcpStats) LUXIR_TD(DiskStats) LUXIR_TD(FilesystemStats) LUXIR_TD(PressureStats) LUXIR_TD(CgroupStats) LUXIR_TD(CgroupMemoryStats) LUXIR_TD(CgroupCpuStats) LUXIR_TD(CgroupTaskStats)
 LUXIR_TD(CacheControlRequest) LUXIR_TD(CacheControlResponse) LUXIR_TD(CacheEntryDump) LUXIR_TD(CacheValueDump)
 LUXIR_TD(ShardCacheControl) LUXIR_TD(CollectionCacheControl)

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <boost/sort/spreadsort/string_sort.hpp>
+#include "luxir/schema/Flattened.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/schema/GeoPointCoerce.h"
 
@@ -58,6 +59,7 @@ void Inverter::rejectInputSpace(std::string_view name) const {
 bool Inverter::hasChildRows() const { return maxChildRows > 0; }
 
 bool Inverter::shouldFlush(size_t ramCap, size_t docCap) {
+  postingsWriter.checkOutput();
   auto rows = std::max(getMaxDoc(), maxChildRows);
   if (maxChildRows > 0) {
     docCap = std::min(docCap, (size_t)PostingsReader::MAX_SEGMENT_DOCS);
@@ -155,8 +157,10 @@ Inverter::InputHandler& Inverter::createInputHandler(std::string_view name) {
   // A root document's source record holds its top-level keys; nested rows have
   // no record of their own, so their fields keep a stored copy.
   auto type = fieldType->type();
+  // A flattened field stores its object as JSON text, not the source's value.
   input->sourceBacked = writer && space == SpaceOrdinal::ROOT && schema->source.enabled && !fieldType->storedCopy_ &&
-                        (type == FieldType::Type::TEXT || type == FieldType::Type::STRING);
+                        (type == FieldType::Type::TEXT || type == FieldType::Type::STRING) &&
+                        !flattenedType(fieldType.get());
   if (input->sourceBacked) writer->markSourceBacked(resolved.logicalName);
   addBranch("self", resolved.physicalName, fieldType);
   if (resolved.owner) {
@@ -281,7 +285,31 @@ void Inverter::InputHandler::store(Inverter& inverter, const IndexVal& val) {
   });
 }
 
+// A flattened value is one object: its terms go to the field's one physical
+// handler, and a stored copy keeps the object as JSON text.
+void Inverter::InputHandler::indexFlattened(Inverter& inverter, const IndexVal& val,
+                                            const FlattenedFieldType& type) {
+  std::string_view name(fieldName);
+  std::vector<std::string> terms;
+  flattened::appendTerms(val, type, name, terms);
+  if (writer && !coerce::isNull(val)) {
+    std::string json;
+    if (!api::write_json(val, json)) {
+      throw DocumentError(fmt::format("Field '{}': cannot serialize the object for storage", name));
+    }
+    writer->addValue(inverter.getDoc(), name, json);
+  }
+  std::vector<std::string_view> views(terms.begin(), terms.end());
+  forEachBranch([&](IndexHandler& branch) {
+    branch.index(inverter, std::span<const std::string_view>(views.data(), views.size()));
+  });
+}
+
 void Inverter::InputHandler::index(Inverter& inverter, const IndexVal& val) {
+  if (auto* flat = flattenedType(fieldType.get())) {
+    indexFlattened(inverter, val, *flat);
+    return;
+  }
   if (shape == LogicalField::Shape::GEO) {
     // Parse once for every branch, and fully before any branch indexes.
     geoPoints.clear();
@@ -346,6 +374,7 @@ void Inverter::InputHandler::indexPoints(Inverter& inverter, std::span<const Geo
 
 
 bool Inverter::flush(std::vector<std::string>* filenames, std::vector<FileDescriptor>* descriptors) {
+  postingsWriter.checkOutput();
   getPostingsWriter().setMaxDoc(getMaxDoc());  // TODO: this won't always be accurate currently?
   if (nested) nested->finish();
   // We could either sort fields first, or after they have been indexed.  Merging segments will presumably
@@ -469,8 +498,8 @@ void Inverter::flushSource(std::vector<std::string>* filenames, std::vector<File
     map.addRun(0, docs, map.fileIndex({name, (uint32_t)docs, file.size}), 0);
     map.write(dir, mapName, filenames, descriptors);
   } catch (...) {
-    try { dir.deleteFile(name); } catch (...) {}
-    try { dir.deleteFile(mapName); } catch (...) {}
+    try { dir.abandonFile(name); } catch (...) {}
+    try { dir.abandonFile(mapName); } catch (...) {}
     throw;
   }
   // IndexWriter syncs shared dependencies using the last committed inventory.

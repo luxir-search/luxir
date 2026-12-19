@@ -8,6 +8,7 @@
 #include "cache/CachedInputFile.h"
 #include "cache/PinPath.h"
 #include "luxir/util/Signal.h"
+#include <string_view>
 
 namespace luxir {
 
@@ -29,7 +30,8 @@ ReadScopeAccess::Entry& ReadScopeAccess::create(ReadScope& scope, const std::sha
     } else if (result) return *result;
     else if (scope.impl.compare_exchange_weak(result, creating(), std::memory_order_acquire)) {
       try {
-        result = core->admit(core, scope.scopeRole, scope.account);
+        result = scope.ownerStorage ? core->admitInto(core, scope.scopeRole, scope.account, *scope.ownerStorage)
+                                    : core->admit(core, scope.scopeRole, scope.account);
         publish(result);
         return *result;
       } catch (...) {
@@ -40,15 +42,27 @@ ReadScopeAccess::Entry& ReadScopeAccess::create(ReadScope& scope, const std::sha
   }
 }
 
-ReadScope::ReadScope(Role role, std::shared_ptr<PinAccount> account, ReadContextPtr context)
-    : scopeRole(role), account(std::move(account)), readContext(std::move(context)) {}
-ReadScope::~ReadScope() noexcept { delete impl.load(std::memory_order_relaxed); }
+ReadScope::ReadScope(Role role, std::shared_ptr<PinAccount> account, ReadContextPtr context, AdviceBudget* adviceBudget,
+                     ReadOwnerStorage* ownerStorage)
+    : scopeRole(role), account(std::move(account)), readContext(std::move(context)), adviceBudget(adviceBudget),
+      ownerStorage(ownerStorage) {}
+ReadScope::ReadScope(Stage, const ReadScope& request)
+    : ReadScope(request.scopeRole, request.account, request.readContext, request.adviceBudget) {
+  auto* held = request.impl.load(std::memory_order_acquire);
+  if ((uintptr_t)held > 2 && held->headroom()) lent = held;
+}
+ReadScope::~ReadScope() noexcept {
+  auto* owned = impl.load(std::memory_order_relaxed);
+  if (ownerStorage && (void*)owned == ownerStorage->bytes) owned->~ScopeOwner();
+  else delete owned;
+}
 
 const char* ReadScope::protection() const {
   auto* state = impl.load(std::memory_order_acquire);
   // Request profiles are read after joined work, not during first-entry publication.
   assert((uintptr_t)state != 1 && (uintptr_t)state != 2);
-  return state ? state->protection() : "none";
+  if (!lent) return state ? state->protection() : "none";
+  return !state || std::string_view(state->protection()) == "headroom" ? "headroom" : "mixed";
 }
 
 // Reports a typed probe after either pin path returns.

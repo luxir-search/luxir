@@ -48,6 +48,7 @@ public:
     uint64_t attempts;  // Transfer starts, including failed connects. Curl's internal stale-connection replay stays in one attempt.
     uint64_t retries;   // Extra attempts actually started.
     uint64_t backoffs;  // Delays scheduled, including ones cancelled before the next attempt.
+    uint64_t ambiguousBegins; // Multipart Begin attempts that failed after the server may have opened an upload.
   };
 private:
   enum class Operation { GET, HEAD, CHECKSUM, LIST, PUT, BEGIN, PART, COMPLETE, ABORT, REMOVE };
@@ -60,7 +61,7 @@ private:
     std::optional<Condition> condition = {};
     std::optional<Checksum> checksum = {};
     std::stop_token stop = {};
-    Condition::Admission lane = Condition::CONTROL; // Of a read. Writes have their own.
+    Condition::Admission lane = Condition::CONTROL; // Used when there is no conditional-write admission.
   };
   struct State;
   struct Reply {
@@ -94,7 +95,8 @@ public:
   Page list(std::string_view prefix, char delimiter, std::optional<std::string_view> token, std::stop_token stop = {}, Condition::Admission lane = Condition::CONTROL) override;
   bool supportsWrites() const noexcept override { return true; }
   Mutation put(std::string_view key, std::span<const std::byte> bytes, Condition condition, std::stop_token stop = {}) override;
-  Upload beginUpload(std::string_view key, std::stop_token stop = {}) override;
+  Upload beginUpload(std::string_view key, std::stop_token stop = {},
+                     Condition::Admission lane = Condition::BULK) override;
   Part putPart(const Upload& upload, uint32_t number, std::span<const std::byte> bytes, std::stop_token stop = {}) override;
   Mutation completeUpload(const Upload& upload, std::span<const Part> parts, Checksum checksum,
                           std::stop_token stop = {}) override;

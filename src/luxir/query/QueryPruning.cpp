@@ -12,12 +12,29 @@
 #include "luxir/query/CatalogSummaryView.h"
 #include "luxir/query/Query.h"
 #include "luxir/query/ReadDeclarer.h"
+#include "luxir/query/TermQuery.h"
+#include "luxir/query/TermReadResolver.h"
+#include "luxir/store/ReadScopeAccess.h"
+#include "luxir/store/ReadScopeBinding.h"
 
 namespace luxir {
 
+namespace {
+
+// Exact terms of a conjunction that a pin ceiling may make read by postings
+// group windows; 0 when it cannot.
+size_t windowTerms(Query& query, int32_t flags, const Query::PlanningContext& planning) {
+  if (query.getKind() != QueryKind::BOOLEAN || TermReadResolver::disableWindowsForTests) return 0;
+  auto* scope = currentReadScope();
+  if (!scope || ReadScopeAccess(*scope).pinCeiling() == UINT64_MAX) return 0;
+  return static_cast<BooleanQuery&>(query).windowedTermCount(planning, flags & Query::NEED_SCORES);
+}
+
+} // namespace
+
 Query::Weight* Query::Context::createRootWeight(Query& query, int32_t flags, float multiplier) {
   if (!planning.pruning) planning.pruning = std::make_shared<QueryPruning>();
-  auto& membership = planning.pruning->membership(query, planning);
+  auto& membership = planning.pruning->membership(query, planning, QueryPruning::rootProof(query, planning));
   auto& mask = membership.mask;
   bool firstWeight = !std::exchange(membership.weightAttempted, true);
   bool mayPrepare = query.mayRequirePreparation();
@@ -39,7 +56,7 @@ Query::Weight* Query::Context::createRootWeight(Query& query, int32_t flags, flo
       cachedMembership = previousMembership;
       cachedRootUse = previousUse;
     });
-    weight = !mask.proofFinal() || useReads
+    weight = !mask.proofFinal() || useReads || windowTerms(query, flags, planning)
         ? buildCachedUse(query, flags, multiplier, &mask)
         : buildDeferredWeight(query, flags, multiplier);
     rootUse = cachedRootUse;
@@ -116,6 +133,16 @@ Query::Weight* Query::Context::buildCachedUse(Query& query, int32_t flags, float
   TermReadUse pending(mask, inherited, query.getKind() != QueryKind::TERM, useReads, bindingOwner);
   skipCount(SkipStats::proofFrames);
   pending.collectRequiredTerms = requiredTermFacts != 0;
+  if (!bindingOwner) {
+    pending.windowTerms = windowTerms(query, flags, planning);
+    if (pending.windowTerms) {
+      pending.windowOwner = &query;
+      if (flags & NEED_SCORES) {
+        auto* lead = static_cast<const BooleanQuery&>(query).windowedScoredLead(planning);
+        pending.windowLead = static_cast<const TermQuery*>(lead);
+      }
+    }
+  }
   auto* previous = std::exchange(useReads, &pending);
   auto restore = scope_guard([&] { useReads = previous; });
   auto* weight = buildDeferredWeight(query, flags, multiplier);
@@ -136,7 +163,7 @@ Query::Weight* Query::Context::buildCachedUse(Query& query, int32_t flags, float
   if (mask && !mask->proofFinal() && haveWitness) {
     auto evidence = [&](const PlanningContext& space, size_t ord, std::string_view field, std::string_view term) {
       using Evidence = QueryPruning::TermEvidence;
-      using Status = CachedTermInfo::SegmentFacts::Status;
+      using Status = CachedTermInfo::SegmentStatus::Status;
       auto absent = [&](const TermFactsCache& cache) {
         auto* facts = cache.exactFacts(ord, field, term);
         return facts && facts->status == Status::ABSENT;
@@ -158,7 +185,7 @@ Query::Weight* Query::Context::buildCachedUse(Query& query, int32_t flags, float
       if (std::ranges::any_of(pending.childProofs, [&](const auto* child) { return child->excludedExactly(ord); })
           || std::ranges::any_of(pending.absences, [&](const auto* witness) {
             auto facts = witness->cold->segments;
-            return ord < facts.size() && facts[ord].status == CachedTermInfo::SegmentFacts::Status::ABSENT;
+            return ord < facts.size() && facts[ord].status == CachedTermInfo::SegmentStatus::Status::ABSENT;
           })) {
         planning.pruning->refine(query, planning, *mask, ord, evidence, false);
       }

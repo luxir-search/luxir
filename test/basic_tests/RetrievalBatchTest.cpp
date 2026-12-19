@@ -680,6 +680,74 @@ TEST_P(RetrievalBatchTest, ColdIdsAcrossSegments) {
   }
 }
 
+// A source that declares a read-through gap gets the offset table whole in the ordinals' wave, so a
+// cold id takes two waves; a local source keeps the bounded window and its third wave.
+TEST_P(RetrievalBatchTest, ColdIdTakesTheOffsetTableWithTheOrdinalsWhenTheSourceReadsThrough) {
+  class GapDirectory : public DelegatingDirectory {
+    class Source final : public ReadSource {
+      std::shared_ptr<ReadSource> inner;
+    public:
+      explicit Source(std::shared_ptr<ReadSource> inner) : inner(std::move(inner)) {}
+      uint64_t size() const override { return inner->size(); }
+      const ReadIdentity& identity() const override { return inner->identity(); }
+      Shape shape() const override { return {1 << 20, 0, 4, 0, 256 << 10}; }
+      void read(std::span<const ReadOp> ops, ReadDone done) noexcept override { inner->read(ops, std::move(done)); }
+    };
+  public:
+    using DelegatingDirectory::DelegatingDirectory;
+    std::shared_ptr<ReadSource> openSource(std::string_view name, OpenOptions options) override {
+      auto source = delegate->openSource(name, options);
+      return source ? std::make_shared<Source>(std::move(source)) : nullptr;
+    }
+  };
+  LuxirNode node;
+  CollectionHelper helper(node);
+  SplitMix64 rng(7);
+  constexpr int hit = 100000;
+  std::vector<Doc> docs;
+  for (int i = 0; i < 131072; i++) {
+    docs.push_back(flatdoc("id", std::format("{:016x}{:06}", rng(), i), "body_w", i == hit ? "needle" : "filler"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto writer = helper.getIndexWriter();
+  auto snapshot = reopenSnapshot(*writer);
+  auto query = [&](const std::shared_ptr<IndexReader>& reader) {
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = reader;
+    req->topDocs().matchQuery("body_w", "needle").fields({"id"}).limit(10);
+    req->execute(-2);
+    EXPECT_OK(req);
+    return rows(req->getAllDocs());
+  };
+  auto direct = std::make_shared<IndexReader>(*sourceDirectory(writer), snapshot);
+  auto expected = query(direct);
+  ASSERT_EQ(1u, expected.size());
+  auto& field = *direct->segments()[0].postingsReader().fieldInfo("id");
+  auto offsets = field.termBlockOffsets();
+  ASSERT_GT(offsets.bytes, retrieval::WHOLE_OFFSETS_BYTES);
+  ASSERT_LE(offsets.bytes, 256u << 10);
+  ASSERT_FALSE(retrieval::demandWholeDictionary(field.terms()->dictionaryBlocks(), offsets));
+
+  for (bool readsThrough : {false, true}) {
+    SCOPED_TRACE(readsThrough);
+    std::shared_ptr<Directory> sources = sourceDirectory(writer);
+    if (readsThrough) sources = std::make_shared<GapDirectory>(sources);
+    auto counts = cache();
+    StrictDirectory dir(sources, counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(dir, snapshot);
+    auto& file = *cached->segments()[0].segmentCore().getFile(offsets.location.filenum());
+    EXPECT_EQ(readsThrough ? 256u << 10 : 0u, file.readThroughBytes());
+    EXPECT_EQ(readsThrough, retrieval::wholeOffsets(file, offsets));
+    std::atomic<int> waves = 0;
+    Signal::listen("retrievalReadWave", [&](void*, void*, void*) -> void* { ++waves; return nullptr; });
+    auto clear = scope_guard([] { Signal::unlisten("retrievalReadWave"); });
+    EXPECT_EQ(expected, query(cached));
+    EXPECT_EQ(readsThrough ? 2 : 3, waves.load());
+    EXPECT_EQ(expected, query(cached));
+    EXPECT_EQ(readsThrough ? 2 : 3, waves.load());
+  }
+}
+
 TEST_P(RetrievalBatchTest, WholeDictionaryPageAcrossTermRuns) {
   CollectionHelper helper;
   std::vector<int> order = {66, 35, 33, 33, 0, 1, 0, 65, 66, 31, 32};
@@ -8263,6 +8331,107 @@ TEST_P(RetrievalBatchTest, SparseNumericProjection) {
         EXPECT_EQ(rows(expected->getAllDocs()), rows(repeat->getAllDocs()));
         EXPECT_EQ(before, counts->sourceReads());
       }
+    }
+  }
+}
+
+// Geo points and intervals use the int64 column paths: the same values as
+// the whole reader, dense, sparse and as arrays, without reading whole columns.
+TEST_P(RetrievalBatchTest, GeoPointAndIntervalProjection) {
+  using FieldClass = api::FieldDef::FieldClass;
+  CollectionHelper helper;
+  SchemaBuilder schema;
+  auto& rank = schema.field("rank");
+  rank.type = FieldClass::INT;
+  rank.column = true;
+  for (auto name : {"place", "places"}) {
+    auto& field = schema.field(name);
+    field.type = FieldClass::GEO_POINT;
+    field.column = true;
+    if (name == std::string_view("places")) field.multi = api::FieldDef::MultiMode::ARRAY;
+  }
+  schema.field("span").type = FieldClass::LONG_RANGE;
+  schema.field("price").type = FieldClass::DOUBLE_RANGE;
+  schema.set(helper.collection());
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(5);
+  constexpr int docsPerSegment = 700;
+  auto point = [](int i) {
+    return std::format("[{},{}]", (i * 37 % 3600) / 10.0 - 180, (i * 53 % 1800) / 10.0 - 90);
+  };
+  for (int seg = 0; seg < 2; ++seg) {
+    CollectionHelper::UpdateBuilder builder;
+    for (int i = 0; i < docsPerSegment; ++i) {
+      // Segment 0 is dense, segment 1 sparse. Both have missing arrays.
+      bool dense = seg == 0;
+      auto json = std::format(R"({{"id":"{}-{:04}","rank":{})", seg, i, i * 113 % docsPerSegment);
+      if (dense || i % 6 == 0) json += std::format(R"(,"place":{})", point(i + seg));
+      int count = dense ? i % 4 : (i % 5 == 0 ? 2 : 0);
+      if (count) {
+        json += R"(,"places":[)";
+        for (int p = 0; p < count; ++p) json += (p ? "," : "") + point(i * 3 + p);
+        json += "]";
+      }
+      if (dense || i % 4 == 0) {
+        json += i % 8 == 0 ? std::format(R"(,"span":{{"gte":{}}})", i - 350)
+                           : std::format(R"(,"span":{{"gte":{},"lte":{}}})", i - 350, i * 7);
+      }
+      if (dense || i % 9 == 0) json += std::format(R"(,"price":{{"gte":{},"lte":{}}})", i / 4.0, i * 1.5 + 0.25);
+      json += "}";
+      builder.addRaw([json](api::Map& doc, std::pmr::memory_resource& mr) {
+        ASSERT_TRUE(api::read_json(doc, api::build::arenaStr(mr, json), mr)) << json;
+      });
+    }
+    builder.commit();
+    ASSERT_TRUE(helper.submit(builder).success);
+  }
+  auto snapshot = reopenSnapshot(*writer);
+  auto source = sourceDirectory(writer);
+  auto direct = std::make_shared<IndexReader>(*source, snapshot);
+  ASSERT_EQ(2u, direct->segments().size());
+  std::set<std::pair<uint64_t, uint64_t>> wholeColumns;
+  for (auto& segment : direct->segments()) {
+    for (auto name : {"place", "places", "span", "price"}) {
+      auto blocks = segment.postingsReader().fieldInfo(name)->numberColumn()->blocks();
+      wholeColumns.emplace(blocks.location.offset(), blocks.bytes);
+    }
+  }
+  auto& sparse = *direct->segments()[1].postingsReader().fieldInfo("place");
+  ASSERT_TRUE(sparse.docsBitmap());
+  ASSERT_FALSE(sparse.endValueRanks());
+  ASSERT_TRUE(direct->segments()[0].postingsReader().fieldInfo("span")->endValueRanks());
+
+  for (bool headroom : {false, true}) {
+    auto counts = cache(headroom);
+    StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
+    auto cached = std::make_shared<IndexReader>(directory, snapshot);
+    for (auto format : {api::DocFormat::ROWS, api::DocFormat::COLUMNS}) {
+      auto query = [&](const auto& reader) {
+        auto req = localReq(helper.getSearchEngine());
+        req->reader = reader;
+        auto& top = req->topDocs().allQuery().fields({"id", "place", "places", "span", "price"})
+            .limit(120).documentFormat(format);
+        qb::sort(top, "rank", qb::ASC);
+        req->execute(-1);
+        std::string json;
+        EXPECT_TRUE(req->ok()) << req->errorMsg();
+        EXPECT_TRUE(api::write_json(*req->docList(), json));
+        return json;
+      };
+      size_t whole = 0;
+      counts->observeChecks([&](std::string_view, ReadExtent extent, PartKind kind) {
+        if (kind == PartKind::COLUMN && wholeColumns.contains({extent.offset(), extent.length()})) ++whole;
+      });
+      auto expected = query(direct);
+      EXPECT_EQ(expected, query(cached));
+      counts->observeChecks({});
+      // Headroom may pin a whole column through the ranged path's own views.
+      if (!headroom) {
+        EXPECT_EQ(0u, whole);
+      }
+      auto before = counts->sourceReads();
+      EXPECT_EQ(expected, query(cached));
+      EXPECT_EQ(before, counts->sourceReads());
     }
   }
 }

@@ -8,17 +8,22 @@
 #include <atomic>
 #include <cstddef>
 #include <memory>
+#include <list>
 #include <memory_resource>
 #include <new>
 #include <optional>
 #include <unordered_map>
+#include <map>
 #include <unordered_set>
 #include <vector>
 
 #include "TermFactsCache.h"
+#include "BooleanQuery.h"
+#include "TermQuery.h"
 #include "CatalogPredicates.h"
 #include "QueryPruning.h"
 #include "ReadDeclarer.h"
+#include "luxir/reader/DocsGroupEntries.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/search/RequestMemTracker.h"
 #include "luxir/store/FileIOException.h"
@@ -38,8 +43,18 @@ constexpr size_t FAILED_SLOT = NO_SLOT - 1;
 constexpr uint8_t NORMS_VALUES = 1, NORMS_BITMAP = 2, NORMS_READY = NORMS_VALUES | NORMS_BITMAP;
 constexpr uint8_t DICTIONARY_OFFSETS = 1, DICTIONARY_TRIE = 2, DICTIONARY_BLOCKS = 4,
     DICTIONARY_READY = DICTIONARY_OFFSETS | DICTIONARY_TRIE | DICTIONARY_BLOCKS;
+// Components of the FIELD_PARTS products, held per segment.
+constexpr uint8_t PART_BITMAP = 1, PART_BLOCKS = 2, PART_INDEX = 4, PART_RANKS = 8, PART_LEAVES = 16,
+    PART_POINTS_INDEX = 32;
 
-using Status = CachedTermInfo::SegmentFacts::Status;
+constexpr uint8_t partComponents(uint8_t products) {
+  return ((products & (FIELD_PRESENCE | FIELD_COLUMN)) ? PART_BITMAP : 0)
+      | ((products & FIELD_COLUMN) ? PART_BLOCKS | PART_INDEX | PART_RANKS : 0)
+      | ((products & FIELD_POINTS) ? PART_LEAVES | PART_POINTS_INDEX : 0);
+}
+
+using Status = CachedTermInfo::SegmentStatus::Status;
+using SegmentStatus = CachedTermInfo::SegmentStatus;
 using Navigation = std::array<ReadView, 2>;
 using RoutingParts = std::array<SegmentCore::TypedSlice, 2>;
 
@@ -59,6 +74,8 @@ struct Seed {
   SegmentSet norms;
   std::span<uint8_t> guardedNorms = {}; // Released field-only norms per segment.
   SegmentSet dictionary = SegmentSet::empty(); // Segments whose whole dictionary is held.
+  const ReadDemand* parts = nullptr; // Unconditional field parts.
+  std::span<uint8_t> guardedParts = {}; // Released field parts per segment.
 };
 
 struct FieldSegment {
@@ -132,10 +149,54 @@ struct BlockJob {
 
 struct Install {
   FieldSegment field;
-  const Target* target; // Null for norms and dictionaries.
-  uint8_t product; // A stream product, or a norms or dictionary component.
+  const Target* target; // Null for norms, dictionaries and field parts.
+  uint8_t product; // A stream product, or a norms, dictionary or field part component.
   size_t slot;
   bool dictionary = false;
+  bool parts = false;
+};
+
+// An unscored conjunction of exact terms in one segment whose whole docs do
+// not fit what is left of the pin ceiling. The lead's docs and each
+// follower's group entries are read first, then only the follower groups the
+// lead's docs land in. Every read is transient; the matches are published.
+struct Window {
+  struct Term {
+    FieldSegment field;
+    const Target* target;
+    std::optional<DocsGroupEntries> entries = {}; // Followers only.
+  };
+  struct Landing {
+    size_t term;
+    DocsGroupEntries::Landing landing;
+  };
+  const Query* owner;
+  std::pmr::vector<Term> terms; // The lead first.
+  std::pmr::vector<int32_t> lead; // The lead's raw doc ids.
+  std::pmr::vector<uint8_t> hits; // Followers holding each lead doc.
+  std::pmr::vector<Landing> landings;
+  std::pmr::vector<int32_t> scratch;
+  size_t pending = 0; // Reads asked and not yet settled.
+  bool planned = false;
+  bool done = false;
+
+  Window(const Query* owner, std::pmr::memory_resource* memory)
+      : owner(owner), terms(memory), lead(memory), hits(memory), landings(memory), scratch(memory) {}
+
+  size_t segment() const { return terms.front().field.segment; }
+  TermsEnum::PostingsFacts& facts(size_t term) const { return terms[term].target->info->foundFacts(segment()); }
+};
+
+struct WindowTerm {
+  const Seed* seed;
+  const Target* target;
+};
+
+struct WindowRead {
+  Window* window;
+  size_t term;
+  size_t landing; // NO_SLOT for the lead's docs or a follower's entries.
+  size_t slot;
 };
 
 struct RangeKey {
@@ -161,10 +222,12 @@ struct Wave {
   std::pmr::vector<RouteJob> routes;
   std::pmr::vector<BlockJob> blocks;
   std::pmr::vector<Install> installs;
+  std::pmr::vector<WindowRead> windows;
   std::pmr::unordered_set<uintptr_t> normInstalls; // Readiness address and component, only for missed norms.
 
   explicit Wave(std::pmr::memory_resource* memory)
-      : frontier(memory), slots(memory), routes(memory), blocks(memory), installs(memory), normInstalls(memory) {}
+      : frontier(memory), slots(memory), routes(memory), blocks(memory), installs(memory), windows(memory),
+        normInstalls(memory) {}
 
   static RangeKey key(ReadRange range) {
     return {&range.file(), range.extent().offset(), range.extent().length(), range.kind()};
@@ -173,6 +236,7 @@ struct Wave {
   size_t ask(ReadRange range, bool transient) {
     auto [it, fresh] = slots.try_emplace(key(range), frontier.size());
     if (fresh) frontier.push_back({range, transient});
+    else if (!transient) frontier[it->second].transient = false; // A window's read of a range a product keeps.
     return it->second;
   }
 
@@ -182,6 +246,7 @@ struct Wave {
     routes.clear();
     blocks.clear();
     installs.clear();
+    windows.clear();
     normInstalls.clear();
   }
 };
@@ -256,6 +321,7 @@ private:
   void queueStream(const Lookup& lookup, uint8_t product, size_t slot);
   void queueNorm(const FieldSegment& field, uint8_t& ready, uint8_t component, size_t slot);
   void queueDictionary(const FieldSegment& field, uint8_t component, size_t slot);
+  void queuePart(const FieldSegment& field, uint8_t component, size_t slot);
 
 public:
   Probe(ReadScope& scope, DriverSlot& driver, TermFactsCache* cache = nullptr)
@@ -276,18 +342,20 @@ public:
              {field_parts::termTrie(offsets, field.info->terms()->trieBytes), PartKind::TERM_TRIE}}};
   }
 
+  // Three state pointers and a status per segment. A segment's facts are
+  // allocated only when the term is found there: a segment that lacks it,
+  // proven by the catalog or by a block probe, takes no more.
   static void initTerm(const Seed& seed, CachedTermInfo& term) {
     auto& cache = *seed.cache;
     auto& cold = term.coldState(cache.pool);
     if (!cold.segments.empty()) return;
     auto size = cache.numSegments();
-    using Facts = CachedTermInfo::SegmentFacts;
     using StatePtr = const TermsEnum::PostingsState*;
-    static_assert(alignof(Facts) >= alignof(StatePtr));
-    auto* storage = cache.allocRetained((sizeof(Facts) + 3 * sizeof(StatePtr)) * size, alignof(Facts));
-    auto* facts = new (storage) Facts[size];
-    auto* states = new (storage + sizeof(Facts) * size) StatePtr[3 * size]();
-    cold.segments = {facts, size};
+    static_assert(sizeof(SegmentStatus) == 2 && alignof(SegmentStatus) <= alignof(StatePtr));
+    auto* storage = cache.allocRetained((3 * sizeof(StatePtr) + sizeof(SegmentStatus)) * size, alignof(StatePtr));
+    auto* states = new (storage) StatePtr[3 * size]();
+    auto* statuses = new (storage + 3 * sizeof(StatePtr) * size) SegmentStatus[size];
+    cold.segments = {statuses, size};
     cold.remaining = size;
     term.postingsStates = states;
     term.positionsStates = states + size;
@@ -295,19 +363,27 @@ public:
     term.unresolved = size != 0;
   }
 
-  static void commit(const Lookup& lookup, Status status) {
+  // Facts for a segment where the term was found, filled before commit publishes them.
+  static TermsEnum::PostingsFacts& newFacts(const Lookup& lookup) {
+    auto& cache = *lookup.field.seed->cache;
+    using Facts = TermsEnum::PostingsFacts;
+    return *new (cache.allocRetained(sizeof(Facts), alignof(Facts), "found term facts")) Facts();
+  }
+
+  static void commit(const Lookup& lookup, Status status, TermsEnum::PostingsFacts* facts = nullptr) {
     auto& term = *lookup.target->info;
     auto& cold = *term.cold;
-    auto& facts = cold.segments[lookup.field.segment];
-    facts.status = status;
-    if (status == Status::FOUND) term.metadataStates[lookup.field.segment] = &facts.facts.state;
+    size_t segment = lookup.field.segment;
+    cold.segments[segment].status = status;
+    if (status == Status::FOUND) term.metadataStates[segment] = &facts->state;
     else cold.hasAbsence = true;
     if (--cold.remaining != 0) return;
-    for (const auto& segment : cold.segments) {
-      if (segment.status != Status::FOUND) continue;
-      term.termStats.docFreq += segment.facts.state.docFreq;
-      term.termStats.totalTermFreq += segment.facts.state.totalTermFreq;
-      cold.hasNoPositions |= !segment.facts.state.hasPositions;
+    for (size_t i = 0; i < cold.segments.size(); ++i) {
+      if (cold.segments[i].status != Status::FOUND) continue;
+      const auto& state = *term.metadataStates[i];
+      term.termStats.docFreq += state.docFreq;
+      term.termStats.totalTermFreq += state.totalTermFreq;
+      cold.hasNoPositions |= !state.hasPositions;
     }
     term.unresolved = false;
   }
@@ -358,14 +434,69 @@ public:
     }
   }
 
-  static void publishStream(CachedTermInfo& term, size_t segment,
-                            CachedTermInfo::SegmentFacts& facts, uint8_t product) {
-    facts.bound |= product;
-    if (!(facts.bound & TERM_DOCS)) return;
-    term.postingsStates[segment] = &facts.facts.state;
-    if (!facts.facts.state.hasPositions || (facts.bound & TERM_POSITIONS)) {
-      term.positionsStates[segment] = &facts.facts.state;
+  static std::span<uint8_t> partBits(const Seed& seed) {
+    auto& ready = seed.field->cold->partsReady;
+    if (ready.empty()) ready = seed.cache->pool.make_span_zeroed<uint8_t>(seed.cache->numSegments());
+    return ready;
+  }
+
+  static bool partsReady(std::span<const uint8_t> ready, size_t segment, uint8_t products) {
+    auto wanted = partComponents(products);
+    return !wanted || (!ready.empty() && (ready[segment] & wanted) == wanted);
+  }
+
+  // The parts a numeric range reads whole, retained in the scope like a
+  // scanned dictionary, so its suppliers find them held.
+  void fieldParts(const FieldSegment& field, uint8_t& ready, uint8_t products) {
+    auto needed = partComponents(products) & ~ready;
+    if (!needed) return;
+    const auto* info = field.info;
+    const auto* column = info ? info->numberColumn() : nullptr;
+    if (!column) {
+      ready |= needed;
+      return;
     }
+    using field_parts::Slice;
+    auto& core = field.reader->core();
+    const auto* points = info->points();
+    bool sparse = info->docsWithField != field.reader->maxDoc();
+    const std::array<std::tuple<Slice, PartKind, uint8_t>, 6> parts{{
+        {sparse ? info->docsBitmap() : Slice{}, PartKind::DOCS_BITMAP, PART_BITMAP},
+        {column->blocks(), PartKind::COLUMN, PART_BLOCKS},
+        {column->index(), PartKind::COLUMN_INDEX, PART_INDEX},
+        {info->endValueRanks(), PartKind::COLUMN_INDEX, PART_RANKS},
+        {points ? points->leaves() : Slice{}, PartKind::POINTS, PART_LEAVES},
+        {points ? info->pointsDirectory() : Slice{}, PartKind::POINTS_INDEX, PART_POINTS_INDEX}}};
+    for (const auto& [part, kind, component] : parts) {
+      if (!(needed & component)) continue;
+      if (!part.bytes || !core.isCached(part)) {
+        ready |= component;
+        continue;
+      }
+      ReadView view;
+      size_t slot = acquire(core.part(part, kind).whole(), view);
+      if (slot == NO_SLOT) ready |= component;
+      else if (slot != FAILED_SLOT) queuePart(field, component, slot);
+    }
+  }
+
+  void fieldParts(const Seed& seed) {
+    auto bits = partBits(seed);
+    for (size_t i = 0; i < bits.size(); ++i) {
+      uint8_t wanted = (seed.parts ? seed.parts->fieldParts(i) : 0)
+          | (seed.guardedParts.empty() ? 0 : seed.guardedParts[i]);
+      if (!wanted || partsReady(bits, i, wanted)) continue;
+      if (auto field = fieldSegment(seed, i)) fieldParts(*field, bits[i], wanted);
+    }
+  }
+
+  static void publishStream(CachedTermInfo& term, size_t segment, uint8_t product) {
+    auto& status = term.cold->segments[segment];
+    status.bound |= product;
+    if (!(status.bound & TERM_DOCS)) return;
+    const auto* state = term.metadataStates[segment];
+    term.postingsStates[segment] = state;
+    if (!state->hasPositions || (status.bound & TERM_POSITIONS)) term.positionsStates[segment] = state;
   }
 
   template<bool Resident>
@@ -379,9 +510,9 @@ public:
   }
 
   template<uint8_t Product, bool Resident>
-  bool stream(const Lookup& lookup, CachedTermInfo::SegmentFacts& facts) {
+  bool stream(const Lookup& lookup, TermsEnum::PostingsFacts& facts) {
     constexpr bool docs = Product == TERM_DOCS;
-    auto part = docs ? facts.facts.docs : facts.facts.positions;
+    auto part = docs ? facts.docs : facts.positions;
     if (part.bytes) {
       ReadView view;
       auto range = lookup.field.reader->core().part(part, docs ? PartKind::DOCS : PartKind::POSITIONS).whole();
@@ -392,10 +523,10 @@ public:
         }
         return false;
       }
-      if constexpr (docs) facts.facts.bindDocs(view);
-      else facts.facts.bindPositions(view);
+      if constexpr (docs) facts.bindDocs(view);
+      else facts.bindPositions(view);
     }
-    publishStream(*lookup.target->info, lookup.field.segment, facts, Product);
+    publishStream(*lookup.target->info, lookup.field.segment, Product);
     return true;
   }
 
@@ -446,15 +577,18 @@ public:
   }
 
   template<bool Resident = false>
-  bool products(const Lookup& lookup, CachedTermInfo::SegmentFacts& facts) {
+  bool products(const Lookup& lookup) {
+    auto& term = *lookup.target->info;
+    size_t segment = lookup.field.segment;
     auto wanted = lookup.products;
     if constexpr (!Resident) {
       auto guarded = lookup.target->guarded;
-      if (!guarded.empty()) wanted |= guarded[lookup.field.segment];
+      if (!guarded.empty()) wanted |= guarded[segment];
     }
-    auto needed = wanted & ~facts.bound;
+    auto needed = wanted & ~term.cold->segments[segment].bound;
+    auto& facts = term.foundFacts(segment);
     if ((needed & TERM_DOCS) && !stream<TERM_DOCS, Resident>(lookup, facts) && Resident) return false;
-    if ((needed & TERM_POSITIONS) && facts.facts.state.hasPositions
+    if ((needed & TERM_POSITIONS) && facts.state.hasPositions
         && !stream<TERM_POSITIONS, Resident>(lookup, facts) && Resident) return false;
     // Term scoring uses the bitmap only to look up stored norm values.
     // Field-only length requests also need presence for fields without norms.
@@ -476,9 +610,9 @@ public:
   }
 
   bool needsLookup(Lookup& lookup) {
-    auto& facts = lookup.target->info->cold->segments[lookup.field.segment];
-    if (facts.status != Status::UNRESOLVED) {
-      if (facts.status == Status::FOUND && (lookup.products || !lookup.target->guarded.empty())) products(lookup, facts);
+    auto status = lookup.target->info->cold->segments[lookup.field.segment].status;
+    if (status != Status::UNRESOLVED) {
+      if (status == Status::FOUND && (lookup.products || !lookup.target->guarded.empty())) products(lookup);
       return false;
     }
     auto* info = lookup.field.info;
@@ -504,23 +638,22 @@ public:
     frontier.ptr = copy;
   }
 
-  static void publishFound(const Lookup& lookup, CachedTermInfo::SegmentFacts& facts,
+  static void publishFound(const Lookup& lookup, TermsEnum::PostingsFacts& facts,
                            ReadView block, bool transient) {
     if (transient) {
       try {
-        detach(facts.facts, block, *lookup.field.seed->cache);
+        detach(facts, block, *lookup.field.seed->cache);
       } catch (...) {
-        facts.facts.state.termImpactFrontier = {};
+        facts.state.termImpactFrontier = {};
         throw;
       }
     }
-    commit(lookup, Status::FOUND);
+    commit(lookup, Status::FOUND, &facts);
   }
 
   void foundProducts(const Lookup& lookup) {
     if (lookup.products || !lookup.target->guarded.empty()) {
-      auto& facts = lookup.target->info->cold->segments[lookup.field.segment];
-      if (facts.status == Status::FOUND) products(lookup, facts);
+      if (lookup.target->info->cold->segments[lookup.field.segment].status == Status::FOUND) products(lookup);
     }
   }
 
@@ -530,16 +663,17 @@ public:
       return false;
     }
     if (lookup.verifyAbsent) throw std::logic_error("term found in segment proven to lack it");
-    auto& facts = lookup.target->info->cold->segments[lookup.field.segment];
-    cursor.postingsFacts(facts.facts);
+    auto& facts = newFacts(lookup);
+    cursor.postingsFacts(facts);
     publishFound(lookup, facts, block, transient);
-    if (!transient && (lookup.products || !lookup.target->guarded.empty())) products(lookup, facts);
+    if (!transient && (lookup.products || !lookup.target->guarded.empty())) products(lookup);
     return true;
   }
 };
 
 class TermReadResolver::Driver {
   friend class Probe;
+  friend class TermReadResolver;
   Probe& probe;
   ReadScope& scope;
   Checkpoint checkpoint;
@@ -564,6 +698,8 @@ class TermReadResolver::Driver {
     std::pmr::vector<QueryPruning::Verdict> verdicts;
     std::pmr::vector<uint8_t> released;
     bool needsConstruction = false; // A live verdict consulted facts outside the projection.
+    bool window = false; // A conjunction of exact terms whose unscored terms only this consumer reads.
+    const Target* windowLead = nullptr; // Its scored lead, bound whole.
 
     Guard(const ReadConsumer& consumer, const Guard* parent, std::pmr::memory_resource* memory)
         : consumer(consumer), parent(parent), products(memory),
@@ -578,6 +714,9 @@ class TermReadResolver::Driver {
     }
   };
   std::span<Guard> guards;
+  std::optional<std::pmr::list<Window>> windows;
+  std::map<std::pair<const Query*, size_t>, bool> windowDecisions; // Per owner and segment: read by windows.
+  uint64_t releasedWhole = 0; // Whole docs released under a pin ceiling, not yet charged.
 
   std::pmr::memory_resource* memory() {
     if (!tracker) return std::pmr::get_default_resource();
@@ -617,6 +756,10 @@ class TermReadResolver::Driver {
   }
 
   static void install(const Install& product, ReadView view) {
+    if (product.parts) {
+      Probe::partBits(*product.field.seed)[product.field.segment] |= product.product;
+      return;
+    }
     if (product.dictionary) {
       Probe::dictionaryBits(*product.field.seed)[product.field.segment] |= product.product;
       return;
@@ -627,10 +770,10 @@ class TermReadResolver::Driver {
     }
     auto& term = *product.target->info;
     size_t segment = product.field.segment;
-    auto& facts = term.cold->segments[segment];
-    if (product.product == TERM_DOCS) facts.facts.bindDocs(view);
-    else facts.facts.bindPositions(view);
-    Probe::publishStream(term, segment, facts, product.product);
+    auto& facts = term.foundFacts(segment);
+    if (product.product == TERM_DOCS) facts.bindDocs(view);
+    else facts.bindPositions(view);
+    Probe::publishStream(term, segment, product.product);
   }
 
   void collect(Targets& targets, const FieldSegment& field) {
@@ -656,27 +799,30 @@ class TermReadResolver::Driver {
         return;
       }
       if (lookup.verifyAbsent) throw std::logic_error("term found in segment proven to lack it");
-      auto& facts = lookup.target->info->cold->segments[lookup.field.segment];
       if (i == 0 || last != lookup.target->key) {
         previous = nullptr;
         last = lookup.target->key;
+      } else if (!previous) {
+        return;
+      }
+      auto& facts = Probe::newFacts(lookup);
+      if (!previous) {
         try {
-          cursor.postingsFacts(facts.facts);
+          cursor.postingsFacts(facts);
         } catch (const TermsEnum::InvalidPostingsExtent&) {
           fail(std::current_exception());
           return;
         }
-        previous = &facts.facts;
-        encoded = facts.facts.state.termImpactFrontier;
+        previous = &facts;
+        encoded = facts.state.termImpactFrontier;
       } else {
-        if (!previous) return;
-        facts.facts = *previous;
-        facts.facts.state.termImpactFrontier = encoded;
-        facts.facts.state.docIS = InputStream();
-        facts.facts.state.posIS = InputStream();
+        facts = *previous;
+        facts.state.termImpactFrontier = encoded;
+        facts.state.docIS = InputStream();
+        facts.state.posIS = InputStream();
       }
       probe.publishFound(lookup, facts, block, transient);
-      if (!transient && (lookup.products || !lookup.target->guarded.empty())) probe.products(lookup, facts);
+      if (!transient && (lookup.products || !lookup.target->guarded.empty())) probe.products(lookup);
     });
   }
 
@@ -990,6 +1136,258 @@ class TermReadResolver::Driver {
     }
   }
 
+  // A conjunction's segment is read by windows when its terms' whole docs do
+  // not fit what is left of the pin ceiling. Windows asks nothing that a whole
+  // read would not, and binds none of the terms' streams in that segment.
+  static uint64_t charged(const ReadRange& range) {
+    auto extent = ReadScopeAccess::protectedRange(range);
+    return extent && extent->file ? extent->past - extent->first : range.extent().length();
+  }
+
+  static ReadRange docsRange(const Window& window, size_t term, uint64_t offset, uint64_t length) {
+    const auto& field = window.terms[term].field;
+    return field.reader->core().part(window.facts(term).docs.subSlice(offset, length), PartKind::DOCS).whole();
+  }
+
+  void askWindow(Window& window, size_t term, size_t landing, const ReadRange& range) {
+    auto& wave = schedule().pending();
+    wave.windows.push_back({&window, term, landing, wave.ask(range, true)});
+    ++window.pending;
+  }
+
+  // The whole norms a scored field keeps pinned.
+  uint64_t normsCharge(const FieldSegment& field) {
+    if (!field.info || field.info->type != FieldType::TEXT) return 0;
+    auto maxDoc = field.reader->maxDoc();
+    auto& core = field.reader->core();
+    uint64_t bytes = charged(core.part(field.info->normsValues(maxDoc), PartKind::NORMS).whole());
+    if (field.info->docsWithField != maxDoc) bytes += charged(core.part(field.info->docsBitmap(), PartKind::DOCS_BITMAP).whole());
+    return bytes;
+  }
+
+  bool openWindow(const Guard& guard, size_t segment) {
+    std::pmr::vector<WindowTerm> members(memory());
+    bool leadNorms = false;
+    for (const auto& product : guard.products) {
+      if (product.target) members.push_back({product.seed, product.target});
+      leadNorms |= (product.use.wanted & FIELD_NORMS) != 0;
+    }
+    return openWindow(guard.consumer.query, members, segment, guard.windowLead, leadNorms);
+  }
+
+  // A scored lead is read whole and stays bound with its field's norms; the
+  // window intersects it with the other terms.
+  bool openWindow(const Query& owner, std::span<const WindowTerm> members, size_t segment,
+                  const Target* lead = nullptr, bool leadNorms = false) {
+    // Another consumer of the owner already decided this segment.
+    if (auto decided = windowDecisions.find({&owner, segment}); decided != windowDecisions.end()) return decided->second;
+    bool windowed = openWindowOnce(owner, members, segment, lead, leadNorms);
+    windowDecisions.emplace(std::pair{&owner, segment}, windowed);
+    return windowed;
+  }
+
+  bool openWindowOnce(const Query& owner, std::span<const WindowTerm> members, size_t segment,
+                      const Target* lead, bool leadNorms) {
+    std::pmr::vector<Window::Term> terms(memory());
+    uint64_t whole = 0, leadWhole = 0;
+    bool leadBound = false;
+    for (const auto& member : members) {
+      const auto& status = member.target->info->cold->segments[segment];
+      bool isLead = member.target == lead;
+      if (status.status != Status::FOUND || (!isLead && (status.bound & TERM_DOCS))) return false;
+      auto field = probe.fieldSegment(*member.seed, segment);
+      if (!field || !field->info) return false;
+      const auto& docs = member.target->info->foundFacts(segment).docs;
+      uint64_t charge = docs.bytes ? charged(field->reader->core().part(docs, PartKind::DOCS).whole()) : 0;
+      if (isLead) {
+        if (leadNorms) charge += normsCharge(*field);
+        leadWhole = charge;
+        leadBound = status.bound & TERM_DOCS;
+      }
+      whole += charge;
+      terms.push_back({*field, member.target});
+    }
+    auto ceiling = probe.pinCeiling();
+    auto held = probe.pins.pinnedBytes() + releasedWhole;
+    if (held <= ceiling && whole <= ceiling - held) {
+      releasedWhole += whole;
+      return false;
+    }
+    if (lead) {
+      std::iter_swap(terms.begin(), std::ranges::find(terms, lead, &Window::Term::target));
+    } else {
+      auto docFreq = [&](const Window::Term& term) { return term.target->info->foundFacts(segment).state.docFreq; };
+      std::iter_swap(terms.begin(), std::ranges::min_element(terms, {}, docFreq));
+    }
+    std::pmr::vector<std::optional<DocsGroupEntries::Range>> entries(memory());
+    try {
+      for (const auto& term : std::span(terms).subspan(1)) {
+        entries.push_back(DocsGroupEntries::entryRange(term.target->info->foundFacts(segment),
+                                                       term.field.reader->maxDoc()));
+      }
+    } catch (const SegmentCorruptError&) {
+      return false;
+    }
+    if (!windows) windows.emplace(memory());
+    auto& window = windows->emplace_back(&owner, memory());
+    window.terms = std::move(terms);
+    releasedWhole += leadWhole;
+    skipCount(SkipStats::termWindowSegments);
+    try {
+      auto bytes = leadBound ? 0 : window.facts(0).docs.bytes;
+      if (bytes) askWindow(window, 0, NO_SLOT, docsRange(window, 0, 0, bytes));
+      else decodeLead(window, {});
+      for (size_t i = 1; i < window.terms.size(); ++i) {
+        if (auto range = entries[i - 1]) askWindow(window, i, NO_SLOT, docsRange(window, i, range->offset, range->length));
+        else window.terms[i].entries.emplace(window.facts(i), window.terms[i].field.reader->maxDoc(), ReadView{});
+      }
+      progress(window);
+    } catch (...) {
+      window.done = true;
+      fail(std::current_exception());
+    }
+    return true;
+  }
+
+  void decodeLead(Window& window, ReadView view) {
+    auto facts = window.facts(0);
+    if (!view.empty()) facts.bindDocs(view);
+    DocsOnlyEnum docs(facts.state);
+    window.lead.reserve((size_t)facts.state.docFreq);
+    for (int32_t doc; (doc = docs.nextDoc()) != PostingsReader::END;) window.lead.push_back(doc);
+    if (window.lead.size() != (size_t)facts.state.docFreq) throw SegmentCorruptError("windowed lead docs disagree with docFreq");
+    window.hits.assign(window.lead.size(), 0);
+  }
+
+  void visit(Window& window, size_t index, ReadView body) {
+    const auto& [term, landing] = window.landings[index];
+    auto targets = landing.targets;
+    window.scratch.resize(std::min(targets.size(), (size_t)landing.group.docCount()));
+    size_t found = landing.group.visit(body, targets, window.scratch);
+    auto* hits = window.hits.data() + (targets.data() - window.lead.data());
+    for (size_t match = 0, k = 0; match < found; ++match, ++k) {
+      while (targets[k] != window.scratch[match]) ++k;
+      ++hits[k];
+    }
+  }
+
+  // Plans the landing groups once the lead and every follower's entries are in.
+  void progress(Window& window) {
+    if (window.done || window.pending) return;
+    if (!window.planned) {
+      window.planned = true;
+      for (size_t i = 1; i < window.terms.size(); ++i) {
+        std::span<const int32_t> targets = window.lead;
+        int32_t from = 0;
+        while (auto landing = window.terms[i].entries->next(targets, from)) {
+          size_t index = window.landings.size();
+          window.landings.push_back({i, *landing});
+          auto body = landing->group.bodyRange();
+          if (body.length) askWindow(window, i, index, docsRange(window, i, body.offset, body.length));
+          else visit(window, index, {});
+        }
+      }
+      if (SkipStats::enabled) SkipStats::termWindowGroups += (int64_t)window.landings.size();
+      if (window.pending) return;
+    }
+    window.done = true;
+    std::vector<int32_t> matches;
+    auto followers = window.terms.size() - 1;
+    for (size_t k = 0; k < window.lead.size(); ++k) {
+      if (window.hits[k] == followers) matches.push_back(window.lead[k]);
+    }
+    window.terms.front().field.seed->cache->publishWindow(*window.owner, window.segment(), std::move(matches));
+  }
+
+  void settleWindows(Wave& wave, const auto& results) {
+    for (auto& read : wave.windows) {
+      if (read.slot == NO_SLOT || !results[read.slot].ready) continue;
+      const auto& result = results[read.slot];
+      read.slot = NO_SLOT;
+      auto& window = *read.window;
+      --window.pending;
+      if (window.done) continue;
+      try {
+        if (result.error) std::rethrow_exception(result.error);
+        if (read.landing != NO_SLOT) {
+          visit(window, read.landing, result.view);
+        } else if (read.term == 0) {
+          decodeLead(window, result.view);
+        } else {
+          auto& term = window.terms[read.term];
+          term.entries.emplace(window.facts(read.term), term.field.reader->maxDoc(), result.view);
+        }
+        progress(window);
+      } catch (...) {
+        // The segment's terms are bound whole if a consumer still needs them.
+        window.done = true;
+        fail(std::current_exception());
+      }
+    }
+  }
+
+  // A conjunction of exact terms whose unscored terms no other query reads.
+  // Consumers of one query (scored and counted, say) share its windows.
+  void markWindows(std::span<Guard> all) {
+    std::pmr::unordered_map<const Target*, const Query*> owners(memory());
+    std::pmr::unordered_set<const Target*> shared(memory());
+    for (const auto& guard : all) {
+      for (const auto& product : guard.products) {
+        auto [it, fresh] = owners.try_emplace(product.target, &guard.consumer.query);
+        if (!fresh && it->second != &guard.consumer.query) shared.insert(product.target);
+      }
+    }
+    for (auto& guard : all) {
+      const auto& consumer = guard.consumer;
+      if (consumer.parent || consumer.query.getKind() != QueryKind::BOOLEAN || guard.products.size() > 64
+          || guard.products.size() != consumer.products.size()) continue;
+      const auto& query = static_cast<const BooleanQuery&>(consumer.query);
+      size_t terms = query.windowedTermCount(consumer.planning, consumer.scored);
+      if (!terms) continue;
+      const Target* lead = nullptr;
+      if (consumer.scored) {
+        const auto& leadQuery = static_cast<const TermQuery&>(*query.windowedScoredLead(consumer.planning));
+        for (const auto& product : guard.products) {
+          if (product.target && product.target->info
+              == product.seed->cache->findTerm(leadQuery.getField(), leadQuery.getTerm())) lead = product.target;
+        }
+        if (!lead) continue;
+      }
+      size_t termProducts = 0;
+      bool eligible = true;
+      for (const auto& product : guard.products) {
+        uint8_t wanted = product.use.wanted & ~TERM_STATS;
+        if (!product.target) {
+          eligible &= consumer.scored && wanted == FIELD_NORMS;
+        } else if (product.target == lead) {
+          ++termProducts;
+          eligible &= (wanted & TERM_DOCS) && !(wanted & TERM_POSITIONS);
+        } else {
+          ++termProducts;
+          eligible &= !shared.contains(product.target) && wanted == TERM_DOCS
+              && product.target->demand.docs.none() && product.target->demand.positions.none();
+        }
+      }
+      guard.window = eligible && termProducts == terms;
+      guard.windowLead = lead;
+    }
+    // A segment's windows are decided once per query: a scored consumer's lead stays bound for all.
+    for (auto& guard : all) {
+      if (!guard.window || guard.windowLead) continue;
+      for (const auto& other : all) {
+        if (other.window && other.windowLead && &other.consumer.query == &guard.consumer.query) {
+          guard.windowLead = other.windowLead;
+        }
+      }
+    }
+  }
+
+
+  // A field-wide use wants norms unless it names only field parts.
+  static bool fieldNorms(const StreamUse& use) {
+    return (use.wanted & FIELD_NORMS) || !(use.wanted & FIELD_PARTS);
+  }
+
   void releaseProducts() {
     if (guards.empty()) return;
     bool privateEvidence = false;
@@ -1023,12 +1421,20 @@ class TermReadResolver::Driver {
       for (size_t i = 0; i < guard.released.size(); ++i) {
         if (guard.released[i] || !guard.ready(i)) continue;
         guard.released[i] = 1;
+        bool windowed = guard.window && openWindow(guard, i);
+        if (windowed && !guard.windowLead) continue;
         for (const auto& product : guard.products) {
+          if (windowed && product.target && product.target != guard.windowLead) continue;
           if (!product.target) {
-            product.seed->guardedNorms[i] = 1;
-            if (!unconditionalPending) {
+            uint8_t parts = product.use.segments.test(i) ? product.use.wanted & FIELD_PARTS : 0;
+            bool norms = fieldNorms(product.use);
+            if (parts) product.seed->guardedParts[i] |= parts;
+            if (norms) product.seed->guardedNorms[i] = 1;
+            // Released parts join the next wave: the first when the proof needs no term facts.
+            if ((!unconditionalPending && norms) || parts) {
               if (auto field = probe.fieldSegment(*product.seed, i)) {
-                probe.norms(*field, Probe::normBits(*product.seed)[i]);
+                if (!unconditionalPending && norms) probe.norms(*field, Probe::normBits(*product.seed)[i]);
+                if (parts) probe.fieldParts(*field, Probe::partBits(*product.seed)[i], parts);
               }
             }
             continue;
@@ -1038,9 +1444,8 @@ class TermReadResolver::Driver {
           uint8_t wanted = product.use.wanted & ~TERM_STATS;
           if (!(wanted & ~bits)) continue;
           bits |= wanted;
-          auto& facts = target.info->cold->segments[i];
-          if (facts.status == Status::FOUND) {
-            if (auto field = probe.fieldSegment(*product.seed, i)) probe.products({*field, &target, 0}, facts);
+          if (target.info->cold->segments[i].status == Status::FOUND) {
+            if (auto field = probe.fieldSegment(*product.seed, i)) probe.products({*field, &target, 0});
           }
         }
       }
@@ -1058,6 +1463,12 @@ class TermReadResolver::Driver {
       if (!seed.guardedNorms.empty()) {
         cache.extendDemand(fieldState, FIELD_NORMS, selected(seed.guardedNorms, 1));
       }
+      if (!seed.guardedParts.empty()) {
+        for (uint8_t product : {FIELD_PRESENCE, FIELD_COLUMN, FIELD_POINTS}) {
+          auto segments = selected(seed.guardedParts, product);
+          if (!segments.none()) cache.extendDemand(fieldState, product, segments);
+        }
+      }
       auto normBits = seed.field->cold->normsReady;
       auto hasNorms = [&](size_t i) { return !normBits.empty() && normBits[i] == NORMS_READY; };
       auto dictionaryBits = seed.field->cold->dictionaryReady;
@@ -1066,7 +1477,8 @@ class TermReadResolver::Driver {
         bool ready = true;
         for (size_t i = 0; i < seed.cache->numSegments() && ready; ++i) {
           ready = (!fieldState.requested->norms.test(i) || hasNorms(i))
-              && (!fieldState.requested->dictionary.test(i) || hasDictionary(i));
+              && (!fieldState.requested->dictionary.test(i) || hasDictionary(i))
+              && Probe::partsReady(fieldState.partsReady, i, fieldState.requested->fieldParts(i));
         }
         seed.field->cold->requestedReady = ready;
       }
@@ -1085,7 +1497,8 @@ class TermReadResolver::Driver {
           const auto& segment = cold.segments[i];
           if (segment.status != Status::FOUND) continue;
           ready = (!demand.docs.test(i) || (segment.bound & TERM_DOCS))
-              && (!demand.positions.test(i) || !segment.facts.state.hasPositions || (segment.bound & TERM_POSITIONS))
+              && (!demand.positions.test(i) || !term.info->metadataStates[i]->hasPositions
+                  || (segment.bound & TERM_POSITIONS))
               && (!demand.norms.test(i) || hasNorms(i) || !seed.field->segInfos.at(i)->norms());
         }
         cold.requestedReady = ready;
@@ -1108,6 +1521,10 @@ class TermReadResolver::Driver {
       add(lookup.field, lookup.target, job.slot);
     }
     for (const auto& job : wave.installs) add(job.field, job.target, job.slot);
+    for (const auto& read : wave.windows) {
+      const auto& term = read.window->terms[read.term];
+      add(term.field, term.target, read.slot);
+    }
     return result;
   }
 
@@ -1196,7 +1613,8 @@ class TermReadResolver::Driver {
       else if (defer) {
         auto& next = misses->pending();
         auto slot = next.ask(wave.frontier[product.slot].range, false);
-        next.installs.push_back({product.field, product.target, product.product, slot, product.dictionary});
+        next.installs.push_back({product.field, product.target, product.product, slot, product.dictionary,
+                                 product.parts});
       } else if (result.ready) install(product, result.view);
       else continue;
       product.slot = NO_SLOT;
@@ -1204,7 +1622,7 @@ class TermReadResolver::Driver {
   }
 
   bool pendingReads(Wave& wave) {
-    if (!wave.routes.empty() || !wave.blocks.empty() || probe.pinCeiling() == UINT64_MAX)
+    if (!wave.routes.empty() || !wave.blocks.empty() || !wave.windows.empty() || probe.pinCeiling() == UINT64_MAX)
       return !wave.frontier.empty();
     if (speculative) std::erase_if(wave.installs, [&](const Install& product) { return parkedProduct(wave, product); });
     if (wave.installs.empty()) return false;
@@ -1250,6 +1668,7 @@ class TermReadResolver::Driver {
       for (const auto& job : wave.blocks) enqueue(job.slot);
       size_t dictionary = queue.size();
       for (const auto& product : wave.installs) enqueue(product.slot);
+      for (const auto& read : wave.windows) enqueue(read.slot);
       if (queue.empty()) return;
       if (!bounded) std::ranges::sort(queue);
       std::ranges::fill(indices, NO_SLOT);
@@ -1347,6 +1766,7 @@ class TermReadResolver::Driver {
       bool defer = (bounded || refused) && (pendingDictionary || !routed.empty() ||
                    !misses->pending().routes.empty() || !misses->pending().blocks.empty());
       settleProducts(wave, results, durable, defer);
+      if (!wave.windows.empty()) settleWindows(wave, results);
       std::ranges::fill(results, Result{});
       temporary.reset();
       durable.reset();
@@ -1387,6 +1807,8 @@ public:
     }
     for (const auto& seed : seeds) {
       if (!seed.dictionary.none()) probe.dictionaries(seed);
+      // Unconditional field parts join the first wave too.
+      if (seed.parts) probe.fieldParts(seed);
     }
     unconditionalNorms();
     finish();
@@ -1445,9 +1867,11 @@ public:
         bool pending = state->requested && !state->requestedReady;
         auto norms = pending ? state->requested->norms : SegmentSet::empty();
         auto dictionary = pending && !disableDictionariesForTests ? state->requested->dictionary : SegmentSet::empty();
-        if (group.empty() && norms.none() && dictionary.none() && !guardedFields.contains(&field)) continue;
+        auto* parts = pending && (state->requested->products & FIELD_PARTS) && !disableFieldPartsForTests
+            ? state->requested : nullptr;
+        if (group.empty() && norms.none() && dictionary.none() && !parts && !guardedFields.contains(&field)) continue;
         std::ranges::sort(group, {}, &Target::key);
-        input.push_back({cache, &field, group, norms, {}, dictionary});
+        input.push_back({cache, &field, group, norms, {}, dictionary, parts});
       }
     }
     std::pmr::vector<Guard> activeGuards(memory());
@@ -1478,12 +1902,18 @@ public:
           auto entry = bindings.find(owner);
           if (entry == bindings.end()) continue; // Direct parts, or unusable catalog.
           auto [seed, target] = entry->second;
-          auto& bits = target ? target->guarded : seed->guardedNorms;
-          if (bits.empty()) bits = masks.emplace_back(seed->cache->numSegments(), 0);
+          if (!target && (product.wanted & FIELD_PARTS) && disableFieldPartsForTests) continue;
+          auto allocate = [&](std::span<uint8_t>& bits) {
+            if (bits.empty()) bits = masks.emplace_back(seed->cache->numSegments(), 0);
+          };
+          if (target) allocate(target->guarded);
+          if (!target && fieldNorms(product)) allocate(seed->guardedNorms);
+          if (!target && (product.wanted & FIELD_PARTS)) allocate(seed->guardedParts);
           guard.products.push_back({product, seed, target});
         }
       }
       guards = activeGuards;
+      if (probe.pinCeiling() != UINT64_MAX && !disableWindowsForTests) markWindows(guards);
       if (!input.empty()) drive(input, initiating);
     } else if (!input.empty()) {
       drive(input, initiating);
@@ -1553,6 +1983,14 @@ void TermReadResolver::Probe::queueDictionary(const FieldSegment& field, uint8_t
   auto& wave = driver->misses->pending();
   wave.frontier[slot].transient = false;
   wave.installs.push_back({field, nullptr, component, slot, true});
+}
+
+void TermReadResolver::Probe::queuePart(const FieldSegment& field, uint8_t component, size_t slot) {
+  auto& wave = driver->misses->pending();
+  wave.frontier[slot].transient = false;
+  Install install{field, nullptr, component, slot};
+  install.parts = true;
+  wave.installs.push_back(install);
 }
 
 void TermReadResolver::Probe::queueNorm(
@@ -1656,6 +2094,46 @@ TermReadResolver::BindResult TermReadResolver::bindTerm(ReadScope& scope, TermFa
   return result;
 }
 
+void TermReadResolver::bindWindows(ReadScope& scope, TermFactsCache& cache, std::span<const StreamUse> products,
+                                   const Query& owner, const CachedTermInfo* lead) {
+  if (disableWindowsForTests || products.empty()) return;
+  Probe::DriverSlot driver;
+  Probe probe(scope, driver, &cache);
+  if (probe.pinCeiling() == UINT64_MAX) return;
+  std::vector<Seed> seeds;
+  std::vector<Target> targets;
+  std::vector<WindowTerm> members;
+  seeds.reserve(products.size());
+  targets.reserve(products.size());
+  const SegmentUse* membership = nullptr;
+  const Target* leadTarget = nullptr;
+  bool leadNorms = false;
+  for (const auto& product : products) {
+    uint8_t wanted = product.wanted & ~TERM_STATS;
+    leadNorms |= (wanted & FIELD_NORMS) != 0;
+    if (!product.term) {
+      if (wanted != FIELD_NORMS) return;
+      continue;
+    }
+    bool isLead = product.term == lead;
+    if (!membership) membership = product.membership;
+    if (product.term->unresolved || !product.term->cold || product.term->cold->segments.empty()
+        || (isLead ? !(wanted & TERM_DOCS) || (wanted & TERM_POSITIONS) : wanted != TERM_DOCS)
+        || product.membership != membership) return;
+    seeds.push_back({&cache, product.field, {}, SegmentSet::empty()});
+    targets.push_back({product.key, product.term, {}});
+    members.push_back({&seeds.back(), &targets.back()});
+    if (isLead) leadTarget = &targets.back();
+  }
+  if (!membership || (lead && !leadTarget)) return;
+  driver.emplace(probe, scope, cache.checkpoint, cache.memoryTracker, false);
+  auto segments = membership->consumers(cache.pool);
+  for (size_t i = 0; i < cache.numSegments(); ++i) {
+    if (segments.test(i) && !cache.windowedDocs(owner, i)) driver->openWindow(owner, members, i, leadTarget, leadNorms);
+  }
+  driver->finish();
+}
+
 TermReadResolver::BindResult TermReadResolver::bindDictionaries(ReadScope& scope, TermFactsCache& cache,
                                                               CachedFieldInfo& field, SegmentSet segments) {
   Seed seed{&cache, &field, {}, SegmentSet::empty(), {}, segments};
@@ -1697,15 +2175,14 @@ size_t TermReadResolver::tryProducts(ReadScope& scope, TermFactsCache& cache, Te
           if (!probe.norms<true>(seed) || driver) return index;
         } else {
           Target target{product.key, product.term, {}};
-          auto facts = product.term->cold->segments;
+          auto statuses = product.term->cold->segments;
           auto normBits = product.field->cold->normsReady;
-          for (size_t i = 0; i < facts.size(); ++i) {
-            if (facts[i].status != Status::FOUND || !segments.test(i)) continue;
+          for (size_t i = 0; i < statuses.size(); ++i) {
+            if (statuses[i].status != Status::FOUND || !segments.test(i)) continue;
             uint8_t wanted = product.wanted;
             if (!normBits.empty() && normBits[i] == NORMS_READY) wanted &= ~FIELD_NORMS;
             auto* field = wanted & FIELD_NORMS ? product.field->segInfos.at(i) : nullptr;
-            if (!probe.products<true>({{&seed, i, field, &readers[i].postingsReader()}, &target, wanted},
-                                      facts[i])) return index;
+            if (!probe.products<true>({{&seed, i, field, &readers[i].postingsReader()}, &target, wanted})) return index;
           }
         }
       }

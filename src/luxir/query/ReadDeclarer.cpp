@@ -18,7 +18,6 @@ bool undeclaredKind(QueryKind kind) {
     // Fuzzy and automaton rewrites look up the terms their scans find.
     case QueryKind::FUZZY:
     case QueryKind::AUTOMATON:
-    case QueryKind::NUMERIC_PREDICATE:
     case QueryKind::KNN:
     case QueryKind::EXISTS:
     case QueryKind::GEO_BOX:
@@ -62,7 +61,7 @@ std::string formatPath(std::span<const Query::ReadEdge> path) {
 void ReadDeclarer::root(const Query& query, Query::PlanningContext& planning,
                         int32_t flags, float multiplier) {
   if (!planning.pruning) planning.pruning = std::make_shared<QueryPruning>();
-  auto& membership = planning.pruning->membership(query, planning);
+  auto& membership = planning.pruning->membership(query, planning, QueryPruning::rootProof(query, planning));
   auto previousPlanning = std::exchange(rootPlanning, &planning);
   auto previousMembership = std::exchange(rootMembership, &membership);
   auto* previousOccurrence = std::exchange(occurrence, nullptr);
@@ -71,6 +70,7 @@ void ReadDeclarer::root(const Query& query, Query::PlanningContext& planning,
       && query.getKind() != QueryKind::TERM) {
     occurrence = &consumers.emplace_back(query, planning, membership, nullptr,
                                         consumers.get_allocator().resource());
+    occurrence->scored = flags & Query::NEED_SCORES;
   }
   auto restore = scope_guard([&] {
     rootPlanning = previousPlanning;
@@ -99,6 +99,7 @@ void ReadDeclarer::child(const Query& query, Query::PlanningContext& planning,
     auto& intrinsic = planning.pruning->membership(query, planning);
     occurrence = &consumers.emplace_back(query, planning, intrinsic, occurrence,
                                         consumers.get_allocator().resource());
+    occurrence->scored = flags & Query::NEED_SCORES;
   }
   auto restore = scope_guard([&] {
     rootPlanning = previousPlanning;
@@ -129,8 +130,11 @@ void ReadDeclarer::term(Query::PlanningContext& planning, std::string_view field
   record(planning, field, term, products, segments);
 }
 
-void ReadDeclarer::field(Query::PlanningContext& planning, std::string_view field, uint8_t products) {
+void ReadDeclarer::field(Query::PlanningContext& planning, std::string_view field, uint8_t products,
+                         SegmentSet within) {
   auto segments = rootPlanning == &planning && rootMembership ? rootMembership->mask.consumers() : SegmentSet();
+  if (within.none()) return;
+  if (!within.all()) segments = segments.intersect(planning.pool, within);
   record(planning, field, std::nullopt, products, segments);
 }
 
@@ -142,14 +146,16 @@ void ReadDeclarer::record(Query::PlanningContext& planning, std::string_view fie
   cache.assertOwner();
 #endif
   if (!occurrence || segments.none() || QueryPruning::disableForTests ||
-      !(products & (TERM_DOCS | TERM_POSITIONS | FIELD_NORMS))) {
+      !(products & (TERM_DOCS | TERM_POSITIONS | FIELD_NORMS | FIELD_PARTS))) {
     if (term) cache.declareTerm(field, *term, products, segments);
     else cache.declareField(field, products, segments);
     return;
   }
   auto& fieldInfo = cache.declareField(field);
   auto* termInfo = term ? &cache.declareTerm(field, *term, TERM_STATS) : nullptr;
-  addStreamUse(occurrence->products, {&fieldInfo, termInfo, {}, &occurrence->use, products});
+  // Field parts keep the segments they were declared for; the guard narrows them further.
+  addStreamUse(occurrence->products, {&fieldInfo, termInfo, {}, &occurrence->use, products,
+                                      (products & FIELD_PARTS) ? segments : SegmentSet()});
 }
 
 void Query::declareReads(ReadDeclarer& reads, PlanningContext&, int32_t, float) const {

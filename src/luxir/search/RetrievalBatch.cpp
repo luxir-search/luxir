@@ -36,7 +36,7 @@ RetrievalBatch::Dictionary::Dictionary(RetrievalBatch& batch, MemPool& pool, Pos
       blockPart(reader.core().part(blockData, PartKind::TERM_BLOCKS)),
       offsetPart(reader.core().part(offsetTable, PartKind::TERM_OFFSETS)),
       coldWholeDictionary(!batch.req.hasReadPinLimit() && demandWholeDictionary(blockData, offsetTable)),
-      wholeOffsets(offsetTable.bytes <= WHOLE_OFFSETS_BYTES),
+      wholeOffsets(retrieval::wholeOffsets(offsetPart.whole().file(), offsetTable)),
       coverChunks(2 * (uint32_t)std::clamp(std::min(rows, (size_t)field.termBlockCount()), (size_t)1, (size_t)64)),
       misses(&batch.scratch) {}
 

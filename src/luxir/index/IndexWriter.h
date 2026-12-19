@@ -213,6 +213,9 @@ struct HandledUpdate {
 
 /// The IndexWriter is a level above Inverter & PostingsWriter that coordinates
 /// indexing activity for a single index / directory.
+class MergeStage;
+class MergeStagePool;
+
 class IndexWriter {
   // Set once when closing, never cleared.
   std::atomic<bool> closed = false;
@@ -281,6 +284,9 @@ public:
 
 
   Directory& dir;
+  const std::chrono::milliseconds uploadAge; // Zero for backends without streaming uploads.
+  const std::shared_ptr<MergeStagePool> mergeStagePool; // Shared by the node's direct writers.
+  std::stop_source mergeStageStop; // Has no stop state when staging is disabled.
   std::unique_ptr<IndexRamBudget> privateIndexRamBudget;
   IndexRamBudget* indexRamBudget;
   StoredDictionaryRegistry storedDictionaries;
@@ -338,6 +344,10 @@ public:
     std::weak_ptr<const Schema> voteSchema{};
   };
   std::vector<StalledMerge> stalledMerges;
+  // An automatic merge that ran out of object store retries holds every automatic merge on this
+  // writer until storeRetryDue. Selection then starts again from the current inputs. indexMutex.
+  DeadlineScheduler::Clock::time_point storeRetryDue = DeadlineScheduler::Clock::time_point::min();
+  std::chrono::milliseconds storeRetryDelay = std::chrono::milliseconds(0); // The last hold. Zero after an automatic swap.
   // boost::unordered::unordered_flat_set<std::unique_ptr<SegInfo>, SegIdHash, SegIdEqual> segInfos;
   // boost::unordered::unordered_flat_set can't currently be used because it lacks an extract() method, which is
   // the only way of removing a move-only object from the set.
@@ -354,9 +364,10 @@ public:
 
   // protected by indexMutex
   // If we don't need to look up by segment id, we could just use a vector for idleInverters.
-  boost::unordered_flat_map<Inverter*, std::unique_ptr<Inverter>> idleInverters;
-  boost::unordered_flat_map<Inverter*, std::unique_ptr<Inverter>> busyInverters;
-  boost::unordered_flat_map<Inverter*, std::unique_ptr<Inverter>> flushingInverters;
+  using Inverters = boost::unordered_flat_map<Inverter*, std::unique_ptr<Inverter>>;
+  Inverters idleInverters;
+  Inverters busyInverters;
+  Inverters flushingInverters;
 
   // Commits whose finishCommitBody must wait for submitted merges to complete.
   // Every waiter has one leftToFlush hold per outstanding merge.  Protected by
@@ -546,6 +557,7 @@ public:
   // once sortPassIdleMs have gone by since. Protected by indexMutex.
   DeadlineScheduler::Clock::time_point lastFlush = DeadlineScheduler::Clock::now();
   DeadlineScheduler::Clock::time_point lastIngest{};
+  DeadlineScheduler::Clock::time_point automaticFlushRetry{}; // Under indexMutex, shared by the automatic flush paths.
   DeadlineScheduler::Slot completionReclaimSlot{[this] { postDeadlineWake(WriterWake::PRESSURE, completionReclaimSlot); }};
   DeadlineScheduler::Slot sortPassSlot{[this] { postDeadlineWake(WriterWake::SORT, sortPassSlot); }};
 
@@ -611,7 +623,8 @@ public:
   explicit IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Schema> schema = {},
                        IndexRamBudget* indexRamBudget = nullptr,
                        int mergeFactor = LogMergePolicy::DEFAULT_MERGE_FACTOR, std::string initialIncarnation = {},
-                       oneapi::tbb::task_arena* arena = nullptr, std::optional<WriterOpen> opened = {});
+                       oneapi::tbb::task_arena* arena = nullptr, std::optional<WriterOpen> opened = {},
+                       std::shared_ptr<MergeStagePool> stagePool = {});
   ~IndexWriter();
   void close();
 
@@ -755,8 +768,11 @@ public:
 private:
   void requestPressureCheck() noexcept;
   void pressureCheckBody();
+  DeadlineScheduler::Clock::time_point reclaimUploadLocked(Inverter& inverter, DeadlineScheduler::Clock::time_point now);
   void pressureShedIdleLocked();
-  bool startIdleFlushLocked(Inverter& inverter, bool pressure);
+  enum class IdleFlush { EXPLICIT, AUTOMATIC, PRESSURE };
+  bool startIdleFlushLocked(Inverter& inverter, IdleFlush mode);
+  bool queueFlushLocked(Inverters& source, Inverter& inverter);
 
   class ForceMergeMessage final : public MergeMessage {
   public:
@@ -817,21 +833,7 @@ private:
   }
 
   // Completes a message that has no commit to initiate.
-  void completeUpdate(UpdateMessage& msg) {
-    try {
-      msg.done(*this);
-    } catch (const std::exception& e) {
-      try {
-        LOG_ERROR("update completion threw: msg={} exception={}", (void*)&msg, e.what());
-      } catch (...) {
-      }
-    } catch (...) {
-      try {
-        LOG_ERROR("update completion threw: msg={} unknown exception", (void*)&msg);
-      } catch (...) {
-      }
-    }
-  }
+  void completeUpdate(UpdateMessage& msg);
 
   HandledUpdate processUpdateBody(UpdateMessage& msg) {
     INDEX_DEBUG("processUpdateBody: msg={}", (void*)&msg);
@@ -942,6 +944,7 @@ private:
     bool sortPass = false;  // one segment, rewritten in the schema's index sort order
     bool reclaim = false;   // a delete-reclaim merge (_selectReclaimMergeLocked)
   };
+  void admitStage(MergeStage& stage, std::span<const MergeSource> sources);
   // Retry failed physical reads after the current counted opportunity drains.
   struct SelectionFailures {
     struct Probe { uint64_t id; bool timedRetry; };
@@ -973,12 +976,13 @@ private:
   // segments drop their deletes in policy merges. Empty on a REMOTE directory.
   // Caller must hold indexMutex.
   std::vector<SegInfo*> _selectReclaimMergeLocked();
-  PolicyMergeSelection _admitPolicyProposalLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs, bool singleton, SelectionFailures& skipped);
-  // Asks the policy over segments in segId order and returns the first spec
-  // with at least two usable sources after trimming. A stalled source set
-  // becomes eligible when a source leaves the live set or changes liveGen.
+  PolicyMergeSelection _admitPolicyProposalLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs,
+                                                  bool singleton, SelectionFailures& skipped, MergeStage& stage,
+                                                  const MergeSourceSet** blockedInputs = nullptr);
+  // Asks the policy in segId order, excluding sets it hits that are stalled.
   // Caller must hold indexMutex.
-  std::optional<PolicyMergeSelection> _selectOrdinaryMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire, SelectionFailures& skipped);
+  std::optional<PolicyMergeSelection> _selectOrdinaryMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire,
+                                                                 SelectionFailures& skipped, MergeStage& stage);
   // Release the lock for inspection and reacquire it before returning.
   // A missing result means the captured input changed.
   std::optional<bool> inspectSortCandidate(std::unique_lock<std::mutex>& lock, SegInfo& seg,
@@ -991,7 +995,8 @@ private:
   // sortPassIdleMs, so a segment an ordinary merge is about to absorb is not
   // written twice; until then the timer below asks again. A segment can get
   // another pass when its live rows make more of the requested order attainable.
-  PolicyMergeSelection selectPolicyMerge(std::unique_lock<std::mutex>& lock, bool& retire, SelectionFailures& skipped);
+  PolicyMergeSelection selectPolicyMerge(std::unique_lock<std::mutex>& lock, bool& retire,
+                                        SelectionFailures& skipped, MergeStage& stage);
   std::vector<SegInfo*> selectForceMerge(std::unique_lock<std::mutex>& lock, size_t target, bool& retire);
   bool _sortPassQuietLocked();
   void _wakeQuietSortLocked();
@@ -1008,7 +1013,7 @@ private:
   bool submitMergeCommit(MergeMessage& msg, bool publishOnly);
   void latchFailureLocked(const std::shared_ptr<const std::string>& reason) noexcept;
   void failLocked(const std::shared_ptr<const std::string>& reason) noexcept;
-  void segmentFlushBody(Inverter& inverter);
+  void segmentFlushBody(Inverter& inverter, std::exception_ptr submissionFailure = {});
   void collectSyncDependencies(std::span<SegInfo* const> segs, std::vector<std::string>& files);
   bool finishCommitBody(UpdateMessage& msg);
   void deletePassBody();
@@ -1064,6 +1069,14 @@ public:
   void activateIndexSort();
   static inline std::atomic<int64_t> sortPassIdleMs{5000};
   static inline std::chrono::milliseconds scratchRecheckDelay{30000};
+  // The first hold after an automatic merge ran out of store retries. Non-const so tests can shorten it.
+  static inline std::chrono::milliseconds storeRetryBase{30000};
+  // Each consecutive failure doubles the hold, up to ten times the base. Returns when it ends.
+  static DeadlineScheduler::Clock::time_point holdStoreRetry(std::chrono::milliseconds& delay,
+                                                             DeadlineScheduler::Clock::time_point now) {
+    delay = delay.count() == 0 ? storeRetryBase : std::min(2 * delay, 10 * storeRetryBase);
+    return now + delay;
+  }
 private:
   // The schema's index sort when the flushed segment's arrival order already
   // satisfies it, else null.
@@ -1074,19 +1087,19 @@ private:
   void activateVectorOverlayNames(std::span<const std::string> names);
   // Builds outstanding active names and matches new in-flight selectors on the
   // private output. Failed names are attempted only once per merge.
-  void prepareMergedVectorOverlays(SegInfo& output, MergeReservations& reservations,
+  void prepareMergedVectorOverlays(Directory& outputDir, SegInfo& output, MergeReservations& reservations,
                                    boost::unordered_flat_set<std::string>& attempted,
                                    boost::unordered_flat_set<std::string>& matchedSelectors,
                                    const char*& phase);
   uint64_t nextSegmentOverlayGen(SegInfo& seg);
-  std::vector<AuxInfo> buildConcreteVectorOverlays(
+  std::vector<AuxInfo> buildConcreteVectorOverlays(Directory& outputDir,
       SegInfo& seg,
       SegmentCore& core,
       std::span<const std::string> overlayNames,
       const Schema& schema,
       VectorIndexBuilder::BuildSite buildSite,
       std::vector<std::string>& outFiles, MergeReservations* reservations = nullptr);
-  void deleteStagedOverlayFiles(std::span<const std::string> files,
+  void abandonStagedOverlayFiles(std::span<const std::string> files,
                                 std::string_view context) noexcept;
   // Release writer ownership; snapshot pins can retain the retired files.
   void tryDeleteSegments();
@@ -1104,7 +1117,7 @@ private:
   std::once_flag sourceDictionaryRecovered;
   std::optional<StoredDictionaryRegistry::Token> sourceSeedToken;  // set at open, then read-only
   void seedSourceDictionary(std::vector<FileDescriptor> files);
-  void mergeSourceFiles(const std::vector<SegInfo*>& segs, const MergeOrder& order, MergeReservations& ram,
+  void mergeSourceFiles(Directory& outputDir, const std::vector<SegInfo*>& segs, const MergeOrder& order, MergeReservations& ram,
                         const Schema& schema, SegInfo& out, std::string& relocatedFile);
   std::vector<std::string> unreferencedSharedFilesLocked(const std::vector<std::unique_ptr<SegInfo>>& dead);
 
@@ -1137,6 +1150,14 @@ public:
   void testReseedActiveVectorOverlayNamesFromManifest();
   bool testMergeRunning();
   std::optional<MergeFailureInfo> testLastMergeFailure();
+  // The automatic merge hold and what a failed merge could leave behind, read in one critical section.
+  struct MergeHoldState {
+    std::chrono::milliseconds delay;
+    DeadlineScheduler::Clock::time_point due;
+    size_t stalls;  // Entries of stalledMerges.
+    size_t merging; // Segments marked as merge sources.
+  };
+  MergeHoldState testMergeHold();
 
   // Coherent writer-visible and committed state for operational introspection.
   Stats stats(bool includeSegments, bool includeFiles = true);

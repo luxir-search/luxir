@@ -617,6 +617,12 @@ int main(int argc, char** argv) {
       for (const PartDef& a : asks) sink += (uintptr_t)pinVia(target, *ledger, fast, a.off, a.len)->data();
     }
     uint64_t t1 = ticks();
+    // The same asks submitted through the seam while the ledger holds them: a submit with nothing to load.
+    for (int r = 0; r < rounds; r++) {
+      bool refused = false;
+      for (const PartDef& a : asks) sink += (uintptr_t)demand(target, *ledger, a.off, a.len, refused);
+    }
+    uint64_t tc = ticks();
     core.release(*ledger);
     for (int r = 0; r < rounds; r++) {
       auto fresh = core.createLedger(ReadRole::REQUEST, pins());
@@ -634,11 +640,13 @@ int main(int argc, char** argv) {
     uint64_t t3 = ticks();
     double n = (double)asks.size();
     double repeat = (double)toNs(t1 - t0) / rounds / n;
+    double covered = (double)toNs(tc - t1) / rounds / n;
     double oneLedger = (double)toNs(t3 - t2) / rounds;
-    double fresh = ((double)toNs(t2 - t1) / rounds - oneLedger) / (n - 1);
-    printf("MICRO tag=%s variant=%s account=%d asks=%zu (pieces=%d parts=%d): repeat ask %.1f ns, new pin %.1f ns, "
-           "ledger create + one pin + release %.0f ns (sink %" PRIu64 ")\n",
-           cfg.tag.c_str(), cfg.variant.c_str(), cfg.account, asks.size(), cfg.pieces, cfg.parts, repeat, fresh, oneLedger,
+    double fresh = ((double)toNs(t2 - tc) / rounds - oneLedger) / (n - 1);
+    printf("MICRO tag=%s variant=%s account=%d asks=%zu (pieces=%d parts=%d): repeat ask %.1f ns, covered submit %.1f ns, "
+           "new pin %.1f ns, ledger create + one pin + release %.0f ns (sink %" PRIu64 ")\n",
+           cfg.tag.c_str(), cfg.variant.c_str(), cfg.account, asks.size(), cfg.pieces, cfg.parts, repeat, covered, fresh,
+           oneLedger,
            sink & 1);
     target.file.reset();
     cache.reset();

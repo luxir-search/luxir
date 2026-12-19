@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <filesystem>
 #include <memory_resource>
 #include <string>
 #include <string_view>
@@ -35,6 +36,10 @@ void gatherSystemStats(api::SystemStats* system, api::HostStats* host, std::stri
 
 // This process's cgroup v2 directory, or empty when it cannot be found.
 std::string cgroupDirectoryPath();
+
+// This process's cgroup v2 directory, matched to its cgroup2 mount (cgroup
+// namespaces and bind mounts included). Throws when there is none.
+std::filesystem::path cgroupV2Directory();
 
 // Apply the requested filter-cache actions (max_bytes resize / flush /
 // reset_admission / reset_counters) and gather post-action stats plus an

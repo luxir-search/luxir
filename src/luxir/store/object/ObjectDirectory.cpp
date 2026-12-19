@@ -7,6 +7,7 @@
 #include "ObjectUpload.h"
 #include "luxir/store/FileIOException.h"
 #include "luxir/store/Manifest.h"
+#include "luxir/store/StorageReadError.h"
 #include "luxir/util/Uuid.h"
 #include <thread>
 
@@ -30,12 +31,13 @@ void listPages(ObjectStore& store, std::string_view prefix, std::stop_token stop
 
 ObjectDirectory::ObjectDirectory(std::shared_ptr<ObjectStore> store, std::string prefix, ReadIdentity identity,
                                  uint64_t maxWholeBytes, ObjectAccess access, std::stop_token stop,
-                                 std::shared_ptr<ObjectRetirement> retirement, std::shared_ptr<StorageMemory> memory,
-                                 std::filesystem::path temps)
+                                 std::shared_ptr<ObjectRetirement> retirement, std::filesystem::path temps,
+                                 uint64_t mergeTailAllowance, std::chrono::milliseconds uploadAge)
     : Directory(std::move(temps)), store(std::move(store)), prefix(std::move(prefix)), identity(std::move(identity)),
-      maxWholeBytes(maxWholeBytes), access(access), retirement(std::move(retirement)), memory(std::move(memory)), stop(stop) {
+      maxWholeBytes(maxWholeBytes), access(access), retirement(std::move(retirement)), stop(stop),
+      mergeTailAllowance(mergeTailAllowance), uploadAge(uploadAge) {
   if (access != ObjectAccess::READ_ONLY && !this->store->supportsWrites()) reject();
-  if (access == ObjectAccess::WRITE && this->retirement) fileWrites.emplace();
+  if (access == ObjectAccess::WRITE && this->retirement) fileWrites = std::make_shared<ObjectFileWrites>();
 }
 
 std::string ObjectDirectory::key(std::string_view name) const {
@@ -70,7 +72,14 @@ std::shared_ptr<ReadSource> ObjectDirectory::openSource(std::string_view name, O
   }
   uint64_t size = options.size;
   if (!options.allowDeferredMissing) {
-    auto found = store->probe(id.incarnation, stop);
+    std::optional<ObjectStore::Probe> found;
+    try {
+      found = store->probe(id.incarnation, stop);
+    } catch (const ObjectStoreError& failure) {
+      // The same typed error as a ranged read of the opened source.
+      if (failure.kind() != ObjectStoreError::Kind::RETRY_EXHAUSTED) throw;
+      throw ReadRetryExhaustedError(failure.what());
+    }
     if (!found) return {};
     if (options.size && options.size != found->size) {
       throw ObjectStoreError(ObjectStoreError::Kind::DAMAGED, "object size differs from expected size: " + id.incarnation);
@@ -134,43 +143,48 @@ void ObjectDirectory::requireWriter() const {
   if (!fileWrites) throw ReadOnlyError("object directory does not allow index writes");
 }
 
+uint64_t ObjectDirectory::preferredMergeOutputFiles() const {
+  return fileWrites ? mergeTailAllowance / objectSinglePutBytes : UINT64_MAX;
+}
+
+void ObjectDirectory::watchUploadFailures(std::function<void()> wake) {
+  if (!fileWrites) return;
+  std::lock_guard lock(fileWrites->mutex);
+  fileWrites->wake = std::move(wake);
+}
+
 std::unique_ptr<File> ObjectDirectory::createFile(std::string_view name) { return createFile(name, {}); }
 
 std::unique_ptr<File> ObjectDirectory::createFile(std::string_view name, FileCreateOptions options) {
   requireWriter();
-  if (options.expectedSize.value_or(0) > ObjectFile::maxBytes) {
-    throw FileIOException("object output exceeds the 8 MiB limit: " + std::string(name));
+  if (options.expectedSize.value_or(0) > ObjectStore::maxObjectBytes) {
+    throw FileIOException("object output exceeds the file size limit: " + std::string(name));
   }
-  return std::make_unique<ObjectFile>(name, *this, memory);
+  auto lane = options.mergeOutput ? UploadLane::BULK : UploadLane::FOREGROUND;
+  return std::make_unique<ObjectFile>(name, key(name), store, fileWrites, lane);
 }
 
 void ObjectDirectory::finishFile(File& file) {
   requireWriter();
   auto* output = dynamic_cast<ObjectFile*>(&file);
-  if (!output || &output->directory != this || !output->sealed || output->installed) {
-    throw FileIOException("object output must be closed and finished once by its directory");
+  if (!output || output->owner != fileWrites) {
+    throw FileIOException("object output must be finished by its directory");
   }
-  auto object = key(file.name());
-  auto bytes = std::as_bytes(std::span(output->buffer.get(), output->written));
-  auto writeStop = fileWrites->get_token();
-  auto result = store->put(object, bytes, ObjectStore::Condition::createOnly(), writeStop);
-  using Outcome = ObjectStore::Outcome;
-  if (result.outcome == Outcome::REFUSED) throw FileIOException("object file already exists: " + object);
-  if (result.outcome != Outcome::APPLIED) {
-    std::optional<ObjectStore::Whole> observed;
-    try { observed = store->getWhole(object, ObjectFile::maxBytes, writeStop); }
-    catch (...) {
-      throw PublicationOutcomeUnknown("object file publication outcome unknown: " + object + result.diagnostic());
-    }
-    if (!observed) throw PublicationOutcomeUnknown("object file publication outcome unknown: " + object + result.diagnostic());
-    if (observed->bytes.size() != bytes.size() ||
-        (bytes.size() && memcmp(observed->bytes.data(), bytes.data(), bytes.size()))) {
-      throw FileIOException("object file has different bytes: " + object);
-    }
-  }
-  output->installed = true;
-  output->buffer.reset();
-  output->charge = StorageCharge();
+  output->finish();
+}
+
+void ObjectDirectory::abandonFile(const std::string& name) {
+  requireWriter();
+  fileWrites->cancel(name, false);
+}
+
+void ObjectDirectory::abandonPrefix(std::string_view prefix) {
+  requireWriter();
+  fileWrites->cancel(prefix, true);
+}
+
+void ObjectDirectory::stopWrites() noexcept {
+  if (fileWrites) fileWrites->stop();
 }
 
 bool ObjectDirectory::deleteFile(std::string_view name) {
@@ -200,9 +214,11 @@ void ObjectDirectory::reject() { throw ReadOnlyError("object store is read-only"
 
 ObjectDirFactory::ObjectDirFactory(std::shared_ptr<ObjectStore> store, std::string backend, std::string nameSpace,
                                    std::string prefix, uint64_t maxWholeBytes, ObjectAccess access, std::stop_token stop,
-                                   std::filesystem::path privateRoot)
+                                   std::filesystem::path privateRoot, uint64_t mergeTailAllowance,
+                                   std::chrono::milliseconds uploadAge, uint64_t mergeStageAllowance)
     : store(std::move(store)), prefix(std::move(prefix)), identity{std::move(backend), std::move(nameSpace), "", ""},
-      maxWholeBytes(maxWholeBytes), access(access), stop(stop) {
+      maxWholeBytes(maxWholeBytes), access(access), stop(stop), mergeTailAllowance(mergeTailAllowance),
+      mergeStageAllowance(mergeStageAllowance), uploadAge(uploadAge) {
   if (!this->store || identity.backend.empty() || identity.nameSpace.empty() || !maxWholeBytes) {
     throw std::invalid_argument("object storage requires a transport, identity and positive whole-get limit");
   }
@@ -235,7 +251,7 @@ std::shared_ptr<Directory> ObjectDirFactory::directory(StorageRoot root, std::st
     throw ReadOnlyError("object storage has no node-private directory");
   }
   return std::make_shared<ObjectDirectory>(store, directoryPrefix(root, path), identity, maxWholeBytes, access, stop,
-                                           retirement, std::move(options.account), temps);
+                                           retirement, temps, mergeTailAllowance, uploadAge);
 }
 
 void ObjectDirFactory::reservePrefix(std::string_view owner) {

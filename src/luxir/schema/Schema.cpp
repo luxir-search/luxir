@@ -82,6 +82,8 @@ struct ResolvedField {
   std::optional<float> bm25K1;
   std::optional<float> bm25B;
   bool reverseMap = true;
+  std::optional<int32_t> depthLimit;
+  std::optional<int32_t> ignoreAbove;
 };
 
 struct ResolvedOwnership {
@@ -373,6 +375,14 @@ static ResolvedField physicalSettings(std::string_view name, const api::FieldDef
                                          : parentResolved.geoIgnoreZValue;
   r.bm25K1 = def.k1 ? def.k1 : parentResolved.bm25K1;
   r.bm25B = def.b ? def.b : parentResolved.bm25B;
+  r.depthLimit = def.depth_limit ? def.depth_limit : parentResolved.depthLimit;
+  if (r.depthLimit && *r.depthLimit < 1) {
+    throw SchemaError("depth_limit must be >= 1 (field: " + std::string(name) + ")");
+  }
+  r.ignoreAbove = def.ignore_above ? def.ignore_above : parentResolved.ignoreAbove;
+  if (r.ignoreAbove && *r.ignoreAbove < 0) {
+    throw SchemaError("ignore_above must be >= 0 (field: " + std::string(name) + ")");
+  }
   return r;
 }
 
@@ -514,7 +524,7 @@ static void validateDirectProps(const SourceEntry& entry, const ResolvedField& r
       || def.stored_resource || def.variants || def.defaults || def.analyzer || def.normalizer
       || def.long_terms || def.unit || def.scale || def.dims || def.truncate_dims || def.metric
       || def.normalized || def.normalize_on_write || def.encoding || def.ann || def.ignore_malformed
-      || def.ignore_z_value)) {
+      || def.ignore_z_value || def.depth_limit || def.ignore_above)) {
     throw SchemaError("Nested path cannot have value settings: " + name);
   }
   if (def.reverse_map && r.type != FieldClass::NESTED) {
@@ -539,6 +549,9 @@ static void validateDirectProps(const SourceEntry& entry, const ResolvedField& r
     throw SchemaError(
       "dims/truncate_dims/metric/normalized/normalize_on_write/encoding/ann are only valid for "
       "vector fields (field: " + name + ")");
+  }
+  if ((def.depth_limit || def.ignore_above) && r.type != FieldClass::FLATTENED) {
+    throw SchemaError("depth_limit/ignore_above are only valid for flattened fields (field: " + name + ")");
   }
   if ((def.ignore_malformed || def.ignore_z_value) && r.type != FieldClass::GEO_POINT) {
     throw SchemaError("ignore_malformed/ignore_z_value are only valid for geo_point fields (field: " +
@@ -635,7 +648,7 @@ struct FieldCompiler {
           || r.analyzer || r.normalizer || r.longTerms || r.scale || r.dateUnit
           || r.hasVectorDims || r.vectorTruncateDims || r.hasVectorMetric
           || r.hasVectorNormalized || r.hasVectorNormalizeOnWrite || r.hasVectorEncoding || r.ann
-          || r.geoIgnoreMalformed || r.geoIgnoreZValue || derived) {
+          || r.geoIgnoreMalformed || r.geoIgnoreZValue || r.depthLimit || r.ignoreAbove || derived) {
         throw SchemaError("Nested path cannot have value settings: " + std::string(name));
       }
       auto type = std::make_shared<NestedFieldType>(name, r.reverseMap);
@@ -666,6 +679,7 @@ struct FieldCompiler {
       switch (r.type) {
         case FieldClass::ID:     index = IndexMode::MATCH; break;
         case FieldClass::STRING: case FieldClass::IP: index = IndexMode::MATCH; break;
+        case FieldClass::FLATTENED: index = IndexMode::MATCH; break;
         case FieldClass::TEXT:   index = IndexMode::MATCH; break;
         case FieldClass::INT:    index = IndexMode::NONE; break;
         default: index = IndexMode::NONE; break;
@@ -689,8 +703,10 @@ struct FieldCompiler {
     }
 
     if (r.longTerms) {
-      if (r.type != FieldClass::STRING && r.type != FieldClass::TEXT && r.type != FieldClass::ID) {
-        throw SchemaError("long_terms is only valid for string, text or id fields (field: " + std::string(name) + ")");
+      if (r.type != FieldClass::STRING && r.type != FieldClass::TEXT && r.type != FieldClass::ID
+          && r.type != FieldClass::FLATTENED) {
+        throw SchemaError("long_terms is only valid for string, text, id or flattened fields (field: " +
+                          std::string(name) + ")");
       }
       if (r.type == FieldClass::STRING && index == IndexMode::NONE) {
         throw SchemaError("long_terms is not valid for a string field with index=none; "
@@ -756,6 +772,19 @@ struct FieldCompiler {
       }
     }
 
+    if (r.type == FieldClass::FLATTENED) {
+      // Every key-path query and facet is a term operation, facets read the
+      // ord column, and the column rebuilds an object that was not stored.
+      if (index != IndexMode::MATCH) {
+        throw SchemaError("flattened requires index=match (field: " + std::string(name) + ")");
+      }
+      if (!column) throw SchemaError("flattened requires column=true (field: " + std::string(name) + ")");
+      // One object holds many leaves, so the field is a set of terms.
+      if (logical.hasMulti && mode != MultiMode::SET) {
+        throw SchemaError("flattened fields are always multi=set (field: " + std::string(name) + ")");
+      }
+      mode = MultiMode::SET;
+    }
     if (r.type == FieldClass::IP) {
       if (index != IndexMode::MATCH) throw SchemaError("ip requires index=match (field: " + std::string(name) + ")");
       if (stored && !derived) throw SchemaError("stored=true is not supported for ip fields (field: " + std::string(name) + ")");
@@ -833,6 +862,10 @@ struct FieldCompiler {
         break;
       case FieldClass::IP:
         ft = std::make_shared<IpFieldType>(name, flags);
+        break;
+      case FieldClass::FLATTENED:
+        ft = std::make_shared<FlattenedFieldType>(name, flags,
+            r.depthLimit.value_or(FlattenedFieldType::DEFAULT_DEPTH_LIMIT), r.ignoreAbove.value_or(0));
         break;
       case FieldClass::DECIMAL:
         if (!r.scale || *r.scale < 0 || *r.scale > DecimalFieldType::MAX_SCALE) {
@@ -1353,6 +1386,9 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
     logical->primary->storedCopy_ = owned.storedCopy.value_or(!resourceDeclared || resource->second.stored_copy.value_or(true));
     logical->multi = logical->primary->multiValued();
     logical->shape = shapeFamily(r.type);
+    if (r.type == FieldClass::FLATTENED && owned.variants && !owned.variants->entries.empty()) {
+      throw SchemaError("flattened fields cannot have variants: " + logical->name);
+    }
     if (owned.variants) {
       boost::unordered_flat_set<std::string> labels;
       for (const auto& [label, view] : owned.variants->entries) {
@@ -1390,6 +1426,7 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
           throw SchemaError("variants cannot have type sparse_vector: " + name);
         }
         if (branch.type == FieldClass::ID) throw SchemaError("variant cannot have type id: " + name);
+        if (branch.type == FieldClass::FLATTENED) throw SchemaError("variant cannot have type flattened: " + name);
         if (shapeFamily(branch.type) != logical->shape) {
           throw SchemaError("variant must have the primary's shape family: " + name);
         }
@@ -1599,7 +1636,35 @@ ResolvedFieldHandle Schema::resolveInput(std::string_view docKey) const {
   return handle(docKey, "self", **root.primary, root.owner);
 }
 
+// "field.key.path" names a key path inside a FLATTENED field. A flattened
+// field cannot be a path component of a declared field, so the first prefix
+// that resolves to one (after any nested path components) is the field, and
+// the rest is the key path, which may hold any bytes except NUL.
+std::optional<ResolvedFieldHandle> Schema::resolveKeyPath(std::string_view name, OpClass op) const {
+  for (size_t dot = name.find('.'); dot != std::string_view::npos; dot = name.find('.', dot + 1)) {
+    auto prefix = name.substr(0, dot);
+    auto root = findRoot(prefix);
+    if (!root.primary) return std::nullopt;
+    if ((*root.primary)->type() == FieldType::NESTED) continue;
+    if (!flattenedType(root.primary->get())) return std::nullopt;
+    auto key = name.substr(dot + 1);
+    if (key.empty() || key.find('\0') != std::string_view::npos) {
+      throw RequestError("Invalid flattened key path: " + std::string(name), "invalid_field_name");
+    }
+    if (op == OpClass::RETRIEVE || op == OpClass::PRIMARY) {
+      throw RequestError("Field '" + std::string(name) + "' is a key path of flattened field '" +
+                         std::string(prefix) + "'; retrieve '" + std::string(prefix) + "' instead",
+                         "invalid_field");
+    }
+    auto target = handle(prefix, "self", **root.primary, root.owner);
+    target.flatPrefix.assign(key).push_back('\0');
+    return target;
+  }
+  return std::nullopt;
+}
+
 ResolvedFieldHandle Schema::resolveFor(std::string_view name, OpClass op) const {
+  if (auto keyPath = resolveKeyPath(name, op)) return std::move(*keyPath);
   auto split = name.rfind("__");
   auto rootName = split == std::string_view::npos ? name : name.substr(0, split);
   if (!validFieldName(rootName)) {
@@ -1618,8 +1683,9 @@ ResolvedFieldHandle Schema::resolveFor(std::string_view name, OpClass op) const 
   std::string_view label = "self";
   if (split != std::string_view::npos) {
     label = name.substr(split + 2);
-    if (foldName(label) == "self") return handle(rootName, "self", **root.primary, root.owner);
-    if (!validVariantLabel(label)) {
+    if (foldName(label) == "self") {
+      label = "self";
+    } else if (!validVariantLabel(label)) {
       throw RequestError("Invalid variant selector: " + std::string(name), "invalid_field_name");
     }
   } else if (root.owner && op == OpClass::SEARCH) {
@@ -1627,7 +1693,14 @@ ResolvedFieldHandle Schema::resolveFor(std::string_view name, OpClass op) const 
   } else if (root.owner && op == OpClass::VALUE) {
     label = root.owner->value;
   }
-  if (label == "self") return handle(rootName, label, **root.primary, root.owner);
+  if (label == "self") {
+    auto target = handle(rootName, label, **root.primary, root.owner);
+    // A bare flattened root matches and facets leaf values under any key.
+    if ((op == OpClass::SEARCH || op == OpClass::VALUE) && flattenedType(target.fieldType)) {
+      target.flatPrefix.push_back('\0');
+    }
+    return target;
+  }
   if (root.owner) {
     auto variant = root.owner->variants.find(label);
     if (variant != root.owner->variants.end()) {

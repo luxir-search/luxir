@@ -23,6 +23,7 @@ struct ReadConsumer {
   QueryPruning::Membership& membership;
   const ReadConsumer* parent; // Same planning space only.
   SegmentUse use;
+  bool scored = false;
   std::pmr::vector<StreamUse> products;
 
   ReadConsumer(const Query& query, Query::PlanningContext& planning, QueryPruning::Membership& membership,
@@ -63,8 +64,9 @@ public:
   void independentChild(const Query& query, Query::PlanningContext& planning, int32_t flags, Query::ReadEdge edge = {});
   void term(Query::PlanningContext& planning, std::string_view field,
             std::string_view term, uint8_t products);
+  // Field parts may be wanted in only some segments: `within` narrows the root's.
   void field(Query::PlanningContext& planning, std::string_view field,
-             uint8_t products = 0);
+             uint8_t products = 0, SegmentSet within = {});
   virtual void undeclared(const Query&) { complete = false; }
   // The op has no projection for any of its weights.
   virtual void undeclaredOwner() { complete = false; }

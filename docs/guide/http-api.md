@@ -22,6 +22,7 @@ listener answers them with 404 `wrong_listener`. See
 |---|---|
 | `GET /` | Binary version, full source commit hash, and CPU target. |
 | `GET /health` | Process liveness. |
+| `GET /ready` | Readiness for traffic: 200, or 503 on a follower still catching up; see [Readiness](operations.md#readiness-and-load-balancers). |
 | `GET` or `POST /collections/{collection}/_search` | Search; URL request fields and optional POST JSON body, chunked NDJSON response. |
 | `POST /collections/{collection}/_update` | Bounded JSON update or unbounded NDJSON ingest. |
 | `GET /collections/{collection}/_doc/{id}` | Fetch one document by ID, in the search response shape. See [Get by ID](indexing.md#get-by-id). |
@@ -274,7 +275,7 @@ when supplied in the body or as a URL parameter.
 | `not_found` | 404 | The route or the collection does not exist. |
 | `already_exists` | 409 | Creating a collection that already exists. |
 | `failed_precondition` | 403 (409 for `commit_incarnation_mismatch`) | The node's state forbids the operation, such as `--read-only`. |
-| `resource_exhausted` | 429 (413 for `request_too_large`) | A size or memory ceiling was exceeded. |
+| `resource_exhausted` | 429 (413 for `request_too_large`) | A size or memory ceiling was exceeded. `memory_pressure` and `node_request_memory_exceeded` are transient and carry `Retry-After`. |
 | `unavailable` | 503 | The collection exists but cannot serve: it is being deleted or failed to load, or the node is buffering too many request bodies (`buffered_body_limit`, with `Retry-After`). |
 | `internal` | 500 | A server-side failure the request did not cause. |
 
@@ -286,6 +287,20 @@ flight returns `429` with `Retry-After: 1` and code `too_many_updates`; nothing
 in it was applied, so retry it after the delay. An NDJSON `_update` stream is
 never refused for load: it stops reading until there is room. See
 [Update admission](operations.md#update-admission).
+
+Two `resource_exhausted` codes describe the node, not the request, so the
+same request succeeds once the condition clears: `memory_pressure` (the node
+is refusing new work under memory pressure; see
+[Memory pressure admission](operations.md#memory-pressure-admission)) and
+`node_request_memory_exceeded` (running searches together hold the node-wide
+query memory ceiling). Both answer `429 Too Many Requests` with
+`Retry-After: 1`; retry with backoff, preferably on another replica. `429`
+rather than `503` because the node is healthy and still serving accepted
+work, stats and health checks: a load balancer must not eject it.
+`request_memory_exceeded` (the request alone outgrew its own ceiling) fails
+the same way again and has no `Retry-After`. An update refused at admission
+was not applied at all; an NDJSON stream refused mid-way ends with a terminal
+`memory_pressure` line after the acknowledgements of the batches it applied.
 
 Once a chunked response has begun, its HTTP status cannot change, so a search
 that fails after output starts arrives with HTTP 200 as the final NDJSON line in

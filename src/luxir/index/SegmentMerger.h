@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+
 #include "DestinationRuns.h"
 #include "luxir/reader/SegmentCore.h"
 #include "luxir/store/OperationReadScope.h"
@@ -778,6 +779,9 @@ private:
     if (!reservations.resize(reservations.output, minimum)) return {};
     auto cap = ramBudget.totalBytes();
     int64_t spare = cap ? std::max<int64_t>(0, cap - ramBudget.reservedBytes()) : INT64_MAX;
+    auto files = postingsWriter.getDirectory().preferredMergeOutputFiles();
+    maxStreams = (int32_t)std::clamp<uint64_t>(files ? files - 1 : 0, streams, maxStreams);
+    Signal::emit("mergeOutputStreams", &maxStreams);
     if (fileBufferBytes) {
       int32_t extra = (int32_t)std::min<int64_t>(maxStreams - streams, spare / (int64_t)fileBufferBytes);
       maxStreams = streams + extra;

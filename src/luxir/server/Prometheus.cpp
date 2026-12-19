@@ -126,6 +126,26 @@ void service(Renderer& r, const api::ServiceStats& s) {
 
 void memory(Renderer& r, const api::MemoryStats& m) {
   r.gauge("luxir_search_request_memory_limit_bytes", "Per-request tracked search memory ceiling; zero disables rejection.", (double)m.search_request_limit_bytes);
+  r.gauge("luxir_search_node_request_memory_bytes", "Query memory tracked across all running searches.", (double)m.search_node_request_bytes);
+  r.gauge("luxir_search_node_request_memory_limit_bytes", "Node-wide ceiling on tracked search memory; zero means unlimited.", (double)m.search_node_request_limit_bytes);
+  const auto& p = m.pressure;
+  for (auto state : {"normal", "soft", "hard"})
+    r.gauge("luxir_memory_pressure_state", "Memory pressure admission state; 1 for the current one.", p.state == state,
+            PrometheusText::label("state", state));
+  r.gauge("luxir_memory_pressure_used_bytes", "Memory pressure measure: unreclaimable cgroup usage, or process anonymous RSS.", (double)p.used_bytes);
+  r.gauge("luxir_memory_pressure_limit_bytes", "Limit the memory pressure thresholds are fractions of.", (double)p.limit_bytes);
+  for (auto [level, ratio] : {std::pair{"soft", p.soft_ratio}, {"hard", p.hard_ratio}})
+    r.gauge("luxir_memory_pressure_threshold_ratio", "Memory pressure thresholds as fractions of the limit.", ratio,
+            PrometheusText::label("level", level));
+  r.counter("luxir_memory_pressure_transitions_total", "Memory pressure state changes.", (double)p.transitions);
+  constexpr std::string_view rejections = "Requests refused at admission, by the work refused and its cause.";
+  for (auto [work, cause, count] : {std::tuple{"update", "memory_pressure_soft", p.rejected_updates_soft},
+                                    {"update", "memory_pressure_hard", p.rejected_updates_hard},
+                                    {"update_batch", "memory_pressure_hard", p.rejected_update_batches},
+                                    {"search", "memory_pressure_hard", p.rejected_searches},
+                                    {"search", "node_request_memory", m.search_node_request_rejected}})
+    r.counter("luxir_admission_rejections_total", rejections, (double)count,
+              PrometheusText::label("work", work) + "," + PrometheusText::label("cause", cause));
   r.gauge("luxir_node_memory_budget_bytes", "Configured budget for managed memory; not an RSS ceiling. Zero means unlimited.", (double)m.node_budget_bytes);
   if (m.range_cache) {
     const auto& c = *m.range_cache;
@@ -510,6 +530,40 @@ std::string renderPrometheus(const api::StatsResponse& stats) {
   if (stats.object_retirement_dropped) {
     r.counter("luxir_object_retirement_dropped_total", "Direct bucket file retirement hints dropped.",
               (double)*stats.object_retirement_dropped);
+  }
+  if (stats.object_upload_tail_bytes) {
+    r.gauge("luxir_object_upload_tail_bytes", "Retained direct writer upload buffer capacity.",
+            (double)*stats.object_upload_tail_bytes);
+  }
+  if (stats.object_upload_peak_tail_bytes) {
+    r.gauge("luxir_object_upload_peak_tail_bytes", "Peak retained direct writer upload buffer capacity.",
+            (double)*stats.object_upload_peak_tail_bytes);
+  }
+  if (stats.object_upload_flight_bytes) {
+    r.gauge("luxir_object_upload_flight_bytes", "Direct writer upload capacity charged through retries.",
+            (double)*stats.object_upload_flight_bytes);
+  }
+  if (stats.object_upload_peak_flight_bytes) {
+    r.gauge("luxir_object_upload_peak_flight_bytes", "Peak direct writer upload capacity charged through retries.",
+            (double)*stats.object_upload_peak_flight_bytes);
+  }
+  if (stats.object_merge_stage) {
+    const auto& s = *stats.object_merge_stage;
+    r.gauge("luxir_object_merge_stage_limit_bytes", "Merge staging allowance.", (double)s.limit_bytes);
+    r.gauge("luxir_object_merge_stage_reserved_bytes", "Merge staging bytes reserved.", (double)s.reserved_bytes);
+    r.gauge("luxir_object_merge_stage_peak_reserved_bytes", "Peak merge staging bytes reserved.", (double)s.peak_reserved_bytes);
+    r.counter("luxir_object_merge_stage_staged_total", "Merge input sets staged.", (double)s.staged);
+    r.counter("luxir_object_merge_stage_fallback_limit_total", "Merge staging fallbacks over the allowance.", (double)s.fallback_limit);
+    r.counter("luxir_object_merge_stage_fallback_busy_total", "Forced merges falling back while staging is busy.", (double)s.fallback_busy);
+    r.counter("luxir_object_merge_stage_fallback_space_total", "Merge staging fallbacks for disk space.", (double)s.fallback_space);
+    r.counter("luxir_object_merge_stage_fallback_ram_total", "Merge staging fallbacks for copy RAM.", (double)s.fallback_ram);
+    r.counter("luxir_object_merge_stage_failures_total", "Failures before staged inputs reach the merge.", (double)s.failures);
+    r.counter("luxir_object_merge_stage_ranges_total", "Merge staging range requests.", (double)s.ranges);
+    r.counter("luxir_object_merge_stage_read_bytes_total", "Bytes read for merge staging.", (double)s.read_bytes);
+    r.counter("luxir_object_merge_stage_files_total", "Files installed for merge staging.", (double)s.files);
+    r.counter("luxir_object_merge_stage_mismatches_total", "Merge staging verification mismatches.", (double)s.mismatches);
+    r.counter("luxir_object_merge_stage_busy_deferrals_total", "Automatic merges deferred while staging is busy.", (double)s.busy_deferrals);
+    r.counter("luxir_object_merge_stage_cleanup_errors_total", "Failed merge staging directory removals.", (double)s.cleanup_errors);
   }
   if (const auto& cleanup = stats.bucket_cleanup) {
     r.counter("luxir_bucket_cleanup_keys_removed_total", "Bucket keys removed by cleanup.", (double)cleanup->keys_removed);

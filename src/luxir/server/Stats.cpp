@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/store/object/ObjectDirectory.h"
+#include "luxir/store/object/ObjectUpload.h"
 #include "Stats.h"
 #include "BucketSyncer.h"
 #include "luxir/query/QueryStats.h"
@@ -51,6 +52,28 @@ void fillMemoryStats(LuxirNode& node, api::MemoryStats& memory) {
   memory.node_budget_bytes = node.getConfig().max_ram_mb * 1024 * 1024;
   memory.search_request_limit_bytes = node.getConfig().search.request_memory_max_bytes;
   memory.schema_cache_bytes = node.collections().schemaBytes();
+  auto& requests = node.getSearchEngine().nodeRequestMemory();
+  memory.search_node_request_bytes = requests.bytes();
+  memory.search_node_request_limit_bytes = requests.ceiling();
+  memory.search_node_request_rejected = requests.rejected();
+  auto& monitor = node.getMemoryPressure();
+  auto pressure = monitor.snapshot();
+  using Work = MemoryPressure::Work;
+  using State = MemoryPressure::State;
+  auto rejected = [&](Work w, State s) { return pressure.rejected[(size_t)w][(size_t)s]; };
+  memory.pressure = {
+      .state = MemoryPressure::name(pressure.state),
+      .source = MemoryPressure::name(pressure.source),
+      .used_bytes = pressure.sample.usedBytes,
+      .limit_bytes = pressure.sample.limitBytes,
+      .soft_ratio = monitor.softThreshold(),
+      .hard_ratio = monitor.hardThreshold(),
+      .transitions = pressure.transitions,
+      .rejected_updates_soft = rejected(Work::UPDATE, State::SOFT),
+      .rejected_updates_hard = rejected(Work::UPDATE, State::HARD),
+      .rejected_update_batches = rejected(Work::UPDATE_BATCH, State::HARD),
+      .rejected_searches = rejected(Work::SEARCH, State::HARD),
+  };
   memory.live_docs_heaps = liveDocsMemory.sparseRoots.count.load(std::memory_order_relaxed);
   memory.live_docs_heap_bytes = liveDocsMemory.sparseRoots.bytes.load(std::memory_order_relaxed);
   memory.storage_ram.used_bytes = node.storageBytes();
@@ -433,7 +456,7 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
     throw RequestError("system and host stats are node-wide: request them without a collection or tenant");
   }
   if (nodeScope) {
-    // Atomics and allocator statistics only: cheap enough to poll.
+    // Node counters and allocator statistics only: cheap enough to poll.
     fillServiceStats(node, response.service.emplace(), resource);
     fillMemoryStats(node, response.memory.emplace());
     if (auto syncer = node.getBucketSyncer()) {
@@ -444,6 +467,13 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
     }
     if (auto* object = node.collections().storage().find<ObjectDirFactory>(); object && object->writesIndex()) {
       response.object_retirement_dropped = object->droppedRetirementHints();
+      auto* workers = object->transport().uploadWorkersIfStarted();
+      auto uploads = workers ? workers->stats() : UploadWorkers::Stats{};
+      response.object_upload_tail_bytes = uploads.tailBytes;
+      response.object_upload_peak_tail_bytes = uploads.peakTailBytes;
+      response.object_upload_flight_bytes = uploads.flightBytes;
+      response.object_upload_peak_flight_bytes = uploads.peakFlightBytes;
+      response.object_merge_stage = node.collections().objectMergeStageStats();
     }
     if (request.system || request.host) {
       gatherSystemStats(request.system ? &response.system.emplace() : nullptr,

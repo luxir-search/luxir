@@ -134,6 +134,18 @@ void TlsConfig::validate(const std::string& prefix, bool server) const {
   }
 }
 
+void ServerConfig::validate() const {
+  if (memory_limit_mb < 0) throw std::invalid_argument("server.memory-limit-mb must not be negative");
+  if (memory_pressure_sample_ms < 0) throw std::invalid_argument("server.memory-pressure-sample-ms must not be negative");
+  if (memory_pressure_soft_percent < 1 || memory_pressure_soft_percent > memory_pressure_hard_percent ||
+      memory_pressure_hard_percent > 100) {
+    throw std::invalid_argument("memory pressure thresholds need 1 <= soft <= hard <= 100 percent");
+  }
+  if (memory_pressure_hysteresis_percent < 0 || memory_pressure_hysteresis_percent >= memory_pressure_soft_percent) {
+    throw std::invalid_argument("server.memory-pressure-hysteresis-percent must be in [0, soft)");
+  }
+}
+
 void LuxirConfig::addOptions(CLI::App& app) {
   app.add_option("--node.id", node.id, "Node identity (default host:port, otherwise a random UUID)");
   app.add_option("--replicate-from,--replication.source", replication.source, "Follow this http:// or https:// source (its admin listener)");
@@ -166,6 +178,7 @@ void LuxirConfig::addOptions(CLI::App& app) {
   app.add_flag("--read-only", read_only,
                "Serve an existing data directory without the write lock; rejects all updates");
   app.add_option("--log-level,--log.level", log_level, "Log level (trace, debug, info, warn, error, critical)")
+      ->check(CLI::IsMember({"trace", "debug", "info", "warn", "error", "critical"}))
       ->default_val(log_level);
   app.add_option("--log.format", log.format, "Log line format: text or json (one object per line); timestamps are UTC")
       ->default_val(log.format);
@@ -289,6 +302,26 @@ void LuxirConfig::addOptions(CLI::App& app) {
                  "Task-arena worker threads for indexing, merges and parallel search "
                  "(0 = auto: all CPUs on nodes of up to 4, else all but one)")
       ->default_val(server.workers)
+      ->check(CLI::NonNegativeNumber);
+  app.add_option("--server.memory-limit-mb", server.memory_limit_mb,
+                 "Memory limit (MiB) for memory pressure admission (0 = cgroup limit, else system RAM)")
+      ->default_val(server.memory_limit_mb)
+      ->check(CLI::NonNegativeNumber);
+  app.add_option("--server.memory-pressure-soft-percent", server.memory_pressure_soft_percent,
+                 "Memory use (% of the limit) at which new update requests are refused")
+      ->default_val(server.memory_pressure_soft_percent)
+      ->check(CLI::Range(1, 100));
+  app.add_option("--server.memory-pressure-hard-percent", server.memory_pressure_hard_percent,
+                 "Memory use (% of the limit) at which new searches and update batches are refused")
+      ->default_val(server.memory_pressure_hard_percent)
+      ->check(CLI::Range(1, 100));
+  app.add_option("--server.memory-pressure-hysteresis-percent", server.memory_pressure_hysteresis_percent,
+                 "Points below a threshold that memory use must drop to leave its level")
+      ->default_val(server.memory_pressure_hysteresis_percent)
+      ->check(CLI::Range(0, 99));
+  app.add_option("--server.memory-pressure-sample-ms", server.memory_pressure_sample_ms,
+                 "Memory pressure sampling interval in milliseconds (0 = off)")
+      ->default_val(server.memory_pressure_sample_ms)
       ->check(CLI::NonNegativeNumber);
   app.add_option("--server.control-threads", server.control_threads,
                  "Control-plane threads for administration, schema changes, replication transfers "
@@ -516,6 +549,17 @@ void LuxirConfig::addOptions(CLI::App& app) {
                  "Per-request query-memory breaker ceiling (0 = unlimited)")
       ->default_val(search.request_memory_max_bytes)
       ->check(CLI::NonNegativeNumber);
+  app.add_option("--search.read-ahead-max-bytes", search.read_ahead_max_bytes,
+                 "Per-request cap on bytes declared for read-ahead across rounds (0 = unlimited)")
+      ->transform(CLI::AsSizeValue(false))
+      ->default_str("256MiB");
+  // No default_val: the -1 sentinel asks resolveRamBudgets() for the share.
+  app.add_option("--search.node-request-memory-max-bytes",
+                 search.node_request_memory_max_bytes,
+                 "Node-wide ceiling on query memory tracked across running requests (0 = unlimited)")
+      ->transform(CLI::AsSizeValue(false))
+      ->check(CLI::NonNegativeNumber)
+      ->default_str("half of --max-ram-mb");
   app.add_option("--search.multiterm-max-expansions",
                  search.multiterm_max_expansions,
                  "Operator opt-in term cap per segment for prefix/wildcard/regex/range; "
@@ -584,6 +628,11 @@ void LuxirConfig::resolveRamBudgets() {
     index.max_ram_mb = (read_only || !replication.source.empty()) ? 0 : max_ram_mb / 2;
   }
 
+  if (search.node_request_memory_max_bytes < 0) {
+    // The half of the node budget indexing does not take.
+    search.node_request_memory_max_bytes = max_ram_mb > 0 ? max_ram_mb * 1024 * 1024 / 2 : 0;
+  }
+
   if (index.max_inverter_ram_mb < 0) {
     // One inverter may hold the whole indexing budget - with a single stream
     // there is nothing else to hold it - but never more, and never more than
@@ -623,6 +672,7 @@ void LuxirConfig::normalize() {
   if (!node.id.empty()) node.validate();
   log.validate();
   replication.validate();
+  server.validate();
   resolveRamBudgets();
 
   // Only an explicitly set share can exceed the node budget; a derived one is
@@ -661,13 +711,14 @@ void LuxirConfig::normalize() {
 }
 
 void LuxirConfig::apply() const {
+  auto level = spdlog::level::from_str(log_level);
+  if (level == spdlog::level::off) throw std::invalid_argument("Invalid log level: " + log_level);
   configureIndexingArena(index.huge_pages);
   fanoutGrainNs.store(search.fanout_grain_us < 0 ? FANOUT_GRAIN_NEVER
       : (uint64_t)search.fanout_grain_us * 1000, std::memory_order_relaxed);
   fanoutSiblingGrainNs.store(search.fanout_sibling_grain_us < 0 ? FANOUT_GRAIN_NEVER
       : (uint64_t)search.fanout_sibling_grain_us * 1000, std::memory_order_relaxed);
   LoadRegistry::enabled.store(search.fanout_grain_us >= 1, std::memory_order_relaxed);
-  auto level = spdlog::level::from_str(log_level);
   spdlog::set_level(level);
   logs::setFormat(log.format);
   auto& settings = logs::settings();

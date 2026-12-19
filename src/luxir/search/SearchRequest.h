@@ -101,6 +101,7 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
     bool hasLimit() const { return limit != 0; }
     bool allowsResidentRead() const noexcept override { return !hasLimit(); }
     uint64_t pinCeiling() const noexcept override { return hasLimit() ? limit : UINT64_MAX; }
+    uint64_t pinnedBytes() const noexcept override { return bytes(); }
     uint64_t bytes() const { return retained.load(std::memory_order_relaxed); }
     uint64_t peak() const {
       auto current = retained.load(std::memory_order_acquire);
@@ -165,10 +166,12 @@ public:
   google::protobuf::Arena& arena;   // engine object allocator (NOT proto storage)
   std::shared_ptr<IndexReader> reader;
 private:
+  AdviceBudget adviceBudget;  // search.read-ahead-max-bytes, shared by every scope of the request.
   ReadPins readPins;  // Embedded account outlives readScope, with no shared control-block allocation.
   // The request's deadline and stop token, for the sources of every fill its read scopes start.
   // Taken from `control` when the body is submitted; fills keep it alive after the request ends.
   std::shared_ptr<ReadContext> readContext;
+  ReadOwnerStorage readOwner;  // Holds readScope's first cache owner, with no allocation per request.
 public:
   ReadScope readScope;  // Outlives calculators, caches and pools; releases before reader and tracker.
   // One Use per distinct filter key for the whole request, even with the shared
@@ -245,9 +248,8 @@ public:
 
   virtual ~SearchRequest();
 
-  ReadScope makeReadScope() {
-    return ReadScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins), readContext);
-  }
+  ReadScope makeReadScope() { return ReadScope(ReadScope::Stage{}, readScope); }
+  uint64_t adviceDeclaredBytes() const { return adviceBudget.bytes(); }
 
   uint64_t readPinnedBytes() const { return readPins.bytes(); }
   uint64_t readPinnedPeak() const { return readPins.peak(); }
@@ -344,6 +346,12 @@ public:
     rootCalc.reset();
     releaseArena(&arena);
   };
+
+  // Last resort when even building an error response fails; called only
+  // inside a catch block, with the failure in flight. Transports must
+  // terminate their outstanding request before releasing this arena. Local
+  // callers retain ownership and can inspect the absence of a response.
+  virtual void failDelivery() noexcept {}
 
   // --- Streaming-emit completion protocol -----------------------------------
   //

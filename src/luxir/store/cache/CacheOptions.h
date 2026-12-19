@@ -146,6 +146,13 @@ struct CacheStats {
   uint64_t discardFailures = 0;
   uint64_t scannedNodes = 0;
   uint64_t scannedRecords = 0;
+  uint64_t itemCheckouts = 0;        // Item loans taken: one per recording file-bound item read.
+  uint64_t itemCheckoutDeclines = 0; // Checkouts refused because no record node could be had.
+  uint64_t itemLoans = 0;            // Item loans open now.
+  // Sum over pool shards of each shard's peak of open loans: a bound on how many were open at
+  // once. Threads keep to their own shard, so with fewer threads than shards it is the sum of
+  // each thread's peak.
+  uint64_t itemLoanPeak = 0;
 };
 
 } // namespace luxir::cache

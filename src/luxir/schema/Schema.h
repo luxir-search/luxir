@@ -8,6 +8,7 @@
 #include <memory>
 #include <memory_resource>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/util/ApiError.h"
@@ -62,6 +63,10 @@ struct ResolvedFieldHandle {
   FieldRole role;
   const LogicalField* owner;
   std::string path;
+  // A FLATTENED field's term operations see only the terms with this prefix:
+  // "<key path>\0" for "field.key.path", "\0" (the bare leaf values) for the
+  // root under SEARCH and VALUE. Empty otherwise.
+  std::string flatPrefix = {};
 };
 
 // Schema lookup is immutable and never retains names supplied by a request.
@@ -117,6 +122,8 @@ public:
   // exposes the owner and its variants for the later ingest dispatcher.
   ResolvedFieldHandle resolveInput(std::string_view docKey) const;
   ResolvedFieldHandle resolveFor(std::string_view name, OpClass op) const;
+  // A key path inside a FLATTENED field ("field.key.path"), else nullopt.
+  std::optional<ResolvedFieldHandle> resolveKeyPath(std::string_view name, OpClass op) const;
   bool isNestedPath(std::string_view path) const;
   void requirePath(std::string_view path) const;
   static std::string qualify(std::string_view path, std::string_view name);

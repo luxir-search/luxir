@@ -44,6 +44,7 @@
 #include <boost/none.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/dispatch.hpp>
+#include <boost/asio/bind_allocator.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/steady_timer.hpp>
 
@@ -73,6 +74,8 @@
 #include "luxir/util/Signal.h"
 #include "luxir/store/Manifest.h"
 #include "luxir/util/ApiError.h"
+#include "luxir/util/ErrorLog.h"
+#include "luxir/util/ReservedHandler.h"
 #include "luxir/server/Tls.h"
 #include "luxir/util/Fips.h"
 
@@ -83,10 +86,26 @@ namespace http = beast::http;
 namespace net = boost::asio;
 using tcp = net::ip::tcp;
 
+// Every connection handler has its own recovery boundary (HttpSession::guarded);
+// this is the last resort for an io_context's other work, so one escaped
+// exception cannot end the thread that serves a shard or accepts connections.
+static void runHttpContext(net::io_context& context, std::string_view operation) noexcept {
+  for (;;) {
+    try {
+      context.run();
+      return;
+    } catch (...) {
+      logCurrentException({operation, {}, {}, {}});
+    }
+  }
+}
+
 class HttpSession;
 
 class HttpIoShard {
 public:
+  // Reserved for the runner's exit notification to the accept thread.
+  ReservedHandlerAllocator<> exitAllocator;
   net::io_context ioc{1};
   net::steady_timer idleTimer{ioc};
   // Shard 0 is the warm floor after its first assignment. The accept thread
@@ -452,6 +471,9 @@ struct HttpStreamUpdateState {
 // request's teardown here on the task-arena thread.
 class HttpSearchRequest : public SearchRequest {
 public:
+  // Reserved at admission for the last-resort failure handoff to the shard.
+  ReservedHandlerAllocator<> failureAllocator;
+  std::atomic<bool> failurePosted{false};
   std::unique_ptr<HttpSearchRequestState> requestState;
   std::shared_ptr<HttpSession> session;
   std::shared_ptr<ShardPin> shardPin;
@@ -488,6 +510,9 @@ public:
   // a final line that never comes.  Before any output, answer with an internal
   // error; after it, abort the stream so the truncation is visible.
   void failDelivery(const SearchResponse& response) noexcept;
+  // Even the error response could not be built: the shard fails the request
+  // (answering if nothing started, else closing), then this frees it.
+  void failDelivery() noexcept override;
   void resumeWhenDrained(std::function<void()> resume) override;
   // done() is inherited: releaseArena(&arena) frees this request (and its
   // ShardPin). reply() calls it eagerly once the final line is enqueued - the line
@@ -499,6 +524,77 @@ public:
 // executor-facing helpers below.
 class HttpSession : public std::enable_shared_from_this<HttpSession> {
 public:
+  // Every handler tied to a connection has its own recovery boundary: an
+  // exception fails the request instead of escaping into the shard's
+  // io_context.
+  template<class F>
+  auto guarded(F fn) {
+    return [self = shared_from_this(), fn = std::move(fn)](auto&&... args) mutable noexcept {
+      try { fn(std::forward<decltype(args)>(args)...); }
+      catch (...) { self->failRequest(); }
+    };
+  }
+
+  template<class F>
+  auto handler(F fn) {
+    return guarded([self = shared_from_this(), fn](auto&&... args) {
+      (self.get()->*fn)(std::forward<decltype(args)>(args)...);
+    });
+  }
+
+  // Posts onto the shard with storage reserved earlier, for a completion that
+  // must arrive even when the heap is exhausted.
+  template<class F>
+  void postCompletion(const ReservedHandlerAllocator<>& allocator, F fn) {
+    net::post(stream_.get_executor(), net::bind_allocator(allocator, guarded(std::move(fn))));
+  }
+
+  template<class F>
+  void post(F fn) {
+    net::post(stream_.get_executor(), guarded(std::move(fn)));
+  }
+
+  // Runs `fn` off the shard on `executor` (an arena or the control executor).
+  // Off the shard nobody receives an exception: a failure travels back on a
+  // reserved handler, with a shard pin, and fails the request there.
+  template<class Executor, class F>
+  void enqueue(Executor& executor, F fn) {
+    // task_arena::enqueue runs a const functor; `mutable` keeps one that
+    // changes its own captures callable.
+    struct Task {
+      std::shared_ptr<HttpSession> self;
+      ReservedHandlerAllocator<> allocator;
+      std::shared_ptr<ShardPin> pin;
+      mutable F fn;
+      void operator()() const noexcept {
+        try { fn(); }
+        catch (...) {
+          auto failure = std::current_exception();
+          try {
+            self->postCompletion(allocator, [self = self, pin = pin, failure] { std::rethrow_exception(failure); });
+          } catch (...) { logCurrentException({"http.enqueue", {}, {}, {}}); }
+        }
+      }
+    };
+    executor.enqueue(Task{shared_from_this(), ReservedHandlerAllocator<>(), makeShardPin(), std::move(fn)});
+  }
+
+  // Shard only, inside a catch block.  Before any output, answers with the
+  // classified failure and refuses connection reuse; once output started,
+  // closing is the only honest error signal.
+  void failRequest() noexcept {
+    try {
+      auto info = currentExceptionInfo(ErrorKind::INTERNAL);
+      if (!errorLogged_) { logError(info, errorContext()); errorLogged_ = true; }
+      bool started = outputStarted_ || headerSent_ || writeOutstanding_;
+      abandonOutput();
+      keepAlive_ = false;
+      terminalStreamingFailure_ = true;
+      if (!started) { respondError(info); return; }
+    } catch (...) { logCurrentException({"http.failure", {}, {}, {}}); }
+    try { doTerminalStreamingClose(); } catch (...) {}
+  }
+
   std::stop_source waitCancellation;
   net::cancellation_signal waitDisconnect_;
   uint64_t waitDisconnectEpoch_ = 0;
@@ -539,7 +635,7 @@ public:
   // Posts a socket close onto this session's shard, unblocking any outstanding
   // read/write so the connection drains during shutdown.
   void closeFromServer() {
-    net::post(stream_.get_executor(), [self = shared_from_this()] {
+    post([self = shared_from_this()] {
       beast::error_code ec;
       self->replicationStopped_ = true;
       self->aborted_.store(true, std::memory_order_relaxed);
@@ -635,7 +731,13 @@ public:
   void whenDrained(std::function<void()> resume) {
     net::dispatch(stream_.get_executor(),
         [self = shared_from_this(), resume = std::move(resume)]() mutable {
-          self->drainWaiters_.push_back(std::move(resume));
+          try { self->drainWaiters_.push_back(std::move(resume)); }
+          catch (...) {
+            // The producer must still resume: its next reply() sees CANCEL.
+            self->failRequest();
+            if (resume) resume();
+            return;
+          }
           self->maybeFireDrainWaiters();
         });
   }
@@ -650,7 +752,7 @@ public:
   // instead of a complete-looking result.  This is the docs format's
   // mid-stream error signal - it has no envelope to carry an error in-band.
   void abortStream() {
-    net::post(stream_.get_executor(), [self = shared_from_this()] {
+    post([self = shared_from_this()] {
       if (!self->errored_) {
         self->failWrites(net::error::make_error_code(net::error::operation_aborted));
       }
@@ -661,9 +763,9 @@ public:
   // not streamed anything yet (docs format, failure before the first flush).
   // Dropped if the connection has failed or a streaming response already
   // started (the abortStream contract covers that case).
-  void respondErrorFromEngine(http::status status, std::string body) {
-    net::post(stream_.get_executor(),
-        [self = shared_from_this(), status, body = std::move(body)]() mutable {
+  void respondErrorFromEngine(http::status status, std::string body, int retryAfter = 0) {
+    post(
+        [self = shared_from_this(), status, body = std::move(body), retryAfter]() mutable {
           if (self->errored_) return;
           if (self->ticketLost_.load(std::memory_order_relaxed)) {
             // The lost line never arrives, so this connection cannot stream in
@@ -678,7 +780,7 @@ public:
             self->abandonOutput();
           }
           if (self->headerSent_) return;
-          self->respondJson(status, std::move(body));
+          self->respondJson(status, std::move(body), retryAfter);
         });
   }
 
@@ -699,7 +801,7 @@ private:
   // Known paths answer a wrong method with 405 and an Allow header; only an
   // unknown path is 404.  A read-only node then refuses mutations with 403.
   enum class Route {
-    NONE, BUILD_INFO, HEALTH, TENANT_LIST, COLLECTION_LIST, COLLECTION_CREATE, COLLECTION_DELETE, COLLECTION_RENAME, COLLECTION_SWAP, COLLECTION_SPLIT, SEARCH, UPDATE, STATS, METRICS, SCHEMA,
+    NONE, BUILD_INFO, HEALTH, READY, TENANT_LIST, COLLECTION_LIST, COLLECTION_CREATE, COLLECTION_DELETE, COLLECTION_RENAME, COLLECTION_SWAP, COLLECTION_SPLIT, SEARCH, UPDATE, STATS, METRICS, SCHEMA,
     DOC, MGET, DELETE_IDS,
     REPLICATION_STATUS, REPLICATION_WATCH, REPLICATION_SNAPSHOT, REPLICATION_FILE, REPLICATION_INSTALLED,
     PLUGIN
@@ -802,12 +904,19 @@ private:
   unsigned httpVersion_ = 11;
   bool keepAlive_ = false;
   std::string requestId_;  // URL param, then the parsed body
+  bool errorLogged_ = false;    // this request's failure has been logged
+  bool outputStarted_ = false;  // a response write has begun
+  std::string operation_ = "http";  // the request target, for failure logs
   // The current request's tenant: named by a /tenants route, otherwise the
   // caller's (the default tenant until credentials carry one). Asynchronous
   // work captures it by value.
   std::string tenant_;
   std::vector<UrlParam> urlParams_;
   RouteMatch route_;
+
+  ErrorContext errorContext() const {
+    return {operation_, tenant_, route_.coll, requestId_};
+  }
   MetricScope requestMetric;
   std::atomic<int> metricErrorKind{-1};  // the first ErrorKind, or -1
   // An administration request's in-flight slot (searches and updates hold
@@ -845,7 +954,7 @@ private:
         break;
       case Route::SCHEMA: operation = MetricOperation::SCHEMA; break;
       case Route::STATS: case Route::METRICS: operation = MetricOperation::STATS; break;
-      case Route::HEALTH: operation = MetricOperation::HEALTH; break;
+      case Route::HEALTH: case Route::READY: operation = MetricOperation::HEALTH; break;
       case Route::TENANT_LIST: case Route::COLLECTION_LIST:
       case Route::COLLECTION_CREATE: case Route::COLLECTION_DELETE: case Route::COLLECTION_RENAME: case Route::COLLECTION_SWAP:
       case Route::COLLECTION_SPLIT:
@@ -922,6 +1031,9 @@ private:
     std::weak_ptr<HttpStreamBatchState> batch_;
     std::uint64_t ordinal_;
     HttpStreamBatchResult result_;
+    // Reserved before submission: the completion reaches the shard even when
+    // the engine runs out of memory.
+    ReservedHandlerAllocator<> completionAllocator;
 
   public:
     StreamingUpdateMessage(const HttpUpdateReqProto* req,
@@ -971,8 +1083,7 @@ private:
       // admission goes with its slot.
       admission.release();
       try {
-        net::post(session_->stream_.get_executor(),
-            [session = session_, state = state_, ordinal = ordinal_, ok] {
+        session_->post([session = session_, state = state_, ordinal = ordinal_, ok] {
               session->onStreamBatchIndexed(state, ordinal, ok);
             });
       } catch (...) { LOG_ERROR("Streaming update indexed handoff failed"); }
@@ -981,21 +1092,44 @@ private:
     void done(IndexWriter& iw) noexcept override {
       unused(iw);
       admission.release();  // a message rejected in the graph never indexed
+      std::shared_ptr<Completion> completed;
+      std::exception_ptr failure;
       try {
-        auto completed = takeCompletion(session_->node_);
-        net::post(session_->stream_.get_executor(),
-            [session = session_, state = state_, ordinal = ordinal_, result = std::move(result_), completed]() mutable {
-              auto entry = state->inFlightBatches.find(ordinal);
-              assert(entry != state->inFlightBatches.end());
-              // Keep the entry until visibility completion folds the result, but
-              // free the batch and message before registering the wait.
-              if (state->resetGroupAfterBatch && entry->second.batch->requestOwner == state->group.request)
-                state->group.request.reset();
-              entry->second.batch.reset();
-              if (completed->wait) session->watchWaitDisconnect();
-              completed->await(session->node_, [session, state, ordinal, waiting = completed->wait.has_value(), result = std::move(result)](auto response) mutable {
-                const auto& resp = response->response;
+        Signal::emit("httpUpdateCompletion");
+        completed = takeCompletion(session_->node_);
+      } catch (...) { failure = std::current_exception(); }
+      try {
+        session_->postCompletion(completionAllocator, [self = shared_from_this(), completed, failure]() mutable {
+          auto session = self->session_;
+          auto state = self->state_;
+          auto ordinal = self->ordinal_;
+          auto allocator = self->completionAllocator;
+          try {
+            if (failure) {
+              // The batch fails like one the engine rejected.
+              HttpStreamBatchResult failed;
+              failed.failed = true;
+              try { std::rethrow_exception(failure); }
+              catch (...) { failed.error = currentExceptionInfo(ErrorKind::INTERNAL); }
+              session->onStreamBatchDone(state, ordinal, std::move(failed));
+              return;
+            }
+            auto entry = state->inFlightBatches.find(ordinal);
+            assert(entry != state->inFlightBatches.end());
+            // Keep the entry until visibility completion folds the result, but
+            // free the batch and message before registering the wait.
+            auto result = std::move(self->result_);
+            if (state->resetGroupAfterBatch && entry->second.batch->requestOwner == state->group.request)
+              state->group.request.reset();
+            entry->second.batch.reset();
+            if (completed->wait) session->watchWaitDisconnect();
+            completed->await(session->node_, [session, state, ordinal, allocator, waiting = completed->wait.has_value(),
+                                              result = std::move(result)](auto response) mutable {
+              // The reservation came back when the first handoff ran.
+              session->postCompletion(allocator, [session, state, ordinal, waiting, response,
+                                                  result = std::move(result)]() mutable {
                 try {
+                  const auto& resp = response->response;
                   result.status = resp.status;
                   result.updateVersion = resp.update_version;
                   result.publication = {resp.replicas, resp.bucket};
@@ -1005,17 +1139,22 @@ private:
                   for (const auto& e : resp.errors) result.errors.push_back({std::string(e.id),
                       e.error ? api::build::errorInfo(*e.error) : ErrorInfo::of(ErrorKind::INTERNAL, "document error without detail"), e.index});
                 } catch (...) { result.failed = true; result.error = currentExceptionInfo(ErrorKind::INTERNAL); }
-                net::post(session->stream_.get_executor(), [session, state, ordinal, waiting, result = std::move(result)]() mutable {
+                try {
                   if (waiting) session->stopWaitDisconnect();
                   session->onStreamBatchDone(state, ordinal, std::move(result));
-                });
-              }, session->waitCancellation.get_token());
-            });
+                } catch (...) { session->failStreamBatch(state, ordinal); }
+              });
+            }, session->waitCancellation.get_token());
+          } catch (...) { session->failStreamBatch(state, ordinal); }
+        });
       } catch (...) { LOG_ERROR("Streaming update completion handoff failed"); }
     }
   };
 
   void doRead() {
+    errorLogged_ = false;
+    outputStarted_ = false;
+    operation_ = "http";
     requestId_.clear();
     pretty_ = false;
     docsSource_ = false;
@@ -1043,26 +1182,26 @@ private:
       // The TLS engine may already hold the request, which the socket then
       // never signals: wait by reading through it.
       stream_.async_read_some(buffer_.prepare(4096),
-          [self = shared_from_this()](beast::error_code ec, size_t bytes) {
+          guarded([self = shared_from_this()](beast::error_code ec, size_t bytes) {
             self->clientProgress();
             if (ec) { LOG_TRACE("http wait: {}", ec.message()); self->doClose(); return; }
             self->buffer_.commit(bytes);
             self->readHeader();
-          });
+          }));
       return;
     }
-    stream_.socket().async_wait(tcp::socket::wait_read, [self = shared_from_this()](beast::error_code ec) {
+    stream_.socket().async_wait(tcp::socket::wait_read, guarded([self = shared_from_this()](beast::error_code ec) {
       self->clientProgress();
       if (ec) { LOG_TRACE("http wait: {}", ec.message()); self->doClose(); return; }
       self->readHeader();
-    });
+    }));
   }
 
   void readHeader() {
     readingHeader_ = true;
     waitOnClient(ClientWait::HEADER);
     http::async_read_header(stream_, buffer_, *parser_,
-        beast::bind_front_handler(&HttpSession::onRead, shared_from_this()));
+        handler(&HttpSession::onRead));
   }
 
   // --- client wait limits (server.http.*-timeout-ms) -------------------------
@@ -1198,6 +1337,7 @@ private:
     if (const std::string* id = findParam(params, "request_id")) requestId_ = *id;
 
     route_ = matchRoute(target);
+    operation_ = target;
     if (!listenerServes(route_, parser_->get().method())) {
       route_ = RouteMatch{};
       route_.otherListener = true;
@@ -1238,6 +1378,10 @@ private:
         respondBeforeBodyError(classifyException(e, ErrorKind::INVALID_REQUEST));
         return;
       }
+      if (auto rejected = node_.getMemoryPressure().admit(MemoryPressure::Work::UPDATE)) {
+        respondBeforeBodyError(*rejected);  // refused before its body is read
+        return;
+      }
     }
 
     if (postUpdate &&
@@ -1249,7 +1393,8 @@ private:
         return;
       }
       parser_->body_limit(boost::none);
-      continueThenReadBody([this, coll = std::move(route_.coll), url = std::move(updateUrl_)]() mutable {
+      // A copy: the failure log still names the collection.
+      continueThenReadBody([this, coll = route_.coll, url = std::move(updateUrl_)]() mutable {
         startStreamingUpdate(std::move(coll), std::move(url));
       });
       return;
@@ -1302,10 +1447,10 @@ private:
     }
     auto res = std::make_shared<http::response<http::empty_body>>(http::status::continue_, req.version());
     http::async_write(stream_, *res,
-        [self = shared_from_this(), res, readBody = std::move(readBody)](beast::error_code ec, std::size_t) mutable {
+        guarded([self = shared_from_this(), res, readBody = std::move(readBody)](beast::error_code ec, std::size_t) mutable {
           if (ec) { self->doClose(); return; }
           readBody();
-        });
+        }));
   }
 
   void doBufferedBodyRead() {
@@ -1318,7 +1463,7 @@ private:
     // One read at a time, so each that makes progress restarts the body timeout.
     waitOnClient(ClientWait::BODY);
     http::async_read_some(stream_, buffer_, *parser_,
-        beast::bind_front_handler(&HttpSession::onBufferedBodyRead, shared_from_this()));
+        handler(&HttpSession::onBufferedBodyRead));
   }
 
   void onBufferedBodyRead(beast::error_code ec, std::size_t) {
@@ -1344,6 +1489,7 @@ private:
   }
 
   void dispatchBufferedRequest() {
+    Signal::emit("httpRequestDispatch");
     requestStart_ = std::chrono::steady_clock::now();
     http::request<http::string_body> req;
     req.base() = parser_->get().base();
@@ -1802,6 +1948,8 @@ private:
       m.route = Route::BUILD_INFO; m.allow = "GET"; m.prettyDefault = true;
     } else if (target == "/health") {
       m.route = Route::HEALTH; m.allow = "GET";
+    } else if (target == "/ready") {
+      m.route = Route::READY; m.allow = "GET";
     } else if (target == "/metrics") {
       m.route = Route::METRICS; m.allow = "GET";
     } else if (target == "/collections/_list") {
@@ -1872,12 +2020,12 @@ private:
   // Whether this connection's listener serves the matched route for `method`.
   // Lifecycle, schema writes, stats, metrics, replication and snapshots are
   // admin routes; search and update are data routes; the read-only listings
-  // and health are on both.
+  // health and readiness are on both.
   bool listenerServes(const RouteMatch& m, http::verb method) const {
     if (role_ == ListenerRole::ALL) return true;
     bool admin = true;
     switch (m.route) {
-      case Route::NONE: case Route::BUILD_INFO: case Route::HEALTH:
+      case Route::NONE: case Route::BUILD_INFO: case Route::HEALTH: case Route::READY:
       case Route::TENANT_LIST: case Route::COLLECTION_LIST:
         return true;
       case Route::SEARCH: case Route::UPDATE: case Route::DOC: case Route::MGET: case Route::DELETE_IDS:
@@ -2002,6 +2150,19 @@ private:
       case Route::HEALTH:
         respondJson(http::status::ok, R"({"status":"ok"})");
         break;
+      case Route::READY: {
+        // A writer opens its collections before it listens.
+        std::string pending;
+        if (auto follower = node_.getFollower(); follower && !follower->ready(pending)) {
+          OverlayJsonBuilder json;
+          json.string("status", "not ready");
+          json.string("reason", pending);
+          respondJson(http::status::service_unavailable, json.finish());
+        } else {
+          respondJson(http::status::ok, R"({"status":"ready"})");
+        }
+        break;
+      }
       case Route::COLLECTION_LIST:
         handleCollectionList();
         break;
@@ -2188,12 +2349,12 @@ private:
     }
     auto offIo = [self = shared_from_this(), shardPin = makeShardPin(), run, answer] {
       run();
-      net::post(self->stream_.get_executor(), [shardPin, answer] { answer(); });
+      self->post([shardPin, answer] { answer(); });
     };
     if (route.executor == HttpRouteExecutor::CONTROL) {
-      node_.getPluginControlExecutor().enqueue(std::move(offIo));
+      enqueue(node_.getPluginControlExecutor(), std::move(offIo));
     } else {
-      node_.getTaskArena().enqueue(std::move(offIo));
+      enqueue(node_.getTaskArena(), std::move(offIo));
     }
   }
 
@@ -2315,12 +2476,12 @@ private:
 
   void handleSearch(const std::string& body, const std::string& coll, HttpSearchFormat format,
                     const SearchUrlOverlay& overlay) {
-    auto* arena = createArena();
+    std::unique_ptr<google::protobuf::Arena, decltype(&releaseArena)> ownedArena(createArena(), releaseArena);
+    auto* arena = ownedArena.get();
     auto requestState = std::make_unique<HttpSearchRequestState>();
     try {
       parseEffectiveRequest(body, coll, overlay, *requestState);
     } catch (const std::exception& e) {
-      releaseArena(arena);
       respondException(e, ErrorKind::INVALID_REQUEST);
       return;
     }
@@ -2334,7 +2495,6 @@ private:
     bool docsMultiOp = false;
     if (format == HttpSearchFormat::DOCS) {
       if (const char* err = validateDocsFormat(requestState->proto, docsSource_)) {
-        releaseArena(arena);
         respondError(ErrorInfo::of(ErrorKind::INVALID_REQUEST, err));
         return;
       }
@@ -2365,6 +2525,7 @@ private:
     // sibling; -2 stays serial here.  1 moves the synchronous engine.submit()
     // onto the task arena so this io thread is not occupied for the query's
     // duration; reply() then posts results back here.
+    ownedArena.release();  // dispatch owns completion and cleanup, including a scheduling failure
     engine.dispatch(*sreq, sreq->proto.max_parallel, SearchEngine::Receiver::MAY_EXECUTE);
   }
 
@@ -2482,6 +2643,9 @@ private:
     std::shared_ptr<HttpUpdateState> state;
     std::shared_ptr<ShardPin> pin;
     const std::chrono::steady_clock::time_point startTime;
+    // Reserved before submission: the completion reaches the shard even when
+    // the engine runs out of memory.
+    ReservedHandlerAllocator<> completionAllocator;
   public:
     BufferedUpdate(std::shared_ptr<HttpSession> session, std::shared_ptr<HttpUpdateState> state, std::shared_ptr<ShardPin> pin,
                    std::chrono::steady_clock::time_point startTime)
@@ -2503,29 +2667,37 @@ private:
       }
     }
 
-    void done(IndexWriter&) override {
-      auto completed = takeCompletion(session->node_);
+    void done(IndexWriter&) noexcept override {
       auto target = session;
       auto guard = pin;
       auto start = startTime;
+      auto allocator = completionAllocator;
+      std::shared_ptr<Completion> completed;
+      std::exception_ptr failure;
+      try {
+        Signal::emit("httpUpdateCompletion");
+        completed = takeCompletion(session->node_);
+      } catch (...) { failure = std::current_exception(); }
       delete this;
       // A replica wait watches the socket for a client disconnect, which is
       // shard work, so the wait starts there (as for a streaming batch).
-      net::post(target->stream_.get_executor(), [target, guard, completed, start] {
-        if (completed->wait) target->watchWaitDisconnect();
-        completed->await(target->node_, [target, guard, start](auto result) {
-          net::post(target->stream_.get_executor(), [target, guard, result, start] {
-            try {
+      try {
+        target->postCompletion(allocator, [target, guard, allocator, completed, failure, start] {
+          if (failure) std::rethrow_exception(failure);
+          if (completed->wait) target->watchWaitDisconnect();
+          // The reservation came back when this handler started.
+          completed->await(target->node_, [target, guard, allocator, start](auto result) {
+            target->postCompletion(allocator, [target, guard, result, start] {
               std::string out;
               if (result->response.status == api::UpdateResponse_::Status::ERROR)
                 target->metricError(ProtoUpdateMessage::failureKind(result->response));
               result->response.took_us = microsSince(start);
               if (!api::write_json(result->response, out)) throw std::runtime_error("failed to serialize update response");
               target->respondJson(http::status::ok, std::move(out));
-            } catch (...) { target->respondError(currentExceptionInfo(ErrorKind::INTERNAL)); }
-          });
-        }, target->waitCancellation.get_token());
-      });
+            });
+          }, target->waitCancellation.get_token());
+        });
+      } catch (...) { LOG_ERROR("Buffered update completion handoff failed"); }
     }
   };
 
@@ -2543,7 +2715,7 @@ private:
       submitUpdateMessage(self->node_, tenant, std::move(message), InflightTransport::HTTP);
     } catch (...) {
       auto failure = currentExceptionInfo(fallback);
-      net::post(self->stream_.get_executor(), [self, shardPin, failure] { self->respondError(failure); });
+      self->post([self, shardPin, failure] { self->respondError(failure); });
     }
   }
 
@@ -2568,7 +2740,7 @@ private:
     state->body = std::move(body);
     auto shardPin = makeShardPin();
     try {
-      node_.getIndexArena().enqueue([self = shared_from_this(), slot = UpdateStateSlot{std::move(state)}, coll, url,
+      enqueue(node_.getIndexArena(), [self = shared_from_this(), slot = UpdateStateSlot{std::move(state)}, coll, url,
                                     tenant = tenant_, shardPin, startTime = requestStart_] {
         auto state = std::move(slot.state);
         std::optional<ErrorInfo> failure;
@@ -2580,13 +2752,13 @@ private:
           failure = currentExceptionInfo(ErrorKind::INTERNAL);
         }
         if (failure) {
-          net::post(self->stream_.get_executor(), [self, shardPin, failure = std::move(*failure)] { self->respondError(failure); });
+          self->post([self, shardPin, failure = std::move(*failure)] { self->respondError(failure); });
           return;
         }
         // The decoded request_id names the request in an error response.  This
         // post precedes the submission, so it reaches the shard before any
         // completion does.
-        net::post(self->stream_.get_executor(), [self, shardPin, id = std::string(state->proto.request_id)]() mutable {
+        self->post([self, shardPin, id = std::string(state->proto.request_id)]() mutable {
           self->requestId_ = std::move(id);
         });
         submitBufferedUpdate(self, std::move(state), tenant, shardPin, startTime);
@@ -2665,7 +2837,7 @@ private:
     } catch (const std::exception& e) { respondException(e, ErrorKind::INVALID_REQUEST); return; }
 
     auto shardPin = makeShardPin();
-    node_.getControlExecutor().enqueue([self = shared_from_this(), state, id, shardPin, wait] {
+    enqueue(node_.getControlExecutor(), [self = shared_from_this(), state, id, shardPin, wait] {
       try {
         auto created = self->node_.createCollection(id,
             state->request.schema ? &*state->request.schema : nullptr);
@@ -2703,23 +2875,25 @@ private:
   void respondPublished(std::shared_ptr<ShardPin> pin, CollectionId id, const CommitId& commit,
                         const std::optional<PublicationWait>& wait, ReplicationSource::Members members,
                         std::function<std::string(const CommitWaits::PublicationResult&)> render) {
-    auto respond = [self = shared_from_this(), pin, render = std::move(render), waiting = wait.has_value()]
+    // The answer renders on the shard, posted with storage reserved now, so
+    // a satisfied wait reaches the client even when the heap is exhausted.
+    ReservedHandlerAllocator<> allocator;
+    auto renderer = std::make_shared<decltype(render)>(std::move(render));
+    auto respond = [self = shared_from_this(), pin, renderer, allocator, waiting = wait.has_value()]
                    (CommitWaits::PublicationResult publication) {
-      std::variant<std::string, ErrorInfo> result;
-      try { result = render(publication); }
-      catch (const std::exception& e) { result = classifyException(e, ErrorKind::INTERNAL); }
-      self->finishPublication(pin, waiting, std::move(result));
+      self->postCompletion(allocator, [self, pin, renderer, waiting, publication] {
+        if (waiting) self->stopWaitDisconnect();
+        self->respondJson(http::status::ok, (*renderer)(publication));
+      });
     };
     if (!wait) { respond({}); return; }
     auto& waits = node_.getCommitWaits();
     waits.awaitPublication(waits.preparePublication(std::move(id), commit, wait->options, members),
-        wait->stop, [self = shared_from_this(), respond = std::move(respond)](CommitWaits::PublicationResult result) {
-          self->node_.getControlExecutor().enqueue([respond, result] { respond(result); });
-        });
+        wait->stop, std::move(respond));
   }
 
   void finishPublication(std::shared_ptr<ShardPin> pin, bool waiting, std::variant<std::string, ErrorInfo> result) {
-    net::post(stream_.get_executor(), [self = shared_from_this(), pin, waiting, result = std::move(result)]() mutable {
+    post([self = shared_from_this(), pin, waiting, result = std::move(result)]() mutable {
       if (waiting) self->stopWaitDisconnect();
       if (auto* body = std::get_if<std::string>(&result)) self->respondJson(http::status::ok, std::move(*body));
       else self->respondError(std::get<ErrorInfo>(result));
@@ -2746,7 +2920,7 @@ private:
     catch (const std::exception& e) { respondException(e, ErrorKind::INVALID_REQUEST); return; }
 
     auto shardPin = makeShardPin();
-    node_.getControlExecutor().enqueue([self = shared_from_this(), state, id, shardPin] {
+    enqueue(node_.getControlExecutor(), [self = shared_from_this(), state, id, shardPin] {
       std::string out;
       std::optional<ErrorInfo> failure;
       try {
@@ -2760,8 +2934,7 @@ private:
         failure = classifyException(e, ErrorKind::INTERNAL);
       }
 
-      net::post(self->stream_.get_executor(),
-          [self, shardPin, failure = std::move(failure), body = std::move(out)]() mutable {
+      self->post([self, shardPin, failure = std::move(failure), body = std::move(out)]() mutable {
             if (failure) self->respondError(*failure);
             else self->respondJson(http::status::ok, std::move(body));
           });
@@ -2788,7 +2961,7 @@ private:
       else { first = adminTarget(req.tenant, req.from); second = adminTarget(req.tenant, req.to); }
     } catch (const std::exception& e) { respondException(e, ErrorKind::INVALID_REQUEST); return; }
     auto pin = makeShardPin();
-    node_.getControlExecutor().enqueue([self = shared_from_this(), state, first, second, pin] {
+    enqueue(node_.getControlExecutor(), [self = shared_from_this(), state, first, second, pin] {
       std::string out;
       std::optional<ErrorInfo> failure;
       try {
@@ -2797,7 +2970,7 @@ private:
         Response response{first.name, second.name};
         if (!api::write_json(response, out)) throw std::runtime_error("failed to serialize collection mapping response");
       } catch (const std::exception& e) { failure = classifyException(e, ErrorKind::INTERNAL); }
-      net::post(self->stream_.get_executor(), [self, pin, failure = std::move(failure), body = std::move(out)]() mutable {
+      self->post([self, pin, failure = std::move(failure), body = std::move(out)]() mutable {
         if (failure) self->respondError(*failure);
         else self->respondJson(http::status::ok, std::move(body));
       });
@@ -2820,7 +2993,7 @@ private:
       state->request.tenant = state->tenant;
     } catch (const std::exception& e) { respondException(e, ErrorKind::INVALID_REQUEST); return; }
     auto pin = makeShardPin();
-    node_.getControlExecutor().enqueue([self = shared_from_this(), state, pin] {
+    enqueue(node_.getControlExecutor(), [self = shared_from_this(), state, pin] {
       std::string out;
       std::optional<ErrorInfo> failure;
       try {
@@ -2828,7 +3001,7 @@ private:
         auto response = self->node_.splitCollection(state->request, arena);
         if (!api::write_json(response, out)) throw std::runtime_error("failed to serialize split response");
       } catch (const std::exception& e) { failure = classifyException(e, ErrorKind::INTERNAL); }
-      net::post(self->stream_.get_executor(), [self, pin, failure = std::move(failure), body = std::move(out)]() mutable {
+      self->post([self, pin, failure = std::move(failure), body = std::move(out)]() mutable {
         if (failure) self->respondError(*failure);
         else self->respondJson(http::status::ok, std::move(body));
       });
@@ -2855,7 +3028,7 @@ private:
   void handleSchemaGet(const std::string& coll, bool resolved) {
     if (resolved) {
       auto shardPin = makeShardPin();
-      node_.getControlExecutor().enqueue([self = shared_from_this(), coll, tenant = tenant_, shardPin] {
+      enqueue(node_.getControlExecutor(), [self = shared_from_this(), coll, tenant = tenant_, shardPin] {
         std::string out;
         std::optional<ErrorInfo> failure;
         try {
@@ -2864,8 +3037,7 @@ private:
         } catch (const std::exception& e) {
           failure = classifyException(e, ErrorKind::INTERNAL);
         }
-        net::post(self->stream_.get_executor(),
-                  [self, shardPin, failure = std::move(failure), out = std::move(out)]() mutable {
+        self->post([self, shardPin, failure = std::move(failure), out = std::move(out)]() mutable {
                     if (failure) self->respondError(*failure);
                     else self->respondJson(http::status::ok, std::move(out));
                   });
@@ -2956,9 +3128,9 @@ private:
               if (auto session = weak.lock()) session->finishReplicationWatch(epoch);
             });
           }, replicationTenants_);
-      replicationTimer_->async_wait([self = shared_from_this(), epoch](beast::error_code ec) {
+      replicationTimer_->async_wait(guarded([self = shared_from_this(), epoch](beast::error_code ec) {
         if (!ec) self->finishReplicationWatch(epoch);
-      });
+      }));
       if (replicationWatch_) Signal::emit("replicationWatchParked", this);
     } catch (const std::exception& e) {
       cancelReplicationWatch();
@@ -3046,7 +3218,7 @@ private:
     }
     startReplicationWrite(*transfer);
     stream_.async_write_some(net::buffer(transfer->data.data() + transfer->offset, length),
-        [self = shared_from_this(), transfer](beast::error_code ec, size_t bytes) {
+        guarded([self = shared_from_this(), transfer](beast::error_code ec, size_t bytes) {
           self->finishReplicationWrite(*transfer, ec);
           if (ec) { self->abortReplicationTransfer(self->replicationTransferEpoch_); self->doClose(); return; }
           transfer->offset += bytes;
@@ -3060,7 +3232,7 @@ private:
             transfer->nextTouch = time + std::chrono::milliseconds(interval);
           }
           self->writeReplicationBody(transfer);
-        });
+        }));
   }
 
   // Malformed/unsupported ranges are ignored. Syntactically valid ranges that
@@ -3115,7 +3287,7 @@ private:
       }
     } catch (const std::exception& e) { respondError(classifyException(e, ErrorKind::INVALID_REQUEST), requestId_, head); return; }
     auto shardPin = makeShardPin();
-    node_.getControlExecutor().enqueue([self = shared_from_this(), coll, tenant = tenant_, name, id, identity, range, head, json, shardPin] {
+    enqueue(node_.getControlExecutor(), [self = shared_from_this(), coll, tenant = tenant_, name, id, identity, range, head, json, shardPin] {
       auto transfer = std::make_shared<ReplicationTransfer>();
       transfer->head = head;
       transfer->json = json;
@@ -3150,7 +3322,7 @@ private:
         transfer->end = transfer->data.size();
         if (!head && !range.empty() && !name.empty()) status = replicationRange(range, *transfer);
       } catch (...) { failure = currentExceptionInfo(ErrorKind::INTERNAL); }
-      net::post(self->stream_.get_executor(), [self, transfer, failure, status, shardPin] {
+      self->post([self, transfer, failure, status, shardPin] {
         if (self->replicationStopped_) return;
         if (failure) { self->respondError(*failure, self->requestId_, transfer->head); return; }
         if (transfer->cancellation.stop_requested()) { self->respondError(classifyException(SnapshotExpiredError(), ErrorKind::NOT_FOUND), self->requestId_, transfer->head); return; }
@@ -3182,12 +3354,13 @@ private:
         response.content_length(transfer->end - transfer->offset);
         transfer->serializer.emplace(response);
         self->startReplicationWrite(*transfer);
+        self->outputStarted_ = true;
         http::async_write_header(self->stream_, *transfer->serializer,
-            [self, transfer](beast::error_code ec, size_t) {
+            self->guarded([self, transfer](beast::error_code ec, size_t) {
               self->finishReplicationWrite(*transfer, ec);
               if (ec) self->doClose();
               else self->writeReplicationBody(transfer);
-            });
+            }));
       });
     });
   }
@@ -3225,13 +3398,13 @@ private:
       return;
     }
     auto shardPin = makeShardPin();
-    node_.getControlExecutor().enqueue(
+    enqueue(node_.getControlExecutor(),
         [self = shared_from_this(), collection = std::string(request.collection), tenant = std::string(request.tenant),
          request, prometheus, shardPin, render, respond]() mutable {
           request.collection = collection;
           request.tenant = tenant;
           auto result = render(self->node_, request, prometheus);
-          net::post(self->stream_.get_executor(), [self, shardPin, result = std::move(result), prometheus, respond]() mutable {
+          self->post([self, shardPin, result = std::move(result), prometheus, respond]() mutable {
             respond(*self, result, prometheus);
           });
         });
@@ -3263,7 +3436,7 @@ private:
     // updateSchema persists (fsync) under the publication mutex, and may
     // create the collection: control-executor work.
     auto shardPin = makeShardPin();
-    node_.getControlExecutor().enqueue([self = shared_from_this(), state, shardPin, mode, wait, target = LuxirNode::target(tenant_, coll)] {
+    enqueue(node_.getControlExecutor(), [self = shared_from_this(), state, shardPin, mode, wait, target = LuxirNode::target(tenant_, coll)] {
       try {
         auto collection = self->node_.getOrCreateCollection(target);
         auto newSchema = collection->updateSchema(state->def, mode);
@@ -3615,7 +3788,7 @@ private:
     // backpressure, a barrier or a commit issues no read and waits untimed.
     waitOnClient(ClientWait::BODY);
     http::async_read_some(stream_, buffer_, *parser_,
-        beast::bind_front_handler(&HttpSession::onStreamBodyRead, shared_from_this()));
+        handler(&HttpSession::onStreamBodyRead));
   }
 
   void onStreamBodyRead(beast::error_code ec, std::size_t) {
@@ -3878,6 +4051,10 @@ private:
                                state->batch->collectionName + "' is closed"});
       return false;
     }
+    if (auto rejected = node_.getMemoryPressure().admit(MemoryPressure::Work::UPDATE_BATCH)) {
+      failStreamingUpdate(std::move(*rejected));
+      return false;
+    }
 
     std::shared_ptr<HttpStreamBatchState> batch(std::move(state->batch));
     state->batch = std::make_unique<HttpStreamBatchState>(state->batchMaxDocs);
@@ -3935,7 +4112,7 @@ private:
   bool nodeAdmissionAvailable(const std::shared_ptr<HttpStreamUpdateState>& state) {
     if (state->nodeAdmissionWaiting) return false;
     auto resume = [self = shared_from_this(), state] {
-      net::post(self->stream_.get_executor(), [self, state] {
+      self->post([self, state] {
         state->nodeAdmissionWaiting = false;
         if (self->streamUpdate_ == state && !state->failed) self->drainStreamRecords();
       });
@@ -4165,7 +4342,7 @@ private:
     }
 
     state->barrierPending = false;
-    net::post(stream_.get_executor(), [self = shared_from_this(), state] {
+    post([self = shared_from_this(), state] {
       if (self->streamUpdate_ == state && !state->failed) self->drainStreamRecords();
     });
   }
@@ -4282,6 +4459,19 @@ private:
       if (!submitPreparedStreamBatch()) return;
     }
     drainStreamRecords();
+  }
+
+  // Shard only, inside a catch block: a batch's completion failed outside the
+  // engine.  Its slot is released and the request fails.
+  void failStreamBatch(const std::shared_ptr<HttpStreamUpdateState>& state, std::uint64_t ordinal) noexcept {
+    // onStreamBatchDone may have removed it before a later step failed.
+    if (auto entry = state->inFlightBatches.find(ordinal); entry != state->inFlightBatches.end()) {
+      state->inFlight--;
+      if (entry->second.indexing) state->indexing--;
+      state->inFlightBatches.erase(entry);
+    }
+    failRequest();
+    if (state->inFlight == 0) state->shardPin.reset();
   }
 
   void onStreamBatchDone(const std::shared_ptr<HttpStreamUpdateState>& state,
@@ -4489,23 +4679,38 @@ private:
         std::shared_ptr<HttpStreamUpdateState> state;
         std::shared_ptr<UrlWriters> writers;
         size_t index;
+        // Reserved before submission, as for a batch.
+        ReservedHandlerAllocator<> completionAllocator;
       public:
         Commit(std::shared_ptr<HttpUpdateState> request, std::shared_ptr<HttpSession> session,
                std::shared_ptr<HttpStreamUpdateState> state, std::shared_ptr<UrlWriters> writers, size_t index)
             : ProtoUpdateMessage(&request->proto), request(std::move(request)), session(std::move(session)),
               state(std::move(state)), writers(std::move(writers)), index(index) {}
-        void done(IndexWriter&) override {
-          auto completed = takeCompletion(session->node_);
+        void done(IndexWriter&) noexcept override {
           auto target = session;
           auto streamState = state;
-          auto collectionName = (*writers)[index].first;
+          auto targets = writers;
+          auto position = index;
+          auto allocator = completionAllocator;
+          std::shared_ptr<Completion> completed;
+          std::exception_ptr failure;
+          try {
+            Signal::emit("httpUrlCommitCompletion");
+            completed = takeCompletion(session->node_);
+          } catch (...) { failure = std::current_exception(); }
           delete this;
-          completed->await(target->node_, [target, streamState, collectionName](auto result) {
-            auto error = result->response.error ? std::optional(api::build::errorInfo(*result->response.error)) : std::nullopt;
-            net::post(target->stream_.get_executor(), [target, streamState, collectionName, result, error]() mutable {
-              target->onUrlCommitDone(streamState, collectionName, result->commit, {result->response.replicas, result->response.bucket}, std::move(error));
+          try {
+            target->postCompletion(allocator, [target, streamState, targets, position, allocator, completed, failure] {
+              if (failure) std::rethrow_exception(failure);
+              completed->await(target->node_, [target, streamState, targets, position, allocator](auto result) {
+                target->postCompletion(allocator, [target, streamState, targets, position, result] {
+                  auto error = result->response.error ? std::optional(api::build::errorInfo(*result->response.error)) : std::nullopt;
+                  target->onUrlCommitDone(streamState, (*targets)[position].first, result->commit,
+                                          {result->response.replicas, result->response.bucket}, std::move(error));
+                });
+              }, target->waitCancellation.get_token());
             });
-          }, target->waitCancellation.get_token());
+          } catch (...) { LOG_ERROR("URL commit completion handoff failed"); }
         }
       };
       auto message = std::make_unique<Commit>(std::move(request), shared_from_this(), state, writers, index);
@@ -4519,7 +4724,7 @@ private:
       } catch (...) { delete msg; throw; }
     } catch (...) {
       auto error = currentExceptionInfo(ErrorKind::INTERNAL);
-      net::post(stream_.get_executor(), [self = shared_from_this(), state, writers, index, error] {
+      post([self = shared_from_this(), state, writers, index, error] {
         self->onUrlCommitDone(state, (*writers)[index].first, {}, {}, error);
       });
     }
@@ -4560,7 +4765,7 @@ private:
       startStreamingHeader();
       writeOutstanding_ = true;
       http::async_write_header(stream_, *sr_,
-          beast::bind_front_handler(&HttpSession::onHeaderWritten, shared_from_this()));
+          handler(&HttpSession::onHeaderWritten));
       return;
     }
     if (!pendingQ_.empty()) {
@@ -4577,19 +4782,19 @@ private:
         chunkLastSent_ = true;
         writeOutstanding_ = true;
         net::async_write(stream_, http::make_chunk_last(),
-            beast::bind_front_handler(&HttpSession::onChunkLastWritten, shared_from_this()));
+            handler(&HttpSession::onChunkLastWritten));
         return;
       }
       writeOutstanding_ = true;
       net::async_write(stream_, http::make_chunk(net::buffer(inflightLine_)),
-          beast::bind_front_handler(&HttpSession::onChunkWritten, shared_from_this()));
+          handler(&HttpSession::onChunkWritten));
       return;
     }
     if (lastSeen_ && !chunkLastSent_) {
       chunkLastSent_ = true;
       writeOutstanding_ = true;
       net::async_write(stream_, http::make_chunk_last(),
-          beast::bind_front_handler(&HttpSession::onChunkLastWritten, shared_from_this()));
+          handler(&HttpSession::onChunkLastWritten));
     }
   }
 
@@ -4700,23 +4905,30 @@ private:
 
   // --- one-shot (non-streaming) responses: health, 404, 400 -----------------
 
-  void respondJson(http::status status, std::string compact) {
-    respondSimple(status, "application/json", finishJson(std::move(compact)));
+  void respondJson(http::status status, std::string compact, int retryAfter = 0) {
+    respondSimple(status, "application/json", finishJson(std::move(compact)), false, retryAfter);
   }
 
-  void respondSimple(http::status status, std::string_view contentType, std::string body, bool head = false) {
+  // retryAfter > 0 adds a Retry-After header (seconds) to a refusal the client
+  // should retry: see retryAfterSeconds().
+  void respondSimple(http::status status, std::string_view contentType, std::string body, bool head = false,
+                     int retryAfter = 0) {
     stopWaitDisconnect();
     if ((unsigned)status >= 400) metricError();
     metrics->add(MetricTransportCounter::SENT_BYTES, MetricTransport::HTTP, body.size());
     auto resp = std::make_shared<http::response<http::string_body>>(status, httpVersion_);
     resp->set(http::field::server, "luxir");
     resp->set(http::field::content_type, contentType);
-    if (retryAfter_) resp->set(http::field::retry_after, "1");
+    // A refusal the client should retry: a code with a retry hint
+    // (retryAfterSeconds), or a flagged response (retryAfter_), which waits 1s.
+    if (retryAfter_ && retryAfter <= 0) retryAfter = 1;
     retryAfter_ = false;
+    if (retryAfter > 0) resp->set(http::field::retry_after, std::to_string(retryAfter));
     resp->keep_alive(keepAlive_);
     resp->body() = std::move(body);
     resp->prepare_payload();
-    auto done = [self = shared_from_this(), resp](beast::error_code ec, std::size_t) {
+    outputStarted_ = true;
+    auto done = guarded([self = shared_from_this(), resp](beast::error_code ec, std::size_t) {
       if (ec) {
         if (self->terminalStreamingFailure_) self->doTerminalStreamingClose();
         else self->doClose();
@@ -4726,10 +4938,11 @@ private:
       if (resp->keep_alive()) self->doRead();
       else if (self->terminalStreamingFailure_) self->doTerminalStreamingClose();
       else self->doClose();
-    };
+    });
     if (head) {
       auto serializer = std::make_shared<http::response_serializer<http::string_body>>(*resp);
-      http::async_write_header(stream_, *serializer, [serializer, done](beast::error_code ec, size_t bytes) { done(ec, bytes); });
+      http::async_write_header(stream_, *serializer,
+          [serializer, done](beast::error_code ec, size_t bytes) mutable { done(ec, bytes); });
     } else http::async_write(stream_, *resp, std::move(done));
   }
 
@@ -4739,9 +4952,18 @@ private:
   void respondError(const ErrorInfo& info) { respondError(info, requestId_); }
   void respondError(const ErrorInfo& info, std::string_view requestId, bool head = false) {
     metricError(info.kind);
+    // Rejections are logged where they are made; an internal failure gets one
+    // line with the request's context.
+    if ((info.kind == ErrorKind::INTERNAL || info.kind == ErrorKind::UNKNOWN) && !errorLogged_) {
+      auto context = errorContext();
+      context.requestId = requestId;
+      logError(info, context);
+      errorLogged_ = true;
+    }
     // Update admission is transient load: say when to come back.
     if (info.code == kTooManyUpdates) retryAfter_ = true;
-    respondSimple(httpStatusFor(info), "application/json", finishJson(renderErrorBody(info, requestId)), head);
+    respondSimple(httpStatusFor(info), "application/json", finishJson(renderErrorBody(info, requestId)), head,
+                  retryAfterSeconds(info.code));
   }
   // An unread body cannot be reused as the next request. Answer, then close.
   void respondBeforeBodyError(const ErrorInfo& info) {
@@ -4813,13 +5035,13 @@ void HttpSession::run() {
   }
   if (!stream_.isTls()) {
     net::post(stream_.get_executor(),
-        beast::bind_front_handler(&HttpSession::doRead, shared_from_this()));
+        handler(&HttpSession::doRead));
     return;
   }
   // A client that connects and never finishes the handshake must not hold the
   // connection open; the request reads that follow set no deadline of their own.
   stream_.expires_after(std::chrono::seconds(30));
-  net::post(stream_.get_executor(), [self = shared_from_this()] {
+  post([self = shared_from_this()] {
     self->stream_.async_server_handshake([self](beast::error_code ec) {
       self->stream_.expires_never();
       if (ec) {
@@ -4849,7 +5071,8 @@ SearchRequest::ReplyStatus HttpSearchRequest::reply(SearchResponse& response) {
     } else if (response.proto.error && !outputCommitted) {
       auto info = api::build::errorInfo(*response.proto.error);
       session->respondErrorFromEngine(httpStatusFor(info),
-          renderSearchResponseBody(response.proto, requestState->proto.json_shorthand, jsonOptions));
+          renderSearchResponseBody(response.proto, requestState->proto.json_shorthand, jsonOptions),
+          retryAfterSeconds(info.code));
     } else {
       int64_t queued = session->enqueueJson(
           renderSearchResponseBody(response.proto, requestState->proto.json_shorthand, jsonOptions), last);
@@ -4857,6 +5080,7 @@ SearchRequest::ReplyStatus HttpSearchRequest::reply(SearchResponse& response) {
       if (queued > session->highWater()) { session->metricPause(); status = ReplyStatus::PAUSE; }
     }
   } catch (...) {
+    status = ReplyStatus::CANCEL;
     failDelivery(response);
   }
   if (last) {
@@ -4885,7 +5109,8 @@ SearchRequest::ReplyStatus HttpSearchRequest::replyDocs(SearchResponse& response
       } else {
         ErrorInfo info = luxir::api::build::errorInfo(*response.proto.error);
         session->respondErrorFromEngine(httpStatusFor(info),
-            renderSearchResponseBody(response.proto, requestState->proto.json_shorthand, jsonOptions));
+            renderSearchResponseBody(response.proto, requestState->proto.json_shorthand, jsonOptions),
+            retryAfterSeconds(info.code));
       }
     } else {
       // Document bodies are a pure function of the batch: render them OUTSIDE
@@ -4924,6 +5149,7 @@ SearchRequest::ReplyStatus HttpSearchRequest::replyDocs(SearchResponse& response
       }
     }
   } catch (...) {
+    status = ReplyStatus::CANCEL;
     failDelivery(response);
   }
   if (last) {
@@ -4946,6 +5172,21 @@ void HttpSearchRequest::failDelivery(const SearchResponse& response) noexcept {
   } catch (...) {
     try { session->abortStream(); } catch (...) {}
   }
+}
+
+void HttpSearchRequest::failDelivery() noexcept {
+  if (!failurePosted.exchange(true)) {
+    try {
+      auto failure = std::current_exception();
+      if (!failure) failure = std::make_exception_ptr(std::runtime_error("search response could not be delivered"));
+      session->postCompletion(failureAllocator, [target = session, pin = shardPin, failure] {
+        std::rethrow_exception(failure);
+      });
+    } catch (...) {
+      try { session->abortStream(); } catch (...) {}
+    }
+  }
+  done();
 }
 
 void HttpSearchRequest::resumeWhenDrained(std::function<void()> resume) {
@@ -5033,7 +5274,7 @@ void HttpServer::start() {
   // linger and can be spawned again by a later assignment.
   acceptThread = std::thread([this] {
     nameThisThread("luxir_accept");
-    acceptIoc.run();
+    runHttpContext(acceptIoc, "http.accept");
   });
   started = true;
   LOG_INFO("HTTP server listening on {}:{} ({}{}, max {} connections)", host, port_, listenerRoleName(role),
@@ -5048,7 +5289,7 @@ void HttpServer::armReplicationExpiry() {
     if (ec || shutdownRequested.load(std::memory_order_acquire)) return;
     // The guard joins this control task before the accept context can exit.
     auto guard = net::make_work_guard(acceptIoc);
-    node.getControlExecutor().enqueue([this, guard = std::move(guard)] {
+    auto expire = [this, guard = std::move(guard)] {
       try {
         for (const auto& entry : node.collectionEntries()) {
           if (entry.error.empty()) entry.collection->getShard()->getSnapshots().expire();
@@ -5056,9 +5297,15 @@ void HttpServer::armReplicationExpiry() {
         node.getReplication().expire();
         node.collections().expireRetirements();
         Signal::emit("replicationExpiryTick");
-      } catch (const std::exception& e) { LOG_WARN("Replication expiry failed: {}", e.what()); }
-      net::post(acceptIoc, [this, guard] { armReplicationExpiry(); });
-    });
+      } catch (...) { logCurrentException({"replication.expire", {}, {}, {}}); }
+      // Reserved: the expiry timer must re-arm under memory pressure too.
+      net::post(acceptIoc, net::bind_allocator(expiryAllocator, [this, guard] { armReplicationExpiry(); }));
+    };
+    try {
+      node.getControlExecutor().enqueue(expire);  // copies; expire stays valid if this throws
+    } catch (...) {
+      expire();
+    }
   });
 }
 
@@ -5099,10 +5346,11 @@ void HttpServer::spawnShard(std::size_t idx) {
     char name[16];
     snprintf(name, sizeof(name), "luxir_http_%zu", idx);
     nameThisThread(name);
-    shard->ioc.run();
+    runHttpContext(shard->ioc, "http.worker");
     runningShardThreads.fetch_sub(1, std::memory_order_relaxed);
     node.metrics->httpThreads.fetch_sub(1, std::memory_order_relaxed);
-    net::post(acceptIoc, [this, idx] { shardExited(idx); });
+    // Reserved: a runner that cannot report its exit is never joined.
+    net::post(acceptIoc, net::bind_allocator(shard->exitAllocator, [this, idx] { shardExited(idx); }));
   });
 }
 
@@ -5150,19 +5398,29 @@ void HttpServer::doAccept() {
           logAcceptEvent("HTTP connection limit (server.http.max-connections=" +
                          std::to_string(limits.maxConnections) + ") reached; closing new connections");
         } else {
-          shard->activityEpoch.fetch_add(1, std::memory_order_release);
-          shard->liveConnections.fetch_add(1, std::memory_order_release);
-          // Only the accept thread spawns and reaps. joinable() therefore means
-          // spawned and not yet reaped; the runner may already have returned.
-          // shardExited() respawns if this assignment lands in that window.
-          if (!shard->thread.joinable()) spawnShard(idx);
-          // Small request/response exchanges on a keep-alive connection stall
-          // ~40ms per round trip under Nagle + delayed ACK; disable Nagle like
-          // every HTTP server does.  Best-effort: an ec here is not fatal.
-          beast::error_code nde;
-          sock.set_option(tcp::no_delay(true), nde);
-          std::make_shared<HttpSession>(shard, std::move(sock), node, registry,
-                                        streamBufferBytes_, limits, role, tls)->run();
+          try {
+            // Small request/response exchanges on a keep-alive connection stall
+            // ~40ms per round trip under Nagle + delayed ACK; disable Nagle like
+            // every HTTP server does.  Best-effort: an ec here is not fatal.
+            beast::error_code nde;
+            sock.set_option(tcp::no_delay(true), nde);
+            shard->activityEpoch.fetch_add(1, std::memory_order_release);
+            shard->liveConnections.fetch_add(1, std::memory_order_release);
+            std::shared_ptr<HttpSession> session;
+            try {
+              session = std::make_shared<HttpSession>(shard, std::move(sock), node, registry,
+                                                      streamBufferBytes_, limits, role, tls);
+            } catch (...) {
+              // No session owns the count its destructor would release.
+              shard->liveConnections.fetch_sub(1, std::memory_order_release);
+              throw;
+            }
+            // Only the accept thread spawns and reaps. joinable() therefore means
+            // spawned and not yet reaped; the runner may already have returned.
+            // shardExited() respawns if this assignment lands in that window.
+            if (!shard->thread.joinable()) spawnShard(idx);
+            session->run();
+          } catch (...) { logCurrentException({"http.accept", {}, {}, {}}); }
         }
         if (acceptor && acceptor->is_open()) doAccept();
       });

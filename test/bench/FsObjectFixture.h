@@ -17,6 +17,9 @@ namespace luxir::test {
 
 // A frozen FS index underneath the object transport. One timer schedules the
 // delay for each admitted request. Only the local file work uses worker slots.
+// With a bandwidth limit, range reads also share that many bytes per second:
+// each finishes its transfer after the delay and after the ranges admitted
+// before it, holding its slot meanwhile. Whole gets, probes and lists take the delay only.
 class FsObjectFixture final : public ObjectStore {
 public:
   using Clock = std::chrono::steady_clock;
@@ -32,6 +35,7 @@ public:
 private:
   struct Job {
     Event event;
+    Clock::time_point due; // When the local work may start.
     std::move_only_function<void(Event&)> work;
     std::move_only_function<void(std::exception_ptr)> done;
   };
@@ -40,11 +44,13 @@ private:
   const std::filesystem::path base;
   FSDirFactory files;
   const std::chrono::milliseconds delay;
+  const uint64_t bytesPerSecond; // Zero means unlimited.
+  Clock::time_point nextByte;   // When the bandwidth is free again. Under mutex.
   ReadIOPool workers;
   std::mutex mutex;
   std::condition_variable changed;
   std::list<std::unique_ptr<Job>> pending;
-  std::list<std::unique_ptr<Job>> delayed;  // With one fixed delay, admission order is also timer order.
+  std::list<std::unique_ptr<Job>> delayed;  // By due time.
   std::vector<Event> events;
   uint32_t active = 0;
   uint32_t completing = 0;                 // Callbacks may enqueue another request.
@@ -86,15 +92,25 @@ private:
     for (;;) {
       if (stopping) return;
       while (active < slots && !pending.empty()) {
-        pending.front()->event.start = Clock::now();
-        delayed.splice(delayed.end(), pending, pending.begin());
+        auto& job = *pending.front();
+        job.event.start = Clock::now();
+        job.due = job.event.start + delay;
+        if (bytesPerSecond && job.event.operation == RANGE) {
+          auto transfer = std::chrono::duration_cast<Clock::duration>(
+              std::chrono::duration<double>((double)job.event.length / (double)bytesPerSecond));
+          job.due = nextByte = std::max(job.due, nextByte) + transfer;
+        }
+        // Keep due order. Without a bandwidth limit that is admission order, so this stays at the end.
+        auto at = delayed.end();
+        while (at != delayed.begin() && job.due < (*std::prev(at))->due) --at;
+        delayed.splice(at, pending, pending.begin());
         ++active;
       }
       if (delayed.empty()) {
         changed.wait(lock);
         continue;
       }
-      auto due = delayed.front()->event.start + delay;
+      auto due = delayed.front()->due;
       if (Clock::now() < due) {
         changed.wait_until(lock, due);
         continue;
@@ -148,8 +164,8 @@ private:
   }
 
 public:
-  FsObjectFixture(const std::filesystem::path& root, std::chrono::milliseconds delay)
-      : base(std::filesystem::canonical(root)), files(base, true), delay(delay), workers(4),
+  FsObjectFixture(const std::filesystem::path& root, std::chrono::milliseconds delay, uint64_t bytesPerSecond = 0)
+      : base(std::filesystem::canonical(root)), files(base, true), delay(delay), bytesPerSecond(bytesPerSecond), workers(4),
         timer([this] { run(); }) {}
   ~FsObjectFixture() override {
     waitIdle();

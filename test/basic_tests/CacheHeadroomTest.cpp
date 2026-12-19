@@ -88,6 +88,27 @@ TEST_P(CacheHeadroomModes, WarmViewsHaveTheSameIdentityWithNoHeadroomLedgerOrCha
 }
 INSTANTIATE_TEST_SUITE_P(Protection, CacheHeadroomModes, ::testing::Bool());
 
+TEST(CacheHeadroomTest, AStageBorrowsItsRequestsEnrollment) {
+  auto core = std::make_shared<cache::RangeCache>(options());
+  CachedInputFile file(core, source(), {});
+  warm(file);
+  auto pins = std::make_shared<Pins>();
+  ReadScope request(ReadRole::REQUEST, pins);
+  {
+    ReadScope early(ReadScope::Stage{}, request); // Nothing to borrow yet.
+    ASSERT_TRUE(early.tryPin(range(file)));
+    EXPECT_EQ(1u, core->stats().headroomRequests);
+  }
+  ASSERT_TRUE(request.tryPin(range(file)));
+  ReadScope stage(ReadScope::Stage{}, request);
+  auto view = stage.tryPin(range(file, CHUNK, 4));
+  ASSERT_TRUE(view);
+  EXPECT_EQ(request.pin(range(file, CHUNK, 4)).data(), view->data());
+  EXPECT_STREQ("headroom", stage.protection());
+  EXPECT_EQ(1u, core->stats().headroomRequests);
+  EXPECT_EQ(0u, pins->charges);
+}
+
 TEST(CacheHeadroomTest, ColdMaterializationAfterSwitchKeepsTheOriginalTicket) {
   auto core = std::make_shared<cache::RangeCache>(options());
   CachedInputFile file(core, source(), {});

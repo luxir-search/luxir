@@ -725,6 +725,16 @@ inline std::optional<ReadView> tryPinHeadroom(
   return std::nullopt;
 }
 
+[[noreturn, gnu::cold]] void throwForeignExtent(const NodeTable* nodes, const PinFile& file);
+// An enrolled headroom owner's whole pin: the file must belong to its engine and the extent name its size.
+[[gnu::always_inline]] inline std::optional<ReadView> tryPinResident(
+    const NodeTable* nodes, const PinFile& file, const ReadExtent& extent) {
+  if (file.nodes != nodes || extent.fileSize() != file.size) [[unlikely]] throwForeignExtent(nodes, file);
+  if (!extent.length()) return ReadView(file.base + extent.offset(), 0);
+  if (auto* data = residentAddress(file, extent.offset(), extent.end())) return ReadView(data, (size_t)extent.length());
+  return std::nullopt;
+}
+
 // What the facade keeps beside a FileState and a Ledger to use the inline path. Null when the
 // object is not a recorded RangeCache owner. The two must come from the same RangeCache.
 PinFile* pinFile(FileState& state) noexcept;

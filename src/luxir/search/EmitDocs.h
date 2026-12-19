@@ -46,6 +46,7 @@
 #include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/reader/StrColReader.h"
 #include "luxir/reader/TermsEnum.h"
+#include "luxir/schema/Flattened.h"
 #include "luxir/reader/VectorReader.h"
 #include "luxir/search/Collector.h"
 #include "luxir/search/RetrievalBatch.h"
@@ -535,6 +536,38 @@ struct NumericArrayOutput {
   }
 };
 
+// One segment's rows from a cached single-valued int64 column through the
+// dense or sparse ranged path. False leaves them to the whole reader.
+template<class Writer>
+inline bool loadCachedPoints(RetrievalBatch& retrieval, PostingsReader& postings, const DecodedFieldRecord& info,
+                             std::span<RowIndex> rows, std::span<const segdoc> docs, Writer write) {
+  if (RetrievalBatch::cachedNumericPoints(postings, info)) {
+    auto source = retrieval.numericSource(postings, info, rows, docs);
+    if (const auto& views = source.whole) {
+      auto sortedDocs = rows | std::views::transform([docs](auto row) { return docs[row].docId(); });
+      IntColReader::projectDense((*views)[0], (*views)[1], postings.maxDoc(), sortedDocs,
+                                 [&](size_t i, int32_t, int64_t value) { write(rows[i], value); });
+    } else {
+      retrieval.loadNumericPoints(postings, info, rows, docs, source.local, std::move(write));
+    }
+    return true;
+  }
+  if (RetrievalBatch::cachedSparseNumericPoints(postings, info)) {
+    retrieval.loadSparseNumericPoints(postings, info, rows, docs, std::move(write));
+    return true;
+  }
+  return false;
+}
+
+// The same for an int64 column read as per-document arrays.
+template<class Writer>
+inline bool loadCachedArrays(RetrievalBatch& retrieval, PostingsReader& postings, const DecodedFieldRecord& info,
+                             std::span<RowIndex> rows, std::span<const segdoc> docs, Writer writer) {
+  if (!RetrievalBatch::cachedNumericArrays(postings, info)) return false;
+  retrieval.loadNumericArrays(postings, info, rows, docs, std::move(writer));
+  return true;
+}
+
 // The caller finishes the batch and waits before releasing loader resources.
 template <typename Emit, typename Decode = ColumnDecode<Emit>>
 inline void loadNumCol(SearchRequest& req, IndexReader& reader, IndexReader::FieldSegments infos, FieldType& fieldType,
@@ -607,28 +640,13 @@ inline void loadNumCol(SearchRequest& req, IndexReader& reader, IndexReader::Fie
         write(idxSpan[idx], val);
       };
       if constexpr (Cached) {
-        if (RetrievalBatch::cachedNumericPoints(postingsReader, *info)) {
-          auto source = retrieval->numericSource(postingsReader, *info, idxSpan, segDocs);
-          if (const auto& views = source.whole) {
-            IntColReader::projectDense((*views)[0], (*views)[1], postingsReader.maxDoc(), sortedDocs, valHandler);
-          } else {
-            retrieval->loadNumericPoints(postingsReader, *info, idxSpan, segDocs, source.local, std::move(write));
-          }
-          return;
-        }
-        if (RetrievalBatch::cachedSparseNumericPoints(postingsReader, *info)) {
-          retrieval->loadSparseNumericPoints(postingsReader, *info, idxSpan, segDocs, std::move(write));
-          return;
-        }
+        if (loadCachedPoints(*retrieval, postingsReader, *info, idxSpan, segDocs, write)) return;
       }
       IntColReader::getSingleValues(poolGuard.pool(), postingsReader, *info, sortedDocs, valHandler);
     } else {
       if constexpr (Cached) {
-        if (RetrievalBatch::cachedNumericArrays(postingsReader, *info)) {
-          retrieval->loadNumericArrays(postingsReader, *info, idxSpan, segDocs,
-                                       NumericArrayOutput<Emit, Decode>{starget, mtarget, mr, decode});
-          return;
-        }
+        if (loadCachedArrays(*retrieval, postingsReader, *info, idxSpan, segDocs,
+                             NumericArrayOutput<Emit, Decode>{starget, mtarget, mr, decode})) return;
       }
       IntColReader column(postingsReader, *info);
       projectNumericArrayRows(column, idxSpan, segDocs, NumericArrayOutput<Emit, Decode>{starget, mtarget, mr, decode});
@@ -646,17 +664,57 @@ inline void loadNumCol(SearchRequest& req, IndexReader& reader, IndexReader::Fie
 // end omitted. Rows without a value stay unset.
 // There is no typed column arm for intervals; placeBatchColumns moves the
 // column to the row maps when the placement asks for rows.
+template<class Output>
+struct IntervalValues {
+  using Element = int64_t;
+  std::span<luxir::api::Val> target;
+  const RangeFieldType& fieldType;
+  std::pmr::memory_resource& memory;
+  Output output;
+  mutable int64_t min = 0; // The whole reader's pending low end.
+
+  void render(luxir::api::Val& value, int64_t low, int64_t high) const {
+    auto& map = value.kind.emplace<luxir::api::Map>();
+    auto setBound = [&](std::string_view key, int64_t encoded) {
+      auto* bound = build::mapSlot<luxir::api::Val>(map.fields, 2, key, memory);
+      if (fieldType.elementType() == FieldType::DOUBLE) bound->kind = sortableInt64ToDouble(encoded);
+      else bound->kind = encoded;
+      renderValue(*bound, output);
+    };
+    auto domain = fieldType.domainBounds();
+    if (low != domain.lo) setBound("gte", low);
+    if (high != domain.hi) setBound("lte", high);
+  }
+
+  // Single-valued: the doc's first pair is its interval.
+  void writeDirect(size_t row, int64_t value, int64_t offset, int64_t) const {
+    if (offset == 0) min = value;
+    else if (offset == 1) render(target[row], min, value);
+  }
+
+  Element* allocate(size_t count) const {
+    std::span<const Element> unpublished;
+    return build::allocArray(unpublished, count, memory);
+  }
+  void write(Element* values, size_t offset, std::span<const int64_t> raw) const {
+    std::ranges::copy(raw, values + offset);
+  }
+  void publish(size_t row, const Element* values, size_t count) const {
+    if (count >= 2) render(target[row], values[0], values[1]);
+  }
+};
+
 inline void loadRangeVals(SearchRequest& req, IndexReader& reader, IndexReader::FieldSegments infos,
                           RangeFieldType& fieldType, uint64_t flags, std::span<const segdoc> segDocs,
                           SegmentRuns runs, luxir::api::Column& fieldCol,
-                          FieldLoaders* loaders, std::pmr::memory_resource& mr)
+                          FieldLoaders* loaders, std::pmr::memory_resource& mr, RetrievalBatch* retrieval)
 {
   auto& col = fieldCol.kind.emplace<luxir::api::ColVal>();
   if (segDocs.empty()) return;
   auto* vals = build::allocArray(col.v, segDocs.size(), mr);
   std::span<luxir::api::Val> target(vals, segDocs.size());
   withNatureOutput(fieldType.element->valueNature(), flags, mr, [&] { return fieldType.name(); }, [&](auto output) {
-    addFieldLoader(loaders, runs, [&req, &reader, infos, &fieldType, segDocs, target, &mr, output](std::span<RowIndex> idxSpan) {
+    addFieldLoader(loaders, runs, [&req, &reader, infos, &fieldType, segDocs, target, &mr, output, retrieval](std::span<RowIndex> idxSpan) {
       auto sortedSegDocs = idxSpan | std::views::transform([&segDocs](auto idx) { return segDocs[idx]; });
       auto segNum = sortedSegDocs[0].segment();
       auto sortedDocs = sortedSegDocs | std::views::transform([](const auto& sd) { return sd.docId(); });
@@ -665,29 +723,16 @@ inline void loadRangeVals(SearchRequest& req, IndexReader& reader, IndexReader::
       if (!number) return;
 
       auto& postingsReader = reader.segments()[segNum].postingsReader();
+      IntervalValues<decltype(output)> values{target, fieldType, mr, output};
+      // Every interval column has end-value ranks, so it always reads as arrays.
+      if (retrieval && loadCachedArrays(*retrieval, postingsReader, *info, idxSpan, segDocs, values)) return;
       auto poolGuard = MemPool::threadLocalPoolGuard();
-      bool isDouble = fieldType.elementType() == FieldType::DOUBLE;
-      auto setBound = [&](luxir::api::Map& map, std::string_view key, int64_t encoded) {
-        auto* bound = build::mapSlot<luxir::api::Val>(map.fields, 2, key, mr);
-        if (isDouble) bound->kind = sortableInt64ToDouble(encoded);
-        else bound->kind = encoded;
-        renderValue(*bound, output);
-      };
-      int64_t min = 0;
-      auto valHandler = [&](size_t idx, int32_t doc, int64_t val, int64_t valIdx, int64_t numValues) {
-        assert(segDocs[idxSpan[idx]].docId() == doc);
-        unused(doc, numValues);
-        if (valIdx == 0) {
-          min = val;
-        } else if (valIdx == 1) {
-          // Single-valued: the doc's first pair is its interval.
-          auto& map = target[idxSpan[idx]].kind.emplace<luxir::api::Map>();
-          auto domain = fieldType.domainBounds();
-          if (min != domain.lo) setBound(map, "gte", min);
-          if (val != domain.hi) setBound(map, "lte", val);
-        }
-      };
-      IntColReader::getValues(poolGuard.pool(), postingsReader, *info, sortedDocs, valHandler);
+      IntColReader::getValues(poolGuard.pool(), postingsReader, *info, sortedDocs,
+          [&](size_t idx, int32_t doc, int64_t val, int64_t valIdx, int64_t numValues) {
+            assert(segDocs[idxSpan[idx]].docId() == doc);
+            unused(doc);
+            values.writeDirect(idxSpan[idx], val, valIdx, numValues);
+          });
     });
   });
 }
@@ -697,17 +742,50 @@ inline void loadRangeVals(SearchRequest& req, IndexReader& reader, IndexReader::
 // [lon, lat] and a multi-valued one [[lon, lat], ...], by the field's
 // cardinality rather than the document's point count. A missing document
 // leaves the kind unset.
+struct GeoPointValues {
+  using Element = luxir::api::Val;
+  std::span<luxir::api::Val> target;
+  std::pmr::memory_resource& memory;
+
+  void render(luxir::api::Val& point, int64_t value) const {
+    double* lonLat = build::allocArray(point.kind.emplace<luxir::api::ArrDouble>().v, 2, memory);
+    lonLat[0] = geo::decodeLongitude(geo::unpackLongitude(value));
+    lonLat[1] = geo::decodeLatitude(geo::unpackLatitude(value));
+  }
+
+  // Single-valued rows.
+  void operator()(RowIndex row, int64_t value) const { render(target[row], value); }
+
+  void writeDirect(size_t row, int64_t value, int64_t offset, int64_t count) const {
+    auto& points = target[row];
+    if (offset == 0) build::allocArray(points.kind.emplace<luxir::api::ArrVal>().v, (size_t)count, memory);
+    auto& array = std::get<luxir::api::ArrVal>(points.kind);
+    render(const_cast<luxir::api::Val&>(array.v[(size_t)offset]), value);
+  }
+
+  Element* allocate(size_t count) const {
+    std::span<const Element> unpublished;
+    return build::allocArray(unpublished, count, memory);
+  }
+  void write(Element* values, size_t offset, std::span<const int64_t> raw) const {
+    for (auto value : raw) render(values[offset++], value);
+  }
+  void publish(size_t row, const Element* values, size_t count) const {
+    if (count) target[row].kind.emplace<luxir::api::ArrVal>().v = std::span(values, count);
+  }
+};
+
 inline void loadGeoCol(SearchRequest& req, IndexReader& reader, IndexReader::FieldSegments infos, FieldType& fieldType,
                        std::span<const segdoc> segDocs, SegmentRuns runs,
                        luxir::api::Column& fieldCol,
-                       FieldLoaders* loaders, std::pmr::memory_resource& mr)
+                       FieldLoaders* loaders, std::pmr::memory_resource& mr, RetrievalBatch* retrieval)
 {
   auto columnSize = segDocs.size();
   if (columnSize == 0) return;
   auto& geoCol = fieldCol.kind.emplace<luxir::api::ColVal>();
   std::span<luxir::api::Val> target(build::allocArray(geoCol.v, columnSize, mr), columnSize);
   bool multi = fieldType.multiValued();
-  addFieldLoader(loaders, runs, [&req, &reader, infos, segDocs, target, multi, &mr](std::span<RowIndex> idxSpan) {
+  addFieldLoader(loaders, runs, [&req, &reader, infos, segDocs, target, multi, &mr, retrieval](std::span<RowIndex> idxSpan) {
     auto sortedSegDocs = idxSpan | std::views::transform([&segDocs](auto idx) { return segDocs[idx]; });
     auto segNum = sortedSegDocs[0].segment();
     auto sortedDocs = sortedSegDocs | std::views::transform([](const auto& sd) { return sd.docId(); });
@@ -715,23 +793,19 @@ inline void loadGeoCol(SearchRequest& req, IndexReader& reader, IndexReader::Fie
     const auto* number = info ? info->numberColumn() : nullptr;
     if (!number) return;
     auto& postingsReader = reader.segments()[segNum].postingsReader();
+    GeoPointValues values{target, mr};
+    if (retrieval) {
+      if (multi ? loadCachedArrays(*retrieval, postingsReader, *info, idxSpan, segDocs, values)
+                : loadCachedPoints(*retrieval, postingsReader, *info, idxSpan, segDocs, values)) return;
+    }
     auto poolGuard = MemPool::threadLocalPoolGuard();
-    luxir::api::Val* points = nullptr;
-    auto valHandler = [&](size_t idx, int32_t doc, int64_t val, int64_t valIdx, int64_t numValues) {
-      assert(segDocs[idxSpan[idx]].docId() == doc);
-      unused(doc);
-      luxir::api::Val* point = &target[idxSpan[idx]];
-      if (multi) {
-        if (valIdx == 0) {
-          points = build::allocArray(point->kind.emplace<luxir::api::ArrVal>().v, (size_t)numValues, mr);
-        }
-        point = points + valIdx;
-      }
-      double* lonLat = build::allocArray(point->kind.emplace<luxir::api::ArrDouble>().v, 2, mr);
-      lonLat[0] = geo::decodeLongitude(geo::unpackLongitude(val));
-      lonLat[1] = geo::decodeLatitude(geo::unpackLatitude(val));
-    };
-    IntColReader::getValues(poolGuard.pool(), postingsReader, *info, sortedDocs, valHandler);
+    IntColReader::getValues(poolGuard.pool(), postingsReader, *info, sortedDocs,
+        [&](size_t idx, int32_t doc, int64_t val, int64_t valIdx, int64_t numValues) {
+          assert(segDocs[idxSpan[idx]].docId() == doc);
+          unused(doc);
+          if (multi) values.writeDirect(idxSpan[idx], val, valIdx, numValues);
+          else values(idxSpan[idx], val);
+        });
   });
 }
 
@@ -1221,6 +1295,37 @@ inline size_t missingSlotBytes(const luxir::api::Column& col) {
   }, col.kind);
 }
 
+// A flattened field returns its object, not its stored values or terms:
+// after the loads, replace each flattened field's string column with a
+// Column.col_val holding the object each document's values describe (unset =
+// missing), so placeBatchColumns handles ROWS, COLUMNS and ADAPTIVE as for any
+// value column. columnFields and columnPresent are as for placeBatchColumns; a
+// replaced column's tracker is cleared, since col_val presence is its set oneof.
+inline void finishFlattenedColumns(std::span<const ReturnField* const> columnFields,
+                                   std::span<const uint8_t*> columnPresent,
+                                   SearchResponse::ColumnsType& columns,
+                                   std::pmr::memory_resource& mr)
+{
+  using Pair = std::pair<std::string_view, luxir::api::Column>;
+  auto* arr = const_cast<Pair*>(columns.data());
+  size_t count = std::min(columns.size(), columnFields.size());
+  for (size_t i = 0; i < count; i++) {
+    const ReturnField& rf = *columnFields[i];
+    if (rf.kind != ReturnField::Kind::PHYSICAL || !flattenedType(rf.fieldType)) continue;
+    luxir::api::Column& col = arr[i].second;
+    // Flattened fields are always multi-valued: their values load as ArrArrStr.
+    auto* c = std::get_if<luxir::api::ArrArrStr>(&col.kind);
+    if (c == nullptr) continue;
+    std::span<const luxir::api::Val> vals;
+    luxir::api::Val* out = build::allocArray(vals, c->v.size(), mr);
+    for (size_t r = 0; r < c->v.size(); r++) {
+      if (!c->v[r].v.empty()) out[r] = flattened::retrieved(c->v[r].v, mr);
+    }
+    col.kind.emplace<luxir::api::ColVal>().v = vals;
+    columnPresent[i] = nullptr;
+  }
+}
+
 // Settle one batch's placement after finishPendingCols.  columnFields[i] is
 // the ReturnField behind response column i and columnPresent[i] its slot
 // tracker (null when untracked, see forEachPresent); later columns (_score_)
@@ -1507,9 +1612,10 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
           loadNumCol<ColEmit<double>>(req, sourceReader, rf.infos, fieldType, sourceDocs, runs, outputColumn(), pendingLoaders, pendingCols, mr, retrieval);
         } else if (fieldType.type() == FieldType::INTERVAL) {
           loadRangeVals(req, sourceReader, rf.infos, (RangeFieldType&)fieldType, flags, sourceDocs, runs,
-                        outputColumn(), pendingLoaders, mr);
+                        outputColumn(), pendingLoaders, mr, retrieval);
         } else if (fieldType.type() == FieldType::GEO_POINT) {
-          loadGeoCol(req, sourceReader, rf.infos, fieldType, sourceDocs, runs, outputColumn(), pendingLoaders, mr);
+          loadGeoCol(req, sourceReader, rf.infos, fieldType, sourceDocs, runs, outputColumn(), pendingLoaders, mr,
+                     retrieval);
         } else {
           withNatureOutput<int64_t>(fieldType.valueNature(), flags, mr, [field] { return field; }, [&](auto output) {
             using Emit = ColEmit<decltype(output(int64_t{}))>;
@@ -1676,6 +1782,7 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
   // exact sentinels for its presence checks.)
   batch.reset();
   finishPendingCols(pendingCols);
+  finishFlattenedColumns(columnFields, columnPresent, docListProto.columns, mr);
   placeBatchColumns(placement, columnFields, columnPresent, docListProto.columns, rowColumns,
                     (size_t)columnSize, scoreRows, columnFate, rowCaps, mr);
 

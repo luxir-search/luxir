@@ -3,6 +3,7 @@
 #pragma once
 
 #include <memory>
+#include <string>
 #include "CacheOptions.h"
 #include "luxir/store/CacheCore.h"
 
@@ -33,9 +34,12 @@ public:
   RangeCache(const RangeCache&) = delete;
   RangeCache& operator=(const RangeCache&) = delete;
   uint64_t dataCapacity() const noexcept override;
+  uint64_t readThroughBytes(FileState& file) const noexcept override;
 
   ScopeOwner* admit(const std::shared_ptr<CacheCore>& self, ReadRole role,
       const std::shared_ptr<PinAccount>& account) override;
+  ScopeOwner* admitInto(const std::shared_ptr<CacheCore>& self, ReadRole role,
+      const std::shared_ptr<PinAccount>& account, ReadOwnerStorage& storage) override;
 
   // One state per identity for as long as a handle, a ledger record or a read in flight retains it:
   // an open in that time returns the same state, also when no handle was left, and must agree on
@@ -69,5 +73,15 @@ public:
   // Which of the account buckets an account falls in, for tests that need accounts to share one.
   static size_t accountBucket(const PinAccount* account) noexcept;
 };
+
+// Each open cached file reserves address space the size of the file. MAP_NORESERVE keeps that free
+// of commit charge under heuristic overcommit, and cgroup memory limits count only the pages reads
+// fill. Two host settings count the reservation itself, and then opening a large index fails with
+// ENOMEM: strict overcommit (vm.overcommit_memory=2), and an address space limit (RLIMIT_AS). Says
+// which of them applies, or nothing when neither does. overcommitMode is -1 when unknown;
+// addressSpaceBytes is UINT64_MAX when unlimited.
+std::string reservationLimits(int overcommitMode, uint64_t addressSpaceBytes);
+// The same for this process, from /proc/sys/vm/overcommit_memory and getrlimit(RLIMIT_AS).
+std::string reservationLimits();
 
 } // namespace luxir::cache

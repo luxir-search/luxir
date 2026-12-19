@@ -144,8 +144,66 @@ The index and its authoritative metadata live in the bucket.
 An ordinary commit returns after the conditional STATE update. Search the
 prefix from an independent read-only node after it refreshes. Set
 `store.retention-ms` on the writer at least as high as the readers' retention.
-This slice limits each physical segment file to 8 MiB. The credentials need
-conditional writes and delete permissions in addition to read and list.
+Segment files can grow to 5 TiB. Up to 8 MiB, each file takes one conditional
+PUT. Above that, each file takes one Begin request, one PUT per part, and one
+conditional Complete request. Through 8,000 MiB, a multipart file takes its
+size divided by 8 MiB rounded up, plus two requests. A 16 MiB file takes four
+requests and a 24 MiB file takes five. Larger parts step up to 32, 128, 512
+and 768 MiB. A 5 TiB file takes 9,944 requests. Retries and readback after
+an uncertain reply can add requests. Manifest and STATE writes are separate.
+
+`s3.upload-max-age-ms` defaults to 900000 (15 minutes). The oldest multipart
+Begin on an indexing buffer sets its flush deadline. An idle buffer flushes
+when due, and a busy one checks at batch release. Subsequent writes keep the
+original deadline. The age starts a flush and leaves publication to the
+commit path.
+
+Set `s3.merge-tail-bytes` to adjust the per-merge stream limit (default 128 MiB).
+The option controls parallelism. Node stats and Prometheus gauges report
+current and peak retained tail bytes and upload flight bytes.
+
+Set `--store.option s3.merge-stage-bytes=4GiB` on a direct writer to let
+merges copy all numbered input files to local scratch and read them through
+mmap. The default of zero uses the range cache. The allowance is shared by
+the node. Leave disk space for sort and postings spills and other scratch
+users. Use a disk-backed scratch path. On tmpfs, staged files can consume RAM
+outside the indexing budget, so leave this option at zero there.
+
+An automatic merge defers when another merge holds the allowance and retries
+selection after a short delay. A forced merge uses the cache in that case.
+Inputs larger than the allowance and insufficient scratch or copy RAM also
+use the cache. Node stats and Prometheus report reservations, copy work,
+fallbacks, and deferrals. A restart clears abandoned private staging files.
+Merge selection can still read through the range cache before staging begins.
+
+With a full copy grant, each numbered input uses one HEAD and an 8 MiB GET
+per range, with up to four ranges in flight. Set `s3.timeout-ms` for the
+slowest expected transfer including queueing and retries. At 0.5 MiB/s
+aggregate, four 8 MiB ranges need 64 seconds before queueing. The default
+60-second timeout can expire and a later merge retry can download bytes again.
+
+When an automatic merge fails because the bucket did not answer within the
+retry budget, on its output files or on the reads that feed it, the writer
+keeps the inputs and holds all of its automatic merges for 30 seconds before
+it selects again. Each further failure doubles the hold, up to 300 seconds,
+and a successful automatic merge ends it. The merge failure log line carries
+`automatic_store_retry=true`. A forced merge does not wait and reports its
+own error. A clean 403 on an automatic merge's upload initiation parks those
+inputs until they change or the writer reopens.
+
+Give the writer `s3:AbortMultipartUpload` as well as the permissions for
+conditional writes, reads, listing and deletion. Configure an S3
+`AbortIncompleteMultipartUpload` lifecycle rule for the writer's prefix.
+Set it to at least one day and longer than the slowest expected full write
+from Begin to Complete, plus margin. A crash can leave uncompleted parts
+that consume storage until the rule aborts the upload. If Begin succeeds but
+the client gets no upload ID, the AbortIncompleteMultipartUpload rule also
+cleans up that empty upload. A file completed before
+the crash is a normal object. A later writer claim can sweep unreferenced
+files from older epochs. [AWS multipart permissions](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html) and [AWS incomplete-upload lifecycle rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html).
+
+Segment backlog can grow when indexing outpaces the bucket. Direct writing
+does not support takeover by a different node ID or periodic orphan collection.
 
 ### Bucket sync (experimental)
 
@@ -200,7 +258,9 @@ a prefix that another writer has used.
 
 Set an S3 lifecycle rule with `AbortIncompleteMultipartUpload` for the sync
 prefix, for example after seven days. A process crash can leave incomplete parts
-that consume storage until the rule aborts the upload. Set the age longer than
+that consume storage until the rule aborts the upload. If Begin succeeds but
+the client gets no upload ID, the AbortIncompleteMultipartUpload rule also
+cleans up that empty upload. Set the age longer than
 a normal upload of the largest expected file.
 
 ### Opt-in range cache
@@ -251,6 +311,16 @@ whole parts, and persistent readers retain catalogs, dictionaries and overlays.
 Choose a cap large enough for those owners plus simultaneous requests and fill
 bookkeeping. Unpinned chunks can be evicted; pinned chunks cannot. A whole part
 larger than available capacity fails rather than bypassing the cache.
+
+Each open cached file reserves address space the size of the file. Only the
+chunks that reads fill use memory, and cgroup memory limits count only those.
+Two host settings count the reservation itself: strict overcommit
+(`vm.overcommit_memory=2`) charges it to the commit limit, and an address space
+limit (`RLIMIT_AS`: `ulimit -v`, or `LimitAS=` under systemd) caps the sum of
+the open files' sizes. With either, opening an index file larger than they
+allow fails with ENOMEM, and the error names the setting. Run a node with the
+cache layer under `vm.overcommit_memory` 0 (the default) or 1 and with no
+address space limit. The layer logs a warning at startup when either is set.
 
 `--store.option cache.merge-gap-bytes=1MiB` makes one read stretch across a
 gap of chunks nobody asked for to reach the next missing run, whatever it
@@ -706,8 +776,32 @@ curl http://localhost:9400/health
 {"status":"ok"}
 ```
 
-gRPC registers the standard health service. The current HTTP check is process
-liveness, not a deep read/write check of every collection or storage device.
+gRPC registers the standard health service. `/health` is process liveness, not
+a deep read/write check of every collection or storage device.
+
+### Readiness and load balancers
+
+`GET /ready` says whether a load balancer should send this node traffic: 200
+when ready, 503 with a `reason` when not. Point load balancers and Kubernetes
+readiness probes at it, and keep liveness probes on `/health`: restarting a
+follower that is catching up only delays it.
+
+A writer opens its collections before it listens, so it is ready as soon as it
+answers. A [follower](replication.md) is ready once it has read its source's
+catalog and installed, for every collection listed there, at least the commit
+the catalog announced. It does not wait for a collection the source reports
+unavailable or one whose sync failed three times. A follower restarted while
+its source is unreachable is ready on its installed copies. Once ready, a node
+stays ready until it exits: replication lag and failed collections are visible
+in [replication status](replication.md#diagnose-status) and statistics, and do
+not take the node out of rotation.
+
+```yaml
+livenessProbe:
+  httpGet: {path: /health, port: 9400}
+readinessProbe:
+  httpGet: {path: /ready, port: 9400}
+```
 
 Operational statistics and Prometheus metrics are described in
 [Stats and monitoring](#stats-and-monitoring).
@@ -782,8 +876,9 @@ Set log verbosity with:
 ```
 
 Valid spdlog levels include `trace`, `debug`, `info`, `warn`, `error`, and
-`critical` (release builds compile `trace` out). Startup logs include the
-loaded time-zone database version and the logging settings.
+`critical` (release builds compile `trace` out). Any other value fails
+startup instead of disabling diagnostics. Startup logs include the loaded
+time-zone database version and the logging settings.
 
 ### Log format
 
@@ -794,6 +889,10 @@ level, the thread id and the source location:
 2026-11-12T18:04:31.120488Z warning T4182 SearchRequest.cpp:180 slow search: tenant='t0' collection='logs' ...
 ```
 
+Newlines, other control characters and backslashes in the message are escaped
+(`\n`, `\x1b`, `\\`), so every record, including a stack trace or a value a
+client sent, is one physical line.
+
 `--log.format=json` writes one JSON object per line instead, for log
 collectors:
 
@@ -802,6 +901,16 @@ collectors:
 ```
 
 `--log.level` is an alias of `--log-level`.
+
+### Request failures
+
+A failed request logs one line with its `operation` (the HTTP target or gRPC
+method), `tenant`, `collection`, `request_id` and error `code`, where known.
+Internal failures are errors; rejected requests and resource limits are
+warnings, rate-limited like the lines below. An internal error's client-facing
+message carries a reference (`internal error (ref ...)`); the line with the
+full text logs the same reference. A server that cannot bind its port, or
+start its workers, exits with a nonzero status.
 
 ### Operational logs
 
@@ -864,7 +973,7 @@ sampling.
 
 | Parameter | Adds | Cost |
 | --- | --- | --- |
-| (default, node scope) | `service`: request, search, ingest and background activity and latency; `memory`: indexing RAM budget, draining, pending-merge and retained delete bytes, RAM storage, field metadata, jemalloc and its arenas, configured budgets. | Atomic loads and one allocator statistics read. |
+| (default, node scope) | `service`: request, search, ingest and background activity and latency; `memory`: indexing RAM budget, draining, pending-merge and retained delete bytes, RAM storage, field metadata, jemalloc and its arenas, configured budgets, memory pressure state and rejections, node-wide tracked search memory. | Atomic loads and one allocator statistics read. |
 | `collections=true` | `totals` and per-collection `collections`: documents, segments, committed bytes, commit time, generations, merges, inverters, retained delete bytes, snapshot pins and drops, query cache, availability. Implied on tenant and collection routes. | Briefly takes each writer's index lock and decodes each reader-only manifest. No file I/O. |
 | `files=true` | `bytes` from an index directory listing; aux index and segment bytes. Implies `collections`. | Lists every index directory. |
 | `segments=true` | Per-segment records. Implies `files`. | Iterates segments. |
@@ -1065,6 +1174,9 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_control_threads`, `luxir_control_busy`, `luxir_control_queued`, `luxir_control_tasks_total` | Control executor thread count, tasks running, tasks queued, and tasks completed. |
 | `luxir_background_total`, `luxir_background_in_flight`, `luxir_background_duration_seconds` | Flush, commit-finish, delete-pass, merge, vector-build, reader-refresh (reader opens, normally on the publishing thread) and reader-wait (searches waiting for another thread's reader open) stages by `kind`. These are stage attempts; a commit handing off to a forced merge can have multiple finish stages. |
 | `luxir_node_memory_budget_bytes`, `luxir_search_request_memory_limit_bytes` | Configured managed-memory budget and tracked per-search ceiling. Neither is a process RSS limit. |
+| `luxir_search_node_request_memory_bytes`, `luxir_search_node_request_memory_limit_bytes` | Query memory tracked across all running searches, and its node-wide ceiling (zero is unlimited). |
+| `luxir_memory_pressure_state`, `luxir_memory_pressure_used_bytes`, `luxir_memory_pressure_limit_bytes`, `luxir_memory_pressure_threshold_ratio`, `luxir_memory_pressure_transitions_total` | Memory pressure admission: the current `state` (1 for normal, soft or hard), the measure and its limit, the thresholds by `level`, and state changes. See [Memory pressure admission](#memory-pressure-admission). |
+| `luxir_admission_rejections_total` | Work refused at admission, by `work` (`search`, `update`, `update_batch`) and `cause` (`memory_pressure_soft`, `memory_pressure_hard`, `node_request_memory`). |
 | `luxir_index_ram_*_bytes` | Indexing reservations, budget, draining reservations, pending merge demand, and retained delete packets (part of the reservations, never freed by a flush). The budget is soft; pending demand is capped at that budget when limited. |
 | `luxir_storage_ram_bytes`, `luxir_storage_ram_limit_bytes` | RAM storage consumption and its cap, separate from filesystem usage. |
 | `luxir_field_metadata_objects`, `luxir_field_metadata_bytes` | Cached field metadata by `part` (directory, page, entry, opened_page, opened_entry, name, live_view). The `live_view` count includes materialized child live-doc views and cached vector rank-liveness views. A dense single-valued rank view borrows the live-doc words and contributes only its metadata to the byte count. |
@@ -1315,6 +1427,73 @@ the node unlimited. The resolved values are logged at startup.
 ./luxir --indexing.max-ram-mb=4096  # override just the indexing share
 ```
 
+## Memory pressure admission
+
+Budgets bound what Luxir manages; everything else (allocator overhead,
+transport buffers, caches not yet on a budget, other processes in the same
+container) can still push a node to its limit. Rather than accept work until
+the kernel OOM-kills it, the node watches its memory and refuses new work with
+a retryable error:
+
+```bash
+./luxir \
+  --server.memory-limit-mb=0 \
+  --server.memory-pressure-soft-percent=85 \
+  --server.memory-pressure-hard-percent=92 \
+  --server.memory-pressure-hysteresis-percent=5 \
+  --server.memory-pressure-sample-ms=250
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `server.memory-limit-mb` | `0` | The limit thresholds are a share of. `0` uses the tightest cgroup v2 `memory.max` on the path from this process's cgroup to the root, else system RAM; a value caps the cgroup limit. |
+| `server.memory-pressure-soft-percent` | `85` | At or above it, new update requests are refused and indexing is asked to flush. |
+| `server.memory-pressure-hard-percent` | `92` | At or above it, new searches and further batches of running update streams are refused too. |
+| `server.memory-pressure-hysteresis-percent` | `5` | A level is left only once use drops this many points below its threshold (hard ends below 87%, soft below 80% by default). |
+| `server.memory-pressure-sample-ms` | `250` | Sampling period; `0` turns the monitor off. |
+
+What counts as used excludes reclaimable page cache, so mapped segment files
+and the OS file cache never count as pressure:
+
+- Under a cgroup v2 memory limit (containers), it is that cgroup's
+  `memory.current` less its `active_file` and `inactive_file` pages: anonymous
+  memory, shared memory and kernel memory, which is what the cgroup's OOM
+  killer acts on. Every process in the cgroup counts, as it does for the OOM
+  killer.
+- Otherwise it is this process's anonymous resident memory (`RssAnon`) against
+  `server.memory-limit-mb`, or system RAM when that is unset. Host-wide memory
+  used by other processes is not counted; set `server.memory-limit-mb` to the
+  share of the host this node should stay within.
+
+Allocator statistics are not used: they miss memory allocated outside
+jemalloc, and freed pages awaiting decay are cheap to return. Sampling is a
+timer on the node: admission reads the current state with one atomic load and
+never issues a system call. A state change is logged at warning level.
+
+| Work | Soft | Hard |
+| --- | --- | --- |
+| New update requests: HTTP buffered and NDJSON `_update`, gRPC `Update`, the first message of an `UpdateStream` | refused | refused |
+| Further batches of an accepted NDJSON stream or `UpdateStream` | accepted | refused; the stream ends after its earlier acknowledgements |
+| New searches (HTTP and gRPC) | accepted | refused |
+| Running searches, paused streaming responses and their resumes, commits | continue | continue |
+| Stats, health, metrics, schema reads, collection administration | served | served |
+
+A refusal is `resource_exhausted` with code `memory_pressure`: HTTP `429` with
+`Retry-After: 1` (gRPC `RESOURCE_EXHAUSTED`; a search reports it in-band). See
+[Errors](http-api.md#errors). Soft pressure also halves the shared indexing
+RAM cap below what is reserved, which flushes idle inverters through the
+normal pressure-flush path without waiting for them, and slows new indexing
+reservations; the configured cap returns when pressure ends.
+`memory.pressure` in `_stats` reports the state, the measure, its source,
+the thresholds, transitions and rejection counts.
+
+Sizing: leave the hard threshold enough below the limit for the work already
+accepted when it trips, roughly the indexing budget plus the node-wide search
+memory ceiling plus in-flight request bodies. Lower the thresholds on small
+containers, where one sampling period of growth is a larger share. If the node
+sits at soft pressure while idle, the cause is not request load: look at
+`luxir_allocator_bytes` and the caches.
+
 ## Indexing memory and request limits
 
 ```bash
@@ -1517,11 +1696,23 @@ Search has its own limits:
 ./luxir \
   --search.request-memory-max-bytes=0 \
   --search.max-op-depth=8 \
+  --search.read-ahead-max-bytes=256MiB \
   --query-cache-bytes=64MB
 ```
 
 - `search.request-memory-max-bytes` is a per-request breaker for query memory
   such as facet aggregate state and prefix top-term selection; `0` (the default) is unlimited.
+- `search.read-ahead-max-bytes` caps the bytes one request may declare for
+  read-ahead (advisory reads) across all its rounds; the default is 256 MiB and
+  `0` is unlimited. Once the cap is reached the request stops declaring and
+  reads on demand: results are identical and required reads are never refused.
+  It is a per-request total on top of `cache.request-pin-bytes`, which bounds
+  retained chunks.
+- `search.node-request-memory-max-bytes` bounds the same tracked memory across
+  every running search together. A charge that would pass it fails its search
+  with the retryable `node_request_memory_exceeded` (HTTP `429` with
+  `Retry-After`). It defaults to half of `--max-ram-mb`, the share indexing
+  leaves, and is unlimited when that is; `0` is unlimited.
 - `search.max-op-depth` bounds how deeply operations may nest in one request.
 - Multi-term expansion limits are operator opt-ins, all off by default (`0`).
   With limits off, broad patterns on high-cardinality fields simply run. Operators

@@ -1,12 +1,13 @@
 # Storage and Object Stores
 
 Status: steps 1 and 2 below are built. Steps 3 and 4 work and are
-experimental: a writer copies its commits to a bucket, and read-only nodes
-serve from it through a cache ([operations
-guide](../guide/operations.md#bucket-sync-experimental)). Followers do not
-replicate from a bucket yet, and a writer needs all of its files locally. This
-page records the plan and the contract that further work has to keep, so that
-contributions can be checked against it.
+experimental. A [syncing writer](../guide/operations.md#bucket-sync-experimental)
+keeps its index locally and copies commits to a bucket. A
+[direct S3 writer](../guide/operations.md#direct-s3-writer-experimental)
+keeps its index in the bucket and needs only local scratch. Read-only
+nodes serve bucket snapshots through a cache. Replication followers
+currently copy from a writer. This page records the storage plan and the
+contract for publication and reads.
 
 ## Roadmap
 
@@ -29,9 +30,9 @@ Bucket sync and direct S3 writing use the same layout in the store.
 
 - The store has the layout of a data directory: `t/<tenant>/CATALOG`, and
   `t/<tenant>/i/<incarnation>/` with the files of one collection.
-- Data files and commit manifests are immutable and keep the names they have on
-  the writer's disk. An incarnation never uses a name for two contents, and an
-  upload only creates: it never replaces an object.
+- Data files and commit manifests are immutable. Bucket sync preserves their
+  local names. An incarnation uses each name for one content, and uploads
+  create objects under fresh names.
 - Two control objects are overwritten, always by a conditional write against
   the version last read. `STATE` names the current manifest of an incarnation
   and carries a revision. `CATALOG` maps collection names to incarnations.
@@ -59,12 +60,51 @@ commits do not wait for the store. A commit request can ask to wait until the
 bucket serves it. That is answered only after a check, later than the publication
 of the commit, that this writer still owns the names.
 
-A direct S3 writer claims CATALOG and STATE in the bucket. It creates each
-finished index file under its final key. The writer and readers fetch file
-ranges from those keys through their caches. Local scratch is disposable.
-Commit publishes the manifest and then conditionally advances STATE. A
-superseded writer stops accepting writes. The direct writer uses the snapshot
-retention window and local file handles to defer deletion of retired files.
+A direct S3 writer claims CATALOG and STATE in the bucket. Segment files can
+grow to 5 TiB. Files up to 8 MiB use one create-only PUT. Larger files take
+one Begin, one PUT per part, and one create-only Complete, which installs the
+final key. The first 1,000 parts are 8 MiB. The next groups of 1,000 use
+32, 128 and 512 MiB, and later parts use 768 MiB. An 8 MiB + 1 byte file
+takes four requests, as does a 16 MiB file. Retries and proof reads can add
+requests. The writer and readers fetch file ranges through their caches.
+Local scratch is disposable.
+
+Direct output allocates tails lazily. Independent foreground and bulk flight
+windows charge queued and active transfers through retries. The
+`s3.merge-tail-bytes` option defaults to 128 MiB and limits concurrent streams
+per merge at ordinary part sizes. Node stats expose current and peak tail and
+flight bytes. Indexing RAM estimates include retained inverter tails.
+
+`s3.upload-max-age-ms` (900000 by default) schedules an idle inverter flush
+from the oldest unfinished Begin. Subsequent batches keep that deadline and a
+busy inverter checks it at batch release. A latched upload failure wakes the
+same reclaim path immediately. A flush finishes private files. Commit
+publishes the manifest and then conditionally advances STATE. A superseded
+writer stops accepting writes and cancels its uploads. Snapshot retention
+and local file handles defer deletion of retired files.
+
+With staging enabled on a direct writer, merge admission reserves the
+physical bytes of the admitted numbered input files from one node
+allowance. Automatic and forced merges stage when they fit. When the
+allowance is busy, automatic merges defer and forced merges use the cache.
+Inputs larger than the usable allowance use the cache. The merge copies and
+verifies every input before opening private mmap cores. Live docs, source
+blobs, overlays and publication use their existing storage paths. Stage
+files are removed after the private cores are closed. A cleanup failure
+keeps those bytes charged and reduces the usable allowance until startup
+clears private scratch. A cache fallback proceeds even if removal of its
+incomplete stage fails.
+
+Restart loads the committed tip and can sweep unreferenced completed files
+from older writer epochs. It leaves incomplete multipart uploads to the
+bucket's `AbortIncompleteMultipartUpload` lifecycle rule on the writer
+prefix. Set the rule to at least one day and longer than the slowest complete
+write plus margin. The client needs `s3:AbortMultipartUpload` for live
+cancellation. [AWS incomplete-upload lifecycle rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html).
+
+Segment backlog is uncapped when indexing outpaces the bucket. Takeover
+by another node ID and periodic orphan collection are outside the direct
+writer's current behavior.
 
 ### Deleting from the bucket
 
@@ -109,10 +149,11 @@ and a subsequent sync succeeds.
 
 ## Local storage and the cache
 
-Once a file is published, its local copy is a cache entry and can be
-evicted, since it can be fetched again by name and digest. Local storage on
-any node holds the files that are not published yet plus a cache of
-published files. For log-style data that rolls over to a new collection
+Proposed, not implemented for a writer that keeps a local copy: once a file
+is published, its local copy is a cache entry and can be evicted, since it
+can be fetched again by name and digest. Local storage on any node would
+then hold the files that are not published yet plus a cache of published
+files. For log-style data that rolls over to a new collection
 periodically, a writer keeps only the collection it is writing, and older
 collections are closed and read from the store, so its local storage scales
 with recent data rather than total history.
@@ -171,6 +212,17 @@ shared_fs. Positional sources and atomic publication reads bypass the cache;
 checksum verification streams from the source and hands its opened handle to
 the later cached image.
 
+Each cached file has one anonymous `MAP_NORESERVE` address reservation the
+size of the file, and positional reads fill its chunks in place; a discarded
+chunk gives its pages back. Under the default heuristic overcommit the
+reservation costs no memory, and cgroup memory limits count only filled pages.
+Strict overcommit (`vm.overcommit_memory=2`) and an address space limit
+(`RLIMIT_AS`) count the whole reservation, so the open files' sizes must fit
+under them. The layer warns at startup when either is set, and a reservation
+that fails with ENOMEM names the setting. There is no reservation mode for
+strict hosts (one sized to the cache rather than to its files); it can be
+added if a deployment needs one.
+
 The cache reserves the source's `queuedBytes` with the bookkeeping for each
 new fetch. Before calling completion on any outcome, the source stops
 accessing the destination and frees the storage counted in `queuedBytes`.
@@ -211,6 +263,13 @@ than one per run. Gap chunks become resident but unpinned, a gap through a
 resident or loading chunk is never read through, and the bytes read through
 count in the `gapBytes` stat. The built-in sources declare no gap.
 
+Planners can ask for that width too (`CacheCore::readThroughBytes`, the gap
+within the file's fetch size). Retrieval reads a dictionary's block offset
+table whole when it is at most 8 KiB or no wider than that gap. The table needs
+no ordinal, so it joins the ordinals' wave and a cold returned string takes two
+waves (ordinals and table, then the block) rather than three. Without a gap a
+larger table is read as the window for each block, in a wave of its own.
+
 Readers name a `ReadPart` by file, extent and `PartKind`, then ask for its whole
 range or a checked subrange. Kinds describe structures such as term blocks,
 block offsets, the trie, docs and positions; they do not change the bytes or
@@ -219,6 +278,18 @@ Most readers currently pin whole parts. Postings streams open only when a found
 term needs them, and a vector overlay retains its mapped lists for its lifetime.
 `Directory::readAll` copies control files into owned bytes, distinguishing a
 missing file from an empty one; its operation scopes bound each read to 4 MiB.
+
+Under a request pin ceiling, a conjunction of exact terms whose whole docs
+in a segment would not fit what is left of the ceiling reads that segment by
+postings group windows: one term's docs and the other terms' group entries in
+one wave, then only the groups its docs land in. Unscored, that term is the
+rarest and every read is released once decoded; the conjunction's weight
+iterates the matches, a sorted doc list per segment, and the terms' streams
+stay unbound there. A scored term with term filters is read and bound whole
+with its norms, as scoring needs them; the windows give its filters, whose
+streams stay unbound, and the matches become the filter domain. Consumers of
+one query share its windows. It costs one dependent wait more than whole
+reads.
 
 `SegmentCore::slice(part, kind)` returns a direct pointer on RAM and mmap before
 consulting a scope. On cached images it requires `currentReadScope`, which
@@ -278,6 +349,13 @@ dictionaries, so they declare each segment's routing data and term blocks
 whole. Those join the first wave and stay pinned for the request, and the
 scans then read nothing more from the dictionaries. The terms a scan finds,
 and their docs streams, are read on demand. A scan never reads positions.
+A numeric range declares the parts its suppliers read whole, settled by each
+segment's bounds: nothing where it misses them, the documents with a value
+where it covers them, else the number column (and the points where the
+supplier reaches them). They join the postings wave of the request's terms,
+in the segments the root's proof leaves possible, and stay pinned for the
+request. A request with no term to resolve reads them in one shared round
+when the first supplier is built.
 
 Snapshot open puts headers and catalogs from all new segments in one transient
 round. It drains started reads and reports the lowest failing segment's error.
@@ -420,13 +498,13 @@ its catalog loaded and its data files closed. Planning and pruning work
 from the catalog, and a segment opens fully only when a query needs its
 data.
 
-### A writer over cold data (optional)
+### Local eviction for a syncing writer (proposed)
 
-Rolling over to new collections keeps the collection a writer is writing
-fully local, so most uses never need a writer over data it does not hold.
-That is needed only for one very large collection that keeps taking writes
-(see the open questions). A writer whose older segments are not local also
-needs:
+A syncing writer keeps its index locally today. One possible extension
+would let it evict older segments of a large collection that still accepts
+writes, using the bucket to recover those files. A direct S3 writer
+already keeps its authoritative files in the bucket and uses the cache
+and optional merge staging described above. Local eviction would need:
 
 - a merge policy that leaves old, large segments alone, or merges that fetch
   their inputs through the cache. A collection on remote storage defaults to

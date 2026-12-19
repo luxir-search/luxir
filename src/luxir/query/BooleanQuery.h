@@ -652,6 +652,22 @@ public:
         ? plan->mandatory.size() + plan->filter.size() : 0;
   }
 
+  // Exact terms whose matches can be intersected from their postings group
+  // windows: two or more required terms and nothing else when unscored, or
+  // one scored mandatory term with term filters. Returns the term count, or 0.
+  size_t windowedTermCount(const PlanningContext& context, bool scored) const {
+    const auto* plan = context.findLogicalPlan<CompiledBoolean>(*this);
+    size_t terms = requiredExactTermCount(context);
+    if (!plan || terms < 2) return 0;
+    return !scored || (plan->mandatory.size() == 1 && !plan->filter.empty()) ? terms : 0;
+  }
+
+  // The scored mandatory term of a windowed term conjunction.
+  const Query* windowedScoredLead(const PlanningContext& context) const {
+    const auto* plan = context.findLogicalPlan<CompiledBoolean>(*this);
+    return windowedTermCount(context, true) ? plan->mandatory.front() : nullptr;
+  }
+
   static inline bool disableBulkDomainDriveForTests = false;
   static inline bool disableWindowDispatchForTests = false;
   static inline bool disablePartitionLatchForTests = false;

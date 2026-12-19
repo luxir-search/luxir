@@ -163,12 +163,14 @@ defaults and constraints are described in the comments and guides.
 - [`Map`](#message-luxir.map)
 - [`Match`](#message-luxir.match)
 - [`MatchPhrasePrefixQuery`](#message-luxir.matchphraseprefixquery)
+- [`MemoryPressureStats`](#message-luxir.memorypressurestats)
 - [`MemoryStats`](#message-luxir.memorystats)
 - [`MergePolicyDef`](#message-luxir.mergepolicydef)
 - [`MultiMatchQuery`](#message-luxir.multimatchquery)
 - [`MultiVector`](#message-luxir.multivector)
 - [`NetworkInterfaceStats`](#message-luxir.networkinterfacestats)
 - [`NormalizerDef`](#message-luxir.normalizerdef)
+- [`ObjectMergeStageStats`](#message-luxir.objectmergestagestats)
 - [`OutcomeStats`](#message-luxir.outcomestats)
 - [`PhraseOptions`](#message-luxir.phraseoptions)
 - [`PhraseQuery`](#message-luxir.phrasequery)
@@ -1258,6 +1260,8 @@ A field, template, or variant definition, named by its enclosing map key. Unset 
 | <a id="field-luxir.fielddef.stored_phrases"></a>[`stored_phrases`](#field-luxir.fielddef.stored_phrases) | 32 | `bool` | optional | TEXT only: allow phrase verification against the logical field's stored source in segments without positions. Requires a stored source. Absent: inherit from parent, else false. Off skips those segments. A multi-slot phrase is an error if the current definition has no positions and this option is off. Zero or one analyzed slots still yield match-none or a term query. Verified hits score as the conjunction of their distinct terms. Changes take effect at query time and need no reindex. |
 | <a id="field-luxir.fielddef.k1"></a>[`k1`](#field-luxir.fielddef.k1) | 33 | `float` | optional | TEXT, STRING and ID fields. BM25 term frequency saturation: a larger k1 lets repeated terms keep adding score, 0 scores presence only. Must be finite and &gt;= 0. Unset inherits, else 1.2. Read at query time, so a change applies to existing segments without reindexing. |
 | <a id="field-luxir.fielddef.b"></a>[`b`](#field-luxir.fielddef.b) | 34 | `float` | optional | TEXT only. BM25 length normalization: 0 ignores field length, 1 scales fully by length relative to the field average. Must be in \[0, 1\]. Unset inherits, else 0.75. Read at query time like k1. Fields that are combined by a multi\_match in combined mode must share k1 and b to share a group. |
+| <a id="field-luxir.fielddef.depth_limit"></a>[`depth_limit`](#field-luxir.fielddef.depth_limit) | 35 | `int32` | optional | FLATTENED only. The deepest object nesting accepted in one value; a deeper document is rejected. Must be &gt;= 1. Unset inherits, else 20. |
+| <a id="field-luxir.fielddef.ignore_above"></a>[`ignore_above`](#field-luxir.fielddef.ignore_above) | 36 | `int32` | optional | FLATTENED only. Leaf values longer than this many bytes are not indexed (a stored copy keeps them). Must be &gt;= 0. Unset inherits, else 0 (no limit). |
 
 <a id="message-luxir.fielddefaults"></a>
 
@@ -1874,6 +1878,28 @@ A phrase whose last analyzed word is a prefix (search-as-you-type): "quick bro" 
 | <a id="field-luxir.matchphraseprefixquery.slop"></a>[`slop`](#field-luxir.matchphraseprefixquery.slop) | 3 | `int32` | singular | Same as PhraseQuery.slop. Must be nonnegative. |
 | <a id="field-luxir.matchphraseprefixquery.max_expansions"></a>[`max_expansions`](#field-luxir.matchphraseprefixquery.max_expansions) | 4 | `int32` | singular | Max terms the prefix expands to. Unset/0 = default 50. Negative values are rejected. |
 
+<a id="message-luxir.memorypressurestats"></a>
+
+### luxir.MemoryPressureStats
+
+Node-wide memory pressure admission. used\_bytes excludes reclaimable page cache (mapped segment files never count): the limiting cgroup's memory.current less its file pages, or this process's anonymous RSS.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.memorypressurestats.state"></a>[`state`](#field-luxir.memorypressurestats.state) | 1 | `string` | singular | normal, soft or hard. |
+| <a id="field-luxir.memorypressurestats.source"></a>[`source`](#field-luxir.memorypressurestats.source) | 2 | `string` | singular | cgroup, process, none (sampling off or no source) or injected (tests). |
+| <a id="field-luxir.memorypressurestats.used_bytes"></a>[`used_bytes`](#field-luxir.memorypressurestats.used_bytes) | 3 | `uint64` | singular |  |
+| <a id="field-luxir.memorypressurestats.limit_bytes"></a>[`limit_bytes`](#field-luxir.memorypressurestats.limit_bytes) | 4 | `uint64` | singular |  |
+| <a id="field-luxir.memorypressurestats.soft_ratio"></a>[`soft_ratio`](#field-luxir.memorypressurestats.soft_ratio) | 5 | `double` | singular | Thresholds as fractions of limit\_bytes. |
+| <a id="field-luxir.memorypressurestats.hard_ratio"></a>[`hard_ratio`](#field-luxir.memorypressurestats.hard_ratio) | 6 | `double` | singular |  |
+| <a id="field-luxir.memorypressurestats.transitions"></a>[`transitions`](#field-luxir.memorypressurestats.transitions) | 7 | `uint64` | singular | State changes since start. |
+| <a id="field-luxir.memorypressurestats.rejected_updates_soft"></a>[`rejected_updates_soft`](#field-luxir.memorypressurestats.rejected_updates_soft) | 8 | `uint64` | singular | New update requests refused at soft and at hard pressure. |
+| <a id="field-luxir.memorypressurestats.rejected_updates_hard"></a>[`rejected_updates_hard`](#field-luxir.memorypressurestats.rejected_updates_hard) | 9 | `uint64` | singular |  |
+| <a id="field-luxir.memorypressurestats.rejected_update_batches"></a>[`rejected_update_batches`](#field-luxir.memorypressurestats.rejected_update_batches) | 10 | `uint64` | singular | Further batches of running update streams refused at hard pressure. |
+| <a id="field-luxir.memorypressurestats.rejected_searches"></a>[`rejected_searches`](#field-luxir.memorypressurestats.rejected_searches) | 11 | `uint64` | singular | New searches refused at hard pressure. |
+
 <a id="message-luxir.memorystats"></a>
 
 ### luxir.MemoryStats
@@ -1894,6 +1920,10 @@ Node memory: Luxir's own budgets and usage, and the process allocator's statisti
 | <a id="field-luxir.memorystats.live_docs_heaps"></a>[`live_docs_heaps`](#field-luxir.memorystats.live_docs_heaps) | 8 | `uint64` | singular | Live docs generations loaded from sparse files and expanded to heap bitmaps, held by readers and in-flight writer work. Dense generations are mapped and not counted. |
 | <a id="field-luxir.memorystats.live_docs_heap_bytes"></a>[`live_docs_heap_bytes`](#field-luxir.memorystats.live_docs_heap_bytes) | 9 | `uint64` | singular | Heap bytes of those generations. |
 | <a id="field-luxir.memorystats.range_cache"></a>[`range_cache`](#field-luxir.memorystats.range_cache) | 10 | [`RangeCacheStats`](#message-luxir.rangecachestats) | singular | Present when the cache storage layer is enabled. |
+| <a id="field-luxir.memorystats.pressure"></a>[`pressure`](#field-luxir.memorystats.pressure) | 40 | [`MemoryPressureStats`](#message-luxir.memorypressurestats) | singular |  |
+| <a id="field-luxir.memorystats.search_node_request_bytes"></a>[`search_node_request_bytes`](#field-luxir.memorystats.search_node_request_bytes) | 41 | `uint64` | singular | Query memory tracked across all running searches, its node-wide ceiling (zero is unlimited), and the charges that ceiling refused. |
+| <a id="field-luxir.memorystats.search_node_request_limit_bytes"></a>[`search_node_request_limit_bytes`](#field-luxir.memorystats.search_node_request_limit_bytes) | 42 | `uint64` | singular |  |
+| <a id="field-luxir.memorystats.search_node_request_rejected"></a>[`search_node_request_rejected`](#field-luxir.memorystats.search_node_request_rejected) | 43 | `uint64` | singular |  |
 
 <a id="message-luxir.mergepolicydef"></a>
 
@@ -1980,6 +2010,32 @@ Whole-value STRING normalization using a keyword input and only normalizing filt
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
 | <a id="field-luxir.normalizerdef.filters"></a>[`filters`](#field-luxir.normalizerdef.filters) | 1 | [`AnalyzerComponent`](#message-luxir.analyzercomponent) | repeated |  |
+
+<a id="message-luxir.objectmergestagestats"></a>
+
+### luxir.ObjectMergeStageStats
+
+Node-wide input staging on a direct bucket writer.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.objectmergestagestats.limit_bytes"></a>[`limit_bytes`](#field-luxir.objectmergestagestats.limit_bytes) | 1 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.reserved_bytes"></a>[`reserved_bytes`](#field-luxir.objectmergestagestats.reserved_bytes) | 2 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.peak_reserved_bytes"></a>[`peak_reserved_bytes`](#field-luxir.objectmergestagestats.peak_reserved_bytes) | 3 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.staged"></a>[`staged`](#field-luxir.objectmergestagestats.staged) | 4 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.fallback_limit"></a>[`fallback_limit`](#field-luxir.objectmergestagestats.fallback_limit) | 5 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.fallback_busy"></a>[`fallback_busy`](#field-luxir.objectmergestagestats.fallback_busy) | 6 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.fallback_space"></a>[`fallback_space`](#field-luxir.objectmergestagestats.fallback_space) | 7 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.fallback_ram"></a>[`fallback_ram`](#field-luxir.objectmergestagestats.fallback_ram) | 8 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.failures"></a>[`failures`](#field-luxir.objectmergestagestats.failures) | 9 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.ranges"></a>[`ranges`](#field-luxir.objectmergestagestats.ranges) | 10 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.read_bytes"></a>[`read_bytes`](#field-luxir.objectmergestagestats.read_bytes) | 11 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.files"></a>[`files`](#field-luxir.objectmergestagestats.files) | 12 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.mismatches"></a>[`mismatches`](#field-luxir.objectmergestagestats.mismatches) | 13 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.busy_deferrals"></a>[`busy_deferrals`](#field-luxir.objectmergestagestats.busy_deferrals) | 14 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.cleanup_errors"></a>[`cleanup_errors`](#field-luxir.objectmergestagestats.cleanup_errors) | 15 | `uint64` | singular |  |
 
 <a id="message-luxir.outcomestats"></a>
 
@@ -2986,6 +3042,11 @@ Which statistics to gather. The node scope (no collection, no tenant) always ret
 | <a id="field-luxir.statsresponse.bucket_sync"></a>[`bucket_sync`](#field-luxir.statsresponse.bucket_sync) | 16 | [`BucketSyncStatus`](#message-luxir.bucketsyncstatus) | singular |  |
 | <a id="field-luxir.statsresponse.bucket_cleanup"></a>[`bucket_cleanup`](#field-luxir.statsresponse.bucket_cleanup) | 17 | [`BucketCleanupStatus`](#message-luxir.bucketcleanupstatus) | singular |  |
 | <a id="field-luxir.statsresponse.object_retirement_dropped"></a>[`object_retirement_dropped`](#field-luxir.statsresponse.object_retirement_dropped) | 18 | `uint64` | optional | Node-wide dropped retirement hints on a direct bucket writer. |
+| <a id="field-luxir.statsresponse.object_upload_tail_bytes"></a>[`object_upload_tail_bytes`](#field-luxir.statsresponse.object_upload_tail_bytes) | 19 | `uint64` | optional | Current and peak retained upload buffer capacity on a direct bucket writer. |
+| <a id="field-luxir.statsresponse.object_upload_peak_tail_bytes"></a>[`object_upload_peak_tail_bytes`](#field-luxir.statsresponse.object_upload_peak_tail_bytes) | 20 | `uint64` | optional |  |
+| <a id="field-luxir.statsresponse.object_upload_flight_bytes"></a>[`object_upload_flight_bytes`](#field-luxir.statsresponse.object_upload_flight_bytes) | 21 | `uint64` | optional | Current and peak upload capacity charged through transfers and retries. |
+| <a id="field-luxir.statsresponse.object_upload_peak_flight_bytes"></a>[`object_upload_peak_flight_bytes`](#field-luxir.statsresponse.object_upload_peak_flight_bytes) | 22 | `uint64` | optional |  |
+| <a id="field-luxir.statsresponse.object_merge_stage"></a>[`object_merge_stage`](#field-luxir.statsresponse.object_merge_stage) | 23 | [`ObjectMergeStageStats`](#message-luxir.objectmergestagestats) | singular |  |
 | <a id="field-luxir.statsresponse.unclean_exit"></a>[`unclean_exit`](#field-luxir.statsresponse.unclean_exit) | 30 | [`UncleanExitStats`](#message-luxir.uncleanexitstats) | singular | Node scope only. Set when the previous process on this data directory did not shut down cleanly, until a later start follows a clean shutdown. |
 
 <a id="message-luxir.statstotals"></a>
@@ -3555,6 +3616,7 @@ DATE only: unit of numeric ingest and stored epoch values. ISO-8601 text is conv
 | <a id="value-luxir.fielddef.fieldclass.date_range"></a>[`DATE_RANGE`](#value-luxir.fielddef.fieldclass.date_range) | 20 | DATE endpoints (epoch millis, ISO-8601 or date math) |
 | <a id="value-luxir.fielddef.fieldclass.sparse_vector"></a>[`SPARSE_VECTOR`](#value-luxir.fielddef.fieldclass.sparse_vector) | 10 | learned sparse weights (SPLADE, BGE-M3) |
 | <a id="value-luxir.fielddef.fieldclass.local_date"></a>[`LOCAL_DATE`](#value-luxir.fielddef.fieldclass.local_date) | 21 | calendar date with no time of day (birthday, invoice date), stored like DATE as the epoch millis of UTC midnight. Ingest rejects any other instant; query literals, date math and range facets resolve in UTC and ignore time\_zone, so a date never shifts into a neighbouring day. |
+| <a id="value-luxir.fielddef.fieldclass.flattened"></a>[`FLATTENED`](#value-luxir.fielddef.fieldclass.flattened) | 17 | JSON object with open-ended keys, indexed into one string field as key-path and bare leaf terms. Query and facet a leaf as field.key.path. |
 
 <a id="enum-luxir.fielddef.indexmode"></a>
 

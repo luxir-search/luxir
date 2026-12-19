@@ -11,6 +11,7 @@
 #include "luxir/query/FuzzyQuery.h"
 #include "luxir/query/MinScoreQuery.h"
 #include "luxir/query/MultiTermQuery.h"
+#include "luxir/query/NumericPredicateQuery.h"
 #include "luxir/query/PhrasePrefixQuery.h"
 #include "luxir/query/PhraseQuery.h"
 #include "luxir/query/RescoreQuery.h"
@@ -57,6 +58,26 @@ void FuzzyQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, in
 // Which terms the prefix reaches is known only after the dictionary scan.
 void PhrasePrefixQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t, float) const {
   reads.field(planning, field, TERM_DICTIONARY);
+}
+
+// A range reads its parts whole where the column's bounds leave it open: the
+// documents with a value where it covers them, else the column, and the
+// points where its supplier reaches them. A forced arm reads on demand.
+void NumericPredicateQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t, float) const {
+  if (forcedArm || !planning.topReader.hasCachedBaseImages()) return;
+  auto segInfos = planning.topReader.field(field);
+  if (!segInfos.exists()) return;
+  auto parts = [&](size_t segment) {
+    const auto* info = segInfos.at(segment);
+    return info && info->numberColumn() ? rangeParts(*info) : RangeParts::NONE;
+  };
+  auto select = [&](auto wanted) {
+    return SegmentSet::select(planning.pool, planning.topReader.segments().size(),
+                              [&](size_t segment) { return wanted(parts(segment)); });
+  };
+  reads.field(planning, field, FIELD_PRESENCE, select([](RangeParts p) { return p == RangeParts::DOCS; }));
+  reads.field(planning, field, FIELD_COLUMN, select([](RangeParts p) { return p >= RangeParts::COLUMN; }));
+  reads.field(planning, field, FIELD_POINTS, select([](RangeParts p) { return p == RangeParts::COLUMN_POINTS; }));
 }
 
 void BoostQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,

@@ -83,8 +83,9 @@ public:
   public:
     std::function<void()> body;
     std::promise<void> completed;
+    std::atomic<int> completions = 0;
     void handle(IndexWriter& iw) override { unused(iw); if (body) body(); }
-    void done(IndexWriter& iw) override { unused(iw); completed.set_value(); }
+    void done(IndexWriter& iw) override { unused(iw); ++completions; completed.set_value(); }
   };
 
   static bool completes(ProbeUpdate& msg, IndexWriter& iw) {
@@ -3309,6 +3310,52 @@ TEST_F(IndexWriterTest, failingFlushDuringCommitAdoption) {
   }
 }
 
+TEST_F(IndexWriterTest, rejectedBusyFlushReleasesAttachedCommit) {
+  using namespace luxir::test;
+  for (bool fenced : {false, true}) {
+    SCOPED_TRACE(fenced);
+    ProbeUpdate commit;
+    commit.commit = UpdateMessage::COMMIT;
+    commit.waitForMerges = true;
+    auto completed = commit.completed.get_future();
+    LuxirNode node;
+    CollectionHelper helper(node);
+    auto iw = helper.getIndexWriter();
+    ASSERT_TRUE(helper.index(flatdoc("id", "acked")).success);
+    auto before = iw->dir.readPublished("STATE");
+    ASSERT_TRUE(before);
+    auto& busy = iw->obtainInverter();
+    bool released = false;
+    auto unblock = scope_guard([&] { if (!released) iw->releaseInverter(busy); });
+    SignalGate attached("commitWaitingForMerges");
+    ASSERT_TRUE(iw->submitUpdate(&commit));
+    ASSERT_TRUE(attached.wait());
+    int submissions = 0;
+    Signal::listen("rejectBusyFlushSubmission", [&](void* owner, void* inverter, void*) -> void* {
+      if (owner != iw.get()) return nullptr;
+      ++submissions;
+      return inverter;
+    });
+    auto unlisten = scope_guard([] { Signal::unlisten("rejectBusyFlushSubmission"); });
+    if (fenced) iw->fail("test fence before release");
+    released = true;
+    EXPECT_NO_THROW(iw->releaseInverter(busy));
+    ASSERT_EQ(std::future_status::ready, completed.wait_for(std::chrono::seconds(10)));
+    iw->testDrain();
+    EXPECT_EQ(1, commit.completions.load());
+    ASSERT_TRUE(commit.result.errored());
+    if (fenced) {
+      EXPECT_EQ("writer_closed", commit.result.getError()->info.code);
+    }
+    EXPECT_EQ(fenced ? 0 : 1, submissions);
+    EXPECT_FALSE(commit.resultingCommit);
+    EXPECT_TRUE(iw->isClosed());
+    auto after = iw->dir.readPublished("STATE");
+    ASSERT_TRUE(after);
+    EXPECT_EQ(before->bytes, after->bytes);
+  }
+}
+
 TEST_F(IndexWriterTest, failedFlushCauseIsPrivateOnLaterRpc) {
   using namespace luxir::test;
   LuxirNode node;
@@ -4849,6 +4896,22 @@ TEST_F(IndexWriterTest, failedCommitDoesNotPinMergedAwaySegments) {
   EXPECT_FALSE(std::ranges::any_of(files, [&](const auto& file) { return file.name.starts_with(prefix); }));
 }
 
+TEST_F(IndexWriterTest, fenceDuringNoCommitKeepsException) {
+  RAMDir dir;
+  CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
+  ProbeUpdate update;
+  IndexWriter writer(writerSnapshots);
+  update.body = [&] { writer.fail("test fence during admitted update"); };
+  ASSERT_TRUE(completes(update, writer));
+  writer.testDrain();
+  EXPECT_EQ(1, update.completions.load());
+  auto* error = update.result.getError();
+  ASSERT_TRUE(error);
+  EXPECT_EQ("writer_closed", error->info.code);
+  ASSERT_TRUE(error->eptr);
+  EXPECT_THROW(std::rethrow_exception(error->eptr), IndexWriterClosedError);
+}
+
 TEST_F(IndexWriterTest, nonStandardHandlerExceptionCompletesMessage) {
   RAMDir dir;
   CommitSnapshotRegistry writerSnapshots(test::reserveIncarnation(dir));
@@ -5193,6 +5256,16 @@ TEST_F(IndexWriterTest, deleteRetryConsumesOnlyTheCurrentDueDeadline) {
   EXPECT_EQ(due, deadline);
   EXPECT_TRUE(IndexWriter::takeDueDeleteRetry(deadline, due));
   EXPECT_FALSE(IndexWriter::takeDueDeleteRetry(deadline, due));
+}
+
+TEST_F(IndexWriterTest, storeRetryHoldDoublesToItsCap) {
+  using namespace std::chrono_literals;
+  std::chrono::milliseconds delay(0);
+  DeadlineScheduler::Clock::time_point now(1h);
+  for (auto expected : {30s, 60s, 120s, 240s, 300s, 300s}) {
+    EXPECT_EQ(now + expected, IndexWriter::holdStoreRetry(delay, now));
+    EXPECT_EQ(expected, delay);
+  }
 }
 
 TEST_F(IndexWriterTest, delayedDeleteWakeHonorsTheNextFailedPassDeadline) {

@@ -11,6 +11,8 @@
 #include "ReadTypes.h"
 #include "RequestControl.h"
 
+namespace luxir { struct ReadOwnerStorage; }
+
 namespace luxir::cache {
 class ScopeOwner;
 
@@ -75,11 +77,20 @@ public:
   virtual ~CacheCore() = default;
   // Capacity available to shared read planners. An opaque cache can decline speculation.
   virtual uint64_t dataCapacity() const noexcept { return 0; }
+  // The widest run of unasked bytes one fetch of the file reads through rather than issue a second
+  // request: the source's declared gap, or the store's override, within the file's fetch size. A
+  // planner may ask that much more to save a wave. Zero for none.
+  virtual uint64_t readThroughBytes(FileState&) const noexcept { return 0; }
   // Construct the selected root ownership once. The caller owns it through joined destruction.
   // The default uses a recorded ledger; cores with another protection mode may specialize it.
   // Transparent decorators forward admission with self retaining the outermost decorator.
   virtual ScopeOwner* admit(const std::shared_ptr<CacheCore>& self, ReadRole role,
       const std::shared_ptr<PinAccount>& account);
+  // As admit, but an engine may construct the owner in `storage`; the scope then destroys it in place.
+  virtual ScopeOwner* admitInto(const std::shared_ptr<CacheCore>& self, ReadRole role,
+      const std::shared_ptr<PinAccount>& account, ReadOwnerStorage&) {
+    return admit(self, role, account);
+  }
   // Validate identity and size against source; reject conflicting repeated opens.
   virtual std::shared_ptr<FileState> open(const ReadIdentity& identity, uint64_t size,
       std::shared_ptr<ReadSource> source, std::shared_ptr<AllocationAccount> account) = 0;

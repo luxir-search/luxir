@@ -595,6 +595,34 @@ TEST(item_checkout_returns_its_node_reservation_when_the_table_cannot_grow) {
   auto after = fx.cache->stats();
   CHECK_EQ(after.ledgerNodes, 0u);
   CHECK_EQ(after.admissionAttempts, before.admissionAttempts);
+  CHECK_EQ(after.itemCheckoutDeclines, before.itemCheckoutDeclines + 1);
+  CHECK_EQ(after.itemCheckouts, before.itemCheckouts);
+  CHECK_EQ(after.itemLoans, 0u);
+}
+
+TEST(item_checkouts_count_loans_and_their_peak) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("item-counts", 2 * kChunk);
+  auto file = fx.open(source);
+  auto owner = fx.ledger();
+  {
+    ItemRecords first, second;
+    CHECK(first.tryCheckout(*owner, *file, 1));
+    CHECK(second.tryCheckout(*owner, *file, 2));
+    auto open = fx.cache->stats();
+    CHECK_EQ(open.itemCheckouts, 2u);
+    CHECK_EQ(open.itemLoans, 2u);
+    CHECK_EQ(open.itemLoanPeak, 2u);
+  }
+  {
+    ItemRecords again;
+    CHECK(again.tryCheckout(*owner, *file, 1));
+  }
+  auto after = fx.cache->stats();
+  CHECK_EQ(after.itemCheckouts, 3u);
+  CHECK_EQ(after.itemLoans, 0u);
+  CHECK_EQ(after.itemLoanPeak, 2u);
+  CHECK_EQ(after.itemCheckoutDeclines, 0u);
 }
 
 TEST(item_slots_reject_slack_holes_and_release_independently) {
@@ -1140,10 +1168,12 @@ TEST(one_reclaim_pass_covers_all_remaining_fetch_charges) {
       source->fault = nullptr;
       failDiscard = false;
     }
-    // One shared account caps data and metadata. A resident submit prices the slot setup alone.
+    // One shared account caps data and metadata, with room for a one-slot submit's setup and well
+    // under a chunk more. A covered submit reserves nothing, so it cannot price the setup.
     fx.engine->peak.store(fx.engine->used.load());
     CHECK(viewOk(fx.pin(*ledger, file, *source, anchor, 100), anchor, 100));
-    fx.engine->limit = fx.engine->peak.load();
+    CHECK_EQ(fx.engine->peak.load(), fx.engine->used.load());
+    fx.engine->limit = fx.engine->used.load() + 1024;
 
     auto before = fx.cache->stats();
     auto issued = source->ops();
@@ -3556,6 +3586,81 @@ TEST(a_late_close_still_finds_its_state) {
   fx.onHook = nullptr;
   CHECK_EQ(fx.cache->stats().files, (uint64_t)0);
   CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+}
+
+// The same late close, with no room left for the second box: the reopen drops filesMu for its one
+// reclaim attempt and gets the box from what the attempt frees.
+TEST(a_reopen_with_no_room_for_its_box_reclaims_once) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("reopenfull", kChunk * 4);
+  auto file = fx.open(source);
+  fx.warm(file, *source, 0, kChunk * 4);  // Resident and unpinned: what a pass can take.
+  FileState* state = file.get();
+  std::atomic<int> began = 0;
+  std::atomic<int> resume = 0;
+  std::thread::id late;
+  fx.onHook = [&](HookPoint point) {
+    if (point != HookPoint::CLOSE_BEGIN || std::this_thread::get_id() != late) return;
+    began.store(1);
+    began.notify_all();
+    resume.wait(0);
+  };
+  std::thread closer([&, handle = std::move(file)]() mutable {
+    late = std::this_thread::get_id();
+    handle.reset();
+  });
+  began.wait(0);
+  fx.alloc->limit = fx.alloc->used.load();
+  uint64_t attempts = fx.cache->stats().admissionAttempts;
+  std::shared_ptr<FileState> again;
+  try {
+    again = fx.open(source);
+  } catch (const CacheFullError&) {
+  }
+  CHECK(again.get() == state);
+  CHECK_EQ(fx.cache->stats().admissionAttempts, attempts + 1);
+  CHECK(fx.cache->stats().discardedChunks > 0);
+  fx.alloc->limit = ~(uint64_t)0;
+  again.reset();
+  resume.store(1);
+  resume.notify_all();
+  closer.join();
+  fx.onHook = nullptr;
+  CHECK_EQ(fx.cache->stats().files, (uint64_t)0);
+  CHECK_EQ(fx.alloc->used.load(), (uint64_t)0);
+}
+
+// A submit whose required slots are all covered, by the ledger or in headroom by residency, settles
+// them without reserving or allocating any bookkeeping.
+TEST(a_covered_submit_reserves_no_bookkeeping) {
+  for (bool headroom : {false, true}) {
+    auto options = smallOptions();
+    options.headroom = headroom;
+    Fixture fx(options, false);
+    auto source = std::make_shared<GateSource>("covered", kChunk * 8);
+    auto file = fx.open(source);
+    fx.warm(file, *source, 0, kChunk * 6);
+    auto ledger = fx.ledger();
+    CHECK_EQ(pinLedger(*ledger) == nullptr, headroom);
+    CHECK(viewOk(fx.pin(*ledger, file, *source, 100, kChunk * 3), 100, kChunk * 3));
+    std::array<CacheRead, 2> reads = {fx.want(file, *source, 200, kChunk * 2), fx.want(file, *source, 300, 10)};
+    CacheRead advice = fx.want(file, *source, kChunk * 5, 10);  // Resident: nothing to advise.
+    std::array<Slot, 2> slots;
+    uint64_t reservations = fx.engine->attempts.load() + fx.alloc->attempts.load();
+    auto submitted = fx.cache->submit(*ledger, reads, std::span(&advice, 1), slots);
+    CHECK_EQ(fx.engine->attempts.load() + fx.alloc->attempts.load(), reservations);
+    CHECK(!submitted.pending && !submitted.error);
+    CHECK(viewOk(slots[0], 200, kChunk * 2));
+    CHECK(viewOk(slots[1], 300, 10));
+    // A miss after covered slots still loads, and the covered ones keep their views.
+    std::array<CacheRead, 2> mixed = {fx.want(file, *source, 400, 10), fx.want(file, *source, kChunk * 7, 10)};
+    Round round(2);
+    round.submit(*fx.cache, *ledger, mixed);
+    round.wait();
+    CHECK(viewOk(round.slots[0], 400, 10));
+    CHECK(viewOk(round.slots[1], kChunk * 7, 10));
+    fx.cache->release(*ledger);
+  }
 }
 
 // B's fill becomes ready inside A's source read. Each owner settles independently.

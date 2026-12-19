@@ -50,6 +50,29 @@ struct Versity {
 
   LuxirConfig reader() { return readerConfig(writerConfig({}, prefix, true), true); }
 
+  LuxirConfig multipartWriter(const Temp& scratch, bool proxied = true) {
+    auto config = writer(scratch, proxied);
+    config.index.max_ram_mb = 0;
+    config.index.max_inverter_ram_mb = 256;
+    return config;
+  }
+
+  std::optional<S3FaultProxy::Request> segmentPart(uint32_t number) {
+    auto trace = proxy.trace();
+    auto found = std::ranges::find_if(trace, [&](const auto& request) {
+      return request.partNumber == number && request.path.contains("/i/");
+    });
+    if (found == trace.end()) return {};
+    return *found;
+  }
+
+  bool aborted(const S3FaultProxy::Request& part) {
+    return std::ranges::any_of(proxy.trace(), [&](const auto& request) {
+      return request.method == "DELETE" && request.path == part.path && request.uploadId == part.uploadId
+          && request.upstreamStatus == 204;
+    });
+  }
+
   std::string tree(const CommitSnapshot& commit) const { return prefix + "t/t0/i/" + commit.id.incarnation + '/'; }
 
   IncarnationState state(const CommitSnapshot& commit) {
@@ -65,10 +88,10 @@ struct Versity {
     auto root = snapshot(reader);
     EXPECT_EQ(root->manifestName(), std::string(Manifest::kPrefix) + state(*root).value.tip);
     for (const auto& file : root->files) {
-      auto stored = store.getWhole(tree(*root) + file.name, file.size);
+      auto stored = readObjectRanges(store, tree(*root) + file.name);
       ASSERT_TRUE(stored) << file.name;
-      EXPECT_EQ(file.size, stored->bytes.size()) << file.name;
-      EXPECT_EQ(file.xxh3, XXH3_64bits(stored->bytes.data(), stored->bytes.size())) << file.name;
+      EXPECT_EQ(file.size, stored->size()) << file.name;
+      EXPECT_EQ(file.xxh3, XXH3_64bits(stored->data(), stored->size())) << file.name;
     }
   }
 };
@@ -267,9 +290,9 @@ TEST(DirectWriterTest, VersityCrashAtPublicationBoundaries) {
       auto after = objects(bucket.store, tree);
       for (const auto& key : after) {
         if (std::ranges::contains(before, key)) continue;
-        auto body = bucket.store.getWhole(key, 8 << 20);
+        auto body = readObjectRanges(bucket.store, key);
         ASSERT_TRUE(body) << key;
-        filesAtCrash.emplace(key, std::move(body->bytes));
+        filesAtCrash.emplace(key, std::move(*body));
       }
       ASSERT_FALSE(filesAtCrash.empty());
       EXPECT_EQ(boundary != BEFORE_MANIFEST && boundary != BITMAP, std::ranges::any_of(filesAtCrash, [&](const auto& item) {
@@ -294,8 +317,8 @@ TEST(DirectWriterTest, VersityCrashAtPublicationBoundaries) {
     else if (boundary == AFTER_STATE) bucket.expectVisible(reader, {"crashed", "first", "last"});
     else bucket.expectVisible(reader, {"first", "last"});
     for (const auto& [key, bytes] : filesAtCrash) {
-      if (auto found = bucket.store.getWhole(key, 8 << 20)) {
-        EXPECT_EQ(bytes, found->bytes) << key;
+      if (auto found = readObjectRanges(bucket.store, key)) {
+        EXPECT_EQ(bytes, *found) << key;
       }
       if (boundary != AFTER_STATE && boundary != MERGE) {
         EXPECT_FALSE(std::ranges::any_of(snapshot(reader)->files, [&](const auto& file) {
@@ -377,6 +400,419 @@ TEST(DirectWriterTest, VersityAutomaticFlushWaitsForBucket) {
   }
 }
 
+TEST(DirectWriterTest, VersityUploadAgeFlushesIdleInverterWithoutPublishing) {
+  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  for (bool trickle : {false, true}) {
+    SCOPED_TRACE(trickle);
+    Versity bucket;
+    Temp scratch;
+    auto config = bucket.multipartWriter(scratch);
+    config.store.options["s3"]["upload-max-age-ms"] = "1500";
+    LuxirNode writer(config, Mode::PULL);
+    largeStoredSchema(writer);
+    auto index = writer.getCollection("main")->getShard()->requireIndexWriter();
+    auto root = snapshot(writer);
+    auto state = bucket.state(*root);
+    std::mutex mutex;
+    std::vector<DeadlineScheduler::Clock::time_point> deadlines;
+    DeadlineScheduler::Clock::time_point firstAttempt;
+    std::atomic<int> flushAttempts = 0;
+    Signal::listen("idleUploadDeadline", [&](void* owner, void* time, void*) -> void* {
+      if (owner == index.get()) {
+        std::lock_guard lock(mutex);
+        deadlines.push_back(*(DeadlineScheduler::Clock::time_point*)time);
+      }
+      return nullptr;
+    });
+    Signal::listen("rejectIdleFlushSubmission", [&](void* owner, void* inverter, void*) -> void* {
+      if (owner != index.get() || ++flushAttempts != 1) return nullptr;
+      std::lock_guard lock(mutex);
+      firstAttempt = DeadlineScheduler::Clock::now();
+      return inverter;
+    });
+    auto unlisten = scope_guard([&] {
+      index->close();
+      Signal::unlisten("idleUploadDeadline");
+      Signal::unlisten("rejectIdleFlushSubmission");
+    });
+    ASSERT_TRUE(largeStoredBatch(writer, 0, 40, false, false).success);
+    ASSERT_TRUE(poll([&] { return bucket.segmentPart(1).has_value(); }));
+    if (trickle) {
+      for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(CollectionHelper(writer).index(
+            flatdoc("id", "late-" + std::to_string(i), "text_w", "needle", "title_s", "late")).success);
+      }
+    }
+    ASSERT_TRUE(poll([&] {
+      return std::ranges::any_of(bucket.proxy.trace(), [](const auto& request) {
+        return request.method == "POST" && !request.uploadId.empty() &&
+            request.path.contains("/i/") && request.upstreamStatus == 200;
+      });
+    }));
+    EXPECT_EQ(2, flushAttempts.load()); // The timer retried the rejected idle submission.
+    {
+      std::lock_guard lock(mutex);
+      ASSERT_GE(deadlines.size(), trickle ? 6u : 3u); // Each release and the two timer attempts.
+      EXPECT_TRUE(std::ranges::all_of(deadlines, [&](auto time) { return time == deadlines.front(); }));
+      EXPECT_GE(firstAttempt, deadlines.front());
+    }
+    EXPECT_EQ(state.version, bucket.state(*root).version);
+    CollectionHelper::UpdateBuilder commit;
+    auto result = CollectionHelper(writer).submit(commit.commit());
+    ASSERT_TRUE(result.success);
+    ASSERT_TRUE(result.commit);
+    LuxirNode reader(bucket.reader(), Mode::PULL);
+    EXPECT_EQ(*result.commit, snapshot(reader)->id);
+    EXPECT_EQ(trickle ? 43u : 40u, searchRows(reader).size());
+  }
+}
+
+TEST(DirectWriterTest, VersityPressureRespectsIdleFlushRetryAfterRefusalAndThrow) {
+  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  using Clock = DeadlineScheduler::Clock;
+  Versity bucket;
+  Temp scratch;
+  auto config = bucket.multipartWriter(scratch);
+  config.index.pressure_flush_floor_mb = 1;
+  LuxirNode writer(config, Mode::PULL);
+  largeStoredSchema(writer);
+  auto index = writer.getCollection("main")->getShard()->requireIndexWriter();
+  auto root = snapshot(writer);
+  auto state = bucket.state(*root);
+  ASSERT_TRUE(largeStoredBatch(writer, 0, 40, false, false).success);
+  ASSERT_TRUE(poll([&] { return bucket.segmentPart(1).has_value(); }));
+
+  std::vector<Clock::time_point> attempts, deadlines;
+  SignalGate installed("flushInstalled", 0, 0, index.get());
+  Signal::listen("beforeFlushQueueReserve", [&](void* owner, void*, void*) -> void* {
+    if (owner == index.get()) {
+      attempts.push_back(Clock::now());
+      if (attempts.size() == 2) throw std::bad_alloc();
+    }
+    return nullptr;
+  });
+  Signal::listen("rejectIdleFlushSubmission", [&](void* owner, void* inverter, void*) -> void* {
+    return owner == index.get() && (attempts.size() == 1 || attempts.size() == 3) ? inverter : nullptr;
+  });
+  Signal::listen("automaticFlushRetry", [&](void* owner, void* time, void*) -> void* {
+    if (owner == index.get()) deadlines.push_back(*(Clock::time_point*)time);
+    return nullptr;
+  });
+  auto unlisten = scope_guard([&] {
+    index->close();
+    Signal::unlisten("beforeFlushQueueReserve");
+    Signal::unlisten("rejectIdleFlushSubmission");
+    Signal::unlisten("automaticFlushRetry");
+  });
+  writer.getIndexRamBudget().setTotalBytes(1);
+  ASSERT_TRUE(installed.wait());
+  writer.getIndexRamBudget().setTotalBytes(0);
+  index->testDrain();
+  ASSERT_EQ(4u, attempts.size());
+  ASSERT_EQ(3u, deadlines.size());
+  for (size_t i = 0; i < deadlines.size(); ++i) {
+    EXPECT_GE(deadlines[i], attempts[i] + 100ms);
+    EXPECT_GE(attempts[i + 1], deadlines[i]);
+  }
+  EXPECT_EQ(state.version, bucket.state(*root).version);
+
+  CollectionHelper::UpdateBuilder commit;
+  ASSERT_TRUE(CollectionHelper(writer).submit(commit.commit()).success);
+  LuxirNode reader(bucket.reader(), Mode::PULL);
+  std::vector<std::pair<std::string, std::string>> expected;
+  for (int i = 0; i < 40; ++i) expected.emplace_back(std::to_string(i), std::to_string(i));
+  std::ranges::sort(expected);
+  EXPECT_EQ(expected, searchRows(reader));
+}
+
+TEST(DirectWriterTest, VersityUploadAgeFlushesBusyInverterOnRelease) {
+  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  Versity bucket;
+  Temp scratch;
+  auto config = bucket.multipartWriter(scratch);
+  config.store.options["s3"]["upload-max-age-ms"] = "1500";
+  LuxirNode writer(config, Mode::PULL);
+  largeStoredSchema(writer);
+  auto index = writer.getCollection("main")->getShard()->requireIndexWriter();
+  auto root = snapshot(writer);
+  auto state = bucket.state(*root);
+  using Clock = DeadlineScheduler::Clock;
+  auto deadline = std::make_shared<std::atomic<Clock::duration::rep>>(0);
+  Signal::listen("idleUploadDeadline", [deadline](void*, void* time, void*) -> void* {
+    *deadline = ((Clock::time_point*)time)->time_since_epoch().count();
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("idleUploadDeadline"); });
+  SignalGate scanned("idleUploadReclaimScanned", 0, 0, index.get());
+  ASSERT_TRUE(largeStoredBatch(writer, 0, 40, false, false).success);
+  ASSERT_GT(deadline->load(), 0);
+  SignalGate held("beforeInverterRelease", 1, 1, index.get());
+  SignalGate installed("flushInstalled", 0, 0, index.get());
+  auto batch = std::async(std::launch::async, [&] {
+    return CollectionHelper(writer).index(flatdoc("id", "busy"));
+  });
+  auto release = scope_guard([&] { held.open(); });
+  ASSERT_TRUE(held.wait());
+  ASSERT_TRUE(scanned.wait());
+  EXPECT_GE(Clock::now().time_since_epoch().count(), deadline->load());
+  EXPECT_TRUE(installed.calls().empty());
+  held.open();
+  ASSERT_TRUE(batch.get().success);
+  ASSERT_TRUE(installed.wait());
+  EXPECT_EQ(state.version, bucket.state(*root).version);
+}
+
+TEST(DirectWriterTest, VersityIdlePartFailureFencesAcknowledgedAdd) {
+  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  Versity bucket;
+  Temp scratch, restarted;
+  CommitId durable;
+  {
+    LuxirNode writer(bucket.multipartWriter(scratch), Mode::PULL);
+    largeStoredSchema(writer);
+    ASSERT_TRUE(add(writer, "first"));
+    auto root = snapshot(writer);
+    durable = root->id;
+    auto state = bucket.state(*root);
+    auto index = writer.getCollection("main")->getShard()->requireIndexWriter();
+    bucket.proxy.next({.method = "PUT", .partNumber = 1}, S3FaultProxy::DELAY, 503);
+    auto release = scope_guard([&] { bucket.proxy.releaseDelayed(); });
+    auto accepted = largeStoredBatch(writer, 0, 40, false, false);
+    ASSERT_TRUE(accepted.success);
+    ASSERT_FALSE(accepted.commit);
+    ASSERT_TRUE(poll([&] { return bucket.proxy.pausedRequests() == 1; }));
+    auto part = bucket.segmentPart(1);
+    ASSERT_TRUE(part);
+    ASSERT_FALSE(index->isClosed());
+    bucket.proxy.releaseDelayed();
+    ASSERT_TRUE(poll([&] { return index->isClosed() && bucket.aborted(*part); }));
+    EXPECT_EQ(state.version, bucket.state(*root).version);
+    EXPECT_FALSE(bucket.store.probe(part->path.substr(bucket.options.bucket.size() + 2)));
+    LuxirNode reader(bucket.reader(), Mode::PULL);
+    bucket.expectVisible(reader, {"first"});
+  }
+  LuxirNode reopened(bucket.multipartWriter(restarted), Mode::PULL);
+  EXPECT_EQ(durable, snapshot(reopened)->id);
+  LuxirNode reader(bucket.reader(), Mode::PULL);
+  bucket.expectVisible(reader, {"first"});
+}
+
+TEST(DirectWriterTest, VersityBeginFailureAfterAnAcknowledgedBatch) {
+  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  for (bool exhausted : {false, true}) {
+    SCOPED_TRACE(exhausted);
+    Versity bucket;
+    Temp scratch, restarted;
+    CommitId durable;
+    {
+      auto config = bucket.multipartWriter(scratch);
+      if (!exhausted) config.store.options["s3"]["max-attempts"] = "3";
+      LuxirNode writer(config, Mode::PULL);
+      largeStoredSchema(writer);
+      ASSERT_TRUE(add(writer, "first"));
+      durable = snapshot(writer)->id;
+      auto index = writer.getCollection("main")->getShard()->requireIndexWriter();
+      auto begins = [&] {
+        return std::ranges::count_if(bucket.proxy.trace(), [](const auto& request) {
+          return request.method == "POST" && request.uploads && request.path.contains("/i/");
+        });
+      };
+      ASSERT_TRUE(largeStoredBatch(writer, 0, 20, false, false).success); // 5 MiB stays in the first part.
+      ASSERT_EQ(0, begins());
+      bucket.proxy.next({.method = "POST", .uploads = true}, S3FaultProxy::UNAVAILABLE);
+      auto crossing = largeStoredBatch(writer, 20, 20, false, false); // The same file passes 8 MiB.
+      if (exhausted) {
+        EXPECT_FALSE(crossing.success);
+        ASSERT_TRUE(poll([&] { return index->isClosed(); }));
+        EXPECT_EQ(1, begins());
+        EXPECT_FALSE(bucket.segmentPart(1));
+      } else {
+        ASSERT_TRUE(crossing.success);
+        EXPECT_EQ(2, begins());
+        CollectionHelper::UpdateBuilder commit;
+        auto result = CollectionHelper(writer).submit(commit.commit());
+        ASSERT_TRUE(result.success);
+        ASSERT_TRUE(result.commit);
+        durable = *result.commit;
+      }
+    }
+    LuxirNode reopened(bucket.multipartWriter(restarted), Mode::PULL);
+    EXPECT_EQ(durable, snapshot(reopened)->id);
+    LuxirNode reader(bucket.reader(), Mode::PULL);
+    EXPECT_EQ(durable, snapshot(reader)->id);
+    EXPECT_EQ(exhausted ? 1u : 41u, searchRows(reader).size());
+  }
+}
+
+TEST(DirectWriterTest, VersityTakeoverAbortsAnActivePart) {
+  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  Versity bucket;
+  Temp scratch, next;
+  LuxirNode writer(bucket.multipartWriter(scratch), Mode::PULL);
+  largeStoredSchema(writer);
+  ASSERT_TRUE(add(writer, "first"));
+  CollectionHelper oldWriter(writer);
+  auto index = oldWriter.getIndexWriter();
+  auto old = snapshot(writer);
+  auto state = bucket.state(*old);
+  bucket.proxy.next({.method = "PUT", .partNumber = 1}, S3FaultProxy::DELAY);
+  auto release = scope_guard([&] { bucket.proxy.releaseDelayed(); });
+  ASSERT_TRUE(largeStoredBatch(writer, 0, 40, false, false).success);
+  ASSERT_TRUE(poll([&] { return bucket.proxy.pausedRequests() == 1; }));
+  auto part = bucket.segmentPart(1);
+  ASSERT_TRUE(part);
+  LuxirNode successor(bucket.multipartWriter(next, false), Mode::PULL);
+  auto claimed = bucket.state(*old);
+  ASSERT_EQ(old->id, snapshot(successor)->id);
+  EXPECT_GT(claimed.value.epoch, state.value.epoch);
+  EXPECT_EQ(claimed.value.tip, state.value.tip);
+  writer.collections().refreshSharedStorage(writer.getControlExecutor()).get();
+  ASSERT_TRUE(index->isClosed());
+  ASSERT_TRUE(poll([&] { return bucket.aborted(*part); }));
+  auto rejected = oldWriter.index(flatdoc("id", "fenced"), UpdateMessage::COMMIT);
+  EXPECT_FALSE(rejected.success);
+  EXPECT_FALSE(rejected.commit);
+  EXPECT_EQ(claimed.version, bucket.state(*old).version);
+  bucket.proxy.releaseDelayed();
+  EXPECT_FALSE(bucket.store.probe(part->path.substr(bucket.options.bucket.size() + 2)));
+  ASSERT_TRUE(add(successor, "winner"));
+  LuxirNode reader(bucket.reader(), Mode::PULL);
+  bucket.expectVisible(reader, {"first", "winner"});
+}
+
+TEST(DirectWriterTest, VersityTakeoverDiscardsBusyInverterAfterSweep) {
+  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  Versity bucket;
+  Temp scratch, next;
+  LuxirNode writer(bucket.multipartWriter(scratch), Mode::PULL);
+  largeStoredSchema(writer);
+  ASSERT_TRUE(add(writer, "first"));
+  auto index = writer.getCollection("main")->getShard()->requireIndexWriter();
+  auto root = snapshot(writer);
+  auto& workers = writer.collections().storage().find<ObjectDirFactory>()->transport().uploadWorkers();
+  ASSERT_TRUE(largeStoredBatch(writer, 0, 40, false, false).success);
+  ASSERT_TRUE(poll([&] {
+    auto part = bucket.segmentPart(1);
+    return part && part->upstreamStatus == 200 && workers.stats().flightBytes == 0;
+  }));
+  auto part = bucket.segmentPart(1);
+  ASSERT_TRUE(part);
+  EXPECT_GT(writer.getIndexRamBudget().reservedBytes(), 0);
+  EXPECT_GT(workers.stats().tailBytes, 0u);
+
+  auto wakes = std::make_shared<std::atomic<int>>(0);
+  Signal::listen("rejectDeadlineWake", [wakes, index](void* owner, void* slot, void*) -> void* {
+    if (owner != index.get() || slot != &index->completionReclaimSlot || !index->isClosed()) return nullptr;
+    // Only the retry can sweep. Subsequent wakes cannot clean up after release.
+    return ++*wakes == 2 ? nullptr : owner;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("rejectDeadlineWake"); });
+  SignalGate swept("fencedIdleInvertersDiscarded", 0, 0, index.get());
+  SignalGate held("beforeInverterRelease", 1, 1, index.get());
+  auto batch = std::async(std::launch::async, [&] {
+    return CollectionHelper(writer).index(flatdoc("id", "busy"));
+  });
+  auto release = scope_guard([&] { held.open(); });
+  ASSERT_TRUE(held.wait());
+  LuxirNode successor(bucket.multipartWriter(next, false), Mode::PULL);
+  auto claimed = bucket.state(*root);
+  ASSERT_EQ(root->id, snapshot(successor)->id);
+  writer.collections().refreshSharedStorage(writer.getControlExecutor()).get();
+  ASSERT_TRUE(index->isClosed());
+  ASSERT_TRUE(swept.wait());
+  EXPECT_GE(wakes->load(), 2);
+  EXPECT_FALSE(bucket.aborted(*part));
+  held.open();
+  auto rejected = batch.get();
+  EXPECT_FALSE(rejected.success);
+  EXPECT_FALSE(rejected.commit);
+  EXPECT_EQ("writer_closed", rejected.error_code);
+  EXPECT_TRUE(bucket.aborted(*part));
+  EXPECT_EQ(1u, swept.calls().size());
+  EXPECT_EQ(0, writer.getIndexRamBudget().reservedBytes());
+  EXPECT_EQ(0u, workers.stats().allocatedBytes);
+  EXPECT_EQ(claimed.version, bucket.state(*root).version);
+  EXPECT_FALSE(bucket.store.probe(part->path.substr(bucket.options.bucket.size() + 2)));
+  ASSERT_TRUE(add(successor, "winner"));
+  LuxirNode reader(bucket.reader(), Mode::PULL);
+  bucket.expectVisible(reader, {"first", "winner"});
+}
+
+TEST(DirectWriterTest, VersityCrashDuringAndAfterMultipart) {
+  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (const char* role = TestProcess::role()) {
+    auto args = std::string_view(role);
+    auto split = args.find('|');
+    ASSERT_NE(args.npos, split);
+    auto config = directWriterConfig(TestProcess::path(), std::string(args.substr(split + 1)),
+                                     std::string(args.substr(0, split)));
+    config.index.max_ram_mb = 0;
+    config.index.max_inverter_ram_mb = 256;
+    LuxirNode writer(config, Mode::PULL);
+    TestProcess::reply('R');
+    ASSERT_EQ('C', TestProcess::command());
+    largeStoredBatch(writer, 0, 76, true, false);
+    ADD_FAILURE() << "commit returned before the multipart crash boundary";
+    return;
+  }
+
+  for (bool completed : {false, true}) {
+    SCOPED_TRACE(completed);
+    Versity bucket;
+    Temp seed, killed, restarted;
+    CommitId durable;
+    {
+      LuxirNode writer(bucket.multipartWriter(seed), Mode::PULL);
+      largeStoredSchema(writer);
+      ASSERT_TRUE(add(writer, "first"));
+      durable = snapshot(writer)->id;
+    }
+    std::optional<ObjectStore::Upload> cleanup;
+    auto abortFixture = scope_guard([&] {
+      try { if (cleanup) bucket.store.abortUpload(*cleanup); }
+      catch (const std::exception& e) { ADD_FAILURE() << e.what(); }
+    });
+    std::optional<S3FaultProxy::Request> first;
+    std::string key;
+    LuxirNode reader(bucket.reader(), Mode::PULL);
+    {
+      TestProcess child(killed.path, bucket.proxy.endpoint() + '|' + bucket.prefix);
+      ASSERT_EQ('R', child.receive());
+      if (completed) bucket.proxy.nextPut(Manifest::kPrefix, S3FaultProxy::DELAY);
+      else bucket.proxy.next({.method = "PUT", .partNumber = 2}, S3FaultProxy::DELAY);
+      child.send('C');
+      ASSERT_TRUE(poll([&] { return bucket.proxy.pausedRequests() == 1; }));
+      first = bucket.segmentPart(1);
+      ASSERT_TRUE(first);
+      ASSERT_EQ(200u, first->upstreamStatus);
+      key = first->path.substr(bucket.options.bucket.size() + 2);
+      if (!completed) {
+        auto trace = bucket.proxy.trace();
+        auto begin = std::ranges::find_if(trace, [&](const auto& request) {
+          return request.path == first->path && request.uploads && !request.initiatedId.empty();
+        });
+        ASSERT_NE(trace.end(), begin);
+        cleanup = ObjectStore::Upload{key, begin->initiatedId};
+      }
+      EXPECT_EQ(completed, bool(bucket.store.probe(key)));
+      bucket.expectVisible(reader, {"first"});
+    }
+    LuxirNode writer(bucket.multipartWriter(restarted), Mode::PULL);
+    EXPECT_EQ(durable, snapshot(writer)->id);
+    bucket.expectVisible(reader, {"first"});
+    ASSERT_TRUE(add(writer, "last"));
+    bucket.expectVisible(reader, {"first", "last"});
+    EXPECT_EQ(snapshot(writer)->id, snapshot(reader)->id);
+    EXPECT_FALSE(std::ranges::any_of(bucket.proxy.trace(), [&](const auto& request) {
+      return request.method == "DELETE" && request.path == first->path && request.uploadId == first->uploadId;
+    }));
+    EXPECT_FALSE(std::ranges::any_of(bucket.proxy.trace(), [](const auto& request) {
+      return request.method == "GET" && (request.uploads || !request.uploadId.empty());
+    }));
+    EXPECT_FALSE(std::filesystem::exists(restarted.path / "t"));
+  }
+}
+
 TEST(DirectWriterTest, VersitySameIdTakeoverWhilePublishing) {
   if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
   for (auto [point, fault] : {std::pair(Write::MANIFEST, S3FaultProxy::DELAY_AND_DROP),
@@ -455,16 +891,16 @@ TEST(DirectWriterTest, VersityLateBitmapCannotReplaceRetry) {
   ASSERT_TRUE(helper->deleteById("b", UpdateMessage::COMMIT).success);
   auto selected = snapshot(*writer);
   EXPECT_TRUE(std::ranges::contains(selected->files, retry, &FileDescriptor::name));
-  auto installed = bucket.store.getWhole(tree + retry, 1024);
+  auto installed = readObjectRanges(bucket.store, tree + retry);
   ASSERT_TRUE(installed);
   bucket.proxy.releaseDelayed();
   ASSERT_TRUE(poll([&] { return bool(bucket.store.probe(tree + first)); }));
-  auto late = bucket.store.getWhole(tree + first, 1024);
+  auto late = readObjectRanges(bucket.store, tree + first);
   ASSERT_TRUE(late);
-  EXPECT_NE(late->bytes, installed->bytes);
-  auto after = bucket.store.getWhole(tree + retry, 1024);
+  EXPECT_NE(*late, *installed);
+  auto after = readObjectRanges(bucket.store, tree + retry);
   ASSERT_TRUE(after);
-  EXPECT_EQ(after->bytes, installed->bytes);
+  EXPECT_EQ(*after, *installed);
   bucket.expectVisible(reader, {"c"});
   helper.reset();
   writer.reset();

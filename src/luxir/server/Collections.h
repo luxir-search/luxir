@@ -137,6 +137,7 @@ private:
   oneapi::tbb::task_arena& arena;  // runs every writer's indexing (the node's index arena)
   bool verifyOnOpen; // store.verify-on-open=full
   std::unique_ptr<DirectoryFactory> factory;
+  std::shared_ptr<MergeStagePool> mergeStagePool; // Node allowance for direct writer merge inputs.
   std::mutex catalogsMutex;
   std::map<std::string, std::unique_ptr<TenantCatalog>, std::less<>> catalogs;
   SharedLazyMap<CollectionId, Collection> map;
@@ -181,6 +182,7 @@ private:
   void retire(const CollectionId& id, const std::string& selected) noexcept;
 
 public:
+  std::optional<api::ObjectMergeStageStats> objectMergeStageStats() const;
   Collections(const LuxirConfig& config, std::string lifetime, CollectionEvents& events, IndexRamBudget& indexRamBudget,
               oneapi::tbb::task_arena& arena, std::shared_ptr<Metrics> metrics = Metrics::detached(),
               CommitSnapshotRegistry::Now now = CommitSnapshotRegistry::Clock::now);

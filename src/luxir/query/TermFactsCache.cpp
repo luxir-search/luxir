@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "TermFactsCache.h"
 #include "SegmentMask.h"
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
+#include "TermQuery.h"
+#include "luxir/search/DocSet.h"
 #include "luxir/search/RequestMemTracker.h"
 #include "luxir/store/ReadAdvice.h"
 #include "luxir/store/ReadScopeBinding.h"
@@ -23,13 +26,14 @@ bool cachedParts(PostingsReader& reader, const DecodedFieldRecord& field) {
   }
   if (auto* norms = field.norms(); norms && (cached(field_parts::normsValues(*norms, reader.maxDoc(), field.docsWithField))
       || (field.docsWithField != reader.maxDoc() && cached(field.docsBitmap())))) return true;
+  if (auto* column = field.numberColumn(); column && cached(column->blocks())) return true;
   return false;
 }
 
 } // namespace
 
 void CachedTermInfo::checkAbsent(size_t segment, DocsEnumTier tier) const {
-  if (cold && !cold->segments.empty() && cold->segments[segment].status != SegmentFacts::Status::ABSENT) {
+  if (cold && !cold->segments.empty() && cold->segments[segment].status != SegmentStatus::Status::ABSENT) {
     throw ApiError(ErrorKind::INTERNAL, "unbound_term_stream", tier == DocsEnumTier::POSITIONS
         ? "term positions consumed before binding" : "term docs consumed before binding");
   }
@@ -59,7 +63,28 @@ char* TermFactsCache::allocRetained(size_t bytes, size_t alignment, std::string_
   }
 }
 
-const CachedTermInfo::SegmentFacts* TermFactsCache::exactFacts(
+void TermFactsCache::publishWindow(const Query& owner, size_t segment, std::vector<int32_t> docs) {
+  auto entry = std::ranges::find(windowed, &owner, &Windowed::owner);
+  if (entry == windowed.end()) {
+    auto slots = std::span((DocSet**)allocRetained(numSegments() * sizeof(DocSet*), alignof(DocSet*), "windowed docs"),
+                           numSegments());
+    std::ranges::fill(slots, nullptr);
+    entry = windowed.insert(windowed.end(), {&owner, slots});
+  }
+  if (entry->docs[segment]) throw std::logic_error("segment windowed twice");
+  size_t bytes = ArrDocSet::ramBytesForCapacity(docs.capacity());
+  if (memoryTracker) memoryTracker->charge(bytes, "term reads", "windowed docs");
+  try {
+    windowSets.push_back(std::make_unique<ArrDocSet>(std::move(docs)));
+  } catch (...) {
+    if (memoryTracker) memoryTracker->release(bytes);
+    throw;
+  }
+  if (memoryTracker) retainedBytes += bytes;
+  entry->docs[segment] = windowSets.back().get();
+}
+
+const CachedTermInfo::SegmentStatus* TermFactsCache::exactFacts(
     size_t segment, std::string_view field, std::string_view term) const {
   auto f = fieldInfoMap.find(field);
   if (f == fieldInfoMap.end()) return nullptr;
@@ -100,7 +125,9 @@ CachedTermInfo* TermFactsCache::bindStaged(CachedFieldInfo& field, std::string_v
   auto& info = iter->second;
   auto key = iter->first;
   const SegmentUse* use = canWait && root && root->defer && !root->independent ? &root->use : nullptr;
-  bool defer = use && !use->settled();
+  // A conjunction that may be windowed binds its streams together in bindProducts.
+  bool collect = use && root->windowOwner;
+  bool defer = use && (!use->settled() || collect);
   // Eager binds keep their entry view across a handoff. A deferred bind takes the final view.
   auto entry = use && !defer ? use->consumers(pool) : segments;
 #ifndef NDEBUG
@@ -117,7 +144,7 @@ CachedTermInfo* TermFactsCache::bindStaged(CachedFieldInfo& field, std::string_v
     }
   }
   if (defer) {
-    if (use->settled()) {
+    if (use->settled() && !collect) {
       auto effective = use->consumers(pool);
 #ifndef NDEBUG
       if (declaration) declaration->checkProducts(products, effective);
@@ -176,8 +203,28 @@ void TermFactsCache::bindProducts(TermReadUse& root) {
     if (product.declaration) product.declaration->checkProducts(product.wanted, product.membership->consumers(pool));
   }
 #endif
-  for (auto& product : products.subspan(TermReadResolver::tryProducts(*scope, *this, root))) {
+  std::span<DocSet*> windows;
+  const CachedTermInfo* lead = nullptr;
+  if (auto* owner = root.windowOwner) {
+    if (root.windowLead) lead = findTerm(root.windowLead->getField(), root.windowLead->getTerm());
+    // Distinct terms only: a repeated term shares one product. Besides them, a scored lead's field norms.
+    size_t terms = std::ranges::count_if(products, [](const StreamUse& product) { return product.term != nullptr; });
+    bool normsOnly = std::ranges::all_of(products, [](const StreamUse& product) {
+      return product.term || (product.wanted & ~TERM_STATS) == FIELD_NORMS;
+    });
+    if (terms == root.windowTerms && normsOnly && (lead || !root.windowLead)) {
+      TermReadResolver::bindWindows(*scope, *this, products, *owner, lead);
+      for (const auto& entry : windowed) {
+        if (entry.owner == owner) windows = entry.docs;
+      }
+    }
+  }
+  size_t resident = windows.empty() ? TermReadResolver::tryProducts(*scope, *this, root) : 0;
+  for (auto& product : products.subspan(resident)) {
     auto segments = product.membership->consumers(pool);
+    if (product.term && product.term != lead && !windows.empty()) {
+      segments = SegmentSet::select(pool, numSegments(), [&](size_t i) { return segments.test(i) && !windows[i]; });
+    }
     if (product.term) bindKnown(*product.field, product.key, *product.term, product.wanted, segments);
     else bindNorms(*product.field, segments);
   }

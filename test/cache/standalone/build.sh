@@ -24,7 +24,8 @@ objects=""
 pids=""
 for file in "$core"/CacheEngine.cpp "$core"/CacheLoad.cpp "$core"/CacheReclaim.cpp "$core"/CacheHeadroom.cpp "$core"/CoverSet.cpp \
     "$src"/luxir/store/ScopeOwner.cpp "$src"/luxir/store/CacheRound.cpp "$src"/luxir/store/ReadSource.cpp "$src"/luxir/store/RAMReadSource.cpp \
-    "$src"/luxir/store/PreadReadSource.cpp "$src"/luxir/store/FSReadHandle.cpp "$src"/luxir/store/ReadIOPool.cpp; do
+    "$src"/luxir/store/PreadReadSource.cpp "$src"/luxir/store/FSReadHandle.cpp "$src"/luxir/store/ReadIOPool.cpp \
+    "$src"/luxir/store/ReadServiceQueue.cpp; do
   object="$out/$(basename "$file" .cpp).o"
   $cxx $flags -c "$file" -o "$object" &
   pids="$pids $!"

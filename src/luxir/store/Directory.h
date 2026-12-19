@@ -48,6 +48,12 @@ struct FileCheck {
   bool matches(const FileDescriptor& expected) const { return size == expected.size && xxh3 == expected.xxh3; }
 };
 
+struct CopyStats {
+  uint64_t ranges = 0;
+  uint64_t readBytes = 0; // Successful completions, including reads discarded during drain.
+  uint64_t files = 0, mismatches = 0;
+};
+
 // One file open for a sequential checksum pass; see Directory::openChecksum.
 class ChecksumReader {
 public:
@@ -96,7 +102,8 @@ public:
   };
 
   struct FileCreateOptions {
-    std::optional<uint64_t> expectedSize;
+    std::optional<uint64_t> expectedSize = {};
+    bool mergeOutput = false;
   };
 
   struct FileInfo {
@@ -114,11 +121,18 @@ public:
   static constexpr Capabilities REMOTE = 1u << 4;          // bytes may be fetched over a network
   static constexpr Capabilities CACHED = 1u << 5;          // openFile returns images requiring scoped pins
   static constexpr Capabilities WHOLE_GET = 1u << 6;       // readPublished is a bounded whole-object get
+  static constexpr Capabilities STREAMING_OUTPUT = 1u << 7; // Output files retain upload tails.
   enum class ManifestRecovery { LIST, TIP_ONLY };
   virtual ManifestRecovery manifestRecovery() const { return ManifestRecovery::LIST; }
 
   // Unknown backends claim nothing, which selects the conservative fallbacks.
   virtual Capabilities capabilities() const { return 0; }
+  // Soft per-merge limit on physical output files, including the primary.
+  virtual uint64_t preferredMergeOutputFiles() const { return UINT64_MAX; }
+  // A positive upload age enables the writer's claim watch and idle flush deadline.
+  virtual std::chrono::milliseconds uploadMaxAge() const { return {}; }
+  // Register a signal-only callback for failed uploads or a stopped claim. Clearing it waits out the callback.
+  virtual void watchUploadFailures(std::function<void()>) {}
 
   // The factory's node-private temporary root. RAM and read-only views have none.
   const std::filesystem::path privateTemps;
@@ -219,6 +233,14 @@ public:
   // for backends that cannot link; the caller syncs it like any created file.
   // Holds at most one kCopyChunk range of the source at a time.
   void copyFile(Directory& source, std::string_view name);
+
+  // Price of a bounded copy from this source, or zero if no plan fits.
+  static uint64_t copyGrant(const ReadSource& src, uint64_t available);
+  // The caller holds the source bound to expected.name, reserves the grant,
+  // and owns the fresh destination name. Verify the stream before installation.
+  FileCheck copyFile(std::shared_ptr<ReadSource> src, const FileDescriptor& expected,
+                     std::string_view destName, ReadContextPtr context,
+                     uint64_t grantBytes, CopyStats& stats);
 
   // Only descriptors from a published snapshot authorize reuse; filenames alone
   // are not identities across collection incarnations. A hard link cannot
