@@ -23,7 +23,7 @@ void largeStoredSchema(LuxirNode& node);
 IndexResult largeStoredBatch(LuxirNode& node, int first, int count, bool commit, bool withNotes = true);
 
 enum class MergeCorpus { SMALL, STORED, POSTINGS };
-void buildMergeCorpus(LuxirNode& node, MergeCorpus corpus);
+void buildMergeCorpus(LuxirNode& node, MergeCorpus corpus, int extraTerms = 0);
 IndexResult forceMerge(LuxirNode& node);
 
 struct InputInventory {

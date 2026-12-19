@@ -200,7 +200,7 @@ IndexResult largeStoredBatch(LuxirNode& node, int first, int count, bool commit,
   return CollectionHelper(node).submit(update);
 }
 
-void buildMergeCorpus(LuxirNode& node, MergeCorpus corpus) {
+void buildMergeCorpus(LuxirNode& node, MergeCorpus corpus, int extraTerms) {
   bool small = corpus == MergeCorpus::SMALL;
   bool postings = corpus == MergeCorpus::POSTINGS;
   SchemaBuilder schema;
@@ -233,14 +233,15 @@ void buildMergeCorpus(LuxirNode& node, MergeCorpus corpus) {
   uint32_t random = 20261220;
   int segments = small ? 3 : 8;
   int rows = small ? 8 : postings ? 768 : 24;
+  int termsPerRow = (corpus == MergeCorpus::STORED ? 48000 : extraTerms) / rows;
   for (int seg = 0; seg < segments; ++seg) {
     CollectionHelper::UpdateBuilder update;
     for (int row = 0; row < rows; ++row) {
       int id = seg * rows + row;
       auto stored = storedPayload(postings ? 0 : small ? 256 : 896 << 10, random);
       std::string words = postings ? zipf.row(random) : id % 2 ? "cold other merge" : "cold merge";
-      if (corpus == MergeCorpus::STORED && !seg) {
-        for (int term = 0; term < 2000; ++term) {
+      if (!seg) {
+        for (int term = 0; term < termsPerRow; ++term) {
           words.push_back(' ');
           for (int letter = 0; letter < 96; ++letter) words.push_back((char)('a' + nextRandom(random) % 26));
         }

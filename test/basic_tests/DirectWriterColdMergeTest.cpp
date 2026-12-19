@@ -5,6 +5,7 @@
 #include "test/BucketTestUtils.h"
 #include "test/CollectionHelper.h"
 #include "test/QueryBuild.h"
+#include "test/SignalGate.h"
 
 #include <format>
 #include <iostream>
@@ -85,6 +86,64 @@ TEST(DirectWriterTest, VersityColdMergeMatchesFilesystem) {
     ASSERT_EQ(expected.size(), actual.size());
     for (size_t i = 0; i < actual.size(); ++i) EXPECT_TRUE(docEquals(expected[i], actual[i])) << i;
   }
+}
+
+TEST(DirectWriterTest, VersityCacheLimitedMergeWaitsForInputChange) {
+  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  ColdMergeBucket bucket;
+  Temp warm, cold, larger;
+  InputInventory inputs;
+  {
+    LuxirNode writer(bucket.config(warm, 64 * MiB), Mode::PULL);
+    ASSERT_NO_FATAL_FAILURE(buildMergeCorpus(writer, MergeCorpus::SMALL, 32000));
+    inputs = inputInventory(writer, bucket.options.bucket, bucket.prefix);
+  }
+  ASSERT_GT(inputs.largestRun, 2 * MiB);
+  SignalGate starts("mergeStart");
+  {
+    LuxirNode writer(bucket.config(cold, 2 * MiB), Mode::PULL);
+    CollectionHelper helper(writer);
+    auto index = helper.getIndexWriter();
+    auto select = [&] {
+      index->setMergeFactor(1000);
+      index->testDrain();
+      index->setMergeFactor(3);
+      index->testDrain();
+    };
+    auto first = bucket.proxy.requests();
+    select();
+    ASSERT_EQ(1u, starts.calls().size());
+    auto failure = index->testLastMergeFailure();
+    ASSERT_TRUE(failure);
+    EXPECT_NE(std::string::npos, failure->message.find("cache full"));
+    auto parked = bucket.proxy.requests();
+    select();
+    select();
+    EXPECT_FALSE(poll([&] { return starts.calls().size() > 1; }, 1s));
+    auto trace = bucket.proxy.trace();
+    auto attempted = inputReads(inputs, std::span(trace).subspan(first, parked - first));
+    EXPECT_GT(attempted.total.getBytes, 0u);
+    auto blocked = inputReads(inputs, std::span(trace).subspan(parked));
+    EXPECT_EQ(0u, blocked.total.gets());
+    EXPECT_EQ(0u, blocked.total.getBytes);
+    EXPECT_EQ(0u, blocked.incompleteGets);
+
+    auto forced = forceMerge(writer);
+    EXPECT_FALSE(forced.success);
+    EXPECT_EQ("cache_memory_limit", forced.error_code);
+    ASSERT_EQ(2u, starts.calls().size());
+    ASSERT_TRUE(helper.deleteById("8", UpdateMessage::COMMIT).success);
+    select();
+    ASSERT_EQ(3u, starts.calls().size());
+    EXPECT_EQ(23u, index->stats(false, false).liveDocs);
+  }
+  LuxirNode writer(bucket.config(larger, 64 * MiB), Mode::PULL);
+  auto index = CollectionHelper(writer).getIndexWriter();
+  index->setMergeFactor(3);
+  index->testDrain();
+  EXPECT_EQ(4u, starts.calls().size());
+  EXPECT_EQ(1u, index->stats(false, false).segments);
+  EXPECT_EQ(23u, index->stats(false, false).liveDocs);
 }
 
 void printReads(const InputReads& reads) {
@@ -173,6 +232,7 @@ std::optional<bool> measure(ColdMergeBucket& bucket, const InputInventory& input
                            after.admissionFailures, before.restoredChunks, after.restoredChunks,
                            before.discardedChunks, after.discardedChunks);
   if (automatic) {
+    EXPECT_EQ(1u, attempts.size());
     uint64_t firstGets = 0, firstBytes = 0, retryGets = 0, retryBytes = 0, retriesWithGets = 0;
     for (size_t i = 0; i < attempts.size(); ++i) {
       size_t next = i + 1 == attempts.size() ? trace.size() : attempts[i + 1];
@@ -188,7 +248,8 @@ std::optional<bool> measure(ColdMergeBucket& bucket, const InputInventory& input
     }
     std::cout << std::format("First attempt {} GETs, {} bytes. Later attempts {} GETs, {} bytes across {} retries with GETs.\n",
                              firstGets, firstBytes, retryGets, retryBytes, retriesWithGets);
-    EXPECT_FALSE(attempts.empty());
+    EXPECT_EQ(0u, retryGets);
+    EXPECT_EQ(0u, retryBytes);
   } else {
     std::cout << std::format("Client: {} {}\n", forced->success ? "success" : forced->error_code, forced->error_message);
     EXPECT_EQ(1u, attempts.size());

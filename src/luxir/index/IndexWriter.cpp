@@ -904,7 +904,7 @@ MergePolicy& IndexWriter::_mergePolicyLocked() {
 }
 
 namespace {
-enum class MergeFailureKind { TERMINAL, RETRY, ORDER, SCRATCH_FULL, SCRATCH_EOF, WORKSPACE_LIMIT };
+enum class MergeFailureKind { TERMINAL, RETRY, CACHE_LIMIT, ORDER, SCRATCH_FULL, SCRATCH_EOF, WORKSPACE_LIMIT };
 
 MergeFailureKind classifyMergeFailure(std::exception_ptr& error, MergeReadOrigin origin = MergeReadOrigin::NONE) {
   try {
@@ -927,7 +927,8 @@ MergeFailureKind classifyMergeFailure(std::exception_ptr& error, MergeReadOrigin
     if (e.code == "merge_run_fan_in" || e.code == "merge_posting_workspace_limit") return MergeFailureKind::WORKSPACE_LIMIT;
     if (e.code == "merge_scratch_full") return MergeFailureKind::SCRATCH_FULL;
     if (e.code == "storage_read_expired" && origin == MergeReadOrigin::PRIVATE_OUTPUT) return MergeFailureKind::RETRY;
-    if (e.code == "cache_memory_limit" || e.code == "index_sort_inspection_budget" || e.code == "index_sort_order_budget")
+    if (e.code == "cache_memory_limit") return MergeFailureKind::CACHE_LIMIT;
+    if (e.code == "index_sort_inspection_budget" || e.code == "index_sort_order_budget")
       return MergeFailureKind::RETRY;
     return MergeFailureKind::TERMINAL;
   } catch (const std::system_error& e) {
@@ -942,6 +943,11 @@ MergeFailureKind classifyMergeFailure(std::exception_ptr& error, MergeReadOrigin
   } catch (...) {
     return origin != MergeReadOrigin::NONE ? MergeFailureKind::RETRY : MergeFailureKind::TERMINAL;
   }
+}
+
+bool retrySelectionFailure(MergeFailureKind kind) {
+  // A cache refusal during selection has no admitted source set to park.
+  return kind == MergeFailureKind::RETRY || kind == MergeFailureKind::CACHE_LIMIT;
 }
 } // namespace
 
@@ -1296,7 +1302,7 @@ IndexWriter::PolicyMergeSelection IndexWriter::_admitPolicyProposalLocked(std::u
       failure.exceptionType = failure.message = "unknown";
       LOG_ERROR("Unknown failure admitting merge starting at segment {}", proposal.front().first);
     }
-    if (kind == MergeFailureKind::RETRY) {
+    if (retrySelectionFailure(kind)) {
       skipped.proposals.push_back(std::move(proposal));
       skipped.retryAtCutoff = true;
       return {};
@@ -1369,7 +1375,7 @@ std::optional<IndexWriter::PolicyMergeSelection> IndexWriter::_selectOrdinaryMer
     merges = policy.findMerges(segments);
   } catch (const std::exception& e) {
     auto error = std::current_exception();
-    skipped.retryAtCutoff |= classifyMergeFailure(error) == MergeFailureKind::RETRY;
+    skipped.retryAtCutoff |= retrySelectionFailure(classifyMergeFailure(error));
     LOG_ERROR("Merge policy failed to choose merges: {}", e.what());
     return {};
   } catch (...) {
@@ -1515,7 +1521,7 @@ IndexWriter::PolicyMergeSelection IndexWriter::selectPolicyMerge(std::unique_loc
         try { std::rethrow_exception(error); }
         catch (const std::exception& e) { LOG_WARN("Sort inspection failed for segment {}: {}", id, e.what()); }
         catch (...) { LOG_WARN("Sort inspection failed for segment {}: unknown exception", id); }
-        if (kind == MergeFailureKind::RETRY) skipped.probes.push_back({id, true});
+        if (retrySelectionFailure(kind)) skipped.probes.push_back({id, true});
         else stalledMerges.emplace_back(MergeSourceSet{{id, liveGen}}, false, nullptr);
       }
       if (!maySelect()) return {};
@@ -4736,10 +4742,12 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
       }
     }
 
+    bool parkForCache = failureKind == MergeFailureKind::CACHE_LIMIT && !clientOrigin && !swapCommitted && !admittedSources.empty();
     LOG_ERROR(
-      "Merge failed and was contained: sources=[{}] outputSegId={} outputPublished={} phase={} exceptionType={} message={}",
+      "Merge failed and was contained: sources=[{}] outputSegId={} outputPublished={} phase={} exceptionType={} message={}{}",
       sourceSegIdsString(), outputSegId, outputPublished, failure.phase,
-      failure.exceptionType, failure.message);
+      failure.exceptionType, failure.message,
+      parkForCache ? ". Automatic merge parked for these inputs until they change or the writer reopens. If this persists, increase the cache" : "");
     if (clientOrigin) std::rethrow_exception(mergeError);
   } else if (!outputPublished) {
     try {

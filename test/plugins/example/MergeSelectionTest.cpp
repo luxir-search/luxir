@@ -397,7 +397,7 @@ TEST_F(MergeSelectionTest, ordinaryPairRetriesInspectionAndExpiresItsOrderViolat
   EXPECT_EQ(1u, swapped.calls().size());
 }
 
-TEST_F(MergeSelectionTest, coldNumericReadRefusalRetriesTheAdmittedPair) {
+TEST_F(MergeSelectionTest, coldNumericReadRefusalStallsTheAdmittedPair) {
   LuxirConfig config;
   config.store.backend = "ram";
   config.store.layers = {"strict"};
@@ -407,16 +407,21 @@ TEST_F(MergeSelectionTest, coldNumericReadRefusalRetriesTheAdmittedPair) {
   w->setMergeFactor(100);
   // The numeric blocks must extend past the cache chunk that holds the header.
   SplitMix64 random(17);
-  for (auto prefix : {"a", "b"}) {
+  auto install = [&](std::string_view prefix) {
     std::vector<Doc> docs;
     for (int i = 0; i < 12000; ++i)
-      docs.push_back(flatdoc("id", prefix + std::to_string(i), "ts_i", (int64_t)random()));
-    ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
-  }
+      docs.push_back(flatdoc("id", std::string(prefix) + std::to_string(i), "ts_i", (int64_t)random()));
+    return h.indexAll(docs, UpdateMessage::COMMIT).success;
+  };
+  ASSERT_TRUE(install("a"));
+  ASSERT_TRUE(install("b"));
   sorted(h);
+  w->testDrain();
+  w->setMergeLimitDefaults(MergeLimitDefaults{.maxDocs = 24000, .vectorMaxDocs = 24000, .remoteMaxDocs = 24000});
   auto counts = cached.collections().storage().find<StrictLayer>()->counters;
   counts->discardUnpinned();
-  auto& reader = w->snapshots.readers.getReader()->segments()[0].postingsReader();
+  auto original = w->snapshots.readers.getReader();
+  auto& reader = original->segments()[0].postingsReader();
   auto blocks = reader.fieldInfo("ts_i")->numberColumn()->blocks();
   std::atomic<int> refusals = 0;
   counts->observeRounds([&](auto asks) {
@@ -439,11 +444,22 @@ TEST_F(MergeSelectionTest, coldNumericReadRefusalRetriesTheAdmittedPair) {
     return nullptr;
   });
   auto restore = scope_guard([&] { counts->observeRounds({}); Signal::unlisten("mergeExtentsPlaced"); });
-  SignalGate swapped("mergeSwap");
+  SignalGate starts("mergeStart"), stalled("mergeStalledInputs"), swapped("mergeSwap");
   w->setMergeFactor(2);
-  EXPECT_TRUE(swapped.wait());
   w->testDrain();
-  EXPECT_EQ(1, refusals.load());
+  ASSERT_EQ(1, refusals.load());
+  ASSERT_EQ(1u, starts.calls().size());
+  ASSERT_TRUE(stalled.wait());
+  // The new proposal includes C, but the live-docs cap trims it to A+B again.
+  ASSERT_TRUE(install("c"));
+  w->testDrain();
+  EXPECT_GE(stalled.calls().size(), 2u);
+  ASSERT_EQ(1u, starts.calls().size());
+  EXPECT_TRUE(swapped.calls().empty());
+  CollectionHelper::UpdateBuilder force;
+  ASSERT_TRUE(h.submit(force.commit(true, 1)).success);
+  w->testDrain();
+  EXPECT_EQ(2u, starts.calls().size());
   EXPECT_EQ(1u, swapped.calls().size());
   EXPECT_EQ(1, placements);
 }
