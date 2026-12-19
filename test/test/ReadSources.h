@@ -65,6 +65,7 @@ struct ReadDelay {
   uint32_t concurrency = 1;
   uint64_t throttleEvery = 0;  // Every Nth op fails with EAGAIN; zero disables injection.
   std::function<void(const ReadOp&)> onStart = nullptr;  // Runs on the worker before the simulated delay.
+  bool slows() const { return latency.count() || bytesPerSecond; }
 };
 
 // An op whose context expires during its latency fails with ReadAbandonedError, as a remote source would.

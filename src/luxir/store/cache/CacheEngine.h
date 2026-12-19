@@ -345,6 +345,10 @@ class Engine {
     uint32_t pooledLedgers = 0;                // How many: at most kPooledLedgers. Under mu.
     std::atomic<uint64_t> ledgerCreations = 0; // Creation attempts, updated under mu without a shared RMW.
     int64_t liveLedgers = 0;                   // Ledgers created here and not yet destroyed. Under mu.
+    // Item loans by the shard of the thread that took them, which also returns them. Relaxed
+    // atomics on the shard's own line: no RMW shared between threads that keep to their shards.
+    std::atomic<uint64_t> itemCheckouts = 0, itemDeclines = 0;
+    std::atomic<int64_t> itemLoans = 0, itemLoanPeak = 0;
   };
   struct alignas(16) Stripe : SpinLock {};
   // Counters. Relaxed atomics: written on slow paths, read by stats().
