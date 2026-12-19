@@ -77,6 +77,17 @@ void require(bool condition, std::string_view message) {
   if (!condition) throw std::runtime_error(std::string(message));
 }
 
+// A slow source: LUXIR_BENCH_DELAY_US per read, LUXIR_BENCH_DELAY_CONCURRENCY reads at once, and
+// LUXIR_BENCH_DELAY_MB_PER_S of aggregate bandwidth in units of 10^6 bytes (0 for unlimited).
+ReadDelay sourceDelay() {
+  ReadDelay delay;
+  delay.latency = std::chrono::microseconds(envNumber("LUXIR_BENCH_DELAY_US", "0"));
+  delay.bytesPerSecond = (uint64_t)envNumber("LUXIR_BENCH_DELAY_MB_PER_S", "0") * 1'000'000;
+  delay.concurrency = envNumber("LUXIR_BENCH_DELAY_CONCURRENCY", "64");
+  require(delay.concurrency > 0, "LUXIR_BENCH_DELAY_CONCURRENCY must be positive");
+  return delay;
+}
+
 class SourceDirectory {
   std::filesystem::path temporary;
 public:
@@ -137,11 +148,13 @@ struct SourceDispatch {
   std::atomic<uint32_t> active = 0;
   std::atomic<uint32_t> peak = 0;
   std::atomic<uint64_t> calls = 0;
+  std::atomic<uint64_t> waves = 0; // Delayed reads that found the source idle: dependent round trips.
 
   explicit SourceDispatch(ReadDelay delay) : delay(delay) {}
   void resetPeak() {
     peak = 0;
-    if (delay.latency.count()) {
+    waves = 0;
+    if (delay.slows()) {
       delayed.reset();
       delayed = std::make_unique<DelayingReadSource>(mux, delay);
     }
@@ -161,7 +174,7 @@ public:
   Shape shape() const override {
     auto shape = file->shape();
     // RAM reads complete inline. The delayed source accepts async submissions.
-    if (dispatch->delay.latency.count()) shape.concurrency = dispatch->delay.concurrency;
+    if (dispatch->delay.slows()) shape.concurrency = dispatch->delay.concurrency;
     return shape;
   }
   void read(std::span<const ReadOp> ops, ReadDone done) noexcept override {
@@ -172,8 +185,11 @@ public:
           auto op = ops[i];
           checkReadOp(op, size());
           op.offset += offset;
-          dispatch->delayed->read(std::span(&op, 1),
-              [done, i](size_t, std::exception_ptr error) { done(i, error); });
+          if (!dispatch->active.fetch_add(1)) ++dispatch->waves;
+          dispatch->delayed->read(std::span(&op, 1), [source = dispatch, done, i](size_t, std::exception_ptr error) {
+            --source->active;
+            done(i, error);
+          });
         } catch (...) { done(i, std::current_exception()); }
       }
       return;
@@ -447,6 +463,7 @@ struct Sample {
   uint32_t peak = 0;
   uint64_t warmCalls = 0;
   uint32_t retrievalWaves = 0;
+  uint64_t sourceWaves = 0;
 };
 
 void collect(Sample& sample, const MeasuredDirectory::Mark& open, const MeasuredDirectory::Mark& cold,
@@ -484,10 +501,7 @@ void coldRequest(benchmark::State& state, Shape shape, const char* name, int seg
                  OrdFormat idFormat) {
   auto mode = env("LUXIR_BENCH_COLD_SOURCE", "ram");
   require(mode == "ram" || mode == "fs" || mode == "direct", "invalid LUXIR_BENCH_COLD_SOURCE");
-  ReadDelay delay;
-  delay.latency = std::chrono::microseconds(envNumber("LUXIR_BENCH_DELAY_US", "0"));
-  delay.concurrency = envNumber("LUXIR_BENCH_DELAY_CONCURRENCY", "64");
-  require(delay.concurrency > 0, "LUXIR_BENCH_DELAY_CONCURRENCY must be positive");
+  auto delay = sourceDelay();
   auto hook = env("LUXIR_BENCH_COLD_HOOK");
   bool trace = env("LUXIR_BENCH_COLD_TRACE") == "1";
   auto cell = std::format("{}/{}/{}", name, segments, large ? "large" : "small");
@@ -619,7 +633,10 @@ void coldRequest(benchmark::State& state, Shape shape, const char* name, int seg
         }
       }
     }
-    if (counted) sample.peak = counted->dispatch->peakConcurrency();
+    if (counted) {
+      sample.peak = counted->dispatch->peakConcurrency();
+      sample.sourceWaves = counted->dispatch->waves;
+    }
     auto warm = request(engine, reader, shape, ids);
     warm->execute(-2);
     require(answers(*warm, shape, ids) == expected, "warm answer differs from direct");
@@ -645,6 +662,8 @@ void coldRequest(benchmark::State& state, Shape shape, const char* name, int seg
   state.counters["bytes"] = average(&Sample::bytes);
   state.counters["peak"] = average(&Sample::peak);
   state.counters["warm_calls"] = average(&Sample::warmCalls);
+  if (delay.slows()) state.counters["source_waves"] = average(&Sample::sourceWaves);
+  if (delay.bytesPerSecond) state.counters["mb_per_s"] = (double)delay.bytesPerSecond / 1e6;
   if (trace) {
     state.counters["retrieval_waves"] = average(&Sample::retrievalWaves);
     state.counters["id_trie_asked_bytes"] = (double)idTrieAsked / samples.size();
@@ -1437,9 +1456,7 @@ void constrainedBaseline(benchmark::State& state, BaselineCell cell, uint64_t ch
       (unsigned long long)indexBytes, (unsigned long long)options.capacityBytes,
       (unsigned long long)footprint.consumed, (unsigned long long)footprint.projected,
       (unsigned long long)footprint.open, (unsigned long long)footprint.overhead, (unsigned long long)footprint.cap);
-  ReadDelay delay;
-  delay.latency = std::chrono::microseconds(envNumber("LUXIR_BENCH_DELAY_US", "0"));
-  delay.concurrency = envNumber("LUXIR_BENCH_DELAY_CONCURRENCY", "64");
+  auto delay = sourceDelay();
   std::vector<BaselineSample> samples;
   for (auto _ : state) {
     auto entry = sample(delay, false, samples.size());
@@ -1635,9 +1652,7 @@ void ordinalPage(benchmark::State& state, int segments, bool large, OrdFormat fo
     const auto& [file, kind, start, bytes] = range;
     return std::format("{} {} {} +{}", file, logicalKindNames[(size_t)kind], start, bytes);
   };
-  ReadDelay delay;
-  delay.latency = std::chrono::microseconds(envNumber("LUXIR_BENCH_DELAY_US", "0"));
-  delay.concurrency = envNumber("LUXIR_BENCH_DELAY_CONCURRENCY", "64");
+  auto delay = sourceDelay();
   for (auto _ : state) {
     auto counted = std::make_shared<MeasuredDirectory>(source, snapshot.files, delay);
     cache::CacheOptions options;
@@ -1847,9 +1862,7 @@ void numericPage(benchmark::State& state, int segments, bool sparse, bool constr
   auto values = [](const LocalReq& req) { return std::get<api::ColInt>(req.docList("q")->columns.at("value_i").kind).v; };
   auto expected = run(direct);
   require(expected->ok() && expected->getMatchCount("q") == pageHits, "wrong direct page");
-  ReadDelay delay;
-  delay.latency = std::chrono::microseconds(envNumber("LUXIR_BENCH_DELAY_US", "0"));
-  delay.concurrency = envNumber("LUXIR_BENCH_DELAY_CONCURRENCY", "64");
+  auto delay = sourceDelay();
   uint64_t waits = 0, calls = 0, bytes = 0, warmCalls = 0, failures = 0;
   for (auto _ : state) {
     auto counted = std::make_shared<MeasuredDirectory>(source, snapshot.files, delay);
@@ -2758,10 +2771,7 @@ void coldIntersection(benchmark::State& state, IntersectionCell cell, int segmen
     if (cell.scores()) require(answer(req, "q", false) == answer(*reference, "q", false), "scored answer changed");
   };
 
-  ReadDelay delay;
-  delay.latency = std::chrono::microseconds(envNumber("LUXIR_BENCH_DELAY_US", "0"));
-  delay.concurrency = envNumber("LUXIR_BENCH_DELAY_CONCURRENCY", "64");
-  require(delay.concurrency > 0, "source concurrency must be positive");
+  auto delay = sourceDelay();
   cache::CacheOptions options;
   options.capacityBytes = 2 * indexBytes + (64ULL << 20);
   options.chunkBytes = intersectionChunk;

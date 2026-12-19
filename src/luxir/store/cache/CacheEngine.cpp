@@ -944,7 +944,15 @@ bool ItemRecords::tryCheckout(Ledger& native, FileState& file, uint32_t slots) n
   engine = ledger->engine;
   home = Engine::threadShard();
   node = engine->acquireNode(home, Engine::NodeGrowth::OPTIONAL);
-  if (!node) return false;
+  auto& shard = engine->shards[home];
+  if (!node) {
+    shard.itemDeclines.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  shard.itemCheckouts.fetch_add(1, std::memory_order_relaxed);
+  int64_t open = shard.itemLoans.fetch_add(1, std::memory_order_relaxed) + 1;
+  int64_t peak = shard.itemLoanPeak.load(std::memory_order_relaxed);
+  while (open > peak && !shard.itemLoanPeak.compare_exchange_weak(peak, open, std::memory_order_relaxed)) {}
   image = pin;
   SpinGuard guard(node->itemLock);
   assert(!node->lock.load() && !node->used && !node->live && node->freeHead == kNoRec && !node->next);
@@ -975,6 +983,7 @@ ItemRecords::~ItemRecords() {
     node->lock.store(nullptr);
   }
   // live and freeHead never participate in a private borrow and still have their pooled values.
+  engine->shards[home].itemLoans.fetch_sub(1, std::memory_order_relaxed);
   engine->recycleNode(node, home);
 }
 
@@ -1548,6 +1557,14 @@ CacheStats Engine::stats() const {
 #ifndef NDEBUG
   for (const auto& shard : shards) s.ledgerCreations += shard.ledgerCreations.load(std::memory_order_relaxed);
 #endif
+  int64_t loans = 0;
+  for (const auto& shard : shards) {
+    s.itemCheckouts += shard.itemCheckouts.load(std::memory_order_relaxed);
+    s.itemCheckoutDeclines += shard.itemDeclines.load(std::memory_order_relaxed);
+    loans += shard.itemLoans.load(std::memory_order_relaxed);
+    s.itemLoanPeak += (uint64_t)shard.itemLoanPeak.load(std::memory_order_relaxed);
+  }
+  s.itemLoans = (uint64_t)std::max<int64_t>(0, loans);
   s.chargedBytes = (uint64_t)std::max<int64_t>(0, budget.charged());
   s.peakChargedBytes = (uint64_t)std::max<int64_t>(0, budget.peak());
   s.engineBytes = budget.meta();
