@@ -29,8 +29,11 @@
 #include "luxir/util/Signal.h"
 #include "luxir/util/Uuid.h"
 
+#include <chrono>
+#include <condition_variable>
 #include <exception>
 #include <mutex>
+#include <stop_token>
 #include <thread>
 
 namespace luxir {
@@ -1233,10 +1236,24 @@ std::vector<Collections::SplitPart> Collections::split(const CollectionId& from,
   if (!shard->iw) throw ReadOnlyError("collection '" + from.label() + "' is not written by this node");
 
   // Every acknowledged update is in the snapshot. Its pin keeps the files
-  // linkable while the parts are made; each step refreshes it.
+  // linkable while the parts are made. One step (copying a part's files from a
+  // backend without hard links, or scanning a large segment's key terms) can
+  // outlast the pin idle timeout, so a keepalive touches the pin until the
+  // split returns; each step checks it is still held.
   shard->iw->commit();
   auto snapshot = shard->snapshots->acquire();
   if (!snapshot) throw CollectionUnavailableError("collection '" + from.label() + "' has no snapshot");
+  std::jthread keepAlive([&registry = *shard->snapshots, id = snapshot->id](std::stop_token finished) {
+    std::mutex mutex;
+    std::condition_variable_any timer;
+    std::unique_lock lock(mutex);
+    auto tick = std::max(std::chrono::milliseconds(1), registry.pinIdleTimeout() / 3);
+    while (!finished.stop_requested()) {
+      timer.wait_for(lock, finished, tick, [] { return false; });
+      // A revoked pin stays revoked: the next step reports it.
+      if (!finished.stop_requested() && !registry.touch(id)) return;
+    }
+  });
   auto refreshPin = [&] {
     if (!shard->snapshots->touch(snapshot->id, 1)) {
       throw CollectionUnavailableError("the snapshot of '" + from.label() + "' being split expired; retry the split");

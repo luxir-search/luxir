@@ -5,10 +5,14 @@
 #include <format>
 #include <memory_resource>
 #include <xxhash.h>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <memory>
+#include <thread>
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/server/HttpServer.h"
+#include "luxir/util/Signal.h"
 #include "test/CollectionHelper.h"
 #include "test/HttpReq.h"
 #include "test/LocalReq.h"
@@ -174,6 +178,25 @@ TEST(CollectionSplitStorageTest, httpSplitLinksFilesAndSurvivesRestart) {
   EXPECT_EQ(4u, k0.size() + k1.size());
   for (const auto& id : k0) EXPECT_EQ(0u, XXH3_64bits(id.data(), id.size()) % 2) << id;
   for (const auto& id : k1) EXPECT_EQ(1u, XXH3_64bits(id.data(), id.size()) % 2) << id;
+}
+
+// A step that outlasts the pin idle timeout (a part copied byte by byte from
+// an object store) must not expire the snapshot being split. A delayed catalog
+// publication inside each part's copy stands in for the slow copy.
+TEST_F(CollectionSplitTest, slowPartOutlastsThePinIdleTimeout) {
+  using namespace std::chrono_literals;
+  big.collection().getShard()->getSnapshots().setPolicy({200ms, 1024ULL * 1024 * 1024});
+  // Shared, so a late emit cannot touch a dead local.
+  auto delays = std::make_shared<std::atomic<int>>(0);
+  Signal::listen("catalogPublished", [delays](void*, void*, void*) -> void* {
+    if (delays->fetch_add(1, std::memory_order_relaxed) < 3) std::this_thread::sleep_for(400ms);
+    return nullptr;
+  });
+  auto parts = split({"left", "right"});
+  Signal::unlisten("catalogPublished");
+  EXPECT_GT(delays->load(), 0);
+  ASSERT_EQ(2u, parts.size());
+  EXPECT_EQ(all.size(), idsOf(node, "left").size() + idsOf(node, "right").size());
 }
 
 TEST_F(CollectionSplitTest, catalogActivatesPartsTogether) {
