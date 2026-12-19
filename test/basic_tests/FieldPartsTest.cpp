@@ -224,10 +224,10 @@ TEST(FieldRecordCodecTest, stringDictionaryRoundTripsAndChecksItsParts) {
   field.header.type = FieldType::STRING;
   field.header.flags = FieldType::COLUMN_STORED;
   auto offset = Postings::LUXIR_HEADER.size();
-  // Two 3-byte entries, then the ordinals: one descriptor after at most one payload byte.
+  // Two 3-byte entries, then the ordinals: at most one payload byte, then one descriptor.
   field_parts::BytesColumn column;
   column.values = {{0, offset}, 6};
-  column.ords = {{0, offset + 6}, OrdColumnFormat::metadataBytes(2) + 1};
+  column.ords = {{0, offset + 6}, 1, field_parts::OrdMode::PREDICTED, field_parts::OrdIndexing::RANK};
   column.entries = 2;
   column.valueBytes = 6;
   std::array<uint64_t, 1> files{offset + 64};
@@ -243,17 +243,41 @@ TEST(FieldRecordCodecTest, stringDictionaryRoundTripsAndChecksItsParts) {
 
   auto single = column;
   single.entries = 1;
-  single.ords = {};
+  single.ords.location = {0, offset + 3};
+  single.ords.valuesBytes = 0;
   single.values.bytes = 3;
   EXPECT_EQ(single, *decode(single)->bytesColumn());
 
-  auto tooMany = column;
-  tooMany.entries = 3;
-  tooMany.values.bytes = 9;
-  EXPECT_ANY_THROW(decode(tooMany));
-  auto oversized = column;
-  oversized.ords.bytes += 1;
-  EXPECT_ANY_THROW(decode(oversized));
+  // The record ends with the column: entries, plain size, then the ord column's
+  // options, file, offset and payload size, one byte each.
+  field.setColumn(WrittenColumn{column, 2, {2, {}}, {}, {}, {}});
+  EncodedFieldRecord record(field, 2);
+  ASSERT_LT(offset + 6, 128u);
+  auto end = record.bytes.size();
+  auto expectInvalid = [&](const std::vector<char>& bytes, std::string_view reason) {
+    try {
+      FieldRecordCodec::decode(bytes, 2, files, -1);
+      ADD_FAILURE() << "Expected corruption: " << reason;
+    } catch (const std::runtime_error& e) {
+      EXPECT_TRUE(std::string_view(e.what()).contains(reason)) << e.what();
+    }
+  };
+  ASSERT_EQ(2, record.bytes[end - 6]);
+  ASSERT_EQ(1, record.bytes[end - 4]);  // PREDICTED, indexed by rank.
+  ASSERT_EQ(1, record.bytes[end - 1]);
+  auto tooMany = record.bytes;
+  tooMany[end - 6] = 3;
+  expectInvalid(tooMany, "more dictionary entries than values");
+  auto direct = record.bytes;  // A DIRECT ord column records no payload size.
+  direct[end - 4] = 0;
+  direct.pop_back();
+  expectInvalid(direct, "dictionary ordinal mode");
+  auto docIndexed = record.bytes;
+  docIndexed[end - 4] = 3;
+  expectInvalid(docIndexed, "dictionary ordinal mode");
+  auto oversized = record.bytes;  // Two values over two entries take one bit each.
+  oversized[end - 1] = 2;
+  expectInvalid(oversized, "predicted ordinal payload size");
 }
 
 TEST(FieldRecordCodecTest, zeroDocRecordIsRejectedAndOmitted) {

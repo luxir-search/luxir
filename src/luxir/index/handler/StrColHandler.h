@@ -339,21 +339,24 @@ private:
         size -= take;
       }
     };
-    DictionarySample sample((uint64_t)numValues, plainBytes);
-    if (sample.active()) {
-      uint64_t rank = 0;
-      bool sampling = true;
-      valSizeStream.visitValues(inverter.pool, [&](auto size) {
-        if (!sampling) return;
-        if (sample.sampled(rank++)) {
-          sampling = sample.add(next((size_t)size));
-        } else {
-          skip((size_t)size);
-        }
-      });
-      inverter.noteFlushWorkspace(sample.buildBytes() + spanning.capacity());
-      if (sample.rejects()) return std::nullopt;
-      rewind();
+    {
+      // The sample is released before the dictionary is built.
+      DictionarySample sample((uint64_t)numValues, plainBytes);
+      if (sample.active()) {
+        uint64_t rank = 0;
+        bool sampling = true;
+        valSizeStream.visitValues(inverter.pool, [&](auto size) {
+          if (!sampling) return;
+          if (sample.sampled(rank++)) {
+            sampling = sample.add(next((size_t)size));
+          } else {
+            skip((size_t)size);
+          }
+        });
+        inverter.noteFlushWorkspace(sample.buildBytes() + spanning.capacity());
+        if (sample.rejects()) return std::nullopt;
+        rewind();
+      }
     }
     StringDictionary dictionary(StringDictionary::budget(plainBytes));
     bool stopped = false;
@@ -365,8 +368,10 @@ private:
       if (id) ids.push_back(*id);
       stopped = !id;
     });
-    // Ids are reserved for every value, but a build that overflows early touches few.
-    inverter.noteFlushWorkspace(ids.size() * sizeof(uint32_t) + dictionary.buildBytes() + spanning.capacity());
+    // Ids are reserved for every value, but a build that overflows early touches
+    // few. Writing the ordinals then holds one block descriptor per block.
+    inverter.noteFlushWorkspace(ids.size() * sizeof(uint32_t) + dictionary.buildBytes() + spanning.capacity()
+                                + PredictedOrdsWriter::workspaceBytes((uint64_t)numValues));
     if (stopped ||
         !StringDictionary::pays(dictionary.bytes(), dictionary.size(), (uint64_t)numValues, plainBytes)) {
       return std::nullopt;

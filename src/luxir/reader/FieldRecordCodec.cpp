@@ -72,7 +72,7 @@ struct OrdOptions {
 constexpr uint8_t HAS_END_OFFSETS = 1u << 0;
 // A vector column in an encoding other than f32 carries the encoding byte.
 constexpr uint8_t HAS_VECTOR_ENCODING = 1u << 1;
-// A dictionary bytes column carries its entry count, plain size and ordinals.
+// A dictionary bytes column carries its entry count, plain size and ord column.
 constexpr uint8_t HAS_DICTIONARY = 1u << 2;
 // Sparse norm bytes are indexed by docs-with-field rank.
 constexpr uint8_t SPARSE_NORMS = 1u << 0;
@@ -419,20 +419,27 @@ public:
   }
 
   void part(const Errors& io, const OrdColumn& column) {
-    if (column.mode > OrdMode::LAST || column.indexing > OrdIndexing::LAST) io.invalid("ordinal mode");
     if (header.parts.has(FieldPart::VALUE_RANKS) && column.indexing == OrdIndexing::DOC_ID) {
       io.invalid("doc-indexed ordinals with end-value ranks");
     }
-    auto width = OrdColumnFormat::width(header.indexedTotals.numTerms);
-    if (header.indexedTotals.numTerms > INT32_MAX) io.invalid("ordinal width");
-    auto count = OrdColumn::encodedCount(column.indexing, maxDoc, header.numValues);
-    auto direct = OrdColumnFormat::directBytes(count, width);
+    auto numTerms = (uint64_t)header.indexedTotals.numTerms;
+    ordColumn(io, column, OrdColumn::encodedCount(column.indexing, maxDoc, header.numValues), numTerms,
+              OrdColumnFormat::width(numTerms));
+  }
+
+  // An ord column of `count` encoded values over ordinals up to `numTerms`,
+  // whose PREDICTED payload is at most `predictedWidth` bits per value.
+  void ordColumn(const Errors& io, const OrdColumn& column, uint64_t count, uint64_t numTerms, uint8_t predictedWidth) {
+    if (column.mode > OrdMode::LAST || column.indexing > OrdIndexing::LAST) io.invalid("ordinal mode");
+    if (numTerms > INT32_MAX) io.invalid("ordinal width");
     auto values = column.values();
     if (column.mode == OrdMode::DIRECT) {
-      if (column.valuesBytes != direct) io.invalid("direct ordinal payload size");
+      if (column.valuesBytes != OrdColumnFormat::directBytes(count, OrdColumnFormat::width(numTerms))) {
+        io.invalid("direct ordinal payload size");
+      }
       extents.add(io, values);
     } else {
-      if (column.valuesBytes > direct) io.invalid("predicted ordinal payload size");
+      if (column.valuesBytes > OrdColumnFormat::directBytes(count, predictedWidth)) io.invalid("predicted ordinal payload size");
       extents.check(io, values);
       extents.add(io, values, ordBlockMetadata(column, count));
     }
@@ -461,22 +468,16 @@ public:
     }
   }
 
-  // Entries are distinct, so there are at most as many as values. The ordinals
-  // hold one predicted block descriptor per block after a payload no larger
-  // than the directly packed ordinals.
+  // Entries are distinct, so there are at most as many as values. The
+  // ordinals are an ord column over the entries, PREDICTED and indexed by
+  // value rank: a payload of at most bit_width(entries - 1) bits per value,
+  // then one block descriptor per block.
   void stringDictionary(const Errors& io, const BytesColumn& column) {
     auto values = (uint64_t)header.numValues;
     if (column.entries > values) io.invalid("more dictionary entries than values");
-    if (column.entries == 1) {
-      if (column.ords) io.invalid("ordinals for a single dictionary entry");
-      return;
-    }
-    auto metadata = OrdColumnFormat::metadataBytes(values);
-    auto direct = OrdColumnFormat::directBytes(values, dictionaryOrdWidth(column.entries));
-    if (column.ords.bytes < metadata || column.ords.bytes - metadata > direct) {
-      io.invalid("dictionary ordinals size");
-    }
-    extents.add(io, column.ords);
+    const auto& ords = column.ords;
+    if (ords.mode != OrdMode::PREDICTED || ords.indexing != OrdIndexing::RANK) io.invalid("dictionary ordinal mode");
+    ordColumn(io, ords, values, column.entries, OrdColumnFormat::predictedWidth(column.entries));
   }
 
   void part(const Errors& io, const Points& points) {
@@ -665,7 +666,8 @@ void writePart(Writer& out, const OrdColumn& column) {
   if (column.mode == OrdMode::PREDICTED) out.writeVarUInt(column.valuesBytes);
 }
 
-void readOrdColumn(Reader& in, OrdColumn& column, const FieldRecordHeader& header, int32_t maxDoc) {
+// Reads an ord column of `numValues` values over ordinals up to `numTerms`.
+void readOrdColumn(Reader& in, OrdColumn& column, int32_t maxDoc, int64_t numValues, uint64_t numTerms) {
   auto options = in.readOptions(OrdOptions::PREDICTED | OrdOptions::DOC_INDEXED);
   column.mode = options & OrdOptions::PREDICTED ? OrdMode::PREDICTED : OrdMode::DIRECT;
   column.indexing = options & OrdOptions::DOC_INDEXED ? OrdIndexing::DOC_ID : OrdIndexing::RANK;
@@ -673,8 +675,8 @@ void readOrdColumn(Reader& in, OrdColumn& column, const FieldRecordHeader& heade
   if (column.mode == OrdMode::PREDICTED) {
     column.valuesBytes = in.readVarUInt();
   } else {
-    auto bytes = OrdColumnFormat::directBytes(OrdColumn::encodedCount(column.indexing, maxDoc, header.numValues),
-                                             OrdColumnFormat::width(header.indexedTotals.numTerms));
+    auto bytes = OrdColumnFormat::directBytes(OrdColumn::encodedCount(column.indexing, maxDoc, numValues),
+                                             OrdColumnFormat::width(numTerms));
     if (bytes > seg_location::maxOffset()) in.invalid("direct ordinal payload exceeds the file offset limit");
     column.valuesBytes = (uint64_t)bytes;
   }
@@ -689,12 +691,13 @@ void writePart(Writer& out, const BytesColumn& column) {
   if (column.dictionary()) {
     out.writeVarUInt(column.entries);
     out.writeVarUInt(column.valueBytes);
-    // A single entry needs no ordinals.
-    if (column.entries > 1) writeSlice(out, column.ords);
+    writePart(out, column.ords);
   }
 }
 
-void readPart(Reader& in, BytesColumn& column) {
+// A dictionary's ordinals are an ord column over its entries; the record check
+// rejects all but PREDICTED and RANK.
+void readBytesColumn(Reader& in, BytesColumn& column, int32_t maxDoc, int64_t numValues) {
   auto options = in.readOptions(HAS_END_OFFSETS | HAS_VECTOR_ENCODING | HAS_DICTIONARY);
   if (options & HAS_VECTOR_ENCODING) {
     // f32 is recorded by leaving the byte out; the shared check validates the rest.
@@ -707,7 +710,7 @@ void readPart(Reader& in, BytesColumn& column) {
     column.entries = in.readVarUInt();
     if (!column.entries) in.invalid("empty string dictionary");
     column.valueBytes = in.readVarUInt();
-    if (column.entries > 1) column.ords = readSlice(in);
+    readOrdColumn(in, column.ords, maxDoc, numValues, column.entries);
   }
 }
 
@@ -984,13 +987,16 @@ FieldRecordPtr FieldRecordCodec::decode(std::span<const char> bytes, int32_t max
         break;
       case ColumnKind::ORD: {
         auto& column = layout.place<OrdColumn>(base, FieldPart::COLUMN);
-        readOrdColumn(in, column, header, maxDoc);
+        readOrdColumn(in, column, maxDoc, header.numValues, (uint64_t)header.indexedTotals.numTerms);
         checks.part(in, column);
         break;
       }
-      case ColumnKind::BYTES:
-        readCheckedPart(in, checks, layout.place<BytesColumn>(base, FieldPart::COLUMN));
+      case ColumnKind::BYTES: {
+        auto& column = layout.place<BytesColumn>(base, FieldPart::COLUMN);
+        readBytesColumn(in, column, maxDoc, header.numValues);
+        checks.part(in, column);
         break;
+      }
       case ColumnKind::NONE: std::unreachable();
     }
   }
