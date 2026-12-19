@@ -246,10 +246,7 @@ public:
 
   virtual ~SearchRequest();
 
-  ReadScope makeReadScope() {
-    return ReadScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins), readContext,
-                     &adviceBudget);
-  }
+  ReadScope makeReadScope() { return ReadScope(ReadScope::Stage{}, readScope); }
   uint64_t adviceDeclaredBytes() const { return adviceBudget.bytes(); }
 
   uint64_t readPinnedBytes() const { return readPins.bytes(); }

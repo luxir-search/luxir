@@ -17,6 +17,7 @@ class ReadRound;
 class ReadScope {
   using Impl = cache::ScopeOwner;
   std::atomic<Impl*> impl = nullptr;  // Published on the first cached pin; owned until joined destruction.
+  Impl* lent = nullptr;  // A stage's borrowed headroom owner of its request; never owned or replaced.
   ReadRole scopeRole;
   std::shared_ptr<PinAccount> account;
   ReadContextPtr readContext;  // Handed to the sources of fills this scope starts; may be null.
@@ -26,8 +27,13 @@ class ReadScope {
   friend struct ScopedReadPin;
 public:
   using Role = ReadRole;
+  struct Stage {};
   ReadScope(Role role, std::shared_ptr<PinAccount> account, ReadContextPtr context = {},
             AdviceBudget* adviceBudget = nullptr);
+  // A stage of `request`, which outlives it: same role, account, context and advice budget. A
+  // headroom pin holds nothing of its own, so a stage borrows the request's admitted headroom
+  // owner for that engine instead of enrolling again; recorded pins still release with the stage.
+  ReadScope(Stage, const ReadScope& request);
   ~ReadScope() noexcept;  // All users and pending operations must have joined.
   ReadScope(const ReadScope&) = delete;
   ReadScope& operator=(const ReadScope&) = delete;

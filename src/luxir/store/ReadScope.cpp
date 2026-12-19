@@ -8,6 +8,7 @@
 #include "cache/CachedInputFile.h"
 #include "cache/PinPath.h"
 #include "luxir/util/Signal.h"
+#include <string_view>
 
 namespace luxir {
 
@@ -42,13 +43,19 @@ ReadScopeAccess::Entry& ReadScopeAccess::create(ReadScope& scope, const std::sha
 
 ReadScope::ReadScope(Role role, std::shared_ptr<PinAccount> account, ReadContextPtr context, AdviceBudget* adviceBudget)
     : scopeRole(role), account(std::move(account)), readContext(std::move(context)), adviceBudget(adviceBudget) {}
+ReadScope::ReadScope(Stage, const ReadScope& request)
+    : ReadScope(request.scopeRole, request.account, request.readContext, request.adviceBudget) {
+  auto* held = request.impl.load(std::memory_order_acquire);
+  if ((uintptr_t)held > 2 && held->headroom()) lent = held;
+}
 ReadScope::~ReadScope() noexcept { delete impl.load(std::memory_order_relaxed); }
 
 const char* ReadScope::protection() const {
   auto* state = impl.load(std::memory_order_acquire);
   // Request profiles are read after joined work, not during first-entry publication.
   assert((uintptr_t)state != 1 && (uintptr_t)state != 2);
-  return state ? state->protection() : "none";
+  if (!lent) return state ? state->protection() : "none";
+  return !state || std::string_view(state->protection()) == "headroom" ? "headroom" : "mixed";
 }
 
 // Reports a typed probe after either pin path returns.
