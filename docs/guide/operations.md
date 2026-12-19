@@ -523,7 +523,8 @@ Placement code moves a writer between nodes sharing one store with
 `source.detachCollection(id, targetNodeId)` followed by
 `target.attachCollection(id)`. Detach writes a final commit, closes the writer,
 and changes the catalog assignment. It does not delete the collection or change
-its incarnation. Uncommitted concurrent updates may be lost. A failed final
+its incarnation. Concurrent updates are either in the final commit or refused
+with `read_only`; none is acknowledged and then lost. A failed final
 commit is reported after the handoff, so the target can still attach. A writer
 that had already failed (its collection answers "unavailable") skips the final
 commit and detaches successfully, dropping its unpublished updates unless an
@@ -535,6 +536,21 @@ session cache policy for a later re-attach. If the old owner is dead, use
 `target.attachCollection(id, true)` to take over its assignment and fence its
 writer. Without force, attach requires the assignment to name this node.
 These are writer-node engine hooks; read-only nodes and followers refuse them.
+Nodes with bucket sync configured refuse attach, detach, demote and close.
+`demoteCollection(id)` instead stops only the writer: it commits, closes, and keeps
+serving reads. `closeCollection(id)` commits, closes and unloads the collection
+on this node and keeps its assignment. A writer that had already failed (its
+collection answers "unavailable") skips that commit: close drops its
+unpublished updates and succeeds. Afterwards the collection answers
+"unavailable" (closed on this node) here until it is attached again, and a
+second close fails with "not found", as there is nothing loaded to close.
+`attachCollection(id, Collections::Role::READ_ONLY)` serves a
+collection without a writer or an assignment. A read-only node loads its collections
+itself, so it normally has the collection already, and a collection closed there is
+loaded again at its next refresh.
+Such a view serves the snapshot it opened until a publisher advances it. On
+shared storage the shared-store refresh does that, as on a read-only node;
+otherwise the engine does not fetch newer commits for it.
 
 ## Collection lifecycle
 

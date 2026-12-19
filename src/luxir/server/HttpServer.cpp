@@ -4050,6 +4050,13 @@ private:
     // The stream holds a cached writer, so a collection deleted mid-stream is only
     // visible here.  A batch that races the close is instead rejected inside the
     // graph and folded as a batch error; the batch after it ends the stream here.
+    // A stopped admission (demote, close, detach) is checked per batch for the
+    // same reason: the batches admitted before it stand, the stream ends here.
+    if (target->indexWriter->admissionStopped()) {
+      failStreamingUpdate(ReadOnlyError("collection '" + state->batch->collectionName +
+                                        "' no longer accepts updates on this node").info());
+      return false;
+    }
     if (target->indexWriter->isClosed()) {
       failStreamingUpdate({ErrorKind::UNAVAILABLE, "writer_closed",
                            "NDJSON batch rejected: index writer for collection '" +

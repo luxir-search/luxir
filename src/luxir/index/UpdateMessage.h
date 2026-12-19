@@ -70,6 +70,11 @@ public:
   int64_t commit_within_ms = 0;
   int32_t maxSegments = 0;  // 0 means no client-requested merge target.
 
+  // An update request from a client (any transport): admission refuses it
+  // once the writer stopped admission (IndexWriter::stopAdmission). Commits,
+  // merges and maintenance the engine submits itself are not.
+  bool fromRequest = false;
+
   // Internal synthetic commits use this to publish an already-produced segment
   // layout without flushing unrelated inverter state that arrived later.
   bool publishOnly = false;

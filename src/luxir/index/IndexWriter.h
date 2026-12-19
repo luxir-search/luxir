@@ -220,6 +220,7 @@ class IndexWriter {
   // Set once when closing, never cleared.
   std::atomic<bool> closed = false;
   std::atomic<bool> failed = false;
+  std::atomic<bool> refusingUpdates = false;  // stopAdmission
   std::shared_ptr<const std::string> failureReason; // immutable once failed is published
   std::mutex closeMutex;
   std::mutex publicationMutex; // held only while constructing and publishing a manifest
@@ -725,6 +726,16 @@ public:
     return startUpdateNode->try_put(msg);
   }
 
+  // From now on every update request (UpdateMessage::fromRequest) and client
+  // schema change is refused (ReadOnlyError), ordered against this writer's
+  // commits: a request is either sequenced before a commit submitted after
+  // this call, and so is in it, or refused whole. Internal commits and merges
+  // go on. For a caller that is about to commit and close the writer.
+  void stopAdmission() noexcept { refusingUpdates.store(true, std::memory_order_release); }
+  // Undoes stopAdmission (the final commit failed and the writer stays).
+  void resumeAdmission() noexcept { refusingUpdates.store(false, std::memory_order_release); }
+  bool admissionStopped() const noexcept { return refusingUpdates.load(std::memory_order_acquire); }
+
   std::shared_ptr<const std::string> getFailureReason() const {
     return failed.load(std::memory_order_acquire) ? failureReason : nullptr;
   }
@@ -749,7 +760,11 @@ public:
   // Publish over the last physical snapshot without waiting for commit preparation.
   const CommitId& initialCommit() const { return openingCommit; }
   void setSchema(std::shared_ptr<Schema> schema);
-  std::shared_ptr<const CommitSnapshot> updateSchema(std::function<std::shared_ptr<Schema>(const Schema*)> change);
+  // A schema change asked for by a client (`request`) is refused once
+  // admission stopped, checked under the publication mutex and so ordered
+  // against the commits: none is published after the final commit.
+  std::shared_ptr<const CommitSnapshot> updateSchema(std::function<std::shared_ptr<Schema>(const Schema*)> change,
+                                                     bool request = false);
   std::shared_ptr<Schema> getSchema() const { return lastSnapshot.load()->schema; }
 
   // Releases an inverter back to the pool.
@@ -798,6 +813,12 @@ private:
     if (failed.load(std::memory_order_acquire) || (closed.load(std::memory_order_relaxed)
         && dynamic_cast<MergeCommitMessage*>(&msg) == nullptr)) {
       throw IndexWriterClosedError("index writer is closed");
+    }
+    // This node is serial, so a request admitted here is ordered against every
+    // commit: one that arrives after stopAdmission() is refused here instead. A
+    // closed writer keeps its own answer.
+    if (msg.fromRequest && admissionStopped()) {
+      throw ReadOnlyError("collection no longer accepts updates on this node");
     }
     msg.schema = lastSnapshot.load()->schema;
     // Sequences must start at 0 for the sequencer nodes.
