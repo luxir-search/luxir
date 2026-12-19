@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <system_error>
 #include <unistd.h>
 
@@ -28,6 +29,44 @@ CacheFullError::CacheFullError(uint64_t needed, uint64_t budget, uint64_t charge
                      : std::string(", pinned not observed: no reclaim scan ran"))),
       neededBytes(needed), budgetBytes(budget), chargedBytes(charged), loadingBytes(loading),
       pinnedBytes(pinnedObserved), didScan(scanned), drain(draining) {}
+
+std::string reservationLimits(int overcommitMode, uint64_t addressSpaceBytes) {
+  std::string limits;
+  if (overcommitMode == 2) {
+    limits = "vm.overcommit_memory=2 (strict accounting) charges each cached file's address reservation, the "
+             "size of the file, to the commit limit";
+  }
+  if (addressSpaceBytes != UINT64_MAX) {
+    if (!limits.empty()) limits += "; ";
+    limits += "RLIMIT_AS (ulimit -v) is " + std::to_string(addressSpaceBytes) +
+              " bytes, and each open cached file reserves address space the size of the file";
+  }
+  return limits;
+}
+
+std::string reservationLimits() {
+  int mode = -1;
+  if (FILE* f = std::fopen("/proc/sys/vm/overcommit_memory", "r")) {
+    if (std::fscanf(f, "%d", &mode) != 1) mode = -1;
+    std::fclose(f);
+  }
+  uint64_t addressSpace = UINT64_MAX;
+  struct rlimit limit;
+  if (::getrlimit(RLIMIT_AS, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY) addressSpace = (uint64_t)limit.rlim_cur;
+  return reservationLimits(mode, addressSpace);
+}
+
+namespace {
+// ENOMEM from a reservation names the host setting behind it, when one applies.
+[[noreturn]] void throwReservationFailed(int error, const char* what, uint64_t bytes) {
+  std::string message = std::string(what) + " of " + std::to_string(bytes) + " bytes";
+  if (error == ENOMEM) {
+    std::string limits = reservationLimits();
+    if (!limits.empty()) message += " (" + limits + ")";
+  }
+  throw std::system_error(error, std::generic_category(), message);
+}
+} // namespace
 
 // ---- CoverIndex
 
@@ -175,7 +214,7 @@ void FileImpl::reserve(const ReadIdentity& fileIdentity, uint64_t fileSize, uint
     // Address space only: pages appear as reads fill them and go again when a chunk is discarded.
     int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
     void* mapped = ::mmap(nullptr, mapBytes, PROT_READ | PROT_WRITE, flags, -1, 0);
-    if (mapped == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "cache address reservation");
+    if (mapped == MAP_FAILED) throwReservationFailed(errno, "cache address reservation", mapBytes);
     pin.base = (char*)mapped;
 #ifdef MADV_NOHUGEPAGE
     ::madvise(pin.base, mapBytes, MADV_NOHUGEPAGE);  // A huge page would span chunks that are discarded apart.
@@ -191,7 +230,7 @@ void FileImpl::reserve(const ReadIdentity& fileIdentity, uint64_t fileSize, uint
   if (metaBytes > 64 * 1024) {
     // Zero pages on demand: the state of a large file costs memory only where chunks are used.
     void* mapped = ::mmap(nullptr, metaBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mapped == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "cache chunk state");
+    if (mapped == MAP_FAILED) throwReservationFailed(errno, "cache chunk state", metaBytes);
     meta = mapped;
     metaMapped = true;
   } else {

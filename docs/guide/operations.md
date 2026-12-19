@@ -279,6 +279,16 @@ Choose a cap large enough for those owners plus simultaneous requests and fill
 bookkeeping. Unpinned chunks can be evicted; pinned chunks cannot. A whole part
 larger than available capacity fails rather than bypassing the cache.
 
+Each open cached file reserves address space the size of the file. Only the
+chunks that reads fill use memory, and cgroup memory limits count only those.
+Two host settings count the reservation itself: strict overcommit
+(`vm.overcommit_memory=2`) charges it to the commit limit, and an address space
+limit (`RLIMIT_AS`: `ulimit -v`, or `LimitAS=` under systemd) caps the sum of
+the open files' sizes. With either, opening an index file larger than they
+allow fails with ENOMEM, and the error names the setting. Run a node with the
+cache layer under `vm.overcommit_memory` 0 (the default) or 1 and with no
+address space limit. The layer logs a warning at startup when either is set.
+
 `--store.option cache.merge-gap-bytes=1MiB` makes one read stretch across a
 gap of chunks nobody asked for to reach the next missing run, whatever it
 amplifies, within the largest read (4 MiB, or the source's smaller preferred
