@@ -178,6 +178,7 @@ void LuxirConfig::addOptions(CLI::App& app) {
   app.add_flag("--read-only", read_only,
                "Serve an existing data directory without the write lock; rejects all updates");
   app.add_option("--log-level,--log.level", log_level, "Log level (trace, debug, info, warn, error, critical)")
+      ->check(CLI::IsMember({"trace", "debug", "info", "warn", "error", "critical"}))
       ->default_val(log_level);
   app.add_option("--log.format", log.format, "Log line format: text or json (one object per line); timestamps are UTC")
       ->default_val(log.format);
@@ -710,13 +711,14 @@ void LuxirConfig::normalize() {
 }
 
 void LuxirConfig::apply() const {
+  auto level = spdlog::level::from_str(log_level);
+  if (level == spdlog::level::off) throw std::invalid_argument("Invalid log level: " + log_level);
   configureIndexingArena(index.huge_pages);
   fanoutGrainNs.store(search.fanout_grain_us < 0 ? FANOUT_GRAIN_NEVER
       : (uint64_t)search.fanout_grain_us * 1000, std::memory_order_relaxed);
   fanoutSiblingGrainNs.store(search.fanout_sibling_grain_us < 0 ? FANOUT_GRAIN_NEVER
       : (uint64_t)search.fanout_sibling_grain_us * 1000, std::memory_order_relaxed);
   LoadRegistry::enabled.store(search.fanout_grain_us >= 1, std::memory_order_relaxed);
-  auto level = spdlog::level::from_str(log_level);
   spdlog::set_level(level);
   logs::setFormat(log.format);
   auto& settings = logs::settings();

@@ -11,6 +11,7 @@
 #include <cxxabi.h>
 #include "luxir/util/ApiError.h"
 #include "luxir/util/log.h"
+#include "luxir/util/ErrorLog.h"
 
 namespace luxir {
 
@@ -113,6 +114,7 @@ private:
   // different threads may try to set an error state concurrently, so we need some level of concurrency control.
   std::atomic<LuxirError*> error;
 public:
+  ErrorContext context{"update", {}, {}, {}};
   ErrorHolder() = default;
   ErrorHolder(const ErrorHolder& other) = delete;
   ErrorHolder& operator=(const ErrorHolder& other) = delete;
@@ -144,11 +146,17 @@ public:
   // expected to announce itself with a typed throw.
   LuxirError* setException(const std::exception& e, ErrorKind fallback = ErrorKind::INTERNAL) {
     auto err = std::make_unique<LuxirError>(e, fallback);
-    if (dynamic_cast<const ApiError*>(&e) != nullptr) {
-      LOG_LIMITED(LOG_WARN, "update rejected: {}", err->what());
-    } else {
+    // The level follows the classification, not the exception type: a typed
+    // storage failure is still an internal error.
+    if (err->info.kind == ErrorKind::INTERNAL || err->info.kind == ErrorKind::UNKNOWN) {
       // err->what() is the client-facing (redacted) text; log the real one.
-      LOG_ERROR("update failed: {} [{}]\nStack trace:\n{}", e.what(), err->what(), getStackTrace());
+      LOG_ERROR("update failed: operation={} tenant={} collection={} request_id={} code={} message={} [{}]\nStack trace:\n{}",
+                context.operation, context.tenant, context.collection, context.requestId, err->info.code,
+                e.what(), err->what(), getStackTrace());
+    } else {
+      LOG_LIMITED(LOG_WARN, "update rejected: operation={} tenant={} collection={} request_id={} code={} message={}",
+                  context.operation, context.tenant, context.collection, context.requestId, err->info.code,
+                  err->what());
     }
     return setLuxirError(std::move(err));
   }
