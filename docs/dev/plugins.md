@@ -394,9 +394,10 @@ A policy (`src/luxir/index/MergePolicy.h`) implements one call:
 std::vector<MergeSpec> findMerges(std::span<const MergeSegment> segments) const;
 ```
 
-`segments` are all of the collection's live segments in segId order, each with `maxDoc`,
-`liveDocs`, `rows` (the largest physical row space: `maxDoc`, or more for nested child
-rows), `bytes` (data files without the live docs file; `liveBytes()` and `liveRows()`
+The first call receives the collection's live segments in segId order. Each
+segment has `maxDoc`, `liveDocs`, `rows` (the largest physical row space: `maxDoc`,
+or more for nested child rows), `bytes` (data files without the live docs file;
+`liveBytes()` and `liveRows()`
 prorate by live docs), the update version range (`minVersion`/`maxVersion`, which follows
 ingest order), `firstCommitTime`, `terminal` (over half of a cap, see
 `MergeLimits::terminal`) and a `summary`. `summary->field(name)` reads a
@@ -421,9 +422,14 @@ at the first that would carry the output past the collection's `MergeLimits`
 (so give specs in segId order), and applies the merged doc and ord-dictionary
 limits, the merge working-set limit and the RAM budget. If admission leaves
 fewer than two sources or the merge fails, the writer skips that source set
-until a member leaves the live set or its deletes change. When no policy merge
-can run it may run a delete-reclaim merge of terminal segments past
-`deletesPctAllowed`, whatever the policy.
+until a member leaves the live set or its deletes change. If every returned
+spec is unusable and a stalled set blocked one, the writer removes the first
+blocking set's members from the policy view and, if at least two segments
+remain, asks again in segId order.
+Each replan can exclude another blocked set. Later specs from each call get
+their turn before the view changes. When no policy merge can run the writer
+may run a delete-reclaim merge of terminal segments past `deletesPctAllowed`,
+whatever the policy.
 
 Calls hold the writer's index lock, so keep them to in-memory work beyond the
 summary reads. A policy that throws is logged and treated as choosing nothing.

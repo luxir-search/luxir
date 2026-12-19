@@ -965,10 +965,9 @@ private:
   // segments drop their deletes in policy merges. Empty on a REMOTE directory.
   // Caller must hold indexMutex.
   std::vector<SegInfo*> _selectReclaimMergeLocked();
-  PolicyMergeSelection _admitPolicyProposalLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs, bool singleton, SelectionFailures& skipped);
-  // Asks the policy over segments in segId order and returns the first spec
-  // with at least two usable sources after trimming. A stalled source set
-  // becomes eligible when a source leaves the live set or changes liveGen.
+  PolicyMergeSelection _admitPolicyProposalLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs,
+                                                  bool singleton, SelectionFailures& skipped, const MergeSourceSet** blockedInputs = nullptr);
+  // Asks the policy in segId order, excluding sets it hits that are stalled.
   // Caller must hold indexMutex.
   std::optional<PolicyMergeSelection> _selectOrdinaryMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire, SelectionFailures& skipped);
   // Release the lock for inspection and reacquire it before returning.

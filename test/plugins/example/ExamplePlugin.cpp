@@ -95,6 +95,7 @@ class StripXFilter : public CharFilter {
 class BoundsOverlapPolicy : public MergePolicy {
   std::string field;
   int64_t minSegments;
+  int64_t minCandidates; // Minimum size of the policy's input view.
   bool committedOnly;
 
   template <class T>
@@ -131,11 +132,12 @@ class BoundsOverlapPolicy : public MergePolicy {
   }
 
 public:
-  BoundsOverlapPolicy(std::string field, int64_t minSegments, bool committedOnly)
-    : field(std::move(field)), minSegments(minSegments), committedOnly(committedOnly) {}
+  BoundsOverlapPolicy(std::string field, int64_t minSegments, int64_t minCandidates, bool committedOnly)
+    : field(std::move(field)), minSegments(minSegments), minCandidates(minCandidates), committedOnly(committedOnly) {}
 
   std::vector<MergeSpec> findMerges(std::span<const MergeSegment> segments) const override {
     Signal::emit("boundsPolicyRead");
+    if ((int64_t)segments.size() < minCandidates) return {};
     using field_parts::DictionaryBounds;
     std::vector<Range<int64_t>> numbers;
     std::vector<Range<std::string_view>> terms;
@@ -258,7 +260,10 @@ public:
       std::string field(ctx.params.requireString("field"));
       int64_t minSegments = ctx.params.getInt("min_segments", 2);
       if (minSegments < 2) ctx.params.fail("min_segments", "must be at least 2");
-      return std::make_unique<BoundsOverlapPolicy>(std::move(field), minSegments, ctx.params.getBool("committed_only", false));
+      auto minCandidates = ctx.params.getInt("min_candidates", 0);
+      if (minCandidates < 0) ctx.params.fail("min_candidates", "must be nonnegative");
+      return std::make_unique<BoundsOverlapPolicy>(std::move(field), minSegments, minCandidates,
+                                                  ctx.params.getBool("committed_only", false));
     });
 
     r.query.add("doc_ids", ::example::docIdsDef());
