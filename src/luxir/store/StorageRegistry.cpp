@@ -107,6 +107,7 @@ S3Options readS3Options(const ParamReader& params) {
   options.region = params.getString("region", options.region);
   options.bucket = params.getString("bucket");
   options.pathStyle = params.getBool("path-style", options.pathStyle);
+  options.caFile = params.getString("ca-file");
   auto positive = [&](std::string_view key, int64_t fallback) {
     auto value = params.getInt(key, fallback);
     if (value <= 0 || value > INT32_MAX) params.fail(key, "must be a positive 32-bit integer");
@@ -119,6 +120,7 @@ S3Options readS3Options(const ParamReader& params) {
   options.timeout = std::chrono::milliseconds(positive("timeout-ms", options.timeout.count()));
   options.stallTimeout = std::chrono::seconds(positive("stall-timeout-s", options.stallTimeout.count()));
   options.connectTimeout = std::chrono::milliseconds(positive("connect-timeout-ms", options.connectTimeout.count()));
+  validateS3Options(options);
   return options;
 }
 

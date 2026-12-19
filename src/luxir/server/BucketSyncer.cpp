@@ -857,8 +857,8 @@ BucketSyncer::BucketSyncer(Collections& collections, const BucketSyncConfig& con
   DirectoryFactory::checkedPath(root, prefix);
   if (!prefix.empty()) prefix += '/';
   options = readS3Options(params);
-  if (options.bucket.empty() || interval.count() < 0 || interval.count() > INT32_MAX) {
-    throw std::invalid_argument("bucket sync needs a bucket and a nonnegative interval in milliseconds");
+  if (interval.count() < 0 || interval.count() > INT32_MAX) {
+    throw std::invalid_argument("bucket sync needs a nonnegative interval in milliseconds");
   }
 }
 

@@ -110,6 +110,7 @@ std::vector<Doc> mergedRows(LuxirNode& node, bool knn) {
 
 TEST(DirectWriterTest, VersityColdMergeMatchesFilesystem) {
   if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
+  if (!proxyOrigin()) GTEST_SKIP() << "the proxy needs an HTTP origin";
   ColdMergeBucket bucket;
   Temp warmScratch, coldScratch, localScratch;
   InputInventory inputs;
@@ -166,6 +167,7 @@ TEST(DirectWriterTest, VersityColdMergeMatchesFilesystem) {
 
 TEST(DirectWriterTest, VersityCacheLimitedMergeWaitsForInputChange) {
   if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
+  if (!proxyOrigin()) GTEST_SKIP() << "the proxy needs an HTTP origin";
   ColdMergeBucket bucket;
   Temp warm, cold, smallerAllowance, larger;
   InputInventory inputs;
@@ -408,6 +410,7 @@ std::optional<bool> measure(ColdMergeBucket& bucket, const InputInventory& input
 
 TEST(DirectWriterTest, VersityColdMergeMeasurement) {
   if (!versityConfigured() || env("LUXIR_MEASURE_COLD_MERGE").empty()) GTEST_SKIP() << "cold merge measurement is opt-in";
+  if (!proxyOrigin()) GTEST_SKIP() << "the proxy needs an HTTP origin";
   for (auto corpus : {MergeCorpus::STORED, MergeCorpus::POSTINGS}) {
     std::cout << "\nCorpus " << (corpus == MergeCorpus::STORED ? "stored" : "postings") << '\n';
     for (std::string_view label : {"roomy", "quarter", "below-run"}) {

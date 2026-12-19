@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Starts a local S3 server in a container for the bucket tests and prints the
 # environment they read (source it), or stops that server.
-#   tools/s3-test-server start STATE_DIRECTORY [versitygw|rustfs]
+#   tools/s3-test-server start STATE_DIRECTORY [versitygw|rustfs] [tls]
 #   tools/s3-test-server stop STATE_DIRECTORY
+# With tls the server speaks HTTPS for the virtual-hosted domain s3.localhost,
+# under a throwaway certificate authority kept in STATE_DIRECTORY/tls. A second,
+# unrelated authority is there for tests of a bundle the server does not chain to.
 set -euo pipefail
 umask 077
 
 usage() {
-  printf 'usage: %s start STATE_DIRECTORY [versitygw|rustfs]\n       %s stop STATE_DIRECTORY\n' "$0" "$0" >&2
+  printf 'usage: %s start STATE_DIRECTORY [versitygw|rustfs] [tls]\n       %s stop STATE_DIRECTORY\n' "$0" "$0" >&2
   exit 2
 }
 [[ $# -ge 2 ]] || usage
@@ -17,9 +20,11 @@ if [[ $1 == stop && $# == 2 ]]; then
   if [[ -f $cid ]]; then docker stop "$(cat "$cid")" >/dev/null; unlink "$cid"; fi
   exit
 fi
-[[ $1 == start && $# -le 3 ]] || usage
+[[ $1 == start && $# -le 4 && ${4:-tls} == tls ]] || usage
 
 server=${3:-versitygw}
+tls=${4:-}
+domain=s3.localhost
 access=$(openssl rand -hex 12)
 secret=$(openssl rand -hex 24)
 case $server in
@@ -27,14 +32,25 @@ case $server in
     image=versity/versitygw@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158
     port=7070
     export ROOT_ACCESS_KEY=$access ROOT_SECRET_KEY=$secret
-    run=(-e ROOT_ACCESS_KEY -e ROOT_SECRET_KEY "$image" --port ":$port" --keep-alive posix /data)
+    run=(-e ROOT_ACCESS_KEY -e ROOT_SECRET_KEY)
+    serve=(--port ":$port" --keep-alive)
+    if [[ $tls ]]; then
+      run+=(-v "$state/tls/cert.pem:/tls/cert.pem:ro" -v "$state/tls/key.pem:/tls/key.pem:ro")
+      serve+=(--cert /tls/cert.pem --key /tls/key.pem --virtual-domain "$domain")
+    fi
+    run+=("$image" "${serve[@]}" posix /data)
     ;;
   rustfs)
     image=rustfs/rustfs@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
     port=9000
     mkdir -p -- "$state/logs"
     export RUSTFS_ACCESS_KEY=$access RUSTFS_SECRET_KEY=$secret
-    run=(-e RUSTFS_ACCESS_KEY -e RUSTFS_SECRET_KEY -e RUSTFS_CONSOLE_ENABLE=false -v "$state/logs:/logs" "$image")
+    run=(-e RUSTFS_ACCESS_KEY -e RUSTFS_SECRET_KEY -e RUSTFS_CONSOLE_ENABLE=false -v "$state/logs:/logs")
+    if [[ $tls ]]; then
+      run+=(-e RUSTFS_TLS_PATH=/tls -e "RUSTFS_SERVER_DOMAINS=$domain"
+            -v "$state/tls/cert.pem:/tls/rustfs_cert.pem:ro" -v "$state/tls/key.pem:/tls/rustfs_key.pem:ro")
+    fi
+    run+=("$image")
     ;;
   *) usage ;;
 esac
@@ -46,14 +62,35 @@ if [[ -e $cid ]]; then
 fi
 bucket="luxir-tests-$(openssl rand -hex 6)"
 cleanup() {
+  rm -f -- "$state/tls/ca-key.pem"
   if [[ -f $cid ]]; then docker stop "$(cat "$cid")" >/dev/null || true; unlink "$cid"; fi
 }
 trap cleanup EXIT
+trust=()
+if [[ $tls ]]; then
+  # The wildcard has to sit below s3.localhost: clients refuse *.localhost.
+  mkdir -p -- "$state/tls"
+  issue() { # openssl reports progress on stderr. Show it only on failure.
+    local log
+    log=$(openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 7 "$@" 2>&1) ||
+      { printf '%s\n' "$log" >&2; exit 1; }
+  }
+  issue -subj '/CN=luxir test CA' -addext basicConstraints=critical,CA:TRUE \
+    -keyout "$state/tls/ca-key.pem" -out "$state/tls/ca.pem"
+  issue -CA "$state/tls/ca.pem" -CAkey "$state/tls/ca-key.pem" -subj "/CN=$domain" \
+    -addext basicConstraints=critical,CA:FALSE -addext "subjectAltName=DNS:$domain,DNS:*.$domain" \
+    -keyout "$state/tls/key.pem" -out "$state/tls/cert.pem"
+  rm -f -- "$state/tls/ca-key.pem"
+  issue -subj '/CN=luxir unrelated CA' -addext basicConstraints=critical,CA:TRUE \
+    -keyout /dev/null -out "$state/tls/other-ca.pem"
+  trust=(--cacert "$state/tls/ca.pem")
+fi
 docker run --rm --detach --cidfile "$cid" --user "$(id -u):$(id -g)" \
   -p "127.0.0.1::$port" -v "$state/data:/data" "${run[@]}" >/dev/null
 endpoint="http://$(docker port "$(cat "$cid")" "$port/tcp")"
+if [[ $tls ]]; then endpoint="https://$domain:${endpoint##*:}"; fi
 for ((i=0; i<100; ++i)); do
-  code=$(curl --silent --noproxy '*' --max-time 2 -o /dev/null -w '%{http_code}' \
+  code=$(curl --silent --noproxy '*' --max-time 2 -o /dev/null -w '%{http_code}' "${trust[@]}" \
     --aws-sigv4 'aws:amz:us-east-1:s3' --user "$access:$secret" \
     --request PUT --data-binary '' "$endpoint/$bucket") || true
   if [[ $code == 200 ]]; then
@@ -61,6 +98,13 @@ for ((i=0; i<100; ++i)); do
     printf 'export LUXIR_TEST_S3_ENDPOINT=%q LUXIR_TEST_S3_BUCKET=%q\n' "$endpoint" "$bucket"
     printf 'export AWS_ACCESS_KEY_ID=%q AWS_SECRET_ACCESS_KEY=%q\n' "$access" "$secret"
     printf 'unset AWS_SESSION_TOKEN\n'
+    if [[ $tls ]]; then
+      printf 'export LUXIR_TEST_S3_CA_FILE=%q LUXIR_TEST_S3_OTHER_CA_FILE=%q\n' \
+        "$state/tls/ca.pem" "$state/tls/other-ca.pem"
+      printf 'export LUXIR_TEST_S3_PATH_STYLE=false\n'
+    else
+      printf 'unset LUXIR_TEST_S3_CA_FILE LUXIR_TEST_S3_OTHER_CA_FILE LUXIR_TEST_S3_PATH_STYLE\n'
+    fi
     exit
   fi
   sleep 0.1

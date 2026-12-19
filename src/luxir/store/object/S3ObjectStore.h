@@ -26,6 +26,7 @@ struct S3Options {
   std::string region = "us-east-1";
   std::string bucket;
   bool pathStyle = false;
+  std::string caFile;  // PEM bundle that replaces the system trust store. Loaded when a store opens.
   uint32_t activeTransfers = 64;
   uint32_t uploadTransfers = 8;  // Additional slots reserved for upload traffic.
   uint32_t maxAttempts = 5;
@@ -36,6 +37,11 @@ struct S3Options {
   std::chrono::milliseconds retryBase = std::chrono::milliseconds(50);
 };
 
+inline constexpr size_t s3CaFileMaxBytes = 1 << 20;  // Curl copies the bundle for each connection.
+
+// Throws a CONFIGURATION error unless a store can open with these options now. Reads the CA file,
+// which a store reads again when it opens.
+void validateS3Options(const S3Options& options);
 class ParamReader;
 S3Options readS3Options(const ParamReader& params);
 

@@ -167,8 +167,9 @@ void LuxirConfig::addOptions(CLI::App& app) {
           }
           auto key = pair.substr(0, eq);
           if (key != "endpoint" && key != "region" && key != "bucket" && key != "prefix" && key != "path-style" &&
-              key != "active-transfers" && key != "upload-transfers" && key != "max-attempts" && key != "timeout-ms" &&
-              key != "upload-timeout-ms" && key != "stall-timeout-s" && key != "connect-timeout-ms") {
+              key != "ca-file" && key != "active-transfers" && key != "upload-transfers" && key != "max-attempts" &&
+              key != "timeout-ms" && key != "upload-timeout-ms" && key != "stall-timeout-s" &&
+              key != "connect-timeout-ms") {
             throw CLI::ValidationError("--bucket-sync.option", "unknown S3 target option");
           }
           options[key] = pair.substr(eq + 1);

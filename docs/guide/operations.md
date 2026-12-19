@@ -124,6 +124,14 @@ over a bucket containing a published FS layout. Set `s3.bucket`, and optionally
 `s3.prefix`, `s3.region`, `s3.endpoint` and `s3.path-style=true` with
 `--store.option`. The default endpoint is regional AWS HTTPS. Use an explicit
 `http://` endpoint for a local HTTP fixture. HTTPS verifies certificates.
+For an S3-compatible store under a private or internal certificate authority,
+set `s3.ca-file=PATH` to a PEM bundle of at most 1 MiB; the server is then
+verified against that bundle instead of the system trust store. The bundle is
+validated at startup and loaded each time a store opens, which bucket sync
+does when it first has data to publish. An intermediate or the server's own
+certificate in the bundle also anchors trust, and the host name is still
+checked. Virtual-hosted HTTPS, the default, requires a bucket name without
+dots; set `s3.path-style=true` for a dotted bucket.
 
 Set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for session credentials,
 `AWS_SESSION_TOKEN`. The transport options are `s3.active-transfers`,
@@ -210,8 +218,8 @@ does not support takeover by a different node ID or periodic orphan collection.
 An exclusive FS writer can publish its collections to a fresh bucket prefix.
 Configure the target separately with repeated
 `--bucket-sync.option bucket=BUCKET`, `--bucket-sync.option prefix=PREFIX`, and
-the same endpoint, region and path-style options as the S3 reader. Open the
-published prefix using the read-only S3 backend above.
+the same endpoint, region, path-style and ca-file options as the S3 reader.
+Open the published prefix using the read-only S3 backend above.
 
 Local commits return without waiting for the bucket by default. Set
 `commit.wait_for_bucket: true` or pass `?wait_for_bucket=true` on HTTP to wait

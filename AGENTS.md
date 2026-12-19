@@ -100,6 +100,7 @@ and stop it:
 
 ```bash
 T=$(mktemp -d); tools/s3-test-server start $T > $T.env    # or: start $T rustfs
+# HTTPS with virtual-hosted addressing instead: start $T versitygw tls (or rustfs tls)
 (. $T.env; ./build/gcc-debug/bin/luxir_test --gtest_brief=1 --gtest_print_time=0)
 tools/s3-test-server stop $T; rm -rf $T $T.env
 ```

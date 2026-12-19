@@ -9,6 +9,7 @@
 #include "luxir/store/ReadRound.h"
 #include "luxir/store/ReadScope.h"
 #include "luxir/store/StorageReadError.h"
+#include "luxir/store/StorageRegistry.h"
 #include "luxir/store/cache/CacheDirFactory.h"
 #include "luxir/store/object/S3ObjectStore.h"
 #include "luxir/store/object/Crc64Nvme.h"
@@ -21,6 +22,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <fcntl.h>
+#include <fstream>
 #include <unistd.h>
 
 namespace luxir::test {
@@ -78,6 +80,15 @@ void checkError(std::exception_ptr error, Kind expected) {
   }
 }
 
+// The message of the configuration error that `open` throws. Empty when it returns.
+std::string configurationError(auto&& open) {
+  try { open(); }
+  catch (const ObjectStoreError& e) {
+    return (e.kind() == Kind::CONFIGURATION ? "" : "not a configuration error: ") + std::string(e.what());
+  }
+  return {};
+}
+
 S3Options protocolOptions(std::string endpoint) {
   S3Options options;
   options.endpoint = std::move(endpoint);
@@ -97,11 +108,7 @@ std::string env(const char* name) {
 }
 
 S3Options integrationOptions() {
-  S3Options options;
-  options.endpoint = env("LUXIR_TEST_S3_ENDPOINT");
-  options.bucket = env("LUXIR_TEST_S3_BUCKET");
-  if (auto region = env("AWS_REGION"); !region.empty()) options.region = std::move(region);
-  options.pathStyle = true;
+  auto options = bucket_test::testS3Options();
   options.retryBase = 10ms;
   return options;
 }
@@ -174,7 +181,7 @@ protected:
   void SetUp() override {
     S3IntegrationTest::SetUp();
     if (IsSkipped()) return;
-    if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+    if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
     proxy = std::make_unique<S3FaultProxy>(options.endpoint);
     auto config = via(*proxy);
     config.activeTransfers = 8;
@@ -384,7 +391,7 @@ TEST_F(S3VerifiedCopyTest, ValidationAndRetriesStayWithTheSource) {
 class S3NodeTest : public S3IntegrationTest, public ::testing::WithParamInterface<int> {};
 
 TEST_P(S3NodeTest, ColdCountsQueryParityAndRefresh) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   LuxirConfig config;
   config.index.merge_factor = 100;
   LuxirNode writer(config, LuxirNode::Mode::PULL);
@@ -424,6 +431,9 @@ TEST_P(S3NodeTest, ColdCountsQueryParityAndRefresh) {
 INSTANTIATE_TEST_SUITE_P(Segments, S3NodeTest, ::testing::Values(1, 10));
 
 TEST_F(S3IntegrationTest, EncodedKeysBoundedGetsProbesAndPages) {
+  if (!options.pathStyle && options.endpoint.starts_with("https://")) { // Each request names the bucket in its host.
+    EXPECT_EQ("https://" + options.bucket + '.' + options.endpoint.substr(8) + '/', fixture->nameSpace());
+  }
   for (auto key : {"a b+%?#&", "b%25", "b\xc3\xa9", "c#", "d/file", "e/the rest"}) put(key);
   auto key = prefix + "a b+%?#&";
   auto full = fixture->getWhole(key, payload.size());
@@ -458,7 +468,7 @@ TEST_F(S3IntegrationTest, EncodedKeysBoundedGetsProbesAndPages) {
 }
 
 TEST_F(S3IntegrationTest, RetriesProxyErrorsAndPartialBodiesButRejectsInvalidRanges) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   put(sample);
   auto key = prefix + std::string(sample);
   S3FaultProxy proxy(options.endpoint);
@@ -495,7 +505,7 @@ TEST_F(S3IntegrationTest, RetriesProxyErrorsAndPartialBodiesButRejectsInvalidRan
 }
 
 TEST_F(S3IntegrationTest, ReusedConnectionCanCloseBeforeAnyResponse) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   put(sample);
   auto key = prefix + std::string(sample);
   S3FaultProxy proxy(options.endpoint);
@@ -514,7 +524,7 @@ TEST_F(S3IntegrationTest, ReusedConnectionCanCloseBeforeAnyResponse) {
 }
 
 TEST_F(S3IntegrationTest, QueuesExcessWorkAndRunsManyTransfersConcurrently) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   put(sample);
   auto key = prefix + std::string(sample);
   for (uint32_t slots : {2, 24}) {
@@ -541,7 +551,7 @@ TEST_F(S3IntegrationTest, QueuesExcessWorkAndRunsManyTransfersConcurrently) {
 }
 
 TEST_F(S3IntegrationTest, OneColdFileFillsEveryReadSlot) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   constexpr uint32_t slots = 20;  // Above the 16 per file this used to be.
   std::string bytes((slots + 4) << 20, 'x');
   for (size_t at = 0; at < bytes.size(); at += 4096) bytes[at] = (char)('a' + at / 4096 % 26);
@@ -578,6 +588,69 @@ TEST_F(S3IntegrationTest, AuthenticationFailureRedactsCredentials) {
   catch (const ObjectStoreError& e) {
     EXPECT_NE(std::string_view::npos, std::string_view(e.what()).find(options.bucket));
     EXPECT_NE(std::string_view::npos, std::string_view(e.what()).find(key));
+  }
+}
+
+TEST_F(S3IntegrationTest, CaFileDecidesTrustUpToItsSizeLimit) {
+  auto other = env("LUXIR_TEST_S3_OTHER_CA_FILE"); // A valid root that did not sign the server.
+  if (!options.endpoint.starts_with("https://") || options.caFile.empty() || other.empty()) {
+    GTEST_SKIP() << "needs a TLS fixture (tools/s3-test-server start DIR SERVER tls)";
+  }
+  put("trusted"); // The fixture's CA file verifies the server.
+  auto probe = [&](const std::string& file) {
+    auto changed = options;
+    changed.caFile = file;
+    return configurationError([&] { S3ObjectStore(changed).probe(prefix + "trusted"); });
+  };
+  EXPECT_EQ("S3 TLS verification failed (ca-file " + other + ") (bucket " + options.bucket + ", key " + prefix + "trusted)",
+            probe(other));
+
+  // Blank lines pad the fixture's bundle to the limit, which curl still takes, and then one byte past it.
+  bucket_test::Temp scratch;
+  std::filesystem::create_directories(scratch.path);
+  auto padded = (scratch.path / "padded.pem").string();
+  std::ifstream in(options.caFile);
+  std::string pem((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  pem.resize(s3CaFileMaxBytes, '\n');
+  std::ofstream(padded) << pem;
+  EXPECT_EQ("", probe(padded));
+  std::ofstream(padded, std::ios::app) << '\n';
+  EXPECT_EQ("S3 TLS trust store cannot be loaded (ca-file " + padded + ')', probe(padded));
+}
+
+TEST(S3ObjectStoreTest, AddressingAndCaFileAreCheckedBeforeAnyRequest) {
+  auto open = [](std::string endpoint, bool pathStyle) {
+    auto options = protocolOptions(std::move(endpoint));
+    options.bucket = "dotted.bucket";
+    options.pathStyle = pathStyle;
+    return S3ObjectStore(options, std::make_shared<TestCredentials>()).nameSpace();
+  };
+  auto read = [](std::map<std::string, std::string> s3) {
+    StorageOptions settings(ComponentOptions{{"s3", std::move(s3)}});
+    readS3Options(settings.reader("s3", "test"));
+  };
+  std::string dots = "Virtual-hosted HTTPS requires a bucket name without dots";
+  for (auto endpoint : {"", "https://s3.example.test"}) { // The implicit AWS endpoint, then an explicit one.
+    EXPECT_TRUE(configurationError([&] { open(endpoint, false); }).contains(dots)) << endpoint;
+  }
+  EXPECT_TRUE(configurationError([&] { read({{"bucket", "dotted.bucket"}}); }).contains(dots));
+  // Neither the host nor the signed path changes to make a dotted bucket work.
+  EXPECT_EQ("https://s3.example.test/dotted.bucket/", open("https://s3.example.test", true));
+  EXPECT_EQ("http://dotted.bucket.s3.example.test/", open("http://s3.example.test", false));
+
+  bucket_test::Temp scratch;
+  std::filesystem::create_directories(scratch.path);
+  auto missing = (scratch.path / "missing.pem").string(), empty = (scratch.path / "empty.pem").string();
+  auto encrypted = (scratch.path / "encrypted.pem").string();
+  std::ofstream(empty) << "no certificate\n";
+  // A block that needs a pass phrase is refused without asking for one.
+  std::ofstream(encrypted) << "-----BEGIN CERTIFICATE-----\nProc-Type: 4,ENCRYPTED\n"
+      "DEK-Info: AES-256-CBC,00112233445566778899AABBCCDDEEFF\n\nAAAAAAAAAAAAAAAAAAAAAA==\n-----END CERTIFICATE-----\n";
+  for (const auto& file : {missing, empty, encrypted, scratch.path.string()}) {
+    for (auto endpoint : {"https://s3.example.test", "http://s3.example.test"}) { // Checked even where TLS is unused.
+      EXPECT_EQ("S3 TLS trust store cannot be loaded (ca-file " + file + ')',
+                configurationError([&] { read({{"bucket", "plain"}, {"endpoint", endpoint}, {"ca-file", file}}); }));
+    }
   }
 }
 
@@ -813,7 +886,7 @@ TEST(S3ObjectStoreTest, ShutdownDuringBackoffAndTransferCompletesQueuedAndReject
 }
 
 TEST_F(S3IntegrationTest, WriteLosingTheAppliedReplyStaysUnknownAfterRefusal) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   auto key = prefix + "unknown";
   S3FaultProxy proxy(options.endpoint);
   auto store = std::make_shared<S3ObjectStore>(via(proxy));
@@ -831,7 +904,7 @@ TEST_F(S3IntegrationTest, WriteLosingTheAppliedReplyStaysUnknownAfterRefusal) {
 }
 
 TEST_F(S3IntegrationTest, AppliedPutFollowedByMisleading502RemainsUnknown) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   auto key = prefix + "applied-502";
   S3FaultProxy proxy(options.endpoint);
   S3ObjectStore store(via(proxy));
@@ -846,7 +919,7 @@ TEST_F(S3IntegrationTest, AppliedPutFollowedByMisleading502RemainsUnknown) {
 }
 
 TEST_F(S3IntegrationTest, AppliedPutWithUnexpectedSuccessBodyRemainsUnknown) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   auto key = prefix + "applied-invalid-200";
   S3FaultProxy proxy(options.endpoint);
   S3ObjectStore store(via(proxy));
@@ -876,7 +949,7 @@ TEST(S3ObjectStoreTest, InvalidConditionalSuccessResponses) {
 }
 
 TEST_F(S3IntegrationTest, WriteReplaysTheWholeBodyAfterCutAndRetriesConflict) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   auto key = prefix + "cut";
   S3FaultProxy proxy(options.endpoint);
   S3ObjectStore store(via(proxy));
@@ -897,7 +970,7 @@ TEST_F(S3IntegrationTest, WriteReplaysTheWholeBodyAfterCutAndRetriesConflict) {
 }
 
 TEST_F(S3IntegrationTest, MultipartReplaysPartsAndChecksTheCompletionBody) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   auto key = prefix + "multipart";
   S3FaultProxy proxy(options.endpoint);
   S3ObjectStore store(via(proxy));
@@ -921,7 +994,7 @@ TEST_F(S3IntegrationTest, MultipartReplaysPartsAndChecksTheCompletionBody) {
 }
 
 TEST_F(S3IntegrationTest, AbortingAfterUnknownCompleteLeavesTheObject) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   auto key = prefix + "unknown-complete";
   S3FaultProxy proxy(options.endpoint);
   S3ObjectStore store(via(proxy));
@@ -942,7 +1015,7 @@ TEST_F(S3IntegrationTest, AbortingAfterUnknownCompleteLeavesTheObject) {
 }
 
 TEST_F(S3IntegrationTest, ReadsHaveSlotsWhileAnUploadIsActiveAndCancelable) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   put(sample);
   S3FaultProxy proxy(options.endpoint);
   auto configured = via(proxy);
@@ -964,7 +1037,7 @@ TEST_F(S3IntegrationTest, ReadsHaveSlotsWhileAnUploadIsActiveAndCancelable) {
 }
 
 TEST_F(S3IntegrationTest, ControlPublicationCanPassAStalledDataUpload) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   S3FaultProxy proxy(options.endpoint);
   auto configured = via(proxy);
   configured.uploadTransfers = 1;
@@ -984,7 +1057,7 @@ TEST_F(S3IntegrationTest, ControlPublicationCanPassAStalledDataUpload) {
 }
 
 TEST_F(S3IntegrationTest, SmallUploadAndCatalogHaveSlotsDuringABulkUpload) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   S3FaultProxy proxy(options.endpoint);
   auto configured = via(proxy);
   configured.activeTransfers = 1;
@@ -1013,7 +1086,7 @@ TEST_F(S3IntegrationTest, SmallUploadAndCatalogHaveSlotsDuringABulkUpload) {
 }
 
 TEST_F(S3IntegrationTest, CleanupDoesNotOccupyThePublicationOrUploadSlot) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   for (bool listing : {true, false}) {
     S3FaultProxy proxy(options.endpoint);
     auto configured = via(proxy);
@@ -1042,7 +1115,7 @@ TEST_F(S3IntegrationTest, CleanupDoesNotOccupyThePublicationOrUploadSlot) {
 }
 
 TEST_F(S3IntegrationTest, CancellingMultipartUploadSendsAbort) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   S3FaultProxy proxy(options.endpoint);
   S3ObjectStore store(via(proxy));
   RAMDir dir;

@@ -12,13 +12,14 @@ struct ColdMergeBucket {
   S3Options options = testS3Options();
   S3ObjectStore origin;
   std::string prefix = "cold-merge-" + newUuid() + '/';
-  S3FaultProxy proxy;
+  S3FaultProxy proxy; // In front of an origin it can forward to. Idle otherwise, and nodes reach the origin directly.
 
-  ColdMergeBucket() : origin(options), proxy(options.endpoint) {}
+  ColdMergeBucket() : origin(options), proxy(proxyOrigin() ? options.endpoint : "") {}
+  std::string endpoint() const { return proxyOrigin() ? proxy.endpoint() : options.endpoint; }
   ~ColdMergeBucket() { clean(origin, prefix); }
 
   LuxirConfig config(const Temp& scratch, uint64_t cacheBytes, uint64_t stageBytes = 0) {
-    auto config = directWriterConfig(scratch.path, prefix, proxy.endpoint());
+    auto config = directWriterConfig(scratch.path, prefix, endpoint());
     config.store.options["cache"]["bytes"] = std::to_string(cacheBytes);
     config.store.options["s3"]["merge-stage-bytes"] = std::to_string(stageBytes);
     config.index.merge_factor = 1000; // Suppress automatic merges during ingest and cold open.

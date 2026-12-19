@@ -49,10 +49,12 @@ protected:
       return;
     }
     bool local = GetParam() == Backend::VERSITY;
-    S3Options options;
-    options.endpoint = env(local ? "LUXIR_TEST_S3_ENDPOINT" : "LUXIR_TEST_REAL_S3_ENDPOINT");
-    options.bucket = env(local ? "LUXIR_TEST_S3_BUCKET" : "LUXIR_TEST_REAL_S3_BUCKET");
-    options.pathStyle = local || !options.endpoint.empty();
+    auto options = local ? bucket_test::testS3Options() : S3Options();
+    if (!local) {
+      options.endpoint = env("LUXIR_TEST_REAL_S3_ENDPOINT");
+      options.bucket = env("LUXIR_TEST_REAL_S3_BUCKET");
+      options.pathStyle = !options.endpoint.empty();
+    }
     auto region = env("AWS_REGION");
     if (region.empty()) region = env("AWS_DEFAULT_REGION");
     if (!region.empty()) options.region = std::move(region);
