@@ -60,6 +60,7 @@ class FacetKeyWalk {
   };
 
   int32_t countCurrent(Segment& segment) {
+    if (segment.view.card == 0) return 0;
     int32_t docFreq = segment.terms->docFreq();
     if (segment.view.compCard == 0) return docFreq;
     work += (double)docFreq / 64;
@@ -68,9 +69,11 @@ class FacetKeyWalk {
   }
 
 public:
-  // Termless segments are skipped: they hold no key to count.
+  // Termless segments are skipped: they hold no key to count. So are segments
+  // the domain misses, unless the page keeps zero counts (mincount 0): their
+  // terms are keys of the page even where no document of the domain has them.
   FacetKeyWalk(IndexReader& reader, MemPool& pool, IndexReader::FieldSegments fields,
-               std::span<const DomainHandle> domains)
+               std::span<const DomainHandle> domains, bool zeroCounts)
       : reader(reader), pool(pool) {
     auto all = reader.segments();
     // A DomainView may point into itself (its materialized bits), so the
@@ -83,11 +86,11 @@ public:
       auto* terms = pool.make<TermsEnum>(pool, all[segnum].postingsReader(), *info);
       segments.push_back({(int32_t)segnum, terms, DomainView(domain, all[segnum].maxDoc()), info});
       auto& added = segments.back();
-      if (added.view.card == 0) {
+      if (added.view.card == 0 && !zeroCounts) {
         segments.pop_back();
         continue;
       }
-      if (added.view.compCard != 0) added.view.materializeBits(pool);
+      if (added.view.compCard != 0 && added.view.card != 0) added.view.materializeBits(pool);
       if (added.terms->numTerms() > segments[pilot].terms->numTerms()) pilot = segments.size() - 1;
     }
   }

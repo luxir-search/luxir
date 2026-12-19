@@ -177,6 +177,29 @@ TEST_F(FacetOrderTest, zeroCountsInOtherOrders) {
   EXPECT_EQ((Buckets{{"d", 0}, {"e", 0}}), page(R"("limit":2,"sort":["_key"],"after":"c")"));
 }
 
+// A mincount 0 page in key order lists the keys of segments the domain
+// misses, whether it counts or walks the term dictionaries.
+TEST_F(FacetOrderTest, zeroCountsOfSegmentsOutsideTheDomain) {
+  // "f" lives only in a third segment, which v_i:4 (one "a") misses.
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "x", "cat_s", "f", "v_i", (int64_t)9)},
+                              UpdateMessage::COMMIT).success);
+  SearchOverridesGuard guard(forcedFacetKeyWalk);
+  auto page = [&](const std::string& body, const std::string& query) {
+    return ok(R"({"field":"cat_s","mincount":0,)" + body + "}", query);
+  };
+  for (auto mode : {FacetKeyWalkMode::NEVER, FacetKeyWalkMode::ALWAYS}) {
+    SCOPED_TRACE((int)mode);
+    forcedFacetKeyWalk = mode;
+    EXPECT_EQ((Buckets{{"e", 0}, {"f", 0}}), page(R"("limit":2,"sort":["_key"],"after":"d")", "v_i:4"));
+    EXPECT_EQ((Buckets{{"f", 0}, {"e", 0}}), page(R"("limit":2,"sort":["_key desc"])", "v_i:4"));
+  }
+  // A domain that misses every segment.
+  forcedFacetKeyWalk = FacetKeyWalkMode::NEVER;
+  auto counted = page(R"("limit":3,"sort":["_key"])", "v_i:99");
+  forcedFacetKeyWalk = FacetKeyWalkMode::ALWAYS;
+  EXPECT_EQ(counted, page(R"("limit":3,"sort":["_key"])", "v_i:99"));
+}
+
 TEST_F(FacetOrderTest, otherCount) {
   // 14 values in all, minus the page.
   for (std::string field : {"cat_s", "n_i", "body_t"}) {
