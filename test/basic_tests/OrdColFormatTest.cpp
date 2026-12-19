@@ -1319,3 +1319,28 @@ TEST_F(OrdColFormatTest, rejectsDamagedOrdinalPoints) {
   bytes[0] = 6;
   EXPECT_THROW(direct.directOrd(0, window.bind(ReadView(bytes.data(), 1))), SegmentCorruptError);
 }
+
+TEST_F(OrdColFormatTest, sharedBlockChecksBoundDescriptorsAndOrdinals) {
+  using Record = OrdColumnFormat::PredictedBlockInfo;
+  auto invalid = [](const Record& record, uint64_t span, uint64_t payloadBytes) {
+    return OrdColumnFormat::invalidBlock(record, span, payloadBytes) != nullptr;
+  };
+  EXPECT_FALSE(invalid({0, 1, 0, 0}, 4096, 0));  // A 0-bit block needs no payload.
+  EXPECT_TRUE(invalid({0, 1, 0, 33}, 4096, 1u << 20));
+  EXPECT_TRUE(invalid({1, 1, 0, 0}, 4096, 0));
+  EXPECT_FALSE(invalid({0, 1, 0, 3}, 4096, 1536));
+  EXPECT_TRUE(invalid({0, 1, 0, 3}, 4096, 1535));
+  EXPECT_TRUE(invalid({1, 1, 0, 3}, 4096, 1536));
+  EXPECT_FALSE(invalid({2, 1, 0, 3}, 5, 4));  // A tail block of 5 values takes 2 bytes.
+
+  EXPECT_TRUE(OrdColumnFormat::ordInRange(1, 1, 4));
+  EXPECT_TRUE(OrdColumnFormat::ordInRange(5, 1, 4));
+  EXPECT_FALSE(OrdColumnFormat::ordInRange(0, 1, 4));
+  EXPECT_FALSE(OrdColumnFormat::ordInRange(6, 1, 4));
+  EXPECT_TRUE(OrdColumnFormat::ordInRange(0, 0, 4));
+
+  EXPECT_EQ(0, OrdColumnFormat::predictedWidth(0));
+  EXPECT_EQ(0, OrdColumnFormat::predictedWidth(1));
+  EXPECT_EQ(3, OrdColumnFormat::predictedWidth(8));
+  EXPECT_EQ(4, OrdColumnFormat::predictedWidth(9));
+}

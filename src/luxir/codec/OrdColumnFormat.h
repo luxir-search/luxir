@@ -11,8 +11,10 @@
 #include <optional>
 #include <span>
 #include <type_traits>
+#include <utility>
 
 #include "LinearFit.h"
+#include "LinearPack.h"
 #include "luxir/util/encoding.h"
 
 namespace luxir {
@@ -34,6 +36,13 @@ struct OrdColumnFormat {
 
   // Ordinal zero is reserved, so numTerms is the highest encoded ordinal.
   static uint8_t width(uint64_t numTerms) noexcept { return (uint8_t)std::bit_width(numTerms); }
+
+  // Bound on a PREDICTED block's residual width over ordinals 1..numTerms:
+  // a constant prediction at the block's lowest ordinal leaves residuals of at
+  // most numTerms - 1, whatever ordinal the column starts from.
+  static uint8_t predictedWidth(uint64_t numTerms) noexcept {
+    return numTerms > 1 ? (uint8_t)std::bit_width(numTerms - 1) : 0;
+  }
 
   // DIRECT values and the maximum payload of PREDICTED values.
   static __uint128_t directBytes(uint64_t count, uint8_t width) noexcept {
@@ -109,6 +118,45 @@ struct OrdColumnFormat {
     info.scaledSlope = fit->scaledSlope;
     info.bits = fit->bits;
     return info;
+  }
+
+  // The value at `rankInBlock` of a PREDICTED block, from its descriptor and
+  // its packed residuals (unused for a 0-bit block).
+  static int64_t predictedValue(const PredictedBlockInfo& info, const char* packed, uint32_t rankInBlock) {
+    uint32_t residual = info.bits ? LinearPack::select32(packed, rankInBlock, info.bits, LinearPack::mask32(info.bits)) : 0;
+    return predict(info, rankInBlock) + residual;
+  }
+
+  // A PREDICTED value from an untrusted descriptor, wrapping rather than
+  // overflowing: the scaled term has magnitude <= 2^61 and the intercept
+  // <= 2^63, so adding a uint32 residual cannot wrap a negative result into
+  // the legal uint32 range. Only the low word of the shifted product is needed.
+  [[gnu::always_inline]] static uint64_t reconstruct(const PredictedBlockInfo& info, uint32_t rank, uint32_t residual) {
+    static_assert(BLOCK_SIZE <= 1u << (BLOCK_SLOPE_SHIFT - 2));
+    return (uint64_t)(((__int128)rank * info.scaledSlope) >> BLOCK_SLOPE_SHIFT) + (uint64_t)info.intercept + residual;
+  }
+
+  // Whether a decoded ordinal lies in [minimum, minimum + range].
+  [[gnu::always_inline]] static bool ordInRange(uint64_t ordinal, uint32_t minimum, uint32_t range) {
+    return ordinal - minimum <= range;
+  }
+
+  // Why the descriptor of a PREDICTED block of `span` values does not fit a
+  // payload of `payloadBytes`, or null when it does.
+  static const char* invalidBlock(const PredictedBlockInfo& info, uint64_t span, uint64_t payloadBytes) {
+    if (info.bits > 32 || info.payloadOffset > payloadBytes) return "invalid prediction width or payload offset";
+    if (LinearPack::packedByteSize(span, info.bits) > payloadBytes - info.payloadOffset) {
+      return "prediction block exceeds the payload";
+    }
+    return nullptr;
+  }
+
+  // Bounds [lo, hi] on the values of a PREDICTED block of `count` values,
+  // from its descriptor alone: the prediction's endpoints, the top one plus
+  // the largest residual.
+  static std::pair<int64_t, int64_t> blockBounds(const PredictedBlockInfo& info, uint64_t count) {
+    int64_t first = predict(info, 0), last = predict(info, count - 1);
+    return {std::min(first, last), std::max(first, last) + (int64_t)LinearPack::mask32(info.bits)};
   }
 
   template <class T>

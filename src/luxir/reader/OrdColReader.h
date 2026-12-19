@@ -83,10 +83,7 @@ private:
     uint64_t block = (uint64_t)index / BLOCK_SIZE;
     uint32_t rankInBlock = (uint32_t)((uint64_t)index % BLOCK_SIZE);
     PredictedBlockInfo info = blockInfo(block);
-    uint32_t residual = info.bits ? LinearPack::select32(blocks + info.payloadOffset,
-                                                        rankInBlock, info.bits,
-                                                        LinearPack::mask32(info.bits)) : 0;
-    int64_t value = OrdColumnFormat::predict(info, rankInBlock) + residual;
+    int64_t value = OrdColumnFormat::predictedValue(info, blocks + info.payloadOffset, rankInBlock);
     assert(value >= 0 && value <= INT32_MAX);
     return (uint32_t)value;
   }
@@ -506,12 +503,7 @@ class OrdColReader::Points {
 
   [[gnu::always_inline]] static uint64_t reconstruct(
       const PredictedBlockInfo& info, uint32_t rank, uint32_t residual) {
-    // The scaled term has magnitude <= 2^61, and the intercept <= 2^63.
-    // Adding a uint32 residual therefore cannot wrap a negative result into
-    // the legal uint32 range. Only the low word of the shifted product is needed.
-    static_assert(BLOCK_SIZE <= 1u << (OrdColumnFormat::BLOCK_SLOPE_SHIFT - 2));
-    return (uint64_t)(((__int128)rank * info.scaledSlope) >> OrdColumnFormat::BLOCK_SLOPE_SHIFT)
-        + (uint64_t)info.intercept + residual;
+    return OrdColumnFormat::reconstruct(info, rank, residual);
   }
 
 public:
@@ -612,14 +604,8 @@ public:
     }
     PredictedBlockInfo info;
     memcpy(&info, record.data(), sizeof(info));
-    if (info.bits > 32 || info.payloadOffset > values.bytes) [[unlikely]] {
-      invalid("invalid prediction width or payload offset");
-    }
     uint64_t span = std::min<uint64_t>(BLOCK_SIZE, count - block * BLOCK_SIZE);
-    uint64_t bytes = LinearPack::packedByteSize(span, info.bits);
-    if (bytes > values.bytes - info.payloadOffset) [[unlikely]] {
-      invalid("prediction block exceeds the payload");
-    }
+    if (const char* reason = OrdColumnFormat::invalidBlock(info, span, values.bytes)) [[unlikely]] invalid(reason);
     return CheckedBlock(info, block);
   }
 
@@ -687,7 +673,7 @@ public:
   }
 
   static int32_t checkSelectedOrd(uint64_t ordinal, uint32_t minimum, uint32_t range, auto&& invalid) {
-    if (ordinal - minimum > range) [[unlikely]] invalid();
+    if (!OrdColumnFormat::ordInRange(ordinal, minimum, range)) [[unlikely]] invalid();
     return (int32_t)ordinal;
   }
 

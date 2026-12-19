@@ -4,7 +4,6 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
@@ -16,9 +15,7 @@
 
 #include <boost/unordered/unordered_flat_map.hpp>
 
-#include "LinearPack.h"
 #include "OrdColumnFormat.h"
-#include "luxir/store/OutputStream.h"
 
 namespace luxir {
 
@@ -155,10 +152,12 @@ public:
     return entryBytes + entryBytes / 3 + CHUNK_BYTES + std::min(entries, MAX_ENTRIES) * ENTRY_OVERHEAD_BYTES;
   }
 
-  // Bytes of the ordinals for `values` values over `entries` entries, at most.
+  // Bytes of the ordinals for `values` values over `entries` entries, at most:
+  // an ord column's PREDICTED blocks of entry ordinals counted from 1. A block's
+  // residuals take at most bit_width(entries - 1) bits each wherever the
+  // ordinals start, so a single entry costs only the block descriptors.
   static uint64_t ordBytesBound(uint64_t values, uint64_t entries) {
-    if (entries <= 1) return 0;
-    return (uint64_t)OrdColumnFormat::directBytes(values, (uint8_t)std::bit_width(entries - 1))
+    return (uint64_t)OrdColumnFormat::directBytes(values, OrdColumnFormat::predictedWidth(entries))
         + OrdColumnFormat::metadataBytes(values);
   }
 
@@ -266,42 +265,6 @@ public:
 
   // The most memory the sample has taken.
   uint64_t buildBytes() const noexcept { return seen.buildBytes(); }
-};
-
-// Streams entry ordinals in value-rank order as OrdColumnFormat predicted
-// blocks: every block's packed residuals, then one descriptor per block.
-class DictionaryOrdsWriter {
-  OutputStream& out;
-  uint64_t start;
-  std::array<uint32_t, OrdColumnFormat::BLOCK_SIZE> block;
-  uint32_t count = 0;
-  std::vector<OrdColumnFormat::PredictedBlockInfo> infos;
-
-  void flush() {
-    if (count == 0) return;
-    auto plan = OrdColumnFormat::planBlock(std::span<const uint32_t>(block.data(), count));
-    plan.info.payloadOffset = out.size() - start;
-    if (plan.info.bits != 0) {
-      LinearPack::Writer writer(out, plan.info.bits);
-      for (uint32_t i = 0; i < count; i++) writer.append(OrdColumnFormat::residual(plan.info, i, block[i]));
-      writer.finish(false);  // blocks are contiguous; segment files reserve the pad
-    }
-    infos.push_back(plan.info);
-    count = 0;
-  }
-
-public:
-  explicit DictionaryOrdsWriter(OutputStream& out) : out(out), start(out.size()) {}
-
-  void add(uint32_t ord) {
-    block[count++] = ord;
-    if (count == OrdColumnFormat::BLOCK_SIZE) flush();
-  }
-
-  void finish() {
-    flush();
-    for (const auto& info : infos) out.write(&info, sizeof(info));
-  }
 };
 
 } // namespace luxir

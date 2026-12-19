@@ -18,8 +18,10 @@
 #include "luxir/server/JsonRequest.h"
 #include "luxir/store/OperationReadScope.h"
 #include "luxir/store/ReadScopeBinding.h"
+#include "luxir/util/luxir_util.h"
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <format>
 #include <map>
 #include <numeric>
@@ -1433,7 +1435,7 @@ TEST_F(StrColTest, repeatedValuesWriteADictionaryThroughFlushAndMerge) {
     for (const auto& column : bytesColumns(helper, "path_sc")) {
       EXPECT_EQ(7u, column.entries);
       EXPECT_TRUE(column.endOffsets);  // Entries of different sizes.
-      EXPECT_TRUE(column.ords);
+      EXPECT_GT(column.ords.valuesBytes, 0u);
     }
     for (const auto& column : bytesColumns(helper, "flag_sc")) {
       EXPECT_EQ(3u, column.entries);
@@ -1441,7 +1443,7 @@ TEST_F(StrColTest, repeatedValuesWriteADictionaryThroughFlushAndMerge) {
     }
     for (const auto& column : bytesColumns(helper, "same_sc")) {
       EXPECT_EQ(1u, column.entries);
-      EXPECT_FALSE(column.ords);  // A single entry needs no ordinals.
+      EXPECT_EQ(0u, column.ords.valuesBytes);  // A single entry stores constant blocks: no payload.
     }
     for (const auto& column : bytesColumns(helper, "unique_sc")) EXPECT_FALSE(column.dictionary());
     for (const auto& column : bytesColumns(helper, "tags_ssc")) EXPECT_EQ(10u, column.entries);
@@ -1489,6 +1491,91 @@ TEST_F(StrColTest, repeatedValuesWriteADictionaryThroughFlushAndMerge) {
   }
   ASSERT_EQ(expected["path_sc"].size(), sorted.size());
   EXPECT_TRUE(std::ranges::is_sorted(sorted, std::greater<>()));
+}
+
+// Eight one-byte entries take bit_width(7) = 3 bits per value, so their
+// dictionary fits half the plain bytes; four bits per value would not.
+TEST_F(StrColTest, powerOfTwoEntriesWriteADictionaryThroughFlushAndMerge) {
+  auto docsFrom = [](int first, int count, std::map<std::string, std::vector<std::string>>& expected) {
+    std::vector<Doc> docs;
+    for (int i = first; i < first + count; i++) {
+      auto value = std::string(1, (char)('a' + i % 8));
+      docs.push_back(flatdoc("id", std::to_string(i), "v_sc", value));
+      expected[std::to_string(i)] = {value};
+    }
+    return docs;
+  };
+  auto check = [](CollectionHelper& helper, size_t segments, const auto& expected) {
+    auto columns = bytesColumns(helper, "v_sc");
+    ASSERT_EQ(segments, columns.size());
+    for (const auto& column : columns) {
+      EXPECT_EQ(8u, column.entries);
+      EXPECT_LE(column.ords.valuesBytes, 1536u);
+    }
+    EXPECT_EQ(expected, fetchValues(helper, "v_sc"));
+  };
+
+  {
+    CollectionHelper helper;
+    std::map<std::string, std::vector<std::string>> expected;
+    auto docs = docsFrom(0, 4096, expected);
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    check(helper, 1, expected);
+  }
+
+  CollectionHelper helper;
+  std::map<std::string, std::vector<std::string>> expected;
+  for (int first : {0, 2048}) {
+    auto docs = docsFrom(first, 2048, expected);
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  check(helper, 2, expected);
+  CollectionHelper::UpdateBuilder merge;
+  ASSERT_TRUE(helper.submit(merge.commit(true, 1)).success);
+  check(helper, 1, expected);
+}
+
+// A damaged ordinal block descriptor fails the read rather than selecting a
+// byte outside the payload or an entry outside the dictionary.
+TEST_F(StrColTest, damagedDictionaryDescriptorsAreCorrupt) {
+  TestIndex index;
+  TestField pair(index, "pair_sc");
+  TestField same(index, "same_sc");
+  pair.startIndexing();
+  same.startIndexing();
+  for (int32_t doc = 0; doc < 100; doc++) {
+    pair.add(doc, doc % 2 ? "bb" : "aa");
+    same.add(doc, "cc");
+  }
+  index.flush();
+  auto info = readDurableIndexInfo(index.dir);
+  SegmentCore core(index.dir, info->segments[0].seg_id, info->segments[0].creator_epoch);
+  auto& postings = core.rootReader();
+  using Record = OrdColumnFormat::PredictedBlockInfo;
+  auto expectCorrupt = [&](std::string_view field, auto&& damage) {
+    SCOPED_TRACE(field);
+    const auto& record = *postings.fieldInfo(field);
+    const auto& column = *record.bytesColumn();
+    ASSERT_TRUE(column.dictionary());
+    auto view = core.slice(field_parts::ordBlockMetadata(column, record.numValues), PartKind::COLUMN_INDEX);
+    ASSERT_EQ(sizeof(Record), view.size());
+    auto* descriptor = const_cast<char*>(view.data());
+    Record saved;
+    std::memcpy(&saved, descriptor, sizeof(saved));
+    auto restore = scope_guard([&] { std::memcpy(descriptor, &saved, sizeof(saved)); });
+    StrColReader reader(postings, record);
+    EXPECT_EQ(0, reader.entryOf(0));
+    Record damaged = saved;
+    damage(damaged);
+    std::memcpy(descriptor, &damaged, sizeof(damaged));
+    EXPECT_THROW(reader.entryOf(0), SegmentCorruptError);
+  };
+  expectCorrupt("pair_sc", [](Record& r) { r.bits = 33; });
+  expectCorrupt("pair_sc", [](Record& r) { r.payloadOffset = 14; });
+  expectCorrupt("pair_sc", [](Record& r) { r = {0, 0, 0, 0}; });
+  expectCorrupt("pair_sc", [](Record& r) { r = {0, 3, 0, 0}; });
+  expectCorrupt("same_sc", [](Record& r) { r.bits = 1; });
+  expectCorrupt("same_sc", [](Record& r) { r.intercept = 0; });
 }
 
 TEST_F(StrColTest, mergeKeepsOnlyTheEntriesOfLiveValues) {
