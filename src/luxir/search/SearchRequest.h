@@ -101,6 +101,7 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
     bool hasLimit() const { return limit != 0; }
     bool allowsResidentRead() const noexcept override { return !hasLimit(); }
     uint64_t pinCeiling() const noexcept override { return hasLimit() ? limit : UINT64_MAX; }
+    uint64_t pinnedBytes() const noexcept override { return bytes(); }
     uint64_t bytes() const { return retained.load(std::memory_order_relaxed); }
     uint64_t peak() const {
       auto current = retained.load(std::memory_order_acquire);

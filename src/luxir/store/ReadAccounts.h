@@ -18,6 +18,7 @@ public:
   virtual void release(uint64_t bytes) noexcept = 0;
   virtual bool allowsResidentRead() const noexcept { return false; }
   virtual uint64_t pinCeiling() const noexcept { return UINT64_MAX; }
+  virtual uint64_t pinnedBytes() const noexcept { return 0; } // Charged now, for planning under the ceiling.
 };
 
 // Per-request cap on the bytes that advisory (read-ahead) declarations may ask for, across rounds.

@@ -1813,6 +1813,11 @@ public:
       return termFacts.lookupTermStats(field, term, result);
     }
 
+    // The matches of an unscored term conjunction whose segment was read by group windows.
+    DocSet* windowedDocs(const Query& owner, size_t segment) const {
+      return termFacts.hasWindows() ? termFacts.windowedDocs(owner, segment) : nullptr;
+    }
+
     bool lookupTermStats(std::string_view field, std::string_view term, Similarity::TermStats& result) {
       assertTermPlanning();
       auto* cached = getCachedFieldInfo(field);

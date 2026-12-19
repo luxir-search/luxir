@@ -7769,6 +7769,7 @@ class BooleanQuery::Weight final : public Query::Weight {
     std::span<Query*> clauses;
   };
   ScorePolicy scorePolicy;
+  const Query* windowOwner = nullptr; // An unscored term conjunction that may have windowed segments.
   int minShouldMatch = 0;
   bool needsScores = false;
   bool allowsPruning = false;
@@ -12963,6 +12964,10 @@ public:
          float multiplier, ScorePolicy scorePolicy)
     : Query::Weight(context, owner, flags), scorePolicy(scorePolicy) {
     needsScores = (flags & Query::NEED_SCORES) != 0;
+    if (!needsScores && query.filter.empty() && query.optional.empty() && query.prohibited.empty()
+        && query.mandatory.size() >= 2) {
+      windowOwner = &owner;
+    }
     assert(scorePolicy.kind == ScorePolicy::SUM
            || (needsScores && query.mandatory.empty() && query.filter.empty()
                && query.prohibited.empty() && query.minShouldMatch == 1
@@ -13267,6 +13272,11 @@ public:
       luxir::MemPool& targetPool,
       luxir::IndexReader::Segment& segment,
       Query::SupplierExecutionMode executionMode) override {
+    if (windowOwner) {
+      if (auto* docs = context.windowedDocs(*windowOwner, (size_t)segment.ord)) {
+        return targetPool.make<QueryPrep::DocSetSupplier>(docs, segment);
+      }
+    }
     auto optionalSources = QueryPrep::liveSources(targetPool, optionalWeights);
     auto prohibitedSources = QueryPrep::liveSources(targetPool, prohibitedWeights);
     auto prohibitedSuppliers = targetPool.make_span<Query::ScorerSupplier*>(
