@@ -15,14 +15,15 @@ class ColumnRange {
   uint64_t begin = 0, size = 0;
   ReadView data;
 public:
+  static constexpr uint64_t PAGE_BYTES = 64 << 10;
+
   void bind(ReadPart input) { part = input; size = input.whole().extent().length(); }
   ReadView read(uint64_t offset, uint64_t bytes) {
     if (offset > size || bytes > size - offset) throw SegmentCorruptError("value range exceeds its column");
     if (!bytes) return {};
     if (offset < begin || offset + bytes > begin + data.size()) {
-      constexpr uint64_t page = 64 << 10;
-      begin = offset & ~(page - 1);
-      uint64_t n = std::min(size - begin, std::max(page, offset - begin + bytes));
+      begin = offset & ~(PAGE_BYTES - 1);
+      uint64_t n = std::min(size - begin, std::max(PAGE_BYTES, offset - begin + bytes));
       data = {};
       data = pin.emplace().scope.pin(part->subrange(begin, n));
     }

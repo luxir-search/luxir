@@ -181,15 +181,20 @@ public:
 // by count and by bytes (at most 1/64 each). Small columns sample a larger
 // share, about MIN_SAMPLE values, and columns of at most 2 * MIN_SAMPLE values
 // are not sampled: building their dictionary costs about as much.
+// A reader that fetches the column in whole pages asks for longer tiles, so
+// the sample reads about its share of the column and not every page.
 class DictionarySample {
 public:
   static constexpr uint64_t TILE_VALUES = 16;
   static constexpr uint64_t GROUP_TILES = 16;
   static constexpr uint64_t MIN_SAMPLE = 4096;
+  // Longer tiles still leave at least this many groups across the column.
+  static constexpr uint64_t MIN_GROUPS = 16;
 
 private:
   StringDictionary seen;
   uint64_t groupTiles;  // Tiles per group, one of them sampled.
+  uint64_t tileValues;  // Values per tile.
   uint64_t values = 0;
   uint64_t bytes = 0;
   uint64_t repeats = 0;
@@ -206,26 +211,34 @@ private:
 public:
   // A sample of a column of `columnValues` values and `plainBytes` plain bytes.
   // Sampled distinct bytes past the dictionary budget mean the dictionary
-  // cannot pay either, which also ends the sample.
-  DictionarySample(uint64_t columnValues, uint64_t plainBytes)
+  // cannot pay either, which also ends the sample. `tileBytes`, when set,
+  // lengthens tiles to about that many plain bytes, within MIN_GROUPS.
+  DictionarySample(uint64_t columnValues, uint64_t plainBytes, uint64_t tileBytes = 0)
       : seen(StringDictionary::budget(plainBytes)),
-        groupTiles(std::clamp<uint64_t>(columnValues / MIN_SAMPLE, 1, GROUP_TILES)) {}
+        groupTiles(std::clamp<uint64_t>(columnValues / MIN_SAMPLE, 1, GROUP_TILES)),
+        tileValues(TILE_VALUES) {
+    if (tileBytes && columnValues) {
+      uint64_t valueBytes = std::max<uint64_t>(1, plainBytes / columnValues);
+      uint64_t spread = columnValues / (groupTiles * MIN_GROUPS);
+      tileValues = std::max(TILE_VALUES, std::min(tileBytes / valueBytes, spread));
+    }
+  }
 
   // Whether the column is sampled at all.
   bool active() const noexcept { return groupTiles > 1; }
 
   // Whether value rank `rank` falls in a sampled tile.
   bool sampled(uint64_t rank) const noexcept {
-    uint64_t tile = rank / TILE_VALUES;
+    uint64_t tile = rank / tileValues;
     return tile % groupTiles == sampledTile(tile / groupTiles);
   }
 
   // Calls fn(begin, end) for every run of sampled value ranks within [from, to), in order.
   template <typename Fn>
   void forEachRun(uint64_t from, uint64_t to, Fn&& fn) const {
-    for (uint64_t tile = from / TILE_VALUES; tile * TILE_VALUES < to; tile++) {
+    for (uint64_t tile = from / tileValues; tile * tileValues < to; tile++) {
       if (tile % groupTiles != sampledTile(tile / groupTiles)) continue;
-      uint64_t begin = std::max(from, tile * TILE_VALUES), end = std::min(to, (tile + 1) * TILE_VALUES);
+      uint64_t begin = std::max(from, tile * tileValues), end = std::min(to, (tile + 1) * tileValues);
       if (begin < end) fn(begin, end);
     }
   }

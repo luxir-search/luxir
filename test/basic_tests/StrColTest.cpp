@@ -10,7 +10,9 @@
 #include "test/LocalReq.h"
 #include "test/SchemaBuilder.h"
 #include "test/QueryBuild.h"
+#include "luxir/codec/StringDictionary.h"
 #include "luxir/index/handler/StrColHandler.h"
+#include "luxir/reader/ColumnRange.h"
 #include "luxir/reader/StrColReader.h"
 #include "luxir/reader/PostingsReader.h"
 #include "luxir/server/JsonRequest.h"
@@ -22,6 +24,7 @@
 #include <map>
 #include <numeric>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -1623,6 +1626,31 @@ TEST_F(StrColTest, repeatsFarApartStillWriteADictionary) {
   ASSERT_EQ(1u, columns.size());
   EXPECT_EQ((uint64_t)HOSTS, columns[0].entries);
   EXPECT_EQ(vecs("host-01234.example.com"), fetchValues(helper, "host_sc")["9234"]);
+}
+
+TEST_F(StrColTest, mergeSampleReadsAboutItsShareOfTheColumn) {
+  // A merge reads its sample through whole ColumnRange pages. Short tiles put
+  // a sampled value in every page of a near-unique column, so the sample
+  // fetched all of it; page-sized tiles keep it near its 1/16 share.
+  constexpr uint64_t VALUES = 2'000'000, VALUE_BYTES = 36, PAGE = ColumnRange::PAGE_BYTES;
+  constexpr uint64_t COLUMN_PAGES = (VALUES * VALUE_BYTES + PAGE - 1) / PAGE;
+  auto touched = [&](const DictionarySample& sample, uint64_t& sampled, uint64_t& runs) {
+    std::set<uint64_t> pages;
+    sampled = runs = 0;
+    sample.forEachRun(0, VALUES, [&](uint64_t begin, uint64_t end) {
+      sampled += end - begin;
+      runs++;
+      for (auto page = begin * VALUE_BYTES / PAGE; page <= (end * VALUE_BYTES - 1) / PAGE; page++) pages.insert(page);
+    });
+    return (uint64_t)pages.size();
+  };
+  uint64_t sampled, runs;
+  DictionarySample shortTiles(VALUES, VALUES * VALUE_BYTES);
+  EXPECT_EQ(COLUMN_PAGES, touched(shortTiles, sampled, runs));
+  DictionarySample pageTiles(VALUES, VALUES * VALUE_BYTES, 4 * PAGE);
+  EXPECT_LT(touched(pageTiles, sampled, runs) * 8, COLUMN_PAGES);
+  EXPECT_NEAR(1.0 / 16, (double)sampled / VALUES, 0.01);
+  EXPECT_GE(runs, DictionarySample::MIN_GROUPS);
 }
 
 TEST_F(StrColTest, windowedReaderMatchesAWholeReader) {

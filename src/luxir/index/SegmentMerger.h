@@ -63,6 +63,7 @@
 #include "luxir/util/Signal.h"
 #include "luxir/util/ScratchFile.h"
 #include "luxir/reader/DocsReader.h"
+#include "luxir/reader/ColumnRange.h"
 #include "luxir/reader/ColumnShape.h"
 
 namespace luxir {
@@ -3123,11 +3124,15 @@ private:
   // Whether a sample of the input values (DictionarySample) rejects a merged
   // dictionary, before one is built. Inputs are sampled one at a time in
   // input order, deleted values included: they seldom change the verdict, and
-  // skipping them would cost a liveness check per sampled value.
+  // skipping them would cost a liveness check per sampled value. Inputs are
+  // read in whole ColumnRange pages, so a tile spans several of them: with
+  // short tiles every page holds a sampled one and the sample fetches the
+  // whole column, a second full read when the column does not stay cached.
+  static constexpr uint64_t SAMPLE_TILE_PAGES = 4;
   template <typename Open>
   static bool sampleRejectsDictionary(std::span<MergeFieldInfo*> sortedFields, uint64_t inputValues,
                                       uint64_t inputBytes, Open&& open) {
-    DictionarySample sample(inputValues, inputBytes);
+    DictionarySample sample(inputValues, inputBytes, SAMPLE_TILE_PAGES * ColumnRange::PAGE_BYTES);
     if (!sample.active()) return false;
     uint64_t base = 0;
     bool sampling = true;
