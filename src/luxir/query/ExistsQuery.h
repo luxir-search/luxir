@@ -131,6 +131,9 @@ public:
       const DecodedFieldRecord& fieldInfo;
       float constantScore;
       bool needsScores;
+      // A sparse presence set fills windows only when asked to; a numeric
+      // range covering the column keeps the window fill its column arms offer.
+      bool fillsWindows;
 
       class Plan final : public Query::ScorerPlan {
         Supplier& supplier;
@@ -161,9 +164,10 @@ public:
 
     public:
       Supplier(IndexReader::Segment& segment, const DecodedFieldRecord& fieldInfo,
-               float constantScore, bool needsScores)
+               float constantScore, bool needsScores, bool fillsWindows = false)
           : segment(segment), fieldInfo(fieldInfo),
-            constantScore(constantScore), needsScores(needsScores) {}
+            constantScore(constantScore), needsScores(needsScores),
+            fillsWindows(fillsWindows || fieldInfo.docsWithField == segment.maxDoc()) {}
 
       int64_t cost() override { return fieldInfo.docsWithField; }
 
@@ -180,9 +184,7 @@ public:
           .matchState = Query::MatchState::NONEMPTY,
           .directKind = Query::DirectScorerKind::OTHER,
           .reportedTwoPhase = Query::ReportedTwoPhase::NO,
-          .windowFillClause = fieldInfo.docsWithField == segment.maxDoc()
-              ? Query::ClauseShape::DIRECT
-              : Query::ClauseShape::NONE,
+          .windowFillClause = fillsWindows ? Query::ClauseShape::DIRECT : Query::ClauseShape::NONE,
           .termDisjunctionClause = Query::ClauseShape::NONE,
           .termConjunctionClause = Query::ClauseShape::NONE,
           .independentTerm =

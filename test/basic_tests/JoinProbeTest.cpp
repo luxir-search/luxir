@@ -73,7 +73,9 @@ TEST_F(JoinProbeTest, sparseFamiliesUsePointChecksAndBoundedCandidateMasks) {
     planContext.membershipConsumption = Query::MembershipConsumption::CANDIDATES;
     SkipStatsScope stats;
     auto* scorer = supplier->resolve(pool, planContext)->build(pool);
-    EXPECT_GT(SkipStats::numericPredicateSparseVerifyArms, 0);
+    // 101 covers the values 1 and 100: the rows with a value match unverified.
+    bool covered = high == 101;
+    EXPECT_EQ(!covered, SkipStats::numericPredicateSparseVerifyArms > 0);
     EXPECT_EQ(0, SkipStats::numericPredicateScanArms);
     int32_t verified = 0;
     bool sparse = true;
@@ -112,7 +114,7 @@ TEST_F(JoinProbeTest, sparseFamiliesUsePointChecksAndBoundedCandidateMasks) {
           (one[(size_t)owner >> 6] & (1ULL << (owner & 63))) != 0);
     }
     if constexpr (NumericVerificationObserver::enabled) {
-      EXPECT_GT(verified, 0);
+      EXPECT_EQ(!covered, verified > 0);
       EXPECT_LE(verified, 2 * (int32_t)rootOfRow.size());
     }
     sparse = false;

@@ -68,8 +68,10 @@ RangeRun runQuery(IndexReader& reader, NumericPredicateQuery& query) {
     auto* sparsePlan = resolveScorerPlanForTests(pool, *sparseSupplier, 0);
     auto* sparse = sparsePlan->build(pool);
     run.matchState = sparsePlan->shape().matchState;
-    // A segment proven empty needs no verification phase.
-    if (run.matchState != Query::MatchState::EMPTY) {
+    // A segment proven empty needs no verification phase, nor does one whose
+    // column the range covers: it matches the documents with a value.
+    const auto* bounds = segment.postingsReader().fieldInfo(query.getField())->scalarBounds();
+    if (run.matchState != Query::MatchState::EMPTY && !query.covers(bounds->min, bounds->max)) {
       EXPECT_EQ(Query::ReportedTwoPhase::YES,
                 sparsePlan->shape().reportedTwoPhase);
     }
