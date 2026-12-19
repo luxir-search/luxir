@@ -77,6 +77,30 @@ jobs:
           if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
           retention-days: 14
 
+  # The cache core's standalone suite (test/cache/standalone) is not part of
+  # luxir_test. Built with plain g++ in the amd64 dependency image; publish does
+  # not wait for it, so a failure shows on the run without holding back assets.
+  cache-standalone:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: Build and run the standalone cache suite
+        env:
+          MATRIX: ${{ needs.plan.outputs.matrix }}
+        run: |
+          LUXIR_DEV_IMAGE=$(python3 -c 'import json, os; print(next(leg["dependency"] for leg in json.loads(os.environ["MATRIX"])["include"] if leg["platform"] == "linux-amd64"))')
+          export LUXIR_DEV_IMAGE
+          docker pull "$LUXIR_DEV_IMAGE"
+          tools/dev-container sh -c 'OUT=build/cache-standalone test/cache/standalone/build.sh && build/cache-standalone/cache_core_test'
+
   # Add future platform build jobs to needs. Publishes whichever legs succeeded,
   # so one failed or unscheduled runner does not hold back the rest.
   publish:

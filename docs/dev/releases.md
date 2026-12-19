@@ -131,6 +131,11 @@ reported as `not run on this CPU`; containers use the hosted runner's CPU.
 Release notes list the commit, builder images, and per-(platform, preset) test results.
 Artifacts and full logs are retained for 14 days.
 
+A separate `cache-standalone` job builds and runs the cache core's standalone
+suite (`test/cache/standalone/build.sh`, plain g++ in the amd64 dependency
+image), which `luxir_test` does not include. Publishing does not wait for it;
+a failure marks the run without holding back the assets.
+
 Every (platform, preset) leg must build and package successfully or nothing is published and
 the previous nightly remains intact. Assets are uploaded to a staging draft
 before replacing the previous release and moving the `nightly` tag. GitHub
