@@ -40,6 +40,8 @@ public:
     unsigned injectedStatus = 0; // A response sent by the proxy without contacting the origin.
     std::string initiatedId = "";
     bool checksumHead = false;
+    struct Range { uint64_t offset; uint64_t length; };
+    std::optional<Range> range = {}; // The requested closed byte interval, if present.
   };
 private:
   struct Impl;

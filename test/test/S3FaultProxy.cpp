@@ -50,6 +50,19 @@ std::string_view field(std::string_view headers, std::string_view name) {
   }
   return {};
 }
+
+std::optional<S3FaultProxy::Request::Range> byteRange(std::string_view value) {
+  if (!value.starts_with("bytes=")) return {};
+  value.remove_prefix(6);
+  auto dash = value.find('-');
+  if (dash == value.npos) return {};
+  uint64_t first = 0, last = 0;
+  auto a = std::from_chars(value.data(), value.data() + dash, first);
+  auto b = std::from_chars(value.data() + dash + 1, value.data() + value.size(), last);
+  if (a.ec != std::errc() || a.ptr != value.data() + dash || b.ec != std::errc() ||
+      b.ptr != value.data() + value.size() || last < first || last - first == UINT64_MAX) return {};
+  return S3FaultProxy::Request::Range{first, last - first + 1};
+}
 } // namespace
 
 struct S3FaultProxy::Impl {
@@ -172,6 +185,7 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
       if (error != std::errc() || end != part->data() + part->size()) return;
     }
     observed.checksumHead = method == "HEAD" && boost::beast::iequals(field(request, "x-amz-checksum-mode"), "ENABLED");
+    observed.range = byteRange(field(request, "Range"));
     if (auto value = field(request, "Content-Length"); !value.empty()) {
       auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), observed.length);
       if (error != std::errc() || end != value.data() + value.size()) return;

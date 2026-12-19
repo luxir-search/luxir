@@ -6,7 +6,10 @@
 #include "luxir/store/object/ObjectUpload.h"
 #include "luxir/store/object/S3ObjectStore.h"
 #include "luxir/util/Uuid.h"
+#include "test/S3FaultProxy.h"
+#include <array>
 #include <cstring>
+#include <map>
 #include <thread>
 
 namespace luxir::test { struct IndexResult; }
@@ -18,6 +21,39 @@ using namespace std::chrono_literals;
 std::optional<std::string> readObjectRanges(ObjectStore& store, std::string_view key);
 void largeStoredSchema(LuxirNode& node);
 IndexResult largeStoredBatch(LuxirNode& node, int first, int count, bool commit, bool withNotes = true);
+
+enum class MergeCorpus { SMALL, STORED, POSTINGS };
+void buildMergeCorpus(LuxirNode& node, MergeCorpus corpus);
+IndexResult forceMerge(LuxirNode& node);
+
+struct InputInventory {
+  struct File { uint64_t bytes; std::string kind; };
+  std::map<std::string, File, std::less<>> files;
+  std::string tree; // Encoded key prefix including the bucket and incarnation.
+  uint64_t bytes = 0;
+  uint64_t largestRun = 0;
+  std::string_view largestKind;
+};
+
+InputInventory inputInventory(LuxirNode& writer, std::string_view bucket, std::string_view prefix);
+
+struct InputReads {
+  struct Kind {
+    uint64_t inputBytes = 0;
+    uint64_t getBytes = 0;
+    std::array<uint64_t, 4> sizes = {}; // Disjoint upper bounds of 64 KiB, 256 KiB, 1 MiB and unbounded.
+    uint64_t gets() const { return sizes[0] + sizes[1] + sizes[2] + sizes[3]; }
+  };
+  std::map<std::string, Kind, std::less<>> kinds;
+  Kind total;
+  uint64_t repeatedBytes = 0;
+  uint64_t incompleteGets = 0; // Input GETs without a successful upstream reply in this trace.
+  uint64_t heads = 0;
+  uint64_t outputPuts = 0;
+  uint64_t controlPuts = 0;
+};
+
+InputReads inputReads(const InputInventory& inputs, std::span<const S3FaultProxy::Request> requests);
 
 inline void appendUpload(ObjectUpload& upload, std::string_view data) {
   while (!data.empty()) {
