@@ -1687,6 +1687,11 @@ RangeCache::~RangeCache() { engine->stop(); }
 
 uint64_t RangeCache::dataCapacity() const noexcept { return engine->dataCapacity(); }
 
+uint64_t RangeCache::readThroughBytes(FileState& file) const noexcept {
+  auto& impl = static_cast<FileImpl&>(file);
+  return (uint64_t)impl.gapChunks << impl.pin.shift;
+}
+
 std::shared_ptr<FileState> RangeCache::open(const ReadIdentity& identity, uint64_t size,
     std::shared_ptr<ReadSource> source, std::shared_ptr<AllocationAccount> account) {
   return engine->open(engine, identity, size, std::move(source), std::move(account));
