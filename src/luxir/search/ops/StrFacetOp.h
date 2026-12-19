@@ -141,6 +141,13 @@ class StrFacetOp : public FieldFacetReq {
   // keeps, ascending, or the term past the last one, descending. Unset starts
   // at the dictionary's end.
   std::optional<std::string> walkFrom;
+  // Bytes dropped from the front of every bucket label: a flattened field's
+  // key path prefix (see ResolvedFieldHandle::flatPrefix).
+  size_t labelSkip = 0;
+
+  std::string label(std::string_view term) const {
+    return std::string(term.substr(std::min(labelSkip, term.size())));
+  }
 
 public:
   class MergeableStrData : public luxir::MergeableData {
@@ -350,10 +357,10 @@ public:
   StrFacetOp(SearchRequest& req, const std::shared_ptr<IndexReader>& view, const ReqFieldFacet& fieldFacet, std::string_view fieldName,
     std::string_view facetName, int64_t limit, int64_t minCount, bool missing,
     std::span<const std::string_view> selected,
-    std::optional<FacetTermFilterSpec> termFilterSpec = std::nullopt) :
+    std::optional<FacetTermFilterSpec> termFilterSpec = std::nullopt, size_t labelSkip = 0) :
   FieldFacetReq(req, view, fieldFacet, fieldName, facetName, limit, minCount, missing,
                 {}, selected),
-  termFilterSpec(std::move(termFilterSpec)) {
+  termFilterSpec(std::move(termFilterSpec)), labelSkip(labelSkip) {
     enableExecutionProfile();
   }
 
@@ -1771,7 +1778,7 @@ public:
       auto pool = MemPool::threadLocalPoolGuard();
       OrdMapStr labels(pool.pool(), thisOp().ordMap.get(), thisOp().reader, thisOp().segInfos);
       emitCountPage<std::string>(finalized, missingCount, other,
-          [&](const auto& bucket) { return std::string(bucket.pinned()
+          [&](const auto& bucket) { return thisOp().label(bucket.pinned()
               ? thisOp().pinnedBuckets[bucket.pinIndex].key : labels.ordToStr(*bucket.key)); },
           [this](auto& buckets) { executeResultChildren(buckets); });
     }
@@ -1790,7 +1797,7 @@ public:
       for (const auto& pin : thisOp().pinnedBuckets) pins.push_back(pin.ord);
       inlineResult<std::string>(std::move(mergedData), pins,
           [&](const auto& bucket) {
-            return std::string(bucket.pinned()
+            return thisOp().label(bucket.pinned()
                 ? thisOp().pinnedBuckets[bucket.pinIndex].key
                 : labels.ordToStr(*bucket.key));
           }, [this](auto& buckets) { executeResultChildren(buckets); });
@@ -1812,7 +1819,7 @@ public:
       }, labels);
       inlineResult<std::string>(std::move(mergedData), pins,
           [&](const auto& bucket) {
-            return std::string(bucket.pinned()
+            return thisOp().label(bucket.pinned()
                 ? thisOp().pinnedBuckets[bucket.pinIndex].key
                 : labels.ordToStr(*bucket.key));
           }, [this](auto& buckets) { executeResultChildren(buckets); },
@@ -2062,7 +2069,7 @@ public:
         for (const auto& result : finalized) {
           assert(!result.pinned() && result.key.has_value());
           countVec.emplace_back(
-              ordMapStr.ordToStr(*result.key), result.count);
+              child.label(ordMapStr.ordToStr(*result.key)), result.count);
         }
         auto& facetResultProto = oneofMut<luxir::api::FacetResult>(
             const_cast<luxir::api::Val&>(arr.v[(size_t)output]));

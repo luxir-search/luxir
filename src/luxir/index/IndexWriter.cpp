@@ -904,7 +904,7 @@ MergePolicy& IndexWriter::_mergePolicyLocked() {
 }
 
 namespace {
-enum class MergeFailureKind { TERMINAL, RETRY, ORDER, SCRATCH_FULL, SCRATCH_EOF, WORKSPACE_LIMIT };
+enum class MergeFailureKind { TERMINAL, RETRY, CACHE_LIMIT, ORDER, SCRATCH_FULL, SCRATCH_EOF, WORKSPACE_LIMIT };
 
 MergeFailureKind classifyMergeFailure(std::exception_ptr& error, MergeReadOrigin origin = MergeReadOrigin::NONE) {
   try {
@@ -927,7 +927,8 @@ MergeFailureKind classifyMergeFailure(std::exception_ptr& error, MergeReadOrigin
     if (e.code == "merge_run_fan_in" || e.code == "merge_posting_workspace_limit") return MergeFailureKind::WORKSPACE_LIMIT;
     if (e.code == "merge_scratch_full") return MergeFailureKind::SCRATCH_FULL;
     if (e.code == "storage_read_expired" && origin == MergeReadOrigin::PRIVATE_OUTPUT) return MergeFailureKind::RETRY;
-    if (e.code == "cache_memory_limit" || e.code == "index_sort_inspection_budget" || e.code == "index_sort_order_budget")
+    if (e.code == "cache_memory_limit") return MergeFailureKind::CACHE_LIMIT;
+    if (e.code == "index_sort_inspection_budget" || e.code == "index_sort_order_budget")
       return MergeFailureKind::RETRY;
     return MergeFailureKind::TERMINAL;
   } catch (const std::system_error& e) {
@@ -943,6 +944,7 @@ MergeFailureKind classifyMergeFailure(std::exception_ptr& error, MergeReadOrigin
     return origin != MergeReadOrigin::NONE ? MergeFailureKind::RETRY : MergeFailureKind::TERMINAL;
   }
 }
+
 } // namespace
 
 namespace {
@@ -1233,27 +1235,25 @@ std::vector<IndexWriter::MergeSource> IndexWriter::_admitMergeLocked(std::unique
 }
 
 IndexWriter::PolicyMergeSelection IndexWriter::_admitPolicyProposalLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs, bool singleton,
-                                                                        SelectionFailures& skipped) {
+                                                                        SelectionFailures& skipped, const MergeSourceSet** blockedInputs) {
   MergeSourceSet proposal;
   for (auto* seg : segs) proposal.emplace_back(seg->segId, seg->liveGen);
   std::ranges::sort(proposal);
-  if (std::ranges::contains(skipped.proposals, proposal) || std::ranges::any_of(stalledMerges, [&](const auto& stall) {
-    return stall.proposal && stall.sources == proposal;
-  })) return {};
+  if (std::ranges::contains(skipped.proposals, proposal)) return {};
 
   auto schema = getSchema();
   auto blocked = [&](const StalledMerge& stall) {
-    return !stall.proposal && (!stall.order || (schema->indexSort && *schema->indexSort == *stall.order)) &&
+    return (!stall.order || (schema->indexSort && *schema->indexSort == *stall.order)) &&
            skipped.blockedBy(stall);
   };
   auto identity = [](SegInfo* seg) { return std::pair{seg->segId, seg->liveGen}; };
   for (const auto& stall : stalledMerges) {
-    if ((stall.sources == proposal ||
-         (stall.voteSchema.lock() == schema && std::ranges::equal(segs, stall.votedProposal, {}, identity))) &&
-        blocked(stall)) {
-      Signal::emit("mergeStalledInputs", this);
-      return {};
-    }
+    if (stall.sources != proposal &&
+        (stall.proposal || stall.voteSchema.lock() != schema || !std::ranges::equal(segs, stall.votedProposal, {}, identity))) continue;
+    if (!stall.proposal && !blocked(stall)) continue;
+    if (blockedInputs) *blockedInputs = &stall.sources;
+    Signal::emit("mergeStalledInputs", this);
+    return {};
   }
 
   std::vector<MergeSource> sources;
@@ -1309,10 +1309,11 @@ IndexWriter::PolicyMergeSelection IndexWriter::_admitPolicyProposalLocked(std::u
   MergeSourceSet admitted;
   for (const auto& source : sources) admitted.emplace_back(source.seg->segId, source.initial.gen);
   for (auto& stall : stalledMerges) {
-    if (stall.sources != admitted || !blocked(stall)) continue;
+    if (stall.proposal || stall.sources != admitted || !blocked(stall)) continue;
     stall.votedProposal.clear();
     for (auto* seg : segs) stall.votedProposal.push_back(identity(seg));
     stall.voteSchema = schema;
+    if (blockedInputs) *blockedInputs = &stall.sources;
     Signal::emit("mergeStalledInputs", this);
     return {};
   }
@@ -1363,37 +1364,52 @@ std::optional<IndexWriter::PolicyMergeSelection> IndexWriter::_selectOrdinaryMer
     segments.push_back(mergeSegmentOf(*seg, summaries.back(), limits));
   }
 
-  std::vector<MergeSpec> merges;
-  try {
-    Signal::emit("mergePolicyCall", this);
-    merges = policy.findMerges(segments);
-  } catch (const std::exception& e) {
-    auto error = std::current_exception();
-    skipped.retryAtCutoff |= classifyMergeFailure(error) == MergeFailureKind::RETRY;
-    LOG_ERROR("Merge policy failed to choose merges: {}", e.what());
-    return {};
-  } catch (...) {
-    LOG_ERROR("Merge policy failed to choose merges: unknown exception");
-    return {};
-  }
-
   const auto generation = policyInputsGeneration;
-  for (const auto& spec : merges) {
-    std::vector<SegInfo*> candidates;
-    candidates.reserve(std::min(spec.size(), live.size()));
-    for (uint64_t id : spec) {
-      auto it = segInfos.find(id);
-      if (it == segInfos.end()) continue;
-      auto* seg = it->second.get();
-      if (seg->liveDocs && !seg->merging && !std::ranges::contains(candidates, seg)) candidates.push_back(seg);
+  for (;;) {
+    std::vector<MergeSpec> merges;
+    try {
+      Signal::emit("mergePolicyCall", this);
+      merges = policy.findMerges(segments);
+    } catch (const std::exception& e) {
+      auto error = std::current_exception();
+      skipped.retryAtCutoff |= classifyMergeFailure(error) == MergeFailureKind::RETRY;
+      LOG_ERROR("Merge policy failed to choose merges: {}", e.what());
+      return {};
+    } catch (...) {
+      LOG_ERROR("Merge policy failed to choose merges: unknown exception");
+      return {};
     }
-    if (candidates.size() < 2) continue;
-    auto admitted = _admitPolicyProposalLocked(lock, retire, candidates, false, skipped);
-    if (!admitted.segments.empty()) return admitted;
+
+    std::vector<uint64_t> blocked;
+    for (const auto& spec : merges) {
+      std::vector<SegInfo*> candidates;
+      candidates.reserve(std::min(spec.size(), segments.size()));
+      for (uint64_t id : spec) {
+        auto it = segInfos.find(id);
+        if (it == segInfos.end()) continue;
+        if (segments.size() != live.size() && !std::ranges::binary_search(segments, id, {}, &MergeSegment::segId)) continue;
+        auto* seg = it->second.get();
+        if (seg->liveDocs && !seg->merging && !std::ranges::contains(candidates, seg)) candidates.push_back(seg);
+      }
+      if (candidates.size() < 2) continue;
+      const MergeSourceSet* stall = nullptr;
+      auto admitted = _admitPolicyProposalLocked(lock, retire, candidates, false, skipped, blocked.empty() ? &stall : nullptr);
+      if (!admitted.segments.empty()) return admitted;
+      // Later admission can change stalledMerges. Copy the first blocker's IDs now.
+      if (stall) {
+        blocked.reserve(stall->size());
+        for (const auto& source : *stall) blocked.push_back(source.first);
+      }
+    }
+    // A flush can join our counted opportunity while vector membership is read.
+    if (generation != policyInputsGeneration) throw VectorVoteChanged{};
+    if (blocked.empty()) return PolicyMergeSelection{};
+    // Each replan removes a different stalled set from this policy view.
+    std::erase_if(segments, [&](const MergeSegment& seg) {
+      return std::ranges::contains(blocked, seg.segId);
+    });
+    if (segments.size() < 2) return PolicyMergeSelection{};
   }
-  // A flush can join our counted opportunity while vector membership is read.
-  if (generation != policyInputsGeneration) throw VectorVoteChanged{};
-  return PolicyMergeSelection{};
 }
 
 IndexSortEligibility IndexWriter::inspectIndexSort(SegInfo& seg, const SegInfo::LiveRecord& live, const IndexSortPtr& keys,
@@ -1515,8 +1531,14 @@ IndexWriter::PolicyMergeSelection IndexWriter::selectPolicyMerge(std::unique_loc
         try { std::rethrow_exception(error); }
         catch (const std::exception& e) { LOG_WARN("Sort inspection failed for segment {}: {}", id, e.what()); }
         catch (...) { LOG_WARN("Sort inspection failed for segment {}: unknown exception", id); }
-        if (kind == MergeFailureKind::RETRY) skipped.probes.push_back({id, true});
-        else stalledMerges.emplace_back(MergeSourceSet{{id, liveGen}}, false, nullptr);
+        if (kind == MergeFailureKind::RETRY) {
+          skipped.probes.push_back({id, true});
+        } else {
+          auto order = kind == MergeFailureKind::CACHE_LIMIT ? keys : nullptr;
+          auto current = getSchema()->indexSort;
+          if (!order || (current && *current == *order))
+            stalledMerges.emplace_back(MergeSourceSet{{id, liveGen}}, false, std::move(order));
+        }
       }
       if (!maySelect()) return {};
       changed = generation != policyInputsGeneration;
@@ -4736,10 +4758,12 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
       }
     }
 
+    bool parkForCache = failureKind == MergeFailureKind::CACHE_LIMIT && !clientOrigin && !swapCommitted && !admittedSources.empty();
     LOG_ERROR(
-      "Merge failed and was contained: sources=[{}] outputSegId={} outputPublished={} phase={} exceptionType={} message={}",
+      "Merge failed and was contained: sources=[{}] outputSegId={} outputPublished={} phase={} exceptionType={} message={}{}",
       sourceSegIdsString(), outputSegId, outputPublished, failure.phase,
-      failure.exceptionType, failure.message);
+      failure.exceptionType, failure.message,
+      parkForCache ? ". Automatic merge parked for these inputs until they change or the writer reopens. If this persists, increase the cache" : "");
     if (clientOrigin) std::rethrow_exception(mergeError);
   } else if (!outputPublished) {
     try {
