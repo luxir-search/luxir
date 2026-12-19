@@ -2972,9 +2972,7 @@ void termSetLookup(benchmark::State& state, int terms, bool declared, bool warm)
 
   auto cap = std::exchange(TermInSetQuery::maxDeclaredTermsForTests, declared ? SIZE_MAX : 0);
   auto restore = scope_guard([&] { TermInSetQuery::maxDeclaredTermsForTests = cap; });
-  ReadDelay delay;
-  delay.latency = std::chrono::microseconds(envNumber("LUXIR_BENCH_DELAY_US", "0"));
-  delay.concurrency = envNumber("LUXIR_BENCH_DELAY_CONCURRENCY", "64");
+  auto delay = sourceDelay();
   cache::CacheOptions options;
   options.capacityBytes = 2 * indexBytes + (64ULL << 20);
   options.headroom = false;
@@ -2986,12 +2984,14 @@ void termSetLookup(benchmark::State& state, int terms, bool declared, bool warm)
     req->execute(-2);
     require(req->ok() && req->getMatchCount() == expected, "wrong warm-up term set count");
   }
-  double calls = 0, peak = 0, batches = 0;
+  double calls = 0, waves = 0, peak = 0, batches = 0;
   for (auto _ : state) {
     std::optional<ColdIntersectionReader> fresh;
     if (!warm) fresh.emplace(below, snapshot, delay, options, false);
     auto& reader = warm ? *shared : *fresh;
-    auto before = reader.source->dispatch->calls.load();
+    auto& dispatch = *reader.source->dispatch;
+    auto before = dispatch.calls.load();
+    auto wavesBefore = dispatch.waves.load();
     auto req = termSetRequest(engine, reader.reader, tags);
     SkipStatsScope stats;
     auto start = std::chrono::steady_clock::now();
@@ -2999,11 +2999,13 @@ void termSetLookup(benchmark::State& state, int terms, bool declared, bool warm)
     state.SetIterationTime(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     require(req->ok(), req->errorMsg());
     require(req->getMatchCount() == expected, "wrong term set count");
-    calls += (double)(reader.source->dispatch->calls.load() - before);
+    calls += (double)(dispatch.calls.load() - before);
+    waves += (double)(dispatch.waves.load() - wavesBefore);
     peak += (double)req->memoryTracker.peak();
     batches += (double)SkipStats::termReadBatches;
   }
   state.counters["source_calls"] = calls / state.iterations();
+  state.counters["source_waves"] = waves / state.iterations();
   state.counters["peak_request_bytes"] = peak / state.iterations();
   state.counters["term_read_batches"] = batches / state.iterations();
 }
