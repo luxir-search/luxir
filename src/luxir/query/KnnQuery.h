@@ -3516,6 +3516,15 @@ public:
         });
       }
 
+      /// The rank ranges of one split flat slot fold into the slot's top
+      /// candidates here, so the round keeps what a whole scan returns rather
+      /// than that many hits per range.
+      struct RangeMerge {
+        std::mutex mutex;
+        std::vector<VectorEngineHit> hits;  // offerBounded heap
+        size_t pending = 0;                 // ranges not yet folded
+      };
+
       /// One scan task: a contiguous range of one IVF slot's selected lists
       /// (chunked to at least scanTaskGrainVectors live vectors), or a
       /// non-IVF slot (listBegin == listEnd == 0): whole, or a rank range of
@@ -3526,6 +3535,7 @@ public:
         size_t listEnd;
         int64_t live;
         RankRange ranks = {};
+        RangeMerge* merge = nullptr;  // set for a rank range
       };
 
       VectorSearchWork scanUnit(const ScanUnit& unit, const VectorSearchRequest& request,
@@ -3537,13 +3547,42 @@ public:
           if (slot.completing) subReq.eligible = {}; // Full-domain max-sim, even for previously pooled docs.
           // Flat slots only ever hold the column engine.
           auto part = static_cast<SegmentFlatColumnVectorEngine<Groups, Owned>&>(*slot.engine).search(subReq, unit.ranks);
+          // A rank range (single-valued, ungrouped: rangeScan()) folds into
+          // its slot's top candidates. Its hits come best first, so those
+          // entering that top are a prefix; only they reach the interval
+          // collector, which still sees every hit of the slot's final top.
+          // The last range to finish hands the slot's top to the cut.
+          std::span<const VectorEngineHit> offered = part.hits;
+          std::vector<VectorEngineHit> slotTop;
+          bool lastRange = false;
+          if (unit.merge != nullptr) {
+            auto& merge = *unit.merge;
+            std::lock_guard lock(merge.mutex);
+            size_t entered = 0;
+            for (; entered < part.hits.size(); entered++) {
+              const auto& hit = part.hits[entered];
+              if ((int64_t)merge.hits.size() >= subReq.candidates && !betterHit(hit, merge.hits.front())) break;
+              offerBounded(merge.hits, hit, subReq.candidates, betterHit);
+            }
+            offered = offered.first(entered);
+            assert(merge.pending > 0);
+            if (--merge.pending == 0) {
+              lastRange = true;
+              slotTop = std::move(merge.hits);
+              std::sort(slotTop.begin(), slotTop.end(), betterHit);
+            }
+          }
           if (part.scoresAreExact) {
             UnitKeyReader<Groups> keyReader(groupPlan);
-            for (const auto& hit : part.hits) {
+            for (const auto& hit : offered) {
               int32_t doc = groupV2d[(size_t)hit.segOrd].resolveUnit(hit.valueRank);
               const auto* key = keyReader.read(hit.segOrd, doc);
               if (key) intervals.offerExact(hit, *key);
             }
+          }
+          if (unit.merge != nullptr) {
+            if (!lastRange) return part.work;
+            part.hits = std::move(slotTop);
           }
           cut.foldPart(part);
           return part.work;
@@ -3681,6 +3720,7 @@ public:
         // previous chunk rather than becoming a trivial task.  Boundaries do
         // not depend on the execution mode.
         std::vector<ScanUnit> units;
+        std::vector<std::unique_ptr<RangeMerge>> merges;
         for (size_t i = 0; i < slots.size(); i++) {
           auto& slot = slots[i];
           if (slot.ivfEngine != nullptr) {
@@ -3731,11 +3771,13 @@ public:
             // boundaries fall on the alignment.
             int64_t count = std::max<int64_t>(3, ranks / chunk);
             int64_t begin = 0;
+            auto* merge = merges.emplace_back(std::make_unique<RangeMerge>()).get();
             for (int64_t c = 1; c <= count; c++) {
               int64_t end = c == count ? ranks : ranks * c / count / align * align;
               if (end <= begin) continue;
               int64_t live = (int64_t)((__int128)slot.liveVectorCount * (end - begin) / ranks);
-              units.push_back({(int32_t)i, 0, 0, std::max<int64_t>(1, live), RankRange{begin, end}});
+              units.push_back({(int32_t)i, 0, 0, std::max<int64_t>(1, live), RankRange{begin, end}, merge});
+              merge->pending++;
               begin = end;
             }
           }

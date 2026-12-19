@@ -2978,6 +2978,56 @@ TEST_F(KnnQueryTest, exactScanOfOneSegmentSplitsIntoRankRanges) {
             std::vector<std::string>(after.begin(), after.begin() + 9));
 }
 
+// The rank ranges of a split flat scan fold into the segment's top k: with k
+// equal to the range size every range returns all its vectors, and the round
+// must still hold about k exact hits (interval units, host records), not one
+// per vector of the segment.
+TEST_F(KnnQueryTest, splitExactScanKeepsTopKPerSegment) {
+  constexpr int dims = 8;
+  constexpr int docs = 16384;
+  constexpr int k = 32;
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, std::nullopt, dims);
+  uint32_t state = 7;
+  auto next = [&] { state = state * 1664525u + 1013904223u; return (float)(state >> 8) / (float)(1u << 24); };
+  std::vector<float> queryVec(dims);
+  for (auto& v : queryVec) v = next();
+  for (int i = 0; i < docs; i++) {
+    std::vector<float> vec(dims);
+    for (auto& v : vec) v = next();
+    h.index(flatdoc("id", std::to_string(i), "embedding_v", vec));
+  }
+  h.commit({"*"});
+  ASSERT_EQ(h.getIndexWriter()->snapshots.readers.getReader()->segments().size(), 1u);
+
+  struct Run { std::vector<std::string> ids; size_t peak = 0; bool split = false; };
+  auto run = [&] {
+    auto* req = makeKnnReq(*luxirNode, "embedding_v", queryVec, k, 0, 0, /*exact=*/true);
+    int64_t scans = KnnQuery::parallelScanRoundsForTests.load();
+    req->execute(-1);  // publishes every range, so a split shows in the counter
+    Run out{resultIds(*req), req->memoryTracker.peak(), KnnQuery::parallelScanRoundsForTests.load() > scans};
+    req->done();
+    return out;
+  };
+  SearchOverridesGuard saved(KnnQuery::scanTaskGrainVectors, KnnQuery::flatScanTaskGrainValues,
+                             KnnQuery::tuning.scanWindowBytes);
+  KnnQuery::scanTaskGrainVectors = std::numeric_limits<int64_t>::max() / 4;
+  KnnQuery::flatScanTaskGrainValues = std::numeric_limits<int64_t>::max() / 4;
+  Run whole = run();
+  ASSERT_EQ(whole.ids.size(), (size_t)k);
+
+  // docs / k ranges of k vectors; a deferred column aligns boundaries to its
+  // scan window, so make the window one range.
+  KnnQuery::scanTaskGrainVectors = k;
+  KnnQuery::flatScanTaskGrainValues = 1;
+  KnnQuery::tuning.scanWindowBytes = (int64_t)dims * (int64_t)sizeof(float) * k;
+  Run split = run();
+  ASSERT_TRUE(split.split);
+  EXPECT_EQ(whole.ids, split.ids);
+  // Before the fold: 2.3 MB for 16384 hits against 4.7 KB whole.
+  EXPECT_LE(split.peak, 2 * whole.peak + (128u << 10)) << "whole " << whole.peak << " split " << split.peak;
+}
+
 // Unfiltered queries on a segment with deletes use the rank-space liveness
 // bitmap as their eligibility set, built once per liveDocs generation and
 // cached on LiveDocs: a second query must not rebuild it, and a commit

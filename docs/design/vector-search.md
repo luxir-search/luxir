@@ -933,7 +933,9 @@ their actual vector counts, and each chunk is a scan unit. A column-scanned
 segment is one unit, or, when its scan is a sequential single-valued pass,
 splits into rank ranges of at least `flatScanTaskGrainValues` vector values
 (and at least three ranges), so one large merged segment no longer bounds an
-exact search to a single core. The terminal column rescore splits each
+exact search to a single core. The ranges of a segment fold into one top
+`k` as they finish, so the round passes on what a whole scan returns, not
+`k` hits per range. The terminal column rescore splits each
 segment's candidate bucket into pieces of about `rescoreTaskGrainCandidates`
 candidates in rank order, so each piece's read-ahead stays sequential; the
 cuts depend only on the bucket size, not on the mode. Under `max_parallel: 0`
