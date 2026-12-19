@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cerrno>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <system_error>
 
@@ -27,14 +28,18 @@ struct Engine::Plan {
 struct LoadSubmission final : CacheSubmission {
   LedgerImpl& ledger;  // Borrowed from the owner through finish or discard.
   uint64_t metaBytes;  // Storage for this object and its demand array.
+  size_t base;         // The first slot with a demand: every slot before it settled before this existed.
   size_t pending = 0;  // Slots with dependencies that have yet to finish.
-  std::vector<Demand> demands;  // Fixed at construction. Live demand storage never moves.
+  std::vector<Demand> demands;  // Slots from base on. Fixed at construction: live demand storage never moves.
 
-  LoadSubmission(LedgerImpl& ledger, uint64_t metaBytes, size_t slots)
-      : ledger(ledger), metaBytes(metaBytes), demands(slots) {}
+  LoadSubmission(LedgerImpl& ledger, uint64_t metaBytes, size_t base, size_t slots)
+      : ledger(ledger), metaBytes(metaBytes), base(base), demands(slots - base) {}
+
+  Demand& demandOf(size_t slot) noexcept { return demands[slot - base]; }
 
   void finish(size_t slot, CacheResult& result, RequestControl* caller) override {
-    Demand& demand = demands[slot];
+    if (slot < base) return;
+    Demand& demand = demandOf(slot);
     if (demand.dependencies().empty()) return;
     // Keep a planning error first, then the first failing dependency in extent order.
     for (const auto& dependency : demand.dependencies()) {
@@ -413,14 +418,6 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
     bool advisory;
     bool metadata;
   };
-  // The call's own bookkeeping is reserved like everything else: the list of asks for its duration,
-  // the slots until the last has settled. What the list reserved goes back when the list is gone:
-  // the hold is declared before the list, so on every way out it is destroyed after it.
-  struct AskHold {
-    Budget& budget;
-    uint64_t bytes = 0;
-    ~AskHold() { budget.releaseMeta(bytes); }
-  } askHold{budget};
   SubmitResult submitted;
   LoadSubmission* owner = nullptr;
   auto interrupted = [&] {
@@ -432,22 +429,85 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
     return true;
   };
   if (interrupted()) return submitted;
+
+  // Fills a required slot's demand and says whether it has chunks to load. It reads only what needs
+  // no protection first: the ledger's own coverage, or residency under a headroom ticket.
+  auto needsLoad = [&](size_t i, Demand& demand) {
+    const CacheRead& read = required[i];
+    FileImpl* file = static_cast<FileImpl*>(read.file.get());
+    if (!file) throw std::invalid_argument("cache read without a file");
+    if (file->pin.nodes != &nodes) throw std::invalid_argument("cache: the file belongs to another cache");
+    if (read.extent.fileSize() != file->pin.size) throwSizeMismatch();
+    demand.file = file;
+    demand.offset = read.extent.offset();
+    demand.length = read.extent.length();
+    uint64_t protectedBytes = read.extent.protectedLength();
+    if (!protectedBytes) return false;
+    ChunkRange range = chunksOf(file->pin, demand.offset, protectedBytes);
+    demand.first = range.first;
+    demand.last = range.last;
+    return ledger->unrecorded ? !file->pin.rangeResident(range.first, range.last)
+                              : !ledger->pin.holds(range.key, range.last);
+  };
+  // The protected chunks of an advisory read, or nothing when it is not this cache's to load.
+  auto adviceRange = [&](const CacheRead& read) -> std::optional<ChunkRange> {
+    FileImpl* file = static_cast<FileImpl*>(read.file.get());
+    if (!file || file->pin.nodes != &nodes || read.extent.fileSize() != file->pin.size) return std::nullopt;
+    uint64_t protectedBytes = read.extent.protectedLength();
+    if (!protectedBytes) return std::nullopt;
+    return chunksOf(file->pin, read.extent.offset(), protectedBytes);
+  };
+
+  // Slots the ledger already covers, and slots that fail before reading any state, settle first and
+  // with nothing reserved: a submit with nothing to load allocates nothing. The first slot to load
+  // ends the run; from there on every slot has a demand in the owner.
+  size_t base = 0;
+  for (; base < required.size(); ++base) {
+    Demand demand;
+    try {
+      if (needsLoad(base, demand)) break;
+    } catch (...) {
+      demand.error = std::current_exception();
+    }
+    settle(*ledger, demand, results[base], caller);  // No record, so nothing to interrupt.
+  }
+  size_t misses = required.size() - base;
+  if (!misses) {
+    bool advise = false;
+    for (const CacheRead& read : advisory) {
+      auto range = adviceRange(read);
+      if (range && !static_cast<FileImpl*>(read.file.get())->pin.rangeResident(range->first, range->last)) {
+        advise = true;
+        break;
+      }
+    }
+    if (!advise) return submitted;
+  }
+
+  // The call's own bookkeeping is reserved like everything else: the list of asks for its duration,
+  // the slots until the last has settled. What the list reserved goes back when the list is gone:
+  // the hold is declared before the list, so on every way out it is destroyed after it.
+  struct AskHold {
+    Budget& budget;
+    uint64_t bytes = 0;
+    ~AskHold() { budget.releaseMeta(bytes); }
+  } askHold{budget};
   std::vector<Ask> asks;
-  uint64_t askBytes = (uint64_t)(required.size() + advisory.size()) * sizeof(Ask);
-  uint64_t slotBytes = required.empty() ? 0 : sizeof(LoadSubmission) + (uint64_t)required.size() * sizeof(Demand);
+  uint64_t askBytes = (uint64_t)(misses + advisory.size()) * sizeof(Ask);
+  uint64_t slotBytes = misses ? sizeof(LoadSubmission) + (uint64_t)misses * sizeof(Demand) : 0;
   bool reserved = false;
   try {
-    if (required.empty()) {
+    if (!misses) {
       if (!budget.tryReserveMeta(askBytes)) {
         counters.advisoryDropped.fetch_add(advisory.size(), std::memory_order_relaxed);
-        return {};
+        return submitted;
       }
     } else reserveMeta(askBytes + slotBytes);
     reserved = true;
     askHold.bytes = askBytes;
-    asks.reserve(required.size() + advisory.size());
-    if (!required.empty()) {
-      auto fresh = std::make_unique<LoadSubmission>(*ledger, slotBytes, required.size());
+    asks.reserve(misses + advisory.size());
+    if (misses) {
+      auto fresh = std::make_unique<LoadSubmission>(*ledger, slotBytes, base, required.size());
       owner = fresh.release();
 #ifndef NDEBUG
       ledger->liveSubmissions.fetch_add(1, std::memory_order_relaxed);
@@ -456,39 +516,26 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
     }
   } catch (...) {
     if (reserved) budget.releaseMeta(slotBytes);
-    if (required.empty()) {
+    if (!misses) {
       counters.advisoryDropped.fetch_add(advisory.size(), std::memory_order_relaxed);
-      return {};
+      return submitted;
     }
-    return {{}, std::current_exception()};
+    // The slots that settled above keep their results.
+    submitted.error = std::current_exception();
+    return submitted;
   }
 
   // Recorded slots publish protection before reading state; headroom slots use their inherited ticket.
   // A slot with nothing to load settles here.
-  for (size_t i = 0; i < required.size(); ++i) {
-    Demand& demand = owner->demands[i];
-    const CacheRead& read = required[i];
+  for (size_t i = base; i < required.size(); ++i) {
+    Demand& demand = owner->demandOf(i);
     bool planned = false;
     try {
-      FileImpl* file = static_cast<FileImpl*>(read.file.get());
-      if (!file) throw std::invalid_argument("cache read without a file");
-      if (file->pin.nodes != &nodes) throw std::invalid_argument("cache: the file belongs to another cache");
-      if (read.extent.fileSize() != file->pin.size) throwSizeMismatch();
-      demand.file = file;
-      demand.offset = read.extent.offset();
-      demand.length = read.extent.length();
-      uint64_t protectedBytes = read.extent.protectedLength();
-      if (protectedBytes) {
-        ChunkRange range = chunksOf(file->pin, demand.offset, protectedBytes);
-        demand.first = range.first;
-        demand.last = range.last;
-        if ((ledger->unrecorded && !file->pin.rangeResident(range.first, range.last)) ||
-            (!ledger->unrecorded && !ledger->pin.holds(range.key, range.last))) {
-          demand.handle = read.file;
-          if (!ledger->unrecorded) appendPending(*ledger, demand);
-          asks.push_back(Ask{file, demand.first, demand.last, (uint32_t)i, false, isMetadata(read.kind)});
-          planned = true;
-        }
+      if (needsLoad(i, demand)) {
+        demand.handle = required[i].file;
+        if (!ledger->unrecorded) appendPending(*ledger, demand);
+        asks.push_back(Ask{demand.file, demand.first, demand.last, (uint32_t)i, false, isMetadata(required[i].kind)});
+        planned = true;
       }
     } catch (...) {
       demand.error = std::current_exception();
@@ -500,12 +547,10 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
   }
   for (size_t i = 0; i < advisory.size(); ++i) {
     const CacheRead& read = advisory[i];
-    FileImpl* file = static_cast<FileImpl*>(read.file.get());
-    if (!file || file->pin.nodes != &nodes || read.extent.fileSize() != file->pin.size) continue;
-    uint64_t protectedBytes = read.extent.protectedLength();
-    if (!protectedBytes) continue;
-    ChunkRange range = chunksOf(file->pin, read.extent.offset(), protectedBytes);
-    asks.push_back(Ask{file, range.first, range.last, (uint32_t)i, true, isMetadata(read.kind)});
+    auto range = adviceRange(read);
+    if (!range) continue;
+    asks.push_back(Ask{static_cast<FileImpl*>(read.file.get()), range->first, range->last, (uint32_t)i, true,
+                       isMetadata(read.kind)});
   }
 
   // By file, then by offset: neighbouring runs of different asks become one op.
@@ -521,7 +566,7 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
       std::unique_lock<std::mutex> lock(file.loadMu);
       for (size_t k = begin; k < end; ++k) {
         const Ask& ask = asks[k];
-        Demand* demand = ask.advisory ? nullptr : &owner->demands[ask.index];
+        Demand* demand = ask.advisory ? nullptr : &owner->demandOf(ask.index);
         const std::shared_ptr<FileState>& handle = ask.advisory ? advisory[ask.index].file : required[ask.index].file;
         try {
           planAsk(file, lock, plan, ask.first, ask.last, demand, ask.metadata, context, handle, caller);
@@ -542,7 +587,7 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
     for (size_t k = begin; k < end; ++k) {
       const Ask& ask = asks[k];
       if (ask.advisory) continue;
-      Demand& demand = owner->demands[ask.index];
+      Demand& demand = owner->demandOf(ask.index);
       if (!demand.dependencies().empty()) ++owner->pending;
       else if (!settle(*ledger, demand, results[ask.index], caller)) {
         interrupted();
