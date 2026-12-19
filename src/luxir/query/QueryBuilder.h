@@ -459,6 +459,8 @@ public:
   Query* createExistsQuery(const ResolvedFieldHandle& target) {
     auto field = poolCopy(target.physicalName);
     FieldType& fieldType = *target.fieldType;
+    // A flattened key path exists where some term carries its prefix.
+    if (!target.flatPrefix.empty()) return pool.make<PrefixQuery>(field, poolCopy(target.flatPrefix));
     if (!fieldType.indexed() && !fieldType.hasColumn()) {
       throw std::runtime_error(std::format(
           "Exists query requires an indexed or column-stored field: {}", field));
@@ -604,9 +606,12 @@ public:
     return pool.make<TermInSetQuery>(field, terms);
   }
 
+  // A flattened target's literal is a leaf below its key path, so it gains
+  // the path's term prefix before fitting.
   std::string_view normalizeLiteral(const ResolvedFieldHandle& target,
                                     std::string_view text, bool exact) {
     if (auto* chain = fields.chain(target)) text = normalizeMultiterm(*chain, text);
+    if (!target.flatPrefix.empty()) text = poolCopy(target.flatPrefix + std::string(text));
     if (exact && (target.fieldType->type() != FieldType::STRING || target.fieldType->indexed())) {
       text = fitTerm(target, text);
     }
@@ -640,7 +645,7 @@ public:
           "Prefix query requires an indexed field: {}", field));
     }
     prefix = normalizeLiteral(target, prefix, false);
-    checkLiteralPrefix("Prefix", field, prefix, prefix.size());
+    checkLiteralPrefix("Prefix", field, prefix, prefix.size() - target.flatPrefix.size());
     if (caseInsensitive) {
       return makeCaseInsensitiveTerm(AutomatonQuery::Kind::PREFIX, target, field,
                                      prefix, 1.0f, maxExpansions);
@@ -1380,9 +1385,23 @@ public:
         return normalizeLiteral(target, t, true);
       };
       std::optional<std::string_view> lower, upper;
+      bool lowerInclusive = hasGte, upperInclusive = hasLte;
       if (hasGte || hasGt) lower = termBound(hasGte ? *gte : *gt);
       if (hasLte || hasLt) upper = termBound(hasLte ? *lte : *lt);
-      return pool.make<TermRangeQuery>(field, lower, hasGte, upper, hasLte);
+      if (!target.flatPrefix.empty()) {
+        // An open side stops at the key path's terms: [prefix, prefix+1).
+        if (!lower) {
+          lower = poolCopy(target.flatPrefix);
+          lowerInclusive = true;
+        }
+        if (!upper) {
+          std::string end = target.flatPrefix;
+          end.back()++;
+          upper = poolCopy(end);
+          upperInclusive = false;
+        }
+      }
+      return pool.make<TermRangeQuery>(field, lower, lowerInclusive, upper, upperInclusive);
     }
 
     auto domain = interval ? ((RangeFieldType&)fieldType).domainBounds() : FieldType::IntWindow{};

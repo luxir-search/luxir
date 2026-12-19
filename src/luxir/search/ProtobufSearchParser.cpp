@@ -1236,8 +1236,26 @@ public:
               + std::string(facetField) + "' has no column (column: false); string facets "
               "read the column");
         }
+        bool flattened = !target.flatPrefix.empty();
+        if (flattened) {
+          // Distinct counts label their buckets apart from StrFacetOp, and a
+          // key path's missing would need the documents without its terms.
+          if (measure != nullptr) {
+            throw RequestError("facet '" + std::string(facetName)
+                + "': distinct counts are not supported on flattened fields");
+          }
+          if (missing && target.flatPrefix.size() > 1) {
+            throw RequestError("facet '" + std::string(facetName)
+                + "': missing is not supported on a flattened key path");
+          }
+        }
         std::optional<FacetTermFilterSpec> termFilter;
         if (facetReq.term_filter.has_value()) {
+          if (flattened && (!facetReq.term_filter->regex.empty()
+                            || !facetReq.term_filter->exclude_regex.empty())) {
+            throw RequestError("facet '" + std::string(facetName)
+                + "': term_filter regex and exclude_regex are not supported on flattened fields");
+          }
           termFilter = parseTermFilter(facetName, target, *facetReq.term_filter);
         }
         if (after) {
@@ -1245,9 +1263,15 @@ public:
           termFilter->after = std::string(after->terms()[0]);
           termFilter->afterDescending = afterDescending;
         }
+        // A flattened field's buckets are the terms below its key path (the
+        // bare values for the root); a term_filter prefix already carries it.
+        if (flattened) {
+          if (!termFilter) termFilter.emplace();
+          if (!termFilter->prefix) termFilter->prefix = target.flatPrefix;
+        }
         auto* stringFacet = luxir::arenaCreate<StrFacetOp>(req.arena, req, view(), facetReq,
             facetField, facetName, limit, minCount, missing,
-            selectedStrings, std::move(termFilter));
+            selectedStrings, std::move(termFilter), target.flatPrefix.size());
         req.addMaterializationStep<&StrFacetOp::bindOrdinals>(*stringFacet);
         facet = stringFacet;
         break;

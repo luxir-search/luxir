@@ -269,6 +269,11 @@ TEST_F(S3IntegrationTest, RetriesProxyErrorsAndPartialBodiesButRejectsInvalidRan
     EXPECT_EQ(std::string_view("!!!!!!"), std::string_view(bytes.data(), bytes.size()));
     EXPECT_EQ(requests + 1, proxy.requests());
   }
+  for (const auto& request : proxy.trace()) {
+    ASSERT_TRUE(request.range);
+    EXPECT_EQ(offset, request.range->offset);
+    EXPECT_EQ(length, request.range->length);
+  }
 }
 
 TEST_F(S3IntegrationTest, ReusedConnectionCanCloseBeforeAnyResponse) {

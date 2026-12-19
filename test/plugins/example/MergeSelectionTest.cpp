@@ -5,6 +5,7 @@
 #include <future>
 #include <map>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include "luxir/plugin/Plugin.h"
@@ -88,10 +89,11 @@ protected:
     b.indexSort("ts_i");
     b.set(h.collection());
   }
-  static void boundsPolicy(CollectionHelper& h, bool committedOnly = false) {
+  static void boundsPolicy(CollectionHelper& h, bool committedOnly = false, int minCandidates = 0) {
     std::pmr::monotonic_buffer_resource arena;
     api::SchemaDef def;
-    std::string json = std::format(R"({{"merge_policy":{{"name":"example_bounds_overlap","params":{{"field":"ts_i","committed_only":{}}}}}}})", committedOnly);
+    std::string json = std::format(R"({{"merge_policy":{{"name":"example_bounds_overlap","params":{{"field":"ts_i","committed_only":{},"min_candidates":{}}}}}}})",
+                                   committedOnly, minCandidates);
     ASSERT_TRUE(api::read_json(def, json, arena));
     h.collection().updateSchema(def, api::SchemaRequest_::Mode::SET);
   }
@@ -397,7 +399,7 @@ TEST_F(MergeSelectionTest, ordinaryPairRetriesInspectionAndExpiresItsOrderViolat
   EXPECT_EQ(1u, swapped.calls().size());
 }
 
-TEST_F(MergeSelectionTest, coldNumericReadRefusalRetriesTheAdmittedPair) {
+TEST_F(MergeSelectionTest, coldNumericReadRefusalStallsOnlyTheAdmittedPair) {
   LuxirConfig config;
   config.store.backend = "ram";
   config.store.layers = {"strict"};
@@ -407,16 +409,21 @@ TEST_F(MergeSelectionTest, coldNumericReadRefusalRetriesTheAdmittedPair) {
   w->setMergeFactor(100);
   // The numeric blocks must extend past the cache chunk that holds the header.
   SplitMix64 random(17);
-  for (auto prefix : {"a", "b"}) {
+  auto install = [&](std::string_view prefix) {
     std::vector<Doc> docs;
     for (int i = 0; i < 12000; ++i)
-      docs.push_back(flatdoc("id", prefix + std::to_string(i), "ts_i", (int64_t)random()));
-    ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
-  }
+      docs.push_back(flatdoc("id", std::string(prefix) + std::to_string(i), "ts_i", (int64_t)random()));
+    return h.indexAll(docs, UpdateMessage::COMMIT).success;
+  };
+  ASSERT_TRUE(install("a"));
+  ASSERT_TRUE(install("b"));
   sorted(h);
+  w->testDrain();
+  w->setMergeLimitDefaults(MergeLimitDefaults{.maxDocs = 24000, .vectorMaxDocs = 24000, .remoteMaxDocs = 24000});
   auto counts = cached.collections().storage().find<StrictLayer>()->counters;
   counts->discardUnpinned();
-  auto& reader = w->snapshots.readers.getReader()->segments()[0].postingsReader();
+  auto original = w->snapshots.readers.getReader();
+  auto& reader = original->segments()[0].postingsReader();
   auto blocks = reader.fieldInfo("ts_i")->numberColumn()->blocks();
   std::atomic<int> refusals = 0;
   counts->observeRounds([&](auto asks) {
@@ -426,6 +433,30 @@ TEST_F(MergeSelectionTest, coldNumericReadRefusalRetriesTheAdmittedPair) {
         throw cache::CacheFullError(blocks.bytes, 1024, 1024, 0, 1024, true);
     }
   });
+  auto restore = scope_guard([&] { counts->observeRounds({}); });
+  SignalGate starts("mergeStart"), stalled("mergeStalledInputs"), swapped("mergeSwap");
+  w->setMergeFactor(2);
+  w->testDrain();
+  ASSERT_EQ(1, refusals.load());
+  ASSERT_EQ(1u, starts.calls().size());
+  ASSERT_TRUE(stalled.wait());
+  // The new proposal includes C, but the live-docs cap trims it to A+B again.
+  ASSERT_TRUE(install("c"));
+  w->testDrain();
+  EXPECT_GE(stalled.calls().size(), 2u);
+  ASSERT_EQ(1u, starts.calls().size());
+  EXPECT_TRUE(swapped.calls().empty());
+  ASSERT_TRUE(install("d"));
+  w->testDrain();
+  ASSERT_EQ(2u, starts.calls().size());
+  ASSERT_EQ(1u, swapped.calls().size());
+  auto layout = readDurableIndexInfo(w->dir);
+  ASSERT_EQ(3u, layout->segments.size());
+  for (auto& seg : original->segments()) {
+    EXPECT_TRUE(std::ranges::contains(layout->segments, seg.segInfo.seg_id, &api::SegmentInfo::seg_id));
+  }
+  EXPECT_TRUE(std::ranges::contains(layout->segments, swapped.calls()[0][0], &api::SegmentInfo::seg_id));
+
   int placements = 0;
   Signal::listen("mergeExtentsPlaced", [&](void*, void*, void*) -> void* {
     ++placements;
@@ -438,13 +469,12 @@ TEST_F(MergeSelectionTest, coldNumericReadRefusalRetriesTheAdmittedPair) {
     EXPECT_FALSE(resident());
     return nullptr;
   });
-  auto restore = scope_guard([&] { counts->observeRounds({}); Signal::unlisten("mergeExtentsPlaced"); });
-  SignalGate swapped("mergeSwap");
-  w->setMergeFactor(2);
-  EXPECT_TRUE(swapped.wait());
+  auto unlisten = scope_guard([] { Signal::unlisten("mergeExtentsPlaced"); });
+  CollectionHelper::UpdateBuilder force;
+  ASSERT_TRUE(h.submit(force.commit(true, 1)).success);
   w->testDrain();
-  EXPECT_EQ(1, refusals.load());
-  EXPECT_EQ(1u, swapped.calls().size());
+  EXPECT_EQ(3u, starts.calls().size());
+  EXPECT_EQ(2u, swapped.calls().size());
   EXPECT_EQ(1, placements);
 }
 
@@ -777,7 +807,7 @@ TEST_F(MergeSelectionTest, invertedStringSingletonSortsWithoutReadingDictionaryB
   EXPECT_EQ(1, placements);
 }
 
-TEST_F(MergeSelectionTest, unpublishedCatalogRefusalRetriesAndExpiredCatalogStalls) {
+TEST_F(MergeSelectionTest, unpublishedCatalogRefusalParksOnFirstAttempt) {
   for (bool expired : {false, true}) {
     SCOPED_TRACE(expired);
     LuxirConfig config;
@@ -787,10 +817,18 @@ TEST_F(MergeSelectionTest, unpublishedCatalogRefusalRetriesAndExpiredCatalogStal
     CollectionHelper h(cached, "catalog_retry");
     auto w = h.getIndexWriter();
     w->setMergeFactor(100);
-    for (auto id : {"a", "b"}) {
-      w->releaseInverter(single(*w, id, 1), true);
+    auto flush = [&](std::initializer_list<std::string_view> ids) {
+      auto& inverter = w->obtainInverter();
+      for (auto id : ids) {
+        inverter.startDoc();
+        inverter.getIndexHandler("id").index(inverter, id);
+        inverter.finishDoc();
+      }
+      w->releaseInverter(inverter, true);
       w->testDrain();
-    }
+    };
+    flush({"a"});
+    flush({"b"});
     ASSERT_EQ(2u, w->segInfos.size());
     for (auto& [id, seg] : w->segInfos) {
       ASSERT_EQ(0, seg->firstCommitTime);
@@ -798,36 +836,161 @@ TEST_F(MergeSelectionTest, unpublishedCatalogRefusalRetriesAndExpiredCatalogStal
     }
     auto counts = cached.collections().storage().find<StrictLayer>()->counters;
     counts->discardUnpinned();
-    std::atomic<int> attempts = 0;
-    counts->observeRounds([&](auto asks) {
+    auto attempts = std::make_shared<std::atomic<int>>(0);
+    counts->observeRounds([attempts, expired](auto asks) {
       for (const auto& ask : asks) if (ask.kind == PartKind::CATALOG) {
-        ++attempts;
+        ++*attempts;
         if (expired) throw ReadExpiredError({"ram", "catalog_retry", "a", "1"}, ESTALE);
-        if (attempts == 1) throw cache::CacheFullError(ask.extent.length(), 1024, 1024, 0, 1024, true);
+        throw cache::CacheFullError(ask.extent.length(), 1024, 1024, 0, 1024, true);
       }
     });
     auto restore = scope_guard([&] { counts->observeRounds({}); });
-    SignalGate swapped("mergeSwap"), retries("sortWake");
+    SignalGate stalled("mergeStalledInputs", 0, 0, w.get()), wakes("sortWake", 0, 0, w.get()), starts("mergeStart");
     w->setMergeFactor(2);
+    w->testDrain();
+    auto last = w->testLastMergeFailure();
+    ASSERT_TRUE(last);
+    EXPECT_EQ("admit_sources", last->phase);
     if (expired) {
-      w->testDrain();
-      auto failure = w->testLastMergeFailure();
-      ASSERT_TRUE(failure);
-      EXPECT_EQ("admit_sources", failure->phase);
-      EXPECT_NE(std::string::npos, failure->message.find("incarnation=a"));
-      w->setMergeFactor(100);
-      w->setMergeFactor(2);
-      w->testDrain();
-      EXPECT_EQ(1, attempts.load());
-      EXPECT_TRUE(retries.calls().empty());
-      EXPECT_TRUE(swapped.calls().empty());
+      EXPECT_NE(std::string::npos, last->message.find("incarnation=a"));
     } else {
-      ASSERT_TRUE(swapped.wait());
-      w->testDrain();
-      EXPECT_EQ(1u, retries.calls().size());
-      EXPECT_EQ(1u, swapped.calls().size());
+      EXPECT_NE(std::string::npos, last->message.find("cache full"));
     }
+    flush({"c", "d"}); // Another log level; the parked proposal is unchanged.
+    ASSERT_TRUE(stalled.wait());
+    std::this_thread::sleep_for(350ms); // Observe the absence of a timed retry.
+    EXPECT_EQ(1, attempts->load());
+    EXPECT_TRUE(wakes.calls().empty());
+
+    flush({"e"}); // Joins A+B's level and changes the proposal.
+    EXPECT_EQ(2, attempts->load());
+    EXPECT_TRUE(wakes.calls().empty());
+    EXPECT_TRUE(starts.calls().empty());
   }
+}
+
+TEST_F(MergeSelectionTest, idleSortCacheRefusalParksUntilLiveDocsChange) {
+  CollectionHelper h(*node, "probe_cache_retry");
+  auto w = h.getIndexWriter();
+  w->setMergeFactor(100);
+  ASSERT_TRUE(h.indexAll({flatdoc("id","a","note_s","x"), flatdoc("id","b"),
+                         flatdoc("id","c"), flatdoc("id","d")}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(h.deleteById("d", UpdateMessage::COMMIT).success);
+  SchemaBuilder schema;
+  schema.indexSort("note_s");
+  schema.set(h.collection());
+  w->testDrain();
+
+  auto asks = std::make_shared<std::atomic<int>>(0);
+  Signal::listen("inspectLiveBitmap", [writer = w.get(), asks](void* owner, void*, void*) -> void* {
+    if (owner == writer) {
+      ++*asks;
+      throw CacheMemoryLimitError(cache::CacheFullError(1024, 1024, 1024, 0, 1024, true), {});
+    }
+    return nullptr;
+  });
+  auto remove = scope_guard([] { Signal::unlisten("inspectLiveBitmap"); });
+  SignalGate wakes("sortWake", 0, 0, w.get()), starts("mergeStart"), checks("mergeSelection", 0, 0, w.get());
+  IndexWriter::sortPassIdleMs = 0;
+  w->setMergeFactor(99);
+  w->testDrain();
+  ASSERT_TRUE(h.indexAll({flatdoc("id","e","note_s","y")}, UpdateMessage::COMMIT).success);
+  w->testDrain();
+  ASSERT_GE(checks.calls().size(), 2u);
+  std::this_thread::sleep_for(350ms); // Observe the absence of a timed retry.
+  EXPECT_EQ(1, asks->load());
+  EXPECT_TRUE(wakes.calls().empty());
+
+  ASSERT_TRUE(h.deleteById("c", UpdateMessage::COMMIT).success);
+  w->testDrain();
+  EXPECT_EQ(2, asks->load());
+  EXPECT_TRUE(wakes.calls().empty());
+  EXPECT_TRUE(starts.calls().empty());
+}
+
+TEST_F(MergeSelectionTest, idleSortCacheRefusalOnlyParksTheCapturedOrder) {
+  for (bool duringProbe : {false, true}) {
+    SCOPED_TRACE(duringProbe);
+    IndexWriter::sortPassIdleMs = -1;
+    CollectionHelper h(*node, duringProbe ? "sort_during_refusal" : "sort_after_refusal");
+    auto w = h.getIndexWriter();
+    ASSERT_TRUE(h.indexAll({flatdoc("id","a","ts_i",3,"note_s","x"), flatdoc("id","b","ts_i",2),
+                           flatdoc("id","c","ts_i",1)}, UpdateMessage::COMMIT).success);
+    ASSERT_TRUE(h.deleteById("b", UpdateMessage::COMMIT).success);
+    SchemaBuilder old;
+    old.indexSort("note_s");
+    old.set(h.collection());
+    w->testDrain();
+    auto before = readDurableIndexInfo(w->dir);
+    ASSERT_EQ(1u, before->segments.size());
+    ASSERT_GT(before->segments.front().live_gen, 0u);
+
+    SignalGate probes("inspectSortCandidate", duringProbe ? 1 : 0, 0, w.get()), swaps("mergeSwap");
+    auto attempts = std::make_shared<std::atomic<int>>(0);
+    Signal::listen("inspectLiveBitmap", [writer = w.get(), attempts](void* owner, void*, void*) -> void* {
+      if (owner == writer) {
+        ++*attempts;
+        throw CacheMemoryLimitError(cache::CacheFullError(1024, 1024, 1024, 0, 1024, true), {});
+      }
+      return nullptr;
+    });
+    auto remove = scope_guard([] { Signal::unlisten("inspectLiveBitmap"); });
+    IndexWriter::sortPassIdleMs = 0;
+    w->setMergeFactor(99);
+    ASSERT_TRUE(probes.wait());
+    if (!duringProbe) {
+      w->testDrain();
+      ASSERT_EQ(1, attempts->load());
+      ASSERT_EQ(1u, w->stalledMerges.size());
+      EXPECT_TRUE(w->stalledMerges.front().order);
+    }
+
+    SchemaBuilder next;
+    next.indexSort("ts_i");
+    next.set(h.collection());
+    probes.open();
+    w->testDrain();
+    ASSERT_EQ(1, attempts->load());
+    auto calls = probes.calls();
+    ASSERT_GE(calls.size(), 2u);
+    EXPECT_EQ(calls[0][1], calls[1][1]);
+    EXPECT_EQ(before->segments.front().live_gen, calls[0][2]);
+    EXPECT_EQ(calls[0][2], calls[1][2]);
+    ASSERT_EQ(1u, swaps.calls().size());
+    auto after = w->snapshots.readers.getReader();
+    ASSERT_EQ(1u, after->segments().size());
+    EXPECT_EQ("ts_i", describe(after->segments().front().segInfo.sort));
+  }
+}
+
+TEST_F(MergeSelectionTest, policyCacheRefusalWaitsForExternalSelection) {
+  CollectionHelper h(*node, "policy_cache_retry");
+  auto w = h.getIndexWriter();
+  w->setMergeFactor(100);
+  ASSERT_TRUE(batch(h, "a", {1}, true).success);
+  ASSERT_TRUE(batch(h, "b", {2}, true).success);
+  w->testDrain();
+
+  auto calls = std::make_shared<std::atomic<int>>(0);
+  Signal::listen("mergePolicyCall", [writer = w.get(), calls](void* owner, void*, void*) -> void* {
+    if (owner == writer) {
+      ++*calls;
+      throw CacheMemoryLimitError(cache::CacheFullError(1024, 1024, 1024, 0, 1024, true), {});
+    }
+    return nullptr;
+  });
+  auto remove = scope_guard([] { Signal::unlisten("mergePolicyCall"); });
+  SignalGate wakes("sortWake", 0, 0, w.get()), starts("mergeStart");
+  w->setMergeFactor(2);
+  w->testDrain();
+  std::this_thread::sleep_for(350ms); // Observe the absence of a timed retry.
+  EXPECT_EQ(1, calls->load());
+  EXPECT_TRUE(wakes.calls().empty());
+  w->releaseInverter(single(*w, "c", 3), true);
+  w->testDrain();
+  EXPECT_EQ(2, calls->load());
+  EXPECT_TRUE(wakes.calls().empty());
+  EXPECT_TRUE(starts.calls().empty());
 }
 
 TEST_F(MergeSelectionTest, expiredInspectionCauseStallsTheCapturedPair) {
@@ -898,6 +1061,74 @@ TEST_F(MergeSelectionTest, stalledPairAndQueuedFlushCannotStarveSecondPolicyProp
   ASSERT_TRUE(result.success);
   ASSERT_TRUE(swaps.wait());
   EXPECT_TRUE(std::ranges::contains(published.of(result), std::pair<uint64_t, int>{swaps.calls()[0][0], 16}));
+}
+
+TEST_F(MergeSelectionTest, policyWithFourCandidateMinimumRunsItsSecondSpec) {
+  CollectionHelper h(*node, "four_candidates");
+  auto w = h.getIndexWriter();
+  w->setMergeFactor(100);
+  ASSERT_TRUE(batch(h, "a", {1}, true).success);
+  ASSERT_TRUE(batch(h, "b", {1}, true).success);
+  {
+    SignalGate fail("mergeStart", 1, 1, nullptr, true);
+    fail.open();
+    w->setMergeFactor(2);
+    w->testDrain();
+    ASSERT_EQ(1u, fail.calls().size());
+  }
+  ASSERT_EQ(1u, w->stalledMerges.size());
+  auto parked = w->stalledMerges.front().sources;
+  w->setMergeFactor(100);
+  ASSERT_TRUE(batch(h, "c", {9}, true).success);
+  ASSERT_TRUE(batch(h, "d", {9}, true).success);
+  w->testDrain();
+
+  SignalGate policy("mergePolicyCall", 0, 0, w.get()), swaps("mergeSwap");
+  Signal::listen("mergeStart", [&](void*, void*, void*) -> void* {
+    EXPECT_EQ(1u, policy.calls().size());
+    return nullptr;
+  });
+  auto remove = scope_guard([] { Signal::unlisten("mergeStart"); });
+  boundsPolicy(h, false, 4);
+  w->testDrain();
+  ASSERT_EQ(1u, swaps.calls().size());
+  auto after = readDurableIndexInfo(w->dir);
+  ASSERT_EQ(3u, after->segments.size());
+  for (const auto& source : parked) {
+    EXPECT_TRUE(std::ranges::contains(after->segments, source.first, &api::SegmentInfo::seg_id));
+  }
+}
+
+TEST_F(MergeSelectionTest, cappedLevelReplansPastManyStalls) {
+  CollectionHelper h(*node, "many_stalls");
+  auto w = h.getIndexWriter();
+  w->setMergeLimitDefaults(MergeLimitDefaults{.maxDocs = 2, .vectorMaxDocs = 2, .remoteMaxDocs = 2});
+  w->setMergeFactor(2);
+  constexpr int pairs = 8;
+  {
+    SignalGate fail("mergeStart", 1, pairs, nullptr, true);
+    fail.open();
+    for (int i = 0; i < 2 * pairs; ++i) {
+      w->releaseInverter(single(*w, std::to_string(i), i), true);
+      w->testDrain();
+    }
+    ASSERT_EQ((size_t)pairs, fail.calls().size());
+  }
+  SignalGate policy("mergePolicyCall", 0, 0, w.get()), starts("mergeStart");
+  w->setMergeFactor(3);
+  w->testDrain();
+  EXPECT_EQ((size_t)pairs, policy.calls().size());
+  EXPECT_TRUE(starts.calls().empty());
+  ASSERT_EQ((size_t)pairs, w->stalledMerges.size());
+  size_t sources = 0;
+  size_t votes = 0;
+  for (const auto& stall : w->stalledMerges) {
+    sources += stall.sources.size();
+    votes += stall.votedProposal.size();
+  }
+  EXPECT_EQ(2 * pairs, sources);
+  // The last proposal matches its stall exactly and saves no trimmed vote.
+  EXPECT_EQ(pairs * (pairs + 1) - 2, votes);
 }
 
 // The float segment keeps live vectors and one deletion. New segments use
