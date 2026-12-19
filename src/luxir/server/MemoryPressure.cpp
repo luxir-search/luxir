@@ -22,6 +22,9 @@ namespace {
 constexpr int64_t MiB = 1024 * 1024;
 // Below this the indexing reservations are not worth a flush.
 constexpr int64_t FLUSH_HINT_MIN_BYTES = 4 * MiB;
+// The hint never lowers the indexing cap below this share of the configured
+// cap.
+constexpr int64_t FLUSH_HINT_FLOOR_DIVISOR = 8;
 
 // One "key value" field of a procfs or cgroupfs file; nullopt when missing.
 std::optional<uint64_t> field(const std::filesystem::path& path, std::string_view key) {
@@ -174,15 +177,21 @@ void MemoryPressure::evaluateLocked(Sample sample) {
     LOG_WARN("memory pressure {} -> {}: {} of {} bytes in use ({:.1f}%, source {})", name(previous), name(s),
              sample.usedBytes, sample.limitBytes, ratio * 100, name(injected ? Source::INJECTED : source));
   }
-  // Under pressure, ask indexing to flush: halving the shared indexing cap
+  // Under pressure, ask indexing to flush: lowering the shared indexing cap
   // below what is reserved wakes the writers' pressure listeners, which flush
   // their idle inverters on the index arena. Nothing here waits for them.
   // While the hint stands, the lowered cap also slows new indexing work.
+  // The hint stands until NORMAL, so it is sized from the bytes a flush can
+  // free (draining inverters and admitted request bytes leave on their own)
+  // and never drops below a share of the configured cap: a hint taken while
+  // indexing held a few MiB would otherwise cut every segment at the pressure
+  // flush floor and park merges for the whole episode. When indexing holds
+  // too little to be worth a flush, no hint is given and later samples retry.
   if (s != State::NORMAL && !flushHinted) {
-    int64_t reserved = indexRamBudget.reservedBytes();
-    if (reserved >= FLUSH_HINT_MIN_BYTES) {
-      int64_t cap = reserved / 2;
-      if (indexRamBytes > 0) cap = std::min(cap, indexRamBytes);
+    int64_t flushable = std::max<int64_t>(0, indexRamBudget.reservedBytes() - indexRamBudget.drainingBytesCount());
+    int64_t cap = std::max(flushable / 2, indexRamBytes / FLUSH_HINT_FLOOR_DIVISOR);
+    if (indexRamBytes > 0) cap = std::min(cap, indexRamBytes);
+    if (flushable >= FLUSH_HINT_MIN_BYTES && cap < flushable) {
       indexRamBudget.setTotalBytes(cap);
       flushHinted = true;
     }

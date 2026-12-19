@@ -90,6 +90,41 @@ TEST_F(MemoryPressureTest, thresholdsHysteresisAndFlushHint) {
   EXPECT_EQ(1u, stats.rejected[(size_t)Work::SEARCH][(size_t)State::HARD]);
 }
 
+// Pressure that indexing does not own holds the node in soft. Bytes no flush
+// can free (admitted requests) and a small reservation give no hint; a large
+// one lowers the cap no further than an eighth of the configured cap, and the
+// lowered cap stays usable for the rest of the episode.
+TEST_F(MemoryPressureTest, flushHintIsSizedFromFlushableBytes) {
+  ServerConfig server;
+  server.memory_pressure_sample_ms = 0;
+  IndexRamBudget budget(1024 * MiB);
+  MemoryPressure monitor(server, budget, 1024 * MiB);
+
+  monitor.injectSampleForTests(percent(88));
+  ASSERT_EQ(State::SOFT, monitor.current());
+  {
+    auto request = budget.forceAcquireTransient(64 * MiB);
+    monitor.injectSampleForTests(percent(88));
+    EXPECT_EQ(1024 * MiB, budget.totalBytes()) << "request bytes are not flushable";
+  }
+  {
+    auto inverters = budget.forceAcquire(16 * MiB);
+    monitor.injectSampleForTests(percent(88));
+    EXPECT_EQ(1024 * MiB, budget.totalBytes()) << "too little to flush";
+  }
+  {
+    auto inverters = budget.forceAcquire(200 * MiB);
+    monitor.injectSampleForTests(percent(88));
+    EXPECT_EQ(128 * MiB, budget.totalBytes());
+  }
+  for (int i = 0; i < 4; i++) monitor.injectSampleForTests(percent(88));
+  EXPECT_EQ(128 * MiB, budget.totalBytes());
+  EXPECT_TRUE(budget.tryAcquireGuard(64 * MiB).has_value());
+
+  monitor.injectSampleForTests(percent(10));
+  EXPECT_EQ(1024 * MiB, budget.totalBytes());
+}
+
 // A live node samples real memory: a source and a limit, and no pressure in a
 // test process.
 TEST_F(MemoryPressureTest, samplesProcessOrCgroup) {

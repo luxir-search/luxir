@@ -1445,10 +1445,11 @@ never issues a system call. A state change is logged at warning level.
 
 A refusal is `resource_exhausted` with code `memory_pressure`: HTTP `429` with
 `Retry-After: 1` (gRPC `RESOURCE_EXHAUSTED`; a search reports it in-band). See
-[Errors](http-api.md#errors). Soft pressure also halves the shared indexing
-RAM cap below what is reserved, which flushes idle inverters through the
-normal pressure-flush path without waiting for them, and slows new indexing
-reservations; the configured cap returns when pressure ends.
+[Errors](http-api.md#errors). Soft pressure also lowers the shared indexing
+RAM cap to half of what inverters hold (never below an eighth of the
+configured cap, and only when that frees something), which flushes idle
+inverters through the normal pressure-flush path without waiting for them, and
+slows new indexing reservations; the configured cap returns when pressure ends.
 `memory.pressure` in `_stats` reports the state, the measure, its source,
 the thresholds, transitions and rejection counts.
 
