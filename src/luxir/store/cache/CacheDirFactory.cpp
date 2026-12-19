@@ -1,6 +1,8 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "CacheDirFactory.h"
+#include "RangeCache.h"
+#include "luxir/util/log.h"
 
 namespace luxir {
 
@@ -20,6 +22,11 @@ CacheDirFactory::CacheDirFactory(std::unique_ptr<DirectoryFactory> inner, uint64
   options.reclaimReserveBytes = std::min(options.reclaimReserveBytes, bytes / 16);
   options.mergeGapBytes = mergeGapBytes;
   storage = std::make_shared<CacheStorage>(options, std::move(account));
+  std::string limits = cache::reservationLimits();
+  if (!limits.empty()) {
+    LOG_WARN("store layer 'cache': {}. Opening an index file larger than that allows fails with ENOMEM; run the "
+             "cache with vm.overcommit_memory 0 or 1 and no address space limit", limits);
+  }
 }
 
 std::shared_ptr<Directory> CacheDirFactory::directory(StorageRoot root, std::string_view path, ViewOptions options) {
