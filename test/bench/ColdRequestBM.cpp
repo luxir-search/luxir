@@ -2751,10 +2751,11 @@ uint64_t intersectionChunks(const IntersectionRanges& ranges) {
   return chunks.size();
 }
 
-// A pinned cell limits the request to the chunks of the window ranges, below
-// the followers' whole docs. The conjunction then reads the lead's docs and
-// the followers' group entries, then the landing groups: the oracle's window
-// ranges, one dependent wait more than whole reads.
+// A pinned cell limits the request to the chunks of the widest segment's
+// window ranges, below any segment's whole docs. The conjunction then reads
+// the lead's docs and the followers' group entries, then the landing groups:
+// the oracle's window ranges, at least one dependent wait more than whole
+// reads. A scored lead and its norms are read whole and stay pinned.
 void coldIntersection(benchmark::State& state, IntersectionCell cell, int segments, bool large, bool pinned = false) {
   CollectionHelper helper(std::format("bench_docs_intersection_v2_s{}_{}", segments, large ? "large" : "small"));
   buildIntersection(helper, segments, large);
@@ -2785,8 +2786,20 @@ void coldIntersection(benchmark::State& state, IntersectionCell cell, int segmen
   reference->execute(-2);
   require(reference->ok() && reference->getMatchCount("q") == (int64_t)ids.size(), "unexpected direct count");
   const bool windows = pinned;
-  const uint64_t pins = pinned ? intersectionChunks(oracle.window) * intersectionChunk : 0;
-  require(!pinned || intersectionChunks(oracle.whole) * intersectionChunk > pins, "window ranges cover the whole docs");
+  uint64_t pins = 0;
+  if (pinned) {
+    std::map<int32_t, IntersectionRanges> windowed, whole;
+    for (const auto& [use, alternatives] : oracle.uses) {
+      windowed[std::get<0>(use)].insert(alternatives.window.begin(), alternatives.window.end());
+      whole[std::get<0>(use)].insert(alternatives.whole.begin(), alternatives.whole.end());
+    }
+    uint64_t widest = 0, narrowest = UINT64_MAX;
+    for (const auto& [segment, ranges] : windowed) widest = std::max(widest, intersectionChunks(ranges));
+    for (const auto& [segment, ranges] : whole) narrowest = std::min(narrowest, intersectionChunks(ranges));
+    require(!cell.scores() || segments == 1, "a scored pinned cell keeps every segment's lead");
+    require(widest < narrowest, "window ranges cover the whole docs");
+    pins = widest * intersectionChunk;
+  }
   state.counters["pin_limit"] = (double)pins;
   const auto& expectedAsks = windows ? oracle.window : oracle.whole;
   auto limit = [&](LocalReqHandle req) {
@@ -3073,14 +3086,19 @@ void registerIntersectionCells() {
     warm(cell, cell.name);
     cold(cell, cell.name);
   }
-  // Unscored conjunctions under a pin limit below their followers' whole docs.
-  for (auto cell : {intersectionCells[0], intersectionCells[1]}) {
-    for (bool large : {false, true}) {
-      auto label = std::format("BM_ColdRequest/{}/segments:1/dict:{}/intersection/pinned", cell.name,
-                               large ? "large" : "small");
-      benchmark::RegisterBenchmark(label, [=](benchmark::State& state) {
-        wrap(state, [&] { coldIntersection(state, cell, 1, large, true); });
-      })->UseManualTime()->Unit(benchmark::kMillisecond);
+  // Term conjunctions under a pin limit below their whole docs: unscored, and
+  // a scored lead with a term filter (far_seek).
+  for (auto cell : {intersectionCells[0], intersectionCells[1], intersectionCells[2], intersectionCells[3],
+                    intersectionCells[4]}) {
+    for (int segments : {1, 10}) {
+      if (cell.scores() && segments > 1) continue;
+      for (bool large : {false, true}) {
+        auto label = std::format("BM_ColdRequest/{}/segments:{}/dict:{}/intersection/pinned", cell.name,
+                                 segments, large ? "large" : "small");
+        benchmark::RegisterBenchmark(label, [=](benchmark::State& state) {
+          wrap(state, [&] { coldIntersection(state, cell, segments, large, true); });
+        })->UseManualTime()->Unit(benchmark::kMillisecond);
+      }
     }
   }
   for (int df : {4, 128, 1024}) {

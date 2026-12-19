@@ -7769,7 +7769,9 @@ class BooleanQuery::Weight final : public Query::Weight {
     std::span<Query*> clauses;
   };
   ScorePolicy scorePolicy;
-  const Query* windowOwner = nullptr; // An unscored term conjunction that may have windowed segments.
+  // A term conjunction that may have windowed segments: their matches, the
+  // whole answer when unscored, or the filtered domain of the scored lead.
+  const Query* windowOwner = nullptr;
   int minShouldMatch = 0;
   bool needsScores = false;
   bool allowsPruning = false;
@@ -12964,8 +12966,9 @@ public:
          float multiplier, ScorePolicy scorePolicy)
     : Query::Weight(context, owner, flags), scorePolicy(scorePolicy) {
     needsScores = (flags & Query::NEED_SCORES) != 0;
-    if (!needsScores && query.filter.empty() && query.optional.empty() && query.prohibited.empty()
-        && query.mandatory.size() >= 2) {
+    if (query.optional.empty() && query.prohibited.empty()
+        && (needsScores ? query.mandatory.size() == 1 && !query.filter.empty()
+                        : query.mandatory.size() + query.filter.size() >= 2)) {
       windowOwner = &owner;
     }
     assert(scorePolicy.kind == ScorePolicy::SUM
@@ -13272,11 +13275,8 @@ public:
       luxir::MemPool& targetPool,
       luxir::IndexReader::Segment& segment,
       Query::SupplierExecutionMode executionMode) override {
-    if (windowOwner) {
-      if (auto* docs = context.windowedDocs(*windowOwner, (size_t)segment.ord)) {
-        return targetPool.make<QueryPrep::DocSetSupplier>(docs, segment);
-      }
-    }
+    DocSet* windowed = windowOwner ? context.windowedDocs(*windowOwner, (size_t)segment.ord) : nullptr;
+    if (windowed && !needsScores) return targetPool.make<QueryPrep::DocSetSupplier>(windowed, segment);
     auto optionalSources = QueryPrep::liveSources(targetPool, optionalWeights);
     auto prohibitedSources = QueryPrep::liveSources(targetPool, prohibitedWeights);
     auto prohibitedSuppliers = targetPool.make_span<Query::ScorerSupplier*>(
@@ -13293,7 +13293,11 @@ public:
           prohibitedCacheEnabled, route, executionMode);
     }
     std::span<Query::ScorerSupplier*> filterSuppliers;
-    if (!filterWeights.empty()) {
+    if (windowed) {
+      // The term filters' streams are unbound here; the window holds their intersection with the lead.
+      filterSuppliers = targetPool.make_span<Query::ScorerSupplier*>(1);
+      filterSuppliers[0] = targetPool.make<QueryPrep::DocSetSupplier>(windowed, segment);
+    } else if (!filterWeights.empty()) {
       filterSuppliers = targetPool.make_span<Query::ScorerSupplier*>(
           filterWeights.size());
       for (size_t i = 0; i < filterWeights.size(); i++) {
