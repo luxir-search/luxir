@@ -59,12 +59,39 @@ commits do not wait for the store. A commit request can ask to wait until the
 bucket serves it. That is answered only after a check, later than the publication
 of the commit, that this writer still owns the names.
 
-A direct S3 writer claims CATALOG and STATE in the bucket. It creates each
-finished index file under its final key. The writer and readers fetch file
-ranges from those keys through their caches. Local scratch is disposable.
-Commit publishes the manifest and then conditionally advances STATE. A
-superseded writer stops accepting writes. The direct writer uses the snapshot
-retention window and local file handles to defer deletion of retired files.
+A direct S3 writer claims CATALOG and STATE in the bucket. Segment files can
+grow to 5 TiB. Files up to 8 MiB use one create-only PUT. Larger files take
+one Begin, one PUT per part, and one create-only Complete, which installs the
+final key. The first 1,000 parts are 8 MiB. The next groups of 1,000 use
+32, 128 and 512 MiB, and later parts use 768 MiB. An 8 MiB + 1 byte file
+takes four requests, as does a 16 MiB file. Retries and proof reads can add
+requests. The writer and readers fetch file ranges through their caches.
+Local scratch is disposable.
+
+Direct output allocates tails lazily. Independent foreground and bulk flight
+windows charge queued and active transfers through retries. The
+`s3.merge-tail-bytes` option defaults to 128 MiB and limits concurrent streams
+per merge at ordinary part sizes. Node stats expose current and peak tail and
+flight bytes. Indexing RAM estimates include retained inverter tails.
+
+`s3.upload-max-age-ms` (900000 by default) schedules an idle inverter flush
+from the oldest unfinished Begin. Subsequent batches keep that deadline and a
+busy inverter checks it at batch release. A latched upload failure wakes the
+same reclaim path immediately. A flush finishes private files. Commit
+publishes the manifest and then conditionally advances STATE. A superseded
+writer stops accepting writes and cancels its uploads. Snapshot retention
+and local file handles defer deletion of retired files.
+
+Restart loads the committed tip and can sweep unreferenced completed files
+from older writer epochs. It leaves incomplete multipart uploads to the
+bucket's `AbortIncompleteMultipartUpload` lifecycle rule on the writer
+prefix. Set the rule to at least one day and longer than the slowest complete
+write plus margin. The client needs `s3:AbortMultipartUpload` for live
+cancellation. [AWS incomplete-upload lifecycle rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html).
+
+Segment backlog is uncapped when indexing outpaces the bucket. Takeover
+by another node ID and periodic orphan collection are outside the direct
+writer's current behavior.
 
 ### Deleting from the bucket
 

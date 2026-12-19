@@ -54,7 +54,8 @@ public:
   Page list(std::string_view prefix, char delimiter, std::optional<std::string_view> token, std::stop_token stop = {}, Condition::Admission lane = Condition::CONTROL) override;
   bool supportsWrites() const noexcept override { return true; }
   Mutation put(std::string_view key, std::span<const std::byte> bytes, Condition condition, std::stop_token stop = {}) override;
-  Upload beginUpload(std::string_view key, std::stop_token stop = {}) override;
+  Upload beginUpload(std::string_view key, std::stop_token stop = {},
+                     Condition::Admission lane = Condition::BULK) override;
   Part putPart(const Upload& upload, uint32_t number, std::span<const std::byte> bytes, std::stop_token stop = {}) override;
   Mutation completeUpload(const Upload& upload, std::span<const Part> parts, Checksum checksum,
                           std::stop_token stop = {}) override;

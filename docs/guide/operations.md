@@ -144,8 +144,35 @@ The index and its authoritative metadata live in the bucket.
 An ordinary commit returns after the conditional STATE update. Search the
 prefix from an independent read-only node after it refreshes. Set
 `store.retention-ms` on the writer at least as high as the readers' retention.
-This slice limits each physical segment file to 8 MiB. The credentials need
-conditional writes and delete permissions in addition to read and list.
+Segment files can grow to 5 TiB. Up to 8 MiB, each file takes one conditional
+PUT. Above that, each file takes one Begin request, one PUT per part, and one
+conditional Complete request. Through 8,000 MiB, a multipart file takes its
+size divided by 8 MiB rounded up, plus two requests. A 16 MiB file takes four
+requests and a 24 MiB file takes five. Larger parts step up to 32, 128, 512
+and 768 MiB. A 5 TiB file takes 9,944 requests. Retries and readback after
+an uncertain reply can add requests. Manifest and STATE writes are separate.
+
+`s3.upload-max-age-ms` defaults to 900000 (15 minutes). The oldest multipart
+Begin on an indexing buffer sets its flush deadline. An idle buffer flushes
+when due, and a busy one checks at batch release. Subsequent writes keep the
+original deadline. The age starts a flush and leaves publication to the
+commit path.
+
+Set `s3.merge-tail-bytes` to adjust the per-merge stream limit (default 128 MiB).
+The option controls parallelism. Node stats and Prometheus gauges report
+current and peak retained tail bytes and upload flight bytes.
+
+Give the writer `s3:AbortMultipartUpload` as well as the permissions for
+conditional writes, reads, listing and deletion. Configure an S3
+`AbortIncompleteMultipartUpload` lifecycle rule for the writer's prefix.
+Set it to at least one day and longer than the slowest expected full write
+from Begin to Complete, plus margin. A crash can leave uncompleted parts
+that consume storage until the rule aborts the upload. A file completed before
+the crash is a normal object. A later writer claim can sweep unreferenced
+files from older epochs. [AWS multipart permissions](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html) and [AWS incomplete-upload lifecycle rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html).
+
+Segment backlog can grow when indexing outpaces the bucket. Direct writing
+does not support takeover by a different node ID or periodic orphan collection.
 
 ### Bucket sync (experimental)
 
@@ -1479,11 +1506,18 @@ Search has its own limits:
 ./luxir \
   --search.request-memory-max-bytes=0 \
   --search.max-op-depth=8 \
+  --search.read-ahead-max-bytes=256MiB \
   --query-cache-bytes=64MB
 ```
 
 - `search.request-memory-max-bytes` is a per-request breaker for query memory
   such as facet aggregate state and prefix top-term selection; `0` (the default) is unlimited.
+- `search.read-ahead-max-bytes` caps the bytes one request may declare for
+  read-ahead (advisory reads) across all its rounds; the default is 256 MiB and
+  `0` is unlimited. Once the cap is reached the request stops declaring and
+  reads on demand: results are identical and required reads are never refused.
+  It is a per-request total on top of `cache.request-pin-bytes`, which bounds
+  retained chunks.
 - `search.max-op-depth` bounds how deeply operations may nest in one request.
 - Multi-term expansion limits are operator opt-ins, all off by default (`0`).
   With limits off, broad patterns on high-cardinality fields simply run. Operators

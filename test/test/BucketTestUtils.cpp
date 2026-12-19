@@ -4,9 +4,37 @@
 #include "luxir/server/BucketSyncer.h"
 #include "CollectionHelper.h"
 #include "LocalReq.h"
+#include "SchemaBuilder.h"
 #include <cstdlib>
 
 namespace luxir::test::bucket_test {
+
+std::optional<std::string> readObjectRanges(ObjectStore& store, std::string_view key) {
+  class RangeDone final : public ObjectStore::Completion {
+    std::promise<std::exception_ptr> done;
+  public:
+    std::future<std::exception_ptr> result() { return done.get_future(); }
+    void complete(std::exception_ptr error) noexcept override {
+      auto notify = std::move(done);
+      delete this;
+      notify.set_value(std::move(error));
+    }
+  };
+  auto found = store.probe(key);
+  if (!found) return {};
+  std::string bytes(found->size, '\0');
+  auto width = store.rangeShape().maxBytes;
+  for (uint64_t offset = 0; offset < found->size;) {
+    auto count = width ? std::min(width, found->size - offset) : found->size - offset;
+    auto done = std::make_unique<RangeDone>();
+    auto result = done->result();
+    store.getRange({key, found->version, found->size, {offset, count, bytes.data() + offset}},
+                   std::move(done));
+    if (auto error = result.get()) std::rethrow_exception(error);
+    offset += count;
+  }
+  return bytes;
+}
 
 std::string env(const char* key) {
   auto* value = std::getenv(key);
@@ -81,6 +109,38 @@ std::vector<std::pair<std::string, std::string>> searchRows(LuxirNode& node) {
   }
   std::ranges::sort(rows);
   return rows;
+}
+
+void largeStoredSchema(LuxirNode& node) {
+  SchemaBuilder schema;
+  for (std::string_view name : {"_body_", "_notes_"}) {
+    schema.storedResource(name).max_docs_per_chunk = 1;
+    auto& field = schema.field(name == "_body_" ? "body_text" : "notes_text");
+    field.type = api::FieldDef::FieldClass::TEXT;
+    field.index = api::FieldDef::IndexMode::NONE;
+    field.stored = true;
+    field.stored_resource = name;
+  }
+  schema.set(*node.getCollection("main"));
+}
+
+IndexResult largeStoredBatch(LuxirNode& node, int first, int count, bool commit, bool withNotes) {
+  CollectionHelper::UpdateBuilder update;
+  uint32_t state = first + 1;
+  for (int i = first; i < first + count; ++i) {
+    std::string data(256 << 10, ' ');
+    for (auto& c : data) {
+      state ^= state << 13;
+      state ^= state >> 17;
+      state ^= state << 5;
+      c = (char)('a' + state % 26);
+    }
+    auto doc = flatdoc("id", std::to_string(i), "text_w", "needle", "title_s", std::to_string(i), "body_text", data);
+    if (withNotes) doc.push_back({"notes_text", std::move(data)});
+    update.add(doc);
+  }
+  if (commit) update.commit();
+  return CollectionHelper(node).submit(update);
 }
 
 bool add(LuxirNode& node, std::string id) {

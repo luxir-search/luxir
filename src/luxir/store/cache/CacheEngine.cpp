@@ -507,7 +507,8 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
   }
   // The one state of an identity, for as long as a handle, a ledger record or a read retains it. A
   // state whose last handle is gone but which records still name is found here and gets a new handle.
-  auto existing = [&]() -> std::shared_ptr<FileState> {  // Under filesMu.
+  // Sets refused, and returns nothing, when that handle's box finds no room.
+  auto existing = [&](bool& refused) -> std::shared_ptr<FileState> {  // Under filesMu.
     auto it = byIdentity.find(identity);
     if (it == byIdentity.end()) return nullptr;
     FileImpl* file = it->second;
@@ -515,7 +516,10 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
     if (std::shared_ptr<FileState> live = file->handle.lock()) return live;
     // The handle before this one is gone, but its box may not have finished closing yet.
     bool second = file->boxes != 0;
-    if (second && !reserve(*file, kHandleBytes)) throwFull(kHandleBytes, 0, false);
+    if (second && !reserve(*file, kHandleBytes)) {
+      refused = true;
+      return nullptr;
+    }
     std::shared_ptr<FileState> handle;
     try {
       handle = makeHandle(self, file, file->handleGeneration + 1);
@@ -528,9 +532,26 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
     if (file->closing.exchange(false)) closedFiles.fetch_sub(1);
     return handle;
   };
+  // A reclaim pass cannot run under filesMu: a refused box drops the lock for the one attempt, then
+  // looks again, since the state may have gone, or gained a handle, meanwhile.
+  auto reopen = [&](std::unique_lock<std::mutex>& lock) -> std::shared_ptr<FileState> {
+    bool refused = false;
+    std::shared_ptr<FileState> found = existing(refused);
+    if (!refused) return found;
+    PassResult attempt;
+    if (opts.evict) {
+      lock.unlock();
+      attempt = reclaimFor(kHandleBytes);
+      lock.lock();
+      refused = false;
+      found = existing(refused);
+      if (!refused) return found;
+    }
+    throwFull(kHandleBytes, attempt.restoredBytes, opts.evict, attempt.drainBlocked);
+  };
   {
-    std::lock_guard<std::mutex> lock(filesMu);
-    if (std::shared_ptr<FileState> found = existing()) return found;
+    std::unique_lock<std::mutex> lock(filesMu);
+    if (std::shared_ptr<FileState> found = reopen(lock)) return found;
   }
 
   ReadSource::Shape shape = source->shape();
@@ -602,10 +623,10 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
   uint32_t id = 0;
   bool reused = false;
   {
-    std::lock_guard<std::mutex> lock(filesMu);
+    std::unique_lock<std::mutex> lock(filesMu);
     try {
       // Another open of the identity may have published meanwhile. The size is checked again.
-      if (std::shared_ptr<FileState> found = existing()) {
+      if (std::shared_ptr<FileState> found = reopen(lock)) {
         discardBuilt = true;
         return found;
       }

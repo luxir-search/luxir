@@ -281,6 +281,7 @@ public:
 
 
   Directory& dir;
+  const std::chrono::milliseconds uploadAge; // Zero for backends without streaming uploads.
   std::unique_ptr<IndexRamBudget> privateIndexRamBudget;
   IndexRamBudget* indexRamBudget;
   StoredDictionaryRegistry storedDictionaries;
@@ -354,9 +355,10 @@ public:
 
   // protected by indexMutex
   // If we don't need to look up by segment id, we could just use a vector for idleInverters.
-  boost::unordered_flat_map<Inverter*, std::unique_ptr<Inverter>> idleInverters;
-  boost::unordered_flat_map<Inverter*, std::unique_ptr<Inverter>> busyInverters;
-  boost::unordered_flat_map<Inverter*, std::unique_ptr<Inverter>> flushingInverters;
+  using Inverters = boost::unordered_flat_map<Inverter*, std::unique_ptr<Inverter>>;
+  Inverters idleInverters;
+  Inverters busyInverters;
+  Inverters flushingInverters;
 
   // Commits whose finishCommitBody must wait for submitted merges to complete.
   // Every waiter has one leftToFlush hold per outstanding merge.  Protected by
@@ -546,6 +548,7 @@ public:
   // once sortPassIdleMs have gone by since. Protected by indexMutex.
   DeadlineScheduler::Clock::time_point lastFlush = DeadlineScheduler::Clock::now();
   DeadlineScheduler::Clock::time_point lastIngest{};
+  DeadlineScheduler::Clock::time_point automaticFlushRetry{}; // Under indexMutex, shared by the automatic flush paths.
   DeadlineScheduler::Slot completionReclaimSlot{[this] { postDeadlineWake(WriterWake::PRESSURE, completionReclaimSlot); }};
   DeadlineScheduler::Slot sortPassSlot{[this] { postDeadlineWake(WriterWake::SORT, sortPassSlot); }};
 
@@ -755,8 +758,11 @@ public:
 private:
   void requestPressureCheck() noexcept;
   void pressureCheckBody();
+  DeadlineScheduler::Clock::time_point reclaimUploadLocked(Inverter& inverter, DeadlineScheduler::Clock::time_point now);
   void pressureShedIdleLocked();
-  bool startIdleFlushLocked(Inverter& inverter, bool pressure);
+  enum class IdleFlush { EXPLICIT, AUTOMATIC, PRESSURE };
+  bool startIdleFlushLocked(Inverter& inverter, IdleFlush mode);
+  bool queueFlushLocked(Inverters& source, Inverter& inverter);
 
   class ForceMergeMessage final : public MergeMessage {
   public:
@@ -817,21 +823,7 @@ private:
   }
 
   // Completes a message that has no commit to initiate.
-  void completeUpdate(UpdateMessage& msg) {
-    try {
-      msg.done(*this);
-    } catch (const std::exception& e) {
-      try {
-        LOG_ERROR("update completion threw: msg={} exception={}", (void*)&msg, e.what());
-      } catch (...) {
-      }
-    } catch (...) {
-      try {
-        LOG_ERROR("update completion threw: msg={} unknown exception", (void*)&msg);
-      } catch (...) {
-      }
-    }
-  }
+  void completeUpdate(UpdateMessage& msg);
 
   HandledUpdate processUpdateBody(UpdateMessage& msg) {
     INDEX_DEBUG("processUpdateBody: msg={}", (void*)&msg);
@@ -1008,7 +1000,7 @@ private:
   bool submitMergeCommit(MergeMessage& msg, bool publishOnly);
   void latchFailureLocked(const std::shared_ptr<const std::string>& reason) noexcept;
   void failLocked(const std::shared_ptr<const std::string>& reason) noexcept;
-  void segmentFlushBody(Inverter& inverter);
+  void segmentFlushBody(Inverter& inverter, std::exception_ptr submissionFailure = {});
   void collectSyncDependencies(std::span<SegInfo* const> segs, std::vector<std::string>& files);
   bool finishCommitBody(UpdateMessage& msg);
   void deletePassBody();
@@ -1074,19 +1066,19 @@ private:
   void activateVectorOverlayNames(std::span<const std::string> names);
   // Builds outstanding active names and matches new in-flight selectors on the
   // private output. Failed names are attempted only once per merge.
-  void prepareMergedVectorOverlays(SegInfo& output, MergeReservations& reservations,
+  void prepareMergedVectorOverlays(Directory& outputDir, SegInfo& output, MergeReservations& reservations,
                                    boost::unordered_flat_set<std::string>& attempted,
                                    boost::unordered_flat_set<std::string>& matchedSelectors,
                                    const char*& phase);
   uint64_t nextSegmentOverlayGen(SegInfo& seg);
-  std::vector<AuxInfo> buildConcreteVectorOverlays(
+  std::vector<AuxInfo> buildConcreteVectorOverlays(Directory& outputDir,
       SegInfo& seg,
       SegmentCore& core,
       std::span<const std::string> overlayNames,
       const Schema& schema,
       VectorIndexBuilder::BuildSite buildSite,
       std::vector<std::string>& outFiles, MergeReservations* reservations = nullptr);
-  void deleteStagedOverlayFiles(std::span<const std::string> files,
+  void abandonStagedOverlayFiles(std::span<const std::string> files,
                                 std::string_view context) noexcept;
   // Release writer ownership; snapshot pins can retain the retired files.
   void tryDeleteSegments();
@@ -1104,7 +1096,7 @@ private:
   std::once_flag sourceDictionaryRecovered;
   std::optional<StoredDictionaryRegistry::Token> sourceSeedToken;  // set at open, then read-only
   void seedSourceDictionary(std::vector<FileDescriptor> files);
-  void mergeSourceFiles(const std::vector<SegInfo*>& segs, const MergeOrder& order, MergeReservations& ram,
+  void mergeSourceFiles(Directory& outputDir, const std::vector<SegInfo*>& segs, const MergeOrder& order, MergeReservations& ram,
                         const Schema& schema, SegInfo& out, std::string& relocatedFile);
   std::vector<std::string> unreferencedSharedFilesLocked(const std::vector<std::unique_ptr<SegInfo>>& dead);
 

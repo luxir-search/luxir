@@ -3,13 +3,32 @@
 #pragma once
 
 #include "luxir/server/LuxirNode.h"
+#include "luxir/store/object/ObjectUpload.h"
 #include "luxir/store/object/S3ObjectStore.h"
 #include "luxir/util/Uuid.h"
+#include <cstring>
 #include <thread>
+
+namespace luxir::test { struct IndexResult; }
 
 namespace luxir::test::bucket_test {
 
 using namespace std::chrono_literals;
+
+std::optional<std::string> readObjectRanges(ObjectStore& store, std::string_view key);
+void largeStoredSchema(LuxirNode& node);
+IndexResult largeStoredBatch(LuxirNode& node, int first, int count, bool commit, bool withNotes = true);
+
+inline void appendUpload(ObjectUpload& upload, std::string_view data) {
+  while (!data.empty()) {
+    auto dest = upload.writable(data.size());
+    if (dest.empty()) throw std::length_error("object upload has no space left");
+    auto count = std::min(dest.size(), data.size());
+    std::memcpy(dest.data(), data.data(), count);
+    upload.accept(count);
+    data.remove_prefix(count);
+  }
+}
 
 struct Temp {
   std::filesystem::path path = std::filesystem::temp_directory_path() / ("luxir-bucket-" + newUuid());
