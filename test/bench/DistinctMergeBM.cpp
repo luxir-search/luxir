@@ -3,6 +3,9 @@
 
 #include "bench/luxir_bench.h"
 #include "luxir/util/AtomicMerger.h"
+#include "luxir/util/RadixDistinctSet.h"
+
+#include <memory>
 
 #include <oneapi/tbb/parallel_for.h>
 #include <oneapi/tbb/task_arena.h>
@@ -169,8 +172,45 @@ void distinctMergeArgs(benchmark::Benchmark* b, bool partitionedArgs) {
   }
 }
 
+// RadixDistinctSet union of W worker states, merged one at a time into the
+// largest as AtomicMerger does. overlap=1: every worker saw every key (the
+// same groups in every segment); overlap=0: the keys are split across the
+// workers. entries is what the union holds before its distinct pass.
+void BM_RadixDistinctUnion(benchmark::State& state) {
+  int64_t distinct = unit_tests ? 20'000 : state.range(0);
+  int32_t workers = (int32_t)state.range(1);
+  bool overlap = state.range(2) != 0;
+  size_t savedSpill = radixDistinctSpillForTests;
+  if (unit_tests) radixDistinctSpillForTests = 4096;
+  size_t entries = 0;
+  size_t found = 0;
+  for (auto _ : state) {
+    state.PauseTiming();
+    std::vector<std::unique_ptr<RadixDistinctSet<int64_t>>> states;
+    for (int32_t w = 0; w < workers; w++) {
+      auto& set = *states.emplace_back(std::make_unique<RadixDistinctSet<int64_t>>());
+      int64_t begin = overlap ? 0 : distinct * w / workers;
+      int64_t end = overlap ? distinct : distinct * (w + 1) / workers;
+      for (int64_t i = begin; i < end; i++) set.insert((int64_t)mix((uint64_t)i + 1));
+    }
+    state.ResumeTiming();
+    for (int32_t w = 1; w < workers; w++) {
+      states[0]->merge(*states[(size_t)w]);
+      states[(size_t)w].reset();
+    }
+    entries = states[0]->entries();
+    found = states[0]->distinctCount();
+    benchmark::DoNotOptimize(found);
+  }
+  radixDistinctSpillForTests = savedSpill;
+  state.counters["entries"] = (double)entries;
+  state.counters["distinct"] = (double)found;
+}
+
 } // namespace
 
+TUNING_BENCHMARK(BM_RadixDistinctUnion)->Args({1'000'000, 16, 1})->Args({1'000'000, 16, 0})
+    ->Args({1'000'000, 32, 1})->UseRealTime()->Unit(benchmark::kMillisecond);
 TUNING_BENCHMARK_CAPTURE(BM_DistinctMerge, pairwise, 0)
     ->Apply([](auto* b) { distinctMergeArgs(b, false); })->UseRealTime()->Unit(benchmark::kMillisecond);
 TUNING_BENCHMARK_CAPTURE(BM_DistinctMerge, partitioned, 1)
