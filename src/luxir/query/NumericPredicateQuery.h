@@ -140,6 +140,24 @@ public:
   }
 
   std::string_view getField() const { return field; }
+
+  // What a supplier for a segment reads, settled from the column's bounds
+  // before anything is opened: nothing when the range misses them, the
+  // documents with a value when it covers them, else the column, with the
+  // points when the supplier reaches them without first pricing numeric
+  // postings. The read declaration names the same parts.
+  enum class RangeParts : uint8_t { NONE, DOCS, COLUMN, COLUMN_POINTS };
+  RangeParts rangeParts(const DecodedFieldRecord& info) const {
+    const auto* bounds = info.scalarBounds();
+    if (info.docsWithField == 0 || !bounds || getHi() < getLo() || !intersects(bounds->min, bounds->max)) {
+      return RangeParts::NONE;
+    }
+    if (covers(bounds->min, bounds->max)) return RangeParts::DOCS;
+    return info.points() && !info.terms() ? RangeParts::COLUMN_POINTS : RangeParts::COLUMN;
+  }
+
+  void declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
+                    float multiplier) const override;
   int64_t getLo() const { return envelope.lo; }
   int64_t getHi() const { return envelope.hi; }
   bool isExactSet() const { return !exactValues.empty(); }
@@ -1630,21 +1648,7 @@ public:
       }
     }
 
-    // What a supplier for this segment reads, settled from the column's
-    // bounds before anything is opened: nothing when the range misses them,
-    // the documents with a value when it covers them, else the column, with
-    // the points when the supplier reaches them without first pricing
-    // numeric postings.
-    enum class RangeParts : uint8_t { NONE, DOCS, COLUMN, COLUMN_POINTS };
-    RangeParts rangeParts(const DecodedFieldRecord& info) const {
-      const auto* bounds = info.scalarBounds();
-      if (info.docsWithField == 0 || !bounds || query.getHi() < query.getLo()
-          || !query.intersects(bounds->min, bounds->max)) {
-        return RangeParts::NONE;
-      }
-      if (query.covers(bounds->min, bounds->max)) return RangeParts::DOCS;
-      return info.points() && !info.terms() ? RangeParts::COLUMN_POINTS : RangeParts::COLUMN;
-    }
+    RangeParts rangeParts(const DecodedFieldRecord& info) const { return query.rangeParts(info); }
 
     // The parts of rangeParts, which a supplier for this segment pins whole.
     void addSupplierParts(SharedPartRound& round, IndexReader::Segment& segment,
