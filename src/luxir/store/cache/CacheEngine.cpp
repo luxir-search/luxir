@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <system_error>
 #include <unistd.h>
 
@@ -28,6 +29,44 @@ CacheFullError::CacheFullError(uint64_t needed, uint64_t budget, uint64_t charge
                      : std::string(", pinned not observed: no reclaim scan ran"))),
       neededBytes(needed), budgetBytes(budget), chargedBytes(charged), loadingBytes(loading),
       pinnedBytes(pinnedObserved), didScan(scanned), drain(draining) {}
+
+std::string reservationLimits(int overcommitMode, uint64_t addressSpaceBytes) {
+  std::string limits;
+  if (overcommitMode == 2) {
+    limits = "vm.overcommit_memory=2 (strict accounting) charges each cached file's address reservation, the "
+             "size of the file, to the commit limit";
+  }
+  if (addressSpaceBytes != UINT64_MAX) {
+    if (!limits.empty()) limits += "; ";
+    limits += "RLIMIT_AS (ulimit -v) is " + std::to_string(addressSpaceBytes) +
+              " bytes, and each open cached file reserves address space the size of the file";
+  }
+  return limits;
+}
+
+std::string reservationLimits() {
+  int mode = -1;
+  if (FILE* f = std::fopen("/proc/sys/vm/overcommit_memory", "r")) {
+    if (std::fscanf(f, "%d", &mode) != 1) mode = -1;
+    std::fclose(f);
+  }
+  uint64_t addressSpace = UINT64_MAX;
+  struct rlimit limit;
+  if (::getrlimit(RLIMIT_AS, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY) addressSpace = (uint64_t)limit.rlim_cur;
+  return reservationLimits(mode, addressSpace);
+}
+
+namespace {
+// ENOMEM from a reservation names the host setting behind it, when one applies.
+[[noreturn]] void throwReservationFailed(int error, const char* what, uint64_t bytes) {
+  std::string message = std::string(what) + " of " + std::to_string(bytes) + " bytes";
+  if (error == ENOMEM) {
+    std::string limits = reservationLimits();
+    if (!limits.empty()) message += " (" + limits + ")";
+  }
+  throw std::system_error(error, std::generic_category(), message);
+}
+} // namespace
 
 // ---- CoverIndex
 
@@ -175,7 +214,7 @@ void FileImpl::reserve(const ReadIdentity& fileIdentity, uint64_t fileSize, uint
     // Address space only: pages appear as reads fill them and go again when a chunk is discarded.
     int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
     void* mapped = ::mmap(nullptr, mapBytes, PROT_READ | PROT_WRITE, flags, -1, 0);
-    if (mapped == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "cache address reservation");
+    if (mapped == MAP_FAILED) throwReservationFailed(errno, "cache address reservation", mapBytes);
     pin.base = (char*)mapped;
 #ifdef MADV_NOHUGEPAGE
     ::madvise(pin.base, mapBytes, MADV_NOHUGEPAGE);  // A huge page would span chunks that are discarded apart.
@@ -191,7 +230,7 @@ void FileImpl::reserve(const ReadIdentity& fileIdentity, uint64_t fileSize, uint
   if (metaBytes > 64 * 1024) {
     // Zero pages on demand: the state of a large file costs memory only where chunks are used.
     void* mapped = ::mmap(nullptr, metaBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mapped == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "cache chunk state");
+    if (mapped == MAP_FAILED) throwReservationFailed(errno, "cache chunk state", metaBytes);
     meta = mapped;
     metaMapped = true;
   } else {
@@ -905,7 +944,15 @@ bool ItemRecords::tryCheckout(Ledger& native, FileState& file, uint32_t slots) n
   engine = ledger->engine;
   home = Engine::threadShard();
   node = engine->acquireNode(home, Engine::NodeGrowth::OPTIONAL);
-  if (!node) return false;
+  auto& shard = engine->shards[home];
+  if (!node) {
+    shard.itemDeclines.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  shard.itemCheckouts.fetch_add(1, std::memory_order_relaxed);
+  int64_t open = shard.itemLoans.fetch_add(1, std::memory_order_relaxed) + 1;
+  int64_t peak = shard.itemLoanPeak.load(std::memory_order_relaxed);
+  while (open > peak && !shard.itemLoanPeak.compare_exchange_weak(peak, open, std::memory_order_relaxed)) {}
   image = pin;
   SpinGuard guard(node->itemLock);
   assert(!node->lock.load() && !node->used && !node->live && node->freeHead == kNoRec && !node->next);
@@ -936,6 +983,7 @@ ItemRecords::~ItemRecords() {
     node->lock.store(nullptr);
   }
   // live and freeHead never participate in a private borrow and still have their pooled values.
+  engine->shards[home].itemLoans.fetch_sub(1, std::memory_order_relaxed);
   engine->recycleNode(node, home);
 }
 
@@ -1509,6 +1557,14 @@ CacheStats Engine::stats() const {
 #ifndef NDEBUG
   for (const auto& shard : shards) s.ledgerCreations += shard.ledgerCreations.load(std::memory_order_relaxed);
 #endif
+  int64_t loans = 0;
+  for (const auto& shard : shards) {
+    s.itemCheckouts += shard.itemCheckouts.load(std::memory_order_relaxed);
+    s.itemCheckoutDeclines += shard.itemDeclines.load(std::memory_order_relaxed);
+    loans += shard.itemLoans.load(std::memory_order_relaxed);
+    s.itemLoanPeak += (uint64_t)shard.itemLoanPeak.load(std::memory_order_relaxed);
+  }
+  s.itemLoans = (uint64_t)std::max<int64_t>(0, loans);
   s.chargedBytes = (uint64_t)std::max<int64_t>(0, budget.charged());
   s.peakChargedBytes = (uint64_t)std::max<int64_t>(0, budget.peak());
   s.engineBytes = budget.meta();

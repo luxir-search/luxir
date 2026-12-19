@@ -595,6 +595,34 @@ TEST(item_checkout_returns_its_node_reservation_when_the_table_cannot_grow) {
   auto after = fx.cache->stats();
   CHECK_EQ(after.ledgerNodes, 0u);
   CHECK_EQ(after.admissionAttempts, before.admissionAttempts);
+  CHECK_EQ(after.itemCheckoutDeclines, before.itemCheckoutDeclines + 1);
+  CHECK_EQ(after.itemCheckouts, before.itemCheckouts);
+  CHECK_EQ(after.itemLoans, 0u);
+}
+
+TEST(item_checkouts_count_loans_and_their_peak) {
+  Fixture fx;
+  auto source = std::make_shared<GateSource>("item-counts", 2 * kChunk);
+  auto file = fx.open(source);
+  auto owner = fx.ledger();
+  {
+    ItemRecords first, second;
+    CHECK(first.tryCheckout(*owner, *file, 1));
+    CHECK(second.tryCheckout(*owner, *file, 2));
+    auto open = fx.cache->stats();
+    CHECK_EQ(open.itemCheckouts, 2u);
+    CHECK_EQ(open.itemLoans, 2u);
+    CHECK_EQ(open.itemLoanPeak, 2u);
+  }
+  {
+    ItemRecords again;
+    CHECK(again.tryCheckout(*owner, *file, 1));
+  }
+  auto after = fx.cache->stats();
+  CHECK_EQ(after.itemCheckouts, 3u);
+  CHECK_EQ(after.itemLoans, 0u);
+  CHECK_EQ(after.itemLoanPeak, 2u);
+  CHECK_EQ(after.itemCheckoutDeclines, 0u);
 }
 
 TEST(item_slots_reject_slack_holes_and_release_independently) {
