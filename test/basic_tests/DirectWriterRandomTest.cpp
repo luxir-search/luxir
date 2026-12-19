@@ -198,7 +198,7 @@ enum class Op { ADD, OVERWRITE, DELETE_ID, DELETE_QUERY, COMMIT, WAIT, MERGE, RE
 // LUXIR_DIRECT_RANDOM_OPS its length (a soak). With transient errors the operations are the same, and every
 // few steps the proxy fails one request of the bucket side.
 void randomDifferential(bool transientErrors) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   auto seedEnv = env("LUXIR_DIRECT_RANDOM_SEED"), opsEnv = env("LUXIR_DIRECT_RANDOM_OPS");
   uint64_t seed = seedEnv.empty() ? LuxirTest::global_random_seed : std::stoull(seedEnv);
   std::array deck = {Op::ADD, Op::ADD, Op::ADD, Op::ADD, Op::ADD, Op::OVERWRITE, Op::DELETE_ID,

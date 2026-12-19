@@ -95,7 +95,7 @@ struct OutageWriter {
 
 // The timer alone starts each retry. Every start is held on arrival, so the hold before it is read at rest.
 TEST(DirectWriterTest, VersityAutomaticMergeWaitsOutAnOutage) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   for (bool staging : {false, true}) { // Whether the outage reaches the input copy of the first retry.
     SCOPED_TRACE(staging);
     OutageWriter outage(200ms);
@@ -144,7 +144,7 @@ TEST(DirectWriterTest, VersityAutomaticMergeWaitsOutAnOutage) {
 }
 
 TEST(DirectWriterTest, VersityMergeOutputFailuresHoldOrPark) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   enum Failure { PART, SMALL_PUT, COMPLETE_UNPROVEN, COMPLETE_PROVEN, DENIED, FORCED };
   for (auto failure : {PART, SMALL_PUT, COMPLETE_UNPROVEN, COMPLETE_PROVEN, DENIED, FORCED}) {
     SCOPED_TRACE(failure);
@@ -312,7 +312,7 @@ TEST(DirectWriterTest, LocalCloseDuringAutomaticRamRetry) {
 }
 
 TEST(DirectWriterTest, VersityCloseDuringAutomaticRamRetry) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   ColdMergeBucket bucket;
   Temp scratch;
   LuxirNode writer(bucket.config(scratch, 64 * MiB, 4 * MiB), Mode::PULL);
@@ -321,7 +321,7 @@ TEST(DirectWriterTest, VersityCloseDuringAutomaticRamRetry) {
 }
 
 TEST(DirectWriterTest, VersityBusyStagingDefersAutomaticButForcedUsesCache) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   ColdMergeBucket bucket;
   Temp warm, cold;
   uint64_t allowance = 0;
@@ -361,7 +361,7 @@ TEST(DirectWriterTest, VersityBusyStagingDefersAutomaticButForcedUsesCache) {
 }
 
 TEST(DirectWriterTest, VersityStagingSpaceFallbackAndStrandedCleanup) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   ColdMergeBucket bucket;
   Temp warm, scratch;
   uint64_t mainBytes = 0, otherBytes = 0;
@@ -422,7 +422,7 @@ TEST(DirectWriterTest, VersityStagingSpaceFallbackAndStrandedCleanup) {
 }
 
 TEST(DirectWriterTest, VersityStagingUnwindReturnsCopyRamAndScratch) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   int sink = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
   ASSERT_GE(sink, 0);
   auto closeSink = scope_guard([&] { ::close(sink); });
@@ -470,7 +470,7 @@ TEST(DirectWriterTest, VersityStagingUnwindReturnsCopyRamAndScratch) {
 }
 
 TEST(DirectWriterTest, VersityStageRejectsExpiryAndCorruptionWithoutCacheFallback) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   ColdMergeBucket bucket;
   Temp scratch;
   LuxirNode writer(bucket.config(scratch, 64 * MiB, 4 * MiB), Mode::PULL);
@@ -505,7 +505,7 @@ TEST(DirectWriterTest, VersityStageRejectsExpiryAndCorruptionWithoutCacheFallbac
 }
 
 TEST(DirectWriterTest, VersityTakeoverDuringStageDrainsTheCopy) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   ColdMergeBucket bucket;
   Temp scratch, replacement;
   LuxirNode writer(bucket.config(scratch, 64 * MiB, 4 * MiB), Mode::PULL);
@@ -541,7 +541,7 @@ TEST(DirectWriterTest, VersityTakeoverDuringStageDrainsTheCopy) {
 }
 
 TEST(DirectWriterTest, VersityStagesUncommittedNestedInputsAndCarriesLateDeletes) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   for (bool all : {false, true}) {
     SCOPED_TRACE(all);
     ColdMergeBucket bucket;

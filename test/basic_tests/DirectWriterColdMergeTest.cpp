@@ -109,7 +109,7 @@ std::vector<Doc> mergedRows(LuxirNode& node, bool knn) {
 }
 
 TEST(DirectWriterTest, VersityColdMergeMatchesFilesystem) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   ColdMergeBucket bucket;
   Temp warmScratch, coldScratch, localScratch;
   InputInventory inputs;
@@ -165,7 +165,7 @@ TEST(DirectWriterTest, VersityColdMergeMatchesFilesystem) {
 }
 
 TEST(DirectWriterTest, VersityCacheLimitedMergeWaitsForInputChange) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   ColdMergeBucket bucket;
   Temp warm, cold, smallerAllowance, larger;
   InputInventory inputs;

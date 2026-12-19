@@ -94,6 +94,16 @@ tools/affected-tests --list     # just list the selected test files
 ./build/gcc-debug-asan/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
 ```
 
+The object store tests skip unless a local S3 server is configured. Start one
+in a container (versitygw by default, or `rustfs`), run with its environment,
+and stop it:
+
+```bash
+T=$(mktemp -d); tools/s3-test-server start $T > $T.env    # or: start $T rustfs
+(. $T.env; ./build/gcc-debug/bin/luxir_test --gtest_brief=1 --gtest_print_time=0)
+tools/s3-test-server stop $T; rm -rf $T $T.env
+```
+
 ## Code Conventions
 
 - C-style casts for numeric values

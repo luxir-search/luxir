@@ -36,7 +36,7 @@ protected:
   std::string data = std::string(objectSinglePutBytes, 'a') + "second part";
 
   void SetUp() override {
-    if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+    if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
     options = testS3Options();
     if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the proxy needs an HTTP origin";
     origin = std::make_unique<S3ObjectStore>(options);

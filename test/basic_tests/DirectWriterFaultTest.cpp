@@ -148,12 +148,12 @@ void verifyReplyLoss(S3FaultProxy::Fault fault, std::initializer_list<Write> poi
 }
 
 TEST(DirectWriterTest, VersityLostAppliedReplies) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   verifyReplyLoss(S3FaultProxy::LOSE_REPLY, {Write::SEGMENT, Write::MANIFEST, Write::STATE});
 }
 
 TEST(DirectWriterTest, VersityDroppedCommitWrites) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   verifyReplyLoss(S3FaultProxy::CLOSE_BEFORE_REPLY, {Write::SEGMENT, Write::MANIFEST, Write::STATE});
   verifyReplyLoss(S3FaultProxy::RESPONSE, {Write::SEGMENT});
 
@@ -177,7 +177,7 @@ TEST(DirectWriterTest, VersityDroppedCommitWrites) {
 }
 
 TEST(DirectWriterTest, VersityLateManifestCannotReplaceLaterCommit) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   Versity bucket;
   Temp scratch;
   LuxirNode writer(bucket.writer(scratch), Mode::PULL);
@@ -206,7 +206,7 @@ TEST(DirectWriterTest, VersityLateManifestCannotReplaceLaterCommit) {
 }
 
 TEST(DirectWriterTest, VersityLateStateAgainstAClaim) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   for (bool claimFirst : {false, true}) {
     SCOPED_TRACE(claimFirst);
     Versity bucket;
@@ -237,7 +237,7 @@ TEST(DirectWriterTest, VersityLateStateAgainstAClaim) {
 }
 
 TEST(DirectWriterTest, VersityCrashAtPublicationBoundaries) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   enum Boundary { BEFORE_MANIFEST, BEFORE_STATE, AFTER_STATE, MERGE, BITMAP };
   if (const char* role = TestProcess::role()) {
     auto args = std::string_view(role);
@@ -336,7 +336,7 @@ TEST(DirectWriterTest, VersityCrashAtPublicationBoundaries) {
 }
 
 TEST(DirectWriterTest, VersityAutomaticFlushWaitsForBucket) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   enum Outcome { RESUME, FAIL, TAKEOVER };
   for (auto outcome : {RESUME, FAIL, TAKEOVER}) {
     SCOPED_TRACE(outcome);
@@ -401,7 +401,7 @@ TEST(DirectWriterTest, VersityAutomaticFlushWaitsForBucket) {
 }
 
 TEST(DirectWriterTest, VersityUploadAgeFlushesIdleInverterWithoutPublishing) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   for (bool trickle : {false, true}) {
     SCOPED_TRACE(trickle);
     Versity bucket;
@@ -468,7 +468,7 @@ TEST(DirectWriterTest, VersityUploadAgeFlushesIdleInverterWithoutPublishing) {
 }
 
 TEST(DirectWriterTest, VersityPressureRespectsIdleFlushRetryAfterRefusalAndThrow) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   using Clock = DeadlineScheduler::Clock;
   Versity bucket;
   Temp scratch;
@@ -526,7 +526,7 @@ TEST(DirectWriterTest, VersityPressureRespectsIdleFlushRetryAfterRefusalAndThrow
 }
 
 TEST(DirectWriterTest, VersityUploadAgeFlushesBusyInverterOnRelease) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   Versity bucket;
   Temp scratch;
   auto config = bucket.multipartWriter(scratch);
@@ -563,7 +563,7 @@ TEST(DirectWriterTest, VersityUploadAgeFlushesBusyInverterOnRelease) {
 }
 
 TEST(DirectWriterTest, VersityIdlePartFailureFencesAcknowledgedAdd) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   Versity bucket;
   Temp scratch, restarted;
   CommitId durable;
@@ -598,7 +598,7 @@ TEST(DirectWriterTest, VersityIdlePartFailureFencesAcknowledgedAdd) {
 }
 
 TEST(DirectWriterTest, VersityBeginFailureAfterAnAcknowledgedBatch) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   for (bool exhausted : {false, true}) {
     SCOPED_TRACE(exhausted);
     Versity bucket;
@@ -645,7 +645,7 @@ TEST(DirectWriterTest, VersityBeginFailureAfterAnAcknowledgedBatch) {
 }
 
 TEST(DirectWriterTest, VersityTakeoverAbortsAnActivePart) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   Versity bucket;
   Temp scratch, next;
   LuxirNode writer(bucket.multipartWriter(scratch), Mode::PULL);
@@ -681,7 +681,7 @@ TEST(DirectWriterTest, VersityTakeoverAbortsAnActivePart) {
 }
 
 TEST(DirectWriterTest, VersityTakeoverDiscardsBusyInverterAfterSweep) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   Versity bucket;
   Temp scratch, next;
   LuxirNode writer(bucket.multipartWriter(scratch), Mode::PULL);
@@ -739,7 +739,7 @@ TEST(DirectWriterTest, VersityTakeoverDiscardsBusyInverterAfterSweep) {
 }
 
 TEST(DirectWriterTest, VersityCrashDuringAndAfterMultipart) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   if (const char* role = TestProcess::role()) {
     auto args = std::string_view(role);
     auto split = args.find('|');
@@ -814,7 +814,7 @@ TEST(DirectWriterTest, VersityCrashDuringAndAfterMultipart) {
 }
 
 TEST(DirectWriterTest, VersitySameIdTakeoverWhilePublishing) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   for (auto [point, fault] : {std::pair(Write::MANIFEST, S3FaultProxy::DELAY_AND_DROP),
                              std::pair(Write::MANIFEST, S3FaultProxy::DELAY),
                              std::pair(Write::STATE, S3FaultProxy::DELAY)}) {
@@ -863,7 +863,7 @@ TEST(DirectWriterTest, VersitySameIdTakeoverWhilePublishing) {
 }
 
 TEST(DirectWriterTest, VersityLateBitmapCannotReplaceRetry) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   Versity bucket;
   Temp scratch, restarted;
   auto writer = std::make_unique<LuxirNode>(bucket.writer(scratch), Mode::PULL);

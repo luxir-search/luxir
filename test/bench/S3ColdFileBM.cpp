@@ -3,7 +3,7 @@
 
 // Measurement-only: one file read whole and cold through the range cache from S3, with the fault
 // proxy adding LUXIR_BENCH_S3_DELAY_MS (30 by default) to every request. Needs the variables that
-// tools/versitygw-test prints, and skips without them. Reports the range requests, the most of them
+// tools/s3-test-server prints, and skips without them. Reports the range requests, the most of them
 // in flight at once, and the waves those make.
 
 #include "bench/luxir_bench.h"
@@ -33,7 +33,7 @@ void BM_S3ColdFile(benchmark::State& state) {
   if (auto region = env("AWS_REGION"); !region.empty()) options.region = region;
   options.pathStyle = true;
   if (!options.endpoint.starts_with("http://") || options.bucket.empty() || env("AWS_ACCESS_KEY_ID").empty()) {
-    state.SkipWithMessage("needs an HTTP S3 fixture: see tools/versitygw-test");
+    state.SkipWithMessage("needs an HTTP S3 fixture: see tools/s3-test-server");
     return;
   }
   auto delay = std::chrono::milliseconds(env("LUXIR_BENCH_S3_DELAY_MS").empty() ? 30 : std::stoi(env("LUXIR_BENCH_S3_DELAY_MS")));

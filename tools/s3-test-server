@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Starts a local S3 server in a container for the bucket tests and prints the
+# environment they read (source it), or stops that server.
+#   tools/s3-test-server start STATE_DIRECTORY [versitygw|rustfs]
+#   tools/s3-test-server stop STATE_DIRECTORY
+set -euo pipefail
+umask 077
+
+usage() {
+  printf 'usage: %s start STATE_DIRECTORY [versitygw|rustfs]\n       %s stop STATE_DIRECTORY\n' "$0" "$0" >&2
+  exit 2
+}
+[[ $# -ge 2 ]] || usage
+state=$(realpath -m -- "$2")
+cid="$state/container"
+if [[ $1 == stop && $# == 2 ]]; then
+  if [[ -f $cid ]]; then docker stop "$(cat "$cid")" >/dev/null; unlink "$cid"; fi
+  exit
+fi
+[[ $1 == start && $# -le 3 ]] || usage
+
+server=${3:-versitygw}
+access=$(openssl rand -hex 12)
+secret=$(openssl rand -hex 24)
+case $server in
+  versitygw)
+    image=versity/versitygw@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158
+    port=7070
+    export ROOT_ACCESS_KEY=$access ROOT_SECRET_KEY=$secret
+    run=(-e ROOT_ACCESS_KEY -e ROOT_SECRET_KEY "$image" --port ":$port" --keep-alive posix /data)
+    ;;
+  rustfs)
+    image=rustfs/rustfs@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
+    port=9000
+    mkdir -p -- "$state/logs"
+    export RUSTFS_ACCESS_KEY=$access RUSTFS_SECRET_KEY=$secret
+    run=(-e RUSTFS_ACCESS_KEY -e RUSTFS_SECRET_KEY -e RUSTFS_CONSOLE_ENABLE=false -v "$state/logs:/logs" "$image")
+    ;;
+  *) usage ;;
+esac
+
+mkdir -p -- "$state/data"
+if [[ -e $cid ]]; then
+  printf 'A container is already recorded in %s\n' "$state" >&2
+  exit 1
+fi
+bucket="luxir-tests-$(openssl rand -hex 6)"
+cleanup() {
+  if [[ -f $cid ]]; then docker stop "$(cat "$cid")" >/dev/null || true; unlink "$cid"; fi
+}
+trap cleanup EXIT
+docker run --rm --detach --cidfile "$cid" --user "$(id -u):$(id -g)" \
+  -p "127.0.0.1::$port" -v "$state/data:/data" "${run[@]}" >/dev/null
+endpoint="http://$(docker port "$(cat "$cid")" "$port/tcp")"
+for ((i=0; i<100; ++i)); do
+  code=$(curl --silent --noproxy '*' --max-time 2 -o /dev/null -w '%{http_code}' \
+    --aws-sigv4 'aws:amz:us-east-1:s3' --user "$access:$secret" \
+    --request PUT --data-binary '' "$endpoint/$bucket") || true
+  if [[ $code == 200 ]]; then
+    trap - EXIT
+    printf 'export LUXIR_TEST_S3_ENDPOINT=%q LUXIR_TEST_S3_BUCKET=%q\n' "$endpoint" "$bucket"
+    printf 'export AWS_ACCESS_KEY_ID=%q AWS_SECRET_ACCESS_KEY=%q\n' "$access" "$secret"
+    printf 'unset AWS_SESSION_TOKEN\n'
+    exit
+  fi
+  sleep 0.1
+done
+printf 'Unable to create the test bucket in %s (HTTP %s)\n' "$server" "$code" >&2
+exit 1

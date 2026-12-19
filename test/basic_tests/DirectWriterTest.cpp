@@ -77,7 +77,7 @@ TEST(DirectWriterTest, WriterDestructionAfterItsDirectoryExpires) {
 }
 
 TEST(DirectWriterTest, VersityFileExtentsAndCursorContracts) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   Temp scratch;
   auto options = testS3Options();
   S3FaultProxy proxy(options.endpoint);
@@ -189,7 +189,7 @@ TEST(DirectWriterTest, FinalRamAppendDoesNotAllocateAnotherTail) {
 }
 
 TEST(DirectWriterTest, VersityAbandonAndStopCancelActiveFiles) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   Temp scratch;
   auto options = testS3Options();
   S3FaultProxy proxy(options.endpoint);
@@ -225,7 +225,7 @@ TEST(DirectWriterTest, VersityAbandonAndStopCancelActiveFiles) {
 }
 
 TEST(DirectWriterTest, VersityAbandonPrefixCancelsSiblingsAndLeavesOtherFiles) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   Temp scratch;
   auto options = testS3Options();
   S3ObjectStore origin(options);
@@ -329,7 +329,7 @@ TEST(DirectWriterTest, RejectedIdleMultipartFlushKeepsAcknowledgedRows) {
 }
 
 TEST(DirectWriterTest, VersityMultipartFlushAndMergeWithOneFreePartSlot) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   Temp scratch, localScratch;
   auto options = testS3Options();
   S3ObjectStore origin(options);
@@ -454,7 +454,7 @@ TEST(DirectWriterTest, VersityMultipartFlushAndMergeWithOneFreePartSlot) {
 }
 
 TEST(DirectWriterTest, VersityMultipartPartFailureDiscardsAddAndKeepsMergeInputs) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   Temp scratch;
   auto options = testS3Options();
   S3ObjectStore origin(options);
@@ -909,7 +909,7 @@ TEST(DirectWriterTest, RetirementRefusesLeasesDuringDeleteAndRetryDelay) {
 }
 
 TEST(DirectWriterTest, VersityRetirementRetriesLostDeleteReply) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   auto options = testS3Options();
   S3ObjectStore origin(options);
   auto key = "direct-retired-" + newUuid();
@@ -943,7 +943,7 @@ TEST(DirectWriterTest, RetirementCountsDroppedHints) {
 }
 
 TEST(DirectWriterTest, VersityCommitRestartAndFence) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   auto options = testS3Options();
   S3ObjectStore store(options);
   auto prefix = "luxir-direct-" + newUuid() + '/';
