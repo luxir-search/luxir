@@ -1098,9 +1098,19 @@ public:
           bound.term = std::string(canonical.terms()[0]);
         } else {
           bound.value = canonical.numerics()[0];
-          // A FLOAT histogram keys by double bits.
+          // A FLOAT histogram keys by the double lower bound it emitted. The
+          // field's canonical form rounds to float, which can sort the bound
+          // before the very bucket it names, so read the double as sent.
           if (sources[i].doubleKeys() && sources[i].type == FieldType::FLOAT) {
-            bound.value = doubleToSortableInt64((double)sortableInt32ToFloat((int32_t)bound.value));
+            double key = components[i]->visit([&](const auto& viewed) {
+              const auto& value = viewed[0];
+              if constexpr (std::is_same_v<std::decay_t<decltype(value)>, api::Val>) {
+                return coerce::toDouble(value, sources[i].field);
+              } else {
+                return coerce::toDouble(coerce::scalarVal(value), sources[i].field);
+              }
+            });
+            bound.value = doubleToSortableInt64(key);
           }
         }
       }

@@ -355,6 +355,26 @@ TEST_F(FacetOrderTest, compositePagesCoverEveryTuple) {
   }
 }
 
+// A FLOAT histogram keys by the double lower bound: 0.75 lands in
+// 7 * 0.1 = 0.7000000000000001, which rounds below itself as a float. Sent
+// back as `after`, it must still resume past that bucket.
+TEST_F(FacetOrderTest, compositeFloatHistogramPagesPastEachBucket) {
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "f1", "p_f", 0.75), flatdoc("id", "f2", "p_f", 0.85),
+                               flatdoc("id", "f3", "p_f", 0.35)}, UpdateMessage::COMMIT).success);
+  const std::string sources = R"("sources":[{"field":"p_f","interval":0.1}])";
+  auto everything = ok(R"({"limit":-1,)" + sources + "}");
+  ASSERT_EQ(3u, everything.size());
+  Buckets paged;
+  std::string after;
+  for (int round = 0; round < 6; round++) {
+    auto page = ok(R"({"limit":1,)" + sources + after + "}");
+    if (page.empty()) break;
+    paged.insert(paged.end(), page.begin(), page.end());
+    after = R"(,"after":[)" + page.back().first + "]";
+  }
+  EXPECT_EQ(everything, paged);
+}
+
 TEST_F(FacetOrderTest, compositeSubOpsAndErrors) {
   auto req = localReq(helper.getSearchEngine());
   parseQueryRequest(R"j({"ops":{"f":{"field_facet":{"limit":2,"sources":[{"field":"cat_s"},{"field":"n_i"}],
