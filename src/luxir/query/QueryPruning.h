@@ -54,6 +54,14 @@ public:
   // Tests seek each term whose statistics lookup the catalog would skip and fail on a hit.
   static inline bool verifyTermAbsenceForTests = false;
 
+  // How a root's membership starts. A term root on cached images skips the catalog walk: its read
+  // resolver applies the same field record and term bounds to each segment, with no read, and the
+  // weight's proof takes the absences from it.
+  static InitialProof rootProof(const Query& query, const Query::PlanningContext& planning) noexcept {
+    return query.getKind() == QueryKind::TERM && planning.topReader.hasCachedBaseImages()
+        ? InitialProof::EXACT_TERMS : InitialProof::CATALOG;
+  }
+
   // The segments where `query`'s header proofs allow a match, deletes
   // ignored, by ordinal, memoized for the request. A segment outside it holds
   // no document matching `query`, deleted or not, so its cached membership
