@@ -40,6 +40,7 @@
 #include "luxir/server/CommitWaits.h"
 #include "luxir/server/DocRequests.h"
 #include "luxir/util/ApiError.h"
+#include "luxir/util/ErrorLog.h"
 #include "luxir/server/Tls.h"
 #include "RpcStatus.h"
 #include "ProtoUpdateMessage.h"
@@ -91,99 +92,124 @@ std::shared_ptr<grpc::ServerCredentials> serverCredentials(const luxir::TlsConfi
 
 }  // namespace
 
-void luxir::GRPCServer::run() {
-  nameThisThread("luxir_grpc_main");
-
-  // requestedPort 0 picks a free port (tests); the actual port is stored in
-  // serverPort.
-  std::string server_address = bindHost + ":" + std::to_string(requestedPort);
-
-  std::shared_ptr<grpc::ServerCredentials> credentials;
+bool luxir::GRPCServer::run() {
+  // Until the worker latches are released, a failure must release them so
+  // waitForStart() and the started workers do not wait forever.
+  bool released = false;
   try {
-    credentials = serverCredentials(tls);
-  } catch (const std::exception& e) {
-    LOG_ERROR("GRPCServer: {}", e.what());
+    nameThisThread("luxir_grpc_main");
+
+    // requestedPort 0 picks a free port (tests); the actual port is stored in
+    // serverPort.
+    std::string server_address = bindHost + ":" + std::to_string(requestedPort);
+
+    std::shared_ptr<grpc::ServerCredentials> credentials;
+    try {
+      credentials = serverCredentials(tls);
+    } catch (const std::exception& e) {
+      LOG_ERROR("GRPCServer: {}", e.what());
+      startupFailed.store(true);
+      released = true;
+      startLatch.count_down();
+      startLatchThreads.count_down(nthreads);
+      return false;
+    }
+
+    registerLuxirDescriptors();
+    grpc::EnableDefaultHealthCheckService(true);
+    // Process-wide: once registered, every server built afterwards serves it.
+    if (luxirNode.getConfig().server.grpc.reflection) grpc::reflection::InitProtoReflectionServerBuilderPlugin();
+    grpc::ServerBuilder builder;
+    // There is no authentication: TLS (when configured) protects the transport,
+    // and the admin service lives on its own listener so it can be firewalled.
+    builder.AddListeningPort(server_address, credentials, &serverPort);
+
+    // gRPC's own default (4 MiB) is far below the HTTP buffered-body limit and
+    // rejects ordinary update batches.  The send size stays at gRPC's default
+    // (unlimited): search replies are streamed in bounded batches.
+    const auto& config = luxirNode.getConfig();
+    int64_t maxReceive = config.server.grpc.max_receive_message_size > 0
+                             ? config.server.grpc.max_receive_message_size
+                             : config.ingest.max_request_body;
+    maxReceive = std::clamp<int64_t>(maxReceive, 1, std::numeric_limits<int>::max());
+    builder.SetMaxReceiveMessageSize((int)maxReceive);
+
+    // Transport-level bounds, below update admission: calls per connection,
+    // and the memory gRPC's own buffers may take across connections.
+    const auto& grpcConfig = config.server.grpc;
+    if (grpcConfig.max_concurrent_streams > 0) {
+      builder.AddChannelArgument(GRPC_ARG_MAX_CONCURRENT_STREAMS,
+          (int)std::min<int64_t>(grpcConfig.max_concurrent_streams, std::numeric_limits<int>::max()));
+    }
+    if (grpcConfig.resource_quota_mb > 0) {
+      grpc::ResourceQuota quota("luxir_grpc");
+      quota.Resize((size_t)grpcConfig.resource_quota_mb * 1024 * 1024);
+      builder.SetResourceQuota(quota);
+    }
+
+    // One generic service handles every method as raw bytes; dispatch is by RPC
+    // path inside GenericCallData.  registerLuxirDescriptors() makes describe and
+    // FileContainingSymbol work through the generated descriptor pool.  TODO:
+    // add a descriptor-backed reflection service for ListServices, since the
+    // stock plugin lists registered typed services and generic service leaves it
+    // empty.
+    builder.RegisterAsyncGenericService(&genericService);
+
+    threadInfos.reserve(nthreads);
+
+    // Give each thread a completion queue, but don't let them use it
+    // before the server starts (implemented with startLatch)
+    for (int i=0; i<nthreads; i++) {
+      threadInfos.emplace_back();
+      threadInfos.back().threadno = i;
+      threadInfos.back().cq = builder.AddCompletionQueue(); // each thread gets it's own completion queue
+    }
+
+    this->server = builder.BuildAndStart();
+    if (!server) {
+      LOG_ERROR("GRPCServer failed to listen on {}", server_address);
+      startupFailed.store(true);
+      released = true;
+      startLatch.count_down();
+      startLatchThreads.count_down(nthreads);
+      return false;
+    }
+    LOG_INFO("GRPCServer listening on {}:{} ({}{}, max receive message size {} bytes)",
+             bindHost, serverPort, listenerRoleName(role), tls.enabled() ? ", TLS" : "", maxReceive);
+
+    threads.reserve(nthreads);
+    for (int i=0; i<nthreads; i++) {
+      Signal::emit("grpcWorkerStart", &i);
+      threads.emplace_back([this,i]{ this->runThread(threadInfos[i]); });
+    }
+
+    // inform everyone that the server is up and running
     startLatch.count_down();
-    startLatchThreads.count_down(nthreads);
-    return;
+    released = true;
+    startLatchThreads.wait();
+    // A worker that failed to arm its acceptors leaves its queue unserved.
+    if (startupFailed.load()) { shutdown(); return false; }
+    // At this point the completion queues have all been created, but runThread() may not have continued (hence we have
+    // not requested to the completion queue to handle certain messages.) If a client request comes in, it will still
+    // wait to be handled (and then will be handled correctly.)  This was tested manually by adding a long sleep
+    // in runThread() before requesting calls.
+
+    // Wait for the server to shutdown. Note that some other thread must be
+    // responsible for shutting down the server for this call to ever return.
+    server->Wait();
+    GRPC_DEBUG("server->Wait() returned!");
+    return true;
+  } catch (...) {
+    logCurrentException({"grpc.start", {}, {}, {}});
+    startupFailed.store(true);
+    if (!released) {
+      // Workers not yet created will never count down for themselves.
+      startLatchThreads.count_down(nthreads - (std::ptrdiff_t)threads.size());
+      startLatch.count_down();
+    }
+    shutdown();
+    return false;
   }
-
-  registerLuxirDescriptors();
-  grpc::EnableDefaultHealthCheckService(true);
-  // Process-wide: once registered, every server built afterwards serves it.
-  if (luxirNode.getConfig().server.grpc.reflection) grpc::reflection::InitProtoReflectionServerBuilderPlugin();
-  grpc::ServerBuilder builder;
-  // There is no authentication: TLS (when configured) protects the transport,
-  // and the admin service lives on its own listener so it can be firewalled.
-  builder.AddListeningPort(server_address, credentials, &serverPort);
-
-  // gRPC's own default (4 MiB) is far below the HTTP buffered-body limit and
-  // rejects ordinary update batches.  The send size stays at gRPC's default
-  // (unlimited): search replies are streamed in bounded batches.
-  const auto& config = luxirNode.getConfig();
-  int64_t maxReceive = config.server.grpc.max_receive_message_size > 0
-                           ? config.server.grpc.max_receive_message_size
-                           : config.ingest.max_request_body;
-  maxReceive = std::clamp<int64_t>(maxReceive, 1, std::numeric_limits<int>::max());
-  builder.SetMaxReceiveMessageSize((int)maxReceive);
-
-  // Transport-level bounds, below update admission: calls per connection,
-  // and the memory gRPC's own buffers may take across connections.
-  const auto& grpcConfig = config.server.grpc;
-  if (grpcConfig.max_concurrent_streams > 0) {
-    builder.AddChannelArgument(GRPC_ARG_MAX_CONCURRENT_STREAMS,
-        (int)std::min<int64_t>(grpcConfig.max_concurrent_streams, std::numeric_limits<int>::max()));
-  }
-  if (grpcConfig.resource_quota_mb > 0) {
-    grpc::ResourceQuota quota("luxir_grpc");
-    quota.Resize((size_t)grpcConfig.resource_quota_mb * 1024 * 1024);
-    builder.SetResourceQuota(quota);
-  }
-
-  // One generic service handles every method as raw bytes; dispatch is by RPC
-  // path inside GenericCallData.  registerLuxirDescriptors() makes describe and
-  // FileContainingSymbol work through the generated descriptor pool.  TODO:
-  // add a descriptor-backed reflection service for ListServices, since the
-  // stock plugin lists registered typed services and generic service leaves it
-  // empty.
-  builder.RegisterAsyncGenericService(&genericService);
-
-  threadInfos.reserve(nthreads);
-
-  // Give each thread a completion queue, but don't let them use it
-  // before the server starts (implemented with startLatch)
-  for (int i=0; i<nthreads; i++) {
-    threadInfos.emplace_back();
-    threadInfos.back().threadno = i;
-    threadInfos.back().cq = builder.AddCompletionQueue(); // each thread gets it's own completion queue
-  }
-
-  this->server = builder.BuildAndStart();
-  if (!server) {
-    LOG_ERROR("GRPCServer failed to listen on {}", server_address);
-    startLatch.count_down();
-    startLatchThreads.count_down(nthreads);
-    return;
-  }
-  LOG_INFO("GRPCServer listening on {}:{} ({}{}, max receive message size {} bytes)",
-           bindHost, serverPort, listenerRoleName(role), tls.enabled() ? ", TLS" : "", maxReceive);
-
-  threads.reserve(nthreads);
-  for (int i=0; i<nthreads; i++) {
-    threads.emplace_back([this,i]{ this->runThread(threadInfos[i]); });
-  }
-
-  // inform everyone that the server is up and running
-  startLatch.count_down();
-  // At this point the completion queues have all been created, but runThread() may not have continued (hence we have
-  // not requested to the completion queue to handle certain messages.) If a client request comes in, it will still
-  // wait to be handled (and then will be handled correctly.)  This was tested manually by adding a long sleep
-  // in runThread() before requesting calls.
-
-  // Wait for the server to shutdown. Note that some other thread must be
-  // responsible for shutting down the server for this call to ever return.
-  server->Wait();
-  GRPC_DEBUG("server->Wait() returned!");
 }
 
 
@@ -326,7 +352,7 @@ static bool parseRequest(grpc::ByteBuffer& buf, HppRequestState<Message>& state,
   const size_t payloadSize = state.wire.size() - luxir::api::PADDED_PROTO_INPUT_BYTES;
   std::span<const std::byte> payload(state.wire.data(), payloadSize);
   if (!luxir::api::decode(state.proto, payload, state.resource)) {
-    LOG_ERROR("{}: failed to parse request", method);
+    LOG_WARN("{}: failed to parse request", method);
     return false;
   }
   return true;
@@ -361,6 +387,8 @@ static grpc::ByteBuffer serializeToByteBuffer(const Message& msg) {
 // post-write callback. A unary RPC is just a stream with one read + one write.
 class GenericCallData : public CallData {
 public:
+  // The status of last resort when even building an error status fails.
+  grpc::Status emergencyStatus{grpc::StatusCode::INTERNAL, "request failed"};
   MetricScope requestMetric;
   std::atomic<int> metricErrorKind{-1};  // the first ErrorKind, or -1
   std::stop_source waitCancellation{std::nostopstate};
@@ -402,8 +430,10 @@ public:
   // hands evaluation to this call's cq thread, the only thread allowed to
   // initiate Finish (a Finish initiated elsewhere could race the FINISH
   // completion deleting this object).  While engaged, Finish is held off so
-  // the in-flight alarm tag can never dangle.
-  std::optional<grpc::Alarm> finishKick;
+  // the in-flight alarm tag can never dangle.  The alarm is reserved with the
+  // call, so a kick under memory pressure needs no allocation of its own.
+  grpc::Alarm finishAlarm;
+  bool finishKick = false;
 
   bool doneReceived = false;
   bool finishReceived = false;
@@ -478,10 +508,10 @@ public:
   void kickFinish() noexcept {
     if (finishSent || finishKick) return;
     try {
-      finishKick.emplace();
-      finishKick->Set(threadInfo.cq.get(), gpr_now(GPR_CLOCK_MONOTONIC), make_tag(KICK));
+      finishKick = true;
+      finishAlarm.Set(threadInfo.cq.get(), gpr_now(GPR_CLOCK_MONOTONIC), make_tag(KICK));
     } catch (...) {
-      finishKick.reset();
+      finishKick = false;
       LOG_ERROR("gRPC finish notification failed");
     }
   }
@@ -658,6 +688,53 @@ public:
     pending.clear();
   }
 
+  // Only inside a catch block, from any thread: logs the in-flight exception
+  // and ends the call with its classified status.  If even the status cannot
+  // be built, the call ends with emergencyStatus; if ending it fails, it is
+  // cancelled.
+  void failCurrentException(int32_t finishCount = 1, ErrorContext context = {}) noexcept {
+    context.operation = genericCtx.method();
+    logCurrentException(context);
+    grpc::Status status;
+    try {
+      auto info = currentExceptionInfo(ErrorKind::INTERNAL);
+      metricError(info.kind);
+      status = grpcStatus(info);
+    } catch (...) {
+      metricError(ErrorKind::INTERNAL);
+      const std::lock_guard<std::mutex> lock(mutex);
+      status = std::move(emergencyStatus);
+    }
+    try { finishWithError(std::move(status), finishCount); }
+    catch (...) { genericCtx.TryCancel(); }
+  }
+
+  // Runs `fn` on `executor` (the task arena or the control executor).  The
+  // callback keeps ownership of the completion until the enqueue succeeds;
+  // if it fails, `fn` runs inline, which gRPC replies support from any
+  // thread.  A throw from `fn` ends the call instead of escaping.
+  template<class Executor, class F>
+  void enqueueCompletion(Executor& executor, F fn) noexcept {
+    // task_arena::enqueue runs a const functor; `mutable` keeps one that
+    // changes its own captures callable.
+    struct Task {
+      GenericCallData* call;
+      mutable F fn;
+      void operator()() const noexcept {
+        try { fn(); } catch (...) { call->failCurrentException(); }
+      }
+    };
+    std::optional<Task> completion;
+    try {
+      completion.emplace(Task{this, std::move(fn)});
+      Signal::emit("grpcCompletionEnqueue");
+      executor.enqueue(*completion);  // copies; completion stays valid if this throws
+    } catch (...) {
+      if (completion) (*completion)();
+      else failCurrentException();
+    }
+  }
+
   // Must not throw: callers run inside cq event handlers (runThread has no
   // catch), and a lost resume strands its request forever - so an enqueue
   // allocation failure falls back to running the resume inline.
@@ -704,105 +781,112 @@ public:
     delete this;
   }
 
-  virtual void proceed(bool ok, uint32_t tag) override {
-    switch (tag) {
-      case CONNECT:
-        if (!ok) { delete this; break; }
-        // re-arm a fresh acceptor before doing any work
-        createNew();
-        methodEntry = lookupMethod(genericCtx.method());
-        requestMetric.begin(*server.getLuxirNode().metrics, metricActivity(MetricTransport::GRPC,
-            methodEntry ? methodEntry->operation : MetricOperation::OTHER));
-        if (methodEntry == nullptr) {
-          metricError(ErrorKind::NOT_FOUND);
-          LOG_ERROR("gRPC: no handler for method '{}'", genericCtx.method());
-          readsDone = true;
-          finishSent = true;
-          readerWriter.Finish(grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "unknown method"), make_tag(FINISH));
-          break;
-        }
-        if (methodEntry->listener != ListenerRole::ALL && server.getRole() != ListenerRole::ALL &&
-            methodEntry->listener != server.getRole()) {
-          metricError(ErrorKind::NOT_FOUND);
-          readsDone = true;
-          finishSent = true;
-          readerWriter.Finish(grpc::Status(grpc::StatusCode::UNIMPLEMENTED,
-                                           genericCtx.method() + " is served on the " +
-                                               listenerRoleName(methodEntry->listener) + " listener"),
-                              make_tag(FINISH));
-          break;
-        }
-        if (methodEntry->mutating && server.getLuxirNode().readOnly()) {
-          metricError(ErrorKind::FAILED_PRECONDITION);
-          readsDone = true;
-          finishSent = true;
-          readerWriter.Finish(
-              grpcStatus({ErrorKind::FAILED_PRECONDITION, "read_only",
-                          "node is read-only (--read-only): " + genericCtx.method() +
-                              " is not allowed"}),
-              make_tag(FINISH));
-          break;
-        }
-        {
-          // A new update stream waits for room like the next message would.
-          const std::lock_guard<std::mutex> lock(mutex);
-          if (!mayReadNext()) { rearmPending = true; break; }
-          readRequest();
-        }
-        break;
-      case READ: {
-        bool discard;
-        {
-          const std::lock_guard<std::mutex> lock(mutex);
-          readOutstanding = false;
-          if (!ok) readsDone = true;
-          discard = readsDone || finishSent;
-          if (discard) maybeSendFinish();
-          // A response may arrive from another thread before handle returns.
-          else responsesExpected++;
-        }
-        if (discard) { deleteIfFinished(); break; }
-        server.getLuxirNode().metrics->add(MetricTransportCounter::RECEIVED_BYTES, MetricTransport::GRPC, readBuf.Length());
-        methodEntry->handle(*this, readBuf);
-        {
-          const std::lock_guard<std::mutex> lock(mutex);
-          if (readsDone || finishSent) break;
-          if (requestActive || !mayReadNext()) {
-            // Async request still running (or paused on flow control): defer
-            // the next READ to its completion so pipelined requests on this
-            // stream execute, and respond, in order.  An update stream past
-            // its window or the node's admission defers it the same way.
-            rearmPending = true;
+  virtual void proceed(bool ok, uint32_t tag) noexcept override {
+    // A handler that throws while dispatching still owes its response.
+    bool dispatching = false;
+    try {
+      switch (tag) {
+        case CONNECT:
+          if (!ok) { delete this; break; }
+          // re-arm a fresh acceptor before doing any work
+          createNew();
+          methodEntry = lookupMethod(genericCtx.method());
+          requestMetric.begin(*server.getLuxirNode().metrics, metricActivity(MetricTransport::GRPC,
+              methodEntry ? methodEntry->operation : MetricOperation::OTHER));
+          if (methodEntry == nullptr) {
+            metricError(ErrorKind::NOT_FOUND);
+            LOG_WARN("gRPC: no handler for method '{}'", genericCtx.method());
+            readsDone = true;
+            finishSent = true;
+            readerWriter.Finish(grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "unknown method"), make_tag(FINISH));
             break;
           }
-          readRequest();
+          if (methodEntry->listener != ListenerRole::ALL && server.getRole() != ListenerRole::ALL &&
+              methodEntry->listener != server.getRole()) {
+            metricError(ErrorKind::NOT_FOUND);
+            readsDone = true;
+            finishSent = true;
+            readerWriter.Finish(grpc::Status(grpc::StatusCode::UNIMPLEMENTED,
+                                             genericCtx.method() + " is served on the " +
+                                                 listenerRoleName(methodEntry->listener) + " listener"),
+                                make_tag(FINISH));
+            break;
+          }
+          if (methodEntry->mutating && server.getLuxirNode().readOnly()) {
+            metricError(ErrorKind::FAILED_PRECONDITION);
+            readsDone = true;
+            finishSent = true;
+            readerWriter.Finish(
+                grpcStatus({ErrorKind::FAILED_PRECONDITION, "read_only",
+                            "node is read-only (--read-only): " + genericCtx.method() +
+                                " is not allowed"}),
+                make_tag(FINISH));
+            break;
+          }
+          {
+            // A new update stream waits for room like the next message would.
+            const std::lock_guard<std::mutex> lock(mutex);
+            if (!mayReadNext()) { rearmPending = true; break; }
+            readRequest();
+          }
+          break;
+        case READ: {
+          bool discard;
+          {
+            const std::lock_guard<std::mutex> lock(mutex);
+            readOutstanding = false;
+            if (!ok) readsDone = true;
+            discard = readsDone || finishSent;
+            if (discard) maybeSendFinish();
+            // A response may arrive from another thread before handle returns.
+            else responsesExpected++;
+          }
+          if (discard) { deleteIfFinished(); break; }
+          server.getLuxirNode().metrics->add(MetricTransportCounter::RECEIVED_BYTES, MetricTransport::GRPC, readBuf.Length());
+          dispatching = true;
+          Signal::emit("grpcRequestDispatch");
+          methodEntry->handle(*this, readBuf);
+          dispatching = false;  // The handler now owns completion, possibly asynchronously.
+          {
+            const std::lock_guard<std::mutex> lock(mutex);
+            if (readsDone || finishSent) break;
+            if (requestActive || !mayReadNext()) {
+              // Async request still running (or paused on flow control): defer
+              // the next READ to its completion so pipelined requests on this
+              // stream execute, and respond, in order.  An update stream past
+              // its window or the node's admission defers it the same way.
+              rearmPending = true;
+              break;
+            }
+            readRequest();
+          }
+          break;
         }
-        break;
+        case WRITE:
+          writeFinished(ok);
+          break;
+        case KICK: {
+          // A non-cq thread requested a finish evaluation (ok is irrelevant -
+          // even a cancelled alarm must clear finishKick so Finish can proceed).
+          const std::lock_guard<std::mutex> lock(mutex);
+          finishKick = false;
+          maybeSendFinish();
+          break;
+        }
+        case DONE:
+          doneReceived = true;
+          if (genericCtx.IsCancelled()) waitCancellation.request_stop();
+          deleteIfFinished();
+          break;
+        case FINISH:
+          finishReceived = true;
+          deleteIfFinished();
+          break;
+        default:
+          LOG_ERROR("Unknown tag {} on generic call {}", tag, (void*)this);
+          break;
       }
-      case WRITE:
-        writeFinished(ok);
-        break;
-      case KICK: {
-        // A non-cq thread requested a finish evaluation (ok is irrelevant -
-        // even a cancelled alarm must clear finishKick so Finish can proceed).
-        const std::lock_guard<std::mutex> lock(mutex);
-        finishKick.reset();
-        maybeSendFinish();
-        break;
-      }
-      case DONE:
-        doneReceived = true;
-        if (genericCtx.IsCancelled()) waitCancellation.request_stop();
-        deleteIfFinished();
-        break;
-      case FINISH:
-        finishReceived = true;
-        deleteIfFinished();
-        break;
-      default:
-        LOG_ERROR("Unknown tag {} on generic call {}", tag, (void*)this);
-        break;
-    }
+    } catch (...) { failCurrentException(dispatching ? 1 : 0); }
   }
 };
 
@@ -815,12 +899,27 @@ static void finishWithError(GenericCallData& call, const ErrorInfo& info) {
   call.finishWithError(info);
 }
 
+// What a request names, for its failure's log line: whichever of tenant,
+// collection (or name) and request_id its message has.
+template<class Request>
+static ErrorContext requestContext(const Request& request) {
+  ErrorContext context;
+  if constexpr (requires { request.tenant; }) context.tenant = request.tenant;
+  if constexpr (requires { request.collection; }) context.collection = request.collection;
+  else if constexpr (requires { request.name; }) context.collection = request.name;
+  if constexpr (requires { request.request_id; }) context.requestId = request.request_id;
+  return context;
+}
+
 // Unary handlers run after request parsing, so an unclassified exception is
 // the engine's; the request-class failures they meet (collection resolution,
 // schema validation, read-only storage) are typed.
 static void finishWithException(GenericCallData& call, const std::exception& e,
-                                ErrorKind fallback = ErrorKind::INTERNAL) {
-  finishWithError(call, classifyException(e, fallback));
+                                ErrorContext context = {}) {
+  auto info = classifyException(e, ErrorKind::INTERNAL);
+  context.operation = call.genericCtx.method();
+  logError(info, context);
+  finishWithError(call, info);
 }
 
 
@@ -836,7 +935,9 @@ static std::chrono::steady_clock::time_point steadyDeadline(std::chrono::system_
 
 // Runs one parsed search on `call`. `keepAlive` owns anything else the
 // request's views borrow (a get-by-id request's ids and fields).
-static void dispatchSearch(GenericCallData& call, google::protobuf::Arena* arena,
+using OwnedArena = std::unique_ptr<google::protobuf::Arena, decltype(&releaseArena)>;
+
+static void dispatchSearch(GenericCallData& call, OwnedArena ownedArena,
                            std::unique_ptr<HppRequestState<SearchReqProto>> requestState,
                            std::shared_ptr<void> keepAlive, std::chrono::steady_clock::time_point startTime) {
   // SearchRequest subclass whose reply() serializes to ByteBuffer and drops eagerly.
@@ -906,9 +1007,17 @@ static void dispatchSearch(GenericCallData& call, google::protobuf::Arena* arena
     void resumeWhenDrained(std::function<void()> resume) override {
       parent->whenDrained(std::move(resume));
     }
+
+    // Even the error response could not be built: end the call, then free
+    // this request.
+    void failDelivery() noexcept override {
+      parent->failCurrentException(1, requestContext(proto));
+      done();
+    }
   };
 
   auto& engine = call.server.getLuxirNode().getSearchEngine();
+  auto* arena = ownedArena.get();
   auto& req = *luxir::arenaCreate<GRPCSearchRequest>(*arena, engine, requestState->proto, *arena, startTime);
   req.requestState = std::move(requestState);
   req.keepAlive = std::move(keepAlive);
@@ -927,6 +1036,7 @@ static void dispatchSearch(GenericCallData& call, google::protobuf::Arena* arena
   // positive until the final reply, and requestActive keeps pipelined
   // requests on this stream ordered.
   { const std::lock_guard<std::mutex> lock(call.mutex); call.requestActive = true; }
+  ownedArena.release();  // dispatch owns completion and cleanup, including a scheduling failure
   engine.dispatch(req, req.proto.max_parallel, SearchEngine::Receiver::OFFLOAD);
 }
 
@@ -934,22 +1044,20 @@ static void dispatchSearch(GenericCallData& call, google::protobuf::Arena* arena
 static void handleSearch(GenericCallData& call, grpc::ByteBuffer& readBuf) {
   // The message is fully read; took_us covers parsing onward.
   auto startTime = std::chrono::steady_clock::now();
-  auto* arena = createArena();
+  OwnedArena arena(createArena(), releaseArena);
   auto requestState = std::make_unique<HppRequestState<SearchReqProto>>();
   if (!parseRequest(readBuf, *requestState, "Search")) {
-    releaseArena(arena);
     finishWithError(call, ErrorInfo::of(ErrorKind::INVALID_REQUEST, "Search: malformed request"));
     return;
   }
   if (requestState->proto.response_format == luxir::api::ResponseFormat::DOCS) {
-    releaseArena(arena);
     // Doc-line framing is an HTTP/NDJSON concept; gRPC responses are already
     // framed DocList messages.
     finishWithError(call, ErrorInfo::of(ErrorKind::INVALID_REQUEST,
                                         "response_format=docs applies to the HTTP NDJSON layer only"));
     return;
   }
-  dispatchSearch(call, arena, std::move(requestState), nullptr, startTime);
+  dispatchSearch(call, std::move(arena), std::move(requestState), nullptr, startTime);
 }
 
 //   rpc Get(stream GetRequest) returns (stream SearchResponse)
@@ -964,10 +1072,10 @@ static void handleGet(GenericCallData& call, grpc::ByteBuffer& readBuf) {
   try {
     getAsSearch(getState->proto, requestState->proto, requestState->resource);
   } catch (const std::exception& e) {
-    finishWithException(call, e);
+    finishWithException(call, e, requestContext(getState->proto));
     return;
   }
-  dispatchSearch(call, createArena(), std::move(requestState), std::move(getState), startTime);
+  dispatchSearch(call, OwnedArena(createArena(), releaseArena), std::move(requestState), std::move(getState), startTime);
 }
 
 
@@ -999,26 +1107,32 @@ static void submitUpdate(GenericCallData& call, std::unique_ptr<HppRequestState<
         // Admission runs on the completion queue thread, as does enabling
         // cancellation. Worker completions never read the mutable stop source.
         waitToken(parent->waitCancellation.get_token()), startTime(startTime) {}
-    virtual void done(IndexWriter& iw) override {
+    virtual void done(IndexWriter& iw) noexcept override {
       unused(iw);
-      auto completed = takeCompletion(parent->server.getLuxirNode());
       auto* call = parent;
       auto stop = waitToken;
       auto start = startTime;
+      std::shared_ptr<Completion> completed;
+      try {
+        Signal::emit("grpcUpdateCompletion");
+        completed = takeCompletion(call->server.getLuxirNode());
+      } catch (...) {
+        call->failCurrentException(1, requestContext(request->proto));
+        delete this;
+        return;
+      }
       delete this;
-      completed->await(call->server.getLuxirNode(), [call, start](auto result) {
-        call->server.getLuxirNode().getTaskArena().enqueue([call, result, start] {
-          try {
+      try {
+        completed->await(call->server.getLuxirNode(), [call, start](auto result) {
+          call->enqueueCompletion(call->server.getLuxirNode().getTaskArena(), [call, result, start] {
             // A unary update fails only when nothing was applied.
             if (!call->methodEntry->clientStream && result->response.status == api::UpdateResponse_::Status::ERROR)
               call->metricError(ProtoUpdateMessage::failureKind(result->response));
             result->response.took_us = microsSince(start);
             call->respondRaw(serializeToByteBuffer(result->response), 1);
-          } catch (const std::exception& e) {
-            call->finishWithError(classifyException(e, ErrorKind::INTERNAL));
-          }
-        });
-      }, stop);
+          });
+        }, stop);
+      } catch (...) { call->failCurrentException(); }
     }
   };
 
@@ -1063,7 +1177,7 @@ static void submitUpdate(GenericCallData& call, std::unique_ptr<HppRequestState<
       const std::lock_guard<std::mutex> lock(call.mutex);
       call.updatesInFlight--;
     }
-    finishWithException(call, e);
+    finishWithException(call, e, request ? requestContext(request->proto) : ErrorContext{});
   }
 }
 
@@ -1099,7 +1213,7 @@ static void handleDelete(GenericCallData& call, grpc::ByteBuffer& readBuf) {
   try {
     deleteAsUpdate(deleteState->proto, request->proto);
   } catch (const std::exception& e) {
-    finishWithException(call, e);
+    finishWithException(call, e, requestContext(deleteState->proto));
     return;
   }
   // A delete's update is built here, so the bytes received are its own.
@@ -1116,7 +1230,7 @@ static void respondPublished(GenericCallData& call, std::shared_ptr<State> state
   if (!wait.replicas && !wait.bucketDeadline) { call.respondRaw(serializeToByteBuffer(state->response), 1); return; }
   call.server.getLuxirNode().getCommitWaits().awaitPublication(std::move(wait), stop,
       [&call, state](CommitWaits::PublicationResult result) {
-        call.server.getLuxirNode().getControlExecutor().enqueue([&call, state, result] {
+        call.enqueueCompletion(call.server.getLuxirNode().getControlExecutor(), [&call, state, result] {
           try {
             result.apply(state->response);
             call.respondRaw(serializeToByteBuffer(state->response), 1);
@@ -1138,7 +1252,7 @@ static void handleCreateCollection(GenericCallData& call, grpc::ByteBuffer& read
     call.server.getLuxirNode().getCommitWaits().validate(options);
     if (options) call.enableWaitCancellation();
     { const std::lock_guard<std::mutex> lock(call.mutex); call.requestActive = true; }
-    call.server.getLuxirNode().getControlExecutor().enqueue([request, &call, options, stop = call.waitCancellation.get_token()] {
+    call.enqueueCompletion(call.server.getLuxirNode().getControlExecutor(), [request, &call, options, stop = call.waitCancellation.get_token()] {
       try {
         auto running = trackAdmin(call, request->proto.tenant, request->proto.name, "create_collection");
         auto id = LuxirNode::adminTarget(request->proto.tenant, request->proto.name);
@@ -1154,11 +1268,11 @@ static void handleCreateCollection(GenericCallData& call, grpc::ByteBuffer& read
         state->response.commit = state->token;
         respondPublished(call, state, std::move(wait), stop);
       } catch (const std::exception& e) {
-        finishWithException(call, e);
+        finishWithException(call, e, requestContext(request->proto));
       }
     });
   } catch (const std::exception& e) {
-    finishWithException(call, e);
+    finishWithException(call, e, requestContext(request->proto));
   }
 }
 
@@ -1172,7 +1286,7 @@ static void handleDeleteCollection(GenericCallData& call, grpc::ByteBuffer& read
 
   { const std::lock_guard<std::mutex> lock(call.mutex); call.requestActive = true; }
   try {
-    call.server.getLuxirNode().getControlExecutor().enqueue([request, &call] {
+    call.enqueueCompletion(call.server.getLuxirNode().getControlExecutor(), [request, &call] {
       try {
         auto running = trackAdmin(call, request->proto.tenant, request->proto.name, "delete_collection");
         call.server.getLuxirNode().deleteCollection(LuxirNode::adminTarget(request->proto.tenant, request->proto.name));
@@ -1180,11 +1294,11 @@ static void handleDeleteCollection(GenericCallData& call, grpc::ByteBuffer& read
         response.name = request->proto.name;
         call.respondRaw(serializeToByteBuffer(response), 1);
       } catch (const std::exception& e) {
-        finishWithException(call, e);
+        finishWithException(call, e, requestContext(request->proto));
       }
     });
   } catch (const std::exception& e) {
-    finishWithException(call, e);
+    finishWithException(call, e, requestContext(request->proto));
   }
 }
 
@@ -1200,7 +1314,7 @@ static void handleCollectionNames(GenericCallData& call, grpc::ByteBuffer& readB
   }
   { const std::lock_guard<std::mutex> lock(call.mutex); call.requestActive = true; }
   try {
-    call.server.getLuxirNode().getControlExecutor().enqueue([request, &call] {
+    call.enqueueCompletion(call.server.getLuxirNode().getControlExecutor(), [request, &call] {
       try {
         auto& node = call.server.getLuxirNode();
         auto& req = request->proto;
@@ -1215,9 +1329,9 @@ static void handleCollectionNames(GenericCallData& call, grpc::ByteBuffer& readB
           response = {req.from, req.to};
         }
         call.respondRaw(serializeToByteBuffer(response), 1);
-      } catch (const std::exception& e) { finishWithException(call, e); }
+      } catch (const std::exception& e) { finishWithException(call, e, requestContext(request->proto)); }
     });
-  } catch (const std::exception& e) { finishWithException(call, e); }
+  } catch (const std::exception& e) { finishWithException(call, e, requestContext(request->proto)); }
 }
 
 //   rpc SplitCollection(SplitCollectionRequest) returns (SplitCollectionResponse)  [unary]
@@ -1229,15 +1343,15 @@ static void handleSplitCollection(GenericCallData& call, grpc::ByteBuffer& readB
   }
   { const std::lock_guard<std::mutex> lock(call.mutex); call.requestActive = true; }
   try {
-    call.server.getLuxirNode().getControlExecutor().enqueue([request, &call] {
+    call.enqueueCompletion(call.server.getLuxirNode().getControlExecutor(), [request, &call] {
       try {
         auto running = trackAdmin(call, request->proto.tenant, request->proto.from, "split_collection");
         std::pmr::monotonic_buffer_resource arena;
         auto response = call.server.getLuxirNode().splitCollection(request->proto, arena);
         call.respondRaw(serializeToByteBuffer(response), 1);
-      } catch (const std::exception& e) { finishWithException(call, e); }
+      } catch (const std::exception& e) { finishWithException(call, e, requestContext(request->proto)); }
     });
-  } catch (const std::exception& e) { finishWithException(call, e); }
+  } catch (const std::exception& e) { finishWithException(call, e, requestContext(request->proto)); }
 }
 
 //   rpc SetSchema(SchemaRequest) returns (SchemaResponse)  [unary]
@@ -1258,7 +1372,7 @@ static void handleSetSchema(GenericCallData& call, grpc::ByteBuffer& readBuf) {
     call.server.getLuxirNode().getCommitWaits().validate(options);
     if (options) call.enableWaitCancellation();
     { const std::lock_guard<std::mutex> lock(call.mutex); call.requestActive = true; }
-    call.server.getLuxirNode().getControlExecutor().enqueue([request, &call, options, stop = call.waitCancellation.get_token()] {
+    call.enqueueCompletion(call.server.getLuxirNode().getControlExecutor(), [request, &call, options, stop = call.waitCancellation.get_token()] {
       try {
         auto running = trackAdmin(call, request->proto.tenant, request->proto.collection, "set_schema");
         struct State {
@@ -1275,11 +1389,11 @@ static void handleSetSchema(GenericCallData& call, grpc::ByteBuffer& readBuf) {
         state->response.warnings = newSchema->schema->responseWarnings(state->arena);
         respondPublished(call, state, std::move(wait), stop);
       } catch (const std::exception& e) {
-        finishWithException(call, e);
+        finishWithException(call, e, requestContext(request->proto));
       }
     });
   } catch (const std::exception& e) {
-    finishWithException(call, e);
+    finishWithException(call, e, requestContext(request->proto));
   }
 }
 
@@ -1302,7 +1416,7 @@ static void handleGetSchema(GenericCallData& call, grpc::ByteBuffer& readBuf) {
     grpc::ByteBuffer buf = serializeToByteBuffer(response);
     call.respondRaw(std::move(buf), 1);
   } catch (const std::exception& e) {
-    finishWithException(call, e);
+    finishWithException(call, e, requestContext(request.proto));
   }
 }
 
@@ -1321,7 +1435,7 @@ static void handleStats(GenericCallData& call, grpc::ByteBuffer& readBuf) {
       gatherStats(call.server.getLuxirNode(), request->proto, response, respArena);
       call.respondRaw(serializeToByteBuffer(response), 1);
     } catch (const std::exception& e) {
-      finishWithException(call, e);
+      finishWithException(call, e, requestContext(request->proto));
     }
   };
   // Collection walks and system sampling run off the completion queue.
@@ -1332,9 +1446,9 @@ static void handleStats(GenericCallData& call, grpc::ByteBuffer& readBuf) {
   }
   { const std::lock_guard<std::mutex> lock(call.mutex); call.requestActive = true; }
   try {
-    call.server.getLuxirNode().getControlExecutor().enqueue(std::move(run));
+    call.enqueueCompletion(call.server.getLuxirNode().getControlExecutor(), std::move(run));
   } catch (const std::exception& e) {
-    finishWithException(call, e);
+    finishWithException(call, e, requestContext(request->proto));
   }
 }
 
@@ -1350,7 +1464,7 @@ static void handleCacheControl(GenericCallData& call, grpc::ByteBuffer& readBuf)
   // map; keep both off the completion-queue thread, on the control executor.
   { const std::lock_guard<std::mutex> lock(call.mutex); call.requestActive = true; }
   try {
-    call.server.getLuxirNode().getControlExecutor().enqueue([request, &call] {
+    call.enqueueCompletion(call.server.getLuxirNode().getControlExecutor(), [request, &call] {
       try {
         auto running = trackAdmin(call, request->proto.tenant, request->proto.collection, "cache_control");
         CacheControlRespProto response;
@@ -1359,11 +1473,11 @@ static void handleCacheControl(GenericCallData& call, grpc::ByteBuffer& readBuf)
                            respArena);
         call.respondRaw(serializeToByteBuffer(response), 1);
       } catch (const std::exception& e) {
-        finishWithException(call, e);
+        finishWithException(call, e, requestContext(request->proto));
       }
     });
   } catch (const std::exception& e) {
-    finishWithException(call, e);
+    finishWithException(call, e, requestContext(request->proto));
   }
 }
 
@@ -1406,8 +1520,15 @@ void GRPCServer::runThread(ThreadInfo& threadInfo) {
   // accept backlog stays at this depth).  Matches the previous depth of 8
   // per-method acceptors.
   constexpr int kGenericAcceptors = 8;
-  for (int i = 0; i < kGenericAcceptors; i++) {
-    new GenericCallData(*this, genericService, threadInfo);
+  try {
+    if (!startupFailed.load()) for (int i = 0; i < kGenericAcceptors; i++) {
+      new GenericCallData(*this, genericService, threadInfo);
+    }
+  } catch (...) {
+    // run() sees the failure once every worker has counted down, and shuts
+    // the server down; this worker still drains its queue until then.
+    logCurrentException({"grpc.worker.start", {}, {}, {}});
+    startupFailed.store(true);
   }
 
   /*
@@ -1443,7 +1564,7 @@ void GRPCServer::runThread(ThreadInfo& threadInfo) {
 
 bool GRPCServer::waitForStart() {
   startLatchThreads.wait();
-  return server != nullptr;
+  return server != nullptr && !startupFailed.load();
 }
 
 /*** NOTE: after upgrading from grpc1.41 (and dependencies) to grpc1.44 via vcpkg,
@@ -1467,6 +1588,8 @@ bool GRPCServer::waitForStart() {
     Another grpc example (written by someone else) also showed a leak after upgrading.
  */
 void luxir::GRPCServer::shutdown() {
+  // run() shuts down after a partial startup failure, and its owner may too.
+  std::lock_guard shutdownLock(shutdownMutex);
   stopping.request_stop();
   LOG_INFO("Shutting down luxir grpc server.");
   if (!server) {
@@ -1492,7 +1615,7 @@ void luxir::GRPCServer::shutdown() {
   GRPC_DEBUG("joining threads");
 
   for (auto& thread : threads) {
-    thread.join();
+    if (thread.joinable()) thread.join();
   }
 
   GRPC_DEBUG("shutdown complete");

@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -132,15 +133,18 @@ bool reportsSystemError(const std::exception& e);
 // std::logic_error with messages written for the client, and nothing reads
 // storage.  Even there, an exception that reports an operating-system error
 // (std::system_error and so std::filesystem::filesystem_error, Boost's
-// system_error) or an allocation failure is redacted.  Every unclassified
-// failure past parsing is redacted, and so is the text of an ApiError marked
-// `redact` (an I/O failure names the file's path): its kind and code survive.
+// system_error) is redacted.  Every unclassified failure past parsing is
+// redacted, and so is the text of an ApiError marked `redact` (an I/O failure
+// names the file's path): its kind and code survive.  An allocation failure in
+// any phase is resource_exhausted, never blamed on the request's syntax.
 inline ErrorInfo classifyException(const std::exception& e, ErrorKind fallback,
                                    std::string_view code = {}) {
   if (const auto* api = dynamic_cast<const ApiError*>(&e)) {
     if (api->redact) return unclassifiedError(api->kind, api->code, api->what());
     return api->info();
   }
+  if (dynamic_cast<const std::bad_alloc*>(&e))
+    return ErrorInfo::of(ErrorKind::RESOURCE_EXHAUSTED, "memory allocation failed");
   if (code.empty()) code = errorKindName(fallback);
   bool requestText = fallback == ErrorKind::INVALID_REQUEST &&
                      (dynamic_cast<const std::runtime_error*>(&e) != nullptr ||

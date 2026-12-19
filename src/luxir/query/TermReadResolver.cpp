@@ -41,6 +41,15 @@ constexpr size_t FAILED_SLOT = NO_SLOT - 1;
 constexpr uint8_t NORMS_VALUES = 1, NORMS_BITMAP = 2, NORMS_READY = NORMS_VALUES | NORMS_BITMAP;
 constexpr uint8_t DICTIONARY_OFFSETS = 1, DICTIONARY_TRIE = 2, DICTIONARY_BLOCKS = 4,
     DICTIONARY_READY = DICTIONARY_OFFSETS | DICTIONARY_TRIE | DICTIONARY_BLOCKS;
+// Components of the FIELD_PARTS products, held per segment.
+constexpr uint8_t PART_BITMAP = 1, PART_BLOCKS = 2, PART_INDEX = 4, PART_RANKS = 8, PART_LEAVES = 16,
+    PART_POINTS_INDEX = 32;
+
+constexpr uint8_t partComponents(uint8_t products) {
+  return ((products & (FIELD_PRESENCE | FIELD_COLUMN)) ? PART_BITMAP : 0)
+      | ((products & FIELD_COLUMN) ? PART_BLOCKS | PART_INDEX | PART_RANKS : 0)
+      | ((products & FIELD_POINTS) ? PART_LEAVES | PART_POINTS_INDEX : 0);
+}
 
 using Status = CachedTermInfo::SegmentStatus::Status;
 using SegmentStatus = CachedTermInfo::SegmentStatus;
@@ -63,6 +72,8 @@ struct Seed {
   SegmentSet norms;
   std::span<uint8_t> guardedNorms = {}; // Released field-only norms per segment.
   SegmentSet dictionary = SegmentSet::empty(); // Segments whose whole dictionary is held.
+  const ReadDemand* parts = nullptr; // Unconditional field parts.
+  std::span<uint8_t> guardedParts = {}; // Released field parts per segment.
 };
 
 struct FieldSegment {
@@ -136,10 +147,11 @@ struct BlockJob {
 
 struct Install {
   FieldSegment field;
-  const Target* target; // Null for norms and dictionaries.
-  uint8_t product; // A stream product, or a norms or dictionary component.
+  const Target* target; // Null for norms, dictionaries and field parts.
+  uint8_t product; // A stream product, or a norms, dictionary or field part component.
   size_t slot;
   bool dictionary = false;
+  bool parts = false;
 };
 
 // An unscored conjunction of exact terms in one segment whose whole docs do
@@ -306,6 +318,7 @@ private:
   void queueStream(const Lookup& lookup, uint8_t product, size_t slot);
   void queueNorm(const FieldSegment& field, uint8_t& ready, uint8_t component, size_t slot);
   void queueDictionary(const FieldSegment& field, uint8_t component, size_t slot);
+  void queuePart(const FieldSegment& field, uint8_t component, size_t slot);
 
 public:
   Probe(ReadScope& scope, DriverSlot& driver, TermFactsCache* cache = nullptr)
@@ -415,6 +428,62 @@ public:
     for (size_t i = 0; i < bits.size(); ++i) {
       if (bits[i] == DICTIONARY_READY || !seed.dictionary.test(i)) continue;
       if (auto field = fieldSegment(seed, i)) dictionary(*field, bits[i]);
+    }
+  }
+
+  static std::span<uint8_t> partBits(const Seed& seed) {
+    auto& ready = seed.field->cold->partsReady;
+    if (ready.empty()) ready = seed.cache->pool.make_span_zeroed<uint8_t>(seed.cache->numSegments());
+    return ready;
+  }
+
+  static bool partsReady(std::span<const uint8_t> ready, size_t segment, uint8_t products) {
+    auto wanted = partComponents(products);
+    return !wanted || (!ready.empty() && (ready[segment] & wanted) == wanted);
+  }
+
+  // The parts a numeric range reads whole, retained in the scope like a
+  // scanned dictionary, so its suppliers find them held.
+  void fieldParts(const FieldSegment& field, uint8_t& ready, uint8_t products) {
+    auto needed = partComponents(products) & ~ready;
+    if (!needed) return;
+    const auto* info = field.info;
+    const auto* column = info ? info->numberColumn() : nullptr;
+    if (!column) {
+      ready |= needed;
+      return;
+    }
+    using field_parts::Slice;
+    auto& core = field.reader->core();
+    const auto* points = info->points();
+    bool sparse = info->docsWithField != field.reader->maxDoc();
+    const std::array<std::tuple<Slice, PartKind, uint8_t>, 6> parts{{
+        {sparse ? info->docsBitmap() : Slice{}, PartKind::DOCS_BITMAP, PART_BITMAP},
+        {column->blocks(), PartKind::COLUMN, PART_BLOCKS},
+        {column->index(), PartKind::COLUMN_INDEX, PART_INDEX},
+        {info->endValueRanks(), PartKind::COLUMN_INDEX, PART_RANKS},
+        {points ? points->leaves() : Slice{}, PartKind::POINTS, PART_LEAVES},
+        {points ? info->pointsDirectory() : Slice{}, PartKind::POINTS_INDEX, PART_POINTS_INDEX}}};
+    for (const auto& [part, kind, component] : parts) {
+      if (!(needed & component)) continue;
+      if (!part.bytes || !core.isCached(part)) {
+        ready |= component;
+        continue;
+      }
+      ReadView view;
+      size_t slot = acquire(core.part(part, kind).whole(), view);
+      if (slot == NO_SLOT) ready |= component;
+      else if (slot != FAILED_SLOT) queuePart(field, component, slot);
+    }
+  }
+
+  void fieldParts(const Seed& seed) {
+    auto bits = partBits(seed);
+    for (size_t i = 0; i < bits.size(); ++i) {
+      uint8_t wanted = (seed.parts ? seed.parts->fieldParts(i) : 0)
+          | (seed.guardedParts.empty() ? 0 : seed.guardedParts[i]);
+      if (!wanted || partsReady(bits, i, wanted)) continue;
+      if (auto field = fieldSegment(seed, i)) fieldParts(*field, bits[i], wanted);
     }
   }
 
@@ -682,6 +751,10 @@ class TermReadResolver::Driver {
   }
 
   static void install(const Install& product, ReadView view) {
+    if (product.parts) {
+      Probe::partBits(*product.field.seed)[product.field.segment] |= product.product;
+      return;
+    }
     if (product.dictionary) {
       Probe::dictionaryBits(*product.field.seed)[product.field.segment] |= product.product;
       return;
@@ -1226,6 +1299,11 @@ class TermReadResolver::Driver {
     }
   }
 
+  // A field-wide use wants norms unless it names only field parts.
+  static bool fieldNorms(const StreamUse& use) {
+    return (use.wanted & FIELD_NORMS) || !(use.wanted & FIELD_PARTS);
+  }
+
   void releaseProducts() {
     if (guards.empty()) return;
     bool privateEvidence = false;
@@ -1262,10 +1340,15 @@ class TermReadResolver::Driver {
         if (guard.window && openWindow(guard, i)) continue;
         for (const auto& product : guard.products) {
           if (!product.target) {
-            product.seed->guardedNorms[i] = 1;
-            if (!unconditionalPending) {
+            uint8_t parts = product.use.segments.test(i) ? product.use.wanted & FIELD_PARTS : 0;
+            bool norms = fieldNorms(product.use);
+            if (parts) product.seed->guardedParts[i] |= parts;
+            if (norms) product.seed->guardedNorms[i] = 1;
+            // Released parts join the next wave: the first when the proof needs no term facts.
+            if ((!unconditionalPending && norms) || parts) {
               if (auto field = probe.fieldSegment(*product.seed, i)) {
-                probe.norms(*field, Probe::normBits(*product.seed)[i]);
+                if (!unconditionalPending && norms) probe.norms(*field, Probe::normBits(*product.seed)[i]);
+                if (parts) probe.fieldParts(*field, Probe::partBits(*product.seed)[i], parts);
               }
             }
             continue;
@@ -1294,6 +1377,12 @@ class TermReadResolver::Driver {
       if (!seed.guardedNorms.empty()) {
         cache.extendDemand(fieldState, FIELD_NORMS, selected(seed.guardedNorms, 1));
       }
+      if (!seed.guardedParts.empty()) {
+        for (uint8_t product : {FIELD_PRESENCE, FIELD_COLUMN, FIELD_POINTS}) {
+          auto segments = selected(seed.guardedParts, product);
+          if (!segments.none()) cache.extendDemand(fieldState, product, segments);
+        }
+      }
       auto normBits = seed.field->cold->normsReady;
       auto hasNorms = [&](size_t i) { return !normBits.empty() && normBits[i] == NORMS_READY; };
       auto dictionaryBits = seed.field->cold->dictionaryReady;
@@ -1302,7 +1391,8 @@ class TermReadResolver::Driver {
         bool ready = true;
         for (size_t i = 0; i < seed.cache->numSegments() && ready; ++i) {
           ready = (!fieldState.requested->norms.test(i) || hasNorms(i))
-              && (!fieldState.requested->dictionary.test(i) || hasDictionary(i));
+              && (!fieldState.requested->dictionary.test(i) || hasDictionary(i))
+              && Probe::partsReady(fieldState.partsReady, i, fieldState.requested->fieldParts(i));
         }
         seed.field->cold->requestedReady = ready;
       }
@@ -1437,7 +1527,8 @@ class TermReadResolver::Driver {
       else if (defer) {
         auto& next = misses->pending();
         auto slot = next.ask(wave.frontier[product.slot].range, false);
-        next.installs.push_back({product.field, product.target, product.product, slot, product.dictionary});
+        next.installs.push_back({product.field, product.target, product.product, slot, product.dictionary,
+                                 product.parts});
       } else if (result.ready) install(product, result.view);
       else continue;
       product.slot = NO_SLOT;
@@ -1630,6 +1721,8 @@ public:
     }
     for (const auto& seed : seeds) {
       if (!seed.dictionary.none()) probe.dictionaries(seed);
+      // Unconditional field parts join the first wave too.
+      if (seed.parts) probe.fieldParts(seed);
     }
     unconditionalNorms();
     finish();
@@ -1688,9 +1781,11 @@ public:
         bool pending = state->requested && !state->requestedReady;
         auto norms = pending ? state->requested->norms : SegmentSet::empty();
         auto dictionary = pending && !disableDictionariesForTests ? state->requested->dictionary : SegmentSet::empty();
-        if (group.empty() && norms.none() && dictionary.none() && !guardedFields.contains(&field)) continue;
+        auto* parts = pending && (state->requested->products & FIELD_PARTS) && !disableFieldPartsForTests
+            ? state->requested : nullptr;
+        if (group.empty() && norms.none() && dictionary.none() && !parts && !guardedFields.contains(&field)) continue;
         std::ranges::sort(group, {}, &Target::key);
-        input.push_back({cache, &field, group, norms, {}, dictionary});
+        input.push_back({cache, &field, group, norms, {}, dictionary, parts});
       }
     }
     std::pmr::vector<Guard> activeGuards(memory());
@@ -1721,8 +1816,13 @@ public:
           auto entry = bindings.find(owner);
           if (entry == bindings.end()) continue; // Direct parts, or unusable catalog.
           auto [seed, target] = entry->second;
-          auto& bits = target ? target->guarded : seed->guardedNorms;
-          if (bits.empty()) bits = masks.emplace_back(seed->cache->numSegments(), 0);
+          if (!target && (product.wanted & FIELD_PARTS) && disableFieldPartsForTests) continue;
+          auto allocate = [&](std::span<uint8_t>& bits) {
+            if (bits.empty()) bits = masks.emplace_back(seed->cache->numSegments(), 0);
+          };
+          if (target) allocate(target->guarded);
+          if (!target && fieldNorms(product)) allocate(seed->guardedNorms);
+          if (!target && (product.wanted & FIELD_PARTS)) allocate(seed->guardedParts);
           guard.products.push_back({product, seed, target});
         }
       }
@@ -1797,6 +1897,14 @@ void TermReadResolver::Probe::queueDictionary(const FieldSegment& field, uint8_t
   auto& wave = driver->misses->pending();
   wave.frontier[slot].transient = false;
   wave.installs.push_back({field, nullptr, component, slot, true});
+}
+
+void TermReadResolver::Probe::queuePart(const FieldSegment& field, uint8_t component, size_t slot) {
+  auto& wave = driver->misses->pending();
+  wave.frontier[slot].transient = false;
+  Install install{field, nullptr, component, slot};
+  install.parts = true;
+  wave.installs.push_back(install);
 }
 
 void TermReadResolver::Probe::queueNorm(

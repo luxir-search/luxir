@@ -98,6 +98,8 @@ public:
   static inline bool disableDictionariesForTests = false;
   // Binds a conjunction's whole docs even when they exceed the pin ceiling, for comparisons.
   static inline bool disableWindowsForTests = false;
+  // Leaves declared field parts to their suppliers' shared round, for comparisons.
+  static inline bool disableFieldPartsForTests = false;
   // Trie plus block starts up to this size are read whole: about one request, and later lookups need no other.
   static constexpr uint64_t SMALL_ROUTING_BYTES = 1ULL << 20;
 
