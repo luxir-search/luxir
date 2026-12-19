@@ -4,6 +4,7 @@
 
 #include "luxir/store/ReadSource.h"
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <stop_token>
@@ -11,6 +12,8 @@
 #include <vector>
 
 namespace luxir {
+
+class UploadWorkers;
 
 class ObjectStoreError : public std::runtime_error {
 public:
@@ -31,6 +34,8 @@ public:
 
 // Thread-safe object transport. Retries stay within the budget of one call.
 class ObjectStore {
+  std::mutex uploadMutex;
+  std::unique_ptr<UploadWorkers> uploads;
 public:
   struct Probe {
     uint64_t size;
@@ -55,6 +60,7 @@ public:
     // Control files and small files have admission separate from bulk data.
     enum Admission { CONTROL, BULK, SMALL_UPLOAD, CLEANUP, ADMISSION_COUNT };
     Admission admission = BULK;
+    std::optional<uint64_t> crc64nvme = {}; // Expected checksum of the PUT body, when already computed.
     static Condition createOnly() { return {}; }
     static Condition match(std::string_view version) {
       if (version.empty()) throw std::invalid_argument("object replacement needs a version");
@@ -78,6 +84,7 @@ public:
   struct Upload {
     std::string key;
     std::string id;  // Opaque upload identifier, usable only with this key.
+    Condition::Admission admission = Condition::BULK;
   };
   struct Part {
     uint32_t number;
@@ -110,7 +117,10 @@ public:
     }
   };
 
-  virtual ~ObjectStore() = default;
+  ObjectStore();
+  virtual ~ObjectStore();
+  UploadWorkers& uploadWorkers(); // Shared by sessions over every view of this transport.
+  const UploadWorkers* uploadWorkersIfStarted();
   // Whole and probe return nullopt only for confirmed absence. Enforce maxBytes before allocating the body.
   virtual std::optional<Whole> getWhole(std::string_view key, uint64_t maxBytes, std::stop_token stop = {}) = 0;
   virtual std::optional<Probe> probe(std::string_view key, std::stop_token stop = {}) = 0;
@@ -121,7 +131,9 @@ public:
   // An unanswered attempt that may have applied makes a later refusal UNKNOWN.
   // Other failures throw only when this call cannot apply. Bytes are borrowed until return.
   virtual Mutation put(std::string_view, std::span<const std::byte>, Condition, std::stop_token = {}) { writesUnavailable(); }
-  virtual Upload beginUpload(std::string_view, std::stop_token = {}) { writesUnavailable(); }
+  virtual Upload beginUpload(std::string_view, std::stop_token = {}, Condition::Admission = Condition::BULK) {
+    writesUnavailable();
+  }
   // Replays borrow the same span. Reusing a part number replaces that part.
   virtual Part putPart(const Upload&, uint32_t, std::span<const std::byte>, std::stop_token = {}) { writesUnavailable(); }
   // Ordered parts, create only. A failed abort cannot revoke an applied completion.

@@ -96,7 +96,8 @@ public:
   };
 
   struct FileCreateOptions {
-    std::optional<uint64_t> expectedSize;
+    std::optional<uint64_t> expectedSize = {};
+    bool mergeOutput = false;
   };
 
   struct FileInfo {
@@ -114,11 +115,18 @@ public:
   static constexpr Capabilities REMOTE = 1u << 4;          // bytes may be fetched over a network
   static constexpr Capabilities CACHED = 1u << 5;          // openFile returns images requiring scoped pins
   static constexpr Capabilities WHOLE_GET = 1u << 6;       // readPublished is a bounded whole-object get
+  static constexpr Capabilities STREAMING_OUTPUT = 1u << 7; // Output files retain upload tails.
   enum class ManifestRecovery { LIST, TIP_ONLY };
   virtual ManifestRecovery manifestRecovery() const { return ManifestRecovery::LIST; }
 
   // Unknown backends claim nothing, which selects the conservative fallbacks.
   virtual Capabilities capabilities() const { return 0; }
+  // Soft per-merge limit on physical output files, including the primary.
+  virtual uint64_t preferredMergeOutputFiles() const { return UINT64_MAX; }
+  // A positive upload age enables the writer's claim watch and idle flush deadline.
+  virtual std::chrono::milliseconds uploadMaxAge() const { return {}; }
+  // Register a signal-only callback for failed uploads or a stopped claim. Clearing it waits out the callback.
+  virtual void watchUploadFailures(std::function<void()>) {}
 
   // The factory's node-private temporary root. RAM and read-only views have none.
   const std::filesystem::path privateTemps;

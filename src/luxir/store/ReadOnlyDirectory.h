@@ -46,7 +46,7 @@ public:
     return delegate->openChecksum(name, direct);
   }
   Directory& underlying() override { return delegate->underlying(); }
-  Capabilities capabilities() const override { return delegate->capabilities(); }
+  Capabilities capabilities() const override { return delegate->capabilities() & ~STREAMING_OUTPUT; }
 
   // No writes reach the backend's disk, scratch included.
 

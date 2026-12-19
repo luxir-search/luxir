@@ -72,6 +72,9 @@ public:
   void listFiles(std::vector<FileInfo>& target) override { delegate->listFiles(target); }
   Directory& underlying() override { return delegate->underlying(); }
   Capabilities capabilities() const override { return delegate->capabilities(); }
+  uint64_t preferredMergeOutputFiles() const override { return delegate->preferredMergeOutputFiles(); }
+  std::chrono::milliseconds uploadMaxAge() const override { return delegate->uploadMaxAge(); }
+  void watchUploadFailures(std::function<void()> wake) override { delegate->watchUploadFailures(std::move(wake)); }
   ManifestRecovery manifestRecovery() const override { return delegate->manifestRecovery(); }
   void abandonFile(const std::string& name) override {
     delegate->abandonFile(name);
