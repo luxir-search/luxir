@@ -1420,7 +1420,10 @@ TEST(reclaim_pays_for_required_runs_across_an_optional_gap) {
     CHECK_EQ(fx.cache->reclaim(34 * kChunk, true), 0u);  // Allow a regression to select all 34 victims.
     fx.warm(file, *source, 161 * kChunk, 34 * kChunk - 16);
     auto ledger = fx.ledger();
-    if (tight) fx.engine->limit = fx.engine->used.load() + 128 * kChunk + 552;
+    // Room for the required run and the round's bookkeeping, but not for the second run's chunk: only
+    // that run needs a reclaim. Half a chunk, not an exact byte count, so the size of a fetch's
+    // bookkeeping does not decide which run pays.
+    if (tight) fx.engine->limit = fx.engine->used.load() + 128 * kChunk + kChunk / 2;
     auto before = fx.cache->stats();
     CacheRead reads[] = {fx.want(file, *source, 0, 128 * kChunk - 16), fx.want(file, *source, 160 * kChunk, 1)};
     Round round(2);
