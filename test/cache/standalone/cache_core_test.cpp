@@ -3970,10 +3970,11 @@ TEST(dependency_growth_reserves_before_claim_and_can_spend_the_reclaim_pass) {
     auto read = fx.want(file, *source, held.extent.offset(), 3 * kChunk - 16);
     Round round(1);
     round.submit(*fx.cache, *ledger, std::span(&read, 1));
-    CHECK_EQ(source->held(), 2u);
+    // The held ops are advice, so an admitted third chunk is issued beside them.
+    CHECK_EQ(source->held(), evict ? 3u : 2u);
     CHECK_EQ(fx.cache->stats().loadingBytes, (evict ? 3u : 2u) * kChunk);
     source->gated = false;
-    CHECK_EQ(source->release(), 2u);
+    CHECK_EQ(source->release(), evict ? 3u : 2u);
     round.wait();
     auto after = fx.cache->stats();
     CHECK_EQ(after.loadingBytes, 0u);
