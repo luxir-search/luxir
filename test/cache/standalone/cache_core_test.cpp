@@ -4226,8 +4226,9 @@ TEST(resident_borrow_reuses_the_last_slot_on_the_room_list) {
   CHECK(pin.room == node && !pin.full);
   CHECK(tryBorrow(first, 79));
   CHECK(!pin.room && pin.full == node);
+  // No free record: the caller pins through a child ledger instead, so this is not a miss.
   auto full = tryBorrow(second, 79);
-  CHECK(!full && full.error() == ResidentBorrow::Decline::MISS);
+  CHECK(!full && full.error() == ResidentBorrow::Decline::NEEDS_CHARGE);
   first.reset();
   CHECK(pin.room == node && !pin.full);
   CHECK(tryBorrow(second, 79));
