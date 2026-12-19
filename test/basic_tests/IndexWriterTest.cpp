@@ -746,21 +746,69 @@ public:
   }
 };
 
-// An opener that fails clears the flag: a waiter becomes the opener.
-TEST_F(ReaderReopenTest, aFailedOpenerHandsTheOpenToAWaiter) {
-  std::future<std::shared_ptr<IndexReader>> waiter;
-  std::atomic<bool> first{true};
+// The waiters of a failed open share its failure rather than each retrying
+// the open in turn; the next search opens again.
+TEST_F(ReaderReopenTest, waitersShareAFailedOpen) {
+  std::vector<std::future<std::shared_ptr<IndexReader>>> waiters;
+  int opens = 0;
   Signal::listen("indexReaderOpening", [&](void* source, void*, void*) -> void* {
-    if (source != &readers || !first.exchange(false)) return nullptr;
-    waiter = std::async(std::launch::async, [&] { return readers.getReader(); });
-    waitForWaits(1);
+    if (source != &readers || opens++) return nullptr;
+    for (int i = 0; i < 3; i++) waiters.push_back(std::async(std::launch::async, [&] { return readers.getReader(); }));
+    waitForWaits(3);
     throw std::runtime_error("injected open failure");
   });
   auto cleanup = scope_guard([] { Signal::unlisten("indexReaderOpening"); });
   EXPECT_THROW(readers.getReader(), std::runtime_error);
-  auto fresh = waiter.get();
+  ASSERT_EQ(3u, waiters.size());
+  for (auto& waiter : waiters) EXPECT_THROW(waiter.get(), std::runtime_error);
+  EXPECT_EQ(1, opens);
+  auto fresh = readers.getReader();
   EXPECT_NE(before, fresh);
-  EXPECT_EQ(fresh, readers.getReader());
+  EXPECT_EQ(2, opens);
+}
+
+// A cancelled waiter stops waiting for the reopen and takes the published
+// reader, as at its deadline.
+TEST_F(ReaderReopenTest, aCancelledWaiterStopsWaiting) {
+  test::SignalGate held("indexReaderOpened", 1, 1, &readers);
+  auto opener = std::async(std::launch::async, [&] { return readers.getReader(); });
+  ASSERT_TRUE(held.wait());
+  std::stop_source stop;
+  auto waiter = std::async(std::launch::async, [&] {
+    return readers.getReader(0, ReaderManager::Clock::time_point::max(), stop.get_token());
+  });
+  waitForWaits(1);
+  EXPECT_EQ(std::future_status::timeout, waiter.wait_for(std::chrono::milliseconds(50)));
+  stop.request_stop();
+  ASSERT_EQ(std::future_status::ready, waiter.wait_for(std::chrono::seconds(10)));
+  EXPECT_EQ(before, waiter.get());
+  held.open();
+  EXPECT_NE(before, opener.get());
+}
+
+// A search's deadline reaches the reader wait: it does not wait out a reopen.
+TEST_F(IndexWriterTest, aSearchWaitsForAReopenOnlyUntilItsDeadline) {
+  test::CollectionHelper helper;
+  ASSERT_TRUE(helper.index(test::flatdoc("id", "a"), UpdateMessage::COMMIT).success);
+  auto& readers = helper.collection().getShard()->getReaderManager();
+  readers.getReader();
+  {
+    auto failing = failPublicationOpens();
+    ASSERT_TRUE(helper.index(test::flatdoc("id", "b"), UpdateMessage::COMMIT).success);
+  }
+  test::SignalGate held("indexReaderOpened", 1, 1, &readers);
+  auto opener = std::async(std::launch::async, [&] { return readers.getReader(); });
+  ASSERT_TRUE(held.wait());
+  auto search = std::async(std::launch::async, [&] {
+    auto req = test::localReq(helper.getSearchEngine());
+    req->topDocs("hits").allQuery();
+    req->control.bindCancellation({}, RequestControl::Clock::now() + std::chrono::milliseconds(50));
+    req->execute();
+  });
+  EXPECT_EQ(std::future_status::ready, search.wait_for(std::chrono::seconds(10)));
+  held.open();
+  search.wait();
+  EXPECT_EQ(2, opener.get()->maxDoc());
 }
 
 // A publication that lands during a reopen serves the waiters at once.

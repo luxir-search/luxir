@@ -68,11 +68,12 @@ locations, browse `src/luxir/<area>/`.
      one search reopens, outside `indexReaderMutex` (which guards only publication and
      the `opening` flag) and under its own `OperationReadScope`; requests the old reader
      satisfies (freshness and schema) keep it, the rest wait (`READER_WAIT`) until the
-     reopen or a `publish()` serves them, `close()`, or the deadline `getReader` was
-     given. A failed reopen passes to a waiter. At the deadline a waiter searches the
-     published reader (a cancelled `READER_WAIT`), or fails `reader_opening` if none,
-     if it predates a schema change, or on shared-store admission. No request
-     deadline is passed yet.
+     reopen or a `publish()` serves them, `close()`, or the request's deadline or
+     cancellation. A failed reopen fails the waiters it leaves unserved with its
+     error; the next search opens again. At the deadline, or cancelled, a waiter
+     searches the published reader (a cancelled `READER_WAIT`), or fails
+     `reader_opening` if none, if it predates a schema change, or on shared-store
+     admission.
    - `ResolvedSchema.cpp`: Declared representations and segment-generation coverage
    - `IndexReader` is a view of one path in a snapshot, with a leaf per bundle;
      a reopen shares each unchanged `SegmentCore`, live docs and overlay with the

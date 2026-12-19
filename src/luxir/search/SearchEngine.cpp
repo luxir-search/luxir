@@ -354,14 +354,17 @@ void SearchEngine::getResources(SearchRequest& req) {
     constexpr uint64_t maxUs = std::numeric_limits<uint64_t>::max();
     uint64_t freshnessUs = request.freshness_ms > maxUs / 1000
         ? maxUs : request.freshness_ms * 1000;
-    // No request deadline reaches this yet, so a search waits out a reopen.
-    // Once one does, it bounds this wait only: the min_commit retry below
-    // needs the new view and waits for it.
-    req.reader = collection->getReaderManager().getReader(freshnessUs);
+    // A reopen in progress holds this worker only until the request's deadline
+    // or cancellation; past either the published reader serves, and the
+    // request's own stop checks end it. A min_commit request that still sees
+    // an older reader then fails stale_replica below.
+    auto deadline = req.control.stopDeadline();
+    const auto& stop = req.control.stopToken();
+    req.reader = collection->getReaderManager().getReader(freshnessUs, deadline, stop);
     if (!request.min_commit.empty()) {
       auto floor = CommitId::parse(request.min_commit);
       if (req.reader->incarnation() != floor.incarnation || req.reader->commitId() < floor.index_gen)
-        req.reader = collection->getReaderManager().getReader(0);
+        req.reader = collection->getReaderManager().getReader(0, deadline, stop);
       if (req.reader->incarnation() != floor.incarnation) throw ApiError(ErrorKind::FAILED_PRECONDITION,
           "commit_incarnation_mismatch", "min_commit belongs to a different collection incarnation");
       if (req.reader->commitId() < floor.index_gen) throw ApiError(ErrorKind::UNAVAILABLE,

@@ -103,7 +103,8 @@ bool ReaderManager::schemaChanged(const IndexReader& reader) const {
   return publishedSchemaGen.load(std::memory_order_relaxed) > reader.schema()->gen_;
 }
 
-std::shared_ptr<IndexReader> ReaderManager::getReader(uint64_t freshness_us, Clock::time_point deadline) {
+std::shared_ptr<IndexReader> ReaderManager::getReader(uint64_t freshness_us, Clock::time_point deadline,
+                                                     const std::stop_token& stop) {
   // Mark the collection searched, writing the shared line at most once per
   // SEARCH_MARK_US.
   auto nowSteady = steadyUs();
@@ -111,29 +112,32 @@ std::shared_ptr<IndexReader> ReaderManager::getReader(uint64_t freshness_us, Clo
     lastSearchUs.store(nowSteady, std::memory_order_relaxed);
 
   // Same byte load and branch as the local closed check; no clock or policy load on local storage.
-  if (admission.load(std::memory_order_acquire)) return getFreshReader(deadline);
+  if (admission.load(std::memory_order_acquire)) return getFreshReader(deadline, stop);
   // Fast path, no lock. Publication opens the reader before it advertises the
   // snapshot, so this normally holds right after every commit.
   auto reader = indexReader.load(std::memory_order_acquire);
   if (reader && !stale(*reader, freshness_us, false) && !schemaChanged(*reader)) return reader;
 
-  return openReader(freshness_us, deadline);
+  return openReader(freshness_us, deadline, stop);
 }
 
-std::shared_ptr<IndexReader> ReaderManager::openReader(uint64_t freshness_us, Clock::time_point deadline) {
+std::shared_ptr<IndexReader> ReaderManager::openReader(uint64_t freshness_us, Clock::time_point deadline,
+                                                      const std::stop_token& stop) {
   // The publication-time open was skipped (an idle collection, a writer
   // reopening an existing index) or failed. One thread reopens; the others
   // need the new snapshot (freshness or schema), so they wait for it, up to
-  // their deadline, and are counted. A publish() or close() wakes them too.
+  // their deadline or cancellation, and are counted. A publish() or close()
+  // wakes them too.
   std::shared_ptr<IndexReader> reader;
   std::shared_ptr<FilterCache> cache;
+  uint64_t attempt = 0;
   MetricScope wait;
   {
     std::unique_lock lock(indexReaderMutex);
-    // Past its deadline a waiter searches the reader it has, counted as a
-    // cancelled wait, unless that reader predates a schema change (results
-    // would silently use the old schema) or none is published: then it fails,
-    // retryably.
+    // Past its deadline, or cancelled, a waiter searches the reader it has,
+    // counted as a cancelled wait, unless that reader predates a schema change
+    // (results would silently use the old schema) or none is published: then
+    // it fails, retryably.
     auto giveUp = [&]() -> std::shared_ptr<IndexReader> {
       if (!wait.active()) wait.begin(*metrics, metricActivity(MetricStage::READER_WAIT));
       if (!reader || schemaChanged(*reader)) {
@@ -143,6 +147,7 @@ std::shared_ptr<IndexReader> ReaderManager::openReader(uint64_t freshness_us, Cl
       LOG_DEBUG("a reader reopen outlasted a search deadline: searched the previous reader (gen={})", reader->commitId());
       return reader;  // `wait` ends as cancelled
     };
+    uint64_t sharedOpen = 0;  // the open this waiter last slept through
     for (;;) {
       checkOpen();
       reader = indexReader.load(std::memory_order_acquire);
@@ -150,23 +155,31 @@ std::shared_ptr<IndexReader> ReaderManager::openReader(uint64_t freshness_us, Cl
         wait.finish(MetricOutcome::OK);
         return reader;
       }
-      bool pastDeadline = deadline != Clock::time_point::max() && Clock::now() >= deadline;
+      // An open this waiter shared failed, and nothing since serves it: it
+      // fails too, instead of each waiter retrying the open in turn.
+      if (sharedOpen && failedOpen >= sharedOpen) {
+        wait.finish(MetricOutcome::ERROR);
+        std::rethrow_exception(openFailure);
+      }
+      bool pastDeadline = stop.stop_requested()
+          || (deadline != Clock::time_point::max() && Clock::now() >= deadline);
       if (!opening) {
         if (reader && pastDeadline) return giveUp();
         break;
       }
       if (pastDeadline) return giveUp();
       if (!wait.active()) wait.begin(*metrics, metricActivity(MetricStage::READER_WAIT));
+      sharedOpen = openAttempts;
       auto seen = changes;
       auto done = [&] { return !opening || changes != seen || isClosed(); };
-      if (deadline == Clock::time_point::max()) readerChanged.wait(lock, done);
-      else readerChanged.wait_until(lock, deadline, done);
+      if (deadline == Clock::time_point::max()) readerChanged.wait(lock, stop, done);
+      else readerChanged.wait_until(lock, stop, deadline, done);
     }
     opening = true;
+    attempt = ++openAttempts;
     cache = filterCache;
     wait.finish(MetricOutcome::OK);
   }
-  // A failed open hands the reopen to a waiter.
   auto finished = scope_guard([this] {
     {
       std::lock_guard lock(indexReaderMutex);
@@ -195,10 +208,20 @@ std::shared_ptr<IndexReader> ReaderManager::openReader(uint64_t freshness_us, Cl
       }
     }
   };
-  auto opened = openPublished(reader.get());
-  Signal::emit("indexReaderOpened", this);
-  // Hints can run ahead of published; the reopen path follows owning state.
-  while (published.load()->schema->gen_ > opened->schema()->gen_) opened = openPublished(opened.get());
+  std::shared_ptr<IndexReader> opened;
+  try {
+    opened = openPublished(reader.get());
+    Signal::emit("indexReaderOpened", this);
+    // Hints can run ahead of published; the reopen path follows owning state.
+    while (published.load()->schema->gen_ > opened->schema()->gen_) opened = openPublished(opened.get());
+  } catch (...) {
+    // Recorded before `finished` clears `opening`, so every waiter it wakes
+    // sees the failure. A later search opens again.
+    std::lock_guard lock(indexReaderMutex);
+    failedOpen = attempt;
+    openFailure = std::current_exception();
+    throw;
+  }
   // Searches that need the new reader wait on this reopen.
   if (auto nanos = nanosSince(started); logs::slow(logs::settings().slowIndexMs, nanos)) {
     LOG_INFO("slow reader refresh: collection='{}' took={:.0f}ms segments={} (searches needing it waited)",
@@ -255,7 +278,7 @@ void ReaderManager::requireFresh() {
       + " admission_margin_ms=" + std::to_string(freshness->policy.margin.count()));
 }
 
-std::shared_ptr<IndexReader> ReaderManager::getFreshReader(Clock::time_point deadline) {
+std::shared_ptr<IndexReader> ReaderManager::getFreshReader(Clock::time_point deadline, const std::stop_token& stop) {
   auto matches = [](const IndexReader& reader, const std::shared_ptr<const CommitSnapshot>& current) {
     return current && reader.commitId() == current->id.index_gen && reader.schema() == current->schema;
   };
@@ -263,13 +286,13 @@ std::shared_ptr<IndexReader> ReaderManager::getFreshReader(Clock::time_point dea
     checkOpen();
     requireFresh();
     auto reader = indexReader.load(std::memory_order_acquire);
-    if (!reader || !matches(*reader, published.load(std::memory_order_acquire))) reader = openReader(0, deadline);
+    if (!reader || !matches(*reader, published.load(std::memory_order_acquire))) reader = openReader(0, deadline, stop);
     // Opening may outlast the margin. A newer observation must not authorize an older candidate.
     checkOpen();
     requireFresh();
     if (matches(*reader, published.load(std::memory_order_acquire))) return reader;
     // Admission requires the published snapshot: no fallback to an older reader.
-    if (deadline != Clock::time_point::max() && Clock::now() >= deadline)
+    if (stop.stop_requested() || (deadline != Clock::time_point::max() && Clock::now() >= deadline))
       throw ApiError(ErrorKind::UNAVAILABLE, "reader_opening", "the collection is still opening its reader");
   }
 }
