@@ -16,12 +16,19 @@ void ObjectFileWrites::stop() noexcept {
   std::lock_guard lock(mutex);
   stopped = true;
   for (auto& entry : active) entry.second.request_stop();
+  try { if (wake) wake(); } catch (...) {}
+}
+
+void ObjectFileWrites::notifyFailure() {
+  std::lock_guard lock(mutex);
+  if (wake) wake();
 }
 
 ObjectFile::ObjectFile(std::string_view name, std::string_view key, std::shared_ptr<ObjectStore> store,
                        std::shared_ptr<ObjectFileWrites> owner, UploadLane lane)
     : File(name), store(std::move(store)), owner(std::move(owner)),
-      upload(createObject(*this->store, key, lane, cancellation.get_token())) {
+      upload(createObject(*this->store, key, lane, cancellation.get_token(),
+                          [registry = this->owner] { registry->notifyFailure(); })) {
   std::lock_guard lock(this->owner->mutex);
   registration = this->owner->active.emplace(name, cancellation);
   if (this->owner->stopped) cancellation.request_stop();
@@ -30,6 +37,11 @@ ObjectFile::ObjectFile(std::string_view name, std::string_view key, std::shared_
 ObjectFile::~ObjectFile() {
   std::lock_guard lock(owner->mutex);
   owner->active.erase(registration);
+}
+
+File::PendingWrite ObjectFile::pendingWrite() const noexcept {
+  if (finishAttempted) return {};
+  return {upload.firstBegin(), upload.firstFailure()};
 }
 
 template<class Action> void ObjectFile::writing(Action&& action) {

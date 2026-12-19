@@ -322,6 +322,11 @@ struct ObjectUpload::State {
 
   ~State() { cleanup(); }
 
+  std::exception_ptr firstFailure() const noexcept {
+    const std::lock_guard lock(mutex);
+    return failure;
+  }
+
   void checkFailure() const {
     const std::lock_guard lock(mutex);
     if (failure) std::rethrow_exception(failure);
@@ -329,11 +334,16 @@ struct ObjectUpload::State {
   }
 
   void fail(std::exception_ptr error) {
+    bool first;
     {
       const std::lock_guard lock(mutex);
-      if (!failure) failure = std::move(error);
+      first = !failure;
+      if (first) failure = std::move(error);
     }
     stop.request_stop();
+    if (first && check.failed) {
+      try { check.failed(); } catch (...) {}
+    }
   }
 
   void drain() {
@@ -568,10 +578,12 @@ std::optional<std::chrono::steady_clock::time_point> ObjectUpload::firstBegin() 
   return state->beganAt;
 }
 void ObjectUpload::checkFailure() const { state->checkFailure(); }
+std::exception_ptr ObjectUpload::firstFailure() const noexcept { return state->firstFailure(); }
 void ObjectUpload::cancel() noexcept { state->stop.request_stop(); }
 
-ObjectUpload createObject(UploadWorkers& workers, std::string_view key, UploadLane lane, std::stop_token stop) {
-  return ObjectUpload(workers, key, {}, {.lane = lane}, stop);
+ObjectUpload createObject(UploadWorkers& workers, std::string_view key, UploadLane lane, std::stop_token stop,
+                          std::function<void()> failed) {
+  return ObjectUpload(workers, key, {}, {.lane = lane, .failed = std::move(failed)}, stop);
 }
 
 void uploadOrReuseObject(UploadWorkers& workers, std::string_view key, ReadSource& source,

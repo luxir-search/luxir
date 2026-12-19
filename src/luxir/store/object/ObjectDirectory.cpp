@@ -31,10 +31,10 @@ void listPages(ObjectStore& store, std::string_view prefix, std::stop_token stop
 ObjectDirectory::ObjectDirectory(std::shared_ptr<ObjectStore> store, std::string prefix, ReadIdentity identity,
                                  uint64_t maxWholeBytes, ObjectAccess access, std::stop_token stop,
                                  std::shared_ptr<ObjectRetirement> retirement, std::filesystem::path temps,
-                                 uint64_t mergeTailAllowance)
+                                 uint64_t mergeTailAllowance, std::chrono::milliseconds uploadAge)
     : Directory(std::move(temps)), store(std::move(store)), prefix(std::move(prefix)), identity(std::move(identity)),
       maxWholeBytes(maxWholeBytes), access(access), retirement(std::move(retirement)), stop(stop),
-      mergeTailAllowance(mergeTailAllowance) {
+      mergeTailAllowance(mergeTailAllowance), uploadAge(uploadAge) {
   if (access != ObjectAccess::READ_ONLY && !this->store->supportsWrites()) reject();
   if (access == ObjectAccess::WRITE && this->retirement) fileWrites = std::make_shared<ObjectFileWrites>();
 }
@@ -139,6 +139,12 @@ uint64_t ObjectDirectory::preferredMergeOutputFiles() const {
   return fileWrites ? mergeTailAllowance / objectSinglePutBytes : UINT64_MAX;
 }
 
+void ObjectDirectory::watchUploadFailures(std::function<void()> wake) {
+  if (!fileWrites) return;
+  std::lock_guard lock(fileWrites->mutex);
+  fileWrites->wake = std::move(wake);
+}
+
 std::unique_ptr<File> ObjectDirectory::createFile(std::string_view name) { return createFile(name, {}); }
 
 std::unique_ptr<File> ObjectDirectory::createFile(std::string_view name, FileCreateOptions options) {
@@ -200,9 +206,10 @@ void ObjectDirectory::reject() { throw ReadOnlyError("object store is read-only"
 
 ObjectDirFactory::ObjectDirFactory(std::shared_ptr<ObjectStore> store, std::string backend, std::string nameSpace,
                                    std::string prefix, uint64_t maxWholeBytes, ObjectAccess access, std::stop_token stop,
-                                   std::filesystem::path privateRoot, uint64_t mergeTailAllowance)
+                                   std::filesystem::path privateRoot, uint64_t mergeTailAllowance,
+                                   std::chrono::milliseconds uploadAge)
     : store(std::move(store)), prefix(std::move(prefix)), identity{std::move(backend), std::move(nameSpace), "", ""},
-      maxWholeBytes(maxWholeBytes), access(access), stop(stop), mergeTailAllowance(mergeTailAllowance) {
+      maxWholeBytes(maxWholeBytes), access(access), stop(stop), mergeTailAllowance(mergeTailAllowance), uploadAge(uploadAge) {
   if (!this->store || identity.backend.empty() || identity.nameSpace.empty() || !maxWholeBytes) {
     throw std::invalid_argument("object storage requires a transport, identity and positive whole-get limit");
   }
@@ -235,7 +242,7 @@ std::shared_ptr<Directory> ObjectDirFactory::directory(StorageRoot root, std::st
     throw ReadOnlyError("object storage has no node-private directory");
   }
   return std::make_shared<ObjectDirectory>(store, directoryPrefix(root, path), identity, maxWholeBytes, access, stop,
-                                           retirement, temps, mergeTailAllowance);
+                                           retirement, temps, mergeTailAllowance, uploadAge);
 }
 
 void ObjectDirFactory::reservePrefix(std::string_view owner) {

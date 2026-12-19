@@ -47,6 +47,7 @@ struct UploadCheck {
   std::optional<uint64_t> xxh3 = {}; // The file's immutable manifest digest.
   std::function<void(uint64_t)> confirmed = {}; // Part callbacks run on upload workers and must not wait on other uploads.
   UploadLane lane = UploadLane::BULK;
+  std::function<void()> failed = {}; // Signals the first latched error without waiting for the owner.
 };
 
 uint64_t objectUploadPartBytes(uint64_t size);
@@ -58,7 +59,7 @@ class ObjectUpload {
   std::unique_ptr<State> state;
 
   ObjectUpload(UploadWorkers&, std::string_view, std::optional<uint64_t>, UploadCheck, std::stop_token);
-  friend ObjectUpload createObject(UploadWorkers&, std::string_view, UploadLane, std::stop_token);
+  friend ObjectUpload createObject(UploadWorkers&, std::string_view, UploadLane, std::stop_token, std::function<void()>);
   friend void uploadOrReuseObject(UploadWorkers&, std::string_view, ReadSource&, std::stop_token, const UploadCheck&);
 public:
   ~ObjectUpload();
@@ -73,16 +74,17 @@ public:
   uint64_t size() const noexcept;
   size_t tailCapacity() const noexcept;
   std::optional<std::chrono::steady_clock::time_point> firstBegin() const noexcept;
+  std::exception_ptr firstFailure() const noexcept;
   void checkFailure() const; // Checks the latched error and cancellation before more producer work.
   void cancel() noexcept; // Thread-safe signal. Finish or destruction drains and aborts.
 };
 
 // An already-taken name is a conflict.
 ObjectUpload createObject(UploadWorkers& workers, std::string_view key, UploadLane lane,
-                          std::stop_token stop = {});
+                          std::stop_token stop = {}, std::function<void()> failed = {});
 inline ObjectUpload createObject(ObjectStore& store, std::string_view key, UploadLane lane,
-                                 std::stop_token stop = {}) {
-  return createObject(store.uploadWorkers(), key, lane, stop);
+                                 std::stop_token stop = {}, std::function<void()> failed = {}) {
+  return createObject(store.uploadWorkers(), key, lane, stop, std::move(failed));
 }
 
 void uploadOrReuseObject(UploadWorkers& workers, std::string_view key, ReadSource& source,

@@ -123,6 +123,10 @@ public:
   virtual Capabilities capabilities() const { return 0; }
   // Soft per-merge limit on physical output files, including the primary.
   virtual uint64_t preferredMergeOutputFiles() const { return UINT64_MAX; }
+  // A positive upload age enables the writer's claim watch and idle flush deadline.
+  virtual std::chrono::milliseconds uploadMaxAge() const { return {}; }
+  // Register a signal-only callback for failed uploads or a stopped claim. Clearing it waits out the callback.
+  virtual void watchUploadFailures(std::function<void()>) {}
 
   // The factory's node-private temporary root. RAM and read-only views have none.
   const std::filesystem::path privateTemps;

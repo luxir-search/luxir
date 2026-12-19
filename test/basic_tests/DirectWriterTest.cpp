@@ -44,6 +44,38 @@ LuxirConfig ramWriterConfig(const std::filesystem::path& scratch) {
   return config;
 }
 
+TEST(DirectWriterTest, WriterDestructionAfterItsDirectoryExpires) {
+  for (bool fenced : {false, true}) {
+    SCOPED_TRACE(fenced);
+    auto store = std::make_shared<RamObjectStore>();
+    fixtureReader = store->client();
+    auto clear = scope_guard([] { fixtureReader.reset(); });
+    Temp scratch;
+    auto config = ramWriterConfig(scratch.path);
+    config.index.max_inverter_ram_mb = 256;
+    LuxirNode writer(config, Mode::PULL);
+    largeStoredSchema(writer);
+    ASSERT_TRUE(largeStoredBatch(writer, 0, 40, false, false).success);
+    auto& workers = fixtureReader->uploadWorkers();
+    ASSERT_GT(workers.stats().tailBytes, 0u);
+    std::weak_ptr<Directory> directory;
+    std::shared_ptr<IndexWriter> index;
+    {
+      auto shard = writer.getCollection("main")->getShard();
+      directory = shard->getDirectory();
+      index = shard->requireIndexWriter();
+    }
+    if (fenced) index->fail("test fence before first close");
+    writer.deleteCollection(CollectionId::of("main"));
+    ASSERT_TRUE(directory.expired());
+    EXPECT_EQ(0u, workers.stats().allocatedBytes);
+    EXPECT_TRUE(std::ranges::any_of(store->takeRequests(), [](const auto& req) {
+      return req.operation == RamObjectStore::ABORT_UPLOAD;
+    }));
+    index.reset();
+  }
+}
+
 TEST(DirectWriterTest, VersityFileExtentsAndCursorContracts) {
   if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
   Temp scratch;
@@ -238,37 +270,6 @@ TEST(DirectWriterTest, VersityAbandonPrefixCancelsSiblingsAndLeavesOtherFiles) {
   EXPECT_EQ(0u, store->uploadWorkers().stats().allocatedBytes);
 }
 
-void largeStoredSchema(LuxirNode& node) {
-  SchemaBuilder schema;
-  for (std::string_view name : {"_body_", "_notes_"}) {
-    schema.storedResource(name).max_docs_per_chunk = 1;
-    auto& field = schema.field(name == "_body_" ? "body_text" : "notes_text");
-    field.type = api::FieldDef::FieldClass::TEXT;
-    field.index = api::FieldDef::IndexMode::NONE;
-    field.stored = true;
-    field.stored_resource = name;
-  }
-  schema.set(*node.getCollection("main"));
-}
-
-IndexResult largeStoredBatch(LuxirNode& node, int first, int count, bool commit) {
-  CollectionHelper::UpdateBuilder update;
-  uint32_t state = first + 1;
-  for (int i = first; i < first + count; ++i) {
-    std::string data(256 << 10, ' ');
-    for (auto& c : data) {
-      state ^= state << 13;
-      state ^= state >> 17;
-      state ^= state << 5;
-      c = (char)('a' + state % 26);
-    }
-    update.add(flatdoc("id", std::to_string(i), "text_w", "needle", "title_s", std::to_string(i),
-                       "body_text", data, "notes_text", data));
-  }
-  if (commit) update.commit();
-  return CollectionHelper(node).submit(update);
-}
-
 std::vector<std::string> largeStoredRow(LuxirNode& node, std::string_view id) {
   auto req = localReq(node.getSearchEngine());
   req->collection("main").topDocs("q").matchQuery("id", id).fields({"body_text", "notes_text"});
@@ -411,7 +412,10 @@ TEST(DirectWriterTest, VersityMultipartFlushAndMergeWithOneFreePartSlot) {
     CollectionHelper::UpdateBuilder merge;
     return CollectionHelper(writer).submit(merge.commit(true, 1));
   });
-  ASSERT_TRUE(poll([&] { return workers.stats().waitingForFlight > 0; }));
+  ASSERT_TRUE(poll([&] {
+    auto stats = workers.stats();
+    return stats.waitingForFlight > 0 && stats.flightBytes == 4 * objectSinglePutBytes;
+  }));
   foreground = std::async(std::launch::async, [&] {
     auto dir = factory->directory(StorageRoot::AUTHORITATIVE, "");
     auto file = dir->createFile("foreground-test");

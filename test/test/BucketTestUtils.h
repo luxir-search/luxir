@@ -9,11 +9,15 @@
 #include <cstring>
 #include <thread>
 
+namespace luxir::test { struct IndexResult; }
+
 namespace luxir::test::bucket_test {
 
 using namespace std::chrono_literals;
 
 std::optional<std::string> readObjectRanges(ObjectStore& store, std::string_view key);
+void largeStoredSchema(LuxirNode& node);
+IndexResult largeStoredBatch(LuxirNode& node, int first, int count, bool commit, bool withNotes = true);
 
 inline void appendUpload(ObjectUpload& upload, std::string_view data) {
   while (!data.empty()) {

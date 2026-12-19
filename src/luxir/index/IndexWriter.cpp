@@ -218,7 +218,7 @@ public:
 IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Schema> schema,
                          IndexRamBudget* sharedIndexRamBudget, int mergeFactor, std::string initialIncarnation,
                          oneapi::tbb::task_arena* arena, std::optional<WriterOpen> opened)
-  : dir(snapshots.dir),
+  : dir(snapshots.dir), uploadAge(dir.uploadMaxAge()),
     privateIndexRamBudget(sharedIndexRamBudget == nullptr ? std::make_unique<IndexRamBudget>() : nullptr),
     indexRamBudget(sharedIndexRamBudget == nullptr ? privateIndexRamBudget.get() : sharedIndexRamBudget),
     snapshots(snapshots) {
@@ -544,6 +544,11 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
   });
   openingCommit = lastSnapshot.load()->id;
   if (openedHere) activateIndexSort();
+  if (uploadAge.count()) {
+    dir.watchUploadFailures([this] {
+      DeadlineScheduler::global().arm(completionReclaimSlot, DeadlineScheduler::Clock::now());
+    });
+  }
 }
 
 void IndexWriter::activateIndexSort() {
@@ -588,14 +593,15 @@ void IndexWriter::failLocked(const std::shared_ptr<const std::string>& reason) n
 
 void IndexWriter::close() {
   Signal::emit("writerClosing", this);
-  // No delete-pass retry fires once this returns; detach waits out a running one.
-  DeadlineScheduler::global().detach(deletePassRetrySlot);
-  DeadlineScheduler::global().detach(sortPassSlot);
-  DeadlineScheduler::global().detach(completionReclaimSlot);
   // Fatal publication can happen inside a graph task. Drain here even when
   // already marked, never recursively from the publishing task itself.
   std::lock_guard closeLock(closeMutex);
-  {
+  if (!closed.load(std::memory_order_relaxed)) {
+    // The directory can disappear after the shard's first close.
+    if (uploadAge.count()) dir.watchUploadFailures({});
+    DeadlineScheduler::global().detach(deletePassRetrySlot);
+    DeadlineScheduler::global().detach(sortPassSlot);
+    DeadlineScheduler::global().detach(completionReclaimSlot);
     std::lock_guard publicationLock(publicationMutex);
     std::lock_guard lock(indexMutex);
     closed.store(true, std::memory_order_release);
@@ -616,9 +622,11 @@ void IndexWriter::close() {
   // of the graph still going on?
   updateGraph->wait_for_all();
 
+  Inverters discarded;
   std::vector<UpdateMessage*> abandoned;
   {
     const std::lock_guard<std::mutex> lock(indexMutex);
+    if (uploadAge.count()) discarded.swap(idleInverters);
     abandoned.reserve(pendingForceMerges.size() + (activeForceMerge == nullptr ? 0 : 1));
     if (activeForceMerge != nullptr) {
       abandoned.push_back(activeForceMerge);
@@ -629,6 +637,7 @@ void IndexWriter::close() {
       pendingForceMerges.pop_front();
     }
   }
+  discarded.clear();
 
   for (auto* origin : abandoned) {
     setForceMergeError(*origin, "IndexWriter shut down before publication");
@@ -1564,7 +1573,9 @@ void IndexWriter::postDeadlineWake(WriterWake reason, DeadlineScheduler::Slot& s
     LOG_WARN("Deadline wake submission failed: unknown exception");
   }
   // Firing disarms the slot. detach() excludes a rearm racing close.
-  if (!isClosed()) DeadlineScheduler::global().arm(slot, DeadlineScheduler::Clock::now() + std::chrono::milliseconds(100));
+  if (!isClosed() || (reason == WriterWake::PRESSURE && uploadAge.count() && !closed.load(std::memory_order_relaxed))) {
+    DeadlineScheduler::global().arm(slot, DeadlineScheduler::Clock::now() + std::chrono::milliseconds(100));
+  }
 }
 
 int32_t IndexWriter::_mergeLevelLocked(SegInfo& seg) {
@@ -1810,7 +1821,7 @@ Inverter& IndexWriter::obtainInverter(uint64_t updateVersion, std::shared_ptr<Sc
   for (auto it = idleInverters.begin(); it != idleInverters.end();) {
     auto* idle = (it++)->first;
     if (idle->schema != current) {
-      if (!startIdleFlushLocked(*idle, false)) {
+      if (!startIdleFlushLocked(*idle, IdleFlush::EXPLICIT)) {
         throw std::runtime_error("Segment flush node rejected a stale inverter");
       }
     } else if (idle->schema == pinned && (!inverter || idle->minVersion < inverter->minVersion)) {
@@ -1859,52 +1870,98 @@ void IndexWriter::pressureCheckBody() {
   // the coalescing boundary that avoids both lost wakeups and self-requeue loops
   // when this writer has no eligible victim.
   pressureCheckQueued.store(false, std::memory_order_release);
-  if (isClosed()) return;
+  if (isClosed()) {
+    if (uploadAge.count() && failed.load(std::memory_order_acquire)) {
+      // Aborting uploads can wait. Destroy the fenced writer's idle files outside indexMutex.
+      {
+        Inverters discarded;
+        const std::lock_guard lock(indexMutex);
+        discarded.swap(idleInverters);
+      }
+      Signal::emit("fencedIdleInvertersDiscarded", this);
+    }
+    return;
+  }
 
   const std::lock_guard<std::mutex> lock(indexMutex);
+  if (uploadAge.count()) {
+    using Clock = DeadlineScheduler::Clock;
+    auto now = Clock::now();
+    auto next = Clock::time_point::max();
+    for (auto it = idleInverters.begin(); it != idleInverters.end();) {
+      auto& inverter = *(it++)->second;
+      next = std::min(next, reclaimUploadLocked(inverter, now));
+    }
+    if (next != Clock::time_point::max()) DeadlineScheduler::global().arm(completionReclaimSlot, next);
+    Signal::emit("idleUploadReclaimScanned", this);
+  }
   flushPinningInverterLocked();
   pressureShedIdleLocked();
+}
+
+DeadlineScheduler::Clock::time_point IndexWriter::reclaimUploadLocked(
+    Inverter& inverter, DeadlineScheduler::Clock::time_point now) {
+  using Clock = DeadlineScheduler::Clock;
+  auto output = inverter.getPostingsWriter().pendingOutput();
+  auto deadline = output.began ? *output.began + uploadAge : Clock::time_point::max();
+  if (output.began) Signal::emit("idleUploadDeadline", this, &deadline);
+  if (!output.error && now < deadline) return deadline;
+  // Leave the error with its file for the flush to distinguish from a rejected request.
+  startIdleFlushLocked(inverter, IdleFlush::AUTOMATIC);
+  return Clock::time_point::max(); // Submission arms its own retry if needed.
 }
 
 // Caller holds indexMutex.  A pressure claim and the budget's global draining
 // increment are one transaction, so concurrent writers may all inspect local
 // victims but only still-needed victims transition to flushing.
-bool IndexWriter::startIdleFlushLocked(Inverter& inverter, bool pressure) {
-  auto it = idleInverters.find(&inverter);
-  assert(it != idleInverters.end());
-
-  if (pressure) {
+bool IndexWriter::startIdleFlushLocked(Inverter& inverter, IdleFlush mode) {
+  using Clock = DeadlineScheduler::Clock;
+  if (mode != IdleFlush::EXPLICIT && automaticFlushRetry != Clock::time_point()) {
+    if (Clock::now() < automaticFlushRetry) {
+      DeadlineScheduler::global().arm(completionReclaimSlot, automaticFlushRetry);
+      return false;
+    }
+    automaticFlushRetry = {};
+  }
+  if (mode == IdleFlush::PRESSURE) {
     if (!inverter.ramGuard.tryMarkDrainingForPressure((int64_t)inverter.retainedDeleteBytes())) return false;
   } else {
     inverter.ramGuard.markDraining((int64_t)inverter.retainedDeleteBytes());
   }
 
-  decltype(flushingInverters)::iterator flushingIt;
+  std::exception_ptr error;
   try {
-    auto [inserted, success] = flushingInverters.try_emplace(&inverter);
-    assert(success);
-    flushingIt = inserted;
+    if (queueFlushLocked(idleInverters, inverter)) return true;
   } catch (...) {
-    inverter.ramGuard.clearDraining();
-    throw;
+    error = std::current_exception();
   }
+  automaticFlushRetry = Clock::now() + std::chrono::milliseconds(100);
+  DeadlineScheduler::global().arm(completionReclaimSlot, automaticFlushRetry);
+  // Clearing draining can itself wake pressure reclaim, so set the retry first.
+  inverter.ramGuard.clearDraining();
+  Signal::emit("automaticFlushRetry", this, &automaticFlushRetry);
+  if (error && mode == IdleFlush::EXPLICIT) std::rethrow_exception(error);
+  return false;
+}
 
-  // Keep the idle slot so a rejected submission can restore ownership without allocating.
+bool IndexWriter::queueFlushLocked(Inverters& source, Inverter& inverter) {
+  auto it = source.find(&inverter);
+  assert(it != source.end());
+  Signal::emit("beforeFlushQueueReserve", this, &inverter);
+  auto [flushingIt, inserted] = flushingInverters.try_emplace(&inverter);
+  assert(inserted);
+  // Keep the source slot so a rejected submission restores ownership without allocating.
   flushingIt->second = std::move(it->second);
   bool accepted = false;
-  try {
-    accepted = !Signal::emit("rejectIdleFlushSubmission", this, &inverter) && segmentFlushNode->try_put(&inverter);
-  } catch (...) {
-  }
-  if (accepted) {
-    idleInverters.erase(it);
-    return true;
-  }
-
-  it->second = std::move(flushingIt->second);
-  flushingInverters.erase(flushingIt);
-  inverter.ramGuard.clearDraining();
-  return false;
+  auto restore = scope_guard([&] {
+    if (accepted) return;
+    it->second = std::move(flushingIt->second);
+    flushingInverters.erase(flushingIt);
+  });
+  auto hook = &source == &idleInverters ? "rejectIdleFlushSubmission" : "rejectBusyFlushSubmission";
+  accepted = !Signal::emit(hook, this, &inverter) && segmentFlushNode->try_put(&inverter);
+  if (accepted) source.erase(it);
+  return accepted;
 }
 
 // Caller holds indexMutex. Largest-relief-first sheds inverters whose flush frees
@@ -1959,7 +2016,7 @@ void IndexWriter::pressureShedIdleLocked() {
     if (victim == nullptr) victim = deferred;
     size_t victimBytes = victim ? victim->memSize() : 0;
     if (victim == nullptr) return;
-    if (!startIdleFlushLocked(*victim, true)) {
+    if (!startIdleFlushLocked(*victim, IdleFlush::PRESSURE)) {
       if (indexRamBudget->needsCompletionSpace() && !isClosed())
         DeadlineScheduler::global().arm(completionReclaimSlot, DeadlineScheduler::Clock::now() + std::chrono::milliseconds(100));
       return;
@@ -1978,13 +2035,25 @@ void IndexWriter::releaseInverter(Inverter& inverter, bool flush) {
   // The undo scope is the update message that held this inverter; marks must
   // not outlive the release.
   inverter.clearUndoLog();
+  Signal::emit("beforeInverterRelease", this, &inverter);
 
-  const std::lock_guard<std::mutex> lock(indexMutex);
+  std::unique_ptr<Inverter> discarded;
+  std::unique_lock lock(indexMutex);
   lastIngest = DeadlineScheduler::Clock::now();
   auto it = busyInverters.find(&inverter);
   if (it == busyInverters.end()) {
     LOG_ERROR("Inverter not found in busy list.");
     assert(false); // should never happen
+  }
+  if (failed.load(std::memory_order_acquire)) {
+    // A stopped writer can run its idle sweep before this batch returns.
+    discarded = std::move(it->second);
+    busyInverters.erase(it);
+    if (inverter.minDocVersion == minInverterDocVersion) minInverterDocVersion = minDocumentVersionLocked();
+    if (auto* commit = inverter.commitInfo; commit && --commit->leftToFlush == 0) {
+      _releaseToCommitSequencer(commit->updateMessage); // The commit body reports the fence.
+    }
+    return;
   }
 
   // Resync this inverter's share of the global indexing RAM budget - once per
@@ -2019,13 +2088,19 @@ void IndexWriter::releaseInverter(Inverter& inverter, bool flush) {
     } else {
       INDEX_DEBUG("inverter={} flush requested.", inverter);
     }
-    auto [flushingIt, success] =
-        flushingInverters.emplace(&inverter, std::move(it->second));
-    assert(success);
-    flushingIt->second->ramGuard.markDraining((int64_t)inverter.retainedDeleteBytes());
-    it = busyInverters.erase(it);
-    if (!segmentFlushNode->try_put(&inverter)) {
-      throw std::runtime_error("Segment flush node rejected a released inverter");
+    inverter.ramGuard.markDraining((int64_t)inverter.retainedDeleteBytes());
+    try {
+      if (!queueFlushLocked(busyInverters, inverter)) {
+        throw std::runtime_error("Segment flush node rejected a released inverter");
+      }
+    } catch (...) {
+      auto error = std::current_exception();
+      inverter.ramGuard.clearDraining();
+      lock.unlock();
+      // The busy slot still owns the buffer. Use the normal aborted-flush path
+      // to fence lost work and return any attached commit hold.
+      segmentFlushBody(inverter, std::move(error));
+      return;
     }
   }
   else {
@@ -2033,6 +2108,12 @@ void IndexWriter::releaseInverter(Inverter& inverter, bool flush) {
     // return inverter to idle pool
     idleInverters.emplace(&inverter, std::move(it->second));
     busyInverters.erase(it);
+    if (uploadAge.count()) {
+      auto next = reclaimUploadLocked(inverter, lastIngest);
+      if (next != DeadlineScheduler::Clock::time_point::max()) {
+        DeadlineScheduler::global().arm(completionReclaimSlot, next);
+      }
+    }
     // Only the frontier holder going idle can make it worth flushing.
     if (inverter.minDocVersion == minInverterDocVersion) flushPinningInverterLocked();
   }
@@ -2230,6 +2311,25 @@ std::optional<CommitId> IndexWriter::commit(UpdateMessage::CommitType commitType
 }
 
 
+void IndexWriter::completeUpdate(UpdateMessage& msg) {
+  try {
+    if (msg.result.ok() && failed.load(std::memory_order_acquire)) {
+      setException(msg.result, std::make_exception_ptr(IndexWriterClosedError("index writer has failed")));
+    }
+    msg.done(*this);
+  } catch (const std::exception& e) {
+    try {
+      LOG_ERROR("update completion threw: msg={} exception={}", (void*)&msg, e.what());
+    } catch (...) {
+    }
+  } catch (...) {
+    try {
+      LOG_ERROR("update completion threw: msg={} unknown exception", (void*)&msg);
+    } catch (...) {
+    }
+  }
+}
+
 void IndexWriter::initiateCommit(UpdateMessage& msg) {
   INDEX_DEBUG("initiateCommit: msg={} STARTING", (void*)&msg);
   auto emptyCommitInfo = std::make_unique<CommitInfo>();
@@ -2303,7 +2403,7 @@ void IndexWriter::initiateCommit(UpdateMessage& msg) {
             LOG_ERROR("Idle inverter is part of another commit.");
           }
 
-          if (!startIdleFlushLocked(*current->second, false)) {
+          if (!startIdleFlushLocked(*current->second, IdleFlush::EXPLICIT)) {
             throw std::runtime_error("Segment flush node rejected a commit inverter");
           }
         }
@@ -2431,7 +2531,7 @@ void IndexWriter::flushPinningInverterLocked() noexcept {
   uint64_t released = 0;
   for (const auto& batch : pendingDeletes.between(first, next)) released += batch->memSize();
   try {
-    if (released >= oldest->memSize() && startIdleFlushLocked(*oldest, false)) {
+    if (released >= oldest->memSize() && startIdleFlushLocked(*oldest, IdleFlush::AUTOMATIC)) {
       pinningInverterFlushes++;
       Signal::emit("pinningInverterFlush", oldest, (void*)released);
     }
@@ -2524,9 +2624,9 @@ void IndexWriter::deletePassFinished(bool succeeded) {
   Signal::emit("deletePassFinished", this, (void*)prepared);
 }
 
-// Inverter for the segment should already be in the flushingInverters list.
-// This is called in parallel.  The inverter will be deleted.
-void IndexWriter::segmentFlushBody(Inverter& inverter) {
+// A rejected submission still owns its inverter in busyInverters. Otherwise
+// the inverter is in flushingInverters. Either path removes it on completion.
+void IndexWriter::segmentFlushBody(Inverter& inverter, std::exception_ptr submissionFailure) {
   MetricWork metric(*metrics, MetricStage::FLUSH);
   auto flushStarted = std::chrono::steady_clock::now();
   INDEX_DEBUG("segmentFlushBody: inverter={}", inverter);
@@ -2540,7 +2640,8 @@ void IndexWriter::segmentFlushBody(Inverter& inverter) {
   CatalogRange catalog;
   std::optional<FileDescriptor> liveFile;
   bool requestFailed = inverter.failed();
-  bool aborted = requestFailed;
+  if (submissionFailure && !requestFailed) inverter.fail(submissionFailure);
+  bool aborted = inverter.failed();
   if (!aborted) {
     try {
       // uncomment to serialize inverter flushing (for testing purposes)
@@ -2682,13 +2783,14 @@ void IndexWriter::segmentFlushBody(Inverter& inverter) {
       assert(inserted); // should never already exist
     }
 
-    // remove the inverter from the flushingInverters set, but remember it until the end of this function.
-    auto it = flushingInverters.find(&inverter);
-    if (it == flushingInverters.end()) {
+    // Keep the inverter alive until the function exits and releases indexMutex.
+    auto& owners = submissionFailure ? busyInverters : flushingInverters;
+    auto it = owners.find(&inverter);
+    if (it == owners.end()) {
       assert(false);
     }
     inverterPtr = std::move(it->second);
-    flushingInverters.erase(it);
+    owners.erase(it);
     // The cached minimum rises only when the inverter holding it leaves.
     if (inverterPtr->minDocVersion != UINT64_MAX && inverterPtr->minDocVersion == minInverterDocVersion) {
       minInverterDocVersion = minDocumentVersionLocked();

@@ -58,6 +58,7 @@ void Inverter::rejectInputSpace(std::string_view name) const {
 bool Inverter::hasChildRows() const { return maxChildRows > 0; }
 
 bool Inverter::shouldFlush(size_t ramCap, size_t docCap) {
+  postingsWriter.checkOutput();
   auto rows = std::max(getMaxDoc(), maxChildRows);
   if (maxChildRows > 0) {
     docCap = std::min(docCap, (size_t)PostingsReader::MAX_SEGMENT_DOCS);
@@ -346,6 +347,7 @@ void Inverter::InputHandler::indexPoints(Inverter& inverter, std::span<const Geo
 
 
 bool Inverter::flush(std::vector<std::string>* filenames, std::vector<FileDescriptor>* descriptors) {
+  postingsWriter.checkOutput();
   getPostingsWriter().setMaxDoc(getMaxDoc());  // TODO: this won't always be accurate currently?
   if (nested) nested->finish();
   // We could either sort fields first, or after they have been indexed.  Merging segments will presumably

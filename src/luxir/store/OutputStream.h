@@ -4,6 +4,9 @@
 #pragma once
 
 #include <memory_resource>
+#include <chrono>
+#include <exception>
+#include <optional>
 
 #include "StorageMemory.h"
 
@@ -105,6 +108,11 @@ protected:
   static void returnBuffer(OutputStream& source, OutputStream& dest) noexcept;
 
 public:
+  struct PendingWrite {
+    std::optional<std::chrono::steady_clock::time_point> began = {};
+    std::exception_ptr error = {};
+  };
+
   static constexpr size_t NORMAL_WRITE_BUFFER = 128 << 10;
   void limitWriteBuffer(size_t bytes) { writeBufferLimit = bytes; }
 
@@ -117,6 +125,7 @@ public:
   virtual uint64_t digest() const = 0;
   FileDescriptor descriptor() { return {name_, size(), digest()}; }
   virtual size_t pendingWriteBytes() const noexcept { return 0; }
+  virtual PendingWrite pendingWrite() const noexcept { return {}; }
   virtual void cancelWrite() noexcept {}
 
   /// Appends the input RAMFile by stealing its buffers. OutputStream::appendFile

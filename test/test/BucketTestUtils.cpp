@@ -4,6 +4,7 @@
 #include "luxir/server/BucketSyncer.h"
 #include "CollectionHelper.h"
 #include "LocalReq.h"
+#include "SchemaBuilder.h"
 #include <cstdlib>
 
 namespace luxir::test::bucket_test {
@@ -108,6 +109,38 @@ std::vector<std::pair<std::string, std::string>> searchRows(LuxirNode& node) {
   }
   std::ranges::sort(rows);
   return rows;
+}
+
+void largeStoredSchema(LuxirNode& node) {
+  SchemaBuilder schema;
+  for (std::string_view name : {"_body_", "_notes_"}) {
+    schema.storedResource(name).max_docs_per_chunk = 1;
+    auto& field = schema.field(name == "_body_" ? "body_text" : "notes_text");
+    field.type = api::FieldDef::FieldClass::TEXT;
+    field.index = api::FieldDef::IndexMode::NONE;
+    field.stored = true;
+    field.stored_resource = name;
+  }
+  schema.set(*node.getCollection("main"));
+}
+
+IndexResult largeStoredBatch(LuxirNode& node, int first, int count, bool commit, bool withNotes) {
+  CollectionHelper::UpdateBuilder update;
+  uint32_t state = first + 1;
+  for (int i = first; i < first + count; ++i) {
+    std::string data(256 << 10, ' ');
+    for (auto& c : data) {
+      state ^= state << 13;
+      state ^= state >> 17;
+      state ^= state << 5;
+      c = (char)('a' + state % 26);
+    }
+    auto doc = flatdoc("id", std::to_string(i), "text_w", "needle", "title_s", std::to_string(i), "body_text", data);
+    if (withNotes) doc.push_back({"notes_text", std::move(data)});
+    update.add(doc);
+  }
+  if (commit) update.commit();
+  return CollectionHelper(node).submit(update);
 }
 
 bool add(LuxirNode& node, std::string id) {

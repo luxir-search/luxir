@@ -137,6 +137,24 @@ public:
     return bytes;
   }
 
+  // Only the producer or the owner of an idle inverter inspects the files.
+  File::PendingWrite pendingOutput() const noexcept {
+    if (!streamingOutput) return {};
+    File::PendingWrite result;
+    auto include = [&](const DataFile& file) {
+      auto writing = file.file->pendingWrite();
+      if (writing.began && (!result.began || *writing.began < *result.began)) result.began = writing.began;
+      if (!result.error) result.error = std::move(writing.error);
+    };
+    if (primary) include(*primary);
+    for (const auto& file : spillFiles) if (file) include(*file);
+    return result;
+  }
+
+  void checkOutput() const {
+    if (auto error = pendingOutput().error) std::rethrow_exception(error);
+  }
+
   // The owner installs its accounting before writing any checkouts. Merge
   // checkouts may call it concurrently.
   // Staging growth may choose file backing. Codec work is already covered by

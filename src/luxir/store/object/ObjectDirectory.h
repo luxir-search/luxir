@@ -13,6 +13,7 @@ class ObjectRetirement;
 struct ObjectFileWrites;
 
 constexpr uint64_t defaultObjectMergeTailBytes = 128ULL << 20;
+constexpr std::chrono::milliseconds defaultObjectUploadMaxAge = std::chrono::minutes(15);
 
 class ObjectDirectory final : public Directory {
   std::shared_ptr<ObjectStore> store;
@@ -24,6 +25,7 @@ class ObjectDirectory final : public Directory {
   std::stop_token stop; // Lifetime cancellation for this object client view.
   std::shared_ptr<ObjectFileWrites> fileWrites; // Cancellation is scoped to this writer claim.
   uint64_t mergeTailAllowance;
+  std::chrono::milliseconds uploadAge;
 
   friend class ObjectDirFactory;
   std::string key(std::string_view name) const;
@@ -33,12 +35,15 @@ public:
   ObjectDirectory(std::shared_ptr<ObjectStore> store, std::string prefix, ReadIdentity identity, uint64_t maxWholeBytes,
                   ObjectAccess access = ObjectAccess::READ_ONLY, std::stop_token stop = {},
                   std::shared_ptr<ObjectRetirement> retirement = {}, std::filesystem::path temps = {},
-                  uint64_t mergeTailAllowance = defaultObjectMergeTailBytes);
+                  uint64_t mergeTailAllowance = defaultObjectMergeTailBytes,
+                  std::chrono::milliseconds uploadAge = defaultObjectUploadMaxAge);
 
   Capabilities capabilities() const override {
     return REMOTE | WHOLE_GET | (access == ObjectAccess::WRITE ? DURABLE_SYNC | STREAMING_OUTPUT : 0);
   }
   uint64_t preferredMergeOutputFiles() const override;
+  std::chrono::milliseconds uploadMaxAge() const override { return fileWrites ? uploadAge : std::chrono::milliseconds(0); }
+  void watchUploadFailures(std::function<void()> wake) override;
   ManifestRecovery manifestRecovery() const override { return ManifestRecovery::TIP_ONLY; }
   // A late PUT can still create an abandoned name. The next claim sweeps older epochs.
   void abandonFile(const std::string&) override;
@@ -75,6 +80,7 @@ class ObjectDirFactory final : public DirectoryFactory {
   std::shared_ptr<ObjectRetirement> retirement;
   std::stop_token stop; // Lifetime cancellation for this object client view.
   uint64_t mergeTailAllowance;
+  std::chrono::milliseconds uploadAge;
 
   std::string directoryPrefix(StorageRoot root, std::string_view path) const;
 public:
@@ -83,7 +89,8 @@ public:
   ObjectDirFactory(std::shared_ptr<ObjectStore> store, std::string backend, std::string nameSpace,
                    std::string prefix = {}, uint64_t maxWholeBytes = defaultMaxWholeBytes,
                    ObjectAccess access = ObjectAccess::READ_ONLY, std::stop_token stop = {},
-                   std::filesystem::path privateRoot = {}, uint64_t mergeTailAllowance = defaultObjectMergeTailBytes);
+                   std::filesystem::path privateRoot = {}, uint64_t mergeTailAllowance = defaultObjectMergeTailBytes,
+                   std::chrono::milliseconds uploadAge = defaultObjectUploadMaxAge);
   static constexpr std::string_view writerReservation = "BUCKET_OWNER";
   bool writesIndex() const { return access == ObjectAccess::WRITE; }
   void reservePrefix(std::string_view owner);

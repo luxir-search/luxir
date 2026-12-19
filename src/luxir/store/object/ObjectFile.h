@@ -14,9 +14,11 @@ struct ObjectFileWrites {
   std::mutex mutex;
   Active active;
   bool stopped = false; // Future files on this claim start cancelled.
+  std::function<void()> wake; // Called under mutex so detaching waits for an in-flight notification.
 
   void cancel(std::string_view name, bool prefix) noexcept;
   void stop() noexcept;
+  void notifyFailure();
 };
 
 class ObjectDirectory;
@@ -49,6 +51,7 @@ public:
   size_t size() override { return upload.size(); }
   uint64_t digest() const override { return hash; }
   size_t pendingWriteBytes() const noexcept override { return upload.tailCapacity() + cursorCapacity; }
+  PendingWrite pendingWrite() const noexcept override;
   void cancelWrite() noexcept override { upload.cancel(); }
   void destructiveAppend(RAMFile& in) override;
 };
