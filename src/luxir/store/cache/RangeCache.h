@@ -34,6 +34,7 @@ public:
   RangeCache(const RangeCache&) = delete;
   RangeCache& operator=(const RangeCache&) = delete;
   uint64_t dataCapacity() const noexcept override;
+  uint64_t readThroughBytes(FileState& file) const noexcept override;
 
   ScopeOwner* admit(const std::shared_ptr<CacheCore>& self, ReadRole role,
       const std::shared_ptr<PinAccount>& account) override;

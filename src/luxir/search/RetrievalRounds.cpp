@@ -463,7 +463,7 @@ struct RetrievalBatch::OrdinalRun {
     auto data = field->terms()->dictionaryBlocks();
     auto offsets = field->termBlockOffsets();
     bool whole = demandWholeDictionary(data, offsets);
-    if (whole || offsets.bytes <= WHOLE_OFFSETS_BYTES) {
+    if (whole || wholeOffsets(*reader->core().getFile(offsets.location.filenum()), offsets)) {
       preload = std::make_unique<OrdinalPreload>(batch, *reader, *field, whole);
     }
   }
@@ -1274,7 +1274,7 @@ void RetrievalBatch::resolveSpills() {
       active += points.size();
       for (const auto& group : arrays) active += group.keys.size();
       bool whole = allowWhole && demandWholeDictionary(data, table);
-      bool wholeTable = allowWhole && table.bytes <= WHOLE_OFFSETS_BYTES;
+      bool wholeTable = allowWhole && wholeOffsets(offsetPart.whole().file(), table);
       if (whole && arrays.empty()) {
         wholeWork.push_back({{points, {}}, WholeRead(first, requestPins, pins, blockPart.whole(), offsetPart.whole())});
         continue;
@@ -1431,9 +1431,10 @@ void RetrievalBatch::resolveSpills() {
       ReadView tableView;
       for (const auto& item : entries) {
         if (!(routed++ & 127)) checkCancelled();
-        bool wholeOffsets = item.firstBit && item.bytes == table.bytes && table.bytes <= WHOLE_OFFSETS_BYTES;
-        auto view = wholeOffsets && !tableView.empty() ? tableView : checkedView(first.view(item.slot), item.bytes);
-        if (wholeOffsets) tableView = view;
+        bool wholeTable = item.firstBit && item.bytes == table.bytes &&
+                          wholeOffsets(*core.getFile(table.location.filenum()), table);
+        auto view = wholeTable && !tableView.empty() ? tableView : checkedView(first.view(item.slot), item.bytes);
+        if (wholeTable) tableView = view;
         continueBlock(terms, &borrow, item, view, blockPart, blocks);
       }
     });

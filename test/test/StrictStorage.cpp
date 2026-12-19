@@ -55,6 +55,7 @@ class ObservedCore final : public cache::CacheCore {
 public:
   ObservedCore(std::shared_ptr<cache::CacheCore> inner, std::shared_ptr<StrictReadObserver> observer)
       : inner(std::move(inner)), observer(std::move(observer)) {}
+  uint64_t readThroughBytes(cache::FileState& file) const noexcept override { return inner->readThroughBytes(file); }
   cache::ScopeOwner* admit(const std::shared_ptr<cache::CacheCore>& self, ReadRole role,
       const std::shared_ptr<PinAccount>& account) override {
     ++observer->ledgers;
