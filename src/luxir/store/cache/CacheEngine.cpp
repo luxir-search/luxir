@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "CacheEngine.h"
+#include "luxir/store/ReadScope.h"
 
 #include <algorithm>
 #include <cassert>
@@ -1599,6 +1600,11 @@ CacheStats Engine::stats() const {
 
 // ---- The inline path's way in, and RangeCache
 
+void throwForeignExtent(const NodeTable* nodes, const PinFile& file) {
+  if (file.nodes != nodes) throw std::invalid_argument("cache: file belongs to another cache");
+  Engine::throwSizeMismatch();
+}
+
 PinFile* pinFile(FileState& state) noexcept {
   FileImpl* file = dynamic_cast<FileImpl*>(&state);
   return file ? &file->pin : nullptr;
@@ -1638,9 +1644,11 @@ class HeadroomScope final : public ScopeOwner {
   std::atomic<bool> ready = false; // Release-publishes one materialization to concurrent first misses.
 public:
   HeadroomScope(const std::shared_ptr<CacheCore>& core, Engine& engine, HeadroomTicket ticket)
-      : ScopeOwner(core, {}), engine(&engine), ticket(std::move(ticket)) { pin = nullptr; }
+      : ScopeOwner(core, {}), engine(&engine), ticket(std::move(ticket)) {
+    pin = nullptr;
+    residentNodes = engine.pinNodes();
+  }
   ~HeadroomScope() override { if (ledger) engine->release(static_cast<LedgerImpl&>(*ledger)); }
-  bool headroom() const noexcept override { return true; }
   const NodeTable* pinNodes() const noexcept override { return engine->pinNodes(); }
   const std::shared_ptr<Ledger>& getLedger(ReadRole role, const std::shared_ptr<PinAccount>& account) override {
     if (!ready.load(std::memory_order_acquire)) {
@@ -1653,29 +1661,41 @@ public:
     return ledger;
   }
   std::optional<ReadView> tryPin(FileState& state, ReadExtent extent, PartKind) override {
-    auto& file = static_cast<FileImpl&>(state);
-    if (file.pin.nodes != engine->pinNodes()) throw std::invalid_argument("cache: file belongs to another cache");
-    if (extent.fileSize() != file.pin.size) Engine::throwSizeMismatch();
-    return tryPinHeadroom(engine->pinNodes(), file.pin, extent);
+    return tryPinResident(residentNodes, static_cast<FileImpl&>(state).pin, extent);
   }
   void advise(std::span<const CacheRead> reads, RequestControl* caller,
               const ReadContextPtr& context) noexcept override {
     engine->submit(nullptr, {}, reads, {}, caller, context);
   }
 };
+// In the caller's storage when given, else on the heap.
+template <class Owner, class... Args>
+ScopeOwner* place(ReadOwnerStorage* storage, Args&&... args) {
+  static_assert(sizeof(Owner) <= sizeof(ReadOwnerStorage) && alignof(Owner) <= alignof(ReadOwnerStorage));
+  if (storage) return new (storage->bytes) Owner(std::forward<Args>(args)...);
+  return new Owner(std::forward<Args>(args)...);
+}
 // Enrollment, ticket construction and its unwind state are absent from the closed-gate path.
-[[gnu::noinline]] ScopeOwner* admitHeadroom(const std::shared_ptr<CacheCore>& core, Engine& engine,
-                                           ReadRole role, const std::shared_ptr<PinAccount>& account) {
+[[gnu::noinline]] ScopeOwner* admitHeadroom(const std::shared_ptr<CacheCore>& core, Engine& engine, ReadRole role,
+                                           const std::shared_ptr<PinAccount>& account, ReadOwnerStorage* storage) {
   HeadroomTicket ticket;
-  if (engine.enterHeadroom(ticket)) return new HeadroomScope(core, engine, std::move(ticket));
-  return new RecordedScope(core, engine, role, account);
+  if (engine.enterHeadroom(ticket)) return place<HeadroomScope>(storage, core, engine, std::move(ticket));
+  return place<RecordedScope>(storage, core, engine, role, account);
+}
+ScopeOwner* admitOwner(const std::shared_ptr<CacheCore>& self, Engine& engine, ReadRole role,
+                       const std::shared_ptr<PinAccount>& account, ReadOwnerStorage* storage) {
+  if (role == ReadRole::REQUEST && engine.headroomOpen()) return admitHeadroom(self, engine, role, account, storage);
+  return place<RecordedScope>(storage, self, engine, role, account);
 }
 }
 
 ScopeOwner* RangeCache::admit(const std::shared_ptr<CacheCore>& self, ReadRole role,
                             const std::shared_ptr<PinAccount>& account) {
-  if (role == ReadRole::REQUEST && engine->headroomOpen()) return admitHeadroom(self, *engine, role, account);
-  return new RecordedScope(self, *engine, role, account);
+  return admitOwner(self, *engine, role, account, nullptr);
+}
+ScopeOwner* RangeCache::admitInto(const std::shared_ptr<CacheCore>& self, ReadRole role,
+                                  const std::shared_ptr<PinAccount>& account, ReadOwnerStorage& storage) {
+  return admitOwner(self, *engine, role, account, &storage);
 }
 
 RangeCache::RangeCache(CacheOptions options, std::shared_ptr<AllocationAccount> metadata)

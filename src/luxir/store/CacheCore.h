@@ -11,6 +11,8 @@
 #include "ReadTypes.h"
 #include "RequestControl.h"
 
+namespace luxir { struct ReadOwnerStorage; }
+
 namespace luxir::cache {
 class ScopeOwner;
 
@@ -84,6 +86,11 @@ public:
   // Transparent decorators forward admission with self retaining the outermost decorator.
   virtual ScopeOwner* admit(const std::shared_ptr<CacheCore>& self, ReadRole role,
       const std::shared_ptr<PinAccount>& account);
+  // As admit, but an engine may construct the owner in `storage`; the scope then destroys it in place.
+  virtual ScopeOwner* admitInto(const std::shared_ptr<CacheCore>& self, ReadRole role,
+      const std::shared_ptr<PinAccount>& account, ReadOwnerStorage&) {
+    return admit(self, role, account);
+  }
   // Validate identity and size against source; reject conflicting repeated opens.
   virtual std::shared_ptr<FileState> open(const ReadIdentity& identity, uint64_t size,
       std::shared_ptr<ReadSource> source, std::shared_ptr<AllocationAccount> account) = 0;

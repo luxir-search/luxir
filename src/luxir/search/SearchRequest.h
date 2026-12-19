@@ -171,6 +171,7 @@ private:
   // The request's deadline and stop token, for the sources of every fill its read scopes start.
   // Taken from `control` when the body is submitted; fills keep it alive after the request ends.
   std::shared_ptr<ReadContext> readContext;
+  ReadOwnerStorage readOwner;  // Holds readScope's first cache owner, with no allocation per request.
 public:
   ReadScope readScope;  // Outlives calculators, caches and pools; releases before reader and tracker.
   // One Use per distinct filter key for the whole request, even with the shared
@@ -247,10 +248,7 @@ public:
 
   virtual ~SearchRequest();
 
-  ReadScope makeReadScope() {
-    return ReadScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins), readContext,
-                     &adviceBudget);
-  }
+  ReadScope makeReadScope() { return ReadScope(ReadScope::Stage{}, readScope); }
   uint64_t adviceDeclaredBytes() const { return adviceBudget.bytes(); }
 
   uint64_t readPinnedBytes() const { return readPins.bytes(); }
