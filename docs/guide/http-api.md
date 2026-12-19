@@ -22,7 +22,7 @@ listener answers them with 404 `wrong_listener`. See
 |---|---|
 | `GET /` | Binary version, full source commit hash, and CPU target. |
 | `GET /health` | Process liveness. |
-| `GET /ready` | Readiness for traffic: 200, or 503 on a follower still catching up; see [Readiness](operations.md#readiness-and-load-balancers). |
+| `GET /ready` | Readiness for traffic: 200, or 503 on a follower still catching up or a node shutting down; see [Readiness](operations.md#readiness-and-load-balancers). |
 | `GET` or `POST /collections/{collection}/_search` | Search; URL request fields and optional POST JSON body, chunked NDJSON response. |
 | `POST /collections/{collection}/_update` | Bounded JSON update or unbounded NDJSON ingest. |
 | `GET /collections/{collection}/_doc/{id}` | Fetch one document by ID, in the search response shape. See [Get by ID](indexing.md#get-by-id). |

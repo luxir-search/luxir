@@ -336,6 +336,10 @@ void LuxirConfig::addOptions(CLI::App& app) {
   app.add_option("--server.stream_buffer_bytes", server.stream_buffer_bytes,
                  "Per-connection buffered response bytes before streaming producers pause")
       ->default_val(server.stream_buffer_bytes);
+  app.add_option("--server.drain-timeout-ms", server.drain_timeout_ms,
+                 "On shutdown, cancel gRPC calls still open after this long (0 = wait for every call)")
+      ->default_val(server.drain_timeout_ms)
+      ->check(CLI::NonNegativeNumber);
 
   app.add_option("--replication.pin-idle-timeout-ms", replication.pin_idle_timeout_ms,
                  "Snapshot pin idle timeout in milliseconds")->default_val(replication.pin_idle_timeout_ms);

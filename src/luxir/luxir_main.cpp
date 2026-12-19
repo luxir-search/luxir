@@ -340,8 +340,9 @@ int luxir_main(int argc, char** argv, void (*addPlugins)(PluginRegistry&)) {
       stop.acquire();
       systemd::notify("STOPPING=1");
     }
-    // systemd does not enforce the watchdog while the unit stops, and a drain
-    // fails /health by design.
+    // Load balancers take the node out of rotation (GET /ready) while it
+    // drains. systemd does not enforce the watchdog while the unit stops.
+    node.beginDrain();
     watchdog.reset();
 
     // Drain: stop accepting, let in-flight requests finish, then join threads.

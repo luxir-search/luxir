@@ -56,7 +56,8 @@ namespace luxir {
 // #define GRPC_DEBUG LOG_DEBUG
 
 GRPCServer::GRPCServer(LuxirNode& node, int nthreads, int port, int64_t streamBufferBytes)
-  : luxirNode(node), startLatch(1), startLatchThreads(nthreads), nthreads(nthreads), requestedPort(port),
+  : drainTimeout(std::max<int64_t>(0, node.getConfig().server.drain_timeout_ms)),
+    luxirNode(node), startLatch(1), startLatchThreads(nthreads), nthreads(nthreads), requestedPort(port),
     // Clamp to >= 1: a non-positive high-water mark (misconfiguration) would
     // pause every reply while the drain check (queuedBytes <= low) never fires.
     streamBufferBytes_(std::max<int64_t>(1,
@@ -1612,8 +1613,12 @@ void luxir::GRPCServer::shutdown() {
   startLatch.wait();
   startLatchThreads.wait();
 
-  // server should be shut down before completion queues
-  server->Shutdown();
+  // server should be shut down before completion queues. Without a deadline
+  // gRPC waits for every open call, and a stream its client keeps open between
+  // requests would hold the drain until the process is killed; at the deadline
+  // gRPC cancels the calls still open.
+  if (drainTimeout.count() > 0) server->Shutdown(std::chrono::system_clock::now() + drainTimeout);
+  else server->Shutdown();
 
   GRPC_DEBUG("server->Shutdown() returned.");
 

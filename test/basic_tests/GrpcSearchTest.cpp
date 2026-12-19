@@ -543,6 +543,38 @@ TEST_F(GrpcSearchTest, runAfterShutdownDoesNotServe) {
   EXPECT_FALSE(server.waitForStart());
 }
 
+// A stream its client keeps open between searches holds the drain only until the drain timeout.
+TEST_F(GrpcSearchTest, shutdownCancelsAnOpenStreamAtTheDrainTimeout) {
+  CollectionHelper ch("grpc_drain");
+  ch.index(flatdoc("id", "1"), UpdateMessage::COMMIT);
+  auto lreq = localReq(luxirNode->getSearchEngine());
+  lreq->collection("grpc_drain").topDocs("q").allQuery();
+
+  GRPCServer server(*luxirNode, 1, 0);
+  server.setDrainTimeout(std::chrono::milliseconds(200));
+  std::thread serverThread([&] { server.run(); });
+  ASSERT_TRUE(server.waitForStart());
+  auto channel = grpc::CreateChannel("localhost:" + std::to_string(server.getPort()),
+                                     grpc::InsecureChannelCredentials());
+  grpc::ClientContext context;
+  HppClientReaderWriter<api::SearchRequest, api::SearchResponse> stream(channel.get(), rpc::Search, &context);
+  EXPECT_TRUE(stream.Write(lreq->proto));
+  Reply<api::SearchResponse> response;
+  bool answered = false;
+  while (!answered && stream.Read(&response)) answered = !response.msg.more;
+  EXPECT_TRUE(answered);
+
+  // The stream stays open for a next search.
+  auto stopped = std::async(std::launch::async, [&] { server.shutdown(); });
+  bool drained = stopped.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+  EXPECT_TRUE(drained);
+  if (!drained) context.TryCancel();
+  stopped.get();
+  serverThread.join();
+  EXPECT_FALSE(stream.Read(&response));
+  EXPECT_FALSE(stream.Finish().ok());
+}
+
 TEST_F(GrpcSearchTest, collectionRenameSwapUnary) {
   auto a = luxirNode->createCollection("grpc_rename_a"), b = luxirNode->createCollection("grpc_rename_b");
   api::RenameCollectionRequest rename{"grpc_rename_a", "grpc_renamed", {}};

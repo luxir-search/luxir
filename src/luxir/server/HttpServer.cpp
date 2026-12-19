@@ -2153,7 +2153,8 @@ private:
       case Route::READY: {
         // A writer opens its collections before it listens.
         std::string pending;
-        if (auto follower = node_.getFollower(); follower && !follower->ready(pending)) {
+        if (node_.isDraining()) pending = "shutting down";
+        if (auto follower = node_.getFollower(); !pending.empty() || (follower && !follower->ready(pending))) {
           OverlayJsonBuilder json;
           json.string("status", "not ready");
           json.string("reason", pending);

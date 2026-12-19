@@ -87,6 +87,11 @@ public:
   // guarantee is enforced by ReadOnlyDirectory, not by this flag.
   bool readOnly() const { return config.read_only; }
 
+  // The process is stopping: GET /ready fails from here on, so load balancers
+  // move traffic away while in-flight requests drain.
+  void beginDrain() { draining.store(true, std::memory_order_relaxed); }
+  bool isDraining() const { return draining.load(std::memory_order_relaxed); }
+
   uint64_t storageBytes() const { return collections_->storage().storageBytes(); }
   uint64_t storageBytes(const CollectionId& id) const { return collections_->storageBytes(id); }
 
@@ -188,6 +193,7 @@ private:
   LuxirConfig config;
   std::string lifetime;
   const Mode mode;
+  std::atomic<bool> draining{false};
   Now clock;
   // Declared first among the node's state: requests hold entries in it until
   // the very end, and destroying it marks the shutdown clean.

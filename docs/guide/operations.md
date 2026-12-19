@@ -795,9 +795,10 @@ catalog and installed, for every collection listed there, at least the commit
 the catalog announced. It does not wait for a collection the source reports
 unavailable or one whose sync failed three times. A follower restarted while
 its source is unreachable is ready on its installed copies. Once ready, a node
-stays ready until it exits: replication lag and failed collections are visible
+stays ready until it is stopped: replication lag and failed collections are visible
 in [replication status](replication.md#diagnose-status) and statistics, and do
-not take the node out of rotation.
+not take the node out of rotation. A shutdown signal does: `/ready` answers 503
+for the whole drain.
 
 ```yaml
 livenessProbe:
@@ -1847,9 +1848,13 @@ civil-time boundaries.
 
 ## Shutdown and recovery
 
-On `SIGTERM` or `SIGINT` the server stops accepting connections, waits for
-in-flight gRPC and HTTP requests to finish, stops background work (scrubbing,
-replication), releases the data directory and exits with status `0`. Updates
+On `SIGTERM` or `SIGINT` the server starts answering `GET /ready` with 503,
+stops accepting gRPC calls, waits for in-flight gRPC and HTTP requests to
+finish, stops background work (scrubbing, replication), releases the data
+directory and exits with status `0`. gRPC calls still open after
+`--server.drain-timeout-ms` (default 20000; 0 waits for every call) are
+cancelled: a stream a client keeps open between requests would otherwise hold
+the drain until the process is killed. Updates
 that were not yet committed are not committed by shutdown: only acknowledged
 commits are durable, so before a planned stop quiesce producers and publish an
 immediate commit. A second signal during the drain exits immediately with

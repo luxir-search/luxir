@@ -86,6 +86,13 @@ struct ServerConfig {
   // clamped to 1 by the servers.
   int64_t stream_buffer_bytes = 1 << 20;
 
+  // Shutdown: how long gRPC calls get to finish once a stop signal arrives.
+  // gRPC then cancels the calls still open, among them streams a client keeps
+  // open between requests, which would otherwise hold the drain until killed.
+  // Requests already running still finish (they observe the stop). 0 = wait
+  // for every call.
+  int64_t drain_timeout_ms = 20'000;
+
   // Worker threads of the node's task arena: indexing, merges, and parallel or
   // dispatched search.  Transport threads (HTTP shards, gRPC) enter the arena
   // through reserved slots and are not counted.  0 = auto: the affinity width

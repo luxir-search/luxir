@@ -257,6 +257,20 @@ TEST_F(HttpApiTest, health) {
   EXPECT_NE(res.body().find(R"("status")"), std::string::npos);
 }
 
+// A stopping node leaves rotation while it drains; liveness is unchanged.
+TEST_F(HttpApiTest, readyFailsWhileTheNodeDrains) {
+  LuxirNode node{LuxirConfig{}};
+  HttpServer localServer(node, 1, 0);
+  localServer.start();
+  EXPECT_EQ(200, httpRequest(localServer.getPort(), http::verb::get, "/ready").result_int());
+  node.beginDrain();
+  auto ready = httpRequest(localServer.getPort(), http::verb::get, "/ready");
+  EXPECT_EQ(503, ready.result_int());
+  EXPECT_NE(std::string::npos, ready.body().find("shutting down")) << ready.body();
+  EXPECT_EQ(200, httpRequest(localServer.getPort(), http::verb::get, "/health").result_int());
+  localServer.shutdown();
+}
+
 TEST_F(HttpApiTest, prettySearch) {
   helper.index(flatdoc("id", "pretty"), UpdateMessage::COMMIT);
   for (const char* query : {"?pretty", "?pretty=true", "?pretty=false&pretty"}) {

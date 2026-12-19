@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <thread>
 #include <latch>
 #include <oneapi/tbb/info.h>
@@ -19,6 +20,8 @@ class GRPCServer {
   std::stop_source stopping;
   std::atomic<bool> startupFailed{false};
   std::mutex shutdownMutex;
+  // How long shutdown() lets open calls finish before gRPC cancels them; 0 waits for all.
+  std::chrono::milliseconds drainTimeout;
 public:
   std::stop_token stopToken() const { return stopping.get_token(); }
   // gRPC performance guidelines suggest having numcpu threads and 2 threads per completion queue.
@@ -52,6 +55,9 @@ public:
 
   /// This stops the server and should cause run() to return
   void shutdown();
+
+  /// Before shutdown(): overrides server.drain_timeout_ms.
+  void setDrainTimeout(std::chrono::milliseconds timeout) { drainTimeout = timeout; }
 
 
   /// Get the associated LuxirNode.
