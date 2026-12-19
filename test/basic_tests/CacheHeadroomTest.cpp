@@ -255,11 +255,12 @@ TEST(CacheHeadroomTest, RequiredAndAdvisoryRoundsShareTheTicketAndDrainTheirFail
   ReadRound demand(reads);
   auto ok = demand.require(range(file)), failed = demand.require(range(file, 2 * CHUNK));
   demand.submit();
-  ASSERT_TRUE(waitForCache([&] { return gate->pending().size() == 1; }));
+  // The advice holds the file's one slot, so the demand's own read goes out beside it.
+  ASSERT_TRUE(waitForCache([&] { return gate->pending().size() == 2; }));
   EXPECT_EQ(0u, core->reclaim(CHUNK, true));
-  gate->complete(gate->pending()[0]);
-  ASSERT_TRUE(waitForCache([&] { return gate->pending().size() == 1; }));
-  gate->complete(gate->pending()[0], readSourceError(gate->identity(), EIO));
+  auto pending = gate->pending();
+  gate->complete(pending[0]);
+  gate->complete(pending[1], readSourceError(gate->identity(), EIO));
   demand.wait();
   ASSERT_TRUE(demand.ok(ok)); EXPECT_FALSE(demand.ok(failed));
   demand.adopt();

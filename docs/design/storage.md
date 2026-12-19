@@ -247,10 +247,17 @@ hundreds another request has queued: on a 25 ms source with four workers it
 waits about one operation instead of about 1.6 s. Advice still takes every
 fourth turn while required reads wait, because a required read may join an
 advisory operation already issued. A fetch still queued moves up when a
-required or metadata read joins it. Advice still queued once its context has
-expired is given back unread, since no reader waits on it; the pread pool
-runs any operation whose context has expired first, because it gives the
-operation up without reading.
+required or metadata read joins it. Ops issued as advice can fill a file's
+concurrency while they still wait in the pool behind other advice, so while
+advice holds a slot a required read of that file may issue one op beyond it.
+When a required read joins an advisory op already issued, the cache asks the
+source to `promote` it, and the pread pool moves the op to the required
+classes. Otherwise the required read would wait out another request's whole
+advice backlog: about ten times its latency on a 25 ms source with four
+workers, and thirty times under required load. Advice still queued once its
+context has expired is given back unread, since no reader waits on it; the
+pread pool runs any operation whose context has expired first, because it
+gives the operation up without reading.
 
 Within a round, the cache merges each file's missing runs into one fetch, up
 to 4 MiB or the source's smaller preference, across gaps of missing chunks. A

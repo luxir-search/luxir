@@ -112,6 +112,7 @@ struct Fetch : ReadQueueLink {  // Queued with an op to issue: the file's queue,
   uint64_t issued = 0;     // Bytes of the op in flight.
   bool wrote = false;      // An op was issued, or a stale chunk taken over: the chunks' memory may hold pages.
   bool advisory = true;    // No required slot waits on it yet; the next op it issues says so. Under loadMu.
+  bool adviceOp = false;   // Its op in flight was issued as advice. Under loadMu.
   bool metadata = false;   // Some ask it serves reads metadata. Under loadMu.
   ReadContextPtr context;  // Its starter's, or the first demand's to join it as unissued advice. Under loadMu.
   uint64_t metaBytes = 0;  // Reserved for the fetch and one source work item.
@@ -138,6 +139,7 @@ public:
   std::map<uint32_t, Fetch*> active;  // Fetches queued or in flight, by first chunk.
   ReadServiceQueue queue;      // Fetches with an op to issue, by class and context.
   uint32_t inflight = 0;       // Ops issued and not completed.
+  uint32_t adviceInflight = 0; // Of those, ops issued as advice.
   bool hold = false;           // A queue-full retry waits for the next completion of this file.
   std::exception_ptr expired;  // Set once the source proves the file gone: missing chunks stay missing.
 

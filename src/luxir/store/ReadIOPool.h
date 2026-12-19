@@ -19,6 +19,7 @@ namespace luxir {
 // given a context must give its op up without I/O once that context has expired (ReadContext::check).
 class ReadIOPool {
   struct Work : ReadQueueLink {  // Links under State::mutex.
+    const char* dest = nullptr;  // Its op's destination, which names it to promote; null for none.
     virtual ~Work() = default;
     virtual void run() noexcept = 0;  // Takes ownership from the worker.
   };
@@ -53,7 +54,9 @@ public:
     static_assert(std::is_nothrow_move_constructible_v<F> && std::is_nothrow_move_assignable_v<F>);
     ReadClass cls = op ? readClass(*op) : ReadClass::DATA;  // Before the move: op may be in task.
     const ReadContext* context = op ? op->context : nullptr;
+    const char* dest = op ? op->dest : nullptr;
     auto* work = new Task<F>(std::move(task));
+    work->dest = dest;
     auto restore = [&]() noexcept {
       task = std::move(work->call);
       delete work;
@@ -69,6 +72,8 @@ public:
   }
 
   bool enqueue(std::function<void()> task, const ReadOp* op = nullptr);
+  // ReadSource::promote: queued advice for op's destination takes op's class.
+  void promote(const ReadOp& op) noexcept;
 };
 
 } // namespace luxir

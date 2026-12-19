@@ -93,11 +93,12 @@ void ReadServiceQueue::pushFront(ReadQueueLink* entry) noexcept {
   if (!into.tail) into.tail = entry;
 }
 
-ReadQueueLink* ReadServiceQueue::pop() noexcept {
+ReadQueueLink* ReadServiceQueue::pop(bool requiredOnly) noexcept {
   Lanes& metadata = lanes(ReadClass::METADATA);
   Lanes& data = lanes(ReadClass::DATA);
   Lanes& advice = lanes(ReadClass::ADVICE);
   Lanes* required = metadata.head ? &metadata : data.head ? &data : nullptr;
+  if (requiredOnly) return required ? takeFirst(*required, nullptr, required->head, true) : nullptr;
   Lanes* from = required;
   if (!advice.head) {
     requiredTurns = 0;

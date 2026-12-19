@@ -10,6 +10,7 @@
 #include <optional>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
 
 // Rounds: claiming missing chunks, the source reads that fill them, and the settling of required slots.
 //
@@ -200,8 +201,15 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
   // The first demand to reach advice that has issued no op takes it over, context included; an op in
   // flight keeps the context it was issued with alive.
   // A queued fetch moves to its new place in the file's queue, before its old context can go.
+  // A demand that joins an op issued as advice asks the source to serve that op as required: the source
+  // may hold it queued behind other advice.
   auto serve = [&](Fetch& fetch, bool started) noexcept {
     bool takeOver = started || (demand && fetch.advisory && !fetch.issued);
+    if (demand && fetch.advisory && fetch.adviceOp) {
+      uint64_t offset = ((uint64_t)fetch.first << shift) + fetch.done;
+      ReadOp op = {offset, fetch.issued, file.pin.base + offset, false, fetch.metadata || metadata, fetch.context.get()};
+      file.source->promote(op);
+    }
     if (demand) fetch.advisory = false;
     if (metadata) fetch.metadata = true;
     file.queue.reclass(&fetch, readClass(fetch.advisory, fetch.metadata), takeOver ? context.get() : fetch.context.get());
@@ -600,7 +608,9 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
   return submitted;
 }
 
-// Issues queued fetches up to the source's concurrency. The caller keeps the file alive.
+// Issues queued fetches up to the source's concurrency. While advice holds a slot, a required fetch may
+// issue one op more: the source can hold an advisory op queued behind other advice, and a required read
+// must not wait for it to come out. The caller keeps the file alive.
 void Engine::pump(FileImpl& file) noexcept {
   if (pumpingFile == &file) return;  // An inline completion: the loop below, further up this stack, goes on.
   ReadFrameBinding binding(ReadFrame::independent());
@@ -635,9 +645,14 @@ void Engine::pump(FileImpl& file) noexcept {
         lock.lock();
         continue;
       }
-      if (file.hold || file.inflight >= file.concurrency) break;
-      auto* fetch = static_cast<Fetch*>(file.queue.pop());
+      if (file.hold) break;
+      bool full = file.inflight >= file.concurrency;
+      if (full && (!file.adviceInflight || file.inflight > file.concurrency)) break;
+      auto* fetch = static_cast<Fetch*>(file.queue.pop(full));
+      if (!fetch) break;  // Full, and only advice is queued.
       ++file.inflight;
+      fetch->adviceOp = fetch->advisory;
+      if (fetch->adviceOp) ++file.adviceInflight;
       // One op for the whole run, unless the source's limit is under a chunk: then the next piece.
       uint64_t offset = ((uint64_t)fetch->first << shift) + fetch->done;
       uint64_t bytes = fetchBytes(file, *fetch) - fetch->done;
@@ -681,6 +696,7 @@ void Engine::onRead(Fetch* fetch, std::exception_ptr error) noexcept {
       fetch->done += fetch->issued;
       more = fetch->done < fetchBytes(file, *fetch);
       --file.inflight;
+      if (std::exchange(fetch->adviceOp, false)) --file.adviceInflight;
       file.hold = false;
       if (more) {  // The source takes less than a chunk at a time: the rest goes first in its lane and class.
         file.queue.pushFront(fetch);
@@ -716,6 +732,7 @@ void Engine::onRead(Fetch* fetch, std::exception_ptr error) noexcept {
       ++fetch->retries;
       counters.fetchRetries.fetch_add(1, std::memory_order_relaxed);
       --file.inflight;
+      if (std::exchange(fetch->adviceOp, false)) --file.adviceInflight;
       file.queue.pushFront(fetch);
       bool alone = file.inflight == 0;
       file.hold = !alone;  // With ops in flight, the next completion reissues it.
@@ -755,6 +772,7 @@ void Engine::failFetch(FileImpl& file, Fetch* failed, bool inFlight, const std::
     file.active.erase(from);
     if (inFlight) {
       --file.inflight;
+      if (std::exchange(failed->adviceOp, false)) --file.adviceInflight;
       file.hold = false;
     }
   }

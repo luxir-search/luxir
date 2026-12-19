@@ -63,6 +63,8 @@ ReadSource::Shape PreadReadSource::shape() const {
   return {256 * 1024, 0, pool->concurrency(), ReadIOPool::queuedBytes<PreadTask>()};
 }
 
+void PreadReadSource::promote(const ReadOp& op) noexcept { pool->promote(op); }
+
 void PreadReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexcept {
   if (ops.size() == 1) {
     PreadTask task = {file, options, ops.front(), std::move(done)};

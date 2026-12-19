@@ -33,6 +33,14 @@ void CountingReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexce
   inner->read(ops, std::move(done));
 }
 
+void CountingReadSource::promote(const ReadOp& op) noexcept {
+  try {
+    std::lock_guard lock(mutex);
+    counts.promotions.push_back({counts.calls, op.offset, op.length, op.advisory, op.metadata, op.context});
+  } catch (...) {}  // A hint: losing the record loses nothing else.
+  inner->promote(op);
+}
+
 CountingReadSource::Counts CountingReadSource::snapshot() const {
   std::lock_guard lock(mutex);
   return counts;

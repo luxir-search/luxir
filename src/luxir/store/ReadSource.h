@@ -102,6 +102,11 @@ public:
   // A source that needs time between attempts is responsible for that delay.
   virtual void read(std::span<const ReadOp> ops, ReadDone done) noexcept = 0;
   virtual Shape shape() const = 0;
+  // A required read now waits on an op issued as advisory and not yet reported done. op names it by
+  // dest and carries its new class. A source that may still hold the op queued behind other advice
+  // can serve it as required from here on. A hint: it may be ignored or name an op already started.
+  // Called under the caller's locks: do not block or call back.
+  virtual void promote(const ReadOp& op) noexcept { (void)op; }
 };
 
 // A proved loss of an already opened immutable file; opening a missing name is not expiry.

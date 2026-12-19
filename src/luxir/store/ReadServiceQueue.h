@@ -57,8 +57,18 @@ public:
   void push(ReadQueueLink* entry) noexcept;
   // First in its lane, and its lane first in its class: work resumed or retried keeps its place.
   void pushFront(ReadQueueLink* entry) noexcept;
-  // The next entry in order of service, or null when empty.
-  ReadQueueLink* pop() noexcept;
+  // The next entry in order of service, or null when empty. With requiredOnly, the next required entry
+  // (advice keeps its turn), or null when there is none.
+  ReadQueueLink* pop(bool requiredOnly = false) noexcept;
+  // The first queued entry of a class that match accepts, or null. Walks every lane of the class.
+  template <class Match> ReadQueueLink* find(ReadClass cls, Match&& match) noexcept {
+    for (ReadQueueLink* first = lanes(cls).head; first; first = first->nextLane) {
+      for (ReadQueueLink* at = first; at; at = at->next) {
+        if (match(*at)) return at;
+      }
+    }
+    return nullptr;
+  }
   // An entry whose context has expired (ReadContext), of any class or only advice; else null. Its
   // reader no longer waits for it.
   ReadQueueLink* popExpired(bool adviceOnly) noexcept;

@@ -146,3 +146,61 @@ TEST(ReadServiceOrderTest, QueuedAdviceIsGivenBackOnceItsContextExpires) {
   EXPECT_TRUE(again->ok(0));
   EXPECT_EQ(0u, f.cache->stats().loadingBytes);
 }
+
+TEST(ReadServiceOrderTest, PoolServesPromotedAdviceAsRequired) {
+  auto pool = std::make_shared<ReadIOPool>(1);
+  std::binary_semaphore parked(0), resume(0);
+  ASSERT_TRUE(pool->enqueue([&] { parked.release(); resume.acquire(); }));
+  parked.acquire();
+  std::vector<std::string> ran;  // Appended by the one worker only.
+  ReadContext x;
+  char dest[3];
+  auto add = [&](std::string name, char* at) {
+    ReadOp op = {0, 1, at, true, false, &x};
+    ASSERT_TRUE(pool->enqueue([&ran, name] { ran.push_back(name); }, &op));
+  };
+  add("a1", &dest[0]);
+  add("a2", &dest[1]);
+  add("a3", &dest[2]);
+  pool->promote(ReadOp{0, 1, &dest[2], false, false, &x});  // A required read joined a3.
+  resume.release();
+  pool.reset();  // Drains accepted work.
+  EXPECT_EQ((std::vector<std::string>{"a3", "a1", "a2"}), ran);
+}
+
+TEST(ReadServiceOrderTest, ARequiredReadIsIssuedWhileAdviceHoldsItsFilesOnlySlot) {
+  GatedFile f(3);
+  auto advice = f.round(), first = f.round(), second = f.round();
+  advice->advise(f.at(0));
+  advice->submit();  // Issued: the file's one op. The source may keep it queued behind other advice.
+  first->require(f.at(1));
+  first->submit();
+  second->require(f.at(2));
+  second->submit();
+  // The first required read goes out beside the advice; the second waits for it, not for the advice.
+  EXPECT_EQ((std::vector<uint64_t>{0, 1}), f.issued());
+  f.drain();
+  advice->wait(); first->wait(); second->wait();
+  EXPECT_TRUE(first->ok(0));
+  EXPECT_TRUE(second->ok(0));
+  EXPECT_EQ((std::vector<uint64_t>{0, 1, 2}), f.issued());
+}
+
+TEST(ReadServiceOrderTest, ARequiredReadJoiningIssuedAdviceAsksTheSourceToServeItAsRequired) {
+  GatedFile f(1);
+  auto advice = f.round(), demand = f.round();
+  advice->advise(f.at(0));
+  advice->submit();
+  demand->require(f.at(0, 1, PartKind::COLUMN_INDEX));
+  demand->submit();  // Joins the advisory op in flight.
+  auto promoted = f.counted->snapshot().promotions;
+  ASSERT_EQ(1u, promoted.size());
+  EXPECT_EQ(0u, promoted[0].offset);
+  EXPECT_EQ(f.chunk, promoted[0].length);
+  EXPECT_FALSE(promoted[0].advisory);
+  EXPECT_TRUE(promoted[0].metadata);
+  f.drain();
+  advice->wait(); demand->wait();
+  EXPECT_TRUE(demand->ok(0));
+  EXPECT_EQ((std::vector<uint64_t>{0}), f.issued());
+}

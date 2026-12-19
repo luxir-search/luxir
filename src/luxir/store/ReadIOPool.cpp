@@ -59,6 +59,15 @@ bool ReadIOPool::enqueue(std::function<void()> task, const ReadOp* op) {
   return tryEnqueue(task, op);
 }
 
+void ReadIOPool::promote(const ReadOp& op) noexcept {
+  if (op.advisory || !op.dest) return;
+  std::lock_guard lock(state->mutex);
+  ReadQueueLink* queued = state->queue.find(ReadClass::ADVICE, [&](const ReadQueueLink& link) noexcept {
+    return static_cast<const Work&>(link).dest == op.dest;
+  });
+  if (queued) state->queue.reclass(queued, readClass(op), queued->laneContext);
+}
+
 bool ReadIOPool::publish(Work* work, ReadClass cls, const ReadContext* context) {
   std::lock_guard lock(state->mutex);
   if (state->stopping) return false;
