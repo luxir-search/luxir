@@ -12,7 +12,8 @@
 // overlay files), vcol_bytes (the vector column's values) and other_bytes.
 // open_bytes and open_vcol_bytes are what opening the reader fetched.
 // LUXIR_BENCH_KNN_DOCS / _DIMS size each segment (50000 x 128; unit tests use
-// 1200 x 16), LUXIR_BENCH_KNN_CAP caps the cache (default ample) and
+// 1200 x 16; ivf_deletes_small caps it at 5000, under the vector count that
+// gives a segment its minimum lists), LUXIR_BENCH_KNN_CAP caps the cache (default ample) and
 // LUXIR_BENCH_KNN_CHUNK sets its chunk size (default 64 KiB). LUXIR_BENCH_KNN_GAP
 // sets the cache's merge gap in bytes (cache.merge-gap-bytes, default 0).
 
@@ -44,13 +45,14 @@ constexpr const char* vectorField = "vec_v";
 constexpr const char* body = "body_w";
 constexpr const char* number = "number_i";
 
-enum class Shape { IVF_RABITQ, IVF_PQ, IVF_DELETES, IVF_FILTERED, FLAT_SMALL, HYBRID, RETURN_VECTOR };
-enum class Corpus { RABITQ, PQ, DELETES, FLAT };
+enum class Shape { IVF_RABITQ, IVF_PQ, IVF_DELETES, IVF_DELETES_SMALL, IVF_FILTERED, FLAT_SMALL, HYBRID, RETURN_VECTOR };
+enum class Corpus { RABITQ, PQ, DELETES, DELETES_SMALL, FLAT };
 
 Corpus corpusOf(Shape shape) {
   switch (shape) {
     case Shape::IVF_PQ: return Corpus::PQ;
     case Shape::IVF_DELETES: return Corpus::DELETES;
+    case Shape::IVF_DELETES_SMALL: return Corpus::DELETES_SMALL;
     case Shape::FLAT_SMALL: return Corpus::FLAT;
     default: return Corpus::RABITQ;
   }
@@ -224,6 +226,8 @@ Layout layout(Corpus corpus) {
   Layout result{unit_tests ? 1200 : (int)envNumber("LUXIR_BENCH_KNN_DOCS", "50000"),
                 unit_tests ? 16 : (int)envNumber("LUXIR_BENCH_KNN_DIMS", "128")};
   if (corpus == Corpus::FLAT) result.docs /= 10; // Below the IVF floors: the segment scans its column.
+  // Under segmentMinListMaxVectors: each segment probes its minimum lists.
+  if (corpus == Corpus::DELETES_SMALL) result.docs = std::min(result.docs, 5000);
   return result;
 }
 
@@ -263,7 +267,8 @@ void buildCorpus(CollectionHelper& helper, Corpus corpus, int segments) {
         auto words = std::format("common t{} t{}", rng() % 10, rng() % 10);
         batch.push_back(flatdoc("id", id, vectorField, randomVector((uint64_t)segment << 32 | (uint64_t)doc, dims),
                                 body, std::move(words), number, (int64_t)(rng() & 65535)));
-        if (corpus == Corpus::DELETES && doc % 5 == 0) deletes.push_back(std::move(id));
+        bool deleted = corpus == Corpus::DELETES || corpus == Corpus::DELETES_SMALL;
+        if (deleted && doc % 5 == 0) deletes.push_back(std::move(id));
       }
       auto result = helper.indexAll(batch);
       require(result.success && !result.total_errors, result.error_message);
@@ -484,6 +489,7 @@ void coldKnn(benchmark::State& state, Shape shape, int segments) {
 const bool registered = [] {
   const std::pair<const char*, Shape> shapes[] = {
       {"ivf_rabitq", Shape::IVF_RABITQ}, {"ivf_pq", Shape::IVF_PQ}, {"ivf_deletes", Shape::IVF_DELETES},
+      {"ivf_deletes_small", Shape::IVF_DELETES_SMALL},
       {"ivf_filtered", Shape::IVF_FILTERED}, {"flat_small", Shape::FLAT_SMALL},
       {"hybrid_term_knn", Shape::HYBRID}, {"return_vector", Shape::RETURN_VECTOR}};
   for (auto [name, shape] : shapes) {

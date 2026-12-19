@@ -3269,6 +3269,8 @@ public:
         selectedListLiveSizes.resize(slots.size());
         scannedListCount.assign(slots.size(), 0);
         allocation.heapIndexes.reserve(slots.size());
+        // Minimum lists whose live size reads a cached list.
+        std::vector<MinimumList> unread;
         for (size_t i = 0; i < slots.size(); i++) {
           auto* ivf = slots[i].ivfEngine.get();
           if (ivf == nullptr || slots[i].liveVectorCount <= 0 || ivf->getNList() <= 0) continue;
@@ -3281,10 +3283,12 @@ public:
             auto minLists = (size_t)std::ceil(minListScale * std::sqrt((double)ivf->getNList()));
             auto& pos = allocation.cursors[i];
             while (selectedListIds[i].size() < minLists && pos < runs[i].listIds.size()) {
-              int64_t live = liveSize(i, pos);
-              selectedListIds[i].push_back(runs[i].listIds[pos]);
+              faiss::idx_t list = runs[i].listIds[pos];
+              bool read = ivf->cachedLists() && ivf->readsLiveSizes() && ivf->physicalListSize(list) > 0;
+              if (read) unread.push_back({i, pos, selectedListIds[i].size()});
+              selectedListIds[i].push_back(list);
               selectedCentroidDists[i].push_back(runs[i].centroidDists[pos]);
-              selectedListLiveSizes[i].push_back(live);
+              selectedListLiveSizes[i].push_back(read ? -1 : liveSize(i, pos));
               // Outside the shared budget: charging it would starve the
               // large slots of the fraction they get today.
               do { pos++; } while (pos < runs[i].listIds.size() && runs[i].listIds[pos] < 0);
@@ -3295,6 +3299,39 @@ public:
           allocation.heapIndexes.push_back((int32_t)i);
         }
         allocation.heapSize = (int32_t)allocation.heapIndexes.size();
+        readMinimumLists(unread);
+      }
+
+      // A minimum list of a slot: its cursor in the slot's run and its
+      // position among the slot's selected lists.
+      struct MinimumList { size_t slot, cursor, selected; };
+
+      // Counts the live ids of the minimum lists `unread` of cached slots,
+      // read in rounds within the round's cap instead of one blocking read
+      // per list. They stay held for the scan while they fit.
+      void readMinimumLists(std::span<const MinimumList> unread) {
+        if (unread.empty()) return;
+        uint64_t cap = listRoundChunks();
+        std::vector<std::pair<size_t, faiss::idx_t>> batch;
+        for (size_t next = 0; next < unread.size();) {
+          batch.clear();
+          size_t first = next;
+          uint64_t chunks = heldChunks;
+          for (; next < unread.size(); next++) {
+            const auto& minimum = unread[next];
+            faiss::idx_t list = runs[minimum.slot].listIds[minimum.cursor];
+            uint64_t added = chunksOf(slots[minimum.slot].ivfEngine->overlayLists().range((size_t)list, (size_t)list + 1));
+            if (next > first && chunks + added > cap) break;
+            batch.emplace_back(minimum.slot, list);
+            chunks += added;
+          }
+          readLists(batch);
+          for (size_t i = first; i < next; i++) {
+            const auto& minimum = unread[i];
+            selectedListLiveSizes[minimum.slot][minimum.selected] = liveSize(minimum.slot, minimum.cursor);
+          }
+          if (heldChunks > cap) release();
+        }
       }
 
       int64_t liveSize(size_t slot, size_t cursor) {
