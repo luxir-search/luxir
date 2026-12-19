@@ -50,9 +50,8 @@ struct SourceLog {
   std::map<std::string, std::vector<Op>, std::less<>> ops;
   std::set<std::string, std::less<>> failing;
   // Dependent waves of the ops on `watched` files. An op issued on a thread
-  // that is completing a watched op continues that op's wave (the cache issues
-  // a round's queued fetches as earlier ones complete); any other op is one
-  // past the last wave completed. A watched op completes after `delay`, so the
+  // that is completing a watched op continues that op's wave; any other op is
+  // one past the last wave completed. A watched op completes after `delay`, so the
   // ops a round issues together all start before any of them completes, unless
   // the issuing thread stalls for longer than `delay` between them: the delay
   // has to outlast the scheduling stalls of a loaded machine, or one round
@@ -105,7 +104,13 @@ public:
   }
   uint64_t size() const override { return inner->size(); }
   const ReadIdentity& identity() const override { return inner->identity(); }
-  Shape shape() const override { return inner->shape(); }
+  // No per-file limit: a queued fetch can be issued by whichever thread needs it first, the request's
+  // own included, and its wave would be counted from that thread.
+  Shape shape() const override {
+    Shape shape = inner->shape();
+    shape.concurrency = 1024;
+    return shape;
+  }
   void read(std::span<const ReadOp> ops, ReadDone done) noexcept override {
     bool failing, watched;
     int wave = 0;
