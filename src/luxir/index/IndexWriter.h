@@ -967,7 +967,8 @@ private:
   // Admits `segs` in order. Except for a client force merge (`force`), stops
   // at the first source that would carry the output past the collection's
   // MergeLimits and skips one that would push a field's estimated working set
-  // past maxMergeWorkingSetBytes; the first source always enters.
+  // past maxMergeWorkingSetBytes; the first source always enters. A policy
+  // merge whose first source leaves room for no other retries without it.
   std::vector<MergeSource> _admitMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs, bool singleton,
                                              bool force = false);
   // A delete-reclaim merge, when no policy merge can run: the terminal segment

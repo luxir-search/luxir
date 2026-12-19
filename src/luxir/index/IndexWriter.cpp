@@ -1122,114 +1122,136 @@ std::vector<IndexWriter::MergeSource> IndexWriter::_admitMergeLocked(std::unique
   // candidates' cores.
   boost::unordered_flat_map<std::string, std::vector<SegmentMerger::FieldCostSource>> sourceInfos;
   const bool filesystemTemps = !dir.privateTemps.empty();
-  sources.reserve(segs.size());
-  for (size_t i = 0; i < segs.size(); ++i) {
-    auto* seg = segs[i];
-    const auto& candidate = candidates[i];
-    auto incompatible = std::ranges::find_if(candidate.encodings, [&](const auto& column) {
-      return !vcodec::convertible(column.second, votes.at(column.first).selected);
-    });
-    if (incompatible != candidate.encodings.end()) {
-      INDEX_DEBUG("mergeSegmentsBody: skipping segment {} because vector field '{}' is outside the selected encoding group",
-                  seg->name(), incompatible->first);
-      continue;
-    }
-    if (!MergeCostModel::docsFit(mergedDocs, seg->liveDocs)) {
-      INDEX_DEBUG("mergeSegmentsBody: skipping segment {} because the merged segment would exceed MAX_SEGMENT_DOCS",
-                  seg->name());
-      continue;
-    }
-    uint64_t segBytes = seg->liveMergeBytes();
-    if (!force && !sources.empty() && !limits.fits(mergedBytes + segBytes, mergedDocs + seg->liveDocs)) {
-      INDEX_DEBUG("mergeSegmentsBody: stopping before segment {} because the merged segment would exceed the merge caps",
-                  seg->name());
-      break;
-    }
-    const auto& postingsReaderCore = candidate.core;
-    boost::unordered_flat_map<std::string, int64_t> additions;
-    boost::unordered_flat_map<std::string, int64_t> vectorAdditions;
-    std::vector<std::pair<std::string, SegmentMerger::FieldCostSource>> candidateInfos;
-    auto fieldsFit = [&](PostingsReader& reader, std::string_view path, int32_t rows) {
-      for (int32_t ordinal = 0; ordinal < reader.numFields(); ++ordinal) {
-        auto header = reader.fieldHeader(ordinal);
-        if (const auto* record = reader.fieldInfo(ordinal); !record->stored()) {
-          std::string key(path);
-          key += '\0';
-          key += std::string_view(header.name);
-          candidateInfos.emplace_back(std::move(key), SegmentMerger::FieldCostSource{record, record->numValues, rows});
-        }
-        if (FieldType::storage(header.type) == FieldType::Storage::VECTOR) {
+  // A policy merge whose first source leaves room for no other leaves it out
+  // and admits again: the rest of the proposal may merge without it.
+  std::vector<size_t> excluded;
+  for (;;) {
+    workingSet = 0;
+    mergedBytes = 0;
+    mergedDocs = 0;
+    ordTermSums.clear();
+    vectorSums.clear();
+    pathRows.clear();
+    sourceInfos.clear();
+    sources.clear();
+    sources.reserve(segs.size());
+    size_t head = 0;
+    int32_t workingSetSkips = 0;
+    for (size_t i = 0; i < segs.size(); ++i) {
+      if (std::ranges::contains(excluded, i)) continue;
+      auto* seg = segs[i];
+      const auto& candidate = candidates[i];
+      auto incompatible = std::ranges::find_if(candidate.encodings, [&](const auto& column) {
+        return !vcodec::convertible(column.second, votes.at(column.first).selected);
+      });
+      if (incompatible != candidate.encodings.end()) {
+        INDEX_DEBUG("mergeSegmentsBody: skipping segment {} because vector field '{}' is outside the selected encoding group",
+                    seg->name(), incompatible->first);
+        continue;
+      }
+      if (!MergeCostModel::docsFit(mergedDocs, seg->liveDocs)) {
+        INDEX_DEBUG("mergeSegmentsBody: skipping segment {} because the merged segment would exceed MAX_SEGMENT_DOCS",
+                    seg->name());
+        continue;
+      }
+      uint64_t segBytes = seg->liveMergeBytes();
+      if (!force && !sources.empty() && !limits.fits(mergedBytes + segBytes, mergedDocs + seg->liveDocs)) {
+        INDEX_DEBUG("mergeSegmentsBody: stopping before segment {} because the merged segment would exceed the merge caps",
+                    seg->name());
+        break;
+      }
+      const auto& postingsReaderCore = candidate.core;
+      boost::unordered_flat_map<std::string, int64_t> additions;
+      boost::unordered_flat_map<std::string, int64_t> vectorAdditions;
+      std::vector<std::pair<std::string, SegmentMerger::FieldCostSource>> candidateInfos;
+      auto fieldsFit = [&](PostingsReader& reader, std::string_view path, int32_t rows) {
+        for (int32_t ordinal = 0; ordinal < reader.numFields(); ++ordinal) {
+          auto header = reader.fieldHeader(ordinal);
+          if (const auto* record = reader.fieldInfo(ordinal); !record->stored()) {
+            std::string key(path);
+            key += '\0';
+            key += std::string_view(header.name);
+            candidateInfos.emplace_back(std::move(key), SegmentMerger::FieldCostSource{record, record->numValues, rows});
+          }
+          if (FieldType::storage(header.type) == FieldType::Storage::VECTOR) {
+            std::string name(std::string_view(header.name));
+            int64_t next = vectorAdditions[name] + header.numValues;
+            if (!MergeCostModel::vectorsFit(vectorSums[name], next)) {
+              return false;
+            }
+            vectorAdditions[name] = next;
+            continue;
+          }
+          if (FieldType::storage(header.type) != FieldType::Storage::TERMS || !(header.flags & FieldType::INDEX_DOCS)
+              || !(header.flags & FieldType::MULTI_VALUED)) {
+            continue;
+          }
           std::string name(std::string_view(header.name));
-          int64_t next = vectorAdditions[name] + header.numValues;
-          if (!MergeCostModel::vectorsFit(vectorSums[name], next)) {
+          int64_t next = additions[name] + header.indexedTotals.numTerms;
+          if (!MergeCostModel::ordTermsFit(ordTermSums[name], next)) {
             return false;
           }
-          vectorAdditions[name] = next;
-          continue;
+          additions[name] = next;
         }
-        if (FieldType::storage(header.type) != FieldType::Storage::TERMS || !(header.flags & FieldType::INDEX_DOCS)
-            || !(header.flags & FieldType::MULTI_VALUED)) {
-          continue;
-        }
-        std::string name(std::string_view(header.name));
-        int64_t next = additions[name] + header.indexedTotals.numTerms;
-        if (!MergeCostModel::ordTermsFit(ordTermSums[name], next)) {
-          return false;
-        }
-        additions[name] = next;
+        return true;
+      };
+      bool fits = fieldsFit(postingsReaderCore->rootReader(), {}, seg->maxDoc);
+      std::vector<std::pair<std::string, int64_t>> nextRows;
+      for (size_t j = 1; fits && j < postingsReaderCore->spaces().size(); j++) {
+        const auto& space = postingsReaderCore->spaces()[j];
+        // Physical rows bound the merged space from above: rows of deleted
+        // roots still count, so a merge that would fit once they are dropped
+        // can be skipped.
+        int64_t next = pathRows[std::string(space.path)] + space.maxDoc;
+        fits = MergeCostModel::docsFit(0, next)
+            && fieldsFit(*postingsReaderCore->spaceReader(space.path), space.path, space.maxDoc);
+        nextRows.emplace_back(space.path, next);
       }
-      return true;
-    };
-    bool fits = fieldsFit(postingsReaderCore->rootReader(), {}, seg->maxDoc);
-    std::vector<std::pair<std::string, int64_t>> nextRows;
-    for (size_t j = 1; fits && j < postingsReaderCore->spaces().size(); j++) {
-      const auto& space = postingsReaderCore->spaces()[j];
-      // Physical rows bound the merged space from above: rows of deleted
-      // roots still count, so a merge that would fit once they are dropped
-      // can be skipped.
-      int64_t next = pathRows[std::string(space.path)] + space.maxDoc;
-      fits = MergeCostModel::docsFit(0, next)
-          && fieldsFit(*postingsReaderCore->spaceReader(space.path), space.path, space.maxDoc);
-      nextRows.emplace_back(space.path, next);
+      if (!fits) {
+        INDEX_DEBUG("mergeSegmentsBody: skipping segment {} because a merged row space, ord dictionary or vector field would exceed the safety limit",
+                    seg->name());
+        continue;
+      }
+      int64_t candidateWorkingSet = workingSet;
+      std::vector<SegmentMerger::FieldCostSource> fieldSources;
+      for (const auto& [key, info] : candidateInfos) {
+        std::string_view path(key.data(), key.find('\0'));
+        auto rows = std::ranges::find(nextRows, path, &std::pair<std::string, int64_t>::first);
+        int64_t spaceDocs = path.empty() ? mergedDocs + seg->liveDocs
+            : rows != nextRows.end() ? rows->second : pathRows[std::string(path)];
+        auto admittedInfos = sourceInfos.find(key);
+        fieldSources.clear();
+        if (admittedInfos != sourceInfos.end()) fieldSources = admittedInfos->second;
+        fieldSources.push_back(info);
+        SegmentMerger::FieldCostContext context;
+        context.mergedMaxDoc = spaceDocs;
+        context.rootSpace = path.empty();
+        context.rootMaxDoc = mergedDocs + seg->liveDocs;
+        context.filesystemTemps = filesystemTemps;
+        context.ordMapSpillMinBytes = ordMapSpillMinBytes;
+        context.idFilter = idFilterOptions;
+        candidateWorkingSet = std::max(candidateWorkingSet, SegmentMerger::estimateFieldCost(fieldSources, context));
+      }
+      if (!force && workingSetLimit > 0 && !sources.empty() && candidateWorkingSet > workingSetLimit) {
+        ++workingSetSkips;
+        INDEX_DEBUG("mergeSegmentsBody: skipping segment {} because the merge working set would reach {} bytes, over {}",
+                    seg->name(), candidateWorkingSet, workingSetLimit);
+        continue;
+      }
+      for (auto& [key, info] : candidateInfos) sourceInfos[key].push_back(info);
+      workingSet = candidateWorkingSet;
+      for (const auto& [field, terms] : additions) ordTermSums[field] += terms;
+      for (const auto& [field, vectors] : vectorAdditions) vectorSums[field] += vectors;
+      for (const auto& [path, rows] : nextRows) pathRows[path] = rows;
+      mergedBytes += segBytes;
+      mergedDocs += seg->liveDocs;
+      if (sources.empty()) head = i;
+      sources.push_back({seg, candidate.core, seg->liveRecord()});
     }
-    if (!fits) {
-      INDEX_DEBUG("mergeSegmentsBody: skipping segment {} because a merged row space, ord dictionary or vector field would exceed the safety limit",
-                  seg->name());
-      continue;
-    }
-    int64_t candidateWorkingSet = workingSet;
-    std::vector<SegmentMerger::FieldCostSource> fieldSources;
-    for (const auto& [key, info] : candidateInfos) {
-      std::string_view path(key.data(), key.find('\0'));
-      auto rows = std::ranges::find(nextRows, path, &std::pair<std::string, int64_t>::first);
-      int64_t spaceDocs = path.empty() ? mergedDocs + seg->liveDocs
-          : rows != nextRows.end() ? rows->second : pathRows[std::string(path)];
-      auto admittedInfos = sourceInfos.find(key);
-      fieldSources.clear();
-      if (admittedInfos != sourceInfos.end()) fieldSources = admittedInfos->second;
-      fieldSources.push_back(info);
-      SegmentMerger::FieldCostContext context;
-      context.mergedMaxDoc = spaceDocs;
-      context.rootSpace = path.empty();
-      context.rootMaxDoc = mergedDocs + seg->liveDocs;
-      context.filesystemTemps = filesystemTemps;
-      context.ordMapSpillMinBytes = ordMapSpillMinBytes;
-      context.idFilter = idFilterOptions;
-      candidateWorkingSet = std::max(candidateWorkingSet, SegmentMerger::estimateFieldCost(fieldSources, context));
-    }
-    if (!force && workingSetLimit > 0 && !sources.empty() && candidateWorkingSet > workingSetLimit) {
-      INDEX_DEBUG("mergeSegmentsBody: skipping segment {} because the merge working set would reach {} bytes, over {}",
-                  seg->name(), candidateWorkingSet, workingSetLimit);
-      continue;
-    }
-    for (auto& [key, info] : candidateInfos) sourceInfos[key].push_back(info);
-    workingSet = candidateWorkingSet;
-    for (const auto& [field, terms] : additions) ordTermSums[field] += terms;
-    for (const auto& [field, vectors] : vectorAdditions) vectorSums[field] += vectors;
-    for (const auto& [path, rows] : nextRows) pathRows[path] = rows;
-    mergedBytes += segBytes;
-    mergedDocs += seg->liveDocs;
-    sources.push_back({seg, candidate.core, seg->liveRecord()});
+    if (force || singleton || sources.size() != 1 || workingSetSkips < 2) break;
+    INDEX_DEBUG("mergeSegmentsBody: leaving out segment {}, beside which no other fits the merge working set",
+                segs[head]->name());
+    excluded.push_back(head);
   }
   if (force && sources.size() > 1) {
     if (!limits.fits(mergedBytes, mergedDocs)) {

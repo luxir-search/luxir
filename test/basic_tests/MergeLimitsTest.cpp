@@ -9,10 +9,14 @@
 
 #include <algorithm>
 #include <format>
+#include <map>
 #include <numeric>
+#include <string>
+#include <vector>
 
 #include "luxir/server/LuxirNode.h"
 #include "luxir/index/MergePolicyRegistry.h"
+#include "luxir/index/SegmentMerger.h"
 #include "luxir/reader/Postings.h"
 #include "test/CollectionHelper.h"
 #include "test/LuxirTest.h"
@@ -302,6 +306,68 @@ TEST_F(MergeLimitsTest, naturalMergesRespectMaxMergeWorkingSet) {
   EXPECT_EQ((std::vector<int32_t>{2, 2, 2, 2}), liveDocs(helper));
   forceMergeToOne(helper);
   EXPECT_EQ(std::vector<int32_t>{8}, liveDocs(helper));
+}
+
+// The working set merge admission prices for merging these root spaces: its
+// most expensive field's SegmentMerger::estimateFieldCost.
+static int64_t mergeWorkingSet(IndexWriter& iw, const std::vector<PostingsReader*>& readers) {
+  std::map<std::string, std::vector<SegmentMerger::FieldCostSource>> fields;
+  int64_t rows = 0;
+  for (auto* reader : readers) {
+    rows += reader->maxDoc();
+    for (int32_t ordinal = 0; ordinal < reader->numFields(); ordinal++) {
+      const auto* record = reader->fieldInfo(ordinal);
+      if (record->stored()) continue;
+      fields[std::string(std::string_view(record->name))].push_back({record, record->numValues, reader->maxDoc()});
+    }
+  }
+  SegmentMerger::FieldCostContext context;
+  context.mergedMaxDoc = context.rootMaxDoc = rows;
+  context.rootSpace = true;
+  context.filesystemTemps = !iw.dir.privateTemps.empty();
+  context.ordMapSpillMinBytes = iw.ordMapSpillMinBytes;
+  context.idFilter = iw.idFilterOptions;
+  int64_t cost = 0;
+  for (const auto& [name, sources] : fields) cost = std::max(cost, SegmentMerger::estimateFieldCost(sources, context));
+  return cost;
+}
+
+// A first source beside which no other fits the working set is left out, and
+// the rest of the proposal still merges.
+TEST_F(MergeLimitsTest, workingSetLeavesOutAHeavyFirstSource) {
+  // The first segment carries a field the two after it lack.
+  auto build = [](CollectionHelper& helper) {
+    CollectionHelper::UpdateBuilder request;
+    for (int i = 0; i < 2; i++) {
+      std::vector<std::string> many;
+      for (int v = 0; v < 2000; v++) many.push_back(std::format("v{}_{}", i, v));
+      request.add(flatdoc("id", std::format("h{}", i), "tag_s", "t", "many_ss", many));
+    }
+    request.commit(true);
+    ASSERT_TRUE(helper.submit(request).success);
+    addSegments(helper, "p", 2);
+  };
+  CollectionHelper priced("merge_limits_priced");
+  setMergePolicy(priced, R"({"params":{"merge_factor":100}})");
+  build(priced);
+  auto pricedWriter = priced.getIndexWriter();
+  auto reader = pricedWriter->snapshots.readers.getReader();
+  ASSERT_EQ(3u, reader->segments().size());
+  std::vector<PostingsReader*> heavy, light;
+  for (const auto& segment : reader->segments()) {
+    (segment.postingsReader().fieldInfo("many_ss") ? heavy : light).push_back(&segment.postingsReader());
+  }
+  ASSERT_EQ(1u, heavy.size());
+  ASSERT_EQ(2u, light.size());
+  int64_t together = std::max({mergeWorkingSet(*pricedWriter, light), mergeWorkingSet(*pricedWriter, {light[0]}),
+                               mergeWorkingSet(*pricedWriter, {light[1]})});
+  ASSERT_GT(mergeWorkingSet(*pricedWriter, heavy), together);
+
+  CollectionHelper helper("merge_limits_heavy_first");
+  setMergePolicy(helper, R"({"params":{"merge_factor":3}})");
+  helper.getIndexWriter()->maxMergeWorkingSetBytes = together;  // fits the two light segments
+  build(helper);
+  EXPECT_EQ((std::vector<int32_t>{2, 4}), liveDocs(helper));
 }
 
 TEST_F(MergeLimitsTest, nodeDefaultsReplaceConstantsButNotExplicitFields) {
