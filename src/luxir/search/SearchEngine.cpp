@@ -3,6 +3,7 @@
 
 #include <cstring>
 #include <iterator>
+#include <algorithm>
 #include <limits>
 #include <variant>
 #include <optional>
@@ -14,13 +15,15 @@
 #include "luxir/store/cache/CacheDirFactory.h"
 #include "luxir/server/CommitWaits.h"
 #include "luxir/util/BackgroundGate.h"
+#include "luxir/server/MemoryPressure.h"
 #include "ProtobufSearchParser.h"
 #include "luxir/search/ops/RootOp.h"
 #include "luxir/reader/SkipStats.h"
 
 namespace luxir {
 
-SearchEngine::SearchEngine(LuxirNode& node) : node(node) {
+SearchEngine::SearchEngine(LuxirNode& node)
+    : node(node), requestMemory((size_t)std::max<int64_t>(0, node.getConfig().search.node_request_memory_max_bytes)) {
   if (auto* cache = node.collections().storage().find<CacheDirFactory>()) readPinLimit = cache->requestPinBytes();
 }
 
@@ -236,6 +239,11 @@ void SearchEngine::dispatch(SearchRequest& req, int32_t maxParallel, Receiver re
         .collection = req.proto.collection.empty() ? LuxirNode::kDefaultCollectionName : req.proto.collection,
         .requestId = req.proto.request_id, .operation = operation, .maxParallel = maxParallel,
         .kind = InflightKind::SEARCH, .transport = req.transport, .phase = InflightPhase::QUEUED});
+  }
+  if (auto rejected = node.getMemoryPressure().admit(MemoryPressure::Work::SEARCH)) {
+    req.setError(*rejected);
+    req.bodyDone();
+    return;
   }
   if (!req.proto.min_commit.empty()) {
     try {

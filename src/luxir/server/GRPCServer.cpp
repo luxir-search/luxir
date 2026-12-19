@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include <grpcpp/alarm.h>
 #include <grpcpp/grpcpp.h>
@@ -406,6 +407,9 @@ public:
 
   bool doneReceived = false;
   bool finishReceived = false;
+  // An UpdateStream's first message was admitted: later ones are batches of
+  // running work (MemoryPressure::Work::UPDATE_BATCH).
+  bool updateAdmitted = false;
   enum CallTags { READ = 1, WRITE = 2, FINISH = 3, CONNECT = 4, KICK = 5, DONE = 6 };
 
   // A resume parked on the node's UpdateAdmission outlives nothing: the
@@ -972,6 +976,12 @@ static void handleGet(GenericCallData& call, grpc::ByteBuffer& readBuf) {
 static void submitUpdate(GenericCallData& call, std::unique_ptr<HppRequestState<UpdateReqProto>> request,
                          std::shared_ptr<void> keepAlive, int64_t wireBytes,
                          std::chrono::steady_clock::time_point startTime) {
+  using Work = MemoryPressure::Work;
+  if (auto rejected = call.server.getLuxirNode().getMemoryPressure().admit(
+          std::exchange(call.updateAdmitted, true) ? Work::UPDATE_BATCH : Work::UPDATE)) {
+    finishWithError(call, *rejected);
+    return;
+  }
 
   // The update is async; its done() serializes the response into owned bytes, hands
   // them to the call, then deletes this message, freeing the borrowed request bytes
