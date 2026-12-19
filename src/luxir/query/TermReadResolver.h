@@ -49,10 +49,11 @@ class TermReadResolver {
   static BindResult bindTerm(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field,
                        std::string_view term, CachedTermInfo& info, uint8_t products, SegmentSet segments);
   static size_t tryProducts(ReadScope& scope, TermFactsCache& cache, TermReadUse& root);
-  // An unscored conjunction of exact terms reads by windows where its terms' whole docs
-  // would not fit the pin ceiling, and publishes its matches there.
+  // A conjunction of exact terms reads by windows where its terms' whole docs
+  // would not fit the pin ceiling, and publishes its matches there. A scored
+  // lead is read and bound whole; only the other terms are windowed.
   static void bindWindows(ReadScope& scope, TermFactsCache& cache, std::span<const StreamUse> products,
-                          const Query& owner);
+                          const Query& owner, const CachedTermInfo* lead);
   static BindResult bindNorms(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field, SegmentSet segments);
   static BindResult bindDictionaries(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field,
                                      SegmentSet segments);

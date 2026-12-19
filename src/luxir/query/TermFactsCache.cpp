@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
+#include "TermQuery.h"
 #include "luxir/search/DocSet.h"
 #include "luxir/search/RequestMemTracker.h"
 #include "luxir/store/ReadAdvice.h"
@@ -203,17 +204,25 @@ void TermFactsCache::bindProducts(TermReadUse& root) {
   }
 #endif
   std::span<DocSet*> windows;
-  // Distinct terms only: a repeated term shares one product.
-  if (auto* owner = root.windowOwner; owner && products.size() == root.windowTerms) {
-    TermReadResolver::bindWindows(*scope, *this, products, *owner);
-    for (const auto& entry : windowed) {
-      if (entry.owner == owner) windows = entry.docs;
+  const CachedTermInfo* lead = nullptr;
+  if (auto* owner = root.windowOwner) {
+    if (root.windowLead) lead = findTerm(root.windowLead->getField(), root.windowLead->getTerm());
+    // Distinct terms only: a repeated term shares one product. Besides them, a scored lead's field norms.
+    size_t terms = std::ranges::count_if(products, [](const StreamUse& product) { return product.term != nullptr; });
+    bool normsOnly = std::ranges::all_of(products, [](const StreamUse& product) {
+      return product.term || (product.wanted & ~TERM_STATS) == FIELD_NORMS;
+    });
+    if (terms == root.windowTerms && normsOnly && (lead || !root.windowLead)) {
+      TermReadResolver::bindWindows(*scope, *this, products, *owner, lead);
+      for (const auto& entry : windowed) {
+        if (entry.owner == owner) windows = entry.docs;
+      }
     }
   }
   size_t resident = windows.empty() ? TermReadResolver::tryProducts(*scope, *this, root) : 0;
   for (auto& product : products.subspan(resident)) {
     auto segments = product.membership->consumers(pool);
-    if (product.term && !windows.empty()) {
+    if (product.term && product.term != lead && !windows.empty()) {
       segments = SegmentSet::select(pool, numSegments(), [&](size_t i) { return segments.test(i) && !windows[i]; });
     }
     if (product.term) bindKnown(*product.field, product.key, *product.term, product.wanted, segments);

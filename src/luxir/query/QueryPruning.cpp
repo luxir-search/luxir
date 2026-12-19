@@ -12,6 +12,7 @@
 #include "luxir/query/CatalogSummaryView.h"
 #include "luxir/query/Query.h"
 #include "luxir/query/ReadDeclarer.h"
+#include "luxir/query/TermQuery.h"
 #include "luxir/query/TermReadResolver.h"
 #include "luxir/store/ReadScopeAccess.h"
 #include "luxir/store/ReadScopeBinding.h"
@@ -20,15 +21,13 @@ namespace luxir {
 
 namespace {
 
-// Distinct exact terms of an unscored conjunction that a pin ceiling may make
-// read by postings group windows; 0 when it cannot.
+// Exact terms of a conjunction that a pin ceiling may make read by postings
+// group windows; 0 when it cannot.
 size_t windowTerms(Query& query, int32_t flags, const Query::PlanningContext& planning) {
-  if (query.getKind() != QueryKind::BOOLEAN || (flags & Query::NEED_SCORES) || TermReadResolver::disableWindowsForTests)
-    return 0;
+  if (query.getKind() != QueryKind::BOOLEAN || TermReadResolver::disableWindowsForTests) return 0;
   auto* scope = currentReadScope();
   if (!scope || ReadScopeAccess(*scope).pinCeiling() == UINT64_MAX) return 0;
-  auto& boolean = static_cast<BooleanQuery&>(query);
-  return boolean.mandatoryExactTerms(planning) ? boolean.requiredExactTermCount(planning) : 0;
+  return static_cast<BooleanQuery&>(query).windowedTermCount(planning, flags & Query::NEED_SCORES);
 }
 
 } // namespace
@@ -136,7 +135,13 @@ Query::Weight* Query::Context::buildCachedUse(Query& query, int32_t flags, float
   pending.collectRequiredTerms = requiredTermFacts != 0;
   if (!bindingOwner) {
     pending.windowTerms = windowTerms(query, flags, planning);
-    if (pending.windowTerms) pending.windowOwner = &query;
+    if (pending.windowTerms) {
+      pending.windowOwner = &query;
+      if (flags & NEED_SCORES) {
+        auto* lead = static_cast<const BooleanQuery&>(query).windowedScoredLead(planning);
+        pending.windowLead = static_cast<const TermQuery*>(lead);
+      }
+    }
   }
   auto* previous = std::exchange(useReads, &pending);
   auto restore = scope_guard([&] { useReads = previous; });

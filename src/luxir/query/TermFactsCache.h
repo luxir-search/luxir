@@ -154,6 +154,7 @@ struct CachedFieldInfo {
 class Query;
 class DocSet;
 class ArrDocSet;
+class TermQuery;
 
 // Intrusive construction state for the Boolean exclusion-routing phase.
 struct ExclusionRouting {
@@ -209,9 +210,10 @@ struct TermReadUse {
   bool independent = false;
   size_t completedTermFacts = 0; // Completed required leaf lookups for a validated term conjunction.
   bool collectRequiredTerms = false;
-  // An unscored term conjunction whose streams wait for bindProducts, which may window them.
+  // A term conjunction whose streams wait for bindProducts, which may window them.
   const Query* windowOwner = nullptr;
   size_t windowTerms = 0;
+  const TermQuery* windowLead = nullptr; // Its scored lead, bound whole where the filters are windowed.
   bool needsCatalog = false; // A phrase's local proof also depends on its stored source.
   bool phraseTermMissing = false; // A required phrase term is absent across the view.
   Uses products;
@@ -365,10 +367,17 @@ public:
 
   const CachedTermInfo::SegmentStatus* exactFacts(size_t segment, std::string_view field,
                                                    std::string_view term) const;
-  // An unscored conjunction of exact terms (the owner) binds none of its
+  const CachedTermInfo* findTerm(std::string_view field, std::string_view term) const {
+    auto f = fieldInfoMap.find(field);
+    if (f == fieldInfoMap.end()) return nullptr;
+    auto t = f->second.termInfos.find(term);
+    return t == f->second.termInfos.end() ? nullptr : &t->second;
+  }
+  // A conjunction of exact terms (the owner) binds none of its unscored
   // terms' streams in the segments it reads by windows.
   void bindProducts(TermReadUse& root);
-  // Sorted raw doc ids of the owner's conjunction in a windowed segment, or null.
+  // Sorted raw doc ids of the owner's conjunction in a windowed segment, or
+  // null. With a scored lead, the lead's docs that every filter holds.
   DocSet* windowedDocs(const Query& owner, size_t segment) const {
     for (const auto& entry : windowed) {
       if (entry.owner == &owner) return entry.docs[segment];

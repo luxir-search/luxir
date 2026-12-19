@@ -13,11 +13,13 @@
 #include <new>
 #include <optional>
 #include <unordered_map>
+#include <map>
 #include <unordered_set>
 #include <vector>
 
 #include "TermFactsCache.h"
 #include "BooleanQuery.h"
+#include "TermQuery.h"
 #include "CatalogPredicates.h"
 #include "QueryPruning.h"
 #include "ReadDeclarer.h"
@@ -234,6 +236,7 @@ struct Wave {
   size_t ask(ReadRange range, bool transient) {
     auto [it, fresh] = slots.try_emplace(key(range), frontier.size());
     if (fresh) frontier.push_back({range, transient});
+    else if (!transient) frontier[it->second].transient = false; // A window's read of a range a product keeps.
     return it->second;
   }
 
@@ -695,7 +698,8 @@ class TermReadResolver::Driver {
     std::pmr::vector<QueryPruning::Verdict> verdicts;
     std::pmr::vector<uint8_t> released;
     bool needsConstruction = false; // A live verdict consulted facts outside the projection.
-    bool window = false; // An unscored conjunction of exact terms that only this consumer reads.
+    bool window = false; // A conjunction of exact terms whose unscored terms only this consumer reads.
+    const Target* windowLead = nullptr; // Its scored lead, bound whole.
 
     Guard(const ReadConsumer& consumer, const Guard* parent, std::pmr::memory_resource* memory)
         : consumer(consumer), parent(parent), products(memory),
@@ -711,6 +715,7 @@ class TermReadResolver::Driver {
   };
   std::span<Guard> guards;
   std::optional<std::pmr::list<Window>> windows;
+  std::map<std::pair<const Query*, size_t>, bool> windowDecisions; // Per owner and segment: read by windows.
   uint64_t releasedWhole = 0; // Whole docs released under a pin ceiling, not yet charged.
 
   std::pmr::memory_resource* memory() {
@@ -1150,22 +1155,56 @@ class TermReadResolver::Driver {
     ++window.pending;
   }
 
-  bool openWindow(const Guard& guard, size_t segment) {
-    std::pmr::vector<WindowTerm> members(memory());
-    for (const auto& product : guard.products) members.push_back({product.seed, product.target});
-    return openWindow(guard.consumer.query, members, segment);
+  // The whole norms a scored field keeps pinned.
+  uint64_t normsCharge(const FieldSegment& field) {
+    if (!field.info || field.info->type != FieldType::TEXT) return 0;
+    auto maxDoc = field.reader->maxDoc();
+    auto& core = field.reader->core();
+    uint64_t bytes = charged(core.part(field.info->normsValues(maxDoc), PartKind::NORMS).whole());
+    if (field.info->docsWithField != maxDoc) bytes += charged(core.part(field.info->docsBitmap(), PartKind::DOCS_BITMAP).whole());
+    return bytes;
   }
 
-  bool openWindow(const Query& owner, std::span<const WindowTerm> members, size_t segment) {
+  bool openWindow(const Guard& guard, size_t segment) {
+    std::pmr::vector<WindowTerm> members(memory());
+    bool leadNorms = false;
+    for (const auto& product : guard.products) {
+      if (product.target) members.push_back({product.seed, product.target});
+      leadNorms |= (product.use.wanted & FIELD_NORMS) != 0;
+    }
+    return openWindow(guard.consumer.query, members, segment, guard.windowLead, leadNorms);
+  }
+
+  // A scored lead is read whole and stays bound with its field's norms; the
+  // window intersects it with the other terms.
+  bool openWindow(const Query& owner, std::span<const WindowTerm> members, size_t segment,
+                  const Target* lead = nullptr, bool leadNorms = false) {
+    // Another consumer of the owner already decided this segment.
+    if (auto decided = windowDecisions.find({&owner, segment}); decided != windowDecisions.end()) return decided->second;
+    bool windowed = openWindowOnce(owner, members, segment, lead, leadNorms);
+    windowDecisions.emplace(std::pair{&owner, segment}, windowed);
+    return windowed;
+  }
+
+  bool openWindowOnce(const Query& owner, std::span<const WindowTerm> members, size_t segment,
+                      const Target* lead, bool leadNorms) {
     std::pmr::vector<Window::Term> terms(memory());
-    uint64_t whole = 0;
+    uint64_t whole = 0, leadWhole = 0;
+    bool leadBound = false;
     for (const auto& member : members) {
       const auto& status = member.target->info->cold->segments[segment];
-      if (status.status != Status::FOUND || (status.bound & TERM_DOCS)) return false;
+      bool isLead = member.target == lead;
+      if (status.status != Status::FOUND || (!isLead && (status.bound & TERM_DOCS))) return false;
       auto field = probe.fieldSegment(*member.seed, segment);
       if (!field || !field->info) return false;
       const auto& docs = member.target->info->foundFacts(segment).docs;
-      if (docs.bytes) whole += charged(field->reader->core().part(docs, PartKind::DOCS).whole());
+      uint64_t charge = docs.bytes ? charged(field->reader->core().part(docs, PartKind::DOCS).whole()) : 0;
+      if (isLead) {
+        if (leadNorms) charge += normsCharge(*field);
+        leadWhole = charge;
+        leadBound = status.bound & TERM_DOCS;
+      }
+      whole += charge;
       terms.push_back({*field, member.target});
     }
     auto ceiling = probe.pinCeiling();
@@ -1174,8 +1213,12 @@ class TermReadResolver::Driver {
       releasedWhole += whole;
       return false;
     }
-    auto docFreq = [&](const Window::Term& term) { return term.target->info->foundFacts(segment).state.docFreq; };
-    std::iter_swap(terms.begin(), std::ranges::min_element(terms, {}, docFreq));
+    if (lead) {
+      std::iter_swap(terms.begin(), std::ranges::find(terms, lead, &Window::Term::target));
+    } else {
+      auto docFreq = [&](const Window::Term& term) { return term.target->info->foundFacts(segment).state.docFreq; };
+      std::iter_swap(terms.begin(), std::ranges::min_element(terms, {}, docFreq));
+    }
     std::pmr::vector<std::optional<DocsGroupEntries::Range>> entries(memory());
     try {
       for (const auto& term : std::span(terms).subspan(1)) {
@@ -1188,9 +1231,11 @@ class TermReadResolver::Driver {
     if (!windows) windows.emplace(memory());
     auto& window = windows->emplace_back(&owner, memory());
     window.terms = std::move(terms);
+    releasedWhole += leadWhole;
     skipCount(SkipStats::termWindowSegments);
     try {
-      if (auto bytes = window.facts(0).docs.bytes) askWindow(window, 0, NO_SLOT, docsRange(window, 0, 0, bytes));
+      auto bytes = leadBound ? 0 : window.facts(0).docs.bytes;
+      if (bytes) askWindow(window, 0, NO_SLOT, docsRange(window, 0, 0, bytes));
       else decodeLead(window, {});
       for (size_t i = 1; i < window.terms.size(); ++i) {
         if (auto range = entries[i - 1]) askWindow(window, i, NO_SLOT, docsRange(window, i, range->offset, range->length));
@@ -1281,23 +1326,62 @@ class TermReadResolver::Driver {
     }
   }
 
-  // An unscored conjunction of exact terms that no other consumer reads.
+  // A conjunction of exact terms whose unscored terms no other query reads.
+  // Consumers of one query (scored and counted, say) share its windows.
   void markWindows(std::span<Guard> all) {
-    std::pmr::unordered_map<const Target*, size_t> uses(memory());
-    for (const auto& guard : all) for (const auto& product : guard.products) ++uses[product.target];
+    std::pmr::unordered_map<const Target*, const Query*> owners(memory());
+    std::pmr::unordered_set<const Target*> shared(memory());
+    for (const auto& guard : all) {
+      for (const auto& product : guard.products) {
+        auto [it, fresh] = owners.try_emplace(product.target, &guard.consumer.query);
+        if (!fresh && it->second != &guard.consumer.query) shared.insert(product.target);
+      }
+    }
     for (auto& guard : all) {
       const auto& consumer = guard.consumer;
       if (consumer.parent || consumer.query.getKind() != QueryKind::BOOLEAN || guard.products.size() > 64
           || guard.products.size() != consumer.products.size()) continue;
       const auto& query = static_cast<const BooleanQuery&>(consumer.query);
-      if (!query.mandatoryExactTerms(consumer.planning)
-          || query.requiredExactTermCount(consumer.planning) != guard.products.size()) continue;
-      guard.window = std::ranges::all_of(guard.products, [&](const Guard::Binding& product) {
-        return product.target && uses[product.target] == 1 && (product.use.wanted & ~TERM_STATS) == TERM_DOCS
-            && product.target->demand.docs.none() && product.target->demand.positions.none();
-      });
+      size_t terms = query.windowedTermCount(consumer.planning, consumer.scored);
+      if (!terms) continue;
+      const Target* lead = nullptr;
+      if (consumer.scored) {
+        const auto& leadQuery = static_cast<const TermQuery&>(*query.windowedScoredLead(consumer.planning));
+        for (const auto& product : guard.products) {
+          if (product.target && product.target->info
+              == product.seed->cache->findTerm(leadQuery.getField(), leadQuery.getTerm())) lead = product.target;
+        }
+        if (!lead) continue;
+      }
+      size_t termProducts = 0;
+      bool eligible = true;
+      for (const auto& product : guard.products) {
+        uint8_t wanted = product.use.wanted & ~TERM_STATS;
+        if (!product.target) {
+          eligible &= consumer.scored && wanted == FIELD_NORMS;
+        } else if (product.target == lead) {
+          ++termProducts;
+          eligible &= (wanted & TERM_DOCS) && !(wanted & TERM_POSITIONS);
+        } else {
+          ++termProducts;
+          eligible &= !shared.contains(product.target) && wanted == TERM_DOCS
+              && product.target->demand.docs.none() && product.target->demand.positions.none();
+        }
+      }
+      guard.window = eligible && termProducts == terms;
+      guard.windowLead = lead;
+    }
+    // A segment's windows are decided once per query: a scored consumer's lead stays bound for all.
+    for (auto& guard : all) {
+      if (!guard.window || guard.windowLead) continue;
+      for (const auto& other : all) {
+        if (other.window && other.windowLead && &other.consumer.query == &guard.consumer.query) {
+          guard.windowLead = other.windowLead;
+        }
+      }
     }
   }
+
 
   // A field-wide use wants norms unless it names only field parts.
   static bool fieldNorms(const StreamUse& use) {
@@ -1337,8 +1421,10 @@ class TermReadResolver::Driver {
       for (size_t i = 0; i < guard.released.size(); ++i) {
         if (guard.released[i] || !guard.ready(i)) continue;
         guard.released[i] = 1;
-        if (guard.window && openWindow(guard, i)) continue;
+        bool windowed = guard.window && openWindow(guard, i);
+        if (windowed && !guard.windowLead) continue;
         for (const auto& product : guard.products) {
+          if (windowed && product.target && product.target != guard.windowLead) continue;
           if (!product.target) {
             uint8_t parts = product.use.segments.test(i) ? product.use.wanted & FIELD_PARTS : 0;
             bool norms = fieldNorms(product.use);
@@ -2009,7 +2095,7 @@ TermReadResolver::BindResult TermReadResolver::bindTerm(ReadScope& scope, TermFa
 }
 
 void TermReadResolver::bindWindows(ReadScope& scope, TermFactsCache& cache, std::span<const StreamUse> products,
-                                   const Query& owner) {
+                                   const Query& owner, const CachedTermInfo* lead) {
   if (disableWindowsForTests || products.empty()) return;
   Probe::DriverSlot driver;
   Probe probe(scope, driver, &cache);
@@ -2019,17 +2105,31 @@ void TermReadResolver::bindWindows(ReadScope& scope, TermFactsCache& cache, std:
   std::vector<WindowTerm> members;
   seeds.reserve(products.size());
   targets.reserve(products.size());
+  const SegmentUse* membership = nullptr;
+  const Target* leadTarget = nullptr;
+  bool leadNorms = false;
   for (const auto& product : products) {
-    if (!product.term || product.term->unresolved || !product.term->cold || product.term->cold->segments.empty()
-        || (product.wanted & ~TERM_STATS) != TERM_DOCS || product.membership != products.front().membership) return;
+    uint8_t wanted = product.wanted & ~TERM_STATS;
+    leadNorms |= (wanted & FIELD_NORMS) != 0;
+    if (!product.term) {
+      if (wanted != FIELD_NORMS) return;
+      continue;
+    }
+    bool isLead = product.term == lead;
+    if (!membership) membership = product.membership;
+    if (product.term->unresolved || !product.term->cold || product.term->cold->segments.empty()
+        || (isLead ? !(wanted & TERM_DOCS) || (wanted & TERM_POSITIONS) : wanted != TERM_DOCS)
+        || product.membership != membership) return;
     seeds.push_back({&cache, product.field, {}, SegmentSet::empty()});
     targets.push_back({product.key, product.term, {}});
     members.push_back({&seeds.back(), &targets.back()});
+    if (isLead) leadTarget = &targets.back();
   }
+  if (!membership || (lead && !leadTarget)) return;
   driver.emplace(probe, scope, cache.checkpoint, cache.memoryTracker, false);
-  auto segments = products.front().membership->consumers(cache.pool);
+  auto segments = membership->consumers(cache.pool);
   for (size_t i = 0; i < cache.numSegments(); ++i) {
-    if (segments.test(i) && !cache.windowedDocs(owner, i)) driver->openWindow(owner, members, i);
+    if (segments.test(i) && !cache.windowedDocs(owner, i)) driver->openWindow(owner, members, i, leadTarget, leadNorms);
   }
   driver->finish();
 }

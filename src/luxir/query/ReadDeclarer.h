@@ -23,6 +23,7 @@ struct ReadConsumer {
   QueryPruning::Membership& membership;
   const ReadConsumer* parent; // Same planning space only.
   SegmentUse use;
+  bool scored = false;
   std::pmr::vector<StreamUse> products;
 
   ReadConsumer(const Query& query, Query::PlanningContext& planning, QueryPruning::Membership& membership,

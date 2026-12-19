@@ -70,6 +70,7 @@ void ReadDeclarer::root(const Query& query, Query::PlanningContext& planning,
       && query.getKind() != QueryKind::TERM) {
     occurrence = &consumers.emplace_back(query, planning, membership, nullptr,
                                         consumers.get_allocator().resource());
+    occurrence->scored = flags & Query::NEED_SCORES;
   }
   auto restore = scope_guard([&] {
     rootPlanning = previousPlanning;
@@ -98,6 +99,7 @@ void ReadDeclarer::child(const Query& query, Query::PlanningContext& planning,
     auto& intrinsic = planning.pruning->membership(query, planning);
     occurrence = &consumers.emplace_back(query, planning, intrinsic, occurrence,
                                         consumers.get_allocator().resource());
+    occurrence->scored = flags & Query::NEED_SCORES;
   }
   auto restore = scope_guard([&] {
     rootPlanning = previousPlanning;
