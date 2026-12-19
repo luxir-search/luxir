@@ -272,6 +272,7 @@ class SegmentMerger {
       int64_t logicalBytes = 0;
       int32_t streams = 0;
       bool helper = false;  // holds a BackgroundGate permit
+      bool parked = false;  // held by a partition coordinator, no thread runs it
 
       friend class MergeAdmissionDriver;
 
@@ -286,10 +287,11 @@ class SegmentMerger {
 
       BatchAdmission(BatchAdmission&& other) noexcept
         : driver(other.driver), ramGuard(std::move(other.ramGuard)), borrowed(other.borrowed),
-          logicalBytes(other.logicalBytes), streams(other.streams), helper(other.helper) {
+          logicalBytes(other.logicalBytes), streams(other.streams), helper(other.helper), parked(other.parked) {
         other.driver = nullptr;
         other.streams = 0;
         other.helper = false;
+        other.parked = false;
       }
 
       BatchAdmission& operator=(BatchAdmission&& other) noexcept {
@@ -301,9 +303,11 @@ class SegmentMerger {
           logicalBytes = other.logicalBytes;
           streams = other.streams;
           helper = other.helper;
+          parked = other.parked;
           other.driver = nullptr;
           other.streams = 0;
           other.helper = false;
+          other.parked = false;
         }
         return *this;
       }
@@ -325,6 +329,19 @@ class SegmentMerger {
         releaseResources(true);
       }
 
+      // The task that admitted this batch has handed its work to batches that
+      // run later and keeps only the resources. Running batches alone decide
+      // whether the next one is a helper, and a parked admission holds no
+      // BackgroundGate permit, so a merge whose only admissions are parked
+      // still admits one batch without a permit.
+      void park() {
+        if (driver == nullptr || parked) return;
+        if (std::exchange(helper, false)) BackgroundGate::release();
+        const std::lock_guard<std::mutex> lock(driver->mutex);
+        parked = true;
+        driver->parked++;
+      }
+
     private:
       void releaseResources(bool runAdmit) {
         MergeAdmissionDriver* target = driver;
@@ -332,6 +349,7 @@ class SegmentMerger {
           return;
         }
         int32_t releasedStreams = streams;
+        bool wasParked = std::exchange(parked, false);
         driver = nullptr;
         streams = 0;
         if (std::exchange(helper, false)) BackgroundGate::release();
@@ -345,6 +363,7 @@ class SegmentMerger {
           if (borrowed) borrowed->busy = false;
           target->inFlight--;
           target->inFlightStreams -= releasedStreams;
+          if (wasParked) target->parked--;
         }
 
         if (runAdmit) {
@@ -379,6 +398,7 @@ class SegmentMerger {
     std::vector<Batch> pending;
     int32_t inFlight = 0;
     int32_t inFlightStreams = 0;
+    int32_t parked = 0;  // admissions in inFlight that no running task holds
     std::exception_ptr callbackFailure;
     IndexRamBudget::MergeDemandRegistration demandRegistration;
 
@@ -516,11 +536,12 @@ class SegmentMerger {
             hypotheticalStreams += streams;
             hypotheticalBatches++;
 
-            // A batch beyond the first in flight is a helper: while searches
-            // run it needs a BackgroundGate permit. Refused, admission stops
-            // until a running batch completes and admits again; with none in
-            // flight the next batch needs no permit, so the merge progresses.
-            bool helper = inFlight > 0;
+            // A batch beyond the first running one is a helper: while
+            // searches run it needs a BackgroundGate permit. Refused, admission
+            // stops until a running batch completes and admits again; with
+            // none running the next batch needs no permit, so the merge
+            // progresses. Parked admissions are in flight but not running.
+            bool helper = inFlight - parked > 0;
             if (helper && !BackgroundGate::tryAcquire()) break;
             auto guard = borrow ? std::optional<IndexRamBudget::Guard>(std::in_place, budget, 0)
                                 : budget.tryAcquireGuard(candidate.cost);
@@ -2458,6 +2479,9 @@ private:
         };
         batches.push_back(std::move(batch));
       }
+      // This task ends once the ranges are queued: the first range takes its
+      // thread rather than a helper permit.
+      parent.park();
       driver.addRanges(lane, std::move(batches));
     }
 
