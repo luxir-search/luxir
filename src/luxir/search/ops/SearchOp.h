@@ -1289,6 +1289,10 @@ public:
         stats->mixedMerges.fetch_add(1, std::memory_order_relaxed);
       }
     }
+    // Reserve for the union first: other's sparse iteration order is this
+    // table's probe order, and inserting it into a table that grows during
+    // the loop builds long overflow runs (IntFacetReq::MergeableIntFacet).
+    if (rep == Rep::SPARSE) sparseEntries.reserve(sparseEntries.size() + other.size());
     other.forEachEntry([&](KeyArg key, char* from) {
       decltype(auto) targetKey = remapKey(key);
       char* target = findEntry(targetKey);

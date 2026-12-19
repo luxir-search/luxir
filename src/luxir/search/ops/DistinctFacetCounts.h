@@ -320,6 +320,8 @@ public:
         for (auto group : b->missingGroups) a->missingGroups.insert(remap[(size_t)group]);
       }
     } else {
+      // Reserve for the union first; see IntFacetReq::MergeableIntFacet::merge.
+      a->counts.reserve(a->counts.size() + b->counts.size());
       for (auto [value, count] : b->counts) a->counts[value] += count;
       a->missingCount += b->missingCount;
     }

@@ -1112,3 +1112,36 @@ LUXIR_BENCHMARK_CAPTURE(BM_AggregateFacet, inline_sort_sparse_10k,
                         AggregateFacetBenchMode::INLINE_SORT_SPARSE, 10'000);
 LUXIR_BENCHMARK_CAPTURE(BM_AggregateFacet, inline_sort_generic,
                         AggregateFacetBenchMode::INLINE_SORT_GENERIC, 10'000);
+
+// Folds per-segment int facet counts the way concurrent segment tasks pair
+// them up: balanced merges of equal-size hash tables of distinct keys (a
+// near-unique field, 16 segments). Iterating one table into another that
+// grows during the loop used to build long probe runs here.
+static void BM_IntFacetCountMerge(benchmark::State& state) {
+  using Data = IntFacetReq::MergeableIntFacet;
+  constexpr size_t SEGMENTS = 16;
+  int64_t perSegment = luxir::unit_tests ? 2000 : state.range(0);
+  int64_t entries = 0;
+  for (auto _ : state) {
+    state.PauseTiming();
+    std::vector<std::unique_ptr<Data>> parts;
+    SplitMix64 rnd(17);
+    for (size_t s = 0; s < SEGMENTS; s++) {
+      auto& counts = parts.emplace_back(std::make_unique<Data>())->counts.emplace<Data::IntHash>();
+      for (int64_t i = 0; i < perSegment; i++) counts[(int64_t)rnd()] += 1;
+    }
+    state.ResumeTiming();
+    while (parts.size() > 1) {
+      std::vector<std::unique_ptr<Data>> next;
+      for (size_t i = 0; i + 1 < parts.size(); i += 2) {
+        Data* kept = Data::merge(parts[i].get(), parts[i + 1].get());
+        next.push_back(std::move(kept == parts[i].get() ? parts[i] : parts[i + 1]));
+      }
+      parts = std::move(next);
+    }
+    entries = (int64_t)std::get<Data::IntHash>(parts[0]->counts).size();
+    benchmark::DoNotOptimize(entries);
+  }
+  state.counters["entries"] = (double)entries;
+}
+LUXIR_BENCHMARK(BM_IntFacetCountMerge)->Arg(75'000)->Unit(benchmark::kMillisecond);

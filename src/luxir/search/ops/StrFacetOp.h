@@ -279,6 +279,8 @@ public:
         std::swap(a, b);
         std::swap(aord, bord);
       }
+      // Reserve for the union first; see IntFacetReq::MergeableIntFacet::merge.
+      aord->reserve(aord->size() + bord->size());
       for (auto [val, count] : *bord) {
         (*aord)[val] += count;
       }

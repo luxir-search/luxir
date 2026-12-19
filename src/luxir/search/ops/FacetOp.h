@@ -1111,6 +1111,13 @@ public:
             std::swap(a, b);
             std::swap(amap, bmap);
           }
+          // Reserve for the union first. b's iteration order is a's probe
+          // order (same hash, position from its high bits), so keys new to
+          // a arrive one table region at a time; until the size check
+          // rehashes, each region overflows into the next and probe runs
+          // grow along the sweep. Keys shared by both sides over-reserve
+          // at most one doubling.
+          amap->reserve(amap->size() + bmap->size());
           for (auto [val, count] : *bmap) {
             (*amap)[val] += count;
           }
@@ -1668,6 +1675,8 @@ class FullTextFacetReq : public FieldFacetReq {
         std::swap(a,b);
       }
 
+      // Reserve for the union first; see MergeableIntFacet::merge.
+      a->counts.reserve(a->counts.size() + b->counts.size());
       for (auto [val, count] : b->counts) {
         a->counts[val] += count;
       }
