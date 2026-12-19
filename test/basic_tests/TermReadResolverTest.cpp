@@ -3536,22 +3536,32 @@ public:
   std::shared_ptr<RAMDir> ram = std::make_shared<RAMDir>();
   CommitSnapshot snapshot;
 
-  explicit ConjunctionCorpus(int segments) {
+  // padScored keeps the scored field's cache chunks apart from everything else the request reads.
+  explicit ConjunctionCorpus(int segments, bool padScored = false) {
     std::vector<RawTermSpec> specs{{"a", {}}, {"b", {}}, {"lead", {}}};
     for (int32_t doc = 0; doc < DOCS; ++doc) {
       if (doc % 4) specs[0].docs.push_back({doc, 1});
       if (doc % 4 == 1 || doc % 4 == 2) specs[1].docs.push_back({doc, 1});
     }
     for (int32_t doc : LEAD) specs[2].docs.push_back({doc, 1});
+    std::string padding(2 * CHUNK, '\0');
     std::vector<SegmentCore*> pointers;
     for (int i = 0; i < segments; ++i) {
       MemPool pool;
       PostingsWriter writer(*ram, i, 1, DOCS);
+      auto pad = [&] {
+        if (!padScored) return;
+        auto stream = writer.getOutputStream();
+        stream->write(padding.data(), padding.size());
+        writer.finishStream(std::move(stream));
+      };
       writeRawTermField(writer, pool, "and_w", FieldType::INDEX_DOCS, specs);
+      pad();
       // A scored lead: its frequencies rank the matches.
       std::vector<RawTermSpec> scored{{"lead", {}}};
       for (size_t k = 0; k < LEAD.size(); ++k) scored[0].docs.push_back({LEAD[k], (int32_t)k + 1});
       writeRawTermField(writer, pool, "scored_w", FieldType::INDEX_DOCS_FREQS | FieldType::OMIT_NORMS, scored);
+      pad();
       PostingsWriter::VersionRunsWriter versions(writer);
       for (uint32_t doc = 0; doc < (uint32_t)DOCS; ++doc) versions.add(doc, (uint64_t)i * DOCS + doc + 1);
       versions.finish();
@@ -3691,15 +3701,17 @@ TEST_P(TermReadResolverTest, PinLimitedConjunctionReadsFollowerWindows) {
 
 // A scored lead with term filters: under the same kind of limit the lead is
 // read and bound whole while the filters are read by windows, and the ranked
-// answer is the unlimited one.
+// answer is the unlimited one. The bound lead stays pinned by the request even
+// though the window read the same docs transiently in the same wave.
 TEST_P(TermReadResolverTest, PinLimitedScoredLeadReadsFilterWindows) {
   SKIP_UNLESS_4K_CACHE_CHUNKS();
   LuxirNode node;
   for (int segments : {1, 3}) {
     SCOPED_TRACE(segments);
-    ConjunctionCorpus corpus(segments);
+    ConjunctionCorpus corpus(segments, true);
     auto direct = std::make_shared<IndexReader>(*corpus.ram, corpus.snapshot);
     std::set<Logical> lead, first, second;
+    std::vector<field_parts::Slice> leadDocs; // Per segment.
     uint64_t followerChunks = 0;
     for (auto& segment : direct->segments()) {
       TestReadScope scope;
@@ -3710,7 +3722,9 @@ TEST_P(TermReadResolverTest, PinLimitedScoredLeadReadsFilterWindows) {
       ASSERT_TRUE(leads.seek("lead"));
       TermsEnum::PostingsFacts leadFacts;
       leads.postingsFacts(leadFacts);
+      ASSERT_GT(leadFacts.docs.bytes, 0u);
       add(lead, core, leadFacts.docs, PartKind::DOCS);
+      leadDocs.push_back(leadFacts.docs);
       TermsEnum terms(pool, postings, *postings.fieldInfo("and_w"));
       for (auto key : {"a", "b"}) {
         ASSERT_TRUE(terms.seek(key));
@@ -3824,6 +3838,24 @@ TEST_P(TermReadResolverTest, PinLimitedScoredLeadReadsFilterWindows) {
       } else {
         EXPECT_EQ(windowed, asked);
       }
+    }
+    // The scorer iterates the bound lead docs: while the request lives they
+    // are pinned and survive eviction of everything unpinned.
+    counts->discardUnpinned();
+    auto req = request(cached, limit);
+    req->execute(-2);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(expected, scores(*req));
+    counts->discardUnpinned();
+    for (auto& segment : cached->segments()) {
+      SCOPED_TRACE(segment.ord);
+      auto range = segment.segmentCore().part(leadDocs[(size_t)segment.ord], PartKind::DOCS).whole();
+      std::optional<ReadView> held;
+      try {
+        held = req->readScope.tryPin(range);
+      } catch (const std::exception&) {
+      }
+      EXPECT_TRUE(held.has_value());
     }
   }
 }

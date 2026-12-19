@@ -1956,7 +1956,11 @@ public:
 size_t TermReadResolver::Probe::acquire(const ReadRange& range, ReadView& view, bool transient) {
   if (driver && driver->misses) {
     size_t slot = driver->pendingSlot(range);
-    if (slot != NO_SLOT) return slot;
+    if (slot != NO_SLOT) {
+      // A product keeps what a window only reads: the slot's pin must outlive the wave.
+      if (!transient && slot != FAILED_SLOT) driver->misses->pending().frontier[slot].transient = false;
+      return slot;
+    }
   }
   try {
     if (transient || !bounded(range)) {
