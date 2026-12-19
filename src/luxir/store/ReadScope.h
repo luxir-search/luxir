@@ -20,12 +20,14 @@ class ReadScope {
   ReadRole scopeRole;
   std::shared_ptr<PinAccount> account;
   ReadContextPtr readContext;  // Handed to the sources of fills this scope starts; may be null.
+  AdviceBudget* adviceBudget = nullptr;  // Non-owning; the request outlives its scopes.
   friend class ReadRound;
   friend class ReadScopeAccess;
   friend struct ScopedReadPin;
 public:
   using Role = ReadRole;
-  ReadScope(Role role, std::shared_ptr<PinAccount> account, ReadContextPtr context = {});
+  ReadScope(Role role, std::shared_ptr<PinAccount> account, ReadContextPtr context = {},
+            AdviceBudget* adviceBudget = nullptr);
   ~ReadScope() noexcept;  // All users and pending operations must have joined.
   ReadScope(const ReadScope&) = delete;
   ReadScope& operator=(const ReadScope&) = delete;
