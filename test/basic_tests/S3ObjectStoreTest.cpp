@@ -625,6 +625,84 @@ TEST(S3ObjectStoreTest, QueueTimeSpendsTheRequestDeadline) {
   EXPECT_LT(store.stats().attempts, requests);
 }
 
+// One transfer slot, held by a GET of "busy" until released; every other request answers 404 at once.
+struct OneSlotStore {
+  std::vector<std::array<char, length>> buffers = std::vector<std::array<char, length>>(8);
+  size_t used = 0;
+  S3FaultProxy proxy;
+  std::unique_ptr<S3ObjectStore> store;
+  OneSlotStore() {
+    proxy.next({.method = "GET", .path = "/example-bucket/busy"}, S3FaultProxy::DELAY, 404, "<Error><Code>NoSuchKey</Code></Error>");
+    auto options = protocolOptions(proxy.endpoint());
+    options.activeTransfers = 1;
+    options.timeout = 10s;
+    store = std::make_unique<S3ObjectStore>(options, std::make_shared<TestCredentials>());
+  }
+  std::future<std::exception_ptr> read(std::string_view key, bool advisory, bool metadata,
+                                       const ReadContext* context = nullptr) {
+    if (key != "busy") proxy.next({.method = "GET", .path = "/example-bucket/" + std::string(key)}, S3FaultProxy::RESPONSE, 404,
+                                  "<Error><Code>NoSuchKey</Code></Error>");
+    std::promise<std::exception_ptr> done;
+    auto result = done.get_future();
+    store->getRange({key, {}, payload.size(), {offset, length, buffers.at(used++).data(), advisory, metadata, context}},
+        std::make_unique<Finish>([done = std::move(done)](std::exception_ptr e) mutable { done.set_value(std::move(e)); }));
+    return result;
+  }
+  const char* dest(size_t i) { return buffers.at(i).data(); }
+  std::vector<std::string> served() const {  // Paths in the order requests reached the bucket.
+    std::vector<std::string> paths;
+    for (const auto& request : proxy.trace()) paths.push_back(request.method + " " + request.path.substr(request.path.rfind('/') + 1));
+    return paths;
+  }
+};
+
+TEST(S3ObjectStoreTest, WaitingReadsGoAfterControlRequestsByClass) {
+  OneSlotStore s;
+  auto busy = s.read("busy", false, false);
+  ASSERT_TRUE(waitForCache([&] { return s.proxy.pausedRequests() == 1; }));
+  auto advice = s.read("advice", true, false);
+  auto data = s.read("data", false, false);
+  auto metadata = s.read("metadata", false, true);
+  s.proxy.next({.method = "HEAD"}, S3FaultProxy::RESPONSE, 404);
+  auto head = std::async(std::launch::async, [&] { return s.store->probe("head").has_value(); });
+  ASSERT_TRUE(waitForCache([&] { return s.store->stats().requests == 5; }));
+  s.proxy.releaseDelayed();
+  for (auto* result : {&busy, &advice, &data, &metadata}) checkError(result->get(), Kind::MISSING);
+  EXPECT_FALSE(head.get());
+  // Arrival order was advice, data, metadata, HEAD: an open's HEAD and a metadata read no longer wait
+  // out the reads queued ahead of them.
+  EXPECT_EQ((std::vector<std::string>{"GET busy", "HEAD head", "GET metadata", "GET data", "GET advice"}), s.served());
+}
+
+TEST(S3ObjectStoreTest, PromotedAdviceTakesItsRequiredClass) {
+  OneSlotStore s;
+  auto busy = s.read("busy", false, false);
+  ASSERT_TRUE(waitForCache([&] { return s.proxy.pausedRequests() == 1; }));
+  auto first = s.read("first", true, false);
+  auto second = s.read("second", true, false);
+  auto data = s.read("data", false, false);
+  s.store->promoteRange({offset, length, (char*)s.dest(2), false, false, nullptr});  // A demand joined "second".
+  s.proxy.releaseDelayed();
+  for (auto* result : {&busy, &first, &second, &data}) checkError(result->get(), Kind::MISSING);
+  EXPECT_EQ((std::vector<std::string>{"GET busy", "GET data", "GET second", "GET first"}), s.served());
+}
+
+TEST(S3ObjectStoreTest, AQueuedReadWhoseReaderStoppedWaitingIsNotSent) {
+  OneSlotStore s;
+  auto busy = s.read("busy", false, false);
+  ASSERT_TRUE(waitForCache([&] { return s.proxy.pausedRequests() == 1; }));
+  std::stop_source stop;
+  ReadContext context;
+  context.stop = stop.get_token();
+  auto abandoned = s.read("abandoned", false, false, &context);
+  ASSERT_TRUE(waitForCache([&] { return s.store->stats().requests == 2; }));
+  stop.request_stop();
+  s.proxy.releaseDelayed();
+  checkError(busy.get(), Kind::MISSING);
+  EXPECT_THROW(std::rethrow_exception(abandoned.get()), ReadAbandonedError);
+  EXPECT_EQ((std::vector<std::string>{"GET busy"}), s.served());
+}
+
 TEST(S3ObjectStoreTest, RedirectNamesBucketAndKeyWithoutFollowingOrLeakingHeaders) {
   S3FaultProxy proxy;
   proxy.next(S3FaultProxy::REDIRECT);

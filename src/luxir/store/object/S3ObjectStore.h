@@ -106,6 +106,7 @@ public:
   ReadSource::Shape rangeShape() const override;
   // A completion must not wait for another read.
   void getRange(Range range, std::unique_ptr<Completion> done) noexcept override;
+  void promoteRange(const ReadOp& op) noexcept override;
 };
 
 } // namespace luxir

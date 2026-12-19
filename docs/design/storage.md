@@ -235,9 +235,14 @@ operation outstanding per fetch. The shared FS pread pool uses four workers
 and queues ordinary bursts without waiting for a worker slot. It drains
 accepted reads and reports stopping as ECANCELED. The S3 source advertises its
 whole read limit (`s3.active-transfers`, 64 by default) per file, so a cold
-column of 100 one-MiB fetches takes two waves rather than seven. The transport
-queues reads in arrival order, so other files' reads interleave with a large
-file's fetches instead of waiting for all of them.
+column of 100 one-MiB fetches takes two waves rather than seven. Since one
+file can fill every slot, the transport orders what waits for a slot itself:
+control requests (an open's HEAD, listings, manifest PUTs) first, then ranged
+reads in `ReadServiceQueue` order, by class and then by turns between
+`ReadContext`s. A metadata read or a HEAD therefore waits for the next free
+slot rather than for every range wave queued ahead of it. A queued read
+whose context has expired fails with `ReadAbandonedError` without a request,
+and a read promoted by `ReadSource::promote` moves to its required class.
 
 Both queues, the file's queue of fetches in the cache and the pread pool's
 queue of operations (`ReadServiceQueue`), serve required metadata first, then

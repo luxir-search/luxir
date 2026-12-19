@@ -3,6 +3,7 @@
 #include "S3ObjectStore.h"
 #include "S3List.h"
 #include "Crc64Nvme.h"
+#include "luxir/store/ReadServiceQueue.h"
 
 #include <algorithm>
 #include <array>
@@ -19,6 +20,8 @@
 #include <openssl/evp.h>
 #include <random>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace luxir {
 namespace {
@@ -262,8 +265,13 @@ struct S3ObjectStore::State {
     std::exception_ptr error;
     std::optional<Reply> reply;
   };
+  struct Request;
+  struct ReadLink : ReadQueueLink {  // A ranged read's place among the reads waiting for a slot.
+    Request* request = nullptr;
+  };
   struct Request : boost::intrusive::list_base_hook<> {
     boost::intrusive::set_member_hook<> timer;
+    ReadLink read;                          // Queued in State::reads, by the reactor only.
     Range range = {};                       // Borrowed key, validator and destination for an async range.
     Control control = {Operation::GET, {}};
     std::string hash;                  // Computed by the caller before admission.
@@ -473,6 +481,11 @@ struct S3ObjectStore::State {
   std::thread callbacks;
   std::thread::id callbackId;
   Queue ready[Condition::ADMISSION_COUNT]; // Control and small PUTs can proceed during bulk writes.
+  // Ranged reads waiting for a CONTROL slot, by ReadClass and then by turns between ReadContexts. Control
+  // requests in ready[CONTROL] go before them: an open's HEAD or a manifest PUT does not wait out the
+  // range waves of large cold files.
+  ReadServiceQueue reads;
+  std::vector<std::pair<const char*, ReadClass>> promotions;  // Under mutex: see S3ObjectStore::promoteRange.
   std::atomic<bool> cancelPending = false;  // A stop callback asks the reactor to scan timers.
   Timers timers;                       // One wakeup per queued, delayed or active transfer.
   uint32_t active[Condition::ADMISSION_COUNT] = {};
@@ -654,6 +667,7 @@ struct S3ObjectStore::State {
     if (request.timer.is_linked()) timers.erase(timers.iterator_to(request));
     auto& queue = ready[request.admission()];
     if (request.is_linked()) queue.erase(queue.iterator_to(request));
+    if (request.read.queued) reads.remove(&request.read);
     // Deadline, shutdown and cancellation can interrupt an applying transfer.
     if (error && request.conditional() && (request.firstAmbiguous || request.attempt)) {
       if (request.attempt) request.markAmbiguous(Kind::CANCELLED);
@@ -891,10 +905,12 @@ struct S3ObjectStore::State {
 
   bool admitIncoming() {
     Queue accepted;
+    std::vector<std::pair<const char*, ReadClass>> promoted;
     {
       std::lock_guard lock(mutex);
       if (stopping) return false;
       accepted.splice(accepted.end(), incoming);
+      promoted.swap(promotions);
     }
     for (auto& request : accepted) {
       request.wake = request.deadline;
@@ -903,10 +919,43 @@ struct S3ObjectStore::State {
     while (!accepted.empty()) {
       auto& request = accepted.front();
       accepted.pop_front();
-      ready[request.admission()].push_back(request);
+      enqueue(request);
       if (request.control.stop.stop_requested()) cancelPending.store(true, std::memory_order_relaxed);
     }
+    for (auto [dest, cls] : promoted) {
+      ReadQueueLink* queued = reads.find(ReadClass::ADVICE, [dest](const ReadQueueLink& link) noexcept {
+        return static_cast<const ReadLink&>(link).request->range.op.dest == dest;
+      });
+      if (queued) reads.reclass(queued, cls, queued->laneContext);
+    }
     return true;
+  }
+
+  void enqueue(Request& request) noexcept {
+    if (!request.ranged()) {
+      ready[request.admission()].push_back(request);
+      return;
+    }
+    request.read.request = &request;
+    request.read.cls = readClass(request.range.op);
+    request.read.laneContext = request.range.op.context;
+    reads.push(&request.read);
+  }
+
+  // The next ranged read in order of service. A read whose context has expired has no reader waiting:
+  // it fails without a request, as the ReadContext contract asks of a source, and the next one is taken.
+  Request* takeRead() noexcept {
+    while (ReadQueueLink* link = reads.popExpired(false)) {
+      Request& request = *static_cast<ReadLink*>(link)->request;
+      std::exception_ptr error;
+      try {
+        request.range.op.context->check();
+        throw failure(Kind::CANCELLED, request, "read abandoned");
+      } catch (...) { error = std::current_exception(); }
+      finish(request, error);
+    }
+    ReadQueueLink* next = reads.pop();
+    return next ? static_cast<ReadLink*>(next)->request : nullptr;
   }
 
   void expireOrPromote(Time now) noexcept {
@@ -919,7 +968,7 @@ struct S3ObjectStore::State {
         timers.erase(timers.begin());
         request.wake = request.deadline;
         timers.insert(request);
-        ready[request.admission()].push_back(request);
+        enqueue(request);
       }
     }
   }
@@ -935,7 +984,7 @@ struct S3ObjectStore::State {
   }
 
   bool canStart(Condition::Admission lane) const {
-    if (ready[lane].empty()) return false;
+    if (ready[lane].empty() && (lane != Condition::CONTROL || reads.empty())) return false;
     if (lane == Condition::CONTROL) return active[lane] < options.activeTransfers;
     if (lane == Condition::CLEANUP) return active[lane] == 0;
     if (lane == Condition::SMALL_UPLOAD && !active[lane]) return true; // One slot is reserved.
@@ -949,10 +998,15 @@ struct S3ObjectStore::State {
       cancelRequests();
       expireOrPromote(now);
       for (auto lane : {Condition::CONTROL, Condition::SMALL_UPLOAD, Condition::BULK, Condition::CLEANUP}) while (canStart(lane)) {
-        auto& request = ready[lane].front();
-        ready[lane].pop_front();
-        try { begin(request, now); }
-        catch (...) { finish(request, std::current_exception()); }
+        Request* request = nullptr;
+        if (!ready[lane].empty()) {
+          request = &ready[lane].front();
+          ready[lane].pop_front();
+        } else if (!(request = takeRead())) {
+          continue;  // Every queued read had expired.
+        }
+        try { begin(*request, now); }
+        catch (...) { finish(*request, std::current_exception()); }
       }
       int running = 0;
       if (curl_multi_perform(multi.get(), &running) != CURLM_OK) throw std::runtime_error("S3 curl multi transfer failed");
@@ -1024,10 +1078,21 @@ S3ObjectStore::Stats S3ObjectStore::stats() const {
 }
 
 // A MiB takes about as long to transfer as a request waits for its first byte, so larger reads split into parallel ones.
-// One file may fill every read slot: a cold column then takes as few waves as the transport allows, and other
-// files' reads still interleave with its fetches in the queue.
+// One file may fill every read slot: a cold column then takes as few waves as the transport allows. Waiting
+// reads are admitted by class and by turns between readers, after control requests, so another reader's
+// metadata read or an open's HEAD waits for the next free slot, not for the column's queued waves.
 ReadSource::Shape S3ObjectStore::rangeShape() const {
   return {1 << 20, 8 << 20, state->options.activeTransfers, sizeof(State::Request)};
+}
+
+void S3ObjectStore::promoteRange(const ReadOp& op) noexcept {
+  if (op.advisory || !op.dest) return;
+  try {
+    std::lock_guard lock(state->mutex);
+    if (state->stopping) return;
+    state->promotions.emplace_back(op.dest, readClass(op));
+    curl_multi_wakeup(state->multi.get());
+  } catch (...) {}  // A hint: a lost one leaves the read in its place.
 }
 
 void S3ObjectStore::getRange(Range range, std::unique_ptr<Completion> done) noexcept {

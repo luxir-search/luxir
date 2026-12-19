@@ -720,6 +720,12 @@ A source implements:
   pool uses. They never change what must be delivered. A required
   read can join advice already in flight, so complete advisory operations like
   any other rather than dropping or parking them.
+- `promote(ReadOp) noexcept` (optional): a required read joined an operation
+  issued as advisory and not yet completed, named by its `dest`; the argument
+  carries the new class. A source that may still hold it queued behind other
+  advice should serve it as required from here on. It is called under cache
+  locks: do not block or call back. The built-in pread pool and the S3
+  transport move the queued operation to its new class.
 - `context`, when not null, is the `ReadContext` of the scope whose read
   started the fill (or of the first required read that joined advice before
   its first operation). It stays valid until the operation's callback is

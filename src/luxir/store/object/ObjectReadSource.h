@@ -17,6 +17,7 @@ public:
   const ReadIdentity& identity() const override { return fileIdentity; }
   Shape shape() const override;
   void read(std::span<const ReadOp> ops, ReadDone done) noexcept override;
+  void promote(const ReadOp& op) noexcept override { store->promoteRange(op); }
 };
 
 } // namespace luxir

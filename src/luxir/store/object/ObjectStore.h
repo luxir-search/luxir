@@ -151,6 +151,8 @@ public:
   // for a slot. Finish once, including after shutdown, with no EAGAIN or further buffer access.
   // Release request locks, slots and queuedBytes storage first. Only an exact range can succeed.
   virtual void getRange(Range range, std::unique_ptr<Completion> done) noexcept = 0;
+  // ReadSource::promote for a range read: op names it by dest. A hint; the default ignores it.
+  virtual void promoteRange(const ReadOp& op) noexcept { (void)op; }
 private:
   [[noreturn]] static void writesUnavailable() {
     throw ObjectStoreError(ObjectStoreError::Kind::CONFIGURATION, "object transport does not support writes");
