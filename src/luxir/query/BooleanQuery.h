@@ -652,6 +652,13 @@ public:
         ? plan->mandatory.size() + plan->filter.size() : 0;
   }
 
+  // Two or more mandatory exact terms and nothing else: unscored, the
+  // matches can be intersected from the terms' postings group windows.
+  bool mandatoryExactTerms(const PlanningContext& context) const {
+    const auto* plan = context.findLogicalPlan<CompiledBoolean>(*this);
+    return plan && plan->filter.empty() && plan->mandatory.size() >= 2 && requiredExactTermCount(context);
+  }
+
   static inline bool disableBulkDomainDriveForTests = false;
   static inline bool disableWindowDispatchForTests = false;
   static inline bool disablePartitionLatchForTests = false;

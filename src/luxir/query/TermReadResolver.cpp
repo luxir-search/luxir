@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstddef>
 #include <memory>
+#include <list>
 #include <memory_resource>
 #include <new>
 #include <optional>
@@ -16,9 +17,11 @@
 #include <vector>
 
 #include "TermFactsCache.h"
+#include "BooleanQuery.h"
 #include "CatalogPredicates.h"
 #include "QueryPruning.h"
 #include "ReadDeclarer.h"
+#include "luxir/reader/DocsGroupEntries.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/search/RequestMemTracker.h"
 #include "luxir/store/FileIOException.h"
@@ -139,6 +142,49 @@ struct Install {
   bool dictionary = false;
 };
 
+// An unscored conjunction of exact terms in one segment whose whole docs do
+// not fit what is left of the pin ceiling. The lead's docs and each
+// follower's group entries are read first, then only the follower groups the
+// lead's docs land in. Every read is transient; the matches are published.
+struct Window {
+  struct Term {
+    FieldSegment field;
+    const Target* target;
+    std::optional<DocsGroupEntries> entries = {}; // Followers only.
+  };
+  struct Landing {
+    size_t term;
+    DocsGroupEntries::Landing landing;
+  };
+  const Query* owner;
+  std::pmr::vector<Term> terms; // The lead first.
+  std::pmr::vector<int32_t> lead; // The lead's raw doc ids.
+  std::pmr::vector<uint8_t> hits; // Followers holding each lead doc.
+  std::pmr::vector<Landing> landings;
+  std::pmr::vector<int32_t> scratch;
+  size_t pending = 0; // Reads asked and not yet settled.
+  bool planned = false;
+  bool done = false;
+
+  Window(const Query* owner, std::pmr::memory_resource* memory)
+      : owner(owner), terms(memory), lead(memory), hits(memory), landings(memory), scratch(memory) {}
+
+  size_t segment() const { return terms.front().field.segment; }
+  TermsEnum::PostingsFacts& facts(size_t term) const { return terms[term].target->info->foundFacts(segment()); }
+};
+
+struct WindowTerm {
+  const Seed* seed;
+  const Target* target;
+};
+
+struct WindowRead {
+  Window* window;
+  size_t term;
+  size_t landing; // NO_SLOT for the lead's docs or a follower's entries.
+  size_t slot;
+};
+
 struct RangeKey {
   const InputFile* file;
   uint64_t offset;
@@ -162,10 +208,12 @@ struct Wave {
   std::pmr::vector<RouteJob> routes;
   std::pmr::vector<BlockJob> blocks;
   std::pmr::vector<Install> installs;
+  std::pmr::vector<WindowRead> windows;
   std::pmr::unordered_set<uintptr_t> normInstalls; // Readiness address and component, only for missed norms.
 
   explicit Wave(std::pmr::memory_resource* memory)
-      : frontier(memory), slots(memory), routes(memory), blocks(memory), installs(memory), normInstalls(memory) {}
+      : frontier(memory), slots(memory), routes(memory), blocks(memory), installs(memory), windows(memory),
+        normInstalls(memory) {}
 
   static RangeKey key(ReadRange range) {
     return {&range.file(), range.extent().offset(), range.extent().length(), range.kind()};
@@ -183,6 +231,7 @@ struct Wave {
     routes.clear();
     blocks.clear();
     installs.clear();
+    windows.clear();
     normInstalls.clear();
   }
 };
@@ -552,6 +601,7 @@ public:
 
 class TermReadResolver::Driver {
   friend class Probe;
+  friend class TermReadResolver;
   Probe& probe;
   ReadScope& scope;
   Checkpoint checkpoint;
@@ -576,6 +626,7 @@ class TermReadResolver::Driver {
     std::pmr::vector<QueryPruning::Verdict> verdicts;
     std::pmr::vector<uint8_t> released;
     bool needsConstruction = false; // A live verdict consulted facts outside the projection.
+    bool window = false; // An unscored conjunction of exact terms that only this consumer reads.
 
     Guard(const ReadConsumer& consumer, const Guard* parent, std::pmr::memory_resource* memory)
         : consumer(consumer), parent(parent), products(memory),
@@ -590,6 +641,8 @@ class TermReadResolver::Driver {
     }
   };
   std::span<Guard> guards;
+  std::optional<std::pmr::list<Window>> windows;
+  uint64_t releasedWhole = 0; // Whole docs released under a pin ceiling, not yet charged.
 
   std::pmr::memory_resource* memory() {
     if (!tracker) return std::pmr::get_default_resource();
@@ -1005,6 +1058,174 @@ class TermReadResolver::Driver {
     }
   }
 
+  // A conjunction's segment is read by windows when its terms' whole docs do
+  // not fit what is left of the pin ceiling. Windows asks nothing that a whole
+  // read would not, and binds none of the terms' streams in that segment.
+  static uint64_t charged(const ReadRange& range) {
+    auto extent = ReadScopeAccess::protectedRange(range);
+    return extent && extent->file ? extent->past - extent->first : range.extent().length();
+  }
+
+  static ReadRange docsRange(const Window& window, size_t term, uint64_t offset, uint64_t length) {
+    const auto& field = window.terms[term].field;
+    return field.reader->core().part(window.facts(term).docs.subSlice(offset, length), PartKind::DOCS).whole();
+  }
+
+  void askWindow(Window& window, size_t term, size_t landing, const ReadRange& range) {
+    auto& wave = schedule().pending();
+    wave.windows.push_back({&window, term, landing, wave.ask(range, true)});
+    ++window.pending;
+  }
+
+  bool openWindow(const Guard& guard, size_t segment) {
+    std::pmr::vector<WindowTerm> members(memory());
+    for (const auto& product : guard.products) members.push_back({product.seed, product.target});
+    return openWindow(guard.consumer.query, members, segment);
+  }
+
+  bool openWindow(const Query& owner, std::span<const WindowTerm> members, size_t segment) {
+    std::pmr::vector<Window::Term> terms(memory());
+    uint64_t whole = 0;
+    for (const auto& member : members) {
+      const auto& status = member.target->info->cold->segments[segment];
+      if (status.status != Status::FOUND || (status.bound & TERM_DOCS)) return false;
+      auto field = probe.fieldSegment(*member.seed, segment);
+      if (!field || !field->info) return false;
+      const auto& docs = member.target->info->foundFacts(segment).docs;
+      if (docs.bytes) whole += charged(field->reader->core().part(docs, PartKind::DOCS).whole());
+      terms.push_back({*field, member.target});
+    }
+    auto ceiling = probe.pinCeiling();
+    auto held = probe.pins.pinnedBytes() + releasedWhole;
+    if (held <= ceiling && whole <= ceiling - held) {
+      releasedWhole += whole;
+      return false;
+    }
+    auto docFreq = [&](const Window::Term& term) { return term.target->info->foundFacts(segment).state.docFreq; };
+    std::iter_swap(terms.begin(), std::ranges::min_element(terms, {}, docFreq));
+    std::pmr::vector<std::optional<DocsGroupEntries::Range>> entries(memory());
+    try {
+      for (const auto& term : std::span(terms).subspan(1)) {
+        entries.push_back(DocsGroupEntries::entryRange(term.target->info->foundFacts(segment),
+                                                       term.field.reader->maxDoc()));
+      }
+    } catch (const SegmentCorruptError&) {
+      return false;
+    }
+    if (!windows) windows.emplace(memory());
+    auto& window = windows->emplace_back(&owner, memory());
+    window.terms = std::move(terms);
+    skipCount(SkipStats::termWindowSegments);
+    try {
+      if (auto bytes = window.facts(0).docs.bytes) askWindow(window, 0, NO_SLOT, docsRange(window, 0, 0, bytes));
+      else decodeLead(window, {});
+      for (size_t i = 1; i < window.terms.size(); ++i) {
+        if (auto range = entries[i - 1]) askWindow(window, i, NO_SLOT, docsRange(window, i, range->offset, range->length));
+        else window.terms[i].entries.emplace(window.facts(i), window.terms[i].field.reader->maxDoc(), ReadView{});
+      }
+      progress(window);
+    } catch (...) {
+      window.done = true;
+      fail(std::current_exception());
+    }
+    return true;
+  }
+
+  void decodeLead(Window& window, ReadView view) {
+    auto facts = window.facts(0);
+    if (!view.empty()) facts.bindDocs(view);
+    DocsOnlyEnum docs(facts.state);
+    window.lead.reserve((size_t)facts.state.docFreq);
+    for (int32_t doc; (doc = docs.nextDoc()) != PostingsReader::END;) window.lead.push_back(doc);
+    if (window.lead.size() != (size_t)facts.state.docFreq) throw SegmentCorruptError("windowed lead docs disagree with docFreq");
+    window.hits.assign(window.lead.size(), 0);
+  }
+
+  void visit(Window& window, size_t index, ReadView body) {
+    const auto& [term, landing] = window.landings[index];
+    auto targets = landing.targets;
+    window.scratch.resize(std::min(targets.size(), (size_t)landing.group.docCount()));
+    size_t found = landing.group.visit(body, targets, window.scratch);
+    auto* hits = window.hits.data() + (targets.data() - window.lead.data());
+    for (size_t match = 0, k = 0; match < found; ++match, ++k) {
+      while (targets[k] != window.scratch[match]) ++k;
+      ++hits[k];
+    }
+  }
+
+  // Plans the landing groups once the lead and every follower's entries are in.
+  void progress(Window& window) {
+    if (window.done || window.pending) return;
+    if (!window.planned) {
+      window.planned = true;
+      for (size_t i = 1; i < window.terms.size(); ++i) {
+        std::span<const int32_t> targets = window.lead;
+        int32_t from = 0;
+        while (auto landing = window.terms[i].entries->next(targets, from)) {
+          size_t index = window.landings.size();
+          window.landings.push_back({i, *landing});
+          auto body = landing->group.bodyRange();
+          if (body.length) askWindow(window, i, index, docsRange(window, i, body.offset, body.length));
+          else visit(window, index, {});
+        }
+      }
+      if (SkipStats::enabled) SkipStats::termWindowGroups += (int64_t)window.landings.size();
+      if (window.pending) return;
+    }
+    window.done = true;
+    std::vector<int32_t> matches;
+    auto followers = window.terms.size() - 1;
+    for (size_t k = 0; k < window.lead.size(); ++k) {
+      if (window.hits[k] == followers) matches.push_back(window.lead[k]);
+    }
+    window.terms.front().field.seed->cache->publishWindow(*window.owner, window.segment(), std::move(matches));
+  }
+
+  void settleWindows(Wave& wave, const auto& results) {
+    for (auto& read : wave.windows) {
+      if (read.slot == NO_SLOT || !results[read.slot].ready) continue;
+      const auto& result = results[read.slot];
+      read.slot = NO_SLOT;
+      auto& window = *read.window;
+      --window.pending;
+      if (window.done) continue;
+      try {
+        if (result.error) std::rethrow_exception(result.error);
+        if (read.landing != NO_SLOT) {
+          visit(window, read.landing, result.view);
+        } else if (read.term == 0) {
+          decodeLead(window, result.view);
+        } else {
+          auto& term = window.terms[read.term];
+          term.entries.emplace(window.facts(read.term), term.field.reader->maxDoc(), result.view);
+        }
+        progress(window);
+      } catch (...) {
+        // The segment's terms are bound whole if a consumer still needs them.
+        window.done = true;
+        fail(std::current_exception());
+      }
+    }
+  }
+
+  // An unscored conjunction of exact terms that no other consumer reads.
+  void markWindows(std::span<Guard> all) {
+    std::pmr::unordered_map<const Target*, size_t> uses(memory());
+    for (const auto& guard : all) for (const auto& product : guard.products) ++uses[product.target];
+    for (auto& guard : all) {
+      const auto& consumer = guard.consumer;
+      if (consumer.parent || consumer.query.getKind() != QueryKind::BOOLEAN || guard.products.size() > 64
+          || guard.products.size() != consumer.products.size()) continue;
+      const auto& query = static_cast<const BooleanQuery&>(consumer.query);
+      if (!query.mandatoryExactTerms(consumer.planning)
+          || query.requiredExactTermCount(consumer.planning) != guard.products.size()) continue;
+      guard.window = std::ranges::all_of(guard.products, [&](const Guard::Binding& product) {
+        return product.target && uses[product.target] == 1 && (product.use.wanted & ~TERM_STATS) == TERM_DOCS
+            && product.target->demand.docs.none() && product.target->demand.positions.none();
+      });
+    }
+  }
+
   void releaseProducts() {
     if (guards.empty()) return;
     bool privateEvidence = false;
@@ -1038,6 +1259,7 @@ class TermReadResolver::Driver {
       for (size_t i = 0; i < guard.released.size(); ++i) {
         if (guard.released[i] || !guard.ready(i)) continue;
         guard.released[i] = 1;
+        if (guard.window && openWindow(guard, i)) continue;
         for (const auto& product : guard.products) {
           if (!product.target) {
             product.seed->guardedNorms[i] = 1;
@@ -1123,6 +1345,10 @@ class TermReadResolver::Driver {
       add(lookup.field, lookup.target, job.slot);
     }
     for (const auto& job : wave.installs) add(job.field, job.target, job.slot);
+    for (const auto& read : wave.windows) {
+      const auto& term = read.window->terms[read.term];
+      add(term.field, term.target, read.slot);
+    }
     return result;
   }
 
@@ -1219,7 +1445,7 @@ class TermReadResolver::Driver {
   }
 
   bool pendingReads(Wave& wave) {
-    if (!wave.routes.empty() || !wave.blocks.empty() || probe.pinCeiling() == UINT64_MAX)
+    if (!wave.routes.empty() || !wave.blocks.empty() || !wave.windows.empty() || probe.pinCeiling() == UINT64_MAX)
       return !wave.frontier.empty();
     if (speculative) std::erase_if(wave.installs, [&](const Install& product) { return parkedProduct(wave, product); });
     if (wave.installs.empty()) return false;
@@ -1265,6 +1491,7 @@ class TermReadResolver::Driver {
       for (const auto& job : wave.blocks) enqueue(job.slot);
       size_t dictionary = queue.size();
       for (const auto& product : wave.installs) enqueue(product.slot);
+      for (const auto& read : wave.windows) enqueue(read.slot);
       if (queue.empty()) return;
       if (!bounded) std::ranges::sort(queue);
       std::ranges::fill(indices, NO_SLOT);
@@ -1362,6 +1589,7 @@ class TermReadResolver::Driver {
       bool defer = (bounded || refused) && (pendingDictionary || !routed.empty() ||
                    !misses->pending().routes.empty() || !misses->pending().blocks.empty());
       settleProducts(wave, results, durable, defer);
+      if (!wave.windows.empty()) settleWindows(wave, results);
       std::ranges::fill(results, Result{});
       temporary.reset();
       durable.reset();
@@ -1499,6 +1727,7 @@ public:
         }
       }
       guards = activeGuards;
+      if (probe.pinCeiling() != UINT64_MAX && !disableWindowsForTests) markWindows(guards);
       if (!input.empty()) drive(input, initiating);
     } else if (!input.empty()) {
       drive(input, initiating);
@@ -1669,6 +1898,32 @@ TermReadResolver::BindResult TermReadResolver::bindTerm(ReadScope& scope, TermFa
     throw std::logic_error("exact lookup finished with unresolved segments");
   }
   return result;
+}
+
+void TermReadResolver::bindWindows(ReadScope& scope, TermFactsCache& cache, std::span<const StreamUse> products,
+                                   const Query& owner) {
+  if (disableWindowsForTests || products.empty()) return;
+  Probe::DriverSlot driver;
+  Probe probe(scope, driver, &cache);
+  if (probe.pinCeiling() == UINT64_MAX) return;
+  std::vector<Seed> seeds;
+  std::vector<Target> targets;
+  std::vector<WindowTerm> members;
+  seeds.reserve(products.size());
+  targets.reserve(products.size());
+  for (const auto& product : products) {
+    if (!product.term || product.term->unresolved || !product.term->cold || product.term->cold->segments.empty()
+        || (product.wanted & ~TERM_STATS) != TERM_DOCS || product.membership != products.front().membership) return;
+    seeds.push_back({&cache, product.field, {}, SegmentSet::empty()});
+    targets.push_back({product.key, product.term, {}});
+    members.push_back({&seeds.back(), &targets.back()});
+  }
+  driver.emplace(probe, scope, cache.checkpoint, cache.memoryTracker, false);
+  auto segments = products.front().membership->consumers(cache.pool);
+  for (size_t i = 0; i < cache.numSegments(); ++i) {
+    if (segments.test(i) && !cache.windowedDocs(owner, i)) driver->openWindow(owner, members, i);
+  }
+  driver->finish();
 }
 
 TermReadResolver::BindResult TermReadResolver::bindDictionaries(ReadScope& scope, TermFactsCache& cache,

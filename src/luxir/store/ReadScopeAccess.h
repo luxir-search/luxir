@@ -192,6 +192,7 @@ public:
     return scope.scopeRole == ReadRole::REQUEST && scope.account && scope.account->allowsResidentRead();
   }
   uint64_t pinCeiling() const noexcept { return scope.account ? scope.account->pinCeiling() : UINT64_MAX; }
+  uint64_t pinnedBytes() const noexcept { return scope.account ? scope.account->pinnedBytes() : 0; }
   static void check(InputFile& file, ReadExtent extent, PartKind kind) { file.checkRead(extent, kind); }
   static void check(InputFile& file, uint64_t offset, uint64_t bytes, PartKind kind);
   static void checkPart(InputFile& file, ReadExtent extent, PartKind kind) {

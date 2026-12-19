@@ -2741,7 +2741,21 @@ struct ColdIntersectionReader {
   }
 };
 
-void coldIntersection(benchmark::State& state, IntersectionCell cell, int segments, bool large) {
+uint64_t intersectionChunks(const IntersectionRanges& ranges) {
+  std::set<std::pair<std::string, uint64_t>> chunks;
+  for (const auto& [file, kind, offset, bytes] : ranges) {
+    for (uint64_t chunk = offset / intersectionChunk; chunk <= (offset + bytes + 15) / intersectionChunk; ++chunk) {
+      chunks.emplace(file, chunk);
+    }
+  }
+  return chunks.size();
+}
+
+// A pinned cell limits the request to the chunks of the window ranges, below
+// the followers' whole docs. The conjunction then reads the lead's docs and
+// the followers' group entries, then the landing groups: the oracle's window
+// ranges, one dependent wait more than whole reads.
+void coldIntersection(benchmark::State& state, IntersectionCell cell, int segments, bool large, bool pinned = false) {
   CollectionHelper helper(std::format("bench_docs_intersection_v2_s{}_{}", segments, large ? "large" : "small"));
   buildIntersection(helper, segments, large);
   auto writer = helper.getIndexWriter();
@@ -2770,6 +2784,15 @@ void coldIntersection(benchmark::State& state, IntersectionCell cell, int segmen
   auto reference = intersectionRequest(engine, direct, cell);
   reference->execute(-2);
   require(reference->ok() && reference->getMatchCount("q") == (int64_t)ids.size(), "unexpected direct count");
+  const bool windows = pinned;
+  const uint64_t pins = pinned ? intersectionChunks(oracle.window) * intersectionChunk : 0;
+  require(!pinned || intersectionChunks(oracle.whole) * intersectionChunk > pins, "window ranges cover the whole docs");
+  state.counters["pin_limit"] = (double)pins;
+  const auto& expectedAsks = windows ? oracle.window : oracle.whole;
+  auto limit = [&](LocalReqHandle req) {
+    if (pins) req->setReadPinLimit(pins);
+    return req;
+  };
   auto check = [&](const LocalReq& req) {
     require(req.ok(), req.errorMsg());
     require(req.getMatchCount("q") == (int64_t)ids.size(), "wrong intersection count");
@@ -2802,16 +2825,21 @@ void coldIntersection(benchmark::State& state, IntersectionCell cell, int segmen
       return nullptr;
     });
     auto unlisten = scope_guard([] { Signal::unlisten("typedReadProbe"); });
-    auto req = intersectionRequest(engine, twin.reader, cell);
+    auto req = limit(intersectionRequest(engine, twin.reader, cell));
     req->execute(-2);
     check(*req);
-    route.check(*req, cell, segments);
+    if (windows) {
+      require(SkipStats::termWindowSegments == segments, "pin-limited conjunction did not read windows");
+      require(req->readPinnedPeak() <= pins, "pin-limited conjunction exceeded its limit");
+    } else {
+      route.check(*req, cell, segments);
+    }
     if (cell.scores()) route.checkRankedIds(answer(*identity, "q", true));
-    else route.checkCountIds(ids, segments);
+    else if (!windows) route.checkCountIds(ids, segments);
     require(twin.source->dispatch->calls.load() > openedCalls, "intersection twin did not read cold source");
     require(std::string_view(req->readScope.protection()) == "recorded", "cold request escaped recording");
     for (const auto& probe : probes) {
-      require(oracle.whole.contains(probe.range), "unexpected typed product probe");
+      require(expectedAsks.contains(probe.range), "unexpected typed product probe");
       auto prefix = std::string(logicalKindNames[(size_t)std::get<1>(probe.range)]);
       state.counters[prefix + "_probes"] += 1;
       if (probe.hit) state.counters[prefix + "_resident_probes"] += 1;
@@ -2841,8 +2869,9 @@ void coldIntersection(benchmark::State& state, IntersectionCell cell, int segmen
       }
     };
     TermReadResolver::Observer observer(onWave);
+    uint64_t pinnedPeak = 0;
     {
-      auto req = intersectionRequest(engine, reader, cell);
+      auto req = limit(intersectionRequest(engine, reader, cell));
       auto* old = TermReadResolver::setObserverForTests(&observer);
       auto restore = scope_guard([&] { TermReadResolver::setObserverForTests(old); });
       auto start = std::chrono::steady_clock::now();
@@ -2850,6 +2879,7 @@ void coldIntersection(benchmark::State& state, IntersectionCell cell, int segmen
       state.SetIterationTime(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
       check(*req);
       require(std::string_view(req->readScope.protection()) == "recorded", "cold request escaped recording");
+      pinnedPeak = req->readPinnedPeak();
     }
     auto cold = counted->mark();
     uint64_t engineSubmits = core->rounds;
@@ -2867,14 +2897,14 @@ void coldIntersection(benchmark::State& state, IntersectionCell cell, int segmen
         }
       }
     }
-    require(asks == oracle.whole, "logical products differ from independent whole-term oracle");
-    require(std::ranges::includes(oracle.whole, submitted), "unexpected submitted product extent");
+    require(asks == expectedAsks, "logical products differ from the independent oracle");
+    require(std::ranges::includes(expectedAsks, submitted), "unexpected submitted product extent");
     for (const auto& [file, kind, offset, bytes] : submitted) {
       totals[std::string(logicalKindNames[(size_t)kind]) + "_submitted_bytes"] += bytes;
     }
 
     {
-      auto req = intersectionRequest(engine, reader, cell);
+      auto req = limit(intersectionRequest(engine, reader, cell));
       req->execute(-2);
       check(*req);
     }
@@ -2883,15 +2913,16 @@ void coldIntersection(benchmark::State& state, IntersectionCell cell, int segmen
     collect(sample, open, cold, counted->mark(), cell.name, false, {}, unused);
     require(sample.warmCalls == 0, "warm intersection made source reads");
     require(callsInWaves == sample.calls, "intersection source call escaped a resolver wave");
-    uint64_t expectedWaits = large ? 3 : 2;
+    uint64_t expectedWaits = (large ? 3 : 2) + windows;
     require(cell.shape == IntersectionShape::DEAD_OR ? waits > 0 && waits <= expectedWaits : waits == expectedWaits,
             "unexpected cold dependency depth");
-    auto cachedIds = intersectionRequest(engine, reader, cell, true);
+    auto cachedIds = limit(intersectionRequest(engine, reader, cell, true));
     cachedIds->execute(-2);
     checkIntersectionIds(*cachedIds, ids);
     if (cell.scores()) require(answer(*cachedIds, "q", true) == answer(*identity, "q", true), "ordered scores differ");
     collectIntersectionSourceKinds(allSubmitted, open, cold, totals);
     totals["dependent_waits"] += waits;
+    totals["pinned_peak"] += pinnedPeak;
     totals["engine_submits"] += engineSubmits;
     totals["calls"] += sample.calls;
     totals["ops"] += sample.ops;
@@ -3040,6 +3071,16 @@ void registerIntersectionCells() {
   for (auto cell : intersectionCells) {
     warm(cell, cell.name);
     cold(cell, cell.name);
+  }
+  // Unscored conjunctions under a pin limit below their followers' whole docs.
+  for (auto cell : {intersectionCells[0], intersectionCells[1]}) {
+    for (bool large : {false, true}) {
+      auto label = std::format("BM_ColdRequest/{}/segments:1/dict:{}/intersection/pinned", cell.name,
+                               large ? "large" : "small");
+      benchmark::RegisterBenchmark(label, [=](benchmark::State& state) {
+        wrap(state, [&] { coldIntersection(state, cell, 1, large, true); });
+      })->UseManualTime()->Unit(benchmark::kMillisecond);
+    }
   }
   for (int df : {4, 128, 1024}) {
     for (bool spread : {true, false}) {
