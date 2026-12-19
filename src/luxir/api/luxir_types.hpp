@@ -765,6 +765,9 @@ struct ServiceStats {
   HistogramStats update_wait;
   uint64_t search_resource_exhausted = 0;
   uint64_t search_warnings = 0;
+  uint64_t search_read_rounds = 0;
+  uint64_t search_read_ranges = 0;
+  uint64_t search_read_bytes = 0;
   ActivityStats index_batches;
   uint64_t documents_accepted = 0;
   uint64_t documents_rejected = 0;
@@ -1464,6 +1467,9 @@ struct ExecutionProfile {
   uint64_t heap_peak_bytes = 0;
   uint64_t pinned_bytes = 0;
   uint64_t pinned_peak_bytes = 0;
+  uint64_t read_rounds = 0;
+  uint64_t read_ranges = 0;
+  uint64_t read_bytes = 0;
   std::string_view pin_protection;
 };
 struct SearchResponse {

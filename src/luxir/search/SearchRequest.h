@@ -176,6 +176,7 @@ private:
   std::shared_ptr<ReadContext> readContext;
   ReadOwnerStorage readOwner;  // Holds readScope's first cache owner, with no allocation per request.
 public:
+  ReadCounts readCounts;  // Cached reads every scope of the request waited for; outlives them.
   ReadScope readScope;  // Outlives calculators, caches and pools; releases before reader and tracker.
   // One Use per distinct filter key for the whole request, even with the shared
   // cache disabled: duplicate filters in separate operation trees share the
