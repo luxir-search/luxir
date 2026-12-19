@@ -39,7 +39,8 @@ constexpr uint8_t NORMS_VALUES = 1, NORMS_BITMAP = 2, NORMS_READY = NORMS_VALUES
 constexpr uint8_t DICTIONARY_OFFSETS = 1, DICTIONARY_TRIE = 2, DICTIONARY_BLOCKS = 4,
     DICTIONARY_READY = DICTIONARY_OFFSETS | DICTIONARY_TRIE | DICTIONARY_BLOCKS;
 
-using Status = CachedTermInfo::SegmentFacts::Status;
+using Status = CachedTermInfo::SegmentStatus::Status;
+using SegmentStatus = CachedTermInfo::SegmentStatus;
 using Navigation = std::array<ReadView, 2>;
 using RoutingParts = std::array<SegmentCore::TypedSlice, 2>;
 
@@ -276,18 +277,20 @@ public:
              {field_parts::termTrie(offsets, field.info->terms()->trieBytes), PartKind::TERM_TRIE}}};
   }
 
+  // Three state pointers and a status per segment. A segment's facts are
+  // allocated only when the term is found there: a segment that lacks it,
+  // proven by the catalog or by a block probe, takes no more.
   static void initTerm(const Seed& seed, CachedTermInfo& term) {
     auto& cache = *seed.cache;
     auto& cold = term.coldState(cache.pool);
     if (!cold.segments.empty()) return;
     auto size = cache.numSegments();
-    using Facts = CachedTermInfo::SegmentFacts;
     using StatePtr = const TermsEnum::PostingsState*;
-    static_assert(alignof(Facts) >= alignof(StatePtr));
-    auto* storage = cache.allocRetained((sizeof(Facts) + 3 * sizeof(StatePtr)) * size, alignof(Facts));
-    auto* facts = new (storage) Facts[size];
-    auto* states = new (storage + sizeof(Facts) * size) StatePtr[3 * size]();
-    cold.segments = {facts, size};
+    static_assert(sizeof(SegmentStatus) == 2 && alignof(SegmentStatus) <= alignof(StatePtr));
+    auto* storage = cache.allocRetained((3 * sizeof(StatePtr) + sizeof(SegmentStatus)) * size, alignof(StatePtr));
+    auto* states = new (storage) StatePtr[3 * size]();
+    auto* statuses = new (storage + 3 * sizeof(StatePtr) * size) SegmentStatus[size];
+    cold.segments = {statuses, size};
     cold.remaining = size;
     term.postingsStates = states;
     term.positionsStates = states + size;
@@ -295,19 +298,27 @@ public:
     term.unresolved = size != 0;
   }
 
-  static void commit(const Lookup& lookup, Status status) {
+  // Facts for a segment where the term was found, filled before commit publishes them.
+  static TermsEnum::PostingsFacts& newFacts(const Lookup& lookup) {
+    auto& cache = *lookup.field.seed->cache;
+    using Facts = TermsEnum::PostingsFacts;
+    return *new (cache.allocRetained(sizeof(Facts), alignof(Facts), "found term facts")) Facts();
+  }
+
+  static void commit(const Lookup& lookup, Status status, TermsEnum::PostingsFacts* facts = nullptr) {
     auto& term = *lookup.target->info;
     auto& cold = *term.cold;
-    auto& facts = cold.segments[lookup.field.segment];
-    facts.status = status;
-    if (status == Status::FOUND) term.metadataStates[lookup.field.segment] = &facts.facts.state;
+    size_t segment = lookup.field.segment;
+    cold.segments[segment].status = status;
+    if (status == Status::FOUND) term.metadataStates[segment] = &facts->state;
     else cold.hasAbsence = true;
     if (--cold.remaining != 0) return;
-    for (const auto& segment : cold.segments) {
-      if (segment.status != Status::FOUND) continue;
-      term.termStats.docFreq += segment.facts.state.docFreq;
-      term.termStats.totalTermFreq += segment.facts.state.totalTermFreq;
-      cold.hasNoPositions |= !segment.facts.state.hasPositions;
+    for (size_t i = 0; i < cold.segments.size(); ++i) {
+      if (cold.segments[i].status != Status::FOUND) continue;
+      const auto& state = *term.metadataStates[i];
+      term.termStats.docFreq += state.docFreq;
+      term.termStats.totalTermFreq += state.totalTermFreq;
+      cold.hasNoPositions |= !state.hasPositions;
     }
     term.unresolved = false;
   }
@@ -358,14 +369,13 @@ public:
     }
   }
 
-  static void publishStream(CachedTermInfo& term, size_t segment,
-                            CachedTermInfo::SegmentFacts& facts, uint8_t product) {
-    facts.bound |= product;
-    if (!(facts.bound & TERM_DOCS)) return;
-    term.postingsStates[segment] = &facts.facts.state;
-    if (!facts.facts.state.hasPositions || (facts.bound & TERM_POSITIONS)) {
-      term.positionsStates[segment] = &facts.facts.state;
-    }
+  static void publishStream(CachedTermInfo& term, size_t segment, uint8_t product) {
+    auto& status = term.cold->segments[segment];
+    status.bound |= product;
+    if (!(status.bound & TERM_DOCS)) return;
+    const auto* state = term.metadataStates[segment];
+    term.postingsStates[segment] = state;
+    if (!state->hasPositions || (status.bound & TERM_POSITIONS)) term.positionsStates[segment] = state;
   }
 
   template<bool Resident>
@@ -379,9 +389,9 @@ public:
   }
 
   template<uint8_t Product, bool Resident>
-  bool stream(const Lookup& lookup, CachedTermInfo::SegmentFacts& facts) {
+  bool stream(const Lookup& lookup, TermsEnum::PostingsFacts& facts) {
     constexpr bool docs = Product == TERM_DOCS;
-    auto part = docs ? facts.facts.docs : facts.facts.positions;
+    auto part = docs ? facts.docs : facts.positions;
     if (part.bytes) {
       ReadView view;
       auto range = lookup.field.reader->core().part(part, docs ? PartKind::DOCS : PartKind::POSITIONS).whole();
@@ -392,10 +402,10 @@ public:
         }
         return false;
       }
-      if constexpr (docs) facts.facts.bindDocs(view);
-      else facts.facts.bindPositions(view);
+      if constexpr (docs) facts.bindDocs(view);
+      else facts.bindPositions(view);
     }
-    publishStream(*lookup.target->info, lookup.field.segment, facts, Product);
+    publishStream(*lookup.target->info, lookup.field.segment, Product);
     return true;
   }
 
@@ -446,15 +456,18 @@ public:
   }
 
   template<bool Resident = false>
-  bool products(const Lookup& lookup, CachedTermInfo::SegmentFacts& facts) {
+  bool products(const Lookup& lookup) {
+    auto& term = *lookup.target->info;
+    size_t segment = lookup.field.segment;
     auto wanted = lookup.products;
     if constexpr (!Resident) {
       auto guarded = lookup.target->guarded;
-      if (!guarded.empty()) wanted |= guarded[lookup.field.segment];
+      if (!guarded.empty()) wanted |= guarded[segment];
     }
-    auto needed = wanted & ~facts.bound;
+    auto needed = wanted & ~term.cold->segments[segment].bound;
+    auto& facts = term.foundFacts(segment);
     if ((needed & TERM_DOCS) && !stream<TERM_DOCS, Resident>(lookup, facts) && Resident) return false;
-    if ((needed & TERM_POSITIONS) && facts.facts.state.hasPositions
+    if ((needed & TERM_POSITIONS) && facts.state.hasPositions
         && !stream<TERM_POSITIONS, Resident>(lookup, facts) && Resident) return false;
     // Term scoring uses the bitmap only to look up stored norm values.
     // Field-only length requests also need presence for fields without norms.
@@ -476,9 +489,9 @@ public:
   }
 
   bool needsLookup(Lookup& lookup) {
-    auto& facts = lookup.target->info->cold->segments[lookup.field.segment];
-    if (facts.status != Status::UNRESOLVED) {
-      if (facts.status == Status::FOUND && (lookup.products || !lookup.target->guarded.empty())) products(lookup, facts);
+    auto status = lookup.target->info->cold->segments[lookup.field.segment].status;
+    if (status != Status::UNRESOLVED) {
+      if (status == Status::FOUND && (lookup.products || !lookup.target->guarded.empty())) products(lookup);
       return false;
     }
     auto* info = lookup.field.info;
@@ -504,23 +517,22 @@ public:
     frontier.ptr = copy;
   }
 
-  static void publishFound(const Lookup& lookup, CachedTermInfo::SegmentFacts& facts,
+  static void publishFound(const Lookup& lookup, TermsEnum::PostingsFacts& facts,
                            ReadView block, bool transient) {
     if (transient) {
       try {
-        detach(facts.facts, block, *lookup.field.seed->cache);
+        detach(facts, block, *lookup.field.seed->cache);
       } catch (...) {
-        facts.facts.state.termImpactFrontier = {};
+        facts.state.termImpactFrontier = {};
         throw;
       }
     }
-    commit(lookup, Status::FOUND);
+    commit(lookup, Status::FOUND, &facts);
   }
 
   void foundProducts(const Lookup& lookup) {
     if (lookup.products || !lookup.target->guarded.empty()) {
-      auto& facts = lookup.target->info->cold->segments[lookup.field.segment];
-      if (facts.status == Status::FOUND) products(lookup, facts);
+      if (lookup.target->info->cold->segments[lookup.field.segment].status == Status::FOUND) products(lookup);
     }
   }
 
@@ -530,10 +542,10 @@ public:
       return false;
     }
     if (lookup.verifyAbsent) throw std::logic_error("term found in segment proven to lack it");
-    auto& facts = lookup.target->info->cold->segments[lookup.field.segment];
-    cursor.postingsFacts(facts.facts);
+    auto& facts = newFacts(lookup);
+    cursor.postingsFacts(facts);
     publishFound(lookup, facts, block, transient);
-    if (!transient && (lookup.products || !lookup.target->guarded.empty())) products(lookup, facts);
+    if (!transient && (lookup.products || !lookup.target->guarded.empty())) products(lookup);
     return true;
   }
 };
@@ -627,10 +639,10 @@ class TermReadResolver::Driver {
     }
     auto& term = *product.target->info;
     size_t segment = product.field.segment;
-    auto& facts = term.cold->segments[segment];
-    if (product.product == TERM_DOCS) facts.facts.bindDocs(view);
-    else facts.facts.bindPositions(view);
-    Probe::publishStream(term, segment, facts, product.product);
+    auto& facts = term.foundFacts(segment);
+    if (product.product == TERM_DOCS) facts.bindDocs(view);
+    else facts.bindPositions(view);
+    Probe::publishStream(term, segment, product.product);
   }
 
   void collect(Targets& targets, const FieldSegment& field) {
@@ -656,27 +668,30 @@ class TermReadResolver::Driver {
         return;
       }
       if (lookup.verifyAbsent) throw std::logic_error("term found in segment proven to lack it");
-      auto& facts = lookup.target->info->cold->segments[lookup.field.segment];
       if (i == 0 || last != lookup.target->key) {
         previous = nullptr;
         last = lookup.target->key;
+      } else if (!previous) {
+        return;
+      }
+      auto& facts = Probe::newFacts(lookup);
+      if (!previous) {
         try {
-          cursor.postingsFacts(facts.facts);
+          cursor.postingsFacts(facts);
         } catch (const TermsEnum::InvalidPostingsExtent&) {
           fail(std::current_exception());
           return;
         }
-        previous = &facts.facts;
-        encoded = facts.facts.state.termImpactFrontier;
+        previous = &facts;
+        encoded = facts.state.termImpactFrontier;
       } else {
-        if (!previous) return;
-        facts.facts = *previous;
-        facts.facts.state.termImpactFrontier = encoded;
-        facts.facts.state.docIS = InputStream();
-        facts.facts.state.posIS = InputStream();
+        facts = *previous;
+        facts.state.termImpactFrontier = encoded;
+        facts.state.docIS = InputStream();
+        facts.state.posIS = InputStream();
       }
       probe.publishFound(lookup, facts, block, transient);
-      if (!transient && (lookup.products || !lookup.target->guarded.empty())) probe.products(lookup, facts);
+      if (!transient && (lookup.products || !lookup.target->guarded.empty())) probe.products(lookup);
     });
   }
 
@@ -1038,9 +1053,8 @@ class TermReadResolver::Driver {
           uint8_t wanted = product.use.wanted & ~TERM_STATS;
           if (!(wanted & ~bits)) continue;
           bits |= wanted;
-          auto& facts = target.info->cold->segments[i];
-          if (facts.status == Status::FOUND) {
-            if (auto field = probe.fieldSegment(*product.seed, i)) probe.products({*field, &target, 0}, facts);
+          if (target.info->cold->segments[i].status == Status::FOUND) {
+            if (auto field = probe.fieldSegment(*product.seed, i)) probe.products({*field, &target, 0});
           }
         }
       }
@@ -1085,7 +1099,8 @@ class TermReadResolver::Driver {
           const auto& segment = cold.segments[i];
           if (segment.status != Status::FOUND) continue;
           ready = (!demand.docs.test(i) || (segment.bound & TERM_DOCS))
-              && (!demand.positions.test(i) || !segment.facts.state.hasPositions || (segment.bound & TERM_POSITIONS))
+              && (!demand.positions.test(i) || !term.info->metadataStates[i]->hasPositions
+                  || (segment.bound & TERM_POSITIONS))
               && (!demand.norms.test(i) || hasNorms(i) || !seed.field->segInfos.at(i)->norms());
         }
         cold.requestedReady = ready;
@@ -1697,15 +1712,14 @@ size_t TermReadResolver::tryProducts(ReadScope& scope, TermFactsCache& cache, Te
           if (!probe.norms<true>(seed) || driver) return index;
         } else {
           Target target{product.key, product.term, {}};
-          auto facts = product.term->cold->segments;
+          auto statuses = product.term->cold->segments;
           auto normBits = product.field->cold->normsReady;
-          for (size_t i = 0; i < facts.size(); ++i) {
-            if (facts[i].status != Status::FOUND || !segments.test(i)) continue;
+          for (size_t i = 0; i < statuses.size(); ++i) {
+            if (statuses[i].status != Status::FOUND || !segments.test(i)) continue;
             uint8_t wanted = product.wanted;
             if (!normBits.empty() && normBits[i] == NORMS_READY) wanted &= ~FIELD_NORMS;
             auto* field = wanted & FIELD_NORMS ? product.field->segInfos.at(i) : nullptr;
-            if (!probe.products<true>({{&seed, i, field, &readers[i].postingsReader()}, &target, wanted},
-                                      facts[i])) return index;
+            if (!probe.products<true>({{&seed, i, field, &readers[i].postingsReader()}, &target, wanted})) return index;
           }
         }
       }

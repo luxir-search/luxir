@@ -4,9 +4,12 @@
 #pragma once
 
 #include <cassert>
+#include <cstddef>
 #include <cstring>
+#include <new>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #ifndef NDEBUG
 #include <thread>
 #endif
@@ -27,14 +30,14 @@
 namespace luxir {
 
 struct CachedTermInfo {
-  struct SegmentFacts {
+  // Two bytes per segment; the facts of a found segment are allocated when it is found.
+  struct SegmentStatus {
     enum class Status : uint8_t { UNRESOLVED, ABSENT, FOUND };
     Status status = Status::UNRESOLVED;
     uint8_t bound = 0; // Stream readiness, independent of physical hasPositions.
-    TermsEnum::PostingsFacts facts; // Stable scalar state; stream views publish it only after binding.
   };
   struct ColdState {
-    std::span<SegmentFacts> segments = {}; // Retained staged facts survive stream upgrades and retries.
+    std::span<SegmentStatus> segments = {}; // Retained staged state survives stream upgrades and retries.
     size_t remaining = 0; // Segments with unresolved dictionary facts.
     bool hasAbsence = false; // At least one segment has an exact miss.
     bool hasNoPositions = false; // A found term's segment uses a docs-only layout.
@@ -57,12 +60,21 @@ struct CachedTermInfo {
     return *cold;
   }
 
+  // A found staged segment's facts: stable scalar state, whose stream views are
+  // published only after binding. metadataStates points at their state.
+  TermsEnum::PostingsFacts& foundFacts(size_t segment) const {
+    static_assert(std::is_standard_layout_v<TermsEnum::PostingsFacts>);
+    static_assert(offsetof(TermsEnum::PostingsFacts, state) == 0);
+    assert(cold && cold->segments[segment].status == SegmentStatus::Status::FOUND);
+    return *std::launder((TermsEnum::PostingsFacts*)const_cast<TermsEnum::PostingsState*>(metadataStates[segment]));
+  }
+
   // Absence completes every stream request; found facts expose only bound products.
   uint8_t available(size_t segment) const {
     if (cold && !cold->segments.empty()) {
       const auto& facts = cold->segments[segment];
-      return facts.status == SegmentFacts::Status::UNRESOLVED ? 0
-          : facts.status == SegmentFacts::Status::ABSENT ? TERM_STATS | TERM_DOCS | TERM_POSITIONS
+      return facts.status == SegmentStatus::Status::UNRESOLVED ? 0
+          : facts.status == SegmentStatus::Status::ABSENT ? TERM_STATS | TERM_DOCS | TERM_POSITIONS
           : TERM_STATS | facts.bound;
     }
     if (unresolved) return 0;
@@ -324,8 +336,8 @@ public:
     return iter->second;
   }
 
-  const CachedTermInfo::SegmentFacts* exactFacts(size_t segment, std::string_view field,
-                                                  std::string_view term) const;
+  const CachedTermInfo::SegmentStatus* exactFacts(size_t segment, std::string_view field,
+                                                   std::string_view term) const;
   void bindProducts(TermReadUse& root);
   const IndexReader& ownerReader() const noexcept { return reader; }
 

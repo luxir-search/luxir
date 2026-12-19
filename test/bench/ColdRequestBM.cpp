@@ -12,6 +12,7 @@
 #include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/query/BooleanQuery.h"
+#include "luxir/query/TermInSetQuery.h"
 #include "luxir/search/Collector.h"
 #include "luxir/store/CacheRound.h"
 #include "luxir/store/FSDirectory.h"
@@ -2728,13 +2729,15 @@ struct ColdIntersectionReader {
   std::shared_ptr<IndexReader> reader;
 
   ColdIntersectionReader(const std::shared_ptr<Directory>& below, const CommitSnapshot& snapshot,
-                         const ReadDelay& delay, const cache::CacheOptions& options)
+                         const ReadDelay& delay, const cache::CacheOptions& options, bool deletes = true)
       : source(std::make_shared<MeasuredDirectory>(below, snapshot.files, delay)),
         storage(std::make_shared<CacheStorage>(options, memory)),
         core(std::make_shared<RoundCountingCore>(storage->engine(), source->dispatch, source.get())),
         directory(source, trace, core, memory), reader(std::make_shared<IndexReader>(directory, snapshot)) {
     TestReadScope liveScope;
-    for (const auto& segment : reader->segments()) require(segment.liveDocs() != nullptr, "missing fixture delete");
+    for (const auto& segment : reader->segments()) {
+      require(!deletes || segment.liveDocs() != nullptr, "missing fixture delete");
+    }
   }
 };
 
@@ -2905,6 +2908,110 @@ void coldIntersection(benchmark::State& state, IntersectionCell cell, int segmen
   for (const auto& [name, value] : totals) state.counters[name] = value / state.iterations();
 }
 
+// Term sets over many segments: each named term bound as an exact lookup
+// (declared) against one forward walk of each segment's dictionary, by set
+// size. Every segment holds a random eighth of the vocabulary, so most lookups
+// miss. Cold runs read through an empty cache, warm runs repeat on a filled one.
+constexpr int termSetVocabulary = 32768;
+
+std::string termSetTag(int tag) { return std::format("g{:05d}", tag); }
+
+void buildTermSets(CollectionHelper& helper, int segments, int docs) {
+  auto writer = helper.getIndexWriter();
+  std::vector<int32_t> shape(segments, docs);
+  if (helper.indexMatchesShape(shape)) return;
+  require(writer->snapshots.readers.getReader()->segments().empty(), "unexpected existing term set snapshot");
+  writer->setMergeFactor(segments + 2);
+  SplitMix64 random(29);
+  for (int segment = 0; segment < segments; ++segment) {
+    std::vector<Doc> batch;
+    batch.reserve(docs);
+    for (int doc = 0; doc < docs; ++doc) {
+      batch.push_back(flatdoc("id", docId(segment, doc), "tag_s", termSetTag((int)(random() % termSetVocabulary))));
+    }
+    auto result = helper.indexAll(batch, UpdateMessage::COMMIT);
+    require(result.success && !result.total_errors, "failed to write term set fixture: " + result.error_message);
+  }
+}
+
+LocalReqHandle termSetRequest(SearchEngine& engine, const std::shared_ptr<IndexReader>& reader,
+                              std::span<const std::string> tags) {
+  auto req = localReq(engine);
+  req->reader = reader;
+  auto& top = req->topDocs().countLimit().limit(10);
+  top.rawQuery() = qb::anyOf(top.mr(), "tag_s", tags);
+  return req;
+}
+
+void termSetLookup(benchmark::State& state, int terms, bool declared, bool warm) {
+  int segments = unit_tests ? 4 : (int)envNumber("LUXIR_BENCH_TERMSET_SEGMENTS", "64");
+  int docs = unit_tests ? 256 : 4096;
+  // A second helper on the collection would restore the default merge factor and merge it.
+  static std::map<int, std::unique_ptr<CollectionHelper>> helpers;
+  auto& owned = helpers[segments];
+  if (!owned) owned = std::make_unique<CollectionHelper>(std::format("bench_docs_term_sets_s{}_d{}", segments, docs));
+  auto& helper = *owned;
+  buildTermSets(helper, segments, docs);
+  auto writer = helper.getIndexWriter();
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  auto below = std::make_shared<RAMDir>();
+  uint64_t indexBytes = 0;
+  for (const auto& file : snapshot.files) {
+    below->copyFile(writer->dir, file.name);
+    indexBytes += file.size;
+  }
+  auto direct = std::make_shared<IndexReader>(*below, snapshot);
+  require(direct->segments().size() == (size_t)segments, "lost term set segments");
+  std::vector<std::string> tags;
+  for (int i = 0; i < terms; ++i) tags.push_back(termSetTag((int)((int64_t)i * termSetVocabulary / terms)));
+  auto& engine = helper.getSearchEngine();
+  auto reference = termSetRequest(engine, direct, tags);
+  reference->execute(-2);
+  require(reference->ok(), reference->errorMsg());
+  auto expected = reference->getMatchCount();
+  state.counters["matches"] = (double)expected;
+
+  auto cap = std::exchange(TermInSetQuery::maxDeclaredTermsForTests, declared ? SIZE_MAX : 0);
+  auto restore = scope_guard([&] { TermInSetQuery::maxDeclaredTermsForTests = cap; });
+  auto delay = sourceDelay();
+  cache::CacheOptions options;
+  options.capacityBytes = 2 * indexBytes + (64ULL << 20);
+  options.headroom = false;
+  options.reclaimReserveBytes = 0;
+  std::optional<ColdIntersectionReader> shared;
+  if (warm) {
+    shared.emplace(below, snapshot, delay, options, false);
+    auto req = termSetRequest(engine, shared->reader, tags);
+    req->execute(-2);
+    require(req->ok() && req->getMatchCount() == expected, "wrong warm-up term set count");
+  }
+  double calls = 0, waves = 0, peak = 0, batches = 0;
+  for (auto _ : state) {
+    std::optional<ColdIntersectionReader> fresh;
+    if (!warm) fresh.emplace(below, snapshot, delay, options, false);
+    auto& reader = warm ? *shared : *fresh;
+    auto& dispatch = *reader.source->dispatch;
+    auto before = dispatch.calls.load();
+    auto wavesBefore = dispatch.waves.load();
+    auto req = termSetRequest(engine, reader.reader, tags);
+    SkipStatsScope stats;
+    auto start = std::chrono::steady_clock::now();
+    req->execute(-2);
+    state.SetIterationTime(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+    require(req->ok(), req->errorMsg());
+    require(req->getMatchCount() == expected, "wrong term set count");
+    calls += (double)(dispatch.calls.load() - before);
+    waves += (double)(dispatch.waves.load() - wavesBefore);
+    peak += (double)req->memoryTracker.peak();
+    batches += (double)SkipStats::termReadBatches;
+  }
+  state.counters["source_calls"] = calls / state.iterations();
+  state.counters["source_waves"] = waves / state.iterations();
+  state.counters["peak_request_bytes"] = peak / state.iterations();
+  state.counters["term_read_batches"] = batches / state.iterations();
+}
+
 void registerIntersectionCells() {
   auto wrap = [](benchmark::State& state, auto run) {
     try {
@@ -2969,6 +3076,22 @@ const bool registered = [] {
     benchmark::RegisterBenchmark("Tuning/BM_DeepColdQueue", BM_DeepColdQueue)->UseRealTime()->Unit(benchmark::kMillisecond);
   }
   registerIntersectionCells();
+  for (bool warm : {false, true}) {
+    for (int terms : {1024, 2048, 4096, 8192, 16384}) {
+      for (bool declared : {true, false}) {
+        auto label = std::format("BM_TermSetLookup/{}/terms:{}/{}", warm ? "warm" : "cold", terms,
+                                 declared ? "declared" : "walk");
+        benchmark::RegisterBenchmark(label, [=](benchmark::State& state) {
+          try {
+            termSetLookup(state, terms, declared, warm);
+          } catch (const std::exception& error) {
+            state.SkipWithError(error.what());
+            if (unit_tests) ADD_FAILURE() << label << ": " << error.what();
+          }
+        })->UseManualTime()->Unit(benchmark::kMillisecond);
+      }
+    }
+  }
   const std::pair<const char*, Shape> shapes[] = {
       {"term", Shape::TERM}, {"phrase", Shape::PHRASE}, {"or4", Shape::OR4}, {"and2", Shape::AND2},
       {"two_ops", Shape::TWO_OPS}, {"term_range", Shape::TERM_RANGE}, {"count", Shape::COUNT}};

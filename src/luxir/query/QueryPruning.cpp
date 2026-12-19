@@ -136,7 +136,7 @@ Query::Weight* Query::Context::buildCachedUse(Query& query, int32_t flags, float
   if (mask && !mask->proofFinal() && haveWitness) {
     auto evidence = [&](const PlanningContext& space, size_t ord, std::string_view field, std::string_view term) {
       using Evidence = QueryPruning::TermEvidence;
-      using Status = CachedTermInfo::SegmentFacts::Status;
+      using Status = CachedTermInfo::SegmentStatus::Status;
       auto absent = [&](const TermFactsCache& cache) {
         auto* facts = cache.exactFacts(ord, field, term);
         return facts && facts->status == Status::ABSENT;
@@ -158,7 +158,7 @@ Query::Weight* Query::Context::buildCachedUse(Query& query, int32_t flags, float
       if (std::ranges::any_of(pending.childProofs, [&](const auto* child) { return child->excludedExactly(ord); })
           || std::ranges::any_of(pending.absences, [&](const auto* witness) {
             auto facts = witness->cold->segments;
-            return ord < facts.size() && facts[ord].status == CachedTermInfo::SegmentFacts::Status::ABSENT;
+            return ord < facts.size() && facts[ord].status == CachedTermInfo::SegmentStatus::Status::ABSENT;
           })) {
         planning.pruning->refine(query, planning, *mask, ord, evidence, false);
       }
