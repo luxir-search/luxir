@@ -4528,7 +4528,9 @@ TEST_F(HttpApiTest, clientResetStopsItsSearch) {
   sock.set_option(net::socket_base::linger(true, 0), ec);
   sock.close(ec);
   auto seen = stopped.get_future();
-  if (held.load()) EXPECT_EQ(Reason::EXTERNAL_STOP, seen.get());
+  if (held.load()) {
+    EXPECT_EQ(Reason::EXTERNAL_STOP, seen.get());
+  }
   Signal::unlisten("searchPrepare");
 }
 
