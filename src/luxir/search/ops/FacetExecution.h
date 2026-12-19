@@ -432,6 +432,9 @@ public:
       (byBuckets ? stats->buckets : stats->segments).fetch_add(1, std::memory_order_relaxed);
       stats->reservedBytes.fetch_add(reserved, std::memory_order_relaxed);
     }
+    // Released once the fan-out below has joined, or by this guard if opening
+    // the bindings or planning the fan-out throws first.
+    auto unreserve = scope_guard([&]() noexcept { tracker.release(std::exchange(reserved, 0)); });
 
     auto deliver = [&](size_t bucket, size_t segnum, DomainHandle domain) {
       assert(domain.isDeliverable());
@@ -442,7 +445,6 @@ public:
     };
     for (size_t bucket = 0; bucket < block.size(); bucket++) open(bucket);
     {
-      auto unreserve = scope_guard([&]() noexcept { tracker.release(reserved); });
       // Bucket tasks share segments: only the coordinator changes their
       // retention, around the fan-out.
       std::optional<SearchOp::SegmentStateRetention> retain;
@@ -497,6 +499,7 @@ public:
           });
       scope.join();
     }
+    tracker.release(std::exchange(reserved, 0));
     for (size_t bucket = 0; bucket < block.size(); bucket++) close(bucket);
     return true;
   }
@@ -612,6 +615,9 @@ public:
       stats->segments.fetch_add(1, std::memory_order_relaxed);
       stats->reservedBytes.fetch_add(reserved, std::memory_order_relaxed);
     }
+    // Released once the fan-out below has joined, or by this guard if opening
+    // the bindings or planning the fan-out throws first.
+    auto unreserve = scope_guard([&]() noexcept { tracker.release(std::exchange(reserved, 0)); });
 
     auto feedRange = [&](size_t segnum, size_t first, std::span<DomainHandle> domains) {
       for (size_t i = 0; i < domains.size(); i++) {
@@ -672,7 +678,6 @@ public:
 
     for (size_t bucket = 0; bucket < buckets; bucket++) open(bucket);
     {
-      auto unreserve = scope_guard([&]() noexcept { tracker.release(reserved); });
       // Bindings share segments: only the coordinator changes their retention,
       // around the fan-out.
       SearchOp::SegmentStateRetention retain(children, segments);
@@ -696,6 +701,7 @@ public:
           });
       scope.join();
     }
+    tracker.release(std::exchange(reserved, 0));
     for (size_t bucket = 0; bucket < buckets; bucket++) close(bucket);
     return true;
   }
@@ -818,6 +824,9 @@ public:
       stats->buckets.fetch_add(1, std::memory_order_relaxed);
       stats->reservedBytes.fetch_add(reserved, std::memory_order_relaxed);
     }
+    // Released once the fan-out below has joined, or by this guard if opening
+    // the bindings or planning the fan-out throws first.
+    auto unreserve = scope_guard([&]() noexcept { tracker.release(std::exchange(reserved, 0)); });
 
     // Contiguous bucket ranges of similar estimated work.
     std::vector<size_t> rangeBegin{0};
@@ -893,7 +902,6 @@ public:
 
     for (size_t bucket = 0; bucket < buckets; bucket++) open(bucket);
     {
-      auto unreserve = scope_guard([&]() noexcept { tracker.release(reserved); });
       // Tasks share segments: only the coordinator changes their retention,
       // around the fan-out.
       SearchOp::SegmentStateRetention retain(children, segments);
@@ -936,6 +944,7 @@ public:
         }
       }
     }
+    tracker.release(std::exchange(reserved, 0));
     for (size_t bucket = 0; bucket < buckets; bucket++) close(bucket);
     return true;
   }
