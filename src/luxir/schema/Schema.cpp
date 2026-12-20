@@ -84,6 +84,7 @@ struct ResolvedField {
   bool reverseMap = true;
   std::optional<int32_t> depthLimit;
   std::optional<int32_t> ignoreAbove;
+  std::optional<bool> numericCoerce;
 };
 
 struct ResolvedOwnership {
@@ -383,6 +384,7 @@ static ResolvedField physicalSettings(std::string_view name, const api::FieldDef
   if (r.ignoreAbove && *r.ignoreAbove < 0) {
     throw SchemaError("ignore_above must be >= 0 (field: " + std::string(name) + ")");
   }
+  r.numericCoerce = def.coerce ? def.coerce : parentResolved.numericCoerce;
   return r;
 }
 
@@ -524,7 +526,7 @@ static void validateDirectProps(const SourceEntry& entry, const ResolvedField& r
       || def.stored_resource || def.variants || def.defaults || def.analyzer || def.normalizer
       || def.long_terms || def.unit || def.scale || def.dims || def.truncate_dims || def.metric
       || def.normalized || def.normalize_on_write || def.encoding || def.ann || def.ignore_malformed
-      || def.ignore_z_value || def.depth_limit || def.ignore_above)) {
+      || def.ignore_z_value || def.depth_limit || def.ignore_above || def.coerce)) {
     throw SchemaError("Nested path cannot have value settings: " + name);
   }
   if (def.reverse_map && r.type != FieldClass::NESTED) {
@@ -570,6 +572,10 @@ static void validateDirectProps(const SourceEntry& entry, const ResolvedField& r
   }
   if (def.b && !(*def.b >= 0.0f && *def.b <= 1.0f)) {
     throw SchemaError("b must be in [0, 1] (field: " + name + ")");
+  }
+  if (def.coerce && r.type != FieldClass::INT && r.type != FieldClass::FLOAT && r.type != FieldClass::DOUBLE
+      && r.type != FieldClass::DECIMAL) {
+    throw SchemaError("coerce is only valid for int, float, double and decimal fields (field: " + name + ")");
   }
 }
 
@@ -859,6 +865,7 @@ struct FieldCompiler {
       }
       case FieldClass::INT:
         ft = std::make_shared<IntFieldType>(name, flags);
+        ft->emptyStringIsMissing = r.numericCoerce.value_or(true);
         break;
       case FieldClass::IP:
         ft = std::make_shared<IpFieldType>(name, flags);
@@ -872,15 +879,18 @@ struct FieldCompiler {
           throw SchemaError("decimal requires scale 0..18 (field: " + std::string(name) + ")");
         }
         ft = std::make_shared<DecimalFieldType>(name, *r.scale, flags);
+        ft->emptyStringIsMissing = r.numericCoerce.value_or(true);
         break;
       case FieldClass::BOOLEAN:
         ft = std::make_shared<BoolFieldType>(name, flags);
         break;
       case FieldClass::FLOAT:
         ft = std::make_shared<FloatFieldType>(name, flags);
+        ft->emptyStringIsMissing = r.numericCoerce.value_or(true);
         break;
       case FieldClass::DOUBLE:
         ft = std::make_shared<DoubleFieldType>(name, flags);
+        ft->emptyStringIsMissing = r.numericCoerce.value_or(true);
         break;
       case FieldClass::DATE:
         ft = std::make_shared<DateFieldType>(name, flags,

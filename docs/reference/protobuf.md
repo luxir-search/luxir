@@ -1309,6 +1309,7 @@ A field, template, or variant definition, named by its enclosing map key. Unset 
 | <a id="field-luxir.fielddef.b"></a>[`b`](#field-luxir.fielddef.b) | 34 | `float` | optional | TEXT only. BM25 length normalization: 0 ignores field length, 1 scales fully by length relative to the field average. Must be in \[0, 1\]. Unset inherits, else 0.75. Read at query time like k1. Fields that are combined by a multi\_match in combined mode must share k1 and b to share a group. |
 | <a id="field-luxir.fielddef.depth_limit"></a>[`depth_limit`](#field-luxir.fielddef.depth_limit) | 35 | `int32` | optional | FLATTENED only. The deepest object nesting accepted in one value; a deeper document is rejected. Must be &gt;= 1. Unset inherits, else 20. |
 | <a id="field-luxir.fielddef.ignore_above"></a>[`ignore_above`](#field-luxir.fielddef.ignore_above) | 36 | `int32` | optional | FLATTENED only. Leaf values longer than this many bytes are not indexed (a stored copy keeps them). Must be &gt;= 0. Unset inherits, else 0 (no limit). |
+| <a id="field-luxir.fielddef.coerce"></a>[`coerce`](#field-luxir.fielddef.coerce) | 40 | `bool` | optional | INT, FLOAT, DOUBLE and DECIMAL only. Treat a zero-length string as no value, like a null or an absent field. A whitespace-only or otherwise unparsable string still fails the document. Unset inherits, else true. Set false to reject empty strings too. |
 
 <a id="message-luxir.fielddefaults"></a>
 
