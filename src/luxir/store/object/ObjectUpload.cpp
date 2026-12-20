@@ -50,16 +50,25 @@ void verifyTaken(ObjectStore& store, std::string_view key, const ObjectStore::Mu
     throw ObjectStoreError(ObjectStoreError::Kind::VERSION_CHANGED, "object already exists: " + std::string(key));
   }
   // An upload that only ran out of retries can be repeated on a new file, unless its proof read failed for good.
-  bool exhausted = result.lastFailure && result.lastFailure->kind == ObjectStoreError::Kind::RETRY_EXHAUSTED;
-  auto unresolved = [&](bool retry) {
-    return PublicationOutcomeUnknown("cannot confirm object upload: " + std::string(key) + result.diagnostic(),
+  const auto& last = result.lastFailure;
+  bool exhausted = last && last->kind == ObjectStoreError::Kind::RETRY_EXHAUSTED;
+  // A multipart Complete went unanswered and its replay was told that the upload is gone: it was completed
+  // by the first attempt, or aborted, or is still on its way. This key stays unknown, and the same bytes
+  // can go to a new file once the proof read shows no object here or cannot be answered.
+  bool lost = intent == UploadIntent::CREATE && expected.size > objectSinglePutBytes &&
+      result.outcome == ObjectStore::Outcome::UNKNOWN && result.firstAmbiguous &&
+      last && last->kind == ObjectStoreError::Kind::CONFIGURATION &&
+      (last->status == 404 || last->status == 200) && last->code == "NoSuchUpload";
+  auto unresolved = [&](bool retry, std::string_view proof = {}) {
+    return PublicationOutcomeUnknown("cannot confirm object upload: " + std::string(key) + result.diagnostic() +
+                                         (lost && retry ? " proof=" + std::string(proof) : ""),
                                      retry ? FileIOException::Retry::FRESH_OUTPUT : FileIOException::Retry::NEVER);
   };
   auto observe = [&](auto&& read) {
     try { return read(); }
     catch (const ObjectStoreError& e) {
       if (result.outcome == ObjectStore::Outcome::UNKNOWN) {
-        throw unresolved(exhausted && e.kind() == ObjectStoreError::Kind::RETRY_EXHAUSTED);
+        throw unresolved((exhausted || lost) && e.kind() == ObjectStoreError::Kind::RETRY_EXHAUSTED, "retry_exhausted");
       }
       throw;
     } catch (...) {
@@ -67,8 +76,9 @@ void verifyTaken(ObjectStore& store, std::string_view key, const ObjectStore::Mu
       throw;
     }
   };
-  if (auto actual = observe([&] { return store.checksum(key, stop); })) {
-    if (actual->size == expected.size && actual->crc64nvme == expected.crc64nvme) return;
+  auto proof = observe([&] { return store.checksum(key, stop); });
+  if (proof) {
+    if (proof->size == expected.size && proof->crc64nvme == expected.crc64nvme) return;
     throw ObjectStoreError(ObjectStoreError::Kind::DAMAGED, "object already contains different bytes: " + std::string(key));
   }
   if (expected.size <= objectSinglePutBytes) {
@@ -83,7 +93,9 @@ void verifyTaken(ObjectStore& store, std::string_view key, const ObjectStore::Mu
       }
     }
   }
-  if (result.outcome == ObjectStore::Outcome::UNKNOWN) throw unresolved(exhausted);
+  if (result.outcome == ObjectStore::Outcome::UNKNOWN) {
+    throw unresolved(exhausted || (lost && proof.error() == ObjectStore::ChecksumMiss::ABSENT), "absent");
+  }
   throw ObjectStoreError(ObjectStoreError::Kind::CONFIGURATION,
                          "cannot verify taken object without a full checksum or small body: " + std::string(key));
 }
@@ -326,7 +338,7 @@ struct ObjectUpload::State {
     if (!knownSize) Signal::emit("objectStreamingWidthOffset", &widthOffset);
     if (knownSize && *knownSize > objectSinglePutBytes) {
       objectUploadPartBytes(*knownSize);
-      existing = store.checksum(key, stop.get_token());
+      if (auto found = store.checksum(key, stop.get_token())) existing = *found;
       if (existing && existing->size != *knownSize) {
         throw ObjectStoreError(ObjectStoreError::Kind::DAMAGED,
                                "object already has a different size: " + this->key);

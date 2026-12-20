@@ -942,7 +942,7 @@ struct S3ObjectStore::State {
       };
       if (headers && op == Operation::CHECKSUM && status == 501) {
         attempt.reset();
-        finish(request, {});
+        finish(request, {}, Reply());  // No checksum from this store. Only a missing key ends without a reply.
         return;
       }
       if (headers && s3Code == "NoSuchBucket") throw failure(Kind::CONFIGURATION, request, statusDetail());
@@ -1181,7 +1181,11 @@ struct S3ObjectStore::State {
           continue;  // Every queued read had expired.
         }
         try { begin(*request, now); }
-        catch (...) { finish(*request, std::current_exception()); }
+        catch (...) {
+          // The attempt was never sent, so the reply to an earlier one does not describe this failure.
+          if (request->lastFailure) *request->lastFailure = Failure{Kind::DAMAGED};
+          finish(*request, std::current_exception());
+        }
       }
       int running = 0;
       if (curl_multi_perform(multi.get(), &running) != CURLM_OK) throw std::runtime_error("S3 curl multi transfer failed");
@@ -1381,9 +1385,11 @@ void S3ObjectStore::abortUpload(const Upload& upload, std::stop_token stop) {
            .lane = upload.admission});
 }
 
-std::optional<ObjectStore::Checksum> S3ObjectStore::checksum(std::string_view key, std::stop_token stop) {
+std::expected<ObjectStore::Checksum, ObjectStore::ChecksumMiss> S3ObjectStore::checksum(std::string_view key,
+                                                                                      std::stop_token stop) {
   auto reply = control({.op = Operation::CHECKSUM, .key = key, .stop = stop});
-  if (!reply || !reply->checksum) return {};
+  if (!reply) return std::unexpected(ChecksumMiss::ABSENT);
+  if (!reply->checksum) return std::unexpected(ChecksumMiss::UNAVAILABLE);
   return Checksum{reply->size, *reply->checksum};
 }
 

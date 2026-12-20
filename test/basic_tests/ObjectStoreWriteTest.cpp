@@ -99,7 +99,9 @@ TEST_P(ObjectStoreWriteTest, ConditionalPutAndStoredChecksum) {
   EXPECT_EQ(replaced.version, current->version);
   store->remove(key);
   store->remove(key);
-  EXPECT_FALSE(store->checksum(key));
+  auto gone = store->checksum(key);
+  ASSERT_FALSE(gone);
+  EXPECT_EQ(ObjectStore::ChecksumMiss::ABSENT, gone.error());
   EXPECT_EQ(Outcome::APPLIED, store->put(key, {}, Condition::createOnly()).outcome);
   auto empty = store->checksum(key);
   ASSERT_TRUE(empty);

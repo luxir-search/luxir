@@ -10,8 +10,9 @@ namespace luxir {
 // must discard the in-progress segment instead of reusing its streams.
 class FileIOException : public ApiError {
 public:
-  // FRESH_OUTPUT: the store stopped answering within its retry budget, and the same work can
-  // succeed later on a new private output file.
+  // FRESH_OUTPUT: the same work can succeed later on a new private output file. The store stopped
+  // answering within its retry budget, or it lost a multipart completion and then showed no object at
+  // that name. The failed name stays unknown and is never written again.
   enum class Retry { NEVER, FRESH_OUTPUT };
   Retry retry = Retry::NEVER; // A hint for whoever owns the failed output. Only a private output file sets it.
 

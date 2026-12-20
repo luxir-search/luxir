@@ -30,6 +30,7 @@ public:
     std::optional<uint64_t> offset = {}; // Match a Range header by its start.
     std::optional<bool> ranged = {}; // Match by the presence of a Range header.
     std::optional<bool> proof = {}; // Match a HEAD by whether it asks for the object's checksum.
+    std::optional<bool> abort = {}; // Match a DELETE by whether it names an upload.
   };
   struct Request {
     std::string method;

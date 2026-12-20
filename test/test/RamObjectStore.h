@@ -60,7 +60,7 @@ public:
   Mutation completeUpload(const Upload& upload, std::span<const Part> parts, Checksum checksum,
                           std::stop_token stop = {}) override;
   void abortUpload(const Upload& upload, std::stop_token stop = {}) override;
-  std::optional<Checksum> checksum(std::string_view key, std::stop_token stop = {}) override;
+  std::expected<Checksum, ChecksumMiss> checksum(std::string_view key, std::stop_token stop = {}) override;
   void remove(std::string_view key, std::stop_token stop = {}) override;
   ReadSource::Shape rangeShape() const override;
   void getRange(Range range, std::unique_ptr<Completion> done) noexcept override;

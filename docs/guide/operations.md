@@ -262,6 +262,17 @@ and a successful automatic merge ends it. The merge failure log line carries
 own error. A clean 403 on an automatic merge's upload initiation parks those
 inputs until they change or the writer reopens.
 
+The same hold applies when the reply to a multipart completion is lost and
+the repeated completion is told `NoSuchUpload`. If the checksum read then
+finds no object under that name, or is not answered within the retry budget,
+the merge writes its output again under a new name after the hold, and the
+log line ends with `proof=absent` or `proof=retry_exhausted`. The first name
+is never written again. If the first completion still reaches the bucket
+later, its object belongs to no commit: readers ignore it, and a later writer
+can reclaim it if its opening sweep lists it. If the checksum read is refused, or the
+store reports no full checksum for an object that is there, the inputs park
+as before.
+
 Give the writer `s3:AbortMultipartUpload` as well as the permissions for
 conditional writes, reads, listing and deletion. Configure an S3
 `AbortIncompleteMultipartUpload` lifecycle rule for the writer's prefix.

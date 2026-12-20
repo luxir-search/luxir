@@ -45,6 +45,16 @@ public:
   }
 };
 
+// Credentials that stop being available after a set number of reads.
+class ExpiringCredentials final : public S3CredentialProvider {
+public:
+  mutable std::atomic<int> left = INT_MAX;
+  S3Credentials credentials() const override {
+    if (left-- <= 0) throw std::runtime_error("expired");
+    return {"test-access-marker", "test-secret-marker", "test-session-marker"};
+  }
+};
+
 class Finish final : public ObjectStore::Completion {
   std::move_only_function<void(std::exception_ptr)> action;
 public:
@@ -885,7 +895,7 @@ TEST(S3ObjectStoreTest, KeysOverTheAwsLimitAreRefusedBeforeAnyRequest) {
   for (const auto& key : {std::string(1025, 'k'), euros(341) + "kk"}) {
     ObjectStore::Upload upload{key, "upload-id"};
     std::vector<std::function<void()>> calls = {
-        [&] { store.getWhole(key, 1); }, [&] { store.probe(key); }, [&] { store.checksum(key); },
+        [&] { store.getWhole(key, 1); }, [&] { store.probe(key); }, [&] { (void)store.checksum(key); },
         [&] { if (auto error = get(store, key, bytes.data()).get()) std::rethrow_exception(error); },
         [&] { store.put(key, {}, ObjectStore::Condition::createOnly()); }, [&] { store.beginUpload(key); },
         [&] { store.putPart(upload, 1, std::as_bytes(std::span(payload))); },
@@ -995,13 +1005,24 @@ TEST(S3ObjectStoreTest, OperationAbortedIsRetriedAndNotImplementedIsNot) {
   EXPECT_EQ(10u, store.stats().attempts);
   EXPECT_EQ(0u, store.stats().ambiguousBegins);
 
-  // An unsupported operation is answered once. A checksum read still reports that there is no checksum.
+  // An unsupported operation is answered once. A checksum read still reports that there is no checksum,
+  // as it does for an object without a full one, and tells both from a key without an object.
   proxy.respond(501, "<Error><Code>NotImplemented</Code></Error>");
   EXPECT_EQ("S3 501 NotImplemented (bucket example-bucket, key sample)",
             configurationError([&] { store.getWhole(sample, 1); }));
+  using Miss = ObjectStore::ChecksumMiss;
+  auto miss = [&] {
+    auto result = store.checksum(sample);
+    return result ? std::optional<Miss>() : result.error();
+  };
   proxy.respond(501, "");
-  EXPECT_FALSE(store.checksum(sample));
-  EXPECT_EQ(12u, store.stats().attempts);
+  proxy.respond(200, "", {}, false, {{"ETag", "\"tag\""}});
+  proxy.respond(200, "", {}, false, {{"ETag", "\"tag\""}, {"x-amz-checksum-crc64nvme", "AAAAAAAAAAA="},
+                                     {"x-amz-checksum-type", "COMPOSITE"}});
+  for (int reply = 0; reply < 3; ++reply) EXPECT_EQ(Miss::UNAVAILABLE, miss());
+  proxy.respond(404, "");
+  EXPECT_EQ(Miss::ABSENT, miss());
+  EXPECT_EQ(15u, store.stats().attempts);
   // On a conditional write the reply does not say that nothing was written, so the outcome stays open.
   ObjectStore::Part part{1, "\"tag\"", 0};
   for (bool complete : {false, true}) {
@@ -1012,7 +1033,7 @@ TEST(S3ObjectStoreTest, OperationAbortedIsRetriedAndNotImplementedIsNot) {
     EXPECT_EQ(" (first: retryable failure HTTP 501 NotImplemented) (last: configuration failure HTTP 501 NotImplemented)",
               result.diagnostic());
   }
-  EXPECT_EQ(14u, store.stats().attempts);
+  EXPECT_EQ(17u, store.stats().attempts);
   // The capability probe names it: a store without conditional writes will not gain them on a retry.
   proxy.respond(501, "<Error><Code>NotImplemented</Code></Error>");
   proxy.respond(404, "<Error><Code>NoSuchKey</Code></Error>"); // The probe removes its key.
@@ -1022,6 +1043,27 @@ TEST(S3ObjectStoreTest, OperationAbortedIsRetriedAndNotImplementedIsNot) {
   } catch (const ObjectConditionsUnsupported& error) {
     EXPECT_TRUE(std::string_view(error.what()).contains("(last: configuration failure HTTP 501 NotImplemented)")) << error.what();
   }
+}
+
+TEST(S3ObjectStoreTest, ARetryThatCannotStartReportsNoReplyOfItsOwn) {
+  S3FaultProxy proxy;
+  auto credentials = std::make_shared<ExpiringCredentials>();
+  S3ObjectStore store(protocolOptions(proxy.endpoint()), credentials);
+  // The cut 501 is retried, and the retry fails before it is sent. Its failure is not the 501's.
+  for (bool probe : {false, true}) {
+    proxy.respond(501, "<Error><Code>NotImplemented</Code></Error>", {}, true);
+    credentials->left = 1;
+    if (!probe) {
+      EXPECT_EQ(" (first: retryable failure HTTP 501 Curl18) (last: configuration failure)",
+                store.put(sample, {}, ObjectStore::Condition::createOnly()).diagnostic());
+      continue;
+    }
+    try {
+      proveObjectConditions(store, sample);
+      ADD_FAILURE() << "expected the probe to stay undecided";
+    } catch (const ObjectStoreError& error) { EXPECT_EQ(Kind::RETRY_EXHAUSTED, error.kind()) << error.what(); }
+  }
+  EXPECT_EQ(2u, proxy.requests());
 }
 
 TEST(S3ObjectStoreTest, AReaderThatStopsWaitingDuringAThrottleDelayLeavesTheRangeToTheNext) {

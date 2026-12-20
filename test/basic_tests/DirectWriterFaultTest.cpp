@@ -655,6 +655,42 @@ TEST(DirectWriterTest, VersityBeginFailureAfterAnAcknowledgedBatch) {
   }
 }
 
+// A flush has no inputs to replay. The lost Complete that lets a merge write its output again still costs
+// acknowledged updates here, so the writer is fenced.
+TEST(DirectWriterTest, VersityLostCompleteOfAnAcknowledgedFlushFencesTheWriter) {
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
+  if (!proxyOrigin()) GTEST_SKIP() << "the proxy needs an HTTP origin";
+  Versity bucket;
+  Temp scratch, restarted;
+  CommitId durable;
+  {
+    auto config = bucket.multipartWriter(scratch);
+    config.store.options["s3"]["max-attempts"] = "2";
+    LuxirNode writer(config, Mode::PULL);
+    largeStoredSchema(writer);
+    ASSERT_TRUE(add(writer, "first"));
+    durable = snapshot(writer)->id;
+    auto index = writer.getCollection("main")->getShard()->requireIndexWriter();
+    ASSERT_TRUE(largeStoredBatch(writer, 0, 40, false, false).success); // Acknowledged, in one multipart file.
+    S3FaultProxy::Match complete{.method = "POST", .uploads = false, .attempt = 1};
+    bucket.proxy.next(complete, S3FaultProxy::CLOSE_BEFORE_REPLY);
+    complete.attempt = 2;
+    bucket.proxy.next(complete, S3FaultProxy::RESPONSE, 404, "<Error><Code>NoSuchUpload</Code></Error>");
+    CollectionHelper::UpdateBuilder commit;
+    EXPECT_FALSE(CollectionHelper(writer).submit(commit.commit()).success);
+    ASSERT_TRUE(poll([&] { return index->isClosed(); }));
+    EXPECT_EQ(0u, bucket.proxy.pending());
+    EXPECT_TRUE(std::ranges::any_of(bucket.proxy.trace(), [](const auto& request) {
+      return request.checksumHead && request.upstreamStatus == 404;
+    }));
+  }
+  LuxirNode reopened(bucket.multipartWriter(restarted), Mode::PULL);
+  EXPECT_EQ(durable, snapshot(reopened)->id);
+  LuxirNode reader(bucket.reader(), Mode::PULL);
+  EXPECT_EQ(durable, snapshot(reader)->id);
+  EXPECT_EQ(1u, searchRows(reader).size());
+}
+
 TEST(DirectWriterTest, VersityTakeoverAbortsAnActivePart) {
   if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   if (!proxyOrigin()) GTEST_SKIP() << "the proxy needs an HTTP origin";
