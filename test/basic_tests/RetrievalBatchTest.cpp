@@ -8392,13 +8392,28 @@ TEST_P(RetrievalBatchTest, GeoPointAndIntervalProjection) {
   auto source = sourceDirectory(writer);
   auto direct = std::make_shared<IndexReader>(*source, snapshot);
   ASSERT_EQ(2u, direct->segments().size());
+  // A ranged read of a block without exceptions is the slots it wants, never
+  // the column. A read of a block with exceptions (span's and price's open
+  // and outlying bounds) runs from its first wanted slot through the
+  // exceptions that end the block (NumericPointBlock): at most one block,
+  // which is all there is of these one-block columns when the first slot is
+  // wanted.
   std::set<std::pair<uint64_t, uint64_t>> wholeColumns;
+  size_t patchedColumns = 0;
   for (auto& segment : direct->segments()) {
     for (auto name : {"place", "places", "span", "price"}) {
-      auto blocks = segment.postingsReader().fieldInfo(name)->numberColumn()->blocks();
+      auto& field = *segment.postingsReader().fieldInfo(name);
+      IntColReader column(segment.postingsReader(), field);
+      ASSERT_EQ(1, column.numBlocks());
+      if (column.blockInfo(0).exceptions() != 0) {
+        ++patchedColumns;
+        continue;
+      }
+      auto blocks = field.numberColumn()->blocks();
       wholeColumns.emplace(blocks.location.offset(), blocks.bytes);
     }
   }
+  EXPECT_EQ(3u, patchedColumns);
   auto& sparse = *direct->segments()[1].postingsReader().fieldInfo("place");
   ASSERT_TRUE(sparse.docsBitmap());
   ASSERT_FALSE(sparse.endValueRanks());

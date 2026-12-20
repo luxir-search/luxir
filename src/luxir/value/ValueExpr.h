@@ -218,6 +218,9 @@ struct BoundValueNode {
   uint32_t singleValueColumn = UINT32_MAX;
   bool cachedPresent = false;
   bool hasWindowBounds = false;
+  // A bound number column whose stored values are all values: no NaN,
+  // which evaluates as missing (count() then needs no decode).
+  bool storedAreValues = false;
 };
 
 class BoundValueProgram {
@@ -273,11 +276,17 @@ public:
   std::string_view firstUnboundedNode() const;
 
   ValueResult evalColumn(uint32_t node, int32_t docid, float score);
+  // Whether scalar column node `node` has a value for docid, not decoding
+  // it (a node without a value mapping).
+  bool columnHasValue(uint32_t node, int32_t docid);
   ValueResult evalConstant(uint32_t node, int32_t docid, float score) const;
   int64_t arraySize(uint32_t node, int32_t docid, float score);
 
 private:
   ValueResult evalShared(uint32_t index, const ValueNode& node, int32_t docid, float score);
+  // Positions column node `index` at docid: cachedPresent and its value
+  // ranks [valueStart, valueEnd).
+  void seekColumn(uint32_t index, int32_t docid);
   ValueResult evalColumnSequential(uint32_t node, int32_t docid,
                                    float score);
   bool readColumnSequential(uint32_t node, int32_t docid, int64_t& raw);

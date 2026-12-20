@@ -1085,6 +1085,9 @@ class IntFacetReq : public FieldFacetReq {
   int64_t globalMax = std::numeric_limits<int64_t>::min();
   bool useVector = false;
 public:
+  // Tests compare the zone walk of a column-domain count with the doc walk.
+  static inline bool disableZoneTermFacetForTests = false;
+
   class MergeableIntFacet : public MergeableData {
   public:
     using IntHash = BigFlatMap<int64_t, int64_t>;
@@ -2070,8 +2073,8 @@ public:
           for (int64_t doc = run.begin; doc < run.end; doc++) emit((int32_t)doc);
           break;
         case IntZoneRun::Kind::BITS:
-          // run.words starts at the word of doc run.begin, a multiple of 64.
-          assert(run.begin % 64 == 0);
+          // run.words bit 0 is doc run.begin, which a run of a run-shaped block
+          // need not align to a word.
           for (int64_t base = run.begin; base < run.end; base += 64) {
             uint64_t word = run.words[(base - run.begin) / 64];
             if (run.end - base < 64) word &= (1ULL << (run.end - base)) - 1;
@@ -2871,6 +2874,10 @@ public:
         LUXIR_INLINE void value(int64_t rank, int64_t val) {
           unused(rank);
           if (layout.inRange(val)) counts[layout.zoneBucketOf(val)]++;
+        }
+        // A DICT block's values, counted per dictionary value.
+        void valueCount(int64_t val, int64_t count) {
+          if (layout.inRange(val)) counts[layout.zoneBucketOf(val)] += count;
         }
       } counter{rangeOp().fixedLayout(), data.counts};
       if (rangeOp().facetSegIntZones(domain, segnum, data.missing_num, counter)) {
