@@ -2895,6 +2895,12 @@ message IndexStats {
   CommitPhaseStats commit_phases = 48;
   // Writer only: delete ids that commits and delete passes offered to segments.
   DeleteLookupStats delete_lookups = 49;
+  // Writer only: updates and commits the writer holds back while the indexing
+  // RAM budget is over its cap: the number held now, the number held since the
+  // writer opened, and the longest any of them waited, counting those still held.
+  uint64 held_update_batches = 50;
+  uint64 held_update_batches_total = 51;
+  uint64 held_update_longest_wait_us = 52;
 }
 
 // The writer's index lock serializes commits, flushes, batch releases and
@@ -3078,6 +3084,9 @@ message IndexRamStats {
   // Resident delete packets across all owners, including commit and merge
   // catch-up references. Included in reserved_bytes; flushing does not free them.
   uint64 retained_delete_bytes = 5;
+  // Document updates are being held: reservations are over the budget while
+  // flushes can still drain them.
+  bool admission_held = 6;
 }
 
 // jemalloc's process-wide statistics (stats.*), read at one statistics epoch

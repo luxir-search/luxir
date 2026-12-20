@@ -1753,6 +1753,7 @@ Indexing RAM budget: the configured limit and the bytes reserved against it.
 | <a id="field-luxir.indexramstats.draining_bytes"></a>[`draining_bytes`](#field-luxir.indexramstats.draining_bytes) | 3 | `uint64` | singular | reserved bytes currently draining through flushes |
 | <a id="field-luxir.indexramstats.pending_merge_bytes"></a>[`pending_merge_bytes`](#field-luxir.indexramstats.pending_merge_bytes) | 4 | `uint64` | singular | pending merge demand, capped at the limit when limited |
 | <a id="field-luxir.indexramstats.retained_delete_bytes"></a>[`retained_delete_bytes`](#field-luxir.indexramstats.retained_delete_bytes) | 5 | `uint64` | singular | Resident delete packets across all owners, including commit and merge catch-up references. Included in reserved\_bytes; flushing does not free them. |
+| <a id="field-luxir.indexramstats.admission_held"></a>[`admission_held`](#field-luxir.indexramstats.admission_held) | 6 | `bool` | singular | Document updates are being held: reservations are over the budget while flushes can still drain them. |
 
 <a id="message-luxir.indexstats"></a>
 
@@ -1791,6 +1792,9 @@ Indexing RAM budget: the configured limit and the bytes reserved against it.
 | <a id="field-luxir.indexstats.index_lock"></a>[`index_lock`](#field-luxir.indexstats.index_lock) | 47 | [`IndexLockStats`](#message-luxir.indexlockstats) | singular | Writer only: how long the writer's index lock was held and waited for. |
 | <a id="field-luxir.indexstats.commit_phases"></a>[`commit_phases`](#field-luxir.indexstats.commit_phases) | 48 | [`CommitPhaseStats`](#message-luxir.commitphasestats) | singular | Writer only: where published commits spent their time. |
 | <a id="field-luxir.indexstats.delete_lookups"></a>[`delete_lookups`](#field-luxir.indexstats.delete_lookups) | 49 | [`DeleteLookupStats`](#message-luxir.deletelookupstats) | singular | Writer only: delete ids that commits and delete passes offered to segments. |
+| <a id="field-luxir.indexstats.held_update_batches"></a>[`held_update_batches`](#field-luxir.indexstats.held_update_batches) | 50 | `uint64` | singular | Writer only: updates and commits the writer holds back while the indexing RAM budget is over its cap: the number held now, the number held since the writer opened, and the longest any of them waited, counting those still held. |
+| <a id="field-luxir.indexstats.held_update_batches_total"></a>[`held_update_batches_total`](#field-luxir.indexstats.held_update_batches_total) | 51 | `uint64` | singular |  |
+| <a id="field-luxir.indexstats.held_update_longest_wait_us"></a>[`held_update_longest_wait_us`](#field-luxir.indexstats.held_update_longest_wait_us) | 52 | `uint64` | singular |  |
 
 <a id="message-luxir.inflightrequeststats"></a>
 

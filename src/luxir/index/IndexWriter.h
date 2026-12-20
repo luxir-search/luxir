@@ -321,6 +321,7 @@ public:
     uint64_t pinningInverterFlushes = 0, deleteOnlyKneeFlushes = 0;
     uint64_t deleteOnlyFlushCap = 0;
     uint64_t reclaimMerges = 0;
+    uint64_t heldUpdateBatches = 0, heldUpdateBatchesTotal = 0, heldUpdateLongestWaitMicros = 0;
     TimedMutex::Counts indexLock;
     CommitPhaseStats commitPhases;
     DeleteLookupStats deleteLookups;
@@ -690,6 +691,8 @@ public:
   std::mutex admissionMutex;
   std::deque<UpdateMessage*> heldUpdates;  // admissionMutex
   std::atomic<size_t> heldUpdateCount = 0;
+  uint64_t heldUpdateTotal = 0;  // admissionMutex
+  uint64_t heldUpdateMaxWaitMicros = 0;  // admissionMutex; of released messages
   std::atomic<bool> admissionQueued = false;
   std::unique_ptr<ContinueMultiFunc> admissionNode;
   IndexRamBudget::PressureRegistration capacityRegistration;

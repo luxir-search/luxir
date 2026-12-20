@@ -2251,6 +2251,8 @@ bool IndexWriter::submitUpdate(UpdateMessage* msg) {
   if (heldUpdates.empty() && !admissionHeldFor(*msg)) return startUpdateNode->try_put(msg);
   heldUpdates.push_back(msg);
   heldUpdateCount.store(heldUpdates.size(), std::memory_order_seq_cst);
+  ++heldUpdateTotal;
+  metrics->add(MetricCounter::UPDATE_BATCHES_HELD, 1);
   // One line per stall, not per batch: the first batch held after none were.
   if (heldUpdates.size() == 1) {
     LOG_INFO("indexing RAM budget full: holding update batches until flushes drain; budget reserved {:.0f} of {:.0f}MiB, "
@@ -2291,6 +2293,9 @@ void IndexWriter::admitHeldUpdates() {
       UpdateMessage* msg = heldUpdates.front();
       if (admissionHeldFor(*msg)) break;
       heldUpdates.pop_front();
+      uint64_t waited = nanosSince(msg->submitted) / 1000;
+      heldUpdateMaxWaitMicros = std::max(heldUpdateMaxWaitMicros, waited);
+      metrics->add(MetricCounter::UPDATE_HELD_MICROS, waited);
       bool accepted = false;
       try {
         accepted = startUpdateNode->try_put(msg);
@@ -5753,6 +5758,17 @@ IndexWriter::Stats IndexWriter::stats(bool includeSegments, bool includeFiles) {
     for (const auto& file : src.files) dst.files.push_back(file.name);
     return dst;
   };
+  {
+    const std::lock_guard lock(admissionMutex);
+    out.heldUpdateBatches = heldUpdates.size();
+    out.heldUpdateBatchesTotal = heldUpdateTotal;
+    out.heldUpdateLongestWaitMicros = heldUpdateMaxWaitMicros;
+    // The queue is first in, first out, so its front has waited longest.
+    if (!heldUpdates.empty()) {
+      out.heldUpdateLongestWaitMicros =
+          std::max(out.heldUpdateLongestWaitMicros, nanosSince(heldUpdates.front()->submitted) / 1000);
+    }
+  }
   {
     const std::lock_guard lock(indexMutex);
     out.commitTime = lastCommitTime.load(std::memory_order_relaxed);

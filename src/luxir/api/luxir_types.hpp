@@ -444,6 +444,7 @@ struct IndexRamStats {
   uint64_t draining_bytes = 0;
   uint64_t pending_merge_bytes = 0;
   uint64_t retained_delete_bytes = 0;
+  bool admission_held = false;
 };
 struct ArenaStats {
   uint64_t allocated_bytes = 0;
@@ -678,6 +679,9 @@ struct IndexStats {
   QueryCacheStats query_cache;
   std::span<const SegmentStats> segments;
   std::span<const FieldBytesStats> field_bytes;
+  uint64_t held_update_batches = 0;
+  uint64_t held_update_batches_total = 0;
+  uint64_t held_update_longest_wait_us = 0;
 };
 struct ShardStats {
   IndexStats index;

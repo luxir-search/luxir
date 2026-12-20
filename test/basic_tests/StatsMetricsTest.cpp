@@ -195,6 +195,7 @@ TEST_F(StatsMetricsTest, EveryNumericFieldIsRenderedOrJsonOnly) {
   const_cast<api::CollectionStats&>(response.collections[0]).error.reset();
   // Rendered in seconds, from microseconds and milliseconds.
   static const std::map<std::string, double> perSecond = {{"collections.shards.index.commit_time", 1e6},
+      {"collections.shards.index.held_update_longest_wait_us", 1e6},
       {"collections.shards.index.query_cache.build_us", 1e6},
       {"collections.shards.index.query_cache.estimated_saved_us", 1e6},
       {"collections.shards.index.query_cache.unpaid_build_us", 1e6},

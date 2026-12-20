@@ -705,6 +705,10 @@ TEST(PressureShedDirectTest, fullBudgetHoldsDocumentBatchesUntilFlushDrains) {
     iw.commit([&] { committed.store(true); });
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     EXPECT_EQ(iw.heldUpdateBatches(), 2u);
+    auto held = iw.stats(false, false);
+    EXPECT_EQ(held.heldUpdateBatches, 2u);
+    EXPECT_EQ(held.heldUpdateBatchesTotal, 2u);
+    EXPECT_GE(held.heldUpdateLongestWaitMicros, 100'000u);
     EXPECT_FALSE(second.finished.load()) << "a document batch must wait while the flush drains";
     EXPECT_FALSE(committed.load()) << "a commit must not overtake the batch held before it";
 
@@ -712,6 +716,9 @@ TEST(PressureShedDirectTest, fullBudgetHoldsDocumentBatchesUntilFlushDrains) {
     ASSERT_TRUE(await([&] { return committed.load(); }));
     EXPECT_TRUE(second.finished.load());
     EXPECT_EQ(iw.heldUpdateBatches(), 0u);
+    auto released = iw.stats(false, false);
+    EXPECT_EQ(released.heldUpdateBatchesTotal, 2u);
+    EXPECT_GE(released.heldUpdateLongestWaitMicros, held.heldUpdateLongestWaitMicros);
     int64_t totalDocs = 0;
     for (const auto& seg : iw.snapshots.readers.getReader()->segments()) totalDocs += seg.maxDoc();
     EXPECT_EQ(totalDocs, 60);

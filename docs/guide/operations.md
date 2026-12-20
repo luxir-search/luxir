@@ -1008,7 +1008,7 @@ occurrence.
 | `--log.slow-search-source-chars` | 1024 | Request JSON kept in a slow-search line; `0` omits it (requests can carry user data) |
 | `--log.slow-index-ms` | 5000 | `slow index batch`, `slow flush`, `slow commit` and `slow commit phases` (see [Writer stalls](#writer-stalls)), `slow delete pass`, `slow merge`, `slow vector build`, `slow reader refresh` / `prepare` (INFO), with collection, sizes and duration |
 | `--log.slow-storage-ms` | 1000 | Threshold for storage plugins (a remote directory implementation) to log slow requests; the core engine does not log against it |
-| `--log.summary-interval-s` | 60 | `node summary` (INFO): search rate, mean and p50/p99 bucket, errors; ingest rate and rejections; background stage counts and mean times; indexing RAM, RSS, PSI `some avg10` for CPU, I/O and memory, and cgroup CPU throttling over the interval. `0` disables it |
+| `--log.summary-interval-s` | 60 | `node summary` (INFO): search rate, mean and p50/p99 bucket, errors; ingest rate and rejections; update batches held for the indexing budget and their total wait; background stage counts and mean times; indexing RAM, RSS, PSI `some avg10` for CPU, I/O and memory, and cgroup CPU throttling over the interval. `0` disables it |
 | `--log.rate-limit-ms` | 10000 | Minimum gap between two lines of one repeating warning. The next line reports how many were held back (`(+N similar held back)`) |
 
 Rate-limited lines: search rejections, update rejections, per-document engine
@@ -1138,6 +1138,8 @@ In `memory`, `jemalloc` is present only when Luxir runs on jemalloc.
 pages awaiting decay; the process RssAnon also counts memory jemalloc does not
 manage.
 
+`memory.indexing_budget.admission_held` is true while document updates are held for
+the budget: the node is busy, not stuck, and `/health` stays ok.
 `memory.indexing_budget.retained_delete_bytes` reports resident delete packets
 across all collections and owners, including commit and merge catch-up
 references. It is included in `reserved_bytes`, not an additional allocation.
@@ -1328,6 +1330,8 @@ With `collections=true`:
 | `luxir_index_directory_bytes` | Directory-listing bytes; only with `files=true`. See the two byte counts above. |
 | `luxir_merge_reclaims_total` | Merges started to reclaim deletes of segments the merge policy no longer merges. |
 | `luxir_index_pending_update_versions` | Writer only: update versions accepted but not yet reflected by a durable commit (`pending_update_version` in stats). Stays above zero while commits fail. |
+| `luxir_index_held_update_batches`, `_total` | Writer only: updates and commits held back while the indexing RAM budget is over its cap, now and since the writer opened (`held_update_batches`, `held_update_batches_total` in stats). |
+| `luxir_index_held_update_longest_wait_seconds` | Writer only: longest such wait since the writer opened, counting messages still held (`held_update_longest_wait_us` in stats). |
 | `luxir_index_retained_delete_bytes` | Delete packets the writer retains for its pending set and merge catch-up, counted once per packet; part of `luxir_index_ram_reserved_bytes`. |
 | `luxir_index_lock_hold_seconds`, `luxir_index_lock_wait_seconds`, `luxir_index_lock_max_hold_seconds`, `luxir_index_lock_max_wait_seconds`, `luxir_index_lock_long_holds_total`, `luxir_index_lock_long_waits_total` | How long the writer's index lock was held and how long contended acquisitions waited (background duration buckets), the longest of each, and those of 100 ms or more. See [Writer stalls](#writer-stalls). |
 | `luxir_writer_segment_opens_total`, `luxir_writer_locked_segment_opens_total`, `luxir_writer_locked_segment_open_seconds_total` | Segment readers the writer opened rather than reused, those opened while it held its index lock, and the time those took. |

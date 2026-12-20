@@ -49,6 +49,7 @@ void fillMemoryStats(LuxirNode& node, api::MemoryStats& memory) {
   memory.indexing_budget.draining_bytes = (uint64_t)ram.drainingBytesCount();
   memory.indexing_budget.pending_merge_bytes = (uint64_t)ram.pendingMergeDemandBytes();
   memory.indexing_budget.retained_delete_bytes = (uint64_t)ram.retainedDeleteBytesCount();
+  memory.indexing_budget.admission_held = ram.admissionHeld();
   memory.node_budget_bytes = node.getConfig().max_ram_mb * 1024 * 1024;
   memory.search_request_limit_bytes = node.getConfig().search.request_memory_max_bytes;
   memory.schema_cache_bytes = node.collections().schemaBytes();
@@ -371,6 +372,10 @@ void fillIndexStats(api::IndexStats& dst, const Stats& src,
     dst.durable_update_version = src.durableUpdateVersion;
     dst.pending_update_version =
         src.updateVersion > src.durableUpdateVersion ? src.updateVersion - src.durableUpdateVersion : 0;
+
+    dst.held_update_batches = src.heldUpdateBatches;
+    dst.held_update_batches_total = src.heldUpdateBatchesTotal;
+    dst.held_update_longest_wait_us = src.heldUpdateLongestWaitMicros;
 
     auto& lock = dst.index_lock.emplace();
     const auto& lockCounts = src.indexLock;

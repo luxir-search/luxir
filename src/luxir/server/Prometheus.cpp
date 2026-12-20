@@ -198,6 +198,7 @@ void memory(Renderer& r, const api::MemoryStats& m) {
   r.gauge("luxir_index_ram_budget_bytes", "Shared indexing RAM cap; zero means unlimited.", (double)ram.limit_bytes);
   r.gauge("luxir_index_ram_draining_bytes", "Reserved indexing RAM currently draining through flushes.", (double)ram.draining_bytes);
   r.gauge("luxir_index_ram_pending_merge_bytes", "Pending merge demand, capped at the indexing RAM budget when limited.", (double)ram.pending_merge_bytes);
+  r.gauge("luxir_index_ram_admission_held", "1 while document updates are held for the indexing RAM budget.", ram.admission_held ? 1 : 0);
   r.gauge("luxir_index_ram_retained_delete_bytes", "Resident delete packets across all owners; part of the reservations and not freed by flushing.", (double)ram.retained_delete_bytes);
   r.gauge("luxir_storage_ram_bytes", "RAM storage bytes owned by the node; not disk usage.", (double)m.storage_ram.used_bytes);
   r.gauge("luxir_storage_ram_limit_bytes", "RAM storage cap; zero means unlimited or not applicable.", (double)m.storage_ram.limit_bytes);
@@ -390,6 +391,9 @@ void collections(Renderer& r, const api::StatsResponse& stats) {
     r.gauge("luxir_inverters", "Indexing inverters by state.", (double)index.inverters_flushing, labels + ",state=\"flushing\"");
     r.counter("luxir_merge_reclaims_total", "Merges started to reclaim deletes of segments the merge policy no longer merges.", (double)index.reclaim_merges, labels);
     r.gauge("luxir_index_pending_update_versions", "Writer only: update versions accepted but not yet in a durable commit.", (double)index.pending_update_version, labels);
+    r.gauge("luxir_index_held_update_batches", "Writer only: updates and commits held back while the indexing RAM budget is over its cap.", (double)index.held_update_batches, labels);
+    r.counter("luxir_index_held_update_batches_total", "Writer only: updates and commits held back since the writer opened.", (double)index.held_update_batches_total, labels);
+    r.gauge("luxir_index_held_update_longest_wait_seconds", "Writer only: longest wait of a held update or commit since the writer opened.", index.held_update_longest_wait_us / 1e6, labels);
     r.gauge("luxir_index_retained_delete_bytes", "Delete packets retained by the writer, counted once per packet.", (double)index.retained_delete_bytes, labels);
     if (index.index_lock) indexLock(r, *index.index_lock, labels);
     if (index.commit_phases) commitPhases(r, *index.commit_phases, labels);

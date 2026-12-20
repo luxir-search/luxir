@@ -36,6 +36,7 @@ enum class MetricStage {
 enum class MetricCounter {
   SEARCH_RESOURCE_EXHAUSTED, SEARCH_WARNINGS, DOCUMENTS_ACCEPTED, DOCUMENTS_REJECTED, DELETE_IDS_ACCEPTED,
   SEARCH_READ_ROUNDS, SEARCH_READ_RANGES, SEARCH_READ_BYTES,  // A finished search's ReadCounts.
+  UPDATE_BATCHES_HELD, UPDATE_HELD_MICROS,  // Held for the indexing budget; micros count at release.
   COUNT
 };
 enum class MetricTransportCounter { RECEIVED_BYTES, SENT_BYTES, STREAM_PAUSES, COUNT };
