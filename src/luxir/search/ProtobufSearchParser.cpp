@@ -175,6 +175,42 @@ std::vector<FusionOp::Normalizer> resolveSourceNormalizers(
   return resolved;
 }
 
+// LinearFusion's validated combination and missing-source policy.
+struct LinearCombination {
+  FusionOp::Combination combination = FusionOp::Combination::SUM;
+  FusionOp::Missing missing = FusionOp::Missing::ZERO;
+  double missingValue = 0;
+};
+
+// missing_value belongs to missing VALUE, which requires it.
+LinearCombination resolveCombination(std::string_view fusionName,
+                                     const luxir::api::LinearFusion& linear) {
+  using Combination = FusionOp::Combination;
+  using Missing = FusionOp::Missing;
+  auto fail = [&](const std::string& msg) {
+    throw std::runtime_error(fusionPrefix(fusionName) + "linear" + msg);
+  };
+  LinearCombination resolved{linear.combination, linear.missing, 0};
+  if ((int)resolved.combination < (int)Combination::SUM
+      || (int)resolved.combination > (int)Combination::HARMONIC_MEAN) {
+    fail(" has unsupported combination " + std::to_string((int)resolved.combination));
+  }
+  if ((int)resolved.missing < (int)Missing::ZERO || (int)resolved.missing > (int)Missing::VALUE) {
+    fail(" has unsupported missing " + std::to_string((int)resolved.missing));
+  }
+  if (resolved.missing == Missing::VALUE) {
+    if (!linear.missing_value.has_value()) fail(": missing value requires missing_value");
+    resolved.missingValue = *linear.missing_value;
+    if (!std::isfinite(resolved.missingValue)
+        || std::abs(resolved.missingValue) > (double)std::numeric_limits<float>::max()) {
+      fail(": missing_value must be finite and within float range");
+    }
+  } else if (linear.missing_value.has_value()) {
+    fail(": missing_value applies only to missing value");
+  }
+  return resolved;
+}
+
 // Also used before ops are constructed: domains and selections belong to the
 // child's options even though its parent pointer does not exist yet.
 struct OpParseContext {
@@ -2669,8 +2705,14 @@ public:
     for (const auto& entry : sourceEntries) sourceNames.push_back(entry.first);
     auto weights = resolveSourceWeights(name, fusionProto.weights, sourceNames);
     std::vector<FusionOp::Normalizer> normalizers;
+    LinearCombination combination;
     if (const auto* linear = std::get_if<luxir::api::LinearFusion>(&fusionProto.method)) {
       normalizers = resolveSourceNormalizers(name, *linear, sourceNames);
+      combination = resolveCombination(name, *linear);
+    }
+    if (fusionProto.explain_sources && fusionProto.row_ops.contains(FusionOp::SOURCES_COLUMN)) {
+      throw std::runtime_error(fusionPrefix(name) + "row_ops '"
+          + std::string(FusionOp::SOURCES_COLUMN) + "' conflicts with explain_sources");
     }
 
     // Build each source as a full TopDocsReq, wired to deliver its merged
@@ -2740,6 +2782,9 @@ public:
       method, rrfK);
     req.addMaterializationStep(*fusion);
     fusion->sourceNormalizers = std::move(sourceNormalizers);
+    fusion->combination = combination.combination;
+    fusion->missing = combination.missing;
+    fusion->missingValue = combination.missingValue;
 
     fusion->collapse = collapse;
     if (collapse && !fusionProto.collapse->head_sort.empty()) {

@@ -336,8 +336,11 @@ Anywhere a query goes, it can be a structured object or an expression string.
   The output pipes straight back into NDJSON ingest.
 - Hybrid fusion: weighted reciprocal rank fusion, or weighted linear fusion
   of normalized scores (min-max, L1, L2, max, z-score, DBSF, fixed bounds,
-  sigmoid, or raw, set per source), over named sources with shared and
-  per-source filters, `limit` and `offset` over the fused list, and facets and
+  sigmoid, or raw, set per source) combined by sum, CombMNZ, CombANZ, max,
+  min, median, or the arithmetic, geometric or harmonic mean, with a choice
+  of what a source that missed a document contributes, over named sources
+  with shared and per-source filters, `limit` and `offset` over the fused
+  list, per-hit per-source scores and ranks on request, and facets and
   metrics over the fused candidate set.
 - A warnings channel: declared degradations (a clamped fuzzy distance,
   truncated fuzzy expansions, a skipped calendar bucket) carry a code and a message in the response instead

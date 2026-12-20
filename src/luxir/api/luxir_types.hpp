@@ -113,6 +113,11 @@ enum class Kind {
 }
 namespace LinearFusion_ {
 enum class Normalization { MIN_MAX = 0, NONE = 1, L2 = 2, L1 = 3, MAX = 4, Z_SCORE = 5, DBSF = 6, FIXED = 7, SIGMOID = 8 };
+enum class Combination {
+  SUM = 0, MNZ = 1, ANZ = 2, MAXIMUM = 3, MINIMUM = 4, MEDIAN = 5,
+  ARITHMETIC_MEAN = 6, GEOMETRIC_MEAN = 7, HARMONIC_MEAN = 8
+};
+enum class Missing { ZERO = 0, SKIP = 1, VALUE = 2 };
 }
 namespace Collapse_ { enum class MissingPolicy { EXPAND = 0, GROUP = 1, DROP = 2 }; }
 namespace FieldFacet_ { enum class CountUnit { DOCS = 0, GROUPS = 1 }; }
@@ -174,12 +179,17 @@ struct SourceNormalization {
 };
 struct LinearFusion {
   using Normalization = luxir::api::LinearFusion_::Normalization;
+  using Combination = luxir::api::LinearFusion_::Combination;
+  using Missing = luxir::api::LinearFusion_::Missing;
   std::optional<double> min;
   std::optional<double> max;
   std::optional<double> scale;
   std::optional<double> midpoint;
+  std::optional<double> missing_value;
   map_view<std::string_view, ::hpp_proto::indirect_view<SourceNormalization>> per_source;
   Normalization normalization = Normalization::MIN_MAX;
+  Combination combination = Combination::SUM;
+  Missing missing = Missing::ZERO;
 };
 struct CalendarGap {
   using Unit = luxir::api::CalendarGap_::Unit;
@@ -1313,6 +1323,7 @@ struct Fusion {                                                  // needs TopDoc
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> decorate;
   bool get_matched_queries = false;
   bool include_named_queries_score = false;
+  bool explain_sources = false;
 };
 struct Domain {
   std::optional<std::string_view> from_match;

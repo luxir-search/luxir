@@ -731,8 +731,8 @@ request.
 ### Linear fusion
 
 `linear` combines the sources' scores instead of their ranks. Each source's
-scores are normalized over its ranked list, then summed with the source
-weights:
+scores are normalized over its ranked list, then, by default, summed with the
+source weights (see [Combinations](#combinations) for the alternatives):
 
 ```text
 fused(d) = sum over sources s of weight_s * normalized_s(d)
@@ -845,7 +845,8 @@ OpenSearch's `z_score` and Qdrant's distribution-based score fusion (DBSF).
 
 Edge cases common to every normalization:
 
-- A source that did not return a document contributes `0` to it.
+- A source that did not return a document contributes `0` to it, unless
+  `missing` says otherwise (see [Combinations](#combinations)).
 - A source with no documents contributes nothing.
 - List statistics (min, max, norms, mean, standard deviation) cover only
   finite scores; a `NaN` score contributes `0` and the document stays a
@@ -876,6 +877,79 @@ changing source limits. `min_max` is also sensitive to outliers: one extreme
 score compresses the rest of its list; `dbsf` or `z_score` soften that. For
 scores that stay stable across pool sizes and pages, use `fixed`, `sigmoid`,
 or `none` with a per-source `rescore`.
+
+#### Combinations
+
+`linear.combination` sets how a document's per-source values merge into its
+fused score. With `x_s` the normalized score from source `s` (or the missing
+value, below), `w_s` the source weight, and `v_s = w_s * x_s`:
+
+| Combination | Fused score |
+|---|---|
+| `sum` (default) | `sum of v_s` (CombSUM) |
+| `mnz` | `sum of v_s` times the number of sources that returned the document (CombMNZ) |
+| `anz` | `sum of v_s` divided by the number of sources that returned the document (CombANZ) |
+| `maximum` | the largest `v_s` (CombMAX) |
+| `minimum` | the smallest `v_s` (CombMIN) |
+| `median` | the median `v_s`; the mean of the middle two for an even count (CombMED) |
+| `arithmetic_mean` | `sum of v_s / sum of w_s` |
+| `geometric_mean` | `exp(sum of w_s * ln(x_s) / sum of w_s)`; `0` when any `x_s <= 0` |
+| `harmonic_mean` | `sum of w_s / sum of (w_s / x_s)`; `0` when any `x_s <= 0` |
+
+`linear.missing` sets what a source that did not return the document
+contributes before combination:
+
+- `zero` (default): `x_s = 0`, and the source counts in every sum, minimum,
+  median and mean.
+- `skip`: the source is left out of the document's combination, so the means,
+  the minimum and the median cover only the sources that returned it.
+- `value`: `x_s = missing_value`, which is then required (finite, within float
+  range); it is rejected with the other policies.
+
+```json
+"weights": {"lexical": 0.3, "semantic": 0.7},
+"linear": {"combination": "geometric_mean", "missing": "skip"}
+```
+
+Choosing one:
+
+- `sum` is the weighted convex combination above, and `mnz` its classic
+  stronger variant from Fox and Shaw (TREC-2): it multiplies the sum by the
+  number of sources that found the document, rewarding agreement.
+- `maximum` suits "either source is enough", such as an identifier lookup
+  next to semantic search: a perfect match in one source is not diluted by a
+  miss in the other.
+- `minimum` and the geometric and harmonic means reward documents that every
+  source scores well. Under `missing: zero` a document one source did not
+  return gets `0` from `minimum`, `geometric_mean` and `harmonic_mean`, so
+  they act as an intersection; under `skip` they combine whatever sources
+  found the document. A normalized score of exactly `0` (the worst document
+  of a `min_max` list) also zeroes the geometric and harmonic means; `fixed`
+  or `sigmoid` normalization, or `missing: value` with a small positive
+  value, avoids that.
+- `arithmetic_mean`, `geometric_mean` and `harmonic_mean` are OpenSearch's
+  normalization-processor combination techniques with the same weighted
+  formulas. OpenSearch leaves out sources that did not return the document,
+  which is `missing: skip` here; it also skips a normalized score of `0` in
+  the geometric and harmonic means, where Luxir returns `0`.
+
+#### Per-source evidence
+
+`explain_sources: true` on the fusion adds a `_fusion_sources_` value to every
+returned row, keyed by source name. A source that did not return the
+document maps to `null`; otherwise to its raw `score` (`null` for a
+field-sorted source), its `normalized` score (under `rrf`, `1 / (k + rank)`
+before the weight), and its 1-based `rank` in that source's list:
+
+```json
+"_fusion_sources_": {
+  "lexical": {"score": 12.7, "normalized": 1.0, "rank": 1},
+  "semantic": null
+}
+```
+
+It is off by default. A `row_ops` entry named `_fusion_sources_` conflicts
+with it and rejects the request.
 
 ## Approximate search
 

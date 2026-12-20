@@ -1420,6 +1420,7 @@ Required fusion method: exactly one.
 | <a id="field-luxir.fusion.weights"></a>[`weights`](#field-luxir.fusion.weights) | 16 | map&lt;`string`, `double`&gt; | map | Per-source weights keyed by source name, used by the fusion method. A source without an entry has weight 1. Weights must be finite, &gt;= 0, and within float range, every key must name a source, and at least one source must have a weight &gt; 0. A zero weight disables its source: it is not executed and its documents do not enter the fused list, found, or the ops domain. |
 | <a id="field-luxir.fusion.get_matched_queries"></a>[`get_matched_queries`](#field-luxir.fusion.get_matched_queries) | 18 | `bool` | singular | As TopDocs.get\_matched\_queries, over the named clauses of every source (and fusion filters): a fused document lists the names it matches in any source. Per-source get\_matched\_queries is ignored. |
 | <a id="field-luxir.fusion.include_named_queries_score"></a>[`include_named_queries_score`](#field-luxir.fusion.include_named_queries_score) | 19 | `bool` | singular | as TopDocs.include\_named\_queries\_score |
+| <a id="field-luxir.fusion.explain_sources"></a>[`explain_sources`](#field-luxir.fusion.explain_sources) | 29 | `bool` | singular | Return each fused row's per-source evidence in the \_fusion\_sources\_ column: a map keyed by source name whose value is null when the source did not return the document, and otherwise a map of score (the source's raw score; null for a field-sorted source), normalized (linear: the normalized score; rrf: 1 / (k + rank), before the weight) and rank (the 1-based rank in the source's ranked list). |
 
 <a id="message-luxir.fuzzyquery"></a>
 
@@ -1802,13 +1803,16 @@ Search effort for IVF indexes.
 
 ### luxir.LinearFusion
 
-Weighted linear fusion of normalized scores: fused\_score(d) = sum over sources s of weight\_s \* normalized\_s(d), where weight\_s comes from Fusion.weights and sources without d contribute nothing. Each source's scores are normalized over its ranked list after merging across segments. Sources must rank by relevance score: a source with a sort other than score descending (optionally followed by \_docid\_ ascending) is rejected.<br><br>normalization and its parameters apply to every source; per\_source replaces them for the named sources. In every normalization a NaN score contributes 0 (the document stays a candidate) and statistics cover only finite scores.
+Weighted linear fusion of normalized scores. Each source's scores are normalized over its ranked list after merging across segments, then combined per document by \`combination\`; the default, SUM, is fused\_score(d) = sum over sources s of weight\_s \* normalized\_s(d), where weight\_s comes from Fusion.weights. \`missing\` sets what a source that did not return d contributes (by default 0). Sources must rank by relevance score: a source with a sort other than score descending (optionally followed by \_docid\_ ascending) is rejected.<br><br>normalization and its parameters apply to every source; per\_source replaces them for the named sources. In every normalization a NaN score contributes 0 (the document stays a candidate) and statistics cover only finite scores.
 
 [Source](../../protos/luxir_types.proto)
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
 | <a id="field-luxir.linearfusion.normalization"></a>[`normalization`](#field-luxir.linearfusion.normalization) | 1 | [`LinearFusion.Normalization`](#enum-luxir.linearfusion.normalization) | singular | unset selects MIN\_MAX |
+| <a id="field-luxir.linearfusion.combination"></a>[`combination`](#field-luxir.linearfusion.combination) | 7 | [`LinearFusion.Combination`](#enum-luxir.linearfusion.combination) | singular | unset selects SUM |
+| <a id="field-luxir.linearfusion.missing"></a>[`missing`](#field-luxir.linearfusion.missing) | 8 | [`LinearFusion.Missing`](#enum-luxir.linearfusion.missing) | singular | unset selects ZERO |
+| <a id="field-luxir.linearfusion.missing_value"></a>[`missing_value`](#field-luxir.linearfusion.missing_value) | 9 | `double` | optional | The VALUE contribution, required with VALUE and rejected otherwise: finite and within float range. |
 | <a id="field-luxir.linearfusion.min"></a>[`min`](#field-luxir.linearfusion.min) | 2 | `double` | optional | FIXED bounds, both required with FIXED and rejected otherwise: finite, within float range, and max &gt; min.<br><br>FIXED lower bound |
 | <a id="field-luxir.linearfusion.max"></a>[`max`](#field-luxir.linearfusion.max) | 3 | `double` | optional | FIXED upper bound |
 | <a id="field-luxir.linearfusion.scale"></a>[`scale`](#field-luxir.linearfusion.scale) | 4 | `double` | optional | SIGMOID parameters, rejected with other normalizations.<br><br>SIGMOID: finite and &gt; 0; unset selects 1 |
@@ -3520,6 +3524,8 @@ Matches an entire indexed term. \`\*\` matches any bytes, \`?\` matches one code
 - [`FieldFacet.CountUnit`](#enum-luxir.fieldfacet.countunit)
 - [`FuzzyRewrite`](#enum-luxir.fuzzyrewrite)
 - [`GroupComponent.Type`](#enum-luxir.groupcomponent.type)
+- [`LinearFusion.Combination`](#enum-luxir.linearfusion.combination)
+- [`LinearFusion.Missing`](#enum-luxir.linearfusion.missing)
 - [`LinearFusion.Normalization`](#enum-luxir.linearfusion.normalization)
 - [`Match.Operator`](#enum-luxir.match.operator)
 - [`MultiMatchQuery.Mode`](#enum-luxir.multimatchquery.mode)
@@ -3753,6 +3759,40 @@ How a fuzzy query turns its expanded terms into the query that runs. Edit distan
 | <a id="value-luxir.groupcomponent.type.boolean"></a>[`BOOLEAN`](#value-luxir.groupcomponent.type.boolean) | 4 |  |
 | <a id="value-luxir.groupcomponent.type.decimal"></a>[`DECIMAL`](#value-luxir.groupcomponent.type.decimal) | 5 |  |
 | <a id="value-luxir.groupcomponent.type.ip"></a>[`IP`](#value-luxir.groupcomponent.type.ip) | 6 |  |
+
+<a id="enum-luxir.linearfusion.combination"></a>
+
+### luxir.LinearFusion.Combination
+
+How each document's per-source values combine into its fused score. x\_s is the normalized score of source s (or the missing value), w\_s its weight, v\_s = w\_s \* x\_s, and the sums run over the counted sources: every source, or with missing SKIP only those that returned the document. n is the number of sources that returned the document.
+
+[Source](../../protos/luxir_types.proto)
+
+| Value | Number | Description |
+|---|---|---|
+| <a id="value-luxir.linearfusion.combination.sum"></a>[`SUM`](#value-luxir.linearfusion.combination.sum) | 0 | sum of v\_s (CombSUM) |
+| <a id="value-luxir.linearfusion.combination.mnz"></a>[`MNZ`](#value-luxir.linearfusion.combination.mnz) | 1 | sum of v\_s times n (CombMNZ) |
+| <a id="value-luxir.linearfusion.combination.anz"></a>[`ANZ`](#value-luxir.linearfusion.combination.anz) | 2 | sum of v\_s divided by n (CombANZ) |
+| <a id="value-luxir.linearfusion.combination.maximum"></a>[`MAXIMUM`](#value-luxir.linearfusion.combination.maximum) | 3 | largest v\_s (CombMAX) |
+| <a id="value-luxir.linearfusion.combination.minimum"></a>[`MINIMUM`](#value-luxir.linearfusion.combination.minimum) | 4 | smallest v\_s (CombMIN) |
+| <a id="value-luxir.linearfusion.combination.median"></a>[`MEDIAN`](#value-luxir.linearfusion.combination.median) | 5 | median v\_s; the mean of the middle two for an even count (CombMED) |
+| <a id="value-luxir.linearfusion.combination.arithmetic_mean"></a>[`ARITHMETIC_MEAN`](#value-luxir.linearfusion.combination.arithmetic_mean) | 6 | sum of v\_s / sum of w\_s |
+| <a id="value-luxir.linearfusion.combination.geometric_mean"></a>[`GEOMETRIC_MEAN`](#value-luxir.linearfusion.combination.geometric_mean) | 7 | exp(sum of w\_s \* ln(x\_s) / sum of w\_s); 0 when any counted x\_s &lt;= 0 |
+| <a id="value-luxir.linearfusion.combination.harmonic_mean"></a>[`HARMONIC_MEAN`](#value-luxir.linearfusion.combination.harmonic_mean) | 8 | sum of w\_s / sum of (w\_s / x\_s); 0 when any counted x\_s &lt;= 0 |
+
+<a id="enum-luxir.linearfusion.missing"></a>
+
+### luxir.LinearFusion.Missing
+
+What a source that did not return a document contributes before combination.
+
+[Source](../../protos/luxir_types.proto)
+
+| Value | Number | Description |
+|---|---|---|
+| <a id="value-luxir.linearfusion.missing.zero"></a>[`ZERO`](#value-luxir.linearfusion.missing.zero) | 0 | x\_s = 0: the geometric and harmonic means are then 0 |
+| <a id="value-luxir.linearfusion.missing.skip"></a>[`SKIP`](#value-luxir.linearfusion.missing.skip) | 1 | the source is left out of the document's combination |
+| <a id="value-luxir.linearfusion.missing.value"></a>[`VALUE`](#value-luxir.linearfusion.missing.value) | 2 | x\_s = missing\_value |
 
 <a id="enum-luxir.linearfusion.normalization"></a>
 

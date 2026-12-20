@@ -1595,6 +1595,8 @@ struct from<JSON, luxir::api::Fusion> {
             util::from_json<O>(value.get_matched_queries, ctx, vit, vend);
           } else if (key == "include_named_queries_score") {
             util::from_json<O>(value.include_named_queries_score, ctx, vit, vend);
+          } else if (key == "explain_sources") {
+            util::from_json<O>(value.explain_sources, ctx, vit, vend);
           } else if (key == "fields") {
             decltype(auto) fields = ::hpp_proto::detail::as_modifiable(ctx, value.fields);
             glz::util::parse_repeated<O>(false, fields, ctx, vit, vend);

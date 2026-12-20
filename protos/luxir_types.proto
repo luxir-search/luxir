@@ -318,6 +318,14 @@ message Fusion {
   // source. Per-source get_matched_queries is ignored.
   bool get_matched_queries = 18;
   bool include_named_queries_score = 19; // as TopDocs.include_named_queries_score
+
+  // Return each fused row's per-source evidence in the _fusion_sources_
+  // column: a map keyed by source name whose value is null when the source
+  // did not return the document, and otherwise a map of score (the source's
+  // raw score; null for a field-sorted source), normalized (linear: the
+  // normalized score; rrf: 1 / (k + rank), before the weight) and rank (the
+  // 1-based rank in the source's ranked list).
+  bool explain_sources = 29;
 }
 
 // Reciprocal Rank Fusion: fused_score(d) = sum over sources s of
@@ -328,10 +336,12 @@ message RrfFusion {
   optional int32 k = 1;  // rank-smoothing constant, >= 0; unset selects 60
 }
 
-// Weighted linear fusion of normalized scores: fused_score(d) = sum over
-// sources s of weight_s * normalized_s(d), where weight_s comes from
-// Fusion.weights and sources without d contribute nothing. Each source's
-// scores are normalized over its ranked list after merging across segments.
+// Weighted linear fusion of normalized scores. Each source's scores are
+// normalized over its ranked list after merging across segments, then
+// combined per document by `combination`; the default, SUM, is
+// fused_score(d) = sum over sources s of weight_s * normalized_s(d), where
+// weight_s comes from Fusion.weights. `missing` sets what a source that did
+// not return d contributes (by default 0).
 // Sources must rank by relevance score: a source with a sort other than
 // score descending (optionally followed by _docid_ ascending) is rejected.
 //
@@ -381,7 +391,38 @@ message LinearFusion {
     // document. +inf normalizes to 1 and -inf to 0.
     SIGMOID = 8;
   }
+  // How each document's per-source values combine into its fused score.
+  // x_s is the normalized score of source s (or the missing value), w_s its
+  // weight, v_s = w_s * x_s, and the sums run over the counted sources: every
+  // source, or with missing SKIP only those that returned the document. n is
+  // the number of sources that returned the document.
+  enum Combination {
+    SUM = 0;             // sum of v_s (CombSUM)
+    MNZ = 1;             // sum of v_s times n (CombMNZ)
+    ANZ = 2;             // sum of v_s divided by n (CombANZ)
+    MAXIMUM = 3;         // largest v_s (CombMAX)
+    MINIMUM = 4;         // smallest v_s (CombMIN)
+    MEDIAN = 5;          // median v_s; the mean of the middle two for an even count (CombMED)
+    // sum of v_s / sum of w_s
+    ARITHMETIC_MEAN = 6;
+    // exp(sum of w_s * ln(x_s) / sum of w_s); 0 when any counted x_s <= 0
+    GEOMETRIC_MEAN = 7;
+    // sum of w_s / sum of (w_s / x_s); 0 when any counted x_s <= 0
+    HARMONIC_MEAN = 8;
+  }
+  // What a source that did not return a document contributes before
+  // combination.
+  enum Missing {
+    ZERO = 0;   // x_s = 0: the geometric and harmonic means are then 0
+    SKIP = 1;   // the source is left out of the document's combination
+    VALUE = 2;  // x_s = missing_value
+  }
   Normalization normalization = 1;  // unset selects MIN_MAX
+  Combination combination = 7;      // unset selects SUM
+  Missing missing = 8;              // unset selects ZERO
+  // The VALUE contribution, required with VALUE and rejected otherwise:
+  // finite and within float range.
+  optional double missing_value = 9;
   // FIXED bounds, both required with FIXED and rejected otherwise: finite,
   // within float range, and max > min.
   optional double min = 2;  // FIXED lower bound

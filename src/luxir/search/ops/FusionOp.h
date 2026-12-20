@@ -29,18 +29,24 @@ namespace luxir {
 
 // Hybrid-search fusion: runs N named source queries (each a full TopDocs)
 // across all segments and merges their per-source ranked lists into one
-// fused list.  Two methods, both weighted per source (sources without d
-// contribute nothing):
+// fused list.  Two methods, both weighted per source:
 //  - Reciprocal Rank Fusion: fused_score(d) = sum over sources s of
 //    weight_s / (k + rank_s(d)), where rank_s(d) is d's 1-based rank in
-//    source s's ranked output.  k defaults to 60.
-//  - Linear: fused_score(d) = sum over sources s of
-//    weight_s * normalized_s(d), where normalized_s rescales source s's
-//    scores over its merged ranked list with that source's Normalizer (see
-//    normalize).  Sources rank by relevance score; the parser rejects
-//    field-sorted sources.
+//    source s's ranked output (sources without d contribute nothing).  k
+//    defaults to 60.
+//  - Linear: normalized_s rescales source s's scores over its merged ranked
+//    list with that source's Normalizer (see normalize), and `combination`
+//    merges each document's weighted per-source values (see combine); the
+//    default sums them: fused_score(d) = sum over sources s of
+//    weight_s * normalized_s(d).  `missing` sets what a source that did not
+//    return d contributes.  Sources rank by relevance score; the parser
+//    rejects field-sorted sources.
 // Weights default to 1.  The parser resolves Fusion.weights by name and
 // drops zero-weight sources, so every source here has a weight > 0.
+//
+// Fusion keeps every source's evidence per fused document (raw score,
+// normalized score, rank; see Calc::SourceCell), which explain_sources
+// returns per hit.
 //
 // Each source is a child TopDocsReq with its rankingSink wired to deliver
 // the merged top-K back here.  This means TopDocsReq's per-segment
@@ -63,6 +69,11 @@ class FusionOp : public SearchOp {
 public:
   enum class Method { RRF, LINEAR };
   using Normalization = api::LinearFusion_::Normalization;
+  using Combination = api::LinearFusion_::Combination;
+  using Missing = api::LinearFusion_::Missing;
+
+  // Column that explain_sources adds to the fused rows.
+  static constexpr std::string_view SOURCES_COLUMN = "_fusion_sources_";
 
   // One source's linear-fusion score normalization, validated by the parser.
   struct Normalizer {
@@ -79,6 +90,11 @@ public:
   std::vector<double> sourceWeights;
   // Linear fusion normalizer per source, parallel to `sources`; empty for RRF.
   std::vector<Normalizer> sourceNormalizers;
+  // Linear only: how per-source values combine, and what a source that did
+  // not return a document contributes (missingValue, unless SKIP).
+  Combination combination = Combination::SUM;
+  Missing missing = Missing::ZERO;
+  double missingValue = 0;
   int64_t topCount; // Collection depth (offset + page size, capped by maxDoc).
   std::span<ParsedFilter> filters;  // shared fusion-level filters
   std::span<Query::Weight*> filterWeights;
@@ -276,6 +292,70 @@ public:
     }
   }
 
+  // One counted source of a document under linear fusion: its weight and
+  // its normalized score (or the missing value).
+  struct CombineTerm {
+    double weight;
+    double value;
+  };
+
+  // Combine one document's counted sources, in source order, into its fused
+  // score; `found` is how many sources returned the document.  Arithmetic
+  // is in double: a weight and a value are finite floats, so no product or
+  // sum leaves the double range.  MEDIAN reorders `terms`.
+  static double combine(Combination combination, std::span<CombineTerm> terms, int32_t found) {
+    if (terms.empty()) return 0;
+    double sum = 0, weights = 0;
+    switch (combination) {
+      case Combination::SUM:
+      case Combination::MNZ:
+      case Combination::ANZ:
+        for (const auto& t : terms) sum += t.weight * t.value;
+        if (combination == Combination::MNZ) return sum * (double)found;
+        if (combination == Combination::ANZ) return found > 0 ? sum / (double)found : 0;
+        return sum;
+      case Combination::MAXIMUM:
+      case Combination::MINIMUM: {
+        double best = terms[0].weight * terms[0].value;
+        for (const auto& t : terms.subspan(1)) {
+          double v = t.weight * t.value;
+          best = combination == Combination::MAXIMUM ? std::max(best, v) : std::min(best, v);
+        }
+        return best;
+      }
+      case Combination::MEDIAN: {
+        for (auto& t : terms) t.value *= t.weight;
+        std::sort(terms.begin(), terms.end(),
+                  [](const CombineTerm& a, const CombineTerm& b) { return a.value < b.value; });
+        size_t mid = terms.size() / 2;
+        return terms.size() % 2 != 0 ? terms[mid].value : (terms[mid - 1].value + terms[mid].value) / 2;
+      }
+      case Combination::ARITHMETIC_MEAN:
+        for (const auto& t : terms) {
+          sum += t.weight * t.value;
+          weights += t.weight;
+        }
+        return sum / weights;
+      case Combination::GEOMETRIC_MEAN:
+        // A zero (or negative) factor makes the weighted product 0.
+        for (const auto& t : terms) {
+          if (!(t.value > 0)) return 0;
+          sum += t.weight * std::log(t.value);
+          weights += t.weight;
+        }
+        return std::exp(sum / weights);
+      case Combination::HARMONIC_MEAN:
+        // As the value tends to 0 its reciprocal dominates and the mean tends to 0.
+        for (const auto& t : terms) {
+          if (!(t.value > 0)) return 0;
+          sum += t.weight / t.value;
+          weights += t.weight;
+        }
+        return weights / sum;
+    }
+    return 0;
+  }
+
   // Largest finite |score|, 0 without one.
   static double finiteMaxAbs(std::span<const float> scores) {
     double peak = 0;
@@ -340,6 +420,19 @@ public:
 
   class Calc : public SearchOp::Calculator {
   public:
+    struct SegdocHash {
+      size_t operator()(const segdoc& d) const noexcept {
+        return std::hash<int64_t>{}(std::bit_cast<int64_t>(d));
+      }
+    };
+
+    // One source's evidence for one fused document.
+    struct SourceCell {
+      float raw = 0;         // the source's score; NaN for a field-sorted source
+      float normalized = 0;  // linear: normalized score; RRF: 1 / (k + rank)
+      int32_t rank = 0;      // 1-based rank in the source's list; 0 = not returned
+    };
+
     // One sub-calc per source TopDocsReq.  Each is a TopDocsReq::Calc that
     // collects across all segments and ultimately fires its rankingSink,
     // delivering its merged collector to this Calc.
@@ -352,6 +445,13 @@ public:
     // Fused (segdoc, fused score) list, sorted; backs the emitter's
     // getDoc/getScore callbacks, which can outlive doFusion (paused emitter).
     std::vector<std::pair<segdoc, float>> fusedList;
+    // The source union, one row per document in first-seen order: rowDocs
+    // holds the document, cells its op.sources.size() SourceCells (row-major),
+    // and rowOf maps a document back to its row.  Kept with fusedList: the
+    // explain_sources column reads them while the emitter streams.
+    std::vector<segdoc> rowDocs;
+    std::vector<SourceCell> cells;
+    boost::unordered_flat_map<segdoc, uint32_t, SegdocHash> rowOf;
 
     // Shared filter DocSet per segment, kept alive until fusion emits.
     std::vector<DomainHandle> segFilters;
@@ -544,12 +644,6 @@ public:
       }
     }
 
-    struct SegdocHash {
-      size_t operator()(const segdoc& d) const noexcept {
-        return std::hash<int64_t>{}(std::bit_cast<int64_t>(d));
-      }
-    };
-
     // Fuse the per-source ranked lists, then emit a fused DocList via the
     // shared streaming emitter.
     virtual void doFusion() { doFusionImpl<false>(); }
@@ -566,43 +660,46 @@ public:
     void doFusionImpl() {
       auto& op = thisOp();
 
-      // Accumulate fused scores by segdoc, one source at a time.  Each
-      // delivered collector has already merged every segment, so linear
-      // fusion normalizes over the source's whole ranked list.  Every listed
-      // doc enters `fused`, even with a zero contribution, so the candidate
-      // set (found and the ops domain) is the union of the source lists for
-      // every method.  A possible opt-in on fusion.collapse could instead fuse
-      // each source's best rank per group, giving a product credit when its
-      // text and vector matches land on different variants.
-      // Sums are kept in double and narrowed once below: a weight and a
-      // normalized score are finite floats, so no product or sum of them
-      // leaves the double range.
-      boost::unordered_flat_map<segdoc, double, SegdocHash> fused;
-      auto addRanks = [&](const auto& ranked, double weight) {
-        for (int32_t rank = 0; rank < (int32_t)ranked.size(); rank++) {
-          // 1-based rank; weighted RRF: weight / (k + rank).
-          fused[ranked[rank].doc] += weight / (double)((int64_t)op.rrfK + rank + 1);
+      // Record every source's evidence per document of the union, one source
+      // at a time.  Each delivered collector has already merged every
+      // segment, so linear fusion normalizes over the source's whole ranked
+      // list.  Every listed doc gets a row, even with a zero contribution, so
+      // the candidate set (found and the ops domain) is the union of the
+      // source lists for every method.  A possible opt-in on fusion.collapse
+      // could instead fuse each source's best rank per group, giving a product
+      // credit when its text and vector matches land on different variants.
+      size_t numSources = op.sources.size();
+      std::vector<float> normalized;
+      auto addSource = [&](size_t source, const auto& ranked, bool scored) {
+        if (op.method == Method::LINEAR) {
+          normalized.clear();
+          for (const auto& entry : ranked) normalized.push_back(entry.score);
+          normalize(op.sourceNormalizers[source], normalized);
+        }
+        for (size_t i = 0; i < ranked.size(); i++) {
+          auto [it, added] = rowOf.try_emplace(ranked[i].doc, (uint32_t)rowDocs.size());
+          if (added) {
+            rowDocs.push_back(ranked[i].doc);
+            cells.resize(cells.size() + numSources);
+          }
+          auto& cell = cells[(size_t)it->second * numSources + source];
+          if (cell.rank != 0) continue;  // listed twice: keep the better rank
+          int32_t rank = (int32_t)i + 1;
+          cell.rank = rank;
+          cell.raw = scored ? ranked[i].score : std::numeric_limits<float>::quiet_NaN();
+          cell.normalized = op.method == Method::LINEAR
+              ? normalized[i] : (float)(1.0 / (double)((int64_t)op.rrfK + rank));
         }
       };
-      std::vector<float> normalized;
-      auto addScores = [&](const auto& scoreDocs, size_t source) {
-        normalized.clear();
-        for (auto& sd : scoreDocs) normalized.push_back(sd.score);
-        normalize(op.sourceNormalizers[source], normalized);
-        double weight = op.sourceWeights[source];
-        for (size_t i = 0; i < scoreDocs.size(); i++) fused[scoreDocs[i].doc] += weight * (double)normalized[i];
-      };
       [[maybe_unused]] std::vector<RankedHead> heads;
-      for (size_t s = 0; s < op.sources.size(); s++) {
+      for (size_t s = 0; s < numSources; s++) {
         auto* mc = deliveredCollectors[s];
         if (mc == nullptr) continue;
-        double weight = op.sourceWeights[s];
         if constexpr (Diverse) {
           if (op.sources[s]->collapse != nullptr || op.sources[s]->diversify != nullptr) {
             heads.clear();
             appendCollapsedSource(*mc, heads);
-            if (op.method == Method::RRF) addRanks(heads, weight);
-            else addScores(heads, s);
+            addSource(s, heads, !mc->useFieldSort);
             continue;
           }
         }
@@ -610,23 +707,48 @@ public:
           // Field-sorted collectors carry no relevance score; only RRF
           // accepts them.
           assert(op.method == Method::RRF);
-          addRanks(mc->fieldCollector->sort(), weight);
-        } else if (op.method == Method::RRF) {
-          addRanks(mc->scoreCollector->sort(), weight);
+          addSource(s, mc->fieldCollector->sort(), false);
         } else {
-          assert(op.method == Method::LINEAR);
-          addScores(mc->scoreCollector->sort(), s);
+          addSource(s, mc->scoreCollector->sort(), true);
         }
       }
 
+      // Fused scores are kept in double and narrowed once: a weight and a
+      // per-source value are finite floats, so no product or sum of them
+      // leaves the double range.  RRF sums weight / (k + rank) in source
+      // order; linear fusion combines the counted sources in source order.
       // Sort by fused score desc, segdoc asc as a stable tiebreaker.  A Calc
       // member (not a local): the emitter's getDoc/getScore callbacks read it,
       // and a flow-controlled emitter can outlive this function.  Unbounded
       // normalizations (none, z_score) can sum past the float range; the
       // emitted score saturates at the largest finite float of its sign.
       constexpr double big = std::numeric_limits<float>::max();
-      fusedList.reserve(fused.size());
-      for (auto& [d, score] : fused) fusedList.emplace_back(d, (float)std::clamp(score, -big, big));
+      std::vector<CombineTerm> terms;
+      terms.reserve(numSources);
+      fusedList.reserve(rowDocs.size());
+      for (size_t row = 0; row < rowDocs.size(); row++) {
+        const SourceCell* rowCells = &cells[row * numSources];
+        double score = 0;
+        if (op.method == Method::RRF) {
+          for (size_t s = 0; s < numSources; s++) {
+            if (rowCells[s].rank == 0) continue;
+            score += op.sourceWeights[s] / (double)((int64_t)op.rrfK + rowCells[s].rank);
+          }
+        } else {
+          terms.clear();
+          int32_t found = 0;
+          for (size_t s = 0; s < numSources; s++) {
+            if (rowCells[s].rank != 0) {
+              found++;
+              terms.push_back({op.sourceWeights[s], (double)rowCells[s].normalized});
+            } else if (op.missing != Missing::SKIP) {
+              terms.push_back({op.sourceWeights[s], op.missingValue});
+            }
+          }
+          score = combine(op.combination, terms, found);
+        }
+        fusedList.emplace_back(rowDocs[row], (float)std::clamp(score, -big, big));
+      }
       std::sort(fusedList.begin(), fusedList.end(),
                 [](const auto& a, const auto& b) {
                   if (a.second != b.second) return a.second > b.second;
@@ -664,7 +786,7 @@ public:
       });
 
       int64_t numCollected = std::min((int64_t)fusedList.size(), op.topCount);
-      int64_t totalHits = (int64_t)fused.size();
+      int64_t totalHits = (int64_t)rowDocs.size();
       auto getDocList = [this](SearchResponse* resp) -> luxir::api::DocList& {
         return *slotArm<luxir::api::DocList>(resp);
       };
@@ -682,7 +804,50 @@ public:
         op.needsCount(),
         op.fusionProto.get_scores,
         op.fusionProto.document_format,
-        emission, {}, false, false, op.rowColumns(), op.decorators);
+        emission, {}, false, false, rowColumns(), op.decorators);
+    }
+
+    // The op's row-operation columns, plus the explain_sources column when
+    // requested.
+    std::vector<ExtraColumn> rowColumns() {
+      auto columns = op.rowColumns();
+      if (thisOp().fusionProto.explain_sources) {
+        columns.push_back({SOURCES_COLUMN, {},
+            [this](SearchResponse&, std::span<const segdoc> docs, std::span<const uint32_t> rows,
+                   std::span<api::Val> values, RequestMemResource& mr) {
+              explainSources(docs, rows, values, mr);
+            }});
+      }
+      return columns;
+    }
+
+    // Fill values[row] for each of `rows` with docs[row]'s per-source
+    // evidence: a map keyed by source name, null where the source did not
+    // return the document, else {score, normalized, rank}.
+    void explainSources(std::span<const segdoc> docs, std::span<const uint32_t> rows,
+                        std::span<api::Val> values, std::pmr::memory_resource& mr) {
+      auto& op = thisOp();
+      size_t numSources = op.sources.size();
+      for (uint32_t row : rows) {
+        auto found = rowOf.find(docs[row]);
+        if (found == rowOf.end()) continue;
+        auto& perSource = values[row].kind.emplace<api::Map>();
+        const SourceCell* cell = &cells[(size_t)found->second * numSources];
+        for (size_t s = 0; s < numSources; s++, cell++) {
+          auto* entry = build::mapSlot<api::Val>(perSource.fields, numSources,
+              build::arenaStr(mr, op.sources[s]->name), mr);
+          if (cell->rank == 0) {
+            entry->kind = google::protobuf::NullValue::NULL_VALUE;
+            continue;
+          }
+          auto& detail = entry->kind.emplace<api::Map>();
+          auto* raw = build::mapSlot<api::Val>(detail.fields, 3, "score", mr);
+          if (std::isnan(cell->raw)) raw->kind = google::protobuf::NullValue::NULL_VALUE;
+          else raw->kind = cell->raw;
+          build::mapSlot<api::Val>(detail.fields, 3, "normalized", mr)->kind = cell->normalized;
+          build::mapSlot<api::Val>(detail.fields, 3, "rank", mr)->kind = (int64_t)cell->rank;
+        }
+      }
     }
   };
 
@@ -704,16 +869,23 @@ public:
   bool canEmitAsBucketChild() const override { return true; }
 
   // Sources plus the fusion state retained until the bucket's list is emitted:
-  // the fused (segdoc, score) list can hold the union of every source window.
+  // the fused (segdoc, score) list and the per-source evidence rows can hold
+  // the union of every source window.
   size_t facetBucketResidentBytes() const override {
     size_t bytes = saturatingAdd(
         sizeof(Calc),
         view->segments().size() * 2 * sizeof(DomainHandle));
+    size_t candidates = 0;
     for (auto* source : sources) {
       bytes = saturatingAdd(bytes, source->facetBucketResidentBytes());
-      bytes = saturatingAdd(
-          bytes, (size_t)source->topCount * sizeof(std::pair<segdoc, float>));
+      candidates = saturatingAdd(candidates, (size_t)source->topCount);
     }
+    // Per candidate: its fusedList entry, rowDocs entry, rowOf slot (with
+    // a control byte), and one SourceCell per source.
+    size_t perCandidate = sizeof(std::pair<segdoc, float>) + sizeof(segdoc)
+        + sizeof(std::pair<segdoc, uint32_t>) + 1
+        + sources.size() * sizeof(Calc::SourceCell);
+    bytes = saturatingAdd(bytes, saturatingMultiply(candidates, perCandidate));
     for (const auto& [name, child] : subOps) {
       unused(name);
       bytes = saturatingAdd(bytes, child->facetBucketResidentBytes());
