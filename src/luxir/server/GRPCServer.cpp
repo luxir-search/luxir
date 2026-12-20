@@ -43,6 +43,7 @@
 #include "luxir/util/ErrorLog.h"
 #include "luxir/server/Tls.h"
 #include "RpcStatus.h"
+#include "RequestId.h"
 #include "ProtoUpdateMessage.h"
 #include "Stats.h"
 #include "luxir/schema/Schema.h"
@@ -352,19 +353,23 @@ static grpc::Status grpcStatus(const ErrorInfo& info) {
   return grpc::Status(code, info.message, encodeRpcStatusDetails((int32_t)code, info.message, wire));
 }
 
+// `requestId` is the call's (from metadata), for the failure lines: a message
+// that does not parse has no request_id of its own.
 template <typename Message>
-static bool parseRequest(grpc::ByteBuffer& buf, HppRequestState<Message>& state, std::string_view method) {
+static bool parseRequest(grpc::ByteBuffer& buf, HppRequestState<Message>& state, std::string_view method,
+                         std::string_view requestId) {
   auto grpcStatus = dumpByteBuffer(buf, state.wire);
   buf.Clear(); // state.wire now owns the request; do not retain duplicate transport slices.
   if (!grpcStatus.ok()) {
-    LOG_ERROR("{}: failed to read request ByteBuffer: {}", method, grpcStatus.error_message());
+    LOG_ERROR("{}: failed to read request ByteBuffer: request_id={}: {}", method, requestId,
+              grpcStatus.error_message());
     return false;
   }
 
   const size_t payloadSize = state.wire.size() - luxir::api::PADDED_PROTO_INPUT_BYTES;
   std::span<const std::byte> payload(state.wire.data(), payloadSize);
   if (!luxir::api::decode(state.proto, payload, state.resource)) {
-    LOG_WARN("{}: failed to parse request", method);
+    LOG_WARN("{}: failed to parse request: request_id={}", method, requestId);
     return false;
   }
   return true;
@@ -409,6 +414,9 @@ public:
   grpc::GenericServerContext genericCtx;
   grpc::GenericServerAsyncReaderWriter readerWriter;  // ServerAsyncReaderWriter<ByteBuffer,ByteBuffer>
   grpc::ByteBuffer readBuf;  // incoming raw request bytes
+  // The client's x-request-id metadata, sanitized; set on CONNECT, before any
+  // message is read. A message's own request_id takes precedence over it.
+  std::string requestId;
 
   const MethodEntry* methodEntry = nullptr;  // resolved on CONNECT from the RPC path
 
@@ -706,6 +714,7 @@ public:
   // cancelled.
   void failCurrentException(int32_t finishCount = 1, ErrorContext context = {}) noexcept {
     context.operation = genericCtx.method();
+    if (context.requestId.empty()) context.requestId = requestId;
     logCurrentException(context);
     grpc::Status status;
     try {
@@ -803,11 +812,16 @@ public:
           // re-arm a fresh acceptor before doing any work
           createNew();
           methodEntry = lookupMethod(genericCtx.method());
+          if (auto it = genericCtx.client_metadata().find(grpc::string_ref(
+                  kRequestIdMetadataKey.data(), kRequestIdMetadataKey.size()));
+              it != genericCtx.client_metadata().end()) {
+            requestId = sanitizeRequestId(std::string_view(it->second.data(), it->second.size()));
+          }
           requestMetric.begin(*server.getLuxirNode().metrics, metricActivity(MetricTransport::GRPC,
               methodEntry ? methodEntry->operation : MetricOperation::OTHER));
           if (methodEntry == nullptr) {
             metricError(ErrorKind::NOT_FOUND);
-            LOG_WARN("gRPC: no handler for method '{}'", genericCtx.method());
+            LOG_WARN("gRPC: no handler for method '{}' request_id={}", genericCtx.method(), requestId);
             readsDone = true;
             finishSent = true;
             readerWriter.Finish(grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "unknown method"), make_tag(FINISH));
@@ -923,6 +937,15 @@ static ErrorContext requestContext(const Request& request) {
   return context;
 }
 
+// A message without its own request_id takes the call's (x-request-id
+// metadata), so the engine's log lines, its in-flight entry and the echo in
+// its responses carry it. A message's own request_id wins.
+template <class Message>
+static void adoptCallRequestId(const GenericCallData& call, HppRequestState<Message>& state) {
+  if (state.proto.request_id.empty() && !call.requestId.empty())
+    state.proto.request_id = api::build::arenaStr(state.resource, call.requestId);
+}
+
 // Unary handlers run after request parsing, so an unclassified exception is
 // the engine's; the request-class failures they meet (collection resolution,
 // schema validation, read-only storage) are typed.
@@ -930,6 +953,7 @@ static void finishWithException(GenericCallData& call, const std::exception& e,
                                 ErrorContext context = {}) {
   auto info = classifyException(e, ErrorKind::INTERNAL);
   context.operation = call.genericCtx.method();
+  if (context.requestId.empty()) context.requestId = call.requestId;
   logError(info, context);
   finishWithError(call, info);
 }
@@ -1058,10 +1082,11 @@ static void handleSearch(GenericCallData& call, grpc::ByteBuffer& readBuf) {
   auto startTime = std::chrono::steady_clock::now();
   OwnedArena arena(createArena(), releaseArena);
   auto requestState = std::make_unique<HppRequestState<SearchReqProto>>();
-  if (!parseRequest(readBuf, *requestState, "Search")) {
+  if (!parseRequest(readBuf, *requestState, "Search", call.requestId)) {
     finishWithError(call, ErrorInfo::of(ErrorKind::INVALID_REQUEST, "Search: malformed request"));
     return;
   }
+  adoptCallRequestId(call, *requestState);
   if (requestState->proto.response_format == luxir::api::ResponseFormat::DOCS) {
     // Doc-line framing is an HTTP/NDJSON concept; gRPC responses are already
     // framed DocList messages.
@@ -1076,10 +1101,11 @@ static void handleSearch(GenericCallData& call, grpc::ByteBuffer& readBuf) {
 static void handleGet(GenericCallData& call, grpc::ByteBuffer& readBuf) {
   auto startTime = std::chrono::steady_clock::now();
   auto getState = std::make_shared<HppRequestState<luxir::api::GetRequest>>();
-  if (!parseRequest(readBuf, *getState, "Get")) {
+  if (!parseRequest(readBuf, *getState, "Get", call.requestId)) {
     finishWithError(call, ErrorInfo::of(ErrorKind::INVALID_REQUEST, "Get: malformed request"));
     return;
   }
+  adoptCallRequestId(call, *getState);  // getAsSearch copies it to the search
   auto requestState = std::make_unique<HppRequestState<SearchReqProto>>();
   try {
     getAsSearch(getState->proto, requestState->proto, requestState->resource);
@@ -1166,6 +1192,9 @@ static void submitUpdate(GenericCallData& call, std::unique_ptr<HppRequestState<
   }
 
   bool counted = false;
+  // The failure line's request_id: a failed submission destroys the message
+  // (and the bytes its request_id views) before the catch below runs.
+  std::string requestId(request->proto.request_id);
   try {
     auto& node = call.server.getLuxirNode();
     if (const auto& commit = request->proto.commit) {
@@ -1189,7 +1218,9 @@ static void submitUpdate(GenericCallData& call, std::unique_ptr<HppRequestState<
       const std::lock_guard<std::mutex> lock(call.mutex);
       call.updatesInFlight--;
     }
-    finishWithException(call, e, request ? requestContext(request->proto) : ErrorContext{});
+    ErrorContext context = request ? requestContext(request->proto) : ErrorContext{};
+    context.requestId = requestId;
+    finishWithException(call, e, context);
   }
 }
 
@@ -1198,17 +1229,19 @@ static InflightRegistry::Entry trackAdmin(GenericCallData& call, std::string_vie
                                           const char* operation) {
   return call.server.getLuxirNode().inflight().track({
       .tenant = tenant.empty() ? CollectionId::kDefaultTenant : tenant, .collection = collection,
-      .operation = operation, .kind = InflightKind::ADMIN, .transport = InflightTransport::GRPC});
+      .requestId = call.requestId, .operation = operation, .kind = InflightKind::ADMIN,
+      .transport = InflightTransport::GRPC});
 }
 
 // Unary Update and streaming UpdateStream share asynchronous completion.
 static void handleUpdate(GenericCallData& call, grpc::ByteBuffer& readBuf) {
   auto startTime = std::chrono::steady_clock::now();
   auto request = std::make_unique<HppRequestState<UpdateReqProto>>();
-  if (!parseRequest(readBuf, *request, "Update")) {
+  if (!parseRequest(readBuf, *request, "Update", call.requestId)) {
     finishWithError(call, ErrorInfo::of(ErrorKind::INVALID_REQUEST, "Update: malformed request"));
     return;
   }
+  adoptCallRequestId(call, *request);
   const auto wireBytes = (int64_t)request->wire.size();
   submitUpdate(call, std::move(request), nullptr, wireBytes, startTime);
 }
@@ -1217,10 +1250,11 @@ static void handleUpdate(GenericCallData& call, grpc::ByteBuffer& readBuf) {
 static void handleDelete(GenericCallData& call, grpc::ByteBuffer& readBuf) {
   auto startTime = std::chrono::steady_clock::now();
   auto deleteState = std::make_shared<HppRequestState<luxir::api::DeleteRequest>>();
-  if (!parseRequest(readBuf, *deleteState, "Delete")) {
+  if (!parseRequest(readBuf, *deleteState, "Delete", call.requestId)) {
     finishWithError(call, ErrorInfo::of(ErrorKind::INVALID_REQUEST, "Delete: malformed request"));
     return;
   }
+  adoptCallRequestId(call, *deleteState);  // deleteAsUpdate copies it to the update
   auto request = std::make_unique<HppRequestState<UpdateReqProto>>();
   try {
     deleteAsUpdate(deleteState->proto, request->proto);
@@ -1254,7 +1288,7 @@ static void respondPublished(GenericCallData& call, std::shared_ptr<State> state
 //   rpc CreateCollection(CreateCollectionRequest) returns (CreateCollectionResponse)  [unary]
 static void handleCreateCollection(GenericCallData& call, grpc::ByteBuffer& readBuf) {
   auto request = std::make_shared<HppRequestState<CreateCollectionReqProto>>();
-  if (!parseRequest(readBuf, *request, "CreateCollection")) {
+  if (!parseRequest(readBuf, *request, "CreateCollection", call.requestId)) {
     finishWithError(call, ErrorInfo::of(ErrorKind::INVALID_REQUEST, "CreateCollection: malformed request"));
     return;
   }
@@ -1291,7 +1325,7 @@ static void handleCreateCollection(GenericCallData& call, grpc::ByteBuffer& read
 //   rpc DeleteCollection(DeleteCollectionRequest) returns (DeleteCollectionResponse)  [unary]
 static void handleDeleteCollection(GenericCallData& call, grpc::ByteBuffer& readBuf) {
   auto request = std::make_shared<HppRequestState<DeleteCollectionReqProto>>();
-  if (!parseRequest(readBuf, *request, "DeleteCollection")) {
+  if (!parseRequest(readBuf, *request, "DeleteCollection", call.requestId)) {
     finishWithError(call, ErrorInfo::of(ErrorKind::INVALID_REQUEST, "DeleteCollection: malformed request"));
     return;
   }
@@ -1320,7 +1354,7 @@ static void handleCollectionNames(GenericCallData& call, grpc::ByteBuffer& readB
   using Response = std::conditional_t<Swap, api::SwapCollectionsResponse, api::RenameCollectionResponse>;
   auto request = std::make_shared<HppRequestState<Request>>();
   constexpr auto method = Swap ? "SwapCollections" : "RenameCollection";
-  if (!parseRequest(readBuf, *request, method)) {
+  if (!parseRequest(readBuf, *request, method, call.requestId)) {
     finishWithError(call, ErrorInfo::of(ErrorKind::INVALID_REQUEST, std::string(method) + ": malformed request"));
     return;
   }
@@ -1349,7 +1383,7 @@ static void handleCollectionNames(GenericCallData& call, grpc::ByteBuffer& readB
 //   rpc SplitCollection(SplitCollectionRequest) returns (SplitCollectionResponse)  [unary]
 static void handleSplitCollection(GenericCallData& call, grpc::ByteBuffer& readBuf) {
   auto request = std::make_shared<HppRequestState<api::SplitCollectionRequest>>();
-  if (!parseRequest(readBuf, *request, "SplitCollection")) {
+  if (!parseRequest(readBuf, *request, "SplitCollection", call.requestId)) {
     finishWithError(call, ErrorInfo::of(ErrorKind::INVALID_REQUEST, "SplitCollection: malformed request"));
     return;
   }
@@ -1371,7 +1405,7 @@ static void handleSplitCollection(GenericCallData& call, grpc::ByteBuffer& readB
 // create the collection: control-executor work, off the completion queue.
 static void handleSetSchema(GenericCallData& call, grpc::ByteBuffer& readBuf) {
   auto request = std::make_shared<HppRequestState<SchemaReqProto>>();
-  if (!parseRequest(readBuf, *request, "SetSchema")) {
+  if (!parseRequest(readBuf, *request, "SetSchema", call.requestId)) {
     finishWithError(call, ErrorInfo::of(ErrorKind::INVALID_REQUEST, "SetSchema: malformed request"));
     return;
   }
@@ -1412,7 +1446,7 @@ static void handleSetSchema(GenericCallData& call, grpc::ByteBuffer& readBuf) {
 //   rpc GetSchema(SchemaRequest) returns (SchemaResponse)  [unary]
 static void handleGetSchema(GenericCallData& call, grpc::ByteBuffer& readBuf) {
   HppRequestState<SchemaReqProto> request;
-  if (!parseRequest(readBuf, request, "GetSchema")) {
+  if (!parseRequest(readBuf, request, "GetSchema", call.requestId)) {
     finishWithError(call, ErrorInfo::of(ErrorKind::INVALID_REQUEST, "GetSchema: malformed request"));
     return;
   }
@@ -1435,7 +1469,7 @@ static void handleGetSchema(GenericCallData& call, grpc::ByteBuffer& readBuf) {
 //   rpc Stats(StatsRequest) returns (StatsResponse)  [unary]
 static void handleStats(GenericCallData& call, grpc::ByteBuffer& readBuf) {
   auto request = std::make_shared<HppRequestState<StatsReqProto>>();
-  if (!parseRequest(readBuf, *request, "Stats")) {
+  if (!parseRequest(readBuf, *request, "Stats", call.requestId)) {
     finishWithError(call, ErrorInfo::of(ErrorKind::INVALID_REQUEST, "Stats: malformed request"));
     return;
   }
@@ -1467,7 +1501,7 @@ static void handleStats(GenericCallData& call, grpc::ByteBuffer& readBuf) {
 //   rpc CacheControl(CacheControlRequest) returns (CacheControlResponse)  [unary]
 static void handleCacheControl(GenericCallData& call, grpc::ByteBuffer& readBuf) {
   auto request = std::make_shared<HppRequestState<CacheControlReqProto>>();
-  if (!parseRequest(readBuf, *request, "CacheControl")) {
+  if (!parseRequest(readBuf, *request, "CacheControl", call.requestId)) {
     finishWithError(call, ErrorInfo::of(ErrorKind::INVALID_REQUEST, "CacheControl: malformed request"));
     return;
   }

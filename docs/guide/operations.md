@@ -966,6 +966,8 @@ collectors:
 
 A failed request logs one line with its `operation` (the HTTP target or gRPC
 method), `tenant`, `collection`, `request_id` and error `code`, where known.
+Over gRPC, a call's `x-request-id` metadata header supplies the `request_id`
+when the message has none (see [gRPC request ids](grpc.md#request-ids)).
 Internal failures are errors; rejected requests and resource limits are
 warnings, rate-limited like the lines below. An internal error's client-facing
 message carries a reference (`internal error (ref ...)`); the line with the

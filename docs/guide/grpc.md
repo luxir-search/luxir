@@ -172,6 +172,20 @@ stays below the limit, or send many messages over `Indexer.UpdateStream`;
 there is no limit on the number of messages in a stream. See
 [Operating Luxir](operations.md#indexing-memory-and-request-limits).
 
+## Request ids
+
+A client can name a call with the `x-request-id` metadata header. Every
+method accepts it, including the administration methods whose messages have
+no `request_id` field. The server keeps at most 128 bytes of printable ASCII
+from it, dropping spaces, quotes, backslashes and any other byte, and logs the
+result as `request_id` on the call's failure lines, its slow-search line and
+its in-flight entry.
+
+A message's own `request_id` wins. A `SearchRequest`, `GetRequest`,
+`UpdateRequest` or `DeleteRequest` that leaves `request_id` empty takes the
+header's value instead, so its responses echo that value too. On a stream,
+each message without its own `request_id` takes the call's header value.
+
 ## Errors
 
 A unary method fails with a gRPC status whose code follows the error's
