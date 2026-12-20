@@ -328,28 +328,38 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
     field_parts::Slice bestDictionary;
     int64_t bestBytes = -1;
     uint64_t bestSegId = 0;
+    // A dictionary only saves training a new one: a segment that cannot be read
+    // for it is skipped, not a reason to fail the open.
+    auto warn = [&](uint64_t id, const std::exception& e) {
+      LOG_WARN("segment {} could not be read for the dictionary of field {}: {}", id, name, e.what());
+    };
     for (const auto& [id, seg] : segInfos) {
-      auto readerCore = getSegmentCore(*seg);
-      for (const auto& space : readerCore->spaces()) {
-        auto* reader = readerCore->spaceReader(space.path);
-        const auto* field = reader->fieldInfo(name);
-        const auto* part = field ? field->stored() : nullptr;
-        if (!part || !part->dictionaryBytes) continue;
-        auto bytes = part->chunksBytes;
-        if (bytes > bestBytes || (bytes == bestBytes && id < bestSegId)) {
-          bestBytes = bytes;
-          bestSegId = id;
-          bestCore = readerCore;
-          bestDictionary = part->dictionary();
+      try {
+        Signal::emit("seedStoredDictionary", seg.get());
+        auto readerCore = getSegmentCore(*seg);
+        for (const auto& space : readerCore->spaces()) {
+          auto* reader = readerCore->spaceReader(space.path);
+          const auto* field = reader->fieldInfo(name);
+          const auto* part = field ? field->stored() : nullptr;
+          if (!part || !part->dictionaryBytes) continue;
+          auto bytes = part->chunksBytes;
+          if (bytes > bestBytes || (bytes == bestBytes && id < bestSegId)) {
+            bestBytes = bytes;
+            bestSegId = id;
+            bestCore = readerCore;
+            bestDictionary = part->dictionary();
+          }
         }
-      }
+      } catch (const std::exception& e) { warn(id, e); }
     }
     if (!bestCore) continue;
-    OperationReadScope reads;
-    auto dictionary = reads.scope.pin(bestCore->part(bestDictionary, PartKind::STORED).whole());
-    if (dictionary.empty()) continue;
-    storedDictionaries.publish(name, *token,
-        std::make_shared<const StoredDictionary>(std::string(dictionary.data(), dictionary.size())));
+    try {
+      OperationReadScope reads;
+      auto dictionary = reads.scope.pin(bestCore->part(bestDictionary, PartKind::STORED).whole());
+      if (dictionary.empty()) continue;
+      storedDictionaries.publish(name, *token,
+          std::make_shared<const StoredDictionary>(std::string(dictionary.data(), dictionary.size())));
+    } catch (const std::exception& e) { warn(bestSegId, e); }
   }
   if (getSchema()->source.enabled) {
     sourceSeedToken = storedDictionaries.token(Postings::SOURCE_RESOURCE, getSchema()->source.dictionaryFormat());

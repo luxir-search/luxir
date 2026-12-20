@@ -1541,6 +1541,26 @@ TEST_F(StoredFieldsTest, registryUnchangedOnFailedSchemaPublication) {
   }
 }
 
+TEST_F(StoredFieldsTest, writerOpensWhenASegmentCannotBeReadForItsDictionary) {
+  RAMDir dir;
+  auto bytes = std::make_shared<const StoredDictionary>(std::string(4096, 'a'));
+  {
+    CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+    IndexWriter iw(snapshots, dictionarySchema());
+    ASSERT_TRUE(publishStoredDictionary(iw, "_stored_", DICT_FORMAT, bytes));
+    addBodySegment(iw, 0, 8);
+  }
+  Signal::listen("seedStoredDictionary", [](void*, void*, void*) -> void* {
+    throw std::runtime_error("injected read failure");
+  });
+  auto cleanup = scope_guard([] { Signal::unlisten("seedStoredDictionary"); });
+  CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+  IndexWriter iw(snapshots);
+  EXPECT_EQ(nullptr, iw.storedDictionaries.lookup("_stored_", DICT_FORMAT));
+  addBodySegment(iw, 8, 8);  // the writer works without it
+  EXPECT_EQ(2u, snapshots.readers.getReader()->segments().size());
+}
+
 TEST_F(StoredFieldsTest, registryReopenUsesLargestLiveChunkRegionThenLowestId) {
   auto a = std::make_shared<const StoredDictionary>(std::string(4096, 'a'));
   auto b = std::make_shared<const StoredDictionary>(std::string(4096, 'b'));
