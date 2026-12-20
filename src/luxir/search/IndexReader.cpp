@@ -9,8 +9,6 @@
 #include "luxir/reader/Postings.h"
 #include "luxir/reader/OwnershipMapper.h"
 #include "luxir/reader/ReaderErrors.h"
-#include "luxir/reader/TestOverlayAuxReader.h"
-#include "luxir/reader/VectorAuxReader.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/schema/SchemaCache.h"
 #include "luxir/store/OperationReadScope.h"
@@ -46,24 +44,6 @@ std::string segmentAuxKey(uint64_t segId, std::string_view name) {
   return key;
 }
 
-std::shared_ptr<AuxReader> openKnownAux(Directory& dir,
-                                        const luxir::api::AuxIndexInfo& info,
-                                        bool missingFileOK, OpenOptions options) {
-  if (info.kind == VectorAuxReader::KIND) {
-    return VectorAuxReader::open(dir, info, missingFileOK, options);
-  }
-  if (info.kind == TestOverlayAuxReader::KIND) {
-    return TestOverlayAuxReader::open(dir, info, missingFileOK, options);
-  }
-  IREADER_DEBUG("Skipping unknown aux kind '{}' for '{}'", info.kind, info.name);
-  return nullptr;
-}
-
-OverlayPolicy overlayPolicyOf(std::string_view kind) {
-  if (kind == TestOverlayAuxReader::KIND) return TestOverlayAuxReader::policyForTests;
-  return OverlayPolicy::REQUIRED;
-}
-
 } // namespace
 
 DomainHandle canonicalLiveDomain(DomainHandle domain) {
@@ -78,13 +58,11 @@ DomainHandle canonicalLiveDomain(DomainHandle domain) {
   return DomainHandle::pinned(&live->docset(), live).scoped(segment);
 }
 
-bool SegmentOverlay::knownKind(std::string_view kind) {
-  return kind == VectorAuxReader::KIND || kind == TestOverlayAuxReader::KIND;
-}
-
 std::shared_ptr<SegmentOverlay> SegmentOverlay::open(Directory& dir, const luxir::api::AuxIndexInfo& entry,
                                                      std::string segment, bool missingFileOK, OpenOptions options) {
-  assert(knownKind(entry.kind));
+  // Callers skip unknown kinds first.
+  const auto* row = findOverlayKind(entry.kind);
+  if (!row) throw std::logic_error(std::format("Unknown overlay kind '{}' for '{}'", entry.kind, entry.name));
   std::vector<std::shared_ptr<InputFile>> files;
   files.reserve(entry.files.size());
   for (const auto& descriptor : entry.files) {
@@ -102,7 +80,7 @@ std::shared_ptr<SegmentOverlay> SegmentOverlay::open(Directory& dir, const luxir
     }
     files.push_back(std::move(file));
   }
-  return std::make_shared<SegmentOverlay>(fromWire(entry), overlayPolicyOf(entry.kind), std::move(segment),
+  return std::make_shared<SegmentOverlay>(fromWire(entry), *row, std::move(segment),
                                           std::move(files));
 }
 
@@ -111,13 +89,9 @@ std::shared_ptr<AuxReader> SegmentOverlay::get() {
     std::pmr::monotonic_buffer_resource arena;
     auto entry = toWire(info, arena);
     try {
-      if (files.size() != 1) {
-        corruptSegment(segment, std::format("overlay '{}': expected 1 file, got {}", info.name, files.size()));
-      }
-      if (info.kind == VectorAuxReader::KIND) return VectorAuxReader::open(files.front(), entry, segment);
-      return TestOverlayAuxReader::open(files.front(), entry, segment);
+      return row->openOverlay(files, entry, segment);
     } catch (const SegmentCorruptError& e) {
-      if (policy != OverlayPolicy::ADVISORY) throw;
+      if (row->policy != OverlayPolicy::ADVISORY) throw;
       LOG_WARN("Advisory overlay '{}' is unusable and reads as absent: {}", info.name, e.what());
       unusable.store(true, std::memory_order_relaxed);
       return nullptr;
@@ -683,11 +657,12 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
 
           // Dispatch by kind.  Unknown kinds are silently skipped so older
           // binaries can read indexes that contain newer aux kinds.
-          std::shared_ptr<AuxReader> aux = openKnownAux(dir, info, missingFileOK, fileOptions);
-          if (!aux && info.kind != VectorAuxReader::KIND
-                   && info.kind != TestOverlayAuxReader::KIND) {
+          const auto* row = findOverlayKind(info.kind);
+          if (!row) {
+            IREADER_DEBUG("Skipping unknown aux kind '{}' for '{}'", info.kind, info.name);
             continue;
           }
+          std::shared_ptr<AuxReader> aux = row->openAux(dir, info, missingFileOK, fileOptions);
 
           if (!aux) {
             IREADER_DEBUG("Aux file missing for '{}' - triggering retry", info.name);

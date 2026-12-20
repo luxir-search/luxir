@@ -35,9 +35,9 @@ enum class OverlayPolicy {
 /// so IndexReader can re-parse IndexInfo (the retry will see the new commit's
 /// aux list).
 ///
-/// Unknown kinds are tolerated.  IndexReader dispatches by `getKind()` and
-/// silently skips entries it doesn't recognize, so older binaries can read
-/// indexes that contain aux kinds added later.
+/// Unknown kinds are tolerated.  IndexReader looks an entry's kind up in the
+/// kind table (OverlayKinds.h) and silently skips entries no row names, so
+/// older binaries can read indexes that contain aux kinds added later.
 class AuxReader {
   uint64_t gen;
   uint64_t builtCoreGen;

@@ -8,10 +8,12 @@
 #include <faiss/IndexIVFPQ.h>
 #include <faiss/MetricType.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -24,6 +26,7 @@
 #include "luxir/index/IndexWriter.h"
 #include "luxir/index/VectorIndexBuilder.h"
 #include "luxir/reader/AuxReader.h"
+#include "luxir/reader/OverlayKinds.h"
 #include "luxir/reader/Postings.h"
 #include "luxir/reader/TestOverlayAuxReader.h"
 #include "luxir/reader/VectorAuxReader.h"
@@ -941,6 +944,24 @@ TEST_F(IndexReaderAuxTest, unknownAuxKindIsSkipped) {
   EXPECT_EQ(reader->getAuxReader("future.foo"), nullptr);
 }
 
+// The kind table alone decides which kinds readers open, and under which policy.
+TEST_F(IndexReaderAuxTest, overlayKindTableDrivesLookups) {
+  std::map<std::string_view, OverlayPolicy> expected = {
+    {VectorAuxReader::KIND, OverlayPolicy::REQUIRED},
+    {TestOverlayAuxReader::KIND, OverlayPolicy::REQUIRED},
+    {TestOverlayAuxReader::ADVISORY_KIND, OverlayPolicy::ADVISORY},
+  };
+  ASSERT_EQ(expected.size(), builtinOverlayKinds().size());
+  for (const auto& row : builtinOverlayKinds()) {
+    ASSERT_TRUE(expected.contains(row.kind)) << row.kind;
+    EXPECT_EQ(expected[row.kind], row.policy) << row.kind;
+    EXPECT_EQ(&row, findOverlayKind(row.kind));
+    EXPECT_TRUE(SegmentOverlay::knownKind(row.kind));
+  }
+  EXPECT_EQ(nullptr, findOverlayKind("future_kind_abc"));
+  EXPECT_FALSE(SegmentOverlay::knownKind("future_kind_abc"));
+  EXPECT_FALSE(SegmentOverlay::knownKind(""));
+}
 
 TEST_F(IndexReaderAuxTest, inventoryReopensWithOverlaysAndDeletes) {
   LuxirNode node;
@@ -964,16 +985,9 @@ TEST_F(IndexReaderAuxTest, inventoryReopensWithOverlaysAndDeletes) {
 
 namespace {
 
-// The test overlay's policy for one test.
-class OverlayPolicyGuard {
-public:
-  explicit OverlayPolicyGuard(OverlayPolicy policy) { TestOverlayAuxReader::policyForTests = policy; }
-  ~OverlayPolicyGuard() { TestOverlayAuxReader::policyForTests = OverlayPolicy::REQUIRED; }
-};
-
-void commitWithTestOverlay(CollectionHelper& h) {
+void commitWithTestOverlay(CollectionHelper& h, std::string_view name = TestOverlayAuxReader::NAME) {
   ASSERT_TRUE(h.indexAll({flatdoc("id", "a"), flatdoc("id", "b")}, UpdateMessage::COMMIT).success);
-  h.commit({std::string(TestOverlayAuxReader::NAME)});
+  h.commit({std::string(name)});
 }
 
 // Copies the collection's files, with the first byte of the test overlay's file changed.
@@ -1017,16 +1031,16 @@ TEST_F(IndexReaderAuxTest, overlayOpensOnFirstUse) {
 // An advisory overlay whose bytes are invalid reads as absent, and stays so.
 TEST_F(IndexReaderAuxTest, advisoryOverlayWithInvalidBytesReadsAsAbsent) {
   CollectionHelper h("main");
-  commitWithTestOverlay(h);
+  commitWithTestOverlay(h, TestOverlayAuxReader::ADVISORY_NAME);
   RAMDir copy;
   copyWithInvalidOverlay(h.getIndexWriter()->dir, copy);
-  OverlayPolicyGuard guard(OverlayPolicy::ADVISORY);
   IndexReader reader(copy);
   const auto& segment = reader.segments()[0];
   ASSERT_EQ(1u, segment.overlays().size());
+  EXPECT_EQ(OverlayPolicy::ADVISORY, segment.overlays()[0]->openPolicy());
   EXPECT_FALSE(segment.overlays()[0]->isUnusable());
   for (int use = 0; use < 2; ++use) {
-    EXPECT_EQ(nullptr, segment.getAuxReader(TestOverlayAuxReader::NAME));
+    EXPECT_EQ(nullptr, segment.getAuxReader(TestOverlayAuxReader::ADVISORY_NAME));
     EXPECT_TRUE(segment.overlays()[0]->isUnusable());
   }
 }
@@ -1039,6 +1053,7 @@ TEST_F(IndexReaderAuxTest, requiredOverlayWithInvalidBytesIsCorruption) {
   copyWithInvalidOverlay(h.getIndexWriter()->dir, copy);
   IndexReader reader(copy);
   const auto& segment = reader.segments()[0];
+  EXPECT_EQ(OverlayPolicy::REQUIRED, segment.overlays()[0]->openPolicy());
   for (int use = 0; use < 2; ++use) {
     EXPECT_THROW(segment.getAuxReader(TestOverlayAuxReader::NAME), SegmentCorruptError);
   }
@@ -1048,17 +1063,44 @@ TEST_F(IndexReaderAuxTest, requiredOverlayWithInvalidBytesIsCorruption) {
 // A failed read fails the use under either policy, and the next use retries.
 TEST_F(IndexReaderAuxTest, overlayReadFailureIsRetried) {
   CollectionHelper h("main");
-  commitWithTestOverlay(h);
+  ASSERT_TRUE(h.indexAll({flatdoc("id", "a"), flatdoc("id", "b")}, UpdateMessage::COMMIT).success);
+  h.commit({std::string(TestOverlayAuxReader::NAME), std::string(TestOverlayAuxReader::ADVISORY_NAME)});
   auto writer = h.getIndexWriter();
-  for (auto policy : {OverlayPolicy::REQUIRED, OverlayPolicy::ADVISORY}) {
-    OverlayPolicyGuard guard(policy);
+  for (auto name : {TestOverlayAuxReader::NAME, TestOverlayAuxReader::ADVISORY_NAME}) {
     auto counters = std::make_shared<StrictStorageCounters>();
     StrictDirectory dir(std::shared_ptr<Directory>(writer, &writer->dir), counters);
     auto reader = std::make_shared<IndexReader>(dir);
     const auto& segment = reader->segments()[0];
+    auto overlay = std::ranges::find_if(segment.overlays(), [&](const auto& o) { return o->name() == name; });
+    ASSERT_NE(segment.overlays().end(), overlay);
     counters->failNextRounds(1);
-    EXPECT_THROW(segment.getAuxReader(TestOverlayAuxReader::NAME), FileIOException);
-    EXPECT_FALSE(segment.overlays()[0]->isOpen());
-    EXPECT_NE(nullptr, dynamic_cast<TestOverlayAuxReader*>(segment.getAuxReader(TestOverlayAuxReader::NAME).get()));
+    EXPECT_THROW(segment.getAuxReader(name), FileIOException);
+    EXPECT_FALSE((*overlay)->isOpen());
+    EXPECT_NE(nullptr, dynamic_cast<TestOverlayAuxReader*>(segment.getAuxReader(name).get()));
   }
+}
+
+// A segment overlay of a kind no row names is left out of the snapshot.
+TEST_F(IndexReaderAuxTest, unknownSegmentOverlayKindIsSkipped) {
+  CollectionHelper h("main");
+  commitWithTestOverlay(h);
+  auto& dir = h.getIndexWriter()->dir;
+  auto loaded = readDurableIndexInfo(dir);
+  auto oldSegments = loaded.info.segments;
+  auto* segments = luxir::api::build::allocArray(loaded.info.segments, oldSegments.size(), *loaded.arena);
+  for (size_t i = 0; i < oldSegments.size(); i++) segments[i] = oldSegments[i];
+  auto oldOverlays = segments[0].overlays;
+  ASSERT_EQ(1u, oldOverlays.size());
+  auto* overlays = luxir::api::build::allocArray(segments[0].overlays, 1, *loaded.arena);
+  overlays[0] = oldOverlays[0];
+  overlays[0].kind = "future_kind_abc";
+  {
+    std::vector<std::byte> serialized;
+    ASSERT_TRUE(luxir::api::encode(loaded.info, serialized));
+    dir.publishFile(Manifest::name(loaded->index_gen, loaded->writer_epoch),
+                    Manifest::withFooter(serialized), Directory::PublishMode::REPLACE);
+  }
+  IndexReader reader(dir);
+  EXPECT_TRUE(reader.segments()[0].overlays().empty());
+  EXPECT_EQ(nullptr, reader.segments()[0].getAuxReader(TestOverlayAuxReader::NAME));
 }
