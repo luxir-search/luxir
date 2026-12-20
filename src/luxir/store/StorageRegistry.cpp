@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include <bit>
 #include "luxir/store/StorageRegistry.h"
 
 #include <stdexcept>
@@ -129,8 +130,13 @@ void registerBuiltinStorage(StorageRegistry& registry) {
     if (!bytes) ctx.params.fail("bytes", "must be positive (required when the cache layer is enabled)");
     auto gap = ctx.params.getBytes("merge-gap-bytes", 0);
     if (gap > (1ULL << 30)) ctx.params.fail("merge-gap-bytes", "must be at most 1GiB");
+    // The upper bound: kNN list rounds count their budget in 64KiB chunks.
+    auto chunk = ctx.params.getBytes("chunk-bytes", 64 << 10);
+    if (!std::has_single_bit(chunk) || chunk < 4096 || chunk > (64 << 10)) {
+      ctx.params.fail("chunk-bytes", "must be a power of two from 4KiB to 64KiB");
+    }
     return std::make_unique<CacheDirFactory>(std::move(inner), bytes, pins,
-        ctx.params.getBool("headroom", true), ctx.params.getBytes("headroom-reserve-bytes", 0), gap);
+        ctx.params.getBool("headroom", true), ctx.params.getBytes("headroom-reserve-bytes", 0), gap, chunk);
   });
   registry.addBackend("ram", [](const StorageContext& ctx) -> std::unique_ptr<DirectoryFactory> {
     if (ctx.config.read_only) {

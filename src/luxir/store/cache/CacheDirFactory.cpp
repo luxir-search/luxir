@@ -7,7 +7,7 @@
 namespace luxir {
 
 CacheDirFactory::CacheDirFactory(std::unique_ptr<DirectoryFactory> inner, uint64_t bytes, uint64_t requestPinBytes,
-    bool headroom, uint64_t reserve, uint64_t mergeGapBytes)
+    bool headroom, uint64_t reserve, uint64_t mergeGapBytes, uint64_t chunkBytes)
     : DelegatingDirFactory(std::move(inner)), pinLimit(requestPinBytes), capacity(bytes), headroom(headroom), reserve(reserve),
       mergeGap(mergeGapBytes) {
   if (!delegate) throw std::invalid_argument("cache needs a storage backend");
@@ -21,7 +21,8 @@ CacheDirFactory::CacheDirFactory(std::unique_ptr<DirectoryFactory> inner, uint64
   options.headroomReserveBytes = reserve;
   options.reclaimReserveBytes = std::min(options.reclaimReserveBytes, bytes / 16);
   options.mergeGapBytes = mergeGapBytes;
-  chunk = options.chunkBytes;
+  options.chunkBytes = chunkBytes;
+  chunk = chunkBytes;
   storage = std::make_shared<CacheStorage>(options, std::move(account));
   std::string limits = cache::reservationLimits();
   if (!limits.empty()) {
@@ -40,6 +41,7 @@ std::shared_ptr<Directory> CacheDirFactory::directory(StorageRoot root, std::str
 std::string CacheDirFactory::describe() const {
   return "cache[bytes=" + std::to_string(capacity) + ",request-pin-bytes=" + std::to_string(pinLimit)
       + ",headroom=" + (headroom ? "true" : "false") + ",headroom-reserve-bytes=" + std::to_string(reserve)
+      + ",chunk-bytes=" + std::to_string(chunk)
       + ",merge-gap-bytes=" + std::to_string(mergeGap) + "](" + delegate->describe() + ")";
 }
 

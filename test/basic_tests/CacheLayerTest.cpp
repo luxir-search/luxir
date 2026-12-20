@@ -419,3 +419,19 @@ TEST(CacheLayerConfigurationTest, CheckedWrapperEnforcesBothOpenPathsAndRamLimit
   EXPECT_TRUE(waitForCache([&] { return storage->engine()->stats().loadingBytes == 0; }));
   EXPECT_LE(node.storageBytes(), 1u << 20);
 }
+
+TEST(CacheLayerConfigurationTest, ChunkSizeOptionReachesTheCache) {
+  auto config = cachedConfig();
+  config.store.options["cache"]["chunk-bytes"] = "8KiB";
+  {
+    LuxirNode node(config, LuxirNode::Mode::PULL);
+    populate(node);
+    query(node, CollectionId::of("main"));
+    EXPECT_NE(std::string::npos, node.collections().storage().describe().find("chunk-bytes=8192,"));
+    EXPECT_EQ(8192u, node.collections().storage().find<CacheDirFactory>()->chunkBytes());
+  }
+  for (auto invalid : {"2KiB", "12KiB", "128KiB"}) {
+    config.store.options["cache"]["chunk-bytes"] = invalid;
+    EXPECT_THROW((LuxirNode(config, LuxirNode::Mode::PULL)), std::invalid_argument) << invalid;
+  }
+}

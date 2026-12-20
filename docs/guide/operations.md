@@ -322,6 +322,12 @@ allow fails with ENOMEM, and the error names the setting. Run a node with the
 cache layer under `vm.overcommit_memory` 0 (the default) or 1 and with no
 address space limit. The layer logs a warning at startup when either is set.
 
+`--store.option cache.chunk-bytes=16KiB` sets the unit the cache fetches and
+holds (default `64KiB`; a power of two from `4KiB`, or the page size if larger,
+to `64KiB`). Smaller chunks waste less on scattered point reads, such as vector
+rescoring, and take more requests to the backend and more bookkeeping for the
+same bytes.
+
 `--store.option cache.merge-gap-bytes=1MiB` makes one read stretch across a
 gap of chunks nobody asked for to reach the next missing run, whatever it
 amplifies, within the largest read (4 MiB, or the source's smaller preferred
