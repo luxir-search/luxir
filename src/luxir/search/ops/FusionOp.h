@@ -804,7 +804,8 @@ public:
         op.needsCount(),
         op.fusionProto.get_scores,
         op.fusionProto.document_format,
-        emission, {}, false, false, rowColumns(), op.decorators);
+        // Ranked by the fused score: _sort_ is that score.
+        emission, {}, false, false, rowColumns(), op.decorators, nullptr);
     }
 
     // The op's row-operation columns, plus the explain_sources column when
@@ -814,7 +815,7 @@ public:
       if (thisOp().fusionProto.explain_sources) {
         columns.push_back({SOURCES_COLUMN, {},
             [this](SearchResponse&, std::span<const segdoc> docs, std::span<const uint32_t> rows,
-                   std::span<api::Val> values, RequestMemResource& mr) {
+                   std::span<const float>, std::span<api::Val> values, RequestMemResource& mr) {
               explainSources(docs, rows, values, mr);
             }});
       }

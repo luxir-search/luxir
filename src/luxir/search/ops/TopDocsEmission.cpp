@@ -254,7 +254,8 @@ void emitPage(const CollapsedPageSettings& settings,
     groupCount, settings.fields,
     settings.batchSize, settings.offset,
     settings.emitCount, settings.getScores,
-    settings.documentFormat, emission, std::move(metadata), false, false, settings.rowColumns, qr.decorators);
+    settings.documentFormat, emission, std::move(metadata), false, false, settings.rowColumns, qr.decorators,
+    &settings.sort);
 }
 CollapsedPageSettings pageSettings(TopDocsReq& op, TopDocsReq::CalcBase& calc) {
   return {op, *op.collapse, *op.topDocsProto.collapse, op.sortPlan,
@@ -322,7 +323,7 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
         qr.requirements.needsCount(),
         qr.topDocsProto.get_scores,
         qr.topDocsProto.document_format,
-        emission, {}, false, false, extra, qr.decorators);
+        emission, {}, false, false, extra, qr.decorators, &qr.sortPlan);
     } else {
       auto& collector = *mergeableCollector->scoreCollector;
       auto scoreDocs = collector.sort();
@@ -351,7 +352,7 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
         qr.requirements.needsCount(),
         qr.topDocsProto.get_scores,
         qr.topDocsProto.document_format,
-        emission, {}, foundGte, foundEstimated, extra, qr.decorators);
+        emission, {}, foundGte, foundEstimated, extra, qr.decorators, &qr.sortPlan);
     }
   }
 
