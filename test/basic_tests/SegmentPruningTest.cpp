@@ -216,7 +216,8 @@ TEST_F(SegmentPruningTest, lexicalQueriesAndCollapseAcrossCacheStates) {
   // Only the missing field proves absence. The first dictionary admits kiwi
   // between its endpoints and a seek must discover the gap.
   auto filtered = topDocs(R"({"all":true})", R"(,"filter":["body_t:kiwi"])");
-  EXPECT_EQ(1, prunedBy(filtered));
+  // Cached term reads resolve before pruning, which then sees the gap too.
+  EXPECT_EQ(cachedStorage() ? 2 : 1, prunedBy(filtered));
   expectSameWithAndWithoutPruning(filtered);
   for (std::string_view query : {
          R"({"wildcard":{"field":"body_t","pattern":"ki?i"}})",

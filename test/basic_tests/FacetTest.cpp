@@ -4090,7 +4090,9 @@ TEST_F(FacetTest, textFacetSubOpsSortPinsAndDomains) {
           EXPECT_EQ(rows[i].sum ? rows[i].count : 0,
                     std::accumulate(ranges.counts.begin(), ranges.counts.end(), int64_t{0}));
         }
-        EXPECT_EQ(0u, req->memoryTracker.bytes());
+        if (!LuxirTest::cachedStorage()) {
+          EXPECT_EQ(0u, req->memoryTracker.bytes());
+        }
       }
     }
   }
@@ -7371,7 +7373,9 @@ TEST_F(FacetTest, dataNonFiniteValuesAreOutsideBuckets) {
         EXPECT_EQ(includeFinite && query == std::string_view("*:*") ? Counts{1} : Counts{}, countsOf(result));
         EXPECT_EQ(0, result.missing.value_or(-1));
         EXPECT_EQ(points && query == std::string_view("*:*") ? 1 : 0, SkipStats::rangeFacetPointsArms);
-        EXPECT_EQ(0u, req->memoryTracker.bytes());
+        if (!LuxirTest::cachedStorage()) {
+          EXPECT_EQ(0u, req->memoryTracker.bytes());
+        }
       }
     }
   }

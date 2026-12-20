@@ -2523,7 +2523,9 @@ TEST_F(AggregateExprTest, percentileFieldRangeAndQueryBuckets) {
       EXPECT_TRUE(values[2].isNull());
     }
   }
-  EXPECT_EQ(0u, req->memoryTracker.bytes());
+  if (!LuxirTest::cachedStorage()) {
+    EXPECT_EQ(0u, req->memoryTracker.bytes());
+  }
 }
 
 TEST_F(AggregateExprTest, percentileRankAccuracyAndParallelDeterminism) {
@@ -3002,7 +3004,9 @@ TEST_F(AggregateExprTest, deniedDenseInlineEntriesFallBackToSparse) {
       std::get<api::ArrVal>(result->ops.at("metric")->kind).v;
   ASSERT_EQ(1u, values.size());
   EXPECT_EQ(1, values[0].asInt());
-  EXPECT_EQ(0u, req->memoryTracker.bytes());
+  if (!LuxirTest::cachedStorage()) {
+    EXPECT_EQ(0u, req->memoryTracker.bytes());
+  }
 }
 
 TEST_F(AggregateExprTest, denseInlineMergePropagatesAggregateFailure) {

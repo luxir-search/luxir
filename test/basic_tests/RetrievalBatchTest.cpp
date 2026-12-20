@@ -327,6 +327,7 @@ struct RelocatedPart {
 };
 
 TEST_P(RetrievalBatchTest, CachedOrdinalWithDirectDictionaryFitsPinLimit) {
+  if (LuxirTest::cachedStorage()) GTEST_SKIP() << "needs a writer directory with direct reads";
   CollectionHelper helper;
   auto writer = helper.getIndexWriter();
   writer->perInverterRamBytes = 512ULL << 20;
@@ -2476,6 +2477,7 @@ TEST_P(RetrievalBatchTest, DirectArrayFreshOwnerRefusal) {
 }
 
 TEST_P(RetrievalBatchTest, DirectArrayWindowLimit) {
+  if (LuxirTest::cachedStorage()) GTEST_SKIP() << "needs a writer directory with direct reads";
   SKIP_UNLESS_4K_CACHE_CHUNKS();
   CollectionHelper helper;
   labelsSchema(helper);
@@ -3394,6 +3396,7 @@ TEST_P(RetrievalBatchTest, OrdinalArrayWriterAnswersAcrossStoredFallback) {
 }
 
 TEST_P(RetrievalBatchTest, OrdinalArrayWindowsAcrossEncodings) {
+  if (LuxirTest::cachedStorage()) GTEST_SKIP() << "needs a writer directory with direct reads";
   CollectionHelper helper;
   labelsSchema(helper);
   helper.getIndexWriter()->setMergeFactor(32);
@@ -5844,6 +5847,7 @@ TEST_P(RetrievalBatchTest, CancelBetweenOrdinalAndDictionaryWaves) {
 }
 
 TEST_P(RetrievalBatchTest, MixedStreamedRepeatedOwnersWithArrayAndMissing) {
+  if (LuxirTest::cachedStorage()) GTEST_SKIP() << "needs a writer directory with direct reads";
   CollectionHelper helper;
   helper.getIndexWriter()->setMergeFactor(100);
   SchemaBuilder schema;

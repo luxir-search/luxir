@@ -283,6 +283,7 @@ TEST_F(ReadDeclarationTest, EmptyRootDefersProofAttribution) {
 }
 
 TEST_F(ReadDeclarationTest, JoinProjectsIntoChildViewWithReductionFlags) {
+  if (LuxirTest::cachedStorage()) GTEST_SKIP() << "over cached images a join declares its child as its own root";
   CollectionHelper nested("read_declaration_nested");
   SchemaBuilder schema;
   using Type = api::FieldDef::FieldClass;

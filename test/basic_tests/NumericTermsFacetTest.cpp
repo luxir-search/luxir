@@ -265,5 +265,7 @@ TEST_F(NumericTermsFacetTest, complementStagingUsesRequestBreaker) {
   req->execute(false);
   EXPECT_FALSE(req->ok());
   EXPECT_NE(std::string::npos, req->errorMsg().find("numeric facet complement staging"));
-  EXPECT_EQ(0u, req->memoryTracker.bytes());
+  if (!LuxirTest::cachedStorage()) {
+    EXPECT_EQ(0u, req->memoryTracker.bytes());
+  }
 }

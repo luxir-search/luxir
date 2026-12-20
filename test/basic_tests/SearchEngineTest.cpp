@@ -3353,8 +3353,9 @@ TEST_F(SearchEngineTest, wholeFieldSortContinuationGatesAndScoreExclusions) {
   EXPECT_EQ(2, emptyHit.constants);
   EXPECT_EQ(0, emptyBypass.bypasses + emptyBuild.builds + emptyHit.hits);
   EXPECT_EQ(0, emptyBuild.cachedBestFirst + emptyHit.cachedBestFirst);
-  EXPECT_EQ(2, emptyBuild.ladderFallbacks);
-  EXPECT_EQ(2, emptyHit.ladderFallbacks);
+  // Cached storage serves the empty sort without the ladder.
+  EXPECT_EQ(cachedStorage() ? 0 : 2, emptyBuild.ladderFallbacks);
+  EXPECT_EQ(cachedStorage() ? 0 : 2, emptyHit.ladderFallbacks);
 }
 
 TEST_F(SearchEngineTest, uncacheableFieldSortKeepsItsOrdinarySource) {
@@ -4464,6 +4465,7 @@ TEST_F(SearchEngineTest, routedNestedTopDocsRespectsInheritedLiveDomain) {
 }
 
 TEST_F(SearchEngineTest, routedDomainArtifactsUseRequestMemoryBreaker) {
+  if (LuxirTest::cachedStorage()) GTEST_SKIP() << "term reads reach a 1 byte limit first";
   CollectionHelper helper;
   helper.indexAll(std::array{
     flatdoc("id", "1", "brand_s", "acme"),

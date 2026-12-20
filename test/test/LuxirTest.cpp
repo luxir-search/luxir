@@ -104,6 +104,11 @@ static bool fieldTypesEqual(const FieldType& lhs, const FieldType& rhs) {
   return typeid(lhs) == typeid(rhs);
 }
 
+bool LuxirTest::cachedStorage() {
+  return std::ranges::any_of(luxirNode->getConfig().store.layers,
+      [](const std::string& layer) { return layer == "cache" || layer == "strict"; });
+}
+
 bool LuxirTest::isDefaultSchema(const std::shared_ptr<Schema>& schema) {
   if (schema == nullptr) return false;
   // A schema that keeps _source is not the default, or the next test inherits it.

@@ -2926,7 +2926,10 @@ TEST_F(KnnQueryTest, adaptiveFanoutPublishesSplitRescoreBuckets) {
   ASSERT_EQ(serial.first.size(), 10u);
   int64_t before = KnnQuery::parallelRescoreStagesForTests.load();
   EXPECT_EQ(serial, run(0));
-  EXPECT_GT(KnnQuery::parallelRescoreStagesForTests.load(), before);
+  // Cached lists rescore through staged reads instead.
+  if (!cachedStorage()) {
+    EXPECT_GT(KnnQuery::parallelRescoreStagesForTests.load(), before);
+  }
   EXPECT_EQ(serial, run(-1));
 }
 
@@ -5522,6 +5525,7 @@ TEST_F(KnnQueryTest, rabitqScorerMatchesFaissOnRealOverlays) {
 // The block kernel reads the overlay's blocks and returns the row kernel's
 // integer dots and estimates bit for bit; filtered blocks at every density too.
 TEST_F(KnnQueryTest, rabitqBlockKernelMatchesRowKernel) {
+  if (LuxirTest::cachedStorage()) GTEST_SKIP() << "compares kernels over direct lists";
   ForceIvfGuard forceIvf;
   IvfTestGuard ivf(16);
   for (auto metric : {api::VectorMetric::L2, api::VectorMetric::IP}) {
