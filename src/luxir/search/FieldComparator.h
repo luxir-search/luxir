@@ -262,7 +262,7 @@ public:
     // `values` (Query::requiredValueEnvelope; none: every value), offered
     // with the leaf bounds. nullopt when there are none, or when a doc's key
     // need not come from a value inside the envelope (a multi-valued column
-    // keys on its first stored value while a predicate matches any value).
+    // keys on its min or max value while a predicate matches any value).
     virtual std::optional<SegmentKeys> segmentKeys(
         std::optional<Query::ValueEnvelope> values) const {
       unused(values);
@@ -430,6 +430,16 @@ public:
     MISSING_FIRST,
     MISSING_LAST
   };
+
+  // Which value of a multi-valued document keys the sort: its smallest or
+  // its largest (Elasticsearch's min and max modes). The default is MIN
+  // ascending and MAX descending, so either direction ranks a document by
+  // its best value.
+  enum class MultiPick : uint8_t { MIN, MAX };
+
+  static MultiPick defaultPick(bool reversed) {
+    return reversed ? MultiPick::MAX : MultiPick::MIN;
+  }
 };
 
 
@@ -456,6 +466,7 @@ class SimpleNumericFieldComparator : public FieldComparator,
   int32_t landedDoc = -1;
   int32_t landedRank = -1;
   bool multiValued = false;
+  bool pickMax = false;
   // Bound order and leaf bounds (no envelope), when keyBlockSize() offers
   // leaves.
   std::optional<SegmentKeys> leaves;
@@ -533,14 +544,21 @@ class SimpleNumericFieldComparator : public FieldComparator,
         keys[i] = missingValueSubstitute;
         continue;
       }
-      keys[i] = transformPresent(reader->selectedValue(rank, sortMultiplier < 0, *pointValues));
+      keys[i] = transformPresent(reader->selectedValue(rank, pickMax, *pointValues));
     }
   }
 
 public:
-  SimpleNumericFieldComparator(bool reversed, MissingValue missingValue, IndexReader::FieldSegments fields)
+  // `missingLiteral` (an encoded column value) is the value a doc without
+  // one sorts as, overriding `missingValue`'s edge. `pick` selects the key
+  // of a multi-valued doc (default: defaultPick).
+  SimpleNumericFieldComparator(bool reversed, MissingValue missingValue,
+                               IndexReader::FieldSegments fields,
+                               std::optional<int64_t> missingLiteral = std::nullopt,
+                               std::optional<MultiPick> pick = std::nullopt)
     : FieldComparator(fields),
-      sortMultiplier(reversed ? -1 : 1) {
+      sortMultiplier(reversed ? -1 : 1),
+      pickMax(pick.value_or(defaultPick(reversed)) == MultiPick::MAX) {
 
     // Missing placement is a fixed edge regardless of direction (the string
     // comparators and expression sort keys follow the same convention), so
@@ -550,8 +568,13 @@ public:
     missingValueSubstitute = (missingValue == MISSING_FIRST)
                                ? std::numeric_limits<int64_t>::min()
                                : std::numeric_limits<int64_t>::max();
+    // A literal is an ordinary value: it takes the present-value transform,
+    // so it ties with docs holding that value (segdoc breaks the tie).
+    if (missingLiteral.has_value()) {
+      missingValueSubstitute = transformPresent(*missingLiteral);
+    }
   }
-  
+
   void setSegment(const IndexReader::Segment& segment) override {
     // Reset reader and iterator
     iter.reset();
@@ -736,9 +759,10 @@ public:
       if (iter->docId() > docid) return missingValueSubstitute;
       rank = iter->rank();
     }
-    // Min ascending, max descending: sets read an edge, arrays scan.
+    // A multi-valued doc keys on its picked value (MultiPick): sets read an
+    // edge, arrays scan.
     int64_t value = multiValued
-        ? reader->selectedValue(rank, sortMultiplier < 0, iter->values())
+        ? reader->selectedValue(rank, pickMax, iter->values())
         : iter->values().valueAt(rank);
     // For descending sort, negate the value.
     // if we wanted to make this branchless, we could have a an adder and multiplier
@@ -809,14 +833,14 @@ public:
 
 // A comparator for string fields that uses global ordinals for efficient cross-segment comparison
 // Selected segment ord for sorting: single-valued docs read their one ord;
-// multi-valued docs sort by their smallest ord ascending and largest ord
-// descending (min/max term semantics). Returns 0 for missing. Forced inline:
+// multi-valued docs sort by their smallest ord, or their largest when
+// `pickMax` (min/max term semantics). Returns 0 for missing. Forced inline:
 // the comparators' hot paths depend on it folding into their callers.
 LUXIR_INLINE inline int32_t selectedSortOrd(const OrdColReader& reader, int32_t docid,
-                                            bool descending) {
+                                            bool pickMax) {
   if (!reader.multiValued()) return reader.ordAt(docid);
-  if (reader.multiArray()) return reader.selectedArrayOrdAt(docid, descending);
-  if (!descending) return reader.firstOrdAt(docid);
+  if (reader.multiArray()) return reader.selectedArrayOrdAt(docid, pickMax);
+  if (!pickMax) return reader.firstOrdAt(docid);
   const DocsReader& docs = reader.docsReader();
   int32_t docRank = docid;
   if (!docs.allRows()) {
@@ -838,13 +862,16 @@ class GlobalOrdComparator : public FieldComparator {
   const DecodedFieldRecord* fieldInfo = nullptr;
   int64_t sortMultiplier; // 1 for ascending, -1 for descending
   int64_t missingOrd;
+  bool pickMax;
 
 public:
   GlobalOrdComparator(std::shared_ptr<OrdMap> ordMap,
-                      bool reversed, MissingValue missingValue, IndexReader::FieldSegments fields)
+                      bool reversed, MissingValue missingValue, IndexReader::FieldSegments fields,
+                      std::optional<MultiPick> pick = std::nullopt)
     : FieldComparator(fields),
       ordMap(ordMap),
-      sortMultiplier(reversed ? -1 : 1) {
+      sortMultiplier(reversed ? -1 : 1),
+      pickMax(pick.value_or(defaultPick(reversed)) == MultiPick::MAX) {
     
     // For string fields, ordinal 0 means missing value
     // For MISSING_FIRST: missing values should sort before all other values
@@ -948,7 +975,7 @@ public:
       return missingOrd;
     }
 
-    int64_t segmentOrd = selectedSortOrd(*reader, docid, sortMultiplier < 0);
+    int64_t segmentOrd = selectedSortOrd(*reader, docid, pickMax);
     if (segmentOrd == 0) {
       // Ordinal 0 means missing value
       return missingOrd;
@@ -1029,8 +1056,17 @@ class SegmentOrdComparator : public FieldComparator {
   int32_t sortMultiplier;
   int32_t missingSortCmp;
   bool missingFirst;
+  bool pickMax;
   bool bottomMissing = true;
   bool bottomExact = false;
+  // A missing literal: docs without a value sort as this term. Their slots
+  // then carry the term like any other, with the term's ord when the
+  // current segment holds it (literalOrd != 0) and otherwise ordGen
+  // LITERAL_GEN, which no segment matches, so they compare by bytes.
+  std::optional<std::string> missingTerm;
+  int32_t literalOrd = 0;
+  static constexpr int32_t LITERAL_GEN = -2;
+  static constexpr int32_t LITERAL_ORD = -1;
 
   static int compareTerms(std::string_view a, std::string_view b) {
     size_t len = std::min(a.size(), b.size());
@@ -1080,17 +1116,48 @@ class SegmentOrdComparator : public FieldComparator {
 
   LUXIR_INLINE int32_t selectedOrd(int32_t docid) const {
     if (!reader.has_value()) return 0;
-    return selectedSortOrd(*reader, docid, sortMultiplier < 0);
+    return selectedSortOrd(*reader, docid, pickMax);
+  }
+
+  // A slot against a doc without a value, which sorts as the missing
+  // literal: by ord when the current segment holds the literal and the
+  // slot's ord is from this segment, else by bytes.
+  int compareLiteral(const Slot& slot) const {
+    if (slot.ord == 0) return compareMissing(true, false);
+    if (literalOrd != 0 && slot.ordGen == currentSegment) {
+      return (slot.ord > literalOrd) - (slot.ord < literalOrd);
+    }
+    return compareTerms(term(slot), *missingTerm);
+  }
+
+  // compareLiteral against the bottom, from its setBottom state.
+  int compareBottomLiteral(int32_t bottomSlot) const {
+    if (bottomMissing) return compareMissing(true, false);
+    if (literalOrd == 0) return compareTerms(term(slots[bottomSlot]), *missingTerm);
+    if (bottomExact) return (bottomOrd > literalOrd) - (bottomOrd < literalOrd);
+    return bottomOrd >= literalOrd ? 1 : -1;
+  }
+
+  void setLiteral(Slot& slot) {
+    copyTerm(slot, *missingTerm);
+    slot.ord = literalOrd != 0 ? literalOrd : LITERAL_ORD;
+    slot.ordGen = literalOrd != 0 ? currentSegment : LITERAL_GEN;
   }
 
 public:
-  SegmentOrdComparator(bool reversed, MissingValue missingValue, IndexReader::FieldSegments fields)
+  // `literal` is the term a doc without a value sorts as, overriding
+  // `missingValue`'s edge.
+  SegmentOrdComparator(bool reversed, MissingValue missingValue, IndexReader::FieldSegments fields,
+                       std::optional<std::string> literal = std::nullopt,
+                       std::optional<MultiPick> pick = std::nullopt)
     : FieldComparator(fields),
       enumPoolStart(enumPool.getSavePoint()),
       sortMultiplier(reversed ? -1 : 1),
       // GlobalOrdComparator keeps its missing sentinel at the requested edge.
       missingSortCmp((missingValue == MISSING_FIRST ? -1 : 1) * sortMultiplier),
-      missingFirst(missingValue == MISSING_FIRST) {}
+      missingFirst(missingValue == MISSING_FIRST),
+      pickMax(pick.value_or(defaultPick(reversed)) == MultiPick::MAX),
+      missingTerm(std::move(literal)) {}
 
   void setSegment(const IndexReader::Segment& segment) override {
     termsEnum.reset();
@@ -1099,6 +1166,7 @@ public:
     fieldInfo = nullptr;
     currentSegment = segment.ord;
     postingsReader = nullptr;
+    literalOrd = 0;
 
 
     fieldInfo = fields.at(segment);
@@ -1109,6 +1177,10 @@ public:
     postingsReader = &segment.postingsReader();
     reader.emplace(*postingsReader, *fieldInfo);
     termsEnum.emplace(enumPool, *postingsReader, *fieldInfo);
+    if (missingTerm.has_value() && termsEnum->seekCeil(*missingTerm)
+        && termsEnum->term() == std::string_view(*missingTerm)) {
+      literalOrd = (int32_t)termsEnum->ord() + 1;
+    }
   }
 
   void growSlots(int32_t capacity) override {
@@ -1124,6 +1196,9 @@ public:
       CompetitiveOrdState& out, int32_t bottomSlot, segdoc bottomDoc,
       int32_t segment, int32_t from, bool soleSort) override {
     unused(bottomSlot);
+    // A missing literal ranks docs without postings anywhere, so no term
+    // interval holds every competitive doc.
+    if (missingTerm.has_value()) return OrdIntervalStatus::UNSUPPORTED;
     bool pastBottom = soleSort && segdoc(segment, from) >= bottomDoc;
     if (!termsEnum.has_value() || !reader.has_value()) {
       return valuelessSegmentInterval(out, missingFirst, bottomMissing,
@@ -1199,7 +1274,9 @@ public:
     bool docMissing = docOrd == 0;
     int cmp;
     if (bottomMissing || docMissing) {
-      cmp = compareMissing(bottomMissing, docMissing);
+      cmp = docMissing && missingTerm.has_value()
+          ? compareBottomLiteral(bottomSlot)
+          : compareMissing(bottomMissing, docMissing);
     } else if (bottomExact) {
       cmp = (bottomOrd > docOrd) - (bottomOrd < docOrd);
     } else {
@@ -1214,7 +1291,9 @@ public:
     int32_t ord = selectedOrd(newDoc.docId());
     int cmp;
     if (head.ord == 0 || ord == 0) {
-      cmp = compareMissing(head.ord == 0, ord == 0);
+      cmp = ord == 0 && missingTerm.has_value()
+          ? compareLiteral(head)
+          : compareMissing(head.ord == 0, ord == 0);
     } else if (head.ordGen == currentSegment) {
       cmp = (head.ord > ord) - (head.ord < ord);
     } else {
@@ -1229,7 +1308,8 @@ public:
     Slot& target = slots[slot];
     int32_t ord = selectedOrd(doc.docId());
     if (ord == 0) {
-      setMissing(target);
+      if (missingTerm.has_value()) setLiteral(target);
+      else setMissing(target);
       return;
     }
     assert(termsEnum.has_value());
@@ -1294,15 +1374,26 @@ class StrColComparator : public FieldComparator {
   std::vector<SlotEntry> entries;
   int32_t currentSegment = -1;
   bool dictionarySegment = false;
+  bool pickMax;
+  // A missing literal: docs without a value sort as this string, so their
+  // slots hold it as a present value.
+  std::optional<std::string> missingLiteral;
 
 public:
   // Fixed memory per slot: one cell of values, missing and entries.
   static constexpr size_t SLOT_BYTES = sizeof(std::string) + sizeof(uint8_t) + sizeof(SlotEntry);
 
-  StrColComparator(bool reversed, MissingValue missingValue, IndexReader::FieldSegments fields)
+  // `literal` is the value a doc without one sorts as, overriding
+  // `missingValue`'s edge. `pick` selects the key of a multi-valued doc
+  // (default: defaultPick).
+  StrColComparator(bool reversed, MissingValue missingValue, IndexReader::FieldSegments fields,
+                   std::optional<std::string> literal = std::nullopt,
+                   std::optional<MultiPick> pick = std::nullopt)
     : FieldComparator(fields),
       sortMultiplier(reversed ? -1 : 1),
-      missingCmp(missingValue == MISSING_FIRST ? -1 : 1) {}
+      missingCmp(missingValue == MISSING_FIRST ? -1 : 1),
+      pickMax(pick.value_or(defaultPick(reversed)) == MultiPick::MAX),
+      missingLiteral(std::move(literal)) {}
 
   void setSegment(const IndexReader::Segment& segment) override {
     // Reset reader and iterator
@@ -1359,7 +1450,7 @@ public:
   template <bool Plain = false>
   std::optional<std::string_view> getDocValue(int32_t docid) {
     if (!seekDoc(docid)) return std::nullopt;
-    if (multiValued) return reader->selectedValue(iter->rank(), sortMultiplier < 0, *docValues);
+    if (multiValued) return reader->selectedValue(iter->rank(), pickMax, *docValues);
     return Plain ? reader->plainSingleValueAt(iter->rank()) : iter->value();
   }
 
@@ -1382,8 +1473,16 @@ public:
     assert(bottomSlot >= 0 && bottomSlot < (int32_t)values.size());
     if (dictionarySegment) [[unlikely]] return compareBottomEntry(bottomSlot, newDoc.docId());
     auto newVal = getDocValue<true>(newDoc.docId());
-    return compareValues(missing[bottomSlot], values[bottomSlot],
-                         !newVal.has_value(), newVal.value_or(std::string_view()));
+    if (!newVal.has_value()) return compareMissingDoc(bottomSlot);
+    return compareValues(missing[bottomSlot], values[bottomSlot], false, *newVal);
+  }
+
+  // A slot against a doc without a value: the missing literal, if any.
+  int compareMissingDoc(int32_t slot) const {
+    if (missingLiteral.has_value()) {
+      return compareValues(missing[slot], values[slot], false, *missingLiteral);
+    }
+    return compareValues(missing[slot], {}, true, {});
   }
 
   // Any slot may be compared, as collapsed routes do: each keeps its own entry.
@@ -1427,14 +1526,14 @@ public:
   // compareBottom in a dictionary segment: the candidate's entry against where
   // the slot's value falls among the entries.
   LUXIR_NOINLINE int compareBottomEntry(int32_t slot, int32_t docid) {
-    if (!seekDoc(docid)) return compareValues(missing[slot], {}, true, {});
+    if (!seekDoc(docid)) return compareMissingDoc(slot);
     if (missing[slot]) return compareValues(true, {}, false, {});
     auto& place = entries[(size_t)slot];
     if (place.segment != currentSegment) {
       std::tie(place.entry, place.exact) = reader->lowerBoundEntry(values[slot]);
       place.segment = currentSegment;
     }
-    int64_t entry = reader->selectedEntry(iter->rank(), sortMultiplier < 0);
+    int64_t entry = reader->selectedEntry(iter->rank(), pickMax);
     int cmp = place.exact && entry == place.entry ? 0 : entry < place.entry ? 1 : -1;
     return sortMultiplier * cmp;
   }
@@ -1445,11 +1544,10 @@ public:
     place.segment = -1;
     if (dictionarySegment) {
       if (!seekDoc(doc.docId())) {
-        values[slot].clear();
-        missing[slot] = true;
+        copyMissing(slot);
         return;
       }
-      place.entry = reader->selectedEntry(iter->rank(), sortMultiplier < 0);
+      place.entry = reader->selectedEntry(iter->rank(), pickMax);
       place.exact = true;
       place.segment = currentSegment;
       values[slot] = reader->stringAt(place.entry);
@@ -1457,8 +1555,23 @@ public:
       return;
     }
     auto value = getDocValue(doc.docId());
-    values[slot] = std::string(value.value_or(std::string_view()));
-    missing[slot] = !value.has_value();
+    if (!value.has_value()) {
+      copyMissing(slot);
+      return;
+    }
+    values[slot] = std::string(*value);
+    missing[slot] = false;
+  }
+
+  // A doc without a value: the missing literal, or a missing slot.
+  void copyMissing(int32_t slot) {
+    if (missingLiteral.has_value()) {
+      values[slot] = *missingLiteral;
+      missing[slot] = false;
+    } else {
+      values[slot].clear();
+      missing[slot] = true;
+    }
   }
 
   int compare(int32_t slotA, segdoc docA, FieldComparator& other, int32_t slotB, segdoc docB) override {

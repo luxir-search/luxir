@@ -90,6 +90,23 @@ TEST_F(SortValuesTest, multiValuedFieldsReportTheValueTheyRankBy) {
   EXPECT_EQ(R"(a=["r","a"])", tags[0]);
 }
 
+TEST_F(SortValuesTest, modePicksTheReportedValue) {
+  EXPECT_EQ((std::vector<std::string>{"c=[4]", "a=[5]", "b=[9]", "d=[null]"}),
+            sortValues(R"({"field":"m_is","dir":"asc","mode":"max"})"));
+  EXPECT_EQ((std::vector<std::string>{"c=[4]", "b=[2]", "a=[1]", "d=[null]"}),
+            sortValues(R"({"field":"m_is","dir":"desc","mode":"min"})"));
+  EXPECT_EQ(R"(a=["p"])", sortValues(R"({"field":"tags_ss","dir":"desc","mode":"min"})")[0]);
+  EXPECT_EQ((std::vector<std::string>{"a=[3]", "c=[4]", "b=[5.5]", "d=[null]"}),
+            sortValues(R"({"field":"m_is","dir":"asc","mode":"avg"})"));
+}
+
+TEST_F(SortValuesTest, missingLiteralPlacesButStaysNull) {
+  // d sorts as 0, ahead of the others, but reports no value.
+  EXPECT_EQ((std::vector<std::string>{"d=[null]", "b=[1]", "c=[2]", "a=[3]"}),
+            sortValues(R"({"field":"n_i","dir":"asc","missing":0})"));
+  EXPECT_EQ("d=[null]", sortValues(R"({"field":"n_i * 2","dir":"asc","missing":0})")[0]);
+}
+
 TEST_F(SortValuesTest, datesRenderAsTheReturnedField) {
   auto found = rows(R"({"collection":"main","fields":["id","when_dt","_sort_"],"sort":"when_dt desc"})");
   ASSERT_EQ(4u, found.size());

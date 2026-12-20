@@ -321,6 +321,8 @@ Anywhere a query goes, it can be a structured object or an expression string.
 - Sorting by column values, query score, value expressions
   (`popularity_i + score * $weight`), and reader order; ascending or
   descending; lexicographic over several keys; `offset` and `limit` paging.
+  Elasticsearch-style `missing` (`_first`, `_last`, or a literal value) and
+  multi-value `mode` (`min`, `max`, `sum`, `avg`, `median`) per sort clause.
 - [Grouping](guide/searching.md#collapsing-results): `collapse` returns one
   document per distinct key (one result per product, for example), with exact
   group and document totals on request. The displayed member can differ from
