@@ -11,6 +11,7 @@
 #include "luxir/store/StorageReadError.h"
 #include "luxir/store/StorageRegistry.h"
 #include "luxir/store/cache/CacheDirFactory.h"
+#include "luxir/store/object/S3Curl.h"
 #include "luxir/store/object/S3List.h"
 #include "luxir/store/object/S3ObjectStore.h"
 #include "luxir/store/object/Crc64Nvme.h"
@@ -626,7 +627,7 @@ TEST_F(S3IntegrationTest, CaFileDecidesTrustUpToItsSizeLimit) {
   auto padded = (scratch.path / "padded.pem").string();
   std::ifstream in(options.caFile);
   std::string pem((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  pem.resize(s3CaFileMaxBytes, '\n');
+  pem.resize(s3::caFileMaxBytes, '\n');
   std::ofstream(padded) << pem;
   EXPECT_EQ("", probe(padded));
   std::ofstream(padded, std::ios::app) << '\n';

@@ -41,7 +41,7 @@ struct S3CredentialRound {
 };
 
 // Where a store gets its credentials. Exactly the selected source is read: there is no chain and no fallback.
-enum class S3CredentialSource { ENV, CONTAINER, IMDS };
+enum class S3CredentialSource { ENV, CONTAINER, IMDS, WEB_IDENTITY };
 
 class S3CredentialProvider {
 public:
@@ -121,6 +121,17 @@ struct S3ImdsSettings {
 
 std::unique_ptr<S3CredentialFetcher> s3ImdsCredentials(S3ImdsSettings settings);
 
+struct S3WebIdentitySettings {
+  std::string roleArn;      // AWS_ROLE_ARN.
+  std::string tokenFile;    // AWS_WEB_IDENTITY_TOKEN_FILE. Reopened for every request.
+  std::string sessionName;  // AWS_ROLE_SESSION_NAME. An empty name is generated at open.
+  std::string origin;       // The regional STS HTTPS origin.
+  std::string caFile = "";    // Empty for system roots. Tests can supply private trust.
+  static S3WebIdentitySettings environment(std::string_view region);
+};
+
+std::unique_ptr<S3CredentialFetcher> s3WebIdentityCredentials(S3WebIdentitySettings settings);
+
 // The clocks and the pace of a refresh. A test replaces the clocks and shortens the recheck.
 struct S3RefreshTuning {
   std::function<std::chrono::system_clock::time_point()> utc = [] { return std::chrono::system_clock::now(); };
@@ -141,8 +152,9 @@ std::shared_ptr<S3CredentialProvider> s3FixedCredentials(S3Credentials credentia
 
 // Throws a CONFIGURATION error unless this process's environment configures a renewable `source`. No network
 // I/O. Nothing is checked for the env source: its keys are read, and missed, when a store opens.
-void validateS3Credentials(S3CredentialSource source);
+void validateS3Credentials(S3CredentialSource source, std::string_view region);
 // The provider for one store, from this process's environment as it is now.
-std::shared_ptr<S3CredentialProvider> openS3Credentials(S3CredentialSource source, std::stop_token stop = {});
+std::shared_ptr<S3CredentialProvider> openS3Credentials(S3CredentialSource source, std::string_view region,
+                                                       std::stop_token stop = {});
 
 } // namespace luxir

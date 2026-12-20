@@ -142,8 +142,8 @@ choice as `--bucket-sync.option credentials=...`.
   and, for session credentials, `AWS_SESSION_TOKEN`, once, when a store
   opens. These never change while the node runs. A session token cannot
   renew itself, so the node logs a warning and has to be restarted with new
-  credentials before the session expires. Use `container` or `imds` for a
-  node that runs on temporary credentials.
+  credentials before the session expires. Use `container`, `imds` or
+  `web-identity` for a node that runs on temporary credentials.
 - `s3.credentials=container` reads temporary credentials from the local
   endpoint that ECS task roles and EKS Pod Identity provide, and renews them
   in the background before they expire. It ignores `AWS_ACCESS_KEY_ID`,
@@ -176,13 +176,39 @@ choice as `--bucket-sync.option credentials=...`.
   agent. Each permits one trailing slash. The IMDS source ignores static
   keys and container settings.
   [AWS metadata endpoint settings](https://docs.aws.amazon.com/sdkref/latest/guide/feature-imds-credentials.html)
+- For EKS IAM roles for service accounts (IRSA), use
+  `--store.option s3.credentials=web-identity` or
+  `--bucket-sync.option credentials=web-identity`. Set `AWS_ROLE_ARN` to
+  the commercial AWS IAM role ARN (`arn:aws:iam::<account>:role/[path/]name`)
+  and `AWS_WEB_IDENTITY_TOKEN_FILE` to the projected service account token
+  file. The account has 12 digits, the IAM path is at most 512 bytes
+  including its slashes, and the role name is 1 to 64 bytes. Luxir checks
+  the settings and regular file at startup and reopens the file for every
+  STS request to pick up rotations. The token must contain 4 to 20000
+  visible ASCII bytes, with an optional final LF or CRLF. Set
+  `AWS_ROLE_SESSION_NAME` if the issuer or role trust policy requires a
+  particular name. It must be 2 to 64 ASCII letters, digits or characters
+  from `_+=,.@-`. By default each store generates one name starting with
+  `luxir-` and reuses it for renewal.
 
-Prefer `credentials=container` for task or pod roles. A container can add a
-network hop. For intended instance-role access from a container, the IMDS
-PUT response hop limit may need to be 2.
+  Allow HTTPS access to `sts.<region>.amazonaws.com` with system CA trust.
+  The region comes from `s3.region` or the bucket-sync `region` option,
+  defaulting to `us-east-1`. Use a commercial region in the form
+  `xx-name-number` with lowercase letters and digits, at most 63 bytes,
+  and without the `cn-` prefix. The STS request ignores static AWS keys,
+  `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_STS_REGIONAL_ENDPOINTS`,
+  `AWS_CA_BUNDLE` and the S3 endpoint and CA settings. Leave
+  `AWS_ENDPOINT_URL_STS` and `AWS_ENDPOINT_URL` unset or empty. STS defaults
+  to a one-hour session, and Luxir schedules renewal using the expiry STS
+  returns. EKS Pod Identity uses `credentials=container`.
+  [AWS EKS IRSA configuration](https://docs.aws.amazon.com/eks/latest/userguide/pod-configuration.html)
+  [AWS STS session settings](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html)
+
+A container can add a network hop. For intended instance-role access from
+a container, the IMDS PUT response hop limit may need to be 2.
 [AWS metadata access considerations](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html)
 
-Both renewable sources require HTTPS for the S3 endpoint. Plain HTTP is
+Renewable sources require HTTPS for the S3 endpoint. Plain HTTP is
 accepted only with `s3.path-style=true` and an endpoint whose host is a
 loopback address or `localhost`. Virtual-hosted addressing sends requests to
 the bucket's host name.
@@ -221,10 +247,10 @@ A renewal that was already under way can replace the rejected credentials
 before there is anything to withdraw: the requests are sent again all the
 same, and nothing is logged.
 
-The role name from IMDS and, when supplied, the container endpoint's role ARN
-stay fixed for as long as the store is open. The same applies to an
-`AccountId` supplied by either source. A new session of the same role is a
-renewal. A change of identity stops renewal. The current credentials serve
+The role name from IMDS, the role and account in the STS assumed-role ARN
+and, when supplied, the container endpoint's role ARN and `AccountId` stay
+fixed for as long as the store is open. A new session of the same role is
+a renewal. A change of identity stops renewal. The current credentials serve
 until their signing cutoff or S3 withdrawal. Requests then fail with a
 configuration error until the store is reopened.
 

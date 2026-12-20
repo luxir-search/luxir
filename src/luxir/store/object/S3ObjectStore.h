@@ -27,7 +27,6 @@ struct S3Options {
   std::chrono::milliseconds throttleBase = std::chrono::milliseconds(500);
 };
 
-inline constexpr size_t s3CaFileMaxBytes = 1 << 20;  // Curl copies the bundle for each connection.
 inline constexpr size_t s3MaxKeyBytes = 1024;        // AWS counts the UTF-8 bytes of the complete key, prefix included.
 
 // Throws a CONFIGURATION error unless a store can open with these options now. Reads the CA file,

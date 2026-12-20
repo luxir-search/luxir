@@ -19,6 +19,7 @@
 #include "test/CredentialEndpoint.h"
 #include "test/S3FaultProxy.h"
 #include "test/TestProcess.h"
+#include "test/TlsTestCerts.h"
 
 #include <cstdlib>
 #include <expected>
@@ -406,20 +407,19 @@ TEST(S3CredentialsTest, TheOptionSelectsOneSource) {
   auto read = [](std::map<std::string, std::string> s3) { return readCredentialsOptions(std::move(s3)).credentials; };
   EXPECT_EQ(S3CredentialSource::ENV, read({}));
   EXPECT_EQ(S3CredentialSource::ENV, read({{"credentials", "env"}}));
-  // The sources of later steps are not names yet, and nothing stands for a chain.
-  for (auto value : {"web-identity", "default", "Container", ""}) {
+  for (auto value : {"default", "Container", ""}) {
     try {
       read({{"credentials", value}});
       ADD_FAILURE() << "accepted " << value;
     } catch (const std::exception& e) {
-      EXPECT_TRUE(std::string_view(e.what()).contains("'credentials' must be env, container or imds")) << e.what();
+      EXPECT_TRUE(std::string_view(e.what()).contains("'credentials' must be env, container, imds or web-identity")) << e.what();
     }
   }
   // A source that hands out session tokens sends them in the clear only to this machine. Behind a bucket label
   // a loopback address is one no longer, so only path-style addressing of it will do.
   for (auto [endpoint, pathStyle] : {std::pair{"http://10.0.0.1:9000", "true"}, std::pair{"http://127.0.0.1:9000", "false"},
                                      std::pair{"http://localhost:9000", "false"}, std::pair{"http://s3.localhost:9000", "true"}}) {
-    for (auto source : {"container", "imds"}) {
+    for (auto source : {"container", "imds", "web-identity"}) {
       try {
         read({{"credentials", source}, {"endpoint", endpoint}, {"path-style", pathStyle}});
         ADD_FAILURE() << "accepted plain HTTP for renewable credentials at " << endpoint;
@@ -673,6 +673,339 @@ TEST(S3CredentialsTest, ImdsTimesOutEachCallAndStopsWhileHeld) {
   expectRedacted(result.error().what(), held);
 }
 
+constexpr std::string_view iamRole = "arn:aws:iam::123456789012:role/synthetic-path/team+read";
+constexpr std::string_view assumedRole = "arn:aws:sts::123456789012:assumed-role/team+read/synthetic-role+session";
+constexpr std::string_view stsNamespace = "https://sts.amazonaws.com/doc/2011-06-15/";
+constexpr std::string_view webFormPrefix =
+    "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012"
+    "%3Arole%2Fsynthetic-path%2Fteam%2Bread&RoleSessionName=synthetic-role%2Bsession&WebIdentityToken=";
+
+std::string stsSession(int generation, std::chrono::system_clock::time_point expiry, std::string_view arn = assumedRole) {
+  return std::format(
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+      "<AssumeRoleWithWebIdentityResponse xmlns=\"{}\"><AssumeRoleWithWebIdentityResult>"
+      "<AssumedRoleUser><Arn>{}</Arn><AssumedRoleId>synthetic-role</AssumedRoleId></AssumedRoleUser>"
+      "<Credentials><AccessKeyId>AKIDGEN{}</AccessKeyId><SecretAccessKey>synthetic-secret-{}</SecretAccessKey>"
+      "<SessionToken>synthetic-token-{}&amp;more</SessionToken><Expiration>{:%FT%T}.250Z</Expiration></Credentials>"
+      "<Audience>synthetic-client</Audience></AssumeRoleWithWebIdentityResult>"
+      "<ResponseMetadata><RequestId>synthetic-id</RequestId></ResponseMetadata></AssumeRoleWithWebIdentityResponse>",
+      stsNamespace, arn, generation, generation, generation, std::chrono::floor<std::chrono::seconds>(expiry));
+}
+
+std::string stsError(std::string_view code) {
+  return std::format("<ErrorResponse xmlns=\"{}\"><Error><Type>Sender</Type><Code>{}</Code>"
+                     "<Message>synthetic-reply</Message></Error><RequestId>synthetic-id</RequestId></ErrorResponse>",
+                     stsNamespace, code);
+}
+
+struct WebIdentityEndpoint {
+  TlsTestCerts certs;
+  Endpoint endpoint = Endpoint(certs.server());
+  std::filesystem::path link = certs.dir / "synthetic-token-file"; // The projected token's stable path.
+
+  WebIdentityEndpoint() { rotate("synthetic-bearer+/=\r\n"); }
+
+  void rotate(std::string_view value) {
+    auto target = newUuid();
+    std::ofstream(certs.dir / target, std::ios::binary) << value;
+    std::filesystem::create_symlink(target, certs.dir / "next");
+    std::filesystem::rename(certs.dir / "next", link);
+  }
+
+  S3WebIdentitySettings settings() const {
+    return {std::string(iamRole), link.string(), "synthetic-role+session", endpoint.origin(), certs.caCert};
+  }
+
+  std::expected<S3Credentials, ObjectStoreError> fetch(const S3WebIdentitySettings& settings, std::stop_token stop = {}) {
+    try { return s3WebIdentityCredentials(settings)->fetch(stop, std::chrono::steady_clock::now() + 10s); }
+    catch (const ObjectStoreError& e) { return std::unexpected(e); }
+  }
+
+  void expectRedacted(std::string_view text) const {
+    for (auto secret : secrets) EXPECT_FALSE(text.contains(secret));
+    EXPECT_FALSE(text.contains("synthetic-reply"));
+    EXPECT_FALSE(text.contains("synthetic-id"));
+    EXPECT_FALSE(text.contains("AssumeRoleWithWebIdentity"));
+    EXPECT_FALSE(text.contains(certs.dir.string()));
+    EXPECT_FALSE(text.contains(endpoint.origin().substr(8)));
+  }
+};
+
+TEST(S3CredentialsTest, WebIdentityValidatesOptionsWithoutNetwork) {
+  if (TestProcess::role()) {
+    auto read = [](const char* region = "us-east-1") {
+      return readCredentialsOptions({{"credentials", "web-identity"}, {"region", region},
+          {"endpoint", bucket_test::env("LUXIR_TEST_WEBID_ORIGIN")}});
+    };
+    auto invalid = [&](const char* region = "us-east-1") {
+      try { read(region); ADD_FAILURE() << "invalid web identity settings were accepted"; }
+      catch (const ObjectStoreError& e) {
+        EXPECT_EQ(Kind::CONFIGURATION, e.kind());
+        for (auto secret : secrets) EXPECT_FALSE(std::string_view(e.what()).contains(secret));
+        EXPECT_FALSE(std::string_view(e.what()).contains(TestProcess::path().string()));
+      }
+    };
+    EXPECT_EQ(S3CredentialSource::WEB_IDENTITY, read().credentials);
+    auto standard = S3WebIdentitySettings::environment(readCredentialsOptions({}).region);
+    EXPECT_EQ("https://sts.us-east-1.amazonaws.com/", standard.origin);
+    auto regional = S3WebIdentitySettings::environment(read("eu-west-2").region);
+    EXPECT_EQ("https://sts.eu-west-2.amazonaws.com/", regional.origin);
+    EXPECT_TRUE(regional.caFile.empty());
+    EXPECT_TRUE(regional.sessionName.empty());
+    for (const char* region : {"cn-north-1", "us-gov-west-1", "US-east-1", "us-east-", "us-east-1.example"}) invalid(region);
+    for (const char* var : {"AWS_ENDPOINT_URL_STS", "AWS_ENDPOINT_URL"}) {
+      setenv(var, bucket_test::env("LUXIR_TEST_WEBID_ORIGIN").c_str(), 1);
+      invalid();
+      EXPECT_EQ(S3CredentialSource::ENV, readCredentialsOptions({}).credentials);
+      unsetenv(var);
+    }
+    unsetenv("AWS_ROLE_ARN");
+    invalid();
+    for (auto arn : {"arn:aws-cn:iam::123456789012:role/team+read", "arn:aws:iam::12345678901x:role/team+read",
+                     "arn:aws:iam::123456789012:role/synthetic path/team+read", "arn:aws:iam::123456789012:role/path/"}) {
+      setenv("AWS_ROLE_ARN", arn, 1);
+      invalid();
+    }
+    setenv("AWS_ROLE_ARN", iamRole.data(), 1);
+    for (auto name : {"a", "synthetic-role/session"}) {
+      setenv("AWS_ROLE_SESSION_NAME", name, 1);
+      invalid();
+    }
+    unsetenv("AWS_ROLE_SESSION_NAME");
+    unsetenv("AWS_WEB_IDENTITY_TOKEN_FILE");
+    invalid();
+    setenv("AWS_WEB_IDENTITY_TOKEN_FILE", TestProcess::path().parent_path().c_str(), 1);
+    invalid();
+    return;
+  }
+  WebIdentityEndpoint sts;
+  TestProcess child(sts.link, "web-identity", [&](auto& env) {
+    std::erase_if(env, [](std::string_view var) { return var.starts_with("AWS_") || var.starts_with("LUXIR_TEST_WEBID_ORIGIN="); });
+    env.push_back("AWS_ROLE_ARN=" + std::string(iamRole));
+    env.push_back("AWS_WEB_IDENTITY_TOKEN_FILE=" + sts.link.string());
+    env.push_back("AWS_REGION=cn-north-1");
+    env.push_back("AWS_DEFAULT_REGION=cn-northwest-1");
+    env.push_back("AWS_STS_REGIONAL_ENDPOINTS=legacy");
+    env.push_back("AWS_CA_BUNDLE=/synthetic-path");
+    env.push_back("LUXIR_TEST_WEBID_ORIGIN=" + sts.endpoint.origin());
+  });
+  EXPECT_EQ(0, child.join());
+  EXPECT_TRUE(sts.endpoint.requests().empty());
+}
+
+TEST(S3CredentialsTest, WebIdentityUsesOneUnsignedFormAndParsesTheStsSession) {
+  WebIdentityEndpoint sts;
+  auto expiry = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now() + 1h);
+  sts.endpoint.next({200, stsSession(1, expiry)});
+  auto result = sts.fetch(sts.settings());
+  ASSERT_TRUE(result);
+  EXPECT_TRUE(result->role == assumedRole);
+  EXPECT_TRUE(result->account == "123456789012");
+  EXPECT_TRUE(result->sessionToken == "synthetic-token-1&more");
+  EXPECT_EQ(expiry + 250ms, result->expiry);
+  auto requests = sts.endpoint.requests();
+  ASSERT_EQ(1u, requests.size());
+  const auto& request = requests.front();
+  EXPECT_EQ("POST", request.method);
+  EXPECT_EQ("/", request.target);
+  EXPECT_EQ("application/x-www-form-urlencoded", request.contentType);
+  EXPECT_EQ(std::to_string(request.bodyLength), request.contentLength);
+  EXPECT_FALSE(request.authorization);
+  EXPECT_FALSE(request.expect);
+  EXPECT_TRUE(request.body == std::string(webFormPrefix) + "synthetic-bearer%2B%2F%3D");
+}
+
+TEST(S3CredentialsTest, WebIdentityRefusesUntrustedCaAndRedirects) {
+  WebIdentityEndpoint sts;
+  auto rejected = [&](S3WebIdentitySettings settings) {
+    auto result = sts.fetch(settings);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(Kind::CONFIGURATION, result.error().kind());
+    sts.expectRedacted(result.error().what());
+  };
+  auto settings = sts.settings();
+  settings.caFile.clear();
+  rejected(settings); // The private server CA is not in system trust.
+  settings.caFile = sts.link.string();
+  rejected(settings); // An invalid CA file.
+  for (auto origin : {"http://127.0.0.1", "https://127.0.0.1//", "https://127.0.0.1?", "https://user@127.0.0.1"}) {
+    settings = sts.settings();
+    settings.origin = origin;
+    rejected(settings);
+  }
+  EXPECT_TRUE(sts.endpoint.requests().empty());
+
+  Endpoint target(sts.certs.server());
+  sts.endpoint.next({307, stsError("AccessDenied"), false, target.origin() + "/synthetic-path"});
+  rejected(sts.settings());
+  EXPECT_EQ(1u, sts.endpoint.requests().size());
+  EXPECT_TRUE(target.requests().empty());
+}
+
+TEST(S3CredentialsTest, WebIdentityRefusesInvalidTokenFiles) {
+  WebIdentityEndpoint sts;
+  for (const auto& value : {std::string("abc"), std::string("synthetic-bearer\r"), std::string("synthetic-bearer\n\n"),
+                           std::string("synthetic-bearer\x7f"), std::string("synthetic bearer"), std::string(20001, 'x'),
+                           std::string((64 << 10) + 1, 'x')}) {
+    sts.rotate(value);
+    auto result = sts.fetch(sts.settings());
+    ASSERT_FALSE(result);
+    EXPECT_EQ(Kind::CONFIGURATION, result.error().kind());
+    sts.expectRedacted(result.error().what());
+  }
+  EXPECT_TRUE(sts.endpoint.requests().empty());
+}
+
+TEST(S3CredentialsTest, WebIdentityRetriesTransientFailuresOnceAndKeepsTheGeneratedSession) {
+  WebIdentityEndpoint sts;
+  auto settings = sts.settings();
+  settings.sessionName.clear();
+  auto source = s3WebIdentityCredentials(settings);
+  const Endpoint::Reply transient[] = {
+      {.disconnect = true}, {408}, {429}, {503}, {503, std::string((64 << 10) + 1, 'x')},
+      {400, stsError("IDPCommunicationError")}, {400, stsError("Throttling")}, {400, stsError("ThrottlingException")},
+  };
+  for (const auto& reply : transient) {
+    SCOPED_TRACE(reply.status);
+    auto before = sts.endpoint.requests().size();
+    sts.endpoint.next(reply);
+    sts.endpoint.next(reply);
+    try {
+      source->fetch({}, std::chrono::steady_clock::now() + 10s);
+      ADD_FAILURE() << "transient STS replies were accepted";
+    } catch (const ObjectStoreError& e) {
+      EXPECT_EQ(Kind::RETRY_EXHAUSTED, e.kind());
+      sts.expectRedacted(e.what());
+    }
+    EXPECT_EQ(before + 2, sts.endpoint.requests().size());
+  }
+  auto requests = sts.endpoint.requests();
+  ASSERT_EQ(2 * std::size(transient), requests.size());
+  for (const auto& request : requests) {
+    EXPECT_TRUE(request.body.contains("&RoleSessionName=luxir-"));
+    EXPECT_TRUE(request.body == requests.front().body);
+  }
+}
+
+TEST(S3CredentialsTest, WebIdentityRetriesARefusedTokenOnlyAfterRotation) {
+  WebIdentityEndpoint sts;
+  const std::pair<unsigned, const char*> rejections[] = {
+      {400, "InvalidIdentityToken"}, {403, "ExpiredToken"}, {403, "ExpiredTokenException"},
+  };
+  for (auto [status, code] : rejections) {
+    auto before = sts.endpoint.requests().size();
+    sts.endpoint.next({status, stsError(code)});
+    auto result = sts.fetch(sts.settings());
+    ASSERT_FALSE(result);
+    EXPECT_EQ(Kind::RETRY_EXHAUSTED, result.error().kind());
+    sts.expectRedacted(result.error().what());
+    EXPECT_EQ(before + 1, sts.endpoint.requests().size());
+  }
+
+  sts.endpoint.next({400, stsError("InvalidIdentityToken"), true});
+  sts.endpoint.next({200, stsSession(1, std::chrono::system_clock::now() + 1h)});
+  auto renewal = std::async(std::launch::async, [&] { return sts.fetch(sts.settings()); });
+  ASSERT_TRUE(poll([&] { return sts.endpoint.held() == 1; }));
+  sts.rotate("synthetic-bearer-second/+=\n");
+  sts.endpoint.release();
+  ASSERT_TRUE(renewal.get());
+  auto requests = sts.endpoint.requests();
+  ASSERT_EQ(std::size(rejections) + 2, requests.size());
+  EXPECT_TRUE(requests[requests.size() - 2].body == std::string(webFormPrefix) + "synthetic-bearer%2B%2F%3D");
+  EXPECT_TRUE(requests.back().body == std::string(webFormPrefix) + "synthetic-bearer-second%2F%2B%3D");
+}
+
+TEST(S3CredentialsTest, WebIdentityLeavesTimeForARetryWhenStsStalls) {
+  WebIdentityEndpoint sts;
+  sts.endpoint.next({.held = true});
+  sts.endpoint.next({200, stsSession(1, std::chrono::system_clock::now() + 1h)});
+  auto source = s3WebIdentityCredentials(sts.settings());
+  auto result = source->fetch({}, std::chrono::steady_clock::now() + 3s);
+  EXPECT_TRUE(result.sessionToken == "synthetic-token-1&more");
+  EXPECT_EQ(1u, sts.endpoint.held());
+  EXPECT_EQ(2u, sts.endpoint.requests().size());
+}
+
+TEST(S3CredentialsTest, WebIdentityInterpretsOnlyCompleteStsErrors) {
+  WebIdentityEndpoint sts;
+  const Endpoint::Reply replies[] = {
+      {403, stsError("AccessDenied")}, {403, stsError("IDPRejectedClaim")}, {403, stsError("RegionDisabled")},
+      {403, stsError("ThrottlingException")}, {400, stsError("Throttling") + "synthetic-reply"},
+      {400, stsError("Throttling</Code><Code>Throttling")}, {400, "<ErrorResponse><Error><Code>Throttling</Code>"},
+      {400, "<Error><Code>Throttling</Code></Error>"},
+      {400, stsError("Throttling") + std::string((64 << 10) + 1, 'x')},
+  };
+  for (const auto& reply : replies) {
+    auto before = sts.endpoint.requests().size();
+    sts.endpoint.next(reply);
+    auto result = sts.fetch(sts.settings());
+    ASSERT_FALSE(result);
+    EXPECT_EQ(Kind::CONFIGURATION, result.error().kind());
+    sts.expectRedacted(result.error().what());
+    EXPECT_EQ(before + 1, sts.endpoint.requests().size());
+  }
+}
+
+TEST(S3CredentialsTest, WebIdentityRefusesBadSuccessDocumentsWithoutRetry) {
+  WebIdentityEndpoint sts;
+  auto valid = stsSession(1, std::chrono::system_clock::now() + 1h);
+  auto replace = [&](std::string_view from, std::string_view to) {
+    auto changed = valid;
+    return changed.replace(changed.find(from), from.size(), to);
+  };
+  for (const auto& body : {
+           valid + "synthetic-reply", valid.substr(0, valid.size() - 1),
+           replace("<AssumedRoleUser>", "<!DOCTYPE fake><AssumedRoleUser>"),
+           replace("<AccessKeyId>AKIDGEN1</AccessKeyId>", ""),
+           replace("</SessionToken>", "</SessionToken><SessionToken>synthetic-token-2</SessionToken>"),
+           replace("<Expiration>", "<Expiration><Nested/>"),
+           replace("<Credentials>", "<Credentials/><Credentials>"),
+           replace("&amp;", "&synthetic-reply;"),
+           replace("&amp;more", "&amp;more\n"),
+           replace(assumedRole, "synthetic-role"), replace(assumedRole, "arn:aws:sts::123456789012:assumed-role/team+read/other"),
+           std::string((64 << 10) + 1, 'x')}) {
+    auto before = sts.endpoint.requests().size();
+    sts.endpoint.next({200, body});
+    auto result = sts.fetch(sts.settings());
+    ASSERT_FALSE(result);
+    EXPECT_EQ(Kind::RETRY_EXHAUSTED, result.error().kind());
+    sts.expectRedacted(result.error().what());
+    EXPECT_EQ(before + 1, sts.endpoint.requests().size());
+  }
+}
+
+TEST(S3CredentialsTest, WebIdentityCancelsAnInFlightPost) {
+  WebIdentityEndpoint sts;
+  sts.endpoint.next({.held = true});
+  std::stop_source stop;
+  auto pending = std::async(std::launch::async, [&] { return sts.fetch(sts.settings(), stop.get_token()); });
+  ASSERT_TRUE(poll([&] { return sts.endpoint.held() == 1; }));
+  auto began = std::chrono::steady_clock::now();
+  stop.request_stop();
+  auto result = pending.get();
+  EXPECT_LT(std::chrono::steady_clock::now() - began, 500ms);
+  ASSERT_FALSE(result);
+  EXPECT_EQ(Kind::CANCELLED, result.error().kind());
+  EXPECT_EQ(1u, sts.endpoint.requests().size());
+  sts.expectRedacted(result.error().what());
+}
+
+TEST(S3CredentialsTest, WebIdentityRejectsRoleAndAccountDriftAtOpen) {
+  WebIdentityEndpoint sts;
+  for (auto arn : {"arn:aws:sts::123456789012:assumed-role/synthetic-role/synthetic-role+session",
+                   "arn:aws:sts::123456789013:assumed-role/team+read/synthetic-role+session"}) {
+    sts.endpoint.next({200, stsSession(1, std::chrono::system_clock::now() + 1h, arn)});
+    try {
+      s3RefreshingCredentials(s3WebIdentityCredentials(sts.settings()));
+      ADD_FAILURE() << "STS role or account drift was accepted";
+    } catch (const ObjectStoreError& e) {
+      EXPECT_EQ(Kind::CONFIGURATION, e.kind());
+      sts.expectRedacted(e.what());
+    }
+  }
+  EXPECT_EQ(2u, sts.endpoint.requests().size());
+}
+
 TEST(S3CredentialsTest, AFixedSessionTokenIsWarnedAboutOnce) {
   CapturedLog log;
   auto keys = s3FixedCredentials({"AKIDGEN1", "synthetic-secret-1", ""});
@@ -881,6 +1214,60 @@ protected:
     return trace.empty() ? "no request" : trace.back().signer;
   }
 };
+
+class S3RefreshTestWebIdentity : public S3RefreshTest {
+protected:
+  WebIdentityEndpoint sts;
+
+  void openWebIdentity() {
+    sts.endpoint.next({200, stsSession(1, clock.utc() + 60min)});
+    provider = s3RefreshingCredentials(s3WebIdentityCredentials(sts.settings()), clock.tuning());
+    store = std::make_unique<S3ObjectStore>(options, provider);
+  }
+
+  void TearDown() override {
+    S3RefreshTest::TearDown();
+    for (const auto& failure : failures) sts.expectRedacted(failure);
+    sts.expectRedacted(log.text());
+  }
+};
+
+TEST_F(S3RefreshTestWebIdentity, RenewsWithARotatedTokenAndSignsWithTheReturnedSession) {
+  openWebIdentity();
+  EXPECT_EQ(std::nullopt, get());
+  EXPECT_EQ(signer(1), lastSigner());
+
+  sts.rotate("synthetic-bearer-second/+=\n");
+  sts.endpoint.next({200, stsSession(2, clock.utc() + 118min)});
+  clock.advance(56min);
+  ASSERT_TRUE(poll([&] { return generation() == 2; }));
+  auto snapshot = provider->credentials();
+  ASSERT_TRUE(snapshot);
+  EXPECT_TRUE(snapshot->credentials.sessionToken == "synthetic-token-2&more");
+  EXPECT_EQ(std::nullopt, get());
+  EXPECT_EQ(signer(2), lastSigner());
+  auto requests = sts.endpoint.requests();
+  ASSERT_EQ(2u, requests.size());
+  EXPECT_TRUE(requests[0].body == std::string(webFormPrefix) + "synthetic-bearer%2B%2F%3D");
+  EXPECT_TRUE(requests[1].body == std::string(webFormPrefix) + "synthetic-bearer-second%2F%2B%3D");
+}
+
+TEST_F(S3RefreshTestWebIdentity, RenewalLatchesRoleDriftUntilReopen) {
+  openWebIdentity();
+  sts.endpoint.next({200, stsSession(2, clock.utc() + 118min,
+      "arn:aws:sts::123456789012:assumed-role/synthetic-role/synthetic-role+session")});
+  clock.advance(56min);
+  auto round = provider->round();
+  ASSERT_TRUE(poll([&] { return round->ended.load(std::memory_order_acquire); }));
+  EXPECT_EQ(Kind::CONFIGURATION, round->failure);
+  EXPECT_EQ(1u, log.count("nothing more is fetched"));
+  EXPECT_EQ(std::nullopt, get());
+  EXPECT_EQ(signer(1), lastSigner());
+  clock.advance(5min);
+  EXPECT_EQ(Kind::CONFIGURATION, get());
+  EXPECT_EQ(Kind::CONFIGURATION, get());
+  EXPECT_EQ(2u, sts.endpoint.requests().size());
+}
 
 TEST_F(S3RefreshTest, ImdsRenewsCredentialsIndependentlyOfTheMetadataToken) {
   openImds();

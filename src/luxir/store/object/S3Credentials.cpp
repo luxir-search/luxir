@@ -4,6 +4,7 @@
 #include "S3Curl.h"
 #include "S3List.h"
 #include "luxir/util/DateTime.h"
+#include "luxir/util/Uuid.h"
 #include "luxir/util/log.h"
 #include "luxir/util/luxir_util.h"
 
@@ -148,7 +149,8 @@ size_t receive(char* data, size_t unit, size_t count, void* context) noexcept {
 // One HTTP exchange, bounded by `deadline` and interruptible by `stop`.
 Reply exchange(const s3::Url& url, const char* scheme, const char* method,
                std::initializer_list<const char*> lines, const std::string& pin,
-               std::stop_token stop, Steady deadline, std::string_view source) {
+               std::stop_token stop, Steady deadline, std::string_view source,
+               std::string_view form = {}, const s3::Trust* trust = nullptr) {
   Reply reply;
   using List = std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>;
   List headers(nullptr, curl_slist_free_all);
@@ -183,6 +185,7 @@ Reply exchange(const s3::Url& url, const char* scheme, const char* method,
   set(CURLOPT_NOSIGNAL, 1L);
   set(CURLOPT_SSL_VERIFYPEER, 1L);
   set(CURLOPT_SSL_VERIFYHOST, 2L);
+  if (trust) s3::bindTrust(*trust, set);
   set(CURLOPT_FORBID_REUSE, 1L);
   set(CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)sourceMaxBytes);
   set(CURLOPT_TIMEOUT_MS, (long)remaining.count());
@@ -190,6 +193,10 @@ Reply exchange(const s3::Url& url, const char* scheme, const char* method,
   if (!pin.empty()) set(CURLOPT_RESOLVE, append(resolve, pin.c_str()));
   for (const char* line : lines) if (*line) append(headers, line);
   if (headers) set(CURLOPT_HTTPHEADER, headers.get());
+  if (!form.empty()) {
+    set(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)form.size());
+    set(CURLOPT_POSTFIELDS, form.data());
+  }
   set(CURLOPT_WRITEFUNCTION, &receive);
   set(CURLOPT_WRITEDATA, &reply);
   if (curl_multi_add_handle(multi.get(), easy.get()) != CURLM_OK) throw credentialError(source, Kind::CONFIGURATION, "cannot start the request");
@@ -211,6 +218,18 @@ Reply exchange(const s3::Url& url, const char* scheme, const char* method,
   return reply;
 }
 
+S3Credentials credentialFields(S3Credentials keys, std::string_view expiration, std::string_view source) {
+  if (keys.accessKey.empty() || keys.secretKey.empty() || keys.sessionToken.empty() || expiration.empty()) {
+    throw credentialError(source, Kind::RETRY_EXHAUSTED, "the reply lacks AccessKeyId, SecretAccessKey, Token or Expiration");
+  }
+  keys.expiry = parseExpiry(expiration);
+  if (!keys.expiry) throw credentialError(source, Kind::RETRY_EXHAUSTED, "the reply has an Expiration that is not a full ISO 8601 timestamp");
+  if (headerUnsafe(keys.accessKey) || headerUnsafe(keys.secretKey) || headerUnsafe(keys.sessionToken)) {
+    throw credentialError(source, Kind::RETRY_EXHAUSTED, "the reply has control bytes in a credential");
+  }
+  return keys;
+}
+
 S3Credentials parseCredentials(const std::string& body, std::string_view source, std::string_view role = {}) {
   CredentialReply reply;
   // The parser's own message quotes the input, so only the fact of a failure is reported.
@@ -222,18 +241,33 @@ S3Credentials parseCredentials(const std::string& body, std::string_view source,
     throw credentialError(source, Kind::RETRY_EXHAUSTED, "the reply carries an error code");
   }
   if (!role.empty() && !reply.Code.seen) throw credentialError(source, Kind::RETRY_EXHAUSTED, "the reply lacks Code");
-  for (auto* field : {&reply.AccessKeyId, &reply.SecretAccessKey, &reply.Token, &reply.Expiration}) {
-    if (field->text.empty()) {
-      throw credentialError(source, Kind::RETRY_EXHAUSTED, "the reply lacks AccessKeyId, SecretAccessKey, Token or Expiration");
-    }
+  return credentialFields({std::move(reply.AccessKeyId.text), std::move(reply.SecretAccessKey.text),
+                           std::move(reply.Token.text), {},
+                           role.empty() ? std::move(reply.RoleArn.text) : std::string(role),
+                           std::move(reply.AccountId.text)}, reply.Expiration.text, source);
+}
+
+std::string readCredentialFile(const std::string& path, std::string_view source, std::string_view name) {
+  auto invalid = [&](std::string_view what) {
+    return credentialError(source, Kind::CONFIGURATION, std::string(name) + ' ' + std::string(what));
+  };
+  int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) throw invalid("cannot be opened");
+  auto closer = scope_guard([&] { ::close(fd); });
+  struct stat info;
+  if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) throw invalid("is not a regular file");
+  std::string text(sourceMaxBytes + 1, '\0');
+  size_t size = 0;
+  while (size < text.size()) {
+    auto got = ::read(fd, text.data() + size, text.size() - size);
+    if (got < 0 && errno == EINTR) continue;
+    if (got < 0) throw invalid("cannot be read");
+    if (!got) break;
+    size += (size_t)got;
   }
-  auto expiry = parseExpiry(reply.Expiration.text);
-  if (!expiry) throw credentialError(source, Kind::RETRY_EXHAUSTED, "the reply has an Expiration that is not a full ISO 8601 timestamp");
-  if (headerUnsafe(reply.AccessKeyId.text) || headerUnsafe(reply.SecretAccessKey.text) || headerUnsafe(reply.Token.text)) {
-    throw credentialError(source, Kind::RETRY_EXHAUSTED, "the reply has control bytes in a credential");
-  }
-  return {std::move(reply.AccessKeyId.text), std::move(reply.SecretAccessKey.text), std::move(reply.Token.text), expiry,
-          role.empty() ? std::move(reply.RoleArn.text) : std::string(role), std::move(reply.AccountId.text)};
+  if (size > sourceMaxBytes) throw invalid("is larger than 64 KiB");
+  text.resize(size);
+  return text;
 }
 
 // The task and pod role endpoint. See the AWS SDK reference, "Container credential provider".
@@ -269,26 +303,12 @@ class ContainerCredentials final : public S3CredentialFetcher {
   std::string authorization() const {
     if (tokenFile.empty()) return token;
     constexpr std::string_view name = "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE";
-    auto invalid = [&](std::string_view what) { return error(Kind::CONFIGURATION, std::string(name) + ' ' + std::string(what)); };
-    int fd = ::open(tokenFile.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) throw invalid("cannot be opened");
-    auto closer = scope_guard([&] { ::close(fd); });
-    struct stat info;
-    if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) throw invalid("is not a regular file");
-    std::string text(sourceMaxBytes + 1, '\0');
-    size_t size = 0;
-    while (size < text.size()) {
-      auto got = ::read(fd, text.data() + size, text.size() - size);
-      if (got < 0 && errno == EINTR) continue;
-      if (got < 0) throw invalid("cannot be read");
-      if (!got) break;
-      size += (size_t)got;
-    }
-    if (size > sourceMaxBytes) throw invalid("is larger than 64 KiB");
-    text.resize(size);
+    auto text = readCredentialFile(tokenFile, "container", name);
     if (text.ends_with('\n')) text.pop_back();
     if (text.ends_with('\r')) text.pop_back();
-    if (text.empty() || headerUnsafe(text)) throw invalid("is empty or has control bytes");
+    if (text.empty() || headerUnsafe(text)) {
+      throw error(Kind::CONFIGURATION, "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE is empty or has control bytes");
+    }
     return text;
   }
 
@@ -366,17 +386,21 @@ public:
   }
 };
 
-std::string_view imdsText(std::string_view text) {
+std::string_view stripLineEnding(std::string_view text) {
   if (text.ends_with("\r\n")) text.remove_suffix(2);
   else if (text.ends_with('\n')) text.remove_suffix(1);
   return text;
 }
 
-bool imdsRole(std::string_view name) {
-  return !name.empty() && name.size() <= 64 && name != "." && name != ".." && std::ranges::all_of(name, [](char c) {
+bool iamName(std::string_view name, size_t minimum = 1) {
+  return name.size() >= minimum && name.size() <= 64 && std::ranges::all_of(name, [](char c) {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
         std::string_view("_+=,.@-").contains(c);
   });
+}
+
+bool imdsRole(std::string_view name) {
+  return name != "." && name != ".." && iamName(name);
 }
 
 class ImdsCredentials final : public S3CredentialFetcher {
@@ -433,14 +457,14 @@ public:
 
       auto body = call("PUT", "/latest/api/token", "token", {"Content-Length: 0", "X-aws-ec2-metadata-token-ttl-seconds: 60"});
       if (!body) continue;
-      auto token = imdsText(*body);
+      auto token = stripLineEnding(*body);
       if (token.empty() || token.size() > 4096 || !std::ranges::all_of(token, [](char c) { return c >= '!' && c <= '~'; })) {
         throw credentialError(name(), Kind::RETRY_EXHAUSTED, "invalid metadata token");
       }
       auto header = "X-aws-ec2-metadata-token: " + std::string(token);
       auto list = call("GET", roles, "role list", {header.c_str()});
       if (!list) continue;
-      auto role = imdsText(*list);
+      auto role = stripLineEnding(*list);
       bool multiple = role.contains('\n') && !role.ends_with('\r') &&
           std::ranges::all_of(role | std::views::split('\n'), [](auto line) {
         std::string_view part(line);
@@ -456,6 +480,138 @@ public:
       if (auto json = call("GET", roles + s3::encode(role), "role credentials", {header.c_str()})) {
         return parseCredentials(*json, name(), role);
       }
+    }
+  }
+};
+
+constexpr std::string_view webIdentity = "web-identity";
+
+// Splits the account from the resource after a caller-supplied ARN prefix.
+std::string_view arnAccount(std::string_view& arn, std::string_view prefix, std::string_view resource) {
+  if (!arn.starts_with(prefix)) return {};
+  arn.remove_prefix(prefix.size());
+  auto account = arn.substr(0, 12);
+  if (!shaped(account, "dddddddddddd") || !arn.substr(12).starts_with(resource)) return {};
+  arn.remove_prefix(12 + resource.size());
+  return account;
+}
+
+bool visible(unsigned char c) { return c >= 0x21 && c <= 0x7e; }
+
+class WebIdentityCredentials final : public S3CredentialFetcher {
+  const S3WebIdentitySettings settings;
+  const std::shared_ptr<const s3::CurlRuntime> runtime = s3::curlRuntime();
+  s3::Url url = s3::Url(curl_url(), curl_url_cleanup); // The validated regional STS destination.
+  s3::Trust trust;                // Private roots only when supplied directly by a C++ caller.
+  std::string_view account;       // The configured IAM account, borrowed from settings.roleArn.
+  std::string_view role;          // The configured ARN's final role name; STS omits the IAM path.
+  std::minstd_rand random = std::minstd_rand(std::random_device()());
+
+  static ObjectStoreError error(Kind kind, std::string_view reason) {
+    return credentialError(webIdentity, kind, reason);
+  }
+
+  std::string token() const {
+    auto text = readCredentialFile(settings.tokenFile, name(), "AWS_WEB_IDENTITY_TOKEN_FILE");
+    text.resize(stripLineEnding(text).size());
+    if (text.size() < 4 || text.size() > 20000 || !std::ranges::all_of(text, visible)) {
+      throw error(Kind::CONFIGURATION, "AWS_WEB_IDENTITY_TOKEN_FILE must contain 4 to 20000 visible ASCII bytes");
+    }
+    return text;
+  }
+
+  S3Credentials parse(std::string_view body) const {
+    auto fields = s3::stsFields(body);
+    auto invalid = [] { return error(Kind::RETRY_EXHAUSTED, "invalid STS credentials reply"); };
+    if (!fields) throw invalid();
+    auto decode = [&](std::string_view text) {
+      try { return s3::textOf(text); }
+      catch (const ObjectStoreError&) { throw invalid(); }
+    };
+    auto keys = credentialFields({decode(fields->accessKey), decode(fields->secretKey), decode(fields->sessionToken),
+                                  {}, decode(fields->arn)}, decode(fields->expiration), name());
+    auto resource = std::string_view(keys.role);
+    auto replyAccount = arnAccount(resource, "arn:aws:sts::", ":assumed-role/");
+    auto slash = resource.find('/');
+    if (replyAccount.empty() || slash == resource.npos || !iamName(resource.substr(0, slash)) ||
+        !iamName(resource.substr(slash + 1), 2)) throw invalid();
+    if (replyAccount != account || resource.substr(0, slash) != role) {
+      throw IdentityChanged("S3 web-identity credentials: STS returned a different role or account");
+    }
+    if (resource.substr(slash + 1) != settings.sessionName) throw invalid();
+    keys.account = replyAccount;
+    return keys;
+  }
+
+public:
+  explicit WebIdentityCredentials(S3WebIdentitySettings settings) : settings(std::move(settings)) {
+    if (!url) throw std::bad_alloc();
+    auto resource = std::string_view(this->settings.roleArn);
+    account = arnAccount(resource, "arn:aws:iam::", ":role");
+    auto slash = resource.rfind('/');
+    auto path = resource.substr(0, slash == resource.npos ? 0 : slash + 1);
+    role = resource.substr(path.size());
+    if (this->settings.roleArn.size() < 20 || this->settings.roleArn.size() > 2048 || account.empty() ||
+        !path.starts_with('/') || path.size() == 2 || path.size() > 512 || !std::ranges::all_of(path, visible) ||
+        !iamName(role)) {
+      throw error(Kind::CONFIGURATION, "AWS_ROLE_ARN must name a commercial IAM role");
+    }
+    if (!this->settings.sessionName.empty() && !iamName(this->settings.sessionName, 2)) {
+      throw error(Kind::CONFIGURATION, "AWS_ROLE_SESSION_NAME must be a valid STS session name");
+    }
+    if (this->settings.tokenFile.empty()) throw error(Kind::CONFIGURATION, "set AWS_WEB_IDENTITY_TOKEN_FILE");
+    auto origin = std::string_view(this->settings.origin);
+    if (origin.ends_with('/')) origin.remove_suffix(1);
+    if (!origin.starts_with("https://") || origin.size() <= 8 || origin.substr(8).find_first_of("/?#@\\") != origin.npos ||
+        !std::ranges::all_of(origin, visible) ||
+        curl_url_set(url.get(), CURLUPART_URL, this->settings.origin.c_str(), CURLU_DISALLOW_USER) != CURLUE_OK) {
+      throw error(Kind::CONFIGURATION, "STS requires a bare HTTPS origin");
+    }
+    trust = s3::loadTrust(this->settings.caFile, "S3 web-identity credentials: cannot load the STS CA file");
+  }
+
+  std::string_view name() const override { return webIdentity; }
+  void check() const { token(); }
+
+  S3Credentials fetch(std::stop_token stop, Steady deadline, std::string_view) override {
+    auto checkStop = [&] {
+      if (stop.stop_requested()) throw error(Kind::CANCELLED, "the fetch was stopped");
+    };
+    auto prefix = "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=" + s3::encode(settings.roleArn) +
+        "&RoleSessionName=" + s3::encode(settings.sessionName) + "&WebIdentityToken=";
+    std::string refused;
+    for (bool retried = false;; retried = true) {
+      checkStop();
+      auto now = std::chrono::steady_clock::now();
+      auto current = token();
+      checkStop();
+      if (current == refused) throw error(Kind::RETRY_EXHAUSTED, "STS refused the unchanged web identity token");
+      auto form = prefix + s3::encode(current);
+      auto reply = exchange(url, "https", "POST", {"Content-Type: application/x-www-form-urlencoded", "Expect:"}, {},
+                            stop, retried ? deadline : now + (deadline - now) / 2, name(), form, &trust);
+      checkStop();
+      if (reply.code == CURLE_PEER_FAILED_VERIFICATION || reply.code == CURLE_SSL_CACERT_BADFILE) {
+        throw error(Kind::CONFIGURATION, "TLS verification of STS failed");
+      }
+      bool oversized = reply.oversized || reply.code == CURLE_FILESIZE_EXCEEDED;
+      bool incomplete = reply.code != CURLE_OK && !oversized;
+      if (oversized && reply.status == 200) throw error(Kind::RETRY_EXHAUSTED, "the STS reply is larger than 64 KiB");
+      if (reply.code == CURLE_OK && reply.status == 200) return parse(reply.body);
+      auto code = reply.code == CURLE_OK && (reply.status == 400 || reply.status == 403) ? s3::stsErrorCode(reply.body) : "";
+      bool invalidToken = code == "InvalidIdentityToken" || code == "ExpiredToken" || code == "ExpiredTokenException";
+      bool transient = reply.status / 100 != 3 && (incomplete || reply.status == 408 || reply.status == 429 ||
+          reply.status / 100 == 5 || invalidToken ||
+          (reply.status == 400 && (code == "IDPCommunicationError" || code == "Throttling" || code == "ThrottlingException")));
+      auto wait = Millis(std::uniform_int_distribution<int64_t>(100, 300)(random));
+      if (transient && !retried && std::chrono::steady_clock::now() + wait < deadline) {
+        if (invalidToken) refused = std::move(current);
+        pause(stop, wait);
+        checkStop();
+        continue;
+      }
+      if (oversized && reply.status == 0) throw error(Kind::RETRY_EXHAUSTED, "the STS reply is larger than 64 KiB");
+      throw error(transient ? Kind::RETRY_EXHAUSTED : Kind::CONFIGURATION,
+                  reply.status ? "STS HTTP " + std::to_string(reply.status) : "no STS reply");
     }
   }
 };
@@ -842,21 +998,48 @@ std::unique_ptr<S3CredentialFetcher> s3ImdsCredentials(S3ImdsSettings settings) 
   return std::make_unique<ImdsCredentials>(settings.origin());
 }
 
+S3WebIdentitySettings S3WebIdentitySettings::environment(std::string_view region) {
+  if (!variable("AWS_ENDPOINT_URL_STS").empty() || !variable("AWS_ENDPOINT_URL").empty()) {
+    throw credentialError(webIdentity, Kind::CONFIGURATION, "AWS_ENDPOINT_URL_STS and AWS_ENDPOINT_URL must be unset or empty");
+  }
+  auto separator = region.rfind('-');
+  auto lower = [](char c) { return c >= 'a' && c <= 'z'; };
+  auto digit = [](char c) { return c >= '0' && c <= '9'; };
+  if (region.size() < 6 || region.size() > 63 || region[2] != '-' || region.starts_with("cn-") ||
+      separator <= 3 || separator == region.npos || separator + 1 == region.size() ||
+      !std::ranges::all_of(region.substr(0, 2), lower) ||
+      !std::ranges::all_of(region.substr(3, separator - 3), lower) ||
+      !std::ranges::all_of(region.substr(separator + 1), digit)) {
+    throw credentialError(webIdentity, Kind::CONFIGURATION, "s3.region must be a commercial AWS region for STS");
+  }
+  return {variable("AWS_ROLE_ARN"), variable("AWS_WEB_IDENTITY_TOKEN_FILE"), variable("AWS_ROLE_SESSION_NAME"),
+          "https://sts." + std::string(region) + ".amazonaws.com/"};
+}
+
+std::unique_ptr<S3CredentialFetcher> s3WebIdentityCredentials(S3WebIdentitySettings settings) {
+  if (settings.sessionName.empty()) settings.sessionName = "luxir-" + newUuid();
+  return std::make_unique<WebIdentityCredentials>(std::move(settings));
+}
+
 std::shared_ptr<S3CredentialProvider> s3RefreshingCredentials(std::unique_ptr<S3CredentialFetcher> fetcher,
                                                               S3RefreshTuning tuning, std::stop_token stop) {
   return std::make_shared<RefreshingCredentials>(std::move(fetcher), std::move(tuning), stop);
 }
 
-void validateS3Credentials(S3CredentialSource source) {
+void validateS3Credentials(S3CredentialSource source, std::string_view region) {
   if (source == S3CredentialSource::CONTAINER) ContainerCredentials(S3ContainerSettings::environment()).check();
   if (source == S3CredentialSource::IMDS) S3ImdsSettings::environment().origin();
+  if (source == S3CredentialSource::WEB_IDENTITY) WebIdentityCredentials(S3WebIdentitySettings::environment(region)).check();
 }
 
-std::shared_ptr<S3CredentialProvider> openS3Credentials(S3CredentialSource source, std::stop_token stop) {
+std::shared_ptr<S3CredentialProvider> openS3Credentials(S3CredentialSource source, std::string_view region, std::stop_token stop) {
   if (source == S3CredentialSource::CONTAINER) {
     return s3RefreshingCredentials(s3ContainerCredentials(S3ContainerSettings::environment()), {}, stop);
   }
   if (source == S3CredentialSource::IMDS) return s3RefreshingCredentials(s3ImdsCredentials(S3ImdsSettings::environment()), {}, stop);
+  if (source == S3CredentialSource::WEB_IDENTITY) {
+    return s3RefreshingCredentials(s3WebIdentityCredentials(S3WebIdentitySettings::environment(region)), {}, stop);
+  }
   return s3FixedCredentials({variable("AWS_ACCESS_KEY_ID"), variable("AWS_SECRET_ACCESS_KEY"), variable("AWS_SESSION_TOKEN")});
 }
 
@@ -865,7 +1048,7 @@ std::shared_ptr<S3CredentialProvider> s3FixedCredentials(S3Credentials credentia
   LOG_INFO("S3 credentials: source env");
   if (!credentials.sessionToken.empty()) {
     LOG_WARN("S3 credentials: AWS_SESSION_TOKEN is fixed and cannot renew itself. Restart the node with new "
-             "credentials before the session expires, or select a source that renews them (credentials=container or imds)");
+             "credentials before the session expires, or select credentials=container, credentials=imds or credentials=web-identity");
   }
   return std::make_shared<FixedCredentials>(std::move(credentials));
 }

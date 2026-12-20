@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "S3List.h"
 
+#include <algorithm>
 #include <charconv>
+#include <span>
 
 namespace luxir::s3 {
 namespace {
@@ -47,29 +49,6 @@ Element take(std::string_view& xml) {
   auto text = xml.substr(0, close);
   xml.remove_prefix(close + closing.size());
   return {name, text};
-}
-
-std::string textOf(std::string_view text) {
-  std::string result;
-  while (!text.empty()) {
-    auto amp = text.find_first_of("&<");
-    result.append(text.substr(0, amp));
-    if (amp == text.npos) break;
-    if (text[amp] != '&') badList();
-    auto end = text.find(';', amp + 1);
-    if (end == text.npos) badList();
-    auto entity = text.substr(amp + 1, end - amp - 1);
-    if (entity == "amp") result += '&';
-    else if (entity == "quot") result += '"';
-    else if (entity == "apos") result += '\'';
-    else if (entity == "lt") result += '<';
-    else if (entity == "gt") result += '>';
-    else if (entity == "#34" || entity == "#x22") result += '"';
-    else if (entity == "#39" || entity == "#x27") result += '\'';
-    else badList();
-    text.remove_prefix(end + 1);
-  }
-  return result;
 }
 
 std::string decodeKey(std::string_view key) {
@@ -201,29 +180,28 @@ bool takeDeclaration(std::string_view& xml) {
   return last >= 0;
 }
 
-// An element whose every tag was read, its own and those of everything inside it.
-struct Checked {
+// Captures one named element, with an optional set of direct child captures.
+struct CheckedField {
   std::string_view name;
-  std::string_view content;  // Between the start tag and the end tag.
-  bool text = true;          // The content holds no element.
-};
+  std::span<CheckedField> children = {};
+  std::string_view content = {};
+  bool seen = false;
+  bool duplicate = false;
+  bool text = true; // The content holds no child elements.
 
-struct CheckedError {
-  Checked code;
-  Checked region;
-  bool duplicateRegion = false; // Discard the hint without invalidating the Code.
+  bool unique() const noexcept { return seen && !duplicate; }
+  std::string_view leaf() const noexcept { return unique() && text ? content : std::string_view(); }
 };
 
 // Takes one element from the front of `xml`, as plain XML: tags with names and quoted attributes, each start
 // tag closed by its end tag in order, character data with references between them. A comment, a CDATA
-// section, a processing instruction and nesting past a few levels are refused, which no field that S3 writes
-// in an Error needs. With `fields`, capture direct Error children and refuse a second Code.
-bool checkedElement(std::string_view& xml, int depth, Checked& element, CheckedError* fields = nullptr) {
+// section, a processing instruction and nesting past a few levels are refused.
+bool checkedElement(std::string_view& xml, int depth, std::span<CheckedField> fields) noexcept {
   if (depth > 4 || !xml.starts_with('<')) return false;
   xml.remove_prefix(1);
-  element = {};
-  element.name = takeName(xml);
-  if (element.name.empty()) return false;
+  auto name = takeName(xml);
+  if (name.empty()) return false;
+  auto field = std::ranges::find(fields, name, &CheckedField::name);
   while (true) {
     bool spaced = !xml.empty() && isSpace(xml[0]);
     skipSpace(xml);
@@ -232,39 +210,76 @@ bool checkedElement(std::string_view& xml, int depth, Checked& element, CheckedE
     std::string_view value;
     if (!spaced || takeName(xml).empty() || !takeValue(xml, value)) return false;
   }
+  std::string_view content;
+  bool text = true;
   if (xml[0] == '/') {
     if (!xml.starts_with("/>")) return false;
     xml.remove_prefix(2);
-    return true;
-  }
-  xml.remove_prefix(1);
-  auto begin = xml.data();
-  while (true) {
-    auto markup = xml.find('<');
-    if (markup == xml.npos || !characterData(xml.substr(0, markup))) return false;
-    xml.remove_prefix(markup);
-    if (xml.starts_with("</")) break;
-    Checked child;
-    if (!checkedElement(xml, depth + 1, child)) return false;
-    element.text = false;
-    if (fields && child.name == "Code") {
-      if (!fields->code.name.empty()) return false;
-      fields->code = child;
-    } else if (fields && child.name == "Region") {
-      fields->duplicateRegion |= !fields->region.name.empty();
-      fields->region = child;
+  } else {
+    xml.remove_prefix(1);
+    auto begin = xml.data();
+    auto children = field == fields.end() ? std::span<CheckedField>() : field->children;
+    while (true) {
+      auto markup = xml.find('<');
+      if (markup == xml.npos || !characterData(xml.substr(0, markup))) return false;
+      xml.remove_prefix(markup);
+      if (xml.starts_with("</")) break;
+      if (!checkedElement(xml, depth + 1, children)) return false;
+      text = false;
     }
+    content = std::string_view(begin, (size_t)(xml.data() - begin));
+    xml.remove_prefix(2);
+    if (takeName(xml) != name) return false;
+    skipSpace(xml);
+    if (!xml.starts_with('>')) return false;
+    xml.remove_prefix(1);
   }
-  element.content = std::string_view(begin, (size_t)(xml.data() - begin));
-  xml.remove_prefix(2);
-  if (takeName(xml) != element.name) return false;
-  skipSpace(xml);
-  if (!xml.starts_with('>')) return false;
-  xml.remove_prefix(1);
+  if (field != fields.end()) {
+    field->duplicate = field->seen;
+    field->seen = true;
+    field->content = content;
+    field->text = text;
+  }
   return true;
 }
 
+bool checkedDocument(std::string_view xml, std::string_view name, std::span<CheckedField> children) noexcept {
+  xml = trim(xml);
+  if (!takeDeclaration(xml)) return false;
+  skipSpace(xml);
+  CheckedField root{name, children};
+  return checkedElement(xml, 0, std::span(&root, 1)) && root.seen && trim(xml).empty();
+}
+
+std::string_view plainLeaf(const CheckedField& field) noexcept {
+  auto text = trim(field.leaf());
+  return text.contains('&') ? std::string_view() : text;
+}
+
 } // namespace
+
+std::string textOf(std::string_view text) {
+  std::string result;
+  while (!text.empty()) {
+    auto amp = text.find_first_of("&<");
+    result.append(text.substr(0, amp));
+    if (amp == text.npos) break;
+    if (text[amp] != '&') badList();
+    auto end = text.find(';', amp + 1);
+    if (end == text.npos) badList();
+    auto entity = text.substr(amp + 1, end - amp - 1);
+    if (entity == "amp") result += '&';
+    else if (entity == "quot") result += '"';
+    else if (entity == "apos") result += '\'';
+    else if (entity == "lt") result += '<';
+    else if (entity == "gt") result += '>';
+    else if (entity == "#34" || entity == "#x22") result += '"';
+    else if (entity == "#39" || entity == "#x27") result += '\'';
+    else badList();
+    text.remove_prefix(end + 1);
+  }
+  return result;
+}
 
 std::string encode(std::string_view bytes, bool keepSlash) {
   constexpr std::string_view hex = "0123456789ABCDEF";
@@ -365,19 +380,29 @@ std::string_view errorCode(std::string_view xml) {
 }
 
 ErrorFields wholeError(std::string_view xml) noexcept {
-  xml = trim(xml);
-  if (!takeDeclaration(xml)) return {};
-  skipSpace(xml);
-  Checked root;
-  CheckedError fields;
-  if (!checkedElement(xml, 0, root, &fields) || root.name != "Error" || !trim(xml).empty()) return {};
-  auto plain = [](const Checked& field) {
-    auto text = trim(field.content);
-    return field.text && !text.contains('&') ? text : std::string_view();
-  };
-  auto code = plain(fields.code);
+  CheckedField fields[] = {{"Code"}, {"Region"}};
+  if (!checkedDocument(xml, "Error", fields)) return {};
+  auto code = plainLeaf(fields[0]);
   if (code.empty()) return {};
-  return {code, fields.duplicateRegion ? std::string_view() : plain(fields.region)};
+  return {code, plainLeaf(fields[1])};
+}
+
+std::string_view stsErrorCode(std::string_view xml) noexcept {
+  CheckedField code{"Code"};
+  CheckedField error{"Error", std::span(&code, 1)};
+  if (!checkedDocument(xml, "ErrorResponse", std::span(&error, 1)) || !error.unique()) return {};
+  return plainLeaf(code);
+}
+
+std::optional<StsFields> stsFields(std::string_view xml) noexcept {
+  CheckedField keys[] = {{"AccessKeyId"}, {"SecretAccessKey"}, {"SessionToken"}, {"Expiration"}};
+  CheckedField arn{"Arn"};
+  CheckedField fields[] = {{"Credentials", keys}, {"AssumedRoleUser", std::span(&arn, 1)}};
+  CheckedField result{"AssumeRoleWithWebIdentityResult", fields};
+  if (!checkedDocument(xml, "AssumeRoleWithWebIdentityResponse", std::span(&result, 1)) ||
+      !result.unique() || !fields[0].unique() || !fields[1].unique() || trim(arn.leaf()).empty() ||
+      std::ranges::any_of(keys, [](const CheckedField& key) { return trim(key.leaf()).empty(); })) return {};
+  return StsFields{keys[0].leaf(), keys[1].leaf(), keys[2].leaf(), keys[3].leaf(), arn.leaf()};
 }
 
 } // namespace luxir::s3

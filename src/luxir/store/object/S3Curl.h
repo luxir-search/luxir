@@ -7,6 +7,7 @@
 #include <cstring>
 #include <curl/curl.h>
 #include <memory>
+#include <openssl/x509_vfy.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -46,6 +47,26 @@ using Multi = std::unique_ptr<CURLM, decltype(&curl_multi_cleanup)>;
 
 inline Easy easyHandle() {
   return Easy(curl_easy_init(), curl_easy_cleanup);
+}
+
+inline constexpr size_t caFileMaxBytes = 1 << 20; // Curl copies the bundle for each connection.
+
+// A CA file as read when the client opened. Empty for the system trust store.
+struct Trust {
+  std::string pem; // Also fills curl's own store on hosts without system roots.
+  std::unique_ptr<X509_STORE, decltype(&X509_STORE_free)> roots =
+      std::unique_ptr<X509_STORE, decltype(&X509_STORE_free)>(nullptr, X509_STORE_free);
+};
+
+Trust loadTrust(const std::string& path, std::string_view failure);
+CURLcode useTrust(CURL*, void* context, void* roots);
+
+void bindTrust(const Trust& trust, auto&& option) {
+  if (!trust.roots) return;
+  curl_blob bundle{(void*)trust.pem.data(), trust.pem.size(), CURL_BLOB_NOCOPY};
+  option(CURLOPT_CAINFO_BLOB, &bundle);
+  option(CURLOPT_SSL_CTX_FUNCTION, &useTrust);
+  option(CURLOPT_SSL_CTX_DATA, trust.roots.get());
 }
 
 struct CurlRuntime {

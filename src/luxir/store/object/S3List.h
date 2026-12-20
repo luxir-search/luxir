@@ -8,6 +8,7 @@ namespace luxir::s3 {
 
 std::string encode(std::string_view bytes, bool keepSlash = false);
 std::string xmlText(std::string_view text);
+std::string textOf(std::string_view text); // Decodes one XML text leaf.
 std::string scalar(std::string_view xml, std::string_view envelope, std::string_view name);
 bool isError(std::string_view xml);
 ObjectStore::Page parseList(std::string_view xml);
@@ -24,5 +25,17 @@ struct ErrorFields {
 // padded or damaged inside a field decides nothing. This reads the envelope S3 sends, not XML in general:
 // element names are ASCII, and invalid UTF-8, a repeated attribute or a literal "]]>" in a field still pass.
 ErrorFields wholeError(std::string_view xml) noexcept;
+
+struct StsFields {
+  std::string_view accessKey;
+  std::string_view secretKey;
+  std::string_view sessionToken;
+  std::string_view expiration;
+  std::string_view arn;
+};
+
+// Borrowed fields from a complete STS response. Decode credential leaves separately.
+std::optional<StsFields> stsFields(std::string_view xml) noexcept;
+std::string_view stsErrorCode(std::string_view xml) noexcept;
 
 } // namespace luxir::s3

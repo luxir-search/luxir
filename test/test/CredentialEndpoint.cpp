@@ -1,6 +1,7 @@
 // Copyright 2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "CredentialEndpoint.h"
+#include "luxir/server/Tls.h"
 
 #include <atomic>
 #include <boost/asio.hpp>
@@ -19,6 +20,7 @@ using Error = boost::system::error_code;
 
 struct CredentialEndpoint::Impl {
   struct Connection;
+  std::shared_ptr<net::ssl::context> tls; // Outlives all accepted streams.
   net::io_context io;
   tcp::acceptor listener = tcp::acceptor(io, tcp::endpoint(net::ip::address_v4::loopback(), 0));
   const unsigned short port = listener.local_endpoint().port();
@@ -30,7 +32,7 @@ struct CredentialEndpoint::Impl {
   std::atomic<size_t> held = 0;
   std::thread thread;
 
-  Impl() {
+  explicit Impl(const TlsConfig& config) : tls(config.cert.empty() ? nullptr : makeServerTlsContext(config)) {
     accept();
     thread = std::thread([this] { io.run(); });
   }
@@ -45,12 +47,22 @@ struct CredentialEndpoint::Impl {
 
 struct CredentialEndpoint::Impl::Connection : std::enable_shared_from_this<Connection> {
   Impl& endpoint;
-  tcp::socket client;
+  HttpStream client;
   boost::beast::flat_buffer buffer;
   http::request<http::string_body> request;
   http::response<http::string_body> reply;
 
-  Connection(Impl& endpoint, tcp::socket client) : endpoint(endpoint), client(std::move(client)) {}
+  Connection(Impl& endpoint, tcp::socket client) : endpoint(endpoint), client(std::move(client), endpoint.tls.get()) {}
+
+  void start() {
+    if (client.isTls()) {
+      client.async_server_handshake([self = shared_from_this()](Error error) {
+        if (!error) self->read();
+      });
+    } else {
+      read();
+    }
+  }
 
   void read() {
     http::async_read(client, buffer, request, [self = shared_from_this()](Error error, size_t) {
@@ -73,6 +85,8 @@ struct CredentialEndpoint::Impl::Connection : std::enable_shared_from_this<Conne
           .contentLength = header(http::field::content_length),
           .tokenTtl = header("X-aws-ec2-metadata-token-ttl-seconds"), .metadataToken = header("X-aws-ec2-metadata-token"),
           .forwardedFor = request.find("X-Forwarded-For") != request.end(),
+          .body = std::move(request.body()), .contentType = header(http::field::content_type),
+          .expect = request.find(http::field::expect) != request.end(),
       };
       endpoint.seen.push_back(std::move(observed));
       scripted = endpoint.fallback;
@@ -81,8 +95,9 @@ struct CredentialEndpoint::Impl::Connection : std::enable_shared_from_this<Conne
         endpoint.script.pop_front();
       }
     }
+    if (scripted.disconnect) return;
     reply = http::response<http::string_body>((http::status)scripted.status, 11);
-    reply.set(http::field::content_type, "application/json");
+    reply.set(http::field::content_type, client.isTls() ? "text/xml" : "application/json");
     if (!scripted.location.empty()) reply.set(http::field::location, scripted.location);
     reply.body() = std::move(scripted.body);
     reply.prepare_payload();
@@ -96,9 +111,13 @@ struct CredentialEndpoint::Impl::Connection : std::enable_shared_from_this<Conne
   }
 
   void send() {
-    http::async_write(client, reply, [self = shared_from_this()](Error, size_t) {
+    http::async_write(client, reply, [self = shared_from_this()](Error error, size_t) {
+      if (!error && self->client.tls) {
+        self->client.tls->async_shutdown([self](Error) {});
+        return;
+      }
       Error ignored;
-      self->client.shutdown(tcp::socket::shutdown_both, ignored);
+      self->client.socket().shutdown(tcp::socket::shutdown_both, ignored);
     });
   }
 };
@@ -106,15 +125,18 @@ struct CredentialEndpoint::Impl::Connection : std::enable_shared_from_this<Conne
 void CredentialEndpoint::Impl::accept() {
   listener.async_accept([this](Error error, tcp::socket socket) {
     if (error) return;
-    std::make_shared<Connection>(*this, std::move(socket))->read();
+    std::make_shared<Connection>(*this, std::move(socket))->start();
     accept();
   });
 }
 
-CredentialEndpoint::CredentialEndpoint() : impl(std::make_unique<Impl>()) {}
+CredentialEndpoint::CredentialEndpoint() : CredentialEndpoint(TlsConfig{}) {}
+CredentialEndpoint::CredentialEndpoint(const TlsConfig& tls) : impl(std::make_unique<Impl>(tls)) {}
 CredentialEndpoint::~CredentialEndpoint() = default;
 
-std::string CredentialEndpoint::origin() const { return "http://127.0.0.1:" + std::to_string(impl->port); }
+std::string CredentialEndpoint::origin() const {
+  return std::string(impl->tls ? "https" : "http") + "://127.0.0.1:" + std::to_string(impl->port);
+}
 
 std::string CredentialEndpoint::credentials(std::string_view access, std::string_view secret, std::string_view token,
                                             std::chrono::system_clock::time_point expiry) {

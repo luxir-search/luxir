@@ -17,11 +17,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
-#include <openssl/err.h>
 #include <openssl/evp.h>
-#include <openssl/pem.h>
-#include <openssl/ssl.h>
-#include <openssl/x509.h>
 #include <random>
 #include <thread>
 #include <utility>
@@ -186,74 +182,20 @@ Millis retryHint(std::string_view value, uint64_t unit) {
   return number(value, count) ? Millis((int64_t)(std::min<uint64_t>(count, INT32_MAX) * unit)) : Millis(0);
 }
 
-using TrustRoots = std::unique_ptr<X509_STORE, decltype(&X509_STORE_free)>;
-
-// A CA file as read when the store opened. Empty for the system trust store.
-struct Trust {
-  std::string pem;  // Also fills curl's own store, which must not be empty on a host without system roots.
-  TrustRoots roots = TrustRoots(nullptr, X509_STORE_free);  // The only certificates a server may chain to.
-};
-
-// Leaves the caller's OpenSSL error queue as it found it, however the scope ends.
-struct ErrorMark {
-  ErrorMark() { ERR_set_mark(); }
-  ~ErrorMark() { ERR_pop_to_mark(); }
-};
-
-Trust loadTrust(const std::string& path) {
-  Trust trust;
-  if (path.empty()) return trust;
-  auto& [pem, roots] = trust;
-  ErrorMark mark;
-  auto fail = [&] {
-    throw ObjectStoreError(Kind::CONFIGURATION, "S3 TLS trust store cannot be loaded (ca-file " + path + ')');
-  };
-  using Bio = std::unique_ptr<BIO, decltype(&BIO_free)>;
-  Bio file(BIO_new_file(path.c_str(), "rb"), BIO_free);
-  std::array<char, 4096> chunk;
-  int got = -1;
-  while (file && (got = BIO_read(file.get(), chunk.data(), (int)chunk.size())) > 0) {
-    pem.append(chunk.data(), (size_t)got);
-    if (pem.size() > s3CaFileMaxBytes) fail();
-  }
-  if (got != 0 || pem.empty()) fail(); // A read error is negative, also after whole certificates.
-  Bio bio(BIO_new_mem_buf(pem.data(), (int)pem.size()), BIO_free);
-  roots.reset(X509_STORE_new());
-  if (!bio || !roots) throw std::bad_alloc();
-  // As curl does for its own store: any certificate of the bundle anchors a chain, not only a self-signed root.
-  X509_STORE_set_flags(roots.get(), X509_V_FLAG_PARTIAL_CHAIN);
-  auto noPassword = [](char*, int, int, void*) { return -1; }; // An encrypted block fails here. It never prompts.
-  size_t count = 0;
-  while (auto* cert = PEM_read_bio_X509(bio.get(), nullptr, noPassword, nullptr)) {
-    bool added = X509_STORE_add_cert(roots.get(), cert) == 1;
-    X509_free(cert);
-    if (!added) fail();
-    ++count;
-  }
-  // The reader stops at the end of the bundle or at a block it cannot decode.
-  auto last = ERR_peek_last_error();
-  if (!count || ERR_GET_LIB(last) != ERR_LIB_PEM || ERR_GET_REASON(last) != PEM_R_NO_START_LINE) fail();
-  return trust;
-}
-
-// Curl calls this for each new TLS connection, after filling its own store, which verification then ignores.
-// A failure is a configuration error raised before anything is sent.
-CURLcode useTrust(CURL*, void* context, void* roots) {
-  bool set = SSL_CTX_set1_verify_cert_store((SSL_CTX*)context, (X509_STORE*)roots) == 1;
-  return set ? CURLE_OK : CURLE_SSL_CACERT_BADFILE;
-}
-
 // What the option checks prepare for the store that opens with them.
 struct Checked {
   std::string baseUrl;
-  Trust trust;
+  s3::Trust trust;
 };
 
 // `renews`: the provider that the store opens with renews its credentials, whatever source the options name.
 Checked checkOptions(const S3Options& options, bool renews = false) {
   validateNamesAndLimits(options);
   renews |= options.credentials != S3CredentialSource::ENV;
-  Checked checked = {bucketUrl(options, renews), loadTrust(options.caFile)};
+  Checked checked{bucketUrl(options, renews), {}};
+  if (!options.caFile.empty()) {
+    checked.trust = s3::loadTrust(options.caFile, "S3 TLS trust store cannot be loaded (ca-file " + options.caFile + ')');
+  }
   if (options.endpoint.starts_with("http://")) checked.trust = {}; // Checked for any endpoint, used only with TLS.
   return checked;
 }
@@ -583,7 +525,7 @@ struct S3ObjectStore::State {
   const bool renews;                   // The credentials come from a source that can replace the ones S3 rejects.
   const std::string baseUrl;
   const std::string signature;
-  const Trust trust;
+  const s3::Trust trust;
   Multi multi = Multi(curl_multi_init(), curl_multi_cleanup);
   std::mutex mutex;
   std::condition_variable completionReady;
@@ -744,12 +686,7 @@ struct S3ObjectStore::State {
     attempt->option(CURLOPT_NOSIGNAL, 1L);
     attempt->option(CURLOPT_SSL_VERIFYPEER, 1L);
     attempt->option(CURLOPT_SSL_VERIFYHOST, 2L);
-    if (trust.roots) {
-      curl_blob bundle = {(void*)trust.pem.data(), trust.pem.size(), CURL_BLOB_NOCOPY};
-      attempt->option(CURLOPT_CAINFO_BLOB, &bundle);
-      attempt->option(CURLOPT_SSL_CTX_FUNCTION, &useTrust);
-      attempt->option(CURLOPT_SSL_CTX_DATA, trust.roots.get());
-    }
+    s3::bindTrust(trust, [&](CURLoption name, auto value) { attempt->option(name, value); });
     attempt->option(CURLOPT_HTTP_CONTENT_DECODING, 0L);
     attempt->option(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
     attempt->option(CURLOPT_AWS_SIGV4, signature.c_str());
@@ -1406,12 +1343,12 @@ struct S3ObjectStore::State {
 
 void validateS3Options(const S3Options& options) {
   checkOptions(options);
-  validateS3Credentials(options.credentials);
+  validateS3Credentials(options.credentials, options.region);
 }
 
 S3ObjectStore::S3ObjectStore(S3Options options, std::stop_token stop) {
   auto checked = checkOptions(options);
-  auto credentials = openS3Credentials(options.credentials, stop);
+  auto credentials = openS3Credentials(options.credentials, options.region, stop);
   state = State::open(std::move(options), std::move(checked), std::move(credentials));
 }
 
