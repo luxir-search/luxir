@@ -3147,7 +3147,7 @@ void IndexWriter::segmentFlushBody(Inverter& inverter, std::exception_ptr submis
     if (success) {
       ++policyInputsGeneration;
       lastFlush = DeadlineScheduler::Clock::now();
-      auto [iter, inserted] = segInfos.emplace(segInfo->segId, std::move(segInfo));
+      [[maybe_unused]] bool inserted = segInfos.emplace(segInfo->segId, std::move(segInfo)).second;
       assert(inserted); // should never already exist
     }
 

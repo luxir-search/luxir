@@ -122,7 +122,7 @@ SHIM
   # The suite is the tree's test code: built with the test build's leniency, not this script's -Werror.
   gflags="$flags -Wno-error -Wno-sign-compare -I$out/shim -I$root/test -I$GTEST/include"
   for file in "$root"/test/basic_tests/CacheCoreConformanceTest.cpp "$root"/test/basic_tests/RangeCacheConformanceTest.cpp \
-      "$root"/test/test/ReadSources.cpp "$out/shim/main.cpp"; do
+      "$root"/test/test/ReadSources.cpp "$root"/test/test/ReferenceCacheCore.cpp "$out/shim/main.cpp"; do
     object="$out/conf-$(basename "$file" .cpp).o"
     $cxx $gflags -c "$file" -o "$object" &
     pids="$pids $!"
