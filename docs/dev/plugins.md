@@ -424,19 +424,20 @@ The writer asks after a flush, a merge, force-merge resume, or a change to the
 published policy selection or node merge factor. It asks again when a scheduled
 merge starts. It runs one merge at a time, trying specs in policy order. It
 trims unknown, empty, merging and duplicate sources and skips sets left with
-fewer than two segments. Admission takes a spec's segments in order and stops
-at the first that would carry the output past the collection's `MergeLimits`
-(so give specs in segId order), and applies the merged doc and ord-dictionary
-limits, the merge working-set limit and the RAM budget. If admission leaves
-fewer than two sources or the merge fails, the writer skips that source set
-until a member leaves the live set or its deletes change. If every returned
-spec is unusable and a stalled set blocked one, the writer removes the first
-blocking set's members from the policy view and, if at least two segments
-remain, asks again in segId order.
-Each replan can exclude another blocked set. Later specs from each call get
-their turn before the view changes. When no policy merge can run the writer
-may run a delete-reclaim merge of terminal segments past `deletesPctAllowed`,
-whatever the policy.
+fewer than two segments. Admission compares the persisted type, type
+parameters, and layout of live field values. When sources disagree, or limits
+leave fewer than two sources, the writer tries later starting points in spec
+order. Each attempt takes compatible sources from that point onward, applies
+hard segment and working-set limits, and stops at the first compatible source
+that would exceed the collection's `MergeLimits` (so give specs in segId
+order). The first runnable set wins. An execution failure stalls its admitted
+set until a member leaves the live set or its deletes change. If every
+returned spec is unusable and a stalled set blocked one, the writer removes
+the first blocking set's members from the policy view and, if at least two
+segments remain, asks again in segId order. Each replan can exclude another
+blocked set. Later specs from each call get their turn before the view
+changes. When no policy merge can run, the writer may reclaim deletes from
+terminal segments past `deletesPctAllowed`, whatever the policy.
 
 Calls hold the writer's index lock, so keep them to in-memory work beyond the
 summary reads. A policy that throws is logged and treated as choosing nothing.
@@ -830,6 +831,36 @@ the factory's lifetime; process-wide plugin objects must not retain it.
 
 Placement plugins call the engine hooks `LuxirNode::detachCollection(id, target)`
 and `LuxirNode::attachCollection(id, force)` to hand off writers or force a takeover.
+`LuxirNode::demoteCollection(id)` commits and closes a collection's writer while it
+keeps serving its last snapshot (updates get `ReadOnlyError`), the first half of a
+handoff. `attachCollection(id, Collections::Role::READ_ONLY)` opens the selected
+snapshot without a writer and without touching the assignment, also on a read-only
+node. Updates to it get `ReadOnlyError`. On shared storage the shared-store
+refresh advances it (and a demoted writer) as on a read-only node, also after
+another node took the assignment; otherwise it does not advance on
+its own: a publisher such as a replica refresher resolves the newest commit of
+the same incarnation and publishes it into the shard's snapshot registry
+(`Shard::getSnapshots()`). `Collections::stage`, `prepare` and `install` are for the
+node that owns the collection and refuse another node's incarnation, so a view
+of a new incarnation is closed and attached again. `LuxirNode::closeCollection(id)`
+closes a loaded collection on this node without a handoff: a writer commits
+(unless demoted) and closes, a read-only view just closes, and the catalog
+entry and its assignment stay as they are. A plugin that coordinates ownership
+itself closes on one node and opens on another with `attachCollection(id,
+Collections::Role::WRITER, true)`, which takes the assignment.
+`CommitWaits::setFloorParkedHook(hook)` runs `hook(id)` whenever a request parks
+waiting for a commit of collection `id` that this node has not observed yet (a
+search's `min_commit`), so such a publisher can fetch at once instead of on its
+next interval. Waits for replicas or a bucket do not call it. It runs on the
+thread that parks the wait, possibly on several at once, so it must only
+dispatch: never block or wait on I/O. Replacing or clearing it returns once
+in-flight calls of the old hook finish.
+
+`demoteCollection`, `closeCollection` and `detachCollection` refuse update requests
+before their final commit, at the writer's admission (`IndexWriter::stopAdmission`):
+each update, streamed batches and client schema changes included, is either in
+that commit or refused whole with `read_only`. None is acknowledged and then
+dropped by the close.
 
 ### Capabilities
 

@@ -594,7 +594,6 @@ struct IndexStats {
   uint64_t inverters_busy = 0;
   uint64_t inverters_idle = 0;
   uint64_t inverters_flushing = 0;
-  uint64_t commits = 0;
   uint64_t retained_delete_bytes = 0;
   uint64_t reclaim_merges = 0;
   std::span<const AuxStats> aux_indexes;
@@ -615,6 +614,7 @@ struct OutcomeStats {
 struct CollectionActivityStats {
   OutcomeStats searches;
   OutcomeStats index_batches;
+  OutcomeStats commits;
   uint64_t documents_accepted = 0;
   uint64_t documents_rejected = 0;
   uint64_t delete_ids_accepted = 0;
@@ -761,14 +761,20 @@ struct ServiceStats {
   ActivityStats search;
   map_view<std::string_view, uint64_t> document_errors;
   HistogramStats search_execution;
+  HistogramStats search_queue_wait;
+  HistogramStats update_wait;
   uint64_t search_resource_exhausted = 0;
   uint64_t search_warnings = 0;
+  uint64_t search_read_rounds = 0;
+  uint64_t search_read_ranges = 0;
+  uint64_t search_read_bytes = 0;
   ActivityStats index_batches;
   uint64_t documents_accepted = 0;
   uint64_t documents_rejected = 0;
   uint64_t delete_ids_accepted = 0;
   ActivityStats flush;
   ActivityStats commit;
+  ActivityStats merge_publish;
   ActivityStats delete_pass;
   ActivityStats merge;
   ActivityStats vector_build;
@@ -1461,6 +1467,9 @@ struct ExecutionProfile {
   uint64_t heap_peak_bytes = 0;
   uint64_t pinned_bytes = 0;
   uint64_t pinned_peak_bytes = 0;
+  uint64_t read_rounds = 0;
+  uint64_t read_ranges = 0;
+  uint64_t read_bytes = 0;
   std::string_view pin_protection;
 };
 struct SearchResponse {

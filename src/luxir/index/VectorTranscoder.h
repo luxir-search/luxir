@@ -18,6 +18,10 @@
 
 namespace luxir {
 
+struct MixedVectorEncodings : std::logic_error {
+  using std::logic_error::logic_error;
+};
+
 /// The encoding policy for one vector field's column in a merge: the merge-side
 /// counterpart of VectorHandler::describeColumn.  SegmentMerger asks it for the
 /// output encoding and passes every value through it, without knowing what the
@@ -49,7 +53,7 @@ public:
     : field(field), output(inputs.front()) {
     for (auto encoding : inputs) {
       if (!vcodec::convertible(encoding, output)) {
-        throw std::logic_error(std::format(
+        throw MixedVectorEncodings(std::format(
             "vector field '{}': merge inputs mix bit and float encodings", field));
       }
     }

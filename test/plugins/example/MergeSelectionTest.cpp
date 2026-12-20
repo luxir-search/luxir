@@ -1127,8 +1127,8 @@ TEST_F(MergeSelectionTest, cappedLevelReplansPastManyStalls) {
     votes += stall.votedProposal.size();
   }
   EXPECT_EQ(2 * pairs, sources);
-  // The last proposal matches its stall exactly and saves no trimmed vote.
-  EXPECT_EQ(pairs * (pairs + 1) - 2, votes);
+  // Each proposal saves a vote for the stall that blocked it, the last one too.
+  EXPECT_EQ(pairs * (pairs + 1), votes);
 }
 
 // The float segment keeps live vectors and one deletion. New segments use
@@ -1166,7 +1166,7 @@ TEST_F(MergeSelectionTest, flushDuringIncompatibleVoteGetsItsOrdinaryPair) {
   ASSERT_TRUE(bitPair(h, "b", true).success);
   std::future<IndexResult> waiter;
   PublishedLayouts published(*w);
-  SignalGate vote("inspectVectorMembership", 1, 1, w.get()), flush("flushInstalled", 0, 0, w.get()), swap("mergeSwap");
+  SignalGate vote("inspectMergeMembership", 1, 1, w.get()), flush("flushInstalled", 0, 0, w.get()), swap("mergeSwap");
   w->setMergeFactor(2);
   ASSERT_TRUE(vote.wait());
   waiter = std::async(std::launch::async, [&] { return bitPair(h, "c", true); });
@@ -1199,7 +1199,7 @@ TEST_F(MergeSelectionTest, disjointFlushDoesNotRepeatAStalledVectorVote) {
   ASSERT_TRUE(bitPair(h, "bit", true).success);
   w->testDrain();
   std::future<IndexResult> waiter;
-  SignalGate vote("inspectVectorMembership", 1, 2, w.get()), flush("flushInstalled", 0, 0, w.get());
+  SignalGate vote("inspectMergeMembership", 1, 2, w.get()), flush("flushInstalled", 0, 0, w.get());
   w->setMergeFactor(3);
   ASSERT_TRUE(vote.wait());
   // The nine-row flush changes the policy inputs but belongs to a different tier.
@@ -1213,6 +1213,203 @@ TEST_F(MergeSelectionTest, disjointFlushDoesNotRepeatAStalledVectorVote) {
   EXPECT_EQ(4u, h.durableSegmentCount());
 }
 
+TEST_F(MergeSelectionTest, crossedLayoutsTryAnotherGroup) {
+  CollectionHelper h(*node, "crossed_layouts");
+  auto w = h.getIndexWriter();
+  w->setMergeFactor(100);
+  SchemaBuilder schema;
+  auto& left = schema.field("left");
+  auto& right = schema.field("right");
+  for (auto* field : {&left, &right}) {
+    field->type = api::FieldDef::FieldClass::STRING;
+    field->column = true;
+  }
+  using Mode = api::FieldDef::IndexMode;
+  for (bool leftIndexed : {false, true}) {
+    left.index = leftIndexed ? Mode::MATCH : Mode::NONE;
+    right.index = leftIndexed ? Mode::NONE : Mode::MATCH;
+    schema.set(h.collection());
+    for (int i = 0; i < 2; ++i) {
+      auto id = std::format("{}{}", leftIndexed ? "new" : "old", i);
+      ASSERT_TRUE(h.index(flatdoc("id", id, "left", "l", "right", "r"), UpdateMessage::COMMIT).success);
+    }
+  }
+  right.index = Mode::MATCH;
+  schema.set(h.collection());
+  w->testDrain();
+  auto before = readDurableIndexInfo(w->dir);
+  ASSERT_EQ(4u, before->segments.size());
+
+  SignalGate starts("mergeStart", 1, 1, nullptr, true), swaps("mergeSwap");
+  w->setMergeFactor(4);
+  ASSERT_TRUE(starts.wait());
+  starts.open();
+  w->testDrain();
+  ASSERT_EQ(1u, swaps.calls().size());
+  EXPECT_EQ(2u, starts.calls().size());
+  auto failure = w->testLastMergeFailure();
+  ASSERT_TRUE(failure);
+  EXPECT_EQ((std::vector<uint64_t>{before->segments[0].seg_id, before->segments[1].seg_id}), failure->sourceSegIds);
+  auto reader = w->snapshots.readers.getReader();
+  ASSERT_EQ(3u, reader->segments().size());
+  auto* merged = reader->findSegment(swaps.calls()[0][0]);
+  ASSERT_NE(nullptr, merged);
+  auto& postings = merged->postingsReader();
+  EXPECT_EQ(2, postings.maxDoc());
+  ASSERT_NE(nullptr, postings.fieldInfo("left"));
+  ASSERT_NE(nullptr, postings.fieldInfo("right"));
+  EXPECT_NE(nullptr, postings.fieldInfo("left")->ordColumn());
+  EXPECT_NE(nullptr, postings.fieldInfo("right")->bytesColumn());
+}
+
+TEST_F(MergeSelectionTest, sparseLayoutsSkipExpensiveStartingPoints) {
+  CollectionHelper h(*node, "sparse_layouts");
+  auto w = h.getIndexWriter();
+  w->setMergeFactor(100);
+  SchemaBuilder schema;
+  auto& left = schema.field("left");
+  auto& right = schema.field("right");
+  auto& heavy = schema.field("heavy");
+  for (auto* field : {&left, &right, &heavy}) {
+    field->type = api::FieldDef::FieldClass::STRING;
+    field->column = true;
+  }
+  using Mode = api::FieldDef::IndexMode;
+  heavy.index = Mode::NONE;
+  const std::string large(512 << 10, 'h');
+  auto layout = [&](bool leftIndexed) {
+    left.index = leftIndexed ? Mode::MATCH : Mode::NONE;
+    right.index = leftIndexed ? Mode::NONE : Mode::MATCH;
+    schema.set(h.collection());
+  };
+  layout(false);
+  ASSERT_TRUE(h.index(flatdoc("id", "a", "left", "l", "right", "r", "heavy", large), UpdateMessage::COMMIT).success);
+  layout(true);
+  ASSERT_TRUE(h.index(flatdoc("id", "b", "left", "l", "right", "r", "heavy", large), UpdateMessage::COMMIT).success);
+  layout(false);
+  ASSERT_TRUE(h.index(flatdoc("id", "c", "left", "l"), UpdateMessage::COMMIT).success);
+  layout(true);
+  ASSERT_TRUE(h.index(flatdoc("id", "d", "right", "r"), UpdateMessage::COMMIT).success);
+  w->testDrain();
+  auto before = readDurableIndexInfo(w->dir);
+  ASSERT_EQ(4u, before->segments.size());
+
+  // Allow the small columns' fixed buffers but refuse the large dictionary estimate.
+  w->maxMergeWorkingSetBytes = (1024 + 256) << 10;
+  w->setMergeFactor(4);
+  w->testDrain();
+  auto reader = w->snapshots.readers.getReader();
+  ASSERT_EQ(3u, reader->segments().size());
+  EXPECT_NE(nullptr, reader->findSegment(before->segments[0].seg_id));
+  EXPECT_NE(nullptr, reader->findSegment(before->segments[1].seg_id));
+  EXPECT_EQ(nullptr, reader->findSegment(before->segments[2].seg_id));
+  EXPECT_EQ(nullptr, reader->findSegment(before->segments[3].seg_id));
+  EXPECT_FALSE(w->testLastMergeFailure());
+}
+
+TEST_F(MergeSelectionTest, compatibleLayoutsSkipExpensiveStartingPoint) {
+  CollectionHelper h(*node, "compatible_layouts");
+  auto w = h.getIndexWriter();
+  w->setMergeFactor(100);
+  SchemaBuilder schema;
+  auto& field = schema.field("value");
+  field.type = api::FieldDef::FieldClass::STRING;
+  field.column = true;
+  field.index = api::FieldDef::IndexMode::NONE;
+  schema.set(h.collection());
+  const std::string large(512 << 10, 'h');
+  ASSERT_TRUE(h.index(flatdoc("id", "a", "value", large), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(h.index(flatdoc("id", "b", "value", "b"), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(h.index(flatdoc("id", "c", "value", "c"), UpdateMessage::COMMIT).success);
+  w->testDrain();
+  auto before = readDurableIndexInfo(w->dir);
+  ASSERT_EQ(3u, before->segments.size());
+
+  w->maxMergeWorkingSetBytes = (1024 + 256) << 10;
+  w->setMergeFactor(3);
+  w->testDrain();
+  auto after = readDurableIndexInfo(w->dir);
+  ASSERT_EQ(2u, after->segments.size());
+  EXPECT_EQ(before->segments[0].seg_id, after->segments[0].seg_id);
+  EXPECT_EQ(2, after->segments[1].max_doc);
+  EXPECT_FALSE(w->testLastMergeFailure());
+}
+
+static void addDisputedPresenceSources(CollectionHelper& h, int liveRows = 1) {
+  auto w = h.getIndexWriter();
+  w->setMergeFactor(100);
+  SchemaBuilder schema;
+  auto& field = schema.field("value");
+  field.type = api::FieldDef::FieldClass::INT;
+  schema.set(h.collection());
+  CollectionHelper::UpdateBuilder old;
+  old.add(flatdoc("id", "old0", "value", 1));
+  old.add(flatdoc("id", "gone"));
+  for (int i = 1; i < liveRows; ++i) old.add(flatdoc("id", "old" + std::to_string(i)));
+  ASSERT_TRUE(h.submit(old.commit(true)).success);
+  field.type = api::FieldDef::FieldClass::DATE;
+  schema.set(h.collection());
+  for (std::string prefix : {"new", "peer"}) {
+    CollectionHelper::UpdateBuilder batch;
+    for (int i = 0; i < liveRows; ++i) batch.add(flatdoc("id", prefix + std::to_string(i), "value", 2));
+    ASSERT_TRUE(h.submit(batch.commit(true)).success);
+  }
+  ASSERT_TRUE(h.deleteById("gone", UpdateMessage::COMMIT).success);
+  w->testDrain();
+}
+
+TEST_F(MergeSelectionTest, disputedPresenceReadRetriesWithoutAWrite) {
+  CollectionHelper h(*node, "disputed_presence_retry");
+  addDisputedPresenceSources(h);
+  auto w = h.getIndexWriter();
+  auto before = readDurableIndexInfo(w->dir);
+  ASSERT_EQ(3u, before->segments.size());
+
+  int attempts = 0;
+  Signal::listen("inspectFieldPresence", [&](void*, void* field, void*) -> void* {
+    if (std::string_view(((const DecodedFieldRecord*)field)->name) == "value" && ++attempts == 1)
+      throw std::runtime_error("disputed field presence read failed");
+    return nullptr;
+  });
+  auto remove = scope_guard([] { Signal::unlisten("inspectFieldPresence"); });
+  ExpectLog refused("disputed field presence read failed");
+  SignalGate swap("mergeSwap");
+  w->setMergeFactor(3);
+  ASSERT_TRUE(swap.wait());
+  w->testDrain();
+  EXPECT_EQ(2, attempts);
+  EXPECT_EQ(1u, refused.suppressed());
+  auto after = readDurableIndexInfo(w->dir);
+  ASSERT_EQ(2u, after->segments.size());
+  EXPECT_EQ(before->segments[0].seg_id, after->segments[0].seg_id);
+  EXPECT_EQ(2, after->segments[1].max_doc);
+}
+
+TEST_F(MergeSelectionTest, disputedPresenceRamRefusalWakesWithoutAWrite) {
+  CollectionHelper h(*node, "disputed_presence_budget");
+  // One delete out of 65 rows is sparse on disk and reserves RAM on decode.
+  addDisputedPresenceSources(h, 64);
+  auto old = h.getIndexWriter();
+  old->close();
+  CommitSnapshotRegistry snapshots(old->dir);
+  IndexRamBudget budget(1);
+  IndexWriter w(snapshots, {}, &budget);
+  SignalGate swap("mergeSwap");
+  w.setMergeFactor(3);
+  w.testDrain();
+
+  auto failure = w.testLastMergeFailure();
+  ASSERT_TRUE(failure);
+  EXPECT_EQ("admit_sources", failure->phase);
+  EXPECT_TRUE(failure->message.contains("configured limit is 1"));
+  EXPECT_TRUE(swap.calls().empty());
+
+  budget.setTotalBytes(16 << 20);
+  ASSERT_TRUE(swap.wait());
+  w.testDrain();
+  EXPECT_EQ(2u, snapshots.readers.getReader()->segments().size());
+}
+
 TEST_F(MergeSelectionTest, retiringIdleCandidateDuringOrdinaryVoteRestartsSelection) {
   CollectionHelper h(*node);
   sorted(h);
@@ -1220,7 +1417,7 @@ TEST_F(MergeSelectionTest, retiringIdleCandidateDuringOrdinaryVoteRestartsSelect
   auto retiredId = readDurableIndexInfo(h.getIndexWriter()->dir)->segments.front().seg_id;
   installHistoricalVector(h);
   auto w = h.getIndexWriter();
-  SignalGate probe("inspectSortCandidate", 1, 1, w.get()), vote("inspectVectorMembership", 1, 1, w.get()), swaps("mergeSwap");
+  SignalGate probe("inspectSortCandidate", 1, 1, w.get()), vote("inspectMergeMembership", 1, 1, w.get()), swaps("mergeSwap");
   SignalGate admits("admitSortCandidate", 0, 0, w.get());
   IndexWriter::sortPassIdleMs = 0;
   w->setMergeFactor(2);

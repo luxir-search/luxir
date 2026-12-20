@@ -77,6 +77,7 @@ public:
   explicit ProtoUpdateMessage(const RequestProto* req,
                               std::optional<int64_t> forcedDateMathNowEpochMillis = std::nullopt)
     : req(req), dateMathNowEpochMillis(forcedDateMathNowEpochMillis.value_or(currentEpochMillis())) {
+    fromRequest = true;
     result.context = {"update", {}, req->collection, req->request_id};
     if (req->commit.has_value()) {
       commit = COMMIT;

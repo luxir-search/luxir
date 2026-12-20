@@ -43,11 +43,12 @@ ReadScopeAccess::Entry& ReadScopeAccess::create(ReadScope& scope, const std::sha
 }
 
 ReadScope::ReadScope(Role role, std::shared_ptr<PinAccount> account, ReadContextPtr context, AdviceBudget* adviceBudget,
-                     ReadOwnerStorage* ownerStorage)
+                     ReadOwnerStorage* ownerStorage, ReadCounts* counts)
     : scopeRole(role), account(std::move(account)), readContext(std::move(context)), adviceBudget(adviceBudget),
-      ownerStorage(ownerStorage) {}
+      ownerStorage(ownerStorage), counts(counts) {}
 ReadScope::ReadScope(Stage, const ReadScope& request)
-    : ReadScope(request.scopeRole, request.account, request.readContext, request.adviceBudget) {
+    : ReadScope(request.scopeRole, request.account, request.readContext, request.adviceBudget, nullptr,
+                request.counts) {
   auto* held = request.impl.load(std::memory_order_acquire);
   if ((uintptr_t)held > 2 && held->headroom()) lent = held;
 }
@@ -293,6 +294,7 @@ ReadView ReadScopeAccess::fill(ReadScope& scope, Entry& owner, InputFile& file, 
   cache::Round round(owner.core, owner.getLedger(scope.scopeRole, scope.account), scope.scopeRole, scope.account, caller,
                      scope.readContext);
   auto slot = round.require({file.imageState, extent, kind});
+  if (scope.counts) scope.counts->count(1, extent.length());
   round.submit();
   round.wait();
   if (!round.ok(slot)) std::rethrow_exception(round.error(slot));

@@ -220,6 +220,7 @@ class IndexWriter {
   // Set once when closing, never cleared.
   std::atomic<bool> closed = false;
   std::atomic<bool> failed = false;
+  std::atomic<bool> refusingUpdates = false;  // stopAdmission
   std::shared_ptr<const std::string> failureReason; // immutable once failed is published
   std::mutex closeMutex;
   std::mutex publicationMutex; // held only while constructing and publishing a manifest
@@ -267,7 +268,6 @@ public:
     uint64_t deletePassProbes = 0, deletePassMaxProbes = 0;
   };
   struct Stats : ReaderManager::SnapshotStats<SegmentStats>, DeletePassStats {
-    uint64_t commits = 0;
     uint64_t activeMerges = 0;
     uint64_t flushing = 0, idle = 0, indexing = 0;
     uint64_t retainedDeleteBytes = 0;
@@ -339,9 +339,11 @@ public:
     bool proposal; // admission could not select a usable source set
     IndexSortPtr order; // an order violation expires on an effective sort change
     std::optional<ScratchBackoff> scratch{};
-    // A larger proposal that admission reduced to these same stalled inputs.
+    // Only this admitted set reached the minimum source count for the proposal.
     MergeSourceSet votedProposal{};
     std::weak_ptr<const Schema> voteSchema{};
+    MergeLimits voteLimits{};
+    int64_t voteWorkingSetLimit = 0;
   };
   std::vector<StalledMerge> stalledMerges;
   // An automatic merge that ran out of object store retries holds every automatic merge on this
@@ -523,9 +525,6 @@ public:
   // This would allow a searching client to specify a time to search up to.
   // Time of the last commit (since 1970 epoch) in microseconds. Guaranteed to be strictly increasing.
   std::atomic_uint64_t lastCommitTime;
-
-  // Commits performed by this writer instance (process lifetime, not persisted).
-  std::atomic_uint64_t commitCount = 0;
 
   // Deferred-commit (commit_within_ms) state, guarded by autoCommitMutex.
   // pending/deadline registration and clearing happen on the serial graph entry
@@ -725,8 +724,19 @@ public:
     // this is currently a simple submit to the startUpdateNode, but could be more complex in the future.
     // We could also eliminate the startUpdateNode completely and just submit to the processUpdateNode
     // after setting the sequence numbers.
+    msg->submitted = std::chrono::steady_clock::now();
     return startUpdateNode->try_put(msg);
   }
+
+  // From now on every update request (UpdateMessage::fromRequest) and client
+  // schema change is refused (ReadOnlyError), ordered against this writer's
+  // commits: a request is either sequenced before a commit submitted after
+  // this call, and so is in it, or refused whole. Internal commits and merges
+  // go on. For a caller that is about to commit and close the writer.
+  void stopAdmission() noexcept { refusingUpdates.store(true, std::memory_order_release); }
+  // Undoes stopAdmission (the final commit failed and the writer stays).
+  void resumeAdmission() noexcept { refusingUpdates.store(false, std::memory_order_release); }
+  bool admissionStopped() const noexcept { return refusingUpdates.load(std::memory_order_acquire); }
 
   std::shared_ptr<const std::string> getFailureReason() const {
     return failed.load(std::memory_order_acquire) ? failureReason : nullptr;
@@ -752,7 +762,11 @@ public:
   // Publish over the last physical snapshot without waiting for commit preparation.
   const CommitId& initialCommit() const { return openingCommit; }
   void setSchema(std::shared_ptr<Schema> schema);
-  std::shared_ptr<const CommitSnapshot> updateSchema(std::function<std::shared_ptr<Schema>(const Schema*)> change);
+  // A schema change asked for by a client (`request`) is refused once
+  // admission stopped, checked under the publication mutex and so ordered
+  // against the commits: none is published after the final commit.
+  std::shared_ptr<const CommitSnapshot> updateSchema(std::function<std::shared_ptr<Schema>(const Schema*)> change,
+                                                     bool request = false);
   std::shared_ptr<Schema> getSchema() const { return lastSnapshot.load()->schema; }
 
   // Releases an inverter back to the pool.
@@ -802,6 +816,12 @@ private:
         && dynamic_cast<MergeCommitMessage*>(&msg) == nullptr)) {
       throw IndexWriterClosedError("index writer is closed");
     }
+    // This node is serial, so a request admitted here is ordered against every
+    // commit: one that arrives after stopAdmission() is refused here instead. A
+    // closed writer keeps its own answer.
+    if (msg.fromRequest && admissionStopped()) {
+      throw ReadOnlyError("collection no longer accepts updates on this node");
+    }
     msg.schema = lastSnapshot.load()->schema;
     // Sequences must start at 0 for the sequencer nodes.
     msg.updateVersion = updateNumber.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -837,6 +857,7 @@ private:
 
   HandledUpdate processUpdateBody(UpdateMessage& msg) {
     INDEX_DEBUG("processUpdateBody: msg={}", (void*)&msg);
+    metrics->complete(metricActivity(MetricStage::UPDATE_WAIT), MetricOutcome::OK, nanosSince(msg.submitted));
     try {
       msg.handle(*this);
     } catch (std::exception& e) {
@@ -954,6 +975,7 @@ private:
     MergeSourceSet capacitySources;
     IndexSortPtr capacityOrder;
     std::vector<MergeSourceSet> proposals; // reads that failed before admission
+    std::vector<MergeSourceSet> noCompatiblePair; // ordinary proposals only
     std::vector<MergeSourceSet> reads;
     DeadlineScheduler::Clock::time_point scratchWake = DeadlineScheduler::Clock::time_point::max();
 
@@ -964,22 +986,26 @@ private:
       return true;
     }
   };
-  // Admits `segs` in order. Except for a client force merge (`force`), stops
-  // at the first source that would carry the output past the collection's
-  // MergeLimits and skips one that would push a field's estimated working set
-  // past maxMergeWorkingSetBytes; the first source always enters. A policy
-  // merge whose first source leaves room for no other retries without it.
-  std::vector<MergeSource> _admitMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs, bool singleton,
-                                             bool force = false);
+  struct MergeCandidate;
+  struct MergeCandidates;
+  struct MergeAdmission;
+  MergeCandidates _collectMergeCandidatesLocked(std::span<SegInfo* const> segs);
+  void _resolveLiveContributions(std::unique_lock<std::mutex>& lock, bool& retire, MergeCandidates& candidates);
+  int64_t _mergeWorkingSetLimit() const;
+  std::vector<MergeSource> _admitForceMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs);
   // A delete-reclaim merge, when no policy merge can run: the terminal segment
   // with the most deleted bytes past limits.deletesPctAllowed, plus
   // segId-adjacent such segments while the output fits the caps. Other
   // segments drop their deletes in policy merges. Empty on a REMOTE directory.
   // Caller must hold indexMutex.
   std::vector<SegInfo*> _selectReclaimMergeLocked();
-  PolicyMergeSelection _admitPolicyProposalLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs,
-                                                  bool singleton, SelectionFailures& skipped, MergeStage& stage,
-                                                  const MergeSourceSet** blockedInputs = nullptr);
+  // Admits a proposal, trying later starting points when a field is disputed
+  // or limits leave fewer than two sources. blockedInputs receives the first
+  // stalled set that blocked it.
+  PolicyMergeSelection _admitPolicyProposalLocked(std::unique_lock<std::mutex>& lock, bool& retire,
+      std::span<SegInfo* const> segs, SelectionFailures& skipped, MergeStage& stage, bool reclaim = false,
+      const MergeSourceSet** blockedInputs = nullptr);
+  bool _reapAffordableMergeStallsLocked();
   // Asks the policy in segId order, excluding sets it hits that are stalled.
   // Caller must hold indexMutex.
   std::optional<PolicyMergeSelection> _selectOrdinaryMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire,

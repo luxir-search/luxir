@@ -13,12 +13,11 @@ namespace luxir {
 // The default policy ("log", after Lucene's LogMergePolicy): a segment's level is the number of times
 // merge_factor divides into its live rows (MergeSegment::liveRows, its largest
 // row space prorated by live docs; factor 10: 0-9 rows is level 0, 10-99
-// level 1, ...), and once merge_factor segments share a level, all of that
-// level's segments merge into one, lowest level first. A level also merges,
-// with fewer segments, once their live size together reaches a cap of the
-// collection's MergeLimits: the writer admits the segId-ordered prefix that
-// fits, which is then terminal, so near-terminal segments do not wait for
-// merge_factor peers. Terminal and empty segments take no part.
+// level 1, ...). A level is proposed once it has merge_factor segments or its
+// combined live size reaches a cap of the collection's MergeLimits. Proposals
+// run lowest level first. The writer admits compatible groups in segId order
+// within the caps. An execution failure stalls the admitted set. Terminal
+// and empty segments take no part.
 //
 // TODO: Hmmm, a high merge floor can lead to some O^N2 behavior: see
 // https://issues.apache.org/jira/browse/LUCENE-10574. Perhaps an alternative

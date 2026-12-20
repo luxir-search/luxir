@@ -345,6 +345,19 @@ charged eviction entitlement, not bytes accessed: a headroom-only request
 reports zero current and peak pin bytes while physical cache memory remains
 charged to storage.
 
+Profiles also count the cached reads a request waited for: `read_rounds` is
+the number of cache rounds it submitted with at least one range its scopes did
+not already protect, `read_ranges` those ranges and `read_bytes` their lengths.
+They cover every thread and streamed batch of the request. A range counts
+whether the cache then finds it resident, joins another request's fill or reads
+it from the source, so on a warm cache they show how often a request left its
+fast path rather than source traffic. Reads into shared reader state, such as a
+segment's catalog, do not count, nor do the reads that fetch stored fields
+for hits or that load cached IVF lists for a vector search, which use their own
+read scopes; and RAM and mmap storage, whose views cost
+nothing, count zero. Node stats sum them over finished searches as
+`service.search_read_rounds`, `search_read_ranges` and `search_read_bytes`.
+
 Node stats expose `memory.range_cache`: `mode`, `draining`,
 `headroom_requests`, `headroom_reserve_bytes` (the effective switch gap),
 `switch_time_ns` (steady-clock timestamp, not Unix time), `switch_reason`
@@ -523,7 +536,8 @@ Placement code moves a writer between nodes sharing one store with
 `source.detachCollection(id, targetNodeId)` followed by
 `target.attachCollection(id)`. Detach writes a final commit, closes the writer,
 and changes the catalog assignment. It does not delete the collection or change
-its incarnation. Uncommitted concurrent updates may be lost. A failed final
+its incarnation. Concurrent updates are either in the final commit or refused
+with `read_only`; none is acknowledged and then lost. A failed final
 commit is reported after the handoff, so the target can still attach. A writer
 that had already failed (its collection answers "unavailable") skips the final
 commit and detaches successfully, dropping its unpublished updates unless an
@@ -535,6 +549,21 @@ session cache policy for a later re-attach. If the old owner is dead, use
 `target.attachCollection(id, true)` to take over its assignment and fence its
 writer. Without force, attach requires the assignment to name this node.
 These are writer-node engine hooks; read-only nodes and followers refuse them.
+Nodes with bucket sync configured refuse attach, detach, demote and close.
+`demoteCollection(id)` instead stops only the writer: it commits, closes, and keeps
+serving reads. `closeCollection(id)` commits, closes and unloads the collection
+on this node and keeps its assignment. A writer that had already failed (its
+collection answers "unavailable") skips that commit: close drops its
+unpublished updates and succeeds. Afterwards the collection answers
+"unavailable" (closed on this node) here until it is attached again, and a
+second close fails with "not found", as there is nothing loaded to close.
+`attachCollection(id, Collections::Role::READ_ONLY)` serves a
+collection without a writer or an assignment. A read-only node loads its collections
+itself, so it normally has the collection already, and a collection closed there is
+loaded again at its next refresh.
+Such a view serves the snapshot it opened until a publisher advances it. On
+shared storage the shared-store refresh does that, as on a read-only node;
+otherwise the engine does not fetch newer commits for it.
 
 ## Collection lifecycle
 
@@ -1009,7 +1038,8 @@ failure is logged. Each collection index is sampled coherently, but a
 node-wide response is not one transaction across collections.
 
 Each serving collection also reports its `activity` since it was opened:
-searches and index batches by outcome with their summed `seconds`, and the
+searches and index batches by outcome with their summed `seconds`, whole
+commits by outcome with their summed `seconds`, and the
 documents and delete IDs its writer accepted or rejected. These count only
 work that reached the collection. `service` has the node totals, which also
 count requests that never resolved a collection and keep their counts after
@@ -1030,10 +1060,11 @@ Two byte counts measure different things and will disagree:
 
 `service` counters are process-wide and reset on restart. Each activity
 (`operations` per transport, `search`, `index_batches`, `flush`, `commit`,
-`delete_pass`, `merge`, `vector_build`, `reader_refresh`, `reader_wait`) reports `in_flight`, completions by outcome
-(`ok`, `error`, `cancelled`) and a `duration` histogram. Histogram `counts` are
+`merge_publish`, `delete_pass`, `merge`, `vector_build`, `reader_refresh`, `reader_wait`) reports `in_flight`, completions by outcome
+(`ok`, `error`, `cancelled`) and a `duration` histogram. `search_execution`,
+`search_queue_wait` and `update_wait` are histograms alone. Histogram `counts` are
 cumulative, aligned with `service.request_duration_bounds` (requests, search
-execution and index batches, from 10 microseconds) or
+execution, index batches and queue waits, from 10 microseconds) or
 `service.background_duration_bounds` (the background stages, up to an hour),
 in seconds, plus a final `+Inf` entry, and are omitted while `count` is zero.
 A request or call fails when its response carries a whole-request error (a
@@ -1163,9 +1194,12 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_request_body_bytes_total`, `luxir_response_body_bytes_total` | Application payload throughput; excludes transport framing. Response bytes are counted when submitted for sending, even if delivery subsequently fails. |
 | `luxir_searches_total`, `luxir_searches_in_flight`, `luxir_search_duration_seconds` | Searches the engine accepted, by `outcome`, from submission to the final response. A gRPC `Search` call can carry many searches, so this is its per-search view; `cancelled` means the search ended without a final response. |
 | `luxir_search_execution_duration_seconds` | Search-body execution, excluding scheduler/visibility waits and later streaming drains. |
+| `luxir_search_queue_wait_seconds` | Searches waiting to execute: from submission, or the end of a `min_commit` wait, to the start of execution. Near zero on the lanes that run on the receiving thread; grows when the search arena is saturated. |
 | `luxir_search_resource_exhausted_total`, `luxir_search_warnings_total` | Resource-limit failures (including the request memory breaker), and searches that reported at least one warning. |
+| `luxir_search_read_rounds_total`, `luxir_search_read_ranges_total`, `luxir_search_read_bytes_total` | Cache rounds finished searches waited for, and the ranges and bytes those rounds required; see the profile's `read_*` fields above. Zero on RAM and mmap storage. |
 | `luxir_search_fanout_parallel_searches_total`, `luxir_search_fanout_decisions_total`, `luxir_search_fanout_shares_total` | What the adaptive fan-out (`max_parallel: 0`) decided; see [Threads and streaming backpressure](#threads-and-streaming-backpressure). |
 | `luxir_index_batches_total`, `luxir_index_batches_in_flight`, `luxir_index_batch_duration_seconds` | Index-batch processing inside the engine, excluding queueing and commit work. HTTP NDJSON can produce many batches per request. A batch fails only when none of it applied. |
+| `luxir_index_update_wait_seconds` | Update messages waiting in a collection's writer, from submission to the start of processing: the writer's serial admission plus waiting for an indexing worker. Commit requests and internal commits are messages too. |
 | `luxir_ingest_documents_total`, `luxir_ingest_delete_ids_total` | Documents accepted into indexing or rejected/rolled back, and accepted delete IDs. Acceptance does not mean durability; commits can still fail. Deletes count submitted IDs, not matched documents. |
 | `luxir_ingest_document_errors_total` | Documents rejected with an error of their own, by `kind`: `invalid_request` is bad input, `internal` an engine fault on that document. Documents rolled back with a failed batch have no error of their own. |
 | `luxir_stream_pauses_total` | Response backpressure events by transport. |
@@ -1176,7 +1210,7 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_http_timeouts_total` | HTTP connections closed waiting on the client, by `kind`: `header` (a new connection's first bytes or a request's headers), `body`, `idle` (between keep-alive requests). |
 | `luxir_http_buffered_body_bytes`, `luxir_http_buffered_body_rejections_total` | Bytes reserved by buffered HTTP request bodies, and requests refused with 503 at `--server.http.max-buffered-body-bytes`. |
 | `luxir_control_threads`, `luxir_control_busy`, `luxir_control_queued`, `luxir_control_tasks_total` | Control executor thread count, tasks running, tasks queued, and tasks completed. |
-| `luxir_background_total`, `luxir_background_in_flight`, `luxir_background_duration_seconds` | Flush, commit-finish, delete-pass, merge, vector-build, reader-refresh (reader opens, normally on the publishing thread) and reader-wait (searches waiting for another thread's reader open) stages by `kind`. These are stage attempts; a commit handing off to a forced merge can have multiple finish stages. |
+| `luxir_background_total`, `luxir_background_in_flight`, `luxir_background_duration_seconds` | Flush, commit, merge-publish, delete-pass, merge, vector-build, reader-refresh (reader opens, normally on the publishing thread) and reader-wait (searches waiting for another thread's reader open) stages by `kind`. `commit` counts whole commits (client, deferred, and merge-triggered) once each; publishing a merged layout, including a forced merge's, counts as `merge_publish`. Commit, merge-publish and delete-pass share one serial stage per collection. |
 | `luxir_node_memory_budget_bytes`, `luxir_search_request_memory_limit_bytes` | Configured managed-memory budget and tracked per-search ceiling. Neither is a process RSS limit. |
 | `luxir_search_node_request_memory_bytes`, `luxir_search_node_request_memory_limit_bytes` | Query memory tracked across all running searches, and its node-wide ceiling (zero is unlimited). |
 | `luxir_memory_pressure_state`, `luxir_memory_pressure_used_bytes`, `luxir_memory_pressure_limit_bytes`, `luxir_memory_pressure_threshold_ratio`, `luxir_memory_pressure_transitions_total` | Memory pressure admission: the current `state` (1 for normal, soft or hard), the measure and its limit, the thresholds by `level`, and state changes. See [Memory pressure admission](#memory-pressure-admission). |
@@ -1199,11 +1233,11 @@ With `collections=true`:
 | `luxir_index_documents`, `luxir_index_segments`, `luxir_index_uncommitted_segments` | Flushed segment document/segment state; excludes documents still buffered in inverters. |
 | `luxir_index_committed_bytes`, `luxir_index_last_commit_timestamp_seconds` | Current snapshot descriptor bytes and publication timestamp. An old timestamp alone does not indicate a problem on an idle collection. |
 | `luxir_index_directory_bytes` | Directory-listing bytes; only with `files=true`. See the two byte counts above. |
-| `luxir_index_commits_total` | Commits since the writer opened. |
 | `luxir_merge_reclaims_total` | Merges started to reclaim deletes of segments the merge policy no longer merges. |
 | `luxir_index_retained_delete_bytes` | Delete packets the writer retains for its pending set and merge catch-up, counted once per packet; part of `luxir_index_ram_reserved_bytes`. |
 | `luxir_collection_searches_total`, `luxir_collection_search_seconds_total` | Searches that reached the collection, by `outcome`, and their summed duration from submission to the final response. The mean is the ratio of the two rates. |
 | `luxir_collection_index_batches_total`, `luxir_collection_index_batch_seconds_total` | The collection's index batches by `outcome`, and their summed processing time. |
+| `luxir_collection_commits_total`, `luxir_collection_commit_seconds_total` | The collection's whole commits by `outcome`, and their summed duration. Kept across writer reopens; reset when the collection is recreated or the node restarts. |
 | `luxir_collection_documents_total`, `luxir_collection_delete_ids_total` | Documents the collection accepted or rejected, and its accepted delete IDs. |
 | `luxir_inverters`, `luxir_merge_tasks` | Busy, idle, and flushing inverters; outstanding merge work includes queued tasks. |
 | `luxir_filter_cache_*` | Resident/ordinary uses, build attempts, builds, estimated savings, unrepaid evictions and time, ledger deferrals and outstanding debt, assumed/quoted ledger events, admissions, rejections, evictions, purges, bypasses, reader-stable counters, payload/metadata memory, and payload budget. |
@@ -1221,6 +1255,35 @@ Each collection adds about 50 series; on a node with very many collections,
 scrape `/metrics?collections=false` and read per-collection detail from
 `_stats` on demand.
 Generations, aux indexes, and per-segment layout are JSON only.
+
+### Write and read pressure
+
+These expressions show whether load is queueing rather than being served:
+
+- Update queueing. The mean update wait,
+  `rate(luxir_index_update_wait_seconds_sum[1m]) / rate(luxir_index_update_wait_seconds_count[1m])`,
+  measures queueing directly. As a cross-check, compare the mean update request,
+  `rate(luxir_request_duration_seconds_sum{operation="update"}[1m]) / rate(luxir_request_duration_seconds_count{operation="update"}[1m])`,
+  with the mean commit,
+  `rate(luxir_background_duration_seconds_sum{kind="commit"}[1m]) / rate(luxir_background_duration_seconds_count{kind="commit"}[1m])`.
+  When the ratio of the request mean to the commit mean grows, requests are
+  waiting on more than their own commit.
+- Commit busy.
+  `sum(rate(luxir_background_duration_seconds_sum{kind=~"commit|merge_publish|delete_pass"}[1m]))`
+  is the average number of collections on their serial commit stage. Compare it
+  with `count(sum by (collection) (rate(luxir_collection_index_batches_total[1m])) > 0)`, the
+  collections being written. Per collection,
+  `rate(luxir_collection_commit_seconds_total[1m])` approaching 1 means the
+  commit stage is saturated and further commits queue behind it.
+- Throughput against concurrency. Plot
+  `sum(rate(luxir_background_total{kind="commit",outcome="ok"}[1m]))` against
+  `sum(luxir_requests_in_flight{operation="update"})`. When in-flight updates
+  rise but the commit rate stays flat, more load no longer adds commits.
+- Search queueing. The mean and p99 of `luxir_search_queue_wait_seconds`,
+  against `luxir_searches_in_flight`. The difference between
+  `luxir_search_duration_seconds` and
+  `luxir_search_execution_duration_seconds` also covers visibility waits and
+  streaming drains.
 
 ### Process, system and host metrics
 

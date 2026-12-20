@@ -80,6 +80,8 @@ struct MergeLimits {
   // percent of its documents are deleted; 100 never rewrites.
   int32_t deletesPctAllowed = DEFAULT_DELETES_PCT_ALLOWED;
 
+  bool operator==(const MergeLimits&) const = default;
+
   static MergeLimits unlimited() { return {0, 0, 100}; }
 
   // Whether a merge output of `liveBytes` and `liveDocs` stays within both caps.
@@ -111,9 +113,11 @@ struct MergeLimitDefaults {
   int64_t vectorMaxDocs = MergeLimits::VECTOR_MAX_DOCS;
   uint64_t remoteMaxBytes = MergeLimits::REMOTE_MAX_BYTES;
   int64_t remoteMaxDocs = MergeLimits::REMOTE_MAX_DOCS;
+
+  bool operator==(const MergeLimitDefaults&) const = default;
 };
 
-// Ids of the segments to merge into one.
+// Ids of candidate segments in admission order.
 using MergeSpec = std::vector<uint64_t>;
 
 // Decides which segments of a collection merge. The writer asks after a
@@ -121,12 +125,13 @@ using MergeSpec = std::vector<uint64_t>;
 // selection or node merge factor. It evaluates the policy on the serial merge worker
 // using the segments present at selection. It runs the first runnable spec after trimming
 // unknown, empty, merging and duplicate sources and skipping sets left with
-// fewer than two sources. If admission or execution stalls a set, the
-// writer skips it until a source leaves the live set or its deletes change.
-// Scheduling, the RAM budget and merge admission stay with the writer.
-// Admission takes a spec's segments in order and stops at the first that
-// would carry the output past the collection's MergeLimits, so a spec is best
-// given in segId order.
+// fewer than two sources. Admission tries starting points in spec order when
+// fields disagree or resource limits leave fewer than two sources. An attempt
+// stops at the first compatible source that would exceed the collection's
+// MergeLimits, so a spec is best given in segId order. An execution failure
+// stalls the admitted set. Retry timers, budget changes, or sort changes can
+// make it eligible again. Scheduling, the RAM budget and merge admission stay
+// with the writer.
 //
 // Calls are serialized per collection and made under the writer's index
 // lock: keep them to in-memory work beyond the summary reads. A policy is
