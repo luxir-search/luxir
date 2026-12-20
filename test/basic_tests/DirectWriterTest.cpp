@@ -613,6 +613,34 @@ TEST(DirectWriterTest, RetirementWaitsForTheWindowAndAnOldReader) {
   EXPECT_EQ(3u, searchRows(writer).size());
 }
 
+// An idle collection's publications release its reader, so a retired object
+// goes once retention passes, without another search.
+TEST(DirectWriterTest, IdleCollectionRetiresWithoutASearch) {
+  auto store = std::make_shared<RamObjectStore>();
+  fixtureReader = store->client();
+  auto clear = scope_guard([] { fixtureReader.reset(); });
+  Temp scratch;
+  CleanupTime time;
+  auto config = ramWriterConfig(scratch.path);
+  config.store.retention_ms = 100;
+  LuxirNode writer(config, Mode::PULL, time.clock());
+  ASSERT_TRUE(add(writer, "one"));
+  auto shard = writer.getCollection("main")->getShard();
+  auto& registry = shard->getSnapshots();
+  auto& readers = shard->getReaderManager();
+  auto old = registry.snapshot();
+  auto dataKey = "t/t0/i/" + old->id.incarnation + '/' + old->files.front().name;
+  ASSERT_EQ(1, readers.getReader()->liveDocs());
+  readers.idleAfterUs = 0;
+  ASSERT_TRUE(add(writer, "two"));
+  ASSERT_TRUE(CollectionHelper(writer).indexAll({}, UpdateMessage::COMMIT, 1).success);
+  ASSERT_NE(old->files.front().name, registry.snapshot()->files.front().name);
+  old.reset();
+  time.advance(100);
+  registry.expire();
+  EXPECT_TRUE(poll([&] { return !store->probe(dataKey); }));
+}
+
 TEST(DirectWriterTest, SharedReservationFencesBothBootstrapOrders) {
   for (bool directWaits : {false, true}) {
     SCOPED_TRACE(directWaits);

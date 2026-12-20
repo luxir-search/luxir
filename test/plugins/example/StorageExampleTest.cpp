@@ -660,7 +660,6 @@ TEST_F(StorageExampleTest, writerOpensLiveDocsAtTheirRecordedSize) {
   CollectionHelper h(node, "main");
   auto writer = h.getIndexWriter();
   writer->snapshots.readers.idleAfterUs = 0; // Only the writer opens live docs: commits open no reader.
-  auto created = writer->snapshots.readers.indexReader.load();
   for (int first : {0, 256}) {
     std::vector<Doc> docs;
     for (int i = first; i < first + 256; i++) docs.push_back(flatdoc("id", std::to_string(i)));
@@ -727,7 +726,7 @@ TEST_F(StorageExampleTest, writerOpensLiveDocsAtTheirRecordedSize) {
   if (HasFatalFailure()) return;
   expectReadsNoSize(second, 2, {{0, header + 8}});
   expectReadsNoSize(third, 2, {{0, header + 32}, {header, 32}});
-  ASSERT_EQ(created, writer->snapshots.readers.indexReader.load());
+  ASSERT_EQ(nullptr, writer->snapshots.readers.indexReader.load());  // idle commits released the first
   auto reader = writer->snapshots.readers.getReader();
   ASSERT_EQ(1u, reader->segments().size());
   EXPECT_EQ(506, reader->liveDocs());

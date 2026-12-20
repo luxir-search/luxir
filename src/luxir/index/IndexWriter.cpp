@@ -4647,11 +4647,13 @@ void IndexWriter::installPublication(CandidatePublication& candidate, const api:
   // Open the reader on the publishing thread (the commit node or the schema
   // caller), once durable so a failed publication does not pay for it, and
   // before advertising, so searches find it on their lock-free path. An idle
-  // collection skips it and its next search reopens. Best-effort and
-  // nothrow: on failure searches reopen.
+  // collection skips it, releases the reader it has, and its next search
+  // reopens. Best-effort and nothrow: on failure searches reopen, and those
+  // that accept the previous reader keep it.
   std::shared_ptr<IndexReader> opened;
   auto& readers = snapshots.readers;
-  if (!readers.isClosed() && readers.searchedRecently()) {
+  const bool idle = !readers.searchedRecently();
+  if (!readers.isClosed() && !idle) {
     try {
       opened = readers.prepare(*snapshot);
     } catch (const std::exception& e) {
@@ -4660,7 +4662,7 @@ void IndexWriter::installPublication(CandidatePublication& candidate, const api:
       if (!readers.isClosed()) LOG_WARN("Reader open on publication failed; searches will reopen: unknown exception");
     }
   }
-  snapshots.publish(snapshot, std::move(opened));
+  snapshots.publish(snapshot, std::move(opened), idle);
 }
 
 // Retirement is best-effort after durability. Reappearing obsolete names

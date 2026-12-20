@@ -45,7 +45,10 @@ void ReaderManager::publishReader(std::shared_ptr<IndexReader> reader) {
   changes++;
 }
 
-void ReaderManager::publish(std::shared_ptr<const CommitSnapshot> snapshot, std::shared_ptr<IndexReader> opened) {
+void ReaderManager::publish(std::shared_ptr<const CommitSnapshot> snapshot, std::shared_ptr<IndexReader> opened,
+                            bool idle) {
+  // Dropped after the lock: the last reference can release many sources.
+  std::shared_ptr<IndexReader> released;
   std::unique_lock lock(indexReaderMutex, std::defer_lock);
   if (opened) {
     // A durable snapshot still publishes after close(); a closed manager
@@ -53,6 +56,12 @@ void ReaderManager::publish(std::shared_ptr<const CommitSnapshot> snapshot, std:
     lock.lock();
     assert(opened->commitId() == snapshot->id.index_gen && opened->schema() == snapshot->schema);
     if (!isClosed()) publishReader(std::move(opened));
+  } else if (idle) {
+    // Counted even when no reader is installed: a search-side open of an
+    // older snapshot then installs nothing.
+    lock.lock();
+    released = indexReader.exchange(nullptr, std::memory_order_acq_rel);
+    changes++;
   }
   // Hints precede the owning state: a fast-path miss may reopen early, but
   // satisfied searches acquire only the reader and plain scalar atomics.
@@ -131,6 +140,7 @@ std::shared_ptr<IndexReader> ReaderManager::openReader(uint64_t freshness_us, Cl
   std::shared_ptr<IndexReader> reader;
   std::shared_ptr<FilterCache> cache;
   uint64_t attempt = 0;
+  uint64_t openedAt = 0;  // `changes` when this open began
   MetricScope wait;
   {
     std::unique_lock lock(indexReaderMutex);
@@ -164,7 +174,9 @@ std::shared_ptr<IndexReader> ReaderManager::openReader(uint64_t freshness_us, Cl
       bool pastDeadline = stop.stop_requested()
           || (deadline != Clock::time_point::max() && Clock::now() >= deadline);
       if (!opening) {
-        if (reader && pastDeadline) return giveUp();
+        // A waiter whose open ended without serving it does not open in its turn
+        // once out of time.
+        if (pastDeadline && (reader || sharedOpen)) return giveUp();
         break;
       }
       if (pastDeadline) return giveUp();
@@ -177,6 +189,7 @@ std::shared_ptr<IndexReader> ReaderManager::openReader(uint64_t freshness_us, Cl
     }
     opening = true;
     attempt = ++openAttempts;
+    openedAt = changes;
     cache = filterCache;
     wait.finish(MetricOutcome::OK);
   }
@@ -228,10 +241,15 @@ std::shared_ptr<IndexReader> ReaderManager::openReader(uint64_t freshness_us, Cl
              logName, logs::millis(nanos), opened->segments().size());
   }
   std::lock_guard lock(indexReaderMutex);
-  // A publish() of a prepared reader during the open is at least as new as the
-  // snapshot this open read, so it stays.
+  // The newer of this reader and one a publish() installed during the open
+  // wins: a manager's commit ids only grow, schema publications included.
+  // After an idle publish() during the open the manager keeps no reader older
+  // than the advertised snapshot, so such a reader serves this search only.
   auto current = indexReader.load(std::memory_order_relaxed);
-  if (current && current != reader) return current;
+  if (current && current->commitId() >= opened->commitId()) return current;
+  if (!current && changes != openedAt && !readsSnapshot(*opened, published.load(std::memory_order_acquire))) {
+    return opened;
+  }
   publishReader(opened);
   return opened;
 }
@@ -279,18 +297,15 @@ void ReaderManager::requireFresh() {
 }
 
 std::shared_ptr<IndexReader> ReaderManager::getFreshReader(Clock::time_point deadline, const std::stop_token& stop) {
-  auto matches = [](const IndexReader& reader, const std::shared_ptr<const CommitSnapshot>& current) {
-    return current && reader.commitId() == current->id.index_gen && reader.schema() == current->schema;
-  };
   for (;;) {
     checkOpen();
     requireFresh();
     auto reader = indexReader.load(std::memory_order_acquire);
-    if (!reader || !matches(*reader, published.load(std::memory_order_acquire))) reader = openReader(0, deadline, stop);
+    if (!reader || !readsSnapshot(*reader, published.load(std::memory_order_acquire))) reader = openReader(0, deadline, stop);
     // Opening may outlast the margin. A newer observation must not authorize an older candidate.
     checkOpen();
     requireFresh();
-    if (matches(*reader, published.load(std::memory_order_acquire))) return reader;
+    if (readsSnapshot(*reader, published.load(std::memory_order_acquire))) return reader;
     // Admission requires the published snapshot: no fallback to an older reader.
     if (stop.stop_requested() || (deadline != Clock::time_point::max() && Clock::now() >= deadline))
       throw ApiError(ErrorKind::UNAVAILABLE, "reader_opening", "the collection is still opening its reader");

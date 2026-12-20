@@ -128,7 +128,9 @@ public:
   // Stop pins and join retirement while admitted searches retain readers.
   void detach() noexcept;
   // The snapshot's STATE tip must already be installed before publication.
-  void publish(std::shared_ptr<const CommitSnapshot> snapshot, std::shared_ptr<IndexReader> opened = {});
+  // `opened` and `idle` as for ReaderManager::publish.
+  void publish(std::shared_ptr<const CommitSnapshot> snapshot, std::shared_ptr<IndexReader> opened = {},
+               bool idle = false);
   // Installers other than the writer: make `snapshot`'s root durable, publish it
   // with the prepared reader, then retire the previous root and the files only
   // it referenced. Throws before publication if the root may not be durable,

@@ -19,7 +19,7 @@ std::shared_ptr<const CommitSnapshot> CommitSnapshotRegistry::resolve(CommitSnap
 }
 
 void CommitSnapshotRegistry::publish(std::shared_ptr<const CommitSnapshot> snapshot,
-                                     std::shared_ptr<IndexReader> opened) {
+                                     std::shared_ptr<IndexReader> opened, bool idle) {
   if (retention.count()) {
     auto previous = this->snapshot();
     if (previous && previous->manifestName() != snapshot->manifestName()) {
@@ -27,7 +27,7 @@ void CommitSnapshotRegistry::publish(std::shared_ptr<const CommitSnapshot> snaps
     }
   }
   // With retention disabled, publication takes no pin lock.
-  readers.publish(std::move(snapshot), std::move(opened));
+  readers.publish(std::move(snapshot), std::move(opened), idle);
   notifyChange();
   // Publication also ends expired holds: the periodic expiry runs only with HTTP.
   if (retention.count()) expire();

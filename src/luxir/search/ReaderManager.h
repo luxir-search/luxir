@@ -155,6 +155,10 @@ private:
   void publishReader(std::shared_ptr<IndexReader> reader);
   bool stale(const IndexReader& reader, uint64_t freshness_us, bool checkPublished) const;
   bool schemaChanged(const IndexReader& reader) const;
+  // Whether `reader` reads `snapshot` (commit and schema).
+  static bool readsSnapshot(const IndexReader& reader, const std::shared_ptr<const CommitSnapshot>& snapshot) {
+    return snapshot && reader.commitId() == snapshot->id.index_gen && reader.schema() == snapshot->schema;
+  }
   std::shared_ptr<IndexReader> openReader(uint64_t freshness_us, Clock::time_point deadline,
                                          const std::stop_token& stop);
   std::shared_ptr<IndexReader> getFreshReader(Clock::time_point deadline, const std::stop_token& stop);
@@ -202,8 +206,13 @@ public:
   // Publishes a durable snapshot. With a reader from prepare() searches switch
   // to it before the snapshot is advertised, so none of them reopens; without
   // one (an idle collection, a writer reopening an existing index, a failed
-  // prepare), the first search that needs it reopens.
-  void publish(std::shared_ptr<const CommitSnapshot> snapshot, std::shared_ptr<IndexReader> opened = {});
+  // prepare), the first search that needs it reopens. `idle`: the publisher
+  // skipped prepare() because no search ran within idleAfterUs. The installed
+  // reader is then released with the advertisement: kept, it would hold the
+  // segments this and later snapshots retire, and their storage, until the
+  // next search.
+  void publish(std::shared_ptr<const CommitSnapshot> snapshot, std::shared_ptr<IndexReader> opened = {},
+               bool idle = false);
   std::string resolvedSchema();
   void close() noexcept {
     {

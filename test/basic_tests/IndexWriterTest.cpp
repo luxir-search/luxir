@@ -942,7 +942,8 @@ TEST_F(IndexWriterTest, commitOpeningReaderDoesNotBlockSearches) {
 }
 
 // A collection no search used within idleAfterUs publishes commits without
-// opening their readers; its next search reopens, and marks it searched.
+// opening their readers, and lets go of the reader it has; its next search
+// reopens, and marks it searched.
 TEST_F(IndexWriterTest, idleCollectionSkipsPublicationOpen) {
   RAMDir dir;
   CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
@@ -950,7 +951,7 @@ TEST_F(IndexWriterTest, idleCollectionSkipsPublicationOpen) {
   auto& readers = iw.snapshots.readers;
   addDoc(iw);
   iw.commit();
-  auto reader = readers.getReader();
+  std::weak_ptr<IndexReader> old = readers.getReader();
   int searchOpens = 0;
   Signal::listen("indexReaderOpening", [&](void*, void*, void*) -> void* { searchOpens++; return nullptr; });
   auto unlisten = scope_guard([] { Signal::unlisten("indexReaderOpening"); });
@@ -958,10 +959,10 @@ TEST_F(IndexWriterTest, idleCollectionSkipsPublicationOpen) {
   readers.idleAfterUs = 0;
   addDoc(iw);
   iw.commit();
-  EXPECT_EQ(reader, readers.indexReader.load());
-  EXPECT_EQ(reader, readers.getReader(10'000'000));
-  auto fresh = readers.getReader(0);
+  EXPECT_TRUE(old.expired());
+  auto fresh = readers.getReader(10'000'000);
   EXPECT_EQ(2, fresh->maxDoc());
+  EXPECT_EQ(fresh, readers.getReader(0));
   EXPECT_EQ(1, searchOpens);
 
   readers.idleAfterUs = 60'000'000;
@@ -971,6 +972,117 @@ TEST_F(IndexWriterTest, idleCollectionSkipsPublicationOpen) {
   EXPECT_EQ(iw.snapshots.snapshot()->id.index_gen, readers.indexReader.load()->commitId());
   EXPECT_EQ(3, readers.getReader(0)->maxDoc());
   EXPECT_EQ(1, searchOpens);
+}
+
+// A publication whose open fails keeps the reader, even when the collection
+// turns idle while the open runs: searches that accept it still can.
+TEST_F(IndexWriterTest, failedPublicationOpenKeepsTheReader) {
+  LuxirNode node;
+  test::CollectionHelper h(node);
+  auto& readers = h.collection().getReaderManager();
+  auto old = readers.getReader();
+  readers.idleAfterUs = 500'000;
+  test::SignalGate prepare("indexReaderPreparing", 1, 1, &readers, true);
+  auto commit = std::async(std::launch::async, [&] { h.commit(); });
+  ASSERT_TRUE(prepare.wait());
+  while (readers.searchedRecently()) std::this_thread::sleep_for(5ms);
+  prepare.open();
+  commit.get();
+  EXPECT_EQ(old, readers.indexReader.load());
+}
+
+// A search-side open that an idle publication overtook serves its search, but
+// the manager keeps no reader of the older snapshot, even when none was
+// installed.
+TEST_F(IndexWriterTest, idlePublicationOvertakesAnOlderOpen) {
+  LuxirNode node;
+  test::CollectionHelper h(node);
+  auto& readers = h.collection().getReaderManager();
+  readers.idleAfterUs = 0;
+  ASSERT_TRUE(h.index(test::flatdoc("id", "a"), UpdateMessage::COMMIT).success);
+  ASSERT_EQ(nullptr, readers.indexReader.load());
+  readers.idleAfterUs = 250'000;
+  test::SignalGate opened("indexReaderOpened", 1, 1, &readers);
+  auto search = std::async(std::launch::async, [&] { return readers.getReader(); });
+  ASSERT_TRUE(opened.wait());
+  while (readers.searchedRecently()) std::this_thread::sleep_for(5ms);
+  ASSERT_TRUE(h.deleteById("a", UpdateMessage::COMMIT).success);
+  opened.open();
+  EXPECT_EQ(1, search.get()->liveDocs());
+  EXPECT_EQ(nullptr, readers.indexReader.load());
+  EXPECT_EQ(0, readers.getReader()->liveDocs());
+}
+
+// A search that installs the reader of an idle publication's snapshot while
+// that publication finishes keeps it for the searches after it.
+TEST_F(IndexWriterTest, searchDuringIdlePublicationKeepsItsReader) {
+  RAMDir dir;
+  CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+  IndexWriter writer(snapshots);
+  auto& readers = snapshots.readers;
+  readers.idleAfterUs = 100'000;
+  while (readers.searchedRecently()) std::this_thread::sleep_for(5ms);
+  test::SignalGate notified("testPublicationNotified", 1, 1, &snapshots);
+  snapshots.onChange = [&]() noexcept { Signal::emit("testPublicationNotified", &snapshots); };
+  auto commit = std::async(std::launch::async, [&] { writer.commit(); });
+  ASSERT_TRUE(notified.wait());
+  auto fresh = readers.getReader();
+  EXPECT_EQ(snapshots.snapshot()->id.index_gen, fresh->commitId());
+  notified.open();
+  commit.get();
+  EXPECT_EQ(fresh, readers.indexReader.load());
+}
+
+// An open that an idle publication overtook, and that goes on to open the
+// advertised snapshot (here its new schema), installs that reader.
+TEST_F(IndexWriterTest, overtakenOpenInstallsTheAdvertisedSnapshot) {
+  LuxirNode node;
+  test::CollectionHelper h(node);
+  auto writer = h.getIndexWriter();
+  auto& readers = writer->snapshots.readers;
+  readers.idleAfterUs = 0;
+  h.commit();
+  test::SignalGate opened("indexReaderOpened", 1, 1, &readers);
+  test::SignalGate opens("indexReaderOpening", 0, 0, &readers);
+  auto search = std::async(std::launch::async, [&] { return readers.getReader(); });
+  auto release = scope_guard([&] { opened.open(); });
+  ASSERT_TRUE(opened.wait());
+  writer->setSchema(Schema::createDefaultSchema());
+  opened.open();
+  auto result = search.get();
+  EXPECT_EQ(writer->getSchema(), result->schema());
+  EXPECT_EQ(result, readers.getReader());
+  EXPECT_EQ(2u, opens.calls().size());
+}
+
+// A reader a publication prepared during an open does not displace the newer
+// schema the open went on to read, even once a later commit is advertised.
+TEST_F(IndexWriterTest, openKeepsASchemaNewerThanAPreparedReader) {
+  LuxirNode node;
+  test::CollectionHelper h(node);
+  auto writer = h.getIndexWriter();
+  auto& readers = writer->snapshots.readers;
+  readers.idleAfterUs = 0;
+  h.commit();
+  readers.idleAfterUs = 60'000'000;
+  test::SignalGate first("indexReaderOpened", 1, 1, &readers);
+  test::SignalGate second("indexReaderOpening", 2, 2, &readers);
+  auto search = std::async(std::launch::async, [&] { return readers.getReader(); });
+  auto release = scope_guard([&] { first.open(); second.open(); });
+  ASSERT_TRUE(first.wait());
+  h.commit();
+  ASSERT_TRUE(readers.indexReader.load());
+  test::SignalGate fail("indexReaderPreparing", 1, 2, &readers, true);  // both prepares below fail
+  fail.open();
+  writer->setSchema(Schema::createDefaultSchema());
+  auto schema = writer->getSchema();
+  first.open();
+  ASSERT_TRUE(second.wait(2));  // the open has taken the new schema's snapshot
+  h.commit();
+  second.open();
+  auto result = search.get();
+  EXPECT_EQ(schema, result->schema());
+  EXPECT_EQ(result, readers.indexReader.load());
 }
 
 // An immediate commit responds after its reader is published: a search after
