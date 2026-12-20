@@ -929,9 +929,14 @@ Choosing one:
   value, avoids that.
 - `arithmetic_mean`, `geometric_mean` and `harmonic_mean` are OpenSearch's
   normalization-processor combination techniques with the same weighted
-  formulas. OpenSearch leaves out sources that did not return the document,
-  which is `missing: skip` here; it also skips a normalized score of `0` in
-  the geometric and harmonic means, where Luxir returns `0`.
+  formulas. They differ in how a missing or zero score is treated. OpenSearch
+  gives a source that did not return the document a score of `0`: its
+  arithmetic mean counts that `0` with the source's weight, which is
+  `missing: zero` here, while its geometric and harmonic means leave out every
+  score `<= 0`, which is `missing: skip` here. OpenSearch's `min_max` also
+  floors a returned document's normalized score at `0.001`, so its geometric
+  and harmonic means never see a `0` from a returned document; Luxir's
+  `min_max` gives the worst document of a list `0`, which zeroes both means.
 
 #### Per-source evidence
 
