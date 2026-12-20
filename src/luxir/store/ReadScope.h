@@ -18,7 +18,7 @@ class ReadRound;
 // Caller storage for a scope's first cache owner, so that admitting it allocates nothing. It must
 // outlive the scope. An engine that cannot place its owner there, and every further engine, allocates.
 struct ReadOwnerStorage {
-  alignas(std::max_align_t) unsigned char bytes[160];
+  alignas(std::max_align_t) unsigned char bytes[192];  // A headroom owner holds a mutex: 64 bytes under libc++ on macOS.
 };
 
 class ReadScope {
