@@ -984,7 +984,7 @@ occurrence.
 |---|---|---|
 | `--log.slow-search-ms` | 1000 | `slow search` (WARN): tenant, collection, `request_id`, total and queued time, outcome, segments, op names, warnings, and the request JSON |
 | `--log.slow-search-source-chars` | 1024 | Request JSON kept in a slow-search line; `0` omits it (requests can carry user data) |
-| `--log.slow-index-ms` | 5000 | `slow index batch`, `slow flush`, `slow commit`, `slow delete pass`, `slow merge`, `slow vector build`, `slow reader refresh` / `prepare` (INFO), with collection, sizes and duration |
+| `--log.slow-index-ms` | 5000 | `slow index batch`, `slow flush`, `slow commit` and `slow commit phases` (see [Writer stalls](#writer-stalls)), `slow delete pass`, `slow merge`, `slow vector build`, `slow reader refresh` / `prepare` (INFO), with collection, sizes and duration |
 | `--log.slow-storage-ms` | 1000 | Threshold for storage plugins (a remote directory implementation) to log slow requests; the core engine does not log against it |
 | `--log.summary-interval-s` | 60 | `node summary` (INFO): search rate, mean and p50/p99 bucket, errors; ingest rate and rejections; background stage counts and mean times; indexing RAM, RSS, PSI `some avg10` for CPU, I/O and memory, and cgroup CPU throttling over the interval. `0` disables it |
 | `--log.rate-limit-ms` | 10000 | Minimum gap between two lines of one repeating warning. The next line reports how many were held back (`(+N similar held back)`) |
@@ -1158,6 +1158,41 @@ document when loaded). Generations with more deletes borrow bitmap bytes from
 their file image: mmap page cache on direct FS, or pinned range-cache bytes when
 the cache layer is enabled.
 
+### Writer stalls
+
+A writer's commits, flushes, batch releases and merge selection share one
+index lock, so a long hold anywhere stalls ingest acknowledgments. Each
+writer's `index` reports, counted since the writer opened:
+
+- `index_lock`: `hold` and `wait` histograms (bounds in
+  `service.background_duration_bounds`; `wait` counts contended acquisitions
+  only), the longest hold and wait (`max_hold_us`, `max_wait_us`), holds and
+  waits of 100 ms or more (`long_holds`, `long_waits`), and `max_hold_site`,
+  what the longest hold was doing (`commit`, `delete_pass`, `merge_publish`,
+  `merge_selection`, `merge`, `flush`, `update`, `update_finish` or `other`).
+  `segment_opens` counts segment readers the writer opened rather than
+  reused; `locked_segment_opens` and `locked_segment_open_us` count those it
+  opened while holding the lock. On a remote store such an open is a cold
+  read every waiter pays for; merge selection currently opens readers there.
+- `commit_phases`: published commits and merge publications with the time
+  summed per phase, in microseconds: `queued` (admission to the commit body,
+  behind flushes, merge waits and earlier commits), `deletes` (delete
+  application), `prepare` (segment composition and sync dependencies),
+  `overlays` (aux indexes and segment overlays), `sync`, `publish` (the
+  manifest) and `cleanup`, plus the longest commit (`max_us`) and
+  `synced_files`.
+- `delete_lookups`: delete ids that commits and delete passes offered to
+  segments, once per target segment. `offered` = `clipped` (outside the
+  segment's id range) + `unindexed` (no id field) + `filtered` (proved absent
+  by the id filter) + `probed` (looked up in the id dictionary); `found` counts
+  probed ids that were present.
+
+The difference between two stats calls gives the split for the commits in
+between. A commit slower than `--log.slow-index-ms` also logs `slow commit
+phases` with the same phases in milliseconds, its delete lookup counts, and,
+writer-wide while it ran, the segment readers opened (`segment_opens`), long
+lock holds (`long_lock_holds`) and time waited for the lock (`lock_wait_ms`).
+
 ### Per-field storage
 
 `?field_bytes=true` (`StatsRequest.field_bytes`) adds `field_bytes` to each
@@ -1272,6 +1307,10 @@ With `collections=true`:
 | `luxir_merge_reclaims_total` | Merges started to reclaim deletes of segments the merge policy no longer merges. |
 | `luxir_index_pending_update_versions` | Writer only: update versions accepted but not yet reflected by a durable commit (`pending_update_version` in stats). Stays above zero while commits fail. |
 | `luxir_index_retained_delete_bytes` | Delete packets the writer retains for its pending set and merge catch-up, counted once per packet; part of `luxir_index_ram_reserved_bytes`. |
+| `luxir_index_lock_hold_seconds`, `luxir_index_lock_wait_seconds`, `luxir_index_lock_max_hold_seconds`, `luxir_index_lock_max_wait_seconds`, `luxir_index_lock_long_holds_total`, `luxir_index_lock_long_waits_total` | How long the writer's index lock was held and how long contended acquisitions waited (background duration buckets), the longest of each, and those of 100 ms or more. See [Writer stalls](#writer-stalls). |
+| `luxir_writer_segment_opens_total`, `luxir_writer_locked_segment_opens_total`, `luxir_writer_locked_segment_open_seconds_total` | Segment readers the writer opened rather than reused, those opened while it held its index lock, and the time those took. |
+| `luxir_commit_phase_commits_total`, `luxir_commit_phase_seconds_total`, `luxir_commit_max_seconds`, `luxir_commit_synced_files_total` | Published commits and merge publications, the time they spent in each `phase` (queued, deletes, prepare, overlays, sync, publish, cleanup), the longest commit, and the files they made durable. |
+| `luxir_delete_lookup_segments_total`, `luxir_delete_lookup_ids_total` | Segments that commits and delete passes offered delete ids, and those ids by `outcome`: offered, then clipped by the segment's id range, unindexed (no id field), filtered by the id filter, or probed in the dictionary; found counts the probed ids present. |
 | `luxir_collection_searches_total`, `luxir_collection_search_seconds_total` | Searches that reached the collection, by `outcome`, and their summed duration from submission to the final response. The mean is the ratio of the two rates. |
 | `luxir_collection_index_batches_total`, `luxir_collection_index_batch_seconds_total` | The collection's index batches by `outcome`, and their summed processing time. |
 | `luxir_collection_commits_total`, `luxir_collection_commit_seconds_total` | The collection's whole commits by `outcome`, and their summed duration. Kept across writer reopens; reset when the collection is recreated or the node restarts. |

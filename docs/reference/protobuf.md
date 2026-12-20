@@ -105,6 +105,7 @@ defaults and constraints are described in the comments and guides.
 - [`CollectionStats`](#message-luxir.collectionstats)
 - [`Column`](#message-luxir.column)
 - [`CommitParams`](#message-luxir.commitparams)
+- [`CommitPhaseStats`](#message-luxir.commitphasestats)
 - [`CompositeSource`](#message-luxir.compositesource)
 - [`ConstantScoreQuery`](#message-luxir.constantscorequery)
 - [`CpuTimes`](#message-luxir.cputimes)
@@ -112,6 +113,7 @@ defaults and constraints are described in the comments and guides.
 - [`CreateCollectionResponse`](#message-luxir.createcollectionresponse)
 - [`DeleteCollectionRequest`](#message-luxir.deletecollectionrequest)
 - [`DeleteCollectionResponse`](#message-luxir.deletecollectionresponse)
+- [`DeleteLookupStats`](#message-luxir.deletelookupstats)
 - [`DeleteRequest`](#message-luxir.deleterequest)
 - [`DisMaxQuery`](#message-luxir.dismaxquery)
 - [`DiskStats`](#message-luxir.diskstats)
@@ -151,6 +153,7 @@ defaults and constraints are described in the comments and guides.
 - [`HostCpuStats`](#message-luxir.hostcpustats)
 - [`HostMemoryStats`](#message-luxir.hostmemorystats)
 - [`HostStats`](#message-luxir.hoststats)
+- [`IndexLockStats`](#message-luxir.indexlockstats)
 - [`IndexRamStats`](#message-luxir.indexramstats)
 - [`IndexStats`](#message-luxir.indexstats)
 - [`InflightRequestStats`](#message-luxir.inflightrequeststats)
@@ -873,6 +876,27 @@ Parameters governing how a commit is performed. Presence of this message in an U
 | <a id="field-luxir.commitparams.wait_for_bucket"></a>[`wait_for_bucket`](#field-luxir.commitparams.wait_for_bucket) | 7 | `bool` | singular | Forces an immediate commit and waits for its incarnation to be visible in the bucket. |
 | <a id="field-luxir.commitparams.wait_for_bucket_timeout_ms"></a>[`wait_for_bucket_timeout_ms`](#field-luxir.commitparams.wait_for_bucket_timeout_ms) | 8 | `uint64` | optional | Absent defaults to 30000. Zero checks existing proof without requesting publication. |
 
+<a id="message-luxir.commitphasestats"></a>
+
+### luxir.CommitPhaseStats
+
+Published commits and merge publications, with their phase durations summed in microseconds. A delta between two stats calls gives the split of the commits between them; the slow-commit log gives it per commit.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.commitphasestats.commits"></a>[`commits`](#field-luxir.commitphasestats.commits) | 1 | `uint64` | singular |  |
+| <a id="field-luxir.commitphasestats.queued_us"></a>[`queued_us`](#field-luxir.commitphasestats.queued_us) | 2 | `uint64` | singular | admission to the commit body: flushes, merge waits, earlier commits |
+| <a id="field-luxir.commitphasestats.deletes_us"></a>[`deletes_us`](#field-luxir.commitphasestats.deletes_us) | 3 | `uint64` | singular | delete application and merge reconciliation |
+| <a id="field-luxir.commitphasestats.prepare_us"></a>[`prepare_us`](#field-luxir.commitphasestats.prepare_us) | 4 | `uint64` | singular | segment composition and sync dependencies |
+| <a id="field-luxir.commitphasestats.overlays_us"></a>[`overlays_us`](#field-luxir.commitphasestats.overlays_us) | 5 | `uint64` | singular | aux indexes and segment overlays |
+| <a id="field-luxir.commitphasestats.sync_us"></a>[`sync_us`](#field-luxir.commitphasestats.sync_us) | 6 | `uint64` | singular | making new files durable |
+| <a id="field-luxir.commitphasestats.publish_us"></a>[`publish_us`](#field-luxir.commitphasestats.publish_us) | 7 | `uint64` | singular | writing the manifest |
+| <a id="field-luxir.commitphasestats.cleanup_us"></a>[`cleanup_us`](#field-luxir.commitphasestats.cleanup_us) | 8 | `uint64` | singular | retiring replaced segments |
+| <a id="field-luxir.commitphasestats.max_us"></a>[`max_us`](#field-luxir.commitphasestats.max_us) | 9 | `uint64` | singular | the longest commit, admission to cleanup |
+| <a id="field-luxir.commitphasestats.synced_files"></a>[`synced_files`](#field-luxir.commitphasestats.synced_files) | 10 | `uint64` | singular |  |
+
 <a id="message-luxir.compositesource"></a>
 
 ### luxir.CompositeSource
@@ -967,6 +991,24 @@ One key of a composite field facet's tuple. The field must be single-valued with
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
 | <a id="field-luxir.deletecollectionresponse.name"></a>[`name`](#field-luxir.deletecollectionresponse.name) | 1 | `string` | singular |  |
+
+<a id="message-luxir.deletelookupstats"></a>
+
+### luxir.DeleteLookupStats
+
+Delete ids that commits and delete passes offered to segments, counted once per target segment: offered = clipped + unindexed + filtered + probed.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.deletelookupstats.segments"></a>[`segments`](#field-luxir.deletelookupstats.segments) | 1 | `uint64` | singular | segments offered ids |
+| <a id="field-luxir.deletelookupstats.offered"></a>[`offered`](#field-luxir.deletelookupstats.offered) | 2 | `uint64` | singular |  |
+| <a id="field-luxir.deletelookupstats.clipped"></a>[`clipped`](#field-luxir.deletelookupstats.clipped) | 3 | `uint64` | singular | outside the segment's id range |
+| <a id="field-luxir.deletelookupstats.unindexed"></a>[`unindexed`](#field-luxir.deletelookupstats.unindexed) | 4 | `uint64` | singular | the segment has no id field |
+| <a id="field-luxir.deletelookupstats.filtered"></a>[`filtered`](#field-luxir.deletelookupstats.filtered) | 5 | `uint64` | singular | proved absent by the id filter, or inert |
+| <a id="field-luxir.deletelookupstats.probed"></a>[`probed`](#field-luxir.deletelookupstats.probed) | 6 | `uint64` | singular | looked up in the id dictionary |
+| <a id="field-luxir.deletelookupstats.found"></a>[`found`](#field-luxir.deletelookupstats.found) | 7 | `uint64` | singular | of those, present in the dictionary |
 
 <a id="message-luxir.deleterequest"></a>
 
@@ -1675,6 +1717,27 @@ Host-wide statistics, as node\_exporter reports them. Collectors are listed as i
 | <a id="field-luxir.hoststats.available"></a>[`available`](#field-luxir.hoststats.available) | 7 | `string` | repeated |  |
 | <a id="field-luxir.hoststats.unavailable"></a>[`unavailable`](#field-luxir.hoststats.unavailable) | 8 | `string` | repeated |  |
 
+<a id="message-luxir.indexlockstats"></a>
+
+### luxir.IndexLockStats
+
+The writer's index lock serializes commits, flushes, batch releases and merge selection. A long hold stalls all of them. Durations use ServiceStats.background\_duration\_bounds. Counted since the writer opened.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.indexlockstats.hold"></a>[`hold`](#field-luxir.indexlockstats.hold) | 1 | [`HistogramStats`](#message-luxir.histogramstats) | singular | every hold |
+| <a id="field-luxir.indexlockstats.max_hold_us"></a>[`max_hold_us`](#field-luxir.indexlockstats.max_hold_us) | 2 | `uint64` | singular |  |
+| <a id="field-luxir.indexlockstats.long_holds"></a>[`long_holds`](#field-luxir.indexlockstats.long_holds) | 3 | `uint64` | singular | holds of 100 ms or more |
+| <a id="field-luxir.indexlockstats.max_hold_site"></a>[`max_hold_site`](#field-luxir.indexlockstats.max_hold_site) | 4 | `string` | singular | What the longest hold was doing: commit, delete\_pass, merge\_publish, merge\_selection, merge, flush, update, update\_finish or other. |
+| <a id="field-luxir.indexlockstats.wait"></a>[`wait`](#field-luxir.indexlockstats.wait) | 5 | [`HistogramStats`](#message-luxir.histogramstats) | singular | contended acquisitions only |
+| <a id="field-luxir.indexlockstats.max_wait_us"></a>[`max_wait_us`](#field-luxir.indexlockstats.max_wait_us) | 6 | `uint64` | singular |  |
+| <a id="field-luxir.indexlockstats.long_waits"></a>[`long_waits`](#field-luxir.indexlockstats.long_waits) | 7 | `uint64` | singular | waits of 100 ms or more |
+| <a id="field-luxir.indexlockstats.segment_opens"></a>[`segment_opens`](#field-luxir.indexlockstats.segment_opens) | 8 | `uint64` | singular | Segment readers the writer opened rather than reused, and those it opened while holding the lock, with their summed duration. A cold open under the lock is a remote read every waiter pays for. |
+| <a id="field-luxir.indexlockstats.locked_segment_opens"></a>[`locked_segment_opens`](#field-luxir.indexlockstats.locked_segment_opens) | 9 | `uint64` | singular |  |
+| <a id="field-luxir.indexlockstats.locked_segment_open_us"></a>[`locked_segment_open_us`](#field-luxir.indexlockstats.locked_segment_open_us) | 10 | `uint64` | singular |  |
+
 <a id="message-luxir.indexramstats"></a>
 
 ### luxir.IndexRamStats
@@ -1725,6 +1788,9 @@ Indexing RAM budget: the configured limit and the bytes reserved against it.
 | <a id="field-luxir.indexstats.accepted_update_version"></a>[`accepted_update_version`](#field-luxir.indexstats.accepted_update_version) | 27 | `uint64` | singular | Writer only: the highest update version the writer assigned (update\_version). |
 | <a id="field-luxir.indexstats.durable_update_version"></a>[`durable_update_version`](#field-luxir.indexstats.durable_update_version) | 28 | `uint64` | singular | Writer only: every update at or below this version that succeeded is in a commit published through the collection's directory; a later one is pending until a commit publishes it. |
 | <a id="field-luxir.indexstats.pending_update_version"></a>[`pending_update_version`](#field-luxir.indexstats.pending_update_version) | 29 | `uint64` | singular | Writer only: accepted\_update\_version - durable\_update\_version. |
+| <a id="field-luxir.indexstats.index_lock"></a>[`index_lock`](#field-luxir.indexstats.index_lock) | 47 | [`IndexLockStats`](#message-luxir.indexlockstats) | singular | Writer only: how long the writer's index lock was held and waited for. |
+| <a id="field-luxir.indexstats.commit_phases"></a>[`commit_phases`](#field-luxir.indexstats.commit_phases) | 48 | [`CommitPhaseStats`](#message-luxir.commitphasestats) | singular | Writer only: where published commits spent their time. |
+| <a id="field-luxir.indexstats.delete_lookups"></a>[`delete_lookups`](#field-luxir.indexstats.delete_lookups) | 49 | [`DeleteLookupStats`](#message-luxir.deletelookupstats) | singular | Writer only: delete ids that commits and delete passes offered to segments. |
 
 <a id="message-luxir.inflightrequeststats"></a>
 

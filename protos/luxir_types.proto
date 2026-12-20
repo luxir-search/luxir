@@ -2889,6 +2889,61 @@ message IndexStats {
   uint64 durable_update_version = 28;
   // Writer only: accepted_update_version - durable_update_version.
   uint64 pending_update_version = 29;
+  // Writer only: how long the writer's index lock was held and waited for.
+  IndexLockStats index_lock = 47;
+  // Writer only: where published commits spent their time.
+  CommitPhaseStats commit_phases = 48;
+  // Writer only: delete ids that commits and delete passes offered to segments.
+  DeleteLookupStats delete_lookups = 49;
+}
+
+// The writer's index lock serializes commits, flushes, batch releases and
+// merge selection. A long hold stalls all of them. Durations use
+// ServiceStats.background_duration_bounds. Counted since the writer opened.
+message IndexLockStats {
+  HistogramStats hold = 1;   // every hold
+  uint64 max_hold_us = 2;
+  uint64 long_holds = 3;     // holds of 100 ms or more
+  // What the longest hold was doing: commit, delete_pass, merge_publish,
+  // merge_selection, merge, flush, update, update_finish or other.
+  string max_hold_site = 4;
+  HistogramStats wait = 5;   // contended acquisitions only
+  uint64 max_wait_us = 6;
+  uint64 long_waits = 7;     // waits of 100 ms or more
+  // Segment readers the writer opened rather than reused, and those it
+  // opened while holding the lock, with their summed duration. A cold open
+  // under the lock is a remote read every waiter pays for.
+  uint64 segment_opens = 8;
+  uint64 locked_segment_opens = 9;
+  uint64 locked_segment_open_us = 10;
+}
+
+// Published commits and merge publications, with their phase durations summed
+// in microseconds. A delta between two stats calls gives the split of the
+// commits between them; the slow-commit log gives it per commit.
+message CommitPhaseStats {
+  uint64 commits = 1;
+  uint64 queued_us = 2;    // admission to the commit body: flushes, merge waits, earlier commits
+  uint64 deletes_us = 3;   // delete application and merge reconciliation
+  uint64 prepare_us = 4;   // segment composition and sync dependencies
+  uint64 overlays_us = 5;  // aux indexes and segment overlays
+  uint64 sync_us = 6;      // making new files durable
+  uint64 publish_us = 7;   // writing the manifest
+  uint64 cleanup_us = 8;   // retiring replaced segments
+  uint64 max_us = 9;       // the longest commit, admission to cleanup
+  uint64 synced_files = 10;
+}
+
+// Delete ids that commits and delete passes offered to segments, counted once
+// per target segment: offered = clipped + unindexed + filtered + probed.
+message DeleteLookupStats {
+  uint64 segments = 1;   // segments offered ids
+  uint64 offered = 2;
+  uint64 clipped = 3;    // outside the segment's id range
+  uint64 unindexed = 4;  // the segment has no id field
+  uint64 filtered = 5;   // proved absent by the id filter, or inert
+  uint64 probed = 6;     // looked up in the id dictionary
+  uint64 found = 7;      // of those, present in the dictionary
 }
 
 // Storage one field uses across the segments of a snapshot, from the lengths

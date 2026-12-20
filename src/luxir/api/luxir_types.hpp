@@ -89,7 +89,7 @@ struct SchemaRequest; struct SchemaResponse;
 struct CreateCollectionRequest; struct CreateCollectionResponse;
 struct DeleteCollectionRequest; struct DeleteCollectionResponse; struct ListCollectionsResponse; struct ListTenantsResponse;
 struct StatsRequest; struct StatsResponse; struct StatsTotals; struct CollectionStats;
-struct ShardStats; struct IndexStats; struct SegmentStats; struct FieldBytesStats; struct RowSpaceStats; struct AuxStats;
+struct ShardStats; struct IndexStats; struct IndexLockStats; struct CommitPhaseStats; struct DeleteLookupStats; struct SegmentStats; struct FieldBytesStats; struct RowSpaceStats; struct AuxStats;
 struct QueryCacheStats; struct IndexRamStats; struct ArenaStats; struct JemallocStats; struct FieldMetadataStats; struct MemoryPressureStats; struct MemoryStats; struct ScrubStats; struct InflightRequestStats; struct UncleanExitStats;
 struct HistogramStats; struct ActivityStats; struct TransportStats; struct UpdateAdmissionStats; struct ServiceStats; struct SystemStats;
 struct HostStats; struct SearchFanoutStats; struct OutcomeStats; struct CollectionActivityStats; struct ProcessIoStats;
@@ -598,6 +598,44 @@ struct SegmentStats {
   bool merging = false;
   bool terminal = false;
 };
+struct HistogramStats {
+  std::span<const uint64_t> counts;
+  double sum = 0;
+  uint64_t count = 0;
+};
+struct IndexLockStats {
+  HistogramStats hold;
+  HistogramStats wait;
+  std::string_view max_hold_site;
+  uint64_t max_hold_us = 0;
+  uint64_t long_holds = 0;
+  uint64_t max_wait_us = 0;
+  uint64_t long_waits = 0;
+  uint64_t segment_opens = 0;
+  uint64_t locked_segment_opens = 0;
+  uint64_t locked_segment_open_us = 0;
+};
+struct CommitPhaseStats {
+  uint64_t commits = 0;
+  uint64_t queued_us = 0;
+  uint64_t deletes_us = 0;
+  uint64_t prepare_us = 0;
+  uint64_t overlays_us = 0;
+  uint64_t sync_us = 0;
+  uint64_t publish_us = 0;
+  uint64_t cleanup_us = 0;
+  uint64_t max_us = 0;
+  uint64_t synced_files = 0;
+};
+struct DeleteLookupStats {
+  uint64_t segments = 0;
+  uint64_t offered = 0;
+  uint64_t clipped = 0;
+  uint64_t unindexed = 0;
+  uint64_t filtered = 0;
+  uint64_t probed = 0;
+  uint64_t found = 0;
+};
 struct SnapshotFreshnessStats {
   uint64_t poll_interval_ms = 0;
   uint64_t admission_margin_ms = 0;
@@ -623,6 +661,9 @@ struct IndexStats {
   uint64_t pin_idle_drops = 0;
   uint64_t pin_budget_drops = 0;
   std::optional<SnapshotFreshnessStats> freshness;
+  std::optional<IndexLockStats> index_lock;
+  std::optional<CommitPhaseStats> commit_phases;
+  std::optional<DeleteLookupStats> delete_lookups;
   uint64_t unattributed_bytes = 0;
   uint64_t inverters_busy = 0;
   uint64_t inverters_idle = 0;
@@ -738,11 +779,6 @@ struct ReplicationStatus {
   std::optional<bool> connected;
   uint64_t last_contact = 0;
   std::span<const ReplicationCollectionStatus> collections;
-};
-struct HistogramStats {
-  std::span<const uint64_t> counts;
-  double sum = 0;
-  uint64_t count = 0;
 };
 struct ActivityStats {
   HistogramStats duration;
@@ -1726,7 +1762,7 @@ LUXIR_TD(RenameCollectionRequest) LUXIR_TD(RenameCollectionResponse) LUXIR_TD(Sw
 LUXIR_TD(SplitCollectionRequest) LUXIR_TD(SplitCollectionPart) LUXIR_TD(SplitCollectionResponse)
 LUXIR_TD(DeleteCollectionRequest) LUXIR_TD(DeleteCollectionResponse) LUXIR_TD(ListCollectionsResponse)
 LUXIR_TD(ReplicationStatus) LUXIR_TD(ReplicationCollectionStatus) LUXIR_TD(FollowerStatus) LUXIR_TD(StatsRequest) LUXIR_TD(StatsResponse) LUXIR_TD(OutcomeStats) LUXIR_TD(CollectionActivityStats) LUXIR_TD(StatsTotals) LUXIR_TD(CollectionStats)
-LUXIR_TD(ShardStats) LUXIR_TD(IndexStats) LUXIR_TD(SnapshotFreshnessStats) LUXIR_TD(SegmentStats) LUXIR_TD(FieldBytesStats) LUXIR_TD(RowSpaceStats) LUXIR_TD(AuxStats)
+LUXIR_TD(ShardStats) LUXIR_TD(IndexStats) LUXIR_TD(IndexLockStats) LUXIR_TD(CommitPhaseStats) LUXIR_TD(DeleteLookupStats) LUXIR_TD(SnapshotFreshnessStats) LUXIR_TD(SegmentStats) LUXIR_TD(FieldBytesStats) LUXIR_TD(RowSpaceStats) LUXIR_TD(AuxStats)
 LUXIR_TD(RangeCacheStats) LUXIR_TD(QueryCacheStats) LUXIR_TD(StorageRamStats) LUXIR_TD(IndexRamStats) LUXIR_TD(ArenaStats)
 LUXIR_TD(JemallocStats) LUXIR_TD(FieldMetadataStats) LUXIR_TD(MemoryPressureStats) LUXIR_TD(MemoryStats) LUXIR_TD(ScrubStats) LUXIR_TD(InflightRequestStats) LUXIR_TD(UncleanExitStats)
 LUXIR_TD(HistogramStats) LUXIR_TD(ActivityStats) LUXIR_TD(TransportStats) LUXIR_TD(UpdateAdmissionStats) LUXIR_TD(ServiceStats) LUXIR_TD(HostStats) LUXIR_TD(SystemStats) LUXIR_TD(ProcessIoStats) LUXIR_TD(ProcessStats) LUXIR_TD(CpuTimes) LUXIR_TD(HostCpuStats) LUXIR_TD(HostMemoryStats) LUXIR_TD(NetworkInterfaceStats) LUXIR_TD(TcpStats) LUXIR_TD(DiskStats) LUXIR_TD(FilesystemStats) LUXIR_TD(PressureStats) LUXIR_TD(CgroupStats) LUXIR_TD(CgroupMemoryStats) LUXIR_TD(CgroupCpuStats) LUXIR_TD(CgroupTaskStats)
@@ -1781,6 +1817,7 @@ LUXIR_ENTRY(ListCollectionsResponse)
 LUXIR_ENTRY(ListTenantsResponse)
 LUXIR_ENTRY(ReplicationStatus) LUXIR_ENTRY(ReplicationCollectionStatus) LUXIR_ENTRY(FollowerStatus) LUXIR_ENTRY(StatsRequest) LUXIR_ENTRY(StatsResponse) LUXIR_ENTRY(OutcomeStats) LUXIR_ENTRY(CollectionActivityStats) LUXIR_ENTRY(StatsTotals)
 LUXIR_ENTRY(CollectionStats) LUXIR_ENTRY(ShardStats) LUXIR_ENTRY(IndexStats) LUXIR_ENTRY(SnapshotFreshnessStats)
+LUXIR_ENTRY(IndexLockStats) LUXIR_ENTRY(CommitPhaseStats) LUXIR_ENTRY(DeleteLookupStats)
 LUXIR_ENTRY(SegmentStats) LUXIR_ENTRY(FieldBytesStats) LUXIR_ENTRY(RowSpaceStats) LUXIR_ENTRY(AuxStats) LUXIR_ENTRY(RangeCacheStats) LUXIR_ENTRY(QueryCacheStats)
 LUXIR_ENTRY(StorageRamStats) LUXIR_ENTRY(IndexRamStats) LUXIR_ENTRY(ArenaStats)
 LUXIR_ENTRY(JemallocStats) LUXIR_ENTRY(FieldMetadataStats) LUXIR_ENTRY(MemoryStats) LUXIR_ENTRY(ScrubStats) LUXIR_ENTRY(InflightRequestStats) LUXIR_ENTRY(UncleanExitStats)

@@ -5059,6 +5059,56 @@ TEST_F(IndexWriterTest, deletePassTakesEveryRetirablePacket) {
   EXPECT_EQ(1, iw->snapshots.readers.getReader()->liveDocs());
 }
 
+// Commits record their phase split, and each delete id offered to a segment is
+// accounted for once: clipped, unindexed, filtered or probed.
+TEST_F(IndexWriterTest, commitPhasesAndDeleteLookups) {
+  using namespace luxir::test;
+  LuxirNode node;
+  CollectionHelper helper(node);
+  auto iw = helper.getIndexWriter();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a"), flatdoc("id", "b"), flatdoc("id", "c"),
+                              flatdoc("id", "keep")}, UpdateMessage::COMMIT).success);
+  auto before = iw->stats(false, false);
+  ASSERT_TRUE(helper.deleteByIds({"a", "b", "zzz"}, UpdateMessage::COMMIT).success);
+  auto stats = iw->stats(false, false);
+  EXPECT_GT(stats.commitPhases.commits, before.commitPhases.commits);
+  EXPECT_GT(stats.commitPhases.maxNanos, 0u);
+  const auto& lookups = stats.deleteLookups;
+  EXPECT_EQ(lookups.offered, lookups.clipped + lookups.unindexed + lookups.filtered + lookups.probed);
+  EXPECT_LE(lookups.found, lookups.probed);
+  EXPECT_GE(lookups.found - before.deleteLookups.found, 2u);
+  // "zzz" sorts past the segment's last id.
+  EXPECT_GE(lookups.clipped - before.deleteLookups.clipped, 1u);
+  EXPECT_GT(stats.indexLock.holds.count, 0u);
+  EXPECT_LE(stats.lockedSegmentOpens, stats.segmentOpens);
+  EXPECT_EQ(2, iw->snapshots.readers.getReader()->liveDocs());
+}
+
+// A merge selection that stalls under the index lock, as a cold reader open
+// there does, shows as a long hold attributed to merge selection.
+TEST_F(IndexWriterTest, slowMergeSelectionShowsAsLongIndexLockHold) {
+  using namespace luxir::test;
+  LuxirNode node;
+  CollectionHelper helper(node);
+  auto iw = helper.getIndexWriter();
+  iw->setMergeFactor(2);
+  auto stalled = std::make_shared<std::atomic<bool>>(false);
+  Signal::listen("mergePolicyCall", [writer = iw.get(), stalled](void* owner, void*, void*) -> void* {
+    if (owner == writer && !stalled->exchange(true)) std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("mergePolicyCall"); });
+  for (auto id : {"a", "b", "c"}) ASSERT_TRUE(helper.index(flatdoc("id", id), UpdateMessage::COMMIT).success);
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (iw->stats(false, false).indexLock.holds.longCount == 0 && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  auto stats = iw->stats(false, false);
+  EXPECT_TRUE(stalled->load());
+  EXPECT_GE(stats.indexLock.holds.longCount, 1u);
+  EXPECT_GE(stats.indexLock.holds.maxNanos, TimedMutex::LONG_NANOS);
+  EXPECT_EQ(std::string_view("merge_selection"), std::string_view(stats.indexLock.maxHoldSite));
+}
+
 TEST_F(IndexWriterTest, pinningFlushRequiresRetainedBytesToCoverVictim) {
   using namespace luxir::test;
   for (bool small : {false, true}) {

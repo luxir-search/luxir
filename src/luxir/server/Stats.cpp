@@ -170,6 +170,15 @@ void fillHistogram(api::HistogramStats& dst, const ActivityCounts& src, std::spa
   for (std::size_t i = 0; i <= bounds.size(); i++) counts[i] = cumulative += src.buckets[i];
 }
 
+void fillHistogram(api::HistogramStats& dst, const TimedMutex::Times& src, std::pmr::memory_resource& resource) {
+  dst.sum = (double)src.nanos / 1e9;
+  dst.count = src.count;
+  if (src.count == 0) return;
+  auto* counts = api::build::allocArray(dst.counts, src.buckets.size(), resource);
+  uint64_t cumulative = 0;
+  for (std::size_t i = 0; i < src.buckets.size(); i++) counts[i] = cumulative += src.buckets[i];
+}
+
 void fillActivity(api::ActivityStats& dst, const MetricCounts& counts, size_t activity,
                   std::pmr::memory_resource& resource) {
   const auto& src = counts.activities[activity];
@@ -362,6 +371,42 @@ void fillIndexStats(api::IndexStats& dst, const Stats& src,
     dst.durable_update_version = src.durableUpdateVersion;
     dst.pending_update_version =
         src.updateVersion > src.durableUpdateVersion ? src.updateVersion - src.durableUpdateVersion : 0;
+
+    auto& lock = dst.index_lock.emplace();
+    const auto& lockCounts = src.indexLock;
+    fillHistogram(lock.hold, lockCounts.holds, resource);
+    lock.max_hold_us = lockCounts.holds.maxNanos / 1000;
+    lock.long_holds = lockCounts.holds.longCount;
+    lock.max_hold_site = lockCounts.maxHoldSite;
+    fillHistogram(lock.wait, lockCounts.waits, resource);
+    lock.max_wait_us = lockCounts.waits.maxNanos / 1000;
+    lock.long_waits = lockCounts.waits.longCount;
+    lock.segment_opens = src.segmentOpens;
+    lock.locked_segment_opens = src.lockedSegmentOpens;
+    lock.locked_segment_open_us = src.lockedSegmentOpenNanos / 1000;
+
+    auto& phases = dst.commit_phases.emplace();
+    const auto& commit = src.commitPhases;
+    phases.commits = commit.commits;
+    phases.queued_us = commit.queuedNanos / 1000;
+    phases.deletes_us = commit.deletesNanos / 1000;
+    phases.prepare_us = commit.prepareNanos / 1000;
+    phases.overlays_us = commit.overlaysNanos / 1000;
+    phases.sync_us = commit.syncNanos / 1000;
+    phases.publish_us = commit.publishNanos / 1000;
+    phases.cleanup_us = commit.cleanupNanos / 1000;
+    phases.max_us = commit.maxNanos / 1000;
+    phases.synced_files = commit.syncedFiles;
+
+    auto& lookups = dst.delete_lookups.emplace();
+    const auto& deletes = src.deleteLookups;
+    lookups.segments = deletes.segments;
+    lookups.offered = deletes.offered;
+    lookups.clipped = deletes.clipped;
+    lookups.unindexed = deletes.unindexed;
+    lookups.filtered = deletes.filtered;
+    lookups.probed = deletes.probed;
+    lookups.found = deletes.found;
   }
 
   auto* aux = api::build::allocArray(dst.aux_indexes, src.auxIndexes.size(), resource);

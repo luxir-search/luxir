@@ -31,6 +31,7 @@
 #include "luxir/search/ReaderManager.h"
 #include "luxir/server/LuxirError.h"
 #include "luxir/util/DeadlineScheduler.h"
+#include "luxir/util/TimedMutex.h"
 #include "IdGenerator.h"
 #include "Inverter.h"
 #include "SourceMerge.h"
@@ -224,7 +225,8 @@ class IndexWriter {
   std::shared_ptr<const std::string> failureReason; // immutable once failed is published
   std::mutex closeMutex;
   std::mutex publicationMutex; // held only while constructing and publishing a manifest
-  std::mutex indexMutex;
+  // Timed: stats report its hold and wait distributions (TimedMutex).
+  TimedMutex indexMutex;
   std::vector<std::string> manifestNames;
   std::vector<std::string> pendingRetirement; // publicationMutex
   uint64_t completedUpdateVersion = 0; // indexMutex
@@ -267,6 +269,39 @@ public:
     // Clipped facts summed over segments, in total and for the largest pass.
     uint64_t deletePassProbes = 0, deletePassMaxProbes = 0;
   };
+  // Delete ids offered to segments by commits and delete passes. Each target
+  // segment counts each id once, so offered = clipped + unindexed + filtered
+  // + probed.
+  struct DeleteLookupStats {
+    uint64_t segments = 0;   // segments offered ids
+    uint64_t offered = 0;
+    uint64_t clipped = 0;    // outside the segment's id range
+    uint64_t unindexed = 0;  // the segment has no id field
+    uint64_t filtered = 0;   // proved absent by the id filter, or inert
+    uint64_t probed = 0;     // looked up in the id dictionary
+    uint64_t found = 0;      // of those, present in the dictionary
+    DeleteLookupStats& operator+=(const DeleteLookupStats& o) {
+      segments += o.segments;
+      offered += o.offered;
+      clipped += o.clipped;
+      unindexed += o.unindexed;
+      filtered += o.filtered;
+      probed += o.probed;
+      found += o.found;
+      return *this;
+    }
+  };
+  // Where published commits spent their time, summed over commits. queued
+  // runs from admission to the start of the commit body; prepare is segment
+  // composition and sync dependencies; overlays builds aux indexes and segment
+  // overlays; publish writes the manifest; cleanup retires replaced segments.
+  struct CommitPhaseStats {
+    uint64_t commits = 0;
+    uint64_t queuedNanos = 0, deletesNanos = 0, prepareNanos = 0, overlaysNanos = 0;
+    uint64_t syncNanos = 0, publishNanos = 0, cleanupNanos = 0;
+    uint64_t maxNanos = 0;  // the longest commit, admission to cleanup
+    uint64_t syncedFiles = 0;
+  };
   struct Stats : ReaderManager::SnapshotStats<SegmentStats>, DeletePassStats {
     uint64_t activeMerges = 0;
     uint64_t flushing = 0, idle = 0, indexing = 0;
@@ -286,6 +321,12 @@ public:
     uint64_t pinningInverterFlushes = 0, deleteOnlyKneeFlushes = 0;
     uint64_t deleteOnlyFlushCap = 0;
     uint64_t reclaimMerges = 0;
+    TimedMutex::Counts indexLock;
+    CommitPhaseStats commitPhases;
+    DeleteLookupStats deleteLookups;
+    // Segment cores the writer opened, rather than reused from its slots or
+    // the published reader; and those opened while indexMutex was held.
+    uint64_t segmentOpens = 0, lockedSegmentOpens = 0, lockedSegmentOpenNanos = 0;
   };
 
 
@@ -533,7 +574,10 @@ public:
   uint64_t retirableThrough = 0;
   uint64_t pinningInverterFlushes = 0, deleteOnlyKneeFlushes = 0; // indexMutex
   DeletePassStats deletePassStats; // counters only, protected by indexMutex
+  CommitPhaseStats commitPhaseStats; // protected by indexMutex
+  DeleteLookupStats deleteLookupStats; // protected by indexMutex
   std::atomic<uint64_t> liveDocsBytesWritten = 0;
+  std::atomic<uint64_t> segmentOpens = 0, lockedSegmentOpens = 0, lockedSegmentOpenNanos = 0;
   class DeletePassMessage;
 
   // One delete application: every registered segment, pinned against
@@ -952,7 +996,7 @@ private:
   void finishUpdateBody(const HandledUpdate& handled) {
     INDEX_DEBUG("finishUpdateBody: msg={}", (void*)handled.message);
     {
-      const std::lock_guard<std::mutex> lock(indexMutex);
+      const std::lock_guard lock(indexMutex);
       completedUpdateVersion = handled.version;
       markRetirableLocked();
       requestDeletePassLocked();
@@ -1055,11 +1099,11 @@ private:
   struct MergeCandidates;
   struct MergeAdmission;
   MergeCandidates _collectMergeCandidatesLocked(std::span<SegInfo* const> segs);
-  void _resolveLiveContributions(std::unique_lock<std::mutex>& lock, bool& retire, MergeCandidates& candidates);
+  void _resolveLiveContributions(std::unique_lock<TimedMutex>& lock, bool& retire, MergeCandidates& candidates);
   int64_t _mergeWorkingSetLimit() const;
   // pack: admit under the merge caps and the working-set gate (as a policy
   // merge does) instead of warning past them.
-  std::vector<MergeSource> _admitForceMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire,
+  std::vector<MergeSource> _admitForceMergeLocked(std::unique_lock<TimedMutex>& lock, bool& retire,
                                                   std::span<SegInfo* const> segs, bool pack = false);
   // One step of a packing force merge (respect_merge_caps): the first run of
   // segId-adjacent segments under half of both caps whose merge fits the
@@ -1067,7 +1111,7 @@ private:
   // stay as they are. Empty once the live segments number `target` or fewer,
   // or no two such segments can merge. `attempted` receives the run being
   // admitted. Caller must hold indexMutex.
-  std::vector<MergeSource> _selectPackingMergeLocked(std::unique_lock<std::mutex>& lock, size_t target, bool& retire,
+  std::vector<MergeSource> _selectPackingMergeLocked(std::unique_lock<TimedMutex>& lock, size_t target, bool& retire,
                                                      std::vector<uint64_t>& attempted);
   // A delete-reclaim merge, when no policy merge can run: the terminal segment
   // with the most deleted bytes past limits.deletesPctAllowed, plus
@@ -1078,19 +1122,19 @@ private:
   // Admits a proposal, trying later starting points when a field is disputed
   // or limits leave fewer than two sources. blockedInputs receives the first
   // stalled set that blocked it.
-  PolicyMergeSelection _admitPolicyProposalLocked(std::unique_lock<std::mutex>& lock, bool& retire,
+  PolicyMergeSelection _admitPolicyProposalLocked(std::unique_lock<TimedMutex>& lock, bool& retire,
       std::span<SegInfo* const> segs, SelectionFailures& skipped, MergeStage& stage, bool reclaim = false,
       const MergeSourceSet** blockedInputs = nullptr);
   bool _reapAffordableMergeStallsLocked();
   // Asks the policy in segId order, excluding sets it hits that are stalled.
   // `idle` asks MergePolicy::findIdleMerges instead of findMerges.
   // Caller must hold indexMutex.
-  std::optional<PolicyMergeSelection> _selectOrdinaryMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire,
+  std::optional<PolicyMergeSelection> _selectOrdinaryMergeLocked(std::unique_lock<TimedMutex>& lock, bool& retire,
                                                                  SelectionFailures& skipped, MergeStage& stage,
                                                                  bool idle = false);
   // Release the lock for inspection and reacquire it before returning.
   // A missing result means the captured input changed.
-  std::optional<bool> inspectSortCandidate(std::unique_lock<std::mutex>& lock, SegInfo& seg,
+  std::optional<bool> inspectSortCandidate(std::unique_lock<TimedMutex>& lock, SegInfo& seg,
                                            const IndexSortPtr& keys, bool& retire);
   // The policy's next merge; when it has none, a delete-reclaim merge
   // (_selectReclaimMergeLocked); when there is none either and the collection
@@ -1102,9 +1146,9 @@ private:
   // sortPassIdleMs, so a segment an ordinary merge is about to absorb is not
   // written twice; until then the timer below asks again. A segment can get
   // another pass when its live rows make more of the requested order attainable.
-  PolicyMergeSelection selectPolicyMerge(std::unique_lock<std::mutex>& lock, bool& retire,
+  PolicyMergeSelection selectPolicyMerge(std::unique_lock<TimedMutex>& lock, bool& retire,
                                         SelectionFailures& skipped, MergeStage& stage);
-  std::vector<SegInfo*> selectForceMerge(std::unique_lock<std::mutex>& lock, size_t target, bool& retire);
+  std::vector<SegInfo*> selectForceMerge(std::unique_lock<TimedMutex>& lock, size_t target, bool& retire);
   bool _sortPassQuietLocked();
   // Whether MergeLimits::idleMergeAfterMs have gone by since the last flush
   // and the last idle merge, with no inverter holding documents. When not yet,
@@ -1132,7 +1176,7 @@ private:
   void deletePassBody();
   template <class Visit> bool forEachPassPacketLocked(uint64_t frontier, Visit&& visit);
   void pinSnapshotLocked(DeleteApplication& app);
-  uint64_t applyDeletes(const DeleteApplication& app);
+  DeleteLookupStats applyDeletes(const DeleteApplication& app);
   void reconcileDeletes(const DeleteApplication& app);
   uint64_t retirePendingLocked(const DeleteApplication& app);
   uint64_t deleteFrontierLocked() const;
@@ -1236,7 +1280,7 @@ private:
   void moveSegmentToDelete(uint64_t segId);
   struct SegmentDeletes;
   void prepareDeletes(SegmentDeletes& target);
-  uint64_t applyDeletes(const SegmentDeletes& target);
+  DeleteLookupStats applyDeletes(const SegmentDeletes& target);
   enum class MergeNext { SELECT, PUBLISH, DONE };
   MergeNext _drainMergeLocked(MergeMessage& msg);
   MergeNext mergeSegmentsBody(MergeMessage& msg, SelectionFailures& skipped);

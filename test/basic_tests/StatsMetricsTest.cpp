@@ -204,6 +204,17 @@ TEST_F(StatsMetricsTest, EveryNumericFieldIsRenderedOrJsonOnly) {
       {"collections.shards.index.freshness.retention_ms", 1e3},
       {"collections.shards.index.freshness.observation_age_ms", 1e3},
       {"collections.shards.index.freshness.refresh_lag_ms", 1e3},
+      {"collections.shards.index.index_lock.max_hold_us", 1e6},
+      {"collections.shards.index.index_lock.max_wait_us", 1e6},
+      {"collections.shards.index.index_lock.locked_segment_open_us", 1e6},
+      {"collections.shards.index.commit_phases.queued_us", 1e6},
+      {"collections.shards.index.commit_phases.deletes_us", 1e6},
+      {"collections.shards.index.commit_phases.prepare_us", 1e6},
+      {"collections.shards.index.commit_phases.overlays_us", 1e6},
+      {"collections.shards.index.commit_phases.sync_us", 1e6},
+      {"collections.shards.index.commit_phases.publish_us", 1e6},
+      {"collections.shards.index.commit_phases.cleanup_us", 1e6},
+      {"collections.shards.index.commit_phases.max_us", 1e6},
       {"memory.range_cache.drain_ns", 1e9},
       {"scrub.last_pass_end", 1e3}, {"unclean_exit.last_sample", 1e3}};
   auto rendered = renderedNumbers(renderPrometheus(response));

@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "Prometheus.h"
+#include "luxir/util/Metrics.h"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -48,8 +49,8 @@ public:
                   bounds, a.duration, labels);
   }
   void histogram(std::string_view name, std::string_view help, std::span<const double> bounds,
-                 const api::HistogramStats& h) {
-    out.histogram(name, help, bounds, h);
+                 const api::HistogramStats& h, std::string_view labels = {}) {
+    out.histogram(name, help, bounds, h, labels);
   }
 };
 
@@ -298,6 +299,40 @@ void collectionActivity(Renderer& r, const api::CollectionActivityStats& a, cons
   r.counter("luxir_collection_delete_ids_total", "Accepted delete IDs.", (double)a.delete_ids_accepted, labels);
 }
 
+void indexLock(Renderer& r, const api::IndexLockStats& l, const std::string& labels) {
+  r.histogram("luxir_index_lock_hold_seconds", "How long the writer's index lock was held.", backgroundBounds, l.hold, labels);
+  r.gauge("luxir_index_lock_max_hold_seconds", "The longest index lock hold since the writer opened.", l.max_hold_us / 1e6, labels);
+  r.counter("luxir_index_lock_long_holds_total", "Index lock holds of 100 ms or more.", (double)l.long_holds, labels);
+  r.histogram("luxir_index_lock_wait_seconds", "How long contended acquisitions of the writer's index lock waited.",
+              backgroundBounds, l.wait, labels);
+  r.gauge("luxir_index_lock_max_wait_seconds", "The longest index lock wait since the writer opened.", l.max_wait_us / 1e6, labels);
+  r.counter("luxir_index_lock_long_waits_total", "Index lock waits of 100 ms or more.", (double)l.long_waits, labels);
+  r.counter("luxir_writer_segment_opens_total", "Segment readers the writer opened rather than reused.", (double)l.segment_opens, labels);
+  r.counter("luxir_writer_locked_segment_opens_total", "Segment readers the writer opened while holding its index lock.",
+            (double)l.locked_segment_opens, labels);
+  r.counter("luxir_writer_locked_segment_open_seconds_total", "Time spent opening segment readers under the index lock.",
+            l.locked_segment_open_us / 1e6, labels);
+}
+
+void commitPhases(Renderer& r, const api::CommitPhaseStats& c, const std::string& labels) {
+  r.counter("luxir_commit_phase_commits_total", "Published commits and merge publications timed by phase.", (double)c.commits, labels);
+  constexpr std::string_view help = "Time published commits spent in each phase.";
+  for (auto [phase, us] : {std::pair{"queued", c.queued_us}, {"deletes", c.deletes_us}, {"prepare", c.prepare_us},
+                           {"overlays", c.overlays_us}, {"sync", c.sync_us}, {"publish", c.publish_us},
+                           {"cleanup", c.cleanup_us}})
+    r.counter("luxir_commit_phase_seconds_total", help, us / 1e6, labels + "," + PrometheusText::label("phase", phase));
+  r.gauge("luxir_commit_max_seconds", "The longest published commit since the writer opened, admission to cleanup.", c.max_us / 1e6, labels);
+  r.counter("luxir_commit_synced_files_total", "Files published commits made durable.", (double)c.synced_files, labels);
+}
+
+void deleteLookups(Renderer& r, const api::DeleteLookupStats& d, const std::string& labels) {
+  r.counter("luxir_delete_lookup_segments_total", "Segments commits and delete passes offered delete ids.", (double)d.segments, labels);
+  constexpr std::string_view help = "Delete ids offered to segments, by outcome; offered = clipped + unindexed + filtered + probed.";
+  for (auto [outcome, count] : {std::pair{"offered", d.offered}, {"clipped", d.clipped}, {"unindexed", d.unindexed},
+                                {"filtered", d.filtered}, {"probed", d.probed}, {"found", d.found}})
+    r.counter("luxir_delete_lookup_ids_total", help, (double)count, labels + "," + PrometheusText::label("outcome", outcome));
+}
+
 void bucketSync(Renderer& r, const api::BucketSyncStatus& sync, std::string_view name, std::string_view collection = {}) {
   auto gauge = [&](std::string_view measure, double value, std::string_view labels = {}) {
     r.gauge(name, "Bucket snapshot synchronization status.", value,
@@ -356,6 +391,9 @@ void collections(Renderer& r, const api::StatsResponse& stats) {
     r.counter("luxir_merge_reclaims_total", "Merges started to reclaim deletes of segments the merge policy no longer merges.", (double)index.reclaim_merges, labels);
     r.gauge("luxir_index_pending_update_versions", "Writer only: update versions accepted but not yet in a durable commit.", (double)index.pending_update_version, labels);
     r.gauge("luxir_index_retained_delete_bytes", "Delete packets retained by the writer, counted once per packet.", (double)index.retained_delete_bytes, labels);
+    if (index.index_lock) indexLock(r, *index.index_lock, labels);
+    if (index.commit_phases) commitPhases(r, *index.commit_phases, labels);
+    if (index.delete_lookups) deleteLookups(r, *index.delete_lookups, labels);
     if (c.activity) collectionActivity(r, *c.activity, labels);
     cache(r, index.query_cache, labels);
   }
