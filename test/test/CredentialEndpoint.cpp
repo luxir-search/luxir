@@ -62,10 +62,18 @@ struct CredentialEndpoint::Impl::Connection : std::enable_shared_from_this<Conne
     Reply scripted;
     {
       std::lock_guard lock(endpoint.mutex);
-      Request observed{std::string(request.target()), {}};
-      if (auto header = request.find(http::field::authorization); header != request.end()) {
-        observed.authorization = std::string(header->value());
-      }
+      auto header = [&](auto name) -> std::optional<std::string> {
+        auto found = request.find(name);
+        if (found == request.end()) return std::nullopt;
+        return std::string(found->value());
+      };
+      Request observed{
+          .target = std::string(request.target()), .authorization = header(http::field::authorization),
+          .method = std::string(request.method_string()), .bodyLength = request.body().size(),
+          .contentLength = header(http::field::content_length),
+          .tokenTtl = header("X-aws-ec2-metadata-token-ttl-seconds"), .metadataToken = header("X-aws-ec2-metadata-token"),
+          .forwardedFor = request.find("X-Forwarded-For") != request.end(),
+      };
       endpoint.seen.push_back(std::move(observed));
       scripted = endpoint.fallback;
       if (!endpoint.script.empty()) {

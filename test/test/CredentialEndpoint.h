@@ -12,7 +12,7 @@
 
 namespace luxir::test {
 
-// A loopback HTTP endpoint that answers credential requests from a script, as a container agent would.
+// A loopback HTTP endpoint that answers credential requests from a script.
 class CredentialEndpoint {
 public:
   struct Reply {
@@ -24,6 +24,12 @@ public:
   struct Request {
     std::string target;                        // Path and query as sent.
     std::optional<std::string> authorization;  // The header's value, byte for byte.
+    std::string method;
+    size_t bodyLength = 0;
+    std::optional<std::string> contentLength; // The header, including an explicit zero.
+    std::optional<std::string> tokenTtl;      // IMDSv2 token request header.
+    std::optional<std::string> metadataToken; // IMDSv2 metadata request header.
+    bool forwardedFor = false;               // Whether X-Forwarded-For was sent.
   };
 private:
   struct Impl;

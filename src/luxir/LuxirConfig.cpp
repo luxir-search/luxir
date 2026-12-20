@@ -174,7 +174,7 @@ void LuxirConfig::addOptions(CLI::App& app) {
           }
           options[key] = pair.substr(eq + 1);
         }
-      }, "S3 target KEY=VALUE (repeatable, credentials=env|container selects where AWS credentials come from)")
+      }, "S3 target KEY=VALUE (repeatable, credentials=env|container|imds selects where AWS credentials come from)")
       ->expected(1)->multi_option_policy(CLI::MultiOptionPolicy::TakeAll);
   app.add_flag("--read-only", read_only,
                "Serve an existing data directory without the write lock; rejects all updates");

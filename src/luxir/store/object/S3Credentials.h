@@ -16,7 +16,7 @@ struct S3Credentials {
   std::string secretKey;
   std::string sessionToken;
   std::optional<Expiry> expiry = {};  // As the source stated it. Fixed keys have none.
-  // Whose credentials the source says these are, when it says: a role ARN and an account id. A source that
+  // Whose credentials the source says these are: a role name or ARN and an account id. A source that
   // renews credentials must keep naming the same ones. Never logged.
   std::string role = "";
   std::string account = "";
@@ -41,7 +41,7 @@ struct S3CredentialRound {
 };
 
 // Where a store gets its credentials. Exactly the selected source is read: there is no chain and no fallback.
-enum class S3CredentialSource { ENV, CONTAINER };
+enum class S3CredentialSource { ENV, CONTAINER, IMDS };
 
 class S3CredentialProvider {
 public:
@@ -94,7 +94,8 @@ public:
   // throws an ObjectStoreError: RETRY_EXHAUSTED when a later fetch may succeed, CONFIGURATION when only a
   // changed setup will, CANCELLED after `stop`. A message states a fixed reason and a status, never a key,
   // token, role, address, file content or reply text.
-  virtual S3Credentials fetch(std::stop_token stop, std::chrono::steady_clock::time_point deadline) = 0;
+  virtual S3Credentials fetch(std::stop_token stop, std::chrono::steady_clock::time_point deadline,
+                              std::string_view pinnedRole = {}) = 0;
 };
 
 // What the container source reads from the environment, frozen when a store opens.
@@ -109,6 +110,16 @@ struct S3ContainerSettings {
 
 // Throws a CONFIGURATION error for settings that name no acceptable endpoint. No I/O.
 std::unique_ptr<S3CredentialFetcher> s3ContainerCredentials(S3ContainerSettings settings);
+
+struct S3ImdsSettings {
+  std::string disabled = ""; // AWS_EC2_METADATA_DISABLED.
+  std::string endpoint = ""; // AWS_EC2_METADATA_SERVICE_ENDPOINT.
+  std::string mode = "";     // AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE.
+  static S3ImdsSettings environment();
+  std::string origin() const; // Validates and resolves the literal HTTP origin without I/O.
+};
+
+std::unique_ptr<S3CredentialFetcher> s3ImdsCredentials(S3ImdsSettings settings);
 
 // The clocks and the pace of a refresh. A test replaces the clocks and shortens the recheck.
 struct S3RefreshTuning {

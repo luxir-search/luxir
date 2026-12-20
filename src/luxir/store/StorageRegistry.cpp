@@ -111,7 +111,8 @@ S3Options readS3Options(const ParamReader& params) {
   options.caFile = params.getString("ca-file");
   auto credentials = params.getString("credentials", "env");
   if (credentials == "container") options.credentials = S3CredentialSource::CONTAINER;
-  else if (credentials != "env") params.fail("credentials", "must be env or container");
+  else if (credentials == "imds") options.credentials = S3CredentialSource::IMDS;
+  else if (credentials != "env") params.fail("credentials", "must be env, container or imds");
   // A complete key is PREFIX/t/TENANT/i/INCARNATION/FILE. A tenant name takes up to 255 bytes and an incarnation
   // id 11, and 255 more are kept for the file name. A longer file name is refused when its request is made.
   constexpr size_t maxPrefixBytes = s3MaxKeyBytes - (1 + 2 + 255 + 3 + 11 + 1 + 255);

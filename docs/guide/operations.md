@@ -135,15 +135,15 @@ dots; set `s3.path-style=true` for a dotted bucket.
 
 Credentials come from the one source that `s3.credentials` selects, `env` by
 default. There is no chain and no fallback: a source that is selected and
-fails is an error, and the other source is not tried. Bucket sync takes the
-same choice as `--bucket-sync.option credentials=...`.
+fails is an error, and no other source is tried. Bucket sync takes the same
+choice as `--bucket-sync.option credentials=...`.
 
 - `s3.credentials=env` reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`
   and, for session credentials, `AWS_SESSION_TOKEN`, once, when a store
   opens. These never change while the node runs. A session token cannot
   renew itself, so the node logs a warning and has to be restarted with new
-  credentials before the session expires. Use `container` for a node that
-  runs on temporary credentials.
+  credentials before the session expires. Use `container` or `imds` for a
+  node that runs on temporary credentials.
 - `s3.credentials=container` reads temporary credentials from the local
   endpoint that ECS task roles and EKS Pod Identity provide, and renews them
   in the background before they expire. It ignores `AWS_ACCESS_KEY_ID`,
@@ -158,11 +158,34 @@ same choice as `--bucket-sync.option credentials=...`.
   read again for every request, so a rotated token is picked up. Otherwise
   `AWS_CONTAINER_AUTHORIZATION_TOKEN` is sent, if set. A token file that
   cannot be read is an error, not a reason to use the variable. These
-  variables are read when a store opens, and checked at startup. With this
-  source the S3 endpoint has to be HTTPS. Plain HTTP is accepted only with
-  `s3.path-style=true` and an endpoint whose host is a loopback address or
-  `localhost`: with virtual-hosted addressing the requests go to a name
-  made of the bucket and that host, which is not known to be this machine.
+  variables are read when a store opens, and checked at startup.
+- On EC2, use `--store.option s3.credentials=imds` or
+  `--bucket-sync.option credentials=imds` with one instance profile role and
+  IMDSv2 enabled. Luxir renews the credentials automatically. Reopen the store
+  after a role change. Role names alone cannot detect a replacement by a
+  principal with the same name. `AWS_EC2_METADATA_DISABLED=true` prevents
+  startup with this source. IPv4 is the default. IPv6 requires
+  `AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE=IPv6` and an enabled IPv6 metadata
+  endpoint on a Nitro instance in an IPv6-capable subnet.
+  [AWS IMDSv2 documentation](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-instance-metadata-service.html)
+
+  `AWS_EC2_METADATA_SERVICE_ENDPOINT` overrides the address mode. It accepts
+  only the literal HTTP origins `http://169.254.169.254` and
+  `http://[fd00:ec2::254]` with optional port 80, or `http://127.0.0.1` and
+  `http://[::1]` with an optional decimal port from 1 to 65535 for a local
+  agent. Each permits one trailing slash. The IMDS source ignores static
+  keys and container settings.
+  [AWS metadata endpoint settings](https://docs.aws.amazon.com/sdkref/latest/guide/feature-imds-credentials.html)
+
+Prefer `credentials=container` for task or pod roles. A container can add a
+network hop. For intended instance-role access from a container, the IMDS
+PUT response hop limit may need to be 2.
+[AWS metadata access considerations](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html)
+
+Both renewable sources require HTTPS for the S3 endpoint. Plain HTTP is
+accepted only with `s3.path-style=true` and an endpoint whose host is a
+loopback address or `localhost`. Virtual-hosted addressing sends requests to
+the bucket's host name.
 
 Renewal starts five to six minutes before the credentials expire, or in the
 last third of a shorter lifetime. While it fails it is repeated after 1, 2,
@@ -198,13 +221,12 @@ A renewal that was already under way can replace the rejected credentials
 before there is anything to withdraw: the requests are sent again all the
 same, and nothing is logged.
 
-If the endpoint names the role (`RoleArn`) or the account (`AccountId`) that
-the credentials belong to, the first names stay fixed for as long as the
-store is open. A new session of the same role is a renewal. A reply that
-names another role or account, or stops naming one, is not used: renewal
-ends, the credentials in use serve until they expire, requests after that
-fail with a configuration error, and the node has to be restarted to take
-the new identity.
+The role name from IMDS and, when supplied, the container endpoint's role ARN
+stay fixed for as long as the store is open. The same applies to an
+`AccountId` supplied by either source. A new session of the same role is a
+renewal. A change of identity stops renewal. The current credentials serve
+until their signing cutoff or S3 withdrawal. Requests then fail with a
+configuration error until the store is reopened.
 
 The log names the source when a store opens and reports when renewal starts
 failing, when the credentials have run out, when renewal has recovered, and

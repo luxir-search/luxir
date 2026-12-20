@@ -36,7 +36,7 @@ using namespace std::chrono_literals;
 // Values a failure text or a log line must never repeat: keys, tokens, a role name, an account and the
 // endpoint's path.
 constexpr std::string_view secrets[] = {"AKIDGEN", "synthetic-secret", "synthetic-token", "synthetic-bearer",
-                                        "synthetic-role", "123456789012", "/synthetic-path"};
+                                        "synthetic-role", "123456789012", "/synthetic-path", "team+read", "team%2Bread"};
 
 void expectRedacted(std::string_view text, const Endpoint& endpoint) {
   for (auto secret : secrets) EXPECT_FALSE(text.contains(secret)) << text;
@@ -396,33 +396,37 @@ TEST(S3CredentialsTest, AnEndpointThatDoesNotAnswerEndsWithTheRoundOrWithAStop) 
   expectRedacted(refused.error().what(), endpoint);
 }
 
+S3Options readCredentialsOptions(std::map<std::string, std::string> s3) {
+  s3["bucket"] = "example-bucket";
+  StorageOptions settings(ComponentOptions{{"s3", std::move(s3)}});
+  return readS3Options(settings.reader("s3", "test"));
+}
+
 TEST(S3CredentialsTest, TheOptionSelectsOneSource) {
-  auto read = [](std::map<std::string, std::string> s3) {
-    s3["bucket"] = "example-bucket";
-    StorageOptions settings(ComponentOptions{{"s3", std::move(s3)}});
-    return readS3Options(settings.reader("s3", "test")).credentials;
-  };
+  auto read = [](std::map<std::string, std::string> s3) { return readCredentialsOptions(std::move(s3)).credentials; };
   EXPECT_EQ(S3CredentialSource::ENV, read({}));
   EXPECT_EQ(S3CredentialSource::ENV, read({{"credentials", "env"}}));
   // The sources of later steps are not names yet, and nothing stands for a chain.
-  for (auto value : {"imds", "web-identity", "default", "Container", ""}) {
+  for (auto value : {"web-identity", "default", "Container", ""}) {
     try {
       read({{"credentials", value}});
       ADD_FAILURE() << "accepted " << value;
     } catch (const std::exception& e) {
-      EXPECT_TRUE(std::string_view(e.what()).contains("'credentials' must be env or container")) << e.what();
+      EXPECT_TRUE(std::string_view(e.what()).contains("'credentials' must be env, container or imds")) << e.what();
     }
   }
   // A source that hands out session tokens sends them in the clear only to this machine. Behind a bucket label
   // a loopback address is one no longer, so only path-style addressing of it will do.
   for (auto [endpoint, pathStyle] : {std::pair{"http://10.0.0.1:9000", "true"}, std::pair{"http://127.0.0.1:9000", "false"},
                                      std::pair{"http://localhost:9000", "false"}, std::pair{"http://s3.localhost:9000", "true"}}) {
-    try {
-      read({{"credentials", "container"}, {"endpoint", endpoint}, {"path-style", pathStyle}});
-      ADD_FAILURE() << "accepted plain HTTP for renewable credentials at " << endpoint;
-    } catch (const ObjectStoreError& e) {
-      EXPECT_EQ(Kind::CONFIGURATION, e.kind());
-      EXPECT_TRUE(std::string_view(e.what()).contains("need an HTTPS endpoint")) << e.what();
+    for (auto source : {"container", "imds"}) {
+      try {
+        read({{"credentials", source}, {"endpoint", endpoint}, {"path-style", pathStyle}});
+        ADD_FAILURE() << "accepted plain HTTP for renewable credentials at " << endpoint;
+      } catch (const ObjectStoreError& e) {
+        EXPECT_EQ(Kind::CONFIGURATION, e.kind());
+        EXPECT_TRUE(std::string_view(e.what()).contains("need an HTTPS endpoint")) << e.what();
+      }
     }
     EXPECT_EQ(S3CredentialSource::ENV, read({{"endpoint", endpoint}, {"path-style", pathStyle}}));
   }
@@ -439,6 +443,234 @@ TEST(S3CredentialsTest, TheOptionSelectsOneSource) {
       }
     }
   }
+}
+
+constexpr std::string_view imdsRoles = "/latest/meta-data/iam/security-credentials/";
+constexpr std::string_view imdsCredentialPath = "/latest/meta-data/iam/security-credentials/team%2Bread";
+
+std::string imdsSession(int generation, std::chrono::system_clock::time_point expiry) {
+  return session(generation, expiry).insert(1, "\"Code\":\"Success\",");
+}
+
+void imdsPass(Endpoint& endpoint, std::string credentials, std::string token = "synthetic-bearer") {
+  endpoint.next({200, std::move(token)});
+  endpoint.next({200, "team+read"});
+  endpoint.next({200, std::move(credentials)});
+}
+
+std::expected<S3Credentials, ObjectStoreError> imdsFetch(const Endpoint& endpoint, std::stop_token stop = {}) {
+  try { return s3ImdsCredentials({.endpoint = endpoint.origin()})->fetch(stop, std::chrono::steady_clock::now() + 10s); }
+  catch (const ObjectStoreError& e) { return std::unexpected(e); }
+}
+
+void expectImdsHeaders(const std::vector<Endpoint::Request>& requests) {
+  for (const auto& request : requests) {
+    EXPECT_EQ(0u, request.bodyLength);
+    EXPECT_FALSE(request.authorization);
+    EXPECT_FALSE(request.forwardedFor);
+    if (request.method == "PUT") {
+      EXPECT_EQ("/latest/api/token", request.target);
+      EXPECT_EQ("0", request.contentLength);
+      EXPECT_EQ("60", request.tokenTtl);
+      EXPECT_FALSE(request.metadataToken);
+    } else {
+      EXPECT_EQ("GET", request.method);
+      EXPECT_FALSE(request.tokenTtl);
+      EXPECT_TRUE(request.metadataToken && !request.metadataToken->empty());
+    }
+  }
+}
+
+TEST(S3CredentialsTest, ImdsOriginsAreLiteralAndSettingsHavePrecedence) {
+  EXPECT_EQ("http://169.254.169.254", S3ImdsSettings().origin());
+  EXPECT_EQ("http://169.254.169.254", (S3ImdsSettings{.disabled = "FaLsE", .mode = "iPv4"}.origin()));
+  EXPECT_EQ("http://[fd00:ec2::254]", (S3ImdsSettings{.mode = "IPv6"}.origin()));
+  for (std::string_view origin : {"http://169.254.169.254:80", "http://[fd00:ec2::254]:80", "http://127.0.0.1",
+                                  "http://127.0.0.1:1", "http://[::1]:65535"}) {
+    EXPECT_EQ(origin, (S3ImdsSettings{.endpoint = std::string(origin) + '/', .mode = "ignored"}.origin()));
+  }
+  auto refused = [](const S3ImdsSettings& settings) {
+    try { settings.origin(); ADD_FAILURE() << "accepted an invalid IMDS setting"; }
+    catch (const ObjectStoreError& e) { EXPECT_EQ(Kind::CONFIGURATION, e.kind()); }
+  };
+  refused({.disabled = "TrUe", .endpoint = "http://127.0.0.1"});
+  refused({.disabled = "yes"});
+  refused({.mode = "IPv5"});
+  refused({.mode = "IPv\x14"});
+  refused({.mode = "IPv\x16"});
+  for (auto origin : {"https://127.0.0.1", "http://localhost", "http://127.1", "http://127.0.0.2",
+                      "http://[0:0:0:0:0:0:0:1]", "http://[fd00:EC2::254]", "http://169.254.169.254:81",
+                      "http://127.0.0.1:0", "http://[::1]:65536", "http://[::1]:", "http://127.0.0.1:+80",
+                      "http://127.0.0.1//", "http://[::1]/path", "http://127.0.0.1?", "http://127.0.0.1#",
+                      "http://user@127.0.0.1", "http://127.0.0.1.example", " http://127.0.0.1"}) {
+    SCOPED_TRACE(origin);
+    refused({.endpoint = origin});
+  }
+}
+
+TEST(S3CredentialsTest, ImdsOpensThroughTheS3Options) {
+  if (const char* role = TestProcess::role()) {
+    CapturedLog log;
+    auto read = [] { return readCredentialsOptions(
+        {{"credentials", "imds"}, {"endpoint", bucket_test::env("LUXIR_TEST_S3_ENDPOINT")}, {"path-style", "true"}}); };
+    if (std::string_view(role) == "disabled") {
+      EXPECT_EQ(S3CredentialSource::ENV, readCredentialsOptions({}).credentials);
+      try { read(); ADD_FAILURE() << "the disabled source opened"; }
+      catch (const ObjectStoreError& e) {
+        EXPECT_EQ(Kind::CONFIGURATION, e.kind());
+        EXPECT_TRUE(std::string_view(e.what()).contains("AWS_EC2_METADATA_DISABLED is true"));
+      }
+      return;
+    }
+    auto options = read();
+    EXPECT_EQ(S3CredentialSource::IMDS, options.credentials);
+    TestProcess::reply('V');
+    ASSERT_EQ('O', TestProcess::command());
+    S3ObjectStore store(options);
+    EXPECT_TRUE(store.getWhole("sample", 16).has_value());
+    EXPECT_EQ(1u, store.stats().credentialFetches);
+    EXPECT_EQ(1u, log.count("S3 credentials: source imds"));
+    for (auto secret : secrets) EXPECT_FALSE(log.text().contains(secret));
+    EXPECT_FALSE(log.text().contains(bucket_test::env("AWS_EC2_METADATA_SERVICE_ENDPOINT")));
+    return;
+  }
+
+  Endpoint endpoint;
+  S3FaultProxy proxy;
+  proxy.labelSigner("AKIDGEN1", signer(1));
+  auto edit = [&](std::vector<std::string>& env, std::string_view disabled) {
+    std::erase_if(env, [](std::string_view var) {
+      return var.starts_with("AWS_EC2_METADATA_") || var.starts_with("AWS_METADATA_SERVICE_") ||
+          var.starts_with("AWS_CONTAINER_") || var.starts_with("AWS_ACCESS_KEY_ID=") ||
+          var.starts_with("AWS_SECRET_ACCESS_KEY=") || var.starts_with("AWS_SESSION_TOKEN=") ||
+          var.starts_with("LUXIR_TEST_S3_ENDPOINT=");
+    });
+    env.push_back("AWS_EC2_METADATA_DISABLED=" + std::string(disabled));
+    env.push_back("AWS_EC2_METADATA_SERVICE_ENDPOINT=" + endpoint.origin() + '/');
+    env.push_back("LUXIR_TEST_S3_ENDPOINT=" + proxy.endpoint());
+  };
+  TestProcess disabled({}, "disabled", [&](auto& env) { edit(env, "TrUe"); });
+  ASSERT_EQ(0, disabled.join());
+  EXPECT_TRUE(endpoint.requests().empty());
+
+  endpoint.next({200, "synthetic-bearer\r\n"});
+  endpoint.next({200, "team+read\n"});
+  endpoint.next({200, imdsSession(1, std::chrono::system_clock::now() + 1h)});
+  proxy.next({.method = "GET"}, S3FaultProxy::RESPONSE, 200, "body", {{"ETag", "\"tag\""}});
+  TestProcess enabled({}, "enabled", [&](auto& env) { edit(env, "false"); });
+  ASSERT_EQ('V', enabled.receive());
+  EXPECT_TRUE(endpoint.requests().empty());
+  enabled.send('O');
+  ASSERT_EQ(0, enabled.join());
+  auto requests = endpoint.requests();
+  ASSERT_EQ(3u, requests.size());
+  expectImdsHeaders(requests);
+  EXPECT_EQ("PUT", requests[0].method);
+  EXPECT_EQ(imdsRoles, requests[1].target);
+  EXPECT_EQ(imdsCredentialPath, requests[2].target);
+  EXPECT_TRUE(requests[1].metadataToken == "synthetic-bearer");
+  EXPECT_TRUE(requests[2].metadataToken == "synthetic-bearer");
+  auto trace = proxy.trace();
+  ASSERT_EQ(1u, trace.size());
+  EXPECT_EQ(signer(1), trace[0].signer);
+}
+
+TEST(S3CredentialsTest, ImdsRestartsFromPutAfterEitherGetReturns401) {
+  for (bool credentials : {false, true}) {
+    Endpoint endpoint;
+    endpoint.next({200, "synthetic-bearer-first"});
+    if (credentials) endpoint.next({200, "team+read"});
+    endpoint.next({401});
+    auto json = imdsSession(1, std::chrono::system_clock::now() + 1h);
+    imdsPass(endpoint, named(std::move(json), "synthetic-role", "123456789012"), "synthetic-bearer-second");
+    auto provider = s3RefreshingCredentials(s3ImdsCredentials({.endpoint = endpoint.origin()}));
+    auto snapshot = provider->credentials();
+    ASSERT_TRUE(snapshot);
+    EXPECT_EQ("team+read", snapshot->credentials.role);
+    EXPECT_TRUE(snapshot->credentials.account == "123456789012");
+    EXPECT_TRUE(snapshot->credentials.sessionToken == "synthetic-token-1");
+    EXPECT_EQ(1u, provider->refresh().rounds);
+    auto requests = endpoint.requests();
+    auto restart = credentials ? 3u : 2u;
+    ASSERT_EQ(restart + 3, requests.size());
+    expectImdsHeaders(requests);
+    EXPECT_EQ("PUT", requests[0].method);
+    EXPECT_EQ(imdsRoles, requests[1].target);
+    EXPECT_TRUE(requests[1].metadataToken == "synthetic-bearer-first");
+    if (credentials) {
+      EXPECT_EQ(imdsCredentialPath, requests[2].target);
+      EXPECT_TRUE(requests[2].metadataToken == "synthetic-bearer-first");
+    }
+    EXPECT_EQ("PUT", requests[restart].method);
+    EXPECT_EQ(imdsRoles, requests[restart + 1].target);
+    EXPECT_EQ(imdsCredentialPath, requests[restart + 2].target);
+    EXPECT_TRUE(requests[restart + 1].metadataToken == "synthetic-bearer-second");
+    EXPECT_TRUE(requests[restart + 2].metadataToken == "synthetic-bearer-second");
+  }
+}
+
+TEST(S3CredentialsTest, ImdsFailuresAreBoundedAndRedacted) {
+  auto ends = [](std::initializer_list<Endpoint::Reply> replies, Kind kind) {
+    Endpoint endpoint;
+    for (const auto& reply : replies) endpoint.next(reply);
+    auto result = imdsFetch(endpoint);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(kind, result.error().kind());
+    expectRedacted(result.error().what(), endpoint);
+    auto requests = endpoint.requests();
+    EXPECT_EQ(replies.size(), requests.size());
+    expectImdsHeaders(requests);
+  };
+  Endpoint::Reply token{200, "synthetic-bearer"};
+  Endpoint::Reply role{200, "team+read"};
+  ends({token, {401}, token, {401}}, Kind::CONFIGURATION);
+  ends({{503}, token, {401}}, Kind::CONFIGURATION);
+  ends({{408}, {429}}, Kind::RETRY_EXHAUSTED);
+  for (unsigned status : {401u, 403u, 404u, 405u}) {
+    ends({{status, "synthetic-bearer"}}, Kind::CONFIGURATION);
+  }
+  ends({{302, "synthetic-bearer", false, "/synthetic-path"}}, Kind::CONFIGURATION);
+  ends({{200, "synthetic-bearer invalid"}}, Kind::RETRY_EXHAUSTED);
+  ends({{200, std::string(4097, 'x')}}, Kind::RETRY_EXHAUSTED);
+  ends({{200, std::string(65537, 'x')}}, Kind::RETRY_EXHAUSTED);
+  ends({{403, std::string(65537, 'x')}}, Kind::CONFIGURATION);
+  for (auto invalid : {".", "..", "team/read", "team read", "team+read\n\n"}) {
+    ends({token, {200, invalid}}, Kind::RETRY_EXHAUSTED);
+  }
+  ends({token, {200, "team+read\nteam+read"}}, Kind::CONFIGURATION);
+  ends({token, role, {401}, token, {200, "synthetic-role-change"}}, Kind::CONFIGURATION);
+  auto noCode = session(1, std::chrono::system_clock::now() + 1h);
+  ends({token, role, {200, noCode}}, Kind::RETRY_EXHAUSTED);
+  ends({token, role, {200, noCode.insert(1, "\"Code\":\"synthetic-role-error\",")}}, Kind::RETRY_EXHAUSTED);
+}
+
+TEST(S3CredentialsTest, ImdsTimesOutEachCallAndStopsWhileHeld) {
+  Endpoint stalled;
+  stalled.next({.held = true});
+  stalled.next({.held = true});
+  auto began = std::chrono::steady_clock::now();
+  auto timeout = imdsFetch(stalled);
+  ASSERT_FALSE(timeout.has_value());
+  EXPECT_EQ(Kind::RETRY_EXHAUSTED, timeout.error().kind());
+  EXPECT_EQ(2u, stalled.requests().size());
+  EXPECT_GE(std::chrono::steady_clock::now() - began, 2s);
+  EXPECT_LT(std::chrono::steady_clock::now() - began, 4s);
+  expectRedacted(timeout.error().what(), stalled);
+
+  Endpoint held;
+  held.next({200, "synthetic-bearer"});
+  held.next({.held = true});
+  std::stop_source stop;
+  auto pending = std::async(std::launch::async, [&] { return imdsFetch(held, stop.get_token()); });
+  ASSERT_TRUE(poll([&] { return held.held() == 1; }));
+  auto stopRequested = std::chrono::steady_clock::now();
+  stop.request_stop();
+  auto result = pending.get();
+  EXPECT_LT(std::chrono::steady_clock::now() - stopRequested, 500ms);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(Kind::CANCELLED, result.error().kind());
+  EXPECT_EQ(2u, held.requests().size());
+  expectRedacted(result.error().what(), held);
 }
 
 TEST(S3CredentialsTest, AFixedSessionTokenIsWarnedAboutOnce) {
@@ -508,6 +740,12 @@ protected:
     fetchFirst(first ? *first : renewed(1));
     if (gated) gate = std::make_shared<GatedCredentials>(provider);
     store = std::make_unique<S3ObjectStore>(options, gated ? std::shared_ptr<S3CredentialProvider>(gate) : provider);
+  }
+
+  void openImds() {
+    imdsPass(endpoint, imdsSession(1, clock.utc() + 60min));
+    provider = s3RefreshingCredentials(s3ImdsCredentials({.endpoint = endpoint.origin()}), clock.tuning());
+    store = std::make_unique<S3ObjectStore>(options, provider);
   }
 
   void TearDown() override {
@@ -611,6 +849,27 @@ protected:
     EXPECT_EQ(0u, store->stats().credentialWaiters);
   }
 
+  void expectImdsDrift(std::string roles) {
+    openImds();
+    endpoint.next({200, "synthetic-bearer-renewal"});
+    endpoint.next({200, std::move(roles)});
+    clock.advance(56min);
+    ASSERT_TRUE(poll([&] { return provider->round()->ended.load(std::memory_order_acquire); }));
+    EXPECT_EQ(Kind::CONFIGURATION, provider->round()->failure);
+    EXPECT_EQ(1u, log.count("nothing more is fetched"));
+    EXPECT_EQ(1u, store->stats().credentialFailures);
+    EXPECT_EQ(std::nullopt, get());
+    EXPECT_EQ(signer(1), lastSigner());
+    clock.advance(5min);
+    EXPECT_EQ(Kind::CONFIGURATION, get());
+    EXPECT_EQ(Kind::CONFIGURATION, get());
+    auto requests = endpoint.requests();
+    ASSERT_EQ(5u, requests.size());
+    EXPECT_EQ("PUT", requests[3].method);
+    EXPECT_EQ(imdsRoles, requests[4].target);
+    expectImdsHeaders(requests);
+  }
+
   // The generation that requests are signed with now. Zero when there is none.
   uint64_t generation() const {
     auto now = provider->credentials();
@@ -622,6 +881,49 @@ protected:
     return trace.empty() ? "no request" : trace.back().signer;
   }
 };
+
+TEST_F(S3RefreshTest, ImdsRenewsCredentialsIndependentlyOfTheMetadataToken) {
+  openImds();
+  clock.advance(2min);
+  EXPECT_EQ(std::nullopt, get());
+  EXPECT_EQ(signer(1), lastSigner());
+  EXPECT_EQ(3u, endpoint.requests().size());
+
+  imdsPass(endpoint, imdsSession(2, clock.utc() + 118min), "synthetic-bearer-renewal");
+  clock.advance(54min);
+  ASSERT_TRUE(poll([&] { return generation() == 2; }));
+  EXPECT_EQ(std::nullopt, get());
+  EXPECT_EQ(signer(2), lastSigner());
+  auto requests = endpoint.requests();
+  ASSERT_EQ(6u, requests.size());
+  expectImdsHeaders(requests);
+  EXPECT_EQ("PUT", requests[3].method);
+  EXPECT_EQ(imdsRoles, requests[4].target);
+  EXPECT_EQ(imdsCredentialPath, requests[5].target);
+  EXPECT_TRUE(requests[4].metadataToken == "synthetic-bearer-renewal");
+  EXPECT_TRUE(requests[5].metadataToken == "synthetic-bearer-renewal");
+}
+
+TEST_F(S3RefreshTest, ImdsStopsRenewingWhenTheRoleChanges) {
+  expectImdsDrift("synthetic-role-change");
+}
+
+TEST_F(S3RefreshTest, ImdsStopsRenewingWhenThereAreMultipleRoles) {
+  expectImdsDrift("team+read\r\nsynthetic-role-change\r\n");
+}
+
+TEST_F(S3RefreshTest, ImdsHttpRefusalDoesNotLatchRoleDrift) {
+  openImds();
+  endpoint.next({200, "synthetic-bearer-renewal"});
+  endpoint.next({404, "synthetic-role-change"});
+  clock.advance(56min);
+  ASSERT_TRUE(poll([&] { return store->stats().credentialFailures == 1; }));
+  imdsPass(endpoint, imdsSession(2, clock.utc() + 1h));
+  clock.advance(2s);
+  ASSERT_TRUE(poll([&] { return generation() == 2; }));
+  EXPECT_EQ(8u, endpoint.requests().size());
+  EXPECT_EQ(0u, log.count("nothing more is fetched"));
+}
 
 TEST_F(S3RefreshTest, ManyReadersShareOneRefresh) {
   open();

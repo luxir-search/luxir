@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "S3Credentials.h"
 #include "S3Curl.h"
+#include "S3List.h"
 #include "luxir/util/DateTime.h"
 #include "luxir/util/log.h"
 #include "luxir/util/luxir_util.h"
@@ -9,12 +10,15 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <condition_variable>
 #include <cstdlib>
 #include <fcntl.h>
 #include <glaze/glaze.hpp>
+#include <initializer_list>
 #include <mutex>
 #include <random>
+#include <ranges>
 #include <sys/stat.h>
 #include <thread>
 #include <tuple>
@@ -29,7 +33,7 @@ struct ReplyField {
   bool seen = false;
 };
 
-struct ContainerReply {
+struct CredentialReply {
   ReplyField AccessKeyId;
   ReplyField SecretAccessKey;
   ReplyField Token;
@@ -113,6 +117,125 @@ std::optional<S3Credentials::Expiry> parseExpiry(std::string_view text) {
   return S3Credentials::Expiry(Millis(parsed->range.lo));
 }
 
+ObjectStoreError credentialError(std::string_view source, Kind kind, std::string_view reason) {
+  return ObjectStoreError(kind, "S3 " + std::string(source) + " credentials: " + std::string(reason));
+}
+
+class IdentityChanged : public ObjectStoreError {
+public:
+  explicit IdentityChanged(std::string message) : ObjectStoreError(Kind::CONFIGURATION, std::move(message)) {}
+};
+
+struct Reply {
+  std::string body;
+  CURLcode code = CURLE_OK;
+  long status = 0;
+  bool oversized = false;
+};
+
+size_t receive(char* data, size_t unit, size_t count, void* context) noexcept {
+  auto& reply = *(Reply*)context;
+  auto size = unit * count;
+  if (size > sourceMaxBytes - reply.body.size()) {
+    reply.oversized = true;
+    return 0;
+  }
+  try { reply.body.append(data, size); }
+  catch (...) { return 0; }
+  return size;
+}
+
+// One HTTP exchange, bounded by `deadline` and interruptible by `stop`.
+Reply exchange(const s3::Url& url, const char* scheme, const char* method,
+               std::initializer_list<const char*> lines, const std::string& pin,
+               std::stop_token stop, Steady deadline, std::string_view source) {
+  Reply reply;
+  using List = std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>;
+  List headers(nullptr, curl_slist_free_all);
+  List resolve(nullptr, curl_slist_free_all);
+  auto easy = s3::easyHandle();
+  s3::Multi multi(curl_multi_init(), curl_multi_cleanup);
+  if (!easy || !multi) throw std::bad_alloc();
+  auto set = [&](CURLoption name, auto setting) {
+    if (curl_easy_setopt(easy.get(), name, setting) != CURLE_OK) {
+      throw credentialError(source, Kind::CONFIGURATION, "cannot configure the request");
+    }
+  };
+  auto append = [](List& list, const char* line) {
+    auto* head = curl_slist_append(list.get(), line);
+    if (!head) throw std::bad_alloc();
+    list.release();
+    list.reset(head);
+    return head;
+  };
+  auto remaining = std::chrono::ceil<Millis>(deadline - std::chrono::steady_clock::now());
+  if (remaining <= 0ms) {
+    reply.code = CURLE_OPERATION_TIMEDOUT;
+    return reply;
+  }
+  set(CURLOPT_CURLU, url.get());
+  set(CURLOPT_PROTOCOLS_STR, scheme);
+  set(CURLOPT_CUSTOMREQUEST, method);
+  set(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
+  set(CURLOPT_FOLLOWLOCATION, 0L);
+  set(CURLOPT_PROXY, "");
+  set(CURLOPT_NETRC, (long)CURL_NETRC_IGNORED);
+  set(CURLOPT_NOSIGNAL, 1L);
+  set(CURLOPT_SSL_VERIFYPEER, 1L);
+  set(CURLOPT_SSL_VERIFYHOST, 2L);
+  set(CURLOPT_FORBID_REUSE, 1L);
+  set(CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)sourceMaxBytes);
+  set(CURLOPT_TIMEOUT_MS, (long)remaining.count());
+  set(CURLOPT_CONNECTTIMEOUT_MS, (long)remaining.count());
+  if (!pin.empty()) set(CURLOPT_RESOLVE, append(resolve, pin.c_str()));
+  for (const char* line : lines) if (*line) append(headers, line);
+  if (headers) set(CURLOPT_HTTPHEADER, headers.get());
+  set(CURLOPT_WRITEFUNCTION, &receive);
+  set(CURLOPT_WRITEDATA, &reply);
+  if (curl_multi_add_handle(multi.get(), easy.get()) != CURLM_OK) throw credentialError(source, Kind::CONFIGURATION, "cannot start the request");
+  auto removal = scope_guard([&] { curl_multi_remove_handle(multi.get(), easy.get()); });
+  std::stop_callback interrupt(stop, [&] { curl_multi_wakeup(multi.get()); });
+  reply.code = CURLE_OPERATION_TIMEDOUT;
+  for (int running = 1; running && !stop.stop_requested();) {
+    if (curl_multi_perform(multi.get(), &running) != CURLM_OK ||
+        (running && curl_multi_poll(multi.get(), nullptr, 0, 1000, nullptr) != CURLM_OK)) {
+      reply.code = CURLE_FAILED_INIT;
+      return reply;
+    }
+  }
+  int left = 0;
+  while (auto* message = curl_multi_info_read(multi.get(), &left)) {
+    if (message->msg == CURLMSG_DONE) reply.code = message->data.result;
+  }
+  curl_easy_getinfo(easy.get(), CURLINFO_RESPONSE_CODE, &reply.status);
+  return reply;
+}
+
+S3Credentials parseCredentials(const std::string& body, std::string_view source, std::string_view role = {}) {
+  CredentialReply reply;
+  // The parser's own message quotes the input, so only the fact of a failure is reported.
+  if (glz::read<ReplyOpts{{glz::opts{.error_on_unknown_keys = false}}}>(reply, body)) {
+    throw credentialError(source, Kind::RETRY_EXHAUSTED, "the reply is not a JSON object with one string for each credential field");
+  }
+  // An error stays one, whatever else its body holds.
+  if (reply.Code.seen && reply.Code.text != "Success") {
+    throw credentialError(source, Kind::RETRY_EXHAUSTED, "the reply carries an error code");
+  }
+  if (!role.empty() && !reply.Code.seen) throw credentialError(source, Kind::RETRY_EXHAUSTED, "the reply lacks Code");
+  for (auto* field : {&reply.AccessKeyId, &reply.SecretAccessKey, &reply.Token, &reply.Expiration}) {
+    if (field->text.empty()) {
+      throw credentialError(source, Kind::RETRY_EXHAUSTED, "the reply lacks AccessKeyId, SecretAccessKey, Token or Expiration");
+    }
+  }
+  auto expiry = parseExpiry(reply.Expiration.text);
+  if (!expiry) throw credentialError(source, Kind::RETRY_EXHAUSTED, "the reply has an Expiration that is not a full ISO 8601 timestamp");
+  if (headerUnsafe(reply.AccessKeyId.text) || headerUnsafe(reply.SecretAccessKey.text) || headerUnsafe(reply.Token.text)) {
+    throw credentialError(source, Kind::RETRY_EXHAUSTED, "the reply has control bytes in a credential");
+  }
+  return {std::move(reply.AccessKeyId.text), std::move(reply.SecretAccessKey.text), std::move(reply.Token.text), expiry,
+          role.empty() ? std::move(reply.RoleArn.text) : std::string(role), std::move(reply.AccountId.text)};
+}
+
 // The task and pod role endpoint. See the AWS SDK reference, "Container credential provider".
 class ContainerCredentials final : public S3CredentialFetcher {
   const std::shared_ptr<const s3::CurlRuntime> runtime = s3::curlRuntime();
@@ -123,15 +246,8 @@ class ContainerCredentials final : public S3CredentialFetcher {
   std::string token;
   std::minstd_rand random = std::minstd_rand(std::random_device()());
 
-  struct Reply {
-    std::string body;
-    CURLcode code = CURLE_OK;
-    long status = 0;
-    bool oversized = false;
-  };
-
   static ObjectStoreError error(Kind kind, std::string_view reason) {
-    return ObjectStoreError(kind, "S3 container credentials: " + std::string(reason));
+    return credentialError("container", kind, reason);
   }
 
   std::string part(CURLUPart name, unsigned flags = 0) const {
@@ -176,103 +292,6 @@ class ContainerCredentials final : public S3CredentialFetcher {
     return text;
   }
 
-  static size_t receive(char* data, size_t unit, size_t count, void* context) noexcept {
-    auto& reply = *(Reply*)context;
-    auto size = unit * count;
-    if (size > sourceMaxBytes - reply.body.size()) {
-      reply.oversized = true;
-      return 0;
-    }
-    try { reply.body.append(data, size); }
-    catch (...) { return 0; }
-    return size;
-  }
-
-  // One GET. Returns when it ends, at `deadline`, or as soon as `stop` is requested.
-  Reply exchange(std::stop_token stop, Steady deadline) const {
-    Reply reply;
-    auto value = authorization();
-    using List = std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>;
-    List headers(nullptr, curl_slist_free_all);
-    List resolve(nullptr, curl_slist_free_all);
-    auto easy = s3::easyHandle();
-    s3::Multi multi(curl_multi_init(), curl_multi_cleanup);
-    if (!easy || !multi) throw std::bad_alloc();
-    auto set = [&](CURLoption name, auto setting) {
-      if (curl_easy_setopt(easy.get(), name, setting) != CURLE_OK) {
-        throw error(Kind::CONFIGURATION, "cannot configure the request");
-      }
-    };
-    auto listOf = [](List& list, const std::string& line) {
-      list.reset(curl_slist_append(nullptr, line.c_str()));
-      if (!list) throw std::bad_alloc();
-      return list.get();
-    };
-    auto remaining = std::chrono::ceil<Millis>(deadline - std::chrono::steady_clock::now());
-    if (remaining <= 0ms) {
-      reply.code = CURLE_OPERATION_TIMEDOUT;
-      return reply;
-    }
-    set(CURLOPT_CURLU, url.get());
-    set(CURLOPT_PROTOCOLS_STR, scheme.c_str());
-    set(CURLOPT_HTTPGET, 1L);
-    set(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    set(CURLOPT_FOLLOWLOCATION, 0L);
-    set(CURLOPT_PROXY, "");
-    set(CURLOPT_NETRC, (long)CURL_NETRC_IGNORED);
-    set(CURLOPT_NOSIGNAL, 1L);
-    set(CURLOPT_SSL_VERIFYPEER, 1L);
-    set(CURLOPT_SSL_VERIFYHOST, 2L);
-    set(CURLOPT_FORBID_REUSE, 1L);
-    set(CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)sourceMaxBytes);
-    set(CURLOPT_TIMEOUT_MS, (long)remaining.count());
-    set(CURLOPT_CONNECTTIMEOUT_MS, (long)remaining.count());
-    if (!pin.empty()) set(CURLOPT_RESOLVE, listOf(resolve, pin));
-    // Sent as configured: the value names its own scheme, if it has one.
-    if (!value.empty()) set(CURLOPT_HTTPHEADER, listOf(headers, "Authorization: " + value));
-    set(CURLOPT_WRITEFUNCTION, &receive);
-    set(CURLOPT_WRITEDATA, &reply);
-    if (curl_multi_add_handle(multi.get(), easy.get()) != CURLM_OK) throw error(Kind::CONFIGURATION, "cannot start the request");
-    auto removal = scope_guard([&] { curl_multi_remove_handle(multi.get(), easy.get()); });
-    std::stop_callback interrupt(stop, [&] { curl_multi_wakeup(multi.get()); });
-    reply.code = CURLE_OPERATION_TIMEDOUT;
-    for (int running = 1; running && !stop.stop_requested();) {
-      if (curl_multi_perform(multi.get(), &running) != CURLM_OK ||
-          (running && curl_multi_poll(multi.get(), nullptr, 0, 1000, nullptr) != CURLM_OK)) {
-        reply.code = CURLE_FAILED_INIT;
-        return reply;
-      }
-    }
-    int left = 0;
-    while (auto* message = curl_multi_info_read(multi.get(), &left)) {
-      if (message->msg == CURLMSG_DONE) reply.code = message->data.result;
-    }
-    curl_easy_getinfo(easy.get(), CURLINFO_RESPONSE_CODE, &reply.status);
-    return reply;
-  }
-
-  static S3Credentials parse(const std::string& body) {
-    ContainerReply reply;
-    // The parser's own message quotes the input, so only the fact of a failure is reported.
-    if (glz::read<ReplyOpts{{glz::opts{.error_on_unknown_keys = false}}}>(reply, body)) {
-      throw error(Kind::RETRY_EXHAUSTED, "the reply is not a JSON object with one string for each credential field");
-    }
-    // An error stays one, whatever else its body holds.
-    if (reply.Code.seen && reply.Code.text != "Success") throw error(Kind::RETRY_EXHAUSTED, "the reply carries an error code");
-    for (auto* field : {&reply.AccessKeyId, &reply.SecretAccessKey, &reply.Token, &reply.Expiration}) {
-      if (field->text.empty()) {
-        throw error(Kind::RETRY_EXHAUSTED, "the reply lacks AccessKeyId, SecretAccessKey, Token or Expiration");
-      }
-    }
-    auto expiry = parseExpiry(reply.Expiration.text);
-    if (!expiry) throw error(Kind::RETRY_EXHAUSTED, "the reply has an Expiration that is not a full ISO 8601 timestamp");
-    if (headerUnsafe(reply.AccessKeyId.text) || headerUnsafe(reply.SecretAccessKey.text) || headerUnsafe(reply.Token.text)) {
-      throw error(Kind::RETRY_EXHAUSTED, "the reply has control bytes in a credential");
-    }
-    return {std::move(reply.AccessKeyId.text), std::move(reply.SecretAccessKey.text), std::move(reply.Token.text), expiry,
-            std::move(reply.RoleArn.text), std::move(reply.AccountId.text)};
-  }
-
 public:
   explicit ContainerCredentials(S3ContainerSettings settings)
       : tokenFile(std::move(settings.tokenFile)), token(std::move(settings.token)) {
@@ -315,13 +334,17 @@ public:
   // Reads the token file once, so a store with an unusable one fails where its options are read.
   void check() const { authorization(); }
 
-  S3Credentials fetch(std::stop_token stop, Steady deadline) override {
+  S3Credentials fetch(std::stop_token stop, Steady deadline, std::string_view) override {
     auto cancelled = [] { return error(Kind::CANCELLED, "the fetch was stopped"); };
     for (bool retried = false;; retried = true) {
       if (stop.stop_requested()) throw cancelled();
       auto now = std::chrono::steady_clock::now();
       // A first request that stalls leaves half the round to the second.
-      auto reply = exchange(stop, retried ? deadline : now + (deadline - now) / 2);
+      auto value = authorization();
+      // Sent as configured: the value names its own scheme, if it has one.
+      if (!value.empty()) value.insert(0, "Authorization: ");
+      auto reply = exchange(url, scheme.c_str(), "GET", {value.c_str()}, pin,
+                            stop, retried ? deadline : now + (deadline - now) / 2, name());
       if (stop.stop_requested()) throw cancelled();
       if (reply.oversized || reply.code == CURLE_FILESIZE_EXCEEDED) {
         throw error(Kind::RETRY_EXHAUSTED, "the reply is larger than 64 KiB");
@@ -329,7 +352,7 @@ public:
       if (reply.code == CURLE_PEER_FAILED_VERIFICATION || reply.code == CURLE_SSL_CACERT_BADFILE) {
         throw error(Kind::CONFIGURATION, "TLS verification of the endpoint failed");
       }
-      if (reply.code == CURLE_OK && reply.status == 200) return parse(reply.body);
+      if (reply.code == CURLE_OK && reply.status == 200) return parseCredentials(reply.body, name());
       bool transient = reply.code != CURLE_OK || reply.status == 408 || reply.status == 429 || reply.status >= 500;
       auto wait = Millis(std::uniform_int_distribution<int64_t>(100, 300)(random));
       if (transient && !retried && std::chrono::steady_clock::now() + wait < deadline) {
@@ -339,6 +362,100 @@ public:
       // A refusal is the endpoint's decision about this workload. Anything else may pass.
       if (reply.code != CURLE_OK) throw error(Kind::RETRY_EXHAUSTED, std::string("no reply: ") + curl_easy_strerror(reply.code));
       throw error(transient ? Kind::RETRY_EXHAUSTED : Kind::CONFIGURATION, "HTTP " + std::to_string(reply.status));
+    }
+  }
+};
+
+std::string_view imdsText(std::string_view text) {
+  if (text.ends_with("\r\n")) text.remove_suffix(2);
+  else if (text.ends_with('\n')) text.remove_suffix(1);
+  return text;
+}
+
+bool imdsRole(std::string_view name) {
+  return !name.empty() && name.size() <= 64 && name != "." && name != ".." && std::ranges::all_of(name, [](char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+        std::string_view("_+=,.@-").contains(c);
+  });
+}
+
+class ImdsCredentials final : public S3CredentialFetcher {
+  const std::shared_ptr<const s3::CurlRuntime> runtime = s3::curlRuntime();
+  s3::Url url = s3::Url(curl_url(), curl_url_cleanup); // The validated origin stays fixed across all passes.
+  std::minstd_rand random = std::minstd_rand(std::random_device()());
+public:
+  explicit ImdsCredentials(const std::string& origin) {
+    if (!url) throw std::bad_alloc();
+    if (curl_url_set(url.get(), CURLUPART_URL, origin.c_str(), CURLU_DISALLOW_USER) != CURLUE_OK) {
+      throw credentialError(name(), Kind::CONFIGURATION, "cannot configure the endpoint");
+    }
+  }
+
+  std::string_view name() const override { return "imds"; }
+
+  S3Credentials fetch(std::stop_token stop, Steady deadline, std::string_view pinnedRole) override {
+    constexpr auto roles = "/latest/meta-data/iam/security-credentials/";
+    auto checkStop = [&] {
+      if (stop.stop_requested()) throw credentialError(name(), Kind::CANCELLED, "the fetch was stopped");
+    };
+    std::string firstRole(pinnedRole); // Keep the first name across a restart even during startup.
+    for (bool restarted = false;; restarted = true) {
+      auto call = [&](const char* method, const std::string& path, std::string_view stage,
+                      std::initializer_list<const char*> headers) -> std::optional<std::string> {
+        checkStop();
+        auto error = [&](Kind kind, std::string_view reason) {
+          return credentialError(name(), kind, std::string(stage) + ": " + std::string(reason));
+        };
+        if (curl_url_set(url.get(), CURLUPART_PATH, path.c_str(), CURLU_PATH_AS_IS) != CURLUE_OK) {
+          throw error(Kind::CONFIGURATION, "cannot configure the request");
+        }
+        auto reply = exchange(url, "http", method, headers, {}, stop,
+                              std::min(deadline, std::chrono::steady_clock::now() + 1s), name());
+        checkStop();
+        bool oversized = reply.oversized || reply.code == CURLE_FILESIZE_EXCEEDED;
+        if (oversized && (reply.status == 200 || reply.status == 0)) {
+          throw error(Kind::RETRY_EXHAUSTED, "the reply is larger than 64 KiB");
+        }
+        if (reply.code == CURLE_OK && reply.status == 200) return std::move(reply.body);
+        bool incomplete = reply.code != CURLE_OK && !oversized;
+        bool transient = incomplete || reply.status == 408 || reply.status == 429 || reply.status / 100 == 5;
+        bool unauthorized = !incomplete && reply.status == 401 && std::string_view(method) == "GET";
+        auto wait = transient ? Millis(std::uniform_int_distribution<int>(100, 300)(random)) : 0ms;
+        if (!restarted && (transient || unauthorized) && std::chrono::steady_clock::now() + wait < deadline) {
+          if (wait != 0ms) pause(stop, wait);
+          checkStop();
+          return std::nullopt;
+        }
+        auto kind = transient ? Kind::RETRY_EXHAUSTED : Kind::CONFIGURATION;
+        if (incomplete) throw error(kind, "no complete reply");
+        throw error(kind, "HTTP " + std::to_string(reply.status));
+      };
+
+      auto body = call("PUT", "/latest/api/token", "token", {"Content-Length: 0", "X-aws-ec2-metadata-token-ttl-seconds: 60"});
+      if (!body) continue;
+      auto token = imdsText(*body);
+      if (token.empty() || token.size() > 4096 || !std::ranges::all_of(token, [](char c) { return c >= '!' && c <= '~'; })) {
+        throw credentialError(name(), Kind::RETRY_EXHAUSTED, "invalid metadata token");
+      }
+      auto header = "X-aws-ec2-metadata-token: " + std::string(token);
+      auto list = call("GET", roles, "role list", {header.c_str()});
+      if (!list) continue;
+      auto role = imdsText(*list);
+      bool multiple = role.contains('\n') && !role.ends_with('\r') &&
+          std::ranges::all_of(role | std::views::split('\n'), [](auto line) {
+        std::string_view part(line);
+        if (part.ends_with('\r')) part.remove_suffix(1);
+        return imdsRole(part);
+      });
+      bool valid = imdsRole(role);
+      if (multiple || (valid && !firstRole.empty() && role != firstRole)) {
+        throw IdentityChanged("S3 imds credentials: the role list changed or names multiple roles");
+      }
+      if (!valid) throw credentialError(name(), Kind::RETRY_EXHAUSTED, "invalid role name");
+      if (firstRole.empty()) firstRole = role;
+      if (auto json = call("GET", roles + s3::encode(role), "role credentials", {header.c_str()})) {
+        return parseCredentials(*json, name(), role);
+      }
     }
   }
 };
@@ -453,8 +570,7 @@ class RefreshingCredentials final : public S3CredentialProvider {
     // Before anything of the reply is used: a source that answers for someone else must not change who writes.
     auto freshRole = std::string(stableRole(fresh.role));
     if ((!role.empty() && freshRole != role) || (!account.empty() && fresh.account != account)) {
-      drifted = true;
-      throw ObjectStoreError(Kind::CONFIGURATION, prefix() + "the source no longer names the role and account it began with");
+      throw IdentityChanged(prefix() + "the source no longer names the role and account it began with");
     }
     auto pin = [&] {
       role = freshRole;
@@ -501,7 +617,10 @@ class RefreshingCredentials final : public S3CredentialProvider {
     std::optional<ObjectStoreError> error;
     bool fresh = false;
     try {
-      fresh = accept(fetcher->fetch(stop, std::chrono::steady_clock::now() + fetchRound));
+      fresh = accept(fetcher->fetch(stop, std::chrono::steady_clock::now() + fetchRound, role));
+    } catch (const IdentityChanged& e) {
+      drifted = true;
+      error = e;
     } catch (const ObjectStoreError& e) {
       error = e;
     } catch (...) {
@@ -680,8 +799,47 @@ S3ContainerSettings S3ContainerSettings::environment() {
           variable("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"), variable("AWS_CONTAINER_AUTHORIZATION_TOKEN")};
 }
 
+S3ImdsSettings S3ImdsSettings::environment() {
+  return {variable("AWS_EC2_METADATA_DISABLED"), variable("AWS_EC2_METADATA_SERVICE_ENDPOINT"),
+          variable("AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE")};
+}
+
+std::string S3ImdsSettings::origin() const {
+  auto is = [](std::string_view value, std::string_view lower) {
+    return std::ranges::equal(value, lower, [](char a, char b) {
+      return (a >= 'A' && a <= 'Z' ? a + ('a' - 'A') : a) == b;
+    });
+  };
+  if (is(disabled, "true")) throw credentialError("imds", Kind::CONFIGURATION, "AWS_EC2_METADATA_DISABLED is true");
+  if (!disabled.empty() && !is(disabled, "false")) {
+    throw credentialError("imds", Kind::CONFIGURATION, "AWS_EC2_METADATA_DISABLED must be true or false");
+  }
+  constexpr std::string_view v4 = "http://169.254.169.254", v6 = "http://[fd00:ec2::254]";
+  if (endpoint.empty()) {
+    if (mode.empty() || is(mode, "ipv4")) return std::string(v4);
+    if (is(mode, "ipv6")) return std::string(v6);
+    throw credentialError("imds", Kind::CONFIGURATION, "AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE must be IPv4 or IPv6");
+  }
+  auto value = std::string_view(endpoint);
+  if (value.ends_with('/')) value.remove_suffix(1);
+  for (auto host : {v4, v6, std::string_view("http://127.0.0.1"), std::string_view("http://[::1]")}) {
+    if (!value.starts_with(host)) continue;
+    auto port = value.substr(host.size());
+    if (port.empty() || port == ":80") return std::string(value);
+    if (host == v4 || host == v6 || !port.starts_with(':')) break;
+    unsigned number = 0;
+    auto [end, ec] = std::from_chars(port.data() + 1, port.data() + port.size(), number);
+    if (ec == std::errc{} && end == port.data() + port.size() && number > 0 && number <= 65535) return std::string(value);
+  }
+  throw credentialError("imds", Kind::CONFIGURATION, "AWS_EC2_METADATA_SERVICE_ENDPOINT must be a permitted HTTP origin");
+}
+
 std::unique_ptr<S3CredentialFetcher> s3ContainerCredentials(S3ContainerSettings settings) {
   return std::make_unique<ContainerCredentials>(std::move(settings));
+}
+
+std::unique_ptr<S3CredentialFetcher> s3ImdsCredentials(S3ImdsSettings settings) {
+  return std::make_unique<ImdsCredentials>(settings.origin());
 }
 
 std::shared_ptr<S3CredentialProvider> s3RefreshingCredentials(std::unique_ptr<S3CredentialFetcher> fetcher,
@@ -691,12 +849,14 @@ std::shared_ptr<S3CredentialProvider> s3RefreshingCredentials(std::unique_ptr<S3
 
 void validateS3Credentials(S3CredentialSource source) {
   if (source == S3CredentialSource::CONTAINER) ContainerCredentials(S3ContainerSettings::environment()).check();
+  if (source == S3CredentialSource::IMDS) S3ImdsSettings::environment().origin();
 }
 
 std::shared_ptr<S3CredentialProvider> openS3Credentials(S3CredentialSource source, std::stop_token stop) {
   if (source == S3CredentialSource::CONTAINER) {
     return s3RefreshingCredentials(s3ContainerCredentials(S3ContainerSettings::environment()), {}, stop);
   }
+  if (source == S3CredentialSource::IMDS) return s3RefreshingCredentials(s3ImdsCredentials(S3ImdsSettings::environment()), {}, stop);
   return s3FixedCredentials({variable("AWS_ACCESS_KEY_ID"), variable("AWS_SECRET_ACCESS_KEY"), variable("AWS_SESSION_TOKEN")});
 }
 
@@ -705,7 +865,7 @@ std::shared_ptr<S3CredentialProvider> s3FixedCredentials(S3Credentials credentia
   LOG_INFO("S3 credentials: source env");
   if (!credentials.sessionToken.empty()) {
     LOG_WARN("S3 credentials: AWS_SESSION_TOKEN is fixed and cannot renew itself. Restart the node with new "
-             "credentials before the session expires, or select a source that renews them (credentials=container)");
+             "credentials before the session expires, or select a source that renews them (credentials=container or imds)");
   }
   return std::make_shared<FixedCredentials>(std::move(credentials));
 }
