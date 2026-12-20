@@ -40,6 +40,11 @@
 
 namespace luxir {
 
+// The kind table reserves the name space of vector overlay names.
+static_assert(VectorIndexBuilder::NAME_PREFIX.starts_with(VectorAuxReader::NAME_SPACE) &&
+              VectorIndexBuilder::NAME_PREFIX.size() == VectorAuxReader::NAME_SPACE.size() + 1 &&
+              VectorIndexBuilder::NAME_PREFIX.back() == '.');
+
 namespace {
 
 constexpr int64_t MIN_TRAINING_POINTS_PER_CENTROID = 39;

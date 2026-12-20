@@ -41,6 +41,10 @@ struct OverlayKind {
                                         bool missingFileOK, OpenOptions options);
   // A plugin kind's registration (its maker, open and version); null for built-ins.
   const SegmentOverlayKindInfo* plugin = nullptr;
+  // The text before the first '.' of every AuxIndexInfo.name of this kind
+  // ("vec" for "vec.title_v"). A plugin kind's is the kind itself. No two
+  // kinds of different owners may share one, or their names could collide.
+  std::string_view nameSpace = kind;
 };
 
 // The built-in kinds, one row each.
@@ -50,10 +54,14 @@ std::span<const OverlayKind> builtinOverlayKinds();
 // do not know it.
 const OverlayKind* findOverlayKind(std::string_view kind);
 
+// Whether `name` is taken as a kind or as the name space of a row's overlays.
+// A new kind must not be: its overlay names could equal those of another kind.
+bool overlayKindNameTaken(std::string_view name);
+
 // Appends a row for a plugin kind. The row's `kind` must outlive the process
-// (the registry owns it). Throws std::invalid_argument when a row already names
-// the kind. Startup only: SegmentOverlayRegistry::add calls it before the
-// registry freezes.
+// (the registry owns it). Throws std::invalid_argument when overlayKindNameTaken
+// holds for its kind or name space. Startup only: SegmentOverlayRegistry::add
+// calls it before the registry freezes.
 const OverlayKind& addOverlayKind(const OverlayKind& row);
 
 } // namespace luxir

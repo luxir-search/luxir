@@ -37,6 +37,8 @@ public:
   // The same overlay under an advisory kind.
   static constexpr std::string_view ADVISORY_KIND = "test_overlay_advisory";
   static constexpr std::string_view ADVISORY_NAME = "test.overlay.advisory";
+  static constexpr std::string_view NAME_SPACE = "test";
+  static_assert(NAME.starts_with(NAME_SPACE) && NAME[NAME_SPACE.size()] == '.' && ADVISORY_NAME.starts_with(NAME));
 
   // Production gate: builds for this kind run only when a test enables them.
   // Without this, any client commit naming a test overlay in

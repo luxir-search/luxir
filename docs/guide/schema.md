@@ -782,12 +782,20 @@ documents get no overlay.
 }
 ```
 
-Merges build overlays for the segments they write. A freshly flushed segment,
-and a segment written before the overlay was defined, has none until a merge
-rewrites it, so a plugin that reads an overlay treats a missing one as "no
-help here", never as "no match". An overlay never affects indexing or
-results if it fails to build or read: the segment goes without it, and the
-next merge of that segment tries again.
+Overlays are built at merge time only, for the segments a merge writes. A
+freshly flushed segment, and a segment written before the overlay was defined,
+has none until a merge rewrites it, so a plugin that reads an overlay treats a
+missing one as "no help here", never as "no match". Nothing rebuilds the
+overlays of existing segments in the background: a force merge is the only
+way to give them a new or changed overlay today.
+
+A failed build never affects indexing: the segment goes without the overlay,
+and the next merge of that segment tries again. What a failed read does
+depends on the kind's policy. For an advisory kind, an overlay whose bytes are
+invalid reads as absent; for a required kind, it fails every search that uses
+it. A read that fails for another reason (a storage error) is not treated as
+invalid bytes under either policy: the search that hit it fails, and the next
+use tries again.
 
 The overlay's content depends on its kind, the kind's version, `fields` and
 `params`. Changing any of them makes the existing overlays stale, and so does

@@ -590,7 +590,10 @@ retires their files; files of an overlay that was never published are retired
 directly. Overlays of a definition whose kind the binary lacks are kept. Read a
 built overlay with `Segment::getAuxReader("<kind>.<name>")`. Register kinds during
 startup only: `add()` throws once the registry is frozen, and a name a built-in or
-another plugin's kind has is a duplicate.
+another plugin's kind has is a duplicate. So is the name space of a built-in
+kind's overlay names (`vec` for `vec.<field>`, the row's `nameSpace`), since
+`<kind>.<name>` would equal one of them. Only the global registry's kinds become
+rows of the kind table.
 
 The example plugin registers `example_field_list`, which writes a file listing
 the fields it covers, and `example_field_list_required`, the same under the
