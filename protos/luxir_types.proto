@@ -2080,6 +2080,11 @@ message StatsRequest {
   // records; reads no data. Implies `files`
   // (ANN overlay files are charged to their fields).
   bool field_bytes = 14;
+  // Add per-segment column zone statistics (SegmentStats.columns); implies
+  // segments. Reads the index (block descriptors and zones) of every INT and
+  // DATE column in the current search snapshot, so it costs O(blocks) per
+  // column but reads no values.
+  bool columns = 15;
 }
 
 message BucketSyncStatus {
@@ -3006,6 +3011,8 @@ message SegmentStats {
   // [:missing_first]" per key joined by commas; empty when they are in no
   // recorded order (a flushed segment not yet merged or sorted).
   string index_sort = 17;
+  // Set by StatsRequest.columns, for segments of the current search snapshot.
+  repeated ColumnZoneStats columns = 18;
 }
 
 message RowSpaceStats {
@@ -3013,6 +3020,43 @@ message RowSpaceStats {
   int32 max_doc = 2; // physical child rows, including rows of deleted roots
   uint64 ends_bytes = 3; // payload, alignment and block directory
   uint64 owners_bytes = 4; // zero when the reverse map is absent
+}
+
+// How tightly one INT or DATE column's 4096-value block zones (per-block
+// min/max) cluster, which decides how many blocks range filters can skip or
+// take whole. Spans are relative to the column span max - min in this
+// segment. Computed at read time from the column index (block descriptors
+// and zones), reading no values.
+message ColumnZoneStats {
+  string field = 1;
+  uint64 values = 2;
+  uint64 blocks = 3;
+  int64 min = 4;
+  int64 max = 5;
+  // Mean of block span / column span: about 1 / blocks for values that arrive
+  // in order, close to 1 for values in random order.
+  double mean_block_span = 6;
+  // Fraction of blocks whose span is at most 1% of the column span.
+  double tight_blocks = 7;
+  // Sum of block span / column span: the expected number of block zones that
+  // hold a point of [min, max]. About 1 when sorted whatever the block count,
+  // about `blocks` when random, under 1 when the values cluster with gaps.
+  double zone_overlap = 8;
+  // Blocks by encoding. Frame of reference splits into offset_blocks
+  // (offsets from the block minimum), linear_blocks (offsets from a fitted
+  // line, how ordered timestamps encode) and raw_blocks (plain 64-bit).
+  uint64 offset_blocks = 9;
+  uint64 linear_blocks = 10;
+  uint64 raw_blocks = 11;
+  // Encoded payload bits per value over all blocks: packed values plus
+  // dictionaries, run layouts and patched exceptions. Raw blocks count 64.
+  double bits_per_value = 12;
+  // A per-block dictionary of distinct values, then packed codes.
+  uint64 dict_blocks = 13;
+  // Runs of equal values, each value stored once.
+  uint64 runs_blocks = 14;
+  // Frame of reference over all but a few outliers, which are stored apart.
+  uint64 patched_blocks = 15;
 }
 
 message AuxStats {
