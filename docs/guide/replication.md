@@ -356,7 +356,7 @@ once (`merge_policy.max_merged_segment_bytes`, 5 GiB by default), so keep
 `pin-retained-bytes` at least that large where followers copy during heavy
 merging.
 `_stats?collections=true` reports `snapshot_pins`, `pin_retained_bytes`, `pin_idle_drops` and
-`pin_budget_drops`.
+`pin_budget_drops`. A budget drop also logs a warning, rate limited.
 
 A source tracks up to 4096 live followers and `max-acknowledgments`
 (follower, tenant, collection) rows. Beyond either, it returns 429

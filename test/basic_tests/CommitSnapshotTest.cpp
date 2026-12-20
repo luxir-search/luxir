@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "spdlog/sinks/ostream_sink.h"
 #include "luxir/store/OperationReadScope.h"
 #include "test/StorageTestUtils.h"
 #include <gtest/gtest.h>
@@ -349,7 +350,19 @@ TEST_F(CommitSnapshotTest, currentSnapshotsAreFreeAndRetiredSchemasConsumeBudget
   w->snapshots.setPolicy({60s, 0});
   ASSERT_TRUE(h.index(flatdoc("id", "a"), UpdateMessage::COMMIT).success);
   auto pin = w->snapshots.acquire();
-  w->setSchema(Schema::createDefaultSchema());
+  std::ostringstream log;
+  {
+    auto previous = spdlog::default_logger();
+    auto gap = logs::settings().rateLimitMs.exchange(0);
+    auto restore = scope_guard([&] {
+      spdlog::set_default_logger(previous);
+      logs::settings().rateLimitMs = gap;
+    });
+    spdlog::set_default_logger(std::make_shared<spdlog::logger>(
+        "captured", std::make_shared<spdlog::sinks::ostream_sink_mt>(log)));
+    w->setSchema(Schema::createDefaultSchema());
+  }
+  EXPECT_NE(std::string::npos, log.str().find("pin-retained-bytes")) << log.str();
   auto reader = w->snapshots.readers.getReader();
   EXPECT_NE(pin->id.index_gen, reader->commitId());
   EXPECT_EQ(1u, w->snapshots.stats().budgetDrops);

@@ -6,6 +6,7 @@
 #include "luxir/store/VerifiedDirectory.h"
 #include "luxir/store/Manifest.h"
 #include "luxir/util/Signal.h"
+#include "luxir/util/log.h"
 #include "luxir/util/luxir_util.h"
 
 namespace luxir {
@@ -402,6 +403,9 @@ void CommitSnapshotRegistry::releaseLocked(const CommitId& id, std::vector<std::
 void CommitSnapshotRegistry::enforceBudgetLocked(std::vector<std::string>& retired) {
   while (counters.retainedBytes > policy.retainedBytes && !pins.empty()) {
     auto oldest = std::ranges::min_element(pins, {}, [](const auto& entry) { return entry.second.created; });
+    LOG_LIMITED(LOG_WARN, "dropped snapshot pin {} early: retired files held only by pins ({} bytes) exceed "
+                "pin-retained-bytes ({}); a follower copying it starts over",
+                oldest->first.token(), counters.retainedBytes, policy.retainedBytes);
     releaseLocked(oldest->first, retired);
     counters.budgetDrops++;
   }
@@ -439,6 +443,8 @@ bool CommitSnapshotRegistry::reclaimOldestPin() {
     std::lock_guard lock(mutex);
     auto oldest = oldestReclaimableLocked();
     if (oldest == pins.end()) return false;
+    LOG_LIMITED(LOG_WARN, "dropped snapshot pin {} early to reclaim storage; a follower copying it starts over",
+                oldest->first.token());
     releaseLocked(oldest->first, retired);
     counters.budgetDrops++;
   }
