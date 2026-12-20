@@ -177,6 +177,35 @@ TEST_F(TransportSecurityTest, httpsServesAndRefusesPlaintext) {
   server.shutdown();
 }
 
+TEST_F(TransportSecurityTest, httpsPicksUpARenewedCertificate) {
+  TlsTestCerts certs, renewed;
+  HttpServer server(*luxirNode, 1, 0);
+  server.listenTls(certs.server(), 10ms);
+  server.start();
+  auto health = [&](const TlsTestCerts& trusted) {
+    try {
+      return httpsRequest(server.getPort(), trusted.client(), http::verb::get, "/health").result_int() == 200;
+    } catch (const std::exception&) { return false; }
+  };
+  ASSERT_TRUE(health(certs));
+
+  // A file that does not load keeps the previous certificate.
+  std::ofstream(certs.serverCert) << "not a certificate";
+  std::this_thread::sleep_for(100ms);
+  EXPECT_TRUE(health(certs));
+
+  auto replace = std::filesystem::copy_options::overwrite_existing;
+  std::filesystem::copy_file(renewed.serverCert, certs.serverCert, replace);
+  std::filesystem::copy_file(renewed.serverKey, certs.serverKey, replace);
+  bool served = false;
+  for (int i = 0; i < 500 && !served; i++) {
+    served = health(renewed);
+    if (!served) std::this_thread::sleep_for(10ms);
+  }
+  EXPECT_TRUE(served);
+  server.shutdown();
+}
+
 TEST_F(TransportSecurityTest, mutualTlsRequiresClientCertificate) {
   TlsTestCerts certs;
   HttpServer server(*luxirNode, 1, 0);

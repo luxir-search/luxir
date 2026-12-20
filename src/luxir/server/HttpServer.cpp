@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <list>
@@ -5287,6 +5288,11 @@ void HttpServer::start() {
     armReplicationExpiry();
   }
 
+  if (tlsConfig) {
+    tlsTimer.emplace(acceptIoc);
+    armTlsReload();
+  }
+
   // Shard threads spawn on first connection assignment. Shard 0 stays warm
   // after that first use; other shards exit after their independent idle
   // linger and can be spawned again by a later assignment.
@@ -5297,6 +5303,47 @@ void HttpServer::start() {
   started = true;
   LOG_INFO("HTTP server listening on {}:{} ({}{}, max {} connections)", host, port_, listenerRoleName(role),
            tls ? ", TLS" : "", limits.maxConnections);
+}
+
+namespace {
+
+std::string readTlsFiles(const TlsConfig& config) {
+  std::string all;
+  for (const auto& path : {config.cert, config.key, config.ca}) {
+    std::ifstream in(path, std::ios::binary);
+    all.append(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    all.push_back('\0');
+  }
+  return all;
+}
+
+} // namespace
+
+void HttpServer::listenTls(const TlsConfig& config, std::chrono::milliseconds interval) {
+  // Read before loading: a change in between is then seen by the first reload.
+  tlsFiles = readTlsFiles(config);
+  tls = makeServerTlsContext(config);
+  tlsConfig = config;
+  tlsInterval = interval;
+}
+
+void HttpServer::armTlsReload() {
+  if (shutdownRequested.load(std::memory_order_acquire)) return;
+  tlsTimer->expires_after(tlsInterval);
+  tlsTimer->async_wait([this](beast::error_code ec) {
+    if (ec || shutdownRequested.load(std::memory_order_acquire)) return;
+    try {
+      auto files = readTlsFiles(*tlsConfig);
+      if (files != tlsFiles) {
+        tls = makeServerTlsContext(*tlsConfig);
+        tlsFiles = std::move(files);
+        LOG_INFO("HTTP server on port {} reloaded its TLS files", port_);
+      }
+    } catch (const std::exception& e) {
+      LOG_LIMITED(LOG_WARN, "HTTP server on port {} keeps its previous TLS certificate: {}", port_, e.what());
+    }
+    armTlsReload();
+  });
 }
 
 void HttpServer::armReplicationExpiry() {
@@ -5517,6 +5564,7 @@ void HttpServer::shutdown() {
     net::post(acceptor->get_executor(), [this] {
       beast::error_code ec;
       if (replicationTimer) replicationTimer->cancel();
+      if (tlsTimer) tlsTimer->cancel();
       if (acceptRetryTimer) acceptRetryTimer->cancel();
       if (acceptor) acceptor->close(ec);
     });
@@ -5565,6 +5613,7 @@ void HttpServer::shutdown() {
   // references them has drained. Sessions can briefly outlive this point on an
   // arena thread; they co-own the registry and shard they need for destruction.
   replicationTimer.reset();
+  tlsTimer.reset();
   acceptRetryTimer.reset();
   acceptor.reset();
   registry.reset();

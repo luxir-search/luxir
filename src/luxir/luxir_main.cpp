@@ -285,8 +285,6 @@ int luxir_main(int argc, char** argv, void (*addPlugins)(PluginRegistry&)) {
     const auto& srv = config.server;
     bool split = !srv.admin.combined;
     ListenerRole dataRole = split ? ListenerRole::DATA : ListenerRole::ALL;
-    std::shared_ptr<boost::asio::ssl::context> httpTls;
-    if (srv.tls.enabled()) httpTls = makeServerTlsContext(srv.tls);
     if (split && srv.host != srv.admin.host) {
       LOG_INFO("Admin listeners bind {}, data listeners bind {}", srv.admin.host, srv.host);
     }
@@ -304,11 +302,13 @@ int luxir_main(int argc, char** argv, void (*addPlugins)(PluginRegistry&)) {
     std::optional<HttpServer> adminHttpServer;
     if (srv.http.enabled) {
       httpServer.emplace(node, srv.http.resolveThreads(), srv.http.port);
-      httpServer->listen(srv.host, dataRole, httpTls);
+      httpServer->listen(srv.host, dataRole);
+      if (srv.tls.enabled()) httpServer->listenTls(srv.tls);
       httpServer->start();
       if (split) {
         adminHttpServer.emplace(node, 1, srv.admin.http_port);
-        adminHttpServer->listen(srv.admin.host, ListenerRole::ADMIN, httpTls);
+        adminHttpServer->listen(srv.admin.host, ListenerRole::ADMIN);
+        if (srv.tls.enabled()) adminHttpServer->listenTls(srv.tls);
         adminHttpServer->start();
       }
     }

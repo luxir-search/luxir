@@ -37,9 +37,9 @@ luxir --server.host 0.0.0.0 --tls.cert server.pem --tls.key server.key
 ```
 
 `--tls.cert` (a PEM chain, leaf first) and `--tls.key` turn on TLS for all
-four listeners. Plaintext connections to a TLS listener fail. The gRPC
-listeners watch the two files and pick up a renewed certificate within ten
-minutes; the HTTP listeners load them at startup.
+four listeners. Plaintext connections to a TLS listener fail. Every listener
+reads the files again and picks up a renewed certificate within ten minutes,
+without a restart; open connections are not interrupted.
 
 | Option | Default | Purpose |
 |---|---|---|

@@ -13,6 +13,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl/context.hpp>
+#include "luxir/LuxirConfig.h"
 #include "LuxirNode.h"
 #include "ListenerRole.h"
 #include "luxir/util/ReservedHandler.h"
@@ -66,6 +67,11 @@ public:
     role = listenerRole;
     tls = std::move(tlsContext);
   }
+  // Before start(): serve TLS from config's files and read them again every
+  // interval, so a renewed certificate is picked up without a restart.
+  // Connections already open keep the context they started with. Files that do
+  // not load keep the previous context. Throws if they do not load now.
+  void listenTls(const TlsConfig& config, std::chrono::milliseconds interval = std::chrono::minutes(10));
   ListenerRole getRole() const { return role; }
 
   // Stop accepting, drain in-flight work, and join workers.  Idempotent.
@@ -89,6 +95,12 @@ private:
   std::string host = "127.0.0.1";
   ListenerRole role = ListenerRole::ALL;
   std::shared_ptr<boost::asio::ssl::context> tls;
+  // Set by listenTls(). After start() these and tls belong to the accept thread.
+  std::optional<TlsConfig> tlsConfig;
+  std::chrono::milliseconds tlsInterval{};
+  std::string tlsFiles;  // the contents tls was loaded from
+  std::optional<boost::asio::steady_timer> tlsTimer;
+  void armTlsReload();
   int64_t streamBufferBytes_;
   std::chrono::milliseconds shardIdlePeriod;
   int port_ = 0;
