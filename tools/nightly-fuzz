@@ -26,7 +26,7 @@ if [[ ${1:-} == --run ]]; then
   log=$output/logs/$target.log
   mkdir -p "$corpus" "$crashes"
   if [[ -n $seed && -d $seed/$target ]]; then
-    cp -r "$seed/$target/." "$corpus/"
+    cp -R "$seed/$target/." "$corpus/"
   fi
   status=0
   # The first directory receives new inputs; the checked-in seeds are read only.
@@ -37,7 +37,7 @@ if [[ ${1:-} == --run ]]; then
   merged=$output/merge/$target
   mkdir -p "$merged"
   if "build/clang-fuzz/bin/fuzz_$target" -merge=1 -timeout=30 -rss_limit_mb=2560 \
-      "$merged" "$corpus" >> "$log" 2>&1; then
+      -artifact_prefix="$crashes/" "$merged" "$corpus" >> "$log" 2>&1; then
     rm -rf "$corpus" && mv "$merged" "$corpus"
   fi
   echo "$status" > "$output/logs/$target.status"
@@ -53,7 +53,7 @@ if [[ -n $seed ]]; then
   # The container sees only the checkout; stage the seeds inside it.
   mkdir -p build/nightly
   rm -rf build/nightly/fuzz-seed
-  [[ ! -d $seed ]] || cp -r "$seed" build/nightly/fuzz-seed
+  [[ ! -d $seed ]] || cp -R "$seed" build/nightly/fuzz-seed
   seed=build/nightly/fuzz-seed
 fi
 mkdir -p "$output/logs"
@@ -68,7 +68,7 @@ image=luxir-fuzz:nightly
 context=$(mktemp -d)
 trap 'rm -rf "$context"' EXIT
 mkdir -p "$context/deps" "$context/tools"
-cp -r deps/make_deps.sh deps/fetch_sources.sh deps/vcpkg.json deps/vcpkg-configuration.json \
+cp -R deps/make_deps.sh deps/fetch_sources.sh deps/vcpkg.json deps/vcpkg-configuration.json \
   deps/ports deps/triplets deps/uni-algo "$context/deps/"
 cp tools/build-jobs "$context/tools/"
 # The wrappers point clang at the image's GCC, so it compiles against the
@@ -86,6 +86,11 @@ RUN for tool in clang clang++; do \
       printf '#!/bin/sh\nexec /usr/lib/llvm-18/bin/%s --gcc-toolchain=/opt/gcc "$@"\n' "$tool" > "/usr/local/bin/$tool-18" \
       && chmod +x "/usr/local/bin/$tool-18"; \
     done
+# Fail here, not after the dependency build, when this clang cannot compile the
+# tree's C++ against the image's libstdc++.
+RUN printf '%s\n' '#include <optional>' '#include <stdfloat>' '#include <vector>' 'std::float16_t probe;' \
+      'int main() { return (int)std::vector<std::optional<int>>().size(); }' > /tmp/probe.cpp \
+    && clang++-18 -std=c++26 -fsyntax-only /tmp/probe.cpp && rm /tmp/probe.cpp
 COPY deps /opt/luxir-fuzz/deps
 COPY tools /opt/luxir-fuzz/tools
 ARG BUILD_JOBS
@@ -125,8 +130,9 @@ failed=0
   for target in "${targets[@]}"; do
     status=$(cat "$output/logs/$target.status" 2>/dev/null || echo missing)
     runs=$(sed -n 's/^stat::number_of_executed_units: *//p' "$output/logs/$target.log" 2>/dev/null | tail -1)
-    inputs=$(find "$output/corpus/$target" -type f 2>/dev/null | wc -l)
-    findings=$(find "$output/crashes/$target" -type f 2>/dev/null | wc -l)
+    # A target that never started has neither directory; pipefail must not end the summary.
+    inputs=$({ find "$output/corpus/$target" -type f 2>/dev/null || true; } | wc -l)
+    findings=$({ find "$output/crashes/$target" -type f 2>/dev/null || true; } | wc -l)
     if [[ $status == 0 && $findings == 0 ]]; then
       result=pass
     else

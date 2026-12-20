@@ -106,9 +106,11 @@ jobs:
   # corpus is carried from one night to the next as the fuzz-corpus artifact;
   # crash inputs and logs upload as fuzz-results. Neither name matches
   # nightly-*, and publish does not wait for this job.
+  # Off unless the repository variable NIGHTLY_FUZZ is 'true': clang cannot
+  # build the tree yet (docs/dev/fuzzing.md), so the job could only fail.
   fuzz:
     needs: plan
-    if: needs.plan.outputs.build == 'true'
+    if: needs.plan.outputs.build == 'true' && vars.NIGHTLY_FUZZ == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     permissions:
@@ -149,6 +151,7 @@ jobs:
           name: fuzz-corpus
           path: build/nightly/fuzz/corpus/
           if-no-files-found: ignore
+          overwrite: true # A rerun of this job replaces its earlier attempt's artifact.
           retention-days: 30
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
@@ -158,6 +161,7 @@ jobs:
             build/nightly/fuzz/
             !build/nightly/fuzz/corpus/
           if-no-files-found: warn
+          overwrite: true
           retention-days: 14
 
   # Add future platform build jobs to needs. Publishes whichever legs succeeded,

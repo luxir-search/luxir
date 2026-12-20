@@ -49,6 +49,12 @@ mkdir -p /tmp/fuzz-expr
 ./build/clang-fuzz/bin/fuzz_expr /tmp/fuzz-expr fuzz/corpus/expr -max_total_time=600
 ```
 
+This build does not work yet. clang-18 cannot compile C++26 against GCC 16's
+libstdc++ (`<optional>` needs `reference_constructs_from_temporary_v`), and no
+clang through 22 provides the `std::float16_t` that `util/Binary16.h` and
+`codec/VectorCodec.h` use. Until the tree builds with a clang, the corpus
+replay above is the only fuzz coverage.
+
 The first directory collects new inputs; later ones are read-only seeds. A
 crash writes `crash-<sha1>` to the working directory. Reproduce it by passing
 the file alone, and once it is fixed, add a minimized copy
@@ -58,6 +64,9 @@ keeps checking it.
 ## Nightly
 
 The `fuzz` job of the `Nightly binaries` workflow runs `tools/nightly-fuzz`.
+It is off unless the repository variable `NIGHTLY_FUZZ` is `true`: turn it on
+once the `clang-fuzz` preset builds (see above). The script checks that first,
+so it fails within minutes instead of after the dependency build.
 It builds clang-18 and the clang-asan dependencies into a local image on top
 of the amd64 dependency image, builds every `fuzz_<target>` with the
 `clang-fuzz` preset, and runs each target for `FUZZ_SECONDS` (600), one per
