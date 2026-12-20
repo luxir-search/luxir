@@ -191,6 +191,8 @@ public:
     struct Norms {
       const double* lengths;
       const uint8_t* flat = nullptr;
+      // Docid-addressed CONSTANT or PACKED (NormsReader::isByDoc).
+      const NormsReader* byDoc = nullptr;
       NormsReader::Iterator* sparse = nullptr;
       screaming::BitSet::Iterator* presence = nullptr;
     };
@@ -247,6 +249,7 @@ public:
     // A document without the field reads as code 0, which decodes to length 0.
     static uint8_t codeAt(Norms& n, int32_t target) {
       if (n.flat != nullptr) return n.flat[target];
+      if (n.byDoc != nullptr) return n.byDoc->byDocValue(target);
       if (n.sparse != nullptr) {
         if (n.sparse->docId() < target) n.sparse->advance(target);
         return n.sparse->docId() == target ? n.sparse->value() : 0;
@@ -297,6 +300,11 @@ public:
     LUXIR_INLINE static void gatherCodes(Norms& n, const int32_t* docs, int32_t count, F&& f) {
       if (n.flat != nullptr) {
         for (int32_t i = 0; i < count; i++) f(i, n.flat[docs[i]]);
+      } else if (n.byDoc != nullptr) {
+        // One decode of the batch, then plain bytes as for flat norms.
+        uint8_t codes[BATCH];
+        n.byDoc->byDocValues(docs, count, codes);
+        for (int32_t i = 0; i < count; i++) f(i, codes[i]);
       } else {
         for (int32_t i = 0; i < count; i++) f(i, codeAt(n, docs[i]));
       }
@@ -666,6 +674,8 @@ public:
         const double* lengths = normTables->lengths + i * 256;
         if (reader->isFlat()) {
           norms[numNorms++] = {.lengths = lengths, .flat = reader->flatBase()};
+        } else if (reader->isByDoc()) {
+          norms[numNorms++] = {.lengths = lengths, .byDoc = reader};
         } else {
           norms[numNorms++] = {.lengths = lengths, .sparse = targetPool.make<NormsReader::Iterator>(*reader)};
         }

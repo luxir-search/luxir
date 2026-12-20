@@ -399,6 +399,10 @@ public:
     // simScorer is absent when scores are not needed; score() is then 0.
     std::optional<luxir::NormsReader::Iterator> normsIter;
     const uint8_t* flatNormsBase = nullptr;
+    // CONSTANT or docid-addressed PACKED norms: O(1) by docid, no iterator.
+    // CONSTANT also caches its byte in constantNorm (-1 otherwise).
+    const luxir::NormsReader* byDocNorms = nullptr;
+    int32_t constantNorm = -1;
     const luxir::Similarity::TermScorer* simScorer;
     ImpactsIndex impacts;
     float minCompetitiveScore = 0.0f;
@@ -435,6 +439,12 @@ public:
       if (normsReader != nullptr) {
         normsIter.emplace(*normsReader);
         flatNormsBase = normsReader->flatBase();
+        if (normsReader->isConstant()) {
+          byDocNorms = normsReader;
+          constantNorm = normsReader->constantValue();
+        } else if (normsReader->isPackedByDoc()) {
+          byDocNorms = normsReader;
+        }
       }
       competitiveBound = std::numeric_limits<float>::infinity();
     }
@@ -606,6 +616,12 @@ public:
       // equivalence the block path (fillScoresFromSpans) already relies on.
       if (flatNormsBase != nullptr) {
         return flatNormsBase[doc];
+      }
+      if (constantNorm >= 0) {
+        return constantNorm;
+      }
+      if (byDocNorms != nullptr) {
+        return byDocNorms->packedByDocValue(doc);
       }
       if (normsIter) {
         [[maybe_unused]] int32_t normDoc = normsIter->advance(doc);
@@ -810,6 +826,17 @@ public:
       }
       if (simScorer->isFeature()) {
         simScorer->feature().scoreBlock(freqs, boost, scores, count);
+        return;
+      }
+      if (byDocNorms != nullptr) {
+        assert(count <= Postings::DOCS_BLOCK_SIZE);
+        uint8_t normBuf[Postings::DOCS_BLOCK_SIZE];
+        if (constantNorm >= 0) {
+          std::fill(normBuf, normBuf + count, (uint8_t) constantNorm);
+        } else {
+          byDocNorms->byDocValues(docs, count, normBuf);
+        }
+        simScorer->bm25().scoreBlock(freqs, normBuf, boost, scores, count);
         return;
       }
       for (int32_t i = 0; i < count; i++) {
