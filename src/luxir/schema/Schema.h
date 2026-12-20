@@ -23,6 +23,7 @@
 namespace luxir {
 
 class MergePolicySpec;
+class SegmentOverlaySpec;
 
 // A user error in a schema definition (unknown parent, bad analyzer name,
 // reserved-field violation, ...): INVALID_REQUEST / invalid_schema.
@@ -90,6 +91,12 @@ public:
   // The authored merge_policy selection. Null selects the default policy.
   // The writer builds its policy from this spec.
   std::shared_ptr<const MergePolicySpec> mergePolicy;
+  // SchemaDef.segment_overlays whose kind is registered, by name. Merges build
+  // them for their outputs.
+  std::vector<std::shared_ptr<const SegmentOverlaySpec>> segmentOverlays;
+  // Manifest names ("<kind>.<name>") of stored overlays whose kind is not
+  // registered: nothing builds them, and commits keep the ones already built.
+  std::vector<std::string> unavailableOverlays;
   // Nonfatal notes from the schema update that produced this schema, for its
   // response (code, message); not persisted.
   std::vector<std::pair<std::string, std::string>> updateWarnings;
