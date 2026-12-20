@@ -14,6 +14,7 @@
 #include <ranges>
 #include <span>
 #include <unordered_map>
+#include <utility>
 
 #include <boost/unordered/unordered_flat_map.hpp>
 
@@ -26,6 +27,13 @@ namespace luxir {
 // Query-lifetime state. Canonical CollapsePlan keys identify groups; document
 // units use a singleton (segment, doc). Neither estimates nor repeated members
 // can manufacture distinct witnesses. All variable-sized state is charged.
+//
+// A similarity threshold (minimum, in score space) is a pseudo-witness: it
+// drops every record whose upper endpoint is below it, but it never fills a
+// unit slot. Witnessing itself is unchanged, so the witness floor, the unit
+// count and with them the scan's widening schedule match an unthresholded
+// query; only retention and terminal reads shrink. Upper endpoints bound the
+// exact score outward, so a dropped record cannot pass the final threshold.
 template <bool Groups> class KnnIntervalCollector {
   struct GroupKey {
     std::optional<uint64_t> singleton;
@@ -91,6 +99,7 @@ private:
       boost::unordered_flat_map<uint64_t, Unit*, boost::hash<uint64_t>, std::equal_to<uint64_t>,
           std::pmr::polymorphic_allocator<std::pair<const uint64_t, Unit*>>>>;
   int64_t k;
+  float minimum;
   RequestMemResource resource;
   Units units;
   // Stable slots survive flat-map rehashing; pruned units return their slots.
@@ -100,6 +109,9 @@ private:
   std::mutex mutex;
   std::atomic<float> publishedFloor{NO_FLOOR};
   size_t peak = 0, nextPrune = 64;
+  // Records retained (and exact hits seen) at or above the minimum since the
+  // last takeAdmitted(). Under the mutex; read at round barriers.
+  int64_t admitted = 0;
 
   Unit& unitFor(const auto& key) {
     auto found = units.find(key);
@@ -157,7 +169,7 @@ private:
     }
   }
   void prune() {
-    float floor = floorScore();
+    float floor = retentionFloor();
     std::erase_if(records, [&](const Record& record) {
       bool drop = !record.mandatory && !record.exact
           && record.upper < std::max(floor, record.unit->lower);
@@ -179,12 +191,21 @@ private:
     nextPrune = records.size() + std::max(records.size(), (size_t)64);
   }
 public:
-  KnnIntervalCollector(int64_t k, RequestMemTracker& tracker, std::string_view field)
-      : k(k), resource(tracker, field, "knn interval state"),
+  KnnIntervalCollector(int64_t k, RequestMemTracker& tracker, std::string_view field,
+                       float minimum = NO_FLOOR)
+      : k(k), minimum(minimum), resource(tracker, field, "knn interval state"),
         units(typename Units::allocator_type(&resource)), documents(&resource),
         witnesses(&resource), records(&resource) { assert(k > 0); }
   std::pmr::memory_resource* memoryResource() { return &resource; }
+  // The k-th distinct witness's lower endpoint; NO_FLOOR until k units.
   float floorScore() const { return publishedFloor.load(std::memory_order_relaxed); }
+  // What a record's upper endpoint must reach to be retained or read.
+  float retentionFloor() const { return std::max(floorScore(), minimum); }
+  bool hasMinimum() const { return minimum != NO_FLOOR; }
+  int64_t takeAdmitted() {
+    std::lock_guard lock(mutex);
+    return std::exchange(admitted, 0);
+  }
   size_t peakRetained() const { return peak; }
   size_t unitCount() const { return units.size(); }
   std::pmr::vector<Record>& retained() { return records; }
@@ -192,12 +213,15 @@ public:
   // After terminal scoring, before similarity filtering. exactTopK contains
   // the best exact scores of distinct units (documents or canonical groups).
   // Its top k suffice: discarded exact units cannot repair a shortfall here.
-  // No floor exists until k distinct witnesses have been seen.
+  // No floor exists until k distinct witnesses have been seen. Under a
+  // minimum, only witnesses whose lower endpoint reaches it keep records, so
+  // only they vouch for exact units at or above the retention floor.
   int64_t unsupportedFloorShortfall(const auto& exactTopK) const {
-    float floor = floorScore();
-    if (floor == NO_FLOOR) return 0;
+    if ((int64_t)witnesses.size() < k) return 0;
+    float floor = retentionFloor();
+    int64_t vouched = std::ranges::count_if(witnesses, [this](const Unit* unit) { return unit->lower >= minimum; });
     int64_t supported = std::ranges::count_if(exactTopK, [floor](const auto& hit) { return hit.score >= floor; });
-    return std::max((int64_t)0, k - supported);
+    return std::max((int64_t)0, vouched - supported);
   }
 
   void offer(Batch& batch) {
@@ -206,9 +230,10 @@ public:
       if (pending.upper < floorScore()) continue;
       Unit& unit = unitFor(pending.key);
       witness(unit, pending.lower);
-      if (pending.upper >= std::max(floorScore(), unit.lower)) {
+      if (pending.upper >= std::max(retentionFloor(), unit.lower)) {
         records.push_back({pending.hit, pending.upper, &unit});
         unit.references++;
+        admitted++;
         peak = std::max(peak, records.size());
       }
     }
@@ -222,6 +247,7 @@ public:
     Unit& unit = unitFor(key);
     unit.exact.store(std::max(unit.exact.load(std::memory_order_relaxed), hit.score), std::memory_order_relaxed);
     witness(unit, hit.score);
+    if (hit.score >= minimum) admitted++;
   }
   // Only at a round barrier or in the terminal pass.
   void resetBoundedUnits() {
@@ -266,7 +292,7 @@ public:
         std::push_heap(top.begin(), top.end(), std::greater<>{});
       }
     }
-    float floor = floorScore();
+    float floor = retentionFloor();
     if ((int64_t)top.size() == k) {
       // The top-k estimates are biased up by selection, so back the exact
       // floor off by their mean interval half-width (matched measured reads

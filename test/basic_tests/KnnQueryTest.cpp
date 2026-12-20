@@ -4275,6 +4275,35 @@ TEST(KnnIntervalCollectorTest, finalFloorSupport) {
   check.operator()<true>();
 }
 
+// A similarity minimum drops records below it but never fills a witness slot.
+TEST(KnnIntervalCollectorTest, minimumDropsRecordsNotWitnesses) {
+  RequestMemTracker tracker(0);
+  KnnIntervalCollector<false> collector(2, tracker, "v", 12.0f);
+  auto* resource = collector.memoryResource();
+  KnnIntervalCollector<false>::Batch batch(resource);
+  batch.emplace_back(VectorEngineHit{10, 0, 0}, 9, 11, (uint64_t)1, resource);
+  batch.emplace_back(VectorEngineHit{11, 0, 1}, 10, 11.5f, (uint64_t)2, resource);
+  collector.offer(batch);
+  EXPECT_EQ(9, collector.floorScore());
+  EXPECT_EQ(12, collector.retentionFloor());
+  EXPECT_TRUE(collector.retained().empty());
+  EXPECT_EQ(2u, collector.unitCount());
+  EXPECT_EQ(0, collector.takeAdmitted());
+  batch.emplace_back(VectorEngineHit{13, 0, 2}, 12.5f, 14, (uint64_t)3, resource);
+  collector.offer(batch);
+  EXPECT_EQ(10, collector.floorScore());
+  EXPECT_EQ(1u, collector.retained().size());
+  EXPECT_EQ(1, collector.takeAdmitted());
+  // Only the witness at or above the minimum vouches for an exact unit.
+  std::vector<VectorEngineHit> exact{{13, 0, 2}};
+  EXPECT_EQ(0, collector.unsupportedFloorShortfall(exact));
+  exact.clear();
+  EXPECT_EQ(1, collector.unsupportedFloorShortfall(exact));
+  collector.offerExact({12, 0, 4}, (uint64_t)4);
+  EXPECT_EQ(1, collector.takeAdmitted());
+  EXPECT_EQ(12, collector.floorScore());
+}
+
 TEST_F(KnnQueryTest, intervalWitnessesCountDocumentsNotValues) {
   ForceIvfGuard forceIvf;
   IvfTestGuard ivf;
@@ -4363,6 +4392,81 @@ TEST_F(KnnQueryTest, intervalBreadthCarriesWitnessesWithoutRescanningLists) {
         diagnostics += note == "query_unsupported_floors=0; query_unsupported_floor_shortfall=0";
     EXPECT_EQ(1, diagnostics);
   }
+}
+
+// A similarity threshold seeds interval retention: the result is the
+// unthresholded top k cut at the threshold, with fewer retained records and
+// terminal reads, and no more rounds. An unreachable IP or cosine threshold
+// retains and reads nothing.
+TEST_F(KnnQueryTest, similarityThresholdPrunesIntervalRecords) {
+  ForceIvfGuard forceIvf;
+  IvfTestGuard ivf;
+  CollectionHelper h("main");
+  int64_t baseRetained = 0, cutRetained = 0, baseReads = 0, cutReads = 0;
+  for (auto metric : {api::VectorMetric::L2, api::VectorMetric::IP, api::VectorMetric::COSINE}) {
+    for (bool multi : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "metric=" << (int)metric << " multi=" << multi);
+      h.clear();
+      const char* field = multi ? "emb_vs" : "embedding_v";
+      if (multi) installMultiVecSchema(h.collection(), metric, rabitqAnn(16, 4), 8);
+      else installVecSchema(h.collection(), metric, rabitqAnn(16, 4), 8);
+      std::mt19937 rng(11);
+      std::normal_distribution<float> gauss;
+      auto gaussVec = [&]() {
+        std::vector<float> v(8);
+        for (auto& x : v) x = gauss(rng);
+        return v;
+      };
+      std::vector<Doc> docs;
+      for (int i = 0; i < 1024; i++) {
+        if (multi) docs.push_back(flatdoc("id", std::to_string(i), field,
+            std::vector<std::vector<float>>{gaussVec(), gaussVec()}));
+        else docs.push_back(flatdoc("id", std::to_string(i), field, gaussVec()));
+      }
+      h.indexAll(docs);
+      h.commit({"*"});
+      std::vector<float> query = gaussVec();
+      struct Run { std::vector<std::string> ids; std::vector<float> scores; int64_t retained, reads, rounds; };
+      auto run = [&](std::optional<float> similarity) {
+        KnnQuery::Stats stats;
+        SearchOverridesGuard counters(KnnQuery::statsForTests);
+        KnnQuery::statsForTests = &stats;
+        auto req = localReq(h.getSearchEngine());
+        auto& cur = req->collection("main").topDocs("q");
+        cur.getScores().countLimit().fields({"id"});
+        cur.rawQuery() = qb::knn(cur.mr(), field, std::span<const float>(query), 10, 0, false, 0, 0, similarity);
+        req->execute();
+        EXPECT_OK(req);
+        return Run{resultIds(*req), resultScores(*req), stats.retainedTerminal.load(),
+                   stats.terminalReads.load(), stats.rounds.load()};
+      };
+      auto base = run(std::nullopt);
+      ASSERT_EQ(10u, base.ids.size());
+      ASSERT_EQ(10u, base.scores.size());
+      ASSERT_GT(base.scores[4], base.scores[5]);
+      // A threshold between the 5th and 6th scores, in the metric's space.
+      float score = (base.scores[4] + base.scores[5]) / 2;
+      float similarity = metric == api::VectorMetric::L2 ? std::sqrt(1.0f / score - 1.0f) : score;
+      auto cut = run(similarity);
+      EXPECT_EQ(std::vector<std::string>(base.ids.begin(), base.ids.begin() + 5), cut.ids);
+      EXPECT_EQ(std::vector<float>(base.scores.begin(), base.scores.begin() + 5), cut.scores);
+      EXPECT_LE(cut.retained, base.retained);
+      EXPECT_LE(cut.rounds, base.rounds);
+      baseRetained += base.retained; cutRetained += cut.retained;
+      baseReads += base.reads; cutReads += cut.reads;
+
+      auto none = run(metric == api::VectorMetric::L2 ? 0.0f : 1.0e6f);
+      EXPECT_TRUE(none.ids.empty());
+      EXPECT_LE(none.rounds, base.rounds);
+      if (metric != api::VectorMetric::L2) {
+        // L2 upper scores clamp to 1, which a zero distance threshold reaches.
+        EXPECT_EQ(0, none.retained);
+        EXPECT_EQ(0, none.reads);
+      }
+    }
+  }
+  EXPECT_LT(cutRetained, baseRetained);
+  EXPECT_LT(cutReads, baseReads);
 }
 
 // An approximate engine (the PQ shape: scores bucketed, order inverted within

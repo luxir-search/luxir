@@ -1421,7 +1421,11 @@ public:
       int64_t kDocs = query.getK();
       int64_t allEligibleDocs = 0, boundedEligibleDocs = 0;
       bool boundedEngine = false;
-      KnnIntervalCollector<Groups> intervals(kDocs, context.planningContext().memoryTracker, query.getField());
+      // The similarity threshold seeds interval retention (see the collector).
+      // The bounded cut keeps its own floor: PQ and refined RaBitQ estimates
+      // are not bounds, so a threshold on them could drop a passing row.
+      KnnIntervalCollector<Groups> intervals(kDocs, context.planningContext().memoryTracker, query.getField(),
+                                             query.similarityScoreFloor());
       std::vector<EngineSlot<Groups, Owned>> slots;
       slots.reserve(numSegs);
       bool intervalEngine = false;
@@ -1946,7 +1950,14 @@ public:
           if (key) intervals.observeBounded(*key);
         }
         intervals.compact();
-        bool unitsFilled = intervals.unitCount() >= (size_t)unitTarget;
+        // Under a similarity threshold, a round that examined eligible vectors
+        // and admitted none that can reach it ends the search for more units:
+        // anything further out would be dropped by the threshold. Bounded
+        // estimates are not bounds, so a bounded slot keeps the unit rule.
+        int64_t admitted = intervals.takeAdmitted();
+        bool unitsFilled = intervals.unitCount() >= (size_t)unitTarget
+            || (intervals.hasMinimum() && intervalEngine && !boundedEngine && admitted == 0
+                && result.work.newListSelectorPasses > 0);
         // Independent filters fluctuate around f*E. Two sqrt(target) is
         // conservative binomial slack; keep tiny/full-coverage targets exact.
         double slack = targetExamined >= 64 && initialFraction < 1
@@ -2142,14 +2153,17 @@ public:
         }
       }
 
+      // Interval retention drops values below the similarity threshold before
+      // the exact rescore, so a short list there is the threshold's doing.
+      bool thresholdPruned = intervalEngine && query.getSimilarity().has_value();
       if constexpr (Groups) {
         candidatesExhausted &= !groupPool->truncated && selectedLimit >= kDocs;
-        if ((int64_t)docHits.size() < kDocs && ctx.warnings) {
+        if ((int64_t)docHits.size() < kDocs && ctx.warnings && !thresholdPruned) {
           ctx.warnings->warnOnce("knn_group_underfill", std::format(
               "field '{}': returned {} of k={} groups; candidates_exhausted={}",
               query.field, docHits.size(), kDocs, candidatesExhausted));
         }
-      } else if ((int64_t)docHits.size() < std::min(kDocs, allEligibleDocs) && ctx.warnings) {
+      } else if ((int64_t)docHits.size() < std::min(kDocs, allEligibleDocs) && ctx.warnings && !thresholdPruned) {
         // Check before the similarity threshold, which may drop hits by design.
         ctx.warnings->warnOnce("knn_underfill", std::format(
             "field '{}': returned {} of k={} docs; eligible_docs={}; nprobe_pinned={}",

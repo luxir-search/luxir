@@ -958,7 +958,26 @@ stored values.
 Before similarity filtering, a diagnostic reports an unsupported floor and
 its distinct-unit shortfall when fewer than k exact units reach the final
 witness floor; it changes no selection behavior and does not detect every
-invalid interval.
+invalid interval. Under a similarity threshold only the witnesses whose lower
+endpoint reaches it vouch for exact units, at or above the larger of the two.
+
+A `similarity` threshold seeds interval retention. Its score-space floor is a
+pseudo-witness: a value is retained, and later read, only while its upper
+endpoint reaches the larger of the witness floor and the threshold, but the
+threshold never fills one of the k unit slots. Upper endpoints bound the exact
+score outward, so a dropped value could not have passed the final filter, and
+results match the unthresholded top k cut at the threshold. Witnessing is
+unchanged (values below the threshold still raise unit lower endpoints and the
+witness heap), so the unit count, the witness floor and the scan gate keep the
+unthresholded schedule; the saving is in retained records and terminal reads,
+whose prediction for completion pricing uses the same floor. One widening rule
+changes: on interval-only queries, a round that examined eligible vectors and
+retained none at or above the threshold (counting exact column hits that reach
+it) satisfies the unit obligation, so an unreachable threshold ends after one
+round instead of widening for k units the threshold would drop. The bounded cut
+and exact column slots are not seeded: PQ and refined RaBitQ estimates are not
+bounds, and exact hits are cheap to keep but feed the witness heap that drives
+widening.
 
 There is no interval retention cap. `RequestMemResource` charges records,
 canonical unit keys, witness heaps, pending batches and terminal selection
