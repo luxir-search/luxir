@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <format>
 #include <string>
 #include <vector>
@@ -158,9 +159,11 @@ TEST(NumericRangeReadTest, ColdRangeReadsAllSegmentsInOneRound) {
         ASSERT_TRUE(cold->ok()) << cold->errorMsg();
         EXPECT_EQ(expected->getMatchCount(), cold->getMatchCount());
         auto after = readsOf(*counts);
-        // Alone, one round whatever the number of segments; with a term, none beyond the term's own.
+        // Alone, one round whatever the number of segments. With a term, the parts wait for the
+        // term's proof: they share the term's postings round when one misses, else take the one
+        // round after the dictionary.
         EXPECT_EQ(term ? 0 : 1, SkipStats::numericPartRounds);
-        EXPECT_EQ(term ? baseline : 1, after.rounds - before.rounds);
+        EXPECT_EQ(term ? std::max<uint64_t>(baseline, 2) : 1, after.rounds - before.rounds);
         EXPECT_GT(after.sources, before.sources);
 
         auto warm = rangeRequest(collection, cached, term);

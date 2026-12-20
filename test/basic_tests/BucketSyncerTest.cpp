@@ -1271,7 +1271,7 @@ TEST_F(BucketCatalogTest, SourceFileReturnsAcrossTheMergeGap) {
   clock = time.clock();
   config.bucket_sync.retention_ms = 100;
   open();
-  ASSERT_TRUE(inSync(*writer));
+  ASSERT_TRUE(inSync(*writer)) << writer->getBucketSyncer()->status().state;
   CollectionHelper helper(*writer);
   auto iw = helper.getIndexWriter();
   auto tip = snapshot("main");

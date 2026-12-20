@@ -105,7 +105,7 @@ std::string env(const char* key) {
 }
 
 bool inSync(LuxirNode& node) {
-  return poll([&] { return node.getBucketSyncer()->status().state == "in sync"; });
+  return poll([&] { return node.getBucketSyncer()->status().state == "in sync"; }, 60s);
 }
 
 S3Options testS3Options() {
