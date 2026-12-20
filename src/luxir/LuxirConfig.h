@@ -395,6 +395,27 @@ struct SearchConfig {
   int64_t multiterm_max_postings = 0;
   // Pattern-only minimum literal prefix for unbounded prefix/wildcard/regex.
   int32_t multiterm_min_prefix_length = 0;
+
+  // Node-wide search admission (SearchAdmission). Every dispatched search
+  // takes a slot before it runs, inline on an HTTP shard or on a worker.
+  // Searches running at once on the node; 0 = auto: server.workers.
+  int max_running = 0;
+  // Of those, searches of one collection, so long searches on one collection
+  // leave a worker for the rest. 0 = auto: max_running less one, at least one,
+  // holding only while another collection has a search running or queued; a
+  // value set here always holds.
+  int max_running_per_collection = 0;
+  // Of those, searches of collections on remote storage (Directory::REMOTE),
+  // which hold a worker while their reads wait on the network; 0 = auto: half
+  // of max_running, at least one.
+  int max_running_remote = 0;
+  // Searches waiting for a slot, node-wide, in per-collection FIFOs served
+  // round robin. One more is refused with RESOURCE_EXHAUSTED (HTTP 429).
+  // -1 = auto: 8 x server.workers; 0 = refuse whenever no slot is free.
+  int max_queued = -1;
+  // Milliseconds a search may wait for a slot (queue time only, never
+  // execution) before it is refused with RESOURCE_EXHAUSTED. 0 = unbounded.
+  int64_t max_queue_ms = 5000;
 };
 
 struct KnnConfig {

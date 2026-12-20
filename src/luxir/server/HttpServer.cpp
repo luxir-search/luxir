@@ -4888,7 +4888,8 @@ private:
   // to this connection's shard, not invoked: an already-drained park must not
   // recurse into produce(), and running production here keeps a default-lane
   // request on the thread that owns it (max_parallel=-1 re-enters the arena
-  // here and 1 re-enqueues - see HttpSearchRequest::resumeWhenDrained).
+  // here and an offloaded request re-enqueues - see
+  // HttpSearchRequest::resumeWhenDrained).
   // Must not throw: it runs inside io handlers (ioc->run() has no catch), and
   // a lost waiter strands its request forever - so a post allocation failure
   // falls back to running the resume inline.
@@ -5208,14 +5209,17 @@ void HttpSearchRequest::failDelivery() noexcept {
 }
 
 void HttpSearchRequest::resumeWhenDrained(std::function<void()> resume) {
-  if (maxParallel == 1) {
-    // The request opted its query work off the io plane (max_parallel=1),
-    // so resumed production belongs on the arena too.  The wrapper runs on
-    // the shard (see maybeFireDrainWaiters) and must not throw: fall back to
-    // producing inline rather than stranding the stream.
+  if (offloaded) {
+    // The query work left the io plane (max_parallel=1, an admission wait, a
+    // commit wait, or a collection on remote storage), so resumed production
+    // belongs on the arena too, isolated like the search itself.  The wrapper
+    // runs on the shard (see maybeFireDrainWaiters) and must not throw: fall
+    // back to producing inline rather than stranding the stream.
     resume = [&node = session->node(), resume = std::move(resume)] {
       try {
-        node.getTaskArena().enqueue(resume);
+        node.getTaskArena().enqueue([resume] {  // copies; resume stays valid if this throws
+          oneapi::tbb::this_task_arena::isolate(resume);
+        });
       } catch (...) {
         if (resume) resume();
       }

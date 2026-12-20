@@ -216,7 +216,8 @@ TEST_F(StatsMetricsTest, EveryNumericFieldIsRenderedOrJsonOnly) {
       {"collections.shards.index.commit_phases.cleanup_us", 1e6},
       {"collections.shards.index.commit_phases.max_us", 1e6},
       {"memory.range_cache.drain_ns", 1e9},
-      {"scrub.last_pass_end", 1e3}, {"unclean_exit.last_sample", 1e3}};
+      {"scrub.last_pass_end", 1e3}, {"unclean_exit.last_sample", 1e3},
+      {"service.search_admission.max_queue_ms", 1e3}};
   auto rendered = renderedNumbers(renderPrometheus(response));
   std::string json;
   ASSERT_TRUE(api::write_json(response, json));

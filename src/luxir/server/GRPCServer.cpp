@@ -765,7 +765,7 @@ public:
 
   static void enqueueResume(oneapi::tbb::task_arena& arena, std::function<void()> resume) {
     try {
-      // Isolated like the search itself (SearchEngine::enqueueSubmit): a
+      // Isolated like the search itself (SearchEngine::enqueueRun): a
       // parallel emitter's batch waits help only with its own tasks.
       arena.enqueue([resume] {  // copies; resume stays valid if this throws
         oneapi::tbb::this_task_arena::isolate(resume);

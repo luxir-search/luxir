@@ -97,6 +97,9 @@ One request contains:
   `--search.fanout-grain-us` (default 50 us); `-1` pins `0` to serial execution.
   `--search.fanout-sibling-grain-us` sets the minimum share with only idle SMT
   siblings (default 1000 us); `-1` disables publication in that tier.
+  Every search first takes a node-wide admission slot
+  ([Search admission](operations.md#search-admission)); while the node is
+  crowded, `-1` fans out adaptively like `0`.
 
 Cancelling a call, letting its deadline pass or stopping the server stops the
 call's searches and ends their waits for cold storage reads. Another search that
@@ -219,6 +222,12 @@ error in-band in `SearchResponse.error` (kind `RESOURCE_EXHAUSTED`), as does
 a search that would pass the node-wide query memory ceiling
 (`node_request_memory_exceeded`). Both codes are transient: retry with
 backoff.
+
+A search refused by admission (all slots busy and the queue full, or a wait
+past `--search.max-queue-ms`) ends with `SearchResponse.error` of kind
+`RESOURCE_EXHAUSTED` and code `search_queue_full` or `search_queue_timeout`,
+on the stream like any other search failure; the call stays open. It did no
+work, so the client may retry after a short backoff.
 
 ## Packed request flags
 
