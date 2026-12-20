@@ -106,7 +106,7 @@ function(luxir_line_tables_only target)
   if(NOT LUXIR_FULL_TEST_DEBUG_INFO AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     # A later -g level wins. Only configurations that carry debug info get it.
     target_compile_options(${target} PRIVATE
-      "$<$<OR:$<CONFIG:Debug>,$<CONFIG:RelWithDebInfo>>:-g1>")
+      "$<$<CONFIG:Debug,Release,RelWithDebInfo>:-g1>")
   endif()
 endfunction()
 

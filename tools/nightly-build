@@ -26,7 +26,9 @@ case "$(uname -s)/$(uname -m)/$preset" in
     LUXIR_DEV_IMAGE=$(docker image inspect "$LUXIR_DEV_IMAGE" --format '{{.Id}}')
     export LUXIR_DEV_IMAGE
     runner=(./tools/dev-container)
-    jobs=${BUILD_JOBS:-$(nproc)}
+    # By memory, not one per CPU: the largest generated proto compile needs about
+    # 7.5 GB in a release build.
+    jobs=${BUILD_JOBS:-$(tools/build-jobs 5000)}
     builder=$(python3 -c 'import json,os; print(json.dumps(dict(kind="container", image=os.environ["LUXIR_DEV_IMAGE"])))')
     ;;
   *) echo "Unsupported nightly host/preset" >&2; exit 2 ;;
