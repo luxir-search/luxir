@@ -458,6 +458,10 @@ public:
   // own task only at or above this many pooled candidates; smaller buckets
   // fold inline on the calling thread.  Mutable for tests.
   static inline int64_t rescoreTaskGrainCandidates = 256;
+  // Terminal-rescore CPU prefetch: how many candidates ahead of its read a
+  // row is prefetched, and how many of its leading bytes.
+  static constexpr size_t RESCORE_PREFETCH_DISTANCE = 4;
+  static constexpr int32_t RESCORE_PREFETCH_BYTES = 512;
   // Cached columns: the seed stage advises the max(k, this many) rows the
   // next stage most likely reads.  Mutable for tests.
   static inline int64_t rescoreAdviceRows = 64;
@@ -4358,7 +4362,16 @@ private:
         auto rankAt = [&](int64_t i) { return records[selected[b + (size_t)i]].hit.valueRank; };
         int64_t count = (int64_t)(e - b), reads = 0;
         if (ahead) ahead->probe({rankAt(count / 4), rankAt(count / 2 + count / 4)});
+        // Candidates jump between ranks, out of the hardware prefetcher's
+        // reach, so each read would wait on DRAM even with its row resident.
+        // The loop asks for the row RESCORE_PREFETCH_DISTANCE candidates ahead:
+        // whole for small rows, its first RESCORE_PREFETCH_BYTES for large ones,
+        // whose later lines the hardware prefetcher follows.
         for (size_t i = b; i < e; i++) {
+          if (i + RESCORE_PREFETCH_DISTANCE < e) {
+            column.prefetchRow(records[selected[i + RESCORE_PREFETCH_DISTANCE]].hit.valueRank,
+                               RESCORE_PREFETCH_BYTES);
+          }
           auto& record = records[selected[i]];
           if (!wanted(record)) continue;
           if (ahead) ahead->sparseAt((int64_t)(i - b), count, [&](int64_t pos) { auto rank = rankAt(pos); ahead->queueRows(rank, rank + 1); });

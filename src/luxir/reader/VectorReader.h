@@ -46,14 +46,18 @@ class VectorReader {
   mutable uint32_t singlePins = 0;
   static constexpr uint32_t SINGLE_PINS = 256;
 
-  const char* pinnedRow(int64_t valueRank) const {
+  // Deferred columns: the row inside the views bound, or nullptr.
+  const char* boundRow(int64_t valueRank) const {
     uint64_t offset = rowOffset(valueRank), length = (uint64_t)valueBytes();
     auto it = std::upper_bound(bound.begin(), bound.end(), offset,
         [](uint64_t value, const auto& entry) { return value < entry.first; });
-    if (it != bound.begin()) {
-      auto& [start, view] = *std::prev(it);
-      if (offset + length <= start + view.size()) return view.data() + (offset - start);
-    }
+    if (it == bound.begin()) return nullptr;
+    auto& [start, view] = *std::prev(it);
+    return offset + length <= start + view.size() ? view.data() + (offset - start) : nullptr;
+  }
+
+  const char* pinnedRow(int64_t valueRank) const {
+    if (const char* row = boundRow(valueRank)) return row;
     // Not pinned ahead: one blocking range read.
     if (!singles || ++singlePins >= SINGLE_PINS) resetSingles();
     try {
@@ -187,6 +191,20 @@ public:
   std::string_view rowAtRank(int64_t valueRank) const {
     if (deferred()) return {pinnedRow(valueRank), (size_t)valueBytes()};
     return column.valueAt(valueRank);
+  }
+
+  /// Asks the CPU to load the first `maxBytes` of the row at a global value
+  /// rank into cache, ahead of its rowAtRank(). Makes no read and never
+  /// blocks: a deferred column's row outside the views bound is left to the
+  /// read that needs it, and a mapped row that is not resident is not faulted
+  /// in (the OS read-ahead, see RowReadAhead, covers cold rows).
+  LUXIR_INLINE void prefetchRow(int64_t valueRank, int32_t maxBytes) const {
+    const char* row = deferred() ? boundRow(valueRank) : column.valueAt(valueRank).data();
+    int32_t bytes = std::min(valueBytes(), maxBytes);
+    if (!row || bytes <= 0) return;
+    const char* last = row + bytes - 1;
+    for (const char* p = row; p < last; p += 64) __builtin_prefetch(p);
+    __builtin_prefetch(last);
   }
 
   /// Decodes the vector at a global value rank into out[0..dims()).

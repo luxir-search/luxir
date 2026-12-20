@@ -151,6 +151,30 @@ TEST_F(VectorColTest, singleValuedRoundTrip) {
   }
 }
 
+// prefetchRow is a cache hint only: it reads nothing and leaves every row as
+// it was, whatever byte budget it is given (beyond the row, or none).
+TEST_F(VectorColTest, prefetchRowLeavesRowsUnchanged) {
+  TestIndex testIndex;
+  auto& inverter = testIndex.getInverter();
+  auto& handler = inverter.getIndexHandler("vec_v");
+  std::pmr::monotonic_buffer_resource mr;
+  for (int32_t doc = 0; doc < 3; doc++) {
+    inverter.setDoc(doc);
+    auto val = makeVec(mr, {(float)doc, 1.0f, -2.0f, 0.5f});
+    indexVal(inverter, handler, val);
+  }
+  testIndex.flush();
+  testIndex.initReader();
+  auto& seg = testIndex.reader->segments()[0];
+  VectorReader vr(seg.postingsReader(), *seg.postingsReader().fieldInfo("vec_v"), VectorReader::Values::DEFERRED);
+  for (int64_t rank = 0; rank < vr.numVectors(); rank++) {
+    for (int32_t bytes : {0, 1, vr.valueBytes(), 4096}) vr.prefetchRow(rank, bytes);
+    auto span = vr.vectorAtRank(rank);
+    EXPECT_FLOAT_EQ((float)rank, span[0]);
+    EXPECT_FLOAT_EQ(-2.0f, span[2]);
+  }
+}
+
 // Vector payloads use a staged checkout, separate from the inverter pool and
 // extraRamBytes.
 TEST_F(VectorColTest, payloadUsesStagedCheckout) {
