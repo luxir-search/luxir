@@ -1423,7 +1423,7 @@ void Collections::remove(const CollectionId& key, bool mustExist) {
            (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
 }
 
-void Collections::detach(const CollectionId& key, std::string_view target) {
+void Collections::detach(const CollectionId& key, std::string_view target, bool discard) {
   if (config.bucket_sync.enabled()) throw ReadOnlyError("collection detach is unavailable while bucket sync is configured");
   if (factory->find<ObjectDirFactory>()) throw ReadOnlyError("collection detach is unavailable on a direct bucket writer");
   if (config.read_only || !config.replication.source.empty()) throw ReadOnlyError("cannot detach collections on a read-only node or follower");
@@ -1455,7 +1455,19 @@ void Collections::detach(const CollectionId& key, std::string_view target) {
       LOG_WARN("Detaching '{}' to '{}' without a final commit after writer failure: {}", key.label(), target, *failure);
     } else {
       try { shard->iw->commit(); }
-      catch (...) { commitFailure = std::current_exception(); }
+      catch (const std::exception& e) {
+        if (!discard) {
+          // Keep a writer that can still commit, with its unpublished updates.
+          // One the failure left unable to has nothing to keep it for.
+          if (!shard->iw->getFailureReason()) {
+            shard->iw->resumeAdmission();
+            shard->readOnly.store(false, std::memory_order_release);
+            throw;
+          }
+          commitFailure = std::current_exception();
+        }
+        LOG_WARN("Detaching '{}' to '{}', discarding unpublished updates, the final commit failed: {}", key.label(), target, e.what());
+      }
     }
   }
   try { shard->iw->close(); }
@@ -1481,7 +1493,7 @@ void Collections::detach(const CollectionId& key, std::string_view target) {
   if (commitFailure) std::rethrow_exception(commitFailure);
 }
 
-void Collections::close(const CollectionId& key) {
+void Collections::close(const CollectionId& key, bool discard) {
   if (config.bucket_sync.enabled()) throw ReadOnlyError("collection close is unavailable while bucket sync is configured");
   if (!config.replication.source.empty()) throw ReadOnlyError("cannot close collections on a follower");
   validate(key);
@@ -1504,7 +1516,19 @@ void Collections::close(const CollectionId& key) {
     shard->iw->stopAdmission();
     if (!shard->iw->getFailureReason()) {
       try { shard->iw->commit(); }
-      catch (...) { commitFailure = std::current_exception(); }
+      catch (const std::exception& e) {
+        if (!discard) {
+          // Keep a writer that can still commit, with its unpublished updates.
+          // One the failure left unable to has nothing to keep it for.
+          if (!shard->iw->getFailureReason()) {
+            shard->iw->resumeAdmission();
+            shard->readOnly.store(false, std::memory_order_release);
+            throw;
+          }
+          commitFailure = std::current_exception();
+        }
+        LOG_WARN("Closing '{}', discarding unpublished updates, the final commit failed: {}", key.label(), e.what());
+      }
     }
     try { shard->iw->close(); }
     catch (...) { if (!commitFailure) commitFailure = std::current_exception(); }

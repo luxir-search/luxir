@@ -153,7 +153,7 @@ TEST_F(CollectionOwnershipTest, forceAttachTakesOverTheLastCommitOfAStoppedNode)
   EXPECT_EQ("B", b->collections().catalog().find("c")->node);
 }
 
-TEST_F(CollectionOwnershipTest, failedFinalCommitStillClosesAndHandsOff) {
+TEST_F(CollectionOwnershipTest, failedFinalCommitRefusesDetachAndCloseUnlessDiscarding) {
   startA();
   CollectionHelper c(*a, "c");
   ASSERT_TRUE(c.index(flatdoc("id", "durable"), UpdateMessage::COMMIT).success);
@@ -166,9 +166,33 @@ TEST_F(CollectionOwnershipTest, failedFinalCommitStillClosesAndHandsOff) {
   });
   auto unlisten = scope_guard([] { Signal::unlisten("commitDataSync"); });
   EXPECT_THROW(a->detachCollection("c", "B"), std::runtime_error);
+  EXPECT_THROW(a->closeCollection("c"), std::runtime_error);
+  // Refused whole: still loaded, still owned here, still taking updates.
+  EXPECT_FALSE(writer->isClosed());
+  EXPECT_EQ("A", b->collections().catalog().find("c")->node);
+  ASSERT_TRUE(c.index(flatdoc("id", "after")).success);
+  EXPECT_NO_THROW(a->detachCollection("c", "B", true));
   EXPECT_TRUE(writer->isClosed());
   EXPECT_EQ("B", b->collections().catalog().find("c")->node);
   servedBy([&] { a->getCollection("c"); }, "B");
+  EXPECT_EQ(1, b->attachCollection("c")->getReaderManager().getReader()->liveDocs());
+}
+
+TEST_F(CollectionOwnershipTest, detachAfterARefusedOneCommitsTheKeptUpdates) {
+  startA();
+  CollectionHelper c(*a, "c");
+  ASSERT_TRUE(c.index(flatdoc("id", "buffered")).success);
+  startB();
+  auto writer = c.getIndexWriter();
+  {
+    Signal::listen("commitDataSync", [&](void* source, void*, void*) -> void* {
+      if (source == writer.get()) throw std::runtime_error("injected final commit failure");
+      return nullptr;
+    });
+    auto unlisten = scope_guard([] { Signal::unlisten("commitDataSync"); });
+    EXPECT_THROW(a->detachCollection("c", "B"), std::runtime_error);
+  }
+  a->detachCollection("c", "B");
   EXPECT_EQ(1, b->attachCollection("c")->getReaderManager().getReader()->liveDocs());
 }
 

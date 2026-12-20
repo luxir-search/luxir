@@ -854,7 +854,9 @@ node that owns the collection and refuse another node's incarnation, so a view
 of a new incarnation is closed and attached again. `LuxirNode::closeCollection(id)`
 closes a loaded collection on this node without a handoff: a writer commits
 (unless demoted) and closes, a read-only view just closes, and the catalog
-entry and its assignment stay as they are. A plugin that coordinates ownership
+entry and its assignment stay as they are. When the final commit fails,
+`closeCollection` and `detachCollection` throw and leave the collection loaded
+and taking updates, unless called with `discard` set. A plugin that coordinates ownership
 itself closes on one node and opens on another with `attachCollection(id,
 Collections::Role::WRITER, true)`, which takes the assignment.
 `LuxirNode::reopenCollection(id)` opens a failed collection (or one that failed

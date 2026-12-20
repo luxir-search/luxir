@@ -229,17 +229,21 @@ public:
   // Removes the entry and all storage. Without `mustExist`, an absent entry
   // still removes leftover storage. Refused while a candidate is staged.
   void remove(const CollectionId& id, bool mustExist = true);
-  // Final commit (best effort), close, and hand off the existing incarnation.
+  // Final commit, close, and hand off the existing incarnation.
   // Update requests are refused (ReadOnlyError) from before the final commit,
   // so each is in it or refused whole (IndexWriter::stopAdmission).
-  // A commit failure is thrown after the handoff; assignment failures also unload.
-  void detach(const CollectionId& id, std::string_view target);
-  // Final commit of a writer (best effort, skipped when demoted), close, and
+  // A failed final commit is thrown with nothing changed: the writer stays and
+  // takes updates, unless `discard` drops what it has not published and hands
+  // off anyway. A writer that cannot commit again is handed off regardless:
+  // one that had already failed silently, one this commit failed with the
+  // failure thrown after the handoff. Assignment failures also unload.
+  void detach(const CollectionId& id, std::string_view target, bool discard = false);
+  // Final commit of a writer (skipped when demoted), close, and
   // unload, leaving the catalog entry and its assignment as they are: for a
   // caller that coordinates ownership itself and reopens with attach (force
-  // to take the assignment). A read-only view just closes. A commit failure
-  // is thrown after the unload.
-  void close(const CollectionId& id);
+  // to take the assignment). A read-only view just closes. A failed commit
+  // leaves the collection loaded, and `discard` is as for detach.
+  void close(const CollectionId& id, bool discard = false);
   // Closes the writer of a registered collection after a commit and keeps
   // serving its last snapshot read-only (updates get ReadOnlyError). Every
   // update request is in that commit or refused whole, as for detach and

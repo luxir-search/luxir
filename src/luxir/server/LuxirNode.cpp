@@ -358,12 +358,12 @@ void LuxirNode::deleteCollection(const CollectionId& id) {
   else collections_->remove(id);
 }
 
-void LuxirNode::detachCollection(const CollectionId& id, std::string_view target) {
-  collections_->detach(id, target);
+void LuxirNode::detachCollection(const CollectionId& id, std::string_view target, bool discard) {
+  collections_->detach(id, target, discard);
 }
 
-void LuxirNode::closeCollection(const CollectionId& id) {
-  collections_->close(id);
+void LuxirNode::closeCollection(const CollectionId& id, bool discard) {
+  collections_->close(id, discard);
 }
 
 std::shared_ptr<Collection> LuxirNode::attachCollection(const CollectionId& id, bool force) {

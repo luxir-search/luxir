@@ -560,7 +560,11 @@ Placement code moves a writer between nodes sharing one store with
 and changes the catalog assignment. It does not delete the collection or change
 its incarnation. Concurrent updates are either in the final commit or refused
 with `read_only`; none is acknowledged and then lost. A failed final
-commit is reported after the handoff, so the target can still attach. A writer
+commit refuses the detach: the collection stays loaded and assigned here and
+takes updates again, so the detach can be retried. `detachCollection(id,
+targetNodeId, true)` hands off anyway and discards what was not published. A commit
+failure that leaves the writer unable to commit again does not refuse the detach:
+it hands off and then reports the failure. A writer
 that had already failed (its collection answers "unavailable") skips the final
 commit and detaches successfully, dropping its unpublished updates unless an
 unresolved STATE swap publishes them before the target claims the writer.
@@ -574,7 +578,8 @@ These are writer-node engine hooks; read-only nodes and followers refuse them.
 Nodes with bucket sync configured refuse attach, detach, demote, close and reopen.
 `demoteCollection(id)` instead stops only the writer: it commits, closes, and keeps
 serving reads. `closeCollection(id)` commits, closes and unloads the collection
-on this node and keeps its assignment. A writer that had already failed (its
+on this node and keeps its assignment. A failed commit refuses the close as it
+does a detach, and `closeCollection(id, true)` discards instead. A writer that had already failed (its
 collection answers "unavailable") skips that commit: close drops its
 unpublished updates and succeeds. Afterwards the collection answers
 "unavailable" (closed on this node) here until it is attached again, and a
