@@ -1206,8 +1206,13 @@ an `f16`, `bf16` or `sq8` encoding this measures the approximate index against t
 encoding; to measure the encoding itself, compare against the same vectors
 in an `f32` field.
 
-Results are deterministic. A query run with intra-request parallelism returns
-bit-identical results to a serial run of the same query.
+Exact results (`exact: true`) are deterministic: a parallel run returns the
+same ids and scores as a serial run. Approximate results with the default
+RaBitQ codec are not guaranteed to be. Its confidence pruning checks
+candidates against a bound that parallel scan tasks share, so which tasks have
+published results by the time a list is scanned changes the work done and can,
+rarely, change which near-tie candidates survive. A serial run
+(`max_parallel: 1`) scans in a fixed order and is repeatable.
 
 ## Limits
 

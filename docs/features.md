@@ -416,8 +416,10 @@ Anywhere a query goes, it can be a structured object or an expression string.
 - `similarity` threshold in the metric's own space (maximum L2 distance,
   minimum dot product or cosine), with Elasticsearch `knn.similarity`
   semantics: below-threshold neighbors leave results, counts, and facets.
-- Deterministic: parallel vector search returns bit-identical results to a
-  serial run.
+- Exact vector search returns the same results in parallel and serial runs.
+  Approximate RaBitQ search can, rarely, differ between parallel runs because
+  its confidence pruning shares a bound across scan tasks; `max_parallel: 1`
+  makes it repeatable.
 - Sparse vector fields (`sparse_vector`) accept string keys and uint32 ids
   in one vocabulary. Document weights use binary16 precision. The `sparse`
   query scores by dot product, and `rank_feature` by a saturation, log or
