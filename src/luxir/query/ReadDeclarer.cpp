@@ -19,7 +19,6 @@ bool undeclaredKind(QueryKind kind) {
     case QueryKind::FUZZY:
     case QueryKind::AUTOMATON:
     case QueryKind::KNN:
-    case QueryKind::EXISTS:
     case QueryKind::GEO_BOX:
     case QueryKind::GEO_DISTANCE:
     case QueryKind::GEO_POLYGON:

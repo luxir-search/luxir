@@ -10,6 +10,7 @@
 #include "AllQuery.h"
 #include "Query.h"
 #include "luxir/reader/DocsReader.h"
+#include "luxir/reader/SharedPartRound.h"
 #include "CatalogPredicates.h"
 
 namespace luxir {
@@ -50,6 +51,9 @@ public:
   }
 
   class Weight;
+
+  void declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
+                    float multiplier) const override;
 
   Weight* createWeight(Context& context, int32_t flags,
                        float multiplier = 1.0f) override;
@@ -105,6 +109,36 @@ public:
     ExistsQuery& query;
     IndexReader::FieldSegments segInfos;
     float constantScore;
+    // Cached base images only (null elsewhere): the docs bitmaps of the
+    // segments execution visits, read in one shared round.
+    IndexReader* cachedView = nullptr;
+    Context::ConsumerSegments cachedConsumers;
+    OnceFlag cachedBitmapsBound;
+
+    // Waits until the root's proof settles which segments execution visits,
+    // so a pruned segment reads nothing.
+    void bindCachedBitmaps() {
+      if (!cachedConsumers.settled()) return;
+      callOnce(cachedBitmapsBound, [this] {
+        if (auto* caller = currentReadFrame.caller) caller->check();
+        auto* scope = currentReadScope();
+        if (!scope) return;
+        try {
+          SharedPartRound round(*scope);
+          for (auto& segment : cachedView->segments()) {
+            if (!cachedConsumers.includes((size_t)segment.ord)) continue;
+            const auto* info = segmentInfo(segment);
+            if (!info || info->docsWithField == segment.maxDoc()) continue;
+            round.add(segment.postingsReader().core(), info->docsBitmap(), PartKind::DOCS_BITMAP);
+          }
+          if (round.finish()) skipCount(SkipStats::existsPartRounds);
+        } catch (const RequestInterrupted&) {
+          throw;
+        } catch (...) {
+          // Best effort: each scorer still reads its own bitmap on demand.
+        }
+      });
+    }
 
     const DecodedFieldRecord* segmentInfo(IndexReader::Segment& segment) const {
       return segInfos.at((size_t)segment.ord);
@@ -117,6 +151,10 @@ public:
           segInfos(context.topReader.field(query.getField())),
           constantScore(constantScore) {
       traits |= IS_CONSTANT_SCORING;
+      if (context.topReader.hasCachedBaseImages()) {
+        cachedView = &context.topReader;
+        cachedConsumers = context.consumers();
+      }
     }
 
     // Header totals include deleted docs, so a restricted segment needs iteration.
@@ -224,6 +262,7 @@ public:
       unused(executionMode);
       const DecodedFieldRecord* info = segmentInfo(segment);
       if (!info) return nullptr;
+      if (cachedView) bindCachedBitmaps();
       return targetPool.make<Supplier>(segment, *info, constantScore, needsScores());
     }
 

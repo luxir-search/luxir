@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "ExistsQuery.h"
 #include "luxir/query/ReadDeclarer.h"
 
 #include "luxir/query/BooleanQuery.h"
@@ -78,6 +79,19 @@ void NumericPredicateQuery::declareReads(ReadDeclarer& reads, PlanningContext& p
   reads.field(planning, field, FIELD_PRESENCE, select([](RangeParts p) { return p == RangeParts::DOCS; }));
   reads.field(planning, field, FIELD_COLUMN, select([](RangeParts p) { return p >= RangeParts::COLUMN; }));
   reads.field(planning, field, FIELD_POINTS, select([](RangeParts p) { return p == RangeParts::COLUMN_POINTS; }));
+}
+
+// A field some documents of a segment lack is answered from its docs bitmap;
+// a segment where all or none have it reads nothing.
+void ExistsQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t, float) const {
+  if (!planning.topReader.hasCachedBaseImages()) return;
+  auto segInfos = planning.topReader.field(field);
+  if (!segInfos.exists()) return;
+  reads.field(planning, field, FIELD_PRESENCE,
+              SegmentSet::select(planning.pool, planning.topReader.segments().size(), [&](size_t segment) {
+    const auto* info = segInfos.at(segment);
+    return info && info->docsWithField > 0 && info->docsWithField < planning.topReader.segments()[segment].maxDoc();
+  }));
 }
 
 void BoostQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,

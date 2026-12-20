@@ -27,6 +27,8 @@ bool cachedParts(PostingsReader& reader, const DecodedFieldRecord& field) {
   if (auto* norms = field.norms(); norms && (cached(field_parts::normsValues(*norms, reader.maxDoc(), field.docsWithField))
       || (field.docsWithField != reader.maxDoc() && cached(field.docsBitmap())))) return true;
   if (auto* column = field.numberColumn(); column && cached(column->blocks())) return true;
+  // An exists query reads a sparse field's docs bitmap, whatever else it holds.
+  if (field.docsWithField != reader.maxDoc() && cached(field.docsBitmap())) return true;
   return false;
 }
 

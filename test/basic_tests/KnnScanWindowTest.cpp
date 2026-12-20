@@ -1280,3 +1280,51 @@ TEST(KnnScanWindowTest, sortAndFacetColumnsShareOneRound) {
     EXPECT_EQ(shape == "sortedFacet" ? 2 : 1, rounds);
   }
 }
+
+// Sparse presence bitmaps of cold segments are read in one shared round, or
+// with a term's reads when the query has one, and answer as resident files do.
+TEST(KnnScanWindowTest, existsBitmapsShareOneRound) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-knnwin-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  auto config = cachedConfig(path);
+  // Small chunks, so the bitmaps do not arrive with what opening reads.
+  config.store.options["cache"]["chunk-bytes"] = "4KiB";
+  constexpr int kSegments = 4, kPerSegment = 40000;
+  {
+    LuxirNode node(config);
+    CollectionHelper h(node, "main");
+    h.getIndexWriter()->setMergeFactor(1000);
+    for (int segment = 0; segment < kSegments; segment++) {
+      std::vector<Doc> docs;
+      for (int i = 0; i < kPerSegment; i++) {
+        Doc doc = flatdoc("id", std::format("d{}_{}", segment, i), "c_s", "c" + std::to_string(i % 7));
+        if (i % 3 == 0) doc.push_back({"note_sc", std::string("n")});
+        docs.push_back(std::move(doc));
+      }
+      ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
+    }
+  }
+
+  for (bool withTerm : {false, true}) {
+    SCOPED_TRACE(withTerm);
+    LuxirNode node(config);  // reopened: nothing is resident
+    SkipStatsScope stats;
+    auto req = localReq(node.getSearchEngine());
+    auto& cur = req->collection("main").topDocs("q");
+    cur.countLimit().limit(10).fields({"id"});
+    if (withTerm) cur.matchQuery("c_s", "c3").filter(qb::exists(cur.mr(), "note_sc"));
+    else cur.existsQuery("note_sc");
+    req->execute(true);
+    EXPECT_OK(req);
+    EXPECT_EQ(withTerm ? 0 : 1, SkipStats::existsPartRounds);
+    int64_t want = 0;
+    for (int i = 0; i < kPerSegment; i++) want += i % 3 == 0 && (!withTerm || i % 7 == 3);
+    EXPECT_EQ(kSegments * want, req->getMatchCount("q"));
+    ASSERT_NE(nullptr, req->docList("q"));
+    for (auto id : std::get<api::ColStr>(req->docList("q")->columns.find("id")->kind).v) {
+      int doc = std::stoi(std::string(id.substr(id.find('_') + 1)));
+      EXPECT_EQ(0, doc % 3) << id;
+      EXPECT_TRUE(!withTerm || doc % 7 == 3) << id;
+    }
+  }
+}

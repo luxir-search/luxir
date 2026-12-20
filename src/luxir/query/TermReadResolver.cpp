@@ -451,20 +451,21 @@ public:
     auto needed = partComponents(products) & ~ready;
     if (!needed) return;
     const auto* info = field.info;
-    const auto* column = info ? info->numberColumn() : nullptr;
-    if (!column) {
+    if (!info) {
       ready |= needed;
       return;
     }
+    // Presence is wanted of any field; the other parts are a numeric column's.
+    const auto* column = info->numberColumn();
     using field_parts::Slice;
     auto& core = field.reader->core();
-    const auto* points = info->points();
+    const auto* points = column ? info->points() : nullptr;
     bool sparse = info->docsWithField != field.reader->maxDoc();
     const std::array<std::tuple<Slice, PartKind, uint8_t>, 6> parts{{
         {sparse ? info->docsBitmap() : Slice{}, PartKind::DOCS_BITMAP, PART_BITMAP},
-        {column->blocks(), PartKind::COLUMN, PART_BLOCKS},
-        {column->index(), PartKind::COLUMN_INDEX, PART_INDEX},
-        {info->endValueRanks(), PartKind::COLUMN_INDEX, PART_RANKS},
+        {column ? column->blocks() : Slice{}, PartKind::COLUMN, PART_BLOCKS},
+        {column ? column->index() : Slice{}, PartKind::COLUMN_INDEX, PART_INDEX},
+        {column ? info->endValueRanks() : Slice{}, PartKind::COLUMN_INDEX, PART_RANKS},
         {points ? points->leaves() : Slice{}, PartKind::POINTS, PART_LEAVES},
         {points ? info->pointsDirectory() : Slice{}, PartKind::POINTS_INDEX, PART_POINTS_INDEX}}};
     for (const auto& [part, kind, component] : parts) {
