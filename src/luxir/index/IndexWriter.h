@@ -616,29 +616,27 @@ public:
   // Time of the last commit (since 1970 epoch) in microseconds. Guaranteed to be strictly increasing.
   std::atomic_uint64_t lastCommitTime;
 
-  // Deferred-commit (commit_within_ms) state, guarded by autoCommitMutex.
-  // pending/deadline registration and clearing happen on the serial graph entry
-  // node (startUpdateBody), so they are exactly ordered against the commits that
-  // satisfy them; the scheduler callback and auto-commit completion run on other
+  // Deferred-commit (commit_within_ms) state, guarded by autoCommitMutex; see
+  // deferCommitWithin.  Registration happens on the serial graph entry node
+  // (startUpdateBody), so it is exactly ordered against the commits that
+  // satisfy it; the scheduler callback and auto-commit completion run on other
   // threads.  The slot may fire spuriously (stale arm after an explicit commit
   // cleared pending); the callback re-checks state and no-ops or re-arms.
   std::mutex autoCommitMutex;
-  DeadlineScheduler::Clock::time_point autoCommitDeadline{};
-  bool autoCommitPending = false;   // uncommitted data with a deadline exists
+  // The pending group: registered since the timer last fired.
+  DeadlineScheduler::Clock::time_point autoCommitDeadline{};  // earliest window
+  bool autoCommitPending = false;
+  uint64_t autoCommitMaxVersion = 0;  // highest updateVersion registered
+  // The fired group: the highest updateVersion the in-flight auto-commit was
+  // fired for, until a publication covers it (0: none).  Left at completion,
+  // the commit failed and the group rejoins pending.
+  uint64_t autoCommitFiredVersion = 0;
+  // After a failed auto-commit, none fires before this, whatever the windows
+  // pending; a data publication lifts it for windows registered later.
+  DeadlineScheduler::Clock::time_point autoCommitRetryAt{};
   bool autoCommitInFlight = false;  // auto-commit submitted, not yet done(); the
                                     // slot is not re-armed until it completes, so
                                     // auto-commits never stack behind a slow commit
-  uint64_t autoCommitMaxVersion = 0;  // highest updateVersion registered pending;
-                                      // publication clears pending only once a
-                                      // commit watermark covers it, so a FAILED
-                                      // commit leaves the deadline to retry
-  // Earliest window of the updates registered after autoCommitDeadline had
-  // passed: the commit that answers that deadline may not cover them, so a
-  // publication that leaves pending set moves the deadline here.
-  DeadlineScheduler::Clock::time_point autoCommitLateDeadline = DeadlineScheduler::Clock::time_point::max();
-  bool autoCommitPublished = false;  // a commit published since the in-flight
-                                     // auto-commit was fired; tells its completion
-                                     // a new window from a failed commit's retry
   DeadlineScheduler::Slot autoCommitSlot{[this] { autoCommitTimerFired(); }};
   // Sort passes wait for ingest to go quiet: the time of the last flush
   // (the writer's open counts as one, so a reopened collection gets the same

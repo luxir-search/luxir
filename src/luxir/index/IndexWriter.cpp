@@ -2625,14 +2625,19 @@ void IndexWriter::commit(std::function<void()>&& callback, UpdateMessage::Commit
 }
 
 
-// Deferred-commit machinery.  Invariants (all under autoCommitMutex):
-//  - autoCommitPending means data sequenced since the last covering commit carries
-//    a deadline (the min of its windows).  Set/cleared only from startUpdateBody
-//    (serial), so it is exactly ordered against the commits that satisfy it.
-//  - The scheduler slot is armed only while no auto-commit is in flight; the
-//    completion callback re-arms if new deadline data arrived meanwhile.  A commit
-//    slower than the window therefore degrades to back-to-back auto-commits, never
-//    a growing queue of them.
+// Deferred-commit machinery, all under autoCommitMutex.  Deferred updates fall
+// in two groups:
+//  - pending: registered since the timer last fired, with the earliest of their
+//    windows (autoCommitDeadline) and their highest version;
+//  - fired: the highest version of the group the in-flight auto-commit was
+//    fired for (0: none).
+// Updates register on the serial graph entry (startUpdateBody), so a commit
+// publishing at version V covers exactly the updates up to V: a publication
+// clears each group it covers and leaves the other alone.  The scheduler slot
+// is armed only while no auto-commit is in flight; the completion callback
+// re-arms if pending data arrived meanwhile.  A commit slower than the window
+// therefore degrades to back-to-back auto-commits, never a growing queue of
+// them.
 void IndexWriter::deferCommitWithin(int64_t withinMs, uint64_t updateVersion) {
   const auto now = DeadlineScheduler::Clock::now();
   // Saturate: a window past the clock's range would overflow the addition (UB,
@@ -2644,19 +2649,13 @@ void IndexWriter::deferCommitWithin(int64_t withinMs, uint64_t updateVersion) {
   bool arm;
   {
     const std::lock_guard<std::mutex> lock(autoCommitMutex);
+    due = std::max(due, autoCommitRetryAt);
     // Reach the (process-global) scheduler only when this update TIGHTENED the
     // window: in a steady stream all carrying the same T, the first update
     // after each commit arms the timer and every later one is just this
     // writer-local lock + compare.
     const bool tightened = !autoCommitPending || due < autoCommitDeadline;
-    if (tightened) {
-      autoCommitDeadline = due;
-    } else if (autoCommitDeadline <= now && due < autoCommitLateDeadline) {
-      // The pending deadline already passed: the commit answering it may be
-      // past graph entry and not cover this update.  Keep this window for
-      // when that commit publishes.
-      autoCommitLateDeadline = due;
-    }
+    if (tightened) autoCommitDeadline = due;
     autoCommitPending = true;
     autoCommitMaxVersion = updateVersion;  // monotonic: only the serial entry node calls this
     arm = tightened && !autoCommitInFlight;
@@ -2669,24 +2668,16 @@ void IndexWriter::deferCommitWithin(int64_t withinMs, uint64_t updateVersion) {
 }
 
 // Called after a commit is durably published, with its watermark.  Clearing on
-// publication (not graph entry) means a FAILED commit leaves the pending
-// deadline in place: the synthetic auto-commit retries (paced by
-// autoCommitFinished), and deferred data behind a failed explicit commit is
-// still covered by its own timer.
+// publication (not graph entry) means a FAILED commit leaves its group in
+// place: the auto-commit retries (paced by autoCommitFinished), and deferred
+// data behind a failed explicit commit is still covered by its own timer.
 void IndexWriter::deferredCommitPublished(uint64_t highestUpdateVersion) {
   const std::lock_guard<std::mutex> lock(autoCommitMutex);
-  autoCommitPublished = true;
-  if (!autoCommitPending) return;
-  if (autoCommitMaxVersion <= highestUpdateVersion) {
-    autoCommitPending = false;
-    // The slot may still fire at the stale deadline; the callback no-ops on
-    // !autoCommitPending.
-  } else if (autoCommitLateDeadline != DeadlineScheduler::Clock::time_point::max()) {
-    // Updates after this commit keep their own windows, not the answered
-    // deadline (which autoCommitFinished would take for a failed commit).
-    autoCommitDeadline = autoCommitLateDeadline;
-  }
-  autoCommitLateDeadline = DeadlineScheduler::Clock::time_point::max();
+  autoCommitRetryAt = {};
+  if (autoCommitFiredVersion <= highestUpdateVersion) autoCommitFiredVersion = 0;
+  // The slot may still fire at the stale deadline; the callback no-ops on
+  // !autoCommitPending.
+  if (autoCommitMaxVersion <= highestUpdateVersion) autoCommitPending = false;
 }
 
 // Runs on the DeadlineScheduler thread.
@@ -2699,7 +2690,8 @@ void IndexWriter::autoCommitTimerFired() {
       rearm = autoCommitDeadline;  // spurious early fire (stale tighter arm)
     } else {
       autoCommitInFlight = true;
-      autoCommitPublished = false;
+      autoCommitFiredVersion = autoCommitMaxVersion;
+      autoCommitPending = false;
     }
   }
   if (rearm != DeadlineScheduler::Clock::time_point{}) {
@@ -2730,16 +2722,21 @@ void IndexWriter::autoCommitFinished() {
   {
     const std::lock_guard<std::mutex> lock(autoCommitMutex);
     autoCommitInFlight = false;
-    // Pending here means either new deadline data arrived while this commit ran
-    // (publication moved the deadline to its window, which may already have
-    // passed - resume its timer exactly, firing at once if due), or the commit
-    // FAILED and publication never cleared it (deadline now stale - floor the
-    // retry so a persistently failing commit pipeline is paced, not spun).
+    if (autoCommitFiredVersion) {
+      // No publication covered the group this commit was fired for: it failed.
+      // The group rejoins pending and retries in a second, and no window,
+      // pending or still to come, fires sooner: a commit pipeline that keeps
+      // failing is paced, not spun.
+      autoCommitRetryAt = DeadlineScheduler::Clock::now() + std::chrono::seconds(1);
+      autoCommitDeadline = autoCommitRetryAt;
+      autoCommitMaxVersion = std::max(autoCommitMaxVersion, autoCommitFiredVersion);
+      autoCommitFiredVersion = 0;
+      autoCommitPending = true;
+    }
+    // Pending data that arrived while this commit ran keeps its own window,
+    // which may already have passed: resume its timer exactly, firing at once
+    // if due.
     if (autoCommitPending && !isClosed()) {
-      const auto now = DeadlineScheduler::Clock::now();
-      if (autoCommitDeadline <= now && !autoCommitPublished) {
-        autoCommitDeadline = now + std::chrono::seconds(1);
-      }
       arm = true;
       due = autoCommitDeadline;
     }
