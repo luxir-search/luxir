@@ -258,8 +258,9 @@ TEST_F(S3VerifiedCopyTest, DelayedFirstRangeHoldsTheRingInOrder) {
   EXPECT_EQ(1u, stats.files);
   EXPECT_EQ(1u, proxy->counts().heads);
   EXPECT_EQ(0u, proxy->counts().lists);
-  EXPECT_EQ(0u, context->requests.load());
-  EXPECT_EQ(0u, context->bytes.load());
+  // The source counts what the copy asked of it in the copy's read context.
+  EXPECT_EQ(stats.ranges, context->requests.load());
+  EXPECT_EQ(bytes.size(), context->bytes.load());
   std::vector<uint64_t> offsets;
   for (const auto& request : proxy->trace()) {
     if (request.method != "GET") continue;
