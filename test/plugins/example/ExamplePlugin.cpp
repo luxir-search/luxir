@@ -251,6 +251,107 @@ std::shared_ptr<AuxReader> openFieldList(std::span<const std::shared_ptr<InputFi
   return std::make_shared<FieldListReader>(info, std::string(bytes.data(), bytes.size()));
 }
 
+// What example_pair reports as its version, and whether it reads the data of
+// its earlier versions.
+std::atomic<uint32_t> pairVersion{1};
+std::atomic<bool> pairReadsOlder{true};
+
+// A field type whose values are {"a": int, "b": int, "key": "x-y"}. It writes
+// a (scaled) into a public output, key into an explicit one, a and b packed
+// into a private column the field's retrieval projects back, and key's parts
+// as pre-analyzed tokens into a private text output that a bare name searches.
+class PairType final : public PluginFieldType {
+  int64_t scale;
+  size_t a, key, packed, words;
+
+public:
+  explicit PairType(int64_t scale) : scale(scale) {
+    outputs = {
+        {"a", R"({"type": "int"})", OutputAccess::PUBLIC, true},
+        {"key", R"({"type": "string"})", OutputAccess::EXPLICIT, true},
+        {"packed", R"({"type": "string", "index": "none", "column": true})", OutputAccess::PRIVATE, false},
+        {"words", R"({"type": "text"})", OutputAccess::PRIVATE, false},
+    };
+    bindings.search = "words";
+    bindings.value = "a";
+    bindings.exists = "a";
+    projects = {"packed"};
+    a = slot("a");
+    key = slot("key");
+    packed = slot("packed");
+    words = slot("words");
+  }
+
+  void index(const api::Val& value, OutputSink& sink) const override {
+    const auto* object = std::get_if<api::Map>(&value.kind);
+    if (!object) throw std::invalid_argument("expected an object with a, b and key");
+    std::optional<int64_t> first, second;
+    std::string_view name;
+    for (const auto& [field, v] : object->fields) {
+      const api::Val& val = *v;
+      if (field == "a" && std::holds_alternative<int64_t>(val.kind)) first = val.asInt();
+      else if (field == "b" && std::holds_alternative<int64_t>(val.kind)) second = val.asInt();
+      else if (field == "key" && std::holds_alternative<std::string_view>(val.kind)) name = val.asString();
+      else throw std::invalid_argument("unexpected member '" + std::string(field) + "'");
+    }
+    if (!first || !second) throw std::invalid_argument("a and b are required integers");
+    if (*first == 666) throw std::runtime_error("example_pair: internal failure");
+    sink.add(a, *first * scale);
+    sink.add(packed, std::to_string(*first) + ":" + std::to_string(*second));
+    if (name.empty()) return;
+    sink.add(key, name);
+    std::vector<PluginToken> tokens;
+    int32_t position = 0;
+    for (size_t start = 0; start <= name.size();) {
+      auto end = std::min(name.find('-', start), name.size());
+      tokens.push_back({name.substr(start, end - start), position++});
+      start = end + 1;
+    }
+    sink.tokens(words, tokens);
+  }
+
+  void project(const OutputValues& values, api::Val& out, std::pmr::memory_resource& mr) const override {
+    const auto* text = values.get(0);
+    if (!text) return;
+    auto packedText = text->asString();
+    auto colon = packedText.find(':');
+    api::ArrInt pair;
+    auto* ints = api::build::allocArray(pair.v, 2, mr);
+    ints[0] = std::stoll(std::string(packedText.substr(0, colon)));
+    ints[1] = std::stoll(std::string(packedText.substr(colon + 1)));
+    out.kind = pair;
+  }
+
+  std::string canonicalParams() const override { return R"({"scale": )" + std::to_string(scale) + "}"; }
+  uint32_t version() const override { return pairVersion.load(); }
+  // An older version with the same scale (identity params are compact JSON).
+  bool readsDataOf(const FieldTypeIdentity& stored) const override {
+    return pairReadsOlder.load() && stored.version < version()
+        && stored.params == R"({"scale":)" + std::to_string(scale) + "}";
+  }
+};
+
+// For a string field: the length of each value, as an explicit output a
+// field's defaults.sort can name.
+class LengthType final : public PluginFieldType {
+public:
+  LengthType() {
+    outputs = {{"len", R"({"type": "int"})", OutputAccess::EXPLICIT, true}};
+  }
+
+  void index(const api::Val& value, OutputSink& sink) const override {
+    if (const auto* text = std::get_if<std::string_view>(&value.kind)) {
+      sink.add(0, (int64_t)text->size());
+      return;
+    }
+    if (const auto* texts = std::get_if<api::ArrStr>(&value.kind)) {
+      for (auto text : texts->v) sink.add(0, (int64_t)text.size());
+      return;
+    }
+    throw std::invalid_argument("expected a string");
+  }
+};
+
 // Test-only plugin that exercises the plugin framework: analysis components,
 // query types, search ops, HTTP routes, the node lifecycle, and storage
 // backends and layers.
@@ -359,6 +460,15 @@ public:
         .policy = policy,
       });
     }
+
+    r.fieldTypes.add("example_pair", [](const FieldTypeContext& ctx) -> std::unique_ptr<const PluginFieldType> {
+      auto scale = ctx.params.getInt("scale", 1);
+      if (scale < 1) ctx.params.fail("scale", "must be at least 1");
+      return std::make_unique<PairType>(scale);
+    });
+    r.fieldTypes.add("example_length", [](const FieldTypeContext&) -> std::unique_ptr<const PluginFieldType> {
+      return std::make_unique<LengthType>();
+    });
 
     r.query.add("doc_ids", ::example::docIdsDef());
     r.query.add("field_value", ::example::fieldValueDef());
@@ -478,6 +588,9 @@ void exampleFailOverlayBuilds(int count, bool expired) {
   luxir::example::overlayBuildFailures.store(count);
 }
 void exampleSetOverlayVersion(uint32_t version) { luxir::example::overlayVersion.store(version); }
+// Test hooks of the example_pair field type.
+void exampleSetPairVersion(uint32_t version) { luxir::example::pairVersion.store(version); }
+void exampleSetPairReadsOlder(bool reads) { luxir::example::pairReadsOlder.store(reads); }
 // The text of an example_field_list overlay.
 std::string exampleFieldListText(const luxir::AuxReader& reader) {
   return dynamic_cast<const luxir::example::FieldListReader&>(reader).text;

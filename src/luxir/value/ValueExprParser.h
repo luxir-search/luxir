@@ -36,6 +36,8 @@ struct ValueExprOptions {
   FieldResolver* fieldResolver = nullptr;
   std::string_view opName = {};
   ParseView* view = nullptr;
+  // How bare field names resolve: SORT inside a sort expression.
+  OpClass fieldOp = OpClass::VALUE;
 };
 
 class ValueExprParser {
@@ -427,8 +429,8 @@ private:
     }
     ResolvedFieldHandle target;
     try {
-      target = opts.fieldResolver ? opts.fieldResolver->resolve(name, OpClass::VALUE, opts.opName)
-          : FieldResolver(*opts.schema).resolve(name, OpClass::VALUE, opts.opName);
+      target = opts.fieldResolver ? opts.fieldResolver->resolve(name, opts.fieldOp, opts.opName)
+          : FieldResolver(*opts.schema).resolve(name, opts.fieldOp, opts.opName);
     } catch (const RequestError& e) {
       fail(pos, e.what());
     }

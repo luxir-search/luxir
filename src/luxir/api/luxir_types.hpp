@@ -345,6 +345,7 @@ struct FieldVariants {
 struct FieldDefaults {
   std::optional<std::string_view> search;
   std::optional<std::string_view> value;
+  std::optional<std::string_view> sort;
 };
 struct NormalizerDef {
   std::span<const AnalyzerComponent> filters;
@@ -377,6 +378,7 @@ struct FieldDef {
   std::optional<FieldVariants> variants;
   std::optional<FieldDefaults> defaults;
   std::optional<NormalizerDef> normalizer;
+  std::optional<AnalyzerComponent> plugin_type;
   std::optional<VectorAnnDef> ann;                              // align 4
   std::optional<FieldClass> type;                               // align 4 (enum)
   std::optional<IndexMode> index;                               // align 4 (enum)

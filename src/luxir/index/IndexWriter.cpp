@@ -2158,12 +2158,25 @@ std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
       return next == after.end() || !next->second.vectorEncoding;
     });
   }
+  // A plugin field whose new definition does not read what an earlier one
+  // wrote changes only while no published segment holds its outputs.
+  std::map<std::string, std::string, std::less<>> refusedPlugins;
+  for (const auto& [name, identities] : previous->pluginIdentities) {
+    const auto* plugin = schema->pluginField(name);
+    if (!plugin || !plugin->registered) continue;
+    for (const auto& identity : identities) {
+      if (!plugin->registered->accepts(identity)) {
+        refusedPlugins.emplace(name, identity.json() + " -> " + plugin->registered->identity.json());
+        break;
+      }
+    }
+  }
   std::pmr::monotonic_buffer_resource arena;
   api::IndexInfo info;
   if (!api::decode(info, api::copyToPaddedInput(*lastSnapshot.load()->bytes, arena), arena)) {
     throw std::runtime_error("Failed to decode published manifest");
   }
-  if (scanVectorColumns) {
+  if (scanVectorColumns || !refusedPlugins.empty()) {
     // Unpublished rows may retain their old encoding, and merge admission keeps the two sides apart.
     std::vector<SegInfo*> published;
     published.reserve(info.segments.size());
@@ -2188,8 +2201,18 @@ std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
         auto& reader = *core->spaceReader(space.path);
         for (int32_t ordinal = 0; ordinal < reader.numFields(); ++ordinal) {
           auto header = reader.fieldHeader(ordinal);
-          if (FieldType::storage(header.type) != FieldType::Storage::VECTOR || header.numValues == 0) continue;
           std::string_view name(header.name);
+          if (auto split = name.rfind("__"); !refusedPlugins.empty() && split != std::string_view::npos) {
+            const auto* owner = previous->logicalOwner(name.substr(0, split));
+            auto refused = owner && owner->plugin ? refusedPlugins.find(owner->name) : refusedPlugins.end();
+            if (refused != refusedPlugins.end()) {
+              throw SchemaError(std::format(
+                  "Cannot change field type definition of field '{}' ({}): the type does not read the data "
+                  "existing segments hold; reindex into a new field", owner->name, refused->second));
+            }
+          }
+          if (!scanVectorColumns) continue;
+          if (FieldType::storage(header.type) != FieldType::Storage::VECTOR || header.numValues == 0) continue;
           auto* type = dynamic_cast<const VectorFieldType*>(schema->getFieldTypePtr(name));
           if (!type) continue;
           const auto* record = reader.fieldInfo(ordinal);

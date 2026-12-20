@@ -3435,8 +3435,8 @@ message FieldVariants {
 }
 
 // Default representations for bare field names. Each binding names "self"
-// or a local variant label. Absent inherits the parent's defaults; present
-// replaces both bindings. An omitted value binding on a TEXT primary selects
+// or a local variant label (or a plugin type's output that is not private).
+// Absent inherits the parent's defaults; present replaces every binding. An omitted value binding on a TEXT primary selects
 // its sole STRING variant; an omitted search binding on a STRING primary
 // selects its sole TEXT variant. Multiple candidates require an explicit
 // binding. With no candidate, or for other type combinations, use self.
@@ -3447,9 +3447,15 @@ message FieldDefaults {
   // and regex queries, including their use in filters.
   optional string search = 1;
 
-  // AnyOfQuery, ranges, field/range facets, sorts, and column expressions.
-  // Bare field names in retrieval, exists, kNN, and geo use the primary.
+  // AnyOfQuery, ranges, field/range facets, sorts (see sort), and column
+  // expressions. Bare field names in retrieval, exists, kNN, and geo use the
+  // primary (or a plugin-typed field's exists and primary bindings).
   optional string value = 2;
+
+  // Sorts: every field name in a sort expression. Absent falls back to the
+  // value binding (for a plugin-typed field, to its type's sort binding when
+  // it declares one).
+  optional string sort = 3;
 }
 
 // Whole-value STRING normalization using a keyword input and only normalizing
@@ -3711,10 +3717,12 @@ message FieldDef {
   }
   optional DateUnit unit = 24;
 
-  // GEO_POINT only. Skip a value that is not a valid point (unreadable, out of
-  // range, or a z coordinate when ignore_z_value is false) and index the rest
-  // of the document; in a multi-valued field only the bad points are skipped.
-  // Unset inherits, else false: a malformed point fails the document.
+  // GEO_POINT and plugin_type fields. Skip a value that is not a valid point
+  // (unreadable, out of range, or a z coordinate when ignore_z_value is false)
+  // and index the rest of the document; in a multi-valued field only the bad
+  // points are skipped. With a plugin_type, skip the type's outputs for a
+  // value the type rejects. Unset inherits, else false: a malformed value
+  // fails the document.
   optional bool ignore_malformed = 28;
 
   // GEO_POINT only. Accept a third (z, altitude) coordinate and drop it. Unset
@@ -3759,6 +3767,19 @@ message FieldDef {
   // unparsable string still fails the document. Unset inherits, else true. Set
   // false to reject empty strings too.
   optional bool coerce = 40;
+
+  // A field type a plugin registered (Registries::fieldTypes), with its
+  // params. Without `type`, the field is plugin-typed: each submitted value
+  // goes to the type, which splits it into outputs, representations named
+  // <field>__<label> that the type declares like variants. With a built-in
+  // `type`, the field keeps its own value and representations, and the type's
+  // outputs are added beside them. A plugin-typed field takes only parent,
+  // multi, ignore_malformed (skip a value the type rejects and index the rest
+  // of the document) and defaults. Absent inherits; an empty name clears it.
+  // HTTP JSON also reads {"type": "<name>", "params": {...}} for a name that
+  // is not a built-in type. The type's name, canonical params and version are
+  // part of each output's signature. See docs/dev/plugins.md#field-types.
+  AnalyzerComponent plugin_type = 37;
 }
 
 // Chunk settings for one stored-field group (a FieldDef stored_resource).

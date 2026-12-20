@@ -1073,6 +1073,11 @@ std::span<const IndexReader::RetrievableField> IndexReader::retrievableFields() 
         continue;
       }
       if (!type) continue;
+      // A plugin type's output is listed only when public and retrievable.
+      if (derived && type->isPluginOutput()
+          && (type->hiddenOutput() || (type->flags_ & FieldType::NOT_RETRIEVABLE))) {
+        continue;
+      }
       // Variants have no stored copy; only a primary's own source admits a root.
       bool stored = !derived && type->isStored() && std::ranges::find(source.storedResources,
           std::string_view(type->storedResource_)) != source.storedResources.end();

@@ -86,6 +86,8 @@ struct ResolvedField {
   std::optional<int32_t> depthLimit;
   std::optional<int32_t> ignoreAbove;
   std::optional<bool> numericCoerce;
+  // FieldDef.plugin_type, inherited; null when none.
+  const api::AnalyzerComponent* pluginType = nullptr;
 };
 
 struct ResolvedOwnership {
@@ -386,6 +388,12 @@ static ResolvedField physicalSettings(std::string_view name, const api::FieldDef
     throw SchemaError("ignore_above must be >= 0 (field: " + std::string(name) + ")");
   }
   r.numericCoerce = def.coerce ? def.coerce : parentResolved.numericCoerce;
+  // An empty name clears an inherited plugin type.
+  if (def.plugin_type) {
+    r.pluginType = def.plugin_type->name.empty() ? nullptr : &*def.plugin_type;
+  } else {
+    r.pluginType = parentResolved.pluginType;
+  }
   return r;
 }
 
@@ -523,6 +531,20 @@ static void resolveOwnership(std::string_view name, const sv_entry_map& defMap,
 static void validateDirectProps(const SourceEntry& entry, const ResolvedField& r) {
   const auto& def = entry.def;
   std::string name(entry.name);
+  if (r.pluginType && !r.hasType) {
+    // A plugin-typed field's physical settings belong to its type's outputs.
+    if (def.index || def.column || def.stored || def.stored_copy || def.stored_resource
+        || (def.variants && !def.variants->entries.empty()) || analyzerSet(def) || def.normalizer
+        || def.long_terms || def.index_options || def.norms || def.stored_phrases || def.unit || def.scale
+        || def.dims || def.truncate_dims || def.metric || def.normalized || def.normalize_on_write
+        || def.encoding || def.ann || def.ignore_z_value || def.k1 || def.b || def.reverse_map
+        || def.depth_limit || def.ignore_above || def.coerce) {
+      throw SchemaError("a field with plugin type '" + std::string(r.pluginType->name) +
+                        "' takes only parent, multi, ignore_malformed and defaults; its type declares its "
+                        "outputs (field: " + name + ")");
+    }
+    return;
+  }
   if (r.type == FieldClass::NESTED && (def.index || def.column || def.multi || def.stored || def.stored_copy
       || def.stored_resource || def.variants || def.defaults || def.analyzer || def.normalizer
       || def.long_terms || def.unit || def.scale || def.dims || def.truncate_dims || def.metric
@@ -556,7 +578,7 @@ static void validateDirectProps(const SourceEntry& entry, const ResolvedField& r
   if ((def.depth_limit || def.ignore_above) && r.type != FieldClass::FLATTENED) {
     throw SchemaError("depth_limit/ignore_above are only valid for flattened fields (field: " + name + ")");
   }
-  if ((def.ignore_malformed || def.ignore_z_value) && r.type != FieldClass::GEO_POINT) {
+  if (((def.ignore_malformed && !r.pluginType) || def.ignore_z_value) && r.type != FieldClass::GEO_POINT) {
     throw SchemaError("ignore_malformed/ignore_z_value are only valid for geo_point fields (field: " +
                       name + ")");
   }
@@ -1032,7 +1054,7 @@ static std::string resolveBinding(std::optional<std::string_view> label,
   }
   std::string selected;
   for (const auto& [name, type] : logical.variants) {
-    if (type->type() != preferred) continue;
+    if (type->type() != preferred || type->isPluginOutput()) continue;
     if (!selected.empty()) {
       auto key = op == OpClass::SEARCH ? "search" : "value";
       throw SchemaError(std::format(
@@ -1043,6 +1065,69 @@ static std::string resolveBinding(std::optional<std::string_view> label,
     selected = name;
   }
   return selected.empty() ? "self" : selected;
+}
+
+// A plugin type's outputs, as variants of the field: each declared FieldDef
+// compiles like a field's, with only its physical settings.
+static void compilePluginOutputs(LogicalField& logical, PluginField& plugin, bool isTemplate,
+                                 FieldCompiler& compiler, AnalyzerDefinitions& analyzers,
+                                 std::pmr::memory_resource& arena) {
+  const auto& type = *plugin.registered->type;
+  for (const auto& output : type.outputs) {
+    std::string name = logical.name + "__" + output.label;
+    auto fail = [&](const std::string& what) {
+      throw SchemaError("field type '" + plugin.typeName + "' output '" + output.label + "': " + what +
+                        " (field: " + logical.name + ")");
+    };
+    for (const auto& [label, variant] : logical.variants) {
+      if (foldName(label) == foldName(output.label)) fail("collides with variant '" + label + "'");
+    }
+    if (output.label.size() > 124) fail("label cannot fit in a physical name");
+    logical.maxRootLength = std::min(logical.maxRootLength, 127 - 2 - output.label.size());
+    if (!isTemplate && name.size() > 127) fail("generated physical field name exceeds 127 bytes: " + name);
+    // In the compile's arena: analysis caches key on the definition's address.
+    auto* def = api::build::allocMessage<api::FieldDef>(arena);
+    std::string error;
+    if (!api::read_json(*def, output.def, arena, &error)) fail("invalid definition " + output.def + ": " + error);
+    if (!def->parent.empty() || def->stored || def->stored_copy || def->stored_resource || def->variants
+        || def->defaults || def->plugin_type || def->ignore_malformed || def->ignore_z_value) {
+      fail("an output takes physical settings only");
+    }
+    if (!def->type) fail("names no type");
+    switch (*def->type) {
+      case FieldClass::ID: case FieldClass::NESTED: case FieldClass::FLATTENED: case FieldClass::SPARSE_VECTOR:
+        fail("an output cannot have this type");
+      default:
+        break;
+    }
+    auto branch = physicalSettings(name, *def, ResolvedField{}, analyzers);
+    validateDirectProps({name, *def, false}, branch);
+    branch.isTemplate = isTemplate;
+    ResolvedOwnership owned;
+    owned.hasMulti = def->multi.has_value();
+    owned.multi = def->multi.value_or(api::FieldDef::MultiMode::SINGLE);
+    auto ft = compiler.create(name, branch, owned, true);
+    bool storage = ft->indexed() || ft->rangeIndexed() || ft->hasColumn() || ft->type() == FieldType::VECTOR;
+    if (!storage) fail("has neither an index nor a column");
+    ft->flags_ |= FieldType::PLUGIN_OUTPUT;
+    if (output.access == OutputAccess::EXPLICIT) ft->flags_ |= FieldType::OUTPUT_EXPLICIT;
+    if (output.access == OutputAccess::PRIVATE) ft->flags_ |= FieldType::OUTPUT_PRIVATE;
+    if (!output.retrievable) ft->flags_ |= FieldType::NOT_RETRIEVABLE;
+    logical.variants.emplace(output.label, std::move(ft));
+    plugin.outputs.push_back(output.label);
+  }
+  // project() reads what a document's columns give back exactly.
+  for (const auto& label : type.projects) {
+    auto& ft = *logical.variants.at(label);
+    bool integer = FieldType::isNumericColumn(ft.type()) && ft.type() != FieldType::FLOAT
+                   && ft.type() != FieldType::DOUBLE && ft.hasColumn();
+    bool bytes = ft.type() == FieldType::STRING && !ft.indexed() && ft.hasColumn();
+    if (!integer && !bytes) {
+      throw SchemaError("field type '" + plugin.typeName + "': project() reads output '" + label +
+                        "', which is neither a column-only string nor an integer with a column (field: " +
+                        logical.name + ")");
+    }
+  }
 }
 
 // Validate one stored_resources entry and build its StoredFieldType.
@@ -1421,7 +1506,32 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
     const auto& owned = ownership.at(e.name);
     auto logical = std::make_unique<LogicalField>();
     logical->name = e.name;
-    logical->primary = compiler.create(e.name, r, owned);
+    std::shared_ptr<PluginField> plugin;
+    if (r.pluginType) {
+      plugin = std::make_shared<PluginField>();
+      plugin->typeName = r.pluginType->name;
+      plugin->builtinPrimary = r.hasType;
+      plugin->ignoreMalformed = r.geoIgnoreMalformed.value_or(false);
+      try {
+        plugin->registered = FieldTypeRegistry::global().make(*r.pluginType);
+      } catch (const std::invalid_argument& error) {
+        // A request naming the field fails. A stored definition, or one an
+        // update keeps without naming it, loads without its type.
+        bool requested = !base || newNames.contains(e.name);
+        if (invalidStopWords == InvalidStopWords::REJECT && requested) {
+          throw SchemaError(std::string(error.what()) + " (field: " + std::string(e.name) + ")");
+        }
+        LOG_WARN("Field '{}' is unavailable until its plugin field type is: {}", e.name, error.what());
+        plugin->unavailable = error.what();
+      }
+    }
+    if (plugin && !plugin->builtinPrimary) {
+      FieldType::flag_type flags = owned.multi != api::FieldDef::MultiMode::SINGLE ? FieldType::MULTI_VALUED : 0;
+      if (r.isTemplate) flags |= FieldType::ABSTRACT;
+      logical->primary = std::make_shared<PluginTypedFieldType>(e.name, plugin->typeName, plugin->unavailable, flags);
+    } else {
+      logical->primary = compiler.create(e.name, r, owned);
+    }
     auto validateStoredPhrases = [&](FieldType& field) {
       if (field.type() == FieldType::TEXT && ((const TextFieldType&) field).storedPhrases
           && !logical->primary->hasStoredPhraseSource()) {
@@ -1442,7 +1552,7 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
     }
     logical->primary->storedCopy_ = owned.storedCopy.value_or(!resourceDeclared || resource->second.stored_copy.value_or(true));
     logical->multi = logical->primary->multiValued();
-    logical->shape = shapeFamily(r.type);
+    logical->shape = plugin && !plugin->builtinPrimary ? LogicalField::Shape::SCALAR : shapeFamily(r.type);
     if (r.type == FieldClass::FLATTENED && owned.variants && !owned.variants->entries.empty()) {
       throw SchemaError("flattened fields cannot have variants: " + logical->name);
     }
@@ -1468,6 +1578,9 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
         }
         if (def.variants || def.defaults) {
           throw SchemaError("variant cannot declare variants or defaults: " + name);
+        }
+        if (def.plugin_type) {
+          throw SchemaError("variant cannot name a plugin type; name it on the field: " + name);
         }
         ResolvedField parent;
         if (!def.parent.empty()) {
@@ -1497,10 +1610,45 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
         logical->variants.emplace(label, std::move(ft));
       }
     }
-    logical->search = resolveBinding(owned.defaults ? owned.defaults->search : std::nullopt,
-                              *logical, OpClass::SEARCH);
-    logical->value = resolveBinding(owned.defaults ? owned.defaults->value : std::nullopt,
-                             *logical, OpClass::VALUE);
+    if (plugin && plugin->registered) {
+      compilePluginOutputs(*logical, *plugin, e.isTemplate, compiler, analyzers, baseArena);
+      schema->pluginIdentities[std::string(e.name)] = {plugin->registered->identity};
+    }
+    // A plugin-typed field's own bindings stand unless its defaults override
+    // them; they never apply to a field with a built-in type.
+    const PluginBindings* typeBindings = plugin && plugin->registered && !plugin->builtinPrimary
+        ? &plugin->registered->type->bindings : nullptr;
+    auto bind = [&](std::optional<std::string_view> authored, OpClass op, std::string_view key,
+                    const std::string* typeLabel) -> std::string {
+      if (authored) {
+        // Without its type, the field has no outputs to bind.
+        if (plugin && !plugin->registered && !logical->variants.contains(*authored)) return "self";
+        auto label = resolveBinding(authored, *logical, op);
+        auto output = logical->variants.find(label);
+        if (output != logical->variants.end() && (output->second->flags_ & FieldType::OUTPUT_PRIVATE)) {
+          throw SchemaError(std::format("defaults.{} names private output '{}' of field '{}'", key, label,
+                                        logical->name));
+        }
+        return label;
+      }
+      if (typeLabel && !typeLabel->empty()) return *typeLabel;
+      return resolveBinding(std::nullopt, *logical, op);
+    };
+    const auto* defaults = owned.defaults;
+    logical->search = bind(defaults ? defaults->search : std::nullopt, OpClass::SEARCH, "search",
+                           typeBindings ? &typeBindings->search : nullptr);
+    logical->value = bind(defaults ? defaults->value : std::nullopt, OpClass::VALUE, "value",
+                          typeBindings ? &typeBindings->value : nullptr);
+    if (defaults && defaults->sort) {
+      logical->sort = bind(defaults->sort, OpClass::SORT, "sort", nullptr);
+    } else {
+      logical->sort = typeBindings && !typeBindings->sort.empty() ? typeBindings->sort : logical->value;
+    }
+    if (typeBindings) {
+      if (!typeBindings->exists.empty()) logical->exists = typeBindings->exists;
+      if (!typeBindings->primary.empty()) logical->primaryOp = typeBindings->primary;
+    }
+    logical->plugin = std::move(plugin);
     // Abstract variant prototypes are kept only in their logical template.
     // Concrete physical entries are also exposed through the legacy registry.
     schema->fieldTypeMap.emplace(e.name, logical->primary);
@@ -1745,15 +1893,13 @@ ResolvedFieldHandle Schema::resolveFor(std::string_view name, OpClass op) const 
     } else if (!validVariantLabel(label)) {
       throw RequestError("Invalid variant selector: " + std::string(name), "invalid_field_name");
     }
-  } else if (root.owner && op == OpClass::SEARCH) {
-    label = root.owner->search;
-  } else if (root.owner && op == OpClass::VALUE) {
-    label = root.owner->value;
+  } else if (root.owner) {
+    label = root.owner->binding(op);
   }
   if (label == "self") {
     auto target = handle(rootName, label, **root.primary, root.owner);
     // A bare flattened root matches and facets leaf values under any key.
-    if ((op == OpClass::SEARCH || op == OpClass::VALUE) && flattenedType(target.fieldType)) {
+    if ((op == OpClass::SEARCH || op == OpClass::VALUE || op == OpClass::SORT) && flattenedType(target.fieldType)) {
       target.flatPrefix.push_back('\0');
     }
     return target;
@@ -1761,11 +1907,68 @@ ResolvedFieldHandle Schema::resolveFor(std::string_view name, OpClass op) const 
   if (root.owner) {
     auto variant = root.owner->variants.find(label);
     if (variant != root.owner->variants.end()) {
-      return handle(rootName, label, *variant->second, root.owner);
+      // A binding may lead to any output; a name only to one the type exposes.
+      auto& type = *variant->second;
+      if (split != std::string_view::npos && type.isPluginOutput()) {
+        if (type.flags_ & FieldType::OUTPUT_PRIVATE) {
+          throw RequestError("Unknown variant label '" + std::string(label) + "' on field: " +
+                             std::string(rootName), "unknown_field");
+        }
+        if (op == OpClass::RETRIEVE && (type.flags_ & FieldType::NOT_RETRIEVABLE)) {
+          throw RequestError("Field '" + std::string(name) + "' is not retrievable", "invalid_field");
+        }
+      }
+      return handle(rootName, label, type, root.owner);
     }
   }
   throw RequestError("Unknown variant label '" + std::string(label) + "' on field: " +
                      std::string(rootName), "unknown_field");
+}
+
+ResolvedFieldHandle Schema::resolveOutput(const ResolvedFieldHandle& field, std::string_view label) const {
+  const auto* plugin = field.owner ? field.owner->plugin.get() : nullptr;
+  if (!plugin || !plugin->registered) {
+    throw RequestError("Field '" + field.logicalName + "' has no plugin field type", "invalid_field");
+  }
+  auto output = field.owner->variants.find(label);
+  if (output == field.owner->variants.end() || !output->second->isPluginOutput()) {
+    throw RequestError("Field type '" + plugin->typeName + "' of field '" + field.logicalName +
+                       "' has no output '" + std::string(label) + "'", "unknown_field");
+  }
+  return handle(field.logicalName, label, *output->second, field.owner);
+}
+
+const PluginField* Schema::pluginField(std::string_view name) const {
+  auto logical = logicalFields.find(name);
+  return logical == logicalFields.end() ? nullptr : logical->second->plugin.get();
+}
+
+const LogicalField* Schema::logicalOwner(std::string_view root) const { return findRoot(root).owner; }
+
+void Schema::disablePluginField(std::string_view name, std::string reason) {
+  auto entry = logicalFields.find(name);
+  if (entry == logicalFields.end() || !entry->second->plugin) return;
+  auto logical = std::make_shared<LogicalField>(*entry->second);
+  auto plugin = std::make_shared<PluginField>(*logical->plugin);
+  bool concrete = !logical->primary->isAbstract();
+  for (const auto& label : plugin->outputs) {
+    logical->variants.erase(label);
+    if (concrete) fieldTypeMap.erase(logical->name + "__" + label);
+  }
+  for (auto* binding : {&logical->search, &logical->value, &logical->sort, &logical->exists, &logical->primaryOp}) {
+    if (!logical->variants.contains(*binding)) *binding = "self";
+  }
+  if (!plugin->builtinPrimary) {
+    auto primary = std::make_shared<PluginTypedFieldType>(logical->name, plugin->typeName, reason,
+                                                          logical->primary->flags_);
+    fieldTypeMap[logical->name] = primary;
+    logical->primary = std::move(primary);
+  }
+  plugin->registered.reset();
+  plugin->outputs.clear();
+  plugin->unavailable = std::move(reason);
+  logical->plugin = std::move(plugin);
+  entry->second = std::move(logical);
 }
 
 FieldType* Schema::physical(std::string_view name) const {
@@ -1802,7 +2005,7 @@ std::vector<std::string> Schema::searchableFields(
     if (termTarget(*target.fieldType)) names.emplace_back(relative);
     if (target.owner) {
       for (const auto& [label, type] : target.owner->variants) {
-        if (termTarget(*type)) names.push_back(std::string(relative) + "__" + label);
+        if (termTarget(*type) && !type->hiddenOutput()) names.push_back(std::string(relative) + "__" + label);
       }
     }
   }

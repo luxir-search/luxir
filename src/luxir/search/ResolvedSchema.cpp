@@ -39,6 +39,15 @@ std::string ReaderManager::resolvedSchema() {
         logical["bindings"][name] = nullptr;
       }
     }
+    // A sort binding is shown only where it differs from the value binding.
+    try {
+      auto sort = schema->resolveFor(signature.logicalName, OpClass::SORT).physicalName;
+      if (!logical["bindings"]["value"].is_string() || logical["bindings"]["value"].get_string() != sort) {
+        logical["bindings"]["sort"] = sort;
+      }
+    } catch (const RequestError& e) {
+      if (e.code != "retrieval_only") throw;
+    }
     auto& rep = logical["representations"][signature.label];
     rep["name"] = name;
     for (const auto& [property, value] : signature.properties) {
