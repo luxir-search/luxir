@@ -171,11 +171,17 @@ TEST(DirectWriterTest, VersityDroppedCommitWrites) {
   EXPECT_EQ(2u, bucket.proxy.faultedPuts());
   EXPECT_FALSE(result.success);
   EXPECT_FALSE(result.commit);
-  EXPECT_TRUE(index->isClosed());
+  // Neither attempt reached the bucket, but the writer cannot know that: it keeps the candidate and
+  // stays open, and the next commit settles the swap before publishing anything else.
+  EXPECT_FALSE(index->isClosed());
+  EXPECT_FALSE(index->unresolvedPublicationReason().empty());
   EXPECT_EQ(stateBefore.version, bucket.state(*old).version);
   LuxirNode reader(bucket.reader(), Mode::PULL);
   bucket.expectVisible(reader, {"first"});
   EXPECT_EQ(old->id, snapshot(reader)->id);
+  ASSERT_TRUE(add(writer, "third"));
+  EXPECT_TRUE(index->unresolvedPublicationReason().empty());
+  bucket.expectVisible(reader, {"first", "second", "third"});
 }
 
 TEST(DirectWriterTest, VersityLateManifestCannotReplaceLaterCommit) {
