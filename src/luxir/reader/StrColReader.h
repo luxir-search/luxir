@@ -11,6 +11,7 @@
 #include "DocsReader.h"
 #include "ColumnRange.h"
 #include "ReaderErrors.h"
+#include "MonotonicPoints.h"
 #include "PostingsReader.h"
 #include "IntColReader.h"
 #include "luxir/codec/Codec.h"
@@ -57,6 +58,12 @@ private:
   // are bounded (StringDictionary::MAX_ENTRY_BYTES) and read in any order, so
   // they stay whole.
   ColumnRange* window = nullptr;
+  // A variable-size column with deferred values reads its end offsets by rank
+  // instead of opening endOffsetReader.
+  SegmentCore* offsetsCore = nullptr;
+  field_parts::Slice offsetsSlice;
+  SegmentReadContext offsetsContext;
+  uint64_t offsetsLimit = 0;  // The length of the values part, which the last end offset equals.
 
   uint64_t blockValues(uint64_t block) const {
     return std::min<uint64_t>(OrdColumnFormat::BLOCK_SIZE, (uint64_t)values - block * OrdColumnFormat::BLOCK_SIZE);
@@ -77,8 +84,11 @@ public:
   /// image unpinned (deferredValues()), where pinning the part would fill the
   /// whole column: the caller pins subranges of valuesPart() itself. It does
   /// nothing on a direct image (RAM, a mapping).
+  /// deferVariable does the same for a plain variable-size column and leaves
+  /// its end offsets unopened too: only getValues() and getMultiValues(),
+  /// which read the offsets by rank, may use such a reader.
   StrColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, ColumnRange* input = nullptr,
-               bool deferValues = false)
+               bool deferValues = false, bool deferVariable = false)
       : docs(reader, fieldInfo),
         valueKind(fieldInfo.type == FieldType::VECTOR ? PartKind::VECTORS : PartKind::COLUMN),
         arrayMode((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0),
@@ -108,7 +118,8 @@ public:
       window = input;
       window->bind(reader.core().part(bytes->values, valueKind));
       valuesData = nullptr;
-    } else if (deferValues && !dictionary && !bytes->endOffsets && fieldInfo.bytesStride() > 0
+    } else if (deferValues && !dictionary
+               && (bytes->endOffsets ? deferVariable : fieldInfo.bytesStride() > 0)
                && reader.core().isCached(bytes->values)) {
       valuesRead.emplace(reader.core().part(bytes->values, valueKind));
       valuesData = nullptr;
@@ -119,7 +130,12 @@ public:
     valuesFileOffset = (size_t)bytes->values.location.offset();
 
     endValueRanks = MonoReader::openEndValueRanks(reader, fieldInfo);
-    if (bytes->endOffsets) {
+    if (bytes->endOffsets && !dictionary && valuesRead) {
+      offsetsCore = &reader.core();
+      offsetsSlice = bytes->endOffsets;
+      offsetsLimit = bytes->values.bytes;
+      offsetsContext = segmentReadContext(reader.core(), fieldInfo, bytes->endOffsets.location.filenum());
+    } else if (bytes->endOffsets) {
       auto context = segmentReadContext(reader.core(), fieldInfo, bytes->endOffsets.location.filenum());
       endOffsetReader = MonoReader(reader.core(), bytes->endOffsets, strings, PartKind::COLUMN_INDEX, context.field);
       endOffsetReader.requireLast((int64_t)bytes->values.bytes, context, "last end offset differs from the bytes column length");
@@ -165,7 +181,7 @@ public:
   }
 
   bool isFixedSize() const {
-    return !endOffsetReader.has_value();
+    return fixedSize >= 0;
   }
 
   /// Whether the column stores sorted distinct values and an entry ordinal per value.
@@ -456,15 +472,14 @@ public:
 
   /// Get string values for a sorted range of docids (single-valued fields).
   /// Calls callback(size_t input_index, int32_t docid, std::string_view value) for each docid that has a value.
-  /// On a cached image a fixed-size column pins only the returned rows
+  /// On a cached image a plain column pins only the returned rows
   /// (readFound()); the view is valid during the callback.
   static void getValues(MemPool& pool, PostingsReader& postingsReader,
                         const DecodedFieldRecord& fieldInfo, std::ranges::input_range auto&& sortedDocIds, auto&& callback) {
-    StrColReader strColReader(postingsReader, fieldInfo, nullptr, true);
+    StrColReader strColReader(postingsReader, fieldInfo, nullptr, true, true);
     if (strColReader.deferredValues()) {
-      size_t size = (size_t)strColReader.fixedSize;
-      strColReader.readFound(sortedDocIds, [&](const FoundDoc& doc, const char* bytes) {
-        callback(doc.idx, doc.docid, std::string_view(bytes, size));
+      strColReader.readFound(sortedDocIds, [&](const FoundDoc& doc, const DocBytes& bytes) {
+        callback(doc.idx, doc.docid, bytes.value(0));
       });
       return;
     }
@@ -490,16 +505,15 @@ public:
   /// for each value of each docid that has values.  Within-doc value access goes through
   /// DocValues so consecutive values share a block decode.  The endValueRanks is still
   /// accessed sparsely (once per matched doc), appropriate for top-K style callers.
-  /// Deferred fixed-size columns read as getValues() does, a doc's values together.
+  /// Deferred columns read as getValues() does, a doc's values together.
   static void getMultiValues(MemPool& pool, PostingsReader& postingsReader,
                         const DecodedFieldRecord& fieldInfo, std::ranges::input_range auto&& sortedDocIds, auto&& callback) {
-    StrColReader strColReader(postingsReader, fieldInfo, nullptr, true);
+    StrColReader strColReader(postingsReader, fieldInfo, nullptr, true, true);
     if (strColReader.deferredValues()) {
-      size_t size = (size_t)strColReader.fixedSize;
-      strColReader.readFound(sortedDocIds, [&](const FoundDoc& doc, const char* bytes) {
+      strColReader.readFound(sortedDocIds, [&](const FoundDoc& doc, const DocBytes& bytes) {
         int64_t numValues = doc.end - doc.start;
         for (int64_t v = 0; v < numValues; v++) {
-          callback(doc.idx, doc.docid, std::string_view(bytes + (size_t)v * size, size), v, numValues);
+          callback(doc.idx, doc.docid, bytes.value(v), v, numValues);
         }
       });
       return;
@@ -535,14 +549,123 @@ private:
     int64_t start, end;
   };
 
+  // The value bytes of one found doc: fixed-size values side by side, or
+  // variable-size ones delimited by `ends`, the doc's end - start + 1 byte
+  // offsets in the values part.
+  struct DocBytes {
+    const char* data;
+    const uint64_t* ends;  // null for fixed size
+    size_t size;           // fixed size
+    std::string_view value(int64_t v) const {
+      if (!ends) return {data + (size_t)v * size, size};
+      if (ends[v + 1] == ends[v]) return {};
+      return {data + (ends[v] - ends[0]), (size_t)(ends[v + 1] - ends[v])};
+    }
+  };
+
+  // Variable size: the byte offsets that delimit the values of each doc in
+  // `docs`, its end - start + 1 of them starting at bounds[at[i]]. Only the
+  // endpoint blocks holding them are read, their descriptors in one round and
+  // the needed payload bytes in a second.
+  void readBounds(std::span<const FoundDoc> docs, ReadScope& scope, std::vector<uint64_t>& bounds,
+                  std::vector<size_t>& at) const {
+    using Points = MonotonicPoints<uint64_t>;
+    Points points(offsetsSlice, (uint64_t)values, offsetsContext);
+    std::vector<uint64_t> valueRanks;
+    for (size_t i = 0; i < docs.size(); i++) {
+      if (i > 0 && docs[i - 1].docid == docs[i].docid) continue;  // a repeated docid
+      for (int64_t rank = docs[i].start; rank < docs[i].end; rank++) valueRanks.push_back((uint64_t)rank);
+    }
+    // Each value's start and end, and the column's last end to check the part.
+    std::vector<uint64_t> ranks;
+    points.endpointRanks(valueRanks.size(), [&](size_t i) { return valueRanks[i]; },
+                         [&](uint64_t rank) { ranks.push_back(rank); });
+
+    constexpr uint64_t blockSize = NumColumnFormat::BLOCK_SIZE;
+    std::vector<uint64_t> blocks;
+    for (uint64_t rank : ranks) {
+      if (blocks.empty() || blocks.back() != rank / blockSize) blocks.push_back(rank / blockSize);
+    }
+    auto require = [](ReadRound& round, std::span<const size_t> slots) {
+      round.submit();
+      round.wait();
+      for (size_t slot : slots) {
+        if (slot != SIZE_MAX && !round.ok(slot)) std::rethrow_exception(round.error(slot));
+      }
+    };
+    std::vector<NumBlockInfo> infos(blocks.size());
+    {
+      ReadRound round(scope);
+      auto table = offsetsCore->part(points.descriptors(), PartKind::COLUMN_INDEX);
+      std::vector<size_t> slots;
+      for (uint64_t block : blocks) {
+        slots.push_back(round.require(table.subrange(points.descriptorOffset(block), sizeof(NumBlockInfo))));
+      }
+      require(round, slots);
+      for (size_t i = 0; i < slots.size(); i++) {
+        infos[i] = loadUnaligned<NumBlockInfo>(round.view(slots[i]).data());
+      }
+    }
+
+    struct Window {
+      const NumBlockInfo* info;
+      LinearPack::Window extent;
+      size_t first, end;  // indexes into ranks
+    };
+    std::vector<Window> windows;
+    points.walk(ranks,
+        [&](uint64_t block) -> const NumBlockInfo& {
+          return infos[(size_t)(std::ranges::lower_bound(blocks, block) - blocks.begin())];
+        },
+        [&](uint64_t, const NumBlockInfo& info, LinearPack::Window extent, size_t first, size_t end) {
+          windows.push_back({&info, extent, first, end});
+          return true;
+        });
+    std::vector<uint64_t> ends(ranks.size());
+    {
+      ReadRound round(scope);
+      auto payload = offsetsCore->part(points.payload(), PartKind::COLUMN_INDEX);
+      std::vector<size_t> slots;
+      for (const auto& w : windows) {
+        slots.push_back(w.extent.bytes
+            ? round.require(payload.subrange(w.info->payloadOffset() + w.extent.offset, w.extent.bytes))
+            : SIZE_MAX);
+      }
+      require(round, slots);
+      for (size_t i = 0; i < windows.size(); i++) {
+        const auto& w = windows[i];
+        ReadView bytes = slots[i] == SIZE_MAX ? ReadView() : round.view(slots[i]);
+        NumericPointBlock::decode(*w.info, bytes, w.extent, [&](auto read) {
+          for (size_t r = w.first; r < w.end; r++) ends[r] = (uint64_t)read((uint32_t)(ranks[r] % blockSize));
+        });
+      }
+    }
+
+    Points::Check check(points, (int64_t)offsetsLimit, Points::Increment::ZERO);
+    for (size_t i = 0; i < ranks.size(); i++) check.observe(ranks[i], (int64_t)ends[i]);
+    check.finish();
+    auto endAt = [&](uint64_t rank) {
+      return ends[(size_t)(std::ranges::lower_bound(ranks, rank) - ranks.begin())];
+    };
+    for (size_t i = 0; i < docs.size(); i++) {
+      if (i > 0 && docs[i - 1].docid == docs[i].docid) {
+        at.push_back(at.back());
+        continue;
+      }
+      at.push_back(bounds.size());
+      bounds.push_back(docs[i].start ? endAt((uint64_t)docs[i].start - 1) : 0);
+      for (int64_t rank = docs[i].start; rank < docs[i].end; rank++) bounds.push_back(endAt((uint64_t)rank));
+    }
+  }
+
   // Deferred columns: finds the docs of sortedDocIds that have values and
-  // pins just their rows, one range per doc, in one read round. Then calls
-  // emit(doc, bytes) in input order, where bytes holds the doc's
-  // (end - start) * fixedSize value bytes and is valid during the call. A
+  // pins just their rows, one range per doc, in one read round (a
+  // variable-size column reads their byte offsets first). Then calls
+  // emit(doc, bytes) in input order; the bytes are valid during the call. A
   // round the request's pin limit refuses is retried over fewer docs at a
   // time, each round released before the next.
   void readFound(std::ranges::input_range auto&& sortedDocIds, auto&& emit) const {
-    assert(deferredValues() && fixedSize > 0);
+    assert(deferredValues());
     std::vector<FoundDoc> found;
     Iterator iter(*this);
     int32_t foundid = -1;
@@ -560,40 +683,59 @@ private:
       idx++;
     }
 
+    bool variable = fixedSize < 0;
+    size_t size = variable ? 0 : (size_t)fixedSize;
     std::vector<size_t> slots;
     std::vector<const char*> rows;
+    std::vector<uint64_t> bounds;
+    std::vector<size_t> at;
     size_t batch = found.size();
-    for (size_t at = 0; at < found.size();) {
-      size_t until = std::min(found.size(), at + batch);
+    for (size_t begin = 0; begin < found.size();) {
+      size_t until = std::min(found.size(), begin + batch);
       ShortReadScope pins;
       try {
-        ReadRound round(pins.scope());
         slots.clear();
         rows.clear();
-        for (size_t i = at; i < until; i++) {
+        bounds.clear();
+        at.clear();
+        if (variable) readBounds({found.data() + begin, until - begin}, pins.scope(), bounds, at);
+        ReadRound round(pins.scope());
+        for (size_t i = begin; i < until; i++) {
           const auto& doc = found[i];
           // A repeated docid reads the row of its first occurrence.
-          if (i > at && found[i - 1].docid == doc.docid) {
+          if (i > begin && found[i - 1].docid == doc.docid) {
             slots.push_back(slots.back());
             continue;
           }
-          slots.push_back(round.require(valuesRead->subrange((uint64_t)doc.start * (uint64_t)fixedSize,
-                                                             (uint64_t)(doc.end - doc.start) * (uint64_t)fixedSize)));
+          uint64_t first = (uint64_t)doc.start * size, last = (uint64_t)doc.end * size;
+          if (variable) {
+            first = bounds[at[i - begin]];
+            last = bounds[at[i - begin] + (size_t)(doc.end - doc.start)];
+          }
+          // Values that are all empty have no bytes to read.
+          slots.push_back(last > first ? round.require(valuesRead->subrange(first, last - first)) : SIZE_MAX);
         }
         round.submit();
         round.wait();
         for (size_t slot : slots) {
+          if (slot == SIZE_MAX) {
+            rows.push_back(nullptr);
+            continue;
+          }
           if (!round.ok(slot)) std::rethrow_exception(round.error(slot));
           rows.push_back(round.view(slot).data());
         }
         round.adopt();
       } catch (const ResourceExhaustedError& e) {
-        if (e.code != "request_pin_limit_exceeded" || until - at == 1) throw;
-        batch = (until - at) / 2;
+        if (e.code != "request_pin_limit_exceeded" || until - begin == 1) throw;
+        batch = (until - begin) / 2;
         continue;
       }
-      for (size_t i = at; i < until; i++) emit(found[i], rows[i - at]);
-      at = until;
+      for (size_t i = begin; i < until; i++) {
+        DocBytes bytes{rows[i - begin], variable ? bounds.data() + at[i - begin] : nullptr, size};
+        emit(found[i], bytes);
+      }
+      begin = until;
     }
   }
 };
