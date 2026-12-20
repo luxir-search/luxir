@@ -848,6 +848,12 @@ closes a loaded collection on this node without a handoff: a writer commits
 entry and its assignment stay as they are. A plugin that coordinates ownership
 itself closes on one node and opens on another with `attachCollection(id,
 Collections::Role::WRITER, true)`, which takes the assignment.
+`LuxirNode::reopenCollection(id)` opens a failed collection (or one that failed
+to load) again in place, in one transition, once its objects are repaired: the
+failed writer is closed without a commit, so the updates it accepted but did
+not publish are dropped, and the marker-named files are verified again. It
+refuses a healthy collection and another node's assignment; deciding when to
+call it is the plugin's (see [operations](../guide/operations.md)).
 `CommitWaits::setFloorParkedHook(hook)` runs `hook(id)` whenever a request parks
 waiting for a commit of collection `id` that this node has not observed yet (a
 search's `min_commit`), so such a publisher can fetch at once instead of on its

@@ -1563,6 +1563,73 @@ std::shared_ptr<Collection> Collections::attach(const CollectionId& key, Role ro
   return row.collection;
 }
 
+void Collections::dropWriter(const CollectionId& id, Shard& shard) noexcept {
+  if (!shard.iw) return;
+  shard.readOnly.store(true, std::memory_order_release);
+  shard.iw->stopAdmission();
+  try { shard.iw->close(); }
+  catch (const std::exception& e) { LOG_WARN("Closing the writer of '{}' without a commit: {}", id.label(), e.what()); }
+  catch (...) { LOG_WARN("Closing the writer of '{}' without a commit failed", id.label()); }
+}
+
+std::shared_ptr<Collection> Collections::reopen(const CollectionId& key) {
+  if (config.bucket_sync.enabled()) throw ReadOnlyError("collection reopen is unavailable while bucket sync is configured");
+  if (!config.replication.source.empty()) throw ReadOnlyError("cannot reopen collections on a follower");
+  validate(key);
+  Transition transition(*this, key);
+  {
+    std::lock_guard lock(slotsMutex);
+    if (!slots[key].leased.empty()) throw CollectionUnavailableError("collection '" + key.label() + "' has a staged replacement");
+  }
+  auto collection = map.get(key);
+  if (!collection) throw CollectionNotFoundError("collection '" + key.label() + "' does not exist");
+  auto shard = collection->getShard();
+  bool writerFailed = shard && shard->iw && shard->iw->getFailureReason();
+  if (!collection->isFailed() && !writerFailed) {
+    throw CollectionExistsError("collection '" + key.label() + "' is loaded and has not failed");
+  }
+  auto role = config.read_only || (shard && shard->isReadOnly()) ? Role::READ_ONLY : Role::WRITER;
+  auto& storage = catalog(key.tenant);
+  auto entry = storage.find(key.name);
+  if (!entry || entry->state != "active") throw CollectionNotFoundError("collection '" + key.label() + "' does not exist");
+  if (role == Role::WRITER && entry->node != config.node.id) throw CollectionServedByError(entry->node);
+  if (shard) {
+    // The close step: a failed writer cannot publish, so nothing is committed.
+    auto reason = collection->getUnavailableReason();
+    LOG_WARN("Reopening collection '{}' after failure; updates it accepted but did not publish are dropped: {}",
+             key.label(), reason);
+    dropWriter(key, *shard);
+    unload(transition, collection, std::move(reason));
+    collection = map.get(key);
+  }
+  Opened row{key, nullptr, role == Role::WRITER ? std::optional(entry->id) : std::nullopt, {}};
+  openOne(row, role, collection);
+  if (role == Role::WRITER) {
+    // A controller can move the assignment while the open runs; the new
+    // writer is fenced then and must not stay registered here.
+    auto opened = row.collection;
+    auto incarnation = opened->getShard()->getSnapshots().snapshot()->id.incarnation;
+    std::optional<TenantCatalog::Entry> current;
+    try { current = storage.find(key.name); }
+    catch (const std::exception& e) {
+      LOG_WARN("Cannot confirm the assignment of reopened collection '{}': {}", key.label(), e.what());
+      return opened; // Fencing still refuses a moved writer's commits.
+    }
+    if (!current || current->id != incarnation || current->node != config.node.id) {
+      std::string node = current ? current->node : std::string();
+      dropWriter(key, *opened->getShard());
+      if (current && current->id == incarnation) {
+        unload(transition, opened, CollectionServedByError(node).what());
+        throw CollectionServedByError(node);
+      }
+      unload(transition, opened, "collection changed while reopening");
+      throw CollectionUnavailableError("collection '" + key.label() + "' changed while reopening");
+    }
+  }
+  LOG_INFO("Reopened collection: {}", key.label());
+  return row.collection;
+}
+
 uint64_t Collections::revision(std::string_view tenant) {
   try { return catalog(tenant).read().rev; }
   catch (...) { return 0; } // An unreadable catalog still announces an unavailable collection.

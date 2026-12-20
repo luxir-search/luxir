@@ -571,7 +571,7 @@ session cache policy for a later re-attach. If the old owner is dead, use
 `target.attachCollection(id, true)` to take over its assignment and fence its
 writer. Without force, attach requires the assignment to name this node.
 These are writer-node engine hooks; read-only nodes and followers refuse them.
-Nodes with bucket sync configured refuse attach, detach, demote and close.
+Nodes with bucket sync configured refuse attach, detach, demote, close and reopen.
 `demoteCollection(id)` instead stops only the writer: it commits, closes, and keeps
 serving reads. `closeCollection(id)` commits, closes and unloads the collection
 on this node and keeps its assignment. A writer that had already failed (its
@@ -913,7 +913,7 @@ acknowledge an observed candidate after syncing it, including when a new
 owner retained that tip. A durability barrier failure after possible
 installation, or during confirmation, fails the writer and retains the
 candidate and its files, as does a lost writer fence. The collection then
-answers "unavailable" until it is detached and attached, or the node restarts;
+answers "unavailable" until it is reopened, detached and attached, or the node restarts;
 the log names the cause. An outcome still unknown after the retry budget does
 not fail the writer: the commit returns the storage error, the candidate and
 every file are kept, searches keep the last published snapshot and updates
@@ -2155,7 +2155,21 @@ copy, and a failed serving collection supplies no hard-link reuse. An advance
 cannot replace a suspect serving file in place; repair first unloads the failed
 collection and re-stages it. Repair a writer by restoring from a follower
 (`luxir pull` and `luxir promote`) or by replacing the damaged file from a
-backup and restarting.
+backup and then reopening the collection or restarting.
+
+`LuxirNode::reopenCollection(id)` (an engine hook for plugins) opens a failed
+collection again in place, without a restart, detach or attach. It applies to
+a loaded collection that failed (a scrub hit, a damaged or missing object, a
+failed writer) and to a collection that failed to load, for example on a
+transient storage error at startup. The reopen re-verifies the files its
+markers name, as a startup does; while one still fails, the collection stays
+unavailable with the new error and the call can be repeated. It never commits:
+the failed writer is closed as it is, so updates it accepted but had not
+published are dropped, and the collection serves its last published commit. A
+read-only view reopens read-only. Reopen refuses a collection that has not
+failed, one assigned to another node (also when the assignment moves while it
+opens), followers, and nodes with bucket sync; a detach, close or second
+reopen of the same collection meanwhile fails with "changing".
 
 ## Current production boundary
 

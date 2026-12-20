@@ -871,6 +871,75 @@ TEST_F(CollectionOwnershipTest, closeKeepsTheAssignmentAndForceAttachTakesIt) {
   EXPECT_EQ(2, writer->getReaderManager().getReader()->liveDocs());
 }
 
+TEST_F(CollectionOwnershipTest, reopenHealsAPlaceholderLeftByAFailedStartupOpen) {
+  startA();
+  { CollectionHelper c(*a, "c"); ASSERT_TRUE(c.index(flatdoc("id", "durable"), UpdateMessage::COMMIT).success); }
+  a.reset();
+  Signal::listen("collectionInitialized", [](void*, void*, void*) -> void* { throw std::runtime_error("injected transient read failure"); });
+  auto unlisten = scope_guard([] { Signal::unlisten("collectionInitialized"); });
+  startA();
+  Signal::unlisten("collectionInitialized");
+  auto id = CollectionId::of("c");
+  auto placeholder = a->collections().get(id);
+  ASSERT_FALSE(placeholder->getShard());
+  EXPECT_EQ("failed to load (see server log)", placeholder->getUnavailableReason());
+  auto reopened = a->reopenCollection(id);
+  EXPECT_NE(placeholder, reopened);
+  EXPECT_EQ(1, reopened->getReaderManager().getReader()->liveDocs());
+  CollectionHelper c(*a, "c");
+  EXPECT_TRUE(c.index(flatdoc("id", "after"), UpdateMessage::COMMIT).success);
+  EXPECT_THROW(a->reopenCollection(id), CollectionExistsError); // healthy now
+  EXPECT_THROW(a->reopenCollection("missing"), CollectionNotFoundError);
+}
+
+TEST_F(CollectionOwnershipTest, reopenKeepsAFailedReadOnlyViewReadOnly) {
+  startA();
+  { CollectionHelper c(*a, "c"); ASSERT_TRUE(c.index(flatdoc("id", "durable"), UpdateMessage::COMMIT).success); }
+  startB();
+  auto id = CollectionId::of("c");
+  auto view = b->attachCollection(id, Collections::Role::READ_ONLY);
+  view->fail("injected failure");
+  auto reopened = b->reopenCollection(id);
+  EXPECT_NE(view, reopened);
+  EXPECT_TRUE(reopened->getShard()->isReadOnly());
+  EXPECT_EQ(1, reopened->getReaderManager().getReader()->liveDocs());
+  EXPECT_EQ("A", b->collections().catalog().find("c")->node);
+}
+
+// Reopen owns the name: a detach or close that starts meanwhile fails fast. A
+// controller move that lands while it opens wins: the reopened writer is
+// closed again and the name answers "served by" the new owner.
+TEST_F(CollectionOwnershipTest, reopenRacingDetachAndAMoveRefusesTheMovedAssignment) {
+  startA();
+  CollectionHelper c(*a, "c");
+  ASSERT_TRUE(c.index(flatdoc("id", "durable"), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(c.index(flatdoc("id", "buffered")).success);
+  startB();
+  auto id = CollectionId::of("c");
+  a->collections().get(id)->fail("injected failure");
+  std::shared_ptr<IndexWriter> reopenedWriter;
+  bool raced = false;
+  Signal::listen("collectionInitialized", [&](void* value, void*, void*) -> void* {
+    auto& collection = *(Collection*)value;
+    if (raced || collection.getId().name != "c") return nullptr;
+    raced = true;
+    reopenedWriter = collection.getShard()->getIndexWriter();
+    EXPECT_THROW(a->detachCollection("c", "B"), CollectionUnavailableError);
+    EXPECT_THROW(a->closeCollection(id), CollectionUnavailableError);
+    EXPECT_THROW(a->reopenCollection(id), CollectionUnavailableError);
+    b->attachCollection("c", true);
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("collectionInitialized"); });
+  servedBy([&] { a->reopenCollection(id); }, "B");
+  ASSERT_TRUE(raced);
+  ASSERT_TRUE(reopenedWriter);
+  EXPECT_TRUE(reopenedWriter->isClosed());
+  servedBy([&] { a->getCollection("c"); }, "B");
+  EXPECT_EQ("B", b->collections().catalog().find("c")->node);
+  EXPECT_EQ(1, b->getCollection("c")->getReaderManager().getReader()->liveDocs()); // the buffered update was dropped
+}
+
 // Every path that ends a writer (demote, close, detach) leaves each update in
 // its final commit or refused whole: none is acknowledged and then dropped.
 TEST_F(CollectionOwnershipTest, updatesRacingDemoteAreInTheFinalCommitOrRefused) {

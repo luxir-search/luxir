@@ -374,6 +374,11 @@ std::shared_ptr<Collection> LuxirNode::attachCollection(const CollectionId& id, 
   return collections_->attach(id, role, force);
 }
 
+std::shared_ptr<Collection> LuxirNode::reopenCollection(const CollectionId& id) {
+  if (following()) throw ReadOnlyError("a follower node repairs its collections by syncing them");
+  return collections_->reopen(id);
+}
+
 void LuxirNode::demoteCollection(const CollectionId& id) {
   if (following()) throw ReadOnlyError("a follower node has no writers to demote");
   collections_->demote(id);

@@ -159,6 +159,9 @@ private:
   std::shared_ptr<Collection> initWriter(const CollectionId& id, std::shared_ptr<Schema> initialSchema = {}, bool startup = false,
                                         std::optional<TenantCatalog::Entry> entry = {});
   void unload(const Transition& transition, const std::shared_ptr<Collection>& expected, std::string reason);
+  // Closes a shard's writer, if any, without a commit: refuses new updates
+  // and drops what it accepted but did not publish. reopen's close step.
+  static void dropWriter(const CollectionId& id, Shard& shard) noexcept;
   // A writer whose newest root is invalid continues from the newest valid one
   // under a new incarnation. Updates opened to match the returned incarnation.
   std::string recoverWriter(const CollectionId& id, TenantCatalog& storage, const std::string& selected, WriterOpen& opened);
@@ -254,6 +257,21 @@ public:
   // refused.
   std::shared_ptr<Collection> attach(const CollectionId& id, Role role, bool force = false);
   std::shared_ptr<Collection> attach(const CollectionId& id, bool force = false) { return attach(id, Role::WRITER, force); }
+  // Opens a failed collection again from its catalog selection, in place and
+  // in one transition, after the damaged or missing objects were repaired or
+  // a transient error has passed: no restart, detach or attach. Applies to a
+  // loaded collection that failed (Collection::fail or a failed writer) and
+  // to a placeholder a failed load left. Never commits: a failed writer is
+  // closed as it is, so the updates it accepted but did not publish are
+  // dropped; the reopened collection serves the last published snapshot.
+  // Files named by corruption markers are verified again. A loaded read-only
+  // view (or demoted writer) reopens read-only, anything else in the node's
+  // role. Refuses a healthy collection (CollectionExistsError), another
+  // node's assignment (CollectionServedByError), also when it moved while
+  // opening (the new writer is closed again), and a concurrent transition.
+  // On failure the name is left as an unavailable placeholder with the new
+  // reason, which reopen or attach can retry.
+  std::shared_ptr<Collection> reopen(const CollectionId& id);
 
   // One collection made by split().
   struct SplitPart {

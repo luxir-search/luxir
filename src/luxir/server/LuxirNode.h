@@ -148,6 +148,11 @@ public:
   std::shared_ptr<Collection> attachCollection(std::string_view name, Collections::Role role, bool force = false) {
     return attachCollection(CollectionId::of(name), role, force);
   }
+  // Opens a failed collection again in place once its objects are repaired
+  // (Collections::reopen). Drops the updates a failed writer accepted but
+  // did not publish.
+  std::shared_ptr<Collection> reopenCollection(const CollectionId& id);
+  std::shared_ptr<Collection> reopenCollection(std::string_view name) { return reopenCollection(CollectionId::of(name)); }
   // Commits and closes the collection's writer and keeps serving it
   // read-only (the first half of a writer handoff).
   void demoteCollection(const CollectionId& id);
