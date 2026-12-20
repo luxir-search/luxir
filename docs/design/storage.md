@@ -140,8 +140,13 @@ one conditional write can apply, and a refused condition leaves read-only
 recovery. The writer can confirm a visible candidate by syncing it. If a new
 owner retained the tip, confirmation succeeds and the displaced writer stops
 admitting updates. A durability barrier failure after possible installation, or during confirmation,
-fails the writer and retains the candidate and its dependencies. An unresolved
-outcome also fails the writer and retains those files.
+fails the writer and retains the candidate and its dependencies. An outcome
+still unknown when the budget runs out leaves the writer usable but blocked:
+it retains the candidate, retires no file, and publishes nothing else until a
+later publication resumes the same swap (a replay that cannot certify
+non-application, since the first request may still land) and settles it. A
+resumed swap that installs or observes the candidate makes it the writer's
+published state before that publication is assembled.
 
 CATALOG updates and STATE creation, claims, and follower installs can accept
 an observed publication after a failed durability barrier if the bytes match

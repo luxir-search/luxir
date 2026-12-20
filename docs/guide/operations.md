@@ -890,9 +890,14 @@ round. Once the condition is refused, recovery only reads. The writer can
 acknowledge an observed candidate after syncing it, including when a new
 owner retained that tip. A durability barrier failure after possible
 installation, or during confirmation, fails the writer and retains the
-candidate and its files, as do an unresolved outcome or a lost writer fence.
-The collection then answers "unavailable" until it is detached and attached,
-or the node restarts.
+candidate and its files, as does a lost writer fence. The collection then
+answers "unavailable" until it is detached and attached, or the node restarts;
+the log names the cause. An outcome still unknown after the retry budget does
+not fail the writer: the commit returns the storage error, the candidate and
+every file are kept, searches keep the last published snapshot and updates
+are still accepted, but each later commit first replays the same swap and
+fails without publishing until `STATE` shows the candidate (it then becomes
+the published state and the commit goes ahead).
 
 Catalog updates and `STATE` creation, claims, and follower installs can
 reconcile a failed durability barrier by reading back matching bytes and

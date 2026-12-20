@@ -8,6 +8,7 @@
 #include "MergeStage.h"
 #include "luxir/store/ReadRound.h"
 #include "luxir/store/Manifest.h"
+#include "luxir/store/FileIOException.h"
 
 #include <algorithm>
 #include <chrono>
@@ -584,6 +585,7 @@ IndexWriter::~IndexWriter() {
 void IndexWriter::fail(std::string reason) {
   std::lock_guard publicationLock(publicationMutex);
   if (failed.load(std::memory_order_acquire)) return;
+  LOG_ERROR("collection '{}': index writer failed: {}", logName, reason);
   failLocked(std::make_shared<const std::string>(std::move(reason)));
 }
 
@@ -1994,6 +1996,7 @@ std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
     std::function<std::shared_ptr<Schema>(const Schema*)> change, bool request) {
   std::unique_lock lock(publicationMutex);
   if (isClosed()) throw IndexWriterClosedError("index writer is closed");
+  resolvePublicationLocked();
   if (request && admissionStopped()) throw ReadOnlyError("collection no longer accepts updates on this node");
   auto previous = getSchema();
   auto schema = change(previous.get());
@@ -3250,6 +3253,12 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
   });
   if (msg.result.errored()) return true;
   if (failed.load(std::memory_order_acquire)) throw IndexWriterClosedError("index writer has failed");
+  {
+    // Settle an earlier commit whose STATE swap is unresolved before this one
+    // reads the published state (coreGen, lastCommittedSegIds) it builds on.
+    std::lock_guard publicationLock(publicationMutex);
+    resolvePublicationLocked();
+  }
   // TODO: if nothing actually changed, we could skip writing a new commit at this point.
   // Not for a commit that waits for replicas: that wait relies on a generation
   // newer than any follower has acknowledged, even after a follower restart.
@@ -3501,6 +3510,9 @@ void IndexWriter::tryDeleteSegments() {
     std::vector<std::string> unreferencedSharedFiles;
     {
       std::lock_guard publicationLock(publicationMutex);
+      // STATE may name an unresolved candidate that references files the
+      // last published snapshot does not: retire nothing until it settles.
+      if (unresolvedPublication) return;
       const std::lock_guard<std::mutex> lock(indexMutex);
       names.swap(pendingRetirement);
       localDeleteList = takeDeletableSegmentsLocked();
@@ -4054,6 +4066,13 @@ IndexSortPtr IndexWriter::flushedIndexSort(SegInfo& seg, const Schema& schema) {
 // Caller holds publicationMutex (or is constructing this writer).
 void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena, std::shared_ptr<Schema> schema) {
   if (failed.load(std::memory_order_acquire)) throw IndexWriterClosedError("index writer has failed");
+  // Never publish over an unknown outcome. Callers resolve before assembling
+  // info; this one appeared since (a concurrent schema publication).
+  if (unresolvedPublication) {
+    // The cause can name storage paths: it stays in the log.
+    throw FileIOException(ErrorKind::UNAVAILABLE, "publication_unresolved",
+                          "an earlier commit's publication is unresolved; see the server log");
+  }
   auto previous = lastSnapshot.load();
   auto previousSchema = previous ? previous->schema : nullptr;
   if (schema) {
@@ -4127,27 +4146,30 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
       std::make_shared<const std::vector<std::byte>>(std::move(serialized)), schema,
       CommitId{incarnation, info.index_gen}, info.commit_time, filesOf(info), CommitSnapshot::populatedOf(info), digest,
       std::move(openCores));
-  std::pmr::monotonic_buffer_resource retirementArena;
-  api::IndexInfo obsolete;
-  if (previous) obsolete = Manifest::decode(previous->bytes, retirementArena);
-  boost::unordered_flat_set<std::string> retainedFiles;
+  CandidatePublication candidate{snapshot, previous, std::move(dictionarySlots), std::move(segmentIds),
+                                 std::move(auxIndexes), std::move(overlays), {},
+                                 Manifest::tip(info.index_gen, info.writer_epoch), {}};
   if (previous) {
     // A merge may have captured an older liveGen without opening it yet.
     // Segment retirement handles data and liveDocs separately, preserving only
     // published/current liveDocs and the generation a merge actually captured.
+    std::pmr::monotonic_buffer_resource retirementArena;
+    auto obsolete = Manifest::decode(previous->bytes, retirementArena);
     for (const auto& segment : obsolete.segments) {
-      if (ownedSegments.contains(segment.seg_id)) for (const auto& file : segment.files) retainedFiles.emplace(file.name);
+      if (ownedSegments.contains(segment.seg_id)) {
+        for (const auto& file : segment.files) candidate.retainedFiles.emplace(file.name);
+      }
     }
   }
-  const auto tip = Manifest::tip(info.index_gen, info.writer_epoch);
+  const auto& tip = candidate.tip;
   manifestNames.push_back(Manifest::name(info.index_gen, info.writer_epoch));
-  auto failure = std::make_shared<const std::string>("snapshot publication failed");
   auto superseded = std::make_shared<const std::string>("index writer was superseded");
   auto failSuperseded = [&] {
     failLocked(superseded);
     try { if (onSuperseded) onSuperseded(); } catch (...) {}
   };
   bool retainCandidate = false;
+  bool advanced = false;
   try {
     Manifest::commit(dir, info.index_gen, *snapshot->bytes, info.writer_epoch);
     retainCandidate = true;
@@ -4156,82 +4178,32 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
       retainCandidate = false;
       std::rethrow_exception(advance.notApplied);
     }
+    advanced = true;
     if (advance.ownsState) Signal::emit("manifestDurable", this);
-    // Update dictionary formats before making the new schema visible.
-    if (dictionarySlots) storedDictionaries.setSchema(std::move(*dictionarySlots));
-    {
-      std::lock_guard lock(indexMutex);
-      bool policyChanged = false;
-      for (const auto& segment : info.segments) {
-        SegInfo* seg = nullptr;
-        if (auto it = segInfos.find(segment.seg_id); it != segInfos.end()) {
-          seg = it->second.get();
-          if (seg->firstCommitTime != segment.commit_time) policyChanged = true;
-        } else {
-          // A concurrent merge can move a still-published source to retirement.
-          auto retired = std::ranges::find_if(segmentsToDelete,
-              [&](const auto& candidate) { return candidate->segId == segment.seg_id; });
-          if (retired != segmentsToDelete.end()) seg = retired->get();
-        }
-        if (!seg) continue; // initial/reopen publication has no mutable segment state
-        seg->lastCommitTime = info.commit_time;
-        seg->firstCommitTime = segment.commit_time;
-        seg->publishedLiveGen = segment.live_gen;
-        for (const auto& overlay : segment.overlays) {
-          auto owning = std::ranges::find_if(seg->auxOverlays, [&](const auto& candidate) {
-            return candidate.name == overlay.name && candidate.gen == overlay.gen;
-          });
-          if (owning != seg->auxOverlays.end()) owning->commit_time = overlay.commit_time;
-        }
-      }
-      indexGen = info.index_gen;
-      coreGen = info.core_gen;
-      schemaGen_ = schema->gen_;
-      durableUpdateVersion = info.update_version;
-      lastCommittedSegIds.swap(segmentIds);
-      currentAuxIndexes_.swap(auxIndexes);
-      currentSegmentOverlays_.swap(overlays);
-      lastCommitTime = info.commit_time;
-      const auto* oldPolicy = previous && previous->schema ? previous->schema->mergePolicy.get() : nullptr;
-      bool sortChanged = previousSchema && previousSchema->indexSort != schema->indexSort &&
-          (!previousSchema->indexSort || !schema->indexSort || *previousSchema->indexSort != *schema->indexSort);
-      if (sortChanged) {
-        std::erase_if(stalledMerges, [](const StalledMerge& stalled) { return stalled.order || stalled.scratch; });
-      }
-      lastSnapshot.store(snapshot);
-      if (advance.ownsState && (policyChanged || oldPolicy != schema->mergePolicy.get() || sortChanged)) {
-        ++policyInputsGeneration;
-        _requestMergeCheckLocked();
-      }
-    }
+    installPublication(candidate, info, advance.ownsState);
     if (!advance.ownsState) {
       failSuperseded();
       return;
     }
-    // Open the reader on the publishing thread (the commit node or the schema
-    // caller), once durable so a failed publication does not pay for it, and
-    // before advertising, so searches find it on their lock-free path. An idle
-    // collection skips it and its next search reopens. Best-effort and
-    // nothrow: on failure searches reopen.
-    std::shared_ptr<IndexReader> opened;
-    auto& readers = snapshots.readers;
-    if (!readers.isClosed() && readers.searchedRecently()) {
-      try {
-        opened = readers.prepare(*snapshot);
-      } catch (const std::exception& e) {
-        if (!readers.isClosed()) LOG_WARN("Reader open on publication failed; searches will reopen: {}", e.what());
-      } catch (...) {
-        if (!readers.isClosed()) LOG_WARN("Reader open on publication failed; searches will reopen: unknown exception");
-      }
-    }
-    snapshots.publish(snapshot, std::move(opened));
   } catch (...) {
     if (retainCandidate) {
-      try { throw; } catch (const WriterSupersededError&) {
-        failSuperseded();
-        throw;
-      } catch (...) {}
-      failLocked(failure);
+      auto cause = std::current_exception();
+      if (!advanced && writerState.outcomeUnknown) {
+        // The candidate is durable and STATE may name it now or later. Keep
+        // it and everything it references until a later commit settles it;
+        // until then this writer publishes nothing else.
+        try {
+          candidate.reason = failureMessage(cause);
+          LOG_ERROR("collection '{}': commit {} is written but whether STATE names it is unknown: {}; commits fail "
+                    "and file retirement waits until a later commit resolves it",
+                    logName, tip, candidate.reason);
+          unresolvedPublication.emplace(std::move(candidate));
+        } catch (...) {
+          failPublicationLocked(cause);
+        }
+      } else {
+        failPublicationLocked(cause);
+      }
     } else {
       // A failed candidate can be complete but unacknowledged. Its dependencies
       // are durable, so even a crash during cleanup is recoverable. Never reuse
@@ -4252,17 +4224,101 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
     }
     throw;
   }
-  // Retirement is best-effort after durability. Reappearing obsolete names
-  // after a crash are harmless; the newest root never references them.
+  retirePublication(candidate, info.index_gen);
+}
+
+// Caller holds publicationMutex. STATE names candidate durably. When a new
+// owner retained the tip (ownsState false), the state is recorded but nothing
+// is advertised and no merge is requested: the caller fails as superseded.
+void IndexWriter::installPublication(CandidatePublication& candidate, const api::IndexInfo& info, bool ownsState) {
+  const auto& snapshot = candidate.snapshot;
+  const auto& schema = snapshot->schema;
+  const auto& previous = candidate.previous;
+  auto previousSchema = previous ? previous->schema : nullptr;
+  // Update dictionary formats before making the new schema visible.
+  if (candidate.dictionarySlots) {
+    storedDictionaries.setSchema(std::move(*candidate.dictionarySlots));
+    candidate.dictionarySlots.reset();
+  }
+  {
+    std::lock_guard lock(indexMutex);
+    bool policyChanged = false;
+    for (const auto& segment : info.segments) {
+      SegInfo* seg = nullptr;
+      if (auto it = segInfos.find(segment.seg_id); it != segInfos.end()) {
+        seg = it->second.get();
+        if (seg->firstCommitTime != segment.commit_time) policyChanged = true;
+      } else {
+        // A concurrent merge can move a still-published source to retirement.
+        auto retired = std::ranges::find_if(segmentsToDelete,
+            [&](const auto& retiring) { return retiring->segId == segment.seg_id; });
+        if (retired != segmentsToDelete.end()) seg = retired->get();
+      }
+      if (!seg) continue; // initial/reopen publication has no mutable segment state
+      seg->lastCommitTime = info.commit_time;
+      seg->firstCommitTime = segment.commit_time;
+      seg->publishedLiveGen = segment.live_gen;
+      for (const auto& overlay : segment.overlays) {
+        auto owning = std::ranges::find_if(seg->auxOverlays, [&](const auto& published) {
+          return published.name == overlay.name && published.gen == overlay.gen;
+        });
+        if (owning != seg->auxOverlays.end()) owning->commit_time = overlay.commit_time;
+      }
+    }
+    indexGen = info.index_gen;
+    coreGen = info.core_gen;
+    schemaGen_ = schema->gen_;
+    durableUpdateVersion = info.update_version;
+    lastCommittedSegIds.swap(candidate.segmentIds);
+    currentAuxIndexes_.swap(candidate.auxIndexes);
+    currentSegmentOverlays_.swap(candidate.overlays);
+    lastCommitTime = info.commit_time;
+    commitCount.fetch_add(1, std::memory_order_relaxed);
+    const auto* oldPolicy = previous && previous->schema ? previous->schema->mergePolicy.get() : nullptr;
+    bool sortChanged = previousSchema && previousSchema->indexSort != schema->indexSort &&
+        (!previousSchema->indexSort || !schema->indexSort || *previousSchema->indexSort != *schema->indexSort);
+    if (sortChanged) {
+      std::erase_if(stalledMerges, [](const StalledMerge& stalled) { return stalled.order || stalled.scratch; });
+    }
+    lastSnapshot.store(snapshot);
+    if (ownsState && (policyChanged || oldPolicy != schema->mergePolicy.get() || sortChanged)) {
+      ++policyInputsGeneration;
+      _requestMergeCheckLocked();
+    }
+  }
+  if (!ownsState) return;
+  // Open the reader on the publishing thread (the commit node or the schema
+  // caller), once durable so a failed publication does not pay for it, and
+  // before advertising, so searches find it on their lock-free path. An idle
+  // collection skips it and its next search reopens. Best-effort and
+  // nothrow: on failure searches reopen.
+  std::shared_ptr<IndexReader> opened;
+  auto& readers = snapshots.readers;
+  if (!readers.isClosed() && readers.searchedRecently()) {
+    try {
+      opened = readers.prepare(*snapshot);
+    } catch (const std::exception& e) {
+      if (!readers.isClosed()) LOG_WARN("Reader open on publication failed; searches will reopen: {}", e.what());
+    } catch (...) {
+      if (!readers.isClosed()) LOG_WARN("Reader open on publication failed; searches will reopen: unknown exception");
+    }
+  }
+  snapshots.publish(snapshot, std::move(opened));
+}
+
+// Retirement is best-effort after durability. Reappearing obsolete names
+// after a crash are harmless; the newest root never references them.
+void IndexWriter::retirePublication(const CandidatePublication& candidate, uint64_t indexGen) noexcept {
   try {
-    if (previous) {
-      auto names = CommitSnapshotRegistry::obsoleteFiles(*previous, *snapshot, std::move(retainedFiles));
+    if (candidate.previous) {
+      auto names = CommitSnapshotRegistry::obsoleteFiles(*candidate.previous, *candidate.snapshot,
+                                                         candidate.retainedFiles);
       pendingRetirement.insert(pendingRetirement.end(),
           std::make_move_iterator(names.begin()), std::make_move_iterator(names.end()));
     }
     std::erase_if(manifestNames, [&](const auto& name) {
       auto gen = Manifest::generationOf(name);
-      if (gen == info.index_gen) return false;
+      if (gen == indexGen) return false;
       pendingRetirement.push_back(name);
       return true;
     });
@@ -4271,6 +4327,61 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
   } catch (...) {
     LOG_WARN("Snapshot cleanup failed: unknown exception");
   }
+}
+
+// Caller holds publicationMutex.
+void IndexWriter::failPublicationLocked(const std::exception_ptr& cause) {
+  bool superseded = false;
+  try { std::rethrow_exception(cause); } catch (const WriterSupersededError&) {
+    superseded = true;
+  } catch (...) {}
+  if (superseded) {
+    LOG_WARN("collection '{}': index writer was superseded by another owner", logName);
+    failLocked(std::make_shared<const std::string>("index writer was superseded"));
+    try { if (onSuperseded) onSuperseded(); } catch (...) {}
+    return;
+  }
+  auto reason = "snapshot publication failed: " + failureMessage(cause);
+  LOG_ERROR("collection '{}': index writer failed: {}", logName, reason);
+  failLocked(std::make_shared<const std::string>(std::move(reason)));
+}
+
+void IndexWriter::resolvePublicationLocked() {
+  if (!unresolvedPublication) return;
+  if (failed.load(std::memory_order_acquire)) throw IndexWriterClosedError("index writer has failed");
+  auto& pending = *unresolvedPublication;
+  auto superseded = std::make_shared<const std::string>("index writer was superseded");
+  IncarnationState::Advance advance;
+  try {
+    // Resumed: the swap either installs (now or by the earlier request) or
+    // stays unknown; it never certifies non-application.
+    advance = writerState.advance(dir, pending.tip, [&] { latchFailureLocked(superseded); }, true);
+    if (advance.notApplied) std::rethrow_exception(advance.notApplied);
+  } catch (...) {
+    auto cause = std::current_exception();
+    if (writerState.outcomeUnknown) {
+      pending.reason = failureMessage(cause);
+      LOG_LIMITED(LOG_WARN, "collection '{}': commit {} is still unresolved: {}", logName, pending.tip, pending.reason);
+      throw;
+    }
+    failPublicationLocked(cause);
+    throw;
+  }
+  LOG_INFO("collection '{}': commit {} resolved as published", logName, pending.tip);
+  auto candidate = std::move(pending);
+  unresolvedPublication.reset();
+  std::pmr::monotonic_buffer_resource arena;
+  auto info = Manifest::decode(candidate.snapshot->bytes, arena);
+  try {
+    if (advance.ownsState) Signal::emit("manifestDurable", this);
+    installPublication(candidate, info, advance.ownsState);
+    // A new owner retained the tip: the candidate is published, by them.
+    if (!advance.ownsState) throw WriterSupersededError();
+  } catch (...) {
+    failPublicationLocked(std::current_exception());
+    throw;
+  }
+  retirePublication(candidate, info.index_gen);
 }
 
 void IndexWriter::segmentToWire(const SegInfo& seg, api::SegmentInfo& wire, std::pmr::memory_resource& arena) {
@@ -4310,6 +4421,7 @@ void IndexWriter::segmentToWire(const SegInfo& seg, api::SegmentInfo& wire, std:
 void IndexWriter::publishIdleReplacements(UpdateMessage& msg) {
   auto cleanup = scope_guard([&] { tryDeleteSegments(); });
   std::unique_lock publication(publicationMutex);
+  resolvePublicationLocked();
   auto snapshot = lastSnapshot.load();
   std::pmr::monotonic_buffer_resource arena;
   auto info = Manifest::decode(snapshot->bytes, arena);

@@ -5895,42 +5895,130 @@ TEST_F(IndexWriterTest, lostStateReplyAndObservationResolveAfterRefusal) {
   }
 }
 
-TEST_F(IndexWriterTest, unresolvedStateSwapKeepsOutstandingCandidate) {
+// A swap whose outcome stays unknown keeps its candidate and leaves the writer
+// usable: later commits fail (never publishing over it) until one settles it,
+// whether the first request lands late or a replay installs it.
+TEST_F(IndexWriterTest, unresolvedStateSwapKeepsCandidateUntilALaterCommitResolvesIt) {
   for (bool rejected : {false, true}) {
-    SCOPED_TRACE(rejected);
-    PendingStateDirectory dir;
-    CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
-    IndexWriter writer(snapshots);
-    auto before = IncarnationState::read(dir).value();
-    auto generation = test::readDurableIndexInfo(dir)->index_gen + 1;
-    dir.defer = true;
-    dir.replay = [=](const auto&) -> std::optional<Directory::PublicationVersion> {
-      if (rejected) throw PublicationNotApplied(FileIOException("replay rejected before send").info());
-      throw FileIOException("replay reply lost");
-    };
-    addDoc(writer);
-    try {
-      writer.commit();
-      ADD_FAILURE() << "claimed success with a pending STATE request";
-    } catch (const FileIOException& e) {
-      EXPECT_STREQ("first STATE request timed out", e.what());
-      EXPECT_EQ(nullptr, dynamic_cast<const PublicationNotApplied*>(&e));
+    for (bool lands : {false, true}) {
+      SCOPED_TRACE(std::format("rejected={} lands={}", rejected, lands));
+      PendingStateDirectory dir;
+      CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+      IndexWriter writer(snapshots);
+      auto before = IncarnationState::read(dir).value();
+      auto generation = test::readDurableIndexInfo(dir)->index_gen + 1;
+      dir.defer = true;
+      dir.replay = [=](const auto&) -> std::optional<Directory::PublicationVersion> {
+        if (rejected) throw PublicationNotApplied(FileIOException("replay rejected before send").info());
+        throw FileIOException("replay reply lost");
+      };
+      ExpectLog quiet({"is written but whether STATE names it", "is still unresolved", "STATE swap for"});
+      addDoc(writer);
+      try {
+        writer.commit();
+        ADD_FAILURE() << "claimed success with a pending STATE request";
+      } catch (const FileIOException& e) {
+        EXPECT_STREQ("first STATE request timed out", e.what());
+        EXPECT_EQ(nullptr, dynamic_cast<const PublicationNotApplied*>(&e));
+      }
+      EXPECT_FALSE(writer.isClosed());
+      EXPECT_EQ(nullptr, writer.getFailureReason());
+      EXPECT_EQ("first STATE request timed out", writer.unresolvedPublicationReason());
+      EXPECT_EQ(2, dir.sends);
+      EXPECT_EQ(0, dir.applications);
+      EXPECT_EQ(before.version, IncarnationState::read(dir)->version);
+      auto candidate = Manifest::read(dir, generation, before.value.epoch);
+      ASSERT_TRUE(candidate);
+      std::pmr::monotonic_buffer_resource arena;
+      test::expectValidInventory(dir, Manifest::decode(candidate, arena));
+
+      // Still unknown: the next commit replays the same swap, fails, and
+      // publishes nothing of its own.
+      addDoc(writer);
+      EXPECT_THROW(writer.commit(), FileIOException);
+      EXPECT_FALSE(writer.isClosed());
+      EXPECT_EQ(4, dir.sends);
+      EXPECT_EQ(0, dir.applications);
+      EXPECT_EQ(before.version, IncarnationState::read(dir)->version);
+      EXPECT_FALSE(dir.openFile(Manifest::name(generation + 1, before.value.epoch)));
+
+      // Storage recovers. Either the first request lands late, or the replay
+      // of the next commit installs the candidate; then that commit publishes.
+      if (lands) {
+        ASSERT_TRUE(dir.deliver());
+      }
+      dir.defer = false;
+      auto committed = writer.commit();
+      ASSERT_TRUE(committed);
+      EXPECT_EQ(generation + 1, committed->index_gen);
+      EXPECT_EQ("", writer.unresolvedPublicationReason());
+      if (!lands) {
+        EXPECT_FALSE(dir.deliver()) << "the late request must not apply over a later swap";
+      }
+      IndexReader reader(dir);
+      EXPECT_EQ(generation + 1, reader.commitId());
+      EXPECT_EQ(2, reader.liveDocs());
+      EXPECT_EQ(2, writer.snapshots.readers.getReader()->liveDocs());
+      addDoc(writer);
+      EXPECT_EQ(generation + 2, writer.commit()->index_gen);
+      EXPECT_EQ(3, IndexReader(dir).liveDocs());
     }
-    EXPECT_TRUE(writer.isClosed());
-    EXPECT_EQ(2, dir.sends);
-    EXPECT_EQ(0, dir.applications);
-    EXPECT_EQ(before.version, IncarnationState::read(dir)->version);
-    auto candidate = Manifest::read(dir, generation, before.value.epoch);
-    ASSERT_TRUE(candidate);
-    std::pmr::monotonic_buffer_resource arena;
-    test::expectValidInventory(dir, Manifest::decode(candidate, arena));
-    auto delivered = dir.deliver();
-    ASSERT_TRUE(delivered);
-    EXPECT_EQ(*delivered, IncarnationState::read(dir)->version);
-    IndexReader reader(dir);
-    EXPECT_EQ(generation, reader.commitId());
-    EXPECT_EQ(1, reader.liveDocs());
   }
+}
+
+// While a swap is unresolved, STATE may name its candidate, so nothing the
+// candidate references may be retired, even when a delete pass empties one
+// of its segments.
+TEST_F(IndexWriterTest, unresolvedStateSwapHoldsFileRetirement) {
+  PendingStateDirectory dir;
+  CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+  IndexWriter writer(snapshots);
+  auto before = IncarnationState::read(dir).value();
+  auto generation = test::readDurableIndexInfo(dir)->index_gen + 1;
+  // Sequenced like requests, so the delete below reaches the pass frontier.
+  auto update = [&](bool add) {
+    ProbeUpdate msg;
+    msg.body = [&] {
+      auto& inverter = writer.obtainInverter(msg.updateVersion);
+      if (add) {
+        inverter.startDoc();
+        inverter.getIndexHandler("id").index(inverter, "a");
+        inverter.finishDoc();
+      } else {
+        inverter.deleteId("a", msg.updateVersion);
+      }
+      writer.releaseInverter(inverter, true);
+    };
+    return completes(msg, writer);
+  };
+  ASSERT_TRUE(update(true));
+  dir.defer = true;
+  dir.replay = [](const auto&) -> std::optional<Directory::PublicationVersion> {
+    throw FileIOException("replay reply lost");
+  };
+  ExpectLog quiet({"is written but whether STATE names it", "STATE swap for"});
+  EXPECT_THROW(writer.commit(), FileIOException);
+  ASSERT_NE("", writer.unresolvedPublicationReason());
+  auto candidate = Manifest::read(dir, generation, before.value.epoch);
+  ASSERT_TRUE(candidate);
+  std::pmr::monotonic_buffer_resource arena;
+  auto candidateInfo = Manifest::decode(candidate, arena);
+  ASSERT_EQ(1u, candidateInfo.segments.size());
+
+  ASSERT_TRUE(update(false));
+  writer.updateGraph->wait_for_all();
+  runDeletePass(writer);
+  EXPECT_FALSE(writer.segInfos.contains(candidateInfo.segments[0].seg_id)) << "test premise: the pass emptied it";
+  test::expectValidInventory(dir, candidateInfo);
+
+  // The late request lands: the candidate is the published state.
+  ASSERT_TRUE(dir.deliver());
+  dir.defer = false;
+  test::expectValidInventory(dir, *test::readDurableIndexInfo(dir));
+  auto committed = writer.commit();
+  ASSERT_TRUE(committed);
+  EXPECT_EQ(generation + 1, committed->index_gen);
+  EXPECT_EQ(0, IndexReader(dir).liveDocs());
 }
 
 TEST_F(IndexWriterTest, lateStateRequestAndReplayApplyOnlyOnce) {

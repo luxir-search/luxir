@@ -41,6 +41,19 @@ struct IncarnationState {
   // Resolve an uncertain swap by reading and replaying identical bytes against
   // the same version. After a refusal only read. An unresolved outcome throws
   // and the candidate and its files must be retained.
-  [[nodiscard]] Advance advance(Directory& dir, std::string_view tip, const std::function<void()>& lostOwner = {});
+  //
+  // resumed: an earlier advance to the same tip gave up with outcomeUnknown.
+  // Its request may still install the tip, so nothing this call sees
+  // certifies that the swap cannot apply: it ends installed, fenced, failed
+  // for good, or unknown again.
+  [[nodiscard]] Advance advance(Directory& dir, std::string_view tip, const std::function<void()>& lostOwner = {},
+      bool resumed = false);
+
+  // Set when the last advance threw because its retry budget ran out while
+  // the outcome was still unknown: no observation settled it, and no
+  // durability barrier, decode or conflict failed. The candidate may be
+  // installed or not; the value and version still describe the state before
+  // it, so advancing to the same tip again (resumed) resolves it.
+  bool outcomeUnknown = false;
 };
 }
