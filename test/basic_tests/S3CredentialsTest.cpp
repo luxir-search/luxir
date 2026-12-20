@@ -1,5 +1,7 @@
 // Copyright 2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
+#include "luxir/server/Prometheus.h"
+#include "luxir/server/Stats.h"
 #include "luxir/store/FileIOException.h"
 #include "luxir/store/StorageRegistry.h"
 #include "luxir/store/object/Crc64Nvme.h"
@@ -2026,6 +2028,14 @@ TEST_F(S3SessionTest, ADirectWriterFlushesAcknowledgedRowsAcrossARejection) {
     EXPECT_EQ(1u, stats.authReplays);
     EXPECT_EQ(1u, stats.credentialRejections);
     EXPECT_EQ(2u, stats.credentialFetches);
+    std::pmr::monotonic_buffer_resource arena;
+    api::StatsResponse response;
+    gatherStats(writer, {}, response, arena);
+    ASSERT_TRUE(response.s3);
+    EXPECT_EQ(1u, response.s3->auth_replays);
+    ASSERT_TRUE(response.s3->credential_seconds);
+    response.s3->credential_seconds = 0;
+    EXPECT_TRUE(renderPrometheus(response).contains("luxir_s3_credential_seconds{role=\"storage\"} 0\n"));
   }
   // The part that was rejected went again with the same bytes, and the second session signed what came last.
   EXPECT_EQ(1u, expectRepeats());

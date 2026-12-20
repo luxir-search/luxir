@@ -1008,9 +1008,13 @@ TEST(S3ObjectStoreTest, OperationAbortedIsRetriedAndNotImplementedIsNot) {
 
   // An unsupported operation is answered once. A checksum read still reports that there is no checksum,
   // as it does for an object without a full one, and tells both from a key without an object.
+  auto beforeGet = store.stats();
   proxy.respond(501, "<Error><Code>NotImplemented</Code></Error>");
   EXPECT_EQ("S3 501 NotImplemented (bucket example-bucket, key sample)",
             configurationError([&] { store.getWhole(sample, 1); }));
+  auto afterGet = store.stats();
+  EXPECT_EQ(beforeGet.requestErrors + 1, afterGet.requestErrors);
+  EXPECT_EQ(beforeGet.unknownWrites, afterGet.unknownWrites);
   using Miss = ObjectStore::ChecksumMiss;
   auto miss = [&] {
     auto result = store.checksum(sample);
@@ -1025,6 +1029,7 @@ TEST(S3ObjectStoreTest, OperationAbortedIsRetriedAndNotImplementedIsNot) {
   EXPECT_EQ(Miss::ABSENT, miss());
   EXPECT_EQ(15u, store.stats().attempts);
   // On a conditional write the reply does not say that nothing was written, so the outcome stays open.
+  auto beforeWrites = store.stats();
   ObjectStore::Part part{1, "\"tag\"", 0};
   for (bool complete : {false, true}) {
     proxy.respond(501, "<Error><Code>NotImplemented</Code></Error>");
@@ -1035,6 +1040,9 @@ TEST(S3ObjectStoreTest, OperationAbortedIsRetriedAndNotImplementedIsNot) {
               result.diagnostic());
   }
   EXPECT_EQ(17u, store.stats().attempts);
+  auto afterWrites = store.stats();
+  EXPECT_EQ(beforeWrites.requestErrors, afterWrites.requestErrors);
+  EXPECT_EQ(beforeWrites.unknownWrites + 2, afterWrites.unknownWrites);
   // The capability probe names it: a store without conditional writes will not gain them on a retry.
   proxy.respond(501, "<Error><Code>NotImplemented</Code></Error>");
   proxy.respond(404, "<Error><Code>NoSuchKey</Code></Error>"); // The probe removes its key.

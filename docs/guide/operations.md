@@ -1256,6 +1256,13 @@ be read for another reason carries that failure in its `error`, and the
 failure is logged. Each collection index is sampled coherently, but a
 node-wide response is not one transaction across collections.
 
+Node `/_stats` reports `s3` while the storage or bucket sync client is open.
+`luxir_s3_*` carries its role (`storage` or `bucket_sync`). Counters reset when
+the client opens. Compare attempts, retries, and throttles to spot extra
+traffic. Unknown writes may later be verified by the caller. The
+`credential_seconds` gauge measures remaining signing time and is absent for
+fixed keys. These stats carry no bucket, endpoint, key or credential.
+
 Each serving collection also reports its `activity` since it was opened:
 searches and index batches by outcome with their summed `seconds`, whole
 commits by outcome with their summed `seconds`, and the
@@ -1461,6 +1468,8 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_search_read_rounds_total`, `luxir_search_read_ranges_total`, `luxir_search_read_bytes_total` | Cache rounds finished searches waited for, and the ranges and bytes those rounds required; see the profile's `read_*` fields above. Zero on RAM and mmap storage. |
 | `luxir_search_source_requests_total`, `luxir_search_source_bytes_total` | Preads and object GETs sent for reads finished searches started, and the bytes they returned. |
 | `luxir_range_cache_*` | The range cache layer, when it is on: capacity, chunk size, charged, resident and loading bytes, and `_total` counters of source fetches, joins, admission attempts, waits and failures, and evictions. See `memory.range_cache` above. |
+| `luxir_s3_*_total` | S3 client submissions, transfer attempts, retries, backoffs, ambiguous multipart initiations, throttles, credential renewal and replays, request errors, and unknown writes, by `role`. |
+| `luxir_s3_credential_waiters`, `luxir_s3_credential_seconds` | Requests waiting for credentials and whole seconds until the signing cutoff, by `role`. Seconds are only reported for renewable credentials. |
 | `luxir_search_fanout_parallel_searches_total`, `luxir_search_fanout_decisions_total`, `luxir_search_fanout_shares_total` | What the adaptive fan-out (`max_parallel: 0`) decided; see [Threads and streaming backpressure](#threads-and-streaming-backpressure). |
 | `luxir_index_batches_total`, `luxir_index_batches_in_flight`, `luxir_index_batch_duration_seconds` | Index-batch processing inside the engine, excluding queueing and commit work. HTTP NDJSON can produce many batches per request. A batch fails only when none of it applied. |
 | `luxir_index_update_wait_seconds` | Update messages waiting in a collection's writer, from submission to the start of processing: the writer's serial admission plus waiting for an indexing worker. Commit requests and internal commits are messages too. |

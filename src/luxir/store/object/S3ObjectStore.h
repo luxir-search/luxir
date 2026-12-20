@@ -55,6 +55,8 @@ public:
     std::optional<uint64_t> credentialSeconds; // Until the credentials in use stop being handed out. Empty for fixed keys.
     uint64_t credentialRejections; // Credentials withdrawn before their stated expiry because S3 called their token expired.
     uint64_t authReplays;          // Requests that went back for other credentials after S3 rejected the token of an attempt.
+    uint64_t requestErrors;        // Requests completed with an exception, including cancellation.
+    uint64_t unknownWrites;        // Conditional writes returned UNKNOWN before any caller proof.
   };
 private:
   enum class Operation { GET, HEAD, CHECKSUM, LIST, PUT, BEGIN, PART, COMPLETE, ABORT, REMOVE };

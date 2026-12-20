@@ -348,6 +348,29 @@ void bucketSync(Renderer& r, const api::BucketSyncStatus& sync, std::string_view
   gauge("state", 1, PrometheusText::label("state", sync.state));
 }
 
+void s3Client(Renderer& r, const api::S3ClientStats& s) {
+  auto labels = PrometheusText::label("role", s.role);
+  for (auto [name, help, value] : {
+           std::tuple{"luxir_s3_requests_total", "Logical S3 submissions, including submit refusals and excluding provider HTTP.", s.requests},
+           {"luxir_s3_attempts_total", "S3 transfer starts, including failed connects.", s.attempts},
+           {"luxir_s3_retries_total", "Extra S3 transfer starts, including throttling and authentication retries.", s.retries},
+           {"luxir_s3_backoffs_total", "Retry delays scheduled, including delays later cancelled.", s.backoffs},
+           {"luxir_s3_ambiguous_begins_total", "Multipart initiations that may have applied.", s.ambiguous_begins},
+           {"luxir_s3_throttles_total", "Recognized S3 throttle replies.", s.throttles},
+           {"luxir_s3_credential_fetches_total", "Completed credential provider rounds, including the successful open.", s.credential_fetches},
+           {"luxir_s3_credential_failures_total", "Credential provider rounds with a fetch error or refused reply.", s.credential_failures},
+           {"luxir_s3_credential_unchanged_total", "Credential provider rounds that repeated the credentials in use.", s.credential_unchanged},
+           {"luxir_s3_credential_rejections_total", "Rejected credential generations still current at renewal.", s.credential_rejections},
+           {"luxir_s3_auth_replays_total", "S3 requests requeued for new credentials.", s.auth_replays},
+           {"luxir_s3_request_errors_total", "S3 requests completed with an exception, including cancellation.", s.request_errors},
+           {"luxir_s3_unknown_writes_total", "Conditional writes returned as unknown before caller verification.", s.unknown_writes}})
+    r.counter(name, help, (double)value, labels);
+  r.gauge("luxir_s3_credential_waiters", "S3 requests currently waiting for credentials.", (double)s.credential_waiters, labels);
+  if (s.credential_seconds) {
+    r.gauge("luxir_s3_credential_seconds", "Whole seconds remaining until the signing cutoff.", (double)*s.credential_seconds, labels);
+  }
+}
+
 void collections(Renderer& r, const api::StatsResponse& stats) {
   uint64_t available = 0, unavailable = 0;
   for (const auto& c : stats.collections) {
@@ -606,6 +629,7 @@ std::string renderPrometheus(const api::StatsResponse& stats) {
   if (stats.host) hostStats(r, *stats.host);
   if (stats.scrub) scrub(r, *stats.scrub);
   if (stats.bucket_sync) bucketSync(r, *stats.bucket_sync, "luxir_bucket_sync");
+  if (stats.s3) s3Client(r, *stats.s3);
   if (stats.object_retirement_dropped) {
     r.counter("luxir_object_retirement_dropped_total", "Direct bucket file retirement hints dropped.",
               (double)*stats.object_retirement_dropped);

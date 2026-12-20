@@ -85,6 +85,10 @@ TEST_P(BucketSyncerTest, ReaderTracksStoredFieldsAcrossMerge) {
   ASSERT_EQ(1u, searchRows(reader).size());
   auto old = reader.getCollection("main")->getShard()->getSnapshots().snapshot();
   auto tree = prefix + "t/t0/i/" + old->id.incarnation + '/';
+  std::pmr::monotonic_buffer_resource arena;
+  api::StatsResponse writerBefore, readerBefore;
+  gatherStats(writer, {}, writerBefore, arena);
+  gatherStats(reader, {}, readerBefore, arena);
   time.advance(3); // The first transfer pin can expire once the writer has moved on.
   ASSERT_TRUE(add(writer, "two"));
   ASSERT_TRUE(CollectionHelper(writer).indexAll({}, UpdateMessage::COMMIT, 1).success);
@@ -104,9 +108,48 @@ TEST_P(BucketSyncerTest, ReaderTracksStoredFieldsAcrossMerge) {
   EXPECT_EQ(searchRows(writer), searchRows(reader));
   EXPECT_EQ(2u, searchRows(reader).size());
   EXPECT_EQ(1u, reader.getCollection("main")->getReaderManager().getReader()->segments().size());
-  std::pmr::monotonic_buffer_resource arena;
-  api::StatsResponse stats;
+  api::StatsResponse stats, readerStats;
+  auto syncBefore = writer.getBucketSyncer()->s3Stats();
   gatherStats(writer, {}, stats, arena);
+  auto syncAfter = writer.getBucketSyncer()->s3Stats();
+  gatherStats(reader, {}, readerStats, arena);
+  if (s3) {
+    // The separate client used for probes above must contribute nothing to the node's count.
+    ASSERT_TRUE(syncBefore && syncAfter && stats.s3);
+    EXPECT_LE(syncBefore->requests, stats.s3->requests);
+    EXPECT_LE(stats.s3->requests, syncAfter->requests);
+  }
+  auto checkS3 = [&](LuxirNode& node, const api::StatsResponse& before, const api::StatsResponse& after,
+                     std::string_view role) {
+    std::string json;
+    ASSERT_TRUE(api::write_json(after, json));
+    api::StatsResponse parsed;
+    ASSERT_TRUE(api::read_json(parsed, json, arena));
+    auto metrics = renderPrometheus(after);
+    api::StatsResponse scoped;
+    gatherStats(node, {.collection = "main", .tenant = {}}, scoped, arena);
+    EXPECT_FALSE(scoped.s3);
+    EXPECT_FALSE(renderPrometheus(scoped).contains("luxir_s3_"));
+    if (!s3) {
+      EXPECT_FALSE(before.s3);
+      EXPECT_FALSE(after.s3);
+      EXPECT_FALSE(parsed.s3);
+      EXPECT_FALSE(metrics.contains("luxir_s3_"));
+      return;
+    }
+    ASSERT_TRUE(before.s3 && after.s3 && parsed.s3);
+    EXPECT_GT(after.s3->requests, before.s3->requests);
+    EXPECT_GT(after.s3->attempts, 0u);
+    EXPECT_EQ(role, parsed.s3->role);
+    EXPECT_EQ(after.s3->requests, parsed.s3->requests);
+    EXPECT_FALSE(parsed.s3->credential_seconds);
+    EXPECT_TRUE(metrics.contains(std::format("luxir_s3_requests_total{{role=\"{}\"}} {}\n", role, after.s3->requests)));
+    EXPECT_TRUE(metrics.contains("# TYPE luxir_s3_requests_total counter\n"));
+    EXPECT_TRUE(metrics.contains("# TYPE luxir_s3_credential_waiters gauge\n"));
+    EXPECT_FALSE(metrics.contains("luxir_s3_credential_seconds"));
+  };
+  checkS3(writer, writerBefore, stats, "bucket_sync");
+  checkS3(reader, readerBefore, readerStats, "storage");
   ASSERT_TRUE(stats.bucket_sync);
   EXPECT_EQ("in sync", stats.bucket_sync->state);
   EXPECT_EQ(stats.bucket_sync->local_generation, stats.bucket_sync->bucket_generation);

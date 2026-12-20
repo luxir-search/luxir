@@ -209,6 +209,7 @@ defaults and constraints are described in the comments and guides.
 - [`RescoreQuery`](#message-luxir.rescorequery)
 - [`RowSpaceStats`](#message-luxir.rowspacestats)
 - [`RrfFusion`](#message-luxir.rrffusion)
+- [`S3ClientStats`](#message-luxir.s3clientstats)
 - [`SchemaDef`](#message-luxir.schemadef)
 - [`SchemaDef.AppendOnly`](#message-luxir.schemadef.appendonly)
 - [`SchemaDef.IndexSort`](#message-luxir.schemadef.indexsort)
@@ -2737,6 +2738,33 @@ Reciprocal Rank Fusion: fused\_score(d) = sum over sources s of weight\_s / (k +
 |---|---|---|---|---|
 | <a id="field-luxir.rrffusion.k"></a>[`k`](#field-luxir.rrffusion.k) | 1 | `int32` | optional | rank-smoothing constant, &gt;= 0; unset selects 60 |
 
+<a id="message-luxir.s3clientstats"></a>
+
+### luxir.S3ClientStats
+
+Node-wide S3 client counters and credential gauges.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.s3clientstats.role"></a>[`role`](#field-luxir.s3clientstats.role) | 1 | `string` | singular | storage or bucket\_sync |
+| <a id="field-luxir.s3clientstats.requests"></a>[`requests`](#field-luxir.s3clientstats.requests) | 2 | `uint64` | singular | Logical S3 submissions including those rejected at submit. Excludes provider HTTP. |
+| <a id="field-luxir.s3clientstats.attempts"></a>[`attempts`](#field-luxir.s3clientstats.attempts) | 3 | `uint64` | singular | Transfer starts including failed connects. Curl internal replays count once. |
+| <a id="field-luxir.s3clientstats.retries"></a>[`retries`](#field-luxir.s3clientstats.retries) | 4 | `uint64` | singular | Extra starts, including throttling and authentication retries. |
+| <a id="field-luxir.s3clientstats.backoffs"></a>[`backoffs`](#field-luxir.s3clientstats.backoffs) | 5 | `uint64` | singular | Delays scheduled, even if cancelled. |
+| <a id="field-luxir.s3clientstats.ambiguous_begins"></a>[`ambiguous_begins`](#field-luxir.s3clientstats.ambiguous_begins) | 6 | `uint64` | singular | Multipart initiations that may have applied. Actual orphan count is unknown. |
+| <a id="field-luxir.s3clientstats.throttles"></a>[`throttles`](#field-luxir.s3clientstats.throttles) | 7 | `uint64` | singular | Recognized throttle replies including those past the retry deadline. |
+| <a id="field-luxir.s3clientstats.credential_fetches"></a>[`credential_fetches`](#field-luxir.s3clientstats.credential_fetches) | 8 | `uint64` | singular | Completed provider rounds including successful open. |
+| <a id="field-luxir.s3clientstats.credential_failures"></a>[`credential_failures`](#field-luxir.s3clientstats.credential_failures) | 9 | `uint64` | singular | Rounds with a fetch error or refused reply. |
+| <a id="field-luxir.s3clientstats.credential_unchanged"></a>[`credential_unchanged`](#field-luxir.s3clientstats.credential_unchanged) | 10 | `uint64` | singular | Repeated keys and expiry, or repeated withdrawn keys regardless of expiry. |
+| <a id="field-luxir.s3clientstats.credential_waiters"></a>[`credential_waiters`](#field-luxir.s3clientstats.credential_waiters) | 11 | `uint64` | singular | Requests currently waiting for credentials. |
+| <a id="field-luxir.s3clientstats.credential_seconds"></a>[`credential_seconds`](#field-luxir.s3clientstats.credential_seconds) | 12 | `uint64` | optional | Whole seconds to the earlier clock's signing cutoff, 30 s before expiry. Zero when withdrawn or past cutoff. Omit for fixed keys. |
+| <a id="field-luxir.s3clientstats.credential_rejections"></a>[`credential_rejections`](#field-luxir.s3clientstats.credential_rejections) | 13 | `uint64` | singular | Rejected generations still current when the renewal worker notices. |
+| <a id="field-luxir.s3clientstats.auth_replays"></a>[`auth_replays`](#field-luxir.s3clientstats.auth_replays) | 14 | `uint64` | singular | Requests requeued for new credentials, even if never sent again. |
+| <a id="field-luxir.s3clientstats.request_errors"></a>[`request_errors`](#field-luxir.s3clientstats.request_errors) | 15 | `uint64` | singular | Requests completed with an exception, including cancellation. |
+| <a id="field-luxir.s3clientstats.unknown_writes"></a>[`unknown_writes`](#field-luxir.s3clientstats.unknown_writes) | 16 | `uint64` | singular | Conditional writes returned UNKNOWN before any caller proof. |
+
 <a id="message-luxir.schemadef"></a>
 
 ### luxir.SchemaDef
@@ -3212,6 +3240,7 @@ Which statistics to gather. The node scope (no collection, no tenant) always ret
 | <a id="field-luxir.statsresponse.object_upload_flight_bytes"></a>[`object_upload_flight_bytes`](#field-luxir.statsresponse.object_upload_flight_bytes) | 21 | `uint64` | optional | Current and peak upload capacity charged through transfers and retries. |
 | <a id="field-luxir.statsresponse.object_upload_peak_flight_bytes"></a>[`object_upload_peak_flight_bytes`](#field-luxir.statsresponse.object_upload_peak_flight_bytes) | 22 | `uint64` | optional |  |
 | <a id="field-luxir.statsresponse.object_merge_stage"></a>[`object_merge_stage`](#field-luxir.statsresponse.object_merge_stage) | 23 | [`ObjectMergeStageStats`](#message-luxir.objectmergestagestats) | singular |  |
+| <a id="field-luxir.statsresponse.s3"></a>[`s3`](#field-luxir.statsresponse.s3) | 24 | [`S3ClientStats`](#message-luxir.s3clientstats) | singular | Node scope only, while an S3 client is open. |
 | <a id="field-luxir.statsresponse.unclean_exit"></a>[`unclean_exit`](#field-luxir.statsresponse.unclean_exit) | 30 | [`UncleanExitStats`](#message-luxir.uncleanexitstats) | singular | Node scope only. Set when the previous process on this data directory did not shut down cleanly, until a later start follows a clean shutdown. |
 
 <a id="message-luxir.statstotals"></a>

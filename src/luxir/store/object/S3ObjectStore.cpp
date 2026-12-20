@@ -604,6 +604,8 @@ struct S3ObjectStore::State {
   std::atomic<uint64_t> throttles = 0;
   std::atomic<uint64_t> credentialWaiters = 0;  // Requests with a credentialRound.
   std::atomic<uint64_t> authReplays = 0;        // Requests with authReplayed.
+  std::atomic<uint64_t> requestErrors = 0;     // Completions that deliver an exception.
+  std::atomic<uint64_t> unknownWrites = 0;     // Completions that return UNKNOWN.
   // The newest generation that this store reported to the provider as rejected. Zero again once a newer one
   // has worked and the provider was told. Reactor only.
   uint64_t rejectedGeneration = 0;
@@ -832,6 +834,9 @@ struct S3ObjectStore::State {
       reply->firstAmbiguous = std::move(request.firstAmbiguous);
       reply->lastFailure = std::move(request.lastFailure);
       error = {};
+      unknownWrites.fetch_add(1, std::memory_order_relaxed);
+    } else if (error) {
+      requestErrors.fetch_add(1, std::memory_order_relaxed);
     }
     detach(request);
     if (request.waiter) {
@@ -1405,7 +1410,8 @@ S3ObjectStore::Stats S3ObjectStore::stats() const {
           refresh.rounds, refresh.failures, refresh.unchanged,
           state->credentialWaiters.load(std::memory_order_relaxed),
           refresh.remaining ? std::optional<uint64_t>((uint64_t)refresh.remaining->count()) : std::nullopt,
-          refresh.rejections, state->authReplays.load(std::memory_order_relaxed)};
+          refresh.rejections, state->authReplays.load(std::memory_order_relaxed),
+          state->requestErrors.load(std::memory_order_relaxed), state->unknownWrites.load(std::memory_order_relaxed)};
 }
 
 // A MiB takes about as long to transfer as a request waits for its first byte, so larger reads split into parallel ones.

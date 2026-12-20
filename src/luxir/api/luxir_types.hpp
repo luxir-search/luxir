@@ -1118,6 +1118,25 @@ struct ObjectMergeStageStats {
   uint64_t busy_deferrals = 0;
   uint64_t cleanup_errors = 0;
 };
+struct S3ClientStats {
+  std::string_view role; // storage or bucket_sync
+  uint64_t requests = 0; // Logical S3 submissions including those rejected at submit. Excludes provider HTTP.
+  uint64_t attempts = 0; // Transfer starts including failed connects. Curl internal replays count once.
+  uint64_t retries = 0; // Extra starts, including throttling and authentication retries.
+  uint64_t backoffs = 0; // Delays scheduled, even if cancelled.
+  uint64_t ambiguous_begins = 0; // Multipart initiations that may have applied. Actual orphan count is unknown.
+  uint64_t throttles = 0; // Recognized throttle replies including those past the retry deadline.
+  uint64_t credential_fetches = 0; // Completed provider rounds including successful open.
+  uint64_t credential_failures = 0; // Rounds with a fetch error or refused reply.
+  uint64_t credential_unchanged = 0; // Repeated keys and expiry, or repeated withdrawn keys regardless of expiry.
+  uint64_t credential_waiters = 0; // Requests currently waiting for credentials.
+  // Whole seconds to the earlier clock's signing cutoff, 30 s before expiry. Zero when withdrawn or past cutoff.
+  std::optional<uint64_t> credential_seconds; // Omitted for fixed keys.
+  uint64_t credential_rejections = 0; // Rejected generations still current when the renewal worker notices.
+  uint64_t auth_replays = 0; // Requests requeued for new credentials, even if never sent again.
+  uint64_t request_errors = 0; // Requests completed with an exception, including cancellation.
+  uint64_t unknown_writes = 0; // Conditional writes returned UNKNOWN before any caller proof.
+};
 struct StatsResponse {
   std::optional<StatsTotals> totals;
   std::span<const CollectionStats> collections;
@@ -1136,6 +1155,7 @@ struct StatsResponse {
   std::optional<uint64_t> object_upload_flight_bytes;
   std::optional<uint64_t> object_upload_peak_flight_bytes;
   std::optional<ObjectMergeStageStats> object_merge_stage;
+  std::optional<S3ClientStats> s3; // Node scope only, while an S3 client is open.
   std::optional<UncleanExitStats> unclean_exit;
 };
 struct CacheControlRequest {
@@ -1807,6 +1827,7 @@ LUXIR_TD(RenameCollectionRequest) LUXIR_TD(RenameCollectionResponse) LUXIR_TD(Sw
 LUXIR_TD(SplitCollectionRequest) LUXIR_TD(SplitCollectionPart) LUXIR_TD(SplitCollectionResponse)
 LUXIR_TD(DeleteCollectionRequest) LUXIR_TD(DeleteCollectionResponse) LUXIR_TD(ListCollectionsResponse)
 LUXIR_TD(ReplicationStatus) LUXIR_TD(ReplicationCollectionStatus) LUXIR_TD(FollowerStatus) LUXIR_TD(StatsRequest) LUXIR_TD(StatsResponse) LUXIR_TD(OutcomeStats) LUXIR_TD(CollectionActivityStats) LUXIR_TD(StatsTotals) LUXIR_TD(CollectionStats)
+LUXIR_TD(S3ClientStats)
 LUXIR_TD(ShardStats) LUXIR_TD(IndexStats) LUXIR_TD(IndexLockStats) LUXIR_TD(CommitPhaseStats) LUXIR_TD(DeleteLookupStats) LUXIR_TD(SnapshotFreshnessStats) LUXIR_TD(SegmentStats) LUXIR_TD(ColumnZoneStats) LUXIR_TD(FieldBytesStats) LUXIR_TD(RowSpaceStats) LUXIR_TD(AuxStats)
 LUXIR_TD(RangeCacheStats) LUXIR_TD(QueryCacheStats) LUXIR_TD(StorageRamStats) LUXIR_TD(IndexRamStats) LUXIR_TD(ArenaStats)
 LUXIR_TD(JemallocStats) LUXIR_TD(FieldMetadataStats) LUXIR_TD(MemoryPressureStats) LUXIR_TD(MemoryStats) LUXIR_TD(ScrubStats) LUXIR_TD(InflightRequestStats) LUXIR_TD(UncleanExitStats)
@@ -1861,6 +1882,7 @@ LUXIR_ENTRY(DeleteCollectionRequest) LUXIR_ENTRY(DeleteCollectionResponse)
 LUXIR_ENTRY(ListCollectionsResponse)
 LUXIR_ENTRY(ListTenantsResponse)
 LUXIR_ENTRY(ReplicationStatus) LUXIR_ENTRY(ReplicationCollectionStatus) LUXIR_ENTRY(FollowerStatus) LUXIR_ENTRY(StatsRequest) LUXIR_ENTRY(StatsResponse) LUXIR_ENTRY(OutcomeStats) LUXIR_ENTRY(CollectionActivityStats) LUXIR_ENTRY(StatsTotals)
+LUXIR_ENTRY(S3ClientStats)
 LUXIR_ENTRY(CollectionStats) LUXIR_ENTRY(ShardStats) LUXIR_ENTRY(IndexStats) LUXIR_ENTRY(SnapshotFreshnessStats)
 LUXIR_ENTRY(IndexLockStats) LUXIR_ENTRY(CommitPhaseStats) LUXIR_ENTRY(DeleteLookupStats)
 LUXIR_ENTRY(SegmentStats) LUXIR_ENTRY(ColumnZoneStats) LUXIR_ENTRY(FieldBytesStats) LUXIR_ENTRY(RowSpaceStats) LUXIR_ENTRY(AuxStats) LUXIR_ENTRY(RangeCacheStats) LUXIR_ENTRY(QueryCacheStats)

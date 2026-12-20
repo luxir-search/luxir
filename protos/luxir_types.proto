@@ -2166,6 +2166,43 @@ message ObjectMergeStageStats {
   uint64 cleanup_errors = 15;
 }
 
+// Node-wide S3 client counters and credential gauges.
+message S3ClientStats {
+  // storage or bucket_sync
+  string role = 1;
+  // Logical S3 submissions including those rejected at submit. Excludes provider HTTP.
+  uint64 requests = 2;
+  // Transfer starts including failed connects. Curl internal replays count once.
+  uint64 attempts = 3;
+  // Extra starts, including throttling and authentication retries.
+  uint64 retries = 4;
+  // Delays scheduled, even if cancelled.
+  uint64 backoffs = 5;
+  // Multipart initiations that may have applied. Actual orphan count is unknown.
+  uint64 ambiguous_begins = 6;
+  // Recognized throttle replies including those past the retry deadline.
+  uint64 throttles = 7;
+  // Completed provider rounds including successful open.
+  uint64 credential_fetches = 8;
+  // Rounds with a fetch error or refused reply.
+  uint64 credential_failures = 9;
+  // Repeated keys and expiry, or repeated withdrawn keys regardless of expiry.
+  uint64 credential_unchanged = 10;
+  // Requests currently waiting for credentials.
+  uint64 credential_waiters = 11;
+  // Whole seconds to the earlier clock's signing cutoff, 30 s before expiry.
+  // Zero when withdrawn or past cutoff. Omit for fixed keys.
+  optional uint64 credential_seconds = 12;
+  // Rejected generations still current when the renewal worker notices.
+  uint64 credential_rejections = 13;
+  // Requests requeued for new credentials, even if never sent again.
+  uint64 auth_replays = 14;
+  // Requests completed with an exception, including cancellation.
+  uint64 request_errors = 15;
+  // Conditional writes returned UNKNOWN before any caller proof.
+  uint64 unknown_writes = 16;
+}
+
 message StatsResponse {
   reserved 3, 6, 7;
   reserved "indexing_ram", "storage_ram", "big_buffer_ram";
@@ -2196,6 +2233,8 @@ message StatsResponse {
   optional uint64 object_upload_flight_bytes = 21;
   optional uint64 object_upload_peak_flight_bytes = 22;
   ObjectMergeStageStats object_merge_stage = 23;
+  // Node scope only, while an S3 client is open.
+  S3ClientStats s3 = 24;
   // Node scope only. Set when the previous process on this data directory did
   // not shut down cleanly, until a later start follows a clean shutdown.
   UncleanExitStats unclean_exit = 30;

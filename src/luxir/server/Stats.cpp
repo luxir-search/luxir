@@ -3,6 +3,7 @@
 
 #include "luxir/store/object/ObjectDirectory.h"
 #include "luxir/store/object/ObjectUpload.h"
+#include "luxir/store/object/S3ObjectStore.h"
 #include "Stats.h"
 #include "BucketSyncer.h"
 #include "luxir/query/QueryStats.h"
@@ -42,6 +43,27 @@ namespace {
 std::string_view sortableGen(uint64_t gen, std::pmr::memory_resource& resource) {
   if (gen == 0) return {};
   return api::build::arenaStr(resource, Postings::getSortableString(gen));
+}
+
+api::S3ClientStats s3ClientStats(std::string_view role, const S3ObjectStore::Stats& s) {
+  return {
+      .role = role,
+      .requests = s.requests,
+      .attempts = s.attempts,
+      .retries = s.retries,
+      .backoffs = s.backoffs,
+      .ambiguous_begins = s.ambiguousBegins,
+      .throttles = s.throttles,
+      .credential_fetches = s.credentialFetches,
+      .credential_failures = s.credentialFailures,
+      .credential_unchanged = s.credentialUnchanged,
+      .credential_waiters = s.credentialWaiters,
+      .credential_seconds = s.credentialSeconds,
+      .credential_rejections = s.credentialRejections,
+      .auth_replays = s.authReplays,
+      .request_errors = s.requestErrors,
+      .unknown_writes = s.unknownWrites,
+  };
 }
 
 void fillMemoryStats(LuxirNode& node, api::MemoryStats& memory) {
@@ -592,11 +614,18 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
     fillMemoryStats(node, response.memory.emplace());
     if (auto syncer = node.getBucketSyncer()) {
       response.bucket_sync = bucketStatus(syncer->status(), resource);
+      if (auto s = syncer->s3Stats()) response.s3 = s3ClientStats("bucket_sync", *s);
       auto cleanup = syncer->cleanupStatus();
       response.bucket_cleanup = api::BucketCleanupStatus{
           cleanup.removed, cleanup.bytes, api::build::arenaStr(resource, cleanup.error)};
     }
-    if (auto* object = node.collections().storage().find<ObjectDirFactory>(); object && object->writesIndex()) {
+    auto* object = node.collections().storage().find<ObjectDirFactory>();
+    if (object) {
+      if (auto* s3 = dynamic_cast<const S3ObjectStore*>(&object->transport())) {
+        response.s3 = s3ClientStats("storage", s3->stats());
+      }
+    }
+    if (object && object->writesIndex()) {
       response.object_retirement_dropped = object->droppedRetirementHints();
       auto* workers = object->transport().uploadWorkersIfStarted();
       auto uploads = workers ? workers->stats() : UploadWorkers::Stats{};

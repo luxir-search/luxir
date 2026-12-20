@@ -1008,6 +1008,16 @@ BucketSyncer::Status BucketSyncer::status() {
   return result;
 }
 
+std::optional<S3ObjectStore::Stats> BucketSyncer::s3Stats() {
+  std::shared_ptr<const S3ObjectStore> store;
+  {
+    std::lock_guard lock(mutex);
+    store = activeS3.lock();
+  }
+  if (store) return store->stats();
+  return std::nullopt;
+}
+
 void BucketSyncer::cleanupReady(std::string_view path) {
   path.remove_prefix(2); // t/
   auto slash = path.find('/');
@@ -1038,9 +1048,17 @@ void BucketSyncer::run(std::stop_token stop) {
       if (!wake.wait(lock, stop, [&] { return !tenants.empty(); })) return;
     }
     std::unique_ptr<Target> target;
+    auto clearS3 = scope_guard([this] {
+      std::lock_guard lock(mutex);
+      activeS3.reset();
+    });
     for (auto delay = 100ms; !stop.stop_requested(); delay = std::min(delay * 2, 60'000ms)) {
       try {
-        if (!target) target = std::make_unique<Target>(*this, stop);
+        if (!target) {
+          target = std::make_unique<Target>(*this, stop);
+          std::lock_guard lock(mutex);
+          activeS3 = std::dynamic_pointer_cast<const S3ObjectStore>(target->store);
+        }
         target->prepare(*this, stop);
         break;
       } catch (const Fenced&) { throw; }

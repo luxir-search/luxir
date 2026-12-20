@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -47,6 +48,7 @@ private:
   std::chrono::milliseconds interval;
   std::shared_ptr<ObjectStore> client; // Optional fixture transport.
   std::mutex mutex;
+  std::weak_ptr<const S3ObjectStore> activeS3; // Live sync target, guarded by mutex.
   std::condition_variable_any wake;
   std::map<std::string, std::unique_ptr<Tenant>, std::less<>> tenants;
   uint64_t changes = 0; // Wakeup counter shared by all due-job workers.
@@ -80,6 +82,7 @@ public:
   BucketCleanup::Status cleanupStatus() { return cleanup.status(); }
   Status status();
   Status status(const CollectionId& id);
+  std::optional<S3ObjectStore::Stats> s3Stats();
 };
 
 } // namespace luxir
