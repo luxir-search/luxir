@@ -153,7 +153,8 @@ must not be enabled for this rolling prerelease.
 
 For local execution of one leg from a clean checkout with initialized
 submodules, set `LUXIR_DEV_IMAGE` to the keyed registry image and run
-`BUILD_JOBS=$(nproc) tools/nightly-build container-release`. Use a fresh
+`tools/nightly-build container-release`. CMake sizes compile jobs from cores
+and memory; `BUILD_JOBS=N` overrides that. Use a fresh
 `build/nightly/linux-amd64-container-release` (or `linux-arm64-container-release`) output directory for each run. Packaging
 checks embedded metadata without execution on CPUs that cannot run the selected
 tier; the manifest records whether the runtime version check was performed.

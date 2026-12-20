@@ -103,10 +103,21 @@ endif()
 # code (luxir_lib) keeps the preset's level.
 option(LUXIR_FULL_TEST_DEBUG_INFO "Give tests and generated proto code the build type's full debug info" OFF)
 function(luxir_line_tables_only target)
-  if(NOT LUXIR_FULL_TEST_DEBUG_INFO AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    # A later -g level wins. Only configurations that carry debug info get it.
-    target_compile_options(${target} PRIVATE
-      "$<$<OR:$<CONFIG:Debug>,$<CONFIG:RelWithDebInfo>>:-g1>")
+  if(LUXIR_FULL_TEST_DEBUG_INFO OR NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    return()
+  endif()
+  # A later -g level wins. Only configurations that carry debug info get it,
+  # Release included where a preset adds -g (container-release, macos-release).
+  set(_configs "")
+  foreach(_config IN ITEMS Debug RelWithDebInfo Release MinSizeRel)
+    string(TOUPPER "${_config}" _upper)
+    if(" ${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${_upper}} " MATCHES " -g(gdb)?[123]? ")
+      list(APPEND _configs "$<CONFIG:${_config}>")
+    endif()
+  endforeach()
+  if(_configs)
+    list(JOIN _configs "," _configs)
+    target_compile_options(${target} PRIVATE "$<$<OR:${_configs}>:-g1>")
   endif()
 endfunction()
 
@@ -186,15 +197,17 @@ option(LUXIR_PROBE_WRAPPER_TRIMS
 # tool's default -j (logical cores) can exhaust memory. tools/build-jobs sizes the limit
 # from physical cores and memory (cgroup limits included): at most one compile per physical
 # core (hyperthreads add little compile throughput). Measured peak RSS of the
-# heaviest single compile: 2.7G at -O0, 3.1G at -Og, 3.9G at -Og with ASan. Links need no
-# limit: mold links luxir_test in under 2s with about 1.4G of anonymous memory. Override
-# with -DLUXIR_COMPILE_JOBS=N. It is a cap, not a forced -j: a smaller -j still wins.
+# heaviest engine or test compile: 2.7G at -O0, 3.1G at -Og, 3.9G at -Og with ASan. A
+# target far above that declares its peak (luxir_compile_peak) and holds that many slots.
+# Links need no limit: mold links luxir_test in under 2s with about 1.4G of anonymous
+# memory. Override with -DLUXIR_COMPILE_JOBS=N. It is a cap, not a forced -j: a smaller
+# -j still wins.
+if(_luxir_sanitizer)
+  set(_luxir_compile_mb 4000)
+else()
+  set(_luxir_compile_mb 3000)
+endif()
 if(NOT DEFINED LUXIR_COMPILE_JOBS)
-  if(_luxir_sanitizer)
-    set(_luxir_compile_mb 4000)
-  else()
-    set(_luxir_compile_mb 3000)
-  endif()
   execute_process(COMMAND "${CMAKE_SOURCE_DIR}/tools/build-jobs" ${_luxir_compile_mb}
                   OUTPUT_VARIABLE LUXIR_COMPILE_JOBS OUTPUT_STRIP_TRAILING_WHITESPACE
                   RESULT_VARIABLE _luxir_jobs_result ERROR_QUIET)
@@ -221,13 +234,14 @@ endif()
 set(LUXIR_BUILD_SLOT_DIR "${_luxir_cache_dir}/build-slots" CACHE PATH
     "Directory of machine-wide build slot locks shared by concurrent builds; empty disables")
 find_program(LUXIR_FLOCK flock)
-set(_luxir_compile_launcher "")
+set(_luxir_slot_launcher "")
 if(LUXIR_BUILD_SLOT_DIR AND LUXIR_FLOCK)
   file(MAKE_DIRECTORY "${LUXIR_BUILD_SLOT_DIR}")
-  set(_luxir_compile_launcher
+  set(_luxir_slot_launcher
       "${CMAKE_SOURCE_DIR}/tools/build-slot;${LUXIR_BUILD_SLOT_DIR}/compile;${LUXIR_COMPILE_JOBS}")
   message(STATUS "Luxir: build slots shared through ${LUXIR_BUILD_SLOT_DIR}")
 endif()
+set(_luxir_compile_launcher "")
 
 # ccache: transparent compiler cache. No-op if ccache is not installed.
 # pch_defines,time_macros sloppiness is required to get cache hits on TUs that
@@ -265,8 +279,26 @@ if(CCACHE_PROGRAM)
   list(APPEND _luxir_compile_launcher "${CCACHE_PROGRAM}")
   message(STATUS "Luxir: ccache enabled (${CCACHE_PROGRAM})")
 endif()
-set(CMAKE_C_COMPILER_LAUNCHER   "${_luxir_compile_launcher}")
-set(CMAKE_CXX_COMPILER_LAUNCHER "${_luxir_compile_launcher}")
+# The compiler launcher: WEIGHT build slots (tools/build-slot), then ccache.
+function(luxir_compile_launcher out weight)
+  set(_launcher "")
+  if(_luxir_slot_launcher)
+    set(_launcher ${_luxir_slot_launcher} ${weight})
+  endif()
+  list(APPEND _launcher ${_luxir_compile_launcher})
+  set(${out} "${_launcher}" PARENT_SCOPE)
+endfunction()
+luxir_compile_launcher(_luxir_launcher 1)
+set(CMAKE_C_COMPILER_LAUNCHER   "${_luxir_launcher}")
+set(CMAKE_CXX_COMPILER_LAUNCHER "${_luxir_launcher}")
+# A target whose compiles peak at about PEAK_MB holds that many ordinary compiles'
+# slots, so the machine-wide limit still bounds memory.
+function(luxir_compile_peak target peak_mb)
+  math(EXPR _weight "(${peak_mb} + ${_luxir_compile_mb} - 1) / ${_luxir_compile_mb}")
+  luxir_compile_launcher(_launcher ${_weight})
+  set_target_properties(${target} PROPERTIES
+    C_COMPILER_LAUNCHER "${_launcher}" CXX_COMPILER_LAUNCHER "${_launcher}")
+endfunction()
 
 # Fast linker: prefer mold, then lld, then gold. Each candidate is verified with
 # a real test link, so a linker that cannot handle this toolchain (e.g. mold

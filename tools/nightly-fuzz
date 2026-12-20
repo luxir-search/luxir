@@ -104,8 +104,9 @@ fi
 export LUXIR_DEV_IMAGE=$image
 
 ./deps/fetch_sources.sh
-jobs=${BUILD_JOBS:-$(nproc)}
-if ! tools/dev-container cmake --preset clang-fuzz -DLUXIR_COMPILE_JOBS="$jobs" \
+jobs=()
+[[ -z ${BUILD_JOBS:-} ]] || jobs=(-DLUXIR_COMPILE_JOBS="$BUILD_JOBS")
+if ! tools/dev-container cmake --preset clang-fuzz ${jobs[@]+"${jobs[@]}"} \
     > "$output/logs/configure.log" 2>&1; then
   tail -100 "$output/logs/configure.log"
   exit 1

@@ -2,19 +2,33 @@
 # Copyright 2020-2026 Yonik Seeley and Luxir contributors
 # SPDX-License-Identifier: Apache-2.0
 
-# Runs COMMAND while holding one of SLOTS lock files named PREFIX-<n>. Builds
+# Runs COMMAND while holding WEIGHT of SLOTS lock files named PREFIX-<n>. Builds
 # sharing PREFIX (e.g. from several worktrees, or the host and the development
 # container) then share one machine-wide limit instead of each assuming the
-# whole machine. The lock belongs to the inherited file descriptor, so it is
-# released when the command exits, including on a crash. If a slot file cannot
-# be opened, COMMAND runs without a slot.
-# Usage: tools/build-slot PREFIX SLOTS COMMAND [ARGS...]
+# whole machine. A compile that needs the memory of several ordinary ones holds
+# that many slots (WEIGHT, at most SLOTS). The locks belong to inherited file
+# descriptors, so they are released when the command exits, including on a
+# crash. If a slot file cannot be opened, COMMAND runs without a slot.
+# Usage: tools/build-slot PREFIX SLOTS WEIGHT COMMAND [ARGS...]
 set -u
-prefix=$1 slots=$2
-shift 2
+prefix=$1 slots=$2 weight=$3
+shift 3
+(( weight <= slots )) || weight=$slots
 dir=${prefix%/*}
 [[ -d $dir ]] || mkdir -p "$dir" 2>/dev/null
 if [[ ! -w $dir ]]; then
+  exec "$@"
+fi
+if (( weight > 1 )); then
+  # Take slots 0 to WEIGHT-1 in order, waiting for each: heavy compiles queue
+  # behind one another without deadlock, and an ordinary compile never waits
+  # while it holds a slot.
+  for (( i = 0; i < weight; i++ )); do
+    if ! { exec {fd}>>"$prefix-$i"; } 2>/dev/null; then
+      exec "$@"
+    fi
+    flock "$fd"
+  done
   exec "$@"
 fi
 while :; do
