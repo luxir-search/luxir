@@ -172,6 +172,7 @@ protected:
     ASSERT_FALSE(b.commit.empty());
     EXPECT_EQ(CommitId::parse(a.commit).index_gen, CommitId::parse(b.commit).index_gen);
     a.commit = b.commit = {};
+    a.writer_epoch = b.writer_epoch = 0;
     a.took_us = b.took_us = 0;
     std::string normalizedA, normalizedB;
     ASSERT_TRUE(api::write_json(a, normalizedA));
@@ -1050,6 +1051,7 @@ TEST_F(HttpApiTest, updateIndexesAndQueryRoundTrip) {
       R"({"docs":[{"id":"u1","title_w":"hello world","title_s":"Hello"}],"commit":{}})");
   ASSERT_EQ(200, update.result_int()) << update.body();
   EXPECT_NE(update.body().find(R"("update_version")"), std::string::npos) << update.body();
+  EXPECT_NE(update.body().find(R"("writer_epoch")"), std::string::npos) << update.body();
 
   HttpReq hreq(port());
   hreq.collection("main").matchQuery("title_w", "hello").fields({"id"}).execute();
@@ -2474,6 +2476,7 @@ TEST_F(HttpApiTest, ndjsonNoGroupReturnsOneLine) {
   auto lines = splitLines(update.body());
   ASSERT_EQ(1u, lines.size()) << update.body();
   EXPECT_NE(lines[0].find(R"("update_version")"), std::string::npos) << update.body();
+  EXPECT_NE(lines[0].find(R"("writer_epoch")"), std::string::npos) << update.body();
 }
 
 TEST_F(HttpApiTest, ndjsonCheckpointMarkerEmitsLineMidStream) {

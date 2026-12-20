@@ -293,6 +293,7 @@ struct UpdateResponse {
   map_view<std::string_view, CollectionCommit> commits;
   std::string_view request_id;
   uint64_t update_version = 0;
+  uint64_t writer_epoch = 0;
   std::span<const std::string_view> ids;
   std::span<const DocError> errors;
   int64_t total_errors = 0;
@@ -618,6 +619,10 @@ struct IndexStats {
   uint64_t inverters_flushing = 0;
   uint64_t retained_delete_bytes = 0;
   uint64_t reclaim_merges = 0;
+  uint64_t writer_epoch = 0;
+  uint64_t accepted_update_version = 0;
+  uint64_t durable_update_version = 0;
+  uint64_t pending_update_version = 0;
   std::span<const AuxStats> aux_indexes;
   QueryCacheStats query_cache;
   std::span<const SegmentStats> segments;

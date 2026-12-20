@@ -38,7 +38,8 @@ Content-Type: application/json
   "update_version": 1,
   "status": "ok",
   "ids": ["b1", "b2"],
-  "took_us": 2140
+  "took_us": 2140,
+  "writer_epoch": 1
 }
 ```
 
@@ -216,6 +217,32 @@ half-published view. Frequent forced merges are expensive; `max_segments` is
 an explicit maintenance action, not a normal ingest setting. See
 [Operating Luxir](operations.md#visibility-policy) for choosing a commit
 interval.
+
+### Reconciling an uncertain write
+
+An update is applied before its commit runs. When the commit fails or times
+out, the update is not undone: the next successful commit publishes it, or it
+is lost if the writer fails or the node stops first. To tell which, keep the
+response's `writer_epoch` and `update_version` as a token `(e, v)` and read the
+collection's writer stats (`collections[].shards[].index`):
+
+| Field | Meaning |
+|---|---|
+| `writer_epoch` | Epoch of the current writer. A writer that opens claims a new one. |
+| `accepted_update_version` | Highest update version the writer assigned. |
+| `durable_update_version` | Every update at or below this version that succeeded is in a published commit. Commits run in update order, so a commit covers all earlier updates. |
+| `pending_update_version` | `accepted_update_version - durable_update_version`; above zero while accepted updates wait for a commit. |
+
+While `writer_epoch == e`, the update is durable once
+`durable_update_version >= v` and pending before; commit again to publish it.
+Once the epoch changed, compare nothing: a new writer restarts its versions
+from the durable state, so a later update can reuse the version of one that
+was dropped. The update is then durable if and only if its documents read back
+(by id, or by a search after the reopen). Updates dropped by a writer failure
+or reopen are not reported.
+
+With a directory that publishes in the background, "durable" means committed
+through the directory, which may still be uploading it.
 
 ## IDs, overwrites, and deletes
 

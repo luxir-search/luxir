@@ -5861,6 +5861,72 @@ TEST_F(IndexWriterTest, definiteStateFailureLeavesWriterUsable) {
   }
 }
 
+// Accepted versions advance while commits fail; the durable version stays at
+// the last published commit and catches up once one lands.
+TEST_F(IndexWriterTest, durableUpdateVersionTracksPublishedCommits) {
+  RAMDir dir;
+  CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+  IndexWriter writer(snapshots);
+  addDoc(writer);
+  ASSERT_TRUE(writer.commit());
+  auto committed = writer.stats(false, false);
+  EXPECT_EQ(committed.updateVersion, committed.durableUpdateVersion);
+  EXPECT_EQ(IncarnationState::read(dir).value().value.epoch, committed.writerEpoch);
+
+  Signal::listen("publishWritten", [&](void* source, void* name, void*) -> void* {
+    if (source == &dir && *(std::string_view*)name == "STATE") throw StorageMemoryLimitError();
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("publishWritten"); });
+  ProbeUpdate update;
+  ASSERT_TRUE(completes(update, writer));
+  EXPECT_EQ(committed.writerEpoch, update.writerEpoch);
+  addDoc(writer);
+  EXPECT_THROW(writer.commit(), PublicationNotApplied);
+  auto failed = writer.stats(false, false);
+  EXPECT_GT(failed.updateVersion, update.updateVersion);
+  EXPECT_EQ(committed.durableUpdateVersion, failed.durableUpdateVersion);
+  EXPECT_LT(failed.durableUpdateVersion, update.updateVersion);
+
+  Signal::unlisten("publishWritten");
+  ASSERT_TRUE(writer.commit());
+  auto recovered = writer.stats(false, false);
+  EXPECT_EQ(recovered.updateVersion, recovered.durableUpdateVersion);
+  EXPECT_GE(recovered.durableUpdateVersion, update.updateVersion);
+  EXPECT_EQ(committed.writerEpoch, recovered.writerEpoch);
+  EXPECT_EQ(2, IndexReader(dir).liveDocs());
+}
+
+// A reopened writer restarts its versions from the durable one under a new
+// epoch: the version of an update it never published is assigned again, so a
+// token is compared only within its own epoch.
+TEST_F(IndexWriterTest, reopenedWriterVersionsCarryANewEpoch) {
+  RAMDir dir;
+  uint64_t epoch = 0, dropped = 0;
+  {
+    CommitSnapshotRegistry snapshots(test::reserveIncarnation(dir));
+    IndexWriter writer(snapshots);
+    ASSERT_TRUE(writer.commit());
+    ProbeUpdate update;
+    ASSERT_TRUE(completes(update, writer));
+    epoch = update.writerEpoch;
+    dropped = update.updateVersion;
+    auto stats = writer.stats(false, false);
+    EXPECT_EQ(epoch, stats.writerEpoch);
+    EXPECT_EQ(dropped, stats.updateVersion);
+    EXPECT_LT(stats.durableUpdateVersion, dropped);
+  }
+  CommitSnapshotRegistry snapshots(dir);
+  IndexWriter writer(snapshots);
+  auto opened = writer.stats(false, false);
+  EXPECT_NE(epoch, opened.writerEpoch);
+  EXPECT_EQ(opened.updateVersion, opened.durableUpdateVersion);
+  ProbeUpdate update;
+  ASSERT_TRUE(completes(update, writer));
+  EXPECT_EQ(opened.writerEpoch, update.writerEpoch);
+  EXPECT_EQ(dropped, update.updateVersion);
+}
+
 TEST_F(IndexWriterTest, lostStateReplyAndObservationResolveAfterRefusal) {
   for (int lostReads : {1, 2}) {
     SCOPED_TRACE(lostReads);

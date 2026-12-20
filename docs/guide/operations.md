@@ -1130,9 +1130,15 @@ the response correlates directly with a directory listing: each segment's
 are the sortable strings embedded in filenames (segment `s0a` with `live_gen`
 `01` has its deletes in `s0a__L01`). These strings sort in generation order,
 and an absent field means none. `schema_gen`, `index_gen`, `core_gen`, and
-`update_version` are numeric. `update_version` is a high-water mark: the
-highest update version the commit reflects, which does not imply that every
-lower-versioned update is in it. The `commit_<index_gen>.<epoch>` manifest selected
+`update_version` are numeric. On a reader `update_version` is a high-water
+mark: the highest update version the snapshot reflects, which does not imply
+that every lower-versioned update is in it. On a writer it is the highest
+version accepted, also reported as `accepted_update_version`;
+`durable_update_version` the version through which commits published every
+update,
+`pending_update_version` the difference, and `writer_epoch` the epoch the
+versions belong to (see
+[Reconciling an uncertain write](indexing.md#reconciling-an-uncertain-write)). The `commit_<index_gen>.<epoch>` manifest selected
 by `STATE` references an immutable `schema_0.0.<local>.<epoch>` file in the
 incarnation. Schema files contain the authored definition and field introduction
 history, with the same length/xxh3 footer as manifests. They participate in the
@@ -1264,6 +1270,7 @@ With `collections=true`:
 | `luxir_index_committed_bytes`, `luxir_index_last_commit_timestamp_seconds` | Current snapshot descriptor bytes and publication timestamp. An old timestamp alone does not indicate a problem on an idle collection. |
 | `luxir_index_directory_bytes` | Directory-listing bytes; only with `files=true`. See the two byte counts above. |
 | `luxir_merge_reclaims_total` | Merges started to reclaim deletes of segments the merge policy no longer merges. |
+| `luxir_index_pending_update_versions` | Writer only: update versions accepted but not yet reflected by a durable commit (`pending_update_version` in stats). Stays above zero while commits fail. |
 | `luxir_index_retained_delete_bytes` | Delete packets the writer retains for its pending set and merge catch-up, counted once per packet; part of `luxir_index_ram_reserved_bytes`. |
 | `luxir_collection_searches_total`, `luxir_collection_search_seconds_total` | Searches that reached the collection, by `outcome`, and their summed duration from submission to the final response. The mean is the ratio of the two rates. |
 | `luxir_collection_index_batches_total`, `luxir_collection_index_batch_seconds_total` | The collection's index batches by `outcome`, and their summed processing time. |

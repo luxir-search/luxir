@@ -118,6 +118,7 @@ public:
   ResponseProto* finishResponse() {
     auto* rsp = getResponse();
     rsp->update_version = updateVersion;
+    rsp->writer_epoch = writerEpoch;
     if (resultingCommit) rsp->commit = api::build::arenaStr(*mr_, resultingCommit->token());
     if (result.errored()) {
       rsp->status = ResponseStatus::ERROR;

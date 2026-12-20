@@ -37,6 +37,7 @@ struct IndexResult {
   };
 
   uint64_t updateVersion = 0;
+  uint64_t writerEpoch = 0;
   std::optional<CommitId> commit;
   bool success = false;  // false if the message errored or the response status is ERROR
   Status status = Status::UNKNOWN;
@@ -58,6 +59,7 @@ private:
   static void fillResult(ProtoUpdateMessage& msg, IndexResult& out) {
     auto* rsp = msg.finishResponse();
     out.updateVersion = rsp->update_version;
+    out.writerEpoch = rsp->writer_epoch;
     if (!rsp->commit.empty()) out.commit = CommitId::parse(rsp->commit);
     out.status = rsp->status;
     out.error_message.clear();

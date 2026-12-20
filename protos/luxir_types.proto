@@ -1692,8 +1692,14 @@ message UpdateResponse {
   // This is the request_id from the UpdateRequest, if it was set.
   string request_id = 1;
 
-  // The update version assigned to the update request.
+  // The update version assigned to the update request. Versions restart from the
+  // durable version when a writer opens, so a version names an update only
+  // together with writer_epoch.
   uint64 update_version = 2;
+  // The epoch of the writer that assigned update_version; with it, the token a
+  // client compares against IndexStats.writer_epoch and durable_update_version.
+  // Zero when the request was refused before a version was assigned.
+  uint64 writer_epoch = 13;
 
   enum Status {
     UNKNOWN = 0;          // the default
@@ -2829,6 +2835,19 @@ message IndexStats {
   // runs, ownership columns and padding. With field_bytes, the two sum to the
   // segment data files of the snapshot.
   uint64 unattributed_bytes = 25;
+  // Writer only: the epoch of the writer, which a writer claims when it opens.
+  // Its versions restart from the durable version, so the versions below
+  // compare with an UpdateResponse's update_version only while its
+  // writer_epoch matches.
+  uint64 writer_epoch = 26;
+  // Writer only: the highest update version the writer assigned (update_version).
+  uint64 accepted_update_version = 27;
+  // Writer only: every update at or below this version that succeeded is in a
+  // commit published through the collection's directory; a later one is
+  // pending until a commit publishes it.
+  uint64 durable_update_version = 28;
+  // Writer only: accepted_update_version - durable_update_version.
+  uint64 pending_update_version = 29;
 }
 
 // Storage one field uses across the segments of a snapshot, from the lengths

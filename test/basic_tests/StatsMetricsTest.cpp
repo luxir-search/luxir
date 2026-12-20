@@ -142,6 +142,9 @@ TEST_F(StatsMetricsTest, EveryNumericFieldIsRenderedOrJsonOnly) {
       "collections.schema_gen", "collections.shards.shard_id", "collections.shards.index.index_gen",
       "collections.shards.index.core_gen", "collections.shards.index.schema_gen",
       "collections.shards.index.update_version", "collections.shards.index.aux_indexes.built_core_gen",
+      // Version tokens for reconciling updates; the pending difference is rendered.
+      "collections.shards.index.writer_epoch", "collections.shards.index.accepted_update_version",
+      "collections.shards.index.durable_update_version",
       "collections.shards.index.aux_indexes.bytes", "collections.shards.index.aux_indexes.commit_time",
       "collections.shards.index.segments.spaces.max_doc",
       "collections.shards.index.segments.spaces.ends_bytes",

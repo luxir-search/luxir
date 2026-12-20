@@ -260,6 +260,7 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
     idGenerator.reset(writerEpoch, indexInfo.id_clock_ms);
     completedUpdateVersion = indexInfo.update_version;
     durableUpdateVersion = indexInfo.update_version;
+    durableThroughVersion = indexInfo.update_version;
     segInfos.reserve(indexInfo.segments.size());
     lastCommittedSegIds.reserve(indexInfo.segments.size());
 
@@ -3540,6 +3541,7 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
     // Retire only batches in this snapshot. Later flushes may have registered
     // more while deletes were applied.
     retirePendingLocked(app);
+    publishedThroughLocked(msg);
     // This data commit captured the entire physical cut after these swaps.
     idleReplacements.erase(idleReplacements.begin(), idleReplacements.begin() + coveredReplacements);
     if (idleReplacements.empty()) idleLayoutDue = false;
@@ -4636,6 +4638,17 @@ void IndexWriter::publishIdleReplacements(UpdateMessage& msg) {
     std::erase_if(idleReplacements, [&](const auto& edge) { return installed.contains(edge.source); });
   }
   msg.resultingCommit = lastSnapshot.load()->id;
+  std::lock_guard lock(indexMutex);
+  publishedThroughLocked(msg);
+}
+
+void IndexWriter::publishedThroughLocked(const UpdateMessage& msg) {
+  // Commits are initiated in update order, so a data commit holds every
+  // earlier update that succeeded. A publishOnly commit flushes nothing: it
+  // covers its version only when no data update is outside a published commit.
+  if (!msg.publishOnly || lastDataVersion.load(std::memory_order_acquire) <= durableThroughVersion) {
+    durableThroughVersion = std::max(durableThroughVersion, msg.updateVersion);
+  }
 }
 
 uint64_t IndexWriter::writeIndexInfoFile(std::span<SegInfo*> segs, CommitInfo& commitInfo,
@@ -5575,6 +5588,7 @@ void IndexWriter::testDeleteAllData() {
     carriedDeletes = false;
     minInverterDocVersion = UINT64_MAX;
     durableUpdateVersion = 0;
+    durableThroughVersion = 0;
     preparedDeleteVersion = 0;
     completedCommitVersion = 0;
     deletePassBackoff = {};
@@ -5681,6 +5695,8 @@ IndexWriter::Stats IndexWriter::stats(bool includeSegments, bool includeFiles) {
     out.reclaimMerges = reclaimMerges;
     static_cast<DeletePassStats&>(out) = deletePassStats;
     out.completedUpdateVersion = completedUpdateVersion;
+    out.writerEpoch = writerEpoch;
+    out.durableUpdateVersion = durableThroughVersion;
     out.minInverterDocVersion = minInverterDocVersion;
     uint64_t frontier = deleteFrontierLocked();
     out.liveDocsBytesWritten = liveDocsBytesWritten.load(std::memory_order_relaxed);

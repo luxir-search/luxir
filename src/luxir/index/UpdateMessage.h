@@ -106,6 +106,7 @@ public:
   /// Filled in by the IndexWriter when the message is received.  Do not change.
   /// A message rejected at the graph entry (closed writer) keeps these defaults.
   uint64_t updateVersion = 0;         // Durable version used for document and delete ordering
+  uint64_t writerEpoch = 0;           // Epoch of the writer that assigned updateVersion
   std::shared_ptr<Schema> schema;     // Pinned at writer admission, before assigning sequence numbers
   uint64_t updateOrdinal = 0;         // Session-local, 0-based update sequencer tag
   // When the message was submitted; its queue wait runs from here to processing.

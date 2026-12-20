@@ -272,6 +272,12 @@ public:
     uint64_t flushing = 0, idle = 0, indexing = 0;
     uint64_t retainedDeleteBytes = 0;
     uint64_t completedUpdateVersion = 0;
+    // updateVersion is the highest version accepted; every update at or below
+    // durableUpdateVersion that succeeded is in a commit published through the
+    // directory. Both restart when a writer opens, which claims a new
+    // writerEpoch.
+    uint64_t writerEpoch = 0;
+    uint64_t durableUpdateVersion = 0;
     uint64_t minInverterDocVersion = UINT64_MAX;
     uint64_t frontierHeldDeleteBytes = 0;
     uint64_t pendingRetirableDeleteBytes = 0, pendingHeldDeleteBytes = 0, mergeCarryDeleteBytes = 0;
@@ -493,6 +499,14 @@ public:
   // scan that finds none clears it. indexMutex.
   bool carriedDeletes = false;
   uint64_t durableUpdateVersion = 0;
+  // Every update at or below this version that succeeded is in a published
+  // commit (Stats::durableUpdateVersion). Unlike durableUpdateVersion, the
+  // manifest's high-water mark, it never passes an update a commit left out.
+  // indexMutex.
+  uint64_t durableThroughVersion = 0;
+  // Version of the newest admitted message that can carry data (any but a
+  // publishOnly commit). Written by the serial entry node.
+  std::atomic<uint64_t> lastDataVersion = 0;
   // Newest batch retired from pending. A pass retires without publishing, so
   // the next manifest must cover it. indexMutex.
   uint64_t preparedDeleteVersion = 0;
@@ -874,6 +888,8 @@ private:
     msg.schema = lastSnapshot.load()->schema;
     // Sequences must start at 0 for the sequencer nodes.
     msg.updateVersion = updateNumber.fetch_add(1, std::memory_order_relaxed) + 1;
+    msg.writerEpoch = writerEpoch;
+    if (!msg.publishOnly) lastDataVersion.store(msg.updateVersion, std::memory_order_release);
     msg.updateOrdinal = updateOrdinal++;
     msg.commitNum = 0;
     if (msg.commit != UpdateMessage::NO_COMMIT && !msg.publishOnly &&
@@ -1103,6 +1119,8 @@ private:
   // hold indexMutex.
   int32_t _mergeLevelLocked(SegInfo& seg);
   void publishIdleReplacements(UpdateMessage& msg);
+  // After msg's commit published: advances durableThroughVersion. indexMutex held.
+  void publishedThroughLocked(const UpdateMessage& msg);
   void finishLayoutPublication(bool idleOnly, bool published);
   void segmentToWire(const SegInfo& seg, api::SegmentInfo& wire, std::pmr::memory_resource& arena);
   bool submitMergeCommit(MergeMessage& msg, bool publishOnly);

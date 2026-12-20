@@ -304,6 +304,7 @@ struct HttpStreamBatchResult {
   std::optional<ErrorInfo> error;
   luxir::api::UpdateResponse_::Status status = luxir::api::UpdateResponse_::Status::OK;
   std::uint64_t updateVersion = 0;
+  std::uint64_t writerEpoch = 0;
   std::optional<CommitId> commit;
   CommitWaits::PublicationResult publication;
   std::size_t docCount = 0;
@@ -323,6 +324,7 @@ struct HttpStreamInterval {
   std::vector<std::string> ids;
   std::vector<HttpStreamAccumError> errors;
   std::uint64_t lastUpdateVersion = 0;
+  std::uint64_t lastWriterEpoch = 0;
   std::optional<CommitId> commit;
   CommitWaits::PublicationResult publication;
   std::size_t firstDocIndex = 0;
@@ -1132,6 +1134,7 @@ private:
                   const auto& resp = response->response;
                   result.status = resp.status;
                   result.updateVersion = resp.update_version;
+                  result.writerEpoch = resp.writer_epoch;
                   result.publication = {resp.replicas, resp.bucket};
                   result.commit = response->commit;
                   if (resp.error) result.error = api::build::errorInfo(*resp.error);
@@ -3859,6 +3862,7 @@ private:
     luxir::api::UpdateResponse resp;
     resp.request_id = luxir::api::build::arenaStr(responseResource, requestId);
     resp.update_version = interval.lastUpdateVersion;
+    resp.writer_epoch = interval.lastWriterEpoch;
     interval.publication.apply(resp);
     if (interval.commit) resp.commit = api::build::arenaStr(responseResource, interval.commit->token());
 
@@ -4553,6 +4557,7 @@ private:
     }
     auto& interval = state->interval;
     interval.lastUpdateVersion = result.updateVersion;
+    interval.lastWriterEpoch = result.writerEpoch;
     if (result.commit) { interval.commit = result.commit; interval.publication = result.publication; }
 
     std::size_t indexedDocs = 0;

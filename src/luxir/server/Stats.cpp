@@ -357,6 +357,11 @@ void fillIndexStats(api::IndexStats& dst, const Stats& src,
     dst.inverters_flushing = src.flushing;
     dst.retained_delete_bytes = src.retainedDeleteBytes;
     dst.reclaim_merges = src.reclaimMerges;
+    dst.writer_epoch = src.writerEpoch;
+    dst.accepted_update_version = src.updateVersion;
+    dst.durable_update_version = src.durableUpdateVersion;
+    dst.pending_update_version =
+        src.updateVersion > src.durableUpdateVersion ? src.updateVersion - src.durableUpdateVersion : 0;
   }
 
   auto* aux = api::build::allocArray(dst.aux_indexes, src.auxIndexes.size(), resource);
