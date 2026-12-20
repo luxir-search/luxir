@@ -74,6 +74,9 @@ public:
   // IndexWriter::startUpdateBody).  0 = commit immediately.
   int64_t commit_within_ms = 0;
   int32_t maxSegments = 0;  // 0 means no client-requested merge target.
+  // With maxSegments: reach it only through merges that respect the
+  // collection's merge caps and working-set gate (CommitParams.respect_merge_caps).
+  bool respectMergeCaps = false;
 
   // An update request from a client (any transport): admission refuses it
   // once the writer stopped admission (IndexWriter::stopAdmission). Commits,

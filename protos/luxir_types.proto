@@ -1538,6 +1538,16 @@ message CommitParams {
   // positive.
   uint32 max_segments = 4;
 
+  // With max_segments: merge only within the collection's merge caps
+  // (max_merged_segment_bytes, max_merged_segment_docs) and the merge
+  // working-set limit, through a sequence of merges that pack segId-adjacent
+  // segments first-fit. A segment over half of either cap is left as it is.
+  // The merging stops at max_segments or when no further merge fits the caps,
+  // so the response may report more than max_segments segments; max_segments
+  // 1 asks for as few segments as the caps allow. false (default) merges the
+  // smallest segments into one regardless of the caps.
+  bool respect_merge_caps = 9;
+
   // Forces an immediate commit. All captures
   // live followers at commit completion; members that go non-live stop counting.
   ReplicaRequirement wait_for_replicas = 5;

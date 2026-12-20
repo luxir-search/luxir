@@ -392,6 +392,46 @@ TEST_F(MergeLimitsTest, naturalMergesRespectMaxMergeWorkingSet) {
   EXPECT_EQ(std::vector<int32_t>{8}, liveDocs(helper));
 }
 
+// A packing force merge (respect_merge_caps) builds no segment over the caps:
+// it packs adjacent segments first-fit until no two non-terminal segments
+// remain, or stops once it reaches max_segments.
+TEST_F(MergeLimitsTest, packingForceMergeRespectsCaps) {
+  CollectionHelper helper("merge_limits_packing");
+  auto iw = helper.getIndexWriter();
+  // Hold background merges off so only the force merge shapes the layout.
+  Signal::listen("rejectMergeSubmit", [target = iw.get()](void* writer, void* msg, void*) -> void* {
+    return writer == target && ((MergeMessage*)msg)->forcedBy == nullptr ? msg : nullptr;
+  });
+  auto clear = scope_guard([] { Signal::unlisten("rejectMergeSubmit"); });
+  setMergePolicy(helper, R"({"max_merged_segment_docs":6})");
+  auto pack = [&](uint32_t maxSegments) {
+    CollectionHelper::UpdateBuilder update;
+    update.commit(true, maxSegments, true);
+    ASSERT_TRUE(helper.submit(update).success);
+  };
+  addSegments(helper, "a", 7);
+  pack(6);
+  EXPECT_EQ((std::vector<int32_t>{2, 2, 2, 2, 2, 4}), liveDocs(helper));
+  pack(1);
+  // 14 docs under a cap of 6 need 3 segments.
+  EXPECT_EQ((std::vector<int32_t>{4, 4, 6}), liveDocs(helper));
+  pack(1);
+  EXPECT_EQ((std::vector<int32_t>{4, 4, 6}), liveDocs(helper));
+}
+
+// A packing force merge stays inside the merge working-set gate.
+TEST_F(MergeLimitsTest, packingForceMergeRespectsWorkingSet) {
+  CollectionHelper helper("merge_limits_packing_working_set");
+  auto iw = helper.getIndexWriter();
+  setMergePolicy(helper, R"({"params":{"merge_factor":2}})");
+  iw->maxMergeWorkingSetBytes = 1;  // any second source passes it
+  addSegments(helper, "a", 4);
+  CollectionHelper::UpdateBuilder update;
+  update.commit(true, 1, true);
+  ASSERT_TRUE(helper.submit(update).success);
+  EXPECT_EQ((std::vector<int32_t>{2, 2, 2, 2}), liveDocs(helper));
+}
+
 // The working set merge admission prices for merging these root spaces: its
 // most expensive field's SegmentMerger::estimateFieldCost.
 static int64_t mergeWorkingSet(IndexWriter& iw, const std::vector<PostingsReader*>& readers) {

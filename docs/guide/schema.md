@@ -715,6 +715,11 @@ that fit the caps before checking compatibility, so an incompatible neighbor
 can use room a compatible one could have had. Other segments drop their
 deletes as they merge. These rewrites are not done on remote storage yet. A
 force merge (`max_segments`) ignores the caps and logs a warning when it passes one.
+With `respect_merge_caps` it instead runs a sequence of merges that pack
+adjacent non-terminal segments first-fit within the caps and the merge
+working-set limit, leaving terminal segments as they are, until it reaches
+`max_segments` or no further merge fits. Use it with `"max_segments": 1` to
+compact a collection on a small node without building one oversized segment.
 
 The defaults suit collections up to a few hundred GB. A multi-TB collection
 would otherwise hold thousands of 5 GiB segments, and every segment adds

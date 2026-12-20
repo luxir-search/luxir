@@ -92,6 +92,7 @@ public:
       maxSegments = params.max_segments > maxInt32
                       ? std::numeric_limits<int32_t>::max()
                       : (int32_t)params.max_segments;
+      respectMergeCaps = params.respect_merge_caps;
       buildAuxIndexes.reserve(params.build_aux_indexes.size());
       for (const auto& name : params.build_aux_indexes) {
         buildAuxIndexes.emplace_back(name);

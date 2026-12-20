@@ -243,6 +243,7 @@ struct CommitParams {
   std::span<const std::string_view> build_aux_indexes;
   bool wait_for_merges = false;
   uint32_t max_segments = 0;
+  bool respect_merge_caps = false;
   std::optional<ReplicaRequirement> wait_for_replicas;
   std::optional<uint64_t> wait_for_replicas_timeout_ms;
   bool wait_for_bucket = false;

@@ -1037,7 +1037,18 @@ private:
   MergeCandidates _collectMergeCandidatesLocked(std::span<SegInfo* const> segs);
   void _resolveLiveContributions(std::unique_lock<std::mutex>& lock, bool& retire, MergeCandidates& candidates);
   int64_t _mergeWorkingSetLimit() const;
-  std::vector<MergeSource> _admitForceMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs);
+  // pack: admit under the merge caps and the working-set gate (as a policy
+  // merge does) instead of warning past them.
+  std::vector<MergeSource> _admitForceMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire,
+                                                  std::span<SegInfo* const> segs, bool pack = false);
+  // One step of a packing force merge (respect_merge_caps): the first run of
+  // segId-adjacent segments under half of both caps whose merge fits the
+  // caps, at most enough to reach `target` live segments. Terminal segments
+  // stay as they are. Empty once the live segments number `target` or fewer,
+  // or no two such segments can merge. `attempted` receives the run being
+  // admitted. Caller must hold indexMutex.
+  std::vector<MergeSource> _selectPackingMergeLocked(std::unique_lock<std::mutex>& lock, size_t target, bool& retire,
+                                                     std::vector<uint64_t>& attempted);
   // A delete-reclaim merge, when no policy merge can run: the terminal segment
   // with the most deleted bytes past limits.deletesPctAllowed, plus
   // segId-adjacent such segments while the output fits the caps. Other

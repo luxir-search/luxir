@@ -220,10 +220,11 @@ public:
       request_.request_id = build::arenaStr(mr_, id);
       return *this;
     }
-    UpdateBuilder& commit(bool waitForMerges = false, uint32_t maxSegments = 0) {
+    UpdateBuilder& commit(bool waitForMerges = false, uint32_t maxSegments = 0, bool respectMergeCaps = false) {
       auto& p = request_.commit.emplace();
       p.wait_for_merges = waitForMerges;
       p.max_segments = maxSegments;
+      p.respect_merge_caps = respectMergeCaps;
       return *this;
     }
     UpdateBuilder& commitWithin(uint64_t ms) {

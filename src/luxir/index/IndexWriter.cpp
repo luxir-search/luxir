@@ -759,6 +759,7 @@ void IndexWriter::_activateNextForceMergeLocked(std::vector<UpdateMessage*>& rej
     try {
       mergeMessage = std::make_unique<ForceMergeMessage>();
       mergeMessage->maxSegments = origin->maxSegments;
+      mergeMessage->respectMergeCaps = origin->respectMergeCaps;
       mergeMessage->forcedBy = origin;
       if (!_submitMergeLocked(mergeMessage.get())) {
         failAdmission("merge graph rejected the request");
@@ -1394,7 +1395,7 @@ struct IndexWriter::MergeAdmission {
 };
 
 std::vector<IndexWriter::MergeSource> IndexWriter::_admitForceMergeLocked(
-    std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs) {
+    std::unique_lock<std::mutex>& lock, bool& retire, std::span<SegInfo* const> segs, bool pack) {
   if (segs.empty()) return {};
   auto selection = _collectMergeCandidatesLocked(segs);
   _resolveLiveContributions(lock, retire, selection);
@@ -1419,9 +1420,52 @@ std::vector<IndexWriter::MergeSource> IndexWriter::_admitForceMergeLocked(
       bestAgreement = agreement;
     }
   });
-  MergeAdmission admission(*this, best.size(), selection.fields.size(), _mergeLimitsLocked(), _mergeWorkingSetLimit(), true);
-  for (const auto* candidate : best) admission.offer(*candidate);
-  return admission.finish(segs.size() == 1);
+  MergeAdmission admission(*this, best.size(), selection.fields.size(), _mergeLimitsLocked(), _mergeWorkingSetLimit(), !pack);
+  for (const auto* candidate : best) {
+    if (admission.offer(*candidate) == MergeAdmission::Result::STOPPED) break;
+  }
+  return admission.finish(segs.size() == 1 && !pack);
+}
+
+std::vector<IndexWriter::MergeSource> IndexWriter::_selectPackingMergeLocked(
+    std::unique_lock<std::mutex>& lock, size_t target, bool& retire, std::vector<uint64_t>& attempted) {
+  // First fit in segId order, stopping before the first segment that would
+  // carry the output past a cap, as a policy merge does. Any two non-terminal
+  // segments fit together, so a run stops only once it holds over half a cap:
+  // the output is terminal, and the steps end with at most one non-terminal
+  // segment left. Later starts cover runs the working-set gate cuts short.
+  // Admission can release the lock, so each start reads segInfos afresh.
+  std::optional<uint64_t> after;
+  for (;;) {
+    std::vector<SegInfo*> live;
+    for (const auto& [id, seg] : segInfos) if (seg->liveDocs) live.push_back(seg.get());
+    if (live.size() <= target) return {};
+    // One merge never needs more sources than it takes to reach the target.
+    const size_t maxRun = live.size() - target + 1;
+    const MergeLimits limits = _mergeLimitsLocked();
+    std::erase_if(live, [&](const SegInfo* seg) {
+      return limits.terminal(seg->liveMergeBytes(), seg->liveDocs) || (after && seg->segId <= *after);
+    });
+    if (live.size() < 2) return {};
+    std::ranges::sort(live, {}, &SegInfo::segId);
+    std::vector<SegInfo*> run{live.front()};
+    uint64_t bytes = live.front()->liveMergeBytes();
+    int64_t docs = live.front()->liveDocs;
+    for (size_t i = 1; i < live.size() && run.size() < maxRun; i++) {
+      uint64_t nextBytes = bytes + live[i]->liveMergeBytes();
+      int64_t nextDocs = docs + live[i]->liveDocs;
+      if (!limits.fits(nextBytes, nextDocs)) break;
+      bytes = nextBytes;
+      docs = nextDocs;
+      run.push_back(live[i]);
+    }
+    after = live.front()->segId;
+    if (run.size() < 2) continue;
+    attempted.clear();
+    for (auto* seg : run) attempted.push_back(seg->segId);
+    auto sources = _admitForceMergeLocked(lock, retire, run, true);
+    if (sources.size() >= 2) return sources;
+  }
 }
 
 void IndexWriter::admitStage(MergeStage& stage, std::span<const MergeSource> sources) {
@@ -4853,9 +4897,13 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
           if (clientOrigin) {
             assert(msg.maxSegments > 0);
             failure.sourceSegIds.clear();
-            auto segs = selectForceMerge(lock, (size_t)msg.maxSegments, retire);
-            for (auto* seg : segs) failure.sourceSegIds.push_back(seg->segId);
-            sources = _admitForceMergeLocked(lock, retire, segs);
+            if (msg.respectMergeCaps) {
+              sources = _selectPackingMergeLocked(lock, (size_t)msg.maxSegments, retire, failure.sourceSegIds);
+            } else {
+              auto segs = selectForceMerge(lock, (size_t)msg.maxSegments, retire);
+              for (auto* seg : segs) failure.sourceSegIds.push_back(seg->segId);
+              sources = _admitForceMergeLocked(lock, retire, segs);
+            }
             failure.sourceSegIds.clear();
             if (!sources.empty() && stage.enabled()) admitStage(stage, sources);
           } else {
@@ -5373,6 +5421,9 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
     // the successor. A clean no-work decision drains them below.
     if (swapCommitted || stalled) return MergeNext::SELECT;
   }
+  // A packing force merge runs merge after merge until selection finds none,
+  // then publishes once. A failure publishes what the earlier steps built.
+  if (clientOrigin && msg.respectMergeCaps && swapCommitted && !mergeError) return MergeNext::SELECT;
   if (!clientOrigin && parkedPlans) {
     parkedSources = std::move(skipped.capacitySources);
     parkedOrder = std::move(skipped.capacityOrder);

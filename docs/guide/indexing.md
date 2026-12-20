@@ -202,6 +202,7 @@ The request's `commit` object may contain:
 | `wait_for_bucket` | Forces an immediate commit and waits for the bucket to serve it. Requires [bucket sync](operations.md#bucket-sync-experimental). |
 | `wait_for_bucket_timeout_ms` | Absent defaults to 30000. Zero checks existing proof without requesting publication. |
 | `max_segments` | Force the committed data down to at most this many segments before returning. `0` means no forced merge. |
+| `respect_merge_caps` | With `max_segments`: merge only within the collection's [merge caps](schema.md#merge-policy) and working-set limit, packing adjacent segments into cap-sized ones. Stops at `max_segments` or when nothing more fits, so more segments may remain; `max_segments: 1` asks for as few as the caps allow. |
 
 On the HTTP path, `?commit=true` guarantees the request is published before
 it completes: a JSON body commits immediately (`commit_within_ms` is forced
