@@ -208,9 +208,10 @@ Search scores the query, which stays float32, against the stored values:
 `exact: true`, the scan of segments without an overlay, and the rescore of
 approximate candidates are all exact over the stored vectors, not over the
 vectors you submitted, and a `similarity` threshold compares those scores.
-Cosine over `f16`, `bf16` and `sq8` divides by the norm of the stored vector,
-so scores remain cosines. Vectors read back in `fields` are the stored values
-decoded to float32.
+Cosine is the cosine of the stored vector: the score divides by its length
+where rounding changed that (`f16` and `bf16`) or `normalize_on_write` was
+`false`. Vectors read back in `fields` are the stored values decoded to
+float32.
 
 `encoding` applies to segments written after the change. A merge writes the
 field's current encoding: it copies the vectors of inputs already in it and
@@ -1166,9 +1167,13 @@ POST /collections/books/_search
 ```
 
 That is `[0.6, 0.3, 0.1]` at unit length. Set `normalize_on_write: false` to
-keep the raw vectors in the column; candidate rescoring then normalizes at
-query time. Zero and near-zero cosine vectors have no direction: they are
-skipped at index time, and a kNN query with one is rejected.
+keep the raw vectors in the column; scoring then normalizes at query time.
+Each segment records which kind of vectors it holds, so existing vectors keep
+scoring correctly when you change the setting or the metric. They also keep
+their length: only vectors indexed after the change are normalized, and merges
+do not normalize the others. Zero and near-zero cosine vectors have no
+direction: they are skipped at index time, and a kNN query with one is
+rejected.
 
 ### Measure recall
 

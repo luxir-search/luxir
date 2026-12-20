@@ -817,6 +817,11 @@ public:
   Metric metric() const { return metric_; }
   bool normalized() const { return normalized_; }
   bool normalizeOnWrite() const { return normalizeOnWrite_; }
+  // Whether segments written under this type get unit vectors: cosine with
+  // write-time normalization or caller-asserted unit input.  A segment records
+  // what it got on its column (VectorReader::writtenUnit); readers and merges
+  // never take it from here.
+  bool writesUnitVectors() const { return metric_ == METRIC_COSINE && (normalized_ || normalizeOnWrite_); }
   VectorEncoding encoding() const { return encoding_; }
   const VectorAnnConfig& ann() const { return ann_; }
 

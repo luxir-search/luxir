@@ -120,8 +120,8 @@ faiss::MetricType toFaissMetric(VectorFieldType::Metric m) {
   switch (m) {
     case VectorFieldType::METRIC_L2: return faiss::METRIC_L2;
     case VectorFieldType::METRIC_IP: return faiss::METRIC_INNER_PRODUCT;
-    // Cosine = IP on L2-normalized vectors.  buildField copies + normalizes
-    // each segment's vectors before encoding.
+    // Cosine = IP on unit vectors.  buildField copies + normalizes the
+    // vectors of a segment whose rows are not unit before encoding.
     case VectorFieldType::METRIC_COSINE: return faiss::METRIC_INNER_PRODUCT;
     default:
       throw std::runtime_error("VectorIndexBuilder: unsupported metric");
@@ -162,16 +162,13 @@ int32_t choosePqM(int32_t configured, int32_t dims) {
   throw std::runtime_error("VectorIndexBuilder: vector dims must be positive");
 }
 
-bool shouldNormalizeForFaiss(const VectorFieldType& ft) {
-  return ft.metric_ == VectorFieldType::METRIC_COSINE && !ft.normalized_ && !ft.normalizeOnWrite_;
-}
-
 // Whether the vectors a segment feeds to FAISS need L2 normalization: cosine
-// over a raw column, or over a quantized column (a quantized unit vector is
-// only approximately unit length).
-bool normalizeSegmentForFaiss(const VectorFieldType& ft, VectorEncoding encoding) {
-  return shouldNormalizeForFaiss(ft)
-      || (ft.metric_ == VectorFieldType::METRIC_COSINE && encoding != VectorEncoding::F32);
+// over a column whose rows are not stored at unit length.  The exact scorer
+// makes the same choice from the same column record (VectorScorer divides by
+// |x| unless VectorReader::unitLength()), so an overlay's bounds and the
+// rescore always describe the same vectors.
+bool normalizeSegmentForFaiss(const VectorFieldType& ft, const DecodedFieldRecord& field) {
+  return ft.metric_ == VectorFieldType::METRIC_COSINE && !VectorReader::unitLengthOf(field);
 }
 
 // Minimum rows per build task: FAISS routes a batch to BLAS only from
@@ -578,7 +575,7 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   forEachVectorSegment(segments_, fieldName, dims,
       [&](PostingsReader& reader, const DecodedFieldRecord& field) {
     appendTrainingVectors(training, sampleCap, nextSampleOrd, ntotal,
-                          globalStart, reader, field, dims, normalizeSegmentForFaiss(ft, VectorReader::encodingOf(field)));
+                          globalStart, reader, field, dims, normalizeSegmentForFaiss(ft, field));
     globalStart += field.numValues;
     return nextSampleOrd < sampleCap;
   });
@@ -672,7 +669,7 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   forEachVectorSegment(segments_, fieldName, dims,
       [&](PostingsReader& reader, const DecodedFieldRecord& field) {
     auto encoding = VectorReader::encodingOf(field);
-    bool normalize = normalizeSegmentForFaiss(ft, encoding);
+    bool normalize = normalizeSegmentForFaiss(ft, field);
     auto part = reader.core().part(field.bytesColumn()->values, PartKind::VECTORS);
     ColumnRange values;
     values.bind(part);
@@ -850,7 +847,6 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
     VectorAuxMeta meta;
     meta.dims = dims;
     meta.metric = (int32_t)ft.metric_;
-    meta.cosineNormalizeColumnOnRescore = shouldNormalizeForFaiss(ft) ? 1 : 0;
     meta.engine = rabitq ? VectorAuxMeta::ENGINE_IVFRABITQ : VectorAuxMeta::ENGINE_IVFPQ;
     meta.nlist = nlist;
     meta.pqM = pqM;

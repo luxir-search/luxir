@@ -44,7 +44,7 @@ namespace {
 // The digest of the reference index written by IndexFormat::VERSION. A byte
 // change requires reviewing the format version. Writer choices among layouts
 // already supported by that version can change the digest within the version.
-constexpr uint64_t kReferenceVersion = 34;
+constexpr uint64_t kReferenceVersion = 35;
 constexpr uint64_t kReferenceDigest = 0xd886d5f8e69a2bee;
 
 constexpr IdFilter::Options REFERENCE_ID_FILTER = {.kind = IdFilter::Kind::BLOOM};

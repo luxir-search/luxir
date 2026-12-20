@@ -4405,8 +4405,8 @@ TEST_F(KnnQueryTest, mixedExactSegmentsSkipColumnRescore) {
 }
 
 // COSINE with normalize_on_write=false stores RAW vectors in the column, so
-// the rescore path must renormalize each candidate on the fly (the persisted
-// cosineNormalizeColumnOnRescore policy).  The quantizing wrapper forces a
+// the rescore path must renormalize each candidate on the fly (the segment's
+// column is not recorded as unit vectors).  The quantizing wrapper forces a
 // rescore; correct cosine order AND scores prove the raw-column normalization
 // ran (without it, rescore would return raw dot products like 5.0).
 TEST_F(KnnQueryTest, cosineRawColumnRescoreNormalizes) {

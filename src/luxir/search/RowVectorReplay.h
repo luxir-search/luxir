@@ -27,7 +27,6 @@ struct RowVectorReplay {
   std::string_view field;  // the vector field, a physical name of the replayed view
   std::vector<float> query;  // unit length for COSINE, as the search uses it
   int32_t metric = 0;
-  bool normalizeColumn = false;
   float floor = -std::numeric_limits<float>::infinity();
   float boost = 1.0f;
   // False under a constant_score wrapper: the clause still restricts by the
@@ -37,8 +36,6 @@ struct RowVectorReplay {
   explicit RowVectorReplay(const KnnQuery& knn, float boost, bool scores)
       : field(knn.getField()), query(knn.getQueryVec().begin(), knn.getQueryVec().end()),
         metric((int32_t)knn.getFieldType().metric()),
-        normalizeColumn(knn.getFieldType().metric() == VectorFieldType::METRIC_COSINE
-            && !knn.getFieldType().normalized() && !knn.getFieldType().normalizeOnWrite()),
         floor(knn.similarityScoreFloor()), boost(boost), scores(scores) {
     if (metric == (int32_t)api::VectorMetric::COSINE && !query.empty()) {
       faiss::fvec_renorm_L2(query.size(), 1, query.data());
@@ -73,8 +70,8 @@ struct RowVectorReplay {
       if (rows->docId() < row && rows->advance(row) != row) return std::nullopt;
       if (rows->docId() != row) return std::nullopt;
       int32_t dims = (int32_t)replay.query.size();
-      VectorScorer scorer(replay.query.data(), dims, replay.metric, replay.normalizeColumn,
-                          vectors->encoding());
+      VectorScorer scorer(replay.query.data(), dims, replay.metric,
+                          vectors->encoding(), vectors->unitLength());
       auto at = [&](int64_t rank) { return scorer.score(vectors->rowAtRank(rank), 0.0f); };
       float best;
       if (vectors->multiValued()) {
