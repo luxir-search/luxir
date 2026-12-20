@@ -3,6 +3,7 @@
 
 #include "OverlayKinds.h"
 
+#include <algorithm>
 #include <atomic>
 #include <format>
 #include <mutex>
@@ -41,7 +42,7 @@ std::shared_ptr<AuxReader> openFromDirectory(Directory& dir, const luxir::api::A
 
 template <class Reader>
 constexpr OverlayKind singleFileKind(std::string_view kind, OverlayPolicy policy) {
-  return {kind, policy, &openSingleFileOverlay<Reader>, &openFromDirectory<Reader>};
+  return {kind, policy, &openSingleFileOverlay<Reader>, &openFromDirectory<Reader>, nullptr, Reader::NAME_SPACE};
 }
 
 constexpr OverlayKind BUILTIN_KINDS[] = {
@@ -81,11 +82,23 @@ const OverlayKind* findOverlayKind(std::string_view kind) {
   return nullptr;
 }
 
+bool overlayKindNameTaken(std::string_view name) {
+  auto taken = [&](const OverlayKind& row) { return row.kind == name || row.nameSpace == name; };
+  if (std::ranges::any_of(BUILTIN_KINDS, taken)) return true;
+  for (auto* node = registeredHead.load(std::memory_order_acquire); node;
+       node = node->next.load(std::memory_order_acquire)) {
+    if (taken(node->row)) return true;
+  }
+  return false;
+}
+
 const OverlayKind& addOverlayKind(const OverlayKind& row) {
   static std::mutex mutex;
   std::lock_guard lock(mutex);
   if (!row.openOverlay) throw std::invalid_argument(std::format("overlay kind '{}' has no opener", row.kind));
-  if (findOverlayKind(row.kind)) throw std::invalid_argument(std::format("duplicate overlay kind '{}'", row.kind));
+  if (overlayKindNameTaken(row.kind) || overlayKindNameTaken(row.nameSpace)) {
+    throw std::invalid_argument(std::format("duplicate overlay kind '{}'", row.kind));
+  }
   // Never freed: readers keep pointers to rows for the life of the process.
   auto* node = new RegisteredRow{row};
   auto* tail = registeredHead.load(std::memory_order_relaxed);

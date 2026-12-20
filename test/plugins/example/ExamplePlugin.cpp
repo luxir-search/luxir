@@ -19,6 +19,7 @@
 #include "luxir/reader/ReaderErrors.h"
 #include "luxir/store/OutputStream.h"
 #include "luxir/store/ReadScopeBinding.h"
+#include "luxir/store/StorageReadError.h"
 #include "luxir/server/LuxirNode.h"
 #include "test/StrictStorage.h"
 #include "luxir/server/UpdateSubmission.h"
@@ -178,8 +179,10 @@ void noParams(const api::AnalyzerComponent& def) {
 // SegmentCorruptError (what invalid bytes do), 2 throws another exception, 3
 // opens nothing.
 std::atomic<int> overlayOpenMode{0};
-// Builds that throw before builds succeed again: a transient failure.
+// Builds that throw before builds succeed again: a transient failure, or an
+// expired read of the segment when overlayBuildExpired is set.
 std::atomic<int> overlayBuildFailures{0};
+std::atomic<bool> overlayBuildExpired{false};
 // What the kind reports as its version.
 std::atomic<uint32_t> overlayVersion{1};
 
@@ -195,6 +198,9 @@ public:
     if (!currentReadScope()) throw std::logic_error("example_field_list: no read scope bound");
     for (int left = overlayBuildFailures.load(); left > 0;) {
       if (overlayBuildFailures.compare_exchange_weak(left, left - 1)) {
+        if (overlayBuildExpired) {
+          throw StorageReadExpiredError(ReadExpiredError({"ram", "example_field_list", "private", "1"}, ESTALE), {});
+        }
         throw std::runtime_error("example_field_list: transient failure");
       }
     }
@@ -467,7 +473,10 @@ public:
 
 // Test hooks of the example_field_list overlay kind.
 void exampleSetOverlayOpenMode(int mode) { luxir::example::overlayOpenMode.store(mode); }
-void exampleFailOverlayBuilds(int count) { luxir::example::overlayBuildFailures.store(count); }
+void exampleFailOverlayBuilds(int count, bool expired) {
+  luxir::example::overlayBuildExpired.store(expired);
+  luxir::example::overlayBuildFailures.store(count);
+}
 void exampleSetOverlayVersion(uint32_t version) { luxir::example::overlayVersion.store(version); }
 // The text of an example_field_list overlay.
 std::string exampleFieldListText(const luxir::AuxReader& reader) {

@@ -135,6 +135,17 @@ TEST_F(SortValuesTest, collapseFusionAndRowOperations) {
   ASSERT_EQ(3u, fused.size());
   for (auto& row : fused) EXPECT_EQ(json(row["_score_"]), json(row["_sort_"][0]));
 
+  // A diversified list keeps its sort.
+  auto diverse = rows(R"({"collection":"main","fields":["id","n_i","_sort_"],"sort":"n_i desc",
+      "diversify":{"field":"key_s","max_per_key":1}})");
+  ASSERT_FALSE(diverse.empty());
+  EXPECT_EQ("a", diverse[0]["id"].get_string());
+  for (auto& row : diverse) {
+    if (row.contains("n_i")) {
+      EXPECT_EQ(json(row["n_i"]), json(row["_sort_"][0])) << json(row);
+    }
+  }
+
   // A row operation's list has its own sort.
   auto outer = rows(R"({"ops":{"q":{"top_docs":{"sort":"id asc","limit":1,"fields":["id"],"row_ops":{
       "self":{"top_docs":{"sort":"n_i desc","fields":["id","_sort_"]}}}}}}})");

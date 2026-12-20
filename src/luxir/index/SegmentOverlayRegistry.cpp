@@ -123,8 +123,16 @@ void SegmentOverlayRegistry::add(std::string kind, SegmentOverlayKindInfo info) 
   if (isFrozen) throw std::logic_error("segment overlay registry is frozen; register during startup");
   if (!validName(kind)) throw std::invalid_argument("invalid segment overlay kind '" + kind + "'; use [a-z0-9_]+");
   if (!info.maker || !info.open) throw std::invalid_argument("segment overlay kind '" + kind + "' needs a maker and an opener");
-  if (kinds.contains(kind) || findOverlayKind(kind)) throw std::invalid_argument("duplicate segment overlay kind '" + kind + "'");
+  if (kinds.contains(kind)) throw std::invalid_argument("duplicate segment overlay kind '" + kind + "'");
+  // Overlay names are "<kind>.<name>": a kind that is a built-in kind or the
+  // name space of a built-in kind's names (vec.<field>) could collide with them.
+  if (overlayKindNameTaken(kind)) {
+    throw std::invalid_argument("segment overlay kind '" + kind + "' is taken by a built-in or registered kind");
+  }
   auto& [name, stored] = *kinds.emplace(std::move(kind), std::move(info)).first;
+  // Only the global registry's kinds are rows of the process-wide kind table:
+  // a row points into this map, which another registry does not keep alive.
+  if (this != &global()) return;
   try {
     addOverlayKind({name, stored.policy, &openPluginOverlay, nullptr, &stored});
   } catch (...) {

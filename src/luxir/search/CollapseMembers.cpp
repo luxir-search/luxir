@@ -124,8 +124,8 @@ void sortValues(const SortPlan* sort, IndexReader& reader, std::span<const segdo
           }
         } else {
           if (!info.bytesColumn()) break;
-          // A BIN key is bytes (Val.bin), so it never passes as text.
-          bool bytes = type == FieldType::BIN;
+          // A string column: BIN fields cannot sort (no SORT capability), so
+          // no key here needs bytes-safe output (Val.bin) until they can.
           StrColReader column(segment.postingsReader(), info);
           StrColReader::DocIterator iter(column);
           std::optional<StrColReader::DocValues> multi;
@@ -133,8 +133,7 @@ void sortValues(const SortPlan* sort, IndexReader& reader, std::span<const segdo
           for (size_t k = 0; k < rows.size(); k++) {
             if (iter.advance(docids[k]) != docids[k]) continue;
             std::string_view raw = multi ? column.selectedValue(iter.rank(), maximum, *multi) : iter.value();
-            if (bytes) value(k, i).kind = build::arenaBytes(mr, std::as_bytes(std::span(raw)));
-            else value(k, i).kind = build::arenaStr(mr, raw);
+            value(k, i).kind = build::arenaStr(mr, raw);
           }
         }
         break;

@@ -16,13 +16,14 @@
 #include "test/CollectionHelper.h"
 #include "test/DurableIndexInfo.h"
 #include "test/LuxirTest.h"
+#include "test/SignalGate.h"
 #include "test/TestUtils.h"
 
 using namespace luxir;
 using namespace luxir::test;
 
 void exampleSetOverlayOpenMode(int mode);
-void exampleFailOverlayBuilds(int count);
+void exampleFailOverlayBuilds(int count, bool expired = false);
 void exampleSetOverlayVersion(uint32_t version);
 std::string exampleFieldListText(const AuxReader& reader);
 
@@ -108,6 +109,13 @@ TEST_F(SegmentOverlayPluginTest, kindsAreRowsOfTheKindTable) {
   auto noOpener = info;
   noOpener.open = nullptr;
   EXPECT_THROW(local.add("no_opener", noOpener), std::invalid_argument);
+  // Their names would equal built-in ones: vec.title_v, test.overlay.
+  EXPECT_THROW(local.add("vec", info), std::invalid_argument);
+  EXPECT_THROW(local.add("test", info), std::invalid_argument);
+  // A registry other than the global one adds no row to the kind table.
+  local.add("local_only", info);
+  EXPECT_NE(nullptr, local.find("local_only"));
+  EXPECT_EQ(nullptr, findOverlayKind("local_only"));
   local.freeze();
   EXPECT_THROW(local.add("later", info), std::logic_error);
 }
@@ -169,6 +177,30 @@ TEST_F(SegmentOverlayPluginTest, failedBuildIsRetriedAtTheNextMerge) {
   EXPECT_EQ(4, helper.getIndexWriter()->snapshots.readers.getReader()->liveDocs());
   addSegment(helper, "c", 2);
   forceMerge(helper);
+  EXPECT_EQ((std::pair{1, 1}), covered(helper));
+}
+
+// An expired read of the merge's private output is no failed build: the merge
+// fails as retryable, and its retry builds the overlay.
+TEST_F(SegmentOverlayPluginTest, expiredReadDuringBuildRetriesTheMerge) {
+  CollectionHelper helper(*LuxirTest::luxirNode, "overlay_expired");
+  setSchema(helper, FIELDS);
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(100);
+  addSegment(helper, "a", 2);
+  addSegment(helper, "b", 2);
+  exampleFailOverlayBuilds(1, true);
+  auto reset = scope_guard([] { exampleFailOverlayBuilds(0); });
+  SignalGate retry("sortWake", 1), swapped("mergeSwap");
+  writer->setMergeFactor(2);
+  ASSERT_TRUE(retry.wait());
+  auto failure = writer->testLastMergeFailure();
+  ASSERT_TRUE(failure);
+  EXPECT_EQ("merge_plugin_overlays", failure->phase);
+  EXPECT_FALSE(failure->outputPublished);
+  retry.open();
+  ASSERT_TRUE(swapped.wait());
+  writer->testDrain();
   EXPECT_EQ((std::pair{1, 1}), covered(helper));
 }
 
@@ -263,6 +295,42 @@ TEST_F(SegmentOverlayPluginTest, staleDefinitionsAreDroppedAtTheNextCommit) {
   EXPECT_TRUE(helper.collection().getSchema()->segmentOverlays.empty());
   addSegment(helper, "e", 2);
   EXPECT_EQ((std::pair{0, 2}), covered(helper));
+}
+
+// An overlay no manifest named yet, dropped as stale: its files retire without
+// a manifest diff, also when the commit that drops it fails.
+TEST_F(SegmentOverlayPluginTest, unpublishedStaleOverlayIsRetired) {
+  CollectionHelper helper(*LuxirTest::luxirNode, "overlay_unpublished");
+  setSchema(helper, FIELDS);
+  addSegment(helper, "a", 2);
+  auto writer = helper.getIndexWriter();
+  auto& dir = writer->dir;
+  auto& seg = *writer->segInfos.begin()->second;  // the writer is idle between commits
+  std::string name = seg.name() + ".stale_overlay";
+  auto file = dir.createFile(name);
+  dir.finishFile(*file);
+  file.reset();
+  AuxInfo stale;
+  stale.kind = "example_field_list";
+  stale.name = std::string(OVERLAY);
+  stale.definition_hash = "1234";
+  stale.files.push_back({name});
+  seg.auxOverlays.push_back(std::move(stale));
+  seg.unsyncedFiles.push_back(name);
+  auto exists = [&] {
+    std::vector<Directory::FileInfo> listed;
+    dir.listFiles(listed);
+    return std::ranges::any_of(listed, [&](const auto& info) { return info.name == name; });
+  };
+  ASSERT_TRUE(exists());
+
+  Signal::listen("commitDataSync", [](void*, void*, void*) -> void* { throw std::runtime_error("sync failed"); });
+  auto unlisten = scope_guard([] { Signal::unlisten("commitDataSync"); });
+  EXPECT_FALSE(helper.indexAll({flatdoc("id", "b0", "a_s", "x")}, UpdateMessage::COMMIT).success);
+  Signal::unlisten("commitDataSync");
+  addSegment(helper, "c", 1);
+  EXPECT_EQ(0, covered(helper).first);
+  EXPECT_FALSE(exists());
 }
 
 // A new kind version recompiles the definition to a new hash: the next commit

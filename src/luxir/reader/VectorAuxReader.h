@@ -576,6 +576,8 @@ class VectorAuxReader : public AuxReader {
 
 public:
   static constexpr std::string_view KIND = "vector_faiss";
+  // Overlay names are "vec.<field>" (VectorIndexBuilder::NAME_PREFIX).
+  static constexpr std::string_view NAME_SPACE = "vec";
 
   static bool usePrecomputedTable(faiss::MetricType metric, bool byResidual,
                                   int64_t nlist, int64_t m, int64_t ksub, int64_t ntotal, int32_t dims) {

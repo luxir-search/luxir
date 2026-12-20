@@ -1519,6 +1519,9 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
   RetrievalBatch* retrieval = reader.hasCachedBaseImages() ? &batch.emplace(req) : nullptr;
   FieldLoaders loaders;
   auto* pendingLoaders = fanout.policy ? &loaders : nullptr;
+  // The batch's scores, filled for the first extra column with batch values.
+  // Loaders capture a span over it, so it must outlive loadScope.
+  std::vector<float> batchScores;
 
   std::optional<RequestMemResource> rowMemory;
   std::map<const AncestorRows*, std::pmr::vector<segdoc>> ancestorDocs;
@@ -1539,9 +1542,6 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
   std::optional<FanoutScope> loadScope;
   FanoutScope* tg = nullptr;
   if (fanout.policy) tg = &loadScope.emplace(fanout.arena, *fanout.policy, true);
-
-  // The batch's scores, filled for the first extra column with batch values.
-  std::vector<float> batchScores;
 
   // Response column i comes from columnFields[i]: fields add the first
   // columns, _score_ the last.

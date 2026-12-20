@@ -3538,8 +3538,19 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
             [](const SegInfo* a, const SegInfo* b) { return a->segId < b->segId; });
 
   // Before the sync list is collected: unpublished files of a dropped overlay
-  // need no sync.
+  // need no sync. No manifest names them, so no snapshot holds them: they
+  // retire after publication, or right away if this commit fails before it.
   auto droppedOverlayFiles = dropStalePluginOverlays(segsToKeep);
+  auto retireDropped = scope_guard([&] {
+    if (droppedOverlayFiles.empty()) return;
+    try {
+      std::lock_guard publicationLock(publicationMutex);
+      const std::lock_guard lock(indexMutex);
+      pendingRetirement.insert(pendingRetirement.end(), droppedOverlayFiles.begin(), droppedOverlayFiles.end());
+    } catch (const std::exception& e) {
+      LOG_WARN("Could not queue dropped overlay files for retirement: {}", e.what());
+    }
+  });
   collectSyncDependencies(segsToKeep, filesToSync);
 
   // Decide physical composition before aux preparation. Snapshot identity and
@@ -3593,9 +3604,9 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
     // more while deletes were applied.
     retirePendingLocked(app);
     publishedThroughLocked(msg);
-    // No manifest named them, so no snapshot holds them.
     pendingRetirement.insert(pendingRetirement.end(), std::make_move_iterator(droppedOverlayFiles.begin()),
                              std::make_move_iterator(droppedOverlayFiles.end()));
+    droppedOverlayFiles.clear();
     // This data commit captured the entire physical cut after these swaps.
     idleReplacements.erase(idleReplacements.begin(), idleReplacements.begin() + coveredReplacements);
     if (idleReplacements.empty()) idleLayoutDue = false;
@@ -4196,6 +4207,11 @@ std::vector<std::string> IndexWriter::dropStalePluginOverlays(std::span<SegInfo*
     }
     return std::ranges::find(schema->unavailableOverlays, overlay.name) != schema->unavailableOverlays.end();
   };
+  // Only the commit thread changes a published segment's overlays, so finding
+  // none to drop needs no lock (most collections define no overlay).
+  if (std::ranges::all_of(segs, [&](const SegInfo* seg) { return std::ranges::all_of(seg->auxOverlays, current); })) {
+    return unpublished;
+  }
   const std::lock_guard lock(indexMutex);
   for (auto* seg : segs) {
     std::erase_if(seg->auxOverlays, [&](const AuxInfo& overlay) {

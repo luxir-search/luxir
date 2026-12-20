@@ -128,7 +128,9 @@ public:
   static SegmentOverlayRegistry& global();
 
   // Throws std::invalid_argument on a bad or duplicate name (built-in kinds
-  // included), std::logic_error after the freeze. Names are [a-z0-9_]+.
+  // and their overlay name spaces, such as "vec", included), std::logic_error
+  // after the freeze. Names are [a-z0-9_]+. Only the global registry's kinds
+  // become rows of the kind table; another registry (tests) only checks them.
   void add(std::string kind, SegmentOverlayKindInfo info);
   const SegmentOverlayKindInfo* find(std::string_view kind) const;
 
