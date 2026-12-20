@@ -1194,6 +1194,9 @@ TEST(one_reclaim_pass_covers_all_remaining_fetch_charges) {
   }
 }
 
+// Account room for one submission's own records, and not for a cache record beside them.
+constexpr uint64_t kSubmissionSlack = 256;
+
 TEST(reclaim_sizes_a_fragmented_suffix_like_a_contiguous_one) {
   for (bool fragmented : {true, false}) {
     CacheOptions options = smallOptions();
@@ -1214,7 +1217,7 @@ TEST(reclaim_sizes_a_fragmented_suffix_like_a_contiguous_one) {
       fx.warm(file, *source, 256 * kChunk, 640 * kChunk - 16);
     }
     auto& account = fragmented ? *fx.alloc : *fx.engine;
-    account.limit = account.used.load() + 200;
+    account.limit = account.used.load() + kSubmissionSlack;
     auto before = fx.cache->stats();
     auto length = (fragmented ? 26 : 256) * kChunk - 16;
     CHECK(viewOk(fx.pin(*ledger, file, *source, 0, length), 0, length));
@@ -1298,7 +1301,7 @@ TEST(prepaid_dependency_admits_a_pure_join_without_reclaim) {
   Round held(2);
   held.submit(*fx.cache, *ledger, reads);
   CHECK_EQ(source->held(), 1u);
-  fx.engine->limit = fx.engine->used.load() + 200;
+  fx.engine->limit = fx.engine->used.load() + kSubmissionSlack;
   auto before = fx.cache->stats();
   Round joined(1);
   joined.submit(*fx.cache, *ledger, std::span(&read, 1));
@@ -1337,7 +1340,7 @@ TEST(prepaid_dependency_admits_a_join_with_resident_chunks) {
     Round held(1);
     held.submit(*fx.cache, *ledger, std::span(&read, 1));
     CHECK_EQ(source->held(), 1u);
-    fx.engine->limit = fx.engine->used.load() + 200;
+    fx.engine->limit = fx.engine->used.load() + kSubmissionSlack;
     auto before = fx.cache->stats();
     auto whole = fx.want(file, *source, 0, (residentTail ? 4 : 2) * kChunk - 16);
     Round joined(1);
@@ -1372,7 +1375,7 @@ TEST(prepaid_dependency_admits_a_join_with_a_pinned_victim) {
   Round held(1);
   held.submit(*fx.cache, *ledger, std::span(&read, 1));
   CHECK_EQ(source->held(), 1u);
-  fx.engine->limit = fx.engine->used.load() + 200;
+  fx.engine->limit = fx.engine->used.load() + kSubmissionSlack;
   auto before = fx.cache->stats();
   Round joined(1);
   joined.submit(*fx.cache, *ledger, std::span(&read, 1));
@@ -4268,8 +4271,8 @@ TEST(attachment_relooks_up_a_fetch_after_unlocked_reclaim) {
 }
 
 TEST(settlement_reclaims_with_the_child_record_published) {
-  enum class Case { ADOPT, COVERED_BY_PARENT, PINNED, ATTEMPT_SPENT };
-  for (auto scenario : {Case::ADOPT, Case::COVERED_BY_PARENT, Case::PINNED, Case::ATTEMPT_SPENT}) {
+  enum class Case { ADOPT, COVERED_BY_PARENT, PINNED, PLANNING_RECLAIMED };
+  for (auto scenario : {Case::ADOPT, Case::COVERED_BY_PARENT, Case::PINNED, Case::PLANNING_RECLAIMED}) {
     Fixture fx;
     auto source = std::make_shared<GateSource>("cover retry", 10 * kChunk);
     auto file = fx.cache->open(source->identity(), source->size(), source, fx.engine);
@@ -4300,7 +4303,8 @@ TEST(settlement_reclaims_with_the_child_record_published) {
     auto before = fx.cache->stats();
     auto baseline = fx.engine->used.load();
     auto ops = source->ops();
-    bool spent = scenario == Case::ATTEMPT_SPENT;
+    // The planning's reservations reclaim too: settlement still has an attempt of its own.
+    bool spent = scenario == Case::PLANNING_RECLAIMED;
     if (spent) fx.engine->limit = baseline + submissionAndFetch;
     int retiredWhileSettling = 0;
     bool parentCovered = false;
@@ -4326,9 +4330,9 @@ TEST(settlement_reclaims_with_the_child_record_published) {
     fx.onHook = {};
     const auto& slot = round.slots[0];
     auto after = fx.cache->stats();
-    CHECK_EQ(after.admissionAttempts, before.admissionAttempts + 1);
-    CHECK_EQ(after.passes, before.passes + 1);
-    CHECK_EQ(retiredWhileSettling, spent ? 0 : 1);
+    CHECK_EQ(after.admissionAttempts, before.admissionAttempts + (spent ? 2 : 1));
+    CHECK_EQ(after.passes, before.passes + (spent ? 2 : 1));
+    CHECK_EQ(retiredWhileSettling, 1);
     CHECK_EQ(source->ops(), ops + 1);
     CHECK_EQ(after.loadingBytes, 0u);
     if (scenario == Case::PINNED || spent) {
@@ -4336,7 +4340,7 @@ TEST(settlement_reclaims_with_the_child_record_published) {
       try { if (slot.error) std::rethrow_exception(slot.error); }
       catch (const CacheFullError& error) {
         CHECK(error.scanned());
-        CHECK_EQ(error.pinnedObserved(), (spent ? 2 : 3) * kChunk);
+        CHECK_EQ(error.pinnedObserved(), 3 * kChunk);
       }
       CHECK_EQ(after.engineBytes, before.engineBytes);
       CHECK_EQ(fx.engine->used.load(), baseline + (spent ? 0 : kChunk));
