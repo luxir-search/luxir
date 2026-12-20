@@ -455,6 +455,7 @@ struct S3ObjectStore::State {
       }
       if (request.ranged()) {
         std::memcpy(request.range.op.dest + self.bytes, data, length);
+        if (auto* context = request.range.op.context) context->bytes.fetch_add(length, std::memory_order_relaxed);
       } else {
         try { self.reply.bytes.append(data, length); }
         catch (...) { self.callbackError = std::current_exception(); return 0; }
@@ -568,6 +569,9 @@ struct S3ObjectStore::State {
   void countAttempt(Request& request) noexcept {
     attempts.fetch_add(1, std::memory_order_relaxed);
     if (request.attempts++) retries.fetch_add(1, std::memory_order_relaxed);
+    if (request.ranged()) {
+      if (auto* context = request.range.op.context) context->requests.fetch_add(1, std::memory_order_relaxed);
+    }
   }
 
   void begin(Request& request, Time now) {

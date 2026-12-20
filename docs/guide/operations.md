@@ -364,6 +364,13 @@ read scopes; and RAM and mmap storage, whose views cost
 nothing, count zero. Node stats sum them over finished searches as
 `service.search_read_rounds`, `search_read_ranges` and `search_read_bytes`.
 
+`source_requests` and `source_bytes` count the physical side of the same reads:
+the preads or object GETs the store sent for fills the request started, retries
+included, and the bytes they returned, as of the reply. A warm search sends
+none, and a fill another request started counts there. The same stored field and
+IVF list reads are left out. Node stats sum them as
+`service.search_source_requests` and `search_source_bytes`.
+
 Node stats expose `memory.range_cache`: `mode`, `draining`,
 `headroom_requests`, `headroom_reserve_bytes` (the effective switch gap),
 `switch_time_ns` (steady-clock timestamp, not Unix time), `switch_reason`
@@ -1291,6 +1298,7 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_search_queue_wait_seconds` | Searches waiting to execute: from submission, or the end of a `min_commit` wait, to the start of execution. Near zero on the lanes that run on the receiving thread; grows when the search arena is saturated. |
 | `luxir_search_resource_exhausted_total`, `luxir_search_warnings_total` | Resource-limit failures (including the request memory breaker), and searches that reported at least one warning. |
 | `luxir_search_read_rounds_total`, `luxir_search_read_ranges_total`, `luxir_search_read_bytes_total` | Cache rounds finished searches waited for, and the ranges and bytes those rounds required; see the profile's `read_*` fields above. Zero on RAM and mmap storage. |
+| `luxir_search_source_requests_total`, `luxir_search_source_bytes_total` | Preads and object GETs sent for reads finished searches started, and the bytes they returned. |
 | `luxir_range_cache_*` | The range cache layer, when it is on: capacity, chunk size, charged, resident and loading bytes, and `_total` counters of source fetches, joins, admission attempts, waits and failures, and evictions. See `memory.range_cache` above. |
 | `luxir_search_fanout_parallel_searches_total`, `luxir_search_fanout_decisions_total`, `luxir_search_fanout_shares_total` | What the adaptive fan-out (`max_parallel: 0`) decided; see [Threads and streaming backpressure](#threads-and-streaming-backpressure). |
 | `luxir_index_batches_total`, `luxir_index_batches_in_flight`, `luxir_index_batch_duration_seconds` | Index-batch processing inside the engine, excluding queueing and commit work. HTTP NDJSON can produce many batches per request. A batch fails only when none of it applied. |

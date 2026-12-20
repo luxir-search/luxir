@@ -352,10 +352,20 @@ void SearchRequest::maybeSendFinal(bool endingStream) {
     uint64_t readRounds = readCounts.rounds.load(std::memory_order_relaxed);
     uint64_t readRanges = readCounts.ranges.load(std::memory_order_relaxed);
     uint64_t readBytes = readCounts.bytes.load(std::memory_order_relaxed);
+    // Readahead still in flight may add to these later; the reply does not wait for it.
+    uint64_t sourceRequests = readContext->requests.load(std::memory_order_relaxed);
+    uint64_t sourceBytes = readContext->bytes.load(std::memory_order_relaxed);
     if (auto& profile = lastResponse->proto.profile) {
+      profile->source_requests = sourceRequests;
+      profile->source_bytes = sourceBytes;
       profile->read_rounds = readRounds;
       profile->read_ranges = readRanges;
       profile->read_bytes = readBytes;
+    }
+    if (sourceRequests) {
+      auto& metrics = engine.metrics();
+      metrics.add(MetricCounter::SEARCH_SOURCE_REQUESTS, sourceRequests);
+      metrics.add(MetricCounter::SEARCH_SOURCE_BYTES, sourceBytes);
     }
     if (readRounds) {
       auto& metrics = engine.metrics();

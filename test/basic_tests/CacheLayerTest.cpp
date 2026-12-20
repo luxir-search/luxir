@@ -260,7 +260,8 @@ TEST(CacheLayerConfigurationTest, SearchProfilesAndServiceStatsCountColdReads) {
     api::StatsResponse response;
     gatherStats(node, {}, response, resource);
     auto& s = *response.service;
-    return std::array{s.search_read_rounds, s.search_read_ranges, s.search_read_bytes};
+    return std::array{s.search_read_rounds, s.search_read_ranges, s.search_read_bytes,
+                      s.search_source_requests, s.search_source_bytes};
   };
   auto profiled = [&](LuxirNode& node) {
     auto req = localReq(node.getSearchEngine());
@@ -269,15 +270,16 @@ TEST(CacheLayerConfigurationTest, SearchProfilesAndServiceStatsCountColdReads) {
     req->execute(-2);
     EXPECT_TRUE(req->ok()) << req->errorMsg();
     auto& p = *req->responses.back()->proto.profile;
-    return std::array{p.read_rounds, p.read_ranges, p.read_bytes};
+    return std::array{p.read_rounds, p.read_ranges, p.read_bytes, p.source_requests, p.source_bytes};
   };
   auto cold = profiled(reader);
   EXPECT_GT(cold[0], 0u); EXPECT_GE(cold[1], cold[0]); EXPECT_GE(cold[2], cold[1]);
+  EXPECT_GT(cold[3], 0u); EXPECT_GE(cold[4], 64u << 10);  // Whole chunks, from preads.
   EXPECT_EQ(cold, service(reader));
-  EXPECT_EQ((std::array<uint64_t, 3>{}), profiled(reader));  // Warm: the cache holds it all.
+  EXPECT_EQ((std::array<uint64_t, 5>{}), profiled(reader));  // Warm: the cache holds it all.
   EXPECT_EQ(cold, service(reader));
-  EXPECT_EQ((std::array<uint64_t, 3>{}), profiled(writer));  // Direct images read nothing in rounds.
-  EXPECT_EQ((std::array<uint64_t, 3>{}), service(writer));
+  EXPECT_EQ((std::array<uint64_t, 5>{}), profiled(writer));  // Direct images read nothing in rounds.
+  EXPECT_EQ((std::array<uint64_t, 5>{}), service(writer));
 }
 
 TEST(CacheLayerConfigurationTest, NodeStatsExportCacheFetchesAndResidency) {

@@ -1421,6 +1421,15 @@ message ExecutionProfile {
   uint64 read_rounds = 7; // Rounds submitted with at least one such range.
   uint64 read_ranges = 8;
   uint64 read_bytes = 9; // The ranges' lengths, before chunk rounding.
+  // What the store's sources did for the reads this request started, as of its
+  // reply: preads or object GETs sent, retries included, and the bytes they
+  // returned. Chunk rounding and merging make these differ from the ranges. A
+  // fill another request started counts there, and a warm search sends none.
+  // Zero on RAM and mmap storage. Like read_*, they leave out reads into shared
+  // reader state and the stored field and IVF list reads, which run in their own
+  // read scopes.
+  uint64 source_requests = 10;
+  uint64 source_bytes = 11;
 }
 
 message ExecutionProfileOp {
@@ -2253,6 +2262,9 @@ message ServiceStats {
   uint64 search_read_rounds = 34;
   uint64 search_read_ranges = 35;
   uint64 search_read_bytes = 36;
+  // Finished searches' ExecutionProfile source_* counts, likewise.
+  uint64 search_source_requests = 65;
+  uint64 search_source_bytes = 66;
   ActivityStats index_batches = 10;
   // Update messages waiting in a collection's writer, from submission to the
   // start of processing. Commit requests and internal commits are messages too.

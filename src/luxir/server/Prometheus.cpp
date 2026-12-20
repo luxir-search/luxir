@@ -103,6 +103,8 @@ void service(Renderer& r, const api::ServiceStats& s) {
   r.counter("luxir_search_read_rounds_total", "Cache rounds searches waited for.", (double)s.search_read_rounds);
   r.counter("luxir_search_read_ranges_total", "Ranges searches read through cache rounds.", (double)s.search_read_ranges);
   r.counter("luxir_search_read_bytes_total", "Bytes of the ranges searches read through cache rounds.", (double)s.search_read_bytes);
+  r.counter("luxir_search_source_requests_total", "Preads and object GETs sent for reads searches started.", (double)s.search_source_requests);
+  r.counter("luxir_search_source_bytes_total", "Bytes those requests returned.", (double)s.search_source_bytes);
   const auto& f = s.search_fanout;
   r.counter("luxir_search_fanout_parallel_searches_total",
             "Adaptive (max_parallel 0) searches that published at least one fan-out share.", (double)f.parallel_searches);
