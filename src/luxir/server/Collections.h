@@ -270,7 +270,9 @@ public:
   // node's assignment (CollectionServedByError), also when it moved while
   // opening (the new writer is closed again), and a concurrent transition.
   // On failure the name is left as an unavailable placeholder with the new
-  // reason, which reopen or attach can retry.
+  // reason, which reopen or attach can retry. A placeholder does not remember
+  // that it was a read-only view: reopen opens it in the node's role, so a
+  // view of another node's collection is retried with a read-only attach.
   std::shared_ptr<Collection> reopen(const CollectionId& id);
 
   // One collection made by split().
