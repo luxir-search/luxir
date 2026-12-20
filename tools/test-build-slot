@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+# Copyright 2020-2026 Yonik Seeley and Luxir contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Exercise the real compiler launcher, using this process as a lock holder."""
+
+from pathlib import Path
+import select
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+LAUNCHER = Path(__file__).with_name("build-slot")
+
+
+class BuildSlotTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = temp.name
+
+    def start(self, source, *flags, jobs=4, ram=16384):
+        child = subprocess.Popen([LAUNCHER, self.directory, str(jobs), str(ram),
+                                  sys.executable, __file__, "--hold", *flags, "-c", source],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(child.communicate, timeout=5)
+        self.addCleanup(child.kill)  # Cleanup can encounter a waiter before its holders.
+        return child
+
+    def running(self, child):
+        self.assertTrue(select.select([child.stdout], [], [], 5)[0], "waiting for admission")
+        self.assertEqual(child.stdout.readline(), b"ready\n")
+
+    def waiting(self, child):
+        self.assertFalse(select.select([child.stdout], [], [], 0.25)[0])
+        self.assertIsNone(child.poll())
+
+    def test_four_generated_files_can_compile_together(self):
+        children = [self.start("gen/luxir_" + name + ".cpp")
+                    for name in ("types.pb", "types.json", "index.pb", "index.json")]
+        for child in children:
+            self.running(child)
+        extra = self.start("luxir_index.pb.cpp")
+        self.waiting(extra)  # Enough memory, no free CPU.
+        children[0].communicate(timeout=5)
+        self.running(extra)
+
+    def test_memory_is_shared_and_released_after_kill(self):
+        parser = self.start("ProtobufSearchParser.cpp")
+        self.running(parser)
+        self.running(self.start("HttpServer.cpp"))
+        waiting = self.start("RangeFacetData.cpp")
+        self.waiting(waiting)
+        self.running(self.start("luxir_index.pb.cpp"))  # Fits while the larger file waits.
+        parser.kill()
+        parser.wait(timeout=5)
+        self.running(waiting)
+
+    def test_release_line_tables_override_full_debug_flag(self):
+        # The generated sources get -g1 even in the nightly -O3 -g preset.
+        self.running(self.start("luxir_types.pb.cpp", "-O3", "-g", "-g1"))
+        self.running(self.start("luxir_types.json.cpp", "-O3", "-g", "-g1"))
+        self.waiting(self.start("ProtobufSearchParser.cpp", "-O3", "-g"))
+
+    def test_oversized_compile_runs_alone(self):
+        first = self.start("luxir_types.pb.cpp", "-O3", "-g", ram=8192)
+        self.running(first)
+        second = self.start("luxir_index.pb.cpp", ram=8192)
+        self.waiting(second)
+        first.communicate(timeout=5)
+        self.running(second)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--hold"]:
+        print("ready", flush=True)
+        sys.stdin.read()
+    else:
+        unittest.main()

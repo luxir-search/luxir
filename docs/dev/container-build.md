@@ -75,11 +75,12 @@ The copied port files use [vcpkg's MIT license](../../deps/ports/LICENSE.vcpkg).
 ./tools/dev-container env UBSAN_OPTIONS=print_stacktrace=1 ctest --test-dir build/container-ubsan --output-on-failure
 ```
 
-The compile job limit accounts for physical cores, container CPU and memory
-limits, and ASan's larger compiler processes. Concurrent container and host
-builds share it through the build slots in the shared Luxir cache; see
+The compile pool defaults to one job per physical core, subject to the
+container CPU limit. The compiler launcher accounts for memory separately
+and shares reservations with host builds. See
 [Parallelism and shared caches](build-setup.md#parallelism-and-shared-caches).
-Override it with `-DLUXIR_COMPILE_JOBS=N` when configuring if necessary.
+`-DLUXIR_COMPILE_JOBS=N` overrides the job count while preserving the memory
+budget.
 
 CMake downloads checksum-verified book and Unicode fixtures into each build's
 `test/data/` directory, so they survive between container commands. If a download

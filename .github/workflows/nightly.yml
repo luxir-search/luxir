@@ -36,8 +36,10 @@ jobs:
         with:
           ref: main
           persist-credentials: false
-      - name: Test release assembly
-        run: python3 tools/test-nightly
+      - name: Test compile scheduling and release assembly
+        run: |
+          python3 tools/test-build-slot
+          python3 tools/test-nightly
       - name: Resolve source and dependency image
         id: plan
         run: python3 tools/nightly.py plan

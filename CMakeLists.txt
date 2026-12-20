@@ -193,37 +193,25 @@ option(LUXIR_PROBE_WRAPPER_TRIMS
 
 # Build acceleration
 # ---- Build parallelism: compile limit sized from this machine ----
-# hpp-proto template instantiation makes each heavy TU expensive to compile, so the build
-# tool's default -j (logical cores) can exhaust memory. tools/build-jobs sizes the limit
-# from physical cores and memory (cgroup limits included): at most one compile per physical
-# core (hyperthreads add little compile throughput). Measured peak RSS of the
-# heaviest engine or test compile: 2.7G at -O0, 3.1G at -Og, 3.9G at -Og with ASan. A
-# target far above that declares its peak (luxir_compile_peak) and holds that many slots.
-# Links need no limit: mold links luxir_test in under 2s with about 1.4G of anonymous
-# memory. Override with -DLUXIR_COMPILE_JOBS=N. It is a cap, not a forced -j: a smaller
-# -j still wins.
-if(_luxir_sanitizer)
-  set(_luxir_compile_mb 4000)
-else()
-  set(_luxir_compile_mb 3000)
+# Ninja caps concurrent compiles by CPU. The launcher also accounts for the
+# very different memory requirements of individual sources, across worktrees.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/tools/build-jobs")
+execute_process(COMMAND "${CMAKE_SOURCE_DIR}/tools/build-jobs" --limits
+                OUTPUT_VARIABLE _luxir_limits OUTPUT_STRIP_TRAILING_WHITESPACE
+                RESULT_VARIABLE _luxir_jobs_result)
+if(NOT _luxir_jobs_result EQUAL 0 OR NOT _luxir_limits MATCHES "^[0-9]+;[0-9]+$")
+  message(FATAL_ERROR "Could not determine CPU and memory limits with tools/build-jobs")
 endif()
+list(GET _luxir_limits 0 _luxir_cores)
+list(GET _luxir_limits 1 _luxir_memory_mb)
 if(NOT DEFINED LUXIR_COMPILE_JOBS)
-  execute_process(COMMAND "${CMAKE_SOURCE_DIR}/tools/build-jobs" ${_luxir_compile_mb}
-                  OUTPUT_VARIABLE LUXIR_COMPILE_JOBS OUTPUT_STRIP_TRAILING_WHITESPACE
-                  RESULT_VARIABLE _luxir_jobs_result ERROR_QUIET)
-  if(NOT _luxir_jobs_result EQUAL 0 OR NOT LUXIR_COMPILE_JOBS MATCHES "^[0-9]+$")
-    message(WARNING "tools/build-jobs failed; assuming 4 compile jobs")
-    set(LUXIR_COMPILE_JOBS 4)
-  endif()
+  set(LUXIR_COMPILE_JOBS "${_luxir_cores}")
+elseif(NOT LUXIR_COMPILE_JOBS MATCHES "^[1-9][0-9]*$")
+  message(FATAL_ERROR "LUXIR_COMPILE_JOBS must be a positive integer")
 endif()
-message(STATUS "Luxir compile-job cap: ${LUXIR_COMPILE_JOBS}")
 set_property(GLOBAL PROPERTY JOB_POOLS luxir_compile=${LUXIR_COMPILE_JOBS})
 set(CMAKE_JOB_POOL_COMPILE luxir_compile)
 
-# The Ninja pool only sees this build. Compiles also hold one of LUXIR_COMPILE_JOBS
-# machine-wide lock files (tools/build-slot), so concurrent builds from other worktrees,
-# presets, or the development container share the limit instead of each assuming the
-# whole machine. Set LUXIR_BUILD_SLOT_DIR to an empty string to limit this build alone.
 if(DEFINED ENV{LUXIR_CACHE_DIR})
   set(_luxir_cache_dir "$ENV{LUXIR_CACHE_DIR}")
 elseif(DEFINED ENV{XDG_CACHE_HOME})
@@ -232,16 +220,15 @@ else()
   set(_luxir_cache_dir "$ENV{HOME}/.cache/luxir")
 endif()
 set(LUXIR_BUILD_SLOT_DIR "${_luxir_cache_dir}/build-slots" CACHE PATH
-    "Directory of machine-wide build slot locks shared by concurrent builds; empty disables")
-find_program(LUXIR_FLOCK flock)
-set(_luxir_slot_launcher "")
-if(LUXIR_BUILD_SLOT_DIR AND LUXIR_FLOCK)
-  file(MAKE_DIRECTORY "${LUXIR_BUILD_SLOT_DIR}")
-  set(_luxir_slot_launcher
-      "${CMAKE_SOURCE_DIR}/tools/build-slot;${LUXIR_BUILD_SLOT_DIR}/compile;${LUXIR_COMPILE_JOBS}")
-  message(STATUS "Luxir: build slots shared through ${LUXIR_BUILD_SLOT_DIR}")
+    "Shared compiler lock directory. Empty limits this build independently.")
+set(_luxir_slots "${LUXIR_BUILD_SLOT_DIR}")
+if(NOT _luxir_slots)
+  set(_luxir_slots "${CMAKE_BINARY_DIR}/CMakeFiles/build-slots")
 endif()
-set(_luxir_compile_launcher "")
+file(MAKE_DIRECTORY "${_luxir_slots}")
+message(STATUS "Luxir: ${LUXIR_COMPILE_JOBS} compile jobs, ${_luxir_memory_mb} MiB RAM, locks in ${_luxir_slots}")
+set(_luxir_compile_launcher "${CMAKE_SOURCE_DIR}/tools/build-slot" "${_luxir_slots}"
+    "${LUXIR_COMPILE_JOBS}" "${_luxir_memory_mb}")
 
 # ccache: transparent compiler cache. No-op if ccache is not installed.
 # pch_defines,time_macros sloppiness is required to get cache hits on TUs that
@@ -279,26 +266,8 @@ if(CCACHE_PROGRAM)
   list(APPEND _luxir_compile_launcher "${CCACHE_PROGRAM}")
   message(STATUS "Luxir: ccache enabled (${CCACHE_PROGRAM})")
 endif()
-# The compiler launcher: WEIGHT build slots (tools/build-slot), then ccache.
-function(luxir_compile_launcher out weight)
-  set(_launcher "")
-  if(_luxir_slot_launcher)
-    set(_launcher ${_luxir_slot_launcher} ${weight})
-  endif()
-  list(APPEND _launcher ${_luxir_compile_launcher})
-  set(${out} "${_launcher}" PARENT_SCOPE)
-endfunction()
-luxir_compile_launcher(_luxir_launcher 1)
-set(CMAKE_C_COMPILER_LAUNCHER   "${_luxir_launcher}")
-set(CMAKE_CXX_COMPILER_LAUNCHER "${_luxir_launcher}")
-# A target whose compiles peak at about PEAK_MB holds that many ordinary compiles'
-# slots, so the machine-wide limit still bounds memory.
-function(luxir_compile_peak target peak_mb)
-  math(EXPR _weight "(${peak_mb} + ${_luxir_compile_mb} - 1) / ${_luxir_compile_mb}")
-  luxir_compile_launcher(_launcher ${_weight})
-  set_target_properties(${target} PROPERTIES
-    C_COMPILER_LAUNCHER "${_launcher}" CXX_COMPILER_LAUNCHER "${_launcher}")
-endfunction()
+set(CMAKE_C_COMPILER_LAUNCHER   "${_luxir_compile_launcher}")
+set(CMAKE_CXX_COMPILER_LAUNCHER "${_luxir_compile_launcher}")
 
 # Fast linker: prefer mold, then lld, then gold. Each candidate is verified with
 # a real test link, so a linker that cannot handle this toolchain (e.g. mold

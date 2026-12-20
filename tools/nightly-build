@@ -33,8 +33,7 @@ output="build/nightly/$platform-$preset"
 [[ ! -e $output ]] || { echo "Use a fresh output directory: $output" >&2; exit 2; }
 mkdir -p "$output"
 ./deps/fetch_sources.sh
-# CMake sizes compile jobs from cores and memory (tools/build-jobs); BUILD_JOBS
-# overrides it. Logical CPUs are not a safe default on a 16 GB hosted runner.
+# BUILD_JOBS overrides only the CPU limit. The launcher still checks memory.
 jobs=()
 [[ -z ${BUILD_JOBS:-} ]] || jobs=(-DLUXIR_COMPILE_JOBS="$BUILD_JOBS")
 if ! ${runner[@]+"${runner[@]}"} cmake --preset "$preset" ${jobs[@]+"${jobs[@]}"} \

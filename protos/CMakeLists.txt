@@ -56,10 +56,6 @@ add_library(luxir_proto_concrete STATIC EXCLUDE_FROM_ALL ${_concrete_srcs})
 target_include_directories(luxir_proto_concrete PUBLIC "${CMAKE_SOURCE_DIR}/src/luxir/api")
 target_link_libraries(luxir_proto_concrete PUBLIC hpp_proto::runtime glaze::glaze)
 luxir_line_tables_only(luxir_proto_concrete)
-# luxir_types.pb.cpp is the build's heaviest compile by far. Peak RSS with line tables
-# (GCC 16, x86-64-v2): 6.4G at -Og, 6.7G at -Og with ASan, 7.7G at -O3; 11.1G at -O3
-# with full -g. Its .json.cpp peaks at 3.7G at -O3.
-luxir_compile_peak(luxir_proto_concrete 8000)
 set_target_properties(luxir_proto_concrete PROPERTIES CXX_STANDARD 26 CXX_STANDARD_REQUIRED ON)
 
 # The generated .json.cpp emits `#include "luxir_types.hpp"` (the wire MODEL, glaze-free) and

@@ -195,19 +195,23 @@ with those dependencies first, then adding the preset back.
 
 ## Parallelism and shared caches
 
-Configure sizes `LUXIR_COMPILE_JOBS` from the machine with `tools/build-jobs`,
-which counts physical cores and memory, honoring cgroup CPU and memory limits:
-at most one compile per physical core and at most one per 3 GB of memory (4 GB
-with ASan).
+A plain `cmake --build` uses one compile job per physical core by default.
+At configure time, `tools/build-jobs --limits` reports the CPU and memory
+limits visible to the build, including cgroup limits. The Ninja compile pool
+limits the job count. Use `-DLUXIR_COMPILE_JOBS=N` to override that count.
 
-The limit is a Ninja pool, so a plain `cmake --build` needs no `-j`. Compiles
-also take one of that many machine-wide slots (lock files under
-`~/.cache/luxir/build-slots`, see `tools/build-slot`), so concurrent builds from
-other worktrees, presets, or the development container share the limit rather
-than each assuming the whole machine. A compile waiting for a slot sleeps and
-uses no memory. Override the limit with `-DLUXIR_COMPILE_JOBS=N` when
-configuring; set `-DLUXIR_BUILD_SLOT_DIR=` (empty) to limit a build only by its
-own pool.
+`tools/build-slot` also checks that the running compilers and the next source
+fit in memory. It estimates the peak in MiB from the source and compiler
+flags, leaving the larger of 1.5 GiB or 1/16 of RAM for other work. The
+estimates are based on GCC 16 measurements. Actual usage can vary with the
+compiler and source changes. A compile larger than the budget runs alone.
+
+Each compiler holds one file lock recording its reservation until it exits.
+The lock directory defaults to `~/.cache/luxir/build-slots`. Worktrees and
+the development container use the same directory, so the launcher accounts
+for running compilers across builds. Set `-DLUXIR_BUILD_SLOT_DIR=` to use
+private locks in this build tree. This keeps memory accounting within the
+build. Run `tools/test-build-slot` to exercise admission and crash recovery.
 
 Shared state lives outside the checkout, so a new worktree reuses it:
 
