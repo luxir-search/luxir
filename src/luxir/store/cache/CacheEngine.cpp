@@ -284,6 +284,8 @@ Engine::Engine(CacheOptions options, std::shared_ptr<AllocationAccount> account)
   }
   headroomGap = opts.capacityBytes ? std::max(opts.reclaimReserveBytes,
       opts.headroomReserveBytes ? opts.headroomReserveBytes : opts.capacityBytes / 8) : 0;
+  if (opts.evict && opts.capacityBytes) advisoryFloor = std::min(opts.reclaimReserveBytes, opts.capacityBytes / 16) / 2;
+  opts.admissionWaitMs = std::min<uint64_t>(opts.admissionWaitMs, 24ull * 3600 * 1000);
   if (!opts.headroom) { headroomGate.store(1); headroomDrained.store(true); graceDone = UINT64_MAX; }
   for (auto& block : slotBlocks) block.store(nullptr, std::memory_order_relaxed);
 
@@ -291,12 +293,12 @@ Engine::Engine(CacheOptions options, std::shared_ptr<AllocationAccount> account)
   size_t victimSlots = (size_t)(opts.reclaimBatchBytes >> shift) + 2;
   uint64_t batchBytes = (uint64_t)victimSlots * (sizeof(uint64_t) + 1);
   fixedBytes = sizeof(Engine) + (uint64_t)kStripes * sizeof(Stripe) + (sizeof(AccountBucket) << kAccountBucketBits);
-  if (!budget.tryReserveMeta(fixedBytes)) throwFull(fixedBytes + batchBytes, 0, false);
+  if (!budget.tryReserveMeta(fixedBytes)) throwFull(fixedBytes + batchBytes, Admission());
   try {
     stripes.reset(new Stripe[kStripes]);
     accounts.reset(new AccountBucket[(size_t)1 << kAccountBucketBits]);
     growPassBuffers(victimSlots);  // A pass must be able to hold one batch.
-    if (victimCapacity < victimSlots) throwFull(fixedBytes + batchBytes, 0, false);
+    if (victimCapacity < victimSlots) throwFull(fixedBytes + batchBytes, Admission());
     background = opts.headroom || (opts.evict && opts.capacityBytes && opts.reclaimReserveBytes);
     budget.onPressure(this, [](void* owner) noexcept { static_cast<Engine*>(owner)->maybeKick(); },
         opts.testHook ? +[](void* owner) noexcept { static_cast<Engine*>(owner)->hook(HookPoint::META_RETURN); } : nullptr);
@@ -451,7 +453,10 @@ Engine::~Engine() {
 
 void Engine::throwSizeMismatch() { throw std::invalid_argument("cache: the extent names another file size"); }
 
-void Engine::throwFull(uint64_t needed, uint64_t observedPinned, bool attempted, bool drainBlocked) {
+void Engine::throwFull(uint64_t needed, const Admission& admission) {
+  uint64_t observedPinned = admission.observedPinned;
+  bool attempted = admission.attempts != 0;
+  bool drainBlocked = admission.drainBlocked;
   counters.admissionFailures.fetch_add(1, std::memory_order_relaxed);
   uint64_t charged = (uint64_t)std::max<int64_t>(0, budget.charged());
   switchHeadroom(HeadroomSwitch::REQUIRED);
@@ -464,12 +469,16 @@ void Engine::throwFull(uint64_t needed, uint64_t observedPinned, bool attempted,
 
 // ---- Engine: budget
 
-bool Engine::reserve(FileImpl& file, uint64_t bytes) noexcept {
-  if (!budget.tryReserve(bytes)) return false;
+bool Engine::reserve(FileImpl& file, uint64_t bytes, uint64_t* credit, Refusal* refusal) noexcept {
+  uint64_t from = credit ? std::min(*credit, bytes) : 0;
+  if (refusal) *refusal = Refusal::CAP;
+  if (from < bytes && !budget.tryReserve(bytes - from)) return false;
   if (file.account && !file.account->tryReserve(bytes)) {
-    budget.release(bytes);
+    budget.release(bytes - from);
+    if (refusal) *refusal = Refusal::ACCOUNT;
     return false;
   }
+  if (credit) *credit -= from;
   file.chargedBytes.fetch_add(bytes, std::memory_order_relaxed);
   return true;
 }
@@ -483,12 +492,64 @@ void Engine::unreserve(FileImpl& file, uint64_t bytes) noexcept {
 
 void Engine::reserveMeta(uint64_t bytes) {
   if (budget.tryReserveMeta(bytes)) return;
-  PassResult attempt;
-  if (opts.evict) {
-    attempt = reclaimFor(bytes);
-    if (budget.tryReserveMeta(bytes)) return;
+  Admission admission;
+  Refusal refusal = metaAccount && budget.headroom() >= (int64_t)bytes ? Refusal::UNKNOWN : Refusal::CAP;
+  while (admit(admission, bytes, bytes, true, refusal, 0, 0, nullptr)) {
+    bool byAccount = false;
+    bool done = budget.tryReserveMeta(bytes, admission.credit, byAccount);
+    dropCredit(admission);
+    if (done) return;
+    refusal = byAccount ? Refusal::ACCOUNT : Refusal::CAP;
   }
-  throwFull(bytes, attempt.restoredBytes, opts.evict, attempt.drainBlocked);
+  throwFull(bytes, admission);
+}
+
+bool Engine::admit(Admission& admission, uint64_t needed, uint64_t target, bool handOff, Refusal refusal,
+                   uint64_t ownPinned, uint64_t ownLoading, RequestControl* caller) noexcept {
+  using Clock = std::chrono::steady_clock;
+  if (!opts.evict || admission.drainBlocked) return false;  // A drain refuses by design: it does not wait.
+  // An account's refusal is not this cap's to relieve; reclaim lowers the charge both hold, once.
+  if (refusal == Refusal::ACCOUNT && admission.waiting) return false;
+  auto now = Clock::now();
+  if (!admission.attempts) admission.started = now;
+  if (admission.waiting) {
+    // Waiting helps only while something other than the request itself can give room back: a fill
+    // that will finish, a pass that still frees, or pins held by others.
+    if (!opts.capacityBytes) return false;
+    // Room under the cap when the caller cannot tell what refused: it came back since, so retry once
+    // without a pass, or an allocation account refused.
+    if (refusal == Refusal::UNKNOWN && budget.headroom() >= (int64_t)needed) {
+      return !std::exchange(admission.retriedRoom, true);
+    }
+    uint64_t room = (uint64_t)std::max<int64_t>(0, budget.dataLimit());
+    uint64_t own = ownPinned + ownLoading;
+    if (own >= room || needed > room - own) return false;
+    uint64_t loading = loadingBytes.load();
+    bool othersLoading = loading > ownLoading;
+    // Nothing freed and nothing else in flight: wait only for pins the pass saw beyond the request's own.
+    // (A pass sees one batch of victims, so a request pinning more than a batch on a cache pinned full
+    // can still fail here: the old fast failure.)
+    if (!othersLoading && !admission.freed && admission.observedPinned <= ownPinned) return false;
+    auto limit = admission.started + std::chrono::milliseconds(opts.admissionWaitMs);
+    if (caller) limit = std::min(limit, caller->stopDeadline());
+    if (now >= limit) return false;
+    if (caller && caller->observe() != RequestControl::StopReason::NONE) return false;
+    // Partial credit goes back first: an asker that sleeps holds nothing another could finish with.
+    dropCredit(admission);
+    // Background passes and fills run meanwhile; the next attempt runs a pass of its own.
+    auto pause = std::chrono::microseconds(100 << std::min<uint32_t>(admission.attempts, 8));
+    std::this_thread::sleep_for(std::min<Clock::duration>(pause, limit - now));
+    counters.admissionWaits.fetch_add(1, std::memory_order_relaxed);
+  }
+  admission.waiting = true;
+  ++admission.attempts;
+  uint64_t claim = handOff ? needed - std::min(admission.credit, needed) : 0;
+  PassResult attempt = reclaimFor(target, claim);
+  admission.observedPinned = attempt.restoredBytes;
+  admission.drainBlocked = attempt.drainBlocked;
+  admission.freed = attempt.freedBytes;
+  admission.credit += attempt.claimedBytes;
+  return true;
 }
 
 void Engine::maybeKick() noexcept {
@@ -572,22 +633,23 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
     if (file->closing.exchange(false)) closedFiles.fetch_sub(1);
     return handle;
   };
-  // A reclaim pass cannot run under filesMu: a refused box drops the lock for the one attempt, then
+  // A reclaim pass cannot run under filesMu: a refused box drops the lock for each attempt, then
   // looks again, since the state may have gone, or gained a handle, meanwhile.
   auto reopen = [&](std::unique_lock<std::mutex>& lock) -> std::shared_ptr<FileState> {
     bool refused = false;
     std::shared_ptr<FileState> found = existing(refused);
     if (!refused) return found;
-    PassResult attempt;
-    if (opts.evict) {
+    Admission admission;
+    for (;;) {
       lock.unlock();
-      attempt = reclaimFor(kHandleBytes);
+      bool again = admit(admission, kHandleBytes, kHandleBytes, false, Refusal::UNKNOWN, 0, 0, nullptr);
       lock.lock();
+      if (!again) break;
       refused = false;
       found = existing(refused);
       if (!refused) return found;
     }
-    throwFull(kHandleBytes, attempt.restoredBytes, opts.evict, attempt.drainBlocked);
+    throwFull(kHandleBytes, admission);
   };
   {
     std::unique_lock<std::mutex> lock(filesMu);
@@ -602,18 +664,28 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
   // With 64 bytes for the identity map's node, and the box behind one handle.
   uint64_t charge = sizeof(FileImpl) + FileImpl::stateBytes(size, shift) + 2 * identityBytes(identity) + 64 +
                     kHandleBytes;
-  auto take = [&]() noexcept {
-    if (!budget.tryReserve(charge)) return false;
+  Refusal refusal = Refusal::CAP;
+  auto take = [&](uint64_t& credit) noexcept {
+    uint64_t from = std::min(credit, charge);
+    refusal = Refusal::CAP;
+    if (from < charge && !budget.tryReserve(charge - from)) return false;
     if (account && !account->tryReserve(charge)) {
-      budget.release(charge);
+      budget.release(charge - from);
+      refusal = Refusal::ACCOUNT;
       return false;
     }
+    credit -= from;
     return true;
   };
-  if (!take()) {
-    PassResult attempt;
-    if (opts.evict) attempt = reclaimFor(charge);
-    if (!opts.evict || !take()) throwFull(charge, attempt.restoredBytes, opts.evict, attempt.drainBlocked);
+  uint64_t none = 0;
+  if (!take(none)) {
+    Admission admission;
+    bool taken = false;
+    while (!taken && admit(admission, charge, charge, true, refusal, 0, 0, nullptr)) {
+      taken = take(admission.credit);
+      dropCredit(admission);
+    }
+    if (!taken) throwFull(charge, admission);
   }
   uint64_t slotBytes = 0;  // Engine bookkeeping reserved for the slot this file may add to the table.
   std::unique_ptr<FileImpl> file;
@@ -1144,8 +1216,7 @@ std::shared_ptr<Ledger> Engine::createLedger(ReadRole role, std::shared_ptr<PinA
   } else {
     // Independent root ledgers of one account find each other through a bucket any thread can reach.
     AccountBucket& bucket = bucketOf(key);
-    bool attempted = false;
-    PassResult attempt;
+    Admission admission;
     while (!group) {
       uint64_t needed = 0;
       try {
@@ -1162,18 +1233,16 @@ std::shared_ptr<Ledger> Engine::createLedger(ReadRole role, std::shared_ptr<PinA
           ++group->ledgers;
         }
       } catch (const MetaFull& full) {
-        needed = full.bytes;  // The map could not grow under its lock. One attempt, outside it.
+        needed = full.bytes;  // The map could not grow under its lock. Reclaim outside it.
       } catch (...) {
         putBack();
         throw;
       }
       if (group) break;
-      if (attempted || !opts.evict) {
+      if (!admit(admission, needed, needed, false, Refusal::UNKNOWN, 0, 0, nullptr)) {
         putBack();
-        throwFull(needed, attempt.restoredBytes, attempted, attempt.drainBlocked);
+        throwFull(needed, admission);
       }
-      attempted = true;
-      attempt = reclaimFor(needed);
     }
   }
   ledger->pin.group = group;
@@ -1295,8 +1364,7 @@ std::optional<ReadView> Engine::pinSlow(LedgerImpl& ledger, FileImpl& file, cons
   if (extent.fileSize() != file.pin.size) throwSizeMismatch();
   if (ledger.unrecorded) return tryPinHeadroom(&nodes, file.pin, extent);
   ChunkRange range = chunksOf(file.pin, extent.offset(), extent.protectedLength());  // Not empty: that was answered.
-  bool attempted = false;
-  PassResult attempt;
+  Admission admission;
   for (;;) {
     hook(HookPoint::PIN_SLOW);
     try {
@@ -1305,10 +1373,10 @@ std::optional<ReadView> Engine::pinSlow(LedgerImpl& ledger, FileImpl& file, cons
       if (step == PinStep::MISS) return std::nullopt;
       prepareLedger(ledger);  // A node, or a larger index.
     } catch (const MetaFull& full) {
-      // The account's cover set could not grow under the lock. One attempt, outside it.
-      if (attempted || !opts.evict) throwFull(full.bytes, attempt.restoredBytes, attempted, attempt.drainBlocked);
-      attempted = true;
-      attempt = reclaimFor(full.bytes);
+      // The account's cover set could not grow under the lock. Reclaim outside it.
+      if (!admit(admission, full.bytes, full.bytes, false, Refusal::UNKNOWN, 0, 0, nullptr)) {
+        throwFull(full.bytes, admission);
+      }
     }
   }
 }
@@ -1583,6 +1651,7 @@ CacheStats Engine::stats() const {
   s.gapBytes = get(counters.gapBytes);
   s.advisoryDropped = get(counters.advisoryDropped);
   s.admissionAttempts = get(counters.admissionAttempts);
+  s.admissionWaits = get(counters.admissionWaits);
   s.admissionFailures = get(counters.admissionFailures);
   s.rescues = get(counters.rescues);
   s.passes = get(counters.passes);

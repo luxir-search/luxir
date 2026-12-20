@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -10,8 +11,8 @@
 
 namespace luxir::cache {
 
-// Engine bookkeeping could not be reserved. Internal: the engine answers it with its one reclaim
-// attempt and, if that does not help, a CacheFullError.
+// Engine bookkeeping could not be reserved. Internal: the engine answers it with bounded reclaim
+// attempts and, if those do not help, a CacheFullError.
 struct MetaFull : std::bad_alloc {
   uint64_t bytes;
   explicit MetaFull(uint64_t bytes) noexcept : bytes(bytes) {}
@@ -73,6 +74,21 @@ public:
       release(bytes);
       return false;
     }
+    metaBytes.fetch_add(bytes);
+    return true;
+  }
+  // The same, taking first from `credit`: charge a reclaim pass handed to this asker, already counted.
+  // Sets accountRefused when the engine's account, not the cap, refused.
+  bool tryReserveMeta(uint64_t bytes, uint64_t& credit, bool& accountRefused) noexcept {
+    uint64_t from = std::min(credit, bytes);
+    accountRefused = false;
+    if (from < bytes && !take(bytes - from, (int64_t)capacityBytes)) return false;
+    if (metaAccount && !metaAccount->tryReserve(bytes)) {
+      release(bytes - from);
+      accountRefused = true;
+      return false;
+    }
+    credit -= from;
     metaBytes.fetch_add(bytes);
     return true;
   }

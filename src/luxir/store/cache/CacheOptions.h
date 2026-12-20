@@ -63,6 +63,9 @@ struct CacheOptions {
   // Headroom the background coordinator keeps under capacityBytes. Zero disables background eviction;
   // the headroom coordinator still services pressure drains and closed-file grace periods.
   uint64_t reclaimReserveBytes = 64 * 1024 * 1024;
+  // How long a required ask that finds the cap reached keeps reclaiming and waiting for fills, pins
+  // and other asks to give room back before it fails, unless its request's deadline comes first.
+  uint64_t admissionWaitMs = 2000;
   uint32_t restoredSkips = 8;  // Sweeps of the clock hand that pass over a chunk a scan found pinned.
   uint64_t maxReadBytes = 4 * 1024 * 1024;  // Size cap of one source op, merged runs included.
   double mergeAmplification = 1.25;  // Bytes read over bytes asked that a merge across a gap may reach.
@@ -134,6 +137,7 @@ struct CacheStats {
   uint64_t gapBytes = 0;          // Bytes read only because a merge crossed them.
   uint64_t advisoryDropped = 0;   // Advice not read: no room, or its context expired while queued.
   uint64_t admissionAttempts = 0; // Reclaim attempts run for a required ask.
+  uint64_t admissionWaits = 0;    // Of those, attempts made after waiting for room: the first did not fit.
   uint64_t admissionFailures = 0;
   uint64_t rescues = 0;           // Retired chunks an asker took back.
   uint64_t passes = 0;

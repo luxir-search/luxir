@@ -10,6 +10,7 @@
 #include <optional>
 #include <stdexcept>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 
 // Rounds: claiming missing chunks, the source reads that fill them, and the settling of required slots.
@@ -24,6 +25,7 @@ namespace luxir::cache {
 struct Engine::Plan {
   Fetch* head = nullptr;  // Private queue of claimed work, spliced into the file queue under loadMu.
   Fetch* tail = nullptr;  // Can still grow until the plan is queued.
+  uint64_t loading = 0;   // What its fetches claimed: loading, but not issued until the plan is queued.
 };
 
 struct LoadSubmission final : CacheSubmission {
@@ -127,16 +129,26 @@ void Engine::wakeFreeing() noexcept {
   }
 }
 
+// What the demand's own request holds. Under the group's lock.
+static uint64_t ownPinnedLocked(const Demand& demand) noexcept { return demand.group ? demand.group->charged : 0; }
+
 template <class Lock>
-bool Engine::reclaimDemand(Demand& demand, uint64_t needed, Lock& lock) noexcept {
-  if (!opts.evict || demand.attempted) return false;
-  demand.attempted = true;
-  lock.unlock();
-  auto attempt = reclaimFor(needed);
-  demand.observedPinned = attempt.restoredBytes;
-  demand.drainBlocked = attempt.drainBlocked;
+bool Engine::reclaimDemand(Demand& demand, uint64_t needed, uint64_t target, bool handOff, Refusal refusal,
+                           uint64_t ownLoading, Lock& lock, RequestControl* caller) noexcept {
+  uint64_t own = 0;
+  if constexpr (std::is_same_v<Lock, std::unique_lock<SpinLock>>) {
+    own = ownPinnedLocked(demand);  // The lock held here is the group's.
+    lock.unlock();
+  } else {
+    lock.unlock();
+    if (demand.group) {
+      SpinGuard guard(demand.group->mu);
+      own = ownPinnedLocked(demand);
+    }
+  }
+  bool again = admit(demand.admission, needed, target, handOff, refusal, own, ownLoading, caller);
   lock.lock();
-  return true;
+  return again;
 }
 
 // All dependencies are ready. Only the owner may settle its pending record.
@@ -167,12 +179,12 @@ bool Engine::settle(LedgerImpl& ledger, Demand& demand, CacheResult& result, Req
         demand.node = nullptr;
         break;
       } catch (const MetaFull& full) {
-        if (reclaimDemand(demand, full.bytes, lock)) {
-          if (caller && caller->observe() != RequestControl::StopReason::NONE) return false;
-          continue;
-        }
+        bool again = reclaimDemand(demand, full.bytes, full.bytes, false, Refusal::UNKNOWN, 0, lock, caller);
+        // A wait the request's deadline or cancellation ended is an interruption, not a full cache.
+        if (caller && caller->observe() != RequestControl::StopReason::NONE) return false;
+        if (again) continue;
         try {
-          throwFull(full.bytes, demand.observedPinned, demand.attempted, demand.drainBlocked);
+          throwFull(full.bytes, demand.admission);
         } catch (...) {
           error = std::current_exception();
         }
@@ -217,14 +229,18 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
   };
   const uint64_t fetchMetaBytes = kFetchBytes + file.queuedBytes;
   const uint64_t estimatedFetchBytes = fetchMetaBytes + kOutcomeEstimate;
-  auto retry = [&](uint64_t needed, uint64_t target) {
-    if (reclaimDemand(*demand, target, lock)) {
-      if (caller) caller->check();
-      return;
-    }
-    throwFull(needed, demand->observedPinned, demand->attempted, demand->drainBlocked);
+  // Credit a pass hands this ask lasts until its next reservation, and goes back on every way out.
+  struct CreditHold {
+    Engine& engine;
+    Demand* demand;
+    ~CreditHold() { if (demand) engine.dropCredit(demand->admission); }
+  } creditHold{*this, demand};
+  auto retry = [&](uint64_t needed, uint64_t target, bool handOff, Refusal refusal) {
+    bool again = reclaimDemand(*demand, needed, target, handOff, refusal, plan.loading, lock, caller);
+    if (caller) caller->check();
+    if (!again) throwFull(needed, demand->admission);
   };
-  auto retryRun = [&](uint64_t needed, uint32_t c, uint32_t end, bool extend) {
+  auto retryRun = [&](uint64_t needed, uint32_t c, uint32_t end, bool extend, Refusal refusal) {
     // Include the full remaining span: the pass can select protected pages or discard stale ones.
     uint64_t target = file.pin.chargeFor(c, last + 1);
     uint64_t remaining = (uint64_t)last + 1 - end;
@@ -232,7 +248,7 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
     uint64_t fetchCharges;
     if (__builtin_mul_overflow(fetches, estimatedFetchBytes, &fetchCharges) ||
         __builtin_add_overflow(target, fetchCharges, &target)) target = UINT64_MAX;
-    retry(needed, target);
+    retry(needed, target, true, refusal);
   };
   auto needsDependency = [&](const Fetch* fetch) {
     return demand && (!fetch || demand->dependencies().empty() || demand->dependencies().back() != fetch->outcome);
@@ -243,7 +259,7 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
       return true;
     } catch (const MetaFull& full) {
       // An existing fill can complete while unlocked. Start again at the same chunk.
-      retry(full.bytes, full.bytes);
+      retry(full.bytes, full.bytes, false, Refusal::UNKNOWN);
       return false;
     }
   };
@@ -322,12 +338,28 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
     }
     if (needsDependency(extend ? plan.tail : nullptr) && !prepareDependency()) continue;
     uint64_t gapBytes = runFirst != c ? file.pin.chargeFor(runFirst, c) : 0;
+    uint64_t* credit = demand ? &demand->admission.credit : nullptr;
+    Refusal refusal = Refusal::CAP;
     auto reserveRun = [&]() noexcept {
-      if (!reserve(file, need + gapBytes)) return false;
-      if (!extend && !budget.tryReserveMeta(fetchMetaBytes)) {
-        unreserve(file, need + gapBytes);
+      uint64_t bytes = need + gapBytes + (extend ? 0 : fetchMetaBytes);
+      // Advice stops short of the background reserve's lower half: the room demands reclaim into.
+      if (!demand && advisoryFloor && budget.headroom() < (int64_t)(bytes + advisoryFloor)) return false;
+      uint64_t before = credit ? *credit : 0;
+      if (!reserve(file, need + gapBytes, credit, &refusal)) return false;
+      bool byAccount = false;
+      bool reserved = extend || (credit ? budget.tryReserveMeta(fetchMetaBytes, *credit, byAccount)
+                                        : budget.tryReserveMeta(fetchMetaBytes));
+      if (!reserved) {
+        refusal = byAccount ? Refusal::ACCOUNT : Refusal::CAP;
+        // As unreserve, except that what the run drew from the credit goes back to the credit.
+        uint64_t drawn = credit ? before - *credit : 0;
+        if (file.account) file.account->release(need + gapBytes);
+        budget.release(need + gapBytes - drawn);
+        file.chargedBytes.fetch_sub(need + gapBytes, std::memory_order_relaxed);
+        if (credit) *credit = before;
         return false;
       }
+      if (demand) admitted(demand->admission);  // Leftover credit is for whoever needs it, the outcome included.
       return true;
     };
     bool reserved = reserveRun();
@@ -344,7 +376,7 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
         counters.advisoryDropped.fetch_add(1, std::memory_order_relaxed);
         return;
       }
-      retryRun(need + (extend ? 0 : estimatedFetchBytes), c, end, extend);
+      retryRun(need + (extend ? 0 : estimatedFetchBytes), c, end, extend, refusal);
       continue;
     }
     Fetch* fetch = extend ? plan.tail : nullptr;
@@ -361,7 +393,7 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
           counters.advisoryDropped.fetch_add(1, std::memory_order_relaxed);
           return;
         }
-        retryRun(need + fetchMetaBytes + full.bytes, c, end, false);
+        retryRun(need + fetchMetaBytes + full.bytes, c, end, false, Refusal::UNKNOWN);
         continue;
       } catch (...) {
         unreserve(file, need);
@@ -407,6 +439,7 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
     fetch->count = claimed - fetch->first;
     fetch->asked += claimed > c ? claimed - c : 0;
     loadingBytes.fetch_add(claimedBytes);
+    plan.loading += claimedBytes;
     if (gapBytes) counters.gapBytes.fetch_add(gapBytes, std::memory_order_relaxed);
     if (claimed > c && needsDependency(fetch)) demand->addDependency(fetch->outcome);
     serve(*fetch, !extend);
@@ -541,7 +574,10 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
     try {
       if (needsLoad(i, demand)) {
         demand.handle = required[i].file;
-        if (!ledger->unrecorded) appendPending(*ledger, demand);
+        if (!ledger->unrecorded) {
+          demand.group = ledger->pin.group;
+          appendPending(*ledger, demand);
+        }
         asks.push_back(Ask{demand.file, demand.first, demand.last, (uint32_t)i, false, isMetadata(required[i].kind)});
         planned = true;
       }
