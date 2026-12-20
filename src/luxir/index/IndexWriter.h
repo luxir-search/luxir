@@ -620,6 +620,18 @@ public:
   MergeSourceSet parkedSources;
   IndexSortPtr parkedOrder;
 
+  // Update batches held back from the graph while the indexing budget is
+  // over its cap with flushes draining (IndexRamBudget::admissionHeld), in
+  // submission order.  Once one is held, every later message (commits too)
+  // queues behind it, so a commit still covers the updates submitted before
+  // it.  Messages wait here as data; no thread blocks on the budget.
+  std::mutex admissionMutex;
+  std::deque<UpdateMessage*> heldUpdates;  // admissionMutex
+  std::atomic<size_t> heldUpdateCount = 0;
+  std::atomic<bool> admissionQueued = false;
+  std::unique_ptr<ContinueMultiFunc> admissionNode;
+  IndexRamBudget::PressureRegistration capacityRegistration;
+
   // Drops retired segments' readers.  That unmaps their files, which for a
   // large merge's sources can take most of a second (on tmpfs the unmap frees
   // the unlinked files' pages), so it stays off the commit that retired them.
@@ -740,15 +752,16 @@ public:
   // This is the primary entry point for indexing documents.
   // A closed writer is not rejected here but in startUpdateNode, which is inside the
   // graph and hence ordered against close()'s drain; the message completes with an error.
-  // The graph queues whatever it is given: transports bound what they submit
-  // with the node's UpdateAdmission (server/UpdateAdmission.h).
-  bool submitUpdate(UpdateMessage* msg) {
-    // this is currently a simple submit to the startUpdateNode, but could be more complex in the future.
-    // We could also eliminate the startUpdateNode completely and just submit to the processUpdateNode
-    // after setting the sequence numbers.
-    msg->submitted = std::chrono::steady_clock::now();
-    return startUpdateNode->try_put(msg);
-  }
+  // Transports bound what they submit with the node's UpdateAdmission
+  // (server/UpdateAdmission.h).
+  // A batch that adds documents while the indexing RAM budget is over its cap
+  // with flushes draining is held (see heldUpdates) and enters the graph when
+  // capacity is released: the caller sees backpressure as a slower reply
+  // instead of the node buffering without bound.
+  bool submitUpdate(UpdateMessage* msg);
+
+  // Update batches currently held back by the indexing RAM budget.
+  size_t heldUpdateBatches() const { return heldUpdateCount.load(std::memory_order_relaxed); }
 
   // From now on every update request (UpdateMessage::fromRequest) and client
   // schema change is refused (ReadOnlyError), ordered against this writer's
@@ -810,6 +823,9 @@ public:
 
 private:
   void requestPressureCheck() noexcept;
+  void requestAdmission() noexcept;
+  void admitHeldUpdates();
+  bool admissionHeldFor(const UpdateMessage& msg) const;
   void pressureCheckBody();
   DeadlineScheduler::Clock::time_point reclaimUploadLocked(Inverter& inverter, DeadlineScheduler::Clock::time_point now);
   void pressureShedIdleLocked();
