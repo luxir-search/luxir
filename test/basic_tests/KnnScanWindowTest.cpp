@@ -997,3 +997,68 @@ TEST(KnnScanWindowTest, ivfRescoreOfDenseCandidatesReadsWindows) {
   EXPECT_LE(ops.size(), cols[0].length / (256 << 10) + 2);  // the source takes 256 KiB at a time
 }
 
+
+// Returning a vector field from cached files reads only the returned docs'
+// rows, single- and multi-valued, instead of filling the whole column.
+TEST(KnnScanWindowTest, returnedVectorsReadOnlyTheirRows) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-knnwin-" + newUuid());
+  std::filesystem::remove_all(path);
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  auto config = cachedConfig(path);
+  {
+    LuxirNode node(config);
+    indexCorpus(node);
+  }
+  for (std::string field : {"dense_v", "multi_vs"}) {
+    SCOPED_TRACE(field);
+    LuxirNode node(config);  // reopened: nothing is resident
+    auto cols = columns(node, field);
+    ASSERT_FALSE(cols.empty());
+    sourceLog().clear();
+
+    auto req = localReq(node.getSearchEngine());
+    auto& cur = req->collection("main").topDocs("q");
+    cur.limit(5).fields({"id", field});
+    cur.rawQuery() = qb::match(cur.mr(), "c_s", "c3");
+    req->execute(true);
+    EXPECT_OK(req);
+    const auto* list = req->docList("q");
+    ASSERT_NE(nullptr, list);
+    const auto& ids = std::get<api::ColStr>(list->columns.find("id")->kind).v;
+    ASSERT_EQ(5u, ids.size());
+
+    int64_t returned = 0;
+    for (size_t i = 0; i < ids.size(); i++) {
+      int n = std::stoi(std::string(ids[i].substr(1)));
+      if (field == "dense_v") {
+        const auto& vec = std::get<api::ColVector>(list->columns.find(field)->kind).v[i];
+        ASSERT_TRUE(vec.f32);
+        EXPECT_EQ(vectorOf(n), std::vector<float>(vec.f32->v.begin(), vec.f32->v.end())) << "doc " << n;
+        returned++;
+      } else {
+        const auto& arr = std::get<api::MultiVector>(list->columns.find(field)->kind).v[i].v;
+        std::vector<std::vector<float>> got, want;
+        for (const auto& vec : arr) {
+          ASSERT_TRUE(vec.f32);
+          got.emplace_back(vec.f32->v.begin(), vec.f32->v.end());
+        }
+        if (n % 5 != 0) {
+          for (int k = 0; k <= n % 3; k++) want.push_back(vectorOf(n * 3 + k));
+        }
+        EXPECT_EQ(want, got) << "doc " << n;
+        returned += (int64_t)want.size();
+      }
+    }
+    ASSERT_GT(returned, 0);
+
+    uint64_t read = 0, columnBytes = 0;
+    for (const auto& column : cols) {
+      auto ops = readsOf(column);
+      expectEachByteOnce(ops);
+      read += bytesOf(ops);
+      columnBytes += column.length;
+    }
+    EXPECT_GT(read, 0u);
+    EXPECT_LT(read * 4, columnBytes);
+  }
+}

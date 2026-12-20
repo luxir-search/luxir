@@ -427,6 +427,12 @@ segment's candidates cover at least half of its column's chunks, the rescore
 reads them window by window, as a scan does, instead of vector by vector.
 These settings never change results.
 
+Returning a vector field (or another fixed-size binary column) in a search
+response on cached storage reads only the returned documents' values: each
+segment's hits pin their rows in one read round, so a top-10 fills ten rows,
+not the column. A round the request's pin limit refuses is split into smaller
+ones.
+
 IVF vector overlays on cached storage are never pinned whole and hold no pins
 between queries, so the cache can be smaller than the overlays. A kNN query
 reads the FAISS headers and list sizes of all the overlays it searches in one

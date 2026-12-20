@@ -4,8 +4,10 @@
 #pragma once
 
 #include "luxir/reader/SegmentCore.h"
+#include <exception>
 #include <string_view>
 #include <optional>
+#include <vector>
 #include "DocsReader.h"
 #include "ColumnRange.h"
 #include "ReaderErrors.h"
@@ -15,6 +17,9 @@
 #include "luxir/codec/LinearPack.h"
 #include "luxir/codec/OrdColumnFormat.h"
 #include "luxir/store/InputStream.h"
+#include "luxir/store/ReadRound.h"
+#include "luxir/store/ShortReadScope.h"
+#include "luxir/util/ApiError.h"
 #include "luxir/schema/FieldType.h"
 
 namespace luxir {
@@ -451,9 +456,18 @@ public:
 
   /// Get string values for a sorted range of docids (single-valued fields).
   /// Calls callback(size_t input_index, int32_t docid, std::string_view value) for each docid that has a value.
+  /// On a cached image a fixed-size column pins only the returned rows
+  /// (readFound()); the view is valid during the callback.
   static void getValues(MemPool& pool, PostingsReader& postingsReader,
                         const DecodedFieldRecord& fieldInfo, std::ranges::input_range auto&& sortedDocIds, auto&& callback) {
-    StrColReader strColReader(postingsReader, fieldInfo);
+    StrColReader strColReader(postingsReader, fieldInfo, nullptr, true);
+    if (strColReader.deferredValues()) {
+      size_t size = (size_t)strColReader.fixedSize;
+      strColReader.readFound(sortedDocIds, [&](const FoundDoc& doc, const char* bytes) {
+        callback(doc.idx, doc.docid, std::string_view(bytes, size));
+      });
+      return;
+    }
     StrColReader::Iterator iter(strColReader);
 
     int32_t foundid = -1;
@@ -476,9 +490,20 @@ public:
   /// for each value of each docid that has values.  Within-doc value access goes through
   /// DocValues so consecutive values share a block decode.  The endValueRanks is still
   /// accessed sparsely (once per matched doc), appropriate for top-K style callers.
+  /// Deferred fixed-size columns read as getValues() does, a doc's values together.
   static void getMultiValues(MemPool& pool, PostingsReader& postingsReader,
                         const DecodedFieldRecord& fieldInfo, std::ranges::input_range auto&& sortedDocIds, auto&& callback) {
-    StrColReader strColReader(postingsReader, fieldInfo);
+    StrColReader strColReader(postingsReader, fieldInfo, nullptr, true);
+    if (strColReader.deferredValues()) {
+      size_t size = (size_t)strColReader.fixedSize;
+      strColReader.readFound(sortedDocIds, [&](const FoundDoc& doc, const char* bytes) {
+        int64_t numValues = doc.end - doc.start;
+        for (int64_t v = 0; v < numValues; v++) {
+          callback(doc.idx, doc.docid, std::string_view(bytes + (size_t)v * size, size), v, numValues);
+        }
+      });
+      return;
+    }
     StrColReader::Iterator iter(strColReader);
     StrColReader::DocValues docValues(strColReader);
 
@@ -501,7 +526,76 @@ public:
     }
   }
 
+private:
+  // A doc getValues()/getMultiValues() found on a deferred column: its input
+  // index, its docid and its value ranks [start, end).
+  struct FoundDoc {
+    size_t idx;
+    int32_t docid;
+    int64_t start, end;
+  };
 
+  // Deferred columns: finds the docs of sortedDocIds that have values and
+  // pins just their rows, one range per doc, in one read round. Then calls
+  // emit(doc, bytes) in input order, where bytes holds the doc's
+  // (end - start) * fixedSize value bytes and is valid during the call. A
+  // round the request's pin limit refuses is retried over fewer docs at a
+  // time, each round released before the next.
+  void readFound(std::ranges::input_range auto&& sortedDocIds, auto&& emit) const {
+    assert(deferredValues() && fixedSize > 0);
+    std::vector<FoundDoc> found;
+    Iterator iter(*this);
+    int32_t foundid = -1;
+    size_t idx = 0;
+    for (int32_t docid : sortedDocIds) {
+      if (foundid < docid) {
+        foundid = iter.advance(docid);
+      }
+      if (foundid == docid) {
+        auto [start, end] = multiValued() ? iter.valueRange() : std::pair<int64_t, int64_t>{iter.rank(), iter.rank() + 1};
+        if (start < end) found.push_back({idx, docid, start, end});
+      } else if (foundid == Iterator::ENDDOC) {
+        break;
+      }
+      idx++;
+    }
+
+    std::vector<size_t> slots;
+    std::vector<const char*> rows;
+    size_t batch = found.size();
+    for (size_t at = 0; at < found.size();) {
+      size_t until = std::min(found.size(), at + batch);
+      ShortReadScope pins;
+      try {
+        ReadRound round(pins.scope());
+        slots.clear();
+        rows.clear();
+        for (size_t i = at; i < until; i++) {
+          const auto& doc = found[i];
+          // A repeated docid reads the row of its first occurrence.
+          if (i > at && found[i - 1].docid == doc.docid) {
+            slots.push_back(slots.back());
+            continue;
+          }
+          slots.push_back(round.require(valuesRead->subrange((uint64_t)doc.start * (uint64_t)fixedSize,
+                                                             (uint64_t)(doc.end - doc.start) * (uint64_t)fixedSize)));
+        }
+        round.submit();
+        round.wait();
+        for (size_t slot : slots) {
+          if (!round.ok(slot)) std::rethrow_exception(round.error(slot));
+          rows.push_back(round.view(slot).data());
+        }
+        round.adopt();
+      } catch (const ResourceExhaustedError& e) {
+        if (e.code != "request_pin_limit_exceeded" || until - at == 1) throw;
+        batch = (until - at) / 2;
+        continue;
+      }
+      for (size_t i = at; i < until; i++) emit(found[i], rows[i - at]);
+      at = until;
+    }
+  }
 };
 
 } // end namespace luxir
