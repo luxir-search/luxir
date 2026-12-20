@@ -89,7 +89,17 @@ std::shared_ptr<AuxReader> SegmentOverlay::get() {
     std::pmr::monotonic_buffer_resource arena;
     auto entry = toWire(info, arena);
     try {
-      return row->openOverlay(files, entry, segment);
+      std::shared_ptr<AuxReader> opened;
+      {
+        // Parts the open reads but does not keep are released when it returns.
+        OperationReadScope staging;
+        ReadRound round(staging.scope);
+        opened = row->openOverlay(*row, files, entry, segment, round);
+      }
+      // A kind that opens nothing has nothing to serve: treated as invalid
+      // bytes, so an advisory overlay is cached as unusable, not just absent.
+      if (!opened) corruptSegment(segment, std::format("overlay '{}' (kind '{}') opened no reader", info.name, info.kind));
+      return opened;
     } catch (const SegmentCorruptError& e) {
       if (row->policy != OverlayPolicy::ADVISORY) throw;
       LOG_WARN("Advisory overlay '{}' is unusable and reads as absent: {}", info.name, e.what());
@@ -658,7 +668,7 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
           // Dispatch by kind.  Unknown kinds are silently skipped so older
           // binaries can read indexes that contain newer aux kinds.
           const auto* row = findOverlayKind(info.kind);
-          if (!row) {
+          if (!row || !row->openAux) {
             IREADER_DEBUG("Skipping unknown aux kind '{}' for '{}'", info.kind, info.name);
             continue;
           }

@@ -42,6 +42,7 @@
 #include "luxir/store/SourceFiles.h"
 #include "VectorIndexBuilder.h"
 #include "luxir/reader/TestOverlayAuxReader.h"
+#include "luxir/index/SegmentOverlayRegistry.h"
 
 
 namespace luxir {
@@ -3536,6 +3537,9 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
   std::sort(segsToKeep.begin(), segsToKeep.end(),
             [](const SegInfo* a, const SegInfo* b) { return a->segId < b->segId; });
 
+  // Before the sync list is collected: unpublished files of a dropped overlay
+  // need no sync.
+  auto droppedOverlayFiles = dropStalePluginOverlays(segsToKeep);
   collectSyncDependencies(segsToKeep, filesToSync);
 
   // Decide physical composition before aux preparation. Snapshot identity and
@@ -3589,6 +3593,9 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
     // more while deletes were applied.
     retirePendingLocked(app);
     publishedThroughLocked(msg);
+    // No manifest named them, so no snapshot holds them.
+    pendingRetirement.insert(pendingRetirement.end(), std::make_move_iterator(droppedOverlayFiles.begin()),
+                             std::make_move_iterator(droppedOverlayFiles.end()));
     // This data commit captured the entire physical cut after these swaps.
     idleReplacements.erase(idleReplacements.begin(), idleReplacements.begin() + coveredReplacements);
     if (idleReplacements.empty()) idleLayoutDue = false;
@@ -4113,6 +4120,94 @@ void IndexWriter::prepareMergedVectorOverlays(Directory& outputDir, SegInfo& out
   for (auto& file : stagedOverlayFiles) output.unsyncedFiles.push_back(std::move(file));
   stagedOverlayFiles.clear();
   for (auto& info : built) output.auxOverlays.push_back(std::move(info));
+}
+
+void IndexWriter::prepareMergedPluginOverlays(Directory& outputDir, SegInfo& output, const char*& phase) {
+  auto schema = getSchema();
+  if (schema->segmentOverlays.empty()) return;
+  phase = "merge_plugin_overlays";
+  std::shared_ptr<SegmentCore> core;
+  std::vector<AuxInfo> built;
+  std::vector<std::string> staged;
+  auto cleanup = scope_guard([&] { abandonStagedOverlayFiles(staged, "merge plugin overlay build failure"); });
+  // The builders read the output, and readers need a bound read scope.
+  OperationReadScope reads;
+  ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
+  for (const auto& spec : schema->segmentOverlays) {
+    if (output.maxDoc < spec->def.min_docs) continue;
+    if (!core) core = inspectMergeRead(MergeReadOrigin::PRIVATE_OUTPUT, [&] { return getSegmentCore(output); });
+    PostingsReader& reader = core->rootReader();
+    auto fields = spec->resolveFields(reader);
+    if (fields.empty()) continue;
+    // What status reports as the overlay's field.
+    std::string covered;
+    for (const auto& field : fields) covered += covered.empty() ? field : "," + field;
+    uint64_t gen = nextSegmentOverlayGen(output);
+    size_t firstFile = staged.size();
+    SegmentOverlayBuild request{output.segId, output.maxDoc, reader, std::move(fields), outputDir,
+                                [&](uint32_t fnum) {
+                                  std::string name = Postings::getSegmentOverlayFileName(
+                                      output.segId, spec->overlayName, gen, fnum, output.creatorEpoch, writerEpoch);
+                                  staged.push_back(name);
+                                  return name;
+                                }};
+    std::optional<SegmentOverlayOutput> result;
+    try {
+      result = spec->kind->build(request);
+    } catch (const StorageReadExpiredError&) {
+      throw MergeInspectionFailure{MergeReadOrigin::PRIVATE_OUTPUT, std::current_exception()};
+    } catch (const std::exception& e) {
+      LOG_WARN("Overlay '{}' not built for merged seg={}: {}", spec->overlayName, output.name(), e.what());
+    } catch (...) {
+      LOG_WARN("Overlay '{}' not built for merged seg={}: unknown exception", spec->overlayName, output.name());
+    }
+    if (!result) {
+      // Built nothing, or failed: the files it started go now.
+      abandonStagedOverlayFiles(std::span(staged).subspan(firstFile), "plugin overlay build");
+      staged.resize(firstFile);
+      continue;
+    }
+    AuxInfo info;
+    info.kind = std::string(spec->def.kind);
+    info.name = spec->overlayName;
+    info.field = std::move(covered);
+    info.definition_hash = spec->definitionHash;
+    info.gen = gen;
+    info.files = std::move(result->files);
+    info.opaque_meta = std::move(result->meta);
+    built.push_back(std::move(info));
+  }
+  output.unsyncedFiles.reserve(output.unsyncedFiles.size() + staged.size());
+  output.auxOverlays.reserve(output.auxOverlays.size() + built.size());
+  // Reserved above, so attaching by move cannot throw.
+  for (auto& file : staged) output.unsyncedFiles.push_back(std::move(file));
+  staged.clear();
+  for (auto& info : built) output.auxOverlays.push_back(std::move(info));
+}
+
+std::vector<std::string> IndexWriter::dropStalePluginOverlays(std::span<SegInfo*> segs) {
+  std::vector<std::string> unpublished;
+  auto schema = getSchema();
+  auto current = [&](const AuxInfo& overlay) {
+    // Built-in kinds record no definition.
+    if (overlay.definition_hash.empty()) return true;
+    for (const auto& spec : schema->segmentOverlays) {
+      if (spec->overlayName == overlay.name) return spec->definitionHash == overlay.definition_hash;
+    }
+    return std::ranges::find(schema->unavailableOverlays, overlay.name) != schema->unavailableOverlays.end();
+  };
+  const std::lock_guard lock(indexMutex);
+  for (auto* seg : segs) {
+    std::erase_if(seg->auxOverlays, [&](const AuxInfo& overlay) {
+      if (current(overlay)) return false;
+      INDEX_DEBUG("Dropping overlay '{}' of seg={}: its definition changed or was removed", overlay.name, seg->name());
+      for (const auto& file : overlay.files) {
+        if (std::erase(seg->unsyncedFiles, file.name)) unpublished.push_back(file.name);
+      }
+      return true;
+    });
+  }
+  return unpublished;
 }
 
 uint64_t IndexWriter::nextSegmentOverlayGen(SegInfo& seg) {
@@ -5225,6 +5320,7 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
         Signal::emit("verifiedIndexSort", this);
       }
 
+      prepareMergedPluginOverlays(outputDir, *newSegInfo, phase);
       std::unique_ptr<screaming::RAMFixedBitSet> outputLiveBits;
       boost::unordered_flat_set<std::string> attemptedOverlays, matchedSelectors;
       for (;;) {

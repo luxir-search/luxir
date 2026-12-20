@@ -220,6 +220,7 @@ defaults and constraints are described in the comments and guides.
 - [`SearchOp`](#message-luxir.searchop)
 - [`SearchRequest`](#message-luxir.searchrequest)
 - [`SearchResponse`](#message-luxir.searchresponse)
+- [`SegmentOverlayDef`](#message-luxir.segmentoverlaydef)
 - [`SegmentStats`](#message-luxir.segmentstats)
 - [`ServiceStats`](#message-luxir.servicestats)
 - [`ShardCacheControl`](#message-luxir.shardcachecontrol)
@@ -2751,6 +2752,7 @@ Reciprocal Rank Fusion: fused\_score(d) = sum over sources s of weight\_s / (k +
 | <a id="field-luxir.schemadef.id_mode"></a>[`id_mode`](#field-luxir.schemadef.id_mode) | 9 | [`SchemaDef.IdMode`](#enum-luxir.schemadef.idmode) | optional |  |
 | <a id="field-luxir.schemadef.merge_policy"></a>[`merge_policy`](#field-luxir.schemadef.merge_policy) | 6 | [`MergePolicyDef`](#message-luxir.mergepolicydef) | singular | Selects a registered merge policy and its params. The default is "log" with the node's --indexing.merge-factor. A request that supplies an unknown policy or invalid param fails. A mode=set update that omits merge\_policy keeps it without re-checking it. Stored schemas with invalid policies load with a warning and use the default policy. Changes apply to subsequent merge decisions. |
 | <a id="field-luxir.schemadef.append_only"></a>[`append_only`](#field-luxir.schemadef.append_only) | 8 | [`SchemaDef.AppendOnly`](#message-luxir.schemadef.appendonly) | singular | Makes the collection append-only: documents bring no ids and nothing is deleted, so no write ever looks up existing documents. Absent in a SET request keeps the current setting; present with enabled=false clears it. Documents indexed before it was enabled keep their ids. With id\_mode GENERATE the engine still assigns ids, which needs no lookup; id\_mode REQUIRE cannot be combined with it. |
+| <a id="field-luxir.schemadef.segment_overlays"></a>[`segment_overlays`](#field-luxir.schemadef.segment_overlays) | 7 | [`SegmentOverlayDef`](#message-luxir.segmentoverlaydef) | repeated | Per-segment overlays of kinds plugins register (for example term filters). Merges build them for the segments they write; a flushed segment and one written before the overlay was defined have none until a merge rewrites them. Entries are keyed by name: mode=set sets the named overlays and keeps the others, and an entry with an empty kind removes that name. A request that supplies an unknown kind or an invalid param fails. Stored schemas whose kind the binary lacks load with a warning: nothing builds that overlay, and the overlays already built are kept. The next commit drops from the segments the overlays whose definition was removed or changed. |
 
 <a id="message-luxir.schemadef.appendonly"></a>
 
@@ -2919,6 +2921,22 @@ Top-level response to a Search request
 | <a id="field-luxir.searchresponse.profile"></a>[`profile`](#field-luxir.searchresponse.profile) | 5 | [`ExecutionProfile`](#message-luxir.executionprofile) | singular | final response only, when SearchRequest.profile is true |
 | <a id="field-luxir.searchresponse.took_us"></a>[`took_us`](#field-luxir.searchresponse.took_us) | 8 | `uint64` | singular | Server-side wall time in microseconds from receipt of the complete request message until its final response is ready to serialize. Includes parsing, any min\_commit wait, execution, and earlier streamed batches, including any pause while the client reads them. Excludes serializing, queueing, and sending the final response. Final response only. |
 | <a id="field-luxir.searchresponse.more"></a>[`more`](#field-luxir.searchresponse.more) | 15 | `bool` | singular | if true, expect at least one more streaming response to the logical request. |
+
+<a id="message-luxir.segmentoverlaydef"></a>
+
+### luxir.SegmentOverlayDef
+
+One plugin overlay of a collection's segments (SchemaDef.segment\_overlays). What decides an overlay's content is its kind, the kind's version, its fields and its params: changing any of them rebuilds it, reordering fields or params does not. Changing min\_docs rebuilds nothing; renaming defines a new overlay and drops the old one.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.segmentoverlaydef.name"></a>[`name`](#field-luxir.segmentoverlaydef.name) | 1 | `string` | singular | \[a-z0-9\_\]+, unique in the schema |
+| <a id="field-luxir.segmentoverlaydef.kind"></a>[`kind`](#field-luxir.segmentoverlaydef.kind) | 2 | `string` | singular | a kind registered by a plugin |
+| <a id="field-luxir.segmentoverlaydef.fields"></a>[`fields`](#field-luxir.segmentoverlaydef.fields) | 3 | `string` | repeated | The physical fields the overlay covers: exact names, or globs with one '\*'. |
+| <a id="field-luxir.segmentoverlaydef.params"></a>[`params`](#field-luxir.segmentoverlaydef.params) | 4 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map | read by the kind's maker |
+| <a id="field-luxir.segmentoverlaydef.min_docs"></a>[`min_docs`](#field-luxir.segmentoverlaydef.min_docs) | 5 | `int32` | singular | segments with fewer documents get no overlay |
 
 <a id="message-luxir.segmentstats"></a>
 

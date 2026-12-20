@@ -1298,6 +1298,17 @@ private:
                                    boost::unordered_flat_set<std::string>& attempted,
                                    boost::unordered_flat_set<std::string>& matchedSelectors,
                                    const char*& phase);
+  // Builds the current schema's plugin overlays (SchemaDef.segment_overlays)
+  // for a merge's private output. A build that throws is logged and leaves the
+  // output without that overlay; nothing records it, so the next merge of the
+  // output tries again. A read of the output that expires fails the merge as
+  // a retryable inspection failure.
+  void prepareMergedPluginOverlays(Directory& outputDir, SegInfo& output, const char*& phase);
+  // Drops from `segs` the plugin overlays whose definition the schema no
+  // longer has or has changed, so that readers stop serving them. Returns the
+  // files of dropped overlays no manifest has named yet, which the caller
+  // retires after publishing; the manifest diff retires the others.
+  std::vector<std::string> dropStalePluginOverlays(std::span<SegInfo*> segs);
   uint64_t nextSegmentOverlayGen(SegInfo& seg);
   std::vector<AuxInfo> buildConcreteVectorOverlays(Directory& outputDir,
       SegInfo& seg,

@@ -3,7 +3,11 @@
 
 #include "OverlayKinds.h"
 
+#include <atomic>
 #include <format>
+#include <mutex>
+#include <stdexcept>
+#include <string>
 
 #include "ReaderErrors.h"
 #include "TestOverlayAuxReader.h"
@@ -23,8 +27,9 @@ std::shared_ptr<InputFile> onlyFile(std::span<const std::shared_ptr<InputFile>> 
 }
 
 template <class Reader>
-std::shared_ptr<AuxReader> openSingleFileOverlay(std::span<const std::shared_ptr<InputFile>> files,
-                                                 const luxir::api::AuxIndexInfo& entry, std::string_view segment) {
+std::shared_ptr<AuxReader> openSingleFileOverlay(const OverlayKind&, std::span<const std::shared_ptr<InputFile>> files,
+                                                 const luxir::api::AuxIndexInfo& entry, std::string_view segment,
+                                                 ReadRound&) {
   return Reader::open(onlyFile(files, entry, segment), entry, segment);
 }
 
@@ -45,6 +50,22 @@ constexpr OverlayKind BUILTIN_KINDS[] = {
   singleFileKind<TestOverlayAuxReader>(TestOverlayAuxReader::ADVISORY_KIND, OverlayPolicy::ADVISORY),
 };
 
+// Registered rows: an append-only list, so a lookup walks it without a lock
+// while a registration appends (both happen at startup only in practice).
+struct RegisteredRow {
+  OverlayKind row;
+  std::atomic<RegisteredRow*> next = nullptr;
+};
+
+std::atomic<RegisteredRow*> registeredHead = nullptr;
+
+const OverlayKind* findBuiltin(std::string_view kind) {
+  for (const auto& row : BUILTIN_KINDS) {
+    if (row.kind == kind) return &row;
+  }
+  return nullptr;
+}
+
 } // namespace
 
 std::span<const OverlayKind> builtinOverlayKinds() {
@@ -52,10 +73,29 @@ std::span<const OverlayKind> builtinOverlayKinds() {
 }
 
 const OverlayKind* findOverlayKind(std::string_view kind) {
-  for (const auto& row : BUILTIN_KINDS) {
-    if (row.kind == kind) return &row;
+  if (const auto* row = findBuiltin(kind)) return row;
+  for (auto* node = registeredHead.load(std::memory_order_acquire); node;
+       node = node->next.load(std::memory_order_acquire)) {
+    if (node->row.kind == kind) return &node->row;
   }
   return nullptr;
+}
+
+const OverlayKind& addOverlayKind(const OverlayKind& row) {
+  static std::mutex mutex;
+  std::lock_guard lock(mutex);
+  if (!row.openOverlay) throw std::invalid_argument(std::format("overlay kind '{}' has no opener", row.kind));
+  if (findOverlayKind(row.kind)) throw std::invalid_argument(std::format("duplicate overlay kind '{}'", row.kind));
+  // Never freed: readers keep pointers to rows for the life of the process.
+  auto* node = new RegisteredRow{row};
+  auto* tail = registeredHead.load(std::memory_order_relaxed);
+  if (!tail) {
+    registeredHead.store(node, std::memory_order_release);
+  } else {
+    while (auto* next = tail->next.load(std::memory_order_relaxed)) tail = next;
+    tail->next.store(node, std::memory_order_release);
+  }
+  return node->row;
 }
 
 } // namespace luxir

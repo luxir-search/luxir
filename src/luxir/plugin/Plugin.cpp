@@ -42,7 +42,7 @@ PluginRegistry& PluginRegistry::global() {
 Registries Registries::global() {
   return {PluginRegistry::global(), AnalysisRegistry::global(), StorageRegistry::global(), QueryRegistry::global(),
           SearchOpRegistry::global(), HttpRouteRegistry::global(), HitDecoratorRegistry::global(),
-          MergePolicyRegistry::global()};
+          MergePolicyRegistry::global(), SegmentOverlayRegistry::global()};
 }
 
 void Registries::freeze() {
@@ -54,6 +54,7 @@ void Registries::freeze() {
   http.freeze();
   hitDecorators.freeze();
   mergePolicies.freeze();
+  segmentOverlays.freeze();
 }
 
 void initPlugins(void (*addPlugins)(PluginRegistry&)) {

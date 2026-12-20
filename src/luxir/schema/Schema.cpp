@@ -12,6 +12,7 @@
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/api/luxir_index.hpp"
 #include "luxir/index/MergePolicyRegistry.h"
+#include "luxir/index/SegmentOverlayRegistry.h"
 #include "luxir/util/log.h"
 
 #include <boost/unordered/unordered_flat_map.hpp>
@@ -1251,6 +1252,51 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
     schema->mergePolicy = base->mergePolicy;
   }
 
+  // Overlays merge by name: a named overlay is set, the others are kept, and a
+  // named overlay with no kind removes it. Kept entries reuse the base's
+  // compiled specs without rechecking them, as an omitted merge_policy does.
+  // An invalid requested entry fails the request; an invalid stored one (its
+  // kind's plugin is gone) loads with a warning and is not built.
+  std::vector<api::SegmentOverlayDef> segmentOverlays(baseSrc.segment_overlays.begin(), baseSrc.segment_overlays.end());
+  {
+    sv_flat_set requested;
+    for (const auto& overlay : def.segment_overlays) {
+      if (!requested.insert(overlay.name).second) {
+        throw SchemaError("segment_overlays: duplicate overlay '" + std::string(overlay.name) + "'");
+      }
+      auto existing = std::ranges::find(segmentOverlays, overlay.name, &api::SegmentOverlayDef::name);
+      if (overlay.kind.empty()) {
+        if (existing != segmentOverlays.end()) segmentOverlays.erase(existing);
+      } else if (existing != segmentOverlays.end()) {
+        *existing = overlay;
+      } else {
+        segmentOverlays.push_back(overlay);
+      }
+    }
+    std::ranges::sort(segmentOverlays, {}, &api::SegmentOverlayDef::name);
+    for (const auto& overlay : segmentOverlays) {
+      std::string overlayName = segmentOverlayName(overlay);
+      if (base && !requested.contains(overlay.name)) {
+        auto kept = std::ranges::find(base->segmentOverlays, overlayName, &SegmentOverlaySpec::overlayName);
+        if (kept != base->segmentOverlays.end()) {
+          schema->segmentOverlays.push_back(*kept);
+          continue;
+        }
+        if (std::ranges::find(base->unavailableOverlays, overlayName) != base->unavailableOverlays.end()) {
+          schema->unavailableOverlays.push_back(std::move(overlayName));
+          continue;
+        }
+      }
+      try {
+        schema->segmentOverlays.push_back(SegmentOverlayRegistry::global().make(overlay));
+      } catch (const std::invalid_argument& e) {
+        if (invalidStopWords == InvalidStopWords::REJECT) throw SchemaError(std::string("segment_overlays: ") + e.what());
+        LOG_WARN("Stored segment overlay '{}' is not built and its existing overlays are kept: {}", overlay.name, e.what());
+        schema->unavailableOverlays.push_back(std::move(overlayName));
+      }
+    }
+  }
+
   // Materialize the reserved fields when absent: a REPLACE_ALL that omits them gets
   // working defaults instead of a silently broken collection.
   auto hasEntry = [&](std::string_view name) {
@@ -1318,6 +1364,7 @@ std::shared_ptr<Schema> Schema::compile(const api::SchemaDef& def, const Schema*
     }
     schema->idMode = src.id_mode.value_or(api::SchemaDef::IdMode::ALLOW_MISSING);
     src.merge_policy = def.merge_policy ? def.merge_policy : baseSrc.merge_policy;
+    src.segment_overlays = segmentOverlays;
     // A SET without append_only keeps the base setting; enabled=false clears it.
     auto appendOnly = def.append_only ? def.append_only : baseSrc.append_only;
     if (appendOnly && appendOnly->enabled) {

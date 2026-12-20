@@ -73,6 +73,11 @@ message AuxIndexInfo {
   // Index-level core_gen stamp. Segment overlays, including vector ANN
   // overlays, leave this at 0; their validity is segment liveness.
   uint64 built_core_gen = 8;
+
+  // Plugin segment overlays: a hash of the canonical definition the overlay
+  // was built from (kind, kind version, sorted fields and params). Empty for
+  // built-in kinds.
+  string definition_hash = 9;
 }
 
 // Per-segment information.

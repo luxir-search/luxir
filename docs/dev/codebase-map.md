@@ -244,6 +244,10 @@ locations, browse `src/luxir/<area>/`.
      remote storage and vector fields); the writer enforces the caps at
      admission, runs delete-reclaim merges, and asks `findIdleMerges` once a
      collection has gone quiet.
+   - `SegmentOverlayRegistry`: plugin segment overlay kinds. The schema's
+     `segment_overlays` selects them per collection; merges build them for their
+     outputs, and each commit drops those whose definition hash is stale. Each
+     kind is a row of the reader's overlay kind table (`OverlayKinds.h`).
    - `LiveDocsWriter`: one immutable file per delete generation (indexing errors,
      applied deletes, merge live docs diffs): a DENSE live bitmap, mapped in place
      by `LiveDocs::create`, or with few deletes a SPARSE list of deleted doc ids,

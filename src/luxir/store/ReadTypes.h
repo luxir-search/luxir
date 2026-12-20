@@ -20,7 +20,8 @@ inline constexpr size_t kReadViewAlign = 16;
 enum class PartKind : uint8_t {
   HEADER, CATALOG, CONTROL, TERM_BLOCKS, TERM_OFFSETS, TERM_TRIE, DOCS, POSITIONS, NORMS,
   DOCS_BITMAP, COLUMN, COLUMN_INDEX, POINTS, POINTS_INDEX, STORED, STORED_INDEX, VECTORS,
-  VECTOR_LISTS, ID_FILTER, VERSIONS, LIVE_DOCS, TERM_GUIDE
+  VECTOR_LISTS, ID_FILTER, VERSIONS, LIVE_DOCS, TERM_GUIDE,
+  OVERLAY  // a plugin segment overlay's bytes
 };
 
 // Metadata is what locates data: headers, the catalog, term routing, column and
