@@ -274,6 +274,13 @@ TEST_F(MergeLimitsTest, idleMergePacksTheSmallSegmentTail) {
   EXPECT_TRUE(policy.findMerges(segments).empty());
   EXPECT_TRUE(policy.findIdleMerges(segments).empty());
 
+  // Small flushes that follow do not rewrite the merged tail: an idle merge
+  // at least doubles its largest source, so they merge with each other.
+  add(50, 2);
+  EXPECT_TRUE(policy.findIdleMerges(segments).empty());
+  add(50, 2);
+  EXPECT_EQ(std::vector<MergeSpec>{(MergeSpec{22, 23})}, policy.findIdleMerges(segments));
+
   // A bin closes before the segment that would carry it past a cap.
   segments.clear();
   for (int i = 0; i < 3; i++) add(10, 400);
@@ -284,18 +291,20 @@ TEST_F(MergeLimitsTest, idleMergePacksTheSmallSegmentTail) {
 // restarts the wait.
 TEST_F(MergeLimitsTest, idleMergeWaitsForTheCollectionToGoQuiet) {
   CollectionHelper helper("idle_merge_quiet");
-  setMergePolicy(helper, R"({"params":{"merge_factor":10},"idle_merge_after_ms":1000})");
+  // The wait leaves the two writes below room on a loaded host: were they to
+  // take longer, the first merge would start before the last write.
+  setMergePolicy(helper, R"({"params":{"merge_factor":10},"idle_merge_after_ms":2000})");
   SignalGate starts("mergeStart");
   addSegments(helper, "a", 2);
   std::this_thread::sleep_for(400ms);
   auto lastWrite = std::chrono::steady_clock::now();
   addSegment(helper, "b");
   ASSERT_TRUE(starts.wait());
-  EXPECT_GE(std::chrono::duration_cast<std::chrono::milliseconds>(starts.arrival(1) - lastWrite).count(), 1000);
+  EXPECT_GE(std::chrono::duration_cast<std::chrono::milliseconds>(starts.arrival(1) - lastWrite).count(), 2000);
   helper.getIndexWriter()->testDrain();
   EXPECT_EQ(std::vector<int32_t>{6}, liveDocs(helper));
   // A lone segment has nothing to merge with in later quiet periods.
-  std::this_thread::sleep_for(1500ms);
+  std::this_thread::sleep_for(2500ms);
   EXPECT_EQ(1u, starts.calls().size());
 }
 

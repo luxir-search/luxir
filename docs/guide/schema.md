@@ -726,10 +726,12 @@ compact a collection on a small node without building one oversized segment.
 collection that stops being written keeps the segments its last flushes left
 on each level. Once no segment has been flushed for `idle_merge_after_ms`,
 `log` packs its non-terminal segments, in segment order, into merges that fit
-the caps, and the writer runs the first that is admitted. Each later idle
+the caps, and the writer runs the first that is admitted. An idle merge at
+least doubles its largest source: a segment holding over half of a merge's
+live rows is left out of it, so a collection written a little at a time does
+not rewrite its large segments in every quiet period. Each later idle
 merge waits for another quiet period, so a quiet collection rewrites at most
-one cap's worth of bytes per period, and a period proposes nothing once no
-two consecutive non-terminal segments fit together. A failed idle merge is
+one cap's worth of bytes per period. A failed idle merge is
 not retried until one of its segments changes. The wait also starts when a
 collection opens, so a collection that opens with such a tail merges it
 without new writes.

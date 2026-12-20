@@ -425,7 +425,8 @@ contract. The writer asks it when `findMerges` has nothing to run and no
 segment has been flushed for `MergeLimits::idleMergeAfterMs` (the schema's
 `idle_merge_after_ms`, 0 = never), and admits at most one of its merges per
 such quiet period. `log` packs its non-terminal segments, in segId order,
-into specs that fit the caps. An idle policy should stop proposing a set once
+into specs that fit the caps, leaving out a segment that holds over half of
+its spec's live rows. An idle policy should stop proposing a set once
 it is merged, or quiet collections keep rewriting the same data.
 
 The writer asks after a flush, a merge, force-merge resume, or a change to the

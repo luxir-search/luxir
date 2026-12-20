@@ -32,9 +32,12 @@ namespace luxir {
 // Once the collection goes quiet (findIdleMerges), the segments left below
 // merge_factor peers on their levels merge across levels: the non-terminal
 // live segments, in segId order, are packed into bins that fit the caps, and
-// each bin of two or more becomes a merge. Each idle merge leaves one
-// segment fewer, so repeated idle passes converge: a pass proposes nothing
-// once no two consecutive non-terminal segments fit together.
+// each bin of two or more becomes a merge. A merge must at least double its
+// largest source (by live rows): a bin leaves out, largest first, the
+// segments holding over half of what remains. So a trickle of small flushes
+// does not rewrite the segment earlier idle merges built once per quiet
+// period. Each idle merge leaves at least one segment fewer, so repeated
+// passes converge.
 //
 // Deletes lower a segment's level, so a mostly-deleted segment rejoins
 // smaller segments' merges. Deletes in terminal segments are reclaimed by the

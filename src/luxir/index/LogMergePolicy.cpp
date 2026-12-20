@@ -3,6 +3,8 @@
 
 #include "luxir/index/LogMergePolicy.h"
 
+#include <algorithm>
+#include <functional>
 #include <utility>
 
 namespace luxir {
@@ -45,11 +47,25 @@ std::vector<MergeSpec> LogMergePolicy::findMerges(std::span<const MergeSegment> 
 
 std::vector<MergeSpec> LogMergePolicy::findIdleMerges(std::span<const MergeSegment> segments) const {
   std::vector<MergeSpec> merges;
-  MergeSpec bin;
+  std::vector<std::pair<int64_t, uint64_t>> bin;  // live rows, segId
   uint64_t liveBytes = 0;
   int64_t liveDocs = 0;
   auto close = [&] {
-    if (bin.size() >= 2) merges.push_back(std::move(bin));
+    // A merge must at least double its largest source. Without that, every
+    // small flush that goes quiet would rewrite the segment the earlier idle
+    // merges built, up to half a cap each time. Sources too large for the
+    // rest of their bin are left out, largest first.
+    std::ranges::sort(bin, std::greater{});
+    int64_t rows = 0;
+    for (const auto& member : bin) rows += member.first;
+    size_t first = 0;
+    while (bin.size() - first >= 2 && 2 * bin[first].first > rows) rows -= bin[first++].first;
+    if (bin.size() - first >= 2) {
+      auto& spec = merges.emplace_back();
+      spec.reserve(bin.size() - first);
+      for (size_t i = first; i < bin.size(); i++) spec.push_back(bin[i].second);
+      std::ranges::sort(spec);
+    }
     bin.clear();
     liveBytes = 0;
     liveDocs = 0;
@@ -58,7 +74,7 @@ std::vector<MergeSpec> LogMergePolicy::findIdleMerges(std::span<const MergeSegme
     if (segment.terminal || segment.liveDocs == 0) continue;
     uint64_t bytes = segment.liveBytes();
     if (!bin.empty() && !limits.fits(liveBytes + bytes, liveDocs + segment.liveDocs)) close();
-    bin.push_back(segment.segId);
+    bin.emplace_back(segment.liveRows(), segment.segId);
     liveBytes += bytes;
     liveDocs += segment.liveDocs;
   }
