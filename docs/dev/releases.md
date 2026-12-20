@@ -27,12 +27,11 @@ for preset in container-release container-release-v3 container-release-v4 \
   ./tools/dev-container cmake --preset "$preset" &&
   ./tools/dev-container cmake --build --preset "$preset" &&
   ./tools/dev-container env ASAN_OPTIONS=detect_leaks=1:allow_addr2line=1 \
-    "build/$preset/bin/luxir_test" --gtest_brief=1 --gtest_print_time=0 || break
+    ctest --test-dir "build/$preset" --output-on-failure || break
 done
 ```
 
-Also run `decoded_successor_no_avx512_test` and `decoded_successor_scalar_test`
-from each build's `bin/` directory. Internally, configure ASan at v3 and v4 to
+Configure ASan at v3 and v4 to
 cover engine code absent from the v2 diagnostic build:
 
 ```bash
@@ -40,7 +39,7 @@ cover engine code absent from the v2 diagnostic build:
   -DLUXIR_CPU_TARGET=x86-64-v3
 ./tools/dev-container cmake --build build/container-asan-v3
 ./tools/dev-container env ASAN_OPTIONS=detect_leaks=1:allow_addr2line=1 \
-  build/container-asan-v3/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+  ctest --test-dir build/container-asan-v3 --output-on-failure
 ```
 
 Repeat with v4. Validate final binaries on the minimum OS and restricted CPU
@@ -125,16 +124,16 @@ Both keyed dependency images (`<key>-amd64` and `<key>-arm64`) must already
 have been published by `deps-image.yml`. The macOS dependency artifact must also exist. Missing any dependency fails planning.
 These public images are pulled without registry sign-in.
 
-Tests are advisory: each leg records all three test binaries' statuses and
-output in its workflow artifact and job summary. Unsupported CPU tiers are
-reported as `not run on this CPU`; containers use the hosted runner's CPU.
+Each leg reports advisory results for `luxir_test`, the two decoded-successor
+binaries, and `cache_core_test` on Linux in its workflow artifact and job
+summary. Unsupported CPU tiers show as `not run on this CPU`. Containers use
+the hosted runner's CPU.
 Release notes list the commit, builder images, and per-(platform, preset) test results.
 Artifacts and full logs are retained for 14 days.
 
-A separate `cache-standalone` job builds and runs the cache core's standalone
-suite (`test/cache/standalone/build.sh`, plain g++ in the amd64 dependency
-image), which `luxir_test` does not include. Publishing does not wait for it;
-a failure marks the run without holding back the assets.
+The `cache-standalone` job runs `cache_core_test` under ThreadSanitizer using
+the standalone CMake build in the amd64 dependency image. Publishing proceeds
+independently of this job.
 
 Likewise, a `fuzz` job (`tools/nightly-fuzz`), which runs only when the
 repository variable `NIGHTLY_FUZZ` is `true`, runs every libFuzzer target for
@@ -153,7 +152,9 @@ must not be enabled for this rolling prerelease.
 
 For local execution of one leg from a clean checkout with initialized
 submodules, set `LUXIR_DEV_IMAGE` to the keyed registry image and run
-`BUILD_JOBS=$(nproc) tools/nightly-build container-release`. Use a fresh
+`tools/nightly-build container-release`. CMake sizes the compile pool from
+CPU capacity. `BUILD_JOBS=N` overrides the job count. Compiler memory
+reservations still apply. Use a fresh
 `build/nightly/linux-amd64-container-release` (or `linux-arm64-container-release`) output directory for each run. Packaging
 checks embedded metadata without execution on CPUs that cannot run the selected
 tier; the manifest records whether the runtime version check was performed.

@@ -195,19 +195,23 @@ with those dependencies first, then adding the preset back.
 
 ## Parallelism and shared caches
 
-Configure sizes `LUXIR_COMPILE_JOBS` from the machine with `tools/build-jobs`,
-which counts physical cores and memory, honoring cgroup CPU and memory limits:
-at most one compile per physical core and at most one per 3 GB of memory (4 GB
-with ASan).
+A plain `cmake --build` uses one compile job per physical core by default.
+At configure time, `tools/build-jobs --limits` reports the CPU and memory
+limits visible to the build, including cgroup limits. The Ninja compile pool
+limits the job count. Use `-DLUXIR_COMPILE_JOBS=N` to override that count.
 
-The limit is a Ninja pool, so a plain `cmake --build` needs no `-j`. Compiles
-also take one of that many machine-wide slots (lock files under
-`~/.cache/luxir/build-slots`, see `tools/build-slot`), so concurrent builds from
-other worktrees, presets, or the development container share the limit rather
-than each assuming the whole machine. A compile waiting for a slot sleeps and
-uses no memory. Override the limit with `-DLUXIR_COMPILE_JOBS=N` when
-configuring; set `-DLUXIR_BUILD_SLOT_DIR=` (empty) to limit a build only by its
-own pool.
+`tools/build-slot` also checks that the running compilers and the next source
+fit in memory. It estimates the peak in MiB from the source and compiler
+flags, leaving the larger of 1.5 GiB or 1/16 of RAM for other work. The
+estimates are based on GCC 16 measurements. Actual usage can vary with the
+compiler and source changes. A compile larger than the budget runs alone.
+
+Each compiler holds one file lock recording its reservation until it exits.
+The lock directory defaults to `~/.cache/luxir/build-slots`. Worktrees and
+the development container use the same directory, so the launcher accounts
+for running compilers across builds. Set `-DLUXIR_BUILD_SLOT_DIR=` to use
+private locks in this build tree. This keeps memory accounting within the
+build. Run `tools/test-build-slot` to exercise admission and crash recovery.
 
 Shared state lives outside the checkout, so a new worktree reuses it:
 
@@ -272,7 +276,7 @@ When working with the native toolchain, use the non-ASan debug build for iterati
 ```bash
 cmake --preset gcc-debug
 cmake --build --preset gcc-debug
-./build/gcc-debug/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+ctest --test-dir build/gcc-debug --output-on-failure
 ```
 
 Build the optimized server with:
@@ -290,7 +294,9 @@ configure with `-DLUXIR_FULL_TEST_DEBUG_INFO=ON`.
 
 To build and run only the tests relevant to the current change while
 iterating, use `tools/affected-tests --run` (see its header for how it picks
-tests); run the whole suite before committing.
+tests). Run the whole suite with CTest before committing. CTest runs the main
+suite and each isolated test executable once. Run the binary directly when
+you need a particular GoogleTest filter or Luxir test option.
 
 Before committing memory-sensitive work, run the ASan build:
 
@@ -304,7 +310,7 @@ inspect locals under ASan, configure with
 ```bash
 cmake --preset gcc-debug-asan
 cmake --build --preset gcc-debug-asan
-ASAN_OPTIONS=detect_leaks=1 ./build/gcc-debug-asan/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+ASAN_OPTIONS=detect_leaks=1 ctest --test-dir build/gcc-debug-asan --output-on-failure
 ```
 
 On macOS, run the tests without `ASAN_OPTIONS` (see
@@ -337,7 +343,7 @@ copies of that code would otherwise mix the two.
 ```bash
 cmake --preset gcc-debug-ubsan
 cmake --build --preset gcc-debug-ubsan
-UBSAN_OPTIONS=print_stacktrace=1 ./build/gcc-debug-ubsan/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+UBSAN_OPTIONS=print_stacktrace=1 ctest --test-dir build/gcc-debug-ubsan --output-on-failure
 ```
 
 `gcc-debug-asan-ubsan` combines both over the ASan dependencies. Every
@@ -354,6 +360,37 @@ cannot be turned off in a process:
 ```
 
 The binaries for every preset are under `build/<preset>/bin/`.
+
+## Cache tests and benchmarks
+
+The normal Linux build includes `cache_core_test`. It skips on systems with
+pages other than 4 KiB. The test and `cache_core_bench` link the same cache
+objects as `luxir_lib`. The standalone CMake build needs a C++26 compiler,
+GoogleTest and Threads. Point `CMAKE_PREFIX_PATH` at the installed GoogleTest
+prefix, such as the vcpkg triplet directory.
+
+```bash
+CXX=g++-16 cmake -S test/cache -B build/cache-debug -G Ninja \
+  -DCMAKE_BUILD_TYPE=Debug -DCMAKE_PREFIX_PATH="$GTEST_PREFIX"
+cmake --build build/cache-debug
+ctest --test-dir build/cache-debug --output-on-failure
+```
+
+For ThreadSanitizer, configure a fresh build directory with
+`-DCMAKE_BUILD_TYPE=RelWithDebInfo` and
+`-DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer"`.
+
+The Linux x86 benchmark builds on request. Run the measurement driver from
+the directory containing the data file, or set `DATA`. Set `BIN` to use an
+executable from another build directory.
+
+```bash
+CXX=g++-16 cmake -S test/cache -B build/cache-release -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$GTEST_PREFIX" \
+  -DCMAKE_CXX_FLAGS=-march=native
+cmake --build build/cache-release --target cache_core_bench
+test/cache/standalone/bench.sh gate
+```
 
 ## Embedded build information
 

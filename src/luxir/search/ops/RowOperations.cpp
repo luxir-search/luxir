@@ -12,7 +12,7 @@ std::vector<ExtraColumn> SearchOp::rowColumns() {
   for (auto* operation : rowOps) {
     columns.push_back({operation->name, {},
         [operation, source = view](SearchResponse& response,
-            std::span<const segdoc> docs, std::span<const uint32_t> rows,
+            std::span<const segdoc> docs, std::span<const uint32_t> rows, std::span<const float>,
             std::span<api::Val> values, RequestMemResource& memory) {
       auto& op = *operation;
       auto& target = *op.view;
@@ -127,7 +127,11 @@ std::vector<ExtraColumn> SearchOp::rowColumns() {
         auto fields = op.emptyRowFields;
         if (!selected.empty()) {
           callOnce(op.rowFieldsOnce, [&] {
-            auto full = resolveReturnFields(op.req, target, op.topDocsProto.fields);
+            std::vector<ExtraColumn> sortValues;
+            if (sortValuesRequested(op.topDocsProto.fields)) {
+              sortValues.push_back(sortValuesColumn(&op.sortPlan, target, op.flags));
+            }
+            auto full = resolveReturnFields(op.req, target, op.topDocsProto.fields, sortValues);
             resolveReturnFieldMetadata(target, full);
             op.rowFields = full;
           });

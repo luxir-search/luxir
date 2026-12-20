@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "CollapseMembers.h"
+#include "luxir/search/EmitDocs.h"
 #include "luxir/reader/StrColReader.h"
 #include "luxir/value/ValueExpr.h"
 #include "luxir/util/NumericUtils.h"
@@ -38,28 +39,52 @@ void renderSortRanks(std::span<const api::ArrVal> ranks, const SortPlan& sort,
   }
 }
 
-void emitCollapseRank(luxir::api::ArrVal& out, const SortPlan& sort,
-    IndexReader& reader, segdoc doc, float score, std::pmr::memory_resource& mr) {
+void sortValues(const SortPlan* sort, IndexReader& reader, std::span<const segdoc> docs,
+                std::span<const uint32_t> rows, std::span<const float> scores,
+                std::span<api::ArrVal> out, std::pmr::memory_resource& mr) {
   using namespace luxir::api;
-  size_t size = std::max<size_t>(1, sort.clauses.size());
-  auto* values = build::allocArray(out.v, size, mr);
+  if (rows.empty()) return;
+  size_t clauses = sort ? sort->clauses.size() : 0;
+  for (size_t k = 0; k < rows.size(); k++) {
+    auto* values = build::allocArray(out[k].v, std::max<size_t>(1, clauses), mr);
+    if (clauses == 0) values[0].kind = scores[rows[k]];
+    for (size_t i = 0; i < clauses; i++) values[i].kind = google::protobuf::NullValue::NULL_VALUE;
+  }
+  if (clauses == 0) return;
+  auto value = [&](size_t k, size_t clause) -> Val& { return const_cast<Val&>(out[k].v[clause]); };
+  auto& segment = reader.segments()[(size_t)docs[rows[0]].segment()];
+  // A ranked list holds a document once, so the run's documents ascend
+  // strictly: each reader below is opened once and only moves forward.
+  std::vector<int32_t> docids(rows.size());
+  for (size_t k = 0; k < rows.size(); k++) {
+    docids[k] = docs[rows[k]].docId();
+    assert(k == 0 || docids[k - 1] < docids[k]);
+  }
   MemPool pool;
-  auto& segment = reader.segments()[(size_t)doc.segment()];
-  if (sort.clauses.empty()) { values[0].kind = score; return; }
-  for (size_t i = 0; i < sort.clauses.size(); i++) {
-    const auto& clause = sort.clauses[i];
-    auto& value = values[i];
-    value.kind = google::protobuf::NullValue::NULL_VALUE;
+  std::vector<float> runScores;
+  std::vector<ValueResult> results;
+  for (size_t i = 0; i < clauses; i++) {
+    const auto& clause = sort->clauses[i];
     switch (clause.getKind()) {
-      case SortClause::SCORE: value.kind = score; break;
-      case SortClause::DOC: value.kind = segment.base + doc.docId(); break;
+      case SortClause::SCORE:
+        for (size_t k = 0; k < rows.size(); k++) value(k, i).kind = scores[rows[k]];
+        break;
+      case SortClause::DOC:
+        for (size_t k = 0; k < rows.size(); k++) value(k, i).kind = segment.base + docids[k];
+        break;
       case SortClause::EXPR: {
         const auto& program = clause.getValueProgram();
-        auto* expression = program.bind(pool, segment, program.resolveFields(pool, reader));
-        const auto result = expression->evalPoint(doc.docId(), score);
-        if (result.valid) {
-          if (clause.getValueProgram().root().type == ValueType::DOUBLE) value.kind = result.doubleValue;
-          else value.kind = result.intValue;
+        if (runScores.empty()) {
+          runScores.resize(rows.size());
+          for (size_t k = 0; k < rows.size(); k++) runScores[k] = scores[rows[k]];
+        }
+        results.assign(rows.size(), ValueResult{});
+        program.bind(pool, segment, program.resolveFields(pool, reader))->evalBatch(docids, runScores, results);
+        bool floating = program.root().type == ValueType::DOUBLE;
+        for (size_t k = 0; k < rows.size(); k++) {
+          if (!results[k].valid) continue;
+          if (floating) value(k, i).kind = results[k].doubleValue;
+          else value(k, i).kind = results[k].intValue;
         }
         break;
       }
@@ -70,42 +95,69 @@ void emitCollapseRank(luxir::api::ArrVal& out, const SortPlan& sort,
         const auto& info = *found;
         auto& fieldType = const_cast<FieldType&>(field.getFieldType());
         auto type = fieldType.type();
+        // Multi-valued documents report the value they ranked by: the
+        // smallest ascending, the largest descending.
+        bool maximum = field.isReversed();
         if (FieldType::isNumericColumn(type)) {
-          const auto* number = info.numberColumn();
-          if (!number) break;
+          if (!info.numberColumn()) break;
           IntColReader column(segment.postingsReader(), info);
           IntColReader::Iterator iter(column);
-          if (iter.advance(doc.docId()) != doc.docId()) break;
-          int64_t raw = column.multiValued()
-              ? column.selectedValue(iter.rank(), field.isReversed(), iter.values())
-              : iter.value();
-          if (type == FieldType::FLOAT) value.kind = sortableInt32ToFloat((int32_t)raw);
-          else if (type == FieldType::DOUBLE) value.kind = sortableInt64ToDouble(raw);
-          else value.kind = raw;
+          for (size_t k = 0; k < rows.size(); k++) {
+            if (iter.advance(docids[k]) != docids[k]) continue;
+            int64_t raw = column.multiValued()
+                ? column.selectedValue(iter.rank(), maximum, iter.values())
+                : iter.value();
+            auto& v = value(k, i);
+            if (type == FieldType::FLOAT) v.kind = sortableInt32ToFloat((int32_t)raw);
+            else if (type == FieldType::DOUBLE) v.kind = sortableInt64ToDouble(raw);
+            else v.kind = raw;
+          }
         } else if (fieldType.indexed()) {
-          const auto* ords = info.ordColumn();
-          if (!ords) break;
+          if (!info.ordColumn()) break;
           OrdColReader column(segment.postingsReader(), info);
-          int32_t ord = selectedSortOrd(column, doc.docId(), field.isReversed());
-          if (ord == 0) break;
-          TermsEnum terms(pool, segment.postingsReader(), info); terms.seekOrd((int64_t)ord - 1);
-          value.kind = build::arenaStr(mr, (std::string_view)terms.term());
+          TermsEnum terms(pool, segment.postingsReader(), info);
+          for (size_t k = 0; k < rows.size(); k++) {
+            int32_t ord = selectedSortOrd(column, docids[k], maximum);
+            if (ord == 0) continue;
+            terms.seekOrd((int64_t)ord - 1);
+            value(k, i).kind = build::arenaStr(mr, (std::string_view)terms.term());
+          }
         } else {
-          const auto* bytes = info.bytesColumn();
-          if (!bytes) break;
+          if (!info.bytesColumn()) break;
+          // A BIN key is bytes (Val.bin), so it never passes as text.
+          bool bytes = type == FieldType::BIN;
           StrColReader column(segment.postingsReader(), info);
           StrColReader::DocIterator iter(column);
-          if (iter.advance(doc.docId()) != doc.docId()) break;
-          if (column.multiValued()) {
-            StrColReader::DocValues values(column);
-            value.kind = build::arenaStr(mr, column.selectedValue(iter.rank(), field.isReversed(), values));
-          } else {
-            value.kind = build::arenaStr(mr, iter.value());
+          std::optional<StrColReader::DocValues> multi;
+          if (column.multiValued()) multi.emplace(column);
+          for (size_t k = 0; k < rows.size(); k++) {
+            if (iter.advance(docids[k]) != docids[k]) continue;
+            std::string_view raw = multi ? column.selectedValue(iter.rank(), maximum, *multi) : iter.value();
+            if (bytes) value(k, i).kind = build::arenaBytes(mr, std::as_bytes(std::span(raw)));
+            else value(k, i).kind = build::arenaStr(mr, raw);
           }
         }
         break;
       }
     }
   }
+}
+
+void emitCollapseRank(luxir::api::ArrVal& out, const SortPlan& sort,
+    IndexReader& reader, segdoc doc, float score, std::pmr::memory_resource& mr) {
+  uint32_t row = 0;
+  sortValues(&sort, reader, std::span(&doc, 1), std::span(&row, 1), std::span(&score, 1),
+             std::span(&out, 1), mr);
+}
+
+ExtraColumn sortValuesColumn(const SortPlan* sort, IndexReader& reader, uint64_t flags) {
+  return {"_sort_", {}, [sort, &reader, flags](SearchResponse&, std::span<const segdoc> docs,
+      std::span<const uint32_t> rows, std::span<const float> scores, std::span<api::Val> values,
+      RequestMemResource& mr) {
+    std::vector<api::ArrVal> run(rows.size());
+    sortValues(sort, reader, docs, rows, scores, run, mr);
+    if (sort) renderSortRanks(run, *sort, flags, mr);
+    for (size_t k = 0; k < rows.size(); k++) values[rows[k]].kind = run[k];
+  }};
 }
 } // namespace luxir

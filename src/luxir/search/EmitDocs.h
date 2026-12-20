@@ -1171,12 +1171,28 @@ inline luxir::api::Map* scatterColumnsToRows(const SearchResponse::ColumnsType& 
 // operation's synthetic output such as a hop count). value(i, out, mr) fills
 // the value of ranked document i (absolute rank, like getDoc) and leaves out
 // unset for none; mr backs any strings or arrays it allocates.
+// batchValue(response, docs, rows, scores, values, mr), when set, fills
+// values[row] for the rows of one segment run (ascending documents); docs and
+// scores are the batch's, indexed by row.
 struct ExtraColumn {
   std::string_view name;
   std::function<void(int64_t i, luxir::api::Val& out, std::pmr::memory_resource& mr)> value;
   std::function<void(SearchResponse&, std::span<const segdoc>, std::span<const uint32_t>,
-                     std::span<api::Val>, RequestMemResource&)> batchValue = {};
+                     std::span<const float>, std::span<api::Val>, RequestMemResource&)> batchValue = {};
 };
+
+struct SortPlan;
+
+// The synthetic _sort_ column (CollapseMembers.cpp): each returned document's
+// values under `sort`, one per clause, as the list ranked it; the score alone
+// for a list ranked by score (null or clause-less sort). The plan and the
+// reader must outlive the emission (the request's do).
+ExtraColumn sortValuesColumn(const SortPlan* sort, IndexReader& reader, uint64_t flags);
+
+// Whether the selectors name _sort_, which is returned only when named.
+inline bool sortValuesRequested(std::span<const std::string_view> fields) {
+  return std::ranges::find(fields, std::string_view("_sort_")) != fields.end();
+}
 
 struct MappedReturnFields;
 
@@ -1524,6 +1540,9 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
   FanoutScope* tg = nullptr;
   if (fanout.policy) tg = &loadScope.emplace(fanout.arena, *fanout.policy, true);
 
+  // The batch's scores, filled for the first extra column with batch values.
+  std::vector<float> batchScores;
+
   // Response column i comes from columnFields[i]: fields add the first
   // columns, _score_ the last.
   assert(docListProto.columns.empty());
@@ -1562,9 +1581,14 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
         auto& column = outputColumn().kind.template emplace<luxir::api::ColVal>();
         luxir::api::Val* values = build::allocArray(column.v, columnSize, scopedMemory);
         if (rf.source.extra->batchValue) {
+          if (batchScores.empty()) {
+            batchScores.resize((size_t)columnSize);
+            for (int i = 0; i < columnSize; i++) batchScores[(size_t)i] = getScore(batchStart + i);
+          }
           auto fn = rf.source.extra->batchValue;
-          addFieldLoader(pendingLoaders, runs, [fn, segDocs, values, columnSize, &scopedMemory, &response](std::span<RowIndex> rows) {
-            fn(response, segDocs, rows, std::span<api::Val>(values, (size_t)columnSize), scopedMemory);
+          std::span<const float> scores(batchScores);
+          addFieldLoader(pendingLoaders, runs, [fn, segDocs, scores, values, columnSize, &scopedMemory, &response](std::span<RowIndex> rows) {
+            fn(response, segDocs, rows, scores, std::span<api::Val>(values, (size_t)columnSize), scopedMemory);
           });
         } else {
           for (int i = 0; i < columnSize; i++) rf.source.extra->value(batchStart + i, values[i], scopedMemory);
@@ -2065,6 +2089,9 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
       picked.push_back({f, {}, nullptr, ReturnField::Kind::SCORE, false});
       return;
     }
+    // The emitter returns _sort_ as an extra column (sortValuesColumn); a
+    // resolution without one, such as a parse-time check, skips it.
+    if (f == "_sort_") return;
     if (Postings::isSourceField(f)) {
       if (std::ranges::any_of(picked, [](const ReturnField& field) { return field.kind == ReturnField::Kind::SOURCE; })) return;
       // Segments written while the store was on keep serving it after it is turned off.
@@ -2194,7 +2221,8 @@ void emitDocsResponse(SearchRequest& req, IndexReader& reader, uint64_t flags,
                       bool foundGte = false,
                       bool foundEstimated = false,
                       std::span<const ExtraColumn> extraColumns = {},
-                      std::span<const std::shared_ptr<HitDecorator>> decorators = {})
+                      std::span<const std::shared_ptr<HitDecorator>> decorators = {},
+                      const SortPlan* sort = nullptr)
 {
   int32_t maxBatchSize = batchSize;
   if (emission == DocEmission::FINAL_RESPONSE) {
@@ -2214,14 +2242,16 @@ void emitDocsResponse(SearchRequest& req, IndexReader& reader, uint64_t flags,
   // loads as a column and placeBatchColumns settles each batch: ROWS puts
   // every field in docs, COLUMNS leaves out all-missing discovered columns,
   // ADAPTIVE picks per field by encoded size.  _score_ (asked for by
-  // get_scores) is a column except under ROWS.
+  // get_scores) is a column except under ROWS. _sort_, when named, holds the
+  // values under `sort` (the score for a list ranked by score).
   std::vector<ExtraColumn> decoratedColumns(extraColumns.begin(), extraColumns.end());
   for (const auto& decorator : decorators) {
     decoratedColumns.push_back({decorator->columnName(), {},
-        [decorator](SearchResponse&, auto docs, auto rows, auto values, auto& mr) {
+        [decorator](SearchResponse&, auto docs, auto rows, auto, auto values, auto& mr) {
           decorator->decorate(docs, rows, values, mr);
         }});
   }
+  if (sortValuesRequested(fields)) decoratedColumns.push_back(sortValuesColumn(sort, reader, flags));
   std::span<ReturnField> rfields = resolveReturnFields(req, reader, fields, decoratedColumns, numCollected > offset);
 
   // DEFAULT resolves to the transport's preference (HTTP -> ROWS, gRPC ->

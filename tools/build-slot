@@ -1,31 +1,102 @@
-#!/usr/bin/env bash
+#!/usr/bin/env python3
 # Copyright 2020-2026 Yonik Seeley and Luxir contributors
 # SPDX-License-Identifier: Apache-2.0
 
-# Runs COMMAND while holding one of SLOTS lock files named PREFIX-<n>. Builds
-# sharing PREFIX (e.g. from several worktrees, or the host and the development
-# container) then share one machine-wide limit instead of each assuming the
-# whole machine. The lock belongs to the inherited file descriptor, so it is
-# released when the command exits, including on a crash. If a slot file cannot
-# be opened, COMMAND runs without a slot.
-# Usage: tools/build-slot PREFIX SLOTS COMMAND [ARGS...]
-set -u
-prefix=$1 slots=$2
-shift 2
-dir=${prefix%/*}
-[[ -d $dir ]] || mkdir -p "$dir" 2>/dev/null
-if [[ ! -w $dir ]]; then
-  exec "$@"
-fi
-while :; do
-  for (( i = 0; i < slots; i++ )); do
-    if ! { exec {fd}>>"$prefix-$i"; } 2>/dev/null; then
-      exec "$@"
-    fi
-    if flock -n "$fd"; then
-      exec "$@"
-    fi
-    exec {fd}>&-
-  done
-  sleep 0.2
-done
+"""Run a compiler when both a CPU and its estimated memory are available.
+
+Usage: tools/build-slot DIRECTORY JOBS RAM_MIB COMMAND [ARGS...]
+"""
+
+import fcntl
+import os
+import sys
+import time
+
+
+# MiB including headroom over GCC 16 peak RSS. Use the effective flags since
+# even in the same release build only some files use full debug information.
+# The four generated files can start together on a 16 GiB debug builder.
+#                                Debug    -O3   -O3 -g   ASan
+ESTIMATES = {
+    "luxir_types.pb.cpp":        (7000,   8200,  12000,  7500),
+    "luxir_types.json.cpp":      (3200,   4200,   4800,  4200),
+    "luxir_index.pb.cpp":        ( 750,    750,    850,   900),
+    "luxir_index.json.cpp":      (1000,   1100,   1300,  1300),
+    "ProtobufSearchParser.cpp":  (7000,   7200,  12500,  7000),
+    "HttpServer.cpp":            (5800,   5600,   7500,  5800),
+    "RangeFacetData.cpp":        (4100,   4000,   5800,  4100),
+    "TopDocsEmission.cpp":       (3900,   3900,   4800,  3900),
+    "SearchOpPreparation.cpp":   (3600,   4000,   4600,  3600),
+    "RowOperations.cpp":         (3500,   3700,   4600,  3500),
+    "IndexWriter.cpp":           (3000,   3500,   4500,  3500),
+}
+DEFAULT = (3000, 3500, 4000, 3500)
+
+
+def estimate(command):
+    # -c identifies the source among PCH, dependency and object paths.
+    source = next((arg for prev, arg in zip(command, command[1:]) if prev == "-c"), "")
+    name = os.path.basename(source)
+    debug, release, full, asan = ESTIMATES.get(name, DEFAULT)
+    # A trailing -g1 overrides the preset's -g for test and generated code.
+    full_info = False
+    for arg in command:
+        flag = arg.replace("-ggdb", "-g")
+        if flag in ("-g", "-g0", "-g1", "-g2", "-g3"):
+            full_info = flag in ("-g", "-g2", "-g3")
+    cost = debug
+    if any(arg in ("-O2", "-O3", "-Ofast") for arg in command):
+        cost = full if full_info else release
+    elif full_info and name == "luxir_types.pb.cpp":
+        cost = full  # LUXIR_FULL_TEST_DEBUG_INFO
+    if any(arg.startswith("-fsanitize=") for arg in command):
+        cost = max(asan, cost)
+    return cost
+
+
+def reserve(directory, jobs, budget, cost):
+    # Serialize only the check and reservation. Each running compiler owns
+    # one locked file containing its cost. The kernel drops the lock on exit
+    # (even SIGKILL), so stale contents never count against a later build.
+    with open(os.path.join(directory, "admission"), "a") as gate:
+        fcntl.flock(gate, fcntl.LOCK_EX)
+        active = set()
+        used = 0
+        for name in os.listdir(directory):
+            if not name.startswith("compile-") or not name[8:].isdigit():
+                continue
+            with open(os.path.join(directory, name), "r+") as slot:
+                try:
+                    fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    active.add(name)
+                    used += int(slot.read() or DEFAULT[0])
+        # An oversized compile can always run alone on a small machine.
+        if len(active) >= jobs or (active and used + cost > budget):
+            return None
+        name = next(f"compile-{i}" for i in range(jobs) if f"compile-{i}" not in active)
+        slot = open(os.path.join(directory, name), "w")
+        fcntl.flock(slot, fcntl.LOCK_EX)
+        slot.write(str(cost))
+        slot.flush()
+        return slot
+
+
+def main():
+    directory, jobs, memory = sys.argv[1:4]
+    command = sys.argv[4:]
+    os.makedirs(directory, exist_ok=True)
+    jobs, memory = int(jobs), int(memory)
+    # Leave space for the OS, build tools and links outside the compile pool.
+    budget = memory - max(1536, memory // 16)
+    cost = estimate(command)
+    while True:
+        slot = reserve(directory, jobs, budget, cost)
+        if slot is not None:
+            os.set_inheritable(slot.fileno(), True)
+            os.execvp(command[0], command)
+        time.sleep(0.05)
+
+
+if __name__ == "__main__":
+    main()

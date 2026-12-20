@@ -60,26 +60,27 @@ The copied port files use [vcpkg's MIT license](../../deps/ports/LICENSE.vcpkg).
 ```bash
 ./tools/dev-container cmake --preset container-debug
 ./tools/dev-container cmake --build --preset container-debug
-./tools/dev-container build/container-debug/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+./tools/dev-container ctest --test-dir build/container-debug --output-on-failure
 
 ./tools/dev-container cmake --preset container-release
 ./tools/dev-container cmake --build --preset container-release
-./tools/dev-container build/container-release/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+./tools/dev-container ctest --test-dir build/container-release --output-on-failure
 
 ./tools/dev-container cmake --preset container-asan
 ./tools/dev-container cmake --build --preset container-asan
-./tools/dev-container env ASAN_OPTIONS=detect_leaks=1:allow_addr2line=1 build/container-asan/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+./tools/dev-container env ASAN_OPTIONS=detect_leaks=1:allow_addr2line=1 ctest --test-dir build/container-asan --output-on-failure
 
 ./tools/dev-container cmake --preset container-ubsan
 ./tools/dev-container cmake --build --preset container-ubsan
-./tools/dev-container env UBSAN_OPTIONS=print_stacktrace=1 build/container-ubsan/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+./tools/dev-container env UBSAN_OPTIONS=print_stacktrace=1 ctest --test-dir build/container-ubsan --output-on-failure
 ```
 
-The compile job limit accounts for physical cores, container CPU and memory
-limits, and ASan's larger compiler processes. Concurrent container and host
-builds share it through the build slots in the shared Luxir cache; see
+The compile pool defaults to one job per physical core, subject to the
+container CPU limit. The compiler launcher accounts for memory separately
+and shares reservations with host builds. See
 [Parallelism and shared caches](build-setup.md#parallelism-and-shared-caches).
-Override it with `-DLUXIR_COMPILE_JOBS=N` when configuring if necessary.
+`-DLUXIR_COMPILE_JOBS=N` overrides the job count while preserving the memory
+budget.
 
 CMake downloads checksum-verified book and Unicode fixtures into each build's
 `test/data/` directory, so they survive between container commands. If a download

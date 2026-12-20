@@ -19,6 +19,7 @@
 #include "Similarity.h"
 #include "luxir/index/AuxInfo.h"
 #include "luxir/reader/AuxReader.h"
+#include "luxir/reader/OverlayKinds.h"
 #include "luxir/reader/SegmentCore.h"
 #include "luxir/reader/RankLiveBitmap.h"
 #include "luxir/reader/SourceReader.h"
@@ -181,25 +182,25 @@ public:
 };
 
 // A segment overlay of known kind. Its files retain the snapshot's identities;
-// cold reads remain retention-bounded. Its reader opens on first use under
-// the kind's OverlayPolicy, from these files rather than the directory.
+// cold reads remain retention-bounded. Its reader opens on first use through
+// the kind's row, under its OverlayPolicy, from these files rather than the directory.
 // A failed open publishes nothing, so the next use retries it,
 // except that an advisory overlay with invalid bytes stays absent.
 class SegmentOverlay {
   AuxInfo info;
-  OverlayPolicy policy;
+  const OverlayKind* row;
   std::string segment;
   std::vector<std::shared_ptr<InputFile>> files;
   SharedLazyCell<AuxReader> reader;
   std::atomic<bool> unusable = false;  // An advisory overlay whose bytes were found invalid.
 
 public:
-  SegmentOverlay(AuxInfo info, OverlayPolicy policy, std::string segment,
+  SegmentOverlay(AuxInfo info, const OverlayKind& row, std::string segment,
                  std::vector<std::shared_ptr<InputFile>> files)
-      : info(std::move(info)), policy(policy), segment(std::move(segment)), files(std::move(files)) {}
+      : info(std::move(info)), row(&row), segment(std::move(segment)), files(std::move(files)) {}
 
   // Whether readers open overlays of this kind; others are left out.
-  static bool knownKind(std::string_view kind);
+  static bool knownKind(std::string_view kind) { return findOverlayKind(kind) != nullptr; }
   // Opens the entry's files. Null when one is missing and missingFileOK is
   // set, so the caller can reload the manifest.
   static std::shared_ptr<SegmentOverlay> open(Directory& dir, const luxir::api::AuxIndexInfo& entry,
@@ -209,7 +210,7 @@ public:
   std::string_view kind() const noexcept { return info.kind; }
   uint64_t gen() const noexcept { return info.gen; }
   uint64_t builtCoreGen() const noexcept { return info.built_core_gen; }
-  OverlayPolicy openPolicy() const noexcept { return policy; }
+  OverlayPolicy openPolicy() const noexcept { return row->policy; }
   bool isOpen() const noexcept { return reader.peek() != nullptr; }
   bool isUnusable() const noexcept { return unusable.load(std::memory_order_relaxed); }
   // The reader, opened on first use; null for an advisory overlay whose bytes are invalid.

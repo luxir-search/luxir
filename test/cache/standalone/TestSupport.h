@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-// Shared by the standalone cache core test and benchmark: a pattern file that needs no storage, a
-// source whose completions the test controls, and counting accounts. Not part of the luxir build.
+// Shared by the isolated cache core test and benchmark: a pattern file that needs no storage, a
+// source whose completions the test controls, and counting accounts.
 
 #include <atomic>
 #include <cstdint>
@@ -200,6 +200,8 @@ public:
   std::atomic<uint64_t> refusals = 0;
   std::atomic<uint64_t> attempts = 0;  // Calls of tryReserve: every allocation the core makes asks first.
   uint64_t limit = ~(uint64_t)0;
+  // Arm only in tests with no concurrent users of this account.
+  bool limitAfterNextReservation = false;
   std::function<void(uint64_t bytes)> releasing;  // Called first in release(), with the bytes about to go back.
   bool tryReserve(uint64_t bytes) noexcept override {
     attempts.fetch_add(1, std::memory_order_relaxed);
@@ -211,6 +213,10 @@ public:
       }
     } while (!used.compare_exchange_weak(current, current + bytes));
     uint64_t now = current + bytes;
+    if (limitAfterNextReservation) {
+      limit = now;
+      limitAfterNextReservation = false;
+    }
     uint64_t seen = peak.load(std::memory_order_relaxed);
     while (now > seen && !peak.compare_exchange_weak(seen, now, std::memory_order_relaxed)) {}
     return true;

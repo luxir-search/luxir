@@ -9,7 +9,6 @@ case "$(uname -s)/$(uname -m)/$preset" in
   Darwin/arm64/macos-release)
     platform=macos-arm64
     runner=()
-    jobs=${BUILD_JOBS:-$(tools/build-jobs 2500)}
     mkdir -p build
     tools/macos-deps restore
     builder=$(cat build/macos-builder.json)
@@ -26,9 +25,6 @@ case "$(uname -s)/$(uname -m)/$preset" in
     LUXIR_DEV_IMAGE=$(docker image inspect "$LUXIR_DEV_IMAGE" --format '{{.Id}}')
     export LUXIR_DEV_IMAGE
     runner=(./tools/dev-container)
-    # By memory, not one per CPU: the largest generated proto compile needs about
-    # 7.5 GB in a release build.
-    jobs=${BUILD_JOBS:-$(tools/build-jobs 5000)}
     builder=$(python3 -c 'import json,os; print(json.dumps(dict(kind="container", image=os.environ["LUXIR_DEV_IMAGE"])))')
     ;;
   *) echo "Unsupported nightly host/preset" >&2; exit 2 ;;
@@ -37,7 +33,10 @@ output="build/nightly/$platform-$preset"
 [[ ! -e $output ]] || { echo "Use a fresh output directory: $output" >&2; exit 2; }
 mkdir -p "$output"
 ./deps/fetch_sources.sh
-if ! ${runner[@]+"${runner[@]}"} cmake --preset "$preset" -DLUXIR_COMPILE_JOBS="$jobs" \
+# BUILD_JOBS overrides only the CPU limit. The launcher still checks memory.
+jobs=()
+[[ -z ${BUILD_JOBS:-} ]] || jobs=(-DLUXIR_COMPILE_JOBS="$BUILD_JOBS")
+if ! ${runner[@]+"${runner[@]}"} cmake --preset "$preset" ${jobs[@]+"${jobs[@]}"} \
     > "$output/configure.log" 2>&1; then
   tail -100 "$output/configure.log"
   exit 1

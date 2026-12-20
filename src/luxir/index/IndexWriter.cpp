@@ -4214,14 +4214,17 @@ void IndexWriter::buildSegmentOverlays(const UpdateMessage& msg,
   std::vector<std::string> stagedFiles;
 
   try {
-    if (TestOverlayAuxReader::enabledForTests
-        && selectorMatches(msg.buildAuxIndexes, TestOverlayAuxReader::NAME)) {
+    static constexpr std::pair<std::string_view, std::string_view> testOverlays[] = {
+      {TestOverlayAuxReader::NAME, TestOverlayAuxReader::KIND},
+      {TestOverlayAuxReader::ADVISORY_NAME, TestOverlayAuxReader::ADVISORY_KIND},
+    };
+    for (auto [testName, testKind] : testOverlays) {
+      if (!TestOverlayAuxReader::enabledForTests || !selectorMatches(msg.buildAuxIndexes, testName)) continue;
       for (size_t i = 0; i < segsToKeep.size(); i++) {
         auto* seg = segsToKeep[i];
         bool exists = false;
         for (const auto& overlay : seg->auxOverlays) {
-          if (overlay.kind == TestOverlayAuxReader::KIND
-              && overlay.name == TestOverlayAuxReader::NAME) {
+          if (overlay.kind == testKind && overlay.name == testName) {
             exists = true;
             break;
           }
@@ -4230,7 +4233,7 @@ void IndexWriter::buildSegmentOverlays(const UpdateMessage& msg,
 
         auto gen = nextSegmentOverlayGen(*seg);
         std::string fileName = Postings::getSegmentOverlayFileName(
-          seg->segId, TestOverlayAuxReader::NAME, gen, 0, seg->creatorEpoch, writerEpoch);
+          seg->segId, testName, gen, 0, seg->creatorEpoch, writerEpoch);
         FileDescriptor descriptor;
         {
           auto file = dir.createFile(fileName);
@@ -4244,8 +4247,8 @@ void IndexWriter::buildSegmentOverlays(const UpdateMessage& msg,
         stagedFiles.push_back(fileName);
 
         AuxInfo info;
-        info.kind = std::string(TestOverlayAuxReader::KIND);
-        info.name = std::string(TestOverlayAuxReader::NAME);
+        info.kind = std::string(testKind);
+        info.name = std::string(testName);
         info.gen = gen;
         info.files.push_back(std::move(descriptor));
         static constexpr std::string_view testMeta = "test";

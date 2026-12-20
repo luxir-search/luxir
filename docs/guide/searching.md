@@ -987,7 +987,17 @@ that under `columns` a discovered field with no value in a batch is left out
 of that batch, while a named column is always present. A field both named
 and matched by a pattern is returned once, so `"fields": ["id", "*"]` returns
 `id` and everything else. `_score_` is requested explicitly (`get_scores`)
-and is a column except under `rows`.
+and is a column except under `rows`. `_sort_`, returned only when named in
+`fields`, is each document's values under the list's `sort`: an array with
+one value per clause (the score alone for a list ranked by score, a fused
+list included), so a client can inspect or page by the keys. A document
+without a value for a clause has `null` there, a multi-valued field gives the
+value the document ranked by (the smallest ascending, the largest
+descending), and dates and other typed values render as in `_group_.rank`.
+Under collapse it is the returned head's values under the list sort, so with
+a `head_sort` it can differ from the group's `_group_.rank`. A row
+operation's documents report their own list's sort. Ancestor and child
+selectors (`../_sort_`, `items._sort_`) are rejected.
 `_matched_queries_` ([named queries](query-reference.md#named-queries)) is
 requested with `get_matched_queries`: a list of clause names (with
 `include_named_queries_score`, a name-to-score map), placed like any other

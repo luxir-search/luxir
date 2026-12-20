@@ -103,10 +103,21 @@ endif()
 # code (luxir_lib) keeps the preset's level.
 option(LUXIR_FULL_TEST_DEBUG_INFO "Give tests and generated proto code the build type's full debug info" OFF)
 function(luxir_line_tables_only target)
-  if(NOT LUXIR_FULL_TEST_DEBUG_INFO AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    # A later -g level wins. Only configurations that carry debug info get it.
-    target_compile_options(${target} PRIVATE
-      "$<$<CONFIG:Debug,Release,RelWithDebInfo>:-g1>")
+  if(LUXIR_FULL_TEST_DEBUG_INFO OR NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    return()
+  endif()
+  # A later -g level wins. Only configurations that carry debug info get it,
+  # Release included where a preset adds -g (container-release, macos-release).
+  set(_configs "")
+  foreach(_config IN ITEMS Debug RelWithDebInfo Release MinSizeRel)
+    string(TOUPPER "${_config}" _upper)
+    if(" ${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${_upper}} " MATCHES " -g(gdb)?[123]? ")
+      list(APPEND _configs "$<CONFIG:${_config}>")
+    endif()
+  endforeach()
+  if(_configs)
+    list(JOIN _configs "," _configs)
+    target_compile_options(${target} PRIVATE "$<$<OR:${_configs}>:-g1>")
   endif()
 endfunction()
 
@@ -182,35 +193,25 @@ option(LUXIR_PROBE_WRAPPER_TRIMS
 
 # Build acceleration
 # ---- Build parallelism: compile limit sized from this machine ----
-# hpp-proto template instantiation makes each heavy TU expensive to compile, so the build
-# tool's default -j (logical cores) can exhaust memory. tools/build-jobs sizes the limit
-# from physical cores and memory (cgroup limits included): at most one compile per physical
-# core (hyperthreads add little compile throughput). Measured peak RSS of the
-# heaviest single compile: 2.7G at -O0, 3.1G at -Og, 3.9G at -Og with ASan. Links need no
-# limit: mold links luxir_test in under 2s with about 1.4G of anonymous memory. Override
-# with -DLUXIR_COMPILE_JOBS=N. It is a cap, not a forced -j: a smaller -j still wins.
-if(NOT DEFINED LUXIR_COMPILE_JOBS)
-  if(_luxir_sanitizer)
-    set(_luxir_compile_mb 4000)
-  else()
-    set(_luxir_compile_mb 3000)
-  endif()
-  execute_process(COMMAND "${CMAKE_SOURCE_DIR}/tools/build-jobs" ${_luxir_compile_mb}
-                  OUTPUT_VARIABLE LUXIR_COMPILE_JOBS OUTPUT_STRIP_TRAILING_WHITESPACE
-                  RESULT_VARIABLE _luxir_jobs_result ERROR_QUIET)
-  if(NOT _luxir_jobs_result EQUAL 0 OR NOT LUXIR_COMPILE_JOBS MATCHES "^[0-9]+$")
-    message(WARNING "tools/build-jobs failed; assuming 4 compile jobs")
-    set(LUXIR_COMPILE_JOBS 4)
-  endif()
+# Ninja caps concurrent compiles by CPU. The launcher also accounts for the
+# very different memory requirements of individual sources, across worktrees.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/tools/build-jobs")
+execute_process(COMMAND "${CMAKE_SOURCE_DIR}/tools/build-jobs" --limits
+                OUTPUT_VARIABLE _luxir_limits OUTPUT_STRIP_TRAILING_WHITESPACE
+                RESULT_VARIABLE _luxir_jobs_result)
+if(NOT _luxir_jobs_result EQUAL 0 OR NOT _luxir_limits MATCHES "^[0-9]+;[0-9]+$")
+  message(FATAL_ERROR "Could not determine CPU and memory limits with tools/build-jobs")
 endif()
-message(STATUS "Luxir compile-job cap: ${LUXIR_COMPILE_JOBS}")
+list(GET _luxir_limits 0 _luxir_cores)
+list(GET _luxir_limits 1 _luxir_memory_mb)
+if(NOT DEFINED LUXIR_COMPILE_JOBS)
+  set(LUXIR_COMPILE_JOBS "${_luxir_cores}")
+elseif(NOT LUXIR_COMPILE_JOBS MATCHES "^[1-9][0-9]*$")
+  message(FATAL_ERROR "LUXIR_COMPILE_JOBS must be a positive integer")
+endif()
 set_property(GLOBAL PROPERTY JOB_POOLS luxir_compile=${LUXIR_COMPILE_JOBS})
 set(CMAKE_JOB_POOL_COMPILE luxir_compile)
 
-# The Ninja pool only sees this build. Compiles also hold one of LUXIR_COMPILE_JOBS
-# machine-wide lock files (tools/build-slot), so concurrent builds from other worktrees,
-# presets, or the development container share the limit instead of each assuming the
-# whole machine. Set LUXIR_BUILD_SLOT_DIR to an empty string to limit this build alone.
 if(DEFINED ENV{LUXIR_CACHE_DIR})
   set(_luxir_cache_dir "$ENV{LUXIR_CACHE_DIR}")
 elseif(DEFINED ENV{XDG_CACHE_HOME})
@@ -219,15 +220,15 @@ else()
   set(_luxir_cache_dir "$ENV{HOME}/.cache/luxir")
 endif()
 set(LUXIR_BUILD_SLOT_DIR "${_luxir_cache_dir}/build-slots" CACHE PATH
-    "Directory of machine-wide build slot locks shared by concurrent builds; empty disables")
-find_program(LUXIR_FLOCK flock)
-set(_luxir_compile_launcher "")
-if(LUXIR_BUILD_SLOT_DIR AND LUXIR_FLOCK)
-  file(MAKE_DIRECTORY "${LUXIR_BUILD_SLOT_DIR}")
-  set(_luxir_compile_launcher
-      "${CMAKE_SOURCE_DIR}/tools/build-slot;${LUXIR_BUILD_SLOT_DIR}/compile;${LUXIR_COMPILE_JOBS}")
-  message(STATUS "Luxir: build slots shared through ${LUXIR_BUILD_SLOT_DIR}")
+    "Shared compiler lock directory. Empty limits this build independently.")
+set(_luxir_slots "${LUXIR_BUILD_SLOT_DIR}")
+if(NOT _luxir_slots)
+  set(_luxir_slots "${CMAKE_BINARY_DIR}/CMakeFiles/build-slots")
 endif()
+file(MAKE_DIRECTORY "${_luxir_slots}")
+message(STATUS "Luxir: ${LUXIR_COMPILE_JOBS} compile jobs, ${_luxir_memory_mb} MiB RAM, locks in ${_luxir_slots}")
+set(_luxir_compile_launcher "${CMAKE_SOURCE_DIR}/tools/build-slot" "${_luxir_slots}"
+    "${LUXIR_COMPILE_JOBS}" "${_luxir_memory_mb}")
 
 # ccache: transparent compiler cache. No-op if ccache is not installed.
 # pch_defines,time_macros sloppiness is required to get cache hits on TUs that
@@ -464,6 +465,8 @@ elseif (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
   #add_link_options("/nodefaultlib:msvcrt")
 endif()
 
+add_subdirectory(src/luxir/store/cache)
+
 # Include protobuf/grpc generated *.pb.h files
 include_directories("${CMAKE_CURRENT_BINARY_DIR}")
 
@@ -474,9 +477,11 @@ include_directories("${CMAKE_CURRENT_BINARY_DIR}")
 # (test/CMakeLists.txt has had this for the same reason.)
 file(GLOB_RECURSE Proj_SOURCES CONFIGURE_DEPENDS src/*.cpp src/*.h)
 list(FILTER Proj_SOURCES EXCLUDE REGEX .*/main.cpp)
+list(REMOVE_ITEM Proj_SOURCES ${LUXIR_CACHE_CORE_SOURCES})
 
 include(cmake/BuildInfo.cmake)
 add_library(luxir_lib STATIC ${Proj_SOURCES} "${CMAKE_CURRENT_BINARY_DIR}/BuildInfo.cpp")
+target_link_libraries(luxir_lib PRIVATE luxir_cache_core)
 target_compile_definitions(luxir_lib PUBLIC
   # oneTBB preview API for task_arena::leave_policy (LuxirNode). Global so
   # every translation unit, and the precompiled headers that include
@@ -544,22 +549,28 @@ include(cmake/hpp_proto.cmake)
 # for fipsinstall under tools/openssl-fips-provider.
 set(LUXIR_FIPS_MODULE "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/lib/ossl-modules/fips.so")
 set(LUXIR_FIPS_TOOLS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/tools/openssl-fips-provider")
+# The staged files are real outputs of the copy: a target with a COMMAND always
+# runs, so a built tree would never be up to date (tools/package-release checks).
 if(EXISTS "${LUXIR_FIPS_MODULE}")
-  # A declared output, so a finished build has no pending work: release packaging
-  # refuses a build whose dry run still has any. fips.so is copied last, and
-  # with its new time, so a partial or older staging runs again.
+  file(GLOB_RECURSE _luxir_fips_tools RELATIVE "${LUXIR_FIPS_TOOLS}" "${LUXIR_FIPS_TOOLS}/*")
+  set(_luxir_fips_inputs "${LUXIR_FIPS_MODULE}")
   set(_luxir_fips_staged "${CMAKE_BINARY_DIR}/lib/ossl-modules/fips.so")
-  file(GLOB_RECURSE _luxir_fips_tool_files CONFIGURE_DEPENDS "${LUXIR_FIPS_TOOLS}/*")
-  add_custom_command(OUTPUT "${_luxir_fips_staged}"
+  foreach(_luxir_fips_tool IN LISTS _luxir_fips_tools)
+    list(APPEND _luxir_fips_inputs "${LUXIR_FIPS_TOOLS}/${_luxir_fips_tool}")
+    list(APPEND _luxir_fips_staged "${CMAKE_BINARY_DIR}/tools/openssl-fips-provider/${_luxir_fips_tool}")
+  endforeach()
+  add_custom_command(OUTPUT ${_luxir_fips_staged}
+    COMMAND ${CMAKE_COMMAND} -E copy "${LUXIR_FIPS_MODULE}"
+            "${CMAKE_BINARY_DIR}/lib/ossl-modules/fips.so"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${LUXIR_FIPS_TOOLS}"
             "${CMAKE_BINARY_DIR}/tools/openssl-fips-provider"
-    COMMAND ${CMAKE_COMMAND} -E copy "${LUXIR_FIPS_MODULE}" "${_luxir_fips_staged}"
-    DEPENDS "${LUXIR_FIPS_MODULE}" ${_luxir_fips_tool_files}
+    DEPENDS ${_luxir_fips_inputs}
     COMMENT "Staging the OpenSSL FIPS provider")
-  add_custom_target(luxir_fips_module ALL DEPENDS "${_luxir_fips_staged}")
+  add_custom_target(luxir_fips_module ALL DEPENDS ${_luxir_fips_staged})
 endif()
 
 add_subdirectory(protos)
+enable_testing()
 add_subdirectory(test)
 
 # Compiled-in plugins (docs/dev/plugins.md). LUXIR_PLUGIN_DIRS lists directories whose
