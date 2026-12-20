@@ -35,9 +35,12 @@ struct S3Options {
   std::chrono::seconds stallTimeout = std::chrono::seconds(5);
   std::chrono::milliseconds connectTimeout = std::chrono::seconds(2);
   std::chrono::milliseconds retryBase = std::chrono::milliseconds(50);
+  // Ceiling of the first delay after a throttling reply. It doubles up to twenty times this, with full jitter.
+  std::chrono::milliseconds throttleBase = std::chrono::milliseconds(500);
 };
 
 inline constexpr size_t s3CaFileMaxBytes = 1 << 20;  // Curl copies the bundle for each connection.
+inline constexpr size_t s3MaxKeyBytes = 1024;        // AWS counts the UTF-8 bytes of the complete key, prefix included.
 
 // Throws a CONFIGURATION error unless a store can open with these options now. Reads the CA file,
 // which a store reads again when it opens.
@@ -55,6 +58,7 @@ public:
     uint64_t retries;   // Extra attempts actually started.
     uint64_t backoffs;  // Delays scheduled, including ones cancelled before the next attempt.
     uint64_t ambiguousBegins; // Multipart Begin attempts that failed after the server may have opened an upload.
+    uint64_t throttles; // Throttling replies. Their retries wait longer and spend no attempt of maxAttempts.
   };
 private:
   enum class Operation { GET, HEAD, CHECKSUM, LIST, PUT, BEGIN, PART, COMPLETE, ABORT, REMOVE };

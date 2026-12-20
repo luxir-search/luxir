@@ -75,6 +75,7 @@ struct S3FaultProxy::Impl {
     bool truncated = false;
     Match match = {};
     std::string keyPrefix = ""; // Used by the basename selectors.
+    Headers headers = {};
   };
   struct Connection;
   std::atomic<size_t> active = 0;           // Remains alive until queued connections are destroyed.
@@ -286,6 +287,7 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
       if (rule->fault == RESPONSE) {
         if (!request.starts_with("HEAD ")) reply.body() = rule->body;
         if (!rule->region.empty()) reply.set("x-amz-bucket-region", rule->region);
+        for (const auto& [name, value] : rule->headers) reply.set(name, value);
       }
       reply.prepare_payload();
       if (rule->truncated) {
@@ -515,10 +517,10 @@ void S3FaultProxy::next(Fault fault, size_t count, std::chrono::milliseconds del
   std::lock_guard lock(impl->mutex);
   for (size_t i = 0; i < count; ++i) impl->rules.push_back({fault, delay});
 }
-void S3FaultProxy::next(Match match, Fault fault, unsigned status, std::string body) {
+void S3FaultProxy::next(Match match, Fault fault, unsigned status, std::string body, Headers headers) {
   std::lock_guard lock(impl->mutex);
   impl->rules.push_back({.fault = fault, .delay = std::chrono::hours(1), .status = status,
-                         .body = std::move(body), .match = std::move(match)});
+                         .body = std::move(body), .match = std::move(match), .headers = std::move(headers)});
 }
 void S3FaultProxy::nextPut(std::string_view prefix, Fault fault, unsigned status) {
   std::lock_guard lock(impl->mutex);
@@ -548,9 +550,10 @@ std::vector<S3FaultProxy::Request> S3FaultProxy::trace() const {
 }
 size_t S3FaultProxy::pausedRequests() const { return impl->paused.load(); }
 size_t S3FaultProxy::faultedPuts() const { return impl->faultedPuts.load(); }
-void S3FaultProxy::respond(unsigned status, std::string body, std::string region, bool truncated) {
+void S3FaultProxy::respond(unsigned status, std::string body, std::string region, bool truncated, Headers headers) {
   std::lock_guard lock(impl->mutex);
-  impl->rules.push_back({RESPONSE, {}, status, std::move(body), std::move(region), truncated});
+  impl->rules.push_back({.fault = RESPONSE, .delay = {}, .status = status, .body = std::move(body),
+                         .region = std::move(region), .truncated = truncated, .headers = std::move(headers)});
 }
 void S3FaultProxy::respondAfterApply(unsigned status, std::string body) {
   std::lock_guard lock(impl->mutex);

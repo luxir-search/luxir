@@ -141,6 +141,69 @@ reads in flight, and one file can use all of them. The 60-second default request
 and retry delays. The default stall timeout is five seconds below one byte per second.
 Full verification and scrub are unavailable for this backend.
 
+A throttling reply does not count against `s3.max-attempts`. These are
+throttling replies: `SlowDown`, HTTP 429, `ServiceUnavailable` with a 503 or
+inside the 200 reply to a multipart completion, any 503 answering a HEAD
+(which has no body to carry a code), and any 503 that names a wait. A 503
+with neither a code nor a wait on another request is an outage, and counts
+against `s3.max-attempts`. A throttled request waits and tries again, with
+randomized delays that grow from at most 0.5 seconds to at most 10 seconds.
+If the reply names a wait, in `Retry-After` as whole seconds or in
+`x-amz-retry-after` as whole milliseconds, the request waits at least that
+long. It gives up when the next attempt could not start before its timeout
+(`s3.timeout-ms`, or `s3.upload-timeout-ms` for a write). Aborting a
+multipart upload gets at most 2 seconds whatever the timeout, and the
+lifecycle rule below removes an upload that this leaves open. A throttled
+search read can wait up to the read timeout, 60 seconds by default, before
+it fails.
+
+### Bucket requirements on AWS
+
+These apply to S3 readers, the direct writer and bucket sync on Amazon S3.
+They follow the AWS documentation linked below.
+
+- **Bucket and endpoint.** Use a dedicated general purpose bucket, not a
+  directory bucket, and a prefix that only Luxir writes. Use the regional
+  HTTPS endpoint of the bucket's region, which is the default when
+  `s3.endpoint` is unset, and set `s3.region` explicitly: it defaults to
+  `us-east-1` and `AWS_REGION` is not read. Redirects to another region are
+  not followed.
+- **Key length.** There are two limits. The configured prefix (`s3.prefix`)
+  can be at most 496 bytes, which leaves room for the longest collection
+  name and a 255-byte file name. The complete key including the prefix can
+  be at most 1,024 UTF-8 bytes, the AWS limit, and a request for a longer
+  key fails as a configuration error before it is sent.
+- **Lifecycle.** Do not put an expiration or archival (storage class
+  transition) rule on the live prefix. S3 applies such a rule on its own
+  schedule, so it can delete or archive a file that the current commit still
+  names. Keep the `AbortIncompleteMultipartUpload` rule described below.
+- **Permissions.** Readers need `s3:ListBucket` on the bucket and
+  `s3:GetObject` on its objects. The direct writer and bucket sync also need
+  `s3:PutObject`, `s3:AbortMultipartUpload` and `s3:DeleteObject`. Without
+  `s3:ListBucket`, S3 answers 403 instead of 404 for an object that does not
+  exist. Luxir never reads a 403 as absence, so opening a prefix or
+  confirming a write then fails with a permission error.
+- **Versioning.** On a versioned bucket a delete only adds a delete marker,
+  and the deleted bytes stay billed as a noncurrent version. Prefer an
+  unversioned bucket, or expire noncurrent versions and delete markers with
+  a separate lifecycle rule. Cleanup reports the bytes it removed logically.
+- **Object Lock.** A bucket with default Object Lock retention is not
+  supported.
+- **Encryption.** Default SSE-S3 needs nothing more. With default SSE-KMS the
+  role also needs permission on the key, in IAM and in the key policy:
+  `kms:Decrypt` for a reader, and both `kms:GenerateDataKey` and
+  `kms:Decrypt` for a writer, bucket sync included. A writer needs
+  `kms:Decrypt` even if it never reads an index back: multipart uploads use
+  it, and so does the checksum HEAD that confirms an upload (see HeadObject
+  permissions below).
+
+[AWS object keys](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html),
+[lifecycle rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-rules.html),
+[HeadObject permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html),
+[deleting from a versioned bucket](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html),
+[Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock-managing.html) and
+[SSE-KMS](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingKMSEncryption.html).
+
 ### Direct S3 writer (experimental)
 
 Use `--store.backend=s3 --store.layer=cache --store.option cache.bytes=10G`

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace luxir::test {
@@ -47,6 +48,7 @@ public:
     struct Range { uint64_t offset; uint64_t length; };
     std::optional<Range> range = {}; // The requested closed byte interval, if present.
   };
+  using Headers = std::vector<std::pair<std::string, std::string>>; // Added to a reply the proxy writes itself.
 private:
   struct Impl;
   std::unique_ptr<Impl> impl;
@@ -56,7 +58,7 @@ public:
   std::string endpoint() const;
   void next(Fault fault, size_t count = 1, std::chrono::milliseconds delay = std::chrono::milliseconds(0));
   // A delayed rule with a status answers locally after release.
-  void next(Match match, Fault fault, unsigned status = 0, std::string body = {});
+  void next(Match match, Fault fault, unsigned status = 0, std::string body = {}, Headers headers = {});
   // Match the basename of a PUT, leaving other traffic alone.
   void nextPut(std::string_view prefix, Fault fault, unsigned status = 0);
   void nextDelete(std::string_view prefix, Fault fault);
@@ -68,7 +70,7 @@ public:
   // Total requests that reached a delay, before forwarding or replying.
   size_t pausedRequests() const;
   size_t faultedPuts() const;
-  void respond(unsigned status, std::string body, std::string region = {}, bool truncated = false);
+  void respond(unsigned status, std::string body, std::string region = {}, bool truncated = false, Headers headers = {});
   void respondAfterApply(unsigned status, std::string body);
   void releaseDelayed(size_t count = SIZE_MAX);
   void dropConnections(size_t count);

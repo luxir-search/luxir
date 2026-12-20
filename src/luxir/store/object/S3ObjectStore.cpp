@@ -109,7 +109,8 @@ void validateNamesAndLimits(const S3Options& options) {
       options.uploadTransfers > 4096 || !options.maxAttempts || options.maxAttempts > 32) {
     throw ObjectStoreError(Kind::CONFIGURATION, "invalid S3 transfer or attempt limit");
   }
-  for (auto duration : {options.timeout, options.uploadTimeout, options.connectTimeout, options.retryBase}) {
+  for (auto duration : {options.timeout, options.uploadTimeout, options.connectTimeout, options.retryBase,
+                        options.throttleBase}) {
     if (duration <= Millis(0) || duration > Millis(INT32_MAX)) {
       throw ObjectStoreError(Kind::CONFIGURATION, "S3 timeouts and backoff must be positive 32-bit milliseconds");
     }
@@ -180,11 +181,30 @@ bool exactRange(std::string_view header, const ObjectStore::Range& range) {
 }
 
 constexpr size_t kErrorBodyBytes = 4096;
+constexpr uint32_t throttleCapMultiplier = 20;  // The longest throttling delay ceiling is this many times throttleBase.
 
-bool diagnosticToken(std::string_view token, bool region = false) {
-  return !token.empty() && token.size() <= 64 && std::ranges::all_of(token, [region](unsigned char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || (region && c == '-');
+// Response text that may appear in a message: letters, digits and the punctuation its kind of token uses.
+bool diagnosticToken(std::string_view token, std::string_view punctuation = {}, size_t limit = 64) {
+  return !token.empty() && token.size() <= limit && std::ranges::all_of(token, [&](unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || punctuation.contains((char)c);
   });
+}
+
+// A bounded header value kept in place: every AWS reply names itself, and most replies succeed.
+template<size_t N> struct Token {
+  std::array<char, N> text;
+  size_t size = 0;
+  void set(std::string_view value) {
+    size = value.size();
+    std::memcpy(text.data(), value.data(), size);
+  }
+  std::string_view view() const { return {text.data(), size}; }
+};
+
+// A server's retry hint. Zero for anything but a plain count of `unit` milliseconds.
+Millis retryHint(std::string_view value, uint64_t unit) {
+  uint64_t count = 0;
+  return number(value, count) ? Millis((int64_t)(std::min<uint64_t>(count, INT32_MAX) * unit)) : Millis(0);
 }
 
 using TrustRoots = std::unique_ptr<X509_STORE, decltype(&X509_STORE_free)>;
@@ -367,6 +387,7 @@ struct S3ObjectStore::State {
     Time wake;                         // Retry due time or deadline, whichever should fire first.
     uint32_t attempts = 0;
     uint32_t ambiguousAttempt = 0; // Attempt that set firstAmbiguous.
+    uint32_t throttles = 0;        // Attempts answered by a throttling reply. They spend none of maxAttempts.
 
     void markAmbiguous(Kind kind, uint16_t status = 0) noexcept {
       if (conditional() && !firstAmbiguous) {
@@ -418,6 +439,9 @@ struct S3ObjectStore::State {
     std::string checksumType;
     std::string errorBody;              // Only the first kErrorBodyBytes from an HTTP error.
     std::string bucketRegion;           // Retained only when safe to include in a redirect diagnostic.
+    Token<64> requestId;                // x-amz-request-id and x-amz-id-2, each kept only as a bounded token.
+    Token<128> extendedId;
+    Millis retryAfter = Millis(0);      // The longer of a valid Retry-After and x-amz-retry-after.
     std::optional<uint64_t> length;
     std::exception_ptr callbackError;
     const char* invalid = nullptr;       // Protocol error recorded without throwing through curl.
@@ -442,6 +466,14 @@ struct S3ObjectStore::State {
     bool acceptsBody() const {
       return request.ranged() ? status == 206 : status >= 200 && status < 300;
     }
+    // The server's names for this exchange, for whoever asks its operator about a failure. Rendering allocates,
+    // so a caller first records whatever must survive a throw.
+    std::string ids() const {
+      if (!requestId.size && !extendedId.size) return {};
+      auto text = requestId.size ? "request id " + std::string(requestId.view()) : std::string();
+      if (extendedId.size) text += (text.empty() ? "" : ", ") + ("extended id " + std::string(extendedId.view()));
+      return " (" + text + ')';
+    }
 
     size_t responseHeader(std::string_view line) {
       if (line.starts_with("HTTP/")) {
@@ -459,6 +491,9 @@ struct S3ObjectStore::State {
         checksumType.clear();
         errorBody.clear();
         bucketRegion.clear();
+        requestId.size = 0;
+        extendedId.size = 0;
+        retryAfter = Millis(0);
         reply = Reply();
         bytes = 0;
       } else if (trimHeader(line).empty()) {
@@ -478,9 +513,13 @@ struct S3ObjectStore::State {
         if (colon == line.npos) return line.size();
         auto name = line.substr(0, colon);
         auto value = trimHeader(line.substr(colon + 1));
-        if (status == 301 && headerIs(name, "x-amz-bucket-region") && diagnosticToken(value, true)) {
+        if (status == 301 && headerIs(name, "x-amz-bucket-region") && diagnosticToken(value, "-")) {
           bucketRegion = value;
         }
+        if (headerIs(name, "x-amz-request-id") && diagnosticToken(value, "-", requestId.text.size())) requestId.set(value);
+        if (headerIs(name, "x-amz-id-2") && diagnosticToken(value, "+/=", extendedId.text.size())) extendedId.set(value);
+        if (headerIs(name, "retry-after")) retryAfter = std::max(retryAfter, retryHint(value, 1000));
+        if (headerIs(name, "x-amz-retry-after")) retryAfter = std::max(retryAfter, retryHint(value, 1));
         if (!acceptsBody()) return line.size();
         if (headerIs(name, "content-range")) {
           if (!contentRange.empty()) invalid = "duplicate Content-Range";
@@ -578,6 +617,7 @@ struct S3ObjectStore::State {
   std::atomic<uint64_t> retries = 0;
   std::atomic<uint64_t> backoffs = 0;
   std::atomic<uint64_t> ambiguousBegins = 0;
+  std::atomic<uint64_t> throttles = 0;
 
   State(std::shared_ptr<const CurlRuntime> runtime, S3Options options,
         std::shared_ptr<const S3CredentialProvider> credentials, Checked checked)
@@ -632,6 +672,14 @@ struct S3ObjectStore::State {
 
   bool submit(std::unique_ptr<Request>& request) {
     requests.fetch_add(1, std::memory_order_relaxed);
+    // Every request passes here, so no probe or part is sent under a key that a later request could not use.
+    if (auto key = request->key(); key.size() > s3MaxKeyBytes) {
+      auto shown = key.substr(0, 64);
+      while (!shown.empty() && ((unsigned char)key[shown.size()] & 0xC0) == 0x80) shown.remove_suffix(1);
+      throw ObjectStoreError(Kind::CONFIGURATION, "S3 object key of " + std::to_string(key.size()) +
+          " bytes exceeds the limit of " + std::to_string(s3MaxKeyBytes) + " UTF-8 bytes, prefix included (bucket " +
+          options.bucket + ", key " + std::string(shown) + "...)");
+    }
     auto timeout = request->writing() ? options.uploadTimeout : options.timeout;
     if (request->control.op == Operation::ABORT) timeout = std::min(timeout, Millis(2000));
     request->deadline = Clock::now() + timeout;
@@ -791,20 +839,36 @@ struct S3ObjectStore::State {
   }
 
   bool canRetry(const Request& request, Time now) const {
-    return request.attempts < options.maxAttempts && now < request.deadline;
+    return request.attempts - request.throttles < options.maxAttempts && now < request.deadline;
+  }
+
+  void delay(Request& request, Time wake) {
+    timers.erase(timers.iterator_to(request));
+    request.wake = wake;
+    timers.insert(request);
+    backoffs.fetch_add(1, std::memory_order_relaxed);
   }
 
   void retry(Request& request, Time now, std::string_view detail) {
     if (!canRetry(request, now)) {
       throw failure(Kind::RETRY_EXHAUSTED, request, std::string(detail) + ": retry budget exhausted");
     }
-    auto shift = std::min(request.attempts - 1, 5u);
+    auto shift = std::min(request.attempts - request.throttles - 1, 5u);
     auto ceiling = options.retryBase * (1u << shift);
     auto millis = std::uniform_int_distribution<int64_t>(ceiling.count() / 2, ceiling.count())(random);
-    timers.erase(timers.iterator_to(request));
-    request.wake = std::min(request.deadline, now + Millis(millis));
-    timers.insert(request);
-    backoffs.fetch_add(1, std::memory_order_relaxed);
+    delay(request, std::min(request.deadline, now + Millis(millis)));
+  }
+
+  // The server asked for less traffic, so the wait is longer than after a failed attempt and spends no
+  // attempt. Only the deadline bounds it: a request ends once its next attempt could not start in time.
+  void retryThrottled(Request& request, Time now, Millis hint, std::string_view detail) {
+    throttles.fetch_add(1, std::memory_order_relaxed);
+    auto ceiling = options.throttleBase * std::min(1u << std::min(request.throttles++, 5u), throttleCapMultiplier);
+    auto wait = std::max(hint, Millis(std::uniform_int_distribution<int64_t>(0, ceiling.count())(random)));
+    if (now + wait >= request.deadline) {
+      throw failure(Kind::RETRY_EXHAUSTED, request, std::string(detail) + ": throttled past the request deadline");
+    }
+    delay(request, now + wait);
   }
 
   void transferDone(Request& request, CURLcode code) noexcept {
@@ -815,54 +879,66 @@ struct S3ObjectStore::State {
       auto op = request.control.op;
       auto now = Clock::now();
       bool hadAmbiguity = request.firstAmbiguous.has_value();
+      // Both marks come before anything below can throw, string construction included: a write that may
+      // have applied must end UNKNOWN, never as an error that says it did not. The second is a provisional
+      // reason, kept until a complete 2xx body proves the outcome.
       if (request.conditional() && (!headers || retryNetwork(code)) && !beforeSend(code)) {
         request.markAmbiguous(Kind::RETRY_EXHAUSTED, (uint16_t)status);
       }
-      if (request.conditional()) request.lastFailure.emplace(Failure{Kind::DAMAGED, (uint16_t)status});
-      if (request.conditional() && code != CURLE_OK) {
-        auto curlCode = "Curl" + std::to_string(code);
-        request.lastFailure->code = curlCode;
-        if (request.firstAmbiguous && request.ambiguousAttempt == request.attempts) {
-          request.firstAmbiguous->code = std::move(curlCode);
-        }
-      }
-      // Keep a provisional reason until a complete 2xx body proves the outcome.
       if (status >= 200 && status < 300) request.markAmbiguous(Kind::DAMAGED, (uint16_t)status);
+      if (request.conditional()) request.lastFailure.emplace(Failure{Kind::DAMAGED, (uint16_t)status});
+      // A conditional request's records of this attempt: the last failure, and the first ambiguous one if
+      // this attempt made it.
+      auto records = [&](auto&& name) {
+        if (!request.conditional()) return;
+        name(*request.lastFailure);
+        if (request.firstAmbiguous && request.ambiguousAttempt == request.attempts) name(*request.firstAmbiguous);
+      };
+      auto record = [&](std::string_view replyCode) { records([&](Failure& failure) { failure.code = replyCode; }); };
+      // Rendered only where a failure is reported, which is also where the records take them: a reply
+      // that succeeds allocates nothing for its ids.
+      auto ids = [&] {
+        auto text = attempt->ids();
+        records([&](Failure& failure) { failure.ids = text; });
+        return text;
+      };
+      auto fail = [&](Kind kind, std::string_view detail) { return failure(kind, request, std::string(detail) + ids()); };
+      if (code != CURLE_OK) record("Curl" + std::to_string(code));
       if (attempt->callbackError) std::rethrow_exception(attempt->callbackError);
-      if (attempt->invalid) throw failure(Kind::DAMAGED, request, attempt->invalid);
+      if (attempt->invalid) throw fail(Kind::DAMAGED, attempt->invalid);
 
       // Error bodies must be complete before their status or S3 code is trusted.
       if (retryNetwork(code)) {
         // A Begin that may have applied is repeated. Only the returned ID gets parts, so an attempt
         // without a reply can leave one empty upload for the bucket's lifecycle rule.
         if (op == Operation::BEGIN && !beforeSend(code)) ambiguousBegins.fetch_add(1, std::memory_order_relaxed);
-        retry(request, now, curl_easy_strerror(code));
+        retry(request, now, curl_easy_strerror(code) + ids());
         return;
       }
 
       if (code == CURLE_PEER_FAILED_VERIFICATION || code == CURLE_SSL_CACERT_BADFILE) {
         throw failure(Kind::CONFIGURATION, request, tlsTrust(attempt->easy.get(), options.caFile, code));
       }
-      if (code != CURLE_OK) throw failure(Kind::DAMAGED, request, curl_easy_strerror(code));
+      if (code != CURLE_OK) throw fail(Kind::DAMAGED, curl_easy_strerror(code));
 
       bool embeddedError = op == Operation::COMPLETE && status == 200 && s3::isError(attempt->reply.bytes);
       auto s3Code = s3::errorCode(embeddedError ? attempt->reply.bytes : attempt->errorBody);
-      if (!diagnosticToken(s3Code)) s3Code = {};
-      if (request.lastFailure && request.conditional()) request.lastFailure->code = s3Code;
-      if (request.firstAmbiguous && request.ambiguousAttempt == request.attempts) {
-        request.firstAmbiguous->code = s3Code;
-      }
-      if (embeddedError && s3Code == "PreconditionFailed") {
+      if (!diagnosticToken(s3Code, ".")) s3Code = {};  // AWS KMS codes are dotted.
+      record(s3Code);
+      // A complete Error document in a 200 refuses the attempt as its HTTP status would have, so a
+      // refusal that S3 can send in either envelope takes one path from here.
+      if (embeddedError && (s3Code == "PreconditionFailed" || s3Code == "ConditionalRequestConflict")) {
         s3::scalar(attempt->reply.bytes, "Error", "Code");
-        status = 412;
+        status = s3Code == "PreconditionFailed" ? 412 : 409;
         if (!hadAmbiguity) request.firstAmbiguous.reset();
-        request.lastFailure.emplace(Failure{Kind::VERSION_CHANGED, 412, "PreconditionFailed"});
+        request.lastFailure->kind = status == 412 ? Kind::VERSION_CHANGED : Kind::DAMAGED;
+        request.lastFailure->status = (uint16_t)status;
       }
       auto statusDetail = [&] {
         auto result = std::to_string(status);
         if (!s3Code.empty()) result += ' ' + std::string(s3Code);
         if (!attempt->bucketRegion.empty()) result += " (region " + attempt->bucketRegion + ')';
-        return result;
+        return result + ids();
       };
       if (headers && op == Operation::CHECKSUM && status == 501) {
         attempt.reset();
@@ -870,14 +946,24 @@ struct S3ObjectStore::State {
         return;
       }
       if (headers && s3Code == "NoSuchBucket") throw failure(Kind::CONFIGURATION, request, statusDetail());
-      if (headers && (s3Code == "RequestTimeout" || s3Code == "SlowDown" ||
-          (embeddedError && (s3Code == "InternalError" || s3Code == "ServiceUnavailable")) ||
-          status == 408 || status == 429 || (status >= 500 && status <= 599))) {
-        if (status != 429) request.markAmbiguous(Kind::RETRY_EXHAUSTED, (uint16_t)status);
-        if (op == Operation::BEGIN && status != 429 && s3Code != "SlowDown") {
+      // The server does not have the operation, so another attempt cannot help.
+      if (headers && status == 501) throw failure(Kind::CONFIGURATION, request, statusDetail());
+      // A conditional PUT or Complete has its own 409 rules below. Elsewhere this 409 reports that a
+      // conflicting conditional write was in progress, and the same request can be sent again.
+      bool aborted = status == 409 && s3Code == "OperationAborted" && !request.conditional();
+      // A HEAD reply has no body to carry SlowDown or ServiceUnavailable, so its 503 is read as either. A 503
+      // that names a wait is one too. A bare 503 elsewhere stays an outage that spends the attempt budget.
+      bool throttled = s3Code == "SlowDown" || status == 429 || (embeddedError && s3Code == "ServiceUnavailable") ||
+          (status == 503 && (s3Code == "ServiceUnavailable" || request.head() || attempt->retryAfter > Millis(0)));
+      if (headers && (throttled || aborted || s3Code == "RequestTimeout" || (embeddedError && s3Code == "InternalError") ||
+          status == 408 || (status >= 500 && status <= 599))) {
+        if (status != 429 && !aborted) request.markAmbiguous(Kind::RETRY_EXHAUSTED, (uint16_t)status);
+        record(s3Code);  // A 400 RequestTimeout is first marked here. Its ids follow with the detail below.
+        if (op == Operation::BEGIN && status != 429 && s3Code != "SlowDown" && !aborted) {
           ambiguousBegins.fetch_add(1, std::memory_order_relaxed);
         }
-        retry(request, now, statusDetail());
+        if (throttled) retryThrottled(request, now, attempt->retryAfter, statusDetail());
+        else retry(request, now, statusDetail());
         return;
       }
 
@@ -886,7 +972,7 @@ struct S3ObjectStore::State {
       if (request.writing()) {
         if (headers && request.conditional() && status == 409) {
           if (op == Operation::PUT) retry(request, now, statusDetail());
-          else throw failure(Kind::RETRY_EXHAUSTED, request, "multipart conflict requires a fresh upload");
+          else throw fail(Kind::RETRY_EXHAUSTED, "multipart conflict requires a fresh upload");
           return;
         }
         if (headers && request.conditional() &&
@@ -902,7 +988,7 @@ struct S3ObjectStore::State {
           // A well-formed S3 error in a 200 is a refusal of this attempt.
           // Preserve ambiguity from earlier unanswered attempts.
           auto completeCode = s3::scalar(attempt->reply.bytes, "Error", "Code");
-          if (!hadAmbiguity && diagnosticToken(completeCode)) request.firstAmbiguous.reset();
+          if (!hadAmbiguity && diagnosticToken(completeCode, ".")) request.firstAmbiguous.reset();
           throw failure(Kind::CONFIGURATION, request, statusDetail());
         }
         if (headers && ((op == Operation::ABORT && status == 404 && s3Code == "NoSuchUpload") ||
@@ -916,7 +1002,7 @@ struct S3ObjectStore::State {
         }
         auto& reply = attempt->reply;
         if (op == Operation::PUT && !reply.bytes.empty()) {
-          throw failure(Kind::DAMAGED, request, "unexpected PUT response body");
+          throw fail(Kind::DAMAGED, "unexpected PUT response body");
         }
         if (op == Operation::BEGIN) {
           reply.version = s3::scalar(reply.bytes, "InitiateMultipartUploadResult", "UploadId");
@@ -924,7 +1010,7 @@ struct S3ObjectStore::State {
           reply.version = s3::scalar(reply.bytes, "CompleteMultipartUploadResult", "ETag");
         }
         if ((op == Operation::PUT || op == Operation::PART || op == Operation::COMPLETE) &&
-            !validValidator(reply.version)) throw failure(Kind::DAMAGED, request, "missing or invalid write ETag");
+            !validValidator(reply.version)) throw fail(Kind::DAMAGED, "missing or invalid write ETag");
         Reply result = std::move(reply);
         attempt.reset();
         finish(request, {}, std::move(result));
@@ -947,21 +1033,21 @@ struct S3ObjectStore::State {
             : headers && attempt->acceptsBody() && !request.head() && attempt->length &&
               attempt->bytes < *attempt->length;
         if (headers && request.ranged() && status != 206) {
-          throw failure(Kind::DAMAGED, request, "expected HTTP 206, received " + std::to_string(status));
+          throw fail(Kind::DAMAGED, "expected HTTP 206, received " + std::to_string(status));
         }
         if (shortBody) {
-          retry(request, Clock::now(), "short body");
+          retry(request, Clock::now(), "short body" + ids());
           return;
         }
         if (!headers || !attempt->acceptsBody() ||
             (!request.ranged() && status != 200)) {
-          throw failure(Kind::DAMAGED, request, "unexpected response, HTTP " + std::to_string(status));
+          throw fail(Kind::DAMAGED, "unexpected response, HTTP " + std::to_string(status));
         }
         if (op != Operation::LIST && !request.ranged() && attempt->reply.version.empty()) {
-          throw failure(Kind::DAMAGED, request, "missing ETag");
+          throw fail(Kind::DAMAGED, "missing ETag");
         }
         if (request.head() && !attempt->length) {
-          throw failure(Kind::DAMAGED, request, "missing object size");
+          throw fail(Kind::DAMAGED, "missing object size");
         }
         attempt->reply.size = attempt->length.value_or(attempt->bytes);
         if (!attempt->checksumType.empty() && attempt->checksumType != "FULL_OBJECT") attempt->reply.checksum.reset();
@@ -1165,7 +1251,7 @@ std::string S3ObjectStore::nameSpace() const { return state->baseUrl; }
 S3ObjectStore::Stats S3ObjectStore::stats() const {
   return {state->requests.load(std::memory_order_relaxed), state->attempts.load(std::memory_order_relaxed),
           state->retries.load(std::memory_order_relaxed), state->backoffs.load(std::memory_order_relaxed),
-          state->ambiguousBegins.load(std::memory_order_relaxed)};
+          state->ambiguousBegins.load(std::memory_order_relaxed), state->throttles.load(std::memory_order_relaxed)};
 }
 
 // A MiB takes about as long to transfer as a request waits for its first byte, so larger reads split into parallel ones.

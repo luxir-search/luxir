@@ -44,6 +44,7 @@ protected:
     options.endpoint = proxy->endpoint();
     options.maxAttempts = 1;
     options.retryBase = 10ms;
+    options.throttleBase = 10ms;
   }
 
   void TearDown() override {
@@ -107,7 +108,8 @@ TEST_F(S3MultipartUploadTest, AmbiguousBeginIsRepeatedAndOnlyTheWinnerIsUsed) {
   int number = 0;
   for (auto [fault, status, code, ambiguous] : {Case{Proxy::UNAVAILABLE}, Case{Proxy::TIMED_OUT},
        Case{Proxy::RESPONSE, 400, "RequestTimeout"}, Case{Proxy::CLOSE_BEFORE_REPLY}, Case{Proxy::LOSE_REPLY},
-       Case{Proxy::THROTTLED, 0, "", false}, Case{Proxy::RESPONSE, 503, "SlowDown", false}}) {
+       Case{Proxy::RESPONSE, 503, "ServiceUnavailable"}, Case{Proxy::THROTTLED, 0, "", false},
+       Case{Proxy::RESPONSE, 503, "SlowDown", false}}) {
     SCOPED_TRACE(number);
     auto key = prefix + std::to_string(number++);
     S3ObjectStore store(options);
@@ -209,7 +211,11 @@ TEST_F(S3MultipartUploadTest, CompleteProofUsesOneChecksumHead) {
     auto before = proxy->counts();
     bool absent = proof == Proxy::DELAY_AND_DROP;
     proxy->next(post(key, false), absent ? Proxy::DELAY_AND_DROP : Proxy::LOSE_REPLY);
-    if (!absent && proof != Proxy::LOSE_REPLY) proxy->next(match("HEAD", key), proof);
+    // The failed proof read is a 500: a 503 on HEAD would wait as a throttle and then succeed.
+    bool failed = proof == Proxy::UNAVAILABLE;
+    if (!absent && proof != Proxy::LOSE_REPLY) {
+      proxy->next(match("HEAD", key), failed ? Proxy::RESPONSE : proof, failed ? 500 : 0);
+    }
     auto paused = proxy->pausedRequests();
     auto result = std::async(std::launch::async, [&] { upload(store, key); });
     auto release = scope_guard([&] { proxy->releaseDelayed(); });

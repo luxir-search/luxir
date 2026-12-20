@@ -49,8 +49,10 @@ struct OutageWriter {
     return config;
   }
 
+  // One exhausted request. A HEAD fails with a 500: its 503 would wait as a throttle and not exhaust.
   void fail(S3FaultProxy::Match match, S3FaultProxy::Fault fault = S3FaultProxy::UNAVAILABLE) {
-    for (int attempt = 0; attempt < 2; ++attempt) bucket.proxy.next(match, fault); // One exhausted request.
+    bool head = match.method == "HEAD" && fault == S3FaultProxy::UNAVAILABLE;
+    for (int attempt = 0; attempt < 2; ++attempt) bucket.proxy.next(match, head ? S3FaultProxy::RESPONSE : fault, head ? 500 : 0);
   }
 
   // Waits for a merge failure and for the worker to finish with it. Not for a worker held at a gate.
@@ -147,8 +149,8 @@ TEST(DirectWriterTest, VersityAutomaticMergeWaitsOutAnOutage) {
 TEST(DirectWriterTest, VersityMergeOutputFailuresHoldOrPark) {
   if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   if (!proxyOrigin()) GTEST_SKIP() << "the proxy needs an HTTP origin";
-  enum Failure { PART, SMALL_PUT, COMPLETE_UNPROVEN, COMPLETE_PROVEN, DENIED, FORCED };
-  for (auto failure : {PART, SMALL_PUT, COMPLETE_UNPROVEN, COMPLETE_PROVEN, DENIED, FORCED}) {
+  enum Failure { PART, SMALL_PUT, COMPLETE_UNPROVEN, COMPLETE_PROVEN, COMPLETE_CONFLICT, DENIED, FORCED };
+  for (auto failure : {PART, SMALL_PUT, COMPLETE_UNPROVEN, COMPLETE_PROVEN, COMPLETE_CONFLICT, DENIED, FORCED}) {
     SCOPED_TRACE(failure);
     OutageWriter outage(failure == FORCED ? 30000ms : 200ms);
     auto& bucket = outage.bucket;
@@ -165,6 +167,9 @@ TEST(DirectWriterTest, VersityMergeOutputFailuresHoldOrPark) {
       outage.fail({.method = "HEAD", .proof = true});
     }
     if (failure == COMPLETE_PROVEN) outage.fail(complete, S3FaultProxy::LOSE_REPLY);
+    if (failure == COMPLETE_CONFLICT) { // S3 can refuse a racing Complete inside a 200. The output is rebuilt.
+      bucket.proxy.next(complete, S3FaultProxy::RESPONSE, 200, "<Error><Code>ConditionalRequestConflict</Code></Error>");
+    }
     if (failure == DENIED) bucket.proxy.next(begin, S3FaultProxy::RESPONSE, 403, "<Error><Code>AccessDenied</Code></Error>");
     index->setMergeFactor(2);
     if (failure == COMPLETE_PROVEN) { // The checksum read proves the upload, so nothing failed.
@@ -223,9 +228,8 @@ TEST(DirectWriterTest, VersityMergeOutputFailuresHoldOrPark) {
     if (failure == COMPLETE_UNPROVEN) { // Both attempts of the Complete and of its proof read met the outage.
       std::vector<std::string> completes, proofs;
       for (const auto& request : bucket.proxy.trace()) {
-        if (request.injectedStatus != 503) continue;
-        if (request.method == "POST" && !request.uploads) completes.push_back(request.path);
-        if (request.checksumHead) proofs.push_back(request.path);
+        if (request.method == "POST" && !request.uploads && request.injectedStatus == 503) completes.push_back(request.path);
+        if (request.checksumHead && request.injectedStatus == 500) proofs.push_back(request.path);
       }
       ASSERT_EQ(2u, completes.size());
       EXPECT_EQ(completes[0], completes[1]);

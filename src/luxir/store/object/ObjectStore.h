@@ -72,6 +72,7 @@ public:
     ObjectStoreError::Kind kind;
     uint16_t status = 0; // HTTP status, or zero for a transport failure.
     std::string code = {}; // Bounded diagnostic token, never raw response text.
+    std::string ids = {}; // The server's request ids for that reply as bounded tokens, ready to append.
     std::string describe() const;
   };
   struct Mutation {

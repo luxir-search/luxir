@@ -98,7 +98,13 @@ void proveObjectConditions(ObjectStore& store, std::string_view key, std::stop_t
   });
   auto expect = [&](const ObjectStore::Mutation& result, Outcome wanted) {
     if (result.outcome == Outcome::UNKNOWN) {
-      throw ObjectStoreError(ObjectStoreError::Kind::RETRY_EXHAUSTED, "bucket capability probe has an unknown outcome");
+      // A complete 501 reply says the store lacks the operation, which asking again would not change.
+      if (result.lastFailure && result.lastFailure->status == 501 &&
+          result.lastFailure->kind == ObjectStoreError::Kind::CONFIGURATION) {
+        throw ObjectConditionsUnsupported("bucket does not implement conditional publication" + result.diagnostic());
+      }
+      throw ObjectStoreError(ObjectStoreError::Kind::RETRY_EXHAUSTED,
+                             "bucket capability probe has an unknown outcome" + result.diagnostic());
     }
     if (result.outcome != wanted) throw ObjectConditionsUnsupported("bucket does not honor conditional publication");
   };
