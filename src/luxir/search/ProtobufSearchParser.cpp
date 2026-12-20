@@ -1650,6 +1650,7 @@ public:
       options.fieldResolver = &parseView.fields;
       options.opName = "sort";
       options.view = &parseView;
+      options.fieldOp = OpClass::SORT;
       ValueProgram* program = ValueExprParser(options, req.arena).parse(sortSpec.expr);
       const ValueNode* root = &program->root();
       bool scoreRoot = root->kind == ValueNodeKind::SCORE;

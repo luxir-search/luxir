@@ -601,6 +601,126 @@ required policy. `SegmentOverlayPluginTest` covers registration, the canonical
 hash, the merge-time build and its retry, schema errors and the stored-schema
 warning, dropping stale definitions and the open failures under each policy.
 
+## Field types
+
+`Registries::fieldTypes` (`src/luxir/schema/FieldTypeRegistry.h`) maps type names to
+plugin field types. A field type splits each value a document gives a field into
+outputs: representations of the field, each named `<field>__<label>` and compiled
+from an ordinary built-in `FieldDef`, the way a field's variants are. The engine
+indexes, merges, queries and retrieves an output like any variant; only the split
+is the plugin's. A schema names the type on the field:
+
+    "fields": {"pos": {"type": "my_pair", "params": {"scale": 10}},
+               "name": {"type": "string", "plugin_type": {"name": "my_len"},
+                        "defaults": {"sort": "len"}}}
+
+`{"type": "<name>", "params": {...}}` is JSON sugar for `"plugin_type": {"name":
+..., "params": ...}`: a type name the `FieldClass` enum does not hold is read as a
+plugin type, so a built-in name (`sparse_vector`, `flattened`, ...) can never
+reach a plugin, and a plugin cannot register one. Writes produce the canonical
+`plugin_type` form.
+
+There are two kinds of fields:
+
+- A *plugin-typed* field (`plugin_type` without `type`) has no physical structure
+  of its own. It takes only `parent`, `multi`, `ignore_malformed` and `defaults`;
+  its outputs are all it has, and the type's `bindings` say which output a bare
+  name means per operation class (search, value, sort, exists, primary). Its
+  values reach the type whole, objects included. Retrieving it by name returns
+  what the type's `project()` builds from the outputs in `projects`; it is not in
+  the default (no `fields`) retrieval list.
+- A *built-in field with a plugin type* (`type` and `plugin_type`) keeps its own
+  value, settings and variants. The type adds outputs beside them; its bindings
+  are ignored, and the field's `defaults` may name its public or explicit outputs.
+
+### Writing a field type
+
+A maker reads `FieldTypeContext::params` (a `ParamReader`; unread params are
+refused) and returns a `PluginFieldType` that declares, in its constructor:
+
+- `outputs`: `PluginOutput{label, def, access, retrievable}`. `def` is the
+  output's `FieldDef` as JSON, any built-in leaf type with its physical settings;
+  `parent`, `stored*`, `variants`, `defaults`, `plugin_type`, `ignore_malformed`
+  and the types `id`, `nested`, `flattened` and `sparse_vector` are refused, as is
+  an output with neither an index nor a column. Labels share the field's variant
+  label space, so a collision with an authored variant is a schema error.
+- `access`: `PUBLIC` outputs are reachable by name, patterns and catalogs;
+  `EXPLICIT` ones by exact name only; `PRIVATE` ones (the default) are not
+  user-addressable at all: a request naming one gets the unknown-variant error,
+  and user `defaults` cannot bind one. A type's own bindings can. Code of the
+  plugin (its queries, search ops, decorators) reaches every output through
+  `Schema::resolveOutput(handle, label)`.
+- `bindings`, `projects`: see above. `project()` reads integer outputs with a
+  column and column-only string outputs.
+
+`index(const api::Val&, OutputSink&)` splits one value. The sink takes values per
+output slot (`slot(label)`): `add()` for any value the output's type accepts,
+`point()` for geo points, and `tokens()` for pre-analyzed terms with positions of a
+text output with positions, which bypass its analyzer. Nothing reaches the index
+until `index()` returns, so a rejected value leaves no partial outputs. Throw
+`std::invalid_argument` (or `DocumentError`) for a value the type cannot read: the
+document is rejected with `invalid_value`, or with `ignore_malformed` the field's
+outputs are skipped. Any other exception is a fault of the type, rejects the
+document with `field_type_error`, and is not hidden by `ignore_malformed`.
+
+Plugin code gets its own class back from a resolved handle with
+`pluginType<MyType>(handle)` (a `dynamic_cast` once per weight or op, never per
+document).
+
+### Identity and compatibility
+
+A definition's identity is the type name, `canonicalParams()` (default: the
+authored params with sorted keys) and `version()` (default 1). It is part of
+each output's signature, and the schema persists, per plugin field, the identities
+whose data its segments may hold (`SchemaInfo.plugin_fields`). When a definition
+changes (new params, a new binary with a bumped version), the type's
+`readsDataOf(stored)` hook decides whether the new definition reads what the old
+one wrote:
+
+- yes: the outputs keep their introduction generation and both identities are
+  remembered, since merges combine values written under each without calling the
+  type;
+- no: a schema request is refused while published segments hold the field's
+  outputs ("reindex into a new field"), and a reopen leaves the field unavailable
+  with a warning, as a missing type does.
+
+### Missing types
+
+A schema request naming an unknown type, or params the maker refuses, fails with
+`invalid_schema`. A stored schema whose type the binary lacks (or refuses the
+data it holds) loads with a warning: the field has no outputs, its bare name
+supports nothing, and a document giving it a value is rejected with
+`unavailable_field_type`. Its stored identities and outputs' introductions stay,
+so restoring the type brings the field back.
+
+### Cost for schemas without plugin types
+
+The field's `LogicalField::plugin` pointer is null and nothing else changes:
+resolution reads the binding it always read (`LogicalField::binding(op)`), the
+visibility checks run only after a variant lookup found a flagged output, and
+only an input handler of a field with a plugin type gets the split branch. The
+catalogs test a flag bit already loaded.
+
+### Contract points open for review
+
+These follow from the field variant design but were not settled upstream:
+
+- Outputs are variants with schema-role flags (`PLUGIN_OUTPUT`, access, not
+  retrievable) rather than a separate output table.
+- `OpClass::SORT` with `defaults.sort` resolves sort expressions; without it a
+  sort uses the value binding, as before.
+- A missing type on load warns and leaves the field unavailable instead of
+  failing the collection.
+- Earlier identities are never dropped, even once no segment holds their data.
+- Retrieval of a plugin-typed field is by explicit name only.
+
+The example plugin registers `example_pair` (a plugin-typed object field with a
+public, an explicit and two private outputs, one of them tokens) and
+`example_length` (an explicit `len` output for a string field).
+`FieldTypePluginTest` covers registration, JSON names, schema errors, indexing,
+search, sort and retrieval through bindings and outputs, private outputs,
+malformed values, missing types and the identity checks on reload and change.
+
 ## Analysis components
 
 `Registries::analysis` (`src/luxir/analysis/AnalysisRegistry.h`) maps names to makers

@@ -163,8 +163,19 @@ public:
   // Schema-only roles.
   static constexpr flag_type ABSTRACT = (1 << 29);  // Usable via suffix matching or inheritance.
   static constexpr flag_type DERIVED = (1 << 30);   // Named representation of a logical field.
+  // A plugin field type's output: its values come from the type's split of
+  // the submitted value, not the value itself (see FieldTypeRegistry.h).
+  static constexpr flag_type PLUGIN_OUTPUT = (1 << 25);
+  // An output addressable by its exact name only: no patterns or catalogs.
+  static constexpr flag_type OUTPUT_EXPLICIT = (1 << 26);
+  // An output only its type reaches: a request naming it gets the error of an
+  // unknown name, and it is in no pattern or catalog.
+  static constexpr flag_type OUTPUT_PRIVATE = (1 << 27);
+  // An output whose values a request cannot retrieve by name.
+  static constexpr flag_type NOT_RETRIEVABLE = (1 << 28);
 
-  static constexpr flag_type SCHEMA_ROLES = ABSTRACT | DERIVED;
+  static constexpr flag_type SCHEMA_ROLES = ABSTRACT | DERIVED | PLUGIN_OUTPUT | OUTPUT_EXPLICIT
+      | OUTPUT_PRIVATE | NOT_RETRIEVABLE;
   // Every recognized flag, including the roles that stay in the schema.
   static constexpr flag_type KNOWN_FLAGS = [] {
     constexpr flag_type bits[] = {
@@ -221,6 +232,9 @@ public:
 
   bool isAbstract() { return (bool) (flags_ & ABSTRACT); }
   bool isDerived() const { return (bool) (flags_ & DERIVED); }
+  bool isPluginOutput() const { return (bool) (flags_ & PLUGIN_OUTPUT); }
+  // Left out of patterns and catalogs: an explicit or private output.
+  bool hiddenOutput() const { return (bool) (flags_ & (OUTPUT_EXPLICIT | OUTPUT_PRIVATE)); }
 
   // Segment flags record the schema's indexing and value semantics. End ranks
   // are optional for singleton columns.

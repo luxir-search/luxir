@@ -252,6 +252,13 @@ public:
       unused(inverter, points);
       unsupportedValue("typed geo point array");
     }
+    // One value as analyzed tokens with their positions (non-decreasing,
+    // >= 0), for a plugin field type's text output.
+    virtual void indexTokens(Inverter& inverter, std::span<const std::string_view> terms,
+                             std::span<const int32_t> positions) {
+      unused(inverter, terms, positions);
+      unsupportedValue("token");
+    }
 
     virtual void index(Inverter& inverter, const IndexVal& val) {
       if (std::holds_alternative<std::string_view>(val.kind)) {
@@ -391,6 +398,8 @@ public:
                             PackedTermHash, PackedTermEqual> indexHandlers;
   boost::unordered_flat_map<std::string, u_ptr<InputHandler>,
                             PackedTermHash, PackedTermEqual> inputHandlers;
+  // The plugin field types' split branches, which own no field of their own.
+  std::vector<u_ptr<IndexHandler>> pluginSplits;
 
   InputHandler& getIndexHandler(std::string_view name) {
     auto iter = inputHandlers.find(name);

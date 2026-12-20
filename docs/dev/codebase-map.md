@@ -339,6 +339,12 @@ locations, browse `src/luxir/<area>/`.
      manifests reference a schema file, segments record historical bindings
    - `SchemaCache`: Node-wide weak cache by location/version; snapshots and readers
      share parsed schemas and their tenant memory charge
+   - `FieldTypeRegistry`: plugin field types (`FieldDef.plugin_type`). A type's
+     outputs compile as variants of the field (`<field>__<label>`, flagged
+     `PLUGIN_OUTPUT` with their access); `PluginSplitHandler` hands each value to
+     the type and indexes the outputs; `PluginProjection.cpp` retrieves the field.
+     `Schema::pluginIdentities` records the definitions a field's data was written
+     with (see docs/dev/plugins.md#field-types)
    - Analysis (`src/luxir/analysis/`): `AnalysisRegistry` (name -> maker for tokenizers,
      token filters, char filters, plus named analyzers) is the only path from an authored
      `AnalyzerDef` to stages; its constructor seeds built-ins, plugins add

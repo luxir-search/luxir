@@ -20,6 +20,7 @@
 #include "luxir/index/handler/StrHandler.h"
 #include "luxir/index/handler/FullTextHandler.h"
 #include "luxir/index/handler/SparseVectorHandler.h"
+#include "luxir/index/handler/PluginSplitHandler.h"
 
 namespace luxir {
 
@@ -162,10 +163,27 @@ Inverter::InputHandler& Inverter::createInputHandler(std::string_view name) {
                         (type == FieldType::Type::TEXT || type == FieldType::Type::STRING) &&
                         !flattenedType(fieldType.get());
   if (input->sourceBacked) writer->markSourceBacked(resolved.logicalName);
-  addBranch("self", resolved.physicalName, fieldType);
+  const PluginField* plugin = resolved.owner ? resolved.owner->plugin.get() : nullptr;
+  if (plugin) {
+    // The type splits the value before any other branch indexes it, so a value
+    // it rejects with ignore_malformed skips only its outputs.
+    std::vector<FieldType*> types;
+    std::vector<IndexHandler*> handlers;
+    for (const auto& label : plugin->outputs) {
+      const auto& type = resolved.owner->variants.at(label);
+      auto* handler = createPhysicalHandler(resolved.logicalName + "__" + label, type, space);
+      if (!handler) throw std::logic_error("plugin output without a handler: " + label);
+      types.push_back(type.get());
+      handlers.push_back(handler);
+    }
+    pluginSplits.push_back(pool.make_unique<handler::PluginSplitHandler>(
+        *this, resolved.logicalName, fieldType, space, resolved.owner->plugin, std::move(types), std::move(handlers)));
+    input->branches.push_back({"plugin type " + plugin->typeName, pluginSplits.back().get()});
+  }
+  if (!plugin || plugin->builtinPrimary) addBranch("self", resolved.physicalName, fieldType);
   if (resolved.owner) {
     for (const auto& [label, type] : resolved.owner->variants) {
-      addBranch(label, resolved.logicalName + "__" + label, type);
+      if (!type->isPluginOutput()) addBranch(label, resolved.logicalName + "__" + label, type);
     }
   }
   if (writer) {

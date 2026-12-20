@@ -6,6 +6,7 @@
 #include "luxir/index/MergePolicyRegistry.h"
 #include "luxir/index/SegmentOverlayRegistry.h"
 #include "luxir/plugin/Plugin.h"
+#include "luxir/schema/FieldTypeRegistry.h"
 #include "luxir/search/HitDecorator.h"
 #include "luxir/store/StorageRegistry.h"
 #include "luxir/query/QueryRegistry.h"
@@ -31,6 +32,8 @@ struct Registries {
   MergePolicyRegistry& mergePolicies;
   // Per-segment overlay kinds, selected per collection (SchemaDef.segment_overlays).
   SegmentOverlayRegistry& segmentOverlays;
+  // Field types whose values split into outputs (FieldDef.plugin_type).
+  FieldTypeRegistry& fieldTypes;
 
   static Registries global();
   // Freezes every registry.

@@ -505,7 +505,8 @@ publication advances the schema generation.
 | `stored_phrases` | `text` only: verify phrases against the logical field's stored source in segments without positions. Inherits from the parent, defaulting to `false` |
 | `unit` | `date` only: `ms` (default) or `ns`. Inherits from the parent and is part of the field signature. An existing date definition cannot change its resolved unit. |
 | `variants` | Map from label to another field definition receiving the same input value; bare type strings work here too; see [Field variants](#field-variants) |
-| `defaults` | For fields with variants, choose `self` or a variant label to override the inferred `search` and `value` bindings; see [Default bindings for variants](#default-bindings-for-variants) |
+| `defaults` | For fields with variants, choose `self` or a variant label to override the inferred `search` and `value` bindings, and `sort` for sorts (default: the value binding); see [Default bindings for variants](#default-bindings-for-variants) |
+| `plugin_type` | A field type a plugin registers (`{"name": ..., "params": {...}}`); its values split into outputs, which are variants of the field. See [Plugins: field types](../dev/plugins.md#field-types) |
 | `parent` | inherit any unset properties from a field or template |
 | `dims`, `truncate_dims`, `metric`, `normalized`, `normalize_on_write`, `encoding` | `vector` only; `metric`: `l2`, `ip`, `cosine`, `hamming`, `none`; `encoding`: `f32`, `f16`, `bf16`, `sq8`, `bit` (`hamming` defaults to and requires `bit`); see [Vector search](vector-search.md) |
 | `ignore_malformed`, `ignore_z_value` | `geo_point` only; skip malformed points instead of failing the document, and accept and drop a third (altitude) coordinate. `ignore_malformed` defaults to `false`; `ignore_z_value` defaults to `true`. See [Malformed points and altitude](geo-search.md#malformed-points-and-altitude). |
@@ -1206,7 +1207,8 @@ an alternative if those checks fail.
 | Operation | Bare field name uses |
 |---|---|
 | Match, phrase, simple query, expression terms and phrases, prefix, fuzzy, wildcard, regex | `defaults.search`, including a match inside a filter. |
-| `any_of` / `:=`, ranges, field and range facets, sort, column expressions, metrics | `defaults.value`, then the operation's normal type and capability checks. |
+| `any_of` / `:=`, ranges, field and range facets, column expressions, metrics | `defaults.value`, then the operation's normal type and capability checks. |
+| Sort expressions | `defaults.sort` when set, else `defaults.value`. |
 | Exists (`f:*`), kNN, geo | The primary physical field. |
 | Retrieval | The primary's source store, else its own typed column; never the value default. |
 
@@ -1215,7 +1217,11 @@ variant and `author_name__self` selects the primary. Exists on a bare name
 tests primary presence; an explicit selector tests that representation, which
 can differ for documents indexed before it was added.
 
-A binding names `self` or a label in the field's effective variant map. See
+A binding names `self` or a label in the field's effective variant map. A
+field type from a plugin (`"type": "<plugin type>"` or `plugin_type`) adds
+its outputs to that map as variants; outputs the type keeps private cannot be
+named or bound, and some it exposes are reachable by exact name only. See
+[Plugins: field types](../dev/plugins.md#field-types). See
 [Searching](searching.md#field-bindings) for query and projection examples,
 and use [`?explain=resolved`](http-api.md#explain-modes) to see which physical
 field a request used.

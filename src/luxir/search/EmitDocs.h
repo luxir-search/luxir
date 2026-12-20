@@ -1189,6 +1189,10 @@ struct SortPlan;
 // reader must outlive the emission (the request's do).
 ExtraColumn sortValuesColumn(const SortPlan* sort, IndexReader& reader, uint64_t flags);
 
+// The value of a plugin-typed field, by its type's project() over the
+// outputs it reads. The reader must outlive the emission.
+ExtraColumn pluginProjectionColumn(std::string_view outputKey, const ResolvedFieldHandle& field, IndexReader& reader);
+
 // Whether the selectors name _sort_, which is returned only when named.
 inline bool sortValuesRequested(std::span<const std::string_view> fields) {
   return std::ranges::find(fields, std::string_view("_sort_")) != fields.end();
@@ -2112,6 +2116,22 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
         return;
       }
       auto type = source.fieldType->type();
+      // A plugin-typed field returns what its type projects from its outputs.
+      if (type == FieldType::NONE && source.owner && source.owner->plugin && source.role == FieldRole::PRIMARY
+          && !source.owner->plugin->builtinPrimary) {
+        const auto& plugin = *source.owner->plugin;
+        if (!plugin.registered || plugin.registered->type->projects.empty()) {
+          throw RequestError("Field '" + std::string(f) + "' has no retrievable value" +
+                             (plugin.registered ? "; retrieve one of its outputs, <field>__<label>"
+                                                : "; its field type is unavailable: " + plugin.unavailable),
+                             "invalid_field");
+        }
+        auto* column = luxir::arenaCreate<ExtraColumn>(req.arena, pluginProjectionColumn(f, source, reader));
+        ReturnField rf{f, {}, nullptr, ReturnField::Kind::EXTRA, false};
+        rf.source.extra = column;
+        picked.push_back(rf);
+        return;
+      }
       if ((type == FieldType::TEXT || type == FieldType::SPARSE_VECTOR)
           && !source.fieldType->isStored()) {
         auto* primary = source.owner ? source.owner->primary.get() : source.fieldType;

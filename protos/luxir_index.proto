@@ -56,6 +56,18 @@ message SchemaReference {
 message SchemaInfo {
   bytes source_def = 1; // encoded luxir.SchemaDef
   map<string, SchemaVersion> introduced = 2; // physical field name to introduction version
+  // The plugin field type definitions whose data each plugin-typed field may
+  // still hold: the current one and earlier ones it accepted. A reopen asks the
+  // registered type about each; a refused or missing one makes the field
+  // unavailable, with a warning.
+  repeated PluginFieldIdentity plugin_fields = 3;
+}
+
+// One accepted definition of a field with a plugin type (FieldDef.plugin_type).
+message PluginFieldIdentity {
+  string field = 1;     // the field or template name
+  // {"name": type, "params": canonical params, "version": n} as sorted JSON
+  string identity = 2;
 }
 
 // An auxiliary index entry built at a particular commit. Used for both

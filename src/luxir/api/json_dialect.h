@@ -44,7 +44,10 @@
 //   shows the wrapper rather than the sibling sugar.
 // - FieldDef reads accept a bare STRING as type-only sugar: {"year": "int"} ==
 //   {"year": {"type": "int"}} in fields, templates, and variants. Writes stay
-//   canonical (the object form).
+//   canonical (the object form). A type name that is not built in names a
+//   plugin field type, with an optional "params" sibling: {"type": "pair",
+//   "params": {...}} == {"plugin_type": {"name": "pair", "params": {...}}},
+//   which is what writes produce.
 // - FieldVariants and NormalizerDef flatten their presence wrappers to a plain
 //   label map and filter array. Empty containers retain presence on the wire.
 // - AnalyzerComponent (an AnalyzerDef tokenizer or filter) reads accept a bare
@@ -71,6 +74,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -899,8 +903,40 @@ struct to<JSON, luxir::api::FieldDef::MultiMode> {
 };
 
 // ----- FieldDef: canonical object, or a bare string (type-only sugar) -----
+// A type name that is not a built-in type names a plugin field type:
+// {"type": "pair", "params": {...}} == {"plugin_type": {"name": "pair", "params": {...}}}.
 template <>
 struct from<JSON, luxir::api::FieldDef> {
+  // A type value: a built-in name (or enum number) into type, else a
+  // [a-z0-9_]+ name into plugin_type. Built-in names are whatever the enum
+  // reads, so none can be taken for a plugin type. Returns whether it named
+  // a plugin type.
+  template <auto Opts>
+  static bool readType(luxir::api::FieldDef &value, auto &ctx, auto &it, auto &end) {
+    if ((char)*it != '"') {
+      util::from_json<Opts>(value.type, ctx, it, end);
+      return false;
+    }
+    auto start = it;
+    util::from_json<Opts>(value.type, ctx, it, end);
+    if (ctx.error != error_code::unexpected_enum) return false;
+    ctx.error = error_code::none;
+    value.type.reset();
+    it = start;
+    std::string_view name;
+    util::from_json<Opts>(name, ctx, it, end);
+    if (bool(ctx.error)) return false;
+    bool pluginName = !name.empty() && std::ranges::all_of(name, [](char c) {
+      return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+    });
+    if (!pluginName) {
+      ctx.error = error_code::unexpected_enum;
+      return false;
+    }
+    value.plugin_type.emplace().name = name;
+    return true;
+  }
+
   template <auto Opts>
   static void op(luxir::api::FieldDef &value, hpp_proto::concepts::is_non_owning_context auto &ctx,
                  auto &it, auto &end) {
@@ -911,19 +947,30 @@ struct from<JSON, luxir::api::FieldDef> {
     }
     static constexpr auto O = ws_handled<Opts>();
     if ((char)*it == '"') {
-      util::from_json<O>(value.type.emplace(), ctx, it, end);
+      readType<O>(value, ctx, it, end);
       return;
     }
     static constexpr auto V = opening_handled_off<ws_handled_off<Opts>()>();
     std::string_view key;
     decltype(auto) keyTarget = ::hpp_proto::detail::as_modifiable(ctx, key);
+    // "type": "<plugin name>" and "params" may come in either order, and
+    // neither combines with "plugin_type".
+    bool pluginTypeKey = false, paramsKey = false, typedPlugin = false;
+    decltype(luxir::api::AnalyzerComponent::params) params;
     util::scan_object_fields<O, true>(
         ctx, it, end, keyTarget, [](auto &, auto &) {},
         [&](auto &vit, auto &vend) {
           if (key == "parent") {
             util::from_json<V>(value.parent, ctx, vit, vend);
           } else if (key == "type") {
-            util::from_json<V>(value.type, ctx, vit, vend);
+            typedPlugin = readType<V>(value, ctx, vit, vend) || typedPlugin;
+          } else if (key == "plugin_type") {
+            pluginTypeKey = true;
+            util::from_json<V>(value.plugin_type, ctx, vit, vend);
+          } else if (key == "params") {
+            paramsKey = true;
+            std::string_view unnamed;
+            readPluginArm<V, std::nullptr_t>({}, unnamed, params, nullptr, ctx, vit, vend);
           } else if (key == "index") {
             util::from_json<V>(value.index, ctx, vit, vend);
           } else if (key == "long_terms") {
@@ -995,6 +1042,19 @@ struct from<JSON, luxir::api::FieldDef> {
           return bool(ctx.error);
         },
         [](auto &, auto &) {});
+    // A top-level object ends the buffer with end_reached, which is success.
+    if (bool(ctx.error) && ctx.error != error_code::end_reached) return;
+    if (typedPlugin && pluginTypeKey) {
+      ctx.error = error_code::syntax_error;
+      ctx.custom_error_message = "a field names its plugin type with type or plugin_type, not both";
+      return;
+    }
+    if (paramsKey && !typedPlugin) {
+      ctx.error = error_code::syntax_error;
+      ctx.custom_error_message = "params belongs to a plugin field type named by type; use plugin_type.params";
+      return;
+    }
+    if (paramsKey) value.plugin_type->params = params;
   }
 };
 
