@@ -101,6 +101,65 @@ jobs:
           docker pull "$LUXIR_DEV_IMAGE"
           tools/dev-container sh -c 'STD=c++26 OUT=build/cache-standalone test/cache/standalone/build.sh && build/cache-standalone/cache_core_test'
 
+  # Every libFuzzer target (fuzz/corpus/<target>/) for FUZZ_SECONDS each, on
+  # top of the amd64 dependency image (tools/nightly-fuzz). The minimized
+  # corpus is carried from one night to the next as the fuzz-corpus artifact;
+  # crash inputs and logs upload as fuzz-results. Neither name matches
+  # nightly-*, and publish does not wait for this job.
+  fuzz:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: read
+    env:
+      FUZZ_SECONDS: 600
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          submodules: true
+          persist-credentials: false
+      # Seeds only: a missing or expired corpus starts from fuzz/corpus/.
+      - name: Restore the previous corpus
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for run in $(gh run list --repo "$GITHUB_REPOSITORY" --workflow nightly.yml --branch main \
+              --limit 10 --json databaseId --jq '.[].databaseId'); do
+            [[ $run != "$GITHUB_RUN_ID" ]] || continue
+            if gh run download "$run" --repo "$GITHUB_REPOSITORY" --name fuzz-corpus --dir "$RUNNER_TEMP/fuzz-seed" 2>/dev/null; then
+              echo "Seeded from run $run"
+              break
+            fi
+            rm -rf "$RUNNER_TEMP/fuzz-seed"
+          done
+      - name: Build and run the fuzz targets
+        env:
+          MATRIX: ${{ needs.plan.outputs.matrix }}
+        run: |
+          LUXIR_DEV_IMAGE=$(python3 -c 'import json, os; print(next(leg["dependency"] for leg in json.loads(os.environ["MATRIX"])["include"] if leg["platform"] == "linux-amd64"))')
+          export LUXIR_DEV_IMAGE
+          tools/nightly-fuzz "$FUZZ_SECONDS" "$RUNNER_TEMP/fuzz-seed"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: fuzz-corpus
+          path: build/nightly/fuzz/corpus/
+          if-no-files-found: ignore
+          retention-days: 30
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: fuzz-results
+          path: |
+            build/nightly/fuzz/
+            !build/nightly/fuzz/corpus/
+          if-no-files-found: warn
+          retention-days: 14
+
   # Add future platform build jobs to needs. Publishes whichever legs succeeded,
   # so one failed or unscheduled runner does not hold back the rest.
   publish:

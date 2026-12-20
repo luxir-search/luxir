@@ -136,6 +136,11 @@ suite (`test/cache/standalone/build.sh`, plain g++ in the amd64 dependency
 image), which `luxir_test` does not include. Publishing does not wait for it;
 a failure marks the run without holding back the assets.
 
+Likewise, a `fuzz` job (`tools/nightly-fuzz`) runs every libFuzzer target for
+a bounded time on top of the amd64 dependency image and carries its corpus
+between nights as an artifact; see [Fuzzing](fuzzing.md#nightly). Its
+artifacts are named `fuzz-*`, so publish never gathers them.
+
 Every (platform, preset) leg must build and package successfully or nothing is published and
 the previous nightly remains intact. Assets are uploaded to a staging draft
 before replacing the previous release and moving the `nightly` tag. GitHub

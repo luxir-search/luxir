@@ -55,6 +55,30 @@ the file alone, and once it is fixed, add a minimized copy
 (`-minimize_crash=1 -runs=10000`) to `fuzz/corpus/<target>/` so the replay
 keeps checking it.
 
+## Nightly
+
+The `fuzz` job of the `Nightly binaries` workflow runs `tools/nightly-fuzz`.
+It builds clang-18 and the clang-asan dependencies into a local image on top
+of the amd64 dependency image, builds every `fuzz_<target>` with the
+`clang-fuzz` preset, and runs each target for `FUZZ_SECONDS` (600), one per
+CPU. Each target starts from `fuzz/corpus/<target>/` plus the previous night's
+corpus, and its corpus is minimized (`-merge=1`) before upload, so coverage
+carries over from night to night. Two artifacts result:
+
+- `fuzz-corpus`: the minimized corpus per target (30 days), the next night's seeds.
+- `fuzz-results`: `crashes/<target>/` (crash, leak, timeout and oom inputs),
+  the fuzzer, image, configure and build logs, and the `fuzz.md` summary that
+  also goes to the job summary (14 days).
+
+Any finding fails the job. Publishing the nightly binaries does not wait for
+it. To reproduce a finding, download `fuzz-results` and pass the input alone
+to the target, as above. The same script runs locally on x86-64 Linux with
+Docker and `LUXIR_DEV_IMAGE` set to the amd64 dependency image:
+
+```bash
+tools/nightly-fuzz 60
+```
+
 ## Adding a target
 
 1. Add a `LUXIR_FUZZ_TARGET(name)` function to a file in `fuzz/targets/`.
