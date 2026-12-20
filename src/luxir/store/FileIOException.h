@@ -27,7 +27,13 @@ class FileSystemIOError : public FileIOException {
 public:
   const int errorNumber;
   FileSystemIOError(const std::string& message, int errorNumber)
-      : FileIOException(message), errorNumber(errorNumber) {}
+      : FileIOException(message), errorNumber(errorNumber) {
+    // A full disk passes once space is freed: say so, so clients retry.
+    if (errorNumber == ENOSPC || errorNumber == EDQUOT) {
+      kind = ErrorKind::UNAVAILABLE;
+      code = "disk_full";
+    }
+  }
 };
 
 bool isFileSpaceError(const std::exception_ptr& error);

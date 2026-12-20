@@ -8,6 +8,10 @@
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
+
+#include "luxir/store/FileIOException.h"
+#include "luxir/util/Uuid.h"
 #include "test/LuxirTest.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
@@ -405,4 +409,38 @@ TEST_F(UpdateErrorTest, mappedObjectFieldsKeepLastValuesAcrossChangingLayouts) {
     ASSERT_EQ(1u, docs.size());
     EXPECT_TRUE(containsDoc(docs, flatdoc("id", id)));
   }
+}
+
+// Below the free-disk floor, requests adding documents are refused with a
+// retryable error before anything is indexed; commits still run.
+TEST_F(UpdateErrorTest, documentsAreRefusedBelowTheFreeDiskFloor) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-disk-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  LuxirConfig config;
+  config.store.backend = "fs";
+  config.store.data_dir = path.string();
+  LuxirNode node(config);
+  CollectionHelper helper(node, "main");
+  ASSERT_TRUE(helper.index(flatdoc("id", "before")).success);
+  auto writer = helper.getIndexWriter();
+
+  writer->minFreeDiskBytes = UINT64_MAX;
+  auto refused = helper.index(flatdoc("id", "refused"));
+  EXPECT_FALSE(refused.success);
+  EXPECT_EQ(ErrorKind::UNAVAILABLE, refused.error_kind);
+  EXPECT_EQ("disk_full", refused.error_code);
+  CollectionHelper::UpdateBuilder commit;
+  commit.commit();
+  EXPECT_TRUE(helper.submit(commit).success);
+
+  writer->minFreeDiskBytes = 0;
+  EXPECT_TRUE(helper.index(flatdoc("id", "after"), UpdateMessage::COMMIT).success);
+  EXPECT_EQ(2, helper.collection().getReaderManager().getReader()->liveDocs());
+
+  for (int error : {ENOSPC, EDQUOT}) {
+    auto info = classifyException(FileSystemIOError("write failed: /secret/path", error), ErrorKind::INTERNAL);
+    EXPECT_EQ(ErrorKind::UNAVAILABLE, info.kind);
+    EXPECT_EQ("disk_full", info.code);
+  }
+  EXPECT_EQ("internal", classifyException(FileSystemIOError("write failed", EIO), ErrorKind::INTERNAL).code);
 }

@@ -473,6 +473,11 @@ void LuxirConfig::addOptions(CLI::App& app) {
                  "Min idle-inverter size (MiB) to flush when over the shared indexing RAM cap")
       ->default_val(index.pressure_flush_floor_mb)
       ->check(CLI::PositiveNumber);
+  app.add_option("--indexing.min-free-disk-mb", index.min_free_disk_mb,
+                 "Refuse requests that add documents, with a retryable disk_full error, while the data "
+                 "disk has less free space than this (MiB, 0 = no floor)")
+      ->default_val(index.min_free_disk_mb)
+      ->check(CLI::NonNegativeNumber);
   app.add_option("--indexing.parallel-update-chunk-docs", index.parallel_update_chunk_docs,
                  "Split an update request of at least twice this many docs into chunks indexed in "
                  "parallel (0 = never split)")

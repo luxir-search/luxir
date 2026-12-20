@@ -127,6 +127,9 @@ public:
 
   // Unknown backends claim nothing, which selects the conservative fallbacks.
   virtual Capabilities capabilities() const { return 0; }
+  // Bytes new files may still take on the local disk this directory writes to;
+  // nullopt when it writes to none or cannot tell.
+  virtual std::optional<uint64_t> availableBytes() const { return {}; }
   // Soft per-merge limit on physical output files, including the primary.
   virtual uint64_t preferredMergeOutputFiles() const { return UINT64_MAX; }
   // A positive upload age enables the writer's claim watch and idle flush deadline.

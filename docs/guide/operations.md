@@ -552,6 +552,17 @@ For a continuously refreshed copy with its own storage, use
 Followers own their local data directory and install verified snapshots without
 constructing an index writer.
 
+## Running out of disk
+
+A flush that runs out of disk can lose updates that were already acknowledged,
+so a writer on local disk stops taking documents before the disk fills. While
+the data disk has less than `indexing.min-free-disk-mb` free (default 512, 0
+disables the floor), requests that add documents answer `unavailable` with code
+`disk_full` and index nothing; retry them once space is freed. Deletes, commits
+and searches still run. A write that does hit a full disk or quota reports the
+same code. The floor is a margin, not a guarantee: keep it above what the
+flushes and merges in progress can write.
+
 ## Moving a collection
 
 Placement code moves a writer between nodes sharing one store with

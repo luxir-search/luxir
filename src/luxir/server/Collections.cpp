@@ -890,6 +890,7 @@ std::shared_ptr<Collection> Collections::initWriter(const CollectionId& name, st
   col->shard->iw->parallelUpdateMaxChunks = config.index.parallel_update_max_chunks;
   col->shard->iw->idFilterOptions = idFilterOptions(config.index);
   col->shard->iw->maxMergeWorkingSetBytes = config.index.max_merge_working_set_mb * 1024 * 1024;
+  col->shard->iw->minFreeDiskBytes = (uint64_t)config.index.min_free_disk_mb * 1024 * 1024;
   col->shard->iw->setMergeLimitDefaults(config.index.mergeLimitDefaults());
   if (col->shard->snapshots->snapshot()->id.incarnation != selected) throw std::runtime_error("Snapshot incarnation does not match catalog selection");
   if (creating) storage.activate(name.name, selected);

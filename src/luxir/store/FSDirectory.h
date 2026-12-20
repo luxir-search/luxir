@@ -282,6 +282,12 @@ private:
   }
 
 public:
+  std::optional<uint64_t> availableBytes() const override {
+    std::error_code error;
+    auto space = std::filesystem::space(basePath_, error);
+    if (error || space.available == (uintmax_t)-1) return {};
+    return space.available;
+  }
   Capabilities capabilities() const override {
     return HARD_LINK | ATOMIC_RENAME | DURABLE_SYNC | MEMORY_MAPPED | (identity.backend == "shared_fs" ? REMOTE : 0);
   }

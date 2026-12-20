@@ -253,6 +253,9 @@ struct IndexConfig {
   // Resolved by LuxirConfig::resolveRamBudgets().
   int64_t max_ram_mb = -1;
   int64_t pressure_flush_floor_mb = 4;           // min idle-inverter size to shed when over the shared cap
+  // Requests adding documents are refused while the data disk has less free
+  // than this (MiB, 0 = no floor).
+  int64_t min_free_disk_mb = 512;
   // Intra-request parallelism: a large update message is split into chunks of at
   // least this many docs indexed in parallel, at most parallel_update_max_chunks.
   // See IndexWriter::parallelUpdateChunkDocs.  0 disables splitting.

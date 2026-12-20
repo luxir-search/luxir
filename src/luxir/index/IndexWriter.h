@@ -801,6 +801,9 @@ public:
   // this; 0 uses the whole indexing RAM budget, and an uncapped budget leaves
   // it unlimited. A client force merge is warned about, not trimmed.
   int64_t maxMergeWorkingSetBytes = 0;
+  // Free space on the data disk below which requests adding documents are
+  // refused (0 = no floor).
+  uint64_t minFreeDiskBytes = 0;
   // Replay merges whose term ord maps reach this many bytes write them to
   // node-local scratch files (ScratchFile) and map them, rather than holding
   // every source's map on the heap. Debug builds spill every replay merge.
@@ -915,6 +918,8 @@ private:
   void autoCommitTimerFired();
   void autoCommitFinished();
 
+  void checkFreeDisk() const;
+
   void startUpdateBody(UpdateMessage& msg) {
     // Rejection must come before the sequence numbers are assigned: they must stay
     // dense for the sequencer nodes. Merge continuations belong to already
@@ -929,6 +934,9 @@ private:
     if (msg.fromRequest && admissionStopped()) {
       throw ReadOnlyError("collection no longer accepts updates on this node");
     }
+    // Before anything is indexed: a flush that runs out of disk can lose
+    // updates already acknowledged. Deletes and commits still run.
+    if (msg.fromRequest && msg.addsDocuments()) checkFreeDisk();
     msg.schema = lastSnapshot.load()->schema;
     // Sequences must start at 0 for the sequencer nodes.
     msg.updateVersion = updateNumber.fetch_add(1, std::memory_order_relaxed) + 1;

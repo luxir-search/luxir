@@ -3062,6 +3062,15 @@ void IndexWriter::markRetirableLocked() {
   retirableThrough = frontier;
 }
 
+void IndexWriter::checkFreeDisk() const {
+  if (!minFreeDiskBytes) return;
+  auto available = dir.availableBytes();
+  if (!available || *available >= minFreeDiskBytes) return;
+  throw ApiError(ErrorKind::UNAVAILABLE, "disk_full", std::format(
+      "not accepting documents: {} MiB free on the data disk, below the {} MiB floor",
+      *available >> 20, minFreeDiskBytes >> 20));
+}
+
 void IndexWriter::deletePassFinished(bool succeeded) {
   uint64_t prepared;
   {
