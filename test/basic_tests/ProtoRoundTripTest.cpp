@@ -182,6 +182,10 @@ void fillMessage(M& m, std::pmr::memory_resource& mr, int depth) {
     items[0] = 1;
     items[1] = 2;
     m.selected = selected;
+  } else if constexpr (std::is_same_v<M, P::SortSpec>) {
+    P::Val* missing = B::allocMessage<P::Val>(mr);
+    missing->kind = std::string_view("_first");
+    m.missing = missing;
   } else if constexpr (std::is_same_v<M, P::QueryFacet>) {
     for (size_t i = 0; i < m.buckets.size(); i++) {
       const_cast<P::QueryBucket&>(m.buckets[i]).name =

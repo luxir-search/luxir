@@ -9,7 +9,21 @@ namespace luxir {
 
 void resolveMetricGroupOrder(TopDocsReq& op) {
   auto* plan = arenaCreate<MetricGroupPlan>(op.req.arena);
+  // Group best members keep one comparator slot per group; a string missing
+  // literal needs per-segment ords and a term copy per slot, which this
+  // exhaustive fold does not account for.
+  for (const auto& clause : op.sortPlan.clauses) {
+    if (clause.getKind() == SortClause::COLUMN && clause.getSortField().getMissingString()) {
+      throw RequestError("sort '" + clause.getSortField().getFieldName()
+          + "': a string missing literal is not supported with collapse.sort; use "
+          "\"_first\" or \"_last\"");
+    }
+  }
   for (const auto& clause : op.topDocsProto.collapse->sort) {
+    if (clause.missing.has_value() || clause.mode != api::SortSpec_::SortMode::MODE_UNSET) {
+      throw RequestError("collapse.sort '" + std::string(clause.expr)
+          + "': sort mode and missing apply to document sorts, not metric sorts");
+    }
     auto found = op.groupOps.find(clause.expr);
     if (found == op.groupOps.end() || dynamic_cast<ExprStatsOp*>(found->second) == nullptr) {
       throw RequestError("collapse.sort '" + std::string(clause.expr)
@@ -51,8 +65,7 @@ std::vector<SortClause> memberClauses(const TopDocsReq& op) {
     if ((FieldType::storage(type.type()) == FieldType::Storage::TERMS) && type.indexed()) {
       // Exhaustive folds retain all groups. Global ords bound each slot's
       // storage without retaining a copy of every best member's term.
-      clause = SortClause(SortField(field.getFieldName(), type, field.getOrder(),
-          field.getMissingValue(), StringSortMode::GLOBAL));
+      clause = SortClause(field.withStringSortMode(StringSortMode::GLOBAL));
     }
   }
   return result;

@@ -96,8 +96,10 @@ void sortValues(const SortPlan* sort, IndexReader& reader, std::span<const segdo
         auto& fieldType = const_cast<FieldType&>(field.getFieldType());
         auto type = fieldType.type();
         // Multi-valued documents report the value they ranked by: the
-        // smallest ascending, the largest descending.
-        bool maximum = field.isReversed();
+        // clause's mode pick (min ascending, max descending by default).
+        // A document without a value stays null even when the clause has a
+        // missing literal, which only places it in the ordering.
+        bool maximum = field.getPick() == FieldComparator::MultiPick::MAX;
         if (FieldType::isNumericColumn(type)) {
           if (!info.numberColumn()) break;
           IntColReader column(segment.postingsReader(), info);

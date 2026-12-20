@@ -4439,7 +4439,7 @@ TEST_F(SortCollectorTest, visitOrderPlacesSegmentsWithoutKeysAtMissingEdge) {
     sortPlan.clauses = columnPlan(sortField);
     auto keys = TopDocsReq::fieldSortSegmentKeys(*reader, sortPlan, envelope);
     return TopDocsReq::fieldSortVisitOrder(
-        keys, 10, TopDocsReq::fieldSortMissingFirst(sortPlan, envelope));
+        keys, 10, TopDocsReq::fieldSortMissingKey(sortPlan, envelope));
   };
   using Order = std::vector<int32_t>;
   EXPECT_EQ((Order{1, 2, 0}), order(FieldComparator::MISSING_FIRST, {}));

@@ -123,7 +123,10 @@ namespace Collapse_ { enum class MissingPolicy { EXPAND = 0, GROUP = 1, DROP = 2
 namespace FieldFacet_ { enum class CountUnit { DOCS = 0, GROUPS = 1 }; }
 namespace RangeFacet_ { enum class Bounds { EXPLICIT = 0, DATA = 1 }; }
 namespace GroupComponent_ { enum class Type { STRING = 0, ID = 1, INT = 2, DATE = 3, BOOLEAN = 4, DECIMAL = 5, IP = 6 }; }
-namespace SortSpec_ { enum class SortDir { UNKNOWN = 0, ASC = 1, DESC = 2 }; }
+namespace SortSpec_ {
+enum class SortDir { UNKNOWN = 0, ASC = 1, DESC = 2 };
+enum class SortMode { MODE_UNSET = 0, MIN = 1, MAX = 2, SUM = 3, AVG = 4, MEDIAN = 5 };
+}
 namespace RangeQuery_ {
 enum class Relation { INTERSECTS = 0, CONTAINS = 1, WITHIN = 2 };
 BOOST_DESCRIBE_ENUM(Relation, INTERSECTS, CONTAINS, WITHIN)
@@ -198,9 +201,12 @@ struct CalendarGap {
 };
 struct SortSpec {
   using SortDir = luxir::api::SortSpec_::SortDir;
+  using SortMode = luxir::api::SortSpec_::SortMode;
   std::string_view expr;
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> vars;
+  ::hpp_proto::optional_indirect_view<Val> missing;
   SortDir dir = SortDir::UNKNOWN;
+  SortMode mode = SortMode::MODE_UNSET;
 };
 struct ExistsQuery { std::string_view field; };
 struct PrefixQuery {

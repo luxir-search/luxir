@@ -431,6 +431,11 @@ protected:
     bool decided = false;
     for (size_t i = 0; i < fieldFacet.sort.size(); i++) {
       const auto& sort = fieldFacet.sort[i];
+      if (sort.missing.has_value()
+          || sort.mode != luxir::api::SortSpec_::SortMode::MODE_UNSET) {
+        throw RequestError("facet '" + std::string(facetName)
+            + "': sort mode and missing apply to document sorts, not bucket sorts");
+      }
       for (size_t j = 0; j < i; j++) {
         if (fieldFacet.sort[j].expr == sort.expr) {
           throw RequestError("facet '" + std::string(facetName)

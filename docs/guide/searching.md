@@ -779,8 +779,8 @@ POST /collections/books/_search
 `sort` takes one clause or a list of clauses, so `["category_s", "year_i desc"]`
 sorts by category and then by year within it. A clause is a string, `expr`,
 `expr asc`, or `expr desc`, or an object with the same `expr` and `dir` plus a
-`vars` map for `$name` values. The expression is a bare field name or a
-numeric value expression:
+`vars` map for `$name` values and the `missing` and `mode` options below. The
+expression is a bare field name or a numeric value expression:
 
 ```json
 {
@@ -792,8 +792,47 @@ An omitted direction is descending for `score` (also spelled `_score_`) and
 ascending for everything else. `_docid_` sorts by reader-local
 `(segment, docid)` order, and after all explicit keys tie, that order is the
 final deterministic tiebreak. Documents missing the sort value sort last under
-both directions. Responses and `?explain=request` show the canonical
-list-of-objects form.
+both directions unless the clause sets `missing`. Responses and
+`?explain=request` show the canonical list-of-objects form.
+
+### Missing values and multi-valued fields
+
+Sort clause objects accept the Elasticsearch `missing` and `mode` options:
+
+```json
+{
+  "sort": [
+    {"field": "price_i", "dir": "asc", "missing": "_first"},
+    {"field": "sizes_is", "dir": "desc", "mode": "avg", "missing": 0}
+  ]
+}
+```
+
+| Option | Values |
+|---|---|
+| `missing` | `"_last"` (default) or `"_first"` places documents without a sort value at that end under either direction. Any other value is a literal those documents sort as, coerced like a query literal: a number for numeric fields and expressions, an ISO-8601 string or epoch millis for DATE fields, an address for IP fields, and a string for STRING and ID fields. A literal ties with documents holding the same value; index order breaks the tie. |
+| `mode` | Which value of a multi-valued field keys the document: `min`, `max`, `sum`, `avg`, or `median`. Unset is `min` ascending and `max` descending. |
+
+`sum`, `avg`, and `median` require a numeric or DATE value (`sum` rejects
+DATE); on a STRING or ID field they are a request error. `median` of an even
+count is the mean of the two middle values, and `avg` and `median` sort as
+doubles. A missing or empty array is missing for every mode. A mode applies to
+a single-valued field as a no-op, and an array-valued expression such as
+`sizes_is * 2` takes a mode the way a bare field does; a scalar expression
+ignores it. `score` and `_docid_` have one value per document and reject both
+options. A `min` or `max` mode keeps the direct column sort; `sum`, `avg`, and
+`median` over a multi-valued field sort through the expression path, exactly
+as `sum(sizes_is)` would. A STRING literal is compared as written, without the
+field's normalizer. Facet bucket sorts and `collapse.sort` metric orders reject
+both options. A `missing` literal on an expression whose value is a DATE or
+DECIMAL (for example `when_dt + 1` or `max(price, price)` on a DECIMAL `price`)
+is a request error; use
+`"_first"` or `"_last"` there, or sort the bare field. A request that sets
+`collapse.sort` rejects a STRING or ID `missing` literal in its document sort,
+because each group's best member would retain a copy of the term; numeric
+literals and `"_first"`/`"_last"` work there. A collapse group's `_group_.rank` value
+and a document's `_sort_` value for a sort key are null when the document has
+no value for it, even when the clause sets a `missing` literal.
 
 ### Sort expressions in detail
 
@@ -834,7 +873,7 @@ to its following value. The function spellings remain available:
   queries use.
 - Decay functions `gauss_decay`, `exp_decay`, and `linear_decay` (see
   [Decay functions](#decay-functions)).
-- Multi-valued reducers: `min`, `max`, `avg`, `sum`, and `count`. Missing or
+- Multi-valued reducers: `min`, `max`, `avg`, `sum`, `median`, and `count`. Missing or
   empty arrays reduce to missing except for `count`, which returns zero (and
   one or zero for a present or missing scalar). `count` also takes STRING, ID
   and GEO_POINT fields; for STRING and ID, indexed or column-only, it counts a
@@ -865,8 +904,11 @@ No descendant values means missing (`count` returns zero). Names stay relative
 to the view, and upward names are not accepted in expressions. See
 [Reducers over child values](nested.md#reducers-over-child-values).
 
-Multi-valued field sorting and per-document reducers follow the field's
-[multi-valued mode](schema.md#multi-valued-modes).
+A bare multi-valued field sorts by its smallest value ascending and its
+largest value descending unless the clause sets `mode`. Multi-valued field
+sorting and per-document reducers follow the field's
+[multi-valued mode](schema.md#multi-valued-modes): a set reads either edge
+directly, while an array scans each document's values.
 
 Integer-only addition, subtraction, and multiplication stay int64; a double
 operand promotes that operation to double, and division always returns double.
@@ -991,9 +1033,12 @@ and is a column except under `rows`. `_sort_`, returned only when named in
 `fields`, is each document's values under the list's `sort`: an array with
 one value per clause (the score alone for a list ranked by score, a fused
 list included), so a client can inspect or page by the keys. A document
-without a value for a clause has `null` there, a multi-valued field gives the
-value the document ranked by (the smallest ascending, the largest
-descending), and dates and other typed values render as in `_group_.rank`.
+without a value for a clause has `null` there, even when the clause sets a
+`missing` literal (the literal only places the document in the order). A
+multi-valued field gives the value the document ranked by: the clause's
+`mode` (`min`, `max`, or the `sum`, `avg`, or `median` it reduced to), by
+default the smallest ascending and the largest descending. Dates and other
+typed values render as in `_group_.rank`.
 Under collapse it is the returned head's values under the list sort, so with
 a `head_sort` it can differ from the group's `_group_.rank`. A row
 operation's documents report their own list's sort. Ancestor and child
