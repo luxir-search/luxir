@@ -78,7 +78,8 @@ std::optional<IncarnationState> IncarnationState::claim(Directory& dir, const In
 }
 
 IncarnationState::Advance IncarnationState::advance(Directory& dir, std::string_view tip,
-                                                      const std::function<void()>& lostOwner) {
+                                                      const std::function<void()>& lostOwner, bool resumed) {
+  outcomeUnknown = false;
   auto next = value;
   increment(next.rev);
   next.tip = tip;
@@ -107,7 +108,7 @@ IncarnationState::Advance IncarnationState::advance(Directory& dir, std::string_
         applied = dir.publishFile("STATE", payload, condition);
         refused = !applied;
       } catch (const PublicationNotApplied&) {
-        if (rounds == 0) return {std::current_exception()};
+        if (rounds == 0 && !resumed) return {std::current_exception()};
         // An earlier attempt may still install the candidate.
         recordFailure("publish STATE");
       } catch (const PublicationNotDurable& e) {
@@ -156,7 +157,12 @@ IncarnationState::Advance IncarnationState::advance(Directory& dir, std::string_
     }
 
     auto delay = dir.publicationRetryDelay(rounds);
-    if (!delay) failClosed();
+    if (!delay) {
+      // Only an unknown outcome reaches here: every settling observation
+      // returned or threw above.
+      outcomeUnknown = true;
+      failClosed();
+    }
     LOG_WARN("STATE swap for '{}' entering recovery round {} after {} failed: {}",
         next.tip, rounds + 1, operation, failureMessage(lastFailure));
     if (delay->count() > 0) std::this_thread::sleep_for(*delay);

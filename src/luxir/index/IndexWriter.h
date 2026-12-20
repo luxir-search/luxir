@@ -450,6 +450,28 @@ public:
   // indexMutex; commit/merge pipeline reads follow their existing ownership.
   std::vector<PublishedOverlay> currentSegmentOverlays_;
 
+  // What a durable manifest candidate needs to become this writer's published
+  // state once STATE names it (installPublication, then retirePublication).
+  struct CandidatePublication {
+    std::shared_ptr<const CommitSnapshot> snapshot;
+    std::shared_ptr<const CommitSnapshot> previous;
+    std::optional<StoredDictionaryRegistry::SchemaState> dictionarySlots;
+    std::vector<uint64_t> segmentIds;
+    std::vector<AuxInfo> auxIndexes;
+    std::vector<PublishedOverlay> overlays;
+    boost::unordered_flat_set<std::string> retainedFiles;
+    std::string tip;
+    std::string reason;  // why its STATE swap is unresolved
+  };
+  // A candidate whose STATE swap gave up with the outcome unknown
+  // (IncarnationState::outcomeUnknown): STATE may name it or its predecessor,
+  // and a request still in flight may install it later. Until a resumed swap
+  // settles it, no other manifest is published (publish() refuses) and no
+  // file is retired (tryDeleteSegments waits), so both candidates stay
+  // complete; the writer keeps indexing and serving its last published
+  // snapshot. publicationMutex.
+  std::optional<CandidatePublication> unresolvedPublication;
+
   std::optional<MergeFailureInfo> lastMergeFailure;
 
   // Concrete vector overlay names ("vec.<field>") that have been explicitly
@@ -740,6 +762,13 @@ public:
 
   std::shared_ptr<const std::string> getFailureReason() const {
     return failed.load(std::memory_order_acquire) ? failureReason : nullptr;
+  }
+
+  // Why the last commit's STATE swap is still unresolved (see
+  // unresolvedPublication), or empty. Commits fail until it resolves.
+  std::string unresolvedPublicationReason() {
+    std::lock_guard lock(publicationMutex);
+    return unresolvedPublication ? unresolvedPublication->reason : std::string();
   }
 
   // An external check found a committed file damaged (Collection::fail): no
@@ -1062,6 +1091,17 @@ private:
   // Caller holds publicationMutex. A supplied schema is copied before assigning history.
   void publish(api::IndexInfo& info, std::pmr::memory_resource& arena,
                std::shared_ptr<Schema> schema = {});
+  // Caller holds publicationMutex; info is candidate.snapshot's manifest.
+  void installPublication(CandidatePublication& candidate, const api::IndexInfo& info, bool ownsState = true);
+  void retirePublication(const CandidatePublication& candidate, uint64_t indexGen) noexcept;
+  // Caller holds publicationMutex. Fails this writer for good after a
+  // publication left STATE in a state it cannot continue from.
+  void failPublicationLocked(const std::exception_ptr& cause);
+  // Caller holds publicationMutex. Settles unresolvedPublication, if any,
+  // before a publication is assembled: installs it when STATE names it, and
+  // throws (leaving it unresolved, or failing the writer when that is
+  // final) otherwise.
+  void resolvePublicationLocked();
   uint64_t writeIndexInfoFile(std::span<SegInfo*> segs, CommitInfo& commitInfo,
                               std::span<AuxInfo> auxIndexes);
   std::vector<AuxInfo> buildAuxIndexes(const UpdateMessage& msg,
