@@ -42,6 +42,7 @@ fi
 conformance=""
 if [ -n "${GTEST:-}" ] && want conformance; then
   # The suite derives from LuxirTest, which drags in the engine. A stand-in with the names it needs:
+  # scope_guard (the real header includes luxir_util.h, which needs xxhash),
   # the fixture, and the per-thread allocation counter its no-allocation cases read, fed here by
   # operator new, which is where every allocation of the core goes.
   mkdir -p "$out/shim/test"
@@ -49,8 +50,16 @@ if [ -n "${GTEST:-}" ] && want conformance; then
 #pragma once
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <gtest/gtest.h>
 namespace luxir {
+template <typename F>
+struct scope_guard {
+  F func;
+  scope_guard(F&& f) : func(std::forward<F>(f)) {}
+  ~scope_guard() { func(); }
+};
+template <typename F> scope_guard(F&&) -> scope_guard<F>;
 std::optional<uint64_t> threadAllocatedBytes();
 std::optional<uint64_t> threadDeallocatedBytes();
 namespace memtrack {
