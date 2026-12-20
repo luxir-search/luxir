@@ -295,7 +295,7 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
       if (rule->fault == RESPONSE) {
         if (!request.starts_with("HEAD ")) reply.body() = rule->body;
         if (!rule->region.empty()) reply.set("x-amz-bucket-region", rule->region);
-        for (const auto& [name, value] : rule->headers) reply.set(name, value);
+        for (const auto& [name, value] : rule->headers) reply.insert(name, value);
       }
       reply.prepare_payload();
       if (rule->truncated) {

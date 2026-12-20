@@ -261,11 +261,15 @@ These apply to S3 readers, the direct writer and bucket sync on Amazon S3.
 They follow the AWS documentation linked below.
 
 - **Bucket and endpoint.** Use a dedicated general purpose bucket, not a
-  directory bucket, and a prefix that only Luxir writes. Use the regional
-  HTTPS endpoint of the bucket's region, which is the default when
-  `s3.endpoint` is unset, and set `s3.region` explicitly: it defaults to
-  `us-east-1` and `AWS_REGION` is not read. Redirects to another region are
-  not followed.
+  directory bucket, and a prefix that only Luxir writes. Set `s3.region`
+  (bucket sync `region`) to the bucket's region: it defaults to `us-east-1`
+  and `AWS_REGION` is not read. Leave `s3.endpoint` (bucket sync `endpoint`)
+  unset for the regional HTTPS endpoint, or set the matching regional
+  origin. Luxir does not follow redirects: one ends the request with a
+  configuration error that names the bucket's region when S3 reports it. If
+  the settings already match a newly created bucket, retry once its DNS name
+  has propagated.
+  [Amazon S3 request routing](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/UsingRouting.html)
 - **Key length.** There are two limits. The configured prefix (`s3.prefix`)
   can be at most 496 bytes, which leaves room for the longest collection
   name and a 255-byte file name. The complete key including the prefix can

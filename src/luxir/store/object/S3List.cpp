@@ -208,11 +208,17 @@ struct Checked {
   bool text = true;          // The content holds no element.
 };
 
+struct CheckedError {
+  Checked code;
+  Checked region;
+  bool duplicateRegion = false; // Discard the hint without invalidating the Code.
+};
+
 // Takes one element from the front of `xml`, as plain XML: tags with names and quoted attributes, each start
 // tag closed by its end tag in order, character data with references between them. A comment, a CDATA
 // section, a processing instruction and nesting past a few levels are refused, which no field that S3 writes
-// in an Error needs. With `code`, a child named Code is stored there, and a second one is refused.
-bool checkedElement(std::string_view& xml, int depth, Checked& element, Checked* code = nullptr) {
+// in an Error needs. With `fields`, capture direct Error children and refuse a second Code.
+bool checkedElement(std::string_view& xml, int depth, Checked& element, CheckedError* fields = nullptr) {
   if (depth > 4 || !xml.starts_with('<')) return false;
   xml.remove_prefix(1);
   element = {};
@@ -241,9 +247,12 @@ bool checkedElement(std::string_view& xml, int depth, Checked& element, Checked*
     Checked child;
     if (!checkedElement(xml, depth + 1, child)) return false;
     element.text = false;
-    if (code && child.name == "Code") {
-      if (!code->name.empty()) return false;
-      *code = child;
+    if (fields && child.name == "Code") {
+      if (!fields->code.name.empty()) return false;
+      fields->code = child;
+    } else if (fields && child.name == "Region") {
+      fields->duplicateRegion |= !fields->region.name.empty();
+      fields->region = child;
     }
   }
   element.content = std::string_view(begin, (size_t)(xml.data() - begin));
@@ -355,17 +364,20 @@ std::string_view errorCode(std::string_view xml) {
   return {};
 }
 
-std::string_view wholeErrorCode(std::string_view xml) noexcept {
+ErrorFields wholeError(std::string_view xml) noexcept {
   xml = trim(xml);
   if (!takeDeclaration(xml)) return {};
   skipSpace(xml);
   Checked root;
-  Checked code;
-  if (!checkedElement(xml, 0, root, &code) || root.name != "Error" || !trim(xml).empty()) return {};
-  auto text = trim(code.content);
-  // A code is a plain word. One that is written with references is not looked up.
-  if (code.name.empty() || !code.text || text.contains('&')) return {};
-  return text;
+  CheckedError fields;
+  if (!checkedElement(xml, 0, root, &fields) || root.name != "Error" || !trim(xml).empty()) return {};
+  auto plain = [](const Checked& field) {
+    auto text = trim(field.content);
+    return field.text && !text.contains('&') ? text : std::string_view();
+  };
+  auto code = plain(fields.code);
+  if (code.empty()) return {};
+  return {code, fields.duplicateRegion ? std::string_view() : plain(fields.region)};
 }
 
 } // namespace luxir::s3

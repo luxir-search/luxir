@@ -59,6 +59,14 @@ bool dnsName(std::string_view text, bool dotted) {
   });
 }
 
+constexpr size_t kRegionHintBytes = 64;
+
+bool validRegionHint(std::string_view value) {
+  return value.size() <= kRegionHintBytes && dnsName(value, false);
+}
+
+bool redirectStatus(long status) { return status >= 300 && status < 400; }
+
 void validateNamesAndLimits(const S3Options& options) {
   if (!dnsName(options.bucket, true) || !dnsName(options.region, false)) {
     throw ObjectStoreError(Kind::CONFIGURATION, "invalid S3 bucket or region");
@@ -415,7 +423,8 @@ struct S3ObjectStore::State {
     std::string checksumType;
     std::string errorBody;              // Only the first kErrorBodyBytes from an HTTP error.
     uint64_t errorDropped = 0;          // Bytes of that body past them, which nothing has looked at.
-    std::string bucketRegion;           // Retained only when safe to include in a redirect diagnostic.
+    Token<kRegionHintBytes> bucketRegion; // Validated x-amz-bucket-region, empty when repeated.
+    bool sawBucketRegion = false;        // Counts even an invalid or empty header toward duplication.
     Token<64> requestId;                // x-amz-request-id and x-amz-id-2, each kept only as a bounded token.
     Token<128> extendedId;
     Millis retryAfter = Millis(0);      // The longer of a valid Retry-After and x-amz-retry-after.
@@ -469,7 +478,8 @@ struct S3ObjectStore::State {
         checksumType.clear();
         errorBody.clear();
         errorDropped = 0;
-        bucketRegion.clear();
+        bucketRegion.size = 0;
+        sawBucketRegion = false;
         requestId.size = 0;
         extendedId.size = 0;
         retryAfter = Millis(0);
@@ -492,8 +502,9 @@ struct S3ObjectStore::State {
         if (colon == line.npos) return line.size();
         auto name = line.substr(0, colon);
         auto value = trimHeader(line.substr(colon + 1));
-        if (status == 301 && headerIs(name, "x-amz-bucket-region") && diagnosticToken(value, "-")) {
-          bucketRegion = value;
+        if ((redirectStatus(status) || status == 400) && headerIs(name, "x-amz-bucket-region")) {
+          if (std::exchange(sawBucketRegion, true)) bucketRegion.size = 0;
+          else if (validRegionHint(value)) bucketRegion.set(value);
         }
         if (headerIs(name, "x-amz-request-id") && diagnosticToken(value, "-", requestId.text.size())) requestId.set(value);
         if (headerIs(name, "x-amz-id-2") && diagnosticToken(value, "+/=", extendedId.text.size())) extendedId.set(value);
@@ -1023,7 +1034,8 @@ struct S3ObjectStore::State {
       if (!diagnosticToken(s3Code, ".")) s3Code = {};  // AWS KMS codes are dotted.
       // The one reading that a refusal is acted on by: a whole Error document, all of which was kept, naming
       // one Code. Where there is one, its code is the code, however the lenient reading fared.
-      auto wholeCode = embeddedError || !attempt->errorDropped ? s3::wholeErrorCode(errorDocument) : std::string_view();
+      auto whole = embeddedError || !attempt->errorDropped ? s3::wholeError(errorDocument) : s3::ErrorFields{};
+      auto wholeCode = whole.code;
       bool wholeError = diagnosticToken(wholeCode, ".");
       if (wholeError) s3Code = wholeCode;
       record(s3Code);
@@ -1042,12 +1054,25 @@ struct S3ObjectStore::State {
         request.lastFailure->kind = status == 412 ? Kind::VERSION_CHANGED : Kind::DAMAGED;
         request.lastFailure->status = (uint16_t)status;
       }
+      bool redirect = headers && redirectStatus(status);
       auto statusDetail = [&] {
         auto result = std::to_string(status);
         if (!s3Code.empty()) result += ' ' + std::string(s3Code);
-        if (!attempt->bucketRegion.empty()) result += " (region " + attempt->bucketRegion + ')';
-        return result + ids();
+        result += ids();
+        auto reported = attempt->bucketRegion.view();
+        if (status == 400 && reported.empty() && wholeCode == "AuthorizationHeaderMalformed" && validRegionHint(whole.region)) {
+          reported = whole.region;
+        }
+        if (redirect || (status == 400 && (!reported.empty() || s3Code == "IncorrectEndpoint" ||
+                                          s3Code == "IllegalLocationConstraintException"))) {
+          result += redirect ? ": redirect not followed. " : ". ";
+          result += "Check regional endpoint and signing region (configured " + options.region;
+          if (!reported.empty()) result += ", reported " + std::string(reported);
+          result += ')';
+        }
+        return result;
       };
+      if (redirect) throw failure(Kind::CONFIGURATION, request, statusDetail());
       // S3 rejected the token that signed this attempt, which says nothing against the request, and a source
       // that renews credentials can give others. Only a whole Error document is acted on. A HEAD has no body
       // and so no code, and a signature or clock error names another one.

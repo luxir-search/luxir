@@ -11,6 +11,7 @@
 #include "luxir/store/StorageReadError.h"
 #include "luxir/store/StorageRegistry.h"
 #include "luxir/store/cache/CacheDirFactory.h"
+#include "luxir/store/object/S3List.h"
 #include "luxir/store/object/S3ObjectStore.h"
 #include "luxir/store/object/Crc64Nvme.h"
 #include "luxir/store/object/ObjectDirectory.h"
@@ -795,20 +796,53 @@ TEST(S3ObjectStoreTest, AQueuedReadWhoseReaderStoppedWaitingIsNotSent) {
 }
 
 TEST(S3ObjectStoreTest, RedirectNamesBucketAndKeyWithoutFollowingOrLeakingHeaders) {
-  S3FaultProxy proxy;
-  proxy.next(S3FaultProxy::REDIRECT);
-  auto options = protocolOptions(proxy.endpoint());
-  S3ObjectStore store(options, std::make_shared<TestCredentials>());
+  S3FaultProxy proxy, target;
+  S3ObjectStore store(protocolOptions(proxy.endpoint()), std::make_shared<TestCredentials>());
+  auto redirect = [&] {
+    proxy.respond(307, "<Error><Code>TemporaryRedirect</Code><Endpoint>private-xml-endpoint</Endpoint>"
+                       "<Message>private-message</Message></Error>", "us-west-2", false,
+                  {{"Location", target.endpoint() + "/private-location"}, {"x-amz-request-id", "REDIRECT"}});
+  };
+  constexpr auto expected = "S3 307 TemporaryRedirect (request id REDIRECT): redirect not followed. "
+      "Check regional endpoint and signing region (configured us-east-1, reported us-west-2) (bucket example-bucket, key sample)";
+  redirect();
   std::array<char, length> bytes = {};
   auto error = get(store, sample, bytes.data()).get();
-  checkError(error, Kind::CONFIGURATION);
   ASSERT_TRUE(error);
-  try { std::rethrow_exception(error); }
-  catch (const ObjectStoreError& e) {
-    EXPECT_NE(std::string_view::npos, std::string_view(e.what()).find(options.bucket));
-    EXPECT_NE(std::string_view::npos, std::string_view(e.what()).find(sample));
+  EXPECT_EQ(expected, configurationError([&] { std::rethrow_exception(error); }));
+  EXPECT_EQ(1u, store.stats().attempts);
+  redirect();
+  EXPECT_EQ(expected, configurationError([&] { store.put(sample, {}, ObjectStore::Condition::createOnly()); }));
+  EXPECT_EQ(2u, store.stats().attempts);
+  redirect();
+  ObjectStore::Upload upload{std::string(sample), "upload-id"};
+  ObjectStore::Part part{1, "\"tag\"", 0};
+  EXPECT_EQ(expected, configurationError([&] { store.completeUpload(upload, std::span(&part, 1), {1, 0}); }));
+  EXPECT_EQ(3u, store.stats().attempts);
+  EXPECT_EQ(3u, proxy.requests());
+  EXPECT_EQ(0u, target.requests());
+  EXPECT_EQ(0u, store.stats().unknownWrites);
+}
+
+TEST(S3ObjectStoreTest, RedirectAfterAnUnansweredWritePreservesBothRecords) {
+  for (bool complete : {false, true}) {
+    S3FaultProxy proxy;
+    S3ObjectStore store(protocolOptions(proxy.endpoint()), std::make_shared<TestCredentials>());
+    proxy.next(S3FaultProxy::CLOSE_BEFORE_REPLY);
+    proxy.respond(307, "<Error><Code>TemporaryRedirect</Code></Error>", "us-west-2", false,
+                  {{"x-amz-request-id", "REDIRECT"}});
+    ObjectStore::Upload upload{std::string(sample), "upload-id"};
+    ObjectStore::Part part{1, "\"tag\"", 0};
+    auto result = complete ? store.completeUpload(upload, std::span(&part, 1), {1, 0})
+                           : store.put(sample, {}, ObjectStore::Condition::createOnly());
+    EXPECT_EQ(ObjectStore::Outcome::UNKNOWN, result.outcome);
+    ASSERT_TRUE(result.firstAmbiguous && result.lastFailure);
+    EXPECT_EQ(Kind::RETRY_EXHAUSTED, result.firstAmbiguous->kind);
+    EXPECT_EQ(0u, result.firstAmbiguous->status);
+    EXPECT_TRUE(result.firstAmbiguous->code.starts_with("Curl"));
+    EXPECT_EQ("configuration failure HTTP 307 TemporaryRedirect (request id REDIRECT)", result.lastFailure->describe());
+    EXPECT_EQ(2u, store.stats().attempts);
   }
-  EXPECT_EQ(1u, proxy.requests());
 }
 
 TEST(S3ObjectStoreTest, ReportsOnlySafeS3CodesAndClassifiesErrors) {
@@ -834,11 +868,13 @@ TEST(S3ObjectStoreTest, ReportsOnlySafeS3CodesAndClassifiesErrors) {
       message(400, "<Error><Code>ExpiredToken</Code></Error>", Kind::CONFIGURATION));
   EXPECT_EQ("S3 416 InvalidRange (bucket example-bucket, key sample)",
       message(416, "<Error><Code>InvalidRange</Code></Error>", Kind::DAMAGED));
-  EXPECT_EQ("S3 301 PermanentRedirect (region us-west-2) (bucket example-bucket, key sample)",
+  EXPECT_EQ("S3 301 PermanentRedirect: redirect not followed. "
+            "Check regional endpoint and signing region (configured us-east-1, reported us-west-2) (bucket example-bucket, key sample)",
       message(301, "<?xml version=\"1.0\"?><Error><Code>PermanentRedirect</Code></Error>",
           Kind::CONFIGURATION, "us-west-2"));
   for (auto code : {"bad/key", "invalid code"}) {
-    EXPECT_EQ("S3 301 (bucket example-bucket, key sample)",
+    EXPECT_EQ("S3 301: redirect not followed. "
+              "Check regional endpoint and signing region (configured us-east-1) (bucket example-bucket, key sample)",
         message(301, "<Error><Code>" + std::string(code) + "</Code></Error>", Kind::CONFIGURATION, "invalid.region"));
   }
   EXPECT_EQ("S3 400 (bucket example-bucket, key sample)",
@@ -873,6 +909,65 @@ TEST(S3ObjectStoreTest, ReportsOnlySafeS3CodesAndClassifiesErrors) {
   EXPECT_FALSE(store.getWhole(sample, 1));
   EXPECT_EQ(before.attempts + 3, store.stats().attempts);
   EXPECT_EQ(before.retries + 2, store.stats().retries);
+}
+
+TEST(S3ObjectStoreTest, RegionDiagnosticsUseOnlyValidatedHints) {
+  S3FaultProxy proxy;
+  S3ObjectStore store(protocolOptions(proxy.endpoint()), std::make_shared<TestCredentials>());
+  const std::string check(". Check regional endpoint and signing region (configured us-east-1");
+  const std::string key(" (bucket example-bucket, key sample)");
+  const std::string auth("S3 400 AuthorizationHeaderMalformed");
+  auto reported = [&](std::string_view region) { return check + ", reported " + std::string(region) + ')' + key; };
+  auto badAuth = [](std::string_view fields) {
+    return "<Error><Code>AuthorizationHeaderMalformed</Code>" + std::string(fields) + "</Error>";
+  };
+  auto error = [&](std::string body, std::string region = {}, S3FaultProxy::Headers headers = {}) {
+    proxy.respond(400, std::move(body), std::move(region), false, std::move(headers));
+    return configurationError([&] { store.getWhole(sample, 1); });
+  };
+
+  proxy.respond(400, "", "us-west-2", false, {{"x-amz-request-id", "HEAD400"}});
+  EXPECT_EQ("S3 400 (request id HEAD400)" + reported("us-west-2"),
+            configurationError([&] { store.probe(sample); }));
+  auto xmlRegion = badAuth("<Region> \tus-west-2\n </Region><Endpoint>private-endpoint</Endpoint>");
+  EXPECT_EQ(auth + reported("us-west-2"), error(xmlRegion));
+  EXPECT_EQ(auth + reported("eu-west-1"), error(xmlRegion, "eu-west-1"));
+  EXPECT_EQ(auth + reported("us-west-2"), error(xmlRegion, "invalid.region"));
+  EXPECT_EQ(auth + reported("us-west-2"), error(xmlRegion, std::string(65, 'x')));
+  S3FaultProxy::Headers duplicate = {{"x-amz-bucket-region", "us-east-2"}, {"X-Amz-Bucket-Region", "eu-west-1"}};
+  EXPECT_EQ(auth + reported("us-west-2"), error(xmlRegion, {}, duplicate));
+  EXPECT_EQ(auth + key, error(badAuth(""), {}, duplicate));
+  for (auto fields : {"", "<Region>EU-WEST-1</Region>", "<Region>us-west-2</Region><Region>us-west-2</Region>",
+                      "<Message><Region>us-west-2</Region></Message>"}) {
+    EXPECT_EQ(auth + key, error(badAuth(fields)));
+  }
+  EXPECT_EQ(auth + key, error("<Error><Code>AuthorizationHeaderMalformed</Code><Region>us-west-2</Region>"));
+  EXPECT_EQ(auth + key, error(xmlRegion + std::string(16 << 10, ' ')));
+  EXPECT_EQ("S3 400 ExpiredToken" + key, error("<Error><Code>ExpiredToken</Code><Region>us-west-2</Region></Error>"));
+  for (std::string_view code : {"IncorrectEndpoint", "IllegalLocationConstraintException"}) {
+    EXPECT_EQ("S3 400 " + std::string(code) + check + ')' + key,
+              error("<Error><Code>" + std::string(code) + "</Code></Error>"));
+  }
+}
+
+TEST(S3ObjectStoreTest, RetriesTruncatedRedirectsAsTransportFailures) {
+  S3FaultProxy proxy;
+  S3ObjectStore store(protocolOptions(proxy.endpoint()), std::make_shared<TestCredentials>());
+  proxy.respond(307, "<Error><Code>TemporaryRedirect</Code></Error>", "us-west-2", true);
+  proxy.respond(403, "<Error><Code>AccessDenied</Code></Error>");
+  EXPECT_EQ("S3 403 AccessDenied (bucket example-bucket, key sample)",
+            configurationError([&] { store.getWhole(sample, 1); }));
+  EXPECT_EQ(2u, store.stats().attempts);
+}
+
+TEST(S3ListTest, InvalidRegionsDoNotInvalidateTheCodeOfAWholeError) {
+  for (std::string_view region : {"<Region>us-west-2</Region><Region/>", "<Region>us-west&#45;2</Region>",
+                                  "<Region><Part>us-west-2</Part></Region>"}) {
+    auto xml = "<Error><Code>ExpiredToken</Code>" + std::string(region) + "</Error>";
+    auto fields = s3::wholeError(xml);
+    EXPECT_EQ("ExpiredToken", fields.code);
+    EXPECT_TRUE(fields.region.empty());
+  }
 }
 
 TEST(S3ObjectStoreTest, KeysOverTheAwsLimitAreRefusedBeforeAnyRequest) {
