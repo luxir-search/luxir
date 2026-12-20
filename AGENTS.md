@@ -65,17 +65,17 @@ per-test/per-suite lines otherwise burn context on every green run.
 
 ```bash
 # Run all tests (iteration build)
-./build/gcc-debug/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+ctest --test-dir build/gcc-debug --output-on-failure
 
 # Run specific test suite
 ./build/gcc-debug/bin/luxir_test --gtest_filter="IndexWriterTest.*" --gtest_brief=1 --gtest_print_time=0
 
-# While iterating: build luxir_test and run only the suites relevant to the
+# While iterating: build and run only the suites relevant to the
 # change (test files that changed, include a changed header, or are named after
 # a changed source; diffed against origin/main). Run the whole suite before
 # committing.
 tools/affected-tests --run
-tools/affected-tests            # just print the --gtest_filter
+tools/affected-tests            # just print the filters
 tools/affected-tests --list     # just list the selected test files
 
 # Run benchmarks (NOTE: builds production-scale corpora - slow setup, use
@@ -91,7 +91,7 @@ tools/affected-tests --list     # just list the selected test files
 ./build/gcc-release/bin/luxir_test --bench --benchmark_filter='-BM_Vector'
 
 # Run the same suite under ASan before committing
-./build/gcc-debug-asan/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+ctest --test-dir build/gcc-debug-asan --output-on-failure
 ```
 
 The object store tests skip unless a local S3 server is configured. Start one
@@ -101,9 +101,12 @@ and stop it:
 ```bash
 T=$(mktemp -d); tools/s3-test-server start $T > $T.env    # or: start $T rustfs
 # HTTPS with virtual-hosted addressing instead: start $T versitygw tls (or rustfs tls)
-(. $T.env; ./build/gcc-debug/bin/luxir_test --gtest_brief=1 --gtest_print_time=0)
+(. $T.env; ctest --test-dir build/gcc-debug --output-on-failure)
 tools/s3-test-server stop $T; rm -rf $T $T.env
 ```
+
+The Linux cache core suite also builds independently of the engine. See
+[Cache tests and benchmarks](docs/dev/build-setup.md#cache-tests-and-benchmarks).
 
 ## Code Conventions
 

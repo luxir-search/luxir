@@ -1,6 +1,6 @@
 #!/bin/sh
 # Runs the cache core measurements on a quiet machine. Usage: bench.sh <group> [repeats]
-#   BIN=dir       where build.sh put cache_core_bench (default /tmp/luxir-cache-standalone)
+#   BIN=dir       directory containing cache_core_bench (default build/cache-release/bin in this checkout)
 #   DATA=file     the harness data file: every 8-byte word holds its own offset (default data.bin)
 #   HARNESS=file  the pin protocol harness binary, for the same-day reference runs of group "harness"
 #   STEPS=list    for group "steps": label=binary=variant entries, each run in the gate's shape
@@ -10,8 +10,8 @@
 #                 cost against mmap; the env line records the CPU temperature around each run.
 #                 On the benchmark boxes pin the clock instead: sudo -n /usr/local/sbin/agent_do
 #                 benchmark_settings before a timing run, idle_settings after it
-# Build the bench with EXTRA="-O3 -march=native", the tree's release tier: the work phase is what the
-# cache's cost is measured against, and the default -O2 build makes it 16 percent slower.
+# Build the bench in Release with -DCMAKE_CXX_FLAGS=-march=native. The work phase is what the
+# cache's cost is measured against, and -O2 makes it 16 percent slower.
 #   BIG="0 1"     which shapes group "gate" runs: without and with the 1 GiB part
 # Groups:
 #   gate     the 5 percent gate and nothing else: mmap, the inline pin path and the seam, account on,
@@ -25,7 +25,8 @@
 #   churn    cold traffic beside the hot threads
 #   micro    single-thread floors
 #   harness  the 2026-11-28 harness, variant A
-bin=${BIN:-/tmp/luxir-cache-standalone}
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+bin=${BIN:-$root/build/cache-release/bin}
 data=${DATA:-data.bin}
 group=$1
 repeats=${2:-3}

@@ -23,8 +23,9 @@ else()
 endif()
 option(LUXIR_TEST_BENCHMARKS "Compile the benchmarks (test/bench) into luxir_test"
        ${_luxir_bench_default})
-# The cache core's own test and benchmark are standalone programs (test/cache/standalone/build.sh).
-list(FILTER Test_SOURCES EXCLUDE REGEX "/cache/standalone/")
+# The cache core test and benchmark link only the cache object library.
+list(FILTER Test_SOURCES EXCLUDE REGEX "/test/cache/")
+add_subdirectory(cache)
 # blas_lapack_test.cpp is a standalone program with its own main (below).
 list(FILTER Test_SOURCES EXCLUDE REGEX "/blas_lapack_test\\.cpp$")
 if(NOT LUXIR_TEST_BENCHMARKS)
@@ -145,6 +146,17 @@ if(LUXIR_TEST_X86)
   target_compile_options(ascii_scan_sse2_test PRIVATE -mno-avx512f -mno-avx2)
 endif()
 
+
+foreach(test_target IN ITEMS luxir_test response_allocation_failure_test fips_mode_test
+        decoded_successor_no_avx512_test decoded_successor_scalar_test ascii_scan_sse2_test)
+  if(TARGET ${test_target})
+    add_test(NAME ${test_target} COMMAND ${test_target} --gtest_brief=1 --gtest_print_time=0
+             WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+  endif()
+endforeach()
+if(TARGET blas_lapack_test)
+  add_test(NAME blas_lapack_test COMMAND blas_lapack_test)
+endif()
 
 # (luxir_smoke removed: it was migration scaffolding to run SmokeTest while luxir_test was
 # still on the protobuf API. luxir_test now compiles SmokeTest.cpp on the concrete luxir::api,

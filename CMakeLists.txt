@@ -496,6 +496,8 @@ elseif (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
   #add_link_options("/nodefaultlib:msvcrt")
 endif()
 
+add_subdirectory(src/luxir/store/cache)
+
 # Include protobuf/grpc generated *.pb.h files
 include_directories("${CMAKE_CURRENT_BINARY_DIR}")
 
@@ -506,9 +508,11 @@ include_directories("${CMAKE_CURRENT_BINARY_DIR}")
 # (test/CMakeLists.txt has had this for the same reason.)
 file(GLOB_RECURSE Proj_SOURCES CONFIGURE_DEPENDS src/*.cpp src/*.h)
 list(FILTER Proj_SOURCES EXCLUDE REGEX .*/main.cpp)
+list(REMOVE_ITEM Proj_SOURCES ${LUXIR_CACHE_CORE_SOURCES})
 
 include(cmake/BuildInfo.cmake)
 add_library(luxir_lib STATIC ${Proj_SOURCES} "${CMAKE_CURRENT_BINARY_DIR}/BuildInfo.cpp")
+target_link_libraries(luxir_lib PRIVATE luxir_cache_core)
 target_compile_definitions(luxir_lib PUBLIC
   # oneTBB preview API for task_arena::leave_policy (LuxirNode). Global so
   # every translation unit, and the precompiled headers that include
@@ -597,6 +601,7 @@ if(EXISTS "${LUXIR_FIPS_MODULE}")
 endif()
 
 add_subdirectory(protos)
+enable_testing()
 add_subdirectory(test)
 
 # Compiled-in plugins (docs/dev/plugins.md). LUXIR_PLUGIN_DIRS lists directories whose

@@ -77,9 +77,8 @@ jobs:
           if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
           retention-days: 14
 
-  # The cache core's standalone suite (test/cache/standalone) is not part of
-  # luxir_test. Built with plain g++ in the amd64 dependency image; publish does
-  # not wait for it, so a failure shows on the run without holding back assets.
+  # Run the isolated cache suite under ThreadSanitizer. Publishing proceeds
+  # independently of this job.
   cache-standalone:
     needs: plan
     if: needs.plan.outputs.build == 'true'
@@ -92,14 +91,20 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
-      - name: Build and run the standalone cache suite
+      - name: Build and run cache tests with ThreadSanitizer
         env:
           MATRIX: ${{ needs.plan.outputs.matrix }}
         run: |
           LUXIR_DEV_IMAGE=$(python3 -c 'import json, os; print(next(leg["dependency"] for leg in json.loads(os.environ["MATRIX"])["include"] if leg["platform"] == "linux-amd64"))')
           export LUXIR_DEV_IMAGE
           docker pull "$LUXIR_DEV_IMAGE"
-          tools/dev-container sh -c 'STD=c++26 OUT=build/cache-standalone test/cache/standalone/build.sh && build/cache-standalone/cache_core_test'
+          tools/dev-container sh -ec '
+            cmake -S test/cache -B build/cache-tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+              -DCMAKE_PREFIX_PATH="/opt/vcpkg/installed/$LUXIR_CONTAINER_TRIPLET" \
+              -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer"
+            cmake --build build/cache-tsan --parallel "$(nproc)"
+            TSAN_OPTIONS=halt_on_error=1 ctest --test-dir build/cache-tsan --output-on-failure
+          '
 
   # Every libFuzzer target (fuzz/corpus/<target>/) for FUZZ_SECONDS each, on
   # top of the amd64 dependency image (tools/nightly-fuzz). The minimized

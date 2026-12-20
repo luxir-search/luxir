@@ -41,7 +41,9 @@ class NightlyTest(unittest.TestCase):
                 "platform": arch, "preset": preset, "commit": self.commit, "subject": "Fixture", "date": "2026-11-11",
                 "builder": ({"kind": "native", "dependency_digest": "sha256:" + "b" * 64, "toolchain": "fixture"}
                             if arch == "macos-arm64" else {"kind": "container", "image": "sha256:" + "b" * 64}),
-                "tests": {binary: {"status": status, "exit_code": 1 if status == "fail" else None}
+                "tests": {binary: {"status": "not built on this platform"
+                                            if binary == "cache_core_test" and arch == "macos-arm64" else status,
+                                   "exit_code": 1 if status == "fail" else None}
                           for binary in nightly.TESTS}}))
 
     def assemble(self):
@@ -55,6 +57,8 @@ class NightlyTest(unittest.TestCase):
             self.assertEqual(nightly.digest(assets / name), checksum)
         self.assertIn("not run on this CPU", notes.read_text())
         self.assertIn("| fail |", notes.read_text())
+        self.assertIn("| cache_core_test |", notes.read_text())
+        self.assertIn("| not built on this platform |", notes.read_text())
 
     def test_missing_preset_blocks_assembly(self):
         (self.root / "nightly-linux-amd64-container-debug/result.json").unlink()

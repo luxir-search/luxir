@@ -4,7 +4,7 @@
 // Standalone measurement of the production cache core through the CacheCore seam: the hot and cold
 // workload of the pin protocol harness (storage-iface-harness-2026-11-28.md), with the virtual calls,
 // a pin account per request and an allocation account, against a plain mmap of the same file.
-// Built by build.sh, on its own: it has its own main and is not part of the luxir test binary.
+// Build the cache_core_bench CMake target to run it.
 //
 // The data file holds, in every 8-byte word, that word's own file offset, so every read is checked.
 //   cache_core_bench key=value ...     (see Config below)

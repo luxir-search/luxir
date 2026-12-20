@@ -272,7 +272,7 @@ When working with the native toolchain, use the non-ASan debug build for iterati
 ```bash
 cmake --preset gcc-debug
 cmake --build --preset gcc-debug
-./build/gcc-debug/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+ctest --test-dir build/gcc-debug --output-on-failure
 ```
 
 Build the optimized server with:
@@ -290,7 +290,9 @@ configure with `-DLUXIR_FULL_TEST_DEBUG_INFO=ON`.
 
 To build and run only the tests relevant to the current change while
 iterating, use `tools/affected-tests --run` (see its header for how it picks
-tests); run the whole suite before committing.
+tests). Run the whole suite with CTest before committing. CTest runs the main
+suite and each isolated test executable once. Run the binary directly when
+you need a particular GoogleTest filter or Luxir test option.
 
 Before committing memory-sensitive work, run the ASan build:
 
@@ -304,7 +306,7 @@ inspect locals under ASan, configure with
 ```bash
 cmake --preset gcc-debug-asan
 cmake --build --preset gcc-debug-asan
-ASAN_OPTIONS=detect_leaks=1 ./build/gcc-debug-asan/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+ASAN_OPTIONS=detect_leaks=1 ctest --test-dir build/gcc-debug-asan --output-on-failure
 ```
 
 On macOS, run the tests without `ASAN_OPTIONS` (see
@@ -337,7 +339,7 @@ copies of that code would otherwise mix the two.
 ```bash
 cmake --preset gcc-debug-ubsan
 cmake --build --preset gcc-debug-ubsan
-UBSAN_OPTIONS=print_stacktrace=1 ./build/gcc-debug-ubsan/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+UBSAN_OPTIONS=print_stacktrace=1 ctest --test-dir build/gcc-debug-ubsan --output-on-failure
 ```
 
 `gcc-debug-asan-ubsan` combines both over the ASan dependencies. Every
@@ -354,6 +356,37 @@ cannot be turned off in a process:
 ```
 
 The binaries for every preset are under `build/<preset>/bin/`.
+
+## Cache tests and benchmarks
+
+The normal Linux build includes `cache_core_test`. It skips on systems with
+pages other than 4 KiB. The test and `cache_core_bench` link the same cache
+objects as `luxir_lib`. The standalone CMake build needs a C++26 compiler,
+GoogleTest and Threads. Point `CMAKE_PREFIX_PATH` at the installed GoogleTest
+prefix, such as the vcpkg triplet directory.
+
+```bash
+CXX=g++-16 cmake -S test/cache -B build/cache-debug -G Ninja \
+  -DCMAKE_BUILD_TYPE=Debug -DCMAKE_PREFIX_PATH="$GTEST_PREFIX"
+cmake --build build/cache-debug
+ctest --test-dir build/cache-debug --output-on-failure
+```
+
+For ThreadSanitizer, configure a fresh build directory with
+`-DCMAKE_BUILD_TYPE=RelWithDebInfo` and
+`-DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer"`.
+
+The Linux x86 benchmark builds on request. Run the measurement driver from
+the directory containing the data file, or set `DATA`. Set `BIN` to use an
+executable from another build directory.
+
+```bash
+CXX=g++-16 cmake -S test/cache -B build/cache-release -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$GTEST_PREFIX" \
+  -DCMAKE_CXX_FLAGS=-march=native
+cmake --build build/cache-release --target cache_core_bench
+test/cache/standalone/bench.sh gate
+```
 
 ## Embedded build information
 

@@ -23,7 +23,8 @@ import sys
 sys.dont_write_bytecode = True
 
 
-TESTS = ("luxir_test", "decoded_successor_no_avx512_test", "decoded_successor_scalar_test")
+TESTS = ("luxir_test", "decoded_successor_no_avx512_test", "decoded_successor_scalar_test", "cache_core_test")
+TEST_STATUSES = ("pass", "fail", "not run on this CPU", "not built on this platform")
 
 
 def run(*args):
@@ -134,7 +135,10 @@ def test(preset, output, builder):
     details = []
     for binary in TESTS:
         logfile = output / f"{binary}.log"
-        if not supported:
+        if binary == "cache_core_test" and not platform.startswith("linux-"):
+            status, code = "not built on this platform", None
+            logfile.write_text("cache_core_test is built on Linux\n")
+        elif not supported:
             status, code = "not run on this CPU", None
             logfile.write_text(f"{tier} not supported by the container loader on this CPU\n")
         else:
@@ -211,7 +215,7 @@ def assemble(directory, commit, image, legs, missing=()):
             raise ValueError(f"Wrong source, platform or preset in {leg}")
         validate_builder(report["builder"], arch)
         if set(report["tests"]) != set(TESTS) or any(
-                result["status"] not in ("pass", "fail", "not run on this CPU")
+                result["status"] not in TEST_STATUSES
                 for result in report["tests"].values()):
             raise ValueError(f"Invalid test results in {leg}")
         sources = {p.name: p for p in (leg / "assets").iterdir() if p.name != "SHA256SUMS"}
@@ -241,8 +245,8 @@ def assemble(directory, commit, image, legs, missing=()):
         header.append("Not in this nightly (leg failed or did not run): "
                       + ", ".join(f"`{leg}`" for leg in missing))
     header.append("Tests are advisory; failures do not block publication.")
-    table = ["| Platform | Preset | luxir_test | decoded_successor_no_avx512_test | decoded_successor_scalar_test | Builder image or dependencies |",
-             "| --- | --- | --- | --- | --- | --- |"]
+    columns = ("Platform", "Preset", *TESTS, "Builder image or dependencies")
+    table = ["| " + " | ".join(columns) + " |", "| " + " | ".join(["---"] * len(columns)) + " |"]
     for report in reports:
         statuses = " | ".join(report["tests"][binary]["status"] for binary in TESTS)
         table.append(f"| {report['platform']} | {report['preset']} | {statuses} | `{report['builder'].get('image') or report['builder']['dependency_digest']}` |")

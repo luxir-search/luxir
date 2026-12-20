@@ -2,7 +2,7 @@
 # Copyright 2020-2026 Yonik Seeley and Luxir contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Selects the luxir_test suites relevant to a change, and optionally builds and runs them.
+"""Selects the test suites relevant to a change, and optionally builds and runs them.
 
 A test file is selected when it changed, when it includes a changed header
 directly, or when it is named after a changed source (Foo.h or Foo.cpp selects
@@ -20,9 +20,12 @@ Usage:
 
   --base REF   compare against REF (default: the merge base with origin/main,
                else main); uncommitted and untracked files always count
-  --list       print the selected test files instead of the filter
-  --run        build luxir_test, then run it with the filter and any further
-               arguments (default --gtest_brief=1 --gtest_print_time=0)
+  --list       print the selected test files instead of the filters
+  --run        build and run the selected executables with their filters and
+               any further arguments (default --gtest_brief=1 --gtest_print_time=0)
+
+The default prints a raw filter for luxir_test alone, or one named filter per
+executable when isolated tests are selected.
 
 Exit status: 0 with a filter or a run that passed, 1 on failure, 2 when no
 test is selected (nothing is run).
@@ -30,12 +33,15 @@ test is selected (nothing is run).
 
 import argparse
 import os
+import platform
 import re
 import subprocess
 import sys
 
 ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))
-TEST_OBJ_DIR = "test/CMakeFiles/luxir_test.dir/"
+TEST_OBJ_RE = re.compile(r"^(test(?:/[^/]+)*)/CMakeFiles/(\w+)\.dir/(.+)\.o$")
+CACHE_TARGET = "cache_core_test"
+CACHE_CONTEXT = ("src/luxir/store/", "test/cache/")
 SUITE_RE = re.compile(
     r"^\s*(?:TEST|TEST_F|TEST_P|TYPED_TEST|TYPED_TEST_P|TYPED_TEST_SUITE)\(\s*(\w+)\s*,",
     re.M)
@@ -76,7 +82,7 @@ def expand_sources(changed):
 
 
 def test_deps(build_dir):
-    """Maps each luxir_test source to the files its last compile read."""
+    """Maps each (target, source) to the files its last compile read."""
     try:
         text = subprocess.run(["ninja", "-C", build_dir, "-t", "deps"], check=True,
                               capture_output=True, text=True).stdout
@@ -85,25 +91,43 @@ def test_deps(build_dir):
     deps, current = {}, None
     for line in text.splitlines():
         if line and not line[0].isspace():
-            obj = line.split(":", 1)[0]
             current = None
-            if obj.startswith(TEST_OBJ_DIR) and obj.endswith(".o"):
-                src = os.path.join(ROOT, "test", obj[len(TEST_OBJ_DIR):-2])
-                current = deps.setdefault(src, set())
+            match = TEST_OBJ_RE.fullmatch(line.split(":", 1)[0])
+            if match:
+                directory, target, source = match.groups()
+                src = os.path.normpath(os.path.join(ROOT, directory, source))
+                current = deps.setdefault((target, src), set())
         elif current is not None and line.strip():
             current.add(os.path.realpath(os.path.join(build_dir, line.strip())))
     return deps
 
 
 def test_sources():
-    out = []
-    skip = ("/allocation_tests/", "/test/plugins/", "/cache/standalone/", "/bench/")
-    for dirpath, _, names in os.walk(os.path.join(ROOT, "test")):
-        for n in names:
-            p = os.path.join(dirpath, n)
-            if n.endswith(".cpp") and not any(s in p + "/" for s in skip):
-                out.append(p)
-    return sorted(out)
+    linux = sys.platform == "linux"
+    x86 = platform.machine().lower() in ("x86_64", "amd64", "i386", "i486", "i586", "i686")
+    test_dir = os.path.join(ROOT, "test")
+    for directory, subdirs, sources in os.walk(test_dir):
+        if directory == test_dir:
+            subdirs[:] = [d for d in subdirs if d not in ("bench", "cache")]
+        relative = os.path.relpath(directory, test_dir)
+        for source in sources:
+            if not source.endswith(".cpp") or source == "blas_lapack_test.cpp":
+                continue
+            path = os.path.join(directory, source)
+            if relative == "allocation_tests":
+                if linux:
+                    yield "response_allocation_failure_test", path
+            elif relative == "fips_tests":
+                yield "fips_mode_test", path
+            else:
+                yield "luxir_test", path
+                if relative == "basic_tests" and source == "DecodedSuccessorTest.cpp":
+                    yield "decoded_successor_no_avx512_test", path
+                    yield "decoded_successor_scalar_test", path
+                if x86 and relative == "basic_tests" and source == "AsciiScanTest.cpp":
+                    yield "ascii_scan_sse2_test", path
+    if linux:
+        yield CACHE_TARGET, os.path.join(test_dir, "cache", "standalone", "cache_core_test.cpp")
 
 
 def includes_changed(src, changed):
@@ -135,37 +159,48 @@ def main():
     deps = test_deps(build_dir) if args.deps else {}
     stems = {os.path.splitext(os.path.basename(c))[0] for c in changed
              if c.startswith(os.path.join(ROOT, "src") + os.sep)}
-    affected = []
-    for src in test_sources():
+    cache_changed = any(os.path.relpath(path, ROOT).startswith(CACHE_CONTEXT) for path in changed)
+    affected = {}
+    for target, src in test_sources():
         name = os.path.basename(src)
-        if src in changed or any(name.startswith(s) and name.endswith("Test.cpp")
-                                 for s in stems):
-            affected.append(src)
-        elif args.deps and src in deps:
-            if deps[src] & changed:
-                affected.append(src)
-        elif includes_changed(src, changed):
-            affected.append(src)
+        if (src in changed or (target == CACHE_TARGET and cache_changed)
+                or any(name.startswith(s) and name.endswith("Test.cpp") for s in stems)
+                or (bool(deps[target, src] & changed) if (target, src) in deps
+                    else includes_changed(src, changed))):
+            affected.setdefault(target, []).append(src)
 
     if args.list:
-        print("\n".join(os.path.relpath(a, ROOT) for a in affected))
+        files = sorted({os.path.relpath(src, ROOT) for sources in affected.values() for src in sources})
+        print("\n".join(files))
         return 0 if affected else 2
-    names = sorted({s for a in affected for s in suites(a)})
-    if not names:
-        print("affected-tests: no luxir_test suite is selected", file=sys.stderr)
+    filters = {}
+    for target, sources in sorted(affected.items()):
+        names = sorted({suite for source in sources for suite in suites(source)})
+        # Plain, value-parameterized (Prefix/Suite.Test) and typed (Suite/N.Test) names.
+        if names:
+            filters[target] = ":".join(p for s in names for p in (f"{s}.*", f"*/{s}.*", f"{s}/*"))
+    if not filters:
+        print("affected-tests: no test suite is selected", file=sys.stderr)
         return 2
-    # Plain, value-parameterized (Prefix/Suite.Test) and typed (Suite/N.Test) names.
-    flt = ":".join(p for s in names for p in (f"{s}.*", f"*/{s}.*", f"{s}/*"))
     if args.run is None:
-        print(flt)
+        if filters.keys() == {"luxir_test"}:
+            print(filters["luxir_test"])
+        else:
+            for target, flt in filters.items():
+                print(f"{target} --gtest_filter={flt}")
         return 0
-    print(f"affected-tests: {len(names)} suites from {len(affected)} test files",
-          file=sys.stderr)
-    subprocess.run(["cmake", "--build", "--preset", args.preset, "--target", "luxir_test"],
-                   cwd=ROOT, check=True)
+    build = subprocess.run(["cmake", "--build", "--preset", args.preset, "--target", *filters],
+                           cwd=ROOT)
+    if build.returncode:
+        return build.returncode
     gtest = args.run or ["--gtest_brief=1", "--gtest_print_time=0"]
-    exe = os.path.join(build_dir, "bin", "luxir_test")
-    return subprocess.run([exe, f"--gtest_filter={flt}", *gtest], cwd=ROOT).returncode
+    status = 0
+    for target, flt in filters.items():
+        print(f"affected-tests: running {target}", file=sys.stderr)
+        exe = os.path.join(build_dir, "bin", target)
+        result = subprocess.run([exe, f"--gtest_filter={flt}", *gtest], cwd=ROOT)
+        status = status or result.returncode
+    return status
 
 
 if __name__ == "__main__":

@@ -60,19 +60,19 @@ The copied port files use [vcpkg's MIT license](../../deps/ports/LICENSE.vcpkg).
 ```bash
 ./tools/dev-container cmake --preset container-debug
 ./tools/dev-container cmake --build --preset container-debug
-./tools/dev-container build/container-debug/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+./tools/dev-container ctest --test-dir build/container-debug --output-on-failure
 
 ./tools/dev-container cmake --preset container-release
 ./tools/dev-container cmake --build --preset container-release
-./tools/dev-container build/container-release/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+./tools/dev-container ctest --test-dir build/container-release --output-on-failure
 
 ./tools/dev-container cmake --preset container-asan
 ./tools/dev-container cmake --build --preset container-asan
-./tools/dev-container env ASAN_OPTIONS=detect_leaks=1:allow_addr2line=1 build/container-asan/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+./tools/dev-container env ASAN_OPTIONS=detect_leaks=1:allow_addr2line=1 ctest --test-dir build/container-asan --output-on-failure
 
 ./tools/dev-container cmake --preset container-ubsan
 ./tools/dev-container cmake --build --preset container-ubsan
-./tools/dev-container env UBSAN_OPTIONS=print_stacktrace=1 build/container-ubsan/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+./tools/dev-container env UBSAN_OPTIONS=print_stacktrace=1 ctest --test-dir build/container-ubsan --output-on-failure
 ```
 
 The compile job limit accounts for physical cores, container CPU and memory
