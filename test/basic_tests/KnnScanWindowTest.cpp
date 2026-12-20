@@ -25,6 +25,7 @@
 #include "luxir/index/PostingsWriter.h"
 #include "luxir/reader/StrColReader.h"
 #include "luxir/util/MemPool.h"
+#include "luxir/util/random.h"
 #include "luxir/util/Uuid.h"
 #include "luxir/util/luxir_util.h"
 #include "test/CollectionHelper.h"
@@ -33,6 +34,7 @@
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
 #include "test/SchemaBuilder.h"
+#include "test/StrictStorage.h"
 #include "test/TestUtils.h"
 
 using namespace luxir;
@@ -1208,4 +1210,73 @@ TEST(KnnScanWindowTest, deferredStringReadsMatchResident) {
   EXPECT_NE(want.end(), std::ranges::find(want, std::string("e_sc 5 4096 []")));
   EXPECT_NE(want.end(), std::ranges::find(want, std::string("m_ssc 5 4096 0/3 []")));
   EXPECT_EQ(want, got);
+}
+
+// A numeric sort and numeric facets over cold segments read every segment's
+// column in one round, not segment by segment, and answer as resident files do.
+TEST(KnnScanWindowTest, sortAndFacetColumnsShareOneRound) {
+  constexpr int kSegments = 10, kPerSegment = 3000;
+  auto run = [&](const std::vector<std::string>& layers, std::string_view shape, int* rounds) {
+    LuxirConfig config;
+    config.store.backend = "ram";
+    config.store.layers = layers;
+    LuxirNode node(config);
+    CollectionHelper h(node, "main");
+    h.getIndexWriter()->setMergeFactor(1000);
+    SplitMix64 random(7);
+    for (int segment = 0; segment < kSegments; segment++) {
+      std::vector<Doc> docs;
+      for (int i = 0; i < kPerSegment; i++) {
+        docs.push_back(flatdoc("id", std::format("d{}_{}", segment, i), "n_i", (int64_t)random(),
+                               "g_i", (int64_t)(random() % 5)));
+      }
+      EXPECT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
+    }
+    EXPECT_EQ((size_t)kSegments, h.getIndexWriter()->snapshots.readers.getReader()->segments().size());
+
+    auto req = localReq(node.getSearchEngine());
+    auto& cur = req->collection("main").topDocs("q");
+    bool sorted = shape == "sort" || shape == "sortedFacet";
+    cur.allQuery().limit(sorted ? 10 : 0).fields({"id"});
+    if (sorted) {
+      auto& top = std::get<api::TopDocs>(cur.rawOp().kind);
+      auto& spec = api::build::allocArray(top.sort, 1, cur.mr())[0];
+      spec.expr = "n_i";
+      spec.dir = api::SortSpec::SortDir::DESC;
+    }
+    if (shape == "facet" || shape == "sortedFacet") req->collection("main").facet("f", "g_i");
+    if (shape == "range") req->collection("main").rangeFacet("f", "g_i").range(0, 5, 1);
+
+    std::atomic<int> columnRounds = 0;
+    std::shared_ptr<StrictStorageCounters> counts;
+    if (!layers.empty()) {
+      counts = node.collections().storage().find<StrictLayer>()->counters;
+      counts->discardUnpinned();
+      counts->observeRounds([&](auto asks) {
+        if (std::ranges::any_of(asks, [](const auto& ask) { return ask.kind == PartKind::COLUMN; })) columnRounds++;
+      });
+    }
+    req->execute(true);
+    if (counts) counts->observeRounds({});
+    EXPECT_OK(req);
+    if (rounds) *rounds = columnRounds;
+    std::map<std::string, std::string> result;
+    for (const auto* response : req->responses) {
+      for (const auto& [name, value] : response->proto.ops) {
+        std::string json;
+        EXPECT_TRUE(api::write_json(*value, json));
+        result[std::string(name)] += json;
+      }
+    }
+    return result;
+  };
+
+  for (std::string_view shape : {"sort", "facet", "range", "sortedFacet"}) {
+    SCOPED_TRACE(shape);
+    auto want = run({}, shape, nullptr);
+    int rounds = 0;
+    EXPECT_EQ(want, run({"strict"}, shape, &rounds));
+    // One for the sort's column, one for the facet's.
+    EXPECT_EQ(shape == "sortedFacet" ? 2 : 1, rounds);
+  }
 }

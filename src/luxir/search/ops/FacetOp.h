@@ -1367,6 +1367,11 @@ public:
       return (IntFacetReq&)getOp();
     }
 
+    // A key walk answers from the term dictionaries.
+    IndexReader::FieldSegments wholeColumn() override {
+      return keyWalk ? IndexReader::FieldSegments() : thisOp().segInfos;
+    }
+
     void calc(FanoutScope* tg, int32_t segnum,
               DomainHandle domainHandle) override {
       assert(domainHandle.isDeliverable());
@@ -2466,6 +2471,9 @@ public:
         assert(input[i].isDeliverable());
         input[i].assertScope(op.view->segments()[i]);
       }
+      if (auto column = this->wholeColumn(); column.exists()) {
+        readColumnsAhead(op.req, *op.view, {&column, 1}, domains);
+      }
       prepareAndDispatch(tg);
     }
   };
@@ -2797,6 +2805,8 @@ public:
     IntFacetRangeReq& rangeOp() {
       return (IntFacetRangeReq&)this->getOp();
     }
+
+    IndexReader::FieldSegments wholeColumn() override { return rangeOp().segInfos; }
 
     void collectSegment(
         typename Base::Data& data, int32_t segnum, const DomainHandle& base) override {

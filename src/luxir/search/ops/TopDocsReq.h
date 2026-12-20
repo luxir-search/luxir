@@ -1458,6 +1458,21 @@ public:
       assert(domains.size() == thisOp().view->segments().size());
       // Ranked lists keep their visit order on the caller.
       auto& op = thisOp();
+      // Before the visit order, which reads each segment's sort column index.
+      std::vector<IndexReader::FieldSegments> columns;
+      if (op.sortPlan.useFieldSort && op.topCount > 0) {
+        for (const auto& clause : op.sortPlan.clauses) {
+          if (clause.getKind() != SortClause::COLUMN) continue;
+          const auto& sort = clause.getSortField();
+          if (FieldType::isNumericColumn(const_cast<FieldType&>(sort.getFieldType()).type())) {
+            columns.push_back(op.view->field(sort.getFieldName()));
+          }
+        }
+      }
+      for (auto& calc : subCalcs) {
+        if (auto column = calc->wholeColumn(); column.exists()) columns.push_back(column);
+      }
+      readColumnsAhead(op.req, *op.view, columns, domains);
       std::vector<int32_t> order;
       if (domains.size() > 1 && subCalcs.empty()
           && op.sortPlan.useFieldSort && op.topCount > 0
