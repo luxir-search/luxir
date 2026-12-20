@@ -142,7 +142,7 @@ TEST(DirectWriterTest, VersityAutomaticMergeWaitsOutAnOutage) {
     OutageWriter outage(200ms);
     auto& bucket = outage.bucket;
     auto& index = outage.index;
-    SignalGate starts("mergeStart", 2, 3), swaps("mergeSwap");
+    SignalGate starts("mergeStart", {2, index.get()}, 2, 3), swaps("mergeSwap", {1, index.get()});
     auto begin = S3FaultProxy::Match{.method = "POST", .uploads = true};
     outage.fail(begin);
     if (!staging) outage.fail(begin);
@@ -193,8 +193,9 @@ TEST(DirectWriterTest, VersityMergeOutputFailuresHoldOrPark) {
     OutageWriter outage(failure == FORCED ? 30000ms : 200ms);
     auto& bucket = outage.bucket;
     auto& index = outage.index;
-    SignalGate starts("mergeStart", failure == FORCED ? 1 : 2), swaps("mergeSwap"), copies("mergeStageCopy");
-    SignalGate parked("mergeStalledInputs"), policy("mergePolicyCall"), waiting("commitWaitingForMerges");
+    SignalGate starts("mergeStart", {2, index.get()}, failure == FORCED ? 1 : 2), swaps("mergeSwap", {1, index.get()});
+    SignalGate parked("mergeStalledInputs", 0, 0, index.get()), policy("mergePolicyCall", 0, 0, index.get());
+    SignalGate copies("mergeStageCopy"), waiting("commitWaitingForMerges");
     auto begin = S3FaultProxy::Match{.method = "POST", .uploads = true};
     auto complete = S3FaultProxy::Match{.method = "POST", .uploads = false};
     if (failure == FORCED) outage.fail(begin);
@@ -288,7 +289,8 @@ TEST(DirectWriterTest, VersityLostCompleteRebuildsTheMergeOutput) {
     OutageWriter outage(2000ms);
     auto& bucket = outage.bucket;
     auto& index = outage.index;
-    SignalGate starts("mergeStart", 2), swaps("mergeSwap"), parked("mergeStalledInputs");
+    SignalGate starts("mergeStart", {2, index.get()}, 2), swaps("mergeSwap", {1, index.get()});
+    SignalGate parked("mergeStalledInputs", 0, 0, index.get());
     outage.loseComplete();
     if (proof == EXHAUSTED) outage.fail({.method = "HEAD", .proof = true});
     if (proof == DENIED) bucket.proxy.next({.method = "HEAD", .proof = true}, S3FaultProxy::RESPONSE, 403);
@@ -361,7 +363,7 @@ TEST(DirectWriterTest, VersityCompleteLandingAfterTheRebuildIsSweptLater) {
   auto run = [](bool exhausted) { // Whether the proof read saw no object or went unanswered.
     OutageWriter outage(200ms);
     auto& bucket = outage.bucket;
-    SignalGate swaps("mergeSwap");
+    SignalGate swaps("mergeSwap", {1, outage.index.get()});
     outage.loseComplete(true);
     if (exhausted) outage.fail({.method = "HEAD", .proof = true});
     // The Abort never arrives either, so the upload stays open for the late Complete.
@@ -407,6 +409,33 @@ TEST(DirectWriterTest, VersityCompleteLandingAfterTheRebuildIsSweptLater) {
   }
 }
 
+TEST(SignalGateTest, MergeSignalsOnlyCountTheSelectedWriter) {
+  LuxirConfig config;
+  config.store.backend = "ram";
+  config.index.merge_factor = 1000;
+  LuxirNode writer(config, Mode::PULL);
+  CollectionHelper selected(writer), other(writer, "other");
+  for (auto* helper : {&selected, &other}) {
+    for (auto id : {"a", "b"}) ASSERT_TRUE(helper->index(flatdoc("id", id), UpdateMessage::COMMIT).success);
+    helper->getIndexWriter()->testDrain();
+    ASSERT_EQ(2u, helper->durableSegmentCount());
+  }
+  auto index = selected.getIndexWriter();
+  SignalGate starts("mergeStart", {2, index.get()}, 1, 2), swaps("mergeSwap", {1, index.get()});
+  index->setMergeFactor(2);
+  ASSERT_TRUE(starts.wait());
+
+  ASSERT_TRUE(forceMerge(writer, "other").success);
+  EXPECT_EQ(1u, other.durableSegmentCount());
+  EXPECT_EQ(1u, starts.calls().size());
+  EXPECT_TRUE(swaps.calls().empty());
+
+  starts.open();
+  ASSERT_TRUE(swaps.wait());
+  index->testDrain();
+  EXPECT_EQ(1u, selected.durableSegmentCount());
+}
+
 TEST(DirectWriterTest, LocalSelectionOutageHoldsAutomaticMerges) {
   HoldBase base(200ms);
   Temp scratch;
@@ -427,7 +456,7 @@ TEST(DirectWriterTest, LocalSelectionOutageHoldsAutomaticMerges) {
     index->close();
     Signal::unlisten("mergePolicyCall");
   });
-  SignalGate starts("mergeStart", 1), swaps("mergeSwap");
+  SignalGate starts("mergeStart", {2, index.get()}, 1), swaps("mergeSwap", {1, index.get()});
   index->setMergeFactor(2);
   ASSERT_TRUE(starts.wait()); // The first physical merge is the retry: the failed selection admitted no sources.
   auto hold = index->testMergeHold();

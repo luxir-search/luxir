@@ -5205,7 +5205,7 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
       phase = "merge_start_signal";
 
       try {
-        luxir::Signal::emit("mergeStart", (void*)(int64_t)mergeLevel, (void*)sources.size());
+        luxir::Signal::emit("mergeStart", (void*)(int64_t)mergeLevel, (void*)sources.size(), this);
         if (sortPass) luxir::Signal::emit("sortPass", (void*)(int64_t)sources.front().seg->maxDoc);
 
     phase = "prepare_merge_inputs";
