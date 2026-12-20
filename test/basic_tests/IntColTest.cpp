@@ -15,6 +15,7 @@
 #include "test/SchemaBuilder.h"
 #include "test/TestIndex.h"
 #include "test/TestUtils.h"
+#include <algorithm>
 #include <array>
 #include <format>
 #include <functional>
@@ -1599,6 +1600,85 @@ TEST_F(IntColTest, valueSketchOnlyForSortableColumns) {
   merge.commit(true, 1);
   ASSERT_TRUE(helper.submit(merge).success);
   expectSketches(1);
+}
+
+// Zone statistics separate time-ordered from shuffled timestamps whatever the
+// block count, and count the block encodings: FOR only first, as internal
+// columns write them, then the kinds a field's value column may take.
+TEST_F(IntColTest, zoneStats) {
+  auto statsOf = [](std::span<const int64_t> values, NumColumnFormat::BlockCodecs codecs = {}) {
+    return CodecColumn(values, codecs).reader->zoneStats();
+  };
+
+  // Millisecond timestamps about a second apart, with jitter.
+  int64_t blocks = 200;
+  std::vector<int64_t> times;
+  for (int64_t i = 0; i < blocks * (int64_t)IntColReader::BLOCK_SIZE; i++) {
+    times.push_back(1700000000000 + i * 1000 + (i * 7919) % 500);
+  }
+  auto sorted = statsOf(times);
+  EXPECT_NEAR(1.0, sorted.zoneOverlap, 0.05);
+  EXPECT_NEAR(1.0 / (double)blocks, sorted.meanBlockSpan, 0.001);
+  EXPECT_EQ(1.0, sorted.tightBlocks);
+  EXPECT_EQ(blocks, sorted.linearBlocks);
+  EXPECT_LE(sorted.bitsPerValue, 10);  // the 500 ms jitter
+
+  std::mt19937_64 rng(42);
+  std::shuffle(times.begin(), times.end(), rng);
+  auto shuffled = statsOf(times);
+  EXPECT_GT(shuffled.zoneOverlap, 0.99 * (double)blocks);
+  EXPECT_GT(shuffled.meanBlockSpan, 0.99);
+  EXPECT_EQ(0.0, shuffled.tightBlocks);
+  EXPECT_EQ(blocks, shuffled.offsetBlocks);
+  EXPECT_GT(shuffled.bitsPerValue, 25);
+
+  // A few sorted blocks are still recognizably ordered by their overlap,
+  // though no block is under 1% of the span.
+  times.resize(3 * IntColReader::BLOCK_SIZE);
+  std::sort(times.begin(), times.end());
+  auto few = statsOf(times);
+  EXPECT_NEAR(1.0, few.zoneOverlap, 0.05);
+  EXPECT_EQ(0.0, few.tightBlocks);
+
+  std::vector<int64_t> same(5000, 42);
+  auto constant = statsOf(same);
+  EXPECT_EQ(0.0, constant.zoneOverlap);
+  EXPECT_EQ(1.0, constant.tightBlocks);
+  EXPECT_EQ(2, constant.offsetBlocks);
+  EXPECT_EQ(0.0, constant.bitsPerValue);
+
+  std::vector<int64_t> wide = {std::numeric_limits<int64_t>::min(), 0,
+                               std::numeric_limits<int64_t>::max()};
+  auto raw = statsOf(wide);
+  EXPECT_EQ(1, raw.rawBlocks);
+  EXPECT_EQ(64.0, raw.bitsPerValue);
+  EXPECT_EQ(1.0, raw.zoneOverlap);
+
+  // Codec kinds change the counts and the payload, not the zones.
+  constexpr size_t N = 3 * IntColReader::BLOCK_SIZE;
+  auto corpora = numericCorpora(N);
+  auto kindStats = [&](std::string_view name) {
+    const auto& values = std::ranges::find(corpora, name, &NumericCorpus::name)->values;
+    auto off = statsOf(values);
+    auto on = statsOf(values, codecsFor(NumColumnFormat::ValueDomain::INT));
+    EXPECT_EQ(off.min, on.min) << name;
+    EXPECT_EQ(off.max, on.max) << name;
+    EXPECT_EQ(off.zoneOverlap, on.zoneOverlap) << name;
+    EXPECT_EQ(off.tightBlocks, on.tightBlocks) << name;
+    EXPECT_LT(on.bitsPerValue, off.bitsPerValue) << name;
+    return on;
+  };
+  auto runs = kindStats("clustered_codes");
+  EXPECT_EQ(3, runs.runsBlocks);
+  EXPECT_LT(runs.bitsPerValue, 1);  // a value and an end per run of 100 to 400
+  auto dict = kindStats("status_codes");
+  EXPECT_EQ(3, dict.dictBlocks);
+  EXPECT_GT(dict.bitsPerValue, 2);  // 2-bit codes and a 4-entry dictionary
+  EXPECT_LT(dict.bitsPerValue, 2.1);
+  auto patched = kindStats("outliers");
+  EXPECT_EQ(3, patched.patchedBlocks);
+  EXPECT_EQ(0, patched.offsetBlocks + patched.linearBlocks + patched.rawBlocks
+                   + patched.dictBlocks + patched.runsBlocks);
 }
 
 TEST_F(IntColTest, wrappingBaseBitPattern) {

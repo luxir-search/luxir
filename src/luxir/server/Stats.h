@@ -17,7 +17,8 @@ class LuxirNode;
 // Only the node-wide counters and memory summary run on a transport thread.
 inline bool canGatherStatsInline(const api::StatsRequest& request) {
   return request.collection.empty() && request.tenant.empty() && !request.collections &&
-         !request.system && !request.host && !request.files && !request.segments && !request.field_bytes;
+         !request.system && !request.host && !request.files && !request.segments && !request.field_bytes &&
+         !request.columns;
 }
 
 // Build one typed stats response. The response borrows all repeated/string

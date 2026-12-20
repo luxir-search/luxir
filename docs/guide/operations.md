@@ -1188,7 +1188,8 @@ blocks.
 Bare node stats, such as `GET /_stats` without parameters, are built on the
 receiving HTTP shard or gRPC completion-queue thread. All tenant- and
 collection-scoped requests and node requests with `collections`, `system`,
-`host`, `files`, or `segments` enabled run on the control executor. This
+`host`, `files`, `segments`, `field_bytes` or `columns` enabled run on the
+control executor. This
 includes the default `/metrics` scrape, which enables collections and system
 sampling.
 
@@ -1198,6 +1199,7 @@ sampling.
 | `collections=true` | `totals` and per-collection `collections`: documents, segments, committed bytes, commit time, generations, merges, inverters, retained delete bytes, snapshot pins and drops, query cache, availability. Implied on tenant and collection routes. | Briefly takes each writer's index lock and decodes each reader-only manifest. No file I/O. |
 | `files=true` | `bytes` from an index directory listing; aux index and segment bytes. Implies `collections`. | Lists every index directory. |
 | `segments=true` | Per-segment records. Implies `files`. | Iterates segments. |
+| `columns=true` | Per-segment column zone statistics for INT and DATE columns, see [Column zone statistics](#column-zone-statistics). Implies `segments`. | Reads each column's index (block descriptors and zones), O(blocks) per column; no values. |
 | `field_bytes=true` | Per-field storage accounting; see [Per-field storage](#per-field-storage). Implies `files`. | Reads every segment's field records; no data. |
 | `system=true` | `system`: this process, the data filesystem and the process's cgroup v2. Node scope only. | About 15 procfs/cgroupfs reads and a scan of `/proc/self/fd`. |
 | `host=true` | `host`: host-wide CPU, memory, network, TCP, disk and pressure statistics, which node_exporter also reports. Node scope only. | About 10 procfs reads. |
@@ -1577,6 +1579,38 @@ There are no replication metrics in `_stats`; see
 [replication status](replication.md#diagnose-status). Search admission queues and
 deadline-driven partial results are not implemented on this revision, so no
 statistics exist for those features.
+
+### Column zone statistics
+
+`?columns=true` (`StatsRequest.columns`, implies `segments`) adds a `columns`
+list to each segment of the current search snapshot: one entry per INT or
+DATE column with values. Numeric columns are stored in blocks of 4096 values,
+each with a min/max zone. Range filters skip a block whose zone misses the
+range and take one whole when the zone is inside it, so how tightly the zones
+cluster decides how much of a column a range query reads. For timestamps that
+depends on arrival order: late shippers and backfills mix old and new values
+in one segment and widen every zone. The statistics come from each column's
+index (block descriptors and zones), cost O(blocks) per column, and read no
+values, so a segment whose files are not local fetches only those indexes.
+
+| Field | Meaning |
+| --- | --- |
+| `field`, `values`, `blocks`, `min`, `max` | Column identity and size in this segment. |
+| `zone_overlap` | Sum of block span / column span: the expected number of block zones that hold a value in [min, max]. About 1 when values arrive in order, whatever the block count; about `blocks` when they arrive in random order; under 1 when they cluster with gaps between them. |
+| `mean_block_span` | Mean block span / column span. About 1 / `blocks` when ordered, close to 1 when random. |
+| `tight_blocks` | Fraction of blocks spanning at most 1% of the column span. Needs about 100 blocks (409,600 values) to reach 1 even for perfectly ordered data, so read it on large segments. |
+| `offset_blocks`, `linear_blocks`, `raw_blocks` | Frame-of-reference blocks: offsets from the block minimum, offsets from a fitted line (how ordered timestamps encode), and raw 64-bit values. |
+| `dict_blocks` | A per-block dictionary of distinct values and packed codes, for low-cardinality columns such as status codes. |
+| `runs_blocks` | Runs of equal values, each stored once, for columns whose values repeat in long stretches. |
+| `patched_blocks` | Frame of reference over all but a few outliers, which are stored apart. |
+| `bits_per_value` | Encoded payload bits per value over all blocks: packed values plus dictionaries, run layouts and outliers. Raw blocks count 64. |
+
+`zone_overlap` is the number to watch. Near 1, a range query reads about the
+blocks its range covers plus one at each edge; near `blocks`, the zones prune
+nothing and a 1-hour range over a segment holding a day of shuffled logs
+reads every block. A column holding a
+single distinct value reports a `zone_overlap` of 0 and `tight_blocks` of 1.
+Values are in the stored representation, epoch units of the field (milliseconds or nanoseconds) for DATE.
 
 ## Threads and streaming backpressure
 
