@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "S3FaultProxy.h"
 #include "luxir/store/object/Crc64Nvme.h"
+#include "luxir/store/object/S3List.h"
 
 #include <algorithm>
 #include <atomic>
@@ -436,6 +437,7 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
     std::lock_guard lock(proxy.mutex);
     auto& observed = proxy.trace[traceIndex];
     observed.upstreamStatus = status;
+    if (status >= 400) observed.upstreamCode = s3::errorCode(body);
     if (observed.uploads && observed.method == "POST" && status == 200) {
       constexpr std::string_view start = "<UploadId>";
       if (auto from = body.find(start); from != body.npos) {

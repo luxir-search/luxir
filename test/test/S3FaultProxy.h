@@ -43,6 +43,7 @@ public:
     size_t length = 0; // Declared request body length.
     uint64_t bodyCrc = 0; // CRC64NVME over bytes read from the client.
     unsigned upstreamStatus = 0;
+    std::string upstreamCode = ""; // The S3 error code from the upstream response, when present.
     unsigned injectedStatus = 0; // A response sent by the proxy without contacting the origin.
     std::string initiatedId = "";
     bool lostReply = false; // The origin answered and the proxy dropped the reply.

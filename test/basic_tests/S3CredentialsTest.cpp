@@ -1,5 +1,6 @@
 // Copyright 2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
+#include "luxir/server/BucketSyncer.h"
 #include "luxir/server/Prometheus.h"
 #include "luxir/server/Stats.h"
 #include "luxir/store/FileIOException.h"
@@ -9,6 +10,7 @@
 #include "luxir/store/object/ObjectUpload.h"
 #include "luxir/store/object/S3Curl.h"
 #include "luxir/store/object/S3ObjectStore.h"
+#include "luxir/util/DateTime.h"
 #include "luxir/util/log.h"
 #include "luxir/util/luxir_util.h"
 #include "spdlog/sinks/callback_sink.h"
@@ -16,7 +18,9 @@
 #include "test/CollectionHelper.h"
 #include "test/CredentialEndpoint.h"
 #include "test/S3FaultProxy.h"
+#include "test/TestProcess.h"
 
+#include <cstdlib>
 #include <expected>
 #include <fstream>
 #include <future>
@@ -1776,16 +1780,22 @@ struct Session {
   std::string access;
   std::string secret;
   std::string token;
+  std::chrono::system_clock::time_point expiry; // The server's STS expiration.
+
+  Endpoint::Reply reply(std::chrono::system_clock::time_point until) const {
+    return {200, Endpoint::credentials(access, secret, token, until)};
+  }
 };
 
 // A temporary session from the test server's own STS, asked with the root keys of the fixture. Empty when
 // the server issues none.
-std::optional<Session> mintSession(const S3Options& options) {
+std::optional<Session> mintSession(const S3Options& options, int durationSeconds) {
   auto runtime = s3::curlRuntime();
   auto easy = s3::easyHandle();
   std::string reply;
   auto user = bucket_test::env("AWS_ACCESS_KEY_ID") + ':' + bucket_test::env("AWS_SECRET_ACCESS_KEY");
   auto signature = "aws:amz:" + options.region + ":sts";
+  auto form = "Action=AssumeRole&Version=2011-06-15&DurationSeconds=" + std::to_string(durationSeconds);
   auto receive = +[](char* data, size_t unit, size_t count, void* context) {
     ((std::string*)context)->append(data, unit * count);
     return unit * count;
@@ -1794,7 +1804,7 @@ std::optional<Session> mintSession(const S3Options& options) {
   curl_easy_setopt(easy.get(), CURLOPT_PROXY, "");
   curl_easy_setopt(easy.get(), CURLOPT_AWS_SIGV4, signature.c_str());
   curl_easy_setopt(easy.get(), CURLOPT_USERPWD, user.c_str());
-  curl_easy_setopt(easy.get(), CURLOPT_POSTFIELDS, "Action=AssumeRole&Version=2011-06-15&DurationSeconds=900");
+  curl_easy_setopt(easy.get(), CURLOPT_POSTFIELDS, form.c_str());
   curl_easy_setopt(easy.get(), CURLOPT_TIMEOUT, 10L);
   curl_easy_setopt(easy.get(), CURLOPT_WRITEFUNCTION, receive);
   curl_easy_setopt(easy.get(), CURLOPT_WRITEDATA, &reply);
@@ -1808,8 +1818,12 @@ std::optional<Session> mintSession(const S3Options& options) {
     from += open.size();
     return reply.substr(from, reply.find("</", from) - from);
   };
-  Session session = {field("AccessKeyId"), field("SecretAccessKey"), field("SessionToken")};
-  if (status != 200 || session.access.empty() || session.secret.empty() || session.token.empty()) return {};
+  if (status != 200) return {};
+  auto expiry = parseDateLiteralRange(field("Expiration"), TimeZone::utc());
+  if (!expiry || expiry->range.lo <= 0 || expiry->range.lo >= 7'258'118'400'000) return {};
+  Session session{field("AccessKeyId"), field("SecretAccessKey"), field("SessionToken"),
+                  std::chrono::system_clock::time_point(std::chrono::milliseconds(expiry->range.lo))};
+  if (session.access.empty() || session.secret.empty() || session.token.empty()) return {};
   return session;
 }
 
@@ -1818,19 +1832,27 @@ std::optional<Session> mintSession(const S3Options& options) {
 class S3SessionTest : public S3RefreshTest {
 protected:
   S3Options server;
-  std::vector<Session> sessions;
+  std::vector<Session> sessions; // Sessions the parent minted and labelled in the proxy.
   std::unique_ptr<S3ObjectStore> origin;  // The bucket as the fixture's root keys see it, for checks and cleanup.
-  std::unique_ptr<S3FaultProxy> wire;
-  std::string prefix = "credentials-test-" + newUuid() + '/';
+  std::unique_ptr<S3FaultProxy> wire; // Forwards to the real bucket under the client's own signature.
+  std::string prefix = "credentials-test-" + newUuid() + '/'; // Passed to the child as its role.
 
   void SetUp() override {
+    if (const char* role = TestProcess::role()) {
+      prefix = role;
+      ASSERT_TRUE(std::getenv("AWS_ACCESS_KEY_ID") == nullptr);
+      ASSERT_TRUE(std::getenv("AWS_SECRET_ACCESS_KEY") == nullptr);
+      ASSERT_TRUE(std::getenv("AWS_SESSION_TOKEN") == nullptr);
+      return;
+    }
     if (!bucket_test::versityConfigured() || !bucket_test::proxyOrigin()) GTEST_SKIP() << "no plain HTTP S3 test server";
     server = bucket_test::testS3Options();
     origin = std::make_unique<S3ObjectStore>(server);
     wire = std::make_unique<S3FaultProxy>(server.endpoint);
     for (int number = 1; number <= 5; ++number) {
-      auto session = mintSession(server);
-      if (!session) GTEST_SKIP() << "the S3 test server issues no sessions (start it as rustfs)";
+      auto session = mintSession(server, number == 2 ? 1800 : 900);
+      if (number == 1 && !session) GTEST_SKIP() << "the S3 test server issues no sessions (start it as rustfs)";
+      ASSERT_TRUE(session.has_value()) << "STS failed after opening the first session";
       // The real access ids stay out of the trace: each session is traced under a label.
       wire->labelSigner(session->access, label(number));
       sessions.push_back(std::move(*session));
@@ -1849,17 +1871,40 @@ protected:
 
   static std::string label(int number) { return "session " + std::to_string(number); }
 
-  // The real sessions last fifteen minutes. The endpoint states an expiry for the test's clock to cross.
+  // These tests use an expiry for the synthetic clock to cross.
   Endpoint::Reply handOut(int number, std::chrono::minutes life = 60min) const {
     const auto& session = sessions[number - 1];
-    return {200, Endpoint::credentials(session.access, session.secret, session.token, clock.utc() + life)};
+    return session.reply(clock.utc() + life);
+  }
+
+  Endpoint::Reply actual(int number) const {
+    const auto& session = sessions[number - 1];
+    return session.reply(session.expiry);
+  }
+
+  std::shared_ptr<S3ObjectStore> openScripted(S3RefreshTuning tuning = {}) {
+    provider = s3RefreshingCredentials(s3ContainerCredentials({.fullUri = endpoint.origin() + "/synthetic-path"}),
+                                       std::move(tuning));
+    return std::make_shared<S3ObjectStore>(server, provider);
   }
 
   std::shared_ptr<S3ObjectStore> openOnFirst() {
     endpoint.always(handOut(1));
-    provider = s3RefreshingCredentials(s3ContainerCredentials({.fullUri = endpoint.origin() + "/synthetic-path"}),
-                                       clock.tuning());
-    return std::make_shared<S3ObjectStore>(server, provider);
+    return openScripted(clock.tuning());
+  }
+
+  TestProcess startNodeChild(const std::filesystem::path& path) {
+    endpoint.next(actual(1));
+    endpoint.always(actual(2));
+    return TestProcess(path, prefix, [this](std::vector<std::string>& environment) {
+      std::erase_if(environment, [](std::string_view entry) {
+        return entry.starts_with("AWS_ACCESS_KEY_ID=") || entry.starts_with("AWS_SECRET_ACCESS_KEY=") ||
+            entry.starts_with("AWS_SESSION_TOKEN=") || entry.starts_with("AWS_CONTAINER_") ||
+            entry.starts_with("LUXIR_TEST_S3_ENDPOINT=");
+      });
+      environment.push_back("AWS_CONTAINER_CREDENTIALS_FULL_URI=" + endpoint.origin() + "/synthetic-path");
+      environment.push_back("LUXIR_TEST_S3_ENDPOINT=" + wire->endpoint());
+    });
   }
 
   // S3 calls the token of the next request that `match` selects expired, and the endpoint has session `next`.
@@ -1988,29 +2033,27 @@ TEST_F(S3SessionTest, RejectedRequestsAreRepeatedAsTheyWere) {
   EXPECT_EQ(0u, log.count("the next fetch waits"));
 }
 
-std::shared_ptr<S3ObjectStore> writerStore;  // What the storage backend below writes through, while a test runs.
-std::string writerPrefix;
-const bool registered = [] {
-  StorageRegistry::global().addBackend("s3_sessions", [](const StorageContext& ctx) {
-    return std::make_unique<ObjectDirFactory>(writerStore, "s3_sessions", writerStore->nameSpace(), writerPrefix,
-        ObjectDirFactory::defaultMaxWholeBytes, ObjectAccess::WRITE, std::stop_token(), ctx.config.store.data_dir);
-  });
-  return true;
-}();
-
 // A node that writes its index straight to the bucket has acknowledged rows when S3 calls its session
 // expired, in the middle of the file that holds them. The flush goes through and the commit is durable.
 TEST_F(S3SessionTest, ADirectWriterFlushesAcknowledgedRowsAcrossARejection) {
-  writerStore = openOnFirst();
-  writerPrefix = prefix;
-  auto clear = scope_guard([] { writerStore.reset(); });
-  bucket_test::Temp scratch;
-  LuxirConfig config;
-  config.node.id = "direct-fixture";
-  config.store.backend = "s3_sessions";
-  config.store.data_dir = scratch.path;
-  config.store.layers = {"cache"};
-  config.store.options["cache"]["bytes"] = "32MiB";
+  if (!TestProcess::role()) {
+    bucket_test::Temp scratch;
+    auto child = startNodeChild(scratch.path);
+    ASSERT_EQ('R', child.receive());
+    wire->next({.method = "PUT", .partNumber = 1}, S3FaultProxy::RESPONSE, 403, refusal("ExpiredToken"));
+    child.send('C');
+    ASSERT_EQ(0, child.join());
+    EXPECT_EQ(3u, endpoint.requests().size());
+    EXPECT_EQ(1u, expectRepeats());
+    auto trace = wire->trace();
+    ASSERT_FALSE(trace.empty());
+    EXPECT_EQ(label(2), trace.back().signer);
+    for (const auto& request : trace) EXPECT_TRUE(request.signer == label(1) || request.signer == label(2)) << request.method;
+    return;
+  }
+
+  auto config = bucket_test::directWriterConfig(TestProcess::path(), prefix, bucket_test::testS3Options().endpoint);
+  config.store.options["s3"]["credentials"] = "container";
   config.index.max_ram_mb = 0;
   config.index.max_inverter_ram_mb = 256;
   {
@@ -2018,34 +2061,133 @@ TEST_F(S3SessionTest, ADirectWriterFlushesAcknowledgedRowsAcrossARejection) {
     bucket_test::largeStoredSchema(writer);
     ASSERT_TRUE(bucket_test::add(writer, "first"));
     auto index = writer.getCollection("main")->getShard()->requireIndexWriter();
-    reject({.method = "PUT", .partNumber = 1}, 403, 2);
+    TestProcess::reply('R');
+    ASSERT_EQ('C', TestProcess::command());
     ASSERT_TRUE(bucket_test::largeStoredBatch(writer, 0, 40, false, false).success);  // Acknowledged, in one multipart file.
     CollectionHelper::UpdateBuilder commit;
     auto result = CollectionHelper(writer).submit(commit.commit());
     ASSERT_TRUE(result.success) << result.error_message;
     EXPECT_FALSE(index->isClosed());
-    auto stats = writerStore->stats();
-    EXPECT_EQ(1u, stats.authReplays);
-    EXPECT_EQ(1u, stats.credentialRejections);
-    EXPECT_EQ(2u, stats.credentialFetches);
     std::pmr::monotonic_buffer_resource arena;
     api::StatsResponse response;
     gatherStats(writer, {}, response, arena);
     ASSERT_TRUE(response.s3);
     EXPECT_EQ(1u, response.s3->auth_replays);
+    EXPECT_EQ(1u, response.s3->credential_rejections);
+    EXPECT_EQ(2u, response.s3->credential_fetches);
     ASSERT_TRUE(response.s3->credential_seconds);
     response.s3->credential_seconds = 0;
     EXPECT_TRUE(renderPrometheus(response).contains("luxir_s3_credential_seconds{role=\"storage\"} 0\n"));
   }
-  // The part that was rejected went again with the same bytes, and the second session signed what came last.
-  EXPECT_EQ(1u, expectRepeats());
-  auto trace = wire->trace();
-  ASSERT_FALSE(trace.empty());
-  EXPECT_EQ(label(2), trace.back().signer);
-  for (const auto& request : trace) EXPECT_TRUE(request.signer == label(1) || request.signer == label(2)) << request.method;
-  // A reader with the fixture's root keys finds every acknowledged row.
-  LuxirNode reader(bucket_test::readerConfig(bucket_test::writerConfig({}, prefix, true), true), LuxirNode::Mode::PULL);
+  auto readerConfig = bucket_test::readerConfig(bucket_test::writerConfig({}, prefix, true), true);
+  readerConfig.store.options["s3"]["credentials"] = "container";
+  LuxirNode reader(readerConfig, LuxirNode::Mode::PULL);
   EXPECT_EQ(41u, bucket_test::searchRows(reader).size());
+}
+
+TEST_F(S3SessionTest, BucketSyncOpensContainerCredentialsOnFirstTenant) {
+  if (!TestProcess::role()) {
+    bucket_test::Temp scratch;
+    auto child = startNodeChild(scratch.path);
+    ASSERT_EQ('R', child.receive());
+    EXPECT_TRUE(endpoint.requests().empty());
+    EXPECT_TRUE(wire->trace().empty());
+    child.send('C');
+    ASSERT_EQ(0, child.join());
+
+    EXPECT_EQ(2u, endpoint.requests().size());
+    auto trace = wire->trace();
+    EXPECT_TRUE(std::ranges::any_of(trace, [&](const auto& request) {
+      return request.signer == label(1) && request.method == "PUT" &&
+          request.path.ends_with("/STATE") && request.upstreamStatus == 200;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(trace, [&](const auto& request) {
+      return request.signer == label(2) && request.method == "GET" && request.range && request.upstreamStatus == 206;
+    }));
+    for (const auto& request : trace) EXPECT_TRUE(request.signer == label(1) || request.signer == label(2)) << request.method;
+    return;
+  }
+
+  auto config = bucket_test::writerConfig(TestProcess::path(), prefix, true);
+  config.bucket_sync.options["credentials"] = "container";
+  {
+    LuxirNode writer(config, LuxirNode::Mode::PULL);
+    std::pmr::monotonic_buffer_resource arena;
+    api::StatsResponse response;
+    gatherStats(writer, {}, response, arena);
+    EXPECT_FALSE(response.s3);
+    TestProcess::reply('R');
+    ASSERT_EQ('C', TestProcess::command());
+    ASSERT_TRUE(bucket_test::add(writer, "one"));
+    ASSERT_TRUE(poll([&] { return writer.getBucketSyncer()->status().state == "in sync"; }));
+  }
+  LuxirNode reader(bucket_test::readerConfig(config, true), LuxirNode::Mode::PULL);
+  const std::vector<std::pair<std::string, std::string>> expected{{"one", "stored one"}};
+  EXPECT_EQ(expected, bucket_test::searchRows(reader));
+}
+
+TEST_F(S3SessionTest, ATokenForAnotherSessionDoesNotRetryOrRenew) {
+  const auto& first = sessions[0];
+  const auto& second = sessions[1];
+  ASSERT_TRUE(first.token != second.token);
+  endpoint.next(actual(1));
+  ASSERT_EQ(std::nullopt, failed([&] { openScripted()->list(prefix, 0, {}); }));
+
+  endpoint.next({200, Endpoint::credentials(first.access, first.secret, second.token, first.expiry)});
+  endpoint.always(actual(2));
+  auto asked = endpoint.requests().size();
+  auto store = openScripted();
+  auto before = store->stats();
+  EXPECT_EQ(Kind::CONFIGURATION, failed([&] { store->list(prefix, 0, {}); }));
+  ASSERT_FALSE(failures.empty());
+  EXPECT_TRUE(failures.back().contains("S3 403 InvalidAccessKeyId"));
+  auto after = store->stats();
+  EXPECT_EQ(before.attempts + 1, after.attempts);
+  EXPECT_EQ(1u, before.credentialFetches);
+  EXPECT_EQ(before.credentialFetches, after.credentialFetches);
+  EXPECT_EQ(before.retries, after.retries);
+  EXPECT_EQ(before.credentialRejections, after.credentialRejections);
+  EXPECT_EQ(before.authReplays, after.authReplays);
+  EXPECT_EQ(asked + 1, endpoint.requests().size());
+
+  auto trace = wire->trace();
+  ASSERT_EQ(2u, trace.size());
+  EXPECT_EQ(label(1), trace[0].signer);
+  EXPECT_EQ(200u, trace[0].upstreamStatus);
+  EXPECT_EQ(label(1), trace[1].signer);
+  EXPECT_EQ(403u, trace[1].upstreamStatus);
+  EXPECT_EQ("InvalidAccessKeyId", trace[1].upstreamCode);
+  EXPECT_EQ(0u, trace[1].injectedStatus);
+}
+
+TEST_F(S3SessionTest, ARealSessionExpiryTriggersOneRenewal) {
+  if (bucket_test::env("LUXIR_TEST_S3_REAL_EXPIRY") != "1") GTEST_SKIP() << "set LUXIR_TEST_S3_REAL_EXPIRY=1";
+
+  // Let RustFS reach its actual expiry before the client's renewal and signing cutoff.
+  const auto& first = sessions[0];
+  endpoint.next(first.reply(std::chrono::system_clock::now() + 1h));
+  endpoint.always(actual(2));
+  auto store = openScripted();
+  ASSERT_EQ(std::nullopt, failed([&] { store->list(prefix, 0, {}); }));
+  std::this_thread::sleep_until(first.expiry + 3s);
+  EXPECT_EQ(std::nullopt, failed([&] { store->list(prefix, 0, {}); }));
+
+  auto trace = wire->trace();
+  ASSERT_GE(trace.size(), 2u);
+  EXPECT_EQ(label(1), trace[0].signer);
+  EXPECT_EQ(200u, trace[0].upstreamStatus);
+  EXPECT_EQ(label(1), trace[1].signer);
+  EXPECT_EQ(400u, trace[1].upstreamStatus);
+  EXPECT_EQ("ExpiredToken", trace[1].upstreamCode);
+  EXPECT_EQ(0u, trace[1].injectedStatus);
+  ASSERT_EQ(3u, trace.size());
+  EXPECT_EQ(label(2), trace[2].signer);
+  EXPECT_EQ(200u, trace[2].upstreamStatus);
+  EXPECT_EQ(2u, endpoint.requests().size());
+  auto stats = store->stats();
+  EXPECT_EQ(2u, stats.credentialFetches);
+  EXPECT_EQ(1u, stats.credentialRejections);
+  EXPECT_EQ(1u, stats.authReplays);
 }
 
 } // namespace
