@@ -1136,8 +1136,11 @@ SplitPlan planBySegments(const api::IndexInfo& info, size_t parts) {
   return plan;
 }
 
-// Each document goes to the part xxh3-64 (seed 0) of its key value selects,
+// Each document goes to the part xxh3-64 (seed 1) of its key value selects,
 // modulo the number of parts, so a client can route later updates the same way.
+// The seed keeps routing apart from the seed-0 hashes of a part's own terms
+// (the dictionary's check byte, the id filter), which would otherwise hold few
+// distinct values among the keys of one part.
 // Terms ascend, so a document with several values goes with its least one;
 // a document without the key goes to the first part.
 SplitPlan planByKey(IndexReader& reader, std::string_view key, size_t parts, const std::function<void()>& progress) {
@@ -1160,7 +1163,7 @@ SplitPlan planByKey(IndexReader& reader, std::string_view key, size_t parts, con
       TermsEnum terms(guard.pool(), postings, *info);
       while (terms.nextTerm()) {
         auto term = (std::string_view)terms.term();
-        auto part = (uint16_t)(XXH3_64bits(term.data(), term.size()) % parts);
+        auto part = (uint16_t)(XXH3_64bits_withSeed(term.data(), term.size(), 1) % parts);
         DocsOnlyEnum docs(terms);
         for (int32_t doc = docs.next(); doc != DocsEnumMeta::END; doc = docs.next()) {
           if (owner[(size_t)doc] == SplitPlan::NONE) owner[(size_t)doc] = part;

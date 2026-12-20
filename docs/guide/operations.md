@@ -725,7 +725,7 @@ updates and deletes can be routed to the one part that holds the document:
 curl -s localhost:9400/collections/_split -d '{"from":"users","parts":4,"key":"id"}'
 ```
 
-- The part of a value is `xxh3_64(value) % parts`, with seed 0 over the value's
+- The part of a value is `xxh3_64(value) % parts`, with seed 1 over the value's
   UTF-8 bytes as indexed. Numeric IDs use their canonical string form. Send each
   later update to `<from>_<part>` (or the `to` name at that position).
 - The key is `id` or an indexed string field, not a flattened one. A document

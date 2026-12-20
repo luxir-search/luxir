@@ -2020,7 +2020,7 @@ message SplitCollectionRequest {
   string tenant = 4;
   // Empty: each part receives whole segments, balanced by live documents.
   // Otherwise the id or a string field: a document goes to part
-  // xxh3_64(value, seed 0) % parts, by its least value if it has several, and
+  // xxh3_64(value, seed 1) % parts, by its least value if it has several, and
   // to the first part if it has none. Route later updates the same way.
   string key = 5;
 }

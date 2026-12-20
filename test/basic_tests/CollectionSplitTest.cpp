@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include <set>
 #include <gtest/gtest.h>
 #include <format>
 #include <memory_resource>
@@ -177,8 +178,8 @@ TEST(CollectionSplitStorageTest, httpSplitLinksFilesAndSurvivesRestart) {
   LuxirNode node(config);
   auto k0 = idsOf(node, "k0"), k1 = idsOf(node, "k1");
   EXPECT_EQ(4u, k0.size() + k1.size());
-  for (const auto& id : k0) EXPECT_EQ(0u, XXH3_64bits(id.data(), id.size()) % 2) << id;
-  for (const auto& id : k1) EXPECT_EQ(1u, XXH3_64bits(id.data(), id.size()) % 2) << id;
+  for (const auto& id : k0) EXPECT_EQ(0u, XXH3_64bits_withSeed(id.data(), id.size(), 1) % 2) << id;
+  for (const auto& id : k1) EXPECT_EQ(1u, XXH3_64bits_withSeed(id.data(), id.size(), 1) % 2) << id;
 }
 
 // A step that outlasts the pin idle timeout (a part copied byte by byte from
@@ -214,7 +215,7 @@ TEST_F(CollectionSplitTest, catalogActivatesPartsTogether) {
 }
 
 namespace {
-size_t partOf(std::string_view value, size_t parts) { return XXH3_64bits(value.data(), value.size()) % parts; }
+size_t partOf(std::string_view value, size_t parts) { return XXH3_64bits_withSeed(value.data(), value.size(), 1) % parts; }
 }
 
 TEST_F(CollectionSplitTest, keyRoutesEachDocumentByItsHash) {
@@ -287,4 +288,15 @@ TEST_F(CollectionSplitTest, keyWithoutRoutableTermsIsRefused) {
   ASSERT_TRUE(big.indexAll({flatdoc("id", "u3", "k", "red")}, UpdateMessage::COMMIT).success);
   EXPECT_THROW(node.splitCollection(CollectionId::of("big"), to, "k"), RequestError);
   EXPECT_FALSE(node.collections().catalog().find("q0"));
+}
+
+// The keys routed to one part of 256 still differ in the low byte of their
+// seed-0 hash, which the dictionary's check byte and the id filter use.
+TEST(CollectionSplitRoutingTest, routingIsIndependentOfTheTermCheckByte) {
+  std::set<uint8_t> checks;
+  for (int i = 0; checks.size() < 200 && i < 1000000; i++) {
+    auto key = "d" + std::to_string(i);
+    if (partOf(key, 256) == 0) checks.insert((uint8_t)XXH3_64bits(key.data(), key.size()));
+  }
+  EXPECT_GE(checks.size(), 200u);
 }
