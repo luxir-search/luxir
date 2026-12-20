@@ -1448,6 +1448,8 @@ std::vector<IndexWriter::MergeSource> IndexWriter::_selectPackingMergeLocked(
   // Admission can release the lock, so each start reads segInfos afresh.
   std::optional<uint64_t> after;
   for (;;) {
+    // Each step can be a cap-sized merge: a closing writer does not start another.
+    if (isClosed()) throw IndexWriterClosedError("Writer closed during force merge selection");
     std::vector<SegInfo*> live;
     for (const auto& [id, seg] : segInfos) if (seg->liveDocs) live.push_back(seg.get());
     if (live.size() <= target) return {};
@@ -1808,14 +1810,19 @@ bool IndexWriter::_sortPassQuietLocked() {
 bool IndexWriter::_idleMergeQuietLocked() {
   int64_t ms = _mergeLimitsLocked().idleMergeAfterMs;
   if (ms <= 0 || segInfos.size() < 2) return false;
+  // Before the quiet time is up the timer asks again, whatever the inverters
+  // do: asking for a wake at their drain would add a merge check per flush to
+  // every collection that is being written.
+  auto due = std::max(lastFlush, lastIdleMerge) + std::chrono::milliseconds(ms);
+  if (due > DeadlineScheduler::Clock::now()) {
+    DeadlineScheduler::global().arm(sortPassSlot, due);
+    return false;
+  }
   if (!busyInverters.empty() || !flushingInverters.empty()) {
     sortWaitingForInverters = true;
     return false;
   }
-  auto due = std::max(lastFlush, lastIdleMerge) + std::chrono::milliseconds(ms);
-  if (due <= DeadlineScheduler::Clock::now()) return true;
-  DeadlineScheduler::global().arm(sortPassSlot, due);
-  return false;
+  return true;
 }
 
 void IndexWriter::_wakeQuietSortLocked() {
