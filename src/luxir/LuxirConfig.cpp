@@ -167,14 +167,14 @@ void LuxirConfig::addOptions(CLI::App& app) {
           }
           auto key = pair.substr(0, eq);
           if (key != "endpoint" && key != "region" && key != "bucket" && key != "prefix" && key != "path-style" &&
-              key != "ca-file" && key != "active-transfers" && key != "upload-transfers" && key != "max-attempts" &&
-              key != "timeout-ms" && key != "upload-timeout-ms" && key != "stall-timeout-s" &&
+              key != "ca-file" && key != "credentials" && key != "active-transfers" && key != "upload-transfers" &&
+              key != "max-attempts" && key != "timeout-ms" && key != "upload-timeout-ms" && key != "stall-timeout-s" &&
               key != "connect-timeout-ms") {
             throw CLI::ValidationError("--bucket-sync.option", "unknown S3 target option");
           }
           options[key] = pair.substr(eq + 1);
         }
-      }, "S3 target KEY=VALUE (repeatable, AWS credentials come from the environment)")
+      }, "S3 target KEY=VALUE (repeatable, credentials=env|container selects where AWS credentials come from)")
       ->expected(1)->multi_option_policy(CLI::MultiOptionPolicy::TakeAll);
   app.add_flag("--read-only", read_only,
                "Serve an existing data directory without the write lock; rejects all updates");

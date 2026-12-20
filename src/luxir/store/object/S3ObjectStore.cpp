@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "S3ObjectStore.h"
+#include "S3Curl.h"
 #include "S3List.h"
 #include "Crc64Nvme.h"
 #include "luxir/store/ReadServiceQueue.h"
@@ -14,7 +15,6 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
-#include <curl/curl.h>
 #include <limits>
 #include <mutex>
 #include <openssl/err.h>
@@ -35,65 +35,23 @@ using Clock = std::chrono::steady_clock;
 using Time = Clock::time_point;
 using Millis = std::chrono::milliseconds;
 
-class EnvironmentCredentials final : public S3CredentialProvider {
-public:
-  S3Credentials credentials() const override {
-    auto value = [](const char* name) { const char* s = std::getenv(name); return s ? s : ""; };
-    return {value("AWS_ACCESS_KEY_ID"), value("AWS_SECRET_ACCESS_KEY"), value("AWS_SESSION_TOKEN")};
-  }
-};
-
-void checkCredentials(const S3Credentials& credentials) {
-  for (auto* credential : {&credentials.accessKey, &credentials.secretKey, &credentials.sessionToken}) {
-    if (std::ranges::any_of(*credential, [](unsigned char c) { return c < 32 || c == 127; })) {
-      throw ObjectStoreError(Kind::CONFIGURATION, "S3 credentials contain invalid bytes");
-    }
-  }
-  if (credentials.accessKey.empty() || credentials.secretKey.empty()) {
-    throw ObjectStoreError(Kind::CONFIGURATION, "S3 requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY");
-  }
-}
-
-S3Credentials readCredentials(const S3CredentialProvider& provider) {
-  S3Credentials result;
+// Reads the provider for open or for one attempt. Null while a source that renews itself has nothing usable.
+// A typed failure keeps its kind. Any other exception may quote what the provider holds, so it is replaced.
+S3CredentialProvider::Snapshot readCredentials(const S3CredentialProvider& provider) {
+  S3CredentialProvider::Snapshot result;
   try { result = provider.credentials(); }
+  catch (const ObjectStoreError&) { throw; }
   catch (...) { throw ObjectStoreError(Kind::CONFIGURATION, "S3 credential provider failed"); }
-  checkCredentials(result);
+  if (result) checkS3Credentials(result->credentials);
   return result;
 }
 
-using Url = std::unique_ptr<CURLU, decltype(&curl_url_cleanup)>;
-using Easy = std::unique_ptr<CURL, decltype(&curl_easy_cleanup)>;
-using Multi = std::unique_ptr<CURLM, decltype(&curl_multi_cleanup)>;
-
-Easy easyHandle() {
-  return Easy(curl_easy_init(), curl_easy_cleanup);
-}
-
-struct CurlRuntime {
-  CurlRuntime() {
-    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) throw std::runtime_error("curl initialization failed");
-    try {
-      auto info = curl_version_info(CURLVERSION_NOW);
-      if (!(info->features & CURL_VERSION_ASYNCHDNS)) throw std::runtime_error("S3 requires curl with asynchronous DNS");
-      if (!(info->features & CURL_VERSION_SSL)) throw std::runtime_error("S3 requires curl with TLS support");
-      auto easy = easyHandle();
-      if (!easy) throw std::bad_alloc();
-      if (curl_easy_setopt(easy.get(), CURLOPT_AWS_SIGV4, "aws:amz:us-east-1:s3") != CURLE_OK) {
-        throw std::runtime_error("S3 requires curl with SigV4 support");
-      }
-    } catch (...) {
-      curl_global_cleanup();
-      throw;
-    }
-  }
-  ~CurlRuntime() { curl_global_cleanup(); }
-};
-
-std::shared_ptr<const CurlRuntime> curlRuntime() {
-  static auto runtime = std::make_shared<const CurlRuntime>();
-  return runtime;
-}
+using s3::curlRuntime;
+using s3::CurlRuntime;
+using s3::Easy;
+using s3::easyHandle;
+using s3::Multi;
+using s3::Url;
 
 bool dnsName(std::string_view text, bool dotted) {
   return !text.empty() && std::ranges::all_of(text, [&](unsigned char c) {
@@ -120,7 +78,8 @@ void validateNamesAndLimits(const S3Options& options) {
   }
 }
 
-std::string bucketUrl(const S3Options& options) {
+// `renews`: the credentials come from a source that renews them.
+std::string bucketUrl(const S3Options& options, bool renews) {
   std::string endpoint = options.endpoint.empty() ? "https://s3." + options.region + ".amazonaws.com" : options.endpoint;
   curlRuntime(); // Option checks reach the URL parser before any store has initialized curl.
   Url url(curl_url(), curl_url_cleanup);
@@ -139,6 +98,14 @@ std::string bucketUrl(const S3Options& options) {
   auto host = get(CURLUPART_HOST);
   auto port = get(CURLUPART_PORT);
   if (host.empty() || (!options.pathStyle && host.starts_with('['))) invalid();
+  // A source that renews credentials hands out session tokens, which every request carries in a header. In
+  // the clear they go only to this machine: to the endpoint's own host when it is a loopback address or the
+  // name localhost. A bucket label in front of that host makes another name, which nothing ties to loopback.
+  if (renews && endpoint.starts_with("http://") &&
+      !(options.pathStyle && (s3::loopbackAddress(host) || s3::localhostName(host)))) {
+    throw ObjectStoreError(Kind::CONFIGURATION, "S3 credentials from a source that renews them need an HTTPS endpoint. "
+        "Plain HTTP is accepted only with path-style addressing of a loopback address or localhost.");
+  }
   auto authority = host + (port.empty() ? "" : ":" + port);
   // A wildcard certificate, as AWS uses, covers one label, so a dotted bucket cannot be a verified host.
   if (!options.pathStyle && options.bucket.contains('.') && endpoint.starts_with("https://")) {
@@ -181,6 +148,8 @@ bool exactRange(std::string_view header, const ObjectStore::Range& range) {
 }
 
 constexpr size_t kErrorBodyBytes = 4096;
+constexpr std::string_view credentialDeadline = "request deadline expired while waiting for credentials";
+constexpr std::string_view credentialsMissing = "credentials are not available: the last fetch produced none to use";
 constexpr uint32_t throttleCapMultiplier = 20;  // The longest throttling delay ceiling is this many times throttleBase.
 
 // Response text that may appear in a message: letters, digits and the punctuation its kind of token uses.
@@ -270,9 +239,11 @@ struct Checked {
   Trust trust;
 };
 
-Checked checkOptions(const S3Options& options) {
+// `renews`: the provider that the store opens with renews its credentials, whatever source the options name.
+Checked checkOptions(const S3Options& options, bool renews = false) {
   validateNamesAndLimits(options);
-  Checked checked = {bucketUrl(options), loadTrust(options.caFile)};
+  renews |= options.credentials != S3CredentialSource::ENV;
+  Checked checked = {bucketUrl(options, renews), loadTrust(options.caFile)};
   if (options.endpoint.starts_with("http://")) checked.trust = {}; // Checked for any endpoint, used only with TLS.
   return checked;
 }
@@ -354,10 +325,6 @@ bool retryNetwork(CURLcode code) {
 
 } // namespace
 
-std::shared_ptr<const S3CredentialProvider> S3CredentialProvider::environment() {
-  return std::make_shared<EnvironmentCredentials>();
-}
-
 struct S3ObjectStore::State {
   struct Attempt;
   struct Waiter {
@@ -388,6 +355,10 @@ struct S3ObjectStore::State {
     uint32_t attempts = 0;
     uint32_t ambiguousAttempt = 0; // Attempt that set firstAmbiguous.
     uint32_t throttles = 0;        // Attempts answered by a throttling reply. They spend none of maxAttempts.
+    // Set while no credentials are usable: the provider's fetch round that this request joined. It waits on
+    // the timers alone, with no slot and no place in a ready queue.
+    std::shared_ptr<const S3CredentialRound> credentialRound;
+    bool credentialsAwaited = false;  // Joined a round since its last attempt was sent. It joins no second one.
 
     void markAmbiguous(Kind kind, uint16_t status = 0) noexcept {
       if (conditional() && !firstAmbiguous) {
@@ -446,6 +417,7 @@ struct S3ObjectStore::State {
     std::exception_ptr callbackError;
     const char* invalid = nullptr;       // Protocol error recorded without throwing through curl.
     uint64_t bytes = 0;                 // Reset on every HTTP response, including an internal retry.
+    uint64_t generation = 0;            // Of the credentials that signed this attempt.
     long status = 0;
     bool finalHeaders = false;
 
@@ -587,7 +559,7 @@ struct S3ObjectStore::State {
 
   const std::shared_ptr<const CurlRuntime> runtime; // Survives all curl handles, including on a draining worker.
   const S3Options options;
-  const std::shared_ptr<const S3CredentialProvider> credentials;
+  const std::shared_ptr<S3CredentialProvider> credentials;
   const std::string baseUrl;
   const std::string signature;
   const Trust trust;
@@ -598,6 +570,7 @@ struct S3ObjectStore::State {
   Queue completed;                     // Reactor hands off callback work under mutex.
   bool stopping = false;
   bool ioStopped = false;
+  bool attached = false;                // This store listens to the provider, and so stops it.
   std::mutex joinMutex;                 // Serializes external shutdown callers.
   std::thread io;
   std::thread callbacks;
@@ -609,6 +582,7 @@ struct S3ObjectStore::State {
   ReadServiceQueue reads;
   std::vector<std::pair<const char*, ReadClass>> promotions;  // Under mutex: see S3ObjectStore::promoteRange.
   std::atomic<bool> cancelPending = false;  // A stop callback asks the reactor to scan timers.
+  std::atomic<bool> credentialsChanged = false;  // A fetch round ended: the reactor scans timers for its waiters.
   Timers timers;                       // One wakeup per queued, delayed or active transfer.
   uint32_t active[Condition::ADMISSION_COUNT] = {};
   std::minstd_rand random = std::minstd_rand(std::random_device()());
@@ -618,9 +592,10 @@ struct S3ObjectStore::State {
   std::atomic<uint64_t> backoffs = 0;
   std::atomic<uint64_t> ambiguousBegins = 0;
   std::atomic<uint64_t> throttles = 0;
+  std::atomic<uint64_t> credentialWaiters = 0;  // Requests with a credentialRound.
 
   State(std::shared_ptr<const CurlRuntime> runtime, S3Options options,
-        std::shared_ptr<const S3CredentialProvider> credentials, Checked checked)
+        std::shared_ptr<S3CredentialProvider> credentials, Checked checked)
       : runtime(std::move(runtime)), options(std::move(options)), credentials(std::move(credentials)),
         baseUrl(std::move(checked.baseUrl)),
         signature("aws:amz:" + this->options.region + ":s3"), trust(std::move(checked.trust)) {
@@ -635,6 +610,8 @@ struct S3ObjectStore::State {
   }
 
   ~State() {
+    // The refresh worker wakes this multi, so it ends first, also for a store whose threads never started.
+    if (attached) credentials->stop();
     // If the last store owner was released by a callback, the workers still own State
     // until they finish draining. The last worker can reap the other thread here.
     join(io);
@@ -647,7 +624,23 @@ struct S3ObjectStore::State {
     else thread.join();
   }
 
+  // Opens a store: the first credentials are in hand before the reactor starts or anything is asked of the bucket.
+  static std::shared_ptr<State> open(S3Options options, Checked checked, std::shared_ptr<S3CredentialProvider> credentials) {
+    if (!credentials) throw std::invalid_argument("S3 needs a credential provider");
+    if (!readCredentials(*credentials)) throw ObjectStoreError(Kind::RETRY_EXHAUSTED, "S3 credentials are not available");
+    auto state = std::make_shared<State>(curlRuntime(), std::move(options), std::move(credentials), std::move(checked));
+    state->start(state);
+    return state;
+  }
+
   void start(const std::shared_ptr<State>& self) {
+    // Before the reactor: a request that waits for credentials must not miss the end of a fetch round. The
+    // worker ends the round first and stores this bit after, so the reactor that takes the bit sees the round.
+    credentials->listen([this] {
+      credentialsChanged.store(true, std::memory_order_release);
+      curl_multi_wakeup(multi.get());
+    });
+    attached = true;
     callbacks = std::thread([self] { self->deliver(); });
     callbackId = callbacks.get_id();
     try { io = std::thread([self] { self->run(); }); }
@@ -664,6 +657,8 @@ struct S3ObjectStore::State {
       stopping = true;
       curl_multi_wakeup(multi.get());
     }
+    // Outside the reactor's lock. A fetch in flight is interrupted, so a silent endpoint does not hold this up.
+    if (attached) credentials->stop();
     if (std::this_thread::get_id() == callbackId) return;
     std::lock_guard lock(joinMutex);
     join(io);
@@ -701,9 +696,10 @@ struct S3ObjectStore::State {
     if (request.attempts++) retries.fetch_add(1, std::memory_order_relaxed);
   }
 
-  void begin(Request& request, Time now) {
+  void begin(Request& request, Time now, const S3CredentialSnapshot& signer) {
     auto attempt = std::make_unique<Attempt>(*this, request);
-    auto auth = readCredentials(*credentials);
+    const auto& auth = signer.credentials;
+    attempt->generation = signer.generation;
     auto url = baseUrl + s3::encode(request.key(), true) + std::string(request.control.query);
     // Parse the object path verbatim before giving it to curl's S3 signer. The
     // signer rejects CURLOPT_PATH_AS_IS on an easy handle in current curl.
@@ -805,6 +801,7 @@ struct S3ObjectStore::State {
     auto& queue = ready[request.admission()];
     if (request.is_linked()) queue.erase(queue.iterator_to(request));
     if (request.read.queued) reads.remove(&request.read);
+    if (std::exchange(request.credentialRound, nullptr)) credentialWaiters.fetch_sub(1, std::memory_order_relaxed);
     // Deadline, shutdown and cancellation can interrupt an applying transfer.
     if (error && request.conditional() && (request.firstAmbiguous || request.attempt)) {
       if (request.attempt) request.markAmbiguous(Kind::CANCELLED);
@@ -835,6 +832,76 @@ struct S3ObjectStore::State {
       std::lock_guard lock(mutex);
       completed.push_back(request);
       completionReady.notify_one();
+    }
+  }
+
+  // Ends a request whose next attempt was never sent, for a local reason. The reply to an earlier attempt
+  // does not describe this failure, so the last record starts empty and takes only the new kind. The first
+  // ambiguity mark stays: an earlier attempt may still have applied.
+  void finishUnsent(Request& request, std::exception_ptr error) noexcept {
+    if (request.lastFailure) *request.lastFailure = Failure{Kind::DAMAGED};
+    finish(request, std::move(error));
+  }
+
+  // A slot is free for this request. It takes it only with credentials to sign with. Without any, a source
+  // that renews itself is fetching or backing off, and the request joins that round and waits on the timers,
+  // where its deadline, cancellation and shutdown still find it. It joins one round, not an outage.
+  void startAttempt(Request& request, Time now) noexcept {
+    try {
+      auto auth = readCredentials(*credentials);
+      if (!auth) {
+        // The round is taken, and asked whether it has ended, between two samples. One that had ended left
+        // what the second sample sees. One that was still open may end at any time from here on, with new
+        // keys too: the request joins it all the same, and its end sets the bit that the reactor scans on.
+        auto round = credentials->round();
+        bool ended = !round || round->ended.load(std::memory_order_acquire);
+        auth = readCredentials(*credentials);
+        if (!auth) {
+          if (ended && round && round->failure) throw failure(*round->failure, request, credentialsMissing);
+          if (ended || request.credentialsAwaited) {
+            throw failure(Kind::RETRY_EXHAUSTED, request, request.credentialsAwaited
+                ? "credentials are not available: they ran out before the request could be sent"
+                : "credentials are not available");
+          }
+          // From here on only local reasons can end the request, and the reply to an earlier attempt describes
+          // none of them. The first ambiguity mark stays: that attempt may still have applied.
+          if (request.lastFailure) *request.lastFailure = Failure{Kind::DAMAGED};
+          request.credentialRound = std::move(round);
+          request.credentialsAwaited = true;
+          credentialWaiters.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+      }
+      begin(request, now, *auth);
+      request.credentialsAwaited = false;
+    } catch (...) {
+      finishUnsent(request, std::current_exception());
+    }
+  }
+
+  // A fetch round ended. Each request that joined it takes that round's own result, whatever later rounds
+  // did: back to its queue if the round left credentials to use, and ended with the round's failure if not.
+  void resumeWaiters() noexcept {
+    if (!credentialsChanged.exchange(false, std::memory_order_acquire)) return;
+    if (!credentialWaiters.load(std::memory_order_relaxed)) return;
+    auto now = Clock::now();
+    for (auto it = timers.begin(); it != timers.end();) {
+      auto& request = *it++;
+      if (!request.credentialRound || !request.credentialRound->ended.load(std::memory_order_acquire)) continue;
+      auto failed = request.credentialRound->failure;
+      if (!failed) {
+        request.credentialRound.reset();
+        credentialWaiters.fetch_sub(1, std::memory_order_relaxed);
+        enqueue(request);  // A ranged read that nobody waits for any more is found there, as any queued one is.
+        continue;
+      }
+      try {
+        // The request's own end goes first: a deadline that passed while the fetch ran is a timeout, and a
+        // ranged read that nobody waits for is abandoned, so a reader that joined it late reads again.
+        if (request.deadline <= now) throw failure(Kind::RETRY_EXHAUSTED, request, credentialDeadline);
+        if (request.ranged() && request.range.op.context) request.range.op.context->check();
+        throw failure(*failed, request, credentialsMissing);
+      } catch (...) { finishUnsent(request, std::current_exception()); }
     }
   }
 
@@ -1137,8 +1204,9 @@ struct S3ObjectStore::State {
     while (!timers.empty() && timers.begin()->wake <= now) {
       auto& request = *timers.begin();
       if (request.deadline <= now) {
-        try { throw failure(Kind::RETRY_EXHAUSTED, request, "request deadline expired"); }
-        catch (...) { finish(request, std::current_exception()); }
+        try {
+          throw failure(Kind::RETRY_EXHAUSTED, request, request.credentialRound ? credentialDeadline : "request deadline expired");
+        } catch (...) { finish(request, std::current_exception()); }
       } else {
         timers.erase(timers.begin());
         request.wake = request.deadline;
@@ -1171,7 +1239,8 @@ struct S3ObjectStore::State {
     while (admitIncoming()) {
       auto now = Clock::now();
       cancelRequests();
-      expireOrPromote(now);
+      expireOrPromote(now);  // Before the waiters: a request that timed out is not ended by a late fetch result.
+      resumeWaiters();
       for (auto lane : {Condition::CONTROL, Condition::SMALL_UPLOAD, Condition::BULK, Condition::CLEANUP}) while (canStart(lane)) {
         Request* request = nullptr;
         if (!ready[lane].empty()) {
@@ -1180,12 +1249,7 @@ struct S3ObjectStore::State {
         } else if (!(request = takeRead())) {
           continue;  // Every queued read had expired.
         }
-        try { begin(*request, now); }
-        catch (...) {
-          // The attempt was never sent, so the reply to an earlier one does not describe this failure.
-          if (request->lastFailure) *request->lastFailure = Failure{Kind::DAMAGED};
-          finish(*request, std::current_exception());
-        }
+        startAttempt(*request, now);
       }
       int running = 0;
       if (curl_multi_perform(multi.get(), &running) != CURLM_OK) throw std::runtime_error("S3 curl multi transfer failed");
@@ -1236,14 +1300,21 @@ struct S3ObjectStore::State {
   }
 };
 
-void validateS3Options(const S3Options& options) { checkOptions(options); }
+void validateS3Options(const S3Options& options) {
+  checkOptions(options);
+  validateS3Credentials(options.credentials);
+}
 
-S3ObjectStore::S3ObjectStore(S3Options options, std::shared_ptr<const S3CredentialProvider> credentials) {
+S3ObjectStore::S3ObjectStore(S3Options options, std::stop_token stop) {
   auto checked = checkOptions(options);
-  if (!credentials) throw std::invalid_argument("S3 needs a credential provider");
-  readCredentials(*credentials);
-  state = std::make_shared<State>(curlRuntime(), std::move(options), std::move(credentials), std::move(checked));
-  state->start(state);
+  auto credentials = openS3Credentials(options.credentials, stop);
+  state = State::open(std::move(options), std::move(checked), std::move(credentials));
+}
+
+S3ObjectStore::S3ObjectStore(S3Options options, std::shared_ptr<S3CredentialProvider> credentials) {
+  // The provider in hand decides what the endpoint has to be, not only the source that the options name.
+  auto checked = checkOptions(options, credentials && credentials->renews());
+  state = State::open(std::move(options), std::move(checked), std::move(credentials));
 }
 
 S3ObjectStore::~S3ObjectStore() { shutdown(); }
@@ -1253,9 +1324,13 @@ void S3ObjectStore::shutdown() noexcept { state->stop(); }
 std::string S3ObjectStore::nameSpace() const { return state->baseUrl; }
 
 S3ObjectStore::Stats S3ObjectStore::stats() const {
+  auto refresh = state->credentials->refresh();
   return {state->requests.load(std::memory_order_relaxed), state->attempts.load(std::memory_order_relaxed),
           state->retries.load(std::memory_order_relaxed), state->backoffs.load(std::memory_order_relaxed),
-          state->ambiguousBegins.load(std::memory_order_relaxed), state->throttles.load(std::memory_order_relaxed)};
+          state->ambiguousBegins.load(std::memory_order_relaxed), state->throttles.load(std::memory_order_relaxed),
+          refresh.rounds, refresh.failures, refresh.unchanged,
+          state->credentialWaiters.load(std::memory_order_relaxed),
+          refresh.remaining ? std::optional<uint64_t>((uint64_t)refresh.remaining->count()) : std::nullopt};
 }
 
 // A MiB takes about as long to transfer as a request waits for its first byte, so larger reads split into parallel ones.

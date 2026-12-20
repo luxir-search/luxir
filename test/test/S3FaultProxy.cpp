@@ -88,6 +88,7 @@ struct S3FaultProxy::Impl {
   std::vector<std::string> putKeys;
   std::vector<unsigned> faultReplies;
   std::vector<Request> trace;
+  std::map<std::string, std::string> signers; // Access key to the label it is traced under.
   std::map<std::pair<std::string, std::string>, size_t> attempts;
   size_t drops = 0;                        // Connections closed without reading a header.
   std::atomic<size_t> seen = 0;
@@ -195,6 +196,11 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
     {
       std::lock_guard lock(proxy.mutex);
       rule.reset();
+      if (auto signer = field(request, "Authorization"); !proxy.signers.empty() && signer.contains("Credential=")) {
+        signer.remove_prefix(signer.find("Credential=") + 11);
+        auto known = proxy.signers.find(std::string(signer.substr(0, signer.find('/'))));
+        if (known != proxy.signers.end()) observed.signer = known->second;
+      }
       if (method == "PUT") proxy.putKeys.emplace_back(target);
       observed.attempt = ++proxy.attempts[{std::string(method), std::string(target)}];
       auto match = std::ranges::find_if(proxy.rules, [&](const auto& candidate) {
@@ -548,6 +554,10 @@ std::vector<unsigned> S3FaultProxy::faultReplies() const {
 std::vector<S3FaultProxy::Request> S3FaultProxy::trace() const {
   std::lock_guard lock(impl->mutex);
   return impl->trace;
+}
+void S3FaultProxy::labelSigner(std::string accessKey, std::string label) {
+  std::lock_guard lock(impl->mutex);
+  impl->signers[std::move(accessKey)] = std::move(label);
 }
 size_t S3FaultProxy::pausedRequests() const { return impl->paused.load(); }
 size_t S3FaultProxy::faultedPuts() const { return impl->faultedPuts.load(); }

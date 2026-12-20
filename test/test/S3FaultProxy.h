@@ -36,6 +36,7 @@ public:
     std::string method;
     std::string path;
     std::string uploadId;
+    std::string signer = ""; // The label given to the access key that signed the request. Empty for any other key.
     bool uploads = false;
     uint32_t partNumber = 0;
     size_t attempt = 0;
@@ -68,6 +69,9 @@ public:
   std::vector<std::string> putKeys() const;
   std::vector<unsigned> faultReplies() const;
   std::vector<Request> trace() const;
+  // Requests signed with `accessKey` are traced under `label` from now on. The key itself is never recorded,
+  // so a failed comparison prints a label.
+  void labelSigner(std::string accessKey, std::string label);
   // Total requests that reached a delay, before forwarding or replying.
   size_t pausedRequests() const;
   size_t faultedPuts() const;

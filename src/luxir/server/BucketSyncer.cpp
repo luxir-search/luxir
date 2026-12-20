@@ -210,7 +210,7 @@ struct BucketSyncer::Target {
   std::string journalName;
 
   Target(BucketSyncer& syncer, std::stop_token stop)
-      : store(syncer.client ? syncer.client : std::make_shared<S3ObjectStore>(syncer.options)),
+      : store(syncer.client ? syncer.client : std::make_shared<S3ObjectStore>(syncer.options, stop)),
         bucket(store, "s3", syncer.options.bucket, syncer.prefix, 64ULL << 20, ObjectAccess::PUBLISH, stop),
         uploads(8, 1), identity(syncer.options.bucket + '/' + syncer.prefix),
         journalName(std::format("bucket-sync-{:016x}.json", XXH3_64bits(identity.data(), identity.size()))) {}

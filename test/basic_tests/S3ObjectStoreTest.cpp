@@ -37,21 +37,22 @@ constexpr uint64_t offset = 2;
 constexpr uint64_t length = 6;
 
 class TestCredentials final : public S3CredentialProvider {
-  bool session;
+  Snapshot snapshot;
 public:
-  explicit TestCredentials(bool session = true) : session(session) {}
-  S3Credentials credentials() const override {
-    return {"test-access-marker", "test-secret-marker", session ? "test-session-marker" : ""};
-  }
+  explicit TestCredentials(bool session = true)
+      : snapshot(std::make_shared<const S3CredentialSnapshot>(S3CredentialSnapshot{
+            {"test-access-marker", "test-secret-marker", session ? "test-session-marker" : ""}})) {}
+  Snapshot credentials() const override { return snapshot; }
 };
 
 // Credentials that stop being available after a set number of reads.
 class ExpiringCredentials final : public S3CredentialProvider {
+  TestCredentials fixed;
 public:
   mutable std::atomic<int> left = INT_MAX;
-  S3Credentials credentials() const override {
+  Snapshot credentials() const override {
     if (left-- <= 0) throw std::runtime_error("expired");
-    return {"test-access-marker", "test-secret-marker", "test-session-marker"};
+    return fixed.credentials();
   }
 };
 

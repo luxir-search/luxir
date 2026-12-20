@@ -133,8 +133,61 @@ certificate in the bundle also anchors trust, and the host name is still
 checked. Virtual-hosted HTTPS, the default, requires a bucket name without
 dots; set `s3.path-style=true` for a dotted bucket.
 
-Set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for session credentials,
-`AWS_SESSION_TOKEN`. The transport options are `s3.active-transfers`,
+Credentials come from the one source that `s3.credentials` selects, `env` by
+default. There is no chain and no fallback: a source that is selected and
+fails is an error, and the other source is not tried. Bucket sync takes the
+same choice as `--bucket-sync.option credentials=...`.
+
+- `s3.credentials=env` reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`
+  and, for session credentials, `AWS_SESSION_TOKEN`, once, when a store
+  opens. These never change while the node runs. A session token cannot
+  renew itself, so the node logs a warning and has to be restarted with new
+  credentials before the session expires. Use `container` for a node that
+  runs on temporary credentials.
+- `s3.credentials=container` reads temporary credentials from the local
+  endpoint that ECS task roles and EKS Pod Identity provide, and renews them
+  in the background before they expire. It ignores `AWS_ACCESS_KEY_ID`,
+  `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. The endpoint is
+  `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, a path under
+  `http://169.254.170.2`, or, only when that is unset,
+  `AWS_CONTAINER_CREDENTIALS_FULL_URI`. A full URI may use HTTPS to any host
+  that the system trust store verifies. Plain HTTP is accepted only for a
+  loopback address, the name `localhost`, `169.254.170.2`, `169.254.170.23`
+  and `[fd00:ec2::23]`. If `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` is set,
+  the file's content is sent as the `Authorization` header, and the file is
+  read again for every request, so a rotated token is picked up. Otherwise
+  `AWS_CONTAINER_AUTHORIZATION_TOKEN` is sent, if set. A token file that
+  cannot be read is an error, not a reason to use the variable. These
+  variables are read when a store opens, and checked at startup. With this
+  source the S3 endpoint has to be HTTPS. Plain HTTP is accepted only with
+  `s3.path-style=true` and an endpoint whose host is a loopback address or
+  `localhost`: with virtual-hosted addressing the requests go to a name
+  made of the bucket and that host, which is not known to be this machine.
+
+Renewal starts five to six minutes before the credentials expire, or in the
+last third of a shorter lifetime. While it fails it is repeated after 1, 2,
+4 and up to 60 seconds, but never later than half the time the credentials
+in use still have, so several attempts fit before they run out. Credentials
+that are still valid stay in use through a failed renewal. They stop being
+used 30 seconds before they expire. From then on renewal is attempted about
+once a second, and a request waits, within its own timeout, for the attempt
+that is under way and fails if that attempt does, as a retryable failure for
+an outage of the endpoint and as a configuration error when the endpoint
+refuses the request. The store resumes by itself once a renewal succeeds.
+
+If the endpoint names the role (`RoleArn`) or the account (`AccountId`) that
+the credentials belong to, the first names stay fixed for as long as the
+store is open. A new session of the same role is a renewal. A reply that
+names another role or account, or stops naming one, is not used: renewal
+ends, the credentials in use serve until they expire, requests after that
+fail with a configuration error, and the node has to be restarted to take
+the new identity.
+
+The log names the source when a store opens and reports when renewal starts
+failing, when the credentials have run out, when renewal has recovered, and
+when the source changed whose credentials it hands out.
+
+The transport options are `s3.active-transfers`,
 `s3.max-attempts`, `s3.timeout-ms`, `s3.stall-timeout-s` and
 `s3.connect-timeout-ms`. `s3.active-transfers` (64 by default) bounds the
 reads in flight, and one file can use all of them. The 60-second default request timeout includes queueing
@@ -292,7 +345,8 @@ does not support takeover by a different node ID or periodic orphan collection.
 An exclusive FS writer can publish its collections to a fresh bucket prefix.
 Configure the target separately with repeated
 `--bucket-sync.option bucket=BUCKET`, `--bucket-sync.option prefix=PREFIX`, and
-the same endpoint, region, path-style and ca-file options as the S3 reader.
+the same endpoint, region, path-style, ca-file and credentials options as the
+S3 reader.
 Open the published prefix using the read-only S3 backend above.
 
 Local commits return without waiting for the bucket by default. Set
