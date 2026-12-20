@@ -847,9 +847,6 @@ public:
         && fieldType.storedDims() == rhs.fieldType.storedDims()
         && fieldType.metric() == rhs.fieldType.metric()
         && fieldType.ann().rabitqQueryBits == rhs.fieldType.ann().rabitqQueryBits
-        && fieldType.normalized() == rhs.fieldType.normalized()
-        && fieldType.normalizeOnWrite()
-            == rhs.fieldType.normalizeOnWrite()
         && (queryVec.empty()
             || memcmp(queryVec.data(), rhs.queryVec.data(),
                       queryVec.size_bytes()) == 0);
@@ -882,9 +879,7 @@ public:
         });
     value = mixHash(value, fieldType.storedDims());
     value = mixHash(value, (int32_t) fieldType.metric());
-    value = mixHash(value, fieldType.ann().rabitqQueryBits);
-    value = mixHash(value, fieldType.normalized());
-    return mixHash(value, fieldType.normalizeOnWrite());
+    return mixHash(value, fieldType.ann().rabitqQueryBits);
   }
 
   std::string_view getField() const noexcept { return field; }
@@ -1177,10 +1172,6 @@ public:
           "KnnQuery: query vector for field '{}' must have positive dims", query.getField()));
       }
       int32_t metric = (int32_t)query.getFieldType().metric();
-      bool normalizeColumnOnCosineRescore =
-        query.getFieldType().metric() == VectorFieldType::METRIC_COSINE
-        && !query.getFieldType().normalized()
-        && !query.getFieldType().normalizeOnWrite();
       for (size_t i = 0; i < numSegs; i++) {
         int64_t segCount = 0;
         if (const auto* info = segInfos.at(i); info && info->bytesColumn()) {
@@ -1242,7 +1233,7 @@ public:
             input.docsWithField = vr.docsWithField(); input.eligibleDocs = eligible.eligibleDocs;
             input.eligibleVectors = eligible.eligibleVectors; input.vectorsEstimated = eligible.vectorsEstimated;
             input.maxDoc = seg.maxDoc();
-            input.dims = dims; input.encoding = vr.encoding(); input.l2 = metric == (int32_t)api::VectorMetric::L2;
+            input.dims = dims; input.encoding = vr.encoding(); input.unitLength = vr.unitLength(); input.l2 = metric == (int32_t)api::VectorMetric::L2;
             input.cosine = metric == (int32_t)api::VectorMetric::COSINE;
             input.sparse = vr.strColReader().docsReader().bitset() != nullptr; input.multi = vr.multiValued();
             if (auto* vaux = vauxPerSeg[i]) {
@@ -1264,7 +1255,6 @@ public:
                   && !VectorAuxReader::usePrecomputedTable(faiss::METRIC_L2, true,
                       input.nlist, input.pqM, 1 << input.pqBits, segCount, dims);
               input.bounded = !vaux->isRaBitQ() || query.getRefineCandidates() > 0;
-              normalizeColumnOnCosineRescore |= vaux->shouldNormalizeColumnOnCosineRescore();
             }
             if (planSegments[i].eligibleDocs == 0) continue;
             anyEligible = true;
@@ -1444,7 +1434,7 @@ public:
             .segOrd = (int32_t)i,
             .engine = std::make_unique<SegmentFlatColumnVectorEngine<Groups, Owned>>(
               (int32_t)i, seg, segInfos.at(i), v2dPerSeg[i], domain,
-              dims, metric, normalizeColumnOnCosineRescore, query.groups, v2dSpan),
+              dims, metric, query.groups, v2dSpan),
             .vectorCount = segCount,
             .liveVectorCount = input.liveVectors,
             .ivfEngine = nullptr,
@@ -1718,7 +1708,7 @@ public:
           DocSet* domain = sourceDomain.empty() ? nullptr : sourceDomain[i];
           baseEngine->complete((int32_t)i, std::make_unique<SegmentFlatColumnVectorEngine<Groups, Owned>>(
               (int32_t)i, seg, segInfos.at(i), v2dPerSeg[i], domain,
-              dims, metric, normalizeColumnOnCosineRescore, query.groups, v2dSpan));
+              dims, metric, query.groups, v2dSpan));
           activeIvf[i] = false;
           eligibleSpans[i] = {};
           if (planSegments[i].bounded) segApproxInPool[i] = false;
@@ -1949,7 +1939,7 @@ public:
         statsForTests->retainedTerminal += (int64_t)intervals.retained().size();
       }
       rescoreAndCollapseCandidates<Groups, Owned>(candidateHits, intervals, reader, segInfos, v2dSpan,
-          segApproxInPool, queryPtr, dims, metric, normalizeColumnOnCosineRescore,
+          segApproxInPool, queryPtr, dims, metric,
           selectedLimit, docHits, ctx.fanout, workBySeg, query.groups);
       // If terminal T exceeds the witness floor, k distinct exact seeds
       // already support it. Per-unit skips also have a better exact member.
@@ -2691,7 +2681,6 @@ public:
       DocSet* domain;
       int32_t dims;
       int32_t metric;
-      bool normalizeColumnOnCosineRescore;
 
       // The vectors as a scan reads them. A direct column (RAM, a mapping) is
       // one window over its image (RowReadAhead advises its pages ahead). A
@@ -3038,7 +3027,7 @@ public:
                                     DocSet* domain,
                                     int32_t dims,
                                     int32_t metric,
-                                    bool normalizeColumnOnCosineRescore, const CollapsePlan* groupPlan,
+                                    const CollapsePlan* groupPlan,
                                     std::span<const Binding<Owned>> groupV2d) noexcept
         : groupPlan(groupPlan), groupV2d(groupV2d), segOrd(segOrd),
           seg(seg),
@@ -3046,8 +3035,7 @@ public:
           v2d(v2d),
           domain(domain),
           dims(dims),
-          metric(metric),
-          normalizeColumnOnCosineRescore(normalizeColumnOnCosineRescore) {}
+          metric(metric) {}
 
       VectorSearchResult search(const VectorSearchRequest& request) override { return search(request, RankRange{}); }
 
@@ -3102,8 +3090,7 @@ public:
             "KnnQuery: query vector dims {} do not match segment dims {}",
             dims, vr.dims()));
         }
-        VectorScorer scorer(request.query, dims, metric, normalizeColumnOnCosineRescore,
-                            vr.encoding());
+        VectorScorer scorer(request.query, dims, metric, vr.encoding(), vr.unitLength());
 
         // Flat exclusions are doc-granular: an emitted rank is that doc's maximum.
         std::span<const uint8_t> elig = (size_t)segOrd < request.eligible.size()
@@ -4124,7 +4111,6 @@ private:
                                            std::span<const Binding<Owned>> v2dPerSeg,
                                            std::span<const char> segApprox,
                                            const float* queryPtr, int32_t dims, int32_t metric,
-                                           bool normalizeColumnOnCosineRescore,
                                            int64_t kDocs, std::vector<DocHit>& docHits,
                                            FanoutScope* fanout, std::span<VectorSearchWork> workBySeg,
                                            const CollapsePlan* groupPlan = nullptr) {
@@ -4275,7 +4261,7 @@ private:
           throw RequestError(std::format(
             "KnnQuery: query vector dims {} do not match segment dims {}", dims, column.dims()));
         }
-        VectorScorer scorer(queryPtr, dims, metric, normalizeColumnOnCosineRescore, column.encoding());
+        VectorScorer scorer(queryPtr, dims, metric, column.encoding(), column.unitLength());
         auto rankAt = [&](int64_t i) { return records[selected[b + (size_t)i]].hit.valueRank; };
         int64_t count = (int64_t)(e - b), reads = 0;
         if (ahead) ahead->probe({rankAt(count / 4), rankAt(count / 2 + count / 4)});

@@ -149,6 +149,9 @@ struct BytesColumn {
   Slice values;      // Plain: all values in rank order. Dictionary: the sorted entries.
   Slice endOffsets;  // Monotonic end byte offsets of `values`, null for fixed stride.
   uint8_t vectorEncoding = 0;  // VECTOR only: the values' VectorEncoding, as written for this segment.
+  // VECTOR only, never BIT: every value was a unit vector when it was written
+  // (see VectorReader::writtenUnit).
+  bool vectorWrittenUnit = false;
   // Dictionary only: 1 + the entry ordinal of each value rank, so ordinals
   // follow the ord column's convention (0 reserved, `entries` the highest).
   // PREDICTED and indexed by value rank.

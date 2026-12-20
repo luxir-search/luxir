@@ -169,6 +169,44 @@ std::vector<VectorEncoding> segmentEncodings(CollectionHelper& h) {
   return out;
 }
 
+// Whether enc_v's rows were written as unit vectors, in each segment that has it.
+std::vector<bool> segmentUnit(CollectionHelper& h) {
+  std::vector<bool> out;
+  auto r = reader(h);
+  for (auto& seg : r->segments()) {
+    if (const DecodedFieldRecord* found = seg.postingsReader().fieldInfo("enc_v")) {
+      out.push_back(VectorReader(seg.postingsReader(), *found).writtenUnit());
+    }
+  }
+  return out;
+}
+
+// Exact kNN over enc_v: every doc's score by id.
+std::map<std::string, float> knnScores() {
+  auto* req = LocalReq::create(LuxirTest::luxirNode->getSearchEngine());
+  auto& cur = req->collection("main").topDocs("q");
+  cur.getScores().countLimit().fields({"id"}).limit(-1);
+  cur.rawQuery() = qb::knn(cur.mr(), "enc_v", QUERY, 100, ALL_LISTS, true, 0);
+  req->execute();
+  EXPECT_TRUE(req->ok()) << req->errorMsg();
+  std::map<std::string, float> out;
+  const auto& scores = std::get<api::ColFloat>(req->docList("q")->columns.find("_score_")->kind).v;
+  size_t i = 0;
+  for (const auto& doc : req->getDocs()) out[std::get<std::string>(*find(doc, "id"))] = scores[i++];
+  req->done();
+  return out;
+}
+
+double cosine(const Vec& a, const Vec& b) {
+  double dot = 0, aa = 0, bb = 0;
+  for (size_t i = 0; i < a.size(); i++) {
+    dot += (double)a[i] * b[i];
+    aa += (double)a[i] * a[i];
+    bb += (double)b[i] * b[i];
+  }
+  return dot / std::sqrt(aa * bb);
+}
+
 void mergeAll(CollectionHelper& h) {
   h.getIndexWriter()->mergeSegments();
   h.commit();
@@ -269,11 +307,15 @@ TEST_F(VectorEncodingTest, encodedScoreMatchesDecodedScore) {
       std::string_view rowView(row.data() + 1, row.size() - 1);
       std::string_view decodedView((const char*)decoded.data(), decoded.size() * sizeof(float));
       for (auto metric : {api::VectorMetric::L2, api::VectorMetric::IP, api::VectorMetric::COSINE}) {
-        VectorScorer encoded(q.data(), dims, (int32_t)metric, true, e);
-        VectorScorer f32(q.data(), dims, (int32_t)metric, true, VectorEncoding::F32);
-        float expected = f32.score(decodedView, 0), actual = encoded.score(rowView, 0);
-        double tolerance = metric == api::VectorMetric::L2 ? 1e-5 * expected : 1e-6 * terms;
-        EXPECT_NEAR(expected, actual, tolerance) << vcodec::name(e) << " " << dims << " " << (int)metric;
+        // unit: cosine over rows of unit length is the dot alone.
+        for (bool unit : {false, true}) {
+          if (unit && !vcodec::keepsUnitLength(e)) continue;
+          VectorScorer encoded(q.data(), dims, (int32_t)metric, e, unit);
+          VectorScorer f32(q.data(), dims, (int32_t)metric, VectorEncoding::F32, unit);
+          float expected = f32.score(decodedView, 0), actual = encoded.score(rowView, 0);
+          double tolerance = metric == api::VectorMetric::L2 ? 1e-5 * expected : 1e-6 * terms;
+          EXPECT_NEAR(expected, actual, tolerance) << vcodec::name(e) << " " << dims << " " << (int)metric;
+        }
       }
     }
   }
@@ -288,7 +330,7 @@ TEST_F(VectorEncodingTest, sixteenBitScoresKeepTheFloat32Query) {
   auto score = [](VectorEncoding e, api::VectorMetric metric, const Vec& q, const Vec& x) {
     std::vector<char> row((size_t)vcodec::bytesPerVector(e, (int32_t)x.size()));
     vcodec::encode(e, x.data(), (int32_t)x.size(), row.data());
-    VectorScorer scorer(q.data(), (int32_t)q.size(), (int32_t)metric, true, e);
+    VectorScorer scorer(q.data(), (int32_t)q.size(), (int32_t)metric, e, false);
     return scorer.score(std::string_view(row.data(), row.size()), 0);
   };
   for (int32_t dims : {3, 8, 16, 17, 32, 48, 400, 401, 768}) {
@@ -318,6 +360,108 @@ TEST_F(VectorEncodingTest, sixteenBitScoresKeepTheFloat32Query) {
                   score(e, api::VectorMetric::COSINE, unit, vec(0, 0, 1)));
       }
     }
+  }
+}
+
+// Rows of unit length score cosine as the dot alone; any other row is divided
+// by its stored norm.
+TEST_F(VectorEncodingTest, cosineDividesUnlessRowsAreUnit) {
+  const Vec x = docVec(3);
+  for (auto e : {api::VectorEncoding::F32, api::VectorEncoding::SQ8}) {
+    auto encoding = (VectorEncoding)e;
+    std::vector<char> row((size_t)vcodec::bytesPerVector(encoding, DIMS));
+    vcodec::encode(encoding, x.data(), DIMS, row.data());
+    std::string_view view(row.data(), row.size());
+    double dot = 0, normSq = 0;
+    Vec decoded = stored(e, x);
+    for (int32_t i = 0; i < DIMS; i++) {
+      dot += (double)QUERY[(size_t)i] * decoded[(size_t)i];
+      normSq += (double)decoded[(size_t)i] * decoded[(size_t)i];
+    }
+    ASSERT_GT(std::fabs(normSq - 1.0), 0.1);
+    VectorScorer unit(QUERY.data(), DIMS, (int32_t)api::VectorMetric::COSINE, encoding, true);
+    VectorScorer raw(QUERY.data(), DIMS, (int32_t)api::VectorMetric::COSINE, encoding, false);
+    EXPECT_NEAR(dot, unit.score(view, 0), 1e-5) << vcodec::name(encoding);
+    EXPECT_NEAR(dot / std::sqrt(normSq), raw.score(view, 0), 1e-5) << vcodec::name(encoding);
+  }
+}
+
+// The cosine of a vector normalized on write is exact over the stored value in
+// every encoding, whatever its shape.  Vectors with one or two large elements
+// are the hard case for anything that assumes the stored length is 1: the
+// rounding error of a large element is most of the length error.
+TEST_F(VectorEncodingTest, unitRowsScoreTheStoredCosine) {
+  auto unit = [](Vec v) {
+    double sum = 0;
+    for (float x : v) sum += (double)x * x;
+    for (float& x : v) x = (float)(x / std::sqrt(sum));
+    return v;
+  };
+  auto smooth = [&](int32_t dims) {
+    Vec v((size_t)dims);
+    for (int32_t i = 0; i < dims; i++) v[(size_t)i] = docVec(i % 30)[(size_t)(i % DIMS)] + 0.01f * (float)(i % 7);
+    return v;
+  };
+  std::vector<Vec> shapes;
+  for (int32_t dims : {8, 64, 400, 1536}) {
+    shapes.push_back(unit(smooth(dims)));
+    Vec two((size_t)dims);
+    two[0] = 0.8f;
+    two[1] = 0.6f;
+    shapes.push_back(two);
+    // One element of 0.64 of the length.
+    Vec dominant = unit(smooth(dims));
+    dominant[(size_t)dims / 2] = 0.0f;
+    dominant = unit(dominant);
+    dominant[(size_t)dims / 2] = -0.833f;
+    shapes.push_back(unit(dominant));
+  }
+  for (const Vec& x : shapes) {
+    auto dims = (int32_t)x.size();
+    for (auto encoding : {VectorEncoding::F32, VectorEncoding::F16, VectorEncoding::BF16, VectorEncoding::SQ8}) {
+      SCOPED_TRACE(std::format("{} dims {} max {}", vcodec::name(encoding), dims, std::ranges::max(x)));
+      std::vector<char> row((size_t)vcodec::bytesPerVector(encoding, dims)), nearest(row.size());
+      vcodec::encodeUnit(encoding, x.data(), dims, row.data());
+      vcodec::encode(encoding, x.data(), dims, nearest.data());
+      Vec decoded((size_t)dims);
+      vcodec::decode(encoding, row.data(), dims, decoded.data());
+      double normSq = 0;
+      for (float e : decoded) normSq += (double)e * e;
+      if (encoding == VectorEncoding::SQ8) {
+        // Only the header changes, so the direction does not.
+        auto codes = [](const std::vector<char>& r) { return std::string_view(r.data(), r.size()).substr(vcodec::SQ8_HEADER_BYTES); };
+        EXPECT_EQ(codes(nearest), codes(row));
+      } else {
+        EXPECT_EQ(nearest, row);
+      }
+      if (vcodec::keepsUnitLength(encoding)) {
+        EXPECT_NEAR(1.0, normSq, 1e-6);
+      }
+      VectorScorer scorer(x.data(), dims, (int32_t)api::VectorMetric::COSINE, encoding,
+                          vcodec::keepsUnitLength(encoding));
+      EXPECT_NEAR(cosine(x, decoded), scorer.score(std::string_view(row.data(), row.size()), 0), 2e-6);
+    }
+  }
+}
+
+// A merge that re-encodes unit vectors to sq8 stores them at unit length too.
+TEST_F(VectorEncodingTest, mergeToSq8StoresUnitLength) {
+  CollectionHelper h("main");
+  installFields(h.collection(), {.metric = api::VectorMetric::COSINE, .encoding = api::VectorEncoding::F16});
+  indexDocs(h, 0, 15);
+  h.commit();
+  installFields(h.collection(), {.metric = api::VectorMetric::COSINE, .encoding = api::VectorEncoding::SQ8});
+  indexDocs(h, 15, 30);
+  h.commit();
+  mergeAll(h);
+  EXPECT_EQ(std::vector{VectorEncoding::SQ8}, segmentEncodings(h));
+  EXPECT_EQ(std::vector<bool>{true}, segmentUnit(h));
+  auto docs = retrieved();
+  EXPECT_EQ(30u, docs.size());
+  for (const auto& [id, vecs] : docs) {
+    double n = 0;
+    for (float e : vecs[0]) n += (double)e * e;
+    EXPECT_NEAR(1.0, n, 1e-6) << id;
   }
 }
 
@@ -351,7 +495,7 @@ TEST_F(VectorEncodingTest, sq8ExtremeQueryRanksByDecodedScore) {
       float normSq;
       EXPECT_EQ(expected, kernels.dotNorm(query.data(), codes, h.offset, h.scale, dims, normSq));
     }
-    VectorScorer scorer(query.data(), dims, (int32_t)api::VectorMetric::IP, true, VectorEncoding::SQ8);
+    VectorScorer scorer(query.data(), dims, (int32_t)api::VectorMetric::IP, VectorEncoding::SQ8, false);
     EXPECT_EQ(expected, scorer.score(std::string_view(row.data(), row.size()), 0));
   }
 
@@ -408,7 +552,7 @@ TEST_F(VectorEncodingTest, sq8KernelMatchesScalarReference) {
     }
     for (auto metric : {api::VectorMetric::L2, api::VectorMetric::IP, api::VectorMetric::COSINE}) {
       SCOPED_TRACE(std::format("dims {} metric {}", dims, (int)metric));
-      VectorScorer scorer(q.data(), dims, (int32_t)metric, true, VectorEncoding::SQ8);
+      VectorScorer scorer(q.data(), dims, (int32_t)metric, VectorEncoding::SQ8, false);
       float got = scorer.score(std::string_view(buf.data(), bytes), 0);
       if (metric == api::VectorMetric::L2) {
         EXPECT_NEAR(dist, 1.0 / got - 1.0, 1e-5 * (1.0 + dist));
@@ -513,25 +657,134 @@ TEST_F(VectorEncodingTest, mixedEncodingMergeUsesSchemaEncoding) {
   EXPECT_EQ(expected, retrieved());
 }
 
-// Promoting quantized cosine rows to f32 in a merge restores unit length.
-TEST_F(VectorEncodingTest, promotionToF32RenormalizesCosine) {
-  CollectionHelper h("main");
-  installFields(h.collection(), {.metric = api::VectorMetric::COSINE, .encoding = api::VectorEncoding::SQ8});
-  indexDocs(h, 0, 15);
-  h.commit();
-  installFields(h.collection(), {.metric = api::VectorMetric::COSINE, .encoding = api::VectorEncoding::F32});
-  indexDocs(h, 15, 30);
-  h.commit();
-  mergeAll(h);
+// A segment records whether its rows were unit vectors, and cosine is scored
+// from that record, not from the schema.  Rows written raw (normalize_on_write
+// off, or another metric) keep dividing by their norm after the field starts
+// normalizing, and a merge keeps their length.
+TEST_F(VectorEncodingTest, cosineFollowsEachSegmentsRows) {
+  const Fields unit = {.metric = api::VectorMetric::COSINE};
+  for (Fields before : {Fields{.metric = api::VectorMetric::COSINE, .normalizeOnWrite = false},
+                        Fields{.metric = api::VectorMetric::IP}}) {
+    for (auto encoding : {api::VectorEncoding::F32, api::VectorEncoding::F16, api::VectorEncoding::BF16,
+                          api::VectorEncoding::SQ8}) {
+      SCOPED_TRACE(std::format("{} {}", (int)before.metric, vcodec::name((VectorEncoding)encoding)));
+      CollectionHelper h("main");
+      h.clear();
+      before.encoding = encoding;
+      installFields(h.collection(), before);
+      indexDocs(h, 0, 15);
+      h.commit();
+      Fields after = unit;
+      after.encoding = encoding;
+      installFields(h.collection(), after);
+      indexDocs(h, 15, 30);
+      h.commit();
+      EXPECT_EQ((std::vector<bool>{false, true}), segmentUnit(h));
 
-  EXPECT_EQ(std::vector{VectorEncoding::F32}, segmentEncodings(h));
-  auto docs = retrieved();
-  EXPECT_EQ(30u, docs.size());
-  for (const auto& [id, vecs] : docs) {
-    ASSERT_EQ(1u, vecs.size()) << id;
-    float norm = 0;
-    for (float x : vecs[0]) norm += x * x;
-    EXPECT_NEAR(1.0f, norm, 1e-5) << id;
+      auto check = [&] {
+        auto scores = knnScores();
+        ASSERT_EQ(30u, scores.size());
+        // docVec norms range from 0.2 to 3: an undivided dot is far outside this.
+        for (const auto& [id, score] : scores) {
+          EXPECT_NEAR(cosine(QUERY, docVec(std::stoi(id.substr(1)))), score, 0.01) << id;
+        }
+      };
+      check();
+      auto values = retrieved();
+      mergeAll(h);
+      EXPECT_EQ(std::vector<bool>{false}, segmentUnit(h));
+      EXPECT_EQ(values, retrieved());
+      check();
+    }
+  }
+}
+
+// A merged column is recorded as unit vectors only if every input was,
+// whatever the schema says now.
+TEST_F(VectorEncodingTest, mergedColumnIsUnitOnlyIfEveryInputWas) {
+  CollectionHelper h("main");
+  installFields(h.collection(), {.metric = api::VectorMetric::COSINE});
+  indexDocs(h, 0, 10);
+  h.commit();
+  indexDocs(h, 10, 20);
+  h.commit();
+  installFields(h.collection(), {.metric = api::VectorMetric::COSINE, .normalizeOnWrite = false});
+  auto before = retrieved();
+  h.getIndexWriter()->mergeSegments();
+  h.commit();
+  EXPECT_EQ(std::vector<bool>{true}, segmentUnit(h));
+  EXPECT_EQ(before, retrieved());
+
+  indexDocs(h, 20, 30);
+  h.commit();
+  EXPECT_EQ((std::vector<bool>{true, false}), segmentUnit(h));
+  mergeAll(h);
+  EXPECT_EQ(std::vector<bool>{false}, segmentUnit(h));
+  for (const auto& [id, score] : knnScores()) {
+    EXPECT_NEAR(cosine(QUERY, docVec(std::stoi(id.substr(1)))), score, 1e-5) << id;
+  }
+}
+
+// Vectors written under ip can have no direction, exactly zero or too short to
+// tell.  Cosine scores them 0, before and after a merge with unit vectors.
+TEST_F(VectorEncodingTest, directionlessRowsScoreZeroUnderCosine) {
+  CollectionHelper h("main");
+  installFields(h.collection(), {.metric = api::VectorMetric::IP});
+  h.index(flatdoc("id", std::string("zero"), "enc_v", Vec((size_t)DIMS, 0.0f)));
+  h.index(flatdoc("id", std::string("tiny"), "enc_v", Vec((size_t)DIMS, 1e-17f)));
+  h.index(flatdoc("id", std::string("d3"), "enc_v", docVec(3)));
+  h.commit();
+  installFields(h.collection(), {.metric = api::VectorMetric::COSINE});
+  h.index(flatdoc("id", std::string("d5"), "enc_v", docVec(5)));
+  h.commit();
+  for (bool merged : {false, true}) {
+    SCOPED_TRACE(merged);
+    if (merged) mergeAll(h);
+    EXPECT_EQ(merged ? std::vector<bool>{false} : (std::vector<bool>{false, true}), segmentUnit(h));
+    auto scores = knnScores();
+    ASSERT_EQ(4u, scores.size());
+    EXPECT_EQ(0.0f, scores["zero"]);
+    EXPECT_EQ(0.0f, scores["tiny"]);
+    EXPECT_NEAR(cosine(QUERY, docVec(3)), scores["d3"], 1e-5);
+    EXPECT_NEAR(cosine(QUERY, docVec(5)), scores["d5"], 1e-5);
+  }
+}
+
+// Promoting quantized cosine rows to f32 in a merge restores unit length, so
+// the merged column scores as a dot product like any other f32 one.
+TEST_F(VectorEncodingTest, promotionToF32RenormalizesCosine) {
+  auto normSq = [](const Vec& v) {
+    double sum = 0;
+    for (float x : v) sum += (double)x * x;
+    return sum;
+  };
+  for (auto encoding : {api::VectorEncoding::F16, api::VectorEncoding::BF16, api::VectorEncoding::SQ8}) {
+    SCOPED_TRACE(vcodec::name((VectorEncoding)encoding));
+    CollectionHelper h("main");
+    h.clear();
+    installFields(h.collection(), {.metric = api::VectorMetric::COSINE, .encoding = encoding});
+    indexDocs(h, 0, 15);
+    h.commit();
+    double worst = 0;
+    for (const auto& [id, vecs] : retrieved()) worst = std::max(worst, std::fabs(normSq(vecs[0]) - 1.0));
+    if (vcodec::keepsUnitLength((VectorEncoding)encoding)) {
+      EXPECT_LT(worst, 1e-6);
+    } else {
+      EXPECT_GT(worst, 1e-5);  // there is a length to restore
+    }
+    installFields(h.collection(), {.metric = api::VectorMetric::COSINE, .encoding = api::VectorEncoding::F32});
+    indexDocs(h, 15, 30);
+    h.commit();
+    mergeAll(h);
+
+    EXPECT_EQ(std::vector{VectorEncoding::F32}, segmentEncodings(h));
+    EXPECT_EQ(std::vector<bool>{true}, segmentUnit(h));
+    auto docs = retrieved();
+    EXPECT_EQ(30u, docs.size());
+    for (const auto& [id, vecs] : docs) {
+      ASSERT_EQ(1u, vecs.size()) << id;
+      EXPECT_NEAR(1.0, normSq(vecs[0]), 1e-6) << id;
+    }
   }
 }
 

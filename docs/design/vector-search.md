@@ -66,13 +66,40 @@ output encoding are byte copies. Every other input is decoded and re-encoded,
 whether the inputs differ from each other or
 all share an out-of-date encoding. Re-encoding to a narrower encoding is
 lossy. `f16` clamps elements to its range and logs one warning per merged
-field with the clamped-element count; `bf16` and `sq8` never clamp. Cosine
-rows promoted to `f32` in a field that stores unit vectors are renormalized,
-since a decoded unit vector is only approximately unit length.
+field with the clamped-element count; `bf16` and `sq8` never clamp.
 `VectorTranscoder` owns this policy: `SegmentMerger` asks it for the output
 encoding and passes each value through it, as `VectorHandler` describes the
 column to `StrColHandler` at flush. Only segments that merge are re-encoded;
 a forced merge rewrites the segments it merges.
+
+Each segment also records on the column descriptor whether its rows were unit
+vectors when written: by a cosine field that normalizes on write or declares
+`normalized: true`. Scoring and merges take that from the segment
+(`VectorReader::writtenUnit`), never from the schema, which only says what new
+segments get, so a `metric` or `normalize_on_write` change never reinterprets
+the rows of existing segments.
+
+Rounding changes a vector's length, so a vector written as a unit vector is
+not always stored as one (`VectorReader::unitLength`). `f32` keeps the length
+to float32 rounding, and so does `sq8`: the writer divides the row's offset and
+scale by the norm of the vector its codes decode to, which keeps the codes and
+the direction (`vcodec::encodeUnit`). `f16` and `bf16` have no scale to
+correct. Treating their rows as unit length would cost recall, because the
+length error is the same for every query, where the rest of the rounding error
+mostly cancels for a near neighbor. Moving some elements to their
+second-nearest value to reach length 1 fails on vectors with one dominant
+element, as `text-embedding-ada-002` produces: the other elements are too small
+to make up for its rounding error.
+
+A merge keeps each vector's length. Rows written raw are not normalized when
+the field has since started to normalize, because that would lose their length
+for good, at a time the user does not choose, and a later change back to `ip`
+or `l2` could not recover it. A row that was a unit vector when written is
+normalized again when it is re-encoded. The output is recorded as unit vectors
+only if every input was, so merging raw rows with unit rows gives a column
+that cosine divides. That record is per column, so which segments merged first
+can decide whether an `f16` or `bf16` row gets length 1 back when it is later
+promoted to `f32`; the difference is within the encoding's rounding.
 
 `bit` packs each dimension's sign (set when the element is > 0), dimension 0
 in the high bit of the first byte, for binary embeddings and fingerprints.
@@ -118,19 +145,24 @@ the dot from an inner-product computer and `|x|^2` from an L2 computer against
 an all-zero query, a second pass over the row. `sq8` rows are scored in
 registers (`query/Sq8Kernel.h`): each code is widened and decoded as
 `offset + scale * code` with one FMA and fed straight into the squared
-distance or dot product, and cosine sums `|x|^2` in the same pass. This scores
-the decoded vector rather than the codes against per-vector offset and scale
-terms (`scale * dot(q, codes) + offset * sum(q)`), which cancel
-catastrophically for a query with a large dynamic range. GCC x86-64 builds
-include 8-lane and 16-lane kernels. Both require AVX2 and FMA, and the
-16-lane kernel also requires AVX-512F, AVX-512BW and AVX-512VL. Both score
-the remainder in one masked vector step. The process selects the fastest
-supported kernel. With no supported kernel, including on AArch64, scoring
-decodes the row into a per-task buffer and calls the FAISS float32 kernels.
-Scores may round differently across kernel levels. Within a process, the
-flat scan and rescore score a row identically. Cosine over a non-f32 row always
-divides by the stored vector's norm, since a quantized unit vector is not
-exactly unit length.
+distance or dot product, and cosine over rows that are not unit length sums
+`|x|^2` in the same pass. This scores the decoded vector rather than the codes
+against per-vector offset and scale terms
+(`scale * dot(q, codes) + offset * sum(q)`), which cancel catastrophically for
+a query with a large dynamic range. GCC x86-64 builds include 8-lane and
+16-lane kernels. Both require AVX2 and FMA, and the 16-lane kernel also
+requires AVX-512F, AVX-512BW and AVX-512VL. Both score the remainder in one
+masked vector step. The process selects the fastest supported kernel. With no
+supported kernel, including on AArch64, scoring decodes the row into a
+per-task buffer and calls the FAISS float32 kernels. Scores may round
+differently across kernel levels. Within a process, the flat scan and rescore
+score a row identically.
+
+Cosine divides the dot by the stored vector's norm unless the segment's rows
+are unit length (`f32` and `sq8` only), where the dot alone is the same
+number. The overlay builder makes the same choice from the same record: it
+normalizes the rows it feeds to FAISS exactly when the scorer divides, so an
+overlay's bounds and the rescore always describe the same vectors.
 
 `hamming` scores a `bit` row as `1 - popcount(q ^ x) / dims`. The scorer
 packs the query once and selects an exact integer kernel for the CPU and row
@@ -729,8 +761,8 @@ the exact-dimension cost. Interval terminal reads have a shared floor of
 read-weighted average. Every query pays a request constant, and any query that
 runs IVF pays a second one. Exact and terminal dimensions are weighted by the
 segment column's encoding (`Costs::ENCODING_DIM_COST`, measured against f32),
-with a higher weight for cosine on a non-f32 column, which pays a second pass
-for the stored norm.
+with a higher weight for cosine on a non-f32 column whose rows are not unit
+length, which also computes the stored norm.
 Units are nanoseconds divided by the cost of one exact
 dimension; counters expose the same units, and `KnnPlanner::Costs` records what
 they were fitted on.
