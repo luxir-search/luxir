@@ -43,6 +43,11 @@ struct CoerceContext {
 // before indexing any data.
 class FieldType {
 public:
+  // Ingest only: a zero-length string counts as no value. Set from the schema's
+  // coerce option on INT, FLOAT, DOUBLE and DECIMAL fields; query parsing still
+  // rejects it.
+  bool emptyStringIsMissing = false;
+
   // Field records persist these ordinals. Append new types and update LAST_TYPE.
   enum Type {
     NONE=0,

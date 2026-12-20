@@ -396,6 +396,7 @@ struct FieldDef {
   std::optional<bool> ignore_z_value;
   std::optional<bool> reverse_map;
   std::optional<bool> stored_copy;
+  std::optional<bool> coerce;
 };
 struct AuxStats {
   std::string_view kind;

@@ -3563,6 +3563,12 @@ message FieldDef {
   // FLATTENED only. Leaf values longer than this many bytes are not indexed
   // (a stored copy keeps them). Must be >= 0. Unset inherits, else 0 (no limit).
   optional int32 ignore_above = 36;
+
+  // INT, FLOAT, DOUBLE and DECIMAL only. Treat a zero-length string as no
+  // value, like a null or an absent field. A whitespace-only or otherwise
+  // unparsable string still fails the document. Unset inherits, else true. Set
+  // false to reject empty strings too.
+  optional bool coerce = 40;
 }
 
 // Chunk settings for one stored-field group (a FieldDef stored_resource).
