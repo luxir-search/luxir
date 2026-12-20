@@ -544,13 +544,24 @@ include(cmake/hpp_proto.cmake)
 # for fipsinstall under tools/openssl-fips-provider.
 set(LUXIR_FIPS_MODULE "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/lib/ossl-modules/fips.so")
 set(LUXIR_FIPS_TOOLS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/tools/openssl-fips-provider")
+# The staged files are real outputs of the copy: a target with a COMMAND always
+# runs, so a built tree would never be up to date (tools/package-release checks).
 if(EXISTS "${LUXIR_FIPS_MODULE}")
-  add_custom_target(luxir_fips_module ALL
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LUXIR_FIPS_MODULE}"
+  file(GLOB_RECURSE _luxir_fips_tools RELATIVE "${LUXIR_FIPS_TOOLS}" "${LUXIR_FIPS_TOOLS}/*")
+  set(_luxir_fips_inputs "${LUXIR_FIPS_MODULE}")
+  set(_luxir_fips_staged "${CMAKE_BINARY_DIR}/lib/ossl-modules/fips.so")
+  foreach(_luxir_fips_tool IN LISTS _luxir_fips_tools)
+    list(APPEND _luxir_fips_inputs "${LUXIR_FIPS_TOOLS}/${_luxir_fips_tool}")
+    list(APPEND _luxir_fips_staged "${CMAKE_BINARY_DIR}/tools/openssl-fips-provider/${_luxir_fips_tool}")
+  endforeach()
+  add_custom_command(OUTPUT ${_luxir_fips_staged}
+    COMMAND ${CMAKE_COMMAND} -E copy "${LUXIR_FIPS_MODULE}"
             "${CMAKE_BINARY_DIR}/lib/ossl-modules/fips.so"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${LUXIR_FIPS_TOOLS}"
             "${CMAKE_BINARY_DIR}/tools/openssl-fips-provider"
+    DEPENDS ${_luxir_fips_inputs}
     COMMENT "Staging the OpenSSL FIPS provider")
+  add_custom_target(luxir_fips_module ALL DEPENDS ${_luxir_fips_staged})
 endif()
 
 add_subdirectory(protos)
