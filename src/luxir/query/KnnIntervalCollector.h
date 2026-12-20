@@ -32,8 +32,10 @@ namespace luxir {
 // drops every record whose upper endpoint is below it, but it never fills a
 // unit slot. Witnessing itself is unchanged, so the witness floor, the unit
 // count and with them the scan's widening schedule match an unthresholded
-// query; only retention and terminal reads shrink. Upper endpoints bound the
-// exact score outward, so a dropped record cannot pass the final threshold.
+// query; only retention and terminal reads shrink. Upper endpoints are
+// rounded outward, so a dropped record cannot pass the final threshold unless
+// its interval failed to contain the exact score, the miss the witness floor
+// already accepts (the endpoints are confidence bounds, not guarantees).
 template <bool Groups> class KnnIntervalCollector {
   struct GroupKey {
     std::optional<uint64_t> singleton;
@@ -112,6 +114,8 @@ private:
   // Records retained (and exact hits seen) at or above the minimum since the
   // last takeAdmitted(). Under the mutex; read at round barriers.
   int64_t admitted = 0;
+  // Set once the minimum alone has dropped a record. Under the mutex.
+  bool minimumCut = false;
 
   Unit& unitFor(const auto& key) {
     auto found = units.find(key);
@@ -206,6 +210,12 @@ public:
     std::lock_guard lock(mutex);
     return std::exchange(admitted, 0);
   }
+  // Whether the minimum dropped a record the witness floor would have kept
+  // when it was offered. Read between rounds or after the scan.
+  bool minimumDropped() {
+    std::lock_guard lock(mutex);
+    return minimumCut;
+  }
   size_t peakRetained() const { return peak; }
   size_t unitCount() const { return units.size(); }
   std::pmr::vector<Record>& retained() { return records; }
@@ -230,12 +240,15 @@ public:
       if (pending.upper < floorScore()) continue;
       Unit& unit = unitFor(pending.key);
       witness(unit, pending.lower);
-      if (pending.upper >= std::max(retentionFloor(), unit.lower)) {
-        records.push_back({pending.hit, pending.upper, &unit});
-        unit.references++;
-        admitted++;
-        peak = std::max(peak, records.size());
+      if (!(pending.upper >= std::max(floorScore(), unit.lower))) continue;
+      if (!(pending.upper >= minimum)) {
+        minimumCut = true;
+        continue;
       }
+      records.push_back({pending.hit, pending.upper, &unit});
+      unit.references++;
+      admitted++;
+      peak = std::max(peak, records.size());
     }
     batch.clear();
     if (records.size() >= nextPrune) prune();

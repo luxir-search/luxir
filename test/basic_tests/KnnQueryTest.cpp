@@ -4294,6 +4294,7 @@ TEST(KnnIntervalCollectorTest, minimumDropsRecordsNotWitnesses) {
   EXPECT_EQ(10, collector.floorScore());
   EXPECT_EQ(1u, collector.retained().size());
   EXPECT_EQ(1, collector.takeAdmitted());
+  EXPECT_TRUE(collector.minimumDropped());
   // Only the witness at or above the minimum vouches for an exact unit.
   std::vector<VectorEngineHit> exact{{13, 0, 2}};
   EXPECT_EQ(0, collector.unsupportedFloorShortfall(exact));
@@ -4435,7 +4436,9 @@ TEST_F(KnnQueryTest, similarityThresholdPrunesIntervalRecords) {
         auto& cur = req->collection("main").topDocs("q");
         cur.getScores().countLimit().fields({"id"});
         cur.rawQuery() = qb::knn(cur.mr(), field, std::span<const float>(query), 10, 0, false, 0, 0, similarity);
-        req->execute();
+        // Serial: parallel scan tasks share the pruning floor, so two runs can
+        // differ in the work they do.
+        req->execute(1);
         EXPECT_OK(req);
         return Run{resultIds(*req), resultScores(*req), stats.retainedTerminal.load(),
                    stats.terminalReads.load(), stats.rounds.load()};

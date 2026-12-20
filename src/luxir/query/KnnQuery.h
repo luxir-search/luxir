@@ -2154,8 +2154,9 @@ public:
       }
 
       // Interval retention drops values below the similarity threshold before
-      // the exact rescore, so a short list there is the threshold's doing.
-      bool thresholdPruned = intervalEngine && query.getSimilarity().has_value();
+      // the exact rescore, so a list it cut may be short by the threshold's
+      // doing. A threshold that dropped nothing leaves the check as it was.
+      bool thresholdPruned = intervalEngine && intervals.minimumDropped();
       if constexpr (Groups) {
         candidatesExhausted &= !groupPool->truncated && selectedLimit >= kDocs;
         if ((int64_t)docHits.size() < kDocs && ctx.warnings && !thresholdPruned) {

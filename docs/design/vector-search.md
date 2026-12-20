@@ -964,9 +964,11 @@ endpoint reaches it vouch for exact units, at or above the larger of the two.
 A `similarity` threshold seeds interval retention. Its score-space floor is a
 pseudo-witness: a value is retained, and later read, only while its upper
 endpoint reaches the larger of the witness floor and the threshold, but the
-threshold never fills one of the k unit slots. Upper endpoints bound the exact
-score outward, so a dropped value could not have passed the final filter, and
-results match the unthresholded top k cut at the threshold. Witnessing is
+threshold never fills one of the k unit slots. Upper endpoints are rounded
+outward, so a dropped value could not have passed the final filter unless its
+interval missed the exact score (the endpoints are confidence bounds, as for
+the witness floor), and apart from the widening rule below results match the
+unthresholded top k cut at the threshold. Witnessing is
 unchanged (values below the threshold still raise unit lower endpoints and the
 witness heap), so the unit count, the witness floor and the scan gate keep the
 unthresholded schedule; the saving is in retained records and terminal reads,
@@ -974,7 +976,10 @@ whose prediction for completion pricing uses the same floor. One widening rule
 changes: on interval-only queries, a round that examined eligible vectors and
 retained none at or above the threshold (counting exact column hits that reach
 it) satisfies the unit obligation, so an unreachable threshold ends after one
-round instead of widening for k units the threshold would drop. The bounded cut
+round instead of widening for k units the threshold would drop. This is an
+effort heuristic: lists further out can still hold a value that reaches the
+threshold, which the unthresholded schedule would have scanned. The underfill
+warnings stay quiet once the threshold has dropped a value. The bounded cut
 and exact column slots are not seeded: PQ and refined RaBitQ estimates are not
 bounds, and exact hits are cheap to keep but feed the witness heap that drives
 widening.

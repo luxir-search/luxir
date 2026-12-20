@@ -1226,9 +1226,10 @@ segments and in parallel execution alike.
 
 On RaBitQ fields the threshold also prunes during the scan: candidates whose
 best possible score is below it are neither kept nor reread, and a scan round
-that finds nothing able to reach it stops widening. Pruning never drops a
-scanned candidate that would pass the threshold, and a threshold near or above
-the `k`-th score makes the search much cheaper.
+that finds nothing able to reach it stops widening, so lists further out are
+not searched for the rare value that would. Pruning uses the same confidence
+bounds as the rest of the RaBitQ scan, and a threshold near or above the
+`k`-th score makes the search much cheaper.
 
 Cosine fields normalize on write by default (`normalize_on_write: true`), so
 reading the vector column back returns the unit vector rather than the bytes
