@@ -9,6 +9,7 @@
 #include "luxir/store/ReadRound.h"
 #include "luxir/store/ReadScope.h"
 #include "luxir/store/StorageReadError.h"
+#include "luxir/store/StorageRegistry.h"
 #include "luxir/store/cache/CacheDirFactory.h"
 #include "luxir/store/object/S3ObjectStore.h"
 #include "luxir/store/object/Crc64Nvme.h"
@@ -21,6 +22,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <fcntl.h>
+#include <fstream>
 #include <unistd.h>
 
 namespace luxir::test {
@@ -35,11 +37,22 @@ constexpr uint64_t offset = 2;
 constexpr uint64_t length = 6;
 
 class TestCredentials final : public S3CredentialProvider {
-  bool session;
+  Snapshot snapshot;
 public:
-  explicit TestCredentials(bool session = true) : session(session) {}
-  S3Credentials credentials() const override {
-    return {"test-access-marker", "test-secret-marker", session ? "test-session-marker" : ""};
+  explicit TestCredentials(bool session = true)
+      : snapshot(std::make_shared<const S3CredentialSnapshot>(S3CredentialSnapshot{
+            {"test-access-marker", "test-secret-marker", session ? "test-session-marker" : ""}})) {}
+  Snapshot credentials() const override { return snapshot; }
+};
+
+// Credentials that stop being available after a set number of reads.
+class ExpiringCredentials final : public S3CredentialProvider {
+  TestCredentials fixed;
+public:
+  mutable std::atomic<int> left = INT_MAX;
+  Snapshot credentials() const override {
+    if (left-- <= 0) throw std::runtime_error("expired");
+    return fixed.credentials();
   }
 };
 
@@ -78,6 +91,15 @@ void checkError(std::exception_ptr error, Kind expected) {
   }
 }
 
+// The message of the configuration error that `open` throws. Empty when it returns.
+std::string configurationError(auto&& open) {
+  try { open(); }
+  catch (const ObjectStoreError& e) {
+    return (e.kind() == Kind::CONFIGURATION ? "" : "not a configuration error: ") + std::string(e.what());
+  }
+  return {};
+}
+
 S3Options protocolOptions(std::string endpoint) {
   S3Options options;
   options.endpoint = std::move(endpoint);
@@ -88,6 +110,7 @@ S3Options protocolOptions(std::string endpoint) {
   options.connectTimeout = 60ms;
   options.maxAttempts = 3;
   options.retryBase = 10ms;
+  options.throttleBase = 10ms;
   return options;
 }
 
@@ -97,12 +120,9 @@ std::string env(const char* name) {
 }
 
 S3Options integrationOptions() {
-  S3Options options;
-  options.endpoint = env("LUXIR_TEST_S3_ENDPOINT");
-  options.bucket = env("LUXIR_TEST_S3_BUCKET");
-  if (auto region = env("AWS_REGION"); !region.empty()) options.region = std::move(region);
-  options.pathStyle = true;
+  auto options = bucket_test::testS3Options();
   options.retryBase = 10ms;
+  options.throttleBase = 10ms;
   return options;
 }
 
@@ -174,7 +194,7 @@ protected:
   void SetUp() override {
     S3IntegrationTest::SetUp();
     if (IsSkipped()) return;
-    if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+    if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
     proxy = std::make_unique<S3FaultProxy>(options.endpoint);
     auto config = via(*proxy);
     config.activeTransfers = 8;
@@ -384,7 +404,7 @@ TEST_F(S3VerifiedCopyTest, ValidationAndRetriesStayWithTheSource) {
 class S3NodeTest : public S3IntegrationTest, public ::testing::WithParamInterface<int> {};
 
 TEST_P(S3NodeTest, ColdCountsQueryParityAndRefresh) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   LuxirConfig config;
   config.index.merge_factor = 100;
   LuxirNode writer(config, LuxirNode::Mode::PULL);
@@ -424,6 +444,9 @@ TEST_P(S3NodeTest, ColdCountsQueryParityAndRefresh) {
 INSTANTIATE_TEST_SUITE_P(Segments, S3NodeTest, ::testing::Values(1, 10));
 
 TEST_F(S3IntegrationTest, EncodedKeysBoundedGetsProbesAndPages) {
+  if (!options.pathStyle && options.endpoint.starts_with("https://")) { // Each request names the bucket in its host.
+    EXPECT_EQ("https://" + options.bucket + '.' + options.endpoint.substr(8) + '/', fixture->nameSpace());
+  }
   for (auto key : {"a b+%?#&", "b%25", "b\xc3\xa9", "c#", "d/file", "e/the rest"}) put(key);
   auto key = prefix + "a b+%?#&";
   auto full = fixture->getWhole(key, payload.size());
@@ -458,7 +481,7 @@ TEST_F(S3IntegrationTest, EncodedKeysBoundedGetsProbesAndPages) {
 }
 
 TEST_F(S3IntegrationTest, RetriesProxyErrorsAndPartialBodiesButRejectsInvalidRanges) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   put(sample);
   auto key = prefix + std::string(sample);
   S3FaultProxy proxy(options.endpoint);
@@ -495,7 +518,7 @@ TEST_F(S3IntegrationTest, RetriesProxyErrorsAndPartialBodiesButRejectsInvalidRan
 }
 
 TEST_F(S3IntegrationTest, ReusedConnectionCanCloseBeforeAnyResponse) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   put(sample);
   auto key = prefix + std::string(sample);
   S3FaultProxy proxy(options.endpoint);
@@ -514,7 +537,7 @@ TEST_F(S3IntegrationTest, ReusedConnectionCanCloseBeforeAnyResponse) {
 }
 
 TEST_F(S3IntegrationTest, QueuesExcessWorkAndRunsManyTransfersConcurrently) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   put(sample);
   auto key = prefix + std::string(sample);
   for (uint32_t slots : {2, 24}) {
@@ -541,7 +564,7 @@ TEST_F(S3IntegrationTest, QueuesExcessWorkAndRunsManyTransfersConcurrently) {
 }
 
 TEST_F(S3IntegrationTest, OneColdFileFillsEveryReadSlot) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   constexpr uint32_t slots = 20;  // Above the 16 per file this used to be.
   std::string bytes((slots + 4) << 20, 'x');
   for (size_t at = 0; at < bytes.size(); at += 4096) bytes[at] = (char)('a' + at / 4096 % 26);
@@ -578,6 +601,73 @@ TEST_F(S3IntegrationTest, AuthenticationFailureRedactsCredentials) {
   catch (const ObjectStoreError& e) {
     EXPECT_NE(std::string_view::npos, std::string_view(e.what()).find(options.bucket));
     EXPECT_NE(std::string_view::npos, std::string_view(e.what()).find(key));
+  }
+}
+
+TEST_F(S3IntegrationTest, CaFileDecidesTrustUpToItsSizeLimit) {
+  auto other = env("LUXIR_TEST_S3_OTHER_CA_FILE"); // A valid root that did not sign the server.
+  if (!options.endpoint.starts_with("https://") || options.caFile.empty() || other.empty()) {
+    GTEST_SKIP() << "needs a TLS fixture (tools/s3-test-server start DIR SERVER tls)";
+  }
+  put("trusted"); // The fixture's CA file verifies the server.
+  auto probe = [&](const std::string& file) {
+    auto changed = options;
+    changed.caFile = file;
+    return configurationError([&] { S3ObjectStore(changed).probe(prefix + "trusted"); });
+  };
+  EXPECT_EQ("S3 TLS verification failed (ca-file " + other + ") (bucket " + options.bucket + ", key " + prefix + "trusted)",
+            probe(other));
+
+  // Blank lines pad the fixture's bundle to the limit, which curl still takes, and then one byte past it.
+  bucket_test::Temp scratch;
+  std::filesystem::create_directories(scratch.path);
+  auto padded = (scratch.path / "padded.pem").string();
+  std::ifstream in(options.caFile);
+  std::string pem((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  pem.resize(s3CaFileMaxBytes, '\n');
+  std::ofstream(padded) << pem;
+  EXPECT_EQ("", probe(padded));
+  std::ofstream(padded, std::ios::app) << '\n';
+  EXPECT_EQ("S3 TLS trust store cannot be loaded (ca-file " + padded + ')', probe(padded));
+}
+
+TEST(S3ObjectStoreTest, AddressingAndCaFileAreCheckedBeforeAnyRequest) {
+  auto open = [](std::string endpoint, bool pathStyle) {
+    auto options = protocolOptions(std::move(endpoint));
+    options.bucket = "dotted.bucket";
+    options.pathStyle = pathStyle;
+    return S3ObjectStore(options, std::make_shared<TestCredentials>()).nameSpace();
+  };
+  auto read = [](std::map<std::string, std::string> s3) {
+    StorageOptions settings(ComponentOptions{{"s3", std::move(s3)}});
+    readS3Options(settings.reader("s3", "test"));
+  };
+  std::string dots = "Virtual-hosted HTTPS requires a bucket name without dots";
+  for (auto endpoint : {"", "https://s3.example.test"}) { // The implicit AWS endpoint, then an explicit one.
+    EXPECT_TRUE(configurationError([&] { open(endpoint, false); }).contains(dots)) << endpoint;
+  }
+  EXPECT_TRUE(configurationError([&] { read({{"bucket", "dotted.bucket"}}); }).contains(dots));
+  // A prefix leaves room under the S3 key limit for /t/TENANT/i/INCARNATION/ and a 255-byte file name.
+  EXPECT_NO_THROW(read({{"bucket", "plain"}, {"prefix", std::string(496, 'p')}}));
+  EXPECT_NO_THROW(read({{"bucket", "plain"}, {"prefix", std::string(496, 'p') + '/'}}));
+  EXPECT_THROW(read({{"bucket", "plain"}, {"prefix", std::string(497, 'p')}}), ParamError);
+  // Neither the host nor the signed path changes to make a dotted bucket work.
+  EXPECT_EQ("https://s3.example.test/dotted.bucket/", open("https://s3.example.test", true));
+  EXPECT_EQ("http://dotted.bucket.s3.example.test/", open("http://s3.example.test", false));
+
+  bucket_test::Temp scratch;
+  std::filesystem::create_directories(scratch.path);
+  auto missing = (scratch.path / "missing.pem").string(), empty = (scratch.path / "empty.pem").string();
+  auto encrypted = (scratch.path / "encrypted.pem").string();
+  std::ofstream(empty) << "no certificate\n";
+  // A block that needs a pass phrase is refused without asking for one.
+  std::ofstream(encrypted) << "-----BEGIN CERTIFICATE-----\nProc-Type: 4,ENCRYPTED\n"
+      "DEK-Info: AES-256-CBC,00112233445566778899AABBCCDDEEFF\n\nAAAAAAAAAAAAAAAAAAAAAA==\n-----END CERTIFICATE-----\n";
+  for (const auto& file : {missing, empty, encrypted, scratch.path.string()}) {
+    for (auto endpoint : {"https://s3.example.test", "http://s3.example.test"}) { // Checked even where TLS is unused.
+      EXPECT_EQ("S3 TLS trust store cannot be loaded (ca-file " + file + ')',
+                configurationError([&] { read({{"bucket", "plain"}, {"endpoint", endpoint}, {"ca-file", file}}); }));
+    }
   }
 }
 
@@ -724,8 +814,9 @@ TEST(S3ObjectStoreTest, ReportsOnlySafeS3CodesAndClassifiesErrors) {
   S3FaultProxy proxy;
   auto options = protocolOptions(proxy.endpoint());
   S3ObjectStore store(options, std::make_shared<TestCredentials>());
-  auto message = [&](unsigned status, std::string body, Kind kind, std::string region = {}) {
-    proxy.respond(status, std::move(body), std::move(region));
+  auto message = [&](unsigned status, std::string body, Kind kind, std::string region = {},
+                     S3FaultProxy::Headers headers = {}) {
+    proxy.respond(status, std::move(body), std::move(region), false, std::move(headers));
     try { store.getWhole(sample, 1); }
     catch (const ObjectStoreError& error) {
       EXPECT_EQ(kind, error.kind());
@@ -752,13 +843,25 @@ TEST(S3ObjectStoreTest, ReportsOnlySafeS3CodesAndClassifiesErrors) {
   EXPECT_EQ("S3 400 (bucket example-bucket, key sample)",
       message(400, "<Error><Code>" + std::string(65, 'a') + "</Code></Error>", Kind::CONFIGURATION));
   EXPECT_EQ("S3 403 (bucket example-bucket, key sample)",
-      message(403, "<Error><Message>" + std::string(4096, 'x') + "</Message><Code>DoNotLog</Code></Error>",
+      message(403, "<Error><Message>" + std::string(16 << 10, 'x') + "</Message><Code>DoNotLog</Code></Error>",
           Kind::CONFIGURATION));
   EXPECT_EQ("S3 403 (bucket example-bucket, key sample)",
       message(403, "<Error><Message><![CDATA[<Code>DoNotLog</Code>]]></Message></Error>", Kind::CONFIGURATION));
   EXPECT_EQ("S3 403 AccessDenied (bucket example-bucket, key sample)",
-      message(403, "<Error><Code>AccessDenied</Code><Message>" + std::string(4096, 'x') + "</Message></Error>",
+      message(403, "<Error><Code>AccessDenied</Code><Message>" + std::string(16 << 10, 'x') + "</Message></Error>",
           Kind::CONFIGURATION));
+  EXPECT_EQ("S3 400 KMS.DisabledException (bucket example-bucket, key sample)",
+      message(400, "<Error><Code>KMS.DisabledException</Code></Error>", Kind::CONFIGURATION));
+  // The server's request ids follow the status, also where a reply has no body. An id that is no bounded token is left out.
+  S3FaultProxy::Headers ids = {{"x-amz-request-id", "4442587FB7D0A2F9"}, {"x-amz-id-2", "vlR7PnpV2Ce81l0P+w6j/Upck7Jo="}};
+  EXPECT_EQ("S3 403 AccessDenied (request id 4442587FB7D0A2F9, extended id vlR7PnpV2Ce81l0P+w6j/Upck7Jo=) "
+            "(bucket example-bucket, key sample)",
+      message(403, "<Error><Code>AccessDenied</Code></Error>", Kind::CONFIGURATION, {}, ids));
+  EXPECT_EQ("S3 403 (extended id abc=) (bucket example-bucket, key sample)",
+      message(403, "", Kind::CONFIGURATION, {}, {{"x-amz-request-id", "do not log"}, {"x-amz-id-2", "abc="}}));
+  proxy.respond(403, "", {}, false, {ids[0], {"x-amz-id-2", std::string(129, 'a')}});
+  EXPECT_EQ("S3 403 (request id 4442587FB7D0A2F9) (bucket example-bucket, key sample)",
+            configurationError([&] { store.probe(sample); }));
   proxy.respond(404, "<Error><Code>NoSuchKey</Code></Error>");
   EXPECT_FALSE(store.getWhole(sample, 1));
 
@@ -769,6 +872,229 @@ TEST(S3ObjectStoreTest, ReportsOnlySafeS3CodesAndClassifiesErrors) {
   EXPECT_FALSE(store.getWhole(sample, 1));
   EXPECT_EQ(before.attempts + 3, store.stats().attempts);
   EXPECT_EQ(before.retries + 2, store.stats().retries);
+}
+
+TEST(S3ObjectStoreTest, KeysOverTheAwsLimitAreRefusedBeforeAnyRequest) {
+  S3FaultProxy proxy;
+  S3ObjectStore store(protocolOptions(proxy.endpoint()), std::make_shared<TestCredentials>());
+  auto euros = [](size_t count) { // Three bytes each.
+    std::string text;
+    while (count--) text += "\xE2\x82\xAC";
+    return text;
+  };
+  // The last is the longest configured prefix, tenant name and incarnation id with a 255-byte file name.
+  auto longest = std::string(496, 'p') + "/t/" + std::string(255, 'c') + "/i/" + std::string(11, '0') + '/' +
+      std::string(255, 'f');
+  for (const auto& key : {std::string(1024, 'k'), euros(341) + 'k', longest}) {
+    ASSERT_EQ(s3MaxKeyBytes, key.size());
+    proxy.respond(404, "<Error><Code>NoSuchKey</Code></Error>");
+    EXPECT_FALSE(store.getWhole(key, 1));
+  }
+  EXPECT_EQ(3u, proxy.requests());
+  std::array<char, length> bytes = {};
+  ObjectStore::Part part{1, "\"tag\"", 0};
+  for (const auto& key : {std::string(1025, 'k'), euros(341) + "kk"}) {
+    ObjectStore::Upload upload{key, "upload-id"};
+    std::vector<std::function<void()>> calls = {
+        [&] { store.getWhole(key, 1); }, [&] { store.probe(key); }, [&] { (void)store.checksum(key); },
+        [&] { if (auto error = get(store, key, bytes.data()).get()) std::rethrow_exception(error); },
+        [&] { store.put(key, {}, ObjectStore::Condition::createOnly()); }, [&] { store.beginUpload(key); },
+        [&] { store.putPart(upload, 1, std::as_bytes(std::span(payload))); },
+        [&] { store.completeUpload(upload, std::span(&part, 1), {1, 0}); },
+        [&] { store.abortUpload(upload); }, [&] { store.remove(key); }};
+    for (auto& call : calls) {
+      auto message = configurationError(call);
+      EXPECT_TRUE(message.starts_with("S3 object key of 1025 bytes exceeds the limit of 1024 UTF-8 bytes")) << message;
+    }
+  }
+  EXPECT_EQ(3u, proxy.requests());
+}
+
+TEST(S3ObjectStoreTest, ThrottlingRepliesWaitWithinTheDeadlineAndSpendNoAttempt) {
+  S3FaultProxy proxy;
+  auto options = protocolOptions(proxy.endpoint()); // Three attempts.
+  options.timeout = 5s;
+  options.throttleBase = 2ms;
+  S3ObjectStore store(options, std::make_shared<TestCredentials>());
+  std::string slowDown = "<Error><Code>SlowDown</Code></Error>", missing = "<Error><Code>NoSuchKey</Code></Error>";
+  // More throttling replies than the attempt budget, in each form S3 sends, and then two ordinary failures.
+  for (int round = 0; round < 3; ++round) {
+    proxy.respond(503, slowDown);
+    proxy.respond(503, "<Error><Code>ServiceUnavailable</Code></Error>");
+    proxy.next(S3FaultProxy::THROTTLED);
+  }
+  proxy.next(S3FaultProxy::UNAVAILABLE, 2);
+  proxy.respond(404, missing);
+  EXPECT_FALSE(store.getWhole(sample, 1));
+  EXPECT_EQ(12u, store.stats().attempts);
+  EXPECT_EQ(9u, store.stats().throttles);
+
+  // A HEAD reply has no body to name the throttle, so a 503 on either HEAD waits. So does one that names a wait.
+  S3FaultProxy::Headers found = {{"ETag", "\"tag\""}, {"x-amz-checksum-crc64nvme", "AAAAAAAAAAA="}};
+  for (bool checksum : {false, true}) {
+    proxy.next(S3FaultProxy::UNAVAILABLE, 4);
+    proxy.respond(200, "", {}, false, found);
+    EXPECT_TRUE(checksum ? store.checksum(sample).has_value() : store.probe(sample).has_value());
+  }
+  for (int reply = 0; reply < 4; ++reply) proxy.respond(503, "", {}, false, {{"x-amz-retry-after", "1"}});
+  proxy.respond(404, missing);
+  EXPECT_FALSE(store.getWhole(sample, 1));
+  EXPECT_EQ(21u, store.stats().throttles);
+
+  // A clean 429 leaves a conditional write definite, however many arrive. A 503 does not.
+  proxy.next(S3FaultProxy::THROTTLED, 4);
+  proxy.respond(412, "");
+  EXPECT_EQ(ObjectStore::Outcome::REFUSED, store.put(sample, {}, ObjectStore::Condition::createOnly()).outcome);
+  proxy.respond(503, slowDown, {}, false, {{"x-amz-request-id", "FIRST"}});
+  proxy.respond(412, "", {}, false, {{"x-amz-request-id", "LAST"}});
+  EXPECT_EQ(" (first: retryable failure HTTP 503 SlowDown (request id FIRST))"
+            " (last: condition refused HTTP 412 (request id LAST))",
+            store.put(sample, {}, ObjectStore::Condition::createOnly()).diagnostic());
+
+  // A longer hint from the server is honoured: milliseconds in the AWS header, seconds in Retry-After.
+  auto start = std::chrono::steady_clock::now();
+  proxy.respond(503, slowDown, {}, false, {{"x-amz-retry-after", "200"}});
+  proxy.respond(404, missing);
+  EXPECT_FALSE(store.getWhole(sample, 1));
+  EXPECT_GE(std::chrono::steady_clock::now() - start, 200ms);
+  // A hint past the deadline ends the request without another attempt.
+  auto attempts = store.stats().attempts;
+  proxy.respond(503, slowDown, {}, false, {{"Retry-After", "60"}});
+  try {
+    store.getWhole(sample, 1);
+    ADD_FAILURE() << "expected the deadline to end the request";
+  } catch (const ObjectStoreError& error) {
+    EXPECT_EQ(Kind::RETRY_EXHAUSTED, error.kind());
+    EXPECT_EQ("S3 503 SlowDown: throttled past the request deadline (bucket example-bucket, key sample)",
+              std::string_view(error.what()));
+  }
+  EXPECT_EQ(attempts + 1, store.stats().attempts);
+}
+
+TEST(S3ObjectStoreTest, ThrottlingThatOutlastsTheDeadlineEndsTheRequest) {
+  S3FaultProxy proxy;
+  auto options = protocolOptions(proxy.endpoint());
+  options.timeout = 300ms;
+  options.throttleBase = 2ms; // Delays reach 40 ms.
+  S3ObjectStore store(options, std::make_shared<TestCredentials>());
+  for (int reply = 0; reply < 2000; ++reply) proxy.respond(503, "<Error><Code>SlowDown</Code></Error>");
+  std::array<char, length> bytes = {};
+  checkError(get(store, sample, bytes.data()).get(), Kind::RETRY_EXHAUSTED);
+  EXPECT_GT(store.stats().throttles, options.maxAttempts);
+  EXPECT_LE(store.stats().attempts, store.stats().throttles + 1); // The deadline can cut one attempt short.
+}
+
+TEST(S3ObjectStoreTest, OperationAbortedIsRetriedAndNotImplementedIsNot) {
+  S3FaultProxy proxy;
+  S3ObjectStore store(protocolOptions(proxy.endpoint()), std::make_shared<TestCredentials>());
+  auto aborted = [&] { proxy.respond(409, "<Error><Code>OperationAborted</Code></Error>"); };
+  auto missing = [&] { proxy.respond(404, "<Error><Code>NoSuchKey</Code></Error>"); };
+  std::array<char, length> bytes = {};
+  ObjectStore::Upload upload{std::string(sample), "upload-id"};
+  aborted(), missing();
+  EXPECT_FALSE(store.getWhole(sample, 1));
+  aborted(), missing();
+  checkError(get(store, sample, bytes.data()).get(), Kind::MISSING);
+  aborted(), missing();
+  EXPECT_NO_THROW(store.remove(sample));
+  aborted();
+  proxy.respond(200, "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>");
+  EXPECT_EQ("id", store.beginUpload(sample).id);
+  aborted();
+  proxy.respond(200, "", {}, false, {{"ETag", "\"part\""}});
+  EXPECT_EQ("\"part\"", store.putPart(upload, 1, std::as_bytes(std::span(payload))).tag);
+  EXPECT_EQ(10u, store.stats().attempts);
+  EXPECT_EQ(0u, store.stats().ambiguousBegins);
+
+  // An unsupported operation is answered once. A checksum read still reports that there is no checksum,
+  // as it does for an object without a full one, and tells both from a key without an object.
+  proxy.respond(501, "<Error><Code>NotImplemented</Code></Error>");
+  EXPECT_EQ("S3 501 NotImplemented (bucket example-bucket, key sample)",
+            configurationError([&] { store.getWhole(sample, 1); }));
+  using Miss = ObjectStore::ChecksumMiss;
+  auto miss = [&] {
+    auto result = store.checksum(sample);
+    return result ? std::optional<Miss>() : result.error();
+  };
+  proxy.respond(501, "");
+  proxy.respond(200, "", {}, false, {{"ETag", "\"tag\""}});
+  proxy.respond(200, "", {}, false, {{"ETag", "\"tag\""}, {"x-amz-checksum-crc64nvme", "AAAAAAAAAAA="},
+                                     {"x-amz-checksum-type", "COMPOSITE"}});
+  for (int reply = 0; reply < 3; ++reply) EXPECT_EQ(Miss::UNAVAILABLE, miss());
+  proxy.respond(404, "");
+  EXPECT_EQ(Miss::ABSENT, miss());
+  EXPECT_EQ(15u, store.stats().attempts);
+  // On a conditional write the reply does not say that nothing was written, so the outcome stays open.
+  ObjectStore::Part part{1, "\"tag\"", 0};
+  for (bool complete : {false, true}) {
+    proxy.respond(501, "<Error><Code>NotImplemented</Code></Error>");
+    auto result = complete ? store.completeUpload(upload, std::span(&part, 1), {1, 0})
+                           : store.put(sample, {}, ObjectStore::Condition::createOnly());
+    EXPECT_EQ(ObjectStore::Outcome::UNKNOWN, result.outcome);
+    EXPECT_EQ(" (first: retryable failure HTTP 501 NotImplemented) (last: configuration failure HTTP 501 NotImplemented)",
+              result.diagnostic());
+  }
+  EXPECT_EQ(17u, store.stats().attempts);
+  // The capability probe names it: a store without conditional writes will not gain them on a retry.
+  proxy.respond(501, "<Error><Code>NotImplemented</Code></Error>");
+  proxy.respond(404, "<Error><Code>NoSuchKey</Code></Error>"); // The probe removes its key.
+  try {
+    proveObjectConditions(store, sample);
+    ADD_FAILURE() << "expected the probe to reject the store";
+  } catch (const ObjectConditionsUnsupported& error) {
+    EXPECT_TRUE(std::string_view(error.what()).contains("(last: configuration failure HTTP 501 NotImplemented)")) << error.what();
+  }
+}
+
+TEST(S3ObjectStoreTest, ARetryThatCannotStartReportsNoReplyOfItsOwn) {
+  S3FaultProxy proxy;
+  auto credentials = std::make_shared<ExpiringCredentials>();
+  S3ObjectStore store(protocolOptions(proxy.endpoint()), credentials);
+  // The cut 501 is retried, and the retry fails before it is sent. Its failure is not the 501's.
+  for (bool probe : {false, true}) {
+    proxy.respond(501, "<Error><Code>NotImplemented</Code></Error>", {}, true);
+    credentials->left = 1;
+    if (!probe) {
+      EXPECT_EQ(" (first: retryable failure HTTP 501 Curl18) (last: configuration failure)",
+                store.put(sample, {}, ObjectStore::Condition::createOnly()).diagnostic());
+      continue;
+    }
+    try {
+      proveObjectConditions(store, sample);
+      ADD_FAILURE() << "expected the probe to stay undecided";
+    } catch (const ObjectStoreError& error) { EXPECT_EQ(Kind::RETRY_EXHAUSTED, error.kind()) << error.what(); }
+  }
+  EXPECT_EQ(2u, proxy.requests());
+}
+
+TEST(S3ObjectStoreTest, AReaderThatStopsWaitingDuringAThrottleDelayLeavesTheRangeToTheNext) {
+  S3FaultProxy proxy;
+  auto options = protocolOptions(proxy.endpoint());
+  options.timeout = 5s;
+  S3ObjectStore store(options, std::make_shared<TestCredentials>());
+  auto read = [&](char* dest, const ReadContext* reader) {
+    std::promise<std::exception_ptr> done;
+    auto result = done.get_future();
+    store.getRange({sample, {}, payload.size(), {offset, length, dest, false, false, reader}},
+        std::make_unique<Finish>([done = std::move(done)](std::exception_ptr e) mutable { done.set_value(std::move(e)); }));
+    return result;
+  };
+  std::stop_source stop;
+  ReadContext context;
+  context.stop = stop.get_token();
+  std::array<char, length> first = {}, second = {};
+  proxy.respond(503, "<Error><Code>SlowDown</Code></Error>", {}, false, {{"x-amz-retry-after", "300"}});
+  auto abandoned = read(first.data(), &context);
+  ASSERT_TRUE(waitForCache([&] { return store.stats().throttles == 1; }));
+  stop.request_stop();
+  // Another reader of the same range is served while the first request waits out its delay, and that
+  // request is then dropped without a second attempt.
+  proxy.respond(206, std::string(payload.substr(offset, length)), {}, false,
+                {{"Content-Range", "bytes 2-7/15"}, {"ETag", "\"tag\""}});
+  EXPECT_FALSE(read(second.data(), nullptr).get());
+  EXPECT_EQ(payload.substr(offset, length), std::string_view(second.data(), second.size()));
+  EXPECT_THROW(std::rethrow_exception(abandoned.get()), ReadAbandonedError);
+  EXPECT_EQ(2u, proxy.requests());
 }
 
 TEST(S3ObjectStoreTest, RetriesTruncatedMissingResponses) {
@@ -813,7 +1139,7 @@ TEST(S3ObjectStoreTest, ShutdownDuringBackoffAndTransferCompletesQueuedAndReject
 }
 
 TEST_F(S3IntegrationTest, WriteLosingTheAppliedReplyStaysUnknownAfterRefusal) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   auto key = prefix + "unknown";
   S3FaultProxy proxy(options.endpoint);
   auto store = std::make_shared<S3ObjectStore>(via(proxy));
@@ -831,7 +1157,7 @@ TEST_F(S3IntegrationTest, WriteLosingTheAppliedReplyStaysUnknownAfterRefusal) {
 }
 
 TEST_F(S3IntegrationTest, AppliedPutFollowedByMisleading502RemainsUnknown) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   auto key = prefix + "applied-502";
   S3FaultProxy proxy(options.endpoint);
   S3ObjectStore store(via(proxy));
@@ -846,7 +1172,7 @@ TEST_F(S3IntegrationTest, AppliedPutFollowedByMisleading502RemainsUnknown) {
 }
 
 TEST_F(S3IntegrationTest, AppliedPutWithUnexpectedSuccessBodyRemainsUnknown) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   auto key = prefix + "applied-invalid-200";
   S3FaultProxy proxy(options.endpoint);
   S3ObjectStore store(via(proxy));
@@ -871,12 +1197,37 @@ TEST(S3ObjectStoreTest, InvalidConditionalSuccessResponses) {
   std::array parts{ObjectStore::Part{1, "\"tag\"", 0}};
   proxy.respond(200, "<Error><Code>PreconditionFailed</Code></Error>");
   EXPECT_EQ(ObjectStore::Outcome::REFUSED, store.completeUpload(upload, parts, {1, 0}).outcome);
-  proxy.respond(409, "<Error><Code>ConditionalRequestConflict</Code></Error>");
-  EXPECT_THROW(store.completeUpload(upload, parts, {1, 0}), ObjectStoreError);
+  std::string conflict = "<Error><Code>ConditionalRequestConflict</Code></Error>";
+  for (unsigned status : {409u, 200u}) { // S3 can send the conflict in either envelope. Neither is replayed.
+    auto before = proxy.requests();
+    proxy.respond(status, conflict);
+    try {
+      store.completeUpload(upload, parts, {1, 0});
+      ADD_FAILURE() << "expected the conflict to end the upload";
+    } catch (const ObjectStoreError& error) { EXPECT_EQ(Kind::RETRY_EXHAUSTED, error.kind()) << error.what(); }
+    EXPECT_EQ(before + 1, proxy.requests());
+  }
+  // An earlier attempt that may have applied stays in the answer.
+  proxy.next(S3FaultProxy::CLOSE_BEFORE_REPLY);
+  proxy.respond(200, conflict, {}, false, {{"x-amz-request-id", "4442587FB7D0A2F9"}});
+  auto unknown = store.completeUpload(upload, parts, {1, 0});
+  EXPECT_EQ(ObjectStore::Outcome::UNKNOWN, unknown.outcome);
+  ASSERT_TRUE(unknown.firstAmbiguous && unknown.lastFailure);
+  EXPECT_EQ(Kind::RETRY_EXHAUSTED, unknown.lastFailure->kind);
+  EXPECT_EQ("retryable failure HTTP 409 ConditionalRequestConflict (request id 4442587FB7D0A2F9)",
+            unknown.lastFailure->describe());
+  // So does its name when its reply was cut short, or was a timeout that only its body told from a refusal.
+  for (bool cut : {true, false}) {
+    proxy.respond(cut ? 200 : 400, "<Error><Code>RequestTimeout</Code></Error>", {}, cut, {{"x-amz-request-id", "FIRST"}});
+    proxy.respond(412, "", {}, false, {{"x-amz-request-id", "LAST"}});
+    EXPECT_EQ(std::string(" (first: retryable failure HTTP ") + (cut ? "200 Curl18" : "400 RequestTimeout") +
+                  " (request id FIRST)) (last: condition refused HTTP 412 (request id LAST))",
+              store.put(sample, {}, ObjectStore::Condition::createOnly()).diagnostic());
+  }
 }
 
 TEST_F(S3IntegrationTest, WriteReplaysTheWholeBodyAfterCutAndRetriesConflict) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   auto key = prefix + "cut";
   S3FaultProxy proxy(options.endpoint);
   S3ObjectStore store(via(proxy));
@@ -897,7 +1248,7 @@ TEST_F(S3IntegrationTest, WriteReplaysTheWholeBodyAfterCutAndRetriesConflict) {
 }
 
 TEST_F(S3IntegrationTest, MultipartReplaysPartsAndChecksTheCompletionBody) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   auto key = prefix + "multipart";
   S3FaultProxy proxy(options.endpoint);
   S3ObjectStore store(via(proxy));
@@ -921,7 +1272,7 @@ TEST_F(S3IntegrationTest, MultipartReplaysPartsAndChecksTheCompletionBody) {
 }
 
 TEST_F(S3IntegrationTest, AbortingAfterUnknownCompleteLeavesTheObject) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   auto key = prefix + "unknown-complete";
   S3FaultProxy proxy(options.endpoint);
   S3ObjectStore store(via(proxy));
@@ -942,7 +1293,7 @@ TEST_F(S3IntegrationTest, AbortingAfterUnknownCompleteLeavesTheObject) {
 }
 
 TEST_F(S3IntegrationTest, ReadsHaveSlotsWhileAnUploadIsActiveAndCancelable) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   put(sample);
   S3FaultProxy proxy(options.endpoint);
   auto configured = via(proxy);
@@ -964,7 +1315,7 @@ TEST_F(S3IntegrationTest, ReadsHaveSlotsWhileAnUploadIsActiveAndCancelable) {
 }
 
 TEST_F(S3IntegrationTest, ControlPublicationCanPassAStalledDataUpload) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   S3FaultProxy proxy(options.endpoint);
   auto configured = via(proxy);
   configured.uploadTransfers = 1;
@@ -984,7 +1335,7 @@ TEST_F(S3IntegrationTest, ControlPublicationCanPassAStalledDataUpload) {
 }
 
 TEST_F(S3IntegrationTest, SmallUploadAndCatalogHaveSlotsDuringABulkUpload) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   S3FaultProxy proxy(options.endpoint);
   auto configured = via(proxy);
   configured.activeTransfers = 1;
@@ -1013,7 +1364,7 @@ TEST_F(S3IntegrationTest, SmallUploadAndCatalogHaveSlotsDuringABulkUpload) {
 }
 
 TEST_F(S3IntegrationTest, CleanupDoesNotOccupyThePublicationOrUploadSlot) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   for (bool listing : {true, false}) {
     S3FaultProxy proxy(options.endpoint);
     auto configured = via(proxy);
@@ -1042,7 +1393,7 @@ TEST_F(S3IntegrationTest, CleanupDoesNotOccupyThePublicationOrUploadSlot) {
 }
 
 TEST_F(S3IntegrationTest, CancellingMultipartUploadSendsAbort) {
-  if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
+  if (!bucket_test::proxyOrigin()) GTEST_SKIP() << "the forwarding fixture needs an HTTP origin";
   S3FaultProxy proxy(options.endpoint);
   S3ObjectStore store(via(proxy));
   RAMDir dir;

@@ -560,6 +560,68 @@ sum of each leaf's stored integers. Each sum occupies 10 bytes (an unsigned
 low 64 bits followed by a signed high 16 bits). The counted sketch fixes the
 trailer offset. A nonempty trailer must contain one sum per leaf.
 
+### Numeric block kinds
+
+Each block of a field value column takes the smallest of these kinds
+(`NumBlockKind`, chosen per block at flush and merge by
+`codec/NumBlockPlanner.h`, deterministically from the block's values). The
+kind sits in the top 4 bits of the descriptor's offset word, so the 32-byte
+descriptor and the one-compare FOR test stay. Every kind decodes to the same
+int64s, and zones, leaf sums and sketches are computed on those.
+
+| kind | payload | targets |
+| --- | --- | --- |
+| FOR | base + gcd * (slope term + residual), or raw int64s; width 0 with no slope is a constant block with no payload | anything |
+| FOR_PATCHED | constant FOR over all but up to 128 least or greatest values, which are uint16 rank + int64 exceptions | outliers |
+| DICT | sorted dictionary of at most 256 int64s, then packed codes | low cardinality |
+| ALP_DOUBLE, ALP_FLOAT | decimal-scaled integers, FOR-packed, with patched exceptions | decimal-origin floats and doubles |
+| RUNS | a uint16 first-run entry per 128-value frame, uint16 run ends, then the run values FOR-packed (or plain int64s when too wide) | sorted and clustered columns |
+
+Every kind but FOR point-reads slower, which sorts and sparse walks feel, so
+each is chosen only when it saves a minimum over the FOR plan, scaled to its
+point-read cost: DICT 1 bit per value (its read goes through the code),
+FOR_PATCHED 2 (exceptions are searched only at a 0 slot) and ALP 8 (a
+division per value). RUNS needs runs of 8 values on average, and its point
+read searches the runs of its 128-value frame through the skip entry: runs
+shorter than a frame on average must save 2 bits per value, so a flag set
+here and there, which FOR packs in a bit a value and reads fastest, stays
+FOR; runs of a frame or more (a sorted or clustered column) are found with
+one compare at most and need only be smaller than FOR.
+Monotonic sidecars, version and ownership columns and OrdMap columns stay
+FOR.
+
+Readers use a kind's structure rather than decoding where they can. Range
+filters compare FOR residuals, DICT codes and the ALP integers of a block
+without exceptions against bounds mapped into the slot domain once per
+block (`NumBlockInfo::slotComparable`). A RUNS block is not compared in its
+slot domain: its run values are decoded and each run is compared once
+against the value bounds, which settles the block's leaves one compare per
+run (a block whose matching runs are adjacent as one interval). Patched
+blocks decode the values they must check. Zone walks (`walkIntColZones`, used
+by metrics, range facets and date histograms, and int term facets) hand a
+constant block or a RUNS block's runs to the consumer whole, as a value with
+its in-domain count or documents, and a DICT block's values as its
+dictionary entries with code counts. Under an array domain too sparse for
+a block's runs, a walk point-reads a DICT or RUNS block through a reader
+opened once per block (`NumBlockPointReader`): a DICT read is a code and an
+entry load, and a RUNS block of at most 32 runs counts its run ends in
+vector registers instead of searching them. The run layout
+(`codec/BlockRuns.h`) is independent of what a run holds, for reuse by other
+column kinds.
+
+Retrieval point reads (`codec/NumColumnPoints.h`) fetch a window of a
+block rather than the block: the slots of the wanted ranks for FOR and for
+a patched block without exceptions, the dictionary and the codes up to the
+last wanted rank for DICT, the slots onward through the exceptions that end
+the payload for a patched block with exceptions, and all of a RUNS block,
+whose layout bounds it to a few kilobytes. A window is validated before it
+is decoded (run ends ascending to the block's count with consistent frame
+entries, exception ranks ascending and inside the block, dictionary codes
+inside the dictionary) and a payload that fails is reported as a corrupt
+segment; so is a block a merge copies whole. The unchecked scan and point
+decodes clamp what they index instead, so a damaged payload yields wrong
+values but never a read or write outside the block or the output.
+
 Integer sums and averages and numeric extrema can use this metadata for
 fully selected leaves. A filtered request can select by value rank on a dense
 single-valued column. Partial leaves are decoded, as are floating maxima

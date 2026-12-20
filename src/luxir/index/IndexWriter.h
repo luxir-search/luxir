@@ -222,6 +222,7 @@ class IndexWriter {
   std::atomic<bool> closed = false;
   std::atomic<bool> failed = false;
   std::atomic<bool> refusingUpdates = false;  // stopAdmission
+  std::atomic<bool> supersededFailure = false;  // failed because another writer took over
   std::shared_ptr<const std::string> failureReason; // immutable once failed is published
   std::mutex closeMutex;
   std::mutex publicationMutex; // held only while constructing and publishing a manifest
@@ -238,6 +239,14 @@ class IndexWriter {
 public:
 
   std::function<void()> onSuperseded; // Diagnostic only; failures cannot mask the fencing error.
+  // Checked when an update request (UpdateMessage::fromRequest) is admitted,
+  // before its sequence numbers are assigned: a throw refuses the whole
+  // request with the exception's error, nothing of it applied. Set by the
+  // collection that opens this writer, before any update (the update gate,
+  // PluginNodeState::checkUpdate). It runs on the serial admission node, and
+  // for a client schema change under the publication mutex: it must be cheap
+  // and must not block.
+  std::function<void()> admissionCheck;
   // The node's and the collection's counters; set by the collection that opens
   // this writer.
   std::shared_ptr<Metrics> metrics = Metrics::detached();
@@ -840,6 +849,17 @@ public:
   // Undoes stopAdmission (the final commit failed and the writer stays).
   void resumeAdmission() noexcept { refusingUpdates.store(false, std::memory_order_release); }
   bool admissionStopped() const noexcept { return refusingUpdates.load(std::memory_order_acquire); }
+  // What admission checks for an update request: admissionCheck (the
+  // update gate), then stopAdmission. An NDJSON stream, which holds its
+  // writer, also calls it before submitting each batch.
+  void checkAdmission() const {
+    if (admissionCheck) admissionCheck();
+    if (admissionStopped()) throw ReadOnlyError("collection no longer accepts updates on this node");
+  }
+  // The writer failed because another writer took over its incarnation: its
+  // commit's publication found itself superseded, or the shared store's
+  // refresh found the collection bound to another writer.
+  bool wasSuperseded() const { return supersededFailure.load(std::memory_order_acquire); }
 
   std::shared_ptr<const std::string> getFailureReason() const {
     return failed.load(std::memory_order_acquire) ? failureReason : nullptr;
@@ -856,7 +876,8 @@ public:
   // further update, flush, merge or commit may read those bytes or publish
   // over them. Admission, commit and publication all consult `failed`; a
   // publication in flight completes first, and the registry closes.
-  void fail(std::string reason);
+  // `superseded`: another writer took over (wasSuperseded).
+  void fail(std::string reason, bool superseded = false);
 
   // Advisory, for callers that would rather give up than submit (a streaming update
   // holding a cached writer).  Closing is terminal, so false may be stale but true
@@ -872,9 +893,10 @@ public:
   // Publish over the last physical snapshot without waiting for commit preparation.
   const CommitId& initialCommit() const { return openingCommit; }
   void setSchema(std::shared_ptr<Schema> schema);
-  // A schema change asked for by a client (`request`) is refused once
-  // admission stopped, checked under the publication mutex and so ordered
-  // against the commits: none is published after the final commit.
+  // A schema change asked for by a client (`request`) is checked like an
+  // update at admission (checkAdmission), under the publication mutex: the
+  // update gate or stopAdmission refuses it whole, ordered against the
+  // commits, so none is published once updates are refused.
   std::shared_ptr<const CommitSnapshot> updateSchema(std::function<std::shared_ptr<Schema>(const Schema*)> change,
                                                      bool request = false);
   std::shared_ptr<Schema> getSchema() const { return lastSnapshot.load()->schema; }
@@ -927,6 +949,8 @@ private:
     // Rejection must come before the sequence numbers are assigned: they must stay
     // dense for the sequencer nodes. Merge continuations belong to already
     // admitted work, including automatic merges whose commits also flush.
+    // The update gate first, once: its refusal outranks a closed writer's.
+    if (msg.fromRequest && admissionCheck) admissionCheck();
     if (failed.load(std::memory_order_acquire) || (closed.load(std::memory_order_relaxed)
         && dynamic_cast<MergeCommitMessage*>(&msg) == nullptr)) {
       throw IndexWriterClosedError("index writer is closed");
@@ -1180,6 +1204,8 @@ private:
   void segmentToWire(const SegInfo& seg, api::SegmentInfo& wire, std::pmr::memory_resource& arena);
   bool submitMergeCommit(MergeMessage& msg, bool publishOnly);
   void latchFailureLocked(const std::shared_ptr<const std::string>& reason) noexcept;
+  // latchFailureLocked for a writer another took over (wasSuperseded).
+  void latchSupersededLocked(const std::shared_ptr<const std::string>& reason) noexcept;
   void failLocked(const std::shared_ptr<const std::string>& reason) noexcept;
   void segmentFlushBody(Inverter& inverter, std::exception_ptr submissionFailure = {});
   void collectSyncDependencies(std::span<SegInfo* const> segs, std::vector<std::string>& files);

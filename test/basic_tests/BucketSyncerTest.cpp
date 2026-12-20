@@ -59,7 +59,7 @@ class BucketSyncerTest : public testing::TestWithParam<bool> {};
 
 TEST_P(BucketSyncerTest, ReaderTracksStoredFieldsAcrossMerge) {
   bool s3 = GetParam();
-  if (s3 && !versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (s3 && !versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   Temp dir;
   auto prefix = "luxir-sync-" + newUuid() + '/';
   auto config = writerConfig(dir.path, prefix, s3);
@@ -600,7 +600,7 @@ TEST_F(BucketWaitTest, ReaderLooksForAFloorBeforeItsNextPoll) {
 }
 
 TEST(BucketWaitVersity, ColdReaderAdmitsTheConfirmedCommit) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   Temp dir;
   auto prefix = "luxir-bucket-wait-" + newUuid() + '/';
   auto config = writerConfig(dir.path, prefix, true, 600'000);
@@ -1956,7 +1956,7 @@ TEST(BucketSyncCrashWorker, RunToCheckpoint) {
 }
 
 TEST(BucketSyncerRecovery, VersityRestartsFromDurableCheckpoints) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   auto backend = std::make_shared<S3ObjectStore>(testS3Options());
   std::string program = "/proc/self/exe";
   std::string filter = "--gtest_filter=BucketSyncCrashWorker.RunToCheckpoint";

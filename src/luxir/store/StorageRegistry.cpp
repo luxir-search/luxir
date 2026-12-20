@@ -108,6 +108,18 @@ S3Options readS3Options(const ParamReader& params) {
   options.region = params.getString("region", options.region);
   options.bucket = params.getString("bucket");
   options.pathStyle = params.getBool("path-style", options.pathStyle);
+  options.caFile = params.getString("ca-file");
+  auto credentials = params.getString("credentials", "env");
+  if (credentials == "container") options.credentials = S3CredentialSource::CONTAINER;
+  else if (credentials != "env") params.fail("credentials", "must be env or container");
+  // A complete key is PREFIX/t/TENANT/i/INCARNATION/FILE. A tenant name takes up to 255 bytes and an incarnation
+  // id 11, and 255 more are kept for the file name. A longer file name is refused when its request is made.
+  constexpr size_t maxPrefixBytes = s3MaxKeyBytes - (1 + 2 + 255 + 3 + 11 + 1 + 255);
+  auto prefix = params.getString("prefix");
+  if (prefix.size() - prefix.ends_with('/') > maxPrefixBytes) {
+    params.fail("prefix", "must be at most " + std::to_string(maxPrefixBytes) + " bytes: S3 limits a complete key to " +
+                              std::to_string(s3MaxKeyBytes) + " UTF-8 bytes");
+  }
   auto positive = [&](std::string_view key, int64_t fallback) {
     auto value = params.getInt(key, fallback);
     if (value <= 0 || value > INT32_MAX) params.fail(key, "must be a positive 32-bit integer");
@@ -120,6 +132,7 @@ S3Options readS3Options(const ParamReader& params) {
   options.timeout = std::chrono::milliseconds(positive("timeout-ms", options.timeout.count()));
   options.stallTimeout = std::chrono::seconds(positive("stall-timeout-s", options.stallTimeout.count()));
   options.connectTimeout = std::chrono::milliseconds(positive("connect-timeout-ms", options.connectTimeout.count()));
+  validateS3Options(options);
   return options;
 }
 

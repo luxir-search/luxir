@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 
+#include "luxir/reader/IntColReader.h"
 #include "luxir/search/ops/ExprStatsOp.h"
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/value/AggregateExprParser.h"
@@ -2823,9 +2824,14 @@ TEST_F(AggregateExprTest, columnNaNsAreMissingAndInfinitiesReachAggregates) {
   collection.expr("bucket_minimum", "min(min(low_d), 0)");
   collection.expr("without_nan", "min(nan_d)");
   collection.expr("total", "sum(total_d)");
+  // count() decodes only a column that can hold NaN: infinities count.
+  collection.expr("nan_count", "sum(count(nan_d))");
+  collection.expr("low_count", "sum(count(low_d))");
   req->execute(false);
 
   ASSERT_TRUE(req->ok()) << req->errorMsg();
+  EXPECT_EQ(1, req->scalar<int64_t>("nan_count"));
+  EXPECT_EQ(2, req->scalar<int64_t>("low_count"));
   EXPECT_EQ(-std::numeric_limits<double>::infinity(),
             req->scalar<double>("minimum"));
   EXPECT_EQ(-std::numeric_limits<double>::infinity(),
@@ -3430,10 +3436,12 @@ TEST_F(AggregateExprTest, rangeFacetFeedsExprChildrenInBindingBlocks) {
 
 // Column metrics under int field facets and range facets join the count pass
 // (keyed batches, whole zones as runs) and match the bucket-domain feed and
-// the per-document inline path, NaN counts included.
+// the per-document inline path, NaN counts included. run_i holds runs of 600
+// documents in a run-length block, so its runs start off a 64-document word.
 TEST_F(AggregateExprTest, fieldAndRangeFacetsFoldColumnMetricsIntoCountPass) {
   CollectionHelper helper;
   helper.getIndexWriter()->setMergeFactor(100);
+  constexpr std::array<int64_t, 8> runValues{5, 900000, 37, 400000, 123456, 7, 650000, 222222};
   for (int segment = 0; segment < 3; segment++) {
     std::vector<Doc> docs;
     for (int i = 0; i < 1500; i++) {
@@ -3442,13 +3450,17 @@ TEST_F(AggregateExprTest, fieldAndRangeFacetsFoldColumnMetricsIntoCountPass) {
       // every ninth; seq_i and when_dt (one per minute) are time-ordered.
       double y = id % 9 == 0 ? std::numeric_limits<double>::quiet_NaN() : (id % 40) / 4.0;
       Doc doc = flatdoc("id", std::to_string(id), "bucket_i", (int64_t)(id % 7),
-          "seq_i", (int64_t)(id / 600), "y_d", y,
+          "seq_i", (int64_t)(id / 600), "run_i", runValues[(size_t)id / 600], "y_d", y,
           "when_dt", (int64_t)(1704067200000LL + (int64_t)id * 60000),
           "tags_is", std::vector<int64_t>{id % 3, id % 3 + 1});
       if (id % 5 != 0) doc.push_back(NameVal{"x_i", (int64_t)(id % 101 - 50)});
       docs.push_back(std::move(doc));
     }
     helper.indexAll(docs, UpdateMessage::COMMIT);
+  }
+  for (auto& segment : helper.getIndexWriter()->snapshots.readers.getReader()->segments()) {
+    IntColReader column(segment.postingsReader(), *segment.postingsReader().fieldInfo("run_i"));
+    ASSERT_EQ((int)NumBlockKind::RUNS, (int)column.blockInfo(0).kind());
   }
   auto guard = facetAggregateOverrides();
   auto stats = [](std::string_view f) {
@@ -3483,6 +3495,10 @@ TEST_F(AggregateExprTest, fieldAndRangeFacetsFoldColumnMetricsIntoCountPass) {
     {facet(R"("range_facet":{"field":"seq_i","start":0,"end":8,"gap":2)", stats("x_i"), "bucket_i:[0 TO 4]"), true, true, true},
     {facet(R"("range_facet":{"field":"when_dt","start":"2024-01-01","end":"2024-01-05","gap":86400000)", stats("y_d")), true, true, true},
     {facet(R"("range_facet":{"field":"when_dt","bounds":"data","calendar_gap":{"n":1,"unit":"day"})", stats("x_i")), true, true, true},
+    // Whole runs of a run-length block, under no domain, a bitset and an array.
+    {facet(R"("range_facet":{"field":"run_i","start":0,"end":1000000,"gap":250000)", stats("y_d")), true, true, true},
+    {facet(R"("range_facet":{"field":"run_i","start":0,"end":1000000,"gap":250000)", stats("x_i"), "bucket_i:[0 TO 4]"), true, true, true},
+    {facet(R"("range_facet":{"field":"run_i","start":0,"end":1000000,"gap":250000)", stats("x_i"), "bucket_i:3"), true, true, true},
     // An expression input keeps the bucket-domain feed.
     {facet(R"("range_facet":{"field":"bucket_i","start":0,"end":9,"gap":3)", R"json({"m":"sum(x_i*2)"})json"), false, false, false},
   };

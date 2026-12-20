@@ -124,14 +124,161 @@ over a bucket containing a published FS layout. Set `s3.bucket`, and optionally
 `s3.prefix`, `s3.region`, `s3.endpoint` and `s3.path-style=true` with
 `--store.option`. The default endpoint is regional AWS HTTPS. Use an explicit
 `http://` endpoint for a local HTTP fixture. HTTPS verifies certificates.
+For an S3-compatible store under a private or internal certificate authority,
+set `s3.ca-file=PATH` to a PEM bundle of at most 1 MiB; the server is then
+verified against that bundle instead of the system trust store. The bundle is
+validated at startup and loaded each time a store opens, which bucket sync
+does when it first has data to publish. An intermediate or the server's own
+certificate in the bundle also anchors trust, and the host name is still
+checked. Virtual-hosted HTTPS, the default, requires a bucket name without
+dots; set `s3.path-style=true` for a dotted bucket.
 
-Set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, for session credentials,
-`AWS_SESSION_TOKEN`. The transport options are `s3.active-transfers`,
+Credentials come from the one source that `s3.credentials` selects, `env` by
+default. There is no chain and no fallback: a source that is selected and
+fails is an error, and the other source is not tried. Bucket sync takes the
+same choice as `--bucket-sync.option credentials=...`.
+
+- `s3.credentials=env` reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`
+  and, for session credentials, `AWS_SESSION_TOKEN`, once, when a store
+  opens. These never change while the node runs. A session token cannot
+  renew itself, so the node logs a warning and has to be restarted with new
+  credentials before the session expires. Use `container` for a node that
+  runs on temporary credentials.
+- `s3.credentials=container` reads temporary credentials from the local
+  endpoint that ECS task roles and EKS Pod Identity provide, and renews them
+  in the background before they expire. It ignores `AWS_ACCESS_KEY_ID`,
+  `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. The endpoint is
+  `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, a path under
+  `http://169.254.170.2`, or, only when that is unset,
+  `AWS_CONTAINER_CREDENTIALS_FULL_URI`. A full URI may use HTTPS to any host
+  that the system trust store verifies. Plain HTTP is accepted only for a
+  loopback address, the name `localhost`, `169.254.170.2`, `169.254.170.23`
+  and `[fd00:ec2::23]`. If `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` is set,
+  the file's content is sent as the `Authorization` header, and the file is
+  read again for every request, so a rotated token is picked up. Otherwise
+  `AWS_CONTAINER_AUTHORIZATION_TOKEN` is sent, if set. A token file that
+  cannot be read is an error, not a reason to use the variable. These
+  variables are read when a store opens, and checked at startup. With this
+  source the S3 endpoint has to be HTTPS. Plain HTTP is accepted only with
+  `s3.path-style=true` and an endpoint whose host is a loopback address or
+  `localhost`: with virtual-hosted addressing the requests go to a name
+  made of the bucket and that host, which is not known to be this machine.
+
+Renewal starts five to six minutes before the credentials expire, or in the
+last third of a shorter lifetime. While it fails it is repeated after 1, 2,
+4 and up to 60 seconds, but never later than half the time the credentials
+in use still have, so several attempts fit before they run out. Credentials
+that are still valid stay in use through a failed renewal. They stop being
+used 30 seconds before they expire. From then on renewal is attempted about
+once a second, and a request waits, within its own timeout, for the attempt
+that is under way and fails if that attempt does, as a retryable failure for
+an outage of the endpoint and as a configuration error when the endpoint
+refuses the request. The store resumes by itself once a renewal succeeds.
+
+S3 can call a token expired before the time that the endpoint stated for
+it. On an `ExpiredToken` or `TokenRefreshRequired` reply those credentials
+are withdrawn at once and fetched again, once for all the requests that the
+same credentials failed. Each of those requests for which that fetch brings
+usable credentials is sent one more time with them, within its own timeout
+and attempt limit, and the others end as the fetch did. Credentials that
+the endpoint merely repeats stay withdrawn, whatever expiry it states for
+them: renewal is then attempted about once a second, as after an expiry,
+and waiting requests end with a retryable failure. A request that S3
+rejects a second time ends with a configuration error. If S3 also rejects
+the replacement, the next fetch is held back, with 1, 2, 4 and so on up to
+60 s ceilings with half-to-full jitter, until a request has succeeded
+again. A wait that a failing endpoint already imposed is never shortened. An
+`InvalidToken` reply fetches nothing: the request is sent again only if the
+credentials have changed since it was signed. No other reply does any of
+this: an access denial, a signature or clock error, a reply that is not one
+complete error document, and a refused `HEAD`, whose reply has no body to
+name a reason, end the request as before, and so does any of them with the
+fixed credentials of `s3.credentials=env`. The log reports each withdrawal.
+A renewal that was already under way can replace the rejected credentials
+before there is anything to withdraw: the requests are sent again all the
+same, and nothing is logged.
+
+If the endpoint names the role (`RoleArn`) or the account (`AccountId`) that
+the credentials belong to, the first names stay fixed for as long as the
+store is open. A new session of the same role is a renewal. A reply that
+names another role or account, or stops naming one, is not used: renewal
+ends, the credentials in use serve until they expire, requests after that
+fail with a configuration error, and the node has to be restarted to take
+the new identity.
+
+The log names the source when a store opens and reports when renewal starts
+failing, when the credentials have run out, when renewal has recovered, and
+when the source changed whose credentials it hands out.
+
+The transport options are `s3.active-transfers`,
 `s3.max-attempts`, `s3.timeout-ms`, `s3.stall-timeout-s` and
 `s3.connect-timeout-ms`. `s3.active-transfers` (64 by default) bounds the
 reads in flight, and one file can use all of them. The 60-second default request timeout includes queueing
 and retry delays. The default stall timeout is five seconds below one byte per second.
 Full verification and scrub are unavailable for this backend.
+
+A throttling reply does not count against `s3.max-attempts`. These are
+throttling replies: `SlowDown`, HTTP 429, `ServiceUnavailable` with a 503 or
+inside the 200 reply to a multipart completion, any 503 answering a HEAD
+(which has no body to carry a code), and any 503 that names a wait. A 503
+with neither a code nor a wait on another request is an outage, and counts
+against `s3.max-attempts`. A throttled request waits and tries again, with
+randomized delays that grow from at most 0.5 seconds to at most 10 seconds.
+If the reply names a wait, in `Retry-After` as whole seconds or in
+`x-amz-retry-after` as whole milliseconds, the request waits at least that
+long. It gives up when the next attempt could not start before its timeout
+(`s3.timeout-ms`, or `s3.upload-timeout-ms` for a write). Aborting a
+multipart upload gets at most 2 seconds whatever the timeout, and the
+lifecycle rule below removes an upload that this leaves open. A throttled
+search read can wait up to the read timeout, 60 seconds by default, before
+it fails.
+
+### Bucket requirements on AWS
+
+These apply to S3 readers, the direct writer and bucket sync on Amazon S3.
+They follow the AWS documentation linked below.
+
+- **Bucket and endpoint.** Use a dedicated general purpose bucket, not a
+  directory bucket, and a prefix that only Luxir writes. Use the regional
+  HTTPS endpoint of the bucket's region, which is the default when
+  `s3.endpoint` is unset, and set `s3.region` explicitly: it defaults to
+  `us-east-1` and `AWS_REGION` is not read. Redirects to another region are
+  not followed.
+- **Key length.** There are two limits. The configured prefix (`s3.prefix`)
+  can be at most 496 bytes, which leaves room for the longest collection
+  name and a 255-byte file name. The complete key including the prefix can
+  be at most 1,024 UTF-8 bytes, the AWS limit, and a request for a longer
+  key fails as a configuration error before it is sent.
+- **Lifecycle.** Do not put an expiration or archival (storage class
+  transition) rule on the live prefix. S3 applies such a rule on its own
+  schedule, so it can delete or archive a file that the current commit still
+  names. Keep the `AbortIncompleteMultipartUpload` rule described below.
+- **Permissions.** Readers need `s3:ListBucket` on the bucket and
+  `s3:GetObject` on its objects. The direct writer and bucket sync also need
+  `s3:PutObject`, `s3:AbortMultipartUpload` and `s3:DeleteObject`. Without
+  `s3:ListBucket`, S3 answers 403 instead of 404 for an object that does not
+  exist. Luxir never reads a 403 as absence, so opening a prefix or
+  confirming a write then fails with a permission error.
+- **Versioning.** On a versioned bucket a delete only adds a delete marker,
+  and the deleted bytes stay billed as a noncurrent version. Prefer an
+  unversioned bucket, or expire noncurrent versions and delete markers with
+  a separate lifecycle rule. Cleanup reports the bytes it removed logically.
+- **Object Lock.** A bucket with default Object Lock retention is not
+  supported.
+- **Encryption.** Default SSE-S3 needs nothing more. With default SSE-KMS the
+  role also needs permission on the key, in IAM and in the key policy:
+  `kms:Decrypt` for a reader, and both `kms:GenerateDataKey` and
+  `kms:Decrypt` for a writer, bucket sync included. A writer needs
+  `kms:Decrypt` even if it never reads an index back: multipart uploads use
+  it, and so does the checksum HEAD that confirms an upload (see HeadObject
+  permissions below).
+
+[AWS object keys](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html),
+[lifecycle rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-rules.html),
+[HeadObject permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html),
+[deleting from a versioned bucket](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html),
+[Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock-managing.html) and
+[SSE-KMS](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingKMSEncryption.html).
 
 ### Direct S3 writer (experimental)
 
@@ -191,6 +338,17 @@ and a successful automatic merge ends it. The merge failure log line carries
 own error. A clean 403 on an automatic merge's upload initiation parks those
 inputs until they change or the writer reopens.
 
+The same hold applies when the reply to a multipart completion is lost and
+the repeated completion is told `NoSuchUpload`. If the checksum read then
+finds no object under that name, or is not answered within the retry budget,
+the merge writes its output again under a new name after the hold, and the
+log line ends with `proof=absent` or `proof=retry_exhausted`. The first name
+is never written again. If the first completion still reaches the bucket
+later, its object belongs to no commit: readers ignore it, and a later writer
+can reclaim it if its opening sweep lists it. If the checksum read is refused, or the
+store reports no full checksum for an object that is there, the inputs park
+as before.
+
 Give the writer `s3:AbortMultipartUpload` as well as the permissions for
 conditional writes, reads, listing and deletion. Configure an S3
 `AbortIncompleteMultipartUpload` lifecycle rule for the writer's prefix.
@@ -210,8 +368,9 @@ does not support takeover by a different node ID or periodic orphan collection.
 An exclusive FS writer can publish its collections to a fresh bucket prefix.
 Configure the target separately with repeated
 `--bucket-sync.option bucket=BUCKET`, `--bucket-sync.option prefix=PREFIX`, and
-the same endpoint, region and path-style options as the S3 reader. Open the
-published prefix using the read-only S3 backend above.
+the same endpoint, region, path-style, ca-file and credentials options as the
+S3 reader.
+Open the published prefix using the read-only S3 backend above.
 
 Local commits return without waiting for the bucket by default. Set
 `commit.wait_for_bucket: true` or pass `?wait_for_bucket=true` on HTTP to wait
@@ -1058,7 +1217,8 @@ blocks.
 Bare node stats, such as `GET /_stats` without parameters, are built on the
 receiving HTTP shard or gRPC completion-queue thread. All tenant- and
 collection-scoped requests and node requests with `collections`, `system`,
-`host`, `files`, or `segments` enabled run on the control executor. This
+`host`, `files`, `segments`, `field_bytes` or `columns` enabled run on the
+control executor. This
 includes the default `/metrics` scrape, which enables collections and system
 sampling.
 
@@ -1068,6 +1228,7 @@ sampling.
 | `collections=true` | `totals` and per-collection `collections`: documents, segments, committed bytes, commit time, generations, merges, inverters, retained delete bytes, snapshot pins and drops, query cache, availability. Implied on tenant and collection routes. | Briefly takes each writer's index lock and decodes each reader-only manifest. No file I/O. |
 | `files=true` | `bytes` from an index directory listing; aux index and segment bytes. Implies `collections`. | Lists every index directory. |
 | `segments=true` | Per-segment records. Implies `files`. | Iterates segments. |
+| `columns=true` | Per-segment column zone statistics for INT and DATE columns, see [Column zone statistics](#column-zone-statistics). Implies `segments`. | Reads each column's index (block descriptors and zones), O(blocks) per column; no values. |
 | `field_bytes=true` | Per-field storage accounting; see [Per-field storage](#per-field-storage). Implies `files`. | Reads every segment's field records; no data. |
 | `system=true` | `system`: this process, the data filesystem and the process's cgroup v2. Node scope only. | About 15 procfs/cgroupfs reads and a scan of `/proc/self/fd`. |
 | `host=true` | `host`: host-wide CPU, memory, network, TCP, disk and pressure statistics, which node_exporter also reports. Node scope only. | About 10 procfs reads. |
@@ -1452,6 +1613,38 @@ There are no replication metrics in `_stats`; see
 [replication status](replication.md#diagnose-status). Search admission queues and
 deadline-driven partial results are not implemented on this revision, so no
 statistics exist for those features.
+
+### Column zone statistics
+
+`?columns=true` (`StatsRequest.columns`, implies `segments`) adds a `columns`
+list to each segment of the current search snapshot: one entry per INT or
+DATE column with values. Numeric columns are stored in blocks of 4096 values,
+each with a min/max zone. Range filters skip a block whose zone misses the
+range and take one whole when the zone is inside it, so how tightly the zones
+cluster decides how much of a column a range query reads. For timestamps that
+depends on arrival order: late shippers and backfills mix old and new values
+in one segment and widen every zone. The statistics come from each column's
+index (block descriptors and zones), cost O(blocks) per column, and read no
+values, so a segment whose files are not local fetches only those indexes.
+
+| Field | Meaning |
+| --- | --- |
+| `field`, `values`, `blocks`, `min`, `max` | Column identity and size in this segment. |
+| `zone_overlap` | Sum of block span / column span: the expected number of block zones that hold a value in [min, max]. About 1 when values arrive in order, whatever the block count; about `blocks` when they arrive in random order; under 1 when they cluster with gaps between them. |
+| `mean_block_span` | Mean block span / column span. About 1 / `blocks` when ordered, close to 1 when random. |
+| `tight_blocks` | Fraction of blocks spanning at most 1% of the column span. Needs about 100 blocks (409,600 values) to reach 1 even for perfectly ordered data, so read it on large segments. |
+| `offset_blocks`, `linear_blocks`, `raw_blocks` | Frame-of-reference blocks: offsets from the block minimum, offsets from a fitted line (how ordered timestamps encode), and raw 64-bit values. |
+| `dict_blocks` | A per-block dictionary of distinct values and packed codes, for low-cardinality columns such as status codes. |
+| `runs_blocks` | Runs of equal values, each stored once, for columns whose values repeat in long stretches. |
+| `patched_blocks` | Frame of reference over all but a few outliers, which are stored apart. |
+| `bits_per_value` | Encoded payload bits per value over all blocks: packed values plus dictionaries, run layouts and outliers. Raw blocks count 64. |
+
+`zone_overlap` is the number to watch. Near 1, a range query reads about the
+blocks its range covers plus one at each edge; near `blocks`, the zones prune
+nothing and a 1-hour range over a segment holding a day of shuffled logs
+reads every block. A column holding a
+single distinct value reports a `zone_overlap` of 0 and `tight_blocks` of 1.
+Values are in the stored representation, epoch units of the field (milliseconds or nanoseconds) for DATE.
 
 ## Threads and streaming backpressure
 

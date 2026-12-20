@@ -36,14 +36,15 @@ protected:
   std::string data = std::string(objectSinglePutBytes, 'a') + "second part";
 
   void SetUp() override {
-    if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+    if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
     options = testS3Options();
-    if (!options.endpoint.starts_with("http://")) GTEST_SKIP() << "the proxy needs an HTTP origin";
+    if (!proxyOrigin()) GTEST_SKIP() << "the proxy needs an HTTP origin";
     origin = std::make_unique<S3ObjectStore>(options);
     proxy = std::make_unique<Proxy>(options.endpoint);
     options.endpoint = proxy->endpoint();
     options.maxAttempts = 1;
     options.retryBase = 10ms;
+    options.throttleBase = 10ms;
   }
 
   void TearDown() override {
@@ -107,7 +108,8 @@ TEST_F(S3MultipartUploadTest, AmbiguousBeginIsRepeatedAndOnlyTheWinnerIsUsed) {
   int number = 0;
   for (auto [fault, status, code, ambiguous] : {Case{Proxy::UNAVAILABLE}, Case{Proxy::TIMED_OUT},
        Case{Proxy::RESPONSE, 400, "RequestTimeout"}, Case{Proxy::CLOSE_BEFORE_REPLY}, Case{Proxy::LOSE_REPLY},
-       Case{Proxy::THROTTLED, 0, "", false}, Case{Proxy::RESPONSE, 503, "SlowDown", false}}) {
+       Case{Proxy::RESPONSE, 503, "ServiceUnavailable"}, Case{Proxy::THROTTLED, 0, "", false},
+       Case{Proxy::RESPONSE, 503, "SlowDown", false}}) {
     SCOPED_TRACE(number);
     auto key = prefix + std::to_string(number++);
     S3ObjectStore store(options);
@@ -209,7 +211,11 @@ TEST_F(S3MultipartUploadTest, CompleteProofUsesOneChecksumHead) {
     auto before = proxy->counts();
     bool absent = proof == Proxy::DELAY_AND_DROP;
     proxy->next(post(key, false), absent ? Proxy::DELAY_AND_DROP : Proxy::LOSE_REPLY);
-    if (!absent && proof != Proxy::LOSE_REPLY) proxy->next(match("HEAD", key), proof);
+    // The failed proof read is a 500: a 503 on HEAD would wait as a throttle and then succeed.
+    bool failed = proof == Proxy::UNAVAILABLE;
+    if (!absent && proof != Proxy::LOSE_REPLY) {
+      proxy->next(match("HEAD", key), failed ? Proxy::RESPONSE : proof, failed ? 500 : 0);
+    }
     auto paused = proxy->pausedRequests();
     auto result = std::async(std::launch::async, [&] { upload(store, key); });
     auto release = scope_guard([&] { proxy->releaseDelayed(); });
@@ -236,6 +242,82 @@ TEST_F(S3MultipartUploadTest, CompleteProofUsesOneChecksumHead) {
     if (absent) {
       EXPECT_FALSE(origin->probe(key));
     } else expectStored(key);
+  }
+}
+
+// The reply to a Complete is lost and its replay is told that the upload is gone. The key stays unknown,
+// and only an object that is absent, or a proof read that ran out of retries, allows a new output file.
+TEST_F(S3MultipartUploadTest, LostCompleteAllowsAFreshOutputOnlyWithoutAnObject) {
+  options.maxAttempts = 2;
+  enum Verdict { STORED, DAMAGED, FRESH, UNKNOWN };
+  struct Case {
+    Verdict verdict;
+    bool applied = false;                   // The first Complete reached the bucket before its reply was lost.
+    std::optional<Proxy::Fault> proof = {}; // What the checksum HEAD meets, once or for both attempts of a 500.
+    unsigned proofStatus = 0;
+    unsigned replay = 404;                  // The envelope of the replay's NoSuchUpload.
+    bool coded = true;                      // Whether the replay's 404 names NoSuchUpload.
+  };
+  int number = 0;
+  for (auto [verdict, applied, proof, proofStatus, replay, coded] : {
+           Case{FRESH}, Case{FRESH, false, {}, 0, 200}, Case{FRESH, false, Proxy::RESPONSE, 500},
+           Case{FRESH, true, Proxy::RESPONSE, 500}, Case{STORED, true}, Case{DAMAGED, true, Proxy::WRONG_CHECKSUM},
+           Case{DAMAGED, true, Proxy::WRONG_LENGTH}, Case{UNKNOWN, true, Proxy::OMIT_CHECKSUM},
+           Case{UNKNOWN, true, Proxy::COMPOSITE_CHECKSUM}, Case{UNKNOWN, false, Proxy::RESPONSE, 501},
+           Case{UNKNOWN, false, Proxy::RESPONSE, 403}, Case{UNKNOWN, false, Proxy::DELAY},
+           Case{UNKNOWN, false, {}, 0, 404, false}}) {
+    SCOPED_TRACE(number);
+    S3ObjectStore store(options);
+    auto key = prefix + "lost-" + std::to_string(number++);
+    auto before = proxy->counts();
+    auto paused = proxy->pausedRequests();
+    auto complete = post(key, false);
+    complete.attempt = 1;
+    proxy->next(complete, applied ? Proxy::LOSE_REPLY : Proxy::CLOSE_BEFORE_REPLY);
+    complete.attempt = 2;
+    proxy->next(complete, Proxy::RESPONSE, replay, coded ? "<Error><Code>NoSuchUpload</Code></Error>" : "");
+    size_t proofs = proofStatus == 500 ? 2 : 1;
+    if (proof) for (size_t i = 0; i < proofs; ++i) proxy->next(match("HEAD", key), *proof, proofStatus);
+    std::stop_source stop;
+    auto result = std::async(std::launch::async, [&] { upload(store, key, stop.get_token()); });
+    auto release = scope_guard([&] { proxy->releaseDelayed(); });
+    if (proof == Proxy::DELAY) { // Cancelled while the proof read waits.
+      ASSERT_TRUE(poll([&] { return proxy->pausedRequests() > paused; }));
+      stop.request_stop();
+    }
+    try {
+      result.get();
+      EXPECT_EQ(STORED, verdict);
+    } catch (const PublicationOutcomeUnknown& e) {
+      std::string_view text = e.what();
+      EXPECT_EQ(verdict == FRESH ? FileIOException::Retry::FRESH_OUTPUT : FileIOException::Retry::NEVER, e.retry) << text;
+      EXPECT_TRUE(verdict == FRESH || verdict == UNKNOWN) << text;
+      EXPECT_EQ(verdict == FRESH && !proof, text.ends_with(" proof=absent")) << text;
+      EXPECT_EQ(verdict == FRESH && proof, text.ends_with(" proof=retry_exhausted")) << text;
+    } catch (const ObjectStoreError& e) {
+      EXPECT_EQ(DAMAGED, verdict) << e.what();
+      EXPECT_EQ(Kind::DAMAGED, e.kind());
+    }
+    auto after = proxy->counts();
+    EXPECT_EQ(2u, after.posts - before.posts - 1); // Complete and its replay, after Begin.
+    EXPECT_EQ(proofs, after.proofHeads - before.proofHeads);
+    EXPECT_EQ(proofs, after.heads - before.heads);
+    EXPECT_EQ(0u, after.gets - before.gets);
+    EXPECT_EQ(1u, after.aborts - before.aborts);
+    EXPECT_EQ(0u, after.removes - before.removes);
+    EXPECT_EQ(applied, origin->probe(key).has_value());
+  }
+  // A NoSuchUpload that no unanswered attempt preceded is a plain refusal, on Complete and on a part.
+  for (bool part : {false, true}) {
+    SCOPED_TRACE(part);
+    S3ObjectStore store(options);
+    auto key = prefix + (part ? "refused-part" : "refused-complete");
+    proxy->next(part ? match("PUT", key) : post(key, false), Proxy::RESPONSE, 404, "<Error><Code>NoSuchUpload</Code></Error>");
+    try {
+      upload(store, key);
+      ADD_FAILURE() << "expected the refusal";
+    } catch (const ObjectStoreError& e) { EXPECT_EQ(Kind::CONFIGURATION, e.kind()) << e.what(); }
+    EXPECT_FALSE(origin->probe(key));
   }
 }
 

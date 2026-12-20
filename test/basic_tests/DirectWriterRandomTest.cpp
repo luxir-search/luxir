@@ -198,7 +198,8 @@ enum class Op { ADD, OVERWRITE, DELETE_ID, DELETE_QUERY, COMMIT, WAIT, MERGE, RE
 // LUXIR_DIRECT_RANDOM_OPS its length (a soak). With transient errors the operations are the same, and every
 // few steps the proxy fails one request of the bucket side.
 void randomDifferential(bool transientErrors) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
+  if (transientErrors && !proxyOrigin()) GTEST_SKIP() << "the proxy needs an HTTP origin";
   auto seedEnv = env("LUXIR_DIRECT_RANDOM_SEED"), opsEnv = env("LUXIR_DIRECT_RANDOM_OPS");
   uint64_t seed = seedEnv.empty() ? LuxirTest::global_random_seed : std::stoull(seedEnv);
   std::array deck = {Op::ADD, Op::ADD, Op::ADD, Op::ADD, Op::ADD, Op::OVERWRITE, Op::DELETE_ID,
@@ -254,7 +255,7 @@ void randomDifferential(bool transientErrors) {
     std::unique_ptr<LuxirNode> reader;
     if (independent) {
       auto config = readerConfig(writerConfig({}, bucket.prefix, true), true);
-      config.store.options["s3"]["endpoint"] = bucket.proxy.endpoint();
+      config.store.options["s3"]["endpoint"] = bucket.endpoint();
       config.store.retention_ms = retentionMs;
       reader = std::make_unique<LuxirNode>(config, Mode::PULL, time.clock());
     }
@@ -372,7 +373,7 @@ void randomDifferential(bool transientErrors) {
     // Two decks are certain to have uploaded the large row in parts, and all but certain to have merged.
     EXPECT_GT(staged, 0u);
     auto part = [](const auto& request) { return request.partNumber && request.upstreamStatus == 200; };
-    EXPECT_TRUE(std::ranges::any_of(bucket.proxy.trace(), part));
+    EXPECT_TRUE(!proxyOrigin() || std::ranges::any_of(bucket.proxy.trace(), part));
   }
   if (!transientErrors) return;
   settle();

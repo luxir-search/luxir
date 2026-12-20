@@ -691,6 +691,14 @@ ValueResult evalCountPoint(BoundValueProgram& program, const ValueNode& node,
     if (column == nullptr || !column->cursor.seek(docid)) return ValueResult::integer(0);
     return ValueResult::integer(column->cursor.count());
   }
+  // A scalar column whose stored values are all values (no NaN) counts
+  // its presence; its value is never decoded.
+  const ValueNode& child = program.program.nodes[node.children[0]];
+  const BoundValueNode& boundChild = program.nodes[node.children[0]];
+  if (child.kind == ValueNodeKind::COLUMN && !valueArray(child.type)
+      && boundChild.storedAreValues && !boundChild.mapping) {
+    return ValueResult::integer(program.columnHasValue(node.children[0], docid) ? 1 : 0);
+  }
   ValueResult input = program.evalNode(node.children[0], docid, score);
   if (!input.valid) return ValueResult::integer(0);
   if (!valueArray(input.type)) return ValueResult::integer(1);
@@ -2179,6 +2187,21 @@ BoundValueProgram::BoundValueProgram(MemPool& pool, const ValueProgram& program,
           bound.bounds = ValueBounds::unbounded(node.type, missing,
                                                 bound.column->docsWithField() == 0);
         }
+        // Every stored value is a value unless the column can hold NaN: a
+        // FLOAT or DOUBLE one whose extremes are not both numbers (NaN
+        // sorts outside the infinities, so numbers at both ends exclude it).
+        // Read from the encoded extremes: decodeColumnBounds widens a NaN
+        // extreme to unbounded.
+        bool floating = node.columnType == FieldType::FLOAT || node.columnType == FieldType::DOUBLE;
+        bool numbers = false;
+        if (floating && encoded) {
+          auto decode = [&](int64_t bits) {
+            return node.columnType == FieldType::FLOAT ? (double)sortableInt32ToFloat((int32_t)bits)
+                                                       : sortableInt64ToDouble(bits);
+          };
+          numbers = !std::isnan(decode(encoded->min)) && !std::isnan(decode(encoded->max));
+        }
+        bound.storedAreValues = !floating || numbers;
         if (!valueArray(node.type) && FieldType::isNumericColumn(node.columnType)
             && !bound.column->multiValued() && encoded != nullptr && !node.source) {
           bound.hasWindowBounds = true;
@@ -2386,21 +2409,9 @@ ValueResult BoundValueProgram::evalConstant(uint32_t index, int32_t docid, float
   return ValueResult::arrayValue(node.type, index, docid, score, node.arraySize);
 }
 
-ValueResult BoundValueProgram::evalColumn(uint32_t index, int32_t docid, float score) {
+inline LUXIR_INLINE void BoundValueProgram::seekColumn(uint32_t index, int32_t docid) {
   const ValueNode& node = program.nodes[index];
   BoundValueNode& bound = nodes[index];
-  if (bound.mapping) {
-    if (bound.cachedDoc != docid) {
-      auto [first, end] = bound.mapping->range(docid);
-      bound.cachedDoc = docid;
-      bound.valueStart = first;
-      bound.valueEnd = end;
-      bound.cachedPresent = first < end;
-    }
-    return bound.cachedPresent ? ValueResult::arrayValue(node.type, index, docid, score, bound.valueEnd - bound.valueStart)
-        : ValueResult::missing(node.type);
-  }
-  if (!bound.column) return ValueResult::missing(node.type);
   if (bound.cachedDoc != docid) {
     if (!bound.iterator || bound.iterator->docId() > docid) {
       bound.iterator.reset();
@@ -2421,6 +2432,24 @@ ValueResult BoundValueProgram::evalColumn(uint32_t index, int32_t docid, float s
       }
     }
   }
+}
+
+ValueResult BoundValueProgram::evalColumn(uint32_t index, int32_t docid, float score) {
+  const ValueNode& node = program.nodes[index];
+  BoundValueNode& bound = nodes[index];
+  if (bound.mapping) {
+    if (bound.cachedDoc != docid) {
+      auto [first, end] = bound.mapping->range(docid);
+      bound.cachedDoc = docid;
+      bound.valueStart = first;
+      bound.valueEnd = end;
+      bound.cachedPresent = first < end;
+    }
+    return bound.cachedPresent ? ValueResult::arrayValue(node.type, index, docid, score, bound.valueEnd - bound.valueStart)
+        : ValueResult::missing(node.type);
+  }
+  if (!bound.column) return ValueResult::missing(node.type);
+  seekColumn(index, docid);
   if (!bound.cachedPresent) return ValueResult::missing(node.type);
   if (valueArray(node.type)) {
     return ValueResult::arrayValue(node.type, index, docid, score,
@@ -2428,6 +2457,14 @@ ValueResult BoundValueProgram::evalColumn(uint32_t index, int32_t docid, float s
   }
   return decodeScalarColumnValue(
       node, bound.iterator->values().valueAt(bound.valueStart));
+}
+
+bool BoundValueProgram::columnHasValue(uint32_t index, int32_t docid) {
+  BoundValueNode& bound = nodes[index];
+  assert(!bound.mapping);
+  if (!bound.column) return false;
+  seekColumn(index, docid);
+  return bound.cachedPresent;
 }
 
 ValueResult BoundValueProgram::evalShared(uint32_t index, const ValueNode& node,

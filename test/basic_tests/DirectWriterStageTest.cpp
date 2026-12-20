@@ -35,7 +35,7 @@ struct OutageWriter {
   int64_t reserved = 0; // The writer's RAM reservation before any merge.
 
   explicit OutageWriter(std::chrono::milliseconds hold)
-      : base(hold), writer(config(), Mode::PULL), helper(writer), index(helper.getIndexWriter()) {
+      : base(hold), writer(config(scratch), Mode::PULL), helper(writer), index(helper.getIndexWriter()) {
     largeStoredSchema(writer);
     for (int first : {0, 20}) EXPECT_TRUE(largeStoredBatch(writer, first, 20, true, false).success);
     index->testDrain();
@@ -43,14 +43,54 @@ struct OutageWriter {
   }
   ~OutageWriter() { index->close(); }
 
-  LuxirConfig config() {
+  LuxirConfig config(const Temp& scratch) {
     auto config = bucket.config(scratch, 64 * MiB, 64 * MiB);
     config.store.options["s3"]["max-attempts"] = "2";
     return config;
   }
 
+  // The merge's Complete gets no reply, and its replay is told that the upload is gone. With late, the
+  // bucket has not seen the first attempt yet and receives it when the proxy releases its delayed requests.
+  void loseComplete(bool late = false) {
+    S3FaultProxy::Match complete{.method = "POST", .uploads = false, .attempt = 1};
+    bucket.proxy.next(complete, late ? S3FaultProxy::CLOSE_AND_DELAY : S3FaultProxy::CLOSE_BEFORE_REPLY);
+    complete.attempt = 2;
+    bucket.proxy.next(complete, S3FaultProxy::RESPONSE, 404, "<Error><Code>NoSuchUpload</Code></Error>");
+  }
+
+  // The Completes of merge outputs in wire order: the lost one, its replay, then the rebuilt output's.
+  std::vector<S3FaultProxy::Request> completes() {
+    auto requests = bucket.proxy.trace();
+    std::erase_if(requests, [](const auto& request) {
+      return request.method != "POST" || request.uploads || !request.path.contains("/i/");
+    });
+    return requests;
+  }
+
+  std::string key(const S3FaultProxy::Request& request) { return request.path.substr(bucket.options.bucket.size() + 2); }
+
+  // Whether anything deleted a file of the output that this Complete belonged to. Its Abort names an upload.
+  bool outputDeleted(const S3FaultProxy::Request& complete) {
+    auto output = complete.path.substr(0, complete.path.rfind('_') + 1);
+    return std::ranges::any_of(bucket.proxy.trace(), [&](const auto& request) {
+      return request.method == "DELETE" && request.uploadId.empty() && request.path.starts_with(output);
+    });
+  }
+
+  size_t readerRows() { // Rows that a reader opening the bucket now can search.
+    Temp cache;
+    auto config = bucket.config(cache, 64 * MiB);
+    config.read_only = true;
+    config.store.options["s3"].erase("write");
+    config.store.options["s3"].erase("merge-stage-bytes");
+    LuxirNode reader(config, Mode::PULL);
+    return searchRows(reader).size();
+  }
+
+  // One exhausted request. A HEAD fails with a 500: its 503 would wait as a throttle and not exhaust.
   void fail(S3FaultProxy::Match match, S3FaultProxy::Fault fault = S3FaultProxy::UNAVAILABLE) {
-    for (int attempt = 0; attempt < 2; ++attempt) bucket.proxy.next(match, fault); // One exhausted request.
+    bool head = match.method == "HEAD" && fault == S3FaultProxy::UNAVAILABLE;
+    for (int attempt = 0; attempt < 2; ++attempt) bucket.proxy.next(match, head ? S3FaultProxy::RESPONSE : fault, head ? 500 : 0);
   }
 
   // Waits for a merge failure and for the worker to finish with it. Not for a worker held at a gate.
@@ -95,7 +135,8 @@ struct OutageWriter {
 
 // The timer alone starts each retry. Every start is held on arrival, so the hold before it is read at rest.
 TEST(DirectWriterTest, VersityAutomaticMergeWaitsOutAnOutage) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
+  if (!proxyOrigin()) GTEST_SKIP() << "the proxy needs an HTTP origin";
   for (bool staging : {false, true}) { // Whether the outage reaches the input copy of the first retry.
     SCOPED_TRACE(staging);
     OutageWriter outage(200ms);
@@ -144,9 +185,10 @@ TEST(DirectWriterTest, VersityAutomaticMergeWaitsOutAnOutage) {
 }
 
 TEST(DirectWriterTest, VersityMergeOutputFailuresHoldOrPark) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
-  enum Failure { PART, SMALL_PUT, COMPLETE_UNPROVEN, COMPLETE_PROVEN, DENIED, FORCED };
-  for (auto failure : {PART, SMALL_PUT, COMPLETE_UNPROVEN, COMPLETE_PROVEN, DENIED, FORCED}) {
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
+  if (!proxyOrigin()) GTEST_SKIP() << "the proxy needs an HTTP origin";
+  enum Failure { PART, SMALL_PUT, COMPLETE_UNPROVEN, COMPLETE_PROVEN, COMPLETE_CONFLICT, DENIED, FORCED };
+  for (auto failure : {PART, SMALL_PUT, COMPLETE_UNPROVEN, COMPLETE_PROVEN, COMPLETE_CONFLICT, DENIED, FORCED}) {
     SCOPED_TRACE(failure);
     OutageWriter outage(failure == FORCED ? 30000ms : 200ms);
     auto& bucket = outage.bucket;
@@ -163,6 +205,9 @@ TEST(DirectWriterTest, VersityMergeOutputFailuresHoldOrPark) {
       outage.fail({.method = "HEAD", .proof = true});
     }
     if (failure == COMPLETE_PROVEN) outage.fail(complete, S3FaultProxy::LOSE_REPLY);
+    if (failure == COMPLETE_CONFLICT) { // S3 can refuse a racing Complete inside a 200. The output is rebuilt.
+      bucket.proxy.next(complete, S3FaultProxy::RESPONSE, 200, "<Error><Code>ConditionalRequestConflict</Code></Error>");
+    }
     if (failure == DENIED) bucket.proxy.next(begin, S3FaultProxy::RESPONSE, 403, "<Error><Code>AccessDenied</Code></Error>");
     index->setMergeFactor(2);
     if (failure == COMPLETE_PROVEN) { // The checksum read proves the upload, so nothing failed.
@@ -221,15 +266,144 @@ TEST(DirectWriterTest, VersityMergeOutputFailuresHoldOrPark) {
     if (failure == COMPLETE_UNPROVEN) { // Both attempts of the Complete and of its proof read met the outage.
       std::vector<std::string> completes, proofs;
       for (const auto& request : bucket.proxy.trace()) {
-        if (request.injectedStatus != 503) continue;
-        if (request.method == "POST" && !request.uploads) completes.push_back(request.path);
-        if (request.checksumHead) proofs.push_back(request.path);
+        if (request.method == "POST" && !request.uploads && request.injectedStatus == 503) completes.push_back(request.path);
+        if (request.checksumHead && request.injectedStatus == 500) proofs.push_back(request.path);
       }
       ASSERT_EQ(2u, completes.size());
       EXPECT_EQ(completes[0], completes[1]);
       EXPECT_EQ(completes, proofs);
     }
     ASSERT_NO_FATAL_FAILURE(outage.expectMerged());
+  }
+}
+
+// A Complete whose reply was lost and whose replay finds no upload leaves its key unknown for good. When
+// the proof read finds no object, or cannot be answered, the automatic merge waits out the hold and writes
+// its output again under a new name.
+TEST(DirectWriterTest, VersityLostCompleteRebuildsTheMergeOutput) {
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
+  if (!proxyOrigin()) GTEST_SKIP() << "the proxy needs an HTTP origin";
+  enum Proof { ABSENT, EXHAUSTED, DENIED, FORCED };
+  auto run = [](Proof proof) { // One writer per case, so a case that fails leaves the others to run.
+    OutageWriter outage(2000ms);
+    auto& bucket = outage.bucket;
+    auto& index = outage.index;
+    SignalGate starts("mergeStart", 2), swaps("mergeSwap"), parked("mergeStalledInputs");
+    outage.loseComplete();
+    if (proof == EXHAUSTED) outage.fail({.method = "HEAD", .proof = true});
+    if (proof == DENIED) bucket.proxy.next({.method = "HEAD", .proof = true}, S3FaultProxy::RESPONSE, 403);
+    if (proof == FORCED) { // A forced merge reports the failure and holds nothing.
+      EXPECT_FALSE(forceMerge(outage.writer).success);
+      EXPECT_EQ(0ms, index->testMergeHold().delay);
+      starts.open();
+      EXPECT_TRUE(forceMerge(outage.writer).success);
+    } else if (proof == DENIED) { // A proof read that was refused says nothing about the object: the inputs park.
+      index->setMergeFactor(2);
+      outage.failed();
+      outage.select();
+      EXPECT_EQ(0ms, index->testMergeHold().delay);
+      EXPECT_EQ(1u, index->testMergeHold().stalls);
+      EXPECT_FALSE(parked.calls().empty());
+      EXPECT_EQ(1u, starts.calls().size());
+      starts.open();
+      EXPECT_TRUE(forceMerge(outage.writer).success);
+    } else {
+      index->setMergeFactor(2);
+      outage.failed();
+      auto hold = index->testMergeHold();
+      EXPECT_EQ(2000ms, hold.delay);
+      outage.expectIdle();
+      EXPECT_TRUE(parked.calls().empty());
+      auto failure = index->testLastMergeFailure().value().message;
+      EXPECT_TRUE(failure.contains(proof == ABSENT ? "proof=absent" : "proof=retry_exhausted")) << failure;
+      outage.select(); // An early wake starts nothing.
+      EXPECT_EQ(1u, starts.calls().size());
+      ASSERT_LT(HoldClock::now(), hold.due) << "the test outlasted the hold";
+      ASSERT_TRUE(starts.wait(2)); // Only the timer starts the rebuild.
+      EXPECT_GE(starts.arrival(2), hold.due);
+      starts.open();
+      ASSERT_TRUE(swaps.wait());
+    }
+    ASSERT_NO_FATAL_FAILURE(outage.expectMerged());
+    EXPECT_EQ(2u, starts.calls().size());
+    EXPECT_EQ(1u, swaps.calls().size());
+    auto completes = outage.completes();
+    ASSERT_EQ(3u, completes.size());
+    auto& lost = completes[0];
+    auto& replay = completes[1];
+    EXPECT_EQ(std::tuple(lost.path, lost.uploadId, lost.bodyCrc), std::tuple(replay.path, replay.uploadId, replay.bodyCrc));
+    EXPECT_EQ(std::pair(0u, 404u), std::pair(lost.upstreamStatus, replay.injectedStatus));
+    EXPECT_NE(lost.path, completes[2].path); // The rebuild takes a new name and a new upload.
+    EXPECT_NE(lost.uploadId, completes[2].uploadId);
+    EXPECT_EQ(200u, completes[2].upstreamStatus);
+    std::vector<std::string> other; // What else was asked of the unknown key: one proof read, then its Abort.
+    for (const auto& request : bucket.proxy.trace()) {
+      if (request.path != lost.path || request.method == "POST" || request.method == "PUT") continue;
+      other.push_back(request.checksumHead ? "PROOF" : request.method + ' ' + request.uploadId);
+    }
+    std::vector<std::string> expected(proof == EXHAUSTED ? 2 : 1, "PROOF");
+    expected.push_back("DELETE " + lost.uploadId);
+    EXPECT_EQ(expected, other);
+    EXPECT_FALSE(outage.outputDeleted(lost)); // The unknown file and its siblings are left alone.
+    EXPECT_FALSE(bucket.origin.probe(outage.key(lost)));
+  };
+  for (auto proof : {ABSENT, EXHAUSTED, DENIED, FORCED}) {
+    SCOPED_TRACE(proof);
+    run(proof);
+  }
+}
+
+// The lost Complete can still reach the bucket after the merge was rebuilt. Its object belongs to no
+// snapshot: readers never see it, nothing deletes it by name, and the next writer's sweep removes it.
+TEST(DirectWriterTest, VersityCompleteLandingAfterTheRebuildIsSweptLater) {
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
+  if (!proxyOrigin()) GTEST_SKIP() << "the proxy needs an HTTP origin";
+  auto run = [](bool exhausted) { // Whether the proof read saw no object or went unanswered.
+    OutageWriter outage(200ms);
+    auto& bucket = outage.bucket;
+    SignalGate swaps("mergeSwap");
+    outage.loseComplete(true);
+    if (exhausted) outage.fail({.method = "HEAD", .proof = true});
+    // The Abort never arrives either, so the upload stays open for the late Complete.
+    bucket.proxy.next({.method = "DELETE", .abort = true}, S3FaultProxy::DELAY_AND_DROP);
+    auto release = scope_guard([&] { bucket.proxy.releaseDelayed(); });
+    outage.index->setMergeFactor(2);
+    ASSERT_TRUE(swaps.wait());
+    ASSERT_NO_FATAL_FAILURE(outage.expectMerged());
+    auto completes = outage.completes();
+    ASSERT_EQ(3u, completes.size());
+    auto lost = completes[0];
+    auto orphan = outage.key(lost), winner = outage.key(completes[2]);
+    EXPECT_EQ(std::pair(0u, 200u), std::pair(lost.upstreamStatus, completes[2].upstreamStatus));
+    EXPECT_FALSE(bucket.origin.probe(orphan));
+
+    bucket.proxy.releaseDelayed(); // The first Complete now reaches the bucket and installs the old output.
+    ASSERT_TRUE(poll([&] { return outage.completes()[0].upstreamStatus == 200; }));
+    EXPECT_TRUE(bucket.origin.probe(orphan));
+    bool aborted = false;
+    for (const auto& request : bucket.proxy.trace()) {
+      if (request.path != lost.path || request.method != "DELETE") continue;
+      EXPECT_EQ(std::pair(lost.uploadId, 0u), std::pair(request.uploadId, request.upstreamStatus));
+      aborted = true;
+    }
+    EXPECT_TRUE(aborted);
+    EXPECT_FALSE(outage.outputDeleted(lost));
+    auto snapshot = outage.writer.getCollection("main")->getShard()->getSnapshots().snapshot();
+    auto name = orphan.substr(orphan.rfind('/') + 1);
+    EXPECT_TRUE(std::ranges::none_of(snapshot->files, [&](const auto& file) { return file.name == name; }));
+    EXPECT_EQ(40u, outage.readerRows());
+
+    outage.index->close(); // The same writer identity opens again on an empty scratch directory.
+    Temp scratch;
+    LuxirNode reopened(outage.config(scratch), Mode::PULL);
+    EXPECT_TRUE(poll([&] { return !bucket.origin.probe(orphan); }));
+    EXPECT_TRUE(bucket.origin.probe(winner));
+    EXPECT_EQ(40u, searchRows(reopened).size());
+    EXPECT_EQ(40u, outage.readerRows());
+  };
+  for (bool exhausted : {false, true}) {
+    SCOPED_TRACE(exhausted);
+    run(exhausted);
   }
 }
 
@@ -312,7 +486,8 @@ TEST(DirectWriterTest, LocalCloseDuringAutomaticRamRetry) {
 }
 
 TEST(DirectWriterTest, VersityCloseDuringAutomaticRamRetry) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
+  if (!proxyOrigin()) GTEST_SKIP() << "the proxy needs an HTTP origin";
   ColdMergeBucket bucket;
   Temp scratch;
   LuxirNode writer(bucket.config(scratch, 64 * MiB, 4 * MiB), Mode::PULL);
@@ -321,7 +496,8 @@ TEST(DirectWriterTest, VersityCloseDuringAutomaticRamRetry) {
 }
 
 TEST(DirectWriterTest, VersityBusyStagingDefersAutomaticButForcedUsesCache) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
+  if (!proxyOrigin()) GTEST_SKIP() << "the proxy needs an HTTP origin";
   ColdMergeBucket bucket;
   Temp warm, cold;
   uint64_t allowance = 0;
@@ -361,7 +537,8 @@ TEST(DirectWriterTest, VersityBusyStagingDefersAutomaticButForcedUsesCache) {
 }
 
 TEST(DirectWriterTest, VersityStagingSpaceFallbackAndStrandedCleanup) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
+  if (!proxyOrigin()) GTEST_SKIP() << "the proxy needs an HTTP origin";
   ColdMergeBucket bucket;
   Temp warm, scratch;
   uint64_t mainBytes = 0, otherBytes = 0;
@@ -422,7 +599,8 @@ TEST(DirectWriterTest, VersityStagingSpaceFallbackAndStrandedCleanup) {
 }
 
 TEST(DirectWriterTest, VersityStagingUnwindReturnsCopyRamAndScratch) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
+  if (!proxyOrigin()) GTEST_SKIP() << "the proxy needs an HTTP origin";
   int sink = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
   ASSERT_GE(sink, 0);
   auto closeSink = scope_guard([&] { ::close(sink); });
@@ -470,7 +648,8 @@ TEST(DirectWriterTest, VersityStagingUnwindReturnsCopyRamAndScratch) {
 }
 
 TEST(DirectWriterTest, VersityStageRejectsExpiryAndCorruptionWithoutCacheFallback) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
+  if (!proxyOrigin()) GTEST_SKIP() << "the proxy needs an HTTP origin";
   ColdMergeBucket bucket;
   Temp scratch;
   LuxirNode writer(bucket.config(scratch, 64 * MiB, 4 * MiB), Mode::PULL);
@@ -505,7 +684,8 @@ TEST(DirectWriterTest, VersityStageRejectsExpiryAndCorruptionWithoutCacheFallbac
 }
 
 TEST(DirectWriterTest, VersityTakeoverDuringStageDrainsTheCopy) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
+  if (!proxyOrigin()) GTEST_SKIP() << "the proxy needs an HTTP origin";
   ColdMergeBucket bucket;
   Temp scratch, replacement;
   LuxirNode writer(bucket.config(scratch, 64 * MiB, 4 * MiB), Mode::PULL);
@@ -541,7 +721,8 @@ TEST(DirectWriterTest, VersityTakeoverDuringStageDrainsTheCopy) {
 }
 
 TEST(DirectWriterTest, VersityStagesUncommittedNestedInputsAndCarriesLateDeletes) {
-  if (!versityConfigured()) GTEST_SKIP() << "versitygw is unset";
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
+  if (!proxyOrigin()) GTEST_SKIP() << "the proxy needs an HTTP origin";
   for (bool all : {false, true}) {
     SCOPED_TRACE(all);
     ColdMergeBucket bucket;

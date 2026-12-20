@@ -66,6 +66,11 @@ std::string ReaderManager::resolvedSchema() {
       rep["depth_limit"] = flat->depthLimit;
       rep["ignore_above"] = flat->ignoreAbove;
     }
+    // _version_ is an int the engine writes itself, so the option does not apply.
+    if (name != "_version_" && (type->type() == FieldType::INT || type->type() == FieldType::FLOAT
+        || type->type() == FieldType::DOUBLE || type->type() == FieldType::DECIMAL)) {
+      rep["coerce"] = type->emptyStringIsMissing;
+    }
     // The analyzer property is always the expanded definition; a named analyzer
     // additionally reports the name it came from.
     if (auto* text = dynamic_cast<const TextFieldType*>(type); text && !text->analyzer_->presetName.empty()) {

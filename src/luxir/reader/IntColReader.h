@@ -7,6 +7,7 @@
 #include "luxir/reader/SegmentCore.h"
 #include <algorithm>
 #include <cstddef>
+#include <limits>
 #include <span>
 
 #include "DocsReader.h"
@@ -153,15 +154,20 @@ public:
     auto start = info.payloadOffset();
     if (start > payloadSize || bytes > payloadSize - start)
       throw SegmentCorruptError("numeric block exceeds its encoded column");
-    if (!window) return payload.subspan(start, bytes);
     // Packed point selection may read the codec tail past the last low bits.
-    return window->read(start, bytes + LinearPack::TAIL_PAD).first(bytes);
+    auto encoded = window ? window->read(start, bytes + LinearPack::TAIL_PAD).first(bytes) : payload.subspan(start, bytes);
+    // A block of another kind decodes through what its payload says: its run
+    // layout, its exception ranks.
+    if (!info.forPacked() && !info.raw() && !NumBlockCodecs::validStructure(info, encoded.data(), count)) {
+      throw SegmentCorruptError("invalid numeric block structure");
+    }
+    return encoded;
   }
 
   NumColumn readBlock(int64_t index, NumericBlockInfo& info) const {
     info = blockInfo(index);
     auto bytes = encodedBlock(index);
-    info.setPayload(0, info.bits());
+    info.setPayload(0, info.bits(), info.kind());
     static constexpr std::array<char, LinearPack::TAIL_PAD> empty{};
     return NumColumn(bytes.empty() ? empty.data() : bytes.data(), (const char*)&info, valuesInBlock(index));
   }
@@ -220,13 +226,105 @@ public:
     return values.valuesInBlock(blockNum);
   }
 
+  // How well the block zones partition the column's value range, read from
+  // the column index alone (block descriptors and zones; no value is read or
+  // decoded). Spans are relative to the column span S = max - min, in the
+  // stored int64 representation:
+  // - meanBlockSpan: mean of span(block) / S. About 1 / blocks when values
+  //   arrive sorted, close to 1 when they arrive in random order.
+  // - tightBlocks: fraction of blocks with span(block) <= S / 100, the blocks
+  //   a short range can skip or take whole.
+  // - zoneOverlap: sum of span(block) / S, the expected number of block zones
+  //   holding a point of [min, max], so the blocks a point probe cannot skip.
+  //   About 1 when sorted whatever the block count, about `blocks` when
+  //   random, and under 1 when the values cluster with gaps between them.
+  // A column holding one distinct value reports 0, 1 and 0.
+  // The block counts are by kind (NumBlockKind): FOR splits into constant
+  // (frame of reference, no slope), linear (a fitted slope) and raw (plain
+  // int64s); patchedBlocks counts FOR_PATCHED and the ALP kinds, which
+  // store a few values apart. bitsPerValue is the encoded payload of every
+  // block (dictionaries, run layouts and exceptions included) in bits per
+  // value.
+  struct ZoneStats {
+    int64_t min = 0;
+    int64_t max = 0;
+    double meanBlockSpan = 0;
+    double tightBlocks = 0;
+    double zoneOverlap = 0;
+    double bitsPerValue = 0;
+    int64_t offsetBlocks = 0;
+    int64_t linearBlocks = 0;
+    int64_t rawBlocks = 0;
+    int64_t dictBlocks = 0;
+    int64_t runsBlocks = 0;
+    int64_t patchedBlocks = 0;
+  };
+
+  static ZoneStats zoneStats(const NumColumnFormat::LeafMeta& leaves) {
+    ZoneStats stats;
+    int64_t count = leaves.numValues();
+    int64_t blocks = NumColumnFormat::blockCount(count);
+    if (blocks == 0) return stats;
+    stats.min = std::numeric_limits<int64_t>::max();
+    stats.max = std::numeric_limits<int64_t>::min();
+    for (int64_t b = 0; b < blocks; b++) {
+      NumBlockZone zone = leaves.blockZone(b);
+      stats.min = std::min(stats.min, zone.min);
+      stats.max = std::max(stats.max, zone.max);
+    }
+    double columnSpan = (double)((uint64_t)stats.max - (uint64_t)stats.min);
+    double spanSum = 0;
+    double bytes = 0;
+    int64_t tight = 0;
+    for (int64_t b = 0; b < blocks; b++) {
+      NumBlockZone zone = leaves.blockZone(b);
+      double span = (double)((uint64_t)zone.max - (uint64_t)zone.min);
+      double ratio = columnSpan > 0 ? span / columnSpan : 0;
+      spanSum += ratio;
+      if (ratio <= 0.01) tight++;
+      const NumBlockInfo& info = leaves.blockInfo(b);
+      size_t inBlock = (size_t)std::min<int64_t>(BLOCK_SIZE, count - b * BLOCK_SIZE);
+      size_t encoded = encodedNumericBlockBytes(info, inBlock);
+      if (encoded == SIZE_MAX) throw SegmentCorruptError("invalid numeric block descriptor");
+      bytes += (double)encoded;
+      if (info.raw()) stats.rawBlocks++;
+      else if (info.linearFit()) stats.linearBlocks++;
+      else if (info.forPacked()) stats.offsetBlocks++;
+      else if (info.kind() == NumBlockKind::DICT) stats.dictBlocks++;
+      else if (info.kind() == NumBlockKind::RUNS) stats.runsBlocks++;
+      else stats.patchedBlocks++;
+    }
+    stats.meanBlockSpan = spanSum / (double)blocks;
+    stats.tightBlocks = (double)tight / (double)blocks;
+    stats.zoneOverlap = spanSum;
+    stats.bitsPerValue = 8 * bytes / (double)count;
+    return stats;
+  }
+
+  ZoneStats zoneStats() const { return zoneStats(leaves); }
+
   // Decode the 128-value codec sub-block containing valueRank without restoring
-  // block min/gcd. The returned residuals are directly comparable with query
-  // bounds transformed into the block's residual domain. Returns the global
-  // value rank of decoded[0] and writes the number of valid values to count.
+  // values. The returned slots are directly comparable with query bounds
+  // mapped into the block's slot domain (slotBounds), exceptions aside.
+  // Returns the global value rank of decoded[0] and writes the number of
+  // valid values to count.
   int64_t decodeResidualSubBlock(int64_t valueRank, uint32_t* decoded,
                                  uint32_t& count) const {
     return values.decodeResidualFrame(valueRank, decoded, count);
+  }
+
+  // The slot interval of [lo, hi] in a slotComparable block (NumColumn::
+  // slotBounds); nullopt when the block's slots are not comparable.
+  std::optional<NumColumnFormat::ResidualBounds> slotBounds(
+      int64_t blockNum, int64_t lo, int64_t hi) const {
+    return values.slotBounds(blockNum, lo, hi);
+  }
+
+  // Calls f(valueRank, value) for each exception at value ranks [rank,
+  // rank + n), which lie in one block.
+  template <class F>
+  void forEachException(int64_t rank, uint32_t n, F&& f) const {
+    values.forEachException(rank, n, f);
   }
 
   // Decode reconstructed values for packed predicted/wide or raw blocks.
@@ -320,7 +418,7 @@ public:
     }
 
     // NOTE: rank must be in bounds!
-    int64_t valueAt(int64_t index) {
+    LUXIR_INLINE int64_t valueAt(int64_t index) {
       return values.valueAt(index);
     }
 
@@ -394,6 +492,16 @@ public:
 
     int32_t rank() {
       return docRank;
+    }
+
+    // Every document has a value, so a document's rank is its docid and the
+    // documents end at rankEnd().
+    bool allRows() const {
+      return dense;
+    }
+
+    int32_t rankEnd() const {
+      return maxRank;
     }
 
     /// for single-valued fields only!  For multi-valued

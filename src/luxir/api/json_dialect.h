@@ -980,6 +980,8 @@ struct from<JSON, luxir::api::FieldDef> {
             util::from_json<V>(value.depth_limit, ctx, vit, vend);
           } else if (key == "ignore_above") {
             util::from_json<V>(value.ignore_above, ctx, vit, vend);
+          } else if (key == "coerce") {
+            util::from_json<V>(value.coerce, ctx, vit, vend);
           } else {
             ctx.error = error_code::unknown_key;
             return true;

@@ -5748,9 +5748,12 @@ TEST_F(IndexWriterTest, takeoverFencesTheOldWriterOnRam) {
   EXPECT_EQ(2u, info->segments[0].creator_epoch);
   EXPECT_EQ(2u, second.stats(true).segmentStats.at(0).creatorEpoch);
   EXPECT_EQ(2u, secondSnapshots.readers.stats(true).segmentStats.at(0).creatorEpoch);
+  EXPECT_FALSE(first.wasSuperseded());
   try { first.commit(); FAIL() << "stale writer committed"; }
   catch (const std::exception& e) { EXPECT_NE(std::string::npos, std::string(e.what()).find("superseded")); }
   EXPECT_TRUE(first.isClosed());
+  EXPECT_TRUE(first.wasSuperseded());
+  EXPECT_FALSE(second.wasSuperseded());
   EXPECT_EQ(winner->index_gen, test::readDurableIndexInfo(dir)->index_gen);
   EXPECT_EQ(1, IndexReader(dir).liveDocs());
   test::expectValidInventory(dir, *info);

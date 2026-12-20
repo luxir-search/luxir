@@ -26,10 +26,12 @@
 #include "luxir/KernelInfo.h"
 #include "luxir/api/build.h"
 #include "luxir/index/IndexWriter.h"
+#include "luxir/reader/IntColReader.h"
 #include "luxir/reader/FieldBytes.h"
 #include "luxir/reader/Postings.h"
 #include "luxir/reader/FieldMetadataMemory.h"
 #include "luxir/schema/Schema.h"
+#include "luxir/store/ShortReadScope.h"
 #include "luxir/search/LiveDocsMemory.h"
 
 namespace luxir {
@@ -354,8 +356,46 @@ void fillQueryCacheStats(api::QueryCacheStats& dst, const ReaderManager::CacheSt
   dst.outstanding_debt_us = src.filterCacheCounters.outstandingDebtNanos / 1000;
 }
 
+// Zone statistics of every INT and DATE column of `segment` holding values.
+// Each reads its column index (block descriptors and zones), pinned one
+// column at a time, and none of its values.
+void fillColumnStats(api::SegmentStats& dst, const IndexReader::Segment& segment,
+                     std::pmr::memory_resource& resource) {
+  auto& postings = segment.postingsReader();
+  std::vector<api::ColumnZoneStats> columns;
+  for (int32_t ord = 0; ord < postings.numFields(); ord++) {
+    const auto* info = postings.fieldInfo(ord);
+    if (info == nullptr || (info->type != FieldType::INT && info->type != FieldType::DATE)
+        || info->numberColumn() == nullptr || info->numValues == 0) {
+      continue;
+    }
+    ShortReadScope pins;
+    auto zones = withReadScope(&pins.scope(), [&] {
+      return IntColReader::zoneStats(IntColReader::Index(postings, *info).leafMeta());
+    });
+    auto& out = columns.emplace_back();
+    out.field = api::build::arenaStr(resource, (std::string_view)info->name);
+    out.values = (uint64_t)info->numValues;
+    out.blocks = (uint64_t)NumColumnFormat::blockCount(info->numValues);
+    out.min = zones.min;
+    out.max = zones.max;
+    out.mean_block_span = zones.meanBlockSpan;
+    out.tight_blocks = zones.tightBlocks;
+    out.zone_overlap = zones.zoneOverlap;
+    out.offset_blocks = (uint64_t)zones.offsetBlocks;
+    out.linear_blocks = (uint64_t)zones.linearBlocks;
+    out.raw_blocks = (uint64_t)zones.rawBlocks;
+    out.dict_blocks = (uint64_t)zones.dictBlocks;
+    out.runs_blocks = (uint64_t)zones.runsBlocks;
+    out.patched_blocks = (uint64_t)zones.patchedBlocks;
+    out.bits_per_value = zones.bitsPerValue;
+  }
+  auto* array = api::build::allocArray(dst.columns, columns.size(), resource);
+  std::copy(columns.begin(), columns.end(), array);
+}
+
 template<class Stats>
-void fillIndexStats(api::IndexStats& dst, const Stats& src,
+void fillIndexStats(api::IndexStats& dst, const Stats& src, const IndexReader* columnsReader,
                     std::pmr::memory_resource& resource) {
   dst.commit_time = src.commitTime;
   dst.index_gen = src.indexGen;
@@ -455,6 +495,11 @@ void fillIndexStats(api::IndexStats& dst, const Stats& src,
     for (std::size_t oi = 0; oi < in.overlays.size(); oi++) {
       copyAuxStats(overlays[oi], in.overlays[oi], resource);
     }
+    if (columnsReader) {
+      if (const auto* segment = columnsReader->findSegment(in.segId)) {
+        fillColumnStats(out, *segment, resource);
+      }
+    }
   }
 }
 
@@ -536,7 +581,8 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
   auto start = std::chrono::steady_clock::now();
   bool nodeScope = request.collection.empty() && request.tenant.empty();
   // Field bytes charge ANN overlay files to their fields, so they list files.
-  bool files = request.files || request.segments || request.field_bytes;
+  // Column statistics are per segment record, so they list files too.
+  bool files = request.files || request.segments || request.field_bytes || request.columns;
   if (!nodeScope && (request.system || request.host)) {
     throw RequestError("system and host stats are node-wide: request them without a collection or tenant");
   }
@@ -630,19 +676,19 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
               freshness.ageMs, freshness.lagMs, freshness.observations, freshness.failures, freshness.rejections};
         }
         auto& indexTotals = shardStats.index.totals;
-        // Field bytes read the search snapshot's segments; a segment the writer
-        // has not yet published is not counted.
-        std::shared_ptr<IndexReader> fieldsReader;
-        if (request.field_bytes) fieldsReader = shard->getReaderManager().getReader();
+        // Field bytes and column statistics read the search snapshot's
+        // segments; a segment the writer has not yet published has neither.
+        std::shared_ptr<IndexReader> snapshotReader;
+        if (request.field_bytes || request.columns) snapshotReader = shard->getReaderManager().getReader();
         if (auto snapshot = shard->getReaderManager().snapshot()) {
           for (const auto& file : snapshot->files) indexTotals.committed_bytes += file.size;
         }
         auto fill = [&](const auto& stats) {
-          fillIndexStats(shardStats.index, stats, resource);
-          if (fieldsReader) {
-            fillFieldBytes(shardStats.index, *fieldsReader, stats, resource);
+          fillIndexStats(shardStats.index, stats, request.columns ? snapshotReader.get() : nullptr, resource);
+          if (request.field_bytes) {
+            fillFieldBytes(shardStats.index, *snapshotReader, stats, resource);
             // Segment records were gathered only for their overlays.
-            if (!request.segments) shardStats.index.segments = {};
+            if (!request.segments && !request.columns) shardStats.index.segments = {};
           }
           // Counts for this index alone.  "collections" is meaningless below the node
           // total and "shards" below the collection total, so neither is set here.
@@ -654,7 +700,7 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
           indexTotals.deleted_docs = stats.maxDocs - stats.liveDocs;
           if (files) indexTotals.bytes = stats.totalBytes;
         };
-        bool segments = request.segments || request.field_bytes;
+        bool segments = request.segments || request.field_bytes || request.columns;
         if (writer) fill(writer->stats(segments, files));
         else fill(shard->getReaderManager().stats(segments, files));
       } catch (const std::exception& e) {

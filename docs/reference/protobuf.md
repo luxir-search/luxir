@@ -104,6 +104,7 @@ defaults and constraints are described in the comments and guides.
 - [`CollectionCommit`](#message-luxir.collectioncommit)
 - [`CollectionStats`](#message-luxir.collectionstats)
 - [`Column`](#message-luxir.column)
+- [`ColumnZoneStats`](#message-luxir.columnzonestats)
 - [`CommitParams`](#message-luxir.commitparams)
 - [`CommitPhaseStats`](#message-luxir.commitphasestats)
 - [`CompositeSource`](#message-luxir.compositesource)
@@ -856,6 +857,32 @@ One slot per document, including missing values, aligned with DocList rows. Scal
 | <a id="field-luxir.column.col_vec"></a>[`col_vec`](#field-luxir.column.col_vec) | 16 | [`ColVector`](#message-luxir.colvector) | oneof [`kind`](#oneof-luxir.column.kind) | single-valued vector column: one Vector per doc; missing = unset oneof |
 | <a id="field-luxir.column.multi_vec"></a>[`multi_vec`](#field-luxir.column.multi_vec) | 17 | [`MultiVector`](#message-luxir.multivector) | oneof [`kind`](#oneof-luxir.column.kind) | multi-valued vector column: one ArrVector per doc; missing = empty list |
 
+<a id="message-luxir.columnzonestats"></a>
+
+### luxir.ColumnZoneStats
+
+How tightly one INT or DATE column's 4096-value block zones (per-block min/max) cluster, which decides how many blocks range filters can skip or take whole. Spans are relative to the column span max - min in this segment. Computed at read time from the column index (block descriptors and zones), reading no values.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.columnzonestats.field"></a>[`field`](#field-luxir.columnzonestats.field) | 1 | `string` | singular |  |
+| <a id="field-luxir.columnzonestats.values"></a>[`values`](#field-luxir.columnzonestats.values) | 2 | `uint64` | singular |  |
+| <a id="field-luxir.columnzonestats.blocks"></a>[`blocks`](#field-luxir.columnzonestats.blocks) | 3 | `uint64` | singular |  |
+| <a id="field-luxir.columnzonestats.min"></a>[`min`](#field-luxir.columnzonestats.min) | 4 | `int64` | singular |  |
+| <a id="field-luxir.columnzonestats.max"></a>[`max`](#field-luxir.columnzonestats.max) | 5 | `int64` | singular |  |
+| <a id="field-luxir.columnzonestats.mean_block_span"></a>[`mean_block_span`](#field-luxir.columnzonestats.mean_block_span) | 6 | `double` | singular | Mean of block span / column span: about 1 / blocks for values that arrive in order, close to 1 for values in random order. |
+| <a id="field-luxir.columnzonestats.tight_blocks"></a>[`tight_blocks`](#field-luxir.columnzonestats.tight_blocks) | 7 | `double` | singular | Fraction of blocks whose span is at most 1% of the column span. |
+| <a id="field-luxir.columnzonestats.zone_overlap"></a>[`zone_overlap`](#field-luxir.columnzonestats.zone_overlap) | 8 | `double` | singular | Sum of block span / column span: the expected number of block zones that hold a point of \[min, max\]. About 1 when sorted whatever the block count, about \`blocks\` when random, under 1 when the values cluster with gaps. |
+| <a id="field-luxir.columnzonestats.offset_blocks"></a>[`offset_blocks`](#field-luxir.columnzonestats.offset_blocks) | 9 | `uint64` | singular | Blocks by encoding. Frame of reference splits into offset\_blocks (offsets from the block minimum), linear\_blocks (offsets from a fitted line, how ordered timestamps encode) and raw\_blocks (plain 64-bit). |
+| <a id="field-luxir.columnzonestats.linear_blocks"></a>[`linear_blocks`](#field-luxir.columnzonestats.linear_blocks) | 10 | `uint64` | singular |  |
+| <a id="field-luxir.columnzonestats.raw_blocks"></a>[`raw_blocks`](#field-luxir.columnzonestats.raw_blocks) | 11 | `uint64` | singular |  |
+| <a id="field-luxir.columnzonestats.bits_per_value"></a>[`bits_per_value`](#field-luxir.columnzonestats.bits_per_value) | 12 | `double` | singular | Encoded payload bits per value over all blocks: packed values plus dictionaries, run layouts and patched exceptions. Raw blocks count 64. |
+| <a id="field-luxir.columnzonestats.dict_blocks"></a>[`dict_blocks`](#field-luxir.columnzonestats.dict_blocks) | 13 | `uint64` | singular | A per-block dictionary of distinct values, then packed codes. |
+| <a id="field-luxir.columnzonestats.runs_blocks"></a>[`runs_blocks`](#field-luxir.columnzonestats.runs_blocks) | 14 | `uint64` | singular | Runs of equal values, each value stored once. |
+| <a id="field-luxir.columnzonestats.patched_blocks"></a>[`patched_blocks`](#field-luxir.columnzonestats.patched_blocks) | 15 | `uint64` | singular | Frame of reference over all but a few outliers, which are stored apart. |
+
 <a id="message-luxir.commitparams"></a>
 
 ### luxir.CommitParams
@@ -1132,6 +1159,7 @@ A failure. The same shape everywhere an error appears: SearchResponse.error, Upd
 | <a id="field-luxir.error.kind"></a>[`kind`](#field-luxir.error.kind) | 1 | [`Error.Kind`](#enum-luxir.error.kind) | singular |  |
 | <a id="field-luxir.error.code"></a>[`code`](#field-luxir.error.code) | 2 | `string` | singular |  |
 | <a id="field-luxir.error.message"></a>[`message`](#field-luxir.error.message) | 3 | `string` | singular |  |
+| <a id="field-luxir.error.fields"></a>[`fields`](#field-luxir.error.fields) | 4 | map&lt;`string`, `string`&gt; | map | Named values a caller acts on, part of the contract like code (for example the node a refused update should be sent to). Absent for most errors. HTTP renders them as the error's "fields" object. |
 
 <a id="message-luxir.executionprofile"></a>
 
@@ -1311,6 +1339,7 @@ A field, template, or variant definition, named by its enclosing map key. Unset 
 | <a id="field-luxir.fielddef.b"></a>[`b`](#field-luxir.fielddef.b) | 34 | `float` | optional | TEXT only. BM25 length normalization: 0 ignores field length, 1 scales fully by length relative to the field average. Must be in \[0, 1\]. Unset inherits, else 0.75. Read at query time like k1. Fields that are combined by a multi\_match in combined mode must share k1 and b to share a group. |
 | <a id="field-luxir.fielddef.depth_limit"></a>[`depth_limit`](#field-luxir.fielddef.depth_limit) | 35 | `int32` | optional | FLATTENED only. The deepest object nesting accepted in one value; a deeper document is rejected. Must be &gt;= 1. Unset inherits, else 20. |
 | <a id="field-luxir.fielddef.ignore_above"></a>[`ignore_above`](#field-luxir.fielddef.ignore_above) | 36 | `int32` | optional | FLATTENED only. Leaf values longer than this many bytes are not indexed (a stored copy keeps them). Must be &gt;= 0. Unset inherits, else 0 (no limit). |
+| <a id="field-luxir.fielddef.coerce"></a>[`coerce`](#field-luxir.fielddef.coerce) | 40 | `bool` | optional | INT, FLOAT, DOUBLE and DECIMAL only. Treat a zero-length string as no value, like a null or an absent field. A whitespace-only or otherwise unparsable string still fails the document. Unset inherits, else true. Set false to reject empty strings too. |
 
 <a id="message-luxir.fielddefaults"></a>
 
@@ -2918,6 +2947,7 @@ Ids and generations that appear in filenames are reported in their filesystem sp
 | <a id="field-luxir.segmentstats.spaces"></a>[`spaces`](#field-luxir.segmentstats.spaces) | 15 | [`RowSpaceStats`](#message-luxir.rowspacestats) | repeated | non-root spaces; bytes already included in the segment |
 | <a id="field-luxir.segmentstats.terminal"></a>[`terminal`](#field-luxir.segmentstats.terminal) | 16 | `bool` | singular | Over half of a merge cap (MergePolicyDef): background merges no longer select it; deletes past deletes\_pct\_allowed rewrite it. |
 | <a id="field-luxir.segmentstats.index_sort"></a>[`index_sort`](#field-luxir.segmentstats.index_sort) | 17 | `string` | singular | The index sort the segment's documents are in, as "field\[:desc\|:hilbert\] \[:missing\_first\]" per key joined by commas; empty when they are in no recorded order (a flushed segment not yet merged or sorted). |
+| <a id="field-luxir.segmentstats.columns"></a>[`columns`](#field-luxir.segmentstats.columns) | 18 | [`ColumnZoneStats`](#message-luxir.columnzonestats) | repeated | Set by StatsRequest.columns, for segments of the current search snapshot. |
 
 <a id="message-luxir.servicestats"></a>
 
@@ -3135,6 +3165,7 @@ Which statistics to gather. The node scope (no collection, no tenant) always ret
 | <a id="field-luxir.statsrequest.system"></a>[`system`](#field-luxir.statsrequest.system) | 7 | `bool` | singular | Node scope only: this process, the data directory's filesystem and the process's cgroup v2, read from procfs and cgroupfs (Linux only). |
 | <a id="field-luxir.statsrequest.host"></a>[`host`](#field-luxir.statsrequest.host) | 8 | `bool` | singular | Node scope only: host-wide CPU, memory, network, TCP, disk and pressure statistics from procfs (Linux only), which node\_exporter also reports. Inside a container most of them describe the host, not the container. |
 | <a id="field-luxir.statsrequest.field_bytes"></a>[`field_bytes`](#field-luxir.statsrequest.field_bytes) | 14 | `bool` | singular | Add per-field storage accounting (IndexStats.field\_bytes) for the segments of the current search snapshot. Reads every segment's field records; reads no data. Implies \`files\` (ANN overlay files are charged to their fields). |
+| <a id="field-luxir.statsrequest.columns"></a>[`columns`](#field-luxir.statsrequest.columns) | 15 | `bool` | singular | Add per-segment column zone statistics (SegmentStats.columns); implies segments. Reads the index (block descriptors and zones) of every INT and DATE column in the current search snapshot, so it costs O(blocks) per column but reads no values. |
 
 <a id="message-luxir.statsresponse"></a>
 
@@ -3421,6 +3452,7 @@ Index or delete documents, with an optional commit.
 | <a id="field-luxir.updaterequest.drop_unmapped"></a>[`drop_unmapped`](#field-luxir.updaterequest.drop_unmapped) | 12 | `bool` | singular | If true, doc keys not present in field\_map are dropped instead of indexed. Requires a non-empty field\_map (note "id" is dropped too unless mapped). |
 | <a id="field-luxir.updaterequest.source_includes"></a>[`source_includes`](#field-luxir.updaterequest.source_includes) | 13 | `string` | repeated | Override the collection's source includes/excludes (SourceDef) for this request's docs: setting either replaces both. At most one of the two, with the same path syntax. Ignored by a collection that does not store sources. |
 | <a id="field-luxir.updaterequest.source_excludes"></a>[`source_excludes`](#field-luxir.updaterequest.source_excludes) | 14 | `string` | repeated |  |
+| <a id="field-luxir.updaterequest.writer_precondition"></a>[`writer_precondition`](#field-luxir.updaterequest.writer_precondition) | 16 | `string` | singular | A writer precondition, opaque to the engine, that a storage plugin checks before the request is admitted: for example the writer generation (epoch) the caller expects this node to hold for the collection. Empty: none. A plugin that recognizes the value refuses the request when it does not hold (FAILED\_PRECONDITION, with a code of the plugin's), so nothing of it (documents, deletes, commit) is applied; a value no plugin on the node checks is refused too (writer\_precondition\_unchecked). A commit carrying it runs only on the writer the caller expects, never on a later writer of the collection (the same node after a restart) that did not see the caller's earlier updates. |
 
 <a id="message-luxir.updateresponse"></a>
 

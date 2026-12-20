@@ -112,7 +112,8 @@ S3Options testS3Options() {
   S3Options options;
   options.endpoint = env("LUXIR_TEST_S3_ENDPOINT");
   options.bucket = env("LUXIR_TEST_S3_BUCKET");
-  options.pathStyle = true;
+  options.pathStyle = env("LUXIR_TEST_S3_PATH_STYLE") != "false";
+  options.caFile = env("LUXIR_TEST_S3_CA_FILE");
   if (auto region = env("AWS_REGION"); !region.empty()) options.region = region;
   return options;
 }
@@ -120,6 +121,11 @@ S3Options testS3Options() {
 bool versityConfigured() {
   return !env("LUXIR_TEST_S3_ENDPOINT").empty() && !env("LUXIR_TEST_S3_BUCKET").empty() &&
          !env("AWS_ACCESS_KEY_ID").empty() && !env("AWS_SECRET_ACCESS_KEY").empty();
+}
+
+bool proxyOrigin() {
+  auto options = testS3Options();
+  return options.endpoint.starts_with("http://") && options.pathStyle;
 }
 
 LuxirConfig writerConfig(const std::filesystem::path& path, std::string prefix, bool s3, int64_t interval) {
@@ -133,7 +139,8 @@ LuxirConfig writerConfig(const std::filesystem::path& path, std::string prefix, 
     config.bucket_sync.options["bucket"] = options.bucket;
     config.bucket_sync.options["endpoint"] = options.endpoint;
     config.bucket_sync.options["region"] = options.region;
-    config.bucket_sync.options["path-style"] = "true";
+    config.bucket_sync.options["path-style"] = options.pathStyle ? "true" : "false";
+    config.bucket_sync.options["ca-file"] = options.caFile;
   }
   return config;
 }

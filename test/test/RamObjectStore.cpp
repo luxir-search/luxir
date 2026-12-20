@@ -275,13 +275,14 @@ void RamObjectStore::abortUpload(const Upload& upload, std::stop_token stop) {
   if (it != state->uploads.end() && it->second.key == upload.key) state->uploads.erase(it);
 }
 
-std::optional<ObjectStore::Checksum> RamObjectStore::checksum(std::string_view key, std::stop_token stop) {
+std::expected<ObjectStore::Checksum, ObjectStore::ChecksumMiss> RamObjectStore::checksum(std::string_view key,
+                                                                                       std::stop_token stop) {
   checkStop(stop);
   std::unique_lock lock(state->mutex);
   state->request(lock, *closing, CHECKSUM, key);
-  if (!state->reportChecksum) return {};
   auto it = state->keys.find(key);
-  if (it == state->keys.end()) return {};
+  if (it == state->keys.end()) return std::unexpected(ChecksumMiss::ABSENT);
+  if (!state->reportChecksum) return std::unexpected(ChecksumMiss::UNAVAILABLE);
   const auto& bytes = it->second.bytes;
   return Checksum{bytes.size(), Crc64Nvme::digest(std::as_bytes(std::span(bytes)))};
 }

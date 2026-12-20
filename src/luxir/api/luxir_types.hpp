@@ -89,7 +89,7 @@ struct SchemaRequest; struct SchemaResponse;
 struct CreateCollectionRequest; struct CreateCollectionResponse;
 struct DeleteCollectionRequest; struct DeleteCollectionResponse; struct ListCollectionsResponse; struct ListTenantsResponse;
 struct StatsRequest; struct StatsResponse; struct StatsTotals; struct CollectionStats;
-struct ShardStats; struct IndexStats; struct IndexLockStats; struct CommitPhaseStats; struct DeleteLookupStats; struct SegmentStats; struct FieldBytesStats; struct RowSpaceStats; struct AuxStats;
+struct ShardStats; struct IndexStats; struct IndexLockStats; struct CommitPhaseStats; struct DeleteLookupStats; struct SegmentStats; struct ColumnZoneStats; struct FieldBytesStats; struct RowSpaceStats; struct AuxStats;
 struct QueryCacheStats; struct IndexRamStats; struct ArenaStats; struct JemallocStats; struct FieldMetadataStats; struct MemoryPressureStats; struct MemoryStats; struct ScrubStats; struct InflightRequestStats; struct UncleanExitStats;
 struct HistogramStats; struct ActivityStats; struct TransportStats; struct UpdateAdmissionStats; struct ServiceStats; struct SystemStats;
 struct HostStats; struct SearchFanoutStats; struct OutcomeStats; struct CollectionActivityStats; struct ProcessIoStats;
@@ -262,6 +262,7 @@ struct CommitParams {
 
 struct Error {
   using Kind = luxir::api::Error_::Kind;
+  map_view<std::string_view, std::string_view> fields;
   std::string_view code;
   std::string_view message;
   Kind kind = Kind::UNKNOWN;                                    // align 4 (enum)
@@ -396,6 +397,7 @@ struct FieldDef {
   std::optional<bool> ignore_z_value;
   std::optional<bool> reverse_map;
   std::optional<bool> stored_copy;
+  std::optional<bool> coerce;
 };
 struct AuxStats {
   std::string_view kind;
@@ -580,6 +582,23 @@ struct RowSpaceStats {
   uint64_t owners_bytes = 0;
   int32_t max_doc = 0;
 };
+struct ColumnZoneStats {
+  std::string_view field;
+  uint64_t values = 0;
+  uint64_t blocks = 0;
+  int64_t min = 0;
+  int64_t max = 0;
+  double mean_block_span = 0;
+  double tight_blocks = 0;
+  double zone_overlap = 0;
+  uint64_t offset_blocks = 0;
+  uint64_t linear_blocks = 0;
+  uint64_t raw_blocks = 0;
+  uint64_t dict_blocks = 0;
+  uint64_t runs_blocks = 0;
+  uint64_t patched_blocks = 0;
+  double bits_per_value = 0;
+};
 struct SegmentStats {
   std::string_view seg;
   std::string_view live_gen;
@@ -591,6 +610,7 @@ struct SegmentStats {
   uint64_t bytes = 0;
   std::span<const AuxStats> overlays;
   std::span<const RowSpaceStats> spaces;
+  std::span<const ColumnZoneStats> columns;
   int32_t max_doc = 0;
   int32_t live_docs = 0;
   int32_t deleted_docs = 0;
@@ -734,6 +754,7 @@ struct StatsRequest {
   bool system = false;
   bool host = false;
   bool field_bytes = false;
+  bool columns = false;
 };
 struct FollowerStatus {
   std::string_view follower;
@@ -1719,6 +1740,8 @@ struct UpdateRequest {                                         // needs CommitPa
   // Source includes/excludes for this request's docs, replacing the collection's.
   std::span<const std::string_view> source_includes;
   std::span<const std::string_view> source_excludes;
+  // Checked by a plugin before admission (LuxirNode::checkWriterPrecondition).
+  std::string_view writer_precondition;
   bool all_or_none = false;
   bool return_ids = false;
   bool drop_unmapped = false;
@@ -1770,7 +1793,7 @@ LUXIR_TD(RenameCollectionRequest) LUXIR_TD(RenameCollectionResponse) LUXIR_TD(Sw
 LUXIR_TD(SplitCollectionRequest) LUXIR_TD(SplitCollectionPart) LUXIR_TD(SplitCollectionResponse)
 LUXIR_TD(DeleteCollectionRequest) LUXIR_TD(DeleteCollectionResponse) LUXIR_TD(ListCollectionsResponse)
 LUXIR_TD(ReplicationStatus) LUXIR_TD(ReplicationCollectionStatus) LUXIR_TD(FollowerStatus) LUXIR_TD(StatsRequest) LUXIR_TD(StatsResponse) LUXIR_TD(OutcomeStats) LUXIR_TD(CollectionActivityStats) LUXIR_TD(StatsTotals) LUXIR_TD(CollectionStats)
-LUXIR_TD(ShardStats) LUXIR_TD(IndexStats) LUXIR_TD(IndexLockStats) LUXIR_TD(CommitPhaseStats) LUXIR_TD(DeleteLookupStats) LUXIR_TD(SnapshotFreshnessStats) LUXIR_TD(SegmentStats) LUXIR_TD(FieldBytesStats) LUXIR_TD(RowSpaceStats) LUXIR_TD(AuxStats)
+LUXIR_TD(ShardStats) LUXIR_TD(IndexStats) LUXIR_TD(IndexLockStats) LUXIR_TD(CommitPhaseStats) LUXIR_TD(DeleteLookupStats) LUXIR_TD(SnapshotFreshnessStats) LUXIR_TD(SegmentStats) LUXIR_TD(ColumnZoneStats) LUXIR_TD(FieldBytesStats) LUXIR_TD(RowSpaceStats) LUXIR_TD(AuxStats)
 LUXIR_TD(RangeCacheStats) LUXIR_TD(QueryCacheStats) LUXIR_TD(StorageRamStats) LUXIR_TD(IndexRamStats) LUXIR_TD(ArenaStats)
 LUXIR_TD(JemallocStats) LUXIR_TD(FieldMetadataStats) LUXIR_TD(MemoryPressureStats) LUXIR_TD(MemoryStats) LUXIR_TD(ScrubStats) LUXIR_TD(InflightRequestStats) LUXIR_TD(UncleanExitStats)
 LUXIR_TD(HistogramStats) LUXIR_TD(ActivityStats) LUXIR_TD(TransportStats) LUXIR_TD(UpdateAdmissionStats) LUXIR_TD(ServiceStats) LUXIR_TD(HostStats) LUXIR_TD(SystemStats) LUXIR_TD(ProcessIoStats) LUXIR_TD(ProcessStats) LUXIR_TD(CpuTimes) LUXIR_TD(HostCpuStats) LUXIR_TD(HostMemoryStats) LUXIR_TD(NetworkInterfaceStats) LUXIR_TD(TcpStats) LUXIR_TD(DiskStats) LUXIR_TD(FilesystemStats) LUXIR_TD(PressureStats) LUXIR_TD(CgroupStats) LUXIR_TD(CgroupMemoryStats) LUXIR_TD(CgroupCpuStats) LUXIR_TD(CgroupTaskStats)
@@ -1826,7 +1849,7 @@ LUXIR_ENTRY(ListTenantsResponse)
 LUXIR_ENTRY(ReplicationStatus) LUXIR_ENTRY(ReplicationCollectionStatus) LUXIR_ENTRY(FollowerStatus) LUXIR_ENTRY(StatsRequest) LUXIR_ENTRY(StatsResponse) LUXIR_ENTRY(OutcomeStats) LUXIR_ENTRY(CollectionActivityStats) LUXIR_ENTRY(StatsTotals)
 LUXIR_ENTRY(CollectionStats) LUXIR_ENTRY(ShardStats) LUXIR_ENTRY(IndexStats) LUXIR_ENTRY(SnapshotFreshnessStats)
 LUXIR_ENTRY(IndexLockStats) LUXIR_ENTRY(CommitPhaseStats) LUXIR_ENTRY(DeleteLookupStats)
-LUXIR_ENTRY(SegmentStats) LUXIR_ENTRY(FieldBytesStats) LUXIR_ENTRY(RowSpaceStats) LUXIR_ENTRY(AuxStats) LUXIR_ENTRY(RangeCacheStats) LUXIR_ENTRY(QueryCacheStats)
+LUXIR_ENTRY(SegmentStats) LUXIR_ENTRY(ColumnZoneStats) LUXIR_ENTRY(FieldBytesStats) LUXIR_ENTRY(RowSpaceStats) LUXIR_ENTRY(AuxStats) LUXIR_ENTRY(RangeCacheStats) LUXIR_ENTRY(QueryCacheStats)
 LUXIR_ENTRY(StorageRamStats) LUXIR_ENTRY(IndexRamStats) LUXIR_ENTRY(ArenaStats)
 LUXIR_ENTRY(JemallocStats) LUXIR_ENTRY(FieldMetadataStats) LUXIR_ENTRY(MemoryStats) LUXIR_ENTRY(ScrubStats) LUXIR_ENTRY(InflightRequestStats) LUXIR_ENTRY(UncleanExitStats)
 LUXIR_ENTRY(HistogramStats) LUXIR_ENTRY(ActivityStats) LUXIR_ENTRY(TransportStats) LUXIR_ENTRY(UpdateAdmissionStats) LUXIR_ENTRY(ServiceStats) LUXIR_ENTRY(HostStats) LUXIR_ENTRY(SystemStats) LUXIR_ENTRY(ProcessIoStats) LUXIR_ENTRY(ProcessStats) LUXIR_ENTRY(CpuTimes) LUXIR_ENTRY(HostCpuStats) LUXIR_ENTRY(HostMemoryStats) LUXIR_ENTRY(NetworkInterfaceStats) LUXIR_ENTRY(TcpStats) LUXIR_ENTRY(DiskStats) LUXIR_ENTRY(FilesystemStats) LUXIR_ENTRY(PressureStats) LUXIR_ENTRY(CgroupStats) LUXIR_ENTRY(CgroupMemoryStats) LUXIR_ENTRY(CgroupCpuStats) LUXIR_ENTRY(CgroupTaskStats)

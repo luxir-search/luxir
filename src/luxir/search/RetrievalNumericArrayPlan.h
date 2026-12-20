@@ -98,7 +98,7 @@ struct RetrievalBatch::NumericArrayPlan : ValueIntervals {
     }
 
     void copy(ReadView bytes, const auto& writer, auto&& check) const {
-      NumericPointBlock::decode(descriptor, bytes, extent, [&](auto value) {
+      block().decode(bytes, extent, [&](auto value) {
         for (size_t i = first; i < plan->intervals.size() && plan->intervals[i].begin < end; ++i) {
           const auto& interval = plan->intervals[i];
           plan->copy(interval, std::max(begin, interval.begin), std::min(end, interval.end),

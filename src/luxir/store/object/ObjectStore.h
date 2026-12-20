@@ -3,6 +3,7 @@
 #pragma once
 
 #include "luxir/store/ReadSource.h"
+#include <expected>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -72,6 +73,7 @@ public:
     ObjectStoreError::Kind kind;
     uint16_t status = 0; // HTTP status, or zero for a transport failure.
     std::string code = {}; // Bounded diagnostic token, never raw response text.
+    std::string ids = {}; // The server's request ids for that reply as bounded tokens, ready to append.
     std::string describe() const;
   };
   struct Mutation {
@@ -95,6 +97,9 @@ public:
     uint64_t size;
     uint64_t crc64nvme;
   };
+  // Why checksum() has no value. ABSENT: the key holds no object. UNAVAILABLE: the store reported no
+  // full-object CRC64NVME, for an object that is there or for any key.
+  enum class ChecksumMiss { ABSENT, UNAVAILABLE };
 
   static constexpr uint64_t maxObjectBytes = 5ULL << 40;
   static constexpr uint64_t minPartBytes = 5ULL << 20;
@@ -139,8 +144,10 @@ public:
   // Ordered parts, create only. A failed abort cannot revoke an applied completion.
   virtual Mutation completeUpload(const Upload&, std::span<const Part>, Checksum, std::stop_token = {}) { writesUnavailable(); }
   virtual void abortUpload(const Upload&, std::stop_token = {}) { writesUnavailable(); }
-  // From one observation of stored bytes. Empty means absent or checksum unavailable.
-  virtual std::optional<Checksum> checksum(std::string_view, std::stop_token = {}) { return {}; }
+  // From one observation of stored bytes.
+  virtual std::expected<Checksum, ChecksumMiss> checksum(std::string_view, std::stop_token = {}) {
+    return std::unexpected(ChecksumMiss::UNAVAILABLE);
+  }
   // Idempotent, including a missing key.
   virtual void remove(std::string_view, std::stop_token = {}) { writesUnavailable(); }
 

@@ -49,10 +49,12 @@ protected:
       return;
     }
     bool local = GetParam() == Backend::VERSITY;
-    S3Options options;
-    options.endpoint = env(local ? "LUXIR_TEST_S3_ENDPOINT" : "LUXIR_TEST_REAL_S3_ENDPOINT");
-    options.bucket = env(local ? "LUXIR_TEST_S3_BUCKET" : "LUXIR_TEST_REAL_S3_BUCKET");
-    options.pathStyle = local || !options.endpoint.empty();
+    auto options = local ? bucket_test::testS3Options() : S3Options();
+    if (!local) {
+      options.endpoint = env("LUXIR_TEST_REAL_S3_ENDPOINT");
+      options.bucket = env("LUXIR_TEST_REAL_S3_BUCKET");
+      options.pathStyle = !options.endpoint.empty();
+    }
     auto region = env("AWS_REGION");
     if (region.empty()) region = env("AWS_DEFAULT_REGION");
     if (!region.empty()) options.region = std::move(region);
@@ -97,7 +99,9 @@ TEST_P(ObjectStoreWriteTest, ConditionalPutAndStoredChecksum) {
   EXPECT_EQ(replaced.version, current->version);
   store->remove(key);
   store->remove(key);
-  EXPECT_FALSE(store->checksum(key));
+  auto gone = store->checksum(key);
+  ASSERT_FALSE(gone);
+  EXPECT_EQ(ObjectStore::ChecksumMiss::ABSENT, gone.error());
   EXPECT_EQ(Outcome::APPLIED, store->put(key, {}, Condition::createOnly()).outcome);
   auto empty = store->checksum(key);
   ASSERT_TRUE(empty);

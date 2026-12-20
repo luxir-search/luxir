@@ -83,7 +83,12 @@ struct RetrievalBatch::NumericRun {
           auto sub = block.window(input.rank(from) % blockSize, input.rank(to - 1) % blockSize + 1);
           return Values{run, block, sub, from, to, part.subrange(sub.offset - window.offset, sub.bytes)};
         };
-        return std::array{subwindow(first, boundary), subwindow(boundary, end)};
+        auto halves = std::array{subwindow(first, boundary), subwindow(boundary, end)};
+        // A half that keeps this window's bytes would be refused as it was.
+        for (const auto& half : halves) {
+          if (!block.narrows(half.window, window)) return {};
+        }
+        return halves;
       });
     }
 

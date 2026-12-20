@@ -511,6 +511,7 @@ publication advances the schema generation.
 | `ignore_malformed`, `ignore_z_value` | `geo_point` only; skip malformed points instead of failing the document, and accept and drop a third (altitude) coordinate. `ignore_malformed` defaults to `false`; `ignore_z_value` defaults to `true`. See [Malformed points and altitude](geo-search.md#malformed-points-and-altitude). |
 | `depth_limit`, `ignore_above` | `flattened` only: the deepest object nesting accepted (default 20), and the longest leaf indexed, in bytes (default 0, no limit). See [Flattened objects](#flattened-objects). |
 | `reverse_map` | `nested` only; defaults to `true`. Store each child row's owner in segments written from now on; see [Declaring nested paths](nested.md#declaring-nested-paths). |
+| `coerce` | `int`, `float`, `double`, `decimal` only; default `true`. A zero-length string is treated as no value, like a null or an absent field, and an empty array element is dropped. A whitespace-only or otherwise unparsable string still fails the document. Set `false` to reject empty strings too. Applies to ingest; a query value must still parse. A numeric variant of a field follows the option of the field it indexes, not its own. |
 | `ann` | `vector` only; approximate index codec and parameters. RaBitQ is the default; PQ requires explicit `codec:"pq"`. See [Index settings](vector-search.md#index-settings). |
 
 Every property is optional. Absent means "inherit from `parent`, else the

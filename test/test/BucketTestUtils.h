@@ -94,6 +94,8 @@ struct CleanupTime {
 std::string env(const char* key);
 S3Options testS3Options();
 bool versityConfigured();
+// The fault proxy forwards plain HTTP to a loopback address, so tests behind it need an http, path-style origin.
+bool proxyOrigin();
 bool inSync(LuxirNode& node);
 LuxirConfig writerConfig(const std::filesystem::path& path, std::string prefix, bool s3, int64_t interval = 0);
 LuxirConfig readerConfig(const LuxirConfig& writer, bool s3);

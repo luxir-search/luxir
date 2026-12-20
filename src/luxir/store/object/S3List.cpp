@@ -103,6 +103,158 @@ std::optional<std::string_view> field(std::string_view xml, std::string_view nam
   return found;
 }
 
+bool isSpace(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+
+void skipSpace(std::string_view& xml) {
+  while (!xml.empty() && isSpace(xml[0])) xml.remove_prefix(1);
+}
+
+// Removes a name of ASCII letters, digits and the marks that S3 uses in names. Empty where none starts.
+std::string_view takeName(std::string_view& xml) {
+  auto first = [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == ':'; };
+  size_t size = 0;
+  if (!xml.empty() && first(xml[0])) {
+    auto later = [&](char c) { return first(c) || (c >= '0' && c <= '9') || c == '-' || c == '.'; };
+    for (size = 1; size < xml.size() && later(xml[size]); ++size) {}
+  }
+  auto name = xml.substr(0, size);
+  xml.remove_prefix(size);
+  return name;
+}
+
+// Character data as XML 1.0 allows it without a DTD: no control character but tab and line ends, and every &
+// begins one of the five references that need no declaration or the number of a character that XML allows.
+bool characterData(std::string_view text) {
+  while (!text.empty()) {
+    auto c = (unsigned char)text[0];
+    text.remove_prefix(1);
+    if (c < 0x20 && !isSpace((char)c)) return false;
+    if (c != '&') continue;
+    auto end = text.find(';');
+    if (end == text.npos) return false;
+    auto entity = text.substr(0, end);
+    text.remove_prefix(end + 1);
+    if (!entity.starts_with('#')) {
+      if (entity != "amp" && entity != "lt" && entity != "gt" && entity != "quot" && entity != "apos") return false;
+      continue;
+    }
+    bool hex = entity.starts_with("#x");
+    auto digits = entity.substr(hex ? 2 : 1);
+    if (digits.empty()) return false;
+    uint32_t value = 0;
+    for (char digit : digits) {
+      uint32_t d = digit >= '0' && digit <= '9' ? (uint32_t)(digit - '0')
+          : hex && digit >= 'a' && digit <= 'f' ? (uint32_t)(digit - 'a' + 10)
+          : hex && digit >= 'A' && digit <= 'F' ? (uint32_t)(digit - 'A' + 10) : 16;
+      if (d == 16) return false;
+      value = std::min<uint32_t>(value * (hex ? 16 : 10) + d, 0x110000);  // Past the last character, and it stays there.
+    }
+    bool allowed = value == 0x9 || value == 0xA || value == 0xD || (value >= 0x20 && value <= 0xD7FF) ||
+        (value >= 0xE000 && value <= 0xFFFD) || (value >= 0x10000 && value <= 0x10FFFF);
+    if (!allowed) return false;
+  }
+  return true;
+}
+
+// Takes = and a quoted value, which is character data without a tag in it.
+bool takeValue(std::string_view& xml, std::string_view& value) {
+  skipSpace(xml);
+  if (!xml.starts_with('=')) return false;
+  xml.remove_prefix(1);
+  skipSpace(xml);
+  if (xml.empty() || (xml[0] != '"' && xml[0] != '\'')) return false;
+  auto end = xml.find(xml[0], 1);
+  if (end == xml.npos) return false;
+  value = xml.substr(1, end - 1);
+  xml.remove_prefix(end + 1);
+  return !value.contains('<') && characterData(value);
+}
+
+// Removes the XML declaration, if the text starts with one: a version 1.x, then an encoding and a standalone
+// flag where present, in that order and nothing else. False for one written another way, and for any other
+// processing instruction, a style sheet's included: its name only begins with xml.
+bool takeDeclaration(std::string_view& xml) {
+  if (!xml.starts_with("<?")) return true;
+  xml.remove_prefix(2);
+  if (takeName(xml) != "xml") return false;
+  int last = -1;  // Of version, encoding and standalone, the one read last.
+  while (true) {
+    bool spaced = !xml.empty() && isSpace(xml[0]);
+    skipSpace(xml);
+    if (xml.starts_with("?>")) break;
+    auto name = takeName(xml);
+    std::string_view value;
+    if (!spaced || !takeValue(xml, value)) return false;
+    int field = name == "version" ? 0 : name == "encoding" ? 1 : name == "standalone" ? 2 : -1;
+    if (field <= last || (last < 0 && field != 0)) return false;
+    last = field;
+    if (field == 0) {
+      if (!value.starts_with("1.") || value.size() < 3 || value.find_first_not_of("0123456789", 2) != value.npos) return false;
+    } else if (field == 1) {
+      auto rest = value;
+      if (takeName(rest).empty() || !rest.empty() || value.contains(':') || value[0] == '_') return false;
+    } else if (value != "yes" && value != "no") {
+      return false;
+    }
+  }
+  xml.remove_prefix(2);
+  return last >= 0;
+}
+
+// An element whose every tag was read, its own and those of everything inside it.
+struct Checked {
+  std::string_view name;
+  std::string_view content;  // Between the start tag and the end tag.
+  bool text = true;          // The content holds no element.
+};
+
+// Takes one element from the front of `xml`, as plain XML: tags with names and quoted attributes, each start
+// tag closed by its end tag in order, character data with references between them. A comment, a CDATA
+// section, a processing instruction and nesting past a few levels are refused, which no field that S3 writes
+// in an Error needs. With `code`, a child named Code is stored there, and a second one is refused.
+bool checkedElement(std::string_view& xml, int depth, Checked& element, Checked* code = nullptr) {
+  if (depth > 4 || !xml.starts_with('<')) return false;
+  xml.remove_prefix(1);
+  element = {};
+  element.name = takeName(xml);
+  if (element.name.empty()) return false;
+  while (true) {
+    bool spaced = !xml.empty() && isSpace(xml[0]);
+    skipSpace(xml);
+    if (xml.empty()) return false;
+    if (xml[0] == '>' || xml[0] == '/') break;
+    std::string_view value;
+    if (!spaced || takeName(xml).empty() || !takeValue(xml, value)) return false;
+  }
+  if (xml[0] == '/') {
+    if (!xml.starts_with("/>")) return false;
+    xml.remove_prefix(2);
+    return true;
+  }
+  xml.remove_prefix(1);
+  auto begin = xml.data();
+  while (true) {
+    auto markup = xml.find('<');
+    if (markup == xml.npos || !characterData(xml.substr(0, markup))) return false;
+    xml.remove_prefix(markup);
+    if (xml.starts_with("</")) break;
+    Checked child;
+    if (!checkedElement(xml, depth + 1, child)) return false;
+    element.text = false;
+    if (code && child.name == "Code") {
+      if (!code->name.empty()) return false;
+      *code = child;
+    }
+  }
+  element.content = std::string_view(begin, (size_t)(xml.data() - begin));
+  xml.remove_prefix(2);
+  if (takeName(xml) != element.name) return false;
+  skipSpace(xml);
+  if (!xml.starts_with('>')) return false;
+  xml.remove_prefix(1);
+  return true;
+}
+
 } // namespace
 
 std::string encode(std::string_view bytes, bool keepSlash) {
@@ -146,7 +298,8 @@ std::string scalar(std::string_view xml, std::string_view envelope, std::string_
 
 bool isError(std::string_view xml) {
   xml = skipDeclaration(xml);
-  return xml.starts_with("<Error>") || xml.starts_with("<Error ");
+  constexpr std::string_view root = "<Error";
+  return xml.starts_with(root) && xml.size() > root.size() && (xml[root.size()] == '>' || isSpace(xml[root.size()]));
 }
 
 ObjectStore::Page parseList(std::string_view xml) {
@@ -200,6 +353,19 @@ std::string_view errorCode(std::string_view xml) {
     // A truncated or non-XML error response still has an HTTP status.
   }
   return {};
+}
+
+std::string_view wholeErrorCode(std::string_view xml) noexcept {
+  xml = trim(xml);
+  if (!takeDeclaration(xml)) return {};
+  skipSpace(xml);
+  Checked root;
+  Checked code;
+  if (!checkedElement(xml, 0, root, &code) || root.name != "Error" || !trim(xml).empty()) return {};
+  auto text = trim(code.content);
+  // A code is a plain word. One that is written with references is not looked up.
+  if (code.name.empty() || !code.text || text.contains('&')) return {};
+  return text;
 }
 
 } // namespace luxir::s3

@@ -14,6 +14,7 @@
 #include "luxir/api/luxir_types.hpp"
 #include <format>
 #include "luxir/plugin/Plugin.h"
+#include "luxir/util/ApiError.h"
 #include "luxir/util/DateTime.h"
 #include "luxir/util/Uuid.h"
 #include "luxir/util/log.h"
@@ -26,11 +27,17 @@ namespace luxir {
 
 void PluginNodeStates::create(LuxirNode& node, const PluginRegistry& plugins) {
   if (!states.empty()) throw std::logic_error("plugin node states have already been created");
-  states.reserve(plugins.plugins().size());
+  {
+    std::unique_lock lock(mutex);
+    states.reserve(plugins.plugins().size());
+  }
   try {
     for (const auto& plugin : plugins.plugins()) {
-      states.emplace_back(plugin->info().name, nullptr);
-      states.back().second = plugin->createNodeState(node);
+      // Constructed unlisted: its hooks are asked once it is complete.
+      auto state = plugin->createNodeState(node);
+      std::unique_lock lock(mutex);
+      states.emplace_back(plugin->info().name, std::move(state));
+      listed.store(states.size(), std::memory_order_release);
     }
   } catch (...) {
     clear();
@@ -39,17 +46,56 @@ void PluginNodeStates::create(LuxirNode& node, const PluginRegistry& plugins) {
 }
 
 void PluginNodeStates::clear() noexcept {
-  while (!states.empty()) {
-    states.back().second.reset();
-    states.pop_back();
+  while (true) {
+    std::unique_ptr<PluginNodeState> state;
+    {
+      // Unlisted once no hook call holds the list, then destroyed outside the
+      // lock: its threads may still submit updates the remaining states check.
+      std::unique_lock lock(mutex);
+      if (states.empty()) return;
+      state = std::move(states.back().second);
+      states.pop_back();
+      listed.store(states.size(), std::memory_order_release);
+    }
+    state.reset();
   }
 }
 
+bool PluginNodeStates::empty() const { return listed.load(std::memory_order_acquire) == 0; }
+
 PluginNodeState* PluginNodeStates::find(std::string_view name) const {
+  std::shared_lock lock(mutex);
   for (const auto& [key, state] : states) {
     if (key == name) return state.get();
   }
   return nullptr;
+}
+
+bool PluginNodeStates::checkWriterPrecondition(const CollectionId& id, std::string_view precondition) const {
+  if (empty()) return false;
+  std::shared_lock lock(mutex);
+  for (const auto& [key, state] : states) {
+    if (state && state->checkWriterPrecondition(id, precondition)) return true;
+  }
+  return false;
+}
+
+void PluginNodeStates::checkUpdate(const CollectionId& id) const {
+  if (empty()) return;
+  std::shared_lock lock(mutex);
+  for (const auto& [key, state] : states) {
+    if (state) state->checkUpdate(id);
+  }
+}
+
+void LuxirNode::checkWriterPrecondition(const CollectionId& id, std::string_view precondition) const {
+  if (precondition.empty()) return;
+  if (!pluginStates.checkWriterPrecondition(id, precondition)) {
+    // Nothing here can tell whether it holds: admitting the request could
+    // apply it on a writer the caller did not mean.
+    throw ApiError(ErrorKind::FAILED_PRECONDITION, "writer_precondition_unchecked",
+                   "no plugin on this node checks the writer precondition of collection '" + id.label() + "'");
+  }
 }
 
 // One arena slot per thread that enters the task arena from outside: each
@@ -249,9 +295,21 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<O
   if (mode == Mode::SERVE) scrubber->start();
   if (follower && mode == Mode::SERVE) follower->start();
   pluginStates.create(*this, PluginRegistry::global());
-  collections_->startRefresh(*control, mode == Mode::SERVE);
-  if (bucketSyncer) bucketSyncer->start();
-  if (mode == Mode::SERVE) inflightRegistry->served();
+  // The writers ask the plugin states' update gate through Collections. A
+  // node without plugin states installs nothing: its writers pay one flag
+  // load per update request.
+  if (!pluginStates.empty()) {
+    collections_->setUpdateGate([this](const CollectionId& id) { pluginStates.checkUpdate(id); });
+  }
+  try {
+    collections_->startRefresh(*control, mode == Mode::SERVE);
+    if (bucketSyncer) bucketSyncer->start();
+    if (mode == Mode::SERVE) inflightRegistry->served();
+  } catch (...) {
+    // No destructor runs: the states go before the writers that ask the gate.
+    collections_->setUpdateGate(nullptr);
+    throw;
+  }
 }
 
 LuxirNode::~LuxirNode() {
@@ -265,6 +323,9 @@ LuxirNode::~LuxirNode() {
   pluginControl->stop();
   collections_->stopRefresh();
   control->stop();
+  // The writers outlive the plugin states (members below): detach the gate
+  // first. This returns once no writer is inside a gate call.
+  collections_->setUpdateGate(nullptr);
   pluginStates.clear();
   {
     const std::unique_lock lock(submissionGate->mutex);

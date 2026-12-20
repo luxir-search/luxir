@@ -218,7 +218,7 @@ void SearchEngine::submitBody(SearchRequest& req) {
       std::lock_guard lock(req.mutex);
       auto& response = req.lastResponse->proto;
       if (!response.error) response.error = api::Error{
-          "internal", "failed to complete search response", api::Error::Kind::INTERNAL};
+          .fields = {}, .code = "internal", .message = "failed to complete search response", .kind = api::Error::Kind::INTERNAL};
       response.ops = {};
     }
 

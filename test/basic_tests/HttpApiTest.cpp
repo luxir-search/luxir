@@ -3,6 +3,7 @@
 
 #include "test/StorageTestUtils.h"
 #include "luxir/store/Manifest.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -12,6 +13,7 @@
 #include <future>
 #include <map>
 #include <optional>
+#include <random>
 #include <set>
 #include <sstream>
 #include <string>
@@ -27,6 +29,7 @@
 #include "test/SchemaBuilder.h"
 #include "test/SignalGate.h"
 #include "luxir/api/build.h"
+#include "luxir/reader/IntColReader.h"
 #include "luxir/reader/Postings.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/server/HttpServer.h"
@@ -885,6 +888,55 @@ TEST_F(HttpApiTest, statsSegmentsAfterCommit) {
   EXPECT_FALSE((*segments)[0].contains("live_gen"));
 }
 
+// ?columns=true adds per-segment zone statistics for INT and DATE columns,
+// which tell time-ordered from shuffled timestamps, and count the block
+// kinds: status codes in runs of 600 take RUNS, random ones DICT.
+TEST_F(HttpApiTest, statsColumnZones) {
+  constexpr int64_t CODES[] = {200, 301, 404, 503};
+  auto columns = [&](const char* name, bool shuffle) {
+    CollectionHelper zones(name);
+    std::vector<int64_t> times;
+    for (int64_t i = 0; i < 4 * (int64_t)IntColReader::BLOCK_SIZE; i++) {
+      times.push_back(1700000000000 + i * 1000);
+    }
+    std::mt19937_64 rng(7);
+    if (shuffle) std::shuffle(times.begin(), times.end(), rng);
+    std::vector<Doc> docs;
+    for (size_t i = 0; i < times.size(); i++) {
+      docs.push_back(flatdoc("id", std::to_string(i), "ts_dt", times[i],
+                             "run_i", CODES[i / 600 % 4], "code_i", CODES[rng() % 4]));
+    }
+    EXPECT_TRUE(zones.indexAll(docs, UpdateMessage::COMMIT).success);
+    auto response = httpRequest(port(), http::verb::get,
+                                std::format("/collections/{}/_stats?columns=true", name));
+    EXPECT_EQ(200, response.result_int()) << response.body();
+    glz::generic_i64 root;
+    EXPECT_FALSE(glz::read_json(root, response.body())) << response.body();
+    auto& segments = root["collections"][0]["shards"][0]["index"]["segments"];
+    EXPECT_EQ(1u, segments.get<glz::generic_i64::array_t>().size()) << response.body();
+    std::map<std::string, glz::generic_i64> byField;
+    for (auto& column : segments[0]["columns"].get<glz::generic_i64::array_t>()) {
+      byField[column["field"].get<std::string>()] = column;
+    }
+    for (const char* field : {"ts_dt", "run_i", "code_i"}) {
+      EXPECT_TRUE(byField.contains(field)) << field << ": " << response.body();
+      auto& column = byField[field];
+      EXPECT_EQ((int64_t)times.size(), column["values"].get<int64_t>()) << field;
+      EXPECT_EQ(4, column["blocks"].get<int64_t>()) << field;
+    }
+    EXPECT_EQ(1700000000000, byField["ts_dt"]["min"].get<int64_t>());
+    return byField;
+  };
+  auto sorted = columns("zones_sorted", false);
+  EXPECT_NEAR(1.0, sorted["ts_dt"]["zone_overlap"].get<double>(), 0.01);
+  EXPECT_EQ(4, sorted["ts_dt"]["linear_blocks"].get<int64_t>());
+  EXPECT_EQ(4, sorted["run_i"]["runs_blocks"].get<int64_t>());
+  EXPECT_LT(sorted["run_i"]["bits_per_value"].get<double>(), 1);
+  EXPECT_EQ(4, sorted["code_i"]["dict_blocks"].get<int64_t>());
+  EXPECT_LT(sorted["code_i"]["bits_per_value"].get<double>(), 3);
+  EXPECT_GT(columns("zones_shuffled", true)["ts_dt"]["zone_overlap"].get<double>(), 3.9);
+}
+
 TEST_F(HttpApiTest, statsFieldBytes) {
   auto update = httpRequest(port(), http::verb::post, "/collections/main/_update",
       R"({"docs":[{"id":"fb-1","title_w":"alpha beta gamma","year_i":2001},)"
@@ -1361,6 +1413,22 @@ TEST_F(HttpApiTest, geoDistanceQueryOverJson) {
   ASSERT_EQ(200, result.result_int()) << result.body();
   EXPECT_NE(result.body().find(R"("ny")"), std::string::npos) << result.body();
   EXPECT_EQ(result.body().find(R"("la")"), std::string::npos) << result.body();
+}
+
+TEST_F(HttpApiTest, numericCoerceOverJson) {
+  auto schema = httpRequest(port(), http::verb::post, "/collections/main/_schema",
+      R"({"fields": {"strict": {"type":"int", "coerce":false}}})");
+  ASSERT_EQ(200, schema.result_int()) << schema.body();
+  auto authored = httpRequest(port(), http::verb::get, "/collections/main/_schema");
+  EXPECT_NE(authored.body().find(R"("coerce": false)"), std::string::npos) << authored.body();
+  auto resolved = httpRequest(port(), http::verb::get, "/collections/main/_schema?view=resolved");
+  EXPECT_NE(resolved.body().find(R"("coerce": false)"), std::string::npos) << resolved.body();
+  auto relaxed = httpRequest(port(), http::verb::post, "/collections/main/_schema",
+      R"({"fields": {"strict": {"type":"int", "coerce":true}}})");
+  ASSERT_EQ(200, relaxed.result_int()) << relaxed.body();
+  resolved = httpRequest(port(), http::verb::get, "/collections/main/_schema?view=resolved");
+  EXPECT_EQ(resolved.body().find(R"("coerce": false)"), std::string::npos) << resolved.body();
+  EXPECT_NE(resolved.body().find(R"("coerce": true)"), std::string::npos) << resolved.body();
 }
 
 TEST_F(HttpApiTest, geoPointFormatsAndOptionsOverJson) {

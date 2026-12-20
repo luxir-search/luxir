@@ -30,7 +30,7 @@ std::string ObjectStore::Failure::describe() const {
   }
   if (status) text += " HTTP " + std::to_string(status);
   if (!code.empty()) text += " " + code;
-  return text;
+  return text + ids;
 }
 
 std::string ObjectStore::Mutation::diagnostic() const {

@@ -1403,6 +1403,10 @@ message Error {
   Kind kind = 1;
   string code = 2;
   string message = 3;
+  // Named values a caller acts on, part of the contract like code (for
+  // example the node a refused update should be sent to). Absent for most
+  // errors. HTTP renders them as the error's "fields" object.
+  map<string, string> fields = 4;
 }
 
 // Execution details for instrumented operations. STRING/ID field facets
@@ -1701,6 +1705,18 @@ message UpdateRequest {
   // the same path syntax. Ignored by a collection that does not store sources.
   repeated string source_includes = 13;
   repeated string source_excludes = 14;
+
+  // A writer precondition, opaque to the engine, that a storage plugin checks
+  // before the request is admitted: for example the writer generation
+  // (epoch) the caller expects this node to hold for the collection. Empty:
+  // none. A plugin that recognizes the value refuses the request when it does
+  // not hold (FAILED_PRECONDITION, with a code of the plugin's), so nothing of
+  // it (documents, deletes, commit) is applied; a value no plugin on the node
+  // checks is refused too (writer_precondition_unchecked). A commit carrying
+  // it runs only on the writer the caller expects, never on a later writer of
+  // the collection (the same node after a restart) that did not see the
+  // caller's earlier updates.
+  string writer_precondition = 16;
 }
 
 // Fetch documents by id. Runs as a search with one top_docs op, "docs", whose
@@ -2089,6 +2105,11 @@ message StatsRequest {
   // records; reads no data. Implies `files`
   // (ANN overlay files are charged to their fields).
   bool field_bytes = 14;
+  // Add per-segment column zone statistics (SegmentStats.columns); implies
+  // segments. Reads the index (block descriptors and zones) of every INT and
+  // DATE column in the current search snapshot, so it costs O(blocks) per
+  // column but reads no values.
+  bool columns = 15;
 }
 
 message BucketSyncStatus {
@@ -3024,6 +3045,8 @@ message SegmentStats {
   // [:missing_first]" per key joined by commas; empty when they are in no
   // recorded order (a flushed segment not yet merged or sorted).
   string index_sort = 17;
+  // Set by StatsRequest.columns, for segments of the current search snapshot.
+  repeated ColumnZoneStats columns = 18;
 }
 
 message RowSpaceStats {
@@ -3031,6 +3054,43 @@ message RowSpaceStats {
   int32 max_doc = 2; // physical child rows, including rows of deleted roots
   uint64 ends_bytes = 3; // payload, alignment and block directory
   uint64 owners_bytes = 4; // zero when the reverse map is absent
+}
+
+// How tightly one INT or DATE column's 4096-value block zones (per-block
+// min/max) cluster, which decides how many blocks range filters can skip or
+// take whole. Spans are relative to the column span max - min in this
+// segment. Computed at read time from the column index (block descriptors
+// and zones), reading no values.
+message ColumnZoneStats {
+  string field = 1;
+  uint64 values = 2;
+  uint64 blocks = 3;
+  int64 min = 4;
+  int64 max = 5;
+  // Mean of block span / column span: about 1 / blocks for values that arrive
+  // in order, close to 1 for values in random order.
+  double mean_block_span = 6;
+  // Fraction of blocks whose span is at most 1% of the column span.
+  double tight_blocks = 7;
+  // Sum of block span / column span: the expected number of block zones that
+  // hold a point of [min, max]. About 1 when sorted whatever the block count,
+  // about `blocks` when random, under 1 when the values cluster with gaps.
+  double zone_overlap = 8;
+  // Blocks by encoding. Frame of reference splits into offset_blocks
+  // (offsets from the block minimum), linear_blocks (offsets from a fitted
+  // line, how ordered timestamps encode) and raw_blocks (plain 64-bit).
+  uint64 offset_blocks = 9;
+  uint64 linear_blocks = 10;
+  uint64 raw_blocks = 11;
+  // Encoded payload bits per value over all blocks: packed values plus
+  // dictionaries, run layouts and patched exceptions. Raw blocks count 64.
+  double bits_per_value = 12;
+  // A per-block dictionary of distinct values, then packed codes.
+  uint64 dict_blocks = 13;
+  // Runs of equal values, each value stored once.
+  uint64 runs_blocks = 14;
+  // Frame of reference over all but a few outliers, which are stored apart.
+  uint64 patched_blocks = 15;
 }
 
 message AuxStats {
@@ -3584,6 +3644,12 @@ message FieldDef {
   // FLATTENED only. Leaf values longer than this many bytes are not indexed
   // (a stored copy keeps them). Must be >= 0. Unset inherits, else 0 (no limit).
   optional int32 ignore_above = 36;
+
+  // INT, FLOAT, DOUBLE and DECIMAL only. Treat a zero-length string as no
+  // value, like a null or an absent field. A whitespace-only or otherwise
+  // unparsable string still fails the document. Unset inherits, else true. Set
+  // false to reject empty strings too.
+  optional bool coerce = 40;
 }
 
 // Chunk settings for one stored-field group (a FieldDef stored_resource).
