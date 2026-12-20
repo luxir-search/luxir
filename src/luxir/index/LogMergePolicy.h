@@ -29,6 +29,13 @@ namespace luxir {
 // through an API that requests a more aggressive merge to sweep up small
 // segments.
 //
+// Once the collection goes quiet (findIdleMerges), the segments left below
+// merge_factor peers on their levels merge across levels: the non-terminal
+// live segments, in segId order, are packed into bins that fit the caps, and
+// each bin of two or more becomes a merge. Each idle merge leaves one
+// segment fewer, so repeated idle passes converge: a pass proposes nothing
+// once no two consecutive non-terminal segments fit together.
+//
 // Deletes lower a segment's level, so a mostly-deleted segment rejoins
 // smaller segments' merges. Deletes in terminal segments are reclaimed by the
 // writer (IndexWriter::_selectReclaimMergeLocked).
@@ -56,6 +63,7 @@ public:
   int32_t level(const MergeSegment& segment) const override { return levelForRows(segment.liveRows()); }
 
   std::vector<MergeSpec> findMerges(std::span<const MergeSegment> segments) const override;
+  std::vector<MergeSpec> findIdleMerges(std::span<const MergeSegment> segments) const override;
 };
 
 }  // namespace luxir

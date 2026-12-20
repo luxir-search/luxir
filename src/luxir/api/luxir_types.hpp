@@ -1183,6 +1183,7 @@ struct MergePolicyDef {
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> params;
   std::optional<uint64_t> max_merged_segment_bytes;
   std::optional<uint64_t> max_merged_segment_docs;
+  std::optional<uint64_t> idle_merge_after_ms;
   std::optional<uint32_t> deletes_pct_allowed;
 };
 struct SchemaDef {                                                // needs StoredResourceDef, MergePolicyDef

@@ -694,13 +694,14 @@ Segments written by flushes are merged in the background. The top-level
 absent selects `log`) and `params` configures it. Without one, the
 collection uses `log` with the node's `--indexing.merge-factor`
 (default 10). Three more fields bound the segments any policy's background
-merges build:
+merges build, and a fourth sets when a quiet collection merges what is left:
 
 | Field | Default | Meaning |
 |---|---|---|
 | `max_merged_segment_bytes` | 5 GiB; 32 GiB with a vector field; 1 GiB on remote storage | Live bytes a merge may produce. `0` is unlimited |
 | `max_merged_segment_docs` | 50,000,000; 8,000,000 with a vector field; 10,000,000 on remote storage | Live docs a merge may produce, at most 2147483647. `0` is unlimited |
 | `deletes_pct_allowed` | 20 | Deleted share (percent, 1 to 100) past which a segment that no longer merges is rewritten; `100` never rewrites |
+| `idle_merge_after_ms` | 60000 | Time without a flush after which the policy merges the small segments it left behind; `0` never does, at most 2592000000 (30 days) |
 
 The two size defaults can be changed per node with the
 [`--indexing.merge-max-*` flags](operations.md).
@@ -720,6 +721,18 @@ adjacent non-terminal segments first-fit within the caps and the merge
 working-set limit, leaving terminal segments as they are, until it reaches
 `max_segments` or no further merge fits. Use it with `"max_segments": 1` to
 compact a collection on a small node without building one oversized segment.
+
+`log` merges a level only once it has `merge_factor` segments, so a
+collection that stops being written keeps the segments its last flushes left
+on each level. Once no segment has been flushed for `idle_merge_after_ms`,
+`log` packs its non-terminal segments, in segment order, into merges that fit
+the caps, and the writer runs the first that is admitted. Each later idle
+merge waits for another quiet period, so a quiet collection rewrites at most
+one cap's worth of bytes per period, and a period proposes nothing once no
+two consecutive non-terminal segments fit together. A failed idle merge is
+not retried until one of its segments changes. The wait also starts when a
+collection opens, so a collection that opens with such a tail merges it
+without new writes.
 
 The defaults suit collections up to a few hundred GB. A multi-TB collection
 would otherwise hold thousands of 5 GiB segments, and every segment adds

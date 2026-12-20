@@ -3676,6 +3676,12 @@ message MergePolicyDef {
   // percent of its docs are deleted (1 to 100; 100 never rewrites). Absent:
   // 20. Not applied on a remote directory yet.
   optional uint32 deletes_pct_allowed = 5;
+  // Once no segment has been flushed for this long (milliseconds), the
+  // policy may merge the small segments its ordinary merges leave behind
+  // (log packs them, in segment order, into merges that fit the caps). One
+  // such merge runs per quiet period. 0 = never; at most 2592000000 (30
+  // days). Absent: 60000.
+  optional uint64 idle_merge_after_ms = 6;
 }
 
 message SchemaRequest {

@@ -897,7 +897,7 @@ std::shared_ptr<Collection> Collections::initWriter(const CollectionId& name, st
   observe(name, *col);
   // Marked files still referenced by the selected snapshot passed verification.
   clearMarkers(name, *col->shard->dir, observed.markers);
-  col->shard->iw->activateIndexSort();
+  col->shard->iw->activateQuietMerges();
   Signal::emit("collectionInitialized", col.get());
   return col;
 }

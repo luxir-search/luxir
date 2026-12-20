@@ -3,6 +3,7 @@
 
 #include "luxir/index/MergePolicyRegistry.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 #include "luxir/api/padded_input.h"
@@ -75,6 +76,9 @@ MergeLimits resolveMergeLimits(const api::MergePolicyDef* def, bool remote, bool
     if (def->max_merged_segment_bytes) limits.maxMergedSegmentBytes = *def->max_merged_segment_bytes;
     if (def->max_merged_segment_docs) limits.maxMergedSegmentDocs = (int64_t)*def->max_merged_segment_docs;
     if (def->deletes_pct_allowed) limits.deletesPctAllowed = (int32_t)*def->deletes_pct_allowed;
+    if (def->idle_merge_after_ms) {
+      limits.idleMergeAfterMs = (int64_t)std::min<uint64_t>(*def->idle_merge_after_ms, MergeLimits::MAX_IDLE_MERGE_AFTER_MS);
+    }
   }
   return limits;
 }
@@ -85,6 +89,9 @@ void validateMergeLimits(const api::MergePolicyDef& def) {
   }
   if (def.deletes_pct_allowed && (*def.deletes_pct_allowed < 1 || *def.deletes_pct_allowed > 100)) {
     throw std::invalid_argument("deletes_pct_allowed must be from 1 to 100 (100 never rewrites for deletes)");
+  }
+  if (def.idle_merge_after_ms && *def.idle_merge_after_ms > (uint64_t)MergeLimits::MAX_IDLE_MERGE_AFTER_MS) {
+    throw std::invalid_argument("idle_merge_after_ms must be at most 2592000000 (30 days; 0 = never)");
   }
 }
 

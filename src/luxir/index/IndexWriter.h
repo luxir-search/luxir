@@ -305,7 +305,7 @@ public:
   // Only an off-lock singleton probe needs to notice intervening changes to
   // the ordinary policy's inputs. Ordinary selection and marking share a lock.
   uint64_t policyInputsGeneration = 0;
-  bool sortWaitingForInverters = false;
+  bool sortWaitingForInverters = false; // a sort pass or idle merge waits for the inverters to drain
   // Under indexMutex. An idle swap can add debt while an earlier layout is publishing.
   // A singleton swap can replace precisely this committed source generation.
   struct IdleReplacement { uint64_t source, coveredGen, output, outputGen; };
@@ -577,6 +577,10 @@ public:
   // quiet time before its first pass), and the timer that asks for a pass
   // once sortPassIdleMs have gone by since. Protected by indexMutex.
   DeadlineScheduler::Clock::time_point lastFlush = DeadlineScheduler::Clock::now();
+  // When the last idle merge was selected: the next waits out another
+  // MergeLimits::idleMergeAfterMs, so a quiet period admits at most one
+  // merge of up to one cap's worth of bytes. Protected by indexMutex.
+  DeadlineScheduler::Clock::time_point lastIdleMerge{};
   DeadlineScheduler::Clock::time_point lastIngest{};
   DeadlineScheduler::Clock::time_point automaticFlushRetry{}; // Under indexMutex, shared by the automatic flush paths.
   DeadlineScheduler::Slot completionReclaimSlot{[this] { postDeadlineWake(WriterWake::PRESSURE, completionReclaimSlot); }};
@@ -1063,15 +1067,19 @@ private:
       const MergeSourceSet** blockedInputs = nullptr);
   bool _reapAffordableMergeStallsLocked();
   // Asks the policy in segId order, excluding sets it hits that are stalled.
+  // `idle` asks MergePolicy::findIdleMerges instead of findMerges.
   // Caller must hold indexMutex.
   std::optional<PolicyMergeSelection> _selectOrdinaryMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire,
-                                                                 SelectionFailures& skipped, MergeStage& stage);
+                                                                 SelectionFailures& skipped, MergeStage& stage,
+                                                                 bool idle = false);
   // Release the lock for inspection and reacquire it before returning.
   // A missing result means the captured input changed.
   std::optional<bool> inspectSortCandidate(std::unique_lock<std::mutex>& lock, SegInfo& seg,
                                            const IndexSortPtr& keys, bool& retire);
   // The policy's next merge; when it has none, a delete-reclaim merge
-  // (_selectReclaimMergeLocked); when there is none either, a sort pass.
+  // (_selectReclaimMergeLocked); when there is none either and the collection
+  // is quiet (_idleMergeQuietLocked), an idle merge
+  // (MergePolicy::findIdleMerges); when there is none either, a sort pass.
   // A sort pass: the largest live segment that is not in the schema's index
   // sort order, to be rewritten alone as a single-source merge. Chosen only
   // when the policy has no merge to run and no segment has been flushed for
@@ -1082,6 +1090,10 @@ private:
                                         SelectionFailures& skipped, MergeStage& stage);
   std::vector<SegInfo*> selectForceMerge(std::unique_lock<std::mutex>& lock, size_t target, bool& retire);
   bool _sortPassQuietLocked();
+  // Whether MergeLimits::idleMergeAfterMs have gone by since the last flush
+  // and the last idle merge, with no inverter holding documents. When not yet,
+  // arms sortPassSlot for the time it will be. Caller must hold indexMutex.
+  bool _idleMergeQuietLocked();
   void _wakeQuietSortLocked();
   void postDeadlineWake(WriterWake reason, DeadlineScheduler::Slot& slot);
   // Submit or join an immediate counted opportunity before dropping a flush hold.
@@ -1158,9 +1170,11 @@ public:
     return true;
   }
 
+  // Arms the quiet-time wake for an opened collection: its first sort pass,
+  // and the idle merge of segments it opened with.
+  void activateQuietMerges();
   // How long after the last flush a sort pass may start; negative disables
   // sort passes. Non-const so tests can run or hold them.
-  void activateIndexSort();
   static inline std::atomic<int64_t> sortPassIdleMs{5000};
   static inline std::chrono::milliseconds scratchRecheckDelay{30000};
   // The first hold after an automatic merge ran out of store retries. Non-const so tests can shorten it.

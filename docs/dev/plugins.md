@@ -392,7 +392,7 @@ default limits) and the node merge factor.
 The maker receives a `MergePolicyContext` with `params` (a `ParamReader`),
 `nodeMergeFactor` (the node's `--indexing.merge-factor` at runtime) and
 `limits`, the collection's resolved `MergeLimits` (merged-segment byte and doc
-caps, `deletesPctAllowed`). It returns a `std::unique_ptr<MergePolicy>`. The
+caps, `deletesPctAllowed`, `idleMergeAfterMs`). It returns a `std::unique_ptr<MergePolicy>`. The
 registry rejects any unread params.
 
 A policy (`src/luxir/index/MergePolicy.h`) implements one call:
@@ -419,6 +419,14 @@ core, which the writer caches.
 
 Each `MergeSpec` lists segment ids to merge into one, most urgent first. The
 optional `level(segment)` is reported as the segment's `merge_level` in stats.
+
+The optional `findIdleMerges(segments)` (empty by default) has the same
+contract. The writer asks it when `findMerges` has nothing to run and no
+segment has been flushed for `MergeLimits::idleMergeAfterMs` (the schema's
+`idle_merge_after_ms`, 0 = never), and admits at most one of its merges per
+such quiet period. `log` packs its non-terminal segments, in segId order,
+into specs that fit the caps. An idle policy should stop proposing a set once
+it is merged, or quiet collections keep rewriting the same data.
 
 The writer asks after a flush, a merge, force-merge resume, or a change to the
 published policy selection or node merge factor. It asks again when a scheduled

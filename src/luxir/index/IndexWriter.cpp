@@ -564,7 +564,7 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
     requestAdmission();
   });
   openingCommit = lastSnapshot.load()->id;
-  if (openedHere) activateIndexSort();
+  if (openedHere) activateQuietMerges();
   if (uploadAge.count()) {
     dir.watchUploadFailures([this] {
       DeadlineScheduler::global().arm(completionReclaimSlot, DeadlineScheduler::Clock::now());
@@ -572,11 +572,16 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
   }
 }
 
-void IndexWriter::activateIndexSort() {
+void IndexWriter::activateQuietMerges() {
   std::lock_guard lock(indexMutex);
   auto ms = sortPassIdleMs.load();
   if (ms >= 0 && !segInfos.empty() && getSchema()->indexSort)
     DeadlineScheduler::global().arm(sortPassSlot, lastFlush + std::chrono::milliseconds(ms));
+  // A collection that opens with a small-segment tail and is never written
+  // again would otherwise never ask for its idle merge.
+  int64_t idleMs = _mergeLimitsLocked().idleMergeAfterMs;
+  if (idleMs > 0 && segInfos.size() >= 2)
+    DeadlineScheduler::global().arm(sortPassSlot, std::max(lastFlush, lastIdleMerge) + std::chrono::milliseconds(idleMs));
 }
 
 IndexWriter::~IndexWriter() {
@@ -1645,7 +1650,8 @@ bool IndexWriter::_reapAffordableMergeStallsLocked() {
 }
 
 std::optional<IndexWriter::PolicyMergeSelection> IndexWriter::_selectOrdinaryMergeLocked(std::unique_lock<std::mutex>& lock, bool& retire,
-                                                                                          SelectionFailures& skipped, MergeStage& stage) {
+                                                                                          SelectionFailures& skipped, MergeStage& stage,
+                                                                                          bool idle) {
   std::erase_if(stalledMerges, [&](const StalledMerge& stalled) {
     if (stalled.scratch && stalled.scratch->policyGeneration &&
         *stalled.scratch->policyGeneration != policyInputsGeneration) return true;
@@ -1679,8 +1685,8 @@ std::optional<IndexWriter::PolicyMergeSelection> IndexWriter::_selectOrdinaryMer
   for (;;) {
     std::vector<MergeSpec> merges;
     try {
-      Signal::emit("mergePolicyCall", this);
-      merges = policy.findMerges(segments);
+      Signal::emit(idle ? "idleMergePolicyCall" : "mergePolicyCall", this);
+      merges = idle ? policy.findIdleMerges(segments) : policy.findMerges(segments);
     } catch (const std::exception& e) {
       auto error = std::current_exception();
       auto kind = classifyMergeFailure(error);
@@ -1793,6 +1799,19 @@ bool IndexWriter::_sortPassQuietLocked() {
   return false;
 }
 
+bool IndexWriter::_idleMergeQuietLocked() {
+  int64_t ms = _mergeLimitsLocked().idleMergeAfterMs;
+  if (ms <= 0 || segInfos.size() < 2) return false;
+  if (!busyInverters.empty() || !flushingInverters.empty()) {
+    sortWaitingForInverters = true;
+    return false;
+  }
+  auto due = std::max(lastFlush, lastIdleMerge) + std::chrono::milliseconds(ms);
+  if (due <= DeadlineScheduler::Clock::now()) return true;
+  DeadlineScheduler::global().arm(sortPassSlot, due);
+  return false;
+}
+
 void IndexWriter::_wakeQuietSortLocked() {
   if (sortWaitingForInverters && busyInverters.empty() && flushingInverters.empty()) {
     sortWaitingForInverters = false;
@@ -1822,6 +1841,17 @@ IndexWriter::PolicyMergeSelection IndexWriter::selectPolicyMerge(std::unique_loc
     auto admitted = _admitPolicyProposalLocked(lock, retire, reclaim, skipped, stage, true);
     if (!admitted.segments.empty()) return admitted;
     if (generation != policyInputsGeneration) throw MergeSelectionChanged{};
+    if (!maySelect()) return {};
+  }
+  // The collection went quiet: merge what ordinary merges leave waiting for
+  // peers that are not coming, one idle merge per quiet period.
+  if (_idleMergeQuietLocked()) {
+    auto idle = _selectOrdinaryMergeLocked(lock, retire, skipped, stage, true);
+    if (!idle) return {};
+    if (!idle->segments.empty()) {
+      lastIdleMerge = DeadlineScheduler::Clock::now();
+      return std::move(*idle);
+    }
     if (!maySelect()) return {};
   }
   while (_sortPassQuietLocked()) {

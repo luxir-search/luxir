@@ -2,19 +2,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Collection merge limits (MergePolicyDef max_merged_segment_bytes,
-// max_merged_segment_docs, deletes_pct_allowed), the merge working-set gate,
-// the log policy's cap-fill merges and the writer's delete-reclaim merges.
+// max_merged_segment_docs, deletes_pct_allowed, idle_merge_after_ms), the
+// merge working-set gate, the log policy's cap-fill and idle merges and the
+// writer's delete-reclaim merges.
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <format>
 #include <map>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "luxir/server/LuxirNode.h"
+#include "luxir/index/LogMergePolicy.h"
 #include "luxir/index/MergePolicyRegistry.h"
 #include "luxir/index/SegmentMerger.h"
 #include "luxir/reader/Postings.h"
@@ -26,6 +30,7 @@
 
 using namespace luxir;
 using namespace luxir::test;
+using namespace std::chrono_literals;
 
 namespace {
 
@@ -91,6 +96,7 @@ TEST_F(MergeLimitsTest, defaultsFollowCollectionKind) {
   EXPECT_EQ(MergeLimits::DEFAULT_MAX_BYTES, generic.maxMergedSegmentBytes);
   EXPECT_EQ(MergeLimits::DEFAULT_MAX_DOCS, generic.maxMergedSegmentDocs);
   EXPECT_EQ(MergeLimits::DEFAULT_DELETES_PCT_ALLOWED, generic.deletesPctAllowed);
+  EXPECT_EQ(MergeLimits::DEFAULT_IDLE_MERGE_AFTER_MS, generic.idleMergeAfterMs);
   auto vectors = resolveMergeLimits(nullptr, false, true);
   EXPECT_EQ(MergeLimits::VECTOR_MAX_BYTES, vectors.maxMergedSegmentBytes);
   EXPECT_EQ(MergeLimits::VECTOR_MAX_DOCS, vectors.maxMergedSegmentDocs);
@@ -101,16 +107,19 @@ TEST_F(MergeLimitsTest, defaultsFollowCollectionKind) {
   api::MergePolicyDef def;
   def.max_merged_segment_bytes = 0;
   def.deletes_pct_allowed = 50;
+  def.idle_merge_after_ms = 0;
   auto explicitLimits = resolveMergeLimits(&def, true, false);
   EXPECT_EQ(0u, explicitLimits.maxMergedSegmentBytes);
   EXPECT_EQ(MergeLimits::REMOTE_MAX_DOCS, explicitLimits.maxMergedSegmentDocs);
   EXPECT_EQ(50, explicitLimits.deletesPctAllowed);
+  EXPECT_EQ(0, explicitLimits.idleMergeAfterMs);
 }
 
 TEST_F(MergeLimitsTest, invalidLimitsFailTheSchema) {
   CollectionHelper helper("merge_limits_invalid");
   std::pmr::monotonic_buffer_resource arena;
-  for (std::string_view json : {R"({"deletes_pct_allowed":0})", R"({"max_merged_segment_docs":4294967296})"}) {
+  for (std::string_view json : {R"({"deletes_pct_allowed":0})", R"({"max_merged_segment_docs":4294967296})",
+                                 R"({"idle_merge_after_ms":2592000001})"}) {
     api::SchemaDef def;
     std::string text = R"({"merge_policy":)" + std::string(json) + "}";
     ASSERT_TRUE(api::read_json(def, text, arena)) << text;
@@ -233,6 +242,85 @@ TEST_F(MergeLimitsTest, capFillMergesNearTerminalSegments) {
   EXPECT_EQ((std::vector<int32_t>{2, 2}), liveDocs(helper));
   addSegment(helper, "b");
   EXPECT_EQ(std::vector<int32_t>{6}, liveDocs(helper));
+}
+
+// The demo's static collection: 20 segments past half the byte cap and a
+// tail of 9 + 8 + 8 small segments on three levels, each short of
+// merge_factor. Ordinary selection leaves the tail; one idle pass merges it,
+// and the next finds nothing.
+TEST_F(MergeLimitsTest, idleMergePacksTheSmallSegmentTail) {
+  MergeLimits limits{.maxMergedSegmentBytes = 1000, .maxMergedSegmentDocs = 0};
+  LogMergePolicy policy(10, limits);
+  std::vector<MergeSegment> segments;
+  auto add = [&](int32_t docs, uint64_t bytes) {
+    segments.push_back({.segId = segments.size() + 1, .maxDoc = docs, .liveDocs = docs, .rows = docs,
+                        .bytes = bytes, .terminal = limits.terminal(bytes, docs)});
+  };
+  for (int i = 0; i < 20; i++) add(100'000, 550 + 5 * i);
+  struct Level { int count; int32_t docs; uint64_t bytes; };
+  MergeSpec tail;
+  for (const Level& level : {Level{9, 5000, 20}, Level{8, 500, 8}, Level{8, 50, 2}}) {
+    for (int i = 0; i < level.count; i++) {
+      add(level.docs, level.bytes);
+      tail.push_back(segments.back().segId);
+    }
+  }
+  ASSERT_EQ(45u, segments.size());
+  EXPECT_TRUE(policy.findMerges(segments).empty());
+  EXPECT_EQ(std::vector<MergeSpec>{tail}, policy.findIdleMerges(segments));
+
+  segments.resize(20);
+  add(49'400, 260);
+  EXPECT_TRUE(policy.findMerges(segments).empty());
+  EXPECT_TRUE(policy.findIdleMerges(segments).empty());
+
+  // A bin closes before the segment that would carry it past a cap.
+  segments.clear();
+  for (int i = 0; i < 3; i++) add(10, 400);
+  EXPECT_EQ(std::vector<MergeSpec>{(MergeSpec{1, 2})}, policy.findIdleMerges(segments));
+}
+
+// An idle merge waits idle_merge_after_ms past the last flush, and each flush
+// restarts the wait.
+TEST_F(MergeLimitsTest, idleMergeWaitsForTheCollectionToGoQuiet) {
+  CollectionHelper helper("idle_merge_quiet");
+  setMergePolicy(helper, R"({"params":{"merge_factor":10},"idle_merge_after_ms":1000})");
+  SignalGate starts("mergeStart");
+  addSegments(helper, "a", 2);
+  std::this_thread::sleep_for(400ms);
+  auto lastWrite = std::chrono::steady_clock::now();
+  addSegment(helper, "b");
+  ASSERT_TRUE(starts.wait());
+  EXPECT_GE(std::chrono::duration_cast<std::chrono::milliseconds>(starts.arrival(1) - lastWrite).count(), 1000);
+  helper.getIndexWriter()->testDrain();
+  EXPECT_EQ(std::vector<int32_t>{6}, liveDocs(helper));
+  // A lone segment has nothing to merge with in later quiet periods.
+  std::this_thread::sleep_for(1500ms);
+  EXPECT_EQ(1u, starts.calls().size());
+}
+
+// A failed idle merge stalls its set like any merge: the quiet timer does not
+// retry it while the set is unchanged, and it merges once a member changes.
+TEST_F(MergeLimitsTest, failedIdleMergeNeitherSpinsNorIsLost) {
+  CollectionHelper helper("idle_merge_failure");
+  setMergePolicy(helper, R"({"params":{"merge_factor":10},"idle_merge_after_ms":200})");
+  {
+    SignalGate fail("mergeStart", 1, 1, nullptr, true);
+    addSegments(helper, "a", 2);
+    ASSERT_TRUE(fail.wait());
+    fail.open();
+    std::this_thread::sleep_for(1000ms);
+    EXPECT_EQ(1u, fail.calls().size());
+  }
+  helper.getIndexWriter()->testDrain();
+  EXPECT_EQ((std::vector<int32_t>{2, 2}), liveDocs(helper));
+  deleteIds(helper, {"a0_0"});
+  addSegment(helper, "b");
+  auto deadline = std::chrono::steady_clock::now() + 10s;
+  while (liveDocs(helper) != std::vector<int32_t>{5} && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(20ms);
+  }
+  EXPECT_EQ(std::vector<int32_t>{5}, liveDocs(helper));
 }
 
 TEST_F(MergeLimitsTest, reclaimRewritesTerminalSegmentPastDeletesPct) {
