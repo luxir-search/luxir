@@ -112,7 +112,7 @@ Asks siblingAsks(IndexReader& direct, int firstDead, bool positioned) {
     auto& postings = segment.postingsReader();
     auto& core = postings.core();
     auto& field = *postings.fieldInfo(body);
-    EXPECT_EQ(field_parts::NormsMode::SPARSE, field.norms()->mode);
+    EXPECT_EQ(field_parts::NormsMode::CONSTANT, field.norms()->mode);
     addAsk(expected, core, field.normsValues(segment.maxDoc()), PartKind::NORMS);
     addAsk(expected, core, field.docsBitmap(), PartKind::DOCS_BITMAP);
     MemPool pool;

@@ -1155,7 +1155,10 @@ TEST_P(RetrievalBatchTest, WarmDictionaryCoverAndHoles) {
   for (int i = 0; i < 3200; ++i) {
     auto id = std::format("{:04}-{:016x}{:016x}{:016x}", i, rng(), rng(), rng());
     ids.push_back(id);
-    docs.push_back(flatdoc("id", id, "body_w", i >= first && i < first + hits ? "needle" : "filler",
+    // Many lengths keep one norm byte per doc, which the eviction pass below needs to have something to take.
+    std::string body = i >= first && i < first + hits ? "needle" : "filler";
+    for (int pad = 0; pad < i % 20; ++pad) body += " pad";
+    docs.push_back(flatdoc("id", id, "body_w", body,
                           "tail_i", (int64_t)rng(), "wait_s", std::format("value-{:04}", i)));
   }
   ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
