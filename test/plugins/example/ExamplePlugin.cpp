@@ -16,6 +16,9 @@
 #include "ExampleSearch.h"
 #include "ExampleQuery.h"
 #include "luxir/plugin/Registries.h"
+#include "luxir/reader/ReaderErrors.h"
+#include "luxir/store/OutputStream.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/server/LuxirNode.h"
 #include "test/StrictStorage.h"
 #include "luxir/server/UpdateSubmission.h"
@@ -171,6 +174,77 @@ void noParams(const api::AnalyzerComponent& def) {
   if (!def.params.empty()) throw std::invalid_argument("'" + std::string(def.name) + "' takes no parameters");
 }
 
+// Test hooks for example_field_list. How overlays open: 0 normally, 1 throws
+// SegmentCorruptError (what invalid bytes do), 2 throws another exception, 3
+// opens nothing.
+std::atomic<int> overlayOpenMode{0};
+// Builds that throw before builds succeed again: a transient failure.
+std::atomic<int> overlayBuildFailures{0};
+// What the kind reports as its version.
+std::atomic<uint32_t> overlayVersion{1};
+
+// A segment overlay listing the fields it covers, after a line of its
+// "label" and "note" params.
+class FieldListOverlay final : public SegmentOverlayKind {
+  std::string label;
+
+public:
+  explicit FieldListOverlay(std::string label) : label(std::move(label)) {}
+
+  std::optional<SegmentOverlayOutput> build(const SegmentOverlayBuild& request) const override {
+    if (!currentReadScope()) throw std::logic_error("example_field_list: no read scope bound");
+    for (int left = overlayBuildFailures.load(); left > 0;) {
+      if (overlayBuildFailures.compare_exchange_weak(left, left - 1)) {
+        throw std::runtime_error("example_field_list: transient failure");
+      }
+    }
+    std::string text = label + "\n";
+    for (const auto& field : request.fields) text += field + "\n";
+    auto file = request.dir.createFile(request.fileName(0));
+    OutputStream os;
+    os.setFile(&*file);
+    os.write(text.data(), text.size());
+    os.close();
+    request.dir.finishFile(*file);
+    SegmentOverlayOutput output;
+    output.files.push_back(file->descriptor());
+    const std::string meta = std::to_string(request.fields.size());
+    output.meta.assign((const std::byte*)meta.data(), (const std::byte*)meta.data() + meta.size());
+    return output;
+  }
+
+  uint32_t version() const override { return overlayVersion.load(); }
+};
+
+class FieldListReader final : public AuxReader {
+  std::string name;
+
+public:
+  std::string text;  // the overlay file, copied out
+  FieldListReader(const api::AuxIndexInfo& info, std::string text)
+      : AuxReader(info.gen, info.built_core_gen), name(info.name), text(std::move(text)) {}
+  std::string_view getKind() const override { return "example_field_list"; }
+  std::string_view getName() const override { return name; }
+};
+
+std::shared_ptr<AuxReader> openFieldList(std::span<const std::shared_ptr<InputFile>> files,
+                                         const api::AuxIndexInfo& info, ReadRound& round) {
+  switch (overlayOpenMode.load()) {
+    case 1: throw SegmentCorruptError("example_field_list: invalid bytes");
+    case 2: throw std::runtime_error("example_field_list: storage failure");
+    case 3: return nullptr;
+    default: break;
+  }
+  if (files.size() != 1) throw SegmentCorruptError("example_field_list: expected one file");
+  // The reader copies the bytes, so the round's pin lasts only for the open.
+  size_t slot = round.require(ReadPart::wholeFile(*files.front(), PartKind::OVERLAY).whole());
+  round.submit();
+  round.wait();
+  if (!round.ok(slot)) std::rethrow_exception(round.error(slot));
+  ReadView bytes = round.view(slot);
+  return std::make_shared<FieldListReader>(info, std::string(bytes.data(), bytes.size()));
+}
+
 // Test-only plugin that exercises the plugin framework: analysis components,
 // query types, search ops, HTTP routes, the node lifecycle, and storage
 // backends and layers.
@@ -265,6 +339,20 @@ public:
       return std::make_unique<BoundsOverlapPolicy>(std::move(field), minSegments, minCandidates,
                                                   ctx.params.getBool("committed_only", false));
     });
+
+    // Writes a file naming the fields it covers. The required variant fails
+    // every use of an overlay with invalid bytes.
+    for (auto [kind, policy] : {std::pair{"example_field_list", OverlayPolicy::ADVISORY},
+                                std::pair{"example_field_list_required", OverlayPolicy::REQUIRED}}) {
+      r.segmentOverlays.add(kind, {
+        .maker = [](const SegmentOverlayContext& ctx) -> std::unique_ptr<SegmentOverlayKind> {
+          return std::make_unique<FieldListOverlay>(std::string(ctx.params.getString("label", "fields")) +
+                                                    std::string(ctx.params.getString("note", "")));
+        },
+        .open = openFieldList,
+        .policy = policy,
+      });
+    }
 
     r.query.add("doc_ids", ::example::docIdsDef());
     r.query.add("field_value", ::example::fieldValueDef());
@@ -376,6 +464,15 @@ public:
 }  // namespace
 
 }  // namespace luxir::example
+
+// Test hooks of the example_field_list overlay kind.
+void exampleSetOverlayOpenMode(int mode) { luxir::example::overlayOpenMode.store(mode); }
+void exampleFailOverlayBuilds(int count) { luxir::example::overlayBuildFailures.store(count); }
+void exampleSetOverlayVersion(uint32_t version) { luxir::example::overlayVersion.store(version); }
+// The text of an example_field_list overlay.
+std::string exampleFieldListText(const luxir::AuxReader& reader) {
+  return dynamic_cast<const luxir::example::FieldListReader&>(reader).text;
+}
 
 // For the node-construction failure test.
 void exampleThrowOnNodeStateCreation(bool value) { luxir::example::ExamplePlugin::throwOnNodeStateCreation.store(value); }

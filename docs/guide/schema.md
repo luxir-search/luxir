@@ -766,6 +766,43 @@ without re-checking it. Changes apply to subsequent merge decisions. If the
 binary no longer has a policy named in the stored schema, the collection loads
 with a warning and merges with the default policy.
 
+### Segment overlays
+
+Plugins can attach extra per-segment structures to a collection, for example
+filters that let a search skip segments. The top-level `segment_overlays`
+lists them: `name` is unique in the schema, `kind` is registered by a plugin,
+`fields` names the physical fields covered (exact names or globs with one
+`*`), `params` configures the kind, and segments with fewer than `min_docs`
+documents get no overlay.
+
+```json
+{
+  "segment_overlays": [{"name": "ids", "kind": "my_kind", "fields": ["trace_id"],
+                        "min_docs": 10000}]
+}
+```
+
+Merges build overlays for the segments they write. A freshly flushed segment,
+and a segment written before the overlay was defined, has none until a merge
+rewrites it, so a plugin that reads an overlay treats a missing one as "no
+help here", never as "no match". An overlay never affects indexing or
+results if it fails to build or read: the segment goes without it, and the
+next merge of that segment tries again.
+
+The overlay's content depends on its kind, the kind's version, `fields` and
+`params`. Changing any of them makes the existing overlays stale, and so does
+removing the overlay: the next commit drops stale overlays from their
+segments, and later merges build the new definition. Reordering `fields` or
+`params` and changing `min_docs` drop nothing. Renaming defines a new overlay
+and drops the old one.
+
+Overlays are keyed by `name`. `mode=set` sets the named overlays and keeps the
+others; an entry with only a `name` (no `kind`) removes that overlay.
+`mode=replace_all` replaces the whole list. A request with an unknown kind or
+an invalid param fails and lists what is valid. If the binary no longer has
+the kind of a stored overlay, the collection loads with a warning: nothing
+builds that overlay, and the overlays already built are kept.
+
 ### Append-only collections
 
 The top-level `append_only` makes a collection take only new documents:

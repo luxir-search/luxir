@@ -419,7 +419,8 @@ within its input domain. The plugin has three HTTP routes (one, `_example_index`
 writes an `/update` body through `submitUpdate`) and a per-node state
 with query, op and route counters. The makers and handlers reach that state
 through their contexts.
-Its `example_bounds_overlap` merge policy is covered by `MergePolicyPluginTest`.
+Its `example_bounds_overlap` merge policy is covered by `MergePolicyPluginTest`,
+and its `example_field_list` segment overlay kinds by `SegmentOverlayPluginTest`.
 `PluginExtensionTest` and `PluginQueryTest` exercise the plugin end to end,
 including independent live nodes; `PluginTest` covers registry validation and
 state creation/destruction order.
@@ -519,6 +520,83 @@ r.mergePolicies.add("example_bounds_overlap", [](const luxir::MergePolicyContext
 
 `MergePolicyPluginTest` selects it per collection, checks which segments it merges,
 switches the collection to `log` and checks the error for an unknown name.
+
+## Segment overlays
+
+`Registries::segmentOverlays` (`src/luxir/index/SegmentOverlayRegistry.h`) maps kind
+names to per-segment overlays: extra immutable files a plugin writes for a segment,
+which the manifest then tracks with the segment (replication, snapshots, retirement).
+A collection selects them in its schema (`SchemaDef.segment_overlays`, see the
+schema guide):
+
+    "segment_overlays": [{"name": "ids", "kind": "my_kind", "fields": ["trace_id"],
+                          "params": {...}, "min_docs": 10000}]
+
+`fields` are physical field names or globs with one `*`, resolved against each
+segment; a segment with none of them gets no overlay. The schema request builds the
+kind once, so an unknown kind or a param the maker refuses is an `invalid_schema`
+error. A stored schema whose kind the binary lacks loads with a warning, like an
+unknown merge policy.
+
+Each kind is also a row of the overlay kind table (`src/luxir/reader/OverlayKinds.h`),
+appended when the plugin registers it, after the built-in rows (`vector_faiss` and
+the test kinds). Readers open a manifest entry through its kind's row and skip
+entries no row names. A kind (`SegmentOverlayKindInfo`) has:
+
+- `maker`: reads `SegmentOverlayContext::params` and returns a `SegmentOverlayKind`.
+  Its `build(const SegmentOverlayBuild&)` writes the overlay's files, each named by
+  `request.fileName(fnum)` and created in `request.dir`, and returns their
+  descriptors and a small `meta` blob. `meta` goes in the manifest and is available
+  when the overlay opens, with no I/O. Returning `nullopt` means the segment needs
+  no overlay. A read scope is bound around `build()`, so it reads the segment
+  through `request.segment` like any reader.
+- `open`: returns the `AuxReader` from the overlay's files, which the snapshot
+  already opened (in manifest order). It runs on first use, with a `ReadRound` over
+  a staging scope: `require` the parts it reads (`ReadPart::wholeFile(*file,
+  PartKind::OVERLAY).whole()`, or slices), `submit()`, `wait()`, then `view` them
+  after checking `ok(slot)` (rethrow `error(slot)`). The staging pins are released
+  when the open returns, so a reader copies what it keeps, or pins it in its own
+  `ResourceReadScope(ReadRole::PERSISTENT)` as `TestOverlayAuxReader` does. Throw
+  `SegmentCorruptError` for invalid bytes; it is rethrown naming the segment and
+  overlay. Returning null counts as invalid bytes. Let everything else propagate: a
+  failed read is not corruption, and the next use opens the overlay again.
+- `policy`: an `OverlayPolicy`. `ADVISORY` (the default) overlays with invalid
+  bytes read as absent for the life of the snapshot instead of taking the segment
+  out of service; `REQUIRED` ones fail every use.
+
+The kind's `version()` and `canonicalParams()` (both optional) go into the
+definition hash with the kind name and the sorted fields; `canonicalParams()`
+defaults to the authored params with their keys sorted. Return the params with
+defaults filled in from `canonicalParams()` if spelling a default out should not
+rebuild, and bump `version()` when `build()` writes something an older reader
+cannot use. The hash is stored with each built overlay
+(`AuxIndexInfo.definition_hash`).
+
+Overlays are built at merge time only: when a merge has written its output and
+before the output is published, the writer builds every overlay of the current
+schema for it. A build that throws is logged and the output goes without that
+overlay; nothing remembers the failure, so the next merge of that segment tries
+again. A read of the private output that expires fails the merge as a retryable
+read failure, as for vector overlays; overlay files of a merge that fails or is
+retried are abandoned with the rest of its output. Flushed segments and segments
+written before an overlay was defined get it only when a merge rewrites them:
+the commit never builds overlays over existing segments, which would read them
+on the commit thread. Building those belongs with a background build lane off
+the commit thread, charged to the indexing budget, which this does not add.
+
+At each commit the writer drops the plugin overlays whose definition the schema
+no longer names, or names with another hash. The manifest diff after publication
+retires their files; files of an overlay that was never published are retired
+directly. Overlays of a definition whose kind the binary lacks are kept. Read a
+built overlay with `Segment::getAuxReader("<kind>.<name>")`. Register kinds during
+startup only: `add()` throws once the registry is frozen, and a name a built-in or
+another plugin's kind has is a duplicate.
+
+The example plugin registers `example_field_list`, which writes a file listing
+the fields it covers, and `example_field_list_required`, the same under the
+required policy. `SegmentOverlayPluginTest` covers registration, the canonical
+hash, the merge-time build and its retry, schema errors and the stored-schema
+warning, dropping stale definitions and the open failures under each policy.
 
 ## Analysis components
 
