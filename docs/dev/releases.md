@@ -57,7 +57,7 @@ x86 required-ISA note, dynamic libraries, and glibc symbol requirements. It does
 replace the test and CPU validation above. Record the immutable builder image:
 
 ```bash
-builder_image=$(docker image inspect "${LUXIR_DEV_IMAGE:-luxir-dev:jammy-gcc16}" \
+builder_image=$(docker image inspect "$(./tools/dev-container image)" \
   --format '{{.Id}}')
 for preset in container-release container-release-v3 container-release-v4 \
               container-debug container-asan; do
