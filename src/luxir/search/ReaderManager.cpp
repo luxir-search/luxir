@@ -183,7 +183,9 @@ std::shared_ptr<IndexReader> ReaderManager::openReader(uint64_t freshness_us, Cl
       if (!wait.active()) wait.begin(*metrics, metricActivity(MetricStage::READER_WAIT));
       sharedOpen = openAttempts;
       auto seen = changes;
-      auto done = [&] { return !opening || changes != seen || isClosed(); };
+      // Its failure wakes it too: another search can start the next open
+      // before this waiter runs again.
+      auto done = [&] { return !opening || changes != seen || isClosed() || failedOpen >= sharedOpen; };
       if (deadline == Clock::time_point::max()) readerChanged.wait(lock, stop, done);
       else readerChanged.wait_until(lock, stop, deadline, done);
     }

@@ -767,6 +767,26 @@ TEST_F(ReaderReopenTest, waitersShareAFailedOpen) {
   EXPECT_EQ(2, opens);
 }
 
+// The waiters of a failed open fail even when another search starts the next
+// open before they run again.
+TEST_F(ReaderReopenTest, waitersOfAFailedOpenDoNotWaitForTheNext) {
+  test::SignalGate open("indexReaderOpening", 1, 2, &readers, true);  // both fail
+  auto opener = std::async(std::launch::async, [&] {
+    EXPECT_THROW(readers.getReader(), std::runtime_error);
+    EXPECT_THROW(readers.getReader(), std::runtime_error);
+  });
+  auto release = scope_guard([&] { open.open(); });
+  ASSERT_TRUE(open.wait());
+  std::vector<std::future<void>> waiters;
+  for (int i = 0; i < 16; i++) {
+    waiters.push_back(std::async(std::launch::async, [&] { EXPECT_THROW(readers.getReader(), std::runtime_error); }));
+  }
+  waitForWaits(16);
+  open.open(1);
+  ASSERT_TRUE(open.wait(2));  // the next open is held
+  for (auto& waiter : waiters) EXPECT_EQ(std::future_status::ready, waiter.wait_for(std::chrono::seconds(5)));
+}
+
 // A cancelled waiter stops waiting for the reopen and takes the published
 // reader, as at its deadline.
 TEST_F(ReaderReopenTest, aCancelledWaiterStopsWaiting) {
