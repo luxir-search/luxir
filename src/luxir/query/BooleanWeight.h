@@ -18,6 +18,7 @@
 #include "luxir/reader/SkipStats.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/screaming.h"
+#include "luxir/util/thread.h"
 
 namespace luxir {
 
@@ -13563,7 +13564,7 @@ public:
     // exclusion is evaluated once.
     bool foldProhibited = foldsProhibitedDomain();
     if (!filterSources.empty() || foldProhibited) {
-      for (size_t segnum = 0; segnum < ctx.reader.segments().size(); segnum++) {
+      auto materializeSegment = [&](size_t segnum) {
         auto* outerDomain = ctx.domainPerSeg.empty() ? nullptr : ctx.domainPerSeg[segnum];
         auto& segment = ctx.reader.segments()[segnum];
         DomainHandle domain = filterSources.empty()
@@ -13579,7 +13580,21 @@ public:
         filterDomains[segnum] = std::move(domain).pinnedWith(context.filterUses);
         childDomainPtrs[segnum] = ctx.executionMode == Query::SupplierExecutionMode::ORDINARY
             ? canonicalLiveDomain(filterDomains[segnum]).get() : filterDomains[segnum].get();
-      }
+      };
+      // Segments are independent and each task writes only its own slot, so
+      // any order gives the serial loop's results; the filter cache's
+      // per-segment request slots serialize same-segment work. A segment's
+      // work is bounded by its outer domain, else by its docs.
+      FanoutScope runner = ctx.fanout ? ctx.fanout->child() : FanoutScope(nullptr, FanoutPolicy::EVERY);
+      task_group_fanout(ctx.fanout ? &runner : nullptr, ctx.reader.segments().size(), FanoutKind::EXHAUSTIVE,
+          [&](size_t segnum) {
+            auto& segment = ctx.reader.segments()[segnum];
+            DocSet* outer = ctx.domainPerSeg.empty() ? nullptr : ctx.domainPerSeg[segnum];
+            int32_t card = outer ? outer->cachedCard() : segment.maxDoc();
+            return FanoutSize{(uint64_t)std::max(1, card >= 0 ? card : segment.numLive()), 0};
+          },
+          [&](size_t segnum) { return [&materializeSegment, segnum]() { materializeSegment(segnum); }; });
+      runner.join();
     } else {
       for (size_t segnum = 0; segnum < ctx.reader.segments().size(); segnum++) {
         childDomainPtrs[segnum] = ctx.domainPerSeg.empty() ? nullptr : ctx.domainPerSeg[segnum];
