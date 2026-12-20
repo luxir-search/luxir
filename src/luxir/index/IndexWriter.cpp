@@ -4273,7 +4273,6 @@ void IndexWriter::installPublication(CandidatePublication& candidate, const api:
     currentAuxIndexes_.swap(candidate.auxIndexes);
     currentSegmentOverlays_.swap(candidate.overlays);
     lastCommitTime = info.commit_time;
-    commitCount.fetch_add(1, std::memory_order_relaxed);
     const auto* oldPolicy = previous && previous->schema ? previous->schema->mergePolicy.get() : nullptr;
     bool sortChanged = previousSchema && previousSchema->indexSort != schema->indexSort &&
         (!previousSchema->indexSort || !schema->indexSort || *previousSchema->indexSort != *schema->indexSort);
