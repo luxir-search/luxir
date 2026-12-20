@@ -50,7 +50,8 @@ public:
   struct Refresh {
     uint64_t rounds = 0;     // Fetch rounds completed, the one at open included.
     uint64_t failures = 0;   // Rounds whose fetch failed or whose reply was refused.
-    uint64_t unchanged = 0;  // Rounds that repeated the published credentials and expiry.
+    uint64_t unchanged = 0;  // Rounds that repeated the published credentials and expiry, or ones that S3 rejected.
+    uint64_t rejections = 0; // Published credentials withdrawn because S3 said that their token had expired.
     std::optional<std::chrono::seconds> remaining = {};  // Until the published credentials stop being handed out.
   };
 
@@ -63,9 +64,20 @@ public:
   // True for credentials that carry a session token and change while the store runs.
   virtual bool renews() const { return false; }
   // The round that is fetching or backing off now, which is the next to end. A request without credentials
-  // joins it. One that has ended already will not be followed by another: the source has given up.
+  // joins it. It is replaced together with the credentials: the round of credentials that were handed out and
+  // then rejected ends with a fetch that started after them. One that has ended already will not be followed
+  // by another: the source has given up.
   virtual std::shared_ptr<const S3CredentialRound> round() const { return nullptr; }
   virtual Refresh refresh() const { return {}; }
+  // S3 answered a request that credentials of `generation` signed by saying that their token has expired. That
+  // generation and any before it are not handed out again, and the source is read again: once for everyone
+  // who reports the same generation, and no sooner than its backoff allows. Requests wait for that round as
+  // they do for any other. Nothing is read when newer credentials are published already. The reactor calls
+  // this, so it must not block.
+  virtual void rejected(uint64_t generation) noexcept { (void)generation; }
+  // S3 took a request that credentials of `generation` signed, after a rejection of older ones. A rejection
+  // that follows is then read for at once again, not held back as one more in a row. Must not block.
+  virtual void proven(uint64_t generation) noexcept { (void)generation; }
   // `changed` runs on the refresh worker after each round ends. It must not block. A source that renews
   // itself takes one listener and throws std::logic_error for a second.
   virtual void listen(std::function<void()> changed) { (void)changed; }

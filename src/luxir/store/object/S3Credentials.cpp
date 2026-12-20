@@ -354,15 +354,28 @@ public:
 class RefreshingCredentials final : public S3CredentialProvider {
   const std::unique_ptr<S3CredentialFetcher> fetcher;
   const S3RefreshTuning tuning;
-  std::atomic<Snapshot> published;              // Replaced whole, so a reader never waits for the worker.
-  // The round that requests join now. Replaced when it ends, except by a source that has given up.
-  std::atomic<std::shared_ptr<S3CredentialRound>> open = std::make_shared<S3CredentialRound>();
+  // What requests see at one moment: the credentials, and the round that requests without usable ones join.
+  // The two change together. A request that signed with these credentials and comes back to find them
+  // withdrawn therefore joins a round that fetches after they were published, never the one that brought them.
+  struct Published {
+    Snapshot snapshot;
+    std::shared_ptr<S3CredentialRound> round;
+  };
+  // Replaced whole, so a reader never waits for the worker: with each publication, and when a round ends
+  // without one, except by a source that has given up.
+  std::atomic<std::shared_ptr<const Published>> state;
   std::atomic<uint64_t> rounds = 0;
   std::atomic<uint64_t> failures = 0;
   std::atomic<uint64_t> unchanged = 0;
+  std::atomic<uint64_t> rejections = 0;         // Times that S3 rejected the credentials then published.
+  // The newest generation whose token S3 called expired. It and the ones before it are not handed out again.
+  std::atomic<uint64_t> refused = 0;
+  std::atomic<uint64_t> worked = 0;             // The newest generation that S3 took a request from after a rejection.
   std::mutex mutex;                             // Guards changed.
   std::function<void()> changed;
   std::mutex joining;                           // Serializes stop callers.
+  std::mutex sleeping;                          // With `wake`: where the worker waits for its next round.
+  std::condition_variable_any wake;             // A rejection ends the wait.
   // The rest belongs to the worker, and to the constructor before it starts one.
   std::string role;                             // The role the source first named, without a session name. Empty until then.
   std::string account;                          // The account it first named. Empty until then.
@@ -370,6 +383,9 @@ class RefreshingCredentials final : public S3CredentialProvider {
   Steady due;                                   // The next round starts here,
   S3Credentials::Expiry dueUtc;                 // or here if the wall clock gets there first.
   uint32_t misses = 0;                          // Rounds in a row that published nothing.
+  bool backingOff = false;                      // `due` is the delay after a round that published nothing.
+  uint64_t noticed = 0;                         // The value of `refused` that the schedule has taken in.
+  uint32_t refusals = 0;                        // Generations in a row that S3 rejected, with none that worked between them.
   uint32_t failed = 0;                          // Failed rounds since the last publication, for the recovery line.
   bool expired = false;                         // The published credentials ran out, and a log line said so.
   bool skewed = false;                          // The clocks disagree about them, and a log line said so.
@@ -386,8 +402,13 @@ class RefreshingCredentials final : public S3CredentialProvider {
     return {snapshot.cutoff - tuning.steady(), *snapshot.credentials.expiry - safetyMargin - utcNow()};
   }
 
-  // The earlier clock counts.
+  bool withdrawn(const S3CredentialSnapshot& snapshot) const {
+    return snapshot.generation <= refused.load(std::memory_order_acquire);
+  }
+
+  // The earlier clock counts. Credentials that S3 rejected have nothing left, whatever their expiry says.
   std::chrono::nanoseconds remaining(const S3CredentialSnapshot& snapshot) const {
+    if (withdrawn(snapshot)) return 0s;
     auto [steady, utc] = lefts(snapshot);
     return std::min(steady, utc);
   }
@@ -401,7 +422,7 @@ class RefreshingCredentials final : public S3CredentialProvider {
   // left, a round follows the last one by half a second to a second, and the delays stop growing.
   void backOff(Steady now) {
     Millis ceiling = std::min<Millis>(60s, 1s * (1 << std::min(misses++, 6u)));
-    auto left = std::max<std::chrono::nanoseconds>(0s, remaining(*published.load()));
+    auto left = std::max<std::chrono::nanoseconds>(0s, remaining(*state.load()->snapshot));
     auto cap = std::max<Millis>(1s, std::chrono::duration_cast<Millis>(left / 2));
     due = now + std::min(Millis(uniform(ceiling / 2, ceiling)), cap);
     dueUtc = S3Credentials::Expiry::max();
@@ -440,9 +461,11 @@ class RefreshingCredentials final : public S3CredentialProvider {
       account = fresh.account;
     };
     auto keys = [](const S3Credentials& c) { return std::tie(c.accessKey, c.secretKey, c.sessionToken); };
-    auto current = published.load();
+    auto before = state.load();
+    Snapshot current = before ? before->snapshot : nullptr;
     bool sameKeys = current && keys(current->credentials) == keys(fresh);
-    if (sameKeys && current->credentials.expiry == fresh.expiry) {
+    // Keys that S3 rejected are not repaired by the source repeating them, whatever expiry it now states.
+    if (sameKeys && (withdrawn(*current) || current->credentials.expiry == fresh.expiry)) {
       pin();
       return false;
     }
@@ -451,8 +474,9 @@ class RefreshingCredentials final : public S3CredentialProvider {
     auto expiry = *fresh.expiry;
     uint64_t generation = current ? current->generation + !sameKeys : 1;
     auto publish = [&] {
-      published.store(std::make_shared<const S3CredentialSnapshot>(
-          S3CredentialSnapshot{std::move(fresh), now + (life - safetyMargin), generation}));
+      auto snapshot = std::make_shared<const S3CredentialSnapshot>(
+          S3CredentialSnapshot{std::move(fresh), now + (life - safetyMargin), generation});
+      state.store(std::make_shared<const Published>(Published{std::move(snapshot), std::make_shared<S3CredentialRound>()}));
     };
     // Asked on every load: credentials that are about to end would only start requests that fail.
     if (life <= safetyMargin) {
@@ -473,7 +497,7 @@ class RefreshingCredentials final : public S3CredentialProvider {
 
   // One fetch, and what it left for the requests that joined this round.
   void renew(std::stop_token stop) {
-    auto next = std::make_shared<S3CredentialRound>();
+    auto round = state.load()->round;  // The one that this fetch ends, for the requests that have joined it.
     std::optional<ObjectStoreError> error;
     bool fresh = false;
     try {
@@ -485,7 +509,9 @@ class RefreshingCredentials final : public S3CredentialProvider {
     }
     if (stop.stop_requested() || (error && error->kind() == Kind::CANCELLED)) return;
     auto now = tuning.steady();
-    auto left = remaining(*published.load());
+    auto after = state.load();
+    auto left = remaining(*after->snapshot);
+    backingOff = !fresh;
     if (fresh) {
       if (failed || expired) LOG_INFO("{}renewed after {} failed fetches", prefix(), failed);
       failed = 0;
@@ -503,11 +529,14 @@ class RefreshingCredentials final : public S3CredentialProvider {
       }
     }
     rounds.fetch_add(1, std::memory_order_relaxed);
-    // A source that gave up leaves this round in place: whoever joins from now on finds it ended.
-    auto ended = drifted ? open.load() : open.exchange(std::move(next));
-    if (drifted) ended->failure = Kind::CONFIGURATION;
-    else if (left <= 0s) ended->failure = error ? error->kind() : Kind::RETRY_EXHAUSTED;
-    ended->ended.store(true, std::memory_order_release);
+    // A publication brought the next round with it. Without one the same credentials get theirs here, unless
+    // the source gave up: its round stays in place, and whoever joins from now on finds it ended.
+    if (!drifted && after->round == round) {
+      state.store(std::make_shared<const Published>(Published{after->snapshot, std::make_shared<S3CredentialRound>()}));
+    }
+    if (drifted) round->failure = Kind::CONFIGURATION;
+    else if (left <= 0s) round->failure = error ? error->kind() : Kind::RETRY_EXHAUSTED;
+    round->ended.store(true, std::memory_order_release);
     std::lock_guard lock(mutex);
     if (changed) changed();
   }
@@ -527,19 +556,54 @@ class RefreshingCredentials final : public S3CredentialProvider {
     }
   }
 
+  // Takes a rejection by S3 into the schedule. The first one is read for at once. One that follows it, with no
+  // request that S3 took in between, waits 1, 2, 4 and up to 60 seconds: a source that keeps handing out keys
+  // which S3 rejects is not asked once per rejected request. That wait replaces the time of the renewal that
+  // the rejected keys had coming, and is the least that the next fetch waits: a later time that a round
+  // without a publication left stands, so a rejection does not get past an outage of the source either.
+  void notice(Steady now) {
+    auto rejected = refused.load(std::memory_order_acquire);
+    if (rejected <= noticed) return;
+    if (worked.load(std::memory_order_acquire) > noticed) refusals = 0;
+    noticed = rejected;
+    // Against the one sample taken above: a still newer rejection is the next call's, counted once there.
+    if (state.load()->snapshot->generation > rejected) return;  // Replaced before its rejection came in.
+    rejections.fetch_add(1, std::memory_order_relaxed);
+    Millis wait = 0ms;
+    if (refusals) {
+      Millis ceiling = std::min<Millis>(60s, 1s * (1 << std::min(refusals - 1, 6u)));
+      wait = Millis(uniform(ceiling / 2, ceiling));
+    }
+    bool repeated = refusals++ > 0;
+    due = backingOff ? std::max(due, now + wait) : now + wait;
+    dueUtc = S3Credentials::Expiry::max();
+    expired = true;
+    auto effective = std::chrono::ceil<Millis>(due - now).count();
+    std::string_view again = repeated ? ", as it did the ones before" : "";
+    if (effective > 0) {
+      LOG_ERROR("{}S3 rejected the credentials as expired{}; the next fetch waits {} ms and requests wait for it",
+                prefix(), again, effective);
+    } else {
+      LOG_WARN("{}S3 rejected the credentials as expired{}; they are fetched again and requests wait for that",
+               prefix(), again);
+    }
+  }
+
   void run(std::stop_token stop) {
     while (!stop.stop_requested() && !drifted) {
       auto now = tuning.steady();
+      notice(now);
       if (now >= due || utcNow() >= dueUtc) {
         renew(stop);
         continue;
       }
-      auto snapshot = published.load();
+      auto snapshot = state.load()->snapshot;
       observe(*snapshot);
       // Wakes at the cutoff to report it, and often enough to notice a wall clock that jumped.
       auto wait = std::min<std::chrono::nanoseconds>(due - now, tuning.recheck);
       if (snapshot->cutoff > now) wait = std::min<std::chrono::nanoseconds>(wait, snapshot->cutoff - now);
-      pause(stop, wait);
+      std::unique_lock lock(sleeping);
+      wake.wait_for(lock, stop, wait, [&] { return refused.load(std::memory_order_acquire) > noticed; });
     }
   }
 
@@ -553,18 +617,33 @@ public:
   }
 
   Snapshot credentials() const override {
-    auto snapshot = published.load();
+    auto snapshot = state.load()->snapshot;
     return remaining(*snapshot) > 0s ? snapshot : nullptr;
   }
 
   bool renews() const override { return true; }
 
-  std::shared_ptr<const S3CredentialRound> round() const override { return open.load(); }
+  std::shared_ptr<const S3CredentialRound> round() const override { return state.load()->round; }
 
   Refresh refresh() const override {
-    auto left = std::chrono::floor<std::chrono::seconds>(remaining(*published.load()));
+    auto left = std::chrono::floor<std::chrono::seconds>(remaining(*state.load()->snapshot));
     return {rounds.load(std::memory_order_relaxed), failures.load(std::memory_order_relaxed),
-            unchanged.load(std::memory_order_relaxed), std::max(left, std::chrono::seconds(0))};
+            unchanged.load(std::memory_order_relaxed), rejections.load(std::memory_order_relaxed),
+            std::max(left, std::chrono::seconds(0))};
+  }
+
+  void rejected(uint64_t generation) noexcept override {
+    auto known = refused.load(std::memory_order_relaxed);
+    while (known < generation && !refused.compare_exchange_weak(known, generation, std::memory_order_release)) {}
+    if (known >= generation) return;  // Reported already. The round that it asked for serves this caller too.
+    // Taken and released, so the worker is either still ahead of its look at `refused` or already waiting.
+    { std::lock_guard lock(sleeping); }
+    wake.notify_all();
+  }
+
+  void proven(uint64_t generation) noexcept override {
+    auto known = worked.load(std::memory_order_relaxed);
+    while (known < generation && !worked.compare_exchange_weak(known, generation, std::memory_order_release)) {}
   }
 
   void listen(std::function<void()> listener) override {

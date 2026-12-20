@@ -1,13 +1,17 @@
 // Copyright 2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
+#include "luxir/store/FileIOException.h"
 #include "luxir/store/StorageRegistry.h"
 #include "luxir/store/object/Crc64Nvme.h"
+#include "luxir/store/object/ObjectDirectory.h"
+#include "luxir/store/object/ObjectUpload.h"
 #include "luxir/store/object/S3Curl.h"
 #include "luxir/store/object/S3ObjectStore.h"
 #include "luxir/util/log.h"
 #include "luxir/util/luxir_util.h"
 #include "spdlog/sinks/callback_sink.h"
 #include "test/BucketTestUtils.h"
+#include "test/CollectionHelper.h"
 #include "test/CredentialEndpoint.h"
 #include "test/S3FaultProxy.h"
 
@@ -37,16 +41,39 @@ void expectRedacted(std::string_view text, const Endpoint& endpoint) {
 class CapturedLog {
   std::shared_ptr<spdlog::logger> previous = spdlog::default_logger();
   mutable std::mutex mutex;
+  std::condition_variable released;
   std::string lines;
+  std::string held;     // A line with this in it parks the thread that logs it.
+  bool parked = false;
 public:
   CapturedLog() {
     auto sink = std::make_shared<spdlog::sinks::callback_sink_mt>([this](const spdlog::details::log_msg& line) {
-      std::lock_guard lock(mutex);
-      lines.append(line.payload.data(), line.payload.size()) += '\n';
+      std::unique_lock lock(mutex);
+      std::string_view text(line.payload.data(), line.payload.size());
+      lines.append(text) += '\n';
+      if (held.empty() || !text.contains(held)) return;
+      parked = true;
+      released.wait(lock, [&] { return held.empty(); });
+      parked = false;
     });
     spdlog::set_default_logger(std::make_shared<spdlog::logger>("captured", std::move(sink)));
   }
   ~CapturedLog() { spdlog::set_default_logger(previous); }
+  // The thread that next logs a line with `part` in it stops there, the line taken, until release(). Nothing
+  // else can log meanwhile.
+  void holdAt(std::string part) {
+    std::lock_guard lock(mutex);
+    held = std::move(part);
+  }
+  bool holding() const {
+    std::lock_guard lock(mutex);
+    return parked;
+  }
+  void release() {
+    std::lock_guard lock(mutex);
+    held.clear();
+    released.notify_all();
+  }
   std::string text() const {
     std::lock_guard lock(mutex);
     return lines;
@@ -114,8 +141,9 @@ std::string signer(int generation) { return "generation " + std::to_string(gener
 class GatedCredentials final : public S3CredentialProvider {
 public:
   // Where the reactor stops: before it samples, or holding the sample it has just taken as the second of an
-  // attempt, after the round, which it hands on unchanged once the gate opens.
-  enum Hold { NOWHERE, BEFORE_A_SAMPLE, WITH_THE_SECOND_SAMPLE };
+  // attempt, after the round, which it hands on unchanged once the gate opens, or in the reply that S3
+  // rejected credentials with, once the provider knows of it and before the request is queued again.
+  enum Hold { NOWHERE, BEFORE_A_SAMPLE, WITH_THE_SECOND_SAMPLE, AFTER_A_REJECTION };
 private:
   const std::shared_ptr<S3CredentialProvider> inner;
   mutable std::mutex mutex;
@@ -143,6 +171,15 @@ public:
     return inner->round();
   }
   Refresh refresh() const override { return inner->refresh(); }
+  void rejected(uint64_t generation) noexcept override {
+    inner->rejected(generation);
+    std::unique_lock lock(mutex);
+    if (hold != AFTER_A_REJECTION) return;
+    ++waiting;
+    opened.wait(lock, [&] { return hold == NOWHERE; });
+    --waiting;
+  }
+  void proven(uint64_t generation) noexcept override { inner->proven(generation); }
   void listen(std::function<void()> changed) override { inner->listen(std::move(changed)); }
   void stop() noexcept override { inner->stop(); }
   void close(Hold at) {
@@ -441,7 +478,7 @@ protected:
   std::unique_ptr<S3ObjectStore> store;
 
   S3RefreshTest() {
-    for (int generation = 1; generation <= 3; ++generation) {
+    for (int generation = 1; generation <= 6; ++generation) {
       proxy.labelSigner("AKIDGEN" + std::to_string(generation), signer(generation));
     }
     options.endpoint = proxy.endpoint();
@@ -468,6 +505,7 @@ protected:
   }
 
   void TearDown() override {
+    log.release();
     if (gate) gate->open();
     store.reset();
     provider.reset();
@@ -475,16 +513,26 @@ protected:
     expectRedacted(log.text(), endpoint);
   }
 
-  // One GET of a whole object, answered by the proxy. The kind it failed with, if it failed.
-  std::optional<Kind> get(std::stop_token stop = {}) {
-    proxy.next({.ranged = false}, S3FaultProxy::RESPONSE, 200, "body", {{"ETag", "\"tag\""}});
-    try { store->getWhole("sample", 16, stop); }
+  // The kind that `request` failed with, if it failed.
+  std::optional<Kind> failed(auto&& request) {
+    try { request(); }
     catch (const ObjectStoreError& e) {
       std::lock_guard lock(failureMutex);
       failures.emplace_back(e.what());
       return e.kind();
     }
     return {};
+  }
+
+  // One GET of a whole object, answered by whatever rule of the proxy it meets.
+  std::optional<Kind> ask(std::stop_token stop = {}) {
+    return failed([&] { store->getWhole("sample", 16, stop); });
+  }
+
+  // One GET of a whole object, which adds the reply that the proxy has for it.
+  std::optional<Kind> get(std::stop_token stop = {}) {
+    proxy.next({.ranged = false}, S3FaultProxy::RESPONSE, 200, "body", {{"ETag", "\"tag\""}});
+    return ask(stop);
   }
 
   std::future<std::optional<Kind>> getLater(std::stop_token stop = {}) {
@@ -1010,6 +1058,718 @@ TEST_F(S3RefreshTest, AWallClockThatStepsBackGivesNoMoreTime) {
   EXPECT_EQ(signer(2), lastSigner());
 }
 
+// An S3 error reply as AWS writes one. The reply to an expired token repeats the token.
+std::string refusal(std::string_view code, std::string_view token = "synthetic-token-0") {
+  return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>" + std::string(code) +
+      "</Code><Message>synthetic message</Message><Token-0>" + std::string(token) + "</Token-0>"
+      "<RequestId>SYNTHETICREQUEST</RequestId><HostId>synthetic+host/id=</HostId></Error>";
+}
+
+// As much of an error reply as the store keeps. What follows that is not looked at.
+constexpr size_t keptErrorBytes = 16 << 10;
+
+// That reply with a token long enough to make it `size` bytes.
+std::string refusalOf(std::string_view code, size_t size) {
+  return refusal(code, std::string(size - refusal(code, "").size(), 'x'));
+}
+
+std::span<const std::byte> payload(std::string_view text) { return std::as_bytes(std::span(text)); }
+
+TEST_F(S3RefreshTest, AnExpiredTokenReplyFetchesOnceAndSendsTheRequestAgain) {
+  open();
+  struct Case {
+    unsigned status;
+    const char* code;
+    std::string body;
+  };
+  uint64_t current = 1;
+  ASSERT_EQ(keptErrorBytes, refusalOf("TokenRefreshRequired", keptErrorBytes).size());
+  // The reply as AWS writes it, with a long token. The same with one that fills the reply to the last byte
+  // that is kept. A root tag that ends on another line, end tags with space in them, the one of Code too, and
+  // fields that are skipped.
+  for (const auto& [status, code, body] : {
+           Case{403, "ExpiredToken", refusalOf("ExpiredToken", 8000)},
+           Case{400, "TokenRefreshRequired", refusalOf("TokenRefreshRequired", keptErrorBytes)},
+           Case{400, "ExpiredToken",
+                "<Error\n><Code>ExpiredToken</Code\t><Message>a &amp; b &#x27;&#9;</Message ><Empty/></Error >\n"}}) {
+    SCOPED_TRACE(code);
+    endpoint.always(renewed((int)current + 1));
+    proxy.next({.method = "GET"}, S3FaultProxy::RESPONSE, status, body);
+    EXPECT_EQ(std::nullopt, get());
+    auto trace = proxy.trace();
+    ASSERT_EQ(2 * current, trace.size());
+    EXPECT_EQ(signer((int)current), trace[trace.size() - 2].signer);
+    EXPECT_EQ(status, trace[trace.size() - 2].injectedStatus);
+    EXPECT_EQ(signer((int)current + 1), trace.back().signer);
+    auto stats = store->stats();
+    EXPECT_EQ(current, stats.authReplays);
+    EXPECT_EQ(current, stats.credentialRejections);
+    EXPECT_EQ(++current, stats.credentialFetches);
+    EXPECT_EQ(current, generation());
+    EXPECT_EQ(0u, stats.credentialWaiters);
+  }
+  EXPECT_EQ(4u, endpoint.requests().size());
+  // Each rejection came after a request that S3 took, so no fetch was held back.
+  EXPECT_EQ(3u, log.count("S3 rejected the credentials as expired; they are fetched again"));
+  EXPECT_EQ(0u, log.count("the next fetch waits"));
+  EXPECT_EQ(3u, log.count("S3 credentials (container): renewed after"));
+}
+
+TEST_F(S3RefreshTest, OtherRefusalsFetchNothingAndAreNotSentAgain) {
+  open();
+  endpoint.always(renewed(2));
+  struct Case {
+    unsigned status;
+    std::string body;
+  };
+  std::string expired = "<Error><Code>ExpiredToken</Code>";
+  size_t sent = 0;
+  for (const auto& [status, body] : {
+           Case{403, refusal("AccessDenied")}, Case{403, ""}, Case{403, refusal("SignatureDoesNotMatch")},
+           Case{403, refusal("RequestTimeTooSkewed")}, Case{403, refusal("InvalidAccessKeyId")},
+           Case{400, refusal("AuthorizationHeaderMalformed")},
+           // A token that S3 does not know is no reason to ask the source, and the credentials have not changed.
+           Case{400, refusal("InvalidToken")},
+           // The code of an expired token in a reply that is not one whole Error document with one Code.
+           Case{403, expired + "<Message>cut"}, Case{403, expired + "</Error>trailing"},
+           Case{403, expired + "<Code>AccessDenied</Code></Error>"}, Case{403, "<Code>ExpiredToken</Code>"},
+           Case{403, expired + "</Error>" + expired + "</Error>"},
+           // One whose fields are not all closed, in order and by their own names, or hold what is no text.
+           Case{403, expired + "<Message><b>cut</Message></Error>"}, Case{403, expired + "<Message>a</Massage></Error>"},
+           Case{403, expired + "<Message>a & b</Message></Error>"}, Case{403, expired + "<Message a=1>text</Message></Error>"},
+           Case{403, expired + "<Message><![CDATA[</Error>]]></Message></Error>"}, Case{403, expired + "<!-- --></Error>"},
+           Case{403, "<Error><Code>Expired<b/>Token</Code></Error>"}, Case{403, "<Errors><Code>ExpiredToken</Code></Errors>"},
+           // One with a reference that XML does not have without a DTD, or to what is no character, and one
+           // behind a processing instruction that is not the XML declaration.
+           Case{403, expired + "<Message>a&nbsp;b</Message></Error>"}, Case{403, expired + "<Message>a&#0;b</Message></Error>"},
+           Case{403, "<?xml-stylesheet href=\"a\"?>" + expired + "</Error>"},
+           // One that goes on past what is kept of a reply: by one byte of its own, and as a whole document that
+           // is padded up to there and followed by another.
+           Case{403, refusalOf("ExpiredToken", keptErrorBytes + 1)},
+           Case{403, expired + "</Error>" + std::string(keptErrorBytes - expired.size() - 8, ' ') + expired + "</Error>"},
+           // And in a whole one, under a status that does not refuse credentials.
+           Case{409, refusal("ExpiredToken")}}) {
+    SCOPED_TRACE(std::to_string(status) + ' ' + body);
+    proxy.next({.method = "GET"}, S3FaultProxy::RESPONSE, status, body);
+    EXPECT_EQ(Kind::CONFIGURATION, ask());
+    EXPECT_EQ(++sent, proxy.requests());
+  }
+  // A HEAD is refused without a body, so without a code.
+  proxy.next({.method = "HEAD"}, S3FaultProxy::RESPONSE, 403, refusal("ExpiredToken"));
+  EXPECT_EQ(Kind::CONFIGURATION, failed([&] { store->probe("sample"); }));
+  EXPECT_EQ(++sent, proxy.requests());
+  // Keys that never change have nothing to fetch.
+  S3ObjectStore fixed(options, s3FixedCredentials({"AKIDGEN4", "synthetic-secret-4", "synthetic-token-4"}));
+  proxy.next({.method = "GET"}, S3FaultProxy::RESPONSE, 403, refusal("ExpiredToken"));
+  EXPECT_EQ(Kind::CONFIGURATION, failed([&] { fixed.getWhole("sample", 16); }));
+  EXPECT_EQ(++sent, proxy.requests());
+  EXPECT_EQ(0u, fixed.stats().authReplays);
+
+  EXPECT_EQ(std::nullopt, get());
+  EXPECT_EQ(signer(1), lastSigner());
+  auto stats = store->stats();
+  EXPECT_EQ(0u, stats.authReplays);
+  EXPECT_EQ(0u, stats.credentialRejections);
+  EXPECT_EQ(1u, stats.credentialFetches);
+  EXPECT_EQ(1u, endpoint.requests().size());
+  EXPECT_EQ(0u, log.count("S3 rejected the credentials"));
+}
+
+// The reply to a request comes in after the credentials that signed it were replaced.
+TEST_F(S3RefreshTest, ALateRejectionOfReplacedCredentialsFetchesNothing) {
+  open();
+  int current = 1;
+  for (auto [status, code] : {std::pair{403u, "ExpiredToken"}, std::pair{400u, "InvalidToken"}}) {
+    SCOPED_TRACE(code);
+    proxy.next({.method = "GET"}, S3FaultProxy::DELAY, status, refusal(code));
+    auto late = getLater();
+    ASSERT_TRUE(poll([&] { return proxy.pausedRequests() == (size_t)current; }));
+    endpoint.always(renewed(current + 1, 116min));
+    clock.advance(56min);
+    ASSERT_TRUE(poll([&] { return generation() == (uint64_t)current + 1; }));
+    proxy.releaseDelayed();
+    EXPECT_EQ(std::nullopt, late.get());
+    auto trace = proxy.trace();
+    ASSERT_EQ(2u * current, trace.size());
+    EXPECT_EQ(signer(current), trace[trace.size() - 2].signer);
+    EXPECT_EQ(status, trace[trace.size() - 2].injectedStatus);
+    EXPECT_EQ(signer(current + 1), trace.back().signer);
+    ++current;
+    EXPECT_EQ(current - 1, (int)store->stats().authReplays);
+  }
+  // The replacement was not withdrawn, and the source was asked for the two renewals alone.
+  std::this_thread::sleep_for(100ms);
+  EXPECT_EQ(3u, generation());
+  auto stats = store->stats();
+  EXPECT_EQ(3u, stats.credentialFetches);
+  EXPECT_EQ(0u, stats.credentialRejections);
+  EXPECT_EQ(3u, endpoint.requests().size());
+  EXPECT_EQ(0u, log.count("S3 rejected the credentials"));
+}
+
+TEST_F(S3RefreshTest, EveryRequestOfARejectedGenerationIsSentAgainAfterOneFetch) {
+  open();
+  for (int i = 0; i < 6; ++i) proxy.next({.ranged = false}, S3FaultProxy::DELAY, 403, refusal("ExpiredToken"));
+  for (int i = 0; i < 2; ++i) proxy.next({.ranged = true}, S3FaultProxy::DELAY, 400, refusal("ExpiredToken"));
+  std::vector<std::future<std::optional<Kind>>> readers;
+  for (int reader = 0; reader < 6; ++reader) readers.push_back(getLater());
+  std::array<std::array<char, 6>, 2> pages = {};
+  // The ranged reads write into the pages. If the test leaves early, every request is ended before those go.
+  // The store itself stays for the readers that still hold it, until TearDown.
+  auto drain = scope_guard([&] {
+    endpoint.release();
+    proxy.releaseDelayed();
+    store->shutdown();
+  });
+  std::vector<std::future<std::exception_ptr>> ranges;
+  for (auto& page : pages) ranges.push_back(read(page.data()));
+  ASSERT_TRUE(poll([&] { return proxy.pausedRequests() == 8; }));
+  // The fetch that the first rejection asks for is held at the endpoint while the other seven come in.
+  endpoint.always(renewed(2, 60min, true));
+  proxy.releaseDelayed();
+  ASSERT_TRUE(poll([&] { return store->stats().credentialWaiters == 8; }));
+  readers.push_back(getLater());  // A request that comes now waits with them.
+  ASSERT_TRUE(poll([&] { return store->stats().credentialWaiters == 9; }));
+  // They wait for a round. Its fetch may not have reached the endpoint yet, and only a reply that is held
+  // there can be released.
+  ASSERT_TRUE(poll([&] { return endpoint.held() == 1; }));
+  EXPECT_EQ(2u, endpoint.requests().size());
+  EXPECT_EQ(8u, proxy.requests());
+  EXPECT_EQ(nullptr, provider->credentials());
+  endpoint.release();
+  for (auto& reader : readers) EXPECT_EQ(std::nullopt, reader.get());
+  for (auto& range : ranges) EXPECT_FALSE(range.get());
+  for (auto& page : pages) EXPECT_EQ("cdefgh", std::string_view(page.data(), page.size()));
+  auto stats = store->stats();
+  EXPECT_EQ(2u, stats.credentialFetches);
+  EXPECT_EQ(1u, stats.credentialRejections);
+  EXPECT_EQ(8u, stats.authReplays);
+  EXPECT_EQ(0u, stats.credentialWaiters);
+  EXPECT_EQ(2u, endpoint.requests().size());
+  auto trace = proxy.trace();
+  ASSERT_EQ(17u, trace.size());
+  for (size_t i = 0; i < trace.size(); ++i) EXPECT_EQ(signer(i < 8 ? 1 : 2), trace[i].signer) << i;
+  EXPECT_EQ(1u, log.count("S3 rejected the credentials as expired"));
+}
+
+TEST_F(S3RefreshTest, ARejectedWriteWaitsNoLongerThanItsOwnDeadline) {
+  options.uploadTimeout = 1s;
+  open();
+  endpoint.always(renewed(2, 60min, true));
+  proxy.next({.method = "PUT"}, S3FaultProxy::RESPONSE, 403, refusal("ExpiredToken"));
+  auto began = std::chrono::steady_clock::now();
+  // S3 refused the write outright, so nothing of it may have applied: it ends as an error, not as unknown.
+  EXPECT_EQ(Kind::RETRY_EXHAUSTED, failed([&] { store->put("sample", payload("data"), ObjectStore::Condition::createOnly()); }));
+  auto took = std::chrono::steady_clock::now() - began;
+  EXPECT_GE(took, 900ms);
+  EXPECT_LT(took, 4s);
+  ASSERT_EQ(1u, failures.size());
+  EXPECT_TRUE(failures.back().contains("request deadline expired while waiting for credentials")) << failures.back();
+  EXPECT_EQ(1u, proxy.requests());
+  EXPECT_EQ(1u, endpoint.held());
+  // The fetch that it waited for serves whoever comes next.
+  endpoint.release();
+  ASSERT_TRUE(poll([&] { return generation() == 2; }));
+  EXPECT_EQ(std::nullopt, get());
+  EXPECT_EQ(signer(2), lastSigner());
+  EXPECT_EQ(2u, endpoint.requests().size());
+}
+
+TEST_F(S3RefreshTest, WithOneAttemptARejectionEndsTheRequestAndStillRenews) {
+  options.maxAttempts = 1;
+  open();
+  endpoint.always(renewed(2));
+  proxy.next({.method = "GET"}, S3FaultProxy::RESPONSE, 403, refusal("ExpiredToken"));
+  EXPECT_EQ(Kind::RETRY_EXHAUSTED, ask());
+  EXPECT_TRUE(failures.back().contains("403 ExpiredToken: retry budget exhausted")) << failures.back();
+  EXPECT_EQ(1u, proxy.requests());
+  EXPECT_EQ(0u, store->stats().authReplays);
+  ASSERT_TRUE(poll([&] { return generation() == 2; }));
+  EXPECT_EQ(std::nullopt, get());
+  EXPECT_EQ(signer(2), lastSigner());
+  EXPECT_EQ(2u, endpoint.requests().size());
+  EXPECT_EQ(2u, proxy.requests());
+}
+
+TEST_F(S3RefreshTest, ARequestRejectedTwiceEndsAndTheNextFetchIsHeldBack) {
+  open();
+  // Each replacement has under a minute of use left, so that its own renewal is due within a second of it.
+  for (int number = 2; number <= 4; ++number) endpoint.next(renewed(number, 80s));
+  endpoint.always(renewed(5));
+  for (int i = 0; i < 4; ++i) proxy.next({.method = "GET"}, S3FaultProxy::RESPONSE, 403, refusal("ExpiredToken"));
+  auto began = std::chrono::steady_clock::now();
+  EXPECT_EQ(Kind::CONFIGURATION, ask());
+  EXPECT_TRUE(failures.back().contains("403 ExpiredToken: rejected again with renewed credentials")) << failures.back();
+  auto trace = proxy.trace();
+  ASSERT_EQ(2u, trace.size());
+  EXPECT_EQ(signer(1), trace[0].signer);
+  EXPECT_EQ(signer(2), trace[1].signer);
+  EXPECT_EQ(1u, store->stats().authReplays);
+  // The second keys are withdrawn as the first were. Nothing that S3 took lies between the two rejections, so
+  // the source is not asked at once, and a request waits for that fetch: half a second at least. It is
+  // rejected with the third keys, waits a second at least for the fourth, and is rejected with those.
+  EXPECT_EQ(Kind::CONFIGURATION, ask());
+  EXPECT_GE(std::chrono::steady_clock::now() - began, 1500ms);
+  trace = proxy.trace();
+  ASSERT_EQ(4u, trace.size());
+  EXPECT_EQ(signer(3), trace[2].signer);
+  EXPECT_EQ(signer(4), trace[3].signer);
+  // The fourth rejection holds the fetch back by two seconds at least, which the short life of the keys
+  // does not cut: with 1200 ms of them gone, the source has not been asked.
+  ASSERT_TRUE(poll([&] { return log.count("as it did the ones before; the next fetch waits") == 3; }));
+  EXPECT_EQ(4u, store->stats().credentialRejections);
+  clock.advance(1200ms);
+  std::this_thread::sleep_for(150ms);
+  EXPECT_EQ(4u, endpoint.requests().size());
+  EXPECT_EQ(nullptr, provider->credentials());
+  clock.advance(3s);
+  EXPECT_EQ(std::nullopt, get());
+  EXPECT_EQ(signer(5), lastSigner());
+  EXPECT_EQ(5u, store->stats().credentialFetches);
+  EXPECT_EQ(5u, endpoint.requests().size());
+  EXPECT_EQ(2u, store->stats().authReplays);
+
+  // That request was taken, which ends the run: the next rejection is fetched for at once.
+  endpoint.always(renewed(6));
+  proxy.next({.method = "GET"}, S3FaultProxy::RESPONSE, 403, refusal("ExpiredToken"));
+  EXPECT_EQ(std::nullopt, get());
+  EXPECT_EQ(signer(6), lastSigner());
+  EXPECT_EQ(3u, log.count("the next fetch waits"));
+  EXPECT_EQ(2u, log.count("S3 rejected the credentials as expired; they are fetched again"));
+  EXPECT_EQ(3u, store->stats().authReplays);
+}
+
+// The source is failing, and its next fetch is seconds away, when S3 rejects the keys in use.
+TEST_F(S3RefreshTest, ARejectionDoesNotGetPastAnOutageOfTheSource) {
+  open();
+  endpoint.always({503});
+  clock.advance(56min);
+  // Four fetches fail in a row, each within the 1, 2 and 4 seconds that the one before leaves. The fifth is
+  // four seconds or more after the fourth.
+  for (uint64_t failed = 1; failed <= 4; ++failed) {
+    ASSERT_TRUE(poll([&] { return store->stats().credentialFailures == failed; }));
+    if (failed < 4) clock.advance(1s * (1 << (failed - 1)));
+  }
+  auto asked = endpoint.requests().size();
+  endpoint.always(renewed(2));
+  proxy.next({.method = "GET"}, S3FaultProxy::RESPONSE, 403, refusal("ExpiredToken"));
+  auto request = getLater();
+  ASSERT_TRUE(poll([&] { return log.count("S3 rejected the credentials as expired; the next fetch waits") == 1; }));
+  EXPECT_EQ(0u, log.count("they are fetched again"));
+  std::this_thread::sleep_for(200ms);
+  EXPECT_EQ(asked, endpoint.requests().size());
+  EXPECT_EQ(1u, store->stats().credentialWaiters);
+  EXPECT_EQ(1u, proxy.requests());
+  clock.advance(8s);
+  EXPECT_EQ(std::nullopt, request.get());
+  EXPECT_EQ(signer(2), lastSigner());
+  EXPECT_EQ(asked + 1, endpoint.requests().size());
+  EXPECT_EQ(1u, store->stats().credentialRejections);
+  EXPECT_EQ(1u, store->stats().authReplays);
+}
+
+// The worker has published credentials and has not yet ended the round whose fetch brought them. A request
+// that signs with them and is rejected needs a fetch that starts after them, not the end of that round.
+TEST_F(S3RefreshTest, ARejectionOfCredentialsWhoseRoundIsStillEndingWaitsForTheNextFetch) {
+  open();
+  endpoint.always({503});
+  clock.advance(61min);
+  ASSERT_TRUE(poll([&] { return log.count("expired without a replacement") == 1; }));
+  // The recovery is logged after the second keys are published and before their round ends.
+  log.holdAt("renewed after");
+  endpoint.always(renewed(2));
+  ASSERT_TRUE(poll([&] { return log.holding(); }));
+  ASSERT_EQ(2u, generation());
+  auto fetched = endpoint.requests().size();
+  endpoint.always(renewed(3));
+  proxy.next({.method = "GET"}, S3FaultProxy::RESPONSE, 403, refusal("ExpiredToken"));
+  auto request = getLater();
+  auto release = scope_guard([&] { log.release(); });  // Before `request` is destroyed, which waits for the worker.
+  ASSERT_TRUE(poll([&] { return store->stats().credentialWaiters == 1; }));
+  EXPECT_EQ(1u, proxy.requests());
+  EXPECT_EQ(fetched, endpoint.requests().size());
+  log.release();
+  EXPECT_EQ(std::nullopt, request.get());
+  EXPECT_TRUE(failures.empty());
+  auto trace = proxy.trace();
+  ASSERT_EQ(2u, trace.size());
+  EXPECT_EQ(signer(2), trace[0].signer);
+  EXPECT_EQ(signer(3), trace[1].signer);
+  EXPECT_EQ(fetched + 1, endpoint.requests().size());
+  EXPECT_EQ(1u, store->stats().authReplays);
+  EXPECT_EQ(1u, store->stats().credentialRejections);
+}
+
+// A fetch is already under way when S3 rejects the keys in use. The rejected request joins it.
+TEST_F(S3RefreshTest, ARejectionDuringAFetchIsAnsweredByThatFetch) {
+  open();
+  // The fetch brings other keys: the request is sent again with them. They had replaced the rejected ones
+  // before the worker looked, so there was nothing to withdraw, count or log.
+  endpoint.always({200, session(2, clock.utc() + 176min), true});
+  clock.advance(56min);
+  ASSERT_TRUE(poll([&] { return endpoint.held() == 1; }));
+  proxy.next({.method = "GET"}, S3FaultProxy::RESPONSE, 403, refusal("ExpiredToken"));
+  auto replayed = getLater();
+  ASSERT_TRUE(poll([&] { return store->stats().credentialWaiters == 1; }));
+  EXPECT_EQ(2u, endpoint.requests().size());
+  endpoint.release();
+  EXPECT_EQ(std::nullopt, replayed.get());
+  auto trace = proxy.trace();
+  ASSERT_EQ(2u, trace.size());
+  EXPECT_EQ(signer(1), trace[0].signer);
+  EXPECT_EQ(signer(2), trace[1].signer);
+  EXPECT_EQ(1u, store->stats().authReplays);
+  EXPECT_EQ(0u, store->stats().credentialRejections);
+  EXPECT_EQ(0u, log.count("S3 rejected the credentials"));
+  EXPECT_EQ(2u, endpoint.requests().size());
+
+  // The fetch brings the rejected keys again, with a later expiry: that round has nothing for the request,
+  // which ends without having been sent a second time.
+  endpoint.always({200, session(2, clock.utc() + 300min), true});
+  clock.advance(116min);
+  ASSERT_TRUE(poll([&] { return endpoint.held() == 1; }));
+  proxy.next({.method = "GET"}, S3FaultProxy::RESPONSE, 403, refusal("ExpiredToken"));
+  auto ended = getLater();
+  ASSERT_TRUE(poll([&] { return store->stats().credentialWaiters == 1; }));
+  endpoint.always(renewed(3));
+  endpoint.release();
+  EXPECT_EQ(Kind::RETRY_EXHAUSTED, ended.get());
+  EXPECT_TRUE(failures.back().contains("S3 rejected the ones in use as expired")) << failures.back();
+  EXPECT_EQ(3u, proxy.requests());
+  EXPECT_EQ(2u, store->stats().authReplays);
+  // The keys stay withdrawn until the source hands out others.
+  ASSERT_TRUE(poll([&] { return generation() == 3; }));
+  EXPECT_EQ(1u, store->stats().credentialRejections);
+  EXPECT_EQ(std::nullopt, get());
+  EXPECT_EQ(signer(3), lastSigner());
+}
+
+// Generations count changes of the keys, not keys: a source that goes back to keys it handed out before
+// starts a new one, and what S3 said of the old one does not apply to it.
+TEST_F(S3RefreshTest, ASourceThatReturnsToEarlierKeysStartsANewGeneration) {
+  open();
+  endpoint.always({200, session(2, clock.utc() + 176min)});
+  clock.advance(56min);
+  ASSERT_TRUE(poll([&] { return generation() == 2; }));
+  endpoint.always({200, session(1, clock.utc() + 300min)});
+  clock.advance(116min);
+  ASSERT_TRUE(poll([&] { return generation() == 3; }));
+  EXPECT_EQ(std::nullopt, get());
+  EXPECT_EQ(signer(1), lastSigner());
+  // A late rejection of the first generation, which had the same keys.
+  provider->rejected(1);
+  std::this_thread::sleep_for(50ms);
+  EXPECT_EQ(3u, generation());
+  EXPECT_EQ(std::nullopt, get());
+  EXPECT_EQ(0u, store->stats().credentialRejections);
+  EXPECT_EQ(3u, endpoint.requests().size());
+}
+
+// The reply that asked for the replay does not describe an end that comes before the replay is sent.
+TEST_F(S3RefreshTest, AWriteCancelledBeforeItsReplayIsSentForgetsTheRejection) {
+  open({}, true);
+  endpoint.always(renewed(2));
+  proxy.next({.method = "PUT", .attempt = 1}, S3FaultProxy::CLOSE_BEFORE_REPLY);
+  proxy.next({.method = "PUT", .attempt = 2}, S3FaultProxy::RESPONSE, 403, refusal("ExpiredToken"));
+  gate->close(GatedCredentials::AFTER_A_REJECTION);
+  std::stop_source stop;
+  auto write = std::async(std::launch::async, [&] {
+    return store->put("sample", payload("payload"), ObjectStore::Condition::createOnly(), stop.get_token());
+  });
+  // Before `write` is destroyed, which waits for the reactor.
+  auto release = scope_guard([&] {
+    stop.request_stop();
+    gate->open();
+  });
+  // The reactor stands in the rejection. The cancellation is the first thing it finds when it goes on.
+  ASSERT_TRUE(poll([&] { return gate->holdsTheReactor(); }));
+  stop.request_stop();
+  gate->open();
+  auto written = write.get();
+  EXPECT_EQ(ObjectStore::Outcome::UNKNOWN, written.outcome);
+  ASSERT_TRUE(written.firstAmbiguous && written.lastFailure) << written.diagnostic();
+  EXPECT_EQ(Kind::RETRY_EXHAUSTED, written.firstAmbiguous->kind);
+  EXPECT_EQ(0u, written.firstAmbiguous->status);
+  EXPECT_EQ(Kind::CANCELLED, written.lastFailure->kind);
+  EXPECT_EQ(0u, written.lastFailure->status);
+  EXPECT_EQ("", written.lastFailure->code);
+  EXPECT_EQ("", written.lastFailure->ids);
+  EXPECT_EQ(2u, proxy.requests());
+}
+
+TEST_F(S3RefreshTest, AnExpiredTokenAddsNoDoubtToAWriteAndRemovesNone) {
+  open();
+  endpoint.next(renewed(2));
+  endpoint.always(renewed(3));
+  auto put = [&](std::string_view key) { return store->put(key, payload("payload"), ObjectStore::Condition::createOnly()); };
+  auto puts = [&](std::string_view key) {
+    auto trace = proxy.trace();
+    std::erase_if(trace, [&](const auto& request) { return request.method != "PUT" || !request.path.ends_with(key); });
+    return trace;
+  };
+  auto condition = "<Error><Code>PreconditionFailed</Code></Error>";
+  // Refused outright, then refused by its condition: the object was there before, and nothing is in doubt.
+  proxy.next({.method = "PUT", .attempt = 1}, S3FaultProxy::RESPONSE, 403, refusal("ExpiredToken"));
+  proxy.next({.method = "PUT", .attempt = 2}, S3FaultProxy::RESPONSE, 412, condition);
+  auto refused = put("plain");
+  EXPECT_EQ(ObjectStore::Outcome::REFUSED, refused.outcome) << refused.diagnostic();
+  EXPECT_FALSE(refused.firstAmbiguous);
+  EXPECT_EQ(std::nullopt, get());  // S3 took a request of the second keys.
+
+  // An attempt whose reply was lost, then the expired token, then the same refusal: the first attempt may be
+  // what put the object there.
+  proxy.next({.method = "PUT", .attempt = 1}, S3FaultProxy::CLOSE_BEFORE_REPLY);
+  proxy.next({.method = "PUT", .attempt = 2}, S3FaultProxy::RESPONSE, 400, refusal("ExpiredToken"));
+  proxy.next({.method = "PUT", .attempt = 3}, S3FaultProxy::RESPONSE, 412, condition);
+  auto unknown = put("lost");
+  EXPECT_EQ(ObjectStore::Outcome::UNKNOWN, unknown.outcome);
+  ASSERT_TRUE(unknown.firstAmbiguous && unknown.lastFailure) << unknown.diagnostic();
+  EXPECT_EQ(Kind::RETRY_EXHAUSTED, unknown.firstAmbiguous->kind);
+  EXPECT_EQ(0u, unknown.firstAmbiguous->status);
+  EXPECT_EQ(Kind::VERSION_CHANGED, unknown.lastFailure->kind);
+  EXPECT_EQ(412u, unknown.lastFailure->status);
+  EXPECT_EQ("PreconditionFailed", unknown.lastFailure->code);
+  // Every attempt carried the same bytes, and the last one the third keys.
+  auto sent = puts("lost");
+  ASSERT_EQ(3u, sent.size());
+  for (const auto& request : sent) {
+    EXPECT_EQ(sent[0].bodyCrc, request.bodyCrc);
+    EXPECT_EQ(7u, request.length);
+  }
+  EXPECT_EQ(signer(2), sent[1].signer);
+  EXPECT_EQ(signer(3), sent[2].signer);
+  EXPECT_EQ(2u, store->stats().authReplays);
+  EXPECT_EQ(3u, store->stats().credentialFetches);
+}
+
+// The upload of one file as the writer makes it. A part is rejected first, and then the reply to Complete is
+// lost, its replay is rejected, and the replay of that is told that the upload is gone.
+TEST_F(S3RefreshTest, ALostCompleteThenAnExpiredTokenThenNoSuchUploadStillAllowsAFreshOutput) {
+  options.uploadTimeout = 8s;
+  open();
+  endpoint.next(renewed(2));
+  endpoint.always(renewed(3));
+  auto tagged = S3FaultProxy::Headers{{"ETag", "\"part\""}};
+  S3FaultProxy::Match complete{.method = "POST", .uploads = false, .attempt = 1};
+  proxy.next({.method = "POST", .uploads = true}, S3FaultProxy::RESPONSE, 200,
+             "<InitiateMultipartUploadResult><UploadId>upload-1</UploadId></InitiateMultipartUploadResult>");
+  proxy.next({.method = "PUT", .partNumber = 1, .attempt = 1}, S3FaultProxy::RESPONSE, 400, refusal("ExpiredToken"));
+  for (int part = 0; part < 3; ++part) proxy.next({.method = "PUT"}, S3FaultProxy::RESPONSE, 200, "", tagged);
+  proxy.next(complete, S3FaultProxy::CLOSE_BEFORE_REPLY);
+  complete.attempt = 2;
+  proxy.next(complete, S3FaultProxy::RESPONSE, 403, refusal("ExpiredToken"));
+  complete.attempt = 3;
+  proxy.next(complete, S3FaultProxy::RESPONSE, 404, "<Error><Code>NoSuchUpload</Code></Error>");
+  proxy.next({.method = "HEAD"}, S3FaultProxy::RESPONSE, 404);    // The proof read finds no object.
+  proxy.next({.method = "DELETE"}, S3FaultProxy::RESPONSE, 204);  // The abort.
+  std::string data = std::string(objectSinglePutBytes, 'a') + "second part";
+  try {
+    auto session = createObject(*store, "sample", UploadLane::BULK);
+    bucket_test::appendUpload(session, data);
+    session.seal();
+    session.finish();
+    ADD_FAILURE() << "expected an unknown outcome";
+  } catch (const PublicationOutcomeUnknown& e) {
+    std::string_view text = e.what();
+    EXPECT_EQ(FileIOException::Retry::FRESH_OUTPUT, e.retry) << text;
+    EXPECT_TRUE(text.contains("(last: configuration failure HTTP 404 NoSuchUpload)")) << text;
+    EXPECT_TRUE(text.ends_with(" proof=absent")) << text;
+    expectRedacted(text, endpoint);
+  }
+  auto trace = proxy.trace();
+  auto sent = [&](std::string_view method, uint32_t part) {
+    auto found = trace;
+    std::erase_if(found, [&](const auto& request) {
+      return request.method != method || request.partNumber != part || request.uploads || request.uploadId != "upload-1";
+    });
+    return found;
+  };
+  // The part went twice with the same bytes, under the first keys and then the second.
+  auto parts = sent("PUT", 1);
+  ASSERT_EQ(2u, parts.size());
+  EXPECT_EQ(400u, parts[0].injectedStatus);
+  EXPECT_EQ(parts[0].bodyCrc, parts[1].bodyCrc);
+  EXPECT_EQ(parts[0].length, parts[1].length);
+  EXPECT_GE(parts[0].length, ObjectStore::minPartBytes);
+  EXPECT_EQ(signer(1), parts[0].signer);
+  EXPECT_EQ(signer(2), parts[1].signer);
+  // So did Complete, three times: twice under the second keys and once under the third.
+  auto completes = sent("POST", 0);
+  ASSERT_EQ(3u, completes.size());
+  for (const auto& request : completes) EXPECT_EQ(completes[0].bodyCrc, request.bodyCrc);
+  EXPECT_EQ(signer(2), completes[1].signer);
+  EXPECT_EQ(signer(3), completes[2].signer);
+  EXPECT_EQ(2u, store->stats().authReplays);
+  EXPECT_EQ(3u, store->stats().credentialFetches);
+  EXPECT_EQ(3u, endpoint.requests().size());
+}
+
+TEST_F(S3RefreshTest, AnExpiredTokenInsideACompleteReplyRemovesOnlyThatAttemptsDoubt) {
+  open();
+  endpoint.next(renewed(2));
+  endpoint.next(renewed(3));
+  endpoint.always(renewed(4));
+  auto tagged = S3FaultProxy::Headers{{"ETag", "\"part\""}};
+  struct Answer {
+    S3FaultProxy::Fault fault;
+    std::string body;
+    unsigned status = 200;
+  };
+  auto complete = [&](std::string_view key, std::initializer_list<Answer> replies) {
+    proxy.next({.method = "POST", .uploads = true}, S3FaultProxy::RESPONSE, 200,
+               "<InitiateMultipartUploadResult><UploadId>upload-1</UploadId></InitiateMultipartUploadResult>");
+    proxy.next({.method = "PUT", .partNumber = 1}, S3FaultProxy::RESPONSE, 200, "", tagged);
+    size_t attempt = 0;
+    for (const auto& [fault, body, status] : replies) {
+      proxy.next({.method = "POST", .uploads = false, .attempt = ++attempt}, fault, fault == S3FaultProxy::RESPONSE ? status : 0, body);
+    }
+    auto upload = store->beginUpload(key);
+    std::vector<ObjectStore::Part> parts = {store->putPart(upload, 1, payload("part"))};
+    return store->completeUpload(upload, parts, {4, Crc64Nvme::digest(payload("part"))});
+  };
+  // The document refuses the attempt whose 200 carried it, and the replay applies: nothing is left in doubt.
+  auto applied = complete("plain", {{S3FaultProxy::RESPONSE, refusal("ExpiredToken")},
+      {S3FaultProxy::RESPONSE, "<CompleteMultipartUploadResult><ETag>\"whole\"</ETag></CompleteMultipartUploadResult>"}});
+  EXPECT_EQ(ObjectStore::Outcome::APPLIED, applied.outcome) << applied.diagnostic();
+  EXPECT_FALSE(applied.firstAmbiguous);
+  EXPECT_EQ("\"whole\"", applied.version);
+  EXPECT_EQ(signer(2), lastSigner());
+  // After an attempt that went unanswered, the same document removes no doubt, and neither does the replay.
+  auto unknown = complete("lost", {{S3FaultProxy::CLOSE_BEFORE_REPLY, ""}, {S3FaultProxy::RESPONSE, refusal("ExpiredToken")},
+      {S3FaultProxy::RESPONSE, "<Error><Code>NoSuchUpload</Code></Error>"}});
+  EXPECT_EQ(ObjectStore::Outcome::UNKNOWN, unknown.outcome);
+  ASSERT_TRUE(unknown.firstAmbiguous && unknown.lastFailure) << unknown.diagnostic();
+  EXPECT_EQ(Kind::RETRY_EXHAUSTED, unknown.firstAmbiguous->kind);
+  EXPECT_EQ(0u, unknown.firstAmbiguous->status);
+  EXPECT_EQ(" (last: configuration failure HTTP 200 NoSuchUpload)", unknown.diagnostic().substr(unknown.diagnostic().find(" (last")));
+  EXPECT_EQ(signer(3), lastSigner());
+  EXPECT_EQ(2u, store->stats().authReplays);
+  // The document, and then a refusal by the condition: the mark that the 200 came with is gone, so nothing
+  // of this upload can have applied.
+  auto refused = complete("refused", {{S3FaultProxy::RESPONSE, refusal("ExpiredToken")},
+      {S3FaultProxy::RESPONSE, "<Error><Code>PreconditionFailed</Code></Error>", 412}});
+  EXPECT_EQ(ObjectStore::Outcome::REFUSED, refused.outcome) << refused.diagnostic();
+  EXPECT_FALSE(refused.firstAmbiguous);
+  EXPECT_EQ(signer(4), lastSigner());
+  EXPECT_EQ(3u, store->stats().authReplays);
+  // A 200 whose document is damaged inside a field, or is not XML that needs no DTD, refuses nothing: the
+  // mark stays, the request is not sent again, and the source is not asked.
+  auto sent = proxy.requests();
+  auto field = [](std::string_view code, std::string_view message) {
+    return "<Error><Code>" + std::string(code) + "</Code><Message>" + std::string(message) + "</Message></Error>";
+  };
+  auto whole = field("ExpiredToken", "text");
+  int number = 0;
+  for (const auto& document : {
+           field("ExpiredToken", "<b>cut"), field("PreconditionFailed", "<b>cut"), field("AccessDenied", "<b>cut"),
+           field("ExpiredToken", "a&#0;b"), field("ExpiredToken", "a&#xD800;b"), field("ExpiredToken", "a&#x110000;b"),
+           field("ExpiredToken", "a&nbsp;b"), field("ExpiredToken", std::string_view("a\0b", 3)),
+           "<?xml-stylesheet href=\"a\"?>" + whole, "<?xml version=\"1.0\" kind=\"other\"?>" + whole,
+           "<?xml encoding=\"UTF-8\"?>" + whole, "<?xml version=\"2.0\"?>" + whole}) {
+    SCOPED_TRACE(document);
+    auto damaged = complete("damaged-" + std::to_string(++number), {{S3FaultProxy::RESPONSE, document}});
+    EXPECT_EQ(ObjectStore::Outcome::UNKNOWN, damaged.outcome);
+    ASSERT_TRUE(damaged.firstAmbiguous && damaged.lastFailure) << damaged.diagnostic();
+    EXPECT_EQ(Kind::DAMAGED, damaged.firstAmbiguous->kind);
+    EXPECT_EQ(200u, damaged.firstAmbiguous->status);
+    EXPECT_EQ(Kind::DAMAGED, damaged.lastFailure->kind);
+    EXPECT_EQ(sent += 3, proxy.requests());
+  }
+  EXPECT_EQ(3u, store->stats().authReplays);
+  EXPECT_EQ(3u, store->stats().credentialRejections);
+  EXPECT_EQ(4u, endpoint.requests().size());
+  EXPECT_EQ(4u, generation());
+}
+
+TEST_F(S3RefreshTest, KeysThatS3RejectedStayWithdrawnUntilTheSourceHandsOutOthers) {
+  open();
+  // The source repeats the keys that S3 has just rejected. That is no repair.
+  proxy.next({.method = "GET"}, S3FaultProxy::RESPONSE, 403, refusal("ExpiredToken"));
+  EXPECT_EQ(Kind::RETRY_EXHAUSTED, ask());
+  EXPECT_TRUE(failures.back().contains("S3 rejected the ones in use as expired, and the last fetch produced no others")) << failures.back();
+  EXPECT_EQ(1u, proxy.requests());
+  EXPECT_EQ(nullptr, provider->credentials());
+  auto stats = store->stats();
+  EXPECT_EQ(0u, stats.credentialSeconds);
+  EXPECT_EQ(1u, stats.credentialRejections);
+  EXPECT_EQ(1u, stats.authReplays);
+  EXPECT_GE(stats.credentialUnchanged, 1u);
+  EXPECT_EQ(0u, stats.credentialFailures);
+  // Nor is a later expiry for the same keys: two rounds on, at least one of which read it, they stay withdrawn.
+  endpoint.always(renewed(1, 180min));
+  ASSERT_TRUE(poll([&] { return store->stats().credentialUnchanged >= stats.credentialUnchanged + 2; }));
+  EXPECT_EQ(nullptr, provider->credentials());
+  EXPECT_EQ(0u, store->stats().credentialSeconds);
+  EXPECT_EQ(Kind::RETRY_EXHAUSTED, get());
+  EXPECT_TRUE(failures.back().contains("the last fetch produced none to use")) << failures.back();
+  // A source that refuses meanwhile is reported as that.
+  endpoint.always({403});
+  ASSERT_TRUE(poll([&] { return store->stats().credentialFailures >= 2; }));
+  EXPECT_EQ(Kind::CONFIGURATION, get());
+  EXPECT_EQ(1u, proxy.requests());
+  // Other keys end it.
+  endpoint.always(renewed(2));
+  ASSERT_TRUE(poll([&] { return generation() == 2; }));
+  EXPECT_EQ(std::nullopt, get());
+  EXPECT_EQ(signer(2), lastSigner());
+  EXPECT_EQ(1u, store->stats().credentialRejections);
+  EXPECT_EQ(1u, log.count("S3 rejected the credentials as expired"));
+  EXPECT_EQ(0u, log.count("expired without a replacement"));
+}
+
+TEST_F(S3RefreshTest, ARejectedRequestEndsAsTheFetchItWaitedForDid) {
+  open();
+  struct Case {
+    unsigned status;
+    Kind kind;
+  };
+  int current = 1;
+  for (auto [status, kind] : {Case{503, Kind::RETRY_EXHAUSTED}, Case{403, Kind::CONFIGURATION}}) {
+    SCOPED_TRACE(status);
+    auto sent = proxy.requests();
+    endpoint.always({status});
+    proxy.next({.method = "GET"}, S3FaultProxy::RESPONSE, 403, refusal("ExpiredToken"));
+    EXPECT_EQ(kind, ask());
+    EXPECT_TRUE(failures.back().contains("S3 rejected the ones in use as expired")) << failures.back();
+    EXPECT_EQ(sent + 1, proxy.requests());  // The request was not sent again.
+    EXPECT_EQ(nullptr, provider->credentials());
+    // The store recovers by itself, and a request that S3 takes lets the next rejection fetch at once.
+    endpoint.always(renewed(++current));
+    ASSERT_TRUE(poll([&] { return generation() == (uint64_t)current; }));
+    EXPECT_EQ(std::nullopt, get());
+    EXPECT_EQ(signer(current), lastSigner());
+  }
+  EXPECT_EQ(2u, store->stats().authReplays);
+  EXPECT_EQ(2u, store->stats().credentialRejections);
+  EXPECT_EQ(0u, log.count("the next fetch waits"));
+}
+
+// A conditional write whose first reply, a 501, was cut short, whose retry met an expired token, and whose
+// credentials were then not renewed. Neither reply is what ended it.
+TEST_F(S3RefreshTest, ACut501BeforeARejectionIsNotWhatAFailedFetchReports) {
+  open();
+  auto script = [&] {
+    endpoint.always({403});
+    proxy.respond(501, "<Error><Code>NotImplemented</Code></Error>", {}, true);
+    proxy.next({.method = "PUT"}, S3FaultProxy::RESPONSE, 403, refusal("ExpiredToken"));
+  };
+  script();
+  EXPECT_EQ(" (first: retryable failure HTTP 501 Curl18) (last: configuration failure)",
+            store->put("sample", {}, ObjectStore::Condition::createOnly()).diagnostic());
+  EXPECT_EQ(2u, proxy.requests());
+
+  endpoint.always(renewed(2));
+  ASSERT_TRUE(poll([&] { return generation() == 2; }));
+  EXPECT_EQ(std::nullopt, get());
+  // The probe of a bucket's conditional writes reads the same result as undecided, not as a store without them.
+  script();
+  try {
+    proveObjectConditions(*store, "sample");
+    ADD_FAILURE() << "expected the probe to stay undecided";
+  } catch (const ObjectStoreError& error) { EXPECT_EQ(Kind::RETRY_EXHAUSTED, error.kind()) << error.what(); }
+  EXPECT_EQ(5u, proxy.requests());
+}
+
 struct Session {
   std::string access;
   std::string secret;
@@ -1051,42 +1811,108 @@ std::optional<Session> mintSession(const S3Options& options) {
   return session;
 }
 
-TEST_F(S3RefreshTest, AMultipartUploadCrossesARenewalOnAServerWithSessions) {
-  if (!bucket_test::versityConfigured() || !bucket_test::proxyOrigin()) GTEST_SKIP() << "no plain HTTP S3 test server";
-  auto server = bucket_test::testS3Options();
-  auto first = mintSession(server);
-  auto second = mintSession(server);
-  if (!first || !second) GTEST_SKIP() << "the S3 test server issues no sessions (start it as rustfs)";
-  ASSERT_TRUE(first->access != second->access);  // Compared without printing either.
-  S3ObjectStore origin(server);
-  S3FaultProxy wire(server.endpoint);
-  // The real access ids stay out of the trace: each session is traced under a label.
-  wire.labelSigner(first->access, "first session");
-  wire.labelSigner(second->access, "second session");
-  server.endpoint = wire.endpoint();
-  // The real sessions last fifteen minutes. The endpoint states the expiry that the test's clock will cross.
-  endpoint.always({200, Endpoint::credentials(first->access, first->secret, first->token, clock.utc() + 60min)});
-  provider = s3RefreshingCredentials(s3ContainerCredentials({.fullUri = endpoint.origin() + "/synthetic-path"}),
-                                     clock.tuning());
-  store = std::make_unique<S3ObjectStore>(server, provider);
-  auto key = "credentials-test-" + newUuid() + "/object";
+// The S3 test server behind a proxy of its own, and sessions of that server for the endpoint to hand out one
+// after the other. Skipped where no server issues sessions.
+class S3SessionTest : public S3RefreshTest {
+protected:
+  S3Options server;
+  std::vector<Session> sessions;
+  std::unique_ptr<S3ObjectStore> origin;  // The bucket as the fixture's root keys see it, for checks and cleanup.
+  std::unique_ptr<S3FaultProxy> wire;
+  std::string prefix = "credentials-test-" + newUuid() + '/';
+
+  void SetUp() override {
+    if (!bucket_test::versityConfigured() || !bucket_test::proxyOrigin()) GTEST_SKIP() << "no plain HTTP S3 test server";
+    server = bucket_test::testS3Options();
+    origin = std::make_unique<S3ObjectStore>(server);
+    wire = std::make_unique<S3FaultProxy>(server.endpoint);
+    for (int number = 1; number <= 5; ++number) {
+      auto session = mintSession(server);
+      if (!session) GTEST_SKIP() << "the S3 test server issues no sessions (start it as rustfs)";
+      // The real access ids stay out of the trace: each session is traced under a label.
+      wire->labelSigner(session->access, label(number));
+      sessions.push_back(std::move(*session));
+    }
+    server.endpoint = wire->endpoint();
+  }
+
+  void TearDown() override {
+    S3RefreshTest::TearDown();
+    auto text = log.text();
+    for (const auto& session : sessions) {
+      for (const auto* secret : {&session.access, &session.secret, &session.token}) EXPECT_FALSE(text.contains(*secret));
+    }
+    if (origin && !sessions.empty()) bucket_test::clean(*origin, prefix);
+  }
+
+  static std::string label(int number) { return "session " + std::to_string(number); }
+
+  // The real sessions last fifteen minutes. The endpoint states an expiry for the test's clock to cross.
+  Endpoint::Reply handOut(int number, std::chrono::minutes life = 60min) const {
+    const auto& session = sessions[number - 1];
+    return {200, Endpoint::credentials(session.access, session.secret, session.token, clock.utc() + life)};
+  }
+
+  std::shared_ptr<S3ObjectStore> openOnFirst() {
+    endpoint.always(handOut(1));
+    provider = s3RefreshingCredentials(s3ContainerCredentials({.fullUri = endpoint.origin() + "/synthetic-path"}),
+                                       clock.tuning());
+    return std::make_shared<S3ObjectStore>(server, provider);
+  }
+
+  // S3 calls the token of the next request that `match` selects expired, and the endpoint has session `next`.
+  void reject(S3FaultProxy::Match match, unsigned status, int next) {
+    endpoint.always(handOut(next));
+    wire->next(std::move(match), S3FaultProxy::RESPONSE, status, refusal("ExpiredToken"));
+  }
+
+  // The requests that the proxy answered itself, each with the request that repeated it: the same method,
+  // target and bytes, signed with the next session, and sent on to the server.
+  size_t expectRepeats(int firstSession = 1) {
+    auto trace = wire->trace();
+    size_t rejected = 0;
+    for (size_t i = 0; i < trace.size(); ++i) {
+      if (!trace[i].injectedStatus) continue;
+      auto same = [&](const auto& other) {
+        return other.method == trace[i].method && other.path == trace[i].path && other.uploadId == trace[i].uploadId &&
+            other.partNumber == trace[i].partNumber;
+      };
+      auto repeat = std::find_if(trace.begin() + i + 1, trace.end(), same);
+      EXPECT_EQ(label(firstSession + (int)rejected), trace[i].signer) << trace[i].method << ' ' << i;
+      if (repeat == trace.end()) {
+        ADD_FAILURE() << "no repeat of " << trace[i].method << ' ' << i;
+        continue;
+      }
+      EXPECT_EQ(label(firstSession + (int)rejected + 1), repeat->signer) << trace[i].method << ' ' << i;
+      EXPECT_EQ(trace[i].bodyCrc, repeat->bodyCrc) << trace[i].method << ' ' << i;
+      EXPECT_EQ(trace[i].length, repeat->length) << trace[i].method << ' ' << i;
+      EXPECT_EQ(0u, repeat->injectedStatus);
+      EXPECT_NE(0u, repeat->upstreamStatus);
+      ++rejected;
+    }
+    return rejected;
+  }
+};
+
+TEST_F(S3SessionTest, AMultipartUploadCrossesARenewal) {
+  auto store = openOnFirst();
+  auto key = prefix + "object";
   std::string one(ObjectStore::minPartBytes, 'a');
   std::string two = "second part";
-  auto bytes = [](std::string_view text) { return std::as_bytes(std::span(text)); };
   auto upload = store->beginUpload(key);
   bool completed = false;
   auto cleanup = scope_guard([&] {
-    try { completed ? origin.remove(key) : origin.abortUpload(upload); } catch (...) {}
+    try { if (!completed) origin->abortUpload(upload); } catch (...) {}
   });
-  std::vector<ObjectStore::Part> parts = {store->putPart(upload, 1, bytes(one))};
+  std::vector<ObjectStore::Part> parts = {store->putPart(upload, 1, payload(one))};
 
-  endpoint.always({200, Endpoint::credentials(second->access, second->secret, second->token, clock.utc() + 116min)});
+  endpoint.always(handOut(2, 116min));
   clock.advance(56min);
   ASSERT_TRUE(poll([&] { return generation() == 2; }));
-  parts.push_back(store->putPart(upload, 2, bytes(two)));
+  parts.push_back(store->putPart(upload, 2, payload(two)));
   Crc64Nvme crc;
-  crc.update(bytes(one));
-  crc.update(bytes(two));
+  crc.update(payload(one));
+  crc.update(payload(two));
   auto result = store->completeUpload(upload, parts, {one.size() + two.size(), crc.value()});
   EXPECT_EQ(ObjectStore::Outcome::APPLIED, result.outcome) << result.diagnostic();
   completed = true;
@@ -1096,19 +1922,120 @@ TEST_F(S3RefreshTest, AMultipartUploadCrossesARenewalOnAServerWithSessions) {
 
   // On the wire: the upload began and sent part one under the first session, and everything after the renewal
   // under the second. The exported root keys signed nothing for this store.
-  auto trace = wire.trace();
+  auto trace = wire->trace();
   ASSERT_EQ(5u, trace.size());
   for (size_t i = 0; i < trace.size(); ++i) {
-    EXPECT_EQ(i < 2 ? "first session" : "second session", trace[i].signer) << trace[i].method << ' ' << i;
+    EXPECT_EQ(label(i < 2 ? 1 : 2), trace[i].signer) << trace[i].method << ' ' << i;
     EXPECT_EQ(200u, trace[i].upstreamStatus) << trace[i].method << ' ' << i;
   }
   EXPECT_EQ(1u, trace[1].partNumber);
   EXPECT_EQ(2u, trace[2].partNumber);
   EXPECT_EQ("POST", trace[3].method);
   EXPECT_EQ(2u, store->stats().credentialFetches);
-  for (const auto& secret : {first->access, first->secret, first->token, second->access, second->secret, second->token}) {
-    EXPECT_FALSE(log.text().contains(secret));
+}
+
+// The server itself judges each repeated request: the bytes of a part against its checksum, the completion
+// against the whole object's, and the conditions of a write and of a read.
+TEST_F(S3SessionTest, RejectedRequestsAreRepeatedAsTheyWere) {
+  auto store = openOnFirst();
+  auto key = prefix + "object";
+  std::string one(ObjectStore::minPartBytes, 'a');
+  std::string two = "second part";
+  ObjectStore::Checksum whole = {one.size() + two.size(), Crc64Nvme::digest(payload(one + two))};
+  auto upload = store->beginUpload(key);
+  bool completed = false;
+  auto cleanup = scope_guard([&] {
+    try { if (!completed) origin->abortUpload(upload); } catch (...) {}
+  });
+  reject({.method = "PUT", .partNumber = 1}, 403, 2);
+  std::vector<ObjectStore::Part> parts = {store->putPart(upload, 1, payload(one))};
+  parts.push_back(store->putPart(upload, 2, payload(two)));
+  reject({.method = "POST", .uploads = false}, 400, 3);
+  auto result = store->completeUpload(upload, parts, whole);
+  EXPECT_EQ(ObjectStore::Outcome::APPLIED, result.outcome) << result.diagnostic();
+  completed = true;
+  auto stored = origin->checksum(key);
+  ASSERT_TRUE(stored);
+  EXPECT_EQ(whole.size, stored->size);
+  EXPECT_EQ(whole.crc64nvme, stored->crc64nvme);
+
+  // A write that may only create the key. Repeated without its condition it would replace the object.
+  reject({.method = "PUT"}, 403, 4);
+  auto refused = store->put(key, payload("other"), ObjectStore::Condition::createOnly());
+  EXPECT_EQ(ObjectStore::Outcome::REFUSED, refused.outcome) << refused.diagnostic();
+  EXPECT_EQ(whole.size, origin->checksum(key).value().size);
+  EXPECT_TRUE(store->probe(key));  // S3 takes a request of the fourth session.
+
+  // A read of a version that the key does not hold. Repeated without its validator it would return bytes.
+  reject({.method = "GET", .ranged = true}, 403, 5);
+  std::array<char, 6> page = {};
+  std::promise<std::exception_ptr> done;
+  auto read = done.get_future();
+  store->getRange({key, "\"0123456789abcdef0123456789abcdef\"", whole.size, {2, 6, page.data()}},
+                  std::make_unique<Finish>(std::move(done)));
+  auto error = read.get();
+  ASSERT_TRUE(error);
+  EXPECT_EQ(Kind::VERSION_CHANGED, failed([&] { std::rethrow_exception(error); }));
+
+  EXPECT_EQ(4u, expectRepeats());
+  auto stats = store->stats();
+  EXPECT_EQ(4u, stats.authReplays);
+  EXPECT_EQ(4u, stats.credentialRejections);
+  EXPECT_EQ(5u, stats.credentialFetches);
+  EXPECT_EQ(5u, endpoint.requests().size());
+  EXPECT_EQ(0u, log.count("the next fetch waits"));
+}
+
+std::shared_ptr<S3ObjectStore> writerStore;  // What the storage backend below writes through, while a test runs.
+std::string writerPrefix;
+const bool registered = [] {
+  StorageRegistry::global().addBackend("s3_sessions", [](const StorageContext& ctx) {
+    return std::make_unique<ObjectDirFactory>(writerStore, "s3_sessions", writerStore->nameSpace(), writerPrefix,
+        ObjectDirFactory::defaultMaxWholeBytes, ObjectAccess::WRITE, std::stop_token(), ctx.config.store.data_dir);
+  });
+  return true;
+}();
+
+// A node that writes its index straight to the bucket has acknowledged rows when S3 calls its session
+// expired, in the middle of the file that holds them. The flush goes through and the commit is durable.
+TEST_F(S3SessionTest, ADirectWriterFlushesAcknowledgedRowsAcrossARejection) {
+  writerStore = openOnFirst();
+  writerPrefix = prefix;
+  auto clear = scope_guard([] { writerStore.reset(); });
+  bucket_test::Temp scratch;
+  LuxirConfig config;
+  config.node.id = "direct-fixture";
+  config.store.backend = "s3_sessions";
+  config.store.data_dir = scratch.path;
+  config.store.layers = {"cache"};
+  config.store.options["cache"]["bytes"] = "32MiB";
+  config.index.max_ram_mb = 0;
+  config.index.max_inverter_ram_mb = 256;
+  {
+    LuxirNode writer(config, LuxirNode::Mode::PULL);
+    bucket_test::largeStoredSchema(writer);
+    ASSERT_TRUE(bucket_test::add(writer, "first"));
+    auto index = writer.getCollection("main")->getShard()->requireIndexWriter();
+    reject({.method = "PUT", .partNumber = 1}, 403, 2);
+    ASSERT_TRUE(bucket_test::largeStoredBatch(writer, 0, 40, false, false).success);  // Acknowledged, in one multipart file.
+    CollectionHelper::UpdateBuilder commit;
+    auto result = CollectionHelper(writer).submit(commit.commit());
+    ASSERT_TRUE(result.success) << result.error_message;
+    EXPECT_FALSE(index->isClosed());
+    auto stats = writerStore->stats();
+    EXPECT_EQ(1u, stats.authReplays);
+    EXPECT_EQ(1u, stats.credentialRejections);
+    EXPECT_EQ(2u, stats.credentialFetches);
   }
+  // The part that was rejected went again with the same bytes, and the second session signed what came last.
+  EXPECT_EQ(1u, expectRepeats());
+  auto trace = wire->trace();
+  ASSERT_FALSE(trace.empty());
+  EXPECT_EQ(label(2), trace.back().signer);
+  for (const auto& request : trace) EXPECT_TRUE(request.signer == label(1) || request.signer == label(2)) << request.method;
+  // A reader with the fixture's root keys finds every acknowledged row.
+  LuxirNode reader(bucket_test::readerConfig(bucket_test::writerConfig({}, prefix, true), true), LuxirNode::Mode::PULL);
+  EXPECT_EQ(41u, bucket_test::searchRows(reader).size());
 }
 
 } // namespace

@@ -843,12 +843,12 @@ TEST(S3ObjectStoreTest, ReportsOnlySafeS3CodesAndClassifiesErrors) {
   EXPECT_EQ("S3 400 (bucket example-bucket, key sample)",
       message(400, "<Error><Code>" + std::string(65, 'a') + "</Code></Error>", Kind::CONFIGURATION));
   EXPECT_EQ("S3 403 (bucket example-bucket, key sample)",
-      message(403, "<Error><Message>" + std::string(4096, 'x') + "</Message><Code>DoNotLog</Code></Error>",
+      message(403, "<Error><Message>" + std::string(16 << 10, 'x') + "</Message><Code>DoNotLog</Code></Error>",
           Kind::CONFIGURATION));
   EXPECT_EQ("S3 403 (bucket example-bucket, key sample)",
       message(403, "<Error><Message><![CDATA[<Code>DoNotLog</Code>]]></Message></Error>", Kind::CONFIGURATION));
   EXPECT_EQ("S3 403 AccessDenied (bucket example-bucket, key sample)",
-      message(403, "<Error><Code>AccessDenied</Code><Message>" + std::string(4096, 'x') + "</Message></Error>",
+      message(403, "<Error><Code>AccessDenied</Code><Message>" + std::string(16 << 10, 'x') + "</Message></Error>",
           Kind::CONFIGURATION));
   EXPECT_EQ("S3 400 KMS.DisabledException (bucket example-bucket, key sample)",
       message(400, "<Error><Code>KMS.DisabledException</Code></Error>", Kind::CONFIGURATION));

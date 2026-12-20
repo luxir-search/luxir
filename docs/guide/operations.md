@@ -175,6 +175,29 @@ that is under way and fails if that attempt does, as a retryable failure for
 an outage of the endpoint and as a configuration error when the endpoint
 refuses the request. The store resumes by itself once a renewal succeeds.
 
+S3 can call a token expired before the time that the endpoint stated for
+it. On an `ExpiredToken` or `TokenRefreshRequired` reply those credentials
+are withdrawn at once and fetched again, once for all the requests that the
+same credentials failed. Each of those requests for which that fetch brings
+usable credentials is sent one more time with them, within its own timeout
+and attempt limit, and the others end as the fetch did. Credentials that
+the endpoint merely repeats stay withdrawn, whatever expiry it states for
+them: renewal is then attempted about once a second, as after an expiry,
+and waiting requests end with a retryable failure. A request that S3
+rejects a second time ends with a configuration error. If S3 also rejects
+the replacement, the next fetch is held back, with 1, 2, 4 and so on up to
+60 s ceilings with half-to-full jitter, until a request has succeeded
+again. A wait that a failing endpoint already imposed is never shortened. An
+`InvalidToken` reply fetches nothing: the request is sent again only if the
+credentials have changed since it was signed. No other reply does any of
+this: an access denial, a signature or clock error, a reply that is not one
+complete error document, and a refused `HEAD`, whose reply has no body to
+name a reason, end the request as before, and so does any of them with the
+fixed credentials of `s3.credentials=env`. The log reports each withdrawal.
+A renewal that was already under way can replace the rejected credentials
+before there is anything to withdraw: the requests are sent again all the
+same, and nothing is logged.
+
 If the endpoint names the role (`RoleArn`) or the account (`AccountId`) that
 the credentials belong to, the first names stay fixed for as long as the
 store is open. A new session of the same role is a renewal. A reply that
