@@ -60,7 +60,7 @@ void TopDocsReq::fillDiversifyResponse(CalcBase& calc, MergeableCollector& data)
         topDocsProto.fields, topDocsProto.batch_size, topDocsProto.offset,
         requirements.needsCount(), topDocsProto.get_scores, topDocsProto.document_format,
         calc.underBucketSlot() ? DocEmission::FINAL_RESPONSE : DocEmission::STREAM,
-        {}, false, false, extra, decorators);
+        {}, false, false, extra, decorators, &sortPlan);
   };
   if (data.useFieldSort) emit(*data.diverseFieldCollector);
   else emit(*data.diverseScoreCollector);
