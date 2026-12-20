@@ -1151,6 +1151,27 @@ TEST_F(RangeFilterTest, PointsFactsAndColumnProofsFollowResolvedConsumption) {
       EXPECT_EQ(possible(2048 + i), (bits[(size_t)(i >> 6)] & (1ULL << (i & 63))) != 0);
     }
   }
+  {
+    // The verify arm tests an all-rows column's candidates by docid; those
+    // past the last document have no value.
+    NumericPredicateQuery tail("proof_points_i", 2 * N - 100, 2 * N);
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    SkipStatsScope stats;
+    auto* supplier = tail.createWeight(context, 0)->scorerSupplier(pool, reader->segments()[0]);
+    auto build = supplier->makePlanContext(
+        Query::Demand::fromCandidatesAndSpan(1, N, Use::COUNT_WINDOWS));
+    build.membershipConsumption = Consumption::EITHER;
+    auto* scorer = supplier->resolve(pool, build)->build(pool);
+    EXPECT_EQ(1, SkipStats::numericPredicateSparseVerifyArms);
+    std::array<uint64_t, 64> bits;
+    bits.fill(~0ULL);
+    scorer->intersectCandidateBits(bits, N - 2048);
+    for (int32_t i = 0; i < 4096; i++) {
+      EXPECT_EQ(i >= 2048 - 100 && i < 2048, (bits[(size_t)(i >> 6)] & (1ULL << (i & 63))) != 0);
+    }
+    EXPECT_EQ(PostingsReader::END, scorer->approximationDocId());
+  }
   MemPool pool;
   Query::Context context(pool, *reader);
   SkipStatsScope stats;

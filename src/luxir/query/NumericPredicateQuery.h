@@ -369,17 +369,47 @@ public:
 
     void intersectCandidateBits(std::span<uint64_t> words, int32_t min) override {
       // Keep each value loop's registers independent of the filter dispatch.
+      // A word's matches gather in a register and are stored once: clearing
+      // a bit per miss made every value test's outcome a branch, which a
+      // filter matching some of a sparse lead's candidates mispredicts.
       docid = withTest([this, words, min](auto test) LUXIR_NOINLINE {
+        uint64_t* const data = words.data();
+        const size_t count = words.size();
         int32_t current = docid;
-        for (size_t w = 0; w < words.size(); w++) {
-          uint64_t candidates = words[w];
-          while (candidates != 0) {
-            int32_t bit = (int32_t)std::countr_zero(candidates);
-            int32_t doc = min + (int32_t)(w * 64) + bit;
-            if (current < doc) current = iter.advance(doc);
-            if (current != doc || !test(doc, iter.rank())) words[w] &= ~(1ULL << bit);
-            candidates &= candidates - 1;
+        int32_t wordMin = min;
+        if (iter.allRows() && current <= min) {
+          // A candidate's rank is its docid, so nothing steps the cursor
+          // per candidate: it moves once, to the last one.
+          const int64_t end = iter.rankEnd();
+          int32_t last = -1;
+          for (size_t w = 0; w < count; w++, wordMin += 64) {
+            uint64_t candidates = data[w];
+            if (candidates == 0) continue;
+            last = wordMin + 63 - (int32_t)std::countl_zero(candidates);
+            if (last >= end) {
+              candidates = wordMin < end ? candidates & ((1ULL << (end - wordMin)) - 1) : 0;
+            }
+            uint64_t matched = 0;
+            for (; candidates != 0; candidates &= candidates - 1) {
+              int32_t bit = (int32_t)std::countr_zero(candidates);
+              matched |= (uint64_t)test(wordMin + bit, wordMin + bit) << bit;
+            }
+            data[w] = matched;
           }
+          return last < 0 ? current : iter.advance(last);
+        }
+        for (size_t w = 0; w < count; w++, wordMin += 64) {
+          uint64_t candidates = data[w];
+          if (candidates == 0) continue;
+          uint64_t matched = 0;
+          do {
+            int32_t bit = (int32_t)std::countr_zero(candidates);
+            int32_t doc = wordMin + bit;
+            if (current < doc) current = iter.advance(doc);
+            if (current == doc) matched |= (uint64_t)test(doc, iter.rank()) << bit;
+            candidates &= candidates - 1;
+          } while (candidates != 0);
+          data[w] = matched;
         }
         return current;
       });
@@ -430,7 +460,15 @@ public:
     uint8_t leafCrossing = 0;
     // Classification already establishes the domain of the residual bounds.
     // Do not re-read codec metadata and query kind for every crossing value.
-    bool residualComparable = false;
+    // The residuals are the block's packed slots (NumBlockInfo::
+    // slotComparable): FOR residuals, DICT codes, or the ALP scaled
+    // integers of a block without exceptions. Other blocks (patched ones
+    // among them) decode their CROSSES values and compare those.
+    // The two flags share a byte, which keeps a plan at 20 bytes.
+    bool residualComparable : 1 = false;
+    // A RUNS block whose matching runs are not adjacent: CROSSES values are
+    // compared a run at a time (CrossingValues::runMask), never decoded.
+    bool runs : 1 = false;
     // In-block ranks outside [checkBegin, checkEnd) cannot match; ranks in
     // [insideBegin, insideEnd) all match.
     uint16_t checkBegin = 0;
@@ -679,6 +717,47 @@ public:
     }
   };
 
+  // What a RUNS block's runs settle (classifyBlock): its leaves exactly, and
+  // the in-block ranks [first, last) of its matching runs when those are
+  // adjacent. Returned by value: classifyBlock's plan must not have its
+  // address taken, or it is built on the stack with narrow stores and
+  // copied out whole, a store-forwarding stall on every block classified.
+  struct RunsClass {
+    uint8_t leafInside = 0;
+    uint8_t leafCrossing = 0;
+    bool adjacent = true;
+    uint16_t first = 0;
+    uint16_t last = 0;
+  };
+
+  LUXIR_NOINLINE RunsClass classifyRuns(const IntColReader& reader, int64_t blockNum,
+                                        uint32_t count) const {
+    constexpr uint32_t LEAF = BlockPlan::LEAF_SIZE;
+    int64_t blockStart = blockNum * (int64_t)IntColReader::BLOCK_SIZE;
+    uint8_t leafMatch = 0;
+    uint8_t leafMiss = 0;
+    uint32_t first = count;
+    uint32_t last = 0;
+    bool adjacent = true;
+    reader.valueColumn().forEachRun(blockStart, blockStart + count,
+        [&](int64_t from, int64_t to, int64_t value) {
+          uint32_t begin = (uint32_t)(from - blockStart);
+          uint32_t end = (uint32_t)(to - blockStart);
+          uint8_t leaves = (uint8_t)((2u << ((end - 1) / LEAF)) - (1u << (begin / LEAF)));
+          if (!matchesValue(value)) {
+            leafMiss |= leaves;
+            return;
+          }
+          leafMatch |= leaves;
+          if (first == count) first = begin;
+          else if (last != begin) adjacent = false;
+          last = end;
+        });
+    if (first == count) first = last = 0;
+    return {(uint8_t)(leafMatch & ~leafMiss), (uint8_t)(leafMatch & leafMiss), adjacent,
+            (uint16_t)first, (uint16_t)last};
+  }
+
   BlockPlan classifyBlock(const IntColReader& reader, int64_t blockNum) const {
     BlockPlan plan;
     NumBlockZone zone = reader.blockZone(blockNum);
@@ -710,8 +789,23 @@ public:
       plan.leafCrossing = (uint8_t)((1u << leaves) - 1);
     }
 
+    // A FOR block takes the tests below as they are; what the other kinds
+    // add to them is read out of line (classifyRuns, codecSlotBounds).
     if (plan.leafCrossing != 0) {
-      if (auto bounds = reader.rankBounds(blockNum, envelope.lo, envelope.hi)) {
+      if (reader.blockInfo(blockNum).kind() == NumBlockKind::RUNS) [[unlikely]] {
+        // A RUNS block settles from its runs, one compare per run: the
+        // leaves exactly, and when the matching runs are adjacent (a sorted
+        // or clustered block) the whole block as one inside interval.
+        RunsClass runs = classifyRuns(reader, blockNum, count);
+        plan.leafInside = runs.leafInside;
+        plan.leafCrossing = runs.leafCrossing;
+        if (runs.adjacent) {
+          plan.checkBegin = plan.insideBegin = runs.first;
+          plan.checkEnd = plan.insideEnd = runs.last;
+        } else {
+          plan.runs = true;
+        }
+      } else if (auto bounds = reader.rankBounds(blockNum, envelope.lo, envelope.hi)) {
         plan.checkBegin = (uint16_t)bounds->checkBegin;
         plan.checkEnd = (uint16_t)bounds->checkEnd;
         // An exact set's envelope proves exclusion, not inclusion.
@@ -741,20 +835,35 @@ public:
     }
 
     if (!anyCrossing || isExactSet()) return plan;
-    auto block = reader.blockInfo(blockNum);
-    if (block.residualComparable()) {
-      auto bounds = NumColumnFormat::residualBounds(
-          block, envelope.lo, envelope.hi);
-      // No lattice point falls in the range, so nothing in the block matches.
-      if (bounds.lower > bounds.upper) {
-        assert(!anyInside);
-        return BlockPlan();
-      }
-      plan.residualLower = bounds.lower;
-      plan.residualWidth = bounds.upper - bounds.lower;
-      plan.residualComparable = true;
+    // Every slotComparable kind decodes nondecreasingly in its slot, so the
+    // range maps to one slot interval. A block with exceptions (patched
+    // kinds) decodes and compares, as sloped or wide FOR blocks do.
+    const NumBlockInfo& info = reader.blockInfo(blockNum);
+    NumColumnFormat::ResidualBounds bounds;
+    if (info.residualComparable()) {
+      bounds = NumColumnFormat::residualBounds(info, envelope.lo, envelope.hi);
+    } else if (info.kind() != NumBlockKind::FOR && info.slotComparable()
+               && info.exceptions() == 0) [[unlikely]] {
+      bounds = codecSlotBounds(reader, blockNum);
+    } else {
+      return plan;
     }
+    // No slot falls in the range, so nothing in the block matches.
+    if (bounds.lower > bounds.upper) {
+      assert(!anyInside);
+      return BlockPlan();
+    }
+    plan.residualLower = bounds.lower;
+    plan.residualWidth = bounds.upper - bounds.lower;
+    plan.residualComparable = true;
     return plan;
+  }
+
+  // The slot interval of the range in a DICT or exception-free ALP or
+  // patched block, which searches the block's payload.
+  LUXIR_NOINLINE NumColumnFormat::ResidualBounds codecSlotBounds(
+      const IntColReader& reader, int64_t blockNum) const {
+    return *reader.slotBounds(blockNum, envelope.lo, envelope.hi);
   }
 
   // The values of CROSSES runs, decoded one 128-value codec frame at a time
@@ -783,6 +892,30 @@ public:
 
     LUXIR_NOINLINE void decodeRaw(int64_t rank) {
       rawStart = reader.decodeValueSubBlock(rank, raw, rawCount);
+    }
+
+    // mask() for a RUNS block: each matching run sets its bits at once.
+    LUXIR_NOINLINE uint64_t runMask(int64_t rank, uint32_t n,
+                                    const NumericPredicateQuery& query) const {
+      uint64_t bits = 0;
+      reader.valueColumn().forEachRun(rank, rank + n,
+          [&](int64_t from, int64_t to, int64_t value) {
+            if (!query.matchesValue(value)) return;
+            uint32_t width = (uint32_t)(to - from);
+            uint64_t ones = width == 64 ? ~0ULL : (1ULL << width) - 1;
+            bits |= ones << (from - rank);
+          });
+      return bits;
+    }
+
+    // any() for a RUNS block.
+    LUXIR_NOINLINE bool anyRun(int64_t rank, int64_t end,
+                               const NumericPredicateQuery& query) const {
+      bool found = false;
+      reader.valueColumn().forEachRun(rank, end, [&](int64_t, int64_t, int64_t value) {
+        found = found || query.matchesValue(value);
+      });
+      return found;
     }
 
     LUXIR_INLINE const uint32_t* residualsAt(int64_t rank) {
@@ -876,6 +1009,9 @@ public:
         }
         return bits;
       }
+      // Only blocks that decode reach here, so the runs test stays off the
+      // slot compare path.
+      if (plan.runs) [[unlikely]] return runMask(rank, n, query);
       const int64_t* values = rawAt(rank);
       assert(rank + n <= rawStart + (int64_t)rawCount);
 #pragma GCC novector
@@ -902,6 +1038,7 @@ public:
             }
           }
         } else {
+          if (plan.runs) [[unlikely]] return anyRun(rank, end, query);
           const int64_t* values = rawAt(rank);
           frameEnd = std::min<int64_t>(end, rawStart + (int64_t)rawCount);
 #pragma GCC novector
