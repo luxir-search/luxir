@@ -6,6 +6,7 @@
 #include "test/CacheTestUtils.h"
 #include "test/TestUtils.h"
 #include "luxir/store/ReadAdvice.h"
+#include "luxir/server/Prometheus.h"
 #include "luxir/server/Stats.h"
 #include "luxir/store/ReadRound.h"
 #include "luxir/store/ReadScope.h"
@@ -277,6 +278,65 @@ TEST(CacheLayerConfigurationTest, SearchProfilesAndServiceStatsCountColdReads) {
   EXPECT_EQ(cold, service(reader));
   EXPECT_EQ((std::array<uint64_t, 3>{}), profiled(writer));  // Direct images read nothing in rounds.
   EXPECT_EQ((std::array<uint64_t, 3>{}), service(writer));
+}
+
+TEST(CacheLayerConfigurationTest, NodeStatsExportCacheFetchesAndResidency) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-cache-stats-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  auto config = cachedConfig("shared_fs", path.string());
+  config.store.layers.clear(); config.store.options.clear();
+  LuxirNode writer(config, LuxirNode::Mode::PULL);
+  {
+    // Larger than a few cache chunks, so the request reads more than the reader's open did.
+    std::vector<Doc> docs;
+    for (int i = 0; i < 30000; i++) docs.push_back(flatdoc("id", std::to_string(i), "text_w", "w" + std::to_string(i)));
+    CollectionHelper h(writer, "main");
+    ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  config = cachedConfig("shared_fs", path.string());
+  config.read_only = true; config.node.id = "cache-reader";
+  LuxirNode reader(config, LuxirNode::Mode::PULL);
+  auto search = [&] {
+    auto req = localReq(reader.getSearchEngine());
+    req->collection("main");
+    req->topDocs("q").matchQuery("text_w", "w29999").fields({"id"});
+    req->execute(-2);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+  };
+  auto* cache = reader.collections().storage().find<CacheDirFactory>();
+  ASSERT_NE(nullptr, cache);
+  auto settled = [&] { return waitForCache([&] { return cache->stats().loadingBytes == 0; }); };
+  auto rangeCache = [](LuxirNode& node, std::string* metrics = nullptr) {
+    std::pmr::monotonic_buffer_resource resource;
+    api::StatsResponse response;
+    gatherStats(node, {}, response, resource);
+    if (metrics) *metrics = renderPrometheus(response);
+    return response.memory->range_cache;
+  };
+  ASSERT_TRUE(settled());
+  auto before = rangeCache(reader);
+  ASSERT_TRUE(before);
+  EXPECT_EQ(CAPACITY, before->capacity_bytes);
+  EXPECT_EQ(64u << 10, before->chunk_bytes);
+  search();
+  ASSERT_TRUE(settled());
+  std::string metrics;
+  auto cold = rangeCache(reader, &metrics);
+  EXPECT_GT(cold->fetches, before->fetches);
+  EXPECT_GT(cold->fetch_bytes, before->fetch_bytes);
+  EXPECT_GT(cold->resident_bytes, 0u);
+  EXPECT_LE(cold->charged_bytes, cold->peak_charged_bytes);
+  EXPECT_LE(cold->charged_bytes, CAPACITY);
+  EXPECT_EQ(0u, cold->admission_failures);
+  EXPECT_NE(std::string::npos, metrics.find("luxir_range_cache_fetches_total " + std::to_string(cold->fetches) + "\n"));
+  EXPECT_NE(std::string::npos, metrics.find("luxir_range_cache_fetch_bytes_total " + std::to_string(cold->fetch_bytes) + "\n"));
+  search();  // Warm: the cache holds it all.
+  ASSERT_TRUE(settled());
+  auto warm = rangeCache(reader);
+  EXPECT_EQ(cold->fetches, warm->fetches);
+  EXPECT_EQ(cold->fetch_bytes, warm->fetch_bytes);
+  EXPECT_FALSE(rangeCache(writer, &metrics));  // No cache layer, no section and no series.
+  EXPECT_EQ(std::string::npos, metrics.find("luxir_range_cache_"));
 }
 
 TEST(CacheLayerConfigurationTest, SourceWrappersFillTheCacheAndExpiryKeepsItsIdentity) {

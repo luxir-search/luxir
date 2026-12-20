@@ -369,6 +369,22 @@ for the requests in flight. Prometheus exports these as `luxir_range_cache_*`
 series, with drain duration in seconds; the steady-clock switch timestamp is
 JSON-only. Mode and switch reason are labels on `luxir_range_cache_info`.
 
+The same object reports what the cache holds and what it has done since the
+node started. `capacity_bytes` and `chunk_bytes` are the configured cap and the
+unit the cache loads and evicts. `charged_bytes` (with `peak_charged_bytes`),
+`engine_bytes` (the engine's own bookkeeping within it), `resident_bytes`,
+`loading_bytes`, `stale_chunks` and `files` are point-in-time. The rest are
+monotonic totals, so a benchmark can diff them around a run: `fetches` and
+`fetch_bytes` (source reads and the chunk bytes they loaded; their ratio to the
+bytes a query asked for is the chunk read amplification), `fetch_failures`,
+`fetch_retries`, `joins` (required asks that waited on another ask's fetch),
+`gap_bytes`, `advisory_dropped`, `admission_attempts`, `admission_waits` and
+`admission_failures` (required asks that found the cap reached, those that
+waited for room, and those refused with `cache full`), `passes` and
+`discarded_chunks` (evictions). A warm query raises none of the fetch totals.
+Prometheus exports them as `luxir_range_cache_*` gauges and `_total` counters
+under the same names.
+
 Ordinary `openFile`/`readAll` reads, including immutable control files, use the
 cache. Atomic publication reads (`STATE` and catalog observations through
 `readPublished`) and streaming checksum verification use the source directly;
@@ -1208,6 +1224,7 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_search_queue_wait_seconds` | Searches waiting to execute: from submission, or the end of a `min_commit` wait, to the start of execution. Near zero on the lanes that run on the receiving thread; grows when the search arena is saturated. |
 | `luxir_search_resource_exhausted_total`, `luxir_search_warnings_total` | Resource-limit failures (including the request memory breaker), and searches that reported at least one warning. |
 | `luxir_search_read_rounds_total`, `luxir_search_read_ranges_total`, `luxir_search_read_bytes_total` | Cache rounds finished searches waited for, and the ranges and bytes those rounds required; see the profile's `read_*` fields above. Zero on RAM and mmap storage. |
+| `luxir_range_cache_*` | The range cache layer, when it is on: capacity, chunk size, charged, resident and loading bytes, and `_total` counters of source fetches, joins, admission attempts, waits and failures, and evictions. See `memory.range_cache` above. |
 | `luxir_search_fanout_parallel_searches_total`, `luxir_search_fanout_decisions_total`, `luxir_search_fanout_shares_total` | What the adaptive fan-out (`max_parallel: 0`) decided; see [Threads and streaming backpressure](#threads-and-streaming-backpressure). |
 | `luxir_index_batches_total`, `luxir_index_batches_in_flight`, `luxir_index_batch_duration_seconds` | Index-batch processing inside the engine, excluding queueing and commit work. HTTP NDJSON can produce many batches per request. A batch fails only when none of it applied. |
 | `luxir_index_update_wait_seconds` | Update messages waiting in a collection's writer, from submission to the start of processing: the writer's serial admission plus waiting for an indexing worker. Commit requests and internal commits are messages too. |

@@ -91,6 +91,27 @@ void fillMemoryStats(LuxirNode& node, api::MemoryStats& memory) {
     out.drain_ns = stats.drainNs;
     out.drain_admission_failures = stats.drainAdmissionFailures;
     out.closed_grace_bytes = stats.closedGraceBytes;
+    out.capacity_bytes = cache->capacityBytes();
+    out.chunk_bytes = cache->chunkBytes();
+    out.charged_bytes = stats.chargedBytes;
+    out.peak_charged_bytes = stats.peakChargedBytes;
+    out.engine_bytes = stats.engineBytes;
+    out.resident_bytes = stats.residentBytes;
+    out.loading_bytes = stats.loadingBytes;
+    out.stale_chunks = stats.staleChunks;
+    out.files = stats.files;
+    out.fetches = stats.fetches;
+    out.fetch_bytes = stats.fetchBytes;
+    out.fetch_failures = stats.fetchFailures;
+    out.fetch_retries = stats.fetchRetries;
+    out.joins = stats.joins;
+    out.gap_bytes = stats.gapBytes;
+    out.advisory_dropped = stats.advisoryDropped;
+    out.admission_attempts = stats.admissionAttempts;
+    out.admission_waits = stats.admissionWaits;
+    out.admission_failures = stats.admissionFailures;
+    out.passes = stats.passes;
+    out.discarded_chunks = stats.discardedChunks;
   }
   auto& fields = memory.field_metadata;
   // Keep the exported API names for the field-cache page-pointer arrays.

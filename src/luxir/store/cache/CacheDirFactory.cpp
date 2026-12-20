@@ -21,6 +21,7 @@ CacheDirFactory::CacheDirFactory(std::unique_ptr<DirectoryFactory> inner, uint64
   options.headroomReserveBytes = reserve;
   options.reclaimReserveBytes = std::min(options.reclaimReserveBytes, bytes / 16);
   options.mergeGapBytes = mergeGapBytes;
+  chunk = options.chunkBytes;
   storage = std::make_shared<CacheStorage>(options, std::move(account));
   std::string limits = cache::reservationLimits();
   if (!limits.empty()) {

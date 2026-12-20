@@ -2542,7 +2542,9 @@ message FieldMetadataStats {
   uint64 live_view_bytes = 11;
 }
 
-// Protection mode and the one-way transition to recorded cache pins.
+// The range cache layer: its protection mode and the one-way transition to recorded cache pins,
+// what it holds now, and node totals of its source fetches and admission pressure. The totals
+// are monotonic, so a benchmark can diff them around a run. Fields are sampled independently.
 message RangeCacheStats {
   string mode = 1;
   bool draining = 2;
@@ -2553,6 +2555,27 @@ message RangeCacheStats {
   uint64 drain_ns = 7;
   uint64 drain_admission_failures = 8;
   uint64 closed_grace_bytes = 9;
+  uint64 capacity_bytes = 10; // The configured cap on everything the cache charges.
+  uint64 chunk_bytes = 11; // The unit the cache loads and evicts.
+  uint64 charged_bytes = 12; // Everything charged now: data, file state and engine bookkeeping.
+  uint64 peak_charged_bytes = 13;
+  uint64 engine_bytes = 14; // Of charged_bytes, the engine's own bookkeeping.
+  uint64 resident_bytes = 15; // Readable chunk bytes.
+  uint64 loading_bytes = 16; // Bytes of fetches in flight.
+  uint64 stale_chunks = 17; // Chunks whose memory could not be discarded: charged, not readable.
+  uint64 files = 18; // File states alive, including closed ones still waiting to be freed.
+  uint64 fetches = 19; // Source reads completed.
+  uint64 fetch_bytes = 20; // Chunk bytes those reads loaded, merged gap chunks included.
+  uint64 fetch_failures = 21;
+  uint64 fetch_retries = 22; // Reissues of a fetch whose read was transient.
+  uint64 joins = 23; // Required asks that waited on a fetch another ask had started.
+  uint64 gap_bytes = 24; // Bytes read only because a merged fetch crossed them.
+  uint64 advisory_dropped = 25; // Read advice not acted on: no room, or its request expired.
+  uint64 admission_attempts = 26; // Reclaim attempts made for a required ask at the cap.
+  uint64 admission_waits = 27; // Of those, attempts made after waiting for room.
+  uint64 admission_failures = 28; // Required asks refused for want of room, drain refusals included.
+  uint64 passes = 29; // Eviction passes.
+  uint64 discarded_chunks = 30; // Chunks evicted.
 }
 
 // Node memory: Luxir's own budgets and usage, and the process allocator's

@@ -2294,7 +2294,7 @@ Named query buckets. A document may contribute to more than one bucket.
 
 ### luxir.RangeCacheStats
 
-Protection mode and the one-way transition to recorded cache pins.
+The range cache layer: its protection mode and the one-way transition to recorded cache pins, what it holds now, and node totals of its source fetches and admission pressure. The totals are monotonic, so a benchmark can diff them around a run. Fields are sampled independently.
 
 [Source](../../protos/luxir_types.proto)
 
@@ -2309,6 +2309,27 @@ Protection mode and the one-way transition to recorded cache pins.
 | <a id="field-luxir.rangecachestats.drain_ns"></a>[`drain_ns`](#field-luxir.rangecachestats.drain_ns) | 7 | `uint64` | singular |  |
 | <a id="field-luxir.rangecachestats.drain_admission_failures"></a>[`drain_admission_failures`](#field-luxir.rangecachestats.drain_admission_failures) | 8 | `uint64` | singular |  |
 | <a id="field-luxir.rangecachestats.closed_grace_bytes"></a>[`closed_grace_bytes`](#field-luxir.rangecachestats.closed_grace_bytes) | 9 | `uint64` | singular |  |
+| <a id="field-luxir.rangecachestats.capacity_bytes"></a>[`capacity_bytes`](#field-luxir.rangecachestats.capacity_bytes) | 10 | `uint64` | singular | The configured cap on everything the cache charges. |
+| <a id="field-luxir.rangecachestats.chunk_bytes"></a>[`chunk_bytes`](#field-luxir.rangecachestats.chunk_bytes) | 11 | `uint64` | singular | The unit the cache loads and evicts. |
+| <a id="field-luxir.rangecachestats.charged_bytes"></a>[`charged_bytes`](#field-luxir.rangecachestats.charged_bytes) | 12 | `uint64` | singular | Everything charged now: data, file state and engine bookkeeping. |
+| <a id="field-luxir.rangecachestats.peak_charged_bytes"></a>[`peak_charged_bytes`](#field-luxir.rangecachestats.peak_charged_bytes) | 13 | `uint64` | singular |  |
+| <a id="field-luxir.rangecachestats.engine_bytes"></a>[`engine_bytes`](#field-luxir.rangecachestats.engine_bytes) | 14 | `uint64` | singular | Of charged\_bytes, the engine's own bookkeeping. |
+| <a id="field-luxir.rangecachestats.resident_bytes"></a>[`resident_bytes`](#field-luxir.rangecachestats.resident_bytes) | 15 | `uint64` | singular | Readable chunk bytes. |
+| <a id="field-luxir.rangecachestats.loading_bytes"></a>[`loading_bytes`](#field-luxir.rangecachestats.loading_bytes) | 16 | `uint64` | singular | Bytes of fetches in flight. |
+| <a id="field-luxir.rangecachestats.stale_chunks"></a>[`stale_chunks`](#field-luxir.rangecachestats.stale_chunks) | 17 | `uint64` | singular | Chunks whose memory could not be discarded: charged, not readable. |
+| <a id="field-luxir.rangecachestats.files"></a>[`files`](#field-luxir.rangecachestats.files) | 18 | `uint64` | singular | File states alive, including closed ones still waiting to be freed. |
+| <a id="field-luxir.rangecachestats.fetches"></a>[`fetches`](#field-luxir.rangecachestats.fetches) | 19 | `uint64` | singular | Source reads completed. |
+| <a id="field-luxir.rangecachestats.fetch_bytes"></a>[`fetch_bytes`](#field-luxir.rangecachestats.fetch_bytes) | 20 | `uint64` | singular | Chunk bytes those reads loaded, merged gap chunks included. |
+| <a id="field-luxir.rangecachestats.fetch_failures"></a>[`fetch_failures`](#field-luxir.rangecachestats.fetch_failures) | 21 | `uint64` | singular |  |
+| <a id="field-luxir.rangecachestats.fetch_retries"></a>[`fetch_retries`](#field-luxir.rangecachestats.fetch_retries) | 22 | `uint64` | singular | Reissues of a fetch whose read was transient. |
+| <a id="field-luxir.rangecachestats.joins"></a>[`joins`](#field-luxir.rangecachestats.joins) | 23 | `uint64` | singular | Required asks that waited on a fetch another ask had started. |
+| <a id="field-luxir.rangecachestats.gap_bytes"></a>[`gap_bytes`](#field-luxir.rangecachestats.gap_bytes) | 24 | `uint64` | singular | Bytes read only because a merged fetch crossed them. |
+| <a id="field-luxir.rangecachestats.advisory_dropped"></a>[`advisory_dropped`](#field-luxir.rangecachestats.advisory_dropped) | 25 | `uint64` | singular | Read advice not acted on: no room, or its request expired. |
+| <a id="field-luxir.rangecachestats.admission_attempts"></a>[`admission_attempts`](#field-luxir.rangecachestats.admission_attempts) | 26 | `uint64` | singular | Reclaim attempts made for a required ask at the cap. |
+| <a id="field-luxir.rangecachestats.admission_waits"></a>[`admission_waits`](#field-luxir.rangecachestats.admission_waits) | 27 | `uint64` | singular | Of those, attempts made after waiting for room. |
+| <a id="field-luxir.rangecachestats.admission_failures"></a>[`admission_failures`](#field-luxir.rangecachestats.admission_failures) | 28 | `uint64` | singular | Required asks refused for want of room, drain refusals included. |
+| <a id="field-luxir.rangecachestats.passes"></a>[`passes`](#field-luxir.rangecachestats.passes) | 29 | `uint64` | singular | Eviction passes. |
+| <a id="field-luxir.rangecachestats.discarded_chunks"></a>[`discarded_chunks`](#field-luxir.rangecachestats.discarded_chunks) | 30 | `uint64` | singular | Chunks evicted. |
 
 <a id="message-luxir.rangefacet"></a>
 

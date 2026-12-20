@@ -10,6 +10,7 @@ class CacheDirFactory final : public DelegatingDirFactory {
   std::shared_ptr<CacheStorage> storage; // One cache and node account shared by all directory views.
   uint64_t pinLimit;
   uint64_t capacity;
+  uint64_t chunk;
   bool headroom;
   uint64_t reserve;
   uint64_t mergeGap;  // Zero: each source's own gap.
@@ -22,6 +23,7 @@ public:
   std::string describe() const override;
   cache::CacheStats stats() const { return storage->engine()->stats(); }
   uint64_t capacityBytes() const { return capacity; }
+  uint64_t chunkBytes() const { return chunk; }
   uint64_t requestPinBytes() const { return pinLimit; }
   const std::shared_ptr<CacheStorage>& cacheStorage() const { return storage; }
 };

@@ -166,6 +166,31 @@ void memory(Renderer& r, const api::MemoryStats& m) {
     r.counter("luxir_range_cache_drain_admission_failures_total", "Required asks refused while the headroom drain prevented reclaim.",
         (double)c.drain_admission_failures);
     r.gauge("luxir_range_cache_closed_grace_bytes", "Closed-file bytes awaiting headroom readers.", (double)c.closed_grace_bytes);
+    for (auto [name, help, value] : {
+             std::tuple{"luxir_range_cache_capacity_bytes", "Configured cap on everything the range cache charges.", c.capacity_bytes},
+             {"luxir_range_cache_chunk_bytes", "Unit the range cache loads and evicts.", c.chunk_bytes},
+             {"luxir_range_cache_charged_bytes", "Bytes charged now: data, file state and engine bookkeeping.", c.charged_bytes},
+             {"luxir_range_cache_peak_charged_bytes", "Highest charged bytes since start.", c.peak_charged_bytes},
+             {"luxir_range_cache_engine_bytes", "Charged bytes of the engine's own bookkeeping.", c.engine_bytes},
+             {"luxir_range_cache_resident_bytes", "Readable chunk bytes.", c.resident_bytes},
+             {"luxir_range_cache_loading_bytes", "Bytes of fetches in flight.", c.loading_bytes},
+             {"luxir_range_cache_stale_chunks", "Chunks whose memory could not be discarded: charged, not readable.", c.stale_chunks},
+             {"luxir_range_cache_files", "File states alive, including closed ones still waiting to be freed.", c.files}})
+      r.gauge(name, help, (double)value);
+    for (auto [name, help, value] : {
+             std::tuple{"luxir_range_cache_fetches_total", "Source reads the range cache completed.", c.fetches},
+             {"luxir_range_cache_fetch_bytes_total", "Chunk bytes source reads loaded, merged gap chunks included.", c.fetch_bytes},
+             {"luxir_range_cache_fetch_failures_total", "Source reads that failed.", c.fetch_failures},
+             {"luxir_range_cache_fetch_retries_total", "Reissued source reads after a transient failure.", c.fetch_retries},
+             {"luxir_range_cache_joins_total", "Required asks that waited on a fetch another ask had started.", c.joins},
+             {"luxir_range_cache_gap_bytes_total", "Bytes read only because a merged fetch crossed them.", c.gap_bytes},
+             {"luxir_range_cache_advisory_dropped_total", "Read advice not acted on: no room, or its request expired.", c.advisory_dropped},
+             {"luxir_range_cache_admission_attempts_total", "Reclaim attempts made for a required ask at the cap.", c.admission_attempts},
+             {"luxir_range_cache_admission_waits_total", "Admission attempts made after waiting for room.", c.admission_waits},
+             {"luxir_range_cache_admission_failures_total", "Required asks refused for want of room, drain refusals included.", c.admission_failures},
+             {"luxir_range_cache_passes_total", "Eviction passes.", c.passes},
+             {"luxir_range_cache_discarded_chunks_total", "Chunks evicted.", c.discarded_chunks}})
+      r.counter(name, help, (double)value);
   }
   const auto& ram = m.indexing_budget;
   r.gauge("luxir_index_ram_reserved_bytes", "Indexing RAM reservations, which may temporarily exceed the soft cap.", (double)ram.reserved_bytes);

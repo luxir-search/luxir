@@ -476,6 +476,27 @@ struct RangeCacheStats {
   uint64_t drain_ns = 0;
   uint64_t drain_admission_failures = 0;
   uint64_t closed_grace_bytes = 0;
+  uint64_t capacity_bytes = 0;
+  uint64_t chunk_bytes = 0;
+  uint64_t charged_bytes = 0;
+  uint64_t peak_charged_bytes = 0;
+  uint64_t engine_bytes = 0;
+  uint64_t resident_bytes = 0;
+  uint64_t loading_bytes = 0;
+  uint64_t stale_chunks = 0;
+  uint64_t files = 0;
+  uint64_t fetches = 0;
+  uint64_t fetch_bytes = 0;
+  uint64_t fetch_failures = 0;
+  uint64_t fetch_retries = 0;
+  uint64_t joins = 0;
+  uint64_t gap_bytes = 0;
+  uint64_t advisory_dropped = 0;
+  uint64_t admission_attempts = 0;
+  uint64_t admission_waits = 0;
+  uint64_t admission_failures = 0;
+  uint64_t passes = 0;
+  uint64_t discarded_chunks = 0;
 };
 struct MemoryPressureStats {
   std::string_view state;
