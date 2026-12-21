@@ -21,6 +21,7 @@
 #include "luxir/util/NumericUtils.h"
 #include "luxir/util/geo.h"
 #include "luxir/value/AggregateExpr.h"
+#include "luxir/value/PluginValueFunction.h"
 #include "luxir/value/ValueFunctionSupport.h"
 #include "luxir/util/Decimal.h"
 #include "luxir/schema/ValCoerce.h"
@@ -1951,12 +1952,17 @@ ValueFunctionRegistry::Entries allFunctions() {
 
 } // namespace
 
-const ValueFunction* ValueFunctionRegistry::find(std::string_view name) {
+const ValueFunction* ValueFunctionRegistry::findBuiltin(std::string_view name) {
   if (name == "ln") name = "log";
   for (const ValueFunction& function : allFunctions()) {
     if (function.name == name) return &function;
   }
   return nullptr;
+}
+
+const ValueFunction* ValueFunctionRegistry::find(std::string_view name) {
+  if (const ValueFunction* function = findBuiltin(name)) return function;
+  return PluginValueFunctionRegistry::global().find(name);
 }
 
 ValueFunctionRegistry::Entries ValueFunctionRegistry::entries() {
@@ -2061,6 +2067,7 @@ size_t nodeHash(const ValueProgram& program, const ValueNode& node) {
     }
   } else if (kind == ValueNodeKind::FUNCTION) {
     add(node.function);
+    add(node.plugin);
     add((uint8_t)node.opcode);
     add(node.intValue);
     add(node.intValue2);
@@ -2100,7 +2107,10 @@ bool nodeEqual(const ValueProgram& a, const ValueNode& left,
           && (left.source == nullptr) == (right.source == nullptr)
           && (!left.source || left.source->path() == right.source->path());
     case ValueNodeKind::FUNCTION:
-      return left.function == right.function && left.opcode == right.opcode
+      // Plugin calls are equal only to themselves: their arguments are
+      // the call object's.
+      return left.function == right.function && left.plugin == right.plugin
+          && left.opcode == right.opcode
           && left.childCount == right.childCount && left.intValue == right.intValue
           && left.intValue2 == right.intValue2
           && std::bit_cast<uint64_t>(left.doubleValue) == std::bit_cast<uint64_t>(right.doubleValue)
@@ -2278,6 +2288,11 @@ BoundValueProgram::BoundValueProgram(MemPool& pool, const ValueProgram& program,
             : pool.make<ColumnShape>(source.postingsReader(), *fieldInfo);
         bound.mapping = pool.make<BoundColumnRange>(pool, mapper, *shape);
       }
+    } else if (node.plugin != nullptr) {
+      bound.plugin = node.plugin->bind(segment, pool);
+      if (bound.plugin == nullptr) {
+        throw std::logic_error(fmt::format("plugin value function {}() bound no segment", node.text));
+      }
     } else if (singleValueReducer(node) && !disableSingleValueColumnsForTests) {
       // Children bind first. A column without end value ranks holds at most
       // one value per document in this segment, so the reducer is that value.
@@ -2308,6 +2323,10 @@ void BoundValueProgram::propagateBounds(const ValueBounds& scoreBounds) {
     if (node.kind == ValueNodeKind::SCORE) {
       bound.bounds = scoreBounds;
       bound.bounds.type = ValueType::DOUBLE;
+    } else if (node.plugin != nullptr) {
+      auto bounds = bound.plugin->bounds();
+      bound.bounds = bounds.has_value() ? *bounds : ValueBounds::unbounded(node.type, true);
+      bound.bounds.type = node.type;
     } else if (node.kind == ValueNodeKind::FUNCTION) {
       std::array<ValueBounds, VALUE_MAX_ARITY> children{};
       for (uint8_t child = 0; child < node.childCount; child++) {
@@ -2404,7 +2423,7 @@ const ValueBounds& BoundValueProgram::boundsForColumnWindow(
     if (node.kind == ValueNodeKind::SCORE) {
       out = scoreBounds;
       out.type = ValueType::DOUBLE;
-    } else if (node.kind == ValueNodeKind::FUNCTION) {
+    } else if (node.kind == ValueNodeKind::FUNCTION && node.plugin == nullptr) {
       std::array<ValueBounds, VALUE_MAX_ARITY> children{};
       for (uint8_t child = 0; child < node.childCount; child++) {
         children[child] = windowScratch[node.children[child]];

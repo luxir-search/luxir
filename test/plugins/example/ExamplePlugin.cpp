@@ -15,6 +15,7 @@
 #include "CountingStorage.h"
 #include "ExampleSearch.h"
 #include "ExampleQuery.h"
+#include "ExampleValueFunction.h"
 #include "luxir/plugin/Registries.h"
 #include "luxir/reader/ReaderErrors.h"
 #include "luxir/store/OutputStream.h"
@@ -469,6 +470,11 @@ public:
     r.fieldTypes.add("example_length", [](const FieldTypeContext&) -> std::unique_ptr<const PluginFieldType> {
       return std::make_unique<LengthType>();
     });
+
+    // abs_diff(field, center): a sort key with a pruner and seed windows;
+    // label_len(field, "text"): string arguments.
+    r.valueFunctions.add("abs_diff", std::make_unique<::example::AbsDiffFunction>());
+    r.valueFunctions.add("label_len", std::make_unique<::example::LabelLenFunction>());
 
     r.query.add("doc_ids", ::example::docIdsDef());
     r.query.add("field_value", ::example::fieldValueDef());

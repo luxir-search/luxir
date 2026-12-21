@@ -28,6 +28,9 @@
 
 namespace luxir {
 
+class PluginValueBinding;
+class PluginValueCall;
+
 enum class ValueNodeKind : uint8_t {
   CONSTANT,
   MISSING,
@@ -44,6 +47,9 @@ struct ValueNode {
   ValueNature nature = ValueNature::NUMBER;
   ValueOpcode opcode = ValueOpcode::NONE;
   const ValueFunction* function = nullptr;
+  // A plugin function's call (function->plugin set): its arguments are in
+  // the call, so the node has no children.
+  const PluginValueCall* plugin = nullptr;
   std::array<uint32_t, VALUE_MAX_ARITY> children{};
   uint32_t arrayOffset = 0;
   uint32_t arraySize = 0;
@@ -203,6 +209,8 @@ struct BoundValueNode {
   std::optional<IntColReader::BulkIterator> bulkIterator;
   BoundStringColumn* stringColumn = nullptr;
   BoundColumnRange* mapping = nullptr;
+  // A plugin call's binding to the segment (ValueNode::plugin).
+  PluginValueBinding* plugin = nullptr;
   ValueBounds bounds;
   ValueBounds windowBounds;
   screaming::BitSet::Iterator* windowDocs = nullptr;
