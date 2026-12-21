@@ -971,6 +971,30 @@ TEST(S3ListTest, InvalidRegionsDoNotInvalidateTheCodeOfAWholeError) {
   }
 }
 
+TEST(S3ListTest, WholeErrorCapturesOnlyDirectFields) {
+  struct Case {
+    std::string_view children;
+    std::string_view code = {};
+    std::string_view region = {};
+  };
+  const Case cases[] = {
+      {"<Code>ExpiredToken</Code><Details><Code>AccessDenied</Code><Region>eu-west-1</Region></Details>"
+       "<Region>us-west-2</Region>", "ExpiredToken", "us-west-2"},
+      {"<Details><Code>AccessDenied</Code><Region>eu-west-1</Region></Details>"},
+      {"<Code>ExpiredToken</Code><Details><Region>eu-west-1</Region></Details>", "ExpiredToken"},
+      {"<Details><Code>AccessDenied</Code></Details><Region>us-west-2</Region>"},
+      {"<Code>ExpiredToken</Code><Region>us-west-2</Region><Code>ExpiredToken</Code>"},
+      {"<Code>Expired&#84;oken</Code><Region>us-west-2</Region>"},
+  };
+  for (const auto& [children, code, region] : cases) {
+    SCOPED_TRACE(children);
+    auto xml = "<Error>" + std::string(children) + "</Error>";
+    auto fields = s3::wholeError(xml);
+    EXPECT_EQ(code, fields.code);
+    EXPECT_EQ(region, fields.region);
+  }
+}
+
 TEST(S3ObjectStoreTest, KeysOverTheAwsLimitAreRefusedBeforeAnyRequest) {
   S3FaultProxy proxy;
   S3ObjectStore store(protocolOptions(proxy.endpoint()), std::make_shared<TestCredentials>());

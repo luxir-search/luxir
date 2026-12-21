@@ -9,6 +9,7 @@
 #include "luxir/store/object/ObjectDirectory.h"
 #include "luxir/store/object/ObjectUpload.h"
 #include "luxir/store/object/S3Curl.h"
+#include "luxir/store/object/S3List.h"
 #include "luxir/store/object/S3ObjectStore.h"
 #include "luxir/util/DateTime.h"
 #include "luxir/util/log.h"
@@ -696,6 +697,70 @@ std::string stsError(std::string_view code) {
   return std::format("<ErrorResponse xmlns=\"{}\"><Error><Type>Sender</Type><Code>{}</Code>"
                      "<Message>synthetic-reply</Message></Error><RequestId>synthetic-id</RequestId></ErrorResponse>",
                      stsNamespace, code);
+}
+
+TEST(S3ListTest, StsErrorCodeRequiresOneDirectPath) {
+  const std::string error("<Error><Code>Throttling</Code></Error>");
+  const auto valid = stsError("Throttling");
+  EXPECT_EQ("Throttling", s3::stsErrorCode(valid));
+  for (const auto& xml : {
+           error,
+           "<ErrorResponse><Details>" + error + "</Details></ErrorResponse>",
+           std::string("<ErrorResponse><Error><Details><Code>Throttling</Code></Details></Error></ErrorResponse>"),
+           "<ErrorResponse>" + error + error + "</ErrorResponse>",
+           stsError("Throttling</Code><Code>Throttling"),
+           valid.substr(0, valid.size() - 1),
+           valid + "trailing junk"}) {
+    SCOPED_TRACE(xml);
+    EXPECT_TRUE(s3::stsErrorCode(xml).empty());
+  }
+}
+
+TEST(S3ListTest, StsFieldsRequireUniqueDirectPathsAndBorrowRawText) {
+  auto expiry = std::chrono::sys_days(std::chrono::year(2099) / 1 / 2);
+  const auto valid = stsSession(1, expiry);
+  auto fields = s3::stsFields(valid);
+  ASSERT_TRUE(fields.has_value());
+  constexpr std::string_view access = "AKIDGEN1";
+  constexpr std::string_view secret = "synthetic-secret-1";
+  constexpr std::string_view token = "synthetic-token-1&amp;more";
+  EXPECT_TRUE(fields->accessKey == access);
+  EXPECT_TRUE(fields->secretKey == secret);
+  EXPECT_TRUE(fields->sessionToken == token);
+  EXPECT_TRUE(fields->expiration == "2099-01-02T00:00:00.250Z");
+  EXPECT_TRUE(fields->arn == assumedRole);
+  auto tokenOffset = valid.find(token);
+  ASSERT_NE(valid.npos, tokenOffset);
+  EXPECT_TRUE(fields->sessionToken.data() == valid.data() + tokenOffset);
+
+  for (auto name : {"AssumeRoleWithWebIdentityResult", "Credentials", "AssumedRoleUser",
+                    "AccessKeyId", "SecretAccessKey", "SessionToken", "Expiration", "Arn"}) {
+    SCOPED_TRACE(name);
+    auto first = valid.find('<' + std::string(name) + '>');
+    ASSERT_NE(valid.npos, first);
+    auto close = "</" + std::string(name) + '>';
+    auto last = valid.find(close, first);
+    ASSERT_NE(valid.npos, last);
+    last += close.size();
+    auto element = std::string_view(valid).substr(first, last - first);
+
+    auto duplicate = valid;
+    duplicate.insert(last, element);
+    EXPECT_FALSE(s3::stsFields(duplicate).has_value());
+    auto nested = valid;
+    nested.replace(first, element.size(), "<Details>" + std::string(element) + "</Details>");
+    EXPECT_FALSE(s3::stsFields(nested).has_value());
+  }
+
+  constexpr std::string_view root = "AssumeRoleWithWebIdentityResponse";
+  auto wrongRoot = valid;
+  wrongRoot.replace(wrongRoot.rfind(root), root.size(), "Other");
+  wrongRoot.replace(wrongRoot.find(root), root.size(), "Other");
+  const auto truncated = valid.substr(0, valid.size() - 1);
+  const auto trailing = valid + "trailing junk";
+  EXPECT_FALSE(s3::stsFields(wrongRoot).has_value());
+  EXPECT_FALSE(s3::stsFields(truncated).has_value());
+  EXPECT_FALSE(s3::stsFields(trailing).has_value());
 }
 
 struct WebIdentityEndpoint {
