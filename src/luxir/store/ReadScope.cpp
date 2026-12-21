@@ -8,6 +8,8 @@
 #include "cache/CachedInputFile.h"
 #include "cache/PinPath.h"
 #include "luxir/util/Signal.h"
+#include <algorithm>
+#include <functional>
 #include <string_view>
 
 namespace luxir {
@@ -149,25 +151,37 @@ std::optional<ReadScopeAccess::ProtectedRange> ReadScopeAccess::protectedRange(c
 bool ReadScopeAccess::PinAdmission::add(const ReadRange& range) {
   auto extent = protectedRange(range);
   if (!extent || !extent->file) return true;
-  auto [first, end] = ranges.equal_range(extent->file);
-  uint64_t charge = extent->past - extent->first;
-  for (auto it = first; it != end; ++it) {
-    auto start = std::max(extent->first, it->second.first);
-    auto past = std::min(extent->past, it->second.past);
-    if (start < past) charge -= past - start;
-  }
-  if (charge > remaining) return false;
-  remaining -= charge;
-  for (auto it = first; it != end;) {
-    if (extent->past < it->second.first || extent->first > it->second.past) {
-      ++it;
-    } else {
-      extent->first = std::min(extent->first, it->second.first);
-      extent->past = std::max(extent->past, it->second.past);
-      it = ranges.erase(it);
+  Run added{extent->first, extent->past};
+  uint64_t charge = added.past - added.first;
+  if (recent == files.size() || files[recent].file != extent->file) {
+    recent = (size_t)(std::ranges::lower_bound(files, extent->file, std::less<const void*>(), &FileRuns::file) - files.begin());
+    if (recent == files.size() || files[recent].file != extent->file) {
+      if (charge > remaining) return false;
+      files.insert(files.begin() + (ptrdiff_t)recent, {extent->file, {{added}, files.get_allocator()}});
+      remaining -= charge;
+      return true;
     }
   }
-  ranges.emplace(extent->file, *extent);
+  auto& runs = files[recent].runs;
+  // The runs [from, to) overlap or touch the range and become one run with it.
+  auto from = runs.end();
+  if (runs.back().past >= added.first) {
+    from = runs.back().first <= added.first ? runs.end() - 1
+        : std::ranges::partition_point(runs, [&](const Run& run) { return run.past < added.first; });
+  }
+  auto to = from;
+  for (; to != runs.end() && to->first <= extent->past; ++to) {
+    charge -= std::min(extent->past, to->past) - std::max(extent->first, to->first);
+    added.first = std::min(added.first, to->first);
+    added.past = std::max(added.past, to->past);
+  }
+  if (charge > remaining) return false;
+  if (from == to) runs.insert(from, added);
+  else {
+    *from = added;
+    runs.erase(from + 1, to);
+  }
+  remaining -= charge;
   return true;
 }
 

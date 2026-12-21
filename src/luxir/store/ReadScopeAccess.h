@@ -5,7 +5,7 @@
 #include <array>
 #include <expected>
 #include <memory_resource>
-#include <unordered_map>
+#include <vector>
 
 #include "InputFile.h"
 #include "ReadScope.h"
@@ -176,10 +176,19 @@ public:
 
   // Estimate a batch against the ceiling without promising entitlement.
   class PinAdmission {
-    std::pmr::unordered_multimap<const void*, ProtectedRange> ranges;
+    struct Run { uint64_t first, past; };
+    // The union of a file's ranges: ascending runs with a gap between any two.
+    struct FileRuns {
+      const void* file;
+      std::pmr::vector<Run> runs;
+    };
+    std::pmr::vector<FileRuns> files; // By address.
+    size_t recent = 0; // The file last looked up: a batch's ranges cluster by file.
     uint64_t remaining;
   public:
-    PinAdmission(uint64_t ceiling, std::pmr::memory_resource* memory) : ranges(memory), remaining(ceiling) {}
+    PinAdmission(uint64_t ceiling, std::pmr::memory_resource* memory) : files(memory), remaining(ceiling) {}
+    // False, with nothing changed, when the range's uncovered part does not fit.
+    // Constant time when a file's ranges come in ascending order.
     bool add(const ReadRange& range);
   };
 

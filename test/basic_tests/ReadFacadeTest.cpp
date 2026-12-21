@@ -7,6 +7,7 @@
 #include <barrier>
 #include <latch>
 #include <semaphore>
+#include <set>
 #include <thread>
 #include "luxir/index/PostingsWriter.h"
 #include "luxir/reader/RowReadAhead.h"
@@ -20,6 +21,7 @@
 #include "luxir/store/ReadScopeAccess.h"
 #include "luxir/store/ReadScopeBinding.h"
 #include "luxir/util/Signal.h"
+#include "luxir/util/random.h"
 #include "luxir/store/VerifiedDirectory.h"
 #include "luxir/store/cache/RangeCache.h"
 #include "test/LuxirTest.h"
@@ -362,6 +364,48 @@ TEST(ReadFacadeTest, ProductionFacadePropagatesLedgerAndPinAdmissionFailuresAndR
     EXPECT_EQ(ops, input->snapshot().ops);
   }
   EXPECT_EQ(0u, pins->bytes.load());
+}
+
+// Every decision matches a plain set of charged pages, whatever the order, and a refusal changes nothing.
+TEST(ReadFacadeTest, PinAdmissionChargesTheUnionOfItsRanges) {
+  cache::CacheOptions options;
+  options.chunkBytes = 4 * CHUNK;
+  options.capacityBytes = 16ULL << 20;
+  auto allocations = std::make_shared<Allocations>();
+  auto core = std::make_shared<cache::RangeCache>(options, allocations);
+  std::vector<std::unique_ptr<InputFile>> files;
+  for (uint64_t bytes : {40 * options.chunkBytes, 23 * options.chunkBytes + 17, 9 * CHUNK + 1}) {
+    files.push_back(std::make_unique<InputFile>(core, testSource(bytes), allocations));
+  }
+  SplitMix64 rng(1);
+  int refused = 0;
+  for (int batch = 0; batch < 600; ++batch) {
+    std::vector<std::array<uint64_t, 3>> reads;  // file, offset, length
+    for (int i = 0; i < 60; ++i) {
+      uint64_t file = rng() % files.size(), size = files[file]->size(), offset = rng() % size;
+      uint64_t longest = i % 5 ? 800 : 3 * options.chunkBytes;
+      reads.push_back({file, offset, std::min(rng() % longest, size - offset)});
+      if (i % 7 == 0) reads.push_back(reads[rng() % reads.size()]);
+    }
+    if (batch % 3 == 0) std::ranges::sort(reads);
+    uint64_t ceiling = batch % 4 ? rng() % (64 * options.chunkBytes) : UINT64_MAX;
+    ReadScopeAccess::PinAdmission admission(ceiling, std::pmr::get_default_resource());
+    std::set<std::pair<uint64_t, uint64_t>> held;
+    for (auto [file, offset, length] : reads) {
+      auto all = held;
+      if (length) {
+        uint64_t size = files[file]->size(), last = std::min(offset + length + kReadViewSlack, size) - 1;
+        uint64_t end = std::min((last / options.chunkBytes + 1) * options.chunkBytes, size);
+        for (uint64_t at = offset / options.chunkBytes * options.chunkBytes; at < end; at += CHUNK) all.emplace(file, at);
+      }
+      bool fits = all.size() * CHUNK <= ceiling;
+      auto part = ReadPart::wholeFile(*files[file], PartKind::DOCS);
+      ASSERT_EQ(fits, admission.add(part.subrange(offset, length))) << batch << " " << file << " " << offset;
+      if (fits) held = std::move(all);
+      else ++refused;
+    }
+  }
+  EXPECT_GT(refused, 1000);
 }
 
 TEST(ReadFacadeTest, CachedSegmentSlicesReachTheInlinePinPath) {
