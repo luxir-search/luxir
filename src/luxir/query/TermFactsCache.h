@@ -129,6 +129,7 @@ struct CachedFieldInfo {
   std::span<TermsEnum*> termsEnums = {};
   boost::unordered_node_map<std::string_view, CachedTermInfo, PackedTermHash, PackedTermEqual, MemPool::allocator<std::pair<const std::string_view, CachedTermInfo>>> termInfos;
   ColdState* cold = nullptr; // Direct resolved fields keep no cold state.
+  bool termsChecked = false; // A term reader checked the segments' layouts (requireStringTerms).
 
   explicit CachedFieldInfo(MemPool& pool, size_t initialMapSize=4) : termInfos(initialMapSize, pool.getAllocator()) {}
 
@@ -388,7 +389,8 @@ public:
   void publishWindow(const Query& owner, size_t segment, std::vector<int32_t> docs);
   const IndexReader& ownerReader() const noexcept { return reader; }
 
-  /// Returns nullptr if the field is not found in any segment.
+  /// Returns nullptr if the field is not found in any segment. For the
+  /// field's term readers: throws if some live documents hold it column-only.
   CachedFieldInfo* getCachedFieldInfo(std::string_view field) {
     auto [iter, inserted] = fieldInfoMap.try_emplace(field, pool, 4);
     CachedFieldInfo& result = iter->second;
@@ -400,7 +402,12 @@ public:
         throw;
       }
     }
-    return result.segInfos.exists() ? &result : nullptr;
+    if (!result.segInfos.exists()) return nullptr;
+    if (!result.termsChecked) {
+      reader.requireStringTerms(result.segInfos);
+      result.termsChecked = true;
+    }
+    return &result;
   }
 
 private:

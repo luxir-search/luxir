@@ -5,6 +5,8 @@
 #include "luxir/store/Manifest.h"
 #include "luxir/index/CommitSnapshot.h"
 #include "luxir/index/LiveDocsWriter.h"
+#include "luxir/index/MergeCompatibility.h"
+#include "luxir/reader/DocsReader.h"
 #include "luxir/reader/FieldMetadataMemory.h"
 #include "luxir/reader/Postings.h"
 #include "luxir/reader/OwnershipMapper.h"
@@ -840,6 +842,45 @@ const IndexReader::FieldNameEntry* IndexReader::FieldCache::insert(std::unique_p
   return kept;
 }
 
+void IndexReader::requireStringTerms(const FieldSegments& fields) const {
+  bool indexed = false;
+  if (snapshot->schema) {
+    auto* type = snapshot->schema->getFieldTypePtr(fields.name());
+    indexed = type && type->isSet(FieldType::INDEX_DOCS);
+  }
+  bool columnOnly = false;
+  for (size_t i = 0; i < fields.size() && !(indexed && columnOnly); i++) {
+    const auto* info = fields.at(i);
+    if (!info || FieldType::storage(info->type) != FieldType::Storage::TERMS) continue;
+    if (!info->bytesColumn()) {
+      indexed |= info->terms() != nullptr;
+      continue;
+    }
+    if (columnOnly) continue;
+    const auto& segment = fields.segments[i];
+    int32_t live = segment.numLive();
+    columnOnly = live && info->docsWithField;
+    if (columnOnly && info->docsWithField <= segment.maxDoc() - live) {
+      // Too few live rows to prove one has a value: look for one.
+      OperationReadScope reads;
+      ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
+      const auto& bits = segment.liveDocs()->bitset();
+      DocsReader docs(segment.postingsReader(), *info);
+      auto rows = docs.bitmapIterator();
+      columnOnly = false;
+      for (int32_t row = rows.next(); row != screaming::BitSet::END && !columnOnly; row = rows.next()) {
+        columnOnly = bits.get(row);
+      }
+    }
+  }
+  if (indexed && columnOnly) {
+    throw ApiError(ErrorKind::FAILED_PRECONDITION, MIXED_STRING_STORAGE, std::format(
+        "String field '{}' is column-only in segments written before its `index` setting changed, "
+        "so its terms leave out their documents; reindex them to query, facet, collapse or "
+        "aggregate the field's terms", fields.name()));
+  }
+}
+
 Bm25Params IndexReader::bm25(std::string_view name) const {
   if (!snapshot->schema) return {};
   auto* type = snapshot->schema->getFieldTypePtr(name);
@@ -889,6 +930,7 @@ std::shared_ptr<OrdMap> IndexReader::getOrdMap(std::string_view name) {
   auto fields = field(name);
   if (!fields.exists()) return {};
   return fields.entry->ordMap.getOrCreate([&] {
+    requireStringTerms(fields);
     OperationReadScope operation;
     ReadFrameBinding binding(ReadFrame::independent(&operation.scope));
     return OrdMap::build(fields, *this);

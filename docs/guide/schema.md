@@ -1656,6 +1656,13 @@ sort by their values. An indexed segment sorts by the term, which
 the whole value. Values up to 255 bytes therefore order exactly across the two
 layouts; longer values order by the bytes each layout keeps.
 
+Term queries, string facets, collapse and `count_distinct` keys, and
+`cardinality` read the field's terms, which column-only segments do not
+have. After a change from column-only to indexed, they fail with
+`mixed_string_storage` while a live document is left in a segment written
+before the change; reindex or delete those documents. After a change the
+other way, they are rejected as on any column-only field.
+
 A force merge refuses selected sources with live values that disagree on a
 field's persisted type or type parameters. This check takes precedence over
 `mixed_string_storage`, which is the error for selected live values in both
