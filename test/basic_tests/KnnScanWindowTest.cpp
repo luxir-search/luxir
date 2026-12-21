@@ -408,6 +408,46 @@ TEST(KnnScanWindowTest, cachedFlatScansReadBoundedWindows) {
   }
 }
 
+// A walk split into ranges reads windows or vector by vector as the whole
+// walk does, and returns the same hits.
+TEST(KnnScanWindowTest, splitWalksReadAsTheWholeWalk) {
+  auto saved = KnnQuery::tuning;
+  auto grains = std::pair{KnnQuery::scanTaskGrainVectors, KnnQuery::flatScanTaskGrainValues};
+  auto restore = scope_guard([&] {
+    KnnQuery::tuning = saved;
+    std::tie(KnnQuery::scanTaskGrainVectors, KnnQuery::flatScanTaskGrainValues) = grains;
+  });
+  KnnQuery::tuning.scanWindowBytes = kWindowBytes;
+  KnnQuery::tuning.scanAheadBytes = kAheadBytes;
+
+  auto path = std::filesystem::temp_directory_path() / ("luxir-knnwin-" + newUuid());
+  std::filesystem::remove_all(path);
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  auto config = cachedConfig(path);
+  {
+    LuxirNode node(config);
+    indexCorpus(node);
+  }
+  struct Case { const char *field, *filterField, *filterValue; bool perVector; };
+  for (auto c : {Case{"multi_vs", "p_s", "yes", false}, Case{"sparse_v", "p_s", "yes", false},
+                 Case{"multi_vs", "r_s", "y", true}}) {
+    SCOPED_TRACE(std::string(c.field) + " " + c.filterField + ":" + c.filterValue);
+    // Whether the search split, and whether it read vector by vector.
+    auto scan = [&](int64_t grain, Hits& hits) {
+      KnnQuery::scanTaskGrainVectors = KnnQuery::flatScanTaskGrainValues = grain;
+      LuxirNode node(config);  // reopened: nothing is resident
+      int64_t ranges = KnnQuery::flatRangeUnitsForTests.load(), perVector = KnnQuery::perVectorScansForTests.load();
+      hits = exactKnn(node, c.field, c.filterField, c.filterValue);
+      return std::pair{KnnQuery::flatRangeUnitsForTests.load() > ranges, KnnQuery::perVectorScansForTests.load() > perVector};
+    };
+    Hits whole, split;
+    EXPECT_EQ(std::pair(false, c.perVector), scan((int64_t)1 << 40, whole));
+    EXPECT_EQ(std::pair(true, c.perVector), scan(4, split));
+    EXPECT_FALSE(whole.ids.empty());
+    EXPECT_EQ(whole, split);
+  }
+}
+
 // A failed read fails the search that needed it, and leaves later searches alone.
 TEST(KnnScanWindowTest, failedReadsFailTheSearch) {
   auto saved = KnnQuery::tuning;

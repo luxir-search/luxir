@@ -352,6 +352,8 @@ private:
     int64_t seek(int32_t doc) {
       if (ended) return -1;
       while (position == batch.size || batch.docs[batch.size - 1] < doc) {
+        // A walk that starts mid-segment must not decode everything before it.
+        values.skipTo(doc);
         if (!values.next(batch)) { ended = true; return -1; }
         position = 0;
       }
