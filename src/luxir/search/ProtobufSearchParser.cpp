@@ -1194,7 +1194,18 @@ public:
     auto fail = [&](std::string_view what) {
       throw RequestError(std::format("facet '{}': {}", facetName, what));
     };
-    if (facetReq.count_unit) fail("count_unit is not supported; a composite facet counts documents");
+    // A composite facet counts documents. Group counts per tuple would need
+    // every (tuple, group) pair across segments, beyond the page-only memory
+    // bound, so an inherited group measure is an error rather than ignored.
+    using Unit = api::FieldFacet_::CountUnit;
+    if (facetReq.count_unit && *facetReq.count_unit != Unit::DOCS) {
+      fail(*facetReq.count_unit == Unit::GROUPS
+          ? "count_unit groups is not supported; a composite facet counts documents"
+          : "invalid count_unit");
+    }
+    if (!facetReq.count_unit && inheritedFacetMeasure != nullptr) {
+      fail("composite facets count documents; set count_unit: docs");
+    }
     int64_t limit = facetReq.limit ? std::max<int64_t>(*facetReq.limit, -1) : 5;
     int64_t minCount = facetReq.mincount.value_or(1);
     if (minCount < 1) fail("mincount must be positive");

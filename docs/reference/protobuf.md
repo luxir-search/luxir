@@ -943,7 +943,7 @@ Buckets of value tuples, one key per source, for paging through every combinatio
 | <a id="field-luxir.compositefacet.mincount"></a>[`mincount`](#field-luxir.compositefacet.mincount) | 3 | `int64` | optional | Minimum bucket count; must be positive. Unset = 1, which keeps only the page in memory; a larger value counts every tuple after \`after\` first. |
 | <a id="field-luxir.compositefacet.after"></a>[`after`](#field-luxir.compositefacet.after) | 4 | [`Val`](#message-luxir.val) | singular | Starts the page after this tuple: an array with one value per source, null for a missing key, such as the previous page's FacetResult.next\_after. The tuple need not exist. |
 | <a id="field-luxir.compositefacet.ops"></a>[`ops`](#field-luxir.compositefacet.ops) | 5 | map&lt;`string`, [`SearchOp`](#message-luxir.searchop)&gt; | map | sub-operations performed per bucket |
-| <a id="field-luxir.compositefacet.count_unit"></a>[`count_unit`](#field-luxir.compositefacet.count_unit) | 6 | [`FieldFacet.CountUnit`](#enum-luxir.fieldfacet.countunit) | optional | Not supported yet: a composite facet counts documents. |
+| <a id="field-luxir.compositefacet.count_unit"></a>[`count_unit`](#field-luxir.compositefacet.count_unit) | 6 | [`FieldFacet.CountUnit`](#enum-luxir.fieldfacet.countunit) | optional | A composite facet counts documents. Where facets inherit a group measure (under a collapsed list, or below a facet counting groups or distinct keys), unset is an error and DOCS must be explicit. GROUPS is not supported. |
 
 <a id="message-luxir.compositesource"></a>
 

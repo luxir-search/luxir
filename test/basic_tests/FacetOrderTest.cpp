@@ -188,6 +188,15 @@ protected:
     return buckets;
   }
 
+  // Runs a whole request; the error message, or empty.
+  std::string requestError(const std::string& json) {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(json, req->rawRequest(), req->mr);
+    req->collection("main");
+    req->execute();
+    return req->ok() ? "" : req->errorMsg();
+  }
+
   // The same body on the string, integer, and text fields, as string labels.
   void expectAll(const std::string& body, const Buckets& strings) {
     Buckets ints;
@@ -697,8 +706,7 @@ TEST_F(FacetOrderTest, compositeSubOpsAndErrors) {
            std::pair{R"({"sources":[{"field":"at","time_zone":"UTC"}]})", "require gap or calendar_gap"},
            std::pair{R"({"sources":[{"field":"at","gap":1000,"time_zone":"Nowhere/City"}]})", "source 'at'"},
            std::pair{R"({"sources":[{"field":"cat_s"}],"mincount":0})", "mincount must be positive"},
-           std::pair{R"({"sources":[]})", "sources must not be empty"},
-           std::pair{R"({"sources":[{"field":"cat_s"}],"count_unit":"docs"})", "count_unit is not supported"}}) {
+           std::pair{R"({"sources":[]})", "sources must not be empty"}}) {
     auto error = run(body, "", "composite_facet").error;
     EXPECT_NE(std::string::npos, error.find(message)) << body << ": " << error;
   }
@@ -706,4 +714,47 @@ TEST_F(FacetOrderTest, compositeSubOpsAndErrors) {
   // has no sources.
   EXPECT_ANY_THROW(run(R"({"sources":[{"field":"cat_s"}],"sort":["val"]})", "", "composite_facet"));
   EXPECT_ANY_THROW(run(R"({"field":"cat_s","sources":[{"field":"cat_s"}]})"));
+}
+
+// Facets under a collapsed list or below a group or distinct count inherit
+// that measure. A composite facet counts documents only, so it fails there
+// until the caller asks for documents.
+TEST_F(FacetOrderTest, compositeRequiresDocsUnderAGroupMeasure) {
+  const std::string facet = R"({"composite_facet":{"sources":[{"field":"n_i"}]}})";
+  const std::string docs = R"({"composite_facet":{"sources":[{"field":"n_i"}],"count_unit":"docs"}})";
+  auto collapsed = [](const std::string& op) {
+    return R"({"collapse":"cat_s","limit":0,"ops":{"f":)" + op + "}}";
+  };
+  auto fused = [](const std::string& op) {
+    return R"({"ops":{"u":{"fusion":{"rrf":{},"sources":{"all":{"limit":-1}},"limit":0,"collapse":"cat_s","ops":{"f":)"
+        + op + "}}}}}";
+  };
+  auto belowDistinct = [](const std::string& op) {
+    return R"({"ops":{"p":{"field_facet":{"field":"v_i","count_distinct":"cat_s","ops":{"f":)" + op + "}}}}}";
+  };
+  for (const auto& json : {collapsed(facet), fused(facet), belowDistinct(facet)}) {
+    SCOPED_TRACE(json);
+    EXPECT_NE(std::string::npos, requestError(json).find("set count_unit: docs"));
+  }
+  for (const auto& json : {fused(docs), belowDistinct(docs),
+                           // collapse.ops counts documents already.
+                           std::string(R"({"collapse":{"field":"cat_s","ops":{"f":)" + facet + R"(}},"limit":1})")}) {
+    SCOPED_TRACE(json);
+    EXPECT_EQ("", requestError(json));
+  }
+  // The five documents of group a, all with n_i 1, count as five.
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(collapsed(docs), req->rawRequest(), req->mr);
+  req->collection("main");
+  req->execute();
+  ASSERT_TRUE(req->ok()) << req->errorMsg();
+  const auto& result = *req->docList()->ops.at("f")->facetResult();
+  ASSERT_LT(0u, result.counts.size());
+  EXPECT_EQ("1", label(*result.bucket_ids, 0));
+  EXPECT_EQ(5, result.counts[0]);
+
+  EXPECT_NE(std::string::npos, requestError(collapsed(
+      R"({"composite_facet":{"sources":[{"field":"n_i"}],"count_unit":"groups"}})")).find("not supported"));
+  EXPECT_ANY_THROW(requestError(collapsed(
+      R"({"composite_facet":{"sources":[{"field":"n_i"}],"count_distinct":"cat_s"}})")));
 }

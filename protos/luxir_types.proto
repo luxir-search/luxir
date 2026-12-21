@@ -1287,7 +1287,10 @@ message CompositeFacet {
   // FacetResult.next_after. The tuple need not exist.
   Val after = 4;
   map<string, SearchOp> ops = 5; // sub-operations performed per bucket
-  // Not supported yet: a composite facet counts documents.
+  // A composite facet counts documents. Where facets inherit a group
+  // measure (under a collapsed list, or below a facet counting groups or
+  // distinct keys), unset is an error and DOCS must be explicit. GROUPS is
+  // not supported.
   optional FieldFacet.CountUnit count_unit = 6;
 }
 

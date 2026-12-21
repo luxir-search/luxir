@@ -172,6 +172,10 @@ The count uses the collapse key and its missing policy, including tuple keys.
 }
 ```
 
+A [composite facet](#composite-buckets) cannot count groups: under a collapsed
+list, or below a facet that counts groups or distinct keys, it requires
+`count_unit: "docs"`.
+
 `count_unit: "docs"` counts documents. `count_unit: "groups"` requires an
 enclosing collapsed list and uses the nearest one's key and missing policy.
 Nested facets inherit their parent's measure, including an explicit
@@ -434,6 +438,13 @@ descending; `after` then takes `null` for that key.
 | `mincount` | Drop tuples below this count. Must be positive; default `1`. |
 | `after` | Start the page after this tuple. |
 | `ops` | Per-bucket sub-facets, metrics, or `top_docs` / `fusion` lists. |
+| `count_unit` | `docs` only. Required where facets would count groups; see below. |
+
+A composite facet counts documents. Where other facets inherit a group
+measure (under a collapsed list, or below a facet with `count_distinct` or
+`count_unit: "groups"`), a composite facet without `count_unit: "docs"` is an
+error rather than a silent switch to document counts. Its sub-facets then
+inherit document counts.
 
 With the default `mincount` the facet keeps only the page while it reads the
 result set, so memory does not grow with the number of combinations; a
