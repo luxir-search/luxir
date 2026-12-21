@@ -423,14 +423,18 @@ TEST(CacheLayerConfigurationTest, CheckedWrapperEnforcesBothOpenPathsAndRamLimit
 }
 
 TEST(CacheLayerConfigurationTest, ChunkSizeOptionReachesTheCache) {
+  // A chunk is at least a page, so the non-default size is two pages.
+  uint64_t chunk = 2 * minCacheChunk();
+  if (chunk > (64 << 10)) GTEST_SKIP() << "only the default chunk size fits this page size";
   auto config = cachedConfig();
-  config.store.options["cache"]["chunk-bytes"] = "8KiB";
+  config.store.options["cache"]["chunk-bytes"] = std::to_string(chunk >> 10) + "KiB";
   {
     LuxirNode node(config, LuxirNode::Mode::PULL);
     populate(node);
     query(node, CollectionId::of("main"));
-    EXPECT_NE(std::string::npos, node.collections().storage().describe().find("chunk-bytes=8192,"));
-    EXPECT_EQ(8192u, node.collections().storage().find<CacheDirFactory>()->chunkBytes());
+    EXPECT_NE(std::string::npos,
+              node.collections().storage().describe().find("chunk-bytes=" + std::to_string(chunk) + ","));
+    EXPECT_EQ(chunk, node.collections().storage().find<CacheDirFactory>()->chunkBytes());
   }
   for (auto invalid : {"2KiB", "12KiB", "128KiB"}) {
     config.store.options["cache"]["chunk-bytes"] = invalid;

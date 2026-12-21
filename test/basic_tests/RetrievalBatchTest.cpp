@@ -1191,8 +1191,11 @@ TEST_P(RetrievalBatchTest, WarmDictionaryCoverAndHoles) {
   auto firstHit = terms.blockPart(terms.blockForOrd(first).ordinal).slice;
   uint64_t target = firstHit.location.offset() / CHUNK * CHUNK;
   uint64_t offsetHole = offsets.location.offset() / CHUNK * CHUNK;
-  // The holes need a target chunk, an unrelated chunk and the table's chunk with resident chunks between.
-  if (target <= blocks.location.offset() || offsetHole < target + 4 * CHUNK) {
+  int next = first + 4 * Postings::TERMS_BLOCK_SIZE;
+  uint64_t secondChunk = terms.blockPart(terms.blockForOrd(next).ordinal).slice.location.offset() / CHUNK * CHUNK;
+  // The holes need a target chunk, an unrelated chunk and the table's chunk with resident chunks between;
+  // the pressure cases keep a later block's chunk resident apart from the target's.
+  if (target <= blocks.location.offset() || offsetHole < target + 4 * CHUNK || secondChunk == target) {
     GTEST_SKIP() << "the fixture's dictionary spans too few cache chunks at this page size";
   }
   uint64_t unrelated = offsetHole - 2 * CHUNK;
@@ -1316,10 +1319,6 @@ TEST_P(RetrievalBatchTest, WarmDictionaryCoverAndHoles) {
             ASSERT_TRUE(dict.seekOrd(first + Postings::TERMS_BLOCK_SIZE));
             EXPECT_EQ(ids[first + Postings::TERMS_BLOCK_SIZE], dict.term());
             if (!precovered) {
-              int next = first + 4 * Postings::TERMS_BLOCK_SIZE;
-              auto second = terms.blockPart(terms.blockForOrd(next).ordinal).slice;
-              uint64_t secondChunk = second.location.offset() / CHUNK * CHUNK;
-              ASSERT_NE(target, secondChunk);
               ASSERT_TRUE(dict.seekOrd(next));
               ASSERT_GT(counts->discardUnpinned(), 0u);
               EXPECT_EQ(cache::ABSENT, stateAt(target));
@@ -3397,6 +3396,7 @@ TEST_P(RetrievalBatchTest, OrdinalArrayWriterAnswersAcrossStoredFallback) {
 
 TEST_P(RetrievalBatchTest, OrdinalArrayWindowsAcrossEncodings) {
   if (LuxirTest::cachedStorage()) GTEST_SKIP() << "needs a writer directory with direct reads";
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
   CollectionHelper helper;
   labelsSchema(helper);
   helper.getIndexWriter()->setMergeFactor(32);
@@ -5906,6 +5906,12 @@ TEST_P(RetrievalBatchTest, MixedStreamedRepeatedOwnersWithArrayAndMissing) {
   auto part = field.terms()->dictionaryBlocks();
   auto selectedBlock = terms.blockPart(block).slice;
   ASSERT_LE(part.bytes + field.termBlockOffsets().bytes, 64 * 1024u);
+  // Opening the segment reads the offsets table after the dictionary, so a chunk it shares with the
+  // selected block is resident before the first query.
+  uint64_t blockChunk = (selectedBlock.location.offset() + selectedBlock.bytes - 1) / CHUNK;
+  if (blockChunk >= field.termBlockOffsets().location.offset() / CHUNK) {
+    GTEST_SKIP() << "the selected block shares a cache chunk with the offsets table at this page size";
+  }
   for (bool headroom : {false, true}) {
     if (headroom && !GetParam()) continue;
     SCOPED_TRACE(headroom);
