@@ -235,7 +235,8 @@ class BoundValueProgram {
   MemPool* pool = nullptr;
   ValueBounds cachedScoreBounds;
   bool boundsCached = false;
-  // Numeric single-valued column nodes, whose per-leaf stats can narrow bounds.
+  // Numeric column nodes with at most one value per document in this segment,
+  // whose per-leaf stats can narrow bounds.
   std::span<uint32_t> windowColumns;
   std::span<ValueBounds> windowScratch;
 

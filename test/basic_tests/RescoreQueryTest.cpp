@@ -3,6 +3,7 @@
 
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <random>
 #include <string>
 #include <string_view>
@@ -189,6 +190,98 @@ TEST_F(RescoreQueryTest, columnWindowsSkipWithoutChildBlocks) {
   EXPECT_EQ(5000, exhaustive.visited);
   // Once the heap holds the top value, the lower leaves are skipped.
   EXPECT_LT(pruned.visited, exhaustive.visited / 2);
+}
+
+// Whether a multi-valued field's column gets per-leaf bounds is decided per
+// segment, by whether any document there holds two values.
+TEST_F(RescoreQueryTest, arrayFieldWindowsMatchExhaustiveResults) {
+  CollectionHelper helper;
+  helper.clear();
+  helper.getIndexWriter()->setMergeFactor(100);
+  std::mt19937 gen((uint32_t)rng_seed);
+  auto jitter = [&](int span) { return (int)(gen() % (uint32_t)span); };
+  constexpr int PER_SEGMENT = 3000;
+  int next = 0;
+  auto makeDoc = [&](int i, bool twoValues) {
+    // Neighboring leaves differ and the peak is in the second segment, so a
+    // leaf looked up there by the wrong rank would skip the best documents.
+    int cluster = (i / 512) * 5 % 17;
+    int64_t n = (cluster - 6) * 40 + jitter(4);
+    double d = (double)(cluster - 6) * 2.5 + jitter(3) * 0.25;
+    Doc doc = flatdoc("id", std::to_string(i), "n_is", twoValues ? vec_i(n, n + 1) : vec_i(n),
+                      "d_ds", twoValues ? std::vector<double>{d, d - 40.0} : std::vector<double>{d},
+                      "f_fs", std::vector<double>{d}, "v_i", n);
+    // Missing, an empty array, or a value; NaN evaluates as missing.
+    int kind = jitter(4);
+    if (kind == 0) doc.push_back({"sp_is", std::vector<int64_t>{}});
+    if (kind > 1) doc.push_back({"sp_is", vec_i(cluster * 11 - 30 + jitter(3))});
+    bool nan = jitter(700) == 0;
+    doc.push_back({"nan_ds", std::vector<double>{nan ? std::numeric_limits<double>::quiet_NaN() : d}});
+    return doc;
+  };
+  auto addSegment = [&](int twoValuesEvery) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < PER_SEGMENT; i++, next++) {
+      docs.push_back(makeDoc(next, twoValuesEvery != 0 && i % twoValuesEvery == 1));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  };
+  auto check = [&](std::string_view label) {
+    auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+    auto schema = helper.collection().getSchema();
+    google::protobuf::Arena arena;
+    AllQuery all;
+    for (std::string_view expression : {
+             "min(n_is)", "max(n_is) * -1.5", "avg(n_is)", "median(n_is)", "def(sum(n_is), 0)",
+             "score * (log(1.2 * max(min(n_is), 0) + 2) / 2.302585092994046)",
+             "max(n_is * 2 + 1)", "max(abs(n_is))", "min(n_is) + max(d_ds)", "-min(d_ds)",
+             "max(f_fs)", "min(f_fs) * -2", "1 / (abs(min(n_is)) + 1)", "min(n_is) * v_i",
+             "def(min(sp_is), 0)", "def(max(sp_is), 1000)", "-def(min(sp_is), -3)", "count(sp_is)",
+             "def(max(sp_is + v_i), 0)", "def(max(nan_ds), 0)", "-def(min(nan_ds), 100)",
+             "gauss_decay(n_is, 0, 50, 10, 0.3)", "score * exp_decay(sp_is, 0, 20)"}) {
+      RescoreQuery query(&all, parseValue(arena, *schema, expression));
+      for (int64_t count : {3, 25}) {
+        expectSameTopK(*reader, query, fmt::format("{}: {}", label, expression), count);
+      }
+    }
+  };
+  addSegment(0);
+  check("one value");
+  addSegment(4);
+  addSegment(0);
+  check("mixed segments");
+  // An update gives documents of the first segment a second value, in a new one.
+  std::vector<Doc> updates;
+  for (int i = 0; i < 600; i++) updates.push_back(makeDoc(i * 2, i % 4 == 0));
+  ASSERT_TRUE(helper.indexAll(updates, UpdateMessage::COMMIT).success);
+  check("after update");
+}
+
+TEST_F(RescoreQueryTest, arrayFieldWindowsSkipInSingleValuedSegments) {
+  google::protobuf::Arena arena;
+  AllQuery all;
+  for (bool twoValues : {false, true}) {
+    CollectionHelper helper;
+    helper.clear();
+    std::vector<Doc> docs;
+    for (int i = 0; i < 5000; i++) {
+      int64_t n = 4 - i / 1000;
+      docs.push_back(flatdoc("id", std::to_string(i),
+                             "n_is", twoValues && i == 4999 ? vec_i(n, 3) : vec_i(n)));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+    auto schema = helper.collection().getSchema();
+    std::string_view expression = "score * (log(1.2 * min(n_is) + 2) / 2.302585092994046)";
+    RescoreQuery query(&all, parseValue(arena, *schema, expression));
+    expectSameTopK(*reader, query, expression, 5);
+    int64_t visited = collect(*reader, query, true, 5).visited;
+    if (twoValues) {
+      EXPECT_EQ(5000, visited);
+    } else {
+      EXPECT_LT(visited, 2500);
+    }
+  }
 }
 
 TEST_F(RescoreQueryTest, fieldMetadataBelongsToEachWeight) {

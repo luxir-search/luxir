@@ -2273,7 +2273,10 @@ BoundValueProgram::BoundValueProgram(MemPool& pool, const ValueProgram& program,
           numbers = !std::isnan(decode(encoded->min)) && !std::isnan(decode(encoded->max));
         }
         bound.storedAreValues = !floating || numbers;
-        if (!valueArray(node.type) && FieldType::isNumericColumn(node.columnType)
+        // Leaf zones are per value rank, which is the document rank only when
+        // this segment's column has one value per document. That can hold for
+        // a multi-valued field too, so ask the column and not the node type.
+        if (FieldType::isNumericColumn(node.columnType)
             && !bound.column->multiValued() && encoded != nullptr && !node.source) {
           bound.hasWindowBounds = true;
           windowColumnCount++;
