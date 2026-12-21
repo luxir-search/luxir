@@ -64,7 +64,7 @@ namespace luxir::api {
 
 // ---- forward declarations (all messages) ----
 struct SearchRequest; struct SearchOp; struct ExprOp; struct TopDocs;
-struct Diversify; struct Collapse; struct GroupComponent; struct GroupKey; struct GroupTable;
+struct Diversify; struct MatchedQueries; struct Collapse; struct GroupComponent; struct GroupKey; struct GroupTable;
 struct Fusion; struct RrfFusion; struct LinearFusion; struct SourceNormalization; struct SortSpec; struct Query;
 struct ToParentQuery; struct ExistsQuery; struct ConstantScoreQuery; struct BoostQuery; struct RescoreQuery; struct KnnQuery; struct Match; struct AnyOfQuery; struct Filter; struct BooleanQuery;
 struct PrefixQuery; struct WildcardQuery; struct RegexQuery; struct FuzzyQuery; struct PhraseQuery; struct SimpleQuery; struct RangeQuery;
@@ -1384,6 +1384,10 @@ struct Diversify {
   std::optional<int64_t> max_per_key;
   std::string_view owner;
 };
+struct MatchedQueries {
+  std::span<const std::string_view> names;
+  bool scores = false;
+};
 struct TopDocs {                                                 // all indirect/span/opt-scalar
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> row_ops;
   ::hpp_proto::optional_indirect_view<Query> query;
@@ -1401,8 +1405,7 @@ struct TopDocs {                                                 // all indirect
   DocFormat document_format = DocFormat::DEFAULT;                // align 4 (enum)
   bool get_scores = false;
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> decorate;
-  bool get_matched_queries = false;
-  bool include_named_queries_score = false;
+  ::hpp_proto::optional_indirect_view<MatchedQueries> matched_queries;
 };
 struct Fusion {                                                  // needs TopDocs, RrfFusion, LinearFusion
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> row_ops;
@@ -1420,12 +1423,11 @@ struct Fusion {                                                  // needs TopDoc
   DocFormat document_format = DocFormat::DEFAULT;                // align 4 (enum)
   bool get_scores = false;
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> decorate;
-  bool get_matched_queries = false;
-  bool include_named_queries_score = false;
+  ::hpp_proto::optional_indirect_view<MatchedQueries> matched_queries;
   bool explain_sources = false;
 };
 struct Domain {
-  std::optional<std::string_view> from_match;
+  std::optional<std::string_view> replay;
   std::optional<std::string_view> to;
   ::hpp_proto::optional_indirect_view<Query> query;
   std::span<const Query> filter;

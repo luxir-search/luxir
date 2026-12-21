@@ -1932,6 +1932,9 @@ public:
       FanoutScope* fanout;
       ExecutionWarnings* warnings;
       SupplierExecutionMode executionMode;
+      // A result list's own query and filters: named kNN clauses keep what
+      // they select (KnnSelection). Children inherit it.
+      bool keepSelections = false;
 
       PrepareContext(IndexReader& reader, std::span<DocSet* const> domainPerSeg,
                      FanoutScope* fanout, ExecutionWarnings* warnings,

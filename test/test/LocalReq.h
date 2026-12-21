@@ -89,7 +89,7 @@ public:
   OpCursor& countLimit(int64_t n = -1);
   OpCursor& getScores(bool v = true);
   OpCursor& minScore(float v);
-  OpCursor& getMatchedQueries(bool scores = false);  // TopDocs / Fusion, by op kind
+  OpCursor& matchedQueries(bool scores = false);  // every name; TopDocs / Fusion, by op kind
   OpCursor& documentFormat(luxir::api::DocFormat v);
   OpCursor& withStats() { return countLimit().getScores(); }
 
@@ -710,15 +710,11 @@ inline OpCursor& OpCursor::batchSize(int32_t n) { asTopDocs().batch_size = n; re
 inline OpCursor& OpCursor::countLimit(int64_t n) { asTopDocs().count_limit = n; return *this; }
 inline OpCursor& OpCursor::getScores(bool v) { asTopDocs().get_scores = v; return *this; }
 inline OpCursor& OpCursor::minScore(float v) { asTopDocs().min_score = v; return *this; }
-inline OpCursor& OpCursor::getMatchedQueries(bool scores) {
-  if (auto* td = std::get_if<luxir::api::TopDocs>(&op_->kind)) {
-    td->get_matched_queries = true;
-    td->include_named_queries_score = scores;
-  } else {
-    auto& f = std::get<luxir::api::Fusion>(op_->kind);
-    f.get_matched_queries = true;
-    f.include_named_queries_score = scores;
-  }
+inline OpCursor& OpCursor::matchedQueries(bool scores) {
+  auto* matched = req_->arenaNew<luxir::api::MatchedQueries>();
+  matched->scores = scores;
+  if (auto* td = std::get_if<luxir::api::TopDocs>(&op_->kind)) td->matched_queries = matched;
+  else std::get<luxir::api::Fusion>(op_->kind).matched_queries = matched;
   return *this;
 }
 inline OpCursor& OpCursor::documentFormat(luxir::api::DocFormat v) { asTopDocs().document_format = v; return *this; }

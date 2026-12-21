@@ -362,8 +362,8 @@ struct from<JSON, luxir::api::Domain> {
                 value.query, ctx, vit, vend);
           } else if (key == "apply_parent_filters") {
             util::from_json<O>(value.apply_parent_filters, ctx, vit, vend);
-          } else if (key == "from_match") {
-            util::from_json<O>(value.from_match, ctx, vit, vend);
+          } else if (key == "replay") {
+            util::from_json<O>(value.replay, ctx, vit, vend);
           } else if (key == "to") {
             util::from_json<O>(value.to, ctx, vit, vend);
           } else if (key == "filter") {
@@ -1532,10 +1532,8 @@ struct from<JSON, luxir::api::TopDocs> {
             util::from_json<O>(value.count_limit, ctx, vit, vend);
           } else if (key == "get_scores") {
             util::from_json<O>(value.get_scores, ctx, vit, vend);
-          } else if (key == "get_matched_queries") {
-            util::from_json<O>(value.get_matched_queries, ctx, vit, vend);
-          } else if (key == "include_named_queries_score") {
-            util::from_json<O>(value.include_named_queries_score, ctx, vit, vend);
+          } else if (key == "matched_queries") {
+            util::from_json<O>(value.matched_queries, ctx, vit, vend);
           } else if (key == "min_score") {
             util::from_json<O>(value.min_score, ctx, vit, vend);
           } else if (key == "fields") {
@@ -1599,10 +1597,8 @@ struct from<JSON, luxir::api::Fusion> {
             util::from_json<O>(value.count_limit, ctx, vit, vend);
           } else if (key == "get_scores") {
             util::from_json<O>(value.get_scores, ctx, vit, vend);
-          } else if (key == "get_matched_queries") {
-            util::from_json<O>(value.get_matched_queries, ctx, vit, vend);
-          } else if (key == "include_named_queries_score") {
-            util::from_json<O>(value.include_named_queries_score, ctx, vit, vend);
+          } else if (key == "matched_queries") {
+            util::from_json<O>(value.matched_queries, ctx, vit, vend);
           } else if (key == "explain_sources") {
             util::from_json<O>(value.explain_sources, ctx, vit, vend);
           } else if (key == "fields") {
@@ -1875,10 +1871,10 @@ struct from<JSON, luxir::api::SearchRequest> {
             util::from_json<O>(shorthand().count_limit, ctx, vit, vend);
           } else if (key == "get_scores") {
             util::from_json<O>(shorthand().get_scores, ctx, vit, vend);
-          } else if (key == "get_matched_queries") {
-            util::from_json<O>(shorthand().get_matched_queries, ctx, vit, vend);
-          } else if (key == "include_named_queries_score") {
-            util::from_json<O>(shorthand().include_named_queries_score, ctx, vit, vend);
+          } else if (key == "matched_queries") {
+            auto &topDocs = shorthand();
+            topDocs.matched_queries.reset();
+            util::from_json<O>(topDocs.matched_queries, ctx, vit, vend);
           } else if (key == "min_score") {
             util::from_json<O>(shorthand().min_score, ctx, vit, vend);
           } else if (key == "row_ops") {

@@ -25,11 +25,17 @@ class LuxirNode;
 class SearchRequest;
 class Query;
 
+// A named clause (api::Query.name) of one result list. Each list has its own
+// names: a TopDocs its query and filters, a Fusion its sources' and its own
+// filters. Other queries parsed in the same scope (operation domains) still
+// claim their name, with `inList` false.
 struct NamedClause {
   Query* query;
-  const api::TopDocs* list;
+  const api::TopDocs* list;  // the TopDocs whose query or filter holds it; null for a fusion filter
   std::string path;
   bool prohibited;
+  bool inList;
+  bool inFilter;  // within a filter of its list, not its query
 };
 using NamedClauses = std::unordered_map<std::string_view, NamedClause>;
 
@@ -42,6 +48,8 @@ struct ParseContext {
   std::optional<NamedClauses> localNames;
   NamedClauses* names = nullptr;
   const api::TopDocs* list = nullptr;
+  bool fusionFilter = false;  // parsing a Fusion's own filters
+  bool inFilter = false;      // parsing a list's filters
   bool prohibited = false;
   const CollapsePlan* collapse = nullptr;
   // Null for offline parsing; request parsers pass their engine's node.

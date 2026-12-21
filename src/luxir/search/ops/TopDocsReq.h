@@ -222,7 +222,7 @@ public:
   // Check execution traits after materializing a row operation.
   void validateRowExecution() const;
 
-  // A row operation replaying a named kNN clause (from_match) scores rows
+  // A row operation replaying a named kNN clause (replay) scores rows
   // with this instead of its weight's score; see RowVectorReplay.
   RowVectorReplay* vectorReplay = nullptr;
 

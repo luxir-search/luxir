@@ -14,7 +14,7 @@ namespace luxir::test {
 namespace {
 
 // Chunk retrieval over nested rows: the chunks a vector search matched for
-// each document (from_match on a kNN clause), chunks capped or collapsed per
+// each document (replay on a kNN clause), chunks capped or collapsed per
 // document (owner keys) and matched chunks beside collapsed, diversified and
 // fused lists. Vectors lie on one axis, so with the query at the origin an L2
 // score is 1 / (1 + x^2): 1, 0.5, 0.2, 0.1 and 1/17 for x = 0..4.
@@ -96,9 +96,9 @@ TEST_F(NestedChunkSearchTest, matchedChunksOfARootKnnAreScoredExactlyWithinEachD
     if (merged) merge();
     auto list = search(R"({"top_docs":{"query":{"name":"near",)" + std::string(KNN) + R"(},
         "fields":["id"],"get_scores":true,"row_ops":{
-          "chunks":{"domain":{"from_match":"near"},"top_docs":{"limit":2,"count_limit":-1,"fields":["t"],"get_scores":true}},
-          "english":{"domain":{"from_match":"near","filter":["lang:en"]},"top_docs":{"fields":["t"],"get_scores":true}},
-          "by_text":{"domain":{"from_match":"near"},"top_docs":{"sort":[{"field":"t","dir":"desc"}],"fields":["t"]}}}}})");
+          "chunks":{"domain":{"replay":"near"},"top_docs":{"limit":2,"count_limit":-1,"fields":["t"],"get_scores":true}},
+          "english":{"domain":{"replay":"near","filter":["lang:en"]},"top_docs":{"fields":["t"],"get_scores":true}},
+          "by_text":{"domain":{"replay":"near"},"top_docs":{"sort":[{"field":"t","dir":"desc"}],"fields":["t"]}}}}})");
     // The documents are their best chunks; each lists its own chunks by the
     // same score, and a chunk without a vector is not a match.
     EXPECT_EQ("A:a0=1,a1=0.5|C:c0=0.5|B:b0=0.2,b1=0.05882", rows(list, "chunks"));
@@ -110,7 +110,7 @@ TEST_F(NestedChunkSearchTest, matchedChunksOfARootKnnAreScoredExactlyWithinEachD
     // A boost on the named clause scales the replayed scores like the search's.
     auto boosted = search(R"({"top_docs":{"query":{"name":"near","boost":2,)" + std::string(KNN) + R"(},
         "fields":["id"],"limit":1,"row_ops":{
-          "chunks":{"domain":{"from_match":"near"},"top_docs":{"limit":2,"fields":["t"],"get_scores":true}}}}})");
+          "chunks":{"domain":{"replay":"near"},"top_docs":{"limit":2,"fields":["t"],"get_scores":true}}}}})");
     EXPECT_EQ("A:a0=2,a1=1", rows(boosted, "chunks"));
   }
 }
@@ -120,9 +120,9 @@ TEST_F(NestedChunkSearchTest, aJoinedKnnReplaysItsThresholdAndAnExplicitQueryOnl
   auto list = search(R"({"top_docs":{"query":{"name":"near","to_parent":{"path":"chunks","query":
         {"knn":{"field":"v","query":[0,0],"k":10,"exact":true,"similarity":2.5}}}},
       "fields":["id"],"sort":[{"field":"id"}],"row_ops":{
-        "all":{"domain":{"from_match":"near"},"top_docs":{"fields":["t"],"get_scores":true}},
-        "english":{"domain":{"from_match":"near"},"top_docs":{"query":"lang:en","fields":["t"]}},
-        "constant":{"domain":{"from_match":"near"},"top_docs":{"query":{"constant_score":{"score":3,"query":"*:*"}},"fields":["t"],"get_scores":true}}}}})");
+        "all":{"domain":{"replay":"near"},"top_docs":{"fields":["t"],"get_scores":true}},
+        "english":{"domain":{"replay":"near"},"top_docs":{"query":"lang:en","fields":["t"]}},
+        "constant":{"domain":{"replay":"near"},"top_docs":{"query":{"constant_score":{"score":3,"query":"*:*"}},"fields":["t"],"get_scores":true}}}}})");
   EXPECT_EQ("A:a0=1,a1=0.5|B:b0=0.2|C:c0=0.5", rows(list, "all"));
   EXPECT_EQ("A:a0|B:b0|C:", rows(list, "english"));
   EXPECT_EQ("A:a0=3,a1=3|B:b0=3|C:c0=3", rows(list, "constant"));
@@ -131,7 +131,7 @@ TEST_F(NestedChunkSearchTest, aJoinedKnnReplaysItsThresholdAndAnExplicitQueryOnl
 TEST_F(NestedChunkSearchTest, onlyAKnnLeafReplays) {
   auto request = [&](std::string_view query) {
     return R"({"top_docs":{"query":)" + std::string(query) + R"(,"fields":["id"],"sort":[{"field":"id"}],"row_ops":{
-        "m":{"domain":{"from_match":"m"},"top_docs":{"fields":["t"]}}}}})";
+        "m":{"domain":{"replay":"m"},"top_docs":{"fields":["t"]}}}}})";
   };
   std::string error;
   search(request(R"({"name":"m","to_parent":{"path":"chunks","query":{"boolean":{
@@ -161,7 +161,7 @@ TEST_F(NestedChunkSearchTest, chunksAreCappedAndCollapsedByTheirDocument) {
 }
 
 TEST_F(NestedChunkSearchTest, collapsedDiversifiedAndFusedListsCarryMatchedChunks) {
-  const std::string rowOps = R"("row_ops":{"chunks":{"domain":{"from_match":"near"},"top_docs":{"limit":1,"fields":["t"]}}})";
+  const std::string rowOps = R"("row_ops":{"chunks":{"domain":{"replay":"near"},"top_docs":{"limit":1,"fields":["t"]}}})";
   for (std::string keys : {R"("collapse":{"field":"group"})", R"("diversify":{"field":"group","max_per_key":1})"}) {
     SCOPED_TRACE(keys);
     auto list = search(R"({"top_docs":{"query":{"name":"near",)" + std::string(KNN) + "},\"fields\":[\"id\"]," + keys + "," + rowOps + "}}");
@@ -173,8 +173,8 @@ TEST_F(NestedChunkSearchTest, collapsedDiversifiedAndFusedListsCarryMatchedChunk
       "vec":{"query":{"name":"near",)" + std::string(KNN) + R"(},"limit":3},
       "text":{"query":{"name":"lexical","match":{"field":"chunks.t","val":"b1"}},"limit":3}},
     "row_ops":{
-      "near":{"domain":{"from_match":"near"},"top_docs":{"limit":1,"fields":["t"]}},
-      "lexical":{"domain":{"from_match":"lexical"},"top_docs":{"fields":["t"]}}})";
+      "near":{"domain":{"replay":"near"},"top_docs":{"limit":1,"fields":["t"]}},
+      "lexical":{"domain":{"replay":"lexical"},"top_docs":{"fields":["t"]}}})";
   auto fused = search(fusion + "}}");
   std::map<std::string, std::string> byId;
   for (const auto& row : fused["docs"].get_array()) {
@@ -195,8 +195,56 @@ TEST_F(NestedChunkSearchTest, collapsedDiversifiedAndFusedListsCarryMatchedChunk
   // A clause of another list is still out of reach.
   std::string error;
   search(R"({"fusion":{"rrf":{},"sources":{"vec":{"query":{)" + std::string(KNN) + R"(}}},
-      "row_ops":{"x":{"domain":{"from_match":"elsewhere"},"top_docs":{}}}}})", &error);
-  EXPECT_NE(std::string::npos, error.find("unknown clause name")) << error;
+      "row_ops":{"x":{"domain":{"replay":"elsewhere"},"top_docs":{}}}}})", &error);
+  EXPECT_NE(std::string::npos, error.find("no clause of this list")) << error;
+}
+
+// A named kNN matches the documents it selected within its filters (#431),
+// while a replay ranks any hit's chunks by its vector.
+TEST_F(NestedChunkSearchTest, aFilteredKnnReportsWhatItSelected) {
+  const std::string near = R"({"name":"near","knn":{"field":"chunks.v","query":[0,0],"k":1,"exact":true}})";
+  auto matched = [](const glz::generic_i64& list) {
+    std::map<std::string, std::string> out;
+    for (const auto& row : list["docs"].get_array()) {
+      auto& names = out[row["id"].get_string()];
+      if (row.contains("_matched_queries_") && row["_matched_queries_"].is_array()) {
+        for (const auto& name : row["_matched_queries_"].get_array()) names += name.get_string() + ";";
+      }
+    }
+    return out;
+  };
+  auto list = search(R"({"top_docs":{"query":)" + near + R"(,"filter":["id:B"],"fields":["id"],"matched_queries":{}}})");
+  EXPECT_EQ((std::map<std::string, std::string>{{"B", "near;"}}), matched(list));
+  auto fused = [&](std::string_view names) {
+    return search(R"({"fusion":{"rrf":{},"fields":["id"],"sources":{
+        "vec":{"query":)" + near + R"(,"filter":["id:B"]},
+        "text":{"query":{"name":"txt","match":{"field":"id","val":"A"}}}},
+      "matched_queries":)" + std::string(names) + R"(,
+      "row_ops":{"passages":{"domain":{"replay":"near"},"top_docs":{"fields":["t"],"limit":2}}}}})");
+  };
+  auto all = fused("{}");
+  EXPECT_EQ((std::map<std::string, std::string>{{"A", "txt;"}, {"B", "near;"}}), matched(all));
+  std::map<std::string, std::string> passages;
+  for (const auto& row : all["docs"].get_array()) {
+    for (const auto& child : row["passages"]["docs"].get_array()) passages[row["id"].get_string()] += child["t"].get_string();
+  }
+  EXPECT_EQ((std::map<std::string, std::string>{{"A", "a0a1"}, {"B", "b0b1"}}), passages);
+  EXPECT_EQ((std::map<std::string, std::string>{{"A", "txt;"}, {"B", ""}}), matched(fused(R"({"names":["txt"]})")));
+  EXPECT_EQ((std::map<std::string, std::string>{{"A", ""}, {"B", "near;"}}), matched(fused(R"({"names":["near"]})")));
+}
+
+// A fusion filter shares the fused list's names with its sources.
+TEST_F(NestedChunkSearchTest, aFusionFilterReplays) {
+  auto list = search(R"({"fusion":{"rrf":{},"fields":["id"],"sources":{
+      "vec":{"query":{)" + std::string(KNN) + R"(}},
+      "text":{"query":{"match":{"field":"chunks.t","val":"c1"}}}},
+    "filter":[{"name":"en","match":{"field":"chunks.lang","val":"en"}}],
+    "row_ops":{"english":{"domain":{"replay":"en"},"top_docs":{"fields":["t"],"sort":[{"field":"t"}]}}}}})");
+  std::map<std::string, std::string> english;
+  for (const auto& row : list["docs"].get_array()) {
+    for (const auto& child : row["english"]["docs"].get_array()) english[row["id"].get_string()] += child["t"].get_string();
+  }
+  EXPECT_EQ((std::map<std::string, std::string>{{"A", "a0a2"}, {"B", "b0b1"}, {"C", "c1"}}), english);
 }
 
 }  // namespace

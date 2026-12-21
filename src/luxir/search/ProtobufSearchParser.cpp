@@ -230,7 +230,11 @@ struct SearchParserImpl {
   ParseView parseView;
   OpParseContext options;
   TopDocsReq* firstQuery = nullptr;
-  NamedClauses namedClauses;
+  // Clause names: one scope per result list (a TopDocs, or a Fusion with its
+  // sources), and the request's for names outside any list.
+  NamedClauses requestNames;
+  NamedClauses* names = &requestNames;
+  std::unordered_map<const void*, const NamedClauses*> listNames;  // by TopDocs or Fusion
   size_t nonDefaultDomainVariants = 0;
   std::unordered_map<const api::SearchOp*, FacetParsePlan> preparedFacets;
   const CollapsePlan* enclosingCollapse = nullptr;
@@ -336,16 +340,87 @@ public:
     return planning;
   }
 
-  // All request parse paths share the operator rules and field resolver.
-  // The named clauses one ranked list reports: those `selected` accepts, in the
-  // list's own document view. A prohibited clause never matches a hit.
-  template<class Selected>
-  std::vector<NamedQueries::Clause> matchedClauses(std::string_view path, Selected&& selected) const {
-    std::vector<NamedQueries::Clause> out;
-    for (const auto& [name, clause] : namedClauses) {
-      if (!clause.prohibited && clause.path == path && selected(name, clause)) {
-        out.emplace_back(name, clause.query);
+  // A new name scope for one result list, the current one until restored.
+  NamedClauses& openNames(const void* list) {
+    auto* scope = luxir::arenaCreate<NamedClauses>(req.arena);
+    names = scope;
+    listNames[list] = scope;
+    return *scope;
+  }
+
+  // The clause of `scope` a row operation or matched_queries names, which
+  // must be part of the list's query or filters.
+  static const NamedClause& listClause(const NamedClauses& scope, std::string_view name,
+                                       std::string_view what) {
+    auto found = scope.find(name);
+    if (found == scope.end() || !found->second.inList) {
+      throw RequestError(std::string(what) + " '" + std::string(name)
+          + "': no clause of this list's query or filters has that name");
+    }
+    return found->second;
+  }
+
+  // The clauses `spec` asks one ranked list (its names `scope`) to report. A
+  // clause that consumes its domain is tested within the filters that list
+  // applies to it: `filters` of its own TopDocs and the fusion's `shared`.
+  template <class FiltersOf>
+  std::vector<NamedQueries::Clause> matchedClauses(const api::MatchedQueries& spec, const NamedClauses& scope,
+                                                   FiltersOf&& filtersOf,
+                                                   std::span<const ParsedFilter> shared) {
+    std::vector<std::pair<std::string_view, const NamedClause*>> selected;
+    if (spec.names.empty()) {
+      for (const auto& [name, clause] : scope) {
+        if (clause.inList && clause.path == view()->path()) selected.emplace_back(name, &clause);
       }
+    } else {
+      for (std::string_view name : spec.names) {
+        const auto& clause = listClause(scope, name, "matched_queries");
+        if (clause.path != view()->path()) {
+          throw RequestError("matched_queries '" + std::string(name)
+              + "': the clause selects rows of another view ('" + clause.path + "')");
+        }
+        if (std::ranges::find(selected, name, &decltype(selected)::value_type::first) == selected.end()) {
+          selected.emplace_back(name, &clause);
+        }
+      }
+    }
+    std::vector<NamedQueries::Clause> out;
+    for (auto [name, clause] : selected) {
+      // A prohibited clause never matches a hit.
+      if (clause->prohibited) continue;
+      NamedQueries::Clause reported{name, clause->query, nullptr, 1.0f, std::nullopt};
+      if (logicalConsumesDomain(*clause->query)) {
+        // A filter is selected within the list's input domain, beside the
+        // other filters; a query clause within all of them.
+        std::vector<Query*> within;
+        if (!clause->inFilter) {
+          if (clause->list) for (const auto& filter : filtersOf(clause->list)) within.push_back(filter.query);
+          for (const auto& filter : shared) within.push_back(filter.query);
+        }
+        if (!within.empty()) {
+          std::array<Query*, 1> required{clause->query};
+          reported.query = req.requestPool.make<BooleanQuery>(
+              req.requestPool.copy_span(std::span<Query*>(required)), std::span<Query*>(), std::span<Query*>(),
+              req.requestPool.copy_span(std::span<Query*>(within)));
+        }
+        Query* leaf = clause->query;
+        for (;;) {
+          if (leaf->getKind() == QueryKind::BOOST) {
+            reported.boost *= ((BoostQuery*)leaf)->getBoost();
+            leaf = ((BoostQuery*)leaf)->getChild();
+          } else if (leaf->getKind() == QueryKind::CONSTANT_SCORE) {
+            auto* constant = (ConstantScoreQuery*)leaf;
+            if (!reported.constant) reported.constant = constant->getConstantScore() * reported.boost;
+            leaf = constant->getChild();
+          } else break;
+        }
+        if (leaf->getKind() == QueryKind::KNN) {
+          auto& knn = *(KnnQuery*)leaf;
+          if (!knn.selection) knn.selection = luxir::arenaCreate<KnnSelection>(req.arena);
+          reported.selection = knn.selection;
+        }
+      }
+      out.push_back(reported);
     }
     return out;
   }
@@ -366,7 +441,7 @@ public:
         coerceContext(*req.timeZone), name, &req.warnings, &parseView, &req.engine.getNode()};
     parseContext.minLiteralPrefix = req.searchConfig.multiterm_min_prefix_length;
     parseContext.collapse = enclosingCollapse;
-    parseContext.names = &namedClauses;
+    parseContext.names = names;
     return parseContext;
   }
 
@@ -637,8 +712,8 @@ public:
       inheritedFacetMeasure = previousMeasure;
       owningList = previousList;
     });
-    if (searchOp.domain && searchOp.domain->from_match) {
-      throw RequestError("domain.from_match '" + std::string(*searchOp.domain->from_match) + "' is only supported in row_ops");
+    if (searchOp.domain && searchOp.domain->replay) {
+      throw RequestError("domain.replay '" + std::string(*searchOp.domain->replay) + "' is only supported in row_ops");
     }
     InputDomainPlan* input = nullptr;
     std::optional<ParseView::Scope> viewScope;
@@ -689,8 +764,7 @@ public:
         auto topDocsPlacement = depth == 1 && !searchOp.domain
             ? TopDocsPlacement::ROOT_OP : TopDocsPlacement::NESTED_OP;
         auto* qr = parseTopDocs(name, topDocs, topDocsPlacement);
-        const api::TopDocs* list = &topDocs;
-        parseRowOps(*qr, topDocs.row_ops, topDocs.fields, {&list, 1}, depth);
+        parseRowOps(*qr, topDocs.row_ops, topDocs.fields, *listNames.at(&topDocs), depth);
         if (topDocs.collapse) {
           addSubs(*qr, topDocs.ops, depth, OpsPlacement::TOP_DOCS);
           // Keep the nearest collapse for explicit group units, while a
@@ -2279,12 +2353,12 @@ public:
     return query;
   }
 
-  // Row operations of a list (owner), whose rows come from `lists`: the list
-  // itself, or the sources of a fusion. from_match may name a clause of any
-  // of them.
+  // Row operations of a list (owner). replay names a clause of the list's
+  // query or filters (`scope`); a fusion's are those of its sources and its
+  // own filters.
   void parseRowOps(SearchOp& owner, const decltype(api::TopDocs::row_ops)& rowOps,
                    std::span<const std::string_view> fields,
-                   std::span<const api::TopDocs* const> lists, int depth) {
+                   const NamedClauses& scope, int depth) {
     if (rowOps.empty()) return;
     if (depth >= maxOpDepth) throw RequestError("row_ops exceeds the operation nesting limit");
     // Explicit names can be validated now. The emitter checks discovered fields
@@ -2315,18 +2389,13 @@ public:
         const auto& domain = *spec.domain;
         if (domain.query) throw RequestError("row operation '" + std::string(name) + "': domain.query is not supported yet");
         if (domain.apply_parent_filters) throw RequestError("row operation '" + std::string(name) + "': apply_parent_filters requires domain.query");
-        if (domain.from_match) {
-          auto clauseName = *domain.from_match;
-          auto found = namedClauses.find(clauseName);
+        if (domain.replay) {
+          auto clauseName = *domain.replay;
           auto fail = [&](std::string_view why) {
-            throw RequestError("domain.from_match '" + std::string(clauseName) + "': " + std::string(why));
+            throw RequestError("domain.replay '" + std::string(clauseName) + "': " + std::string(why));
           };
           if (domain.to) fail("cannot be combined with domain.to");
-          if (found == namedClauses.end()) fail("unknown clause name");
-          const auto& clause = found->second;
-          if (std::ranges::find(lists, clause.list) == lists.end()) {
-            fail("the clause is not part of this list's query or filters");
-          }
+          const auto& clause = listClause(scope, clauseName, "domain.replay");
           if (clause.prohibited) fail("a prohibited clause has no matched rows");
           path = clause.path;
           selectedRows = descendantClause(clause.query, path);
@@ -2426,6 +2495,10 @@ public:
       // Facets under a collapsed list count groups unless they say otherwise.
       inheritedFacetMeasure = collapse;
     }
+    // A fusion source shares the fusion's names.
+    auto* outerNames = names;
+    auto restoreNames = scope_guard([&]() noexcept { names = outerNames; });
+    if (placement != TopDocsPlacement::FUSION_SOURCE) openNames(&topDocsReq);
     auto parseContext = createParseContext(name);
     parseContext.list = &topDocsReq;
     ProtobufQueryParser parser(parseContext);
@@ -2480,8 +2553,10 @@ public:
         }
       }
     }
+    parseContext.inFilter = true;
     auto explicitFilters = parseFilters(
         parser, topDocsReq.filter, &topDocsReq.ops, "top_docs.filter");
+    parseContext.inFilter = false;
     if (selectedRows && topDocsReq.query) {
       auto all = req.requestPool.make_span<ParsedFilter>(explicitFilters.size() + 1);
       std::copy(explicitFilters.begin(), explicitFilters.end(), all.begin());
@@ -2645,11 +2720,11 @@ public:
         DecoratorContext dc{req, parseContext, {&source, 1}};
         qr->decorators = HitDecoratorRegistry::global().make(topDocsReq.decorate, dc);
       }
-      if (topDocsReq.get_matched_queries) {
+      if (topDocsReq.matched_queries) {
         addNamedQueries(qr->decorators,
-            matchedClauses(view()->path(), [&](std::string_view, const NamedClause& clause) {
-              return clause.list == &topDocsReq;
-            }), topDocsReq.include_named_queries_score);
+            matchedClauses(*topDocsReq.matched_queries, *names,
+                [&](const api::TopDocs*) { return std::span<const ParsedFilter>(filters); }, {}),
+            topDocsReq.matched_queries->scores);
       }
       if (!qr->decorators.empty()) req.addMaterializationStep<&TopDocsReq::bindDecorators>(*qr);
     } else if (!topDocsReq.decorate.empty()) {
@@ -2857,6 +2932,10 @@ public:
     // indirect), so srcProto is the message itself.  A zero-weight source is
     // disabled: it is neither parsed nor executed, so its documents never
     // reach the fused list, found, or the ops domain.
+    // The sources and the fusion filters share one name scope.
+    auto* outerNames = names;
+    auto restoreNames = scope_guard([&]() noexcept { names = outerNames; });
+    auto& fusionNames = openNames(&fusionProto);
     std::vector<TopDocsReq*> sources;
     std::vector<double> sourceWeights;
     std::vector<FusionOp::Normalizer> sourceNormalizers;
@@ -2891,15 +2970,11 @@ public:
 
     auto parseContext = createParseContext(name);
     ProtobufQueryParser parser(parseContext);
-    // Clauses the fusion filters name are those new after parsing them.
-    boost::unordered_flat_set<std::string_view> earlierNames;
-    for (const auto& [clauseName, clause] : namedClauses) earlierNames.insert(clauseName);
+    parseContext.fusionFilter = parseContext.inFilter = true;
     auto sharedFilters = parseFilters(
         parser, fusionProto.filter, nullptr, "fusion.filter");
-    boost::unordered_flat_set<std::string_view> filterNames;
-    for (const auto& [clauseName, clause] : namedClauses) {
-      if (!earlierNames.contains(clauseName)) filterNames.insert(clauseName);
-    }
+    parseContext.fusionFilter = parseContext.inFilter = false;
+    names = outerNames;
     for (const auto& filter : sharedFilters) {
       filter.query->validateLogical(sources.front()->planning);
     }
@@ -2932,15 +3007,17 @@ public:
       DecoratorContext dc{req, parseContext, resultQueries};
       fusion->decorators = HitDecoratorRegistry::global().make(fusionProto.decorate, dc);
     }
-    if (fusionProto.get_matched_queries) {
+    if (fusionProto.matched_queries) {
+      auto filtersOf = [&](const api::TopDocs* list) {
+        auto source = std::ranges::find(fusion->sources, list, [](const TopDocsReq* source) {
+          return &source->topDocsProto;
+        });
+        assert(source != fusion->sources.end());
+        return std::span<const ParsedFilter>((*source)->filters);
+      };
       addNamedQueries(fusion->decorators,
-          matchedClauses(view()->path(), [&](std::string_view name, const NamedClause& clause) {
-            // Every source's query and filters, and the fusion filters.
-            if (clause.list == nullptr) return filterNames.contains(name);
-            return std::ranges::any_of(fusion->sources, [&](const TopDocsReq* source) {
-              return clause.list == &source->topDocsProto;
-            });
-          }), fusionProto.include_named_queries_score);
+          matchedClauses(*fusionProto.matched_queries, fusionNames, filtersOf, sharedFilters),
+          fusionProto.matched_queries->scores);
     }
     if (!fusion->decorators.empty()) req.addMaterializationStep<&FusionOp::bindDecorators>(*fusion);
     fusion->diverseSources = std::ranges::any_of(fusion->sources,
@@ -2954,11 +3031,7 @@ public:
       src->parent = fusion;
     }
 
-    std::vector<const api::TopDocs*> lists;
-    for (size_t i = 0; i < sourceEntries.size(); i++) {
-      if (weights[i] != 0) lists.push_back(&*sourceEntries[i].second);
-    }
-    parseRowOps(*fusion, fusionProto.row_ops, fusionProto.fields, lists, depth);
+    parseRowOps(*fusion, fusionProto.row_ops, fusionProto.fields, fusionNames, depth);
     addSubs(*fusion, fusionProto.ops, depth, OpsPlacement::FUSION);
     if (collapse) {
       inheritedFacetMeasure = nullptr;

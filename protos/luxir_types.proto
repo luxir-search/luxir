@@ -237,13 +237,23 @@ message TopDocs {
 
   map<string, SearchOp> ops = 15;  // sub-facets or search operations performed over docs that match this query.
 
-  // Return, for each document, the pseudo-field _matched_queries_ listing the
-  // names (Query.name) of the named clauses in query and filter that the
-  // document matches, ordered by name. A document matching none has no value.
-  bool get_matched_queries = 16;
-  // With get_matched_queries, return _matched_queries_ as a map of name to
-  // that clause's own score instead of a list of names.
-  bool include_named_queries_score = 17;
+  // If present, return for each document the pseudo-field _matched_queries_
+  // naming the clauses of query and filter that the document matches.
+  MatchedQueries matched_queries = 16;
+}
+
+// Which named clauses (Query.name) of a result list _matched_queries_ reports.
+// A list's names are its query and filters (a Fusion's: its enabled sources'
+// query and filters and its filters). Names are unique within a list, and
+// other lists may reuse them.
+message MatchedQueries {
+  // The names to report. Empty reports every name of the list. Each must
+  // name a clause of the list in the list's own view; a prohibited clause
+  // never matches.
+  repeated string names = 1;
+  // Report a map of name to that clause's own score instead of a list of
+  // names; both are ordered by name. A document matching none has no value.
+  bool scores = 2;
 }
 
 // Hybrid-search fusion: run several source queries (each a full TopDocs spec)
@@ -261,7 +271,7 @@ message TopDocs {
 // The fusion-level `filter` is ANDed with each source's own filters.
 message Fusion {
   // Operations evaluated on each returned fused row, as TopDocs.row_ops.
-  // domain.from_match may name a clause of any source.
+  // domain.replay may name a clause of any enabled source or of filter.
   map<string, SearchOp> row_ops = 28;
   // Plugin result decorators, executed only for emitted rows.
   map<string, Val> decorate = 27;
@@ -315,11 +325,10 @@ message Fusion {
   // ops domain.
   map<string, double> weights = 16;
 
-  // As TopDocs.get_matched_queries, over the named clauses of every source
-  // (and fusion filters): a fused document lists the names it matches in any
-  // source. Per-source get_matched_queries is ignored.
-  bool get_matched_queries = 18;
-  bool include_named_queries_score = 19; // as TopDocs.include_named_queries_score
+  // As TopDocs.matched_queries, over the names of every enabled source and
+  // of filter: a fused document lists the names it matches in any source.
+  // Per-source matched_queries is ignored.
+  MatchedQueries matched_queries = 18;
 
   // Return each fused row's per-source evidence in the _fusion_sources_
   // column: a map keyed by source name whose value is null when the source
@@ -480,8 +489,9 @@ message SortSpec {
 }
 
 message Query {
-  // A request-unique reference to this clause; does not affect query identity.
-  // get_matched_queries reports it per returned document.
+  // A reference to this clause, unique within its result list (see
+  // MatchedQueries); does not affect query identity. matched_queries reports
+  // it per returned document, and a row operation's domain.replay uses it.
   optional string name = 28;
   // An unset kind selects all documents, same as `all`.
   oneof kind {
@@ -1377,8 +1387,9 @@ message QueryFacet {
 // scope; child membership can differ from the parent's counted window.
 // Not supported directly in Fusion.ops.
 message Domain {
-  // In row_ops, select this named clause's matching descendant rows.
-  optional string from_match = 7;
+  // In row_ops, replay this named clause of the list over the row's
+  // descendant rows: its matching rows, and a kNN clause's exact ranking.
+  optional string replay = 7;
   // Relative descendant path, .. steps to ancestors, or / for root documents.
   optional string to = 6;
   // If present, replaces the incoming domain with this query's matches

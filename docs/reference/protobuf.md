@@ -167,6 +167,7 @@ defaults and constraints are described in the comments and guides.
 - [`Map`](#message-luxir.map)
 - [`Match`](#message-luxir.match)
 - [`MatchPhrasePrefixQuery`](#message-luxir.matchphraseprefixquery)
+- [`MatchedQueries`](#message-luxir.matchedqueries)
 - [`MemoryPressureStats`](#message-luxir.memorypressurestats)
 - [`MemoryStats`](#message-luxir.memorystats)
 - [`MergePolicyDef`](#message-luxir.mergepolicydef)
@@ -1142,7 +1143,7 @@ Overrides an operation's incoming document set, including beneath facet and grou
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
-| <a id="field-luxir.domain.from_match"></a>[`from_match`](#field-luxir.domain.from_match) | 7 | `string` | optional | In row\_ops, select this named clause's matching descendant rows. |
+| <a id="field-luxir.domain.replay"></a>[`replay`](#field-luxir.domain.replay) | 7 | `string` | optional | In row\_ops, replay this named clause of the list over the row's descendant rows: its matching rows, and a kNN clause's exact ranking. |
 | <a id="field-luxir.domain.to"></a>[`to`](#field-luxir.domain.to) | 6 | `string` | optional | Relative descendant path, .. steps to ancestors, or / for root documents. |
 | <a id="field-luxir.domain.query"></a>[`query`](#field-luxir.domain.query) | 2 | [`Query`](#message-luxir.query) | singular | If present, replaces the incoming domain with this query's matches within live documents and the enclosing structural bucket identities. If absent, inherits the incoming domain. |
 | <a id="field-luxir.domain.apply_parent_filters"></a>[`apply_parent_filters`](#field-luxir.domain.apply_parent_filters) | 3 | `bool` | optional | With query set, reapply the owning list's filters, including facet selections, while respecting except\_ops. Default false discards them. Requires query; does not restore matching queries above this operation. |
@@ -1477,7 +1478,7 @@ Required fusion method: exactly one.
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
-| <a id="field-luxir.fusion.row_ops"></a>[`row_ops`](#field-luxir.fusion.row_ops) | 28 | map&lt;`string`, [`SearchOp`](#message-luxir.searchop)&gt; | map | Operations evaluated on each returned fused row, as TopDocs.row\_ops. domain.from\_match may name a clause of any source. |
+| <a id="field-luxir.fusion.row_ops"></a>[`row_ops`](#field-luxir.fusion.row_ops) | 28 | map&lt;`string`, [`SearchOp`](#message-luxir.searchop)&gt; | map | Operations evaluated on each returned fused row, as TopDocs.row\_ops. domain.replay may name a clause of any enabled source or of filter. |
 | <a id="field-luxir.fusion.decorate"></a>[`decorate`](#field-luxir.fusion.decorate) | 27 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map | Plugin result decorators, executed only for emitted rows. |
 | <a id="field-luxir.fusion.sources"></a>[`sources`](#field-luxir.fusion.sources) | 1 | map&lt;`string`, [`TopDocs`](#message-luxir.topdocs)&gt; | map | Named source queries. At least one source is required. |
 | <a id="field-luxir.fusion.filter"></a>[`filter`](#field-luxir.fusion.filter) | 2 | [`Filter`](#message-luxir.filter) | repeated | Filters applied to every source. except\_ops is not supported here or in source filters. |
@@ -1493,8 +1494,7 @@ Required fusion method: exactly one.
 | <a id="field-luxir.fusion.collapse"></a>[`collapse`](#field-luxir.fusion.collapse) | 17 | [`Collapse`](#message-luxir.collapse) | singular | Collapse the fused document list before paging. Source windows never refill. found counts eligible groups; found\_docs counts eligible fused documents. |
 | <a id="field-luxir.fusion.ops"></a>[`ops`](#field-luxir.fusion.ops) | 15 | map&lt;`string`, [`SearchOp`](#message-luxir.searchop)&gt; | map | Runs over the union of filtered source ranked lists, even with collapse. Fusion limit and offset do not affect this candidate domain. |
 | <a id="field-luxir.fusion.weights"></a>[`weights`](#field-luxir.fusion.weights) | 16 | map&lt;`string`, `double`&gt; | map | Per-source weights keyed by source name, used by the fusion method. A source without an entry has weight 1. Weights must be finite, &gt;= 0, and within float range, every key must name a source, and at least one source must have a weight &gt; 0. A zero weight disables its source: it is not executed and its documents do not enter the fused list, found, or the ops domain. |
-| <a id="field-luxir.fusion.get_matched_queries"></a>[`get_matched_queries`](#field-luxir.fusion.get_matched_queries) | 18 | `bool` | singular | As TopDocs.get\_matched\_queries, over the named clauses of every source (and fusion filters): a fused document lists the names it matches in any source. Per-source get\_matched\_queries is ignored. |
-| <a id="field-luxir.fusion.include_named_queries_score"></a>[`include_named_queries_score`](#field-luxir.fusion.include_named_queries_score) | 19 | `bool` | singular | as TopDocs.include\_named\_queries\_score |
+| <a id="field-luxir.fusion.matched_queries"></a>[`matched_queries`](#field-luxir.fusion.matched_queries) | 18 | [`MatchedQueries`](#message-luxir.matchedqueries) | singular | As TopDocs.matched\_queries, over the names of every enabled source and of filter: a fused document lists the names it matches in any source. Per-source matched\_queries is ignored. |
 | <a id="field-luxir.fusion.explain_sources"></a>[`explain_sources`](#field-luxir.fusion.explain_sources) | 29 | `bool` | singular | Return each fused row's per-source evidence in the \_fusion\_sources\_ column: a map keyed by source name whose value is null when the source did not return the document, and otherwise a map of score (the source's raw score; null for a field-sorted source), normalized (linear: the normalized score; rrf: 1 / (k + rank), before the weight) and rank (the 1-based rank in the source's ranked list). |
 
 <a id="message-luxir.fuzzyquery"></a>
@@ -1993,6 +1993,19 @@ A phrase whose last analyzed word is a prefix (search-as-you-type): "quick bro" 
 | <a id="field-luxir.matchphraseprefixquery.slop"></a>[`slop`](#field-luxir.matchphraseprefixquery.slop) | 3 | `int32` | singular | Same as PhraseQuery.slop. Must be nonnegative. |
 | <a id="field-luxir.matchphraseprefixquery.max_expansions"></a>[`max_expansions`](#field-luxir.matchphraseprefixquery.max_expansions) | 4 | `int32` | singular | Max terms the prefix expands to. Unset/0 = default 50. Negative values are rejected. |
 
+<a id="message-luxir.matchedqueries"></a>
+
+### luxir.MatchedQueries
+
+Which named clauses (Query.name) of a result list \_matched\_queries\_ reports. A list's names are its query and filters (a Fusion's: its enabled sources' query and filters and its filters). Names are unique within a list, and other lists may reuse them.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.matchedqueries.names"></a>[`names`](#field-luxir.matchedqueries.names) | 1 | `string` | repeated | The names to report. Empty reports every name of the list. Each must name a clause of the list in the list's own view; a prohibited clause never matches. |
+| <a id="field-luxir.matchedqueries.scores"></a>[`scores`](#field-luxir.matchedqueries.scores) | 2 | `bool` | singular | Report a map of name to that clause's own score instead of a list of names; both are ordered by name. A document matching none has no value. |
+
 <a id="message-luxir.memorypressurestats"></a>
 
 ### luxir.MemoryPressureStats
@@ -2309,7 +2322,7 @@ An unset kind selects all documents, same as \`all\`.
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
-| <a id="field-luxir.query.name"></a>[`name`](#field-luxir.query.name) | 28 | `string` | optional | A request-unique reference to this clause; does not affect query identity. get\_matched\_queries reports it per returned document. |
+| <a id="field-luxir.query.name"></a>[`name`](#field-luxir.query.name) | 28 | `string` | optional | A reference to this clause, unique within its result list (see MatchedQueries); does not affect query identity. matched\_queries reports it per returned document, and a row operation's domain.replay uses it. |
 | <a id="field-luxir.query.match"></a>[`match`](#field-luxir.query.match) | 1 | [`Match`](#message-luxir.match) | oneof [`kind`](#oneof-luxir.query.kind) | selects all documents with a value match in the specified field |
 | <a id="field-luxir.query.boolean"></a>[`boolean`](#field-luxir.query.boolean) | 2 | [`BooleanQuery`](#message-luxir.booleanquery) | oneof [`kind`](#oneof-luxir.query.kind) |  |
 | <a id="field-luxir.query.all"></a>[`all`](#field-luxir.query.all) | 3 | `bool` | oneof [`kind`](#oneof-luxir.query.kind) | selects all documents |
@@ -3413,8 +3426,7 @@ Restricts which terms of a STRING or ID field can become ordinary buckets of a F
 | <a id="field-luxir.topdocs.collapse"></a>[`collapse`](#field-luxir.topdocs.collapse) | 11 | [`Collapse`](#message-luxir.collapse) | singular | limit, offset and found count groups; found\_docs counts eligible documents. |
 | <a id="field-luxir.topdocs.min_score"></a>[`min_score`](#field-luxir.topdocs.min_score) | 14 | `float` | optional | Minimum score cut-off. When set, documents whose query score is below this value do not match: they are excluded from the returned documents, from the match count, and from the domain of ops (facets and metrics). The score compared is the query's own relevance score (filters do not score), computed even when the request sorts by fields or does not return scores. Must be finite. As a Fusion source, the cut-off applies to that source's ranked list. |
 | <a id="field-luxir.topdocs.ops"></a>[`ops`](#field-luxir.topdocs.ops) | 15 | map&lt;`string`, [`SearchOp`](#message-luxir.searchop)&gt; | map | sub-facets or search operations performed over docs that match this query. |
-| <a id="field-luxir.topdocs.get_matched_queries"></a>[`get_matched_queries`](#field-luxir.topdocs.get_matched_queries) | 16 | `bool` | singular | Return, for each document, the pseudo-field \_matched\_queries\_ listing the names (Query.name) of the named clauses in query and filter that the document matches, ordered by name. A document matching none has no value. |
-| <a id="field-luxir.topdocs.include_named_queries_score"></a>[`include_named_queries_score`](#field-luxir.topdocs.include_named_queries_score) | 17 | `bool` | singular | With get\_matched\_queries, return \_matched\_queries\_ as a map of name to that clause's own score instead of a list of names. |
+| <a id="field-luxir.topdocs.matched_queries"></a>[`matched_queries`](#field-luxir.topdocs.matched_queries) | 16 | [`MatchedQueries`](#message-luxir.matchedqueries) | singular | If present, return for each document the pseudo-field \_matched\_queries\_ naming the clauses of query and filter that the document matches. |
 
 <a id="message-luxir.transportstats"></a>
 

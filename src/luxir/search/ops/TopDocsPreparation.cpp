@@ -670,6 +670,9 @@ void TopDocsReq::CalcBase::prepareDomains(FanoutScope* tg) {
   auto& op = thisOp();
   auto baseDomains = std::span<DocSet* const>(inputDomainViews.data(), inputDomainViews.size());
   Query::Weight::PrepareContext baseCtx{*op.view, baseDomains, tg, &op.req};
+  // The list's own query and filters keep named kNN selections; variants,
+  // resets and facet domains below prepare again without.
+  baseCtx.keepSelections = true;
   bool routed = !op.domainVariants.empty();
   bool mainNeedsPrepare = op.weight != nullptr && (op.wholeMembershipPlan.preparesMainWeight(*op.weight) ||
                                                    op.weight->needsPrepare());
@@ -710,6 +713,7 @@ void TopDocsReq::CalcBase::prepareDomains(FanoutScope* tg) {
       Query::Weight::PrepareContext queryCtx{
           *op.view, std::span<DocSet* const>(effectiveDomainViews.data(), effectiveDomainViews.size()),
           tg, &op.req};
+      queryCtx.keepSelections = true;
       if (op.wholeMembershipPlan.preparesMainWeight(*op.weight)) {
         preparedWeight = op.wholeMembershipPlan.prepareMainWeight(queryCtx);
       } else {
@@ -760,6 +764,7 @@ void TopDocsReq::CalcBase::prepareDomains(FanoutScope* tg) {
   Query::Weight::PrepareContext queryCtx{
       *op.view, std::span<DocSet* const>(effectiveDomainViews.data(), effectiveDomainViews.size()),
       tg, &op.req};
+  queryCtx.keepSelections = true;
   if (op.weight != nullptr && op.wholeMembershipPlan.preparesMainWeight(*op.weight)) {
     preparedWeight = op.wholeMembershipPlan.prepareMainWeight(queryCtx);
   } else if (op.weight != nullptr && op.weight->needsPrepare()) {

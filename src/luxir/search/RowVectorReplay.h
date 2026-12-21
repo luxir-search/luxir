@@ -17,7 +17,7 @@
 
 namespace luxir {
 
-// A kNN clause replayed within one family by a row operation (from_match).
+// A kNN clause replayed within one family by a row operation (replay).
 // A kNN selects rows across the whole index, which a per-row operation cannot
 // repeat, so the replay scores each row of the family exactly against the
 // clause's query vector instead: the same score the clause gives a row it
@@ -55,7 +55,7 @@ struct RowVectorReplay {
       auto* info = view.field(replay.field).at((size_t)segment.ord);
       if (info && info->docsWithField > 0) vectors.emplace(segment.postingsReader(), *info);
       if (vectors && vectors->dims() != (int32_t)replay.query.size()) {
-        throw RequestError("from_match: query vector dims do not match field '" + std::string(replay.field) + "'");
+        throw RequestError("replay: query vector dims do not match field '" + std::string(replay.field) + "'");
       }
     }
 

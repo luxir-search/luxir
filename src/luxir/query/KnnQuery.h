@@ -62,6 +62,55 @@
 
 namespace luxir {
 
+/// The documents one named kNN clause selected while its result list ran,
+/// kept for _matched_queries_ (NamedQueries) in place of a second search. Only
+/// a prepare whose context asks (PrepareContext::keepSelections, the list's
+/// own query) records; facet domain variants and other passes do not. A list
+/// prepared once per parent bucket records each bucket's selection, so the
+/// kept set is their union. Scores are raw similarities, before any boost.
+class KnnSelection {
+public:
+  struct Hit {
+    int32_t doc;
+    float score;
+  };
+
+private:
+  mutable std::mutex mutex;
+  std::vector<std::vector<Hit>> perSegment;  // each sorted by doc
+  bool kept = false;
+
+public:
+  // `hits` carry segOrd, docId and score; any order.
+  template <typename DocHits>
+  void record(const DocHits& hits, size_t segments) {
+    std::lock_guard lock(mutex);
+    kept = true;
+    if (perSegment.size() < segments) perSegment.resize(segments);
+    for (const auto& hit : hits) perSegment[(size_t)hit.segOrd].push_back({hit.docId, hit.score});
+    for (auto& docs : perSegment) {
+      std::ranges::sort(docs, {}, &Hit::doc);
+      auto dups = std::ranges::unique(docs, {}, &Hit::doc);
+      docs.erase(dups.begin(), dups.end());
+    }
+  }
+
+  bool wasKept() const {
+    std::lock_guard lock(mutex);
+    return kept;
+  }
+
+  // The raw score of `doc` when the clause selected it.
+  std::optional<float> find(int32_t segment, int32_t doc) const {
+    std::lock_guard lock(mutex);
+    if ((size_t)segment >= perSegment.size()) return std::nullopt;
+    const auto& docs = perSegment[(size_t)segment];
+    auto it = std::ranges::lower_bound(docs, doc, {}, &Hit::doc);
+    if (it == docs.end() || it->doc != doc) return std::nullopt;
+    return it->score;
+  }
+};
+
 /// kNN query against a vector field.
 ///
 /// Execution model: kNN is globally bounded, so search materializes once during
@@ -914,6 +963,10 @@ public:
     }
   };
 
+  // Set when the clause is named and its list reports it; see KnnSelection.
+  // Not part of the query's identity.
+  KnnSelection* selection = nullptr;
+
   KnnQuery(std::string_view field, const VectorFieldType& fieldType,
            std::span<const float> queryVec, int32_t k,
            int32_t nprobe = 0, int32_t refineCandidates = 0,
@@ -1188,9 +1241,16 @@ public:
 
   public:
     std::unique_ptr<Query::Weight::PreparedWeight> prepareImpl(Query::Weight::PrepareContext& ctx) override {
-      if (query.resultPath != query.sourcePath)
-        return query.groups ? prepareUnit<true, true>(ctx) : prepareUnit<false, true>(ctx);
-      return query.groups ? prepareUnit<true, false>(ctx) : prepareUnit<false, false>(ctx);
+      auto prepared = query.resultPath != query.sourcePath
+          ? (query.groups ? prepareUnit<true, true>(ctx) : prepareUnit<false, true>(ctx))
+          : (query.groups ? prepareUnit<true, false>(ctx) : prepareUnit<false, false>(ctx));
+      // An empty selection is a selection too; prepareUnit records any hits.
+      if (keepsSelection(ctx)) query.selection->record(std::span<const DocHit>(), ctx.reader.segments().size());
+      return prepared;
+    }
+
+    bool keepsSelection(const Query::Weight::PrepareContext& ctx) const {
+      return ctx.keepSelections && query.selection != nullptr;
     }
 
     template <bool Groups, bool Owned>
@@ -2181,6 +2241,8 @@ public:
           return !(hit.score >= floor);
         });
       }
+
+      if (keepsSelection(ctx)) query.selection->record(docHits, ctx.reader.segments().size());
 
       // Boost is applied only after the raw-similarity top-k cut, so it can
       // change scores (including zeroing them) but never the retained docs.

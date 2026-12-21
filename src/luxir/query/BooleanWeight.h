@@ -13622,6 +13622,7 @@ public:
       ctx.reader,
       std::span<DocSet* const>(childDomainPtrs.data(), childDomainPtrs.size()),
       ctx.fanout, ctx.warnings, ctx.executionMode};
+    childCtx.keepSelections = ctx.keepSelections;
     auto mandatorySources = QueryPrep::prepareSources(mandatoryWeights, childCtx);
     auto optionalSources = QueryPrep::prepareSources(optionalWeights, childCtx);
     // The folded domain supplier is required, which would demote an

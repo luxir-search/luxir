@@ -379,7 +379,7 @@ answer as a returned-field selector would.
       "field": "answers.date", "lte": "2012-04-08T21:15:33.873Z"}}
   ]}},
   "row_ops": {"inner": {
-    "domain": {"from_match": "recent"},
+    "domain": {"replay": "recent"},
     "top_docs": {"limit": 3, "fields": ["date", "user"]}
   }}
 }
@@ -394,7 +394,7 @@ To retrieve children independently of a matching clause, use `domain.to`;
 with no query those children are unscored and in row order.
 
 When the named clause is a join with `min_children` or `max_children`, the
-bounds decide which documents are hits and `from_match` still selects every
+bounds decide which documents are hits and `replay` still selects every
 matching child of each hit.
 
 A named kNN clause replays as an exact ranking of each hit's children by the
@@ -452,7 +452,7 @@ each with its three nearest chunks:
 {"limit":10,"fields":["id","title_s"],
  "query":{"name":"near","knn":{"field":"chunks_nested.embedding_v",
                                "query":[1,0],"k":10}},
- "row_ops":{"passages":{"domain":{"from_match":"near"},
+ "row_ops":{"passages":{"domain":{"replay":"near"},
    "top_docs":{"limit":3,"fields":["text_wl"],"get_scores":true}}}}
 ```
 

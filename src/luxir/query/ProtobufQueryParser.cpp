@@ -930,7 +930,8 @@ luxir::Query* ProtobufQueryParser::parse(const luxir::api::Query& pquery) {
     if (pquery.name->empty()) throw RequestError("clause name must not be empty");
     if (!context.names) context.names = &context.localNames.emplace();
     if (!context.names->emplace(*pquery.name, NamedClause{
-        result, context.list, std::string(context.fields.path()), context.prohibited}).second) {
+        result, context.list, std::string(context.fields.path()), context.prohibited,
+        context.list != nullptr || context.fusionFilter, context.inFilter}).second) {
       throw RequestError("duplicate clause name '" + std::string(*pquery.name) + "'");
     }
   }

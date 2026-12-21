@@ -1067,15 +1067,15 @@ TEST_F(HttpApiTest, searchNamedQueries) {
     auto res = httpRequest(port(), http::verb::post, "/collections/main/_search",
         R"({"query":{"boolean":{"required":[{"match":{"title_w":"named"},"_name":"base"}],)"
         R"("optional":[{"match":{"title_w":"red"},"_name":"red","boost":2}]}},)"
-        R"("sort":"id asc","fields":["id"],"get_matched_queries":true)" + extra + "}");
+        R"("sort":"id asc","fields":["id"],"matched_queries":)" + extra + "}");
     EXPECT_EQ(200, res.result_int()) << res.body();
     return res.body();
   };
-  auto names = search("");
+  auto names = search("{}");
   EXPECT_NE(names.find(R"("id":"nq1","_matched_queries_":["base","red"])"), std::string::npos)
       << names;
   EXPECT_NE(names.find(R"("id":"nq2","_matched_queries_":["base"])"), std::string::npos) << names;
-  auto scores = search(R"(,"include_named_queries_score":true)");
+  auto scores = search(R"({"scores":true})");
   EXPECT_NE(scores.find(R"("_matched_queries_":{"base":)"), std::string::npos) << scores;
   EXPECT_NE(scores.find(R"(,"red":)"), std::string::npos) << scores;
 }

@@ -45,10 +45,11 @@ and the [worked example](searching.md#field-bindings).
 ## Clause names
 
 Any structured query object accepts an optional sibling `name`, unique within
-its request: `{"name":"recent","range":{"field":"answers.date","lte":"2012-04-08"}}`.
+its result list: `{"name":"recent","range":{"field":"answers.date","lte":"2012-04-08"}}`.
 A name references the subtree; it does not wrap it or change scores, equality,
 planning or cache keys. Expression strings have no name syntax, but the
-structured `expr` arm may be named. Row operations use `domain.from_match`
+structured `expr` arm may be named. `matched_queries` reports names per hit
+(see [Named queries](#named-queries)), and row operations use `domain.replay`
 to select a named clause's matching descendant rows. See
 [Per-row operations](searching.md#per-row-operations) for eligibility and errors.
 
@@ -1084,11 +1085,12 @@ in their own guides:
 ## Named queries
 
 Any query object can carry a `_name` (`name` in the canonical request and
-over gRPC: `Query.name`). Set `get_matched_queries` on the result list
+over gRPC: `Query.name`). Set `matched_queries` on the result list
 (`top_docs` or `fusion`) and each returned document gets a
 `_matched_queries_` field listing the named clauses it matches, ordered by
-name, the same feature as Elasticsearch's named queries. A name must be unique
-within the request:
+name, the same feature as Elasticsearch's named queries. A name belongs to its
+result list: it must be unique among the list's query and filters, and other
+lists may reuse it.
 
 ```http
 POST /collections/books/_search
@@ -1102,7 +1104,7 @@ POST /collections/books/_search
   },
   "filter": [{"range": {"field": "year_i", "gte": 1960}, "_name": "modern"}],
   "fields": ["id"],
-  "get_matched_queries": true
+  "matched_queries": {}
 }
 ```
 
@@ -1115,22 +1117,34 @@ POST /collections/books/_search
 }
 ```
 
+- `matched_queries: {}` reports every name of the list. `"names": [...]`
+  reports exactly those, so a clause named only for a
+  [row operation](searching.md#per-row-operations) stays out of the labels.
+  A name the list does not have is an error, as is one that selects rows of
+  another view (a descendant clause).
 - A name may sit on any clause at any depth, including filters, wrapper
-  arms and the root query. Names in facet or domain queries are not reported.
+  arms and the root query. Names in facet or domain queries are not the
+  list's.
 - A named clause is evaluated by itself, for the returned documents only:
   a document lists every named clause it satisfies, whether or not that
   clause decided the match (a named `prohibited` clause therefore never
-  appears). A named `knn` clause selects its own nearest neighbors among all
-  live documents, not within its enclosing filters.
-- `include_named_queries_score: true` turns the field into a map from name
-  to that clause's own score (the score it would get as the whole query,
-  before any enclosing boost). A `_name` beside a numeric `boost` sugar names
-  the boosted clause.
+  appears).
+- A named `knn` clause matches the documents it selected in the search: its
+  top `k` within the list's filters (and the enclosing clauses that restrict
+  it), or the documents an approximate search actually found. A clause that
+  holds a `knn` (a Boolean, for example) is tested within the list's filters.
+  A `knn` filter selects within the list's input, beside the other filters.
+- `"scores": true` turns the field into a map from name to that clause's own
+  score (the score it would get as the whole query, before any enclosing
+  boost; for a `knn`, its similarity times the clause's own boosts). A
+  `_name` beside a numeric `boost` sugar names the boosted clause.
 - A document matching no named clause omits the field. Naming a clause does
   not change matching or scoring.
-- Under `fusion`, the names come from every source's query and filters plus
-  the fusion filters; a fused document lists the names it matches in any
-  source. Per-source `get_matched_queries` is ignored.
+- Under `fusion`, the names are those of every enabled source's query and
+  filters plus the fusion filters, unique among all of them; a fused document
+  lists the names it matches in any source. A `knn` clause's selection is its
+  full `k`, even where the source passed on fewer documents. Per-source
+  `matched_queries` is ignored.
 
 `_matched_queries_` is returned like any other field: in the row document or
 in a column, as `document_format` says, with no value for a document matching

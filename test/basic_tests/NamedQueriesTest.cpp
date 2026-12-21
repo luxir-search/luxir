@@ -18,7 +18,7 @@ using namespace luxir;
 using namespace luxir::test;
 
 // Named queries: Query.name ("_name" in JSON) on any clause, reported per hit
-// as _matched_queries_ when get_matched_queries is set.
+// as _matched_queries_ when matched_queries is set.
 class NamedQueriesTest : public LuxirTest {
 protected:
   using Names = std::map<std::string, std::vector<std::string>>;
@@ -39,6 +39,29 @@ protected:
     req->execute(parallel);
     EXPECT_TRUE(req->ok()) << req->errorMsg() << json;
     return req;
+  }
+
+  static std::string error(CollectionHelper& h, const std::string& json) {
+    auto req = localReq(h.getSearchEngine());
+    parseQueryRequest(json, req->rawRequest(), req->mr);
+    req->collection("main");
+    req->execute(1);
+    EXPECT_FALSE(req->ok()) << json;
+    return req->errorMsg();
+  }
+
+  // emb_v at d1 [1,0], d2 [0,1], d3 [-1,0] (L2 from [1,0]: 0, 2, 4), over two
+  // segments; every body_w is "red".
+  static void indexVectors(CollectionHelper& h) {
+    SchemaBuilder schema;
+    auto& field = schema.field("emb_v");
+    field.type = api::FieldDef_::FieldClass::VECTOR;
+    field.dims = 2;
+    field.metric = api::VectorMetric::L2;
+    schema.set(h.collection());
+    h.index(flatdoc("id", "d1", "body_w", "red", "emb_v", std::vector<float>{1, 0}), UpdateMessage::NO_COMMIT);
+    h.index(flatdoc("id", "d2", "body_w", "red", "emb_v", std::vector<float>{0, 1}), UpdateMessage::COMMIT);
+    h.index(flatdoc("id", "d3", "body_w", "red", "emb_v", std::vector<float>{-1, 0}), UpdateMessage::COMMIT);
   }
 
   // Every batch of op `op`: id -> matched names (ordered by name), from rows or columns.
@@ -71,10 +94,10 @@ protected:
     return out;
   }
 
-  static Scores scores(const LocalReq& req) {
+  static Scores scores(const LocalReq& req, std::string_view op = "q") {
     Scores out;
     for (auto* response : req.responses) {
-      const auto& list = *(**response->proto.ops.find("q")).docList();
+      const auto& list = *(**response->proto.ops.find(op)).docList();
       for (const auto& row : list.docs) {
         auto& entry = out[std::string(std::get<std::string_view>((*row.fields.find("id"))->kind))];
         const auto* matched = row.fields.find("_matched_queries_");
@@ -87,9 +110,10 @@ protected:
     return out;
   }
 
-  static std::string topDocs(const std::string& query, const std::string& extra = "") {
+  static std::string topDocs(const std::string& query, const std::string& extra = "",
+                             const std::string& matched = "{}") {
     return R"({"query":)" + query + R"(,"fields":["id"],"limit":-1,"document_format":"rows",)"
-        R"("get_matched_queries":true)" + extra + "}";
+        R"("matched_queries":)" + matched + extra + "}";
   }
 };
 
@@ -137,7 +161,7 @@ TEST_F(NamedQueriesTest, scores) {
   indexDocs(h);
   auto req = run(h, topDocs(R"({"boolean":{"optional":[
       {"match":{"body_w":"red"},"_name":"red"},{"match":{"body_w":"apple"},"_name":"apple"}]}})",
-      R"(,"include_named_queries_score":true)"));
+      "", R"({"scores":true})"));
   auto got = scores(*req);
   for (std::string term : {"red", "apple"}) {
     auto alone = run(h, R"({"query":{"match":{"body_w":")" + term
@@ -161,7 +185,7 @@ TEST_F(NamedQueriesTest, batchesAcrossSegmentsInColumns) {
     auto req = run(h, R"({"query":{"boolean":{"optional":[
         {"match":{"body_w":"apple"},"_name":"apple"},{"match":{"body_w":"red"},"_name":"red"}]}},
         "sort":"id asc","fields":["id"],"limit":-1,"batch_size":1,"document_format":")"
-        + format + R"(","get_matched_queries":true})", -1);
+        + format + R"(","matched_queries":{}})", -1);
     EXPECT_EQ(4u, req->responses.size()) << format;
     EXPECT_EQ((Names{{"d1", {"apple", "red"}}, {"d2", {"apple"}}, {"d3", {"red"}},
                      {"d4", {"apple"}}}),
@@ -177,7 +201,7 @@ TEST_F(NamedQueriesTest, scoresInColumns) {
   auto req = run(h, R"({"query":{"boolean":{"optional":[
       {"match":{"body_w":"red"},"_name":"red"},{"match":{"body_w":"apple"}}]}},
       "sort":"id asc","fields":["id"],"limit":-1,"document_format":"columns",
-      "get_matched_queries":true,"include_named_queries_score":true})");
+      "matched_queries":{"scores":true}})");
   const auto& list = *(**req->responses.back()->proto.ops.find("q")).docList();
   const auto* matched = list.columns.find("_matched_queries_");
   ASSERT_NE(nullptr, matched);
@@ -200,31 +224,82 @@ TEST_F(NamedQueriesTest, fusion) {
   auto req = run(h, R"({"ops":{"f":{"fusion":{"rrf":{},"sources":{
       "text":{"query":{"match":{"body_w":"red"},"_name":"red"}},
       "other":{"query":{"match":{"body_w":"apple"},"_name":"apple"}}},
-      "fields":["id"],"document_format":"rows","get_matched_queries":true}}}})");
+      "fields":["id"],"document_format":"rows","matched_queries":{}}}}})");
   auto got = names(*req, "f");
   EXPECT_EQ((Names{{"d1", {"apple", "red"}}, {"d2", {"apple"}}, {"d3", {"red"}},
                    {"d4", {"apple"}}}),
             got);
 }
 
-// A named kNN clause selects its own k nearest, whatever the enclosing query
-// keeps.
+const std::string NOT_D1 = R"(,"filter":[{"boolean":{"optional":[{"match":{"id":"d2"}},{"match":{"id":"d3"}}]}}])";
+
+// A named kNN clause matches the documents it selected within the list's
+// filters, not its k nearest in the whole collection.
 TEST_F(NamedQueriesTest, knnClause) {
   CollectionHelper h;
-  SchemaBuilder schema;
-  auto& field = schema.field("emb_v");
-  field.type = api::FieldDef_::FieldClass::VECTOR;
-  field.dims = 2;
-  field.metric = api::VectorMetric::L2;
-  schema.set(h.collection());
-  h.index(flatdoc("id", "d1", "body_w", "red", "emb_v", std::vector<float>{1, 0}), UpdateMessage::NO_COMMIT);
-  h.index(flatdoc("id", "d2", "body_w", "red", "emb_v", std::vector<float>{0, 1}), UpdateMessage::COMMIT);
-  h.index(flatdoc("id", "d3", "body_w", "red", "emb_v", std::vector<float>{-1, 0}), UpdateMessage::COMMIT);
+  indexVectors(h);
   for (int parallel : {1, -1}) {
-    auto req = run(h, topDocs(R"({"boolean":{"required":[{"match":{"body_w":"red"}}],
-        "optional":[{"knn":{"field":"emb_v","query":[1,0],"k":1},"_name":"near"}]}})"), parallel);
-    EXPECT_EQ((Names{{"d1", {"near"}}, {"d2", {}}, {"d3", {}}}), names(*req));
+    for (std::string exact : {"true", "false"}) {
+      std::string knn = R"({"knn":{"field":"emb_v","query":[1,0],"k":1,"exact":)" + exact + R"(},"_name":"near"})";
+      auto req = run(h, topDocs(R"({"boolean":{"required":[{"match":{"body_w":"red"}}],"optional":[)" + knn + "]}}"), parallel);
+      EXPECT_EQ((Names{{"d1", {"near"}}, {"d2", {}}, {"d3", {}}}), names(*req));
+      auto filtered = run(h, topDocs(knn, NOT_D1), parallel);
+      EXPECT_EQ((Names{{"d2", {"near"}}}), names(*filtered));
+      // A clause holding the kNN is tested within the filters too.
+      auto outer = run(h, topDocs(R"({"_name":"outer","boolean":{"optional":[)" + knn + "]}}", NOT_D1), parallel);
+      EXPECT_EQ((Names{{"d2", {"near", "outer"}}}), names(*outer));
+    }
   }
+}
+
+// A kNN clause reports its similarity times its own boosts, also when the
+// list sorts by a field and needs no scores.
+TEST_F(NamedQueriesTest, knnScores) {
+  CollectionHelper h;
+  indexVectors(h);
+  auto req = run(h, topDocs(R"({"boolean":{"optional":[
+      {"_name":"near","boost":{"boost":3,"query":{"knn":{"field":"emb_v","query":[1,0],"k":2,"exact":true}}}},
+      {"_name":"flat","constant_score":{"score":5,"query":{"knn":{"field":"emb_v","query":[1,0],"k":1,"exact":true}}}}]}})",
+      R"(,"sort":"id asc")", R"({"scores":true})"));
+  // L2 scores are 1 / (1 + distance^2): 1 and 1/3.
+  auto got = scores(*req);
+  EXPECT_FLOAT_EQ(3.0f, got["d1"]["near"]);
+  EXPECT_FLOAT_EQ(1.0f, got["d2"]["near"]);
+  EXPECT_FLOAT_EQ(5.0f, got["d1"]["flat"]);
+  EXPECT_EQ(1u, got["d2"].size());
+}
+
+// Names belong to one result list: lists may reuse them, matched_queries
+// picks among the list's own, and a fusion's filters share its scope.
+TEST_F(NamedQueriesTest, namesPerList) {
+  CollectionHelper h;
+  indexDocs(h);
+  auto req = run(h, R"({"ops":{
+      "a":{"top_docs":{"query":{"match":{"body_w":"red"},"_name":"n"},"fields":["id"],"document_format":"rows","matched_queries":{}}},
+      "b":{"top_docs":{"query":{"match":{"body_w":"pie"},"_name":"n"},"fields":["id"],"document_format":"rows","matched_queries":{}}}}})");
+  EXPECT_EQ((Names{{"d1", {"n"}}, {"d3", {"n"}}}), names(*req, "a"));
+  EXPECT_EQ((Names{{"d4", {"n"}}}), names(*req, "b"));
+  auto picked = run(h, topDocs(R"({"boolean":{"optional":[
+      {"match":{"body_w":"red"},"_name":"red"},{"match":{"body_w":"apple"},"_name":"apple"}]}})", "",
+      R"({"names":["red"]})"));
+  EXPECT_EQ((Names{{"d1", {"red"}}, {"d2", {}}, {"d3", {"red"}}, {"d4", {}}}), names(*picked));
+  auto fused = run(h, R"({"ops":{"f":{"fusion":{"rrf":{},"sources":{
+      "text":{"query":{"match":{"body_w":"apple"},"_name":"apple"}}},
+      "filter":[{"match":{"body_w":"red"},"_name":"red"}],
+      "fields":["id"],"document_format":"rows","matched_queries":{"names":["red"]}}}}})");
+  EXPECT_EQ((Names{{"d1", {"red"}}}), names(*fused, "f"));
+  // Unknown names, and names of another list or of a facet's domain, are errors.
+  for (std::string names : {R"(["nope"])", R"(["other"])", R"(["dom"])"}) {
+    auto message = error(h, R"({"ops":{
+        "q":{"top_docs":{"query":{"match":{"body_w":"red"},"_name":"red"},"matched_queries":{"names":)" + names + R"(},
+          "ops":{"x":{"domain":{"query":{"match":{"body_w":"apple"},"_name":"dom"}},"field_facet":{"field":"id"}}}}},
+        "o":{"top_docs":{"query":{"match":{"body_w":"red"},"_name":"other"}}}}})");
+    EXPECT_NE(std::string::npos, message.find("no clause of this list")) << message;
+  }
+  // Within one list a name is still unique.
+  EXPECT_NE(std::string::npos, error(h, R"({"ops":{"f":{"fusion":{"rrf":{},"sources":{
+      "a":{"query":{"match":{"body_w":"red"},"_name":"n"}},"b":{"query":{"match":{"body_w":"pie"},"_name":"n"}}}}}}})")
+      .find("duplicate clause name"));
 }
 
 TEST_F(NamedQueriesTest, notRequestedOrUnnamed) {
@@ -233,6 +308,10 @@ TEST_F(NamedQueriesTest, notRequestedOrUnnamed) {
   auto off = run(h, R"({"query":{"match":{"body_w":"red"},"_name":"red"},"fields":["id"],)"
       R"("document_format":"rows"})");
   EXPECT_EQ((Names{{"d1", {}}, {"d3", {}}}), names(*off));
+  // Naming a clause for another use and reporting only the others.
+  auto some = run(h, topDocs(R"({"boolean":{"required":[{"match":{"body_w":"red"},"_name":"red"}],
+      "optional":[{"match":{"body_w":"car"},"_name":"car"}]}})", "", R"({"names":["car"]})"));
+  EXPECT_EQ((Names{{"d1", {}}, {"d3", {"car"}}}), names(*some));
   auto unnamed = run(h, topDocs(R"({"match":{"body_w":"red"}})"));
   EXPECT_EQ((Names{{"d1", {}}, {"d3", {}}}), names(*unnamed));
 }

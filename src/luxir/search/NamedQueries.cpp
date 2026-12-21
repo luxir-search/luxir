@@ -6,6 +6,7 @@
 #include <algorithm>
 
 #include "luxir/api/build.h"
+#include "luxir/query/KnnQuery.h"
 #include "luxir/search/Collector.h"
 #include "luxir/search/IndexReader.h"
 #include "luxir/util/MemPool.h"
@@ -14,7 +15,7 @@ namespace luxir {
 
 NamedQueries::NamedQueries(std::vector<Clause> namedClauses, bool scores)
     : clauses(std::move(namedClauses)), scores(scores) {
-  std::ranges::sort(clauses, {}, &Clause::first);
+  std::ranges::sort(clauses, {}, &Clause::name);
 }
 
 void NamedQueries::bind(std::span<const QuerySource> sources) {
@@ -25,17 +26,19 @@ void NamedQueries::bind(std::span<const QuerySource> sources) {
   auto* context = Query::Context::create(&sources.front().context.arena(), planning);
   int32_t flags = scores ? Query::NEED_SCORES : 0;
   weights.reserve(clauses.size());
-  for (const auto& [name, query] : clauses) {
+  for (const auto& clause : clauses) {
     // Normalization may have dropped the clause from the ranked tree.
-    query->validateLogical(planning);
-    weights.push_back(context->createRootWeight(*query, flags));
+    clause.query->validateLogical(planning);
+    weights.push_back(context->createRootWeight(*clause.query, flags));
   }
+  kept.resize(weights.size());
   prepared.resize(weights.size());
 }
 
 void NamedQueries::decorate(std::span<const segdoc> docs, std::span<const uint32_t> rows,
                             std::span<api::Val> out, std::pmr::memory_resource& mr) const {
   if (rows.empty()) return;
+  // The list's own prepare has finished by the first emitted batch.
   std::call_once(prepareOnce, [&] {
     std::vector<DocSet*> live;
     for (auto& segment : reader->segments()) {
@@ -44,7 +47,8 @@ void NamedQueries::decorate(std::span<const segdoc> docs, std::span<const uint32
     Query::Weight::PrepareContext context{
         *reader, std::span<DocSet* const>(live.data(), live.size()), nullptr, nullptr};
     for (size_t c = 0; c < weights.size(); c++) {
-      if (weights[c]->needsPrepare()) prepared[c] = weights[c]->prepare(context);
+      kept[c] = clauses[c].selection && clauses[c].selection->wasKept();
+      if (!kept[c] && weights[c]->needsPrepare()) prepared[c] = weights[c]->prepare(context);
     }
   });
 
@@ -53,9 +57,19 @@ void NamedQueries::decorate(std::span<const segdoc> docs, std::span<const uint32
     uint32_t clause;
     float score;
   };
-  auto& segment = reader->segments()[(size_t)docs[rows[0]].segment()];
+  int32_t segord = docs[rows[0]].segment();
+  auto& segment = reader->segments()[(size_t)segord];
   std::vector<Hit> hits;
   for (size_t c = 0; c < weights.size(); c++) {
+    const auto& clause = clauses[c];
+    if (kept[c]) {
+      for (uint32_t row : rows) {
+        if (auto raw = clause.selection->find(segord, docs[row].docId())) {
+          hits.push_back({row, (uint32_t)c, clause.constant ? *clause.constant : *raw * clause.boost});
+        }
+      }
+      continue;
+    }
     Query::SegmentSource& source = prepared[c]
         ? static_cast<Query::SegmentSource&>(*prepared[c]) : *weights[c];
     MemPool pool;
@@ -82,12 +96,12 @@ void NamedQueries::decorate(std::span<const segdoc> docs, std::span<const uint32
       auto& map = value.kind.emplace<api::Map>();
       for (; first != last; ++first) {
         api::build::mapSlot<api::Val>(map.fields, count,
-            api::build::arenaStr(mr, clauses[first->clause].first), mr)->kind = first->score;
+            api::build::arenaStr(mr, clauses[first->clause].name), mr)->kind = first->score;
       }
     } else {
       api::ArrStr names;
       auto* values = api::build::allocArray(names.v, count, mr);
-      for (size_t i = 0; first != last; ++first) values[i++] = api::build::arenaStr(mr, clauses[first->clause].first);
+      for (size_t i = 0; first != last; ++first) values[i++] = api::build::arenaStr(mr, clauses[first->clause].name);
       value.kind = names;
     }
   }

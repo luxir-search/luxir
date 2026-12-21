@@ -98,8 +98,7 @@ one.
 | `count_limit` | Match count: unset or `0` omits `found`; `-1` counts exactly; `-2` permits an estimate; positive `N` permits a lower bound at `N`. |
 | `get_scores` | Add `_score_` to every returned document. |
 | `min_score` | Minimum relevance score. Documents scoring below it do not match; see [Minimum score](#minimum-score). |
-| `get_matched_queries` | Add `_matched_queries_`, the names of the `_name`d clauses each document matches; see [Named queries](query-reference.md#named-queries). |
-| `include_named_queries_score` | With `get_matched_queries`, make `_matched_queries_` a map from name to that clause's score. |
+| `matched_queries` | Add `_matched_queries_`, the names of the `_name`d clauses each document matches: every name of the list, or those in `names`; with `scores`, a map from name to that clause's score. See [Named queries](query-reference.md#named-queries). |
 | `fields` | Fields to retrieve. Omitted: every retrievable field. |
 | `sort` | One sort clause or a list of them. Absent means relevance order. |
 | `batch_size` | Maximum documents in one streaming response batch. |
@@ -1042,8 +1041,8 @@ a `head_sort` it can differ from the group's `_group_.rank`. A row
 operation's documents report their own list's sort. Ancestor and child
 selectors (`../_sort_`, `items._sort_`) are rejected.
 `_matched_queries_` ([named queries](query-reference.md#named-queries)) is
-requested with `get_matched_queries`: a list of clause names (with
-`include_named_queries_score`, a name-to-score map), placed like any other
+requested with `matched_queries`: a list of clause names (with
+`"scores": true`, a name-to-score map), placed like any other
 field and without a value for a document matching no named clause.
 
 With [field variants](schema.md#field-variants): bare names return the
@@ -1461,17 +1460,20 @@ its domain; `filter`, sort, fields, limit, offset and count controls apply
 normally. Output names must not collide with returned fields (including
 fields expanded by `*`), decorators or reserved keys such as `_score_`.
 
-A structured query may carry a request-unique `name`. In a row operation,
-`domain.from_match` references a named descendant clause of the list's query
-or filters, or under `fusion.row_ops` of any source's query or filters. It
-selects that clause's matching rows in the clause's own view. Names do not
+A structured query may carry a `name`, unique within its result list. In a
+row operation, `domain.replay` references a named descendant clause of the
+list's query or filters, or under `fusion.row_ops` of any enabled source's
+query or filters or of the fusion filters. It replays that clause over the
+row's descendants: its matching rows in the clause's own view, and for a kNN
+clause an exact ranking (below). Replay does not report which documents the
+search selected; `matched_queries` does. Names do not
 change query equality, scores, plans or filter-cache identity.
 See [Matched children per hit](nested.md#matched-children-per-hit).
 
-With `from_match` and no query, the named clause supplies the score and
+With `replay` and no query, the named clause supplies the score and
 ranking. With an explicit `top_docs.query`, the named clause only restricts
 the domain; the explicit query supplies the score and ranking. In both cases
-`domain.filter` may narrow the eligible rows further. `from_match` cannot be
+`domain.filter` may narrow the eligible rows further. `replay` cannot be
 combined with `to`. Unknown names, non-descendant clauses and prohibited
 clauses are rejected.
 
@@ -1480,7 +1482,9 @@ operation cannot repeat. Its replay instead scores every row of the family
 exactly against the clause's query vector: the rows with a vector, above the
 clause's `similarity` threshold, ranked by the score the kNN gives a row it
 selects (times any boost on the named clause). `k`, candidate budgets and
-approximate search do not apply, so the family's best row always leads. Name
+approximate search do not apply, so the family's best row always leads, and
+the row operation's `limit` alone sets how many rows return. A hit the kNN
+did not select (one another fusion source found) is ranked the same way. Name
 the kNN clause itself: a kNN inside a compound clause (a Boolean, for
 example) is rejected, and the clause's siblings do not restrict its replay;
 restate them in `domain.filter`.

@@ -576,6 +576,7 @@ public:
         *op.view,
         std::span<DocSet* const>(baseDomainViews.data(), baseDomainViews.size()),
         tg, &op.req};
+      baseCtx.keepSelections = true;  // named kNN fusion filters
       preparedFilterSources = QueryPrep::prepareFilterSources(
           op.filterWeights, op.filterUses, baseCtx);
 
