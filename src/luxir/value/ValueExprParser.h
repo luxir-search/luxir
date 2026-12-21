@@ -25,6 +25,7 @@
 #include "luxir/value/ValueExpr.h"
 #include "luxir/value/ValueExprGrammar.h"
 #include "luxir/value/ValueLex.h"
+#include "luxir/value/PluginValueFunction.h"
 
 namespace luxir {
 
@@ -38,6 +39,9 @@ struct ValueExprOptions {
   ParseView* view = nullptr;
   // How bare field names resolve: SORT inside a sort expression.
   OpClass fieldOp = OpClass::VALUE;
+  // The mode of a plugin function call that is the whole expression: a
+  // sort's mode (min or max).
+  ValueCallMode pluginMode = ValueCallMode::SINGLE;
 };
 
 class ValueExprParser {
@@ -205,6 +209,10 @@ class ValueExprParser {
   int depthLimit = 0;
   int localBudget = DEFAULT_NESTING_BUDGET;
   int* budget;
+  // Where the expression starts, past leading whitespace.
+  size_t expressionStart = 0;
+  // Plugin function calls take at most this many arguments.
+  static constexpr uint8_t MAX_PLUGIN_ARGUMENTS = 32;
 
 public:
   using Node = uint32_t;
@@ -237,6 +245,7 @@ public:
     depthLimit = *budget;
     cur->skipWs();
     if (cur->atEnd()) fail(cur->position(), "empty value expression");
+    expressionStart = cur->position();
     ValueExprGrammar grammar(*this, *cur, *budget);
     program->rootNode = grammar.parseExpression();
     ResolvedValue result{program->root().type, program->root().nature};
@@ -300,7 +309,7 @@ private:
     char c = cur->peek();
     if (c == '$') return parseVariable();
     if (c == '"' || c == '\'') {
-      fail(pos, "a quoted string is only valid as the argument of col(\"name\")");
+      fail(pos, "a quoted string is only valid as the argument of col(\"name\") or of a plugin function");
     }
     if (c == '+' || c == '-' || c == '.' || value::lex::digit(c)) {
       return parseNumber();
@@ -502,6 +511,9 @@ private:
   uint32_t parseCall(Grammar& grammar, std::string_view name, size_t pos) {
     if (name == "col") return parseExplicitColumn(grammar, pos);
     if (name == "let") return parseLet(grammar, pos);
+    if (name == "min" || name == "max") {
+      if (auto node = parseReducedPluginCall(grammar, name, pos)) return *node;
+    }
     ExpressionFunctionLookup lookup = ExpressionFunctionRegistry::find(name);
     const ValueFunction* function = lookup.value;
     if (function == nullptr) {
@@ -512,6 +524,7 @@ private:
       }
       fail(pos, fmt::format("unknown value function '{}()'", name));
     }
+    if (function->plugin != nullptr) return parsePluginCall(grammar, *function, name, pos, std::nullopt);
 
     std::array<uint32_t, VALUE_MAX_ARITY> args{};
     uint8_t count = grammar.parseArguments(
@@ -520,6 +533,180 @@ private:
           args[argument] = grammar.parseExpression();
         });
     return appendFunction(function, pos, args, count);
+  }
+
+  // ---- plugin function calls ----------------------------------------
+
+  // Whether only whitespace follows the cursor; the cursor does not move.
+  bool restIsBlank() {
+    size_t at = cur->position();
+    cur->skipWs();
+    bool blank = cur->atEnd();
+    cur->seek(at);
+    return blank;
+  }
+
+  // The position of the ')' closing the '(' at `open`, skipping quoted
+  // strings; npos when it is unbalanced.
+  size_t closingParen(size_t open) const {
+    std::string_view text = cur->slice(0, cur->size());
+    int depth = 0;
+    for (size_t i = open; i < text.size(); i++) {
+      char c = text[i];
+      if (c == '"' || c == '\'') {
+        for (i++; i < text.size() && text[i] != c; i++) {
+          if (text[i] == '\\') i++;
+        }
+        continue;
+      }
+      if (c == '(') depth++;
+      if (c == ')' && --depth == 0) return i;
+    }
+    return std::string_view::npos;
+  }
+
+  // min(f(...)) or max(f(...)) around a plugin call f alone: the call with
+  // that mode. The cursor is on the reducer's '('; nullopt (the cursor back
+  // there) when it holds anything else.
+  template <class Grammar>
+  std::optional<uint32_t> parseReducedPluginCall(Grammar& grammar, std::string_view reducer, size_t pos) {
+    size_t open = cur->position();
+    cur->advance();
+    cur->skipWs();
+    size_t innerPos = cur->position();
+    std::string_view inner = value::lex::scanIdentifier(*cur);
+    const ValueFunction* function = nullptr;
+    if (!inner.empty() && cur->peek() == '(') {
+      function = ValueFunctionRegistry::find(inner);
+      if (function != nullptr && function->plugin == nullptr) function = nullptr;
+    }
+    size_t close = function != nullptr ? closingParen(cur->position()) : std::string_view::npos;
+    bool claimed = false;
+    if (close != std::string_view::npos) {
+      cur->seek(close + 1);
+      cur->skipWs();
+      claimed = cur->peek() == ')';
+    }
+    if (!claimed) {
+      cur->seek(open);
+      return std::nullopt;
+    }
+    cur->advance();
+    ValueCallMode mode = reducer == "min" ? ValueCallMode::MIN : ValueCallMode::MAX;
+    if (pos == expressionStart && restIsBlank() && opts.pluginMode != ValueCallMode::SINGLE
+        && opts.pluginMode != mode) {
+      fail(pos, fmt::format("{}() around {}() picks another value than the sort's mode", reducer, inner));
+    }
+    cur->seek(innerPos + inner.size());
+    uint32_t node = parsePluginCall(grammar, *function, inner, innerPos, mode);
+    cur->skipWs();
+    bool closed = cur->consume(')');
+    assert(closed);
+    unused(closed);
+    return node;
+  }
+
+  // One argument of a plugin call: a field name, a number, a quoted string
+  // or a $variable holding a number or a string.
+  ValueCallArg parseCallArgument(std::string_view name, size_t index) {
+    cur->skipWs();
+    size_t at = cur->position();
+    char c = cur->peek();
+    ValueCallArg arg;
+    auto bad = [&] {
+      fail(at, fmt::format("{}() argument {} must be a field name, number, quoted string or $variable",
+                           name, index + 1));
+    };
+    if (c == '$') {
+      std::string_view variable = value::lex::scanVariable(*cur);
+      if (variable.empty()) fail(at, "'$' must be followed by a variable name");
+      const auto* view = opts.vars.find(variable);
+      if (view == nullptr) fail(at, fmt::format("undefined variable ${}", variable));
+      arg.variable = program->copyString(variable);
+      const api::Val& value = **view;
+      arg.kind = ValueCallArg::Kind::NUMBER;
+      if (const auto* integer = std::get_if<int64_t>(&value.kind)) {
+        arg.integer = true;
+        arg.intValue = *integer;
+        arg.doubleValue = (double)*integer;
+      } else if (const auto* floating = std::get_if<double>(&value.kind)) {
+        requireFinite(*floating, at, variable);
+        arg.doubleValue = *floating;
+      } else if (const auto* single = std::get_if<float>(&value.kind)) {
+        requireFinite(*single, at, variable);
+        arg.doubleValue = (double)*single;
+      } else if (const auto* text = std::get_if<std::string_view>(&value.kind)) {
+        arg.kind = ValueCallArg::Kind::STRING;
+        arg.text = program->copyString(*text);
+      } else {
+        fail(at, fmt::format("variable ${} is not a number or a string", variable));
+      }
+    } else if (c == '"' || c == '\'') {
+      arg.kind = ValueCallArg::Kind::STRING;
+      arg.text = program->copyString(value::lex::scanQuoted(
+          *cur, program->resource, [&](size_t pos, std::string_view message) { fail(pos, message); }));
+    } else if (c == '+' || c == '-' || c == '.' || value::lex::digit(c)) {
+      auto literal = value::lex::parseNumericLiteral(
+          *cur, [&](size_t pos, std::string_view message) { fail(pos, message); });
+      arg.kind = ValueCallArg::Kind::NUMBER;
+      if (!literal.hex) arg.text = program->copyString(literal.text);
+      arg.integer = !literal.floating;
+      arg.intValue = literal.intValue;
+      arg.doubleValue = literal.floating ? literal.doubleValue : (double)literal.intValue;
+    } else if (value::lex::identifierStart(c)) {
+      value::lex::scanIdentifier(*cur);
+      // A dotted field path.
+      while (cur->peek() == '.' && value::lex::identifierStart(cur->peekAt(1))) {
+        cur->advance();
+        value::lex::scanIdentifier(*cur);
+      }
+      arg.text = program->copyString(cur->slice(at, cur->position()));
+    } else {
+      bad();
+    }
+    cur->skipWs();
+    if (cur->peek() != ',' && cur->peek() != ')') bad();
+    return arg;
+  }
+
+  // A call of plugin function `function` (ValueFunction::plugin); the cursor
+  // is on its '('. `reduced` is the mode of a min() or max() around it.
+  template <class Grammar>
+  uint32_t parsePluginCall(Grammar& grammar, const ValueFunction& function, std::string_view name,
+                           size_t pos, std::optional<ValueCallMode> reduced) {
+    std::vector<ValueCallArg> args;
+    grammar.parseArguments(name, pos, 0, MAX_PLUGIN_ARGUMENTS, [&](uint8_t argument) {
+      args.push_back(parseCallArgument(name, argument));
+    });
+    ValueCallMode mode = reduced.value_or(ValueCallMode::SINGLE);
+    if (!reduced && pos == expressionStart && restIsBlank()) mode = opts.pluginMode;
+    std::optional<FieldResolver> local;
+    FieldResolver& resolver = opts.fieldResolver ? *opts.fieldResolver : local.emplace(*opts.schema);
+    ValueCallContext context(function.name, mode, args, *opts.schema, resolver, opts.opName, opts.fieldOp, arena);
+    const PluginValueCall* call = nullptr;
+    try {
+      call = function.plugin->make(context);
+    } catch (const ValueCallError& e) {
+      fail(pos, e.what());
+    } catch (const std::exception& e) {
+      fail(pos, fmt::format("{}(): {}", name, e.what()));
+    }
+    if (call == nullptr) fail(pos, fmt::format("{}() made no call", name));
+    ValueType type = call->resolve();
+    if (type != ValueType::INT64 && type != ValueType::DOUBLE) {
+      fail(pos, fmt::format("{}() resolves to {}; a plugin value function returns an INT64 or a DOUBLE",
+                            name, valueTypeName(type)));
+    }
+    ValueNode node;
+    node.kind = ValueNodeKind::FUNCTION;
+    node.function = &function;
+    node.plugin = call;
+    node.type = type;
+    node.nature = ValueNature::NUMBER;
+    node.sourcePos = pos;
+    node.text = function.name;
+    node.intValue = (int64_t)mode;
+    return append(node);
   }
 
   template <class Grammar>

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "luxir/search/Collector.h"
+#include "luxir/search/DocIdRun.h"
 #include "luxir/search/IndexReader.h"
 #include "luxir/reader/PostingsReader.h"
 #include "luxir/reader/IntColReader.h"
@@ -424,10 +425,9 @@ public:
   // hint. nullopt: no bounds for this segment. A block whose best value ties
   // with the bottom is skipped only for a sole-clause sort, and only when its
   // first unseen doc loses the segdoc tie-break (see nextCompetitiveRange).
-  struct DocRange {
-    int32_t begin;
-    int32_t end;
-  };
+  // An expression key's pruner answers the same contract
+  // (SortKeyPruner::competitiveDocs), and the collector clamps both alike.
+  using DocRange = DocIdRun;
   virtual std::optional<DocRange> competitiveBlocks(int32_t bottomSlot, segdoc bottomDoc,
                                                     int32_t segment, int32_t from, bool soleSort) {
     unused(bottomSlot, bottomDoc, segment, from, soleSort);

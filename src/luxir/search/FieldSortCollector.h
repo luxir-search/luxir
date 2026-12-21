@@ -8,6 +8,7 @@
 #include "luxir/search/SortField.h"
 #include "luxir/util/heap.h"
 #include "luxir/util/luxir_util.h"
+#include "luxir/value/PluginValueFunction.h"
 #include "luxir/value/ValueExpr.h"
 #include <algorithm>
 #include <bit>
@@ -91,6 +92,9 @@ public:
       // A missing literal makes every slot valid: missing values take it.
       bool hasLiteral = false;
       ExprSlot literal;
+      // The primary clause's pruner, for a sort on a bare plugin call
+      // (FieldCollector::primaryPruner).
+      std::unique_ptr<SortKeyPruner> pruner;
     };
     std::unique_ptr<ExprState> expr;
 
@@ -268,34 +272,62 @@ public:
   LeafDescent leafDescent = LeafDescent::UNDECIDED;
   int32_t nextProbeDoc = 0;
   bool candidatesDisabled = false;
+  // The primary clause's SortKeyPruner (a sort on a bare plugin call whose
+  // missing values sort last with no literal), owned by its ExprState; null
+  // for every other sort. It answers no more in this segment once it has
+  // said it has nothing for it.
+  SortKeyPruner* primaryPruner = nullptr;
+  bool prunerUnsupported = false;
+  // The current segment, to rebind the clauses after a seed round.
+  const IndexReader::Segment* currentSegment = nullptr;
+  // The runs of the current segment the seed windows of every round so far
+  // visited, sorted, disjoint and inside it (takeSeedWindows), and the last
+  // round's new runs.
+  std::vector<DocIdRun> seedRuns;
+  std::vector<DocIdRun> seedRoundRuns;
+  std::vector<DocIdRun> seedScratch;
+
+  class ExpressionBindings;
+  // The value programs bound to the current segment, while one is.
+  ExpressionBindings* activeBindings = nullptr;
 
   class ExpressionBindings {
   public:
     MemPool::ScopeGuard scope;
     FieldCollector& collector;
+    MemPool& pool;
+    IndexReader::Segment& segment;
 
     ExpressionBindings(FieldCollector& collector, MemPool& pool,
                        IndexReader::Segment& segment)
-        : scope(pool), collector(collector) {
+        : scope(pool), collector(collector), pool(pool), segment(segment) {
       try {
-        for (RuntimeClause& clause : collector.clauses) {
-          if (clause.descriptor.getKind() != SortClause::EXPR) continue;
-          clause.expr->expression =
-              clause.descriptor.getValueProgram().bind(pool, segment, clause.expr->fields);
-          clause.resetCache();
-        }
+        bind();
       } catch (...) {
         clearPointers();
         throw;
       }
+      collector.activeBindings = this;
     }
 
     ~ExpressionBindings() {
+      collector.activeBindings = nullptr;
       clearPointers();
     }
 
     ExpressionBindings(const ExpressionBindings&) = delete;
     ExpressionBindings& operator=(const ExpressionBindings&) = delete;
+
+    // Binds every value program to the segment again, from its start: after
+    // a seed round, before the next round or the sweep rewinds.
+    void bind() {
+      for (RuntimeClause& clause : collector.clauses) {
+        if (clause.descriptor.getKind() != SortClause::EXPR) continue;
+        clause.expr->expression =
+            clause.descriptor.getValueProgram().bind(pool, segment, clause.expr->fields);
+        clause.resetCache();
+      }
+    }
 
   private:
     void clearPointers() {
@@ -353,6 +385,19 @@ public:
       keyColumn = this->clauses[0].comparator.get();
       tiedTail = !sole;
     }
+    RuntimeClause& primary = this->clauses[0];
+    if (topCount > 0 && primary.descriptor.getKind() == SortClause::EXPR) {
+      const ValueNode& root = primary.descriptor.getValueProgram().root();
+      const SortClause::ExprMissing& missing = primary.descriptor.getExprMissing();
+      // A pruner never sees a missing key: docs without a value must lose
+      // to every bottom that has one.
+      if (root.plugin != nullptr && missing.edge == FieldComparator::MISSING_LAST
+          && !missing.hasLiteral) {
+        primary.expr->pruner = root.plugin->createPruner(
+            *reader, {primary.expr->desc, (ValueCallMode)root.intValue});
+        primaryPruner = primary.expr->pruner.get();
+      }
+    }
   }
 
   // The pq's functor holds a back-pointer to this collector; moving would leave
@@ -383,6 +428,11 @@ public:
     segmentWalkCard = 0;
     segmentMaxDoc = segment.maxDoc();
     tailDoc = -1;
+    currentSegment = &segment;
+    seedRuns.clear();
+    seedRoundRuns.clear();
+    prunerUnsupported = false;
+    if (primaryPruner != nullptr) primaryPruner->setSegment(segment);
     for (auto& clause : clauses) {
       clause.resetCache();
       if (clause.comparator != nullptr) {
@@ -832,8 +882,10 @@ public:
         bool full = heapFull();
         if (auto range = clauses[0].comparator->competitiveBlocks(
                 full ? pq.top().slot : -1, full ? pq.top().doc : segdoc(segment, 0), segment, from, clauses.size() == 1)) {
-          return {range->begin, range->end};
+          return clampedRange(*range, from);
         }
+      } else if (primaryPruner != nullptr && !disableKeyGatherForTests) {
+        return prunerRange(from);
       }
       return candidateRange(segment, from);
     }
@@ -904,6 +956,149 @@ public:
     if (block >= blockCount) return {PostingsReader::END, PostingsReader::END};
     skipCount(SkipStats::fieldSortCompetitiveRanges);
     return {doc, blockEnd(block, blockSize)};
+  }
+
+  // A competitive-doc hook's answer (competitiveBlocks, competitiveDocs) as
+  // a range the drivers can follow: it starts at or after `from` and holds a
+  // doc. An answer before from would revisit collected docs, an empty one
+  // would stall the query on the same doc.
+  static CompetitiveRange clampedRange(DocIdRun run, int32_t from) {
+    if (run.begin == PostingsReader::END) return {PostingsReader::END, PostingsReader::END};
+    int32_t begin = std::max(run.begin, from);
+    return {begin, std::max(run.end, begin + 1)};
+  }
+
+  // The primary pruner's next competitive range from `from`. Until the heap
+  // fills it has no bound, so the collector asks again about topCount docs
+  // on; under a missing bottom every doc with a value competes.
+  CompetitiveRange prunerRange(int32_t from) {
+    if (prunerUnsupported) return {from, PostingsReader::END};
+    auto later = [&](int64_t docs) {
+      return CompetitiveRange{from, (int32_t)std::min<int64_t>(
+          (int64_t)from + docs, (int64_t)PostingsReader::END)};
+    };
+    if (!heapFull()) return later(std::max<int64_t>(topCount, 16));
+    const RuntimeClause& primary = clauses[0];
+    const typename RuntimeClause::ExprSlot& bottom = primary.expr->slots[(size_t)pq.top().slot];
+    if (!bottom.valid) return later(CANDIDATE_PROBE_INTERVAL);
+    ValueResult key = primary.expr->isDouble ? ValueResult::floating(bottom.value.doubleValue)
+                                             : ValueResult::integer(bottom.value.intValue);
+    auto run = primaryPruner->competitiveDocs(key, from, sourceDocsFrom(from));
+    if (!run.has_value()) {
+      prunerUnsupported = true;
+      return {from, PostingsReader::END};
+    }
+    if (run->begin == PostingsReader::END) skipCount(SkipStats::fieldSortPrunerTerminations);
+    return clampedRange(*run, from);
+  }
+
+  // The docs the source still produces in the current segment from `from`
+  // on, assuming they spread evenly over it; the docs left when its cost is
+  // unknown.
+  int64_t sourceDocsFrom(int32_t from) const {
+    int64_t left = std::max<int64_t>(0, (int64_t)segmentMaxDoc - from);
+    if (segmentSourceCost > 0 && segmentMaxDoc > 0) {
+      left = std::min<int64_t>(segmentSourceCost, segmentMaxDoc) * left / segmentMaxDoc;
+    }
+    return left;
+  }
+
+  // Whether the primary pruner offers seed windows (SortKeyPruner::
+  // seedWindows) in the current segment.
+  bool offersSeedWindows() const {
+    return topCount > 0 && primaryPruner != nullptr && primaryPruner->offersSeedWindows();
+  }
+
+  // Seed rounds after the first one, asked while the heap is not full.
+  static constexpr int32_t kMaxSeedWindowRounds = 4;
+
+  // The primary pruner's seed windows of `round` for the current segment
+  // (round 0 starts over), sorted, merged where they overlap or touch,
+  // clamped to the segment, without empty ones and without the runs earlier
+  // rounds visited: whatever the pruner answers, each doc is in at most one
+  // window of all rounds and a round's windows ascend, as window production
+  // needs. The answer joins the visited runs (seededRuns).
+  std::span<const DocIdRun> takeSeedWindows(int32_t round) {
+    if (round == 0) seedRuns.clear();
+    seedRoundRuns.clear();
+    if (!offersSeedWindows()) return {};
+    SortKeyPruner::SeedRequest request;
+    request.matches = topCount;
+    request.sourceDocs = segmentSourceCost > 0
+        ? std::min<int64_t>(segmentSourceCost, segmentMaxDoc) : segmentMaxDoc;
+    if (heapFull()) {
+      const auto& bottom = clauses[0].expr->slots[(size_t)pq.top().slot];
+      if (bottom.valid) {
+        request.bottom = clauses[0].expr->isDouble ? ValueResult::floating(bottom.value.doubleValue)
+                                                   : ValueResult::integer(bottom.value.intValue);
+      }
+    }
+    request.round = round;
+    request.collected = (int64_t)pq.size();
+    primaryPruner->seedWindows(request, seedRoundRuns);
+    normalizeSeedRuns(seedRoundRuns);
+    if (!seedRuns.empty() && !seedRoundRuns.empty()) {
+      // Both lists are sorted and disjoint: cut the visited runs out.
+      seedScratch.clear();
+      size_t run = 0;
+      for (DocIdRun window : seedRoundRuns) {
+        while (run < seedRuns.size() && seedRuns[run].end <= window.begin) run++;
+        for (size_t i = run; i < seedRuns.size() && seedRuns[i].begin < window.end; i++) {
+          if (seedRuns[i].begin > window.begin) {
+            seedScratch.push_back({window.begin, seedRuns[i].begin});
+          }
+          window.begin = std::max(window.begin, seedRuns[i].end);
+        }
+        if (window.begin < window.end) seedScratch.push_back(window);
+      }
+      seedRoundRuns.swap(seedScratch);
+    }
+    seedRuns.insert(seedRuns.end(), seedRoundRuns.begin(), seedRoundRuns.end());
+    normalizeSeedRuns(seedRuns);
+    return seedRoundRuns;
+  }
+
+  // Whether to ask the pruner for seed round `round` (> 0): the earlier
+  // rounds left the heap short, so pruning could not start.
+  bool wantsSeedRound(int32_t round) const {
+    return round <= kMaxSeedWindowRounds && !heapFull();
+  }
+
+  // Every run the seed rounds of the current segment visited, for the sweep
+  // to jump.
+  std::span<const DocIdRun> seededRuns() const { return seedRuns; }
+
+  void normalizeSeedRuns(std::vector<DocIdRun>& runs) const {
+    for (DocIdRun& window : runs) {
+      window.begin = std::clamp(window.begin, 0, segmentMaxDoc);
+      window.end = std::clamp(window.end, 0, segmentMaxDoc);
+    }
+    std::erase_if(runs, [](const DocIdRun& w) { return w.begin >= w.end; });
+    std::sort(runs.begin(), runs.end(),
+              [](const DocIdRun& a, const DocIdRun& b) { return a.begin < b.begin; });
+    size_t kept = 0;
+    for (const DocIdRun& window : runs) {
+      if (kept > 0 && window.begin <= runs[kept - 1].end) {
+        runs[kept - 1].end = std::max(runs[kept - 1].end, window.end);
+      } else {
+        runs[kept++] = window;
+      }
+    }
+    runs.resize(kept);
+  }
+
+  // After a seed round, before the next round or the sweep rewinds to the
+  // segment start: the clauses may read through forward-only cursors, so the
+  // comparators and value programs are bound to the segment again (slot
+  // values survive) and given the bottom.
+  void rebindAfterSeeding() {
+    assert(currentSegment != nullptr);
+    for (auto& clause : clauses) {
+      clause.resetCache();
+      if (clause.comparator != nullptr) clause.comparator->setSegment(*currentSegment);
+    }
+    if (activeBindings != nullptr) activeBindings->bind();
+    if (heapFull()) setBottom();
   }
 
   // Attribution only (no-op unless SkipStats::enabled): count blocks whose

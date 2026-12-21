@@ -1798,6 +1798,11 @@ public:
       options.opName = "sort";
       options.view = &parseView;
       options.fieldOp = OpClass::SORT;
+      // A plugin function call sorted on directly takes min and max as its
+      // mode (ValueCallMode), the pick FieldComparator::MultiPick makes for a
+      // column.
+      if (sortSpec.mode == Mode::MIN) options.pluginMode = ValueCallMode::MIN;
+      if (sortSpec.mode == Mode::MAX) options.pluginMode = ValueCallMode::MAX;
       ValueProgram* program = ValueExprParser(options, req.arena).parse(sortSpec.expr);
       const ValueNode* root = &program->root();
       bool scoreRoot = root->kind == ValueNodeKind::SCORE;
@@ -1816,6 +1821,11 @@ public:
       Mode mode = sortSpec.mode;
       std::string_view modeName = sortModeName(mode);
       bool reducing = mode == Mode::SUM || mode == Mode::AVG || mode == Mode::MEDIAN;
+      if (reducing && root->plugin != nullptr) {
+        throw std::runtime_error(fmt::format(
+            "sort '{}': mode '{}' cannot reduce plugin function {}(), which picks one value; "
+            "use mode min or max", sortSpec.expr, modeName, root->text));
+      }
       const api::Val* missing = sortSpec.missing.has_value() ? &*sortSpec.missing : nullptr;
       std::optional<FieldComparator::MissingValue> edge =
           missing != nullptr ? missingEdge(*missing) : FieldComparator::MISSING_LAST;

@@ -420,7 +420,8 @@ writes an `/update` body through `submitUpdate`) and a per-node state
 with query, op and route counters. The makers and handlers reach that state
 through their contexts.
 Its `example_bounds_overlap` merge policy is covered by `MergePolicyPluginTest`,
-and its `example_field_list` segment overlay kinds by `SegmentOverlayPluginTest`.
+its `example_field_list` segment overlay kinds by `SegmentOverlayPluginTest`, and its
+`abs_diff` and `label_len` value functions by `PluginValueFunctionTest`.
 `PluginExtensionTest` and `PluginQueryTest` exercise the plugin end to end,
 including independent live nodes; `PluginTest` covers registry validation and
 state creation/destruction order.
@@ -720,6 +721,65 @@ public, an explicit and two private outputs, one of them tokens) and
 `FieldTypePluginTest` covers registration, JSON names, schema errors, indexing,
 search, sort and retrieval through bindings and outputs, private outputs,
 malformed values, missing types and the identity checks on reload and change.
+
+## Value functions and sort keys
+
+`Registries::valueFunctions` (`src/luxir/value/PluginValueFunction.h`) adds named
+functions to the value expression language. A call is a value like a built-in one:
+it sorts (`"sort": "abs_diff(x_i, 17)"`, or `{"expr": "abs_diff(x_i, $c)", "vars":
+{"c": 17}}`), returns as a `fields` expression, feeds an aggregate's per-document
+input and reports its key through `_sort_`. There is no plugin sort type: a sort on
+a fixed per-document key is a field sort (or a field output with a sort binding),
+and a key that depends on the request (a distance from an origin) is a value
+function call. `missing`, `mode` and the direction stay the sort's options.
+
+Lookups try the built-in functions first; a plugin name must be lowercase
+`[a-z0-9_]`, not start with a digit, and not name a built-in function, an
+aggregate or a reserved word (`col`, `let`, `ln`, `score`, `_score`, `_score_`,
+`_docid_`). Registration closes when the registries freeze.
+
+- `PluginValueFunction::make(ValueCallContext&)` runs once per call when the request
+  parses. The context checks the arity (`arity`) and reads arguments: `field(i)`
+  resolves a field name through the request's field resolver, as a bare name in the
+  same expression resolves (the field's sort variant in a sort, its value variant
+  elsewhere; relative names within the current nested view, descendant fields
+  refused), and returns the resolved field; `number(i)`, `integer(i)` and
+  `string(i)` read a literal, a quoted string (`'a'` or `"a"`) or a `$variable`.
+  Strings are arguments of plugin calls only. `fail(msg)` makes a request error at
+  the call; `note(text)` adds to the request's explain notes. `mode` is `SINGLE`,
+  `MIN` or `MAX`: a call wrapped in `min(...)` or `max(...)`, or the whole
+  expression of a sort with mode `min` or `max` (the bare call, not parenthesized),
+  picks the nearest or farthest value of a multi-valued field. A sort with mode
+  `sum`, `avg` or `median` on a call is a request error. Allocate the call with
+  `ctx.create<T>(...)`: it lives in the request's arena.
+- `PluginValueCall::resolve()` gives the value type (`INT64` or `DOUBLE`);
+  `bind(segment, pool)` returns the per-segment `PluginValueBinding`, allocated in
+  `pool` (so trivially destructible: no owning members). `evalPoint(doc)` reads one
+  doc and must accept docs in any order (a seeded sort visits windows first and
+  then sweeps from the start); `evalBatch` defaults to a loop; `bounds()` may
+  bound the segment's values for the expression's range analysis.
+- `createPruner(reader, {descending, mode})` is optional. A `SortKeyPruner` makes
+  the sort skip docs when the call is the whole primary sort expression, with
+  `missing: "_last"` (the default) and no literal. `setSegment` precedes each
+  segment. `competitiveDocs(bottom, from, sourceDocs)` answers with the next run
+  of docs at or after `from` that may beat or tie `bottom` (the heap's worst key), under
+  the contract of `FieldComparator::competitiveBlocks`: `nullopt` means no answer
+  for this segment (the collector stops asking until the next segment), a run
+  starting at `PostingsReader::END` ends the segment, and the run's `end` is
+  where to ask again. Answers are clamped (`begin >= from`, `end > begin`), so
+  a wrong run cannot repeat or stall docs. `seedWindows` (with
+  `offersSeedWindows()`) may offer, before the sweep, doc windows holding the
+  best keys; the collector runs them, asks for more rounds (at most 4) while the
+  heap is short, then sweeps the segment, skipping the docs it already visited.
+  The windows are clamped, sorted, merged and stripped of visited docs. Seeding
+  changes only the visit order, never the results.
+
+The example plugin registers `abs_diff(field, center)`, the distance of an INT
+field from an integer, whose pruner reads the field's points index, and
+`label_len(field, "text")` for string arguments. `PluginValueFunctionTest` checks
+both directions against brute force, the modes, request errors, missing options,
+pruned and seeded results against the unpruned ones (including misbehaving
+answers), `_sort_` and facet use.
 
 ## Analysis components
 
