@@ -1299,11 +1299,22 @@ message CompositeSource {
   // Documents without a value get a null key, ordered first ascending and
   // last descending. Otherwise they are left out of every bucket.
   bool missing_bucket = 3;
-  // Positive: histogram buckets over an INT, DATE, FLOAT, or DOUBLE field.
-  // The key is offset + k * interval, the lower bound of the bucket holding
-  // the value. INT and DATE take whole field units (DATE ticks, UTC).
-  double interval = 4;
-  double offset = 5;  // histogram origin, in the interval's units; default 0
+  // Set: histogram buckets over an INT, DATE, FLOAT, or DOUBLE field, on the
+  // grid of a RangeFacet with DATA bounds. The key of a value is the lower
+  // bound of the bucket holding it, in the field's encoding (a FLOAT key is a
+  // float). A value with no bucket (NaN, infinity, or one whose bucket would
+  // start outside the field's range) is left out of every tuple, even with
+  // missing_bucket.
+  oneof gap_kind {
+    Val gap = 4; // positive fixed width in field units; integer field units for DATE
+    CalendarGap calendar_gap = 5; // civil gap for DATE fields only
+  }
+  // Fixed gaps only. Fences are origin + k * gap; for DATE, origin is a
+  // wall-clock phase in the zone, as RangeFacet.origin. Default 0.
+  Val origin = 6;
+  // Empty inherits SearchRequest.time_zone; DATE histograms only; LOCAL_DATE
+  // ignores it.
+  string time_zone = 7;
 }
 
 message CalendarGap {

@@ -1446,14 +1446,7 @@ struct TermFilter {
   uint32_t partition = 0;
   uint32_t num_partitions = 0;
 };
-struct CompositeSource {
-  using SortDir = luxir::api::SortSpec_::SortDir;
-  std::string_view field;
-  double interval = 0;
-  double offset = 0;
-  SortDir order = SortDir::UNKNOWN;
-  bool missing_bucket = false;
-};
+
 struct FieldFacet {
   std::optional<FieldFacet_::CountUnit> count_unit;
   ::hpp_proto::optional_indirect_view<Collapse> count_distinct;
@@ -1573,6 +1566,15 @@ struct RangeFacet {                                             // needs Val,Cal
   SelectionMode selection_mode = SelectionMode::ANY;
   RangeFacet_::Bounds bounds = RangeFacet_::Bounds::EXPLICIT;
   bool missing = false;
+};
+struct CompositeSource {                                        // needs Val,CalendarGap
+  using SortDir = luxir::api::SortSpec_::SortDir;
+  std::variant<std::monostate, Val, CalendarGap> gap_kind;
+  std::string_view field;
+  ::hpp_proto::optional_indirect_view<Val> origin;
+  std::string_view time_zone;
+  SortDir order = SortDir::UNKNOWN;
+  bool missing_bucket = false;
 };
 struct CompositeFacet {
   std::optional<FieldFacet_::CountUnit> count_unit;

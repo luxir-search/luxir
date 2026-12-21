@@ -953,13 +953,21 @@ One key of a composite facet's tuple. The field must be single-valued with a col
 
 [Source](../../protos/luxir_types.proto)
 
+<a id="oneof-luxir.compositesource.gap_kind"></a>
+
+**oneof `gap_kind`:** at most one member can be set.
+
+Set: histogram buckets over an INT, DATE, FLOAT, or DOUBLE field, on the grid of a RangeFacet with DATA bounds. The key of a value is the lower bound of the bucket holding it, in the field's encoding (a FLOAT key is a float). A value with no bucket (NaN, infinity, or one whose bucket would start outside the field's range) is left out of every tuple, even with missing\_bucket.
+
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
 | <a id="field-luxir.compositesource.field"></a>[`field`](#field-luxir.compositesource.field) | 1 | `string` | singular | the key's field |
 | <a id="field-luxir.compositesource.order"></a>[`order`](#field-luxir.compositesource.order) | 2 | [`SortSpec.SortDir`](#enum-luxir.sortspec.sortdir) | singular | DESC sorts this key descending; otherwise ascending |
 | <a id="field-luxir.compositesource.missing_bucket"></a>[`missing_bucket`](#field-luxir.compositesource.missing_bucket) | 3 | `bool` | singular | Documents without a value get a null key, ordered first ascending and last descending. Otherwise they are left out of every bucket. |
-| <a id="field-luxir.compositesource.interval"></a>[`interval`](#field-luxir.compositesource.interval) | 4 | `double` | singular | Positive: histogram buckets over an INT, DATE, FLOAT, or DOUBLE field. The key is offset + k \* interval, the lower bound of the bucket holding the value. INT and DATE take whole field units (DATE ticks, UTC). |
-| <a id="field-luxir.compositesource.offset"></a>[`offset`](#field-luxir.compositesource.offset) | 5 | `double` | singular | histogram origin, in the interval's units; default 0 |
+| <a id="field-luxir.compositesource.gap"></a>[`gap`](#field-luxir.compositesource.gap) | 4 | [`Val`](#message-luxir.val) | oneof [`gap_kind`](#oneof-luxir.compositesource.gap_kind) | positive fixed width in field units; integer field units for DATE |
+| <a id="field-luxir.compositesource.calendar_gap"></a>[`calendar_gap`](#field-luxir.compositesource.calendar_gap) | 5 | [`CalendarGap`](#message-luxir.calendargap) | oneof [`gap_kind`](#oneof-luxir.compositesource.gap_kind) | civil gap for DATE fields only |
+| <a id="field-luxir.compositesource.origin"></a>[`origin`](#field-luxir.compositesource.origin) | 6 | [`Val`](#message-luxir.val) | singular | Fixed gaps only. Fences are origin + k \* gap; for DATE, origin is a wall-clock phase in the zone, as RangeFacet.origin. Default 0. |
+| <a id="field-luxir.compositesource.time_zone"></a>[`time_zone`](#field-luxir.compositesource.time_zone) | 7 | `string` | singular | Empty inherits SearchRequest.time\_zone; DATE histograms only; LOCAL\_DATE ignores it. |
 
 <a id="message-luxir.constantscorequery"></a>
 

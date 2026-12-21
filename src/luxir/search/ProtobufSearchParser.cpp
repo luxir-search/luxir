@@ -1132,6 +1132,62 @@ public:
     return filter;
   }
 
+  // A composite histogram source's grid, as a RangeFacet with DATA bounds
+  // builds it: a fixed gap with its origin taken modulo the gap, a floating
+  // gap and origin, or a calendar gap from the civil epoch, in the source's
+  // zone.
+  RangeFacetGrid compositeGrid(const api::CompositeSource& spec, FieldType& fieldType,
+                               std::string_view field) {
+    auto type = fieldType.type();
+    if (type != FieldType::INT && type != FieldType::DATE && type != FieldType::FLOAT
+        && type != FieldType::DOUBLE) {
+      throw RequestError("a histogram needs an INT, DATE, FLOAT, or DOUBLE field");
+    }
+    bool calendar = std::holds_alternative<api::CalendarGap>(spec.gap_kind);
+    if (type != FieldType::DATE && (calendar || !spec.time_zone.empty())) {
+      throw RequestError("time_zone and calendar_gap are only valid for DATE fields");
+    }
+    if (calendar && spec.origin) throw RequestError("origin is not supported with calendar_gap");
+    // A local date buckets in the UTC civil calendar it is stored in.
+    TimeZone zone = TimeZone::utc();
+    if (type == FieldType::DATE && !DateFieldType::isLocal(fieldType)) {
+      if (spec.time_zone.empty()) {
+        if (!req.timeZone) throw RequestError(req.timeZoneError);
+        zone = *req.timeZone;
+      } else {
+        auto resolved = resolveTimeZone(spec.time_zone);
+        if (!resolved) throw RequestError(timeZoneResolutionError(spec.time_zone));
+        zone = *resolved;
+      }
+    }
+    if (calendar) {
+      const auto& gap = std::get<api::CalendarGap>(spec.gap_kind);
+      auto unit = calendarUnit(gap.unit);
+      if (gap.n <= 0 || !unit) {
+        throw RequestError("calendar_gap requires n > 0 and a DAY/WEEK/MONTH/QUARTER/YEAR unit");
+      }
+      return RangeFacetGrid::calendar(*unit, gap.n, zone, std::nullopt, DateFieldType::unitOf(fieldType));
+    }
+    const auto& gap = std::get<api::Val>(spec.gap_kind);
+    if (type == FieldType::FLOAT || type == FieldType::DOUBLE) {
+      auto number = [&](const api::Val& value, std::string_view name) {
+        double result = coerce::toDouble(value, field);
+        if (!std::isfinite(result)) throw RequestError(std::format("{} must be finite", name));
+        return result == 0.0 ? 0.0 : result;
+      };
+      double width = number(gap, "gap");
+      if (width <= 0) throw RequestError("gap must be > 0");
+      return RangeFacetGrid::floating(type, width, spec.origin ? number(*spec.origin, "origin") : 0.0);
+    }
+    CoerceContext context = coerceContext(zone);
+    __int128 width = fieldType.coerceGridValue(gap, field, "fixed gap", context);
+    if (width <= 0 || width > INT64_MAX) throw RequestError("gap must be > 0 and fit int64 in field units");
+    int64_t origin = spec.origin
+        ? (int64_t)(fieldType.coerceGridValue(*spec.origin, field, "origin", context) % width) : 0;
+    return RangeFacetGrid::fixed(type, (int64_t)width, origin, zone,
+        type == FieldType::DATE ? DateFieldType::unitOf(fieldType) : DateUnit::MILLIS);
+  }
+
   // CompositeFacet: tuple buckets over single-valued columns, read as a
   // collapse key (CompositeFacetReq).
   FacetReq* createCompositeFacetReq(std::string_view facetName, const luxir::api::CompositeFacet& facetReq) {
@@ -1166,27 +1222,17 @@ public:
       source.nature = type.valueNature();
       source.descending = spec.order == api::SortSpec_::SortDir::DESC;
       source.missingBucket = spec.missing_bucket;
-      if (spec.interval != 0 || spec.offset != 0) {
-        if (!(spec.interval > 0) || !std::isfinite(spec.interval) || !std::isfinite(spec.offset)) {
-          fail(where + ": interval must be positive and finite");
+      if (!std::holds_alternative<std::monostate>(spec.gap_kind)) {
+        try {
+          source.grid = compositeGrid(spec, type, target.physicalName);
+        } catch (const RequestError& e) {
+          throw RequestError(std::format("facet '{}': {}: {}", facetName, where, e.what()), e.code);
         }
-        source.histogram = true;
-        switch (type.type()) {
-          case FieldType::INT: case FieldType::DATE:
-            if (spec.interval != std::floor(spec.interval) || spec.offset != std::floor(spec.offset)
-                || spec.interval >= 0x1p62 || std::abs(spec.offset) >= 0x1p62) {
-              fail(where + ": INT and DATE intervals and offsets are whole field units");
-            }
-            source.intInterval = (int64_t)spec.interval;
-            source.intOffset = (int64_t)spec.offset;
-            break;
-          case FieldType::FLOAT: case FieldType::DOUBLE:
-            source.interval = spec.interval;
-            source.offset = spec.offset;
-            break;
-          default:
-            fail(where + ": interval needs an INT, DATE, FLOAT, or DOUBLE field");
-        }
+        source.floating = type.type() == FieldType::FLOAT || type.type() == FieldType::DOUBLE;
+        source.cached = source.floating || std::holds_alternative<api::CalendarGap>(spec.gap_kind)
+            || source.grid->timeZone().isIana();
+      } else if (spec.origin || !spec.time_zone.empty()) {
+        fail(where + ": origin and time_zone require gap or calendar_gap");
       }
       Type wireType = Type::INT;
       if (type.type() == FieldType::STRING) wireType = Type::STRING;
@@ -1231,20 +1277,6 @@ public:
           bound.term = std::string(canonical.terms()[0]);
         } else {
           bound.value = canonical.numerics()[0];
-          // A FLOAT histogram keys by the double lower bound it emitted. The
-          // field's canonical form rounds to float, which can sort the bound
-          // before the very bucket it names, so read the double as sent.
-          if (sources[i].doubleKeys() && sources[i].type == FieldType::FLOAT) {
-            double key = components[i]->visit([&](const auto& viewed) {
-              const auto& value = viewed[0];
-              if constexpr (std::is_same_v<std::decay_t<decltype(value)>, api::Val>) {
-                return coerce::toDouble(value, sources[i].field);
-              } else {
-                return coerce::toDouble(coerce::scalarVal(value), sources[i].field);
-              }
-            });
-            bound.value = doubleToSortableInt64(key);
-          }
         }
       }
     }

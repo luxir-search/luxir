@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <format>
 #include <map>
 #include <optional>
@@ -38,6 +39,18 @@ std::string text(const api::Val& value) {
 std::string label(const api::Column& ids, size_t i) {
   if (auto* strs = std::get_if<api::ColStr>(&ids.kind)) return std::string(strs->v[i]);
   if (auto* ints = std::get_if<api::ColInt>(&ids.kind)) return std::to_string(ints->v[i]);
+  if (auto* floats = std::get_if<api::ColFloat>(&ids.kind)) return std::format("{}", (double)floats->v[i]);
+  if (auto* doubles = std::get_if<api::ColDouble>(&ids.kind)) return std::format("{}", doubles->v[i]);
+  // A range bucket's [lower, upper) pair.
+  if (auto* ints = std::get_if<api::ArrArrInt>(&ids.kind)) {
+    return std::format("{}|{}", ints->v[i].v[0], ints->v[i].v[1]);
+  }
+  if (auto* floats = std::get_if<api::ArrArrFloat>(&ids.kind)) {
+    return std::format("{}|{}", (double)floats->v[i].v[0], (double)floats->v[i].v[1]);
+  }
+  if (auto* doubles = std::get_if<api::ArrArrDouble>(&ids.kind)) {
+    return std::format("{}|{}", doubles->v[i].v[0], doubles->v[i].v[1]);
+  }
   if (auto* vals = std::get_if<api::ColVal>(&ids.kind)) {
     const auto* tuple = std::get_if<api::ArrVal>(&vals->v[i].kind);
     if (tuple == nullptr) return text(vals->v[i]);
@@ -69,6 +82,15 @@ protected:
     // mapped_t indexes a as b and b as c: analyzing its own terms again moves them.
     ASSERT_TRUE(api::read_json(schema.field("mapped_t"), R"({"type":"text","analyzer":{"tokenizer":"whitespace",
         "char_filters":[{"name":"mapping","params":{"mappings":["a => b","b => c"]}}]}})", schema.mr()));
+    // at: a millisecond date nine days apart per document, across the March
+    // DST changes; stamp: a nanosecond date for tests that index it.
+    for (auto [name, unit] : {std::pair{"at", api::FieldDef::DateUnit::MS},
+                              std::pair{"stamp", api::FieldDef::DateUnit::NS}}) {
+      auto& date = schema.field(name);
+      date.type = api::FieldDef::FieldClass::DATE;
+      date.unit = unit;
+      date.multi = api::FieldDef::MultiMode::SINGLE;
+    }
     schema.set(helper.collection());
     struct Row { const char* cat; int64_t n; int count; };
     const std::vector<Row> rows{{"a", 1, 5}, {"b", 2, 3}, {"c", 3, 3}, {"d", 4, 1}, {"e", 5, 2}};
@@ -78,9 +100,11 @@ protected:
       for (const auto& row : rows) {
         for (int i = 0; i < row.count; i++) {
           if (i % 2 != segment) continue;
+          int64_t at = 1706745600000LL + id * 9 * 86400000LL;  // 2024-02-01 UTC onward
           docs.push_back(flatdoc("id", "d" + std::to_string(id++), "cat_s", row.cat,
                                  "n_i", row.n, "nm_i", row.n, "body_t", row.cat, "mapped_t", row.cat,
-                                 "v_i", (int64_t)i));
+                                 "v_i", (int64_t)i,
+                                 "at", at));
         }
       }
       docs.push_back(flatdoc("id", "m" + std::to_string(segment), "v_i", (int64_t)7));
@@ -152,6 +176,16 @@ protected:
 
   Buckets composite(const std::string& facet, const std::string& query = "") {
     return ok(facet, query, "composite_facet");
+  }
+
+  // The occupied buckets of a range facet with DATA bounds on `field`, keyed
+  // by their lower bounds.
+  Buckets rangeLowerBounds(const std::string& field, const std::string& grid,
+                           const std::string& query = "") {
+    auto buckets = ok(R"({"field":")" + field + R"(","bounds":"data","mincount":1,)" + grid + "}",
+                      query, "range_facet");
+    for (auto& bucket : buckets) bucket.first = bucket.first.substr(0, bucket.first.find('|'));
+    return buckets;
   }
 
   // The same body on the string, integer, and text fields, as string labels.
@@ -498,7 +532,7 @@ TEST_F(FacetOrderTest, compositeTuplesInSourceOrder) {
   };
   EXPECT_EQ((Buckets{{"a|0", 2}, {"a|2", 2}, {"a|4", 1}, {"b|0", 2}, {"b|2", 1},
                      {"c|0", 2}, {"c|2", 1}, {"d|0", 1}, {"e|0", 2}}),
-            all(R"([{"field":"cat_s"},{"field":"v_i","interval":2}])"));
+            all(R"([{"field":"cat_s"},{"field":"v_i","gap":2}])"));
   EXPECT_EQ((Buckets{{"e|1", 1}, {"e|0", 1}, {"d|0", 1}, {"c|2", 1}}),
             composite(R"({"limit":4,"sources":[{"field":"cat_s","order":"desc"},{"field":"v_i","order":"desc"}]})"));
   // Missing keys: left out, or a null key first ascending.
@@ -508,7 +542,7 @@ TEST_F(FacetOrderTest, compositeTuplesInSourceOrder) {
             composite(R"({"limit":2,"after":[1,3],"sources":[{"field":"n_i","missing_bucket":true,"order":"desc"},{"field":"v_i"}]})"));
   // mincount applies to the tuple counts.
   EXPECT_EQ((Buckets{{"a|0", 2}, {"a|2", 2}, {"b|0", 2}, {"c|0", 2}, {"e|0", 2}}),
-            all(R"([{"field":"cat_s"},{"field":"v_i","interval":2}])", R"(,"mincount":2)"));
+            all(R"([{"field":"cat_s"},{"field":"v_i","gap":2}])", R"(,"mincount":2)"));
   // next_after holds the page's last tuple, and is unset once the walk ends.
   EXPECT_TRUE(run(R"({"limit":1,"sources":[{"field":"cat_s"}]})", "", "composite_facet").next.has_value());
   EXPECT_FALSE(run(R"({"limit":1,"after":["e"],"sources":[{"field":"cat_s"}]})", "", "composite_facet")
@@ -520,7 +554,9 @@ TEST_F(FacetOrderTest, compositeTuplesInSourceOrder) {
 TEST_F(FacetOrderTest, compositePagesCoverEveryTuple) {
   for (std::string sources : {R"([{"field":"cat_s","missing_bucket":true},{"field":"v_i"}])",
                               R"([{"field":"v_i","order":"desc"},{"field":"cat_s"}])",
-                              R"([{"field":"n_i","interval":2,"offset":1},{"field":"cat_s","order":"desc"}])"}) {
+                              R"([{"field":"n_i","gap":2,"origin":1},{"field":"cat_s","order":"desc"}])",
+                              R"([{"field":"at","calendar_gap":{"n":1,"unit":"month"},"time_zone":"America/New_York","order":"desc"},{"field":"cat_s"}])",
+                              R"([{"field":"at","gap":604800000,"time_zone":"Europe/Berlin"},{"field":"v_i","order":"desc"}])"}) {
     SCOPED_TRACE(sources);
     auto everything = composite(R"({"limit":-1,"sources":)" + sources + "}");
     Buckets paged;
@@ -544,13 +580,13 @@ TEST_F(FacetOrderTest, compositePagesCoverEveryTuple) {
   }
 }
 
-// A FLOAT histogram keys by the double lower bound: 0.75 lands in
-// 7 * 0.1 = 0.7000000000000001, which rounds below itself as a float. Sent
-// back as `after`, it must still resume past that bucket.
+// A FLOAT histogram keys by float fences, as a range facet does: 0.75 lands
+// in the cell from (float)(7 * 0.1). Sent back as `after`, a key must resume
+// past its bucket.
 TEST_F(FacetOrderTest, compositeFloatHistogramPagesPastEachBucket) {
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "f1", "p_f", 0.75), flatdoc("id", "f2", "p_f", 0.85),
                                flatdoc("id", "f3", "p_f", 0.35)}, UpdateMessage::COMMIT).success);
-  const std::string sources = R"("sources":[{"field":"p_f","interval":0.1}])";
+  const std::string sources = R"("sources":[{"field":"p_f","gap":0.1}])";
   auto everything = composite(R"({"limit":-1,)" + sources + "}");
   ASSERT_EQ(3u, everything.size());
   Buckets paged;
@@ -562,6 +598,77 @@ TEST_F(FacetOrderTest, compositeFloatHistogramPagesPastEachBucket) {
     after = R"(,"after":[)" + page.back().first + "]";
   }
   EXPECT_EQ(everything, paged);
+}
+
+// A histogram source floors values onto the grid a range facet with DATA
+// bounds uses, so both return the same occupied buckets: calendar and fixed
+// gaps in zones across DST, and fixed UTC gaps.
+TEST_F(FacetOrderTest, compositeDateKeysAreRangeFacetBounds) {
+  for (std::string grid : {R"("calendar_gap":{"n":1,"unit":"month"},"time_zone":"America/New_York")",
+                           R"("calendar_gap":{"n":1,"unit":"week"},"time_zone":"Europe/Berlin")",
+                           R"("gap":86400000,"origin":21600000,"time_zone":"America/New_York")",
+                           R"("gap":604800000,"origin":-1)"}) {
+    SCOPED_TRACE(grid);
+    auto buckets = composite(R"({"limit":-1,"sources":[{"field":"at",)" + grid + "}]}");
+    EXPECT_LT(2u, buckets.size());
+    EXPECT_EQ(rangeLowerBounds("at", grid), buckets);
+  }
+  // In Berlin, 2024-02-29T23:30Z is in March and 2024-03-31T22:30Z, after the
+  // change to summer time, in April; in UTC they are in February and March.
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "t1", "at", "2024-02-29T23:30:00Z"),
+                               flatdoc("id", "t2", "at", "2024-03-15T12:00:00Z"),
+                               flatdoc("id", "t3", "at", "2024-03-31T22:30:00Z")},
+                              UpdateMessage::COMMIT).success);
+  auto months = [&](std::string_view zone) {
+    std::vector<int64_t> counts;
+    for (const auto& bucket : composite(std::format(
+             R"({{"limit":-1,"sources":[{{"field":"at","calendar_gap":{{"n":1,"unit":"month"}},"time_zone":"{}"}}]}})",
+             zone), "id:t*")) counts.push_back(bucket.second);
+    return counts;
+  };
+  EXPECT_EQ((std::vector<int64_t>{2, 1}), months("Europe/Berlin"));
+  EXPECT_EQ((std::vector<int64_t>{1, 2}), months("UTC"));
+  EXPECT_EQ(composite(R"({"limit":-1,"sources":[{"field":"at","calendar_gap":{"n":1,"unit":"month"},"time_zone":"Europe/Berlin"}]})", "id:t*"),
+            rangeLowerBounds("at", R"("calendar_gap":{"n":1,"unit":"month"},"time_zone":"Europe/Berlin")", "id:t*"));
+}
+
+// An origin above 2^53 field units keeps its exact phase: through a double,
+// 2^53 + 1 would round to an even origin and shift every fence by one.
+TEST_F(FacetOrderTest, compositeNanosecondOriginAbove2To53) {
+  constexpr int64_t base = (1LL << 53) + 1;
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "s1", "stamp", base), flatdoc("id", "s2", "stamp", base + 1),
+                               flatdoc("id", "s3", "stamp", base + 2)}, UpdateMessage::COMMIT).success);
+  std::string grid = std::format(R"("gap":2,"origin":{})", base);
+  auto buckets = composite(R"({"limit":-1,"sources":[{"field":"stamp",)" + grid + "}]}");
+  ASSERT_EQ(2u, buckets.size());
+  EXPECT_EQ(2, buckets[0].second);
+  EXPECT_EQ(1, buckets[1].second);
+  EXPECT_EQ(rangeLowerBounds("stamp", grid), buckets);
+}
+
+TEST_F(FacetOrderTest, compositeFloatKeysAreRangeFacetBounds) {
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "f1", "p_f", 0.75), flatdoc("id", "f2", "p_f", 0.85),
+                               flatdoc("id", "f3", "p_f", 0.35), flatdoc("id", "f4", "p_f", -0.05),
+                               flatdoc("id", "f5", "p_f", 0.7)}, UpdateMessage::COMMIT).success);
+  for (std::string grid : {R"("gap":0.1)", R"("gap":0.25,"origin":0.05)"}) {
+    SCOPED_TRACE(grid);
+    auto buckets = composite(R"({"limit":-1,"sources":[{"field":"p_f",)" + grid + "}]}");
+    EXPECT_LT(2u, buckets.size());
+    EXPECT_EQ(rangeLowerBounds("p_f", grid), buckets);
+  }
+}
+
+// A value with no cell is left out of every tuple, not given the missing
+// key: an INT whose cell would start below the int64 range, and NaN.
+TEST_F(FacetOrderTest, compositeHistogramLeavesOutValuesWithoutACell) {
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "low", "w_i", INT64_MIN, "w_d", std::nan("")),
+                               flatdoc("id", "seven", "w_i", (int64_t)7, "w_d", 7.5)},
+                              UpdateMessage::COMMIT).success);
+  for (std::string source : {R"("field":"w_i","gap":10,"origin":5)", R"("field":"w_d","gap":10,"origin":5)"}) {
+    SCOPED_TRACE(source);
+    EXPECT_EQ((Buckets{{"null", 16}, {"5", 1}}),
+              composite(R"({"limit":-1,"sources":[{"missing_bucket":true,)" + source + "}]}"));
+  }
 }
 
 TEST_F(FacetOrderTest, compositeSubOpsAndErrors) {
@@ -582,8 +689,13 @@ TEST_F(FacetOrderTest, compositeSubOpsAndErrors) {
 
   for (auto [body, message] : {
            std::pair{R"({"sources":[{"field":"cat_s"}],"after":["a","b"]})", "one value per source"},
-           std::pair{R"({"sources":[{"field":"cat_s","interval":2}]})", "interval needs"},
-           std::pair{R"({"sources":[{"field":"n_i","interval":0.5}]})", "whole field units"},
+           std::pair{R"({"sources":[{"field":"cat_s","gap":2}]})", "a histogram needs"},
+           std::pair{R"({"sources":[{"field":"n_i","gap":0}]})", "gap must be > 0"},
+           std::pair{R"({"sources":[{"field":"p_f","gap":-1}]})", "gap must be > 0"},
+           std::pair{R"({"sources":[{"field":"n_i","calendar_gap":{"n":1,"unit":"day"}}]})", "only valid for DATE"},
+           std::pair{R"({"sources":[{"field":"at","calendar_gap":{"n":1,"unit":"day"},"origin":5}]})", "not supported with calendar_gap"},
+           std::pair{R"({"sources":[{"field":"at","time_zone":"UTC"}]})", "require gap or calendar_gap"},
+           std::pair{R"({"sources":[{"field":"at","gap":1000,"time_zone":"Nowhere/City"}]})", "source 'at'"},
            std::pair{R"({"sources":[{"field":"cat_s"}],"mincount":0})", "mincount must be positive"},
            std::pair{R"({"sources":[]})", "sources must not be empty"},
            std::pair{R"({"sources":[{"field":"cat_s"}],"count_unit":"docs"})", "count_unit is not supported"}}) {

@@ -374,6 +374,41 @@ static void BM_DateHistShuffled(benchmark::State& state, int64_t nDocs,
       });
 }
 
+// One page of a composite facet over a DATE histogram source, on the
+// time-ordered corpus of BM_DateHistogram or the shuffled one of
+// BM_DateHistShuffled. A fixed UTC gap floors each value with arithmetic;
+// calendar and IANA zone gaps reuse the last cell while values stay in it,
+// which shuffled values rarely do.
+static void BM_CompositeDate(benchmark::State& state, int64_t nDocs, std::string_view shape,
+                             bool shuffled, std::string_view grid) {
+  luxir::test::TestReadScope reads;
+  if (luxir::unit_tests) nDocs = LuxirTest::scaleTestWork(200);
+  std::vector<int32_t> docsPerSeg;
+  CollectionHelper::calcSegSizes(nDocs, 10, shape, docsPerSeg);
+  std::string_view collection = shuffled ? "date_shuffled_bm" : "date_histogram_bm";
+  CollectionHelper helper(collection);
+  if (!helper.indexMatchesShape(docsPerSeg)) {
+    buildDateBenchIndex(helper, docsPerSeg, [shuffled](int64_t doc) {
+      return shuffled ? DATE_BENCH_START + SplitMix64((uint64_t)doc).rint(3653 * 24 * HOUR_MS)
+                      : DATE_BENCH_START + doc * 1000;
+    });
+  }
+  std::string json = std::format(
+      R"({{"ops":{{"f":{{"composite_facet":{{"limit":100,"sources":[{{"field":"when_dt",{}}}]}}}}}}}})", grid);
+  int64_t buckets = 0;
+  for (auto _ : state) {
+    auto req = localReq(LuxirTest::luxirNode->getSearchEngine());
+    parseQueryRequest(json, req->rawRequest(), req->mr);
+    req->collection(collection);
+    req->execute(false);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    const auto& counts = req->responses[0]->proto.ops.at("f")->facetResult()->counts;
+    buckets = (int64_t)counts.size();
+    benchmark::DoNotOptimize(counts.data());
+  }
+  state.counters["buckets"] = (double)buckets;
+}
+
 // Shared DATA corpus. Setup stays outside the timed search loop. In addition
 // to the current lanes, keep a time-correlated 20-year minute span for narrow
 // filters, separated parent windows, and distinct keys for the streaming lanes.
@@ -1152,6 +1187,14 @@ LUXIR_BENCHMARK_CAPTURE(BM_DateHistShuffled, ny_day_zones,  nDocs, shape, "Ameri
 LUXIR_BENCHMARK_CAPTURE(BM_DateHistShuffled, ny_day_walk,   nDocs, shape, "America/New_York", false);
 LUXIR_BENCHMARK_CAPTURE(BM_DateHistShuffled, utc_day_zones, nDocs, shape, "UTC", true);
 LUXIR_BENCHMARK_CAPTURE(BM_DateHistShuffled, utc_day_walk,  nDocs, shape, "UTC", false);
+LUXIR_BENCHMARK_CAPTURE(BM_CompositeDate, ordered_utc_day,   nDocs, shape, false, R"("gap":86400000,"time_zone":"UTC")");
+LUXIR_BENCHMARK_CAPTURE(BM_CompositeDate, ordered_ny_day,    nDocs, shape, false, R"("gap":86400000,"time_zone":"America/New_York")");
+LUXIR_BENCHMARK_CAPTURE(BM_CompositeDate, ordered_ny_month,  nDocs, shape, false,
+                        R"("calendar_gap":{"n":1,"unit":"month"},"time_zone":"America/New_York")");
+LUXIR_BENCHMARK_CAPTURE(BM_CompositeDate, shuffled_utc_day,  nDocs, shape, true, R"("gap":86400000,"time_zone":"UTC")");
+LUXIR_BENCHMARK_CAPTURE(BM_CompositeDate, shuffled_ny_day,   nDocs, shape, true, R"("gap":86400000,"time_zone":"America/New_York")");
+LUXIR_BENCHMARK_CAPTURE(BM_CompositeDate, shuffled_ny_month, nDocs, shape, true,
+                        R"("calendar_gap":{"n":1,"unit":"month"},"time_zone":"America/New_York")");
 LUXIR_BENCHMARK_CAPTURE(BM_RangeFacetData, unfiltered_int, nDocs, shape, RangeDataBenchMode::INT);
 LUXIR_BENCHMARK_CAPTURE(BM_RangeFacetData, unfiltered_int_walk, nDocs, shape, RangeDataBenchMode::INT, true);
 LUXIR_BENCHMARK_CAPTURE(BM_RangeFacetData, unfiltered_date, nDocs, shape, RangeDataBenchMode::DATE);

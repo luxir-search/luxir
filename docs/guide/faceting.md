@@ -395,16 +395,26 @@ it must read every count.
 A `composite_facet` buckets documents by a tuple of keys, one per source, for
 paging through every combination in key order. Each source names a
 single-valued field with a column (a string, ID, numeric, boolean, or date
-field); `order` `desc` sorts that key descending. `interval` (with optional
-`offset`) turns a numeric or date source into histogram keys: the key of a
-value is `offset + k * interval`, the lower bound of the bucket holding it, in
-field units (DATE ticks, UTC; INT and DATE take whole numbers).
+field); `order` `desc` sorts that key descending.
+
+A `gap` or `calendar_gap` turns an INT, DATE, FLOAT, or DOUBLE source into
+histogram keys on the grid of a [range facet with data-derived
+bounds](#data-derived-bounds): the key of a value is the lower bound of the
+range bucket holding it. `origin` sets the phase of a fixed gap (default 0),
+and `time_zone` the zone of a DATE source's buckets (default: the request's
+`time_zone`). A FLOAT key is a float, as a range facet's bound. A value with no
+bucket, such as NaN or a date beyond the calendar, is left out, even with
+`missing_bucket`.
 
 ```json
 {"composite_facet": {
   "limit": 100,
-  "sources": [{"field": "brand_s"}, {"field": "price_i", "interval": 10, "order": "desc"}],
-  "after": ["acme", 40],
+  "sources": [
+    {"field": "brand_s"},
+    {"field": "sold_dt", "calendar_gap": {"n": 1, "unit": "month"}, "time_zone": "Europe/Berlin"},
+    {"field": "price_i", "gap": 10, "order": "desc"}
+  ],
+  "after": ["acme", "2024-02-29T23:00:00Z", 40],
   "ops": {"rating": "avg(rating_d)"}
 }}
 ```
@@ -427,10 +437,8 @@ descending; `after` then takes `null` for that key.
 
 With the default `mincount` the facet keeps only the page while it reads the
 result set, so memory does not grow with the number of combinations; a
-larger `mincount` counts every combination after `after` first. Calendar
-intervals are not available (use a fixed `interval`, or a range facet with
-`calendar_gap`). A composite facet reads every document of the result set on
-each page.
+larger `mincount` counts every combination after `after` first. A composite
+facet reads every document of the result set on each page.
 
 ### Filtering bucket terms
 
@@ -1305,8 +1313,7 @@ primary, the bare field name counts words without needing `__self`.
 - Metric sort keys are not supported with distinct counts (`count_distinct`
   or `count_unit: groups`); `count` and `val` are.
 - Range and query facets have no `sort` or `after`.
-- Composite sources must be single-valued fields with a column; histogram
-  sources take a fixed `interval` only.
+- Composite sources must be single-valued fields with a column.
 - `selected` is not accepted at the root of a full-form request, under a
   `fusion`, or on a nested facet.
 - Range facets may generate at most 100,000 buckets. With sub-operations,

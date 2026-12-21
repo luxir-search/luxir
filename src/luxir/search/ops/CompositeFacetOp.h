@@ -16,6 +16,7 @@
 #include "FacetOp.h"
 #include "luxir/search/Collapse.h"
 #include "luxir/search/OrdMapStr.h"
+#include "luxir/search/RangeFacetGrid.h"
 #include "luxir/util/NumericUtils.h"
 
 namespace luxir {
@@ -27,7 +28,8 @@ namespace luxir {
 //
 // The keys come from the sources' columns through a collapse key plan, as a
 // collapsed list reads them (string keys as global ords, which follow term
-// order). Histogram sources floor their values to the bucket's lower bound.
+// order). Histogram sources floor their values to the lower bound of their
+// RangeFacetGrid cell, the bucket a RangeFacet with DATA bounds would use.
 // With mincount 1 the walk keeps only the page: a tuple that orders after a
 // full page's last one cannot be on the page, and every tuple a document
 // brings either lands on the page or costs that one comparison, so state is
@@ -41,18 +43,22 @@ public:
     ValueNature nature = ValueNature::NUMBER;
     bool descending = false;
     bool missingBucket = false;
-    bool histogram = false;
-    // INT and DATE histograms step in field units; FLOAT and DOUBLE ones in
-    // doubles, keyed by their sortable double bits.
-    int64_t intInterval = 0;
-    int64_t intOffset = 0;
-    double interval = 0;
-    double offset = 0;
-
-    bool doubleKeys() const {
-      return histogram && (type == FieldType::FLOAT || type == FieldType::DOUBLE);
-    }
+    // Set for a histogram source: its key is the lower bound of the grid
+    // cell holding the value, in the column encoding.
+    std::optional<RangeFacetGrid> grid;
+    // FLOAT or DOUBLE: a non-finite value has no cell.
+    bool floating = false;
+    // Calendar, IANA zone, and floating floors cost zone lookups or several
+    // fence computations, so a walk remembers the last cell (CellCache).
+    bool cached = false;
   };
+
+  // The last cell a walk floored a histogram source's value into, [lo, hi).
+  struct CellCache {
+    int64_t lo = 1;
+    int64_t hi = 0;
+  };
+  using CellCaches = boost::container::small_vector<CellCache, 4>;
 
   // One component of the after-tuple. A string absent from the index sits
   // just before `value`, the ord of the next indexed term (exact false).
@@ -123,29 +129,51 @@ public:
     return false;
   }
 
+  // The histogram key of an encoded value, or nullopt when the value has no
+  // cell: NaN or infinity, or a DATE or INT outside what the grid can floor.
+  static std::optional<int64_t> cellKey(const Source& source, int64_t value, CellCache& cache) {
+    if (value >= cache.lo && value < cache.hi) return cache.lo;
+    RangeFacetGrid::Cell cell{};
+    if (source.floating) {
+      double decoded = source.type == FieldType::FLOAT
+          ? (double)sortableInt32ToFloat((int32_t)value) : sortableInt64ToDouble(value);
+      if (!std::isfinite(decoded)) return std::nullopt;
+      // Fences that a gap too small for the values cannot separate fail the
+      // request, as in a range facet.
+      cell = source.grid->floor(value);
+    } else {
+      try {
+        cell = source.grid->floor(value);
+      } catch (const RequestError&) {
+        return std::nullopt;
+      }
+    }
+    if (source.cached) {
+      // A cell whose end cannot be formed is not remembered.
+      try {
+        cache = {cell.key, source.grid->next(cell).key};
+      } catch (const RequestError&) {
+        cache = {};
+      }
+    }
+    return cell.key;
+  }
+
   // The tuple of a document's collapse key, or false when the document has
-  // no bucket (a source without missing_bucket has no value).
-  bool tupleOf(const CollapseKey& key, Tuple& tuple) const {
+  // no bucket (a source without missing_bucket has no value, or a histogram
+  // source's value has no cell).
+  bool tupleOf(const CollapseKey& key, Tuple& tuple, CellCaches& caches) const {
     tuple.resize(sources.size());
+    caches.resize(sources.size());
     for (size_t i = 0; i < sources.size(); i++) {
       const auto& source = sources[i];
       auto component = key.components[i];
       if (!component.present) {
         if (!source.missingBucket) return false;
-      } else if (source.histogram) {
-        if (source.doubleKeys()) {
-          double value = source.type == FieldType::FLOAT
-              ? (double)sortableInt32ToFloat((int32_t)component.value)
-              : sortableInt64ToDouble(component.value);
-          double lower = std::floor((value - source.offset) / source.interval) * source.interval
-              + source.offset;
-          component.value = doubleToSortableInt64(lower);
-        } else {
-          __int128 shifted = (__int128)component.value - source.intOffset;
-          __int128 bucket = shifted / source.intInterval;
-          if (shifted % source.intInterval < 0) bucket--;
-          component.value = (int64_t)(bucket * source.intInterval + source.intOffset);
-        }
+      } else if (source.grid) {
+        auto cell = cellKey(source, component.value, caches[i]);
+        if (!cell) return false;
+        component.value = *cell;
       }
       tuple[i] = component;
     }
@@ -188,11 +216,12 @@ public:
       auto& op = facet();
       CollapseKeyReader keys(op.plan);
       Tuple tuple;
+      CellCaches caches;
       int32_t maxDoc = op.reader.segments()[(size_t)segnum].maxDoc();
       keys.withKeyWalk(segnum, domain, [&](auto read) {
         forEachDomainDoc(domain, maxDoc, [&](int32_t doc) {
           const CollapseKey* key = read(doc);
-          if (key != nullptr && op.tupleOf(*key, tuple)) visit(doc, tuple);
+          if (key != nullptr && op.tupleOf(*key, tuple, caches)) visit(doc, tuple);
         });
       });
     }
@@ -262,7 +291,6 @@ public:
           auto& value = components[b][i];
           if (!component.present) value.kind = google::protobuf::NullValue::NULL_VALUE;
           else if (strings) value.kind = build::arenaStr(mr, strings->ordToStr(component.value));
-          else if (source.doubleKeys()) value.kind = sortableInt64ToDouble(component.value);
           else if (source.type == FieldType::DOUBLE) value.kind = sortableInt64ToDouble(component.value);
           else if (source.type == FieldType::FLOAT) {
             value.kind = (double)sortableInt32ToFloat((int32_t)component.value);
