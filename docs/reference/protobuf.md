@@ -3241,6 +3241,8 @@ Which statistics to gather. The node scope (no collection, no tenant) always ret
 | <a id="field-luxir.statsresponse.object_upload_peak_flight_bytes"></a>[`object_upload_peak_flight_bytes`](#field-luxir.statsresponse.object_upload_peak_flight_bytes) | 22 | `uint64` | optional |  |
 | <a id="field-luxir.statsresponse.object_merge_stage"></a>[`object_merge_stage`](#field-luxir.statsresponse.object_merge_stage) | 23 | [`ObjectMergeStageStats`](#message-luxir.objectmergestagestats) | singular |  |
 | <a id="field-luxir.statsresponse.s3"></a>[`s3`](#field-luxir.statsresponse.s3) | 24 | [`S3ClientStats`](#message-luxir.s3clientstats) | singular | Node scope only, while an S3 client is open. |
+| <a id="field-luxir.statsresponse.object_retirement_pending"></a>[`object_retirement_pending`](#field-luxir.statsresponse.object_retirement_pending) | 25 | `uint64` | optional | Node-wide queued, held and in-flight file retirements on a direct bucket writer. |
+| <a id="field-luxir.statsresponse.object_retirement_retrying"></a>[`object_retirement_retrying`](#field-luxir.statsresponse.object_retirement_retrying) | 26 | `uint64` | optional | File retirements on the two retry lists, a subset of object\_retirement\_pending. |
 | <a id="field-luxir.statsresponse.unclean_exit"></a>[`unclean_exit`](#field-luxir.statsresponse.unclean_exit) | 30 | [`UncleanExitStats`](#message-luxir.uncleanexitstats) | singular | Node scope only. Set when the previous process on this data directory did not shut down cleanly, until a later start follows a clean shutdown. |
 
 <a id="message-luxir.statstotals"></a>

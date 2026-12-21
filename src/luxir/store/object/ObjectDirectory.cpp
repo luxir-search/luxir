@@ -3,7 +3,6 @@
 #include "ObjectDirectory.h"
 #include "ObjectReadSource.h"
 #include "ObjectFile.h"
-#include "ObjectRetirement.h"
 #include "ObjectUpload.h"
 #include "luxir/store/FileIOException.h"
 #include "luxir/store/Manifest.h"
@@ -272,8 +271,8 @@ void ObjectDirFactory::reservePrefix(std::string_view owner) {
   if (!observed || observed->bytes != owner) throw ObjectReservationConflict("bucket prefix has a different reservation or is occupied");
 }
 
-uint64_t ObjectDirFactory::droppedRetirementHints() const {
-  return retirement ? retirement->droppedHints() : 0;
+ObjectRetirement::Stats ObjectDirFactory::retirementStats() const {
+  return retirement ? retirement->stats() : ObjectRetirement::Stats{};
 }
 
 void ObjectDirFactory::proveWriterConditions() {

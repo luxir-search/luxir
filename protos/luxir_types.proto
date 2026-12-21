@@ -2235,6 +2235,10 @@ message StatsResponse {
   ObjectMergeStageStats object_merge_stage = 23;
   // Node scope only, while an S3 client is open.
   S3ClientStats s3 = 24;
+  // Node-wide queued, held and in-flight file retirements on a direct bucket writer.
+  optional uint64 object_retirement_pending = 25;
+  // File retirements on the two retry lists, a subset of object_retirement_pending.
+  optional uint64 object_retirement_retrying = 26;
   // Node scope only. Set when the previous process on this data directory did
   // not shut down cleanly, until a later start follows a clean shutdown.
   UncleanExitStats unclean_exit = 30;

@@ -1156,6 +1156,8 @@ struct StatsResponse {
   std::optional<uint64_t> object_upload_peak_flight_bytes;
   std::optional<ObjectMergeStageStats> object_merge_stage;
   std::optional<S3ClientStats> s3; // Node scope only, while an S3 client is open.
+  std::optional<uint64_t> object_retirement_pending; // Queued, held and in-flight direct writer retirements.
+  std::optional<uint64_t> object_retirement_retrying; // Direct writer retirements on retry lists.
   std::optional<UncleanExitStats> unclean_exit;
 };
 struct CacheControlRequest {

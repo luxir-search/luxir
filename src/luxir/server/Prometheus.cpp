@@ -634,6 +634,14 @@ std::string renderPrometheus(const api::StatsResponse& stats) {
     r.counter("luxir_object_retirement_dropped_total", "Direct bucket file retirement hints dropped.",
               (double)*stats.object_retirement_dropped);
   }
+  if (stats.object_retirement_pending) {
+    r.gauge("luxir_object_retirement_pending", "Queued, held and in-flight direct bucket file retirements.",
+            (double)*stats.object_retirement_pending);
+  }
+  if (stats.object_retirement_retrying) {
+    r.gauge("luxir_object_retirement_retrying", "Direct bucket file retirements on retry lists.",
+            (double)*stats.object_retirement_retrying);
+  }
   if (stats.object_upload_tail_bytes) {
     r.gauge("luxir_object_upload_tail_bytes", "Retained direct writer upload buffer capacity.",
             (double)*stats.object_upload_tail_bytes);

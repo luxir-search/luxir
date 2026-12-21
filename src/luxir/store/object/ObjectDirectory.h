@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "ObjectRetirement.h"
 #include "ObjectStore.h"
 #include "luxir/store/DirectoryFactory.h"
 
@@ -9,7 +10,6 @@ namespace luxir {
 
 enum class ObjectAccess { READ_ONLY, PUBLISH, WRITE };
 struct ObjectReservationConflict : std::runtime_error { using std::runtime_error::runtime_error; };
-class ObjectRetirement;
 struct ObjectFileWrites;
 
 constexpr uint64_t defaultObjectMergeTailBytes = 128ULL << 20;
@@ -96,7 +96,7 @@ public:
   static constexpr std::string_view writerReservation = "BUCKET_OWNER";
   bool writesIndex() const { return access == ObjectAccess::WRITE; }
   void reservePrefix(std::string_view owner);
-  uint64_t droppedRetirementHints() const;
+  ObjectRetirement::Stats retirementStats() const;
   void proveWriterConditions();
   ObjectStore& transport() const { return *store; }
   bool sharedReads() override { return true; }

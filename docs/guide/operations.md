@@ -1122,9 +1122,11 @@ later sweeps do not extend it. Writer startup sweeps unreferenced index files
 from fenced, older epochs; it leaves files of newer epochs alone.
 A removal that fails is retried by later retirements, up to 64 files each,
 least recently tried first, until it succeeds; up to 4096 failed files are
-remembered. A bucket writer hands removals to a background queue, which
-retries a failed delete about once a second. Whatever is still left goes with
-the next writer startup's sweep.
+remembered. A direct bucket writer hands removals to a background queue, which
+retries a failed delete once after one second, then every five minutes.
+Configuration errors such as HTTP 403 go straight to the five-minute delay.
+The worker warns when a key enters that delay. Whatever is still left goes
+with the next writer startup's sweep.
 Exclusive startup adopts the catalog and cleans up abandoned trees. Shared
 startup cleans up only this node's entries and logs uncataloged trees.
 Once retention is due, removal durably deletes `STATE` first, fencing existing
@@ -1525,6 +1527,7 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_range_cache_*` | The range cache layer, when it is on: capacity, chunk size, charged, resident and loading bytes, and `_total` counters of source fetches, joins, admission attempts, waits and failures, and evictions. See `memory.range_cache` above. |
 | `luxir_s3_*_total` | S3 client submissions, transfer attempts, retries, backoffs, ambiguous multipart initiations, throttles, credential renewal and replays, request errors, and unknown writes, by `role`. |
 | `luxir_s3_credential_waiters`, `luxir_s3_credential_seconds` | Requests waiting for credentials and whole seconds until the signing cutoff, by `role`. Seconds are only reported for renewable credentials. |
+| `luxir_object_retirement_pending`, `luxir_object_retirement_retrying` | Direct writer file retirements that are queued, held by a lease, or in flight, and the subset on the retry lists. |
 | `luxir_search_fanout_parallel_searches_total`, `luxir_search_fanout_decisions_total`, `luxir_search_fanout_shares_total` | What the adaptive fan-out (`max_parallel: 0`) decided; see [Threads and streaming backpressure](#threads-and-streaming-backpressure). |
 | `luxir_index_batches_total`, `luxir_index_batches_in_flight`, `luxir_index_batch_duration_seconds` | Index-batch processing inside the engine, excluding queueing and commit work. HTTP NDJSON can produce many batches per request. A batch fails only when none of it applied. |
 | `luxir_index_update_wait_seconds` | Update messages waiting in a collection's writer, from submission to the start of processing: the writer's serial admission plus waiting for an indexing worker. Commit requests and internal commits are messages too. |

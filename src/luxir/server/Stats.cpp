@@ -626,7 +626,10 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
       }
     }
     if (object && object->writesIndex()) {
-      response.object_retirement_dropped = object->droppedRetirementHints();
+      auto retirement = object->retirementStats();
+      response.object_retirement_dropped = retirement.dropped;
+      response.object_retirement_pending = retirement.pending;
+      response.object_retirement_retrying = retirement.retrying;
       auto* workers = object->transport().uploadWorkersIfStarted();
       auto uploads = workers ? workers->stats() : UploadWorkers::Stats{};
       response.object_upload_tail_bytes = uploads.tailBytes;

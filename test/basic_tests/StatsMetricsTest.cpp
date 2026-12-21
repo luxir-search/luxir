@@ -502,8 +502,11 @@ TEST_F(StatsMetricsTest, CheapDefaultsAndOptInSections) {
   gatherStats(node, {}, cheap, resource);
   EXPECT_TRUE(cheap.service && cheap.memory);
   EXPECT_FALSE(cheap.totals || cheap.system);
+  EXPECT_FALSE(cheap.object_retirement_pending || cheap.object_retirement_retrying);
   EXPECT_TRUE(cheap.collections.empty());
   auto text = renderPrometheus(cheap);
+  EXPECT_FALSE(text.contains("luxir_object_retirement_pending"));
+  EXPECT_FALSE(text.contains("luxir_object_retirement_retrying"));
   EXPECT_EQ(std::string::npos, text.find("collection=\"metrics\""));
   EXPECT_EQ(std::string::npos, text.find("process_cpu_seconds_total"));
   EXPECT_NE(std::string::npos, text.find("luxir_index_ram_draining_bytes "));

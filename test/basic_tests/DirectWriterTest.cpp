@@ -718,6 +718,15 @@ TEST(DirectWriterTest, MarkerWithoutLayoutCanReopen) {
   ASSERT_TRUE(api::write_json(stats, json));
   EXPECT_EQ(0u, stats.object_retirement_dropped);
   EXPECT_TRUE(json.contains(R"("object_retirement_dropped":)"));
+  EXPECT_EQ(0u, stats.object_retirement_pending);
+  EXPECT_EQ(0u, stats.object_retirement_retrying);
+  auto prometheus = renderPrometheus(stats);
+  for (auto name : {"object_retirement_pending", "object_retirement_retrying"}) {
+    auto metric = std::string("luxir_") + name;
+    EXPECT_TRUE(json.contains('"' + std::string(name) + "\":0"));
+    EXPECT_TRUE(prometheus.contains("# TYPE " + metric + " gauge\n"));
+    EXPECT_TRUE(prometheus.contains('\n' + metric + " 0\n"));
+  }
   EXPECT_EQ(0u, stats.object_upload_tail_bytes);
   EXPECT_EQ(0u, stats.object_upload_flight_bytes);
   EXPECT_GT(stats.object_upload_peak_tail_bytes.value_or(0), 0u);
@@ -725,7 +734,7 @@ TEST(DirectWriterTest, MarkerWithoutLayoutCanReopen) {
   for (auto name : {"object_upload_tail_bytes", "object_upload_peak_tail_bytes",
                     "object_upload_flight_bytes", "object_upload_peak_flight_bytes"}) {
     EXPECT_TRUE(json.contains(name));
-    EXPECT_TRUE(renderPrometheus(stats).contains(std::string("luxir_") + name + ' '));
+    EXPECT_TRUE(prometheus.contains(std::string("luxir_") + name + ' '));
   }
 }
 
@@ -892,7 +901,7 @@ TEST(DirectWriterTest, RetirementRetriesUnderNewWork) {
   ASSERT_EQ(ObjectStore::Outcome::APPLIED, store->put("retry", {}, ObjectStore::Condition::createOnly()).outcome);
   size_t fresh = 0;
   int attempts = 0;
-  ObjectRetirement retirement(store);
+  ObjectRetirement retirement(store, 20ms, 80ms);
   Signal::listen("ramObjectBeforeRemove", [&](void* client, void* data, void*) -> void* {
     if (client != store.get()) return nullptr;
     auto key = *(std::string_view*)data;
@@ -909,12 +918,12 @@ TEST(DirectWriterTest, RetirementNewWorkRunsUnderPersistentRetries) {
   auto store = std::make_shared<RamObjectStore>();
   ASSERT_EQ(ObjectStore::Outcome::APPLIED, store->put("fresh", {}, ObjectStore::Condition::createOnly()).outcome);
   int failed = 0;
-  ObjectRetirement retirement(store);
+  ObjectRetirement retirement(store, 20ms, 80ms);
   Signal::listen("ramObjectBeforeRemove", [&](void* client, void* data, void*) -> void* {
     if (client != store.get() || *(std::string_view*)data == "fresh") return nullptr;
     if (++failed == 4) retirement.retire("fresh", std::stop_token());
     // Four failing transfers keep a retry due by the time the next can run.
-    std::this_thread::sleep_for(400ms);
+    std::this_thread::sleep_for(50ms);
     return data;
   });
   auto unlisten = scope_guard([] { Signal::unlisten("ramObjectBeforeRemove"); });
@@ -925,7 +934,7 @@ TEST(DirectWriterTest, RetirementNewWorkRunsUnderPersistentRetries) {
 TEST(DirectWriterTest, RetirementRefusesLeasesDuringDeleteAndRetryDelay) {
   auto store = std::make_shared<RamObjectStore>();
   SignalGate remove("ramObjectBeforeRemove", 1, 2, store.get(), true);
-  ObjectRetirement retirement(store);
+  ObjectRetirement retirement(store, 100ms, 1s);
   auto unblock = scope_guard([&] { remove.open(); });
   retirement.retire("retry", std::stop_token());
   ASSERT_TRUE(remove.wait());
@@ -934,11 +943,17 @@ TEST(DirectWriterTest, RetirementRefusesLeasesDuringDeleteAndRetryDelay) {
   ASSERT_TRUE(held);
   retirement.retire("held", std::stop_token());
   retirement.retire("next", std::stop_token());
+  auto before = retirement.stats();
+  EXPECT_EQ(3u, before.pending);
+  EXPECT_EQ(0u, before.retrying);
   held.reset();
   remove.open(1);
   ASSERT_TRUE(remove.wait(2)); // The other key is running while the failed key waits.
   EXPECT_EQ("next", *(const std::string_view*)remove.calls()[1][1]);
   EXPECT_FALSE(retirement.hold("retry"));
+  auto waiting = retirement.stats();
+  EXPECT_EQ(3u, waiting.pending);
+  EXPECT_EQ(1u, waiting.retrying);
 }
 
 TEST(DirectWriterTest, VersityRetirementRetriesLostDeleteReply) {
@@ -953,7 +968,7 @@ TEST(DirectWriterTest, VersityRetirementRetriesLostDeleteReply) {
   options.endpoint = proxy.endpoint();
   options.maxAttempts = 1;
   auto store = std::make_shared<S3ObjectStore>(options);
-  ObjectRetirement retirement(store);
+  ObjectRetirement retirement(store, 20ms, 1s);
   proxy.nextDelete(key, S3FaultProxy::LOSE_REPLY);
   proxy.nextDelete(key, S3FaultProxy::DELAY_REPLY);
   retirement.retire(key, std::stop_token());
@@ -965,6 +980,81 @@ TEST(DirectWriterTest, VersityRetirementRetriesLostDeleteReply) {
   EXPECT_TRUE(poll([&] { return bool(retirement.hold(key)); }));
 }
 
+TEST(DirectWriterTest, VersityRetirementUsesShortRetryBeforeLongBackoffs) {
+  if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
+  if (!proxyOrigin()) GTEST_SKIP() << "the proxy needs an HTTP origin";
+  auto options = testS3Options();
+  S3ObjectStore origin(options);
+  auto prefix = "direct-retired-" + newUuid() + '/';
+  auto cleanup = scope_guard([&] { clean(origin, prefix); });
+  auto a = prefix + "a";
+  auto b = prefix + "b";
+  for (const auto& key : {a, b}) {
+    ASSERT_EQ(ObjectStore::Outcome::APPLIED, origin.put(key, {}, ObjectStore::Condition::createOnly()).outcome);
+  }
+  S3FaultProxy proxy(options.endpoint);
+  options.endpoint = proxy.endpoint();
+  options.maxAttempts = 1;
+  auto pathA = '/' + options.bucket + '/' + a;
+  auto pathB = '/' + options.bucket + '/' + b;
+  proxy.next({.method = "DELETE", .path = pathA}, S3FaultProxy::DELAY, 403, "<Error><Code>AccessDenied</Code></Error>");
+  proxy.next({.method = "DELETE", .path = pathB}, S3FaultProxy::RESPONSE, 500);
+  proxy.next({.method = "DELETE", .path = pathB}, S3FaultProxy::DELAY, 500);
+  proxy.next({.method = "DELETE", .path = pathA}, S3FaultProxy::DELAY);
+  proxy.next({.method = "DELETE", .path = pathB}, S3FaultProxy::DELAY);
+
+  using Clock = std::chrono::steady_clock;
+  constexpr auto longDelay = 900ms;
+  ObjectRetirement retirement(std::make_shared<S3ObjectStore>(options), 100ms, longDelay);
+  auto unblock = scope_guard([&] { proxy.releaseDelayed(); });
+  retirement.retire(a, {});
+  retirement.retire(b, {});
+  ASSERT_TRUE(poll([&] { return proxy.pausedRequests() == 1; }));
+  auto first = retirement.stats();
+  EXPECT_EQ(2u, first.pending);
+  EXPECT_EQ(0u, first.retrying);
+  auto firstRefused = Clock::now();
+  proxy.releaseDelayed();
+
+  ASSERT_TRUE(poll([&] { return proxy.pausedRequests() == 2; }));
+  auto trace = proxy.trace();
+  ASSERT_EQ(3u, trace.size());
+  EXPECT_EQ(pathA, trace[0].path);
+  EXPECT_EQ(403u, trace[0].injectedStatus);
+  EXPECT_EQ(pathB, trace[1].path);
+  EXPECT_EQ(500u, trace[1].injectedStatus);
+  ASSERT_EQ(pathB, trace[2].path);
+  auto retrying = retirement.stats();
+  EXPECT_EQ(2u, retrying.pending);
+  EXPECT_EQ(2u, retrying.retrying);
+  EXPECT_FALSE(retirement.hold(a));
+  EXPECT_FALSE(retirement.hold(b));
+  auto secondFailed = Clock::now();
+  proxy.releaseDelayed();
+
+  ASSERT_TRUE(poll([&] { return proxy.pausedRequests() == 3; }));
+  ASSERT_EQ(pathA, proxy.trace().back().path);
+  EXPECT_GE(Clock::now() - firstRefused, longDelay);
+  EXPECT_FALSE(retirement.hold(b));
+  proxy.releaseDelayed();
+
+  ASSERT_TRUE(poll([&] { return proxy.pausedRequests() == 4; }));
+  trace = proxy.trace();
+  ASSERT_EQ(5u, trace.size());
+  EXPECT_EQ(500u, trace[2].injectedStatus);
+  EXPECT_EQ(pathB, trace.back().path);
+  EXPECT_GE(Clock::now() - secondFailed, longDelay);
+  auto recovering = retirement.stats();
+  EXPECT_EQ(1u, recovering.pending);
+  EXPECT_EQ(1u, recovering.retrying);
+  EXPECT_FALSE(retirement.hold(b));
+  proxy.releaseDelayed();
+  ASSERT_TRUE(poll([&] { return retirement.stats().pending == 0; }));
+  EXPECT_EQ(0u, retirement.stats().retrying);
+  EXPECT_FALSE(origin.probe(a));
+  EXPECT_FALSE(origin.probe(b));
+}
+
 TEST(DirectWriterTest, RetirementCountsDroppedHints) {
   auto store = std::make_shared<RamObjectStore>();
   SignalGate remove("ramObjectBeforeRemove", 1, 1, store.get());
@@ -973,7 +1063,10 @@ TEST(DirectWriterTest, RetirementCountsDroppedHints) {
   retirement.retire("blocked", std::stop_token());
   ASSERT_TRUE(remove.wait());
   for (size_t i = 1; i <= 65'536; ++i) retirement.retire(std::to_string(i), std::stop_token());
-  EXPECT_EQ(1u, retirement.droppedHints());
+  auto stats = retirement.stats();
+  EXPECT_EQ(1u, stats.dropped);
+  EXPECT_EQ(65'536u, stats.pending);
+  EXPECT_EQ(0u, stats.retrying);
 }
 
 TEST(DirectWriterTest, VersityCommitRestartAndFence) {
