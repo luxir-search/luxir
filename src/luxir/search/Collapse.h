@@ -80,9 +80,9 @@ struct CollapsePlan {
       return ords;
     }
 
-    // A structural component: the root document owning each row of a child
-    // view, as its row in the root view (segment base + owner row). It reads
-    // the ownership maps, so no column is named, and it is never missing.
+    // A structural component: the ancestor row owning each row of a child
+    // view, as its row in the ancestor view (segment base + owner row). It
+    // reads the ownership maps, so no column is named, and it is never missing.
     bool owner = false;
   };
   // "/" cannot be a field name, so name comparisons tell owner keys apart.
@@ -90,13 +90,15 @@ struct CollapsePlan {
   std::vector<Field> fields;
   luxir::api::Collapse_::MissingPolicy missing;
   IndexReader& reader;
-  IndexReader* owners = nullptr;  // the root view, when a component is the owner
+  IndexReader* owners = nullptr;  // the ancestor view, when a component is the owner
   bool getNumber;
 
-  // Keys the rows of `reader`, a child view, by their root document in `root`.
-  void addOwnerKey(IndexReader& root) {
-    assert(!reader.path().empty() && root.path().empty());
-    owners = &root;
+  // Keys the rows of `reader`, a child view, by their owning row in
+  // `ancestor`, a strict ancestor view (the root view or an intermediate one).
+  void addOwnerKey(IndexReader& ancestor) {
+    assert(ancestor.path() != reader.path()
+        && (ancestor.path().empty() || reader.path().starts_with(std::string(ancestor.path()) + ".")));
+    owners = &ancestor;
     fields.emplace_back(std::string(OWNER_KEY), luxir::api::GroupComponent_::Type::INT,
         FieldType::Storage::INT64, nullptr, IndexReader::FieldSegments()).owner = true;
   }

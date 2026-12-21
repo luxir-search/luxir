@@ -585,28 +585,35 @@ public:
     groupExprStats(currOp, placement, destination ? *destination : currOp.subOps);
   }
 
+  static bool upwardPath(std::string_view to) { return to == ".." || to.starts_with("../"); }
+
+  // The ancestor of the current view that `to` (.., ../.., ...) names; `what`
+  // names the request field in errors.
+  std::string ancestorPath(std::string_view to, std::string_view what) {
+    size_t levels = 0;
+    for (;;) {
+      auto slash = to.find('/');
+      if (to.substr(0, slash) != "..") {
+        throw RequestError(std::string(what)
+            + " requires .. at every upward step; sibling paths such as '../name' are reserved");
+      }
+      ++levels;
+      if (slash == std::string_view::npos) break;
+      to.remove_prefix(slash + 1);
+    }
+    std::string path(view()->path());
+    while (levels--) {
+      if (path.empty()) throw RequestError(std::string(what) + " cannot move above the root view");
+      auto dot = path.rfind('.');
+      path.resize(dot == std::string::npos ? 0 : dot);
+    }
+    return path;
+  }
+
   std::string domainPath(std::string_view to) {
     if (to == "/") return {};
     if (to.empty()) throw RequestError("domain.to requires a path, .., or /");
-    if (to == ".." || to.starts_with("../")) {
-      size_t levels = 0;
-      for (;;) {
-        auto slash = to.find('/');
-        if (to.substr(0, slash) != "..") {
-          throw RequestError("domain.to requires .. at every upward step; sibling paths such as '../name' are reserved");
-        }
-        ++levels;
-        if (slash == std::string_view::npos) break;
-        to.remove_prefix(slash + 1);
-      }
-      std::string path(view()->path());
-      while (levels--) {
-        if (path.empty()) throw RequestError("domain.to cannot move above the root view");
-        auto dot = path.rfind('.');
-        path.resize(dot == std::string::npos ? 0 : dot);
-      }
-      return path;
-    }
+    if (upwardPath(to)) return ancestorPath(to, "domain.to");
     if (to.find('/') != std::string_view::npos) {
       throw RequestError("domain.to uses dots to descend; '/' only separates .. steps or names the root view");
     }
@@ -833,11 +840,15 @@ public:
     if (spec.missing != Missing::EXPAND && spec.missing != Missing::GROUP
         && spec.missing != Missing::DROP) throw RequestError("invalid collapse.missing");
     if (spec.field.empty() && spec.owner.empty()) throw RequestError("collapse.field must not be empty");
+    std::string ownerPath;
     if (!spec.owner.empty()) {
-      if (spec.owner != "root") throw RequestError("owner must be \"root\"");
       if (view()->path().empty()) {
         throw RequestError("owner keys apply to the rows of a nested path (a domain.to child view)");
       }
+      if (spec.owner != "/" && !upwardPath(spec.owner)) {
+        throw RequestError("owner must be \"/\" (the root document) or an ancestor path such as \"..\"");
+      }
+      if (spec.owner != "/") ownerPath = ancestorPath(spec.owner, "owner");
     }
     auto* collapse = luxir::arenaCreate<CollapsePlan>(
         req.arena, *view(), spec.missing, getNumber);
@@ -875,7 +886,7 @@ public:
     if (std::ranges::any_of(collapse->fields, &CollapsePlan::Field::ordinal)) {
       req.addMaterializationStep<&CollapsePlan::bindOrdinalMaps>(*collapse);
     }
-    if (!spec.owner.empty()) collapse->addOwnerKey(*req.pinView(""));
+    if (!spec.owner.empty()) collapse->addOwnerKey(*req.pinView(ownerPath));
     return collapse;
   }
 

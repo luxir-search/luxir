@@ -150,12 +150,12 @@ TEST_F(NestedChunkSearchTest, chunksAreCappedAndCollapsedByTheirDocument) {
     if (merged) merge();
     // The top chunks, at most one per document.
     auto capped = search(R"({"domain":{"to":"chunks"},"top_docs":{"query":{"knn":{"field":"v","query":[0,0],"k":10,"exact":true}},
-        "limit":3,"fields":["t","/id"],"diversify":{"owner":"root","max_per_key":1}}})");
+        "limit":3,"fields":["t","/id"],"diversify":{"owner":"/","max_per_key":1}}})");
     EXPECT_EQ("a0,c0,b0", ids(capped, "t"));
     EXPECT_EQ("A,C,B", ids(capped, "/id"));
     // k nearest documents, counted inside the chunk view: one best chunk each.
     auto grouped = search(R"({"domain":{"to":"chunks"},"top_docs":{"query":{"knn":{"field":"v","query":[0,0],"k":2,"exact":true,"unit":"groups"}},
-        "limit":10,"fields":["t"],"collapse":{"owner":"root"}}})");
+        "limit":10,"fields":["t"],"collapse":{"owner":"/"}}})");
     EXPECT_EQ("a0,c0", ids(grouped, "t"));
   }
 }
