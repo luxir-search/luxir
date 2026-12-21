@@ -758,3 +758,40 @@ TEST_F(FacetOrderTest, compositeRequiresDocsUnderAGroupMeasure) {
   EXPECT_ANY_THROW(requestError(collapsed(
       R"({"composite_facet":{"sources":[{"field":"n_i"}],"count_distinct":"cat_s"}})")));
 }
+
+// A child that resets its domain rebuilds each tuple's documents on the reset
+// base: with the filter v_i:0, the tuple (cat, 0) of a v_i histogram with gap
+// 2 still counts the index's documents with v_i 0 or 1, from both segments.
+TEST_F(FacetOrderTest, compositeChildDomainResetRebuildsTuples) {
+  auto childCounts = [&](const std::string& child, bool grandchild = false) {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(R"({"filter":["v_i:0"],"limit":0,"ops":{"f":{"composite_facet":{"limit":-1,
+        "sources":[{"field":"cat_s"},{"field":"v_i","gap":2}],"ops":{"c":)" + child + "}}}}}",
+        req->rawRequest(), req->mr);
+    req->collection("main");
+    req->execute();
+    std::vector<int64_t> counts;
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    if (!req->ok()) return counts;
+    const auto& result = *req->docList()->ops.at("f")->facetResult();
+    EXPECT_EQ(5u, result.counts.size());
+    for (const auto& bucket : std::get<api::ArrVal>(result.ops.at("c")->kind).v) {
+      const auto* facet = bucket.facetResult();
+      // A plain child holds the grandchild's buckets.
+      if (grandchild) facet = std::get<api::ArrVal>(facet->ops.at("g")->kind).v[0].facetResult();
+      counts.push_back(facet->counts.empty() ? 0 : facet->counts[0]);
+    }
+    return counts;
+  };
+  const std::vector<int64_t> reset{2, 2, 2, 1, 2};
+  EXPECT_EQ(reset, childCounts(R"({"field_facet":{"field":"cat_s"},"domain":{"query":"*:*"}})"));
+  // apply_parent_filters brings back v_i:0.
+  EXPECT_EQ((std::vector<int64_t>{1, 1, 1, 1, 1}),
+            childCounts(R"({"field_facet":{"field":"cat_s"},"domain":{"query":"*:*","apply_parent_filters":true}})"));
+  EXPECT_EQ(reset, childCounts(R"({"field_facet":{"field":"cat_s","ops":{
+      "g":{"field_facet":{"field":"cat_s"},"domain":{"query":"*:*"}}}}})", true));
+  // The same below a field facet parent.
+  EXPECT_EQ("", requestError(R"({"ops":{"p":{"field_facet":{"field":"n_i","ops":{"f":{"composite_facet":{
+      "sources":[{"field":"cat_s","missing_bucket":true}],"ops":{"c":{"field_facet":{"field":"v_i"},
+      "domain":{"query":"*:*"}}}}}}}}}})"));
+}

@@ -324,25 +324,36 @@ public:
         buckets.push_back({(int64_t)i, FacetBucketId{(int64_t)i}, page[i].second,
             FacetOwnerSlot{(int32_t)i}, FacetOutputSlot{(int32_t)i}});
       }
+      // The documents of `domain` (null: the whole segment) whose tuples are
+      // on the page, one domain per bucket of the block. Bucket domains read
+      // the input; a reset rebuilds each tuple's identity on its base.
+      auto feedTuples = [&](size_t segnum, std::span<const SelectedFacetBucket<int64_t>> block,
+                            DocSet* domain, FacetBucketFeed feed) {
+        auto& segment = op.reader.segments()[segnum];
+        feedFacetBucketDomainChunks(segment.maxDoc(), block, FACET_BUCKET_DOMAIN_BYTES, feed,
+            [&](auto chunk) {
+              boost::unordered_flat_map<Tuple, int32_t, Hash, Equal> owner;
+              for (size_t i = 0; i < chunk.size(); i++) {
+                owner.emplace(page[(size_t)chunk[i].key].first, (int32_t)i);
+              }
+              return buildFacetBucketDomains(segment, chunk.size(), [&](auto&& accept) {
+                forEachTuple((int32_t)segnum, domain, [&](int32_t doc, const Tuple& tuple) {
+                  auto found = owner.find(tuple);
+                  if (found != owner.end()) accept(doc, (int64_t)found->second);
+                });
+              }, [](int64_t bucket) { return (int32_t)bucket; });
+            });
+      };
       FacetBucketBlockExecutor::execute<int64_t>(*this, children, buckets, op.reader,
           FacetBucketProducer::JOINT,
           [&](size_t segnum, std::span<const SelectedFacetBucket<int64_t>> block, FacetBucketFeed feed) {
-            auto& segment = op.reader.segments()[segnum];
-            feedFacetBucketDomainChunks(segment.maxDoc(), block, FACET_BUCKET_DOMAIN_BYTES, feed,
-                [&](auto chunk) {
-                  boost::unordered_flat_map<Tuple, int32_t, Hash, Equal> owner;
-                  for (size_t i = 0; i < chunk.size(); i++) {
-                    owner.emplace(page[(size_t)chunk[i].key].first, (int32_t)i);
-                  }
-                  return buildFacetBucketDomains(segment, chunk.size(), [&](auto&& accept) {
-                    forEachTuple((int32_t)segnum, input[segnum].get(), [&](int32_t doc, const Tuple& tuple) {
-                      auto found = owner.find(tuple);
-                      if (found != owner.end()) accept(doc, (int64_t)found->second);
-                    });
-                  }, [](int64_t bucket) { return (int32_t)bucket; });
-                });
+            feedTuples(segnum, block, input[segnum].get(), feed);
           },
-          FacetBucketBlockExecutor::BINDING_BYTES, input);
+          FacetBucketBlockExecutor::BINDING_BYTES, input,
+          [&](size_t segnum, std::span<const SelectedFacetBucket<int64_t>> block,
+              DomainHandle eligibility, FacetBucketFeed feed) {
+            feedTuples(segnum, block, eligibility.get(), feed);
+          });
     }
 
   public:
