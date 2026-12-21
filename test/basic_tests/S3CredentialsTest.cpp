@@ -22,11 +22,13 @@
 #include "test/TestProcess.h"
 #include "test/TlsTestCerts.h"
 
+#include <barrier>
 #include <cstdlib>
 #include <expected>
 #include <fstream>
 #include <future>
 #include <gtest/gtest.h>
+#include <thread>
 
 namespace luxir::test {
 namespace {
@@ -98,10 +100,11 @@ public:
 struct TestClock {
   std::shared_ptr<std::atomic<int64_t>> steadyMs = std::make_shared<std::atomic<int64_t>>(0);
   std::shared_ptr<std::atomic<int64_t>> utcMs = std::make_shared<std::atomic<int64_t>>(0);
+  std::chrono::milliseconds recheck = 2ms; // Most tests shorten the worker's real-time wait.
 
   S3RefreshTuning tuning() const {
     return {[ms = utcMs] { return std::chrono::system_clock::now() + std::chrono::milliseconds(ms->load()); },
-            [ms = steadyMs] { return std::chrono::steady_clock::now() + std::chrono::milliseconds(ms->load()); }, 2ms};
+            [ms = steadyMs] { return std::chrono::steady_clock::now() + std::chrono::milliseconds(ms->load()); }, recheck};
   }
   std::chrono::system_clock::time_point utc() const { return tuning().utc(); }
   void advanceUtc(std::chrono::milliseconds by) { *utcMs += by.count(); }
@@ -1657,38 +1660,86 @@ TEST_F(S3RefreshTest, ATimeoutIsNotTurnedIntoARefusalByALateRound) {
   for (const auto& failure : failures) EXPECT_TRUE(failure.contains("request deadline expired")) << failure;
 }
 
-TEST_F(S3RefreshTest, AnAbandonedReadIsNotEndedByAFailedRenewal) {
+TEST_F(S3RefreshTest, RangesLeaveAHeldCredentialRoundWhenTheirContextsEnd) {
   open();
   endpoint.always({.status = 403, .held = true});
   clock.advance(61min);
   ASSERT_TRUE(poll([&] { return endpoint.held() == 1; }));
-  std::stop_source stop;
-  ReadContext stopped;
-  stopped.stop = stop.get_token();
+  std::array<std::stop_source, 2> stops;
+  std::array<ReadContext, 2> stopped = {};
+  for (size_t i = 0; i < stopped.size(); ++i) stopped[i].stop = stops[i].get_token();
   ReadContext late;
-  late.deadline = ReadContext::Clock::now() + 300ms;
-  std::array<std::array<char, 6>, 3> pages = {};
-  auto cancelled = read(pages[0].data(), &stopped);
-  auto timedOut = read(pages[1].data(), &late);
-  auto wanted = read(pages[2].data());
+  std::array<std::array<char, 6>, 4> pages = {};
+  auto shutdown = scope_guard([&] { store->shutdown(); }); // Drain reads before their buffers and contexts die.
+  std::array cancelled{read(pages[0].data(), &stopped[0]), read(pages[1].data(), &stopped[1])};
+  auto wanted = read(pages[3].data());
   ASSERT_TRUE(poll([&] { return store->stats().credentialWaiters == 3; }));
-  // Their readers leave while the fetch is held. Nothing tells the store until the round ends.
-  stop.request_stop();
-  ASSERT_TRUE(poll([&] { return late.expired(); }));
-  EXPECT_EQ(3u, store->stats().credentialWaiters);
-  endpoint.release();
-  // A reader that joined one of those fills late must not inherit the refusal: it is told the read was given
-  // up, and reads again. The read that someone still waits for ends as the round did.
   auto abandoned = [](std::exception_ptr error) -> std::optional<bool> {
+    if (!error) return {};
     try { std::rethrow_exception(error); }
     catch (const ReadAbandonedError& e) { return e.cancelled; }
     catch (...) { return {}; }
   };
-  EXPECT_EQ(true, abandoned(cancelled.get()));
+  auto round = provider->round();
+  {
+    std::barrier start(2); // Let independent stop callbacks race to wake the reactor.
+    std::jthread other([&] {
+      start.arrive_and_wait();
+      stops[1].request_stop();
+    });
+    start.arrive_and_wait();
+    stops[0].request_stop();
+  }
+  for (auto& result : cancelled) {
+    ASSERT_EQ(std::future_status::ready, result.wait_for(2s));
+    EXPECT_EQ(true, abandoned(result.get()));
+  }
+  EXPECT_EQ(1u, store->stats().credentialWaiters);
+
+  late.deadline = ReadContext::Clock::now() + 500ms;
+  auto timedOut = read(pages[2].data(), &late);
+  ASSERT_TRUE(poll([&] { return store->stats().credentialWaiters == 2; }));
+  ASSERT_EQ(std::future_status::ready, timedOut.wait_for(2s));
   EXPECT_EQ(false, abandoned(timedOut.get()));
-  try { std::rethrow_exception(wanted.get()); }
+  EXPECT_EQ(1u, store->stats().credentialWaiters);
+  EXPECT_EQ(std::future_status::timeout, wanted.wait_for(0s));
+  EXPECT_FALSE(round->ended.load(std::memory_order_acquire));
+  EXPECT_EQ(1u, endpoint.held());
+  endpoint.release();
+
+  auto error = wanted.get();
+  ASSERT_TRUE(error);
+  try { std::rethrow_exception(error); }
   catch (const ObjectStoreError& e) { EXPECT_EQ(Kind::CONFIGURATION, e.kind()) << e.what(); }
+  EXPECT_EQ(0u, store->stats().credentialWaiters);
   EXPECT_EQ(0u, proxy.requests());
+}
+
+TEST_F(S3RefreshTest, ARangeResumingAfterRenewalUsesItsTransportDeadline) {
+  open();
+  endpoint.next(renewed(2, 121min, true));
+  clock.advance(61min);
+  ASSERT_TRUE(poll([&] { return endpoint.held() == 1; }));
+  proxy.next({.ranged = true}, S3FaultProxy::DELAY, 206, "cdefgh",
+             {{"Content-Range", "bytes 2-7/15"}, {"ETag", "\"tag\""}});
+  std::stop_source stop;
+  ReadContext context;
+  context.stop = stop.get_token();
+  context.deadline = ReadContext::Clock::now() + 1500ms;
+  std::array<char, 6> page = {};
+  auto shutdown = scope_guard([&] { store->shutdown(); });
+  auto pending = read(page.data(), &context);
+  ASSERT_TRUE(poll([&] { return store->stats().credentialWaiters == 1; }));
+  endpoint.release();
+  ASSERT_TRUE(poll([&] { return proxy.pausedRequests() == 1; }));
+  EXPECT_EQ(0u, store->stats().credentialWaiters);
+
+  stop.request_stop();
+  EXPECT_EQ(std::future_status::timeout, pending.wait_until(context.deadline + 100ms));
+  proxy.releaseDelayed();
+  EXPECT_FALSE(pending.get());
+  EXPECT_EQ("cdefgh", std::string_view(page.data(), page.size()));
+  EXPECT_EQ(1u, proxy.requests());
 }
 
 TEST_F(S3RefreshTest, ARepeatedReplyKeepsTheExpiryItHad) {
@@ -1825,18 +1876,21 @@ TEST_F(S3RefreshTest, ShutdownDoesNotWaitForAnEndpointThatStalls) {
 }
 
 TEST_F(S3RefreshTest, AWallClockThatJumpsEndsCredentialsEarly) {
+  clock.recheck = S3RefreshTuning{}.recheck;
   open();
   ASSERT_TRUE(store->stats().credentialSeconds);
   EXPECT_GT(*store->stats().credentialSeconds, 58u * 60);
   // The expiry is a wall-clock time. A clock that moved toward it leaves less, and the log says why.
+  log.holdAt("the wall clock and the monotonic clock are 1200 s apart");
   clock.advanceUtc(20min);
-  ASSERT_TRUE(poll([&] { return log.count("the wall clock and the monotonic clock are 1200 s apart") == 1; }));
+  ASSERT_TRUE(poll([&] { return log.holding(); }, 4s));
   EXPECT_LT(*store->stats().credentialSeconds, 40u * 60);
   EXPECT_EQ(1u, endpoint.requests().size());
   // Past the renewal time by the wall clock alone, the renewal runs.
   endpoint.always(renewed(2, 120min));
-  clock.advanceUtc(36min);
-  ASSERT_TRUE(poll([&] { return generation() == 2; }));
+  clock.advanceUtc(41min);
+  log.release();
+  ASSERT_TRUE(poll([&] { return generation() == 2; }, 4s));
   EXPECT_EQ(std::nullopt, get());
   EXPECT_EQ(signer(2), lastSigner());
 }

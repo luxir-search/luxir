@@ -286,6 +286,14 @@ struct S3ObjectStore::State {
     std::exception_ptr error;
     std::optional<Reply> reply;
   };
+  struct CancelWake {
+    State* state; // The caller or reactor holds State until the callback is disarmed.
+    void operator()() const noexcept {
+      // Keep concurrent wakes in the release sequence consumed by the cancellation scan.
+      state->cancelPending.exchange(true, std::memory_order_release);
+      curl_multi_wakeup(state->multi.get());
+    }
+  };
   struct Request;
   struct ReadLink : ReadQueueLink {  // A ranged read's place among the reads waiting for a slot.
     Request* request = nullptr;
@@ -303,13 +311,14 @@ struct S3ObjectStore::State {
     std::exception_ptr error;
     std::unique_ptr<Attempt> attempt;   // Only live while this request owns a connection slot.
     Time deadline;
-    Time wake;                         // Retry due time or deadline, whichever should fire first.
+    Time wake;                         // Earliest applicable retry, context or request deadline.
     uint32_t attempts = 0;
     uint32_t ambiguousAttempt = 0; // Attempt that set firstAmbiguous.
     uint32_t throttles = 0;        // Attempts answered by a throttling reply. They spend none of maxAttempts.
     // Set while no credentials are usable: the provider's fetch round that this request joined. It waits on
     // the timers alone, with no slot and no place in a ready queue.
     std::shared_ptr<const S3CredentialRound> credentialRound;
+    std::optional<std::stop_callback<CancelWake>> credentialStop; // Armed only for a waiting range.
     bool credentialsAwaited = false;  // Joined a round since its last attempt was sent. It joins no second one.
     // S3 rejected the token of an attempt and the request went back to be signed with other credentials. That
     // happens once: a second rejection ends the request.
@@ -323,6 +332,7 @@ struct S3ObjectStore::State {
     }
 
     bool ranged() const { return waiter == nullptr; }
+    const ReadContext* waitingContext() const { return credentialRound && ranged() ? range.op.context : nullptr; }
     bool writing() const { return control.op >= Operation::PUT; }
     Condition::Admission admission() const {
       if (control.condition) return control.condition->admission;
@@ -763,12 +773,18 @@ struct S3ObjectStore::State {
     return attempt;
   }
 
+  void leaveCredentialWait(Request& request) noexcept {
+    if (!std::exchange(request.credentialRound, nullptr)) return;
+    request.credentialStop.reset();
+    credentialWaiters.fetch_sub(1, std::memory_order_relaxed);
+  }
+
   void finish(Request& request, std::exception_ptr error, std::optional<Reply> reply = {}) noexcept {
     if (request.timer.is_linked()) timers.erase(timers.iterator_to(request));
     auto& queue = ready[request.admission()];
     if (request.is_linked()) queue.erase(queue.iterator_to(request));
     if (request.read.queued) reads.remove(&request.read);
-    if (std::exchange(request.credentialRound, nullptr)) credentialWaiters.fetch_sub(1, std::memory_order_relaxed);
+    leaveCredentialWait(request);
     // Deadline, shutdown and cancellation can interrupt an applying transfer.
     if (error && request.conditional() && (request.firstAmbiguous || request.attempt)) {
       if (request.attempt) request.markAmbiguous(Kind::CANCELLED);
@@ -818,6 +834,20 @@ struct S3ObjectStore::State {
     return request.authReplayed ? credentialsRejected : credentialsMissing;
   }
 
+  void setWake(Request& request, Time wake) noexcept {
+    if (request.wake == wake) return;
+    timers.erase(timers.iterator_to(request));
+    request.wake = wake;
+    timers.insert(request);
+  }
+
+  // A stopped context or one whose deadline is first can end the wait. A later context deadline
+  // leaves the transport timeout to report the request's own deadline.
+  static void checkWaitingContext(const Request& request) {
+    if (auto* context = request.waitingContext();
+        context && (context->stop.stop_requested() || context->deadline <= request.deadline)) context->check();
+  }
+
   // A slot is free for this request. It takes it only with credentials to sign with. Without any, a source
   // that renews itself is fetching or backing off, and the request joins that round and waits on the timers,
   // where its deadline, cancellation and shutdown still find it. It joins one round, not an outage.
@@ -843,6 +873,10 @@ struct S3ObjectStore::State {
           if (request.lastFailure) *request.lastFailure = Failure{Kind::DAMAGED};
           request.credentialRound = std::move(round);
           request.credentialsAwaited = true;
+          if (auto* context = request.waitingContext()) {
+            setWake(request, std::min(request.deadline, context->deadline));
+            if (context->stop.stop_possible()) request.credentialStop.emplace(context->stop, CancelWake{this});
+          }
           credentialWaiters.fetch_add(1, std::memory_order_relaxed);
           return;
         }
@@ -859,23 +893,17 @@ struct S3ObjectStore::State {
   void resumeWaiters() noexcept {
     if (!credentialsChanged.exchange(false, std::memory_order_acquire)) return;
     if (!credentialWaiters.load(std::memory_order_relaxed)) return;
-    auto now = Clock::now();
     for (auto it = timers.begin(); it != timers.end();) {
       auto& request = *it++;
       if (!request.credentialRound || !request.credentialRound->ended.load(std::memory_order_acquire)) continue;
-      auto failed = request.credentialRound->failure;
-      if (!failed) {
-        request.credentialRound.reset();
-        credentialWaiters.fetch_sub(1, std::memory_order_relaxed);
-        enqueue(request);  // A ranged read that nobody waits for any more is found there, as any queued one is.
-        continue;
-      }
       try {
-        // The request's own end goes first: a deadline that passed while the fetch ran is a timeout, and a
-        // ranged read that nobody waits for is abandoned, so a reader that joined it late reads again.
-        if (request.deadline <= now) throw failure(Kind::RETRY_EXHAUSTED, request, credentialDeadline);
-        if (request.ranged() && request.range.op.context) request.range.op.context->check();
-        throw failure(*failed, request, missing(request));
+        // Local cancellation and deadlines can win even after the expiry pass.
+        checkWaitingContext(request);
+        if (request.deadline <= Clock::now()) throw failure(Kind::RETRY_EXHAUSTED, request, credentialDeadline);
+        if (auto failed = request.credentialRound->failure) throw failure(*failed, request, missing(request));
+        leaveCredentialWait(request);
+        setWake(request, request.deadline);
+        enqueue(request);
       } catch (...) { finishUnsent(request, std::current_exception()); }
     }
   }
@@ -885,9 +913,7 @@ struct S3ObjectStore::State {
   }
 
   void delay(Request& request, Time wake) {
-    timers.erase(timers.iterator_to(request));
-    request.wake = wake;
-    timers.insert(request);
+    setWake(request, wake);
     backoffs.fetch_add(1, std::memory_order_relaxed);
   }
 
@@ -1203,7 +1229,10 @@ struct S3ObjectStore::State {
       auto& request = accepted.front();
       accepted.pop_front();
       enqueue(request);
-      if (request.control.stop.stop_requested()) cancelPending.store(true, std::memory_order_relaxed);
+      if (request.control.stop.stop_requested()) {
+        // Preserve any release from a concurrent stop callback for the cancellation scan.
+        cancelPending.exchange(true, std::memory_order_relaxed);
+      }
     }
     for (auto [dest, cls] : promoted) {
       ReadQueueLink* queued = reads.find(ReadClass::ADVICE, [dest](const ReadQueueLink& link) noexcept {
@@ -1244,23 +1273,30 @@ struct S3ObjectStore::State {
   void expireOrPromote(Time now) noexcept {
     while (!timers.empty() && timers.begin()->wake <= now) {
       auto& request = *timers.begin();
-      if (request.deadline <= now) {
+      if (request.credentialRound || request.deadline <= now) {
         try {
+          checkWaitingContext(request);
           throw failure(Kind::RETRY_EXHAUSTED, request, request.credentialRound ? credentialDeadline : "request deadline expired");
-        } catch (...) { finish(request, std::current_exception()); }
+        } catch (...) {
+          if (request.credentialRound) finishUnsent(request, std::current_exception());
+          else finish(request, std::current_exception());
+        }
       } else {
-        timers.erase(timers.begin());
-        request.wake = request.deadline;
-        timers.insert(request);
+        setWake(request, request.deadline);
         enqueue(request);
       }
     }
   }
 
   void cancelRequests() noexcept {
-    if (!cancelPending.exchange(false, std::memory_order_relaxed)) return;
+    if (!cancelPending.exchange(false, std::memory_order_acquire)) return;
     for (auto it = timers.begin(); it != timers.end();) {
       auto& request = *it++;
+      if (auto* context = request.waitingContext(); context && context->stop.stop_requested()) {
+        try { context->check(); }
+        catch (...) { finishUnsent(request, std::current_exception()); }
+        continue;
+      }
       if (!request.control.stop.stop_requested()) continue;
       try { throw failure(Kind::CANCELLED, request, "request cancelled"); }
       catch (...) { finish(request, std::current_exception()); }
@@ -1423,10 +1459,7 @@ std::optional<S3ObjectStore::Reply> S3ObjectStore::control(Control command) {
     request->hash = payloadHash(command.data);
   }
   if (command.stop.stop_requested()) throw ObjectStoreError(Kind::CANCELLED, "S3 request cancelled");
-  std::stop_callback wake(command.stop, [&] {
-    state->cancelPending.store(true, std::memory_order_relaxed);
-    curl_multi_wakeup(state->multi.get());
-  });
+  std::stop_callback wake(command.stop, State::CancelWake{state.get()});
   if (!state->submit(request)) throw ObjectStoreError(Kind::CANCELLED, "S3 store is stopping");
   std::unique_lock lock(waiter.mutex);
   waiter.ready.wait(lock, [&] { return waiter.done; });

@@ -136,7 +136,7 @@ std::unique_ptr<S3CredentialFetcher> s3WebIdentityCredentials(S3WebIdentitySetti
 struct S3RefreshTuning {
   std::function<std::chrono::system_clock::time_point()> utc = [] { return std::chrono::system_clock::now(); };
   std::function<std::chrono::steady_clock::time_point()> steady = [] { return std::chrono::steady_clock::now(); };
-  std::chrono::milliseconds recheck = std::chrono::minutes(1);  // The longest sleep between looks at both clocks.
+  std::chrono::milliseconds recheck = std::chrono::seconds(1);  // The longest sleep between looks at both clocks.
 };
 
 // Fetches the first credentials, which takes up to one fetch round and ends early on `stop`, then renews them
