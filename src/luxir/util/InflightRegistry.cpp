@@ -190,6 +190,7 @@ std::optional<uint64_t> keyed(const std::string& text, std::string_view key) {
   return std::nullopt;
 }
 
+#if defined(__linux__)
 // memory.current / memory.max: a number, or "max" (-1).
 int64_t cgroupValue(const std::string& directory, const char* name) {
   if (directory.empty()) return -1;
@@ -198,6 +199,7 @@ int64_t cgroupValue(const std::string& directory, const char* name) {
   if (text->starts_with("max")) return -1;
   return (int64_t)strtoll(text->c_str(), nullptr, 10);
 }
+#endif
 
 std::optional<uint64_t> oomKills(const std::string& cgroupDirectory) {
   if (cgroupDirectory.empty()) return std::nullopt;

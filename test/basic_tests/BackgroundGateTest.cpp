@@ -131,7 +131,9 @@ constexpr int32_t DIMS = 32;
 
 // Pins every thread of the process to a few CPUs, so a build that spreads
 // over every worker contends with the searching thread as on a small node.
+// Without Linux CPU affinity it never pins.
 class PinProcess {
+#if defined(__linux__)
   cpu_set_t original;
   static void applyAll(const cpu_set_t& mask) {
     DIR* dir = opendir("/proc/self/task");
@@ -157,6 +159,11 @@ public:
     pinned = true;
   }
   ~PinProcess() { if (pinned) applyAll(original); }
+#else
+public:
+  bool pinned = false;
+  explicit PinProcess(int) {}
+#endif
 };
 
 void indexVectors(CollectionHelper& h, int64_t count) {
@@ -227,7 +234,7 @@ TEST_F(BackgroundGateBuildTest, narrowedBuildKeepsSearchLatency) {
   DuringBuild wideRun, narrowRun;
   {
     PinProcess pin(2);
-    if (!pin.pinned) GTEST_SKIP() << "needs at least 4 CPUs";
+    if (!pin.pinned) GTEST_SKIP() << "needs Linux CPU affinity and at least 4 CPUs";
     {
       GateGuard gate(-1);
       wideRun = searchDuringBuild(wide, "bg_wide");
