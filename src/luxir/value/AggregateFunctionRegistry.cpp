@@ -1393,13 +1393,12 @@ ResolvedAggregate resolvePercentile(
 
 // value_count: the number of values, an uint64_t that cannot overflow (a
 // request sees fewer than 2^63 values). A bare column binds with countsValues,
-// so its raw inputs are per-document value counts (BoundValueCounts): read
-// from the column shape, except that value_count counts each document's
-// distinct values of an ARRAY terms column (STRING, ID, IP), as Elasticsearch
-// does. A document without values still adds a count of 0 and an empty domain
-// counts 0. Any other input counts each value it yields. The parser lowers
-// sum(count(f)) over a bare column f to the same state keeping every repeat
-// (SUM_OF_COUNTS), which likewise counts 0 over an empty domain.
+// so its raw inputs are per-document value counts (BoundValueCounts) read from
+// the column shape: every stored value counts, a repeat in an ARRAY included,
+// for every type. A document without values still adds a count of 0 and an
+// empty domain counts 0. Any other input counts each value it yields. The
+// parser lowers sum(count(f)) over a bare column f to value_count(f), so both
+// share one state.
 LUXIR_UNALIGNED_START
 struct ValueCountState {
   uint64_t values = 0;
@@ -1453,40 +1452,22 @@ void mergeValueCount(void* target, const void* source,
   if (state.seen) addValueCountBy(target, state.values);
 }
 
+// No value to count is 0, not missing.
 BucketScalar finishValueCount(const void* source,
                               std::span<const AggregateConstant> arguments) {
   unused(arguments);
   return BucketScalar::integer((__int128)loadState<ValueCountState>(source).values);
 }
 
-BucketScalar finishSumOfCounts(const void* source,
-                               std::span<const AggregateConstant> arguments) {
-  unused(arguments);
-  // Like value_count: no value to count is 0, not missing.
-  return BucketScalar::integer((__int128)loadState<ValueCountState>(source).values);
-}
-
-ResolvedAggregate resolveCounts(bool distinctTerms) {
-  AggregateStateOps ops{sizeof(ValueCountState), initState<ValueCountState>, addValueCount,
-      addValueCountBatch, addValueCountRaw, addValueCountRawBatch, mergeValueCount,
-      distinctTerms ? finishValueCount : finishSumOfCounts, addKeyedRaw<addValueCountRaw>};
-  ops.countsValues = true;
-  ops.distinctTerms = distinctTerms;
-  return {BucketValueType::INT128, ValueNature::NUMBER, ops};
-}
-
 ResolvedAggregate resolveValueCount(
     const ValueNode* input, std::span<AggregateConstant> arguments) {
   unused(input);
   assert(arguments.empty());
-  return resolveCounts(true);
-}
-
-ResolvedAggregate resolveSumOfCounts(
-    const ValueNode* input, std::span<AggregateConstant> arguments) {
-  unused(input);
-  assert(arguments.empty());
-  return resolveCounts(false);
+  AggregateStateOps ops{sizeof(ValueCountState), initState<ValueCountState>, addValueCount,
+      addValueCountBatch, addValueCountRaw, addValueCountRawBatch, mergeValueCount,
+      finishValueCount, addKeyedRaw<addValueCountRaw>};
+  ops.countsValues = true;
+  return {BucketValueType::INT128, ValueNature::NUMBER, ops};
 }
 
 AggregateConstant canonicalCardinalityArgument(
@@ -1512,16 +1493,11 @@ constexpr AggregateFunction FUNCTIONS[] = {
     {"percentile", 2, 3, resolvePercentile, false, 1, canonicalPercentileArgument, NaturePolicy::DECIMAL},
 };
 
-// sum(count(f)) over a bare column f, as the parser lowers it: the value count
-// of every stored value, repeats included. It is no entry of FUNCTIONS, so no
-// request names it and it never shares a state with sum or value_count.
-constexpr AggregateFunction SUM_OF_COUNTS{
-    "sum", 1, 1, resolveSumOfCounts, true, 0, nullptr, NaturePolicy::RAW, true};
-
 } // namespace
 
-const AggregateFunction& AggregateFunctionRegistry::sumOfCounts() {
-  return SUM_OF_COUNTS;
+const AggregateFunction& AggregateFunctionRegistry::valueCount() {
+  static const AggregateFunction& function = *find("value_count");
+  return function;
 }
 
 bool AggregateFunction::sameStateArguments(

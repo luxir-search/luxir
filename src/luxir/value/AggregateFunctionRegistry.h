@@ -50,8 +50,8 @@ public:
 
 class AggregateFunctionRegistry {
 public:
-  // The value count that sum(count(f)) over a bare column f lowers to.
-  static const AggregateFunction& sumOfCounts();
+  // value_count, which sum(count(f)) over a bare column f lowers to.
+  static const AggregateFunction& valueCount();
   static const AggregateFunction* find(std::string_view name);
   static std::span<const AggregateFunction> entries();
 };

@@ -216,9 +216,9 @@ TEST_F(NestedValueExprTest, longSparseFamiliesKeepTypedColumnSemantics) {
   EXPECT_EQ(0, req->scalar<int64_t>("empty"));
   EXPECT_EQ(306, req->scalar<int64_t>("value_arrays")); EXPECT_EQ(2, req->scalar<int64_t>("value_points"));
   EXPECT_EQ(0, req->scalar<int64_t>("value_empty"));
-  // A numeric array counts every repeat (many holds 0 twice in row 0), a
-  // STRING array each row's distinct values: every row is its own document.
-  EXPECT_EQ(300, req->scalar<int64_t>("tags")); EXPECT_EQ(200, req->scalar<int64_t>("value_tags"));
+  // An array of any type counts every repeat: many holds 0 twice in row 0 and
+  // tags ["a","b","a"] counts 3 in each of 100 rows.
+  EXPECT_EQ(300, req->scalar<int64_t>("tags")); EXPECT_EQ(300, req->scalar<int64_t>("value_tags"));
 }
 
 TEST_F(NestedValueExprTest, componentsMapOverDescendantsAtEachDepth) {

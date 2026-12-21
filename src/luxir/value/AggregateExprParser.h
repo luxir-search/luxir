@@ -282,9 +282,9 @@ private:
         });
 
     // sum(count(f)) over a bare column f counts every value f stores, repeats
-    // included. It runs as a value count that keeps repeats: each document's
-    // value count then comes from the column shape instead of evaluating
-    // count() per document.
+    // included, which is value_count(f): it shares its state, and each
+    // document's value count comes from the column shape instead of
+    // evaluating count() per document.
     const AggregateFunction* resolvedFunction = &function;
     if (input != nullptr && function.name == "sum") {
       const ValueNode& root = input->root();
@@ -293,7 +293,7 @@ private:
         input->rootNode = root.children[0];
         input->constantScalar.reset();
         input->retainRoot();
-        resolvedFunction = &AggregateFunctionRegistry::sumOfCounts();
+        resolvedFunction = &AggregateFunctionRegistry::valueCount();
       }
     }
 

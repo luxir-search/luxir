@@ -491,28 +491,23 @@ arithmetic, parentheses, `def`, unary math, and per-document array reducers.
 
 `value_count(field)` counts values like Elasticsearch `value_count`, for
 numeric, boolean, date, IP, decimal, STRING, ID and GEO_POINT fields alike: a
-multi-valued document adds each of its values and a document without the
-field adds nothing. Repeats within one document follow Elasticsearch too: a
-STRING, ID or IP field counts each distinct value of a document once
-(Elasticsearch keeps `keyword` and `ip` values as a sorted set), while numeric,
-boolean, date and GEO_POINT fields count every repeat. A
-[set](schema.md#multi-valued-modes) already holds a repeated value once; an
-array keeps repeats, so `["a", "a"]` in a STRING or IP array counts 1. A nested
-row is its own document. A NaN in a FLOAT or DOUBLE field is not a value. The
-count is an int64 and is `0`, not null, when nothing matches. On a bare field
-other than a STRING, ID or IP array it reads only how many values each document
-holds, never the values: a whole segment answers from metadata, and a filter or
-deletes intersect the field's documents or walk their value ranks. A FLOAT or
-DOUBLE segment that holds NaN reads its values instead, and a STRING, ID or IP
-array reads each document's values to find the distinct ones. Either way it
-joins the fused per-facet column pass beside `avg`, `sum`, `min`, and `max`.
-Over any other expression it counts the present values the expression yields
-per document.
+multi-valued document adds each of its stored values and a document without
+the field adds nothing. Whether a repeat within one document counts depends on
+the field's [multi-valued mode](schema.md#multi-valued-modes), the same for
+every type: an array keeps repeats, so `["a", "a"]` and `[1, 1]` count 2, and a
+set holds a repeated value once, so they count 1. (Elasticsearch `keyword` doc
+values are a set, so its count of a repeated keyword matches a Luxir set.) A
+nested row is its own document. A NaN in a FLOAT or DOUBLE field is not a
+value. The count is an int64 and is `0`, not null, when nothing matches. On a
+bare field it reads only how many values each document holds, never the
+values: a whole segment answers from metadata, and a filter or deletes
+intersect the field's documents or walk their value ranks. Only a FLOAT or
+DOUBLE segment that holds NaN reads its values. It joins the fused per-facet
+column pass beside `avg`, `sum`, `min`, and `max`. Over any other expression
+it counts the present values the expression yields per document.
 
-`sum(count(field))` counts every stored value of a bare field, repeats
-included: `["a", "a"]` counts 2. It runs as a native value count that reads only
-each document's value count, so it also joins the fused column pass; like
-`value_count` it is `0`, not null, when no document matches. Any other `count()`
+`sum(count(field))` over a bare field is `value_count(field)`: it runs as the
+same native value count and shares its state in a request. Any other `count()`
 argument (`sum(count(price_i * 2))`) is evaluated per document.
 A composite metric is a single expression:
 

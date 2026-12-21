@@ -152,10 +152,6 @@ struct AggregateStateOps {
   // column input then binds to its shape (BoundValueCounts), and every raw
   // input (point, batch, keyed) is a per-document value count, not a value.
   bool countsValues = false;
-  // With countsValues, a document's repeated value of an ARRAY terms column
-  // (STRING, ID, IP) counts once (value_count, as in Elasticsearch); without
-  // it every stored value counts (sum(count(f))).
-  bool distinctTerms = false;
 };
 
 // Optional packed state for a bare, single-valued column that is present on

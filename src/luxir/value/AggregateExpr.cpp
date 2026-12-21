@@ -415,8 +415,7 @@ BoundAggregateInput bindAggregateInput(const AggregateProducer& producer, uint32
 
   BoundValueCounts* valueCounts = nullptr;
   if (producer.countsColumnValues()) {
-    valueCounts = bindValueCounts(pool, *producer.input, *values, segment, fields.values,
-                                 producer.resolved.state.distinctTerms, strings);
+    valueCounts = bindValueCounts(pool, *producer.input, *values, segment, fields.values);
     bareColumn = true;
   }
   BoundValueNode& columnBinding = values->nodes[columnNode];
