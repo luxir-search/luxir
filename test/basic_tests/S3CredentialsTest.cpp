@@ -811,6 +811,7 @@ TEST(S3CredentialsTest, WebIdentityUsesOneUnsignedFormAndParsesTheStsSession) {
   EXPECT_EQ("application/x-www-form-urlencoded", request.contentType);
   EXPECT_EQ(std::to_string(request.bodyLength), request.contentLength);
   EXPECT_FALSE(request.authorization);
+  EXPECT_FALSE(request.sessionToken);
   EXPECT_FALSE(request.expect);
   EXPECT_TRUE(request.body == std::string(webFormPrefix) + "synthetic-bearer%2B%2F%3D");
 }
@@ -1050,7 +1051,8 @@ protected:
 
   S3RefreshTest() {
     for (int generation = 1; generation <= 6; ++generation) {
-      proxy.labelSigner("AKIDGEN" + std::to_string(generation), signer(generation));
+      auto number = std::to_string(generation);
+      proxy.labelSigner("AKIDGEN" + number, signer(generation), "synthetic-token-" + number);
     }
     options.endpoint = proxy.endpoint();
     options.bucket = "example-bucket";
@@ -1213,6 +1215,13 @@ protected:
     auto trace = proxy.trace();
     return trace.empty() ? "no request" : trace.back().signer;
   }
+
+  void expectSignedWith(int generation, bool tokenMatches = true) const {
+    auto trace = proxy.trace();
+    ASSERT_FALSE(trace.empty());
+    EXPECT_EQ(signer(generation), trace.back().signer);
+    EXPECT_EQ(tokenMatches, trace.back().tokenMatches);
+  }
 };
 
 class S3RefreshTestWebIdentity : public S3RefreshTest {
@@ -1220,6 +1229,10 @@ protected:
   WebIdentityEndpoint sts;
 
   void openWebIdentity() {
+    for (int generation : {1, 2}) {
+      auto number = std::to_string(generation);
+      proxy.labelSigner("AKIDGEN" + number, signer(generation), "synthetic-token-" + number + "&more");
+    }
     sts.endpoint.next({200, stsSession(1, clock.utc() + 60min)});
     provider = s3RefreshingCredentials(s3WebIdentityCredentials(sts.settings()), clock.tuning());
     store = std::make_unique<S3ObjectStore>(options, provider);
@@ -1235,7 +1248,7 @@ protected:
 TEST_F(S3RefreshTestWebIdentity, RenewsWithARotatedTokenAndSignsWithTheReturnedSession) {
   openWebIdentity();
   EXPECT_EQ(std::nullopt, get());
-  EXPECT_EQ(signer(1), lastSigner());
+  expectSignedWith(1);
 
   sts.rotate("synthetic-bearer-second/+=\n");
   sts.endpoint.next({200, stsSession(2, clock.utc() + 118min)});
@@ -1245,7 +1258,7 @@ TEST_F(S3RefreshTestWebIdentity, RenewsWithARotatedTokenAndSignsWithTheReturnedS
   ASSERT_TRUE(snapshot);
   EXPECT_TRUE(snapshot->credentials.sessionToken == "synthetic-token-2&more");
   EXPECT_EQ(std::nullopt, get());
-  EXPECT_EQ(signer(2), lastSigner());
+  expectSignedWith(2);
   auto requests = sts.endpoint.requests();
   ASSERT_EQ(2u, requests.size());
   EXPECT_TRUE(requests[0].body == std::string(webFormPrefix) + "synthetic-bearer%2B%2F%3D");
@@ -1273,14 +1286,14 @@ TEST_F(S3RefreshTest, ImdsRenewsCredentialsIndependentlyOfTheMetadataToken) {
   openImds();
   clock.advance(2min);
   EXPECT_EQ(std::nullopt, get());
-  EXPECT_EQ(signer(1), lastSigner());
+  expectSignedWith(1);
   EXPECT_EQ(3u, endpoint.requests().size());
 
   imdsPass(endpoint, imdsSession(2, clock.utc() + 118min), "synthetic-bearer-renewal");
   clock.advance(54min);
   ASSERT_TRUE(poll([&] { return generation() == 2; }));
   EXPECT_EQ(std::nullopt, get());
-  EXPECT_EQ(signer(2), lastSigner());
+  expectSignedWith(2);
   auto requests = endpoint.requests();
   ASSERT_EQ(6u, requests.size());
   expectImdsHeaders(requests);
@@ -1379,10 +1392,11 @@ TEST_F(S3RefreshTest, CredentialsThatAreStillValidSurviveFailedRefreshes) {
   clock.advance(56min);  // Past the renewal time, short of the expiry.
   ASSERT_TRUE(poll([&] { return store->stats().credentialFailures == 1; }));
   EXPECT_EQ(std::nullopt, get());
+  expectSignedWith(1);
   clock.advance(5s);
   ASSERT_TRUE(poll([&] { return store->stats().credentialFailures >= 2; }));
   EXPECT_EQ(std::nullopt, get());
-  EXPECT_EQ(signer(1), lastSigner());
+  expectSignedWith(1);
   auto stats = store->stats();
   EXPECT_EQ(0u, stats.credentialWaiters);
   ASSERT_TRUE(stats.credentialSeconds);
@@ -1394,7 +1408,7 @@ TEST_F(S3RefreshTest, CredentialsThatAreStillValidSurviveFailedRefreshes) {
   clock.advance(5s);
   ASSERT_TRUE(poll([&] { return generation() == 2; }));
   EXPECT_EQ(std::nullopt, get());
-  EXPECT_EQ(signer(2), lastSigner());
+  expectSignedWith(2);
   EXPECT_EQ(1u, log.count("S3 credentials (container): renewed after"));
   EXPECT_EQ(0u, log.count("expired"));
 
@@ -1404,9 +1418,13 @@ TEST_F(S3RefreshTest, CredentialsThatAreStillValidSurviveFailedRefreshes) {
   clock.advance(56min);
   ASSERT_TRUE(poll([&] { return generation() == 3; }));
   EXPECT_EQ(std::nullopt, get());
-  EXPECT_EQ(signer(3), lastSigner());
+  expectSignedWith(3);
   EXPECT_EQ(failed, store->stats().credentialFailures);
   EXPECT_EQ(1u, log.count("S3 credentials (container): renewed after"));
+
+  proxy.labelSigner("AKIDGEN3", signer(3), "synthetic-token-2");
+  EXPECT_EQ(std::nullopt, get());
+  expectSignedWith(3, false);
 }
 
 TEST_F(S3RefreshTest, ExpiredCredentialsStopRequestsUntilTheEndpointAnswersAgain) {

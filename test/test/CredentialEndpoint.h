@@ -27,6 +27,7 @@ public:
   struct Request {
     std::string target;                        // Path and query as sent.
     std::optional<std::string> authorization;  // The header's value, byte for byte.
+    bool sessionToken = false;                // Whether x-amz-security-token was sent.
     std::string method;
     size_t bodyLength = 0;
     std::optional<std::string> contentLength; // The header, including an explicit zero.

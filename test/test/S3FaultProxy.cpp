@@ -78,6 +78,10 @@ struct S3FaultProxy::Impl {
     std::string keyPrefix = ""; // Used by the basename selectors.
     Headers headers = {};
   };
+  struct Signer {
+    std::string label;
+    std::string expectedToken; // Empty for key-only tracing.
+  };
   struct Connection;
   std::atomic<size_t> active = 0;           // Remains alive until queued connections are destroyed.
   net::io_context io;
@@ -89,7 +93,7 @@ struct S3FaultProxy::Impl {
   std::vector<std::string> putKeys;
   std::vector<unsigned> faultReplies;
   std::vector<Request> trace;
-  std::map<std::string, std::string> signers; // Access key to the label it is traced under.
+  std::map<std::string, Signer> signers; // Access key to its trace label and optional synthetic token.
   std::map<std::pair<std::string, std::string>, size_t> attempts;
   size_t drops = 0;                        // Connections closed without reading a header.
   std::atomic<size_t> seen = 0;
@@ -200,7 +204,11 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
       if (auto signer = field(request, "Authorization"); !proxy.signers.empty() && signer.contains("Credential=")) {
         signer.remove_prefix(signer.find("Credential=") + 11);
         auto known = proxy.signers.find(std::string(signer.substr(0, signer.find('/'))));
-        if (known != proxy.signers.end()) observed.signer = known->second;
+        if (known != proxy.signers.end()) {
+          const auto& [label, expectedToken] = known->second;
+          observed.signer = label;
+          observed.tokenMatches = !expectedToken.empty() && field(request, "x-amz-security-token") == expectedToken;
+        }
       }
       if (method == "PUT") proxy.putKeys.emplace_back(target);
       observed.attempt = ++proxy.attempts[{std::string(method), std::string(target)}];
@@ -557,9 +565,9 @@ std::vector<S3FaultProxy::Request> S3FaultProxy::trace() const {
   std::lock_guard lock(impl->mutex);
   return impl->trace;
 }
-void S3FaultProxy::labelSigner(std::string accessKey, std::string label) {
+void S3FaultProxy::labelSigner(std::string accessKey, std::string label, std::string expectedToken) {
   std::lock_guard lock(impl->mutex);
-  impl->signers[std::move(accessKey)] = std::move(label);
+  impl->signers[std::move(accessKey)] = {std::move(label), std::move(expectedToken)};
 }
 size_t S3FaultProxy::pausedRequests() const { return impl->paused.load(); }
 size_t S3FaultProxy::faultedPuts() const { return impl->faultedPuts.load(); }

@@ -81,6 +81,7 @@ struct CredentialEndpoint::Impl::Connection : std::enable_shared_from_this<Conne
       };
       Request observed{
           .target = std::string(request.target()), .authorization = header(http::field::authorization),
+          .sessionToken = request.find("x-amz-security-token") != request.end(),
           .method = std::string(request.method_string()), .bodyLength = request.body().size(),
           .contentLength = header(http::field::content_length),
           .tokenTtl = header("X-aws-ec2-metadata-token-ttl-seconds"), .metadataToken = header("X-aws-ec2-metadata-token"),
