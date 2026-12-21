@@ -995,23 +995,42 @@ probe pins remain separate policies.
 
 A single query's scan and rescore fan out like the other per-segment work.
 The selected IVF lists are split into contiguous per-segment chunks sized by
-their actual vector counts, and each chunk is a scan unit. A column-scanned
-segment is one unit, or, when its scan is a sequential single-valued pass,
-splits into rank ranges of at least `flatScanTaskGrainValues` vector values
-(and at least three ranges), so one large merged segment no longer bounds an
-exact search to a single core. The ranges of a segment fold into one top
-`k` as they finish, so the round passes on what a whole scan returns, not
-`k` hits per range. The terminal column rescore splits each
-segment's candidate bucket into pieces of about `rescoreTaskGrainCandidates`
-candidates in rank order, so each piece's read-ahead stays sequential; the
-cuts depend only on the bucket size, not on the mode. Under `max_parallel: 0`
-(the default) both are exhaustive adaptive fan-outs: the caller scans units
-until it has earned work credit, then publishes shares sized by each unit's
-live vectors (scan) or candidates (rescore) when idle cores permit.
-`max_parallel: -1` publishes every scan unit and every rescore piece that
-reaches the grain (smaller buckets, including the common small-`k`
-single-segment pool, fold inline on the calling thread). `1` and `-2` run
-every unit serially.
+their actual vector counts, and each chunk is a scan unit. A large
+column-scanned segment splits into ranges of at least
+`flatScanTaskGrainValues` vector values (and at least three ranges), so one
+large merged segment no longer bounds an exact search to a single core. A
+sequential scan splits on vector ranks: each range scans the documents whose
+values start in it, so a multi-valued document is never split and its last run
+may read past the range end. A walk of a filter's members splits on member
+ordinals; each range of a walk reads a deferred column in windows or vector
+by vector as the whole walk would, by the walk's size, not the range's. The
+ranges of a segment select into one top `k` per segment, so the round holds
+and passes on what a whole scan returns, not `k` hits per range. A
+group-collapsed scan keeps the same one bounded top of groups per segment: a
+group keeps its best hit, so it appears once per segment. A range
+takes the segment's top and scans straight into it, so ranges that run one
+after another (serially, or as the adaptive fan-out's caller runs them)
+select exactly as one whole scan, with no top rebuilt per range and no second
+fold; with a large `k` and many groups such rebuilds cost more than the
+scan's whole bounded selection. A range that starts while another holds the
+top scans into a top of its own, skipping hits below the floor the shared top
+last had, and folds it in when it can take the top, or leaves it for the
+holder to fold. The fold is independent of the order in which ranges finish.
+The segment's lock only passes tops around: scans and folds run outside it,
+and the last range to finish offers the final top to the interval collector,
+as a whole scan offers its hits. Ranges are
+cut by position, never by mode, and ties break on the total hit order, so
+results match the whole scan. Owned (nested) families scan whole. The terminal
+column rescore splits each segment's candidate bucket into pieces of about
+`rescoreTaskGrainCandidates` candidates in rank order, so each piece's
+read-ahead stays sequential; the cuts depend only on the bucket size, not on
+the mode. Under `max_parallel: 0` (the default) both are exhaustive adaptive
+fan-outs: the caller scans units until it has earned work credit, then
+publishes shares sized by each unit's live vectors (scan) or candidates
+(rescore) when idle cores permit. `max_parallel: -1` publishes every scan unit
+and every rescore piece that reaches the grain (smaller buckets, including the
+common small-`k` single-segment pool, fold inline on the calling thread). `1`
+and `-2` run every unit serially.
 
 All IVF chunks and segments share a bounded cut per fresh epoch and persistent
 interval witness state for the query. Task-local handlers batch admissions and

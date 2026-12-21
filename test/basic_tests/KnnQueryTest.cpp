@@ -2983,6 +2983,121 @@ TEST_F(KnnQueryTest, exactScanOfOneSegmentSplitsIntoRankRanges) {
             std::vector<std::string>(after.begin(), after.begin() + 9));
 }
 
+// Every flat scan shape splits into ranges and returns what the whole scan
+// does: dense, sparse and multi-valued fields; no filter, a probed filter and
+// a walked filter (member ranges); deletes; ties that cross range boundaries;
+// group collapse; under 0, 1 and -1. Grains of 8 force many ranges per
+// segment, and a multi-valued run never splits.
+TEST_F(KnnQueryTest, flatScanRangesMatchWholeScan) {
+  FanoutLoadGuard load;
+  FanoutGrainGuard grain(1);
+  ScanGrainGuard grains(/*scanGrainVectors=*/8, /*rescoreGrainCandidates=*/1);
+  SearchOverridesGuard saved(KnnQuery::flatScanTaskGrainValues, KnnQuery::tuning.flatDomainDensityThreshold,
+                             KnnQuery::tuning.scanWindowBytes);
+  // Deferred columns align ranges to scan windows: 8 vectors here.
+  KnnQuery::tuning.scanWindowBytes = 128;
+  CollectionHelper h("main");
+  SchemaBuilder b;
+  auto vector = [&](const char* name, bool multi) {
+    auto& f = b.templ(name);
+    f.type = api::FieldDef::FieldClass::VECTOR;
+    f.column = true;
+    f.metric = api::VectorMetric::L2;
+    if (multi) f.multi = api::FieldDef::MultiMode::DEFAULT;
+  };
+  vector("_v", false);
+  vector("_vs", true);
+  b.set(h.collection());
+  // Coordinates repeat every 7 docs so ties cross range boundaries.
+  auto add = [&](int i) {
+    float x = (float)(i % 7);
+    const char* keep = i % 10 < 8 ? "most" : "few";
+    const char* half = i % 2 ? "odd" : "even";
+    std::string many = std::to_string(i % 40);
+    if (i % 3 == 0) {
+      h.index(flatdoc("id", std::to_string(i), "dense_v", std::vector<float>{x, 1, 0, 0},
+                      "sparse_v", std::vector<float>{x, 0, 1, 0},
+                      "multi_vs", std::vector<std::vector<float>>{{x, 0, 0, 0}}, "keep_s", keep, "half_s", half,
+                      "many_s", many));
+    } else {
+      h.index(flatdoc("id", std::to_string(i), "dense_v", std::vector<float>{x, 1, 0, 0},
+                      "multi_vs", std::vector<std::vector<float>>{{x, 0, 0, 0}, {x + 3, 0, 0, 0}, {x, 2, 0, 0}},
+                      "keep_s", keep, "half_s", half, "many_s", many));
+    }
+  };
+  for (int i = 0; i < 150; i++) add(i);
+  h.commit();
+  for (int i = 150; i < 260; i++) add(i);
+  h.commit();
+  h.deleteByIds({"4", "11", "155"}, UpdateMessage::COMMIT);
+
+  // Groups by many_s keep k 6 of up to 40 groups, close to the 8 value
+  // ranges, so each range offers nearly its whole top to the fold.
+  auto run = [&](std::string_view field, const char* filter, const char* value, const char* groups, int32_t maxParallel) {
+    auto req = localReq(h.getSearchEngine());
+    auto& cur = req->collection("main").topDocs("q");
+    configKnn(cur, field, {1.25f, 0, 0, 0}, groups && std::string_view(groups) == "many_s" ? 6 : 10, 0, 0, /*exact=*/true);
+    if (filter) addMatchFilter(cur, filter, value);
+    api::Collapse collapse;
+    std::array<std::string_view, 1> fields{groups ? groups : ""};
+    if (groups) {
+      std::get<api::KnnQuery>(cur.rawQuery().kind).unit = "groups";
+      collapse.field = fields;
+      std::get<api::TopDocs>(cur.rawOp().kind).collapse = &collapse;
+    }
+    req->execute(maxParallel);
+    EXPECT_OK(req);
+    return std::pair{resultIds(*req), resultScores(*req)};
+  };
+  using Filter = std::pair<const char*, const char*>;
+  int64_t rangesBefore = KnnQuery::flatRangeUnitsForTests.load();
+  // -1 never walks a filter's members, INFINITY always does.
+  for (double walk : {-1.0, 0.6, (double)INFINITY}) {
+    KnnQuery::tuning.flatDomainDensityThreshold = walk;
+    for (std::string_view field : {"dense_v", "sparse_v", "multi_vs"}) {
+      for (auto [filter, value] : {Filter{nullptr, nullptr}, Filter{"keep_s", "most"}, Filter{"half_s", "odd"}}) {
+        for (const char* groups : {(const char*)nullptr, "half_s", "many_s"}) {
+          SCOPED_TRACE(::testing::Message() << field << " filter=" << (filter ? filter : "none")
+                       << " groups=" << (groups ? groups : "none") << " walk=" << walk);
+          KnnQuery::flatScanTaskGrainValues = (int64_t)1 << 40;
+          auto whole = run(field, filter, value, groups, 1);
+          size_t expected = !groups ? 10u : std::string_view(groups) == "many_s" ? 6u
+              : filter && std::string_view(filter) == "half_s" ? 1u : 2u;
+          EXPECT_EQ(whole.first.size(), expected);
+          EXPECT_EQ(rangesBefore, KnnQuery::flatRangeUnitsForTests.load());
+          KnnQuery::flatScanTaskGrainValues = 8;
+          int64_t published = KnnQuery::parallelScanRoundsForTests.load();
+          for (int32_t maxParallel : {1, 0, -1}) {
+            rangesBefore = KnnQuery::flatRangeUnitsForTests.load();
+            EXPECT_EQ(whole, run(field, filter, value, groups, maxParallel)) << maxParallel;
+            // Every shape split, the walk, multi-valued and grouped ones too.
+            EXPECT_GT(KnnQuery::flatRangeUnitsForTests.load(), rangesBefore) << maxParallel;
+          }
+          rangesBefore = KnnQuery::flatRangeUnitsForTests.load();
+          EXPECT_GT(KnnQuery::parallelScanRoundsForTests.load(), published);
+        }
+      }
+    }
+  }
+  // A range that starts while another holds its segment's top scans into a
+  // top of its own, below the floor the shared top last had, which is folded
+  // in later. Parallel runs repeat until both happened.
+  KnnQuery::tuning.flatDomainDensityThreshold = -1;
+  for (const char* groups : {(const char*)nullptr, "many_s"}) {
+    SCOPED_TRACE(groups ? groups : "none");
+    KnnQuery::flatScanTaskGrainValues = (int64_t)1 << 40;
+    auto whole = run("dense_v", nullptr, nullptr, groups, 1);
+    KnnQuery::flatScanTaskGrainValues = 8;
+    int64_t folds = KnnQuery::flatRangeFoldsForTests.load(), skips = KnnQuery::flatRangeFloorSkipsForTests.load();
+    for (int i = 0; i < 200 && (KnnQuery::flatRangeFoldsForTests.load() == folds
+                                || KnnQuery::flatRangeFloorSkipsForTests.load() == skips); i++) {
+      EXPECT_EQ(whole, run("dense_v", nullptr, nullptr, groups, -1));
+    }
+    EXPECT_GT(KnnQuery::flatRangeFoldsForTests.load(), folds);
+    EXPECT_GT(KnnQuery::flatRangeFloorSkipsForTests.load(), skips);
+  }
+}
+
 // A boolean filter around a kNN clause is materialized per segment during
 // prepare, concurrently for a request that publishes every task; the result
 // must match the serial run.

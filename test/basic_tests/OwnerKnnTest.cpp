@@ -174,6 +174,24 @@ TEST_F(OwnerKnnTest, exactMatchesDistinctOwnerModelAtEveryView) {
   }
 }
 
+// Owned families scan whole even at grains that split every other flat scan.
+TEST_F(OwnerKnnTest, ownedFlatScansDoNotSplitIntoRanges) {
+  generate(17);
+  SearchOverridesGuard guard(KnnQuery::scanTaskGrainVectors, KnnQuery::flatScanTaskGrainValues,
+                             KnnQuery::tuning.scanWindowBytes);
+  KnnQuery::scanTaskGrainVectors = 1;
+  KnnQuery::flatScanTaskGrainValues = 1;
+  KnnQuery::tuning.scanWindowBytes = 16;
+  int64_t ranges = KnnQuery::flatRangeUnitsForTests.load();
+  EXPECT_EQ(model("", false, 7, -1, false), hits(*search("", "items.v", 7)));
+  EXPECT_EQ(model("", true, 7, -1, false), hits(*search("", "items.parts.v", 7)));
+  EXPECT_EQ(model("items", true, 7, -1, false), hits(*search("items", "parts.v", 7)));
+  EXPECT_EQ(ranges, KnnQuery::flatRangeUnitsForTests.load());
+  // The same grains split a document-level scan of the children.
+  search("items", "v", 7);
+  EXPECT_GT(KnnQuery::flatRangeUnitsForTests.load(), ranges);
+}
+
 TEST_F(OwnerKnnTest, fullOwnerFilterUsesUnfilteredDescendantSearch) {
   ForceIvfGuard force;
   IvfTestGuard ivf(8);
