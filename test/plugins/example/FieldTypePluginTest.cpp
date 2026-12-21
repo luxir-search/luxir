@@ -187,6 +187,24 @@ TEST_F(FieldTypePluginTest, indexSearchAndRetrieve) {
   }
 }
 
+// Retrieval over one segment where documents without the field sit between the
+// ones with it: the column iterator is then already past some requested docs.
+TEST_F(FieldTypePluginTest, retrieveAroundMissingValues) {
+  CollectionHelper helper(*LuxirTest::luxirNode, "ft_gaps");
+  setSchema(helper, PAIR);
+  auto result = add(helper, {R"({"id":"1"})", R"({"id":"2"})", R"({"id":"3","p":{"a":3,"b":4,"key":"red-fox"}})",
+                             R"({"id":"4"})", R"({"id":"5","p":{"a":1,"b":2,"key":"blue-fox"}})"});
+  ASSERT_TRUE(result.success) << result.error_message;
+
+  auto got = search(helper, R"({"query":"*:*","sort":[{"expr":"id"}],"fields":["id","p"]})");
+  ASSERT_TRUE(got->ok()) << got->errorMsg();
+  auto docs = got->getAllDocs();
+  ASSERT_EQ(5u, docs.size());
+  for (size_t i : {0, 1, 3}) EXPECT_EQ(nullptr, find(docs[i], "p")) << i;
+  EXPECT_EQ((std::vector<int64_t>{3, 4}), std::get<std::vector<int64_t>>(*find(docs[2], "p")));
+  EXPECT_EQ((std::vector<int64_t>{1, 2}), std::get<std::vector<int64_t>>(*find(docs[4], "p")));
+}
+
 // A value the type cannot read rejects the document (or, with
 // ignore_malformed, only its outputs); a fault of the type rejects it even then.
 TEST_F(FieldTypePluginTest, malformedValues) {

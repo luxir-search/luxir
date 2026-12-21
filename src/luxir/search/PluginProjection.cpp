@@ -25,7 +25,9 @@ void readOutput(IndexReader& reader, IndexReader::Segment& segment, std::string_
     IntColReader column(segment.postingsReader(), info);
     IntColReader::Iterator iter(column);
     for (size_t k = 0; k < docids.size(); k++) {
-      if (iter.advance(docids[k]) != docids[k]) continue;
+      // advance() takes only a target past the current doc.
+      if (iter.docId() < docids[k]) iter.advance(docids[k]);
+      if (iter.docId() != docids[k]) continue;
       auto& out = values[k * stride + c];
       if (!column.multiValued()) {
         out.kind = iter.value();
@@ -45,7 +47,8 @@ void readOutput(IndexReader& reader, IndexReader::Segment& segment, std::string_
   std::optional<StrColReader::DocValues> multi;
   if (column.multiValued()) multi.emplace(column);
   for (size_t k = 0; k < docids.size(); k++) {
-    if (iter.advance(docids[k]) != docids[k]) continue;
+    if (iter.docId() < docids[k]) iter.advance(docids[k]);
+    if (iter.docId() != docids[k]) continue;
     auto& out = values[k * stride + c];
     if (!multi) {
       out.kind = api::build::arenaStr(mr, iter.value());
