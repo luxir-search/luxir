@@ -1052,13 +1052,15 @@ public:
       }
       return compiled;
     };
-    auto normalize = [&](std::span<const std::string_view> values) {
-      std::vector<std::string> terms;
-      terms.reserve(values.size());
-      for (std::string_view value : values) {
-        terms.emplace_back(builder.normalizeLiteral(target, value, true));
-      }
-      return terms;
+    // A scalar or an array, coerced as selected values are. Unset for an
+    // empty array.
+    auto normalize = [&](const api::Val& value, std::string_view name)
+        -> std::optional<std::vector<std::string>> {
+      ValueSequence values(value, name, ValueSequence::NullError::MUST_NOT_BE_NULL);
+      if (values.empty()) return std::nullopt;
+      auto canonical = builder.canonicalizeFieldValues(target, values);
+      auto terms = canonical.empty() ? std::span<const std::string_view>{} : canonical.terms();
+      return std::vector<std::string>(terms.begin(), terms.end());
     };
     if (!termFilter.prefix.empty()) {
       spec.prefix = within("prefix", [&] {
@@ -1073,10 +1075,13 @@ public:
         return compile(termFilter.exclude_regex, false);
       });
     }
-    if (!termFilter.include.empty()) {
-      spec.include = within("include", [&] { return normalize(termFilter.include); });
+    if (termFilter.include) {
+      spec.include = within("include", [&] { return normalize(*termFilter.include, "include"); });
     }
-    spec.exclude = within("exclude", [&] { return normalize(termFilter.exclude); });
+    if (termFilter.exclude) {
+      auto exclude = within("exclude", [&] { return normalize(*termFilter.exclude, "exclude"); });
+      if (exclude) spec.exclude = std::move(*exclude);
+    }
     spec.partition = termFilter.partition;
     spec.numPartitions = termFilter.num_partitions;
     return spec;
@@ -1094,12 +1099,12 @@ public:
         || termFilter.partition != 0) {
       throw RequestError(context + ": numeric fields accept only include and exclude");
     }
-    auto values = [&](std::span<const std::string_view> literals, std::string_view name) {
-      std::vector<api::Val> vals(literals.size());
-      for (size_t i = 0; i < literals.size(); i++) vals[i].kind = literals[i];
+    auto values = [&](const api::Val& value, std::string_view name) -> std::optional<std::vector<int64_t>> {
       std::string where = std::format("{} {}", context, name);
       try {
-        auto canonical = canonicalValues(ValueSequence(std::span<const api::Val>(vals), where));
+        ValueSequence sequence(value, where, ValueSequence::NullError::MUST_NOT_BE_NULL);
+        if (sequence.empty()) return std::nullopt;
+        auto canonical = canonicalValues(sequence);
         auto numerics = canonical.empty() ? std::span<const int64_t>{} : canonical.numerics();
         return std::vector<int64_t>(numerics.begin(), numerics.end());
       } catch (const RequestError&) {
@@ -1109,8 +1114,13 @@ public:
       }
     };
     FacetIntKeyFilter filter;
-    if (!termFilter.include.empty()) filter.keepOnly(values(termFilter.include, "include"));
-    filter.drop(values(termFilter.exclude, "exclude"));
+    // An empty include array is unset, so it cannot be used to match nothing.
+    if (termFilter.include) {
+      if (auto include = values(*termFilter.include, "include")) filter.keepOnly(std::move(*include));
+    }
+    if (termFilter.exclude) {
+      if (auto exclude = values(*termFilter.exclude, "exclude")) filter.drop(std::move(*exclude));
+    }
     return filter;
   }
 
@@ -1123,9 +1133,9 @@ public:
     if (!facetReq.field.empty()) fail("field and sources are exclusive");
     if (!facetReq.sort.empty()) fail("a composite facet orders by its sources; sort is not supported");
     if (facetReq.missing) fail("missing is not supported with sources; use a source's missing_bucket");
-    if (facetReq.selected || facetReq.term_filter || facetReq.other_count
+    if (facetReq.selected || facetReq.term_filter || facetReq.sum_other_counts
         || facetReq.count_distinct || facetReq.count_unit) {
-      fail("selected, term_filter, other_count, count_unit and count_distinct are not supported with sources");
+      fail("selected, term_filter, sum_other_counts, count_unit and count_distinct are not supported with sources");
     }
     int64_t limit = facetReq.limit ? std::max<int64_t>(*facetReq.limit, -1) : 5;
     int64_t minCount = facetReq.mincount.value_or(1);
@@ -1289,8 +1299,8 @@ public:
     bool afterDescending = false;
     if (facetReq.after.has_value()) {
       std::string name = std::format("facet '{}': after", facetName);
-      if (facetReq.sort.empty() || facetReq.sort[0].expr != "_key") {
-        throw RequestError(name + " requires sort to begin with _key");
+      if (facetReq.sort.empty() || facetReq.sort[0].expr != "val") {
+        throw RequestError(name + " requires sort to begin with val");
       }
       afterDescending = facetReq.sort[0].dir == api::SortSpec_::SortDir::DESC;
       ValueSequence value(*facetReq.after, name, ValueSequence::NullError::MUST_NOT_BE_NULL);

@@ -613,9 +613,9 @@ void appendFacetResult(std::string& out, const luxir::api::FacetResult& facet) {
     out += R"(,"missing":)";
     appendInt<Int64Str>(out, *facet.missing);
   }
-  if (facet.other_count.has_value()) {
-    out += R"(,"other_count":)";
-    appendInt<Int64Str>(out, *facet.other_count);
+  if (facet.sum_other_counts.has_value()) {
+    out += R"(,"sum_other_counts":)";
+    appendInt<Int64Str>(out, *facet.sum_other_counts);
   }
   if (facet.next_after.has_value()) {
     out += R"(,"next_after":)";

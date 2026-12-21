@@ -1441,8 +1441,8 @@ struct TermFilter {
   std::string_view prefix;
   std::string_view regex;
   std::string_view exclude_regex;
-  std::span<const std::string_view> include;
-  std::span<const std::string_view> exclude;
+  ::hpp_proto::optional_indirect_view<Val> include;
+  ::hpp_proto::optional_indirect_view<Val> exclude;
   uint32_t partition = 0;
   uint32_t num_partitions = 0;
 };
@@ -1468,7 +1468,7 @@ struct FieldFacet {
   ::hpp_proto::optional_indirect_view<Val> after;
   SelectionMode selection_mode = SelectionMode::ANY;
   bool missing = false;
-  bool other_count = false;
+  bool sum_other_counts = false;
 };
 struct QueryBucket {
   std::string_view name;
@@ -1537,7 +1537,7 @@ struct FacetResult {                                           // needs Column (
   std::optional<std::int64_t> missing;
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> ops;
   int64_t offset = 0;
-  std::optional<std::int64_t> other_count;
+  std::optional<std::int64_t> sum_other_counts;
   ::hpp_proto::optional_indirect_view<Val> next_after;
 };
 struct Val {                                                   // needs Map,ArrVal,Arr*,Vector,ArrVector,DocList,FacetResult

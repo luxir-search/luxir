@@ -902,7 +902,8 @@ static void partitionEighth(luxir::api::TermFilter& f) { f.partition = 0; f.num_
 static void includeTen(luxir::api::TermFilter& f) {
   static constexpr std::string_view values[] = {"7", "70", "700", "7000", "70000",
                                                 "123", "1234", "12345", "123456", "999999"};
-  f.include = values;
+  static const luxir::api::Val list{luxir::api::ArrStr{.v = values}};
+  f.include = &list;
 }
 LUXIR_BENCHMARK_CAPTURE(BM_Facet, u1m_s_prefix_narrow, nDocs, shape, "all", "short_u1m_s", false, 10, prefixNarrow);
 LUXIR_BENCHMARK_CAPTURE(BM_Facet, u1m_s_prefix_wide,   nDocs, shape, "all", "short_u1m_s", false, 10, prefixWide);
@@ -998,33 +999,33 @@ static void BM_FacetPage(benchmark::State& state, std::string_view domain, std::
 constexpr auto WALK = FacetKeyWalkMode::AUTO;
 constexpr auto COUNT = FacetKeyWalkMode::NEVER;
 // Default order, for the regression check against the counting route.
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_count_desc,      "", "short_u1m_s", "_count desc", "", WALK);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_count_asc,       "", "short_u1m_s", "_count asc", "", WALK);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_desc_count,  "", "short_u1m_s", "_key desc", "", COUNT);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_desc_walk,   "", "short_u1m_s", "_key desc", "", WALK);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_first_count, "", "short_u1m_s", "_key", "", COUNT);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_first_walk,  "", "short_u1m_s", "_key", "", WALK);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_mid_count,   "", "short_u1m_s", "_key", R"("5")", COUNT);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_mid_walk,    "", "short_u1m_s", "_key", R"("5")", WALK);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_last_count,  "", "short_u1m_s", "_key", R"("999899")", COUNT);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_last_walk,   "", "short_u1m_s", "_key", R"("999899")", WALK);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_s_key_first_count, "sparse_u1k_s:*", "short_u1m_s", "_key", "", COUNT);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_s_key_first_walk,  "sparse_u1k_s:*", "short_u1m_s", "_key", "", WALK);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_s_key_mid_count,   "sparse_u1k_s:*", "short_u1m_s", "_key", R"("5")", COUNT);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_s_key_mid_walk,    "sparse_u1k_s:*", "short_u1m_s", "_key", R"("5")", WALK);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_s_key_last_count,  "sparse_u1k_s:*", "short_u1m_s", "_key", R"("999899")", COUNT);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_s_key_last_walk,   "sparse_u1k_s:*", "short_u1m_s", "_key", R"("999899")", WALK);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, bigD_s_key_mid_count,   "short_u10_s:0", "short_u1m_s", "_key", R"("5")", COUNT);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, bigD_s_key_mid_walk,    "short_u10_s:0", "short_u1m_s", "_key", R"("5")", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_count_desc,      "", "short_u1m_s", "count desc", "", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_count_asc,       "", "short_u1m_s", "count asc", "", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_desc_count,  "", "short_u1m_s", "val desc", "", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_desc_walk,   "", "short_u1m_s", "val desc", "", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_first_count, "", "short_u1m_s", "val", "", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_first_walk,  "", "short_u1m_s", "val", "", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_mid_count,   "", "short_u1m_s", "val", R"("5")", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_mid_walk,    "", "short_u1m_s", "val", R"("5")", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_last_count,  "", "short_u1m_s", "val", R"("999899")", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, s_key_last_walk,   "", "short_u1m_s", "val", R"("999899")", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_s_key_first_count, "sparse_u1k_s:*", "short_u1m_s", "val", "", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_s_key_first_walk,  "sparse_u1k_s:*", "short_u1m_s", "val", "", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_s_key_mid_count,   "sparse_u1k_s:*", "short_u1m_s", "val", R"("5")", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_s_key_mid_walk,    "sparse_u1k_s:*", "short_u1m_s", "val", R"("5")", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_s_key_last_count,  "sparse_u1k_s:*", "short_u1m_s", "val", R"("999899")", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_s_key_last_walk,   "sparse_u1k_s:*", "short_u1m_s", "val", R"("999899")", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, bigD_s_key_mid_count,   "short_u10_s:0", "short_u1m_s", "val", R"("5")", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, bigD_s_key_mid_walk,    "short_u10_s:0", "short_u1m_s", "val", R"("5")", WALK);
 // ~10 matching docs: the walk prices itself out and counts.
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, tinyD_s_key_mid_count,  "short_u1m_s:0", "short_u1m_s", "_key", R"("5")", COUNT);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, tinyD_s_key_mid_walk,   "short_u1m_s:0", "short_u1m_s", "_key", R"("5")", WALK);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, i_key_first_count, "", "u10m_i", "_key", "", COUNT);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, i_key_first_walk,  "", "u10m_i", "_key", "", WALK);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, i_key_mid_count,   "", "u10m_i", "_key", "5000000", COUNT);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, i_key_mid_walk,    "", "u10m_i", "_key", "5000000", WALK);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_i_key_mid_count, "sparse_u1k_s:*", "u10m_i", "_key", "5000000", COUNT);
-LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_i_key_mid_walk,  "sparse_u1k_s:*", "u10m_i", "_key", "5000000", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, tinyD_s_key_mid_count,  "short_u1m_s:0", "short_u1m_s", "val", R"("5")", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, tinyD_s_key_mid_walk,   "short_u1m_s:0", "short_u1m_s", "val", R"("5")", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, i_key_first_count, "", "u10m_i", "val", "", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, i_key_first_walk,  "", "u10m_i", "val", "", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, i_key_mid_count,   "", "u10m_i", "val", "5000000", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, i_key_mid_walk,    "", "u10m_i", "val", "5000000", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_i_key_mid_count, "sparse_u1k_s:*", "u10m_i", "val", "5000000", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_i_key_mid_walk,  "sparse_u1k_s:*", "u10m_i", "val", "5000000", WALK);
 // Composite: a 10 x 1M tuple space and a 10 x 10K one, first and middle pages.
 LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, comp_u10_u1m_first, "", "", "", "", WALK,
                         R"([{"field":"u10_i"},{"field":"short_u1m_s"}])");

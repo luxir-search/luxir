@@ -289,13 +289,13 @@ the facet's `limit: 10` returns up to ten categories.
 | `limit` | Maximum returned buckets. Default `5`; `-1` returns all. |
 | `mincount` | Drop buckets below this count. |
 | `missing` | Also return the count of documents with no value in the field. |
-| `sort` | Bucket order: a list of keys, each `_count`, `_key` (the bucket value), or a metric sub-operation name, with `asc` (default) or `desc`. See [Bucket order and paging](#bucket-order-and-paging). Default: count descending. |
+| `sort` | Bucket order: a list of keys, each `count`, `val` (the bucket value), or a metric sub-operation name, with `asc` (default) or `desc`. See [Bucket order and paging](#bucket-order-and-paging). Default: count descending. |
 | `ops` | Per-bucket sub-facets, metrics, or `top_docs` / `fusion` lists. |
 | `selected` | Values that refine the result set and stay visible as buckets. See [Multi-select navigation](#multi-select-navigation). |
 | `selection_mode` | `any` (default) or `all`: match any selected value, or require every one. |
 | `term_filter` | Restricts which values can become buckets; counts stay exact. Numeric, boolean, and date fields accept only `include` and `exclude`. See [Filtering bucket terms](#filtering-bucket-terms). |
-| `after` | Start the page after this bucket value, the previous page's `next_after`. Requires `sort` to begin with `_key`. |
-| `other_count` | Also return `other_count`, the summed counts of the values left off the page. |
+| `after` | Start the page after this bucket value, the previous page's `next_after`. Requires `sort` to begin with `val`. |
+| `sum_other_counts` | Also return `sum_other_counts`, the summed counts of the values left off the page. |
 | `sources` | Bucket by a tuple of fields instead of one field. See [Composite buckets](#composite-buckets). |
 
 By default buckets return in count-descending order, with bucket value
@@ -339,22 +339,22 @@ stored. For fields with multiple representations, see
 
 ### Bucket order and paging
 
-`sort` lists the keys that order the buckets. `_count` is the bucket count,
-`_key` the bucket value, and any other name a metric sub-operation (see
+`sort` lists the keys that order the buckets. `count` is the bucket count,
+`val` the bucket value, and any other name a metric sub-operation (see
 [Expression metrics](#expression-metrics)). Each key may appear once; a later
 key breaks ties of the earlier ones, and value ascending breaks any tie left.
-Values are unique, so keys after `_key` never decide and are ignored.
+Values are unique, so keys after `val` never decide and are ignored.
 Strings order by their indexed bytes, numbers, dates, and booleans by value.
 
 ```json
-{"field": "category_s", "limit": 10, "sort": ["_count asc", "_key desc"]}
+{"field": "category_s", "limit": 10, "sort": ["count asc", "val desc"]}
 ```
 
 The count-descending default can stop reading counts as soon as the page is
 certain; other orders read every counted value. `mincount: 0` zero-count
-buckets compete for the page in any order, so `_count asc` returns them first.
+buckets compete for the page in any order, so `count asc` returns them first.
 
-To walk all values in value order, sort by `_key` and pass the previous
+To walk all values in value order, sort by `val` and pass the previous
 page's `next_after` as `after`. `next_after` is the last bucket of the page,
 as it appears in the buckets, before any `selected` buckets appended after
 the page; it is absent once a page has no ordinary buckets, which ends the
@@ -365,7 +365,7 @@ where it is an indexed term used as given, without analysis (buckets report
 indexed terms, and analyzing one again could move it).
 
 ```json
-{"field": "category_s", "limit": 100, "sort": ["_key"], "after": "classic"}
+{"field": "category_s", "limit": 100, "sort": ["val"], "after": "classic"}
 ```
 
 A page in value order of a string field, or of a numeric, boolean, or date
@@ -376,18 +376,18 @@ match in the result set), not the field's number of values, and a later page
 costs no more than the first. When the result set is so small that most
 values have no match in it, counting the result set is cheaper, and the
 facet switches to it once the walk would cost more. Value-ordered pages with
-`other_count`, with metric sort keys, or over text fields count the whole
+`sum_other_counts`, with metric sort keys, or over text fields count the whole
 result set.
 
 Range and query facets have a fixed bucket order (by bound, and as listed)
 and no `after`; they return every bucket, and `mincount` drops empty ones.
 
-`other_count: true` adds `other_count` to the result: the summed counts of
+`sum_other_counts: true` adds `sum_other_counts` to the result: the summed counts of
 the values that could be buckets but are not on the page. Values that pass
 `term_filter` and `after` count at any count, including those below
 `mincount`, while selected buckets appended after the page are counted as
 other. With `missing`, documents without a value are not part of it. The
-count-descending default skips some shortcuts when `other_count` is set, as
+count-descending default skips some shortcuts when `sum_other_counts` is set, as
 it must read every count.
 
 ### Composite buckets
@@ -420,7 +420,7 @@ descending; `after` then takes `null` for that key.
 the default `mincount` the facet keeps only the page while it reads the
 result set, so memory does not grow with the number of combinations; a
 larger `mincount` counts every combination after `after` first. `sort`,
-`missing`, `selected`, `term_filter`, `other_count`, and distinct counts are
+`missing`, `selected`, `term_filter`, `sum_other_counts`, and distinct counts are
 not supported with `sources`, and calendar intervals are not available (use a
 fixed `interval`, or a range facet with `calendar_gap`). A composite facet
 reads every document of the result set on each page.
@@ -448,8 +448,8 @@ nothing because an `a` term ranked first).
 | `prefix` | Keep terms starting with this prefix. |
 | `regex` | Keep terms matching this regular expression in full, with [regex query](query-reference.md) syntax. |
 | `exclude_regex` | Drop terms matching this regular expression in full. |
-| `include` | Keep only these exact terms. An empty list is unset. |
-| `exclude` | Drop these exact terms. |
+| `include` | Keep only these exact values: one value or an array. An empty array is unset. |
+| `exclude` | Drop these exact values: one value or an array. |
 | `partition`, `num_partitions` | Keep terms whose stable hash modulo `num_partitions` equals `partition`. Requests for partitions `0` to `num_partitions - 1` together return every term exactly once, so a client can page through a very large term set. The hash is 64-bit FNV-1a over the indexed term bytes. |
 
 Every condition that is set must hold. Literals are matched the way the field
@@ -475,8 +475,8 @@ The filter changes only the ordinary buckets:
 - Sub-operations and nested facets run on the buckets that pass.
 
 Numeric, boolean, and date fields accept `include` and `exclude` only; their
-values are strings coerced as the field's query values, such as `"42"` or a
-date string. `term_filter` is rejected on text fields.
+values are coerced like `selected` values, so they take typed values such as
+`[2, 3]`, `true`, or a date string. `term_filter` is rejected on text fields.
 
 ## Expression metrics
 
@@ -601,8 +601,8 @@ Sort a field facet by one of its metrics:
 ```
 
 Field facet `sort` names a sort-capable metric operation of that facet; `asc`
-and `desc` are both supported, and further keys (another metric, `_count`, or
-`_key`) break ties. `percentile_rank` supports metric sorting. A bucket whose
+and `desc` are both supported, and further keys (another metric, `count`, or
+`val`) break ties. `percentile_rank` supports metric sorting. A bucket whose
 metric is missing or failed sorts last either way. See [Limits](#limits) for
 restrictions.
 
@@ -1296,7 +1296,7 @@ primary, the bare field name counts words without needing `__self`.
 
 - Facets cannot yet sort by metrics containing `cardinality` or `percentile`.
 - Metric sort keys are not supported with distinct counts (`count_distinct`
-  or `count_unit: groups`); `_count` and `_key` are.
+  or `count_unit: groups`); `count` and `val` are.
 - Range and query facets have no `sort` or `after`.
 - Composite sources must be single-valued fields with a column; histogram
   sources take a fixed `interval` only.

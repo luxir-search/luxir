@@ -358,7 +358,7 @@ struct NoFacetZeroCounts {
 };
 
 // Feeds a count page's finalizer the keys `accept` keeps, summing their counts
-// for other_count when asked.
+// for sum_other_counts when asked.
 template <typename Finalizer, typename Accept>
 struct FacetPageSink {
   Finalizer& finalizer;
@@ -402,16 +402,16 @@ public:
   FacetCountOrder countOrder;
   // Numeric term_filter and after over INT64 keys; unset keeps every key.
   std::optional<FacetIntKeyFilter> intKeyFilter;
-  // FieldFacet.other_count: report the counts left off the ordinary page.
+  // FieldFacet.sum_other_counts: report the counts left off the ordinary page.
   bool otherCount = false;
 
-  // The default order without other_count: pages may stop counting once the
+  // The default order without sum_other_counts: pages may stop counting once the
   // highest counts are in hand.
   bool pageFloorShortcuts() const {
     return countOrder.countDescending() && !otherCount;
   }
 
-  // A count-only page in key order (the sort begins with `_key`), which the
+  // A count-only page in key order (the sort begins with `val`), which the
   // term dictionaries can produce without counting the domain (FacetKeyWalk).
   // Read once init() has placed the sub-ops.
   bool keyWalkCandidate() const {
@@ -434,7 +434,7 @@ protected:
     for (auto& name : moved) subOps.erase(name);
   }
 
-  // FieldFacet.sort keys: `_count`, `_key`, or a metric sub-operation, each
+  // FieldFacet.sort keys: `count`, `val`, or a metric sub-operation, each
   // at most once.
   void resolveSortKeys() {
     bool metric = false;
@@ -454,11 +454,15 @@ protected:
               + "': duplicate sort key '" + std::string(sort.expr) + "'");
         }
       }
+      if (sort.expr == "_count" || sort.expr == "_key") {
+        throw RequestError("facet '" + std::string(facetName) + "': unknown sort key '"
+            + std::string(sort.expr) + "'; bucket sort keys are count, val, or a metric name");
+      }
       if (decided) continue;
       bool descending = sort.dir == luxir::api::SortSpec_::SortDir::DESC;
       SortKey key{SortKey::METRIC, descending, sort.expr};
-      if (sort.expr == "_count") key.kind = SortKey::COUNT;
-      else if (sort.expr == "_key") key.kind = SortKey::KEY;
+      if (sort.expr == "count") key.kind = SortKey::COUNT;
+      else if (sort.expr == "val") key.kind = SortKey::KEY;
       metric |= key.kind == SortKey::METRIC;
       sortKeys.push_back(key);
       decided = key.kind == SortKey::KEY;
@@ -507,7 +511,7 @@ protected:
 public:
   void init() override {
     FacetReq::init();
-    otherCount = fieldFacet.other_count;
+    otherCount = fieldFacet.sum_other_counts;
     resolveSortKeys();
     if (countDistinct != nullptr) {
       // Distinct counting feeds result children with ordinary bucket document
@@ -714,7 +718,7 @@ public:
 
     // Selects a count page in the facet's order: enumerate(sink) adds every
     // counted key, and keys the facet's INT64 key filter refuses never reach
-    // the page or other_count, which is set when the facet asks for it.
+    // the page or sum_other_counts, which is set when the facet asks for it.
     template <typename Enumerate, typename Lookup>
     auto finishCountBuckets(Enumerate&& enumerate,
                             std::span<const std::optional<int64_t>> pins, Lookup&& count,
@@ -753,7 +757,7 @@ public:
       fieldOp().emitFieldBuckets(out, emitted, op.req.lastResponse->mr);
       fieldOp().setNextAfter(out, finalized, op.req.lastResponse->mr);
       if (fieldOp().missing) out.missing = missing;
-      out.other_count = other;
+      out.sum_other_counts = other;
       using ChildKey = std::conditional_t<std::is_same_v<Label, std::string>, std::string_view, Label>;
       auto buckets = selectedBuckets<ChildKey>(finalized,
           [&](size_t i) -> ChildKey { return emitted[i].first; },
@@ -925,7 +929,7 @@ public:
         });
       }
       auto finalized = finalizer.finish();
-      if (countOther) facetResultProto.other_count = total - facetPageCount(finalized);
+      if (countOther) facetResultProto.sum_other_counts = total - facetPageCount(finalized);
       mergePinnedBuckets<int64_t, InlinePayload>(finalized, pinKeys, pinValues);
 
       // Resolve labels only for selected buckets. Owning strings, if needed,
@@ -2092,7 +2096,7 @@ public:
           ? finalizeCountFieldBuckets(std::move(candidates), minCount, 0, limit)
           : finalizeFieldBuckets(std::move(candidates), minCount, 0, limit,
                 CountKeyBucketOrder<std::less<std::string>>{thisOp().countOrder, {}});
-      if (thisOp().otherCount) facetResultProto.other_count = total - facetPageCount(finalized);
+      if (thisOp().otherCount) facetResultProto.sum_other_counts = total - facetPageCount(finalized);
       mergePinnedBuckets<std::string, std::monostate>(finalized, pins, pinValues);
       std::vector<std::pair<std::string, int64_t>> countVec;
       countVec.reserve(finalized.size());

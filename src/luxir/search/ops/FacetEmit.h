@@ -209,7 +209,7 @@ inline constexpr auto countFieldBucketOrder =
     };
 
 // A field facet order made of count and bucket-value keys only (FieldFacet.sort
-// with `_count` and `_key`). Keys are unique, so a value key ends the order.
+// with `count` and `val`). Keys are unique, so a value key ends the order.
 struct FacetCountOrder {
   int8_t count = -1;          // -1 descending, 1 ascending, 0 value only
   bool keyDescending = false;

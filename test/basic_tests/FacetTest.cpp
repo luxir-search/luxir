@@ -4194,8 +4194,8 @@ TEST_F(FacetTest, unsupportedFacetOptionsRejected) {
     }, "unknown sort field 'avg'"},
     {"int_duplicate_sort", [](LocalReq& req) {
       auto& facet = req.facet("f", "foo_i");
-      qb::sort(facet, "_key", qb::ASC);
-      qb::sort(facet, "_key", qb::DESC);
+      qb::sort(facet, "val", qb::ASC);
+      qb::sort(facet, "val", qb::DESC);
     }, "duplicate sort key"},
     {"int_noninline_sort", [](LocalReq& req) {
       auto& facet = req.facet("f", "foo_i");
@@ -4222,8 +4222,8 @@ TEST_F(FacetTest, unsupportedFacetOptionsRejected) {
     }, "unknown sort field"},
     {"string_duplicate_sort", [](LocalReq& req) {
       auto& facet = req.facet("f", "cat_s");
-      qb::sort(facet, "_key", qb::ASC);
-      qb::sort(facet, "_key", qb::DESC);
+      qb::sort(facet, "val", qb::ASC);
+      qb::sort(facet, "val", qb::DESC);
     }, "duplicate sort key"},
     // A _sc field is column-stored with no term dictionary, so there are no
     // ordinals to count. This used to reach StrFacetOp and crash there.

@@ -164,7 +164,7 @@ TEST_F(FlattenedFieldTest, keyPathFacets) {
                              R"("root":{"field_facet":{"field":"labels","limit":2,"missing":true}},)"
                              R"("pre":{"field_facet":{"field":"labels.app","term_filter":{"prefix":"w"}}},)"
                              R"("inc":{"field_facet":{"field":"labels.app","term_filter":{"include":["db","dev"]}}},)"
-                             R"("page":{"field_facet":{"field":"labels.app","sort":["_key"],"after":"db"}}})");
+                             R"("page":{"field_facet":{"field":"labels.app","sort":["val"],"after":"db"}}})");
   ASSERT_TRUE(request->ok()) << request->errorMsg();
   using M = std::map<std::string, int64_t>;
   EXPECT_EQ((M{{"web", 2}, {"db", 1}}), buckets(*request, "app"));

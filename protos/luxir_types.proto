@@ -1179,8 +1179,9 @@ enum SelectionMode {
 // it is not the same as adding a filter to the search. Terms are tested as
 // indexed: prefix, regex, include, and exclude values are normalized the way
 // the field normalizes query text, and ID fields use them verbatim.
-// INT/DATE/FLOAT/DOUBLE fields accept only include and exclude, whose values
-// are coerced as the field's query values (a DATE value may be a date string).
+// INT/DATE/FLOAT/DOUBLE fields accept only include and exclude. include and
+// exclude take a scalar or an array, coerced as FieldFacet.selected values (a
+// number for a numeric field, a date string or number for a DATE field).
 message TermFilter {
   // Keeps terms starting with this prefix. Empty = unset.
   string prefix = 1;
@@ -1192,12 +1193,12 @@ message TermFilter {
   // Drops terms matching this regular expression in full. Empty = unset.
   string exclude_regex = 3;
 
-  // Keeps only these exact terms. An empty list is unset, so it cannot be used
-  // to match nothing.
-  repeated string include = 4;
+  // Keeps only these exact values. An empty array is unset, so it cannot be
+  // used to match nothing. Null is an error.
+  Val include = 4;
 
-  // Drops these exact terms.
-  repeated string exclude = 5;
+  // Drops these exact values. Null is an error.
+  Val exclude = 5;
 
   // Keeps terms whose stable hash (64-bit FNV-1a of the indexed term bytes)
   // modulo num_partitions equals partition, so num_partitions requests with
@@ -1228,8 +1229,8 @@ message FieldFacet {
   optional int64 mincount = 3;
   bool missing = 4; // Return the count without a value, in the chosen count unit.
 
-  // Order of the ordinary buckets. Each key's expr is `_count` (the bucket
-  // count), `_key` (the bucket value), or the name of a metric sub-operation;
+  // Order of the ordinary buckets. Each key's expr is `count` (the bucket
+  // count), `val` (the bucket value), or the name of a metric sub-operation;
   // dir DESC sorts descending, otherwise ascending. Later keys break ties, and
   // the bucket value ascending breaks any tie left. A key may appear once.
   // Unset sorts by count descending, then bucket value ascending. Strings
@@ -1259,14 +1260,14 @@ message FieldFacet {
   TermFilter term_filter = 11;
 
   // Starts the ordinary page after this bucket value, for paging in value
-  // order: requires sort to begin with `_key`, and keeps only values after it
+  // order: requires sort to begin with `val`, and keeps only values after it
   // in that key's direction. Pass the previous page's FacetResult.next_after.
   // Coerced as a selected value, except on a TEXT field, where it is an
   // indexed term taken as given (no analysis). The value need not exist.
   Val after = 12;
 
-  // Return FacetResult.other_count.
-  bool other_count = 13;
+  // Return FacetResult.sum_other_counts.
+  bool sum_other_counts = 13;
 
   // A composite facet when set, and `field` must then be empty: each bucket
   // is a tuple of the sources' keys, one per source, and bucket_ids holds one
@@ -1274,7 +1275,7 @@ message FieldFacet {
   // in its own direction; `after` is a whole tuple (an array, null for a
   // missing component) and the page holds the tuples after it. limit,
   // mincount (positive), and ops apply to the tuple buckets; sort, missing,
-  // selected, term_filter, other_count, and distinct counts are unsupported.
+  // selected, term_filter, sum_other_counts, and distinct counts are unsupported.
   repeated CompositeSource sources = 14;
 }
 
@@ -1584,11 +1585,11 @@ message FacetResult {
   optional int64 missing = 4; // the number of documents that do not have this field
   map<string, Val> ops = 22;  // sub-operation results performed per bucket, like a sub-facet or statistics.
   int64 offset = 6;
-  // With FieldFacet.other_count: the summed counts of the values that could be
+  // With FieldFacet.sum_other_counts: the summed counts of the values that could be
   // ordinary buckets (passing term_filter and after, at any count) but are not
   // on the ordinary page. Selected buckets appended after the page count here.
-  optional int64 other_count = 7;
-  // When FieldFacet.sort begins with `_key`: the last ordinary bucket's value
+  optional int64 sum_other_counts = 7;
+  // When FieldFacet.sort begins with `val`: the last ordinary bucket's value
   // as in bucket_ids, to pass as the next page's FieldFacet.after. Selected
   // buckets appended after the page do not count. Unset when the ordinary page
   // is empty, which ends the walk.

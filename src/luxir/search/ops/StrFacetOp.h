@@ -384,7 +384,7 @@ public:
         if (resolvedTermFilter && !resolvedTermFilter->ranges().empty()) {
           // bindOrdinals runs before init() resolves the sort keys.
           auto ranges = resolvedTermFilter->ranges();
-          bool descending = !fieldFacet.sort.empty() && fieldFacet.sort[0].expr == "_key"
+          bool descending = !fieldFacet.sort.empty() && fieldFacet.sort[0].expr == "val"
               && fieldFacet.sort[0].dir == luxir::api::SortSpec_::SortDir::DESC;
           if (!descending) {
             walkFrom = std::string(lookup.ordToStr(ranges.front().lo));
@@ -393,8 +393,8 @@ public:
           }
         }
         // With limit 0 there are no ordinary buckets for it to choose, but
-        // other_count still counts only the terms it keeps.
-        if (resolvedTermFilter && (limit != 0 || fieldFacet.other_count)) {
+        // sum_other_counts still counts only the terms it keeps.
+        if (resolvedTermFilter && (limit != 0 || fieldFacet.sum_other_counts)) {
           termFilter = &*resolvedTermFilter;
         }
       }
@@ -462,7 +462,7 @@ public:
     Order order;
     // The default order, whose floor test below is spelled out.
     bool countDescending;
-    // other_count: every ord is tested and summed, so none skips past the
+    // sum_other_counts: every ord is tested and summed, so none skips past the
     // floor; total is the sum of the counts that passed term_filter.
     bool countOther;
     int64_t total = 0;
@@ -510,7 +510,7 @@ public:
       if (counted < paddingTarget || padAlways) countedOrds.push_back(ord);
       counted++;
       finalizer.add({ord, count, {}});
-      // other_count and always-padded pages see every ord, so they never
+      // sum_other_counts and always-padded pages see every ord, so they never
       // skip past the floor.
       if (countOther || padAlways) return;
       if (const auto* worst = finalizer.worst()) {
@@ -618,7 +618,7 @@ public:
       return op.finishPage(std::move(page), pinCounts);
     }
 
-    // other_count once finish() has run: the counts the filter kept, less the
+    // sum_other_counts once finish() has run: the counts the filter kept, less the
     // ordinary page. `total` replaces the summed counts when the caller knows
     // them without visiting every ord.
     std::optional<int64_t> other(std::optional<int64_t> knownTotal = std::nullopt) const {
@@ -1612,7 +1612,7 @@ public:
         }
         // Collect nonzero counts first. Explicit mincount=0 pads zero-count
         // buckets after sorting/truncating the competitive nonzero buckets.
-        // other_count sums counts below mincount too; the page drops them.
+        // sum_other_counts sums counts below mincount too; the page drops them.
         auto min = thisOp().otherCount ? 1 : std::max<int64_t>(thisOp().minCount, 1);
         bool shortcuts = thisOp().pageFloorShortcuts();
 
@@ -2370,7 +2370,7 @@ public:
     if (inputDomain != nullptr || bucketDomain != nullptr || needsStructuralScope) return nullptr;
     if (countDistinct != nullptr || context.stringColumn == nullptr || ordMap == nullptr
         || !subOps.empty() || !inlineSubOps.empty() || !fieldFacet.sort.empty()
-        || fieldFacet.other_count) {
+        || fieldFacet.sum_other_counts) {
       return nullptr;
     }
     for (const auto& bucket : context.stringColumn->buckets) {

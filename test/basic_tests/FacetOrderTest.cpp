@@ -50,7 +50,7 @@ std::string label(const api::Column& ids, size_t i) {
 
 }  // namespace
 
-// FieldFacet.sort by `_count` and `_key`, `after` paging, other_count, and
+// FieldFacet.sort by `count` and `val`, `after` paging, sum_other_counts, and
 // numeric term_filter lists, over string, integer, and text fields.
 class FacetOrderTest : public LuxirTest {
 protected:
@@ -122,7 +122,7 @@ protected:
     for (size_t i = 0; i < facetResult.counts.size(); i++) {
       result.buckets.emplace_back(label(*facetResult.bucket_ids, i), facetResult.counts[i]);
     }
-    result.other = facetResult.other_count;
+    result.other = facetResult.sum_other_counts;
     if (facetResult.next_after) result.next = text(*facetResult.next_after);
     for (const auto& [name, values] : facetResult.ops) {
       if (name != "top") continue;
@@ -162,27 +162,27 @@ TEST_F(FacetOrderTest, countAndKeyOrders) {
                     FacetCounterMode::SPAN_GLOBAL}) {
     forcedFacetCounterMode = mode;
     SCOPED_TRACE((int)mode);
-    expectAll(R"("limit":3,"sort":["_count asc"])", {{"d", 1}, {"e", 2}, {"b", 3}});
-    expectAll(R"("limit":2,"sort":["_count asc","_key desc"])", {{"d", 1}, {"e", 2}});
-    expectAll(R"("limit":3,"sort":["_count desc","_key desc"])", {{"a", 5}, {"c", 3}, {"b", 3}});
-    expectAll(R"("limit":2,"sort":["_key asc"])", {{"a", 5}, {"b", 3}});
-    expectAll(R"("limit":2,"sort":["_key desc","_count asc"])", {{"e", 2}, {"d", 1}});
-    expectAll(R"("limit":2,"sort":["_count desc"])", {{"a", 5}, {"b", 3}});
+    expectAll(R"("limit":3,"sort":["count asc"])", {{"d", 1}, {"e", 2}, {"b", 3}});
+    expectAll(R"("limit":2,"sort":["count asc","val desc"])", {{"d", 1}, {"e", 2}});
+    expectAll(R"("limit":3,"sort":["count desc","val desc"])", {{"a", 5}, {"c", 3}, {"b", 3}});
+    expectAll(R"("limit":2,"sort":["val asc"])", {{"a", 5}, {"b", 3}});
+    expectAll(R"("limit":2,"sort":["val desc","count asc"])", {{"e", 2}, {"d", 1}});
+    expectAll(R"("limit":2,"sort":["count desc"])", {{"a", 5}, {"b", 3}});
   }
 }
 
 TEST_F(FacetOrderTest, afterPagesInKeyOrder) {
   for (std::string field : {"cat_s", "body_t"}) {
     auto base = R"({"field":")" + field + R"(",)";
-    EXPECT_EQ((Buckets{{"c", 3}, {"d", 1}}), ok(base + R"("limit":2,"sort":["_key asc"],"after":"b"})"));
-    EXPECT_EQ((Buckets{{"c", 3}, {"b", 3}}), ok(base + R"("limit":2,"sort":["_key desc"],"after":"d"})"));
+    EXPECT_EQ((Buckets{{"c", 3}, {"d", 1}}), ok(base + R"("limit":2,"sort":["val asc"],"after":"b"})"));
+    EXPECT_EQ((Buckets{{"c", 3}, {"b", 3}}), ok(base + R"("limit":2,"sort":["val desc"],"after":"d"})"));
     // A start that is not a value: the page resumes after it.
-    EXPECT_EQ((Buckets{{"c", 3}}), ok(base + R"("limit":1,"sort":["_key"],"after":"bb"})"));
-    EXPECT_TRUE(ok(base + R"("sort":["_key"],"after":"e"})").empty());
+    EXPECT_EQ((Buckets{{"c", 3}}), ok(base + R"("limit":1,"sort":["val"],"after":"bb"})"));
+    EXPECT_TRUE(ok(base + R"("sort":["val"],"after":"e"})").empty());
   }
-  EXPECT_EQ((Buckets{{"4", 1}}), ok(R"({"field":"n_i","limit":1,"sort":["_key"],"after":3})"));
-  EXPECT_EQ((Buckets{{"2", 3}}), ok(R"({"field":"n_i","limit":1,"sort":["_key desc"],"after":3})"));
-  EXPECT_NE(std::string::npos, run(R"({"field":"cat_s","after":"b"})").error.find("requires sort to begin with _key"));
+  EXPECT_EQ((Buckets{{"4", 1}}), ok(R"({"field":"n_i","limit":1,"sort":["val"],"after":3})"));
+  EXPECT_EQ((Buckets{{"2", 3}}), ok(R"({"field":"n_i","limit":1,"sort":["val desc"],"after":3})"));
+  EXPECT_NE(std::string::npos, run(R"({"field":"cat_s","after":"b"})").error.find("requires sort to begin with val"));
 }
 
 // Following next_after visits every ordinary bucket once and ends, even with
@@ -204,29 +204,29 @@ TEST_F(FacetOrderTest, nextAfterWalksEveryBucket) {
   for (std::string dir : {"asc", "desc"}) {
     SCOPED_TRACE(dir);
     // d / 4 is appended to the pages that do not hold it: 4 pages of 2.
-    auto strings = walk(R"({"field":"cat_s","limit":2,"selected":"d","sort":["_key )" + dir + "\"]", true);
+    auto strings = walk(R"({"field":"cat_s","limit":2,"selected":"d","sort":["val )" + dir + "\"]", true);
     EXPECT_EQ((std::map<std::string, int>{{"a", 1}, {"b", 1}, {"c", 1}, {"d", 4}, {"e", 1}}), strings);
-    auto ints = walk(R"({"field":"n_i","limit":2,"selected":4,"sort":["_key )" + dir + "\"]", false);
+    auto ints = walk(R"({"field":"n_i","limit":2,"selected":4,"sort":["val )" + dir + "\"]", false);
     EXPECT_EQ((std::map<std::string, int>{{"1", 1}, {"2", 1}, {"3", 1}, {"4", 4}, {"5", 1}}), ints);
   }
   // A text after is not analyzed again: b, sent back, is not read as c.
   EXPECT_EQ((std::map<std::string, int>{{"b", 1}, {"c", 1}, {"d", 1}, {"e", 1}}),
-            walk(R"({"field":"mapped_t","limit":1,"sort":["_key"])", true));
+            walk(R"({"field":"mapped_t","limit":1,"sort":["val"])", true));
   // Only a sort that begins with the value pages.
   EXPECT_FALSE(run(R"({"field":"cat_s","limit":2})").next.has_value());
-  EXPECT_EQ(std::optional<std::string>("b"), run(R"({"field":"cat_s","limit":2,"sort":["_key","_count"]})").next);
+  EXPECT_EQ(std::optional<std::string>("b"), run(R"({"field":"cat_s","limit":2,"sort":["val","count"]})").next);
 }
 
 TEST_F(FacetOrderTest, zeroCountsInOtherOrders) {
   // v_i:2 matches one document each of a, b, and c.
   auto page = [&](const std::string& body) { return ok(R"({"field":"cat_s","mincount":0,)" + body + "}", "v_i:2"); };
-  EXPECT_EQ((Buckets{{"d", 0}, {"e", 0}}), page(R"("limit":2,"sort":["_count asc"])"));
-  EXPECT_EQ((Buckets{{"e", 0}, {"d", 0}}), page(R"("limit":2,"sort":["_count asc","_key desc"])"));
-  EXPECT_EQ((Buckets{{"e", 0}, {"d", 0}}), page(R"("limit":2,"sort":["_key desc"])"));
-  EXPECT_EQ((Buckets{{"a", 1}, {"b", 1}}), page(R"("limit":2,"sort":["_key"])"));
+  EXPECT_EQ((Buckets{{"d", 0}, {"e", 0}}), page(R"("limit":2,"sort":["count asc"])"));
+  EXPECT_EQ((Buckets{{"e", 0}, {"d", 0}}), page(R"("limit":2,"sort":["count asc","val desc"])"));
+  EXPECT_EQ((Buckets{{"e", 0}, {"d", 0}}), page(R"("limit":2,"sort":["val desc"])"));
+  EXPECT_EQ((Buckets{{"a", 1}, {"b", 1}}), page(R"("limit":2,"sort":["val"])"));
   EXPECT_EQ((Buckets{{"d", 0}, {"c", 1}}),
-            page(R"("limit":2,"sort":["_key desc"],"term_filter":{"exclude":["e"]})"));
-  EXPECT_EQ((Buckets{{"d", 0}, {"e", 0}}), page(R"("limit":2,"sort":["_key"],"after":"c")"));
+            page(R"("limit":2,"sort":["val desc"],"term_filter":{"exclude":["e"]})"));
+  EXPECT_EQ((Buckets{{"d", 0}, {"e", 0}}), page(R"("limit":2,"sort":["val"],"after":"c")"));
 }
 
 // Zero-count buckets join a page whose sub-ops are collected inline (a
@@ -240,14 +240,14 @@ TEST_F(FacetOrderTest, zeroCountsWithInlineMetrics) {
       return run(R"({"field":")" + field + R"(","mincount":0,)" + body + "}", "v_i:2");
     };
     auto top = R"j("ops":{"top":"max(v_i)"})j";
-    auto result = page(R"("limit":2,"sort":["_count asc","top desc"],)" + std::string(top));
+    auto result = page(R"("limit":2,"sort":["count asc","top desc"],)" + std::string(top));
     EXPECT_EQ((Buckets{{"d", 0}, {"e", 0}}), result.buckets);
     EXPECT_EQ((std::vector<std::string>{"null", "null"}), result.top);
     result = page(R"("limit":10,"sort":["top desc"],)" + std::string(top));
     EXPECT_EQ((Buckets{{"a", 1}, {"b", 1}, {"c", 1}, {"d", 0}, {"e", 0}}), result.buckets);
     EXPECT_EQ((std::vector<std::string>{"2", "2", "2", "null", "null"}), result.top);
     EXPECT_EQ((Buckets{{"c", 1}, {"b", 1}, {"a", 1}, {"e", 0}, {"d", 0}}),
-              page(R"("limit":10,"sort":["top asc","_key desc"],)" + std::string(top)).buckets);
+              page(R"("limit":10,"sort":["top asc","val desc"],)" + std::string(top)).buckets);
     EXPECT_EQ((Buckets{{"a", 1}, {"b", 1}, {"c", 1}, {"d", 0}, {"e", 0}}),
               page(R"("limit":-1,)" + std::string(top)).buckets);
     EXPECT_EQ((Buckets{{"a", 1}, {"b", 1}, {"c", 1}, {"d", 0}, {"e", 0}}),
@@ -265,7 +265,7 @@ TEST_F(FacetOrderTest, zeroCountsWithInlineMetrics) {
             ok(R"j({"field":"cat_s","mincount":0,"limit":10,"sort":["top desc"],"ops":{"top":"max(v_i)"},
                    "term_filter":{"exclude":["e"]}})j", "v_i:2"));
   EXPECT_EQ((Buckets{{"d", 0}, {"e", 0}}),
-            ok(R"j({"field":"body_t","mincount":0,"limit":-1,"sort":["_key"],"after":"c",
+            ok(R"j({"field":"body_t","mincount":0,"limit":-1,"sort":["val"],"after":"c",
                    "ops":{"top":"max(v_i)"}})j", "v_i:2"));
 }
 
@@ -282,41 +282,41 @@ TEST_F(FacetOrderTest, zeroCountsOfSegmentsOutsideTheDomain) {
   for (auto mode : {FacetKeyWalkMode::NEVER, FacetKeyWalkMode::ALWAYS}) {
     SCOPED_TRACE((int)mode);
     forcedFacetKeyWalk = mode;
-    EXPECT_EQ((Buckets{{"e", 0}, {"f", 0}}), page(R"("limit":2,"sort":["_key"],"after":"d")", "v_i:4"));
-    EXPECT_EQ((Buckets{{"f", 0}, {"e", 0}}), page(R"("limit":2,"sort":["_key desc"])", "v_i:4"));
+    EXPECT_EQ((Buckets{{"e", 0}, {"f", 0}}), page(R"("limit":2,"sort":["val"],"after":"d")", "v_i:4"));
+    EXPECT_EQ((Buckets{{"f", 0}, {"e", 0}}), page(R"("limit":2,"sort":["val desc"])", "v_i:4"));
   }
   // A domain that misses every segment.
   forcedFacetKeyWalk = FacetKeyWalkMode::NEVER;
-  auto counted = page(R"("limit":3,"sort":["_key"])", "v_i:99");
+  auto counted = page(R"("limit":3,"sort":["val"])", "v_i:99");
   forcedFacetKeyWalk = FacetKeyWalkMode::ALWAYS;
-  EXPECT_EQ(counted, page(R"("limit":3,"sort":["_key"])", "v_i:99"));
+  EXPECT_EQ(counted, page(R"("limit":3,"sort":["val"])", "v_i:99"));
 }
 
 TEST_F(FacetOrderTest, otherCount) {
   // 14 values in all, minus the page.
   for (std::string field : {"cat_s", "n_i", "body_t"}) {
     SCOPED_TRACE(field);
-    auto base = R"({"field":")" + field + R"(","other_count":true)";
+    auto base = R"({"field":")" + field + R"(","sum_other_counts":true)";
     EXPECT_EQ(std::optional<int64_t>(6), run(base + R"(,"limit":2})").other);
-    EXPECT_EQ(std::optional<int64_t>(13), run(base + R"(,"limit":1,"sort":["_count asc"]})").other);
+    EXPECT_EQ(std::optional<int64_t>(13), run(base + R"(,"limit":1,"sort":["count asc"]})").other);
     EXPECT_EQ(std::optional<int64_t>(0), run(base + R"(,"limit":-1})").other);
     // Values below mincount are not on the page, so they count as other.
     EXPECT_EQ(std::optional<int64_t>(3), run(base + R"(,"limit":5,"mincount":3})").other);
     // after: only d=1 and e=2 can be buckets.
     std::string after = field == "n_i" ? "3" : "\"c\"";
     EXPECT_EQ(std::optional<int64_t>(2),
-              run(base + R"(,"limit":1,"sort":["_key"],"after":)" + after + "}").other);
+              run(base + R"(,"limit":1,"sort":["val"],"after":)" + after + "}").other);
   }
   EXPECT_FALSE(run(R"({"field":"cat_s","limit":2})").other.has_value());
   // v_i:0 matches one document of each value.
-  EXPECT_EQ(std::optional<int64_t>(4), run(R"({"field":"cat_s","limit":1,"other_count":true})", "v_i:0").other);
+  EXPECT_EQ(std::optional<int64_t>(4), run(R"({"field":"cat_s","limit":1,"sum_other_counts":true})", "v_i:0").other);
   // term_filter: only kept terms count.
   EXPECT_EQ(std::optional<int64_t>(3),
-            run(R"({"field":"cat_s","limit":1,"other_count":true,"term_filter":{"exclude":["a","b"]}})").other);
+            run(R"({"field":"cat_s","limit":1,"sum_other_counts":true,"term_filter":{"exclude":["a","b"]}})").other);
   EXPECT_EQ(std::optional<int64_t>(5),
-            run(R"({"field":"cat_s","limit":0,"other_count":true,"term_filter":{"prefix":"a"}})").other);
+            run(R"({"field":"cat_s","limit":0,"sum_other_counts":true,"term_filter":{"prefix":"a"}})").other);
   EXPECT_EQ(std::optional<int64_t>(3),
-            run(R"({"field":"n_i","limit":1,"other_count":true,"term_filter":{"include":["2","3"]}})").other);
+            run(R"({"field":"n_i","limit":1,"sum_other_counts":true,"term_filter":{"include":["2","3"]}})").other);
 }
 
 TEST_F(FacetOrderTest, otherCountAcrossStrategies) {
@@ -325,7 +325,7 @@ TEST_F(FacetOrderTest, otherCountAcrossStrategies) {
                         FieldFacetStrategy::COLUMN_DOMAIN}) {
     forcedFieldFacetStrategy = strategy;
     SCOPED_TRACE((int)strategy);
-    auto result = run(R"({"field":"cat_s","limit":2,"other_count":true})");
+    auto result = run(R"({"field":"cat_s","limit":2,"sum_other_counts":true})");
     EXPECT_EQ((Buckets{{"a", 5}, {"b", 3}}), result.buckets);
     EXPECT_EQ(std::optional<int64_t>(6), result.other);
   }
@@ -333,39 +333,53 @@ TEST_F(FacetOrderTest, otherCountAcrossStrategies) {
 
 TEST_F(FacetOrderTest, metricSortWithCountTieBreak) {
   // max(v_i): a=4, b=2, c=2, d=0, e=1. b and c tie on it and on count.
-  auto body = R"j("limit":3,"sort":["top desc","_count asc"],"other_count":true,
+  auto body = R"j("limit":3,"sort":["top desc","count asc"],"sum_other_counts":true,
                  "ops":{"top":"max(v_i)"})j";
   EXPECT_EQ((Buckets{{"a", 5}, {"b", 3}, {"c", 3}}), ok(R"({"field":"cat_s",)" + std::string(body) + "}"));
   EXPECT_EQ(std::optional<int64_t>(3), run(R"({"field":"n_i",)" + std::string(body) + "}").other);
   EXPECT_NE(std::string::npos,
-            run(R"({"field":"cat_s","sort":["_count","_count desc"]})").error.find("duplicate sort key"));
+            run(R"({"field":"cat_s","sort":["count","count desc"]})").error.find("duplicate sort key"));
+  // The old spellings are not metric names.
+  for (std::string key : {"_count", "_key"}) {
+    auto error = run(R"({"field":"cat_s","sort":[")" + key + R"j("],"ops":{"top":"max(v_i)"}})j").error;
+    EXPECT_NE(std::string::npos, error.find("unknown sort key '" + key + "'")) << error;
+  }
 }
 
 TEST_F(FacetOrderTest, numericTermFilter) {
   EXPECT_EQ((Buckets{{"3", 3}, {"5", 2}}),
+            ok(R"({"field":"n_i","term_filter":{"include":[3,5,9]}})"));
+  EXPECT_EQ((Buckets{{"3", 3}, {"5", 2}}),
             ok(R"({"field":"n_i","term_filter":{"include":["3","5","9"]}})"));
   EXPECT_EQ((Buckets{{"2", 3}, {"3", 3}}),
-            ok(R"({"field":"n_i","limit":2,"term_filter":{"exclude":["1"]}})"));
+            ok(R"({"field":"n_i","limit":2,"term_filter":{"exclude":1}})"));
+  // An empty include is unset; one that coerces to no indexed value keeps nothing.
+  EXPECT_EQ((Buckets{{"1", 5}}), ok(R"({"field":"n_i","limit":1,"term_filter":{"include":[]}})"));
+  EXPECT_TRUE(ok(R"({"field":"n_i","term_filter":{"include":[9]}})").empty());
   // With an inline metric sort the filter still picks the buckets.
   EXPECT_EQ((Buckets{{"2", 3}}),
             ok(R"j({"field":"n_i","limit":1,"sort":["top desc"],"ops":{"top":"max(v_i)"},
-                   "term_filter":{"include":["2","4"]}})j"));
+                   "term_filter":{"include":[2,4]}})j"));
   EXPECT_NE(std::string::npos,
             run(R"({"field":"n_i","term_filter":{"prefix":"1"}})").error.find("only include and exclude"));
   EXPECT_FALSE(run(R"({"field":"n_i","term_filter":{"include":["x"]}})").error.empty());
+  auto error = run(R"({"field":"n_i","term_filter":{"exclude":[1,null]}})").error;
+  EXPECT_NE(std::string::npos, error.find("must not be null")) << error;
+  // A string field takes one value as well as a list.
+  EXPECT_EQ((Buckets{{"b", 3}}), ok(R"({"field":"cat_s","limit":1,"term_filter":{"exclude":"a"}})"));
 }
 
 TEST_F(FacetOrderTest, afterOutsideTheField) {
   // A text field takes an indexed term as given, so it must be a string.
-  auto error = run(R"({"field":"body_t","sort":["_key"],"after":3})").error;
+  auto error = run(R"({"field":"body_t","sort":["val"],"after":3})").error;
   EXPECT_NE(std::string::npos, error.find("must be a string")) << error;
-  EXPECT_EQ((Buckets{{"a", 5}}), ok(R"({"field":"body_t","limit":1,"sort":["_key"],"after":"!!"})"));
-  EXPECT_FALSE(run(R"({"field":"n_i","sort":["_key"],"after":"x"})").error.empty());
+  EXPECT_EQ((Buckets{{"a", 5}}), ok(R"({"field":"body_t","limit":1,"sort":["val"],"after":"!!"})"));
+  EXPECT_FALSE(run(R"({"field":"n_i","sort":["val"],"after":"x"})").error.empty());
   // A start past the last value pages to an empty page.
-  EXPECT_TRUE(ok(R"({"field":"cat_s","sort":["_key"],"after":"zz"})").empty());
-  EXPECT_TRUE(ok(R"({"field":"cat_s","sort":["_key desc"],"after":"a"})").empty());
-  EXPECT_TRUE(ok(R"({"field":"n_i","sort":["_key"],"after":5})").empty());
-  EXPECT_TRUE(ok(R"({"field":"n_i","sort":["_key desc"],"after":1})").empty());
+  EXPECT_TRUE(ok(R"({"field":"cat_s","sort":["val"],"after":"zz"})").empty());
+  EXPECT_TRUE(ok(R"({"field":"cat_s","sort":["val desc"],"after":"a"})").empty());
+  EXPECT_TRUE(ok(R"({"field":"n_i","sort":["val"],"after":5})").empty());
+  EXPECT_TRUE(ok(R"({"field":"n_i","sort":["val desc"],"after":1})").empty());
 }
 
 TEST_F(FacetOrderTest, keyWalkMatchesCounting) {
@@ -374,20 +388,20 @@ TEST_F(FacetOrderTest, keyWalkMatchesCounting) {
   // low-cardinality facet on the inline route).
   struct Case { std::string body; std::string query; bool walks = true; };
   const std::vector<Case> cases{
-      {R"("limit":2,"sort":["_key"])", ""},
-      {R"("limit":2,"sort":["_key desc"],"missing":true)", ""},
-      {R"("limit":3,"sort":["_key"],"mincount":3)", ""},
-      {R"("limit":2,"sort":["_key desc"],"mincount":2,"after":"e")", ""},
-      {R"("limit":2,"sort":["_key"],"after":"b")", "v_i:[1 TO 3]"},
-      {R"("limit":2,"sort":["_key desc"],"after":"e","missing":true)", "v_i:0"},
-      {R"("limit":2,"sort":["_key"],"term_filter":{"exclude":["b"]})", ""},
-      {R"j("limit":2,"sort":["_key"],"ops":{"top":"max(v_i)"})j", "v_i:[1 TO 3]", false},
-      {R"j("limit":2,"sort":["_key"],"ops":{"inner":{"field_facet":{"field":"v_i"}}})j", "v_i:[1 TO 3]"},
+      {R"("limit":2,"sort":["val"])", ""},
+      {R"("limit":2,"sort":["val desc"],"missing":true)", ""},
+      {R"("limit":3,"sort":["val"],"mincount":3)", ""},
+      {R"("limit":2,"sort":["val desc"],"mincount":2,"after":"e")", ""},
+      {R"("limit":2,"sort":["val"],"after":"b")", "v_i:[1 TO 3]"},
+      {R"("limit":2,"sort":["val desc"],"after":"e","missing":true)", "v_i:0"},
+      {R"("limit":2,"sort":["val"],"term_filter":{"exclude":["b"]})", ""},
+      {R"j("limit":2,"sort":["val"],"ops":{"top":"max(v_i)"})j", "v_i:[1 TO 3]", false},
+      {R"j("limit":2,"sort":["val"],"ops":{"inner":{"field_facet":{"field":"v_i"}}})j", "v_i:[1 TO 3]"},
   };
   const std::vector<Case> numeric{
-      {R"("limit":2,"sort":["_key"],"after":1)", ""},
-      {R"("limit":2,"sort":["_key desc"],"after":5,"missing":true)", "v_i:[0 TO 1]"},
-      {R"("limit":2,"sort":["_key"],"mincount":3,"term_filter":{"exclude":["2"]})", ""},
+      {R"("limit":2,"sort":["val"],"after":1)", ""},
+      {R"("limit":2,"sort":["val desc"],"after":5,"missing":true)", "v_i:[0 TO 1]"},
+      {R"("limit":2,"sort":["val"],"mincount":3,"term_filter":{"exclude":["2"]})", ""},
   };
   auto page = [&](const std::string& field, const Case& c, FacetKeyWalkMode mode) {
     forcedFacetKeyWalk = mode;
@@ -405,14 +419,14 @@ TEST_F(FacetOrderTest, keyWalkMatchesCounting) {
   }
   // Counts sum across the two segments before mincount applies.
   forcedFacetKeyWalk = FacetKeyWalkMode::ALWAYS;
-  EXPECT_EQ((Buckets{{"a", 5}, {"b", 3}, {"c", 3}}), ok(R"({"field":"cat_s","limit":5,"sort":["_key"],"mincount":3})"));
+  EXPECT_EQ((Buckets{{"a", 5}, {"b", 3}, {"c", 3}}), ok(R"({"field":"cat_s","limit":5,"sort":["val"],"mincount":3})"));
 }
 
 TEST_F(FacetOrderTest, zeroCountPaddingIsCharged) {
   // Padding in count-ascending order remembers every counted value, as
   // request memory: a ceiling just under what it needs stops the request.
   SearchOverridesGuard guard(forcedRequestMemoryMaxBytes);
-  std::string facet = R"({"field":"cat_s","limit":2,"mincount":0,"sort":["_count asc"]})";
+  std::string facet = R"({"field":"cat_s","limit":2,"mincount":0,"sort":["count asc"]})";
   EXPECT_EQ((Buckets{{"d", 0}, {"e", 0}}), ok(facet, "v_i:2"));
   for (size_t ceiling = 64; ceiling < 4096; ceiling += 8) {
     forcedRequestMemoryMaxBytes = ceiling;
@@ -507,7 +521,7 @@ TEST_F(FacetOrderTest, compositeSubOpsAndErrors) {
   EXPECT_EQ(1u, inner.v[1].facetResult()->counts.size());
 
   for (auto [body, message] : {
-           std::pair{R"({"sources":[{"field":"cat_s"}],"sort":["_key"]})", "sort is not supported"},
+           std::pair{R"({"sources":[{"field":"cat_s"}],"sort":["val"]})", "sort is not supported"},
            std::pair{R"({"sources":[{"field":"cat_s"}],"after":["a","b"]})", "one value per source"},
            std::pair{R"({"sources":[{"field":"cat_s","interval":2}]})", "interval needs"},
            std::pair{R"({"sources":[{"field":"n_i","interval":0.5}]})", "whole field units"},
