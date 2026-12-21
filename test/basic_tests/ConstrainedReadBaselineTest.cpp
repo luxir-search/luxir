@@ -549,7 +549,7 @@ TEST_P(ConstrainedReadBaselineTest, SmallPageReadsHitChunksAndOrdinalPoints) {
     auto& postings = direct->segments().front().postingsReader();
     const auto& idField = *postings.fieldInfo("id");
     auto id = idField.ordColumn()->values();
-    uint64_t width = std::bit_width((uint64_t)idField.indexedTotals().numTerms);
+    uint64_t width = OrdColumnFormat::directWidth(idField.indexedTotals().numTerms, 1);  // Every doc has an id.
     auto* field = postings.fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
     auto stored = field->stored()->chunks();
     StoredFieldsReader oracle(postings, *field);

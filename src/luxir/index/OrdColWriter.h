@@ -187,10 +187,10 @@ class BasicOrdColWriter : public OrdColWriterSettings {
   }
 
   void writeDirect(OutputStream& out, field_parts::OrdIndexing indexing,
-                   std::span<const int32_t> rankToDoc, uint8_t bits) const {
+                   std::span<const int32_t> rankToDoc, uint8_t bits, uint32_t minOrdinal) const {
     LinearPack::Writer writer(out, bits);
     forEachEncodedValue(indexing, rankToDoc,
-                        [&](uint32_t ord) { writer.append(ord); });
+                        [&](uint32_t ord) { writer.append(ord - minOrdinal); });
     writer.finish(false);  // segment data files reserve SVB_OVERREAD_PAD
   }
 
@@ -238,7 +238,8 @@ public:
 
     field_parts::OrdIndexing indexing = !multi && useDocIdIndexing(docsWithField, maxDoc)
         ? field_parts::OrdIndexing::DOC_ID : field_parts::OrdIndexing::RANK;
-    uint8_t bits = OrdColumnFormat::width(numTerms);
+    uint32_t minOrdinal = field_parts::OrdColumn::minOrdinal(indexing, docsWithField == maxDoc);
+    uint8_t bits = OrdColumnFormat::directWidth(numTerms, minOrdinal);
     auto encodedValues = field_parts::OrdColumn::encodedCount(indexing, maxDoc, numValues);
     uint64_t directSize = (uint64_t)OrdColumnFormat::directBytes(encodedValues, bits);
     std::vector<OrdColumnFormat::PredictedBlockInfo> plans;
@@ -257,7 +258,7 @@ public:
     if (predicted) {
       predictedIndexOffset = writePredicted(out, indexing, rankToDoc, plans);
     } else {
-      writeDirect(out, indexing, rankToDoc, bits);
+      writeDirect(out, indexing, rankToDoc, bits, minOrdinal);
     }
 
     field_parts::Slice endValueRanks;

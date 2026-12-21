@@ -423,9 +423,9 @@ struct RetrievalBatch::OrdinalRun {
     uint32_t visited = 0;
     for (size_t i = 0; i < hits.size();) {
       if (!(visited++ & 127)) batch.checkCancelled();
-      auto input = planInput(i, std::nullopt, hits.size());
-      if (input.slice.bytes) inputs.push_back(input);
-      i = input.end;
+      // A 0-bit column (one term, no missing entries) reads no bytes.
+      inputs.push_back(planInput(i, std::nullopt, hits.size()));
+      i = inputs.back().end;
     }
   }
 
@@ -457,7 +457,7 @@ struct RetrievalBatch::OrdinalRun {
     prepareRecords(batch, &reads);
     for (size_t i = 0; i < inputs.size(); ++i) {
       if (!(i & 127)) batch.checkCancelled();
-      inputs[i].slot = reads.require(range(inputs[i]));
+      if (inputs[i].slice.bytes) inputs[i].slot = reads.require(range(inputs[i]));
     }
     if (!knownPresent || preload) return;
     auto data = field->terms()->dictionaryBlocks();
@@ -492,7 +492,9 @@ struct RetrievalBatch::OrdinalRun {
   void consume(RetrievalBatch& batch, const Frontier& reads, std::pmr::vector<Miss>& misses) {
     auto pool = MemPool::threadLocalPoolGuard();
     KeySink sink(*this, misses, pool.pool());
-    for (const auto& input : inputs) decodeValues(batch, input, reads.view(input.slot), sink);
+    for (const auto& input : inputs) {
+      decodeValues(batch, input, input.slice.bytes ? reads.view(input.slot) : ReadView(), sink);
+    }
     inputs.clear();
     if (!recordFirst) return;
     ReadScopeAccess pins(batch.req.readScope);
@@ -961,7 +963,10 @@ void RetrievalBatch::resolveFiniteOrdinals(std::pmr::vector<OrdinalRun>& points,
     };
     for (auto& sink : sinks) {
       for (const auto& record : sink.run.records) add(PointRead{&sink, &record});
-      for (const auto& value : sink.run.inputs) add(PointRead{&sink, &value});
+      for (const auto& value : sink.run.inputs) {
+        if (value.slice.bytes) add(PointRead{&sink, &value});
+        else sink.run.decodeValues(*this, value, {}, sink);  // A 0-bit column reads nothing.
+      }
     }
     for (const auto& item : tile.wave()) add(&item.window);
 

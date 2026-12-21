@@ -34,8 +34,11 @@ struct OrdColumnFormat {
   };
   static_assert(sizeof(PredictedBlockInfo) == 32);
 
-  // Ordinal zero is reserved, so numTerms is the highest encoded ordinal.
-  static uint8_t width(uint64_t numTerms) noexcept { return (uint8_t)std::bit_width(numTerms); }
+  // Bits per DIRECT value: an entry stores its ordinal less `minOrdinal`, and
+  // numTerms is the highest ordinal (zero is reserved).
+  static uint8_t directWidth(uint64_t numTerms, uint32_t minOrdinal) noexcept {
+    return numTerms > minOrdinal ? (uint8_t)std::bit_width(numTerms - minOrdinal) : 0;
+  }
 
   // Bound on a PREDICTED block's residual width over ordinals 1..numTerms:
   // a constant prediction at the block's lowest ordinal leaves residuals of at

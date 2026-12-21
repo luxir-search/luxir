@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <cstdio>
+#include <format>
 #include <cstring>
 #include <iterator>
 #include <numeric>
@@ -98,7 +100,7 @@ void verifyPredictedShape(bool descending, bool jitter) {
   ASSERT_EQ(-1, field.nextDoc());
   EXPECT_EQ(field_parts::OrdMode::PREDICTED, field.fieldInfo().ordColumn()->mode);
   EXPECT_EQ(field_parts::OrdIndexing::DOC_ID, field.fieldInfo().ordColumn()->indexing);
-  EXPECT_EQ(13, OrdColumnFormat::width(field.fieldInfo().indexedTotals().numTerms));
+  EXPECT_EQ(13, OrdColumnFormat::directWidth(field.fieldInfo().indexedTotals().numTerms, 1));
   if (!jitter) {
     EXPECT_EQ(0u, field.fieldInfo().ordColumn()->valuesBytes);
   }
@@ -278,13 +280,15 @@ TEST_F(OrdColFormatTest, bitWidthOneAndThirtyTwoDecode) {
     TestIndex index;
     TestField field(index, "one_s");
     field.startIndexing();
-    field.add(0, "same");
-    field.add(1, "same");
+    field.add(0, "a");
+    field.add(1, "b");
     index.flush();
     field.startReading();
     ASSERT_EQ(0, field.nextDoc());
-    EXPECT_EQ(1, OrdColumnFormat::width(field.fieldInfo().indexedTotals().numTerms));
+    EXPECT_EQ(1, OrdColumnFormat::directWidth(field.fieldInfo().indexedTotals().numTerms, 1));
     EXPECT_EQ(1, field.ord());
+    ASSERT_EQ(1, field.nextDoc());
+    EXPECT_EQ(2, field.ord());
   }
 
   std::vector<uint32_t> values = {0, 1, INT32_MAX, 42};
@@ -1273,7 +1277,7 @@ TEST_F(OrdColFormatTest, wideOrdinalPointGeometry) {
   std::array<char, 16> split{};
   split[0] = (char)0x80;
   split[1] = 2;
-  EXPECT_EQ(5, direct.directOrd(index - 3, point.window.bind(ReadView(split.data(), point.slice.bytes))));
+  EXPECT_EQ(6, direct.directOrd(index - 3, point.window.bind(ReadView(split.data(), point.slice.bytes))));  // Stored 5.
 }
 
 TEST_F(OrdColFormatTest, rejectsDamagedOrdinalPoints) {
@@ -1318,14 +1322,15 @@ TEST_F(OrdColFormatTest, rejectsDamagedOrdinalPoints) {
   Points direct(col, 4, 2, 2, 5);
   auto window = direct.directWindow(0).window;
   std::array<char, 16> bytes{};
-  EXPECT_THROW(direct.directOrd(0, window.bind(ReadView(bytes.data(), 1))), SegmentCorruptError);
-  bytes[0] = 6;
+  EXPECT_EQ(1, direct.directOrd(0, window.bind(ReadView(bytes.data(), 1))));  // Stored less one.
+  bytes[0] = 5;
   EXPECT_THROW(direct.directOrd(0, window.bind(ReadView(bytes.data(), 1))), SegmentCorruptError);
 }
 
 // Damaged `_s` ord column bytes fail each OrdColReader read, point and bulk,
 // rather than reading outside the column or yielding an ordinal outside the
-// dictionary: 5 terms take 3 bits, so DIRECT bits can decode 6 and 7.
+// dictionary: 5 terms take 3 bits, stored less one, so DIRECT bits can
+// decode 6 to 8.
 TEST_F(OrdColFormatTest, ordColReaderRejectsDamagedColumns) {
   using Format = OrdColWriter::FormatOverride;
   using Record = OrdColumnFormat::PredictedBlockInfo;
@@ -1374,7 +1379,7 @@ TEST_F(OrdColFormatTest, ordColReaderRejectsDamagedColumns) {
       expectCorrupt(descriptor({0, (1ll << 32) + 1, 0, 0}));  // Narrowed to 32 bits, a valid 1.
       expectCorrupt(descriptor({0, 0, 0, 0}));  // A missing marker in a dense column.
     } else {
-      for (char low : {(char)6, (char)7, (char)0}) {
+      for (char low : {(char)5, (char)6, (char)7}) {
         expectCorrupt([&, low](char* at) { *at = (char)((*at & ~7) | low); });
       }
     }
@@ -1461,4 +1466,109 @@ TEST_F(OrdColFormatTest, sharedBlockChecksBoundDescriptorsAndOrdinals) {
   EXPECT_EQ(0, OrdColumnFormat::predictedWidth(1));
   EXPECT_EQ(3, OrdColumnFormat::predictedWidth(8));
   EXPECT_EQ(4, OrdColumnFormat::predictedWidth(9));
+
+  EXPECT_EQ(0, OrdColumnFormat::directWidth(0, 0));
+  EXPECT_EQ(0, OrdColumnFormat::directWidth(0, 1));
+  EXPECT_EQ(0, OrdColumnFormat::directWidth(1, 1));
+  EXPECT_EQ(1, OrdColumnFormat::directWidth(1, 0));
+  EXPECT_EQ(1, OrdColumnFormat::directWidth(2, 1));
+  EXPECT_EQ(10, OrdColumnFormat::directWidth(1024, 1));
+  EXPECT_EQ(11, OrdColumnFormat::directWidth(1024, 0));
+  EXPECT_EQ(11, OrdColumnFormat::directWidth(1025, 1));
+}
+
+// DIRECT stores each ordinal less one when no entry is missing, so 2^k terms
+// take k bits per value and a single term none. A sparse DOC_ID column keeps
+// zero for a missing doc and bit_width(numTerms) bits.
+TEST_F(OrdColFormatTest, directPacksOrdinalsFromMinOrdinal) {
+  OrdFormatGuard guard(OrdColWriter::FormatOverride::DIRECT);
+  enum class Shape { DENSE, SPARSE_RANK, MULTI_RANK, SPARSE_DOC_ID };
+  constexpr int32_t count = 4000;  // A third of it still holds every term.
+  for (int32_t terms : {1, 2, 4, 1024, 1025}) {
+    for (auto shape : {Shape::DENSE, Shape::SPARSE_RANK, Shape::MULTI_RANK, Shape::SPARSE_DOC_ID}) {
+      bool multi = shape == Shape::MULTI_RANK;
+      if (multi && terms == 1) continue;  // A set of one term is single-valued.
+      SCOPED_TRACE(std::format("{} terms, shape {}", terms, (int)shape));
+      const char* name = multi ? "tags_ss" : "tag_s";
+      TestIndex index;
+      TestField field(index, name);
+      field.startIndexing();
+      std::vector<int32_t> encoded;  // The ordinal of each encoded entry.
+      std::vector<int32_t> single(count);  // The ordinal of each doc, 0 when missing.
+      int32_t present = 0;
+      for (int32_t doc = 0; doc < count; doc++) {
+        int32_t ord = (multi ? doc : present) % terms + 1;
+        if (multi) {
+          int32_t next = (doc + 1) % terms + 1;
+          field.addStrings(doc, {ordinalTerm(ord - 1), ordinalTerm(next - 1)});
+          encoded.push_back(std::min(ord, next));
+          encoded.push_back(std::max(ord, next));
+          continue;
+        }
+        bool has = shape == Shape::SPARSE_RANK ? doc % 3 == 0 : shape == Shape::DENSE || doc % 4 != 0;
+        if (has) field.add(doc, ordinalTerm(ord - 1));
+        present += has;
+        single[doc] = has ? ord : 0;
+        if (has || shape != Shape::SPARSE_RANK) encoded.push_back(single[doc]);
+      }
+      index.flush();
+      auto info = readDurableIndexInfo(index.dir);
+      SegmentCore core(index.dir, info->segments[0].seg_id, info->segments[0].creator_epoch);
+      auto& postings = core.rootReader();
+      ASSERT_EQ(count, postings.maxDoc());
+      const auto& record = *postings.fieldInfo(name);
+      ASSERT_EQ((uint64_t)terms, record.indexedTotals().numTerms);
+      const auto& column = *record.ordColumn();
+      ASSERT_EQ(field_parts::OrdMode::DIRECT, column.mode);
+      bool docIndexed = shape == Shape::DENSE || shape == Shape::SPARSE_DOC_ID;
+      ASSERT_EQ(docIndexed ? field_parts::OrdIndexing::DOC_ID : field_parts::OrdIndexing::RANK, column.indexing);
+      auto width = (uint8_t)std::bit_width((uint32_t)(shape == Shape::SPARSE_DOC_ID ? terms : terms - 1));
+      EXPECT_EQ(OrdColumnFormat::directBytes(encoded.size(), width), column.valuesBytes);
+      OrdColReader reader(postings, record);
+      OrdColReader::BulkOrds bulk(reader);
+      OrdColReader::Points points(record, core, postings.maxDoc());
+      ASSERT_EQ(encoded.size(), points.valueCount());
+      for (size_t i = 0; i < encoded.size(); i++) {
+        ASSERT_EQ(encoded[i], bulk.valueAt((int64_t)i));
+        auto [window, slice] = points.directWindow((int64_t)i);
+        auto view = window.bind(slice.bytes ? core.slice(slice, PartKind::COLUMN) : ReadView());
+        ASSERT_EQ(encoded[i], points.directOrd((int64_t)i, view));
+      }
+      if (!multi) {
+        for (int32_t doc = 0; doc < count; doc++) ASSERT_EQ(single[doc], reader.ordAt(doc));
+      }
+    }
+  }
+}
+
+// A dense single-term DIRECT column has no payload: retrieval, facets and sort
+// read it all the same.
+TEST_F(OrdColFormatTest, singleTermDirectColumnStoresNoPayload) {
+  OrdFormatGuard guard(OrdColWriter::FormatOverride::DIRECT);
+  CollectionHelper helper;
+  helper.clear();
+  std::vector<Doc> docs;
+  for (int32_t i = 0; i < 100; i++) docs.push_back(flatdoc("id", ordinalTerm(i), "one_s", "x"));
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  const auto& column = *reader->segments().front().postingsReader().fieldInfo("one_s")->ordColumn();
+  EXPECT_EQ(field_parts::OrdMode::DIRECT, column.mode);
+  EXPECT_EQ(0u, column.valuesBytes);
+
+  auto req = localReq(luxirNode->getSearchEngine());
+  req->collection("main");
+  auto& top = req->topDocs("q").countLimit().allQuery().limit(100).fields({"one_s"});
+  qb::sort(top, "one_s", qb::ASC);
+  top.facet("f", "one_s").limit(-1);
+  req->execute(false);
+  ASSERT_OK(req);
+  const auto* list = req->docList("q");
+  const auto& values = std::get<luxir::api::ColStr>(list->columns.at("one_s").kind).v;
+  EXPECT_EQ(std::vector<std::string>(100, "x"), std::vector<std::string>(values.begin(), values.end()));
+  const auto* result = list->ops.at("f")->facetResult();
+  EXPECT_EQ(std::vector<std::string>{"x"}, (std::vector<std::string>(
+      std::get<luxir::api::ColStr>(result->bucket_ids->kind).v.begin(),
+      std::get<luxir::api::ColStr>(result->bucket_ids->kind).v.end())));
+  EXPECT_EQ(100, result->counts[0]);
 }

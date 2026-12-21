@@ -1462,7 +1462,7 @@ static void BM_IdPage(benchmark::State& state, int hits, int suffixBytes, bool c
   if (!directColumn) {
     ASSERT_EQ(residual, idField.ordColumn()->valuesBytes != 0);
   }
-  state.counters["ordinal_width"] = directColumn ? OrdColumnFormat::width(idField.indexedTotals().numTerms) : 0;
+  state.counters["ordinal_width"] = directColumn ? OrdColumnFormat::directWidth(idField.indexedTotals().numTerms, 1) : 0;
   auto dictionaryBytes = idField.terms()->dictionaryBytes + idField.termBlockOffsets().bytes;
   ASSERT_EQ(100, idField.termBlockCount());
   if (!suffixBytes) { ASSERT_LE(dictionaryBytes, 64 * 1024u); }

@@ -619,7 +619,7 @@ TEST_P(RetrievalBatchTest, ColdIdsAcrossSegments) {
             constexpr uint64_t record = sizeof(OrdColumnFormat::PredictedBlockInfo);
             column = column.subSlice(hit / OrdColumnFormat::BLOCK_SIZE * record, record);
           } else {
-            uint64_t width = std::bit_width((uint64_t)field.indexedTotals().numTerms);
+            uint64_t width = OrdColumnFormat::directWidth(field.indexedTotals().numTerms, 1);  // Every doc has an id.
             uint64_t start = hit * width / 8;
             column = column.subSlice(start, ((hit + 1) * width + 7) / 8 - start);
           }
@@ -891,7 +891,7 @@ TEST_P(RetrievalBatchTest, WholeDictionaryTypedWaves) {
       if (predicted) {
         dictionary.insert(ask(columnKind, column));
       } else {
-        uint64_t width = std::bit_width((uint64_t)field.indexedTotals().numTerms);
+        uint64_t width = OrdColumnFormat::directWidth(field.indexedTotals().numTerms, 1);
         for (int hit = 128; hit < postings.maxDoc(); hit += 320) {
           uint64_t start = hit * width / 8;
           dictionary.insert(ask(columnKind, column.subSlice(start, ((hit + 1) * width + 7) / 8 - start)));
@@ -980,7 +980,7 @@ TEST_P(RetrievalBatchTest, OrdinalCoverGeometryAndLifetime) {
     if (hole || !below || scanCover) {
       uint64_t targetChunk = hole || scanCover ? missing : touched;
       uint64_t relative = targetChunk * chunk - values.location.offset();
-      uint64_t width = OrdColumnFormat::width(field.indexedTotals().numTerms);
+      uint64_t width = OrdColumnFormat::directWidth(field.indexedTotals().numTerms, 1);
       target = (int32_t)((relative + 32) * 8 / width);
       ASSERT_EQ(targetChunk, points.directWindow(target).slice.location.offset() / chunk);
     }
@@ -2830,13 +2830,13 @@ TEST_P(RetrievalBatchTest, DirectArrayMalformedInput) {
   constexpr auto groupBits = (1 << BitSet::RANK_INDEX_SHIFT) * 64;
   auto checkpoint = bitmap.subSlice(BitSet::RANK_INDEX_OFFSET + target / groupBits * sizeof(uint16_t), sizeof(uint16_t));
   auto badBucket = bitmap.subSlice(directoryStart + offsetof(Bucket, offset), sizeof(first.offset));
-  enum class InvalidPart { BUCKET, NO_BUCKETS, CHECKPOINT, RANK, TERMINAL, ZERO, HIGH, PAIR, TERM_HEADER, TERM_LENGTHS };
+  enum class InvalidPart { BUCKET, NO_BUCKETS, CHECKPOINT, RANK, TERMINAL, HIGH, PAIR, TERM_HEADER, TERM_LENGTHS };
   const std::pair<InvalidPart, field_parts::Slice> edits[] = {
       {InvalidPart::BUCKET, badBucket},
       {InvalidPart::NO_BUCKETS, bitmap.subSlice(bitmap.bytes - sizeof(uint16_t), sizeof(uint16_t))},
       {InvalidPart::CHECKPOINT, checkpoint}, {InvalidPart::RANK, checkpoint},
       {InvalidPart::TERMINAL, descriptor.subSlice(descriptor.bytes - sizeof(info), sizeof(info))},
-      {InvalidPart::ZERO, ordinal}, {InvalidPart::HIGH, ordinal}, {InvalidPart::PAIR, offsets},
+      {InvalidPart::HIGH, ordinal}, {InvalidPart::PAIR, offsets},
       {InvalidPart::TERM_HEADER, field.terms()->dictionaryBlocks().subSlice(0, 16)},
       // Suffix lengths in the middle of the first block. Its first terms still decode.
       {InvalidPart::TERM_LENGTHS, field.terms()->dictionaryBlocks().subSlice(80, 16)},
@@ -2855,17 +2855,14 @@ TEST_P(RetrievalBatchTest, DirectArrayMalformedInput) {
       memcpy(damage.data(), &beyondPresent, sizeof(beyondPresent));
     }
     if (edit == InvalidPart::TERMINAL) memcpy(damage.data(), &info, sizeof(info));
-    if (edit == InvalidPart::ZERO || edit == InvalidPart::HIGH) {
+    if (edit == InvalidPart::HIGH) {
+      // A RANK column stores each ordinal less one: all ones decode past the dictionary.
       auto original = core.slice(ordinal, PartKind::COLUMN);
       damage.assign(original.data(), original.data() + original.size());
-      auto width = OrdColumnFormat::width(field.indexedTotals().numTerms);
-      ASSERT_GT(LinearPack::mask32(width), (uint64_t)field.indexedTotals().numTerms);
+      auto width = OrdColumnFormat::directWidth(field.indexedTotals().numTerms, 1);
+      ASSERT_GT(LinearPack::mask32(width), (uint64_t)field.indexedTotals().numTerms - 1);
       auto at = (uint64_t)value * width - 8 * packed.window.offset;
-      for (auto bit = at; bit < at + width; ++bit) {
-        char mask = (char)(1u << (bit & 7));
-        if (edit == InvalidPart::ZERO) damage[bit / 8] &= (char)~mask;
-        else damage[bit / 8] |= mask;
-      }
+      for (auto bit = at; bit < at + width; ++bit) damage[bit / 8] |= (char)(1u << (bit & 7));
     }
     if (edit == InvalidPart::PAIR) {
       auto original = core.slice(offsets, PartKind::TERM_OFFSETS);
@@ -5182,7 +5179,7 @@ TEST_P(RetrievalBatchTest, RankPrefixSurvivesTheNextBitmapBucketHole) {
   EXPECT_EQ(entry, req->readPinnedBytes());
 }
 
-TEST_P(RetrievalBatchTest, CoveredDirectKeysCheckDenseAndSparseZero) {
+TEST_P(RetrievalBatchTest, CoveredDirectKeysCheckRangeAndSparseZero) {
   if (!GetParam()) GTEST_SKIP() << "checks a native recorded cover";
   CollectionHelper helper;
   using Format = OrdColWriterSettings::FormatOverride;
@@ -5190,7 +5187,7 @@ TEST_P(RetrievalBatchTest, CoveredDirectKeysCheckDenseAndSparseZero) {
   auto restore = scope_guard([&] { OrdColWriterSettings::setFormatOverrideForTests(saved); });
   std::vector<Doc> corpus;
   for (int doc = 0; doc < 4; ++doc) {
-    auto row = flatdoc("id", std::to_string(doc), "dense_s", doc % 2 ? "a" : "b");
+    auto row = flatdoc("id", std::to_string(doc), "dense_s", doc % 3 == 0 ? "a" : doc % 3 == 1 ? "b" : "c");
     if (doc != 2) row.emplace_back("sparse_s", doc % 2 ? "a" : "b");
     corpus.push_back(std::move(row));
   }
@@ -5203,8 +5200,9 @@ TEST_P(RetrievalBatchTest, CoveredDirectKeysCheckDenseAndSparseZero) {
   const auto& field = *oracle.fieldInfo("dense_s");
   auto values = oracle.core().slice(field.ordColumn()->values(), PartKind::COLUMN);
   ASSERT_EQ(1u, values.size());
-  ASSERT_EQ(2, field.indexedTotals().numTerms);
-  char damaged = (char)((values[0] & 0xf0) | 0x0c); // Doc zero is zero and doc one is the unused code 3.
+  ASSERT_EQ(3, field.indexedTotals().numTerms);
+  // Two bits store ordinals less one: docs zero and one take the unused code 3.
+  char damaged = (char)((values[0] & 0xf0) | 0x0f);
   uint64_t start = Postings::LUXIR_HEADER.size();
   RelocatedPart relocated(*source, snapshot, oracle, std::array{ReadView(&damaged, 1)}, start);
   auto counts = cache();
@@ -5398,7 +5396,7 @@ TEST_P(RetrievalBatchTest, OrdinalPointsReuseLogicalByteButNotSlack) {
     auto& postings = cached->segments().front().postingsReader();
     const auto& field = *postings.fieldInfo("code_s");
     auto values = field.ordColumn()->values();
-    ASSERT_EQ(2u, OrdColumnFormat::width(field.indexedTotals().numTerms));
+    ASSERT_EQ(2u, OrdColumnFormat::directWidth(field.indexedTotals().numTerms, 1));
     ASSERT_EQ(values.location.offset() / CHUNK, (values.location.offset() + 1 + kReadViewSlack) / CHUNK);
     auto query = [&] {
       auto req = localReq(helper.getSearchEngine());
@@ -5727,7 +5725,7 @@ TEST_P(RetrievalBatchTest, FiniteOrdinalReadsSeparatePointsOffsetsAndBlocks) {
     OrdColReader ords(postings, field);
     for (int doc : docs) {
       uint64_t index = doc;
-      uint64_t width = std::bit_width((uint64_t)field.indexedTotals().numTerms);
+      uint64_t width = OrdColumnFormat::directWidth(field.indexedTotals().numTerms, 1);  // Every doc has an id.
       uint64_t base = 0;
       if (metadata) {
         OrdColumnFormat::PredictedBlockInfo info;
@@ -6420,6 +6418,43 @@ TEST_P(RetrievalBatchTest, FiniteStoredLimitSkipsUnrelatedDirectories) {
   ASSERT_OK(req);
   EXPECT_TRUE(askedNames);
   EXPECT_EQ(rows({flatdoc("label", "from column")}), rows(req->getAllDocs()));
+}
+
+// A column of one term with no missing entry packs no bits: a cold read of
+// it fetches nothing and still returns the term, with or without a pin limit.
+TEST_P(RetrievalBatchTest, SingleTermDirectColumnReadsNoPayload) {
+  CollectionHelper helper;
+  using Format = OrdColWriterSettings::FormatOverride;
+  auto saved = OrdColWriterSettings::setFormatOverrideForTests(Format::DIRECT);
+  auto restore = scope_guard([&] { OrdColWriterSettings::setFormatOverrideForTests(saved); });
+  std::vector<Doc> docs;
+  for (int i = 0; i < 4096; ++i) {
+    auto row = flatdoc("id", std::to_string(i), "one_s", "same");
+    if (i % 3 == 0) row.emplace_back("rare_s", "only");  // Sparse enough for RANK.
+    docs.push_back(std::move(row));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto writer = helper.getIndexWriter();
+  auto source = sourceDirectory(writer);
+  auto snapshot = reopenSnapshot(*writer);
+  auto counts = cache();
+  StrictDirectory dir(source, counts, StrictWholeFiles::DENY);
+  auto cached = std::make_shared<IndexReader>(dir, snapshot);
+  auto& postings = cached->segments().front().postingsReader();
+  EXPECT_EQ(field_parts::OrdIndexing::RANK, postings.fieldInfo("rare_s")->ordColumn()->indexing);
+  for (const char* name : {"one_s", "rare_s"}) EXPECT_EQ(0u, postings.fieldInfo(name)->ordColumn()->valuesBytes);
+  for (bool finite : {false, true}) {
+    SCOPED_TRACE(finite);
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = cached;
+    if (finite) req->setReadPinLimit(16 * CHUNK);
+    req->topDocs().allQuery().limit(4).fields({"one_s", "rare_s"});
+    req->execute(-2);
+    ASSERT_OK(req);
+    EXPECT_EQ(rows({flatdoc("one_s", "same", "rare_s", "only"), flatdoc("one_s", "same"), flatdoc("one_s", "same"),
+                    flatdoc("one_s", "same", "rare_s", "only")}),
+              rows(req->getAllDocs()));
+  }
 }
 
 TEST_P(RetrievalBatchTest, FiniteStoredLimitSeparatesRoutingAndBodies) {

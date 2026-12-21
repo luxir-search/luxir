@@ -115,7 +115,9 @@ struct NumberColumn {
   bool operator==(const NumberColumn&) const = default;
 };
 
-// DIRECT packs fixed-width ordinals. PREDICTED packs residuals against a
+// DIRECT packs each ordinal less the column's minOrdinal at a fixed width, so
+// a column that never stores zero packs ordinals 1..numTerms in
+// bit_width(numTerms - 1) bits. PREDICTED packs residuals against a
 // line fitted to each block of 4096 values. The fit is in the block metadata.
 enum class OrdMode : uint8_t { DIRECT, PREDICTED, LAST = PREDICTED };
 // DOC_ID stores one entry per doc ID and uses zero for missing values.
@@ -133,6 +135,11 @@ struct OrdColumn {
   // Ordinals may be addressed by doc ID or by value rank.
   static uint64_t encodedCount(OrdIndexing indexing, int32_t maxDoc, int64_t numValues) noexcept {
     return indexing == OrdIndexing::DOC_ID ? maxDoc : numValues;
+  }
+  // The lowest ordinal an entry holds: zero, a missing doc, only in a sparse
+  // DOC_ID column, and one otherwise.
+  static uint32_t minOrdinal(OrdIndexing indexing, bool dense) noexcept {
+    return dense || indexing == OrdIndexing::RANK;
   }
   Slice values() const { return {location, valuesBytes}; }
   bool operator==(const OrdColumn&) const = default;

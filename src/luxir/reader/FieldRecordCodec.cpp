@@ -425,17 +425,19 @@ public:
     }
     auto numTerms = (uint64_t)header.indexedTotals.numTerms;
     ordColumn(io, column, OrdColumn::encodedCount(column.indexing, maxDoc, header.numValues), numTerms,
-              OrdColumnFormat::width(numTerms));
+              OrdColumn::minOrdinal(column.indexing, header.docsWithField == maxDoc),
+              OrdColumnFormat::directWidth(numTerms, 0));
   }
 
-  // An ord column of `count` encoded values over ordinals up to `numTerms`,
+  // An ord column of `count` encoded values over ordinals minOrdinal..numTerms,
   // whose PREDICTED payload is at most `predictedWidth` bits per value.
-  void ordColumn(const Errors& io, const OrdColumn& column, uint64_t count, uint64_t numTerms, uint8_t predictedWidth) {
+  void ordColumn(const Errors& io, const OrdColumn& column, uint64_t count, uint64_t numTerms, uint32_t minOrdinal,
+                 uint8_t predictedWidth) {
     if (column.mode > OrdMode::LAST || column.indexing > OrdIndexing::LAST) io.invalid("ordinal mode");
     if (numTerms > INT32_MAX) io.invalid("ordinal width");
     auto values = column.values();
     if (column.mode == OrdMode::DIRECT) {
-      if (column.valuesBytes != OrdColumnFormat::directBytes(count, OrdColumnFormat::width(numTerms))) {
+      if (column.valuesBytes != OrdColumnFormat::directBytes(count, OrdColumnFormat::directWidth(numTerms, minOrdinal))) {
         io.invalid("direct ordinal payload size");
       }
       extents.add(io, values);
@@ -481,7 +483,7 @@ public:
     if (column.entries > values) io.invalid("more dictionary entries than values");
     const auto& ords = column.ords;
     if (ords.mode != OrdMode::PREDICTED || ords.indexing != OrdIndexing::RANK) io.invalid("dictionary ordinal mode");
-    ordColumn(io, ords, values, column.entries, OrdColumnFormat::predictedWidth(column.entries));
+    ordColumn(io, ords, values, column.entries, 1, OrdColumnFormat::predictedWidth(column.entries));
   }
 
   void part(const Errors& io, const Points& points) {
@@ -674,8 +676,9 @@ void writePart(Writer& out, const OrdColumn& column) {
   if (column.mode == OrdMode::PREDICTED) out.writeVarUInt(column.valuesBytes);
 }
 
-// Reads an ord column of `numValues` values over ordinals up to `numTerms`.
-void readOrdColumn(Reader& in, OrdColumn& column, int32_t maxDoc, int64_t numValues, uint64_t numTerms) {
+// Reads an ord column of `numValues` values over ordinals up to `numTerms`;
+// `dense` when every doc has a value.
+void readOrdColumn(Reader& in, OrdColumn& column, int32_t maxDoc, int64_t numValues, uint64_t numTerms, bool dense) {
   auto options = in.readOptions(OrdOptions::PREDICTED | OrdOptions::DOC_INDEXED);
   column.mode = options & OrdOptions::PREDICTED ? OrdMode::PREDICTED : OrdMode::DIRECT;
   column.indexing = options & OrdOptions::DOC_INDEXED ? OrdIndexing::DOC_ID : OrdIndexing::RANK;
@@ -684,7 +687,8 @@ void readOrdColumn(Reader& in, OrdColumn& column, int32_t maxDoc, int64_t numVal
     column.valuesBytes = in.readVarUInt();
   } else {
     auto bytes = OrdColumnFormat::directBytes(OrdColumn::encodedCount(column.indexing, maxDoc, numValues),
-                                             OrdColumnFormat::width(numTerms));
+                                             OrdColumnFormat::directWidth(numTerms,
+                                                 OrdColumn::minOrdinal(column.indexing, dense)));
     if (bytes > seg_location::maxOffset()) in.invalid("direct ordinal payload exceeds the file offset limit");
     column.valuesBytes = (uint64_t)bytes;
   }
@@ -719,7 +723,7 @@ void readBytesColumn(Reader& in, BytesColumn& column, int32_t maxDoc, int64_t nu
     column.entries = in.readVarUInt();
     if (!column.entries) in.invalid("empty string dictionary");
     column.valueBytes = in.readVarUInt();
-    readOrdColumn(in, column.ords, maxDoc, numValues, column.entries);
+    readOrdColumn(in, column.ords, maxDoc, numValues, column.entries, true);  // Every value has an entry.
   }
 }
 
@@ -998,7 +1002,8 @@ FieldRecordPtr FieldRecordCodec::decode(std::span<const char> bytes, int32_t max
         break;
       case ColumnKind::ORD: {
         auto& column = layout.place<OrdColumn>(base, FieldPart::COLUMN);
-        readOrdColumn(in, column, maxDoc, header.numValues, (uint64_t)header.indexedTotals.numTerms);
+        readOrdColumn(in, column, maxDoc, header.numValues, (uint64_t)header.indexedTotals.numTerms,
+                      header.docsWithField == maxDoc);
         checks.part(in, column);
         break;
       }

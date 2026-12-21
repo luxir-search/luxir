@@ -76,7 +76,7 @@ class OrdColReader::Points::Cursor {
       value = (uint32_t)LinearPack::select64AtBit(data, shift, Predicted ? predictionInfo.mask() : mask);
     }
     if constexpr (Predicted) return lastOrd = points.predictedOrd((uint32_t)rank, predictionInfo, value);
-    else return lastOrd = points.checkedOrd(value);
+    else return lastOrd = points.checkedDirectOrd(value);
   }
 
   [[gnu::always_inline]] int32_t selectPredicted(uint64_t index) {
