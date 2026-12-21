@@ -91,6 +91,7 @@ The operation kinds on this page:
 | `field_facet` | Each distinct value of a field. |
 | `range_facet` | Fixed-width or calendar buckets over a numeric or date field. |
 | `query_facet` | Named buckets you define with arbitrary queries. |
+| `composite_facet` | Each distinct tuple of several fields' values, paged in key order. See [Composite buckets](#composite-buckets). |
 | Expression metric (`"avg(price_f)"`) | Nothing; one scalar such as an average, distinct count, or percentile. |
 | `top_docs` / `fusion` | Nothing; a ranked document list per bucket. |
 
@@ -285,7 +286,7 @@ the facet's `limit: 10` returns up to ten categories.
 
 | Field | Meaning |
 |---|---|
-| `field` | Field to group. Required unless `sources` is set. |
+| `field` | Field to group. Required. |
 | `limit` | Maximum returned buckets. Default `5`; `-1` returns all. |
 | `mincount` | Drop buckets below this count. |
 | `missing` | Also return the count of documents with no value in the field. |
@@ -296,7 +297,6 @@ the facet's `limit: 10` returns up to ten categories.
 | `term_filter` | Restricts which values can become buckets; counts stay exact. Numeric, boolean, and date fields accept only `include` and `exclude`. See [Filtering bucket terms](#filtering-bucket-terms). |
 | `after` | Start the page after this bucket value, the previous page's `next_after`. Requires `sort` to begin with `val`. |
 | `sum_other_counts` | Also return `sum_other_counts`, the summed counts of the values left off the page. |
-| `sources` | Bucket by a tuple of fields instead of one field. See [Composite buckets](#composite-buckets). |
 
 By default buckets return in count-descending order, with bucket value
 ascending as a deterministic tie break. Default bucket counts are
@@ -392,16 +392,16 @@ it must read every count.
 
 ### Composite buckets
 
-`sources` buckets documents by a tuple of keys, one per source, for paging
-through every combination in key order. Each source names a single-valued
-field with a column (a string, ID, numeric, boolean, or date field); `order`
-`desc` sorts that key descending. `interval` (with optional `offset`) turns a
-numeric or date source into histogram keys: the key of a value is
-`offset + k * interval`, the lower bound of the bucket holding it, in field
-units (DATE ticks, UTC; INT and DATE take whole numbers).
+A `composite_facet` buckets documents by a tuple of keys, one per source, for
+paging through every combination in key order. Each source names a
+single-valued field with a column (a string, ID, numeric, boolean, or date
+field); `order` `desc` sorts that key descending. `interval` (with optional
+`offset`) turns a numeric or date source into histogram keys: the key of a
+value is `offset + k * interval`, the lower bound of the bucket holding it, in
+field units (DATE ticks, UTC; INT and DATE take whole numbers).
 
 ```json
-{"field_facet": {
+{"composite_facet": {
   "limit": 100,
   "sources": [{"field": "brand_s"}, {"field": "price_i", "interval": 10, "order": "desc"}],
   "after": ["acme", 40],
@@ -411,19 +411,26 @@ units (DATE ticks, UTC; INT and DATE take whole numbers).
 
 `bucket_ids` holds one array per bucket, the keys in source order. Buckets
 order by the first source, then the next, each in its own direction. To page,
-send the last bucket's array as `after`: the page holds the tuples after it.
+send the previous page's `next_after` (its last bucket's array) as `after`:
+the page holds the tuples after it.
 A document without a value in a source is left out, unless that source sets
 `missing_bucket: true`, which gives it a `null` key, first ascending and last
 descending; `after` then takes `null` for that key.
 
-`limit`, `mincount` (positive), and `ops` apply to the tuple buckets. With
-the default `mincount` the facet keeps only the page while it reads the
+| Field | Meaning |
+|---|---|
+| `sources` | The tuple's keys, in order. Required. |
+| `limit` | Maximum returned buckets. Default `5`; `-1` returns all. |
+| `mincount` | Drop tuples below this count. Must be positive; default `1`. |
+| `after` | Start the page after this tuple. |
+| `ops` | Per-bucket sub-facets, metrics, or `top_docs` / `fusion` lists. |
+
+With the default `mincount` the facet keeps only the page while it reads the
 result set, so memory does not grow with the number of combinations; a
-larger `mincount` counts every combination after `after` first. `sort`,
-`missing`, `selected`, `term_filter`, `sum_other_counts`, and distinct counts are
-not supported with `sources`, and calendar intervals are not available (use a
-fixed `interval`, or a range facet with `calendar_gap`). A composite facet
-reads every document of the result set on each page.
+larger `mincount` counts every combination after `after` first. Calendar
+intervals are not available (use a fixed `interval`, or a range facet with
+`calendar_gap`). A composite facet reads every document of the result set on
+each page.
 
 ### Filtering bucket terms
 

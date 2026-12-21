@@ -20,7 +20,7 @@
 
 namespace luxir {
 
-// A composite field facet (FieldFacet.sources): each bucket is a tuple with
+// A composite facet (CompositeFacet): each bucket is a tuple with
 // one key per source, and the page is the first `limit` tuples after the
 // request's after-tuple in the sources' order, each source in its own
 // direction.
@@ -274,6 +274,13 @@ public:
             for (size_t b = 0; b < n; b++) renderValue(components[b][i], output);
           }
         });
+      }
+      // The last tuple resumes the walk as the next page's `after`; an empty
+      // page ends it.
+      if (n > 0) {
+        auto* next = api::build::allocMessage<api::Val>(mr);
+        *next = tuples[n - 1];
+        out.next_after = next;
       }
       executeChildren(page);
     }

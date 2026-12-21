@@ -980,7 +980,8 @@ static void BM_FacetPage(benchmark::State& state, std::string_view domain, std::
                     after.empty() ? "" : std::format(R"(,"after":{})", after))
       : std::format(R"({{"limit":100,"sources":{}{}}})", sources,
                     after.empty() ? "" : std::format(R"(,"after":{})", after));
-  std::string json = std::format(R"({{"ops":{{"f":{{"field_facet":{}{}}}}}}})", facet,
+  std::string json = std::format(R"({{"ops":{{"f":{{"{}":{}{}}}}}}})",
+      sources.empty() ? "field_facet" : "composite_facet", facet,
       domain.empty() ? "" : std::format(R"(,"domain":{{"query":"{}"}})", domain));
   int64_t buckets = 0;
   for (auto _ : state) {

@@ -34,7 +34,7 @@ namespace {
 // "name:kind,..." for the in-flight table, truncated to its field.
 void summarizeOps(const ReqProto& proto, char (&out)[InflightRegistry::kOperationBytes]) {
   static constexpr const char* kinds[] = {"none", "top_docs", "fusion", "field_facet", "range_facet",
-                                          "query_facet", "expr", "plugin"};
+                                          "query_facet", "composite_facet", "expr", "plugin"};
   static_assert(std::size(kinds) == std::variant_size_v<decltype(api::SearchOp::kind)>);
   size_t n = 0;
   auto append = [&](std::string_view text) {

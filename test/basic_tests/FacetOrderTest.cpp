@@ -99,15 +99,16 @@ protected:
     std::optional<std::string> next;  // next_after
   };
 
-  Result run(const std::string& facet, const std::string& query = "") {
+  Result run(const std::string& facet, const std::string& query = "",
+             const std::string& arm = "field_facet") {
     auto req = localReq(helper.getSearchEngine());
     // selected is only taken by a facet directly inside a document list.
     bool listed = facet.find("\"selected\"") != std::string::npos;
     std::string json = listed
         ? R"({"profile":true,"ops":{"q":{"top_docs":{"limit":0)"
               + (query.empty() ? "" : R"(,"query":")" + query + "\"")
-              + R"(,"ops":{"f":{"field_facet":)" + facet + "}}}}}}"
-        : R"({"profile":true,"ops":{"f":{"field_facet":)" + facet
+              + R"(,"ops":{"f":{")" + arm + R"(":)" + facet + "}}}}}}"
+        : R"({"profile":true,"ops":{"f":{")" + arm + R"(":)" + facet
               + (query.empty() ? "" : R"(,"domain":{"query":")" + query + "\"}") + "}}}";
     parseQueryRequest(json, req->rawRequest(), req->mr);
     req->collection("main");
@@ -142,10 +143,15 @@ protected:
     return result;
   }
 
-  Buckets ok(const std::string& facet, const std::string& query = "") {
-    auto result = run(facet, query);
+  Buckets ok(const std::string& facet, const std::string& query = "",
+             const std::string& arm = "field_facet") {
+    auto result = run(facet, query, arm);
     EXPECT_TRUE(result.error.empty()) << result.error;
     return result.buckets;
+  }
+
+  Buckets composite(const std::string& facet, const std::string& query = "") {
+    return ok(facet, query, "composite_facet");
   }
 
   // The same body on the string, integer, and text fields, as string labels.
@@ -488,23 +494,27 @@ TEST_F(FacetOrderTest, zeroCountPaddingIsCharged) {
 
 TEST_F(FacetOrderTest, compositeTuplesInSourceOrder) {
   auto all = [&](const std::string& sources, const std::string& rest = "") {
-    return ok(R"({"limit":-1,"sources":)" + sources + rest + "}");
+    return composite(R"({"limit":-1,"sources":)" + sources + rest + "}");
   };
   EXPECT_EQ((Buckets{{"a|0", 2}, {"a|2", 2}, {"a|4", 1}, {"b|0", 2}, {"b|2", 1},
                      {"c|0", 2}, {"c|2", 1}, {"d|0", 1}, {"e|0", 2}}),
             all(R"([{"field":"cat_s"},{"field":"v_i","interval":2}])"));
   EXPECT_EQ((Buckets{{"e|1", 1}, {"e|0", 1}, {"d|0", 1}, {"c|2", 1}}),
-            ok(R"({"limit":4,"sources":[{"field":"cat_s","order":"desc"},{"field":"v_i","order":"desc"}]})"));
+            composite(R"({"limit":4,"sources":[{"field":"cat_s","order":"desc"},{"field":"v_i","order":"desc"}]})"));
   // Missing keys: left out, or a null key first ascending.
   EXPECT_EQ((Buckets{{"null|7", 2}, {"a|0", 1}}),
-            ok(R"({"limit":2,"sources":[{"field":"cat_s","missing_bucket":true},{"field":"v_i"}]})"));
+            composite(R"({"limit":2,"sources":[{"field":"cat_s","missing_bucket":true},{"field":"v_i"}]})"));
   EXPECT_EQ((Buckets{{"1|4", 1}, {"null|7", 2}}),
-            ok(R"({"limit":2,"after":[1,3],"sources":[{"field":"n_i","missing_bucket":true,"order":"desc"},{"field":"v_i"}]})"));
+            composite(R"({"limit":2,"after":[1,3],"sources":[{"field":"n_i","missing_bucket":true,"order":"desc"},{"field":"v_i"}]})"));
   // mincount applies to the tuple counts.
   EXPECT_EQ((Buckets{{"a|0", 2}, {"a|2", 2}, {"b|0", 2}, {"c|0", 2}, {"e|0", 2}}),
             all(R"([{"field":"cat_s"},{"field":"v_i","interval":2}])", R"(,"mincount":2)"));
+  // next_after holds the page's last tuple, and is unset once the walk ends.
+  EXPECT_TRUE(run(R"({"limit":1,"sources":[{"field":"cat_s"}]})", "", "composite_facet").next.has_value());
+  EXPECT_FALSE(run(R"({"limit":1,"after":["e"],"sources":[{"field":"cat_s"}]})", "", "composite_facet")
+                   .next.has_value());
   // A string after-key that is not indexed resumes at the next value.
-  EXPECT_EQ((Buckets{{"c|0", 1}}), ok(R"({"limit":1,"after":["bb",9],"sources":[{"field":"cat_s"},{"field":"v_i"}]})"));
+  EXPECT_EQ((Buckets{{"c|0", 1}}), composite(R"({"limit":1,"after":["bb",9],"sources":[{"field":"cat_s"},{"field":"v_i"}]})"));
 }
 
 TEST_F(FacetOrderTest, compositePagesCoverEveryTuple) {
@@ -512,11 +522,11 @@ TEST_F(FacetOrderTest, compositePagesCoverEveryTuple) {
                               R"([{"field":"v_i","order":"desc"},{"field":"cat_s"}])",
                               R"([{"field":"n_i","interval":2,"offset":1},{"field":"cat_s","order":"desc"}])"}) {
     SCOPED_TRACE(sources);
-    auto everything = ok(R"({"limit":-1,"sources":)" + sources + "}");
+    auto everything = composite(R"({"limit":-1,"sources":)" + sources + "}");
     Buckets paged;
     std::string after;
     for (int round = 0; round < 20; round++) {
-      auto page = ok(R"({"limit":3,"sources":)" + sources + after + "}");
+      auto page = composite(R"({"limit":3,"sources":)" + sources + after + "}");
       if (page.empty()) break;
       paged.insert(paged.end(), page.begin(), page.end());
       // The last tuple, rendered back as a JSON array.
@@ -541,12 +551,12 @@ TEST_F(FacetOrderTest, compositeFloatHistogramPagesPastEachBucket) {
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "f1", "p_f", 0.75), flatdoc("id", "f2", "p_f", 0.85),
                                flatdoc("id", "f3", "p_f", 0.35)}, UpdateMessage::COMMIT).success);
   const std::string sources = R"("sources":[{"field":"p_f","interval":0.1}])";
-  auto everything = ok(R"({"limit":-1,)" + sources + "}");
+  auto everything = composite(R"({"limit":-1,)" + sources + "}");
   ASSERT_EQ(3u, everything.size());
   Buckets paged;
   std::string after;
   for (int round = 0; round < 6; round++) {
-    auto page = ok(R"({"limit":1,)" + sources + after + "}");
+    auto page = composite(R"({"limit":1,)" + sources + after + "}");
     if (page.empty()) break;
     paged.insert(paged.end(), page.begin(), page.end());
     after = R"(,"after":[)" + page.back().first + "]";
@@ -556,7 +566,7 @@ TEST_F(FacetOrderTest, compositeFloatHistogramPagesPastEachBucket) {
 
 TEST_F(FacetOrderTest, compositeSubOpsAndErrors) {
   auto req = localReq(helper.getSearchEngine());
-  parseQueryRequest(R"j({"ops":{"f":{"field_facet":{"limit":2,"sources":[{"field":"cat_s"},{"field":"n_i"}],
+  parseQueryRequest(R"j({"ops":{"f":{"composite_facet":{"limit":2,"sources":[{"field":"cat_s"},{"field":"n_i"}],
       "ops":{"top":"max(v_i)","inner":{"field_facet":{"field":"v_i","limit":1}}}}}}})j", req->rawRequest(), req->mr);
   req->collection("main");
   req->execute();
@@ -571,13 +581,17 @@ TEST_F(FacetOrderTest, compositeSubOpsAndErrors) {
   EXPECT_EQ(1u, inner.v[1].facetResult()->counts.size());
 
   for (auto [body, message] : {
-           std::pair{R"({"sources":[{"field":"cat_s"}],"sort":["val"]})", "sort is not supported"},
            std::pair{R"({"sources":[{"field":"cat_s"}],"after":["a","b"]})", "one value per source"},
            std::pair{R"({"sources":[{"field":"cat_s","interval":2}]})", "interval needs"},
            std::pair{R"({"sources":[{"field":"n_i","interval":0.5}]})", "whole field units"},
            std::pair{R"({"sources":[{"field":"cat_s"}],"mincount":0})", "mincount must be positive"},
-           std::pair{R"({"field":"cat_s","sources":[{"field":"cat_s"}]})", "exclusive"}}) {
-    auto error = run(body).error;
+           std::pair{R"({"sources":[]})", "sources must not be empty"},
+           std::pair{R"({"sources":[{"field":"cat_s"}],"count_unit":"docs"})", "count_unit is not supported"}}) {
+    auto error = run(body, "", "composite_facet").error;
     EXPECT_NE(std::string::npos, error.find(message)) << body << ": " << error;
   }
+  // Field facet options are not part of a composite facet, and a field facet
+  // has no sources.
+  EXPECT_ANY_THROW(run(R"({"sources":[{"field":"cat_s"}],"sort":["val"]})", "", "composite_facet"));
+  EXPECT_ANY_THROW(run(R"({"field":"cat_s","sources":[{"field":"cat_s"}]})"));
 }

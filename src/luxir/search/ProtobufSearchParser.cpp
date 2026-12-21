@@ -837,6 +837,14 @@ public:
         addSubs(*facet, facetReq.ops, depth, OpsPlacement::FACET_BUCKET);
         return facet;
       },
+      [&](const luxir::api::CompositeFacet& facetReq) -> SearchOp* {
+        FacetReq* facet = createCompositeFacetReq(name, facetReq);
+        auto* oldMeasure = inheritedFacetMeasure;
+        inheritedFacetMeasure = facet->countDistinct;
+        auto restore = scope_guard([&]() noexcept { inheritedFacetMeasure = oldMeasure; });
+        addSubs(*facet, facetReq.ops, depth, OpsPlacement::FACET_BUCKET);
+        return facet;
+      },
       [&](const luxir::api::ExprOp& exprOp) -> SearchOp* {
         AggregateExprOptions options{req.schema.get(), exprOp.vars, name};
         options.fieldResolver = &parseView.fields;
@@ -1124,22 +1132,16 @@ public:
     return filter;
   }
 
-  // FieldFacet.sources: tuple buckets over single-valued columns, read as a
+  // CompositeFacet: tuple buckets over single-valued columns, read as a
   // collapse key (CompositeFacetReq).
-  FacetReq* createCompositeFacetReq(std::string_view facetName, const luxir::api::FieldFacet& facetReq) {
+  FacetReq* createCompositeFacetReq(std::string_view facetName, const luxir::api::CompositeFacet& facetReq) {
     auto fail = [&](std::string_view what) {
       throw RequestError(std::format("facet '{}': {}", facetName, what));
     };
-    if (!facetReq.field.empty()) fail("field and sources are exclusive");
-    if (!facetReq.sort.empty()) fail("a composite facet orders by its sources; sort is not supported");
-    if (facetReq.missing) fail("missing is not supported with sources; use a source's missing_bucket");
-    if (facetReq.selected || facetReq.term_filter || facetReq.sum_other_counts
-        || facetReq.count_distinct || facetReq.count_unit) {
-      fail("selected, term_filter, sum_other_counts, count_unit and count_distinct are not supported with sources");
-    }
+    if (facetReq.count_unit) fail("count_unit is not supported; a composite facet counts documents");
     int64_t limit = facetReq.limit ? std::max<int64_t>(*facetReq.limit, -1) : 5;
     int64_t minCount = facetReq.mincount.value_or(1);
-    if (minCount < 1) fail("mincount must be positive with sources");
+    if (minCount < 1) fail("mincount must be positive");
     using Missing = luxir::api::Collapse_::MissingPolicy;
     using Type = luxir::api::GroupComponent_::Type;
     auto* plan = luxir::arenaCreate<CollapsePlan>(req.arena, *view(), Missing::GROUP, false);
@@ -1259,7 +1261,6 @@ public:
       std::string_view facetName, const luxir::api::FieldFacet& facetReq,
       OpsPlacement placement,
       const CanonicalValueSet* preparedSelected = nullptr) {
-    if (!facetReq.sources.empty()) return createCompositeFacetReq(facetName, facetReq);
     validateSelectionEnvelope(facetName, facetReq, placement);
     const CollapsePlan* measure = resolveMeasure(facetReq);
     const auto& target = parseView.fields.resolveLocal(facetReq.field, OpClass::VALUE, std::format("facet '{}'", facetName));

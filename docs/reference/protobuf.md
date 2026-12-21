@@ -107,6 +107,7 @@ defaults and constraints are described in the comments and guides.
 - [`ColumnZoneStats`](#message-luxir.columnzonestats)
 - [`CommitParams`](#message-luxir.commitparams)
 - [`CommitPhaseStats`](#message-luxir.commitphasestats)
+- [`CompositeFacet`](#message-luxir.compositefacet)
 - [`CompositeSource`](#message-luxir.compositesource)
 - [`ConstantScoreQuery`](#message-luxir.constantscorequery)
 - [`CpuTimes`](#message-luxir.cputimes)
@@ -927,11 +928,28 @@ Published commits and merge publications, with their phase durations summed in m
 | <a id="field-luxir.commitphasestats.max_us"></a>[`max_us`](#field-luxir.commitphasestats.max_us) | 9 | `uint64` | singular | the longest commit, admission to cleanup |
 | <a id="field-luxir.commitphasestats.synced_files"></a>[`synced_files`](#field-luxir.commitphasestats.synced_files) | 10 | `uint64` | singular |  |
 
+<a id="message-luxir.compositefacet"></a>
+
+### luxir.CompositeFacet
+
+Buckets of value tuples, one key per source, for paging through every combination in key order. bucket\_ids holds one array per bucket, the keys in source order. Buckets order by the first source, then the next, each in its own direction.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.compositefacet.sources"></a>[`sources`](#field-luxir.compositefacet.sources) | 1 | [`CompositeSource`](#message-luxir.compositesource) | repeated | required, nonempty |
+| <a id="field-luxir.compositefacet.limit"></a>[`limit`](#field-luxir.compositefacet.limit) | 2 | `sint64` | optional | Maximum buckets. Unset = 5; 0 = none; -1 = all. |
+| <a id="field-luxir.compositefacet.mincount"></a>[`mincount`](#field-luxir.compositefacet.mincount) | 3 | `int64` | optional | Minimum bucket count; must be positive. Unset = 1, which keeps only the page in memory; a larger value counts every tuple after \`after\` first. |
+| <a id="field-luxir.compositefacet.after"></a>[`after`](#field-luxir.compositefacet.after) | 4 | [`Val`](#message-luxir.val) | singular | Starts the page after this tuple: an array with one value per source, null for a missing key, such as the previous page's FacetResult.next\_after. The tuple need not exist. |
+| <a id="field-luxir.compositefacet.ops"></a>[`ops`](#field-luxir.compositefacet.ops) | 5 | map&lt;`string`, [`SearchOp`](#message-luxir.searchop)&gt; | map | sub-operations performed per bucket |
+| <a id="field-luxir.compositefacet.count_unit"></a>[`count_unit`](#field-luxir.compositefacet.count_unit) | 6 | [`FieldFacet.CountUnit`](#enum-luxir.fieldfacet.countunit) | optional | Not supported yet: a composite facet counts documents. |
+
 <a id="message-luxir.compositesource"></a>
 
 ### luxir.CompositeSource
 
-One key of a composite field facet's tuple. The field must be single-valued with a column, as a collapse key.
+One key of a composite facet's tuple. The field must be single-valued with a column, as a collapse key.
 
 [Source](../../protos/luxir_types.proto)
 
@@ -1267,7 +1285,7 @@ An expression in the Luxir query language, with strict syntax and precise parse 
 | <a id="field-luxir.facetresult.ops"></a>[`ops`](#field-luxir.facetresult.ops) | 22 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map | sub-operation results performed per bucket, like a sub-facet or statistics. |
 | <a id="field-luxir.facetresult.offset"></a>[`offset`](#field-luxir.facetresult.offset) | 6 | `int64` | singular |  |
 | <a id="field-luxir.facetresult.sum_other_counts"></a>[`sum_other_counts`](#field-luxir.facetresult.sum_other_counts) | 7 | `int64` | optional | With FieldFacet.sum\_other\_counts: the summed counts of the values that could be ordinary buckets (passing term\_filter and after, at any count) but are not on the ordinary page. Selected buckets appended after the page count here. |
-| <a id="field-luxir.facetresult.next_after"></a>[`next_after`](#field-luxir.facetresult.next_after) | 8 | [`Val`](#message-luxir.val) | singular | When FieldFacet.sort begins with \`val\`: the last ordinary bucket's value as in bucket\_ids, to pass as the next page's FieldFacet.after. Selected buckets appended after the page do not count. Unset when the ordinary page is empty, which ends the walk. |
+| <a id="field-luxir.facetresult.next_after"></a>[`next_after`](#field-luxir.facetresult.next_after) | 8 | [`Val`](#message-luxir.val) | singular | When FieldFacet.sort begins with \`val\`: the last ordinary bucket's value as in bucket\_ids, to pass as the next page's FieldFacet.after. Selected buckets appended after the page do not count. A CompositeFacet always sets its last tuple, for CompositeFacet.after. Unset when the ordinary page is empty, which ends the walk. |
 
 <a id="message-luxir.fieldbytesstats"></a>
 
@@ -1381,7 +1399,6 @@ Buckets of distinct field values, using the field's value binding. STRING/ID, IN
 | <a id="field-luxir.fieldfacet.term_filter"></a>[`term_filter`](#field-luxir.fieldfacet.term_filter) | 11 | [`TermFilter`](#message-luxir.termfilter) | singular | STRING/ID only. Restricts which terms can be ordinary buckets while counts stay exact; see TermFilter. It applies to the ordinary page and to mincount=0 padding. \`missing\` still counts every document in the domain without a value, and selected buckets are returned whether or not they pass the filter. |
 | <a id="field-luxir.fieldfacet.after"></a>[`after`](#field-luxir.fieldfacet.after) | 12 | [`Val`](#message-luxir.val) | singular | Starts the ordinary page after this bucket value, for paging in value order: requires sort to begin with \`val\`, and keeps only values after it in that key's direction. Pass the previous page's FacetResult.next\_after. Coerced as a selected value, except on a TEXT field, where it is an indexed term taken as given (no analysis). The value need not exist. |
 | <a id="field-luxir.fieldfacet.sum_other_counts"></a>[`sum_other_counts`](#field-luxir.fieldfacet.sum_other_counts) | 13 | `bool` | singular | Return FacetResult.sum\_other\_counts. |
-| <a id="field-luxir.fieldfacet.sources"></a>[`sources`](#field-luxir.fieldfacet.sources) | 14 | [`CompositeSource`](#message-luxir.compositesource) | repeated | A composite facet when set, and \`field\` must then be empty: each bucket is a tuple of the sources' keys, one per source, and bucket\_ids holds one array per bucket. Buckets order by the first source, then the next, each in its own direction; \`after\` is a whole tuple (an array, null for a missing component) and the page holds the tuples after it. limit, mincount (positive), and ops apply to the tuple buckets; sort, missing, selected, term\_filter, sum\_other\_counts, and distinct counts are unsupported. |
 
 <a id="message-luxir.fieldmetadatastats"></a>
 
@@ -2916,6 +2933,7 @@ A named search operation. The name is its key in the enclosing ops map.
 | <a id="field-luxir.searchop.field_facet"></a>[`field_facet`](#field-luxir.searchop.field_facet) | 8 | [`FieldFacet`](#message-luxir.fieldfacet) | oneof [`kind`](#oneof-luxir.searchop.kind) |  |
 | <a id="field-luxir.searchop.range_facet"></a>[`range_facet`](#field-luxir.searchop.range_facet) | 9 | [`RangeFacet`](#message-luxir.rangefacet) | oneof [`kind`](#oneof-luxir.searchop.kind) |  |
 | <a id="field-luxir.searchop.query_facet"></a>[`query_facet`](#field-luxir.searchop.query_facet) | 10 | [`QueryFacet`](#message-luxir.queryfacet) | oneof [`kind`](#oneof-luxir.searchop.kind) |  |
+| <a id="field-luxir.searchop.composite_facet"></a>[`composite_facet`](#field-luxir.searchop.composite_facet) | 11 | [`CompositeFacet`](#message-luxir.compositefacet) | oneof [`kind`](#oneof-luxir.searchop.kind) |  |
 | <a id="field-luxir.searchop.expr_op"></a>[`expr_op`](#field-luxir.searchop.expr_op) | 15 | [`ExprOp`](#message-luxir.exprop) | oneof [`kind`](#oneof-luxir.searchop.kind) |  |
 | <a id="field-luxir.searchop.plugin"></a>[`plugin`](#field-luxir.searchop.plugin) | 16 | [`PluginOp`](#message-luxir.pluginop) | oneof [`kind`](#oneof-luxir.searchop.kind) | an operation registered by a compiled-in plugin |
 | <a id="field-luxir.searchop.domain"></a>[`domain`](#field-luxir.searchop.domain) | 20 | [`Domain`](#message-luxir.domain) | singular | optional override of the incoming document domain |

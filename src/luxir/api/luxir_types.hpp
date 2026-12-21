@@ -75,7 +75,7 @@ struct RankFeatureQuery;
 struct MatchPhrasePrefixQuery;
 struct Warning; struct Error;
 struct ExecutionProfile; struct ExecutionProfileOp; struct ExecutionProfilePiece;
-struct TermFilter; struct FieldFacet; struct CalendarGap; struct RangeFacet; struct QueryBucket; struct QueryFacet;
+struct TermFilter; struct FieldFacet; struct CompositeFacet; struct CompositeSource; struct CalendarGap; struct RangeFacet; struct QueryBucket; struct QueryFacet;
 struct Domain; struct SearchResponse; struct DocList; struct FacetResult;
 struct CommitParams; struct UpdateRequest; struct UpdateResponse; struct Map;
 struct GetRequest; struct DeleteRequest;
@@ -1456,7 +1456,6 @@ struct CompositeSource {
 };
 struct FieldFacet {
   std::optional<FieldFacet_::CountUnit> count_unit;
-  std::span<const CompositeSource> sources;
   ::hpp_proto::optional_indirect_view<Collapse> count_distinct;
   std::string_view field;
   std::optional<std::int64_t> limit;
@@ -1575,13 +1574,21 @@ struct RangeFacet {                                             // needs Val,Cal
   RangeFacet_::Bounds bounds = RangeFacet_::Bounds::EXPLICIT;
   bool missing = false;
 };
+struct CompositeFacet {
+  std::optional<FieldFacet_::CountUnit> count_unit;
+  std::span<const CompositeSource> sources;
+  std::optional<std::int64_t> limit;
+  std::optional<std::int64_t> mincount;
+  map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> ops;
+  ::hpp_proto::optional_indirect_view<Val> after;
+};
 struct PluginOp {
   std::string_view name;
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> params;
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> ops;
 };
-struct SearchOp {                                               // needs TopDocs,Fusion,FieldFacet,RangeFacet,QueryFacet,ExprOp,PluginOp,Domain
-  std::variant<std::monostate, TopDocs, Fusion, FieldFacet, RangeFacet, QueryFacet, ExprOp, PluginOp> kind;
+struct SearchOp {                                               // needs TopDocs,Fusion,FieldFacet,RangeFacet,QueryFacet,CompositeFacet,ExprOp,PluginOp,Domain
+  std::variant<std::monostate, TopDocs, Fusion, FieldFacet, RangeFacet, QueryFacet, CompositeFacet, ExprOp, PluginOp> kind;
   std::optional<Domain> domain;
   uint64_t flags = 0;
   uint64_t flags_set = 0;

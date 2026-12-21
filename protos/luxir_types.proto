@@ -98,6 +98,7 @@ message SearchOp {
     FieldFacet field_facet = 8;
     RangeFacet range_facet = 9;
     QueryFacet query_facet = 10;
+    CompositeFacet composite_facet = 11;
     ExprOp expr_op = 15;
     PluginOp plugin = 16;           // an operation registered by a compiled-in plugin
   }
@@ -1268,18 +1269,29 @@ message FieldFacet {
 
   // Return FacetResult.sum_other_counts.
   bool sum_other_counts = 13;
-
-  // A composite facet when set, and `field` must then be empty: each bucket
-  // is a tuple of the sources' keys, one per source, and bucket_ids holds one
-  // array per bucket. Buckets order by the first source, then the next, each
-  // in its own direction; `after` is a whole tuple (an array, null for a
-  // missing component) and the page holds the tuples after it. limit,
-  // mincount (positive), and ops apply to the tuple buckets; sort, missing,
-  // selected, term_filter, sum_other_counts, and distinct counts are unsupported.
-  repeated CompositeSource sources = 14;
 }
 
-// One key of a composite field facet's tuple. The field must be single-valued
+// Buckets of value tuples, one key per source, for paging through every
+// combination in key order. bucket_ids holds one array per bucket, the keys
+// in source order. Buckets order by the first source, then the next, each in
+// its own direction.
+message CompositeFacet {
+  repeated CompositeSource sources = 1; // required, nonempty
+  // Maximum buckets. Unset = 5; 0 = none; -1 = all.
+  optional sint64 limit = 2;
+  // Minimum bucket count; must be positive. Unset = 1, which keeps only the
+  // page in memory; a larger value counts every tuple after `after` first.
+  optional int64 mincount = 3;
+  // Starts the page after this tuple: an array with one value per source,
+  // null for a missing key, such as the previous page's
+  // FacetResult.next_after. The tuple need not exist.
+  Val after = 4;
+  map<string, SearchOp> ops = 5; // sub-operations performed per bucket
+  // Not supported yet: a composite facet counts documents.
+  optional FieldFacet.CountUnit count_unit = 6;
+}
+
+// One key of a composite facet's tuple. The field must be single-valued
 // with a column, as a collapse key.
 message CompositeSource {
   string field = 1;  // the key's field
@@ -1591,8 +1603,9 @@ message FacetResult {
   optional int64 sum_other_counts = 7;
   // When FieldFacet.sort begins with `val`: the last ordinary bucket's value
   // as in bucket_ids, to pass as the next page's FieldFacet.after. Selected
-  // buckets appended after the page do not count. Unset when the ordinary page
-  // is empty, which ends the walk.
+  // buckets appended after the page do not count. A CompositeFacet always sets
+  // its last tuple, for CompositeFacet.after. Unset when the ordinary page is
+  // empty, which ends the walk.
   Val next_after = 8;
 }
 
