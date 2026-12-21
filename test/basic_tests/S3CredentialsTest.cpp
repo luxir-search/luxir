@@ -43,8 +43,9 @@ constexpr std::string_view secrets[] = {"AKIDGEN", "synthetic-secret", "syntheti
                                         "synthetic-role", "123456789012", "/synthetic-path", "team+read", "team%2Bread"};
 
 void expectRedacted(std::string_view text, const Endpoint& endpoint) {
-  for (auto secret : secrets) EXPECT_FALSE(text.contains(secret)) << text;
-  EXPECT_FALSE(text.contains(endpoint.origin().substr(7))) << text;
+  for (auto secret : secrets) EXPECT_FALSE(text.contains(secret));
+  auto origin = endpoint.origin();
+  EXPECT_FALSE(text.contains(std::string_view(origin).substr(origin.find("://") + 3)));
 }
 
 // Collects the default logger's lines. Declared before whatever logs from a worker, so it outlives the worker.
@@ -1110,17 +1111,42 @@ TEST(S3CredentialsTest, AFixedSessionTokenIsWarnedAboutOnce) {
   EXPECT_THROW(s3FixedCredentials({"AKIDGEN1", "", ""}), ObjectStoreError);
 }
 
-// The TLS test server stands in for a credentials endpoint whose certificate chains to no system root.
-TEST(S3CredentialsTest, AnEndpointWithAnUntrustedCertificateIsRefusedBeforeAnyRequest) {
-  auto server = bucket_test::testS3Options();
-  if (!server.endpoint.starts_with("https://") || server.caFile.empty()) {
-    GTEST_SKIP() << "needs a TLS fixture (tools/s3-test-server start DIR SERVER tls)";
+TEST(S3CredentialsTest, ContainerHttpsVerifiesTheCredentialEndpoint) {
+  TlsTestCerts certs;
+  Endpoint endpoint(certs.server());
+  constexpr std::string_view target = "/synthetic-path?version=1";
+  constexpr std::string_view authorization = "Bearer synthetic-bearer";
+  S3ContainerSettings settings{.fullUri = endpoint.origin() + std::string(target), .token = std::string(authorization)};
+  auto expiry = std::chrono::sys_days(std::chrono::year(2099) / 1 / 2) + 2h + 4min + 5s;
+  endpoint.next({200, session(1, expiry)});
+
+  for (const auto& [caFile, reason] : {
+           std::pair{std::string(), "S3 container credentials: TLS verification of the endpoint failed"},
+           std::pair{(certs.dir / "missing.pem").string(), "S3 container credentials: cannot load the endpoint CA file"}}) {
+    settings.caFile = caFile;
+    auto refused = fetch(settings);
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(Kind::CONFIGURATION, refused.error().kind());
+    std::string_view message(refused.error().what());
+    EXPECT_TRUE(message == reason);
+    expectRedacted(message, endpoint);
+    EXPECT_FALSE(message.contains(certs.dir.string()));
+    EXPECT_TRUE(endpoint.requests().empty());
   }
-  // The handshake ends before any HTTP is sent: the server's log shows no request for this path.
-  auto refused = fetch({.fullUri = server.endpoint + "/synthetic-path", .token = "synthetic-bearer"});
-  ASSERT_FALSE(refused);
-  EXPECT_EQ(Kind::CONFIGURATION, refused.error().kind());
-  EXPECT_STREQ("S3 container credentials: TLS verification of the endpoint failed", refused.error().what());
+
+  settings.caFile = certs.caCert;
+  auto result = fetch(settings);
+  ASSERT_TRUE(result.has_value());
+  constexpr std::string_view access = "AKIDGEN1", secret = "synthetic-secret-1", token = "synthetic-token-1";
+  EXPECT_TRUE(result->accessKey == access);
+  EXPECT_TRUE(result->secretKey == secret);
+  EXPECT_TRUE(result->sessionToken == token);
+  EXPECT_EQ(expiry, result->expiry);
+  auto requests = endpoint.requests();
+  ASSERT_EQ(1u, requests.size());
+  EXPECT_EQ("GET", requests[0].method);
+  EXPECT_EQ(target, requests[0].target);
+  EXPECT_TRUE(requests[0].authorization == authorization);
 }
 
 // A store whose credentials come from the endpoint fixture and whose S3 requests go to a proxy that plays the

@@ -98,17 +98,18 @@ public:
                               std::string_view pinnedRole = {}) = 0;
 };
 
-// What the container source reads from the environment, frozen when a store opens.
+// Settings for the container source, frozen when a store opens.
 struct S3ContainerSettings {
   std::string relativeUri = "";  // AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: a path and optional query under relativeOrigin.
   std::string fullUri = "";      // AWS_CONTAINER_CREDENTIALS_FULL_URI. Read only without a relative URI.
   std::string tokenFile = "";    // AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE. Reopened for every request.
   std::string token = "";        // AWS_CONTAINER_AUTHORIZATION_TOKEN. Read only without a token file.
   std::string relativeOrigin = "http://169.254.170.2";  // The ECS agent. A test names its own endpoint.
+  std::string caFile = "";      // HTTPS uses system roots by default. Tests can supply private trust.
   static S3ContainerSettings environment();
 };
 
-// Throws a CONFIGURATION error for settings that name no acceptable endpoint. No I/O.
+// Throws a CONFIGURATION error for an unacceptable endpoint or HTTPS CA file. No network I/O.
 std::unique_ptr<S3CredentialFetcher> s3ContainerCredentials(S3ContainerSettings settings);
 
 struct S3ImdsSettings {

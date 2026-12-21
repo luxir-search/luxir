@@ -278,6 +278,7 @@ class ContainerCredentials final : public S3CredentialFetcher {
   std::string pin;        // Keeps the literal name localhost on loopback, whatever the resolver says of it.
   std::string tokenFile;
   std::string token;
+  s3::Trust trust;        // Private trust for the HTTPS credential endpoint, if supplied.
   std::minstd_rand random = std::minstd_rand(std::random_device()());
 
   static ObjectStoreError error(Kind kind, std::string_view reason) {
@@ -347,6 +348,7 @@ public:
     if (tokenFile.empty() && headerUnsafe(token)) {
       throw error(Kind::CONFIGURATION, "AWS_CONTAINER_AUTHORIZATION_TOKEN has control bytes");
     }
+    if (!plain) trust = s3::loadTrust(settings.caFile, "S3 container credentials: cannot load the endpoint CA file");
   }
 
   std::string_view name() const override { return "container"; }
@@ -364,7 +366,7 @@ public:
       // Sent as configured: the value names its own scheme, if it has one.
       if (!value.empty()) value.insert(0, "Authorization: ");
       auto reply = exchange(url, scheme.c_str(), "GET", {value.c_str()}, pin,
-                            stop, retried ? deadline : now + (deadline - now) / 2, name());
+                            stop, retried ? deadline : now + (deadline - now) / 2, name(), {}, &trust);
       if (stop.stop_requested()) throw cancelled();
       if (reply.oversized || reply.code == CURLE_FILESIZE_EXCEEDED) {
         throw error(Kind::RETRY_EXHAUSTED, "the reply is larger than 64 KiB");
