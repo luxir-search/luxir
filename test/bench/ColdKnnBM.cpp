@@ -8,14 +8,16 @@
 // Counters cover the request after the reader is open: calls/ops/bytes reach the
 // source, source_rounds counts cache submissions that issued source calls,
 // pinned_peak is the request's recorded pin peak and warm_calls are source calls
-// of a repeat on the same cache. Request bytes split into overlay_bytes (IVF
-// overlay files), vcol_bytes (the vector column's values) and other_bytes.
+// of a repeat on the same cache, whose median time is warm_ms. Request bytes split
+// into overlay_bytes (IVF overlay files), vcol_bytes (the vector column's values)
+// and other_bytes.
 // open_bytes and open_vcol_bytes are what opening the reader fetched.
 // LUXIR_BENCH_KNN_DOCS / _DIMS size each segment (50000 x 128; unit tests use
 // 1200 x 16; ivf_deletes_small caps it at 5000, under the vector count that
 // gives a segment its minimum lists), LUXIR_BENCH_KNN_CAP caps the cache (default ample) and
 // LUXIR_BENCH_KNN_CHUNK sets its chunk size (default 64 KiB). LUXIR_BENCH_KNN_GAP
 // sets the cache's merge gap in bytes (cache.merge-gap-bytes, default 0).
+// LUXIR_BENCH_KNN_REFINE sets the kNN's refine_candidates (default 0, the engine's choice).
 
 #include "bench/luxir_bench.h"
 #include "luxir/index/VectorIndexBuilder.h"
@@ -300,7 +302,7 @@ LocalReqHandle request(SearchEngine& engine, const std::shared_ptr<IndexReader>&
   if (shape == Shape::RETURN_VECTOR) top.fields({"id", vectorField});
   else top.fields({"id"});
   auto query = randomVector(UINT64_MAX, dims);
-  auto knn = qb::knn(mr, vectorField, query, 10);
+  auto knn = qb::knn(mr, vectorField, query, 10, 0, false, (int)envNumber("LUXIR_BENCH_KNN_REFINE", "0"));
   if (shape == Shape::HYBRID) top.rawQuery() = qb::boolean(mr, {}, {qb::match(mr, body, "t3"), knn}, {}, {}, 1);
   else top.rawQuery() = knn;
   if (shape == Shape::IVF_FILTERED) {
@@ -342,7 +344,7 @@ struct Extent {
 };
 
 struct Sample {
-  double seconds = 0;
+  double seconds = 0, warmSeconds = 0;
   uint64_t calls = 0, ops = 0, bytes = 0, rounds = 0, pinned = 0, warmCalls = 0;
   uint64_t overlay = 0, column = 0, other = 0, openBytes = 0, openColumn = 0;
 };
@@ -430,7 +432,9 @@ void coldKnn(benchmark::State& state, Shape shape, int segments) {
     }
     auto coldMark = counted->mark();
     auto warm = request(engine, reader, shape, dims);
+    auto warmStart = std::chrono::steady_clock::now();
     warm->execute(-2);
+    sample.warmSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - warmStart).count();
     require(answer(*warm, shape) == expected, "warm answer differs from the RAM image");
     auto warmMark = counted->mark();
     for (const auto& [file, after] : coldMark) {
@@ -463,8 +467,12 @@ void coldKnn(benchmark::State& state, Shape shape, int segments) {
     samples.push_back(sample);
   }
   if (samples.empty()) return;
-  std::ranges::sort(samples, {}, &Sample::seconds);
-  state.counters["median_ms"] = 500 * (samples[(samples.size() - 1) / 2].seconds + samples[samples.size() / 2].seconds);
+  auto medianMs = [&](double Sample::*field) {
+    std::ranges::sort(samples, {}, field);
+    return 500 * (samples[(samples.size() - 1) / 2].*field + samples[samples.size() / 2].*field);
+  };
+  state.counters["median_ms"] = medianMs(&Sample::seconds);
+  state.counters["warm_ms"] = medianMs(&Sample::warmSeconds);
   auto average = [&](uint64_t Sample::*field) {
     return std::accumulate(samples.begin(), samples.end(), 0.0,
         [field](double sum, const Sample& sample) { return sum + (double)(sample.*field); }) / (double)samples.size();
