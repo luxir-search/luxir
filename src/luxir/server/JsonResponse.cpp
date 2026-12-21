@@ -617,6 +617,10 @@ void appendFacetResult(std::string& out, const luxir::api::FacetResult& facet) {
     out += R"(,"other_count":)";
     appendInt<Int64Str>(out, *facet.other_count);
   }
+  if (facet.next_after.has_value()) {
+    out += R"(,"next_after":)";
+    appendOpVal<Int64Str>(out, *facet.next_after);
+  }
   out += '}';
 }
 

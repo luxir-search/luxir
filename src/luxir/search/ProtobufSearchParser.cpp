@@ -1281,8 +1281,11 @@ public:
                            facetName, &req.warnings, &parseView.fields);
       return builder.canonicalizeFieldValues(target, values, true);
     };
-    // FieldFacet.after: the start-after key of a page in value order.
+    // FieldFacet.after: the start-after key of a page in value order. A TEXT
+    // field takes it as an indexed term, as its buckets report terms: an
+    // analysis chain that is not idempotent would move the start.
     std::optional<CanonicalValueSet> after;
+    std::optional<std::string> afterTerm;
     bool afterDescending = false;
     if (facetReq.after.has_value()) {
       std::string name = std::format("facet '{}': after", facetName);
@@ -1292,11 +1295,17 @@ public:
       afterDescending = facetReq.sort[0].dir == api::SortSpec_::SortDir::DESC;
       ValueSequence value(*facetReq.after, name, ValueSequence::NullError::MUST_NOT_BE_NULL);
       if (value.size() != 1) throw RequestError(name + " must be a single value");
-      after = canonicalValues(value);
+      if (FieldType::storage(ftype->type()) == FieldType::Storage::TEXT) {
+        const auto* term = std::get_if<std::string_view>(&facetReq.after->kind);
+        if (term == nullptr) throw RequestError(name + " must be a string (an indexed term)");
+        afterTerm = std::string(*term);
+      } else {
+        after = canonicalValues(value);
+      }
       // A value with no position in the field's order (no term after
       // analysis, or several) cannot resume a page: ignoring it would hand a
       // paging client the first page again.
-      if (after->size() != 1) {
+      if (after && after->size() != 1) {
         throw RequestError(name + " must be one value of field '" + std::string(facetField)
             + "'; it analyzes to " + std::to_string(after->size()) + " terms");
       }
@@ -1411,8 +1420,7 @@ public:
         if (measure != nullptr) throw RequestError("TEXT field_facet distinct counts are not supported yet");
         facet = luxir::arenaCreate<FullTextFacetReq>(req.arena, req, view(), facetReq,
             facetField, facetName, limit, minCount, missing, selectedStrings,
-            after ? std::optional<std::string>(after->terms()[0]) : std::nullopt,
-            afterDescending);
+            std::move(afterTerm), afterDescending);
         break;
       default: ;
     }

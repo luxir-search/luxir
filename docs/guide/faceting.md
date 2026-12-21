@@ -294,7 +294,7 @@ the facet's `limit: 10` returns up to ten categories.
 | `selected` | Values that refine the result set and stay visible as buckets. See [Multi-select navigation](#multi-select-navigation). |
 | `selection_mode` | `any` (default) or `all`: match any selected value, or require every one. |
 | `term_filter` | Restricts which values can become buckets; counts stay exact. Numeric, boolean, and date fields accept only `include` and `exclude`. See [Filtering bucket terms](#filtering-bucket-terms). |
-| `after` | Start the page after this bucket value. Requires `sort` to begin with `_key`. |
+| `after` | Start the page after this bucket value, the previous page's `next_after`. Requires `sort` to begin with `_key`. |
 | `other_count` | Also return `other_count`, the summed counts of the values left off the page. |
 | `sources` | Bucket by a tuple of fields instead of one field. See [Composite buckets](#composite-buckets). |
 
@@ -354,12 +354,15 @@ The count-descending default can stop reading counts as soon as the page is
 certain; other orders read every counted value. `mincount: 0` zero-count
 buckets compete for the page in any order, so `_count asc` returns them first.
 
-To walk all values in value order, sort by `_key` and pass the last value of
-the previous page as `after`. The next page holds the values after it in the
-sort direction; the value itself need not exist, and a value past the last
-one returns an empty page. `after` is coerced like a `selected` value, and
-must be exactly one value of the field: a text value that analyzes to no term
-or to several is a request error.
+To walk all values in value order, sort by `_key` and pass the previous
+page's `next_after` as `after`. `next_after` is the last bucket of the page,
+as it appears in the buckets, before any `selected` buckets appended after
+the page; it is absent once a page has no ordinary buckets, which ends the
+walk. The next page holds the values after it in the sort direction; the
+value itself need not exist, and a value past the last one returns an empty
+page. `after` is coerced like a `selected` value, except on a text field,
+where it is an indexed term used as given, without analysis (buckets report
+indexed terms, and analyzing one again could move it).
 
 ```json
 {"field": "category_s", "limit": 100, "sort": ["_key"], "after": "classic"}

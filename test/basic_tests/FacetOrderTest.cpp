@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <format>
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
@@ -65,6 +66,9 @@ protected:
     nm.type = api::FieldDef::FieldClass::INT;
     nm.index = api::FieldDef::IndexMode::MATCH;
     nm.multi = api::FieldDef::MultiMode::SINGLE;
+    // mapped_t indexes a as b and b as c: analyzing its own terms again moves them.
+    ASSERT_TRUE(api::read_json(schema.field("mapped_t"), R"({"type":"text","analyzer":{"tokenizer":"whitespace",
+        "char_filters":[{"name":"mapping","params":{"mappings":["a => b","b => c"]}}]}})", schema.mr()));
     schema.set(helper.collection());
     struct Row { const char* cat; int64_t n; int count; };
     const std::vector<Row> rows{{"a", 1, 5}, {"b", 2, 3}, {"c", 3, 3}, {"d", 4, 1}, {"e", 5, 2}};
@@ -75,7 +79,8 @@ protected:
         for (int i = 0; i < row.count; i++) {
           if (i % 2 != segment) continue;
           docs.push_back(flatdoc("id", "d" + std::to_string(id++), "cat_s", row.cat,
-                                 "n_i", row.n, "nm_i", row.n, "body_t", row.cat, "v_i", (int64_t)i));
+                                 "n_i", row.n, "nm_i", row.n, "body_t", row.cat, "mapped_t", row.cat,
+                                 "v_i", (int64_t)i));
         }
       }
       docs.push_back(flatdoc("id", "m" + std::to_string(segment), "v_i", (int64_t)7));
@@ -90,6 +95,7 @@ protected:
     std::string error;
     std::vector<std::string> strategies;  // the facet's profile pieces
     std::vector<std::string> top;  // the "top" metric per bucket, if any
+    std::optional<std::string> next;  // next_after
   };
 
   Result run(const std::string& facet, const std::string& query = "") {
@@ -117,6 +123,7 @@ protected:
       result.buckets.emplace_back(label(*facetResult.bucket_ids, i), facetResult.counts[i]);
     }
     result.other = facetResult.other_count;
+    if (facetResult.next_after) result.next = text(*facetResult.next_after);
     for (const auto& [name, values] : facetResult.ops) {
       if (name != "top") continue;
       for (const auto& value : std::get<api::ArrVal>(values->kind).v) result.top.push_back(text(value));
@@ -176,6 +183,38 @@ TEST_F(FacetOrderTest, afterPagesInKeyOrder) {
   EXPECT_EQ((Buckets{{"4", 1}}), ok(R"({"field":"n_i","limit":1,"sort":["_key"],"after":3})"));
   EXPECT_EQ((Buckets{{"2", 3}}), ok(R"({"field":"n_i","limit":1,"sort":["_key desc"],"after":3})"));
   EXPECT_NE(std::string::npos, run(R"({"field":"cat_s","after":"b"})").error.find("requires sort to begin with _key"));
+}
+
+// Following next_after visits every ordinary bucket once and ends, even with
+// a selected bucket appended after each page.
+TEST_F(FacetOrderTest, nextAfterWalksEveryBucket) {
+  auto walk = [&](const std::string& facet, bool quote) {
+    std::map<std::string, int> seen;
+    std::string after;
+    for (int page = 0; page < 10; page++) {
+      auto result = run(facet + after + "}");
+      EXPECT_TRUE(result.error.empty()) << result.error;
+      for (const auto& bucket : result.buckets) seen[bucket.first]++;
+      if (!result.next) return seen;
+      after = R"(,"after":)" + (quote ? "\"" + *result.next + "\"" : *result.next);
+    }
+    ADD_FAILURE() << "the walk did not end: " << facet;
+    return seen;
+  };
+  for (std::string dir : {"asc", "desc"}) {
+    SCOPED_TRACE(dir);
+    // d / 4 is appended to the pages that do not hold it: 4 pages of 2.
+    auto strings = walk(R"({"field":"cat_s","limit":2,"selected":"d","sort":["_key )" + dir + "\"]", true);
+    EXPECT_EQ((std::map<std::string, int>{{"a", 1}, {"b", 1}, {"c", 1}, {"d", 4}, {"e", 1}}), strings);
+    auto ints = walk(R"({"field":"n_i","limit":2,"selected":4,"sort":["_key )" + dir + "\"]", false);
+    EXPECT_EQ((std::map<std::string, int>{{"1", 1}, {"2", 1}, {"3", 1}, {"4", 4}, {"5", 1}}), ints);
+  }
+  // A text after is not analyzed again: b, sent back, is not read as c.
+  EXPECT_EQ((std::map<std::string, int>{{"b", 1}, {"c", 1}, {"d", 1}, {"e", 1}}),
+            walk(R"({"field":"mapped_t","limit":1,"sort":["_key"])", true));
+  // Only a sort that begins with the value pages.
+  EXPECT_FALSE(run(R"({"field":"cat_s","limit":2})").next.has_value());
+  EXPECT_EQ(std::optional<std::string>("b"), run(R"({"field":"cat_s","limit":2,"sort":["_key","_count"]})").next);
 }
 
 TEST_F(FacetOrderTest, zeroCountsInOtherOrders) {
@@ -317,10 +356,10 @@ TEST_F(FacetOrderTest, numericTermFilter) {
 }
 
 TEST_F(FacetOrderTest, afterOutsideTheField) {
-  // A start with no single term in the field is an error, not the first page.
-  auto error = run(R"({"field":"body_t","sort":["_key"],"after":"!!"})").error;
-  EXPECT_NE(std::string::npos, error.find("must be one value of field")) << error;
-  EXPECT_FALSE(run(R"({"field":"body_t","sort":["_key"],"after":"two words"})").error.empty());
+  // A text field takes an indexed term as given, so it must be a string.
+  auto error = run(R"({"field":"body_t","sort":["_key"],"after":3})").error;
+  EXPECT_NE(std::string::npos, error.find("must be a string")) << error;
+  EXPECT_EQ((Buckets{{"a", 5}}), ok(R"({"field":"body_t","limit":1,"sort":["_key"],"after":"!!"})"));
   EXPECT_FALSE(run(R"({"field":"n_i","sort":["_key"],"after":"x"})").error.empty());
   // A start past the last value pages to an empty page.
   EXPECT_TRUE(ok(R"({"field":"cat_s","sort":["_key"],"after":"zz"})").empty());

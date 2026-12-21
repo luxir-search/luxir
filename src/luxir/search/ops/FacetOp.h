@@ -479,6 +479,31 @@ protected:
     return std::ranges::any_of(sortKeys, [](const auto& key) { return key.kind == SortKey::METRIC; });
   }
 
+  // FacetResult.next_after for a page in key order: the last ordinary
+  // bucket's id as emitted, ahead of any appended selections. Unset when the
+  // ordinary page is empty, so a client knows the walk is done.
+  template <typename Bucket>
+  void setNextAfter(api::FacetResult& out, const std::vector<Bucket>& page,
+                    std::pmr::memory_resource& mr) const {
+    if (sortKeys.empty() || sortKeys[0].kind != SortKey::KEY || !out.bucket_ids) return;
+    size_t ordinary = page.size();
+    while (ordinary > 0 && page[ordinary - 1].appended) ordinary--;
+    if (ordinary == 0) return;
+    size_t i = ordinary - 1;
+    auto* value = api::build::allocMessage<api::Val>(mr);
+    std::visit([&](const auto& column) {
+      using Column = std::decay_t<decltype(column)>;
+      if constexpr (std::is_same_v<Column, api::ColVal>) *value = column.v[i];
+      else if constexpr (std::is_same_v<Column, api::ColStr> || std::is_same_v<Column, api::ColInt>
+                         || std::is_same_v<Column, api::ColFloat> || std::is_same_v<Column, api::ColDouble>) {
+        value->kind = column.v[i];
+      } else {
+        assert(false);
+      }
+    }, out.bucket_ids->kind);
+    out.next_after = value;
+  }
+
 public:
   void init() override {
     FacetReq::init();
@@ -726,6 +751,7 @@ public:
       for (const auto& bucket : finalized) emitted.emplace_back(label(bucket), bucket.count);
       auto& out = *slotArm<luxir::api::FacetResult>(nullptr);
       fieldOp().emitFieldBuckets(out, emitted, op.req.lastResponse->mr);
+      fieldOp().setNextAfter(out, finalized, op.req.lastResponse->mr);
       if (fieldOp().missing) out.missing = missing;
       out.other_count = other;
       using ChildKey = std::conditional_t<std::is_same_v<Label, std::string>, std::string_view, Label>;
@@ -910,6 +936,7 @@ public:
         emitted.emplace_back(resolveLabel(bucket), bucket.count);
       }
       fieldOp().emitFieldBuckets(facetResultProto, emitted, mr);
+      fieldOp().setNextAfter(facetResultProto, finalized, mr);
       if (missing) {
         facetResultProto.missing = missing_count;
       }
@@ -1787,7 +1814,7 @@ class FullTextFacetReq : public FieldFacetReq {
     }
   };
 
-  // FieldFacet.after as an analyzed term, and its direction.
+  // FieldFacet.after, an indexed term as given, and its direction.
   std::optional<std::string> afterTerm;
   bool afterDescending = false;
 
@@ -2074,6 +2101,7 @@ public:
         countVec.emplace_back(std::move(*bucket.key), bucket.count);
       }
       thisOp().emitFieldBuckets(facetResultProto, countVec, mr);
+      thisOp().setNextAfter(facetResultProto, finalized, mr);
       if (missing) {
         facetResultProto.missing = merged.missing_num;
       }

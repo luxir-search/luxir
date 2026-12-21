@@ -175,6 +175,9 @@ TEST_F(FlattenedFieldTest, keyPathFacets) {
   EXPECT_EQ((M{{"web", 2}}), buckets(*request, "pre"));
   EXPECT_EQ((M{{"db", 1}}), buckets(*request, "inc"));
   EXPECT_EQ((M{{"web", 2}}), buckets(*request, "page"));
+  // The next page starts after the bare value, as the bucket reports it.
+  EXPECT_EQ("web", std::get<std::string_view>(
+      request->responses[0]->proto.ops.at("page")->facetResult()->next_after->kind));
 }
 
 TEST_F(FlattenedFieldTest, retrievalReturnsTheObject) {

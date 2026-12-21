@@ -1538,6 +1538,7 @@ struct FacetResult {                                           // needs Column (
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> ops;
   int64_t offset = 0;
   std::optional<std::int64_t> other_count;
+  ::hpp_proto::optional_indirect_view<Val> next_after;
 };
 struct Val {                                                   // needs Map,ArrVal,Arr*,Vector,ArrVector,DocList,FacetResult
   std::variant<std::monostate, google::protobuf::NullValue, std::string_view, std::int64_t,

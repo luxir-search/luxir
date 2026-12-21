@@ -1260,8 +1260,9 @@ message FieldFacet {
 
   // Starts the ordinary page after this bucket value, for paging in value
   // order: requires sort to begin with `_key`, and keeps only values after it
-  // in that key's direction. Coerced as a selected value; the value need not
-  // exist.
+  // in that key's direction. Pass the previous page's FacetResult.next_after.
+  // Coerced as a selected value, except on a TEXT field, where it is an
+  // indexed term taken as given (no analysis). The value need not exist.
   Val after = 12;
 
   // Return FacetResult.other_count.
@@ -1587,6 +1588,11 @@ message FacetResult {
   // ordinary buckets (passing term_filter and after, at any count) but are not
   // on the ordinary page. Selected buckets appended after the page count here.
   optional int64 other_count = 7;
+  // When FieldFacet.sort begins with `_key`: the last ordinary bucket's value
+  // as in bucket_ids, to pass as the next page's FieldFacet.after. Selected
+  // buckets appended after the page do not count. Unset when the ordinary page
+  // is empty, which ends the walk.
+  Val next_after = 8;
 }
 
 //

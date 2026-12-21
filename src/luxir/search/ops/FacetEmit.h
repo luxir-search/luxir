@@ -36,6 +36,8 @@ struct FinalizedFacetBucket {
   int64_t count = 0;
   std::optional<Payload> payload;
   size_t pinIndex = std::numeric_limits<size_t>::max();
+  // A selected value appended after the ordinary page.
+  bool appended = false;
 
   bool pinned() const {
     return pinIndex != std::numeric_limits<size_t>::max();
@@ -178,6 +180,7 @@ void mergePinnedBuckets(
         .count = pinValues[i].count,
         .payload = pinValues[i].payload,
         .pinIndex = i,
+        .appended = true,
     });
   }
 }
