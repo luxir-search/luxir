@@ -450,25 +450,6 @@ static bool tryOrdinalArrays(SearchRequest& req, PostingsReader& reader, const D
 
 } // namespace retrieval
 
-template<bool Dense>
-class CheckedDirectDoc {
-  OrdColReader::PointOrds values;
-  uint32_t range;
-  SegmentReadContext context;
-
-public:
-  CheckedDirectDoc(const OrdColReader& column, PostingsReader& postings, const DecodedFieldRecord& info)
-      : values(column), range((uint32_t)info.indexedTotals().numTerms - Dense),
-        context{&postings.core(), info.name, info.ordColumn()->location.filenum()} {}
-
-  [[gnu::always_inline]] int32_t ordAt(int32_t doc) const {
-    uint32_t ord = values.valueAt<field_parts::OrdMode::DIRECT>(doc);
-    return OrdColReader::Points::checkSelectedOrd(ord, Dense, range, [&] {
-      context.invalid("encoded ordinal outside the dictionary", "ordinal column");
-    });
-  }
-};
-
 template<class Output>
 [[gnu::noinline]] static void loadWholeOrdinals(PostingsReader& postings, const DecodedFieldRecord& info,
     FieldType& fieldType, std::span<RowIndex> rows, std::span<const segdoc> segDocs, std::span<std::string_view> single,
@@ -487,15 +468,14 @@ template<class Output>
                                                        present, mr, output, retrieval, dictionary);
     }
   };
+  // The reader checks each decoded ordinal against the dictionary.
+  OrdColReader::PointOrds values(ordinals);
   if (info.ordColumn()->mode == field_parts::OrdMode::PREDICTED) {
-    OrdColReader::PointOrds values(ordinals);
     load.template operator()<&OrdColReader::PointOrds::valueAt<field_parts::OrdMode::PREDICTED>>(values);
   } else if (dense) {
-    CheckedDirectDoc<true> values(ordinals, postings, info);
-    load.template operator()<&CheckedDirectDoc<true>::ordAt, true>(values);
+    load.template operator()<&OrdColReader::PointOrds::valueAt<field_parts::OrdMode::DIRECT>, true>(values);
   } else {
-    CheckedDirectDoc<false> values(ordinals, postings, info);
-    load.template operator()<&CheckedDirectDoc<false>::ordAt>(values);
+    load.template operator()<&OrdColReader::PointOrds::valueAt<field_parts::OrdMode::DIRECT>>(values);
   }
   source.releaseCover();
   retrieval.finish(dictionary);

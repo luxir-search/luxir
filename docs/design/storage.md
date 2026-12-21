@@ -622,6 +622,15 @@ segment; so is a block a merge copies whole. The unchecked scan and point
 decodes clamp what they index instead, so a damaged payload yields wrong
 values but never a read or write outside the block or the output.
 
+An indexed string's ord column holds a term ordinal per doc (DOC_ID, 0 for
+a missing doc) or per value (RANK), bit-packed DIRECT or in 4096-value
+PREDICTED blocks of residuals against a fitted line, each with a 32-byte
+descriptor. Sort, facets, collapse and merge index dictionary-sized arrays by
+ordinal, so every ord column read checks what it decodes instead of
+clamping: a PREDICTED descriptor against the payload before its block is
+read, and each ordinal against the term count (a bulk read compares the
+largest of its 128 values once). Damage is reported as a corrupt segment.
+
 Integer sums and averages and numeric extrema can use this metadata for
 fully selected leaves. A filtered request can select by value rank on a dense
 single-valued column. Partial leaves are decoded, as are floating maxima

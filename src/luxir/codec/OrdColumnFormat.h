@@ -120,13 +120,6 @@ struct OrdColumnFormat {
     return info;
   }
 
-  // The value at `rankInBlock` of a PREDICTED block, from its descriptor and
-  // its packed residuals (unused for a 0-bit block).
-  static int64_t predictedValue(const PredictedBlockInfo& info, const char* packed, uint32_t rankInBlock) {
-    uint32_t residual = info.bits ? LinearPack::select32(packed, rankInBlock, info.bits, LinearPack::mask32(info.bits)) : 0;
-    return predict(info, rankInBlock) + residual;
-  }
-
   // A PREDICTED value from an untrusted descriptor, wrapping rather than
   // overflowing: the scaled term has magnitude <= 2^61 and the intercept
   // <= 2^63, so adding a uint32 residual cannot wrap a negative result into
@@ -134,6 +127,19 @@ struct OrdColumnFormat {
   [[gnu::always_inline]] static uint64_t reconstruct(const PredictedBlockInfo& info, uint32_t rank, uint32_t residual) {
     static_assert(BLOCK_SIZE <= 1u << (BLOCK_SLOPE_SHIFT - 2));
     return (uint64_t)(((__int128)rank * info.scaledSlope) >> BLOCK_SLOPE_SHIFT) + (uint64_t)info.intercept + residual;
+  }
+
+  // Whether every value at ranks [first, last] of a PREDICTED block lies in
+  // [minimum, minimum + range], whatever its residuals: the line is monotonic,
+  // so its ends bound the predictions. The descriptor must be checked.
+  static bool predictionsInRange(const PredictedBlockInfo& info, uint32_t first, uint32_t last,
+                                 uint32_t minimum, uint32_t range) {
+    auto at = [&](uint32_t rank) {
+      return (__int128)info.intercept + (((__int128)rank * info.scaledSlope) >> BLOCK_SLOPE_SHIFT);
+    };
+    __int128 low = at(first), high = at(last);
+    if (low > high) std::swap(low, high);
+    return low >= minimum && high + LinearPack::mask32(info.bits) <= (__int128)minimum + range;
   }
 
   // Whether a decoded ordinal lies in [minimum, minimum + range].

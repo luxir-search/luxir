@@ -58,34 +58,56 @@ private:
   const char* blockMeta = nullptr;  // The prediction metadata, if present.
   MonoReader endValueRanks;  // Maps each doc rank to its end value rank.
   int64_t values = 0;  // Number of values in the column.
+  int64_t count = 0;  // Number of encoded entries: values, or one per doc in a DOC_ID column.
+  uint64_t valuesBytes = 0;  // Payload length, which bounds each PREDICTED block.
+  SegmentReadContext context;  // Reports damaged descriptors and ordinals.
   int32_t maxDoc = 0;
+  uint32_t minOrdinal = 0;  // 1 unless a sparse DOC_ID column marks missing docs with 0.
+  uint32_t ordinalRange = UINT32_MAX;  // The highest valid ordinal minus minOrdinal.
   field_parts::OrdMode mode;
   field_parts::OrdIndexing indexing;
   uint8_t width = 0;  // Bits per ordinal in the direct layout.
   uint32_t mask = 0;  // Extracts one ordinal from packed bits.
   bool array = false;  // Values retain their input order and repeats.
 
-  PredictedBlockInfo blockInfo(uint64_t block) const {
+  [[noreturn, gnu::cold]] void invalid(std::string_view reason) const { context.invalid(reason, "ordinal column"); }
+
+  // Decoded ordinals index dictionary-sized arrays without a check, so damaged
+  // bytes must not get past here: one outside [minOrdinal, numTerms] throws.
+  [[gnu::always_inline]] uint32_t checkedOrd(uint64_t ordinal) const {
+    if (!OrdColumnFormat::ordInRange(ordinal, minOrdinal, ordinalRange)) [[unlikely]] {
+      invalid("encoded ordinal outside the dictionary");
+    }
+    return (uint32_t)ordinal;
+  }
+
+  // The descriptor of PREDICTED block `block`, checked against the payload.
+  PredictedBlockInfo checkedBlock(uint64_t block) const {
     PredictedBlockInfo info;
     memcpy(&info, blockMeta + block * sizeof(PredictedBlockInfo), sizeof(info));
+    uint64_t span = std::min<uint64_t>(BLOCK_SIZE, (uint64_t)count - block * BLOCK_SIZE);
+    if (const char* reason = OrdColumnFormat::invalidBlock(info, span, valuesBytes)) [[unlikely]] invalid(reason);
     return info;
   }
 
   uint32_t directValueAt(int64_t index) const {
     assert(index >= 0 && index < encodedValues());
     assert(mode == field_parts::OrdMode::DIRECT);
-    return LinearPack::select32(blocks, (uint64_t)index, width, mask);
+    return checkedOrd(LinearPack::select32(blocks, (uint64_t)index, width, mask));
+  }
+
+  // The ordinal at `rankInBlock` of a checked PREDICTED block.
+  [[gnu::always_inline]] uint32_t predictedOrd(const PredictedBlockInfo& info, uint32_t rankInBlock) const {
+    // A 0-bit block, constant or exactly linear, reads no payload.
+    uint32_t residual = info.bits
+        ? LinearPack::select32(blocks + info.payloadOffset, rankInBlock, info.bits, LinearPack::mask32(info.bits)) : 0;
+    return checkedOrd(OrdColumnFormat::reconstruct(info, rankInBlock, residual));
   }
 
   uint32_t predictedValueAt(int64_t index) const {
     assert(index >= 0 && index < encodedValues());
     assert(mode == field_parts::OrdMode::PREDICTED);
-    uint64_t block = (uint64_t)index / BLOCK_SIZE;
-    uint32_t rankInBlock = (uint32_t)((uint64_t)index % BLOCK_SIZE);
-    PredictedBlockInfo info = blockInfo(block);
-    int64_t value = OrdColumnFormat::predictedValue(info, blocks + info.payloadOffset, rankInBlock);
-    assert(value >= 0 && value <= INT32_MAX);
-    return (uint32_t)value;
+    return predictedOrd(checkedBlock((uint64_t)index / BLOCK_SIZE), (uint32_t)((uint64_t)index % BLOCK_SIZE));
   }
 
   uint32_t valueAt(int64_t index) const {
@@ -104,7 +126,6 @@ private:
     assert(indexing == field_parts::OrdIndexing::DOC_ID);
     int32_t present = 0;
     auto keep = [&](int32_t doc, uint32_t ord) LUXIR_INLINE {
-      assert(ord <= INT32_MAX);
       docsOut[present] = doc;
       ordsOut[present] = (int32_t)ord;
       present += ord != 0;
@@ -115,24 +136,45 @@ private:
       const char* base = blocks;
       uint8_t packedWidth = width;
       uint32_t valueMask = mask;
+      uint32_t lowest = minOrdinal, range = ordinalRange;
       visitDocs([&](int32_t doc) LUXIR_INLINE {
         assert(doc >= 0 && doc < encodedValues());
-        keep(doc, LinearPack::select32(base, (uint64_t)doc, packedWidth, valueMask));
+        uint32_t ord = LinearPack::select32(base, (uint64_t)doc, packedWidth, valueMask);
+        if (!OrdColumnFormat::ordInRange(ord, lowest, range)) [[unlikely]] invalid("encoded ordinal outside the dictionary");
+        keep(doc, ord);
       });
     } else {
+      // Ascending docs check each block's descriptor once.
+      uint64_t current = UINT64_MAX;
+      PredictedBlockInfo info{};
       visitDocs([&](int32_t doc) LUXIR_INLINE {
-        keep(doc, predictedValueAt(doc));
+        assert(doc >= 0 && doc < encodedValues());
+        uint64_t block = (uint64_t)doc / BLOCK_SIZE;
+        if (block != current) [[unlikely]] {
+          info = checkedBlock(block);
+          current = block;
+        }
+        keep(doc, predictedOrd(info, (uint32_t)doc % BLOCK_SIZE));
       });
     }
     return present;
   }
 
-  void openLayout(const DecodedFieldRecord& fieldInfo) {
+  void openLayout(PostingsReader& reader, const DecodedFieldRecord& fieldInfo) {
     const auto* ord = fieldInfo.ordColumn();
     if (!ord) missingColumn(fieldInfo, "ordinal");
     mode = ord->mode;
     indexing = ord->indexing;
-    width = OrdColumnFormat::width(fieldInfo.indexedTotals().numTerms);
+    count = field_parts::OrdColumn::encodedCount(indexing, maxDoc, values);
+    valuesBytes = ord->valuesBytes;
+    context = segmentReadContext(reader.core(), fieldInfo, ord->location.filenum());
+    // The same rule as Points: only a sparse DOC_ID column stores 0, for a missing doc.
+    // The record check bounds numTerms by INT32_MAX.
+    uint64_t numTerms = fieldInfo.indexedTotals().numTerms;
+    minOrdinal = fieldInfo.docsWithField == maxDoc || indexing == field_parts::OrdIndexing::RANK;
+    if (count && minOrdinal && !numTerms) [[unlikely]] invalid("ordinal column has no terms");
+    ordinalRange = numTerms ? (uint32_t)numTerms - minOrdinal : 0;
+    width = OrdColumnFormat::width(numTerms);
     mask = LinearPack::mask32(width);
   }
 
@@ -140,7 +182,7 @@ public:
   OrdColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo)
       : docs(reader, fieldInfo), values(fieldInfo.numValues), maxDoc(reader.maxDoc()),
         array((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0) {
-    openLayout(fieldInfo);
+    openLayout(reader, fieldInfo);
     blocks = reader.core().slice(fieldInfo.ordColumn()->values(), PartKind::COLUMN).data();
     if (auto metadata = fieldInfo.ordBlockMetadata(maxDoc)) {
       blockMeta = reader.core().slice(metadata, PartKind::COLUMN_INDEX).data();
@@ -153,7 +195,7 @@ public:
       : docs(fieldInfo.docsWithField, reader.maxDoc()), blocks(bound),
         values(fieldInfo.numValues), maxDoc(reader.maxDoc()),
         array((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0) {
-    openLayout(fieldInfo);
+    openLayout(reader, fieldInfo);
     assert(bound && !fieldInfo.endValueRanks());
     assert(fieldInfo.docsWithField == maxDoc || indexing == field_parts::OrdIndexing::DOC_ID);
     if (mode == field_parts::OrdMode::PREDICTED) blockMeta = bound + fieldInfo.ordColumn()->valuesBytes;
@@ -161,16 +203,16 @@ public:
 
   // Raw direct view used by low-level codecs and format tests.
   OrdColReader(const char* encoded, int32_t numDocs, uint8_t width)
-      : docs(numDocs), blocks(encoded), values(numDocs), maxDoc(numDocs),
-        mode(field_parts::OrdMode::DIRECT), indexing(field_parts::OrdIndexing::DOC_ID),
-        width(width), mask(LinearPack::mask32(width)) {}
+      : docs(numDocs), blocks(encoded), values(numDocs), count(numDocs), maxDoc(numDocs),
+        ordinalRange(LinearPack::mask32(width)), mode(field_parts::OrdMode::DIRECT),
+        indexing(field_parts::OrdIndexing::DOC_ID), width(width), mask(LinearPack::mask32(width)) {}
 
   int64_t numValues() const noexcept {
     return values;
   }
 
   int64_t encodedValues() const noexcept {
-    return field_parts::OrdColumn::encodedCount(indexing, maxDoc, values);
+    return count;
   }
 
   bool multiArray() const noexcept { return array; }
@@ -205,7 +247,6 @@ public:
       if (rank < 0) return 0;
       ord = valueAt(rank);
     }
-    assert(ord <= INT32_MAX);
     return (int32_t)ord;
   }
 
@@ -228,9 +269,7 @@ public:
     }
     auto [start, end] = getStartEndValueRank(docRank);
     assert(start < end);
-    uint32_t ord = valueAt(start);
-    assert(ord <= INT32_MAX);
-    return (int32_t)ord;
+    return (int32_t)valueAt(start);
   }
 
   class PointOrds {
@@ -240,9 +279,7 @@ public:
     explicit PointOrds(const OrdColReader& col) : col(col) {}
 
     int32_t valueAt(int64_t index) const {
-      uint32_t ord = col.valueAt(index);
-      assert(ord <= INT32_MAX);
-      return (int32_t)ord;
+      return (int32_t)col.valueAt(index);
     }
 
     template<field_parts::OrdMode Mode>
@@ -254,30 +291,42 @@ public:
         static_assert(Mode == field_parts::OrdMode::PREDICTED);
         ord = col.predictedValueAt(index);
       }
-      assert(ord <= INT32_MAX);
       return (int32_t)ord;
     }
   };
 
-  // The `count` values from index `start`, a multiple of BULK_SIZE, in one
-  // bulk unpack (count <= BULK_SIZE).
-  void unpack(int64_t start, uint32_t count, uint32_t* out) const {
-    assert(start >= 0 && start % BULK_SIZE == 0 && count <= BULK_SIZE);
-    assert(start + count <= encodedValues());
+  // The `n` values from index `start`, a multiple of BULK_SIZE, in one bulk
+  // unpack (n <= BULK_SIZE). A PREDICTED run whose line and widest residual
+  // stay in range needs no check per value. Otherwise, and for DIRECT, the
+  // range check compares the largest value less minOrdinal once: 0 wraps to
+  // the top in a positive column.
+  void unpack(int64_t start, uint32_t n, uint32_t* out) const {
+    assert(start >= 0 && start % BULK_SIZE == 0 && n <= BULK_SIZE);
+    assert(start + n <= encodedValues());
     if (mode == field_parts::OrdMode::DIRECT) {
-      LinearPack::unpack128(blocks, (uint64_t)start, count, width, mask, out);
+      LinearPack::unpack128(blocks, (uint64_t)start, n, width, mask, out);
+      uint32_t highest = 0;
+      for (uint32_t i = 0; i < n; i++) highest = std::max(highest, out[i] - minOrdinal);
+      if (highest > ordinalRange) [[unlikely]] invalid("encoded ordinal outside the dictionary");
       return;
     }
     uint64_t block = (uint64_t)start / BLOCK_SIZE;
     uint32_t rankInBlock = (uint32_t)((uint64_t)start % BLOCK_SIZE);
-    PredictedBlockInfo info = blockInfo(block);
-    LinearPack::unpack128(blocks + info.payloadOffset, rankInBlock, count,
+    PredictedBlockInfo info = checkedBlock(block);
+    LinearPack::unpack128(blocks + info.payloadOffset, rankInBlock, n,
                           info.bits, LinearPack::mask32(info.bits), out);
-    for (uint32_t i = 0; i < count; i++) {
-      int64_t value = OrdColumnFormat::predict(info, rankInBlock + i) + out[i];
-      assert(value >= 0 && value <= INT32_MAX);
+    if (n && OrdColumnFormat::predictionsInRange(info, rankInBlock, rankInBlock + n - 1, minOrdinal, ordinalRange))
+        [[likely]] {
+      for (uint32_t i = 0; i < n; i++) out[i] += (uint32_t)OrdColumnFormat::predict(info, rankInBlock + i);
+      return;
+    }
+    uint64_t highest = 0;
+    for (uint32_t i = 0; i < n; i++) {
+      uint64_t value = OrdColumnFormat::reconstruct(info, rankInBlock + i, out[i]);
+      highest = std::max(highest, value - minOrdinal);
       out[i] = (uint32_t)value;
     }
+    if (highest > ordinalRange) [[unlikely]] invalid("encoded ordinal outside the dictionary");
   }
 
   // presentOrds over ascending `docs`.
@@ -327,9 +376,7 @@ public:
     }
 
     int32_t valueAt(int64_t index) {
-      uint32_t ord = rawAt(index);
-      assert(ord <= INT32_MAX);
-      return (int32_t)ord;
+      return (int32_t)rawAt(index);
     }
   };
   using BulkOrds = BulkValues<OrdColReader>;
@@ -705,6 +752,9 @@ public:
 
   void unpack(int64_t start, uint32_t count, uint32_t* out) const {
     LinearPack::unpack128(payload.data(), (uint64_t)start, count, points.width, mask, out);
+    uint32_t highest = 0;
+    for (uint32_t i = 0; i < count; i++) highest = std::max(highest, out[i] - points.minOrdinal);
+    if (highest > points.ordinalRange) [[unlikely]] points.invalid("encoded ordinal outside the dictionary");
   }
 };
 

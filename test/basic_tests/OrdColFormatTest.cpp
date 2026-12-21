@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
+#include <cstring>
 #include <iterator>
 #include <numeric>
 #include <string>
@@ -20,6 +22,7 @@
 #include "luxir/search/SortField.h"
 #include "luxir/server/LuxirNode.h"
 #include "luxir/util/Uuid.h"
+#include "luxir/util/luxir_util.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
@@ -1320,6 +1323,109 @@ TEST_F(OrdColFormatTest, rejectsDamagedOrdinalPoints) {
   EXPECT_THROW(direct.directOrd(0, window.bind(ReadView(bytes.data(), 1))), SegmentCorruptError);
 }
 
+// Damaged `_s` ord column bytes fail each OrdColReader read, point and bulk,
+// rather than reading outside the column or yielding an ordinal outside the
+// dictionary: 5 terms take 3 bits, so DIRECT bits can decode 6 and 7.
+TEST_F(OrdColFormatTest, ordColReaderRejectsDamagedColumns) {
+  using Format = OrdColWriter::FormatOverride;
+  using Record = OrdColumnFormat::PredictedBlockInfo;
+  for (auto format : {Format::DIRECT, Format::PREDICTED}) {
+    SCOPED_TRACE((int)format);
+    OrdFormatGuard guard(format);
+    TestIndex index;
+    TestField field(index, "tag_s");
+    field.startIndexing();
+    for (int32_t doc = 0; doc < 300; doc++) field.add(doc, ordinalTerm(doc % 5));
+    index.flush();
+    auto info = readDurableIndexInfo(index.dir);
+    SegmentCore core(index.dir, info->segments[0].seg_id, info->segments[0].creator_epoch);
+    auto& postings = core.rootReader();
+    const auto& record = *postings.fieldInfo("tag_s");
+    ASSERT_EQ(5u, record.indexedTotals().numTerms);
+    ASSERT_EQ(format == Format::PREDICTED ? field_parts::OrdMode::PREDICTED : field_parts::OrdMode::DIRECT,
+              record.ordColumn()->mode);
+    bool predicted = format == Format::PREDICTED;
+    auto bytes = predicted ? core.slice(record.ordBlockMetadata(postings.maxDoc()), PartKind::COLUMN_INDEX)
+                           : core.slice(record.ordColumn()->values(), PartKind::COLUMN);
+    ASSERT_GE(bytes.size(), predicted ? sizeof(Record) : 1);
+    auto* target = const_cast<char*>(bytes.data());
+    Record saved;
+    std::memcpy(&saved, target, predicted ? sizeof(saved) : 1);
+    auto expectCorrupt = [&](auto&& damage) {
+      auto restore = scope_guard([&] { std::memcpy(target, &saved, predicted ? sizeof(saved) : 1); });
+      OrdColReader reader(postings, record);
+      EXPECT_EQ(1, reader.ordAt(0));
+      damage(target);
+      EXPECT_THROW(reader.ordAt(0), SegmentCorruptError);
+      OrdColReader::BulkOrds bulk(reader);
+      EXPECT_THROW(bulk.valueAt(0), SegmentCorruptError);
+      std::array<int32_t, 1> docs{0}, docsOut, ordsOut;
+      EXPECT_THROW(reader.presentOrdsAt(docs, docsOut.data(), ordsOut.data()), SegmentCorruptError);
+    };
+    if (predicted) {
+      auto descriptor = [&](Record damaged) {
+        return [damaged](char* at) { std::memcpy(at, &damaged, sizeof(damaged)); };
+      };
+      uint64_t payload = record.ordColumn()->valuesBytes;
+      expectCorrupt(descriptor({0, 1, 0, 33}));
+      expectCorrupt(descriptor({payload + 1, 1, 0, 0}));
+      expectCorrupt(descriptor({0, 1, 0, 32}));  // 300 values of 32 bits overrun the payload.
+      expectCorrupt(descriptor({0, 6, 0, 0}));  // numTerms + 1.
+      expectCorrupt(descriptor({0, (1ll << 32) + 1, 0, 0}));  // Narrowed to 32 bits, a valid 1.
+      expectCorrupt(descriptor({0, 0, 0, 0}));  // A missing marker in a dense column.
+    } else {
+      for (char low : {(char)6, (char)7, (char)0}) {
+        expectCorrupt([&, low](char* at) { *at = (char)((*at & ~7) | low); });
+      }
+    }
+  }
+}
+
+// Sort and facets read the ord column through OrdColReader, so the same
+// damage fails the request.
+TEST_F(OrdColFormatTest, damagedOrdColumnFailsSortAndFacet) {
+  using Format = OrdColWriter::FormatOverride;
+  using Record = OrdColumnFormat::PredictedBlockInfo;
+  for (auto format : {Format::DIRECT, Format::PREDICTED}) {
+    SCOPED_TRACE((int)format);
+    OrdFormatGuard guard(format);
+    CollectionHelper helper;
+    helper.clear();
+    std::vector<Doc> docs;
+    for (int32_t i = 0; i < 300; i++) docs.push_back(flatdoc("id", ordinalTerm(i), "tag_s", ordinalTerm(i % 5)));
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+    ASSERT_EQ(1u, reader->segments().size());
+    auto& postings = reader->segments().front().postingsReader();
+    const auto& record = *postings.fieldInfo("tag_s");
+    ASSERT_EQ(5u, record.indexedTotals().numTerms);
+    bool predicted = format == Format::PREDICTED;
+    ASSERT_EQ(predicted, record.ordColumn()->mode == field_parts::OrdMode::PREDICTED);
+    auto bytes = predicted ? postings.core().slice(record.ordBlockMetadata(postings.maxDoc()), PartKind::COLUMN_INDEX)
+                           : postings.core().slice(record.ordColumn()->values(), PartKind::COLUMN);
+    auto* target = const_cast<char*>(bytes.data());
+    Record saved;
+    std::memcpy(&saved, target, sizeof(saved));
+    auto restore = scope_guard([&] { std::memcpy(target, &saved, sizeof(saved)); });
+    if (predicted) {
+      Record damaged{0, 6, 0, 0};  // Every value decodes numTerms + 1.
+      std::memcpy(target, &damaged, sizeof(damaged));
+    } else {
+      *target = (char)((*target & ~7) | 7);
+    }
+    auto expectCorrupt = [&](auto&& build) {
+      auto req = localReq(luxirNode->getSearchEngine());
+      req->collection("main");
+      build(req->topDocs("q").countLimit().allQuery());
+      req->execute(false);
+      EXPECT_FALSE(req->ok());
+      EXPECT_EQ("segment_corrupt", req->errorCode()) << req->toString();
+    };
+    expectCorrupt([](auto& top) { top.facet("f", "tag_s").limit(-1); });
+    expectCorrupt([](auto& top) { qb::sort(top.limit(10), "tag_s", qb::ASC); });
+  }
+}
+
 TEST_F(OrdColFormatTest, sharedBlockChecksBoundDescriptorsAndOrdinals) {
   using Record = OrdColumnFormat::PredictedBlockInfo;
   auto invalid = [](const Record& record, uint64_t span, uint64_t payloadBytes) {
@@ -1338,6 +1444,18 @@ TEST_F(OrdColFormatTest, sharedBlockChecksBoundDescriptorsAndOrdinals) {
   EXPECT_FALSE(OrdColumnFormat::ordInRange(0, 1, 4));
   EXPECT_FALSE(OrdColumnFormat::ordInRange(6, 1, 4));
   EXPECT_TRUE(OrdColumnFormat::ordInRange(0, 0, 4));
+
+  auto inRange = [](const Record& record, uint32_t first, uint32_t last) {
+    return OrdColumnFormat::predictionsInRange(record, first, last, 1, 4);
+  };
+  EXPECT_TRUE(inRange({0, 1, 0, 0}, 0, 127));
+  EXPECT_TRUE(inRange({0, 1, 0, 2}, 0, 127));  // 1 + 3 = 5.
+  EXPECT_FALSE(inRange({0, 1, 0, 3}, 0, 127));  // 1 + 7 > 5.
+  EXPECT_FALSE(inRange({0, 0, 0, 0}, 0, 127));
+  EXPECT_TRUE(inRange({0, 2, 16384, 0}, 0, 3));  // 2 to 5.
+  EXPECT_FALSE(inRange({0, 2, 16384, 0}, 0, 4));
+  EXPECT_FALSE(inRange({0, 5, -8192, 0}, 0, 127));  // Falls to 5 - 64.
+  EXPECT_TRUE(inRange({0, 5, -8192, 0}, 0, 7));  // 5 down to 2.
 
   EXPECT_EQ(0, OrdColumnFormat::predictedWidth(0));
   EXPECT_EQ(0, OrdColumnFormat::predictedWidth(1));
