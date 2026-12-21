@@ -854,7 +854,8 @@ public:
       }
       auto poolGuard = MemPool::threadLocalPoolGuard();
       const FacetOrdFilter* filter = facet.termFilter;
-      FacetKeyWalk walk(facet.reader, poolGuard.pool(), facet.segInfos, domains, facet.minCount == 0);
+      FacetKeyWalk walk(facet.reader, poolGuard.pool(), facet.segInfos, domains, facet.minCount == 0,
+          facet.req.memoryTracker, std::format("facet '{}'", facet.facetName));
       std::vector<FacetCandidate<int64_t>> page;
       // A filter that keeps nothing leaves nothing to walk.
       if (filter == nullptr || !filter->ranges().empty()) {

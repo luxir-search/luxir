@@ -94,6 +94,7 @@ protected:
     std::optional<int64_t> missing;
     std::string error;
     std::vector<std::string> strategies;  // the facet's profile pieces
+    std::vector<std::string> details;     // and their details
     std::vector<std::string> top;  // the "top" metric per bucket, if any
     std::optional<std::string> next;  // next_after
   };
@@ -132,7 +133,10 @@ protected:
     const auto& profile = req->responses.back()->proto.profile;
     if (profile) {
       for (const auto& op : profile->ops) {
-        for (const auto& piece : op.pieces) result.strategies.emplace_back(piece.strategy);
+        for (const auto& piece : op.pieces) {
+          result.strategies.emplace_back(piece.strategy);
+          result.details.insert(result.details.end(), piece.details.begin(), piece.details.end());
+        }
       }
     }
     return result;
@@ -420,6 +424,52 @@ TEST_F(FacetOrderTest, keyWalkMatchesCounting) {
   // Counts sum across the two segments before mincount applies.
   forcedFacetKeyWalk = FacetKeyWalkMode::ALWAYS;
   EXPECT_EQ((Buckets{{"a", 5}, {"b", 3}, {"c", 3}}), ok(R"({"field":"cat_s","limit":5,"sort":["val"],"mincount":3})"));
+}
+
+// Keys that follow index order give each segment its own key range. A page
+// in key order then reads about a chunk of terms per segment, wherever the
+// largest segment's keys lie, and the terms it holds are request memory.
+TEST_F(FacetOrderTest, keyWalkOverDisjointSegments) {
+  // Segments of 1000, 2000 and 1000 keys, in that key order.
+  int key = 0;
+  for (int size : {1000, 2000, 1000}) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < size; i++, key++) {
+      docs.push_back(flatdoc("id", "k" + std::to_string(key), "seq_s", std::format("k{:04}", key)));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  SearchOverridesGuard guard(forcedFacetKeyWalk, forcedRequestMemoryMaxBytes);
+  forcedFacetKeyWalk = FacetKeyWalkMode::ALWAYS;
+  auto walkCost = [](const Result& result) {
+    for (const auto& detail : result.details) {
+      if (detail.starts_with("walk cost ")) return std::stod(detail.substr(10));
+    }
+    return -1.0;
+  };
+  for (auto [sort, first] : {std::pair{"val", "k0000"}, std::pair{"val desc", "k3999"}}) {
+    SCOPED_TRACE(sort);
+    auto result = run(std::format(R"({{"field":"seq_s","limit":1,"sort":["{}"]}})", sort));
+    ASSERT_TRUE(result.error.empty()) << result.error;
+    EXPECT_EQ((Buckets{{first, 1}}), result.buckets);
+    // One chunk of 64 terms and its seeks (64 units a segment), not the
+    // 1000 terms of a segment outside the largest one's range.
+    double cost = walkCost(result);
+    EXPECT_GT(cost, 0);
+    EXPECT_LT(cost, 600);
+  }
+  // A later descending page in a smaller segment reads a chunk of it, not the
+  // rest of the segment down to the largest one.
+  auto result = run(R"({"field":"seq_s","limit":1,"sort":["val desc"],"after":"k3500"})");
+  EXPECT_EQ((Buckets{{"k3499", 1}}), result.buckets);
+  EXPECT_LT(walkCost(result), 600);
+  // The terms of a chunk are charged: some ceiling stops the walk.
+  for (size_t ceiling = 64; ceiling < 65536; ceiling += 64) {
+    forcedRequestMemoryMaxBytes = ceiling;
+    auto error = run(R"({"field":"seq_s","limit":1,"sort":["val desc"]})").error;
+    if (error.find("facet key walk") != std::string::npos) return;
+  }
+  ADD_FAILURE() << "no ceiling stopped the key walk";
 }
 
 TEST_F(FacetOrderTest, zeroCountPaddingIsCharged) {

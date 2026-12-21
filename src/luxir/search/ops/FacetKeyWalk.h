@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory_resource>
 #include <optional>
 #include <span>
 #include <string>
@@ -16,6 +17,7 @@
 #include "luxir/reader/DocsReader.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/search/IndexReader.h"
+#include "luxir/search/RequestMemTracker.h"
 #include "luxir/search/ops/DomainIter.h"
 #include "luxir/util/MemPool.h"
 
@@ -29,11 +31,14 @@ namespace luxir {
 // terms it passes: a page costs what it skips over, not the field's
 // cardinality, and a later page costs no more than the first.
 //
-// Segments advance together a chunk at a time. Chunk bounds are terms of the
-// segment with the most terms (the pilot), so a chunk holds about `chunk` keys
-// whichever direction the page runs; every segment reads its terms inside the
-// bounds forward, which a descending page then consumes from the top. Chunks
-// double, so a sparse domain costs a logarithmic number of seeks.
+// Segments advance together a chunk at a time. Each segment bounds the chunk
+// at the term `chunk` ords past its own position, and the tightest bound
+// wins, so no segment reads more than `chunk` terms a round, whichever key
+// ranges the segments cover (keys that follow index order give each segment
+// its own range). Every segment reads its terms inside the bounds forward,
+// which a descending page then consumes from the top. Chunks double, so a
+// sparse domain costs a logarithmic number of seeks. The chunk's hits are
+// request memory.
 //
 // The walk is priced as it goes. Each term visited costs one unit, and a
 // postings intersection a further docFreq / 64. Past `budget` units the walk
@@ -47,17 +52,18 @@ class FacetKeyWalk {
     const DecodedFieldRecord* info;
   };
 
-  IndexReader& reader;
-  MemPool& pool;
-  std::vector<Segment> segments;
-  size_t pilot = 0;
-  double work = 0;
-
   struct Hit {
     int64_t key;
     int64_t count;
     bool accepted;
   };
+
+  IndexReader& reader;
+  MemPool& pool;
+  std::vector<Segment> segments;
+  double work = 0;
+  RequestMemResource hitMemory;
+  std::pmr::vector<Hit> hits{&hitMemory};
 
   int32_t countCurrent(Segment& segment) {
     if (segment.view.card == 0) return 0;
@@ -73,8 +79,9 @@ public:
   // the domain misses, unless the page keeps zero counts (mincount 0): their
   // terms are keys of the page even where no document of the domain has them.
   FacetKeyWalk(IndexReader& reader, MemPool& pool, IndexReader::FieldSegments fields,
-               std::span<const DomainHandle> domains, bool zeroCounts)
-      : reader(reader), pool(pool) {
+               std::span<const DomainHandle> domains, bool zeroCounts,
+               RequestMemTracker& tracker, std::string_view detail)
+      : reader(reader), pool(pool), hitMemory(tracker, detail, "facet key walk") {
     auto all = reader.segments();
     // A DomainView may point into itself (its materialized bits), so the
     // segments never move once added.
@@ -91,7 +98,6 @@ public:
         continue;
       }
       if (added.view.compCard != 0 && added.view.card != 0) added.view.materializeBits(pool);
-      if (added.terms->numTerms() > segments[pilot].terms->numTerms()) pilot = segments.size() - 1;
     }
   }
 
@@ -142,34 +148,45 @@ public:
     if (limit == 0 || segments.empty()) return out;
     int64_t floor = std::max<int64_t>(minCount, 0);
     if (minCount < 0) floor = 1;
-    TermsEnum& pilotTerms = *segments[pilot].terms;
-    int64_t pilotSize = pilotTerms.numTerms();
     int64_t chunk = std::max<int64_t>(64, limit < 0 ? 1024 : 2 * limit);
     // Ascending: [lo, hi). Descending: [lo, hi) with hi the previous lo.
     std::optional<std::string> lo, hi;
     if (descending) hi = std::move(from);
     else lo = std::move(from);
-    std::vector<Hit> hits;
-    // The pilot term at `ord`, which the chunk bound copies.
-    auto pilotTerm = [&](int64_t ord) {
-      pilotTerms.seekCeil("");
-      pilotTerms.seekOrd(ord);
-      return std::string(std::string_view(pilotTerms.term()));
+    // The term at `ord` of one segment.
+    auto termAt = [](TermsEnum& terms, int64_t ord) {
+      terms.seekCeil("");
+      terms.seekOrd(ord);
+      return std::string_view(terms.term());
     };
-    auto pilotCeil = [&](const std::optional<std::string>& bound) -> int64_t {
-      if (!bound) return 0;
-      return pilotTerms.seekCeil(*bound) ? pilotTerms.ord() : pilotSize;
+    // The ord of a segment's first term at or after `bound` (unset: 0, or
+    // the term count when `end`).
+    auto ceilOrd = [](TermsEnum& terms, const std::optional<std::string>& bound, bool end) {
+      if (!bound) return end ? terms.numTerms() : (int64_t)0;
+      return terms.seekCeil(*bound) ? terms.ord() : terms.numTerms();
     };
     for (;;) {
-      if (descending) {
-        int64_t top = hi ? pilotCeil(hi) : pilotSize;
-        if (top - chunk > 0) lo = pilotTerm(top - chunk);
-        else lo.reset();
-      } else {
-        int64_t bottom = pilotCeil(lo);
-        if (bottom + chunk < pilotSize) hi = pilotTerm(bottom + chunk);
-        else hi.reset();
+      // The bound no segment reads past `chunk` terms within: ascending the
+      // smallest of the terms `chunk` ords past each segment's start,
+      // descending the largest of those `chunk` ords before each one's end.
+      // A segment with fewer terms left sets none.
+      std::optional<std::string> bound;
+      for (auto& segment : segments) {
+        TermsEnum& terms = *segment.terms;
+        if (descending) {
+          int64_t top = ceilOrd(terms, hi, true);
+          if (top - chunk <= 0) continue;
+          std::string_view term = termAt(terms, top - chunk);
+          if (!bound || term > *bound) bound = std::string(term);
+        } else {
+          int64_t bottom = ceilOrd(terms, lo, false);
+          if (bottom + chunk >= terms.numTerms()) continue;
+          std::string_view term = termAt(terms, bottom + chunk);
+          if (!bound || term < *bound) bound = std::string(term);
+        }
       }
+      if (descending) lo = std::move(bound);
+      else hi = std::move(bound);
       work += 64.0 * (double)segments.size();
       hits.clear();
       for (auto& segment : segments) {

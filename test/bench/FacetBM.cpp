@@ -1036,6 +1036,96 @@ LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, comp_u10_u10k_mid,  "", "", "", R"([5,"5"]
 LUXIR_BENCHMARK_CAPTURE(BM_FacetPage, midD_comp_u10_u1m_mid, "sparse_u1k_s:*", "", "", R"([5,"5"])", WALK,
                         R"([{"field":"u10_i"},{"field":"short_u1m_s"}])");
 
+// Keys that follow index order (timestamps, sequential ids): each segment
+// holds its own key range. seq_s and seq_i (index: match) count up with the
+// document, rev_s counts down, over 2M documents in the bench shape, so the
+// largest segment holds the lowest seq keys and the highest rev keys. A
+// newest-first page (seq desc) and an ascending rev page start in the small
+// segments.
+static void buildOrderedKeyIndex(CollectionHelper& helper, int64_t docs,
+                                 std::span<const int32_t> docsPerSeg) {
+  helper.clear();
+  SchemaBuilder b;
+  auto& seq = b.field("seq_i");
+  seq.type = api::FieldDef::FieldClass::INT;
+  seq.index = api::FieldDef::IndexMode::MATCH;
+  seq.multi = api::FieldDef::MultiMode::SINGLE;
+  b.set(helper.collection());
+  auto iw = helper.getIndexWriter();
+  std::vector<Inverter*> inverters;
+  std::vector<int64_t> starts;
+  int64_t start = 0;
+  for (int32_t segmentDocs : docsPerSeg) {
+    inverters.push_back(&iw->obtainInverter());
+    starts.push_back(start);
+    start += segmentDocs;
+  }
+  tbb::task_group tg;
+  for (size_t seg = 0; seg < docsPerSeg.size(); seg++) {
+    tg.run([&, seg]() {
+      Inverter& inverter = *inverters[seg];
+      auto& id = inverter.getIndexHandler("id");
+      auto& seqS = inverter.getIndexHandler("seq_s");
+      auto& revS = inverter.getIndexHandler("rev_s");
+      auto& seqI = inverter.getIndexHandler("seq_i");
+      int64_t doc = starts[seg];
+      for (int32_t i = 0; i < docsPerSeg[seg]; i++, doc++) {
+        inverter.startDoc();
+        id.index(inverter, std::to_string(doc));
+        seqS.index(inverter, std::format("{:08}", doc));
+        revS.index(inverter, std::format("{:08}", docs - 1 - doc));
+        seqI.index(inverter, doc);
+        inverter.finishDoc();
+      }
+      iw->releaseInverter(inverter, true);
+    });
+  }
+  tg.wait();
+  helper.commit();
+}
+
+static void BM_FacetPageOrdered(benchmark::State& state, std::string_view field,
+                                std::string_view sort, std::string_view after,
+                                FacetKeyWalkMode walk) {
+  luxir::test::TestReadScope reads;
+  int64_t docs = luxir::unit_tests ? LuxirTest::scaleTestWork(200) : 2'000'000;
+  std::vector<int32_t> docsPerSeg;
+  CollectionHelper::calcSegSizes(docs, 10, shape, docsPerSeg);
+  CollectionHelper helper("facet_ordered_bm");
+  if (!helper.indexMatchesShape(docsPerSeg)) buildOrderedKeyIndex(helper, docs, docsPerSeg);
+  SearchOverridesGuard guard(forcedFacetKeyWalk);
+  forcedFacetKeyWalk = walk;
+  std::string json = std::format(
+      R"({{"ops":{{"f":{{"field_facet":{{"field":"{}","limit":100,"sort":["{}"]{}}}}}}}}})", field, sort,
+      after.empty() ? "" : std::format(R"(,"after":{})", after));
+  int64_t buckets = 0;
+  size_t peak = 0;
+  for (auto _ : state) {
+    auto req = localReq(LuxirTest::luxirNode->getSearchEngine());
+    parseQueryRequest(json, req->rawRequest(), req->mr);
+    req->collection("facet_ordered_bm");
+    req->execute(false);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    const auto& counts = req->responses[0]->proto.ops.at("f")->facetResult()->counts;
+    buckets = (int64_t)counts.size();
+    peak = req->memoryTracker.peak();
+    benchmark::DoNotOptimize(counts.data());
+  }
+  state.counters["buckets"] = (double)buckets;
+  state.counters["mem_peak"] = (double)peak;
+}
+
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPageOrdered, seq_s_desc_first_walk,  "seq_s", "val desc", "", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPageOrdered, seq_s_desc_first_count, "seq_s", "val desc", "", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPageOrdered, seq_s_desc_mid_walk,    "seq_s", "val desc", R"("01000000")", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPageOrdered, seq_s_desc_mid_count,   "seq_s", "val desc", R"("01000000")", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPageOrdered, seq_s_asc_first_walk,   "seq_s", "val", "", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPageOrdered, rev_s_asc_first_walk,   "rev_s", "val", "", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPageOrdered, rev_s_asc_first_count,  "rev_s", "val", "", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPageOrdered, seq_i_desc_first_walk,  "seq_i", "val desc", "", WALK);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPageOrdered, seq_i_desc_first_count, "seq_i", "val desc", "", COUNT);
+LUXIR_BENCHMARK_CAPTURE(BM_FacetPageOrdered, seq_i_desc_mid_walk,    "seq_i", "val desc", "1000000", WALK);
+
 LUXIR_BENCHMARK_CAPTURE(BM_RangeFacet, points,      nDocs, shape, false);
 LUXIR_BENCHMARK_CAPTURE(BM_RangeFacet, forced_walk, nDocs, shape, true);
 LUXIR_BENCHMARK_CAPTURE(BM_RangeFacet, forced_doc_walk, nDocs, shape, true, false);

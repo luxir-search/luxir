@@ -1375,7 +1375,8 @@ public:
       double budget = keyWalkBudget(domains);
       if (budget == 0) return false;
       auto poolGuard = MemPool::threadLocalPoolGuard();
-      FacetKeyWalk walk(facet.reader, poolGuard.pool(), facet.segInfos, domains, facet.minCount == 0);
+      FacetKeyWalk walk(facet.reader, poolGuard.pool(), facet.segInfos, domains, facet.minCount == 0,
+          facet.req.memoryTracker, std::format("facet '{}'", facet.facetName));
       std::vector<FacetCandidate<int64_t>> page;
       if (keys == nullptr || !keys->none()) {
         std::optional<std::string> from;
