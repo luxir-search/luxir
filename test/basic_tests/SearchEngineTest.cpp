@@ -7025,10 +7025,14 @@ TEST_F(SearchEngineTest, filteredConstantTopKLimitOnly) {
               req->execute(parallel);
               ASSERT_OK(req);
               if (parallel == 1) {
-                EXPECT_EQ(!count ? 3 : 0,
+                // The first segment fills the page, which settles the others;
+                // a collapsed page keeps reading.
+                EXPECT_EQ(count ? 0 : collapsed ? 3 : 1,
                           SkipStats::constantLimitOnlyCollections);
+                EXPECT_EQ(!count && !collapsed ? 2 : 0,
+                          SkipStats::constantSettledSegments);
                 if (!passive && !count) {
-                  EXPECT_EQ(!pull && !collapsed ? 3 : 0,
+                  EXPECT_EQ(!pull && !collapsed ? 1 : 0,
                             SkipStats::constantWindowCaptures);
                 }
               }

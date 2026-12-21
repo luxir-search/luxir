@@ -40,6 +40,7 @@ struct PointsMaterialize {
   static constexpr double WORD_POINTS = 0.15;   // zero one bitset word
   static constexpr double ARRAY_POINTS = 10;    // one point through the sorted array
   static constexpr double VERIFY_POINTS = 20;   // verify one candidate in the column
+  static constexpr double SCAN_POINTS = 6;      // test one value of a scanned column
 
   // Verifying `candidates` at `checkPoints` each instead of producing, plus
   // the consumer's own work that producing would spare it
@@ -280,10 +281,98 @@ struct PointsMaterialize {
     }
   };
 
+  // Bitset membership completed front to back as its consumer reads it, for
+  // one expected to stop early. Lives in the pool, so no virtual destructor.
+  class PrefixFill {
+  protected:
+    FixedBitSet bits;
+    int32_t filled = 0;  // words of [0, filled) are final; a word boundary or the size
+
+    // Complete the words of [filled, end) or more, and advance filled.
+    virtual void extend(int32_t end) = 0;
+
+  public:
+    static constexpr int32_t STEP = 4096;
+
+    explicit PrefixFill(FixedBitSet bits) : bits(bits) {}
+
+    FixedBitSet bitSet() const { return bits; }
+
+    void require(int32_t end) {
+      if (end <= filled) return;
+      extend((int32_t)std::min<int64_t>(
+          bits.size(), ((int64_t)end + STEP - 1) / STEP * STEP));
+      assert(end <= filled);
+    }
+  };
+
+  class PointsPrefixScorer final : public Query::ConstantScorer {
+    PrefixFill& fill;
+    FixedBitSet bits;
+    int32_t limit;
+    int32_t docid = -1;
+
+    // The first match at or after target, looking no further than the step
+    // holding end - 1, or END.
+    int32_t find(int32_t target, int32_t end) {
+      while (target < end) {
+        int32_t stepEnd = (int32_t)std::min<int64_t>(
+            limit, ((int64_t)target / PrefixFill::STEP + 1) * PrefixFill::STEP);
+        fill.require(stepEnd);
+        int32_t lastWord = (stepEnd - 1) >> 6;
+        int32_t w = target >> 6;
+        uint64_t word = bits.words[w] & (~0ULL << (target & 63));
+        while (word == 0 && w < lastWord) word = bits.words[++w];
+        if (word != 0) return (w << 6) + (int32_t)std::countr_zero(word);
+        target = stepEnd;
+      }
+      return PostingsReader::END;
+    }
+
+  public:
+    PointsPrefixScorer(PrefixFill& fill, float constantScore)
+      : Query::ConstantScorer(constantScore), fill(fill), bits(fill.bitSet()),
+        limit(bits.size()) {}
+
+    int32_t next() override {
+      assert(docid != PostingsReader::END);
+      return docid = find(docid + 1, limit);
+    }
+    int32_t advance(int32_t target) override {
+      assert(docid < target);
+      return docid = find(target, limit);
+    }
+    int32_t docId() override { return docid; }
+
+    // Looks for no match past the window: that would read the column ahead of
+    // the consumer.
+    int32_t advanceWindow(int32_t min, int32_t max) override {
+      if (min >= max) return max;
+      if (docid >= min) return docid;
+      int32_t doc = find(min, std::min(max, limit));
+      if (doc == PostingsReader::END && max < limit) return max;
+      return docid = doc;
+    }
+
+    void fillScoredWindowBits(std::span<uint64_t> words,
+                              int32_t start, int32_t end) override {
+      fillWindowBits(words, start, end);
+    }
+
+    void fillWindowBits(std::span<uint64_t> windowBits, int32_t windowStart,
+                        int32_t windowEnd) override {
+      assert(windowStart >= 0 && windowEnd >= windowStart
+          && windowEnd <= limit);
+      fill.require(windowEnd);
+      bits.orRange(windowBits, windowStart, windowEnd);
+    }
+  };
+
   class PointsBitBulkScorer final : public BulkScorer {
     static constexpr int32_t WINDOW_SIZE = 4096;
     static constexpr int32_t WINDOW_WORDS = WINDOW_SIZE / 64;
 
+    PrefixFill* fill;  // completes bits as windows reach them, or null
     FixedBitSet bits;
     std::span<uint64_t> windowBits;
     std::span<int32_t> outDocs;
@@ -302,6 +391,7 @@ struct PointsMaterialize {
       windowStart = min;
       windowEnd = (int32_t)std::min<int64_t>(
           std::min(bits.size(), max), (int64_t)min + WINDOW_SIZE);
+      if (fill != nullptr) fill->require(windowEnd);
       int32_t sourceWords = (int32_t)FixedBitSet::sizeInWords(bits.size());
       for (int32_t w = 0; w < WINDOW_WORDS; w++) {
         int32_t firstDoc = windowStart + (w << 6);
@@ -374,8 +464,9 @@ struct PointsMaterialize {
       windowStart = windowEnd = 0;
     }
 
-    PointsBitBulkScorer(MemPool& pool, FixedBitSet bits, float constantScore)
-        : bits(bits),
+    PointsBitBulkScorer(MemPool& pool, FixedBitSet bits, float constantScore,
+                        PrefixFill* fill = nullptr)
+        : fill(fill), bits(bits),
           windowBits(pool.make_span<uint64_t>(WINDOW_WORDS)),
           outDocs(pool.make_span<int32_t>(WINDOW_SIZE)),
           outScores(pool.make_span<float>(WINDOW_SIZE)),
@@ -455,6 +546,7 @@ struct PointsMaterialize {
 
 static_assert(std::is_trivially_destructible_v<PointsMaterialize::PointsArrayScorer>);
 static_assert(std::is_trivially_destructible_v<PointsMaterialize::PointsBitScorer>);
+static_assert(std::is_trivially_destructible_v<PointsMaterialize::PointsPrefixScorer>);
 static_assert(std::is_trivially_destructible_v<PointsMaterialize::PointsArrayBulkScorer>);
 static_assert(std::is_trivially_destructible_v<PointsMaterialize::PointsBitBulkScorer>);
 

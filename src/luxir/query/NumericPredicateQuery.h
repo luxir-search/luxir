@@ -1720,7 +1720,7 @@ public:
       return count;
     }
 
-    static constexpr double SCAN_POINTS = 6; // test one value of a scanned column
+    static constexpr double SCAN_POINTS = PointsMaterialize::SCAN_POINTS;
     struct PostingMatches {
       std::span<const TermsEnum::PostingsState> states;
       NumericIndexPrice::PostingsWork work;

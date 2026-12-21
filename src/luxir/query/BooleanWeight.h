@@ -12544,7 +12544,8 @@ class BooleanQuery::Weight final : public Query::Weight {
                    const PlannedBulkSupplier& b) {
                   return a.cost < b.cost;
                 });
-      if (!entries.empty() && bulkContext.expectedConsumption.span < segment.maxDoc()) {
+      if (!entries.empty() && std::min(bulkContext.expectedConsumption.span,
+                                       bulkContext.prefixSpan) < segment.maxDoc()) {
         auto& lead = entries[0];
         lead.plan = lead.supplier->planBulk(use, bulkContext);
         if (lead.plan.available != BulkAnswer::YES || lead.plan.hasConstantCount()) return noBulkPlan();

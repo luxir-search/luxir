@@ -292,6 +292,9 @@ public:
   // complete constant-scoring top-k requests, and disables the limit-only
   // bounded drain for parity tests.
   static inline bool disableConstantWindowCaptureForTests = false;
+  // Reads every segment of a constant-scoring top-k in full, as the baseline
+  // of its early stop.
+  static inline bool disableConstantEarlyStopForTests = false;
   // A bounded count pass counts ranges of this many docids (several count
   // windows), checking the shared total after each: a stop overshoots the
   // limit by at most one range.
@@ -907,6 +910,47 @@ public:
       if constexpr (std::remove_cvref_t<decltype(collector)>::isCollapsed) {
         return ConstantScoreDisposition::NOT_CONSTANT_TOP_K;
       } else return ConstantScoreDisposition::COMPLETE;
+    }
+
+    // Whether a segment can change neither the kept hits nor the reported
+    // count of a constant-scoring ranking. Equal scores rank by (segment,
+    // doc), so hits kept from earlier segments win. The count is settled once
+    // it is incomplete: it then reports the limit whatever is counted later.
+    bool constantRankingSettled(int32_t segnum, const auto* collector) const {
+      if (std::remove_cvref_t<decltype(*collector)>::isCollapsed) return false;
+      const auto& op = static_cast<const TopDocsReq&>(this->op);
+      return op.weight != nullptr && op.weight->isConstantScoring()
+          && !op.sortPlan.useFieldSort
+          && (!op.requirements.needsCount() || (op.boundedCount && collector->countIncomplete))
+          && !op.estimateCount && !op.requirements.needExactDomain
+          && output.empty() && op.domainVariants.empty() && op.wholeMembershipPlan.empty()
+          && !TopDocsReq::disableConstantEarlyStopForTests
+          && collector->fullBefore(segnum);
+    }
+
+    // The documents a constant-scoring first-k drain expects to read before
+    // it holds its hits and its bounded count, with matches spread evenly, or
+    // max when it reads the whole segment. An estimate for plans only.
+    int64_t constantPrefixSpan(Query::ScorerSupplier& supplier, DocSet* filter,
+                               const auto& collector, int32_t maxDoc) const {
+      constexpr int64_t whole = std::numeric_limits<int64_t>::max();
+      const auto& op = static_cast<const TopDocsReq&>(this->op);
+      if (std::remove_cvref_t<decltype(collector)>::isCollapsed
+          || collector.topCount <= 0 || !op.weight->isConstantScoring()
+          || (op.requirements.needsCount() && !op.boundedCount)
+          || TopDocsReq::disableConstantEarlyStopForTests) return whole;
+      double matches = (double)supplier.cost();
+      if (filter != nullptr) matches *= (double)filter->card() / std::max(1, maxDoc);
+      double needed = (double)std::max(collector.topCount, scoreAccumulator.hitsToPrune());
+      return needed >= matches ? whole : (int64_t)std::ceil(needed / matches * maxDoc);
+    }
+
+    static Query::Scorer* buildPrefixPullScorer(
+        MemPool& pool, Query::ScorerSupplier& supplier, int64_t prefixSpan) {
+      auto context = supplier.makePlanContext(Query::Demand::fromLeadCost(
+          std::numeric_limits<int64_t>::max()));
+      context.prefixSpan = prefixSpan;
+      return supplier.resolve(pool, context)->build(pool);
     }
 
     static Query::Scorer* buildBoundedConstantScorer(
@@ -2075,7 +2119,8 @@ public:
           auto* fieldCollector = data->template fields<Collapsed, Admission>();
           using ActiveFieldCollector = FieldCollector<Collapsed, Admission>;
 
-          bool recordCount = !Collapsed && canRecordSegmentCount(seg, domain);
+          bool settled = constantRankingSettled(segnum, scoreCollector);
+          bool recordCount = !Collapsed && !settled && canRecordSegmentCount(seg, domain);
 
           // A segment ranking never pruned has its exact count already. Track
           // pruning per segment, restoring the collector's own flag afterward.
@@ -2164,7 +2209,7 @@ public:
           // intersections and must use the collection ladder below. So must a
           // capture: a set cached since it was planned would replace the walk
           // that fills the sub-op domains.
-          if (!Collapsed && !exactDomain && !wholeMembershipAvailable && !captureSharedRaw
+          if (!Collapsed && !settled && !exactDomain && !wholeMembershipAvailable && !captureSharedRaw
               && op.weight != nullptr && !requiresWholeIndexPrepare
               && domain == nullptr && op.filterWeights.empty()
               && op.weight->isConstantScoring()
@@ -2201,7 +2246,9 @@ public:
 
           // Known document counts cannot supply distinct-group totals or
           // missing=drop eligibility. Those plans are disabled at parse time.
-          if (!Collapsed && wholeTopKCountAvailable) {
+          if (settled) {
+            skipCount(SkipStats::constantSettledSegments);
+          } else if (!Collapsed && wholeTopKCountAvailable) {
             assert(rankFromDocOrder);
             assert(scoreCollector->topCount > 0);
             if (op.wholeConstantRanking) {
@@ -2759,6 +2806,9 @@ public:
                   && op.weight->isConstantScoring()
                   && op.weight->prefersPullForSparseArrayDomain()
                   && supplier->cost() <= DocSetBuilder::arrayLimitFor(seg.maxDoc());
+              int64_t prefixSpan = builderPtr != nullptr || captureSharedRaw
+                  ? std::numeric_limits<int64_t>::max()
+                  : constantPrefixSpan(*supplier, collectorFilter, *scoreCollector, seg.maxDoc());
               auto buildDeclaredBulk = [&]() -> BulkScorer* {
                 // Count-only bulk windows omit document identities. Group
                 // totals must visit every key, even at limit zero.
@@ -2772,6 +2822,7 @@ public:
                     ? Query::ScorerSupplier::BulkUse::COUNT_WINDOWS
                     : Query::ScorerSupplier::BulkUse::SCORED_WINDOWS;
                 Query::ScorerSupplier::BulkScorerContext bulkContext;
+                bulkContext.prefixSpan = prefixSpan;
                 auto plan = supplier->planBulk(use, bulkContext);
                 if (plan.available != Query::ScorerSupplier::BulkAnswer::YES) {
                   supplier->recordBulkPlanCommitment(
@@ -2867,12 +2918,14 @@ public:
                 }
               } else {
                 if (SkipStats::enabled) SkipStats::collectingSegment = seg.ord;
-                auto* scorer = constantRoute
-                        == ConstantScoreDisposition::LIMIT_ONLY
+                // A first-k pull without a filter already verifies for K hits.
+                bool boundedPull = constantRoute == ConstantScoreDisposition::LIMIT_ONLY
+                    && (collectorFilter == nullptr || prefixSpan >= seg.maxDoc());
+                auto* scorer = boundedPull
                     ? buildBoundedConstantScorer(
                           poolGuard.pool(), *supplier, collectorFilter,
                           Collapsed ? supplier->cost() : scoreCollector->topCount)
-                    : buildPullScorer(poolGuard.pool(), *supplier);
+                    : buildPrefixPullScorer(poolGuard.pool(), *supplier, prefixSpan);
                 if (SkipStats::enabled) SkipStats::collectingSegment = -1;
                 if (scorer != nullptr) {
                   DocSetBuilder* observedCountBuilder = nullptr;

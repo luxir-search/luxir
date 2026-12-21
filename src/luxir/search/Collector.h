@@ -194,6 +194,12 @@ class ScoreCollector {
     return floor.score;
   }
 
+  // Whether the kept hits all precede `segment`, so that no hit there can
+  // enter at an equal score.
+  bool fullBefore(int32_t segment) const {
+    return topCount > 0 && (int64_t)pq.size() >= topCount && pq.top().doc < segdoc(segment, 0);
+  }
+
   int64_t totalHits() const {
     if constexpr (Admission::isDiversified) return groups->totalDocuments();
     return hitCount;
@@ -436,6 +442,12 @@ public:
 
   bool canPrune() const {
     return pruningOpen.load(std::memory_order_relaxed);
+  }
+
+  // Hits still to count before pruning opens.
+  int64_t hitsToPrune() const {
+    return canPrune() ? 0
+        : std::max<int64_t>(0, hitThreshold - hitsCounted.load(std::memory_order_relaxed));
   }
 
   // Returns whether pruning is open after counting `hits` more.

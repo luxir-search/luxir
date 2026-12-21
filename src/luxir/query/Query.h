@@ -634,6 +634,8 @@ public:
     Demand demand;
     // Retained across nested resolution; local demand has already been priced.
     int64_t expectedSpan = std::numeric_limits<int64_t>::max();
+    // See BulkScorerContext::prefixSpan.
+    int64_t prefixSpan = std::numeric_limits<int64_t>::max();
     MembershipConsumption membershipConsumption = MembershipConsumption::WINDOWS;
     MultiTermScorerMode multiTermScorerModeForTests =
         MultiTermScorerMode::AUTO;
@@ -950,6 +952,13 @@ public:
       // Economics only: total expected consumption, including disjoint windows
       // and revisits. Never limits the scorer's membership or exhaustion.
       Demand expectedConsumption{};
+      // Economics only: the consumer reads forward from the segment start and
+      // expects to stop for good after about this many documents. Unlike
+      // expectedConsumption, whose windows may lie anywhere, this lets a
+      // supplier produce membership front to back. It can be far off, so the
+      // supplier must bound what a full read costs. Its windows and matches
+      // stay those it produces without the hint.
+      int64_t prefixSpan = std::numeric_limits<int64_t>::max();
       // Ask only whether native pruned scores need no survivor rescoring.
       bool requireExactRankingScores = false;
 

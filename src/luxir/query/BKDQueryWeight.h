@@ -88,6 +88,59 @@ public:
   int32_t docId() override { return docid; }
 };
 
+// Membership for a consumer expected to stop early: tests the column front to
+// back, and once the documents read would have paid for it (scanLimit),
+// completes the rest from the BKD. A misjudged stop so costs at most about
+// twice the BKD alone.
+template <class PointSource, class Relation>
+class BKDPrefixFill final : public PointsMaterialize::PrefixFill {
+  using Reader = typename PointSource::Reader;
+
+  Reader& bkd;
+  typename Reader::Scratch scratch;
+  Relation relation;
+  BKDQueryScorer<PointSource, Relation, IntColReader::Iterator> scan;
+  int32_t scanLimit;
+
+  void extend(int32_t end) override {
+    if (end > scanLimit) {
+      std::fill(bits.words + (filled >> 6),
+                bits.words + FixedBitSet::sizeInWords(bits.size()), 0);
+      skipCount(PointSource::bkdArms);
+      emitInto(bkd, relation, scratch, bits);
+      filled = bits.size();
+      return;
+    }
+    std::fill(bits.words + (filled >> 6),
+              bits.words + FixedBitSet::sizeInWords(end), 0);
+    if (filled == 0) scan.approximationNext();
+    for (int32_t doc = scan.approximationDocId(); doc < end; doc = scan.approximationNext()) {
+      if (scan.matches()) bits.set(doc);
+    }
+    if (SkipStats::enabled) SkipStats::bkdPrefixScanDocs += end - filled;
+    filled = end;
+  }
+
+public:
+  BKDPrefixFill(FixedBitSet bits, IntColReader& column, Reader& bkd,
+                typename Reader::Scratch scratch, const Relation& relation,
+                int32_t scanLimit)
+      : PrefixFill(bits), bkd(bkd), scratch(scratch), relation(relation),
+        scan(column, relation, 0.0f), scanLimit(scanLimit) {}
+
+  static void emitInto(Reader& bkd, const Relation& relation,
+                       typename Reader::Scratch& scratch, FixedBitSet& bits) {
+    bkd.intersect(relation, scratch,
+        [&bits](int32_t doc) { bits.set(doc); },
+        [&bits](int32_t begin, int32_t end) {
+          PointsMaterialize::setRun(bits, begin, end);
+        },
+        [&bits](int32_t wordIndex, uint64_t word) {
+          bits.words[wordIndex] |= word;
+        });
+  }
+};
+
 template <class QueryType, class Relation>
 class BKDQueryWeight final : public Query::Weight {
   using PointSource = typename QueryType::PointSource;
@@ -132,7 +185,13 @@ public:
       SPARSE_VERIFY,
       BKD,
       SCAN,
+      PREFIX_SCAN,
     };
+
+    using PrefixFill = BKDPrefixFill<PointSource, Relation>;
+
+    // The bulk product is the prefix scan's.
+    struct PrefixScanState final : Query::ScorerSupplier::BulkBuildState {};
 
     BKDQueryWeight& weight;
     MemPool& planPool;
@@ -161,14 +220,7 @@ public:
             FixedBitSet::sizeInWords(segment.maxDoc()));
         std::fill(words.begin(), words.end(), 0);
         FixedBitSet bits(words.data(), segment.maxDoc());
-        bkd->intersect(relation, leafScratch,
-            [&bits](int32_t doc) { bits.set(doc); },
-            [&bits](int32_t begin, int32_t end) {
-              PointsMaterialize::setRun(bits, begin, end);
-            },
-            [&bits](int32_t wordIndex, uint64_t word) {
-              bits.words[wordIndex] |= word;
-            });
+        PrefixFill::emitInto(*bkd, relation, leafScratch, bits);
         return {{}, words.data()};
       }
 
@@ -206,6 +258,32 @@ public:
           + (PointSource::CROSSING_POINTS + relation.pointCost().exact) * (double)crossingPoints;
     }
 
+    // The documents a front-to-back column scan tests for the BKD's price.
+    int32_t prefixScanLimit() const {
+      double docPrice = (PointsMaterialize::SCAN_POINTS + relation.pointCost().average)
+          * (double)PointSource::pointCount(reader) / std::max(1, segment.maxDoc());
+      double docs = bkdPrice() / docPrice;
+      return docs >= segment.maxDoc() ? segment.maxDoc()
+          : (int32_t)docs / PrefixFill::STEP * PrefixFill::STEP;
+    }
+
+    // Scan ahead of a consumer that stops well inside what the BKD would cost.
+    // Only in place of the bitset, whose windows the scan reproduces; a sparse
+    // result's array is cheap.
+    bool scansPrefix(int64_t prefixSpan) const {
+      return bkd != nullptr && prefixSpan < segment.maxDoc()
+          && PointsMaterialize::useBitset((uint64_t)estimatedCost, segment.maxDoc())
+          && prefixSpan <= prefixScanLimit() / 2;
+    }
+
+    PrefixFill* prefixFill(MemPool& pool) const {
+      skipCount(PointSource::scanArms);
+      auto words = pool.make_span<uint64_t>(FixedBitSet::sizeInWords(segment.maxDoc()));
+      return pool.make<PrefixFill>(
+          FixedBitSet(words.data(), segment.maxDoc()), reader, *bkd, scratch(pool),
+          relation, prefixScanLimit());
+    }
+
     // Verifying a candidate costs a column check plus the relation's average
     // test extra. The arm comparison uses this flat price for multivalued fields.
     double verifyPoints() const {
@@ -232,12 +310,13 @@ public:
             ? ScorerArm::SPARSE_VERIFY : ScorerArm::BKD;
       }
       if (demand.candidates < estimatedCost) return ScorerArm::SPARSE_VERIFY;
+      if (scansPrefix(context.prefixSpan)) return ScorerArm::PREFIX_SCAN;
       return bkd != nullptr ? ScorerArm::BKD : ScorerArm::SCAN;
     }
 
     static Query::ScorerShape shapeFor(ScorerArm arm,
                                        std::optional<double> checkPrice) {
-      bool bkdArm = arm == ScorerArm::BKD;
+      bool bkdArm = arm == ScorerArm::BKD || arm == ScorerArm::PREFIX_SCAN;
       return {
         .matchState = Query::MatchState::NONEMPTY,
         .directKind = Query::DirectScorerKind::OTHER,
@@ -278,6 +357,9 @@ public:
           return targetPool.make<
               BKDQueryScorer<PointSource, Relation, IntColReader::Iterator>>(
                   reader, relation, weight.constantScore);
+        case ScorerArm::PREFIX_SCAN:
+          return targetPool.make<PointsMaterialize::PointsPrefixScorer>(
+              *prefixFill(targetPool), weight.constantScore);
       }
       std::unreachable();
     }
@@ -336,7 +418,7 @@ public:
         const Query::PlanContext& planContext) override {
       ScorerArm arm = selectScorerArm(planContext);
       // Verifying and scanning arms iterate every document with a value.
-      int64_t iterated = arm == ScorerArm::BKD ? cost()
+      int64_t iterated = arm == ScorerArm::BKD || arm == ScorerArm::PREFIX_SCAN ? cost()
           : std::max(cost(), (int64_t)reader.docsWithField());
       return planPool.make<Plan>(
           *this, planContext, shapeFor(arm, checkPrice()), iterated, arm);
@@ -372,11 +454,17 @@ public:
       }
       bool available = bkd != nullptr
           && !bulkContext.requireFilterConsumption;
+      PrefixScanState* prefixScan = nullptr;
+      if (available && scansPrefix(bulkContext.prefixSpan)) {
+        prefixScan = planPool.make<PrefixScanState>();
+        prefixScan->owner = this;
+      }
       return {
         available ? BulkAnswer::YES : BulkAnswer::NO,
         available ? BulkAnswer::YES : BulkAnswer::NO,
         BulkAnswer::NO,
         BulkAnswer::NO,
+        prefixScan,
       };
     }
 
@@ -386,6 +474,12 @@ public:
       assert(!plan.hasConstantCount());
       assert(bkd != nullptr);
       if (bkd == nullptr) return nullptr;
+      if (plan.buildState != nullptr) {
+        assert(plan.buildState->owner == this);
+        auto* fill = prefixFill(targetPool);
+        return targetPool.make<PointsMaterialize::PointsBitBulkScorer>(
+            targetPool, fill->bitSet(), weight.constantScore, fill);
+      }
       skipCount(PointSource::bkdArms);
       return PointsMaterialize::bulkFor(
           targetPool, materialize(targetPool), segment.maxDoc(),

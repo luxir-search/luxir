@@ -295,6 +295,8 @@ struct SkipStats {
   static inline int64_t constantPullDomainCollections = 0;
   static inline int64_t constantWindowCaptures = 0;
   static inline int64_t constantLimitOnlyCollections = 0;
+  // Segments a constant-scoring ranking skipped: its hits and count are settled.
+  static inline int64_t constantSettledSegments = 0;
   static inline int64_t fieldSortBlocksSkipped = 0;
   static inline int64_t fieldSortCandidateActivations = 0;
   static inline int64_t fieldSortCandidateTerminations = 0;
@@ -435,6 +437,8 @@ struct SkipStats {
   static inline int64_t rangeFacetZoneRuns = 0;
   // Range facet zones added whole to sub-op bucket domains.
   static inline int64_t rangeFacetZoneDomainRuns = 0;
+  // Documents a stopping consumer's scan read ahead of materializing a BKD.
+  static inline int64_t bkdPrefixScanDocs = 0;
   static inline int64_t geoBKDArms = 0;
   static inline int64_t geoScanArms = 0;
   static inline int64_t geoSparseVerifyArms = 0;
@@ -682,6 +686,7 @@ struct SkipStats {
     constantPullDomainCollections = 0;
     constantWindowCaptures = 0;
     constantLimitOnlyCollections = 0;
+    constantSettledSegments = 0;
     fieldSortBlocksSkipped = 0;
     fieldSortCandidateActivations = 0;
     fieldSortCandidateTerminations = 0;
@@ -782,6 +787,7 @@ struct SkipStats {
     rangeFacetPointsArms = 0;
     rangeFacetZoneRuns = 0;
     rangeFacetZoneDomainRuns = 0;
+    bkdPrefixScanDocs = 0;
     geoBKDArms = 0;
     geoScanArms = 0;
     geoSparseVerifyArms = 0;
