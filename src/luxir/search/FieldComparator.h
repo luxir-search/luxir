@@ -330,6 +330,14 @@ public:
 
   virtual KeyBatch* keyBatch() { return nullptr; }
 
+  // Fixed memory per slot, and the variable-width payload a slot retains
+  // beyond it (a copied string), for owners that account slot memory.
+  virtual size_t slotBytes() const { return sizeof(int64_t); }
+  virtual size_t retainedSlotBytes(int32_t slot) const {
+    unused(slot);
+    return 0;
+  }
+
   // Restart any forward-only cursor before reading a doc behind the last one
   // read in this segment (a bound-order visit reads a tiebreak column in leaf
   // order, not doc order). Random-access readers need nothing.
@@ -1033,7 +1041,19 @@ public:
   ~GlobalOrdComparator() override = default;
 };
 
+// Compares a string field segment by segment, in the layout each segment
+// holds it in: terms with an ord column, a dictionary bytes column or a plain
+// bytes column. An `index` change leaves a field in both layouts, and merges
+// keep them apart. Term ords and dictionary entries both rank a segment's
+// distinct values by their bytes, so both serve as the segment's ords (an
+// entry's ord is its index plus one). A slot keeps its value's bytes, which
+// compare in every layout, and its ord in the segment it was copied in. A
+// terms segment holds the term fitted to 255 bytes (long_terms), a bytes
+// column the whole value, so across layouts values order exactly up to 255
+// bytes and longer ones by those bytes.
 class SegmentOrdComparator : public FieldComparator {
+  enum class Layout : uint8_t { NONE, TERMS, DICTIONARY, PLAIN };
+
   struct Slot {
     int32_t ord = 0;
     int32_t ordGen = -1;
@@ -1049,8 +1069,12 @@ class SegmentOrdComparator : public FieldComparator {
   const DecodedFieldRecord* fieldInfo = nullptr;
   std::optional<OrdColReader> reader;
   std::optional<TermsEnum> termsEnum;
+  std::optional<StrColReader> column;
+  std::optional<StrColReader::Iterator> columnIter;
+  std::optional<StrColReader::DocValues> columnValues;
   PostingsReader* postingsReader = nullptr;
   std::vector<Slot> slots;
+  Layout layout = Layout::NONE;
   int32_t currentSegment = -1;
   int32_t bottomOrd = 0;
   int32_t sortMultiplier;
@@ -1061,12 +1085,14 @@ class SegmentOrdComparator : public FieldComparator {
   bool bottomExact = false;
   // A missing literal: docs without a value sort as this term. Their slots
   // then carry the term like any other, with the term's ord when the
-  // current segment holds it (literalOrd != 0) and otherwise ordGen
-  // LITERAL_GEN, which no segment matches, so they compare by bytes.
+  // current segment holds it (literalOrd != 0) and otherwise BYTES_ORD.
   std::optional<std::string> missingTerm;
   int32_t literalOrd = 0;
-  static constexpr int32_t LITERAL_GEN = -2;
-  static constexpr int32_t LITERAL_ORD = -1;
+  // A present slot without an ord in any segment (a value from a plain
+  // column, or a literal): ordGen BYTES_GEN, which no segment matches, so it
+  // compares by bytes.
+  static constexpr int32_t BYTES_GEN = -2;
+  static constexpr int32_t BYTES_ORD = -1;
 
   static int compareTerms(std::string_view a, std::string_view b) {
     size_t len = std::min(a.size(), b.size());
@@ -1090,7 +1116,7 @@ class SegmentOrdComparator : public FieldComparator {
     bool aMissing = a.ord == 0;
     bool bMissing = b.ord == 0;
     if (aMissing || bMissing) return compareMissing(aMissing, bMissing);
-    if (a.ordGen == b.ordGen) {
+    if (a.ordGen == b.ordGen && a.ordGen != BYTES_GEN) {
       return (a.ord > b.ord) - (a.ord < b.ord);
     }
     return compareTerms(term(a), term(b));
@@ -1114,9 +1140,57 @@ class SegmentOrdComparator : public FieldComparator {
     slot.length = (uint32_t)value.size();
   }
 
-  LUXIR_INLINE int32_t selectedOrd(int32_t docid) const {
-    if (!reader.has_value()) return 0;
-    return selectedSortOrd(*reader, docid, pickMax);
+  // Positions the column iterator on docid; false when the doc has no value.
+  bool seekColumn(int32_t docid) {
+    if (columnIter->docId() < docid) return columnIter->advance(docid) == docid;
+    return columnIter->docId() == docid;
+  }
+
+  // The doc's ord in a TERMS or DICTIONARY segment, 0 without a value.
+  LUXIR_INLINE int32_t selectedOrd(int32_t docid) {
+    if (reader.has_value()) [[likely]] return selectedSortOrd(*reader, docid, pickMax);
+    return dictionaryOrd(docid);
+  }
+
+  LUXIR_NOINLINE int32_t dictionaryOrd(int32_t docid) {
+    if (layout != Layout::DICTIONARY || !seekColumn(docid)) return 0;
+    return (int32_t)column->selectedEntry(columnIter->rank(), pickMax) + 1;
+  }
+
+  // The doc's value in a PLAIN segment.
+  std::optional<std::string_view> plainValue(int32_t docid) {
+    assert(layout == Layout::PLAIN);
+    if (!seekColumn(docid)) return std::nullopt;
+    if (columnValues.has_value()) {
+      return column->selectedValue(columnIter->rank(), pickMax, *columnValues);
+    }
+    return column->plainSingleValueAt(columnIter->rank());
+  }
+
+  // The bytes of an ord of a TERMS or DICTIONARY segment.
+  std::string_view ordBytes(int32_t ord) {
+    assert(ord > 0);
+    if (layout == Layout::TERMS) {
+      termsEnum->seekOrd((int64_t)ord - 1);
+      return (std::string_view)termsEnum->term();
+    }
+    assert(layout == Layout::DICTIONARY);
+    return column->stringAt((int64_t)ord - 1);
+  }
+
+  // Where `value` falls among the ords of a TERMS or DICTIONARY segment: the
+  // number of ords below it, and whether the next one is the value itself.
+  std::pair<int32_t, bool> lowerBound(std::string_view value) {
+    if (layout == Layout::TERMS) {
+      if (!termsEnum->seekCeil(value)) {
+        assert(termsEnum->numTerms() <= INT32_MAX);
+        return {(int32_t)termsEnum->numTerms(), false};
+      }
+      return {(int32_t)termsEnum->ord(), termsEnum->term() == value};
+    }
+    assert(layout == Layout::DICTIONARY);
+    auto [entry, exact] = column->lowerBoundEntry(value);
+    return {(int32_t)entry, exact};
   }
 
   // A slot against a doc without a value, which sorts as the missing
@@ -1140,8 +1214,19 @@ class SegmentOrdComparator : public FieldComparator {
 
   void setLiteral(Slot& slot) {
     copyTerm(slot, *missingTerm);
-    slot.ord = literalOrd != 0 ? literalOrd : LITERAL_ORD;
-    slot.ordGen = literalOrd != 0 ? currentSegment : LITERAL_GEN;
+    slot.ord = literalOrd != 0 ? literalOrd : BYTES_ORD;
+    slot.ordGen = literalOrd != 0 ? currentSegment : BYTES_GEN;
+  }
+
+  // A slot against a doc of a PLAIN segment, by bytes.
+  int comparePlain(const Slot& slot, int32_t docid) {
+    auto value = plainValue(docid);
+    if (!value.has_value()) {
+      return missingTerm.has_value() ? compareLiteral(slot)
+                                     : compareMissing(slot.ord == 0, true);
+    }
+    if (slot.ord == 0) return compareMissing(true, false);
+    return compareTerms(term(slot), *value);
   }
 
 public:
@@ -1162,24 +1247,36 @@ public:
   void setSegment(const IndexReader::Segment& segment) override {
     termsEnum.reset();
     reader.reset();
+    columnValues.reset();
+    columnIter.reset();
+    column.reset();
     enumPool.rewind(enumPoolStart);
+    layout = Layout::NONE;
     fieldInfo = nullptr;
     currentSegment = segment.ord;
     postingsReader = nullptr;
     literalOrd = 0;
 
-
     fieldInfo = fields.at(segment);
     if (!fieldInfo) return;
-    if (!fieldInfo->ordColumn() || !fieldInfo->terms()) {
+    if (fieldInfo->ordColumn() && fieldInfo->terms()) {
+      layout = Layout::TERMS;
+      postingsReader = &segment.postingsReader();
+      reader.emplace(*postingsReader, *fieldInfo);
+      termsEnum.emplace(enumPool, *postingsReader, *fieldInfo);
+    } else if (fieldInfo->bytesColumn()) {
+      postingsReader = &segment.postingsReader();
+      column.emplace(*postingsReader, *fieldInfo);
+      columnIter.emplace(*column);
+      if (column->multiValued()) columnValues.emplace(*column);
+      layout = column->dictionaryEncoded() ? Layout::DICTIONARY : Layout::PLAIN;
+      assert(column->storedStrings() < INT32_MAX);
+    } else {
       return;
     }
-    postingsReader = &segment.postingsReader();
-    reader.emplace(*postingsReader, *fieldInfo);
-    termsEnum.emplace(enumPool, *postingsReader, *fieldInfo);
-    if (missingTerm.has_value() && termsEnum->seekCeil(*missingTerm)
-        && termsEnum->term() == std::string_view(*missingTerm)) {
-      literalOrd = (int32_t)termsEnum->ord() + 1;
+    if (missingTerm.has_value() && layout != Layout::PLAIN) {
+      auto [below, exact] = lowerBound(*missingTerm);
+      if (exact) literalOrd = below + 1;
     }
   }
 
@@ -1187,11 +1284,25 @@ public:
     if ((size_t)capacity > slots.size()) resizeExact(slots, (size_t)capacity);
   }
 
+  void rewind() override {
+    if (columnIter.has_value()) columnIter.emplace(*column);
+  }
+
+  size_t slotBytes() const override { return sizeof(Slot); }
+
+  // A slot's term buffer and the smaller ones it outgrew, which stay in the
+  // pool: under twice its capacity.
+  size_t retainedSlotBytes(int32_t slot) const override {
+    if ((size_t)slot >= slots.size()) return 0;
+    return 2 * (size_t)slots[(size_t)slot].capacity;
+  }
+
   // Bottom state semantics (see setBottom): exact => bottomOrd is the
   // bottom's own 1-based ord, so equal-ord docs tie with the bottom;
   // inexact => the bottom term is absent here and sorts strictly between
   // bottomOrd and bottomOrd + 1, so equal-ord docs strictly beat it and
-  // there is no boundary tie to reason about.
+  // there is no boundary tie to reason about. Only TERMS segments have
+  // postings to draw candidates from.
   OrdIntervalStatus competitiveOrdInterval(
       CompetitiveOrdState& out, int32_t bottomSlot, segdoc bottomDoc,
       int32_t segment, int32_t from, bool soleSort) override {
@@ -1199,6 +1310,9 @@ public:
     // A missing literal ranks docs without postings anywhere, so no term
     // interval holds every competitive doc.
     if (missingTerm.has_value()) return OrdIntervalStatus::UNSUPPORTED;
+    if (layout == Layout::DICTIONARY || layout == Layout::PLAIN) {
+      return OrdIntervalStatus::UNSUPPORTED;
+    }
     bool pastBottom = soleSort && segdoc(segment, from) >= bottomDoc;
     if (!termsEnum.has_value() || !reader.has_value()) {
       return valuelessSegmentInterval(out, missingFirst, bottomMissing,
@@ -1228,13 +1342,44 @@ public:
     return OrdIntervalStatus::READY;
   }
 
+  // Dense single-valued DICTIONARY segments: a value rank is a doc, so an
+  // ordinal block's entry bounds bound 4096 docs (as in StrColComparator).
+  std::optional<DocRange> competitiveBlocks(int32_t bottomSlot, segdoc bottomDoc,
+                                            int32_t segment, int32_t from, bool soleSort) override {
+    assert(segment == currentSegment);
+    if (layout != Layout::DICTIONARY || column->multiValued() || !column->docsReader().allRows()) {
+      return std::nullopt;
+    }
+    constexpr int64_t SIZE = OrdColumnFormat::BLOCK_SIZE;
+    int64_t docs = column->numValues();
+    if (from >= docs) return DocRange{PostingsReader::END, PostingsReader::END};
+    auto blockEnd = [&](int64_t block) { return (int32_t)std::min(docs, (block + 1) * SIZE); };
+    int64_t block = from / SIZE;
+    if (bottomSlot < 0 || slots[(size_t)bottomSlot].ord == 0) return DocRange{from, blockEnd(block)};
+    assert(!bottomMissing);
+    // The bottom's own entry, or the first one above its value.
+    int64_t place = bottomExact ? (int64_t)bottomOrd - 1 : (int64_t)bottomOrd;
+    for (; block < (int64_t)column->ordBlockCount(); block++) {
+      auto [lo, hi] = column->ordBlockBounds((uint64_t)block);
+      int32_t first = std::max<int32_t>(from, (int32_t)(block * SIZE));
+      int64_t best = sortMultiplier > 0 ? lo : hi;
+      bool beats = sortMultiplier > 0 ? best < place : best >= place + (bottomExact ? 1 : 0);
+      bool ties = bottomExact && best == place;
+      if (beats || (ties && !(soleSort && segdoc(segment, first) >= bottomDoc))) {
+        return DocRange{first, blockEnd(block)};
+      }
+      skipCount(SkipStats::fieldSortBlocksSkipped);
+    }
+    return DocRange{PostingsReader::END, PostingsReader::END};
+  }
+
   void setBottom(int32_t slot) override {
     assert(slot >= 0 && slot < (int32_t)slots.size());
     Slot& bottom = slots[slot];
     bottomMissing = bottom.ord == 0;
     bottomExact = false;
     bottomOrd = 0;
-    if (bottomMissing || !termsEnum.has_value()) return;
+    if (bottomMissing || (layout != Layout::TERMS && layout != Layout::DICTIONARY)) return;
 
     if (bottom.ordGen == currentSegment) {
       bottomOrd = bottom.ord;
@@ -1242,19 +1387,14 @@ public:
       return;
     }
 
-    std::string_view value = term(bottom);
-    if (!termsEnum->seekCeil(value)) {
-      assert(termsEnum->numTerms() <= INT32_MAX);
-      bottomOrd = (int32_t)termsEnum->numTerms();
-      return;
-    }
-    if (termsEnum->term() == value) {
-      bottomOrd = (int32_t)termsEnum->ord() + 1;
+    auto [below, exact] = lowerBound(term(bottom));
+    if (exact) {
+      bottomOrd = below + 1;
       bottomExact = true;
       bottom.ord = bottomOrd;
       bottom.ordGen = currentSegment;
     } else {
-      bottomOrd = (int32_t)termsEnum->ord();
+      bottomOrd = below;
     }
   }
 
@@ -1270,6 +1410,9 @@ public:
     unused(bottomDoc);
     assert(bottomSlot >= 0 && bottomSlot < (int32_t)slots.size());
     assert(bottomMissing == (slots[bottomSlot].ord == 0));
+    if (layout == Layout::PLAIN) [[unlikely]] {
+      return sortMultiplier * comparePlain(slots[bottomSlot], newDoc.docId());
+    }
     int32_t docOrd = selectedOrd(newDoc.docId());
     bool docMissing = docOrd == 0;
     int cmp;
@@ -1288,6 +1431,7 @@ public:
   int compareCurrent(int32_t slot, segdoc oldDoc, segdoc newDoc) override {
     unused(oldDoc);
     const Slot& head = slots[(size_t)slot];
+    if (layout == Layout::PLAIN) return sortMultiplier * comparePlain(head, newDoc.docId());
     int32_t ord = selectedOrd(newDoc.docId());
     int cmp;
     if (head.ord == 0 || ord == 0) {
@@ -1297,8 +1441,7 @@ public:
     } else if (head.ordGen == currentSegment) {
       cmp = (head.ord > ord) - (head.ord < ord);
     } else {
-      termsEnum->seekOrd((int64_t)ord - 1);
-      cmp = compareTerms(term(head), (std::string_view)termsEnum->term());
+      cmp = compareTerms(term(head), ordBytes(ord));
     }
     return sortMultiplier * cmp;
   }
@@ -1306,15 +1449,25 @@ public:
   void copy(int32_t slot, segdoc doc) override {
     assert(slot >= 0 && slot < (int32_t)slots.size());
     Slot& target = slots[slot];
+    if (layout == Layout::PLAIN) {
+      auto value = plainValue(doc.docId());
+      if (!value.has_value()) {
+        if (missingTerm.has_value()) setLiteral(target);
+        else setMissing(target);
+        return;
+      }
+      copyTerm(target, *value);
+      target.ord = BYTES_ORD;
+      target.ordGen = BYTES_GEN;
+      return;
+    }
     int32_t ord = selectedOrd(doc.docId());
     if (ord == 0) {
       if (missingTerm.has_value()) setLiteral(target);
       else setMissing(target);
       return;
     }
-    assert(termsEnum.has_value());
-    termsEnum->seekOrd(ord - 1);
-    copyTerm(target, (std::string_view)termsEnum->term());
+    copyTerm(target, ordBytes(ord));
     target.ord = ord;
     target.ordGen = currentSegment;
   }
@@ -1381,7 +1534,7 @@ class StrColComparator : public FieldComparator {
 
 public:
   // Fixed memory per slot: one cell of values, missing and entries.
-  static constexpr size_t SLOT_BYTES = sizeof(std::string) + sizeof(uint8_t) + sizeof(SlotEntry);
+  size_t slotBytes() const override { return sizeof(std::string) + sizeof(uint8_t) + sizeof(SlotEntry); }
 
   // `literal` is the value a doc without one sorts as, overriding
   // `missingValue`'s edge. `pick` selects the key of a multi-valued doc
@@ -1597,7 +1750,7 @@ public:
 
   // Retained variable-width payload; fixed slot arrays are accounted by the
   // owning collection route. Ordinary top-k never calls this accessor.
-  size_t retainedSlotBytes(int32_t slot) const;
+  size_t retainedSlotBytes(int32_t slot) const override;
 
   ~StrColComparator() override = default;
 };

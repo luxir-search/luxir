@@ -64,7 +64,9 @@ std::vector<SortClause> memberClauses(const TopDocsReq& op) {
     auto& type = const_cast<FieldType&>(field.getFieldType());
     if ((FieldType::storage(type.type()) == FieldType::Storage::TERMS) && type.indexed()) {
       // Exhaustive folds retain all groups. Global ords bound each slot's
-      // storage without retaining a copy of every best member's term.
+      // storage without retaining a copy of every best member's term. A field
+      // held in both string layouts still compares per segment, retaining
+      // copies that Members charges.
       clause = SortClause(field.withStringSortMode(StringSortMode::GLOBAL));
     }
   }
@@ -76,7 +78,7 @@ struct Members {
   RequestMemResource resource;
   FieldSortCollector field;
   std::pmr::vector<std::optional<FieldSortCollector::SortDoc>> heads;
-  std::pmr::vector<StrColComparator*> strings;
+  std::pmr::vector<FieldComparator*> comparators;
   size_t slotStride = 0;
   size_t slotBytes = 0;
   size_t stringBytes = 0;
@@ -86,20 +88,20 @@ struct Members {
   explicit Members(TopDocsReq& op)
       : tracker(op.req.memoryTracker), resource(tracker, "best members", "group aggregate state"),
         field(std::min<int64_t>(op.view->maxDoc(), INT32_MAX), memberClauses(op),
-              op.view.get(), op.requestNeedsScores), heads(&resource), strings(&resource) {
+              op.view.get(), op.requestNeedsScores), heads(&resource), comparators(&resource) {
     for (auto& clause : field.clauses) {
-      if (auto* text = dynamic_cast<StrColComparator*>(clause.comparator.get())) {
-        strings.push_back(text);
-        slotStride += StrColComparator::SLOT_BYTES;
-      } else if (clause.comparator) slotStride += sizeof(int64_t);
-      else if (clause.expr) slotStride += sizeof(FieldSortCollector::RuntimeClause::ExprSlot);
+      if (clause.comparator) {
+        // String comparators may retain a copy of each slot's value.
+        slotStride += clause.comparator->slotBytes();
+        comparators.push_back(clause.comparator.get());
+      } else if (clause.expr) slotStride += sizeof(FieldSortCollector::RuntimeClause::ExprSlot);
     }
   }
   ~Members() { if (slotBytes + stringBytes) tracker.release(slotBytes + stringBytes); }
 
   size_t stringStorage(int32_t slot) const {
     size_t bytes = 0;
-    for (const auto* text : strings) bytes += text->retainedSlotBytes(slot);
+    for (const auto* comparator : comparators) bytes += comparator->retainedSlotBytes(slot);
     return bytes;
   }
   void trackStrings(int32_t slot, size_t before) {

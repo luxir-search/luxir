@@ -145,32 +145,47 @@ public:
         }
         switch (FieldType::storage(type)) {
             case FieldType::Storage::TERMS: {
-                // Use FieldType information to determine if this is an indexed string field
-                if (const_cast<FieldType*>(fieldType)->isSet(FieldType::INDEX_DOCS)) {
-                    // Global ords cannot place a literal that no segment
-                    // holds, so a missing literal always compares per segment.
-                    if (missingString.has_value() ||
-                        (stringSortMode == StringSortMode::SEGMENT &&
-                         reader.segments().size() > 1)) {
-                        return std::make_unique<SegmentOrdComparator>(
-                            isReversed(), missingValue, fields, missingString, pick
-                        );
-                    }
-                    // Use GlobalOrdComparator for indexed string fields
-                    // Build OrdMap only if needed (multi-segment case)
-                    std::shared_ptr<OrdMap> ordMap;
-                    if (reader.segments().size() > 1) {
-                        ordMap = reader.getOrdMap(fieldName);
-                    }
-                    return std::make_unique<GlobalOrdComparator>(
-                        ordMap, isReversed(), missingValue, fields, pick
+                // Each segment holds a string field as terms with an ord
+                // column or as a bytes column. An `index` change leaves both,
+                // so the layouts come from the segments, not the schema. A
+                // segment without the field fits either.
+                bool terms = false;
+                bool column = false;
+                for (size_t i = 0; i < fields.size(); i++) {
+                    const auto* info = fields.at(i);
+                    if (info == nullptr) continue;
+                    if (info->ordColumn() && info->terms()) terms = true;
+                    else if (info->bytesColumn()) column = true;
+                }
+                if (terms && column) {
+                    // Only the segment comparator reads both layouts; global
+                    // ords cover term segments only.
+                    return std::make_unique<SegmentOrdComparator>(
+                        isReversed(), missingValue, fields, missingString, pick
                     );
-                } else {
-                    // Use StrColComparator for non-indexed string columns
+                }
+                if (column || (!terms && !const_cast<FieldType*>(fieldType)->isSet(FieldType::INDEX_DOCS))) {
                     return std::make_unique<StrColComparator>(
                         isReversed(), missingValue, fields, missingString, pick
                     );
                 }
+                // Global ords cannot place a literal that no segment
+                // holds, so a missing literal always compares per segment.
+                if (missingString.has_value() ||
+                    (stringSortMode == StringSortMode::SEGMENT &&
+                     reader.segments().size() > 1)) {
+                    return std::make_unique<SegmentOrdComparator>(
+                        isReversed(), missingValue, fields, missingString, pick
+                    );
+                }
+                // Build OrdMap only if needed (multi-segment case)
+                std::shared_ptr<OrdMap> ordMap;
+                if (reader.segments().size() > 1) {
+                    ordMap = reader.getOrdMap(fieldName);
+                }
+                return std::make_unique<GlobalOrdComparator>(
+                    ordMap, isReversed(), missingValue, fields, pick
+                );
             }
 
             default:

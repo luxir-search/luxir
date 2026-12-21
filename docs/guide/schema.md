@@ -1650,6 +1650,12 @@ storage leaves existing segments in their original layout. Background
 merges combine compatible segments of either layout. Segments with no live
 values for the field can join either group.
 
+Sorting reads each segment in its own layout, so documents in both layouts
+sort by their values. An indexed segment sorts by the term, which
+[`long_terms`](#long-terms) fits to 255 bytes, and a column-only segment by
+the whole value. Values up to 255 bytes therefore order exactly across the two
+layouts; longer values order by the bytes each layout keeps.
+
 A force merge refuses selected sources with live values that disagree on a
 field's persisted type or type parameters. This check takes precedence over
 `mixed_string_storage`, which is the error for selected live values in both

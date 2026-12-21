@@ -16,6 +16,7 @@
 #include "luxir/reader/ColumnRange.h"
 #include "luxir/reader/StrColReader.h"
 #include "luxir/reader/PostingsReader.h"
+#include "luxir/search/SortField.h"
 #include "luxir/server/JsonRequest.h"
 #include "luxir/store/OperationReadScope.h"
 #include "luxir/store/ReadScopeBinding.h"
@@ -1720,6 +1721,146 @@ TEST_F(StrColTest, mixedLevelMergesBothLayouts) {
     EXPECT_EQ((std::vector<std::pair<int32_t, bool>>{{2, indexedFirst}, {4, !indexedFirst}}), layouts());
     EXPECT_EQ(expected, fetchValues(helper, "value"));
     EXPECT_FALSE(writer->testLastMergeFailure());
+  }
+}
+
+// After an `index` change a string field is terms in some segments and a
+// bytes column, dictionary or plain, in others. A sort reads each segment in
+// its own layout, so every document sorts by its value.
+TEST_F(StrColTest, sortReadsBothLayoutsAfterAnIndexChange) {
+  CollectionHelper helper;
+  helper.clear();
+  helper.getIndexWriter()->setMergeFactor(100);
+  SchemaBuilder schema;
+  using Multi = api::FieldDef::MultiMode;
+  // rep repeats (a dictionary column), uniq does not (a plain one).
+  std::vector<std::pair<std::string, Multi>> specs{
+      {"rep", Multi::SINGLE}, {"uniq", Multi::SINGLE}, {"rep_set", Multi::SET}, {"uniq_arr", Multi::ARRAY}};
+  std::vector<api::FieldDef*> defs;
+  for (const auto& [name, multi] : specs) {
+    auto& field = schema.field(name);
+    field.type = api::FieldDef::FieldClass::STRING;
+    field.column = true;
+    field.multi = multi;
+    defs.push_back(&field);
+  }
+  std::map<std::string, std::map<std::string, std::vector<std::string>>> values;  // field -> id -> values
+  auto hex = [](int i, int salt) { return std::format("{:08x}", (uint32_t)((i + salt) * 2654435761u)); };
+  for (int segment = 0; segment < 4; segment++) {
+    for (auto* field : defs) {
+      field->index = segment < 2 ? api::FieldDef::IndexMode::NONE : api::FieldDef::IndexMode::MATCH;
+    }
+    schema.set(helper.collection());
+    std::vector<Doc> docs;
+    for (int i = segment * 150; i < (segment + 1) * 150; i++) {
+      auto id = std::format("{:04}", i);
+      std::map<std::string, std::vector<std::string>> row;
+      if (i % 7 != 3) row["rep"] = {std::format("r{:02}", i * 37 % 13)};
+      if (i % 11 != 5) row["uniq"] = {"u" + hex(i, 0)};
+      if (i % 9 != 0) row["rep_set"] = {std::format("r{:02}", i * 7 % 17), std::format("r{:02}", i * 3 % 17)};
+      if (i % 13 != 2) row["uniq_arr"] = {"a" + hex(i, 1), "a" + hex(i, 2)};
+      Doc doc = flatdoc("id", id);
+      for (auto& [name, list] : row) {
+        if (name == "rep" || name == "uniq") doc.push_back(NameVal{name, list[0]});
+        else doc.push_back(NameVal{name, list});
+        values[name][id] = list;
+      }
+      docs.push_back(std::move(doc));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  std::vector<std::string> deletes;
+  for (int i = 1; i < 600; i += 5) deletes.push_back(std::format("{:04}", i));
+  ASSERT_TRUE(helper.deleteByIds(deletes, UpdateMessage::COMMIT).success);
+  std::set<std::string> live;
+  for (int i = 0; i < 600; i++) if (i % 5 != 1) live.insert(std::format("{:04}", i));
+
+  for (const auto& [name, multi] : specs) {
+    int32_t terms = 0, dictionaries = 0, plain = 0;
+    auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+    for (const auto& segment : reader->segments()) {
+      const auto* info = segment.postingsReader().fieldInfo(name);
+      ASSERT_NE(nullptr, info);
+      if (info->ordColumn()) terms++;
+      else if (info->bytesColumn()->dictionary()) dictionaries++;
+      else plain++;
+    }
+    EXPECT_EQ(2, terms) << name;
+    EXPECT_EQ(name.starts_with("rep") ? 2 : 0, dictionaries) << name;
+    EXPECT_EQ(name.starts_with("rep") ? 0 : 2, plain) << name;
+  }
+
+  using Key = std::optional<std::string>;
+  auto keyOf = [&](const std::string& field, const std::string& id, bool desc,
+                   const std::optional<std::string>& literal) -> Key {
+    auto it = values[field].find(id);
+    if (it == values[field].end()) return literal;
+    return desc ? *std::ranges::max_element(it->second) : *std::ranges::min_element(it->second);
+  };
+  auto top = [&](const std::string& json, bool parallel) {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(json, req->rawRequest(), req->mr);
+    req->collection("main").execute(parallel);
+    EXPECT_OK(req);
+    std::vector<std::string> out;
+    for (const auto& batch : req->responses) {
+      for (auto id : std::get<api::ColStr>(batch->proto.ops.at("q")->docList()->columns.at("id").kind).v) {
+        out.emplace_back(id);
+      }
+    }
+    return out;
+  };
+  struct ModeGuard {
+    StringSortMode saved;
+    explicit ModeGuard(StringSortMode mode) : saved(SortField::setStringSortModeForTests(mode)) {}
+    ~ModeGuard() { SortField::setStringSortModeForTests(saved); }
+  };
+  for (auto mode : {StringSortMode::GLOBAL, StringSortMode::SEGMENT}) {
+    ModeGuard guard(mode);
+    for (const auto& [field, multi] : specs) {
+      for (bool desc : {false, true}) {
+        for (std::string missing : {"_first", "_last", "r05"}) {
+          std::optional<std::string> literal;
+          if (!missing.starts_with("_")) literal = missing;
+          bool missingFirst = missing == "_first";
+          std::vector<std::string> expected(live.begin(), live.end());
+          // Ids ascending, so a stable sort breaks key ties by id.
+          std::ranges::stable_sort(expected, [&](const std::string& a, const std::string& b) {
+            Key ka = keyOf(field, a, desc, literal), kb = keyOf(field, b, desc, literal);
+            if (!ka || !kb) return ka.has_value() != kb.has_value() && (ka.has_value() != missingFirst);
+            return desc ? *ka > *kb : *ka < *kb;
+          });
+          for (bool byId : {false, true}) {
+            for (int limit : {1, 7, 1000}) {
+              for (bool parallel : {false, true}) {
+                auto json = std::format(
+                    R"({{"ops":{{"q":{{"top_docs":{{"query":{{"all":true}},"limit":{},"fields":["id"],)"
+                    R"("sort":[{{"field":"{}","dir":"{}","missing":"{}"}}{}]}}}}}}}})",
+                    limit, field, desc ? "desc" : "asc", missing, byId ? R"(,{"field":"id","dir":"asc"})" : "");
+                auto got = top(json, parallel);
+                size_t n = std::min<size_t>(limit, expected.size());
+                ASSERT_EQ(n, got.size()) << json;
+                std::vector<std::string> want(expected.begin(), expected.begin() + (ptrdiff_t)n);
+                auto show = [&](const std::string& id) {
+                  auto key = keyOf(field, id, desc, literal);
+                  return id + "=" + key.value_or("<missing>");
+                };
+                std::vector<Key> wantKeys, gotKeys;
+                for (const auto& id : want) wantKeys.push_back(keyOf(field, id, desc, literal));
+                for (const auto& id : got) gotKeys.push_back(keyOf(field, id, desc, literal));
+                bool same = byId ? want == got : wantKeys == gotKeys;
+                if (!same) {
+                  size_t at = 0;
+                  while (at < n && (byId ? want[at] == got[at] : wantKeys[at] == gotKeys[at])) at++;
+                  ADD_FAILURE() << json << " mode " << (int)mode << " parallel " << parallel << " differs at " << at
+                                << ": want " << show(want[at]) << " got " << show(got[at]);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }
 
