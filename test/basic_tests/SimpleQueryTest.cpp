@@ -7,9 +7,13 @@
 
 #include <gtest/gtest.h>
 
+#include "luxir/reader/SkipStats.h"
+#include "luxir/search/FilterCache.h"
+#include "luxir/util/Signal.h"
 #include "test/LuxirTest.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
+#include "test/QueryBuild.h"
 #include "test/TestUtils.h"
 
 using namespace std;
@@ -278,4 +282,150 @@ TEST_F(SimpleQueryTest, expansionSplicesIntoRequestTree) {
   ASSERT_TRUE(req2->ok()) << req2->errorMsg();
   EXPECT_TRUE(std::holds_alternative<luxir::api::SimpleQuery>(cur2.rawQuery().kind));
   EXPECT_EQ(0u, req2->getDocs().size());
+}
+
+// Plain input runs as the ordinary query it stands for: the same plan with the
+// same skipping, not only the same hits.
+class SimpleQueryExecutionTest : public LuxirTest {
+protected:
+  static constexpr int32_t SEGMENT_DOCS = 16384;
+
+  struct Run {
+    std::vector<std::pair<std::string, uint32_t>> hits;  // id and score bits
+    std::optional<int64_t> found;
+    std::vector<std::string> routes;
+    std::map<std::string, int64_t> work;
+
+    int64_t blocks() const { return work.at("docBlocks") + work.at("freqBlocks"); }
+  };
+
+  CollectionHelper helper{"simple_execution"};
+
+  // Each segment's first documents repeat the words in short fields. The rest
+  // hold them once in long fields and cannot compete with a full heap.
+  void index(int32_t segments) {
+    auto writer = helper.getIndexWriter();
+    // A repeated query must not reuse the filter or count of the one before.
+    writer->snapshots.readers.filterCache = std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0});
+    writer->setMergeFactor(100);
+    for (int32_t segment = 0; segment < segments; segment++) {
+      std::vector<Doc> docs;
+      for (int32_t doc = 0; doc < SEGMENT_DOCS; doc++) {
+        std::string text = doc < 64 ? "common shared common shared"
+            : doc % 2 ? "common a b c d e f g h i j k l m n o p"
+                      : "common shared a b c d e f g h i j k l m n o p";
+        docs.push_back(flatdoc("id", std::format("{}:{}", segment, doc), "title_w", text,
+                               "body_w", text + " pad", "tag_s", doc % 4 ? "in" : "out"));
+      }
+      ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    }
+    ASSERT_EQ((size_t)segments, writer->snapshots.readers.getReader()->segments().size());
+  }
+
+  Run run(std::function_ref<void(OpCursor&)> query, bool filtered, int64_t countLimit, int64_t limit) {
+    Run out;
+    Signal::listen("conjunctionSelection", [&](void* payload, void*, void*) -> void* {
+      auto& plan = *static_cast<SkipStats::ConjunctionSelection*>(payload);
+      out.routes.push_back(std::format("segment {}: conjunction route {}, {} clauses, cost {}",
+                                       plan.segment, plan.route, plan.clauses, plan.leadCost));
+      return nullptr;
+    });
+    Signal::listen("topDocsCollector", [&](void* payload, void*, void*) -> void* {
+      auto& selected = *static_cast<SkipStats::CollectorSelection*>(payload);
+      out.routes.push_back(std::format("segment {}: collector {}", selected.segment, (int)selected.collector));
+      return nullptr;
+    });
+    auto unlisten = scope_guard([] {
+      Signal::unlisten("topDocsCollector");
+      Signal::unlisten("conjunctionSelection");
+    });
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("simple_execution").topDocs("q");
+    query(top);
+    if (filtered) top.matchFilter("tag_s", "in");
+    top.fields({"id"}).getScores().limit(limit).countLimit(countLimit);
+    SkipStatsScope stats;
+    req->execute(1);
+    out.work = {
+      {"docBlocks", SkipStats::docBlocksDecoded},
+      {"freqBlocks", SkipStats::tfreqBlocksDecoded},
+      {"countBlocks", SkipStats::countBulkFillBlocks},
+      {"countsBesideRanking", SkipStats::exactCountTopKCompositions + SkipStats::wholeTopKCountConstant},
+      {"advances", SkipStats::advanceCalls},
+      {"headerSteps", SkipStats::l0HeaderSteps + SkipStats::l1GroupSteps},
+      {"maxScoreWindows", SkipStats::maxScoreOuterWindows},
+      {"termSeeks", SkipStats::termDictionarySeeks},
+      {"expansions", SkipStats::multitermExpansions + SkipStats::multitermUnionBuilds},
+    };
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    if (const auto* list = req->docList(); list != nullptr) {
+      out.found = list->found;
+      const auto& ids = std::get<api::ColStr>(list->columns.at("id").kind).v;
+      const auto& scores = std::get<api::ColFloat>(list->columns.at("_score_").kind).v;
+      for (size_t i = 0; i < ids.size(); i++) {
+        out.hits.emplace_back(ids[i], std::bit_cast<uint32_t>(scores[i]));
+      }
+    }
+    return out;
+  }
+
+  void check(std::string_view q, std::initializer_list<std::string> fields, Operator op,
+             std::function_ref<api::Query(std::pmr::memory_resource&)> ordinary) {
+    auto simple = [&](OpCursor& top) {
+      top.simpleQuery(q, fields);
+      std::get<api::SimpleQuery>(top.rawQuery().kind).operator_ = op;
+    };
+    auto handBuilt = [&](OpCursor& top) { top.rawQuery() = ordinary(top.mr()); };
+    for (bool filtered : {false, true}) {
+      for (int64_t countLimit : {0, -1}) {
+        SCOPED_TRACE(std::format("{} fields={} op={} filtered={} count_limit={}",
+                                 q, fields.size(), (int)op, filtered, countLimit));
+        Run expected = run(handBuilt, filtered, countLimit, 10);
+        Run actual = run(simple, filtered, countLimit, 10);
+        EXPECT_EQ(10u, actual.hits.size());
+        EXPECT_EQ(countLimit != 0, actual.found.has_value());
+        EXPECT_EQ(expected.hits, actual.hits);
+        EXPECT_EQ(expected.found, actual.found);
+        EXPECT_EQ(expected.routes, actual.routes);
+        EXPECT_EQ(expected.work, actual.work);
+        EXPECT_EQ(0, actual.work.at("expansions"));
+        if (countLimit == 0) { EXPECT_FALSE(actual.routes.empty()); }
+        // An exact count normally runs beside a ranking that still skips. A
+        // conjunction of field groups counts and ranks in one full pass.
+        if (countLimit == 0 || op != Operator::AND || fields.size() == 1) {
+          Run exhaustive = run(simple, filtered, countLimit, -1);
+          EXPECT_LT(2 * actual.blocks(), exhaustive.blocks());
+        }
+      }
+    }
+  }
+
+  void checkShapes() {
+    constexpr auto OR = Operator::OPERATOR_UNSPECIFIED;
+    auto overFields = [](std::pmr::memory_resource& mr, std::string_view word) {
+      return qb::boolean(mr, {}, {qb::match(mr, "title_w", word), qb::match(mr, "body_w", word)});
+    };
+    check("common", {"body_w"}, OR, [](auto& mr) { return qb::match(mr, "body_w", "common"); });
+    check("common", {"title_w", "body_w"}, OR, [&](auto& mr) { return overFields(mr, "common"); });
+    for (auto op : {OR, Operator::AND}) {
+      check("common shared", {"body_w"}, op,
+            [&](auto& mr) { return qb::match(mr, "body_w", "common shared", op); });
+    }
+    check("common shared", {"title_w", "body_w"}, OR, [&](auto& mr) {
+      return qb::boolean(mr, {}, {overFields(mr, "common"), overFields(mr, "shared")});
+    });
+    check("common shared", {"title_w", "body_w"}, Operator::AND, [&](auto& mr) {
+      return qb::boolean(mr, {overFields(mr, "common"), overFields(mr, "shared")});
+    });
+  }
+};
+
+TEST_F(SimpleQueryExecutionTest, oneSegment) {
+  ASSERT_NO_FATAL_FAILURE(index(1));
+  checkShapes();
+}
+
+TEST_F(SimpleQueryExecutionTest, severalSegments) {
+  ASSERT_NO_FATAL_FAILURE(index(3));
+  checkShapes();
 }
