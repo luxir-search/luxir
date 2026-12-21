@@ -566,12 +566,15 @@ TEST_F(FacetOrderTest, compositePagesCoverEveryTuple) {
                               R"([{"field":"n_i","gap":2,"origin":1},{"field":"cat_s","order":"desc"}])",
                               R"([{"field":"at","calendar_gap":{"n":1,"unit":"month"},"time_zone":"America/New_York","order":"desc"},{"field":"cat_s"}])",
                               R"([{"field":"at","gap":604800000,"time_zone":"Europe/Berlin"},{"field":"v_i","order":"desc"}])"}) {
-    SCOPED_TRACE(sources);
+    // Each segment selects its own page and the pages merge, whatever the
+    // page size.
+    for (int limit : {1, 3, 5}) {
+    SCOPED_TRACE(sources + " limit " + std::to_string(limit));
     auto everything = composite(R"({"limit":-1,"sources":)" + sources + "}");
     Buckets paged;
     std::string after;
-    for (int round = 0; round < 20; round++) {
-      auto page = composite(R"({"limit":3,"sources":)" + sources + after + "}");
+    for (int round = 0; round < 60; round++) {
+      auto page = composite(R"({"limit":)" + std::to_string(limit) + R"(,"sources":)" + sources + after + "}");
       if (page.empty()) break;
       paged.insert(paged.end(), page.begin(), page.end());
       // The last tuple, rendered back as a JSON array.
@@ -586,6 +589,7 @@ TEST_F(FacetOrderTest, compositePagesCoverEveryTuple) {
       after = R"(,"after":)" + json + "]";
     }
     EXPECT_EQ(everything, paged);
+    }
   }
 }
 

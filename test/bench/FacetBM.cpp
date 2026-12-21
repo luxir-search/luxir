@@ -1032,6 +1032,65 @@ static void BM_FacetPage(benchmark::State& state, std::string_view domain, std::
   state.counters["buckets"] = (double)buckets;
 }
 
+// A composite tuple as a JSON array, to send back as `after`.
+static std::string jsonTuple(const api::Val& tuple) {
+  std::string json = "[";
+  for (const auto& key : std::get<api::ArrVal>(tuple.kind).v) {
+    if (json.size() > 1) json += ",";
+    if (const auto* text = std::get_if<std::string_view>(&key.kind)) json += std::format("\"{}\"", *text);
+    else if (const auto* integer = std::get_if<int64_t>(&key.kind)) json += std::to_string(*integer);
+    else if (const auto* number = std::get_if<double>(&key.kind)) json += std::format("{}", *number);
+    else json += "null";
+  }
+  return json + "]";
+}
+
+// Walks a composite facet's pages of 1000 tuples by `after`, as a client
+// exporting every combination does: from `after` (empty: the first page) to
+// the end, or for at most maxPages pages. One iteration is the whole walk.
+// `parallel` runs each request over the search pool, as a server does.
+static void BM_CompositeWalkAllPages(benchmark::State& state, std::string_view sources,
+                                     std::string_view after, int64_t maxPages, bool parallel) {
+  luxir::test::TestReadScope reads;
+  int64_t docs = luxir::unit_tests ? LuxirTest::scaleTestWork(200) : nDocs;
+  std::vector<int32_t> docsPerSeg;
+  CollectionHelper::calcSegSizes(docs, 10, shape, docsPerSeg);
+  CollectionHelper helper;
+  if (!helper.indexMatchesShape(docsPerSeg)) buildBenchIndex(helper, docs, docsPerSeg);
+  int64_t pages = 0, buckets = 0;
+  for (auto _ : state) {
+    pages = buckets = 0;
+    std::string next(after);
+    while (maxPages < 0 || pages < maxPages) {
+      std::string json = std::format(R"({{"ops":{{"f":{{"composite_facet":{{"limit":1000,"sources":{}{}}}}}}}}})",
+          sources, next.empty() ? "" : std::format(R"(,"after":{})", next));
+      auto req = localReq(LuxirTest::luxirNode->getSearchEngine());
+      parseQueryRequest(json, req->rawRequest(), req->mr);
+      req->collection("main");
+      req->execute(parallel);
+      ASSERT_TRUE(req->ok()) << req->errorMsg();
+      const auto& result = *req->responses[0]->proto.ops.at("f")->facetResult();
+      if (result.counts.empty()) break;
+      pages++;
+      buckets += (int64_t)result.counts.size();
+      const auto& ids = std::get<api::ColVal>(result.bucket_ids->kind).v;
+      next = jsonTuple(ids[ids.size() - 1]);
+      if (result.counts.size() < 1000) break;
+    }
+  }
+  state.counters["pages"] = (double)pages;
+  state.counters["buckets"] = (double)buckets;
+}
+
+// Every page of the 10 x 10K tuple space (about 100 pages), and the first 50
+// pages after the middle of the 10 x 1M one, whose full walk is thousands.
+LUXIR_BENCHMARK_CAPTURE(BM_CompositeWalkAllPages, u10_u10k_all, R"([{"field":"u10_i"},{"field":"short_u10k_s"}])",
+                        "", -1, true);
+LUXIR_BENCHMARK_CAPTURE(BM_CompositeWalkAllPages, u10_u10k_all_serial,
+                        R"([{"field":"u10_i"},{"field":"short_u10k_s"}])", "", -1, false);
+LUXIR_BENCHMARK_CAPTURE(BM_CompositeWalkAllPages, u10_u1m_mid50, R"([{"field":"u10_i"},{"field":"short_u1m_s"}])",
+                        R"([5,"5"])", 50, true);
+
 constexpr auto WALK = FacetKeyWalkMode::AUTO;
 constexpr auto COUNT = FacetKeyWalkMode::NEVER;
 // Default order, for the regression check against the counting route.

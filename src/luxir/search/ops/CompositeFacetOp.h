@@ -30,11 +30,13 @@ namespace luxir {
 // collapsed list reads them (string keys as global ords, which follow term
 // order). Histogram sources floor their values to the lower bound of their
 // RangeFacetGrid cell, the bucket a RangeFacet with DATA bounds would use.
-// With mincount 1 the walk keeps only the page: a tuple that orders after a
-// full page's last one cannot be on the page, and every tuple a document
-// brings either lands on the page or costs that one comparison, so state is
-// O(limit) whatever the cardinality. A larger mincount keeps every tuple
-// after the start until the counts are final.
+// With mincount 1 each segment's walk keeps only its own page, on the
+// segment's thread as its domain arrives: a tuple that orders after a full
+// page's last one cannot be on the page, and every tuple a document brings
+// either lands on the page or costs that one comparison, so state is
+// O(segments x limit) whatever the cardinality. The segments' pages then
+// merge into the page (selectPage). A larger mincount keeps every tuple
+// after the start until the counts are final, in one serial walk.
 class CompositeFacetReq : public FacetReq {
 public:
   struct Source {
@@ -98,8 +100,8 @@ public:
   bool canEmitAsBucketChild() const override { return true; }
 
   size_t facetBucketResidentBytes() const override {
-    return saturatingAdd(sizeof(Calc),
-        saturatingMultiply(reader.segments().size(), sizeof(DomainHandle)));
+    return saturatingAdd(sizeof(Calc), saturatingMultiply(reader.segments().size(),
+        sizeof(DomainHandle) + sizeof(std::optional<std::pmr::vector<std::pair<Tuple, int64_t>>>)));
   }
 
   // <0, 0, >0 as a orders before, with, or after b. A null key orders first
@@ -201,10 +203,15 @@ public:
       }
     };
     using Page = std::pmr::map<Tuple, int64_t, Less>;
+    using Entries = std::pmr::vector<std::pair<Tuple, int64_t>>;
     using Counts = boost::unordered_flat_map<Tuple, int64_t, Hash, Equal,
         std::pmr::polymorphic_allocator<std::pair<const Tuple, int64_t>>>;
 
     std::vector<DomainHandle> input;
+    RequestMemResource resource;
+    // mincount <= 1: each segment's own page, selected on the segment's
+    // thread as its domain arrives; selectPage merges them.
+    std::vector<std::optional<Entries>> segmentPages;
     std::atomic<int32_t> gathered{0};
 
     CompositeFacetReq& facet() { return (CompositeFacetReq&)getOp(); }
@@ -226,27 +233,52 @@ public:
       });
     }
 
+    // The first `limit` tuples after the start among one segment's documents,
+    // in order, with their counts in that segment. Only the page's tuples are
+    // kept; see the class comment.
+    Entries segmentPage(int32_t segnum) {
+      auto& op = facet();
+      int64_t limit = op.limit;
+      Page kept(Less{&op}, &resource);
+      forEachTuple(segnum, input[(size_t)segnum].get(), [&](int32_t, const Tuple& tuple) {
+        if (limit >= 0 && (int64_t)kept.size() == limit
+            && (limit == 0 || op.compare(tuple, std::prev(kept.end())->first) > 0)) return;
+        if (!op.afterStart(tuple)) return;
+        auto [it, inserted] = kept.try_emplace(tuple, 0);
+        it->second++;
+        if (inserted && limit >= 0 && (int64_t)kept.size() > limit) kept.erase(std::prev(kept.end()));
+      });
+      return Entries(kept.begin(), kept.end(), &resource);
+    }
+
     std::vector<std::pair<Tuple, int64_t>> selectPage() {
       auto& op = facet();
-      RequestMemResource resource(op.req.memoryTracker, op.facetName, "composite facet buckets");
       std::vector<std::pair<Tuple, int64_t>> page;
       int64_t limit = op.limit;
       if (op.minCount <= 1) {
-        // Only the page's tuples are kept; see the class comment.
+        // Merging the segments' pages in key order is exact. Fewer than
+        // `limit` tuples after the start order before a tuple of the page,
+        // so the tuple is on the page of every segment that has it, with its
+        // whole count there. A tuple that only some segments' pages hold
+        // orders after `limit` merged ones and is left out.
         Page kept(Less{&op}, &resource);
         for (size_t segnum = 0; segnum < input.size(); segnum++) {
-          forEachTuple((int32_t)segnum, input[segnum].get(), [&](int32_t, const Tuple& tuple) {
+          auto& entries = segmentPages[segnum];
+          if (!entries) entries = segmentPage((int32_t)segnum);
+          for (const auto& [tuple, count] : *entries) {
             if (limit >= 0 && (int64_t)kept.size() == limit
-                && (limit == 0 || op.compare(tuple, std::prev(kept.end())->first) > 0)) return;
-            if (!op.afterStart(tuple)) return;
+                && (limit == 0 || op.compare(tuple, std::prev(kept.end())->first) > 0)) break;
             auto [it, inserted] = kept.try_emplace(tuple, 0);
-            it->second++;
+            it->second += count;
             if (inserted && limit >= 0 && (int64_t)kept.size() > limit) kept.erase(std::prev(kept.end()));
-          });
+          }
+          entries.reset();
         }
         page.assign(kept.begin(), kept.end());
         return page;
       }
+      // A larger mincount needs every tuple's total before any can be left
+      // out, so one map counts them all, segment after segment.
       Counts counts(0, Hash{}, Equal{}, &resource);
       for (size_t segnum = 0; segnum < input.size(); segnum++) {
         forEachTuple((int32_t)segnum, input[segnum].get(), [&](int32_t, const Tuple& tuple) {
@@ -360,12 +392,16 @@ public:
     Calc(SearchOp& op, Calculator* parent, int64_t slot, int64_t numSlots,
          const StructuralConstraint* structural = nullptr)
         : Calculator(op, parent, slot, numSlots, structural),
-          input(op.view->segments().size()) {}
+          input(op.view->segments().size()),
+          resource(((CompositeFacetReq&)op).req.memoryTracker, ((CompositeFacetReq&)op).facetName,
+                   "composite facet buckets"),
+          segmentPages(op.view->segments().size()) {}
 
     void calc(FanoutScope* tg, int32_t segnum, DomainHandle domain) override {
       unused(tg);
       if (segnum >= 0) {
         input[(size_t)segnum] = std::move(domain);
+        if (facet().minCount <= 1) segmentPages[(size_t)segnum] = segmentPage(segnum);
         if (gathered.fetch_add(1, std::memory_order_acq_rel) + 1 < (int32_t)input.size()) return;
       }
       emit(selectPage());

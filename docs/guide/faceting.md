@@ -446,10 +446,12 @@ measure (under a collapsed list, or below a facet with `count_distinct` or
 error rather than a silent switch to document counts. Its sub-facets then
 inherit document counts.
 
-With the default `mincount` the facet keeps only the page while it reads the
-result set, so memory does not grow with the number of combinations; a
-larger `mincount` counts every combination after `after` first. A composite
-facet reads every document of the result set on each page.
+With the default `mincount` each index segment keeps only its own page while
+it reads its part of the result set, in parallel, and the pages merge, so
+memory does not grow with the number of combinations; a larger `mincount`
+counts every combination after `after` first, in one pass. A composite facet
+reads every document of the result set on each page, so walking all pages
+costs the number of pages times the result set.
 
 ### Filtering bucket terms
 
