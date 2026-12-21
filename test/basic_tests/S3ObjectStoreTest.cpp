@@ -995,6 +995,48 @@ TEST(S3ListTest, WholeErrorCapturesOnlyDirectFields) {
   }
 }
 
+TEST(S3ListTest, XmlCharacterReferencesDecodeOnce) {
+  const std::pair<std::string_view, std::string_view> cases[] = {
+      {"&amp;&lt;&gt;&quot;&apos;", "&<>\"'"},
+      {"&#0000000000000000043;&#x00002b;", "++"},
+      {"&#9;&#xA;&#13;", "\t\n\r"},
+      {"&#x20;&#x7F;", " \x7F"},
+      {"&#x80;&#x7ff;", "\xC2\x80\xDF\xBF"},
+      {"&#x800;&#xD7FF;&#xE000;&#xFFFD;", "\xE0\xA0\x80\xED\x9F\xBF\xEE\x80\x80\xEF\xBF\xBD"},
+      {"&#x10000;&#x10FFFF;", "\xF0\x90\x80\x80\xF4\x8F\xBF\xBF"},
+      {"&amp;#43;&#38;amp;", "&#43;&amp;"},
+  };
+  for (const auto& [reference, decoded] : cases) {
+    SCOPED_TRACE(reference);
+    EXPECT_EQ(decoded, s3::textOf(reference));
+    auto xml = "<Error><Code>ExpiredToken</Code><Message>" + std::string(reference) + "</Message></Error>";
+    EXPECT_EQ("ExpiredToken", s3::wholeError(xml).code);
+  }
+}
+
+TEST(S3ListTest, InvalidXmlReferencesAreRejectedByValidationAndDecoding) {
+  for (auto reference : {"&#43", "&amp", "&;", "&#;", "&#x;", "&#X2B;", "&#x2G;", "&#4a;", "&unknown;",
+                         "&#x110000;", "&#999999999999999999999;", "&#xD800;", "&#xDFFF;",
+                         "&#0;", "&#8;", "&#11;", "&#x1F;", "&#xFFFE;", "&#xFFFF;"}) {
+    SCOPED_TRACE(reference);
+    auto xml = "<Error><Code>ExpiredToken</Code><Message>" + std::string(reference) + "</Message></Error>";
+    EXPECT_TRUE(s3::wholeError(xml).code.empty());
+    try {
+      s3::textOf(reference);
+      ADD_FAILURE() << "accepted an invalid XML reference";
+    } catch (const ObjectStoreError& e) {
+      EXPECT_EQ(Kind::DAMAGED, e.kind());
+    }
+  }
+}
+
+TEST(S3ListTest, ListKeysDecodeXmlReferencesBeforeUrlEscapes) {
+  auto page = s3::parseList("<ListBucketResult><EncodingType>url</EncodingType><IsTruncated>false</IsTruncated>"
+                           "<Contents><Key>key&#37;2Bpart+tail</Key><Size>3</Size></Contents></ListBucketResult>");
+  ASSERT_EQ(1u, page.objects.size());
+  EXPECT_EQ("key+part tail", page.objects.front().key);
+}
+
 TEST(S3ObjectStoreTest, KeysOverTheAwsLimitAreRefusedBeforeAnyRequest) {
   S3FaultProxy proxy;
   S3ObjectStore store(protocolOptions(proxy.endpoint()), std::make_shared<TestCredentials>());

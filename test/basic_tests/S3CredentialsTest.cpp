@@ -881,6 +881,27 @@ TEST(S3CredentialsTest, WebIdentityUsesOneUnsignedFormAndParsesTheStsSession) {
   EXPECT_TRUE(request.body == std::string(webFormPrefix) + "synthetic-bearer%2B%2F%3D");
 }
 
+TEST(S3CredentialsTest, WebIdentityChecksCredentialHeadersAfterDecodingXmlReferences) {
+  WebIdentityEndpoint sts;
+  auto fetch = [&](std::string_view reference) {
+    auto xml = stsSession(1, std::chrono::system_clock::now() + 1h);
+    xml.replace(xml.find("&amp;"), 5, reference);
+    sts.endpoint.next({200, std::move(xml)});
+    return sts.fetch(sts.settings());
+  };
+  auto plus = fetch("&#43;");
+  ASSERT_TRUE(plus.has_value());
+  constexpr std::string_view token = "synthetic-token-1+more";
+  EXPECT_TRUE(plus->sessionToken == token);
+
+  auto cr = fetch("&#13;");
+  ASSERT_FALSE(cr.has_value());
+  EXPECT_EQ(Kind::RETRY_EXHAUSTED, cr.error().kind());
+  EXPECT_TRUE(std::string_view(cr.error().what()).contains("control bytes in a credential"));
+  sts.expectRedacted(cr.error().what());
+  EXPECT_EQ(2u, sts.endpoint.requests().size());
+}
+
 TEST(S3CredentialsTest, WebIdentityRefusesUntrustedCaAndRedirects) {
   WebIdentityEndpoint sts;
   auto rejected = [&](S3WebIdentitySettings settings) {

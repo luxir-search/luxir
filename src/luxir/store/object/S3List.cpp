@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <charconv>
 #include <span>
+#include <uni_algo/conv.h>
 
 namespace luxir::s3 {
 namespace {
@@ -101,36 +102,44 @@ std::string_view takeName(std::string_view& xml) {
   return name;
 }
 
+// Reads the rest of a reference after its ampersand and returns its XML 1.0 character.
+std::optional<char32_t> takeReference(std::string_view& text) noexcept {
+  auto end = text.find(';');
+  if (end == text.npos) return {};
+  auto entity = text.substr(0, end);
+  text.remove_prefix(end + 1);
+  if (entity == "amp") return U'&';
+  if (entity == "lt") return U'<';
+  if (entity == "gt") return U'>';
+  if (entity == "quot") return U'"';
+  if (entity == "apos") return U'\'';
+  if (!entity.starts_with('#')) return {};
+
+  bool hex = entity.starts_with("#x");
+  auto digits = entity.substr(hex ? 2 : 1);
+  if (digits.empty()) return {};
+  uint32_t value = 0;
+  for (char digit : digits) {
+    uint32_t d = digit >= '0' && digit <= '9' ? (uint32_t)(digit - '0')
+        : hex && digit >= 'a' && digit <= 'f' ? (uint32_t)(digit - 'a' + 10)
+        : hex && digit >= 'A' && digit <= 'F' ? (uint32_t)(digit - 'A' + 10) : 16;
+    if (d == 16) return {};
+    value = std::min<uint32_t>(value * (hex ? 16 : 10) + d, 0x110000);  // Past the last character, and it stays there.
+  }
+  bool allowed = value == 0x9 || value == 0xA || value == 0xD || (value >= 0x20 && value <= 0xD7FF) ||
+      (value >= 0xE000 && value <= 0xFFFD) || (value >= 0x10000 && value <= 0x10FFFF);
+  if (!allowed) return {};
+  return (char32_t)value;
+}
+
 // Character data as XML 1.0 allows it without a DTD: no control character but tab and line ends, and every &
 // begins one of the five references that need no declaration or the number of a character that XML allows.
-bool characterData(std::string_view text) {
+bool characterData(std::string_view text) noexcept {
   while (!text.empty()) {
     auto c = (unsigned char)text[0];
     text.remove_prefix(1);
     if (c < 0x20 && !isSpace((char)c)) return false;
-    if (c != '&') continue;
-    auto end = text.find(';');
-    if (end == text.npos) return false;
-    auto entity = text.substr(0, end);
-    text.remove_prefix(end + 1);
-    if (!entity.starts_with('#')) {
-      if (entity != "amp" && entity != "lt" && entity != "gt" && entity != "quot" && entity != "apos") return false;
-      continue;
-    }
-    bool hex = entity.starts_with("#x");
-    auto digits = entity.substr(hex ? 2 : 1);
-    if (digits.empty()) return false;
-    uint32_t value = 0;
-    for (char digit : digits) {
-      uint32_t d = digit >= '0' && digit <= '9' ? (uint32_t)(digit - '0')
-          : hex && digit >= 'a' && digit <= 'f' ? (uint32_t)(digit - 'a' + 10)
-          : hex && digit >= 'A' && digit <= 'F' ? (uint32_t)(digit - 'A' + 10) : 16;
-      if (d == 16) return false;
-      value = std::min<uint32_t>(value * (hex ? 16 : 10) + d, 0x110000);  // Past the last character, and it stays there.
-    }
-    bool allowed = value == 0x9 || value == 0xA || value == 0xD || (value >= 0x20 && value <= 0xD7FF) ||
-        (value >= 0xE000 && value <= 0xFFFD) || (value >= 0x10000 && value <= 0x10FFFF);
-    if (!allowed) return false;
+    if (c == '&' && !takeReference(text)) return false;
   }
   return true;
 }
@@ -265,18 +274,10 @@ std::string textOf(std::string_view text) {
     result.append(text.substr(0, amp));
     if (amp == text.npos) break;
     if (text[amp] != '&') badList();
-    auto end = text.find(';', amp + 1);
-    if (end == text.npos) badList();
-    auto entity = text.substr(amp + 1, end - amp - 1);
-    if (entity == "amp") result += '&';
-    else if (entity == "quot") result += '"';
-    else if (entity == "apos") result += '\'';
-    else if (entity == "lt") result += '<';
-    else if (entity == "gt") result += '>';
-    else if (entity == "#34" || entity == "#x22") result += '"';
-    else if (entity == "#39" || entity == "#x27") result += '\'';
-    else badList();
-    text.remove_prefix(end + 1);
+    text.remove_prefix(amp + 1);
+    auto scalar = takeReference(text);
+    if (!scalar) badList();
+    result += una::utf32to8(std::u32string_view(&*scalar, 1));
   }
   return result;
 }
