@@ -432,10 +432,8 @@ public:
     // dense ord-indexed entry table, instead of materializing a domain per
     // returned bucket and walking the metric column once per bucket. Most of
     // the domain lands in the returned buckets anyway at this cardinality.
-    // mincount=0 stays on the count route, whose page pads zero-count
-    // buckets the inline route never touches.
     bool fusedMetrics = inlineSubOps.empty() && !subOps.empty()
-        && ordMap != nullptr && minCount != 0
+        && ordMap != nullptr
         && buckets <= FUSED_METRICS_MAX_ORDS
         && (limit < 0 || buckets <= FUSED_METRICS_MAX_PAGES * limit)
         && forcedFacetSubOpInline == FacetSubOpInlineMode::AUTO
@@ -1797,12 +1795,24 @@ public:
       std::vector<std::optional<int64_t>> pins;
       pins.reserve(thisOp().pinnedBuckets.size());
       for (const auto& pin : thisOp().pinnedBuckets) pins.push_back(pin.ord);
+      auto* counts = &mergedData->counts;
+      int64_t numOrds = thisOp().ordMap ? thisOp().ordMap->numOrds() : 0;
       inlineResult<std::string>(std::move(mergedData), pins,
           [&](const auto& bucket) {
             return thisOp().label(bucket.pinned()
                 ? thisOp().pinnedBuckets[bucket.pinIndex].key
                 : labels.ordToStr(*bucket.key));
-          }, [this](auto& buckets) { executeResultChildren(buckets); });
+          }, [this](auto& buckets) { executeResultChildren(buckets); },
+          std::less<int64_t>{}, AcceptAnyFacetKey{},
+          [counts, numOrds](bool descending, size_t need, auto&& emit) {
+            size_t emitted = 0;
+            for (int64_t i = 0; i < numOrds && emitted < need; i++) {
+              int64_t ord = descending ? numOrds - 1 - i : i;
+              if (counts->contains(ord)) continue;
+              emit(ord);
+              emitted++;
+            }
+          });
     }
 
     // facetResult2 under term_filter. There is no page floor here, so the
@@ -1819,13 +1829,25 @@ public:
       auto accept = filter.select([&](auto&& visit) {
         mergedData->counts.forEachEntry([&](int64_t key, char*) { visit(key); });
       }, labels);
+      auto* counts = &mergedData->counts;
       inlineResult<std::string>(std::move(mergedData), pins,
           [&](const auto& bucket) {
             return thisOp().label(bucket.pinned()
                 ? thisOp().pinnedBuckets[bucket.pinIndex].key
                 : labels.ordToStr(*bucket.key));
           }, [this](auto& buckets) { executeResultChildren(buckets); },
-          std::less<int64_t>{}, [&](int64_t key) { return accept(key); });
+          std::less<int64_t>{}, [&](int64_t key) { return accept(key); },
+          [&](bool descending, size_t need, auto&& emit) {
+            // Accepted ords come ascending: with value descending every one
+            // is a candidate, otherwise the first `need` win.
+            FacetOrdFilter::Terms terms(filter, filter.hasTermTier() ? &labels : nullptr);
+            size_t emitted = 0;
+            terms.forEachAccepted([&](int64_t ord) {
+              if (counts->contains(ord)) return true;
+              emit(ord);
+              return descending || ++emitted < need;
+            });
+          });
     }
 
 

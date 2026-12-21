@@ -89,12 +89,19 @@ protected:
     std::optional<int64_t> missing;
     std::string error;
     std::vector<std::string> strategies;  // the facet's profile pieces
+    std::vector<std::string> top;  // the "top" metric per bucket, if any
   };
 
   Result run(const std::string& facet, const std::string& query = "") {
     auto req = localReq(helper.getSearchEngine());
-    std::string json = R"({"profile":true,"ops":{"f":{"field_facet":)" + facet
-        + (query.empty() ? "" : R"(,"domain":{"query":")" + query + "\"}") + "}}}";
+    // selected is only taken by a facet directly inside a document list.
+    bool listed = facet.find("\"selected\"") != std::string::npos;
+    std::string json = listed
+        ? R"({"profile":true,"ops":{"q":{"top_docs":{"limit":0)"
+              + (query.empty() ? "" : R"(,"query":")" + query + "\"")
+              + R"(,"ops":{"f":{"field_facet":)" + facet + "}}}}}}"
+        : R"({"profile":true,"ops":{"f":{"field_facet":)" + facet
+              + (query.empty() ? "" : R"(,"domain":{"query":")" + query + "\"}") + "}}}";
     parseQueryRequest(json, req->rawRequest(), req->mr);
     req->collection("main");
     req->execute();
@@ -103,11 +110,17 @@ protected:
       result.error = req->errorMsg();
       return result;
     }
-    const auto& facetResult = *req->responses[0]->proto.ops.at("f")->facetResult();
+    const auto& ops = listed ? req->responses[0]->proto.ops.at("q")->docList()->ops
+                             : req->responses[0]->proto.ops;
+    const auto& facetResult = *ops.at("f")->facetResult();
     for (size_t i = 0; i < facetResult.counts.size(); i++) {
       result.buckets.emplace_back(label(*facetResult.bucket_ids, i), facetResult.counts[i]);
     }
     result.other = facetResult.other_count;
+    for (const auto& [name, values] : facetResult.ops) {
+      if (name != "top") continue;
+      for (const auto& value : std::get<api::ArrVal>(values->kind).v) result.top.push_back(text(value));
+    }
     result.missing = facetResult.missing;
     const auto& profile = req->responses.back()->proto.profile;
     if (profile) {
@@ -175,6 +188,46 @@ TEST_F(FacetOrderTest, zeroCountsInOtherOrders) {
   EXPECT_EQ((Buckets{{"d", 0}, {"c", 1}}),
             page(R"("limit":2,"sort":["_key desc"],"term_filter":{"exclude":["e"]})"));
   EXPECT_EQ((Buckets{{"d", 0}, {"e", 0}}), page(R"("limit":2,"sort":["_key"],"after":"c")"));
+}
+
+// Zero-count buckets join a page whose sub-ops are collected inline (a
+// metric sort key, or limit -1). Their metrics are those of no documents: a
+// missing max sorts last either way, an empty value_count of 0 sorts as 0.
+TEST_F(FacetOrderTest, zeroCountsWithInlineMetrics) {
+  for (std::string field : {"cat_s", "body_t"}) {
+    SCOPED_TRACE(field);
+    // v_i:2 matches one document each of a, b, and c, each with v_i 2.
+    auto page = [&](const std::string& body) {
+      return run(R"({"field":")" + field + R"(","mincount":0,)" + body + "}", "v_i:2");
+    };
+    auto top = R"j("ops":{"top":"max(v_i)"})j";
+    auto result = page(R"("limit":2,"sort":["_count asc","top desc"],)" + std::string(top));
+    EXPECT_EQ((Buckets{{"d", 0}, {"e", 0}}), result.buckets);
+    EXPECT_EQ((std::vector<std::string>{"null", "null"}), result.top);
+    result = page(R"("limit":10,"sort":["top desc"],)" + std::string(top));
+    EXPECT_EQ((Buckets{{"a", 1}, {"b", 1}, {"c", 1}, {"d", 0}, {"e", 0}}), result.buckets);
+    EXPECT_EQ((std::vector<std::string>{"2", "2", "2", "null", "null"}), result.top);
+    EXPECT_EQ((Buckets{{"c", 1}, {"b", 1}, {"a", 1}, {"e", 0}, {"d", 0}}),
+              page(R"("limit":10,"sort":["top asc","_key desc"],)" + std::string(top)).buckets);
+    EXPECT_EQ((Buckets{{"a", 1}, {"b", 1}, {"c", 1}, {"d", 0}, {"e", 0}}),
+              page(R"("limit":-1,)" + std::string(top)).buckets);
+    EXPECT_EQ((Buckets{{"a", 1}, {"b", 1}, {"c", 1}, {"d", 0}, {"e", 0}}),
+              page(R"("limit":10,)" + std::string(top)).buckets);
+    EXPECT_EQ((Buckets{{"a", 1}, {"b", 1}, {"c", 1}, {"d", 0}, {"e", 0}}), page(R"("limit":-1)").buckets);
+    // A selected value with no match is one zero-count bucket, not two.
+    EXPECT_EQ((Buckets{{"a", 1}, {"b", 1}, {"c", 1}, {"d", 0}, {"e", 0}}),
+              page(R"("limit":10,"selected":"d","sort":["top desc"],)" + std::string(top)).buckets);
+    // An empty value_count is 0, not missing: it sorts first ascending.
+    result = page(R"j("limit":2,"sort":["top asc"],"ops":{"top":"value_count(v_i)"})j");
+    EXPECT_EQ((Buckets{{"d", 0}, {"e", 0}}), result.buckets);
+    EXPECT_EQ((std::vector<std::string>{"0", "0"}), result.top);
+  }
+  EXPECT_EQ((Buckets{{"a", 1}, {"b", 1}, {"c", 1}, {"d", 0}}),
+            ok(R"j({"field":"cat_s","mincount":0,"limit":10,"sort":["top desc"],"ops":{"top":"max(v_i)"},
+                   "term_filter":{"exclude":["e"]}})j", "v_i:2"));
+  EXPECT_EQ((Buckets{{"d", 0}, {"e", 0}}),
+            ok(R"j({"field":"body_t","mincount":0,"limit":-1,"sort":["_key"],"after":"c",
+                   "ops":{"top":"max(v_i)"}})j", "v_i:2"));
 }
 
 // A mincount 0 page in key order lists the keys of segments the domain

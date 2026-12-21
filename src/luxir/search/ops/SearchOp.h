@@ -860,6 +860,9 @@ public:
     virtual void mergeNew(void* target, void* from) = 0;
     virtual void beginFinalize(size_t entries) = 0;
     virtual void finalize(void* entry, int64_t count) = 0;
+    // Finalizes the next slot as a bucket no document reached: the value
+    // fillResult writes for a null entry.
+    virtual void finalizeEmpty() = 0;
     virtual int compare(size_t a, size_t b) = 0;
     virtual bool isMissing(size_t entry) {
       unused(entry);
@@ -1009,8 +1012,7 @@ class KeyedAggregateTable {
     if constexpr (std::is_same_v<Key, int64_t>) if (rep == Rep::DENSE) {
       assert(key >= 0 && key < keySpaceSize);
       char* entry = denseEntryForIndex((size_t)key);
-      // Zero count is the absence sentinel. Inline mincount=0 deliberately
-      // remains touched-only; untouched keys are not synthesized.
+      // Zero count is the absence sentinel: untouched keys have no entry.
       return loadUnaligned<int64_t>(entry) == 0 ? nullptr : entry;
     }
     auto iter = sparseEntries.find(key);
@@ -1357,8 +1359,11 @@ public:
     merge(other, [](KeyArg key) -> KeyArg { return key; });
   }
 
-  void finalize() {
-    for (auto* calc : calcs) calc->beginFinalize(size());
+  // Finalizes every entry in forEachEntry order. With `emptySlot`, one more
+  // slot, size(), holds the values of a bucket no document reached, which
+  // every zero-count bucket shares.
+  void finalize(bool emptySlot = false) {
+    for (auto* calc : calcs) calc->beginFinalize(size() + (emptySlot ? 1 : 0));
     forEachEntry([&](KeyArg key, char* entry) {
       unused(key);
       int64_t count = loadUnaligned<int64_t>(entry);
@@ -1368,6 +1373,13 @@ public:
         ptr += calcEntryBytes[i];
       }
     });
+    if (emptySlot) {
+      for (auto* calc : calcs) calc->finalizeEmpty();
+    }
+  }
+
+  bool contains(KeyArg key) {
+    return rep != Rep::UNINITIALIZED && findEntry(key) != nullptr;
   }
 
   template<typename Accept>

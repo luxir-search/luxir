@@ -1161,8 +1161,28 @@ public:
       trackFinalizedCapacity();
     }
 
+    // The value of a bucket no document reached: an initialized state
+    // finished, as an empty domain outside the count pass gives (value_count
+    // gives 0). A dense average state only exists for non-empty buckets.
+    BucketScalar emptyValue() {
+      if (denseFacetState != nullptr) {
+        return BucketScalar::missing(resultType, thisOp().aggregate.root().nature);
+      }
+      std::vector<std::max_align_t> emptyState(
+          (entryBytes + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t));
+      initEntry(emptyState.data());
+      return finishState(emptyState.data(), 0);
+    }
+
     void finalize(void* entry, int64_t count) override {
-      BucketScalar result = finishState(entry, count);
+      pushFinalized(finishState(entry, count));
+    }
+
+    void finalizeEmpty() override {
+      pushFinalized(emptyValue());
+    }
+
+    void pushFinalized(const BucketScalar& result) {
       size_t slot = resultType == BucketValueType::DOUBLE ? finalizedDoubles.size() : finalizedValues.size();
       if (result.valid) {
         finalizedValid[slot / 64] |= uint64_t{1} << (slot % 64);
@@ -1257,21 +1277,11 @@ public:
         if (arr.v.empty()) build::allocArray(arr.v, entries.size(), mr);
       });
       auto& arr = oneofMut<api::ArrVal>(*value);
-      std::vector<std::max_align_t> emptyState;
+      std::optional<BucketScalar> empty;
       thisOp().withOutput(thisOp().flags, mr, [&](auto output) {
         for (size_t i = 0; i < entries.size(); i++) {
-          // A bucket no document reached finishes an initialized state, as an
-          // empty domain does outside the count pass (value_count gives 0).
-          // A dense average state only exists for non-empty buckets.
-          if (entries[i] == nullptr && denseFacetState == nullptr && emptyState.empty()) {
-            emptyState.resize((entryBytes + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t));
-            initEntry(emptyState.data());
-          }
-          BucketScalar result = entries[i] == nullptr
-              ? (denseFacetState != nullptr
-                     ? BucketScalar::missing(resultType, thisOp().aggregate.root().nature)
-                     : finishState(emptyState.data(), 0))
-              : finishState(entries[i], counts[i]);
+          if (entries[i] == nullptr && !empty) empty = emptyValue();
+          BucketScalar result = entries[i] == nullptr ? *empty : finishState(entries[i], counts[i]);
           thisOp().warnFailure(result);
           writeOutputValue(const_cast<api::Val&>(arr.v[i]), result, output);
           if (entries[i] != nullptr) entries[i] += entryBytes;

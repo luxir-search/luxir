@@ -3,9 +3,12 @@
 
 #pragma once
 #include <atomic>
+#include <functional>
+#include <set>
 #include <string_view>
 #include <vector>
 #include <boost/unordered/unordered_flat_map.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
 
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/search/DocSet.h"
@@ -343,6 +346,15 @@ public:
 // inlineResult's default key filter: every key may be an ordinary bucket.
 struct AcceptAnyFacetKey {
   constexpr bool operator()(int64_t) const { return true; }
+};
+
+// inlineResult's zero-count source for mincount 0: pad(descending, need,
+// emit) calls emit(key) on keys no document reached that the facet accepts,
+// at least the first `need` of them in key order (descending or not). This
+// default is for facets that never take mincount 0.
+struct NoFacetZeroCounts {
+  template <typename Emit>
+  void operator()(bool, size_t, Emit&&) const {}
 };
 
 // Feeds a count page's finalizer the keys `accept` keeps, summing their counts
@@ -747,18 +759,25 @@ public:
 
     // `accept` picks which keys may join the ordinary page; selected values
     // are captured regardless.
+    // With mincount 0, `zeroCounts` adds the buckets no document reached.
+    // They tie on count and on every metric, sharing one finalized empty
+    // slot, so only key order separates them.
     template <typename Label, typename Data, typename ResolveLabel, typename ExecuteChildren,
-              typename KeyLess = std::less<int64_t>, typename Accept = AcceptAnyFacetKey>
+              typename KeyLess = std::less<int64_t>, typename Accept = AcceptAnyFacetKey,
+              typename ZeroCounts = NoFacetZeroCounts>
     void inlineResult(std::unique_ptr<Data> mergedData,
                       std::span<const std::optional<int64_t>> pinKeys,
                       ResolveLabel&& resolveLabel, ExecuteChildren&& executeChildren,
-                      KeyLess keyLess = {}, Accept accept = {}) {
+                      KeyLess keyLess = {}, Accept accept = {}, ZeroCounts zeroCounts = {}) {
       auto& mr = op.req.lastResponse->mr;  // arena for this leaf result (getTarget(nullptr) builds here)
       auto& facetResultProto = *slotArm<luxir::api::FacetResult>(nullptr);
       auto minCount = fieldOp().minCount;
       auto limit = fieldOp().limit;
       auto missing = fieldOp().missing;
-      mergedData->counts.finalize();
+      const bool padZeros = minCount == 0 && limit != 0
+          && !std::is_same_v<ZeroCounts, NoFacetZeroCounts>;
+      mergedData->counts.finalize(padZeros);
+      const size_t emptySlot = mergedData->counts.size();
 
       struct InlinePayload {
         char* entry;
@@ -851,6 +870,34 @@ public:
         });
         assert(finalizedSlot == counts.size());
       }
+      // An unbounded page keeps every padded bucket: request memory.
+      struct PadCharge {
+        RequestMemTracker& tracker;
+        size_t bytes = 0;
+        ~PadCharge() { tracker.release(bytes); }
+      } padCharge{op.req.memoryTracker};
+      if (padZeros) {
+        // The first key in the sort decides among zero counts; without one,
+        // value ascending breaks the tie.
+        bool descending = false;
+        for (const auto& key : sortKeys) {
+          if (key.kind == FieldFacetReq::SortKey::KEY) {
+            descending = key.descending;
+            break;
+          }
+        }
+        size_t padded = 0;
+        size_t need = limit < 0 ? std::numeric_limits<size_t>::max() : (size_t)limit;
+        zeroCounts(descending, need, [&](int64_t key) {
+          if (limit < 0 && padded++ % 256 == 0) {
+            size_t bytes = 256 * sizeof(FacetCandidate<int64_t, InlinePayload>);
+            op.req.memoryTracker.charge(bytes, "facet zero-count padding",
+                std::format("facet '{}'", fieldOp().facetName));
+            padCharge.bytes += bytes;
+          }
+          finalizer.add({key, 0, {nullptr, emptySlot}});
+        });
+      }
       auto finalized = finalizer.finish();
       if (countOther) facetResultProto.other_count = total - facetPageCount(finalized);
       mergePinnedBuckets<int64_t, InlinePayload>(finalized, pinKeys, pinValues);
@@ -873,10 +920,9 @@ public:
       results.reserve(finalized.size());
       resultCounts.reserve(finalized.size());
       for (const auto& bucket : finalized) {
-        results.push_back(bucket.payload.has_value()
-            ? bucket.payload->entry + sizeof(int64_t) : nullptr);
-        resultCounts.push_back(bucket.payload.has_value()
-            ? loadUnaligned<int64_t>(bucket.payload->entry) : 0);
+        bool reached = bucket.payload.has_value() && bucket.payload->entry != nullptr;
+        results.push_back(reached ? bucket.payload->entry + sizeof(int64_t) : nullptr);
+        resultCounts.push_back(reached ? loadUnaligned<int64_t>(bucket.payload->entry) : 0);
       }
       for (auto calc : mergedData->inlineCalcs) {
         calc->fillResult(results, resultCounts);
@@ -1893,13 +1939,75 @@ public:
       });
     }
 
+    // mincount 0: the terms of the segment dictionaries no document in the
+    // domain reached, which calcInline leaves out. An unbounded page takes
+    // all of them; otherwise only the best `need` in key order can reach the
+    // page, held aside (request memory) until every segment has offered its
+    // own.
+    void textZeroCounts(MergeableTextInline& data, bool descending, size_t need,
+                        const std::function<void(int64_t)>& emit) {
+      auto& facet = thisOp();
+      struct Charge {
+        RequestMemTracker& tracker;
+        size_t bytes = 0;
+        ~Charge() { tracker.release(bytes); }
+      } charge{facet.req.memoryTracker};
+      std::string detail = std::format("facet '{}'", facet.facetName);
+      constexpr size_t SET_NODE_BYTES = 64;
+      std::set<std::string> best;
+      boost::unordered_flat_set<int64_t> padded;  // unbounded: ids emitted
+      const bool bounded = need != std::numeric_limits<size_t>::max();
+      for (size_t segnum = 0; segnum < facet.reader.segments().size(); segnum++) {
+        auto* info = facet.segInfos.at(segnum);
+        if (!info) continue;
+        auto pool = MemPool::threadLocalPoolGuard();
+        TermsEnum terms(pool.pool(), facet.reader.segments()[segnum].postingsReader(), *info);
+        size_t offered = 0;
+        while (terms.nextTerm()) {
+          auto term = (std::string_view)terms.term();
+          if (!facet.acceptsTerm(term)) continue;
+          // Reached terms have an entry; an id without one is a selected term
+          // or one an earlier segment padded.
+          auto known = data.termIds.find(term);
+          if (known != data.termIds.end() && data.counts.contains(known->second)) continue;
+          if (!bounded) {
+            if (known == data.termIds.end() || padded.insert(known->second).second) {
+              int64_t id = data.termId(term);
+              padded.insert(id);
+              emit(id);
+            }
+            continue;
+          }
+          if (best.size() == need) {
+            // Ascending, this segment's later terms lose too.
+            if (!descending && term >= *best.rbegin()) break;
+            if (descending && term <= *best.begin()) continue;
+          }
+          if (!best.emplace(term).second) continue;
+          charge.tracker.charge(term.size() + SET_NODE_BYTES, "facet zero-count padding", detail);
+          charge.bytes += term.size() + SET_NODE_BYTES;
+          if (best.size() > need) {
+            auto worst = descending ? best.begin() : std::prev(best.end());
+            charge.tracker.release(worst->size() + SET_NODE_BYTES);
+            charge.bytes -= worst->size() + SET_NODE_BYTES;
+            best.erase(worst);
+          }
+          // Ascending, a segment's first `need` offers are its best.
+          if (!descending && ++offered == need) break;
+        }
+      }
+      for (const auto& term : best) emit(data.termId(term));
+    }
+
     void facetInlineResult(std::unique_ptr<MergeableTextInline> data) {
+      auto* raw = data.get();
       auto* terms = &data->terms;
       std::vector<std::optional<int64_t>> pins;
       pins.reserve(thisOp().selectedStrings.size());
       for (std::string_view pin : thisOp().selectedStrings) {
-        auto it = data->termIds.find(pin);
-        pins.push_back(it == data->termIds.end() ? std::nullopt : std::optional(it->second));
+        // Every selected term gets an id, so a zero-count bucket padded for
+        // it is the same key and merges with the pin.
+        pins.push_back(data->termId(pin));
       }
       inlineResult<std::string>(std::move(data), pins,
           [this, terms](const auto& bucket) {
@@ -1907,7 +2015,10 @@ public:
                 ? thisOp().selectedStrings[bucket.pinIndex] : (*terms)[(size_t)*bucket.key]);
           }, [this](auto& buckets) { executeResultChildren(buckets); },
           [terms](int64_t a, int64_t b) { return (*terms)[(size_t)a] < (*terms)[(size_t)b]; },
-          [this, terms](int64_t key) { return thisOp().acceptsTerm((*terms)[(size_t)key]); });
+          [this, terms](int64_t key) { return thisOp().acceptsTerm((*terms)[(size_t)key]); },
+          [this, raw](bool descending, size_t need, auto&& emit) {
+            textZeroCounts(*raw, descending, need, emit);
+          });
     }
 
     void executeResultChildren(

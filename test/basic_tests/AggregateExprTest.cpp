@@ -3033,7 +3033,7 @@ TEST_F(AggregateExprTest, budgetedInlineFacetTableMergesSparseIntoDense) {
   EXPECT_EQ(0u, tracker.bytes());
 }
 
-TEST_F(AggregateExprTest, inlineMincountZeroRemainsTouchedOnly) {
+TEST_F(AggregateExprTest, inlineMincountZeroPadsUntouchedKeys) {
   CollectionHelper helper;
   ASSERT_TRUE(helper.indexAll({
       flatdoc("id", "1", "cat_s", "x", "pick_s", "yes", "x_i", 3),
@@ -3055,9 +3055,12 @@ TEST_F(AggregateExprTest, inlineMincountZeroRemainsTouchedOnly) {
   ASSERT_TRUE(req->ok()) << req->errorMsg();
   const auto* result = req->docList("q")->ops.at("f")->facetResult();
   const auto& ids = std::get<api::ColStr>(result->bucket_ids->kind).v;
-  ASSERT_EQ(1u, ids.size());
+  // Untouched keys follow, in key order, as zero-count buckets.
+  ASSERT_EQ(3u, ids.size());
   EXPECT_EQ("x", ids[0]);
-  EXPECT_EQ(1, result->counts[0]);
+  EXPECT_EQ("y", ids[1]);
+  EXPECT_EQ("z", ids[2]);
+  EXPECT_EQ((std::vector<int64_t>{1, 0, 0}), std::vector<int64_t>(result->counts.begin(), result->counts.end()));
 }
 
 TEST_F(AggregateExprTest, selectedStringBucketDomainsUseOrdinaryCalculator) {

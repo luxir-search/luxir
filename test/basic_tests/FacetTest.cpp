@@ -2511,11 +2511,11 @@ TEST_F(FacetTest, fusedColumnMetricsMatchBucketDomains) {
     }
   }
 
-  // mincount=0 pads zero-count buckets on the count route only, so it stays
-  // there.
+  // mincount=0 fuses too: the inline route pads the zero-count buckets.
   size_t batches = 0;
-  run({false, 6, 0, false}, true, FacetSubOpInlineMode::AUTO, false, &batches);
-  EXPECT_EQ(batches, 0u);
+  auto fused = run({true, 6, 0, false}, true, FacetSubOpInlineMode::AUTO, false, &batches);
+  EXPECT_GT(batches, 0u);
+  EXPECT_EQ(fused, run({true, 6, 0, false}, true, FacetSubOpInlineMode::SORT_KEY_ONLY, false));
 }
 
 // Finite full-bucket coverage is only a candidate for AUTO: a 10K matching
@@ -4048,6 +4048,8 @@ TEST_F(FacetTest, textFacetSubOpsSortPinsAndDomains) {
         ASSERT_OK(req);
         std::vector<Row> rows{{"alpha", 1, 30}, {"beta", 2, 30},
                               {"gamma", 1, {}}, {"zulu", 2, 40}};
+        // "outside" is indexed but outside the domain: a zero-count bucket.
+        if (mincount == 0) rows.push_back({"outside", 0, {}});
         std::erase_if(rows, [&](const Row& row) { return row.count < mincount; });
         std::sort(rows.begin(), rows.end(), [&](const Row& a, const Row& b) {
           if (sort < 0) {
@@ -4152,7 +4154,10 @@ TEST_F(FacetTest, textFacetEmptyAndMissingInlineDomains) {
       .facet("f", "body_w").limit(-1).mincount(0).avg("mean", "score_i");
   req->execute();
   ASSERT_OK(req);
-  EXPECT_TRUE(topFacetResult(*req, "q", "f").counts.empty());
+  // A term no document in the domain reaches is a zero-count bucket.
+  const auto& result = topFacetResult(*req, "q", "f");
+  EXPECT_EQ((std::vector<std::pair<std::string, int64_t>>{{"unmatched", 0}}), stringFacetRows(result));
+  EXPECT_TRUE(metricValues(result, "mean")[0].isNull());
 }
 
 TEST_F(FacetTest, textFacetInlineMemoryBreaker) {
@@ -5449,6 +5454,9 @@ protected:
           const auto& aa = buckets.at(a);
           const auto& bb = buckets.at(b);
           if (sortAvgIdx >= 0) {
+            // A zero-count bucket has no average: it sorts last either way.
+            if ((aa.count == 0) != (bb.count == 0)) return bb.count == 0;
+            if (aa.count == 0) return a < b;
             double av = (double)aa.sums[sortAvgIdx] / aa.count;
             double bv = (double)bb.sums[sortAvgIdx] / bb.count;
             if (av != bv) return desc ? av > bv : av < bv;
@@ -5804,9 +5812,6 @@ protected:
     // also run on nested facets; only another level of facets is suppressed.
     bool wantAvg = rng.rint(100) < 45;
     bool wantSubFacet = depth == 0 && rng.rint(100) < 25;
-    if ((wantAvg || wantSubFacet) && ff.mincount.has_value() && *ff.mincount == 0) {
-      cur.mincount(1);  // sub-ops + mincount=0 is an untested combo; avoid it
-    }
     if (wantAvg) {
       cur.avg("av", "avgval_i");
       bool twoAvgs = rng.rbool();
