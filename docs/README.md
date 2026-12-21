@@ -102,6 +102,8 @@ state, and commits are crash-safe on immutable segments.
   libFuzzer preset.
 - [Container build](dev/container-build.md) provides the shared Ubuntu 22.04
   compiler and dependency environment, including ASan.
+- [Read path gates](dev/read-path-gates.md) lists what a read path or cache
+  change is held to, how to measure it, and the measured noise floors.
 - [Vector comparison](dev/vector-comparison.md) explains dependency images and
   interleaved HTTP measurements across source refs.
 - [Building a release](dev/releases.md) covers branches, tags, CPU tiers,
