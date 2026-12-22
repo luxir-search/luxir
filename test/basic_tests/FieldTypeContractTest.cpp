@@ -356,6 +356,8 @@ TEST_F(FieldTypeContractTest, typeChangesOfPublishedDataAreRefused) {
       {R"("long_range")", R"("double_range")", R"({"gte":1,"lt":5})", "'long_range'", "'double_range'"},
       {R"({"type":"int","multi":"array"})", R"("int")", "[7,1]", "multi-valued", "single-valued"},
       {R"({"type":"string","multi":"set"})", R"("string")", R"(["b","a"])", "multi-valued", "single-valued"},
+      {R"({"type":"text","multi":true})", R"("text")", R"(["b","a"])", "multi-valued", "single-valued"},
+      {R"({"type":"string","column":false,"multi":true})", R"({"type":"string","column":false})", R"(["b","a"])", "multi-valued", "single-valued"},
       {R"({"type":"vector","dims":2})", R"({"type":"vector","dims":3})", "[1,2]", "2 stored dimensions", "to 3"}}) {
     SCOPED_TRACE(c.from);
     CollectionHelper helper;
@@ -391,6 +393,31 @@ TEST_F(FieldTypeContractTest, typeChangesReachTemplatesVariantsAndNestedPaths) {
   expectRefused(helper, R"({"fields":{"items":"string"}})", {"'items'", "'nested'", "'string'"}, replace);
   changeSchema(helper, "{}", replace);
   expectRefused(helper, R"({"fields":{"items":"string"}})", {"'items'", "'nested'", "'string'"});
+  changeSchema(helper, R"({"fields":{"items":"nested"}})");
+  expectRefused(helper, R"({"fields":{"items.size":"string"}})", {"'items.size'", "'int'", "'string'"});
+}
+
+TEST_F(FieldTypeContractTest, removedDeclarationExposesTemplateVariants) {
+  CollectionHelper helper;
+  helper.clear();
+  changeSchema(helper, R"({"templates":{"_x":{"type":"int","variants":{"raw":"string"}}}})");
+  ASSERT_TRUE(indexJson(helper, R"({"id":"one","a_x":1})").success);
+  changeSchema(helper, R"({"fields":{"a_x":"int"}})");  // hides a_x__raw
+  std::string_view text = R"({"templates":{"_x":{"type":"int","variants":{"raw":"text"}}}})";
+  changeSchema(helper, text);
+  expectRefused(helper, text, {"'a_x__raw'", "'string'", "'text'"}, api::SchemaRequest_::Mode::REPLACE_ALL);
+}
+
+TEST_F(FieldTypeContractTest, tooLongTemplateInstanceDoesNotBlockSchemaChanges) {
+  CollectionHelper helper;
+  helper.clear();
+  changeSchema(helper, R"({"templates":{"_x":"int"}})");
+  std::string name = std::string(123, 'a') + "_x";
+  ASSERT_TRUE(indexJson(helper, std::format(R"({{"id":"one","{}":1}})", name)).success);
+  // The variant leaves no room for the existing name, which stops resolving.
+  EXPECT_NO_THROW(changeSchema(helper, R"({"templates":{"_x":{"type":"int","variants":{"raw":"string"}}}})"));
+  EXPECT_NO_THROW(changeSchema(helper, R"({"fields":{"other":"int"},"templates":{"_y":"int"}})"));
+  EXPECT_NO_THROW(changeSchema(helper, R"({"templates":{"_x":"int"}})"));
 }
 
 TEST_F(FieldTypeContractTest, deletedValuesHoldTheirTypeUntilMerged) {

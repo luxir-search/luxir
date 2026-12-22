@@ -108,13 +108,13 @@ stored dimension (`truncate_dims` when set) must be a multiple of eight,
 checked by the schema or at ingest for inferred dims. Merges never convert
 between bit and float encodings (`vcodec::convertible`).
 
-`IndexWriter::updateSchema` scans published segments if a definition is added,
-removed, or changes its type, encoding or dimensions. It compares how the
-column's name resolves in the two schemas and rejects a new mismatch with the
-stored encoding side or stored dimensions. This includes removing a
-declaration that exposes an incompatible template. An empty field can change
-encoding. Buffered writes pinned to an
-earlier schema can still publish old-side segments.
+`IndexWriter::updateSchema` checks published segments when a definition is
+added or changes its type, encoding or dimensions. It looks up a declared field
+by name, and reads every field when a template or nested path changed or when a
+removed declaration exposes a template. It compares how the column's name
+resolves in the two schemas and rejects a new mismatch with the stored encoding
+side or stored dimensions. An empty field can change encoding. Buffered writes
+pinned to an earlier schema can still publish old-side segments.
 
 Merge admission groups segments with compatible live layouts across fields.
 Merges keep bit and float encodings separate, and keep different stored

@@ -2141,15 +2141,26 @@ bool sameStoredType(const FieldSignature& a, const FieldSignature& b) {
       name, from, to));
 }
 
+// The type a segment's field name resolves to, or null. The lookup throws when
+// a template gained a variant that leaves no room for an existing name.
+FieldType* resolvedType(const Schema& schema, std::string_view name) {
+  try {
+    return schema.getFieldTypePtr(name);
+  } catch (const RequestError&) {
+    return nullptr;
+  }
+}
+
 std::string describeDefinition(FieldType& type) {
-  if (flattenedType(&type)) return "type 'flattened'";
+  // Plugin-typed fields have no type of their own.
+  if (type.type() == FieldType::NONE || flattenedType(&type)) return std::format("type '{}'", type.typeLabel());
   return FieldType::describeType(type.type(), type.segmentTypeParameters());
 }
 
 // Throws if a path whose rows a segment holds becomes a plain field.
 void checkSegmentPath(std::string_view path, const Schema& previous, const Schema& schema) {
-  auto* type = schema.getFieldTypePtr(path);
-  auto* old = previous.getFieldTypePtr(path);
+  auto* type = resolvedType(schema, path);
+  auto* old = resolvedType(previous, path);
   if (!type || type->type() == FieldType::NESTED || (old && old->type() != FieldType::NESTED)) return;
   refuseTypeChange(path, "type 'nested'", describeDefinition(*type));
 }
@@ -2161,9 +2172,9 @@ void checkSegmentField(PostingsReader& reader, int32_t ordinal, const FieldRecor
                        const Schema& previous, const Schema& schema) {
   if (header.type == FieldType::BIN) return;  // Stored resources record their own format.
   std::string_view name(header.name);
-  auto* type = schema.getFieldTypePtr(name);
+  auto* type = resolvedType(schema, name);
   if (!type) return;
-  auto* old = previous.getFieldTypePtr(name);
+  auto* old = resolvedType(previous, name);
   if (type->type() != header.type || type->segmentTypeParameters() != header.typeParameters) {
     if (old && old->type() == type->type() && old->segmentTypeParameters() == type->segmentTypeParameters()) return;
     refuseTypeChange(name, FieldType::describeType(header.type, header.typeParameters), describeDefinition(*type));
@@ -2174,9 +2185,12 @@ void checkSegmentField(PostingsReader& reader, int32_t ordinal, const FieldRecor
       && !flattenedType(old) != !flattenedType(type)) {
     refuseTypeChange(name, describeDefinition(*old), describeDefinition(*type));
   }
-  // Readers of a single-valued field expect one column value per document.
+  // Readers of a single-valued field expect one value per document. Without a
+  // column to count, any field written as multi-valued may hold several.
   auto multi = [](const FieldType& t) { return (t.segmentFlags() & FieldType::MULTI_VALUED) != 0; };
-  if (!multi(*type) && header.numValues > header.docsWithField && !(old && !multi(*old))) {
+  bool several = header.parts.has(FieldPart::COLUMN) ? header.numValues > header.docsWithField
+                                                     : (header.flags & FieldType::MULTI_VALUED) != 0;
+  if (!multi(*type) && several && !(old && !multi(*old))) {
     refuseTypeChange(name, "multi-valued", "single-valued");
   }
   auto* vector = dynamic_cast<const VectorFieldType*>(type);
@@ -2210,12 +2224,18 @@ std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
   if (!schema) throw std::invalid_argument("Schema change returned no schema");
   auto before = previous->signatures(true);
   auto after = schema->signatures(true);
-  // Adding a name can bring back one dropped earlier, and removing one can
-  // expose a template of another type.
-  bool scanTypes = before.size() != after.size();
+  // What to check against published segments: the declared names that may now
+  // mean another type, or every field once a template or nested path changes.
+  std::vector<std::string_view> changedNames;
+  bool checkAll = false;
+  auto isNested = [](const FieldSignature& signature) { return signature.properties.at("type") == "\"nested\""; };
   for (const auto& [name, signature] : after) {
     auto old = before.find(name);
-    scanTypes |= old == before.end() || !sameStoredType(old->second, signature);
+    // A new name can bring back one dropped earlier.
+    if (old == before.end() || !sameStoredType(old->second, signature)) {
+      if (name.starts_with('_') || isNested(signature) || (old != before.end() && isNested(old->second))) checkAll = true;
+      else changedNames.push_back(name);
+    }
     if (old == before.end()) continue;
     auto* type = schema->getFieldTypePtr(name);
     auto oldUnit = old->second.properties.find("unit");
@@ -2237,6 +2257,10 @@ std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
           name));
     }
   }
+  // Dropping a declaration can expose a template of another type.
+  for (const auto& [name, signature] : before) {
+    checkAll |= !after.contains(name) && resolvedType(*schema, name);
+  }
   // A plugin field whose new definition does not read what an earlier one
   // wrote changes only while no published segment holds its outputs.
   std::map<std::string, std::string, std::less<>> refusedPlugins;
@@ -2255,7 +2279,8 @@ std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
   if (!api::decode(info, api::copyToPaddedInput(*lastSnapshot.load()->bytes, arena), arena)) {
     throw std::runtime_error("Failed to decode published manifest");
   }
-  if (scanTypes || !refusedPlugins.empty()) {
+  checkAll |= !refusedPlugins.empty();
+  if (checkAll || !changedNames.empty()) {
     // Rows not yet published keep the type they were indexed with. Merge
     // admission keeps them apart, and readers report the mismatch.
     std::vector<SegInfo*> published;
@@ -2276,10 +2301,19 @@ std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
       }
     }
     for (auto* seg : published) {
-      auto core = acquireSegmentCore(*seg);
+      auto core = cacheSegmentCore(*seg);
+      if (!checkAll) {
+        for (auto name : changedNames) {
+          if (auto* rows = core->spaceReader(name); rows && rows->maxDoc() > 0) checkSegmentPath(name, *previous, *schema);
+          auto* reader = core->spaceReader(spaceParentPath(name));
+          int32_t ordinal = reader ? reader->findOrdinal(name) : -1;
+          if (ordinal >= 0) checkSegmentField(*reader, ordinal, reader->fieldHeader(ordinal), *previous, *schema);
+        }
+        continue;
+      }
       for (const auto& space : core->spaces()) {
         auto& reader = *core->spaceReader(space.path);
-        if (scanTypes && !space.path.empty() && reader.maxDoc() > 0) checkSegmentPath(space.path, *previous, *schema);
+        if (!space.path.empty() && reader.maxDoc() > 0) checkSegmentPath(space.path, *previous, *schema);
         for (int32_t ordinal = 0; ordinal < reader.numFields(); ++ordinal) {
           auto header = reader.fieldHeader(ordinal);
           std::string_view name(header.name);
@@ -2292,7 +2326,7 @@ std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
                   "existing segments hold; reindex into a new field", owner->name, refused->second));
             }
           }
-          if (scanTypes) checkSegmentField(reader, ordinal, header, *previous, *schema);
+          checkSegmentField(reader, ordinal, header, *previous, *schema);
         }
       }
     }
