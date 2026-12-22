@@ -4427,6 +4427,53 @@ TEST_F(SearchEngineTest, routedSharedBitSetIsFrozenForSiblingConsumers) {
             resultFacetMap(*req, "q", "colors"));
 }
 
+// A filter cached by another request once a list has planned to capture its matches.
+TEST_F(SearchEngineTest, capturedMatchesSurviveALateCacheFill) {
+  CollectionHelper helper;
+  auto cache = std::make_shared<FilterCache>(FilterCacheConfig{
+      .maxEntryBytes = 1 << 20, .minSegmentDocs = 0, .maxMetadataBytes = 1 << 20});
+  helper.getIndexWriter()->snapshots.readers.filterCache = cache;
+  std::vector<Doc> docs;
+  for (int32_t doc = 0; doc < 16; doc++) {
+    docs.push_back(flatdoc("id", std::to_string(doc), "keep_s", doc % 4 == 0 ? "no" : "yes",
+        "color_s", doc % 2 == 0 ? "red" : "blue"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+
+  auto run = [&](bool twoDomains) {
+    auto req = localReq(luxirNode->getSearchEngine());
+    auto& top = req->collection("main").topDocs("q").countLimit().limit(0);
+    top.rawQuery() = qb::boolean(top.mr(), {}, {}, {}, {qb::match(top.mr(), "keep_s", "yes")});
+    top.facet("colors", "color_s").limit(-1);
+    if (twoDomains) {
+      auto& domain = top.facet("reds", "color_s").limit(-1).rawOp().domain.emplace();
+      qb::setSpan(domain.filter, top.mr(), std::vector{qb::match(top.mr(), "color_s", "red")});
+    }
+    req->execute(false);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(12, req->getMatchCount());
+    EXPECT_EQ((std::map<std::string, int64_t>{{"blue", 8}, {"red", 4}}), resultFacetMap(*req, "q", "colors"));
+    if (twoDomains) {
+      EXPECT_EQ((std::map<std::string, int64_t>{{"red", 4}}), resultFacetMap(*req, "q", "reds"));
+    }
+  };
+  // Built once, then without room until the capture is planned.
+  for (int i = 0; i < 3; i++) run(false);
+  cache->resize(1);
+  ASSERT_EQ(0u, cache->bytesUsed());
+  int captures = 0;
+  auto cleaner = scope_guard([] { Signal::unlisten("searchTopDocsCapturePlanned"); });
+  Signal::listen("searchTopDocsCapturePlanned", [&](void*, void*, void*) -> void* {
+    captures++;
+    cache->resize(64 << 20);
+    std::thread([&] { for (int i = 0; i < 100 && cache->bytesUsed() == 0; i++) run(false); }).join();
+    EXPECT_GT(cache->bytesUsed(), 0u);
+    return nullptr;
+  });
+  run(true);
+  EXPECT_EQ(1, captures);
+}
+
 TEST_F(SearchEngineTest, routedNestedTopDocsRespectsInheritedLiveDomain) {
   CollectionHelper helper;
   helper.indexAll(std::array{

@@ -1875,6 +1875,7 @@ public:
             // scorer-driven collection because their in-window filtering does
             // not expose pre-filter match words yet.
             result.captureSharedRaw = true;
+            Signal::emit("searchTopDocsCapturePlanned", this);
           }
           break;
         }
@@ -2160,8 +2161,10 @@ public:
               !wholeMembershipAvailable && op.wholeMembershipPlan.hasCacheUse();
           // A root, non-prepared filter-only Boolean can expose its one cached
           // required clause as the exact result. Outer domains remain explicit
-          // intersections and must use the collection ladder below.
-          if (!Collapsed && !exactDomain && !wholeMembershipAvailable
+          // intersections and must use the collection ladder below. So must a
+          // capture: a set cached since it was planned would replace the walk
+          // that fills the sub-op domains.
+          if (!Collapsed && !exactDomain && !wholeMembershipAvailable && !captureSharedRaw
               && op.weight != nullptr && !requiresWholeIndexPrepare
               && domain == nullptr && op.filterWeights.empty()
               && op.weight->isConstantScoring()
@@ -2188,6 +2191,7 @@ public:
                || exactDomain || matchEverything
                || borrowedDomain != nullptr || routedDefaultIdentity)
               && (rankFromDocOrder || data->topCount() == 0);
+          assert(!captureSharedRaw || (!identityResult && !wholeMembershipAvailable));
 
           if (captureSharedRaw
               || (output.size() > 0 && !identityResult
