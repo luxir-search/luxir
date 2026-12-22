@@ -1481,6 +1481,7 @@ public:
     }
 
     bool appendDocs(DocSetBuilder& builder) override {
+      if (windowFilter != nullptr) return false;
       for (;;) {
         std::span<const int32_t> docs = scorer->docsEnum.peekDocOnlyBlock();
         if (docs.empty()) {

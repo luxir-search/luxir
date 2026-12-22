@@ -1557,6 +1557,18 @@ TEST_F(KnnBooleanDomainTest, inheritedDomainFilterUsesPreparedParentKnnMatches) 
   }
 }
 
+TEST_F(KnnBooleanDomainTest, inheritedDomainFilterUsesFilteredTermMatches) {
+  cache->resize(0);
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":{"boolean":{"required":["all_s:t"],"filter":[)" + exactDomainKnn(3, 2)
+      + R"(]}},"get_scores":true,"count_limit":-1,"ops":{"child":)" + inheritedDomainChild(exactDomainKnn(0)) + "}}",
+      req->rawRequest(), req->mr);
+  req->execute(1);
+  ASSERT_OK(req);
+  EXPECT_EQ(2, req->docList()->found);
+  expectDomainIds(*req->docList()->ops.at("child")->docList(), {"2"});
+}
+
 TEST_F(KnnBooleanDomainTest, inheritedDomainFilterSelectsGloballyAcrossSegments) {
   ASSERT_TRUE(helper.index(flatdoc("id", "5", "rank_i", (int64_t)5, "cat_s", "x",
       "body_v", std::vector<float>{0.5f, 0}), UpdateMessage::COMMIT).success);
