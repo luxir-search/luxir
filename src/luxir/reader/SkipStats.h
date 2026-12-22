@@ -111,6 +111,9 @@ struct SkipStats {
   // Competitive conjunction evaluations whose certified horizon was extended
   // by the adaptive geometric back-off.
   static inline int64_t conjEvalBackoffs = 0;
+  // Docs that a conjunction with verifiers or a min_match decided in bounded
+  // membership.
+  static inline int64_t boundedVerifies = 0;
   static inline int64_t posBlocksSkipped = 0;
   static inline int64_t posBlocksDecoded = 0;
   // Phrase per-candidate outcomes: docs rejected by the pre-position score
@@ -521,6 +524,7 @@ struct SkipStats {
     wandAdvancePrunes = 0;
     wandCandidatePrunes = 0;
     conjEvalBackoffs = 0;
+    boundedVerifies = 0;
     posBlocksSkipped = 0;
     posBlocksDecoded = 0;
     phraseBoundRejects = 0;

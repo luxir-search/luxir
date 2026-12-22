@@ -1443,6 +1443,9 @@ class BooleanQuery::ConjunctionScorer final : public Query::Scorer {
   std::span<ExactApproxKind> exactApproxKinds;
 
   int32_t docid = -1;
+  // The last doc the verifiers decided in advanceWindow().
+  int32_t checkedDoc = -1;
+  bool checkedMatch = false;
   float minCompetitiveScore = 0.0f;
   // Lead docs <= competitiveUpTo lie in block ranges whose summed clause
   // bounds passed the threshold check; they skip re-evaluation.  Reset when
@@ -1691,7 +1694,7 @@ public:
 
   [[gnu::cold]] void reset() override {
     for (auto* scorer : conjunctionClauses) scorer->reset();
-    docid = competitiveUpTo = -1;
+    docid = competitiveUpTo = checkedDoc = -1;
     minCompetitiveScore = 0.0f;
     failStreak = 0;
     skipSeen = false;
@@ -1820,7 +1823,20 @@ public:
   int32_t advanceWindow(int32_t min, int32_t max) override {
     // Keep ownership of flattened approximation enums after a scored
     // prefix. Their phrase verifier's local docid can lag those cursors.
+    auto answer = [&](int32_t doc) {
+      assert(doc >= docid);
+      return docid = doc;
+    };
+    // Once this scorer moved on, an exclusion around it can have moved on too
+    // and would miss a doc before the last answer.
+    min = std::max(min, docid);
+    if (min >= max) return min;
     while (min < max) {
+      if (min == checkedDoc) {
+        if (checkedMatch) return answer(min);
+        min++;
+        continue;
+      }
       bool aligned = true;
       for (const auto& slot : approximations) {
         int32_t doc;
@@ -1832,7 +1848,7 @@ public:
         } else {
           doc = slot.scorer->advanceWindow(min, max);
         }
-        if (doc >= max) return docid = doc;
+        if (doc >= max) return answer(doc);
         if (doc != min) {
           min = doc;
           aligned = false;
@@ -1840,6 +1856,7 @@ public:
         }
       }
       if (!aligned) continue;
+      if (!verifiers.empty()) skipCount(SkipStats::boundedVerifies);
       for (const auto& verifier : verifiers) {
         bool matched = verifier.externallyDriven ? verifier.matches(min)
             : verifier.scorer->advanceWindow(min, min + 1) == min;
@@ -1848,10 +1865,12 @@ public:
           break;
         }
       }
-      if (aligned) return docid = min;
+      checkedDoc = min;
+      checkedMatch = aligned;
+      if (aligned) return answer(min);
       min++;
     }
-    return docid = max;
+    return answer(max);
   }
 
   int32_t next() override {
@@ -4561,6 +4580,7 @@ public:
       member.doc = member.scorer->advanceWindow(min, max);
       doc = std::min(doc, member.doc);
     }
+    assert(doc >= docid);
     return docid = doc;
   }
 
@@ -8022,6 +8042,7 @@ class BooleanQuery::MinShouldMatchScorer final : public Query::Scorer {
   int32_t minMatch;
   int32_t leadCount;           // scorers[0, leadCount) lead; [leadCount, N) tail
   int32_t docid = -1;
+  int32_t confirmed = -1;      // the match that advanceWindow returned last
 
   std::span<Scorer*> leads() { return scorers.subspan(0, (size_t)leadCount); }
   std::span<Scorer*> tail() { return scorers.subspan((size_t)leadCount); }
@@ -8062,17 +8083,30 @@ class BooleanQuery::MinShouldMatchScorer final : public Query::Scorer {
 
 public:
   int32_t advanceWindow(int32_t min, int32_t max) override {
+    if (min >= max) return max;
+    min = std::max(min, docid);
+    if (min >= max) return min;
+    // Asked again, as a composite around this one does for every doc.
+    if (min == confirmed) return min;
     while (min < max) {
-      int32_t candidate = max;
+      // The leads' answers are exact: those that answer the candidate have it.
+      int32_t candidate = PostingsReader::END;
+      int32_t freq = 0;
       for (auto* child : leads()) {
-        candidate = std::min(candidate, child->advanceWindow(min, max));
+        int32_t doc = child->advanceWindow(min, max);
+        if (doc < candidate) {
+          candidate = doc;
+          freq = 0;
+        }
+        if (doc == candidate) freq++;
       }
       if (candidate >= max) return docid = candidate;
-      int32_t matches = 0;
-      for (auto* child : scorers) {
-        matches += child->advanceWindow(candidate, candidate + 1) == candidate;
-        if (matches >= minMatch) return docid = candidate;
+      skipCount(SkipStats::boundedVerifies);
+      auto rest = tail();
+      for (size_t i = 0; i < rest.size() && freq < minMatch && freq + (int32_t)(rest.size() - i) >= minMatch; i++) {
+        freq += rest[i]->advanceWindow(candidate, candidate + 1) == candidate;
       }
+      if (freq >= minMatch) return docid = confirmed = candidate;
       min = candidate + 1;
     }
     return docid = max;
@@ -8084,7 +8118,7 @@ public:
 
   [[gnu::cold]] void reset() override {
     for (auto* scorer : scorers) scorer->reset();
-    docid = -1;
+    docid = confirmed = -1;
   }
 
   MinShouldMatchScorer(luxir::MemPool& pool, std::span<Scorer*> costAscendingScorers, int32_t minMatch)

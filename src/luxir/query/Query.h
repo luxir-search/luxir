@@ -2402,6 +2402,12 @@ public:
     // its own doc, whatever its members returned. Docs before the last answer
     // are decided. The answer is then that doc again or a later one, never an
     // earlier one: an exclusion around the scorer has moved past those.
+    // They also ask again about a doc: for a candidate, then to confirm it,
+    // and once more after a partner caught up. So a scorer verifies a doc at
+    // most once, and asking again about the last doc it decided costs nothing;
+    // otherwise the repeats multiply with every level of nesting. The default
+    // below calls matches() again, so one that does more than read the doc's
+    // values has to remember its answer.
     // This protocol composes with fillWindowBits. After prepareMembership it
     // can drain an exhaustive scored prefix; scoring resumes only after reset. A
     // composite retains ownership of externally driven aliases while draining.
