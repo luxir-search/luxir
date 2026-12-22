@@ -8580,6 +8580,13 @@ class BooleanQuery::Weight final : public Query::Weight {
         pool, scorers, twoPhase, enableTwoPhase);
   }
 
+  // Optional clauses a match needs. min_match makes them a constraint; with it
+  // unset they only rank beside a required clause or a filter, and alone one of
+  // them has to match.
+  static int neededOptionals(int minShouldMatch, bool hasRequired) {
+    return hasRequired ? minShouldMatch : std::max(1, minShouldMatch);
+  }
+
   // Keep clause wiring in one place so prepared and non-prepared execution
   // cannot diverge on filter/prohibited semantics.
   static Query::Scorer* assembleScorer(
@@ -8604,13 +8611,7 @@ class BooleanQuery::Weight final : public Query::Weight {
     Required req = assembleRequired(targetPool, requiredPlans, requiredLeadCost);
     if (req.unsatisfiable) return nullptr;
     bool hasRequired = !req.all.empty();
-    // Whether the optional group CONSTRAINS matching (Lucene bool
-    // semantics): min_match >= 1 makes it a real constraint; otherwise
-    // optionals only rank, provided a required or filter clause already
-    // carries the match (hasRequired iff such clauses exist).  With
-    // nothing else, at least one optional must match - the classic
-    // should-only boolean.
-    bool optionalsConstrain = minShouldMatch >= 1 || !hasRequired;
+    bool optionalsConstrain = neededOptionals(minShouldMatch, hasRequired) >= 1;
 
     // For min-should-match (> 1) order the optional scorers by cost so the
     // pigeonhole lead/tail split leads with the cheapest (sparsest) iterators.
@@ -9384,6 +9385,18 @@ class BooleanQuery::Weight final : public Query::Weight {
       return optionalCost(costs, minShouldMatch, maxDoc);
     }
 
+    int neededOptionals() const {
+      return Weight::neededOptionals(minShouldMatch, !mandatoryShapeSuppliers.empty() || !filterSuppliers.empty());
+    }
+
+    // Unscored membership that filters or exclusions restrict window by window.
+    bool hasRestrictedMembership() const {
+      int needed = neededOptionals();
+      return !needsScores && needed <= 1 && optionalSources.empty() == (needed < 1)
+          && (!mandatoryShapeSuppliers.empty() || !optionalSources.empty())
+          && (!prohibitedSources.empty() || !filterSuppliers.empty());
+    }
+
     // Fraction of the segment matching an optional group under child
     // independence. Adds the children's work and yield knowledge to work; a
     // minimum-should-match cap bounds the group but does not estimate it.
@@ -9469,7 +9482,7 @@ class BooleanQuery::Weight final : public Query::Weight {
 
       Query::ScorerShape optional =
           optionalShape(optionals, buildContext, hasRequired, directFilters);
-      bool optionalsConstrain = minShouldMatch >= 1 || !hasRequired;
+      bool optionalsConstrain = neededOptionals() >= 1;
       Query::ScorerShape positive;
       if (!hasRequired) {
         positive = optional;
@@ -10526,7 +10539,7 @@ class BooleanQuery::Weight final : public Query::Weight {
       boost::container::small_vector<Query::ScorerSupplier*, 16>
           optionalSuppliers;
       boost::container::small_vector<int64_t, 16> optionalCosts;
-      plan.hasOptionalGroup = exhaustive && minShouldMatch >= 1
+      plan.hasOptionalGroup = exhaustive && neededOptionals() >= 1
           && !optionalSources.empty();
       if (plan.hasOptionalGroup) {
         for (auto* supplier : optionalShapeSuppliers) {
@@ -12648,12 +12661,7 @@ class BooleanQuery::Weight final : public Query::Weight {
         if (candidate.available == BulkAnswer::YES) return candidate;
       }
 
-      bool hasFilteredCountBody = !mandatoryShapeSuppliers.empty()
-          || (minShouldMatch >= 1 && !optionalSources.empty());
-      if (!needsScores && hasFilteredCountBody
-          && optionalSources.empty() == (minShouldMatch < 1)
-          && (!prohibitedSources.empty() || !filterSuppliers.empty())
-          && minShouldMatch <= 1) {
+      if (hasRestrictedMembership()) {
         if (!prohibitedSources.empty()
             && ConjunctionBulkScorer::disableNegatedCountForTests) {
           return noBulkPlan();
@@ -12825,14 +12833,7 @@ class BooleanQuery::Weight final : public Query::Weight {
         return;
       }
 
-      bool hasFilteredCountBody = !mandatoryShapeSuppliers.empty()
-          || (minShouldMatch >= 1 && !optionalSources.empty());
-      if (needsScores || !hasFilteredCountBody
-          || optionalSources.empty() != (minShouldMatch < 1)
-          || (prohibitedSources.empty() && filterSuppliers.empty())
-          || minShouldMatch > 1) {
-        return;
-      }
+      if (!hasRestrictedMembership()) return;
       bool pureFilteredDisjunction = mandatoryShapeSuppliers.empty()
           && prohibitedSources.empty() && optionalSources.size() >= 2
           && minShouldMatch == 1;

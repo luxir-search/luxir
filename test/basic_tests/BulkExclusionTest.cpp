@@ -36,6 +36,18 @@ struct BulkExclusionGuard {
   }
 };
 
+struct WindowCountGuard {
+  bool saved = BooleanQuery::ConjunctionBulkScorer::disableNegatedCountForTests;
+
+  explicit WindowCountGuard(bool disabled) {
+    BooleanQuery::ConjunctionBulkScorer::disableNegatedCountForTests = disabled;
+  }
+
+  ~WindowCountGuard() {
+    BooleanQuery::ConjunctionBulkScorer::disableNegatedCountForTests = saved;
+  }
+};
+
 struct ProhibitedCacheGuard {
   bool saved = QueryPrep::disableProhibitedCacheForTests;
 
@@ -292,19 +304,19 @@ struct CountRun {
   int64_t routingBypasses = 0;
 };
 
+// Counts left and right without ex0; with `optional` terms, any of the first so many.
 CountRun runCachedCount(CollectionHelper& helper,
-                        bool disableProhibitedCache = false) {
+                        bool disableProhibitedCache = false, size_t optional = 0) {
   ProhibitedCacheGuard cacheGuard(disableProhibitedCache);
   WholeMembershipGuard wholeGuard(true);
   SkipStatsGuard statsGuard;
   auto req = localReq(helper.getSearchEngine());
   req->collection("main");
   auto& top = req->topDocs("q").countLimit().limit(0);
-  top.rawQuery() = qb::boolean(
-      top.mr(),
-      {qb::match(top.mr(), "body_w", "left"),
-       qb::match(top.mr(), "body_w", "right")}, {},
-      {qb::match(top.mr(), "body_w", "ex0")});
+  std::array terms = {qb::match(top.mr(), "body_w", "left"), qb::match(top.mr(), "body_w", "right")};
+  std::array prohibited = {qb::match(top.mr(), "body_w", "ex0")};
+  top.rawQuery() = optional == 0 ? qb::boolean(top.mr(), terms, {}, prohibited)
+      : qb::boolean(top.mr(), {}, std::span(terms).first(optional), prohibited);
   req->execute(false);
   EXPECT_TRUE(req->ok()) << req->errorMsg();
   return {
@@ -524,6 +536,24 @@ TEST_F(BulkExclusionTest, denseCountConsumesCachedExclusion) {
   EXPECT_GT(bypass.bypasses, 0);
   EXPECT_GT(build.builds, 0);
   EXPECT_GT(hit.hits, 0);
+}
+
+// Without a required clause one of the optional ones has to match, whether
+// min_match says so or not, so they are counted by windows like required ones.
+TEST_F(BulkExclusionTest, denseCountOfOptionalClausesConsumesCachedExclusion) {
+  addSegment(helper, "o0_", 5000, true, true);
+  addSegment(helper, "o1_", 5000, true, true);
+  auto countOneByOne = [&](size_t optional) {
+    WindowCountGuard pull(true);
+    return runCachedCount(helper, true, optional);
+  };
+  for (size_t optional : {1, 2}) {
+    CountRun oracle = countOneByOne(optional), counted = runCachedCount(helper, false, optional);
+    EXPECT_GT(oracle.count, 0);
+    EXPECT_EQ(oracle.count, counted.count);
+    EXPECT_EQ(0, oracle.bypasses + oracle.builds + oracle.hits);
+    EXPECT_GT(counted.bypasses + counted.builds + counted.hits, 0);
+  }
 }
 
 TEST_F(BulkExclusionTest, candidateConjunctionProbesCachedExclusion) {
@@ -871,6 +901,31 @@ TEST_F(BulkExclusionTest, countGoesOnBehindThePage) {
     ASSERT_TRUE(req->ok()) << req->errorMsg();
     EXPECT_EQ(DocsEnumMeta::L1_DOCS + 1, req->getMatchCount("q"));
   }
+}
+
+// An excluded query that matches nothing in a segment is no reason to sum the
+// scores of the rest in another order: 1 + 1 is lost only beside the large one.
+TEST_F(BulkExclusionTest, nestedExclusionKeepsScoreBits) {
+  helper.indexAll(std::array{flatdoc("id", "g", "body_w", "gamma"), flatdoc("id", "abg", "body_w", "alpha beta gamma"),
+                             flatdoc("id", "d", "body_w", "delta")}, UpdateMessage::COMMIT);
+  auto req = localReq(helper.getSearchEngine());
+  auto& top = req->collection("main").topDocs("q").countLimit().getScores().fields({"id"}).limit(10);
+  auto& mr = top.mr();
+  auto term = [&](std::string_view word, float score) { return qb::constantScore(mr, qb::match(mr, "body_w", word), score); };
+  std::array delta = {qb::match(mr, "body_w", "delta")}, absent = {qb::match(mr, "body_w", "absent")};
+  std::array optional = {term("alpha", 1), term("beta", 1), term("gamma", 16777216)};
+  std::array prohibited = {qb::boolean(mr, {}, delta, absent)};
+  top.rawQuery() = qb::boolean(mr, {}, optional, prohibited);
+  TopRun result;
+  {
+    ProhibitedCacheGuard noCache(true);
+    SkipStatsGuard stats;
+    req->execute(false);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    result = collectTopRun(*req);
+  }
+  EXPECT_EQ((std::vector<float>{16777216, 16777216}), result.scores);
+  EXPECT_GT(result.counters.engagements, 0);
 }
 
 // The documents to count in lead if they are few: no clause is read in a window
