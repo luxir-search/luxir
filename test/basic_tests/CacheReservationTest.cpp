@@ -40,6 +40,9 @@ TEST(CacheReservation, anAddressSpaceLimitFailsTheOpenWithItsReason) {
 #ifdef LUXIR_ASAN
   GTEST_SKIP() << "ASan reserves its shadow memory against the same limit";
 #endif
+#ifndef __linux__
+  GTEST_SKIP() << "RLIMIT_AS can be lowered, and /proc/self/statm read, on Linux only";
+#endif
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   EXPECT_EXIT({
     std::string pattern = (std::filesystem::temp_directory_path() / "luxir-reservation-XXXXXX").string();

@@ -47,6 +47,9 @@ protected:
 #if defined(__SANITIZE_ADDRESS__)
     GTEST_SKIP() << "ASan builds keep ASan's own crash reports";
 #endif
+#ifndef __linux__
+    GTEST_SKIP() << "crash reports name build ids and symbolize frames on Linux only";
+#endif
     GTEST_FLAG_SET(death_test_style, "threadsafe");
   }
 };

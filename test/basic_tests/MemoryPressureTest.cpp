@@ -128,6 +128,9 @@ TEST_F(MemoryPressureTest, flushHintIsSizedFromFlushableBytes) {
 // A live node samples real memory: a source and a limit, and no pressure in a
 // test process.
 TEST_F(MemoryPressureTest, samplesProcessOrCgroup) {
+#ifndef __linux__
+  GTEST_SKIP() << "memory is sampled from /proc and cgroups, on Linux only";
+#endif
   LuxirNode node(LuxirConfig{});
   auto stats = node.getMemoryPressure().snapshot();
   EXPECT_NE(MemoryPressure::Source::NONE, stats.source);
