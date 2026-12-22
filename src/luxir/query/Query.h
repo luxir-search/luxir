@@ -2300,6 +2300,7 @@ public:
     /// bit i for doc windowStart + i; no bit at or past windowEnd - windowStart
     /// is set. Windows arrive forward only but need not be contiguous: a
     /// consumer may skip windows, and the next fill resumes at its own start.
+    /// Afterwards docId() is not past the next match at or behind windowEnd.
     virtual void fillWindowBits(std::span<uint64_t> windowBits, int32_t windowStart,
                                 int32_t windowEnd) {
       skipCount(SkipStats::countBulkFillCalls);

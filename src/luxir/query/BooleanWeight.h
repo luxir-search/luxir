@@ -279,7 +279,7 @@ public:
   void fillWindowBits(std::span<uint64_t> words, int32_t min,
                       int32_t max) override {
     mand.scorer->fillWindowBits(words, min, max);
-    id = max;
+    id = std::max(max, mand.scorer->docId());
   }
 
   [[gnu::cold]] void prepareMembership() override {
@@ -2297,10 +2297,74 @@ private:
     std::span<Query::Scorer*> members;
   };
 
+  // No match of the member before doc is left.  exact: doc is one.
+  struct MemberDoc {
+    int32_t doc;
+    int32_t member : 31;
+    uint32_t exact : 1;
+  };
+
   struct DenseClause {
     std::span<Query::Scorer*> members;
+    std::span<DocsFreqEnum*> probes;  // of each member, null if it has none
+    // The rest is for several members.  One is asked itself.
+    // No match of the clause before doc is left.  exact: doc is one.
+    int32_t doc = -1;
+    bool exact = false;
+    // While few of many alternatives have a doc in a window, they are a min-heap
+    // on their next docs, and a window costs a visit of those few.  Crowded, all
+    // are visited: that costs less than to repair the heap for each.
+    bool crowded = true;
+    std::span<MemberDoc> heap;
     TermQuery::Scorer* term = nullptr;
     QueryPrep::DocSetScorer* docSet = nullptr;
+
+    void setMembers(MemPool& pool, std::span<Query::Scorer*> scorers) {
+      members = scorers;
+      probes = pool.make_span<DocsFreqEnum*>(scorers.size());
+      for (size_t i = 0; i < scorers.size(); i++) probes[i] = scorers[i]->windowFilterProbeDocsEnum();
+      if (scorers.size() > 1) heap = pool.make_span<MemberDoc>(scorers.size());
+    }
+
+    void reset() {
+      doc = -1;
+      exact = false;
+      crowded = true;
+    }
+
+    // Where a member stands: no match before it is left, but for its own doc.
+    int32_t memberDocId(size_t i) {
+      return probes[i] != nullptr ? probes[i]->docId() : members[i]->docId();
+    }
+
+    // Move the first member of the heap to its new place.
+    void replaceTop(MemberDoc moved) {
+      size_t hole = 0;
+      for (size_t child; (child = 2 * hole + 1) < heap.size(); hole = child) {
+        if (child + 1 < heap.size() && heap[child + 1].doc < heap[child].doc) child++;
+        if (heap[child].doc >= moved.doc) break;
+        heap[hole] = heap[child];
+      }
+      heap[hole] = moved;
+      doc = heap[0].doc;
+      exact = heap[0].exact;
+    }
+
+    // Choose between heap and walk by how many members had a doc this time.  All
+    // are done with the docs before from.
+    void setCrowded(size_t hits, int32_t from) {
+      bool now = heap.empty() || hits * 8 > heap.size();
+      if (now == crowded) return;
+      crowded = now;
+      if (crowded) return;
+      for (size_t i = 0; i < heap.size(); i++) {
+        int32_t at = memberDocId(i);
+        heap[i] = {std::max(from, at), (int32_t) i, probes[i] != nullptr && at >= from};
+      }
+      std::ranges::make_heap(heap, std::greater{}, &MemberDoc::doc);
+      doc = heap[0].doc;
+      exact = heap[0].exact;
+    }
   };
 
   struct BufferedTerm {
@@ -2458,15 +2522,11 @@ private:
     if (clause.docSet != nullptr) {
       return clause.docSet->docId();
     }
-    int32_t doc = PostingsReader::END;
-    for (Query::Scorer* member : clause.members) {
-      doc = std::min(doc, member->docId());
-    }
-    return doc;
+    return clause.members.size() == 1 ? clause.members[0]->docId() : clause.doc;
   }
 
   int32_t denseClauseCountAdvance(
-      const DenseClause& clause, int32_t target, int32_t max) {
+      DenseClause& clause, int32_t target, int32_t max) {
     if (clause.term != nullptr) {
       int32_t doc = clause.term->docsEnum.docId();
       return doc < target ? clause.term->docsEnum.advanceDocOnly(target) : doc;
@@ -2475,22 +2535,50 @@ private:
       int32_t doc = clause.docSet->docId();
       return doc < target ? clause.docSet->advance(target) : doc;
     }
-    int32_t doc = PostingsReader::END;
-    for (Query::Scorer* member : clause.members) {
-      DocsFreqEnum* probe = member->windowFilterProbeDocsEnum();
-      int32_t memberDoc;
-      if (probe == nullptr) {
-        memberDoc = member->advanceWindow(target, max);
-      } else {
-        memberDoc = probe->docId();
-        if (memberDoc < target) memberDoc = probe->advanceDocOnly(target);
-      }
-      doc = std::min(doc, memberDoc);
+    if (clause.members.size() == 1) {
+      DocsFreqEnum* probe = clause.probes[0];
+      if (probe == nullptr) return clause.members[0]->advanceWindow(target, max);
+      int32_t doc = probe->docId();
+      return doc < target ? probe->advanceDocOnly(target) : doc;
     }
-    return doc;
+    if (clause.doc >= target && (clause.exact || clause.doc >= max)) return clause.doc;
+    size_t hits = 0;
+    // Beyond max the doc of a member without a probe is a bound that nothing has
+    // verified.
+    auto seek = [&](size_t i, int32_t from) {
+      int32_t doc = clause.memberDocId(i);
+      hits += (size_t) (doc < target);
+      if (clause.probes[i] == nullptr) return clause.members[i]->advanceWindow(from, max);
+      return doc < target ? clause.probes[i]->advanceDocOnly(target) : doc;
+    };
+    if (clause.crowded) {
+      int32_t least = PostingsReader::END;
+      size_t first = 0;
+      for (size_t i = 0; i < clause.members.size(); i++) {
+        int32_t doc = seek(i, target);
+        if (doc < least) {
+          least = doc;
+          first = i;
+        }
+      }
+      clause.doc = least;
+      clause.exact = least < max || clause.probes[first] != nullptr;
+    } else {
+      while (clause.doc < target || (!clause.exact && clause.doc < max)) {
+        size_t i = (size_t) clause.heap[0].member;
+        int32_t doc = seek(i, std::max(target, clause.doc));
+        clause.replaceTop({doc, (int32_t) i, doc < max || clause.probes[i] != nullptr});
+      }
+    }
+    // Only a doc that is asked for alone tells about the next one: after a window
+    // the members have moved before.  A member may stand before its answer, so the
+    // answer is not read from the new heap.
+    int32_t answer = clause.doc;
+    if (max == target + 1) clause.setCrowded(hits, target);
+    return answer;
   }
 
-  void fillDenseClauseWindowBits(const DenseClause& clause,
+  void fillDenseClauseWindowBits(DenseClause& clause,
                                  std::span<uint64_t> bits,
                                  int32_t windowBase, int32_t windowEnd) {
     if (clause.term != nullptr) {
@@ -2501,9 +2589,36 @@ private:
       clause.docSet->fillWindowBits(bits, windowBase, windowEnd);
       return;
     }
-    for (Query::Scorer* member : clause.members) {
-      member->fillWindowBits(bits, windowBase, windowEnd);
+    if (clause.members.size() == 1) {
+      clause.members[0]->fillWindowBits(bits, windowBase, windowEnd);
+      return;
     }
+    size_t hits = 0;
+    if (clause.crowded) {
+      int32_t least = PostingsReader::END;
+      for (size_t i = 0; i < clause.members.size(); i++) {
+        int32_t doc = clause.memberDocId(i);
+        if (doc < windowEnd) {
+          clause.members[i]->fillWindowBits(bits, windowBase, windowEnd);
+          doc = clause.memberDocId(i);
+          // A probe is left at its last doc, others may be at their next one.
+          hits += (size_t) (clause.probes[i] == nullptr || doc >= windowBase);
+        }
+        least = std::min(least, doc);
+      }
+      clause.doc = std::max(windowEnd, least);
+      clause.exact = false;
+    } else {
+      for (; clause.doc < windowEnd; hits++) {
+        size_t i = (size_t) clause.heap[0].member;
+        clause.members[i]->fillWindowBits(bits, windowBase, windowEnd);
+        int32_t doc = clause.memberDocId(i);
+        bool exact = clause.probes[i] != nullptr;
+        if (exact && doc < windowEnd) doc = clause.probes[i]->advanceDocOnly(windowEnd);
+        clause.replaceTop({std::max(windowEnd, doc), (int32_t) i, exact});
+      }
+    }
+    clause.setCrowded(hits, windowEnd);
   }
 
   // Returns whether any window bit survives the exclusions; the subtraction
@@ -2517,11 +2632,13 @@ private:
       if (prohibitedExhausted[clause] != 0) {
         continue;
       }
-      const DenseClause& denseClause = prohibitedDenseClauses[clause];
+      DenseClause& denseClause = prohibitedDenseClauses[clause];
       int32_t doc = denseClauseDocId(denseClause);
       // General fills own their bounded verification. Pre-driving their
       // exact cursors would inspect the suffix before a single bit is used.
-      if (doc < windowBase
+      // A clause with a doc in the last window is likely to have one in this,
+      // and its fill finds it.
+      if (doc < windowBase - kWindowSize
           && (denseClause.term != nullptr || denseClause.docSet != nullptr)) {
         doc = denseClauseCountAdvance(denseClause, windowBase, windowEnd);
       }
@@ -3945,6 +4062,8 @@ public:
     if (candidateLeadScoreScorer != nullptr) candidateLeadScoreScorer->reset();
     if (windowFilter != nullptr) windowFilter->reset();
     for (auto* proof : membershipProofs) proof->reset();
+    for (auto& clause : denseClauses) clause.reset();
+    for (auto& clause : prohibitedDenseClauses) clause.reset();
     domain = {};
     for (size_t i = 0; i < candidateFilterProbes.size(); i++) {
       candidateFilterProbes[i].reset(candidateFilterDocSets[i]);
@@ -4071,19 +4190,19 @@ public:
     allTermClauses = true;
     allDenseClauses = true;
     bool hasDirectDenseClause = false;
+    auto setClause = [&](DenseClause& clause, const auto& layout) {
+      clause.setMembers(pool, layout.denseMembers);
+      if (!scoredConstruction && !disableDirectDenseClausesForTests && layout.denseMembers.size() == 1) {
+        clause.term = layout.directTerm;
+        clause.docSet = layout.directDocSet;
+      }
+      return clause.term != nullptr || clause.docSet != nullptr;
+    };
     size_t scoreAddends = 0;
     for (size_t i = 0; i < scorers.size(); i++) {
       std::span<Query::Scorer*> denseMembers =
           plannedClauses[i].denseMembers;
-      denseClauses[i].members = denseMembers;
-      if (!scoredConstruction
-          && !disableDirectDenseClausesForTests
-          && denseMembers.size() == 1) {
-        denseClauses[i].term = plannedClauses[i].directTerm;
-        denseClauses[i].docSet = plannedClauses[i].directDocSet;
-        hasDirectDenseClause |= denseClauses[i].term != nullptr
-            || denseClauses[i].docSet != nullptr;
-      }
+      hasDirectDenseClause |= setClause(denseClauses[i], plannedClauses[i]);
       allDenseClauses &= !denseMembers.empty();
       denseHasDisjGroup |= denseMembers.size() > 1;
 
@@ -4137,7 +4256,7 @@ public:
           assert(false);
           break;
       }
-      prohibitedDenseClauses[i].members = denseMembers;
+      setClause(prohibitedDenseClauses[i], plannedProhibitedClauses[i]);
       allDenseProhibited &= !denseMembers.empty();
     }
     // Bounds cover the same number of float additions as final scoring,
@@ -4570,11 +4689,12 @@ public:
 
   void fillWindowBits(std::span<uint64_t> words, int32_t min,
                       int32_t max) override {
+    docid = PostingsReader::END;
     for (auto& member : members) {
       member.scorer->fillWindowBits(words, min, max);
       member.doc = member.scorer->docId();
+      docid = std::min(docid, std::max(max, member.doc));
     }
-    docid = max;
   }
 
   [[gnu::cold]] void prepareMembership() override {

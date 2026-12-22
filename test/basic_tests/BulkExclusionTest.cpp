@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <array>
+#include <format>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -1072,4 +1073,66 @@ TEST_F(BulkExclusionTest, producerEndsWithTheSegment) {
   int64_t count = 0;
   EXPECT_EQ(PostingsReader::END, bulk->countNextWindow(count, nullptr, &all, 0, DocsEnumMeta::L1_DOCS));
   EXPECT_EQ((kDocs + 5) / 6, count);
+}
+
+// Many alternatives of a doc each: a window reads those that have a doc in it.
+TEST_F(BulkExclusionTest, countReadsAnAlternativeOnlyWhereItHasADoc) {
+  constexpr int kWindows = 8, kDocs = kWindows * DocsEnumMeta::L1_DOCS, kRare = kDocs / 64;
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < kDocs; doc++) {
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w",
+        std::format("{} {}", doc % 64 == 0 ? std::format("all r{0} r{0}", doc / 64) : "all", doc % 3 ? "pad" : "zulu")));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT, 1);
+  ProhibitedCacheGuard noCache(true);
+  WholeMembershipGuard noWhole(true);
+  for (bool excluded : {false, true}) {
+    SCOPED_TRACE(excluded);
+    SkipStatsGuard stats;
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("main").topDocs("q").countLimit().limit(0);
+    std::vector<api::Query> rare;
+    for (int i = 0; i < kRare; i++) {
+      std::string word = std::format("r{}", i);
+      rare.push_back(excluded ? qb::phraseText(top.mr(), "body_w", word + " " + word) : qb::match(top.mr(), "body_w", word));
+    }
+    std::array zulu = {qb::match(top.mr(), "body_w", "zulu"), qb::match(top.mr(), "body_w", "all")};
+    top.rawQuery() = excluded ? qb::boolean(top.mr(), zulu, {}, rare)
+        : qb::boolean(top.mr(), {}, rare, std::span(zulu).first(1));
+    req->execute(false);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    int both = (kRare + 2) / 3;
+    EXPECT_EQ(excluded ? (kDocs + 2) / 3 - both : kRare - both, req->getMatchCount("q"));
+    EXPECT_GT(SkipStats::conjDenseCountWindows, 0);
+    // An excluded phrase shows its doc with its first window.
+    EXPECT_LE(SkipStats::countBulkFillCalls, (excluded ? 2 : 1) * kRare + 2 * kWindows);
+  }
+}
+
+// Many alternatives are in every window at first, then few in each, and again.
+TEST_F(BulkExclusionTest, countFollowsHowManyAlternativesAWindowHas) {
+  constexpr int kWindows = 8, kDocs = kWindows * DocsEnumMeta::L1_DOCS, kWords = 64;
+  std::vector<Doc> docs;
+  int64_t expected = 0;
+  for (int doc = 0; doc < kDocs; doc++) {
+    int window = doc / DocsEnumMeta::L1_DOCS, word = doc % 97;
+    bool has = word < kWords && (window % 4 < 2 || word == window);
+    expected += has;
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w", has ? std::format("all w{}", word) : "all"));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT, 1);
+  ProhibitedCacheGuard noCache(true);
+  WholeMembershipGuard noWhole(true);
+  for (bool excluded : {false, true}) {
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("main").topDocs("q").countLimit().limit(0);
+    std::vector<api::Query> words;
+    for (int i = 0; i < kWords; i++) words.push_back(qb::match(top.mr(), "body_w", std::format("w{}", i)));
+    std::array all = {qb::match(top.mr(), "body_w", "all")};
+    std::array group = {all[0], qb::boolean(top.mr(), {}, words)};
+    top.rawQuery() = excluded ? qb::boolean(top.mr(), all, {}, words) : qb::boolean(top.mr(), group);
+    req->execute(false);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(excluded ? kDocs - expected : expected, req->getMatchCount("q"));
+  }
 }
