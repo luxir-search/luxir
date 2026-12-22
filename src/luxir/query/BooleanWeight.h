@@ -9004,37 +9004,6 @@ class BooleanQuery::Weight final : public Query::Weight {
       return plans;
     }
 
-    static Query::MatchState requiredMatchState(
-        std::span<Query::ScorerSupplier* const> suppliers,
-        const ChildPlans& members) {
-      Query::MatchState state = Query::MatchState::NONEMPTY;
-      for (auto* supplier : suppliers) {
-        if (supplier == nullptr) return Query::MatchState::EMPTY;
-        Query::MatchState member =
-            supplier->describeScorer(members.contextOf(supplier)).matchState;
-        if (member == Query::MatchState::EMPTY) {
-          return Query::MatchState::EMPTY;
-        }
-        if (member == Query::MatchState::UNKNOWN) {
-          state = Query::MatchState::UNKNOWN;
-        }
-      }
-      return state;
-    }
-
-    static bool hasUnknownElision(
-        std::span<Query::ScorerSupplier* const> suppliers,
-        const Query::PlanContext& buildContext) {
-      for (auto* supplier : suppliers) {
-        if (supplier != nullptr
-            && supplier->describeScorer(buildContext).matchState
-                == Query::MatchState::UNKNOWN) {
-          return true;
-        }
-      }
-      return false;
-    }
-
     static bool fillExpansionMemos(
         std::span<Query::ScorerSupplier* const> suppliers,
         const Query::PlanContext& buildContext) {
@@ -9083,32 +9052,35 @@ class BooleanQuery::Weight final : public Query::Weight {
       return shape;
     }
 
-    static size_t nonemptyCount(
+    using Shapes = boost::container::small_vector<Query::ScorerShape, 16>;
+
+    // The shape of each child in one context. Callers read every property
+    // from it: describing a nested Boolean describes its whole subtree, so a
+    // description per property would multiply at each level.
+    static Shapes describeChildren(
         std::span<Query::ScorerSupplier* const> suppliers,
         const Query::PlanContext& buildContext) {
-      size_t count = 0;
+      Shapes shapes;
+      shapes.reserve(suppliers.size());
       for (auto* supplier : suppliers) {
-        if (supplier != nullptr
-            && supplier->describeScorer(buildContext).matchState
-                == Query::MatchState::NONEMPTY) {
-          count++;
-        }
+        if (supplier != nullptr) shapes.push_back(supplier->describeScorer(buildContext));
       }
-      return count;
+      return shapes;
+    }
+
+    static bool anyMatchState(std::span<const Query::ScorerShape> shapes, Query::MatchState state) {
+      return std::ranges::contains(shapes, state, &Query::ScorerShape::matchState);
     }
 
     static Query::ReportedTwoPhase disjunctionTwoPhase(
-        std::span<Query::ScorerSupplier* const> suppliers,
+        std::span<const Query::ScorerShape> shapes,
         const Query::PlanContext& buildContext) {
       if (buildContext.disableBooleanTwoPhaseForTests
           || buildContext.disableDisjunctionTwoPhaseForTests) {
         return Query::ReportedTwoPhase::NO;
       }
       bool unknown = false;
-      for (auto* supplier : suppliers) {
-        if (supplier == nullptr) continue;
-        Query::ScorerShape member =
-            supplier->describeScorer(buildContext);
+      for (const auto& member : shapes) {
         if (member.matchState != Query::MatchState::NONEMPTY) continue;
         if (member.reportedTwoPhase == Query::ReportedTwoPhase::YES) {
           return Query::ReportedTwoPhase::YES;
@@ -9121,14 +9093,9 @@ class BooleanQuery::Weight final : public Query::Weight {
     }
 
     static Query::ClauseShape flatClauseShape(
-        std::span<Query::ScorerSupplier* const> suppliers,
-        const Query::PlanContext& buildContext,
-        bool windowFill) {
+        std::span<const Query::ScorerShape> shapes, bool windowFill) {
       bool unknown = false;
-      for (auto* supplier : suppliers) {
-        if (supplier == nullptr) continue;
-        Query::ScorerShape member =
-            supplier->describeScorer(buildContext);
+      for (const auto& member : shapes) {
         if (member.matchState != Query::MatchState::NONEMPTY) continue;
         bool direct = windowFill
             ? member.windowFillClause == Query::ClauseShape::DIRECT
@@ -9144,107 +9111,71 @@ class BooleanQuery::Weight final : public Query::Weight {
                      : Query::ClauseShape::FLAT_DISJUNCTION;
     }
 
-    Query::ScorerShape requiredShape(const ChildPlans& members) const {
-      size_t requiredCount =
-          mandatoryShapeSuppliers.size() + filterSuppliers.size();
-      if (requiredCount == 0) return emptyShape();
-
-      Query::MatchState state =
-          requiredMatchState(mandatoryShapeSuppliers, members);
-      if (state != Query::MatchState::EMPTY) {
-        Query::MatchState filters =
-            requiredMatchState(filterSuppliers, members);
-        if (filters == Query::MatchState::EMPTY) {
-          state = Query::MatchState::EMPTY;
-        } else if (filters == Query::MatchState::UNKNOWN) {
-          state = Query::MatchState::UNKNOWN;
-        }
-      }
-      if (state == Query::MatchState::EMPTY) return emptyShape();
-
-      if (requiredCount == 1 && mandatoryShapeSuppliers.size() == 1
-          && mandatoryScores[0] != 0) {
-        return mandatoryShapeSuppliers[0]->describeScorer(
-            members.contextOf(mandatoryShapeSuppliers[0]));
-      }
-      Query::ScorerShape shape = opaqueShape(state);
-      // A conjunction hands its floor to a lone scoring clause unchanged.
-      Query::ScorerSupplier* loneScoring = nullptr;
-      size_t scoringCount = 0;
-      for (size_t i = 0; i < mandatoryShapeSuppliers.size(); i++) {
-        if (mandatoryScores[i] == 0) continue;
-        scoringCount++;
-        loneScoring = mandatoryShapeSuppliers[i];
-      }
-      shape.competitiveFloorPays = scoringCount == 1 && loneScoring != nullptr
-          && loneScoring->describeScorer(members.contextOf(loneScoring)).competitiveFloorPays;
-      if (requiredCount >= 1) {
-        bool allTerms = true;
-        for (auto suppliers : {
-                 mandatoryShapeSuppliers, filterSuppliers}) {
-          for (auto* supplier : suppliers) {
-            if (supplier == nullptr) {
-              allTerms = false;
-              continue;
-            }
-            allTerms &= supplier->describeScorer(members.contextOf(supplier)).directKind
-                == Query::DirectScorerKind::TERM;
-          }
-        }
-        if (allTerms) {
-          shape.termConjunctionClause =
-              Query::ClauseShape::FLAT_CONJUNCTION;
-        }
-      }
+    // The union of children whose match states are all known: nothing, the
+    // one child that can match, or a disjunction.
+    static Query::ScorerShape unionShape(
+        std::span<const Query::ScorerShape> shapes,
+        const Query::PlanContext& buildContext) {
+      constexpr auto matchState = &Query::ScorerShape::matchState;
+      auto first = std::ranges::find(shapes, Query::MatchState::NONEMPTY, matchState);
+      if (first == shapes.end()) return emptyShape();
+      if (std::ranges::count(shapes, Query::MatchState::NONEMPTY, matchState) == 1) return *first;
+      Query::ScorerShape shape = opaqueShape(
+          Query::MatchState::NONEMPTY, disjunctionTwoPhase(shapes, buildContext));
+      shape.windowFillClause = flatClauseShape(shapes, true);
+      shape.termDisjunctionClause = flatClauseShape(shapes, false);
       return shape;
     }
 
-    std::optional<bool> directWindowFilters(const ChildPlans& members) const {
-      if (!mandatoryShapeSuppliers.empty() || filterSuppliers.empty()) return false;
-      for (auto* supplier : filterSuppliers) {
-        if (supplier == nullptr) return false;
-        Query::ScorerShape shape = supplier->describeScorer(members.contextOf(supplier));
-        if (shape.windowFillClause == Query::ClauseShape::UNKNOWN) {
-          return std::nullopt;
+    struct RequiredShape {
+      Query::ScorerShape shape;
+      // Whether only filters are required and each fills windows directly;
+      // unset while that depends on an unknown shape.
+      std::optional<bool> directFilters = false;
+    };
+
+    RequiredShape requiredShape(const ChildPlans& members) const {
+      if (members.requiredUnsatisfiable || members.required.empty()) return {emptyShape()};
+      Query::MatchState state = Query::MatchState::NONEMPTY;
+      std::optional<bool> directFilters = mandatoryShapeSuppliers.empty();
+      bool allTerms = true;
+      Query::ScorerShape scoring;
+      size_t scoringCount = 0;
+      for (size_t i = 0; i < members.required.size(); i++) {
+        const PullChildPlan& child = members.required[i];
+        Query::ScorerShape shape = child.supplier->describeScorer(members.requiredContexts[i]);
+        if (shape.matchState == Query::MatchState::EMPTY) return {emptyShape()};
+        if (shape.matchState == Query::MatchState::UNKNOWN) state = Query::MatchState::UNKNOWN;
+        if (directFilters != false && shape.windowFillClause != Query::ClauseShape::DIRECT) {
+          if (shape.windowFillClause == Query::ClauseShape::UNKNOWN) directFilters = std::nullopt;
+          else directFilters = false;
         }
-        if (shape.windowFillClause != Query::ClauseShape::DIRECT) {
-          return false;
+        allTerms &= shape.directKind == Query::DirectScorerKind::TERM;
+        if (child.scoring) {
+          scoring = shape;
+          scoringCount++;
         }
       }
-      return true;
+      if (members.required.size() == 1 && scoringCount == 1) return {scoring};
+      Query::ScorerShape shape = opaqueShape(state);
+      // A conjunction hands its floor to a lone scoring clause unchanged.
+      shape.competitiveFloorPays = scoringCount == 1 && scoring.competitiveFloorPays;
+      if (allTerms) shape.termConjunctionClause = Query::ClauseShape::FLAT_CONJUNCTION;
+      return {shape, directFilters};
     }
 
     Query::ScorerShape optionalShape(
+        std::span<const Query::ScorerShape> shapes,
         const Query::PlanContext& buildContext,
-        bool hasRequired, const ChildPlans& members) const {
-      Query::PlanContext memberContext = childPlanContext(
-          buildContext, std::numeric_limits<int64_t>::max());
-      size_t count = nonemptyCount(
-          optionalShapeSuppliers, memberContext);
-      if (count == 0 || (minShouldMatch > 1
-                         && count < (size_t) minShouldMatch)) {
-        return emptyShape();
-      }
-      if (count == 1 && minShouldMatch <= 1) {
-        for (auto* supplier : optionalShapeSuppliers) {
-          if (supplier != nullptr) {
-            Query::ScorerShape shape =
-                supplier->describeScorer(memberContext);
-            if (shape.matchState == Query::MatchState::NONEMPTY) {
-              return shape;
-            }
-          }
-        }
-        std::unreachable();
-      }
+        bool hasRequired, std::optional<bool> directFilters) const {
+      auto count = std::ranges::count(
+          shapes, Query::MatchState::NONEMPTY, &Query::ScorerShape::matchState);
+      if (count < std::max(1, minShouldMatch)) return emptyShape();
+      if (minShouldMatch > 1) return opaqueShape(Query::MatchState::NONEMPTY);
+      Query::ScorerShape shape = unionShape(shapes, buildContext);
+      if (count == 1) return shape;
 
-      if (minShouldMatch > 1) {
-        return opaqueShape(Query::MatchState::NONEMPTY);
-      }
-
-      Query::ClauseShape termShape = flatClauseShape(
-          optionalShapeSuppliers, memberContext, false);
-      std::optional<bool> directFilters = directWindowFilters(members);
+      Query::ClauseShape termShape = shape.termDisjunctionClause;
       bool filteredUnionWandCandidate =
           !buildContext.disableFilteredUnionWandForTests
           && needsScores && minShouldMatch == 1
@@ -9254,10 +9185,10 @@ class BooleanQuery::Weight final : public Query::Weight {
       if (filteredUnionWandCandidate
           && (!directFilters.has_value()
               || termShape == Query::ClauseShape::UNKNOWN)) {
-        Query::ScorerShape shape;
-        shape.matchState = Query::MatchState::NONEMPTY;
-        shape.directKind = Query::DirectScorerKind::OTHER;
-        return shape;
+        Query::ScorerShape unresolved;
+        unresolved.matchState = Query::MatchState::NONEMPTY;
+        unresolved.directKind = Query::DirectScorerKind::OTHER;
+        return unresolved;
       }
       bool useFilteredUnionWand = filteredUnionWandCandidate
           && *directFilters
@@ -9271,27 +9202,17 @@ class BooleanQuery::Weight final : public Query::Weight {
           && prohibitedSources.empty() && minShouldMatch <= 1
           && !plainExternalDisjunction;
       if (useFilteredUnionWand || useMaxScoreDisjunction) {
-        Query::ScorerShape shape = opaqueShape(Query::MatchState::NONEMPTY);
+        shape = opaqueShape(Query::MatchState::NONEMPTY);
         shape.competitiveFloorPays = useMaxScoreDisjunction;
         return shape;
       }
 
-      Query::ScorerShape shape = opaqueShape(
-          Query::MatchState::NONEMPTY,
-          disjunctionTwoPhase(optionalShapeSuppliers, memberContext));
       if (needsScores && scorePolicy.kind == ScorePolicy::DISMAX && scorePolicy.tie == 0.0f) {
         // Heap children already use scalar iteration, so term floors do not
         // replace a vectorized score fill here.
         shape.competitiveFloorPays = termShape == Query::ClauseShape::FLAT_DISJUNCTION
-            || std::any_of(optionalShapeSuppliers.begin(), optionalShapeSuppliers.end(),
-                [&](auto* child) {
-                  return child != nullptr && child->describeScorer(memberContext).competitiveFloorPays;
-                });
+            || std::ranges::any_of(shapes, &Query::ScorerShape::competitiveFloorPays);
       }
-      shape.windowFillClause = flatClauseShape(
-          optionalShapeSuppliers, memberContext, true);
-      shape.termDisjunctionClause = flatClauseShape(
-          optionalShapeSuppliers, memberContext, false);
       return shape;
     }
 
@@ -9514,24 +9435,24 @@ class BooleanQuery::Weight final : public Query::Weight {
 
     Query::ScorerShape describeScorer(
         const Query::PlanContext& buildContext) const override {
+      skipCount(SkipStats::booleanDescriptions);
       bool hasRequired = !mandatoryShapeSuppliers.empty()
           || !filterSuppliers.empty();
       Query::PlanContext unboundedContext = childPlanContext(
           buildContext, std::numeric_limits<int64_t>::max());
       ChildPlans members = childPlans(pool, buildContext);
-      Query::ScorerShape required = requiredShape(members);
+      auto [required, directFilters] = requiredShape(members);
       if (hasRequired
           && required.matchState == Query::MatchState::EMPTY) {
         return maskSupplierAccess(required);
       }
-      if (hasUnknownElision(optionalShapeSuppliers, unboundedContext)) {
+      Shapes optionals = describeChildren(optionalShapeSuppliers, unboundedContext);
+      if (anyMatchState(optionals, Query::MatchState::UNKNOWN)) {
         auto shape = maskSupplierAccess({});
         // A union of exact children stays exact even when resolving may
         // elide some children or leave just one of them.
         if ((!hasRequired || required.reportedTwoPhase == Query::ReportedTwoPhase::NO)
-            && std::all_of(optionalShapeSuppliers.begin(), optionalShapeSuppliers.end(), [&](auto* child) {
-              if (!child) return true;
-              auto member = child->describeScorer(unboundedContext);
+            && std::ranges::all_of(optionals, [](const auto& member) {
               return member.matchState == Query::MatchState::EMPTY
                   || member.reportedTwoPhase == Query::ReportedTwoPhase::NO;
             })) shape.reportedTwoPhase = Query::ReportedTwoPhase::NO;
@@ -9539,7 +9460,7 @@ class BooleanQuery::Weight final : public Query::Weight {
       }
 
       Query::ScorerShape optional =
-          optionalShape(buildContext, hasRequired, members);
+          optionalShape(optionals, buildContext, hasRequired, directFilters);
       bool optionalsConstrain = minShouldMatch >= 1 || !hasRequired;
       Query::ScorerShape positive;
       if (!hasRequired) {
@@ -9564,7 +9485,8 @@ class BooleanQuery::Weight final : public Query::Weight {
         return maskSupplierAccess(positive);
       }
 
-      if (hasUnknownElision(prohibitedShapeSuppliers, unboundedContext)) {
+      Shapes exclusions = describeChildren(prohibitedShapeSuppliers, unboundedContext);
+      if (anyMatchState(exclusions, Query::MatchState::UNKNOWN)) {
         // Excluding is exact to its parent. If the positive side is already
         // exact, eliding an empty exclusion cannot change that protocol.
         if (positive.reportedTwoPhase == Query::ReportedTwoPhase::NO) {
@@ -9574,7 +9496,7 @@ class BooleanQuery::Weight final : public Query::Weight {
         }
         return maskSupplierAccess({});
       }
-      if (nonemptyCount(prohibitedShapeSuppliers, unboundedContext) != 0) {
+      if (anyMatchState(exclusions, Query::MatchState::NONEMPTY)) {
         bool floorPays = positive.competitiveFloorPays;
         positive = opaqueShape(positive.matchState);
         positive.competitiveFloorPays = floorPays;
@@ -10381,34 +10303,6 @@ class BooleanQuery::Weight final : public Query::Weight {
       return Query::UnresolvedSupplierCause::OTHER;
     }
 
-    static Query::ScorerShape plannedOptionalGroupShape(
-        std::span<Query::ScorerSupplier* const> suppliers,
-        const Query::PlanContext& buildContext) {
-      size_t nonempty = nonemptyCount(suppliers, buildContext);
-      if (nonempty == 0) {
-        return emptyShape();
-      }
-      if (nonempty == 1) {
-        for (auto* supplier : suppliers) {
-          if (supplier == nullptr) continue;
-          Query::ScorerShape shape =
-              supplier->describeScorer(buildContext);
-          if (shape.matchState == Query::MatchState::NONEMPTY) {
-            return shape;
-          }
-        }
-        std::unreachable();
-      }
-      Query::ScorerShape shape = opaqueShape(
-          Query::MatchState::NONEMPTY,
-          disjunctionTwoPhase(suppliers, buildContext));
-      shape.windowFillClause = flatClauseShape(
-          suppliers, buildContext, true);
-      shape.termDisjunctionClause = flatClauseShape(
-          suppliers, buildContext, false);
-      return shape;
-    }
-
     Query::PlanContext bulkScorerBuildContext(
         Query::Demand fullDemand, const BulkScorerContext& bulkContext) const {
       auto context = scorerBuildContext(
@@ -10669,8 +10563,13 @@ class BooleanQuery::Weight final : public Query::Weight {
         plan.nonLeadCost += entries[i].cost;
       }
 
-      Query::Demand optionalGroupBuildDemand =
-          Query::Demand::fromLeadCost(plan.leadCost, use);
+      Query::PlanContext groupContext;
+      Shapes groupShapes;
+      auto describeGroup = [&](const Query::PlanContext& context) {
+        if (!groupShapes.empty() && context == groupContext) return;
+        groupContext = context;
+        groupShapes = describeChildren(optionalSuppliers, context);
+      };
       for (size_t i = 0; i < entries.size(); i++) {
         PlannedEntry& entry = entries[i];
         Query::Demand demand = Query::Demand::fromLeadCost(plan.leadCost, use);
@@ -10722,14 +10621,13 @@ class BooleanQuery::Weight final : public Query::Weight {
         }
         const Query::PlanContext& buildContext = entry.buildContext;
         if (entry.optionalGroup) {
-          optionalGroupBuildDemand = entry.buildContext.demand;
-          if (hasUnknownElision(optionalSuppliers, buildContext)) {
+          describeGroup(buildContext);
+          if (anyMatchState(groupShapes, Query::MatchState::UNKNOWN)) {
             plan.unresolvedCause = firstUnresolvedCause(
                 optionalSuppliers, buildContext);
             return {ConjunctionPlanStatus::DECLINED, plan};
           }
-          entry.shape = plannedOptionalGroupShape(
-              optionalSuppliers, buildContext);
+          entry.shape = unionShape(groupShapes, buildContext);
           if (entry.shape.matchState == Query::MatchState::EMPTY) {
             return {ConjunctionPlanStatus::NO_MATCH, plan};
           }
@@ -10765,8 +10663,8 @@ class BooleanQuery::Weight final : public Query::Weight {
             ? Query::Demand::fromCandidatesAndSpan(segment.maxDoc(), segment.maxDoc(), use)
             : windowFillDemand(entries[1].cost, use), bulkContext);
         if (lead.optionalGroup) {
-          optionalGroupBuildDemand = lead.buildContext.demand;
-          lead.shape = plannedOptionalGroupShape(optionalSuppliers, lead.buildContext);
+          describeGroup(lead.buildContext);
+          lead.shape = unionShape(groupShapes, lead.buildContext);
         } else {
           lead.shape = lead.supplier->describeScorer(lead.buildContext);
         }
@@ -10800,8 +10698,9 @@ class BooleanQuery::Weight final : public Query::Weight {
           : Query::Demand::fromLeadCost(plan.leadCost, use);
       Query::PlanContext prohibitedBuildContext =
           bulkScorerBuildContext(prohibitedBuildDemand, bulkContext);
-      if (hasUnknownElision(
-              prohibitedSuppliers, prohibitedBuildContext)) {
+      Shapes prohibitedShapes = describeChildren(
+          prohibitedSuppliers, prohibitedBuildContext);
+      if (anyMatchState(prohibitedShapes, Query::MatchState::UNKNOWN)) {
         plan.unresolvedCause = firstUnresolvedCause(
             prohibitedSuppliers, prohibitedBuildContext);
             return {ConjunctionPlanStatus::DECLINED, plan};
@@ -10812,28 +10711,19 @@ class BooleanQuery::Weight final : public Query::Weight {
       plan.optionalGroup =
           targetPool.make_span<PlannedSupplier>(optionalSuppliers.size());
       for (size_t i = 0; i < optionalSuppliers.size(); i++) {
-        Query::PlanContext buildContext =
-            scorerBuildContext(optionalGroupBuildDemand);
-        buildContext.expectedSpan = bulkContext.expectedConsumption.span;
-        plan.optionalGroup[i] = {
-            optionalSuppliers[i],
-            optionalSuppliers[i]->describeScorer(buildContext),
-            buildContext};
+        plan.optionalGroup[i] = {optionalSuppliers[i], groupShapes[i], groupContext};
         if (plan.unresolvedCause
                 == Query::UnresolvedSupplierCause::NONE
             && plan.optionalGroup[i].shape.hasUnknown()) {
           plan.unresolvedCause =
-              optionalSuppliers[i]->unresolvedScorerCause(buildContext);
+              optionalSuppliers[i]->unresolvedScorerCause(groupContext);
         }
       }
       plan.prohibited = targetPool.make_span<PlannedSupplier>(
           prohibitedSuppliers.size());
       for (size_t i = 0; i < prohibitedSuppliers.size(); i++) {
         plan.prohibited[i] = {
-            prohibitedSuppliers[i],
-            prohibitedSuppliers[i]->describeScorer(
-                prohibitedBuildContext),
-            prohibitedBuildContext};
+            prohibitedSuppliers[i], prohibitedShapes[i], prohibitedBuildContext};
         if (plan.unresolvedCause
                 == Query::UnresolvedSupplierCause::NONE
             && plan.prohibited[i].shape.hasUnknown()) {

@@ -582,6 +582,8 @@ public:
     // cannot spare it, because it is confirmed after that work.
     double sparedWork = 0;
 
+    bool operator==(const Demand&) const = default;
+
     // Child opportunities precede sibling rejection. Scale a child's own
     // full-domain estimate by the original consumer exposure, not final K.
     // The consumer's expected candidates and spared work are full-domain too
@@ -650,6 +652,8 @@ public:
     bool disableClauseFloorForwardingForTests = false;
     bool disableMandNotTwoPhaseForTests = false;
     bool disableFilteredUnionWandForTests = false;
+
+    bool operator==(const PlanContext&) const = default;
 
     static PlanContext fromLeadCost(
         int64_t leadCost,

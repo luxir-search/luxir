@@ -55,6 +55,10 @@ struct SkipStats {
   static inline int64_t proofMemoEntries = 0;
   static inline int64_t proofFrames = 0;
 
+  // Boolean scorer shapes described while planning. A description covers the
+  // Booleans nested below it, so repeats multiply with depth.
+  static inline int64_t booleanDescriptions = 0;
+
   // Calls to TermsEnum::seek(), including unsuccessful seeks.
   static inline int64_t termDictionarySeeks = 0;
 
@@ -496,6 +500,7 @@ struct SkipStats {
     catalogVisits = 0;
     segmentMaskWords = 0;
     proofMemoEntries = proofFrames = 0;
+    booleanDescriptions = 0;
     termDictionarySeeks = 0;
     collapseDocsVisited = 0;
     ownershipReverseReads = 0;

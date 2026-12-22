@@ -284,6 +284,19 @@ TEST_F(SimpleQueryTest, expansionSplicesIntoRequestTree) {
   EXPECT_EQ(0u, req2->getDocs().size());
 }
 
+TEST_F(SimpleQueryTest, planningDoesNotMultiplyWithGroupNesting) {
+  auto descriptions = [&](int depth) {
+    std::string q = "blade";
+    for (int i = 0; i < depth; i++) q = "(+(" + q + ") +runner) weapons";
+    SkipStatsScope stats;
+    EXPECT_EQ(2u, search(q, {"title_un"}).size()) << q;  // d1, d3
+    return SkipStats::booleanDescriptions;
+  };
+  int64_t shallow = descriptions(2);
+  EXPECT_GT(shallow, 0);
+  EXPECT_LT(descriptions(4), 6 * shallow);
+}
+
 // Plain input runs as the ordinary query it stands for: the same plan with the
 // same skipping, not only the same hits.
 class SimpleQueryExecutionTest : public LuxirTest {
