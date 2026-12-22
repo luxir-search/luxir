@@ -11,6 +11,7 @@
 #include "luxir/reader/PosEnum.h"
 #include "luxir/reader/PostingsReader.h"
 #include "luxir/reader/TermsEnum.h"
+#include "luxir/util/BackgroundGate.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/luxir_util.h"
 #include "test/SegmentTest.h"
@@ -772,6 +773,9 @@ TEST(TermPartitionMergeTest, RoutingExpansionValidatesTotals) {
 
 TEST(TermPartitionMergeTest, EmptyRangesAreOmitted) {
   if (!canHoldFourRanges()) GTEST_SKIP() << "needs >= 4 TBB workers";
+  // The listener below holds each range until all four have started, which a
+  // merge narrowed by an earlier test's search never gets to.
+  SearchActivity::resetForTests();
   auto schema = textSchema();
   TestIndex oneRange;
   std::atomic<int32_t> checkedOut = 0;
