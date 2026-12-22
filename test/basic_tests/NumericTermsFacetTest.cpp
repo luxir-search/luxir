@@ -243,8 +243,10 @@ TEST_F(NumericTermsFacetTest, mixedSegmentDictionaries) {
   ASSERT_TRUE(helper.submit(merge).success);
   ASSERT_EQ(1u, helper.durableSegmentCount());
   details.clear();
+  // The merge gave the whole segment a dictionary.
   EXPECT_EQ(expected, facetBytes(helper, "m", Domain::ALL, shape, &details));
-  EXPECT_NE(details.npos, details.find("parent-count=column-domain")) << details;
+  EXPECT_NE(details.npos, details.find("docFreq-only dictionary walk")) << details;
+  EXPECT_EQ(details.npos, details.find("parent-count=column-domain")) << details;
 }
 
 TEST_F(NumericTermsFacetTest, complementStagingUsesRequestBreaker) {

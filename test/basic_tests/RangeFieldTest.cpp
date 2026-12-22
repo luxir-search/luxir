@@ -327,11 +327,14 @@ TEST_F(RangeFieldTest, pairFlagsCountShortcutAndSparseVerification) {
 
 TEST_F(RangeFieldTest, mergeIndexedAndColumnOnlyInputs) {
   ASSERT_TRUE(indexJson({DOCS[0]}).success);
-  SchemaBuilder changed;
-  auto& field = changed.field("bkd");
-  field.type = FieldClass::LONG_RANGE;
-  field.index = IndexMode::NONE;
-  changed.set(helper.collection());
+  auto setMode = [&](IndexMode mode) {
+    SchemaBuilder changed;
+    auto& field = changed.field("bkd");
+    field.type = FieldClass::LONG_RANGE;
+    field.index = mode;
+    changed.set(helper.collection());
+  };
+  setMode(IndexMode::NONE);
   ASSERT_TRUE(indexJson({DOCS[1], DOCS[2]}).success);
   auto writer = helper.getIndexWriter();
   auto before = writer->snapshots.readers.getReader();
@@ -339,14 +342,19 @@ TEST_F(RangeFieldTest, mergeIndexedAndColumnOnlyInputs) {
   EXPECT_NE(nullptr, before->field("bkd").at(0)->points());
   EXPECT_EQ(nullptr, before->field("bkd").at(1)->points());
   EXPECT_EQ((Ids{"a", "b"}), both(R"("gte":18,"lte":22)"));
-  CollectionHelper::UpdateBuilder merge;
-  merge.commit(true, 1);
-  ASSERT_TRUE(helper.submit(merge).success);
-  auto merged = writer->snapshots.readers.getReader();
-  ASSERT_EQ(1u, merged->segments().size());
-  EXPECT_NE(nullptr, merged->field("bkd").at(0)->points());
-  EXPECT_EQ((Ids{"a", "b"}), both(R"("gte":18,"lte":22)"));
-  EXPECT_EQ((Ids{"b"}), both(R"("gte":12,"lte":35)", "within"));
+  // The schema at merge time decides, whatever the sources hold.
+  for (auto mode : {IndexMode::RANGE, IndexMode::NONE}) {
+    setMode(mode);
+    if (mode == IndexMode::NONE) { ASSERT_TRUE(indexJson({DOCS[0]}).success); }
+    CollectionHelper::UpdateBuilder merge;
+    merge.commit(true, 1);
+    ASSERT_TRUE(helper.submit(merge).success);
+    auto merged = writer->snapshots.readers.getReader();
+    ASSERT_EQ(1u, merged->segments().size());
+    EXPECT_EQ(mode == IndexMode::RANGE, merged->field("bkd").at(0)->points() != nullptr);
+    EXPECT_EQ((Ids{"a", "b"}), both(R"("gte":18,"lte":22)"));
+    EXPECT_EQ((Ids{"b"}), both(R"("gte":12,"lte":35)", "within"));
+  }
 }
 
 TEST_F(RangeFieldTest, elementTypeParametersAndSignatures) {

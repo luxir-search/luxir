@@ -4,8 +4,11 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
+#include <format>
+#include <optional>
 #include <string>
 #include <vector>
+#include "luxir/index/SegmentMerger.h"
 #include "luxir/query/NumericPredicateQuery.h"
 #include "luxir/query/QueryPrep.h"
 #include "luxir/util/NumericUtils.h"
@@ -248,29 +251,141 @@ TEST_F(NumericMatchTest, denseFlagFillsFromTheColumn) {
   }
 }
 
-TEST_F(NumericMatchTest, mixedIndexModesKeepCompleteResultsAfterMerge) {
+// Sources written before and after a change of index mode merge into the
+// structures the current schema asks for, as if every document had been
+// indexed under it.
+TEST_F(NumericMatchTest, mergeFollowsCurrentIndexMode) {
+  const std::array modes{IM::NONE, IM::MATCH, IM::RANGE};
+  for (auto type : {FC::INT, FC::DOUBLE, FC::DATE}) for (auto multi : {MM::SINGLE, MM::SET, MM::ARRAY})
+  for (auto from : modes) for (auto to : modes) for (bool sorted : {false, true}) {
+    SCOPED_TRACE(std::format("type={} multi={} from={} to={} sorted={}", (int)type, (int)multi, (int)from, (int)to, sorted));
+    CollectionHelper helper;
+    helper.clear();
+    auto setMode = [&](IM mode) {
+      SchemaBuilder schema;
+      // "m" changes mode; "n" and "c" keep theirs from the start.
+      for (auto [name, index] : {std::pair{"m", mode}, {"n", IM::NONE}, {"c", to}}) {
+        auto& f = schema.field(name);
+        f.type = type;
+        f.index = index;
+        f.multi = multi;
+      }
+      auto& rank = schema.field("rank");
+      rank.type = FC::INT;
+      if (sorted) schema.indexSort("rank");
+      schema.set(helper.collection());
+    };
+    setMode(from);
+    auto writer = helper.getIndexWriter();
+    writer->setMergeFactor(1000);
+    const double values[] = {-3, -0.0, 0.0, 5, 9e14, 7};
+    for (int i = 0; i < 24; i++) {
+      if (i == 16) setMode(to);
+      Doc doc = flatdoc("id", std::to_string(i), "rank", i * 7 % 24);
+      double value = i == 9 ? 42 : values[i % 6], other = values[(i + 1) % 6];
+      if (i % 7 != 0) for (auto name : {"m", "n", "c"}) {
+        if (type == FC::DOUBLE) {
+          if (multi == MM::SINGLE) doc.push_back({name, value});
+          else doc.push_back({name, vec(value, other, value)});
+        } else {
+          if (multi == MM::SINGLE) doc.push_back({name, (int64_t)value});
+          else doc.push_back({name, vec_i((int64_t)value, (int64_t)other, (int64_t)value)});
+        }
+      }
+      ASSERT_TRUE(helper.index(doc, i % 8 == 7 ? UpdateMessage::COMMIT : UpdateMessage::NO_COMMIT).success);
+    }
+    // Document 9 is the only one holding 42.
+    for (auto id : {"3", "9", "20"}) ASSERT_TRUE(helper.deleteById(id, UpdateMessage::COMMIT).success);
+    CollectionHelper::UpdateBuilder merge;
+    merge.commit(true, 1);
+    ASSERT_TRUE(helper.submit(merge).success);
+
+    auto reader = writer->snapshots.readers.getReader();
+    ASSERT_EQ(1u, reader->segments().size());
+    const auto* changed = reader->field("m").at(0);
+    const auto* control = reader->field("c").at(0);
+    EXPECT_EQ(to == IM::MATCH, changed->terms() != nullptr);
+    EXPECT_EQ(to == IM::RANGE, changed->points() != nullptr);
+    EXPECT_EQ(control->flags, changed->flags);
+    EXPECT_EQ(control->indexedTotals().numTerms, changed->indexedTotals().numTerms);
+    EXPECT_EQ(control->indexedTotals().sumDocFreq, changed->indexedTotals().sumDocFreq);
+    for (auto value : {"-3", "0", "5", "7", "42", "900000000000000"}) {
+      SkipStatsScope stats;
+      auto actual = queryIds(helper, "m", 0, value);
+      if (to != IM::MATCH) { EXPECT_EQ(0, SkipStats::numericPredicatePostingsTerms); }
+      EXPECT_EQ(queryIds(helper, "n", 0, value), actual) << value;
+    }
+    for (int kind : {1, 2}) EXPECT_EQ(queryIds(helper, "n", kind, "0", "7"), queryIds(helper, "m", kind, "0", "7"));
+
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    int64_t seven = type == FC::DOUBLE ? doubleToSortableInt64(7) : 7;
+    NumericPredicateQuery query("m", seven, seven);
+    if (to == IM::MATCH && changed->terms()) {
+      query.forcedArm = NumericPredicateQuery::ScorerArm::POSTINGS;
+      auto* supplier = query.createWeight(context, 0)->scorerSupplier(pool, reader->segments()[0]);
+      ASSERT_NE(nullptr, supplier);
+      auto* scorer = buildScorerForTests(pool, *supplier, INT64_MAX);
+      size_t count = 0;
+      while (scorer->next() != PostingsReader::END) count++;
+      EXPECT_EQ(queryIds(helper, "n", 0, "7").size(), count);
+    }
+  }
+}
+
+// A field the schema no longer defines keeps the structures its sources share.
+TEST_F(NumericMatchTest, mergeWithoutDefinitionKeepsSourceStructures) {
   CollectionHelper helper;
   auto writer = helper.getIndexWriter();
   writer->setMergeFactor(1000);
-  int value = 0;
-  for (auto mode : {IM::NONE, IM::MATCH, IM::MATCH}) {
+  auto setMode = [&](std::optional<IM> mode) {
+    SchemaBuilder schema;
+    schema.field("other").type = FC::INT;
+    for (auto [name, index] : {std::pair{"mixed", mode}, {"match", mode ? std::optional(IM::MATCH) : std::nullopt}}) {
+      if (!index) continue;
+      auto& f = schema.field(name);
+      f.type = FC::INT;
+      f.index = *index;
+    }
+    schema.replaceAll(helper.collection());
+  };
+  int id = 0;
+  for (auto mode : {IM::NONE, IM::MATCH}) {
+    setMode(mode);
+    ASSERT_TRUE(helper.index(flatdoc("id", std::to_string(id++), "mixed", 1, "match", 1), UpdateMessage::COMMIT).success);
+  }
+  setMode({});
+  CollectionHelper::UpdateBuilder merge;
+  merge.commit(true, 1);
+  ASSERT_TRUE(helper.submit(merge).success);
+  auto reader = writer->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  EXPECT_EQ(nullptr, reader->field("mixed").at(0)->terms());
+  EXPECT_NE(nullptr, reader->field("match").at(0)->terms());
+}
+
+TEST_F(NumericMatchTest, mergeCostCountsPostingsBuiltFromColumn) {
+  constexpr int N = 4096;
+  CollectionHelper helper;
+  auto setMode = [&](IM mode) {
     SchemaBuilder schema;
     auto& f = schema.field("m");
     f.type = FC::INT;
     f.index = mode;
-    schema.set(helper.collection());
-    value++;
-    ASSERT_TRUE(helper.index(flatdoc("id", std::to_string(value), "m", value), UpdateMessage::COMMIT).success);
-  }
-  auto before = queryIds(helper, "m", 2, "1", "2");
-  ASSERT_EQ(2u, before.size());
-  CollectionHelper::UpdateBuilder merge;
-  merge.commit(true, 1);
-  ASSERT_TRUE(helper.submit(merge).success);
-  EXPECT_EQ(before, queryIds(helper, "m", 2, "1", "2"));
-  auto reader = writer->snapshots.readers.getReader();
-  ASSERT_EQ(1u, reader->segments().size());
-  EXPECT_EQ(0, reader->field("m").at(0)->flags & FieldType::INDEX_DOCS);
+    return schema.set(helper.collection());
+  };
+  setMode(IM::NONE);
+  std::vector<Doc> docs;
+  for (int i = 0; i < N; i++) docs.push_back(flatdoc("m", i));
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto schema = setMode(IM::MATCH);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  std::vector<SegmentMerger::FieldCostSource> sources{{reader->field("m").at(0), N, N}};
+  SegmentMerger::FieldCostContext context;
+  context.mergedMaxDoc = context.rootMaxDoc = N;
+  int64_t column = SegmentMerger::estimateFieldCost(sources, context);
+  context.currentType = schema->getFieldTypePtr("m");
+  EXPECT_GE(SegmentMerger::estimateFieldCost(sources, context), column + N * MergeCostModel::SYNTHESIZED_POINT_BYTES);
 }
 
 TEST_F(NumericMatchTest, dictionaryResolutionIsBoundedByColumnScan) {
