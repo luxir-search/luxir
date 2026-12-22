@@ -22,10 +22,10 @@
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/util/Cursor.h"
 #include "luxir/query/ExprFunctions.h"
+#include "luxir/query/FieldResolver.h"
 #include "luxir/query/ParseView.h"
 #include "luxir/query/QueryRegistry.h"
 #include "luxir/query/QueryBuilder.h"
-#include "luxir/query/SimpleQueryParser.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/value/ValueLex.h"
 
@@ -239,12 +239,6 @@ private:
   }
 
   // ---- schema consultation (arm selection only; text stays uninterpreted) ----
-
-  static bool termQueryable(FieldType& ft) { return SimpleQueryParser::termQueryable(ft); }
-
-  static bool columnMatchQueryable(FieldType& ft) {
-    return SimpleQueryParser::columnMatchQueryable(ft);
-  }
 
   FieldType& resolveField(std::string_view name, size_t pos, OpClass op) {
     try {

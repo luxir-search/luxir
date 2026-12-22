@@ -214,7 +214,8 @@ locations, browse `src/luxir/<area>/`.
      with one mutable analysis/normalization chain per field descriptor;
      lowering retains the resolved physical target
    - String parsers emit `api::Query` subtrees and lower through the same path:
-     `SimpleQueryParser` (lenient search-box input that never fails to parse) and `ExprParser` (the strict
+     `parseSimpleQuery` (lenient search-box input that never fails to parse: `SimpleQueryInput` holds
+     what was typed and where, `SimpleQueryLowering` makes the tree) and `ExprParser` (the strict
      `expr` query language; `Cursor` is its bounds-checked input, `ExprFunctions.h` the
      reflection-driven function-form registry)
 

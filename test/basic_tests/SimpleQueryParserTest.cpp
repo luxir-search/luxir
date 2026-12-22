@@ -13,8 +13,7 @@
 #include <memory_resource>
 #include <string>
 
-#include "luxir/query/SimpleQueryInput.h"
-#include "luxir/query/SimpleQueryParser.h"
+#include "luxir/query/SimpleQueryLowering.h"
 #include "luxir/schema/Schema.h"
 
 #include "test/LuxirTest.h"
@@ -833,7 +832,10 @@ TEST_F(SimpleQueryParserTest, corners) {
       {"a*~1", "body:a*~1", "body:a*~1"},
       {"a~99999999999", "body:a", "body:a"},
       {"*:*~2", "(*:* body:~2)", "(+*:* +body:~2)"},
-      {"\\*:\\*", "*:*", "*:*"}}) {
+      {"\\*:\\*", "*:*", "*:*"},
+      // a group ends the boundary if something is in it
+      {"-((a )\"x) \"b\"", "(body:\"b\"~0 -(body:a body:\"x))", "(+body:\"b\"~0 -(+body:a +body:\"x))"},
+      {"(( )\"x) b\" c)", "(body:\"x) b\"~0 body:c)", "(+body:\"x) b\"~0 +body:c)"}}) {
     SCOPED_TRACE(c.q);
     op = Operator::OR;
     EXPECT_EQ(c.any, show(parse(c.q).root));

@@ -1,0 +1,74 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstdint>
+#include <memory_resource>
+#include <span>
+#include <string_view>
+
+#include "luxir/api/luxir_types.hpp"
+#include "luxir/query/FieldResolver.h"
+#include "luxir/query/SimpleQueryInput.h"
+#include "luxir/schema/ValCoerce.h"
+
+namespace luxir {
+
+struct SimpleQueryOptions {
+  // The fields unfielded (bare) clauses expand over; must be non-empty and
+  // every name must resolve to a queryable field.
+  std::span<const std::string_view> fields;
+  // Arm selection by FieldType; also answers which names field: syntax may
+  // target.  The schema snapshot is immutable for the request lifetime.
+  Schema* schema = nullptr;
+  // Narrows which queryable names field: syntax may reach (empty = all).
+  // A queryable name excluded by this list degrades to text WITH a warning;
+  // a name the schema cannot query is just text, silently.
+  std::span<const std::string_view> allowed_fields;
+  // Clause juxtaposition AND multi-term combination within an analyzed token
+  // (Lucene passes its default operator into per-token analysis the same
+  // way).  Unset = OR.
+  api::Match_::Operator operator_ = api::Match_::Operator::OPERATOR_UNSPECIFIED;
+  // Minimum number of top-level optional USER clauses that must match.
+  // Applied here, where user clauses are distinguishable from per-field
+  // expansion; silently inapplicable when the top level cannot honor it
+  // (that is contingent on user input, which must not cost warnings).
+  int32_t min_match = 0;
+  // Query-named analyzer set on every TEXT leaf (Match / PhraseQuery);
+  // empty = each field's own.  Non-TEXT leaves never carry it.
+  std::string_view analyzer;
+  // Used only while validating DATE field:value arms. Lowering receives this
+  // same whole context through ParseContext/QueryBuilder.
+  CoerceContext coerceContext;
+  FieldResolver* fieldResolver = nullptr;
+
+  explicit SimpleQueryOptions(const CoerceContext& coerceContext)
+    : coerceContext(coerceContext) {}
+};
+
+struct SimpleQueryResult {
+  // nullptr = no effective clauses (empty/all-operator input): match nothing.
+  const api::Query* root = nullptr;
+  std::span<const api::Warning> warnings;  // arena-backed
+};
+
+// Turns search box input into an api::Query subtree in `arena`.
+//
+// NEVER fails on the input: every q degrades to some query, a colon token
+// whose field name is not queryable is literal text, and degradations worth
+// declaring go on the warnings list.  Bad options do fail.
+//
+// SCHEMA-AWARE but ANALYZER-BLIND: FieldType selects the most natural arm for
+// each clause (a quoted value against an unanalyzed STRING/ID field is an
+// exact-term Match, not a PhraseQuery) so the emitted tree - the one echo mode
+// shows - is the honest representation.  Text stays uninterpreted: token bytes
+// pass through, and analysis happens at query build like every other node.
+//
+// The tree refers to q and to the names in the options, which must outlive it.
+// It is spliced where the simple_query arm sat, and lowered by the same
+// ProtobufQueryParser -> QueryBuilder path as every other node.
+SimpleQueryResult parseSimpleQuery(std::string_view q, const SimpleQueryOptions& options,
+                                   std::pmr::memory_resource& arena);
+
+} // namespace luxir

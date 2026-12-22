@@ -10,7 +10,7 @@
 
 #include "FuzzTarget.h"
 #include "luxir/query/ExprParser.h"
-#include "luxir/query/SimpleQueryParser.h"
+#include "luxir/query/SimpleQueryLowering.h"
 #include "luxir/schema/Schema.h"
 
 namespace {

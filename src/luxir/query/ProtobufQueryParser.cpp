@@ -38,7 +38,7 @@
 #include "luxir/query/RescoreQuery.h"
 #include "luxir/schema/SparseDimensions.h"
 #include "luxir/query/MinScoreQuery.h"
-#include "luxir/query/SimpleQueryParser.h"
+#include "luxir/query/SimpleQueryLowering.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/search/IndexReader.h"

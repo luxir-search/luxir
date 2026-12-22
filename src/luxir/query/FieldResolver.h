@@ -16,6 +16,25 @@
 
 namespace luxir {
 
+// Which fields the field: syntax of the string dialects can reach.
+//
+// Indexed term fields.  FREE_TEXT controls bare expansion; fields without it
+// take only exact-match literals, like numerics.
+inline bool termQueryable(FieldType& type) {
+  auto storage = FieldType::storage(type.type());
+  return type.supports(FieldType::MATCH) && type.indexed()
+      && (storage == FieldType::Storage::TERMS || storage == FieldType::Storage::TEXT);
+}
+
+// Column-numeric fields and range fields take exact-match field: syntax
+// (field:value or a quoted value). Wildcard/fuzzy syntax has no endpoint
+// meaning. Requires column storage: the match scan reads the column, so a
+// field without it is not targetable.
+inline bool columnMatchQueryable(FieldType& type) {
+  return type.supports(FieldType::MATCH) && type.hasColumn()
+      && (FieldType::isNumericColumn(type.type()) || type.supports(FieldType::RANGE_RELATION));
+}
+
 // Parse-local handles bridge schema-aware syntax and query lowering without
 // changing request spellings. Neither names nor mutable chains enter Schema.
 // A request resolves the same few names clause after clause, so a hit must
