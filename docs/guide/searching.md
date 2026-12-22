@@ -1127,11 +1127,12 @@ source text byte for byte. A phrase can span multiple values when slop
 permits it. Values rejected by analysis supply no marks.
 
 When query planning binds term positions for an eligible stored TEXT
-representation, Luxir selects fragments from those positions. Per-document
-checkpoints let it analyze just the windows needed to place and verify the
-matches and highlights. Whole-value requests, patterns, multiple searched
-representations, and fields without suitable postings or checkpoints use
-whole analysis. A mismatch in a checked window also triggers whole analysis.
+representation, Luxir selects fragments from those positions. Stored
+[offsets](schema.md#offsets-for-highlighting) let it analyze just the windows
+needed to place and verify the matches and highlights. Whole-value requests,
+patterns, multiple searched representations, and fields without suitable
+postings or offsets use whole analysis. A mismatch in a checked window also
+triggers whole analysis.
 After an analyzer change without reindexing, highlights of older documents
 can miss matches.
 

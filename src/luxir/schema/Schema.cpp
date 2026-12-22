@@ -54,6 +54,7 @@ struct ResolvedField {
   std::optional<LongTerms> longTerms;
   std::optional<IndexOptions> indexOptions;
   std::optional<bool> norms;
+  std::optional<bool> offsets;
   std::optional<bool> storedPhrases;
   std::optional<ApiDateUnit> dateUnit;
   std::optional<int32_t> scale;
@@ -279,6 +280,7 @@ static ResolvedField physicalSettings(std::string_view name, const api::FieldDef
                       " (field: " + std::string(name) + "); valid: docs, freqs, positions");
   }
   r.norms = def.norms ? def.norms : parentResolved.norms;
+  r.offsets = def.offsets ? def.offsets : parentResolved.offsets;
   r.storedPhrases = def.stored_phrases ? def.stored_phrases : parentResolved.storedPhrases;
   r.dateUnit = def.unit ? def.unit : parentResolved.dateUnit;
   if (r.dateUnit && *r.dateUnit != ApiDateUnit::MS && *r.dateUnit != ApiDateUnit::NS) {
@@ -535,7 +537,7 @@ static void validateDirectProps(const SourceEntry& entry, const ResolvedField& r
     // A plugin-typed field's physical settings belong to its type's outputs.
     if (def.index || def.column || def.stored || def.stored_copy || def.stored_resource
         || (def.variants && !def.variants->entries.empty()) || analyzerSet(def) || def.normalizer
-        || def.long_terms || def.index_options || def.norms || def.stored_phrases || def.unit || def.scale
+        || def.long_terms || def.index_options || def.norms || def.offsets || def.stored_phrases || def.unit || def.scale
         || def.dims || def.truncate_dims || def.metric || def.normalized || def.normalize_on_write
         || def.encoding || def.ann || def.ignore_z_value || def.k1 || def.b || def.reverse_map
         || def.depth_limit || def.ignore_above || def.coerce) {
@@ -745,8 +747,8 @@ struct FieldCompiler {
 
     // Postings shape for analyzed text. Like long_terms, TEXT accepts these
     // independently of its index mode so templates can carry them.
-    if ((r.indexOptions || r.norms || r.storedPhrases) && r.type != FieldClass::TEXT) {
-      const char* option = r.indexOptions ? "index_options" : r.norms ? "norms" : "stored_phrases";
+    if ((r.indexOptions || r.norms || r.offsets || r.storedPhrases) && r.type != FieldClass::TEXT) {
+      const char* option = r.indexOptions ? "index_options" : r.norms ? "norms" : r.offsets ? "offsets" : "stored_phrases";
       throw SchemaError(std::string(option) + " is only valid for text fields (field: " + std::string(name) + ")");
     }
     IndexOptions indexOptions = r.indexOptions.value_or(IndexOptions::POSITIONS);
@@ -883,6 +885,7 @@ struct FieldCompiler {
         }
         auto text = std::make_shared<TextFieldType>(name, flags, analyzer);
         text->storedPhrases = r.storedPhrases.value_or(false);
+        text->offsets = r.offsets.value_or(true);
         ft = std::move(text);
         break;
       }

@@ -56,7 +56,8 @@ public:
   ~FullTextHandlerT() override = default;
 
   void recordCheckpoints() override {
-    if (std::is_same_v<TermPostings, DocFreqPosStream> && tokenChain->tokenLocal)
+    if (std::is_same_v<TermPostings, DocFreqPosStream> && tokenChain->tokenLocal &&
+        static_cast<const TextFieldType&>(*fieldType).offsets)
       checkpointName = PositionCheckpoints::storedName(std::string_view(fieldName));
   }
 

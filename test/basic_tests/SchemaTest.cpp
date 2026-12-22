@@ -1451,7 +1451,7 @@ TEST_F(SchemaTest, indexOptionsAndNormsMapToPostingFlags) {
 }
 
 TEST_F(SchemaTest, indexOptionsAndNormsAreTextOnly) {
-  for (auto property : {R"("index_options":"docs")", R"("norms":false)", R"("stored_phrases":false)"}) {
+  for (auto property : {R"("index_options":"docs")", R"("norms":false)", R"("offsets":false)", R"("stored_phrases":false)"}) {
     for (auto type : {"string", "int", "date", "vector", "geo_point"}) {
       auto json = std::format(R"({{"fields":{{"bad":{{"type":"{}",{}}}}}}})", type, property);
       SCOPED_TRACE(json);
@@ -1466,6 +1466,16 @@ TEST_F(SchemaTest, indexOptionsAndNormsAreTextOnly) {
   b.field("bad").type = FieldClass::TEXT;
   b.field("bad").index_options = (api::FieldDef::IndexOptions) 7;
   EXPECT_THROW(b.build(), SchemaError);
+}
+
+TEST_F(SchemaTest, offsetsInherit) {
+  auto schema = schemaJson(R"({"templates":{"_text":{"type":"text","offsets":false}},
+    "fields":{"off":{"parent":"_text"},"on":{"parent":"_text","offsets":true},"default":"text"}})");
+  auto signatures = schema->signatures();
+  EXPECT_EQ("false", signatures.at("off").properties.at("offsets"));
+  EXPECT_EQ("true", signatures.at("on").properties.at("offsets"));
+  EXPECT_EQ("true", signatures.at("default").properties.at("offsets"));
+  EXPECT_EQ(schema->sourceDef_, schemaJson(authoredJson(*schema))->sourceDef_);
 }
 
 TEST_F(SchemaTest, storedPhrasesInheritAndAffectOnlyTheSchemaSignature) {
