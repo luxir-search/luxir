@@ -3838,11 +3838,11 @@ private:
       sampleInput = size;
       doc = batch.nextDoc;
       nextCandidatePostingsLeadDoc = doc;
-      if (filter != nullptr) {
+      if (filter != nullptr || windowFilter != nullptr) {
         int32_t write = 0;
         for (int32_t i = 0; i < size; i++) {
           int32_t candidate = candDocs[(size_t) i];
-          if (filter->get(candidate)) {
+          if (acceptsDoc(filter, candidate)) {
             candDocs[(size_t) write++] = candidate;
           }
         }
@@ -3851,7 +3851,7 @@ private:
     } else {
       // This route is admitted only for a direct materialized DocSet lead;
       // generic verification-bearing leads use bounded window production.
-      assert(countLeadIsDocSet);
+      assert(countLeadIsDocSet && windowFilter == nullptr);
       doc = scorers[0]->docId();
       if (doc < min) {
         doc = scorers[0]->advance(min);
@@ -4231,7 +4231,7 @@ public:
   }
 
   bool supportsMatchWindows() const override {
-    return true;
+    return candidateProhibitedTerms.empty() && candidateProhibitedDocSets.empty();
   }
 
   bool attachWindowFilter(WindowFilter* filter) override {
@@ -4308,6 +4308,7 @@ public:
     if (min >= max) {
       return PostingsReader::END;
     }
+    assert(candidateProhibitedTerms.empty() && candidateProhibitedDocSets.empty());
     if (filter != nullptr && filter->card() == 0) {
       return PostingsReader::END;
     }
@@ -4357,6 +4358,7 @@ public:
     if (filter != nullptr && filter->card() == 0) {
       return PostingsReader::END;
     }
+    assert(candidateProhibitedTerms.empty() && candidateProhibitedDocSets.empty());
     if (domainOut != nullptr) {
       skipCount(SkipStats::bulkDomainWindowsFed);
     }
@@ -12341,9 +12343,12 @@ class BooleanQuery::Weight final : public Query::Weight {
       // filters only a filter-led feed is taken: the cheapest filter leads
       // and the others are probed per candidate. A scored term feed over
       // several filters measured slower than the fallback for rare terms.
+      // Its exclusions are checked as survivors score, so it cannot count
+      // beside one.
       if (allowsPruning && !disableFilteredConjunctionBatchForTests
           && !mandatoryShapeSuppliers.empty() && optionalSources.empty()
-          && minShouldMatch == 0) {
+          && minShouldMatch == 0
+          && (prohibitedSources.empty() || !isMembershipWindowUse(use))) {
         probeTailFilters = true;
         ConjunctionPlanningResult candidate = planConjunction(
             pool, ConjunctionMode::CANDIDATE,
@@ -12357,7 +12362,7 @@ class BooleanQuery::Weight final : public Query::Weight {
           auto* state = pool.make<ConjunctionPlan>(candidate.plan);
           state->owner = this;
           BulkPlan plan = knownBulkPlan(
-              BulkAnswer::YES, BulkAnswer::YES, BulkAnswer::YES);
+              BulkAnswer::YES, prohibitedSources.empty() ? BulkAnswer::YES : BulkAnswer::NO, BulkAnswer::YES);
           plan.buildState = state;
           return plan;
         }

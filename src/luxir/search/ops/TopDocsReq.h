@@ -2759,16 +2759,13 @@ public:
                 // totals must visit every key, even at limit zero.
                 if (captureSharedRaw || (Collapsed && (scoreCollector->topCount == 0
                     || constantRoute == ConstantScoreDisposition::LIMIT_ONLY))) return nullptr;
-                Query::ScorerSupplier::BulkUse use = Collapsed
-                    ? Query::ScorerSupplier::BulkUse::SCORED_WINDOWS :
-                    constantRoute
-                            == ConstantScoreDisposition::LIMIT_ONLY
-                        ? Query::ScorerSupplier::BulkUse::SCORED_WINDOWS
-                        : scoreCollector->topCount == 0
-                                || op.weight->isConstantScoring()
-                                || builderPtr != nullptr
-                            ? Query::ScorerSupplier::BulkUse::COUNT_WINDOWS
-                            : Query::ScorerSupplier::BulkUse::SCORED_WINDOWS;
+                // A domain is built by counting, and another bulk ranks it.
+                bool counts = builderPtr != nullptr
+                    || (!Collapsed && constantRoute != ConstantScoreDisposition::LIMIT_ONLY
+                        && (scoreCollector->topCount == 0 || op.weight->isConstantScoring()));
+                Query::ScorerSupplier::BulkUse use = counts
+                    ? Query::ScorerSupplier::BulkUse::COUNT_WINDOWS
+                    : Query::ScorerSupplier::BulkUse::SCORED_WINDOWS;
                 Query::ScorerSupplier::BulkScorerContext bulkContext;
                 auto plan = supplier->planBulk(use, bulkContext);
                 if (plan.available != Query::ScorerSupplier::BulkAnswer::YES) {

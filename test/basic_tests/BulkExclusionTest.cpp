@@ -671,3 +671,51 @@ TEST_F(BulkExclusionTest, randomizedCountAndScoreMatchDisabledOracle) {
               runCount(helper, true, left, right, exclusion));
   }
 }
+
+// A facet beside a ranking counts the matches of every filter and exclusion.
+// Two filters come first, while neither is cached.
+TEST_F(BulkExclusionTest, facetBesideRankingCountsFiltersAndExclusions) {
+  std::vector<Doc> docs;
+  for (int32_t doc = 0; doc < 20000; doc++) {
+    std::string body = doc % 5 != 0 ? "lead" : "other";
+    if (doc % 7 == 0) body += " excluded";
+    if (doc % 50 == 0) body += " rare";
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w", body, "all_s", "all",
+                           "color_s", doc % 11 == 0 ? "red" : "blue", "size_s", doc % 3 == 0 ? "small" : "large"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  for (bool second : {true, false}) for (bool excluded : {false, true}) for (bool rare : {false, true})
+  for (bool collapsed : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "rare=" << rare << " excluded=" << excluded << " second=" << second
+                 << " collapsed=" << collapsed);
+    int64_t expected = 0;
+    for (int32_t doc = 0; doc < 20000; doc++) {
+      expected += (rare ? doc % 50 == 0 : doc % 5 != 0) && doc % 11 == 0
+          && !(excluded && doc % 7 == 0) && !(second && doc % 3 != 0);
+    }
+    for (int run = 0; run < 4; run++) {
+      auto req = localReq(helper.getSearchEngine());
+      req->collection("main");
+      auto& top = req->topDocs("q").countLimit().limit(10);
+      top.getScores();
+      std::vector<api::Query> prohibited, filters{qb::match(top.mr(), "color_s", "red")};
+      if (excluded) prohibited.push_back(qb::match(top.mr(), "body_w", "excluded"));
+      if (second) filters.push_back(qb::match(top.mr(), "size_s", "small"));
+      top.rawQuery() = qb::boolean(
+          top.mr(), std::array{qb::match(top.mr(), "body_w", rare ? "rare" : "lead")}, {}, prohibited, filters);
+      if (collapsed) {
+        auto* collapse = api::build::allocMessage<api::Collapse>(top.mr());
+        api::build::allocArray(collapse->field, 1, top.mr())[0] = "id";
+        std::get<api::TopDocs>(top.rawOp().kind).collapse = collapse;
+      }
+      top.facet("all", "all_s");
+      req->execute(false);
+      ASSERT_TRUE(req->ok()) << req->errorMsg();
+      EXPECT_EQ(expected, req->getMatchCount());
+      const auto* facet = std::get_if<api::FacetResult>(&(*req->docList("q")->ops.find("all"))->kind);
+      ASSERT_NE(nullptr, facet);
+      ASSERT_EQ(1u, facet->counts.size());
+      EXPECT_EQ(expected, facet->counts[0]);
+    }
+  }
+}
