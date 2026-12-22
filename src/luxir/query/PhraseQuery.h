@@ -45,7 +45,7 @@ private:
   // Per-slot term sets of a MultiPhrase-style query (match_phrase_prefix's
   // expanded last slot); empty for a plain phrase. When set, slot i matches
   // any term in slotTerms[i] and terms[i] is slotTerms[i][0].
-  std::span<const std::span<std::string_view>> slotTerms;
+  std::span<const std::span<const std::string_view>> slotTerms;
 
 public:
   bool recoverableAsPredicate() const noexcept override { return true; }
@@ -344,7 +344,7 @@ public:
   // A phrase whose slots each accept a term set (Lucene's MultiPhraseQuery).
   // Every set is nonempty; a slot with one term behaves as a plain slot.
   PhraseQuery(MemPool& pool, std::string_view field,
-              std::span<const std::span<std::string_view>> slotTerms,
+              std::span<const std::span<const std::string_view>> slotTerms,
               std::span<const int32_t> positions, int32_t slop = 0)
       : Query(QueryKind::PHRASE), field(field), positions(positions),
         slop(slop), slotTerms(slotTerms) {
@@ -383,7 +383,7 @@ public:
     }
     value = mixSampledSequence(
         value, slotTerms,
-        [](uint64_t seed, std::span<std::string_view> slot) {
+        [](uint64_t seed, std::span<const std::string_view> slot) {
           return mixHash(seed, slot.size());
         });
     value = mixSampledSequence(
@@ -402,7 +402,7 @@ public:
   [[nodiscard]] std::span<std::string_view> getTerms() const { return terms; }
   [[nodiscard]] std::span<const int32_t> getPositions() const { return positions; }
   [[nodiscard]] int32_t getSlop() const { return slop; }
-  [[nodiscard]] std::span<const std::span<std::string_view>> getSlotTerms() const {
+  [[nodiscard]] std::span<const std::span<const std::string_view>> getSlotTerms() const {
     return slotTerms;
   }
   [[nodiscard]] bool hasMultiTermSlots() const { return !slotTerms.empty(); }
@@ -419,7 +419,7 @@ public:
       }
     } else {
       // A slot is empty only when every one of its terms is.
-      for (std::span<std::string_view> slot : slotTerms) {
+      for (auto slot : slotTerms) {
         bool absent = std::ranges::all_of(slot, [&](std::string_view term) {
           return proof::termMatch(view, field, term, bounds) == MatchState::EMPTY;
         });
@@ -450,7 +450,7 @@ public:
     for (int32_t position : positions) out.appendInt32(position);
     out.appendInt32(slop);
     out.appendSize(slotTerms.size());
-    for (std::span<std::string_view> slot : slotTerms) {
+    for (auto slot : slotTerms) {
       out.appendSize(slot.size());
       for (std::string_view term : slot) out.appendTerm(term);
     }
