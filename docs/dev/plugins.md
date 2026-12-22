@@ -1343,8 +1343,9 @@ heads, and diversified lists.
 
 ### Position checkpoints
 
-A decorator that maps postings positions back to stored text (a highlighter) can
-start analysis near a position instead of at the start of the value
+The built-in [highlighter](../guide/searching.md#highlighting-matches) declares
+stored inputs through this same interface and analyzes the retrieved values.
+Decorators that start analysis at a stored position can use position checkpoints
 (`src/luxir/analysis/PositionCheckpoints.h`). For every stored text field, and
 each of its text variants, indexing records per document a checkpoint at the
 first resumable token at least 128 tokens after the previous one (a value's

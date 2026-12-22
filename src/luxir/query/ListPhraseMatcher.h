@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <functional>
 #include <span>
 #include <string_view>
@@ -90,8 +91,14 @@ public:
 
   bool matches();
 
+  // The list must come from this matcher's shared position lists.
+  bool takesTerm(size_t slot, const std::vector<int32_t>* list) const {
+    return std::ranges::binary_search(slotTerms[slot], (size_t)(list - lists.lists.data()));
+  }
+
   // Each callback receives positions in query order, valid during the call,
-  // and the match length. Exact matches have length zero.
+  // and the match length. Each slot advances monotonically within this call.
+  // Exact matches have length zero.
   void forEachMatch(std::function_ref<void(std::span<const int32_t>, int32_t)> report);
 };
 

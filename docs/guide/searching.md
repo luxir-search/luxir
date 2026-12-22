@@ -1069,6 +1069,70 @@ value in the `b` arm of `GroupComponent`. DECIMAL components use the `d`
 arm for doubles, or the `i` arm under `decimal_scaled`. IP components carry
 canonical address text in the `s` arm.
 
+## Highlighting matches
+
+Set `highlight` on a TopDocs or Fusion list to return snippets from the
+stored text of each emitted document. For example, this request returns IDs
+and highlights even though it omits the body from the returned fields.
+
+```json
+{
+  "query": "body_t:ponies",
+  "fields": ["id"],
+  "highlight": {"fields": ["body_t"], "max_fragments": 2}
+}
+```
+
+A returned row can contain `"_highlight_": {"body_t": ["The <em>pony</em> ran."]}`.
+Fields with no marks are omitted from that map. A row with no marks omits
+`_highlight_` in ROWS and has a null slot in COLUMNS. Collapse highlights
+the emitted group head, including a head chosen by `head_sort`.
+
+| Option | Behavior |
+| --- | --- |
+| `fields` | Omitted or empty selects every highlightable field searched by the query. Explicit names must identify distinct logical fields in the list's view. A variant name selects its logical field and is used as the output key. Patterns are rejected. |
+| `query` | Replaces the query used for highlighting. It uses the list's view and does not change which documents match or how they rank. |
+| `max_fragments` | Maximum per field, default 3 and at most 100. Zero returns every matching value whole. |
+| `fragment_size` | Target size in Unicode code points, default 150 and range 1 to 65536. An individual token or phrase and the core of a fragment can exceed the target. |
+| `format` | `tagged` (default) emits strings with tags. `parts` emits the matched and plain text separately. |
+| `pre_tag`, `post_tag` | Default `<em>` and `</em>`. Tagged output only. |
+| `escape_html` | Defaults to true. Tagged output escapes `& < > " '` in source text and inserts tags verbatim. Set false to keep source text verbatim. Parts reject this option and both tag options. |
+
+A highlightable field has a TEXT representation and a stored TEXT or STRING
+primary. Each searched TEXT representation analyzes the same stored text
+with its own chain. Highlights cover terms, any-of and combined-field
+queries, participating phrase tokens (including phrase prefix and sloppy
+matches), rewritten fuzzy terms, and tokens accepted by prefix, wildcard
+and regex patterns. Boolean filter clauses inside the ranking query also
+contribute. Prohibited clauses, separate list filters, range, geo and vector
+queries, and child clauses matched on behalf of a parent contribute no marks.
+
+Fusion highlights the union of enabled source queries unless its own
+`highlight.query` is set. Specify highlighting on the Fusion list itself.
+Lists inside `row_ops` reject highlighting. A browse list can highlight
+using an explicit `highlight.query`.
+
+Fragments stay within one field value. Selection favors coverage of distinct
+query units, weighting rarer matches in the document more highly, and returns
+fragments in text order. In `parts` format, for example:
+
+```json
+{"_highlight_":{"body_t":[{"value":0,"start":0,"parts":["The ","pony"," ran."]}]}}
+```
+
+`value` is the zero-based value ordinal and `start` is the byte offset in
+that value as retrieved. Pieces alternate plain, match, plain, and always
+start and end with a plain piece, which may be empty. They preserve the
+source text byte for byte. A phrase can span multiple values when slop
+permits it. Values rejected by analysis supply no marks.
+
+Luxir analyzes the selected stored text again for each returned document.
+CPU and scratch memory grow with the size of those fields and the number of
+searched variants. The request estimates analysis memory at twice the largest
+value per analyzed variant. An individual analyzer call can delay a deadline check,
+including on a value that emits no tokens. Rewriting an explicit highlight
+query can read dictionaries and uses the request's multi-term budget.
+
 ## Full request form
 
 The shorthand above is one `top_docs` operation named `q`, and its `ops` are

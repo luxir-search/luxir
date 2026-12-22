@@ -86,7 +86,13 @@ locations, browse `src/luxir/<area>/`.
      - Ordinary preparation is shared with HTTP `?explain=resolved`;
        `?explain=request` only parses and serializes
    - `EmitDocs`: `ReturnField` separates the requested output key from the physical
-     read source; wildcard discovery returns logical primaries only
+     read source. Wildcard discovery returns logical primaries only.
+   - `Highlighter`: built-in hit decorator for TopDocs and Fusion. Binds query
+     units by physical TEXT representation and declares logical stored inputs
+     for the document batch. Analyzes each representation over the retrieved
+     text and uses `ListPhraseMatcher` for phrase witnesses.
+   - `HighlightFragments`: selects position or byte windows, places Unicode-safe
+     edges, and renders tagged strings or verbatim parts.
 
 3. **Segment Reading** (`src/luxir/reader/`)
    - `SegmentCore` owns a segment bundle's open files and catalog scope, root

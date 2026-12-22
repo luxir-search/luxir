@@ -1114,7 +1114,7 @@ public:
     template<class S>
     int32_t doNextPosition(S& scorer, int32_t target) {
       std::span posEnums(scorer.slotPosEnums);  // Local copy: keeps the data pointer out of the scorer in this loop.
-      auto positions = scorer.positions;
+      std::span<const int32_t> positions(scorer.positions);
       outer:
       for (;;) {
         if (target > largestPossiblePos) {
@@ -1147,7 +1147,7 @@ public:
     template<class S>
     int32_t doNextPositionRepeats(S& scorer, int32_t target) {
       std::span posEnums(scorer.slotPosEnums);  // Local copy: keeps the data pointer out of the scorer in this loop.
-      auto positions = scorer.positions;
+      std::span<const int32_t> positions(scorer.positions);
       outer:
       for (;;) {
         if (target > largestPossiblePos) {

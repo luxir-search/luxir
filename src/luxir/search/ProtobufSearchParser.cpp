@@ -3,6 +3,7 @@
 
 #include "luxir/search/ProtobufSearchParser.h"
 #include "luxir/search/NamedQueries.h"
+#include "luxir/search/Highlighter.h"
 
 #include "luxir/util/proto.h"
 #include <algorithm>
@@ -425,15 +426,33 @@ public:
     return out;
   }
 
-  static void addNamedQueries(std::vector<HitDecoratorPlan>& decorators,
-                              std::vector<NamedQueries::Clause> clauses, bool scores) {
-    if (clauses.empty()) return;
+  static void addDecorator(std::vector<HitDecoratorPlan>& decorators, std::string_view name,
+                           std::shared_ptr<HitDecorator> added) {
     for (const auto& decorator : decorators) {
-      if (decorator.decorator->columnName() == NamedQueries::COLUMN) {
-        throw RequestError("a decorator already provides the _matched_queries_ column");
+      if (decorator.decorator->columnName() == added->columnName()) {
+        throw RequestError("a decorator already provides the " + std::string(added->columnName()) + " column");
       }
     }
-    decorators.push_back({"matched_queries", std::make_shared<NamedQueries>(std::move(clauses), scores), {}});
+    decorators.push_back({name, std::move(added), {}});
+  }
+
+  static void addNamedQueries(std::vector<HitDecoratorPlan>& decorators,
+                              std::vector<NamedQueries::Clause> clauses, bool scores) {
+    if (!clauses.empty()) {
+      addDecorator(decorators, "matched_queries", std::make_shared<NamedQueries>(std::move(clauses), scores));
+    }
+  }
+
+  void addHighlight(std::vector<HitDecoratorPlan>& decorators, const api::Highlight& spec,
+                    Query::PlanningContext& planning, std::string_view name) {
+    auto parse = createParseContext(name);
+    parse.names = nullptr;
+    Query* query = nullptr;
+    if (spec.query) {
+      query = ProtobufQueryParser(parse).parse(*spec.query);
+      query->validateLogical(planning);
+    }
+    addDecorator(decorators, "highlight", makeHighlighter(req, parse.fields, spec, query));
   }
 
   ParseContext createParseContext(std::string_view name) {
@@ -2528,6 +2547,14 @@ public:
   TopDocsReq* parseTopDocs(std::string_view name,
                            const luxir::api::TopDocs& topDocsReq,
                            TopDocsPlacement placement, Query* selectedRows = nullptr) {
+    if (topDocsReq.highlight) {
+      if (placement == TopDocsPlacement::FUSION_SOURCE) {
+        throw RequestError("fusion sources cannot highlight; put highlight on fusion");
+      }
+      if (placement == TopDocsPlacement::ROW_OP) {
+        throw RequestError("highlight is not supported on row_ops lists");
+      }
+    }
     int64_t countLimit = topDocsReq.count_limit.value_or(0);
     if (countLimit < -2) {
       throw std::runtime_error(
@@ -2799,6 +2826,7 @@ public:
                 [&](const api::TopDocs*) { return std::span<const ParsedFilter>(filters); }, {}),
             topDocsReq.matched_queries->scores);
       }
+      if (topDocsReq.highlight) addHighlight(qr->decorators, *topDocsReq.highlight, qr->planning, name);
       if (!qr->decorators.empty()) req.addMaterializationStep<&TopDocsReq::bindDecorators>(*qr);
     } else if (!topDocsReq.decorate.empty()) {
       throw RequestError("fusion sources cannot decorate; put decorate on fusion");
@@ -3091,6 +3119,9 @@ public:
       addNamedQueries(fusion->decorators,
           matchedClauses(*fusionProto.matched_queries, fusionNames, filtersOf, sharedFilters),
           fusionProto.matched_queries->scores);
+    }
+    if (fusionProto.highlight) {
+      addHighlight(fusion->decorators, *fusionProto.highlight, fusion->sources.front()->planning, name);
     }
     if (!fusion->decorators.empty()) req.addMaterializationStep<&FusionOp::bindDecorators>(*fusion);
     fusion->diverseSources = std::ranges::any_of(fusion->sources,
