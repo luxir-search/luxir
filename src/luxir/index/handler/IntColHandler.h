@@ -9,6 +9,7 @@
 #include "luxir/index/BKDWriter.h"
 #include "luxir/index/Inverter.h"
 #include "luxir/index/IntColWriter.h"
+#include "luxir/index/NumericTermsWriter.h"
 #include "luxir/index/PointsWriter.h"
 #include "luxir/schema/ValCoerce.h"
 #include "luxir/schema/RangeBounds.h"
@@ -62,25 +63,9 @@ inline WrittenTerms writeNumericPostings(PostingsWriter& postingsWriter,
                                          SpaceOrdinal space, const PostingsWriter::IndexFieldInfo& field,
                                  std::vector<FlushPoint>& points) {
   sortPointsByValueDocid(std::span<FlushPoint>(points));
-  TextWriter writer(postingsWriter);
-  writer.startField(space, field);
-  size_t begin = 0;
-  while (begin < points.size()) {
-    auto term = encodeNumericTerm(points[begin].value);
-    char packed[PackedTerm::getMemSize(8)];
-    PackedTerm::write(packed, term.data(), (uint32_t)term.size());
-    writer.startTerm(PackedTerm(packed));
-    size_t end = begin;
-    int32_t previousDoc = -1;
-    while (end < points.size() && points[end].value == points[begin].value) {
-      int32_t doc = points[end++].docid;
-      if (doc != previousDoc) writer.addDoc(doc, 1);
-      previousDoc = doc;
-    }
-    writer.endTerm(PackedTerm(packed));
-    begin = end;
-  }
-  return writer.endField();
+  NumericTermsWriter writer(postingsWriter, space, field);
+  for (const auto& point : points) writer.add(point.value, point.docid);
+  return writer.finish();
 }
 
 inline field_parts::Points writePoints(PostingsWriter& postingsWriter,

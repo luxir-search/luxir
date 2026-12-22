@@ -1269,6 +1269,7 @@ struct IndexWriter::MergeAdmission {
   enum class Result { ADMITTED, SKIPPED, STOPPED };
 
   const IndexWriter& writer;
+  const std::shared_ptr<const Schema> schema;
   const MergeLimits limits;
   const int64_t workingSetLimit;
   const bool force;
@@ -1304,7 +1305,7 @@ struct IndexWriter::MergeAdmission {
   boost::unordered_flat_map<std::string, std::vector<SegmentMerger::FieldCostSource>> sourceInfos;
   MergeAdmission(const IndexWriter& writer, size_t count, size_t disputedFields, const MergeLimits& limits,
                  int64_t workingSetLimit, bool force = false)
-      : writer(writer), limits(limits), workingSetLimit(workingSetLimit), force(force),
+      : writer(writer), schema(writer.getSchema()), limits(limits), workingSetLimit(workingSetLimit), force(force),
         filesystemTemps(!writer.dir.privateTemps.empty()), signatures(disputedFields) {
     sources.reserve(count);
   }
@@ -1389,6 +1390,7 @@ struct IndexWriter::MergeAdmission {
       if (admittedInfos != sourceInfos.end()) fieldSources = admittedInfos->second;
       fieldSources.push_back(info);
       SegmentMerger::FieldCostContext context;
+      context.currentType = schema->getFieldTypePtr(std::string_view(key).substr(path.size() + 1));
       context.mergedMaxDoc = spaceDocs;
       context.rootSpace = path.empty();
       context.rootMaxDoc = mergedDocs + seg->liveDocs;

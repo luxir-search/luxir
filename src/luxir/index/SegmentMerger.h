@@ -22,6 +22,7 @@
 #include "OrdColWriter.h"
 #include "NormsWriter.h"
 #include "BKDWriter.h"
+#include "NumericTermsWriter.h"
 #include "PointsWriter.h"
 #include "StoredFieldsWriter.h"
 #include "StoredDictionaryRegistry.h"
@@ -442,8 +443,8 @@ class SegmentMerger {
           if (merger.minimumCompletion(batch.cost, fields.streams) > cap) {
             FieldType::Type type;
             int flags;
-            batchTypeAndFlags(batch.fields, type, flags);
-            if (hasOneDimensionalPoints(type, flags) ||
+            batchTypeAndFlags(batch.fields, merger.currentType(batch.fields), type, flags);
+            if (mergesPointRuns(batch.fields, type, flags) ||
                 (pricesTermDictionary(type, flags) && merger.postingsWriter.getDirectory().privateTemps.empty()))
               batch.cost = merger.estimateCost(*batch.space, batch.fields, true) + batch.postingBytes;
             if (batch.postingBytes && merger.minimumCompletion(batch.cost, fields.streams) > cap) {
@@ -1044,30 +1045,55 @@ private:
                                     [&](int32_t row) { return seg.isLive(row); });
   }
 
-  // Over MergeFieldInfo or FieldCostSource: both name the record `record`.
+  // The field's definition in the schema this merge runs under, if it has one.
+  const FieldType* currentType(std::span<const MergeFieldInfo> fields) const {
+    return schema.getFieldTypePtr((std::string_view)fields.front().record->name);
+  }
+
+  // Whether every source that holds values also holds their postings.
   template <class Fields>
-  static void batchTypeAndFlags(const Fields& fields, FieldType::Type& type, int32_t& allFlags) {
+  static bool allIndexed(const Fields& fields) {
+    return std::ranges::all_of(fields, [](const auto& field) {
+      return field.record->numValues == 0 || (field.record->flags & FieldType::INDEX_DOCS);
+    });
+  }
+
+  // Numeric postings are built from the columns when a source lacks its own:
+  // values must not disappear behind a partial dictionary.
+  template <class Fields>
+  static bool rebuildsNumericTerms(const Fields& fields, FieldType::Type type, int32_t allFlags) {
+    return FieldType::storage(type) == FieldType::Storage::INT64 && (allFlags & FieldType::INDEX_DOCS)
+        && !allIndexed(fields);
+  }
+
+  // Points, and numeric postings built from the columns, merge one run of
+  // (value, docid) pairs per source.
+  template <class Fields>
+  static bool mergesPointRuns(const Fields& fields, FieldType::Type type, int32_t allFlags) {
+    return hasOneDimensionalPoints(type, allFlags) || rebuildsNumericTerms(fields, type, allFlags);
+  }
+
+  // Over MergeFieldInfo or FieldCostSource: both name the record `record`.
+  // `current` is the field's definition in the current schema, or null.
+  template <class Fields>
+  static void batchTypeAndFlags(const Fields& fields, const FieldType* current, FieldType::Type& type,
+                                int32_t& allFlags) {
     type = FieldType::Type::NONE;
     allFlags = 0;
-    bool allIndexed = true;
     for (const auto& field : fields) {
       if (type == FieldType::Type::NONE) {
         type = field.record->type;
       }
       allFlags |= field.record->flags;
-      if (field.record->numValues != 0 && !(field.record->flags & FieldType::INDEX_DOCS)) allIndexed = false;
     }
-    // Numeric postings are an optional complete acceleration of the column.
-    // A mode change can leave inputs without postings; their values must not
-    // disappear behind a partial dictionary. Keep the merged column instead.
-    // TODO: take the merged index structures from the current schema instead
-    // of the inputs' flags. Today postings drop on mixed inputs (none -> match
-    // never takes effect for merged data) while points are synthesized from
-    // the column (range -> none never takes effect). Building postings from
-    // the column as synthesizePointRun does for points would let index mode
-    // changes converge in both directions.
-    if (FieldType::storage(type) == FieldType::Storage::INT64 && !allIndexed) {
-      allFlags &= ~FieldType::INDEX_DOCS_FREQS_POSITIONS;
+    // Index structures over an int64 column only accelerate it, and a merge
+    // can build any of them from the column. They follow the current schema,
+    // so a change of index mode reaches existing data as it merges. A field
+    // the schema no longer defines this way keeps what its sources have.
+    if (FieldType::storage(type) == FieldType::Storage::INT64) {
+      constexpr int32_t indexFlags = FieldType::INDEX_DOCS_FREQS_POSITIONS | FieldType::INDEX_RANGE;
+      if (current && current->type_ == type) allFlags = (allFlags & ~indexFlags) | (current->flags_ & indexFlags);
+      else if (!allIndexed(fields)) allFlags &= ~FieldType::INDEX_DOCS_FREQS_POSITIONS;
     }
   }
 
@@ -1156,8 +1182,8 @@ private:
   int64_t pricePostingStreams(std::span<MergeFieldInfo> fields) const {
     FieldType::Type type;
     int flags;
-    batchTypeAndFlags(fields, type, flags);
-    if (!(flags & FieldType::INDEX_DOCS)) return 0;
+    batchTypeAndFlags(fields, currentType(fields), type, flags);
+    if (!(flags & FieldType::INDEX_DOCS) || rebuildsNumericTerms(fields, type, flags)) return 0;
     std::vector<MergeFieldInfo*> inputs;
     for (auto& field : fields) inputs.push_back(&field);
     return postingHeaderBound(inputs, flags);
@@ -1242,8 +1268,9 @@ private:
 
     FieldType::Type type;
     int32_t allFlags;
-    batchTypeAndFlags(fields, type, allFlags);
-    bool points = hasOneDimensionalPoints(type, allFlags);
+    const auto* current = currentType(fields);
+    batchTypeAndFlags(fields, current, type, allFlags);
+    bool points = mergesPointRuns(fields, type, allFlags);
     std::vector<FieldCostSource> sources;
     sources.reserve(fields.size());
     for (const auto& field : fields) {
@@ -1252,6 +1279,7 @@ private:
                          field.seg->postingsReader->maxDoc(), field.seg->arbitrary()});
     }
     FieldCostContext context;
+    context.currentType = current;
     context.mergedMaxDoc = space.maxDoc;
     context.rootSpace = space.ordinal == SpaceOrdinal::ROOT;
     context.rootMaxDoc = root.maxDoc;
@@ -1275,6 +1303,7 @@ public:
 
   // Merge-wide inputs to a field's cost.
   struct FieldCostContext {
+    const FieldType* currentType = nullptr;  // the field in the current schema, if defined
     int64_t mergedMaxDoc = 0;  // the merged row space
     bool rootSpace = false;
     int64_t rootMaxDoc = 0;  // merged root rows: a reordered text field's norms
@@ -1292,8 +1321,9 @@ public:
     assert(!fields.empty());
     FieldType::Type type;
     int32_t allFlags;
-    batchTypeAndFlags(fields, type, allFlags);
+    batchTypeAndFlags(fields, context.currentType, type, allFlags);
     auto storage = FieldType::storage(type);
+    const bool pointRuns = mergesPointRuns(fields, type, allFlags);
 
     int64_t numValues = 0;
     int64_t docsWithField = 0;
@@ -1308,7 +1338,7 @@ public:
       ordColumn = ordColumn && mergesOrdColumn(*field.record);
       replay = replay || replaysOrdColumn(*field.record);
       docsWithField += field.record->docsWithField;
-      auto values = hasOneDimensionalPoints(type, allFlags) ? field.pointValues : field.record->numValues;
+      auto values = pointRuns ? field.pointValues : field.record->numValues;
       numValues += values;
       if (!field.record->points()) {
         synthesizedPointValues += values;
@@ -1372,8 +1402,15 @@ public:
     }
     // Indexes rebuilt beside the values: points, and a root id dictionary's
     // filter, which a staged charge covers again while it lives.
-    if (hasOneDimensionalPoints(type, allFlags)) {
-      return MergeCostModel::LIGHT_BYTES + reorderBytes
+    if (pointRuns) {
+      int64_t termBytes = 0;
+      if (!hasOneDimensionalPoints(type, allFlags)) {
+        // Every value may be a distinct term.
+        auto blocks = ceilDiv((uint64_t)numValues, (uint64_t)Postings::TERMS_BLOCK_SIZE);
+        termBytes = (int64_t)(TrieBuilder::encodedWorkspace(blocks, context.filesystemTemps, sizeof(int64_t))
+            + TextWriter::DictionaryRouting::guideWorkspace(blocks, context.filesystemTemps, sizeof(int64_t)));
+      }
+      return MergeCostModel::LIGHT_BYTES + reorderBytes + termBytes
           + MergeCostModel::pointsBytes((int64_t)fields.size(), numValues, synthesizedPointValues)
           + arbitraryPointValues * (int64_t)sizeof(int32_t);
     }
@@ -1456,7 +1493,7 @@ private:
     return work;
   }
 
-  static int32_t estimateStreams(std::span<const MergeFieldInfo> fields) {
+  int32_t estimateStreams(std::span<const MergeFieldInfo> fields) const {
     assert(!fields.empty());
     if (fields[0].record->stored()) {
       return MergeCostModel::STORED_STREAMS;
@@ -1464,7 +1501,7 @@ private:
 
     FieldType::Type type;
     int32_t allFlags;
-    batchTypeAndFlags(fields, type, allFlags);
+    batchTypeAndFlags(fields, currentType(fields), type, allFlags);
     auto storage = FieldType::storage(type);
 
     if (storage == FieldType::Storage::TERMS && (allFlags & FieldType::INDEX_DOCS) != 0) {
@@ -2748,7 +2785,8 @@ private:
     // TODO: gather other stats to help us build the field (like if it's a dense field!)
     int32_t allFlags;
     FieldType::Type type;
-    batchTypeAndFlags(mergeFieldInfos, type, allFlags);
+    batchTypeAndFlags(mergeFieldInfos, currentType(mergeFieldInfos), type, allFlags);
+    bool rebuildTerms = rebuildsNumericTerms(mergeFieldInfos, type, allFlags);
     int32_t commonFlags = ~0;
     int32_t indexedFlags = 0;
     for (auto* field : compactFields) {
@@ -2820,7 +2858,7 @@ private:
       ordCollector.emplace(ordPool.value(), nDocs);
     }
 
-    if (allFlags & FieldType::INDEX_DOCS) {
+    if ((allFlags & FieldType::INDEX_DOCS) && !rebuildTerms) {
       TextWriter textWriter(postingsWriter);
       textWriter.startField(space.ordinal, outputFieldInfo);
       textWriter.boundMergeTrie();
@@ -2904,6 +2942,10 @@ private:
         }
       } else if (hasOneDimensionalPoints(type, allFlags)) {
         if (auto points = mergePoints(sortedFields, column.numValues)) outputFieldInfo.setPoints(*points);
+      } else if (rebuildTerms) {
+        NumericTermsWriter terms(postingsWriter, space.ordinal, outputFieldInfo, true);
+        mergePointRuns(sortedFields, [&](int64_t value, int32_t docid) { terms.add(value, docid); });
+        outputFieldInfo.setPostings(terms.finish());
       }
     }
   }
@@ -3529,8 +3571,10 @@ private:
     return run;
   }
 
-  std::optional<field_parts::Points> mergePoints(std::span<MergeFieldInfo*> sortedFields,
-                                                 [[maybe_unused]] int64_t numValues) {
+  // Emits every live value of the field in value then docid order, from each
+  // source's points or, where it has none, its sorted column.
+  template <class Emit>
+  void mergePointRuns(std::span<MergeFieldInfo*> sortedFields, Emit emit) {
     auto poolGuard = MemPool::threadLocalPoolGuard();
     MemPool& pool = poolGuard.pool();
     auto makeRun = [&](MergeFieldInfo* field) {
@@ -3553,18 +3597,23 @@ private:
     for (PointRun& run : runs) {
       if (run.next()) active.push_back(&run);
     }
-    if (active.empty()) return {};
+    if (active.empty()) return;
 
     IndirectPQ<PointRun, PointRunCompare> queue(active);
-    auto output = postingsWriter.getOutputStream();
-    PointsWriter writer(*output, PointsWriter::Options{});
     while (queue.size() != 0) {
       PointRun& run = queue.top();
-      writer.addPoint(run.point().value, run.point().docid);
+      emit(run.point().value, run.point().docid);
       if (run.next()) queue.updateTop();
       else queue.removeTop();
     }
     for (const PointRun& run : runs) run.report((std::string_view)sortedFields[run.sourceOrd()]->record->name);
+  }
+
+  std::optional<field_parts::Points> mergePoints(std::span<MergeFieldInfo*> sortedFields, int64_t numValues) {
+    if (numValues == 0) return {};
+    auto output = postingsWriter.getOutputStream();
+    PointsWriter writer(*output, PointsWriter::Options{});
+    mergePointRuns(sortedFields, [&](int64_t value, int32_t docid) { writer.addPoint(value, docid); });
     assert(writer.numPoints() == (uint64_t)numValues);
     return writer.finish(postingsWriter, std::move(output));
   }

@@ -265,7 +265,9 @@ locations, browse `src/luxir/<area>/`.
      pipeline: `BKDInt32Traits` serves geo (`BKDWriter`), and `BKDInt64Traits`
      serves range endpoints. The int64 coordinate codec splits wide residuals
      into low/high FOR streams. `SegmentMerger` carries 1-D points forward by
-     run-merging and rebuilds 2-D BKDs from the merged column.
+     run-merging and rebuilds 2-D BKDs from the merged column. The current
+     schema decides which index a merged numeric or geographic column gets;
+     points or numeric postings that a source lacks come from its column.
    - `MergeOrder` proves disjoint extents, interleaves ordered key streams,
      and sorts inverted inputs in local runs. `rows()` replays physical
      source and local IDs in destination order. `mapLocal()` uses the

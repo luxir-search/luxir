@@ -1675,6 +1675,15 @@ documents too. An in-place reindex can therefore need repeating until all
 segments have positions. With `stored_phrases: true` and stored source
 values, phrases keep matching throughout an upgrade or downgrade.
 
+Changing `index` between `none`, `match` and `range` on a field stored as a
+numeric or geographic column (numbers, dates, booleans, `geo_point` and the
+range types) needs no reindex. Each segment keeps the index it was written
+with, and queries read whichever is there or scan the column, so results do not
+change. A merge builds the index the current definition asks for from the
+column, or drops it. A segment that does not merge keeps its old index.
+Building an index from a column sorts the live values in memory (about 16 bytes
+each), which counts toward the merge working set.
+
 Changing a `string` field between indexed and column-only (`index: "none"`)
 storage leaves existing segments in their original layout. Background
 merges combine compatible segments of either layout. Segments with no live
