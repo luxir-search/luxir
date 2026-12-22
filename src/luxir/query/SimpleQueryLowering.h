@@ -47,6 +47,12 @@ struct SimpleQueryOptions {
     : coerceContext(coerceContext) {}
 };
 
+// How deep the queries of a result can nest, whatever was typed.  A level of the
+// input is one BooleanQuery, or two where it combines runs of alternatives.  What
+// is typed at the innermost level can take three: a name that is text beside its
+// phrase, the fields, and the leaf.
+inline constexpr int SIMPLE_QUERY_NESTING = 2 * SIMPLE_QUERY_LEVELS + 3;
+
 struct SimpleQueryResult {
   // nullptr = no effective clauses (empty/all-operator input): match nothing.
   const api::Query* root = nullptr;

@@ -168,14 +168,13 @@ TEST_F(SimpleQueryParserTest, orConjunction) {
   ASSERT_EQ(2u, b.optional.size());
   EXPECT_TRUE(b.required.empty());
 
-  // under the default AND, '|' keeps its two operands optional (classic
-  // QueryParser: an OR conjunction demotes the preceding clause); a bare
-  // neighbor stays required
+  // under AND, '|' binds tighter than the space: it makes one required clause
+  // of its two operands.  Parentheses give the other reading.
   op = Operator::AND;
-  const auto& b2 = asBool(*parse("foo | bar baz").root);
-  ASSERT_EQ(2u, b2.optional.size());  // foo, bar
-  ASSERT_EQ(1u, b2.required.size());  // baz
-  EXPECT_EQ("baz", matchVal(b2.required[0]));
+  EXPECT_EQ("(+(body:foo body:bar) +body:baz)", show(parse("foo | bar baz").root));
+  EXPECT_EQ("(+body:foo +(body:bar body:baz))", show(parse("foo bar | baz").root));
+  EXPECT_EQ("(body:foo (+body:bar +body:baz))", show(parse("foo | (bar baz)").root));
+  EXPECT_EQ("(body:foo body:bar)", show(parse("foo | bar").root));
 }
 
 TEST_F(SimpleQueryParserTest, negation) {
@@ -804,11 +803,31 @@ TEST_F(SimpleQueryParserTest, corners) {
   allowed = {"title", "body", "count"};
   struct Case { std::string_view q, any, all; };  // the tree under OR and under AND
   for (const auto& c : {
-      // '|' frees the clauses beside it from AND, even an explicit '+'
-      Case{"a | b c", "(body:a body:b body:c)", "(+body:c body:a body:b)"},
-      {"a | +b", "(+body:b body:a)", "(body:a body:b)"},
-      {"-a | b", "(body:b -body:a)", "(body:b -body:a)"},
+      // under AND '|' joins the units beside it, even after an explicit '+'
+      Case{"a | +b c", "(+body:b body:a body:c)", "(+(body:a body:b) +body:c)"},
+      {"a | b | c d", "(body:a body:b body:c body:d)", "(+(body:a body:b body:c) +body:d)"},
+      {"a | b c | d", "(body:a body:b body:c body:d)", "(+(body:a body:b) +(body:c body:d))"},
+      {"(a | b c) d", "((body:a body:b body:c) body:d)", "(+(+(body:a body:b) +body:c) +body:d)"},
+      {"a | b -c", "(body:a body:b -body:c)", "(body:a body:b -body:c)"},
+      {"site:\"a b\" | c", "(body:site: body:\"a b\"~0 body:c)", "((+body:site: +body:\"a b\"~0) body:c)"},
+      {"title:a | b c", "(title:a body:b body:c)", "(+(title:a body:b) +body:c)"},
+      {"title:(a | b c)", "(body:title: (body:a body:b body:c))", "(+body:title: +(+(body:a body:b) +body:c))"},
+      // an exclusion is no alternative, but '|' on both sides of it reaches through
+      {"a | -b c", "(body:a body:c -body:b)", "(+body:a +body:c -body:b)"},
+      {"a -b | c", "(body:a body:c -body:b)", "(+body:a +body:c -body:b)"},
+      {"a | -b | c", "(body:a body:c -body:b)", "(body:a body:c -body:b)"},
+      {"a | -b | -c | d", "(body:a body:d -body:b -body:c)", "(body:a body:d -body:b -body:c)"},
+      {"a | -b -c | d", "(body:a body:d -body:b -body:c)", "(+body:a +body:d -body:b -body:c)"},
+      {"a | -b | c d", "(body:a body:c body:d -body:b)", "(+(body:a body:c) +body:d -body:b)"},
+      {"-b | a | c", "(body:a body:c -body:b)", "(body:a body:c -body:b)"},
+      {"site:\"x y\" | -b | c", "(body:site: body:\"x y\"~0 body:c -body:b)",
+       "((+body:site: +body:\"x y\"~0) body:c -body:b)"},
+      {"-a | b", "(body:b -body:a)", "(+body:b -body:a)"},
       {"| a b", "(body:a body:b)", "(+body:a +body:b)"},
+      // several '|' in a row are one
+      {"a || b c", "(body:a body:b body:c)", "(+(body:a body:b) +body:c)"},
+      {"||a ||| (|| b)", "(body:a body:b)", "(body:a body:b)"},
+      {"a||b |", "body:a||b", "body:a||b"},
       // an empty phrase or group takes the sign and the '|' before it
       {"a | \"\" b", "(body:a body:b)", "(+body:a +body:b)"},
       {"a | () b", "(body:a body:b)", "(+body:a +body:b)"},

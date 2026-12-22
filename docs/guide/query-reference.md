@@ -673,6 +673,17 @@ applies when the rescore is a non-scoring filter. In the expression form:
 | `allowed_fields` | Optional allowlist for `field:value`; empty permits every queryable schema field. |
 | `analyzer` | Optional [registered analyzer name](#query-time-analyzer) for term and phrase clauses on text fields. Other fields and prefix and fuzzy clauses are unaffected. |
 
+`|` makes alternatives of the two clauses beside it, and it binds tighter than
+the space. With `"operator": "and"`, `dune | messiah herbert` therefore means
+(`dune` or `messiah`) and `herbert`. Use parentheses for the other reading:
+
+```text
+dune | (messiah herbert)
+```
+
+A `-` clause beside a `|` stays an exclusion, and the `|` reaches through it:
+`dune | -messiah | herbert` needs `dune` or `herbert`, and excludes `messiah`.
+
 A `\` makes the next character text, so input with every special character
 escaped is searched as words: `\*:\*` is not every document.
 

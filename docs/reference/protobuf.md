@@ -3141,7 +3141,7 @@ Process-wide service counters since start. Counters reset on restart and cache-c
 
 ### luxir.SimpleQuery
 
-Forgiving end-user query for raw search-box input. Malformed query text degrades to a valid query. Reported degradations appear in SearchResponse.warnings.<br><br>Syntax: bare words (searched across \`fields\`), + (the NEXT clause is required; needs a preceding clause to combine with, so a leading + is inert), -word (must not; under the default OR this is its own all-except-word clause - restrictive negation needs operator AND), a \| b (or), "a phrase", (grouping), trailing \* (prefix), word~N (fuzzy; bare ~ = auto edits), \\ escapes the next character, and field:value / field:"a phrase" fielded terms. A colon token whose field name is not queryable degrades to literal text against \`fields\`.
+Forgiving end-user query for raw search-box input. Malformed query text degrades to a valid query. Reported degradations appear in SearchResponse.warnings.<br><br>Syntax: bare words (searched across \`fields\`), +a (required, under the default OR too: +a b needs a, and b adds to the score), -a (excluded from the whole, under OR too: a -b needs a and not b; exclusions alone find everything else), a \| b (either one; it binds tighter than the space, so under AND a \| b c is (a or b) and c), "a phrase", (grouping), trailing \* (prefix), word~N (fuzzy; bare ~ = auto edits), \\ makes the next character text, and field:value / field:"a phrase" fielded terms. A colon token whose field name is not queryable, or whose value the field cannot read, degrades to literal text against \`fields\`.
 
 [Source](../../protos/luxir_types.proto)
 

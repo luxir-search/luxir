@@ -19,10 +19,6 @@ namespace {
 // opaquely.  Whitespace is space, tab, newline, return and U+3000
 // (ideographic space).
 class InputParser {
-  // Parenthesis nesting beyond this depth is treated as extraneous characters.
-  // A fixed backstop until the request-scoped nesting budget exists; it also
-  // bounds the depth of the tree the units lower to.
-  static constexpr int MAX_DEPTH = 64;
   static constexpr size_t NPOS = (size_t)-1;
 
   using Unit = SimpleQueryUnit;
@@ -111,6 +107,7 @@ private:
   // FIRST leading sign is a modifier (`+-foo` = require the term "-foo").
   // A quote opens a phrase at a boundary OR right after that one sign
   // (-"a b" prohibits the phrase); anywhere else it is a term byte.
+  // Several '|' in a row are one.
   // Whitespace re-opens a boundary and drops a sign that never reached a unit.
   bool readRange(int depth) {
     size_t outside = open.size();
@@ -123,7 +120,8 @@ private:
       bool quoteOpens = std::exchange(afterOp, false) || atBoundary;
       if (atBoundary && (c == '+' || c == '-' || c == '|')) {
         if (c == '|') {
-          add({.kind = Kind::PIPE, .raw = {pos, pos + 1}});
+          while (cur.peekAt(1) == '|') cur.advance();
+          add({.kind = Kind::PIPE, .raw = {pos, cur.position() + 1}});
         } else {
           sign = c == '+' ? Sign::REQUIRED : Sign::PROHIBITED;
           signStart = pos;
@@ -166,7 +164,7 @@ private:
     cur.advance();
     if (!ignored.empty() && ignored[start]) return false;
     open.push_back(start);
-    if (cur.peek() != ')' && depth + 1 >= MAX_DEPTH) {
+    if (cur.peek() != ')' && depth + 1 >= SIMPLE_QUERY_LEVELS) {
       add({.kind = Kind::TOO_DEEP, .raw = {start, start + 1}});
       return false;
     }

@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include "luxir/query/SimpleQueryInput.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/search/FilterCache.h"
 #include "luxir/util/Signal.h"
@@ -167,6 +168,22 @@ TEST_F(SimpleQueryTest, operatorAndMinMatch) {
   EXPECT_TRUE(hasId(docs, "d1"));
 }
 
+TEST_F(SimpleQueryTest, pipeBindsTighterThanAnd) {
+  auto ids = [&](std::string_view q) {
+    std::string out;
+    for (auto id : {"d1", "d2", "d3"}) {
+      if (hasId(search(q, {"title_un", "body_un"},
+                       [](luxir::api::SimpleQuery& sq) { sq.operator_ = Operator::AND; }), id)) out += id;
+    }
+    return out;
+  };
+  EXPECT_EQ("d1d2", ids("replicant | arnold a | the"));  // (replicant or arnold) and (a or the)
+  EXPECT_EQ("d2", ids("replicant | arnold fast"));
+  EXPECT_EQ("d1d2", ids("replicant | (arnold fast)"));
+  EXPECT_EQ("d1", ids("replicant | -arnold blade"));
+  EXPECT_EQ("d1d3", ids("replicant | -arnold | swords"));
+}
+
 TEST_F(SimpleQueryTest, warningsRideTheResponse) {
   auto req = localReq(helper.getSearchEngine());
   req->collection("main").topDocs("q")
@@ -282,6 +299,47 @@ TEST_F(SimpleQueryTest, expansionSplicesIntoRequestTree) {
   ASSERT_TRUE(req2->ok()) << req2->errorMsg();
   EXPECT_TRUE(std::holds_alternative<luxir::api::SimpleQuery>(cur2.rawQuery().kind));
   EXPECT_EQ(0u, req2->getDocs().size());
+}
+
+// How deep one part of the input goes changes nothing about the others.
+TEST_F(SimpleQueryTest, exclusionHoldsBesideDeepAlternatives) {
+  for (int levels : {30, 33, 63}) {
+    std::string right = "blade";
+    for (int i = 0; i < levels; i++) right = "(" + right + ") | blade blade";
+    auto found = [&](std::string_view excluded) {
+      auto docs = search(std::format("{:(>29}-({}){:)>29} {}", "", excluded, "", right), {"title_un", "body_un"},
+                         [](api::SimpleQuery& sq) { sq.operator_ = Operator::AND; });
+      return docs.size() == 1 && hasId(docs, "d1");
+    };
+    EXPECT_FALSE(found("blade runner")) << levels;
+    EXPECT_TRUE(found("zz yy")) << levels;
+  }
+}
+
+// The deepest input in the deepest place of a request: what is typed does not
+// draw on the nesting the request has left, and its own is bounded.
+TEST_F(SimpleQueryTest, deepestInputFitsTheDeepestRequest) {
+  std::string q = "nosuch:\"blade runner\" | running arnold";
+  for (int i = 0; i < SIMPLE_QUERY_LEVELS - 1; i++) q = "(" + q + ") | running arnold";
+  for (int around : {0, 127, 128}) {
+    auto req = localReq(helper.getSearchEngine());
+    auto& cur = req->collection("main").topDocs("q").withStats().matchedQueries(true);
+    cur.simpleQuery(q, {"title_un", "body_un"}).fields({"id"});
+    std::get<api::SimpleQuery>(cur.rawQuery().kind).operator_ = Operator::AND;
+    api::Query query = cur.rawQuery();
+    query.name = "typed";
+    for (int i = 0; i < around; i++) query = qb::boolean(cur.mr(), {qb::match(cur.mr(), "title_un", "man")}, {query});
+    cur.rawQuery() = query;
+    req->execute(false);
+    if (around == 128) {
+      EXPECT_TRUE(req->errorMsg().contains("nesting exceeds")) << req->errorMsg();
+      continue;
+    }
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_FALSE(req->hasWarning("depth_clamped"));
+    EXPECT_EQ(1, req->getMatchCount("q"));
+    EXPECT_TRUE(hasId(req->getDocs(), "d2"));
+  }
 }
 
 TEST_F(SimpleQueryTest, planningDoesNotMultiplyWithGroupNesting) {

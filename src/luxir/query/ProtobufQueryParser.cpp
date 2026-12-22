@@ -519,6 +519,12 @@ luxir::Query* ProtobufQueryParser::parseSimpleQuery(
   // inside node.kind and dies here; everything it fed (options, result) was
   // copied or points at request/pool bytes that outlive the splice.
   const_cast<luxir::api::Query&>(node).kind = result.root->kind;
+  // The expansion does not draw on what the request has left, or parentheses
+  // that a user types would fail a request, depending on the queries around it.
+  // That is safe: its nesting is bounded, and as it holds no simple_query of its
+  // own, a path from the root of the request gets this allowance at most once.
+  int left = std::exchange(context.nestingBudget, SIMPLE_QUERY_NESTING);
+  auto restore = scope_guard([&]() noexcept { context.nestingBudget = left; });
   return parse(*result.root);
 }
 

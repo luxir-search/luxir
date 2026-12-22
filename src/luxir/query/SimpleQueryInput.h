@@ -61,6 +61,10 @@ struct SimpleQueryUnit {
   std::string_view name() const { return head.substr(0, head.size() - !head.empty()); }
 };
 
+// Groups nest one less deep, inside the top level.  Parentheses beyond that are
+// extraneous characters.
+inline constexpr int SIMPLE_QUERY_LEVELS = 64;
+
 struct SimpleQueryInput {
   std::string_view raw;
   std::vector<SimpleQueryUnit> units;  // in input order

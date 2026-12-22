@@ -27,21 +27,22 @@ class SimpleQueryLowering {
     FieldType* type;
   };
 
-  enum class Occur : uint8_t { MUST, SHOULD, MUST_NOT };
-
   struct Clause {
     const api::Query* q;
-    Occur occur;
-    bool explicitRequired;
+    bool required;
+    bool explicitRequired = false;
+    bool alternative = false;  // to the clause before it
   };
 
-  // One clause list under construction (the top level or one group), in the
-  // classic QueryParser shape: a flat list of clauses, each carrying its own
-  // occur, collapsed into a single BooleanQuery (required / optional /
-  // prohibited buckets).
+  // One clause list under construction (the top level or one group), collapsed
+  // into a single BooleanQuery.  Exclusions stand apart, so that alternatives
+  // are neighbors even with an exclusion typed between them.
   struct Level {
     std::vector<Clause> clauses;  // in input order
-    bool pipe = false;            // a '|' since the last unit
+    std::vector<const api::Query*> exclusions;
+    bool reaches = false;  // a '|' here would lead back to the last clause
+    bool pipe = false;     // a '|' that does stands before the next unit
+    bool split = false;    // the last two clauses are one unit
   };
 
   const SimpleQueryOptions& opts;
@@ -99,7 +100,7 @@ private:
       const Unit& unit = units[i];
       switch (unit.kind) {
         case Kind::PIPE:
-          if (!level.clauses.empty()) level.pipe = true;  // else nothing to join
+          level.pipe = level.reaches;
           break;
         case Kind::TOO_DEEP:
           warn("depth_clamped",
@@ -116,34 +117,60 @@ private:
           break;
       }
     }
-    return collapse(level.clauses, minMatch);
+    if (defaultAnd) requireAlternatives(level.clauses);
+    return collapse(level.clauses, level.exclusions, minMatch);
   }
 
-  // Add a unit as a clause, deriving its occur from its sign and from a '|'
-  // before it (classic Lucene QueryParser addClause).  The default operator
-  // decides only BARE clauses: '-' always prohibits and '+' always requires.
-  // Under the default-AND operator an OR conjunction demotes the preceding
-  // clause to optional too, so `a | b` stays a disjunction.  A null query
-  // (empty group or phrase) just consumes the sign and the '|'.
+  // Whether the next clause is an alternative to the last one.  Only under AND:
+  // the clauses of an OR level are alternatives as they are.
+  bool joins(const Level& level) const { return defaultAnd && level.pipe; }
+
+  // Add a unit as a clause.  '-' always excludes.  Any other clause is required
+  // under AND, and only with a '+' under OR.  '|' binds tighter than the space:
+  // under AND it joins the two units beside it into alternatives, whatever
+  // their '+'.  An exclusion is no alternative, but '|' on both sides of it
+  // reaches through: `a | -b | c` is a or c, without b.  A null query (empty
+  // group or phrase) just consumes the sign and the '|'.
   void add(Level& level, Sign sign, const api::Query* q) {
+    bool alternative = joins(level);
     bool pipe = std::exchange(level.pipe, false);
     if (q == nullptr) return;
-    bool prohibited = sign == Sign::PROHIBITED;
-    bool required = sign == Sign::REQUIRED;
-    if (defaultAnd && pipe) {
-      Clause& previous = level.clauses.back();
-      if (previous.occur != Occur::MUST_NOT) previous.occur = Occur::SHOULD;
+    if (sign == Sign::PROHIBITED) {
+      level.exclusions.push_back(q);
+      level.reaches = pipe;
+      return;
     }
-    Occur occur = prohibited                          ? Occur::MUST_NOT
-                : defaultAnd ? (pipe ? Occur::SHOULD : Occur::MUST)
-                :              (required ? Occur::MUST : Occur::SHOULD);
-    level.clauses.push_back({q, occur, required});
+    bool plus = sign == Sign::REQUIRED;
+    if (alternative) {
+      if (level.split) {
+        const api::Query* unit = collapse(std::span(level.clauses).last(2), {}, 0);
+        level.clauses.pop_back();
+        level.clauses.back() = {unit, true};
+      }
+      level.clauses.back().required = false;
+    }
+    level.clauses.push_back({q, !alternative && (defaultAnd || plus), plus, alternative});
+    level.reaches = true;
+    level.split = false;
+  }
+
+  // Under AND a run of alternatives is required like any other unit: `a | b c`
+  // is (a or b) and c.  A run that is all the level asks for needs no group of
+  // its own: its members stay the level's optional clauses.
+  void requireAlternatives(std::vector<Clause>& clauses) {
+    if (std::ranges::count(clauses, false, &Clause::alternative) < 2) return;
+    size_t kept = 0;
+    for (size_t i = 0, next; i < clauses.size(); i = next) {
+      for (next = i + 1; next < clauses.size() && clauses[next].alternative;) next++;
+      clauses[kept++] = next == i + 1 ? clauses[i]
+          : Clause{collapse(std::span(clauses).subspan(i, next - i), {}, 0), true};
+    }
+    clauses.resize(kept);
   }
 
   // Materialize a clause list into a single node: one optional clause is
   // returned unwrapped; a required clause retains its observable occurrence.
-  // clauses split into the required / optional / prohibited buckets. A level
-  // with only prohibited clauses gets a match-all requirement so `-foo` means
+  // A level with only exclusions gets a match-all requirement so `-foo` means
   // "everything except foo" in the canonical parser output. The engine also
   // supplies this complement for raw pure-negative BooleanQuery trees.
   //
@@ -155,25 +182,23 @@ private:
   // inapplicable, because whether it applies is contingent on what the end user
   // typed and a query writer should not have to know user input to author a
   // warning-free query.
-  const api::Query* collapse(std::span<const Clause> clauses, int32_t minMatch) {
-    if (clauses.empty()) return nullptr;
-    if (clauses.size() == 1 && clauses[0].occur != Occur::MUST_NOT && !clauses[0].explicitRequired) {
-      return clauses[0].q;
-    }
+  const api::Query* collapse(std::span<const Clause> clauses,
+                             std::span<const api::Query* const> exclusions, int32_t minMatch) {
+    if (clauses.empty() && exclusions.empty()) return nullptr;
+    if (clauses.size() == 1 && exclusions.empty() && !clauses[0].explicitRequired) return clauses[0].q;
     api::BooleanQuery bq;
-    auto bucket = [&](Occur occur, std::span<const api::Query>& out) {
+    auto bucket = [&](bool required, std::span<const api::Query>& out) {
       auto* clause = api::build::allocArray(
-          out, (size_t)std::ranges::count(clauses, occur, &Clause::occur), arena);
+          out, (size_t)std::ranges::count(clauses, required, &Clause::required), arena);
       for (const Clause& c : clauses) {
-        if (c.occur == occur) *clause++ = *c.q;
+        if (c.required == required) *clause++ = *c.q;
       }
     };
-    bucket(Occur::MUST, bq.required);
-    bucket(Occur::SHOULD, bq.optional);
-    bucket(Occur::MUST_NOT, bq.prohibited);
-    if (bq.required.empty() && bq.optional.empty()) {
-      bq.required = {matchAll(), 1};  // required and positionally non-scoring
-    }
+    bucket(true, bq.required);
+    bucket(false, bq.optional);
+    auto* excluded = api::build::allocArray(bq.prohibited, exclusions.size(), arena);
+    for (const api::Query* q : exclusions) *excluded++ = *q;
+    if (clauses.empty()) bq.required = {matchAll(), 1};  // required and positionally non-scoring
     if (bq.required.empty()) bq.min_match = minMatch;  // the engine clamps to the count
     return node(bq);
   }
@@ -189,15 +214,27 @@ private:
       warn("phrase_slop_clamped", "phrase slop overflow clamped to INT_MAX");
     }
     if (field && !unit.text.empty() && !takesValue(*field, unit.text)) field.reset();
-    Sign sign = unit.sign;
-    if (!unit.head.empty() && !field) {
-      // The head is not a field for this value: it stays literal text, and the
-      // quoted value is an unfielded phrase (site:"foo bar" from a search box
-      // keeps its phrase-ness).
-      add(level, std::exchange(sign, Sign::NONE), match(expFields, unit.head));
-      if (unit.text.empty()) return;
+    if (unit.head.empty() || field) {
+      add(level, unit.sign, unit.text.empty() ? nullptr : phrase(over(field), unit));
+      return;
     }
-    add(level, sign, unit.text.empty() ? nullptr : phrase(over(field), unit));
+    // The head is not a field for this value: it stays literal text, and the
+    // quoted value is an unfielded phrase (site:"foo bar" from a search box
+    // keeps its phrase-ness).
+    const api::Query* head = match(expFields, unit.head);
+    if (unit.text.empty()) {
+      add(level, unit.sign, head);
+      return;
+    }
+    const api::Query* quoted = phrase(expFields, unit);
+    if (unit.sign != Sign::PROHIBITED && joins(level)) {
+      Clause both[] = {{head, true}, {quoted, true}};
+      add(level, unit.sign, collapse(both, {}, 0));
+      return;
+    }
+    add(level, unit.sign, head);
+    add(level, Sign::NONE, quoted);
+    level.split = unit.sign != Sign::PROHIBITED;
   }
 
   const api::Query* word(const Unit& unit) {
