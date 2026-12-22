@@ -75,6 +75,25 @@ public:
     }
     return false;
   }
+
+  // The tree in the input's own notation: +required, optional, -prohibited.
+  static std::string show(const api::Query* q) {
+    if (q == nullptr) return "nothing";
+    if (std::holds_alternative<bool>(q->kind)) return "*:*";
+    if (const auto* m = std::get_if<api::Match>(&q->kind)) return fmt::format("{}:{}", m->field, m->val->asString());
+    if (const auto* p = std::get_if<api::PhraseQuery>(&q->kind)) return fmt::format("{}:\"{}\"~{}", p->field, p->text, p->slop);
+    if (const auto* p = std::get_if<api::PrefixQuery>(&q->kind)) return fmt::format("{}:{}*", p->field, p->prefix);
+    if (const auto* e = std::get_if<api::ExistsQuery>(&q->kind)) return fmt::format("{}:*", e->field);
+    if (const auto* f = std::get_if<api::FuzzyQuery>(&q->kind)) {
+      return fmt::format("{}:{}~{}", f->field, f->term, f->max_edits ? std::to_string(*f->max_edits) : "");
+    }
+    const auto& b = asBool(*q);
+    std::string clauses;
+    for (const auto& c : b.required) clauses += " +" + show(&c);
+    for (const auto& c : b.optional) clauses += " " + show(&c);
+    for (const auto& c : b.prohibited) clauses += " -" + show(&c);
+    return "(" + clauses.substr(1) + ")";
+  }
 };
 
 TEST_F(SimpleQueryParserTest, singleTerm) {
@@ -772,4 +791,75 @@ TEST_F(SimpleQueryParserTest, parenTableMatchesQuoteRule) {
   ASSERT_EQ(2u, t.optional.size());
   EXPECT_EQ("say\"hi", matchVal(t.optional[0]));
   EXPECT_EQ(2u, asBool(t.optional[1]).optional.size());
+}
+
+// ---- corners where one character changes what its neighbors mean ----
+
+TEST_F(SimpleQueryParserTest, corners) {
+  allowed = {"title", "body", "count"};
+  struct Case { std::string_view q, any, all; };  // the tree under OR and under AND
+  for (const auto& c : {
+      // '|' frees the clauses beside it from AND, even an explicit '+'
+      Case{"a | b c", "(body:a body:b body:c)", "(+body:c body:a body:b)"},
+      {"a | +b", "(+body:b body:a)", "(body:a body:b)"},
+      {"-a | b", "(body:b -body:a)", "(body:b -body:a)"},
+      {"| a b", "(body:a body:b)", "(+body:a +body:b)"},
+      // an empty phrase or group takes the sign and the '|' before it
+      {"a | \"\" b", "(body:a body:b)", "(+body:a +body:b)"},
+      {"a | () b", "(body:a body:b)", "(+body:a +body:b)"},
+      {"a -\"\"b", "(body:a body:b)", "(+body:a +body:b)"},
+      // an unpaired quote or parenthesis takes only the sign
+      {"-\"a", "body:a", "body:a"},
+      {"a | \"b", "(body:a body:b)", "(body:a body:b)"},
+      {"+(a", "body:a", "body:a"},
+      {"\"-a", "body:-a", "body:-a"},
+      {"(-a", "(+*:* -body:a)", "(+*:* -body:a)"},
+      // only a unit ends the boundary a sign needs
+      {"(a)-b", "(body:a body:-b)", "(+body:a +body:-b)"},
+      {"()-b", "(+*:* -body:b)", "(+*:* -body:b)"},
+      {"(title:\"\")-b", "(+*:* -body:b)", "(+*:* -body:b)"},
+      {"(site:\"\")-b", "(body:site: body:-b)", "(+body:site: +body:-b)"},
+      // a field name without a value is text
+      {"title:", "body:title:", "body:title:"},
+      {"title:\"", "body:title:", "body:title:"},
+      {"title:(a)", "(body:title: body:a)", "(+body:title: +body:a)"},
+      {"title:~1", "body:title:~1", "body:title:~1"},
+      {":a", "body::a", "body::a"},
+      // the sign before an unknown name does not reach its phrase
+      {"-site:\"a b\"", "(body:\"a b\"~0 -body:site:)", "(+body:\"a b\"~0 -body:site:)"},
+      {"-count:\"x\"~2", "(body:\"x\"~2 -body:count:)", "(+body:\"x\"~2 -body:count:)"},
+      // suffixes
+      {"a*~1", "body:a*~1", "body:a*~1"},
+      {"a~99999999999", "body:a", "body:a"},
+      {"*:*~2", "(*:* body:~2)", "(+*:* +body:~2)"},
+      {"\\*:\\*", "*:*", "*:*"}}) {
+    SCOPED_TRACE(c.q);
+    op = Operator::OR;
+    EXPECT_EQ(c.any, show(parse(c.q).root));
+    op = Operator::AND;
+    EXPECT_EQ(c.all, show(parse(c.q).root));
+  }
+}
+
+TEST_F(SimpleQueryParserTest, warningsFollowTheInput) {
+  allowed = {"title", "body", "count"};
+  auto codes = [&](std::string_view q) {
+    std::string out;
+    for (const auto& w : parse(q).warnings) out += fmt::format("{} ", w.code);
+    return out;
+  };
+  // Each kind is declared once, for the first text that caused it.
+  EXPECT_EQ("numeric_field_value fuzzy_clamped phrase_slop_malformed ", codes("count:x a~5 \"b c\"~z count:y d~9"));
+  EXPECT_EQ("'x' is not a valid integer value for field 'count'; treated as text",
+            parse("count:x count:y").warnings[0].message);
+  EXPECT_EQ("phrase_slop_clamped exists_field_unknown field_narrowed ", codes("\"a b\"~99999999999 site:* status:a"));
+  // A name is judged before the suffix of a phrase, and after that of a word.
+  EXPECT_EQ("field_narrowed phrase_slop_malformed ", codes("status:\"a b\"~z"));
+  EXPECT_EQ("fuzzy_clamped field_narrowed ", codes("status:a~5"));
+  EXPECT_EQ("field_narrowed fuzzy_clamped ", codes("status:\"a~5"));
+  EXPECT_EQ("field_narrowed ", codes("status:\""));
+  EXPECT_EQ("", codes("status:"));
+  // Depth is declared where the first ignored parenthesis stands.
+  EXPECT_EQ("fuzzy_clamped depth_clamped numeric_field_value ",
+            codes("a~5 " + std::string(64, '(') + "count:x" + std::string(64, ')') + " b~6"));
 }
