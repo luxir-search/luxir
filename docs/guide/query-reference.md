@@ -684,8 +684,23 @@ dune | (messiah herbert)
 A `-` clause beside a `|` stays an exclusion, and the `|` reaches through it:
 `dune | -messiah | herbert` needs `dune` or `herbert`, and excludes `messiah`.
 
-A `\` makes the next character text, so input with every special character
-escaped is searched as words: `\*:\*` is not every document.
+Such a name right before parentheses searches the group in that field. A name
+inside wins, and a sign before the name is for the whole group:
+
+```text
+title_t:(dune "god emperor") -title_t:(movie | game)
+title_t:(dune author_s:Herbert)
+```
+
+A value that the field cannot read, such as `dune` in `year_i:(dune 1965)`, is
+searched as if it stood outside the group, with a warning: in the field of the
+group around it, or in `fields`.
+
+A name that `qualifiers` does not have is literal text, and what follows it is
+searched on its own: `site:(a b)` is the text `site:` and the group, and `site:"a b"` is the
+text and the phrase. A sign before the name is for both, so `-site:(a b)` reads
+as `-(site: (a b))`, and with `"operator": "and"` they are together one
+alternative beside a `|`.
 
 Unsupported syntax in `q` degrades to literal terms or produces a search
 warning. The [Quickstart](quickstart.md#forgiving-end-user-search)
@@ -737,11 +752,12 @@ long form says what each name does, and can define names of your own:
   matches all the terms of the value, or their phrase if the value is quoted. It
   restricts the results without scoring them, whatever the `operator`: the query
   above needs `t:dune` or `herbert`, and the year. Several filters all apply. For
-  a choice, use `year:1965 | year:1966`, which is one filter.
+  a choice, use `year:(1965 | 1966)`, or `year:1965 | year:1966`, which is one
+  filter.
 
 Beside any other clause, `|` makes a filter an ordinary alternative that adds no
 score: `dune | year:1965` finds either. `-year:1965` excludes the documents that
-have the value in any of the fields. So does `(-year:1965)`: a group of only
+have the value in any of the fields. So does `year:(-1965)`: a group of only
 filters and exclusions restricts as a filter does. A `+` before a filter matters
 only beside a `|`. With `"operator": "or"` it requires what it stands before, and
 the filters beside that say nothing: `+dune | year:1965` needs `dune`.

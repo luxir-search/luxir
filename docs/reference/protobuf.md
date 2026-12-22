@@ -2363,7 +2363,7 @@ This process's I/O accounting (/proc/self/io).
 
 ### luxir.Qualifier
 
-What a name typed as name:value in a SimpleQuery searches: free text, or with filter an exact value. name:\* finds documents with a value in any of the fields.
+What a name typed as name:value in a SimpleQuery searches: free text, or with filter an exact value. name:(a b) is a group of such values, name:a and name:b, and name:\* finds documents with a value in any of the fields.
 
 [Source](../../protos/luxir_types.proto)
 
@@ -3155,7 +3155,7 @@ Process-wide service counters since start. Counters reset on restart and cache-c
 
 ### luxir.SimpleQuery
 
-Forgiving end-user query for raw search-box input. Malformed query text degrades to a valid query. Reported degradations appear in SearchResponse.warnings.<br><br>Syntax: bare words (searched across \`fields\`), +a (required, under the default OR too: +a b needs a, and b adds to the score), -a (excluded from the whole, under OR too: a -b needs a and not b; exclusions alone find everything else), a \| b (either one; it binds tighter than the space, so under AND a \| b c is (a or b) and c), "a phrase", (grouping), trailing \* (prefix), word~N (fuzzy; bare ~ = auto edits), \\ makes the next character text, and field:value / field:"a phrase" fielded terms. A colon token whose field name is not queryable, or whose value the field cannot read, degrades to literal text against \`fields\`.
+Forgiving end-user query for raw search-box input. Malformed query text degrades to a valid query. Reported degradations appear in SearchResponse.warnings.<br><br>Syntax: bare words (searched across \`fields\`), +a (required, under the default OR too: +a b needs a, and b adds to the score), -a (excluded from the whole, under OR too: a -b needs a and not b; exclusions alone find everything else), a \| b (either one; it binds tighter than the space, so under AND a \| b c is (a or b) and c), "a phrase", (grouping), trailing \* (prefix), word~N (fuzzy; bare ~ = auto edits), \\ makes the next character text, and field:value / field:"a phrase" fielded terms. field:(a b) searches a group in the field, except for clauses in it with a field name of their own; a sign before the name is for the whole group. A colon token whose field name is not queryable, or whose value the field cannot read, degrades to literal text against \`fields\`. A value in field:(...) that the field cannot read is searched as if it stood outside that group.
 
 [Source](../../protos/luxir_types.proto)
 

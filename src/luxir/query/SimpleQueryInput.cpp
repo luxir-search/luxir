@@ -3,6 +3,7 @@
 
 #include "luxir/query/SimpleQueryInput.h"
 
+#include <algorithm>
 #include <charconv>
 #include <limits>
 #include <string>
@@ -25,13 +26,13 @@ class InputParser {
   using Kind = Unit::Kind;
   using Sign = Unit::Sign;
 
-  const SimpleQuerySyntax& syntax;
   std::pmr::memory_resource& arena;
   Cursor cur;
 
-  // A sign waiting for the unit right after it.
+  // What waits for the unit right after it: a sign, and the name: of a group.
   Sign sign = Sign::NONE;
-  size_t signStart = NPOS;
+  std::string_view groupHead;
+  size_t waitingStart = NPOS;
 
   std::string buf;  // the token or phrase being read, without escapes
   std::vector<Unit> units;
@@ -47,8 +48,7 @@ class InputParser {
   std::vector<bool> ignored;  // by position: a '(' that nothing closes
 
 public:
-  InputParser(std::string_view q, const SimpleQuerySyntax& syntax, std::pmr::memory_resource& arena)
-      : syntax(syntax), arena(arena), cur(q) { units.reserve(8); }
+  InputParser(std::string_view q, std::pmr::memory_resource& arena) : arena(arena), cur(q) { units.reserve(8); }
 
   std::vector<Unit> parse() {
     // Input that is exactly "*" (ignoring whitespace) selects everything
@@ -70,24 +70,25 @@ public:
       if (reads + 1 == MAX_READS) ignored.assign(cur.size(), true);
       open.clear();
       units.clear();
-      dropSign();
+      dropWaiting();
       cur.seek(0);
     }
   }
 
 private:
   void add(Unit unit) {
-    if (signStart != NPOS) {
+    if (waitingStart != NPOS) {
       unit.sign = sign;
-      unit.raw.start = signStart;
+      unit.raw.start = waitingStart;
     }
     units.push_back(unit);
-    dropSign();
+    dropWaiting();
   }
 
-  void dropSign() {
+  void dropWaiting() {
     sign = Sign::NONE;
-    signStart = NPOS;
+    groupHead = {};
+    waitingStart = NPOS;
   }
 
   // What was read since `start`.  Reading only ever drops bytes, so an equal
@@ -98,7 +99,7 @@ private:
   }
 
   // Reads the whole input, or a group up to its ')'.  Returns whether it holds a
-  // unit that says something.
+  // unit that says something, as anything with a name: does.
   //
   // '+' '-' '|' are operators only at a clause boundary: the start of the
   // range, just after whitespace, or just after an opening '('.  Anywhere
@@ -124,7 +125,7 @@ private:
           add({.kind = Kind::PIPE, .raw = {pos, cur.position() + 1}});
         } else {
           sign = c == '+' ? Sign::REQUIRED : Sign::PROHIBITED;
-          signStart = pos;
+          waitingStart = pos;
         }
         cur.advance();
         atBoundary = false;
@@ -150,10 +151,11 @@ private:
         cur.advance(n);
         atBoundary = true;
       } else {
-        any |= readToken();
+        any |= readToken(depth);
+        if (!groupHead.empty()) continue;
         atBoundary = false;
       }
-      dropSign();
+      dropWaiting();
     }
     return any;
   }
@@ -161,23 +163,32 @@ private:
   // At '('.  Returns whether a group with content was read.
   bool readGroup(int depth) {
     size_t start = cur.position();
+    bool group = atGroup(depth);
     cur.advance();
-    if (!ignored.empty() && ignored[start]) return false;
+    if (isIgnored(start)) return false;
     open.push_back(start);
-    if (cur.peek() != ')' && depth + 1 >= SIMPLE_QUERY_LEVELS) {
+    if (!group) {
       add({.kind = Kind::TOO_DEEP, .raw = {start, start + 1}});
       return false;
     }
-    size_t group = units.size();
-    add({.kind = Kind::GROUP, .raw = {start, start}});
-    bool any = readRange(depth + 1);
+    size_t at = units.size();
+    add({.kind = Kind::GROUP, .raw = {start, start}, .head = groupHead});
+    bool any = readRange(depth + 1) || !units[at].head.empty();
     if (cur.atEnd()) return any;  // not closed: the input reads again
-    units[group].value = {start + 1, cur.position()};
-    units[group].members = units.size() - group - 1;
+    units[at].value = {start + 1, cur.position()};
+    units[at].members = units.size() - at - 1;
     cur.advance();
-    units[group].raw.end = cur.position();
+    units[at].raw.end = cur.position();
     open.pop_back();
     return any;
+  }
+
+  bool isIgnored(size_t paren) const { return !ignored.empty() && ignored[paren]; }
+
+  // Whether readGroup() will find a group at the cursor.
+  bool atGroup(int depth) const {
+    if (cur.atEnd() || cur.peek() != '(' || isIgnored(cur.position())) return false;
+    return depth + 1 < SIMPLE_QUERY_LEVELS || cur.peekAt(1) == ')';
   }
 
   // At a quote that may open a phrase.
@@ -273,12 +284,14 @@ private:
     return error == std::errc() ? edits : 0;
   }
 
-  // Returns whether the token says something.
-  bool readToken() {
+  // Returns whether the token says something.  The name: of a group does not
+  // yet: it waits for the group.
+  bool readToken(int depth) {
     size_t start = cur.position();
     size_t valueStart = start;
     size_t headSize = 0;  // in buf, up to and including the first unescaped ':'
     bool colonSeen = false;
+    bool quoteDropped = false;
     bool escaped = false;
     bool star = false;
     bool fuzzy = false;
@@ -301,8 +314,9 @@ private:
             phrase->raw = {start, cur.position()};
             phrase->head = head;
             add(*phrase);
-            return !phrase->text.empty() || !syntax.isField(phrase->name());
+            return true;
           }
+          quoteDropped = true;
           buf = head;
           continue;
         }
@@ -321,6 +335,11 @@ private:
       cur.advance();
     }
     if (buf.empty()) return false;
+    if (headSize == buf.size() && !quoteDropped && atGroup(depth)) {
+      groupHead = readSince(start);
+      waitingStart = std::min(waitingStart, start);
+      return false;
+    }
 
     Unit unit{.kind = Kind::WORD, .value = {valueStart, cur.position()}, .token = readSince(start)};
     if (cur.slice(start, cur.position()) == "*:*") {
@@ -357,9 +376,8 @@ bool typeableName(std::string_view name) {
   return true;
 }
 
-SimpleQueryInput parseSimpleQueryInput(std::string_view q, const SimpleQuerySyntax& syntax,
-                                       std::pmr::memory_resource& arena) {
-  return {q, InputParser(q, syntax, arena).parse()};
+SimpleQueryInput parseSimpleQueryInput(std::string_view q, std::pmr::memory_resource& arena) {
+  return {q, InputParser(q, arena).parse()};
 }
 
 } // namespace luxir

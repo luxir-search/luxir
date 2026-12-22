@@ -5,7 +5,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory_resource>
 #include <optional>
 #include <string_view>
@@ -14,7 +13,7 @@
 namespace luxir {
 
 // Forgiving end-user query syntax: Lucene SimpleQueryParser's operators plus
-// Gmail-style fielded terms (field:value, field:"a phrase").
+// Gmail-style fielded terms (field:value, field:"a phrase", field:(a group)).
 //
 // Every input reads as something: unbalanced quotes and parentheses are
 // extraneous characters, mangled decorations are literal text.  Specials are
@@ -37,8 +36,8 @@ struct SimpleQueryUnit {
     WORD, PREFIX, FUZZY,  // foo, foo*, foo~1
     PHRASE,               // "foo bar", "foo bar"~2
     ALL,                  // *:*, or * as the whole input
-    GROUP,                // ( ... ), followed by its members
-    PIPE,                 // the '|' between two units
+    GROUP,                // ( ... ) or name:( ... ), followed by its members
+    PIPE,                 // the '|' between two units, or several in a row
     TOO_DEEP              // a '(' beyond the depth limit, otherwise ignored
   };
   enum class Sign : uint8_t { NONE, REQUIRED, PROHIBITED };
@@ -69,19 +68,12 @@ struct SimpleQueryInput {
   std::vector<SimpleQueryUnit> units;  // in input order
 };
 
-struct SimpleQuerySyntax {
-  // Whether name: leads to a field.  The grammar needs this for name:"" only,
-  // which is nothing for a field and the text name: otherwise.
-  std::function_ref<bool(std::string_view name)> isField;
-};
-
 // Whether a request can define this name: name:value can be typed as it stands,
 // without escapes, and it is no pattern.
 bool typeableName(std::string_view name);
 
 // Strings in the result refer to q where they can and to `arena` where escapes
 // had to be removed.
-SimpleQueryInput parseSimpleQueryInput(std::string_view q, const SimpleQuerySyntax& syntax,
-                                       std::pmr::memory_resource& arena);
+SimpleQueryInput parseSimpleQueryInput(std::string_view q, std::pmr::memory_resource& arena);
 
 } // namespace luxir

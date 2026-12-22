@@ -36,6 +36,13 @@ class SimpleQueryLowering {
     bool filter = false;  // an exact value of any of them, which only restricts
   };
 
+  // What units without a name of their own search: the request's fields, or
+  // inside name:( ... ) what the name does.
+  struct Scope {
+    Binding binding;
+    const Scope* outer = nullptr;
+  };
+
   struct Lowered {
     const api::Query* q;  // null says nothing
     bool filter = false;  // nothing in it scores: the parentheses of (year:1965) add nothing
@@ -57,7 +64,7 @@ class SimpleQueryLowering {
     boost::container::small_vector<Lowered, 4> exclusions{};
     bool reaches = false;  // a '|' here would lead back to the last operand
     bool pipe = false;     // a '|' that does stands before the next unit
-    bool tied = false;     // the last operand is the phrase after a name that is text
+    bool tied = false;     // the last operand is what follows a name that is text
   };
 
   using Entry = std::pair<std::string_view, api::Qualifier>;
@@ -73,7 +80,7 @@ class SimpleQueryLowering {
   std::pmr::memory_resource& arena;
   bool defaultAnd;
   api::build::SpanBuilder<api::Warning> warnings;
-  std::vector<Field> expFields;  // what bare clauses expand over
+  Scope request;
   boost::unordered_flat_map<std::string, Binding> ownNames;  // by the name in small letters
   // The qualifiers without fields, in the order in which they are asked: names
   // before patterns, the longest first, and then in byte order.
@@ -86,7 +93,7 @@ public:
     assert(!opts.fields.empty());
     assert(opts.schema != nullptr);
     if (!opts.fieldResolver) localFields.emplace(*opts.schema);
-    expFields = textFields(opts.fields);
+    request.binding.fields = list(textFields(opts.fields));
     for (const Entry& entry : opts.qualifiers) {
       const auto& [name, qualifier] = entry;
       try {
@@ -112,12 +119,11 @@ public:
   }
 
   SimpleQueryResult run(std::string_view q) {
-    auto isField = [&](std::string_view name) { return this->isField(name); };
-    auto input = parseSimpleQueryInput(q, {isField}, arena);
+    auto input = parseSimpleQueryInput(q, arena);
     // min_match applies over the top-level USER clauses (never to a leaf's
     // per-field expansion, which is also a BooleanQuery - the shapes are
     // indistinguishable downstream, so the decision lives here).
-    auto [root, filter] = lower(input.units, opts.min_match);
+    auto [root, filter] = lower(input.units, request, opts.min_match);
     if (filter) root = withoutScore(root);
     return {root, warnings.finish()};
   }
@@ -181,7 +187,7 @@ private:
   // ---- clause structure ----
 
   // A range of units as one query.
-  Lowered lower(std::span<const Unit> units, int32_t minMatch) {
+  Lowered lower(std::span<const Unit> units, const Scope& scope, int32_t minMatch) {
     Level level;
     for (size_t i = 0; i < units.size(); i++) {
       const Unit& unit = units[i];
@@ -194,14 +200,19 @@ private:
                "parenthesis nesting exceeds the supported depth; deeper parentheses are ignored");
           break;
         case Kind::GROUP: {
-          add(level, unit.sign, lower(units.subspan(i + 1, unit.members), 0));
+          auto inside = [&](const Scope& s) { return lower(units.subspan(i + 1, unit.members), s, 0); };
+          std::optional<Binding> named;
+          if (!unit.head.empty()) named = bindingOf(unit.name());
+          if (named) add(level, unit.sign, inside({*named, &scope}));
+          else if (unit.head.empty()) add(level, unit.sign, inside(scope));
+          else addWithTextName(level, unit, scope, [&] { return inside(scope); });
           i += unit.members;
           break;
         }
         case Kind::ALL: add(level, unit.sign, {matchAll()}); break;
-        case Kind::PHRASE: addPhrase(level, unit); break;
+        case Kind::PHRASE: addPhrase(level, unit, scope); break;
         case Kind::WORD: case Kind::PREFIX: case Kind::FUZZY:
-          addWord(level, unit);
+          addWord(level, unit, scope);
           break;
       }
     }
@@ -356,53 +367,55 @@ private:
 
   // ---- units ----
 
-  void addPhrase(Level& level, const Unit& unit) {
-    std::optional<Binding> binding;
-    if (!unit.head.empty()) binding = bindingOf(unit.name());
+  void addPhrase(Level& level, const Unit& unit, const Scope& scope) {
+    std::optional<Binding> named;
+    if (!unit.head.empty()) named = bindingOf(unit.name());
     if (unit.slopSuffix == Unit::Slop::MALFORMED) {
       warn("phrase_slop_malformed", "malformed phrase slop suffix consumed; exact slop 0 is used");
     } else if (unit.slopSuffix == Unit::Slop::CLAMPED) {
       warn("phrase_slop_clamped", "phrase slop overflow clamped to INT_MAX");
     }
-    if (binding && !unit.text.empty() && !takesValue(*binding, unit)) binding.reset();
-    if (unit.head.empty() || binding) {
-      add(level, unit.sign, {unit.text.empty() ? nullptr : phrase(over(binding), unit), isFilter(binding)});
-      return;
-    }
-    // The head is not a field for this value: it stays literal text, and the
-    // quoted value is an unfielded phrase (site:"foo bar" from a search box
-    // keeps its phrase-ness).  They are two clauses, but under AND they are one
-    // alternative beside '|'.
-    Lowered head{match(expFields, unit.head, opts.operator_)};
-    Lowered quote{unit.text.empty() ? nullptr : phrase(expFields, unit)};
-    bool joins = defaultAnd && unit.sign != Sign::PROHIBITED;
-    if (joins && level.pipe) {
-      add(level, unit.sign, both(head, quote));
-      return;
-    }
-    add(level, unit.sign, head);
-    add(level, Sign::NONE, quote);
-    level.tied = joins && quote.q != nullptr;
+    if (named && !unit.text.empty() && !reads(*named, unit.kind, unit.text)) named.reset();
+    auto phrase = [&]() -> Lowered {
+      if (unit.text.empty()) return {nullptr};
+      const Binding& binding = named ? *named : readerOf(scope, unit.kind, unit.text);
+      return {quoted(binding.fields, unit), binding.filter};
+    };
+    if (unit.head.empty() || named) add(level, unit.sign, phrase());
+    else addWithTextName(level, unit, scope, phrase);
   }
 
-  void addWord(Level& level, const Unit& unit) {
+  // name:"..." or name:( ... ) where the name is not a field, or not for this
+  // value: it stays literal text, and what follows is searched on its own
+  // (site:"foo bar" from a search box keeps its phrase-ness).  They are two
+  // clauses, but a sign covers both, and under AND they are one alternative
+  // beside '|'.
+  void addWithTextName(Level& level, const Unit& unit, const Scope& scope, auto&& value) {
+    Lowered head = match(readerOf(scope, Kind::WORD, unit.head), unit.head);
+    Lowered rest = value();
+    if (unit.sign != Sign::NONE || (defaultAnd && level.pipe)) {
+      add(level, unit.sign, both(head, rest));
+      return;
+    }
+    add(level, Sign::NONE, head);
+    add(level, Sign::NONE, rest);
+    level.tied = defaultAnd && rest.q != nullptr;
+  }
+
+  void addWord(Level& level, const Unit& unit, const Scope& scope) {
     // A head that searches nothing leaves the whole token as literal text, and so
-    // does a missing value, except in name:* (has a value).  '*' and '~' that the
-    // field cannot read are text too.
-    std::optional<Binding> binding;
+    // does a missing value, except in name:* (has a value).  A value that the
+    // field cannot read makes a plain word of all that is typed.
+    std::optional<Binding> named;
     Kind kind = unit.kind;
     std::string_view text = unit.token;
     if (!unit.head.empty() && !unit.text.empty()) {
-      binding = bindingOf(unit.name());
-      if (binding && exactOnly(*binding) && kind != Kind::WORD) {
-        warn("numeric_field_syntax",
-             fmt::format("field '{0}' requires exact-match syntax; wildcard '*' and fuzzy '~' do not "
-                         "apply - use {0}:value for an exact match", unit.name()));
-        binding.reset();
+      named = bindingOf(unit.name());
+      if (named && !reads(*named, kind, unit.text)) {
+        named.reset();
         kind = Kind::WORD;
-        text = api::build::arenaStr(arena, fmt::format("{}{}", text, unit.suffix));
+        if (!unit.suffix.empty()) text = api::build::arenaStr(arena, fmt::format("{}{}", text, unit.suffix));
       }
-      if (binding && !takesValue(*binding, unit)) binding.reset();
     } else if (!unit.head.empty() && unit.kind == Kind::PREFIX) {
       if (Lowered exists = hasValue(unit.name()); exists.q != nullptr) {
         add(level, unit.sign, exists);
@@ -410,40 +423,38 @@ private:
       }
     }
 
-    if (binding) text = unit.text;
+    if (named) text = unit.text;
     std::optional<int32_t> edits = unit.edits;
     if (kind == Kind::FUZZY && edits > 2) {
       warn("fuzzy_clamped",
            fmt::format("fuzzy edit distance {} clamped to the supported maximum of 2", *edits));
       edits = 2;
     }
-    const api::Query* q;
+    const Binding& binding = named ? *named : readerOf(scope, kind, text);
     if (kind == Kind::PREFIX) {
-      q = perField(over(binding), text, [&](const Field& f) {
+      add(level, unit.sign, {perField(binding.fields, text, [&](const Field& f) {
         api::PrefixQuery prefix;
         prefix.field = f.name;
         prefix.prefix = text;
         return prefix;
-      });
+      })});
     } else if (kind == Kind::FUZZY && edits != 0) {  // foo~0 is a plain word
-      q = perField(over(binding), text, [&](const Field& f) {
+      add(level, unit.sign, {perField(binding.fields, text, [&](const Field& f) {
         api::FuzzyQuery fuzzy;
         fuzzy.field = f.name;
         fuzzy.term = text;
         fuzzy.max_edits = edits;  // unset = AUTO by term length
         return fuzzy;
-      });
+      })});
     } else {
-      // a filter is one exact value, however many terms analysis makes of it
-      q = match(over(binding), text, isFilter(binding) ? api::Match_::Operator::AND : opts.operator_);
+      add(level, unit.sign, match(binding, text));
     }
-    add(level, unit.sign, {q, isFilter(binding)});
   }
 
   // Quoted text takes the natural arm per field type: a positional
   // PhraseQuery for analyzed TEXT; for unanalyzed STRING/ID the whole quoted
   // text is one exact term, so it is a plain Match.
-  const api::Query* phrase(std::span<const Field> fields, const Unit& unit) {
+  const api::Query* quoted(std::span<const Field> fields, const Unit& unit) {
     const api::Val* val = nullptr;
     return perField(fields, unit.text, [&](const Field& f) -> api::Query {
       if (f.type().type() == FieldType::Type::TEXT) {
@@ -464,9 +475,11 @@ private:
     });
   }
 
-  const api::Query* match(std::span<const Field> fields, std::string_view text, api::Match_::Operator op) {
+  // Words, or one exact value: a filter needs all the terms analysis makes of it.
+  Lowered match(const Binding& binding, std::string_view text) {
     const api::Val* val = value(text);
-    return perField(fields, text, [&](const Field& f) { return matchLeaf(f, val, op); });
+    auto op = binding.filter ? api::Match_::Operator::AND : opts.operator_;
+    return {perField(binding.fields, text, [&](const Field& f) { return matchLeaf(f, val, op); }), binding.filter};
   }
 
   api::Match matchLeaf(const Field& field, const api::Val* val, api::Match_::Operator op) {
@@ -506,12 +519,6 @@ private:
     std::ranges::copy(leaves, api::build::allocArray(bq.optional, leaves.size(), arena));
     return node(bq);
   }
-
-  std::span<const Field> over(const std::optional<Binding>& binding) const {
-    return binding ? binding->fields : std::span<const Field>(expFields);
-  }
-
-  static bool isFilter(const std::optional<Binding>& binding) { return binding && binding->filter; }
 
   static api::Query asQuery(api::Query q) { return q; }
   template <typename Arm>
@@ -575,16 +582,6 @@ private:
       if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
     }
     return small;
-  }
-
-  // What bindingOf() will answer.  Throwing is left to it, so that it happens in
-  // input order.
-  bool isField(std::string_view name) {
-    try {
-      return bindingOf(name).has_value();
-    } catch (const RequestError&) {
-      return false;
-    }
   }
 
   const Binding* ownName(std::string_view name) {
@@ -695,13 +692,28 @@ private:
     return binding.filter || std::ranges::any_of(binding.fields, [](const Field& f) { return exactOnly(f.type()); });
   }
 
-  // Whether the typed value can be matched.  One that no field can read degrades
-  // to text with a warning, keeping simple_query build lenient.
-  bool takesValue(const Binding& binding, const Unit& unit) {
-    if (std::ranges::none_of(binding.fields, [&](const Field& f) { return takes(f, unit.text); })) {
+  // What searches a unit without a name.  In name:( ... ) one that the name
+  // cannot read stays as it was typed, for what is around the group:
+  // year:(dune 1965) is the text dune and the year.
+  const Binding& readerOf(const Scope& scope, Kind kind, std::string_view text) {
+    const Scope* s = &scope;
+    while (s->outer && !reads(s->binding, kind, text)) s = s->outer;
+    return s->binding;
+  }
+
+  // Whether what a name searches can match a unit.  One that it cannot
+  // degrades to text with a warning, keeping simple_query build lenient.
+  bool reads(const Binding& binding, Kind kind, std::string_view text) {
+    if ((kind == Kind::PREFIX || kind == Kind::FUZZY) && exactOnly(binding)) {
+      warn("numeric_field_syntax",
+           fmt::format("field '{0}' requires exact-match syntax; wildcard '*' and fuzzy '~' do not "
+                       "apply - use {0}:value for an exact match", binding.name));
+      return false;
+    }
+    if (std::ranges::none_of(binding.fields, [&](const Field& f) { return takes(f, text); })) {
       warn("numeric_field_value",
            fmt::format("'{}' is not a valid {} value for field '{}'; treated as text",
-                       unit.text, literalTypeName(binding.fields[0].type().type()), unit.name()));
+                       text, literalTypeName(binding.fields[0].type().type()), binding.name));
       return false;
     }
     return true;

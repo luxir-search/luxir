@@ -50,11 +50,12 @@ struct SimpleQueryOptions {
 };
 
 // How deep the queries of a result can nest, whatever was typed.  A level of the
-// input is one BooleanQuery, or two where it combines runs of alternatives.  A
-// filter among these takes a third, but the level it comes from then takes only
-// one.  What is typed at the innermost level can take four: a name that is text
-// beside its phrase, the fields, a weight, and the leaf.
-inline constexpr int SIMPLE_QUERY_NESTING = 2 * SIMPLE_QUERY_LEVELS + 4;
+// input is one BooleanQuery, a second where it combines runs of alternatives, and
+// a third around a name that is text with the group after it.  A filter among
+// alternatives takes one more, but the level it comes from then takes only one.
+// What is typed at the innermost level can take four: a name that is text beside
+// its phrase, the fields, a weight, and the leaf.
+inline constexpr int SIMPLE_QUERY_NESTING = 3 * SIMPLE_QUERY_LEVELS + 4;
 
 struct SimpleQueryResult {
   // nullptr = no effective clauses (empty/all-operator input): match nothing.

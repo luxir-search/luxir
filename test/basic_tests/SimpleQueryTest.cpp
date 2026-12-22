@@ -216,6 +216,7 @@ TEST_F(SimpleQueryTest, qualifiersFilterAndSearch) {
   EXPECT_EQ((Scores{{"d1", 0.0f}, {"d3", 0.0f}}), run("kind:scifi"));
   EXPECT_EQ((Scores{{"d1", blade}, {"d3", 0.0f}}), run("blade | kind:scifi"));
   EXPECT_EQ((Scores{{"d1", 2 * blade}}), run("any:blade"));
+  EXPECT_EQ((Scores{{"d1", 2 * blade}}), run("any:(blade kind:(action | scifi))"));
   EXPECT_EQ((Scores{{"d1", 1.0f}, {"d2", 1.0f}, {"d3", 1.0f}}), run("has:*"));
   EXPECT_EQ(Scores{}, run("tag_s:scifi"));
   // An exact value: all terms of a word, the phrase of a quoted one.
@@ -264,7 +265,10 @@ TEST_F(SimpleQueryTest, alternativesBesideFilters) {
   check("+year:1965 | kind:book", Operator::OR, 0, [](const Has& d) { return d.year; });
   check("+dune | year:1965 herbert", Operator::AND, 0, [](const Has& d) { return (d.dune || d.year) && d.herbert; });
   // What only excludes values restricts as the values do.
-  check("dune (-kind:film)", Operator::OR, 0, [](const Has& d) { return d.dune && d.book; });
+  check("dune kind:(-film)", Operator::OR, 0, [](const Has& d) { return d.dune && d.book; });
+  // A sign or a '|' before a name that is text is for the whole group.
+  check("dune -nosuch:(messiah)", Operator::OR, 0, [](const Has& d) { return d.dune && !d.messiah; });
+  check("dune | nosuch:(messiah herbert)", Operator::AND, 0, [](const Has& d) { return d.dune; });
   // A filter has no vote of its own, but it can give the one of its alternatives.
   check("dune | messiah", Operator::OR, 2, [](const Has& d) { return d.dune && d.messiah; });
   check("dune | year:1965 | messiah", Operator::OR, 2, [](const Has& d) { return d.dune || d.year || d.messiah; });
@@ -424,26 +428,28 @@ TEST_F(SimpleQueryTest, exclusionHoldsBesideDeepAlternatives) {
 // The deepest input in the deepest place of a request: what is typed does not
 // draw on the nesting the request has left, and its own is bounded.
 TEST_F(SimpleQueryTest, deepestInputFitsTheDeepestRequest) {
-  std::string q = "nosuch:\"blade runner\" | running arnold";
-  for (int i = 0; i < SIMPLE_QUERY_LEVELS - 1; i++) q = "(" + q + ") | running arnold";
-  for (int around : {0, 127, 128}) {
-    auto req = localReq(helper.getSearchEngine());
-    auto& cur = req->collection("main").topDocs("q").withStats().matchedQueries(true);
-    cur.simpleQuery(q, {"title_un^2", "body_un"}).fields({"id"});
-    std::get<api::SimpleQuery>(cur.rawQuery().kind).operator_ = Operator::AND;
-    api::Query query = cur.rawQuery();
-    query.name = "typed";
-    for (int i = 0; i < around; i++) query = qb::boolean(cur.mr(), {qb::match(cur.mr(), "title_un", "man")}, {query});
-    cur.rawQuery() = query;
-    req->execute(false);
-    if (around == 128) {
-      EXPECT_TRUE(req->errorMsg().contains("nesting exceeds")) << req->errorMsg();
-      continue;
+  for (auto [before, after] : {std::pair{"(", ") | running arnold"}, {"running arnold | nosuch:(", ")"}}) {
+    std::string q = "nosuch:\"blade runner\" | running arnold";
+    for (int i = 0; i < SIMPLE_QUERY_LEVELS - 1; i++) q = before + q + after;
+    for (int around : {0, 127, 128}) {
+      auto req = localReq(helper.getSearchEngine());
+      auto& cur = req->collection("main").topDocs("q").withStats().matchedQueries(true);
+      cur.simpleQuery(q, {"title_un^2", "body_un"}).fields({"id"});
+      std::get<api::SimpleQuery>(cur.rawQuery().kind).operator_ = Operator::AND;
+      api::Query query = cur.rawQuery();
+      query.name = "typed";
+      for (int i = 0; i < around; i++) query = qb::boolean(cur.mr(), {qb::match(cur.mr(), "title_un", "man")}, {query});
+      cur.rawQuery() = query;
+      req->execute(false);
+      if (around == 128) {
+        EXPECT_TRUE(req->errorMsg().contains("nesting exceeds")) << req->errorMsg();
+        continue;
+      }
+      ASSERT_TRUE(req->ok()) << req->errorMsg();
+      EXPECT_FALSE(req->hasWarning("depth_clamped"));
+      EXPECT_EQ(1, req->getMatchCount("q"));
+      EXPECT_TRUE(hasId(req->getDocs(), "d2"));
     }
-    ASSERT_TRUE(req->ok()) << req->errorMsg();
-    EXPECT_FALSE(req->hasWarning("depth_clamped"));
-    EXPECT_EQ(1, req->getMatchCount("q"));
-    EXPECT_TRUE(hasId(req->getDocs(), "d2"));
   }
 }
 
