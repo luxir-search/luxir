@@ -591,7 +591,9 @@ public:
       double fraction = (double)std::max<int64_t>(0, expectedSpan)
           / std::max(1, maxDoc);
       Demand exposed = *this;
-      exposed.candidates = (int64_t)std::ceil(std::min(candidates, (int64_t)maxDoc) * fraction);
+      // The product can come out just above the span and round up past it.
+      exposed.candidates = std::min((int64_t)std::ceil(std::min(candidates, (int64_t)maxDoc) * fraction),
+                                    std::max<int64_t>(0, expectedSpan));
       exposed.span = std::min(span, expectedSpan);
       if (expectedCandidates >= 0) exposed.expectedCandidates = expectedCandidates * fraction;
       exposed.sparedWork = sparedWork * fraction;
