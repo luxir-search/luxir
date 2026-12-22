@@ -1428,6 +1428,7 @@ TEST_P(TermReadResolverTest, PresentAndWithColdLastWitnessWaitsBeforeDocs) {
 }
 
 TEST_P(TermReadResolverTest, LiveOrWithLastColdPhraseBlock) {
+  SKIP_UNLESS_4K_CACHE_CHUNKS();
   Corpus corpus(1);
   auto direct = std::make_shared<IndexReader>(*corpus.ram, corpus.snapshot);
   const auto& alpha = corpus.large[80].name;

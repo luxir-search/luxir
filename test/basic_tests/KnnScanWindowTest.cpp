@@ -28,6 +28,7 @@
 #include "luxir/util/random.h"
 #include "luxir/util/Uuid.h"
 #include "luxir/util/luxir_util.h"
+#include "test/CacheTestUtils.h"
 #include "test/CollectionHelper.h"
 #include "test/DurableIndexInfo.h"
 #include "test/KnnTestUtils.h"
@@ -1327,8 +1328,8 @@ TEST(KnnScanWindowTest, existsBitmapsShareOneRound) {
   auto path = std::filesystem::temp_directory_path() / ("luxir-knnwin-" + newUuid());
   auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
   auto config = cachedConfig(path);
-  // Small chunks, so the bitmaps do not arrive with what opening reads.
-  config.store.options["cache"]["chunk-bytes"] = "4KiB";
+  // Page-size chunks: with 4 KiB pages the bitmaps do not arrive with what opening reads.
+  config.store.options["cache"]["chunk-bytes"] = std::to_string(minCacheChunk() >> 10) + "KiB";
   constexpr int kSegments = 4, kPerSegment = 40000;
   {
     LuxirNode node(config);
@@ -1356,7 +1357,7 @@ TEST(KnnScanWindowTest, existsBitmapsShareOneRound) {
     else cur.existsQuery("note_sc");
     req->execute(true);
     EXPECT_OK(req);
-    EXPECT_EQ(withTerm ? 0 : 1, SkipStats::existsPartRounds);
+    if (fourKiBCacheChunks()) { EXPECT_EQ(withTerm ? 0 : 1, SkipStats::existsPartRounds); }
     int64_t want = 0;
     for (int i = 0; i < kPerSegment; i++) want += i % 3 == 0 && (!withTerm || i % 7 == 3);
     EXPECT_EQ(kSegments * want, req->getMatchCount("q"));

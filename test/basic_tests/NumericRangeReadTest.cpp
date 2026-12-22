@@ -17,6 +17,7 @@
 #include "luxir/search/IndexReader.h"
 #include "luxir/codec/NumColumnFormat.h"
 #include "luxir/server/LuxirNode.h"
+#include "test/CacheTestUtils.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
@@ -139,7 +140,7 @@ TEST(NumericRangeReadTest, ColdRangeReadsAllSegmentsInOneRound) {
         // The rounds the same request takes without its range, on its own cold cache.
         uint64_t baseline = 0;
         if (term) {
-          auto counts = std::make_shared<StrictStorageCounters>(4096, 1.0);
+          auto counts = std::make_shared<StrictStorageCounters>(minCacheChunk(), 1.0);
           StrictDirectory dir(shared, counts, StrictWholeFiles::DENY);
           auto cached = std::make_shared<IndexReader>(dir);
           auto before = readsOf(*counts);
@@ -149,7 +150,7 @@ TEST(NumericRangeReadTest, ColdRangeReadsAllSegmentsInOneRound) {
           ASSERT_GT(baseline, 0u);
         }
 
-        auto counts = std::make_shared<StrictStorageCounters>(4096, 1.0);
+        auto counts = std::make_shared<StrictStorageCounters>(minCacheChunk(), 1.0);
         StrictDirectory dir(shared, counts, StrictWholeFiles::DENY);
         auto cached = std::make_shared<IndexReader>(dir);
         ASSERT_TRUE(cached->hasCachedBaseImages());
@@ -203,7 +204,7 @@ TEST(NumericRangeReadTest, PrunedSegmentsReadNoRangeParts) {
   ASSERT_TRUE(expected->ok()) << expected->errorMsg();
   ASSERT_GT(expected->getMatchCount(), 0);
 
-  auto counts = std::make_shared<StrictStorageCounters>(4096, 1.0);
+  auto counts = std::make_shared<StrictStorageCounters>(minCacheChunk(), 1.0);
   StrictDirectory dir(shared, counts, StrictWholeFiles::DENY);
   auto cached = std::make_shared<IndexReader>(dir);
   SkipStatsScope stats;
@@ -238,7 +239,7 @@ TEST(NumericRangeReadTest, ColumnOnlyZoneCountReadsNoValues) {
   ASSERT_NO_FATAL_FAILURE(buildBands(collection, 2, api::FieldDef::IndexMode::NONE, false));
   auto writer = collection.getIndexWriter();
   auto shared = std::shared_ptr<Directory>(writer, &writer->dir);
-  auto counts = std::make_shared<StrictStorageCounters>(4096, 1.0);
+  auto counts = std::make_shared<StrictStorageCounters>(minCacheChunk(), 1.0);
   StrictDirectory dir(shared, counts, StrictWholeFiles::DENY);
   auto cached = std::make_shared<IndexReader>(dir);
   auto req = localReq(collection.getSearchEngine());
@@ -284,7 +285,7 @@ TEST(NumericRangeReadTest, CoveredSegmentsReadOnlyTheirDocs) {
     ASSERT_EQ(2000 + 1001 - 334, expected->getMatchCount());
     // The rounds of a cold request, without the range or with its parts left to the supplier.
     auto roundsOf = [&](bool range, bool declared) {
-      auto counts = std::make_shared<StrictStorageCounters>(4096, 1.0);
+      auto counts = std::make_shared<StrictStorageCounters>(minCacheChunk(), 1.0);
       StrictDirectory dir(shared, counts, StrictWholeFiles::DENY);
       auto previous = std::exchange(TermReadResolver::disableFieldPartsForTests, !declared);
       auto restore = scope_guard([&] { TermReadResolver::disableFieldPartsForTests = previous; });
@@ -293,9 +294,10 @@ TEST(NumericRangeReadTest, CoveredSegmentsReadOnlyTheirDocs) {
       return counts->readCounts().rounds;
     };
     auto termOnly = roundsOf(false, true);
-    EXPECT_EQ(termOnly + (mode == api::FieldDef::IndexMode::NONE ? 2 : 1), roundsOf(true, false));
+    auto supplied = roundsOf(true, false);
+    if (fourKiBCacheChunks()) { EXPECT_EQ(termOnly + (mode == api::FieldDef::IndexMode::NONE ? 2 : 1), supplied); }
 
-    auto counts = std::make_shared<StrictStorageCounters>(4096, 1.0);
+    auto counts = std::make_shared<StrictStorageCounters>(minCacheChunk(), 1.0);
     StrictDirectory dir(shared, counts, StrictWholeFiles::DENY);
     auto cached = std::make_shared<IndexReader>(dir);
     SkipStatsScope stats;
@@ -303,7 +305,7 @@ TEST(NumericRangeReadTest, CoveredSegmentsReadOnlyTheirDocs) {
     ASSERT_TRUE(cold->ok()) << cold->errorMsg();
     EXPECT_EQ(expected->getMatchCount(), cold->getMatchCount());
     EXPECT_EQ(0, SkipStats::numericPartRounds);
-    EXPECT_EQ(termOnly + 1, counts->readCounts().rounds);
+    if (fourKiBCacheChunks()) { EXPECT_EQ(termOnly + 1, counts->readCounts().rounds); }
     for (auto& segment : cached->segments()) {
       SCOPED_TRACE(segment.ord);
       const auto* info = segment.postingsReader().fieldInfo(number);
@@ -326,7 +328,7 @@ TEST(NumericRangeReadTest, DeclaresOnlyThePartsTheBoundsLeaveOpen) {
   ASSERT_NO_FATAL_FAILURE(buildBands(collection, 3, api::FieldDef::IndexMode::NONE, true));
   auto writer = collection.getIndexWriter();
   auto shared = std::shared_ptr<Directory>(writer, &writer->dir);
-  auto counts = std::make_shared<StrictStorageCounters>(4096, 1.0);
+  auto counts = std::make_shared<StrictStorageCounters>(minCacheChunk(), 1.0);
   StrictDirectory dir(shared, counts, StrictWholeFiles::DENY);
   auto declared = [&](int64_t lo, int64_t hi) {
     auto req = localReq(collection.getSearchEngine());

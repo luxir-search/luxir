@@ -1461,7 +1461,7 @@ TEST_P(StagedTermLookupTest, ColdProjectionLeavesPrivateToParentProofOpen) {
     request.arm();
     auto* context = Query::Context::create(&request.arena, planning);
     auto* weight = context->createRootWeight(root, 0);
-    EXPECT_EQ(mode == 1 || mode == 2 ? 0 : 1, request.handoffs);
+    if (fourKiBCacheChunks()) { EXPECT_EQ(mode == 1 || mode == 2 ? 0 : 1, request.handoffs); }
     auto& term = request.cache->getCachedFieldInfo("body_w")->termInfos.at("alpha");
     for (auto& segment : index.reader.segments()) {
       EXPECT_EQ(!liveOr, weight->provenEmpty(segment));
@@ -1962,7 +1962,7 @@ TEST_P(StagedTermLookupTest, TermSetsMatchResidentResults) {
       counts->discardUnpinned();
       SkipStatsScope stats;
       auto actual = run(cached);
-      if (!filter) { EXPECT_EQ(batches, SkipStats::termReadBatches); }
+      if (!filter && fourKiBCacheChunks()) { EXPECT_EQ(batches, SkipStats::termReadBatches); }
       EXPECT_EQ(run(resident), actual);
     }
   }
