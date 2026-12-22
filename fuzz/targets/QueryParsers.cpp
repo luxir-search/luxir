@@ -35,10 +35,10 @@ Schema* fuzzSchema() {
 }  // namespace
 
 LUXIR_FUZZ_TARGET(simple_query) {
-  static const std::vector<std::string_view> fields{"title", "body"};
+  static const std::vector<api::WeightedField> fields{{"title", 2.0f}, {"body", {}}};
   std::pmr::monotonic_buffer_resource arena;
   SimpleQueryOptions options(CoerceContext{});
-  options.fields = std::span<const std::string_view>(fields.data(), fields.size());
+  options.fields = fields;
   options.schema = fuzzSchema();
   (void)parseSimpleQuery(luxir::fuzz::text(data, size), options, arena);
 }

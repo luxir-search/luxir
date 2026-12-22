@@ -5,9 +5,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <format>
 #include <memory>
 #include <map>
+#include <span>
+#include <stdexcept>
 #include <vector>
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_node_map.hpp>
@@ -164,5 +167,46 @@ public:
     return *found->second;
   }
 };
+
+struct ResolvedWeightedField {
+  std::string_view name;  // the spelling that led to the target first
+  const ResolvedFieldHandle* target;
+  float weight = 1.0f;
+
+  FieldType& type() const { return *target->fieldType; }
+};
+
+// The weighted fields of `query`, one per physical target. One named twice
+// keeps its first place and its largest weight. resolve(name, add) calls
+// add(spelling, target) for each target of one entry; add returns how many
+// distinct targets there are so far.
+template <typename Resolve>
+std::vector<ResolvedWeightedField> resolveWeightedFields(
+    std::span<const api::WeightedField> requested, std::string_view query, Resolve&& resolve) {
+  for (const auto& field : requested) {
+    if (field.field.empty()) throw std::runtime_error(std::format("{}: empty field name", query));
+    float weight = field.weight.value_or(1.0f);
+    if (!std::isfinite(weight) || weight <= 0.0f) {
+      throw std::runtime_error(std::format(
+          "{}: weight of field '{}' must be finite and > 0 (got {})", query, field.field, weight));
+    }
+  }
+  std::vector<ResolvedWeightedField> resolved;
+  boost::unordered_flat_map<std::string_view, size_t, PackedTermHash, PackedTermEqual> seen;
+  for (const auto& field : requested) {
+    float weight = field.weight.value_or(1.0f);
+    resolve(field.field, [&](std::string_view name, const ResolvedFieldHandle& target) {
+      auto [entry, inserted] = seen.try_emplace(target.physicalName, resolved.size());
+      if (inserted) {
+        resolved.push_back({name, &target, weight});
+      } else {
+        auto& first = resolved[entry->second];
+        first.weight = std::max(first.weight, weight);
+      }
+      return resolved.size();
+    });
+  }
+  return resolved;
+}
 
 } // namespace luxir

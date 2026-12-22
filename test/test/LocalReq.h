@@ -4,6 +4,7 @@
 #pragma once
 
 #include "TestUtils.h"
+#include "luxir/api/weighted_field.h"
 #include "luxir/search/SearchRequest.h"
 #include "luxir/search/SearchEngine.h"
 
@@ -637,9 +638,11 @@ inline OpCursor& OpCursor::simpleQuery(std::string_view q, std::initializer_list
   auto& s = getOrCreateQuery().kind.emplace<luxir::api::SimpleQuery>();
   s.q = build::arenaStr(req_->mr, q);
   auto* arr = build::allocArray(s.fields, fieldNames.size(), req_->mr);
-  size_t i = 0;
   for (const auto& f : fieldNames) {
-    arr[i++] = build::arenaStr(req_->mr, f);
+    [[maybe_unused]] bool valid =  // name or name^weight
+        luxir::api::splitWeightedField(build::arenaStr(req_->mr, f), arr->field, arr->weight);
+    assert(valid);
+    arr++;
   }
   return *this;
 }

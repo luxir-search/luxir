@@ -3148,7 +3148,7 @@ Forgiving end-user query for raw search-box input. Malformed query text degrades
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
 | <a id="field-luxir.simplequery.q"></a>[`q`](#field-luxir.simplequery.q) | 1 | `string` | singular | the raw user input |
-| <a id="field-luxir.simplequery.fields"></a>[`fields`](#field-luxir.simplequery.fields) | 2 | `string` | repeated | The fields unfielded (bare) terms search; scores sum across fields. Required and non-empty. Invalid request parameters can cause errors even though malformed q text is tolerated. |
+| <a id="field-luxir.simplequery.fields"></a>[`fields`](#field-luxir.simplequery.fields) | 2 | [`WeightedField`](#message-luxir.weightedfield) | repeated | The fields unfielded (bare) terms search; scores sum across fields, each multiplied by its field's weight. A field typed as field:value has weight 1. Duplicate physical targets keep the first place and the largest weight. Required and non-empty, without patterns. Invalid request parameters can cause errors even though malformed q text is tolerated. |
 | <a id="field-luxir.simplequery.operator"></a>[`operator`](#field-luxir.simplequery.operator) | 3 | [`Match.Operator`](#enum-luxir.match.operator) | singular | How adjacent clauses combine. Unset = OR (any clause may match). |
 | <a id="field-luxir.simplequery.min_match"></a>[`min_match`](#field-luxir.simplequery.min_match) | 4 | `int32` | singular | Minimum number of top-level optional clauses that must match (mirrors BooleanQuery.min\_match). Silently inapplicable when the parsed top level cannot honor it (a single clause, required clauses from + or the AND operator). |
 | <a id="field-luxir.simplequery.allowed_fields"></a>[`allowed_fields`](#field-luxir.simplequery.allowed_fields) | 5 | `string` | repeated | Narrows which field names the field:value syntax may reach. Empty = every queryable schema field. It can only narrow that set - listing a name the schema cannot query does not make it work. A field: token outside the allowed set is literal text, never an error. |
@@ -3706,7 +3706,7 @@ A nonfatal degradation reported by the query parser or engine. Documented defaul
 
 ### luxir.WeightedField
 
-One search field and its weight. TEXT weights scale term frequency and length in COMBINED; all other weights multiply the field's score. JSON also accepts a bare field name or "name^weight" as shorthand.
+One search field and its weight. TEXT weights scale term frequency and length in COMBINED multi\_match; all other weights multiply the field's score. JSON also accepts a bare field name or "name^weight" as shorthand.
 
 [Source](../../protos/luxir_types.proto)
 

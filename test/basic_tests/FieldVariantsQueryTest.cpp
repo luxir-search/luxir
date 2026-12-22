@@ -491,6 +491,13 @@ TEST_F(FieldVariantsQueryTest, simpleQueryDeduplicatesAliasesAndRestrictsExactTa
   ASSERT_NE(nullptr, std::get_if<api::Match>(&top.query->kind));
   EXPECT_EQ("author", std::get<api::Match>(top.query->kind).field);
 
+  auto weighted = run(R"({"query":{"simple_query":{"q":"Le","fields":["author","title","author__self^3"]}},"fields":["id"],"limit":-1})");
+  EXPECT_EQ((std::vector<std::string>{"a", "c", "d"}), ids(*weighted));
+  const auto& weightedTop = std::get<api::TopDocs>(weighted->rawRequest().ops.at("q")->kind);
+  std::string tree;
+  ASSERT_TRUE(api::write_json(*weightedTop.query, tree));
+  EXPECT_EQ(R"({"boolean":{"optional":[{"boost":{"query":{"match":{"field":"author","val":"Le"}},"boost":3}},{"match":{"field":"title","val":"Le"}}]}})", tree);
+
   auto allowed = run(R"({"query":{"simple_query":{"q":"author__self:Le","fields":["title"],"allowed_fields":["author"]}},"fields":["id"],"limit":-1})");
   EXPECT_EQ((std::vector<std::string>{"a", "c", "d"}), ids(*allowed));
   EXPECT_FALSE(allowed->hasWarning("field_narrowed"));

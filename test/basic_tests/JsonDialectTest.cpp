@@ -962,6 +962,11 @@ TEST(JsonDialect, MultiMatchWeightedFields) {
   EXPECT_FLOAT_EQ(2.0f, *match.fields[0].weight);
   EXPECT_FALSE(match.fields[1].weight);
 
+  P::Query simple;
+  ASSERT_TRUE(P::read_json(simple, R"({"simple_query":{"q":"dune","fields":["title_t^2","body_t"]}})", mr));
+  EXPECT_EQ(2.0f, std::get<P::SimpleQuery>(simple.kind).fields[0].weight);
+  EXPECT_EQ("body_t", std::get<P::SimpleQuery>(simple.kind).fields[1].field);
+
   P::WeightedField root;
   ASSERT_TRUE(P::read_json(root, R"("title_t^2")", mr));
   EXPECT_EQ("title_t", root.field);

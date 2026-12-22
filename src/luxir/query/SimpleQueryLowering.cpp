@@ -22,10 +22,7 @@ class SimpleQueryLowering {
   using Kind = Unit::Kind;
   using Sign = Unit::Sign;
 
-  struct Field {
-    std::string_view name;
-    FieldType* type;
-  };
+  using Field = ResolvedWeightedField;
 
   struct Clause {
     const api::Query* q;
@@ -59,8 +56,7 @@ public:
     assert(!opts.fields.empty());
     assert(opts.schema != nullptr);
     if (!opts.fieldResolver) localFields.emplace(*opts.schema);
-    std::vector<std::string_view> physicalNames;
-    for (std::string_view f : opts.fields) {
+    expFields = resolveWeightedFields(opts.fields, "simple_query", [&](std::string_view f, auto&& add) {
       const ResolvedFieldHandle* target;
       try {
         target = &resolver().resolve(f, OpClass::SEARCH);
@@ -74,10 +70,8 @@ public:
         throw std::runtime_error(fmt::format(
             "simple_query 'fields' entry '{}' is not a queryable text/string/id field", f));
       }
-      if (std::ranges::contains(physicalNames, target->physicalName)) continue;
-      physicalNames.push_back(target->physicalName);
-      expFields.push_back({f, target->fieldType});
-    }
+      add(f, *target);
+    });
   }
 
   SimpleQueryResult run(std::string_view q) {
@@ -250,7 +244,7 @@ private:
     std::string_view text = unit.token;
     if (!unit.head.empty() && !unit.text.empty()) {
       field = searchField(unit.name());
-      if (field && exactOnly(*field->type) && kind != Kind::WORD) {
+      if (field && exactOnly(field->type()) && kind != Kind::WORD) {
         warn("numeric_field_syntax",
              fmt::format("field '{0}' requires exact-match syntax; wildcard '*' and fuzzy '~' do not "
                          "apply - use {0}:value for an exact match", field->name));
@@ -298,7 +292,7 @@ private:
   const api::Query* phrase(std::span<const Field> fields, const Unit& unit) {
     const api::Val* val = nullptr;
     return perField(fields, [&](const Field& f) -> api::Query {
-      if (f.type->type() == FieldType::Type::TEXT) {
+      if (f.type().type() == FieldType::Type::TEXT) {
         api::PhraseQuery phrase;
         phrase.field = f.name;
         phrase.text = unit.text;
@@ -327,7 +321,7 @@ private:
     match.val = val;
     // the operator shapes analyzed multi-term combination; unanalyzed
     // STRING/ID matches are single terms, so it would be echo noise there
-    if (field.type->type() == FieldType::Type::TEXT) {
+    if (field.type().type() == FieldType::Type::TEXT) {
       match.operator_ = opts.operator_;
       match.analyzer = opts.analyzer;
     }
@@ -341,10 +335,18 @@ private:
   // a max-scoring dismax alternative is a future engine question).
   template <typename Make>
   const api::Query* perField(std::span<const Field> fields, Make&& make) {
-    if (fields.size() == 1) return node(make(fields[0]));
+    auto weighted = [&](const Field& f) {
+      api::Query leaf = asQuery(make(f));
+      if (f.weight == 1.0f) return leaf;
+      api::BoostQuery boost;
+      boost.query = node(leaf);
+      boost.boost = f.weight;
+      return asQuery(boost);
+    };
+    if (fields.size() == 1) return node(weighted(fields[0]));
     api::BooleanQuery bq;
     auto* leaf = api::build::allocArray(bq.optional, fields.size(), arena);
-    for (const Field& f : fields) *leaf++ = asQuery(make(f));
+    for (const Field& f : fields) *leaf++ = weighted(f);
     return node(bq);
   }
 
@@ -428,7 +430,7 @@ private:
   std::optional<Field> searchField(std::string_view name) {
     auto* target = queryableFor(name);
     if (!target || narrowed(name, *target)) return std::nullopt;
-    return Field{name, target->fieldType};
+    return Field{name, target};
   }
 
   bool existsField(std::string_view name) {
@@ -462,10 +464,10 @@ private:
   // Whether the field can match this value.  One it cannot read degrades to
   // text with a warning, keeping simple_query build lenient.
   bool takesValue(const Field& field, std::string_view text) {
-    if (!exactOnly(*field.type) || coercible(*field.type, text)) return true;
+    if (!exactOnly(field.type()) || coercible(field.type(), text)) return true;
     warn("numeric_field_value",
          fmt::format("'{}' is not a valid {} value for field '{}'; treated as text",
-                     text, literalTypeName(field.type->type()), field.name));
+                     text, literalTypeName(field.type().type()), field.name));
     return false;
   }
 

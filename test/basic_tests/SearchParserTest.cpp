@@ -54,7 +54,7 @@ protected:
   }
 
   Query* parseSimple(std::string_view text) {
-    std::string_view fields[] = {"body_w"};
+    api::WeightedField fields[] = {{"body_w", {}}};
     api::Query node;
     auto& simple = node.kind.emplace<api::SimpleQuery>();
     simple.q = text;

@@ -544,8 +544,8 @@ TEST_F(MultiMatchQueryTest, dateGroupsKeepRangeSemantics) {
   int64_t now = *parseDateToEpochMillis("2024-06-25T10:30:45.123Z");
   QueryBuilder builder(parsePool, *schema, CoerceContext{now});
   ParseView view(*schema);
-  QueryBuilder::WeightedField fields[] = {{"when_dt", 2.0f}};
-  auto resolved = builder.resolveWeightedFields(fields, view);
+  api::WeightedField fields[] = {{"when_dt", 2.0f}};
+  auto resolved = builder.multiMatchFields(fields, view);
   for (auto text : {"2024-06", "NOW", "NOW/DAY"}) {
     auto* expected = builder.createMatchQuery("when_dt", text, QueryBuilder::Operator::OR, 0, 2.0f);
     for (auto* actual : {builder.createMultiMatchCombined(resolved, text, QueryBuilder::Operator::OR, 0),

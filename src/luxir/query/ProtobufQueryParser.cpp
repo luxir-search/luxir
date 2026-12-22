@@ -734,22 +734,9 @@ luxir::Query* ProtobufQueryParser::parseMultiMatch(const luxir::api::MultiMatchQ
   if (query.fields.empty()) {
     throw std::runtime_error("multi_match requires a non-empty 'fields' list");
   }
-  std::vector<QueryBuilder::WeightedField> fields;
-  for (const auto& field : query.fields) {
-    float weight = field.weight.value_or(1.0f);
-    if (field.field.empty()) {
-      throw std::runtime_error("multi_match: empty field name");
-    }
-    if (!std::isfinite(weight) || weight <= 0.0f) {
-      throw std::runtime_error(std::format(
-          "multi_match: weight of field '{}' must be finite and > 0 (got {})",
-          field.field, weight));
-    }
-    fields.push_back({field.field, weight});
-  }
   QueryBuilder builder(
       pool, schema, context.coerceContext, context.opName, context.warnings, &context.fields, context.view.get());
-  auto resolved = builder.resolveWeightedFields(fields, context.view);
+  auto resolved = builder.multiMatchFields(query.fields, context.view);
   auto op = builderOperator(query.operator_);
   switch (query.mode) {
     case Mode::COMBINED: {

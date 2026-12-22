@@ -13,6 +13,7 @@
 #include <memory_resource>
 #include <string>
 
+#include "luxir/api/weighted_field.h"
 #include "luxir/query/SimpleQueryLowering.h"
 #include "luxir/schema/Schema.h"
 
@@ -27,7 +28,7 @@ class SimpleQueryParserTest : public LuxirTest {
 public:
   std::pmr::monotonic_buffer_resource arena;
   std::shared_ptr<Schema> schema = Schema::createDefaultSchema();
-  std::vector<std::string_view> fields{"body"};
+  std::vector<std::string_view> fields{"body"};  // name or name^weight
   std::vector<std::string_view> allowed;  // empty = every queryable field
   Operator op = Operator::OPERATOR_UNSPECIFIED;
   int32_t minMatch = 0;
@@ -46,7 +47,11 @@ public:
 
   SimpleQueryResult parse(std::string_view q) {
     SimpleQueryOptions opts(CoerceContext{});
-    opts.fields = std::span<const std::string_view>(fields.data(), fields.size());
+    std::vector<api::WeightedField> weighted(fields.size());
+    for (size_t i = 0; i < fields.size(); i++) {
+      EXPECT_TRUE(api::splitWeightedField(fields[i], weighted[i].field, weighted[i].weight)) << fields[i];
+    }
+    opts.fields = weighted;
     opts.schema = schema.get();
     opts.allowed_fields = std::span<const std::string_view>(allowed.data(), allowed.size());
     opts.operator_ = op;
@@ -76,7 +81,8 @@ public:
     return false;
   }
 
-  // The tree in the input's own notation: +required, optional, -prohibited.
+  // The tree in the input's own notation: +required, optional, -prohibited,
+  // and leaf^boost.
   static std::string show(const api::Query* q) {
     if (q == nullptr) return "nothing";
     if (std::holds_alternative<bool>(q->kind)) return "*:*";
@@ -87,6 +93,7 @@ public:
     if (const auto* f = std::get_if<api::FuzzyQuery>(&q->kind)) {
       return fmt::format("{}:{}~{}", f->field, f->term, f->max_edits ? std::to_string(*f->max_edits) : "");
     }
+    if (const auto* b = std::get_if<api::BoostQuery>(&q->kind)) return fmt::format("{}^{}", show(&*b->query), *b->boost);
     const auto& b = asBool(*q);
     std::string clauses;
     for (const auto& c : b.required) clauses += " +" + show(&c);
@@ -397,6 +404,27 @@ TEST_F(SimpleQueryParserTest, multiFieldExpansionSums) {
   EXPECT_EQ("title", asMatch(b.optional[0]).field);
   EXPECT_EQ("body", asMatch(b.optional[1]).field);
   EXPECT_EQ("foo", matchVal(b.optional[0]));
+}
+
+TEST_F(SimpleQueryParserTest, weightBoostsItsField) {
+  fields = {"title^3", "status^1", "body"};
+  EXPECT_EQ("(title:foo^3 status:foo body:foo)", show(parse("foo").root));
+  EXPECT_EQ("(title:foo*^3 status:foo* body:foo*)", show(parse("foo*").root));
+  EXPECT_EQ("(title:foo~1^3 status:foo~1 body:foo~1)", show(parse("foo~1").root));
+  EXPECT_EQ("(title:\"foo bar\"~2^3 status:foo bar body:\"foo bar\"~2)", show(parse("\"foo bar\"~2").root));
+  // It belongs to the list, not to the name.
+  EXPECT_EQ("title:foo", show(parse("title:foo").root));
+
+  fields = {"title^0.5"};
+  EXPECT_EQ("title:foo^0.5", show(parse("foo").root));
+  // A field named twice keeps its place and the largest weight.
+  fields = {"title", "body^2", "title^3", "body"};
+  EXPECT_EQ("(title:foo^3 body:foo^2)", show(parse("foo").root));
+
+  for (auto bad : {"title^0", "title^-1", "title^inf", "title^nan"}) {
+    fields = {"body", bad};
+    EXPECT_THROW(parse("foo"), std::runtime_error) << bad;
+  }
 }
 
 TEST_F(SimpleQueryParserTest, fieldedTerm) {

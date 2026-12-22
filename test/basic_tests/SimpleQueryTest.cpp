@@ -268,6 +268,8 @@ TEST_F(SimpleQueryTest, envelopeErrors) {
   expectError({}, "non-empty 'fields'");
   expectError({"popularity_i"}, "simple_query fields is not supported on int field");   // numeric column field
   expectError({"zzz_no_such"}, "not a queryable");    // unresolvable name
+  expectError({"title_*"}, "not a queryable");        // no patterns
+  expectError({"title_un^0"}, "simple_query: weight of field 'title_un' must be finite and > 0 (got 0)");
 }
 
 TEST_F(SimpleQueryTest, emptyStringMatchesNothing) {
@@ -324,7 +326,7 @@ TEST_F(SimpleQueryTest, deepestInputFitsTheDeepestRequest) {
   for (int around : {0, 127, 128}) {
     auto req = localReq(helper.getSearchEngine());
     auto& cur = req->collection("main").topDocs("q").withStats().matchedQueries(true);
-    cur.simpleQuery(q, {"title_un", "body_un"}).fields({"id"});
+    cur.simpleQuery(q, {"title_un^2", "body_un"}).fields({"id"});
     std::get<api::SimpleQuery>(cur.rawQuery().kind).operator_ = Operator::AND;
     api::Query query = cur.rawQuery();
     query.name = "typed";
@@ -462,8 +464,10 @@ protected:
         EXPECT_EQ(0, actual.work.at("expansions"));
         if (countLimit == 0) { EXPECT_FALSE(actual.routes.empty()); }
         // An exact count normally runs beside a ranking that still skips. A
-        // conjunction of field groups counts and ranks in one full pass.
-        if (countLimit == 0 || op != Operator::AND || fields.size() == 1) {
+        // conjunction of field groups, and a union with a boosted term, count
+        // and rank in one full pass.
+        bool weighted = std::ranges::any_of(fields, [](const auto& f) { return f.contains('^'); });
+        if (countLimit == 0 || fields.size() == 1 || (op != Operator::AND && !weighted)) {
           Run exhaustive = run(simple, filtered, countLimit, -1);
           EXPECT_LT(2 * actual.blocks(), exhaustive.blocks());
         }
@@ -487,6 +491,18 @@ protected:
     });
     check("common shared", {"title_w", "body_w"}, Operator::AND, [&](auto& mr) {
       return qb::boolean(mr, {overFields(mr, "common"), overFields(mr, "shared")});
+    });
+    // A weighted field is the same leaf with a boost.
+    auto overWeighted = [](std::pmr::memory_resource& mr, std::string_view word) {
+      return qb::boolean(mr, {}, {qb::boost(mr, qb::match(mr, "title_w", word), 3.0f), qb::match(mr, "body_w", word)});
+    };
+    check("common", {"body_w^3"}, OR,
+          [](auto& mr) { return qb::boost(mr, qb::match(mr, "body_w", "common"), 3.0f); });
+    check("common shared", {"title_w^3", "body_w^1"}, OR, [&](auto& mr) {
+      return qb::boolean(mr, {}, {overWeighted(mr, "common"), overWeighted(mr, "shared")});
+    });
+    check("common shared", {"title_w^3", "body_w"}, Operator::AND, [&](auto& mr) {
+      return qb::boolean(mr, {overWeighted(mr, "common"), overWeighted(mr, "shared")});
     });
   }
 };

@@ -618,11 +618,13 @@ TEST_F(ExprParserTest, functionBooleanAndLists) {
   EXPECT_EQ(1, bq->min_match);
 
   const auto* sq = std::get_if<api::SimpleQuery>(
-      &parse("simple_query(dune messiah, fields=[title, body], operator=AND)")->kind);
+      &parse("simple_query(dune messiah, fields=[title^3, body], operator=AND)")->kind);
   ASSERT_NE(nullptr, sq);
   EXPECT_EQ("dune messiah", sq->q);
   ASSERT_EQ(2u, sq->fields.size());
-  EXPECT_EQ("title", sq->fields[0]);
+  EXPECT_EQ("title", sq->fields[0].field);
+  EXPECT_EQ(3.0f, sq->fields[0].weight);
+  EXPECT_FALSE(sq->fields[1].weight);
   EXPECT_EQ(Operator::AND, sq->operator_);
 }
 

@@ -1720,7 +1720,7 @@ struct RescoreQuery {
 struct SimpleQuery {
   using Operator = luxir::api::Match_::Operator;
   std::string_view q;
-  std::span<const std::string_view> fields;
+  std::span<const WeightedField> fields;
   std::span<const std::string_view> allowed_fields;
   std::string_view analyzer;
   Operator operator_ = Operator::OPERATOR_UNSPECIFIED;

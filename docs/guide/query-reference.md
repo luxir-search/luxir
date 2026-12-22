@@ -656,7 +656,7 @@ applies when the rescore is a non-scoring filter. In the expression form:
 {
   "simple_query": {
     "q": "dune | messiah -movie",
-    "fields": ["title_t","description_t"],
+    "fields": ["title_t^2","description_t"],
     "operator": "or",
     "min_match": 1,
     "allowed_fields": ["title_t","author_s"]
@@ -667,7 +667,7 @@ applies when the rescore is a non-scoring filter. In the expression form:
 | Field | Meaning |
 |---|---|
 | `q` | Raw user input. |
-| `fields` | Required non-empty fields for unfielded terms; scores add across fields. |
+| `fields` | Required non-empty fields for unfielded terms, each with an optional weight as in [Multi-match](#fields-and-weights); weights multiply a field's score, and scores add across fields. Names only, without `*` patterns. |
 | `operator` | Default adjacency: `or` (default) or `and`. |
 | `min_match` | Minimum top-level optional clauses when the parsed shape can apply it. |
 | `allowed_fields` | Optional allowlist for `field:value`; empty permits every queryable schema field. |
@@ -693,7 +693,9 @@ shows the intended search-box use.
 
 Expansion fields are resolved through `search` and deduplicated by physical
 identity: `author_name` and `author_name__self` from the
-[author example](documents.md#field-variants) produce one expansion.
+[author example](documents.md#field-variants) produce one expansion, with the
+larger of their weights. A weight applies to unfielded terms only: a typed
+`title_t:dune` has weight `1`.
 `allowed_fields` restricts exact resolved search targets; allowing one
 representation does not grant access to its siblings.
 

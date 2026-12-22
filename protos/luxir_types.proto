@@ -698,7 +698,7 @@ message Match {
 }
 
 // One search field and its weight. TEXT weights scale term frequency and
-// length in COMBINED; all other weights multiply the field's score.
+// length in COMBINED multi_match; all other weights multiply the field's score.
 // JSON also accepts a bare field name or "name^weight" as shorthand.
 message WeightedField {
   string field = 1;
@@ -1157,10 +1157,12 @@ message ExprQuery {
 message SimpleQuery {
   string q = 1;  // the raw user input
 
-  // The fields unfielded (bare) terms search; scores sum across fields.
-  // Required and non-empty. Invalid request parameters can cause errors even
-  // though malformed q text is tolerated.
-  repeated string fields = 2;
+  // The fields unfielded (bare) terms search; scores sum across fields, each
+  // multiplied by its field's weight. A field typed as field:value has weight
+  // 1. Duplicate physical targets keep the first place and the largest weight.
+  // Required and non-empty, without patterns. Invalid request parameters can
+  // cause errors even though malformed q text is tolerated.
+  repeated WeightedField fields = 2;
 
   // How adjacent clauses combine.  Unset = OR (any clause may match).
   Match.Operator operator = 3;

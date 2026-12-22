@@ -1126,18 +1126,8 @@ public:
                                 fuzzy);
   }
 
-  struct WeightedField {
-    std::string_view field;
-    float weight = 1.0f;
-  };
-
   // Wildcard lists include explicit selectors in this physical-target budget.
   static constexpr size_t MAX_PATTERN_FIELDS = 64;
-
-  struct ResolvedWeightedField {
-    const ResolvedFieldHandle* target;
-    float weight;
-  };
 
 private:
   // Multi-field searches omit only values that cannot coerce to this field.
@@ -1168,28 +1158,12 @@ private:
   }
 
 public:
-  // Expand selectors, resolve search bindings, and keep the largest weight
-  // per physical target. Sort before analysis so request order never matters.
-  std::span<ResolvedWeightedField> resolveWeightedFields(std::span<const WeightedField> requested, ParseView& view) {
+  // Expand selectors and resolve search bindings. Sort before analysis so
+  // request order never matters.
+  std::span<ResolvedWeightedField> multiMatchFields(std::span<const api::WeightedField> requested, ParseView& view) {
     bool patterns = std::ranges::any_of(requested, [](const auto& field) {
       return field.field.find('*') != std::string_view::npos;
     });
-    std::vector<ResolvedWeightedField> resolved;
-    boost::unordered_flat_map<std::string_view, size_t, PackedTermHash, PackedTermEqual> seen;
-    auto add = [&](std::string_view name, float weight) {
-      const auto& target = fields.resolve(name, OpClass::SEARCH, opName);
-      auto [entry, inserted] = seen.try_emplace(target.physicalName, resolved.size());
-      if (inserted) {
-        if (patterns && resolved.size() == MAX_PATTERN_FIELDS) {
-          throw std::runtime_error(std::format(
-              "multi_match wildcard fields exceed the limit of {} physical targets", MAX_PATTERN_FIELDS));
-        }
-        resolved.push_back({&target, weight});
-      } else {
-        auto& previous = resolved[entry->second];
-        previous.weight = std::max(previous.weight, weight);
-      }
-    };
     std::vector<std::string> schemaNames;
     std::span<const std::string> catalog;
     if (patterns) {
@@ -1201,11 +1175,17 @@ public:
         catalog = schemaNames;
       }
     }
-    for (const auto& field : requested) {
-      if (field.field.find('*') == std::string_view::npos) {
-        add(field.field, field.weight);
+    auto resolved = resolveWeightedFields(requested, "multi_match", [&](std::string_view pattern, auto&& addTarget) {
+      auto add = [&](std::string_view name) {
+        const auto& target = fields.resolve(name, OpClass::SEARCH, opName);
+        if (addTarget(target.physicalName, target) > MAX_PATTERN_FIELDS && patterns) {
+          throw std::runtime_error(std::format(
+              "multi_match wildcard fields exceed the limit of {} physical targets", MAX_PATTERN_FIELDS));
+        }
+      };
+      if (pattern.find('*') == std::string_view::npos) {
+        add(pattern);
       } else {
-        auto pattern = field.field;
         auto dot = pattern.rfind('.');
         std::optional<ParseView::Scope> scope;
         std::vector<std::string> nestedNames;
@@ -1227,9 +1207,9 @@ public:
         forEachFieldPattern(names, pattern,
             [](const auto& name) { return std::string_view(name); },
             [](const auto& name) { return name.find("__") != std::string_view::npos; },
-            [&](const auto& name) { add(name, field.weight); });
+            [&](const auto& name) { add(name); });
       }
-    }
+    });
     std::sort(resolved.begin(), resolved.end(), [](const auto& a, const auto& b) {
       return a.target->physicalName < b.target->physicalName;
     });

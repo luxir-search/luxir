@@ -17,8 +17,9 @@ namespace luxir {
 
 struct SimpleQueryOptions {
   // The fields unfielded (bare) clauses expand over; must be non-empty and
-  // every name must resolve to a queryable field.
-  std::span<const std::string_view> fields;
+  // every name must resolve to a queryable field.  Scores of a field are
+  // multiplied by its weight.
+  std::span<const api::WeightedField> fields;
   // Arm selection by FieldType; also answers which names field: syntax may
   // target.  The schema snapshot is immutable for the request lifetime.
   Schema* schema = nullptr;
@@ -49,9 +50,9 @@ struct SimpleQueryOptions {
 
 // How deep the queries of a result can nest, whatever was typed.  A level of the
 // input is one BooleanQuery, or two where it combines runs of alternatives.  What
-// is typed at the innermost level can take three: a name that is text beside its
-// phrase, the fields, and the leaf.
-inline constexpr int SIMPLE_QUERY_NESTING = 2 * SIMPLE_QUERY_LEVELS + 3;
+// is typed at the innermost level can take four: a name that is text beside its
+// phrase, the fields, a weight, and the leaf.
+inline constexpr int SIMPLE_QUERY_NESTING = 2 * SIMPLE_QUERY_LEVELS + 4;
 
 struct SimpleQueryResult {
   // nullptr = no effective clauses (empty/all-operator input): match nothing.
