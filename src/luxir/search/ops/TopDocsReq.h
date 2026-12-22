@@ -1107,6 +1107,7 @@ public:
         auto& collector,
         int32_t maxDoc, bool allowPruning,
         BulkScorer* exactScorer = nullptr) {
+      if (count == 0) return;
       int64_t before = collector.totalHits();
       rankTopK(pool, segnum, rankingSupplier, collectorFilter, collector,
                maxDoc, allowPruning,
