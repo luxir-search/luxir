@@ -1601,7 +1601,7 @@ struct CompositeFacet {
   std::optional<std::int64_t> limit;
   std::optional<std::int64_t> mincount;
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> ops;
-  ::hpp_proto::optional_indirect_view<Val> after;
+  std::span<const Val> after;
 };
 struct PluginOp {
   std::string_view name;

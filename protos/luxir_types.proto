@@ -1306,8 +1306,9 @@ message CompositeFacet {
   optional int64 mincount = 3;
   // Starts the page after this tuple: an array with one value per source,
   // null for a missing key, such as the previous page's
-  // FacetResult.next_after. The tuple need not exist.
-  Val after = 4;
+  // FacetResult.next_after.arr.v. The tuple need not exist. An empty
+  // array starts at the first page.
+  repeated Val after = 4;
   map<string, SearchOp> ops = 5; // sub-operations performed per bucket
   // A composite facet counts documents. Where facets inherit a group
   // measure (under a collapsed list, or below a facet counting groups or

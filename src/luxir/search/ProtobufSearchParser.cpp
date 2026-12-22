@@ -1276,30 +1276,21 @@ public:
 
     // after: one value per source, null for a missing key.
     std::optional<std::vector<CompositeFacetReq::Bound>> after;
-    if (facetReq.after.has_value()) {
+    auto components = facetReq.after;
+    if (!components.empty()) {
       std::string name = std::format("facet '{}': after", facetName);
-      const auto& value = *facetReq.after;
-      std::vector<std::optional<ValueSequence>> components;
-      if (const auto* values = std::get_if<api::ArrVal>(&value.kind)) {
-        for (size_t i = 0; i < values->v.size(); i++) {
-          if (coerce::isNull(values->v[i])) components.emplace_back();
-          else components.emplace_back(ValueSequence(values->v[i], name));
-        }
-      } else {
-        ValueSequence sequence(value, name, ValueSequence::NullError::MUST_NOT_BE_NULL);
-        for (size_t i = 0; i < sequence.size(); i++) components.emplace_back(sequence.element(i));
-      }
       if (components.size() != sources.size()) {
         fail(std::format("after must hold one value per source ({}), not {}", sources.size(), components.size()));
       }
       after.emplace(sources.size());
+      QueryBuilder builder(req.requestPool, *req.schema, coerceContext(*req.timeZone),
+                           facetName, &req.warnings, &parseView.fields);
       for (size_t i = 0; i < sources.size(); i++) {
-        if (!components[i]) continue;
+        if (coerce::isNull(components[i])) continue;
         auto& bound = (*after)[i];
         bound.present = true;
-        QueryBuilder builder(req.requestPool, *req.schema, coerceContext(*req.timeZone),
-                             facetName, &req.warnings, &parseView.fields);
-        auto canonical = builder.canonicalizeFieldValues(*targets[i], *components[i], true);
+        ValueSequence key(components.subspan(i, 1), name);
+        auto canonical = builder.canonicalizeFieldValues(*targets[i], key);
         if (canonical.size() != 1) {
           fail(std::format("after[{}] must be one value of field '{}'", i, sources[i].field));
         }

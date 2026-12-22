@@ -426,7 +426,8 @@ bucket, such as NaN or a date beyond the calendar, is left out, even with
 `bucket_ids` holds one array per bucket, the keys in source order. Buckets
 order by the first source, then the next, each in its own direction. To page,
 send the previous page's `next_after` (its last bucket's array) as `after`:
-the page holds the tuples after it.
+the page holds the tuples after it. Over gRPC, copy `next_after.arr.v` into
+`after`. An empty array starts at the first page.
 A document without a value in a source is left out, unless that source sets
 `missing_bucket: true`, which gives it a `null` key, first ascending and last
 descending; `after` then takes `null` for that key.

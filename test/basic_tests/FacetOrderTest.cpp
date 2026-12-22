@@ -149,7 +149,9 @@ protected:
       result.buckets.emplace_back(label(*facetResult.bucket_ids, i), facetResult.counts[i]);
     }
     result.other = facetResult.sum_other_counts;
-    if (facetResult.next_after) result.next = text(*facetResult.next_after);
+    if (facetResult.next_after) {
+      EXPECT_TRUE(api::write_json(*facetResult.next_after, result.next.emplace()));
+    }
     for (const auto& [name, values] : facetResult.ops) {
       if (name != "top") continue;
       for (const auto& value : std::get<api::ArrVal>(values->kind).v) result.top.push_back(text(value));
@@ -241,7 +243,7 @@ TEST_F(FacetOrderTest, afterPagesInKeyOrder) {
 // Following next_after visits every ordinary bucket once and ends, even with
 // a selected bucket appended after each page.
 TEST_F(FacetOrderTest, nextAfterWalksEveryBucket) {
-  auto walk = [&](const std::string& facet, bool quote) {
+  auto walk = [&](const std::string& facet) {
     std::map<std::string, int> seen;
     std::string after;
     for (int page = 0; page < 10; page++) {
@@ -249,7 +251,7 @@ TEST_F(FacetOrderTest, nextAfterWalksEveryBucket) {
       EXPECT_TRUE(result.error.empty()) << result.error;
       for (const auto& bucket : result.buckets) seen[bucket.first]++;
       if (!result.next) return seen;
-      after = R"(,"after":)" + (quote ? "\"" + *result.next + "\"" : *result.next);
+      after = R"(,"after":)" + *result.next;
     }
     ADD_FAILURE() << "the walk did not end: " << facet;
     return seen;
@@ -257,17 +259,17 @@ TEST_F(FacetOrderTest, nextAfterWalksEveryBucket) {
   for (std::string dir : {"asc", "desc"}) {
     SCOPED_TRACE(dir);
     // d / 4 is appended to the pages that do not hold it: 4 pages of 2.
-    auto strings = walk(R"({"field":"cat_s","limit":2,"selected":"d","sort":["val )" + dir + "\"]", true);
+    auto strings = walk(R"({"field":"cat_s","limit":2,"selected":"d","sort":["val )" + dir + "\"]");
     EXPECT_EQ((std::map<std::string, int>{{"a", 1}, {"b", 1}, {"c", 1}, {"d", 4}, {"e", 1}}), strings);
-    auto ints = walk(R"({"field":"n_i","limit":2,"selected":4,"sort":["val )" + dir + "\"]", false);
+    auto ints = walk(R"({"field":"n_i","limit":2,"selected":4,"sort":["val )" + dir + "\"]");
     EXPECT_EQ((std::map<std::string, int>{{"1", 1}, {"2", 1}, {"3", 1}, {"4", 4}, {"5", 1}}), ints);
   }
   // A text after is not analyzed again: b, sent back, is not read as c.
   EXPECT_EQ((std::map<std::string, int>{{"b", 1}, {"c", 1}, {"d", 1}, {"e", 1}}),
-            walk(R"({"field":"mapped_t","limit":1,"sort":["val"])", true));
+            walk(R"({"field":"mapped_t","limit":1,"sort":["val"])"));
   // Only a sort that begins with the value pages.
   EXPECT_FALSE(run(R"({"field":"cat_s","limit":2})").next.has_value());
-  EXPECT_EQ(std::optional<std::string>("b"), run(R"({"field":"cat_s","limit":2,"sort":["val","count"]})").next);
+  EXPECT_EQ(std::optional<std::string>(R"("b")"), run(R"({"field":"cat_s","limit":2,"sort":["val","count"]})").next);
 }
 
 TEST_F(FacetOrderTest, zeroCountsInOtherOrders) {
@@ -561,7 +563,16 @@ TEST_F(FacetOrderTest, compositeTuplesInSourceOrder) {
 }
 
 TEST_F(FacetOrderTest, compositePagesCoverEveryTuple) {
-  for (std::string sources : {R"([{"field":"cat_s","missing_bucket":true},{"field":"v_i"}])",
+  // A fractional key must not round the neighboring INT to double on resume.
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a1", "w_i", (int64_t)9007199254740993, "w_d", 0.5),
+                               flatdoc("id", "a2", "w_i", (int64_t)9007199254740994, "w_d", 0.5),
+                               flatdoc("id", "f1", "p_f", 0.75), flatdoc("id", "f2", "p_f", 0.85),
+                               flatdoc("id", "f3", "p_f", 0.35)}, UpdateMessage::COMMIT).success);
+  for (std::string sources : {R"([{"field":"w_i"},{"field":"w_d"}])",
+                              R"([{"field":"w_d"},{"field":"w_i","order":"desc"}])",
+                              R"([{"field":"p_f","gap":0.1}])",
+                              R"([{"field":"p_f","gap":0.1,"order":"desc"}])",
+                              R"([{"field":"cat_s","missing_bucket":true},{"field":"v_i"}])",
                               R"([{"field":"v_i","order":"desc"},{"field":"cat_s"}])",
                               R"([{"field":"n_i","gap":2,"origin":1},{"field":"cat_s","order":"desc"}])",
                               R"([{"field":"at","calendar_gap":{"n":1,"unit":"month"},"time_zone":"America/New_York","order":"desc"},{"field":"cat_s"}])",
@@ -569,48 +580,23 @@ TEST_F(FacetOrderTest, compositePagesCoverEveryTuple) {
     // Each segment selects its own page and the pages merge, whatever the
     // page size.
     for (int limit : {1, 3, 5}) {
-    SCOPED_TRACE(sources + " limit " + std::to_string(limit));
-    auto everything = composite(R"({"limit":-1,"sources":)" + sources + "}");
-    Buckets paged;
-    std::string after;
-    for (int round = 0; round < 60; round++) {
-      auto page = composite(R"({"limit":)" + std::to_string(limit) + R"(,"sources":)" + sources + after + "}");
-      if (page.empty()) break;
-      paged.insert(paged.end(), page.begin(), page.end());
-      // The last tuple, rendered back as a JSON array.
-      std::string last = page.back().first, json = "[";
-      for (size_t start = 0; start <= last.size();) {
-        size_t end = std::min(last.find('|', start), last.size());
-        std::string key = last.substr(start, end - start);
-        bool number = key == "null" || key.find_first_not_of("-0123456789") == std::string::npos;
-        json += (json.size() > 1 ? "," : "") + (number ? key : "\"" + key + "\"");
-        start = end + 1;
+      SCOPED_TRACE(sources + " limit " + std::to_string(limit));
+      auto everything = composite(R"({"limit":-1,"sources":)" + sources + "}");
+      ASSERT_FALSE(everything.empty());
+      Buckets paged;
+      std::string after;
+      while (paged.size() <= everything.size()) {
+        auto page = run(R"({"limit":)" + std::to_string(limit) + R"(,"sources":)" + sources + after + "}",
+                        "", "composite_facet");
+        ASSERT_TRUE(page.error.empty()) << page.error;
+        ASSERT_EQ(page.next.has_value(), !page.buckets.empty());
+        if (!page.next) break;
+        paged.insert(paged.end(), page.buckets.begin(), page.buckets.end());
+        after = R"(,"after":)" + *page.next;
       }
-      after = R"(,"after":)" + json + "]";
-    }
-    EXPECT_EQ(everything, paged);
+      EXPECT_EQ(everything, paged);
     }
   }
-}
-
-// A FLOAT histogram keys by float fences, as a range facet does: 0.75 lands
-// in the cell from (float)(7 * 0.1). Sent back as `after`, a key must resume
-// past its bucket.
-TEST_F(FacetOrderTest, compositeFloatHistogramPagesPastEachBucket) {
-  ASSERT_TRUE(helper.indexAll({flatdoc("id", "f1", "p_f", 0.75), flatdoc("id", "f2", "p_f", 0.85),
-                               flatdoc("id", "f3", "p_f", 0.35)}, UpdateMessage::COMMIT).success);
-  const std::string sources = R"("sources":[{"field":"p_f","gap":0.1}])";
-  auto everything = composite(R"({"limit":-1,)" + sources + "}");
-  ASSERT_EQ(3u, everything.size());
-  Buckets paged;
-  std::string after;
-  for (int round = 0; round < 6; round++) {
-    auto page = composite(R"({"limit":1,)" + sources + after + "}");
-    if (page.empty()) break;
-    paged.insert(paged.end(), page.begin(), page.end());
-    after = R"(,"after":[)" + page.back().first + "]";
-  }
-  EXPECT_EQ(everything, paged);
 }
 
 // A histogram source floors values onto the grid a range facet with DATA

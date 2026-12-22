@@ -150,6 +150,20 @@ TEST(JsonDialect, ValNumberArrays) {
   }
 }
 
+// Composite cursor components have independent types, even for an all-number array.
+TEST(JsonDialect, CompositeCursor) {
+  std::pmr::monotonic_buffer_resource mr;
+  P::SearchOp op, decoded;
+  ASSERT_TRUE(P::read_json(op, R"({"composite_facet":{"after":[9007199254740993,0.5]}})", mr));
+  std::vector<std::byte> wire;
+  ASSERT_TRUE(P::encode(op, wire));
+  ASSERT_TRUE(P::decode(decoded, P::copyToPaddedInput(wire, mr), mr));
+  auto keys = std::get<P::CompositeFacet>(decoded.kind).after;
+  ASSERT_EQ(2u, keys.size());
+  EXPECT_EQ(std::get<int64_t>(keys[0].kind), 9007199254740993);
+  EXPECT_EQ(std::get<double>(keys[1].kind), 0.5);
+}
+
 // Malformed numbers stay JSON errors, as scalars and in any array position.
 TEST(JsonDialect, ValNumberRejects) {
   std::pmr::monotonic_buffer_resource mr;
