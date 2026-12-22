@@ -1,9 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "luxir/query/PhraseQuery.h"
-
-#include <unordered_map>
+#include "luxir/query/ListPhraseMatcher.h"
 
 #include "luxir/analysis/TextTokenWalk.h"
 #include "luxir/reader/SourceReader.h"
@@ -14,66 +12,13 @@ namespace luxir {
 
 namespace {
 
-class ListPositionCursor {
-  std::span<const int32_t> values;
-  int64_t next = 0;
-  int32_t current = -1;
-
-public:
-  explicit ListPositionCursor(std::span<const int32_t> values = {}) : values(values) {}
-
-  int32_t nextPosition() {
-    return current = next < (int64_t)values.size() ? values[(size_t)next++] : PostingsReader::END;
-  }
-
-  int32_t advancePosition(int32_t target) {
-    if (current >= target) return current;
-    next = screaming::gallopLowerBound(next, (int64_t)values.size(), target,
-                                     [&](int64_t i) { return values[(size_t)i]; });
-    return nextPosition();
-  }
-};
-
-// Each slot owns a cursor. Repeated terms share the immutable list and use
-// the indexed sloppy matcher's collision checks.
-struct StoredPhrasePositions {
-  struct Group { std::vector<int32_t> slots; };
-  std::span<const int32_t> positions;
-  std::vector<int32_t> ordinals;
-  std::vector<int32_t> slotGroup;
-  std::vector<Group> groups;
-  // Stored verification has one term per slot, so no slots overlap.
-  std::span<const int32_t> overlapGroup;
-  std::span<const std::span<int32_t>> overlaps;
-  std::vector<ListPositionCursor> cursors;
-  std::vector<ListPositionCursor*> slotPosEnums;
-
-  explicit StoredPhrasePositions(std::span<const int32_t> positions)
-    : positions(positions), ordinals(positions.size()), slotGroup(positions.size(), -1),
-      cursors(positions.size()), slotPosEnums(positions.size()) {
-    for (size_t i = 0; i < positions.size(); ++i) {
-      ordinals[i] = (int32_t)i;
-      slotPosEnums[i] = &cursors[i];
-    }
-  }
-
-  int32_t repeatSlotFirst(int32_t slot) { return repeatSlotNext(slot); }
-  int32_t repeatSlotNext(int32_t slot) { return cursors[(size_t)slot].nextPosition(); }
-};
-
 class StoredPhraseVerifier {
   StoredFieldsReader reader;
   const PhraseQuery::StoredSource& source;
   int32_t fid;
   std::unique_ptr<TokenChain> chain;
-  std::unordered_map<std::string_view, size_t> termOrdinals;
-  std::vector<std::vector<int32_t>> termPositions;
-  std::vector<size_t> slotTerms;
-  StoredPhrasePositions slots;
-  PhraseQuery::ExactMatcher exact{0};
-  PhraseQuery::SloppyMatcher sloppy;
-  std::vector<int32_t> actual;
-  std::vector<int64_t> rebased;
+  PhrasePositionLists termPositions;
+  ListPhraseMatcher matcher;
   struct SourceFallback {
     SourceReader& reader;
     SourceReader::Cursor cursor;
@@ -88,43 +33,22 @@ public:
                        IndexReader::Segment& segment, const DecodedFieldRecord& resource, int32_t fid)
     : reader(segment.postingsReader(), resource, StoredFieldsReader::Access::STREAM_CHUNKS),
       source(source), fid(fid), chain(source.type.analyzer_->createChain()),
-      slots(query.getPositions()), sloppy(query.getSlop()) {
+      matcher(termPositions, PhraseQuery::singleTermSlots(query.getTerms()),
+              query.getPositions(), query.getSlop()) {
     if (reader.sourceBacked(fid) && segment.source()) fallback.emplace(*segment.source());
-    auto terms = query.getTerms();
-    slotTerms.reserve(terms.size());
-    std::vector<StoredPhrasePositions::Group> byTerm;
-    for (size_t i = 0; i < terms.size(); ++i) {
-      auto [it, inserted] = termOrdinals.try_emplace(terms[i], termOrdinals.size());
-      if (inserted) byTerm.emplace_back();
-      size_t term = it->second;
-      slotTerms.push_back(term);
-      byTerm[term].slots.push_back((int32_t)i);
-    }
-    termPositions.resize(termOrdinals.size());
-    exact.init(slots);
-    if (query.getSlop() > 0) {
-      for (auto& group : byTerm) {
-        if (group.slots.size() < 2) continue;
-        for (int32_t slot : group.slots) slots.slotGroup[(size_t)slot] = (int32_t)slots.groups.size();
-        slots.groups.push_back(std::move(group));
-      }
-      actual.resize(terms.size());
-      rebased.resize(terms.size());
-      sloppy.init(actual, rebased);
-    }
   }
 
   bool matches(int32_t doc) {
-    for (auto& positions : termPositions) positions.clear();
+    termPositions.clear();
     TextTokenWalk walk;
     auto analyze = [&](std::span<const std::string_view> values) {
       for (auto value : values) {
         walk.value(*chain, value, source.type.longTerms, source.field,
                    [&](std::string_view term, int32_t pos) {
-          auto found = termOrdinals.find(term);
-          if (found == termOrdinals.end()) return;
-          auto& positions = termPositions[found->second];
-          if (positions.empty() || positions.back() != pos) positions.push_back(pos);
+          auto* positions = termPositions.find(term);
+          if (positions && (positions->empty() || positions->back() != pos)) {
+            positions->push_back(pos);
+          }
         });
       }
     };
@@ -144,12 +68,7 @@ public:
       // A value rejected by the analyzer cannot supply a verified match.
       return false;
     }
-    for (size_t i = 0; i < slotTerms.size(); ++i) {
-      const auto& positions = termPositions[slotTerms[i]];
-      if (positions.empty()) return false;
-      slots.cursors[i] = ListPositionCursor(positions);
-    }
-    return actual.empty() ? exact.firstPositionMatch(slots) : sloppy.firstPositionMatch(slots);
+    return matcher.matches();
   }
 };
 

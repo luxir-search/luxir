@@ -534,15 +534,48 @@ void TermQuery::visitImpl(QueryVisitor& visitor, Context&, float multiplier) con
   visitor.term(field, term, checkedBoostProduct(multiplier, boost));
 }
 
+bool PhraseQuery::computeOverlapClasses(std::span<const std::span<const std::string_view>> slots,
+                                        std::span<int32_t> classes) {
+  assert(slots.size() == classes.size());
+  for (size_t i = 0; i < slots.size(); i++) classes[i] = (int32_t)i;
+  auto root = [&](int32_t i) {
+    while (classes[(size_t)i] != i) i = classes[(size_t)i];
+    return i;
+  };
+  bool any = false;
+  for (size_t a = 0; a < slots.size(); a++) {
+    for (size_t b = a + 1; b < slots.size(); b++) {
+      bool shared = std::ranges::any_of(slots[a], [&](std::string_view term) {
+        return std::ranges::find(slots[b], term) != slots[b].end();
+      });
+      if (!shared) continue;
+      int32_t ra = root((int32_t)a);
+      int32_t rb = root((int32_t)b);
+      classes[(size_t)std::max(ra, rb)] = std::min(ra, rb);
+      any = true;
+    }
+  }
+  if (!any) {
+    std::ranges::fill(classes, -1);
+    return false;
+  }
+  std::vector<int32_t> members(slots.size(), 0);
+  for (size_t i = 0; i < slots.size(); i++) {
+    classes[i] = root((int32_t)i);
+    members[(size_t)classes[i]]++;
+  }
+  for (auto& cls : classes) {
+    if (members[(size_t)cls] < 2) cls = -1;
+  }
+  return true;
+}
+
 void PhraseQuery::visitImpl(QueryVisitor& visitor, Context&, float boost) const {
   if (!slotTerms.empty()) {
     visitor.phrase(field, slotTerms, positions, slop, boost);
     return;
   }
-  std::vector<std::span<const std::string_view>> slots;
-  slots.reserve(terms.size());
-  for (const auto& term : terms) slots.emplace_back(&term, 1);
-  visitor.phrase(field, slots, positions, slop, boost);
+  visitor.phrase(field, singleTermSlots(terms), positions, slop, boost);
 }
 
 void PhrasePrefixQuery::visitImpl(QueryVisitor& visitor, Context& context, float boost) const {
