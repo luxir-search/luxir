@@ -26,7 +26,7 @@ public:
   ExactTermTermsEnum(TermsEnum& te, std::string_view term) : ScanTermsEnum(te), term(term) {}
 };
 
-class AutomatonQuery final : public MultiTermQuery {
+class AutomatonQuery final : public MultiTermQuery, public TermPredicate {
 public:
   enum class Kind { WILDCARD, REGEX, MATCH, PREFIX };
 
@@ -57,6 +57,7 @@ public:
         fittedPolicy(fittedPolicy) {}
 
   bool hasScoredRewrite() const { return automatonKind == Kind::MATCH && caseInsensitive; }
+  bool accepts(std::string_view term) const override { return dfa.matches(term); }
 
   bool equalsSameKind(const Query& other) const override {
     const auto& rhs = static_cast<const AutomatonQuery&>(other);

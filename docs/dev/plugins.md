@@ -1375,11 +1375,18 @@ value.
 In `bind()`, call `source.query->visit(visitor, source.context)` for each
 source with a query. A null query means browse. `QueryVisitor`
 (`luxir/query/QueryVisitor.h`) reports indexed bytes through `term(field, text,
-boost)`. A phrase arrives whole through `phrase(field, terms, positions, slop,
-boost)`: its terms with their query positions, and the slop. The default
-reports each of its terms through `term()`, so a visitor that only collects
-terms overrides nothing; one that needs the terms together (a highlighter)
-overrides `phrase()` and is then not called through `term()` for them.
+boost)`. `phrase(field, slots, positions, slop, boost)` reports the alternatives
+at each query position together, including the expansions of a phrase prefix.
+The slot array is valid during the callback. The default calls `term()` for
+each alternative. Override `phrase()` to process the whole phrase.
+
+`pattern(field, predicate, boost, query)` reports a prefix, wildcard, regex,
+or case-insensitive match. Call `predicate.accepts(term)` on indexed bytes,
+after fitting long terms as the indexer does. The predicate is thread-safe,
+borrows the query's lifetime, and tests the query language independently of
+the expansion cap. A case-insensitive match with a scored rewrite reports
+that rewrite's terms. The default `pattern()` calls `leaf(query)`.
+
 `sub(occur, parent)` chooses the visitor for a composite's children or
 returns null to skip them; the default skips MUST_NOT. Inspectors interested only
 in ranking terms should also skip FILTER. `leaf(query)` means the term picture

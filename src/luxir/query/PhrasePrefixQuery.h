@@ -22,6 +22,11 @@ namespace luxir {
 // expansion. A single-token input (no leading terms) rewrites to a
 // disjunction of the expansions, and an empty expansion to no match.
 class PhrasePrefixQuery final : public Query {
+  struct Rewrite {
+    Query* query;
+    std::span<const std::string_view> prefixTerms;
+  };
+
   std::string_view field;
   std::span<std::string_view> terms;   // the leading (non-prefix) terms
   std::span<const int32_t> positions;  // terms' positions, then the prefix's
@@ -105,10 +110,6 @@ public:
   // bytes live in `pool`.
   std::vector<Expansion> expand(Context& context, MemPool& pool) const;
 
-  // The executable form (see the class comment), shared by every weight the
-  // request builds for this query so the dictionaries are expanded once.
-  Query& logicalRewrite(Context& context) const;
-
   Query::Weight* createWeight(Context& context, int32_t flags,
                               float multiplier = 1.0f) override;
   void visitImpl(QueryVisitor& visitor, Context& context, float boost) const override;
@@ -116,7 +117,9 @@ public:
                     float multiplier) const override;
 
 private:
-  Query* rewrite(Context& context) const;
+  // Inspection and every weight share one dictionary expansion.
+  const Rewrite& logicalRewrite(Context& context) const;
+  Rewrite rewrite(Context& context) const;
 };
 
 } // namespace luxir

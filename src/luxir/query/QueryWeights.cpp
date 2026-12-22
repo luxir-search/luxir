@@ -447,9 +447,12 @@ std::vector<PhrasePrefixQuery::Expansion> PhrasePrefixQuery::expand(
   return expansions;
 }
 
-Query* PhrasePrefixQuery::rewrite(Context& context) const {
+PhrasePrefixQuery::Rewrite PhrasePrefixQuery::rewrite(Context& context) const {
   std::vector<Expansion> expansions = expand(context, context.pool);
-  if (expansions.empty()) return context.pool.make<MatchNoDocsQuery>();
+  if (expansions.empty()) return {context.pool.make<MatchNoDocsQuery>(), {}};
+
+  auto last = context.pool.make_span<std::string_view>(expansions.size());
+  for (size_t i = 0; i < expansions.size(); i++) last[i] = expansions[i].term;
 
   if (terms.empty()) {
     // A lone prefix: the expansions share one slot's stats, as they would
@@ -462,31 +465,25 @@ Query* PhrasePrefixQuery::rewrite(Context& context) const {
     for (size_t i = 0; i < expansions.size(); i++) {
       clauses[i] = context.pool.make<TermQuery>(field, expansions[i].term, slotStats);
     }
-    return context.pool.make<BooleanQuery>(
-        std::span<Query*>{}, clauses, std::span<Query*>{}, std::span<Query*>{});
+    return {context.pool.make<BooleanQuery>(
+        std::span<Query*>{}, clauses, std::span<Query*>{}, std::span<Query*>{}), last};
   }
 
-  auto slots = context.pool.make_span<std::span<std::string_view>>(terms.size() + 1);
+  auto slots = context.pool.make_span<std::span<const std::string_view>>(terms.size() + 1);
   for (size_t i = 0; i < terms.size(); i++) slots[i] = terms.subspan(i, 1);
-  auto last = context.pool.make_span<std::string_view>(expansions.size());
-  for (size_t i = 0; i < expansions.size(); i++) last[i] = expansions[i].term;
   slots[terms.size()] = last;
-  return context.pool.make<PhraseQuery>(context.pool, field, slots, positions, slop);
+  return {context.pool.make<PhraseQuery>(context.pool, field, slots, positions, slop), last};
 }
 
-Query& PhrasePrefixQuery::logicalRewrite(Context& context) const {
-  struct Rewrite {
-    Query* query;
-  };
-  Query* rewritten = context.getOrCreateLogicalPlan<Rewrite>(*this, [&]() {
+const PhrasePrefixQuery::Rewrite& PhrasePrefixQuery::logicalRewrite(Context& context) const {
+  return context.getOrCreateLogicalPlan<Rewrite>(*this, [&]() {
     return context.pool.make<Rewrite>(rewrite(context));
-  }).query;
-  return *rewritten;
+  });
 }
 
 Query::Weight* PhrasePrefixQuery::createWeight(
     Context& context, int32_t flags, float multiplier) {
-  Query* rewritten = &logicalRewrite(context);
+  Query* rewritten = logicalRewrite(context).query;
 #ifndef NDEBUG
   if (context.logicalValidationActive()) {
     rewritten->validateLogical(context.planningContext(), multiplier);
@@ -538,18 +535,23 @@ void TermQuery::visitImpl(QueryVisitor& visitor, Context&, float multiplier) con
 }
 
 void PhraseQuery::visitImpl(QueryVisitor& visitor, Context&, float boost) const {
-  // phrase() takes one term per position; term sets report their members.
   if (!slotTerms.empty()) {
-    for (auto slot : slotTerms) {
-      for (auto term : slot) visitor.term(field, term, boost);
-    }
+    visitor.phrase(field, slotTerms, positions, slop, boost);
     return;
   }
-  visitor.phrase(field, terms, positions, slop, boost);
+  std::vector<std::span<const std::string_view>> slots;
+  slots.reserve(terms.size());
+  for (const auto& term : terms) slots.emplace_back(&term, 1);
+  visitor.phrase(field, slots, positions, slop, boost);
 }
 
 void PhrasePrefixQuery::visitImpl(QueryVisitor& visitor, Context& context, float boost) const {
-  logicalRewrite(context).visit(visitor, context, boost);
+  const auto& rewritten = logicalRewrite(context);
+  if (terms.empty() && !rewritten.prefixTerms.empty()) {
+    visitor.phrase(field, std::span(&rewritten.prefixTerms, 1), positions, slop, boost);
+    return;
+  }
+  rewritten.query->visit(visitor, context, boost);
 }
 
 void BooleanQuery::visitImpl(QueryVisitor& visitor, Context& context, float boost) const {
@@ -606,16 +608,20 @@ void FuzzyQuery::visitImpl(QueryVisitor& visitor, Context& context, float boost)
   logicalRewrite(context).visit(visitor, context, boost);
 }
 
+void PrefixQuery::visitImpl(QueryVisitor& visitor, Context&, float boost) const {
+  visitor.pattern(field, *this, boost, *this);
+}
+
 void AutomatonQuery::visitImpl(QueryVisitor& visitor, Context& context, float boost) const {
   // Show the representation execution uses. Inspection must not cause an
   // unscored multi-term filter to switch to the scored case-variant rewrite.
-  if (automatonKind == Kind::MATCH && caseInsensitive) {
+  if (hasScoredRewrite()) {
     if (const auto* rewritten = MultiTermQuery::Weight::sharedRewrite(context, *this)) {
       rewritten->visit(visitor, context, boost);
       return;
     }
   }
-  visitor.leaf(*this);
+  visitor.pattern(field, *this, boost, *this);
 }
 
 void TermInSetQuery::visitImpl(QueryVisitor& visitor, Context&, float boost) const {
