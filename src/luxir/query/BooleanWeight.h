@@ -12676,7 +12676,12 @@ class BooleanQuery::Weight final : public Query::Weight {
       if (scorePolicy.kind != ScorePolicy::SUM) return noBulkPlan();
       if (bulkContext.requireExactRankingScores) {
         BulkPlan plan;
-        if (mandatoryShapeSuppliers.empty()) return plan;
+        if (bulkContext.requireLoneScore) {
+          bool lone = std::ranges::count_if(optionalShapeSuppliers, [](auto* child) { return child != nullptr; }) == 1;
+          if (!lone || !mandatoryShapeSuppliers.empty() || !filterSuppliers.empty()) return plan;
+        } else if (mandatoryShapeSuppliers.empty()) {
+          return plan;  // optional clauses alone can add up in another order
+        }
         for (size_t i = 0; i < mandatoryShapeSuppliers.size(); i++) {
           auto* child = mandatoryShapeSuppliers[i];
           if (mandatoryScores[i] && child != nullptr

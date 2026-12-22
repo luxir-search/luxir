@@ -966,6 +966,9 @@ public:
       int64_t prefixSpan = std::numeric_limits<int64_t>::max();
       // Ask only whether native pruned scores need no survivor rescoring.
       bool requireExactRankingScores = false;
+      // With it: ask whether one clause makes the whole score. Then no pass
+      // adds anything, which says nothing about what a parent would add.
+      bool requireLoneScore = false;
 
       bool hasFilter() const noexcept { return filterCost >= 0; }
     };

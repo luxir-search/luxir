@@ -1263,10 +1263,10 @@ public:
     // weight (windowed when it can, else pulled), then rank with pruning.
     void countThenRankWithoutRescoring(
         MemPool& pool, int32_t segnum,
-        Query::ScorerSupplier& countSupplier, DocSet* collectorFilter,
-        auto& collector, int32_t maxDoc) {
+        Query::ScorerSupplier& countSupplier, const Query::ScorerSupplier::BulkPlan& countPlan,
+        DocSet* collectorFilter, auto& collector, int32_t maxDoc) {
       int64_t count = QueryPrep::countSegment(
-          pool, &countSupplier, collectorFilter, maxDoc);
+          pool, countSupplier, countPlan, collectorFilter, maxDoc);
       auto* rankingSupplier = thisOp().rankingWeight->scorerSupplier(
           pool, thisOp().planning.topReader.segments()[segnum]);
       collectKnownCountTopK(
@@ -1279,14 +1279,26 @@ public:
         Query::ScorerSupplier& scoringSupplier,
         auto&& countSupplierFor, DocSet* collectorFilter,
         auto& collector, int32_t maxDoc, bool nativeScores) {
+      using BulkUse = Query::ScorerSupplier::BulkUse;
+      using BulkAnswer = Query::ScorerSupplier::BulkAnswer;
       Query::ScorerSupplier::BulkScorerContext bulkContext;
       bulkContext.requireExactRankingScores = nativeScores;
-      auto scoringPlan = scoringSupplier.planBulk(
-          Query::ScorerSupplier::BulkUse::EXACT_CANDIDATE_SCORING,
-          bulkContext);
-      if (bulkContext.requireExactRankingScores
-          && scoringPlan.rankingScoresExact != Query::ScorerSupplier::BulkAnswer::YES) {
-        skipCount(thisOp().forcedExactCountTopKComposition
+      auto scoringPlan = scoringSupplier.planBulk(BulkUse::EXACT_CANDIDATE_SCORING, bulkContext);
+      auto& segment = thisOp().planning.topReader.segments()[segnum];
+      bool forced = thisOp().forcedExactCountTopKComposition;
+      // One pass can also count and rank a clause that is the whole score. A pass
+      // apart for the count pays when it takes whole windows, which a small
+      // segment has none of, and ranking skips blocks of postings, which have to
+      // outnumber the hits for that.
+      if (nativeScores && scoringPlan.rankingScoresExact != BulkAnswer::YES
+          && (forced || (maxDoc >= DocsEnumMeta::L1_DOCS
+              && thisOp().countWeight->countShortcut(segment, nullptr).minimum()
+                  >= (int64_t)collector.topCount * Postings::DOCS_BLOCK_SIZE))) {
+        bulkContext.requireLoneScore = true;
+        scoringPlan = scoringSupplier.planBulk(BulkUse::EXACT_CANDIDATE_SCORING, bulkContext);
+      }
+      if (nativeScores && scoringPlan.rankingScoresExact != BulkAnswer::YES) {
+        skipCount(forced
             ? SkipStats::forcedExactCountTopKCertificateRejects
             : SkipStats::provedDensityCompositionCertificateRejects);
         return false;
@@ -1294,6 +1306,8 @@ public:
       auto* countSource = countSupplierFor();
       if (countSource == nullptr) return false;
       auto& countSupplier = *countSource;
+      auto countPlan = countSupplier.planBulk(BulkUse::COUNT_WINDOWS, {});
+      if (bulkContext.requireLoneScore && !forced && countPlan.available != BulkAnswer::YES) return false;
       bool scoringDeclined =
           scoringPlan.available
               != Query::ScorerSupplier::BulkAnswer::YES
@@ -1305,16 +1319,13 @@ public:
             Query::ScorerSupplier::BulkUse::EXACT_CANDIDATE_SCORING,
             bulkContext, scoringPlan);
         countThenRankWithoutRescoring(
-            pool, segnum, countSupplier, collectorFilter, collector, maxDoc);
+            pool, segnum, countSupplier, countPlan, collectorFilter, collector, maxDoc);
         return true;
       }
       if (scoringDeclined) {
-        auto countPlan = countSupplier.planBulk(
-            Query::ScorerSupplier::BulkUse::COUNT_WINDOWS,
-            bulkContext);
         countSupplier.recordBulkPlanCommitment(
             Query::ScorerSupplier::BulkUse::COUNT_WINDOWS,
-            bulkContext, countPlan);
+            {}, countPlan);
         if (countPlan.available
             != Query::ScorerSupplier::BulkAnswer::NO) {
           scoringSupplier.recordBulkPlanCommitment(
@@ -1324,20 +1335,16 @@ public:
         return false;
       }
 
-      auto countPlan = countSupplier.planBulk(
-          Query::ScorerSupplier::BulkUse::COUNT_WINDOWS,
-          bulkContext);
       if (countPlan.available
           != Query::ScorerSupplier::BulkAnswer::YES) {
         countSupplier.recordBulkPlanCommitment(
             Query::ScorerSupplier::BulkUse::COUNT_WINDOWS,
-            bulkContext, countPlan);
+            {}, countPlan);
         return false;
       }
       auto* countBulk = countSupplier.buildBulk(pool, countPlan);
       if (countBulk == nullptr) return false;
-      auto* rankingSupplier = thisOp().rankingWeight->scorerSupplier(
-          pool, thisOp().planning.topReader.segments()[segnum]);
+      auto* rankingSupplier = thisOp().rankingWeight->scorerSupplier(pool, segment);
       auto* exactScorer = scoringSupplier.buildBulk(pool, scoringPlan);
       if (exactScorer == nullptr) return false;
       assert(exactScorer->supportsExactCandidateScoring());

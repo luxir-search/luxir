@@ -14,6 +14,7 @@
 #include "luxir/query/BooleanWeight.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/search/FilterCache.h"
+#include "luxir/search/ops/TopDocsReq.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
@@ -927,6 +928,77 @@ TEST_F(BulkExclusionTest, nestedExclusionKeepsScoreBits) {
   }
   EXPECT_EQ((std::vector<float>{16777216, 16777216}), result.scores);
   EXPECT_GT(result.counters.engagements, 0);
+}
+
+// A clause beside an exclusion is a whole score only if nothing is added to it:
+// here a small score counts or is lost with the order of the sum.
+TEST_F(BulkExclusionTest, exactCountKeepsScoreBitsOfSumsAroundExclusion) {
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < 8192; doc++) {
+    auto word = [&](std::string_view w, int from, int to) { return doc >= from && doc < to ? w : "pad"; };
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w",
+        std::format("{} {} {} {}", word("alpha", 0, 4500), word("beta", 4097, 8192), word("gamma", 4096, 8192), word("zulu", 0, 1))));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT, 1);
+  ProhibitedCacheGuard noCache(true);
+  WholeMembershipGuard noWhole(true);
+  for (int times : {1, 2}) {
+    auto run = [&](bool separate) {
+      SearchOverridesGuard guard(TopDocsReq::disableProvedDensityCompositionForTests);
+      TopDocsReq::disableProvedDensityCompositionForTests = !separate;
+      auto req = localReq(helper.getSearchEngine());
+      auto& top = req->collection("main").topDocs("q").withStats().fields({"id"}).limit(1);
+      auto& mr = top.mr();
+      auto term = [&](std::string_view word) { return qb::match(mr, "body_w", word); };
+      std::vector<api::Query> alpha((size_t)times, term("alpha")), optional((size_t)times, term("beta")), zulu{term("zulu")};
+      std::vector<api::Query> required{qb::boolean(mr, {}, alpha, zulu)};
+      optional.push_back(qb::boost(mr, term("gamma"), (float)(times << 25)));
+      top.rawQuery() = qb::boolean(mr, required, optional);
+      req->execute(false);
+      EXPECT_TRUE(req->ok()) << req->errorMsg();
+      EXPECT_EQ(4499, req->getMatchCount("q"));
+      return collectTopRun(*req);
+    };
+    TopRun once = run(false), separate = run(true);
+    EXPECT_EQ(std::vector<std::string>{"4097"}, once.ids);
+    EXPECT_EQ(once.ids, separate.ids);
+    EXPECT_EQ(once.scores, separate.scores);
+  }
+}
+
+// Ranking a clause apart from its count needs a block of postings to skip for
+// every hit of the page, and a segment that is counted by whole windows.
+TEST_F(BulkExclusionTest, loneClauseIsRankedApartWhereThatCanSkip) {
+  ProhibitedCacheGuard noCache(true);
+  WholeMembershipGuard noWhole(true);
+  auto check = [&](std::string_view collection, int size, int limit, bool apart) {
+    SCOPED_TRACE(std::format("{} docs, limit {}", size, limit));
+    CollectionHelper index(collection);
+    std::vector<Doc> docs;
+    for (int doc = 0; doc < size; doc++) docs.push_back(flatdoc("id", std::to_string(doc), "body_w", doc == 0 ? "alpha zulu" : doc % 2 ? "alpha" : "pad"));
+    index.indexAll(docs, UpdateMessage::COMMIT, 1);
+    auto run = [&](bool disabled) {
+      SearchOverridesGuard guard(TopDocsReq::disableProvedDensityCompositionForTests);
+      TopDocsReq::disableProvedDensityCompositionForTests = disabled;
+      SkipStatsGuard stats;
+      auto req = localReq(index.getSearchEngine());
+      auto& top = req->collection(collection).topDocs("q").countLimit().getScores().fields({"id"}).limit(limit);
+      std::array alpha = {qb::match(top.mr(), "body_w", "alpha")}, zulu = {qb::match(top.mr(), "body_w", "zulu")};
+      top.rawQuery() = qb::boolean(top.mr(), {}, alpha, zulu);
+      req->execute(false);
+      EXPECT_TRUE(req->ok()) << req->errorMsg();
+      EXPECT_EQ(size / 2, req->getMatchCount("q"));
+      EXPECT_EQ(!disabled && apart, SkipStats::exactCountTopKCompositions > 0);
+      return collectTopRun(*req);
+    };
+    TopRun once = run(true), separate = run(false);
+    EXPECT_EQ((size_t)limit, once.ids.size());
+    EXPECT_EQ(once.ids, separate.ids);
+    EXPECT_EQ(once.scores, separate.scores);
+  };
+  check("lone_large", 8192, 32, true);
+  check("lone_large_page", 8192, 33, false);
+  check("lone_small", 4000, 1, false);
 }
 
 // The documents to count in lead if they are few: no clause is read in a window
