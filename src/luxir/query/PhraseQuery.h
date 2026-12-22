@@ -407,6 +407,19 @@ public:
   }
   [[nodiscard]] bool hasMultiTermSlots() const { return !slotTerms.empty(); }
 
+  static std::vector<std::span<const std::string_view>> singleTermSlots(
+      std::span<const std::string_view> terms) {
+    std::vector<std::span<const std::string_view>> slots;
+    slots.reserve(terms.size());
+    for (const auto& term : terms) slots.emplace_back(&term, 1);
+    return slots;
+  }
+
+  // Label connected sets of slots that share terms with their smallest slot
+  // ordinal. Slots with no overlap get -1. False means there are no groups.
+  static bool computeOverlapClasses(std::span<const std::span<const std::string_view>> slots,
+                                    std::span<int32_t> classes);
+
   // A phrase needs every term: one provably absent term empties the segment.
   MatchState mayMatch(const CatalogSummaryView& view) const override {
     MatchState state;
@@ -497,41 +510,6 @@ public:
 
     Query::ScorerSupplier* storedSupplier(MemPool& targetPool, IndexReader::Segment& segment,
                                           Query::SupplierExecutionMode executionMode);
-
-    void computeOverlapClasses(MemPool& pool) {
-      auto slots = query.getSlotTerms();
-      overlapClass = pool.make_span<int32_t>(slots.size());
-      for (size_t i = 0; i < slots.size(); i++) overlapClass[i] = (int32_t) i;
-      auto root = [&](int32_t i) {
-        while (overlapClass[(size_t) i] != i) i = overlapClass[(size_t) i];
-        return i;
-      };
-      bool any = false;
-      for (size_t a = 0; a < slots.size(); a++) {
-        for (size_t b = a + 1; b < slots.size(); b++) {
-          bool shared = std::ranges::any_of(slots[a], [&](std::string_view term) {
-            return std::ranges::find(slots[b], term) != slots[b].end();
-          });
-          if (!shared) continue;
-          int32_t ra = root((int32_t) a);
-          int32_t rb = root((int32_t) b);
-          if (ra != rb) overlapClass[(size_t) std::max(ra, rb)] = std::min(ra, rb);
-          any = true;
-        }
-      }
-      if (!any) {
-        overlapClass = {};
-        return;
-      }
-      std::vector<int32_t> members(slots.size(), 0);
-      for (size_t i = 0; i < slots.size(); i++) {
-        overlapClass[i] = root((int32_t) i);
-        members[(size_t) overlapClass[i]]++;
-      }
-      for (size_t i = 0; i < slots.size(); i++) {
-        if (members[(size_t) overlapClass[i]] < 2) overlapClass[i] = -1;
-      }
-    }
 
     int64_t slotDocFreq(size_t slot, IndexReader::Segment& segment) const {
       return slotTermInfos.empty() ? (int64_t)cachedTermInfos[slot]->docFreq(segment.ord)
@@ -679,7 +657,10 @@ public:
               slotStats.docFreq, cachedFieldInfo->fieldStats.docsWithField);
           idf += similarity.idf(cachedFieldInfo->fieldStats, slotStats);
         }
-        if (query.getSlop() > 0) computeOverlapClasses(context.pool);
+        if (query.getSlop() > 0) {
+          auto classes = context.pool.make_span<int32_t>(slots.size());
+          if (computeOverlapClasses(slots, classes)) overlapClass = classes;
+        }
         if (needScores) {
           simScorer = context.pool.make<Similarity::BM25Scorer>(
               similarity.getScorer(multiplier, cachedFieldInfo->fieldStats, (float) idf));
@@ -1225,6 +1206,14 @@ public:
       return matched;
     }
 
+    int32_t matchPosition() const { return pos; }
+
+    template<class S>
+    bool nextPositionMatch(S& scorer) {
+      return doNextPosition(scorer, scorer.slotPosEnums[0]->nextPosition() - scorer.positions[0])
+          != PostingsReader::END;
+    }
+
     template<class S>
     bool matches(S& scorer) {
       freq = 0;
@@ -1452,6 +1441,7 @@ public:
       return true;
     }
 
+  public:
     // The captured second-min is the cycle's fixed threshold (Lucene's
     // `next`): refreshing it after collision advances coalesces adjacent
     // matches ("a a" over positions 0,1,2 must yield freq 2, not 1).
@@ -1467,12 +1457,13 @@ public:
     // the collision-lesser only by landing past a member itself at or
     // past the captured second-min. Both therefore cross the threshold
     // and take the same done-minimizing branch below.
-    template<class S>
+    template<bool Record = false, class S>
     bool nextMatch(S& scorer) {
       if (!positioned) return false;
       auto [activeStart, capturedSecond] = minAndCapturedSecond(scorer);
       int32_t active = activeStart;
       matchLength = endPosition - rebased[(size_t) active];
+      if constexpr (Record) recordMatch(scorer);
       for (;;) {
         // Skipping is only possible while the walk is outside the slop zone,
         // so the in-zone steady state pays one comparison, not a gallop probe.
@@ -1487,13 +1478,25 @@ public:
           active = next.first;
           capturedSecond = next.second;
           matchLength = endPosition - rebased[(size_t) active];
+          if constexpr (Record) recordMatch(scorer);
         } else {
           int64_t candidateLength = endPosition - rebased[(size_t) active];
-          if (candidateLength < matchLength) matchLength = candidateLength;
+          if (candidateLength < matchLength) {
+            matchLength = candidateLength;
+            if constexpr (Record) recordMatch(scorer);
+          }
         }
       }
       positioned = false;
       return matchLength <= (int64_t) slop;
+    }
+
+    int32_t positionMatchLength() const { return (int32_t)matchLength; }
+
+  private:
+    template<class S>
+    void recordMatch(S& scorer) const {
+      if (matchLength <= (int64_t)slop) std::ranges::copy(actual, scorer.matchPositions.begin());
     }
 
     float matchWeight() const {
@@ -1516,10 +1519,10 @@ public:
       rebased = rebasedPositions;
     }
 
-    template<class S>
+    template<bool Record = false, class S>
     bool firstPositionMatch(S& scorer) {
       positioned = false;
-      if (!initPositions(scorer) || !nextMatch(scorer)) return false;
+      if (!initPositions(scorer) || !nextMatch<Record>(scorer)) return false;
       freq = matchWeight();
       freqComplete = false;
       return true;
@@ -1561,6 +1564,19 @@ public:
         freqComplete = true;
       }
       return freq;
+    }
+
+    // Consumes the remaining matches after matches() and before scoreFreq().
+    template<class S>
+    int32_t countPositionMatchesForTests(S& scorer) {
+      assert(!freqComplete);
+      int32_t count = 1;
+      while (nextMatch(scorer)) {
+        freq += matchWeight();
+        count++;
+      }
+      freqComplete = true;
+      return count;
     }
 
     template<class S>
@@ -2037,6 +2053,10 @@ public:
 
     int32_t numMatches() requires (!MatcherPolicy::IS_SLOPPY) {
       return matcher.numMatches(*this);
+    }
+
+    int32_t countPositionMatchesForTests() requires MatcherPolicy::IS_SLOPPY {
+      return matcher.countPositionMatchesForTests(*this);
     }
 
     float phraseFreqForTests() { return matcher.scoreFreq(*this); }
