@@ -1099,8 +1099,8 @@ the emitted group head, including a head chosen by `head_sort`.
 | `escape_html` | Defaults to true. Tagged output escapes `& < > " '` in source text and inserts tags verbatim. Set false to keep source text verbatim. Parts reject this option and both tag options. |
 
 A highlightable field has a TEXT representation and a stored TEXT or STRING
-primary. Each searched TEXT representation analyzes the same stored text
-with its own chain. Highlights cover terms, any-of and combined-field
+primary. Matches from each searched TEXT representation highlight that same
+stored text. Highlights cover terms, any-of and combined-field
 queries, participating phrase tokens (including phrase prefix and sloppy
 matches), rewritten fuzzy terms, and tokens accepted by prefix, wildcard
 and regex patterns. Boolean filter clauses inside the ranking query also
@@ -1126,12 +1126,20 @@ start and end with a plain piece, which may be empty. They preserve the
 source text byte for byte. A phrase can span multiple values when slop
 permits it. Values rejected by analysis supply no marks.
 
-Luxir analyzes the selected stored text again for each returned document.
-CPU and scratch memory grow with the size of those fields and the number of
-searched variants. The request estimates analysis memory at twice the largest
-value per analyzed variant. An individual analyzer call can delay a deadline check,
-including on a value that emits no tokens. Rewriting an explicit highlight
-query can read dictionaries and uses the request's multi-term budget.
+When query planning binds term positions for an eligible stored TEXT
+representation, Luxir selects fragments from those positions. Per-document
+checkpoints let it analyze just the windows needed to place and verify the
+matches and highlights. Whole-value requests, patterns, multiple searched
+representations, and fields without suitable postings or checkpoints use
+whole analysis. A mismatch in a checked window also triggers whole analysis.
+After an analyzer change without reindexing, highlights of older documents
+can miss matches.
+
+The request estimates analysis memory at twice the size of the analyzed
+window, or twice the largest value per searched representation for whole
+analysis. An individual analyzer call can delay a deadline check. Rewriting
+an explicit highlight query can read dictionaries and uses the request's
+multi-term budget.
 
 ## Full request form
 

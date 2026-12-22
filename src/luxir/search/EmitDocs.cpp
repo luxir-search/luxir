@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "EmitDocs.h"
+#include "luxir/analysis/PositionCheckpoints.h"
 #include <set>
 
 namespace luxir {
@@ -48,14 +49,19 @@ void HitDecoratorPlan::bind(IndexReader& reader, std::span<const HitDecorator::Q
       if (input.starts_with('/') || input.starts_with("..") || input.find_first_of("*?") != std::string_view::npos) {
         throw RequestError("expected a single field in the list's row space");
       }
-      const auto& field = resolver.resolveLocal(input, OpClass::RETRIEVE);
-      if (!field.fieldType->hasStoredPhraseSource() || flattenedType(field.fieldType)
-          || field.fieldType->isPluginOutput()) {
+      const bool binary = PositionCheckpoints::isEntry(input);
+      const auto& field = resolver.resolveLocal(binary ? PositionCheckpoints::fieldOf(input) : input, OpClass::RETRIEVE);
+      auto* type = binary ? reader.schema()->physical(field.logicalName) : field.fieldType;
+      if (!type->hasStoredPhraseSource() || flattenedType(type) || type->isPluginOutput()) {
         throw RequestError("expected a stored TEXT, STRING or ID field");
       }
-      auto infos = field.fieldType->type() == FieldType::TEXT
-          ? IndexReader::FieldSegments() : reader.field(field.physicalName);
-      inputs.push_back({field.physicalName, field.fieldType, infos, reader.field(field.fieldType->storedResource_)});
+      auto resource = std::string_view(type->storedResource_);
+      auto infos = !binary && type->type() != FieldType::TEXT
+          ? reader.field(field.physicalName) : IndexReader::FieldSegments();
+      auto storedName = binary ? PositionCheckpoints::storedName(field.physicalName) : field.physicalName;
+      static StoredFieldType checkpointType("checkpoints");
+      if (binary) type = &checkpointType;
+      inputs.push_back({std::move(storedName), resource, type, infos, reader.field(resource)});
     } catch (const RequestError& error) {
       throw RequestError(std::format("Decorator '{}' stored input '{}': {}", name, input, error.what()),
                          "invalid_field");

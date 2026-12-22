@@ -50,6 +50,7 @@ public:
 struct HitDecoratorPlan {
   struct Input {
     std::string name;
+    std::string_view resource;
     FieldType* type;
     IndexReader::FieldSegments infos;
     IndexReader::FieldSegments storedInfos;
