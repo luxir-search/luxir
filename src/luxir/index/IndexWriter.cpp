@@ -1379,6 +1379,8 @@ struct IndexWriter::MergeAdmission {
       return Result::SKIPPED;
     }
     int64_t candidateWorkingSet = workingSet;
+    // Only the budget keeps a client force merge from building an index.
+    const int64_t buildLimit = force && writer.indexRamBudget ? writer.indexRamBudget->totalBytes() : workingSetLimit;
     std::vector<SegmentMerger::FieldCostSource> fieldSources;
     for (const auto& [key, info] : candidateInfos) {
       std::string_view path(key.data(), key.find('\0'));
@@ -1397,7 +1399,7 @@ struct IndexWriter::MergeAdmission {
       context.filesystemTemps = filesystemTemps;
       context.ordMapSpillMinBytes = writer.ordMapSpillMinBytes;
       context.idFilter = writer.idFilterOptions;
-      candidateWorkingSet = std::max(candidateWorkingSet, SegmentMerger::estimateFieldCost(fieldSources, context));
+      candidateWorkingSet = std::max(candidateWorkingSet, SegmentMerger::estimateFieldCostWithin(fieldSources, context, buildLimit));
     }
     if (!force && workingSetLimit > 0 && !sources.empty() && candidateWorkingSet > workingSetLimit) {
       INDEX_DEBUG("mergeSegmentsBody: skipping segment {} because the merge working set would reach {} bytes, over {}",
@@ -4673,9 +4675,15 @@ void IndexWriter::installPublication(CandidatePublication& candidate, const api:
     if (sortChanged) {
       std::erase_if(stalledMerges, [](const StalledMerge& stalled) { return stalled.order || stalled.scratch; });
     }
+    // What a merge needs can change with any definition.
+    bool requirementsChanged = schema != previousSchema && std::erase_if(stalledMerges, [](const StalledMerge& stalled) {
+      return stalled.scratch && stalled.scratch->requiredLimit;
+    }) != 0;
     lastSnapshot.store(snapshot);
     if (ownsState && (policyChanged || oldPolicy != schema->mergePolicy.get() || sortChanged)) {
       ++policyInputsGeneration;
+      _requestMergeCheckLocked();
+    } else if (ownsState && requirementsChanged) {
       _requestMergeCheckLocked();
     }
   }
@@ -5113,6 +5121,7 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
   MergeStage stage(mergeStagePool.get());
   std::vector<MergeSource> sources;
   std::shared_ptr<Schema> mergeSchema;
+  int64_t indexBuildLimit = 0;
   bool retire = false;
   auto cleanup = scope_guard([&] { if (retire) tryDeleteSegments(); });
   std::unique_lock<TimedMutex> tailLock(indexMutex, std::defer_lock);
@@ -5209,6 +5218,7 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
         }
       }
       mergeSchema = getSchema();
+      if (!clientOrigin || msg.respectMergeCaps) indexBuildLimit = _mergeWorkingSetLimit();
       if (reclaim && !sources.empty()) reclaimMerges++;
       // Finish selection before marking any segment: the mark pins it through swap.
       for (const auto& source : sources) {
@@ -5314,6 +5324,7 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
                            termPartitionMinBytes, termPartitionMinRangeBytes,
                            termPartitionMaxRanges, *mergeSchema, storedDictionaries,
                            ordMapSpillMinBytes);
+      merger.indexBuildLimit = indexBuildLimit;
       bool hasSources = std::ranges::any_of(sources, [](const auto& input) { return input.seg->sourceGen != 0; });
       if (hasSources && !mergeSchema->source.enabled) {
         // Open a discarded source only if a stored resource needs its values.
@@ -5672,7 +5683,9 @@ IndexWriter::MergeNext IndexWriter::mergeSegmentsBody(MergeMessage& msg, Selecti
         auto attempted = mergeSchema->indexSort;
         bool sameOrder = attempted == current || (attempted && current && *attempted == *current);
         bool disk = failureKind == MergeFailureKind::SCRATCH_FULL;
-        if (sameOrder) {
+        // A changed definition can lower what the merge needs.
+        bool sameRequirement = !requiredLimit || mergeSchema == getSchema();
+        if (sameOrder && sameRequirement) {
           bool eof = failureKind == MergeFailureKind::SCRATCH_EOF;
           auto it = std::ranges::find_if(stalledMerges, [&](const auto& s) {
             return s.scratch && s.sources == admittedSources && (bool)s.scratch->truncation == eof;

@@ -1986,8 +1986,13 @@ sits at soft pressure while idle, the cause is not request load: look at
 - `indexing.max-merge-working-set-mb` (default `0`, meaning `indexing.max-ram-mb`)
   bounds the estimated working set of a background merge's most expensive
   field (ord column uninversion, term ord maps, geo and range point
-  rebuilds); sources that would push it past the limit wait for a later
-  merge. A force merge over the limit still runs, with a warning. The size of
+  rebuilds, numeric points or postings built from a column); sources that
+  would push it past the limit wait for a later merge. After a change
+  of a numeric or geographic field's `index`, a merge that cannot build the
+  new index within the limit leaves it out and logs that, as long as merging
+  only what the sources have needs less. A
+  force merge over the limit still runs, with a warning, and leaves such an
+  index out only if it does not fit `indexing.max-ram-mb`. The size of
   the segments merges build is set per collection, in the schema's
   `merge_policy` (see [Merge policy](schema.md#merge-policy)).
 - `indexing.merge-max-bytes` and `indexing.merge-max-docs` set this node's

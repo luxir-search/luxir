@@ -385,6 +385,9 @@ class SegmentMerger {
       std::string name;
       std::vector<MergeFieldInfo> fields;
       Space* space = nullptr;
+      // The field in the current schema. Null if undefined, or if the merge
+      // builds no index it asks for (leaveOutIndex).
+      const FieldType* currentType = nullptr;
       bool bootstrapStoredDictionary = false;
       std::function<void(MergeAdmissionDriver&, Batch&, BatchAdmission&)> body;
     };
@@ -439,22 +442,26 @@ class SegmentMerger {
       const auto cap = budget.totalBytes();
       if (cap && headerMinimum > cap) {
         fields.bytes = 0;
-        for (auto& batch : pending) {
-          if (merger.minimumCompletion(batch.cost, fields.streams) > cap) {
-            FieldType::Type type;
-            int flags;
-            batchTypeAndFlags(batch.fields, merger.currentType(batch.fields), type, flags);
-            if (mergesPointRuns(batch.fields, type, flags) ||
-                (pricesTermDictionary(type, flags) && merger.postingsWriter.getDirectory().privateTemps.empty()))
-              batch.cost = merger.estimateCost(*batch.space, batch.fields, true) + batch.postingBytes;
-            if (batch.postingBytes && merger.minimumCompletion(batch.cost, fields.streams) > cap) {
-              std::vector<MergeFieldInfo*> inputs;
-              for (auto& field : batch.fields) inputs.push_back(&field);
-              batch.cost -= batch.postingBytes;
-              batch.postingBytes = merger.priceTerms(inputs, flags, {}, {});
-              batch.cost += batch.postingBytes;
-            }
+        auto fits = [&](const Batch& batch) { return merger.minimumCompletion(batch.cost, fields.streams) <= cap; };
+        auto refine = [&](Batch& batch) {
+          if (fits(batch)) return;
+          FieldType::Type type;
+          int flags;
+          batchTypeAndFlags(batch.fields, batch.currentType, type, flags);
+          if (mergesPointRuns(batch.fields, type, flags) ||
+              (pricesTermDictionary(type, flags) && merger.postingsWriter.getDirectory().privateTemps.empty()))
+            batch.cost = merger.estimateCost(*batch.space, batch.fields, batch.currentType, true) + batch.postingBytes;
+          if (batch.postingBytes && !fits(batch)) {
+            std::vector<MergeFieldInfo*> inputs;
+            for (auto& field : batch.fields) inputs.push_back(&field);
+            batch.cost -= batch.postingBytes;
+            batch.postingBytes = merger.priceTerms(inputs, flags, {}, {});
+            batch.cost += batch.postingBytes;
           }
+        };
+        for (auto& batch : pending) {
+          refine(batch);
+          if (!fits(batch) && merger.leaveOutIndex(batch, cap)) refine(batch);
           fields.bytes = std::max(fields.bytes, batch.cost);
         }
       }
@@ -697,6 +704,10 @@ public:
   // source readers by input ordinal, null for an input without one. Values of
   // source-backed stored fields are written out of them into stored fields.
   std::function<std::unique_ptr<SourceReader>(size_t)> openDroppedSource;
+
+  // A field that would hold more than this builds no missing index; 0 leaves
+  // only the RAM budget to decide. Merge selection prices by the same limit.
+  int64_t indexBuildLimit = 0;
 
   SegmentMerger(std::span<const MergeInput> inputs,
                 PostingsWriter& postingsWriter, MergeReservations& reserves,
@@ -994,11 +1005,9 @@ private:
       // If merging would break any of the segment max constraints (i.e. number of unique terms in a field)
       // we could bail early.
 
-      batch.cost = estimateCost(space, batch.fields);
-      if (reorder && !batch.fields.front().record->stored()) {
-        batch.postingBytes = pricePostingStreams(batch.fields);
-        batch.cost += batch.postingBytes;
-      }
+      batch.currentType = schema.getFieldTypePtr(batch.name);
+      priceBatch(batch);
+      if (indexBuildLimit > 0 && batch.cost > indexBuildLimit) leaveOutIndex(batch, indexBuildLimit);
       batch.work = estimateWork(batch.fields);
       if (batch.fields[0].record->stored()) {
         auto format = storedFormat(batch.name);
@@ -1008,13 +1017,44 @@ private:
         std::string_view resource = batch.name;
         Signal::emit("storedFieldsMergePlan", &resource, &batch.cost, &batch.bootstrapStoredDictionary);
       }
-      batch.streams = estimateStreams(batch.fields);
       batch.body = [this](MergeAdmissionDriver& driver, MergeAdmissionDriver::Batch& current,
                           MergeAdmissionDriver::BatchAdmission& admission) {
         mergeField(*current.space, current, driver, admission);
       };
       batches.push_back(std::move(batch));
     }
+  }
+
+  void priceBatch(MergeAdmissionDriver::Batch& batch) const {
+    batch.cost = estimateCost(*batch.space, batch.fields, batch.currentType);
+    batch.postingBytes = 0;
+    if (reorder && !batch.fields.front().record->stored()) {
+      batch.postingBytes = pricePostingStreams(batch.fields, batch.currentType);
+      batch.cost += batch.postingBytes;
+    }
+    batch.streams = estimateStreams(batch.fields, batch.currentType);
+  }
+
+  // Building the index the schema asks for can cost more than the merge may
+  // hold. The index is optional, so merge what the sources have instead; a
+  // later merge can still build it. Returns whether that is cheaper.
+  bool leaveOutIndex(MergeAdmissionDriver::Batch& batch, int64_t limit) const {
+    if (!batch.currentType || FieldType::storage(batch.fields.front().record->type) != FieldType::Storage::INT64)
+      return false;
+    auto* wanted = std::exchange(batch.currentType, nullptr);
+    int64_t cost = batch.cost, postingBytes = batch.postingBytes;
+    int32_t streams = batch.streams;
+    priceBatch(batch);
+    if (batch.cost < cost) {
+      LOG_INFO("Merge does not build the index=\"{}\" structures of field '{}': that needs {} bytes, over {}",
+               wanted->flags_ & FieldType::INDEX_DOCS ? "match" : "range", batch.name, cost, limit);
+      return true;
+    }
+    batch.currentType = wanted;
+    batch.cost = cost;
+    batch.postingBytes = postingBytes;
+    batch.streams = streams;
+    return false;
   }
 
   static uint64_t estimateOutputBytes(std::span<const MergeInput> inputs) {
@@ -1045,11 +1085,6 @@ private:
                                     [&](int32_t row) { return seg.isLive(row); });
   }
 
-  // The field's definition in the schema this merge runs under, if it has one.
-  const FieldType* currentType(std::span<const MergeFieldInfo> fields) const {
-    return schema.getFieldTypePtr((std::string_view)fields.front().record->name);
-  }
-
   // Whether every source that holds values also holds their postings.
   template <class Fields>
   static bool allIndexed(const Fields& fields) {
@@ -1074,7 +1109,8 @@ private:
   }
 
   // Over MergeFieldInfo or FieldCostSource: both name the record `record`.
-  // `current` is the field's definition in the current schema, or null.
+  // `current` is the field's definition in the current schema, or null when it
+  // has none or the merge builds no index it asks for.
   template <class Fields>
   static void batchTypeAndFlags(const Fields& fields, const FieldType* current, FieldType::Type& type,
                                 int32_t& allFlags) {
@@ -1088,8 +1124,9 @@ private:
     }
     // Index structures over an int64 column only accelerate it, and a merge
     // can build any of them from the column. They follow the current schema,
-    // so a change of index mode reaches existing data as it merges. A field
-    // the schema no longer defines this way keeps what its sources have.
+    // so a change of index mode reaches existing data as it merges. Without a
+    // definition of this type, postings remain if every source has them and
+    // points if any source does.
     if (FieldType::storage(type) == FieldType::Storage::INT64) {
       constexpr int32_t indexFlags = FieldType::INDEX_DOCS_FREQS_POSITIONS | FieldType::INDEX_RANGE;
       if (current && current->type_ == type) allFlags = (allFlags & ~indexFlags) | (current->flags_ & indexFlags);
@@ -1179,10 +1216,10 @@ private:
     return maximum;
   }
 
-  int64_t pricePostingStreams(std::span<MergeFieldInfo> fields) const {
+  int64_t pricePostingStreams(std::span<MergeFieldInfo> fields, const FieldType* current) const {
     FieldType::Type type;
     int flags;
-    batchTypeAndFlags(fields, currentType(fields), type, flags);
+    batchTypeAndFlags(fields, current, type, flags);
     if (!(flags & FieldType::INDEX_DOCS) || rebuildsNumericTerms(fields, type, flags)) return 0;
     std::vector<MergeFieldInfo*> inputs;
     for (auto& field : fields) inputs.push_back(&field);
@@ -1237,7 +1274,8 @@ private:
     return longest;
   }
 
-  int64_t estimateCost(const Space& space, std::span<const MergeFieldInfo> fields, bool refine = false) const {
+  int64_t estimateCost(const Space& space, std::span<const MergeFieldInfo> fields, const FieldType* current,
+                       bool refine = false) const {
     assert(!fields.empty());
     if (fields[0].record->stored()) {
       StoredChunkFormat format = storedFormat(std::string_view(fields[0].record->name));
@@ -1268,7 +1306,6 @@ private:
 
     FieldType::Type type;
     int32_t allFlags;
-    const auto* current = currentType(fields);
     batchTypeAndFlags(fields, current, type, allFlags);
     bool points = mergesPointRuns(fields, type, allFlags);
     std::vector<FieldCostSource> sources;
@@ -1407,7 +1444,8 @@ public:
       if (!hasOneDimensionalPoints(type, allFlags)) {
         // Every value may be a distinct term.
         auto blocks = ceilDiv((uint64_t)numValues, (uint64_t)Postings::TERMS_BLOCK_SIZE);
-        termBytes = (int64_t)(TrieBuilder::encodedWorkspace(blocks, context.filesystemTemps, sizeof(int64_t))
+        termBytes = (int64_t)(3 * blocks * sizeof(uint64_t)
+            + TrieBuilder::encodedWorkspace(blocks, context.filesystemTemps, sizeof(int64_t))
             + TextWriter::DictionaryRouting::guideWorkspace(blocks, context.filesystemTemps, sizeof(int64_t)));
       }
       return MergeCostModel::LIGHT_BYTES + reorderBytes + termBytes
@@ -1472,6 +1510,16 @@ public:
     return routing + MergeCostModel::LIGHT_BYTES + rebuiltBytes + reorderBytes;
   }
 
+  // The same for a merge that leaves out an index it cannot build within
+  // `limit` bytes (0 is unlimited), as leaveOutIndex does.
+  static int64_t estimateFieldCostWithin(std::span<const FieldCostSource> fields, FieldCostContext context,
+                                         int64_t limit) {
+    int64_t cost = estimateFieldCost(fields, context);
+    if (limit <= 0 || cost <= limit || !context.currentType) return cost;
+    context.currentType = nullptr;
+    return std::min(cost, estimateFieldCost(fields, context));
+  }
+
 private:
   // In postings and values processed. A merged term is a heap step over the
   // sources plus per-term encoding, worth many postings.
@@ -1493,7 +1541,7 @@ private:
     return work;
   }
 
-  int32_t estimateStreams(std::span<const MergeFieldInfo> fields) const {
+  static int32_t estimateStreams(std::span<const MergeFieldInfo> fields, const FieldType* current) {
     assert(!fields.empty());
     if (fields[0].record->stored()) {
       return MergeCostModel::STORED_STREAMS;
@@ -1501,7 +1549,7 @@ private:
 
     FieldType::Type type;
     int32_t allFlags;
-    batchTypeAndFlags(fields, currentType(fields), type, allFlags);
+    batchTypeAndFlags(fields, current, type, allFlags);
     auto storage = FieldType::storage(type);
 
     if (storage == FieldType::Storage::TERMS && (allFlags & FieldType::INDEX_DOCS) != 0) {
@@ -2785,7 +2833,7 @@ private:
     // TODO: gather other stats to help us build the field (like if it's a dense field!)
     int32_t allFlags;
     FieldType::Type type;
-    batchTypeAndFlags(mergeFieldInfos, currentType(mergeFieldInfos), type, allFlags);
+    batchTypeAndFlags(mergeFieldInfos, batch.currentType, type, allFlags);
     bool rebuildTerms = rebuildsNumericTerms(mergeFieldInfos, type, allFlags);
     int32_t commonFlags = ~0;
     int32_t indexedFlags = 0;

@@ -1681,8 +1681,14 @@ range types) needs no reindex. Each segment keeps the index it was written
 with, and queries read whichever is there or scan the column, so results do not
 change. A merge builds the index the current definition asks for from the
 column, or drops it. A segment that does not merge keeps its old index.
-Building an index from a column sorts the live values in memory (about 16 bytes
-each), which counts toward the merge working set.
+Building a missing index sorts its live values in memory: about 16 bytes each
+for numbers, somewhat more for geographic and range types. When that does not
+fit the merge's memory limits (see
+[`indexing.max-merge-working-set-mb`](operations.md)), the merge runs without
+the new index and logs it. It then keeps `match` postings only if every source
+has them, and keeps a `range` index if any source has one, which still means
+building the missing part. A later merge that can afford the new index builds
+it.
 
 Changing a `string` field between indexed and column-only (`index: "none"`)
 storage leaves existing segments in their original layout. Background

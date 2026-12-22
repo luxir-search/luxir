@@ -4,9 +4,11 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <format>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 #include "luxir/index/SegmentMerger.h"
 #include "luxir/query/NumericPredicateQuery.h"
@@ -260,7 +262,7 @@ TEST_F(NumericMatchTest, denseFlagFillsFromTheColumn) {
 // indexed under it.
 TEST_F(NumericMatchTest, mergeFollowsCurrentIndexMode) {
   const std::array modes{IM::NONE, IM::MATCH, IM::RANGE};
-  for (auto type : {FC::INT, FC::DOUBLE, FC::DATE}) for (auto multi : {MM::SINGLE, MM::SET, MM::ARRAY})
+  for (auto type : {FC::INT, FC::DOUBLE, FC::DATE, FC::DECIMAL}) for (auto multi : {MM::SINGLE, MM::SET, MM::ARRAY})
   for (auto from : modes) for (auto to : modes) for (bool sorted : {false, true}) {
     SCOPED_TRACE(std::format("type={} multi={} from={} to={} sorted={}", (int)type, (int)multi, (int)from, (int)to, sorted));
     CollectionHelper helper;
@@ -273,6 +275,7 @@ TEST_F(NumericMatchTest, mergeFollowsCurrentIndexMode) {
         f.type = type;
         f.index = index;
         f.multi = multi;
+        if (type == FC::DECIMAL) f.scale = 2;
       }
       auto& rank = schema.field("rank");
       rank.type = FC::INT;
@@ -323,7 +326,7 @@ TEST_F(NumericMatchTest, mergeFollowsCurrentIndexMode) {
 
     MemPool pool;
     Query::Context context(pool, *reader);
-    int64_t seven = type == FC::DOUBLE ? doubleToSortableInt64(7) : 7;
+    int64_t seven = type == FC::DOUBLE ? doubleToSortableInt64(7) : type == FC::DECIMAL ? 700 : 7;
     NumericPredicateQuery query("m", seven, seven);
     if (to == IM::MATCH && changed->terms()) {
       query.forcedArm = NumericPredicateQuery::ScorerArm::POSTINGS;
@@ -337,7 +340,7 @@ TEST_F(NumericMatchTest, mergeFollowsCurrentIndexMode) {
   }
 }
 
-// A field the schema no longer defines keeps the structures its sources share.
+// Without a definition, a merge keeps postings only if every source has them.
 TEST_F(NumericMatchTest, mergeWithoutDefinitionKeepsSourceStructures) {
   CollectionHelper helper;
   auto writer = helper.getIndexWriter();
@@ -366,6 +369,145 @@ TEST_F(NumericMatchTest, mergeWithoutDefinitionKeepsSourceStructures) {
   ASSERT_EQ(1u, reader->segments().size());
   EXPECT_EQ(nullptr, reader->field("mixed").at(0)->terms());
   EXPECT_NE(nullptr, reader->field("match").at(0)->terms());
+}
+
+// Template and nested fields resolve to their definition by full name.
+TEST_F(NumericMatchTest, mergeFollowsTemplateAndNestedIndexMode) {
+  CollectionHelper helper;
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(1000);
+  int id = 0;
+  for (auto mode : {IM::NONE, IM::MATCH}) {
+    SchemaBuilder schema;
+    schema.field("items").type = FC::NESTED;
+    for (auto* f : {&schema.templ("_tm"), &schema.field("items.price")}) {
+      f->type = FC::INT;
+      f->index = mode;
+    }
+    schema.set(helper.collection());
+    CollectionHelper::UpdateBuilder update;
+    auto json = std::format(R"({{"id":"{}","x_tm":7,"items":[{{"price":7}},{{"price":8}}]}})", id++);
+    update.addRaw([&](api::Map& doc, std::pmr::memory_resource& mr) { EXPECT_TRUE(api::read_json(doc, json, mr)); });
+    update.commit();
+    ASSERT_TRUE(helper.submit(update).success);
+  }
+  CollectionHelper::UpdateBuilder merge;
+  merge.commit(true, 1);
+  ASSERT_TRUE(helper.submit(merge).success);
+  auto reader = writer->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  EXPECT_EQ(1, reader->field("x_tm").at(0)->indexedTotals().numTerms);
+  const auto* price = reader->segments()[0].segmentCore().spaceReader("items")->fieldInfo("items.price");
+  ASSERT_NE(nullptr, price);
+  EXPECT_EQ(2, price->indexedTotals().numTerms);
+  EXPECT_EQ(4, price->indexedTotals().sumDocFreq);
+}
+
+namespace {
+constexpr int BUDGET_VALUES = 50000;  // per segment
+
+void setFieldMode(CollectionHelper& helper, IM mode) {
+  SchemaBuilder schema;
+  auto& f = schema.field("m");
+  f.type = FC::INT;
+  f.index = mode;
+  schema.set(helper.collection());
+}
+
+void addBudgetSegment(CollectionHelper& helper) {
+  std::vector<Doc> docs;
+  for (int i = 0; i < BUDGET_VALUES; i++) docs.push_back(flatdoc("m", i));
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+}
+
+// The working set of merging field "m" of every segment under the current schema.
+int64_t mergeCost(CollectionHelper& helper) {
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto schema = helper.collection().getSchema();
+  std::vector<SegmentMerger::FieldCostSource> sources;
+  SegmentMerger::FieldCostContext context;
+  for (size_t i = 0; i < reader->segments().size(); i++) {
+    int32_t rows = reader->segments()[i].maxDoc();
+    sources.push_back({reader->field("m").at(i), rows, rows});
+    context.mergedMaxDoc += rows;
+  }
+  context.rootMaxDoc = context.mergedMaxDoc;
+  context.currentType = schema->getFieldTypePtr("m");
+  return SegmentMerger::estimateFieldCost(sources, context);
+}
+
+int64_t countMatches(CollectionHelper& helper, std::string_view value) {
+  auto req = localReq(helper.getSearchEngine());
+  req->collection("main").topDocs("q").limit(1).countLimit().matchQuery("m", value);
+  req->execute();
+  EXPECT_TRUE(req->ok()) << req->errorMsg();
+  return req->getMatchCount();
+}
+}  // namespace
+
+// An index that does not fit the limit is left out rather than the merge, and
+// a later merge can build it. The limit is the working set of a merge within
+// caps, or the RAM budget of any merge.
+TEST_F(NumericMatchTest, unaffordableIndexIsLeftOut) {
+  for (auto mode : {IM::MATCH, IM::RANGE}) for (bool caps : {true, false}) {
+    SCOPED_TRACE(std::format("mode={} caps={}", (int)mode, caps));
+    CollectionHelper helper;
+    helper.clear();
+    auto writer = helper.getIndexWriter();
+    writer->setMergeFactor(1000);
+    setFieldMode(helper, IM::NONE);
+    for (int i = 0; i < 2; i++) addBudgetSegment(helper);
+    setFieldMode(helper, mode);
+    auto& budget = helper.getNode().getIndexRamBudget();
+    auto total = budget.totalBytes();
+    auto restore = scope_guard([&] { budget.setTotalBytes(total); });
+    if (caps) writer->maxMergeWorkingSetBytes = mergeCost(helper) - 1;
+    else budget.setTotalBytes(mergeCost(helper) - 1);
+    auto merge = [&](bool built) {
+      CollectionHelper::UpdateBuilder update;
+      update.commit(true, 1, caps);
+      auto result = helper.submit(update);
+      ASSERT_TRUE(result.success) << result.error_message;
+      auto reader = writer->snapshots.readers.getReader();
+      ASSERT_EQ(1u, reader->segments().size());
+      EXPECT_EQ(built && mode == IM::MATCH, reader->field("m").at(0)->terms() != nullptr);
+      EXPECT_EQ(built && mode == IM::RANGE, reader->field("m").at(0)->points() != nullptr);
+    };
+    merge(false);
+    EXPECT_EQ(2, countMatches(helper, "77"));
+    writer->maxMergeWorkingSetBytes = 0;
+    budget.setTotalBytes(total);
+    addBudgetSegment(helper);
+    merge(true);
+    EXPECT_EQ(3, countMatches(helper, "77"));
+  }
+}
+
+// A merge parked on what it needs runs once a definition lowers that.
+TEST_F(NumericMatchTest, schemaChangeReleasesParkedMerge) {
+  CollectionHelper helper;
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(1000);
+  for (auto mode : {IM::NONE, IM::RANGE}) {
+    setFieldMode(helper, mode);
+    addBudgetSegment(helper);
+  }
+  auto& budget = helper.getNode().getIndexRamBudget();
+  auto total = budget.totalBytes();
+  auto restore = scope_guard([&] { budget.setTotalBytes(total); });
+  // Selection admits the field alone; the merge also needs output buffers.
+  budget.setTotalBytes(mergeCost(helper));
+  writer->setMergeFactor(2);
+  auto wait = [](auto&& done) {
+    for (int i = 0; i < 1000 && !done(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return done();
+  };
+  ASSERT_TRUE(wait([&] { return writer->testMergeHold().stalls == 1; }));
+  EXPECT_EQ(2u, writer->snapshots.readers.getReader()->segments().size());
+  setFieldMode(helper, IM::NONE);
+  ASSERT_TRUE(wait([&] { return helper.durableSegmentCount() == 1; }));
+  EXPECT_EQ(nullptr, writer->snapshots.readers.getReader()->field("m").at(0)->points());
+  EXPECT_EQ(2, countMatches(helper, "77"));
 }
 
 TEST_F(NumericMatchTest, mergeCostCountsPostingsBuiltFromColumn) {
