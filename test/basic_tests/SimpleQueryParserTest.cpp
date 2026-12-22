@@ -13,6 +13,7 @@
 #include <memory_resource>
 #include <string>
 
+#include "luxir/query/SimpleQueryInput.h"
 #include "luxir/query/SimpleQueryParser.h"
 #include "luxir/schema/Schema.h"
 
@@ -862,4 +863,48 @@ TEST_F(SimpleQueryParserTest, warningsFollowTheInput) {
   // Depth is declared where the first ignored parenthesis stands.
   EXPECT_EQ("fuzzy_clamped depth_clamped numeric_field_value ",
             codes("a~5 " + std::string(64, '(') + "count:x" + std::string(64, ')') + " b~6"));
+}
+
+// ---- the input itself: units and where they stand ----
+
+TEST_F(SimpleQueryParserTest, unitsKeepTheirPlaceInTheInput) {
+  using Kind = SimpleQueryUnit::Kind;
+  using Sign = SimpleQueryUnit::Sign;
+  std::string_view q = "+title:\"\xc3\xa9\\\"x\"~2 -(foo\\:bar | (baz*) \"open) site:qux~1 *:*";
+  auto input = parseSimpleQueryInput(q, {[](std::string_view) { return false; }}, arena);
+  struct Expected {
+    Kind kind;
+    std::string_view raw, value, head, text;
+    Sign sign = Sign::NONE;
+    size_t members = 0;
+  };
+  const Expected expected[] = {
+      {Kind::PHRASE, "+title:\"\xc3\xa9\\\"x\"~2", "\xc3\xa9\\\"x", "title:", "\xc3\xa9\"x", Sign::REQUIRED},
+      {Kind::GROUP, "-(foo\\:bar | (baz*) \"open)", "foo\\:bar | (baz*) \"open", "", "", Sign::PROHIBITED, 5},
+      {Kind::WORD, "foo\\:bar", "foo\\:bar", "", "foo:bar"},
+      {Kind::PIPE, "|", "", "", ""},
+      {Kind::GROUP, "(baz*)", "baz*", "", "", Sign::NONE, 1},
+      {Kind::PREFIX, "baz*", "baz", "", "baz"},
+      {Kind::WORD, "open", "open", "", "open"},
+      {Kind::FUZZY, "site:qux~1", "qux", "site:", "qux"},
+      {Kind::ALL, "*:*", "", "", ""}};
+  EXPECT_EQ(q, input.raw);
+  ASSERT_EQ(std::size(expected), input.units.size());
+  auto slice = [&](SourceSpan span) { return q.substr(span.start, span.end - span.start); };
+  for (size_t i = 0; i < input.units.size(); i++) {
+    const auto& unit = input.units[i];
+    const auto& want = expected[i];
+    SCOPED_TRACE(want.raw);
+    EXPECT_EQ(want.kind, unit.kind);
+    EXPECT_EQ(want.raw, slice(unit.raw));
+    EXPECT_EQ(want.value, slice(unit.value));
+    EXPECT_EQ(want.head, unit.head);
+    EXPECT_EQ(want.text, unit.text);
+    EXPECT_EQ(want.sign, unit.sign);
+    EXPECT_EQ(want.members, unit.members);
+  }
+  // Text without escapes is not copied.
+  EXPECT_EQ(q.data() + input.units[5].value.start, input.units[5].text.data());
+  EXPECT_EQ("site:qux", input.units[7].token);
+  EXPECT_EQ(1, input.units[7].edits);
 }
