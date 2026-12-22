@@ -204,23 +204,22 @@ private:
     // Without its quote name:"foo reads as name:foo, but the name was judged,
     // and a narrowed one declared, when the quote was found.
     if (unit.quoteDropped) searchField(unit.name());
-    std::optional<int32_t> edits = unit.edits;
-    if (edits > 2) {
-      warn("fuzzy_clamped",
-           fmt::format("fuzzy edit distance {} clamped to the supported maximum of 2", *edits));
-      edits = 2;
-    }
 
     // A head that is not a queryable/allowed field leaves the whole token as
     // literal text, and so does a missing value, except in name:* (has a value).
+    // '*' and '~' that the field cannot read are text too.
     std::optional<Field> field;
+    Kind kind = unit.kind;
+    std::string_view text = unit.token;
     if (!unit.head.empty() && !unit.text.empty()) {
       field = searchField(unit.name());
-      if (field && exactOnly(*field->type) && unit.kind != Kind::WORD) {
+      if (field && exactOnly(*field->type) && kind != Kind::WORD) {
         warn("numeric_field_syntax",
              fmt::format("field '{0}' requires exact-match syntax; wildcard '*' and fuzzy '~' do not "
                          "apply - use {0}:value for an exact match", field->name));
         field.reset();
+        kind = Kind::WORD;
+        text = api::build::arenaStr(arena, fmt::format("{}{}", text, unit.suffix));
       }
       if (field && !takesValue(*field, unit.text)) field.reset();
     } else if (!unit.head.empty() && unit.kind == Kind::PREFIX && existsField(unit.name())) {
@@ -229,8 +228,14 @@ private:
       return node(exists);
     }
 
-    std::string_view text = field ? unit.text : unit.token;
-    if (unit.kind == Kind::PREFIX) {
+    if (field) text = unit.text;
+    std::optional<int32_t> edits = unit.edits;
+    if (kind == Kind::FUZZY && edits > 2) {
+      warn("fuzzy_clamped",
+           fmt::format("fuzzy edit distance {} clamped to the supported maximum of 2", *edits));
+      edits = 2;
+    }
+    if (kind == Kind::PREFIX) {
       return perField(over(field), [&](const Field& f) {
         api::PrefixQuery prefix;
         prefix.field = f.name;
@@ -238,7 +243,7 @@ private:
         return prefix;
       });
     }
-    if (unit.kind == Kind::FUZZY && edits != 0) {  // foo~0 is a plain word
+    if (kind == Kind::FUZZY && edits != 0) {  // foo~0 is a plain word
       return perField(over(field), [&](const Field& f) {
         api::FuzzyQuery fuzzy;
         fuzzy.field = f.name;

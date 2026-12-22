@@ -673,6 +673,9 @@ applies when the rescore is a non-scoring filter. In the expression form:
 | `allowed_fields` | Optional allowlist for `field:value`; empty permits every queryable schema field. |
 | `analyzer` | Optional [registered analyzer name](#query-time-analyzer) for term and phrase clauses on text fields. Other fields and prefix and fuzzy clauses are unaffected. |
 
+A `\` makes the next character text, so input with every special character
+escaped is searched as words: `\*:\*` is not every document.
+
 Unsupported syntax in `q` degrades to literal terms or produces a search
 warning. The [Quickstart](quickstart.md#forgiving-end-user-search)
 shows the intended search-box use.

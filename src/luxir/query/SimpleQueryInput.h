@@ -56,6 +56,7 @@ struct SimpleQueryUnit {
   std::string_view head{};         // "name:" before the value, if any
   std::string_view text{};         // the value without escapes
   std::string_view token{};        // WORD, PREFIX, FUZZY: head and text together
+  std::string_view suffix{};       // PREFIX, FUZZY: what follows them, '*' or '~1'
 
   std::string_view name() const { return head.substr(0, head.size() - !head.empty()); }
 };

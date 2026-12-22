@@ -308,6 +308,9 @@ TEST_F(SimpleQueryParserTest, prefixOperator) {
   EXPECT_EQ("ab*c", matchVal(*parse("ab*c").root));
   // escaped star is literal
   EXPECT_EQ("abc*", matchVal(*parse("abc\\*").root));
+  // and so *:* is a word like any other
+  EXPECT_EQ("*:*", matchVal(*parse("\\*:\\*").root));
+  EXPECT_EQ("*", matchVal(*parse("\\*").root));
 }
 
 TEST_F(SimpleQueryParserTest, fuzzyOperator) {
@@ -558,23 +561,25 @@ TEST_F(SimpleQueryParserTest, quotedNumericValueIsExactMatch) {
 }
 
 TEST_F(SimpleQueryParserTest, numericFieldWildcardDegrades) {
-  // '*' has no numeric meaning: the whole token becomes text, with a teaching
-  // warning
-  auto r = parse("count:10*");
-  const auto* p = std::get_if<api::PrefixQuery>(&r.root->kind);
-  ASSERT_NE(nullptr, p);
-  EXPECT_EQ("body", p->field);
-  EXPECT_EQ("count:10", p->prefix);
-  EXPECT_TRUE(hasWarning(r, "numeric_field_syntax"));
+  // '*' has no numeric meaning: all that is typed becomes a word, with a
+  // teaching warning
+  for (auto [q, text] : {std::pair{"count:10*", "count:10*"}, {"count:1\\0*", "count:10*"}, {"-count:10*", "count:10*"}}) {
+    auto r = parse(q);
+    const api::Query& leaf = q[0] == '-' ? asBool(*r.root).prohibited[0] : *r.root;
+    EXPECT_EQ("body", asMatch(leaf).field) << q;
+    EXPECT_EQ(text, matchVal(leaf)) << q;
+    EXPECT_TRUE(hasWarning(r, "numeric_field_syntax"));
+  }
 }
 
 TEST_F(SimpleQueryParserTest, numericFieldFuzzyDegrades) {
-  auto r = parse("count:10~1");
-  const auto* f = std::get_if<api::FuzzyQuery>(&r.root->kind);
-  ASSERT_NE(nullptr, f);
-  EXPECT_EQ("body", f->field);
-  EXPECT_EQ("count:10", f->term);
-  EXPECT_TRUE(hasWarning(r, "numeric_field_syntax"));
+  for (std::string_view q : {"count:10~1", "count:10~", "count:10~7"}) {
+    auto r = parse(q);
+    EXPECT_EQ("body", asMatch(*r.root).field);
+    EXPECT_EQ(q, matchVal(*r.root));
+    ASSERT_EQ(1u, r.warnings.size());
+    EXPECT_EQ("numeric_field_syntax", r.warnings[0].code);
+  }
 }
 
 TEST_F(SimpleQueryParserTest, numericFieldExistenceStar) {
@@ -832,7 +837,6 @@ TEST_F(SimpleQueryParserTest, corners) {
       {"a*~1", "body:a*~1", "body:a*~1"},
       {"a~99999999999", "body:a", "body:a"},
       {"*:*~2", "(*:* body:~2)", "(+*:* +body:~2)"},
-      {"\\*:\\*", "*:*", "*:*"},
       // a group ends the boundary if something is in it
       {"-((a )\"x) \"b\"", "(body:\"b\"~0 -(body:a body:\"x))", "(+body:\"b\"~0 -(+body:a +body:\"x))"},
       {"(( )\"x) b\" c)", "(body:\"x) b\"~0 body:c)", "(+body:\"x) b\"~0 +body:c)"}}) {
@@ -856,9 +860,9 @@ TEST_F(SimpleQueryParserTest, warningsFollowTheInput) {
   EXPECT_EQ("'x' is not a valid integer value for field 'count'; treated as text",
             parse("count:x count:y").warnings[0].message);
   EXPECT_EQ("phrase_slop_clamped exists_field_unknown field_narrowed ", codes("\"a b\"~99999999999 site:* status:a"));
-  // A name is judged before the suffix of a phrase, and after that of a word.
+  // A name is judged before the suffix.
   EXPECT_EQ("field_narrowed phrase_slop_malformed ", codes("status:\"a b\"~z"));
-  EXPECT_EQ("fuzzy_clamped field_narrowed ", codes("status:a~5"));
+  EXPECT_EQ("field_narrowed fuzzy_clamped ", codes("status:a~5"));
   EXPECT_EQ("field_narrowed fuzzy_clamped ", codes("status:\"a~5"));
   EXPECT_EQ("field_narrowed ", codes("status:\""));
   EXPECT_EQ("", codes("status:"));

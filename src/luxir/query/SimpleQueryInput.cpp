@@ -328,8 +328,8 @@ private:
 
     Unit unit{.kind = Kind::WORD, .quoteDropped = quoteDropped,
               .value = {valueStart, cur.position()}, .token = readSince(start)};
-    if (unit.token == "*:*") {
-      // the traditional Lucene/Solr match-all spelling
+    if (cur.slice(start, cur.position()) == "*:*") {
+      // the traditional Lucene/Solr match-all spelling; escaped it is text
       add({.kind = Kind::ALL, .raw = {start, cur.position()}});
       return true;
     }
@@ -342,6 +342,7 @@ private:
       unit.token.remove_suffix(1);
       unit.value.end--;
     }
+    unit.suffix = cur.slice(unit.value.end, cur.position());
     unit.raw = {start, cur.position()};
     unit.head = unit.token.substr(0, headSize);
     unit.text = unit.token.substr(headSize);
