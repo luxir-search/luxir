@@ -5864,11 +5864,12 @@ public:
             bool para = (localRng.rint(100) < PERCENT_PARA);
             std::string json;
             ASSERT_TRUE(api::write_json(req->proto, json));
-            SCOPED_TRACE(fmt::format("--gtest_random_seed={} index {} request {}: {}",
-                                     testing::UnitTest::GetInstance()->random_seed(), iteration, testNum, json));
+            // Every message ends with this. A SCOPED_TRACE would leak in a worker thread.
+            std::string repeat = fmt::format("--gtest_random_seed={} index {} request {}: {}\n",
+                                             testing::UnitTest::GetInstance()->random_seed(), iteration, testNum, json);
             req->execute(para);
 
-            ASSERT_EQ(1u, req->responses.size());
+            ASSERT_EQ(1u, req->responses.size()) << repeat;
 
             // Verify facet results
             const auto& response = req->responses[0]->proto;
@@ -5978,7 +5979,7 @@ public:
                   }
                 }
               };
-            verifyOps(req->proto.ops, response.ops, expected, "");
+            verifyOps(req->proto.ops, response.ops, expected, repeat);
           }  // end of for loop in lambda
         });  // end of parallel_for
 
