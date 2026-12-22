@@ -489,7 +489,7 @@ public:
         std::string text;
         std::string_view columnName() const override { return "label"; }
         void decorate(std::span<const segdoc>, std::span<const uint32_t> rows,
-                      std::span<api::Val> out, std::pmr::memory_resource& mr) const override {
+                      StoredValues, std::span<api::Val> out, std::pmr::memory_resource& mr) const override {
           for (uint32_t row : rows) {
             char* copy = (char*)mr.allocate(text.size(), alignof(char));
             std::memcpy(copy, text.data(), text.size());
@@ -501,6 +501,40 @@ public:
       label->text = std::string(params.requireString("text"));
       return label;
     });
+    // Reports the number, length, and first two code points of the stored values.
+    for (std::string_view name : {"stored_prefix", "stored_prefix2"}) {
+      r.hitDecorators.add(std::string(name), [name](DecoratorContext&, const ParamReader& params) {
+        struct Prefix : HitDecorator {
+          std::string_view name;
+          std::string field;
+          std::string_view input;
+
+          Prefix(std::string_view name, std::string_view field) : name(name), field(field) {}
+          std::string_view columnName() const override { return name; }
+          void bind(std::span<const QuerySource>) override { input = field; }
+          std::span<const std::string_view> storedInputs() const override { return {&input, 1}; }
+          void decorate(std::span<const segdoc> docs, std::span<const uint32_t> rows,
+                        StoredValues stored, std::span<api::Val> out, std::pmr::memory_resource& mr) const override {
+            auto first = docs[rows.front()];
+            Signal::emit("exampleStoredDecorate", &first);
+            for (uint32_t row : rows) {
+              auto values = stored(0, row);
+              std::string summary = std::to_string(values.size());
+              for (auto value : values) {
+                size_t end = 0;
+                for (int i = 0; i < 2 && end < value.size(); ++i) {
+                  ++end;
+                  while (end < value.size() && ((uint8_t)value[end] & 0xc0) == 0x80) ++end;
+                }
+                summary += std::format(":{}:{}", value.size(), value.substr(0, end));
+              }
+              out[row].kind = api::build::arenaStr(mr, summary);
+            }
+          }
+        };
+        return std::make_shared<Prefix>(name, params.requireString("field"));
+      });
+    }
     // A request-wide term summary, collected once during serial planning.
     r.hitDecorators.add("ranking_terms", [](DecoratorContext&, const ParamReader&) {
       struct Terms : HitDecorator, QueryVisitor {
@@ -521,7 +555,7 @@ public:
           text += term;
         }
         void decorate(std::span<const segdoc>, std::span<const uint32_t> rows,
-                      std::span<api::Val> out, std::pmr::memory_resource& mr) const override {
+                      StoredValues, std::span<api::Val> out, std::pmr::memory_resource& mr) const override {
           for (uint32_t row : rows) {
             char* copy = (char*)mr.allocate(text.size(), alignof(char));
             std::memcpy(copy, text.data(), text.size());

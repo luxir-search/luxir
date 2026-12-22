@@ -36,7 +36,7 @@ void NamedQueries::bind(std::span<const QuerySource> sources) {
 }
 
 void NamedQueries::decorate(std::span<const segdoc> docs, std::span<const uint32_t> rows,
-                            std::span<api::Val> out, std::pmr::memory_resource& mr) const {
+                            StoredValues, std::span<api::Val> out, std::pmr::memory_resource& mr) const {
   if (rows.empty()) return;
   // The list's own prepare has finished by the first emitted batch.
   std::call_once(prepareOnce, [&] {

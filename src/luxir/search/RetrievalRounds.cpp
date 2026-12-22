@@ -82,7 +82,6 @@ struct StoredProjection {
   PostingsReader& reader;
   const DecodedFieldRecord& field;
   std::span<const StoredReq> fields;
-  std::pmr::memory_resource& output;
   const StoredFieldsMetadata* metadata;
   const StoredReq* single = nullptr; // The sole requested member, when fid is nonnegative.
   int32_t fid = -1; // -1 for no matches, -2 for multiple.
@@ -109,16 +108,16 @@ struct StoredProjection {
                     RetrievalBatch& batch) const {
     auto* info = r.infos.at(segment);
     if (info && info->ordColumn() && info->endValueRanks()) {
-      withNatureOutput<std::string_view>(r.fieldType->valueNature(), flags, output,
+      withNatureOutput<std::string_view>(r.fieldType->valueNature(), flags, r.memory,
           [&] { return r.fieldType->name(); }, [&](auto conversion) {
         auto& postings = index.segments()[segment].postingsReader();
         batch.loadOrdinalArrays(postings, *info, rows, segDocs,
-            ordinalDestination<decltype(conversion)>(*r.fieldType, r.starget, r.mtarget, r.present, output), true);
+            ordinalDestination<decltype(conversion)>(*r.fieldType, r.target.starget, r.target.mtarget, r.target.present, r.memory), true);
       });
       return;
     }
     loadStrColForSegment(req, index, info, *r.fieldType, rows, segDocs,
-                         r.starget, r.mtarget, r.present, output, flags, &batch);
+                         r.target.starget, r.target.mtarget, r.target.present, r.memory, flags, &batch);
   }
 
   template <class Hits, class Visitor>
@@ -183,7 +182,7 @@ struct StoredProjection {
       for (size_t i = first; i < end; ++i) {
         auto hit = hits[i];
         chunk.readFieldById(hit.doc - route.firstDoc, fid, names.size(), scratch.values, [&](auto values) {
-          storeValuesInReq(r, hit.row, values, output);
+          storeValuesInReq(r, hit.row, values);
         });
       }
     } else {
@@ -191,7 +190,7 @@ struct StoredProjection {
         auto hit = hits[i];
         chunk.readDoc(hit.doc - route.firstDoc, names, scratch.values, [&](std::string_view name, auto values) {
           for (const auto& r : fields) {
-            if (r.fieldName == name) storeValuesInReq(r, hit.row, values, output);
+            if (r.fieldName == name) storeValuesInReq(r, hit.row, values);
           }
         });
       }
@@ -637,11 +636,11 @@ RetrievalBatch::~RetrievalBatch() = default;
 
 void RetrievalBatch::loadStored(IndexReader& index, size_t segment, const DecodedFieldRecord& field,
     std::span<const StoredReq> fields,
-    std::span<RowIndex> rows, std::span<const segdoc> segDocs, std::pmr::memory_resource& output, uint64_t flags) {
+    std::span<RowIndex> rows, std::span<const segdoc> segDocs, uint64_t flags) {
   auto& reader = index.segments()[segment].postingsReader();
   auto& core = reader.core();
   const auto& part = *field.stored();
-  StoredProjection projection{reader, field, fields, output, reader.openStoredMetadata(field, true)};
+  StoredProjection projection{reader, field, fields, reader.openStoredMetadata(field, true)};
   if (projection.metadata) {
     if (!projection.partition([&](const StoredReq& r) {
       projection.loadFallback(r, req, index, segment, rows, segDocs, flags, *this);
@@ -677,9 +676,9 @@ void RetrievalBatch::loadStored(IndexReader& index, size_t segment, const Decode
 
 void RetrievalBatch::deferLimitedStored(IndexReader& index, size_t segment, const DecodedFieldRecord& field,
     std::span<const StoredReq> fields, std::span<RowIndex> rows, std::span<const segdoc> segDocs,
-    std::pmr::memory_resource& output, uint64_t flags) {
+    uint64_t flags) {
   auto& reader = index.segments()[segment].postingsReader();
-  StoredRun run({reader, field, fields, output, nullptr}, index, segment, segDocs, flags, {}, &scratch);
+  StoredRun run({reader, field, fields, nullptr}, index, segment, segDocs, flags, {}, &scratch);
   run.hits.reserve(rows.size());
   for (auto row : rows) run.hits.push_back({segDocs[row].docId(), row});
   enqueueStored(std::move(run));
@@ -1477,20 +1476,20 @@ void RetrievalBatch::resolveSpills() {
 
 void loadCachedStoredFields(SearchRequest& req, IndexReader& reader, IndexReader::FieldSegments infos,
                             const std::vector<StoredReq>& fields, std::span<const segdoc> segDocs, SegmentRuns runs,
-                            FieldLoaders* loaders, std::pmr::memory_resource& mr, uint64_t flags,
+                            FieldLoaders* loaders, uint64_t flags,
                             RetrievalBatch& retrieval) {
   // A pin-limited request takes every stored step through the rounds, so that what is
   // resident cannot change which pins are held together.
   bool limited = req.hasReadPinLimit();
-  addFieldLoader(loaders, runs, [&req, &reader, infos, &fields, segDocs, &mr, flags, &retrieval, limited](std::span<RowIndex> rows) {
+  addFieldLoader(loaders, runs, [&req, &reader, infos, &fields, segDocs, flags, &retrieval, limited](std::span<RowIndex> rows) {
     auto segment = segDocs[rows.front()].segment();
     auto* info = infos.at(segment);
     if (!info || !info->stored() || !reader.segments()[segment].segmentCore().isCached(info->stored()->chunks())) {
-      loadStoredFieldsForSegment(req, reader, segment, info, fields, rows, segDocs, mr, flags, &retrieval);
+      loadStoredFieldsForSegment(req, reader, segment, info, fields, rows, segDocs, flags, &retrieval);
     } else if (limited) {
-      retrieval.deferLimitedStored(reader, segment, *info, fields, rows, segDocs, mr, flags);
+      retrieval.deferLimitedStored(reader, segment, *info, fields, rows, segDocs, flags);
     } else {
-      retrieval.loadStored(reader, segment, *info, fields, rows, segDocs, mr, flags);
+      retrieval.loadStored(reader, segment, *info, fields, rows, segDocs, flags);
     }
   });
 }
