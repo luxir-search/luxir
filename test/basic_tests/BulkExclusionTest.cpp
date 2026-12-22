@@ -790,6 +790,57 @@ TEST_F(BulkExclusionTest, unionDoesNotBringBackDocsExcludedInside) {
   }
 }
 
+// The same few docs as a domain are an array in a large segment and a bitset in
+// a small one, and beside the query they are a filter clause.
+TEST_F(BulkExclusionTest, pageOfUnscoredConjunctionIsTheSameInEveryDomain) {
+  constexpr int kLarge = 5 * DocsEnumMeta::L1_DOCS, kSmall = DocsEnumMeta::L1_DOCS + 1000;
+  auto picked = [](int doc) { return doc < kSmall && doc % 25 == 0; };
+  std::vector<std::string> matches;
+  int picks = 0;
+  for (int doc = 0; doc < kSmall; doc++) {
+    picks += picked(doc);
+    if (picked(doc) && doc % 2 == 0 && (doc % 3 == 0 || doc % 11 == 0) && doc % 7) matches.push_back(std::to_string(doc));
+  }
+  ASSERT_LE(picks, DocSetBuilder::arrayLimitFor(kLarge));
+  ASSERT_GT(picks, DocSetBuilder::arrayLimitFor(kSmall));
+  for (int size : {kLarge, kSmall}) {
+    std::string_view name = size == kLarge ? "array_domain" : "bitset_domain";
+    CollectionHelper index(name);
+    // A cached filter would answer without these windows.
+    index.getIndexWriter()->snapshots.readers.filterCache = std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0});
+    std::vector<Doc> docs;
+    for (int doc = 0; doc < size; doc++) {
+      docs.push_back(flatdoc("id", std::to_string(doc), "body_w", std::format("{} {} {} {} {}", doc % 2 ? "pad" : "alpha",
+          doc % 3 ? "pad" : "beta", doc % 11 ? "pad" : "gamma", doc % 7 ? "pad" : "zulu", picked(doc) ? "pick" : "pad")));
+    }
+    index.indexAll(docs, UpdateMessage::COMMIT, 1);
+    for (bool domain : {true, false}) for (int limit : {0, 1, 10, 200}) {
+      SCOPED_TRACE(std::format("{} docs, domain={} limit={}", size, domain, limit));
+      SkipStatsGuard stats;
+      auto req = localReq(index.getSearchEngine());
+      auto& outer = req->collection(name).topDocs("q").countLimit().limit(domain ? 0 : limit).fields({"id"});
+      auto& top = domain ? outer.topDocs("inner").countLimit().limit(limit).fields({"id"}) : outer;
+      auto& mr = top.mr();
+      auto term = [&](std::string_view word) { return qb::match(mr, "body_w", word); };
+      std::vector filters{qb::boolean(mr, std::span<const api::Query>{}, std::array{term("beta"), term("gamma")},
+                                      std::array{term("zulu")}, std::array{term("alpha")}, 1)};
+      if (domain) outer.rawQuery() = term("pick");
+      else filters.push_back(term("pick"));
+      top.rawQuery() = qb::boolean(mr, std::span<const api::Query>{}, {}, {}, filters);
+      req->execute(false);
+      ASSERT_TRUE(req->ok()) << req->errorMsg();
+      const auto* list = domain ? req->docList("q")->ops.at("inner")->docList() : req->docList("q");
+      EXPECT_EQ((int64_t) matches.size(), list->found);
+      std::vector<std::string> ids;
+      if (list->row_count > 0) {
+        for (std::string_view id : std::get<api::ColStr>(list->columns.at("id").kind).v) ids.emplace_back(id);
+      }
+      EXPECT_EQ(std::vector(matches.begin(), matches.begin() + std::min((int) matches.size(), limit)), ids);
+      EXPECT_GT(SkipStats::conjDenseCountWindows + SkipStats::conjDenseMatchWindows, 0);
+    }
+  }
+}
+
 // The count goes on where the page ended, also with a match right behind it.
 TEST_F(BulkExclusionTest, countGoesOnBehindThePage) {
   auto& cache = helper.getIndexWriter()->snapshots.readers.filterCache;
@@ -820,4 +871,150 @@ TEST_F(BulkExclusionTest, countGoesOnBehindThePage) {
     ASSERT_TRUE(req->ok()) << req->errorMsg();
     EXPECT_EQ(DocsEnumMeta::L1_DOCS + 1, req->getMatchCount("q"));
   }
+}
+
+// The documents to count in lead if they are few: no clause is read in a window
+// that has none of them.
+TEST_F(BulkExclusionTest, countInFewDocsReadsOnlyTheirWindows) {
+  constexpr int kWindow = DocsEnumMeta::L1_DOCS;
+  constexpr std::array few = {5, 2 * kWindow + 7, 2 * kWindow + 900, 9 * kWindow};
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < 12 * kWindow; doc++) {
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w", std::format("{} {} {}", doc % 2 ? "alpha" : "pad",
+        doc % 3 ? "beta" : "pad", doc % 5 ? "pad" : "zulu"), "pick_w", std::ranges::contains(few, doc) ? "few" : "many"));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT, 1);
+  ProhibitedCacheGuard noCache(true);
+  WholeMembershipGuard noWhole(true);
+  using Words = std::vector<std::string_view>;
+  struct Shape { Words required, optional, prohibited; int64_t count; };
+  auto fills = [&](const Shape* shape) {
+    SkipStatsGuard stats;
+    auto req = localReq(helper.getSearchEngine());
+    auto& outer = req->collection("main").topDocs("q").countLimit().limit(0);
+    outer.rawQuery() = qb::match(outer.mr(), "pick_w", "few");
+    auto& inner = outer.topDocs("inner").countLimit().limit(0);
+    if (shape == nullptr) {
+      inner.rawQuery() = qb::all();
+    } else {
+      auto terms = [&](const Words& words) {
+        std::vector<api::Query> queries;
+        for (auto word : words) queries.push_back(qb::match(inner.mr(), "body_w", word));
+        return queries;
+      };
+      inner.rawQuery() = qb::boolean(inner.mr(), terms(shape->required), terms(shape->optional), terms(shape->prohibited));
+    }
+    req->execute(false);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(shape != nullptr ? shape->count : (int64_t) few.size(), req->docList("q")->ops.at("inner")->docList()->found);
+    return SkipStats::countBulkFillCalls;
+  };
+  int64_t outerFills = fills(nullptr);
+  // 5 has all three words, 8199 alpha, 9092 beta and 36864 none.
+  for (const Shape& shape : {Shape{{}, {"alpha"}, {"zulu"}, 1}, Shape{{"alpha"}, {}, {"zulu"}, 1},
+                             Shape{{}, {"alpha", "beta"}, {"zulu"}, 2}, Shape{{}, {"alpha", "beta"}, {}, 3},
+                             Shape{{"alpha", "beta"}, {}, {"zulu"}, 0}, Shape{{"alpha", "beta"}, {}, {}, 1}}) {
+    size_t clauses = shape.required.size() + shape.optional.size() + shape.prohibited.size();
+    SCOPED_TRACE(clauses);
+    EXPECT_LE(fills(&shape) - outerFills, (int64_t) (3 * clauses));
+  }
+}
+
+// A caller can come with another filter for every window, also in the same place.
+TEST_F(BulkExclusionTest, filterOfAProducerCanChange) {
+  constexpr int kWindow = DocsEnumMeta::L1_DOCS;
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < 4 * kWindow; doc++) {
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w",
+        std::format("{} {}", doc % 2 ? "odd" : "even", doc % 3 ? "pad" : "third")));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT, 1);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto& segment = reader->segments()[0];
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  TermQuery even("body_w", "even"), third("body_w", "third");
+  std::array<Query*, 2> both{&even, &third};
+  BooleanQuery query({}, {}, {}, both);
+  auto* bulk = query.createWeight(context, 0)->scorerSupplier(pool, segment)->bulkScorer(pool);
+  ASSERT_NE(nullptr, bulk);
+  std::optional<ArrDocSet> filter;
+  for (int window = 0; window < 4; window++) {
+    int start = window * kWindow, end = start + kWindow;
+    int multiple = (start + 5) / 6 * 6;
+    filter.emplace(std::vector<int32_t>{multiple, multiple + 1, multiple + 6 * (window + 1), end - 1});
+    int64_t expected = 2 + ((end - 1) % 6 == 0), count = 0;
+    for (int32_t cursor = start; cursor < end;) {
+      int32_t next = bulk->countNextWindow(count, nullptr, &*filter, cursor, end);
+      ASSERT_GT(next, cursor);
+      cursor = next;
+    }
+    EXPECT_EQ(expected, count) << window;
+  }
+}
+
+// A union goes from doc to doc of its filter only where the filter is small for
+// the whole segment, whatever part of it a window sees.
+TEST_F(BulkExclusionTest, producerUnderALargeFilterReadsItsClauses) {
+  constexpr int kDocs = 4 * DocsEnumMeta::L1_DOCS;
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < kDocs; doc++) {
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w",
+        std::format("{} {}", doc % 2 ? "odd" : "even", doc % 3 ? "pad" : "third")));
+  }
+  helper.getIndexWriter()->snapshots.readers.filterCache = std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0});
+  helper.indexAll(docs, UpdateMessage::COMMIT, 1);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto& segment = reader->segments()[0];
+  TermQuery even("body_w", "even"), odd("body_w", "odd"), third("body_w", "third"), pad("body_w", "pad");
+  std::array<Query*, 2> parity{&even, &odd}, thirds{&third, &pad};
+  BooleanQuery first({}, parity, {}, {}), second({}, thirds, {}, {});
+  std::array<Query*, 2> both{&first, &second};
+  BooleanQuery query({}, {}, {}, both);
+  for (auto [every, drives] : {std::pair{32, false}, {128, true}}) for (bool array : {false, true}) {
+    SCOPED_TRACE(std::format("every {} {}", every, array ? "array" : "bitset"));
+    std::vector<int32_t> accepted;
+    RAMBitDocSet bits(kDocs);
+    for (int doc = 0; doc < kDocs; doc += every) {
+      accepted.push_back(doc);
+      bits.mutableBits().set(doc);
+    }
+    ArrDocSet list(std::move(accepted));
+    DocSet* filter = array ? (DocSet*) &list : &bits;
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    auto* bulk = query.createWeight(context, 0)->scorerSupplier(pool, segment)->bulkScorer(pool);
+    auto* wrapper = dynamic_cast<BooleanQuery::FilterOnlyBulkScorer*>(bulk);
+    ASSERT_NE(nullptr, wrapper);
+    auto* lead = dynamic_cast<BooleanQuery::MaxScoreBulkScorer*>(wrapper->leadForTests());
+    ASSERT_NE(nullptr, lead);
+    int64_t count = 0;
+    for (int32_t cursor = 0; cursor < kDocs;) cursor = bulk->countNextWindow(count, nullptr, filter, cursor, kDocs);
+    EXPECT_EQ(kDocs / every, count);
+    EXPECT_EQ(drives, lead->domainDriveWindowCount() > 0);
+  }
+}
+
+// The producer sizes its windows, so the caller's end can be behind the segment.
+TEST_F(BulkExclusionTest, producerEndsWithTheSegment) {
+  constexpr int kDocs = 130;
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < kDocs; doc++) {
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w",
+        std::format("{} {}", doc % 2 ? "odd" : "even", doc % 3 ? "pad" : "third")));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT, 1);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  TermQuery even("body_w", "even"), third("body_w", "third");
+  std::array<Query*, 2> both{&even, &third};
+  BooleanQuery query({}, {}, {}, both);
+  auto* bulk = query.createWeight(context, 0)->scorerSupplier(pool, reader->segments()[0])->bulkScorer(pool);
+  ASSERT_NE(nullptr, bulk);
+  RAMBitDocSet all(kDocs);
+  for (int doc = 0; doc < kDocs; doc++) all.mutableBits().set(doc);
+  int64_t count = 0;
+  EXPECT_EQ(PostingsReader::END, bulk->countNextWindow(count, nullptr, &all, 0, DocsEnumMeta::L1_DOCS));
+  EXPECT_EQ((kDocs + 5) / 6, count);
 }

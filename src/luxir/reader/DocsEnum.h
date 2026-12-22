@@ -2900,6 +2900,10 @@ public:
     return advanceImpl<true>(target);
   }
 
+  LUXIR_INLINE int32_t advanceDocOnlyInline(int32_t target) {
+    return advanceImpl<true>(target);
+  }
+
   // The current decoded block begins at the already-positioned doc.  The
   // caller may inspect remaps before choosing beginPositionDeltaBatch() or the
   // ordinary per-doc position path.  The spans remain valid until the next
@@ -4000,6 +4004,7 @@ public:
 template<>
 class BasicDocsEnum<DocsEnumTier::POSITIONS> final : public DocsEnumImpl {
   using DocsEnumImpl::advanceDocOnly;
+  using DocsEnumImpl::advanceDocOnlyInline;
   using DocsEnumImpl::consumeDocOnlyBlock;
   using DocsEnumImpl::intoBitSet;
   using DocsEnumImpl::nextDocOnly;

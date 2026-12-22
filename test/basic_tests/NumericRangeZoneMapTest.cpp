@@ -515,7 +515,7 @@ TEST_F(NumericRangeZoneMapTest, materializeFiltersBitAndArrayDomains) {
             intersectDomain(expected, arrayDomain));
 
   // QueryPrep starts at zero, so explicitly start a bulk count window at an
-  // odd offset to cover applyBitFilter's cross-word source shift.
+  // odd offset to cover the cross-word shift of the filter's bits.
   auto* supplier = weight->scorerSupplier(pool, segment);
   ASSERT_NE(supplier, nullptr);
   auto* bulk = supplier->bulkScorer(pool);

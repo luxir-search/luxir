@@ -1158,6 +1158,62 @@ TEST_F(BooleanFuzzTest, randomUncachedBooleanPagesOfLargeSegmentMatchOracle) {
   checkPagesOfLargeSegment();
 }
 
+// The same for a list in a few docs of the segment, which lead the windows.
+TEST_F(BooleanFuzzTest, randomBooleanListInFewDocsMatchesOracle) {
+  std::vector<std::vector<std::string>> tokens(3 * DocsEnumMeta::L1_DOCS);
+  constexpr int kDomains = 6;
+  std::vector<Doc> docs;
+  columnClauses = true;
+  for (size_t doc = 0; doc < tokens.size(); doc++) {
+    std::string text, domains;
+    for (int64_t n = rng.rint(1, 5); n > 0; n--) text += tokens[doc].emplace_back(VOCAB[std::min(rng.rint(VOCAB_SIZE), rng.rint(VOCAB_SIZE))]) + " ";
+    // From a doc in 8192 to one in 256, some of them side by side.
+    for (int d = 0; d < kDomains; d++) {
+      if (rng.rint(8192 >> d) == 0 || (d % 2 && doc % 5000 < 3)) {
+        domains += "d" + std::to_string(d) + " ";
+        tokens[doc].push_back("d" + std::to_string(d));
+      }
+    }
+    int64_t number = (int64_t)(doc >> 11) % 4;
+    tokens[doc].push_back(std::to_string(number));
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w", text, "domain_w", domains, "num_i", number));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT, 1);
+  int64_t iterations = scaleTestWork(300);
+  for (int64_t iter = 0; iter < iterations; iter++) {
+    std::string domain = "d" + std::to_string(iter % kDomains);
+    auto req = localReq(helper.getSearchEngine());
+    auto& outer = req->collection("main").topDocs("q").limit(0).countLimit();
+    outer.rawQuery() = qb::match(outer.mr(), "domain_w", domain);
+    int64_t limit = std::array{0, 0, 3}[(size_t) rng.rint(3)];
+    auto& inner = outer.topDocs("inner").limit(limit).countLimit().fields({"id"}).getScores();
+    api::Query query = genBool(inner.mr(), 2);
+    inner.rawQuery() = query;
+    // The page of the same list written as one query. A required clause that only
+    // has a constant score would not add it.
+    auto& direct = req->collection("main").topDocs("direct").limit(limit).fields({"id"}).getScores();
+    direct.rawQuery() = qb::boolean(direct.mr(), {}, {query}, {}, {qb::match(direct.mr(), "domain_w", domain)}, 1);
+    req->execute();
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    int64_t expected = std::ranges::count_if(tokens, [&](const std::vector<std::string>& toks) {
+      return std::ranges::contains(toks, domain) && clauseMatches(query, toks);
+    });
+    auto* list = req->docList("q")->ops.at("inner")->docList();
+    ASSERT_TRUE(list->found == expected && list->row_count == std::min(limit, expected))
+        << "iter=" << iter << " " << domain << " limit=" << limit << " count=" << list->found.value_or(-1)
+        << " rows=" << list->row_count << " expected=" << expected << "\n" << querySummary(query);
+    if (list->row_count == 0) continue;
+    auto page = [&](const api::DocList* hits) {
+      const auto& ids = std::get<api::ColStr>(hits->columns.at("id").kind).v;
+      const auto& scores = std::get<api::ColFloat>(hits->columns.at("_score_").kind).v;
+      std::string text;
+      for (size_t i = 0; i < ids.size(); i++) text += std::format("{}={:a} ", ids[i], scores[i]);
+      return text;
+    };
+    ASSERT_EQ(page(req->docList("direct")), page(list)) << "iter=" << iter << " " << domain << "\n" << querySummary(query);
+  }
+}
+
 TEST_F(BooleanFuzzTest, explicitFlatteningTransformsMatchOracleAndTwin) {
   using ScoreMap = std::map<std::string, float>;
 

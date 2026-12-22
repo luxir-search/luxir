@@ -1330,12 +1330,6 @@ public:
   static PostingsCandidateBatch copyPostingsCandidates(
       DocsOnlyEnum& docsEnum, std::span<int32_t> outDocs,
       int32_t nextDoc, int32_t min, int32_t upTo);
-  static void applyDomainBitsToWindow(std::span<uint64_t> windowBits,
-                                      int32_t windowStart, int32_t windowEnd,
-                                      const FixedBitSet* domainBits);
-  static void applyDocSetToWindow(std::span<uint64_t> windowBits,
-                                  int32_t windowStart, int32_t windowEnd,
-                                  DocSet* filter);
 };
 
 } // namespace luxir

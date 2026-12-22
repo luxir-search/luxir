@@ -197,6 +197,7 @@ public:
   // A lookahead resume beyond max has the same bounded continuation rule:
   // the next range may begin at max. Within a range, honor the returned
   // resume; across ranges, the forward frontier is min(resume, previous max).
+  // From call to call neither min nor max goes back.
   // Reposition-capable membership producers bound exact verification to
   // [min, max), including their children and attached window filters. An
   // approximation may navigate beyond max without verifying that document.

@@ -346,6 +346,11 @@ void DocSet::forEach(Visitor&& visitor) const {
   }
 }
 
+/// The set as an array of docs, or null: for no set and for a bitset.
+inline const ArrDocSet* asArray(const DocSet* set) {
+  return set != nullptr && set->type == DocSet::ARRAY ? (const ArrDocSet*) set : nullptr;
+}
+
 /// AND a window-local bitset (bit 0 == windowStart) with a segment-wide
 /// FixedBitSet (bit 0 == doc 0). Words outside [windowStart, windowEnd) are
 /// cleared, including the unused tail of a fixed-size scratch window.
@@ -586,28 +591,67 @@ public:
   }
 };
 
-// Copy bounded batches of ordered candidates from an array domain.
+// Keep the bits of a window (bit 0 == windowStart) whose docs are in the
+// ascending list, which has no doc outside of the window.
+inline void intersectArrayWindow(std::span<uint64_t> windowWords, int32_t windowStart,
+                                 std::span<const int32_t> docs) {
+  size_t word = 0;
+  uint64_t kept = 0;
+  for (int32_t doc : docs) {
+    size_t index = (size_t) (doc - windowStart);
+    assert(doc >= windowStart && (index >> 6) < windowWords.size());
+    while (word < index >> 6) {
+      windowWords[word++] &= kept;
+      kept = 0;
+    }
+    kept |= 1ULL << (index & 63);
+  }
+  for (; word < windowWords.size(); word++) {
+    windowWords[word] &= kept;
+    kept = 0;
+  }
+}
+
+// Forward position in an array filter.
 class ArrayDocSetCursor {
   size_t next = 0;
 
+  // The first doc at or after min.  The index is only a hint. The current
+  // array may have different docs even when its storage and size are the same
+  // as the previous array's.
+  const int32_t* seek(std::span<const int32_t> docs, int32_t min) {
+    if (next > docs.size() || (next != 0 && docs[next - 1] >= min)) next = 0;
+    const int32_t* limit = docs.data() + docs.size();
+    const int32_t* first = screaming::gallopLowerBound(docs.data() + next, limit, min);
+    next = (size_t) (first - docs.data());
+    return first;
+  }
+
 public:
+  // The first doc of the filter at or after min, or INT_MAX (END).
+  int32_t advance(const ArrDocSet& filter, int32_t min) {
+    auto docs = filter.docs();
+    const int32_t* first = seek(docs, min);
+    return first == docs.data() + docs.size() ? std::numeric_limits<int32_t>::max() : *first;
+  }
+
+  // The filter's docs in [min, max).
+  std::span<const int32_t> range(const ArrDocSet& filter, int32_t min, int32_t max) {
+    auto docs = filter.docs();
+    const int32_t* first = seek(docs, min);
+    return {first, screaming::gallopLowerBound(first, docs.data() + docs.size(), max)};
+  }
+
+  // Copy a bounded batch of ordered candidates.
   int32_t take(const ArrDocSet& filter, int32_t min, int32_t max,
                std::span<int32_t> outDocs, int32_t& end,
                int32_t maxWidth = std::numeric_limits<int32_t>::max()) {
     auto docs = filter.docs();
     assert(!outDocs.empty() && maxWidth > 0);
     end = max;
-    // The index is only a hint. The current array may have different docs
-    // even when its storage and size are the same as the previous array's.
-    if (next > docs.size() || (next != 0 && docs[next - 1] >= min)) next = 0;
-    if (next == docs.size()) return 0;
-
     const int32_t* limit = docs.data() + docs.size();
-    const int32_t* first = screaming::gallopLowerBound(docs.data() + next, limit, min);
-    if (first == limit || *first >= max) {
-      next = (size_t) (first - docs.data());
-      return 0;
-    }
+    const int32_t* first = seek(docs, min);
+    if (first == limit || *first >= max) return 0;
     end = *first + std::min(maxWidth, max - *first);
     const int32_t* cap = first + std::min(outDocs.size(), (size_t) (limit - first));
     const int32_t* after = screaming::gallopLowerBound(first, cap, end);
@@ -620,6 +664,43 @@ public:
     size_t count = (size_t) (after - first);
     std::copy_n(first, count, outDocs.begin());
     return (int32_t) count;
+  }
+};
+
+// How the windows of a producer follow the caller's filter.  An array filter is
+// a domain of few docs, so it leads: a window starts at one of its docs and ends
+// behind the last one in reach, and nothing is produced between two windows.
+// The filter may change from one window to the next.
+class DomainWindow {
+  ArrayDocSetCursor cursor;
+  std::span<const int32_t> docs;
+
+public:
+  // The first doc from min on that the filter can accept, or INT_MAX (END).
+  int32_t next(const DocSet* filter, int32_t min) {
+    const ArrDocSet* array = asArray(filter);
+    return array != nullptr ? cursor.advance(*array, min) : min;
+  }
+
+  // Where a window from start ends, up to limit.
+  int32_t end(const DocSet* filter, int32_t start, int32_t limit) {
+    const ArrDocSet* array = asArray(filter);
+    if (array == nullptr) return limit;
+    docs = cursor.range(*array, start, limit);
+    return docs.empty() ? start : docs.back() + 1;
+  }
+
+  // The docs of an array filter in that window.
+  std::span<const int32_t> arrayDocs() const { return docs; }
+
+  // Clear the bits (bit 0 == start) of docs that the filter does not accept.
+  void intersect(const DocSet* filter, std::span<uint64_t> words, int32_t start, int32_t end) const {
+    if (filter == nullptr) return;
+    if (filter->type == DocSet::BITSET) {
+      intersectBitSetWindow(words, start, end, ((const BitDocSet*) filter)->bits());
+    } else {
+      intersectArrayWindow(words, start, docs);
+    }
   }
 };
 

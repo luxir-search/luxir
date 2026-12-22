@@ -4,6 +4,7 @@
 #pragma once
 
 #include <numeric>
+#include <utility>
 
 #include "Query.h"
 
@@ -22,8 +23,7 @@ class DocSetBulkScorer final : public BulkScorer {
   DocSet* docs;
   int32_t maxDoc;
   float score;
-  std::span<const int32_t> arrDocs;
-  int32_t sourceArrIdx = 0;
+  ArrayDocSetCursor cursor;  // in an array source
   std::span<int32_t> outDocs;
   std::span<float> outScores;
   std::span<uint64_t> windowBits;
@@ -35,30 +35,13 @@ class DocSetBulkScorer final : public BulkScorer {
     return bound - min > kWindowSize ? min + kWindowSize : bound;
   }
 
-  // The array cursor tracks one underlying array across monotone window
-  // requests; a null-source scorer meets its array only through the per-call
-  // filter, so rebind (and restart the cursor) if a different set shows up.
-  void bindArray(DocSet* source) {
-    std::span<const int32_t> d = ((ArrDocSet*) source)->docs();
-    if (d.data() != arrDocs.data()) {
-      arrDocs = d;
-      sourceArrIdx = 0;
-    }
-  }
-
-  std::span<const int32_t> arrayWindow(int32_t min, int32_t end) {
-    const int32_t* base = arrDocs.data();
-    const int32_t* limit = base + arrDocs.size();
-    const int32_t* first = screaming::gallopLowerBound(
-        base + sourceArrIdx, limit, min);
-    if (first == limit || *first >= end) {
-      sourceArrIdx = (int32_t) (first - base);
-      return {first, (size_t) 0};
-    }
-    const int32_t* after = screaming::gallopLowerBound(
-        first + 1, limit, end);
-    sourceArrIdx = (int32_t) (after - base);
-    return {first, (size_t) (after - first)};
+  // The set that gives the docs of a window and the one that restricts them,
+  // each null if there is none.  An array gives them, the shorter of two.
+  std::pair<DocSet*, DocSet*> roles(DocSet* filter) const {
+    if (docs == nullptr) return {filter, nullptr};
+    bool filterLeads = asArray(filter) != nullptr
+        && (docs->type == DocSet::BITSET || filter->card() < docs->card());
+    return filterLeads ? std::pair{filter, docs} : std::pair{docs, filter};
   }
 
   int32_t fillSourceBits(DocSet* source, int32_t min, int32_t end,
@@ -90,33 +73,14 @@ class DocSetBulkScorer final : public BulkScorer {
 
   int32_t intersectFilter(DocSet* filter, int32_t min, int32_t end,
                           bool computeCard) {
-    assert(filter != nullptr);
+    assert(filter != nullptr && filter->type == DocSet::BITSET);
     int32_t bitCount = end - min;
     int32_t words = (bitCount + 63) >> 6;
     int32_t wordCard = 0;
-    if (filter->type == DocSet::BITSET) {
-      const FixedBitSet& source = ((BitDocSet*) filter)->bits();
-      intersectBitSetWindow(windowBits, min, end, source);
-      for (int32_t i = 0; i < words; i++) {
-        if (computeCard) {
-          wordCard += (int32_t) std::popcount(windowBits[(size_t) i]);
-        }
-      }
-      return wordCard;
-    }
-
-    for (int32_t wordIdx = 0; wordIdx < words; wordIdx++) {
-      uint64_t bits = windowBits[(size_t) wordIdx];
-      while (bits != 0) {
-        int32_t bit = (int32_t) std::countr_zero(bits);
-        int32_t doc = min + (wordIdx << 6) + bit;
-        if (doc >= end) break;
-        if (!filter->get(doc)) {
-          windowBits[(size_t) wordIdx] &= ~(1ULL << bit);
-        } else if (computeCard) {
-          wordCard++;
-        }
-        bits &= bits - 1;
+    intersectBitSetWindow(windowBits, min, end, ((BitDocSet*) filter)->bits());
+    for (int32_t i = 0; i < words; i++) {
+      if (computeCard) {
+        wordCard += (int32_t) std::popcount(windowBits[(size_t) i]);
       }
     }
     return wordCard;
@@ -127,11 +91,11 @@ class DocSetBulkScorer final : public BulkScorer {
   template <bool kScores>
   int32_t emitNextWindow(ScoreWindow& out, DocSet* filter,
                          int32_t min, int32_t max, bool emit) {
+    auto [source, extra] = roles(filter);
+    if (const auto* array = asArray(source)) min = std::min(cursor.advance(*array, min), max);
     int32_t end = endFor(min, max);
     out = {.min = min, .max = end};
     if (min >= end) return PostingsReader::END;
-    DocSet* source = docs != nullptr ? docs : filter;
-    DocSet* extra = docs != nullptr ? filter : nullptr;
 
     if (source == nullptr) {
       if (emit) {
@@ -139,8 +103,7 @@ class DocSetBulkScorer final : public BulkScorer {
         std::iota(outDocs.begin(), outDocs.begin() + out.size, min);
       }
     } else if (source->type == DocSet::ARRAY) {
-      bindArray(source);
-      std::span<const int32_t> matches = arrayWindow(min, end);
+      std::span<const int32_t> matches = cursor.range(*(ArrDocSet*) source, min, end);
       if (emit) {
         if (extra == nullptr) {
           std::copy(matches.begin(), matches.end(), outDocs.begin());
@@ -188,15 +151,12 @@ public:
         windowBits(docs == nullptr || docs->type == DocSet::BITSET
                        ? pool.make_span<uint64_t>((size_t) kWindowWords)
                        : std::span<uint64_t>()) {
-    if (docs != nullptr && docs->type == DocSet::ARRAY) {
-      arrDocs = ((ArrDocSet*) docs)->docs();
-    }
   }
 
   [[gnu::cold]] void reposition(int32_t target) override {
     unused(target);
     assert(target >= 0 && target <= maxDoc);
-    sourceArrIdx = 0;
+    cursor = {};
   }
 
   bool willCountDense() const override { return true; }
@@ -219,8 +179,7 @@ public:
                           DocSet* filter, int32_t min, int32_t max) override {
     max = std::min(max, maxDoc);
     if (min >= max) return PostingsReader::END;
-    DocSet* source = docs != nullptr ? docs : filter;
-    DocSet* extra = docs != nullptr ? filter : nullptr;
+    auto [source, extra] = roles(filter);
 
     if (source == nullptr) {
       if (domainOut == nullptr) {
@@ -240,10 +199,13 @@ public:
       return PostingsReader::END;
     }
 
+    if (const auto* array = asArray(source)) {
+      min = cursor.advance(*array, min);
+      if (min >= max) return PostingsReader::END;
+    }
     int32_t end = endFor(min, max);
     if (source->type == DocSet::ARRAY) {
-      bindArray(source);
-      std::span<const int32_t> matches = arrayWindow(min, end);
+      std::span<const int32_t> matches = cursor.range(*(ArrDocSet*) source, min, end);
       if (extra == nullptr) {
         count += (int32_t) matches.size();
         if (domainOut != nullptr && !matches.empty()) {

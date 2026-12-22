@@ -1541,60 +1541,12 @@ public:
     int32_t windowStart = 0;
     int32_t windowEnd = 0;
     float constantScore;
-
-    static uint64_t validMask(int32_t remaining) {
-      if (remaining >= 64) return ~0ULL;
-      if (remaining <= 0) return 0;
-      return (1ULL << remaining) - 1ULL;
-    }
+    DomainWindow domain;
 
     void setWindowBounds(int32_t min, int32_t max) {
       windowStart = min;
       windowEnd = (int32_t)std::min<int64_t>(
           std::min(maxDoc, max), (int64_t)min + WINDOW_SIZE);
-    }
-
-    void applyBitFilter(const FixedBitSet& filter) {
-      int32_t sourceWords = (int32_t)FixedBitSet::sizeInWords(filter.size());
-      for (int32_t w = 0; w < WINDOW_WORDS; w++) {
-        int32_t firstDoc = windowStart + (w << 6);
-        int32_t remaining = windowEnd - firstDoc;
-        if (remaining <= 0) {
-          windowBits[(size_t)w] = 0;
-          continue;
-        }
-        int32_t sourceWord = firstDoc >> 6;
-        int32_t shift = firstDoc & 63;
-        uint64_t source = 0;
-        if (sourceWord < sourceWords) {
-          source = filter.words[sourceWord] >> shift;
-          if (shift != 0 && sourceWord + 1 < sourceWords) {
-            source |= filter.words[sourceWord + 1] << (64 - shift);
-          }
-        }
-        windowBits[(size_t)w] &= source & validMask(remaining);
-      }
-    }
-
-    void applyFilter(DocSet* filter) {
-      if (filter == nullptr) return;
-      if (filter->type == DocSet::BITSET) {
-        applyBitFilter(((BitDocSet*)filter)->bits());
-        return;
-      }
-      int32_t nbits = windowEnd - windowStart;
-      for (int32_t w = 0; w < WINDOW_WORDS; w++) {
-        uint64_t bits = windowBits[(size_t)w];
-        while (bits != 0) {
-          int32_t bit = (int32_t)std::countr_zero(bits);
-          int32_t index = (w << 6) + bit;
-          if (index >= nbits) break;
-          if (!filter->get(windowStart + index)) {
-            windowBits[(size_t)w] &= ~(1ULL << bit);
-          }
-          bits &= bits - 1;
-        }
-      }
     }
 
     int32_t windowCardinality() const {
@@ -1604,10 +1556,12 @@ public:
     }
 
     void fillWindow(DocSet* filter, int32_t min, int32_t max) {
-      setWindowBounds(min, max);
+      setWindowBounds(std::min(domain.next(filter, min), max), max);
+      windowEnd = domain.end(filter, windowStart, windowEnd);
       std::fill(windowBits.begin(), windowBits.end(), 0);
+      if (windowStart == windowEnd) return;
       scorer->fillWindowBits(windowBits, windowStart, windowEnd);
-      applyFilter(filter);
+      domain.intersect(filter, windowBits, windowStart, windowEnd);
     }
 
   public:
@@ -1615,6 +1569,7 @@ public:
       unused(target);
       assert(target >= 0 && target <= maxDoc);
       scorer->reset();
+      domain = {};
       windowStart = windowEnd = 0;
     }
 
