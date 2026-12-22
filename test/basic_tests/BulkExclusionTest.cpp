@@ -10,7 +10,9 @@
 #include <gtest/gtest.h>
 
 #include "luxir/query/BooleanQuery.h"
+#include "luxir/query/BooleanWeight.h"
 #include "luxir/reader/SkipStats.h"
+#include "luxir/search/FilterCache.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
@@ -717,5 +719,79 @@ TEST_F(BulkExclusionTest, facetBesideRankingCountsFiltersAndExclusions) {
       ASSERT_EQ(1u, facet->counts.size());
       EXPECT_EQ(expected, facet->counts[0]);
     }
+  }
+}
+
+// Nothing is scored here, so a page is the first matches of the windows that
+// also count them. The excluded docs are among the first ones.
+TEST_F(BulkExclusionTest, pageOfUnscoredQueryKeepsExclusion) {
+  // A cached filter would answer without these windows.
+  auto& cache = helper.getIndexWriter()->snapshots.readers.filterCache;
+  auto saved = std::exchange(cache, std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0}));
+  auto restore = scope_guard([&]() noexcept { cache = saved; });
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < 3 * DocsEnumMeta::L1_DOCS; doc++) {
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w",
+        std::format("{} {} {}", doc % 2 ? "pad" : "alpha", doc % 4 ? "pad" : "zulu", doc % 3 ? "pad" : "third")));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT, 1);
+  for (std::string_view shape : {"filter", "two filters", "required"}) for (int minMatch : {0, 1})
+  for (bool domain : {false, true}) for (int limit : {0, 1, 10, 200}) {
+    SCOPED_TRACE(std::format("{} min_match={} domain={} limit={}", shape, minMatch, domain, limit));
+    bool every = shape == "required", third = domain || shape == "two filters";
+    std::vector<std::string> expected;
+    for (int doc = 0; doc < (int)docs.size(); doc++) {
+      if (doc % 4 && (every || doc % 2 == 0) && (!third || doc % 3 == 0)) expected.push_back(std::to_string(doc));
+    }
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("main").topDocs("q").countLimit().getScores().fields({"id"}).limit(limit).batchSize(limit + 1);
+    auto& mr = top.mr();
+    auto term = [&](std::string_view word) { return qb::match(mr, "body_w", word); };
+    // A required clause that every match satisfies alike is not scored either.
+    std::array inner{qb::boolean(mr, {}, {every ? qb::exists(mr, "body_w") : term("alpha")}, {term("zulu")}, {}, minMatch)};
+    std::vector<api::Query> filters;
+    if (!every) filters.push_back(inner[0]);
+    if (shape == "two filters") filters.push_back(term("third"));
+    top.rawQuery() = every ? qb::boolean(mr, inner) : qb::boolean(mr, std::span<const api::Query>{}, {}, {}, filters);
+    if (domain) top.filter(term("third"));
+    req->execute(false);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ((int64_t)expected.size(), req->getMatchCount("q"));
+    expected.resize(std::min(expected.size(), (size_t)limit));
+    TopRun run = collectTopRun(*req);
+    EXPECT_EQ(expected, run.ids);
+    EXPECT_EQ(std::vector<float>(expected.size(), 0.0f), run.scores);
+  }
+}
+
+// The count goes on where the page ended, also with a match right behind it.
+TEST_F(BulkExclusionTest, countGoesOnBehindThePage) {
+  auto& cache = helper.getIndexWriter()->snapshots.readers.filterCache;
+  auto saved = std::exchange(cache, std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0}));
+  auto restore = scope_guard([&]() noexcept { cache = saved; });
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < 2 * DocsEnumMeta::L1_DOCS; doc++) {
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w",
+        doc < DocsEnumMeta::L1_DOCS ? "gamma alpha" : doc == DocsEnumMeta::L1_DOCS ? "gamma beta" : "gamma"));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT, 1);
+  using Conjunction = BooleanQuery::ConjunctionBulkScorer;
+  for (bool sparse : {false, true}) for (bool nested : {false, true}) for (int limit : {0, 1, 10, 200}) {
+    SCOPED_TRACE(std::format("sparse={} nested={} limit={}", sparse, nested, limit));
+    SearchOverridesGuard dense(Conjunction::denseThresholdInverseForTests, Conjunction::termTailDenseThresholdInverseForTests);
+    if (sparse) Conjunction::denseThresholdInverseForTests = Conjunction::termTailDenseThresholdInverseForTests = 1;
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("main").topDocs("q").countLimit().getScores().fields({"id"}).limit(limit).batchSize(limit + 1);
+    auto& mr = top.mr();
+    auto term = [&](std::string_view word) { return qb::match(mr, "body_w", word); };
+    // The lone clause keeps its union as one of two required clauses.
+    std::array either{term("alpha"), term("beta")};
+    api::Query query = nested
+        ? qb::boolean(mr, {}, {qb::boolean(mr, {qb::boolean(mr, std::span<const api::Query>{}, either), term("gamma")})})
+        : qb::boolean(mr, std::span<const api::Query>{}, either, {}, std::array{term("gamma")}, 1);
+    top.rawQuery() = qb::boolean(mr, {}, {}, {}, {query});
+    req->execute(false);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(DocsEnumMeta::L1_DOCS + 1, req->getMatchCount("q"));
   }
 }

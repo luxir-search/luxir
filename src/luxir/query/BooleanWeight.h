@@ -565,6 +565,11 @@ public:
     : lead(lead), filterWords(filterWords), combinedWords(combinedWords),
       filterCard(filterCard), maxDoc(maxDoc) {}
 
+  void setTopKDepth(int32_t topK, bool allowPruning) override {
+    unused(allowPruning);
+    lead->setTopKDepth(topK, false);
+  }
+
   bool supportsMatchWindows() const override {
     return lead->supportsMatchWindows();
   }
@@ -2342,6 +2347,8 @@ private:
   bool exactScoreBound = false;
   int64_t skippedWindowCount = 0;
   int32_t candidateBatchSize;
+  int32_t matchesPerWindow = kWindowSize;  // where a page ends a window that is not dense
+  bool scored;  // or planned for membership alone
   bool allTermScorers = false;
   bool allTermClauses = false;
   bool allDenseClauses = false;
@@ -3965,7 +3972,7 @@ public:
                         std::span<const uint8_t> scoringClauses,
                         int32_t maxDoc, int64_t leadCost,
                         int64_t nonLeadCost, bool scoredConstruction,
-                        bool countLeadIsDocSet,
+                        bool scored, bool countLeadIsDocSet,
                         TermQuery::Scorer* candidatePostingsLead,
                         TermQuery::Scorer* candidateLeadScoreScorer,
                         std::span<uint8_t> candidateFilters,
@@ -4025,6 +4032,7 @@ public:
         candidateBatchSize(
             countLeadIsDocSet || candidatePostingsLead != nullptr
                 ? filteredConjunctionBatchSizeForTests : kChunk),
+        scored(scored),
         countLeadIsDocSet(countLeadIsDocSet),
         candidateProofCount(candidateProofCount),
         candidatePostingsLead(candidatePostingsLead),
@@ -4132,7 +4140,7 @@ public:
     // including every member contribution inside decomposed unions.
     scoreBoundFactor = 1.0 + (double) scoreAddends * 0x1p-24;
     exactScoreBound = scoreAddends <= 2;
-    if (allTermClauses && termClauses[0].members.size() > 1) {
+    if (scored && allTermClauses && termClauses[0].members.size() > 1) {
       size_t memberCount = termClauses[0].members.size();
       leadGroupTerms = pool.make_span<BufferedTerm>(memberCount);
       auto docs = pool.make_span<int32_t>(memberCount * (size_t) kChunk);
@@ -4199,6 +4207,7 @@ public:
   }
 
   void setTopKDepth(int32_t topK, bool allowPruning) override {
+    if (!scored) matchesPerWindow = std::clamp(topK, 1, kWindowSize);
     competitivePruning = allowPruning;
     if (!allowPruning && !disableExactScoredBoundsBypassForTests) {
       skipCount(SkipStats::conjExactScoredBoundsBypasses);
@@ -4264,6 +4273,13 @@ public:
 
   int32_t scoreNextWindow(ScoreWindow& out, DocSet* filter, int32_t min, int32_t max,
                           float minCompetitiveScore) override {
+    if (!scored) {
+      // Membership adds nothing to a score. Its match windows subtract the
+      // exclusions and leave every clause where a count can go on.
+      int32_t next = matchNextWindow(out, filter, min, max);
+      std::fill_n(outScores.begin(), out.size, 0.0f);
+      return next;
+    }
     if (denseScoredAdmission != DenseScoredAdmission::SCORE_FIRST) {
       return scoreNextWindowDense(
           out, filter, min, max, minCompetitiveScore);
@@ -4331,12 +4347,14 @@ public:
     }
 
     skipCount(SkipStats::conjMatchFallbacks);
+    // A filter that fills windows cannot prepare the rest of one again.
+    int32_t limit = windowFilter != nullptr && !windowFilter->probes() ? kWindowSize : matchesPerWindow;
     int32_t windowEnd;
     auto emit = [&](int32_t doc) {
       assert(out.size < kWindowSize);
       out.docs[(size_t) out.size] = doc;
       out.size++;
-      return out.size < kWindowSize;
+      return out.size < limit;
     };
     int32_t next = allTermScorers
         ? visitNextWindowSparse<true>(filter, min, max, windowEnd, emit)
@@ -11703,6 +11721,7 @@ class BooleanQuery::Weight final : public Query::Weight {
           clauseScores, segment.maxDoc(),
           plan.leadCost, plan.nonLeadCost,
           plan.mode != ConjunctionMode::EXHAUSTIVE,
+          needsScores && plan.mode != ConjunctionMode::EXHAUSTIVE,
           plan.entries[0].docSetFilter && plan.candidateFilters.empty(), candidatePostingsLead,
           candidateLeadScoreScorer, candidateFilters,
           candidateFilterDocSets, plan.negatedCount, false,

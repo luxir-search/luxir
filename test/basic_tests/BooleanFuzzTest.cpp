@@ -1048,6 +1048,67 @@ TEST_F(BooleanFuzzTest, randomBooleanMatchesOracle) {
   EXPECT_GT(counters.evictions, 0u);
 }
 
+// Whole windows of docs are matched and counted only in a segment that has one,
+// and a page shorter than the matches can come from another route than the count.
+TEST_F(BooleanFuzzTest, randomBooleanPagesOfLargeSegmentMatchOracle) {
+  // Cached filters would answer without their windows; the test above has them.
+  auto& cache = helper.getIndexWriter()->snapshots.readers.filterCache;
+  auto saved = std::exchange(cache, std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0}));
+  auto restore = scope_guard([&]() noexcept { cache = saved; });
+  std::vector<std::vector<std::string>> tokens(DocsEnumMeta::L1_DOCS + 500);
+  std::vector<Doc> docs;
+  for (auto& toks : tokens) {
+    std::string text;
+    // From common words to words of a few docs in all.
+    for (int64_t n = rng.rint(1, 5); n > 0; n--) text += toks.emplace_back(VOCAB[std::min(rng.rint(VOCAB_SIZE), rng.rint(VOCAB_SIZE))]) + " ";
+    docs.push_back(flatdoc("id", std::to_string(docs.size()), "body_w", text));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT, 1);
+  if (rng.rint(2)) {
+    std::vector<std::string> deleted;
+    for (size_t doc = 0; doc < tokens.size(); doc++) {
+      if (rng.rint(10)) continue;
+      deleted.push_back(std::to_string(doc));
+      tokens[doc].clear();
+    }
+    helper.deleteByIds(deleted, UpdateMessage::COMMIT);
+  }
+
+  constexpr std::string_view places[] = {"query", "Boolean filter", "constant score", "excluded", "list filter"};
+  int64_t iterations = scaleTestWork(200);
+  for (int64_t iter = 0; iter < iterations; iter++) {
+    auto req = localReq(helper.getSearchEngine());
+    int64_t limit = std::array{0, 1, 10, 200}[(size_t)rng.rint(4)];
+    auto& cur = req->collection("main").topDocs("q").limit(limit).batchSize(limit + 1).fields({"id"});
+    bool counted = rng.rint(4) != 0;
+    if (counted) cur.countLimit();
+    auto& mr = cur.mr();
+    api::Query query = genBool(mr, 2);
+    size_t place = (size_t)rng.rint(std::size(places));
+    cur.rawQuery() = place == 0 ? query
+        : place == 1 ? qb::boolean(mr, {}, {}, {}, {query})
+        : place == 2 ? qb::constantScore(mr, query, 1.0f)
+        : place == 3 ? qb::boolean(mr, {qb::boolean(mr, {}, {qb::exists(mr, "body_w")}, {query})})
+        : qb::all();
+    if (place == 4) cur.filter(query);
+    req->execute();
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+
+    auto matches = [&](const std::vector<std::string>& toks) { return !toks.empty() && clauseMatches(query, toks) != (place == 3); };
+    int64_t expected = std::ranges::count_if(tokens, matches);
+    std::set<std::string> page;
+    bool allMatch = true;
+    for (const auto& doc : req->getDocs()) {
+      std::string id = std::get<std::string>(*find(doc, "id"));
+      allMatch &= matches(tokens[(size_t)std::stoi(id)]);
+      page.insert(id);
+    }
+    ASSERT_TRUE(allMatch && (!counted || req->getMatchCount() == expected) && (int64_t)page.size() == std::min(limit, expected))
+        << "iter=" << iter << " " << places[place] << " limit=" << limit << " counted=" << counted << " count=" << req->getMatchCount()
+        << " expected=" << expected << " page=" << page.size() << " allMatch=" << allMatch << "\n" << querySummary(query);
+  }
+}
+
 TEST_F(BooleanFuzzTest, explicitFlatteningTransformsMatchOracleAndTwin) {
   using ScoreMap = std::map<std::string, float>;
 
