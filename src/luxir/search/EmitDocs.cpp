@@ -37,6 +37,97 @@ void mergeFields(std::vector<ReturnField>& fields, std::span<const ReturnField> 
 
 } // namespace
 
+void HitDecoratorPlan::bind(IndexReader& reader, std::span<const HitDecorator::QuerySource> sources) {
+  decorator->bind(sources);
+  auto names = decorator->storedInputs();
+  if (names.empty()) return;
+  FieldResolver resolver(*reader.schema(), nullptr, reader.path());
+  inputs.reserve(names.size());
+  for (auto input : names) {
+    try {
+      if (input.starts_with('/') || input.starts_with("..") || input.find_first_of("*?") != std::string_view::npos) {
+        throw RequestError("expected a single field in the list's row space");
+      }
+      const auto& field = resolver.resolveLocal(input, OpClass::RETRIEVE);
+      if (!field.fieldType->hasStoredPhraseSource() || flattenedType(field.fieldType)
+          || field.fieldType->isPluginOutput()) {
+        throw RequestError("expected a stored TEXT, STRING or ID field");
+      }
+      auto infos = field.fieldType->type() == FieldType::TEXT
+          ? IndexReader::FieldSegments() : reader.field(field.physicalName);
+      inputs.push_back({field.physicalName, field.fieldType, infos, reader.field(field.fieldType->storedResource_)});
+    } catch (const RequestError& error) {
+      throw RequestError(std::format("Decorator '{}' stored input '{}': {}", name, input, error.what()),
+                         "invalid_field");
+    }
+  }
+}
+
+void decorateStored(SearchRequest& req, const DocLoadFanout& fanout,
+                    std::span<const segdoc> docs, SegmentRuns runs,
+                    std::span<const StoredDecoration> decorations, std::pmr::memory_resource& mr) {
+  auto inputBytes = [](const StoredDecoration& decoration, RowIndex row) {
+    uint64_t bytes = 0;
+    for (const auto& input : decoration.inputs) {
+      for (auto value : input.values(row)) bytes += value.size();
+    }
+    return bytes;
+  };
+  uint64_t totalBytes = 0;
+  for (const auto& decoration : decorations) {
+    for (RowIndex row = 0; row < docs.size(); ++row) totalBytes += inputBytes(decoration, row);
+  }
+  uint64_t targetBytes = std::max<uint64_t>(64 * 1024, totalBytes / 128);
+  struct Job {
+    const StoredDecoration& decoration;
+    std::span<const RowIndex> rows;
+    uint64_t bytes;
+  };
+  std::vector<Job> jobs;
+  for (const auto& decoration : decorations) {
+    for (auto run : runs) {
+      size_t first = 0;
+      uint64_t bytes = 0;
+      for (size_t i = 0; i < run.size(); ++i) {
+        uint64_t rowBytes = inputBytes(decoration, run[i]);
+        if (i > first && bytes + rowBytes > targetBytes) {
+          jobs.push_back({decoration, run.subspan(first, i - first), bytes});
+          first = i;
+          bytes = 0;
+        }
+        bytes += rowBytes;
+      }
+      jobs.push_back({decoration, run.subspan(first), bytes});
+    }
+  }
+
+  std::optional<FanoutScope> scope;
+  auto* tasks = fanout.policy ? &scope.emplace(fanout.arena, *fanout.policy, true) : nullptr;
+  try {
+    auto published = task_group_fanout(tasks, jobs.size(), FanoutKind::EXHAUSTIVE,
+        [&](size_t i) { return FanoutSize{std::max<uint64_t>(1, jobs[i].bytes)}; },
+        [&](size_t i) {
+      return [&, i] {
+        req.control.check();
+        const auto& job = jobs[i];
+        const auto& decoration = job.decoration;
+        auto stored = [&](size_t input, uint32_t row) { return decoration.inputs[input].values(row); };
+        decoration.plan.decorator->decorate(docs, job.rows, stored, decoration.output, mr);
+      };
+    });
+    if (tasks) {
+      Signal::emit("emitDocsDecoratorsWait", &req, tasks, &published);
+      tasks->join();
+    }
+  } catch (const RequestInterrupted& stop) {
+    req.control.taskFailed(stop);
+    throw;
+  } catch (...) {
+    req.control.taskFailed(std::current_exception());
+    throw;
+  }
+}
+
 void loadMappedFields(SearchResponse& response, const ReturnField& field,
                       std::span<const segdoc> docs, std::span<RowIndex> rows,
                       api::DocList& output, uint64_t flags, RequestMemResource& mr) {

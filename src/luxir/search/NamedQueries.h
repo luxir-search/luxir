@@ -57,7 +57,7 @@ public:
   std::string_view columnName() const override { return COLUMN; }
   void bind(std::span<const QuerySource> sources) override;
   void decorate(std::span<const segdoc> docs, std::span<const uint32_t> rows,
-                std::span<api::Val> out, std::pmr::memory_resource& mr) const override;
+                StoredValues, std::span<api::Val> out, std::pmr::memory_resource& mr) const override;
 
 private:
   std::vector<Clause> clauses;

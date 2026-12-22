@@ -1311,13 +1311,28 @@ wire. JSON also accepts a registered name directly as a list key. Unknown names,
 non-object params, duplicate decorators and unknown params are request errors.
 Candidate Fusion sources cannot decorate; configure decoration on the Fusion.
 
-`HitDecorator::decorate(docs, rows, out, mr)` runs only over emitted rows, after
-paging. Each call receives a sorted segment run within a response batch, with
-`rows` mapping into the emission-order `docs` and `out` arrays. Calls for different
-runs may execute concurrently. Leave `out[row]` null when there is no value.
-Allocate response-owned strings and arrays using `mr`; do not retain stored-reader
-views past their callbacks. Columns flow through the ordinary ROWS, COLUMNS and
-ADAPTIVE placement and streaming paths.
+Immediately after binding, `storedInputs()` declares any stored fields the
+decorator needs, including on an empty result page. Names are relative to the
+list's view. Each must resolve to a stored TEXT, STRING or ID in that row space.
+A decorator can read fields omitted from the response. The default input list
+is empty.
+
+`HitDecorator::decorate(docs, rows, stored, out, mr)` runs only over emitted
+rows, after paging. Each call receives sorted rows from one segment, with
+`rows` indexing the emission-order `docs` and `out` arrays. When there are
+stored inputs, calls receive consecutive slices. The byte target is the larger
+of 64 KiB and one 128th of the batch's total decorator input bytes. Several
+slices from the same segment may run concurrently.
+
+`stored(input, row)` returns a span of string views in the same value order as
+field retrieval, after source projection and fitted-value repair. Inputs use
+the order declared by `storedInputs()`. A missing field gives an empty span.
+A present empty string gives a span of one empty string. The views are valid
+during the call. Copy any returned strings and arrays into `mr` and leave
+`out[row]` null when there is no output value. The whole batch's input text is
+loaded before slicing, so the request memory limit bounds hidden inputs to
+final-response pages. The output follows ordinary ROWS, COLUMNS and ADAPTIVE
+placement and streaming.
 
 Keep mutable readers and forward-only iterators call-local: sorting is per batch,
 and a later ranked batch can contain lower document IDs. Immutable per-request

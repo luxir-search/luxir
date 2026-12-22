@@ -18,7 +18,8 @@ class segdoc;
 struct ParseContext;
 
 // A decorator adds a column to emitted rows without changing ranking or membership.
-// A call owns one segment's sorted rows within a batch; other calls may run concurrently.
+// A call gets sorted rows of one segment. Stored inputs can split that
+// segment into several calls; calls may run concurrently.
 // Mutable readers/iterators must be call-local: the next batch can have lower doc IDs.
 class HitDecorator {
 public:
@@ -33,9 +34,31 @@ public:
   // Query parsing belongs to the maker. The source span is call-local.
   virtual void bind(std::span<const QuerySource> sources) { unused(sources); }
 
+  // Called once just after bind, including for an empty page. Names are
+  // view-relative, in the same order used by the input accessor.
+  virtual std::span<const std::string_view> storedInputs() const { return {}; }
+
+  // The row indexes the batch, just as it does in docs and out. The views
+  // are call-local. An empty span is missing; a present "" has one value.
+  using StoredValues = std::function_ref<std::span<const std::string_view>(size_t input, uint32_t row)>;
+
   // May run concurrently. Query::visit is only valid during serial planning.
   virtual void decorate(std::span<const segdoc> docs, std::span<const uint32_t> rows,
-                        std::span<api::Val> out, std::pmr::memory_resource& mr) const = 0;
+                        StoredValues stored, std::span<api::Val> out, std::pmr::memory_resource& mr) const = 0;
+};
+
+struct HitDecoratorPlan {
+  struct Input {
+    std::string name;
+    FieldType* type;
+    IndexReader::FieldSegments infos;
+    IndexReader::FieldSegments storedInfos;
+  };
+  std::string_view name;  // Registered name, for request errors.
+  std::shared_ptr<HitDecorator> decorator;
+  std::vector<Input> inputs;
+
+  void bind(IndexReader& reader, std::span<const HitDecorator::QuerySource> sources);
 };
 
 // Makers run in the logical phase. They validate parameters and fix
@@ -66,8 +89,8 @@ public:
     if (!maker || !makers.emplace(name, std::move(maker)).second)
       throw std::invalid_argument("invalid or duplicate hit decorator: " + name);
   }
-  std::vector<std::shared_ptr<HitDecorator>> make(ParamReader::Entries specs, DecoratorContext& ctx) const {
-    std::vector<std::shared_ptr<HitDecorator>> result;
+  std::vector<HitDecoratorPlan> make(ParamReader::Entries specs, DecoratorContext& ctx) const {
+    std::vector<HitDecoratorPlan> result;
     std::set<std::string_view> names, columns;
     for (const auto& [name, value] : specs) {
       if (!names.insert(name).second) throw RequestError("duplicate decorator '" + std::string(name) + "'");
@@ -80,7 +103,7 @@ public:
       reader.rejectUnknown();
       if (!decorator || decorator->columnName().empty() || !columns.insert(decorator->columnName()).second)
         throw std::logic_error("decorators must produce unique nonempty columns");
-      result.push_back(std::move(decorator));
+      result.push_back({found->first, std::move(decorator), {}});
     }
     return result;
   }

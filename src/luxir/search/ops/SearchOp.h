@@ -361,7 +361,7 @@ class SearchOp {
   std::vector<uint32_t> segmentStateRetentions;
 
 public:
-  std::vector<std::shared_ptr<HitDecorator>> decorators;
+  std::vector<HitDecoratorPlan> decorators;
   // Operations run per emitted row (row_ops), and their result columns.
   std::vector<TopDocsReq*> rowOps;
   std::vector<ExtraColumn> rowColumns();

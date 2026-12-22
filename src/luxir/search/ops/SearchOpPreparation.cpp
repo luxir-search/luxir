@@ -62,7 +62,7 @@ Query::Context& TopDocsReq::decoratorQueryContext() {
 
 void TopDocsReq::bindDecorators() {
   HitDecorator::QuerySource bound{resultQuery, decoratorQueryContext()};
-  for (const auto& decorator : decorators) decorator->bind({&bound, 1});
+  for (auto& decorator : decorators) decorator.bind(*view, {&bound, 1});
 }
 
 void TopDocsReq::validateRowExecution() const {
@@ -122,7 +122,7 @@ void FusionOp::bindDecorators() {
   for (auto* source : sources) {
     boundQueries.push_back({source->resultQuery, source->decoratorQueryContext()});
   }
-  for (const auto& decorator : decorators) decorator->bind(boundQueries);
+  for (auto& decorator : decorators) decorator.bind(*view, boundQueries);
 }
 
 }  // namespace luxir

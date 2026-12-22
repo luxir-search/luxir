@@ -425,15 +425,15 @@ public:
     return out;
   }
 
-  static void addNamedQueries(std::vector<std::shared_ptr<HitDecorator>>& decorators,
+  static void addNamedQueries(std::vector<HitDecoratorPlan>& decorators,
                               std::vector<NamedQueries::Clause> clauses, bool scores) {
     if (clauses.empty()) return;
     for (const auto& decorator : decorators) {
-      if (decorator->columnName() == NamedQueries::COLUMN) {
+      if (decorator.decorator->columnName() == NamedQueries::COLUMN) {
         throw RequestError("a decorator already provides the _matched_queries_ column");
       }
     }
-    decorators.push_back(std::make_shared<NamedQueries>(std::move(clauses), scores));
+    decorators.push_back({"matched_queries", std::make_shared<NamedQueries>(std::move(clauses), scores), {}});
   }
 
   ParseContext createParseContext(std::string_view name) {
@@ -2443,7 +2443,7 @@ public:
       for (const auto& field : returned) if (field.outputKey == name) {
         throw RequestError("row operation '" + std::string(name) + "' conflicts with a returned field");
       }
-      for (const auto& decorator : owner.decorators) if (decorator->columnName() == name) {
+      for (const auto& decorator : owner.decorators) if (decorator.decorator->columnName() == name) {
         throw RequestError("row operation '" + std::string(name) + "' conflicts with a decorator");
       }
       const auto& spec = **wire;

@@ -236,11 +236,10 @@ public:
   ~RetrievalBatch();
   void loadStored(IndexReader& index, size_t segment, const DecodedFieldRecord& field,
                   std::span<const StoredReq> fields,
-                  std::span<uint32_t> rows, std::span<const segdoc> segDocs,
-                  std::pmr::memory_resource& output, uint64_t flags);
+                  std::span<uint32_t> rows, std::span<const segdoc> segDocs, uint64_t flags);
   void deferLimitedStored(IndexReader& index, size_t segment, const DecodedFieldRecord& field,
                           std::span<const StoredReq> fields, std::span<uint32_t> rows, std::span<const segdoc> segDocs,
-                          std::pmr::memory_resource& output, uint64_t flags);
+                          uint64_t flags);
   static bool cachedNumericPoints(PostingsReader& reader, const DecodedFieldRecord& field);
   static bool cachedNumericArrays(PostingsReader& reader, const DecodedFieldRecord& field);
   template<class Writer>
