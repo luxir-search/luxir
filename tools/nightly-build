@@ -53,5 +53,7 @@ ${runner[@]+"${runner[@]}"} python3 tools/nightly.py test "$preset" "$output" "$
 if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
   cat "$output/tests.md" >> "$GITHUB_STEP_SUMMARY"
 fi
+# Test-only legs publish no binaries (TEST_ONLY_PRESETS in tools/nightly.py).
+[[ $preset != container-ubsan ]] || exit 0
 ${runner[@]+"${runner[@]}"} tools/package-release "build/$preset" \
   --output "$output/assets" --builder "$builder" --label nightly

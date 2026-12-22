@@ -129,6 +129,7 @@ binaries, and `cache_core_test` on Linux in its workflow artifact and job
 summary. Unsupported CPU tiers show as `not run on this CPU`. Containers use
 the hosted runner's CPU.
 Release notes list the commit, builder images, and per-(platform, preset) test results.
+The `container-ubsan` leg is test-only: it reports results but publishes no binaries.
 Artifacts and full logs are retained for 14 days.
 
 The `cache-standalone` job runs `cache_core_test` under ThreadSanitizer using
@@ -141,8 +142,9 @@ a bounded time on top of the amd64 dependency image and carries its corpus
 between nights as an artifact; see [Fuzzing](fuzzing.md#nightly). Its
 artifacts are named `fuzz-*`, so publish never gathers them.
 
-Every (platform, preset) leg must build and package successfully or nothing is published and
-the previous nightly remains intact. Assets are uploaded to a staging draft
+Publishing takes every (platform, preset) leg that succeeded and lists the
+others in the release notes. If no leg with binaries succeeded, or an artifact
+fails validation, the previous nightly remains intact. Assets are uploaded to a staging draft
 before replacing the previous release and moving the `nightly` tag. GitHub
 does not offer an atomic release/tag replacement: a failure during the final
 replacement can require manual recovery from the staging draft. A failed

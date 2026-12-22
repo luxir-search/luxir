@@ -24,6 +24,8 @@ sys.dont_write_bytecode = True
 
 
 TESTS = ("luxir_test", "decoded_successor_no_avx512_test", "decoded_successor_scalar_test", "cache_core_test")
+# Legs that report test results but publish no binaries (see tools/nightly-build).
+TEST_ONLY_PRESETS = ("container-ubsan",)
 TEST_STATUSES = ("pass", "fail", "not run on this CPU", "not built on this platform")
 
 
@@ -196,8 +198,9 @@ def built_legs(directory):
     legs = configured_legs()
     built = [leg for leg in legs
              if (Path(directory) / ("nightly-" + "-".join(split_leg(leg)))).is_dir()]
-    if not built:
-        raise RuntimeError("No nightly leg succeeded")
+    # Test-only legs alone must not replace the previous nightly's binaries.
+    if all(split_leg(leg)[1] in TEST_ONLY_PRESETS for leg in built):
+        raise RuntimeError("No nightly leg with binaries succeeded")
     return built, [leg for leg in legs if leg not in built]
 
 
@@ -218,6 +221,11 @@ def assemble(directory, commit, image, legs, missing=()):
                 result["status"] not in TEST_STATUSES
                 for result in report["tests"].values()):
             raise ValueError(f"Invalid test results in {leg}")
+        reports.append(report)
+        if preset in TEST_ONLY_PRESETS:
+            if (leg / "assets").exists():
+                raise ValueError(f"Unexpected assets in {leg}")
+            continue
         sources = {p.name: p for p in (leg / "assets").iterdir() if p.name != "SHA256SUMS"}
         checksums = {}
         for line in (leg / "assets/SHA256SUMS").read_text().splitlines():
@@ -233,7 +241,6 @@ def assemble(directory, commit, image, legs, missing=()):
             if digest(source) != checksums[name] or (assets / name).exists():
                 raise ValueError(f"Corrupt or duplicate asset: {source}")
             shutil.copyfile(source, assets / name)
-        reports.append(report)
     if len({(r['subject'], r['date']) for r in reports}) != 1:
         raise ValueError("Inconsistent commit metadata")
     files = sorted(assets.iterdir())

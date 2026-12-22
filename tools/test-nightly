@@ -80,6 +80,29 @@ class NightlyTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "No nightly leg"):
             nightly.built_legs(self.root)
 
+    def test_test_only_leg_reports_without_assets(self):
+        import shutil
+        source = self.root / "nightly-linux-amd64-container-debug"
+        leg = self.root / "nightly-linux-amd64-container-ubsan"
+        leg.mkdir()
+        report = json.loads((source / "result.json").read_text())
+        report["preset"] = "container-ubsan"
+        (leg / "result.json").write_text(json.dumps(report))
+        self.presets += ("linux-amd64/container-ubsan",)
+        assets, notes = self.assemble()
+        self.assertEqual(len(list(assets.iterdir())), 5)
+        self.assertIn("| linux-amd64 | container-ubsan |", notes.read_text())
+        shutil.rmtree(assets)
+        (leg / "assets").mkdir()
+        with self.assertRaisesRegex(ValueError, "Unexpected assets"):
+            self.assemble()
+        for packaged in self.presets[:-1]:
+            shutil.rmtree(self.root / ("nightly-" + "-".join(nightly.split_leg(packaged))))
+        os.environ["NIGHTLY_LEGS"] = " ".join(self.presets)
+        self.addCleanup(os.environ.pop, "NIGHTLY_LEGS")
+        with self.assertRaisesRegex(RuntimeError, "No nightly leg"):
+            nightly.built_legs(self.root)
+
     def test_wrong_commit_blocks_assembly(self):
         self.commit = "c" * 40
         with self.assertRaisesRegex(ValueError, "Wrong source"):
