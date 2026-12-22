@@ -3,6 +3,8 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <memory_resource>
 #include <span>
 #include <string_view>
@@ -59,7 +61,8 @@ struct Fragment {
 std::pmr::vector<Fragment> select(std::span<const std::string_view> values, std::span<Match> matches,
                                   std::span<const size_t> frequencies, uint32_t window,
                                   const Options& options, RequestControl& control,
-                                  std::pmr::memory_resource& scratch);
+                                  std::pmr::memory_resource& scratch,
+                                  std::optional<std::function_ref<void(Match&)>> resolve = {});
 
 // Each fragment contains at least one whole mark.
 api::Val render(std::span<const std::string_view> values, std::span<const Fragment> fragments,

@@ -3,6 +3,7 @@
 
 #include <random>
 
+#include "luxir/analysis/PositionCheckpoints.h"
 #include "luxir/server/JsonRequest.h"
 #include "luxir/server/JsonResponse.h"
 #include "luxir/search/SearchOverrides.h"
@@ -10,13 +11,16 @@
 #include "luxir/search/Collector.h"
 #include "luxir/query/FieldResolver.h"
 #include "luxir/query/QueryVisitor.h"
+#include "luxir/query/TermQuery.h"
 #include "luxir/reader/StoredFieldsReader.h"
+#include "luxir/util/Signal.h"
 #include "test/CollectionHelper.h"
 #include "test/GrpcClient.h"
 #include "test/GrpcLuxirTest.h"
 #include "test/LocalReq.h"
 #include "test/NestedTestData.h"
 #include "test/SchemaBuilder.h"
+#include "test/StrictStorage.h"
 #include "test/TestUtils.h"
 
 namespace luxir::test {
@@ -53,6 +57,23 @@ protected:
     parseQueryRequest(json, req->rawRequest(), req->mr);
     req->collection("main").execute(parallel);
     return req;
+  }
+
+  LocalReqHandle run(std::string_view json, HighlightPathStats& stats) {
+    SearchOverridesGuard observe(highlightPathStats);
+    highlightPathStats = &stats;
+    return run(json);
+  }
+
+  void expectWhole(std::string_view json, const api::DocList& fast) {
+    SearchOverridesGuard disable(disableHighlightPostings);
+    disableHighlightPostings = true;
+    auto slow = run(json);
+    ASSERT_OK(slow);
+    std::string a, b;
+    ASSERT_TRUE(api::write_json(fast, a));
+    ASSERT_TRUE(api::write_json(*slow->docList(), b));
+    EXPECT_EQ(a, b);
   }
 
   static std::string top(std::string_view query, std::string_view options = "{}") {
@@ -158,6 +179,14 @@ TEST_F(HighlighterTest, variantsAndStoredStringPrimary) {
   ASSERT_EQ("d", page.docs[3].fields.at("id")->asString());
   EXPECT_EQ((std::vector<std::string_view>{"<em>red</em> <em>blue</em>"}), tagged(page, 2, "body"));
   EXPECT_EQ((std::vector<std::string_view>{"<em>red</em>"}), tagged(page, 3, "body"));
+
+  auto single = top(R"("body__plain:blue")");
+  HighlightPathStats stats;
+  auto variant = run(single, stats);
+  ASSERT_OK(variant);
+  EXPECT_EQ(1u, stats.count(HighlightPath::POSTINGS));
+  EXPECT_EQ(3u, stats.count(HighlightPath::NO_ENTRY));
+  expectWhole(single, *variant->docList());
 
   auto duplicate = run(top(R"("body__stem:absent")", R"({"fields":["body","body__stem"]})"));
   EXPECT_FALSE(duplicate->ok());
@@ -568,6 +597,217 @@ TEST_F(HighlighterTest, randomizedPartsAndWitnesses) {
         else EXPECT_TRUE(std::ranges::includes(expected, actual));
       }
     }
+  }
+}
+
+TEST_F(HighlighterTest, postingsWindowsMatchWholeText) {
+  api::SchemaDef def;
+  std::pmr::monotonic_buffer_resource arena;
+  ASSERT_TRUE(api::read_json(def, R"({"fields":{"id":"id","body":{"type":"text","multi":true,"stored":true,
+    "analyzer":{"tokenizer":"unicode_word","filters":["nfkc_cf",{"name":"stop","params":{"words":["the"]}}]}}}})", arena));
+  helper.collection().setSchema(Schema::fromProto(def));
+  std::mt19937 rng(59023);
+  std::string_view fillers[] = {"preamble ", "previous ", "the ", "quick ", "caf\xc3\xa9 ", "\xe6\x97\xa5 ", "&<> "};
+  for (int segment = 0; segment < 2; ++segment) {
+    for (int doc = 0; doc < 2; ++doc) {
+      std::string first, second = "fox red red fox ";
+      for (int i = 0; i < 255; ++i) first += "preamble ";
+      first += "red fox "; // Positions 255 and 256.
+      for (int i = 0; i < 3200; ++i) {
+        first += i % 683 == 0 ? "red fox red fog rot " : fillers[rng() % std::size(fillers)];
+        second += fillers[rng() % std::size(fillers)];
+      }
+      first += "red";
+      auto id = std::to_string(2 * segment + doc);
+      auto v = doc ? vecs(first, second) : vecs("", first, "", second);
+      if (segment && doc) {
+        v.clear(); // A long array with value spans but no interior anchors.
+        for (size_t off = 0; off < first.size();) {
+          size_t end = std::min(first.find(' ', off + 190), first.size());
+          v.push_back(first.substr(off, end - off));
+          off = end + 1;
+        }
+        v.emplace_back("red fox red red fox");
+      }
+      if (segment) v.back() += " extra";
+      ASSERT_TRUE(helper.index(flatdoc("id", id, "body", v), doc ? UpdateMessage::COMMIT : UpdateMessage::NO_COMMIT).success);
+    }
+  }
+  ASSERT_TRUE(helper.index(flatdoc("id", "short", "body", vecs("red fox red red rot extra")), UpdateMessage::COMMIT).success);
+
+  std::string_view queries[] = {
+    R"("body:red")", R"("body:red OR body:extra OR body:neverpresent")",
+    R"({"phrase":{"field":"body","text":"red fox"}})",
+    R"({"phrase":{"field":"body","text":"red red","slop":2}})",
+    R"({"phrase":{"field":"body","text":"red fox","slop":201}})",
+    R"({"match_phrase_prefix":{"field":"body","text":"red fo"}})"};
+  for (auto query : queries) {
+    SCOPED_TRACE(query);
+    for (auto [size, count, format] : {std::tuple{1, 1, "tagged"}, {5, 1, "parts"},
+        {150, 3, "tagged"}, {2100, 5, "parts"}, {65536, 100, "tagged"}}) {
+      auto json = top(query, std::format(R"({{"fragment_size":{},"max_fragments":{},"format":"{}"}})", size, count, format));
+      HighlightPathStats stats;
+      auto fast = run(json, stats);
+      ASSERT_OK(fast);
+      ASSERT_EQ(5, fast->docList()->row_count);
+      EXPECT_EQ(4u, stats.count(HighlightPath::POSTINGS));
+      EXPECT_EQ(1u, stats.count(HighlightPath::NO_ENTRY));
+      EXPECT_GT(stats.buckets.load(), 0u);
+      expectWhole(json, *fast->docList());
+    }
+  }
+}
+
+TEST_F(HighlighterTest, contextMarksInAdjacentBuckets) {
+  std::string text;
+  for (int i = 0; i < 255; ++i) text += "filler ";
+  text += "a b" + std::string(20000, ' ');
+  ASSERT_TRUE(helper.index(flatdoc("id", "one", "body_w", text), UpdateMessage::COMMIT).success);
+  auto json = top(R"("body_w:a OR body_w:b")", R"({"fragment_size":5,"max_fragments":1})");
+  HighlightPathStats stats;
+  auto fast = run(json, stats);
+  ASSERT_OK(fast);
+  EXPECT_EQ(1u, stats.count(HighlightPath::POSTINGS));
+  EXPECT_EQ(2u, stats.buckets.load());
+  EXPECT_EQ((std::vector<std::string_view>{"<em>a</em> <em>b</em>"}), tagged(*fast->docList()));
+  expectWhole(json, *fast->docList());
+}
+
+TEST_F(HighlighterTest, stalePostingsDiscardFirstPickOnLaterMismatch) {
+  auto schema = [&](bool lower) {
+    SchemaBuilder builder;
+    auto& body = builder.field("body");
+    body.type = api::FieldDef::FieldClass::TEXT;
+    body.stored = true;
+    if (lower) builder.analyzer(body, "whitespace", {"lowercase"});
+    else builder.analyzer(body, "whitespace", {});
+    builder.set(helper.collection());
+  };
+  schema(false);
+  std::string text = "red ";
+  for (int i = 0; i < 4000; ++i) text += "filler ";
+  text += "blue BLUE";
+  ASSERT_TRUE(helper.index(flatdoc("id", "one", "body", text), UpdateMessage::COMMIT).success);
+  schema(true);
+  auto json = top(R"("body:red OR body:blue")", R"({"fragment_size":20,"max_fragments":2})");
+  HighlightPathStats stats;
+  auto fast = run(json, stats);
+  ASSERT_OK(fast);
+  EXPECT_EQ(1u, stats.count(HighlightPath::MISMATCH));
+  EXPECT_EQ(2u, stats.buckets.load());
+  expectWhole(json, *fast->docList());
+  EXPECT_EQ(2u, tagged(*fast->docList(), 0, "body").size());
+}
+
+TEST_F(HighlighterTest, postingsAvailabilityFallbacks) {
+  SchemaBuilder schema;
+  auto& field = schema.field("plain");
+  field.type = api::FieldDef::FieldClass::TEXT;
+  field.stored = true;
+  field.index_options = api::FieldDef::IndexOptions::DOCS;
+  schema.set(helper.collection());
+  std::string text = "red fox" + std::string(17000, ' ');
+  ASSERT_TRUE(helper.index(flatdoc("id", "one", "plain", text), UpdateMessage::COMMIT).success);
+  for (auto [json, path] : {
+      std::pair(top(R"("plain:red")"), HighlightPath::NO_POSITIONS),
+      {top(R"("id:one")", R"({"query":"plain:red"})"), HighlightPath::UNBOUND},
+      {top(R"({"prefix":{"field":"plain","prefix":"re"}})"), HighlightPath::INELIGIBLE},
+      {top(R"("plain:red")", R"({"max_fragments":0})"), HighlightPath::INELIGIBLE}}) {
+    SCOPED_TRACE(json);
+    HighlightPathStats stats;
+    auto fast = run(json, stats);
+    ASSERT_OK(fast);
+    EXPECT_EQ(1u, stats.count(path));
+    expectWhole(json, *fast->docList());
+  }
+}
+
+TEST_F(HighlighterTest, checkpointsFallBackAfterMultiBecomesSingle) {
+  SchemaBuilder schema;
+  auto& body = schema.field("body_w");
+  body.parent = "_w";
+  body.multi = api::FieldDef::MultiMode::ARRAY;
+  schema.set(helper.collection());
+  std::string first = "red " + std::string(17000, ' ');
+  ASSERT_TRUE(helper.index(flatdoc("id", "one", "body_w", vecs(first, "blue")), UpdateMessage::COMMIT).success);
+  body.multi = api::FieldDef::MultiMode::SINGLE;
+  schema.set(helper.collection());
+
+  for (auto fields : {R"(["id"])", R"(["id","body_w"])"}) {
+    SCOPED_TRACE(fields);
+    auto req = run(std::format(R"({{"query":"body_w:red","fields":{},"highlight":{{}},"document_format":"rows"}})", fields));
+    EXPECT_OK(req);
+    if (!req->ok()) continue;
+    ASSERT_EQ(1, req->docList()->row_count);
+    EXPECT_EQ((std::vector<std::string_view>{"<em>red</em>"}), tagged(*req->docList()));
+    EXPECT_EQ(std::string_view(fields).find("body_w") != std::string_view::npos,
+              req->docList()->docs[0].fields.contains("body_w"));
+  }
+}
+
+TEST_F(HighlighterTest, postingOutsideCheckpointSpanFallsBack) {
+  std::string text = "green red" + std::string(17000, ' ');
+  ASSERT_TRUE(helper.index(flatdoc("id", "one", "body_w", text), UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto req = localReq(helper.getSearchEngine());
+  req->schema = reader->schema();
+  FieldResolver resolver(*req->schema);
+  Query::Context context(req->requestPool, *reader);
+  TermQuery query("body_w", "red");
+  context.createRootWeight(query, Query::NEED_SCORES);
+  auto highlighter = makeHighlighter(*req, resolver, {}, nullptr);
+  HitDecorator::QuerySource source{&query, context};
+  highlighter->bind({&source, 1});
+  ASSERT_EQ(2u, highlighter->storedInputs().size());
+  std::string entry;
+  PositionCheckpoints::encode(std::array<uint32_t, 1>{1}, {}, entry);
+  std::string_view inputs[] = {text, entry};
+  auto stored = [&](size_t input, uint32_t) { return std::span(inputs).subspan(input, 1); };
+  segdoc doc(0, 0);
+  uint32_t row = 0;
+  api::Val out;
+  HighlightPathStats stats;
+  SearchOverridesGuard observe(highlightPathStats);
+  highlightPathStats = &stats;
+  highlighter->decorate({&doc, 1}, {&row, 1}, stored, {&out, 1}, req->mr);
+  EXPECT_EQ(1u, stats.count(HighlightPath::GAP));
+  EXPECT_FALSE(out.isNull());
+}
+
+TEST_F(HighlighterTest, cachedPostingsStayBoundThroughDecoration) {
+  ASSERT_TRUE(helper.index(flatdoc("id", "one", "body_w", std::string(17000, ' ') + "red fox red fox"),
+                           UpdateMessage::COMMIT).success);
+  auto writer = helper.getIndexWriter();
+  auto snapshot = *writer->snapshots.snapshot();
+  snapshot.openCores.clear();
+  for (bool phrase : {true, false}) {
+    auto counts = std::make_shared<StrictStorageCounters>();
+    StrictDirectory dir(std::shared_ptr<Directory>(writer, &writer->dir), counts, StrictWholeFiles::DENY);
+    auto reader = std::make_shared<IndexReader>(dir, snapshot);
+    std::atomic<bool> retrieving = false;
+    std::atomic<size_t> extra = 0;
+    Signal::listen("retrievalBatch", [&](void*, void*, void*) -> void* { retrieving = true; return nullptr; });
+    counts->observeChecks([&](std::string_view, ReadExtent, PartKind kind) {
+      if (retrieving && (kind == PartKind::DOCS || kind == PartKind::POSITIONS || kind == PartKind::TERM_BLOCKS ||
+                        kind == PartKind::TERM_TRIE || kind == PartKind::TERM_OFFSETS)) ++extra;
+    });
+    auto clear = scope_guard([&] { Signal::unlisten("retrievalBatch"); counts->observeChecks({}); });
+    auto req = localReq(helper.getSearchEngine());
+    req->reader = reader;
+    auto query = phrase ? R"({"phrase":{"field":"body_w","text":"red fox"}})" : R"("body_w:red")";
+    auto json = std::format(R"({{"query":{},"highlight":{{}},"fields":["body_w"],"document_format":"rows"}})", query);
+    parseQueryRequest(json, req->rawRequest(), req->mr);
+    HighlightPathStats stats;
+    SearchOverridesGuard observe(highlightPathStats);
+    highlightPathStats = &stats;
+    req->collection("main").execute(1);
+    ASSERT_OK(req);
+    ASSERT_EQ(1, req->docList()->row_count);
+    EXPECT_TRUE(retrieving);
+    EXPECT_GT(counts->sourceReads(), 0u);
+    EXPECT_EQ(0u, extra.load());
+    EXPECT_EQ(1u, stats.count(phrase ? HighlightPath::POSTINGS : HighlightPath::UNBOUND));
+    EXPECT_EQ(1u, tagged(*req->docList()).size());
   }
 }
 

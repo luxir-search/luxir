@@ -1788,6 +1788,11 @@ public:
       return termFacts.getCachedFieldInfo(field);
     }
 
+    // The node and its bound streams live through execution in the request's read view.
+    const CachedTermInfo* boundTerm(std::string_view field, std::string_view term) const {
+      return termFacts.findTerm(field, term);
+    }
+
     // These binds may retain allocations for sibling weights. A caller must
     // not rewind the request pool across a staged term, stats or norms bind.
     CachedTermInfo* getCachedTerminfo(CachedFieldInfo& field, std::string_view term, uint8_t products) {

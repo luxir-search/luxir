@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdlib>
@@ -31,6 +32,16 @@ struct DomainSourceStats {
 };
 // Independent operations and segments can update these observations in parallel.
 inline DomainSourceStats* domainSourceStatsForTests = nullptr;
+
+// Toggle and observations for replaying highlighting over the same inputs.
+inline bool disableHighlightPostings = false;
+enum class HighlightPath { POSTINGS, INELIGIBLE, UNBOUND, NO_POSITIONS, NO_ENTRY, GAP, MISMATCH, COUNT };
+struct HighlightPathStats {
+  std::array<std::atomic<size_t>, (size_t)HighlightPath::COUNT> rows = {};
+  std::atomic<size_t> buckets = 0;
+  size_t count(HighlightPath path) const { return rows[(size_t)path].load(std::memory_order_relaxed); }
+};
+inline HighlightPathStats* highlightPathStats = nullptr;
 
 // Page-member traversal overrides affect work, never membership.
 enum class CollapseMemberStrategy { AUTO, KEYS, DOMAIN_WALK };

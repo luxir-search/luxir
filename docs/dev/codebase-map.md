@@ -88,9 +88,10 @@ locations, browse `src/luxir/<area>/`.
    - `EmitDocs`: `ReturnField` separates the requested output key from the physical
      read source. Wildcard discovery returns logical primaries only.
    - `Highlighter`: built-in hit decorator for TopDocs and Fusion. Binds query
-     units by physical TEXT representation and declares logical stored inputs
-     for the document batch. Analyzes each representation over the retrieved
-     text and uses `ListPhraseMatcher` for phrase witnesses.
+     units and available positional postings by physical TEXT representation.
+     Uses checkpoints from the same stored batch to verify and place marks in
+     selected byte windows, with whole analysis as the fallback. Both paths use
+     `ListPhraseMatcher` for phrase witnesses.
    - `HighlightFragments`: selects position or byte windows, places Unicode-safe
      edges, and renders tagged strings or verbatim parts.
 

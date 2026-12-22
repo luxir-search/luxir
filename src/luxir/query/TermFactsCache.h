@@ -84,6 +84,14 @@ struct CachedTermInfo {
     return TERM_STATS | TERM_DOCS | (postingsStates[segment]->hasPositions ? TERM_POSITIONS : 0);
   }
 
+  // After planning. Empty means unbound, null means known absent.
+  std::optional<const TermsEnum::PostingsState*> boundPostings(size_t segment) const {
+    if (!(available(segment) & TERM_STATS)) return {};
+    if (!metadataStates || !metadataStates[segment]) return nullptr;
+    if (auto* state = positionsStates[segment]) return state;
+    return {};
+  }
+
   /// Construct an independent tiered docs enum from the immutable state captured by the
   /// original term seek. No dictionary re-seek or shared mutable enum is involved.
   template<DocsEnumTier Tier>

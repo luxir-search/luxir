@@ -109,7 +109,7 @@ Bytes edges(std::string_view text, Bytes core, uint32_t lower, uint32_t upper, i
 }
 
 struct Group {
-  std::span<const Match> matches;
+  std::span<Match> matches;
   std::span<const Match* const> byEnd;
   bool whole;
 };
@@ -141,7 +141,8 @@ std::string_view escaped(char byte) {
 std::pmr::vector<Fragment> select(std::span<const std::string_view> values, std::span<Match> matches,
                                   std::span<const size_t> frequencies, uint32_t width,
                                   const Options& options, RequestControl& control,
-                                  std::pmr::memory_resource& mr) {
+                                  std::pmr::memory_resource& mr,
+                                  std::optional<std::function_ref<void(Match&)>> resolve) {
   std::pmr::vector<Fragment> fragments(&mr);
   if (matches.empty()) return fragments;
   control.check();
@@ -177,7 +178,7 @@ std::pmr::vector<Fragment> select(std::span<const std::string_view> values, std:
         work.tick();
         return effectiveEnd(*a, width) < effectiveEnd(*b, width);
       };
-      bool whole = advance(text, 0, options.size) == text.size();
+      bool whole = text.size() <= 4u * options.size && advance(text, 0, options.size) == text.size();
       if (!whole && !std::ranges::is_sorted(byEnd, earlierEnd)) std::ranges::sort(byEnd, earlierEnd);
       groups.push_back({group, byEnd, whole});
     }
@@ -201,7 +202,7 @@ std::pmr::vector<Fragment> select(std::span<const std::string_view> values, std:
   for (int pick = 0; pick < options.maxFragments; ++pick) {
     control.check();
     Score best{};
-    std::span<const Match> winner;
+    std::span<Match> winner;
     Window reserved{};
     bool wholeWinner = false;
     auto used = chosen.begin();
@@ -257,10 +258,12 @@ std::pmr::vector<Fragment> select(std::span<const std::string_view> values, std:
     const auto text = values[reserved.value];
     uint64_t limit = wholeWinner ? UINT64_MAX : (uint64_t)reserved.first + width;
     Bytes core = wholeWinner ? Bytes{0, (uint32_t)text.size()} : Bytes{UINT32_MAX, 0};
-    for (const auto& m : winner) {
+    for (auto& m : winner) {
       work.tick();
       if (m.first >= limit) break;
-      if (effectiveEnd(m, width) <= limit) core.start = std::min(core.start, m.core.start);
+      if (effectiveEnd(m, width) > limit) continue;
+      if (resolve) (*resolve)(m);
+      core.start = std::min(core.start, m.core.start);
     }
     auto near = wholeWinner ? core.end : advance(text, core.start, 2 * options.size);
     uint64_t retained = 0;

@@ -5,13 +5,17 @@
 
 #include <deque>
 #include <ranges>
+#include <boost/container/small_vector.hpp>
 
 #include "luxir/analysis/TextTokenWalk.h"
 #include "luxir/api/build.h"
 #include "luxir/query/FieldResolver.h"
 #include "luxir/query/ListPhraseMatcher.h"
+#include "luxir/reader/PosEnum.h"
+#include "luxir/search/Collector.h"
 #include "luxir/search/HighlightFragments.h"
 #include "luxir/search/SearchRequest.h"
+#include "luxir/search/SearchOverrides.h"
 
 namespace luxir {
 namespace {
@@ -33,6 +37,7 @@ struct Phrase {
 };
 
 struct Term {
+  boost::container::small_vector<const CachedTermInfo*, 1> infos;  // Distinct bound facts from the sources.
   uint32_t unit = UINT32_MAX;
   bool phrase = false;
 };
@@ -58,6 +63,9 @@ struct Variant {
 struct Field {
   std::string input, output;
   std::map<std::string_view, Variant, std::less<>> variants;
+  HighlightPath path = HighlightPath::INELIGIBLE;
+  std::string checkpoint;
+  size_t checkpointInput = SIZE_MAX;
   uint32_t units = 0;
 
   Field(std::string_view input, std::string_view output) : input(input), output(output) {}
@@ -77,14 +85,110 @@ struct FieldMatches {
   }
 };
 
+constexpr Bytes missingBytes{UINT32_MAX, 0};
+
+struct TokenSpan {
+  int32_t position;
+  uint32_t value;
+  Bytes bytes;  // Postings start with missingBytes until the bucket is read.
+  std::vector<int32_t>* list;  // Shared phrase position list, if any.
+  const Term* term;
+  bool marked = false;
+};
+
+struct RowHits {
+  std::string_view entry;
+  std::pmr::vector<TokenSpan> tokens;
+
+  explicit RowHits(std::pmr::memory_resource& mr) : tokens(&mr) {}
+};
+
+Bytes sourceBytes(std::string_view text, int begin, int end) {
+  if (begin < 0 || begin >= end || (size_t)end > text.size() ||
+      ((uint8_t)text[begin] & 0xc0) == 0x80 ||
+      ((size_t)end < text.size() && ((uint8_t)text[end] & 0xc0) == 0x80)) return {};
+  return {(uint32_t)begin, (uint32_t)end};
+}
+
+// Analyze each touched bucket once. The query's terms in it, in order, are its
+// hits. Check all of them, including terms with no posting in this document.
+class BucketAnalysis {
+  const Variant& variant;
+  const PositionCheckpoints& checkpoints;
+  std::span<const std::string_view> values;
+  std::span<TokenSpan> hits;
+  FieldTokenStream stream;
+  RequestMemTracker& memory;
+  WorkCheck work;
+
+  size_t endHit(size_t first, int32_t position) const {
+    return (size_t)screaming::gallopLowerBound((int64_t)first, (int64_t)hits.size(), position,
+        [&](int64_t i) { return hits[(size_t)i].position; });
+  }
+
+  void read(PositionCheckpoints::Bucket bucket, size_t first, size_t end) {
+    if (hits[first].bytes != missingBytes) return;
+    if (highlightPathStats) highlightPathStats->buckets.fetch_add(1, std::memory_order_relaxed);
+    size_t estimate = 2ull * (bucket.endOffset - bucket.startOffset);
+    memory.charge(estimate, "highlight", "highlight analysis");
+    auto release = scope_guard([&] { memory.release(estimate); });
+    stream.seek(bucket);
+    PackedTerm::TermBuffer scratch;
+    for (; stream.next(); work.tick()) {
+      auto text = PackedTerm::fitTerm(variant.type->longTerms, stream.token().text, scratch);
+      if (!text) throw HighlightPath::MISMATCH;
+      auto term = variant.terms.find(*text);
+      if (term == variant.terms.end()) continue;
+      if (first == end || hits[first].term != &term->second) throw HighlightPath::MISMATCH;
+      auto bytes = sourceBytes(values[bucket.value], stream.startOffset, stream.endOffset);
+      if (bytes.start == bytes.end) throw HighlightPath::MISMATCH;
+      hits[first++].bytes = bytes;
+    }
+    if (first != end) throw HighlightPath::MISMATCH;
+  }
+
+  Bytes at(uint32_t position) {
+    auto hit = std::ranges::lower_bound(hits, (int32_t)position, {}, &TokenSpan::position);
+    assert(hit != hits.end() && hit->position == (int32_t)position);
+    if (hit->bytes == missingBytes) {
+      auto bucket = *checkpoints.bucketAt(hit->position);
+      auto first = (size_t)(std::ranges::lower_bound(hits, bucket.start, {}, &TokenSpan::position) - hits.begin());
+      read(bucket, first, endHit(first, bucket.end));
+    }
+    return hit->bytes;
+  }
+
+public:
+  BucketAnalysis(const Variant& variant, TokenChain& chain, const PositionCheckpoints& checkpoints,
+                 std::span<const std::string_view> values, std::span<TokenSpan> hits, SearchRequest& req)
+      : variant(variant), checkpoints(checkpoints), values(values), hits(hits), stream(chain, values),
+        memory(req.memoryTracker), work(req.control) {}
+
+  void resolve(Match& match) {
+    if (match.core == missingBytes) match.core = {at(match.first).start, at(match.last).end};
+  }
+
+  void marks(std::span<const Fragment> fragments, std::pmr::vector<Mark>& out) {
+    for (size_t first = 0; first < hits.size() && !fragments.empty();) {
+      work.tick();
+      auto bucket = *checkpoints.bucketAt(hits[first].position);
+      auto end = endHit(first, bucket.end);
+      while (!fragments.empty() && (fragments.front().value < bucket.value ||
+             (fragments.front().value == bucket.value && fragments.front().bytes.end <= bucket.startOffset))) {
+        fragments = fragments.subspan(1);
+      }
+      auto group = hits.subspan(first, end - first);
+      if (!fragments.empty() && fragments.front().value == bucket.value &&
+          fragments.front().bytes.start < bucket.endOffset && std::ranges::any_of(group, &TokenSpan::marked)) {
+        read(bucket, first, end);
+        for (const auto& hit : group) if (hit.marked) out.push_back({hit.value, hit.bytes});
+      }
+      first = end;
+    }
+  }
+};
+
 class VariantWalk {
-  struct TokenSpan {
-    int32_t position;
-    uint32_t value;
-    Bytes bytes;
-    std::vector<int32_t>* list;
-    bool marked = false;
-  };
   const Variant& variant;
   std::unique_ptr<TokenChain> chain;
   PhrasePositionLists lists;
@@ -95,20 +199,11 @@ class VariantWalk {
   RequestControl& control;
   WorkCheck work;
 
-  Bytes sourceBytes(std::string_view text) {
-    auto& token = chain->getToken();
-    int begin = chain->sourceOffset(token.startOffset, false);
-    int end = chain->sourceOffset(token.endOffset, true);
-    if (begin < 0 || begin >= end || (size_t)end > text.size() ||
-        ((uint8_t)text[(size_t)begin] & 0xc0) == 0x80 ||
-        ((size_t)end < text.size() && ((uint8_t)text[(size_t)end] & 0xc0) == 0x80)) return {};
-    return {(uint32_t)begin, (uint32_t)end};
-  }
-
-  void reportPhrases(FieldMatches& out, bool byteAxis, size_t valueCount) {
-    if (tokens.empty()) return;
-    for (auto& token : tokens) {
+  void reportPhrases(std::span<TokenSpan> hits, FieldMatches& out, bool byteAxis, size_t valueCount) {
+    if (hits.empty() || matchers.empty()) return;
+    for (auto& token : hits) {
       work.tick();
+      if (!token.list) continue;
       auto& list = *token.list;
       if (list.empty() || list.back() != token.position) list.push_back(token.position);
     }
@@ -124,13 +219,13 @@ class VariantWalk {
           work.tick();
           auto pos = positions[slot];
           auto& cursor = cursors[slot];
-          assert(cursor < tokens.size() && tokens[cursor].position <= pos);
-          cursor = (size_t)screaming::gallopLowerBound((int64_t)cursor, (int64_t)tokens.size(),
-              pos, [&](int64_t i) { return tokens[(size_t)i].position; });
-          for (auto& [position, value, bytes, list, marked] : std::span(tokens).subspan(cursor)) {
+          assert(cursor < hits.size() && hits[cursor].position <= pos);
+          cursor = (size_t)screaming::gallopLowerBound((int64_t)cursor, (int64_t)hits.size(),
+              pos, [&](int64_t i) { return hits[(size_t)i].position; });
+          for (auto& [position, value, bytes, list, term, marked] : hits.subspan(cursor)) {
             work.tick();
             if (position != pos) break;
-            if (bytes.start == bytes.end || !matcher.takesTerm(slot, list)) continue;
+            if (!list || bytes.start == bytes.end || !matcher.takesTerm(slot, list)) continue;
             auto coord = byteAxis ? bytes.start : (uint32_t)position;
             auto& piece = pieces[value];
             if (piece == SIZE_MAX) {
@@ -143,7 +238,7 @@ class VariantWalk {
               match.core.start = std::min(match.core.start, bytes.start);
               match.core.end = std::max(match.core.end, bytes.end);
             }
-            if (!marked) out.marks.push_back({value, bytes});
+            if (!marked && bytes != missingBytes) out.marks.push_back({value, bytes});
             marked = true;
           }
         }
@@ -154,11 +249,10 @@ class VariantWalk {
         }
       });
     }
-    for (auto& token : tokens) {
+    for (auto& token : hits) {
       work.tick();
-      if (!token.list->empty()) token.list->clear();
+      if (token.list) token.list->clear();
     }
-    tokens.clear();
   }
 
 public:
@@ -185,7 +279,11 @@ public:
           auto term = variant.terms.find(text);
           std::optional<Bytes> bytes;
           auto offsets = [&] {
-            if (!bytes) bytes = sourceBytes(values[value]);
+            if (!bytes) {
+              auto& tok = chain->getToken();
+              bytes = sourceBytes(values[value], chain->sourceOffset(tok.startOffset, false),
+                                  chain->sourceOffset(tok.endOffset, true));
+            }
             return *bytes;
           };
           auto record = [&](uint32_t unit) {
@@ -195,7 +293,7 @@ public:
             out.matches.push_back({value, unit, coord, coord, span});
           };
           if (term != variant.terms.end()) {
-            if (term->second.phrase) tokens.push_back({position, value, offsets(), lists.find(text)});
+            if (term->second.phrase) tokens.push_back({position, value, offsets(), lists.find(text), &term->second});
             if (term->second.unit != UINT32_MAX) record(term->second.unit);
           }
           for (const auto& [predicate, query, unit] : variant.patterns) {
@@ -214,12 +312,83 @@ public:
         out.matches.resize(first);
         tokens.resize(firstToken);
       }
-      reportPhrases(out, byteAxis, values.size());
+      reportPhrases(tokens, out, byteAxis, values.size());
+      tokens.clear();
       walk = TextTokenWalk();
     }
-    reportPhrases(out, byteAxis, values.size());
+    reportPhrases(tokens, out, byteAxis, values.size());
+    tokens.clear();
     control.check();
   }
+
+  HighlightPath collect(std::span<const segdoc> docs, std::span<const uint32_t> rows, std::span<RowHits> result) {
+    auto segment = (size_t)docs[rows.front()].segment();
+    for (const auto& [text, term] : variant.terms) {
+      control.check();
+      std::optional<const TermsEnum::PostingsState*> state;
+      for (auto* info : term.infos) if ((state = info->boundPostings(segment))) break;
+      if (!state) return HighlightPath::UNBOUND;
+      if (!*state) continue;
+      if (!(*state)->hasPositions) return HighlightPath::NO_POSITIONS;
+      auto* list = term.phrase ? lists.find(text) : nullptr;
+      DocsPosEnum postings(**state);
+      PosEnum positions(postings);
+      for (size_t i = 0; i < rows.size(); ++i) {
+        work.tick();
+        if (result[i].entry.empty()) continue;
+        int32_t doc = docs[rows[i]].docId();
+        if (postings.docId() < doc) postings.advance(doc);
+        if (postings.docId() != doc) continue;
+        // Ranked rows can contain the same document more than once.
+        if (i && docs[rows[i - 1]].docId() == doc && !result[i - 1].entry.empty()) {
+          for (auto hit : std::views::reverse(result[i - 1].tokens)) {
+            work.tick();
+            if (hit.term != &term) break;
+            result[i].tokens.push_back(hit);
+          }
+          continue;
+        }
+        positions.startPositions();
+        for (int32_t pos; (pos = positions.nextPosition()) != PosEnum::END;) {
+          work.tick();
+          result[i].tokens.push_back({pos, 0, missingBytes, list, &term});
+        }
+      }
+    }
+    return HighlightPath::POSTINGS;
+  }
+
+  std::pmr::vector<Fragment> fromPostings(RowHits& row, std::span<const std::string_view> values,
+      FieldMatches& out, uint32_t width, const Options& options, SearchRequest& req, std::pmr::memory_resource& mr) {
+    if (row.tokens.empty()) return std::pmr::vector<Fragment>(&mr);
+    auto opened = PositionCheckpoints::open(row.entry, values, mr);
+    if (!opened) throw HighlightPath::MISMATCH;
+    const auto& checkpoints = *opened;
+    std::ranges::sort(row.tokens, [&](const auto& a, const auto& b) {
+      work.tick();
+      return a.position < b.position;
+    });
+    for (auto& hit : row.tokens) {
+      work.tick();
+      auto value = checkpoints.valueAt(hit.position);
+      if (!value) throw HighlightPath::GAP;
+      hit.value = *value;
+      if (hit.term->unit != UINT32_MAX) {
+        auto pos = (uint32_t)hit.position;
+        out.matches.push_back({hit.value, hit.term->unit, pos, pos, missingBytes});
+        ++out.frequencies[hit.term->unit];
+        hit.marked = true;
+      }
+    }
+    reportPhrases(row.tokens, out, false, values.size());
+    BucketAnalysis analysis(variant, *chain, checkpoints, values, row.tokens, req);
+    auto resolve = [&](Match& match) { analysis.resolve(match); };
+    auto fragments = select(values, out.matches, out.frequencies, width, options, control, mr,
+                            std::function_ref<void(Match&)>(resolve));
+    analysis.marks(fragments, out.marks);
+    return fragments;
+  }
+
 };
 
 class Highlighter final : public HitDecorator, private QueryVisitor {
@@ -230,7 +399,7 @@ class Highlighter final : public HitDecorator, private QueryVisitor {
   std::map<std::string, Field, std::less<>> fields;
   bool explicitFields;
   std::vector<std::string_view> inputs;
-  std::vector<const Field*> active;
+  std::vector<Field*> active;
 
   Variant* target(std::string_view physical) {
     req.control.check();
@@ -278,6 +447,25 @@ class Highlighter final : public HitDecorator, private QueryVisitor {
         t->patterns.push_back({predicate, query, t->units++});
       }
     }
+  }
+
+  void bindPostings(Field& field, std::span<const QuerySource> sources) {
+    if (!options.maxFragments || field.variants.size() != 1) return;
+    auto& variant = field.variants.begin()->second;
+    if (!variant.patterns.empty() || !variant.type->analyzer_->tokenLocal) return;
+    field.path = HighlightPath::UNBOUND;
+    for (auto& [text, term] : variant.terms) {
+      req.control.check();
+      for (const auto& source : sources) {
+        auto* info = source.context.boundTerm(variant.physical, text);
+        if (info && !std::ranges::contains(term.infos, info)) term.infos.push_back(info);
+      }
+      if (term.infos.empty()) return;
+    }
+    field.path = HighlightPath::POSTINGS;
+    field.checkpoint = PositionCheckpoints::storedName(variant.physical.substr(path.empty() ? 0 : path.size() + 1));
+    field.checkpointInput = inputs.size();
+    inputs.push_back(field.checkpoint);
   }
 
 public:
@@ -328,13 +516,14 @@ public:
       inputs.push_back(field.input);
       active.push_back(&field);
     }
+    for (auto* field : active) bindPostings(*field, sources);
   }
 
   std::span<const std::string_view> storedInputs() const override { return inputs; }
 
-  void decorate(std::span<const segdoc>, std::span<const uint32_t> rows, StoredValues stored,
+  void decorate(std::span<const segdoc> docs, std::span<const uint32_t> rows, StoredValues stored,
                 std::span<api::Val> out, std::pmr::memory_resource& mr) const override {
-    if (active.empty()) return;
+    if (active.empty() || rows.empty()) return;
     RequestMemResource tracking(req.memoryTracker, "highlight scratch", "highlight");
     std::pmr::unsynchronized_pool_resource scratch(&tracking);
     FieldMatches matches(scratch);
@@ -344,24 +533,50 @@ public:
       for (const auto& [physical, variant] : field.variants) variants.emplace_back(variant, scratch, req.control);
       bool byteAxis = variants.size() > 1;
       uint32_t window = (uint32_t)(byteAxis ? options.size : std::max(1, options.size / 6));
-      for (auto row : rows) {
+      auto path = disableHighlightPostings ? HighlightPath::INELIGIBLE : field.path;
+      std::pmr::vector<RowHits> hits(&scratch);
+      if (path == HighlightPath::POSTINGS) {
+        hits.reserve(rows.size());
+        for (auto row : rows) {
+          auto entries = stored(field.checkpointInput, row);
+          auto& hit = hits.emplace_back(scratch);
+          if (!entries.empty()) hit.entry = entries.front();
+        }
+        path = variants.front().collect(docs, rows, hits);
+      }
+      for (size_t i = 0; i < rows.size(); ++i) {
+        auto row = rows[i];
         auto values = stored(input, row);
         if (values.empty()) continue;
         matches.clear(field.units);
-        size_t largest = 0;
-        for (auto value : values) {
-          largest = std::max(largest, value.size());
-          req.control.check();
+        std::pmr::vector<Fragment> fragments(&scratch);
+        auto route = path;
+        if (route == HighlightPath::POSTINGS) {
+          if (hits[i].entry.empty()) route = HighlightPath::NO_ENTRY;
+          else try {
+            fragments = variants.front().fromPostings(hits[i], values, matches, window, options, req, scratch);
+          } catch (HighlightPath failed) {
+            route = failed;
+            matches.clear(field.units);
+          }
         }
-        {
-          size_t estimate;
-          if (__builtin_mul_overflow(largest, 2 * variants.size(), &estimate))
-            req.memoryTracker.chargeOverflow("highlight", "highlight analysis");
-          req.memoryTracker.charge(estimate, "highlight", "highlight analysis");
-          auto release = scope_guard([&] { req.memoryTracker.release(estimate); });
-          for (auto& variant : variants) variant.analyze(values, byteAxis, matches);
+        if (route != HighlightPath::POSTINGS) {
+          size_t largest = 0;
+          for (auto value : values) {
+            largest = std::max(largest, value.size());
+            req.control.check();
+          }
+          {
+            size_t estimate;
+            if (__builtin_mul_overflow(largest, 2 * variants.size(), &estimate))
+              req.memoryTracker.chargeOverflow("highlight", "highlight analysis");
+            req.memoryTracker.charge(estimate, "highlight", "highlight analysis");
+            auto release = scope_guard([&] { req.memoryTracker.release(estimate); });
+            for (auto& variant : variants) variant.analyze(values, byteAxis, matches);
+          }
+          fragments = select(values, matches.matches, matches.frequencies, window, options, req.control, scratch);
         }
-        auto fragments = select(values, matches.matches, matches.frequencies, window, options, req.control, scratch);
+        if (highlightPathStats) highlightPathStats->rows[(size_t)route].fetch_add(1, std::memory_order_relaxed);
         if (fragments.empty()) continue;
         auto result = render(values, fragments, matches.marks, options, req.control, scratch, mr);
         if (out[row].isNull()) out[row].kind.emplace<api::Map>();

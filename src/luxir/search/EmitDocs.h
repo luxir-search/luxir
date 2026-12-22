@@ -1728,7 +1728,7 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
     auto& inputs = decoration.inputs;
     inputs.reserve(decoration.plan.inputs.size());
     for (const auto& input : decoration.plan.inputs) {
-      auto [entry, added] = storedByResource.try_emplace(std::pair{&reader, std::string_view(input.type->storedResource_)});
+      auto [entry, added] = storedByResource.try_emplace(std::pair{&reader, input.resource});
       auto& group = entry->second;
       if (added) {
         group.reader = &reader;
