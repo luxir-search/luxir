@@ -1,11 +1,11 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
-#include <deque>
+#include <algorithm>
+#include <array>
 #include <random>
 
 #include "luxir/analysis/AnalysisRegistry.h"
-#include "luxir/analysis/Analyzer.h"
-#include "luxir/analysis/PositionCheckpoints.h"
+#include "luxir/analysis/TextTokenWalk.h"
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/schema/Schema.h"
@@ -18,93 +18,66 @@ using namespace luxir::test;
 
 namespace {
 
-// A two-word synonym rule with Lucene-style lookahead: "new york" also emits
-// "ny" stacked on "new". Buffers tokens, so it must report resumable() itself:
-// only a token that starts a fresh match attempt, with nothing pending, is.
-class NewYorkFilter : public TokenFilter {
-  struct Buffered { std::string text; int increment, start, end; bool fresh; };
-  std::deque<Buffered> out;
-  std::optional<Buffered> ahead;
-  std::string text;
-  bool fresh = false;
-
-  bool pull(Buffered& b) {
-    if (ahead) { b = std::move(*ahead); ahead.reset(); return true; }
-    if (!source().incrementToken()) return false;
-    b = {std::string(token.text), token.positionIncrement, token.startOffset, token.endOffset, source().resumable()};
-    return true;
-  }
+// A stateless plugin that changes spans. The default factory must exclude it.
+class TrimFilter : public TokenFilter {
 public:
   using TokenFilter::TokenFilter;
-  void reset() override { TokenFilter::reset(); out.clear(); ahead.reset(); }
-  bool resumable() override { return fresh; }
   bool incrementToken() override {
-    if (out.empty()) {
-      Buffered first, next;
-      if (!pull(first)) return false;
-      bool match = first.text == "new" && pull(next);
-      if (match && next.text != "york") { ahead = std::move(next); match = false; }
-      out.push_back(first);
-      if (match) {
-        out.push_back({"ny", 0, first.start, next.end, false});
-        next.fresh = false;
-        out.push_back(std::move(next));
-      }
+    if (!source().incrementToken()) return false;
+    if (token.text.size() > 1) {
+      token.text.remove_prefix(1);
+      token.setOffset(token.startOffset + 1, token.endOffset);
     }
-    auto b = std::move(out.front());
-    out.pop_front();
-    text = std::move(b.text);
-    token.text = text;
-    token.positionIncrement = b.increment;
-    token.setOffset(b.start, b.end);
-    fresh = b.fresh;
     return true;
   }
 };
 
-template <bool Resumable>
-std::unique_ptr<TokenFilterFactory> newYork(const api::AnalyzerComponent& def) {
-  struct Factory : TokenFilterFactory {
-    std::unique_ptr<TokenStream> create(std::unique_ptr<TokenStream> source) const override {
-      return std::make_unique<NewYorkFilter>(std::move(source));
-    }
-  };
-  auto factory = std::make_unique<Factory>();
-  factory->name = def.name;
-  factory->stateful = true;
-  factory->resumable = Resumable;
-  return factory;
-}
-
-const AnalysisRegistry& testRegistry() {
-  static AnalysisRegistry* registry = [] {
-    auto* r = new AnalysisRegistry();
-    r->addFilter("new_york", newYork<true>);
-    r->addFilter("new_york_unaware", newYork<false>);
-    return r;
+const AnalysisRegistry& registry() {
+  static const auto registry = [] {
+    auto reg = std::make_unique<AnalysisRegistry>();
+    reg->addFilter("trim", [](const api::AnalyzerComponent&) -> std::unique_ptr<TokenFilterFactory> {
+      struct Factory : TokenFilterFactory {
+        std::unique_ptr<TokenStream> create(std::unique_ptr<TokenStream> source) const override {
+          return std::make_unique<TrimFilter>(std::move(source));
+        }
+      };
+      auto factory = std::make_unique<Factory>();
+      factory->name = "trim";
+      return factory;
+    });
+    return reg;
   }();
   return *registry;
 }
 
-std::shared_ptr<const Analyzer> compile(std::string_view json) {
+std::unique_ptr<TokenChain> chain(std::string_view json) {
   std::pmr::monotonic_buffer_resource arena;
   api::AnalyzerDef def;
   std::string error;
   if (!api::read_json(def, json, arena, &error)) throw std::runtime_error(error);
-  return Analyzer::compile(def, testRegistry());
+  return Analyzer::compile(def, registry())->createChain();
 }
 
-// Text that exercises the chains: stop words, the synonym, punctuation that
-// joins or splits words, markup and entities, mapped sequences, accents,
-// combining marks, CJK and varied whitespace.
+constexpr std::string_view STOP = R"({"name":"stop","params":{"words":["the","a","of","and","to"]}})";
+
+std::string chainJson(std::string_view head, std::string_view filters) {
+  return "{\"tokenizer\":\"" + std::string(head) + "\",\"filters\":[" + std::string(filters) + "]}";
+}
+
+std::string repeat(std::string_view part, size_t n) {
+  std::string out;
+  out.reserve(part.size() * n);
+  for (size_t i = 0; i < n; ++i) out += part;
+  return out;
+}
+
 std::string text(uint32_t seed, size_t words) {
-  static const char* pieces[] = {
-    "the", "a", "of", "and", "to", "new", "york", "New York", "Phone", "graph", "ab", "bc", "abc",
-    "can't", "U.S.A.", "3.14", "e-mail", "foo_bar", "<b>bold</b>", "<i>it</i>alic", "x<br>y", "&amp;",
-    "&lt;tag&gt;", "<!-- note -->", "<![CDATA[ a <b> c ]]>", "<![CDATA[x <b>y</b> &amp;]]>", "<a href='q > r'>link</a>", "caf\xc3\xa9",
-    "Cafe\xcc\x81", "\xef\xac\x81" "ne", "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e", "STRASSE", "Stra\xc3\x9f" "e",
-    "\xd0\x9c\xd0\xbe\xd1\x81\xd0\xba\xd0\xb2\xd0\xb0", "--", "...", "&&", "1,000", "\xcc\x81", "running"};
-  static const char* spaces[] = {" ", " ", " ", "  ", "\n", "\t", "\r\n", ", ", ". ", ""};
+  constexpr std::string_view pieces[] = {
+    "the", "a", "of", "and", "to", "The", "OLD", "Running", "runner's", "can't", "U.S.A.", "3.14", "1,000",
+    "e-mail", "foo_bar", "caf\xc3\xa9", "Cafe\xcc\x81", "\xef\xac\x81" "ne", "\xcc\x81", "--", "...",
+    "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e", "Stra\xc3\x9f" "e", "\xd0\xbc\xd0\xb8\xd1\x80",
+    "\xd7\x90'\xd7\x91", "\xd7\x90\"\xd7\x91", "\xd7\x90'", "'s", "\xe0\xb8\x81\xe0\xb8\xb2"};
+  constexpr std::string_view spaces[] = {" ", " ", " ", "\n", "\t", "\r\n", ", ", ". ", ""};
   std::mt19937 rng(seed);
   std::string out;
   for (size_t i = 0; i < words; ++i) {
@@ -112,6 +85,15 @@ std::string text(uint32_t seed, size_t words) {
     out += spaces[rng() % std::size(spaces)];
   }
   return out;
+}
+
+std::string record(TokenChain& chain, std::span<const std::string_view> values) {
+  CheckpointRecorder recorder;
+  TextTokenWalk walk(chain.tokenLocal && recorder.start(values) ? &recorder : nullptr);
+  for (auto value : values) walk.value(chain, value, TermPolicy::TRUNCATE, "text", [](auto, auto) {});
+  std::string bytes;
+  if (walk.recordedCheckpoints()) recorder.encode(bytes);
+  return bytes;
 }
 
 struct Tok {
@@ -126,185 +108,241 @@ std::ostream& operator<<(std::ostream& os, const Tok& t) {
   return os << "{v" << t.value << " p" << t.position << " [" << t.start << "," << t.end << ") '" << t.text << "'}";
 }
 
-std::vector<Tok> drain(FieldTokenStream& stream, size_t limit = SIZE_MAX) {
+std::vector<Tok> drain(FieldTokenStream& stream) {
   std::vector<Tok> out;
-  while (out.size() < limit && stream.next())
+  while (stream.next())
     out.push_back({stream.value, stream.position, stream.startOffset, stream.endOffset, std::string(stream.token().text)});
   return out;
 }
 
-// Every point a chain reports resumable while analyzing `values` the way the
-// indexer does, plus each value's first token, with the full token index.
-struct Point { PositionCheckpoint checkpoint; size_t token; };
-std::vector<Point> resumePoints(TokenChain& chain, std::span<const std::string_view> values) {
-  std::vector<Point> points;
-  int position = -1;
-  size_t tokens = 0;
-  for (uint32_t v = 0; v < values.size(); ++v) {
-    if (v) position += FieldTokenStream::POSITION_INCREMENT_GAP;
-    chain.setValue(values[v]);
-    chain.reset();
-    bool first = true;
-    while (chain.tail->incrementToken()) {
-      const auto& token = chain.getToken();
-      position += token.positionIncrement;
-      int offset = first ? 0 : token.positionIncrement > 0 ? chain.resumeOffset() : -1;
-      if (offset >= 0) points.push_back({{v, (uint32_t) offset, position}, tokens});
-      first = false;
-      ++tokens;
-    }
-    position += chain.end();
-  }
-  return points;
-}
-
-// Resuming at any point the chain reports yields the full analysis's tokens
-// from there, and stopping at a later point yields exactly the span between.
-// Returns the number of mid-value points checked.
-size_t expectEquivalent(const Analyzer& analyzer, std::span<const std::string_view> values) {
-  auto chain = analyzer.createChain();
-  FieldTokenStream stream(*chain, values);
+std::vector<Tok> fullWalk(TokenChain& chain, std::span<const std::string_view> values) {
+  FieldTokenStream stream(chain, values);
   stream.start();
-  auto full = drain(stream);
-  auto points = resumePoints(*chain, values);
-  size_t inside = 0;
-  for (size_t i = 0; i < points.size(); ++i) {
-    const auto& [from, index] = points[i];
-    SCOPED_TRACE(::testing::Message() << "resume at value " << from.value << " offset " << from.offset);
-    if (from.offset) {
-      ++inside;
-      EXPECT_EQ(from.offset, (uint32_t) full[index].start);
+  return drain(stream);
+}
+
+// Each bucket yields the full walk's tokens at its positions.
+void expectBuckets(TokenChain& chain, std::span<const std::string_view> values, std::string_view entry) {
+  auto full = fullWalk(chain, values);
+  ASSERT_FALSE(full.empty());
+  auto checkpoints = PositionCheckpoints::open(entry, values).value();
+  std::vector<PositionCheckpoints::Bucket> buckets;
+  for (int32_t p = 0; p <= full.back().position;) {
+    auto bucket = checkpoints.bucketAt(p);
+    if (bucket) {
+      ASSERT_EQ(p, bucket->start);
+      ASSERT_EQ(bucket, checkpoints.bucketAt(bucket->end - 1));
+      buckets.push_back(*bucket);
     }
-    EXPECT_EQ(from.position, full[index].position);
-    // A bounded check from every point, the whole tail from some.
-    stream.start(from);
-    size_t limit = i % 16 == 0 ? SIZE_MAX : 24;
-    auto resumed = drain(stream, limit);
-    auto expected = std::vector<Tok>(full.begin() + (ptrdiff_t) index,
-        full.begin() + (ptrdiff_t) (index + std::min(full.size() - index, limit)));
-    EXPECT_EQ(expected, resumed);
-    if (i + 3 < points.size()) {
-      const auto& until = points[i + 3];
-      stream.start(from);
-      stream.stopAt(until.checkpoint);
-      EXPECT_EQ(std::vector<Tok>(full.begin() + (ptrdiff_t) index, full.begin() + (ptrdiff_t) until.token),
-                drain(stream));
-    }
+    p = bucket ? bucket->end : p + 1;
   }
-  return inside;
+  std::ranges::shuffle(buckets, std::mt19937(7));
+  FieldTokenStream stream(chain, values);
+  size_t found = 0;
+  for (const auto& bucket : buckets) {
+    SCOPED_TRACE(::testing::Message() << bucket.start << ".." << bucket.end);
+    auto at = [&](int32_t position) { return std::ranges::lower_bound(full, position, {}, &Tok::position); };
+    std::vector<Tok> expected(at(bucket.start), at(bucket.end));
+    stream.seek(bucket);
+    auto tokens = drain(stream);
+    EXPECT_FALSE(stream.next());
+    if (!tokens.empty() && !expected.empty()) {
+      // Holes at the start of the bucket make every position in it low by the same amount.
+      auto holes = expected.front().position - tokens.front().position;
+      EXPECT_EQ(bucket.startOffset ? expected.front().position - bucket.start : 0, holes);
+      for (auto& token : tokens) token.position += holes;
+    }
+    EXPECT_EQ(expected, tokens);
+    found += tokens.size();
+  }
+  EXPECT_EQ(full.size(), found);
+  stream.start();
+  EXPECT_EQ(full, drain(stream));
 }
 
-constexpr std::string_view STOP = R"({"name":"stop","params":{"words":["the","a","of","and","to"]}})";
-
-std::string chainJson(std::string_view head, std::string_view filters, std::string_view charFilters = "") {
-  std::string json = "{\"tokenizer\":\"" + std::string(head) + "\",\"filters\":[" + std::string(filters) + "]";
-  if (!charFilters.empty()) json += ",\"char_filters\":[" + std::string(charFilters) + "]";
-  return json + "}";
-}
-
-}  // namespace
+} // namespace
 
 class PositionCheckpointsTest : public LuxirTest {};
 
-TEST_F(PositionCheckpointsTest, encodingRoundTripAndLookup) {
-  std::vector<PositionCheckpoint> list{{0, 0, 130}, {0, 700, 260}, {2, 0, 500}, {2, 9, 640}, {3, 5, 70000}};
+TEST_F(PositionCheckpointsTest, format) {
   std::string bytes;
-  PositionCheckpoints::encode(list, bytes);
-  std::vector<PositionCheckpoint> decoded;
-  PositionCheckpoints::decode(bytes, decoded);
-  EXPECT_EQ(list, decoded);
-  EXPECT_EQ(nullptr, PositionCheckpoints::atOrBefore(list, 129));
-  EXPECT_EQ(&list[0], PositionCheckpoints::atOrBefore(list, 130));
-  EXPECT_EQ(&list[1], PositionCheckpoints::atOrBefore(list, 499));
-  EXPECT_EQ(&list[4], PositionCheckpoints::atOrBefore(list, INT32_MAX));
-  EXPECT_EQ(&list[2], PositionCheckpoints::after(list, 260));
-  EXPECT_EQ(nullptr, PositionCheckpoints::after(list, 70000));
-  bytes.pop_back();
-  EXPECT_THROW(PositionCheckpoints::decode(bytes, decoded), std::runtime_error);
-  EXPECT_THROW(PositionCheckpoints::decode("\x80\x80\x80\x80\x80\x80", decoded), std::runtime_error);
-  EXPECT_THROW(PositionCheckpoints::decode(std::string_view("\x00\x00\x80\x80\x80\x80\x10", 7), decoded), std::runtime_error);
-  // Positions or offsets that go backwards are corrupt.
-  EXPECT_THROW(PositionCheckpoints::decode(std::string("\x00\x05\x00\x00\xff\xff\xff\xff\x0f\x00", 10), decoded),
-               std::runtime_error);
+  PositionCheckpoints::encode(std::array<uint32_t, 3>{10, 0, 3}, std::array<uint32_t, 2>{19, 34}, bytes, 2);
+  EXPECT_EQ(std::string_view("\x02\x03\x64\x04\x0a\x03\x00\x26\x04\xf0", 10), bytes);
+  PositionCheckpoints::encode(std::array<uint32_t, 1>{9}, std::array<uint32_t, 2>{10, 20}, bytes, 2);
+  EXPECT_EQ(0, bytes[4]); // equal encoded cost, zero slope wins
 
-  std::string value = "one two three";
-  std::vector<std::string_view> values{value};
-  auto chain = compile(chainJson("whitespace", ""))->createChain();
-  FieldTokenStream stream(*chain, values);
-  EXPECT_THROW(stream.start(PositionCheckpoint{1, 0, 5}), std::runtime_error);
-  EXPECT_THROW(stream.start(PositionCheckpoint{0, 14, 5}), std::runtime_error);
-  stream.start(PositionCheckpoint{0, 4, 1});
-  ASSERT_TRUE(stream.next());
-  EXPECT_EQ("two", stream.token().text);
-  EXPECT_EQ(4, stream.startOffset);
-  EXPECT_THROW(stream.stopAt(PositionCheckpoint{0, 8, 2}), std::logic_error);
+  // The entry names its own gap.
+  std::string_view words[] = {"a b c", "d e"};
+  PositionCheckpoints::encode(std::array<uint32_t, 2>{3, 2}, {}, bytes, 2, 7);
+  auto gapped = PositionCheckpoints::open(bytes, words).value();
+  EXPECT_FALSE(gapped.valueAt(9));
+  EXPECT_EQ(1u, gapped.valueAt(10));
+  EXPECT_EQ((PositionCheckpoints::Bucket{1, 10, 12, 0, 3}), gapped.bucketAt(11));
+
+  // One token at 512 serves grids 1 and 2, so both name it.
+  std::string shared = repeat("x ", 8192);
+  std::string_view sharedValues[] = {shared};
+  PositionCheckpoints::encode(std::array<uint32_t, 1>{514}, std::array<uint32_t, 2>{1536, 1536}, bytes, 8);
+  auto sharing = PositionCheckpoints::open(bytes, sharedValues).value();
+  EXPECT_EQ((PositionCheckpoints::Bucket{0, 256, 512, 1536, 1536}), sharing.bucketAt(300));
+  EXPECT_EQ((PositionCheckpoints::Bucket{0, 512, 514, 1536, 16384}), sharing.bucketAt(513));
+
+  std::string body = repeat("word ", 2000);
+  std::string_view values[] = {body};
+  PositionCheckpoints::encode(std::array<uint32_t, 1>{2000}, std::array<uint32_t, 7>{
+      1280, 2560, 3840, 5120, 6400, 7680, 8960}, bytes, 8);
+  EXPECT_EQ(0u, (uint8_t)bytes.back()); // perfect slope, zero-width residuals
+  EXPECT_EQ((PositionCheckpoints::Bucket{0, 1792, 2000, 8960, 10000}), PositionCheckpoints::open(bytes, values)->bucketAt(1999));
+
+  // Written for a different number of values.
+  EXPECT_FALSE(PositionCheckpoints::open(bytes, words));
 }
 
-TEST_F(PositionCheckpointsTest, resumedAnalysisMatchesFullAnalysis) {
-  std::string body = text(1, 1500), second = text(2, 300), third = text(3, 40);
-  std::vector<std::string_view> values{body, second, "", third};
+TEST_F(PositionCheckpointsTest, bucketsMatchFullWalk) {
+  std::string body = text(1, 8500), other = text(2, 2000), stops = repeat("the ", 900);
+  std::string_view many[] = {body, "", stops, other, ""};
   for (const auto& json : {
-      chainJson("unicode_word", "\"nfkc_cf\",\"fold\",\"kstem\"," + std::string(STOP)),
+      chainJson("unicode_word", ""),
+      chainJson("unicode_word", "\"nfkc_cf\"," + std::string(STOP)),
       chainJson("unicode_word", "\"lowercase\"," + std::string(STOP)),
-      chainJson("unicode_word", "\"nfkc_cf\",\"new_york\"," + std::string(STOP), "\"html_strip\""),
-      chainJson("whitespace", "\"lowercase\",\"new_york\"," + std::string(STOP),
-          R"("html_strip",{"name":"mapping","params":{"mappings":["ph => f","&& => and","ab => ab","bc => X"]}},"nfkc_cf")"),
-      chainJson("whitespace", "\"nfkc_cf\""),
+      chainJson("unicode_word", "\"nfkc_cf\",\"fold\",\"kstem\"," + std::string(STOP)),
+      chainJson("whitespace", "\"lowercase\"," + std::string(STOP)),
+      chainJson("whitespace", "\"nfkc_cf\",\"fold\",\"english_possessive\",\"kstem\"," + std::string(STOP)),
+      chainJson("unicode_word", std::string(STOP) + R"(,"nfkc_cf",{"name":"stop","params":{"words":["old","running"]}})"),
       chainJson("keyword", "")}) {
     SCOPED_TRACE(json);
-    auto analyzer = compile(json);
-    EXPECT_TRUE(analyzer->resumable);
-    size_t inside = expectEquivalent(*analyzer, values);
-    if (analyzer->tokenizer->name != "keyword") {
-      EXPECT_GT(inside, 300u);
+    auto tokenizer = chain(json);
+    ASSERT_TRUE(tokenizer->tokenLocal);
+    for (auto values : {std::span<const std::string_view>(many, 1), std::span<const std::string_view>(many)}) {
+      auto entry = record(*tokenizer, values);
+      ASSERT_FALSE(entry.empty());
+      expectBuckets(*tokenizer, values, entry);
     }
   }
 }
 
-TEST_F(PositionCheckpointsTest, chainsThatCannotResumeSaySo) {
-  auto analyzer = compile(chainJson("whitespace", "\"new_york_unaware\""));
-  EXPECT_FALSE(analyzer->resumable);
-  std::string body = text(4, 400);
-  std::vector<std::string_view> values{body, body};
-  auto chain = analyzer->createChain();
-  for (const auto& point : resumePoints(*chain, values)) EXPECT_EQ(0u, point.checkpoint.offset);
-  expectEquivalent(*analyzer, values);
-  // Resuming inside CDATA content or inside a replacement would change the
-  // text: refused.
-  analyzer = compile(chainJson("whitespace", "",
-      R"("html_strip",{"name":"mapping","params":{"mappings":["ab => a b"]}})"));
-  chain = analyzer->createChain();
-  chain->setValue("<![CDATA[one two]]> three x ab y");
-  chain->reset();
-  std::vector<std::pair<std::string, int>> seen;
-  while (chain->tail->incrementToken()) seen.emplace_back(chain->getToken().text, chain->resumeOffset());
-  EXPECT_EQ((std::vector<std::pair<std::string, int>>{
-      {"one", -1}, {"two", -1}, {"three", 20}, {"x", 26}, {"a", 28}, {"b", -1}, {"y", 31}}), seen);
+TEST_F(PositionCheckpointsTest, repeatedAnchorsAndHoles) {
+  std::string body = "red " + repeat("the ", 766) + "blue " + repeat("the ", 256);
+  body.resize(16384, ' ');
+  std::string_view values[] = {body, "", "the the", "tail"};
+  auto tokenizer = chain(chainJson("whitespace", std::string(STOP)));
+  auto entry = record(*tokenizer, values);
+  ASSERT_FALSE(entry.empty());
+  auto checkpoints = PositionCheckpoints::open(entry, values).value();
+  EXPECT_EQ(0u, checkpoints.valueAt(1023));
+  for (int p : {-1, 1024, 1124, 1223, 1226, 1325, 1327}) EXPECT_FALSE(checkpoints.valueAt(p));
+  EXPECT_EQ(2u, checkpoints.valueAt(1224));
+  EXPECT_EQ(2u, checkpoints.valueAt(1225));
+  EXPECT_EQ(3u, checkpoints.valueAt(1326));
+  auto full = fullWalk(*tokenizer, values);
+  ASSERT_EQ(3u, full.size());
+  EXPECT_EQ(767, full[1].position);
+  EXPECT_EQ(1326, full[2].position);
+  expectBuckets(*tokenizer, values, entry);
 }
 
-TEST_F(PositionCheckpointsTest, indexedCheckpointsResumeStoredValues) {
+TEST_F(PositionCheckpointsTest, analysisInputIsCutAtBothAnchors) {
+  class ObservedWhitespace : public WhitespaceTokenizer {
+  public:
+    size_t inputSize() const { return (size_t)(end_ - base_); }
+  };
+  auto head = std::make_unique<ObservedWhitespace>();
+  auto& observed = *head;
+  TokenChain tokenizer(observed, std::move(head), false, {}, true);
+  std::string body = repeat("word ", 10000);
+  std::string_view values[] = {body};
+  auto entry = record(tokenizer, values);
+  ASSERT_FALSE(entry.empty());
+  auto checkpoints = PositionCheckpoints::open(entry, values).value();
+  FieldTokenStream stream(tokenizer, values);
+  stream.seek(checkpoints.bucketAt(1333).value());
+  auto result = drain(stream);
+  ASSERT_EQ(128u, result.size());
+  EXPECT_EQ(1280 * 5, result.front().start);
+  EXPECT_EQ(1407 * 5, result.back().start);
+  EXPECT_EQ(128u * 5, observed.inputSize());
+  EXPECT_EQ((PositionCheckpoints::Bucket{0, 1280, 1408, 1280 * 5, 1408 * 5}), checkpoints.bucketAt(1333));
+  EXPECT_FALSE(checkpoints.bucketAt(10000));
+  for (unsigned shift : {8u, 9u}) {
+    std::vector<uint32_t> anchors;
+    for (unsigned pos = 1 << shift; pos < 10000; pos += 1 << shift) anchors.push_back(5 * pos);
+    std::string alternate;
+    PositionCheckpoints::encode(std::array<uint32_t, 1>{10000}, anchors, alternate, (uint8_t)shift);
+    auto index = PositionCheckpoints::open(alternate, values).value();
+    auto bucket = index.bucketAt(1333);
+    ASSERT_TRUE(bucket);
+    EXPECT_EQ((int32_t)(1333u >> shift << shift), bucket->start);
+    EXPECT_EQ(1 << shift, bucket->end - bucket->start);
+  }
+}
+
+TEST_F(PositionCheckpointsTest, eligibilityAndFallback) {
+  std::string body = repeat("word ", 4000);
+  std::string_view values[] = {body}, shortValue[] = {"short"};
+  auto tokenizer = chain(chainJson("whitespace", ""));
+  EXPECT_TRUE(record(*tokenizer, shortValue).empty());
+  std::vector<std::string_view> smallAverage(161, std::string_view{});
+  smallAverage.front() = body;
+  EXPECT_TRUE(record(*tokenizer, smallAverage).empty());
+  std::string markup = repeat("<b>word</b> ", 3000);
+  std::string_view marked[] = {markup};
+  EXPECT_FALSE(record(*tokenizer, marked).empty());
+  for (auto json : {R"({"tokenizer":"whitespace","filters":["trim"]})",
+                   R"({"tokenizer":"whitespace","char_filters":["html_strip"]})"}) {
+    auto fallback = chain(json);
+    EXPECT_FALSE(fallback->tokenLocal);
+    EXPECT_TRUE(record(*fallback, marked).empty());
+  }
+  CheckpointRecorder recorder;
+  ASSERT_TRUE(recorder.start(values));
+  constexpr auto interval = PositionCheckpoints::INTERVAL;
+  auto limit = (uint32_t)(body.size() / 64) * interval;
+  EXPECT_TRUE(recorder.token(0, limit, 5));
+  EXPECT_FALSE(recorder.token(0, limit + interval, 10));
+  ASSERT_TRUE(recorder.start(values));
+  EXPECT_FALSE(recorder.endValue(0, limit + interval + 1, body.size()));
+
+  // A plugin's trailing hole on an empty value: no entry.
+  ASSERT_TRUE(recorder.start(values));
+  EXPECT_FALSE(recorder.endValue(0, 1, 0));
+
+  class SparseWhitespace : public WhitespaceTokenizer {
+    bool incrementToken() override {
+      if (!WhitespaceTokenizer::incrementToken()) return false;
+      token.positionIncrement = 256;
+      return true;
+    }
+  };
+  auto head = std::make_unique<SparseWhitespace>();
+  auto& sparseHead = *head;
+  TokenChain sparse(sparseHead, std::move(head), false, {}, true);
+  ASSERT_TRUE(recorder.start(values));
+  TextTokenWalk walk(&recorder);
+  int32_t last = -1;
+  walk.value(sparse, body, TermPolicy::TRUNCATE, "text", [&](auto, int32_t pos) { last = pos; });
+  EXPECT_EQ(4000 * 256 - 1, last);
+  EXPECT_FALSE(walk.recordedCheckpoints());
+}
+
+TEST_F(PositionCheckpointsTest, indexedEntriesAndMerge) {
   CollectionHelper helper;
   std::pmr::monotonic_buffer_resource arena;
   api::SchemaDef def;
-  std::string json = R"({"fields":{"id":"id",
-    "body":{"type":"text","stored":true,"analyzer":)"
-      + chainJson("unicode_word", "\"nfkc_cf\",\"fold\",\"kstem\"," + std::string(STOP)) + R"(,
-      "variants":{"plain":{"type":"text","analyzer":{"tokenizer":"whitespace","char_filters":["html_strip"]}}}},
-    "tags":{"type":"text","multi":true,"stored":true},
-    "unstored":{"type":"text","stored":false}}})";
-  ASSERT_TRUE(api::read_json(def, json, arena));
+  ASSERT_TRUE(api::read_json(def, R"({"fields":{"id":"id",
+    "body":{"type":"text","stored":true,"analyzer":{"tokenizer":"unicode_word","filters":["nfkc_cf"]},"variants":{
+      "white":{"type":"text","analyzer":{"tokenizer":"whitespace"}},
+      "plain":{"type":"text","analyzer":{"tokenizer":"whitespace","char_filters":["html_strip"]}}}},
+    "tags":{"type":"text","multi":true,"stored":true,"analyzer":{"tokenizer":"keyword"}},
+    "docs_only":{"type":"text","index_options":"docs","stored":true},
+    "unstored":{"type":"text","stored":false}}})", arena));
   helper.collection().setSchema(Schema::fromProto(def));
+  std::string body = text(5, 5000);
+  std::vector<std::string> tags(128, std::string(128, 'x'));
+  ASSERT_TRUE(helper.index(flatdoc("id", "long", "body", body, "tags", tags, "unstored", body, "docs_only", body)).success);
+  ASSERT_TRUE(helper.index(flatdoc("id", "short", "body", "short"), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.index(flatdoc("id", "later", "body", body), UpdateMessage::COMMIT).success);
 
-  std::string longBody = text(5, 3000), shortBody = text(6, 50);
-  std::vector<std::string> tags;
-  for (uint32_t i = 0; i < 12; ++i) tags.push_back(text(10 + i, 60));
-  ASSERT_TRUE(helper.index(flatdoc("id", "long", "body", longBody, "tags", tags, "unstored", longBody)).success);
-  // Many short values: gaps put them far apart in positions, but they hold
-  // too few tokens for a checkpoint.
-  std::vector<std::string> shortTags(60, "red blue");
-  ASSERT_TRUE(helper.index(flatdoc("id", "short", "body", shortBody, "tags", shortTags), UpdateMessage::COMMIT).success);
-  ASSERT_TRUE(helper.index(flatdoc("id", "later", "body", text(7, 2000)), UpdateMessage::COMMIT).success);
-
+  std::string before[3];
   auto check = [&](size_t expectedSegments) {
     auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
     ASSERT_EQ(expectedSegments, reader->segments().size());
@@ -312,54 +350,31 @@ TEST_F(PositionCheckpointsTest, indexedCheckpointsResumeStoredValues) {
     auto* info = postings.fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
     ASSERT_NE(nullptr, info);
     StoredFieldsReader stored(postings, *info);
+    for (auto field : {"body__plain", "unstored", "docs_only"}) EXPECT_FALSE(stored.hasField(PositionCheckpoints::storedName(field)));
     auto schema = helper.collection().getSchema();
-    EXPECT_GT(0, stored.fieldId(PositionCheckpoints::storedName("unstored")));
-    std::vector<PositionCheckpoint> list;
-    for (auto field : {"body", "body__plain", "tags"}) {
+    size_t i = 0;
+    for (auto field : {"body", "body__white", "tags"}) {
+      EXPECT_FALSE(Schema::validFieldName(PositionCheckpoints::storedName(field)));
       SCOPED_TRACE(field);
-      const auto& analyzer = *static_cast<TextFieldType&>(*schema->getFieldTypeEx(field)).analyzer_;
-      int32_t id = stored.fieldId(PositionCheckpoints::storedName(field));
-      int32_t valuesId = stored.fieldId(std::string_view(field).starts_with("body") ? "body" : "tags");
-      ASSERT_LE(0, id);
-      // Doc 1 is short: nothing recorded.
-      EXPECT_FALSE(PositionCheckpoints::read(stored, 1, id, list));
-      ASSERT_TRUE(PositionCheckpoints::read(stored, 0, id, list));
-      std::vector<std::string> copies;
-      stored.readFieldById(0, valuesId, [&](std::span<const std::string_view> values) {
-        copies.assign(values.begin(), values.end());
-      });
+      auto read = [&](int doc, int id) {
+        std::vector<std::string> out;
+        stored.readFieldById(doc, id, [&](std::span<const std::string_view> values) {
+          out.assign(values.begin(), values.end());
+        });
+        return out;
+      };
+      auto id = stored.fieldId(PositionCheckpoints::storedName(field));
+      ASSERT_GE(id, 0);
+      EXPECT_TRUE(read(1, id).empty());
+      auto entries = read(0, id);
+      ASSERT_EQ(1u, entries.size());
+      if (expectedSegments == 2) before[i] = entries[0];
+      else EXPECT_EQ(before[i], entries[0]);
+      ++i;
+      auto copies = read(0, stored.fieldId(std::string_view(field) == "tags" ? "tags" : "body"));
       std::vector<std::string_view> values(copies.begin(), copies.end());
-      size_t bytes = 0;
-      for (auto v : values) bytes += v.size();
-      std::string encoded;
-      PositionCheckpoints::encode(list, encoded);
-      EXPECT_LT(encoded.size() * 100, bytes * 2) << "checkpoints cost " << encoded.size() << " of " << bytes;
-
-      auto chain = analyzer.createChain();
-      FieldTokenStream stream(*chain, values);
-      stream.start();
-      auto full = drain(stream);
-      EXPECT_GT(list.size(), full.size() / (2 * PositionCheckpoints::INTERVAL));
-      for (size_t i = 0; i < list.size(); ++i) {
-        const auto& c = list[i];
-        if (i) {
-          EXPECT_GE(c.position - list[i - 1].position, PositionCheckpoints::INTERVAL);
-        }
-        auto at = std::find_if(full.begin(), full.end(), [&](const Tok& t) { return t.position == c.position; });
-        ASSERT_NE(full.end(), at);
-        EXPECT_EQ(c.value, at->value);
-        if (c.offset) {
-          EXPECT_EQ(c.offset, (uint32_t) at->start);
-        }
-        // The lookup a reader does for a position just after the checkpoint.
-        EXPECT_EQ(&c, PositionCheckpoints::atOrBefore(list, c.position + 5));
-        stream.start(c);
-        if (i + 1 < list.size()) stream.stopAt(list[i + 1]);
-        auto end = i + 1 < list.size()
-            ? std::find_if(full.begin(), full.end(), [&](const Tok& t) { return t.position == list[i + 1].position; })
-            : full.end();
-        EXPECT_EQ(std::vector<Tok>(at, end), drain(stream));
-      }
+      auto tokenizer = static_cast<TextFieldType&>(*schema->getFieldTypeEx(field)).analyzer_->createChain();
+      expectBuckets(*tokenizer, values, entries[0]);
     }
   };
   check(2);

@@ -359,10 +359,10 @@ locations, browse `src/luxir/<area>/`.
      and builds an immutable plan; `createChain` instantiates a per-thread `TokenChain`
      (char filters, tokenizer, token filters). All callers feed text through
      `TokenChain::setValue`, which runs the char filters; `sourceOffset` maps token offsets back.
-     `PositionCheckpoints` / `FieldTokenStream`: per-document resume points of stored text
-     fields (written by `FullTextHandler` as a `<field>$checkpoints` stored entry where
-     `TokenChain::resumeOffset` allows) and a token stream that resumes at one with the
-     indexer's positions and offsets
+     `PositionCheckpoints` / `FieldTokenStream`: packed position spans and grid anchors
+     that `FullTextHandler` writes as `_checkpoints_<field>` for eligible stored text,
+     a lookup of the byte range around a position, and a token stream over all
+     values or one such range, with source offsets.
 
 9. **Plugins** (`src/luxir/plugin/`, `cmake/LuxirPlugins.cmake`)
    - `Plugin` / `PluginRegistry` / `Registries`: compiled-in extensions registered once by
