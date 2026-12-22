@@ -1349,7 +1349,7 @@ The entry stores each value's position span, including trailing holes, the
 position gap between values, and byte anchors on a 128-position grid. Indexing
 writes it for token-local chains when the stored values total at least 16 KiB,
 the average value is at least 128 bytes, and the number of anchors fits the cap
-of one per 64 source bytes.
+of one per 64 source bytes. A field with `offsets: false` records none.
 
 With `values` holding the original stored string views and `entry` the optional
 binary entry, use the physical field's analyzer.

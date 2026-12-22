@@ -3703,6 +3703,12 @@ message FieldDef {
   // DOCS. Absent: inherit from parent, else true (false at DOCS).
   optional bool norms = 18;
 
+  // TEXT only: store a sample of source offsets, one per 128 positions, beside
+  // long stored text that is indexed with positions. They speed up highlighting
+  // and never change its results. Unset inherits, else true. A change applies
+  // to newly indexed documents; merges keep what each document has.
+  optional bool offsets = 41;
+
   // VECTOR only. Keep the first truncate_dims components of every indexed
   // and query vector, for Matryoshka (MRL) embeddings whose prefixes are
   // usable embeddings. Requires dims (the full input dimension, which must be

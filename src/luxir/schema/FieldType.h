@@ -360,6 +360,7 @@ public:
   // authored definition; equal inline definitions may have separate plans.
   std::shared_ptr<const Analyzer> analyzer_;
   bool storedPhrases = false;
+  bool offsets = true;  // Record position checkpoints beside stored text.
 
   // Positions jump by this between values of a multi-valued text field. The
   // gap discourages ordinary phrase matches but does not isolate values:

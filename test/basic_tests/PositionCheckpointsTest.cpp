@@ -334,11 +334,12 @@ TEST_F(PositionCheckpointsTest, indexedEntriesAndMerge) {
       "plain":{"type":"text","analyzer":{"tokenizer":"whitespace","char_filters":["html_strip"]}}}},
     "tags":{"type":"text","multi":true,"stored":true,"analyzer":{"tokenizer":"keyword"}},
     "docs_only":{"type":"text","index_options":"docs","stored":true},
+    "opted_out":{"type":"text","offsets":false},
     "unstored":{"type":"text","stored":false}}})", arena));
   helper.collection().setSchema(Schema::fromProto(def));
   std::string body = text(5, 5000);
   std::vector<std::string> tags(128, std::string(128, 'x'));
-  ASSERT_TRUE(helper.index(flatdoc("id", "long", "body", body, "tags", tags, "unstored", body, "docs_only", body)).success);
+  ASSERT_TRUE(helper.index(flatdoc("id", "long", "body", body, "tags", tags, "unstored", body, "docs_only", body, "opted_out", body)).success);
   ASSERT_TRUE(helper.index(flatdoc("id", "short", "body", "short"), UpdateMessage::COMMIT).success);
   ASSERT_TRUE(helper.index(flatdoc("id", "later", "body", body), UpdateMessage::COMMIT).success);
 
@@ -350,7 +351,7 @@ TEST_F(PositionCheckpointsTest, indexedEntriesAndMerge) {
     auto* info = postings.fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
     ASSERT_NE(nullptr, info);
     StoredFieldsReader stored(postings, *info);
-    for (auto field : {"body__plain", "unstored", "docs_only"}) EXPECT_FALSE(stored.hasField(PositionCheckpoints::storedName(field)));
+    for (auto field : {"body__plain", "unstored", "docs_only", "opted_out"}) EXPECT_FALSE(stored.hasField(PositionCheckpoints::storedName(field)));
     auto schema = helper.collection().getSchema();
     size_t i = 0;
     for (auto field : {"body", "body__white", "tags"}) {

@@ -500,6 +500,7 @@ publication advances the schema generation.
 | `long_terms` | `string`, `text` (per token), and `id`: `hash128` (default), `truncate`, or `reject` for terms over 255 bytes after normalization/analysis; see [Long terms](#long-terms) |
 | `index_options` | `text` only: `positions` (default), `freqs`, or `docs`, what the postings record per term; see [Postings detail and norms](#postings-detail-and-norms) |
 | `norms` | `text` only: keep per-document length norms for scoring; default `true`, always off at `docs`; see [Postings detail and norms](#postings-detail-and-norms) |
+| `offsets` | `text` only: store a sample of source offsets, one per 128 positions, beside long stored text; default `true`; see [Offsets for highlighting](#offsets-for-highlighting) |
 | `k1` | `text`, `string`, and `id`: BM25 term frequency saturation, finite and at least `0`, default `1.2`; see [BM25 parameters](#bm25-parameters) |
 | `b` | `text` only: BM25 length normalization, `0` to `1`, default `0.75`; see [BM25 parameters](#bm25-parameters) |
 | `stored_phrases` | `text` only: verify phrases against the logical field's stored source in segments without positions. Inherits from the parent, defaulting to `false` |
@@ -1098,6 +1099,18 @@ where there are no length norms (`norms: false` or `index_options: "docs"`).
 
 Both are inherited like other properties and are read at query time, so a
 change applies to existing segments without reindexing.
+
+### Offsets for highlighting
+
+A stored `text` field indexed with positions also keeps the byte offset of
+about every 128th position when a document has at least 16 KiB of text in it.
+Highlighting then analyzes only the parts of the text it returns. The offsets
+take about 0.2% of the size of the text.
+
+`offsets: false` leaves them out. [Highlighting](searching.md#highlighting-matches)
+returns the same fragments and analyzes the whole text to find them. Each variant
+has its own offsets, so they can be kept only for the variant that is searched.
+A change applies to newly indexed documents, and merges keep what each document has.
 
 ### Choosing a level
 
