@@ -102,6 +102,7 @@ TEST_F(ListPhraseMatcherTest, randomMatchesAgainstPostingsAndBruteForce) {
     std::vector<int32_t> offsets;
     for (auto& alternativesForSlot : alternatives) {
       uint8_t mask = multi ? (uint8_t)(1 + rng() % 7) : (uint8_t)(1 << (rng() % alphabet.size()));
+      if (slop > 0 && trial % 4 == 1) mask = 1;  // Repeated singleton slots in a sloppy walk.
       masks.push_back(mask);
       for (size_t t = 0; t < alphabet.size(); t++) {
         if (mask & (1 << t)) alternativesForSlot.push_back(alphabet[t]);
@@ -137,6 +138,7 @@ TEST_F(ListPhraseMatcherTest, randomMatchesAgainstPostingsAndBruteForce) {
       int32_t count = 0;
       float freq = 0;
       std::vector<std::vector<int32_t>> exact;
+      std::vector<int32_t> previous(slotCount, -1);
       matcher.forEachMatch([&](std::span<const int32_t> positions, int32_t length) {
         ASSERT_EQ(slotCount, positions.size());
         int32_t lo = positions[0] - offsets[0];
@@ -145,6 +147,8 @@ TEST_F(ListPhraseMatcherTest, randomMatchesAgainstPostingsAndBruteForce) {
           int32_t pos = positions[slot];
           ASSERT_GE(pos, 0);
           ASSERT_LT((size_t)pos, tokens.size());
+          EXPECT_GE(pos, previous[slot]) << "slot " << slot;
+          previous[slot] = pos;
           EXPECT_NE(0, tokens[(size_t)pos] & masks[slot]);
           if (slop > 0) {
             for (size_t other = 0; other < slot; other++) {
@@ -182,7 +186,7 @@ TEST_F(ListPhraseMatcherTest, stackedExactSlotsAndSingleSlotShareLists) {
   index.initReader();
 
   std::string_view leading[] = {"a"};
-  std::string_view expansions[] = {"a", "ab"};
+  std::string_view expansions[] = {"ab", "a"};  // Ordinals 1 then 0, after the leading slot.
   std::span<const std::string_view> slots[] = {leading, expansions};
   int32_t offsets[] = {0, 0};
   PhrasePositionLists lists;
@@ -191,6 +195,10 @@ TEST_F(ListPhraseMatcherTest, stackedExactSlotsAndSingleSlotShareLists) {
   ListPhraseMatcher sloppy(lists, slots, offsets, 1);
   lists.find("a")->push_back(0);
   EXPECT_EQ(nullptr, lists.find("absent"));
+  EXPECT_TRUE(stacked.takesTerm(0, lists.find("a")));
+  EXPECT_FALSE(stacked.takesTerm(0, lists.find("ab")));
+  EXPECT_TRUE(stacked.takesTerm(1, lists.find("a")));
+  EXPECT_TRUE(stacked.takesTerm(1, lists.find("ab")));
 
   std::vector<std::vector<int32_t>> matches;
   stacked.forEachMatch([&](std::span<const int32_t> positions, int32_t length) {

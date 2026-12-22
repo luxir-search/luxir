@@ -75,6 +75,7 @@ ListPhraseMatcher::ListPhraseMatcher(PhrasePositionLists& lists,
   for (size_t slot = 0; slot < slots.size(); slot++) {
     assert(!slots[slot].empty());
     for (auto term : slots[slot]) slotTerms[slot].push_back(lists.addTerm(term));
+    std::ranges::sort(slotTerms[slot]);
     slotPosEnums.push_back(&cursors.emplace_back(slots[slot].size()));
   }
 

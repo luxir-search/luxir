@@ -241,6 +241,9 @@ message TopDocs {
   // If present, return for each document the pseudo-field _matched_queries_
   // naming the clauses of query and filter that the document matches.
   MatchedQueries matched_queries = 16;
+
+  // Return snippets of stored text in the _highlight_ column.
+  Highlight highlight = 27;
 }
 
 // Which named clauses (Query.name) of a result list _matched_queries_ reports.
@@ -255,6 +258,22 @@ message MatchedQueries {
   // Report a map of name to that clause's own score instead of a list of
   // names; both are ordered by name. A document matching none has no value.
   bool scores = 2;
+}
+
+// Highlight matches in the stored text of returned documents.
+message Highlight {
+  enum Format {
+    TAGGED = 0;  // Strings with pre_tag and post_tag around matches.
+    PARTS = 1;   // Maps with value ordinal, byte start, and alternating plain and matched text.
+  }
+  repeated string fields = 1;        // Empty selects the query's highlightable fields.
+  Query query = 2;                   // Query to highlight instead of the list's query.
+  optional int32 max_fragments = 3;  // Per field, default 3, maximum 100. Zero returns whole values.
+  optional int32 fragment_size = 4;  // Target characters per fragment, default 150, range 1 to 65536.
+  optional string pre_tag = 5;       // Default "<em>". TAGGED only.
+  optional string post_tag = 6;      // Default "</em>". TAGGED only.
+  optional bool escape_html = 7;     // Default true. TAGGED only.
+  Format format = 8;
 }
 
 // Hybrid-search fusion: run several source queries (each a full TopDocs spec)
@@ -338,6 +357,9 @@ message Fusion {
   // normalized score; rrf: 1 / (k + rank), before the weight) and rank (the
   // 1-based rank in the source's ranked list).
   bool explain_sources = 29;
+
+  // As TopDocs.highlight, over the union of the enabled sources' queries.
+  Highlight highlight = 30;
 }
 
 // Reciprocal Rank Fusion: fused_score(d) = sum over sources s of

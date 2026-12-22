@@ -1390,6 +1390,20 @@ struct MatchedQueries {
   std::span<const std::string_view> names;
   bool scores = false;
 };
+namespace Highlight_ {
+enum class Format { TAGGED = 0, PARTS = 1 };
+}
+struct Highlight {
+  using Format = Highlight_::Format;
+  std::span<const std::string_view> fields;
+  ::hpp_proto::optional_indirect_view<Query> query;
+  std::optional<int32_t> max_fragments;
+  std::optional<int32_t> fragment_size;
+  std::optional<std::string_view> pre_tag;
+  std::optional<std::string_view> post_tag;
+  std::optional<bool> escape_html;
+  Format format = Format::TAGGED;
+};
 struct TopDocs {                                                 // all indirect/span/opt-scalar
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> row_ops;
   ::hpp_proto::optional_indirect_view<Query> query;
@@ -1408,6 +1422,7 @@ struct TopDocs {                                                 // all indirect
   bool get_scores = false;
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> decorate;
   ::hpp_proto::optional_indirect_view<MatchedQueries> matched_queries;
+  ::hpp_proto::optional_indirect_view<Highlight> highlight;
 };
 struct Fusion {                                                  // needs TopDocs, RrfFusion, LinearFusion
   map_view<std::string_view, ::hpp_proto::indirect_view<SearchOp>> row_ops;
@@ -1426,6 +1441,7 @@ struct Fusion {                                                  // needs TopDoc
   bool get_scores = false;
   map_view<std::string_view, ::hpp_proto::indirect_view<Val>> decorate;
   ::hpp_proto::optional_indirect_view<MatchedQueries> matched_queries;
+  ::hpp_proto::optional_indirect_view<Highlight> highlight;
   bool explain_sources = false;
 };
 struct Domain {

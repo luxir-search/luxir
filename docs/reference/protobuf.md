@@ -151,6 +151,7 @@ defaults and constraints are described in the comments and guides.
 - [`GroupComponent`](#message-luxir.groupcomponent)
 - [`GroupKey`](#message-luxir.groupkey)
 - [`GroupTable`](#message-luxir.grouptable)
+- [`Highlight`](#message-luxir.highlight)
 - [`HistogramStats`](#message-luxir.histogramstats)
 - [`HostCpuStats`](#message-luxir.hostcpustats)
 - [`HostMemoryStats`](#message-luxir.hostmemorystats)
@@ -1524,6 +1525,7 @@ Required fusion method: exactly one.
 | <a id="field-luxir.fusion.weights"></a>[`weights`](#field-luxir.fusion.weights) | 16 | map&lt;`string`, `double`&gt; | map | Per-source weights keyed by source name, used by the fusion method. A source without an entry has weight 1. Weights must be finite, &gt;= 0, and within float range, every key must name a source, and at least one source must have a weight &gt; 0. A zero weight disables its source: it is not executed and its documents do not enter the fused list, found, or the ops domain. |
 | <a id="field-luxir.fusion.matched_queries"></a>[`matched_queries`](#field-luxir.fusion.matched_queries) | 18 | [`MatchedQueries`](#message-luxir.matchedqueries) | singular | As TopDocs.matched\_queries, over the names of every enabled source and of filter: a fused document lists the names it matches in any source. Per-source matched\_queries is ignored. |
 | <a id="field-luxir.fusion.explain_sources"></a>[`explain_sources`](#field-luxir.fusion.explain_sources) | 29 | `bool` | singular | Return each fused row's per-source evidence in the \_fusion\_sources\_ column: a map keyed by source name whose value is null when the source did not return the document, and otherwise a map of score (the source's raw score; null for a field-sorted source), normalized (linear: the normalized score; rrf: 1 / (k + rank), before the weight) and rank (the 1-based rank in the source's ranked list). |
+| <a id="field-luxir.fusion.highlight"></a>[`highlight`](#field-luxir.fusion.highlight) | 30 | [`Highlight`](#message-luxir.highlight) | singular | As TopDocs.highlight, over the union of the enabled sources' queries. |
 
 <a id="message-luxir.fuzzyquery"></a>
 
@@ -1690,6 +1692,25 @@ Columns aligned with a collapsed list's returned rows. Absent columns were not r
 | <a id="field-luxir.grouptable.counts"></a>[`counts`](#field-luxir.grouptable.counts) | 2 | `sint64` | repeated |  |
 | <a id="field-luxir.grouptable.ranks"></a>[`ranks`](#field-luxir.grouptable.ranks) | 3 | [`ArrVal`](#message-luxir.arrval) | repeated | Metric sort values, or list rank values when head\_sort chooses another member. |
 | <a id="field-luxir.grouptable.ops"></a>[`ops`](#field-luxir.grouptable.ops) | 4 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map | Each operation is an array aligned with keys, as in FacetResult.ops. |
+
+<a id="message-luxir.highlight"></a>
+
+### luxir.Highlight
+
+Highlight matches in the stored text of returned documents.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.highlight.fields"></a>[`fields`](#field-luxir.highlight.fields) | 1 | `string` | repeated | Empty selects the query's highlightable fields. |
+| <a id="field-luxir.highlight.query"></a>[`query`](#field-luxir.highlight.query) | 2 | [`Query`](#message-luxir.query) | singular | Query to highlight instead of the list's query. |
+| <a id="field-luxir.highlight.max_fragments"></a>[`max_fragments`](#field-luxir.highlight.max_fragments) | 3 | `int32` | optional | Per field, default 3, maximum 100. Zero returns whole values. |
+| <a id="field-luxir.highlight.fragment_size"></a>[`fragment_size`](#field-luxir.highlight.fragment_size) | 4 | `int32` | optional | Target characters per fragment, default 150, range 1 to 65536. |
+| <a id="field-luxir.highlight.pre_tag"></a>[`pre_tag`](#field-luxir.highlight.pre_tag) | 5 | `string` | optional | Default "&lt;em&gt;". TAGGED only. |
+| <a id="field-luxir.highlight.post_tag"></a>[`post_tag`](#field-luxir.highlight.post_tag) | 6 | `string` | optional | Default "&lt;/em&gt;". TAGGED only. |
+| <a id="field-luxir.highlight.escape_html"></a>[`escape_html`](#field-luxir.highlight.escape_html) | 7 | `bool` | optional | Default true. TAGGED only. |
+| <a id="field-luxir.highlight.format"></a>[`format`](#field-luxir.highlight.format) | 8 | [`Highlight.Format`](#enum-luxir.highlight.format) | singular |  |
 
 <a id="message-luxir.histogramstats"></a>
 
@@ -3456,6 +3477,7 @@ Restricts which terms of a STRING or ID field can become ordinary buckets of a F
 | <a id="field-luxir.topdocs.min_score"></a>[`min_score`](#field-luxir.topdocs.min_score) | 14 | `float` | optional | Minimum score cut-off. When set, documents whose query score is below this value do not match: they are excluded from the returned documents, from the match count, and from the domain of ops (facets and metrics). The score compared is the query's own relevance score (filters do not score), computed even when the request sorts by fields or does not return scores. Must be finite. As a Fusion source, the cut-off applies to that source's ranked list. |
 | <a id="field-luxir.topdocs.ops"></a>[`ops`](#field-luxir.topdocs.ops) | 15 | map&lt;`string`, [`SearchOp`](#message-luxir.searchop)&gt; | map | sub-facets or search operations performed over docs that match this query. |
 | <a id="field-luxir.topdocs.matched_queries"></a>[`matched_queries`](#field-luxir.topdocs.matched_queries) | 16 | [`MatchedQueries`](#message-luxir.matchedqueries) | singular | If present, return for each document the pseudo-field \_matched\_queries\_ naming the clauses of query and filter that the document matches. |
+| <a id="field-luxir.topdocs.highlight"></a>[`highlight`](#field-luxir.topdocs.highlight) | 27 | [`Highlight`](#message-luxir.highlight) | singular | Return snippets of stored text in the \_highlight\_ column. |
 
 <a id="message-luxir.transportstats"></a>
 
@@ -3722,6 +3744,7 @@ Matches an entire indexed term. \`\*\` matches any bytes, \`?\` matches one code
 - [`FieldFacet.CountUnit`](#enum-luxir.fieldfacet.countunit)
 - [`FuzzyRewrite`](#enum-luxir.fuzzyrewrite)
 - [`GroupComponent.Type`](#enum-luxir.groupcomponent.type)
+- [`Highlight.Format`](#enum-luxir.highlight.format)
 - [`LinearFusion.Combination`](#enum-luxir.linearfusion.combination)
 - [`LinearFusion.Missing`](#enum-luxir.linearfusion.missing)
 - [`LinearFusion.Normalization`](#enum-luxir.linearfusion.normalization)
@@ -3958,6 +3981,17 @@ How a fuzzy query turns its expanded terms into the query that runs. Edit distan
 | <a id="value-luxir.groupcomponent.type.boolean"></a>[`BOOLEAN`](#value-luxir.groupcomponent.type.boolean) | 4 |  |
 | <a id="value-luxir.groupcomponent.type.decimal"></a>[`DECIMAL`](#value-luxir.groupcomponent.type.decimal) | 5 |  |
 | <a id="value-luxir.groupcomponent.type.ip"></a>[`IP`](#value-luxir.groupcomponent.type.ip) | 6 |  |
+
+<a id="enum-luxir.highlight.format"></a>
+
+### luxir.Highlight.Format
+
+[Source](../../protos/luxir_types.proto)
+
+| Value | Number | Description |
+|---|---|---|
+| <a id="value-luxir.highlight.format.tagged"></a>[`TAGGED`](#value-luxir.highlight.format.tagged) | 0 | Strings with pre\_tag and post\_tag around matches. |
+| <a id="value-luxir.highlight.format.parts"></a>[`PARTS`](#value-luxir.highlight.format.parts) | 1 | Maps with value ordinal, byte start, and alternating plain and matched text. |
 
 <a id="enum-luxir.linearfusion.combination"></a>
 
