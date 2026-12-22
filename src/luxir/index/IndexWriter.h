@@ -901,6 +901,8 @@ public:
   // update at admission (checkAdmission), under the publication mutex: the
   // update gate or stopAdmission refuses it whole, ordered against the
   // commits, so none is published once updates are refused.
+  // Throws SchemaError if published segments hold values of a type the new
+  // schema cannot read. Rows not yet published are not checked.
   std::shared_ptr<const CommitSnapshot> updateSchema(std::function<std::shared_ptr<Schema>(const Schema*)> change,
                                                      bool request = false);
   std::shared_ptr<Schema> getSchema() const { return lastSnapshot.load()->schema; }

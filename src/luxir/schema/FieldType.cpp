@@ -143,6 +143,7 @@ std::string FieldType::describeType(Type type, uint32_t parameters) {
   if (type == DATE) {
     return std::format("type 'date' unit '{}'", dateUnitName(DateFieldType::unitFromTypeParameters(parameters)));
   }
+  if (type == NESTED) return "type 'nested'";
   typeParameters(type, parameters);
   if (type == DECIMAL) return std::format("type 'decimal' scale {}", parameters);
   if (type == INTERVAL) {

@@ -1688,12 +1688,36 @@ field's persisted type or type parameters. This check takes precedence over
 `mixed_string_storage`, which is the error for selected live values in both
 string layouts. The data commit still succeeds.
 
-Schema edits can leave segments with different persisted types or analysis.
-Some vector encoding changes are checked against existing segment data. Date
-unit changes are checked against the previous schema. Removing a field and
-then declaring it again bypasses the date unit check and leaves old indexed
-values in place. To change a field's type or analysis, use a new field or
-variant label and reindex.
+A change to a field's type is refused with `invalid_schema` while committed
+segments hold values the new type cannot read. The error names the field, the
+old type and the new one. The check covers:
+
+- `type`, `scale`, `unit`, and the element type of a range field;
+- `multi` to `false`, when a segment holds a document with several values;
+- a vector field's `dims` and `truncate_dims`, when the new stored dimension
+  differs from the one in a segment, and encoding changes to or from `bit`;
+- fields created from a template, variants, and fields inside nested paths;
+- a field dropped earlier and declared again, and a dropped declaration that
+  exposes a template of another type. Dropping a field leaves its indexed
+  values in the segments.
+
+`date` and `local_date` store the same values, so a field can change between
+them (`local_date` always uses `ms`). `unit` cannot change on an existing date
+definition even when no segment holds the field.
+
+To change a type, use a new field or variant label and reindex. Deleted
+documents count until a merge drops their values. Once no committed segment
+holds the field, any type is accepted.
+
+The check does not see documents that are not committed yet, so commit before
+changing a type. A `string` field and a `flattened` one are told apart only by
+the previous schema, so dropping the field first bypasses the check between
+those two. If segments of different types do result, queries that use the
+field fail with `field_type_mismatch`.
+
+Analyzer, normalizer and `long_terms` changes are not checked. Existing
+segments keep the terms they were written with, so queries analyzed the new
+way can miss older documents. Use a new field or variant label and reindex.
 
 ## Limits
 

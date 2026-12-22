@@ -32,6 +32,36 @@ void expectMergeQueueDrained(IndexWriter& writer) {
   EXPECT_FALSE(writer.testMergeRunning());
 }
 
+void changeSchema(CollectionHelper& helper, std::string_view json,
+                  api::SchemaRequest_::Mode mode = api::SchemaRequest_::Mode::SET) {
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef def;
+  if (!api::read_json(def, api::build::arenaStr(arena, json), arena)) throw std::runtime_error("bad schema JSON");
+  helper.collection().updateSchema(def, mode);
+}
+
+void expectRefused(CollectionHelper& helper, std::string_view json, std::initializer_list<std::string_view> parts,
+                   api::SchemaRequest_::Mode mode = api::SchemaRequest_::Mode::SET) {
+  SCOPED_TRACE(json);
+  auto before = helper.collection().getSchema();
+  try {
+    changeSchema(helper, json, mode);
+    ADD_FAILURE() << "schema change was accepted";
+  } catch (const SchemaError& error) {
+    for (auto part : parts) EXPECT_TRUE(std::string_view(error.what()).contains(part)) << error.what();
+  }
+  EXPECT_EQ(before, helper.collection().getSchema());
+}
+
+IndexResult indexJson(CollectionHelper& helper, std::string_view json, int commit = UpdateMessage::COMMIT) {
+  CollectionHelper::UpdateBuilder update;
+  update.addRaw([json](api::Map& doc, std::pmr::memory_resource& mr) {
+    if (!api::read_json(doc, api::build::arenaStr(mr, json), mr)) throw std::runtime_error("bad doc JSON");
+  });
+  if (commit) update.commit(true, 0);
+  return helper.submit(update);
+}
+
 IndexResult forceMerge(CollectionHelper& helper) {
   CollectionHelper::UpdateBuilder request;
   request.commit(true, 1);
@@ -210,17 +240,15 @@ TEST_F(FieldTypeContractTest, changedDateUnitFailsOnlyFieldUsers) {
   ns.type = api::FieldDef::FieldClass::DATE;
   ns.unit = api::FieldDef::DateUnit::NS;
   first.set(helper.collection());
-  ASSERT_TRUE(helper.index(flatdoc("id", "one", "value", 7), UpdateMessage::COMMIT).success);
+  // Rows not yet published keep the unit they were indexed with.
+  ASSERT_TRUE(helper.index(flatdoc("id", "one", "value", 7)).success);
   auto writer = helper.getIndexWriter();
-  auto before = writer->snapshots.readers.getReader();
-  EXPECT_EQ(1u, before->field("value").at(0)->typeParameters);
-
   SchemaBuilder removed;
   removed.replaceAll(helper.collection());
   setValueType(helper, api::FieldDef::FieldClass::DATE);
+  ASSERT_TRUE(helper.index(flatdoc("id", "two"), UpdateMessage::COMMIT).success);
   IndexReader reopened(writer->dir);
-  EXPECT_EQ((std::vector<std::string>{"one"}), allIds(helper));
-  EXPECT_EQ(1u, before->field("value").at(0)->typeParameters);
+  EXPECT_EQ(vecs("one", "two"), allIds(helper));
   EXPECT_THROW(reopened.field("value"), RequestError);
   for (bool retrieve : {true, false}) {
     auto request = localReq(helper.getSearchEngine());
@@ -232,7 +260,7 @@ TEST_F(FieldTypeContractTest, changedDateUnitFailsOnlyFieldUsers) {
     EXPECT_NE(std::string::npos, request->errorMsg().find("schema type 'date' unit 'ms'"));
     EXPECT_NE(std::string::npos, request->errorMsg().find("persisted type 'date' unit 'ns'"));
   }
-  EXPECT_EQ((std::vector<std::string>{"one"}), allIds(helper));
+  EXPECT_EQ(vecs("one", "two"), allIds(helper));
 }
 
 TEST_F(FieldTypeContractTest, mixedDateUnitsRefuseMerge) {
@@ -240,7 +268,7 @@ TEST_F(FieldTypeContractTest, mixedDateUnitsRefuseMerge) {
   auto writer = helper.getIndexWriter();
   writer->setMergeFactor(100);
   setValueType(helper, api::FieldDef::FieldClass::DATE);
-  ASSERT_TRUE(helper.index(flatdoc("id", "old", "value", 1), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.index(flatdoc("id", "old", "value", 1)).success);
   SchemaBuilder removed;
   removed.replaceAll(helper.collection());
   SchemaBuilder schema;
@@ -264,7 +292,7 @@ TEST_F(FieldTypeContractTest, backgroundMergeSeparatesDateUnits) {
   auto writer = helper.getIndexWriter();
   writer->setMergeFactor(100);
   setValueType(helper, api::FieldDef::FieldClass::DATE);
-  ASSERT_TRUE(helper.index(flatdoc("id", "old", "value", 1), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.index(flatdoc("id", "old", "value", 1)).success);
   SchemaBuilder{}.replaceAll(helper.collection());
   SchemaBuilder schema;
   auto& field = schema.field("value");
@@ -292,17 +320,11 @@ TEST_F(FieldTypeContractTest, backgroundMergeSeparatesDateUnits) {
 TEST_F(FieldTypeContractTest, schemaMismatchFailsOnlyFieldUsers) {
   CollectionHelper helper;
   setValueType(helper, api::FieldDef::FieldClass::INT);
-  ASSERT_TRUE(helper.index(flatdoc("id", "one", "value", 7), UpdateMessage::COMMIT).success);
-  auto writer = helper.getIndexWriter();
-  auto before = writer->snapshots.readers.getReader();
-  EXPECT_EQ(FieldType::INT, before->field("value").at(0)->type);
-
+  ASSERT_TRUE(helper.index(flatdoc("id", "one", "value", 7)).success);
   setValueType(helper, api::FieldDef::FieldClass::DATE);
-  auto after = writer->snapshots.readers.getReader();
-  EXPECT_EQ(before->coreGen(), after->coreGen());
-  EXPECT_EQ(FieldType::INT, before->field("value").at(0)->type);
-  EXPECT_THROW(after->field("value"), RequestError);
-  EXPECT_EQ((std::vector<std::string>{"one"}), allIds(helper));
+  ASSERT_TRUE(helper.index(flatdoc("id", "two"), UpdateMessage::COMMIT).success);
+  EXPECT_THROW(helper.getIndexWriter()->snapshots.readers.getReader()->field("value"), RequestError);
+  EXPECT_EQ(vecs("one", "two"), allIds(helper));
 
   for (bool retrieve : {true, false}) {
     auto request = localReq(helper.getSearchEngine());
@@ -314,7 +336,113 @@ TEST_F(FieldTypeContractTest, schemaMismatchFailsOnlyFieldUsers) {
     EXPECT_NE(std::string::npos, request->errorMsg().find("schema type 'date'"));
     EXPECT_NE(std::string::npos, request->errorMsg().find("persisted type 'int'"));
   }
-  EXPECT_EQ((std::vector<std::string>{"one"}), allIds(helper));
+  EXPECT_EQ(vecs("one", "two"), allIds(helper));
+
+  // Other schema changes still go through. Changing the type again does not.
+  changeSchema(helper, R"({"fields":{"other":"int"}})");
+  expectRefused(helper, R"({"fields":{"value":"string"}})", {"'value'", "type 'int'", "type 'string'"});
+}
+
+TEST_F(FieldTypeContractTest, typeChangesOfPublishedDataAreRefused) {
+  struct Case { std::string_view from, to, value, oldType, newType; };
+  for (const auto& c : {
+      Case{R"("int")", R"("date")", "7", "type 'int'", "type 'date' unit 'ms'"},
+      {R"("float")", R"("double")", "7", "type 'float'", "type 'double'"},
+      {R"("boolean")", R"("int")", "true", "type 'boolean'", "type 'int'"},
+      {R"("string")", R"("int")", R"("7")", "type 'string'", "type 'int'"},
+      {R"("text")", R"("string")", R"("a b")", "type 'text'", "type 'string'"},
+      {R"("ip")", R"("string")", R"("10.0.0.1")", "type 'ip'", "type 'string'"},
+      {R"({"type":"decimal","scale":2})", R"({"type":"decimal","scale":3})", "1.5", "scale 2", "scale 3"},
+      {R"("long_range")", R"("double_range")", R"({"gte":1,"lt":5})", "'long_range'", "'double_range'"},
+      {R"({"type":"int","multi":"array"})", R"("int")", "[7,1]", "multi-valued", "single-valued"},
+      {R"({"type":"string","multi":"set"})", R"("string")", R"(["b","a"])", "multi-valued", "single-valued"},
+      {R"({"type":"vector","dims":2})", R"({"type":"vector","dims":3})", "[1,2]", "2 stored dimensions", "to 3"}}) {
+    SCOPED_TRACE(c.from);
+    CollectionHelper helper;
+    helper.clear();
+    auto define = [&](std::string_view type) { return std::format(R"({{"fields":{{"value":{}}}}})", type); };
+    changeSchema(helper, define(c.to));
+    changeSchema(helper, define(c.from));  // nothing holds the field yet
+    ASSERT_TRUE(indexJson(helper, std::format(R"({{"id":"one","value":{}}})", c.value)).success);
+    expectRefused(helper, define(c.to), {"'value'", c.oldType, c.newType});
+    changeSchema(helper, "{}", api::SchemaRequest_::Mode::REPLACE_ALL);
+    expectRefused(helper, define(c.to), {"'value'", c.oldType, c.newType});
+    changeSchema(helper, define(c.from));
+    ASSERT_TRUE(helper.deleteById("one", UpdateMessage::COMMIT).success);
+    changeSchema(helper, define(c.to));
+  }
+}
+
+TEST_F(FieldTypeContractTest, typeChangesReachTemplatesVariantsAndNestedPaths) {
+  CollectionHelper helper;
+  helper.clear();
+  changeSchema(helper, R"({"templates":{"_x":"int"},"fields":{"n_s":"int","items":"nested","items.size":"int",
+      "title":{"type":"text","variants":{"raw":"string"}},"labels":"string"}})");
+  ASSERT_TRUE(indexJson(helper, R"({"id":"one","a_x":1,"n_s":2,"title":"t","labels":"l","items":[{"size":3}]})").success);
+  expectRefused(helper, R"({"templates":{"_x":"date"}})", {"'a_x'", "'int'", "'date'"});
+  expectRefused(helper, R"({"fields":{"a_x":"string"}})", {"'a_x'", "'int'", "'string'"});
+  expectRefused(helper, R"({"fields":{"title":{"type":"text","variants":{"raw":"int"}}}})", {"'title__raw'", "'string'", "'int'"});
+  expectRefused(helper, R"({"fields":{"items.size":"string"}})", {"'items.size'", "'int'", "'string'"});
+  expectRefused(helper, R"({"fields":{"labels":"flattened"}})", {"'labels'", "'string'", "'flattened'"});
+  expectRefused(helper, R"({"fields":{"labels":"nested"}})", {"'labels'", "'string'", "'nested'"});
+  // Dropping a declaration exposes the template behind it.
+  auto replace = api::SchemaRequest_::Mode::REPLACE_ALL;
+  expectRefused(helper, R"({"templates":{"_s":"string"}})", {"'n_s'", "'int'", "'string'"}, replace);
+  expectRefused(helper, R"({"fields":{"items":"string"}})", {"'items'", "'nested'", "'string'"}, replace);
+  changeSchema(helper, "{}", replace);
+  expectRefused(helper, R"({"fields":{"items":"string"}})", {"'items'", "'nested'", "'string'"});
+}
+
+TEST_F(FieldTypeContractTest, deletedValuesHoldTheirTypeUntilMerged) {
+  CollectionHelper helper;
+  helper.clear();
+  setValueType(helper, api::FieldDef::FieldClass::INT);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "one", "value", 7), flatdoc("id", "two")}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.deleteById("one", UpdateMessage::COMMIT).success);
+  expectRefused(helper, R"({"fields":{"value":"string"}})", {"'value'", "'int'", "'string'"});
+  ASSERT_TRUE(forceMerge(helper).success);
+  changeSchema(helper, R"({"fields":{"value":"string"}})");
+  ASSERT_TRUE(helper.index(flatdoc("id", "new", "value", "s"), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(forceMerge(helper).success);
+}
+
+TEST_F(FieldTypeContractTest, changesWithinATypeStayAllowed) {
+  struct Case { std::string_view from, to, value; };
+  for (const auto& c : {
+      Case{R"("string")", R"({"type":"string","index":"none","column":true})", R"("a")"},
+      {R"({"type":"string","index":"none","column":true})", R"({"type":"string","column":false})", R"("a")"},
+      {R"("string")", R"({"type":"string","normalizer":["lowercase"]})", R"("a")"},
+      {R"("string")", R"({"type":"string","long_terms":"truncate"})", R"("a")"},
+      {R"("string")", R"({"type":"string","multi":true})", R"("a")"},
+      {R"({"type":"text","index_options":"docs"})", R"({"type":"text","index_options":"positions"})", R"("a b")"},
+      {R"("text")", R"({"type":"text","index_options":"freqs","norms":false})", R"("a b")"},
+      {R"("text")", R"({"type":"text","analyzer":{"tokenizer":"unicode_word"}})", R"("a b")"},
+      {R"("int")", R"({"type":"int","index":"range"})", "7"},
+      {R"({"type":"int","index":"range"})", R"({"type":"int","index":"none"})", "7"},
+      {R"("int")", R"({"type":"int","multi":"array"})", "7"},
+      {R"({"type":"int","multi":"array"})", R"("int")", "7"},
+      {R"({"type":"int","multi":"array"})", R"({"type":"int","multi":"set"})", "[7,1]"},
+      {R"("date")", R"("local_date")", "0"},
+      {R"("local_date")", R"("date")", "0"},
+      {R"("vector")", R"({"type":"vector","dims":2,"metric":"l2"})", "[1,2]"},
+      {R"({"type":"vector","dims":2})", R"({"type":"vector","dims":2,"encoding":"f16"})", "[1,2]"}}) {
+    SCOPED_TRACE(std::format("{} -> {}", c.from, c.to));
+    CollectionHelper helper;
+    helper.clear();
+    helper.getIndexWriter()->setMergeFactor(100);
+    changeSchema(helper, std::format(R"({{"fields":{{"value":{}}}}})", c.from));
+    ASSERT_TRUE(indexJson(helper, std::format(R"({{"id":"one","value":{}}})", c.value)).success);
+    EXPECT_NO_THROW(changeSchema(helper, std::format(R"({{"fields":{{"value":{}}}}})", c.to)));
+    ASSERT_TRUE(indexJson(helper, std::format(R"({{"id":"two","value":{}}})", c.value)).success);
+    auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+    auto field = reader->field("value");
+    ASSERT_EQ(2u, field.size());
+    for (size_t i = 0; i < field.size(); i++) EXPECT_EQ(1, field.at(i)->docsWithField);
+    auto request = localReq(helper.getSearchEngine());
+    request->collection("main").topDocs("q").allQuery().fields({"value"});
+    request->execute();
+    ASSERT_OK(request);
+  }
 }
 
 TEST_F(FieldTypeContractTest, refusedMergeReleasesPolicyAndOtherMergesProceed) {
@@ -335,7 +463,7 @@ TEST_F(FieldTypeContractTest, refusedMergeReleasesPolicyAndOtherMergesProceed) {
     schema.set(helper.collection());
     auto old = historicalVector ? flatdoc("id", "old", "layout", "s", "value", std::vector<float>{1, 2, 3})
                                 : flatdoc("id", "old", "layout", "s", "value", 1);
-    ASSERT_TRUE(helper.indexAll({old, flatdoc("id", "keep")}, UpdateMessage::COMMIT).success);
+    ASSERT_TRUE(helper.indexAll({old, flatdoc("id", "keep")}).success);
     layout.index = api::FieldDef::IndexMode::MATCH;
     value.type = historicalVector ? Class::INT : Class::DATE;
     schema.set(helper.collection());

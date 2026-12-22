@@ -2122,6 +2122,83 @@ void IndexWriter::setSchema(std::shared_ptr<Schema> schema) {
   updateSchema([schema = std::move(schema)](const Schema*) { return schema; });
 }
 
+namespace {
+// Whether two definitions store values the same way, as far as updateSchema
+// checks it against segments.
+bool sameStoredType(const FieldSignature& a, const FieldSignature& b) {
+  auto property = [](const FieldSignature& signature, std::string_view key) {
+    auto it = signature.properties.find(std::string(key));
+    return it == signature.properties.end() ? std::string_view() : std::string_view(it->second);
+  };
+  return a.vectorEncoding == b.vectorEncoding
+      && std::ranges::all_of(std::initializer_list<std::string_view>{"type", "unit", "scale", "multi", "dims", "truncate_dims"},
+                             [&](auto key) { return property(a, key) == property(b, key); });
+}
+
+[[noreturn]] void refuseTypeChange(std::string_view name, std::string_view from, std::string_view to) {
+  throw SchemaError(std::format(
+      "Cannot change existing field '{}' from {} to {}: segments hold its values; reindex into a new field",
+      name, from, to));
+}
+
+std::string describeDefinition(FieldType& type) {
+  if (flattenedType(&type)) return "type 'flattened'";
+  return FieldType::describeType(type.type(), type.segmentTypeParameters());
+}
+
+// Throws if a path whose rows a segment holds becomes a plain field.
+void checkSegmentPath(std::string_view path, const Schema& previous, const Schema& schema) {
+  auto* type = schema.getFieldTypePtr(path);
+  auto* old = previous.getFieldTypePtr(path);
+  if (!type || type->type() == FieldType::NESTED || (old && old->type() != FieldType::NESTED)) return;
+  refuseTypeChange(path, "type 'nested'", describeDefinition(*type));
+}
+
+// Throws if a segment's values for a field cannot be read under its new
+// definition. A definition that keeps its type passes even when the segment
+// already disagrees with it, so such a collection can still change other fields.
+void checkSegmentField(PostingsReader& reader, int32_t ordinal, const FieldRecordHeader& header,
+                       const Schema& previous, const Schema& schema) {
+  if (header.type == FieldType::BIN) return;  // Stored resources record their own format.
+  std::string_view name(header.name);
+  auto* type = schema.getFieldTypePtr(name);
+  if (!type) return;
+  auto* old = previous.getFieldTypePtr(name);
+  if (type->type() != header.type || type->segmentTypeParameters() != header.typeParameters) {
+    if (old && old->type() == type->type() && old->segmentTypeParameters() == type->segmentTypeParameters()) return;
+    refuseTypeChange(name, FieldType::describeType(header.type, header.typeParameters), describeDefinition(*type));
+  }
+  // Segments record a flattened field as a string, so only the previous
+  // definition tells which terms they hold.
+  if (old && old->type() == FieldType::STRING && header.type == FieldType::STRING
+      && !flattenedType(old) != !flattenedType(type)) {
+    refuseTypeChange(name, describeDefinition(*old), describeDefinition(*type));
+  }
+  // Readers of a single-valued field expect one column value per document.
+  auto multi = [](const FieldType& t) { return (t.segmentFlags() & FieldType::MULTI_VALUED) != 0; };
+  if (!multi(*type) && header.numValues > header.docsWithField && !(old && !multi(*old))) {
+    refuseTypeChange(name, "multi-valued", "single-valued");
+  }
+  auto* vector = dynamic_cast<const VectorFieldType*>(type);
+  if (!vector || header.numValues == 0) return;
+  const auto* record = reader.fieldInfo(ordinal);
+  if (!record->bytesColumn()) return;
+  auto* oldVector = dynamic_cast<const VectorFieldType*>(old);
+  auto encoding = VectorReader::encodingOf(*record);
+  if (!vcodec::convertible(encoding, vector->encoding())
+      && !(oldVector && !vcodec::convertible(encoding, oldVector->encoding()))) {
+    throw SchemaError(std::format(
+        "Cannot change encoding of existing vector field '{}' between {} and {}; reindex into a new field",
+        name, vcodec::name(encoding), vcodec::name(vector->encoding())));
+  }
+  int32_t dims = VectorReader::dimensionsOf(*record, record->bytesStride());
+  int32_t wanted = vector->storedDims();
+  if (wanted && dims != wanted && !(oldVector && oldVector->storedDims() == wanted)) {
+    refuseTypeChange(name, std::format("{} stored dimensions", dims), std::format("{}", wanted));
+  }
+}
+}  // namespace
+
 std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
     std::function<std::shared_ptr<Schema>(const Schema*)> change, bool request) {
   std::unique_lock lock(publicationMutex);
@@ -2133,13 +2210,12 @@ std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
   if (!schema) throw std::invalid_argument("Schema change returned no schema");
   auto before = previous->signatures(true);
   auto after = schema->signatures(true);
-  bool scanVectorColumns = false;
+  // Adding a name can bring back one dropped earlier, and removing one can
+  // expose a template of another type.
+  bool scanTypes = before.size() != after.size();
   for (const auto& [name, signature] : after) {
     auto old = before.find(name);
-    if (signature.vectorEncoding && (old == before.end() || !old->second.vectorEncoding
-        || !vcodec::convertible(*old->second.vectorEncoding, *signature.vectorEncoding))) {
-      scanVectorColumns = true;
-    }
+    scanTypes |= old == before.end() || !sameStoredType(old->second, signature);
     if (old == before.end()) continue;
     auto* type = schema->getFieldTypePtr(name);
     auto oldUnit = old->second.properties.find("unit");
@@ -2153,20 +2229,13 @@ std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
     // without a column, and ARRAY sequences cannot be rebuilt from those.
     auto oldColumn = old->second.properties.find("column");
     if (type && FieldType::storage(type->type()) == FieldType::Storage::TERMS && type->indexed()
+        && old->second.properties.at("type") == signature.properties.at("type")
         && type->hasColumn() && oldColumn != old->second.properties.end()
         && oldColumn->second == "false") {
       throw SchemaError(std::format(
           "Cannot add a column to existing indexed string field '{}'; reindex into a new field",
           name));
     }
-  }
-  if (!scanVectorColumns) {
-    // Removing a vector definition can expose a different template.
-    scanVectorColumns = std::ranges::any_of(before, [&](const auto& entry) {
-      if (!entry.second.vectorEncoding) return false;
-      auto next = after.find(entry.first);
-      return next == after.end() || !next->second.vectorEncoding;
-    });
   }
   // A plugin field whose new definition does not read what an earlier one
   // wrote changes only while no published segment holds its outputs.
@@ -2186,8 +2255,9 @@ std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
   if (!api::decode(info, api::copyToPaddedInput(*lastSnapshot.load()->bytes, arena), arena)) {
     throw std::runtime_error("Failed to decode published manifest");
   }
-  if (scanVectorColumns || !refusedPlugins.empty()) {
-    // Unpublished rows may retain their old encoding, and merge admission keeps the two sides apart.
+  if (scanTypes || !refusedPlugins.empty()) {
+    // Rows not yet published keep the type they were indexed with. Merge
+    // admission keeps them apart, and readers report the mismatch.
     std::vector<SegInfo*> published;
     published.reserve(info.segments.size());
     {
@@ -2209,6 +2279,7 @@ std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
       auto core = acquireSegmentCore(*seg);
       for (const auto& space : core->spaces()) {
         auto& reader = *core->spaceReader(space.path);
+        if (scanTypes && !space.path.empty() && reader.maxDoc() > 0) checkSegmentPath(space.path, *previous, *schema);
         for (int32_t ordinal = 0; ordinal < reader.numFields(); ++ordinal) {
           auto header = reader.fieldHeader(ordinal);
           std::string_view name(header.name);
@@ -2221,20 +2292,7 @@ std::shared_ptr<const CommitSnapshot> IndexWriter::updateSchema(
                   "existing segments hold; reindex into a new field", owner->name, refused->second));
             }
           }
-          if (!scanVectorColumns) continue;
-          if (FieldType::storage(header.type) != FieldType::Storage::VECTOR || header.numValues == 0) continue;
-          auto* type = dynamic_cast<const VectorFieldType*>(schema->getFieldTypePtr(name));
-          if (!type) continue;
-          const auto* record = reader.fieldInfo(ordinal);
-          if (!record->bytesColumn()) continue;
-          auto encoding = VectorReader::encodingOf(*record);
-          if (!vcodec::convertible(encoding, type->encoding())) {
-            auto* oldType = dynamic_cast<const VectorFieldType*>(previous->getFieldTypePtr(name));
-            if (oldType && !vcodec::convertible(encoding, oldType->encoding())) continue;
-            throw SchemaError(std::format(
-                "Cannot change encoding of existing vector field '{}' between {} and {}; reindex into a new field",
-                name, vcodec::name(encoding), vcodec::name(type->encoding())));
-          }
+          if (scanTypes) checkSegmentField(reader, ordinal, header, *previous, *schema);
         }
       }
     }

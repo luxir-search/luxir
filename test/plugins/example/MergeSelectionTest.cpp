@@ -1346,7 +1346,8 @@ static void addDisputedPresenceSources(CollectionHelper& h, int liveRows = 1) {
   old.add(flatdoc("id", "old0", "value", 1));
   old.add(flatdoc("id", "gone"));
   for (int i = 1; i < liveRows; ++i) old.add(flatdoc("id", "old" + std::to_string(i)));
-  ASSERT_TRUE(h.submit(old.commit(true)).success);
+  // Not committed yet, so the type can still change.
+  ASSERT_TRUE(h.submit(old).success);
   field.type = api::FieldDef::FieldClass::DATE;
   schema.set(h.collection());
   for (std::string prefix : {"new", "peer"}) {
