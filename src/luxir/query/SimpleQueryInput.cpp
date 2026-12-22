@@ -279,7 +279,6 @@ private:
     size_t valueStart = start;
     size_t headSize = 0;  // in buf, up to and including the first unescaped ':'
     bool colonSeen = false;
-    bool quoteDropped = false;
     bool escaped = false;
     bool star = false;
     bool fuzzy = false;
@@ -304,7 +303,6 @@ private:
             add(*phrase);
             return !phrase->text.empty() || !syntax.isField(phrase->name());
           }
-          quoteDropped = true;
           buf = head;
           continue;
         }
@@ -324,8 +322,7 @@ private:
     }
     if (buf.empty()) return false;
 
-    Unit unit{.kind = Kind::WORD, .quoteDropped = quoteDropped,
-              .value = {valueStart, cur.position()}, .token = readSince(start)};
+    Unit unit{.kind = Kind::WORD, .value = {valueStart, cur.position()}, .token = readSince(start)};
     if (cur.slice(start, cur.position()) == "*:*") {
       // the traditional Lucene/Solr match-all spelling; escaped it is text
       add({.kind = Kind::ALL, .raw = {start, cur.position()}});
@@ -350,6 +347,15 @@ private:
 };
 
 } // namespace
+
+bool typeableName(std::string_view name) {
+  if (name.empty() || std::string_view("+-|").contains(name[0])) return false;
+  Cursor scan(name);
+  for (; !scan.atEnd(); scan.advance()) {
+    if (std::string_view("*:\"()\\").contains(scan.peek()) || scan.wsLen() > 0) return false;
+  }
+  return true;
+}
 
 SimpleQueryInput parseSimpleQueryInput(std::string_view q, const SimpleQuerySyntax& syntax,
                                        std::pmr::memory_resource& arena) {

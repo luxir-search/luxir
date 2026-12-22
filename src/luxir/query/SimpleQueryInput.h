@@ -47,7 +47,6 @@ struct SimpleQueryUnit {
   Kind kind;
   Sign sign = Sign::NONE;
   Slop slopSuffix = Slop::NONE;
-  bool quoteDropped = false;       // name:"foo without a closing quote
   int32_t slop = 0;
   std::optional<int32_t> edits{};  // FUZZY: as typed; unset for a bare '~'
   size_t members = 0;              // GROUP: how many of the next units are inside
@@ -75,6 +74,10 @@ struct SimpleQuerySyntax {
   // which is nothing for a field and the text name: otherwise.
   std::function_ref<bool(std::string_view name)> isField;
 };
+
+// Whether a request can define this name: name:value can be typed as it stands,
+// without escapes, and it is no pattern.
+bool typeableName(std::string_view name);
 
 // Strings in the result refer to q where they can and to `arena` where escapes
 // had to be removed.

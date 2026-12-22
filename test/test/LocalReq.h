@@ -79,7 +79,9 @@ public:
   OpCursor& regexQuery(std::string_view field, std::string_view pattern);
   OpCursor& fuzzyQuery(std::string_view field, std::string_view term,
                        int maxEdits = -1, int prefixLength = -1, int maxExpansions = 0);
-  OpCursor& simpleQuery(std::string_view q, std::initializer_list<std::string> fieldNames);
+  // Without other `names`, any field can be typed as name:value.
+  OpCursor& simpleQuery(std::string_view q, std::initializer_list<std::string> fieldNames,
+                        std::initializer_list<std::string_view> names = {"*"});
   OpCursor& exprQuery(std::string_view q);
   OpCursor& phraseQuery(std::string_view field, std::initializer_list<std::string> words);
   OpCursor& phraseText(std::string_view field, std::string_view text);
@@ -634,7 +636,8 @@ inline OpCursor& OpCursor::matchFilter(std::string_view field, std::string_view 
   m.val = v;
   return filter(q);
 }
-inline OpCursor& OpCursor::simpleQuery(std::string_view q, std::initializer_list<std::string> fieldNames) {
+inline OpCursor& OpCursor::simpleQuery(std::string_view q, std::initializer_list<std::string> fieldNames,
+                                       std::initializer_list<std::string_view> names) {
   auto& s = getOrCreateQuery().kind.emplace<luxir::api::SimpleQuery>();
   s.q = build::arenaStr(req_->mr, q);
   auto* arr = build::allocArray(s.fields, fieldNames.size(), req_->mr);
@@ -644,6 +647,8 @@ inline OpCursor& OpCursor::simpleQuery(std::string_view q, std::initializer_list
     assert(valid);
     arr++;
   }
+  auto* qualifier = build::allocArray(s.qualifiers, names.size(), req_->mr);
+  for (auto name : names) (qualifier++)->first = build::arenaStr(req_->mr, name);
   return *this;
 }
 inline OpCursor& OpCursor::exprQuery(std::string_view q) {

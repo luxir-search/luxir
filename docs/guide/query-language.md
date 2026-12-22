@@ -476,6 +476,9 @@ multi_match(dune messiah, fields=[title_t^2, description_t], mode=per_field, phr
 Objects can nest; `phrase={}` supplies a present message with its default
 values, requesting an exact phrase. Unknown and duplicate members are errors.
 Query arguments take sub-expressions, as in `boost(title_t:dune, boost=2)`.
+The [`qualifiers`](query-reference.md#qualifiers) of `simple_query` have no
+expression form, so a name in its input, such as `title_t:dune`, is text here.
+Send the query in its structured form to give names a meaning.
 
 Quoting an argument protects it from the grammar but does not change what
 it means: `match("foo bar")` and `match(foo bar)` search the same text. Use

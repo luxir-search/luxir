@@ -214,8 +214,9 @@ common terms. Use `count_limit: -1` when you need the exact count every time.
 ### Forgiving end-user search
 
 For a search box where a human types whatever they want, use `simple_query`.
-It understands operators, quotes, and field terms, and it never returns a
-parse error, so malformed input still runs as a search:
+It understands operators and quotes, and it never returns a parse error, so
+malformed input still runs as a search. Terms such as `author:sanderson` work for
+the names you list in [`qualifiers`](query-reference.md#qualifiers):
 
 ```http
 POST /collections/books/_search

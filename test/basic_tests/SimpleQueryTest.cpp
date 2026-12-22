@@ -15,6 +15,7 @@
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
+#include "test/SchemaBuilder.h"
 #include "test/TestUtils.h"
 
 using namespace std;
@@ -184,6 +185,94 @@ TEST_F(SimpleQueryTest, pipeBindsTighterThanAnd) {
   EXPECT_EQ("d1d3", ids("replicant | -arnold | swords"));
 }
 
+TEST_F(SimpleQueryTest, qualifiersFilterAndSearch) {
+  // ids with their score relative to the same word without the qualifier
+  auto run = [&](std::string_view q) {
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("main").topDocs("q");
+    std::string message;
+    EXPECT_TRUE(api::read_json(top.rawQuery(), fmt::format(R"({{"simple_query":{{"q":"{}","fields":["title_un"],
+        "qualifiers":{{"kind":{{"fields":["tag_s"],"filter":true}},"any":{{"fields":["body_un","title_un^2"]}},"has":{{"fields":["tag_s","body_un"]}},"words":{{"fields":["body_un"],"filter":true}}}}}}}})",
+        q), top.mr(), &message)) << message;
+    top.fields({"id"}).getScores().limit(-1);
+    req->execute();
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    std::map<std::string, float> scores;
+    if (!req->ok()) return scores;
+    const auto& columns = req->docList()->columns;
+    if (req->docList()->row_count == 0) return scores;  // and no columns
+    const auto& ids = std::get<api::ColStr>(columns.at("id").kind).v;
+    for (size_t i = 0; i < ids.size(); i++) {
+      scores[std::string(ids[i])] = std::get<api::ColFloat>(columns.at("_score_").kind).v[i];
+    }
+    return scores;
+  };
+  using Scores = std::map<std::string, float>;
+  float blade = run("blade").at("d1"), running = run("running").at("d2");
+  EXPECT_GT(blade, 0.0f);
+  EXPECT_EQ((Scores{{"d1", blade}}), run("blade running kind:scifi"));
+  EXPECT_EQ((Scores{{"d1", blade}, {"d2", running}}), run("blade running -kind:nosuch"));
+  EXPECT_EQ(Scores{}, run("blade kind:action"));
+  EXPECT_EQ((Scores{{"d1", 0.0f}, {"d3", 0.0f}}), run("kind:scifi"));
+  EXPECT_EQ((Scores{{"d1", blade}, {"d3", 0.0f}}), run("blade | kind:scifi"));
+  EXPECT_EQ((Scores{{"d1", 2 * blade}}), run("any:blade"));
+  EXPECT_EQ((Scores{{"d1", 1.0f}, {"d2", 1.0f}, {"d3", 1.0f}}), run("has:*"));
+  EXPECT_EQ(Scores{}, run("tag_s:scifi"));
+  // An exact value: all terms of a word, the phrase of a quoted one.
+  EXPECT_EQ((Scores{{"d3", 0.0f}}), run("words:knives-swords"));
+  EXPECT_EQ(Scores{}, run(R"(words:\"knives swords\")"));
+  EXPECT_EQ((Scores{{"d3", 0.0f}}), run(R"(words:\"swords and knives\")"));
+}
+
+// Every document that a combination of words and values can make, named by what
+// it holds, against what the input asks for.
+TEST_F(SimpleQueryTest, alternativesBesideFilters) {
+  struct Has { bool dune, messiah, herbert, year, book; };
+  std::map<std::string, Has> docs;
+  for (int bits = 0; bits < 32; bits++) {
+    Has has{(bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0, (bits & 16) != 0};
+    std::string title = fmt::format("{} {} {}", has.dune ? "dune" : "x", has.messiah ? "messiah" : "x", has.herbert ? "herbert" : "x");
+    std::string id = fmt::format("{} {} {}", title, has.year ? 1965 : 2000, has.book ? "book" : "film");
+    helper.index(flatdoc("id", id, "title_un", title, "year_i", has.year ? 1965 : 2000, "kind_s", has.book ? "book" : "film"),
+                 bits == 31 ? UpdateMessage::COMMIT : UpdateMessage::NO_COMMIT);
+    docs[id] = has;
+  }
+  auto check = [&](std::string_view q, Operator op, int minMatch, bool (*wanted)(const Has&)) {
+    SCOPED_TRACE(fmt::format("{} min_match {}", q, minMatch));
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("main").topDocs("q");
+    std::string message;
+    EXPECT_TRUE(api::read_json(top.rawQuery(), fmt::format(R"({{"simple_query":{{"q":"{}","fields":["title_un"],"operator":"{}",
+        "min_match":{},"qualifiers":{{"year":{{"fields":["year_i"],"filter":true}},"kind":{{"fields":["kind_s"],"filter":true}}}}}}}})",
+        q, op == Operator::AND ? "and" : "or", minMatch), top.mr(), &message)) << message;
+    top.fields({"id"}).limit(-1);
+    req->execute();
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    std::set<std::string> found, want;
+    if (req->docList()->row_count > 0) {
+      for (auto id : std::get<api::ColStr>(req->docList()->columns.at("id").kind).v) found.emplace(id);
+    }
+    for (const auto& [id, has] : docs) {
+      if (wanted(has)) want.insert(id);
+    }
+    EXPECT_EQ(want, found);
+  };
+  // '+' under OR requires its operand, and the rest of the run only ranks.
+  check("+dune | year:1965 herbert", Operator::OR, 0, [](const Has& d) { return d.dune; });
+  check("year:1965 | +dune", Operator::OR, 0, [](const Has& d) { return d.dune; });
+  check("+year:1965 | dune herbert", Operator::OR, 0, [](const Has& d) { return d.year; });
+  check("+year:1965 | kind:book", Operator::OR, 0, [](const Has& d) { return d.year; });
+  check("+dune | year:1965 herbert", Operator::AND, 0, [](const Has& d) { return (d.dune || d.year) && d.herbert; });
+  // What only excludes values restricts as the values do.
+  check("dune (-kind:film)", Operator::OR, 0, [](const Has& d) { return d.dune && d.book; });
+  // A filter has no vote of its own, but it can give the one of its alternatives.
+  check("dune | messiah", Operator::OR, 2, [](const Has& d) { return d.dune && d.messiah; });
+  check("dune | year:1965 | messiah", Operator::OR, 2, [](const Has& d) { return d.dune || d.year || d.messiah; });
+  check("dune | year:1965 herbert", Operator::OR, 2, [](const Has& d) { return (d.dune || d.year) && d.herbert; });
+  check("dune | year:1965 messiah | kind:book", Operator::OR, 2,
+        [](const Has& d) { return (d.dune || d.year) && (d.messiah || d.book); });
+}
+
 TEST_F(SimpleQueryTest, warningsRideTheResponse) {
   auto req = localReq(helper.getSearchEngine());
   req->collection("main").topDocs("q")
@@ -242,18 +331,32 @@ TEST_F(SimpleQueryTest, minMatchOnRequiredTopLevelIsSilentlyInapplicable) {
   EXPECT_TRUE(req->respWarnings().empty());
 }
 
-TEST_F(SimpleQueryTest, allowedFieldsNarrows) {
-  auto req = localReq(helper.getSearchEngine());
-  auto& cur = req->collection("main").topDocs("q");
-  cur.simpleQuery("tag_s:scifi", {"title_un"}).fields({"id"}).limit(-1);
-  auto& sq = std::get<luxir::api::SimpleQuery>(cur.rawQuery().kind);
-  auto* allowed = build::allocArray(sq.allowed_fields, 1, cur.mr());
-  allowed[0] = build::arenaStr(cur.mr(), "title_un");
-  req->execute();
-  ASSERT_TRUE(req->ok()) << req->errorMsg();
-  // tag_s is queryable but narrowed away: literal text, declared
-  EXPECT_EQ(0u, req->getDocs().size());
-  EXPECT_TRUE(req->hasWarning("field_narrowed"));
+// A key path of a flattened field is a target of its own.
+TEST_F(SimpleQueryTest, keyPathsAsNames) {
+  SchemaBuilder schema;
+  schema.field("attrs").type = api::FieldDef::FieldClass::FLATTENED;
+  schema.set(helper.collection());
+  CollectionHelper::UpdateBuilder batch;
+  batch.addRaw([](api::Map& doc, std::pmr::memory_resource& mr) {
+    ASSERT_TRUE(api::read_json(doc, R"({"id":"a","attrs":{"color":"red","size":"L"}})", mr));
+  }).commit();
+  ASSERT_TRUE(helper.submit(batch).success);
+  auto found = [&](std::string_view q, std::string_view options) {
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("main").topDocs("q").countLimit();
+    EXPECT_TRUE(api::read_json(top.rawQuery(), fmt::format(R"({{"simple_query":{{"q":"{}","fields":["title_un"],{}}}}})", q, options), top.mr()));
+    req->execute();
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    return req->docList()->found.value_or(-1);
+  };
+  for (auto [q, one, whole, paths] : {std::tuple{"attrs.color:red", 1, 1, 1}, {"attrs.size:L", 0, 1, 1}, {"attrs:red", 0, 1, 0},
+                                      {"attrs.color:*", 1, 1, 1}, {"attrs.size:*", 0, 1, 1}, {"attrs:*", 0, 1, 0}}) {
+    EXPECT_EQ(one, found(q, R"("qualifiers":["attrs.color"])")) << q;
+    EXPECT_EQ(whole, found(q, R"("qualifiers":["attrs"])")) << q;
+    EXPECT_EQ(paths, found(q, R"("qualifiers":["attrs.*"])")) << q;
+    EXPECT_EQ(1, found(q, R"("qualifiers":["*"])")) << q;
+    EXPECT_EQ(0, found(q, R"("qualifiers":[])")) << q;
+  }
 }
 
 TEST_F(SimpleQueryTest, envelopeErrors) {

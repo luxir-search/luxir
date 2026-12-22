@@ -20,13 +20,14 @@ struct SimpleQueryOptions {
   // every name must resolve to a queryable field.  Scores of a field are
   // multiplied by its weight.
   std::span<const api::WeightedField> fields;
-  // Arm selection by FieldType; also answers which names field: syntax may
-  // target.  The schema snapshot is immutable for the request lifetime.
+  // Arm selection by FieldType.  The schema snapshot is immutable for the
+  // request lifetime.
   Schema* schema = nullptr;
-  // Narrows which queryable names field: syntax may reach (empty = all).
-  // A queryable name excluded by this list degrades to text WITH a warning;
-  // a name the schema cannot query is just text, silently.
-  std::span<const std::string_view> allowed_fields;
+  // The names field: syntax may target (empty = none); any other is just text,
+  // silently.  Those with fields are checked whether typed or not.  One without
+  // is a name of the schema or a pattern for them, and dead where the schema has
+  // no queryable field for what is typed.
+  api::map_view<std::string_view, api::Qualifier> qualifiers;
   // Clause juxtaposition AND multi-term combination within an analyzed token
   // (Lucene passes its default operator into per-token analysis the same
   // way).  Unset = OR.
@@ -49,9 +50,10 @@ struct SimpleQueryOptions {
 };
 
 // How deep the queries of a result can nest, whatever was typed.  A level of the
-// input is one BooleanQuery, or two where it combines runs of alternatives.  What
-// is typed at the innermost level can take four: a name that is text beside its
-// phrase, the fields, a weight, and the leaf.
+// input is one BooleanQuery, or two where it combines runs of alternatives.  A
+// filter among these takes a third, but the level it comes from then takes only
+// one.  What is typed at the innermost level can take four: a name that is text
+// beside its phrase, the fields, a weight, and the leaf.
 inline constexpr int SIMPLE_QUERY_NESTING = 2 * SIMPLE_QUERY_LEVELS + 4;
 
 struct SimpleQueryResult {
@@ -63,8 +65,8 @@ struct SimpleQueryResult {
 // Turns search box input into an api::Query subtree in `arena`.
 //
 // NEVER fails on the input: every q degrades to some query, a colon token
-// whose field name is not queryable is literal text, and degradations worth
-// declaring go on the warnings list.  Bad options do fail.
+// whose name is no qualifier is literal text, and degradations worth declaring
+// go on the warnings list.  Bad options do fail.
 //
 // SCHEMA-AWARE but ANALYZER-BLIND: FieldType selects the most natural arm for
 // each clause (a quoted value against an unanalyzed STRING/ID field is an

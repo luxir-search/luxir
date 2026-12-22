@@ -295,7 +295,10 @@ Anywhere a query goes, it can be a structured object or an expression string.
   a boolean disjunction. Duplicate queries contribute separately.
 - `simple_query`: a syntax for end-user input that never fails to parse (`+`/`-`, `|`,
   quoted phrases with `~N` slop, grouping, trailing-`*` prefix, `~N` fuzzy
-  terms, and `field:value` terms against an allowlist).
+  terms). Fields take weights. [Qualifiers](guide/query-reference.md#qualifiers)
+  allow `name:value` terms: listed fields, patterns such as `*_attr`, or names of
+  your own such as `year:1965`, which can search several fields or filter without
+  scoring.
 - `expr`, the [query language](guide/query-language.md) for developers: a
   bare string anywhere the JSON API takes a query. Fielded terms and phrases,
   AND/OR/NOT with real precedence, `+`/`-`, ranges (`year_i:[1960 TO 1970}`)

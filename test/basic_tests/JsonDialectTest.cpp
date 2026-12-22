@@ -966,6 +966,21 @@ TEST(JsonDialect, MultiMatchWeightedFields) {
   ASSERT_TRUE(P::read_json(simple, R"({"simple_query":{"q":"dune","fields":["title_t^2","body_t"]}})", mr));
   EXPECT_EQ(2.0f, std::get<P::SimpleQuery>(simple.kind).fields[0].weight);
   EXPECT_EQ("body_t", std::get<P::SimpleQuery>(simple.kind).fields[1].field);
+  ASSERT_TRUE(P::read_json(simple,
+      R"({"simple_query":{"qualifiers":{"t":{"fields":["title_t^2","body_t"]},"year":{"fields":["year_i"],"filter":true}}}})", mr));
+  std::string simpleJson;
+  ASSERT_TRUE(P::write_json(simple, simpleJson));
+  EXPECT_EQ(R"({"simple_query":{"qualifiers":{"t":{"fields":[{"field":"title_t","weight":2},{"field":"body_t"}]},"year":{"fields":[{"field":"year_i"}],"filter":true}}}})",
+            simpleJson);
+  // A list of names is an entry without settings for each.
+  ASSERT_TRUE(P::read_json(simple, R"({"simple_query":{"qualifiers":[ "title_t", "*_attr" ],"q":"dune"}})", mr));
+  ASSERT_TRUE(P::write_json(simple, simpleJson));
+  EXPECT_EQ(R"({"simple_query":{"q":"dune","qualifiers":{"title_t":{},"*_attr":{}}}})", simpleJson);
+  ASSERT_TRUE(P::read_json(simple, R"({"simple_query":{"qualifiers":[]}})", mr));
+  EXPECT_TRUE(std::get<P::SimpleQuery>(simple.kind).qualifiers.empty());
+  for (auto list : {R"([1])", R"(["a")", R"(["a",])", R"("a")", R"([{"a":{}}])", "[\"\xff\"]"}) {
+    EXPECT_FALSE(P::read_json(simple, std::format(R"({{"simple_query":{{"qualifiers":{}}}}})", list), mr)) << list;
+  }
 
   P::WeightedField root;
   ASSERT_TRUE(P::read_json(root, R"("title_t^2")", mr));

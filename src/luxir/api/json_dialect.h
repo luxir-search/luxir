@@ -48,8 +48,9 @@
 //   plugin field type, with an optional "params" sibling: {"type": "pair",
 //   "params": {...}} == {"plugin_type": {"name": "pair", "params": {...}}},
 //   which is what writes produce.
-// - FieldVariants and NormalizerDef flatten their presence wrappers to a plain
-//   label map and filter array. Empty containers retain presence on the wire.
+// - FieldVariants and NormalizerDef flatten their presence wrappers to a
+//   plain label map and filter array. Empty containers retain presence on
+//   the wire.
 // - AnalyzerComponent (an AnalyzerDef tokenizer or filter) reads accept a bare
 //   STRING as name-only sugar: "lowercase" == {"name": "lowercase"}. Unlike the
 //   other sugars, writes use the bare string whenever params is empty, so the
@@ -64,6 +65,9 @@
 //   Writes stay canonical with `expr` because sort expressions are the underlying API.
 // - WeightedField reads a canonical object or a bare STRING, "name" or
 //   "name^weight". Writes stay canonical with field and optional weight.
+// - SimpleQuery.qualifiers also reads as an array of names, each an entry
+//   without settings: ["title_t", "*_attr"] == {"title_t": {}, "*_attr": {}}.
+//   Writes stay canonical (the object form).
 // - A Query or SearchOp arm key that names a registered plugin query type or
 //   operation (api/PluginArms.h) reads as the plugin arm: {"<name>": {...}} ==
 //   {"plugin": {"name": "<name>", "params": {...}}}, and for an operation the
@@ -829,6 +833,28 @@ void readSortList(auto &sort, auto &ctx, auto &it, auto &end) {
   sort.resize(n + 1);
   util::from_json<O>(sort[n], ctx, it, end);
 }
+
+// ----- SimpleQuery.qualifiers: also a list of names, entries without settings -----
+template <>
+struct from<JSON, ::hpp_proto::optional_ref<
+    luxir::api::map_view<std::string_view, luxir::api::Qualifier>, std::monostate{}>> {
+  template <auto Opts>
+  static void op(auto &&value, hpp_proto::concepts::is_non_owning_context auto &ctx, auto &it, auto &end) {
+    if (util::parse_null<Opts>(value, ctx, it, end)) return;
+    static constexpr auto O = ws_handled<Opts>();
+    decltype(auto) entries = ::hpp_proto::detail::as_modifiable(ctx, *value);
+    if ((char)*it != '[') {
+      util::parse_repeated<O>(true, entries, ctx, it, end);
+      return;
+    }
+    std::span<const std::string_view> listed;
+    decltype(auto) names = ::hpp_proto::detail::as_modifiable(ctx, listed);
+    util::parse_repeated<O>(false, names, ctx, it, end);
+    std::size_t at = entries.size();
+    entries.resize(at + names.size());
+    for (std::string_view name : names) entries[at++].first = name;
+  }
+};
 
 template <>
 struct from<JSON, luxir::api::FieldVariants> {

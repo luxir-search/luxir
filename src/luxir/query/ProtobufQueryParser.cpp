@@ -488,13 +488,12 @@ luxir::Query* ProtobufQueryParser::parseSimpleQuery(
 
   // The parser is schema-aware (arm selection by FieldType; analysis still
   // happens at build) and applies min_match itself, where user clauses are
-  // distinguishable from per-field expansion.  allowed_fields only narrows;
-  // entries the schema cannot query are dead.
+  // distinguishable from per-field expansion.
   SimpleQueryOptions options(context.coerceContext);
   options.fields = sq.fields;
   options.schema = &schema;
   options.fieldResolver = &context.fields;
-  options.allowed_fields = sq.allowed_fields;
+  options.qualifiers = sq.qualifiers;
   options.operator_ = sq.operator_;
   options.min_match = sq.min_match;
   queryAnalyzer(sq.analyzer);  // an unknown name is an error even with no TEXT clause

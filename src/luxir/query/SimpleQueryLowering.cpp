@@ -6,12 +6,17 @@
 #include <algorithm>
 #include <cassert>
 #include <optional>
+#include <ranges>
+#include <tuple>
 #include <utility>
 #include <vector>
 
+#include <boost/container/small_vector.hpp>
+#include <boost/unordered/unordered_flat_map.hpp>
 #include <fmt/format.h>
 
 #include "luxir/api/build.h"
+#include "luxir/schema/FieldPattern.h"
 #include "luxir/util/ApiError.h"
 
 namespace luxir {
@@ -24,22 +29,43 @@ class SimpleQueryLowering {
 
   using Field = ResolvedWeightedField;
 
+  // What a typed name searches.
+  struct Binding {
+    std::string_view name;
+    std::span<const Field> fields;
+    bool filter = false;  // an exact value of any of them, which only restricts
+  };
+
+  struct Lowered {
+    const api::Query* q;  // null says nothing
+    bool filter = false;  // nothing in it scores: the parentheses of (year:1965) add nothing
+  };
+
+  // A unit of one level that is no exclusion.
+  struct Operand {
+    const api::Query* q;
+    bool filter = false;
+    bool plus = false;         // '+' before it
+    bool alternative = false;  // to the operand before it
+  };
+
+  // One clause list as it is typed: the top level or one group.  Exclusions
+  // stand apart, so that alternatives are neighbors even with an exclusion
+  // typed between them.
+  struct Level {
+    boost::container::small_vector<Operand, 8> operands{};
+    boost::container::small_vector<Lowered, 4> exclusions{};
+    bool reaches = false;  // a '|' here would lead back to the last operand
+    bool pipe = false;     // a '|' that does stands before the next unit
+    bool tied = false;     // the last operand is the phrase after a name that is text
+  };
+
+  using Entry = std::pair<std::string_view, api::Qualifier>;
+
   struct Clause {
     const api::Query* q;
     bool required;
-    bool explicitRequired = false;
-    bool alternative = false;  // to the clause before it
-  };
-
-  // One clause list under construction (the top level or one group), collapsed
-  // into a single BooleanQuery.  Exclusions stand apart, so that alternatives
-  // are neighbors even with an exclusion typed between them.
-  struct Level {
-    std::vector<Clause> clauses;  // in input order
-    std::vector<const api::Query*> exclusions;
-    bool reaches = false;  // a '|' here would lead back to the last clause
-    bool pipe = false;     // a '|' that does stands before the next unit
-    bool split = false;    // the last two clauses are one unit
+    bool plus = false;
   };
 
   const SimpleQueryOptions& opts;
@@ -48,6 +74,10 @@ class SimpleQueryLowering {
   bool defaultAnd;
   api::build::SpanBuilder<api::Warning> warnings;
   std::vector<Field> expFields;  // what bare clauses expand over
+  boost::unordered_flat_map<std::string, Binding> ownNames;  // by the name in small letters
+  // The qualifiers without fields, in the order in which they are asked: names
+  // before patterns, the longest first, and then in byte order.
+  std::vector<const Entry*> schemaNames;
 
 public:
   SimpleQueryLowering(const SimpleQueryOptions& opts, std::pmr::memory_resource& arena)
@@ -56,7 +86,48 @@ public:
     assert(!opts.fields.empty());
     assert(opts.schema != nullptr);
     if (!opts.fieldResolver) localFields.emplace(*opts.schema);
-    expFields = resolveWeightedFields(opts.fields, "simple_query", [&](std::string_view f, auto&& add) {
+    expFields = textFields(opts.fields);
+    for (const Entry& entry : opts.qualifiers) {
+      const auto& [name, qualifier] = entry;
+      try {
+        if (qualifier.fields.empty()) {
+          schemaNames.push_back(&entry);
+          continue;
+        }
+        Binding& binding = ownNames[smallLetters(name)];
+        if (!binding.name.empty() && binding.name != name) {
+          throw std::runtime_error(fmt::format("is the same name as '{}', which differs only in case", binding.name));
+        }
+        binding = bind(name, qualifier);
+      } catch (const RequestError& e) {
+        throw RequestError(fmt::format("simple_query qualifier '{}': {}", name, e.what()), e.code);
+      } catch (const std::runtime_error& e) {
+        throw std::runtime_error(fmt::format("simple_query qualifier '{}': {}", name, e.what()));
+      }
+    }
+    std::ranges::sort(schemaNames, {}, [&](const Entry* e) {
+      return std::tuple(e->first.contains('*'), -(int64_t)e->first.size(), e->first,
+                        -(e - opts.qualifiers.data()));  // of a name given twice the last one counts
+    });
+  }
+
+  SimpleQueryResult run(std::string_view q) {
+    auto isField = [&](std::string_view name) { return this->isField(name); };
+    auto input = parseSimpleQueryInput(q, {isField}, arena);
+    // min_match applies over the top-level USER clauses (never to a leaf's
+    // per-field expansion, which is also a BooleanQuery - the shapes are
+    // indistinguishable downstream, so the decision lives here).
+    auto [root, filter] = lower(input.units, opts.min_match);
+    if (filter) root = withoutScore(root);
+    return {root, warnings.finish()};
+  }
+
+private:
+  // ---- request settings ----
+
+  // The fields of a list that free text expands over.
+  std::vector<Field> textFields(std::span<const api::WeightedField> requested) {
+    return resolveWeightedFields(requested, "simple_query", [&](std::string_view f, auto&& add) {
       const ResolvedFieldHandle* target;
       try {
         target = &resolver().resolve(f, OpClass::SEARCH);
@@ -74,21 +145,43 @@ public:
     });
   }
 
-  SimpleQueryResult run(std::string_view q) {
-    auto isField = [&](std::string_view name) { return this->isField(name); };
-    auto input = parseSimpleQueryInput(q, {isField}, arena);
-    // min_match applies over the top-level USER clauses (never to a leaf's
-    // per-field expansion, which is also a BooleanQuery - the shapes are
-    // indistinguishable downstream, so the decision lives here).
-    const api::Query* root = lower(input.units, opts.min_match);
-    return {root, warnings.finish()};
+  Binding bind(std::string_view name, const api::Qualifier& qualifier) {
+    if (!typeableName(name)) {
+      throw std::runtime_error("a name with 'fields' must not be empty, start with '+', '-' or '|', or "
+                               "contain a space, '*', ':', '\"', '(', ')' or '\\'");
+    }
+    return {name, list(qualifier.filter ? filterFields(qualifier.fields) : textFields(qualifier.fields)), qualifier.filter};
   }
 
-private:
+  // The fields of a list that hold the exact value of a filter.
+  std::vector<Field> filterFields(std::span<const api::WeightedField> requested) {
+    std::vector<Field> fields;
+    for (const auto& f : requested) {
+      if (f.weight) {
+        throw std::runtime_error(fmt::format("field '{}' has a weight, but a filter adds no score", f.field));
+      }
+      const auto& target = resolver().resolve(f.field, OpClass::SEARCH);
+      if (!termQueryable(*target.fieldType) && !columnMatchQueryable(*target.fieldType)) {
+        throw std::runtime_error(fmt::format("'filter' field '{}' cannot be matched by value", f.field));
+      }
+      bool again = std::ranges::any_of(fields, [&](const Field& other) {
+        return other.target->physicalName == target.physicalName && keyPath(*other.target) == keyPath(target);
+      });
+      if (!again) fields.push_back({f.field, &target});
+    }
+    return fields;
+  }
+
+  std::span<const Field> list(const std::vector<Field>& fields) {
+    std::span<const Field> out;
+    std::ranges::copy(fields, api::build::allocArray(out, fields.size(), arena));
+    return out;
+  }
+
   // ---- clause structure ----
 
-  // A range of units as one query, or null without any clause.
-  const api::Query* lower(std::span<const Unit> units, int32_t minMatch) {
+  // A range of units as one query.
+  Lowered lower(std::span<const Unit> units, int32_t minMatch) {
     Level level;
     for (size_t i = 0; i < units.size(); i++) {
       const Unit& unit = units[i];
@@ -100,73 +193,114 @@ private:
           warn("depth_clamped",
                "parenthesis nesting exceeds the supported depth; deeper parentheses are ignored");
           break;
-        case Kind::GROUP:
+        case Kind::GROUP: {
           add(level, unit.sign, lower(units.subspan(i + 1, unit.members), 0));
           i += unit.members;
           break;
-        case Kind::ALL: add(level, unit.sign, matchAll()); break;
+        }
+        case Kind::ALL: add(level, unit.sign, {matchAll()}); break;
         case Kind::PHRASE: addPhrase(level, unit); break;
         case Kind::WORD: case Kind::PREFIX: case Kind::FUZZY:
-          add(level, unit.sign, word(unit));
+          addWord(level, unit);
           break;
       }
     }
-    if (defaultAnd) requireAlternatives(level.clauses);
-    return collapse(level.clauses, level.exclusions, minMatch);
+    return finish(level, minMatch);
   }
 
-  // Whether the next clause is an alternative to the last one.  Only under AND:
-  // the clauses of an OR level are alternatives as they are.
-  bool joins(const Level& level) const { return defaultAnd && level.pipe; }
-
-  // Add a unit as a clause.  '-' always excludes.  Any other clause is required
-  // under AND, and only with a '+' under OR.  '|' binds tighter than the space:
-  // under AND it joins the two units beside it into alternatives, whatever
-  // their '+'.  An exclusion is no alternative, but '|' on both sides of it
-  // reaches through: `a | -b | c` is a or c, without b.  A null query (empty
-  // group or phrase) just consumes the sign and the '|'.
-  void add(Level& level, Sign sign, const api::Query* q) {
-    bool alternative = joins(level);
+  // Add a unit to its level.  '-' always excludes.  An exclusion is no
+  // alternative, but '|' on both sides of it reaches through: `a | -b | c` is
+  // a or c, without b.  A null query (empty group or phrase) just consumes the
+  // sign and the '|'.
+  void add(Level& level, Sign sign, Lowered unit) {
     bool pipe = std::exchange(level.pipe, false);
-    if (q == nullptr) return;
+    if (unit.q == nullptr) return;
     if (sign == Sign::PROHIBITED) {
-      level.exclusions.push_back(q);
+      level.exclusions.push_back(unit);
       level.reaches = pipe;
       return;
     }
-    bool plus = sign == Sign::REQUIRED;
-    if (alternative) {
-      if (level.split) {
-        const api::Query* unit = collapse(std::span(level.clauses).last(2), {}, 0);
-        level.clauses.pop_back();
-        level.clauses.back() = {unit, true};
-      }
-      level.clauses.back().required = false;
+    if (std::exchange(level.tied, false) && pipe) {
+      Operand phrase = level.operands.back();
+      level.operands.pop_back();
+      Operand& name = level.operands.back();
+      Lowered one = both({name.q, name.filter}, {phrase.q, phrase.filter});
+      name.q = one.q;
+      name.filter = one.filter;
     }
-    level.clauses.push_back({q, !alternative && (defaultAnd || plus), plus, alternative});
+    level.operands.push_back({unit.q, unit.filter, sign == Sign::REQUIRED, pipe});
     level.reaches = true;
-    level.split = false;
   }
 
-  // Under AND a run of alternatives is required like any other unit: `a | b c`
-  // is (a or b) and c.  A run that is all the level asks for needs no group of
-  // its own: its members stay the level's optional clauses.
-  void requireAlternatives(std::vector<Clause>& clauses) {
-    if (std::ranges::count(clauses, false, &Clause::alternative) < 2) return;
-    size_t kept = 0;
-    for (size_t i = 0, next; i < clauses.size(); i = next) {
-      for (next = i + 1; next < clauses.size() && clauses[next].alternative;) next++;
-      clauses[kept++] = next == i + 1 ? clauses[i]
-          : Clause{collapse(std::span(clauses).subspan(i, next - i), {}, 0), true};
+  // Two units as if in parentheses.
+  Lowered both(Lowered a, Lowered b) {
+    Level level;
+    add(level, Sign::NONE, a);
+    add(level, Sign::NONE, b);
+    return finish(level, 0);
+  }
+
+  // The query a level asks for.  '|' binds tighter than the space: under AND a
+  // run of operands joined by it is one required clause, whatever their '+'.
+  // Under OR the operands are alternatives as they are, and a '+' takes its
+  // operand out as a required clause.  That satisfies the run: the others stay
+  // optional, and a filter among them says nothing.
+  //
+  // A filter restricts its level, under OR too, and so does a group that only
+  // excludes, if a filter is among what it does.  Alternatives that are all
+  // filters are one filter.  Beside any other alternative a filter adds no
+  // score, and the run is a single clause under OR as well: min_match counts
+  // what is searched for, so a filter has no vote of its own.
+  Lowered finish(Level& level, int32_t minMatch) {
+    boost::container::small_vector<Clause, 8> clauses;
+    boost::container::small_vector<const api::Query*, 4> filters;
+    auto eachRun = [&](auto&& f) {
+      std::span<Operand> operands = level.operands;
+      for (size_t i = 0, next; i < operands.size(); i = next) {
+        for (next = i + 1; next < operands.size() && operands[next].alternative;) next++;
+        f(operands.subspan(i, next - i));
+      }
+    };
+    size_t searching = 0;  // runs that are not only filters
+    eachRun([&](auto run) { searching += !std::ranges::all_of(run, &Operand::filter); });
+    eachRun([&](std::span<Operand> run) {
+      bool onlyFilters = std::ranges::all_of(run, &Operand::filter);
+      bool mixed = !onlyFilters && std::ranges::any_of(run, &Operand::filter);
+      bool satisfied = !defaultAnd && std::ranges::any_of(run, &Operand::plus);
+      if (onlyFilters && !satisfied) {
+        filters.push_back(anyOf(run));
+        return;
+      }
+      if (mixed) {
+        for (Operand& o : run) {
+          if (o.filter) o.q = withoutScore(o.q);
+        }
+      }
+      // Alternatives that are all a level asks for need no group of their own.
+      bool group = !satisfied && (mixed || (defaultAnd && run.size() > 1));
+      if (group && searching > 1) {
+        clauses.push_back({anyOf(run), defaultAnd});
+        return;
+      }
+      if (group && mixed) minMatch = 0;
+      for (const Operand& o : run) {
+        if (satisfied && o.filter && !o.plus) continue;
+        if (onlyFilters) filters.push_back(o.q);
+        else clauses.push_back({o.q, !group && (defaultAnd || o.plus), o.plus});
+      }
+    });
+    if (clauses.empty() && filters.empty() && std::ranges::any_of(level.exclusions, &Lowered::filter)) {
+      filters.push_back(matchAll());
     }
-    clauses.resize(kept);
+    return {collapse(clauses, filters, level.exclusions, minMatch), clauses.empty() && !filters.empty()};
   }
 
   // Materialize a clause list into a single node: one optional clause is
   // returned unwrapped; a required clause retains its observable occurrence.
   // A level with only exclusions gets a match-all requirement so `-foo` means
   // "everything except foo" in the canonical parser output. The engine also
-  // supplies this complement for raw pure-negative BooleanQuery trees.
+  // supplies this complement for raw pure-negative BooleanQuery trees. Beside a
+  // filter, optional clauses would only rank, so one of them has to match.
   //
   // minMatch binds only to an optional-only level.  That is this query's own
   // rule: the engine takes a minimum beside required clauses too, but there it
@@ -176,10 +310,12 @@ private:
   // inapplicable, because whether it applies is contingent on what the end user
   // typed and a query writer should not have to know user input to author a
   // warning-free query.
-  const api::Query* collapse(std::span<const Clause> clauses,
-                             std::span<const api::Query* const> exclusions, int32_t minMatch) {
-    if (clauses.empty() && exclusions.empty()) return nullptr;
-    if (clauses.size() == 1 && exclusions.empty() && !clauses[0].explicitRequired) return clauses[0].q;
+  const api::Query* collapse(std::span<const Clause> clauses, std::span<const api::Query* const> filters,
+                             std::span<const Lowered> exclusions, int32_t minMatch) {
+    size_t total = clauses.size() + filters.size() + exclusions.size();
+    if (total == 0) return nullptr;
+    if (total == 1 && clauses.size() == 1 && !clauses[0].plus) return clauses[0].q;
+    if (total == 1 && filters.size() == 1) return filters[0];
     api::BooleanQuery bq;
     auto bucket = [&](bool required, std::span<const api::Query>& out) {
       auto* clause = api::build::allocArray(
@@ -190,100 +326,118 @@ private:
     };
     bucket(true, bq.required);
     bucket(false, bq.optional);
+    auto* filter = api::build::allocArray(bq.filter, filters.size(), arena);
+    for (const api::Query* q : filters) *filter++ = *q;
     auto* excluded = api::build::allocArray(bq.prohibited, exclusions.size(), arena);
-    for (const api::Query* q : exclusions) *excluded++ = *q;
-    if (clauses.empty()) bq.required = {matchAll(), 1};  // required and positionally non-scoring
-    if (bq.required.empty()) bq.min_match = minMatch;  // the engine clamps to the count
+    for (const Lowered& l : exclusions) *excluded++ = *l.q;
+    if (total == exclusions.size()) bq.required = {matchAll(), 1};  // required and positionally non-scoring
+    if (bq.required.empty() && !bq.optional.empty()) {
+      bq.min_match = filters.empty() ? minMatch : std::max(minMatch, 1);  // the engine clamps to the count
+    }
+    return node(bq);
+  }
+
+  const api::Query* anyOf(std::span<const Operand> operands) {
+    if (operands.size() == 1) return operands[0].q;
+    api::BooleanQuery bq;
+    auto* clause = api::build::allocArray(bq.optional, operands.size(), arena);
+    for (const Operand& o : operands) *clause++ = *o.q;
+    return node(bq);
+  }
+
+  // Only a filter list keeps a clause from scoring.
+  const api::Query* withoutScore(const api::Query* q) {
+    const auto* boolean = std::get_if<api::BooleanQuery>(&q->kind);
+    if (boolean && !boolean->filter.empty() && boolean->required.empty() && boolean->optional.empty()) return q;
+    api::BooleanQuery bq;
+    bq.filter = {q, 1};
     return node(bq);
   }
 
   // ---- units ----
 
   void addPhrase(Level& level, const Unit& unit) {
-    std::optional<Field> field;
-    if (!unit.head.empty()) field = searchField(unit.name());
+    std::optional<Binding> binding;
+    if (!unit.head.empty()) binding = bindingOf(unit.name());
     if (unit.slopSuffix == Unit::Slop::MALFORMED) {
       warn("phrase_slop_malformed", "malformed phrase slop suffix consumed; exact slop 0 is used");
     } else if (unit.slopSuffix == Unit::Slop::CLAMPED) {
       warn("phrase_slop_clamped", "phrase slop overflow clamped to INT_MAX");
     }
-    if (field && !unit.text.empty() && !takesValue(*field, unit.text)) field.reset();
-    if (unit.head.empty() || field) {
-      add(level, unit.sign, unit.text.empty() ? nullptr : phrase(over(field), unit));
+    if (binding && !unit.text.empty() && !takesValue(*binding, unit)) binding.reset();
+    if (unit.head.empty() || binding) {
+      add(level, unit.sign, {unit.text.empty() ? nullptr : phrase(over(binding), unit), isFilter(binding)});
       return;
     }
     // The head is not a field for this value: it stays literal text, and the
     // quoted value is an unfielded phrase (site:"foo bar" from a search box
-    // keeps its phrase-ness).
-    const api::Query* head = match(expFields, unit.head);
-    if (unit.text.empty()) {
-      add(level, unit.sign, head);
-      return;
-    }
-    const api::Query* quoted = phrase(expFields, unit);
-    if (unit.sign != Sign::PROHIBITED && joins(level)) {
-      Clause both[] = {{head, true}, {quoted, true}};
-      add(level, unit.sign, collapse(both, {}, 0));
+    // keeps its phrase-ness).  They are two clauses, but under AND they are one
+    // alternative beside '|'.
+    Lowered head{match(expFields, unit.head, opts.operator_)};
+    Lowered quote{unit.text.empty() ? nullptr : phrase(expFields, unit)};
+    bool joins = defaultAnd && unit.sign != Sign::PROHIBITED;
+    if (joins && level.pipe) {
+      add(level, unit.sign, both(head, quote));
       return;
     }
     add(level, unit.sign, head);
-    add(level, Sign::NONE, quoted);
-    level.split = unit.sign != Sign::PROHIBITED;
+    add(level, Sign::NONE, quote);
+    level.tied = joins && quote.q != nullptr;
   }
 
-  const api::Query* word(const Unit& unit) {
-    // Without its quote name:"foo reads as name:foo, but the name was judged,
-    // and a narrowed one declared, when the quote was found.
-    if (unit.quoteDropped) searchField(unit.name());
-
-    // A head that is not a queryable/allowed field leaves the whole token as
-    // literal text, and so does a missing value, except in name:* (has a value).
-    // '*' and '~' that the field cannot read are text too.
-    std::optional<Field> field;
+  void addWord(Level& level, const Unit& unit) {
+    // A head that searches nothing leaves the whole token as literal text, and so
+    // does a missing value, except in name:* (has a value).  '*' and '~' that the
+    // field cannot read are text too.
+    std::optional<Binding> binding;
     Kind kind = unit.kind;
     std::string_view text = unit.token;
     if (!unit.head.empty() && !unit.text.empty()) {
-      field = searchField(unit.name());
-      if (field && exactOnly(field->type()) && kind != Kind::WORD) {
+      binding = bindingOf(unit.name());
+      if (binding && exactOnly(*binding) && kind != Kind::WORD) {
         warn("numeric_field_syntax",
              fmt::format("field '{0}' requires exact-match syntax; wildcard '*' and fuzzy '~' do not "
-                         "apply - use {0}:value for an exact match", field->name));
-        field.reset();
+                         "apply - use {0}:value for an exact match", unit.name()));
+        binding.reset();
         kind = Kind::WORD;
         text = api::build::arenaStr(arena, fmt::format("{}{}", text, unit.suffix));
       }
-      if (field && !takesValue(*field, unit.text)) field.reset();
-    } else if (!unit.head.empty() && unit.kind == Kind::PREFIX && existsField(unit.name())) {
-      api::ExistsQuery exists;
-      exists.field = unit.name();
-      return node(exists);
+      if (binding && !takesValue(*binding, unit)) binding.reset();
+    } else if (!unit.head.empty() && unit.kind == Kind::PREFIX) {
+      if (Lowered exists = hasValue(unit.name()); exists.q != nullptr) {
+        add(level, unit.sign, exists);
+        return;
+      }
     }
 
-    if (field) text = unit.text;
+    if (binding) text = unit.text;
     std::optional<int32_t> edits = unit.edits;
     if (kind == Kind::FUZZY && edits > 2) {
       warn("fuzzy_clamped",
            fmt::format("fuzzy edit distance {} clamped to the supported maximum of 2", *edits));
       edits = 2;
     }
+    const api::Query* q;
     if (kind == Kind::PREFIX) {
-      return perField(over(field), [&](const Field& f) {
+      q = perField(over(binding), text, [&](const Field& f) {
         api::PrefixQuery prefix;
         prefix.field = f.name;
         prefix.prefix = text;
         return prefix;
       });
-    }
-    if (kind == Kind::FUZZY && edits != 0) {  // foo~0 is a plain word
-      return perField(over(field), [&](const Field& f) {
+    } else if (kind == Kind::FUZZY && edits != 0) {  // foo~0 is a plain word
+      q = perField(over(binding), text, [&](const Field& f) {
         api::FuzzyQuery fuzzy;
         fuzzy.field = f.name;
         fuzzy.term = text;
         fuzzy.max_edits = edits;  // unset = AUTO by term length
         return fuzzy;
       });
+    } else {
+      // a filter is one exact value, however many terms analysis makes of it
+      q = match(over(binding), text, isFilter(binding) ? api::Match_::Operator::AND : opts.operator_);
     }
-    return match(over(field), text);
+    add(level, unit.sign, {q, isFilter(binding)});
   }
 
   // Quoted text takes the natural arm per field type: a positional
@@ -291,7 +445,7 @@ private:
   // text is one exact term, so it is a plain Match.
   const api::Query* phrase(std::span<const Field> fields, const Unit& unit) {
     const api::Val* val = nullptr;
-    return perField(fields, [&](const Field& f) -> api::Query {
+    return perField(fields, unit.text, [&](const Field& f) -> api::Query {
       if (f.type().type() == FieldType::Type::TEXT) {
         api::PhraseQuery phrase;
         phrase.field = f.name;
@@ -306,23 +460,23 @@ private:
                          "the quoted value remains an exact match", f.name));
       }
       if (val == nullptr) val = value(unit.text);
-      return asQuery(matchLeaf(f, val));
+      return asQuery(matchLeaf(f, val, opts.operator_));
     });
   }
 
-  const api::Query* match(std::span<const Field> fields, std::string_view text) {
+  const api::Query* match(std::span<const Field> fields, std::string_view text, api::Match_::Operator op) {
     const api::Val* val = value(text);
-    return perField(fields, [&](const Field& f) { return matchLeaf(f, val); });
+    return perField(fields, text, [&](const Field& f) { return matchLeaf(f, val, op); });
   }
 
-  api::Match matchLeaf(const Field& field, const api::Val* val) {
+  api::Match matchLeaf(const Field& field, const api::Val* val, api::Match_::Operator op) {
     api::Match match;
     match.field = field.name;
     match.val = val;
     // the operator shapes analyzed multi-term combination; unanalyzed
     // STRING/ID matches are single terms, so it would be echo noise there
     if (field.type().type() == FieldType::Type::TEXT) {
-      match.operator_ = opts.operator_;
+      match.operator_ = op;
       match.analyzer = opts.analyzer;
     }
     return match;
@@ -334,7 +488,7 @@ private:
   // directly; several emit a Boolean optional group (scores sum across fields;
   // a max-scoring dismax alternative is a future engine question).
   template <typename Make>
-  const api::Query* perField(std::span<const Field> fields, Make&& make) {
+  const api::Query* perField(std::span<const Field> fields, std::string_view text, Make&& make) {
     auto weighted = [&](const Field& f) {
       api::Query leaf = asQuery(make(f));
       if (f.weight == 1.0f) return leaf;
@@ -343,16 +497,21 @@ private:
       boost.boost = f.weight;
       return asQuery(boost);
     };
-    if (fields.size() == 1) return node(weighted(fields[0]));
+    boost::container::small_vector<api::Query, 8> leaves;
+    for (const Field& f : fields) {
+      if (takes(f, text)) leaves.push_back(weighted(f));
+    }
+    if (leaves.size() == 1) return node(leaves[0]);
     api::BooleanQuery bq;
-    auto* leaf = api::build::allocArray(bq.optional, fields.size(), arena);
-    for (const Field& f : fields) *leaf++ = weighted(f);
+    std::ranges::copy(leaves, api::build::allocArray(bq.optional, leaves.size(), arena));
     return node(bq);
   }
 
-  std::span<const Field> over(const std::optional<Field>& field) const {
-    return field ? std::span<const Field>(&*field, 1) : std::span<const Field>(expFields);
+  std::span<const Field> over(const std::optional<Binding>& binding) const {
+    return binding ? binding->fields : std::span<const Field>(expFields);
   }
+
+  static bool isFilter(const std::optional<Binding>& binding) { return binding && binding->filter; }
 
   static api::Query asQuery(api::Query q) { return q; }
   template <typename Arm>
@@ -405,54 +564,125 @@ private:
         ? target : nullptr;
   }
 
-  bool isAllowed(const ResolvedFieldHandle& target) {
-    if (opts.allowed_fields.empty()) return true;
-    for (auto name : opts.allowed_fields) {
-      // The list describes SEARCH targets; existence does not widen the grant.
-      auto* allowed = fieldFor(name, OpClass::SEARCH);
-      if (allowed && allowed->physicalName == target.physicalName) return true;
+  // The key path that a name leads to in a flattened field, empty for the field
+  // itself, which every one of its key paths is a part of.
+  static std::string_view keyPath(const ResolvedFieldHandle& target) { return target.flatPrefix.c_str(); }
+
+  // Phone keyboards write the first letter large.
+  static std::string smallLetters(std::string_view name) {
+    std::string small(name);
+    for (char& c : small) {
+      if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
     }
-    return false;
+    return small;
   }
 
-  // What searchField() will answer.  Declaring or throwing is left to it, so
-  // that both happen in input order.
+  // What bindingOf() will answer.  Throwing is left to it, so that it happens in
+  // input order.
   bool isField(std::string_view name) {
     try {
-      auto* target = queryableFor(name);
-      return target && isAllowed(*target);
+      return bindingOf(name).has_value();
     } catch (const RequestError&) {
       return false;
     }
   }
 
-  // The queryable field for a head, or nothing (degrade to text).
-  std::optional<Field> searchField(std::string_view name) {
+  const Binding* ownName(std::string_view name) {
+    auto own = ownNames.find(smallLetters(name));
+    return own == ownNames.end() ? nullptr : &own->second;
+  }
+
+  // The qualifier without fields that lets a name stand for a field of the
+  // schema, or null.  A flattened field brings its key paths along.  Patterns
+  // follow FieldPattern.h: engine names, __self and hidden outputs have to be
+  // written out, and variants take a pattern with "__".
+  const api::Qualifier* schemaName(std::string_view name, const ResolvedFieldHandle* target) {
+    std::string_view path = target ? keyPath(*target) : std::string_view{};
+    std::string_view field = path.empty() ? name : name.substr(0, name.size() - path.size() - 1);
+    bool variant = field.contains("__");
+    bool writtenOut = name.starts_with('_')
+        || (variant && target && (target->role == FieldRole::PRIMARY || target->fieldType->hiddenOutput()));
+    for (const Entry* entry : schemaNames) {
+      std::string_view listed = entry->first;
+      bool found = listed.contains('*')
+          ? !writtenOut && (!variant || listed.contains("__")) && globMatch(listed, name)
+          : listed == name || listed == field;
+      if (found) return &entry->second;
+    }
+    return nullptr;
+  }
+
+  // What a head searches, or nothing (degrade to text): one of the request's
+  // own names, or a queryable field that it lets be typed.
+  std::optional<Binding> bindingOf(std::string_view name) {
+    if (const Binding* own = ownName(name)) return *own;
+    if (schemaNames.empty()) return std::nullopt;
     auto* target = queryableFor(name);
-    if (!target || narrowed(name, *target)) return std::nullopt;
-    return Field{name, target};
+    auto* qualifier = target ? schemaName(name, target) : nullptr;
+    if (!qualifier) return std::nullopt;
+    return Binding{name, list({{name, target}}), qualifier->filter};
   }
 
-  bool existsField(std::string_view name) {
+  // name:* as a query, or null (degrade to text).
+  Lowered hasValue(std::string_view name) {
+    if (const Binding* own = ownName(name)) return hasValue(name, *own);
+    if (schemaNames.empty()) return {nullptr};
     auto* target = fieldFor(name, OpClass::EXISTS);
+    auto* qualifier = schemaName(name, target);
+    if (!qualifier) return {nullptr};
     if (!target) {
-      warn("exists_field_unknown",
-           fmt::format("field '{}' is unknown; field:* was treated as text", name));
-      return false;
+      warnUnknown(name);
+      return {nullptr};
     }
-    if (!target->fieldType->indexed() && !target->fieldType->hasColumn()) {
-      warn("exists_field_unqueryable",
-           fmt::format("field '{}' is neither indexed nor column-stored; field:* was treated as text", name));
-      return false;
+    if (!recordsPresence(*target)) {
+      warnPresence(name);
+      return {nullptr};
     }
-    return !narrowed(name, *target);
+    return {exists(name), qualifier->filter};
   }
 
-  bool narrowed(std::string_view name, const ResolvedFieldHandle& target) {
-    if (isAllowed(target)) return false;
-    warn("field_narrowed",
-         fmt::format("field '{}' is outside this request's allowed_fields; treated as text", name));
-    return true;
+  Lowered hasValue(std::string_view name, const Binding& own) {
+    // Which fields a name leads to is a question of its own here: it can be
+    // another field that is searched.
+    std::vector<std::pair<std::string_view, std::string_view>> seen;
+    std::vector<Operand> any;
+    auto add = [&](std::string_view field) {
+      auto* target = fieldFor(field, OpClass::EXISTS);
+      if (!target || !recordsPresence(*target)) return;
+      std::pair<std::string_view, std::string_view> place{target->physicalName, keyPath(*target)};
+      if (std::ranges::contains(seen, place)) return;
+      seen.push_back(place);
+      any.push_back({exists(field)});
+    };
+    for (const auto& f : opts.qualifiers.at(own.name).fields) add(f.field);
+    if (any.empty()) {
+      warnPresence(name);
+      return {nullptr};
+    }
+    if (own.filter) return {anyOf(any), true};
+    api::ConstantScoreQuery one;  // the same score, required or not, however many fields there are
+    one.query = anyOf(any);
+    return {node(one)};
+  }
+
+  const api::Query* exists(std::string_view field) {
+    api::ExistsQuery exists;
+    exists.field = field;
+    return node(exists);
+  }
+
+  static bool recordsPresence(const ResolvedFieldHandle& target) {
+    return target.fieldType->indexed() || target.fieldType->hasColumn();
+  }
+
+  void warnUnknown(std::string_view name) {
+    warn("exists_field_unknown",
+         fmt::format("field '{}' is unknown; field:* was treated as text", name));
+  }
+
+  void warnPresence(std::string_view name) {
+    warn("exists_field_unqueryable",
+         fmt::format("field '{}' is neither indexed nor column-stored; field:* was treated as text", name));
   }
 
   // Column numerics and fields without free-text expansion take exact-match
@@ -461,14 +691,25 @@ private:
     return columnMatchQueryable(type) || !type.supports(FieldType::FREE_TEXT);
   }
 
-  // Whether the field can match this value.  One it cannot read degrades to
-  // text with a warning, keeping simple_query build lenient.
-  bool takesValue(const Field& field, std::string_view text) {
-    if (!exactOnly(field.type()) || coercible(field.type(), text)) return true;
-    warn("numeric_field_value",
-         fmt::format("'{}' is not a valid {} value for field '{}'; treated as text",
-                     text, literalTypeName(field.type().type()), field.name));
-    return false;
+  static bool exactOnly(const Binding& binding) {
+    return binding.filter || std::ranges::any_of(binding.fields, [](const Field& f) { return exactOnly(f.type()); });
+  }
+
+  // Whether the typed value can be matched.  One that no field can read degrades
+  // to text with a warning, keeping simple_query build lenient.
+  bool takesValue(const Binding& binding, const Unit& unit) {
+    if (std::ranges::none_of(binding.fields, [&](const Field& f) { return takes(f, unit.text); })) {
+      warn("numeric_field_value",
+           fmt::format("'{}' is not a valid {} value for field '{}'; treated as text",
+                       unit.text, literalTypeName(binding.fields[0].type().type()), unit.name()));
+      return false;
+    }
+    return true;
+  }
+
+  // Whether a field can read a typed value at all: year:dune is none.
+  bool takes(const Field& f, std::string_view text) {
+    return !exactOnly(f.type()) || coercible(f.type(), text);
   }
 
   bool coercible(FieldType& type, std::string_view text) {

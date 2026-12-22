@@ -554,12 +554,12 @@ extend to the int64 limits.
 
 A `match` on a range field, and `field:[a TO b]` in the
 [query language](query-language.md), are `intersects` queries; `match` with
-one value finds intervals containing it. Explicit field literals also work
-in `simple_query`. `multi_match` accepts explicitly named range fields in
-both modes, applies field weights, and skips literals that cannot coerce to
-an endpoint, as for numeric fields. Wildcard field selectors do not select
-range fields. `relation` is rejected on other field types unless it is
-`intersects`.
+one value finds intervals containing it. Field literals also work in
+`simple_query`, for the names in its [`qualifiers`](#qualifiers). `multi_match`
+accepts explicitly named range fields in both modes, applies field weights, and
+skips literals that cannot coerce to an endpoint, as for numeric fields.
+Wildcard field selectors do not select range fields. `relation` is rejected on
+other field types unless it is `intersects`.
 
 Returned intervals omit open ends. Date endpoints follow the request's
 `date_iso`, `date_ms`, or `date_ns` output mode in ROWS and COLUMNS responses,
@@ -659,7 +659,7 @@ applies when the rescore is a non-scoring filter. In the expression form:
     "fields": ["title_t^2","description_t"],
     "operator": "or",
     "min_match": 1,
-    "allowed_fields": ["title_t","author_s"]
+    "qualifiers": ["title_t","author_s"]
   }
 }
 ```
@@ -670,7 +670,7 @@ applies when the rescore is a non-scoring filter. In the expression form:
 | `fields` | Required non-empty fields for unfielded terms, each with an optional weight as in [Multi-match](#fields-and-weights); weights multiply a field's score, and scores add across fields. Names only, without `*` patterns. |
 | `operator` | Default adjacency: `or` (default) or `and`. |
 | `min_match` | Minimum top-level optional clauses when the parsed shape can apply it. |
-| `allowed_fields` | Optional allowlist for `field:value`; empty permits every queryable schema field. |
+| `qualifiers` | The [names that can be typed as `name:value`](#qualifiers). None by default, so `title_t:dune` is text; `["*"]` allows every queryable field. |
 | `analyzer` | Optional [registered analyzer name](#query-time-analyzer) for term and phrase clauses on text fields. Other fields and prefix and fuzzy clauses are unaffected. |
 
 `|` makes alternatives of the two clauses beside it, and it binds tighter than
@@ -696,8 +696,88 @@ identity: `author_name` and `author_name__self` from the
 [author example](documents.md#field-variants) produce one expansion, with the
 larger of their weights. A weight applies to unfielded terms only: a typed
 `title_t:dune` has weight `1`.
-`allowed_fields` restricts exact resolved search targets; allowing one
-representation does not grant access to its siblings.
+
+### Qualifiers
+
+By default no name has a meaning: `title_t:dune` is searched as text.
+`qualifiers` lists the names that do. For fields of the schema a list is enough,
+and `*` in a name matches any characters:
+
+```json
+{"simple_query": {"q": "dune color_attr:red", "fields": ["title_t"], "qualifiers": ["title_t","*_attr"]}}
+```
+
+`["*"]` allows every queryable field, for a tool whose users know the schema. The
+long form says what each name does, and can define names of your own:
+
+```json
+{
+  "simple_query": {
+    "q": "t:dune herbert year:1965",
+    "fields": ["title_t^2","description_t"],
+    "qualifiers": {
+      "t": {"fields": ["title_t^2","alt_title_t"]},
+      "year": {"fields": ["year_i"], "filter": true},
+      "person": {"fields": ["author_s","editor_s"], "filter": true},
+      "*_attr": {"filter": true},
+      "author_s": {}
+    }
+  }
+}
+```
+
+- `fields` is what a name of your own searches, and `t:*` finds documents with a
+  value in any of these fields. They follow the same rules as the top-level
+  `fields`: words, prefixes, fuzzy words and phrases all work, a field can have a
+  weight, and numbers and dates need `filter`. Without `fields` the entry stands
+  for the schema's field with the typed name, which can be of any type that
+  matches a value.
+- `"filter": true` matches an exact value instead, in any of the fields, which
+  can also be numbers, dates or strings but have no weights. In a text field it
+  matches all the terms of the value, or their phrase if the value is quoted. It
+  restricts the results without scoring them, whatever the `operator`: the query
+  above needs `t:dune` or `herbert`, and the year. Several filters all apply. For
+  a choice, use `year:1965 | year:1966`, which is one filter.
+
+Beside any other clause, `|` makes a filter an ordinary alternative that adds no
+score: `dune | year:1965` finds either. `-year:1965` excludes the documents that
+have the value in any of the fields. So does `(-year:1965)`: a group of only
+filters and exclusions restricts as a filter does. A `+` before a filter matters
+only beside a `|`. With `"operator": "or"` it requires what it stands before, and
+the filters beside that say nothing: `+dune | year:1965` needs `dune`.
+
+A filter has no vote of its own in `min_match`, but it can give the vote of the
+alternatives that it is one of. They are together one clause, whatever the
+`operator`. With `"min_match": 2`:
+
+| Input | Needs |
+|---|---|
+| `dune \| messiah` | both words |
+| `dune \| year:1965 \| messiah` | any one of the three |
+| `dune \| year:1965 herbert` | `herbert`, and `dune` or the year |
+| `dune \| year:1965 messiah \| kind:book` | one from each pair, so the two filters alone are enough |
+
+A value that none of the fields can read, such as `year:dune`, is literal text
+with a warning, and so is a filter's value with `*` or `~` behind it, such as
+`year:196*`.
+
+If several entries fit a typed name, one of your own comes first, then the name
+itself, then the longest pattern, and of equally long ones the first in byte
+order. So `{"*": {}, "*_s": {"filter": true}}` allows every field, and makes
+filters of those that end in `_s`.
+
+- A name of a field is typed as the schema writes it. The typed name is what is
+  looked up, so the field can come later, through a template too; a name that the
+  schema cannot query is text and no error.
+- Patterns follow the rules of [Field patterns](#field-patterns) for names, but
+  cover fields of every type: names that begin with `_` and the `__self` alias
+  have to be listed as they are, and variants need a pattern with `__`.
+- A [flattened](schema.md#flattened-objects) field includes its key paths, while
+  a key path is only itself. `attrs.*` is every key path.
+- A name of your own is typed in capital or small letters: `Year:1965` works too,
+  and two of them must not differ only in that. It must not be empty, start with
+  `+`, `-` or `|`, or contain a space, `*`, `:`, `"`, `(`, `)` or `\`. Its fields
+  are checked with the request, whether the input uses it or not.
 
 ## Multi-match
 

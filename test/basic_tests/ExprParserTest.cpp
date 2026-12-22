@@ -655,6 +655,7 @@ TEST_F(ExprParserTest, functionErrors) {
                  "unknown query function 'knn'");
   expectContains(parseErr("match(a"), "unterminated match(...) call");
   expectContains(parseErr("simple_query(x, fields=title)"), "expects a list");
+  expectContains(parseErr("simple_query(x, fields=[title], qualifiers={})"), "use the structured form");
 }
 
 TEST_F(ExprParserTest, functionsIgnoreAmbientField) {

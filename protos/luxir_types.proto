@@ -1173,11 +1173,31 @@ message SimpleQuery {
   // AND operator).
   int32 min_match = 4;
 
-  // Narrows which field names the field:value syntax may reach.  Empty =
-  // every queryable schema field.  It can only narrow that set - listing a
-  // name the schema cannot query does not make it work.  A field: token
-  // outside the allowed set is literal text, never an error.
-  repeated string allowed_fields = 5;
+  // The names that name:value syntax may use. Empty = none: every other name is
+  // literal text, never an error.
+  //
+  // An entry without fields stands for the schema's field with that name, typed
+  // as it is written here. The name can be a pattern, in which '*' matches any
+  // characters: "*" is every queryable field, "*_attr" those with that ending.
+  // As in other field patterns, names that begin with '_' and __self are left
+  // out, and variants need a pattern with "__". The typed name is compared with
+  // the pattern and then looked up, so the field need not exist yet. A
+  // flattened field includes its key paths, and a key path only itself. A name
+  // that the schema cannot query is no error and stays text when it is typed.
+  //
+  // An entry with fields is a name of the request's own. It can be typed in
+  // capital or small ASCII letters, and two must not differ only in that. It must
+  // not be empty, start with '+', '-' or '|', or contain a space, '*', ':', '"',
+  // '(', ')' or '\'. Its fields are checked with the request, whether q uses it
+  // or not.
+  //
+  // For a name with several entries, one of the request's own comes first, then
+  // the name itself, then the longest pattern, and of equally long ones the first
+  // in byte order.
+  //
+  // In JSON a list of names is short for entries without settings:
+  // ["title_t", "*_attr"] is {"title_t": {}, "*_attr": {}}.
+  map<string, Qualifier> qualifiers = 5;
 
   // Analyzes clauses on TEXT fields with this named analyzer instead of
   // each field's; the same names as Match.analyzer. Clauses on other field
@@ -1186,6 +1206,26 @@ message SimpleQuery {
   string analyzer = 6;
 }
 
+// What a name typed as name:value in a SimpleQuery searches: free text, or with
+// filter an exact value. name:* finds documents with a value in any of the
+// fields.
+message Qualifier {
+  // Unset = the schema's field with the typed name. Without filter the unfielded
+  // terms' rules for SimpleQuery.fields hold here too. With it a field can be of
+  // any type that matches a value, and has no weight.
+  repeated WeightedField fields = 1;
+
+  // The value is an exact one, in any of the fields; in a text field, all of its
+  // terms, or their phrase when the value is quoted. It goes into the filter list
+  // of its clause level, so it always restricts that level, whatever the
+  // operator, and never scores. So does a group of only filters and exclusions.
+  // Alternatives that are all filters
+  // (year:1965 | year:1966) are one filter; beside any other alternative it is
+  // an ordinary one that adds no score. A filter has no vote of its own in
+  // min_match, but it can give the vote of such alternatives, which are together
+  // one clause. A value that none of the fields can read is literal text.
+  bool filter = 2;
+}
 
 // How facet selections filter the enclosing TopDocs results and its
 // sub-operations. Nonempty selected is supported only on facets directly in
@@ -1464,7 +1504,7 @@ message Domain {
 // A nonfatal degradation reported by the query parser or engine. Documented
 // defaults, ignored parameters, and clamps need not produce warnings.
 message Warning {
-  string code = 1;     // stable machine key, e.g. "fuzzy_clamped", "field_narrowed"
+  string code = 1;     // stable machine key, e.g. "fuzzy_clamped", "depth_clamped"
   string message = 2;  // human-readable detail
 }
 

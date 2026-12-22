@@ -98,7 +98,8 @@ IPv6 match one address. Range bounds and `any_of` members must be addresses;
 CIDR is rejected there. Numbers, zone ids, and text containing NUL reject.
 Prefix, wildcard/regexp, case-insensitive match, fuzzy matching, and facet
 `term_filter` are unsupported. IP fields cannot be bare-word fields in
-`simple_query`, but `addr:10.0.0.1` is an exact match. Wildcard `multi_match`
+`simple_query`, but as one of its [qualifiers](query-reference.md#qualifiers)
+`addr:10.0.0.1` is an exact match. Wildcard `multi_match`
 field expansion probes each IP field and skips text it cannot parse.
 
 ### Booleans

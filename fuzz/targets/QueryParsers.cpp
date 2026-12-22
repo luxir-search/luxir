@@ -36,10 +36,16 @@ Schema* fuzzSchema() {
 
 LUXIR_FUZZ_TARGET(simple_query) {
   static const std::vector<api::WeightedField> fields{{"title", 2.0f}, {"body", {}}};
+  static const std::vector<api::WeightedField> count{{"count", {}}};
+  static const std::pair<std::string_view, api::Qualifier> any[] = {{"*", {}}};
+  static const std::pair<std::string_view, api::Qualifier> own[] = {{"title", {fields}}, {"n", {count, true}}, {"*t*", {{}, true}}};
   std::pmr::monotonic_buffer_resource arena;
   SimpleQueryOptions options(CoerceContext{});
   options.fields = fields;
   options.schema = fuzzSchema();
+  options.qualifiers = any;
+  (void)parseSimpleQuery(luxir::fuzz::text(data, size), options, arena);
+  options.qualifiers = own;
   (void)parseSimpleQuery(luxir::fuzz::text(data, size), options, arena);
 }
 
