@@ -305,6 +305,23 @@ TEST_F(CollapseTest, validationAndAbsentKeys) {
   EXPECT_EQ(0, req->docList()->found_docs);
 }
 
+// A document dropped for its missing key is not in the total, beside a facet either.
+TEST_F(CollapseTest, droppedDocumentsBesideAFacet) {
+  CollectionHelper helper;
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "key_s", "x", "all_s", "t"), flatdoc("id", "b", "all_s", "t")},
+                              UpdateMessage::COMMIT).success);
+  for (std::string_view ops : {"", R"(,"ops":{"all":{"field_facet":{"field":"all_s"}}})"}) {
+    auto req = localReq(helper.getSearchEngine());
+    std::string json = R"({"collection":"main","query":"all_s:t","get_scores":true,"count_limit":-1,
+        "collapse":{"field":"key_s","missing":"drop"})" + std::string(ops) + "}";
+    ASSERT_TRUE(api::read_json(req->rawRequest(), json, req->mr)) << json;
+    req->execute();
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(1, req->docList()->found);
+    EXPECT_EQ(1, req->docList()->found_docs);
+  }
+}
+
 TEST_F(CollapseTest, valueBindingAndCapabilities) {
   CollectionHelper helper;
   SchemaBuilder schema;

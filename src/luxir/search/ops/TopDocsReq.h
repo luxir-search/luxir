@@ -1070,7 +1070,8 @@ public:
                exactScorer);
       int64_t ranked = collector.totalHits() - before;
       assert(count >= ranked);
-      collector.hitCount += count - ranked;
+      // Collapse counts for itself: some matches may have no group.
+      if constexpr (!std::remove_cvref_t<decltype(collector)>::isCollapsed) collector.hitCount += count - ranked;
     }
 
     // This segment's matches added to the request's bounded total with the
