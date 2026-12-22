@@ -813,17 +813,15 @@ Rules:
   unchanged input is borrowed and the base class records the edits, so
   `TokenChain::sourceOffset` maps token offsets back to the original text. A
   `normalizing` char filter also runs on multiterm literals.
-- Position checkpoints (see [Position checkpoints](#position-checkpoints)) are recorded
-  inside a value only when every stage can say where analysis may resume. A stateless
-  filter needs nothing. A tokenizer, or a stateful filter, opts in by overriding
-  `TokenStream::resumable()` and setting `resumable = true` on its factory: it returns true
-  only when analysis started fresh at the current token's start offset would emit this
-  token first and then the same later tokens. A buffering filter answers for the token it
-  is emitting (for example, a synonym filter: the token starts a new match attempt and no
-  earlier output is pending, and its source was resumable when it read the token). A char
-  filter opts in with `CharFilterFactory::resumable` and `CharFilter::scanPosition`, and
-  calls `consumed(start, end)` for input it skips over without editing. Without these, a
-  chain still records a checkpoint at each value's start.
+- Set `tokenLocal = true` on a tokenizer or token filter factory only if the stage
+  emits at most one token per position, with nonempty, ordered, disjoint spans on
+  character boundaries. A filter may drop a token or rewrite its text, and
+  preserves the span of every token it keeps. Analyzing a value from its start,
+  or from the start of any token it yields, up to the start of any later token or
+  the end of the value, must give the same tokens as analyzing all of it. Only a
+  slice that starts at a token may change that token's position increment. Every
+  stage must opt in, including stateless filters. Char filters require
+  whole-value analysis.
 - `addAnalyzer` deep-copies the definition into registry-owned storage, so the
   `AnalyzerDef` and its arena views may die right after the call. A definition may not
   itself be a named analyzer. Its components are checked when the registries freeze, so
@@ -1343,48 +1341,46 @@ heads, and diversified lists.
 
 ### Position checkpoints
 
-The built-in [highlighter](../guide/searching.md#highlighting-matches) declares
-stored inputs through this same interface and analyzes the retrieved values.
-Decorators that start analysis at a stored position can use position checkpoints
-(`src/luxir/analysis/PositionCheckpoints.h`). For every stored text field, and
-each of its text variants, indexing records per document a checkpoint at the
-first resumable token at least 128 tokens after the previous one (a value's
-first token always resumes):
-`PositionCheckpoint{value, offset, position}` says that analysis of stored value
-`value` from byte `offset` yields first the token at `position`. A document
-whose field has at most 128 tokens records nothing. The checkpoints are one stored-field entry,
-`PositionCheckpoints::storedName(physicalField)` (`<field>$checkpoints`), in the
-document's stored resource next to the field's value, in the same stored chunk
-(a `StoredFieldsReader` decodes a chunk once for consecutive reads of it).
-Walkers of every entry (`readDoc`) can recognize them with
-`PositionCheckpoints::isEntry`. Mid-value checkpoints need resume points; with
-the built-in tokenizers that is a token right after an ASCII space, tab or line
-break, so text without spaces (CJK, Thai) gets checkpoints at value starts only.
+A stored TEXT field or physical variant indexed with positions can have one
+`_checkpoints_<physical field>` entry per document, next to the original text
+in the same stored chunk. Get the name from `PositionCheckpoints::storedName`.
+`PositionCheckpoints::isEntry` recognizes these entries when walking a document.
+The entry stores each value's position span, including trailing holes, the
+position gap between values, and byte anchors on a 128-position grid. Indexing
+writes it for token-local chains when the stored values total at least 16 KiB,
+the average value is at least 128 bytes, and the number of anchors fits the cap
+of one per 64 source bytes.
+
+With `values` holding the original stored string views and `entry` the optional
+binary entry, use the physical field's analyzer.
 
 ```cpp
-StoredFieldsReader stored(postings, *info);              // the field's stored resource
-int32_t valuesId = stored.fieldId("body");               // the logical field's values
-int32_t id = stored.fieldId(PositionCheckpoints::storedName("body__stem"));  // per segment
-auto chain = stemAnalyzer.createChain();                 // the physical field's analyzer
-std::vector<PositionCheckpoint> checkpoints;
-PositionCheckpoints::read(stored, doc, id, checkpoints); // a copy; empty when none
-stored.readFieldById(doc, valuesId, [&](std::span<const std::string_view> values) {
-  FieldTokenStream stream(*chain, values);               // views valid in this callback
-  if (auto* from = PositionCheckpoints::atOrBefore(checkpoints, firstMatch)) stream.start(*from);
-  else stream.start();
-  if (auto* until = PositionCheckpoints::after(checkpoints, lastMatch)) stream.stopAt(*until);
-  while (stream.next()) {
-    // stream.value, stream.position, stream.startOffset, stream.endOffset, stream.token()
-  }
-});
+auto chain = analyzer.createChain();
+FieldTokenStream stream(*chain, values);
+std::optional<PositionCheckpoints> checkpoints;
+if (chain->tokenLocal && !entry.empty()) checkpoints = PositionCheckpoints::open(entry, values);
+if (checkpoints) stream.seek(checkpoints->bucketAt(position).value());  // up to 128 positions
+else stream.start();                                                    // everything
+while (stream.next()) {
+  // stream.value, stream.position, stream.startOffset, stream.endOffset, stream.token()
+}
 ```
 
-`FieldTokenStream` counts positions exactly as the indexer does (position
-increments, trailing holes, 100 between values), so a stream started at a
-checkpoint, or started at the beginning, yields the same tokens, positions and
-source offsets. `stopAt` ends before a later checkpoint's token, so analysis
-covers one span between checkpoints and does not filter or scan the rest of the
-value.
+`open` borrows the entry and the value views. It returns nothing if the entry
+was written for a different number of values, as when a field changed between
+multi-valued and single-valued. `valueAt(position)` returns the value ordinal
+for positions in its span, including holes, and no value for positions in the
+gaps between values. `bucketAt(position)` returns the grid interval around the
+position, as a range of positions and the byte range that holds its tokens.
+
+A bucket holds exactly the tokens at its positions. To find the bytes of a
+posting, compare token text: the first token of a term in the bucket is the
+term's first posting in it, the second is the second, and so on. After `seek`,
+`stream.position` is too low if the bucket starts with positions that have no
+token, such as removed stop words, because the entry does not say how many there
+are. It is exact after `start`. Offsets are relative to the original value.
+Buckets require the analyzer that produced the entry. Reindex after changing
+that analysis.
 
 ### Inspecting the ranking queries
 

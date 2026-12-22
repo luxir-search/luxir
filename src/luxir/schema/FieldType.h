@@ -364,7 +364,7 @@ public:
   // Positions jump by this between values of a multi-valued text field. The
   // gap discourages ordinary phrase matches but does not isolate values:
   // slop >= 100 can cross the boundary (adjacent raw positions differ by 101).
-  static constexpr int POSITION_INCREMENT_GAP = 100;
+  static constexpr int POSITION_INCREMENT_GAP = TextPosition::GAP;
 
   TextFieldType(std::string_view name, int flags, std::shared_ptr<const Analyzer> analyzer)
     : FieldType(name, FieldType::TEXT, flags, true), analyzer_(std::move(analyzer)) {}

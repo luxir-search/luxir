@@ -33,9 +33,8 @@ class FullTextHandlerT : public Inverter::IndexHandler {
   int32_t docsWithField = 0;
   // Position checkpoints of the current document, when the field's value is
   // stored (see PositionCheckpoints.h).
-  bool recordingCheckpoints = false;
   int32_t checkpointDoc = -1;
-  std::vector<PositionCheckpoint> checkpoints;
+  CheckpointRecorder checkpoints;
   std::string checkpointBytes;
   std::string checkpointName;
   bool hasNorms;
@@ -56,17 +55,13 @@ public:
 
   ~FullTextHandlerT() override = default;
 
-  static constexpr int POSITION_INCREMENT_GAP = TextFieldType::POSITION_INCREMENT_GAP;
-
   void recordCheckpoints() override {
-    recordingCheckpoints = true;
-    checkpointName = PositionCheckpoints::storedName(std::string_view(fieldName));
+    if (std::is_same_v<TermPostings, DocFreqPosStream> && tokenChain->tokenLocal)
+      checkpointName = PositionCheckpoints::storedName(std::string_view(fieldName));
   }
 
   void storeCheckpoints(Inverter& inverter, StoredFieldsWriter& writer) override {
-    if (checkpointDoc != inverter.getDoc() || checkpoints.empty()) return;
-    PositionCheckpoints::encode(checkpoints, checkpointBytes);
-    writer.addValue(checkpointDoc, checkpointName, checkpointBytes);
+    if (checkpointDoc == inverter.getDoc()) writer.addValue(checkpointDoc, checkpointName, checkpointBytes);
   }
 
   void index(Inverter& inverter, const IndexVal& val) override {
@@ -121,15 +116,12 @@ public:
       throw DocumentError(fmt::format("Field '{}' is single-valued but received multiple values",
                                            std::string_view(fieldName)));
     }
+    checkpointDoc = -1;
     if (vals.empty()) return;
 
     int docid = inverter.getDoc();
     int numTokens = 0;
-    if (recordingCheckpoints) {
-      checkpoints.clear();
-      checkpointDoc = docid;
-    }
-    TextTokenWalk walk(recordingCheckpoints ? &checkpoints : nullptr);
+    TextTokenWalk walk(!checkpointName.empty() && checkpoints.start(vals) ? &checkpoints : nullptr);
     try {
       for (std::string_view value : vals) {
         walk.value(*tokenChain, value, fieldType->longTerms, std::string_view(fieldName),
@@ -145,6 +137,10 @@ public:
       throw;
     }
 
+    if (walk.recordedCheckpoints()) {
+      checkpoints.encode(checkpointBytes);
+      checkpointDoc = docid;
+    }
     finishValues(inverter, numTokens);
   }
 
@@ -188,7 +184,7 @@ private:
     // termsHash values (posting streams) live in inverter.pool; only its heap table
     // is outside-pool. Account the table growth (usually a no-op: it rehashes rarely).
     accountExtraRam(inverter, termsHash.memSize() + checkpointBytes.capacity()
-                    + checkpoints.capacity() * sizeof(PositionCheckpoint));
+                    + checkpoints.ramBytes());
   }
 
 public:
