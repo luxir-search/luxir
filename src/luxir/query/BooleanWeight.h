@@ -6815,14 +6815,16 @@ private:
     return true;
   }
 
-  bool fillExhaustiveWindowBits(DocSet* filter, int32_t min, int32_t max) {
+  // Work for each window is out of line and work for each doc inline: a loop then
+  // has the registers to itself, whatever the compiler makes of the rest.
+  LUXIR_NOINLINE bool fillExhaustiveWindowBits(DocSet* filter, int32_t min, int32_t max) {
     if (disjConjCountPath) {
       return fillDisjConjWindowBits(filter, min, max);
     }
     return fillPlainWindowBits(filter, min, max);
   }
 
-  void emitWindowBits(ScoreWindow& out) {
+  LUXIR_NOINLINE void emitWindowBits(ScoreWindow& out) {
     int32_t innerSize = windowEnd - windowStart;
     for (int32_t word = 0; word < kWindowWords; word++) {
       uint64_t bits = windowBits[(size_t) word];
@@ -6843,7 +6845,7 @@ private:
     windowBits[(size_t) (index >> 6)] |= 1ULL << (index & 63);
   }
 
-  void addWindowScore(int32_t index, float score) {
+  LUXIR_INLINE void addWindowScore(int32_t index, float score) {
     uint64_t& word = windowBits[(size_t) (index >> 6)];
     uint64_t mask = 1ULL << (index & 63);
     if ((word & mask) == 0) {
@@ -6854,7 +6856,7 @@ private:
     }
   }
 
-  bool acceptsDoc(DocSet* filter, const FixedBitSet* domainBits, int32_t doc) const {
+  LUXIR_INLINE bool acceptsDoc(DocSet* filter, const FixedBitSet* domainBits, int32_t doc) const {
     if (windowFilter != nullptr && !windowFilter->accepts(doc)) {
       return false;
     }
@@ -6922,7 +6924,7 @@ private:
     windowEnd = domain.end(filter, start, max);
   }
 
-  bool scoreDomainDoc(int32_t doc, float& score) {
+  LUXIR_INLINE bool scoreDomainDoc(int32_t doc, float& score) {
     float sum = 0.0f;
     bool matched = false;
     for (size_t i = scorers.size(); i-- > 0; ) {
@@ -6939,7 +6941,7 @@ private:
     return matched;
   }
 
-  void collectDomainDoc(ScoreWindow& out, int32_t doc) {
+  LUXIR_INLINE void collectDomainDoc(ScoreWindow& out, int32_t doc) {
     float score = 0.0f;
     if (!scoreDomainDoc(doc, score)) {
       return;
@@ -6980,14 +6982,14 @@ private:
     }
   }
 
-  void fillDomainDrivenCandidates(ScoreWindow& out, DocSet* filter) {
+  LUXIR_NOINLINE void fillDomainDrivenCandidates(ScoreWindow& out, DocSet* filter) {
     prepareOutputWindow(out);
-    forEachDomainDoc(filter, [&](int32_t doc) { collectDomainDoc(out, doc); });
+    forEachDomainDoc(filter, [&](int32_t doc) LUXIR_INLINE { collectDomainDoc(out, doc); });
   }
 
   // Membership-only variant of scoreDomainDoc: stops at the first matching
   // clause instead of advancing and scoring all of them.
-  bool matchesAnyClause(int32_t doc) {
+  LUXIR_INLINE bool matchesAnyClause(int32_t doc) {
     for (size_t i = 0; i < scorers.size(); i++) {
       auto* scorer = scorers[i];
       if (scorer->advanceWindow(doc, doc + 1) == doc) {
@@ -6997,6 +6999,24 @@ private:
     return false;
   }
 
+  LUXIR_NOINLINE void matchDomainDocs(ScoreWindow& out, DocSet* filter) {
+    forEachDomainDoc(filter, [&](int32_t doc) LUXIR_INLINE {
+      if (matchesAnyClause(doc)) {
+        assert(out.size < kWindowSize);
+        out.docs[(size_t) out.size++] = doc;
+      }
+    });
+  }
+
+  LUXIR_NOINLINE void countDomainDocs(int64_t& count, DocSetBuilder* domainOut, DocSet* filter) {
+    forEachDomainDoc(filter, [&](int32_t doc) LUXIR_INLINE {
+      if (matchesAnyClause(doc)) {
+        count++;
+        if (domainOut != nullptr) domainOut->add(doc);
+      }
+    });
+  }
+
   // Essential clauses drive via the block-fill API rather than per-doc
   // next()/score(): whole decoded blocks land at once and text terms score
   // through the vectorized flat-norms kernel, which matches the scalar clause
@@ -7004,7 +7024,7 @@ private:
   // canonical ones when its clauses are added in canonical order.
   // No clause-level threshold is ever pushed by this bulk scorer, so the
   // block fills below cannot skip docs.
-  void fillEssentialCandidates(DocSet* filter, const FixedBitSet* domainBits) {
+  LUXIR_NOINLINE void fillEssentialCandidates(DocSet* filter, const FixedBitSet* domainBits) {
     clearWindowBits();
     int32_t blockDocs[Postings::DOCS_BLOCK_SIZE];
     float blockScores[Postings::DOCS_BLOCK_SIZE];
@@ -7030,7 +7050,7 @@ private:
     }
   }
 
-  void fillBs1Candidates() {
+  LUXIR_NOINLINE void fillBs1Candidates() {
     clearWindowBits();
     int32_t blockDocs[Postings::DOCS_BLOCK_SIZE];
     float blockScores[Postings::DOCS_BLOCK_SIZE];
@@ -7190,7 +7210,7 @@ private:
     applyNonEssentialSweeps(out, splitIndex);
   }
 
-  void fillRequiredIntersectionCandidates(
+  LUXIR_NOINLINE void fillRequiredIntersectionCandidates(
       ScoreWindow& out, DocSet* filter, const FixedBitSet* domainBits,
       std::span<Query::Scorer*> required) {
     assert(exactUniformConstant);
@@ -7230,7 +7250,7 @@ private:
     applyNonEssentialSweeps(out, firstRequired);
   }
 
-  void finalizeCandidates(ScoreWindow& out) {
+  LUXIR_NOINLINE void finalizeCandidates(ScoreWindow& out) {
     prepareOutputWindow(out);
 
     int32_t innerSize = windowEnd - windowStart;
@@ -7256,9 +7276,9 @@ private:
   // blocks stream straight to the candidate buffer with no bitset/score-row
   // accumulation pass. The non-essential side is still swept clause-at-a-time
   // over the whole buffer rather than probed per candidate.
-  void fillSingleEssentialCandidates(ScoreWindow& out, DocSet* filter,
-                                     const FixedBitSet* domainBits,
-                                     int32_t essentialIdx) {
+  LUXIR_NOINLINE void fillSingleEssentialCandidates(ScoreWindow& out, DocSet* filter,
+                                                    const FixedBitSet* domainBits,
+                                                    int32_t essentialIdx) {
     prepareOutputWindow(out);
     auto* scorer = scorers[(size_t) essentialIdx];
     if (scorer->docId() < windowStart) {
@@ -7298,7 +7318,7 @@ private:
     applyNonEssentialSweeps(out);
   }
 
-  void finalizeBs1Candidates(ScoreWindow& out, DocSet* filter, const FixedBitSet* domainBits) {
+  LUXIR_NOINLINE void finalizeBs1Candidates(ScoreWindow& out, DocSet* filter, const FixedBitSet* domainBits) {
     prepareOutputWindow(out);
 
     int32_t innerSize = windowEnd - windowStart;
@@ -7649,13 +7669,7 @@ public:
         return windowEnd >= max ? PostingsReader::END : windowEnd;
       }
       prepareExclusionWindow();
-      forEachDomainDoc(filter, [&](int32_t doc) {
-        if (!isExcluded(doc) && matchesAnyClause(doc)) {
-          assert(out.size < kWindowSize);
-          out.docs[(size_t) out.size] = doc;
-          out.size++;
-        }
-      });
+      matchDomainDocs(out, filter);
       return windowEnd >= max ? PostingsReader::END : windowEnd;
     }
 
@@ -7712,14 +7726,7 @@ public:
         return windowEnd >= max ? PostingsReader::END : windowEnd;
       }
       prepareExclusionWindow();
-      forEachDomainDoc(filter, [&](int32_t doc) {
-        if (!isExcluded(doc) && matchesAnyClause(doc)) {
-          count++;
-          if (domainOut != nullptr) {
-            domainOut->add(doc);
-          }
-        }
-      });
+      countDomainDocs(count, domainOut, filter);
       return windowEnd >= max ? PostingsReader::END : windowEnd;
     }
     if (!fillExhaustiveWindowBits(filter, min, max)) {

@@ -445,6 +445,29 @@ TEST_F(TermScorerDomainTest, ArrayCursorRevalidatesReusedStorage) {
   EXPECT_EQ((std::array<int32_t, 2>{6, 8}), docs);
 }
 
+// Whatever was asked before, also of another array, or for a part of a range.
+TEST_F(TermScorerDomainTest, ArrayCursorFindsAnyRange) {
+  std::array<ArrDocSet, 3> filters{ArrDocSet(std::vector<int32_t>{}), ArrDocSet(std::vector<int32_t>{7}),
+                                   ArrDocSet(std::vector<int32_t>{0, 1, 5, 6, 7, 20, 21, 40, 63, 64, 90})};
+  std::mt19937 rng(1);
+  ArrayDocSetCursor cursor;
+  int32_t min = 0;
+  for (int i = 0; i < 20000; i++) {
+    const ArrDocSet& filter = filters[rng() % 8 == 0 ? rng() % 3 : 2];
+    min = rng() % 4 == 0 ? (int32_t) (rng() % 100) : std::min(99, min + (int32_t) (rng() % 9));
+    auto docs = filter.docs();
+    auto from = std::ranges::lower_bound(docs, min);
+    if (rng() % 2 == 0) {
+      ASSERT_EQ(from == docs.end() ? PostingsReader::END : *from, cursor.advance(filter, min));
+      continue;
+    }
+    int32_t max = min + (int32_t) (rng() % 40);
+    auto range = cursor.range(filter, min, max);
+    ASSERT_EQ(std::vector<int32_t>(from, std::ranges::lower_bound(docs, max)),
+              std::vector<int32_t>(range.begin(), range.end()));
+  }
+}
+
 TEST_F(TermScorerDomainTest, ReusedBulkCrossesArrayAndBitsetBounds) {
   Scorers scorers(helper);
   ArrDocSet first(std::vector<int32_t>{2, 5});

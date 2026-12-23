@@ -618,15 +618,21 @@ inline void intersectArrayWindow(std::span<uint64_t> windowWords, int32_t window
 // Forward position in an array filter.
 class ArrayDocSetCursor {
   size_t next = 0;
+  size_t past = 0;  // behind the last range, which may be asked for again in part
 
-  // The first doc at or after min.  The index is only a hint. The current
+  // The first doc at or after min.  The indexes are only hints. The current
   // array may have different docs even when its storage and size are the same
   // as the previous array's.
   const int32_t* seek(std::span<const int32_t> docs, int32_t min) {
-    if (next > docs.size() || (next != 0 && docs[next - 1] >= min)) next = 0;
+    auto passed = [&](size_t index) {
+      return index == 0 || (index <= docs.size() && docs[index - 1] < min);
+    };
+    if (passed(past)) next = past;
+    else if (!passed(next)) next = 0;
+    const int32_t* first = docs.data() + next;
     const int32_t* limit = docs.data() + docs.size();
-    const int32_t* first = screaming::gallopLowerBound(docs.data() + next, limit, min);
-    next = (size_t) (first - docs.data());
+    if (first != limit && *first < min) first = screaming::gallopLowerBound(first + 1, limit, min);
+    next = past = (size_t) (first - docs.data());
     return first;
   }
 
@@ -642,7 +648,9 @@ public:
   std::span<const int32_t> range(const ArrDocSet& filter, int32_t min, int32_t max) {
     auto docs = filter.docs();
     const int32_t* first = seek(docs, min);
-    return {first, screaming::gallopLowerBound(first, docs.data() + docs.size(), max)};
+    const int32_t* last = screaming::gallopLowerBound(first, docs.data() + docs.size(), max);
+    past = (size_t) (last - docs.data());
+    return {first, last};
   }
 
   // Copy a bounded batch of ordered candidates.
@@ -663,7 +671,7 @@ public:
     if (after == cap && after != limit && *after < end) {
       end = after[-1] + 1;
     }
-    next = (size_t) (after - docs.data());
+    next = past = (size_t) (after - docs.data());
     size_t count = (size_t) (after - first);
     std::copy_n(first, count, outDocs.begin());
     return (int32_t) count;
