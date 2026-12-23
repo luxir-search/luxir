@@ -697,6 +697,11 @@ the characters that can need one are `+ - | " ( ) * ~ :` and `\` itself. Input
 with every one of them escaped is searched as words: `\*:\*` is not every
 document.
 
+What has no word in any of the text fields it searches, such as `&`, is no clause
+beside others: with `"operator": "and"`, `rock & roll` needs two words. Nor is a
+stop word that all of them drop. One that only some drop stays a clause, and has
+to be in one of the others.
+
 `|` makes alternatives of the two clauses beside it, and it binds tighter than
 the space. With `"operator": "and"`, `dune | messiah herbert` therefore means
 (`dune` or `messiah`) and `herbert`. Use parentheses for the other reading:
@@ -785,7 +790,8 @@ long form says what each name does, and can define names of your own:
   whatever the `operator`: the query above needs `t:dune` or `herbert`, and the
   year. Several filters all apply. For a choice, use `year:(1965 | 1966)`, or
   `year:1965 | year:1966`, which is one filter. A value that no document can
-  have, such as one that is too long for the field, finds nothing.
+  have, such as one that is too long for the field, finds nothing. Only a value
+  without a word in a text field, such as a stop word, is left out as everywhere.
 
 Beside any other clause, `|` makes a filter an ordinary alternative that adds no
 score: `dune | year:1965` finds either. `-year:1965` excludes the documents that

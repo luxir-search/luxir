@@ -408,6 +408,48 @@ TEST_F(SimpleQueryTest, typedTextNeverFails) {
   }
 }
 
+// What a text field finds no word in is no clause beside others.
+TEST_F(SimpleQueryTest, clausesWithoutAWord) {
+  CollectionHelper words("words");
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef schema;
+  std::string error;
+  ASSERT_TRUE(api::read_json(schema, R"({"fields":{"title":{"type":"text","analyzer":"standard"}, "artist":{"type":"string"},
+      "body":{"type":"text","analyzer":{"tokenizer":"unicode_word","filters":[{"name":"lowercase"},{"name":"stop","params":{"words":["the"]}}]}}}})",
+      arena, &error)) << error;
+  words.collection().updateSchema(schema, api::SchemaRequest_::Mode::SET);
+  words.indexAll({flatdoc("id", "a", "title", "rock roll"), flatdoc("id", "b", "title", "rock", "artist", "!!!"),
+                  flatdoc("id", "c", "title", "roll"), flatdoc("id", "d", "body", "the red car"),
+                  flatdoc("id", "e", "title", "the car"), flatdoc("id", "f", "body", "theater car")}, UpdateMessage::COMMIT);
+  std::string_view title = R"("operator":"and","fields":["title"],"qualifiers":["title"])", both = R"("operator":"and","fields":["title","artist"])";
+  std::string_view body = R"("operator":"and","fields":["body"])", stops = R"("operator":"and","fields":["title","body"])";
+  std::string_view two = R"("min_match":2,"fields":["title"])";
+  std::string_view own = R"("operator":"and","fields":["title"],"qualifiers":{"f":{"fields":["title"],"filter":true}})";
+  struct Case { std::string_view q, options, ids; };
+  for (const Case& c : std::initializer_list<Case>{
+      {"rock & roll", title, "a"}, {"rock & roll", both, "a"}, {"rock \"&\" roll", title, "a"}, {"rock +& roll", title, "a"},
+      {"rock -& roll", title, "a"}, {"rock &* roll", title, "a"}, {"rock &~1 roll", title, "a"}, {"& -rock", title, "cdef"},
+      {"rock & | roll", title, "a"}, {"rock | & roll", title, "a"}, {"rock | & | roll", title, "abc"}, {"& | rock | roll", title, "abc"},
+      {"rock ( & ) roll", title, "a"}, {"rock title:& roll", title, "a"}, {"rock title:(& !) roll", title, "a"}, {"rock f:& roll", own, "a"},
+      {"rock & roll", two, "a"}, {"rock &", two, "ab"},
+      // Alone it is what it was.
+      {"!!!", both, "b"}, {"(!!!)", both, "b"}, {"!!!", title, ""}, {"rock !!!", both, "ab"},
+      // A stop word of every field, of only one, and as the start of a word.
+      {"the car", body, "df"}, {"the car", stops, "e"}, {"the* car", body, "f"}}) {
+    auto req = localReq(words.getSearchEngine());
+    auto& top = req->collection("words").topDocs("q").fields({"id"}).limit(-1);
+    ASSERT_TRUE(api::read_json(top.rawQuery(), fmt::format(R"({{"simple_query":{{{}}}}})", c.options), top.mr(), &error)) << error;
+    std::get<api::SimpleQuery>(top.rawQuery().kind).q = c.q;
+    req->execute();
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_TRUE(req->respWarnings().empty()) << c.q;
+    std::string ids;
+    for (const auto& doc : req->getDocs()) ids += std::get<std::string>(*find(doc, "id"));
+    std::ranges::sort(ids);
+    EXPECT_EQ(c.ids, ids) << c.q << " " << c.options;
+  }
+}
+
 // A key path of a flattened field is a target of its own.
 TEST_F(SimpleQueryTest, keyPathsAsNames) {
   SchemaBuilder schema;

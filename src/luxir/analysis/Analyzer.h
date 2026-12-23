@@ -513,6 +513,13 @@ public:
     if (stateful) tail->reset();
   }
 
+  // Whether the tokenizer finds a word in a value, also one that a filter drops.
+  bool hasWord(std::string_view value) {
+    setValue(value);
+    reset();
+    return head.incrementToken();
+  }
+
   // Read once after incrementToken() returns false, before the next value.
   // Chains without stop filters keep this at zero, with no per-token work.
   int end() { return head.getToken().finalPositionIncrement; }

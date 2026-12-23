@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <functional>
 #include <optional>
 #include <ranges>
 #include <tuple>
@@ -47,12 +48,11 @@ class SimpleQueryLowering {
   struct Lowered {
     const api::Query* q;  // null says nothing
     bool filter = false;  // nothing in it scores: the parentheses of (year:1965) add nothing
+    bool silent = false;  // nothing in it says what to search for: "&" in a text field
   };
 
   // A unit of one level that is no exclusion.
-  struct Operand {
-    const api::Query* q;
-    bool filter = false;
+  struct Operand : Lowered {
     bool plus = false;         // '+' before it
     bool alternative = false;  // to the operand before it
   };
@@ -77,6 +77,7 @@ class SimpleQueryLowering {
   };
 
   const SimpleQueryOptions& opts;
+  const Analyzer* analyzer = nullptr;  // that the request names for its text fields
   std::optional<FieldResolver> localFields;
   std::pmr::memory_resource& arena;
   bool defaultAnd;
@@ -94,6 +95,7 @@ public:
     assert(!opts.fields.empty());
     assert(opts.schema != nullptr);
     if (!opts.fieldResolver) localFields.emplace(*opts.schema);
+    if (!opts.analyzer.empty()) analyzer = globalAnalysisRegistry().compiledAnalyzer(opts.analyzer).get();
     request.binding.fields = list(textFields(opts.fields));
     for (const Entry& entry : opts.qualifiers) {
       const auto& [name, qualifier] = entry;
@@ -124,9 +126,8 @@ public:
     // min_match applies over the top-level USER clauses (never to a leaf's
     // per-field expansion, which is also a BooleanQuery - the shapes are
     // indistinguishable downstream, so the decision lives here).
-    auto [root, filter] = lower(input.units, request, opts.min_match);
-    if (filter) root = withoutScore(root);
-    return {root, warnings.finish()};
+    Lowered root = lower(input.units, request, opts.min_match);
+    return {root.filter ? withoutScore(root.q) : root.q, warnings.finish()};
   }
 
 private:
@@ -235,12 +236,10 @@ private:
     if (std::exchange(level.tied, false) && pipe) {
       Operand phrase = level.operands.back();
       level.operands.pop_back();
-      Operand& name = level.operands.back();
-      Lowered one = both({name.q, name.filter}, {phrase.q, phrase.filter});
-      name.q = one.q;
-      name.filter = one.filter;
+      Lowered& name = level.operands.back();
+      name = both(name, phrase);
     }
-    level.operands.push_back({unit.q, unit.filter, sign == Sign::REQUIRED, pipe});
+    level.operands.push_back({unit, sign == Sign::REQUIRED, pipe});
     level.reaches = true;
   }
 
@@ -250,6 +249,24 @@ private:
     add(level, Sign::NONE, a);
     add(level, Sign::NONE, b);
     return finish(level, 0);
+  }
+
+  // Leave out what says nothing, with its sign, but not all that a level holds:
+  // the artist "!!!" can be typed.  Alternatives that lose their first stay
+  // alternatives of each other.
+  bool dropSilent(Level& level) {
+    auto speaks = [](const Lowered& l) { return !l.silent; };
+    if (std::ranges::all_of(level.operands, speaks) && std::ranges::all_of(level.exclusions, speaks)) return false;
+    if (std::ranges::none_of(level.operands, speaks) && std::ranges::none_of(level.exclusions, speaks)) return true;
+    bool lostFirst = false;
+    for (Operand& o : level.operands) {
+      if (o.silent) lostFirst |= !o.alternative;
+      else if (std::exchange(lostFirst, false)) o.alternative = false;
+    }
+    auto erase = [&](auto& list) { list.erase(std::ranges::remove_if(list, std::not_fn(speaks)).begin(), list.end()); };
+    erase(level.operands);
+    erase(level.exclusions);
+    return false;
   }
 
   // The query a level asks for.  '|' binds tighter than the space: under AND a
@@ -264,6 +281,7 @@ private:
   // score, and the run is a single clause under OR as well: min_match counts
   // what is searched for, so a filter has no vote of its own.
   Lowered finish(Level& level, int32_t minMatch) {
+    bool silent = dropSilent(level);
     boost::container::small_vector<Clause, 8> clauses;
     boost::container::small_vector<const api::Query*, 4> filters;
     auto eachRun = [&](auto&& f) {
@@ -304,7 +322,7 @@ private:
     if (clauses.empty() && filters.empty() && std::ranges::any_of(level.exclusions, &Lowered::filter)) {
       filters.push_back(matchAll());
     }
-    return {collapse(clauses, filters, level.exclusions, minMatch), clauses.empty() && !filters.empty()};
+    return {collapse(clauses, filters, level.exclusions, minMatch), clauses.empty() && !filters.empty(), silent};
   }
 
   // Materialize a clause list into a single node: one optional clause is
@@ -380,7 +398,7 @@ private:
     auto phrase = [&]() -> Lowered {
       if (unit.text.empty()) return {nullptr};
       const Binding& binding = named ? *named : readerOf(scope, unit.kind, unit.text);
-      return {quoted(binding.fields, unit), binding.filter};
+      return quoted(binding, unit);
     };
     if (unit.head.empty() || named) add(level, unit.sign, phrase());
     else addWithTextName(level, unit, scope, phrase);
@@ -437,20 +455,20 @@ private:
       edits = 2;
     }
     if (kind == Kind::PREFIX) {
-      add(level, unit.sign, {perField(binding->fields, kind, text, [&](const Field& f) {
+      add(level, unit.sign, perField(*binding, kind, text, [&](const Field& f) {
         api::PrefixQuery prefix;
         prefix.field = f.name;
         prefix.prefix = text;
         return prefix;
-      })});
+      }));
     } else if (kind == Kind::FUZZY && edits != 0) {  // foo~0 is a plain word
-      add(level, unit.sign, {perField(binding->fields, kind, text, [&](const Field& f) {
+      add(level, unit.sign, perField(*binding, kind, text, [&](const Field& f) {
         api::FuzzyQuery fuzzy;
         fuzzy.field = f.name;
         fuzzy.term = text;
         fuzzy.max_edits = edits;  // unset = AUTO by term length
         return fuzzy;
-      })});
+      }));
     } else {
       add(level, unit.sign, match(*binding, text));
     }
@@ -460,9 +478,9 @@ private:
   // PhraseQuery for analyzed TEXT, or all of its words where the field cannot
   // tell a phrase; for unanalyzed STRING/ID the whole quoted text is one exact
   // term, so it is a plain Match.
-  const api::Query* quoted(std::span<const Field> fields, const Unit& unit) {
+  Lowered quoted(const Binding& binding, const Unit& unit) {
     const api::Val* val = nullptr;
-    return perField(fields, unit.kind, unit.text, [&](const Field& f) -> api::Query {
+    return perField(binding, unit.kind, unit.text, [&](const Field& f) -> api::Query {
       bool text = f.type().type() == FieldType::Type::TEXT;
       if (text && ((TextFieldType&) f.type()).matchesPhrases()) {
         api::PhraseQuery phrase;
@@ -486,8 +504,7 @@ private:
   Lowered match(const Binding& binding, std::string_view text) {
     const api::Val* val = value(text);
     auto op = binding.filter ? api::Match_::Operator::AND : opts.operator_;
-    return {perField(binding.fields, Kind::WORD, text, [&](const Field& f) { return matchLeaf(f, val, op); }),
-            binding.filter};
+    return perField(binding, Kind::WORD, text, [&](const Field& f) { return matchLeaf(f, val, op); });
   }
 
   api::Match matchLeaf(const Field& field, const api::Val* val, api::Match_::Operator op) {
@@ -510,7 +527,7 @@ private:
   // sum across fields; a max-scoring dismax alternative is a future engine
   // question), and so does none, which matches nothing.
   template <typename Make>
-  const api::Query* perField(std::span<const Field> fields, Kind kind, std::string_view text, Make&& make) {
+  Lowered perField(const Binding& binding, Kind kind, std::string_view text, Make&& make) {
     auto weighted = [&](const Field& f) {
       api::Query leaf = asQuery(make(f));
       if (f.weight == 1.0f) return leaf;
@@ -520,13 +537,14 @@ private:
       return asQuery(boost);
     };
     boost::container::small_vector<api::Query, 8> leaves;
-    for (const Field& f : fields) {
+    for (const Field& f : binding.fields) {
       if (takes(f, text) && holds(f, kind, text)) leaves.push_back(weighted(f));
     }
-    if (leaves.size() == 1) return node(leaves[0]);
+    bool silent = saysNothing(binding, kind, text);
+    if (leaves.size() == 1) return {node(leaves[0]), binding.filter, silent};
     api::BooleanQuery bq;
     std::ranges::copy(leaves, api::build::allocArray(bq.optional, leaves.size(), arena));
-    return node(bq);
+    return {node(bq), binding.filter, silent};
   }
 
   static api::Query asQuery(api::Query q) { return q; }
@@ -657,7 +675,7 @@ private:
       std::pair<std::string_view, std::string_view> place{target->physicalName, keyPath(*target)};
       if (std::ranges::contains(seen, place)) return;
       seen.push_back(place);
-      any.push_back({exists(field)});
+      any.push_back({{exists(field)}});
     };
     for (const auto& f : opts.qualifiers.at(own.name).fields) add(f.field);
     if (any.empty()) {
@@ -733,6 +751,37 @@ private:
     return !exactOnly(f.type()) || coercible(f.type(), text);
   }
 
+  // Whether what was typed has no word for any text field that it would search,
+  // like punctuation, or a stop word where all of them leave it out.  Fields of
+  // other types could have it as a value, but then `rock & roll` would find
+  // nothing over a title and a sku.  A filter does ask for that value.  A prefix
+  // or fuzzy word is not analyzed when it is searched, so a filter that drops the
+  // word does not count: the* can still find theater.
+  bool saysNothing(const Binding& binding, Kind kind, std::string_view text) {
+    bool any = false;
+    for (const Field& f : binding.fields) {
+      if (f.type().type() != FieldType::Type::TEXT) {
+        if (binding.filter && takes(f, text)) return false;
+        continue;
+      }
+      any = true;
+      if (kind == Kind::PREFIX || kind == Kind::FUZZY) {
+        if (resolver().chain(*f.target)->hasWord(text)) return false;
+        continue;
+      }
+      TokenChain& chain = textChain(f);
+      chain.setValue(text);
+      chain.reset();
+      if (chain.tail->incrementToken()) return false;
+    }
+    return any;
+  }
+
+  // What analyzes words and phrases for a text field.
+  TokenChain& textChain(const Field& f) {
+    return analyzer ? resolver().analyzerChain(*analyzer) : *resolver().chain(*f.target);
+  }
+
   // Whether a field could have indexed a typed value.  One that rejects long
   // terms has no document with them, and refuses a query for them.
   bool holds(const Field& f, Kind kind, std::string_view text) {
@@ -740,9 +789,7 @@ private:
     if (f.type().type() != FieldType::Type::TEXT || kind == Kind::FUZZY) {
       return f.target->flatPrefix.size() + normalized(f, text).size() <= PackedTerm::MAX_LEN;
     }
-    const Analyzer* analyzer = nullptr;
-    if (!opts.analyzer.empty()) analyzer = globalAnalysisRegistry().compiledAnalyzer(opts.analyzer).get();
-    TokenChain& chain = analyzer ? resolver().analyzerChain(*analyzer) : *resolver().chain(*f.target);
+    TokenChain& chain = textChain(f);
     chain.setValue(text);
     chain.reset();
     while (chain.tail->incrementToken()) {

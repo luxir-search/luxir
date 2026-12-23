@@ -76,7 +76,8 @@ struct SimpleQueryResult {
 // not a PhraseQuery) so the emitted tree - the one echo mode shows - is the
 // honest representation.  Text stays uninterpreted: token bytes pass through,
 // and analysis happens at query build like every other node.  It is analyzed
-// here only to ask whether a field would refuse it.
+// here only to ask whether a field would refuse it, and whether it has any word:
+// what has none is left out where something else is typed, as in `rock & roll`.
 //
 // The tree refers to q and to the names in the options, which must outlive it.
 // It is spliced where the simple_query arm sat, and lowered by the same
