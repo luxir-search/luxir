@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <format>
 #include <limits>
 #include <optional>
 #include <random>
@@ -815,4 +816,33 @@ TEST_F(ScorerResetTest, freshProductsAcrossProtocolsAndEncodings) {
       checkEnum<DocsFreqEnum>(state, N);
     }
   }
+}
+
+// Scoring can stop at a full output with docs of the leading group read ahead.
+// The count that goes on from there has to find them.
+TEST_F(ScorerResetTest, countGoesOnBehindTheReadAheadOfALeadingGroup) {
+  constexpr int32_t kWindow = DocsEnumMeta::L1_DOCS, N = 4 * kWindow;
+  CollectionHelper helper;
+  std::vector<Doc> docs;
+  for (int32_t doc = 0; doc < N; doc++) {
+    bool first = doc < 2049 || (doc >= kWindow && doc < 6501);
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w", std::format("{} {}",
+        first ? "qa" : doc < 9001 ? "qb" : "pad", doc < kWindow - 64 || doc >= kWindow ? "qc" : "pad")));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT, 1);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  TermQuery a("body_w", "qa"), b("body_w", "qb"), c("body_w", "qc");
+  std::array<Query*, 2> either{&a, &b};
+  BooleanQuery group({}, either, {}, {});
+  std::array<Query*, 2> both{&group, &c};
+  BooleanQuery query(both, {}, {}, {});
+  Products products(*reader, query, Query::NEED_SCORES);
+  auto plan = products.supplier->planBulk(Use::SCORED_WINDOWS, {});
+  ASSERT_EQ(Answer::YES, plan.available);
+  auto* bulk = products.supplier->buildBulk(products.pool, plan);
+  ScoreWindow out;
+  int32_t resume = bulk->scoreNextWindow(out, nullptr, 0, kWindow + 64, std::numeric_limits<float>::lowest());
+  ASSERT_EQ(kWindow, resume);
+  bulk->prepareMembership();
+  EXPECT_EQ(9001 - kWindow, bulkCount(*bulk, nullptr, resume, N));
 }

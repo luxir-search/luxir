@@ -3936,6 +3936,12 @@ public:
     for (auto* term : candidateProhibitedTerms) term->prepareMembership();
     if (candidateLeadScoreScorer != nullptr) candidateLeadScoreScorer->prepareMembership();
     if (windowFilter != nullptr) windowFilter->prepareMembership();
+    // Counting reads the postings and not these buffers: a term with docs left
+    // in its buffer starts over, and seeks to where the count begins.
+    for (auto& term : leadGroupTerms) {
+      if (term.index < term.size) term.scorer->reset();
+      term.index = term.size = 0;
+    }
   }
 
   [[gnu::cold]] void reposition(int32_t target) override {
