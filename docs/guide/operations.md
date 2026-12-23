@@ -1,9 +1,10 @@
 # Operating Luxir
 
 Luxir runs as one process on one machine and hosts many isolated
-collections. Capacity comes from the size of that machine.
-Replication, sharding across nodes, failover orchestration, and snapshots are
-not built into the server yet; the
+collections. Each query runs on one node.
+[Replication](replication.md) keeps followers that serve searches, with manual
+failover. Sharding across nodes, automatic failover, and scheduled backups are
+not built in yet; the
 [production boundary](#current-production-boundary) at the end of this page
 lists what is missing.
 
