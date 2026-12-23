@@ -487,7 +487,7 @@ struct HttpStreamUpdateState {
 // request's teardown here on the task-arena thread.
 class HttpSearchRequest : public SearchRequest {
 public:
-  // Reserved at admission for the last-resort failure handoff to the shard.
+  // Reserved at admission for the failure handoff to the shard.
   ReservedHandlerAllocator<> failureAllocator;
   std::atomic<bool> failurePosted{false};
   std::unique_ptr<HttpSearchRequestState> requestState;
@@ -522,12 +522,11 @@ public:
   // All defined after HttpSession.
   ReplyStatus reply(SearchResponse& response) override;
   ReplyStatus replyDocs(SearchResponse& response);
-  // A response could not be rendered or queued: the client must not wait for
-  // a final line that never comes.  Before any output, answer with an internal
-  // error; after it, abort the stream so the truncation is visible.
-  void failDelivery(const SearchResponse& response) noexcept;
-  // Even the error response could not be built: the shard fails the request
-  // (answering if nothing started, else closing), then this frees it.
+  // Only inside a catch block.  A response could not be rendered or queued:
+  // the shard fails the request (answering if nothing started, else closing).
+  // That is the end for the client; later replies are dropped.
+  void postFailure() noexcept;
+  // Even the error response could not be built.
   void failDelivery() noexcept override;
   void resumeWhenDrained(std::function<void()> resume) override;
   // done() is inherited: releaseArena(&arena) frees this request (and its
@@ -776,26 +775,13 @@ public:
   }
 
   // Callable from any thread.  One-shot error response for a request that has
-  // not streamed anything yet (docs format, failure before the first flush).
-  // Dropped if the connection has failed or a streaming response already
-  // started (the abortStream contract covers that case).
+  // not streamed anything yet.  Dropped if the connection has failed or a
+  // streaming response already started (the abortStream contract covers that
+  // case).
   void respondErrorFromEngine(http::status status, std::string body, int retryAfter = 0) {
     post(
         [self = shared_from_this(), status, body = std::move(body), retryAfter]() mutable {
-          if (self->errored_) return;
-          if (self->ticketLost_.load(std::memory_order_relaxed)) {
-            // The lost line never arrives, so this connection cannot stream in
-            // order again.  Mid-stream, fail it.  Before any output, still
-            // answer, then close: abandoning output first drops parked and
-            // later lines instead of failing the connection under the answer.
-            if (self->headerSent_) {
-              self->failWrites(net::error::make_error_code(net::error::no_memory));
-              return;
-            }
-            self->keepAlive_ = false;
-            self->abandonOutput();
-          }
-          if (self->headerSent_) return;
+          if (self->errored_ || self->headerSent_) return;
           self->respondJson(status, std::move(body), retryAfter);
         });
   }
@@ -1012,8 +998,7 @@ private:
   // earlyLines_.
   std::atomic<uint64_t> lineTickets_{0};
   // Set when a line's handler could not be queued: its ticket never arrives,
-  // so the connection closes at its next shard handler instead of wedging
-  // (respondErrorFromEngine still answers if nothing has streamed).
+  // so the connection closes at its next shard handler instead of wedging.
   std::atomic<bool> ticketLost_{false};
   uint64_t nextLineTicket_ = 0;
   std::map<uint64_t, Pending> earlyLines_;
@@ -5156,7 +5141,7 @@ void HttpSession::run() {
 }
 
 SearchRequest::ReplyStatus HttpSearchRequest::reply(SearchResponse& response) {
-  if (response.proto.error) session->metricError((ErrorKind)response.proto.error->kind);
+  if (response.proto.error && !failurePosted) session->metricError((ErrorKind)response.proto.error->kind);
   if (format == HttpSearchFormat::DOCS) return replyDocs(response);
   // The line is rendered into an owned string, so once it is enqueued the proto
   // (and its arena) are dead weight - free them eagerly here instead of deferring
@@ -5166,14 +5151,15 @@ SearchRequest::ReplyStatus HttpSearchRequest::reply(SearchResponse& response) {
   auto status = ReplyStatus::OK;
   try {
     response.proto.more = !last;
-    if (session->aborted()) {
-      status = ReplyStatus::CANCEL;  // connection failed; skip the render
+    if (failurePosted || session->aborted()) {
+      status = ReplyStatus::CANCEL;  // nobody reads it; skip the render
     } else if (response.proto.error && !outputCommitted) {
       auto info = api::build::errorInfo(*response.proto.error);
       session->respondErrorFromEngine(httpStatusFor(info),
           renderSearchResponseBody(response.proto, requestState->proto.json_shorthand, jsonOptions),
           retryAfterSeconds(info.code));
     } else {
+      Signal::emit("httpSearchRender");
       int64_t queued = session->enqueueJson(
           renderSearchResponseBody(response.proto, requestState->proto.json_shorthand, jsonOptions), last);
       outputCommitted = true;
@@ -5181,7 +5167,7 @@ SearchRequest::ReplyStatus HttpSearchRequest::reply(SearchResponse& response) {
     }
   } catch (...) {
     status = ReplyStatus::CANCEL;
-    failDelivery(response);
+    postFailure();
   }
   if (last) {
     done();  // releases the request arena (this), its work guard, and session ref
@@ -5201,7 +5187,7 @@ SearchRequest::ReplyStatus HttpSearchRequest::replyDocs(SearchResponse& response
   bool last = response.last;
   auto status = ReplyStatus::OK;
   try {
-    if (session->aborted()) {
+    if (failurePosted || session->aborted()) {
       status = ReplyStatus::CANCEL;
     } else if (response.proto.error.has_value()) {
       if (outputCommitted) {
@@ -5213,6 +5199,7 @@ SearchRequest::ReplyStatus HttpSearchRequest::replyDocs(SearchResponse& response
             retryAfterSeconds(info.code));
       }
     } else {
+      Signal::emit("httpSearchRender");
       // Document bodies are a pure function of the batch: render them OUTSIDE
       // any lock (this is the expensive part).  Only run framing depends on
       // cross-emitter interleaving.
@@ -5250,7 +5237,7 @@ SearchRequest::ReplyStatus HttpSearchRequest::replyDocs(SearchResponse& response
     }
   } catch (...) {
     status = ReplyStatus::CANCEL;
-    failDelivery(response);
+    postFailure();
   }
   if (last) {
     done();  // releases the request arena (this), its work guard, and session ref
@@ -5260,32 +5247,19 @@ SearchRequest::ReplyStatus HttpSearchRequest::replyDocs(SearchResponse& response
   return status;
 }
 
-void HttpSearchRequest::failDelivery(const SearchResponse& response) noexcept {
+void HttpSearchRequest::postFailure() noexcept {
+  if (failurePosted.exchange(true)) return;
   try {
-    if (outputCommitted) {
-      session->abortStream();
-      return;
-    }
-    ErrorInfo info = ErrorInfo::of(ErrorKind::INTERNAL, "failed to render the response");
-    session->respondErrorFromEngine(httpStatusFor(info),
-                                    renderErrorBody(info, response.proto.request_id));
+    session->postCompletion(failureAllocator, [target = session, pin = shardPin, failure = std::current_exception()] {
+      std::rethrow_exception(failure);
+    });
   } catch (...) {
     try { session->abortStream(); } catch (...) {}
   }
 }
 
 void HttpSearchRequest::failDelivery() noexcept {
-  if (!failurePosted.exchange(true)) {
-    try {
-      auto failure = std::current_exception();
-      if (!failure) failure = std::make_exception_ptr(std::runtime_error("search response could not be delivered"));
-      session->postCompletion(failureAllocator, [target = session, pin = shardPin, failure] {
-        std::rethrow_exception(failure);
-      });
-    } catch (...) {
-      try { session->abortStream(); } catch (...) {}
-    }
-  }
+  postFailure();
   done();
 }
 
