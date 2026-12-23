@@ -7,6 +7,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cctype>
+#include <ranges>
+#include <set>
+
 #include "luxir/query/SimpleQueryInput.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/search/FilterCache.h"
@@ -579,6 +584,231 @@ TEST_F(SimpleQueryTest, planningDoesNotMultiplyWithGroupNesting) {
   int64_t shallow = descriptions(2);
   EXPECT_GT(shallow, 0);
   EXPECT_LT(descriptions(4), 6 * shallow);
+}
+
+// Random input, made as a tree and written out, against the rules of the guide
+// applied to the tree for each document by itself.
+class TypedInputTest : public LuxirTest {
+protected:
+  // name:value, name:"value" or name:( ... ).  t is text, k, y and p are values
+  // that filter, p in either of two fields; site is no name, so text.  They are
+  // the request's own names, or fields of the schema that patterns let be typed,
+  // or the request has no names at all.
+  struct Unit {
+    std::string name, value;
+    std::vector<Unit> members;
+    char sign = ' ';
+    bool pipe = false;  // before it
+  };
+  struct Book { std::string title, kind; int year; };
+  // What a unit says of one book.  Only `filter` is the same for all of them.
+  struct Says { bool holds, filter; };
+  struct Part : Says { bool plus = false, pipe = false; };
+
+  static constexpr std::string_view WORDS[] = {"dune", "messiah", "herbert", "site"};
+  CollectionHelper helper{"typed"};
+  std::vector<Book> books;
+  enum class Names { OWN, SCHEMA, NONE } names = Names::OWN;
+  bool all = false;  // the operator is AND
+  int minMatch = 0;
+
+  size_t upTo(size_t n) { return (size_t)rng.rint((uint64_t)n); }
+  static std::string bare(const std::string& text) { return text[0] == '"' ? text.substr(1, text.size() - 2) : text; }
+
+  std::vector<Unit> level(int depth) {
+    std::vector<Unit> units(1 + upTo(4));
+    for (Unit& u : units) {
+      u.sign = "   +--"[upTo(6)];
+      u.pipe = &u != &units[0] && upTo(3) == 0;
+      u.name = std::array{"", "", "t", "k", "y", "p", "site"}[upTo(7)];
+      size_t form = upTo(depth == 0 ? 3 : 5);
+      if (form >= 3) u.members = level(depth - 1);
+      else if (form == 2) u.value = std::array{"dune messiah", "messiah dune", "book", "1965"}[upTo(4)];
+      else u.value = std::array{"dune", "messiah", "herbert", "site", "book", "film", "1965", "2000"}[upTo(8)];
+      if (form == 2) u.value = "\"" + u.value + "\"";
+    }
+    return units;
+  }
+
+  // Whether a text is typed twice.
+  static bool repeats(const std::vector<Unit>& units, std::set<std::string>& texts) {
+    return std::ranges::any_of(units, [&](const Unit& u) {
+      if (u.name == "site" && !texts.insert(u.name).second) return true;
+      return u.members.empty() ? !texts.insert(bare(u.value)).second : repeats(u.members, texts);
+    });
+  }
+
+  std::string typed(const std::string& name) const {
+    if (names != Names::SCHEMA) return name;
+    return name == "t" ? "title_un" : name == "k" ? "kind_s" : name == "y" ? "year_i" : name;
+  }
+
+  std::string write(const std::vector<Unit>& units) const {
+    std::string out;
+    for (const Unit& u : units) {
+      if (!out.empty()) out += u.pipe ? " | " : " ";
+      if (u.sign != ' ') out += u.sign;
+      if (!u.name.empty()) out += typed(u.name) + ":";
+      out += u.members.empty() ? u.value : "(" + write(u.members) + ")";
+    }
+    return out;
+  }
+
+  // The words of a text in the title, in order if it is a phrase.
+  bool inTitle(const Book& book, const std::string& text) const {
+    auto has = [&](const std::string& words) { return (" " + book.title + " ").contains(" " + words + " "); };
+    if (text[0] == '"') return has(bare(text));
+    size_t colon = text.find(':');
+    if (colon < text.size() - 1 && std::isalpha(text[colon + 1])) return false;  // site:dune is one word
+    bool some = false, every = true;
+    for (auto part : std::views::split(text, ':')) {
+      if (part.empty()) continue;  // after "site:"
+      bool found = has(std::string(part.begin(), part.end()));
+      some |= found;
+      every &= found;
+    }
+    return all ? every : some;
+  }
+
+  // A value in a field, or if that cannot read it, in the one around the group.
+  Says value(const Book& book, std::span<const std::string> names, const std::string& text) const {
+    std::string bare = TypedInputTest::bare(text);
+    for (const auto& name : names | std::views::reverse) {
+      if (name == "k") return {book.kind == bare, true};
+      if (name == "p") return {book.kind == bare || std::to_string(book.year) == bare, true};
+      if (name == "y" && (bare == "1965" || bare == "2000")) return {book.year == std::stoi(bare), true};
+      if (name == "t") break;
+    }
+    return {inTitle(book, text), false};
+  }
+
+  // The parts that a unit is for the level it stands in.
+  void add(const Book& book, std::vector<std::string>& names, const Unit& u, bool pipe, std::vector<Part>& parts) const {
+    bool named = this->names != Names::NONE && (u.name == "t" || u.name == "k" || u.name == "y" || u.name == "p");
+    auto inside = [&]() -> Says {
+      if (named) names.push_back(u.name);
+      Says says = u.members.empty() ? value(book, names, u.value) : eval(book, names, u.members, 0);
+      if (named) names.pop_back();
+      return says;
+    };
+    bool plus = u.sign == '+';
+    if (named && u.members.empty()) {
+      // A value that the name cannot read leaves the name as text before it.
+      if (u.name == "y" && !u.value.contains("1965") && !u.value.contains("2000")) named = false;
+    }
+    if (named || u.name.empty()) {
+      parts.push_back({inside(), plus, pipe});
+    } else if (u.members.empty() && u.value[0] != '"') {
+      parts.push_back({value(book, names, u.name + ":" + u.value), plus, pipe});
+    } else {
+      Says name = value(book, names, u.name), rest = inside();
+      if (all || u.sign != ' ') {  // one unit, as if in parentheses
+        parts.push_back({judge({{name}, {rest}}, false, false, 0), plus, pipe});
+      } else {
+        parts.push_back({name, false, pipe});
+        parts.push_back({rest, false, false});
+      }
+    }
+  }
+
+  Says eval(const Book& book, std::vector<std::string>& names, const std::vector<Unit>& units, int least) const {
+    std::vector<Part> parts;
+    bool excluded = false, excludesValue = false, reaches = false;
+    for (const Unit& u : units) {
+      if (u.sign != '-') {
+        add(book, names, u, u.pipe && reaches, parts);
+        reaches = true;
+        continue;
+      }
+      std::vector<Part> one;
+      add(book, names, u, false, one);
+      excluded |= one[0].holds;
+      excludesValue |= one[0].filter;
+      reaches &= u.pipe;  // '|' on both sides reaches through
+    }
+    return judge(parts, excluded, excludesValue, least);
+  }
+
+  // '|' binds tighter than the space.  A filter restricts, except beside another
+  // alternative; there it adds no score, and the run is one clause.  Under OR a
+  // '+' requires its unit, and the filters beside that say nothing.
+  Says judge(const std::vector<Part>& parts, bool excluded, bool excludesValue, int least) const {
+    bool holds = true, restricts = false;
+    std::vector<bool> ranked;  // clauses of which some have to match
+    bool required = false;
+    size_t searching = 0;
+    auto runs = parts | std::views::chunk_by([](const Part&, const Part& next) { return next.pipe; });
+    for (auto run : runs) searching += !std::ranges::all_of(run, &Part::filter);
+    for (auto run : runs) {
+      bool any = std::ranges::any_of(run, &Part::holds);
+      bool filters = std::ranges::all_of(run, &Part::filter), mixed = !filters && std::ranges::any_of(run, &Part::filter);
+      if (!all && std::ranges::any_of(run, &Part::plus)) {
+        for (const Part& p : run) {
+          if (p.plus) (p.filter && filters ? restricts : required) = true;
+          if (p.plus) holds &= p.holds;
+          else if (!p.filter) ranked.push_back(p.holds);
+        }
+      } else if (filters) {
+        restricts = true;
+        holds &= any;
+      } else if (mixed || (all && (searching > 1 || std::ranges::distance(run) == 1))) {
+        if (all) holds &= any;
+        else ranked.push_back(any);
+        required |= all;
+      } else {
+        for (const Part& p : run) ranked.push_back(p.holds);
+      }
+    }
+    if (!required && !ranked.empty()) {
+      holds &= std::ranges::count(ranked, true) >= std::clamp<int64_t>(least, 1, (int64_t)ranked.size());
+    }
+    bool scores = required || !ranked.empty();
+    return {holds && !excluded, !scores && (restricts || excludesValue)};
+  }
+};
+
+TEST_F(TypedInputTest, randomInputFollowsTheGuide) {
+  for (int bits = 0; bits < 64; bits++) {
+    std::string title;
+    for (size_t w = 0; w < std::size(WORDS); w++) title += fmt::format("{}{}", w ? " " : "", bits >> w & 1 ? WORDS[w] : "x");
+    books.push_back({title, bits & 16 ? "book" : "film", bits & 32 ? 1965 : 2000});
+  }
+  std::vector<Doc> docs;
+  for (size_t i = 0; i < books.size(); i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "title_un", books[i].title, "kind_s", books[i].kind, "year_i", books[i].year));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  for (int round = 0; round < 3000; round++) {
+    auto units = level(2);
+    names = (Names)upTo(3);
+    all = upTo(2) == 0;
+    std::set<std::string> texts;
+    minMatch = (int)upTo(repeats(units, texts) ? 2 : 3);  // for min_match the engine takes equal clauses together
+    std::string q = write(units);
+    SCOPED_TRACE(fmt::format("{}: {} min_match {}", q, all ? "and" : "or", minMatch));
+    std::vector<size_t> wanted, found;
+    std::vector<std::string> around;
+    for (size_t i = 0; i < books.size(); i++) {
+      if (eval(books[i], around, units, minMatch).holds) wanted.push_back(i);
+    }
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("typed").topDocs("q").fields({"id"}).limit(-1);
+    std::string error;
+    std::string_view qualifiers = names == Names::NONE ? "{}" : names == Names::SCHEMA
+        ? R"({"*":{"filter":true},"*_un":{},"p":{"fields":["year_i","kind_s"],"filter":true}})"
+        : R"({"t":{"fields":["title_un"]},"k":{"fields":["kind_s"],"filter":true},"y":{"fields":["year_i"],"filter":true},
+            "p":{"fields":["year_i","kind_s"],"filter":true}})";
+    ASSERT_TRUE(api::read_json(top.rawQuery(), fmt::format(R"({{"simple_query":{{"fields":["title_un"],"operator":"{}","min_match":{},
+        "qualifiers":{}}}}})", all ? "and" : "or", minMatch, qualifiers), top.mr(), &error)) << error;
+    std::get<api::SimpleQuery>(top.rawQuery().kind).q = q;
+    req->execute();
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    if (req->docList()->row_count > 0) {
+      for (auto id : std::get<api::ColStr>(req->docList()->columns.at("id").kind).v) found.push_back(std::stoul(std::string(id)));
+    }
+    std::ranges::sort(found);
+    ASSERT_EQ(wanted, found);
+  }
 }
 
 // Plain input runs as the ordinary query it stands for: the same plan with the
