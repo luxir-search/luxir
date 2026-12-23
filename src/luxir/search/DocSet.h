@@ -572,7 +572,9 @@ public:
   /// the call site.
   template <class F>
   void intersect(std::span<const int32_t> docs, F&& callback) {
+    // Batches of candidates benefit from amortizing the control of these loops.
     if (words != nullptr) {
+      #pragma GCC unroll 2
       for (int32_t i = 0; i < (int32_t) docs.size(); i++) {
         int32_t doc = docs[(size_t) i];
         if ((words[(uint32_t) doc >> 6] >> (doc & 63)) & 1) {
@@ -582,6 +584,7 @@ public:
       return;
     }
     if (!arr.bound()) {
+      #pragma GCC unroll 2
       for (int32_t i = 0; i < (int32_t) docs.size(); i++) {
         callback(docs[(size_t) i], i);
       }

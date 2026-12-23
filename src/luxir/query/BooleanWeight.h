@@ -938,19 +938,17 @@ class BooleanQuery::MandOptBulkScorer final : public BulkScorer {
 
     int32_t blockDocs[Postings::DOCS_BLOCK_SIZE];
     float blockScores[Postings::DOCS_BLOCK_SIZE];
+    DocSetProbe accepted(filter);
     int32_t n;
     while ((n = mand->fillScoreBlock(blockDocs, blockScores,
                                      Postings::DOCS_BLOCK_SIZE, windowEnd)) > 0) {
-      for (int32_t i = 0; i < n; i++) {
-        int32_t doc = blockDocs[i];
-        if (!acceptsDoc(filter, doc)) {
-          continue;
-        }
+      accepted.intersect({blockDocs, (size_t) n}, [&](int32_t doc, int32_t i) LUXIR_INLINE {
+        if (!acceptsDoc(nullptr, doc)) return;
         assert(out.size < kWindowSize);
         out.docs[(size_t) out.size] = doc;
         out.scores[(size_t) out.size] = blockScores[i];
         out.size++;
-      }
+      });
     }
     applyOptSweeps(out);
     return mand->docId() != PostingsReader::END;
@@ -985,15 +983,13 @@ class BooleanQuery::MandOptBulkScorer final : public BulkScorer {
       if (opt->docId() < windowStart) {
         opt->advance(windowStart);
       }
+      DocSetProbe accepted(filter);
       int32_t n;
       while ((n = opt->fillScoreBlock(blockDocs, blockScores,
                                       Postings::DOCS_BLOCK_SIZE, windowEnd)) > 0) {
-        for (int32_t j = 0; j < n; j++) {
-          int32_t doc = blockDocs[j];
-          if (acceptsDoc(filter, doc)) {
-            addWindowScore(doc - windowStart, blockScores[j]);
-          }
-        }
+        accepted.intersect({blockDocs, (size_t) n}, [&](int32_t doc, int32_t j) LUXIR_INLINE {
+          if (acceptsDoc(nullptr, doc)) addWindowScore(doc - windowStart, blockScores[j]);
+        });
       }
     }
 
@@ -3034,22 +3030,32 @@ private:
     return batch.size;
   }
 
-  int32_t compactCandidateFilters(int32_t size, DocSet* filter) {
+  // Keep the first n candidates' docs and scores that the caller's filter and
+  // a filled window filter accept.
+  LUXIR_NOINLINE int32_t retainAccepted(DocSetProbe& accepted, bool fillFilter, int32_t n) {
+    int32_t* docs = candDocs.data();
+    float* scores = candScores.data();
     int32_t write = 0;
-    for (int32_t i = 0; i < size; i++) {
-      int32_t doc = candDocs[(size_t) i];
-      if (filter != nullptr && !filter->get(doc)) {
-        continue;
-      }
-      if (windowFilter != nullptr
-          && (windowFilter->probes()
-                  ? !windowFilter->acceptsProbe(doc)
-                  : !windowFilter->accepts(doc))) {
-        continue;
-      }
-      candDocs[(size_t) write++] = doc;
-    }
-    size = write;
+    accepted.intersect({docs, (size_t) n}, [&](int32_t doc, int32_t i) LUXIR_INLINE {
+      if (fillFilter && !windowFilter->accepts(doc)) return;
+      docs[write] = doc;
+      scores[write++] = scores[i];
+    });
+    return write;
+  }
+
+  // The same for docs alone, and any window filter.
+  LUXIR_NOINLINE int32_t retainAcceptedDocs(DocSetProbe& accepted, int32_t n) {
+    int32_t write = 0;
+    accepted.intersect(candDocs.first((size_t) n), [&](int32_t doc, int32_t) LUXIR_INLINE {
+      if (acceptsDoc(nullptr, doc)) candDocs[(size_t) write++] = doc;
+    });
+    return write;
+  }
+
+  int32_t compactCandidateFilters(int32_t size, DocSetProbe& accepted) {
+    size = retainAcceptedDocs(accepted, size);
+    int32_t write;
 
     assert(candidateFilters.size() == scorers.size());
     assert(candidateFilterDocSets.size() == scorers.size());
@@ -3161,6 +3167,7 @@ private:
     }
     const bool exactDrive =
         !competitivePruning && !disableExactScoredBoundsBypassForTests;
+    DocSetProbe accepted(filter);
     if constexpr (CandidateTermFeed) {
       assert(CandidatePostingsFeed);
       assert(candidateLeadScoreScorer != nullptr);
@@ -3266,7 +3273,7 @@ private:
         }
         lastDecided = candDocs[(size_t) n - 1];
         if constexpr (CandidateTermFeed) {
-          n = compactCandidateFilters(n, filter);
+          n = compactCandidateFilters(n, accepted);
           if (n > 0) {
             n = applyScoredProbeToCandidates<false>(
                 candidateLeadScoreScorer, n,
@@ -3284,20 +3291,7 @@ private:
         } else {
           bool fillFilter =
               windowFilter != nullptr && !windowFilter->probes();
-          if (filter != nullptr || fillFilter) {
-            int32_t w = 0;
-            // Candidate batches benefit from amortizing filter-loop control.
-            #pragma GCC unroll 2
-            for (int32_t i = 0; i < n; i++) {
-              int32_t doc = candDocs[(size_t) i];
-              if (filter != nullptr && !filter->get(doc)) continue;
-              if (fillFilter && !windowFilter->accepts(doc)) continue;
-              candDocs[(size_t) w] = doc;
-              candScores[(size_t) w] = candScores[(size_t) i];
-              w++;
-            }
-            n = w;
-          }
+          if (filter != nullptr || fillFilter) n = retainAccepted(accepted, fillFilter, n);
           for (size_t c = 1; c < scorers.size() && n > 0; c++) {
             const double remaining = exactDrive
                 ? std::numeric_limits<double>::infinity()
@@ -3362,6 +3356,7 @@ private:
 
     int32_t leadDoc = termClauseScoreDocId(0);
     if (leadDoc < min) leadDoc = termClauseScoreAdvance(0, min);
+    DocSetProbe accepted(filter);
 
     for (;;) {
       if (leadDoc == PostingsReader::END) {
@@ -3416,20 +3411,7 @@ private:
         lastDecided = candDocs[(size_t) n - 1];
 
         bool fillFilter = windowFilter != nullptr && !windowFilter->probes();
-        if (filter != nullptr || fillFilter) {
-          int32_t write = 0;
-          for (int32_t i = 0; i < n; i++) {
-            int32_t doc = candDocs[(size_t) i];
-            if (filter != nullptr && !filter->get(doc)) continue;
-            if (fillFilter && !windowFilter->accepts(doc)) continue;
-            if (write != i) {
-              candDocs[(size_t) write] = doc;
-              candScores[(size_t) write] = candScores[(size_t) i];
-            }
-            write++;
-          }
-          n = write;
-        }
+        if (filter != nullptr || fillFilter) n = retainAccepted(accepted, fillFilter, n);
 
         for (size_t c = 1; c < termClauses.size() && n > 0; c++) {
           double remaining = suffixMax[c];
@@ -3958,16 +3940,8 @@ private:
       sampleInput = size;
       doc = batch.nextDoc;
       nextCandidatePostingsLeadDoc = doc;
-      if (filter != nullptr || windowFilter != nullptr) {
-        int32_t write = 0;
-        for (int32_t i = 0; i < size; i++) {
-          int32_t candidate = candDocs[(size_t) i];
-          if (acceptsDoc(filter, candidate)) {
-            candDocs[(size_t) write++] = candidate;
-          }
-        }
-        size = write;
-      }
+      DocSetProbe accepted(filter);
+      if (filter != nullptr || windowFilter != nullptr) size = retainAcceptedDocs(accepted, size);
     } else {
       // This route is admitted only for a direct materialized DocSet lead;
       // generic verification-bearing leads use bounded window production.
@@ -3976,8 +3950,9 @@ private:
       if (doc < min) {
         doc = scorers[0]->advance(min);
       }
+      DocSetProbe accepted(filter);
       while (doc < max && size < candidateBatchSize) {
-        if (filter == nullptr || filter->get(doc)) {
+        if (accepted.get(doc)) {
           candDocs[(size_t) size++] = doc;
         }
         doc = scorers[0]->next();

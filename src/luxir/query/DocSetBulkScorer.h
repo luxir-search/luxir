@@ -109,11 +109,9 @@ class DocSetBulkScorer final : public BulkScorer {
           std::copy(matches.begin(), matches.end(), outDocs.begin());
           out.size = (int32_t) matches.size();
         } else {
-          for (int32_t doc : matches) {
-            if (extra->get(doc)) {
-              outDocs[(size_t) out.size++] = doc;
-            }
-          }
+          DocSetProbe(extra).intersect(matches, [&](int32_t doc, int32_t) LUXIR_INLINE {
+            outDocs[(size_t) out.size++] = doc;
+          });
         }
       }
     } else if (emit) {
@@ -214,11 +212,9 @@ public:
         }
       } else {
         int32_t survivors = 0;
-        for (int32_t doc : matches) {
-          if (extra->get(doc)) {
-            outDocs[(size_t) survivors++] = doc;
-          }
-        }
+        DocSetProbe(extra).intersect(matches, [&](int32_t doc, int32_t) LUXIR_INLINE {
+          outDocs[(size_t) survivors++] = doc;
+        });
         count += survivors;
         if (domainOut != nullptr && survivors != 0) {
           skipCount(SkipStats::bulkDomainWindowsFed);
