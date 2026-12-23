@@ -455,6 +455,10 @@ public:
     LUXIR_INLINE int64_t valueAt(int64_t index) {
       return values.valueAt(index);
     }
+
+    LUXIR_INLINE std::span<const int64_t> valuesFrom(int64_t index) {
+      return values.valuesFrom(index);
+    }
   };
 
 

@@ -788,6 +788,13 @@ public:
       if (index < decodedStart || index >= decodedEnd) decode(index);
       return decoded[index - decodedStart];
     }
+
+    // The decoded values from index on, at least one.
+    LUXIR_INLINE std::span<const int64_t> valuesFrom(int64_t index) {
+      assert(index >= 0 && index < column.numValues());
+      if (index < decodedStart || index >= decodedEnd) decode(index);
+      return {decoded + (index - decodedStart), (size_t)(decodedEnd - index)};
+    }
   };
 };
 

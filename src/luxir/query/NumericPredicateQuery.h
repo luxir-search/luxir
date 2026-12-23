@@ -254,11 +254,13 @@ public:
   // with IntColReader::Iterator, the benchmark's full column-scan baseline.
   template <class ColIter>
   class PredicateScorer final : public Query::ConstantScorer {
+    static constexpr bool kBulk = std::is_same_v<ColIter, IntColReader::Iterator>;
     IntColReader& reader;
     ColIter iter;
     const NumericPredicateQuery& query;
     bool allMatch;
     bool multi;
+    bool valueRange;  // every document has one value, and one range takes it
     int32_t docid = -1;
 
     LUXIR_INLINE void observe(int32_t doc) {
@@ -287,6 +289,56 @@ public:
       return docid != PostingsReader::END && rankMatches(docid, iter.rank());
     }
 
+    // Bit i: whether values[i] is in the query's range, for the n <= 64 of them.
+    LUXIR_INLINE uint64_t rangeMask(const int64_t* values, int32_t n) const {
+      const uint64_t lo = (uint64_t)query.envelope.lo, width = query.envelopeWidth;
+      uint64_t bits = 0;
+      if (n == 64) [[likely]] {
+        for (int32_t i = 0; i < 64; i++) bits |= (uint64_t)((uint64_t)values[i] - lo <= width) << i;
+        return bits;
+      }
+#pragma GCC novector
+      for (int32_t i = 0; i < n; i++) bits |= (uint64_t)((uint64_t)values[i] - lo <= width) << i;
+      return bits;
+    }
+
+    // The first document of [doc, end) with a value in the range, or end. Loads
+    // nothing but values per document: with the cursor's bounds and the query in
+    // memory, the time of a scan hung on where its loop was in the program.
+    LUXIR_NOINLINE int32_t scanValues(int32_t doc, int32_t end) {
+      const uint64_t lo = (uint64_t)query.envelope.lo, width = query.envelopeWidth;
+      while (doc < end) {
+        auto decoded = iter.values().valuesFrom(doc);
+        const int64_t* values = decoded.data();
+        const int32_t n = (int32_t)std::min<int64_t>((int64_t)decoded.size(), end - doc);
+        int32_t i = 0;
+        while (i < n && (uint64_t)values[i] - lo > width) i++;
+#ifndef NDEBUG
+        for (int32_t k = 0; k < std::min(i + 1, n); k++) observe(doc + k);
+#endif
+        doc += i;
+        if (i < n) break;
+      }
+      return doc;
+    }
+
+    // The same, with the next few values tested here: where many are in the
+    // range, a call for each would cost more than it saves.
+    LUXIR_INLINE int32_t scanRange(int32_t doc, int32_t end) {
+      constexpr int32_t kNear = 4;
+      if (end - doc >= kNear) {
+        auto values = iter.values().valuesFrom(doc);
+        if (values.size() >= (size_t)kNear) {
+#pragma GCC unroll 4
+          for (int32_t i = 0; i < kNear; i++, doc++) {
+            observe(doc);
+            if ((uint64_t)values[(size_t)i] - (uint64_t)query.envelope.lo <= query.envelopeWidth) return doc;
+          }
+        }
+      }
+      return scanValues(doc, end);
+    }
+
     // Calls scan(test) with this column's per-document test. Scans step with
     // iter.nextWhere, which keeps the cursor in registers, and store docid
     // once per call; a single-valued predicate gets its own small loop so the
@@ -307,7 +359,8 @@ public:
                 bool allMatch,
                 float constantScore)
       : Query::ConstantScorer(constantScore), reader(reader), iter(reader),
-        query(query), allMatch(allMatch), multi(reader.multiValued()) {}
+        query(query), allMatch(allMatch), multi(reader.multiValued()),
+        valueRange(kBulk && !allMatch && !multi && iter.allRows() && query.exactValues.empty()) {}
 
     [[gnu::cold]] void reset() override {
       iter.reset();
@@ -334,6 +387,10 @@ public:
     }
 
     int32_t next() override {
+      if constexpr (kBulk) if (valueRange) {
+        if (docid == PostingsReader::END) return docid;
+        return docid = iter.advance(scanRange(docid + 1, iter.rankEnd()));
+      }
       docid = withTest([this](auto test) { return iter.nextWhere(test); });
       return docid;
     }
@@ -341,6 +398,9 @@ public:
       assert(docid < target);
       docid = iter.advance(target);
       if (docid == PostingsReader::END) return docid;
+      if constexpr (kBulk) if (valueRange) {
+        return docid = iter.advance(scanRange(docid, iter.rankEnd()));
+      }
       docid = withTest([this](auto test) {
         return test(docid, iter.rank()) ? docid : iter.nextWhere(test);
       });
@@ -358,6 +418,9 @@ public:
       if (min >= max) return max;
       if (docid < min) docid = iter.advance(min);
       if (docid >= max) return docid;
+      if constexpr (kBulk) if (valueRange) {
+        return docid = iter.advance(scanRange(docid, std::min(max, iter.rankEnd())));
+      }
       docid = withTest([this, max](auto test) {
         if (test(docid, iter.rank())) return docid;
         return iter.nextWhere([&test, max](int32_t doc, int32_t rank) LUXIR_INLINE {
@@ -421,6 +484,20 @@ public:
       if (min >= max) return;
       if (docid < min) docid = iter.advance(min);
       if (docid >= max) return;
+      if constexpr (kBulk) if (valueRange) {
+        const int32_t end = std::min(max, iter.rankEnd());
+        for (int32_t doc = docid, n; doc < end; doc += n) {
+          auto values = iter.values().valuesFrom(doc);
+          int32_t index = doc - min, bit = index & 63;
+          n = (int32_t)std::min<int64_t>((int64_t)values.size(), std::min(end - doc, 64 - bit));
+          words[(size_t)(index >> 6)] |= rangeMask(values.data(), n) << bit;
+#ifndef NDEBUG
+          for (int32_t i = 0; i < n; i++) observe(doc + i);
+#endif
+        }
+        docid = iter.advance(max);
+        return;
+      }
       docid = withTest([this, words, min, max](auto test) {
         auto mark = [&test, words, min, max](int32_t doc, int32_t rank) LUXIR_INLINE {
           if (doc >= max) return true;
