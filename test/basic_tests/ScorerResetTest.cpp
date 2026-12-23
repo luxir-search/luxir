@@ -545,7 +545,7 @@ TEST_F(ScorerResetTest, freshProductsAcrossProtocolsAndEncodings) {
   checkBulk(*reader, *sparse, true);
   checkBulk(*reader, *scan, false);
   checkBulk(*reader, *exists, false);
-  checkBulk(*reader, *constant, false);
+  checkBulk(*reader, *constant, true);
   {
     // Ordinary unscored normalization drops score-only optionals. Keep
     // them here to exercise the reset contracts of the MandOpt products.
