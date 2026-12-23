@@ -47,7 +47,7 @@ class OwnershipRelation::Scorer final : public Query::Scorer {
       if (row >= childCount) return current = PostingsReader::END;
       target = cursor.owner(row).owner;
     }
-    return current = end == ownerCount ? PostingsReader::END : end;
+    return current = passed(end);
   }
 
   bool countFamily(int32_t first, int32_t end, int64_t count = 0) {
@@ -72,8 +72,17 @@ class OwnershipRelation::Scorer final : public Query::Scorer {
     return accepted;
   }
 
-  // The children that decided an owner are consumed, so asking about it again
-  // reads the decision.
+  // Counting the children of an owner consumes them, so every way to ask about
+  // an owner reads a decision that was made before. Empty if there is none.
+  std::optional<bool> decided(int32_t owner) const {
+    if (owner == verified) return accepted;
+    if (owner < current) return false;
+    return {};
+  }
+
+  // The position when all owners before end are decided.
+  int32_t passed(int32_t end) const { return end >= ownerCount ? PostingsReader::END : end; }
+
   int32_t acceptOwner(int32_t owner) {
     verified = owner;
     accepted = true;
@@ -336,13 +345,13 @@ public:
     if (scored) return Query::Scorer::advanceWindow(min, max);
     min = std::max(min, current);
     if (min >= max) return min;
-    if (min == verified && accepted) return min;
+    if (decided(min).value_or(false)) return min;
     if (probing) {
       while (min < max && approximateOwner(min, max) < max) {
         if (verifyOwner()) return current;
         min = current + 1;
       }
-      return current = std::max(current, max >= ownerCount ? PostingsReader::END : max);
+      return current = std::max(current, passed(max));
     }
     if (min >= ownerCount) return current = PostingsReader::END;
     max = std::min(max, ownerCount);
@@ -355,7 +364,7 @@ public:
         value = multiplier;
         return acceptOwner(min);
       }
-      return current = max == ownerCount ? PostingsReader::END : max;
+      return current = passed(max);
     }
     int32_t end = cursor.firstChild(max);
     int32_t row = cursor.firstChild(min);
@@ -373,7 +382,7 @@ public:
       if (owner >= max) return current = owner;
       row = cursor.firstChild(owner);
     }
-    return current = max == ownerCount ? PostingsReader::END : max;
+    return current = passed(max);
   }
 
   void fillWindowBits(std::span<uint64_t> words, int32_t start, int32_t end) override {
@@ -381,16 +390,26 @@ public:
     skipCount(SkipStats::countBulkFillCalls);
     if (start == end || ownerCount == 0) return;
     assert(start >= 0 && start <= end && end <= ownerCount);
-    current = end == ownerCount ? PostingsReader::END : end;
+    // The children of the last accepted owner can be consumed, also without bounds.
+    if (accepted && start <= verified && verified < end) {
+      int32_t offset = verified - start;
+      words[(size_t)offset >> 6] |= 1ULL << (offset & 63);
+    }
     for (int32_t first = start; first < end;) {
       int32_t limit = first + std::min(DocsEnumMeta::L1_DOCS, end - first);
       fillOwnerWindow(words.subspan((size_t)(first - start) / 64), first, limit);
       first = limit;
     }
+    current = std::max(current, passed(end));
   }
 
   void intersectCandidateBits(std::span<uint64_t> words, int32_t start) override {
     if (scored || candidates.empty()) return Query::Scorer::intersectCandidateBits(words, start);
+    if (ownerCount == 0) {
+      std::ranges::fill(words, 0);
+      return;
+    }
+    int32_t lastOwner = -1;
     // Boundary scratch is owner-window sized; child scratch is independent
     // of family size. Oversized families use the bounded single-owner probe.
     int32_t end = std::min(ownerCount, start + (int32_t)words.size() * 64);
@@ -402,8 +421,13 @@ public:
         while (bits) {
           int32_t bit = (int32_t)std::countr_zero(bits);
           int32_t owner = start + (int32_t)(w * 64) + bit;
-          if (domain && domain->advanceWindow(owner, owner + 1) != owner) words[w] &= ~(1ULL << bit);
-          else candidateOwners[count++] = owner;
+          lastOwner = owner;
+          auto known = decided(owner);
+          if (known ? !*known : domain && domain->advanceWindow(owner, owner + 1) != owner) {
+            words[w] &= ~(1ULL << bit);
+          } else if (!known) {
+            candidateOwners[count++] = owner;
+          }
           bits &= bits - 1;
         }
       }
@@ -423,9 +447,9 @@ public:
       } else if (count) {
         skipCount(SkipStats::joinBoundaryRuns);
         int32_t firstOwner = candidateOwners[0];
-        int32_t lastOwner = candidateOwners[count - 1] + 1;
-        auto run = boundaries.first((size_t)(lastOwner - firstOwner) + 1);
-        mapper.readBoundaries(firstOwner, lastOwner, run);
+        int32_t endOwner = candidateOwners[count - 1] + 1;
+        auto run = boundaries.first((size_t)(endOwner - firstOwner) + 1);
+        mapper.readBoundaries(firstOwner, endOwner, run);
         auto firstRow = [&](size_t candidate) { return (int32_t)run[(size_t)(candidateOwners[candidate] - firstOwner)]; };
         auto endRow = [&](size_t candidate) { return (int32_t)run[(size_t)(candidateOwners[candidate] - firstOwner) + 1]; };
         auto reject = [&](size_t candidate) {
@@ -484,7 +508,15 @@ public:
       }
       lo = hi;
     }
-    current = end == ownerCount ? PostingsReader::END : end;
+    // Nothing is known about owners behind the last candidate.
+    if (lastOwner < 0 || lastOwner < current) return;
+    int32_t offset = lastOwner - start;
+    if (words[(size_t)offset >> 6] >> (offset & 63) & 1) {
+      value = multiplier;
+      acceptOwner(lastOwner);
+    } else {
+      current = passed(lastOwner + 1);
+    }
   }
 
   [[gnu::cold]] void prepareMembership() override {

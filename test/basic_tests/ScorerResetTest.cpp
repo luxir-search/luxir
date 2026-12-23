@@ -7,6 +7,7 @@
 
 #include <array>
 #include <format>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <random>
@@ -49,6 +50,11 @@ struct Products {
   Query::ScorerPlan* pullPlan(int64_t leadCost, Use use = Use::MATCH_WINDOWS) {
     return supplier->resolve(pool, supplier->makePlanContext(
         Query::Demand::fromLeadCost(leadCost, use)));
+  }
+
+  // Null if it is known that nothing matches.
+  Query::Scorer* pull(int64_t leadCost) {
+    return supplier ? pullPlan(leadCost)->build(pool) : nullptr;
   }
 };
 
@@ -198,11 +204,14 @@ void checkBoundedPull(IndexReader& reader, Query& query, int64_t leadCost) {
 void checkAsks(IndexReader& reader, Query& query, int64_t leadCost, int32_t flags = 0) {
   int32_t maxDoc = reader.segments()[0].maxDoc();
   Products fresh(reader, query, flags);
-  auto matches = pullDocs(*fresh.pullPlan(leadCost)->build(fresh.pool), 0, maxDoc, false);
+  auto* all = fresh.pull(leadCost);
+  if (all == nullptr) return;
+  auto matches = pullDocs(*all, 0, maxDoc, false);
   for (uint32_t seed = 0; seed < 8; seed++) {
     SCOPED_TRACE(::testing::Message() << "asks seed=" << seed << " leadCost=" << leadCost);
     Products product(reader, query, flags);
-    checkMembershipAsks(*product.pullPlan(leadCost)->build(product.pool), matches, maxDoc, seed);
+    if (auto* scorer = product.pull(leadCost)) checkMembershipAsks(*scorer, matches, maxDoc, seed);
+    else EXPECT_TRUE(matches.empty());  // an exclusion was cached in between
   }
 }
 
@@ -815,6 +824,25 @@ TEST_F(ScorerResetTest, freshProductsAcrossProtocolsAndEncodings) {
       checkEnum<DocsOnlyEnum>(state, N);
       checkEnum<DocsFreqEnum>(state, N);
     }
+  }
+
+  // Last, as they leave the docs of excluded phrases cached for this reader.
+  Query* leaves[] = {dense, word, packed, shortTerm, pulse, term("qlate"), prefix, zone, zoneLate, pointArray,
+                     pointBits, sparse, scan, multi, existsRare, &phrase, &sloppy};
+  std::function<Query*(int)> tree = [&](int depth) -> Query* {
+    if (depth == 0 || random() % 4 == 0) return leaves[random() % std::size(leaves)];
+    auto some = [&](uint32_t n) {
+      auto clauses = queries.make_span<Query*>(n);
+      for (auto& clause : clauses) clause = tree(depth - 1);
+      return clauses;
+    };
+    uint32_t required = random() % 3, optional = random() % 4 + 2 * (required == 0);
+    return boolean(some(required), some(optional), some(random() % 2), some(random() % 4 == 0),
+                   (int)(random() % (optional + 1)));
+  };
+  for (int i = 0; i < 200; i++) {
+    SCOPED_TRACE(::testing::Message() << "random tree " << i);
+    checkAsks(*reader, *tree(2), i % 2 ? N : 0);
   }
 }
 

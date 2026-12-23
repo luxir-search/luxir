@@ -2303,7 +2303,10 @@ public:
     /// bit i for doc windowStart + i; no bit at or past windowEnd - windowStart
     /// is set. Windows arrive forward only but need not be contiguous: a
     /// consumer may skip windows, and the next fill resumes at its own start.
-    /// Afterwards docId() is not past the next match at or behind windowEnd.
+    /// A first window may begin before docId(); docs before it are decided,
+    /// and their bits may be missing.
+    /// Afterwards docId() is not past the next match at or behind windowEnd,
+    /// and never further back than before.
     virtual void fillWindowBits(std::span<uint64_t> windowBits, int32_t windowStart,
                                 int32_t windowEnd) {
       skipCount(SkipStats::countBulkFillCalls);
@@ -2354,6 +2357,8 @@ public:
     // Keep only matching candidates in a window-relative mask. Membership
     // verification is bounded to the set bits; gaps must not be scanned.
     // Set bits must name valid, monotonically visited docids (padding zero).
+    // Candidates before docId() are decided. The last candidate may be asked
+    // about again, and docs behind it are still open, also inside the mask.
     // Like advanceWindow, this can leave an unconfirmed approximation cursor;
     // continue through bounded membership, not docId()/score() or next().
     virtual void intersectCandidateBits(std::span<uint64_t> words, int32_t min) {
