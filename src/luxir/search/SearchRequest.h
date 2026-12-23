@@ -351,10 +351,11 @@ public:
     releaseArena(&arena);
   };
 
-  // Last resort when even building an error response fails; called only
-  // inside a catch block, with the failure in flight. Transports must
-  // terminate their outstanding request before releasing this arena. Local
-  // callers retain ownership and can inspect the absence of a response.
+  // Last resort when the final response cannot be completed, not even with an
+  // error; called only inside a catch block, with the failure in flight.
+  // Transports must terminate their outstanding request before releasing this
+  // arena. Local callers retain ownership and can inspect the absence of a
+  // response.
   virtual void failDelivery() noexcept {}
 
   // --- Streaming-emit completion protocol -----------------------------------
@@ -395,6 +396,8 @@ private:
   bool finalSent = false;
 
   void maybeSendFinal(bool endingStream);
+  // Completes the final response, with what the request did.
+  void prepareReply();
 };
 
 // A response object that can be used to send back results to the client.

@@ -95,6 +95,22 @@ TEST_F(HttpFailureTest, finalizationFailureKeepsPausedEmitterAliveUntilCompletio
   small.shutdown();
 }
 
+TEST_F(HttpFailureTest, aFailureBeforeTheFinalReplyEndsTheRequest) {
+  helper.indexAll(std::array{flatdoc("id", "a"), flatdoc("id", "b"), flatdoc("id", "c")}, UpdateMessage::COMMIT);
+  HttpServer small(*luxirNode, 1, 0, 1);
+  small.start();
+  Signal::listen("searchReply", [](void*, void*, void*) -> void* { throw std::bad_alloc(); });
+  auto search = [&](const char* body) {
+    return httpRequest(small.getPort(), http::verb::post, "/collections/main/_search", body);
+  };
+  EXPECT_EQ(429, search(R"({"query":{"all":true}})").result_int());
+  // The end of a paused stream: the client sees that the response is cut off.
+  EXPECT_THROW(search(R"({"query":{"all":true},"batch_size":1})"), beast::system_error);
+  Signal::unlisten("searchReply");
+  EXPECT_EQ(200, search(R"({"query":{"all":true},"batch_size":1})").result_int());
+  small.shutdown();
+}
+
 // The failure of a batch is the answer; the end of the stream adds no second one.
 TEST_F(HttpFailureTest, aBatchThatCannotBeRenderedIsAnsweredOnce) {
   helper.indexAll(std::array{flatdoc("id", "a"), flatdoc("id", "b"), flatdoc("id", "c")}, UpdateMessage::COMMIT);

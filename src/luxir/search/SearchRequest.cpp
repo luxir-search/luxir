@@ -341,53 +341,62 @@ void SearchRequest::maybeSendFinal(bool endingStream) {
       if (lastResponse->proto.error.has_value()) lastResponse->proto.ops = {};
     }
   }
-  if (send) {
-    settleFilterUses(!lastResponse->proto.error.has_value() && !control.stopRequested());
-    // The only clock read at the end of a request: no other thread touches
-    // lastResponse once finalSent is decided.
-    auto end = std::chrono::steady_clock::now();
-    lastResponse->proto.took_us = microsSince(startTime, end);
-    if (!warnings.empty()) engine.metrics().add(MetricCounter::SEARCH_WARNINGS);
-    // Every task and stream has ended: the read counts are final.
-    uint64_t readRounds = readCounts.rounds.load(std::memory_order_relaxed);
-    uint64_t readRanges = readCounts.ranges.load(std::memory_order_relaxed);
-    uint64_t readBytes = readCounts.bytes.load(std::memory_order_relaxed);
-    // Readahead still in flight may add to these later; the reply does not wait for it.
-    uint64_t sourceRequests = readContext->requests.load(std::memory_order_relaxed);
-    uint64_t sourceBytes = readContext->bytes.load(std::memory_order_relaxed);
-    if (auto& profile = lastResponse->proto.profile) {
-      profile->source_requests = sourceRequests;
-      profile->source_bytes = sourceBytes;
-      profile->read_rounds = readRounds;
-      profile->read_ranges = readRanges;
-      profile->read_bytes = readBytes;
-    }
-    if (sourceRequests) {
-      auto& metrics = engine.metrics();
-      metrics.add(MetricCounter::SEARCH_SOURCE_REQUESTS, sourceRequests);
-      metrics.add(MetricCounter::SEARCH_SOURCE_BYTES, sourceBytes);
-    }
-    if (readRounds) {
-      auto& metrics = engine.metrics();
-      metrics.add(MetricCounter::SEARCH_READ_ROUNDS, readRounds);
-      metrics.add(MetricCounter::SEARCH_READ_RANGES, readRanges);
-      metrics.add(MetricCounter::SEARCH_READ_BYTES, readBytes);
-    }
-    if (counting) {
-      const auto& error = lastResponse->proto.error;
-      auto outcome = !error ? MetricOutcome::OK
-          : error->code == "request_cancelled" ? MetricOutcome::CANCELLED : MetricOutcome::ERROR;
-      count(outcome, end);
-    }
-    logIfSlow(end);
-    // Log lines are formatted now but written after the reply: a log write
-    // can block on a contended disk, and the client must not wait on it.
-    // reply() may delete *this*, so the lines move to a local first.
-    logs::DeferredLog afterReply;
+  if (!send) return;
+  // Log lines are formatted before the reply but written after it: a log write
+  // can block on a contended disk, and the client must not wait on it.
+  // reply() may delete *this*, so the lines move to a local first.
+  logs::DeferredLog afterReply;
+  try {
+    prepareReply();
     deferredLogs.moveTo(afterReply);
-    inflight.phase(InflightPhase::REPLYING);
-    reply(*lastResponse);  // may delete *this*; nothing after this call
+    Signal::emit("searchReply");
+  } catch (...) {
+    failDelivery();  // may delete *this*
+    return;
   }
+  reply(*lastResponse);  // may delete *this*; nothing after this call
+}
+
+void SearchRequest::prepareReply() {
+  settleFilterUses(!lastResponse->proto.error.has_value() && !control.stopRequested());
+  // The only clock read at the end of a request: no other thread touches
+  // lastResponse once finalSent is decided.
+  auto end = std::chrono::steady_clock::now();
+  lastResponse->proto.took_us = microsSince(startTime, end);
+  if (!warnings.empty()) engine.metrics().add(MetricCounter::SEARCH_WARNINGS);
+  // Every task and stream has ended: the read counts are final.
+  uint64_t readRounds = readCounts.rounds.load(std::memory_order_relaxed);
+  uint64_t readRanges = readCounts.ranges.load(std::memory_order_relaxed);
+  uint64_t readBytes = readCounts.bytes.load(std::memory_order_relaxed);
+  // Readahead still in flight may add to these later; the reply does not wait for it.
+  uint64_t sourceRequests = readContext->requests.load(std::memory_order_relaxed);
+  uint64_t sourceBytes = readContext->bytes.load(std::memory_order_relaxed);
+  if (auto& profile = lastResponse->proto.profile) {
+    profile->source_requests = sourceRequests;
+    profile->source_bytes = sourceBytes;
+    profile->read_rounds = readRounds;
+    profile->read_ranges = readRanges;
+    profile->read_bytes = readBytes;
+  }
+  if (sourceRequests) {
+    auto& metrics = engine.metrics();
+    metrics.add(MetricCounter::SEARCH_SOURCE_REQUESTS, sourceRequests);
+    metrics.add(MetricCounter::SEARCH_SOURCE_BYTES, sourceBytes);
+  }
+  if (readRounds) {
+    auto& metrics = engine.metrics();
+    metrics.add(MetricCounter::SEARCH_READ_ROUNDS, readRounds);
+    metrics.add(MetricCounter::SEARCH_READ_RANGES, readRanges);
+    metrics.add(MetricCounter::SEARCH_READ_BYTES, readBytes);
+  }
+  if (counting) {
+    const auto& error = lastResponse->proto.error;
+    auto outcome = !error ? MetricOutcome::OK
+        : error->code == "request_cancelled" ? MetricOutcome::CANCELLED : MetricOutcome::ERROR;
+    count(outcome, end);
+  }
+  logIfSlow(end);
+  inflight.phase(InflightPhase::REPLYING);
 }
 
 static ErrorInfo failureInfo(const RequestControl& control, ErrorKind fallback,
