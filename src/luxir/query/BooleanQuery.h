@@ -511,11 +511,8 @@ private:
       }
       result.byClause[i] = slot;
       duplicate.count++;
-      duplicate.boost += peeled.boost;
-      if (!std::isfinite(duplicate.boost)) {
-        throw std::runtime_error(
-            "summed duplicate-clause boost must be finite");
-      }
+      // Equal clauses are one, also where only an infinite float has their sum.
+      duplicate.boost = std::min(duplicate.boost + peeled.boost, std::numeric_limits<float>::max());
     }
     return result;
   }
