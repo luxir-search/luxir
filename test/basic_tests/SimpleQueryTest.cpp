@@ -335,6 +335,79 @@ TEST_F(SimpleQueryTest, minMatchOnRequiredTopLevelIsSilentlyInapplicable) {
   EXPECT_TRUE(req->respWarnings().empty());
 }
 
+// Text that a field refuses is searched as well as the fields allow.  It never
+// fails the request, and it costs no warning.
+TEST_F(SimpleQueryTest, typedTextNeverFails) {
+  LuxirConfig config;
+  config.search.multiterm_min_prefix_length = 3;
+  LuxirNode node(config);
+  CollectionHelper strict(node, "strict");
+  auto arena = std::make_unique<std::pmr::monotonic_buffer_resource>();
+  api::SchemaDef schema;
+  std::string error;
+  ASSERT_TRUE(api::read_json(schema, R"({"fields":{
+      "title":{"type":"text","analyzer":"standard"}, "tags":{"type":"text","analyzer":"standard","index_options":"freqs"},
+      "stored":{"type":"text","index_options":"freqs","stored_phrases":true},
+      "sku":{"type":"string","long_terms":"reject"}, "short":{"type":"text","long_terms":"reject"},
+      "code":{"type":"string","index":"none","column":true}, "count":{"type":"int"}, "price":{"type":"decimal","scale":2},
+      "ip":{"type":"ip"}, "day":{"type":"date"}, "vec":{"type":"vector","dims":2}, "at":{"type":"geo_point"},
+      "attrs":{"type":"flattened","long_terms":"reject"}, "sub":{"type":"nested"}, "sub.name":{"type":"text"}}})",
+      *arena, &error)) << error;
+  strict.collection().updateSchema(schema, api::SchemaRequest_::Mode::SET);
+  strict.indexAll({flatdoc("id", "a", "title", "quick brown", "sku", "s1"),
+                   flatdoc("id", "b", "title", "brown quick", "short", "quick", "stored", "brown quick"),
+                   flatdoc("id", "c", "tags", "brown quick", "sku", "quick"),
+                   flatdoc("id", "d", "title", "qu", "stored", "quick brown"),
+                   flatdoc("id", "e", "title", "_version_ 1")}, UpdateMessage::COMMIT);
+  std::string lengthy(300, 'x');
+  auto run = [&](std::string q, std::string_view options, bool quiet) {
+    for (size_t at; (at = q.find("LONG")) != std::string::npos;) q.replace(at, 4, lengthy);
+    auto req = localReq(strict.getSearchEngine());
+    auto& top = req->collection("strict").topDocs("q").fields({"id"}).limit(-1);
+    EXPECT_TRUE(api::read_json(top.rawQuery(), fmt::format(R"({{"simple_query":{{{}}}}})", options), top.mr(), &error)) << error;
+    std::get<api::SimpleQuery>(top.rawQuery().kind).q = build::arenaStr(top.mr(), q);
+    req->execute();
+    EXPECT_TRUE(req->ok()) << q << ": " << req->errorMsg();
+    if (!req->ok()) return std::string("failed");
+    EXPECT_TRUE(!quiet || req->respWarnings().empty()) << q << ": " << req->respWarnings()[0].message;
+    std::string ids;
+    for (const auto& doc : req->getDocs()) ids += std::get<std::string>(*find(doc, "id"));
+    std::ranges::sort(ids);
+    return ids;
+  };
+
+  std::string_view all = R"("fields":["title","tags","stored","sku","short","id"],"qualifiers":["*","_version_"])";
+  std::string_view and_ = R"("operator":"and","fields":["title","tags"])";
+  std::string_view own = R"("fields":["title"],"qualifiers":{"t":{"fields":["title","tags"]},"f":{"fields":["tags"],"filter":true},"s":{"fields":["sku","title"]},"k":{"fields":["sku"],"filter":true}})";
+  struct Case { std::string_view q, options, ids; };
+  for (const Case& c : std::initializer_list<Case>{
+      // A name that is only retrieved.
+      {"_version_:1", all, "e"}, {"_version_:*", all, ""}, {"-_version_:1 quick", all, "abcd"},
+      // Prefixes shorter than the limit are words, with what stands around them.
+      {"qui*", all, "abcd"}, {"qu*", all, "d"}, {"title:qu*", all, "d"}, {"title:(qu* s1)", all, "d"},
+      {"quick -qu*", all, "abc"}, {"t:qu*", own, "d"},
+      // Values that a field rejects.  The 1 of LONG~1 is a word of its own.
+      {"LONG", all, ""}, {"LONG quick", all, "abcd"}, {"+LONG quick", all, ""}, {"quick -LONG", all, "abcd"},
+      {"LONG~ \"LONG\" LONG*", all, ""}, {"short:LONG sku:LONG~1 sku:\"LONG\" sku:s1", all, "ae"},
+      {"sku:(LONG s1)", all, "a"}, {"s:LONG s:s1", own, "a"},
+      // As a filter such a value has no document.
+      {"quick k:s1", own, "a"}, {"quick k:LONG", own, ""}, {"quick -k:LONG", own, "ab"}, {"quick | k:LONG", own, "ab"},
+      // Phrases where the field has no positions are all of their words.
+      {"\"quick brown\"", all, "acd"}, {"\"brown quick\"~0", and_, "bc"}, {"tags:\"quick brown\"~1", all, "c"},
+      {"tags:\"quick fox\"", all, ""}, {"tags:(\"quick brown\")", all, "c"}, {"quick -\"quick brown\"", all, "b"},
+      {"\"quick brown\"", and_, "ac"}, {"t:\"quick brown\"", own, "ac"}, {"f:\"quick brown\"", own, "c"}}) {
+    EXPECT_EQ(c.ids, run(std::string(c.q), c.options, true)) << c.q;
+  }
+  // Whatever a name leads to, and whatever follows it.
+  for (auto name : {"title", "tags", "stored", "sku", "short", "code", "count", "price", "ip", "day", "vec", "at", "attrs",
+                    "attrs.a", "sub", "sub.name", "id", "_version_", "none"}) {
+    for (std::string_view value : {"x", "1", "x*", "1*", "xyz*", "x~", "1~1", "*", "\"a b\"", "\"a b\"~2", "\"1\"", "LONG", "LONG*",
+                                   "LONG~", "\"LONG a\"", "(x 1 \"a b\" LONG x* xyz~)", "\\*", "\xff", "\"\xff \xe3\""}) {
+      run(fmt::format("{}:{} -{}:{}", name, value, name, value), all, false);
+    }
+  }
+}
+
 // A key path of a flattened field is a target of its own.
 TEST_F(SimpleQueryTest, keyPathsAsNames) {
   SchemaBuilder schema;

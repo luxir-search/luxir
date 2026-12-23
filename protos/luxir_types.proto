@@ -1219,10 +1219,10 @@ message Qualifier {
   repeated WeightedField fields = 1;
 
   // The value is an exact one, in any of the fields; in a text field, all of its
-  // terms, or their phrase when the value is quoted. It goes into the filter list
-  // of its clause level, so it always restricts that level, whatever the
-  // operator, and never scores. So does a group of only filters and exclusions.
-  // Alternatives that are all filters
+  // terms, or their phrase when the value is quoted and the field can match
+  // phrases. It goes into the filter list of its clause level, so it always
+  // restricts that level, whatever the operator, and never scores. So does a
+  // group of only filters and exclusions. Alternatives that are all filters
   // (year:1965 | year:1966) are one filter; beside any other alternative it is
   // an ordinary one that adds no score. A filter has no vote of its own in
   // min_match, but it can give the vote of such alternatives, which are together

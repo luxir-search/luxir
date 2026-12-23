@@ -503,7 +503,7 @@ nothing.
 | `too_many_expansions` | A query expands more terms in one segment than the configured cap. A merge can change whether the query passes. |
 | `too_many_terms_examined` | Dictionary scans, matching or not, exceed the request-wide configured visit limit, including fuzzy scans and refills. |
 | `too_many_expansion_postings` | The summed docFreq of selected terms exceeds the configured request-wide estimate limit. This counts estimated postings, not postings decoded; fuzzy's scored rewrite does not count toward it. |
-| `pattern_prefix_too_short` | An unbounded prefix, wildcard, or regex query has fewer literal leading bytes than the configured minimum. This rule looks only at the normalized pattern, never the index or cache. A type-ahead endpoint using N rejects keystrokes shorter than N. |
+| `pattern_prefix_too_short` | An unbounded prefix, wildcard, or regex query has fewer literal leading bytes than the configured minimum. This rule looks only at the normalized pattern, never the index or cache. `simple_query` searches a shorter prefix as a word instead. |
 
 A prefix query with `max_expansions` keeps at most that many terms per segment.
 The selected count is subject to any configured `too_many_expansions` cap, and
@@ -673,6 +673,30 @@ applies when the rescore is a non-scoring filter. In the expression form:
 | `qualifiers` | The [names that can be typed as `name:value`](#qualifiers). None by default, so `title_t:dune` is text; `["*"]` allows every queryable field. |
 | `analyzer` | Optional [registered analyzer name](#query-time-analyzer) for term and phrase clauses on text fields. Other fields and prefix and fuzzy clauses are unaffected. |
 
+What can be typed:
+
+| Input | Finds |
+|---|---|
+| `dune messiah` | either word, or with `"operator": "and"` both |
+| `+dune` | only documents with it |
+| `-dune` | only documents without it |
+| `dune \| messiah` | either one, whatever the `operator` |
+| `"dune messiah"`, `"dune messiah"~2` | the phrase, exactly or with up to two positions of slop |
+| `( ... )` | a group, which counts as one clause |
+| `mess*` | words that begin so |
+| `mesiah~`, `mesiah~1` | similar words, by default with edits for the length of the word, `2` at most |
+| `title_t:dune`, `title_t:"dune messiah"`, `title_t:( ... )` | a value, a phrase or a group in one field, if `qualifiers` has the name |
+| `title_t:*` | documents with any value in such a field |
+| `*`, `*:*` | every document |
+
+`+`, `-` and `|` mean something only at the beginning of the input, after a space
+or after `(`, so `rock-n-roll`, `c++` and `dune|messiah` are words, and `|` needs
+a space before it. A quote opens a phrase only there too, or after a sign or a
+name. `*` and `~` count at the end of a word. A `\` makes the next character text;
+the characters that can need one are `+ - | " ( ) * ~ :` and `\` itself. Input
+with every one of them escaped is searched as words: `\*:\*` is not every
+document.
+
 `|` makes alternatives of the two clauses beside it, and it binds tighter than
 the space. With `"operator": "and"`, `dune | messiah herbert` therefore means
 (`dune` or `messiah`) and `herbert`. Use parentheses for the other reading:
@@ -703,7 +727,14 @@ as `-(site: (a b))`, and with `"operator": "and"` they are together one
 alternative beside a `|`.
 
 Unsupported syntax in `q` degrades to literal terms or produces a search
-warning. The [Quickstart](quickstart.md#forgiving-end-user-search)
+warning. Text that a field cannot be asked for does not fail the request
+either. In a text field with neither positions nor `stored_phrases`, a phrase
+finds the documents with all of its words. A prefix shorter than the server's
+minimum is searched as a word. A field that rejects long terms has no match for
+a longer value. What can still fail a request for what was typed are the other
+[expansion limits](#expansion-limits), which are off by default: a prefix such as
+`r*` can exceed any of them, and a fuzzy word the one on examined terms. The
+[Quickstart](quickstart.md#forgiving-end-user-search)
 shows the intended search-box use.
 
 Expansion fields are resolved through `search` and deduplicated by physical
@@ -749,11 +780,12 @@ long form says what each name does, and can define names of your own:
   matches a value.
 - `"filter": true` matches an exact value instead, in any of the fields, which
   can also be numbers, dates or strings but have no weights. In a text field it
-  matches all the terms of the value, or their phrase if the value is quoted. It
-  restricts the results without scoring them, whatever the `operator`: the query
-  above needs `t:dune` or `herbert`, and the year. Several filters all apply. For
-  a choice, use `year:(1965 | 1966)`, or `year:1965 | year:1966`, which is one
-  filter.
+  matches all the terms of the value, or their phrase if the value is quoted and
+  the field can match phrases. It restricts the results without scoring them,
+  whatever the `operator`: the query above needs `t:dune` or `herbert`, and the
+  year. Several filters all apply. For a choice, use `year:(1965 | 1966)`, or
+  `year:1965 | year:1966`, which is one filter. A value that no document can
+  have, such as one that is too long for the field, finds nothing.
 
 Beside any other clause, `|` makes a filter an ordinary alternative that adds no
 score: `dune | year:1965` finds either. `-year:1965` excludes the documents that

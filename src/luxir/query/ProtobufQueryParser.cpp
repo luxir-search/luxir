@@ -498,6 +498,7 @@ luxir::Query* ProtobufQueryParser::parseSimpleQuery(
   options.min_match = sq.min_match;
   queryAnalyzer(sq.analyzer);  // an unknown name is an error even with no TEXT clause
   options.analyzer = sq.analyzer;
+  options.min_prefix_length = context.minLiteralPrefix;
 
   SimpleQueryResult result = luxir::parseSimpleQuery(sq.q, options, pool);
   for (const auto& w : result.warnings) {

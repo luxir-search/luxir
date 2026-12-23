@@ -2180,8 +2180,13 @@ Search has its own limits:
   - `search.multiterm-min-prefix-length`: pattern-only minimum literal prefix in
     bytes for unbounded prefix, wildcard, and regex queries, and for a
     `match_phrase_prefix` whose `max_expansions` exceeds the default `50`.
-    Finite languages are exempt. It never consults the index or cache. A type-ahead endpoint
-    using N rejects keystrokes shorter than N. Default `0` disables the rule.
+    Finite languages are exempt. It never consults the index or cache. Default `0`
+    disables the rule.
+
+  For a search box, use the minimum prefix length: `simple_query` searches a
+  shorter prefix as a word, and the request does not fail. The other three also
+  hold for what a user types, and fail the request: a typed prefix such as `r*`
+  can exceed any of them, and a fuzzy word such as `roc~` the one on examined terms.
 - `multi_match` field lists containing patterns may resolve to at most `64`
   distinct physical targets after resolving search bindings and deduplicating,
   including explicit fields. See [Multi-match](query-reference.md#field-patterns).

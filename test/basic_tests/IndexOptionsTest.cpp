@@ -187,15 +187,6 @@ TEST_F(IndexOptionsTest, positionlessPhraseCapabilityCheckedAfterAnalysis) {
   put(R"({"fields":{"msg":{"type":"text","index_options":"freqs"}}})");
   EXPECT_TRUE(scores(R"(msg:"disk full")", &error).empty());
   EXPECT_NE(std::string::npos, error.find("stored_phrases: true")) << error;
-
-  // So does a quoted filter of simple_query, which means the phrase.
-  auto req = localReq(helper.getSearchEngine());
-  auto& top = req->collection("main").topDocs("q");
-  ASSERT_TRUE(api::read_json(top.rawQuery(), R"({"simple_query":{"q":"kind:\"disk full\"","fields":["id"],
-      "qualifiers":{"kind":{"fields":["msg"],"filter":true}}}})", top.mr()));
-  req->execute();
-  EXPECT_FALSE(req->ok());
-  EXPECT_NE(std::string::npos, req->errorMsg().find("field 'msg'")) << req->errorMsg();
 }
 
 TEST_F(IndexOptionsTest, storedPhraseSlopMatchesIndexedPositionsAcrossValues) {

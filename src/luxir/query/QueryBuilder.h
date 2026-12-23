@@ -412,7 +412,7 @@ private:
       return pool.make<TermQuery>(field, terms[0], boost);
     }
     auto& type = textFieldType(target);
-    if (!type.hasPositions() && !type.storedPhrases) {
+    if (!type.matchesPhrases()) {
       throw std::runtime_error(std::format(
           "Phrase query on field '{}' requires indexed positions or stored_phrases: true", field));
     }

@@ -15,6 +15,7 @@
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <fmt/format.h>
 
+#include "luxir/analysis/AnalysisRegistry.h"
 #include "luxir/api/build.h"
 #include "luxir/schema/FieldPattern.h"
 #include "luxir/util/ApiError.h"
@@ -424,22 +425,26 @@ private:
     }
 
     if (named) text = unit.text;
+    const Binding* binding = named ? &*named : &readerOf(scope, kind, text);
+    if (kind == Kind::PREFIX && tooShort(*binding, text)) {
+      kind = Kind::WORD;  // which the same fields can search
+      text = api::build::arenaStr(arena, fmt::format("{}{}", text, unit.suffix));
+    }
     std::optional<int32_t> edits = unit.edits;
     if (kind == Kind::FUZZY && edits > 2) {
       warn("fuzzy_clamped",
            fmt::format("fuzzy edit distance {} clamped to the supported maximum of 2", *edits));
       edits = 2;
     }
-    const Binding& binding = named ? *named : readerOf(scope, kind, text);
     if (kind == Kind::PREFIX) {
-      add(level, unit.sign, {perField(binding.fields, text, [&](const Field& f) {
+      add(level, unit.sign, {perField(binding->fields, kind, text, [&](const Field& f) {
         api::PrefixQuery prefix;
         prefix.field = f.name;
         prefix.prefix = text;
         return prefix;
       })});
     } else if (kind == Kind::FUZZY && edits != 0) {  // foo~0 is a plain word
-      add(level, unit.sign, {perField(binding.fields, text, [&](const Field& f) {
+      add(level, unit.sign, {perField(binding->fields, kind, text, [&](const Field& f) {
         api::FuzzyQuery fuzzy;
         fuzzy.field = f.name;
         fuzzy.term = text;
@@ -447,17 +452,19 @@ private:
         return fuzzy;
       })});
     } else {
-      add(level, unit.sign, match(binding, text));
+      add(level, unit.sign, match(*binding, text));
     }
   }
 
   // Quoted text takes the natural arm per field type: a positional
-  // PhraseQuery for analyzed TEXT; for unanalyzed STRING/ID the whole quoted
-  // text is one exact term, so it is a plain Match.
+  // PhraseQuery for analyzed TEXT, or all of its words where the field cannot
+  // tell a phrase; for unanalyzed STRING/ID the whole quoted text is one exact
+  // term, so it is a plain Match.
   const api::Query* quoted(std::span<const Field> fields, const Unit& unit) {
     const api::Val* val = nullptr;
-    return perField(fields, unit.text, [&](const Field& f) -> api::Query {
-      if (f.type().type() == FieldType::Type::TEXT) {
+    return perField(fields, unit.kind, unit.text, [&](const Field& f) -> api::Query {
+      bool text = f.type().type() == FieldType::Type::TEXT;
+      if (text && ((TextFieldType&) f.type()).matchesPhrases()) {
         api::PhraseQuery phrase;
         phrase.field = f.name;
         phrase.text = unit.text;
@@ -465,13 +472,13 @@ private:
         phrase.analyzer = opts.analyzer;
         return asQuery(phrase);
       }
-      if (unit.slopSuffix != Unit::Slop::NONE) {
+      if (!text && unit.slopSuffix != Unit::Slop::NONE) {
         warn("phrase_slop_inapplicable",
              fmt::format("phrase slop does not apply to non-TEXT field '{}'; "
                          "the quoted value remains an exact match", f.name));
       }
       if (val == nullptr) val = value(unit.text);
-      return asQuery(matchLeaf(f, val, opts.operator_));
+      return asQuery(matchLeaf(f, val, api::Match_::Operator::AND));
     });
   }
 
@@ -479,7 +486,8 @@ private:
   Lowered match(const Binding& binding, std::string_view text) {
     const api::Val* val = value(text);
     auto op = binding.filter ? api::Match_::Operator::AND : opts.operator_;
-    return {perField(binding.fields, text, [&](const Field& f) { return matchLeaf(f, val, op); }), binding.filter};
+    return {perField(binding.fields, Kind::WORD, text, [&](const Field& f) { return matchLeaf(f, val, op); }),
+            binding.filter};
   }
 
   api::Match matchLeaf(const Field& field, const api::Val* val, api::Match_::Operator op) {
@@ -497,11 +505,12 @@ private:
 
   // ---- arena emission ----
 
-  // Expand a per-field leaf over the fields: one field emits the leaf
-  // directly; several emit a Boolean optional group (scores sum across fields;
-  // a max-scoring dismax alternative is a future engine question).
+  // Expand a per-field leaf over the fields that can hold the value: one
+  // field emits the leaf directly; several emit a Boolean optional group (scores
+  // sum across fields; a max-scoring dismax alternative is a future engine
+  // question), and so does none, which matches nothing.
   template <typename Make>
-  const api::Query* perField(std::span<const Field> fields, std::string_view text, Make&& make) {
+  const api::Query* perField(std::span<const Field> fields, Kind kind, std::string_view text, Make&& make) {
     auto weighted = [&](const Field& f) {
       api::Query leaf = asQuery(make(f));
       if (f.weight == 1.0f) return leaf;
@@ -512,7 +521,7 @@ private:
     };
     boost::container::small_vector<api::Query, 8> leaves;
     for (const Field& f : fields) {
-      if (takes(f, text)) leaves.push_back(weighted(f));
+      if (takes(f, text) && holds(f, kind, text)) leaves.push_back(weighted(f));
     }
     if (leaves.size() == 1) return node(leaves[0]);
     api::BooleanQuery bq;
@@ -559,8 +568,7 @@ private:
   const ResolvedFieldHandle* fieldFor(std::string_view name, OpClass op) {
     try {
       return &resolver().resolve(name, op);
-    } catch (const RequestError& e) {
-      if (e.code == "retrieval_only") throw;
+    } catch (const RequestError&) {
       return nullptr;
     }
   }
@@ -628,7 +636,7 @@ private:
     auto* qualifier = schemaName(name, target);
     if (!qualifier) return {nullptr};
     if (!target) {
-      warnUnknown(name);
+      if (!fieldFor(name, OpClass::RETRIEVE)) warnUnknown(name);  // or known, but only to be retrieved
       return {nullptr};
     }
     if (!recordsPresence(*target)) {
@@ -702,7 +710,8 @@ private:
   }
 
   // Whether what a name searches can match a unit.  One that it cannot
-  // degrades to text with a warning, keeping simple_query build lenient.
+  // degrades to text with a warning, keeping simple_query build lenient.  A
+  // filter stays one for a value that no document can have, and finds nothing.
   bool reads(const Binding& binding, Kind kind, std::string_view text) {
     if ((kind == Kind::PREFIX || kind == Kind::FUZZY) && exactOnly(binding)) {
       warn("numeric_field_syntax",
@@ -716,12 +725,44 @@ private:
                        text, literalTypeName(binding.fields[0].type().type()), binding.name));
       return false;
     }
-    return true;
+    return binding.filter || std::ranges::any_of(binding.fields, [&](const Field& f) { return holds(f, kind, text); });
   }
 
   // Whether a field can read a typed value at all: year:dune is none.
   bool takes(const Field& f, std::string_view text) {
     return !exactOnly(f.type()) || coercible(f.type(), text);
+  }
+
+  // Whether a field could have indexed a typed value.  One that rejects long
+  // terms has no document with them, and refuses a query for them.
+  bool holds(const Field& f, Kind kind, std::string_view text) {
+    if (f.type().longTerms != TermPolicy::REJECT || kind == Kind::PREFIX) return true;
+    if (f.type().type() != FieldType::Type::TEXT || kind == Kind::FUZZY) {
+      return f.target->flatPrefix.size() + normalized(f, text).size() <= PackedTerm::MAX_LEN;
+    }
+    const Analyzer* analyzer = nullptr;
+    if (!opts.analyzer.empty()) analyzer = globalAnalysisRegistry().compiledAnalyzer(opts.analyzer).get();
+    TokenChain& chain = analyzer ? resolver().analyzerChain(*analyzer) : *resolver().chain(*f.target);
+    chain.setValue(text);
+    chain.reset();
+    while (chain.tail->incrementToken()) {
+      if (chain.getToken().text.size() > PackedTerm::MAX_LEN) return false;
+    }
+    return true;
+  }
+
+  // Whether any field needs a longer prefix than was typed.
+  bool tooShort(const Binding& binding, std::string_view prefix) {
+    return opts.min_prefix_length > 0 && std::ranges::any_of(binding.fields, [&](const Field& f) {
+      return normalized(f, prefix).size() < (size_t) opts.min_prefix_length;
+    });
+  }
+
+  // A typed value as the field's terms are written.
+  std::string normalized(const Field& f, std::string_view text) {
+    std::string term(text);
+    if (auto* chain = resolver().chain(*f.target)) chain->normalizeTerm(term);
+    return term;
   }
 
   bool coercible(FieldType& type, std::string_view text) {

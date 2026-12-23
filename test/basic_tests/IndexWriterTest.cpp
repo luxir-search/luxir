@@ -2019,7 +2019,7 @@ TEST_F(IndexWriterTest, requestBirthMergeMixedBlocks) {
 TEST_F(IndexWriterTest, versionIsRetrievalOnly) {
   using namespace luxir::test;
   CollectionHelper helper;
-  for (int use = 0; use < 7; use++) {
+  for (int use = 0; use < 8; use++) {
     auto req = localReq(helper.getSearchEngine());
     auto& top = req->collection("main").topDocs("q").allQuery();
     if (use == 0) {
@@ -2030,9 +2030,14 @@ TEST_F(IndexWriterTest, versionIsRetrievalOnly) {
     else if (use == 2) req->facet("f", "_version_");
     else if (use == 3) req->sum("sum", "_version_");
     else if (use == 4) top.exprQuery("_version_:>=1");
-    else if (use == 5) top.simpleQuery("_version_:1", {"text_w"});
+    else if (use == 5) top.simpleQuery("1", {"_version_"});
+    else if (use == 6) top.simpleQuery("_version_:1", {"text_w"});
     else req->expr("value", "sum(add(_version_, 1))");
     req->execute();
+    if (use == 6) {  // typed, it is no field but text
+      EXPECT_TRUE(req->ok()) << req->errorMsg();
+      continue;
+    }
     EXPECT_FALSE(req->ok());
     EXPECT_NE(std::string::npos, req->errorMsg().find("Field '_version_' is retrieval-only"));
   }

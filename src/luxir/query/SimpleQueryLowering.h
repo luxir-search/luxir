@@ -40,6 +40,8 @@ struct SimpleQueryOptions {
   // Query-named analyzer set on every TEXT leaf (Match / PhraseQuery);
   // empty = each field's own.  Non-TEXT leaves never carry it.
   std::string_view analyzer;
+  // A prefix of fewer bytes is a word (see ParseContext::minLiteralPrefix).
+  int32_t min_prefix_length = 0;
   // Used only while validating DATE field:value arms. Lowering receives this
   // same whole context through ParseContext/QueryBuilder.
   CoerceContext coerceContext;
@@ -65,15 +67,16 @@ struct SimpleQueryResult {
 
 // Turns search box input into an api::Query subtree in `arena`.
 //
-// NEVER fails on the input: every q degrades to some query, a colon token
-// whose name is no qualifier is literal text, and degradations worth declaring
-// go on the warnings list.  Bad options do fail.
+// NEVER fails on the input: every q degrades to some query that its fields can
+// build, a colon token whose name is no qualifier is literal text, and
+// degradations worth declaring go on the warnings list.  Bad options do fail.
 //
-// SCHEMA-AWARE but ANALYZER-BLIND: FieldType selects the most natural arm for
-// each clause (a quoted value against an unanalyzed STRING/ID field is an
-// exact-term Match, not a PhraseQuery) so the emitted tree - the one echo mode
-// shows - is the honest representation.  Text stays uninterpreted: token bytes
-// pass through, and analysis happens at query build like every other node.
+// SCHEMA-AWARE: FieldType selects the most natural arm for each clause (a
+// quoted value against an unanalyzed STRING/ID field is an exact-term Match,
+// not a PhraseQuery) so the emitted tree - the one echo mode shows - is the
+// honest representation.  Text stays uninterpreted: token bytes pass through,
+// and analysis happens at query build like every other node.  It is analyzed
+// here only to ask whether a field would refuse it.
 //
 // The tree refers to q and to the names in the options, which must outlive it.
 // It is spliced where the simple_query arm sat, and lowered by the same
