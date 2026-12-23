@@ -1269,8 +1269,12 @@ public:
   Query::Scorer* requiredScorerForTests() const { return mandScorer; }
 
   int32_t advanceWindow(int32_t min, int32_t max) override {
+    min = std::max(min, id);
+    if (min >= max) return min;
     while (min < max) {
+      [[maybe_unused]] int32_t before = id;
       id = mandScorer->advanceWindow(min, max);
+      assert(id >= before);
       if (id >= max) return id;
       notid = notScorer->advanceWindow(id, id + 1);
       if (notid != id) return id;
@@ -9747,6 +9751,11 @@ class BooleanQuery::Weight final : public Query::Weight {
       }
 
       Query::ScorerShape shape = describeScorer(planContext);
+      // Still open when a child that may match nothing stands beside a
+      // verifier. next() and advance() are right for either kind.
+      if (shape.reportedTwoPhase == Query::ReportedTwoPhase::UNKNOWN) {
+        shape.reportedTwoPhase = Query::ReportedTwoPhase::NO;
+      }
       return planPool.make<PullScorerPlan>(
           *this, planContext, shape, resolvedCost,
           requiredPlans, optionalPlans, prohibitedPlans,

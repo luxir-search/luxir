@@ -152,11 +152,22 @@ public:
 
   std::string randTerm() { return VOCAB[rng.rint(VOCAB_SIZE)]; }
 
+  // Whether queries also ask for a value of num_i and for any of two words.
+  // The oracle sees a doc's value as one more token.
+  bool columnClauses = false;
+
+  void checkPagesOfLargeSegment();
+
   // Random query generation. Each builder returns a Query by value with its nested
   // data allocated into `mr` (the request build arena), so the tree is assembled
   // bottom-up and the root is assigned to the op via cur.rawQuery().
 
   api::Query genLeaf(std::pmr::memory_resource& mr) {
+    if (columnClauses && rng.rint(2)) {
+      if (rng.rint(3)) return qb::match(mr, "num_i", std::to_string(rng.rint(4)));
+      int64_t first = rng.rint(VOCAB_SIZE - 1);
+      return qb::anyOf(mr, "body_w", std::array<std::string, 2>{VOCAB[first], VOCAB[rng.rint(first + 1, (int64_t)VOCAB_SIZE)]});
+    }
     if (rng.rint(10) < 3) {  // ~30% phrase
       int len = (int)rng.rint(2, 4);  // 2 or 3 words
       api::Query q;
@@ -214,6 +225,13 @@ public:
     return qb::boolean(mr, required, optional, prohibited, filter, minMatch);
   }
 
+  // As typed into a search box: a (b -c) -d
+  api::Query genUnionWithExclusions(std::pmr::memory_resource& mr) {
+    std::vector<api::Query> any;
+    for (int64_t n = rng.rint(1, 4); n > 0; n--) any.push_back(rng.rint(2) ? genLeaf(mr) : qb::boolean(mr, {}, {genLeaf(mr)}, {genLeaf(mr)}));
+    return qb::boolean(mr, {}, any, {genLeaf(mr)});
+  }
+
   static std::string querySummary(const api::Query& q) {
     std::string out;
     appendQuerySummary(q, out);
@@ -248,6 +266,10 @@ public:
       out += "boost(";
       if (boost->query) appendQuerySummary(*boost->query, out);
       out += ", " + std::to_string(boost->boost.value_or(1.0f)) + ")";
+    } else if (const auto* any = std::get_if<api::AnyOfQuery>(&q.kind)) {
+      out += "any(" + std::string(any->field) + ":";
+      for (auto word : std::get<api::ArrStr>(any->values->kind).v) out += " " + std::string(word);
+      out += ")";
     } else if (std::holds_alternative<bool>(q.kind)) {
       out += "all";
     } else {
@@ -288,6 +310,9 @@ public:
     if (const auto* m = std::get_if<api::Match>(&q.kind)) {
       if (!m->val.has_value() || !std::holds_alternative<std::string_view>(m->val->kind)) return false;
       return tokensContain(toks, std::get<std::string_view>(m->val->kind));
+    }
+    if (const auto* any = std::get_if<api::AnyOfQuery>(&q.kind)) {
+      return std::ranges::any_of(std::get<api::ArrStr>(any->values->kind).v, [&](auto word) { return tokensContain(toks, word); });
     }
     if (const auto* ph = std::get_if<api::PhraseQuery>(&q.kind)) {
       std::vector<std::string> phrase(ph->words.begin(), ph->words.end());
@@ -356,8 +381,10 @@ public:
       if (clauseMatches(p, toks)) return false;
     }
     int32_t removedOptional = 0;
-    std::vector<const api::Query*> optional = dedupOptionalOracle(b.optional, removedOptional);
     int minMatch = b.min_match;
+    std::vector<const api::Query*> optional;
+    if (minMatch > 1) optional = dedupOptionalOracle(b.optional, removedOptional);
+    else for (const auto& o : b.optional) optional.push_back(&o);
     if (minMatch > 1 && removedOptional > 0) {
       if ((int64_t) minMatch * 2 > (int64_t) b.optional.size()) {
         minMatch = std::max(1, minMatch - removedOptional);
@@ -1050,63 +1077,85 @@ TEST_F(BooleanFuzzTest, randomBooleanMatchesOracle) {
 
 // Whole windows of docs are matched and counted only in a segment that has one,
 // and a page shorter than the matches can come from another route than the count.
+void BooleanFuzzTest::checkPagesOfLargeSegment() {
+  std::vector<std::vector<std::string>> tokens(DocsEnumMeta::L1_DOCS + 500);
+  std::vector<Doc> docs;
+  columnClauses = true;
+  int64_t number = 0, left = 0;  // often thousands of equal numbers, so that whole blocks of the column can be skipped
+  for (auto& toks : tokens) {
+    std::string text;
+    // From words of most docs to words of one: clauses are read by windows and doc by doc.
+    for (int64_t n = rng.rint(1, 5); n > 0; n--) {
+      int word = 0;
+      while (word < VOCAB_SIZE - 1 && rng.rint(10) < 7) word++;
+      text += toks.emplace_back(VOCAB[word]) + " ";
+    }
+    if (left-- == 0) {
+      number = rng.rint(4);
+      left = 1LL << rng.rint(14);
+    }
+    toks.push_back(std::to_string(number));
+    docs.push_back(flatdoc("id", std::to_string(docs.size()), "body_w", text, "num_i", number));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT, 1);
+
+  constexpr std::string_view places[] = {"query", "Boolean filter", "constant score", "excluded", "list filter"};
+  int64_t iterations = scaleTestWork(1200);
+  for (int64_t iter = 0; iter < iterations; iter++) {
+    if (iter == iterations * 2 / 3) {  // some routes are for segments without deletions
+      std::vector<std::string> deleted;
+      for (size_t doc = 0; doc < tokens.size(); doc++) {
+        if (rng.rint(10)) continue;
+        deleted.push_back(std::to_string(doc));
+        tokens[doc].clear();
+      }
+      helper.deleteByIds(deleted, UpdateMessage::COMMIT);
+    }
+    std::pmr::monotonic_buffer_resource mr;
+    api::Query query = rng.rint(2) ? genBool(mr, 2) : genUnionWithExclusions(mr);
+    size_t place = rng.rint(2) ? 0 : (size_t)rng.rint(std::size(places));
+    auto matches = [&](const std::vector<std::string>& toks) { return !toks.empty() && clauseMatches(query, toks) != (place == 3); };
+    int64_t expected = std::ranges::count_if(tokens, matches);
+    // A query that comes again can be counted apart from its page.
+    for (int again = 0; again < 3; again++) {
+      auto req = localReq(helper.getSearchEngine());
+      int64_t limit = std::array{0, 1, 10, 200}[(size_t)rng.rint(4)];
+      auto& cur = req->collection("main").topDocs("q").limit(limit).batchSize(limit + 1).fields({"id"});
+      bool counted = rng.rint(4) != 0;
+      if (counted) cur.countLimit();
+      cur.rawQuery() = place == 0 ? query
+          : place == 1 ? qb::boolean(mr, {}, {}, {}, {query})
+          : place == 2 ? qb::constantScore(mr, query, 1.0f)
+          : place == 3 ? qb::boolean(mr, {qb::boolean(mr, {}, {qb::exists(mr, "body_w")}, {query})})
+          : qb::all();
+      if (place == 4) cur.filter(query);
+      req->execute();
+      ASSERT_TRUE(req->ok()) << req->errorMsg();
+
+      std::set<std::string> page;
+      bool allMatch = true;
+      for (const auto& doc : req->getDocs()) {
+        std::string id = std::get<std::string>(*find(doc, "id"));
+        allMatch &= matches(tokens[(size_t)std::stoi(id)]);
+        page.insert(id);
+      }
+      ASSERT_TRUE(allMatch && (!counted || req->getMatchCount() == expected) && (int64_t)page.size() == std::min(limit, expected))
+          << "iter=" << iter << " " << places[place] << " again=" << again << " limit=" << limit << " counted=" << counted << " count="
+          << req->getMatchCount() << " expected=" << expected << " page=" << page.size() << " allMatch=" << allMatch << "\n" << querySummary(query);
+    }
+  }
+}
+
 TEST_F(BooleanFuzzTest, randomBooleanPagesOfLargeSegmentMatchOracle) {
-  // Cached filters would answer without their windows; the test above has them.
+  checkPagesOfLargeSegment();
+}
+
+// Cached filters answer without their windows.
+TEST_F(BooleanFuzzTest, randomUncachedBooleanPagesOfLargeSegmentMatchOracle) {
   auto& cache = helper.getIndexWriter()->snapshots.readers.filterCache;
   auto saved = std::exchange(cache, std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0}));
   auto restore = scope_guard([&]() noexcept { cache = saved; });
-  std::vector<std::vector<std::string>> tokens(DocsEnumMeta::L1_DOCS + 500);
-  std::vector<Doc> docs;
-  for (auto& toks : tokens) {
-    std::string text;
-    // From common words to words of a few docs in all.
-    for (int64_t n = rng.rint(1, 5); n > 0; n--) text += toks.emplace_back(VOCAB[std::min(rng.rint(VOCAB_SIZE), rng.rint(VOCAB_SIZE))]) + " ";
-    docs.push_back(flatdoc("id", std::to_string(docs.size()), "body_w", text));
-  }
-  helper.indexAll(docs, UpdateMessage::COMMIT, 1);
-  if (rng.rint(2)) {
-    std::vector<std::string> deleted;
-    for (size_t doc = 0; doc < tokens.size(); doc++) {
-      if (rng.rint(10)) continue;
-      deleted.push_back(std::to_string(doc));
-      tokens[doc].clear();
-    }
-    helper.deleteByIds(deleted, UpdateMessage::COMMIT);
-  }
-
-  constexpr std::string_view places[] = {"query", "Boolean filter", "constant score", "excluded", "list filter"};
-  int64_t iterations = scaleTestWork(200);
-  for (int64_t iter = 0; iter < iterations; iter++) {
-    auto req = localReq(helper.getSearchEngine());
-    int64_t limit = std::array{0, 1, 10, 200}[(size_t)rng.rint(4)];
-    auto& cur = req->collection("main").topDocs("q").limit(limit).batchSize(limit + 1).fields({"id"});
-    bool counted = rng.rint(4) != 0;
-    if (counted) cur.countLimit();
-    auto& mr = cur.mr();
-    api::Query query = genBool(mr, 2);
-    size_t place = (size_t)rng.rint(std::size(places));
-    cur.rawQuery() = place == 0 ? query
-        : place == 1 ? qb::boolean(mr, {}, {}, {}, {query})
-        : place == 2 ? qb::constantScore(mr, query, 1.0f)
-        : place == 3 ? qb::boolean(mr, {qb::boolean(mr, {}, {qb::exists(mr, "body_w")}, {query})})
-        : qb::all();
-    if (place == 4) cur.filter(query);
-    req->execute();
-    ASSERT_TRUE(req->ok()) << req->errorMsg();
-
-    auto matches = [&](const std::vector<std::string>& toks) { return !toks.empty() && clauseMatches(query, toks) != (place == 3); };
-    int64_t expected = std::ranges::count_if(tokens, matches);
-    std::set<std::string> page;
-    bool allMatch = true;
-    for (const auto& doc : req->getDocs()) {
-      std::string id = std::get<std::string>(*find(doc, "id"));
-      allMatch &= matches(tokens[(size_t)std::stoi(id)]);
-      page.insert(id);
-    }
-    ASSERT_TRUE(allMatch && (!counted || req->getMatchCount() == expected) && (int64_t)page.size() == std::min(limit, expected))
-        << "iter=" << iter << " " << places[place] << " limit=" << limit << " counted=" << counted << " count=" << req->getMatchCount()
-        << " expected=" << expected << " page=" << page.size() << " allMatch=" << allMatch << "\n" << querySummary(query);
-  }
+  checkPagesOfLargeSegment();
 }
 
 TEST_F(BooleanFuzzTest, explicitFlatteningTransformsMatchOracleAndTwin) {

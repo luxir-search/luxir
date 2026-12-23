@@ -41,6 +41,7 @@ protected:
   int32_t windowStart = -1;
   int32_t windowEnd = -1;
   int32_t nextWindowTarget = -1;
+  int32_t answered = 0;  // what advanceWindow returned last, also when docid did not move there
 
   UnionWindowScorer(std::span<uint64_t> windowBits, int32_t maxDoc,
                     float constantScore)
@@ -112,8 +113,10 @@ public:
   }
   int32_t advanceWindow(int32_t min, int32_t max) override {
     if (min >= max) return max;
+    min = std::max(min, answered);
+    if (min >= max) return min;
     if (docid >= min) return docid;
-    return seek(min, max);
+    return answered = seek(min, max);
   }
   int32_t docId() override { return docid; }
 

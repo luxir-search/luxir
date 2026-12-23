@@ -6,6 +6,7 @@
 #include "luxir/query/NumericPredicateQuery.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
+#include "test/MembershipAsks.h"
 #include "test/NumericVerification.h"
 #include "test/QueryBuild.h"
 
@@ -31,6 +32,44 @@ TEST_F(JoinProbeTest, emptyFamiliesDoNotVerifyInACompoundChild) {
           qb::toParent(req->mr, "parts_nested", qb::match(req->mr, "color_s", "blue"))}), "none");
   req->execute(1); ASSERT_OK(req);
   EXPECT_EQ(1, req->getMatchCount());
+}
+
+TEST_F(JoinProbeTest, membershipAsksFollowTheLastOwner) {
+  constexpr int32_t N = 3000;
+  helper.clear();
+  CollectionHelper::UpdateBuilder input;
+  std::vector<int> children(N);
+  for (int32_t owner = 0; owner < N; owner++) {
+    std::string json = "{\"id\":\"" + std::to_string(owner) + "\",\"items_nested\":[";
+    for (int row = 0; row < owner % 6; row++) {
+      bool red = owner % 700 < 400 && (owner * 31 + row) % 3 != 0;
+      children[(size_t)owner] += red;
+      json += (row ? ",{\"color_s\":\"" : "{\"color_s\":\"") + std::string(red ? "red\"}" : "blue\"}");
+    }
+    json += "]}";
+    input.addRaw([&](auto& doc, auto& arena) { ASSERT_TRUE(api::read_json(doc, json, arena)); });
+  }
+  input.commit(); ASSERT_TRUE(helper.submit(input).success);
+  auto root = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, root->segments().size());
+  auto many = root->view("items_nested");
+  for (auto [least, most] : {std::pair{1, INT32_MAX}, {2, INT32_MAX}, {1, 2}}) {
+    std::vector<int32_t> matches;
+    for (int32_t owner = 0; owner < N; owner++) if (children[(size_t)owner] >= least && children[(size_t)owner] <= most) matches.push_back(owner);
+    for (auto consumption : {Query::MembershipConsumption::WINDOWS, Query::MembershipConsumption::CANDIDATES}) for (uint32_t seed = 0; seed < 8; seed++) {
+      SCOPED_TRACE(::testing::Message() << least << ".." << most << " consumption " << (int)consumption << " seed " << seed);
+      MemPool pool;
+      Query::Context context(pool, *many);
+      OwnershipRelation relation(*many, *root, context.planningContext().memoryTracker);
+      relation.bindMappers();
+      TermQuery red("items_nested.color_s", "red");
+      auto* source = red.createWeight(context, 0)->scorerSupplier(pool, many->segments()[0]);
+      auto* supplier = relation.reduce(pool, 0, *source, nullptr, RowReduction{RowReduction::FIXED, least, most}, 1.0f);
+      auto plan = Query::PlanContext::fromLeadCost(N, Query::ExecutionUse::COUNT_WINDOWS);
+      plan.membershipConsumption = consumption;
+      checkMembershipAsks(*supplier->resolve(pool, plan)->build(pool), matches, N, seed);
+    }
+  }
 }
 
 TEST_F(JoinProbeTest, sparseFamiliesUsePointChecksAndBoundedCandidateMasks) {

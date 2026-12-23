@@ -2394,6 +2394,10 @@ public:
     // or a resume point >= max. Verification must not inspect docs outside
     // that span. Navigation may leave an unverified approximation at/after
     // max, so consumers must call this again even when docId() >= min.
+    // Consumers also ask from before the last answer: a union goes on behind
+    // its own doc, whatever its members returned. Docs before the last answer
+    // are decided. The answer is then that doc again or a later one, never an
+    // earlier one: an exclusion around the scorer has moved past those.
     // This protocol composes with fillWindowBits. After prepareMembership it
     // can drain an exhaustive scored prefix; scoring resumes only after reset. A
     // composite retains ownership of externally driven aliases while draining.

@@ -1416,6 +1416,9 @@ public:
 
     int32_t advanceWindow(int32_t min, int32_t max) override {
       if (min >= max) return max;
+      // The cached window still holds the decided docs before the last answer.
+      min = std::max(min, docid);
+      if (min >= max) return min;
       if (min >= maxDoc) return docid = PostingsReader::END;
       int32_t limit = std::min(max, maxDoc);
       int32_t found = findInIterationWindow(min);

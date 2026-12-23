@@ -764,6 +764,32 @@ TEST_F(BulkExclusionTest, pageOfUnscoredQueryKeepsExclusion) {
   }
 }
 
+// A union goes on right behind its last doc and asks its members from there,
+// also a member that already passed two excluded docs to a later match.
+TEST_F(BulkExclusionTest, unionDoesNotBringBackDocsExcludedInside) {
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < 2 * DocsEnumMeta::L1_DOCS; doc++) {
+    std::string_view word = doc == 0 ? "first" : doc < 3 ? "excluded" : doc == 3 ? "zulu" : "pad";
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w", std::format("{} all", word), "num_i", (int64_t)(doc == 1 || doc == 2 || doc >= 50)));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT, 1);
+  for (std::string_view shape : {"optional", "min_match 2", "required"}) for (int limit : {0, 1, 10}) {
+    SCOPED_TRACE(std::format("{} limit={}", shape, limit));
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("main").topDocs("q").countLimit().limit(limit);
+    auto& mr = top.mr();
+    auto term = [&](std::string_view word) { return qb::match(mr, "body_w", word); };
+    std::vector<api::Query> any{term("first"), qb::boolean(mr, {}, {qb::match(mr, "num_i", "1")}, {term("excluded")})};
+    int minMatch = shape == "min_match 2" ? 2 : 0;
+    if (minMatch) any.push_back(term("all"));
+    auto query = qb::boolean(mr, std::span<const api::Query>{}, any, std::array{term("zulu")}, {}, minMatch);
+    top.rawQuery() = shape == "required" ? qb::boolean(mr, {term("all"), query}) : query;
+    req->execute(false);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(1 + 2 * DocsEnumMeta::L1_DOCS - 50, req->getMatchCount());
+  }
+}
+
 // The count goes on where the page ended, also with a match right behind it.
 TEST_F(BulkExclusionTest, countGoesOnBehindThePage) {
   auto& cache = helper.getIndexWriter()->snapshots.readers.filterCache;

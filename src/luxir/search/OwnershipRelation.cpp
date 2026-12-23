@@ -72,6 +72,14 @@ class OwnershipRelation::Scorer final : public Query::Scorer {
     return accepted;
   }
 
+  // The children that decided an owner are consumed, so asking about it again
+  // reads the decision.
+  int32_t acceptOwner(int32_t owner) {
+    verified = owner;
+    accepted = true;
+    return current = owner;
+  }
+
   static void setRange(std::span<uint64_t> words, int32_t first, int32_t end) {
     while (first < end) {
       int32_t stop = std::min(end, (first | 63) + 1);
@@ -253,7 +261,9 @@ public:
   bool matches() override { return !probing || verifyOwner(); }
 
   int32_t advanceApproximationWindow(int32_t min, int32_t max) override {
-    return probing ? approximateOwner(min, max) : advanceWindow(min, max);
+    if (!probing) return advanceWindow(min, max);
+    min = std::max(min, current);
+    return min >= max ? min : approximateOwner(min, max);
   }
 
   int32_t advance(int32_t target) override {
@@ -316,7 +326,7 @@ public:
       }
       // A competitive next() can finish without moving the postings cursor.
       childDoc = doc;
-      return current = owner;
+      return acceptOwner(owner);
     }
     return current = PostingsReader::END;
   }
@@ -324,6 +334,9 @@ public:
   int32_t advanceWindow(int32_t min, int32_t max) override {
     if (min >= max) return max;
     if (scored) return Query::Scorer::advanceWindow(min, max);
+    min = std::max(min, current);
+    if (min >= max) return min;
+    if (min == verified && accepted) return min;
     if (probing) {
       while (min < max && approximateOwner(min, max) < max) {
         if (verifyOwner()) return current;
@@ -340,7 +353,7 @@ public:
       if (bounded ? countFamily(candidate.first, candidate.end)
           : child.advanceWindow(candidate.first, candidate.end) < candidate.end) {
         value = multiplier;
-        return current = min;
+        return acceptOwner(min);
       }
       return current = max == ownerCount ? PostingsReader::END : max;
     }
@@ -351,7 +364,7 @@ public:
       if (!domain || domain->advanceWindow(family.owner, family.owner + 1) == family.owner) {
         if (!bounded || countFamily(row + 1, family.end, 1)) {
           value = multiplier;
-          return current = family.owner;
+          return acceptOwner(family.owner);
         }
         row = family.end;
         continue;

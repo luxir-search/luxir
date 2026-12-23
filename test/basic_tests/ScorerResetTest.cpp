@@ -23,6 +23,7 @@
 #include "luxir/reader/PostingsReader.h"
 #include "test/CollectionHelper.h"
 #include "test/LuxirTest.h"
+#include "test/MembershipAsks.h"
 #include "test/SchemaBuilder.h"
 #include "test/TestUtils.h"
 
@@ -190,13 +191,17 @@ void checkBoundedPull(IndexReader& reader, Query& query, int64_t leadCost) {
       if ((words[(size_t)bit >> 6] >> (bit & 63)) & 1) actual.push_back(doc);
     }
     EXPECT_EQ(expected, actual);
-    // A conjunction partner may re-enter below a match the scorer found past
-    // empty navigation chunks. The answer is still that match.
-    scorer->reset();
-    int32_t first = scorer->advanceWindow(min, max);
-    if (first < max && first > min) {
-      EXPECT_EQ(first, scorer->advanceWindow(min + 1, max));
-    }
+  }
+}
+
+void checkAsks(IndexReader& reader, Query& query, int64_t leadCost, int32_t flags = 0) {
+  int32_t maxDoc = reader.segments()[0].maxDoc();
+  Products fresh(reader, query, flags);
+  auto matches = pullDocs(*fresh.pullPlan(leadCost)->build(fresh.pool), 0, maxDoc, false);
+  for (uint32_t seed = 0; seed < 8; seed++) {
+    SCOPED_TRACE(::testing::Message() << "asks seed=" << seed << " leadCost=" << leadCost);
+    Products product(reader, query, flags);
+    checkMembershipAsks(*product.pullPlan(leadCost)->build(product.pool), matches, maxDoc, seed);
   }
 }
 
@@ -479,6 +484,18 @@ TEST_F(ScorerResetTest, freshProductsAcrossProtocolsAndEncodings) {
     checkPull(*reader, *query, 0);
     checkBoundedPull(*reader, *query, N);
     checkBoundedPull(*reader, *query, 0);
+    checkAsks(*reader, *query, N);
+    checkAsks(*reader, *query, 0);
+  }
+  using MultiTermMode = MultiTermQuery::Weight::ScorerMode;
+  for (auto mode : {MultiTermMode::FORCE_WINDOWED, MultiTermMode::FORCE_HEAP}) {
+    SCOPED_TRACE(::testing::Message() << "union mode " << (int)mode);
+    SearchOverridesGuard guard(MultiTermQuery::Weight::scorerModeForTests);
+    MultiTermQuery::Weight::scorerModeForTests = mode;
+    // qpacked, qpulse and qshort leave gaps, and long ones behind qp's docs.
+    for (std::string_view text : {"qp", "ql", "qs"}) {
+      checkAsks(*reader, *queries.make<PrefixQuery>("body_w", text), N, Query::NEED_SCORES | Query::ALLOW_PRUNING);
+    }
   }
   for (Query* query : {dense, word, packed, shortTerm, pulse, conjunction, lookahead, disjunction,
                       nested, nestedFiltered, excluded, filtered, filterOnly, optional, all, prefix,
