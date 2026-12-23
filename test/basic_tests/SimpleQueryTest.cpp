@@ -400,7 +400,7 @@ TEST_F(SimpleQueryTest, typedTextNeverFails) {
   }
   // Whatever a name leads to, and whatever follows it.
   for (auto name : {"title", "tags", "stored", "sku", "short", "code", "count", "price", "ip", "day", "vec", "at", "attrs",
-                    "attrs.a", "sub", "sub.name", "id", "_version_", "none"}) {
+                    "attrs.a", "attrs.LONG", "sub", "sub.name", "id", "_version_", "none"}) {
     for (std::string_view value : {"x", "1", "x*", "1*", "xyz*", "x~", "1~1", "*", "\"a b\"", "\"a b\"~2", "\"1\"", "LONG", "LONG*",
                                    "LONG~", "\"LONG a\"", "(x 1 \"a b\" LONG x* xyz~)", "\\*", "\xff", "\"\xff \xe3\""}) {
       run(fmt::format("{}:{} -{}:{}", name, value, name, value), all, false);

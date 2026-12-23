@@ -460,7 +460,9 @@ public:
     auto field = poolCopy(target.physicalName);
     FieldType& fieldType = *target.fieldType;
     // A flattened key path exists where some term carries its prefix.
-    if (!target.flatPrefix.empty()) return pool.make<PrefixQuery>(field, poolCopy(target.flatPrefix));
+    if (!target.flatPrefix.empty()) {
+      return pool.make<PrefixQuery>(field, PackedTerm::fitPrefix(fieldType.longTerms, poolCopy(target.flatPrefix)));
+    }
     if (!fieldType.indexed() && !fieldType.hasColumn()) {
       throw std::runtime_error(std::format(
           "Exists query requires an indexed or column-stored field: {}", field));
