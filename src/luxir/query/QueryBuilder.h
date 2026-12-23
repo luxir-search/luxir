@@ -14,6 +14,8 @@
 #include <variant>
 #include <vector>
 
+#include <boost/unordered/unordered_flat_set.hpp>
+
 #include "luxir/analysis/Analyzer.h"
 #include "luxir/query/BooleanQuery.h"
 #include "luxir/query/AutomatonQuery.h"
@@ -383,6 +385,8 @@ private:
     std::vector<int32_t> positions;
     terms.reserve(inputTerms.size());
     positions.reserve(inputPositions.size());
+    constexpr size_t SCANNED = 16;  // terms among which a scan beats a set
+    boost::unordered_flat_set<std::pair<std::string_view, int32_t>> seen;
     int64_t base = inputPositions.empty() ? 0 : inputPositions[0];
     for (size_t i = 0; i < inputTerms.size(); i++) {
       std::string_view term = fitTerm(target, inputTerms[i]);
@@ -393,11 +397,10 @@ private:
       }
       int32_t position = (int32_t) normalized;
       bool duplicate = false;
-      for (size_t j = 0; j < terms.size(); j++) {
-        if (terms[j] == term && positions[j] == position) {
-          duplicate = true;
-          break;
-        }
+      if (inputTerms.size() > SCANNED) {
+        duplicate = !seen.emplace(term, position).second;
+      } else {
+        for (size_t j = 0; j < terms.size() && !duplicate; j++) duplicate = terms[j] == term && positions[j] == position;
       }
       if (!duplicate) {
         terms.push_back(term);
