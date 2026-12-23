@@ -506,8 +506,9 @@ public:
   JsonResponseOptions jsonOptions;
   // True once output has been handed to the session (enqueued, not necessarily
   // flushed) - the boundary past which an error must abort the chunked stream
-  // rather than answer with a plain HTTP error response.
-  bool outputCommitted = false;
+  // rather than answer with a plain HTTP error response.  Lists that stream at
+  // once set it from their own threads.
+  std::atomic<bool> outputCommitted{false};
 
   HttpSearchRequest(SearchEngine& engine, std::unique_ptr<HttpSearchRequestState> requestState,
                     std::shared_ptr<HttpSession> s, google::protobuf::Arena& arena,
