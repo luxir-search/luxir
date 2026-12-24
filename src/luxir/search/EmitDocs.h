@@ -1241,7 +1241,10 @@ inline void resolveReturnFieldMetadata(IndexReader& reader, std::span<ReturnFiel
       continue;
     }
     auto& source = rf.rows ? rf.rows->reader : reader;
-    if (rf.fieldType->type() != FieldType::TEXT) rf.infos = source.field(rf.physicalName);
+    if (rf.fieldType->type() != FieldType::TEXT) {
+      rf.infos = source.field(rf.physicalName);
+      rf.infos.requireRetrievable(*rf.fieldType);
+    }
     if (rf.fieldType->isStored()) {
       auto [it, inserted] = resources.try_emplace(
           std::pair<IndexReader*, std::string_view>{&source, rf.fieldType->storedResource_});

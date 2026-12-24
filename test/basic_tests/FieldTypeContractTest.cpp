@@ -375,6 +375,32 @@ TEST_F(FieldTypeContractTest, typeChangesOfPublishedDataAreRefused) {
   }
 }
 
+TEST_F(FieldTypeContractTest, uncommittedMultiValuesFailSingleValuedRetrieval) {
+  struct Case { std::string_view type, multi, value; };
+  for (const auto& c : {Case{"int", R"("array")", "[7,1]"}, {"string", R"("set")", R"(["b","a"])"},
+                        {"float", "true", "[7,1]"}, {"geo_point", "true", "[[1,2],[3,4]]"}}) {
+    SCOPED_TRACE(c.type);
+    CollectionHelper helper;
+    helper.clear();
+    auto multi = std::format(R"({{"fields":{{"value":{{"type":"{}","multi":{}}}}}}})", c.type, c.multi);
+    changeSchema(helper, multi);
+    // Rows not yet published are not checked by the schema change.
+    ASSERT_TRUE(indexJson(helper, std::format(R"({{"id":"one","value":{}}})", c.value), 0).success);
+    changeSchema(helper, std::format(R"({{"fields":{{"value":"{}"}}}})", c.type));
+    ASSERT_TRUE(helper.index(flatdoc("id", "two"), UpdateMessage::COMMIT).success);
+    auto retrieve = [&] {
+      auto request = localReq(helper.getSearchEngine());
+      request->collection("main").topDocs("q").allQuery().fields({"value"});
+      request->execute(false);
+      return request->errorCode();
+    };
+    EXPECT_EQ("field_type_mismatch", retrieve());
+    EXPECT_EQ(vecs("one", "two"), allIds(helper));
+    changeSchema(helper, multi);
+    EXPECT_EQ("", retrieve());
+  }
+}
+
 TEST_F(FieldTypeContractTest, typeChangesReachTemplatesVariantsAndNestedPaths) {
   CollectionHelper helper;
   helper.clear();

@@ -58,6 +58,7 @@ void HitDecoratorPlan::bind(IndexReader& reader, std::span<const HitDecorator::Q
       auto resource = std::string_view(type->storedResource_);
       auto infos = !binary && type->type() != FieldType::TEXT
           ? reader.field(field.physicalName) : IndexReader::FieldSegments();
+      infos.requireRetrievable(*type);
       auto storedName = binary ? PositionCheckpoints::storedName(field.physicalName) : field.physicalName;
       static StoredFieldType checkpointType("checkpoints");
       if (binary) type = &checkpointType;

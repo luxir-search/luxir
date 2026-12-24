@@ -1717,6 +1717,9 @@ The check does not see documents that are not committed yet, so commit before
 changing a type. If segments of another type do result, queries that use the
 field fail: with `field_type_mismatch` when the segments agree on a type that
 is not the schema's, and with `invalid_request` when they hold different types.
+If a field became single-valued and a segment holds several values for a
+document, retrieving the field fails with `field_type_mismatch`. Changing it
+back to multi-valued is allowed.
 
 Segments record a `string` field and a `flattened` one alike, so only the
 previous schema tells them apart. Dropping the field and declaring it again as
