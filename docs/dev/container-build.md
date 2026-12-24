@@ -70,7 +70,7 @@ The copied port files use [vcpkg's MIT license](../../deps/ports/LICENSE.vcpkg).
 
 ./tools/dev-container cmake --preset container-asan
 ./tools/dev-container cmake --build --preset container-asan
-./tools/dev-container env ASAN_OPTIONS=detect_leaks=1:allow_addr2line=1 ctest --test-dir build/container-asan --output-on-failure
+./tools/dev-container env ASAN_OPTIONS=detect_leaks=1:allow_addr2line=1 ctest --test-dir build/container-asan -j 8 --output-on-failure
 
 ./tools/dev-container cmake --preset container-ubsan
 ./tools/dev-container cmake --build --preset container-ubsan

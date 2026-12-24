@@ -98,7 +98,7 @@ tools/affected-tests --list     # just list the selected test files
 ./build/gcc-release/bin/luxir_test --bench --benchmark_filter='-BM_Vector'
 
 # Run the same suite under ASan before committing
-ctest --test-dir build/gcc-debug-asan --output-on-failure
+ctest --test-dir build/gcc-debug-asan -j 8 --output-on-failure
 ```
 
 The object store tests skip unless a local S3 server is configured. Start one
