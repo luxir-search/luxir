@@ -11,6 +11,7 @@
 #include <boost/beast/core/flat_buffer.hpp>
 #include <charconv>
 #include <deque>
+#include <iostream>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -64,6 +65,11 @@ std::optional<S3FaultProxy::Request::Range> byteRange(std::string_view value) {
       b.ptr != value.data() + value.size() || last < first || last - first == UINT64_MAX) return {};
   return S3FaultProxy::Request::Range{first, last - first + 1};
 }
+
+// The client only sees a dropped connection, which looks like a server fault.
+void report(std::string_view action, Error error) {
+  std::cerr << "S3 fault proxy: cannot " << action << ": " << error.message() << std::endl;
+}
 } // namespace
 
 struct S3FaultProxy::Impl {
@@ -86,6 +92,7 @@ struct S3FaultProxy::Impl {
   std::atomic<size_t> active = 0;           // Remains alive until queued connections are destroyed.
   net::io_context io;
   tcp::acceptor listener = tcp::acceptor(io, tcp::endpoint(net::ip::address_v4::loopback(), 0));
+  net::steady_timer acceptRetry = net::steady_timer(io);
   std::optional<tcp::endpoint> upstream;
   const unsigned short port = listener.local_endpoint().port();
   std::mutex mutex;
@@ -347,7 +354,8 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
     if (!proxy.upstream) return;
     if (server.is_open()) writeUpstream();
     else server.async_connect(*proxy.upstream, [self = shared_from_this()](Error error) {
-      if (!error) self->writeUpstream();
+      if (error) report("connect to the S3 server", error);
+      else self->writeUpstream();
     });
   }
 
@@ -515,7 +523,12 @@ struct S3FaultProxy::Impl::Connection : std::enable_shared_from_this<Connection>
 
 void S3FaultProxy::Impl::accept() {
   listener.async_accept([this](Error error, tcp::socket socket) {
-    if (error) return;
+    if (error) {
+      report("accept a connection", error);
+      acceptRetry.expires_after(std::chrono::milliseconds(10));
+      acceptRetry.async_wait([this](Error) { accept(); });
+      return;
+    }
     ++connected;
     bool drop = false;
     {
