@@ -53,6 +53,8 @@ private:
   LiveDocsMemory::Counter* memory = nullptr;
   mutable std::mutex rankLiveMutex;
   mutable std::vector<std::pair<std::string, std::unique_ptr<const RankLiveBitmap>>> rankLiveViews;
+  using ValueEndsCoverageEntry = std::pair<std::string, bool>;
+  mutable std::vector<ValueEndsCoverageEntry> valueEndsCoverage;
 
 public:
   LiveDocs() : docSet(FixedBitSet(nullptr, 0)) {}
@@ -93,6 +95,27 @@ public:
     const auto& [name, view] = rankLiveViews.back();
     liveDocsMemory.views.add(rankLiveBytes(name, *view));
     return *view;
+  }
+
+  // This bitmap is shared by readers of the same segment and live generation.
+  // Run the scan without the lock. Failed or cancelled scans publish nothing.
+  template <typename Scan>
+  bool hasUncoveredValueEnds(std::string_view field, Scan&& scan) const {
+    auto find = [&] { return std::ranges::find(valueEndsCoverage, field, &ValueEndsCoverageEntry::first); };
+    {
+      std::lock_guard lock(rankLiveMutex);
+      auto i = find();
+      if (i != valueEndsCoverage.end()) return i->second;
+    }
+    bool uncovered = scan();
+    std::lock_guard lock(rankLiveMutex);
+    auto i = find();
+    if (i != valueEndsCoverage.end()) return i->second;
+    auto capacity = valueEndsCoverage.capacity();
+    auto& entry = valueEndsCoverage.emplace_back(field, uncovered);
+    liveDocsMemory.views.add(entry.first.capacity() +
+        (valueEndsCoverage.capacity() - capacity) * sizeof(entry));
+    return uncovered;
   }
 
   static size_t rankLiveBytes(const std::string& name, const RankLiveBitmap& view) {
@@ -610,6 +633,21 @@ private:
   };
   const std::shared_ptr<Snapshot> snapshot;
   const std::shared_ptr<SpaceState> space;
+  // This cache belongs to the scoped reader. The shared space can outlive
+  // the schema and a child's coverage depends on its own live rows.
+  FieldSegments physicalField(std::string_view name) const;
+
+  struct ValueEndsCoverage {
+    struct Missing {
+      size_t segment;
+      bool positions;
+    };
+    std::mutex mutex;
+    std::map<std::string, std::optional<Missing>, std::less<>> missing;
+    size_t bytes = 0;
+    ~ValueEndsCoverage();
+  };
+  mutable ValueEndsCoverage valueEndsCoverage;
   OnceFlag retrievableOnce;
   std::vector<RetrievableField> retrievable;
   OnceFlag searchableOnce;
@@ -712,6 +750,10 @@ public:
   // Validate this schema's type against the field's persisted segment types
   // on access. Unused fields never prevent opening or using a reader.
   FieldSegments field(std::string_view name) const;
+
+  // Entry point for operations that require complete TEXT value ends. The
+  // returned physical field can be absent when no segment has the source.
+  FieldSegments requireValueEnds(std::string_view physicalName) const;
 
   // BM25 parameters of a physical field in this reader's schema; the defaults
   // when the schema does not list it.

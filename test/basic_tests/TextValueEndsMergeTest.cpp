@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/index/SegmentMerger.h"
+#include "luxir/store/ReadScopeBinding.h"
+#include "luxir/store/RequestControl.h"
+#include "luxir/util/Signal.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/SchemaBuilder.h"
@@ -164,6 +167,218 @@ TEST(TextValueEndsMergeTest, sortedReplayMatchesFreshAndPreservesText) {
   EXPECT_EQ(readValueEnds(e, *reference), readValueEnds(a, *body));
   EXPECT_EQ(reference->valueEnds()->bounds, body->valueEnds()->bounds);
   expectTextParity(a, *body, e, *reference);
+}
+
+TEST(TextValueEndsMergeTest, coverageAndMergeUseLiveChildContributions) {
+  for (bool deleteOld : {false, true}) {
+    SCOPED_TRACE(deleteOld);
+    CollectionHelper helper(deleteOld ? "ends_dead" : "ends_mixed");
+    helper.getIndexWriter()->setMergeFactor(1000);
+    helper.collection().setSchema(textSchema(true, false));
+    addRows(helper, {R"({"id":"old","items_nested":[{"body":"old words"}]})",
+        R"({"id":"absent","items_nested":[{}]})"});
+    helper.collection().setSchema(textSchema(true, true));
+    addRows(helper, {R"({"id":"marked","items_nested":[{},{"body":["",""]}]})"});
+    auto child = [&] { return helper.getIndexWriter()->snapshots.readers.getReader()->view("items_nested"); };
+    auto before = child();
+    EXPECT_THROW(before->requireValueEnds("items_nested.body"), ApiError);
+    if (deleteOld) {
+      ASSERT_TRUE(helper.deleteById("old", UpdateMessage::COMMIT).success);
+      EXPECT_NO_THROW(child()->requireValueEnds("items_nested.body"));
+      EXPECT_THROW(before->requireValueEnds("items_nested.body"), ApiError);
+    }
+    finishMerge(helper);
+    auto after = child();
+    ASSERT_EQ(1u, after->segments().size());
+    auto& p = after->segments().front().postingsReader();
+    auto* field = p.fieldInfo("items_nested.body");
+    ASSERT_NE(nullptr, field);
+    if (deleteOld) {
+      EXPECT_NO_THROW(after->requireValueEnds("items_nested.body"));
+      ASSERT_NE(nullptr, field->valueEnds());
+      EXPECT_FALSE(field->terms());
+      EXPECT_EQ((std::vector<std::vector<int64_t>>{{}, {}, {0, 100}}), readValueEnds(p, *field));
+    } else {
+      ASSERT_NE(nullptr, field->valueEnds());
+      EXPECT_EQ((std::vector<std::vector<int64_t>>{{-1}, {}, {}, {0, 100}}), readValueEnds(p, *field));
+      EXPECT_THROW(after->requireValueEnds("items_nested.body"), ApiError);
+      ASSERT_TRUE(helper.deleteById("old", UpdateMessage::COMMIT).success);
+      EXPECT_NO_THROW(child()->requireValueEnds("items_nested.body"));
+      EXPECT_THROW(after->requireValueEnds("items_nested.body"), ApiError);
+    }
+  }
+}
+
+TEST(TextValueEndsMergeTest, interleavedSourcesKeepUnknownRowsInSortOrder) {
+  CollectionHelper helper("ends_interleave");
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(1000);
+  helper.collection().setSchema(textSchema(false, false, true));
+  addRows(helper, {R"({"id":"a","sort_i":1,"body":"old"})", R"({"id":"c","sort_i":3,"body":["old","row"]})"});
+  helper.collection().setSchema(textSchema(false, true, true));
+  addRows(helper, {R"({"id":"b","sort_i":2,"body":"red blue"})", R"({"id":"d","sort_i":4,"body":"red"})"});
+  finishMerge(helper);
+  auto reader = writer->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto& postings = reader->segments().front().postingsReader();
+  auto* field = postings.fieldInfo("body");
+  ASSERT_TRUE(field && field->valueEnds());
+  EXPECT_EQ((std::vector<std::vector<int64_t>>{{-1}, {2}, {-1}, {1}}), readValueEnds(postings, *field));
+  EXPECT_THROW(reader->requireValueEnds("body"), ApiError);
+}
+
+TEST(TextValueEndsMergeTest, oneUpdatePassCompletesCoverage) {
+  for (bool sorted : {false, true}) {
+    SCOPED_TRACE(sorted);
+    CollectionHelper helper(sorted ? "ends_backfill_sort" : "ends_backfill");
+    auto writer = helper.getIndexWriter();
+    writer->setMergeFactor(4);
+    helper.collection().setSchema(textSchema(false, false, sorted));
+    auto update = [&](int first, int end) {
+      for (int start = first; start < end; start += 10) {
+        std::vector<Doc> rows;
+        for (int i = start; i < start + 10; ++i) {
+          rows.push_back(flatdoc("id", std::to_string(i), "sort_i", 199 - i,
+                                 "body", std::vector<std::string>{"red blue", ""}));
+        }
+        ASSERT_TRUE(helper.indexAll(rows, UpdateMessage::COMMIT).success);
+      }
+    };
+    update(0, 200);
+    helper.collection().setSchema(textSchema(false, true, sorted));
+    update(0, 50);
+    // Force a mixed output during the pass, while some old rows still live.
+    finishMerge(helper);
+    auto old = writer->snapshots.readers.getReader();
+    auto& p = old->segments().front().postingsReader();
+    auto* body = p.fieldInfo("body");
+    ASSERT_TRUE(body && body->valueEnds());
+    EXPECT_EQ(-1, body->valueEnds()->bounds.min);
+    EXPECT_THROW(old->requireValueEnds("body"), ApiError);
+
+    update(50, 200);
+    auto current = writer->snapshots.readers.getReader();
+    EXPECT_NO_THROW(current->requireValueEnds("body"));
+    EXPECT_THROW(old->requireValueEnds("body"), ApiError);
+    finishMerge(helper);
+    EXPECT_NO_THROW(writer->snapshots.readers.getReader()->requireValueEnds("body"));
+  }
+}
+
+TEST(TextValueEndsMergeTest, sparseUnknownZonesRespectDeletesAndCancellation) {
+  CollectionHelper helper("ends_sparse_unknown");
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(1000);
+  helper.collection().setSchema(textSchema(false, false));
+  std::vector<Doc> docs;
+  for (int i = 0; i < 513; ++i) {
+    docs.push_back(flatdoc("id", std::to_string(i), "body", ""));
+    docs.push_back(flatdoc("id", "missing" + std::to_string(i)));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  helper.collection().setSchema(textSchema(false, true));
+  addRows(helper, {R"({"id":"marked","body":["red","blue"]})"});
+  finishMerge(helper);
+  CollectionHelper::UpdateBuilder deletes;
+  for (int i = 0; i < 512; ++i) deletes.remove(std::to_string(i));
+  deletes.commit();
+  ASSERT_TRUE(helper.submit(deletes).success);
+  auto partial = writer->snapshots.readers.getReader();
+  int scans = 0;
+  Signal::listen("inspectValueEndsCoverage", [&](void*, void*, void*) -> void* {
+    ++scans;
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("inspectValueEndsCoverage"); });
+  std::stop_source stop;
+  RequestControl control;
+  control.setStopToken(stop.get_token());
+  stop.request_stop();
+  withReadFrame({nullptr, &control}, [&] {
+    EXPECT_THROW(partial->requireValueEnds("body"), RequestInterrupted);
+  });
+  EXPECT_THROW(partial->requireValueEnds("body"), ApiError);
+  EXPECT_EQ(1, scans);
+  addRows(helper, {R"({"id":"elsewhere"})"});
+  auto refreshed = writer->snapshots.readers.getReader();
+  ASSERT_NE(partial, refreshed);
+  EXPECT_THROW(refreshed->requireValueEnds("body"), ApiError);
+  EXPECT_EQ(1, scans);
+  ASSERT_TRUE(helper.deleteById("512", UpdateMessage::COMMIT).success);
+  EXPECT_NO_THROW(writer->snapshots.readers.getReader()->requireValueEnds("body"));
+  EXPECT_THROW(partial->requireValueEnds("body"), ApiError);
+  EXPECT_EQ(2, scans);
+}
+
+TEST(TextValueEndsMergeTest, deadMarkedRowsStillEnableUnknownColumn) {
+  CollectionHelper helper("ends_only_unknown");
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(1000);
+  helper.collection().setSchema(textSchema(false, false));
+  addRows(helper, {R"({"id":"old","body":["red","blue"]})"});
+  helper.collection().setSchema(textSchema(false, true));
+  addRows(helper, {R"({"id":"marked","body":"red"})", R"({"id":"missing"})"});
+  ASSERT_TRUE(helper.deleteById("marked", UpdateMessage::COMMIT).success);
+  finishMerge(helper);
+  auto reader = writer->snapshots.readers.getReader();
+  auto& postings = reader->segments().front().postingsReader();
+  auto* body = postings.fieldInfo("body");
+  ASSERT_TRUE(body && body->valueEnds());
+  EXPECT_EQ((field_parts::ScalarBounds{-1, -1}), body->valueEnds()->bounds);
+  EXPECT_EQ((std::vector<std::vector<int64_t>>{{-1}, {}}), readValueEnds(postings, *body));
+  EXPECT_THROW(reader->requireValueEnds("body"), ApiError);
+}
+
+TEST(TextValueEndsMergeTest, legacyPositionlessSourceRequiresNewCollection) {
+  CollectionHelper helper("ends_positionless");
+  helper.getIndexWriter()->setMergeFactor(1000);
+  auto legacy = textSchema(false, false);
+  legacy->getFieldTypePtr("body")->flags_ &= ~FieldType::INDEX_DOCS_FREQS_POSITIONS;
+  legacy->getFieldTypePtr("body")->flags_ |= FieldType::INDEX_DOCS;
+  helper.collection().setSchema(legacy);
+  addRows(helper, {R"({"id":"legacy","body":"word"})"});
+  helper.collection().setSchema(textSchema(false, true));
+  addRows(helper, {R"({"id":"marked","body":"empty"})"});
+  finishMerge(helper);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto* field = reader->segments().front().postingsReader().fieldInfo("body");
+  ASSERT_TRUE(field);
+  EXPECT_FALSE(field->valueEnds());
+  try {
+    reader->requireValueEnds("body");
+    ADD_FAILURE() << "expected incomplete coverage";
+  } catch (const ApiError& error) {
+    EXPECT_EQ("value_ends_incomplete", error.code);
+    EXPECT_TRUE(std::string_view(error.what()).contains("new collection"));
+  }
+}
+
+TEST(TextValueEndsMergeTest, disabledColumnsDropAndDeletedArraysLeaveSingletons) {
+  for (bool disable : {false, true}) {
+    SCOPED_TRACE(disable);
+    CollectionHelper helper(disable ? "ends_disabled" : "ends_single_survivors");
+    helper.getIndexWriter()->setMergeFactor(1000);
+    helper.collection().setSchema(textSchema(false, true));
+    addRows(helper, {R"({"id":"array","body":["red","blue"]})", R"({"id":"single","body":"green"})"});
+    addRows(helper, {R"({"id":"absent"})"});
+    ASSERT_TRUE(helper.deleteById("array", UpdateMessage::COMMIT).success);
+    if (disable) {
+      helper.collection().setSchema(textSchema(false, false));
+      EXPECT_THROW(helper.getIndexWriter()->snapshots.readers.getReader()->requireValueEnds("body"), ApiError);
+    }
+    finishMerge(helper);
+    auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+    ASSERT_EQ(1u, reader->segments().size());
+    auto& p = reader->segments().front().postingsReader();
+    auto* field = p.fieldInfo("body");
+    ASSERT_NE(nullptr, field);
+    EXPECT_EQ(!disable, bool(field->valueEnds()));
+    EXPECT_FALSE(field->endValueRanks());
+    if (!disable) {
+      EXPECT_EQ((std::vector<std::vector<int64_t>>{{1}, {}}), readValueEnds(p, *field));
+    }
+  }
 }
 
 } // namespace

@@ -8,6 +8,7 @@
 #include "luxir/index/CommitSnapshot.h"
 #include "luxir/index/LiveDocsWriter.h"
 #include "luxir/reader/FieldMetadataMemory.h"
+#include "luxir/index/IndexSortEligibility.h"
 #include "luxir/reader/Postings.h"
 #include "luxir/reader/OwnershipMapper.h"
 #include "luxir/reader/ReaderErrors.h"
@@ -17,8 +18,10 @@
 #include "luxir/store/ReadAdvice.h"
 #include "luxir/store/ReadRound.h"
 #include "luxir/store/ReadScopeBinding.h"
+#include "luxir/store/RequestControl.h"
 #include "luxir/util/ApiError.h"
 #include "luxir/util/MemPool.h"
+#include "luxir/util/Signal.h"
 #include "luxir/util/log.h"
 
 #include "luxir/api/padded_input.h"
@@ -155,6 +158,9 @@ LiveDocs::LiveDocs(std::unique_ptr<uint64_t[]> words, int32_t maxDoc, int32_t nu
 LiveDocs::~LiveDocs() {
   if (memory) memory->remove(heapBytes());
   for (const auto& [name, view] : rankLiveViews) liveDocsMemory.views.remove(rankLiveBytes(name, *view));
+  if (!valueEndsCoverage.empty())
+    liveDocsMemory.views.remove(valueEndsCoverage.capacity() * sizeof(ValueEndsCoverageEntry));
+  for (const auto& entry : valueEndsCoverage) liveDocsMemory.views.remove(entry.first.capacity());
 }
 
 std::shared_ptr<LiveDocs> ChildLiveDocs::get() {
@@ -879,7 +885,7 @@ Bm25Params IndexReader::bm25(std::string_view name) const {
   return type ? type->bm25 : Bm25Params{};
 }
 
-IndexReader::FieldLookup IndexReader::lookupField(std::string_view name) const {
+IndexReader::FieldSegments IndexReader::physicalField(std::string_view name) const {
   size_t hash = PackedTermHash{}(name);
   const FieldNameEntry* entry = space->fields->find(name, hash);
   if (!entry) {
@@ -892,8 +898,12 @@ IndexReader::FieldLookup IndexReader::lookupField(std::string_view name) const {
       break;
     }
   }
-  if (!entry) return {};
-  FieldSegments result(entry, space->segs.data());
+  return entry ? FieldSegments(entry, space->segs.data()) : FieldSegments{};
+}
+
+IndexReader::FieldLookup IndexReader::lookupField(std::string_view name) const {
+  auto result = physicalField(name);
+  if (!result.exists()) return {};
   if (snapshot->schema) {
     if (auto* expected = snapshot->schema->getFieldTypePtr(name)) {
       const auto& persisted = result.totals();
@@ -916,6 +926,141 @@ IndexReader::FieldSegments IndexReader::field(std::string_view name) const {
         FieldType::describeType(persisted.type, persisted.typeParameters)), "field_type_mismatch");
   }
   return segments;
+}
+
+IndexReader::ValueEndsCoverage::~ValueEndsCoverage() {
+  fieldMetadataMemory.nameBytes.fetch_sub(bytes, std::memory_order_relaxed);
+}
+
+namespace {
+
+void checkValueEndsCancellation() {
+  if (auto* caller = currentReadFrame.caller) caller->check();
+}
+
+bool hasLiveUnknownEnds(PostingsReader& postings, const DecodedFieldRecord& field, const LiveDocs& live) {
+  OperationReadScope reads;
+  return withReadScope(&reads.scope, [&] {
+    ColumnRange window;
+    const auto& descriptor = *field.valueEnds();
+    Signal::emit("inspectValueEndsCoverage", &postings, (void*)&field);
+    IntColReader column(postings, field, descriptor, &window);
+    auto* ends = column.getEndValueRankReader();
+    const auto& docs = column.docsReader();
+    std::vector<int32_t> prefix;
+    std::optional<screaming::BitSet::Selector> sparse;
+    if (auto* bits = docs.bitset()) {
+      prefix.resize((size_t)bits->nBuckets + 1);
+      sparse.emplace(*bits, prefix);
+    }
+    IntColReader::BlockValues cursor(column, false);
+    int64_t docRank = 0;
+    for (int64_t leaf = 0; leaf < column.numLeafZones(); ++leaf) {
+      checkValueEndsCancellation();
+      if (column.leafMeta().leafZone(leaf).min >= 0) continue;
+      int64_t start = leaf * NumColumnFormat::LEAF_ZONE_SIZE;
+      auto end = std::min<int64_t>(start + NumColumnFormat::LEAF_ZONE_SIZE, column.numValues());
+      int64_t frame[NumColumnFormat::BULK_SIZE];
+      for (int64_t first = start; first < end;) {
+        auto values = std::span(frame).first((size_t)std::min<int64_t>(end - first, std::size(frame)));
+        cursor.read(first, values);
+        for (auto value : values) {
+          int64_t rank = first++;
+          if (value >= 0) continue;
+          docRank = ends ? screaming::gallopLowerBound(docRank, docs.docsWithField(), rank + 1,
+                               [&](int64_t doc) { return ends->valueAt(doc); }) : rank;
+          if (value != field_parts::ValueEnds::UNKNOWN || docRank >= docs.docsWithField()
+              || (ends && ends->valuesAt(docRank) != std::pair{rank, rank + 1})) {
+            segmentReadContext(postings.core(), field, descriptor.number.location.filenum())
+                .invalid("unknown text end must be a singleton row");
+          }
+          auto doc = sparse ? sparse->select((int32_t)docRank) : (int32_t)docRank;
+          if (live.bitset().get(doc)) return true;
+        }
+      }
+    }
+    return false;
+  });
+}
+
+} // namespace
+
+IndexReader::FieldSegments IndexReader::requireValueEnds(std::string_view physicalName) const {
+  auto* type = snapshot->schema ? snapshot->schema->getFieldTypePtr(physicalName) : nullptr;
+  if (!type || type->type() != FieldType::TEXT || !type->hasPositions() || type->isPluginOutput()
+      || !static_cast<const TextFieldType&>(*type).endpos) {
+    throw RequestError(std::format("Field '{}': value ends require positional TEXT with endpos enabled", physicalName),
+                       "value_ends_disabled");
+  }
+  auto source = physicalField(physicalName);
+  if (!source.exists()) return source;
+  using Missing = ValueEndsCoverage::Missing;
+  std::optional<Missing> uncovered;
+  bool cached;
+  {
+    std::lock_guard lock(valueEndsCoverage.mutex);
+    auto it = valueEndsCoverage.missing.find(physicalName);
+    cached = it != valueEndsCoverage.missing.end();
+    if (cached) uncovered = it->second;
+  }
+  if (!cached) {
+    for (size_t i = 0; i < space->segs.size(); ++i) {
+      checkValueEndsCancellation();
+      int32_t ordinal = source.ordinalAt(i);
+      if (ordinal < 0) continue;
+      const auto& seg = space->segs[i];
+      auto& postings = seg.postingsReader();
+      auto liveCount = seg.numLive();
+      if (liveCount == 0) continue;
+      const auto& field = *postings.fieldInfo(ordinal);
+      if (const auto* ends = field.valueEnds()) {
+        if (ends->bounds.min >= 0) continue;
+        if (liveCount != seg.maxDoc()) {
+          const auto& live = *seg.liveDocs();
+          if (!live.hasUncoveredValueEnds(physicalName, [&] {
+                auto missing = hasLiveUnknownEnds(postings, field, live);
+                checkValueEndsCancellation();
+                return missing;
+              })) continue;
+        }
+      } else {
+        if (!field.docsWithField) continue;
+        if (field.docsWithField <= seg.maxDoc() - liveCount) {
+          const auto& live = *seg.liveDocs();
+          if (!live.hasUncoveredValueEnds(physicalName, [&] {
+                uint32_t checked = 0;
+                auto missing = hasLiveFieldValue(postings, field, liveCount, [&](int32_t doc) {
+                  if (!(checked++ & 127)) checkValueEndsCancellation();
+                  return live.bitset().get(doc);
+                });
+                checkValueEndsCancellation();
+                return missing;
+              })) continue;
+        }
+      }
+      uncovered = Missing{i, !(field.flags & FieldType::INDEX_DOCS) || FieldType::hasPositions(field.flags)};
+      break;
+    }
+    checkValueEndsCancellation();
+    std::lock_guard lock(valueEndsCoverage.mutex);
+    auto [entry, inserted] = valueEndsCoverage.missing.emplace(physicalName, uncovered);
+    if (inserted) {
+      auto bytes = sizeof(*entry) + 3 * sizeof(void*)
+          + (entry->first.size() > std::string().capacity() ? entry->first.capacity() + 1 : 0);
+      valueEndsCoverage.bytes += bytes;
+      fieldMetadataMemory.nameBytes.fetch_add(bytes, std::memory_order_relaxed);
+    }
+  }
+  if (uncovered) {
+    std::string_view advice = uncovered->positions ? "reindex the field"
+        : "reindex into a new collection because this segment lacks indexed positions";
+    // Coverage is a property of the reader. Expression parsers wrap
+    // RequestError as syntax errors, so report this through ApiError.
+    throw ApiError(ErrorKind::INVALID_REQUEST, "value_ends_incomplete",
+        std::format("Field '{}': segment '{}' has live rows without value ends; {}",
+            physicalName, space->segs[uncovered->segment].segmentCore().segmentName(), advice));
+  }
+  return source;
 }
 
 std::shared_ptr<OrdMap> IndexReader::getOrdMap(std::string_view name) {
