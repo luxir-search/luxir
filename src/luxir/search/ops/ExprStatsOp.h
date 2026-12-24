@@ -1706,7 +1706,7 @@ public:
       uint32_t node = 0;
       switch (columnRead(producer, node)) {
         case ColumnRead::VALUES: return !producer.input->nodes[node].columnMultiValued;
-        case ColumnRead::COUNT: return false;
+        case ColumnRead::COUNT: return true;
         case ColumnRead::NONE: return singleValueReducerRead(producer, node);
       }
       return false;

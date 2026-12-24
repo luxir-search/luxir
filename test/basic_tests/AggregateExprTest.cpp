@@ -4213,6 +4213,19 @@ TEST_F(AggregateExprTest, countPassFoldsReducersOverSingleValueSegments) {
         EXPECT_GT(fused.tables, 0u);
         EXPECT_EQ(keyed, fused.batches > 0);
       }
+      // A mean is a sum and a value count in one op: alone in the facet, it
+      // joins the count pass by itself.
+      std::string json = "{\"ops\":{\"f\":{" + facet
+          + ",\"ops\":{\"mean\":\"sum(sum(n_is)) / sum(count(n_is))\"}}}}}";
+      SCOPED_TRACE(json);
+      Run domains = run(json, FacetSubOpInlineMode::SORT_KEY_ONLY, 1);
+      Run fused = run(json, FacetSubOpInlineMode::AUTO, 1);
+      EXPECT_FALSE(fused.values.empty());
+      EXPECT_EQ(domains.values, fused.values);
+      EXPECT_EQ(domains.values, run(json, FacetSubOpInlineMode::AUTO, -1).values);
+      EXPECT_EQ(0u, domains.tables);
+      EXPECT_GT(fused.tables, 0u);
+      EXPECT_EQ(keyed, fused.batches > 0);
     }
   };
   check(true);
