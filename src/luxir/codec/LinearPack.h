@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -93,6 +94,21 @@ public:
       written++;
     }
 
+    void writeWord(uint64_t word) {
+      if constexpr (std::endian::native == std::endian::big) word = std::byteswap(word);
+      if (out != nullptr) {
+        if (out->reserved() >= sizeof(word)) out->unsafeWrite(&word, sizeof(word));
+        else out->write(&word, sizeof(word));
+      } else if (vectorTarget != nullptr) {
+        const auto* bytes = reinterpret_cast<const char*>(&word);
+        vectorTarget->insert(vectorTarget->end(), bytes, bytes + sizeof(word));
+      } else {
+        memcpy(target, &word, sizeof(word));
+        target += sizeof(word);
+      }
+      written += sizeof(word);
+    }
+
   public:
     Writer(OutputStream& out, uint8_t bits) : out(&out), bits(bits) {
       assert(bits <= MAX_BITS);
@@ -114,10 +130,11 @@ public:
       if (bits != 0) {
         pending |= value << pendingBits;
         uint8_t totalBits = pendingBits + bits;
-        while (totalBits >= 8) {
-          writeByte((uint8_t)pending);
-          pending >>= 8;
-          totalBits -= 8;
+        if (totalBits >= 64) {
+          writeWord(pending);
+          // bits < 64, so a word crossing always has a nonzero prefix.
+          pending = value >> (64 - pendingBits);
+          totalBits -= 64;
         }
         pendingBits = totalBits;
       }
@@ -131,8 +148,9 @@ public:
     // load width, not of the data -- out of the on-disk format.
     uint64_t finish(bool writeTailPad = true) {
       assert(!finished);
-      if (pendingBits != 0) {
+      for (int left = pendingBits; left > 0; left -= 8) {
         writeByte((uint8_t)pending);
+        pending >>= 8;
       }
       if (writeTailPad) {
         for (uint8_t i = 0; i < TAIL_PAD; i++) {

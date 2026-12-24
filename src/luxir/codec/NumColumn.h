@@ -795,6 +795,28 @@ public:
       if (index < decodedStart || index >= decodedEnd) decode(index);
       return {decoded + (index - decodedStart), (size_t)(decodedEnd - index)};
     }
+
+    void read(int64_t first, std::span<int64_t> out) {
+      assert(first >= 0 && first <= column.numValues()
+          && out.size() <= (size_t)(column.numValues() - first));
+      while (!out.empty()) {
+        size_t count;
+        if ((first & (BULK_SIZE - 1)) == 0 && out.size() >= BULK_SIZE) {
+          // A complete frame can decode directly into the destination.
+          uint32_t decodedCount;
+          column.decodeFrame(first, out.data(), decodedCount);
+          assert(decodedCount == BULK_SIZE);
+          count = BULK_SIZE;
+        } else {
+          // Consecutive runs around deletes may share this frame.
+          if (first < decodedStart || first >= decodedEnd) decode(first);
+          count = std::min(out.size(), (size_t)(decodedEnd - first));
+          std::memcpy(out.data(), decoded + (first - decodedStart), count * sizeof(int64_t));
+        }
+        first += (int64_t)count;
+        out = out.subspan(count);
+      }
+    }
   };
 };
 

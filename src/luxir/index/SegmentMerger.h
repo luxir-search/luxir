@@ -2174,6 +2174,12 @@ private:
     std::vector<std::unique_ptr<Column>> columns;
     std::optional<MergeOrder::Rows> rows;
     int32_t local = -1, source = 0, dest = -1, rank = -1;
+
+    void advanceDense(int32_t count) {
+      local += count - 1;
+      dest += count - 1;
+      rank += count - 1;
+    }
   public:
     ColumnRows(size_t sources, const MergeOrder* order) : columns(sources) {
       if (order) rows.emplace(*order);
@@ -2236,10 +2242,29 @@ private:
       if (!c.docs.allRows() || count > c.docs.docsWithField() - local) return false;
       int32_t last = local + (count - 1);
       if (c.seg.hasDeletes() && c.seg.mapLocal(last) != (int64_t)dest + count - 1) return false;
-      local = last;
-      dest += count - 1;
-      rank += count - 1;
+      advanceDense(count);
       return true;
+    }
+
+    // The current row is live. The run ends at the first hole or source boundary.
+    int32_t takeDenseRun(int32_t limit) {
+      if (rows) return 0;
+      auto& c = *columns[source];
+      if (!c.docs.allRows()) return 0;
+      int32_t count = std::min(limit, c.docs.docsWithField() - local);
+      int32_t end = local + count;
+      if (c.seg.hasDeletes() && c.seg.mapLocal(end - 1) != (int64_t)dest + count - 1) {
+        if (c.seg.rootMap) {
+          end = std::min(end, c.seg.rootMap->live->nextClearBit(local));
+        } else {
+          auto start = c.seg.remap.begin() + local;
+          auto firstDead = std::find_if(start, start + count, [](int32_t row) { return row < 0; });
+          end = local + (int32_t)(firstDead - start);
+        }
+        count = end - local;
+      }
+      advanceDense(count);
+      return count;
     }
     int32_t doc() const { return dest; }
     int32_t sourceOrd() const { return source; }
@@ -3484,6 +3509,10 @@ private:
     return writer.finish(postingsWriter, std::move(output));
   }
 
+  struct NoNumberMergeHook {
+    void operator()(int64_t, int32_t, int64_t) const {}
+  };
+
   WrittenColumn<field_parts::NumberColumn> mergeIntCol(const Space& space, std::span<MergeFieldInfo*> sortedFields,
                             const FieldRecordHeader& field, std::vector<BKDWriter::Point>* geoPoints,
                             std::vector<BasicBKDWriter<BKDInt64Traits>::Point>* rangePoints) {
@@ -3517,7 +3546,7 @@ private:
       if (written.numValues != 0) written.bounds = bounds;
       return written;
     }
-    return writeMergedIntCol(space, sortedFields, field, [](int64_t, int32_t, int64_t) {});
+    return writeMergedIntCol(space, sortedFields, field, NoNumberMergeHook{});
   }
 
   // Merges int64 columns. The output is dense (no docs-with-field bitset, so
@@ -3601,6 +3630,22 @@ private:
       }
       auto ends = input.column.getEndValueRankReader();
       assert(type != FieldType::INTERVAL || ends);
+      if constexpr (std::is_same_v<EmitValue, NoNumberMergeHook>) {
+        if (!ends && !endRanks) {
+          // If a short replay makes both streams aligned, offer the next
+          // full block to the existing copy path.
+          int32_t limit = canCopy && first % block == endOut % block
+              ? block - (int32_t)(first % block) : INT_MAX;
+          int32_t count = rows.takeDenseRun(limit);
+          if (count > 1) {
+            valuesWriter.append(input.values, first, count);
+            sortedFields[source]->emittedValues += count;
+            docsWriter.startRange(dest, count);
+            endOut += count;
+            continue;
+          }
+        }
+      }
       int64_t rank = rows.populatedRank();
       auto [start, end] = ends ? ends->valuesAt(rank) : std::pair{rank, rank + 1};
       emitDoc(*sortedFields[source], input.values, start, end, rows.doc());

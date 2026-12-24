@@ -129,12 +129,13 @@ public:
     uint8_t dictBits = 0;
     uint64_t dictLeast = n * (1 + DICT_MIN_SAVED_BITS) + 2 * 64;
     if (dictLeast <= forCost && n + 2 * 64 < best) {
-      consider(planDict(values, plan, payload, dictBits), NumBlockKind::DICT,
+      uint64_t maxCost = std::min(best - 1, forCost - n * DICT_MIN_SAVED_BITS);
+      consider(planDict(values, maxCost, payload, dictBits), NumBlockKind::DICT,
                DICT_MIN_SAVED_BITS);
     }
     PatchPlan patch;
     if (stats.patchable) {
-      consider(planPatched(values, plan, payload, patch),
+      consider(planPatched(values, plan, payload, patch, forCost - n * PATCHED_MIN_SAVED_BITS),
                NumBlockKind::FOR_PATCHED, PATCHED_MIN_SAVED_BITS);
     }
     // ALP encodes into the payload as it plans, so it goes last.
@@ -240,20 +241,20 @@ private:
     return slot;
   }
 
-  // DICT: the block's distinct values ascending, so codes keep value
-  // order. Bails out past MAX_DICT_SIZE with an open-addressed table at
-  // most half full.
+  // DICT codes keep value order. Its cost can only grow as the table
+  // discovers distinct values, so stop as soon as it cannot win.
   static std::optional<uint64_t> planDict(
-      std::span<const int64_t> values, const NumColumnFormat::BlockPlan& plan,
+      std::span<const int64_t> values, uint64_t maxCost,
       Payload& payload, uint8_t& bits) {
-    if (!plan.raw() && plan.bits <= 1) return std::nullopt;
     std::fill_n(payload.dictUsed, DICT_SLOTS, false);
     std::vector<int64_t>& dict = payload.dict;
     dict.clear();
     for (int64_t value : values) {
       uint32_t slot = dictSlot(payload, value);
       if (payload.dictUsed[slot]) continue;
-      if (dict.size() == MAX_DICT_SIZE) return std::nullopt;
+      size_t count = dict.size() + 1;
+      uint64_t cost = values.size() * std::bit_width(count - 1) + count * 64;
+      if (count > MAX_DICT_SIZE || cost > maxCost) return std::nullopt;
       payload.dictUsed[slot] = true;
       payload.dictTable[slot] = value;
       dict.push_back(value);
@@ -281,7 +282,7 @@ private:
   // and greatest values need ordering, so selection keeps this linear.
   static std::optional<uint64_t> planPatched(
       std::span<const int64_t> values, const NumColumnFormat::BlockPlan& plan,
-      Payload& payload, PatchPlan& patch) {
+      Payload& payload, PatchPlan& patch, uint64_t maxCost) {
     uint64_t n = values.size();
     uint32_t maxPatches = (uint32_t)std::min<uint64_t>(MAX_PATCHES, n / 8);
     uint64_t gcd = plan.info.gcd;
@@ -294,6 +295,11 @@ private:
     std::nth_element(s.begin() + (ptrdiff_t)edge,
                      s.end() - (ptrdiff_t)edge, s.end());
     std::sort(s.end() - (ptrdiff_t)edge, s.end());
+
+    // Every candidate keeps this central interval. Reject it at its
+    // minimum possible width and exception cost before trying every split.
+    uint64_t coreRange = ((uint64_t)s[n - edge] - (uint64_t)s[edge - 1]) / gcd;
+    if (n * std::bit_width(coreRange) + EXCEPTION_BITS > maxCost) return std::nullopt;
 
     std::optional<uint64_t> best;
     for (uint32_t c = 1; c <= maxPatches; c++) {
@@ -323,17 +329,16 @@ private:
   // The block's run count, and whether FOR_PATCHED is worth planning, in
   // one pass. A RAW block is always weighed for patching: outliers can be
   // what makes its range exceed MAX_PACKED_BITS. A packed one of width w
-  // over r = (max - min) / gcd is ruled out when a frame that keeps all but
-  // c <= maxPatches values still spans at least 2^(w-1), so saves no bit:
-  // more than maxPatches values sit at least r - a above the min and more
-  // than maxPatches at most a above it, for a = (r - 2^(w-1)) / 2.
+  // can win only if patching saves PATCHED_MIN_SAVED_BITS plus room for
+  // at least one exception. If both tails have more than maxPatches values,
+  // a frame cannot fit below the resulting width even after trimming.
   static BlockStats blockStats(std::span<const int64_t> values,
                                const NumColumnFormat::BlockPlan& plan) {
     BlockStats stats;
     uint64_t n = values.size();
     uint32_t maxPatches = (uint32_t)std::min<uint64_t>(MAX_PATCHES, n / 8);
     uint32_t runs = 1;
-    if (plan.raw() || plan.bits <= 1) {
+    if (plan.raw() || plan.bits <= PATCHED_MIN_SAVED_BITS) {
       for (size_t i = 1; i < n; i++) runs += values[i] != values[i - 1];
       stats.runs = runs;
       stats.patchable = plan.raw();
@@ -342,8 +347,8 @@ private:
     uint64_t gcd = plan.info.gcd;
     uint64_t min = (uint64_t)plan.zone.min;
     uint64_t range = ((uint64_t)plan.zone.max - min) / gcd;
-    uint64_t half = std::bit_floor(range);
-    uint64_t a = (range - half) / 2;
+    uint64_t firstTooWide = uint64_t(1) << (plan.bits - PATCHED_MIN_SAVED_BITS - 1);
+    uint64_t a = (range - firstTooWide) / 2;
     // In value units, so the pass has no division: q <= a exactly when
     // v - min <= a * gcd + gcd - 1, and q >= range - a when v - min >=
     // (range - a) * gcd.

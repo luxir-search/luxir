@@ -120,6 +120,12 @@ private:
 
   static void pack(LinearPack::Writer& writer, size_t count,
                    const NumColumnFormat::BlockPlan& plan, std::span<const uint64_t> quotients) {
+    if (plan.bits == 0) return;
+    if (plan.fit.scaledSlope == 0) {
+      assert(plan.fit.intercept == 0);
+      for (uint64_t quotient : quotients.first(count)) writer.append(quotient);
+      return;
+    }
     for (uint64_t i = 0; i < count; i++) {
       uint64_t residual = NumColumnFormat::residual(plan, i, quotients[(size_t)i]);
       assert(residual <= LinearPack::mask64(plan.bits));

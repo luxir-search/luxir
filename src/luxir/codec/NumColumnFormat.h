@@ -325,10 +325,33 @@ struct NumColumnFormat {
                             bool useGcd = true, bool leafZones = true) {
     assert(!values.empty() && values.size() <= BLOCK_SIZE);
 
-    auto [minIt, maxIt] = std::minmax_element(values.begin(), values.end());
-    int64_t min = *minIt;
-    int64_t max = *maxIt;
+    auto extrema = [](auto first, auto last) {
+      int64_t min = std::numeric_limits<int64_t>::max();
+      int64_t max = std::numeric_limits<int64_t>::min();
+      for (; first != last; ++first) {
+        min = std::min(min, *first);
+        max = std::max(max, *first);
+      }
+      return NumBlockZone{min, max};
+    };
 
+    BlockPlan plan;
+    plan.count = values.size();
+    if (leafZones) {
+      int64_t min = std::numeric_limits<int64_t>::max();
+      int64_t max = std::numeric_limits<int64_t>::min();
+      for (size_t first = 0; first < values.size(); first += LEAF_ZONE_SIZE) {
+        size_t end = std::min(first + LEAF_ZONE_SIZE, values.size());
+        auto zone = extrema(values.begin() + (ptrdiff_t)first, values.begin() + (ptrdiff_t)end);
+        plan.leafZones[plan.leafCount++] = zone;
+        min = std::min(min, zone.min);
+        max = std::max(max, zone.max);
+      }
+      plan.zone = {min, max};
+    } else {
+      plan.zone = extrema(values.begin(), values.end());
+    }
+    auto [min, max] = plan.zone;
     uint64_t gcd = 0;
     if (useGcd) {
       for (int64_t value : values) {
@@ -337,41 +360,38 @@ struct NumColumnFormat {
       }
     }
     if (gcd == 0) gcd = 1;
-
-    BlockPlan plan;
     plan.info.gcd = gcd;
-    plan.zone = {min, max};
-    plan.count = values.size();
-    if (leafZones) {
-      for (size_t leafStart = 0; leafStart < values.size();
-           leafStart += LEAF_ZONE_SIZE) {
-        size_t leafEnd = std::min(leafStart + LEAF_ZONE_SIZE, values.size());
-        auto [leafMinIt, leafMaxIt] = std::minmax_element(
-            values.begin() + (ptrdiff_t)leafStart,
-            values.begin() + (ptrdiff_t)leafEnd);
-        plan.leafZones[plan.leafCount++] = {*leafMinIt, *leafMaxIt};
-      }
-    }
 
     uint64_t range = ((uint64_t)max - (uint64_t)min) / gcd;
-    if (std::bit_width(range) > MAX_PACKED_BITS) {
+    auto bits = (uint8_t)std::bit_width(range);
+    if (bits > MAX_PACKED_BITS) {
       plan.bits = RAW_BITS;
       return plan;
     }
 
     quotients.resize(values.size());
-    for (size_t i = 0; i < values.size(); i++) {
-      quotients[i] = ((uint64_t)values[i] - (uint64_t)min) / gcd;
-      assert(quotients[i] <= range);
+    if (std::has_single_bit(gcd)) {
+      int shift = std::countr_zero(gcd);
+      for (size_t i = 0; i < values.size(); ++i)
+        quotients[i] = ((uint64_t)values[i] - (uint64_t)min) >> shift;
+    } else {
+      for (size_t i = 0; i < values.size(); ++i)
+        quotients[i] = ((uint64_t)values[i] - (uint64_t)min) / gcd;
     }
-    std::span<const uint64_t> q(quotients.data(), quotients.size());
 
-    auto constant = LinearFit::evaluate(q, 0, 0, SLOPE_SHIFT);
-    assert(constant);
-    auto linear = LinearFit::planLinearFit(q, SLOPE_SHIFT);
-    plan.fit = linear &&
-        constant->bits >= linear->bits + MIN_LINEAR_BITS_SAVED
-        ? *linear : *constant;
+    // The constant frame spans quotients from zero to range. The slope cannot
+    // shrink their range by more than the endpoint difference plus one
+    // for fixed-point rounding.
+    plan.fit = {0, 0, bits};
+    std::span<const uint64_t> q(quotients);
+    auto edge = std::max(q.front(), q.back()) - std::min(q.front(), q.back());
+    if (bits >= MIN_LINEAR_BITS_SAVED && edge != 0
+        && range < (uint64_t(1) << (bits - MIN_LINEAR_BITS_SAVED)) + edge + 1) {
+      if (auto linear = LinearFit::planLinearFit(q, SLOPE_SHIFT);
+          linear && bits >= linear->bits + MIN_LINEAR_BITS_SAVED) {
+        plan.fit = *linear;
+      }
+    }
 
     plan.info.baseBits = (uint64_t)min +
         gcd * (uint64_t)plan.fit.intercept;
