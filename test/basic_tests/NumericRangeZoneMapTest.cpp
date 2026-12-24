@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <ranges>
 #include <span>
 #include <vector>
 
@@ -1026,8 +1027,12 @@ namespace {
 class CrossingMaskTest : public LuxirTest,
                          public ::testing::WithParamInterface<int32_t> {
 protected:
-  static constexpr std::array<std::string_view, 6> FIELDS = {
-      "res_i", "raw_i", "ramp_i", "sparse_i", "multi_is", "rawmulti_is"};
+  static constexpr std::array<std::string_view, 13> FIELDS = {
+      "res_i", "raw_i", "ramp_i", "sparse_i", "multi_is", "rawmulti_is",
+      // Two values each: random bits, bits over a gcd, over negative and
+      // extreme bases, rare ones (runs), one leading one (a sloped block of
+      // width 0), sparse and multivalued.
+      "bit_i", "gcd_i", "minus_i", "ends_i", "rare_i", "first_i", "sparsebit_i"};
   const int32_t N = GetParam();
   // Ranks 63, 64 and 127 alone; n = 63, 64 and 63 + 1; unaligned mins and
   // maxes mid-run; sparse maxes in holes (doc % 100 >= 60); block edges; the
@@ -1077,6 +1082,15 @@ protected:
       }
       if (length > 0 && doc % 3 == 0) raw[0] = INT64_MIN + rng.rint(1000);
       if (length > 0 && doc % 3 == 1) raw[0] = INT64_MAX - rng.rint(1000);
+
+      bool bit = rng.rint(2) != 0;
+      values[6][(size_t)doc] = {bit};
+      values[7][(size_t)doc] = {bit ? 1000 : 5};
+      values[8][(size_t)doc] = {bit ? 0 : -1};
+      values[9][(size_t)doc] = {bit ? INT64_MAX : INT64_MIN};
+      values[10][(size_t)doc] = {doc % 1500 == 700};
+      values[11][(size_t)doc] = {doc % IntColReader::BLOCK_SIZE == 0};
+      if (doc % 100 < 60) values[12][(size_t)doc] = {bit};
 
       docs.push_back(flatdoc("id", std::to_string(doc)));
       for (size_t f = 0; f < FIELDS.size(); f++) {
@@ -1157,6 +1171,25 @@ TEST_P(CrossingMaskTest, masksMatchScalarOracle) {
   everyBlock("ramp_i", [](const auto& info) { return info.linearFit(); });
   everyBlock("rawmulti_is", [](const auto& info) { return !info.residualComparable(); });
 
+  auto oneBit = [](const auto& info) { return info.residualComparable() && info.bits() == 1; };
+  for (size_t f : {6, 7, 8, 9, 12}) everyBlock(FIELDS[f], oneBit);
+  {
+    const auto& info = *segment.postingsReader().fieldInfo("rare_i");
+    IntColReader rare(segment.postingsReader(), info);
+    EXPECT_EQ(NumBlockKind::RUNS, rare.blockInfo(0).kind());
+  }
+
+  // Either value alone, neither (a range between them), and both.
+  for (size_t f = 6; f < FIELDS.size(); f++) {
+    auto [lo, hi] = std::ranges::minmax(values[f] | std::views::join);
+    checkRange(f, lo, lo);
+    checkRange(f, hi, hi);
+    if ((uint64_t)hi - (uint64_t)lo > 1) checkRange(f, lo + 1, hi - 1);
+    checkRange(f, lo, hi);
+    checkSet(f, {lo, 77});
+    checkSet(f, {lo, hi});
+  }
+
   constexpr int64_t HIGH = 0x80000000LL;
   constexpr int64_t TOP = 0xffffffffLL;
   for (size_t f : {0, 3}) {
@@ -1196,6 +1229,41 @@ INSTANTIATE_TEST_SUITE_P(Tails, CrossingMaskTest,
                                            (int32_t)IntColReader::BLOCK_SIZE + 64));
 
 } // namespace
+
+// An unindexed flag's blocks are filled whole, so it is produced however many
+// values cross; its cost is its yield, which leads a conjunction when rare.
+TEST_F(NumericRangeZoneMapTest, flagColumnsFillBlocksAndEstimateTheirYield) {
+  constexpr int32_t N = 5 * IntColReader::BLOCK_SIZE + 100;
+  TestIndex index;
+  Inverter& inverter = index.getInverter();
+  SplitMix64 rng(0xb001);
+  std::array<int64_t, 2> trues = {0, 0};
+  for (int32_t doc = 0; doc < N; doc++) {
+    std::array<bool, 2> flag = {rng.rint(2) != 0, rng.rint(500) == 0};
+    inverter.startDoc();
+    inverter.getIndexHandler("half_i").index(inverter, (int64_t)flag[0]);
+    inverter.getIndexHandler("rare_i").index(inverter, (int64_t)flag[1]);
+    inverter.finishDoc();
+    for (size_t f = 0; f < 2; f++) trues[f] += flag[f];
+  }
+  index.flush();
+  index.initReader();
+  auto& segment = index.reader->segments()[0];
+  for (size_t f = 0; f < 2; f++) {
+    for (int64_t value : {1, 0}) {
+      SCOPED_TRACE(::testing::Message() << "field " << f << " value " << value);
+      int64_t expected = value ? trues[f] : N - trues[f];
+      MemPool pool;
+      Query::Context context(pool, *index.reader);
+      NumericPredicateQuery query(f ? "rare_i" : "half_i", value, value);
+      auto* supplier = query.createWeight(context, 0)->scorerSupplier(pool, segment);
+      ASSERT_NE(nullptr, supplier);
+      EXPECT_NEAR((double)expected, (double)supplier->cost(), 0.02 * N + 1);
+      EXPECT_EQ(Query::ScorerSupplier::BulkAnswer::YES,
+                supplier->planBulk(Query::ExecutionUse::COUNT_WINDOWS, {}).available);
+    }
+  }
+}
 
 TEST_F(NumericRangeZoneMapTest, columnOnlyCountsFromZones) {
   constexpr int32_t N = 3 * IntColReader::BLOCK_SIZE + 100;
