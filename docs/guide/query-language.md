@@ -306,6 +306,11 @@ The same positional rule applies to match-all, numeric and geo ranges, prefix,
 wildcard, regex, and term-range queries: their default constant is `1` and a
 required clause contributes `0`. Filter and prohibited clauses never score.
 
+The filters of a request can make its main query such a required clause, so a
+main query like `rating_i:5` scores `1` without filters and may score `0` with
+them. Hits and counts are the same. If something uses the score, such as a sort
+expression or a fusion of lists, set it: `rating_i:5^=1`.
+
 Prefix and fuzzy text is folded the way the field folds - `title_t:Runn*`
 finds what "Runner" indexed - but never split into words. On unanalyzed
 string fields a configured normalizer applies without splitting the value;
