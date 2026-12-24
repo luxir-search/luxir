@@ -35,6 +35,28 @@ void TermInSetQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning
 
 void PhraseQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags, float multiplier) const {
   uint8_t products = TERM_STATS | TERM_DOCS | TERM_POSITIONS | ((flags & NEED_SCORES) ? FIELD_NORMS : 0);
+  if (anchors.any()) {
+    auto source = planning.topReader.requireValueEnds(field);
+    if (singletonPlan(source)) products &= ~TERM_POSITIONS;
+    if (source.exists() && planning.topReader.hasCachedBaseImages()) {
+      // Column payload is deliberately deferred: the scorer owns one
+      // replaceable page window, not a whole payload pin for each segment.
+      auto select = [&](std::function_ref<bool(const DecodedFieldRecord&)> wanted) {
+        return SegmentSet::select(planning.pool, source.size(), [&](size_t segment) {
+          auto* record = source.at(segment);
+          return record && record->valueEnds() && wanted(*record);
+        });
+      };
+      auto presence = select([&](const auto& record) { return terms.empty() || needsEnds(record); });
+      if (!presence.none()) reads.field(planning, field, FIELD_PRESENCE, presence);
+    } else if (source.exists()) {
+      auto needed = SegmentSet::select(planning.pool, source.size(), [&](size_t i) {
+        auto* record = source.at(i);
+        return record && record->valueEnds() && needsEnds(*record);
+      });
+      if (!needed.none()) reads.field(planning, endColumn, FIELD_COLUMN, needed);
+    }
+  }
   if (slotTerms.empty()) {
     for (auto term : getTerms()) reads.term(planning, getField(), term, products);
   } else {

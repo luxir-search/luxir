@@ -425,6 +425,11 @@ class Highlighter final : public HitDecorator, private QueryVisitor {
     }
   }
 
+  void markedPhrase(std::string_view, std::span<const std::span<const std::string_view>>,
+                    std::span<const int32_t>, int32_t, PhraseAnchors, float) override {
+    throw RequestError("Highlighting marked phrases is not supported yet");
+  }
+
   void phrase(std::string_view name, std::span<const std::span<const std::string_view>> slots,
               std::span<const int32_t> positions, int32_t slop, float) override {
     if (auto t = target(name)) {

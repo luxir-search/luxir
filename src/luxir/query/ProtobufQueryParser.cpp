@@ -167,7 +167,7 @@ std::span<std::string_view> ProtobufQueryParser::binToSpan(
 
 luxir::Query* ProtobufQueryParser::parsePhrase(const luxir::api::PhraseQuery& phraseQuery, const ResolvedFieldHandle& target) {
   QueryBuilder builder(
-      pool, schema, context.coerceContext, context.opName, context.warnings, &context.fields);
+      pool, schema, context.coerceContext, context.opName, context.warnings, &context.fields, context.view.get());
 
   std::span<const int32_t> positions = phraseQuery.positions;
   if (phraseQuery.slop < 0) {
@@ -199,15 +199,24 @@ luxir::Query* ProtobufQueryParser::parsePhrase(const luxir::api::PhraseQuery& ph
         "Phrase query 'positions' cannot be combined with 'text' (text has no word boundaries to position)");
     }
     std::string_view text = phraseQuery.text;
-    return builder.createPhraseQuery(target, std::span<const std::string_view>(&text, 1), {},
+    auto values = std::span<const std::string_view>(&text, 1);
+    if (hasValueMarks(text))
+      return builder.createMarkedPhrase(target, values, {}, phraseQuery.slop, QueryBuilder::PhraseInput::TEXT);
+    return builder.createPhraseQuery(target, values, {},
                                      phraseQuery.slop);
   }
   if (hasWords) {
     // positions (when given) are one per word; the builder shifts them to
     // absorb words that analyze to multiple tokens.
+    if (std::ranges::any_of(phraseQuery.words, hasValueMarks))
+      return builder.createMarkedPhrase(target, phraseQuery.words, positions, phraseQuery.slop,
+                                        QueryBuilder::PhraseInput::WORDS);
     return builder.createPhraseQuery(target, phraseQuery.words, positions, phraseQuery.slop);
   }
   if (hasTerms) {
+    if (std::ranges::any_of(phraseQuery.terms, hasValueMarks))
+      return builder.createMarkedPhrase(target, phraseQuery.terms, positions, phraseQuery.slop,
+                                        QueryBuilder::PhraseInput::TERMS);
     return builder.createPhraseFromTerms(target, toSpan(phraseQuery.terms), positions,
                                          phraseQuery.slop);
   }
@@ -737,6 +746,9 @@ luxir::Query* ProtobufQueryParser::parseMultiMatch(const luxir::api::MultiMatchQ
   QueryBuilder builder(
       pool, schema, context.coerceContext, context.opName, context.warnings, &context.fields, context.view.get());
   auto resolved = builder.multiMatchFields(query.fields, context.view);
+  if (query.phrase && hasValueMarks(query.text)) {
+    throw RequestError("Value marks in multi_match phrase mode are not supported yet");
+  }
   auto op = builderOperator(query.operator_);
   switch (query.mode) {
     case Mode::COMBINED: {

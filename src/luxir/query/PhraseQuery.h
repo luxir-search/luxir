@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "ImpactsIndex.h"
+#include "PhraseAnchors.h"
 #include "Query.h"
 #include "luxir/reader/NormsReader.h"
 #include "luxir/reader/PosEnum.h"
@@ -42,6 +43,8 @@ private:
   std::span<const int32_t> positions;
   int32_t slop;
   std::optional<StoredSource> storedSource;
+  PhraseAnchors anchors;
+  std::string_view endColumn;
   // Per-slot term sets of a MultiPhrase-style query (match_phrase_prefix's
   // expanded last slot); empty for a plain phrase. When set, slot i matches
   // any term in slotTerms[i] and terms[i] is slotTerms[i][0].
@@ -51,6 +54,7 @@ public:
   bool recoverableAsPredicate() const noexcept override { return true; }
 
   static inline bool disableShapesForTests = false;
+  static inline bool forceMarkedPositionsForTests = false;
 
   struct ScorerControls {
     static inline bool countMatchesForTests = false;
@@ -77,6 +81,7 @@ public:
 
   class ExactMatcher;
   class SloppyMatcher;
+  template<bool Sloppy> class MarkedMatcher;
   // Slots read single-term postings unless the query has a multi-term slot;
   // then every slot is a union cursor, so the scorer, matchers, and repeat
   // groups stay one code path.
@@ -333,11 +338,12 @@ public:
 
   PhraseQuery(std::string_view field, std::span<std::string_view> terms,
               std::span<const int32_t> positions, int32_t slop = 0,
-              std::optional<StoredSource> storedSource = std::nullopt)
+              std::optional<StoredSource> storedSource = std::nullopt,
+              PhraseAnchors anchors = {}, std::string_view endColumn = {})
       : Query(QueryKind::PHRASE), field(field), terms(terms),
-        positions(positions), slop(slop), storedSource(storedSource) {
+        positions(positions), slop(slop), storedSource(storedSource), anchors(anchors), endColumn(endColumn) {
     assert(terms.size() == positions.size());
-    assert(terms.size() >= 2);
+    assert(terms.size() >= 2 || anchors.any());
     assert(slop >= 0);
   }
 
@@ -365,6 +371,7 @@ public:
       if (!std::ranges::equal(slotTerms[i], rhs.slotTerms[i])) return false;
     }
     return field == rhs.field && slop == rhs.slop && storedSource == rhs.storedSource
+        && anchors == rhs.anchors && endColumn == rhs.endColumn
         && terms.size() == rhs.terms.size()
         && positions.size() == rhs.positions.size()
         && std::equal(terms.begin(), terms.end(), rhs.terms.begin())
@@ -375,6 +382,11 @@ public:
   uint64_t hashImpl() const override {
     uint64_t value = mixHash(Query::hashImpl(), field);
     value = mixHash(value, slop);
+    if (anchors.any()) {
+      value = mixHash(value, anchors.start);
+      value = mixHash(value, anchors.end);
+      value = mixHash(value, endColumn);
+    }
     if (storedSource) {
       value = mixHash(value, storedSource->field);
       value = mixHash(value, storedSource->resource);
@@ -402,6 +414,14 @@ public:
   [[nodiscard]] std::span<std::string_view> getTerms() const { return terms; }
   [[nodiscard]] std::span<const int32_t> getPositions() const { return positions; }
   [[nodiscard]] int32_t getSlop() const { return slop; }
+  PhraseAnchors getAnchors() const { return anchors; }
+  bool wholeWord() const {
+    return slop == 0 && anchors.start == 0 && anchors.end == 1
+        && terms.size() == 1 && positions.front() == 0 && !hasMultiTermSlots();
+  }
+  bool singletonPlan(const IndexReader::FieldSegments& source) const;
+  bool needsEnds(const DecodedFieldRecord& field) const;
+
   [[nodiscard]] std::span<const std::span<const std::string_view>> getSlotTerms() const {
     return slotTerms;
   }
@@ -424,8 +444,22 @@ public:
   MatchState mayMatch(const CatalogSummaryView& view) const override {
     MatchState state;
     const auto* record = proof::requireField(view, field, state);
-    const auto* bounds = record ? proof::dictionary(view, *record, state) : nullptr;
+    const auto* bounds = record && !terms.empty() ? proof::dictionary(view, *record, state) : nullptr;
     if (state == MatchState::EMPTY) return state;
+    if (anchors.any() && record) {
+      const auto* ends = record->valueEnds();
+      if (!ends) {
+        view.prove("value ends absent");
+        return MatchState::EMPTY;
+      }
+      if (anchors.whole() && slop == 0 && !record->endValueRanks()) {
+        int32_t width = anchors.end - anchors.start;
+        if (width < ends->bounds.min || width > ends->bounds.max) {
+          view.prove("value end bounds disjoint");
+          return MatchState::EMPTY;
+        }
+      }
+    }
     if (slotTerms.empty()) {
       for (std::string_view term : terms) {
         if (proof::termMatch(view, field, term, bounds) == MatchState::EMPTY) return MatchState::EMPTY;
@@ -457,7 +491,7 @@ public:
     out.appendKind(kind);
     unused(ctx);
     out.appendString(field);
-    out.appendSize(terms.size());
+    out.appendSize(2 * terms.size() + anchors.any());
     for (std::string_view term : terms) out.appendTerm(term);
     out.appendSize(positions.size());
     for (int32_t position : positions) out.appendInt32(position);
@@ -474,10 +508,16 @@ public:
       out.appendString(storedSource->type.analyzer_->canonical);
       out.appendInt32((int32_t)storedSource->type.longTerms);
     }
+    if (anchors.any()) {
+      out.appendInt32(anchors.start);
+      out.appendInt32(anchors.end);
+      out.appendString(endColumn);
+    }
     return FilterKeyScope::SEGMENT_STABLE;
   }
 
   void validateLogicalImpl(PlanningContext& context, float multiplier) const override {
+    if (anchors.any()) context.topReader.requireValueEnds(field);
     Query::validateLogicalImpl(context, multiplier);
     if (storedSource) storedSource->conjunction.validateLogical(context, multiplier);
   }
@@ -495,6 +535,11 @@ public:
     std::span<CachedTermInfo*> cachedTermInfos;
     Query::Weight* storedWeight = nullptr;
     google::protobuf::Arena* arena = nullptr;
+    bool omitPositions = false;
+
+    Query::Scorer* buildMarkedScorer(MemPool& pool, IndexReader::Segment& segment,
+                                     const EstimateMemo& estimate);
+
     // Multi-term mode only: the indexed terms of each slot (terms absent from
     // every segment dropped). cachedTermInfos is then unused.
     std::span<std::span<CachedTermInfo*>> slotTermInfos;
@@ -538,7 +583,12 @@ public:
         IndexReader::Segment& segment, bool disableSort,
         bool disableRepeatDedup) const {
       const auto* info = record(segment);
-      if (!info || !FieldType::hasPositions(info->flags)) return {};
+      if (!info || !FieldType::hasPositions(info->flags) || (query.anchors.any() && !info->valueEnds())) return {};
+      if (query.terms.empty()) {
+        return {.nonempty = true, .querySlotSources = {}, .conjunctionOrder = {},
+                .slotOrder = {}, .slotGroup = {}, .groupSlots = {},
+                .approximationCost = info->docsWithField, .matchCost = 1.0f};
+      }
       std::vector<const TermsEnum::PostingsState*> states;
       states.reserve(query.getTerms().size());
       if (slotTermInfos.empty()) {
@@ -627,6 +677,14 @@ public:
       }
       cachedFieldInfo = context.getCachedFieldInfo(query.getField());
       if (cachedFieldInfo == nullptr) return;
+      if (query.anchors.any()) {
+        arena = &context.arena();
+        omitPositions = query.singletonPlan(cachedFieldInfo->segInfos);
+        if (query.terms.empty()) {
+          traits |= IS_CONSTANT_SCORING;
+          return;
+        }
+      }
 
       Similarity similarity(cachedFieldInfo->bm25);
       double idf = 0.0;
@@ -685,7 +743,7 @@ public:
       cachedTermInfos = context.pool.make_span<CachedTermInfo*>(query.getTerms().size());
       for (size_t i = 0; i < cachedTermInfos.size(); i++) {
         cachedTermInfos[i] = context.getDeferredTermInfo(query, *cachedFieldInfo, query.getTerms()[i],
-            TERM_STATS | TERM_DOCS | TERM_POSITIONS | (needScores ? FIELD_NORMS : 0));
+            TERM_STATS | TERM_DOCS | (omitPositions ? 0 : TERM_POSITIONS) | (needScores ? FIELD_NORMS : 0));
         if (cachedTermInfos[i] == nullptr) {
           cachedFieldInfo = nullptr;
           return;
@@ -725,6 +783,7 @@ public:
         MemPool& targetPool, IndexReader::Segment& segment,
         const EstimateMemo& estimate) {
       if (!estimate.nonempty) return nullptr;
+      if (query.anchors.any()) return buildMarkedScorer(targetPool, segment, estimate);
       if (slotTermInfos.empty()) {
         return assembleScorer<DocsPosEnum, PosEnum>(
             targetPool, segment, estimate,
@@ -1004,6 +1063,10 @@ public:
 
       int64_t cost() override {
         if (weight.cachedFieldInfo == nullptr) return 0;
+        if (weight.query.terms.empty()) {
+          auto* info = weight.record(segment);
+          return info && info->valueEnds() ? info->docsWithField : 0;
+        }
         int64_t minCost = -1;
         for (size_t i = 0; i < weight.slotTermInfos.size(); i++) {
           int64_t c = weight.slotState(i, segment).docFreq;
@@ -1024,7 +1087,7 @@ public:
           MemPool& planPool, const Query::PlanContext& context,
           boost::container::small_vector_base<int64_t>& out) override {
         const EstimateMemo& estimate = estimateMemo(planPool, context);
-        if (!estimate.nonempty || context.disableBooleanTwoPhaseForTests) {
+        if (!estimate.nonempty || weight.query.terms.empty() || context.disableBooleanTwoPhaseForTests) {
           out.push_back(cost());
           return;
         }
@@ -1074,7 +1137,7 @@ public:
       if (!info || (!FieldType::hasPositions(info->flags) && !storedWeight)) {
         return {0, CountHow::METADATA};
       }
-      int64_t ceiling = segment.maxDoc();
+      int64_t ceiling = query.terms.empty() ? info->docsWithField : segment.maxDoc();
       for (auto* info : cachedTermInfos) {
         ceiling = std::min<int64_t>(ceiling, info ? info->docFreq(segment.ord) : 0);
       }
@@ -1617,6 +1680,7 @@ public:
   template<class MatcherPolicy, class DocsT, class PosT>
   class PhraseScorer final : public Query::Scorer {
     friend MatcherPolicy;
+    friend class ExactMatcher;
 
     std::span<DocsT*> slotEnums;
     std::span<PosT*> slotPosEnums;
@@ -1664,16 +1728,28 @@ public:
     int32_t protocol = 0;
 #endif
 
+    static LUXIR_INLINE int32_t advanceWord(DocsT& word, int32_t target) {
+      if constexpr (std::is_same_v<DocsT, DocsOnlyEnum>) return word.advance(target);
+      else return word.advanceInline(target);
+    }
+
     int32_t doNext(int32_t target) {
       auto* firstEnum = conjunctionEnums[0];
       outer:
       for (;;) {
+        if constexpr (requires { matcher.nextCandidate(target); }) {
+          while (target != PostingsReader::END) {
+            int32_t eligible = matcher.nextCandidate(target);
+            if (eligible == target) break;
+            target = eligible == PostingsReader::END ? eligible : advanceWord(*firstEnum, eligible);
+          }
+        }
         for (size_t j = 1; j < conjunctionEnums.size(); j++) {
           if (conjunctionEnums[j]->docId() < target) {
-            int32_t id = conjunctionEnums[j]->advanceInline(target);
+            int32_t id = advanceWord(*conjunctionEnums[j], target);
             assert(id >= target);
             if (id > target) {
-              target = firstEnum->advanceInline(id);
+              target = advanceWord(*firstEnum, id);
               goto outer;
             }
           }
@@ -2110,8 +2186,14 @@ public:
       return upTo;
     }
 
+    template<class State>
+    void bindMatcher(State& state) { matcher.bind(state); }
+
     float score() override {
       if (simScorer == nullptr) return 0.0f;
+      if constexpr (requires { matcher.nextCandidate(docid); }) {
+      if (normsIter) matcher.countNorm();
+    }
       return simScorer->score(matcher.scoreFreq(*this), lookupNorm(docid));
     }
   };

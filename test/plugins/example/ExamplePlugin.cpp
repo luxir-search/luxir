@@ -431,6 +431,29 @@ public:
   }
 };
 
+class StackXFilter final : public TokenFilter {
+  bool pending = false;
+
+public:
+  using TokenFilter::TokenFilter;
+
+  void reset() override {
+    pending = false;
+    TokenFilter::reset();
+  }
+
+  bool incrementToken() override {
+    if (std::exchange(pending, false)) {
+      token.text = "y";
+      token.positionIncrement = 0;
+      return true;
+    }
+    if (!source().incrementToken()) return false;
+    pending = token.text == "x";
+    return true;
+  }
+};
+
 // Test-only plugin that exercises the plugin framework: analysis components,
 // query types, search ops, HTTP routes, the node lifecycle, and storage
 // backends and layers.
@@ -458,6 +481,9 @@ public:
   PluginInfo info() const override { return {"example", "1.0", "exercises the plugin framework"}; }
 
   void registerComponents(Registries& r) override {
+    registerFilter(r, "example_stack_x", [](std::unique_ptr<TokenStream> source) -> std::unique_ptr<TokenStream> {
+      return std::make_unique<StackXFilter>(std::move(source));
+    });
     r.analysis.addFilter("example_reverse", [](const api::AnalyzerComponent& def) {
       noParams(def);
       struct Factory : TokenFilterFactory {

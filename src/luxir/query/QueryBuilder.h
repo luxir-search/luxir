@@ -312,6 +312,55 @@ private:
     }
   }
 
+  // Return the exclusive end for continuous analysis, or the extra positions
+  // that explicit coordinates must carry through to the end mark.
+  int64_t analyzePhraseWords(const ResolvedFieldHandle& target, std::span<const std::string_view> values,
+                             std::span<const int32_t> valuePositions,
+                             std::vector<std::string_view>& terms, std::vector<int64_t>& positions) {
+    TokenChain& tc = textChain(target);
+    Token& tok = tc.getToken();
+    TokenStream& tail = *tc.tail;
+
+    auto emit = [&](int64_t position) {
+      terms.push_back(poolCopy(fitTerm(target, tok.text)));
+      positions.push_back(position);
+    };
+
+    if (valuePositions.empty()) {
+      int64_t pos = -1;  // first token's positionIncrement (>= 1) lands it at >= 0
+      for (std::string_view value : values) {
+        tc.setValue(value);
+        tc.reset();
+        while (tail.incrementToken()) {
+          pos += (int64_t) tok.positionIncrement;
+          emit(pos);
+        }
+        pos += (int64_t) tc.end();
+      }
+      return pos + 1;
+    } else {
+      int64_t carry = 0;  // extra positions consumed by prior values' expansion
+      for (size_t i = 0; i < values.size(); i++) {
+        int64_t base = (int64_t) valuePositions[i] + carry;
+        int64_t relPos = -1;  // position within this value, relative to base
+        tc.setValue(values[i]);
+        tc.reset();
+        while (tail.incrementToken()) {
+          relPos += (int64_t) tok.positionIncrement;
+          emit(base + relPos);
+        }
+        relPos += (int64_t) tc.end();
+        // A single-token value spans relPos 0 (no overflow); a value spanning
+        // relPos slots pushes the rest by relPos, including trailing holes.
+        // An empty value (relPos < 0) leaves following positions untouched.
+        if (relPos > 0) {
+          carry += relPos;
+        }
+      }
+      return carry;
+    }
+  }
+
   // The chain that analyzes TEXT match/phrase input: the query-named
   // analyzer when one is set, else the field's own.
   TokenChain& textChain(const ResolvedFieldHandle& target) {
@@ -373,7 +422,8 @@ private:
   // terms and positions must already live in storage that outlives the query
   // tree (the pool, or the caller's source bytes for pass-through terms).
   Query* buildPhrase(const ResolvedFieldHandle& target, std::span<std::string_view> inputTerms,
-                     std::span<const int64_t> inputPositions, int32_t slop, float boost = 1.0f) {
+                     std::span<const int64_t> inputPositions, int32_t slop, float boost = 1.0f,
+                     PhraseAnchors anchors = {}, std::string_view endColumn = {}) {
     auto field = poolCopy(target.physicalName);
     if (slop < 0) {
       throw std::runtime_error("Phrase query slop must be nonnegative");
@@ -387,7 +437,7 @@ private:
     positions.reserve(inputPositions.size());
     constexpr size_t SCANNED = 16;  // terms among which a scan beats a set
     boost::unordered_flat_set<std::pair<std::string_view, int32_t>> seen;
-    int64_t base = inputPositions.empty() ? 0 : inputPositions[0];
+    int64_t base = anchors.any() || inputPositions.empty() ? 0 : inputPositions[0];
     for (size_t i = 0; i < inputTerms.size(); i++) {
       std::string_view term = fitTerm(target, inputTerms[i]);
       int64_t normalized = inputPositions[i] - base;
@@ -408,10 +458,10 @@ private:
       }
     }
 
-    if (terms.empty()) {
+    if (terms.empty() && !anchors.any()) {
       return pool.make<MatchNoDocsQuery>();
     }
-    if (terms.size() == 1) {
+    if (terms.size() == 1 && !anchors.any()) {
       return pool.make<TermQuery>(field, terms[0], boost);
     }
     auto& type = textFieldType(target);
@@ -422,7 +472,7 @@ private:
     auto termSpan = pool.copy_span(std::span<std::string_view>(terms.data(), terms.size()));
     auto positionSpan = pool.copy_span(std::span<int32_t>(positions.data(), positions.size()));
     std::optional<PhraseQuery::StoredSource> stored;
-    if (type.storedPhrases) {
+    if (type.storedPhrases && !anchors.any()) {
       const auto& source = *(target.owner ? target.owner->primary.get() : target.fieldType);
       if (!source.hasStoredPhraseSource()) {
         throw std::runtime_error(std::format("stored_phrases requires a stored source for field: {}", field));
@@ -430,7 +480,7 @@ private:
       stored.emplace(type, poolCopy(target.logicalName), poolCopy(source.storedResource_),
                      buildPhraseConjunction(field, termSpan));
     }
-    Query* phrase = pool.make<PhraseQuery>(field, termSpan, positionSpan, slop, stored);
+    Query* phrase = pool.make<PhraseQuery>(field, termSpan, positionSpan, slop, stored, anchors, endColumn);
     if (boost == 1.0f) return phrase;
     return pool.make<BoostQuery>(phrase, boost);
   }
@@ -1405,6 +1455,12 @@ public:
     return interval ? createRangeFieldPredicate(field, window, relation) : createNumericPredicate(field, window);
   }
 
+  enum class PhraseInput { TEXT, WORDS, TERMS };
+
+  Query* createMarkedPhrase(const ResolvedFieldHandle& target,
+                            std::span<const std::string_view> values,
+                            std::span<const int32_t> positions, int32_t slop, PhraseInput input);
+
   // Build a phrase query from un-analyzed input by running the field's analyzer.
   // `values` is the raw text to analyze: a single element for a whole text
   // string ("Thomas Anderson"), or one element per word for a word list
@@ -1435,51 +1491,9 @@ public:
       throw std::runtime_error("Phrase query slop must be nonnegative");
     }
     textFieldType(target);
-    TokenChain& tc = textChain(target);
-    Token& tok = tc.getToken();
-    TokenStream& tail = *tc.tail;
-
-    // Collected here, then copied into pool-backed spans. Query parsing is a
-    // per-request cold path, so a transient std::vector is fine.
     std::vector<std::string_view> terms;
     std::vector<int64_t> positions;
-
-    auto emit = [&](int64_t position) {
-      terms.push_back(poolCopy(fitTerm(target, tok.text)));
-      positions.push_back(position);
-    };
-
-    if (valuePositions.empty()) {
-      int64_t pos = -1;  // first token's positionIncrement (>= 1) lands it at >= 0
-      for (std::string_view value : values) {
-        tc.setValue(value);
-        tc.reset();
-        while (tail.incrementToken()) {
-          pos += (int64_t) tok.positionIncrement;
-          emit(pos);
-        }
-        pos += (int64_t) tc.end();
-      }
-    } else {
-      int64_t carry = 0;  // extra positions consumed by prior values' expansion
-      for (size_t i = 0; i < values.size(); i++) {
-        int64_t base = (int64_t) valuePositions[i] + carry;
-        int64_t relPos = -1;  // position within this value, relative to base
-        tc.setValue(values[i]);
-        tc.reset();
-        while (tail.incrementToken()) {
-          relPos += (int64_t) tok.positionIncrement;
-          emit(base + relPos);
-        }
-        relPos += (int64_t) tc.end();
-        // A single-token value spans relPos 0 (no overflow); a value spanning
-        // relPos slots pushes the rest by relPos, including trailing holes.
-        // An empty value (relPos < 0) leaves following positions untouched.
-        if (relPos > 0) {
-          carry += relPos;
-        }
-      }
-    }
+    analyzePhraseWords(target, values, valuePositions, terms, positions);
 
     return buildPhrase(target,
                        std::span<std::string_view>(terms.data(), terms.size()),
@@ -1500,6 +1514,9 @@ public:
 
   Query* createMatchPhrasePrefixQuery(const ResolvedFieldHandle& target, std::string_view text,
                                       int32_t slop = 0, int32_t maxExpansions = 0) {
+    if (hasValueMarks(text)) {
+      throw RequestError("Value marks in match_phrase_prefix require an explicit phrase");
+    }
     if (slop < 0) {
       throw std::runtime_error("match_phrase_prefix slop must be nonnegative");
     }

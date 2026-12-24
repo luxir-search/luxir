@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/query/SimpleQueryInput.h"
+#include "luxir/query/PhraseAnchors.h"
 
 #include <algorithm>
 #include <charconv>
@@ -377,7 +378,10 @@ bool typeableName(std::string_view name) {
 }
 
 SimpleQueryInput parseSimpleQueryInput(std::string_view q, std::pmr::memory_resource& arena) {
-  return {q, InputParser(q, arena).parse()};
+  std::string buffer;
+  auto input = separateValueMarks(q, buffer);
+  if (!buffer.empty()) input = api::build::arenaStr(arena, input);
+  return {q, InputParser(input, arena).parse()};
 }
 
 } // namespace luxir

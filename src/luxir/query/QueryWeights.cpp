@@ -571,6 +571,10 @@ bool PhraseQuery::computeOverlapClasses(std::span<const std::span<const std::str
 }
 
 void PhraseQuery::visitImpl(QueryVisitor& visitor, Context&, float boost) const {
+  if (anchors.any()) {
+    visitor.markedPhrase(field, singleTermSlots(terms), positions, slop, anchors, boost);
+    return;
+  }
   if (!slotTerms.empty()) {
     visitor.phrase(field, slotTerms, positions, slop, boost);
     return;

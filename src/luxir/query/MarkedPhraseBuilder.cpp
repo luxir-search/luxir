@@ -1,0 +1,97 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "luxir/query/QueryBuilder.h"
+
+namespace luxir {
+
+Query* QueryBuilder::createMarkedPhrase(const ResolvedFieldHandle& target,
+    std::span<const std::string_view> values, std::span<const int32_t> valuePositions,
+    int32_t slop, PhraseInput input) {
+  if (slop < 0) throw RequestError("Phrase query slop must be nonnegative");
+  validatePositions(valuePositions, values.size(), input == PhraseInput::TERMS ? "terms" : "words");
+  bool text = input == PhraseInput::TEXT;
+  bool start = text ? values.front().starts_with(VALUE_START) : values.front() == "\x02";
+  bool end = text ? values.back().ends_with(VALUE_END) : values.back() == "\x03";
+  size_t first = !text && start ? 1 : 0;
+  size_t past = values.size() - (!text && end ? 1 : 0);
+  auto valueAt = [&](size_t i) {
+    auto value = values[i];
+    if (text) {
+      if (start) value.remove_prefix(1);
+      if (end) value.remove_suffix(1);
+    }
+    return value;
+  };
+
+  for (size_t i = first; i < past; ++i) {
+    if (hasValueMarks(valueAt(i))) {
+      throw RequestError("Value start and end marks must appear once at the corresponding outer edge of a phrase");
+    }
+  }
+  if (!start && !end) throw RequestError("Value marks must appear at the outer edges of a phrase");
+
+  int64_t left = start && !valuePositions.empty() ? valuePositions.front() : 0;
+  int64_t right = end && !valuePositions.empty() ? valuePositions.back() : 0;
+  bool marksOnly = text ? valueAt(0).empty() : first == past;
+  if (marksOnly && (slop != 0 || (start && end && left != right))) {
+    throw RequestError("A marks-only phrase requires zero slop and coincident boundary positions");
+  }
+
+  if (target.fieldType->type() != FieldType::TEXT) {
+    throw RequestError("Value marks require a positional TEXT field with endpos enabled", "value_ends_disabled");
+  }
+  auto& type = textFieldType(target);
+  if (!type.hasPositions() || !type.endpos || type.isPluginOutput()) {
+    throw RequestError(std::format("Field '{}': value marks require positional TEXT with endpos enabled",
+                                   target.physicalName), "value_ends_disabled");
+  }
+
+  std::vector<std::string_view> terms;
+  std::vector<int64_t> positions;
+  if (!marksOnly) {
+    auto coords = valuePositions.empty() ? valuePositions : valuePositions.subspan(first, past - first);
+    if (input == PhraseInput::TERMS) {
+      for (size_t i = first; i < past; ++i) {
+        terms.push_back(poolCopy(fitTerm(target, values[i])));
+        positions.push_back(coords.empty() ? (int64_t)(i - first) : valuePositions[i]);
+      }
+      if (coords.empty()) right = (int64_t)terms.size();
+    } else {
+      auto innerText = valueAt(first);
+      auto words = text ? std::span<const std::string_view>(&innerText, 1) : values.subspan(first, past - first);
+      auto span = analyzePhraseWords(target, words, coords, terms, positions);
+      if (coords.empty()) right = span;
+      else right += span;
+    }
+  }
+  if (!marksOnly && terms.empty()) {
+    if (reader) reader->requireValueEnds(target.physicalName);
+    return matchNoDocs();
+  }
+  if (!positions.empty() && ((start && positions.front() < left) ||
+                             (end && right <= positions.back()))) {
+    throw RequestError("Phrase positions must place the start at or before the first word and the end after the last word");
+  }
+
+  int64_t base = start ? left : positions.empty() ? right : positions.front();
+  auto coordinate = [&](int64_t position) {
+    int64_t offset = position - base;
+    if (offset < 0 || offset > INT32_MAX) {
+      throw RequestError("Phrase boundary coordinates must be in [0, INT_MAX]");
+    }
+    return (int32_t)offset;
+  };
+  for (auto& position : positions) position = coordinate(position);
+  PhraseAnchors anchors{start ? coordinate(left) : -1, end ? coordinate(right) : -1};
+  if (reader) reader->requireValueEnds(target.physicalName);
+  std::string column = target.logicalName + "__endpos";
+  if (target.physicalName != target.logicalName) {
+    column.append("_").append(std::string_view(target.physicalName).substr(target.logicalName.size() + 2));
+  }
+  fields.note(std::format("marked phrase on '{}' with {} and slop {}", target.physicalName,
+      anchors.whole() ? "both boundaries" : anchors.hasStart() ? "the value start" : "the value end", slop));
+  return buildPhrase(target, terms, positions, slop, 1.0f, anchors, poolCopy(column));
+}
+
+} // namespace luxir
