@@ -28,7 +28,7 @@ struct NumericCorpusColumn {
       if (corpus.name != name) continue;
       auto file = dir.createFile("numeric");
       OutputStream out(file.get());
-      NumColumnFormat::BlockCodecs blockCodecs{codecs, corpus.domain};
+      NumColumnFormat::BlockCodecs blockCodecs{.enabled = codecs, .domain = corpus.domain};
       IntColWriter writer(out, false, false, blockCodecs);
       for (int64_t value : corpus.values) writer.addInt64(value);
       auto data = writer.finish();

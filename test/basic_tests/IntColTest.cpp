@@ -1037,7 +1037,7 @@ struct CodecColumn {
 };
 
 static NumColumnFormat::BlockCodecs codecsFor(NumColumnFormat::ValueDomain domain) {
-  return {true, domain};
+  return {.enabled = true, .domain = domain};
 }
 
 // Each block kind is chosen on the data shape it targets, only when it is

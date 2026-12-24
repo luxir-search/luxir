@@ -49,7 +49,7 @@ public:
 
   static size_t workspaceBytes(const FieldRecordHeader& field, int64_t count, bool ranks) {
     return NumColumnWriter::workspaceBytes(count, true, writesValueSketch(field.type, ranks),
-                                          writesLeafSums(field.type, field.flags), fieldColumnCodecs(field.type));
+                                          writesLeafSums(field.type, ranks), fieldColumnCodecs(field.type));
   }
 
   // `sketch`: whether the column persists a value sketch, `sums` whether it
@@ -88,6 +88,12 @@ public:
     assert(kept == (size_t)count);
     writer.append(0, (size_t)count, [&](int64_t offset, std::span<int64_t> out) {
       std::memcpy(out.data(), frame + offset, out.size_bytes());
+    });
+  }
+
+  void appendConstant(int64_t value, int32_t count) {
+    writer.append(0, (size_t)count, [&](int64_t, std::span<int64_t> out) {
+      std::ranges::fill(out, value);
     });
   }
 
@@ -146,6 +152,49 @@ public:
     return writer.finish(false);
   }
 
+};
+
+// Counts singleton rows implicitly until the first array needs a sidecar.
+class EndValueRanksWriter {
+  MemPool& pool;
+  PostingsWriter& postings;
+  PostingsWriter::OutputStreamPtr out;
+  std::optional<MonoWriter> writer;
+  int64_t values = 0;
+  int32_t rows = 0;
+
+  LUXIR_NOINLINE void open() {
+    assert(!writer && values == rows);
+    out = postings.getOutputStream();
+    writer.emplace(pool, *out);
+    for (int64_t end = 1; end <= rows; ++end) writer->addInt64(end);
+  }
+
+public:
+  EndValueRanksWriter(MemPool& pool, PostingsWriter& postings) : pool(pool), postings(postings) {}
+  int64_t numValues() const { return values; }
+  int32_t numRows() const { return rows; }
+
+  LUXIR_INLINE void appendRow(int64_t length) {
+    assert(length > 0);
+    if (length != 1 && !writer) open();
+    values += length;
+    ++rows;
+    if (writer) writer->addInt64(values);
+  }
+
+  LUXIR_INLINE void appendSingletons(int32_t count) {
+    if (writer) {
+      for (int32_t i = 0; i < count; ++i) writer->addInt64(values + i + 1);
+    }
+    values += count;
+    rows += count;
+  }
+
+  [[nodiscard]] field_parts::Slice finish(bool preserveSingletonRanks = false) {
+    if (!writer && preserveSingletonRanks) open();
+    return writer ? writer->finish(postings, std::move(out)) : field_parts::Slice{};
+  }
 };
 
 } // end namespace

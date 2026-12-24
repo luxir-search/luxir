@@ -7,7 +7,8 @@ namespace luxir {
 
 NumColumnFormat::BlockCodecs fieldColumnCodecs(FieldType::Type type) {
   NumColumnFormat::BlockCodecs codecs;
-  codecs.enabled = true;
+  codecs.enabled = type != FieldType::TEXT;
+  codecs.linear = type != FieldType::TEXT;
   codecs.domain = type == FieldType::FLOAT ? NumColumnFormat::ValueDomain::FLOAT
       : type == FieldType::DOUBLE ? NumColumnFormat::ValueDomain::DOUBLE
       : NumColumnFormat::ValueDomain::INT;

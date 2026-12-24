@@ -16,6 +16,7 @@
 #include "luxir/util/luxir_util.h"
 #include "test/SegmentTest.h"
 #include "test/TestIndex.h"
+#include "test/TextValueEndsTest.h"
 
 #include <oneapi/tbb/task_arena.h>
 
@@ -122,7 +123,7 @@ int32_t recomputePackedBlockCount(const std::vector<PostingSnapshot>& postings) 
 
 void buildSources(TestIndex& index, const std::shared_ptr<Schema>& schema,
                   bool partitioned, int32_t termBase = 0,
-                  IndexRamBudget* budget = nullptr, int32_t maxRanges = 4) {
+                  IndexRamBudget* budget = nullptr, int32_t maxRanges = 4, bool mixedValueEnds = false) {
   test::reserveIncarnation(index.dir);
   index.iw = std::make_unique<IndexWriter>(
       index.snapshots, schema, budget);
@@ -139,6 +140,7 @@ void buildSources(TestIndex& index, const std::shared_ptr<Schema>& schema,
 
   TestField body(index, "body");
   for (int32_t segment = 0; segment < 4; segment++) {
+    if (mixedValueEnds && segment == 2) index.iw->setSchema(textSchema());
     body.startIndexing();
     for (int32_t doc = 0; doc < 40; doc++) {
       if ((segment & 1) == 0 && doc % 3 == 0) index.getInverter().updateVersions((uint64_t)segment * 40 + doc + 1);
@@ -155,6 +157,7 @@ void buildSources(TestIndex& index, const std::shared_ptr<Schema>& schema,
     if ((segment & 1) == 0) index.deleteDoc(segment);
     index.flush();
   }
+  if (mixedValueEnds) index.iw->setSchema(schema);
   index.iw->mergeSegments();
   index.initReader();
   ASSERT_EQ(1u, index.reader->segments().size());
@@ -827,6 +830,7 @@ TEST(TermPartitionMergeTest, EmptyRangesAreOmitted) {
 TEST(TermPartitionMergeTest, AdmittedFieldCompletesSeriallyOrWithOneRangeLane) {
   for (bool partition : {false, true}) {
     auto schema = textSchema();
+    enableValueEnds(*schema, "body");
     IndexRamBudget budget;
     TestIndex index;
     int plans = 0;
@@ -853,7 +857,7 @@ TEST(TermPartitionMergeTest, AdmittedFieldCompletesSeriallyOrWithOneRangeLane) {
       Signal::unlisten("termRangeStreamsCheckedOut");
       Signal::unlisten("mergeSwap");
     });
-    buildSources(index, schema, true, 0, &budget);
+    buildSources(index, schema, true, 0, &budget, 4, true);
     ASSERT_EQ(1u, index.reader->segments().size());
     EXPECT_EQ(1, plans);
     EXPECT_EQ(1, swaps);
@@ -861,6 +865,23 @@ TEST(TermPartitionMergeTest, AdmittedFieldCompletesSeriallyOrWithOneRangeLane) {
     const auto& field = readBodyInfo(index.reader->segments()[0]);
     ASSERT_TRUE(field.terms());
     EXPECT_EQ(partition ? 4u : 1u, field.terms()->runs.size());
+    ASSERT_NE(nullptr, field.valueEnds());
+    auto& reader = index.reader->segments()[0].postingsReader();
+    auto rows = readValueEnds(reader, field);
+    MemPool pool;
+    auto postings = snapshotField(pool, index.reader->segments()[0]);
+    std::vector<int64_t> last(reader.maxDoc(), -1);
+    for (const auto& term : postings.terms) {
+      for (const auto& hit : term.postings) {
+        last[hit.doc] = std::max<int64_t>(last[hit.doc], hit.positions.back());
+      }
+    }
+    constexpr size_t firstUnmarked = 2 * (39 * 16 + 2) - 1;
+    for (size_t doc = 0; doc < rows.size(); ++doc) {
+      auto end = doc < firstUnmarked ? last[doc] + 1 : -1;
+      auto expected = last[doc] < 0 ? std::vector<int64_t>{} : std::vector<int64_t>{end};
+      ASSERT_EQ(expected, rows[doc]) << doc;
+    }
   }
 }
 

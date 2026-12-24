@@ -376,7 +376,7 @@ TEST(FieldRecordCodecTest, textValueEndsRejectBadDescriptorAndRanks) {
   rankWriter.addInt64(4);  // The last rank must be 3.
   field.setValueEnds(column, {2, {}}, rankWriter.finish(writer, std::move(ranks)));
   auto valid = field;
-  for (auto bounds : {field_parts::ScalarBounds{-1, 100}, {101, 100}, {0, INT32_MAX}}) {
+  for (auto bounds : {field_parts::ScalarBounds{-2, 100}, {-1, -1}, {101, 100}, {0, INT32_MAX}}) {
     field.valueEnds.bounds = bounds;
     EXPECT_THROW(EncodedFieldRecord(field, 2), std::logic_error);
   }
@@ -402,8 +402,40 @@ TEST(FieldRecordCodecTest, textValueEndsRejectBadDescriptorAndRanks) {
   offset += wire.offset();
   ASSERT_EQ(0, encoded.bytes[offset]);
   encoded.bytes[offset] = 1;  // Zigzag -1.
+  EXPECT_EQ(-1, FieldRecordCodec::decode(encoded.bytes, 2, files, 0)->valueEnds()->bounds.min);
+  encoded.bytes[offset] = 3;  // Zigzag -2.
   EXPECT_THROW(FieldRecordCodec::decode(encoded.bytes, 2, files, 0), SegmentCorruptError);
   EXPECT_THROW(IntColReader(reader, *info, *info->valueEnds()), SegmentCorruptError);
+}
+
+TEST(TextValueEndsTest, plainPackingKeepsExtremeEndsAmongConstants) {
+  constexpr int32_t count = IntColWriter::BLOCK_SIZE + 3;
+  RAMDir dir;
+  PostingsWriter writer(dir, 1, 1, count);
+  auto& field = writer.addField(ROOT, "title");
+  field.header.type = FieldType::TEXT;
+  field.header.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS | FieldType::OMIT_NORMS;
+  auto stream = writer.getOutputStream();
+  IntColWriter values(*stream, field.header, false);
+  for (int32_t i = 0; i < count; ++i) {
+    values.addInt64(i == 127 ? -1 : i == 4095 ? INT32_MAX - 1 : 1);
+  }
+  field.setValueEnds(values.finish(writer, std::move(stream)), {count, {}}, {});
+  writeUnversionedRuns(writer);
+  ASSERT_TRUE(writer.finish());
+  SegmentCore core(dir, 1, 1);
+  auto& reader = core.rootReader();
+  auto* record = reader.fieldInfo("title");
+  ASSERT_TRUE(record && record->valueEnds());
+  EXPECT_EQ((field_parts::ScalarBounds{-1, INT32_MAX - 1}), record->valueEnds()->bounds);
+  IntColReader column(reader, *record, *record->valueEnds());
+  EXPECT_TRUE(column.blockInfo(0).forPacked());
+  EXPECT_EQ(0, column.blockInfo(0).scaledSlope);
+  IntColReader::BlockValues cursor(column, false);
+  EXPECT_EQ(-1, cursor.valueAt(127));
+  EXPECT_EQ(1, cursor.valueAt(128));
+  EXPECT_EQ(INT32_MAX - 1, cursor.valueAt(4095));
+  EXPECT_EQ(1, cursor.valueAt(4096));
 }
 
 TEST(TextValueEndsTest, sparseNoNormsAndRollback) {

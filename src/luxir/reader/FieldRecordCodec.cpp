@@ -421,7 +421,9 @@ public:
   }
 
   void part(const Errors& io, const ValueEnds& column) {
-    if (column.bounds.min < 0 || column.bounds.empty() || column.bounds.max >= INT32_MAX) {
+    if (column.bounds.min < ValueEnds::UNKNOWN || column.bounds.empty()
+        || column.bounds.max >= INT32_MAX
+        || (column.bounds.max == ValueEnds::UNKNOWN && header.numValues != header.docsWithField)) {
       io.invalid("invalid text value end bounds");
     }
     part(io, column.number);

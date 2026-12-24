@@ -292,6 +292,7 @@ struct NumColumnFormat {
   // global columns) stay FOR, and field value columns opt in.
   struct BlockCodecs {
     bool enabled = false;
+    bool linear = true;
     ValueDomain domain = ValueDomain::INT;
   };
 
@@ -323,7 +324,7 @@ struct NumColumnFormat {
   // persist zones (monotonic sidecars), whose finish() drops them anyway.
   template<class Values>
   static LUXIR_INLINE BlockPlan planBlock(const Values& values, std::vector<uint64_t>& quotients,
-                            bool useGcd = true, bool leafZones = true) {
+                            bool useGcd = true, bool leafZones = true, bool fitLinear = true) {
     assert(!values.empty() && values.size() <= BLOCK_SIZE);
 
     auto extrema = [](auto first, auto last) {
@@ -386,7 +387,7 @@ struct NumColumnFormat {
     plan.fit = {0, 0, bits};
     std::span<const uint64_t> q(quotients);
     auto edge = std::max(q.front(), q.back()) - std::min(q.front(), q.back());
-    if (bits >= MIN_LINEAR_BITS_SAVED && edge != 0
+    if (fitLinear && bits >= MIN_LINEAR_BITS_SAVED && edge != 0
         && range < (uint64_t(1) << (bits - MIN_LINEAR_BITS_SAVED)) + edge + 1) {
       if (auto linear = LinearFit::planLinearFit(q, SLOPE_SHIFT);
           linear && bits >= linear->bits + MIN_LINEAR_BITS_SAVED) {

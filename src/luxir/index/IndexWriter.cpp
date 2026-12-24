@@ -1032,7 +1032,7 @@ struct IndexWriter::MergeCandidate {
   };
   MergeSource source;
   std::vector<Contribution> contributions;
-  boost::unordered_flat_set<const DecodedFieldRecord*> deadFields;
+  boost::unordered_flat_set<std::string_view> deadFields;
 
   bool compatibleWith(std::span<const MergeFieldSignature> signatures) const {
     return std::ranges::all_of(contributions, [&](const auto& entry) {
@@ -1185,7 +1185,8 @@ bool hasLiveContribution(SegmentCore& core, std::string_view path, PostingsReade
 
 void IndexWriter::_resolveLiveContributions(std::unique_lock<TimedMutex>& lock, bool& retire, MergeCandidates& selection) {
   auto needsInspection = [](const MergeCandidate& candidate) {
-    return candidate.source.initial.numLive != candidate.source.seg->maxDoc && !candidate.contributions.empty();
+    return candidate.source.initial.numLive != candidate.source.seg->maxDoc
+        && !candidate.contributions.empty();
   };
   if (std::ranges::none_of(selection.candidates, needsInspection)) return;
 
@@ -1233,7 +1234,7 @@ void IndexWriter::_resolveLiveContributions(std::unique_lock<TimedMutex>& lock, 
           auto* field = reader.fieldInfo(entry.ordinal);
           return hasLiveContribution(core, path, reader, *field, captured.numLive, rootLive) ? nullptr : field;
         });
-        if (dead) candidate.deadFields.insert(dead);
+        if (dead) candidate.deadFields.insert(std::string_view(dead->name));
         return dead != nullptr;
       });
     }
@@ -1332,12 +1333,17 @@ struct IndexWriter::MergeAdmission {
     auto fieldsFit = [&](PostingsReader& reader, std::string_view path, int32_t rows) {
       for (int32_t ordinal = 0; ordinal < reader.numFields(); ++ordinal) {
         auto header = reader.fieldHeader(ordinal);
-        if (const auto* record = reader.fieldInfo(ordinal);
-            header.type != FieldType::BIN && !candidate.deadFields.contains(record)) {
+        bool text = header.type == FieldType::TEXT;
+        if (header.type != FieldType::BIN && (text || !candidate.deadFields.contains(std::string_view(header.name)))) {
+          const auto* record = text ? nullptr : reader.fieldInfo(ordinal);
           std::string key(path);
           key += '\0';
           key += std::string_view(header.name);
-          candidateInfos.emplace_back(std::move(key), SegmentMerger::FieldCostSource{record, record->numValues, rows});
+          // Bound TEXT even when it has only dead rows. A live column of
+          // another type with this name is priced independently.
+          if (text) key += '\0';
+          candidateInfos.emplace_back(std::move(key),
+              SegmentMerger::FieldCostSource{record, header.numValues, rows, false, header});
         }
         if (FieldType::storage(header.type) == FieldType::Storage::VECTOR) {
           std::string name(std::string_view(header.name));
@@ -1392,14 +1398,23 @@ struct IndexWriter::MergeAdmission {
       if (admittedInfos != sourceInfos.end()) fieldSources = admittedInfos->second;
       fieldSources.push_back(info);
       SegmentMerger::FieldCostContext context;
-      context.currentType = schema->getFieldTypePtr(std::string_view(key).substr(path.size() + 1));
+      context.currentType = schema->getFieldTypePtr(std::string_view(info.header.name));
       context.mergedMaxDoc = spaceDocs;
       context.rootSpace = path.empty();
       context.rootMaxDoc = mergedDocs + seg->liveDocs;
       context.filesystemTemps = filesystemTemps;
       context.ordMapSpillMinBytes = writer.ordMapSpillMinBytes;
       context.idFilter = writer.idFilterOptions;
-      candidateWorkingSet = std::max(candidateWorkingSet, SegmentMerger::estimateFieldCostWithin(fieldSources, context, buildLimit));
+      if (info.header.type == FieldType::TEXT) {
+        // An index sort can interleave the sources even without local reordering.
+        context.reorder = bool(schema->indexSort);
+        context.keepValueEnds = SegmentMerger::targetEnablesValueEnds(context.currentType)
+            && std::ranges::any_of(fieldSources, [](const auto& f) {
+              return f.header.columnKind() == field_parts::ColumnKind::VALUE_ENDS;
+            });
+      }
+      candidateWorkingSet = std::max(candidateWorkingSet,
+          SegmentMerger::estimateFieldCostWithin(fieldSources, context, buildLimit));
     }
     if (!force && workingSetLimit > 0 && !sources.empty() && candidateWorkingSet > workingSetLimit) {
       INDEX_DEBUG("mergeSegmentsBody: skipping segment {} because the merge working set would reach {} bytes, over {}",

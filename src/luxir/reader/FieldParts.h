@@ -118,6 +118,7 @@ struct NumberColumn {
 
 // Exclusive TEXT value ends. The record header keeps the dictionary bounds.
 struct ValueEnds {
+  static constexpr int64_t UNKNOWN = -1;
   NumberColumn number;
   ScalarBounds bounds;
   bool operator==(const ValueEnds&) const = default;

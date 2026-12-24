@@ -52,7 +52,7 @@ private:
   // Share the encoding and sketch loops across all the append paths.
   LUXIR_NOINLINE void addBlock(std::span<const int64_t> block) {
     NumColumnFormat::BlockPlan plan =
-        NumColumnFormat::planBlock(block, quotients, useGcd, zonesEnabled);
+        NumColumnFormat::planBlock(block, quotients, useGcd, zonesEnabled, codecs.linear);
     if (codecs.enabled) {
       NumBlockPlanner::plan(block, plan, codecs.domain, payload);
     }

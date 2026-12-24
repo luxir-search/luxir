@@ -78,14 +78,12 @@ inline LUXIR_NOINLINE field_parts::Slice writeEndValueRanks(Inverter& inverter, 
   auto& pool = MemPool::threadLocal();
   auto guard = pool.rewindScopeGuard();
   auto& postingsWriter = inverter.getPostingsWriter();
-  auto out = postingsWriter.getOutputStream();
-  MonoWriter writer(pool, *out);
-  int64_t end = 0;
+  EndValueRanksWriter writer(pool, postingsWriter);
   lengths.visitValues(inverter.pool, [&](int32_t length) {
-    end += length;
-    writer.addInt64(end);
+    writer.appendRow(length);
   });
-  return writer.finish(postingsWriter, std::move(out));
+  assert(writer.numRows() == docsWithField);
+  return writer.finish();
 }
 
 } // namespace luxir::handler

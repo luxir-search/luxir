@@ -392,6 +392,36 @@ TEST_F(NumericMatchTest, mergeFollowsCurrentIndexMode) {
   }
 }
 
+TEST_F(NumericMatchTest, rebuiltIndexesKeepValuesFromRankedSourcesUnderScalarSchema) {
+  for (auto mode : {IM::MATCH, IM::RANGE}) {
+    SCOPED_TRACE((int)mode);
+    CollectionHelper helper;
+    helper.clear();
+    auto setField = [&](IM index, MM multi) {
+      SchemaBuilder schema;
+      auto& field = schema.field("m");
+      field.type = FC::INT;
+      field.index = index;
+      field.multi = multi;
+      schema.set(helper.collection());
+    };
+    helper.getIndexWriter()->setMergeFactor(1000);
+    setField(IM::NONE, MM::ARRAY);
+    ASSERT_TRUE(helper.index(flatdoc("id", "array", "m", vec_i(9, 11)), UpdateMessage::COMMIT).success);
+    setField(mode, MM::SINGLE);
+    ASSERT_TRUE(helper.index(flatdoc("id", "scalar", "m", 7), UpdateMessage::COMMIT).success);
+    CollectionHelper::UpdateBuilder merge;
+    ASSERT_TRUE(helper.submit(merge.commit(true, 1)).success);
+    auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+    ASSERT_EQ(1u, reader->segments().size());
+    const auto* field = reader->field("m").at(0);
+    ASSERT_TRUE(field && field->endValueRanks());
+    EXPECT_EQ(mode == IM::MATCH, field->terms() != nullptr);
+    EXPECT_EQ(mode == IM::RANGE, field->points() != nullptr);
+    EXPECT_EQ(std::vector<std::string>{"array"}, queryIds(helper, "m", mode == IM::MATCH ? 0 : 2, "11", "11"));
+  }
+}
+
 // Without a definition, a merge keeps postings only if every source has them.
 TEST_F(NumericMatchTest, mergeWithoutDefinitionKeepsSourceStructures) {
   CollectionHelper helper;
