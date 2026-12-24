@@ -4803,6 +4803,15 @@ TEST_F(HttpApiTest, envelopeEchoesRequestId) {
   auto lines = splitLines(docs.body());
   ASSERT_EQ(2u, lines.size()) << docs.body();
   EXPECT_EQ(R"({"_header_":{"request_id":"q10"}})", lines[0]) << docs.body();
+
+  // With several operations the header names its own as well.
+  auto ops = httpRequest(port(), http::verb::post, "/collections/main/_search?format=docs&request_id=q11",
+                         R"({"ops":{"a":{"top_docs":{"query":"title_w:requestid","fields":["id"]}},)"
+                         R"("b":{"top_docs":{"query":"title_w:requestid","fields":["id"]}}}})");
+  ASSERT_EQ(200, ops.result_int()) << ops.body();
+  lines = splitLines(ops.body());
+  ASSERT_EQ(4u, lines.size()) << ops.body();
+  EXPECT_TRUE(lines[0].starts_with(R"({"_header_":{"request_id":"q11","op":")")) << ops.body();
 }
 
 TEST_F(HttpApiTest, updateErrorsAreStructured) {
