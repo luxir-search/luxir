@@ -1157,6 +1157,7 @@ public:
         auto* countSupplier = thisOp().boundedCountWeight->scorerSupplier(pool, seg);
         if (countSupplier == nullptr) return true;
         Query::ScorerSupplier::BulkScorerContext context;
+        context.hitsRankedApart = collector.topCount;
         auto plan = countSupplier->planBulk(
             Query::ScorerSupplier::BulkUse::COUNT_WINDOWS, context);
         // Candidate-by-candidate verification would be repeated by ranking.

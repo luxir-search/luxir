@@ -12789,6 +12789,13 @@ class BooleanQuery::Weight final : public Query::Weight {
             && ConjunctionBulkScorer::disableNegatedCountForTests) {
           return noBulkPlan();
         }
+        // One clause or one union beside exclusions: ranking reads the postings
+        // that the count reads, unless it can skip some, and that takes more
+        // blocks of them than hits.
+        if (filterSuppliers.empty() && mandatoryShapeSuppliers.size() + (size_t)!optionalSources.empty() == 1
+            && cost() < bulkContext.hitsRankedApart * Postings::DOCS_BLOCK_SIZE) {
+          return noBulkPlan();
+        }
         if (!disableIntegratedFilteredCountForTests
             && mandatoryShapeSuppliers.size() == 1
             && optionalSources.empty() && prohibitedSources.empty()

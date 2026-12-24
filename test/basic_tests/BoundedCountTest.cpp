@@ -5,6 +5,7 @@
 #include <utility>
 #include <vector>
 
+#include "luxir/reader/Postings.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/search/FilterCache.h"
 #include "luxir/search/SearchOverrides.h"
@@ -244,6 +245,41 @@ TEST_F(BoundedCountTest, phraseVerificationKeepsOneRankingPass) {
     EXPECT_EQ(ranked(*held), ranked(*bounded));
     EXPECT_EQ(held->docList()->found, bounded->docList()->found);
     EXPECT_EQ(held->docList()->found_gte, bounded->docList()->found_gte);
+  }
+}
+
+// Ranking skips blocks of postings if there are more of them than hits. With
+// fewer, a pass apart for the count would read the same postings once more.
+TEST_F(BoundedCountTest, fewPostingsBesideAnExclusionAreReadOnce) {
+  CollectionHelper helper("bounded_windows");
+  helper.getIndexWriter()->snapshots.readers.filterCache = std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0});
+  std::vector<Doc> docs;
+  for (int i = 0; i < 8192; i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "body_w",
+        std::string(i % 4 == 1 ? "alpha" : i % 4 == 2 ? "beta" : "pad") + (i % 5 ? "" : " zulu")));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  SearchOverridesGuard split(disableBoundedCountSplit);
+  SkipStatsScope stats;
+  for (auto [query, postings] : {std::pair{"body_w:beta -body_w:zulu", 2048}, {"+body_w:beta -body_w:zulu", 2048},
+                                 {"body_w:beta body_w:alpha -body_w:zulu", 4096}}) {
+    int blocks = postings / Postings::DOCS_BLOCK_SIZE;
+    for (int page : {blocks, blocks + 1}) {
+      auto execute = [&](bool held) {
+        disableBoundedCountSplit = held;
+        SkipStats::reset();
+        auto req = localReq(helper.getSearchEngine());
+        req->collection("bounded_windows");
+        req->topDocs().exprQuery(query).limit(page).countLimit(1000).getScores().fields({"id"});
+        req->execute(1); EXPECT_OK(req);
+        EXPECT_EQ(!held && page == blocks, SkipStats::boundedCountSegments > 0) << query << page;
+        return req;
+      };
+      auto held = execute(true), bounded = execute(false);
+      EXPECT_EQ(ranked(*held), ranked(*bounded)) << query;
+      EXPECT_EQ(1000, bounded->getMatchCount()) << query;
+      EXPECT_TRUE(bounded->docList()->found_gte) << query;
+    }
   }
 }
 

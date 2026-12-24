@@ -969,6 +969,9 @@ public:
       // With it: ask whether one clause makes the whole score. Then no pass
       // adds anything, which says nothing about what a parent would add.
       bool requireLoneScore = false;
+      // For COUNT_WINDOWS: a pass of its own ranks this many hits beside the
+      // count. Without a plan one pass does both.
+      int64_t hitsRankedApart = 0;
 
       bool hasFilter() const noexcept { return filterCost >= 0; }
     };
