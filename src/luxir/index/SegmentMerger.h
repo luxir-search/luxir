@@ -625,7 +625,13 @@ class SegmentMerger {
       void operator()() const {
         ReadFrameBinding binding(ReadFrame::independent(&driver->merger.reads.scope));
         Signal::emit("mergeFieldLane", &batch.name, admission.borrowed);
-        batch.body(*driver, batch, admission);
+        {
+          // What a batch reads is released with the batch: a merger-lifetime
+          // pin of every field's inputs outgrows the cache.
+          OperationReadScope batchReads;
+          ReadFrameBinding batchBinding(ReadFrame::independent(&batchReads.scope));
+          batch.body(*driver, batch, admission);
+        }
         Signal::emit("segmentMergeBody");
         admission.completeAndAdmit();
       }
@@ -640,7 +646,7 @@ class SegmentMerger {
   };
 
   std::span<const MergeInput> inputs;
-  OperationReadScope reads;  // Covers prepared readers retained by follow-on partition batches.
+  OperationReadScope reads;  // Planning, row maps and admission; each batch body reads under its own scope.
   MergeReservations& reservations;
   Space root;
   std::vector<std::unique_ptr<Space>> children;
@@ -669,6 +675,9 @@ class SegmentMerger {
 public:
   // Resident descriptor batch and position payload per arbitrary term.
   size_t postingRunBytes = 1 << 20;
+  // Bytes of one source stream a term merge keeps pinned over a cached file.
+  // A single term larger than this is pinned whole.
+  static inline uint64_t readWindowBytes = 1 << 20;
   static inline int64_t storedRunBodyBytes = MergeCostModel::STORED_RUN_BODY_BYTES;
 
   const MergeOrder& placement() const { return order; }
@@ -1891,6 +1900,9 @@ private:
       TermsEnum tenum;
       size_t idx;
       int32_t extentBase;
+      // Walks by ordinal, pinning a dictionary window rather than the whole
+      // dictionary, which a cache may be too small to hold.
+      bool ordinal;
       // tenum.termPrefixKey(), refreshed whenever tenum moves: most queue
       // comparisons are decided by it without touching the terms.
       unsigned __int128 key = 0;
@@ -1900,9 +1912,9 @@ private:
     std::vector<TermsEnumIdx*> tenumPtrs;
     tenumPtrs.reserve(compactFields.size());
 
-    std::vector<TermsEnum::OrdinalCursor> blocks(byOrdinal ? compactFields.size() : 0);
+    std::vector<TermsEnum::OrdinalCursor> blocks(compactFields.size());
     auto advance = [&](TermsEnumIdx& e) {
-      if constexpr (!byOrdinal) return e.tenum.nextTerm();
+      if (!e.ordinal) return e.tenum.nextTerm();
       int64_t next = e.tenum.ord() + 1;
       if (next >= compactFields[e.idx]->record->indexedTotals().numTerms) return false;
       e.tenum.seekOrd(next, blocks[e.idx]);
@@ -1913,13 +1925,16 @@ private:
       if (!field->record->terms()) continue;
       auto bounds = field->record->dictionaryBounds();
       if (bounds && boundsExcludeTermRange(*bounds, lower, true, upper, false)) continue;
+      bool cached = field->seg->postingsReader->core().isCached(field->record->terms()->dictionaryBlocks());
+      bool ordinal = byOrdinal || cached;
+      if (cached) blocks[idx].window = readWindowBytes;
       auto open = [&] {
-        if constexpr (byOrdinal) return TermsEnum(pool, *field->seg->postingsReader, *field->record, TermsEnum::Exact{});
-        else return TermsEnum(pool, *field->seg->postingsReader, *field->record);
+        if (ordinal) return TermsEnum(pool, *field->seg->postingsReader, *field->record, TermsEnum::Exact{});
+        return TermsEnum(pool, *field->seg->postingsReader, *field->record);
       };
-      auto& e = tenums.emplace_back(TermsEnumIdx{open(), idx, field->seg->extentBase()});
+      auto& e = tenums.emplace_back(TermsEnumIdx{open(), idx, field->seg->extentBase(), ordinal});
       bool positioned;
-      if constexpr (byOrdinal) {
+      if (ordinal) {
         auto count = field->record->indexedTotals().numTerms;
         auto ord = lower ? screaming::gallopLowerBound(0, count, std::string_view(*lower), [&](int64_t probe) {
           e.tenum.seekOrd(probe, blocks[idx]);
@@ -2071,6 +2086,50 @@ private:
     std::span<const uint32_t> operator[](size_t idx) const { return maps[idx]; }
   };
 
+  // A forward window over one source's run stream, holding its own pin so that
+  // moving it releases what the merge has already consumed.
+  class RunWindow {
+    std::optional<OperationReadScope> pin;
+    field_parts::Slice covered;
+    ReadView bytes;
+  public:
+    ReadView view(SegmentCore& core, field_parts::Slice part, field_parts::Slice run, PartKind kind) {
+      uint64_t start = part.location.offset();
+      if (!pin || part.location.filenum() != covered.location.filenum() || start < covered.location.offset()
+          || start + part.bytes > covered.location.offset() + covered.bytes) {
+        auto rest = run.location.offset() + run.bytes - start;
+        covered = {part.location, std::min(rest, std::max(readWindowBytes, part.bytes))};
+        bytes = {};
+        pin.reset();
+        bytes = withReadScope(&pin.emplace().scope, [&] { return core.slice(covered, kind); });
+      }
+      return bytes.subspan(start - covered.location.offset(), part.bytes);
+    }
+  };
+
+  struct PostingWindows {
+    RunWindow docs, positions;
+  };
+
+  // The current term's postings state. Over a cached file only windows of the
+  // run are pinned; the state then lasts until this source's next call.
+  template<DocsEnumTier Tier>
+  static TermsEnum::PostingsState termPostings(TermsEnum& terms, MergeFieldInfo& field, PostingWindows& windows) {
+    auto& core = field.seg->postingsReader->core();
+    if (!core.isCached(field.record->terms()->dictionaryBlocks())) return terms.postingsState();
+    TermsEnum::PostingsFacts facts;
+    terms.postingsFacts(facts);
+    const auto& run = terms.dictionaryRun();
+    facts.bindDocs(facts.docs.bytes ? windows.docs.view(core, facts.docs, run.docs, PartKind::DOCS) : ReadView());
+    if constexpr (Tier == DocsEnumTier::POSITIONS) {
+      if (facts.positions.bytes)
+        facts.bindPositions(windows.positions.view(core, facts.positions, run.positions, PartKind::POSITIONS));
+    }
+    // The frontier borrows the dictionary block; the writer computes its own.
+    facts.state.termImpactFrontier = {};
+    return facts.state;
+  }
+
   // onTerm runs after each merged term is written.
   template<DocsEnumTier Tier, bool Array = false, typename OnTerm = NoTermHook>
   void mergeTermsTier(TextWriter& textWriter, std::span<MergeFieldInfo*> compactFields, int64_t postingBytes,
@@ -2092,6 +2151,7 @@ private:
         addExtentDocs<Tier>(textWriter, state, seg, ordCollector, ord);
       }
     };
+    std::vector<PostingWindows> windows(compactFields.size());
     visitMergedTerms(compactFields, lower, upper, pool, [&](PackedTerm term, auto contributors) {
       int64_t termOrd = textWriter.startTerm(term);
       bool termCompetes = false;
@@ -2100,9 +2160,9 @@ private:
         if constexpr (Array) ordMaps->set(i, terms.ord(), (uint32_t)termOrd);
         if (competes) {
           termCompetes |= seg.rootMap->kind != MergeOrder::Class::CONTIGUOUS;
-          sources.push_back({terms.postingsState(), seg.rootMap, seg.ord});
+          sources.push_back({termPostings<Tier>(terms, *compactFields[i], windows[i]), seg.rootMap, seg.ord});
         } else {
-          extent(terms.postingsState(), seg, (uint32_t)termOrd);
+          extent(termPostings<Tier>(terms, *compactFields[i], windows[i]), seg, (uint32_t)termOrd);
         }
       });
       if (competes) {

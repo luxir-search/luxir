@@ -42,22 +42,26 @@ void readOutput(IndexReader& reader, IndexReader::Segment& segment, std::string_
     return;
   }
   if (!info.bytesColumn()) return;
-  StrColReader column(segment.postingsReader(), info);
+  // Over a cached file only the pages of the documents asked for are pinned:
+  // the column of a large value type outgrows the cache.
+  ColumnRange window;
+  bool cached = segment.postingsReader().core().isCached(info.bytesColumn()->values);
+  StrColReader column(segment.postingsReader(), info, cached ? &window : nullptr);
   StrColReader::DocIterator iter(column);
-  std::optional<StrColReader::DocValues> multi;
-  if (column.multiValued()) multi.emplace(column);
+  // The view lasts until the next read, so each value is copied as it is read.
+  auto value = [&](int64_t rank) { return api::build::arenaStr(mr, column.stringAt(column.entryOf(rank))); };
   for (size_t k = 0; k < docids.size(); k++) {
     if (iter.docId() < docids[k]) iter.advance(docids[k]);
     if (iter.docId() != docids[k]) continue;
     auto& out = values[k * stride + c];
-    if (!multi) {
-      out.kind = api::build::arenaStr(mr, iter.value());
+    if (!column.multiValued()) {
+      out.kind = value(iter.rank());
       continue;
     }
     auto [start, end] = iter.valueRange();
     api::ArrStr arr;
     auto* strs = api::build::allocArray(arr.v, (size_t)(end - start), mr);
-    for (int64_t r = start; r < end; r++) strs[r - start] = api::build::arenaStr(mr, multi->valueAt(r));
+    for (int64_t r = start; r < end; r++) strs[r - start] = value(r);
     out.kind = arr;
   }
 }
