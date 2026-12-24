@@ -1199,7 +1199,8 @@ message SimpleQuery {
   // in byte order.
   //
   // In JSON a list of names is short for entries without settings:
-  // ["title_t", "*_attr"] is {"title_t": {}, "*_attr": {}}.
+  // ["title_t", "*_attr"] is {"title_t": {}, "*_attr": {}}. An expression takes
+  // only such a list.
   map<string, Qualifier> qualifiers = 5;
 
   // Analyzes clauses on TEXT fields with this named analyzer instead of
