@@ -23,7 +23,10 @@
 #include "luxir/store/DelegatingDirectory.h"
 #include "luxir/util/geo.h"
 #include "test/FieldRecordTest.h"
+#include "test/CollectionHelper.h"
+#include "test/SchemaBuilder.h"
 #include "test/TestUtils.h"
+#include "test/TextValueEndsTest.h"
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/mman.h>
@@ -355,6 +358,179 @@ TEST(FieldRecordCodecTest, intervalValuesRequireBounds) {
     EXPECT_TRUE(std::string_view(error.what()).contains("interval values require interval bounds"));
   }
   out.close();
+}
+
+TEST(FieldRecordCodecTest, textValueEndsRejectBadDescriptorAndRanks) {
+  RAMDir dir;
+  PostingsWriter writer(dir, 1, 1, 2);
+  auto& field = writer.addField(ROOT, "title");
+  field.header.type = FieldType::TEXT;
+  field.header.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS | FieldType::OMIT_NORMS | FieldType::MULTI_VALUED;
+  auto values = writer.getOutputStream();
+  IntColWriter numbers(*values, field.header, true);
+  for (int64_t end : {0, 100, 2}) numbers.addInt64(end);
+  auto column = numbers.finish(writer, std::move(values));
+  auto ranks = writer.getOutputStream();
+  MonoWriter rankWriter(MemPool::threadLocal(), *ranks);
+  rankWriter.addInt64(2);
+  rankWriter.addInt64(4);  // The last rank must be 3.
+  field.setValueEnds(column, {2, {}}, rankWriter.finish(writer, std::move(ranks)));
+  auto valid = field;
+  for (auto bounds : {field_parts::ScalarBounds{-1, 100}, {101, 100}, {0, INT32_MAX}}) {
+    field.valueEnds.bounds = bounds;
+    EXPECT_THROW(EncodedFieldRecord(field, 2), std::logic_error);
+  }
+  field = valid;
+  field.header.flags |= FieldType::COLUMN_STORED;
+  EXPECT_THROW(EncodedFieldRecord(field, 2), std::logic_error);
+  field = valid;
+  writeUnversionedRuns(writer);
+  ASSERT_TRUE(writer.finish());
+  SegmentCore core(dir, 1, 1);
+  auto& reader = core.rootReader();
+  auto* info = reader.fieldInfo("title");
+  ASSERT_NE(nullptr, info);
+  EncodedFieldRecord encoded(*info, 2);
+  auto files = segmentFileSizes(dir, 1, 1);
+  encoded.check(2, files);
+  auto offset = encoded.headerBytes;
+  InputStream wire(encoded.bytes.data() + offset, encoded.bytes.data() + encoded.bytes.size());
+  wire.checkedVint();   // File.
+  wire.checkedVlong();  // Offset.
+  wire.checkedVlong();  // Payload bytes.
+  wire.checkedVlong();  // Directory bytes.
+  offset += wire.offset();
+  ASSERT_EQ(0, encoded.bytes[offset]);
+  encoded.bytes[offset] = 1;  // Zigzag -1.
+  EXPECT_THROW(FieldRecordCodec::decode(encoded.bytes, 2, files, 0), SegmentCorruptError);
+  EXPECT_THROW(IntColReader(reader, *info, *info->valueEnds()), SegmentCorruptError);
+}
+
+TEST(TextValueEndsTest, sparseNoNormsAndRollback) {
+  CollectionHelper helper;
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef def;
+  ASSERT_TRUE(api::read_json(def, R"({"fields":{"id":"id","title":{"type":"text","multi":true,
+    "norms":false,"long_terms":"reject","analyzer":{"tokenizer":"whitespace",
+    "filters":[{"name":"stop","params":{"words":["the"]}}]}}}})", arena));
+  auto schema = Schema::fromProto(def);
+  static_cast<TextFieldType&>(*schema->getFieldTypeEx("title")).endpos = true;
+  helper.collection().setSchema(schema);
+
+  std::string tooLong(256, 'x');
+  CollectionHelper::UpdateBuilder batch;
+  batch.add(flatdoc("id", "missing"));
+  batch.add(flatdoc("id", "empty", "title", ""));
+  batch.add(flatdoc("id", "failed_first", "title", "partial " + tooLong));
+  batch.add(flatdoc("id", "failed_later", "title", std::vector<std::string>{"yes yes", "", tooLong}));
+  batch.add(flatdoc("id", "valid", "title", std::vector<std::string>{"the red red the", "", "the the", "x"})).commit();
+  auto result = helper.submit(batch);
+  ASSERT_EQ(2, result.total_errors);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  EXPECT_EQ(3, reader->liveDocs());
+  auto& postings = reader->segments().front().postingsReader();
+  auto* field = postings.fieldInfo("title");
+  ASSERT_NE(nullptr, field);
+  ASSERT_NE(nullptr, field->valueEnds());
+  EXPECT_FALSE(field->norms());
+  EXPECT_FALSE(field->flags & FieldType::COLUMN_STORED);
+  ASSERT_NE(nullptr, field->dictionaryBounds());
+  EXPECT_EQ("partial", std::string_view(field->dictionaryBounds()->lower));
+  EXPECT_EQ("yes", std::string_view(field->dictionaryBounds()->upper));
+  EXPECT_EQ((field_parts::ScalarBounds{0, 307}), field->valueEnds()->bounds);
+  IntColReader ends(postings, *field, *field->valueEnds());
+  EXPECT_EQ(-1, ends.docsReader().rankOf(0));
+  IntColReader::BulkValues values(ends);
+  const std::vector<int64_t> expected[] = {{0}, {0}, {2, 102}, {4, 104, 206, 307}};
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_EQ(i, ends.docsReader().rankOf(i + 1));
+    auto [start, end] = ends.getStartEndValueRank(i);
+    ASSERT_EQ(expected[i].size(), (size_t)(end - start));
+    for (int64_t rank = start; rank < end; ++rank) EXPECT_EQ(expected[i][rank - start], values.valueAt(rank));
+  }
+}
+
+TEST(TextValueEndsTest, columnBoundaries) {
+  for (int n : {127, 128, 129, 511, 512, 513, 4095, 4096, 4097}) {
+    SCOPED_TRACE(n);
+    for (bool manyValues : {false, true}) {
+      RAMDir dir;
+      SchemaBuilder builder;
+      auto& def = builder.field("title");
+      def.type = api::FieldDef::FieldClass::TEXT;
+      def.multi = manyValues ? api::FieldDef::MultiMode::ARRAY : api::FieldDef::MultiMode::SINGLE;
+      auto schema = builder.build();
+      static_cast<TextFieldType&>(*schema->getFieldTypeEx("title")).endpos = true;
+      Inverter inv(dir, 1, 1, schema);
+      auto& input = inv.getIndexHandler("title");
+      constexpr std::string_view inputs[] = {"", "x", "x x", "x x x", "x x x x"};
+      std::vector<std::string_view> text;
+      std::vector<int64_t> expected;
+      int64_t end = -TextPosition::GAP;
+      for (int i = 0; i < n; ++i) {
+        text.push_back(inputs[i % std::size(inputs)]);
+        end = (manyValues ? end + TextPosition::GAP : 0) + i % std::size(inputs);
+        expected.push_back(end);
+      }
+      for (int i = 0; i < (manyValues ? 1 : n); ++i) {
+        inv.startDoc();
+        if (manyValues) input.index(inv, std::span<const std::string_view>(text));
+        else input.index(inv, text[i]);
+      }
+      ASSERT_TRUE(inv.flush());
+      SegmentCore core(dir, 1, 1);
+      auto& reader = core.rootReader();
+      auto* field = reader.fieldInfo("title");
+      ASSERT_NE(nullptr, field);
+      ASSERT_NE(nullptr, field->valueEnds());
+      ASSERT_EQ(n, field->numValues);
+      EXPECT_EQ(manyValues, bool(field->endValueRanks()));
+      auto [min, max] = std::ranges::minmax(expected);
+      EXPECT_EQ((field_parts::ScalarBounds{min, max}), field->valueEnds()->bounds);
+      IntColReader ends(reader, *field, *field->valueEnds());
+      IntColReader::BulkValues values(ends);
+      for (int i = 0; i < n; ++i) ASSERT_EQ(expected[i], values.valueAt(i));
+      if (manyValues) {
+        EXPECT_EQ((std::pair<int64_t, int64_t>{0, n}), ends.getStartEndValueRank(0));
+      }
+    }
+  }
+}
+
+TEST(TextValueEndsTest, sparseNormsEmptyOnlyAndNested) {
+  CollectionHelper helper;
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef def;
+  ASSERT_TRUE(api::read_json(def, R"({"fields":{"items_nested":"nested",
+    "items_nested.marked":{"parent":"_w","multi":true},
+    "items_nested.plain":{"parent":"_w","multi":true},
+    "items_nested.empty":{"parent":"_w","multi":false}}})", arena));
+  auto schema = Schema::fromProto(def, Schema::createDefaultSchema().get());
+  enableValueEnds(*schema, "items_nested.marked");
+  enableValueEnds(*schema, "items_nested.empty");
+  helper.collection().setSchema(schema);
+  CollectionHelper::UpdateBuilder batch;
+  batch.addRaw([](auto& doc, auto& mr) {
+    ASSERT_TRUE(api::read_json(doc, R"({"id":"a","items_nested":[
+      {"marked":["red red","blue"],"plain":["red red","blue"],"empty":""},{},
+      {"marked":["","green"],"plain":["","green"],"empty":""}]})", mr));
+  }).commit();
+  ASSERT_TRUE(helper.submit(batch).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader()->view("items_nested");
+  auto& postings = reader->segments().front().postingsReader();
+  auto* marked = postings.fieldInfo("items_nested.marked");
+  auto* plain = postings.fieldInfo("items_nested.plain");
+  auto* empty = postings.fieldInfo("items_nested.empty");
+  ASSERT_TRUE(marked && plain && empty);
+  ASSERT_TRUE(marked->valueEnds() && empty->valueEnds());
+  EXPECT_FALSE(plain->valueEnds());
+  EXPECT_TRUE(marked->norms());
+  EXPECT_TRUE(marked->docsBitmap());
+  EXPECT_FALSE(empty->terms());
+  EXPECT_EQ((std::vector<std::vector<int64_t>>{{2, 103}, {}, {0, 101}}), readValueEnds(postings, *marked));
+  EXPECT_EQ((std::vector<std::vector<int64_t>>{{0}, {}, {0}}), readValueEnds(postings, *empty));
+  expectTextParity(postings, *marked, postings, *plain);
 }
 
 TEST(FieldRecordCodecTest, shortCachePage) {

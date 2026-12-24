@@ -14,6 +14,7 @@
 #include "luxir/schema/FieldType.h"
 #include "luxir/store/OutputStream.h"
 #include "Postings.h"
+#include "FieldStats.h"
 
 // A field record locates the data for one field and carries the layout numbers
 // needed to open it. Writers supply these descriptors and readers use them to
@@ -115,6 +116,13 @@ struct NumberColumn {
   bool operator==(const NumberColumn&) const = default;
 };
 
+// Exclusive TEXT value ends. The record header keeps the dictionary bounds.
+struct ValueEnds {
+  NumberColumn number;
+  ScalarBounds bounds;
+  bool operator==(const ValueEnds&) const = default;
+};
+
 // DIRECT packs each ordinal less the column's minOrdinal at a fixed width, so
 // a column that never stores zero packs ordinals 1..numTerms in
 // bit_width(numTerms - 1) bits. PREDICTED packs residuals against a
@@ -188,11 +196,14 @@ Slice ordBlockMetadata(const BytesColumn& column, int64_t numValues);
 int32_t bytesStride(const BytesColumn& column, int64_t numValues) noexcept;
 
 // The kinds of column. A field has at most one column.
-enum class ColumnKind : uint8_t { NONE, NUMBER, ORD, BYTES };
+enum class ColumnKind : uint8_t { NONE, NUMBER, ORD, BYTES, VALUE_ENDS };
 
 // The kind of column a field of this type and flags has, when it has one.
 inline ColumnKind columnKind(FieldType::Type type, FieldType::flag_type flags) noexcept {
   switch (FieldType::storage(type)) {
+    case FieldType::Storage::TEXT:
+      return type == FieldType::TEXT && FieldType::hasPositions(flags) && !(flags & FieldType::COLUMN_STORED)
+          ? ColumnKind::VALUE_ENDS : ColumnKind::NONE;
     case FieldType::Storage::INT64: return ColumnKind::NUMBER;
     case FieldType::Storage::TERMS: return (flags & FieldType::INDEX_DOCS) ? ColumnKind::ORD : ColumnKind::BYTES;
     case FieldType::Storage::VECTOR: return ColumnKind::BYTES;

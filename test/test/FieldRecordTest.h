@@ -53,7 +53,8 @@ struct EncodedFieldRecord {
   EncodedFieldRecord(const DecodedFieldRecord& source, int32_t maxDoc) {
     field.header = recordHeader(source);
     if (const auto* terms = source.terms()) field.terms = *terms;
-    if (const auto* number = source.numberColumn()) std::construct_at(&field.number, *number);
+    if (const auto* ends = source.valueEnds()) std::construct_at(&field.valueEnds, *ends);
+    else if (const auto* number = source.numberColumn()) std::construct_at(&field.number, *number);
     if (const auto* ord = source.ordColumn()) std::construct_at(&field.ord, *ord);
     if (const auto* bytes = source.bytesColumn()) std::construct_at(&field.bytes, *bytes);
     if (const auto* points = source.points()) field.points = *points;
@@ -136,6 +137,7 @@ public:
     if (header.parts.has(FieldPart::COLUMN)) {
       switch (field_parts::columnKind(header.type, header.flags)) {
         case field_parts::ColumnKind::NUMBER: part(true, field.number, decoded->numberColumn()); break;
+        case field_parts::ColumnKind::VALUE_ENDS: part(true, field.valueEnds, decoded->valueEnds()); break;
         case field_parts::ColumnKind::ORD: part(true, field.ord, decoded->ordColumn()); break;
         case field_parts::ColumnKind::BYTES: part(true, field.bytes, decoded->bytesColumn()); break;
         case field_parts::ColumnKind::NONE: FAIL() << "no column kind"; break;

@@ -60,7 +60,10 @@ public:
 
   public:
     Index(PostingsReader& reader, const DecodedFieldRecord& info)
-        : core(reader.core()), column(*info.numberColumn()) {
+        : Index(reader, info, *info.numberColumn()) {}
+
+    Index(PostingsReader& reader, const DecodedFieldRecord& info, const field_parts::NumberColumn& number)
+        : core(reader.core()), column(number) {
       auto part = column.index();
       auto bytes = core.slice(part, PartKind::COLUMN_INDEX);
       directory = bytes.data();
@@ -81,9 +84,17 @@ public:
   };
 
   IntColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, ColumnRange* input = nullptr)
+      : IntColReader(reader, fieldInfo, fieldInfo.numberColumn(), input) {}
+
+  IntColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo,
+               const field_parts::ValueEnds& ends, ColumnRange* input = nullptr)
+      : IntColReader(reader, fieldInfo, &ends.number, input) {}
+
+private:
+  IntColReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo,
+               const field_parts::NumberColumn* number, ColumnRange* input)
       : docs(reader, fieldInfo), window(input),
         arrayMode((fieldInfo.flags & FieldType::MULTI_ARRAY) != 0) {
-    const auto* number = fieldInfo.numberColumn();
     if (!number) missingColumn(fieldInfo, "number");
     if (window) {
       // The block directory follows these bytes in the same file. Packed
@@ -94,12 +105,13 @@ public:
     }
     else payload = reader.core().slice(number->blocks(), PartKind::COLUMN);
     payloadSize = number->blocks().bytes;
-    Index index(reader, fieldInfo);
+    Index index(reader, fieldInfo, *number);
     leaves = index.leafMeta();
     values = index.bindValues(payload.data());
     endValueRanks = MonoReader::openEndValueRanks(reader, fieldInfo);
   }
 
+public:
   IntColReader(std::span<const char> blocks, std::span<const char> index, int64_t numValues)
       : docs((int32_t)numValues), payload(blocks), payloadSize(blocks.size()) {
     leaves = readNumericLeafMeta(index, numValues);

@@ -12,6 +12,7 @@
 #include "luxir/index/DocStream.h"
 #include "luxir/index/Inverter.h"
 #include "luxir/index/NormsWriter.h"
+#include "luxir/index/handler/NumberColumnFlush.h"
 #include "luxir/schema/ValCoerce.h"
 #include "luxir/search/Similarity.h"
 
@@ -19,10 +20,14 @@
 using namespace luxir;
 namespace luxir::handler {
 
+struct NoTextValueEndStreams {
+  explicit NoTextValueEndStreams(MemPool&) {}
+};
+
 // Indexes a text field. TermPostings is DocFreqPosStream when the field
 // records positions and DocFreqPositionStream otherwise, so positionless fields never
 // buffer positions.
-template <class TermPostings>
+template <class TermPostings, bool RecordEnds = false>
 class FullTextHandlerT : public Inverter::IndexHandler {
   friend Inverter;
 
@@ -38,12 +43,14 @@ class FullTextHandlerT : public Inverter::IndexHandler {
   std::string checkpointBytes;
   std::string checkpointName;
   bool hasNorms;
+  [[no_unique_address]] std::conditional_t<RecordEnds, NumberColumnRows, NoTextValueEndStreams> valueEnds;
 public:
   FullTextHandlerT(Inverter& inverter, const std::string_view& fieldName, const std::shared_ptr<FieldType>& fieldType, SpaceOrdinal space)
     : IndexHandler(PackedTerm(inverter.pool, fieldName), fieldType, space),
       termsHash(inverter.pool, 4),
       docs(inverter.pool),
-      hasNorms(fieldType->hasNorms()) {
+      hasNorms(fieldType->hasNorms()),
+      valueEnds(inverter.pool) {
 
     // Future optimization: cache the analyzer for the type if it isn't field-specific
     // This can help with memory consumption when the same analyzer can be used for many fields.
@@ -120,35 +127,71 @@ public:
     checkpointDoc = -1;
     if (vals.empty()) return;
 
+    if constexpr (RecordEnds) {
+      if (vals.size() > 1) {
+        indexMultiValueRow(inverter, vals);
+        return;
+      }
+      int64_t end;
+      indexRow(inverter, vals, &end);
+    } else {
+      indexRow(inverter, vals, nullptr);
+    }
+  }
+
+private:
+  void indexMultiValueRow(Inverter& inverter, std::span<const std::string_view> vals) LUXIR_NOINLINE {
+    boost::container::small_vector<int64_t, 10> ends;
+    ends.resize(vals.size(), boost::container::default_init);
+    int64_t bytes = ends.capacity() > ends.internal_capacity() ? (int64_t)ends.capacity() * sizeof(int64_t) : 0;
+    inverter.addExtraRam(bytes);
+    auto refund = scope_guard([&] { inverter.addExtraRam(-bytes); });
+    indexRow(inverter, vals, ends.data());
+  }
+
+  void indexRow(Inverter& inverter, std::span<const std::string_view> vals, int64_t* ends) {
     int docid = inverter.getDoc();
     int numTokens = 0;
+    int64_t* nextEnd = ends;
     TextTokenWalk walk(!checkpointName.empty() && checkpoints.start(vals) ? &checkpoints : nullptr);
     try {
       for (std::string_view value : vals) {
-        walk.value(*tokenChain, value, fieldType->longTerms, std::string_view(fieldName),
+        auto span = walk.value<RecordEnds>(*tokenChain, value, fieldType->longTerms, std::string_view(fieldName),
                    [&](std::string_view term, int32_t pos) {
           ++numTokens;
           auto [entry, inserted] = termsHash.try_emplace(term, termsHash.getMemPool(), docid, pos);
           if (!inserted) entry->val().addDoc(termsHash.getMemPool(), docid, pos);
         });
+        if constexpr (RecordEnds) *nextEnd++ = span.end;
       }
-    } catch (const DocumentError&) {
-      // Rollback deletes the doc and leaves earlier postings to be flushed.
-      finishValues(inverter, numTokens);
+      if (walk.recordedCheckpoints()) {
+        checkpoints.encode(checkpointBytes);
+        checkpointDoc = docid;
+      }
+    } catch (const FileIOException&) {
+      throw;
+    } catch (const std::bad_alloc&) {
+      throw;
+    } catch (...) {
+      // Document recovery leaves partial postings on a deleted row. Keep the
+      // presence, norm and column intervals consistent even for plugin errors.
+      if constexpr (RecordEnds) {
+        if (nextEnd == ends) *nextEnd++ = 0;
+      }
+      if constexpr (RecordEnds) finishValues(inverter, numTokens, std::span<const int64_t>(ends, nextEnd));
+      else finishValues(inverter, numTokens);
       throw;
     }
-
-    if (walk.recordedCheckpoints()) {
-      checkpoints.encode(checkpointBytes);
-      checkpointDoc = docid;
-    }
-    finishValues(inverter, numTokens);
+    if constexpr (RecordEnds) finishValues(inverter, numTokens, std::span<const int64_t>(ends, nextEnd));
+    else finishValues(inverter, numTokens);
   }
 
+public:
   // Pre-analyzed tokens (a plugin field type's output): one value, at the
   // positions given, which the caller keeps non-decreasing.
   void indexTokens(Inverter& inverter, std::span<const std::string_view> terms,
                    std::span<const int32_t> positions) override {
+    if constexpr (RecordEnds) throw std::logic_error("value ends require ordinary text analysis");
     assert(terms.size() == positions.size());
     if (terms.empty()) return;
     int docid = inverter.getDoc();
@@ -169,7 +212,23 @@ public:
   }
 
 private:
-  void finishValues(Inverter& inverter, int numTokens) {
+  void finishValues(Inverter& inverter, int numTokens, std::span<const int64_t> ends = {}) {
+    if constexpr (RecordEnds) {
+      try {
+        valueEnds.append(inverter.pool, ends, fieldType->multiValued());
+        finishTextRow(inverter, numTokens);
+      } catch (...) {
+        // The append can now only fail inside the engine, possibly after
+        // changing a stream. Recovery must discard this inverter.
+        inverter.fail(std::current_exception());
+        throw;
+      }
+    } else {
+      finishTextRow(inverter, numTokens);
+    }
+  }
+
+  void finishTextRow(Inverter& inverter, int numTokens) {
     // We record the doc even if all tokens were removed somehow, because we still want
     // to record that there was a doc for this field.  Fields without norms keep only that.
     // Store the SmallFloat-encoded norm byte, not the raw token count: the scorers index
@@ -224,7 +283,14 @@ public:
     }
     termsHash.free();  // free up memory early.
 
-    fieldInfo.setPresence(preparedNorms.presence);
+    if constexpr (RecordEnds) {
+      bool ranked = valueEnds.needsRanks(docsWithField, fieldInfo.header.type);
+      auto column = writeNumberColumn(inverter, valueEnds.values, fieldInfo, valueEnds.numValues, ranked);
+      auto ranks = ranked ? writeEndValueRanks(inverter, valueEnds.lengths, docsWithField) : field_parts::Slice{};
+      fieldInfo.setValueEnds(column, preparedNorms.presence, ranks);
+    } else {
+      fieldInfo.setPresence(preparedNorms.presence);
+    }
     if (auto norms = NormsWriter::writeValues(inverter.pool, inverter.getPostingsWriter(),
                                               preparedNorms, docs)) {
       fieldInfo.setNorms(*norms);
@@ -234,6 +300,7 @@ public:
 };
 
 using FullTextHandler = FullTextHandlerT<DocFreqPosStream>;
+using MarkedTextHandler = FullTextHandlerT<DocFreqPosStream, true>;
 using PositionlessTextHandler = FullTextHandlerT<DocFreqPositionStream>;
 
 }

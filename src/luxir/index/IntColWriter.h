@@ -27,14 +27,7 @@ namespace luxir {
 
 // The block kinds a field's value column may take: all of them, with ALP
 // for FLOAT/DOUBLE. Internal columns keep the default (FOR only).
-inline NumColumnFormat::BlockCodecs fieldColumnCodecs(FieldType::Type type) {
-  NumColumnFormat::BlockCodecs codecs;
-  codecs.enabled = true;
-  codecs.domain = type == FieldType::FLOAT ? NumColumnFormat::ValueDomain::FLOAT
-      : type == FieldType::DOUBLE ? NumColumnFormat::ValueDomain::DOUBLE
-      : NumColumnFormat::ValueDomain::INT;
-  return codecs;
-}
+NumColumnFormat::BlockCodecs fieldColumnCodecs(FieldType::Type type);
 
 class IntColWriter {
 public:
@@ -52,6 +45,11 @@ public:
   static bool writesLeafSums(FieldType::Type type, bool hasEndValueRanks) {
     return FieldType::isNumericColumn(type) && !hasEndValueRanks
         && type != FieldType::FLOAT && type != FieldType::DOUBLE;
+  }
+
+  static size_t workspaceBytes(const FieldRecordHeader& field, int64_t count, bool ranks) {
+    return NumColumnWriter::workspaceBytes(count, true, writesValueSketch(field.type, ranks),
+                                          writesLeafSums(field.type, field.flags), fieldColumnCodecs(field.type));
   }
 
   // `sketch`: whether the column persists a value sketch, `sums` whether it
@@ -131,9 +129,7 @@ public:
   size_t ramBytes() const { return writer.monoRamBytes(); }
 
   static size_t workspaceBytes(int64_t count) {
-    size_t blocks = (count + NumColumnFormat::BLOCK_SIZE - 1) / NumColumnFormat::BLOCK_SIZE;
-    // Values and quotients for one block, plus old and new headers at vector growth.
-    return 2 * NumColumnFormat::BLOCK_SIZE * sizeof(int64_t) + 3 * blocks * sizeof(NumBlockInfo);
+    return NumColumnWriter::workspaceBytes(count, false, false, false);
   }
 
   [[nodiscard]] field_parts::Slice finish(PostingsWriter& postings, OutputStreamPtr&& out) {

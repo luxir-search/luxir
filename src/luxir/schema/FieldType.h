@@ -363,6 +363,7 @@ public:
   // Whether the field can tell a phrase from its words.
   bool matchesPhrases() { return hasPositions() || storedPhrases; }
   bool offsets = true;  // Record position checkpoints beside stored text.
+  bool endpos = false;  // Exclusive value ends. Currently set only by hand-built field definitions.
 
   // Positions jump by this between values of a multi-valued text field. The
   // gap discourages ordinary phrase matches but does not isolate values:

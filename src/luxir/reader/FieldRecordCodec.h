@@ -241,6 +241,9 @@ public:
   const field_parts::NumberColumn* numberColumn() const noexcept {
     return columnAt<field_parts::NumberColumn>(field_parts::ColumnKind::NUMBER);
   }
+  const field_parts::ValueEnds* valueEnds() const noexcept {
+    return columnAt<field_parts::ValueEnds>(field_parts::ColumnKind::VALUE_ENDS);
+  }
 
   const field_parts::OrdColumn* ordColumn() const noexcept {
     return columnAt<field_parts::OrdColumn>(field_parts::ColumnKind::ORD);

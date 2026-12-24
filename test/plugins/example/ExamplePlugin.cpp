@@ -420,6 +420,17 @@ std::shared_ptr<AuxReader> openAbsentPrefix(std::span<const std::shared_ptr<Inpu
 
 }  // namespace
 
+class RejectBadToken : public TokenFilter {
+public:
+  using TokenFilter::TokenFilter;
+
+  bool incrementToken() override {
+    if (!source().incrementToken()) return false;
+    if (token.text == "bad") throw std::runtime_error("example filter rejected bad");
+    return true;
+  }
+};
+
 // Test-only plugin that exercises the plugin framework: analysis components,
 // query types, search ops, HTTP routes, the node lifecycle, and storage
 // backends and layers.
@@ -483,6 +494,9 @@ public:
     example.filters = filters;
     r.analysis.addAnalyzer("example", example);
 
+    registerFilter(r, "example_reject_bad", [](std::unique_ptr<TokenStream> source) -> std::unique_ptr<TokenStream> {
+      return std::make_unique<RejectBadToken>(std::move(source));
+    });
     registerFilter(r, "span2", [](std::unique_ptr<TokenStream> source) -> std::unique_ptr<TokenStream> {
       return std::make_unique<Span2Filter>(std::move(source));
     });

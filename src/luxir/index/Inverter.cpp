@@ -222,7 +222,12 @@ Inverter::IndexHandler* Inverter::createPhysicalHandler(
   } else {
     switch (FieldType::storage(fieldType->type())) {
       case FieldType::Storage::TEXT:
-        if (fieldType->hasPositions()) {
+        if (static_cast<const TextFieldType&>(*fieldType).endpos && !fieldType->isPluginOutput()) {
+          if (!fieldType->hasPositions() || fieldType->hasColumn()) {
+            throw std::logic_error("value ends require positional text without a stored column");
+          }
+          fieldHandler = pool.make_unique<handler::MarkedTextHandler>(*this, name, fieldType, space);
+        } else if (fieldType->hasPositions()) {
           fieldHandler = pool.make_unique<handler::FullTextHandler>(*this, name, fieldType, space);
         } else {
           fieldHandler = pool.make_unique<handler::PositionlessTextHandler>(*this, name, fieldType, space);

@@ -53,6 +53,7 @@ struct IndexFieldInfo {
     field_parts::NumberColumn number = {};
     field_parts::OrdColumn ord;
     field_parts::BytesColumn bytes;
+    field_parts::ValueEnds valueEnds;
   };
   field_parts::Points points;
   field_parts::Norms norms;
@@ -98,6 +99,11 @@ struct IndexFieldInfo {
 
   void setColumn(WrittenColumn<field_parts::BytesColumn> written) {
     installColumn(bytes, written, field_parts::ColumnKind::BYTES);
+  }
+
+  void setValueEnds(WrittenNumberColumn written, WrittenPresence presence, field_parts::Slice ranks) {
+    installColumn(valueEnds, WrittenColumn{field_parts::ValueEnds{written.column, written.bounds},
+                  written.numValues, presence, ranks, {}, {}}, field_parts::ColumnKind::VALUE_ENDS);
   }
 
   void setPoints(field_parts::Points value) {

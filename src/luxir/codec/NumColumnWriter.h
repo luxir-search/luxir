@@ -91,10 +91,23 @@ public:
     int64_t descriptors = blockCapacity * sizeof(NumBlockInfo);
     int64_t bounds = leafCapacity * sizeof(NumBlockZone);
     int64_t totals = sums ? leafCapacity * (int64_t)sizeof(NumColumnFormat::LeafSum) : 0;
-    int64_t retained = descriptors + blockCapacity * sizeof(NumBlockZone) + bounds + totals;
-    int64_t previousBuffer = std::max({descriptors, bounds, totals}) / 2;
+    int64_t blockBounds = zones ? blockCapacity * sizeof(NumBlockZone) : 0;
+    int64_t retained = descriptors + blockBounds + bounds + totals;
+    int64_t previousBuffer = std::max({descriptors, blockBounds, bounds, totals}) / 2;
     int64_t visitOrder = leaves * sizeof(uint32_t);
     return retained + std::max(previousBuffer, visitOrder);
+  }
+
+  static size_t workspaceBytes(int64_t count, bool zones, bool sketch, bool sums,
+                               NumColumnFormat::BlockCodecs codecs = {}) {
+    size_t scratch = 2 * NumColumnFormat::BLOCK_SIZE * sizeof(int64_t)
+        + sizeof(NumColumnWriter) + sizeof(NumColumnFormat::BlockPlan);
+    if (codecs.enabled) {
+      scratch += NumBlockPlanner::workspaceBytes((size_t)std::min<int64_t>(count, NumColumnFormat::BLOCK_SIZE),
+                                                  codecs.domain);
+    }
+    if (sketch) scratch += NumColumnFormat::ValueSketcher::workspaceBytes(count);
+    return scratch + (size_t)indexBufferBytes(count, zones, sums);
   }
 
   // useGcd == false is the monotonic contract: gcd stays 1 so readers can drop

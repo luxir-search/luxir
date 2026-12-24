@@ -95,6 +95,21 @@ public:
     std::vector<char> bytes;         // the encoded block, for the writer
   };
 
+  static size_t workspaceBytes(size_t n, ValueDomain domain) {
+    if (n < MIN_CODEC_BLOCK) return 0;
+    size_t runs = n / RUNS_MIN_LENGTH;
+    size_t runLayout = BlockRuns::bytes((uint32_t)n, (uint32_t)runs);
+    size_t dict = std::min(n, (size_t)MAX_DICT_SIZE);
+    // Run values and ends, dictionary entries, slots, patch exceptions, and
+    // the sorted scratch. ALP adds a scaled work array and its validity bytes.
+    size_t planner = runs * (sizeof(int64_t) + sizeof(uint16_t)) + 2 * runLayout
+        + dict * sizeof(int64_t) + n * (3 * sizeof(int64_t) + sizeof(uint16_t));
+    if (domain != ValueDomain::INT) planner += n * (sizeof(double) + sizeof(uint8_t));
+    // A selected codec is no wider than raw, apart from alignment and the
+    // encoder's tail. Allow overlapping allocations during vector growth.
+    return 3 * (planner + n * sizeof(int64_t) + LinearPack::TAIL_PAD);
+  }
+
   static LUXIR_NOINLINE void plan(std::span<const int64_t> values,
                    NumColumnFormat::BlockPlan& plan, ValueDomain domain,
                    Payload& payload) {

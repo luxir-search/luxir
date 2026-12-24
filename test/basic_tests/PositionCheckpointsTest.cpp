@@ -216,6 +216,40 @@ TEST_F(PositionCheckpointsTest, valueSpansKeepUnmarkedPositionLimits) {
   EXPECT_THROW(walk.value(tokenizer, "y", TermPolicy::REJECT, "text", visit), DocumentError);
 }
 
+TEST_F(PositionCheckpointsTest, markedValueSpansCheckIncrementsAndGap) {
+  class ElidedPositions : public WhitespaceTokenizer {
+  public:
+    int step = 1;
+    int trailing = 0;
+
+    bool incrementToken() override {
+      if (!WhitespaceTokenizer::incrementToken()) {
+        token.finalPositionIncrement = trailing;
+        return false;
+      }
+      token.positionIncrement = step;
+      return true;
+    }
+  };
+  auto head = std::make_unique<ElidedPositions>();
+  auto& positions = *head;
+  TokenChain tokenizer(positions, std::move(head));
+  auto value = [&](TextTokenWalk& walk, std::string_view text) {
+    return walk.value<true>(tokenizer, text, TermPolicy::REJECT, "text", [](auto, auto) {});
+  };
+  for (auto [first, trailing] : {std::pair{0, 0}, {INT32_MAX, 0}, {1, INT32_MAX - 1}, {1, -1}}) {
+    positions.step = first;
+    positions.trailing = trailing;
+    TextTokenWalk walk;
+    EXPECT_THROW(value(walk, "x"), DocumentError);
+  }
+  positions.step = INT32_MAX - 1;
+  positions.trailing = 0;
+  TextTokenWalk walk;
+  EXPECT_EQ((TextTokenWalk::Span{0, INT32_MAX - 1}), value(walk, "x"));
+  EXPECT_THROW(value(walk, ""), DocumentError);
+}
+
 TEST_F(PositionCheckpointsTest, format) {
   std::string bytes;
   PositionCheckpoints::encode(std::array<uint32_t, 3>{10, 0, 3}, std::array<uint32_t, 2>{19, 34}, bytes, 2);

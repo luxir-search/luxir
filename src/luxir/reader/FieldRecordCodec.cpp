@@ -420,6 +420,16 @@ public:
     if (!NumColumnFormat::LeafMeta::validIndexSize(column.indexBytes, numValues)) io.invalid("numeric sketch size");
   }
 
+  void part(const Errors& io, const ValueEnds& column) {
+    if (column.bounds.min < 0 || column.bounds.empty() || column.bounds.max >= INT32_MAX) {
+      io.invalid("invalid text value end bounds");
+    }
+    part(io, column.number);
+    if (column.number.indexBytes != NumColumnFormat::LeafMeta::minimumIndexBytes(header.numValues)) {
+      io.invalid("unexpected numeric statistics for text value ends");
+    }
+  }
+
   void part(const Errors& io, const OrdColumn& column) {
     if (header.parts.has(FieldPart::VALUE_RANKS) && column.indexing == OrdIndexing::DOC_ID) {
       io.invalid("doc-indexed ordinals with end-value ranks");
@@ -674,6 +684,16 @@ void readPart(Reader& in, NumberColumn& column) {
   column.indexBytes = in.readVarUInt();
 }
 
+void writePart(Writer& out, const ValueEnds& column) {
+  writePart(out, column.number);
+  writeBounds(out, column.bounds);
+}
+
+void readPart(Reader& in, ValueEnds& column) {
+  readPart(in, column.number);
+  column.bounds = readScalarBounds(in);
+}
+
 void writePart(Writer& out, const OrdColumn& column) {
   out.writeByte((column.mode == OrdMode::PREDICTED ? OrdOptions::PREDICTED : 0)
       | (column.mode == OrdMode::RUNS ? OrdOptions::RUNS : 0)
@@ -811,6 +831,7 @@ static_assert(partBytes.size() == NUM_PARTS);
 constexpr size_t columnBytes(ColumnKind kind) {
   switch (kind) {
     case ColumnKind::NUMBER: return descriptorBytes<NumberColumn>();
+    case ColumnKind::VALUE_ENDS: return descriptorBytes<ValueEnds>();
     case ColumnKind::ORD: return descriptorBytes<OrdColumn>();
     case ColumnKind::BYTES: return descriptorBytes<BytesColumn>();
     case ColumnKind::NONE: return 0;
@@ -834,7 +855,8 @@ static_assert([] {
   size_t bytes = sizeof(DecodedFieldRecord) + NUM_PARTS * sizeof(PartOffset) + MAX_ALIGN - 1
       + sizeof(IndexedTotals) + std::max({boundsBytes(BoundsKind::SCALAR), boundsBytes(BoundsKind::DICTIONARY),
                                         boundsBytes(BoundsKind::GEO), boundsBytes(BoundsKind::INTERVAL)})
-      + std::max({columnBytes(ColumnKind::NUMBER), columnBytes(ColumnKind::ORD), columnBytes(ColumnKind::BYTES)});
+      + std::max({columnBytes(ColumnKind::NUMBER), columnBytes(ColumnKind::ORD), columnBytes(ColumnKind::BYTES),
+                  columnBytes(ColumnKind::VALUE_ENDS)});
   for (auto size : partBytes) bytes += size;
   return bytes <= std::numeric_limits<PartOffset>::max();
 }());
@@ -890,6 +912,7 @@ void outputParts(Writer& out, const IndexFieldInfo& field, PartChecks* checks) {
   if (parts.has(FieldPart::COLUMN)) {
     switch (columnKind(header)) {
       case ColumnKind::NUMBER: outputPart(out, checks, field.number); break;
+      case ColumnKind::VALUE_ENDS: outputPart(out, checks, field.valueEnds); break;
       case ColumnKind::ORD: outputPart(out, checks, field.ord); break;
       case ColumnKind::BYTES: outputPart(out, checks, field.bytes); break;
       case ColumnKind::NONE: std::unreachable();
@@ -1007,6 +1030,9 @@ FieldRecordPtr FieldRecordCodec::decode(std::span<const char> bytes, int32_t max
     switch (kind) {
       case ColumnKind::NUMBER:
         readCheckedPart(in, checks, layout.place<NumberColumn>(base, FieldPart::COLUMN));
+        break;
+      case ColumnKind::VALUE_ENDS:
+        readCheckedPart(in, checks, layout.place<ValueEnds>(base, FieldPart::COLUMN));
         break;
       case ColumnKind::ORD: {
         auto& column = layout.place<OrdColumn>(base, FieldPart::COLUMN);
