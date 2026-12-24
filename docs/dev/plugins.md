@@ -1424,3 +1424,55 @@ ALL and NONE report no terms and no leaf. Other opaque queries report leaf.
 Case-insensitive MATCH shows execution's representation: leaf until a scored
 weight has populated the shared case-variant rewrite, then its variant terms.
 Inspection never forces that rewrite or changes later unscored execution.
+
+## Reranking stages
+
+`Registries::rerankers` adds kinds of [rerank stage](../guide/searching.md#reranking)
+to `top_docs` and `fusion`. Requests use the registered name as the kind:
+`{"my_ranker": {params...}, "window": 100}`.
+
+```cpp
+r.rerankers.add("my_ranker", [](RerankContext& context, const ParamReader& params) {
+  return std::make_shared<MyRanker>(context, params);
+});
+```
+
+The maker validates parameters during logical planning. `RerankContext` makes
+the inputs the core stages use: `querySignal()`, `phraseSignal()` and
+`vectorSignal()` return a number per hit, and `program()` compiles a rerank
+expression. The engine declares their reads and binds them; keep the returned
+pointers and call `eval()` with the window. The context itself must not be
+retained.
+
+`Reranker::bind(sources)` runs once, serially, with the list's original
+queries, as `HitDecorator::bind` does. `Reranker::rerank(window, out)` then
+runs per list, concurrently for separate facet buckets, so scratch state must
+be local to the call. `window.hits` has the hits in their current order;
+`window.runs` has them by segment and document, the order forward-only readers
+need. `readCandidateVectors()` reads the window's stored vectors in rounds of
+bounded size.
+
+A stage is one of two kinds:
+
+- A scoring stage writes `out.scores`, NaN for a hit without a score. The
+  engine applies `combine`, sorts and keeps ties in their input order.
+- A listwise stage (`listwise()` returns true) writes `out.order`, a
+  permutation of the window. Scores stay as they were, so it takes no
+  `combine`, and only another listwise stage may follow it.
+
+Columns named by `columnNames()` can return a value per hit. Their functions
+run while results are written, after `rerank()` returned, and must own their
+data; the engine maps them through later stages and paging. A declared column
+stays selectable, without values, when the stage was skipped.
+
+The engine validates a result completely before applying it, so a stage that
+throws, returns an infinite score or an order that is not a permutation leaves
+the list unchanged. With `on_error: skip` the request goes on with a warning;
+cancellation and deadlines always end it. Call `window.check()` in long loops,
+because nothing else can interrupt a stage, and account large buffers to
+`window.memory`. Stages run on a search worker: one that waits for a remote
+service would hold that worker for the whole wait.
+
+`test/plugins/example` has two rerankers. `example_mmr` reorders for
+diversity with stored vectors; `example_rank` returns valid and invalid
+results for `RerankerTest`.
