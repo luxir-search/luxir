@@ -2303,6 +2303,7 @@ private:
   struct DenseClause {
     std::span<Query::Scorer*> members;
     std::span<DocsFreqEnum*> probes;  // of each member, null if it has none
+    DocsFreqEnum* postings = nullptr;  // the probe of a lone member
     // The rest is for several members.  One is asked itself.
     // No match of the clause before doc is left.  exact: doc is one.
     int32_t doc = -1;
@@ -2319,6 +2320,7 @@ private:
       members = scorers;
       probes = pool.make_span<DocsFreqEnum*>(scorers.size());
       for (size_t i = 0; i < scorers.size(); i++) probes[i] = scorers[i]->windowFilterProbeDocsEnum();
+      if (scorers.size() == 1) postings = probes[0];
       if (scorers.size() > 1) heap = pool.make_span<MemberDoc>(scorers.size());
     }
 
@@ -2523,20 +2525,15 @@ private:
 
   int32_t denseClauseCountAdvance(
       DenseClause& clause, int32_t target, int32_t max) {
-    if (clause.term != nullptr) {
-      int32_t doc = clause.term->docsEnum.docId();
-      return doc < target ? clause.term->docsEnum.advanceDocOnly(target) : doc;
+    if (clause.postings != nullptr) {
+      int32_t doc = clause.postings->docId();
+      return doc < target ? clause.postings->advanceDocOnly(target) : doc;
     }
     if (clause.docSet != nullptr) {
       int32_t doc = clause.docSet->docId();
       return doc < target ? clause.docSet->advance(target) : doc;
     }
-    if (clause.members.size() == 1) {
-      DocsFreqEnum* probe = clause.probes[0];
-      if (probe == nullptr) return clause.members[0]->advanceWindow(target, max);
-      int32_t doc = probe->docId();
-      return doc < target ? probe->advanceDocOnly(target) : doc;
-    }
+    if (clause.members.size() == 1) return clause.members[0]->advanceWindow(target, max);
     if (clause.doc >= target && (clause.exact || clause.doc >= max)) return clause.doc;
     size_t hits = 0;
     // Beyond max the doc of a member without a probe is a bound that nothing has
@@ -3556,9 +3553,9 @@ private:
         int32_t doc = windowBase + index;
         for (DenseClause& clause : clauses) {
           int32_t clauseDoc;
-          if (clause.term != nullptr) {
-            clauseDoc = clause.term->docsEnum.docId();
-            if (clauseDoc < doc) clauseDoc = clause.term->docsEnum.advanceDocOnlyInline(doc);
+          if (clause.postings != nullptr) {
+            clauseDoc = clause.postings->docId();
+            if (clauseDoc < doc) clauseDoc = clause.postings->advanceDocOnlyInline(doc);
           } else {
             clauseDoc = denseClauseCountAdvance(clause, doc, doc + 1);
           }
