@@ -151,6 +151,8 @@ LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, root_avg_multi, "sum(sum(price_ds)
 LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, root_avg_single, "avg(price_d)", false);
 LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, root_max_multi, "max(max(price_ds))", false);
 LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, root_max_single, "max(price_d)", false);
+LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, root_min_int_multi, "min(min(qty_is))", false);
+LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, root_min_int_single, "min(qty_i)", false);
 LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, root_sum_int_multi, "sum(sum(qty_is))", false);
 LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, root_sum_int_single, "sum(qty_i)", false);
 LUXIR_BENCHMARK_CAPTURE(BM_SingleValueMetric, terms_avg_multi, "sum(sum(price_ds)) / sum(count(price_ds))", true);
