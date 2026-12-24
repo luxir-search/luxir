@@ -347,6 +347,8 @@ TEST(SourceJson, FindsTheDocElementsOfAnUpdateBody) {
   EXPECT_TRUE(spans.empty());
   EXPECT_FALSE(findUpdateDocSpans(R"({"docs":[{"id":1})", spans));
   EXPECT_FALSE(findUpdateDocSpans("[1]", spans));
+  ASSERT_TRUE(findUpdateDocSpans(R"({"_update_":{"docs":[{"id":1.0}, {}],"commit":{}},"x":1})", spans, "_update_"));
+  EXPECT_EQ((std::vector<std::string_view>{R"({"id":1.0})", "{}"}), spans);
 }
 
 }  // namespace luxir::test
