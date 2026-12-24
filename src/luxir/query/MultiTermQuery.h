@@ -22,6 +22,7 @@
 #include "luxir/reader/FilteredTermsEnum.h"
 #include "luxir/search/RequestMemTracker.h"
 #include "luxir/util/screaming.h"
+#include "luxir/util/Signal.h"
 #include "CatalogPredicates.h"
 
 namespace luxir {
@@ -552,6 +553,7 @@ public:
         ++facts->refills;
         multitermExpansionRefills.fetch_add(1, std::memory_order_relaxed);
       }
+      Signal::emit("multiTermExpanded", &query);
       return true;
     }
 

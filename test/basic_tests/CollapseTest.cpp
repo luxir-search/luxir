@@ -10,9 +10,14 @@
 #include "luxir/search/FieldSortCollector.h"
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/reader/SkipStats.h"
+#include "luxir/server/JsonRequest.h"
+#include "luxir/query/MultiTermQuery.h"
 #include "luxir/query/QueryPrep.h"
+#include <chrono>
+#include <future>
 #include <set>
 #include <random>
+#include <thread>
 
 using namespace luxir;
 using namespace luxir::test;
@@ -1773,4 +1778,31 @@ TEST_F(CollapseTest, indexedStringArrayRanksSelectWinningMemberExtrema) {
       ASSERT_TRUE(helper.submit(update).success);
     }
   }
+}
+
+// The members of the groups are read again when the list is ready, while a facet may still
+// run in another thread.
+TEST_F(CollapseTest, membersBesideFacets) {
+  CollectionHelper helper;
+  helper.index(flatdoc("id", "a", "key_s", "x", "tag_s", "red", "other_s", "red"), UpdateMessage::NO_COMMIT);
+  helper.index(flatdoc("id", "b", "key_s", "x", "tag_s", "red", "other_s", "red"), UpdateMessage::COMMIT);
+  // The one facet, in the list's thread, waits until the other one has found its terms.
+  // That one then leaves the list some time.
+  std::promise<void> expanded;
+  Signal::listen("multiTermExpanded", [&](void* query, void*, void*) -> void* {
+    if (((MultiTermQuery*)query)->getField() == "other_s") {
+      EXPECT_EQ(std::future_status::ready, expanded.get_future().wait_for(std::chrono::seconds(20)));
+    } else {
+      expanded.set_value();
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    return nullptr;
+  });
+  auto cleaner = scope_guard([] { Signal::unlisten("multiTermExpanded"); });
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":{"all":true},"collapse":{"field":"key_s","get_count":true},"fields":["id"],"ops":{
+      "a":{"query_facet":{"buckets":{"all":"other_s:r*"}}},"b":{"query_facet":{"buckets":{"all":"tag_s:r*"}}}}})", req->rawRequest(), req->mr);
+  req->collection("main").execute(-1);
+  ASSERT_OK(req);
+  EXPECT_EQ(1, req->docList()->ops.at("b")->facetResult()->counts[0]);
 }
