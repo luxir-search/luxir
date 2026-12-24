@@ -156,7 +156,10 @@ record are kept as the bytes that arrived, minus whitespace outside strings, so
 key order, duplicate keys and number spelling survive. A transport retains those
 bytes only for a collection whose schema (or, for a new collection, the node
 default) stores sources; anything else is serialized as a `Map`, which is
-value-exact rather than byte-exact. The same fallback covers a schema that turns
+value-exact rather than byte-exact. A `Map` has no key order (some gRPC clients
+write its keys in a different order for every document), so its keys are stored
+sorted (`source::sortKeys`): documents of one shape then serialize alike, which
+compresses better. Duplicate keys keep their relative order. The same fallback covers a schema that turns
 the store on between a request's parse and its admission; retaining every body
 for every collection would cost memory when the store is off. The record id is
 the document id as the index sees it (a numeric id renders canonically). The

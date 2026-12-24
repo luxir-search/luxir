@@ -255,7 +255,7 @@ TEST_F(SourceStoreTest, lazyStorageReadsOnlyTheReturnedRecords) {
       bool pick = i % kEvery == 7;
       auto body = noise(seed);
       docs.push_back(flatdoc("id", id, "pick_s", pick ? "yes" : "no", "body_s", body));
-      if (pick) expected.push_back(R"({"id":")" + id + R"(","pick_s":"yes","body_s":")" + body + R"("})");
+      if (pick) expected.push_back(R"({"body_s":")" + body + R"(","id":")" + id + R"(","pick_s":"yes"})");
     }
     ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
   }
@@ -314,7 +314,7 @@ TEST_F(SourceStoreTest, lazyStorageReadsAFileWithADamagedFooterWhole) {
   for (int i = 0; i < 200; i++) {
     auto body = noise(seed);
     docs.push_back(flatdoc("id", std::to_string(i), "body_s", body));
-    expected.push_back(R"({"id":")" + std::to_string(i) + R"(","body_s":")" + body + R"("})");
+    expected.push_back(R"({"body_s":")" + body + R"(","id":")" + std::to_string(i) + R"("})");
   }
   ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
   auto files = sourceFileNames(*readDurableIndexInfo(iw->dir));
@@ -504,6 +504,15 @@ TEST_F(SourceStoreTest, relocationRepacksPartialBlocks) {
   // Three flushes' partial blocks fold into one block instead of three.
   EXPECT_EQ(1u, reader->blocks().size());
   EXPECT_EQ(3u, reader->docCount());
+}
+
+// A Map's keys have no order, so documents that differ only in it are stored alike.
+TEST_F(SourceStoreTest, mapKeysAreStoredSorted) {
+  CollectionHelper helper;
+  enableSource(helper);
+  ASSERT_TRUE(helper.index(flatdoc("title_t", "x", "id", "a", "n_i", 1), UpdateMessage::NO_COMMIT).success);
+  ASSERT_TRUE(helper.index(flatdoc("n_i", 1, "title_t", "x", "id", "a"), UpdateMessage::COMMIT).success);
+  EXPECT_EQ((std::vector<std::string>{R"({"id":"a","n_i":1,"title_t":"x"})"}), sources(helper));
 }
 
 TEST_F(SourceStoreTest, numericIdsAreRecordedCanonically) {
