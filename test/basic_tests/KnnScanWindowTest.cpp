@@ -1302,7 +1302,7 @@ TEST(KnnScanWindowTest, deferredStringReadsMatchResident) {
 // A numeric sort and numeric facets over cold segments read every segment's
 // column in one round, not segment by segment, and answer as resident files do.
 TEST(KnnScanWindowTest, sortAndFacetColumnsShareOneRound) {
-  constexpr int kSegments = 10, kPerSegment = 3000;
+  constexpr int kSegments = 10, kPerSegment = 9000;
   auto run = [&](const std::vector<std::string>& layers, std::string_view shape, int* rounds) {
     LuxirConfig config;
     config.store.backend = "ram";
@@ -1314,8 +1314,9 @@ TEST(KnnScanWindowTest, sortAndFacetColumnsShareOneRound) {
     for (int segment = 0; segment < kSegments; segment++) {
       std::vector<Doc> docs;
       for (int i = 0; i < kPerSegment; i++) {
+        // z_i keeps the other columns out of the chunk opening the segment reads.
         docs.push_back(flatdoc("id", std::format("d{}_{}", segment, i), "n_i", (int64_t)random(),
-                               "g_i", (int64_t)(random() % 5)));
+                               "g_i", (int64_t)(random() % 5), "z_i", (int64_t)random()));
       }
       EXPECT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
     }
