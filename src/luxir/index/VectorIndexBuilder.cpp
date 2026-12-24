@@ -757,7 +757,8 @@ VectorIndexBuilder::buildIvfField(std::string_view fieldName,
   outFilesToSync.push_back(faissFile);
 
   FileDescriptor descriptor;
-  const bool blocked = rabitq && rabitqBits == 1 && RaBitQBlockLayout::supports(dims)
+  const bool wantBlocks = rabitqBlocks.value_or(RaBitQScorer::blockKernel(RaBitQScorer::MAX_BLOCK_QUERY_BITS));
+  const bool blocked = wantBlocks && rabitq && rabitqBits == 1 && RaBitQBlockLayout::supports(dims)
       && (size_t)index->code_size == RaBitQBlockLayout((size_t)dims).codeBytes + 2 * sizeof(float);
   int64_t faissHeaderBytes;
   {

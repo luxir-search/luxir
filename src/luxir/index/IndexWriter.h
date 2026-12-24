@@ -764,6 +764,8 @@ public:
   // The id filter that flushes and merges write (IdFilter.h). Set before the
   // first write; a merge moves its output to the current choice.
   IdFilter::Options idFilterOptions;
+  // VectorIndexBuilder::rabitqBlocks of every overlay this writer builds.
+  std::optional<bool> rabitqBlocks;
   // Delete ids per application task within one segment.
   size_t deleteApplyChunkEntries = 64 * 1024;
   // Small indexes still batch delete-only buffers: per-id cost was about 2x the
