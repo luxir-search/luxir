@@ -184,6 +184,11 @@ public:
   // writer) the writer uses it rather than preparing its own.
   void addDictionary(uint32_t dictId, std::string_view bytes, const ZSTD_CDict_s* prepared = nullptr);
 
+  // Adds and uses a dictionary once the blocks sealed so far hold
+  // `afterRawBytes`: every file carries its own copy, which one with less to
+  // compress would not earn back.  `bytes` must outlive the writer.
+  void deferDictionary(uint32_t dictId, std::string_view bytes, const ZSTD_CDict_s* prepared, uint64_t afterRawBytes);
+
   // The dictionary blocks are compressed with from now on (0 = none).
   uint32_t activeDictionary() const { return activeDict; }
 
@@ -213,8 +218,16 @@ private:
   uint64_t offset = 0;
   uint32_t nextOrdinal = 0;
   uint32_t blockFirst = 0;
+  uint64_t rawBytes = 0;  // held by the sealed blocks
   uint32_t activeDict = 0;
   const ZSTD_CDict_s* activeDictPtr = nullptr;
+  struct Deferred {
+    uint32_t dictId;
+    std::string_view bytes;
+    const ZSTD_CDict_s* prepared;
+    uint64_t afterRawBytes;
+  };
+  std::optional<Deferred> deferred;
   bool finished = false;
 
   // Pending records, column-wise.
@@ -235,6 +248,7 @@ private:
   void emitBlock(Codec codec, uint32_t dictId, uint32_t first, uint32_t nDocs, uint32_t rawLen,
                  std::string_view payload);
   void seal();
+  void startDeferred();
 };
 
 // Read side over the bytes of a whole file (mapped or in memory), which must

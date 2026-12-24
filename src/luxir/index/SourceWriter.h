@@ -52,21 +52,31 @@ private:
 // doc without a captured source (indexed without one) gets a placeholder record.
 class SourceWriter final {
 public:
-  // With `dictionary` (prepared for settings.dictionaryFormat()) every block is
-  // compressed with it and the file carries its bytes.
+  // With `dictionary` (prepared for settings.dictionaryFormat()) blocks are
+  // compressed with it, and the file carries its bytes, once the documents
+  // reach dictionaryPaysFrom().
   SourceWriter(const SourceSettings& settings, std::string_view origin,
                std::shared_ptr<const StoredCompressionDictionary> dictionary = {})
       : dictionary(std::move(dictionary)),
         writer(std::make_unique<source::FileWriter>(sink, settings.writerOptions(), origin, nowMillis())) {
-    useDictionary(*writer, this->dictionary.get());
+    if (this->dictionary) useDictionary(*writer, this->dictionary.get(), dictionaryPaysFrom(*this->dictionary));
   }
 
-  // Adds `dictionary` to a file just opened and compresses its blocks with it.
-  static void useDictionary(source::FileWriter& writer, const StoredCompressionDictionary* dictionary) {
+  // The uncompressed bytes from which a file saves about what its own copy of
+  // the dictionary costs. Over nine corpora a 64 KiB dictionary broke even
+  // between 1 and 4 MiB; blocks written before it is used forgo it, so this
+  // takes the low end.
+  static uint64_t dictionaryPaysFrom(const StoredCompressionDictionary& dictionary) {
+    return 16 * (uint64_t)dictionary.bytes().size();
+  }
+
+  // Compresses the blocks of a file just opened with `dictionary` once the
+  // file holds `afterRawBytes`.
+  static void useDictionary(source::FileWriter& writer, const StoredCompressionDictionary* dictionary,
+                            uint64_t afterRawBytes) {
     if (!dictionary) return;
-    uint32_t id = source::dictionaryId(dictionary->bytes());
-    writer.addDictionary(id, dictionary->bytes(), dictionary->get());
-    writer.useDictionary(id);
+    writer.deferDictionary(source::dictionaryId(dictionary->bytes()), dictionary->bytes(), dictionary->get(),
+                           afterRawBytes);
   }
 
   void add(std::string_view id, std::string_view body, uint64_t version, uint8_t flags) {

@@ -59,7 +59,7 @@ protected:
     req->execute();
     EXPECT_TRUE(req->ok()) << req->toString();
     std::vector<std::string> out;
-    for (const auto& doc : req->getDocs()) {
+    for (const auto& doc : req->getAllDocs()) {
       const auto* value = find(doc, "_source");
       const auto* text = value ? std::get_if<std::string>(value) : nullptr;
       out.push_back(text ? *text : std::string());
@@ -428,11 +428,12 @@ TEST_F(SourceStoreTest, dictionaryTrainingSamplesLazyStorageByRange) {
   settings.codec = source::Codec::ZSTD;
   settings.dictionaryBytes = 1024;  // a 100 KiB sample budget, a fraction of the files
   auto whole = trainSourceDictionary(iw->dir, settings, inputs);
-  ASSERT_FALSE(whole.empty());
+  ASSERT_FALSE(whole.bytes.empty());
+  EXPECT_EQ(102400u, whole.sample);
 
   auto counters = std::make_shared<StrictStorageCounters>();
   StrictDirectory dir(std::shared_ptr<Directory>(iw, &iw->dir), counters, StrictWholeFiles::COUNT);
-  EXPECT_EQ(whole, trainSourceDictionary(dir, settings, inputs));
+  EXPECT_EQ(whole.bytes, trainSourceDictionary(dir, settings, inputs).bytes);
   uint64_t read = 0;
   for (const auto& map : maps) {
     auto stats = counters->fileStats(map.files[0].name);
@@ -702,6 +703,36 @@ TEST_F(SourceStoreTest, lz4SourcesSurviveAMerge) {
   EXPECT_EQ((std::vector<std::string>{R"({"id":"a","title_t":")" + big + R"("})", R"({"id":"b"})"}), sources(helper));
 }
 
+// A store trains a small dictionary from its first half MiB and a larger one
+// each time a merge holds twice the sample, while files decode with their own.
+TEST_F(SourceStoreTest, dictionaryGrowsWithTheStore) {
+  CollectionHelper helper;
+  auto iw = helper.getIndexWriter();
+  enableSource(helper);
+  auto format = helper.collection().getSchema()->source.dictionaryFormat();
+  int next = 0;
+  auto grow = [&](int docs) {
+    std::vector<Doc> batch;
+    for (int i = 0; i < docs; i++, next++) {
+      batch.push_back(flatdoc("id", std::to_string(next), "body_t", scientificText(4000, next)));
+    }
+    EXPECT_TRUE(helper.indexAll(batch, UpdateMessage::COMMIT).success);
+    EXPECT_TRUE(helper.index(flatdoc("id", "last"), UpdateMessage::COMMIT).success);
+    EXPECT_TRUE(forceMerge(helper).success);
+    auto dictionary = iw->storedDictionaries.lookup(Postings::SOURCE_RESOURCE, format);
+    return dictionary ? dictionary->bytes().size() : 0;
+  };
+  EXPECT_EQ(0u, grow(60));  // 240 KB
+  size_t first = grow(120);
+  EXPECT_GT(first, 1024u);
+  EXPECT_LT(first, 10000u);
+  EXPECT_EQ(first, grow(20));
+  EXPECT_GT(grow(300), first * 3 / 2);
+  auto all = sources(helper);
+  EXPECT_EQ((size_t)next + 1, all.size());
+  EXPECT_EQ(0, std::ranges::count(all, std::string()));
+}
+
 TEST_F(SourceStoreTest, mergeTrainsADictionaryForLaterFilesAndARestartKeepsIt) {
   LuxirNode node;  // its own node: the test closes the writer
   CollectionHelper helper(node);
@@ -724,18 +755,25 @@ TEST_F(SourceStoreTest, mergeTrainsADictionaryForLaterFilesAndARestartKeepsIt) {
   ASSERT_NE(nullptr, dictionary);
 
   // The merge relocated the two small files into one compressed with the new
-  // dictionary, and a later flush uses it too.
-  ASSERT_TRUE(helper.index(flatdoc("id", "z", "body_t", scientificText(800, 7)), UpdateMessage::COMMIT).success);
-  auto names = sourceFileNames(*readDurableIndexInfo(iw->dir));
-  ASSERT_EQ(2u, names.size());
-  for (const auto& name : names) {
-    auto bytes = iw->dir.readAll(name);
-    ASSERT_TRUE(bytes.has_value());
+  // dictionary. A later flush uses it from 16 KiB of documents, where it earns
+  // back the copy the file carries.
+  auto newest = [&](size_t files) {
+    auto names = sourceFileNames(*readDurableIndexInfo(iw->dir));
+    EXPECT_EQ(files, names.size());
+    auto bytes = iw->dir.readAll(names.back());
     auto file = source::FileReader::open(*bytes);
-    ASSERT_TRUE(file);
-    ASSERT_EQ(1u, file->dictionaries().size()) << name;
-    EXPECT_EQ(dictionary->bytes(), file->dictionaries()[0].second);
-  }
+    std::vector<std::string> dictionaries;
+    for (const auto& [id, dict] : file->dictionaries()) dictionaries.push_back(dict);
+    return dictionaries;
+  };
+  std::vector<std::string> expected{std::string(dictionary->bytes())};
+  EXPECT_EQ(expected, newest(1));
+  ASSERT_TRUE(helper.index(flatdoc("id", "z", "body_t", scientificText(800, 7)), UpdateMessage::COMMIT).success);
+  EXPECT_TRUE(newest(2).empty());
+  std::vector<Doc> batch;
+  for (int i = 0; i < 80; i++) batch.push_back(flatdoc("id", "y" + std::to_string(i), "body_t", scientificText(800, i)));
+  ASSERT_TRUE(helper.indexAll(batch, UpdateMessage::COMMIT).success);
+  EXPECT_EQ(expected, newest(3));
   // body_t is served from the dictionary-compressed source.
   auto req = localReq(helper.getSearchEngine());
   req->collection("main").topDocs("q").matchQuery("id", "150").fields({"body_t"});
