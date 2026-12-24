@@ -3044,13 +3044,24 @@ private:
     return write;
   }
 
-  // The same for docs alone, and any window filter.
+  // The same for docs alone, and any window filter. Which filters there are is
+  // settled once for the batch.
   LUXIR_NOINLINE int32_t retainAcceptedDocs(DocSetProbe& accepted, int32_t n) {
-    int32_t write = 0;
-    accepted.intersect(candDocs.first((size_t) n), [&](int32_t doc, int32_t) LUXIR_INLINE {
-      if (acceptsDoc(nullptr, doc)) candDocs[(size_t) write++] = doc;
-    });
-    return write;
+    int32_t* docs = candDocs.data();
+    auto retain = [&](auto accepts) LUXIR_INLINE {
+      int32_t write = 0;
+      accepted.intersect({docs, (size_t) n}, [&](int32_t doc, int32_t) LUXIR_INLINE {
+        if (accepts(doc)) docs[write++] = doc;
+      });
+      return write;
+    };
+    if (windowFilter == nullptr) {
+      return accepted.acceptsAll() ? n : retain([](int32_t) LUXIR_INLINE { return true; });
+    }
+    if (windowFilter->probes()) {
+      return retain([&](int32_t doc) LUXIR_INLINE { return windowFilter->acceptsProbe(doc); });
+    }
+    return retain([&](int32_t doc) LUXIR_INLINE { return windowFilter->accepts(doc); });
   }
 
   int32_t compactCandidateFilters(int32_t size, DocSetProbe& accepted) {
@@ -3941,7 +3952,7 @@ private:
       doc = batch.nextDoc;
       nextCandidatePostingsLeadDoc = doc;
       DocSetProbe accepted(filter);
-      if (filter != nullptr || windowFilter != nullptr) size = retainAcceptedDocs(accepted, size);
+      size = retainAcceptedDocs(accepted, size);
     } else {
       // This route is admitted only for a direct materialized DocSet lead;
       // generic verification-bearing leads use bounded window production.

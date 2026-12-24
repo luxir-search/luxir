@@ -556,6 +556,8 @@ public:
     }
   }
 
+  bool acceptsAll() const { return words == nullptr && !arr.bound(); }
+
   LUXIR_INLINE bool get(int32_t doc) {
     if (words != nullptr) {
       return (words[(uint32_t) doc >> 6] >> (doc & 63)) & 1;
