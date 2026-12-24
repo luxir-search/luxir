@@ -112,6 +112,9 @@ T=$(mktemp -d); tools/s3-test-server start $T > $T.env    # or: start $T rustfs
 tools/s3-test-server stop $T; rm -rf $T $T.env
 ```
 
+On WSL2, see [Object store tests on WSL2](docs/dev/build-setup.md#object-store-tests-on-wsl2)
+if they fail to reach the server.
+
 The Linux cache core suite also builds independently of the engine. See
 [Cache tests and benchmarks](docs/dev/build-setup.md#cache-tests-and-benchmarks).
 

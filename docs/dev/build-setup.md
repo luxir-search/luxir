@@ -363,6 +363,25 @@ cannot be turned off in a process:
 
 The binaries for every preset are under `build/<preset>/bin/`.
 
+### Object store tests on WSL2
+
+In mirrored networking mode, WSL2 can leave Linux with only 4096 outgoing
+ports, where the usual range has 28232. `sysctl net.ipv4.ip_local_port_range`
+shows yours. A closed connection holds its port for a minute, so object store
+tests that run in parallel against one local server (`tools/s3-test-server`)
+can use up all of them. Tests then fail with "Could not connect to server" or
+"Server returned nothing", although the server is fine.
+
+Let Linux reuse a port after about a second:
+
+```bash
+echo 'net.ipv4.tcp_tw_reuse = 1' | sudo tee /etc/sysctl.d/90-tw-reuse.conf
+sudo sysctl -p /etc/sysctl.d/90-tw-reuse.conf
+```
+
+With systemd enabled in WSL2, the setting survives a restart. Do not widen the
+port range instead: in mirrored mode, Linux shares its ports with Windows.
+
 ## Cache tests and benchmarks
 
 The normal Linux build includes `cache_core_test`. It skips on systems with
