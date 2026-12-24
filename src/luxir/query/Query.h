@@ -2762,6 +2762,9 @@ private:
     assert(start >= 0);
     assert(end >= start);
     assert(end - start <= kWindowSize);
+    // Local, as the stores of the loops could change the members.
+    std::span<uint64_t> current = currentBits;
+    std::span<uint64_t> scratch = scratchBits;
 
     auto fill = [&](Query::Scorer* scorer, std::span<uint64_t> words) {
       if constexpr (!scored) {
@@ -2770,8 +2773,8 @@ private:
         scorer->fillScoredWindowBits(words, start, end);
       }
     };
-    std::fill(currentBits.begin(), currentBits.end(), 0);
-    fill(scorers[0], currentBits);
+    std::fill(current.begin(), current.end(), 0);
+    fill(scorers[0], current);
     for (size_t i = 1; i < scorers.size(); i++) {
       // A membership intersection stops at its first empty result; the
       // skipped filters resume at a later window, and only the window's
@@ -2780,18 +2783,18 @@ private:
       if constexpr (!scored) {
         uint64_t live = 0;
         size_t words = (size_t) (end - start + 63) >> 6;
-        for (size_t word = 0; word < words; word++) live |= currentBits[word];
+        for (size_t word = 0; word < words; word++) live |= current[word];
         if (live == 0) return 0;
       }
-      std::fill(scratchBits.begin(), scratchBits.end(), 0);
-      fill(scorers[i], scratchBits);
-      for (size_t word = 0; word < currentBits.size(); word++) {
-        currentBits[word] &= scratchBits[word];
+      std::fill(scratch.begin(), scratch.end(), 0);
+      fill(scorers[i], scratch);
+      for (size_t word = 0; word < current.size(); word++) {
+        current[word] &= scratch[word];
       }
     }
 
     int32_t card = 0;
-    for (uint64_t bits : currentBits) {
+    for (uint64_t bits : current) {
       card += (int32_t) std::popcount(bits);
     }
     return card;
