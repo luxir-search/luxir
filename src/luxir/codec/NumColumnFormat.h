@@ -610,15 +610,24 @@ struct NumColumnFormat {
 
   public:
     static size_t workspaceBytes(int64_t count) {
-      auto tail = (size_t)std::min(count, 2 * SKETCH_TAIL);
-      auto sample = (size_t)std::min(count, 2 * SKETCH_SAMPLES);
-      // At most 32 retained ranks per doubling beyond the dense tail.
-      auto depth = (size_t)std::min(count, SKETCH_TAIL);
-      auto ranks = 2 * std::min(depth, (size_t)SKETCH_DENSE + 32 * std::bit_width(depth));
-      // Candidate and point vectors grow geometrically. The old allocation
-      // can coexist with its replacement, including during the bulk insert.
-      return 3 * ((2 * tail + sample + 2 * ranks) * sizeof(int64_t)
-          + (ranks + 2 * sample) * sizeof(SketchPoint));
+      if (count == 0) return 0;
+      size_t tail = std::bit_ceil((size_t)std::min(count, 2 * SKETCH_TAIL));
+      size_t sample = std::bit_ceil((size_t)std::min(count, 2 * SKETCH_SAMPLES));
+      size_t depth = (size_t)std::min(count, SKETCH_TAIL);
+      size_t tailRanks = std::bit_ceil(std::min(depth, (size_t)SKETCH_DENSE
+          + 32 * (std::max(std::bit_width(depth), 6) - 6) + 1));
+      size_t retained = (2 * tail + sample) * sizeof(int64_t);
+      size_t collect = std::max(tail, sample) / 2 * sizeof(int64_t);
+      // Finalization still holds the two tail candidate buffers and the
+      // sample. The merged ranks and points grow separately from the tails.
+      size_t ranks = 2 * tailRanks * sizeof(int64_t);
+      size_t points = 2 * tailRanks * sizeof(SketchPoint);
+      size_t finish = std::max(ranks + ranks / 2, ranks + points + points / 2);
+      if (count > 2 * SKETCH_TAIL) {
+        size_t bulk = sample * sizeof(SketchPoint);
+        finish = std::max(finish, ranks + points + bulk + points + std::max(points, bulk));
+      }
+      return retained + std::max(collect, finish);
     }
 
     // Continues the value stream with `values`.

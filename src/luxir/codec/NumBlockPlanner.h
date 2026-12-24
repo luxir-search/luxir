@@ -97,17 +97,24 @@ public:
 
   static size_t workspaceBytes(size_t n, ValueDomain domain) {
     if (n < MIN_CODEC_BLOCK) return 0;
-    size_t runs = n / RUNS_MIN_LENGTH;
-    size_t runLayout = BlockRuns::bytes((uint32_t)n, (uint32_t)runs);
-    size_t dict = std::min(n, (size_t)MAX_DICT_SIZE);
-    // Run values and ends, dictionary entries, slots, patch exceptions, and
-    // the sorted scratch. ALP adds a scaled work array and its validity bytes.
-    size_t planner = runs * (sizeof(int64_t) + sizeof(uint16_t)) + 2 * runLayout
-        + dict * sizeof(int64_t) + n * (3 * sizeof(int64_t) + sizeof(uint16_t));
-    if (domain != ValueDomain::INT) planner += n * (sizeof(double) + sizeof(uint8_t));
-    // A selected codec is no wider than raw, apart from alignment and the
-    // encoder's tail. Allow overlapping allocations during vector growth.
-    return 3 * (planner + n * sizeof(int64_t) + LinearPack::TAIL_PAD);
+    size_t exceptions = std::bit_ceil(domain == ValueDomain::INT
+        ? std::min(n / 8, (size_t)MAX_PATCHES) : n * sizeof(int64_t) / (sizeof(uint16_t) + sizeof(int64_t)));
+    size_t runs = std::bit_ceil(n / RUNS_MIN_LENGTH);
+    size_t runValues = runs * sizeof(int64_t);
+    size_t runLayout = 2 * BlockRuns::bytes((uint32_t)n, (uint32_t)(n / RUNS_MIN_LENGTH));
+    size_t dict = std::bit_ceil(std::min(n, (size_t)MAX_DICT_SIZE)) * sizeof(int64_t);
+    size_t positions = exceptions * sizeof(uint16_t);
+    size_t outliers = exceptions * sizeof(int64_t);
+    // Slots and selection scratch are each sized to a whole block. The
+    // byte buffer grows incrementally, up to twice a raw block plus its tail.
+    size_t encoded = 2 * (n * sizeof(int64_t) + LinearPack::TAIL_PAD);
+    size_t retained = runValues + runLayout + dict + positions + outliers + encoded + 2 * n * sizeof(int64_t);
+    if (domain != ValueDomain::INT) retained += n * (sizeof(double) + sizeof(uint8_t));
+    // At most one payload vector has both buffers live. RUNS also borrows
+    // temporary ends and frame starts while building its layout.
+    size_t runsScratch = (runs + ceilDiv(n, (size_t)BULK_SIZE)) * sizeof(uint16_t);
+    return retained + std::max({runValues / 2, runLayout / 2 + runsScratch, dict / 2,
+                               positions / 2, outliers / 2, encoded / 2});
   }
 
   static LUXIR_NOINLINE void plan(std::span<const int64_t> values,
