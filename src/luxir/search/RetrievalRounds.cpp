@@ -397,16 +397,23 @@ struct RetrievalBatch::OrdinalRun {
   };
 
   void decodeValues(RetrievalBatch& batch, const Input& input, ReadView bytes, KeySink& sink) const {
-    auto values = input.window.bind(bytes);
+    if (input.prediction) {
+      Points::BlockOrds ords(points, *input.prediction, input.window, bytes);
+      decodeHits(batch, input, sink, [&](uint32_t index) { return ords.ordAt(index % blockSize); });
+    } else {
+      auto values = input.window.bind(bytes);
+      decodeHits(batch, input, sink, [&](uint32_t index) { return points.directOrd(index, values); });
+    }
+  }
+
+  void decodeHits(RetrievalBatch& batch, const Input& input, KeySink& sink, auto&& ordAt) const {
     uint32_t lastIndex = UINT32_MAX;
     int32_t ord = 0;
     for (size_t i = input.first; i < input.end; ++i) {
       if (!((i - input.first) & 127)) batch.checkCancelled();
       auto hit = hits[i];
       if (hit.index != lastIndex) {
-        uint32_t rank = hit.index % blockSize;
-        ord = input.prediction ? points.predictedOrd(rank, *input.prediction, values.select64(rank))
-                               : points.directOrd(hit.index, values);
+        ord = ordAt(hit.index);
         lastIndex = hit.index;
       }
       if (ord) sink(hit, ord);
@@ -415,7 +422,7 @@ struct RetrievalBatch::OrdinalRun {
 
   void planValues(RetrievalBatch& batch) {
     if (hits.empty()) return;
-    if (points.predicted()) {
+    if (points.hasBlockRecords()) {
       recordFirst = 0;
       return;
     }
@@ -526,7 +533,7 @@ RetrievalBatch::OrdinalSource::OrdinalSource(RetrievalBatch& batch, PostingsRead
   auto& core = reader.core();
   auto values = column.values();
   auto& file = *core.getFile(values.location.filenum());
-  uint64_t records = column.mode == field_parts::OrdMode::PREDICTED ? OrdColumnFormat::metadataBytes(maxDoc) : 0;
+  uint64_t records = field_parts::ordBlockMetadata(column, (uint64_t)maxDoc).bytes;
   if (!core.isCached(values)) {
     whole = core.slice({values.location, values.bytes + records}, PartKind::COLUMN).data();
     return;

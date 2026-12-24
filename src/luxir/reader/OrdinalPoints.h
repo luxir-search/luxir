@@ -79,10 +79,24 @@ class OrdColReader::Points::Cursor {
     else return lastOrd = points.checkedDirectOrd(value);
   }
 
+  // A RUNS block binds whole (Points::runWindow).
+  [[gnu::noinline]] int32_t selectRun(uint32_t rank) {
+    const auto& info = predictionInfo.record();
+    uint32_t span = points.blockSpan(predictionInfo.block());
+    const char* payload = nullptr;
+    if (info.bits) {
+      payload = bind(info.payloadOffset, OrdColumnFormat::blockBytes(info, span));
+      if (!payload) return lastOrd = MISS;
+    }
+    return lastOrd = points.predictedOrd(
+        rank, predictionInfo, OrdColumnFormat::residualAt(info, payload, span, rank, predictionInfo.mask()));
+  }
+
   [[gnu::always_inline]] int32_t selectPredicted(uint64_t index) {
     if ((int64_t)index == lastIndex) return lastOrd;
     lastIndex = index;
     const auto& info = predictionInfo.record();
+    if (points.runs) [[unlikely]] return selectRun(index % BLOCK_SIZE);
     return select<true>(index % BLOCK_SIZE, info.bits, info.payloadOffset);
   }
 

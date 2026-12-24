@@ -5504,6 +5504,74 @@ TEST_P(RetrievalBatchTest, ResidentSparseOrdinalsSkipBitmapAndDictionary) {
   EXPECT_EQ(before, counts->sourceReads());
 }
 
+// A RUNS column projects the same values through every read path: mapped,
+// warm and cold cache, selected ordinal points and a pin limit.
+TEST_P(RetrievalBatchTest, RunOrdinalsMatchDirectOnEveryPath) {
+  using Format = OrdColWriterSettings::FormatOverride;
+  auto saved = OrdColWriterSettings::setFormatOverrideForTests(Format::DIRECT);
+  auto restore = scope_guard([&] { OrdColWriterSettings::setFormatOverrideForTests(saved); });
+  constexpr int count = 9001;
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < count; ++doc) {
+    int run = doc < 5000 ? doc / 37 : doc / 700;  // Blocks of many runs, of few and of one.
+    auto row = flatdoc("id", std::to_string(doc), "body_w", doc % 9 == 4 ? "some" : doc % 900 == 5 ? "few" : "none");
+    if (run % 5 != 3) row.emplace_back("label_s", std::format("v{:04}", run * 7 % 400));
+    if (doc % 3 == 0) row.emplace_back("rank_s", std::format("r{:04}", run * 11 % 300));
+    std::vector<std::string> labels{std::format("a{:04}", run % 90)};
+    if (doc % 50 == 0) labels.push_back(std::format("b{:04}", run % 80));
+    row.emplace_back("labels_ss", labels);
+    docs.push_back(std::move(row));
+  }
+  std::map<std::string, std::vector<std::map<std::string, FieldVal>>> expected;
+  for (auto format : {Format::DIRECT, Format::RUNS}) {
+    OrdColWriterSettings::setFormatOverrideForTests(format);
+    LuxirNode node;
+    CollectionHelper helper(node);
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    auto writer = helper.getIndexWriter();
+    auto snapshot = reopenSnapshot(*writer);
+    auto source = sourceDirectory(writer);
+    auto direct = std::make_shared<IndexReader>(*source, snapshot);
+    ASSERT_EQ(1u, direct->segments().size());
+    for (const char* name : {"label_s", "rank_s", "labels_ss"}) {
+      ASSERT_EQ(format == Format::RUNS ? field_parts::OrdMode::RUNS : field_parts::OrdMode::DIRECT,
+                direct->segments().front().postingsReader().fieldInfo(name)->ordColumn()->mode);
+    }
+    auto query = [&](const auto& index, const std::string& text, bool points, uint64_t pinLimit) {
+      auto req = localReq(helper.getSearchEngine());
+      req->reader = index;
+      req->testForceOrdinalPoints = points;
+      if (pinLimit) req->setReadPinLimit(pinLimit);
+      req->topDocs().matchQuery("body_w", text).fields({"id", "label_s", "rank_s", "labels_ss"}).limit(count);
+      req->execute(-2);
+      EXPECT_OK(req);
+      return rows(req->getAllDocs());
+    };
+    for (std::string text : {"few", "some"}) {
+      SCOPED_TRACE(text);
+      auto mapped = query(direct, text, false, 0);
+      if (format == Format::DIRECT) {
+        ASSERT_EQ(text == "few" ? 10u : 1000u, mapped.size());
+        expected[text] = mapped;
+        continue;
+      }
+      EXPECT_EQ(expected[text], mapped);
+      for (bool headroom : {false, true}) {
+        for (bool points : {false, true}) {
+          for (uint64_t pinLimit : {(uint64_t)0, 64 * CHUNK}) {
+            SCOPED_TRACE(std::format("headroom {} points {} pins {}", headroom, points, pinLimit));
+            auto counts = cache(headroom);
+            StrictDirectory directory(source, counts, StrictWholeFiles::DENY);
+            auto cached = std::make_shared<IndexReader>(directory, snapshot);
+            EXPECT_EQ(expected[text], query(cached, text, points, pinLimit));  // Cold.
+            EXPECT_EQ(expected[text], query(cached, text, points, pinLimit));  // Warm.
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST_P(RetrievalBatchTest, OrdinalPointWindowsAreBorrowedAndRefetchedAfterEviction) {
   SKIP_UNLESS_4K_CACHE_CHUNKS();
   if (!GetParam()) GTEST_SKIP() << "checks native item reads";
@@ -5529,7 +5597,7 @@ TEST_P(RetrievalBatchTest, OrdinalPointWindowsAreBorrowedAndRefetchedAfterEvicti
     auto& oracle = direct->segments().front().postingsReader();
     const auto& field = *oracle.fieldInfo("label_s");
     OrdColReader::Points points(field, oracle.core(), oracle.maxDoc());
-    ASSERT_EQ(predicted, points.predicted());
+    ASSERT_EQ(predicted, points.hasBlockRecords());
     auto metadata = points.metadataSlice();
     std::vector<field_parts::Slice> windows;
     {

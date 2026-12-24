@@ -59,7 +59,7 @@ private:
   MonoReader endValueRanks;  // Maps each doc rank to its end value rank.
   int64_t values = 0;  // Number of values in the column.
   int64_t count = 0;  // Number of encoded entries: values, or one per doc in a DOC_ID column.
-  uint64_t valuesBytes = 0;  // Payload length, which bounds each PREDICTED block.
+  uint64_t valuesBytes = 0;  // Payload length, which bounds each PREDICTED or RUNS block.
   SegmentReadContext context;  // Reports damaged descriptors and ordinals.
   int32_t maxDoc = 0;
   uint32_t minOrdinal = 0;  // 1 unless a sparse DOC_ID column marks missing docs with 0.
@@ -81,12 +81,16 @@ private:
     return (uint32_t)ordinal;
   }
 
-  // The descriptor of PREDICTED block `block`, checked against the payload.
+  uint32_t blockSpan(uint64_t block) const {
+    return (uint32_t)std::min<uint64_t>(BLOCK_SIZE, (uint64_t)count - block * BLOCK_SIZE);
+  }
+
+  // The descriptor of PREDICTED or RUNS block `block`, checked against the payload.
   PredictedBlockInfo checkedBlock(uint64_t block) const {
     PredictedBlockInfo info;
     memcpy(&info, blockMeta + block * sizeof(PredictedBlockInfo), sizeof(info));
-    uint64_t span = std::min<uint64_t>(BLOCK_SIZE, (uint64_t)count - block * BLOCK_SIZE);
-    if (const char* reason = OrdColumnFormat::invalidBlock(info, span, valuesBytes)) [[unlikely]] invalid(reason);
+    if (const char* reason = OrdColumnFormat::invalidBlock(info, blockSpan(block), valuesBytes, runEncoded()))
+        [[unlikely]] invalid(reason);
     return info;
   }
 
@@ -113,10 +117,121 @@ private:
     return predictedOrd(checkedBlock((uint64_t)index / BLOCK_SIZE), (uint32_t)((uint64_t)index % BLOCK_SIZE));
   }
 
-  uint32_t valueAt(int64_t index) const {
-    return mode == field_parts::OrdMode::DIRECT ? directValueAt(index)
-                                              : predictedValueAt(index);
+  // One RUNS block, opened for reading. A block of one run is all `base` and
+  // has no layout to read.
+  struct RunBlock {
+    BlockRuns layout;
+    const char* residuals = nullptr;  // One per run, less base.
+    uint32_t base = 0;
+    uint32_t mask = 0;
+    uint8_t bits = 0;
+  };
+
+  RunBlock runBlock(uint64_t block) const {
+    assert(runEncoded());
+    PredictedBlockInfo info = checkedBlock(block);
+    // The block's ordinals reach at least the intercept, which then fits base.
+    uint32_t base = checkedOrd((uint64_t)info.intercept);
+    const char* payload = blocks + info.payloadOffset;
+    uint32_t span = blockSpan(block);
+    return {BlockRuns(payload, span, info.runs), payload + BlockRuns::bytes(span, info.runs), base,
+            LinearPack::mask32(info.bits), info.bits};
   }
+
+  uint32_t runOrd(const RunBlock& block, uint32_t run) const {
+    uint32_t residual = block.bits ? LinearPack::select32(block.residuals, run, block.bits, block.mask) : 0;
+    return checkedOrd((uint64_t)block.base + residual);
+  }
+
+  // Out of line: inlined, it would grow every ordAt() caller's code.
+  LUXIR_NOINLINE uint32_t runsValueAt(int64_t index) const {
+    assert(index >= 0 && index < encodedValues());
+    RunBlock block = runBlock((uint64_t)index / BLOCK_SIZE);
+    if (block.layout.size() == 1) return block.base;
+    return runOrd(block, block.layout.runAt((uint32_t)((uint64_t)index % BLOCK_SIZE)));
+  }
+
+  uint32_t valueAt(int64_t index) const {
+    if (mode == field_parts::OrdMode::DIRECT) [[likely]] return directValueAt(index);
+    return runEncoded() ? runsValueAt(index) : predictedValueAt(index);
+  }
+
+public:
+  // A position in a RUNS column: the run holding the last index sought.
+  // Seeking within that run is one compare and to the next run a few loads,
+  // so ascending reads cost about one search per run they meet; anywhere
+  // else it opens the block and searches the runs of one frame. Every run it
+  // stops at is checked to hold the index and to end inside its block, so
+  // `end` always passes the index and a walk by runs ends.
+  class RunCursor {
+    const OrdColReader* col;
+    RunBlock block;
+    int64_t blockStart = 0;
+    int64_t blockEnd = 0;
+    uint32_t run = 0;
+
+    // Stops at run r, which ends at rank `stop` of the block, for `index`.
+    LUXIR_INLINE void enter(uint32_t r, uint32_t stop, int64_t index) {
+      int64_t last = blockStart + stop;
+      if (last <= index || last > blockEnd) [[unlikely]] col->invalid("damaged ordinal run layout");
+      value = col->runOrd(block, r);
+      run = r;
+      begin = index;
+      end = last;
+    }
+
+    LUXIR_NOINLINE void seekSlow(int64_t index) {
+      assert(index >= 0 && index < col->encodedValues());
+      if (index < blockStart || index >= blockEnd) {
+        uint64_t b = (uint64_t)index / BLOCK_SIZE;
+        block = col->runBlock(b);
+        blockStart = (int64_t)(b * BLOCK_SIZE);
+        blockEnd = blockStart + col->blockSpan(b);
+      }
+      if (block.layout.size() == 1) {
+        enter(0, (uint32_t)(blockEnd - blockStart), index);
+        return;
+      }
+      uint32_t r = block.layout.runAt((uint32_t)(index - blockStart));
+      enter(r, block.layout.end(r), index);
+    }
+
+  public:
+    // Indexes [begin, end) all store `value`: the current run, from the
+    // index last sought in it.
+    int64_t begin = 0;
+    int64_t end = 0;
+    uint32_t value = 0;
+
+    explicit RunCursor(const OrdColReader& col) : col(&col) { assert(col.runEncoded()); }
+
+    LUXIR_INLINE void seek(int64_t index) {
+      if (index >= begin && index < end) [[likely]] return;
+      // Forward to the next run or the one after, inline; anything else
+      // searches.
+      if (index >= end && index < blockEnd && run + 1 < block.layout.size()) {
+        uint32_t rank = (uint32_t)(index - blockStart);
+        uint32_t r = run + 1;
+        uint32_t stop = block.layout.end(r);
+        if (stop <= rank && r + 1 < block.layout.size()) stop = block.layout.end(++r);
+        if (stop > rank) {
+          enter(r, stop, index);
+          return;
+        }
+      }
+      seekSlow(index);
+    }
+
+    LUXIR_INLINE uint32_t valueAt(int64_t index) {
+      seek(index);
+      return value;
+    }
+
+    // Moves to the run after the current one, which must exist.
+    void next() { seek(end); }
+  };
+
+private:
 
   // Point-decodes each doc `visitDocs` hands its visitor (ascending, in a
   // docid-indexed column) and keeps the docs with a value: docsOut and
@@ -146,6 +261,12 @@ private:
         if (stored > range) [[unlikely]] invalid("encoded ordinal outside the dictionary");
         keep(doc, stored + lowest);
       });
+    } else if (runEncoded()) {
+      // Out of line, to keep the direct loop's code as it is.
+      [&]() LUXIR_NOINLINE {
+        RunCursor cursor(*this);
+        visitDocs([&](int32_t doc) LUXIR_INLINE { keep(doc, cursor.valueAt(doc)); });
+      }();
     } else {
       // Ascending docs check each block's descriptor once.
       uint64_t current = UINT64_MAX;
@@ -201,7 +322,7 @@ public:
     openLayout(reader, fieldInfo);
     assert(bound && !fieldInfo.endValueRanks());
     assert(fieldInfo.docsWithField == maxDoc || indexing == field_parts::OrdIndexing::DOC_ID);
-    if (mode == field_parts::OrdMode::PREDICTED) blockMeta = bound + fieldInfo.ordColumn()->valuesBytes;
+    if (mode != field_parts::OrdMode::DIRECT) blockMeta = bound + fieldInfo.ordColumn()->valuesBytes;
   }
 
   // Raw direct view used by low-level codecs and format tests.
@@ -226,6 +347,17 @@ public:
 
   bool docIdIndexed() const noexcept {
     return indexing == field_parts::OrdIndexing::DOC_ID;
+  }
+
+  bool runEncoded() const noexcept { return mode == field_parts::OrdMode::RUNS; }
+
+  // About how many runs a RUNS column has, from its size: two bytes per run
+  // end and per frame, and at most `width` bits per run residual, so short
+  // when blocks take narrower residuals or are one run, which has no payload.
+  int64_t estimatedRuns() const noexcept {
+    assert(runEncoded());
+    int64_t frames = ceilDiv(count, (int64_t)BULK_SIZE);
+    return std::max<int64_t>(ceilDiv(count, (int64_t)BLOCK_SIZE), ((int64_t)valuesBytes - 2 * frames) * 8 / (16 + width));
   }
 
   const DocsReader& docsReader() const noexcept {
@@ -275,21 +407,35 @@ public:
     return (int32_t)valueAt(start);
   }
 
+  // Single values by index, in any order. A RUNS column reads through a
+  // cursor, so ascending indexes in one run cost one search.
   class PointOrds {
     const OrdColReader& col;
+    std::optional<RunCursor> cursor;
 
   public:
-    explicit PointOrds(const OrdColReader& col) : col(col) {}
+    explicit PointOrds(const OrdColReader& col) : col(col) {
+      if (col.runEncoded()) cursor.emplace(col);
+    }
 
-    int32_t valueAt(int64_t index) const {
-      return (int32_t)col.valueAt(index);
+    LUXIR_INLINE int32_t valueAt(int64_t index) {
+      return (int32_t)(cursor ? cursor->valueAt(index) : col.valueAt(index));
+    }
+
+    // ordAt(doc) for a single-valued column.
+    LUXIR_INLINE int32_t ordAt(int32_t doc) {
+      if (!cursor || !col.docIdIndexed()) return col.ordAt(doc);
+      assert(doc >= 0 && doc < col.maxDoc);
+      return valueAt(doc);
     }
 
     template<field_parts::OrdMode Mode>
-    int32_t valueAt(int64_t index) const {
+    int32_t valueAt(int64_t index) {
       uint32_t ord;
       if constexpr (Mode == field_parts::OrdMode::DIRECT) {
         ord = col.directValueAt(index);
+      } else if constexpr (Mode == field_parts::OrdMode::RUNS) {
+        ord = cursor->valueAt(index);
       } else {
         static_assert(Mode == field_parts::OrdMode::PREDICTED);
         ord = col.predictedValueAt(index);
@@ -316,6 +462,7 @@ public:
       if (highest > ordinalRange) [[unlikely]] invalid("encoded ordinal outside the dictionary");
       return;
     }
+    if (runEncoded()) return unpackRuns(start, n, out);
     uint64_t block = (uint64_t)start / BLOCK_SIZE;
     uint32_t rankInBlock = (uint32_t)((uint64_t)start % BLOCK_SIZE);
     PredictedBlockInfo info = checkedBlock(block);
@@ -333,6 +480,21 @@ public:
       out[i] = (uint32_t)value;
     }
     if (highest > ordinalRange) [[unlikely]] invalid("encoded ordinal outside the dictionary");
+  }
+
+  // unpack() of a RUNS column, out of line: frames fill by runs, and never
+  // cross a block (BLOCK_SIZE is a multiple of BULK_SIZE).
+  LUXIR_NOINLINE void unpackRuns(int64_t start, uint32_t n, uint32_t* out) const {
+    if (n == 0) return;
+    RunBlock block = runBlock((uint64_t)start / BLOCK_SIZE);
+    if (block.layout.size() == 1) {
+      std::fill_n(out, n, block.base);
+      return;
+    }
+    uint32_t rank = (uint32_t)((uint64_t)start % BLOCK_SIZE);
+    block.layout.forEach(rank, rank + n, [&](uint32_t run, uint32_t from, uint32_t to) {
+      std::fill(out + (from - rank), out + (to - rank), runOrd(block, run));
+    });
   }
 
   // presentOrds over ascending `docs`.
@@ -516,6 +678,11 @@ public:
         }
       }
     }
+    if (reader.runEncoded()) {
+      PointOrds ords(reader);
+      visit([&](int32_t doc) { return ords.ordAt(doc); });
+      return;
+    }
     visit([&](int32_t doc) { return reader.ordAt(doc); });
   }
 
@@ -533,6 +700,7 @@ class OrdColReader::Points {
   uint32_t ordinalRange; // Inclusive upper bound after subtracting minOrdinal.
   uint8_t width;
   bool dense;
+  bool runs; // RUNS: a block's residuals are per run (OrdColumnFormat::residualAt).
 
   [[noreturn]] void invalid(std::string_view reason) const {
     context.invalid(reason, "ordinal column");
@@ -570,6 +738,7 @@ public:
   class Projection;
   class DirectValues;
   class ArrayPrediction;
+  class BlockOrds;
 
   struct Value {
     LinearPack::Window window;
@@ -586,7 +755,7 @@ public:
       : values(column.values()), count(field_parts::OrdColumn::encodedCount(column.indexing, maxDoc, numValues)),
         context(context), minOrdinal(field_parts::OrdColumn::minOrdinal(column.indexing, docsWithField == maxDoc)),
         ordinalRange(numTerms ? numTerms - minOrdinal : 0), width(OrdColumnFormat::directWidth(numTerms, minOrdinal)),
-        dense(docsWithField == maxDoc) {
+        dense(docsWithField == maxDoc), runs(column.mode == field_parts::OrdMode::RUNS) {
     if (count && minOrdinal && !numTerms) [[unlikely]] invalid("ordinal column has no terms");
     metadata = field_parts::ordBlockMetadata(column, count);
   }
@@ -598,7 +767,9 @@ public:
 
   bool allDocsPresent() const { return dense; }
   bool positiveEntries() const { return minOrdinal != 0; }
-  bool predicted() const { return metadata.has_value(); }
+  // Whether blocks have descriptors: a PREDICTED or RUNS column. `runs` says
+  // which; code past the shared decoders must not assume PREDICTED.
+  bool hasBlockRecords() const { return metadata.has_value(); }
 
   Value directWindow(int64_t index) const {
     if (width && count > (UINT64_MAX - 7) / width) [[unlikely]] invalid("packed bit extent overflows");
@@ -607,7 +778,7 @@ public:
   }
 
   Value directWindow(uint64_t first, uint64_t end) const {
-    if (predicted() || first >= end || end > count ||
+    if (hasBlockRecords() || first >= end || end > count ||
         (width && count > (UINT64_MAX - 7) / width)) [[unlikely]] {
       invalid("invalid DIRECT ordinal window");
     }
@@ -637,6 +808,7 @@ public:
     friend class Cursor;
     friend class Projection;
     friend class ArrayPrediction;
+    friend class BlockOrds;
     PredictedBlockInfo info;
     uint64_t number = UINT64_MAX; // Sentinel for an unbound cursor only.
     uint32_t bitsMask;
@@ -652,9 +824,12 @@ public:
     const CheckedBlock* previous() const { return number == UINT64_MAX ? nullptr : this; }
   };
 
+  uint32_t blockSpan(uint64_t block) const {
+    return (uint32_t)std::min<uint64_t>(BLOCK_SIZE, count - block * BLOCK_SIZE);
+  }
+
   uint64_t predictionEnd(const CheckedBlock& block) const {
-    uint64_t span = std::min<uint64_t>(BLOCK_SIZE, count - block.number * BLOCK_SIZE);
-    return block.info.payloadOffset + LinearPack::packedByteSize(span, block.info.bits);
+    return block.info.payloadOffset + OrdColumnFormat::blockBytes(block.info, blockSpan(block.number));
   }
 
   CheckedBlock decodeRecordBounds(uint64_t block, ReadView record) const {
@@ -664,8 +839,9 @@ public:
     }
     PredictedBlockInfo info;
     memcpy(&info, record.data(), sizeof(info));
-    uint64_t span = std::min<uint64_t>(BLOCK_SIZE, count - block * BLOCK_SIZE);
-    if (const char* reason = OrdColumnFormat::invalidBlock(info, span, values.bytes)) [[unlikely]] invalid(reason);
+    if (const char* reason = OrdColumnFormat::invalidBlock(info, blockSpan(block), values.bytes, runs)) [[unlikely]] {
+      invalid(reason);
+    }
     return CheckedBlock(info, block);
   }
 
@@ -707,23 +883,32 @@ public:
   };
 
   Predictions bindMetadata(ReadView view) const {
-    if (!predicted() || view.size() != metadata.bytes || !view.data()) [[unlikely]] {
+    if (!hasBlockRecords() || view.size() != metadata.bytes || !view.data()) [[unlikely]] {
       invalid("prediction table view does not match its extent");
     }
     return Predictions(*this, view.data());
   }
 
+  // Only the layout of a RUNS block says which residual a rank has, so its
+  // window is the whole block (about 2.5 KB at MIN_AVERAGE_RUN).
+  Value runWindow(uint32_t span, const CheckedBlock& block) const {
+    uint64_t bytes = block.info.bits ? OrdColumnFormat::blockBytes(block.info, span) : 0;
+    return {{0, span, 0, bytes, 0, 0}, values.subSlice(block.info.payloadOffset, bytes)};
+  }
+
   Value residualWindow(uint32_t rank, const CheckedBlock& block) const {
-    uint64_t span = std::min<uint64_t>(BLOCK_SIZE, count - block.number * BLOCK_SIZE);
+    uint32_t span = blockSpan(block.number);
     if (rank >= span) [[unlikely]] invalid("encoded index outside the prediction block");
+    if (runs) return runWindow(span, block);
     auto window = pointWindow(span, rank, block.info.bits);
     return {window, values.subSlice(block.info.payloadOffset + window.offset, window.bytes)};
   }
 
   Value residualWindow(uint64_t first, uint64_t end, const CheckedBlock& block) const {
     uint64_t base = block.number * BLOCK_SIZE;
-    uint64_t span = std::min<uint64_t>(BLOCK_SIZE, count - base);
+    uint32_t span = blockSpan(block.number);
     if (first < base || first >= end || end - base > span) [[unlikely]] invalid("invalid residual window");
+    if (runs) return runWindow(span, block);
     auto window = LinearPack::window(span, first - base, end - base, block.info.bits);
     return {window, values.subSlice(block.info.payloadOffset + window.offset, window.bytes)};
   }
@@ -731,6 +916,26 @@ public:
   int32_t directOrd(int64_t index, const LinearPack::PackedView& view) const {
     return checkedDirectOrd(view.select64(index));
   }
+
+  // The ordinals of a block's residual window by rank in the block, over the
+  // window's bytes.
+  class BlockOrds {
+    const Points& points;
+    const CheckedBlock& block;
+    LinearPack::PackedView packed;
+    const char* payload;
+
+  public:
+    BlockOrds(const Points& points, const CheckedBlock& block, const LinearPack::Window& window, ReadView bytes)
+        : points(points), block(block), packed(window.bind(bytes)), payload(bytes.data()) {}
+
+    int32_t ordAt(uint32_t rank) const {
+      uint32_t residual = points.runs
+          ? OrdColumnFormat::residualAt(block.info, payload, points.blockSpan(block.number), rank, block.bitsMask)
+          : (uint32_t)packed.select64(rank);
+      return points.predictedOrd(rank, block, residual);
+    }
+  };
 
   static int32_t checkSelectedOrd(uint64_t ordinal, uint32_t minimum, uint32_t range, auto&& invalid) {
     if (!OrdColumnFormat::ordInRange(ordinal, minimum, range)) [[unlikely]] invalid();
@@ -753,7 +958,7 @@ class OrdColReader::Points::DirectValues {
 public:
   DirectValues(const Points& points, ReadView payload)
       : points(points), payload(payload), mask(LinearPack::mask32(points.width)) {
-    if (points.predicted() || !points.positiveEntries() || points.count > INT64_MAX ||
+    if (points.hasBlockRecords() || !points.positiveEntries() || points.count > INT64_MAX ||
         payload.size() != points.values.bytes ||
         (points.width && (points.count > (UINT64_MAX - 7) / points.width ||
                           (points.count * points.width + 7) / 8 > payload.size()))) [[unlikely]] {
@@ -791,7 +996,7 @@ public:
 
   Projection(const Points& points, ReadView payload)
       : Projection(points, payload, LinearPack::mask32(points.width)) {
-    if (points.predicted()) [[unlikely]] points.invalid("direct projection requires a direct column");
+    if (points.hasBlockRecords()) [[unlikely]] points.invalid("direct projection requires a direct column");
   }
 
   [[gnu::always_inline]] int32_t ordAt(uint32_t index) const {
@@ -812,8 +1017,8 @@ public:
     table.seek(current, index / BLOCK_SIZE);
     uint32_t rank = index % BLOCK_SIZE;
     const auto& info = current.record();
-    uint32_t residual = info.bits
-        ? LinearPack::select32(payload.data() + info.payloadOffset, rank, info.bits, current.mask()) : 0;
+    uint32_t residual = OrdColumnFormat::residualAt(info, payload.data() + info.payloadOffset,
+                                                    points.blockSpan(current.block()), rank, current.mask());
     return points.predictedOrd(rank, current, residual);
   }
 };

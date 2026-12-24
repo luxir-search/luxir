@@ -1199,9 +1199,9 @@ TEST_F(OrdColFormatTest, pointWindowsMatchWholeColumn) {
       OrdColReader::Points points(field, core, postings.maxDoc());
       EXPECT_FALSE(points.allDocsPresent());
       EXPECT_TRUE(points.positiveEntries());
-      EXPECT_EQ(format == Format::PREDICTED, points.predicted());
+      EXPECT_EQ(format == Format::PREDICTED, points.hasBlockRecords());
       auto docFor = [](int64_t index) { return (int32_t)index * 3 + 1; };
-      if (points.predicted()) {
+      if (points.hasBlockRecords()) {
         auto metadata = core.slice(points.metadataSlice(), PartKind::COLUMN_INDEX);
         auto predictions = points.bindMetadata(metadata);
         EXPECT_THROW(points.bindMetadata(metadata.first(metadata.size() - 1)), SegmentCorruptError);
@@ -1327,6 +1327,99 @@ TEST_F(OrdColFormatTest, rejectsDamagedOrdinalPoints) {
   EXPECT_THROW(direct.directOrd(0, window.bind(ReadView(bytes.data(), 1))), SegmentCorruptError);
 }
 
+// Damage to a RUNS block: its descriptor, its run layout and its run
+// ordinals. No read may return an ordinal outside the dictionary, leave the
+// block, or walk runs without advancing.
+TEST_F(OrdColFormatTest, damagedRunBlocksFailEveryRead) {
+  using Record = OrdColumnFormat::PredictedBlockInfo;
+  OrdFormatGuard guard(OrdColWriter::FormatOverride::RUNS);
+  TestIndex index;
+  TestField field(index, "tag_s");
+  field.startIndexing();
+  for (int32_t doc = 0; doc < 300; doc++) field.add(doc, ordinalTerm(doc / 60));
+  index.flush();
+  auto info = readDurableIndexInfo(index.dir);
+  SegmentCore core(index.dir, info->segments[0].seg_id, info->segments[0].creator_epoch);
+  auto& postings = core.rootReader();
+  const auto& record = *postings.fieldInfo("tag_s");
+  ASSERT_EQ(field_parts::OrdMode::RUNS, record.ordColumn()->mode);
+  uint64_t payloadBytes = record.ordColumn()->valuesBytes;
+  auto* descriptor = const_cast<char*>(core.slice(record.ordBlockMetadata(postings.maxDoc()), PartKind::COLUMN_INDEX).data());
+  auto* payload = const_cast<char*>(core.slice(record.ordColumn()->values(), PartKind::COLUMN).data());
+  Record saved;
+  std::memcpy(&saved, descriptor, sizeof(saved));
+  ASSERT_EQ(5, saved.runs);
+  ASSERT_EQ(3, saved.bits);
+  std::string savedPayload(payload, payloadBytes);
+
+  OrdColReader reader(postings, record);
+  std::vector<int32_t> docs(300), docsOut(300), ordsOut(300);
+  std::iota(docs.begin(), docs.end(), 0);
+  auto walk = [&] {
+    OrdColReader::RunCursor cursor(reader);
+    int64_t runs = 1;
+    for (cursor.seek(0); cursor.end < 300; cursor.next()) ASSERT_LE(++runs, 300);
+  };
+  auto restore = [&] {
+    std::memcpy(descriptor, &saved, sizeof(saved));
+    std::memcpy(payload, savedPayload.data(), payloadBytes);
+  };
+  auto rejectsAll = [&] {
+    EXPECT_THROW(reader.ordAt(299), SegmentCorruptError);
+    OrdColReader::PointOrds points(reader);
+    EXPECT_THROW(points.ordAt(299), SegmentCorruptError);
+    OrdColReader::BulkOrds bulk(reader);
+    EXPECT_THROW(bulk.valueAt(299), SegmentCorruptError);
+    EXPECT_THROW(reader.presentOrdsAt(docs, docsOut.data(), ordsOut.data()), SegmentCorruptError);
+    EXPECT_THROW(walk(), SegmentCorruptError);
+  };
+  EXPECT_NO_THROW(walk());
+
+  auto damaged = [&](auto&& edit) {
+    Record out = saved;
+    edit(out);
+    return out;
+  };
+  for (const Record& bad : {
+           damaged([](Record& r) { r.runs = 0; }), damaged([](Record& r) { r.runs = 301; }),
+           damaged([](Record& r) { r.runs = 1; }), damaged([](Record& r) { r.bits = 0; }),
+           damaged([](Record& r) { r.runs = 200; }),  // Its layout overruns the payload.
+           damaged([](Record& r) { r.bits = 33; }), damaged([](Record& r) { r.scaledSlope = 1; }),
+           damaged([&](Record& r) { r.payloadOffset = payloadBytes + 1; }),
+           damaged([](Record& r) { r.intercept = 6; }),
+           damaged([](Record& r) { r.intercept = (1ll << 32) + 1; })}) {
+    std::memcpy(descriptor, &bad, sizeof(bad));
+    rejectsAll();
+    restore();
+  }
+  std::memset(payload + BlockRuns::bytes(300, saved.runs), 0xff, 2);  // Every run decodes ordinal 8.
+  rejectsAll();
+  restore();
+
+  // Any bytes in the layout: reads stay in the dictionary or throw, and a walk ends.
+  size_t layoutBytes = BlockRuns::bytes(300, saved.runs);
+  for (size_t at = 0; at < layoutBytes; at++) {
+    for (char byte : {(char)0, (char)1, (char)0x7f, (char)0xff}) {
+      payload[at] = byte;
+      for (int32_t doc : docs) {
+        int32_t ord = reader.ordAt(doc);
+        ASSERT_TRUE(ord >= 1 && ord <= 5);
+      }
+      try {
+        walk();
+        OrdColReader::PointOrds points(reader);
+        for (int32_t doc : docs) points.ordAt(doc);
+      } catch (const SegmentCorruptError&) {
+      }
+      uint32_t frame[OrdColReader::BULK_SIZE + 1];
+      frame[OrdColReader::BULK_SIZE] = 0xabcdef;
+      reader.unpack(128, OrdColReader::BULK_SIZE, frame);
+      ASSERT_EQ(0xabcdefu, frame[OrdColReader::BULK_SIZE]);
+      restore();
+    }
+  }
+}
+
 // Damaged `_s` ord column bytes fail each OrdColReader read, point and bulk,
 // rather than reading outside the column or yielding an ordinal outside the
 // dictionary: 5 terms take 3 bits, stored less one, so DIRECT bits can
@@ -1443,6 +1536,7 @@ TEST_F(OrdColFormatTest, sharedBlockChecksBoundDescriptorsAndOrdinals) {
   EXPECT_TRUE(invalid({0, 1, 0, 3}, 4096, 1535));
   EXPECT_TRUE(invalid({1, 1, 0, 3}, 4096, 1536));
   EXPECT_FALSE(invalid({2, 1, 0, 3}, 5, 4));  // A tail block of 5 values takes 2 bytes.
+  EXPECT_TRUE(invalid({0, 1, 0, 3, 0, 1}, 4096, 1536));  // A run count outside a RUNS column.
 
   EXPECT_TRUE(OrdColumnFormat::ordInRange(1, 1, 4));
   EXPECT_TRUE(OrdColumnFormat::ordInRange(5, 1, 4));
