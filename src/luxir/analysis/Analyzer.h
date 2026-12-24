@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include "luxir/util/luxir_util.h"
 #include "luxir/analysis/CharFilter.h"
 
@@ -88,6 +89,9 @@ struct WordClassification {
 // the token's input word; a filter calls it directly to classify other bytes,
 // such as the token.text it rewrote.
 WordClassification classifyWord(std::string_view word);
+
+// The number of code points, or nullopt when the bytes are not valid UTF-8.
+std::optional<size_t> codePointCount(std::string_view text);
 
 class Token {
 public:
@@ -453,8 +457,33 @@ class TokenChain;
 // This policy applies only while compiling the shared stop-word sets.
 enum class InvalidStopWords { REJECT, WARN_AND_DROP };
 
+// What a filter that ends a chain makes of the terms of the chain before it.
+// A text variant with such a chain can answer queries on a representation
+// that has the chain without the filter (see QueryBuilder::derivedVariant),
+// so a filter declares only what holds for every input.
+struct DerivedTerms {
+  enum class Kind : uint8_t {
+    NONE,
+    // Every source term gives each of its leading minGram to maxGram code
+    // points as a term (fewer when it is shorter), and every emitted term with
+    // a length in that range is such a prefix. A byte outside a well-formed
+    // UTF-8 sequence counts as one code point. 1 <= minGram <= maxGram.
+    PREFIXES,
+    // Source terms at adjacent positions of one value give the term
+    // first + separator + second, and every emitted term joins two or more
+    // source terms or fillers in this way. No single source term is emitted.
+    PAIRS,
+  };
+  Kind kind = Kind::NONE;
+  int32_t minGram = 0;
+  int32_t maxGram = 0;
+  std::string separator;
+  std::string filler;  // PAIRS: stands in for a position without a term; empty when nothing does
+};
+
 class TokenFilterFactory : public TokenStreamFactory {
 public:
+  DerivedTerms derived;
   // True when normalizeTerm applies this filter's transformation. Only these
   // filters may appear in STRING normalizers; stemmers are analysis-only.
   bool normalizing = false;
@@ -576,6 +605,15 @@ public:
   const bool fusedLowercase;
   const bool stateful;  // some stage buffers state across tokens: chains reset() per value
   const bool tokenLocal;  // all stages opt in and the chain has no char filters
+  // No stage puts two tokens at one position (each is tokenLocal). Char filters
+  // do not matter here.
+  const bool onePerPosition;
+  // `canonical` of this chain without its last filter, when that filter
+  // declares DerivedTerms; empty otherwise.
+  const std::string baseCanonical;
+
+  // Null unless the last filter declares DerivedTerms.
+  const DerivedTerms* derived() const { return baseCanonical.empty() ? nullptr : &filters.back()->derived; }
 
   // An absent tokenizer means "whitespace".  Throws std::invalid_argument with a
   // teaching message for an unknown or unnamed component or a parameter it
@@ -600,7 +638,7 @@ private:
   Analyzer(std::unique_ptr<const TokenizerFactory> tok,
            std::vector<std::unique_ptr<const TokenFilterFactory>> fs,
            std::vector<std::unique_ptr<const CharFilterFactory>> cs, std::string canonical,
-           std::string presetName);
+           std::string presetName, std::string baseCanonical);
 };
 
 } // end namespace

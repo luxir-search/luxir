@@ -21,11 +21,15 @@ namespace luxir {
 // set depends only on the segment, so filter keys stay segment-stable.
 class PrefixQuery final : public MultiTermQuery, public TermPredicate {
   std::string_view prefix;
+  // Matches and scores the same documents without scanning the dictionary
+  // (one term of a variant that indexes prefixes). It only executes: the
+  // query keeps its own identity, filter key and pruning proof.
+  Query* equivalent;
 
 public:
   PrefixQuery(std::string_view field, std::string_view prefix,
-              int32_t maxExpansions = 0)
-    : MultiTermQuery(QueryKind::PREFIX, field, maxExpansions), prefix(prefix) {}
+              int32_t maxExpansions = 0, Query* equivalent = nullptr)
+    : MultiTermQuery(QueryKind::PREFIX, field, maxExpansions), prefix(prefix), equivalent(equivalent) {}
 
   bool equalsSameKind(const Query& other) const override {
     const auto& rhs = static_cast<const PrefixQuery&>(other);
@@ -61,6 +65,14 @@ public:
     return FilterKeyScope::SEGMENT_STABLE;
   }
 
+  void validateLogicalImpl(PlanningContext& context, float multiplier) const override {
+    MultiTermQuery::validateLogicalImpl(context, multiplier);
+    if (equivalent) equivalent->validateLogical(context, multiplier);
+  }
+
+  void declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
+                    float multiplier) const override;
+  Query::Weight* createWeight(Context& context, int32_t flags, float multiplier = 1.0f) override;
   FilteredTermsEnum* createFilteredEnum(MemPool& pool, TermsEnum& te) override;
   bool scansDictionary() const override { return true; }
 

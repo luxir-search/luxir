@@ -361,7 +361,10 @@ matches documents with at least one indexed term for the field.
 | `case_insensitive` | After normalization, also match other simple Unicode case forms. Default `false`. |
 | `max_expansions` | Unset or `0`: every term with the prefix. Any positive `N` (no upper bound): in each segment, only the `N` terms with the highest document frequency (ties keep the lower term). |
 
-A short prefix over a large dictionary can expand to hundreds of thousands of
+A text field can have a [variant that indexes word
+prefixes](schema.md#variants-that-speed-up-prefixes-and-phrases); a prefix
+query then reads one term. Otherwise,
+a short prefix over a large dictionary can expand to hundreds of thousands of
 terms, and an unscored or exactly counted request then reads every one of their
 postings lists. `max_expansions` bounds the selected postings lists, while
 selection still scans every matching term. The terms are chosen per segment,

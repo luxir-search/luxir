@@ -365,6 +365,68 @@ private:
     return terms;
   }
 
+  // The variant of a TEXT target that indexes `kind` terms derived from the
+  // target's own analysis, passes `accepts`, and holds every searched document.
+  // Empty when there is none. The two must index the same text, so an output
+  // of a plugin type, which holds what the type made of it, is neither.
+  template <class Accepts>
+  std::string_view derivedVariant(const ResolvedFieldHandle& target, DerivedTerms::Kind kind,
+                                  Accepts accepts) {
+    if (!target.owner || target.fieldType->type() != FieldType::TEXT || target.fieldType->isPluginOutput()
+        || !fields.covers(target.physicalName)) return {};
+    const auto& base = *((TextFieldType*)target.fieldType)->analyzer_;
+    for (const auto& [label, type] : target.owner->variants) {
+      if (type.get() == target.fieldType || type->type() != FieldType::TEXT || type->isPluginOutput()
+          || !type->indexed()) continue;
+      const auto& analyzer = *((TextFieldType*)type.get())->analyzer_;
+      const auto* derived = analyzer.derived();
+      if (!derived || derived->kind != kind || analyzer.baseCanonical != base.canonical || !accepts(*derived)) continue;
+      std::string physicalName = target.logicalName + "__" + label;
+      if (fields.covers(physicalName)) return poolCopy(physicalName);
+    }
+    return {};
+  }
+
+  // A normalized prefix as the one variant term that stands for it, or null.
+  Query* prefixTerm(const ResolvedFieldHandle& target, std::string_view prefix) {
+    // A longer prefix can end inside the part of a long term that its hashed
+    // or truncated form drops.
+    if (prefix.empty() || prefix.size() > PackedTerm::HASH128_PREFIX_LEN - 3) return nullptr;
+    // Grams count code points, so the bytes must be whole ones.
+    auto length = codePointCount(prefix);
+    if (!length) return nullptr;
+    auto variant = derivedVariant(target, DerivedTerms::Kind::PREFIXES, [&](const DerivedTerms& derived) {
+      return *length >= (size_t)derived.minGram && *length <= (size_t)derived.maxGram;
+    });
+    if (variant.empty()) return nullptr;
+    fields.note(std::format("prefix: {} -> {}", target.physicalName, variant));
+    Query* term = pool.make<TermQuery>(variant, prefix);
+    return pool.make<ConstantScoreQuery>(term, Query::ScoreProfile::automatic(1.0f));
+  }
+
+  // Two adjacent terms as the one variant term that joins them, or null. It
+  // matches the same documents but has other statistics, so it cannot score
+  // for the phrase. Terms are fitted.
+  Query* pairTerm(const ResolvedFieldHandle& target, std::span<const std::string_view> terms,
+                  std::span<const int32_t> positions) {
+    if (terms.size() != 2 || positions[1] != 1) return nullptr;
+    // With two terms at one position, a filter that joins neighbors in token
+    // order misses pairs that the positions match.
+    if (!((TextFieldType*)target.fieldType)->analyzer_->onePerPosition) return nullptr;
+    std::string pair;
+    auto variant = derivedVariant(target, DerivedTerms::Kind::PAIRS, [&](const DerivedTerms& derived) {
+      if (!derived.filler.empty() && std::ranges::contains(terms, std::string_view(derived.filler))) return false;
+      pair = std::format("{}{}{}", terms[0], derived.separator, terms[1]);
+      // A term at the length limit may stand for a longer one, and a second
+      // place to split the pair makes it the pair of other terms too.
+      return !derived.separator.empty() && !PackedTerm::mayBeFitted(pair)
+          && pair.find(derived.separator) == terms[0].size()
+          && pair.rfind(derived.separator) == terms[0].size();
+    });
+    if (variant.empty()) return nullptr;
+    return pool.make<TermQuery>(variant, poolCopy(pair));
+  }
+
   // Collapse a term list into the right query type:
   //   0 terms -> match nothing (a phrase with no terms cannot match, and
   //              PhraseQuery itself requires >= 2 terms)
@@ -430,7 +492,8 @@ private:
       stored.emplace(type, poolCopy(target.logicalName), poolCopy(source.storedResource_),
                      buildPhraseConjunction(field, termSpan));
     }
-    Query* phrase = pool.make<PhraseQuery>(field, termSpan, positionSpan, slop, stored);
+    Query* unscored = slop == 0 && !stored ? pairTerm(target, terms, positions) : nullptr;
+    Query* phrase = pool.make<PhraseQuery>(field, termSpan, positionSpan, slop, stored, unscored);
     if (boost == 1.0f) return phrase;
     return pool.make<BoostQuery>(phrase, boost);
   }
@@ -655,7 +718,9 @@ public:
       return makeCaseInsensitiveTerm(AutomatonQuery::Kind::PREFIX, target, field,
                                      prefix, 1.0f, maxExpansions);
     }
-    return pool.make<PrefixQuery>(field, PackedTerm::fitPrefix(fieldType.longTerms, prefix), maxExpansions);
+    Query* equivalent = maxExpansions == 0 ? prefixTerm(target, prefix) : nullptr;
+    return pool.make<PrefixQuery>(field, PackedTerm::fitPrefix(fieldType.longTerms, prefix), maxExpansions,
+                                  equivalent);
   }
 
   // With `caseInsensitive`, literals (after field folding) and, for regex,

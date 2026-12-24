@@ -46,6 +46,10 @@ private:
   // expanded last slot); empty for a plain phrase. When set, slot i matches
   // any term in slotTerms[i] and terms[i] is slotTerms[i][0].
   std::span<const std::span<const std::string_view>> slotTerms;
+  // When set, a TermQuery that runs in place of this query where no score is
+  // read: it matches the same documents. It only executes: the query keeps its
+  // own identity, filter key, pruning proof and visitor view.
+  Query* unscored = nullptr;
 
 public:
   bool recoverableAsPredicate() const noexcept override { return true; }
@@ -333,9 +337,9 @@ public:
 
   PhraseQuery(std::string_view field, std::span<std::string_view> terms,
               std::span<const int32_t> positions, int32_t slop = 0,
-              std::optional<StoredSource> storedSource = std::nullopt)
+              std::optional<StoredSource> storedSource = std::nullopt, Query* unscored = nullptr)
       : Query(QueryKind::PHRASE), field(field), terms(terms),
-        positions(positions), slop(slop), storedSource(storedSource) {
+        positions(positions), slop(slop), storedSource(storedSource), unscored(unscored) {
     assert(terms.size() == positions.size());
     assert(terms.size() >= 2);
     assert(slop >= 0);
@@ -480,11 +484,12 @@ public:
   void validateLogicalImpl(PlanningContext& context, float multiplier) const override {
     Query::validateLogicalImpl(context, multiplier);
     if (storedSource) storedSource->conjunction.validateLogical(context, multiplier);
+    if (unscored) unscored->validateLogical(context, multiplier);
   }
 
   void declareReads(ReadDeclarer&, PlanningContext&, int32_t, float) const override;
 
-  Weight* createWeight(Context& context, int32_t flags,
+  Query::Weight* createWeight(Context& context, int32_t flags,
                        float multiplier = 1.0f) override;
 
   void visitImpl(QueryVisitor& visitor, Context& context, float boost) const override;

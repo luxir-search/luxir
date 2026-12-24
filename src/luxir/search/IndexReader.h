@@ -19,6 +19,7 @@
 #include "DocSet.h"
 #include "LiveDocsMemory.h"
 #include "Similarity.h"
+#include "luxir/api/luxir_index.hpp"
 #include "luxir/index/AuxInfo.h"
 #include "luxir/reader/AuxReader.h"
 #include "luxir/reader/OverlayKinds.h"
@@ -267,6 +268,7 @@ public:
       int32_t  max_doc;         // Number of documents in this segment, deleted ones included
       int32_t  live_docs;       // Number of live documents in this segment
       IndexSortPtr sort{};      // the index sort its documents are in; null for none
+      api::SchemaVersion schema{};  // no document in it was indexed under an older one
     };
 
     const SegmentInfo segInfo;    // metadata read from the index info file about the segment
@@ -635,6 +637,18 @@ public:
   const std::shared_ptr<Schema>& schema() const noexcept {
     assert(snapshot->schema);
     return snapshot->schema;
+  }
+
+  // A lower bound for the schemas the live documents were indexed under, or
+  // nullopt without live documents. A merged segment keeps the oldest version
+  // of its sources, even when the documents that had it are gone. A
+  // representation introduced later may be missing from some documents.
+  std::optional<api::SchemaVersion> oldestSchema() const noexcept {
+    std::optional<api::SchemaVersion> oldest;
+    for (const auto& seg : space->segs) {
+      if (seg.segInfo.live_docs > 0) oldest = oldest ? std::min(*oldest, seg.segInfo.schema) : seg.segInfo.schema;
+    }
+    return oldest;
   }
 
   // The time in microseconds when this version of the index was committed.  Guaranteed to be strictly increasing

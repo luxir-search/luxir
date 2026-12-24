@@ -17,6 +17,7 @@
 #include "ExampleSearch.h"
 #include "ExampleQuery.h"
 #include "ExampleValueFunction.h"
+#include "VariantFilters.h"
 #include "luxir/plugin/Registries.h"
 #include "luxir/reader/ReaderErrors.h"
 #include "luxir/store/OutputStream.h"
@@ -335,6 +336,27 @@ public:
   }
 };
 
+// For a text field: the part of each value after an '@', whole and as leading
+// grams. A value without one is malformed.
+class SiteType final : public PluginFieldType {
+public:
+  SiteType() {
+    outputs = {{"site", R"({"type": "text", "analyzer": {"tokenizer": "whitespace"}})", OutputAccess::PUBLIC, true},
+               {"site_grams", R"({"type": "text", "analyzer": {"tokenizer": "whitespace", "filters": ["example_prefixes"]}})",
+                OutputAccess::PUBLIC, true}};
+  }
+
+  void index(const api::Val& value, OutputSink& sink) const override {
+    const auto* text = std::get_if<std::string_view>(&value.kind);
+    auto at = text ? text->find('@') : std::string_view::npos;
+    if (at == std::string_view::npos) throw std::invalid_argument("expected an address");
+    for (size_t output : {0, 1}) sink.add(output, text->substr(at + 1));
+  }
+
+  std::string canonicalParams() const override { return "{}"; }
+  uint32_t version() const override { return 1; }
+};
+
 // For a string field: the length of each value, as an explicit output a
 // field's defaults.sort can name.
 class LengthType final : public PluginFieldType {
@@ -470,6 +492,8 @@ public:
       return std::unique_ptr<const CharFilterFactory>(std::move(factory));
     });
 
+    registerVariantFilters(r);
+
     api::AnalyzerComponent whitespace, stripX, lowercase, reverse;
     whitespace.name = "whitespace";
     stripX.name = "strip_x";
@@ -536,6 +560,10 @@ public:
     });
     r.fieldTypes.add("example_length", [](const FieldTypeContext&) -> std::unique_ptr<const PluginFieldType> {
       return std::make_unique<LengthType>();
+    });
+
+    r.fieldTypes.add("example_site", [](const FieldTypeContext&) -> std::unique_ptr<const PluginFieldType> {
+      return std::make_unique<SiteType>();
     });
 
     // abs_diff(field, center): a sort key with a pruner and seed windows;

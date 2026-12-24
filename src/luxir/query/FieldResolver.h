@@ -19,6 +19,8 @@
 
 namespace luxir {
 
+class IndexReader;
+
 // Which fields the field: syntax of the string dialects can reach.
 //
 // Indexed term fields.  FREE_TEXT controls bare expansion; fields without it
@@ -54,6 +56,7 @@ class FieldResolver {
   std::map<std::string, Memos, std::less<>> scopedFields;
   Memos* current = nullptr;
   std::string_view viewPath;
+  const IndexReader* reader = nullptr;  // the searched view; null when parsing has none
   boost::unordered_flat_map<FieldType*, std::unique_ptr<TokenChain>> chains;
   boost::unordered_flat_map<const Analyzer*, std::unique_ptr<TokenChain>> analyzerChains;
 
@@ -138,6 +141,10 @@ public:
         + " names nested path '" + path.physicalName
         + "'; the operation must run in that view through Domain 'to'");
   }
+
+  // Every searched document was indexed with this representation. False when
+  // no reader is known. A variant added later is missing from older documents.
+  bool covers(std::string_view physicalName) const;
 
   // Adds a line to ?explain=resolved (a no-op outside explain), e.g. what a
   // plugin query resolved its parameters to. Repeats are dropped.

@@ -120,7 +120,8 @@ public:
   // SchemaDef.index_sort: the order merges write their documents in (see
   // SegmentMerger). Null keeps arrival order.
   IndexSortPtr indexSort;
-  // Introduction generations for declared concrete and template representations.
+  // Introduction generations for declared concrete and template representations,
+  // and for names that a template serves again after a declaration hid it.
   std::map<std::string, api::SchemaVersion, std::less<>> introducedGen;
   // SchemaDef.id_mode: what a document without an id does.
   api::SchemaDef::IdMode idMode = api::SchemaDef::IdMode::ALLOW_MISSING;
@@ -157,6 +158,7 @@ private:
 
   // Leaves a plugin field without its type: no outputs, and its values fail.
   void disablePluginField(std::string_view name, std::string reason);
+  void inheritFromHiddenTemplates(const Schema& previous);
   RootField findComponent(std::string_view name) const;
   RootField findRoot(std::string_view root) const;
   const std::shared_ptr<FieldType>* findPhysical(std::string_view name) const;

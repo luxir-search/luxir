@@ -906,6 +906,28 @@ A schema then uses the plugin by name (`"analyzer": "example"`) or composes its 
 Text is fed to a chain with `TokenChain::setValue`, never `head.setValue`, so char filters
 always run.
 
+### Filters that derive terms
+
+A filter that indexes word prefixes or word pairs can say so on its factory.
+A text variant that ends in the filter then answers prefix or phrase queries
+on the field it belongs to (see [Variants that speed up prefixes and
+phrases](../guide/schema.md#variants-that-speed-up-prefixes-and-phrases)):
+
+```cpp
+factory->derived.kind = luxir::DerivedTerms::Kind::PREFIXES;
+factory->derived.minGram = 2;   // in code points
+factory->derived.maxGram = 3;
+```
+
+For `PAIRS`, set `separator` and, if the filter writes a placeholder for a
+position without a word, `filler`. `DerivedTerms` in `Analyzer.h` states what
+each kind promises. The declaration must hold for every input under the given
+params, because queries rely on it without checking: a filter that also emits
+the single words must not declare `PAIRS`.
+
+Pairs replace a phrase only when no stage of the field's analyzer puts two
+tokens at one position, which `tokenLocal = true` promises (see above).
+
 ### Token attributes
 
 Besides `text`, `positionIncrement` and the offsets, a `Token` carries `positionLength` and
