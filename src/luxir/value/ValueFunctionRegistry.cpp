@@ -2056,6 +2056,8 @@ size_t nodeHash(const ValueProgram& program, const ValueNode& node) {
         else add(std::bit_cast<uint64_t>(program.doubleArrays[node.arrayOffset + i]));
       }
     }
+  } else if (kind == ValueNodeKind::INPUT) {
+    add(node.intValue);
   } else if (kind == ValueNodeKind::COLUMN) {
     add(node.text);
     add((uint8_t)node.columnType);
@@ -2120,6 +2122,8 @@ bool nodeEqual(const ValueProgram& a, const ValueNode& left,
     case ValueNodeKind::SCORE:
     case ValueNodeKind::DOCID:
       return true;
+    case ValueNodeKind::INPUT:
+      return left.intValue == right.intValue;
     case ValueNodeKind::VARIABLE:
       assert(false);
       return false;
@@ -2231,6 +2235,8 @@ BoundValueProgram::BoundValueProgram(MemPool& pool, const ValueProgram& program,
       bound.bounds = program.constantBounds(index);
     } else if (node.kind == ValueNodeKind::SCORE) {
       bound.bounds = ValueBounds::unbounded(ValueType::DOUBLE);
+    } else if (node.kind == ValueNodeKind::INPUT) {
+      bound.bounds = ValueBounds::unbounded(ValueType::DOUBLE, true);
     } else if (node.kind == ValueNodeKind::DOCID) {
       int32_t maxDoc = segment.maxDoc();
       bound.bounds = maxDoc == 0 ? ValueBounds::unbounded(ValueType::INT64, true, true)
@@ -2569,6 +2575,10 @@ ValueResult BoundValueProgram::evalNode(uint32_t index, int32_t docid, float sco
     case ValueNodeKind::COLUMN: return evalColumn(index, docid, score);
     case ValueNodeKind::SCORE: return ValueResult::floating((double)score);
     case ValueNodeKind::DOCID: return ValueResult::integer(segment->base + docid);
+    case ValueNodeKind::INPUT: {
+      float value = inputs[(size_t)node.intValue];
+      return std::isnan(value) ? ValueResult::missing(node.type) : ValueResult::floating((double)value);
+    }
     case ValueNodeKind::FUNCTION:
       if (node.flags & ValueNode::SHARED) return evalShared(index, node, docid, score);
       return node.function->evalPoint(*this, node, docid, score);

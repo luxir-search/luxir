@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
+#include <optional>
 #include <span>
 #include <string>
 #include <stdexcept>
@@ -29,6 +30,30 @@
 
 namespace luxir {
 
+// Named per-document numbers an expression may read beside columns, supplied
+// by its consumer. A name shadows a field, which col("name") still reads.
+//
+// Inputs also enable functions of a whole ranked window: normalize(x) scales x
+// to 0..1 by its range in the window, and window_rank(x) is its 1-based rank,
+// highest first. Each call adds a slot after the named ones, which the
+// consumer fills in order from the argument's program.
+struct ValueInputs {
+  enum class WindowFunction : uint8_t { NORMALIZE, RANK };
+  struct Window {
+    WindowFunction function;
+    const ValueProgram* argument;
+  };
+  std::vector<std::string> names;
+  std::vector<Window> windows;
+
+  std::optional<uint32_t> find(std::string_view name) const {
+    auto found = std::ranges::find(names, name);
+    if (found == names.end()) return std::nullopt;
+    return (uint32_t)(found - names.begin());
+  }
+  size_t slots() const { return names.size() + windows.size(); }
+};
+
 struct ValueExprOptions {
   Schema* schema = nullptr;
   api::map_view<std::string_view, ::hpp_proto::indirect_view<api::Val>> vars;
@@ -42,6 +67,7 @@ struct ValueExprOptions {
   // The mode of a plugin function call that is the whole expression: a
   // sort's mode (min or max).
   ValueCallMode pluginMode = ValueCallMode::SINGLE;
+  ValueInputs* inputs = nullptr;
 };
 
 class ValueExprParser {
@@ -317,6 +343,9 @@ private:
     std::string_view name = value::lex::scanIdentifier(*cur);
     if (name.empty()) fail(pos, "expected a number, numeric column, variable, score, or function");
     if (cur->peek() == '(') return parseCall(grammar, name, pos);
+    if (opts.inputs) {
+      if (auto slot = opts.inputs->find(name)) return appendInput(*slot, pos, name);
+    }
     if (name == "score" || name == "_score" || (opts.sortIntrinsics && name == "_score_")) {
       ValueNode node;
       node.kind = ValueNodeKind::SCORE;
@@ -335,6 +364,51 @@ private:
     }
     if (const Binding* binding = findBinding(name)) return binding->node;
     return parseColumn(name, pos);
+  }
+
+  uint32_t appendInput(uint32_t slot, size_t pos, std::string_view name) {
+    ValueNode node;
+    node.kind = ValueNodeKind::INPUT;
+    node.type = ValueType::DOUBLE;
+    node.sourcePos = pos;
+    node.text = program->copyString(name);
+    node.intValue = slot;
+    return append(node);
+  }
+
+  // normalize(x) and window_rank(x): x is a program of its own, evaluated over
+  // the whole window before this one.
+  template <class Grammar>
+  uint32_t parseWindowFunction(Grammar& grammar, ValueInputs::WindowFunction function,
+                               std::string_view name, size_t pos) {
+    if (!bindings.empty()) fail(pos, fmt::format("{}() cannot be used in the body of let()", name));
+    grammar.parseArguments(name, pos, 1, 1, [&](uint8_t) {
+      auto* argument = ValueExprParser(opts, arena).parsePartial(*cur, NaturePolicy::NUMBER);
+      if (valueArray(argument->root().type) || argument->root().type == ValueType::COLUMN_ONLY) {
+        fail(pos, fmt::format("{}() takes a scalar number", name));
+      }
+      opts.inputs->windows.push_back({function, argument});
+    });
+    return appendInput((uint32_t)opts.inputs->slots() - 1, pos, name);
+  }
+
+  // raw(source) and rank(source): inputs spelled as calls, for a name that may
+  // be quoted.
+  template <class Grammar>
+  uint32_t parseNamedInput(Grammar& grammar, std::string_view function, size_t pos) {
+    std::string name;
+    grammar.parseArguments(function, pos, 1, 1, [&](uint8_t) {
+      cur->skipWs();
+      if (cur->peek() == '"' || cur->peek() == '\'') {
+        name = value::lex::scanQuoted(*cur, program->resource,
+            [&](size_t at, std::string_view message) { fail(at, message); });
+      } else {
+        name = value::lex::scanIdentifier(*cur);
+      }
+    });
+    auto slot = opts.inputs->find(fmt::format("{}({})", function, name));
+    if (!slot) fail(pos, fmt::format("{}() takes the name of a fusion source of this list, not '{}'", function, name));
+    return appendInput(*slot, pos, function);
   }
 
   uint32_t parseNumber() {
@@ -511,6 +585,12 @@ private:
   uint32_t parseCall(Grammar& grammar, std::string_view name, size_t pos) {
     if (name == "col") return parseExplicitColumn(grammar, pos);
     if (name == "let") return parseLet(grammar, pos);
+    if (opts.inputs) {
+      using WindowFunction = ValueInputs::WindowFunction;
+      if (name == "normalize") return parseWindowFunction(grammar, WindowFunction::NORMALIZE, name, pos);
+      if (name == "window_rank") return parseWindowFunction(grammar, WindowFunction::RANK, name, pos);
+      if (name == "raw" || name == "rank") return parseNamedInput(grammar, name, pos);
+    }
     if (name == "min" || name == "max") {
       if (auto node = parseReducedPluginCall(grammar, name, pos)) return *node;
     }
@@ -835,6 +915,7 @@ private:
     for (std::string_view reserved : {"score", "_score", "_score_", "_docid_", "col"}) {
       if (name == reserved) fail(pos, fmt::format("'{}' cannot be used as a variable name", name));
     }
+    if (opts.inputs && opts.inputs->find(name)) fail(pos, fmt::format("'{}' cannot be used as a variable name", name));
     if (findBinding(name) != nullptr) fail(pos, fmt::format("variable '{}' is already defined", name));
     return program->copyString(name);
   }

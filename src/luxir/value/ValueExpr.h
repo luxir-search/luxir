@@ -38,6 +38,9 @@ enum class ValueNodeKind : uint8_t {
   COLUMN,
   SCORE,
   DOCID,
+  // A per-document number the consumer supplies (BoundValueProgram::inputs);
+  // intValue is its slot.
+  INPUT,
   FUNCTION,
 };
 
@@ -243,6 +246,9 @@ public:
   const ValueProgram& program;
   IndexReader::Segment* segment;
   std::span<BoundValueNode> nodes;
+  // The INPUT slots of the document about to be evaluated; NaN is missing.
+  // The caller sets them before each evalPoint(), once per document.
+  std::span<const float> inputs;
 
   BoundValueProgram(MemPool& pool, const ValueProgram& program,
                     IndexReader::Segment& segment, ValueFieldInfos fields);
