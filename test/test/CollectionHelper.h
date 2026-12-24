@@ -260,6 +260,7 @@ public:
     : node_(&node) {
     collection_ = node.getOrCreateCollection(id);
     getIndexWriter()->setMergeFactor(node.getConfig().index.merge_factor);
+    getIndexWriter()->setAutomaticMerges(true);
     // Tests lay out segments one update message at a time (see LuxirTest.cpp).
     getIndexWriter()->parallelUpdateChunkDocs = 0;
   }
@@ -429,8 +430,11 @@ public:
   }
 
   // True if the current index matches the shape of docsPerSeg (for index reuse).
+  // Merges stay off until the collection gets its next helper, so that a
+  // benchmark measures the shape it asked for.
   bool indexMatchesShape(std::span<const int32_t> docsPerSeg) {
     auto iw = getIndexWriter();
+    iw->setAutomaticMerges(false);
     auto reader = iw->snapshots.readers.getReader();
     auto readerSegs = reader->segments().size();
     bool reuseIndex = readerSegs == docsPerSeg.size();

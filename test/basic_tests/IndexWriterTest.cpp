@@ -353,6 +353,23 @@ TEST_F(IndexWriterTest, ramBudgetsDeriveFromNodeBudget) {
 }
 
 
+TEST_F(IndexWriterTest, automaticMergesCanBeTurnedOff) {
+  test::CollectionHelper helper;
+  helper.clear();
+  auto writer = helper.getIndexWriter();
+  auto settle = [&] {
+    test::CollectionHelper::UpdateBuilder b;
+    helper.submit(b.commit(true));
+    return helper.durableSegmentCount();
+  };
+  writer->setAutomaticMerges(false);
+  writer->setMergeFactor(2);
+  for (auto id : {"1", "2", "3"}) helper.index(test::flatdoc("id", id), UpdateMessage::COMMIT);
+  EXPECT_EQ(3u, settle());
+  writer->setAutomaticMerges(true);
+  EXPECT_GT(3u, settle());
+}
+
 TEST_F(IndexWriterTest, firstCommitAfterReloadCompletes) {
   auto dir = std::make_unique<RAMDir>();
   {
