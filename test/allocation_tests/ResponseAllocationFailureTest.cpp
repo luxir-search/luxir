@@ -4,6 +4,7 @@
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "luxir/util/ReservedHandler.h"
+#include "luxir/util/TbbWorkers.h"
 #include <boost/asio/bind_allocator.hpp>
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/io_context.hpp>
@@ -57,6 +58,7 @@ extern "C" void __wrap__ZdlPvm(void* ptr, size_t size) {
 
 TEST(ResponseAllocationFailureTest, releasesFreshArenaOnEveryAllocationFailure) {
   luxir::initPlugins(luxir::addConfiguredPlugins);
+  luxir::TbbWorkerJoin tbbWorkers;
   luxir::LuxirNode node;
   luxir::test::CollectionHelper collection(node, "response_allocation_failure");
   auto request = luxir::test::localReq(node.getSearchEngine());
