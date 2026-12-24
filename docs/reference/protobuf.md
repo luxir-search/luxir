@@ -4006,7 +4006,7 @@ How a fuzzy query turns its expanded terms into the query that runs. Edit distan
 | Value | Number | Description |
 |---|---|---|
 | <a id="value-luxir.highlight.format.tagged"></a>[`TAGGED`](#value-luxir.highlight.format.tagged) | 0 | Strings with pre\_tag and post\_tag around matches. |
-| <a id="value-luxir.highlight.format.parts"></a>[`PARTS`](#value-luxir.highlight.format.parts) | 1 | Maps with value ordinal, byte start, and alternating plain and matched text. |
+| <a id="value-luxir.highlight.format.parts"></a>[`PARTS`](#value-luxir.highlight.format.parts) | 1 | Maps with value ordinal, start in Unicode code points, and alternating plain and matched text. |
 
 <a id="enum-luxir.linearfusion.combination"></a>
 

@@ -264,7 +264,7 @@ message MatchedQueries {
 message Highlight {
   enum Format {
     TAGGED = 0;  // Strings with pre_tag and post_tag around matches.
-    PARTS = 1;   // Maps with value ordinal, byte start, and alternating plain and matched text.
+    PARTS = 1;   // Maps with value ordinal, start in Unicode code points, and alternating plain and matched text.
   }
   repeated string fields = 1;        // Empty selects the query's highlightable fields.
   Query query = 2;                   // Query to highlight instead of the list's query.

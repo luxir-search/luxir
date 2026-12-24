@@ -3,6 +3,8 @@
 
 #include <random>
 
+#include <uni_algo/ranges_conv.h>
+
 #include "luxir/analysis/PositionCheckpoints.h"
 #include "luxir/server/JsonRequest.h"
 #include "luxir/server/JsonResponse.h"
@@ -228,6 +230,44 @@ TEST_F(HighlighterTest, wholePartsAndEscapingSourceBackedText) {
   EXPECT_EQ((std::vector<std::string_view>{"<b>", "Red", "</b> & \" ' >"}), std::vector(p.begin(), p.end()));
   auto json = renderSearchResponseBody(parts->responses.front()->proto);
   EXPECT_NE(std::string::npos, json.find(R"("parts":["<b>","Red")")) << json;
+}
+
+TEST_F(HighlighterTest, partsStartsCountCodePointsInEachValue) {
+  SchemaBuilder b;
+  auto& body = b.field("body_w");
+  body.parent = "_w";
+  body.multi = api::FieldDef::MultiMode::ARRAY;
+  b.set(helper.collection());
+  const std::string prefix = "\xc3\xa9\xe6\x97\xa5\xf0\x9f\x98\x80 ";
+  for (bool rareFirst : {true, false}) {
+    auto id = rareFirst ? "first" : "second";
+    auto first = rareFirst ? "fox" : "red";
+    auto second = rareFirst ? "red" : "fox";
+    ASSERT_TRUE(helper.index(flatdoc("id", id, "body_w",
+        vecs(prefix + first + " " + prefix + second + " " + prefix + "red", "absent", prefix + "red")),
+        UpdateMessage::COMMIT).success);
+    auto query = std::format(R"Q("id:{} AND (body_w:red OR body_w:fox)")Q", id);
+    struct Expected { int value, start; std::string_view match; };
+    auto expect = [&](int maxFragments, std::initializer_list<Expected> expected) {
+      auto opts = std::format(R"({{"format":"parts","fragment_size":1,"max_fragments":{}}})", maxFragments);
+      auto req = run(top(query, opts));
+      ASSERT_OK(req);
+      const auto* highlights = field(*req->docList(), 0, "body_w");
+      ASSERT_NE(nullptr, highlights);
+      auto fragments = std::get<api::ArrVal>(highlights->kind).v;
+      ASSERT_EQ(expected.size(), fragments.size());
+      size_t i = 0;
+      for (auto [value, start, match] : expected) {
+        const auto& fragment = std::get<api::Map>(fragments[i++].kind).fields;
+        EXPECT_EQ(value, fragment.at("value")->asInt());
+        EXPECT_EQ(start, fragment.at("start")->asInt());
+        auto parts = std::get<api::ArrStr>(fragment.at("parts")->kind).v;
+        EXPECT_EQ((std::vector<std::string_view>{"", match, ""}), std::vector(parts.begin(), parts.end()));
+      }
+    };
+    expect(1, {{0, rareFirst ? 4 : 12, "fox"}});
+    expect(4, {{0, 4, first}, {0, 12, second}, {0, 20, "red"}, {2, 4, "red"}});
+  }
 }
 
 TEST_F(HighlighterTest, phraseAcrossValues) {
@@ -551,8 +591,14 @@ TEST_F(HighlighterTest, randomizedPartsAndWitnesses) {
         for (const auto& fragment : std::get<api::ArrVal>(result->kind).v) {
           const auto& map = std::get<api::Map>(fragment.kind).fields;
           auto ordinal = (size_t)map.at("value")->asInt();
-          auto start = (size_t)map.at("start")->asInt();
           ASSERT_LT(ordinal, bodies[doc].size());
+          auto start = map.at("start")->asInt();
+          ASSERT_GE(start, 0);
+          std::string_view source = bodies[doc][ordinal];
+          una::ranges::utf8_view chars(source);
+          auto first = std::ranges::next(chars.begin(), (ptrdiff_t)start, chars.end());
+          ASSERT_NE(first, chars.end());
+          auto byteStart = (size_t)(first.begin() - source.begin());
           const auto& strings = std::get<api::ArrStr>(map.at("parts")->kind).v;
           ASSERT_EQ(1u, strings.size() % 2);
           std::string joined;
@@ -562,7 +608,7 @@ TEST_F(HighlighterTest, randomizedPartsAndWitnesses) {
             auto piece = strings[j];
             bool mark = (j % 2) != 0;
             if (mark) {
-              actual.emplace(ordinal, start + joined.size(), start + joined.size() + piece.size());
+              actual.emplace(ordinal, byteStart + joined.size(), byteStart + joined.size() + piece.size());
               h += "<em>";
               r += "<em>";
             }
@@ -571,7 +617,7 @@ TEST_F(HighlighterTest, randomizedPartsAndWitnesses) {
             if (mark) { h += "</em>"; r += "</em>"; }
             joined += piece;
           }
-          EXPECT_EQ(joined, std::string_view(bodies[doc][ordinal]).substr(start, joined.size()));
+          EXPECT_EQ(joined, source.substr(byteStart, joined.size()));
         }
         auto htmlViews = tagged(*taggedHtml->docList(), row);
         auto rawViews = tagged(*taggedRaw->docList(), row);
@@ -873,7 +919,7 @@ TEST_F(HighlighterGrpcTest, optionalScalarPresenceAndUnknownFormat) {
       ASSERT_EQ(1u, fragments.size());
       const auto& fragment = std::get<api::Map>(fragments.front().kind).fields;
       EXPECT_EQ(0, fragment.at("value")->asInt());
-      EXPECT_EQ(22, fragment.at("start")->asInt());
+      EXPECT_EQ(21, fragment.at("start")->asInt());
       auto parts = std::get<api::ArrStr>(fragment.at("parts")->kind).v;
       EXPECT_EQ((std::vector<std::string_view>{"", "<red>", ""}), std::vector(parts.begin(), parts.end()));
     } else {
