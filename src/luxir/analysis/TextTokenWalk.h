@@ -19,12 +19,17 @@ class TextTokenWalk {
   CheckpointRecorder* checkpoints;
 
 public:
+  struct Span {
+    int64_t start, end;
+    bool operator==(const Span&) const = default;
+  };
+
   explicit TextTokenWalk(CheckpointRecorder* checkpoints = nullptr) : checkpoints(checkpoints) {}
 
   bool recordedCheckpoints() const { return checkpoints != nullptr; }
 
   template<class Visitor>
-  void value(TokenChain& chain, std::string_view value, TermPolicy policy,
+  Span value(TokenChain& chain, std::string_view value, TermPolicy policy,
              std::string_view field, Visitor&& visit) {
     auto origin = position.step(first ? 0 : TextPosition::GAP) + 1;
     size_t base = checkpoints ? checkpoints->anchorCount() : 0;
@@ -52,6 +57,7 @@ public:
     if (checkpoints && (end > INT32_MAX || !checkpoints->endValue(base, end - origin, (uint32_t)value.size()))) {
       checkpoints = nullptr;
     }
+    return {origin, end};
   }
 };
 

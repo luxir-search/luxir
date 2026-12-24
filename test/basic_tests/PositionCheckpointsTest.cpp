@@ -164,6 +164,58 @@ void expectBuckets(TokenChain& chain, std::span<const std::string_view> values, 
 
 class PositionCheckpointsTest : public LuxirTest {};
 
+TEST_F(PositionCheckpointsTest, valueSpans) {
+  class Stack : public TokenFilter {
+    bool stacked = false;
+  public:
+    using TokenFilter::TokenFilter;
+    bool incrementToken() override {
+      if (std::exchange(stacked, false)) {
+        token.text = "y";
+        token.positionIncrement = 0;
+        return true;
+      }
+      if (!source().incrementToken()) return false;
+      stacked = token.text == "x";
+      return true;
+    }
+  };
+
+  auto tokenizer = chain(chainJson("whitespace", STOP));
+  tokenizer->tail = std::make_unique<Stack>(std::move(tokenizer->tail));
+  std::string_view values[] = {"the red red the", "", "the the", "x"};
+  TextTokenWalk::Span expected[] = {{0, 4}, {104, 104}, {204, 206}, {306, 307}};
+  TextTokenWalk walk;
+  std::vector<Tok> tokens;
+  for (uint32_t i = 0; i < std::size(values); ++i) {
+    EXPECT_EQ(expected[i], walk.value(*tokenizer, values[i], TermPolicy::REJECT, "text", [&](auto term, int32_t pos) {
+      const auto& tok = tokenizer->getToken();
+      tokens.push_back({i, pos, tok.startOffset, tok.endOffset, std::string(term)});
+    }));
+  }
+  EXPECT_EQ((std::vector<Tok>{{0, 1, 4, 7, "red"}, {0, 2, 8, 11, "red"},
+                            {3, 306, 0, 1, "x"}, {3, 306, 0, 1, "y"}}), tokens);
+}
+
+TEST_F(PositionCheckpointsTest, valueSpansKeepUnmarkedPositionLimits) {
+  class WideWhitespace : public WhitespaceTokenizer {
+    bool incrementToken() override {
+      if (!WhitespaceTokenizer::incrementToken()) return false;
+      token.positionIncrement = INT32_MAX;
+      return true;
+    }
+  };
+  auto head = std::make_unique<WideWhitespace>();
+  auto& whitespace = *head;
+  TokenChain tokenizer(whitespace, std::move(head));
+  TextTokenWalk walk;
+  auto visit = [](auto, int32_t pos) { EXPECT_EQ(INT32_MAX - 1, pos); };
+  EXPECT_EQ((TextTokenWalk::Span{0, INT32_MAX}), walk.value(tokenizer, "x", TermPolicy::REJECT, "text", visit));
+  constexpr int64_t next = (int64_t)INT32_MAX + TextPosition::GAP;
+  EXPECT_EQ((TextTokenWalk::Span{next, next}), walk.value(tokenizer, "", TermPolicy::REJECT, "text", visit));
+  EXPECT_THROW(walk.value(tokenizer, "y", TermPolicy::REJECT, "text", visit), DocumentError);
+}
+
 TEST_F(PositionCheckpointsTest, format) {
   std::string bytes;
   PositionCheckpoints::encode(std::array<uint32_t, 3>{10, 0, 3}, std::array<uint32_t, 2>{19, 34}, bytes, 2);
