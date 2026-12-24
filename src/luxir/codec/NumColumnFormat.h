@@ -446,8 +446,11 @@ struct NumColumnFormat {
   // end, through SKETCH_TAIL. Past the tails a systematic sample - the
   // values at every stride-th position in column order, the stride doubling
   // to keep between SKETCH_SAMPLES and 2 * SKETCH_SAMPLES - 1 of them - places
-  // a point per sampled value at its expected rank. A 5M-value column keeps
-  // about 2,700 points (43 KB). The tails cost the writer amortized O(1) per
+  // a point per sampled value at its expected rank. thinSketch then drops the
+  // points the line through the others already gives within 1/32 of their
+  // distance from the nearer end, so what is kept follows the shape of the
+  // distribution: usually 10 to 150 points (under 3 KB) at any column size.
+  // The tails cost the writer amortized O(1) per
   // value (candidate buffers trimmed by selection) and 512 KB while writing,
   // so only the columns field-sort planning reads persist one
   // (NumColumnWriter); the rest write an empty sketch.
@@ -515,6 +518,55 @@ struct NumColumnFormat {
       return std::move(candidates);
     }
   };
+
+  // The points that keep the rank read at every dropped point's value within
+  // 1/SKETCH_TOLERANCE of that point's distance from its nearer end (less than
+  // one rank within SKETCH_TOLERANCE of it): a greedy spline corridor, one
+  // pass. The first and last points stay. `points` are ordered by rank, with
+  // nondecreasing values.
+  static constexpr int64_t SKETCH_TOLERANCE = 32;
+  static void thinSketch(std::vector<SketchPoint>& points) {
+    if (points.empty()) return;
+    const int64_t lastRank = points.back().rank;
+    constexpr double ANY = std::numeric_limits<double>::infinity();
+    SketchPoint base = points[0];
+    SketchPoint previous = base;
+    // Slopes, in ranks per value from `base`, of the lines that pass within
+    // tolerance of every point since.
+    double lower = 0;
+    double upper = ANY;
+    size_t kept = 1;
+    auto keep = [&](SketchPoint p) {
+      // A run of ties is a vertical step: its two ends describe it.
+      bool step = kept >= 2 && points[kept - 2].value == p.value;
+      points[step ? kept - 1 : kept++] = p;
+      base = p;
+      lower = 0;
+      upper = ANY;
+    };
+    for (size_t i = 1; i < points.size(); i++) {
+      const SketchPoint p = points[i];
+      auto slope = [&](double rank) {
+        return (rank - (double)base.rank)
+            / (double)((uint64_t)p.value - (uint64_t)base.value);
+      };
+      double rank = (double)p.rank;
+      if (p.value != base.value && (slope(rank) < lower || slope(rank) > upper)) {
+        keep(previous);
+      }
+      if (p.value == base.value) {
+        keep(p);
+      } else {
+        double tolerance = (double)std::min(p.rank, lastRank - p.rank)
+            / (double)SKETCH_TOLERANCE;
+        lower = std::max(lower, slope(rank - tolerance));
+        upper = std::min(upper, slope(rank + tolerance));
+      }
+      previous = p;
+    }
+    if (base.rank != previous.rank) keep(previous);
+    points.resize(kept);
+  }
 
   class ValueSketcher {
     TailBuffer<std::less<int64_t>> low{SKETCH_TAIL};
@@ -598,6 +650,7 @@ struct NumColumnFormat {
             [](const SketchPoint& p, int64_t rank) { return p.rank < rank; });
         points.insert(at, bulk.begin(), bulk.end());
       }
+      thinSketch(points);
       return points;
     }
   };

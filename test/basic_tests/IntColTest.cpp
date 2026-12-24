@@ -62,9 +62,10 @@ static void expectLeafVisitOrders(const IntColReader& reader) {
 
 // The persisted value sketch against the sorted values: ranks strictly
 // increase from 0 to n - 1 and values never decrease; within SKETCH_TAIL of
-// either end every point holds its rank's exact value, every rank within
-// SKETCH_DENSE of an end is kept, and kept ranks are spaced at most 1/32 of
-// their distance from the end. Returns the sorted values.
+// either end every point holds its rank's exact value, and the sketch counts
+// the values below any value there within twice 1/SKETCH_TOLERANCE of its
+// distance from the end (the points it is thinned from are spaced by as much
+// again), or within one. Returns the sorted values.
 static std::vector<int64_t> expectValueSketch(
     const IntColReader& reader, std::span<const int64_t> values) {
   constexpr int64_t kTail = NumColumnFormat::SKETCH_TAIL;
@@ -85,16 +86,16 @@ static std::vector<int64_t> expectValueSketch(
       auto q = sketch.point(i - 1);
       EXPECT_LT(q.rank, p.rank) << "i=" << i;
       EXPECT_LE(q.value, p.value) << "i=" << i;
-      // Spacing within a tail (the bulk's sampled ranks are estimates).
-      int64_t fromEnd = std::min(q.rank, n - 1 - p.rank);
-      if (p.rank < kTail || q.rank >= n - kTail) {
-        EXPECT_LE(p.rank - q.rank, std::max<int64_t>(1, fromEnd / 32))
-            << "i=" << i;
-      }
     }
     if (p.rank < kTail || p.rank >= n - kTail) {
       EXPECT_EQ(sorted[(size_t)p.rank], p.value) << "rank=" << p.rank;
     }
+  }
+  for (int64_t rank = 0; rank < n; rank++) {
+    int64_t fromEnd = std::min(rank, n - 1 - rank);
+    if (fromEnd >= kTail || (rank > 0 && sorted[(size_t)rank] == sorted[(size_t)rank - 1])) continue;
+    EXPECT_NEAR((double)rank, sketch.countBelow(sorted[(size_t)rank]),
+                std::max(1.0, (double)fromEnd * 2 / NumColumnFormat::SKETCH_TOLERANCE)) << "rank=" << rank;
   }
   return sorted;
 }
@@ -1558,7 +1559,7 @@ TEST_F(IntColTest, valueSketchEstimates) {
     };
     auto tolerance = [&](double rank) {
       double fromEnd = std::min(rank, (double)n - rank);
-      return fromEnd < (double)kTail ? std::max(1.0, fromEnd / 32) + 1
+      return fromEnd < (double)kTail ? std::max(1.0, fromEnd / 16) + 1
                                      : (double)n / 25;
     };
     double previous = -1;
@@ -1582,7 +1583,7 @@ TEST_F(IntColTest, valueSketchEstimates) {
   // The tails cover every value: exact, ties at 7 and at the extremes.
   std::vector<int64_t> small = {9, 7, 3, 7, 7, -4, 12, 7, 3, 12};
   check(small, [&](auto& sketch, auto&) {
-    EXPECT_EQ(10, sketch.size());
+    EXPECT_EQ(8, sketch.size());
     EXPECT_EQ(3, sketch.countBelow(7));
     EXPECT_EQ(7, sketch.countBelow(8));
     EXPECT_EQ(-4, sketch.valueAt(0));
