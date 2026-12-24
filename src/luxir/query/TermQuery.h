@@ -1320,7 +1320,7 @@ public:
       return windowFilter != nullptr && !windowFilter->probes();
     }
 
-    bool prepareWindowFilter() {
+    LUXIR_INLINE bool prepareWindowFilter() {
       return !hasFillFilter() || windowFilter->prepare(windowStart, windowEnd) != 0;
     }
 
@@ -1389,12 +1389,15 @@ public:
     // Shared fill for the exhaustive window paths: the next window from min,
     // as term bits, then the incoming DocSet, then the attached WindowFilter.
     // Returns false when the window is empty before the term is consulted.
-    bool fillFilteredWindowBits(DocSet* filter, int32_t min, int32_t max) {
-      setWindowBounds(std::min(domain.next(filter, min), max), max);
-      windowEnd = domain.end(filter, windowStart, windowEnd);
-      if (windowStart == windowEnd || !prepareWindowFilter()) {
-        return false;
+    LUXIR_INLINE bool fillFilteredWindowBits(DocSet* filter, int32_t min, int32_t max) {
+      if (asArray(filter) == nullptr) {
+        setWindowBounds(min, max);
+      } else {
+        setWindowBounds(std::min(domain.next(filter, min), max), max);
+        windowEnd = domain.end(filter, windowStart, windowEnd);
+        if (windowStart == windowEnd) return false;
       }
+      if (!prepareWindowFilter()) return false;
       clearWindowBits();
       scorer->fillWindowBits(windowBits, windowStart, windowEnd);
       domain.intersect(filter, windowBits, windowStart, windowEnd);
