@@ -224,6 +224,7 @@ class BackgroundGateBuildTest : public LuxirTest {};
 // (the wide build runs dozens of workers on two CPUs), so the margin holds
 // under CI noise.
 TEST_F(BackgroundGateBuildTest, narrowedBuildKeepsSearchLatency) {
+  if (std::thread::hardware_concurrency() < 24) GTEST_SKIP() << "too few workers to starve a search on two CPUs";
   IvfTestGuard ivf;
   SearchOverridesGuard rows(VectorIndexBuilder::ivfBuildMinRowsPerTask);
   VectorIndexBuilder::ivfBuildMinRowsPerTask = 64;

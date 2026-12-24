@@ -270,6 +270,7 @@ TEST_F(ForceMergeTest, targetAboveOneSelectsSmallestLiveSegmentsAndPolicyRecover
   writer->setMergeFactor(2);
   ASSERT_TRUE(addSegment(helper, "policy-", 1));
   EXPECT_TRUE(commit(helper, 0, /*waitForMerges=*/true).success);
+  writer->testDrain();  // Publishing the merged layout queues a policy check.
   EXPECT_FALSE(writer->testMergeRunning());
 }
 

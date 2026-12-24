@@ -63,9 +63,16 @@ to watch individual tests execute - only failing tests print output, passing
 ones collapse to the final tally. This matters most for agents: gtest's
 per-test/per-suite lines otherwise burn context on every green run.
 
+CTest runs `luxir_test` as 8 parts (`luxir_test_0` to `luxir_test_7`), then the
+tests that compare timings on their own. Pass `-j 8` to run the parts at once,
+which takes about a quarter of the time; without it they run one after another.
+Some tests are sensitive to the load. Rerun a failed test by itself, with
+`--gtest_filter`, before treating it as a real failure, and say so if it then
+passes.
+
 ```bash
 # Run all tests (iteration build)
-ctest --test-dir build/gcc-debug --output-on-failure
+ctest --test-dir build/gcc-debug -j 8 --output-on-failure
 
 # Run specific test suite
 ./build/gcc-debug/bin/luxir_test --gtest_filter="IndexWriterTest.*" --gtest_brief=1 --gtest_print_time=0
@@ -101,7 +108,7 @@ and stop it:
 ```bash
 T=$(mktemp -d); tools/s3-test-server start $T > $T.env    # or: start $T rustfs
 # HTTPS with virtual-hosted addressing instead: start $T versitygw tls (or rustfs tls)
-(. $T.env; ctest --test-dir build/gcc-debug --output-on-failure)
+(. $T.env; ctest --test-dir build/gcc-debug -j 8 --output-on-failure)
 tools/s3-test-server stop $T; rm -rf $T $T.env
 ```
 

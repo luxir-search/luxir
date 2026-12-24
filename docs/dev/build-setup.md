@@ -276,7 +276,7 @@ When working with the native toolchain, use the non-ASan debug build for iterati
 ```bash
 cmake --preset gcc-debug
 cmake --build --preset gcc-debug
-ctest --test-dir build/gcc-debug --output-on-failure
+ctest --test-dir build/gcc-debug -j 8 --output-on-failure
 ```
 
 Build the optimized server with:
@@ -295,8 +295,10 @@ configure with `-DLUXIR_FULL_TEST_DEBUG_INFO=ON`.
 To build and run only the tests relevant to the current change while
 iterating, use `tools/affected-tests --run` (see its header for how it picks
 tests). Run the whole suite with CTest before committing. CTest runs the main
-suite and each isolated test executable once. Run the binary directly when
-you need a particular GoogleTest filter or Luxir test option.
+suite in 8 parts, which `-j 8` runs at once, then the tests that compare
+timings on their own. It runs each isolated test executable once. Run the
+binary directly when you need a particular GoogleTest filter or Luxir test
+option, or to rerun a failed test by itself: some are sensitive to the load.
 
 Before committing memory-sensitive work, run the ASan build:
 

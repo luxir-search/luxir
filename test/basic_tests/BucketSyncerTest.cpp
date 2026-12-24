@@ -93,8 +93,8 @@ TEST_P(BucketSyncerTest, ReaderTracksStoredFieldsAcrossMerge) {
   ASSERT_TRUE(add(writer, "two"));
   ASSERT_TRUE(CollectionHelper(writer).indexAll({}, UpdateMessage::COMMIT, 1).success);
   ASSERT_TRUE(inSync(writer)) << writer.getBucketSyncer()->status().error;
-  ASSERT_TRUE(poll([&] { return authorized.load(); }));
-  time.advance(99);
+  ASSERT_TRUE(time.advanceUntil([&] { return authorized.load(); }));
+  time.advance(90);
   EXPECT_TRUE(backend->probe(tree + old->manifestName()));
   for (const auto& file : old->files) {
     auto observed = backend->getWhole(tree + file.name, file.size);
@@ -102,8 +102,7 @@ TEST_P(BucketSyncerTest, ReaderTracksStoredFieldsAcrossMerge) {
     EXPECT_EQ(file.size, observed->bytes.size());
   }
   EXPECT_EQ(1u, searchRows(reader).size());
-  time.advance(1);
-  ASSERT_TRUE(poll([&] { return !backend->probe(tree + old->manifestName()); }));
+  ASSERT_TRUE(time.advanceUntil([&] { return !backend->probe(tree + old->manifestName()); }));
   reader.collections().refreshSharedStorage(reader.getControlExecutor()).get();
   EXPECT_EQ(searchRows(writer), searchRows(reader));
   EXPECT_EQ(2u, searchRows(reader).size());
@@ -1422,7 +1421,7 @@ TEST_P(BucketCleanupFileRace, AbandonedFilesRequireTheWinningState) {
     ASSERT_TRUE(poll([&] { return swapping.load(); }));
   } else {
     ASSERT_TRUE(inSync(*writer));
-    ASSERT_TRUE(poll([&] { return authorized.load(); }));
+    ASSERT_TRUE(time.advanceUntil([&] { return authorized.load(); }));
   }
   auto clone = config;
   clone.store.data_dir = backup.path;
@@ -1439,8 +1438,7 @@ TEST_P(BucketCleanupFileRace, AbandonedFilesRequireTheWinningState) {
     ASSERT_TRUE(poll([&] { return copy.getBucketSyncer()->status().state == "stopped"; }));
     EXPECT_NE(copy.getBucketSyncer()->status().error.find("STATE differs"), std::string::npos);
     EXPECT_TRUE(ram->probe(abandoned));
-    time.advance(100);
-    EXPECT_TRUE(poll([&] { return !ram->probe(abandoned); }));
+    EXPECT_TRUE(time.advanceUntil([&] { return !ram->probe(abandoned); }));
   }
 }
 INSTANTIATE_TEST_SUITE_P(Owners, BucketCleanupFileRace, testing::Bool(),

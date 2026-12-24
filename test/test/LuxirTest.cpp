@@ -252,6 +252,8 @@ public:
     testing::UnitTest::GetInstance()->listeners().Append(new LuxirTestListener(*LuxirTest::luxirNode));
     auto gtest_random_seed = testing::UnitTest::GetInstance()->random_seed();
     LuxirTest::global_random_seed = gtest_random_seed;
+    // This shard's tests are picked by now. A test that runs luxir_test again must get all it asks for.
+    for (auto name : {"GTEST_TOTAL_SHARDS", "GTEST_SHARD_INDEX", "GTEST_SHARD_STATUS_FILE"}) unsetenv(name);
   }
 
   // Override this to define how to tear down the environment.

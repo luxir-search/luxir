@@ -2562,7 +2562,7 @@ TEST_F(ReplicationFollowerTest, incompatibleManifestKeepsLocalCopy) {
   startSource();
   CollectionHelper main(*source, "main"), healthy(*source, "healthy");
   ASSERT_TRUE(main.index(flatdoc("id", "old"), UpdateMessage::COMMIT).success);
-  startFollower(manualClock()); ASSERT_TRUE(caughtUp()); ASSERT_TRUE(caughtUp("healthy"));
+  startFollower(); ASSERT_TRUE(caughtUp()) << status(); ASSERT_TRUE(caughtUp("healthy")) << status();
   auto local = follower->getCollection("main")->getShard()->getSnapshots().snapshot();
   stopFollower();
   ASSERT_TRUE(main.index(flatdoc("id", "new"), UpdateMessage::COMMIT).success);
@@ -2586,8 +2586,8 @@ TEST_F(ReplicationFollowerTest, incompatibleManifestKeepsLocalCopy) {
   for (const auto& file : local->files) EXPECT_TRUE(installed.dir.openFile(file.name));
   snapshots.publish(valid, snapshots.readers.getReader());
   while (snapshots.testEvictOldest()) {} // discard pins of the incompatible bytes
-  advance(1s);
-  ASSERT_TRUE(caughtUp());
+  // A retry can still precede the new announcement, and then backs off again.
+  ASSERT_TRUE(until([&] { advance(1s); return installed.snapshot()->id == valid->id; })) << status();
   EXPECT_EQ(2, follower->getCollection("main")->getReaderManager().getReader()->liveDocs());
 }
 

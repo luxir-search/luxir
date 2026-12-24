@@ -147,7 +147,19 @@ if(LUXIR_TEST_X86)
 endif()
 
 
-foreach(test_target IN ITEMS luxir_test response_allocation_failure_test fips_mode_test
+# luxir_test runs its tests one at a time and they mostly wait, so ctest gets it
+# in parts, which -j runs at once. Tests that compare timings run alone.
+set(luxir_timing_tests "BackgroundGateBuildTest.*")
+foreach(shard RANGE 0 7)
+  add_test(NAME luxir_test_${shard} COMMAND luxir_test --gtest_brief=1 --gtest_print_time=0
+           "--gtest_filter=-${luxir_timing_tests}" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+  set_tests_properties(luxir_test_${shard} PROPERTIES
+    ENVIRONMENT "GTEST_TOTAL_SHARDS=8;GTEST_SHARD_INDEX=${shard}")
+endforeach()
+add_test(NAME luxir_test_timing COMMAND luxir_test --gtest_brief=1 --gtest_print_time=0
+         "--gtest_filter=${luxir_timing_tests}" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+set_tests_properties(luxir_test_timing PROPERTIES RUN_SERIAL TRUE)
+foreach(test_target IN ITEMS response_allocation_failure_test fips_mode_test
         decoded_successor_no_avx512_test decoded_successor_scalar_test ascii_scan_sse2_test)
   if(TARGET ${test_target})
     add_test(NAME ${test_target} COMMAND ${test_target} --gtest_brief=1 --gtest_print_time=0

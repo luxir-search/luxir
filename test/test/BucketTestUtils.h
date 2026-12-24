@@ -89,6 +89,14 @@ struct CleanupTime {
     return [elapsed = ms, start = LuxirNode::Clock::now()] { return start + std::chrono::milliseconds(elapsed->load()); };
   }
   void advance(int64_t by) { *ms += by; }
+  // For steps that a retry can push back: cleanup looks again only after another retention.
+  bool advanceUntil(auto&& predicate) {
+    return poll([&] {
+      if (predicate()) return true;
+      advance(1);
+      return false;
+    });
+  }
 };
 
 std::string env(const char* key);

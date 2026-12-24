@@ -62,11 +62,11 @@ The copied port files use [vcpkg's MIT license](../../deps/ports/LICENSE.vcpkg).
 ```bash
 ./tools/dev-container cmake --preset container-debug
 ./tools/dev-container cmake --build --preset container-debug
-./tools/dev-container ctest --test-dir build/container-debug --output-on-failure
+./tools/dev-container ctest --test-dir build/container-debug -j 8 --output-on-failure
 
 ./tools/dev-container cmake --preset container-release
 ./tools/dev-container cmake --build --preset container-release
-./tools/dev-container ctest --test-dir build/container-release --output-on-failure
+./tools/dev-container ctest --test-dir build/container-release -j 8 --output-on-failure
 
 ./tools/dev-container cmake --preset container-asan
 ./tools/dev-container cmake --build --preset container-asan
