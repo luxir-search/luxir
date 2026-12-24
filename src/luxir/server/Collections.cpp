@@ -902,6 +902,7 @@ Collections::WriterInitialization Collections::initWriter(const CollectionId& na
   col->shard->iw->parallelUpdateChunkDocs = (size_t)config.index.parallel_update_chunk_docs;
   col->shard->iw->parallelUpdateMaxChunks = config.index.parallel_update_max_chunks;
   col->shard->iw->idFilterOptions = idFilterOptions(config.index);
+  if (config.index.rabitq_blocks != "auto") col->shard->iw->rabitqBlocks = config.index.rabitq_blocks == "always";
   col->shard->iw->maxMergeWorkingSetBytes = config.index.max_merge_working_set_mb * 1024 * 1024;
   col->shard->iw->minFreeDiskBytes = (uint64_t)config.index.min_free_disk_mb * 1024 * 1024;
   col->shard->iw->setMergeLimitDefaults(config.index.mergeLimitDefaults());

@@ -466,6 +466,12 @@ void LuxirConfig::addOptions(CLI::App& app) {
                "Keep every document as submitted (the _source_ stored resource) in new collections "
                "whose schema does not declare _source_; existing collections are unaffected")
       ->default_val(index.source_default);
+  app.add_option("--indexing.rabitq-blocks", index.rabitq_blocks,
+                 "Whether vector indexes with 1-bit RaBitQ codes also store them in 32-row blocks, which "
+                 "about doubles their size and which only CPUs whose widest level is AVX2 scan: auto (when "
+                 "this machine is one), always or never. Set it when other machines serve the index")
+      ->default_val(index.rabitq_blocks)
+      ->check(CLI::IsMember({"auto", "always", "never"}));
   app.add_option("--indexing.max-ram-mb", index.max_ram_mb,
                  "Shared indexing RAM cap for merge admission and inverter flushing (MiB, 0 = unlimited)")
       ->check(CLI::NonNegativeNumber)

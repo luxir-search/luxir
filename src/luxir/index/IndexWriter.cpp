@@ -4291,6 +4291,7 @@ std::vector<AuxInfo> IndexWriter::buildConcreteVectorOverlays(
     uint64_t overlayGen = nextSegmentOverlayGen(seg);
     VectorIndexBuilder vb(outputDir, std::span<const VectorIndexBuilder::SegInput>(&input, 1),
                           schema, overlayGen, writerEpoch, indexRamBudget, reservations);
+    vb.rabitqBlocks = rabitqBlocks;
     std::vector<std::string> oneSelector{overlayName};
     MetricWork metric(*metrics, MetricStage::VECTOR_BUILD);
     auto started = std::chrono::steady_clock::now();

@@ -299,6 +299,10 @@ struct IndexConfig {
   // never alters an existing collection. A create request opts out with
   // "_source_": {"enabled": false}.
   bool source_default = false;
+  // Whether 1-bit RaBitQ lists also hold their codes in 32-row blocks: "auto"
+  // where this machine's scans read them, or "always" / "never" for indexes
+  // that another kind of CPU serves.
+  std::string rabitq_blocks = "auto";
 };
 
 struct IngestConfig {
