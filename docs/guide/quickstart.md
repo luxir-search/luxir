@@ -6,11 +6,11 @@ cluster setup is needed first.
 
 ## Get Luxir
 
-Download the single standalone executable for your platform from
-<https://luxir.org/download/>. No unpacking is needed.
+Download the nightly executable for your platform from
+<https://luxir.org/download/>. No unpacking is needed. On Linux x86-64:
 
 ```bash
-curl -fL https://github.com/luxir-search/luxir/releases/download/v0.1.0/luxir-0.1.0-linux-x86_64-v2 -o luxir
+curl -fL https://github.com/luxir-search/luxir/releases/download/nightly/luxir-nightly-linux-x86_64-v2 -o luxir
 chmod +x luxir
 ./luxir --version
 ```
