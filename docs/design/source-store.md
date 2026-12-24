@@ -108,14 +108,20 @@ than 62.
 
 A file carries the dictionary its blocks were compressed with as a dictionary
 block. The id is derived from the dictionary bytes, so a block can be copied
-verbatim into another file that carries the same dictionary. The store keeps one
-dictionary (`StoredDictionaryRegistry`, slot `_source_`, the same epoch rules
-as the inline resources). The first merge whose inputs hold at least the sample
-budget of source trains it from bodies sampled across their blocks. Flushes and
-relocations after that use it, and a restart takes the latest dictionary of the
-largest live source file. With 16 KiB blocks a dictionary saves about as much as
-quadrupling the block size, without the fetch cost of decompressing larger
-blocks, so the block size stays 16 KiB. The format grows only through new codec ids, record flag bits and block
+verbatim into another file that carries the same dictionary. The store keeps
+one dictionary (`StoredDictionaryRegistry`, slot `_source_`, the same epoch
+rules as the inline resources). The first merge whose inputs hold 512 KiB of
+source trains it from bodies sampled across their blocks. Every file that uses
+the dictionary carries it, so it is at most a hundredth of its sample, and a
+merge that can sample twice as much trains a larger one until a sample fills
+the budget (a hundred times `zstd_dictionary_bytes`, at most 8 MiB). For the
+same reason a file uses it only from 16 times its size of uncompressed
+documents: a flush switches to it once it has written that much, and a merge,
+which knows what it will copy, uses it from the first block or not at all. A
+restart takes the latest dictionary of the largest live source file. With 16
+KiB blocks a dictionary saves about as much as quadrupling the block size,
+without the fetch cost of decompressing larger blocks, so the block size stays
+16 KiB. The format grows only through new codec ids, record flag bits and block
 kinds; a reader skips block kinds it does not know. The parser refuses a block
 whose claimed record count its payload cannot hold before allocating for it.
 

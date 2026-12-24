@@ -80,11 +80,23 @@ std::unique_ptr<SourceRelocation> sourceFormatRelocation(
     Directory& dir, const SourceSettings& settings, std::function<std::string()> newName,
     std::shared_ptr<const StoredCompressionDictionary> dictionary = {});
 
+// The least source a dictionary is trained from. Files carry their dictionary,
+// so it has to stay small next to them: a hundredth of its sample, about 5 KiB
+// here and settings.dictionaryBytes once the store fills the sample budget
+// (StoredChunkCompressor::dictionarySampleBudget).
+inline constexpr size_t MIN_SOURCE_DICTIONARY_SAMPLE = 512 * 1024;
+
+struct SourceDictionary {
+  std::string bytes;    // empty if training failed
+  uint64_t sample = 0;  // bytes it was trained from; 0 if there was no training
+};
+
 // Trains a source dictionary of at most settings.dictionaryBytes from bodies
 // sampled across the files the inputs reference, spread over their blocks.
-// Empty when the files cannot fill the sample budget
-// (StoredChunkCompressor::dictionarySampleBudget) or training fails.
-std::string trainSourceDictionary(Directory& dir, const SourceSettings& settings,
-                                  std::span<const SourceMap* const> inputs);
+// `previousSample` is what the store's dictionary was trained from (0: none).
+// There is no training unless the files hold twice that, so a store trains
+// again only a few times, until a sample fills the budget.
+SourceDictionary trainSourceDictionary(Directory& dir, const SourceSettings& settings,
+                                       std::span<const SourceMap* const> inputs, uint64_t previousSample = 0);
 
 }  // namespace luxir

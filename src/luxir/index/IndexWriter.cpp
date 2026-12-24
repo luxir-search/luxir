@@ -5033,16 +5033,19 @@ void IndexWriter::mergeSourceFiles(Directory& outputDir, const std::vector<SegIn
   Signal::emit("mergeSourceMapMinimum", &ram.budget, &minimum, &maxPieces);
   ram.require(ram.workspace, bytes, "merge_source_map_budget");
   recoverSourceDictionary();
-  // The first merge holding enough source trains the store's dictionary; it
-  // compresses what this merge relocates and every later flush.
+  // The first merge holding enough source trains the store's dictionary, and
+  // merges holding much more train larger ones; it compresses what this merge
+  // relocates and later flushes.
   auto format = schema.source.dictionaryFormat();
   auto dictionary = storedDictionaries.lookup(Postings::SOURCE_RESOURCE, format);
-  if (!dictionary && format.dictionaryBytes) {
+  if (format.dictionaryBytes) {
     if (auto token = storedDictionaries.token(Postings::SOURCE_RESOURCE, format)) {
-      auto trained = trainSourceDictionary(dir, schema.source, inputs);
-      if (!trained.empty()) {
+      auto trained = trainSourceDictionary(dir, schema.source, inputs,
+                                           storedDictionaries.sampled(Postings::SOURCE_RESOURCE));
+      if (trained.sample) storedDictionaries.noteSample(Postings::SOURCE_RESOURCE, *token, trained.sample);
+      if (!trained.bytes.empty()) {
         storedDictionaries.publish(Postings::SOURCE_RESOURCE, *token,
-                                   std::make_shared<const StoredDictionary>(std::move(trained)));
+                                   std::make_shared<const StoredDictionary>(std::move(trained.bytes)), true);
         dictionary = storedDictionaries.lookup(Postings::SOURCE_RESOURCE, format);
       }
     }

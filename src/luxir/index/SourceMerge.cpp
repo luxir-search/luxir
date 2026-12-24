@@ -177,7 +177,7 @@ public:
   FormatRelocation(Directory& dir, const SourceSettings& settings, std::function<std::string()> newName,
                    std::shared_ptr<const StoredCompressionDictionary> dictionary)
       : dir(dir), settings(settings), newName(std::move(newName)), dictionary(std::move(dictionary)),
-        dictId(this->dictionary ? source::dictionaryId(this->dictionary->bytes()) : 0) {}
+        payingBytes(this->dictionary ? SourceWriter::dictionaryPaysFrom(*this->dictionary) : 0) {}
 
   bool verify(const SourceFileRef& file, uint32_t from, uint32_t count) override {
     const auto* reader = open(file);
@@ -191,10 +191,14 @@ public:
       }
       std::optional<OperationReadScope> pins;  // the block, when the file is read by range
       try {
-        if (!verifiedBlock(file, *reader, (size_t)block, pins)) {
+        const auto* raw = verifiedBlock(file, *reader, (size_t)block, pins);
+        if (!raw) {
           LOG_WARN("source block {} of {} is damaged", block, file.name);
           return false;
         }
+        const auto& verified = reader->blocks()[(size_t)block];
+        uint64_t records = std::min(end, verified.firstOrdinal + verified.nDocs) - ord;
+        expectedBytes += (uint64_t)raw->rawLen * records / verified.nDocs;
       } catch (const std::exception& e) {
         LOG_WARN("source block {} of {} could not be read: {}", block, file.name, e.what());
         return false;
@@ -271,17 +275,18 @@ private:
   boost::unordered_flat_map<std::string, OpenFile> opened;
   // Before the writer, which uses its prepared CDict, so it is destroyed after it.
   std::shared_ptr<const StoredCompressionDictionary> dictionary;
-  uint32_t dictId = 0;
+  uint64_t payingBytes = 0;    // SourceWriter::dictionaryPaysFrom, 0 without a dictionary
+  uint64_t expectedBytes = 0;  // uncompressed, of the records verified: what copy() will add
   std::unique_ptr<SourceFileSink> sink;
   std::unique_ptr<source::FileWriter> writer;
   std::string name;
   source::Codecs codecs;
 
-  // A block an output block would match: compressed with the current codec and
+  // A block an output block would match: compressed with the output's codec and
   // dictionary, or stored uncompressed because compression did not help.
   bool copyable(const source::FileReader::RawBlock& raw) const {
     if (raw.codec == source::Codec::NONE) return raw.dictId == 0;
-    return raw.codec == settings.codec && raw.dictId == (settings.codec == source::Codec::ZSTD ? dictId : 0);
+    return raw.codec == settings.codec && raw.dictId == writer->activeDictionary();
   }
 
   const source::FileReader* open(const SourceFileRef& file) {
@@ -349,7 +354,11 @@ private:
     auto now = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     writer = std::make_unique<source::FileWriter>(*sink, settings.writerOptions(), "merge", now);
-    if (settings.codec == source::Codec::ZSTD) SourceWriter::useDictionary(*writer, dictionary.get());
+    // Verification has sized the output: one that will pay for the dictionary
+    // uses it from its first block.
+    if (settings.codec == source::Codec::ZSTD) {
+      SourceWriter::useDictionary(*writer, dictionary.get(), expectedBytes >= payingBytes ? 0 : payingBytes);
+    }
   }
 };
 
@@ -381,13 +390,15 @@ std::unique_ptr<SourceRelocation> sourceFormatRelocation(
   return std::make_unique<FormatRelocation>(dir, settings, std::move(newName), std::move(dictionary));
 }
 
-std::string trainSourceDictionary(Directory& dir, const SourceSettings& settings,
-                                  std::span<const SourceMap* const> inputs) {
+SourceDictionary trainSourceDictionary(Directory& dir, const SourceSettings& settings,
+                                       std::span<const SourceMap* const> inputs, uint64_t previousSample) {
   auto format = settings.dictionaryFormat();
   if (format.codec != StoredChunkFormat::ZSTD || !format.dictionaryBytes) return {};
   size_t budget = StoredChunkCompressor::dictionarySampleBudget(format);
+  uint64_t least = std::max<uint64_t>(2 * previousSample, std::min(budget, MIN_SOURCE_DICTIONARY_SAMPLE));
+  if (least > budget) return {};
   // Files compress, so their bytes bound what they can contribute only from
-  // below; files holding less than a quarter of the budget are not worth opening.
+  // below; files holding less than a sixteenth of the sample are not worth opening.
   boost::unordered_flat_map<std::string, uint64_t> names;
   uint64_t fileBytes = 0;
   for (const auto* input : inputs) {
@@ -396,7 +407,7 @@ std::string trainSourceDictionary(Directory& dir, const SourceSettings& settings
       if (names.emplace(ref.name, ref.bytes).second) fileBytes += ref.bytes;
     }
   }
-  if (fileBytes * 4 < budget) return {};
+  if (fileBytes * 16 < least) return {};
   struct Open {
     std::shared_ptr<InputFile> input;
     std::unique_ptr<OperationReadScope> pins;  // the whole file, while `reader` views it; none when read by range
@@ -428,7 +439,8 @@ std::string trainSourceDictionary(Directory& dir, const SourceSettings& settings
       LOG_WARN("source file {} could not be opened for dictionary training: {}", name, e.what());
     }
   }
-  if (!blocks) return {};
+  // A block holds at least about blockBytes, except the last one of a file.
+  if (!blocks || std::max(fileBytes, blocks * settings.blockBytes) < least) return {};
   std::string samples;
   std::vector<size_t> sizes;
   samples.reserve(budget);
@@ -473,7 +485,7 @@ std::string trainSourceDictionary(Directory& dir, const SourceSettings& settings
     while (position & bit) { position ^= bit; bit >>= 1; }
     position ^= bit;
   }
-  if (samples.size() < budget) return {};
+  if (samples.size() < least) return {};
   // Bounded training blocks, as the stored-fields bootstrap cuts them.
   size_t block = std::max(StoredChunkCompressor::DICTIONARY_SAMPLE_BYTES,
                           (samples.size() + StoredChunkCompressor::MAX_DICTIONARY_SAMPLES - 1) /
@@ -482,7 +494,7 @@ std::string trainSourceDictionary(Directory& dir, const SourceSettings& settings
     sizes.push_back(std::min(block, samples.size() - offset));
   }
   size_t capacity = std::max((size_t)1024, std::min((size_t)format.dictionaryBytes, samples.size() / 100));
-  return StoredChunkCompressor::trainDictionary(samples, sizes, capacity);
+  return {StoredChunkCompressor::trainDictionary(samples, sizes, capacity), samples.size()};
 }
 
 }  // namespace luxir

@@ -25,6 +25,7 @@ private:
     uint64_t epoch = 0;
     StoredChunkFormat format;
     std::shared_ptr<const StoredDictionary> dictionary;
+    uint64_t sample = 0;  // see noteSample()
     std::map<std::pair<int, uint32_t>, std::shared_ptr<const StoredCompressionDictionary>> prepared;
   };
   using Slots = std::map<std::string, Slot, std::less<>>;
@@ -60,6 +61,7 @@ public:
       if (old != slots.end() && samePolicy(old->second.format, slot.format)) {
         slot.epoch = old->second.epoch;
         slot.dictionary = std::move(old->second.dictionary);
+        slot.sample = old->second.sample;
         slot.prepared = std::move(old->second.prepared);
       } else {
         slot.epoch = ++nextEpoch;
@@ -78,15 +80,37 @@ public:
     return Token{it->second.epoch, format};
   }
 
+  // Publishes the resource's first dictionary, or with `replace` one in place
+  // of a smaller one. Writers holding the old one keep it.
   bool publish(std::string_view resource, const Token& expected,
-               std::shared_ptr<const StoredDictionary> dictionary) {
+               std::shared_ptr<const StoredDictionary> dictionary, bool replace = false) {
     std::lock_guard lock(mutex);
     auto it = slots.find(resource);
     if (it == slots.end() || it->second.epoch != expected.epoch
-        || it->second.format != expected.format || it->second.dictionary
+        || it->second.format != expected.format
         || !expected.format.dictionaryBytes || !dictionary || dictionary->bytes().empty()) return false;
-    it->second.dictionary = std::move(dictionary);
+    auto& current = it->second.dictionary;
+    if (current && (!replace || current->bytes().size() >= dictionary->bytes().size())) return false;
+    current = std::move(dictionary);
+    it->second.prepared.clear();
     return true;
+  }
+
+  // The bytes the latest training sampled, whether or not it gave a
+  // dictionary. One recovered from a file counts as a hundred times its size.
+  void noteSample(std::string_view resource, const Token& expected, uint64_t sample) {
+    std::lock_guard lock(mutex);
+    auto it = slots.find(resource);
+    if (it == slots.end() || it->second.epoch != expected.epoch) return;
+    it->second.sample = std::max(it->second.sample, sample);
+  }
+
+  uint64_t sampled(std::string_view resource) {
+    std::lock_guard lock(mutex);
+    auto it = slots.find(resource);
+    if (it == slots.end()) return 0;
+    uint64_t implied = it->second.dictionary ? 100 * it->second.dictionary->bytes().size() : 0;
+    return std::max(it->second.sample, implied);
   }
 
   // Admission only needs presence, without preparing a CDict before its batch runs.

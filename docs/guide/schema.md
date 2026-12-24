@@ -671,7 +671,7 @@ release. Every key is optional.
 | `max_files` | a merged segment references at most this many source files plus the one it writes (more only when a file it would rewrite cannot be read and is kept as it is); files holding less than `1/max_files` of its live source bytes are rewritten together; default 32 |
 | `includes` | keep only these paths of each document's source; see [Documents](documents.md#keeping-only-part-of-the-source) |
 | `excludes` | keep all but these paths; at most one of `includes` and `excludes` |
-| `zstd_dictionary` | `zstd` only: one dictionary for the store, trained by the first merge holding enough source and used by every file written after it; default `true` |
+| `zstd_dictionary` | `zstd` only: one dictionary for the store, trained by the first merge holding 512 KiB of source, trained again as the store grows, and used by files large enough to gain from it; default `true` |
 | `zstd_dictionary_bytes` | dictionary capacity upper bound, 1024 to 262144; default 65536 |
 
 Inline stored resources keep physical copies by default. Set `"stored_copy": false`

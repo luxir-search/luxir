@@ -276,12 +276,29 @@ void FileWriter::useDictionary(uint32_t dictId) {
   throw std::invalid_argument("source dictionary " + std::to_string(dictId) + " was not added to this file");
 }
 
+void FileWriter::deferDictionary(uint32_t dictId, std::string_view bytes, const ZSTD_CDict_s* prepared,
+                                 uint64_t afterRawBytes) {
+  deferred = Deferred{dictId, bytes, prepared, afterRawBytes};
+  startDeferred();
+}
+
+void FileWriter::startDeferred() {
+  if (!deferred || rawBytes < deferred->afterRawBytes) return;
+  auto dict = *deferred;
+  deferred.reset();
+  addDictionary(dict.dictId, dict.bytes, dict.prepared);
+  useDictionary(dict.dictId);
+}
+
 void FileWriter::add(const Record& record) {
   if (finished) throw std::logic_error("source file already finished");
   if (record.id.size() > kMaxRawBlock || record.body.size() > kMaxRawBlock) {
     throw std::length_error("source record too large");
   }
-  if (idLens.empty()) blockFirst = nextOrdinal;
+  if (idLens.empty()) {
+    startDeferred();
+    blockFirst = nextOrdinal;
+  }
   idLens.push_back((uint32_t)record.id.size());
   bodyLens.push_back((uint32_t)record.body.size());
   versions.push_back(record.version);
@@ -332,6 +349,7 @@ void FileWriter::seal() {
 void FileWriter::emitBlock(Codec codec, uint32_t dictId, uint32_t first, uint32_t nDocs, uint32_t rawLen,
                            std::string_view payload) {
   if (payload.size() > kMaxRawBlock) throw std::length_error("source block too large");
+  rawBytes += rawLen;
   uint64_t at = offset;
   std::string out;
   out.reserve(kMaxDataHeaderBytes + payload.size() + kChecksumBytes);
