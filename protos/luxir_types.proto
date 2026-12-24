@@ -183,7 +183,73 @@ message Diversify {
   }
 }
 
+// Exact similarity between the stored vectors of a field and a query vector,
+// under the field's metric. A multi-valued field scores its closest vector.
+message VectorRerank {
+  string field = 1;
+  Vector query = 2;
+}
+
+// Phrase and proximity scores, summed over fields and phrases.
+message PhraseRerank {
+  string text = 1;                   // analyzed by each field's own analyzer
+  repeated WeightedField fields = 2; // text fields with positions or stored_phrases
+  int32 slop = 3;                    // as PhraseQuery.slop
+  // Lengths, in words, of the runs of consecutive words to score as phrases:
+  // [2, 3] scores every pair and every triple. Unset scores the whole text as
+  // one phrase. Each length must be in 2..10.
+  repeated int32 shingles = 4;
+}
+
+// One named input of an ExprRerank, computed for every hit in the window.
+message RerankSignal {
+  oneof kind {
+    VectorRerank vector = 1;
+    Query query = 2;
+    PhraseRerank phrase = 3;
+  }
+}
+
+// A value expression over the hit's scores, named signals and columns.
+message ExprRerank {
+  string expr = 1;
+  map<string, RerankSignal> signals = 2;
+}
+
+// A stage registered by a compiled-in plugin. JSON also accepts the registered
+// name as the arm key: {"my_ranker": {...}}.
+message PluginRerank {
+  string name = 1;
+  map<string, Val> params = 2;
+}
+
+// Rescores or reorders the first `window` hits of a ranked list, after
+// segments (or fusion sources) merge and before paging. Hits below the window
+// keep their order and score, below the window's hits.
+message RerankStage {
+  oneof kind {
+    VectorRerank vector = 1;
+    Query query = 2;                 // the hit's score under another query
+    PhraseRerank phrase = 3;
+    ExprRerank expr = 4;
+    PluginRerank plugin = 5;
+  }
+  // Default 100, 1..10000. Independent of offset and limit, and never larger
+  // than the previous stage's window.
+  optional int32 window = 10;
+  // The hit's new score, from _rerank (this stage's score) and score (its
+  // score coming in). Unset: _rerank. Required with query and phrase.
+  string combine = 11;
+  map<string, Val> vars = 12;        // $variables of combine or expr.expr
+  // fail (default) fails the request; skip leaves the stage's input untouched
+  // and adds a rerank_skipped warning.
+  string on_error = 13;
+  string score_column = 14;          // returns this stage's own score per hit
+}
+
 message TopDocs {
+  // Second-phase ranking stages, applied in order.
+  repeated RerankStage rerank = 28;
   // Operations evaluated on each returned row, with that row as incoming domain.
   map<string, SearchOp> row_ops = 26;
   // Plugin result decorators, executed only for emitted rows.
@@ -293,6 +359,8 @@ message Fusion {
   // Operations evaluated on each returned fused row, as TopDocs.row_ops.
   // domain.replay may name a clause of any enabled source or of filter.
   map<string, SearchOp> row_ops = 28;
+  // Second-phase ranking stages over the fused list, applied in order.
+  repeated RerankStage rerank = 31;
   // Plugin result decorators, executed only for emitted rows.
   map<string, Val> decorate = 27;
   // Named source queries. At least one source is required.

@@ -774,6 +774,37 @@ luxir::Query* ProtobufQueryParser::parseMultiMatch(const luxir::api::MultiMatchQ
   throw std::runtime_error(std::format("multi_match: unknown mode {}", (int)query.mode));
 }
 
+luxir::Query* ProtobufQueryParser::parsePhraseRerank(const luxir::api::PhraseRerank& phrase) {
+  constexpr size_t MAX_PHRASES = 1024;
+  if (phrase.text.empty()) throw RequestError("rerank phrase requires 'text'");
+  if (phrase.fields.empty()) throw RequestError("rerank phrase requires a non-empty 'fields' list");
+  if (phrase.slop < 0) throw RequestError("rerank phrase 'slop' must not be negative");
+  for (int32_t length : phrase.shingles) {
+    if (length < 2 || length > 10) throw RequestError("rerank phrase 'shingles' must be in 2..10");
+  }
+  std::vector<QueryBuilder::WeightedField> fields;
+  for (const auto& field : phrase.fields) {
+    float weight = field.weight.value_or(1.0f);
+    if (field.field.empty() || !std::isfinite(weight) || weight <= 0.0f) {
+      throw RequestError("rerank phrase 'fields' need a name and a finite weight > 0");
+    }
+    fields.push_back({field.field, weight});
+  }
+  QueryBuilder builder(
+      pool, schema, context.coerceContext, context.opName, context.warnings, &context.fields, context.view.get());
+  std::vector<Query*> phrases;
+  for (const auto& field : builder.resolveWeightedFields(fields, context.view)) {
+    if (field.target->path != context.fields.path()) {
+      throw RequestError("rerank phrase field '" + field.target->physicalName + "' is in another nested path");
+    }
+    builder.appendPhrases(*field.target, phrase.text, phrase.shingles, phrase.slop, field.weight, phrases);
+    if (phrases.size() > MAX_PHRASES) throw RequestError("rerank phrase has more than 1024 phrases");
+  }
+  if (phrases.empty()) return builder.matchNoDocs();
+  if (phrases.size() == 1) return phrases[0];
+  return luxir::DisMaxQuery::make(pool, pool.copy_span(std::span<Query*>(phrases)), 1.0f);
+}
+
 luxir::Query* ProtobufQueryParser::parseDisMax(const luxir::api::DisMaxQuery& query) {
   if (query.queries.empty()) {
     throw std::runtime_error("dis_max requires a non-empty 'queries' list");

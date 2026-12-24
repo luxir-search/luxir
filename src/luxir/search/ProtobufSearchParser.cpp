@@ -2713,6 +2713,24 @@ public:
       headSort = parseSorts(topDocsReq.collapse->head_sort);
     }
     auto* planningContext = createPlanningContext(name);
+    RerankPlan rerank;
+    if (!topDocsReq.rerank.empty()) {
+      if (placement == TopDocsPlacement::FUSION_SOURCE) {
+        throw RequestError("fusion source '" + std::string(name) + "' cannot rerank; put rerank on fusion");
+      }
+      if (placement == TopDocsPlacement::ROW_OP || collapse || diversify || !topDocsReq.row_ops.empty()) {
+        throw RequestError("rerank does not support collapse, diversify, row_ops or a list within a row operation");
+      }
+      if (parsedSorts.useFieldSort) throw RequestError("rerank requires a list ranked by score");
+      DecoratorContext::QuerySource source{resultQuery, *planningContext};
+      RerankContext context{req, parseContext, *view(), *planningContext, {&source, 1}, {}};
+      rerank = RerankPlan::parse(topDocsReq.rerank, context);
+      // Pages up to the window share one candidate list. A page past it is out
+      // of the stages' reach.
+      if (limit > 0 && offset < rerank.window()) {
+        topCount = std::max(topCount, std::min(maxDoc, (int64_t)rerank.window()));
+      }
+    }
     // One unconditional serial pass validates the complete effective query,
     // including score decorations that an unscored Weight would not consume.
     // Folded filters are already children of query; passive filters remain
@@ -2805,6 +2823,8 @@ public:
             .estimateCount = estimateCount,
         });
     req.addMaterializationStep(*qr);
+    qr->rerank = std::move(rerank);
+    if (!qr->rerank.empty()) req.addMaterializationStep<&TopDocsReq::bindRerank>(*qr);
     if (placement != TopDocsPlacement::FUSION_SOURCE) {
       if (!topDocsReq.decorate.empty()) {
         DecoratorContext::QuerySource source{qr->resultQuery, qr->planning};
@@ -3087,6 +3107,26 @@ public:
     fusion->missing = combination.missing;
     fusion->missingValue = combination.missingValue;
 
+    if (!fusionProto.rerank.empty()) {
+      if (collapse || !fusionProto.row_ops.empty()) {
+        throw RequestError(fusionPrefix(name) + "rerank does not support collapse or row_ops");
+      }
+      std::vector<DecoratorContext::QuerySource> queries;
+      std::vector<std::string_view> rerankSources;
+      int64_t candidates = 0;
+      for (auto* source : fusion->sources) {
+        queries.push_back({source->resultQuery, source->planning});
+        rerankSources.push_back(source->name);
+        candidates += source->topCount;
+      }
+      fusion->rerankPlanning = createPlanningContext(name);
+      RerankContext context{req, parseContext, *view(), *fusion->rerankPlanning, queries, rerankSources};
+      fusion->rerank = RerankPlan::parse(fusionProto.rerank, context);
+      if (fusionProto.rerank.front().window && *fusionProto.rerank.front().window > candidates && candidates < maxDoc) {
+        req.warnOnce("rerank_window", fusionPrefix(name) + "the rerank window is larger than the limits of all sources together");
+      }
+      req.addMaterializationStep<&FusionOp::bindRerank>(*fusion);
+    }
     fusion->collapse = collapse;
     if (collapse && !fusionProto.collapse->head_sort.empty()) {
       fusion->headSort = parseSorts(fusionProto.collapse->head_sort);

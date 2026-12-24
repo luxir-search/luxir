@@ -251,6 +251,7 @@ bool TopDocsReq::mayComposeExactCountTopK() const {
 }
 
 void TopDocsReq::declareReads(ReadDeclarer& reads) const {
+  rerank.declareReads(reads);
   assert(sourceSelection);
   const auto& selected = *sourceSelection;
   int32_t membership = Query::membershipWeightFlags(selected.requestFlags);

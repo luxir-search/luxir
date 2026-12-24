@@ -21,6 +21,7 @@
 #include "luxir/search/DocSet.h"
 #include "luxir/search/EmitDocs.h"
 #include "luxir/search/MergeableCollector.h"
+#include "luxir/search/Reranker.h"
 #include "luxir/util/MemPool.h"
 #include "luxir/util/thread.h"
 
@@ -122,6 +123,9 @@ public:
   void materialize() override;
   // Bind the decorators against all materialized sources in source order.
   void bindDecorators();
+  RerankPlan rerank;
+  Query::PlanningContext* rerankPlanning = nullptr;
+  void bindRerank();
 
   bool needsCount() const {
     return fusionProto.count_limit.has_value()
@@ -786,6 +790,11 @@ public:
         return [this, subCalc]() { subCalc->acceptAll(taskGroup, fusedDomains); };
       });
 
+      RerankedList* ranked = nullptr;
+      if (!op.rerank.empty() && op.topCount > 0) {
+        ranked = arenaCreate<RerankedList>(op.req.arena, op.req);
+        rerankFused(*ranked);
+      }
       int64_t numCollected = std::min((int64_t)fusedList.size(), op.topCount);
       int64_t totalHits = (int64_t)rowDocs.size();
       auto getDocList = [this](SearchResponse* resp) -> luxir::api::DocList& {
@@ -793,11 +802,13 @@ public:
       };
       DocEmission emission = underBucketSlot()
           ? DocEmission::FINAL_RESPONSE : DocEmission::STREAM;
+      auto columns = rowColumns();
+      if (ranked) columns.insert(columns.end(), ranked->columns.begin(), ranked->columns.end());
 
       emitDocsResponse(op.req, *op.view, op.flags, getDocList,
         numCollected,
-        [this](int64_t i) { return fusedList[i].first; },
-        [this](int64_t i) { return fusedList[i].second; },
+        [this, ranked](int64_t i) { return ranked ? ranked->hits[(size_t)i].doc : fusedList[i].first; },
+        [this, ranked](int64_t i) { return ranked ? ranked->hits[(size_t)i].score : fusedList[i].second; },
         totalHits,
         op.fusionProto.fields,
         op.fusionProto.batch_size,
@@ -806,7 +817,28 @@ public:
         op.fusionProto.get_scores,
         op.fusionProto.document_format,
         // Ranked by the fused score: _sort_ is that score.
-        emission, {}, false, false, rowColumns(), op.decorators, nullptr);
+        emission, {}, false, false, columns, op.decorators, nullptr);
+    }
+
+    // Run the stages over the head of fusedList, with each source's evidence.
+    void rerankFused(RerankedList& ranked) {
+      auto& op = thisOp();
+      size_t numSources = op.sources.size();
+      size_t depth = std::min(fusedList.size(), (size_t)std::max(op.topCount, (int64_t)op.rerank.window()));
+      ranked.hits.reserve(depth);
+      for (size_t i = 0; i < depth; i++) ranked.add(fusedList[i].first, fusedList[i].second);
+      constexpr float MISSING = std::numeric_limits<float>::quiet_NaN();
+      for (size_t s = 0; s < numSources; s++) {
+        auto& source = ranked.addSource(op.sources[s]->name, depth);
+        for (size_t i = 0; i < depth; i++) {
+          const auto& cell = cells[(size_t)rowOf.find(fusedList[i].first)->second * numSources + s];
+          bool returned = cell.rank != 0;
+          source.raw[i] = returned ? cell.raw : MISSING;
+          source.normalized[i] = returned ? cell.normalized : MISSING;
+          source.rank[i] = returned ? (float)cell.rank : MISSING;
+        }
+      }
+      ranked.run(op.req, *op.view, op.rerank, op.fusionProto.offset);
     }
 
     // The op's row-operation columns, plus the explain_sources column when
@@ -893,6 +925,7 @@ public:
       bytes = saturatingAdd(bytes, child->facetBucketResidentBytes());
     }
     if (collapse != nullptr) bytes = saturatingAdd(bytes, collapsedResidentBytes());
+    bytes = saturatingAdd(bytes, rerank.residentBytes(std::max(topCount, (int64_t)rerank.window()), sources.size()));
     return bytes;
   }
 };

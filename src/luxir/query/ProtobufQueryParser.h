@@ -106,6 +106,10 @@ public:
   static std::string_view getString(const luxir::api::Val& val);
 
   Query* parse(const luxir::api::Query& pquery);
+
+  // The sum of the phrase scores a rerank stage asks for; matches nothing when
+  // the text has no phrase.
+  Query* parsePhraseRerank(const luxir::api::PhraseRerank& phrase);
 };
 
 } // luxir

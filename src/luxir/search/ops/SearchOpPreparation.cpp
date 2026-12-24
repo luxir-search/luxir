@@ -33,6 +33,7 @@ void QueryFacetReq::declareReads(ReadDeclarer& reads) const {
 }
 
 void FusionOp::declareReads(ReadDeclarer& reads) const {
+  rerank.declareReads(reads);
   if (!filters.empty()) declareFilterReads(reads, filters, sources.front()->planning, Query::NEED_SCORES);
 }
 
@@ -63,6 +64,17 @@ Query::Context& TopDocsReq::decoratorQueryContext() {
 void TopDocsReq::bindDecorators() {
   HitDecorator::QuerySource bound{resultQuery, decoratorQueryContext()};
   for (auto& decorator : decorators) decorator.bind(*view, {&bound, 1});
+}
+
+void TopDocsReq::bindRerank() {
+  HitDecorator::QuerySource bound{resultQuery, decoratorQueryContext()};
+  rerank.bind({&bound, 1}, planning);
+}
+
+void FusionOp::bindRerank() {
+  std::vector<HitDecorator::QuerySource> bound;
+  for (auto* source : sources) bound.push_back({source->resultQuery, source->decoratorQueryContext()});
+  rerank.bind(bound, *rerankPlanning);
 }
 
 void TopDocsReq::validateRowExecution() const {

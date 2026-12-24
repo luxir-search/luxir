@@ -1425,6 +1425,41 @@ public:
   //     expands to multiple tokens consumes extra positions, and every later
   //     value is shifted by that overflow so the caller's gaps survive
   //     multi-token expansion and trailing stop words.
+  // The phrases of `text` in one field: every run of n consecutive words for
+  // each n of `lengths`, or the whole text when it is empty. A run of fewer
+  // than two words is no phrase, so a short text can append nothing.
+  void appendPhrases(const ResolvedFieldHandle& target, std::string_view text,
+                     std::span<const int32_t> lengths, int32_t slop, float boost,
+                     std::vector<Query*>& out) {
+    textFieldType(target);
+    TokenChain& tc = textChain(target);
+    Token& tok = tc.getToken();
+    std::vector<std::string_view> terms;
+    std::vector<int64_t> positions;
+    std::vector<size_t> words;  // the first term at each distinct position
+    int64_t position = -1;
+    tc.setValue(text);
+    tc.reset();
+    while (tc.tail->incrementToken()) {
+      position += (int64_t)tok.positionIncrement;
+      if (positions.empty() || positions.back() != position) words.push_back(terms.size());
+      terms.push_back(poolCopy(fitTerm(target, tok.text)));
+      positions.push_back(position);
+    }
+    tc.end();
+    words.push_back(terms.size());
+    size_t count = words.size() - 1;
+    auto add = [&](size_t first, size_t length) {
+      size_t begin = words[first], size = words[first + length] - begin;
+      out.push_back(buildPhrase(target, std::span(terms).subspan(begin, size),
+                                std::span<const int64_t>(positions).subspan(begin, size), slop, boost));
+    };
+    if (lengths.empty() && count >= 2) add(0, count);
+    for (int32_t length : lengths) {
+      for (size_t first = 0; first + (size_t)length <= count; first++) add(first, (size_t)length);
+    }
+  }
+
   Query* createPhraseQuery(std::string_view field, std::span<const std::string_view> values,
                            std::span<const int32_t> valuePositions = {}, int32_t slop = 0,
                            float boost = 1.0f) {

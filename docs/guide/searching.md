@@ -1569,3 +1569,111 @@ queries that need a prepare pass (a kNN in `top_docs.query`; replaying a named
 kNN is supported), and `row_ops` on individual fusion sources (use
 `fusion.row_ops`). Group operations on collapsed lists are unaffected. Row results count against the request's memory limit; their size
 grows with page size times the inner limit.
+
+## Reranking
+
+`rerank` is a list of stages that rescore or reorder only the best hits of a
+ranked list. The first phase stays cheap and finds candidates; a stage can
+then afford exact vectors, phrases or a longer formula. A stage runs once over
+the merged list, before `offset` and `limit`:
+
+```json
+{
+  "query": "body_t:(lightweight running shoes)",
+  "limit": 10,
+  "get_scores": true,
+  "rerank": [
+    {"phrase": {"text": "lightweight running shoes", "fields": ["title_t^2", "body_t"], "shingles": [2, 3]},
+     "window": 200, "combine": "score + 0.5 * def(_rerank, 0)"},
+    {"vector": {"field": "emb_v", "query": [0.12, -0.4, 0.33]},
+     "window": 50, "combine": "0.3 * normalize(score) + 0.7 * normalize(_rerank)"}
+  ]
+}
+```
+
+A stage has exactly one kind:
+
+| Kind | The stage's score, `_rerank` |
+|---|---|
+| `vector` | Exact similarity between the stored vectors of `field` and `query`, as an exact kNN scores it. The closest vector of a multi-valued field counts. |
+| `query` | The hit's score under another [query](query-reference.md). The hit need not match. kNN queries are rejected; use `vector`. |
+| `phrase` | The phrase score of `text`, summed over `fields`. The whole text is one phrase; `shingles: [2, 3]` scores every run of two and of three words instead. `slop` allows gaps, as in a phrase query. |
+| `expr` | A value expression, optionally over named signals. |
+| a plugin's name | Whatever the [plugin](../dev/plugins.md#reranking-stages) computes, from its own parameters. |
+
+and these options:
+
+| Option | Meaning |
+|---|---|
+| `window` | How many of the best hits the stage sees: default 100, at most 10,000, and not more than the stage before it. |
+| `combine` | A value expression for the hit's new score. Unset, the new score is `_rerank`. `query` and `phrase` require it, because a hit that does not match has no `_rerank`. |
+| `vars` | Values of the `$variables` in `combine` or `expr`. |
+| `score_column` | Returns the stage's own score with each hit, under this name. |
+| `on_error` | `fail` (default), or `skip` to keep the list as it was before the stage and add a `rerank_skipped` warning. |
+
+Hits below the window keep their order and stay below the window's hits, so a
+score can increase at that boundary. The window does not depend on `offset` or
+`limit`: pages of one list join without gaps or repeats, and a page that starts
+past the first window skips the stages. Counts, facets and other operations
+describe the first phase's matches.
+
+### Rerank expressions
+
+`combine` and `expr` are [value expressions](value-expressions.md) that also
+read these names:
+
+| Name | Value |
+|---|---|
+| `score` (or `_score`) | The hit's score coming into the stage |
+| `_rerank` | This stage's score (`combine` only) |
+| `_first` | The first-phase score |
+| `_rank` | The hit's position in the window, from 1 |
+| `normalize(x)` | `x` scaled to 0..1 by its smallest and largest value in the window; 1 when they are all equal |
+| `window_rank(x)` | The rank of `x` in the window, highest first, from 1; equal values share a rank |
+
+A value can be missing: a hit without a vector, or one the query does not
+match. `def(_rerank, 0)` supplies a default. A hit whose new score is missing
+is placed after the window's other hits, in its previous order, and shows its
+previous score; `score` is missing for it in the next stage. `normalize` and
+`window_rank` skip missing values.
+
+An `expr` stage can compute several signals and combine them in one formula. A
+signal is a `vector`, `query` or `phrase`, written as in a stage:
+
+```json
+{"expr": {
+   "expr": "normalize(score) + 2 * normalize(sim) + 0.1 * log1p(popularity_i)",
+   "signals": {
+     "sim": {"vector": {"field": "emb_v", "query": [0.12, -0.4, 0.33]}}
+   }},
+ "window": 100}
+```
+
+Without signals, `{"expr": "score * $w + popularity_i", "vars": {"w": 2}}` is
+enough. A signal hides a field of the same name, which `col("name")` still
+reads.
+
+### Reranking a fusion
+
+`fusion.rerank` works on the fused list. Its candidates are the hits the
+sources returned, so give the sources a `limit` that fills the window; a
+`rerank_window` warning says when they cannot. Expressions can also read each
+source by name: `lexical` is the value fusion combined for the hit,
+`raw(lexical)` the source's own score and `rank(lexical)` its rank from 1. All
+are missing when the source did not return the hit. Quote a name that is not an
+identifier: `raw("my source")`.
+
+```json
+{"fusion": {
+   "rrf": {},
+   "sources": {
+     "lexical": {"query": "body_t:shoes", "limit": 100},
+     "semantic": {"query": {"knn": {"field": "emb_v", "query": [0.12, -0.4, 0.33], "k": 100}}, "limit": 100}
+   },
+   "rerank": [{"expr": "def(normalize(raw(lexical)), 0) + 2 * def(raw(semantic), 0)", "window": 100}]
+}}
+```
+
+Lists sorted by fields, `collapse`, `diversify`, `row_ops`, lists inside a row
+operation and individual fusion sources cannot be reranked. A list takes at
+most 16 stages, and an `expr` stage at most 16 signals.
