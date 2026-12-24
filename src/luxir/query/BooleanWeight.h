@@ -2371,6 +2371,7 @@ private:
     std::span<float> scores;
     int32_t index = 0;
     int32_t size = 0;
+    int32_t doc = -1;  // the next one while a block is filled
   };
 
   // Cheapest producer leads; candidate filters are owned by windowFilter.
@@ -2713,35 +2714,42 @@ private:
     return doc;
   }
 
-  int32_t refillLeadGroupTerm(BufferedTerm& term, int32_t upTo) {
-    if (term.index < term.size) return term.docs[(size_t) term.index];
+  LUXIR_NOINLINE int32_t refillLeadGroupTerm(BufferedTerm& term, int32_t upTo) {
     term.index = 0;
     term.size = term.scorer->fillScoreBlock(
         term.docs.data(), term.scores.data(), kChunk, upTo);
     return term.size == 0 ? PostingsReader::END : term.docs[0];
   }
 
-  int32_t fillLeadTermGroupScoreBlock(int32_t* docs, float* scores,
-                                      int32_t count, int32_t upTo) {
+  // The next docs of the leading union and their scores.  A term that has none
+  // left before upTo is not asked again.
+  LUXIR_NOINLINE int32_t fillLeadTermGroupScoreBlock(int32_t* docs, float* scores,
+                                                     int32_t count, int32_t upTo) {
+    auto nextDoc = [&](BufferedTerm& term) LUXIR_INLINE {
+      return term.index < term.size ? term.docs[(size_t) term.index]
+                                    : refillLeadGroupTerm(term, upTo);
+    };
+    int32_t doc = PostingsReader::END;
+    for (auto& term : leadGroupTerms) {
+      term.doc = nextDoc(term);
+      doc = std::min(doc, term.doc);
+    }
     int32_t filled = 0;
-    while (filled < count) {
-      int32_t doc = PostingsReader::END;
-      for (auto& term : leadGroupTerms) {
-        doc = std::min(doc, refillLeadGroupTerm(term, upTo));
-      }
-      if (doc >= upTo) break;
-
+    while (filled < count && doc < upTo) {
       float score = 0.0f;
+      int32_t next = PostingsReader::END;
       for (auto& term : leadGroupTerms) {
-        if (term.index < term.size
-            && term.docs[(size_t) term.index] == doc) {
+        if (term.doc == doc) {
           score += term.scores[(size_t) term.index];
           term.index++;
+          term.doc = nextDoc(term);
         }
+        next = std::min(next, term.doc);
       }
       docs[filled] = doc;
       scores[filled] = score;
       filled++;
+      doc = next;
     }
     return filled;
   }
@@ -2825,7 +2833,7 @@ private:
     return write;
   }
 
-  int32_t applyTermGroupToCandidates(size_t clause, int32_t size) {
+  LUXIR_NOINLINE int32_t applyTermGroupToCandidates(size_t clause, int32_t size) {
     size_t words = ((size_t) size + 63) >> 6;
     std::fill(groupMatchBits.begin(), groupMatchBits.begin() + (ptrdiff_t) words, 0);
     std::fill(groupScores.begin(), groupScores.begin() + size, 0.0f);
