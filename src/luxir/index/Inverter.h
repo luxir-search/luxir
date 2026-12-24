@@ -69,6 +69,8 @@ public:
   PostingsWriter postingsWriter;
 
   const std::shared_ptr<Schema> schema;
+  std::function<bool(std::string_view)> existingField;
+
   using StoredDictionaryProvider = std::function<std::shared_ptr<const StoredCompressionDictionary>(
       std::string_view, const StoredChunkFormat&)>;
   StoredDictionaryProvider storedDictionaryProvider;

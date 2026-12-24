@@ -33,8 +33,14 @@ void TextFieldType::signatureProps(SignatureProps& out) const {
     out["norms"] = hasNorms() ? "true" : "false";
   }
   out["offsets"] = offsets ? "true" : "false";
+  if (endpos) out["endpos"] = "true";
   out["stored_phrases"] = storedPhrases ? "true" : "false";
   out["analyzer"] = analyzer_->canonical;
+}
+
+void ValueEndsFieldType::signatureProps(SignatureProps& out) const {
+  IntFieldType::signatureProps(out);
+  out["value_ends_source"] = "\"" + sourceLabel + "\"";
 }
 
 void StrFieldType::signatureProps(SignatureProps& out) const {

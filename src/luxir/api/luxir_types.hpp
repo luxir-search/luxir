@@ -401,6 +401,7 @@ struct FieldDef {
   std::optional<bool> normalize_on_write;
   std::optional<bool> norms;
   std::optional<bool> offsets;
+  std::optional<bool> endpos;
   std::optional<bool> stored_phrases;
   std::optional<bool> ignore_malformed;
   std::optional<bool> ignore_z_value;

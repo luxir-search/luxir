@@ -19,6 +19,8 @@
 
 namespace luxir {
 
+class IndexReader;
+
 // Which fields the field: syntax of the string dialects can reach.
 //
 // Indexed term fields.  FREE_TEXT controls bare expansion; fields without it
@@ -48,6 +50,8 @@ class FieldResolver {
   using Handles = boost::unordered_node_map<std::string, ResolvedFieldHandle,
                                             PackedTermHash, PackedTermEqual>;
   Schema& schema;
+  IndexReader* reader;
+  void requireProjection(std::string_view name);
   std::vector<std::string>* explanations;
   using Memos = std::array<Handles, (size_t)OpClass::PRIMARY + 1>;
   Memos fields;  // one memo per OpClass
@@ -76,8 +80,8 @@ class FieldResolver {
 
 public:
   explicit FieldResolver(Schema& schema, std::vector<std::string>* explanations = nullptr,
-                         std::string_view path = {})
-      : schema(schema), explanations(explanations) { setPath(path); }
+                         std::string_view path = {}, IndexReader* reader = nullptr)
+      : schema(schema), reader(reader), explanations(explanations) { setPath(path); }
 
   std::string_view path() const { return viewPath; }
 
@@ -104,6 +108,10 @@ public:
         } catch (const RequestError& e) {
           throw RequestError("Field '" + std::string(name) + "'" + where() + ": " + e.what(), e.code);
         }
+      }
+      if (reader && target.path == viewPath && target.fieldType->isDerived()
+          && dynamic_cast<ValueEndsFieldType*>(target.fieldType)) {
+        requireProjection(target.physicalName);
       }
       found = memo.emplace(std::string(name), std::move(target)).first;
     }

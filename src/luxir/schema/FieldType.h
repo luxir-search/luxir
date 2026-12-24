@@ -363,7 +363,7 @@ public:
   // Whether the field can tell a phrase from its words.
   bool matchesPhrases() { return hasPositions() || storedPhrases; }
   bool offsets = true;  // Record position checkpoints beside stored text.
-  bool endpos = false;  // Exclusive value ends. Currently set only by hand-built field definitions.
+  bool endpos = false;  // Store exclusive value ends.
 
   // Positions jump by this between values of a multi-valued text field. The
   // gap discourages ordinary phrase matches but does not isolate values:
@@ -495,6 +495,16 @@ public:
   std::optional<int64_t> tryCoerceColInt64(
       const api::Val& val, std::string_view fieldName,
       const CoerceContext& context = {}) const override;
+};
+
+class ValueEndsFieldType final : public IntFieldType {
+public:
+  const std::string sourceLabel;
+
+  ValueEndsFieldType(std::string_view name, flag_type flags, std::string_view source)
+      : IntFieldType(name, flags), sourceLabel(source) {}
+  KeyProjection keyProjection() const override { return KeyProjection::NONE; }
+  void signatureProps(SignatureProps& out) const override;
 };
 
 class DecimalFieldType : public FieldType {

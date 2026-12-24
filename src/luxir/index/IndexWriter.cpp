@@ -2290,6 +2290,12 @@ Inverter& IndexWriter::obtainInverter(uint64_t updateVersion, std::shared_ptr<Sc
           return storedDictionaries.lookup(resource, format);
         });
     newInverter->sourceSeq = &nextSourceSeq;
+    newInverter->existingField = [this](std::string_view name) {
+      auto reader = snapshots.readers.getReader();
+      auto path = spaceParentPath(name);
+      if (!path.empty()) reader = reader->view(path);
+      return reader->hasPhysicalField(name);
+    };
     newInverter->getPostingsWriter().idFilterOptions = idFilterOptions;
     inverter = newInverter.get();
     inverter->updateVersions(updateVersion);

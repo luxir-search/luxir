@@ -285,6 +285,8 @@ private:
             try {
               input = ValueExprParser(valueOptions, arena).parsePartial(
                   *cur, function.natures, function.acceptsGeoPoints);
+            } catch (const ApiError&) {
+              throw;
             } catch (const std::runtime_error& error) {
               throw std::runtime_error(fmt::format(
                   "op '{}': {}", opts.opName, error.what()));

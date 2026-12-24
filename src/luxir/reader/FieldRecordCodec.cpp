@@ -976,6 +976,62 @@ FieldRecordHeader FieldRecordCodec::fieldHeader(std::span<const char> bytes, int
   return header;
 }
 
+struct FieldRecordLayoutBuilder {
+  static FieldRecordPtr build(const FieldRecordHeader& header, int32_t ordinal,
+                              const BlockLayout& layout, int32_t runCount, BoundsKind bounds) {
+    auto parts = header.parts;
+    auto totalsOffset = DecodedFieldRecord::totalsOffset(parts);
+    auto boundsOffset = DecodedFieldRecord::boundsOffset(parts, header.flags);
+    auto* base = (char*)::operator new(layout.allocationBytes(runCount));
+    FieldRecordPtr record(::new (base) DecodedFieldRecord(header, ordinal));
+
+    auto* table = ::new (base + sizeof(DecodedFieldRecord)) PartOffset[parts.size()];
+    for (auto offset : layout.offsets) {
+      if (offset) *table++ = offset;
+    }
+    if (header.flags & FieldType::INDEX_DOCS) ::new (base + totalsOffset) IndexedTotals(header.indexedTotals);
+    auto* boundsData = base + boundsOffset;
+    switch (bounds) {
+      case BoundsKind::SCALAR: ::new (boundsData) ScalarBounds(std::get<ScalarBounds>(header.bounds)); break;
+      case BoundsKind::DICTIONARY: ::new (boundsData) DictionaryBounds(std::get<DictionaryBounds>(header.bounds)); break;
+      case BoundsKind::GEO: ::new (boundsData) GeoBounds(std::get<GeoBounds>(header.bounds)); break;
+      case BoundsKind::INTERVAL: ::new (boundsData) IntervalBounds(std::get<IntervalBounds>(header.bounds)); break;
+      case BoundsKind::NONE: break;
+    }
+    return record;
+  }
+
+  static FieldRecordPtr valueEnds(PackedTerm name, const DecodedFieldRecord& source, FieldType::flag_type flags) {
+    auto* ends = source.valueEnds();
+    assert(ends);
+    FieldRecordHeader header;
+    header.name = name;
+    header.type = FieldType::INT;
+    header.flags = FieldType::COLUMN_STORED | FieldType::DERIVED
+        | (flags & (FieldType::MULTI_VALUED | FieldType::MULTI_ARRAY));
+    header.docsWithField = source.docsWithField;
+    header.numValues = source.numValues;
+    header.bounds = ends->bounds;
+    header.parts.add(FieldPart::COLUMN);
+    header.parts.set(FieldPart::DOCS, bool(source.docsBitmap()));
+    header.parts.set(FieldPart::VALUE_RANKS, bool(source.endValueRanks()));
+    auto offset = DecodedFieldRecord::boundsOffset(header.parts, header.flags);
+    BlockLayout layout(offset + sizeof(ScalarBounds), header.parts, ColumnKind::NUMBER);
+    auto record = build(header, -1, layout, 0, BoundsKind::SCALAR);
+    auto* base = reinterpret_cast<char*>(const_cast<DecodedFieldRecord*>(record.get()));
+    layout.place<NumberColumn>(base, FieldPart::COLUMN) = ends->number;
+    if (header.parts.has(FieldPart::DOCS)) layout.place<Slice>(base, FieldPart::DOCS) = source.docsBitmap();
+    if (header.parts.has(FieldPart::VALUE_RANKS))
+      layout.place<Slice>(base, FieldPart::VALUE_RANKS) = source.endValueRanks();
+    return record;
+  }
+};
+
+FieldRecordPtr FieldRecordCodec::projectValueEnds(PackedTerm name, const DecodedFieldRecord& source,
+                                                FieldType::flag_type flags) {
+  return FieldRecordLayoutBuilder::valueEnds(name, source, flags);
+}
+
 FieldRecordPtr FieldRecordCodec::decode(std::span<const char> bytes, int32_t maxDoc, FileSizes files, int32_t ordinal,
                                        SegmentReadContext context) {
   Reader in(bytes, Errors(RECORD_ERROR, context));
@@ -998,29 +1054,14 @@ FieldRecordPtr FieldRecordCodec::decode(std::span<const char> bytes, int32_t max
   auto kind = columnKind(header);
   auto bounds = std::holds_alternative<std::monostate>(header.bounds)
       ? BoundsKind::NONE : boundsKind(header.type, header.flags);
-  auto totalsOffset = DecodedFieldRecord::totalsOffset(parts);
   auto boundsOffset = DecodedFieldRecord::boundsOffset(parts, header.flags);
   BlockLayout layout(boundsOffset + boundsBytes(bounds), parts, kind);
   static_assert(alignof(TermRun) <= MAX_ALIGN && std::is_trivially_destructible_v<TermRun>);
   static_assert((uint64_t)Postings::MAX_TERM_BLOCKS * sizeof(TermRun)
                 + std::numeric_limits<PartOffset>::max() <= UINT32_MAX);
   static_assert(std::is_trivially_destructible_v<DecodedFieldRecord>);
-  auto* base = (char*)::operator new(layout.allocationBytes(runCount));
-  FieldRecordPtr record(::new (base) DecodedFieldRecord(header, ordinal));
-
-  auto* table = ::new (base + sizeof(DecodedFieldRecord)) PartOffset[parts.size()];
-  for (auto offset : layout.offsets) {
-    if (offset) *table++ = offset;
-  }
-  if (header.flags & FieldType::INDEX_DOCS) ::new (base + totalsOffset) IndexedTotals(header.indexedTotals);
-  auto* boundsData = base + boundsOffset;
-  switch (bounds) {
-    case BoundsKind::SCALAR: ::new (boundsData) ScalarBounds(std::get<ScalarBounds>(header.bounds)); break;
-    case BoundsKind::DICTIONARY: ::new (boundsData) DictionaryBounds(std::get<DictionaryBounds>(header.bounds)); break;
-    case BoundsKind::GEO: ::new (boundsData) GeoBounds(std::get<GeoBounds>(header.bounds)); break;
-    case BoundsKind::INTERVAL: ::new (boundsData) IntervalBounds(std::get<IntervalBounds>(header.bounds)); break;
-    case BoundsKind::NONE: break;
-  }
+  auto record = FieldRecordLayoutBuilder::build(header, ordinal, layout, runCount, bounds);
+  auto* base = reinterpret_cast<char*>(const_cast<DecodedFieldRecord*>(record.get()));
 
   PartChecks checks(header, maxDoc, files);
   if (parts.has(FieldPart::TERMS)) {

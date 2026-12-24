@@ -422,6 +422,7 @@ public:
 class IndexReader : public std::enable_shared_from_this<IndexReader> {
   struct FieldNameEntry;
   struct FieldTotals;
+  struct EndProjection;
 
 public:
   using Segment = ::luxir::Segment;
@@ -434,8 +435,11 @@ public:
     friend class IndexReader;
     const FieldNameEntry* entry = nullptr;
     const Segment* segments = nullptr;
+    const EndProjection* projection = nullptr;
     FieldSegments(const FieldNameEntry* entry, const Segment* segments)
         : entry(entry), segments(segments) {}
+    FieldSegments(const EndProjection* projection, const Segment* segments)
+        : segments(segments), projection(projection) {}
     int32_t ordinalAt(size_t segment) const;
     const FieldTotals& totals() const;
 
@@ -443,7 +447,7 @@ public:
     FieldSegments() = default;
     const DecodedFieldRecord* at(size_t segment) const;
     const DecodedFieldRecord* at(const Segment& segment) const {
-      assert(!entry || (segment.ord >= 0 && (size_t)segment.ord < size()
+      assert(!exists() || (segment.ord >= 0 && (size_t)segment.ord < size()
                          && &segments[segment.ord] == &segment));
       return at((size_t)segment.ord);
     }
@@ -636,6 +640,24 @@ private:
   // This cache belongs to the scoped reader. The shared space can outlive
   // the schema and a child's coverage depends on its own live rows.
   FieldSegments physicalField(std::string_view name) const;
+  FieldSegments projectValueEnds(std::string_view name, const ValueEndsFieldType& type) const;
+
+  struct EndProjection {
+    std::string packedName;
+    struct Record {
+      const DecodedFieldRecord* source = nullptr;
+      std::atomic<const DecodedFieldRecord*> projected{nullptr};
+      ~Record();
+    };
+    std::unique_ptr<Record[]> records;
+    size_t numSegments;
+    FieldType::flag_type flags;
+    FieldTotals totals;
+
+    EndProjection(std::string_view name, size_t segments, FieldType::flag_type flags);
+    size_t allocatedBytes() const;
+    const DecodedFieldRecord* at(size_t segment) const;
+  };
 
   struct ValueEndsCoverage {
     struct Missing {
@@ -644,12 +666,14 @@ private:
     };
     std::mutex mutex;
     std::map<std::string, std::optional<Missing>, std::less<>> missing;
+    std::map<std::string, std::unique_ptr<EndProjection>, std::less<>> projections;
     size_t bytes = 0;
     ~ValueEndsCoverage();
   };
   mutable ValueEndsCoverage valueEndsCoverage;
   OnceFlag retrievableOnce;
   std::vector<RetrievableField> retrievable;
+  std::vector<std::unique_ptr<std::string>> retrievableEnds;
   OnceFlag searchableOnce;
   std::vector<std::string> searchable;
 
@@ -750,6 +774,7 @@ public:
   // Validate this schema's type against the field's persisted segment types
   // on access. Unused fields never prevent opening or using a reader.
   FieldSegments field(std::string_view name) const;
+  bool hasPhysicalField(std::string_view name) const { return physicalField(name).exists(); }
 
   // Entry point for operations that require complete TEXT value ends. The
   // returned physical field can be absent when no segment has the source.

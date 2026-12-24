@@ -124,6 +124,7 @@ FieldRecordHeader fieldHeader(std::span<const char> bytes, int32_t maxDoc, size_
 // The file inventory bounds each slice. The ordinal is the record's field table position.
 FieldRecordPtr decode(std::span<const char> bytes, int32_t maxDoc, field_parts::FileSizes fileSizes,
                       int32_t ordinal, SegmentReadContext context = SegmentReadContext());
+FieldRecordPtr projectValueEnds(PackedTerm name, const DecodedFieldRecord& source, FieldType::flag_type flags);
 } // namespace FieldRecordCodec
 
 // A field's record as readers use it ("fieldInfo"). One heap block of exactly the size
@@ -142,6 +143,7 @@ public:
   const int32_t ordinal;  // Position in the space's field table and key in the reader's per-field caches.
 
 private:
+  friend struct FieldRecordLayoutBuilder;
   friend FieldRecordPtr FieldRecordCodec::decode(std::span<const char>, int32_t, field_parts::FileSizes,
                                                 int32_t, SegmentReadContext);
   const FieldPartSet parts;  // Which parts have slots in the table.

@@ -2443,7 +2443,27 @@ public:
   void parseRowOps(SearchOp& owner, const decltype(api::TopDocs::row_ops)& rowOps,
                    std::span<const std::string_view> fields,
                    const NamedClauses& scope, int depth) {
-    if (rowOps.empty()) return;
+    if (rowOps.empty()) {
+      // Only ends need coverage validated even when there will be no hits.
+      for (auto field : fields) {
+        if (!field.contains("__")) continue;
+        auto leaf = field;
+        auto path = view()->path();
+        if (leaf.starts_with('/')) {
+          leaf.remove_prefix(1);
+          path = {};
+        }
+        while (leaf.starts_with("../") && !path.empty()) {
+          leaf.remove_prefix(3);
+          path = spaceParentPath(path);
+        }
+        if (leaf.contains('*') || dynamic_cast<ValueEndsFieldType*>(
+                req.schema->getFieldTypePtr(Schema::qualify(path, leaf)))) {
+          resolveReturnFields(req, *view(), std::span(&field, 1), {}, false, owner.decorators);
+        }
+      }
+      return;
+    }
     if (depth >= maxOpDepth) throw RequestError("row_ops exceeds the operation nesting limit");
     // Explicit names can be validated now. The emitter checks discovered fields
     // against the row operation's extra column when there are rows to return.

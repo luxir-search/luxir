@@ -2133,11 +2133,12 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
   }
   auto isPattern = [](std::string_view f) { return f.find('*') != std::string_view::npos; };
   ArenaResource mr(&req.arena);
-  FieldResolver resolver(*req.schema, req.resolvedFields, reader.path());
+  FieldResolver resolver(*req.schema, req.resolvedFields, reader.path(), &reader);
   auto relative = [&](std::string_view name) {
     return reader.path().empty() ? name : name.substr(reader.path().size() + 1);
   };
   auto pushDiscovered = [&](const IndexReader::RetrievableField& field) {
+    if (dynamic_cast<ValueEndsFieldType*>(field.type)) reader.field(field.name);
     auto output = relative(field.name);
     if (extraNames.contains(output)) {
       throw RequestError("Extra column '" + std::string(field.name)
@@ -2265,10 +2266,14 @@ inline void appendReturnFields(SearchRequest& req, IndexReader& reader,
         if (req.schema->isNestedPath(qualified)) { pushMapped(f); continue; }
       }
       resolver.requireLocalPattern(f);
-      if (!discover) continue;
+      if (!discover && !f.contains("__")) continue;
       forEachFieldPattern(reader.retrievableFields(), f, [&](const auto& field) { return relative(field.name); },
           [](const auto& field) { return field.derived; }, [&](const auto& field) {
-            if (taken.insert(relative(field.name)).second) pushDiscovered(field);
+            if (discover) {
+              if (taken.insert(relative(field.name)).second) pushDiscovered(field);
+            } else if (dynamic_cast<ValueEndsFieldType*>(field.type)) {
+              reader.field(field.name);
+            }
           });
     }
   }

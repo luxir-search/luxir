@@ -121,7 +121,9 @@ void Inverter::clearUndoLog() {
 
 
 Inverter::InputHandler& Inverter::createInputHandler(std::string_view name) {
-  auto resolved = schema->resolveInput(name);
+  auto resolved = schema->resolveInput(name, [&](std::string_view root) {
+    return existingField && existingField(root);
+  });
   requireInputSpace(name);
   auto space = inputSpace;
   auto fieldType = resolved.owner ? resolved.owner->primary : schema->getFieldTypeEx(resolved.physicalName);
@@ -183,7 +185,8 @@ Inverter::InputHandler& Inverter::createInputHandler(std::string_view name) {
   if (!plugin || plugin->builtinPrimary) addBranch("self", resolved.physicalName, fieldType);
   if (resolved.owner) {
     for (const auto& [label, type] : resolved.owner->variants) {
-      if (!type->isPluginOutput()) addBranch(label, resolved.logicalName + "__" + label, type);
+      if (!type->isPluginOutput() && !dynamic_cast<ValueEndsFieldType*>(type.get()))
+        addBranch(label, resolved.logicalName + "__" + label, type);
     }
   }
   if (writer) {

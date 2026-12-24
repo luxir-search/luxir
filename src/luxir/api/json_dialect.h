@@ -1009,6 +1009,8 @@ struct from<JSON, luxir::api::FieldDef> {
             util::from_json<V>(value.norms, ctx, vit, vend);
           } else if (key == "offsets") {
             util::from_json<V>(value.offsets, ctx, vit, vend);
+          } else if (key == "endpos") {
+            util::from_json<V>(value.endpos, ctx, vit, vend);
           } else if (key == "stored_phrases") {
             util::from_json<V>(value.stored_phrases, ctx, vit, vend);
           } else if (key == "unit") {

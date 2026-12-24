@@ -3762,6 +3762,9 @@ message FieldDef {
   // to newly indexed documents; merges keep what each document has.
   optional bool offsets = 41;
 
+  // TEXT with indexed positions only. Store the exclusive end of each value.
+  optional bool endpos = 42;
+
   // VECTOR only. Keep the first truncate_dims components of every indexed
   // and query vector, for Matryoshka (MRL) embeddings whose prefixes are
   // usable embeddings. Requires dims (the full input dimension, which must be
