@@ -35,21 +35,23 @@ encoding, which needs a frozen copy of its own before that.
   anywhere else (a second call for one doc, or one before `startDoc`).
 - **Merges move pointers, not bytes.** The merged map is the inputs' runs over
   the same files, following the merge's own document mapping
-  (`SegmentMerger::docMapping`), so a merge that reorders documents only produces
-  more runs. A file is referenced as it is while at least `min_live_ratio`
-  (default 0.5) of its documents is live, it is at least `min_file_bytes`
-  (default 4 MiB), and it holds at least `1/max_files` (default 32) of the
-  segment's live source bytes. Any other file has its live records copied into
-  one new file (`mergeSources` over a `SourceRelocation`): full blocks
-  compressed with the current codec and dictionary are copied without
-  recompression, and partial blocks (a flush's last block) and blocks of an
-  older codec or dictionary are repacked, so trickle ingest does not leave
-  files of tiny blocks and old blocks move to the dictionary. A segment
-  therefore references at most `max_files + 1` files (more only when a file
-  the cap would relocate cannot be verified and stays referenced), and space amplification
-  per referenced file is at most `1 / min_live_ratio`. When more than
-  `max_files` files qualify, the ones with the most live bytes stay referenced,
-  since they cost the most to copy.
+  (`SegmentMerger::docMapping`), so a merge that reorders documents only
+  produces more runs. A file is referenced as it is while at least
+  `min_live_ratio` (default 0.5) of its documents is live, it is at least
+  `min_file_bytes` (default 4 MiB), and it holds at least `1/max_files`
+  (default 32) of the segment's live source bytes. Any other file has its live
+  records copied into one new file (`mergeSources` over a `SourceRelocation`):
+  full blocks compressed with the current codec and dictionary are copied
+  without recompression, and partial blocks (a flush's last block) and blocks
+  of an older codec or dictionary are repacked. A block a flush wrote (its file
+  header's origin tells) is also recompressed, at a higher level: that happens
+  once, and source is written once and kept for as long as its documents.
+  Trickle ingest then does not leave files of tiny blocks and old blocks move
+  to the dictionary. A segment therefore references at most `max_files + 1`
+  files (more only when a file the cap would relocate cannot be verified and
+  stays referenced), and space amplification per referenced file is at most `1
+  / min_live_ratio`. When more than `max_files` files qualify, the ones with
+  the most live bytes stay referenced, since they cost the most to copy.
 - The layout code (`SourceMerge`) knows files, ordinals and runs; what a record
   holds is the source format's business, behind the relocation seam.
 - **Switching the store off deletes existing sources.** With

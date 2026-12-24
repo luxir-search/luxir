@@ -1209,7 +1209,7 @@ SourceSettings SourceSettings::resolve(const api::StoredResourceDef& def) {
   if (def.zstd_level) {
     if (codec != StoredCodec::ZSTD) fail("zstd_level requires codec zstd");
     if (*def.zstd_level < 1 || *def.zstd_level > 22) fail("zstd_level must be 1 to 22");
-    out.zstdLevel = *def.zstd_level;
+    out.zstdLevel = out.mergeZstdLevel = *def.zstd_level;
   }
   if (def.chunk_size_bytes) {
     if (*def.chunk_size_bytes < 1024 || *def.chunk_size_bytes > 4 * 1024 * 1024) {

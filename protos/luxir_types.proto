@@ -3861,7 +3861,8 @@ message FieldDef {
 // Chunk settings for one stored-field group (a FieldDef stored_resource).
 // Every setting is optional; absent selects the default. Changes apply to
 // segments written afterwards. A merge recompresses its inputs unless their
-// codec and chunk limits already match; the level alone does not count.
+// codec and chunk limits already match; the level alone does not count, except
+// that "_source_" blocks a flush wrote are recompressed at the merge level.
 //
 // The reserved resource "_source_" is the optional store of every document as
 // it was submitted (see docs/design/source-store.md). It always uses the
@@ -3877,8 +3878,9 @@ message StoredResourceDef {
   // Chunk compression; absent selects lz4 for inline resources or zstd for "_source_".
   optional Codec codec = 1;
 
-  // ZSTD level from 1 (fastest) to 22 (smallest). Absent selects 3. Only valid
-  // with codec zstd.
+  // ZSTD level from 1 (fastest) to 22 (smallest). Absent selects 3, and for
+  // "_source_" 7 in merges that rewrite a flushed block. Only valid with codec
+  // zstd.
   optional int32 zstd_level = 2;
 
   // Target uncompressed bytes per chunk, 1024 to 4194304. Absent selects

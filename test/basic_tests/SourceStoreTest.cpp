@@ -443,6 +443,54 @@ TEST_F(SourceStoreTest, dictionaryTrainingSamplesLazyStorageByRange) {
   EXPECT_LT(read * 2, fileBytes);
 }
 
+// A merge recompresses what a flush wrote, at a higher level, once: blocks of a
+// file a merge wrote are copied. An explicit zstd_level applies to both.
+TEST_F(SourceStoreTest, mergeRecompressesFlushedBlocksOnce) {
+  for (bool explicitLevel : {false, true}) {
+    CollectionHelper helper;
+    helper.clear();
+    enableSource(helper, [&](Resource& r) {
+      r.zstd_dictionary = false;
+      if (explicitLevel) r.zstd_level = 3;
+    });
+    auto iw = helper.getIndexWriter();
+    auto firstPayload = [&](std::string& origin) {
+      auto names = sourceFileNames(*readDurableIndexInfo(iw->dir));
+      EXPECT_EQ(1u, names.size());
+      auto bytes = iw->dir.readAll(names[0]);
+      auto file = source::FileReader::open(*bytes);
+      origin = file->header().origin;
+      source::FileReader::RawBlock raw;
+      EXPECT_TRUE(file->rawBlock(0, raw));
+      return std::string(raw.payload);
+    };
+    std::vector<Doc> docs;
+    for (int i = 0; i < 60; i++) docs.push_back(flatdoc("id", std::to_string(i), "body_t", scientificText(800, i)));
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    std::string origins[4];
+    auto flushed = firstPayload(origins[0]);
+    auto merged = [&](const char* id, std::string& origin) {
+      EXPECT_TRUE(helper.index(flatdoc("id", id), UpdateMessage::COMMIT).success);
+      EXPECT_TRUE(forceMerge(helper).success);
+      return firstPayload(origin);
+    };
+    auto once = merged("a", origins[1]);
+    auto twice = merged("b", origins[2]);
+    EXPECT_NE(SOURCE_MERGE_ORIGIN, origins[0]);
+    EXPECT_EQ(SOURCE_MERGE_ORIGIN, origins[1]);
+    EXPECT_EQ(explicitLevel, flushed == once);
+    if (!explicitLevel) { EXPECT_LT(once.size(), flushed.size()); }
+    EXPECT_EQ(once, twice);
+    if (explicitLevel) {
+      // Back at the default levels, merges compress at 7 but keep the level 3
+      // blocks a merge wrote. Recompressing them would change their bytes.
+      enableSource(helper, [](Resource& r) { r.zstd_dictionary = false; });
+      EXPECT_NE(iw->getSchema()->source.zstdLevel, iw->getSchema()->source.mergeZstdLevel);
+      EXPECT_EQ(flushed, merged("c", origins[3]));
+    }
+  }
+}
+
 TEST_F(SourceStoreTest, mergeReferencesFilesWorthKeeping) {
   CollectionHelper helper;
   auto iw = helper.getIndexWriter();

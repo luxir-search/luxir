@@ -5058,7 +5058,6 @@ void IndexWriter::mergeSourceFiles(Directory& outputDir, const std::vector<SegIn
   // merges holding much more train larger ones; it compresses what this merge
   // relocates and later flushes.
   auto format = schema.source.dictionaryFormat();
-  auto dictionary = storedDictionaries.lookup(Postings::SOURCE_RESOURCE, format);
   if (format.dictionaryBytes) {
     if (auto token = storedDictionaries.token(Postings::SOURCE_RESOURCE, format)) {
       auto trained = trainSourceDictionary(dir, schema.source, inputs,
@@ -5067,10 +5066,10 @@ void IndexWriter::mergeSourceFiles(Directory& outputDir, const std::vector<SegIn
       if (!trained.bytes.empty()) {
         storedDictionaries.publish(Postings::SOURCE_RESOURCE, *token,
                                    std::make_shared<const StoredDictionary>(std::move(trained.bytes)), true);
-        dictionary = storedDictionaries.lookup(Postings::SOURCE_RESOURCE, format);
       }
     }
   }
+  auto dictionary = storedDictionaries.lookup(Postings::SOURCE_RESOURCE, schema.source.mergeDictionaryFormat());
   auto relocation = sourceFormatRelocation(outputDir, schema.source, [&] {
     relocatedFile = Postings::getSourceFileName(nextSourceSeq.fetch_add(1), writerEpoch);
     return relocatedFile;

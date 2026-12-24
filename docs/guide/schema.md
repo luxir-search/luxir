@@ -667,7 +667,7 @@ release. Every key is optional.
 | `enabled` | `false` keeps the entry but stops storing sources for new documents. **It also deletes existing sources: the next merge of a segment drops that segment's sources and their files for good, and switching the store on again does not bring them back.** Absent means `true` |
 | `layout` | `separated`, the only layout `_source_` takes (absent selects it) |
 | `codec` | `zstd` (default) or `lz4` |
-| `zstd_level` | `zstd` only: 1 to 22; default 3 |
+| `zstd_level` | `zstd` only: 1 to 22, for flushes and merges alike; by default flushes compress at 3 and a merge that rewrites a flushed block at 7 |
 | `chunk_size_bytes` | target uncompressed bytes per block, 1024 to 4194304; default 16384. One document larger than this gets a block of its own |
 | `max_docs_per_chunk` | most documents per block, 1 to 65536; absent lets the bytes alone close a block |
 | `min_live_ratio` | a merge keeps referencing a source file while at least this fraction of its documents is live, and rewrites the live ones otherwise; above 0 up to 1, default 0.5 |
