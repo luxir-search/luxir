@@ -60,12 +60,19 @@ static void expectLeafVisitOrders(const IntColReader& reader) {
   }
 }
 
+// How far a sketch may read from a rank `fromEnd` inside a tail: the points
+// are spaced by up to 1/32 of their distance from the end, and thinning moves
+// the rank read at the next one by up to 1/SKETCH_TOLERANCE of its own.
+static double sketchTailTolerance(double fromEnd) {
+  double next = fromEnd + fromEnd / 32;
+  return std::max(1.0, next + next / NumColumnFormat::SKETCH_TOLERANCE - fromEnd);
+}
+
 // The persisted value sketch against the sorted values: ranks strictly
 // increase from 0 to n - 1 and values never decrease; within SKETCH_TAIL of
 // either end every point holds its rank's exact value, and the sketch counts
-// the values below any value there within twice 1/SKETCH_TOLERANCE of its
-// distance from the end (the points it is thinned from are spaced by as much
-// again), or within one. Returns the sorted values.
+// the values below any value there within sketchTailTolerance. Returns the
+// sorted values.
 static std::vector<int64_t> expectValueSketch(
     const IntColReader& reader, std::span<const int64_t> values) {
   constexpr int64_t kTail = NumColumnFormat::SKETCH_TAIL;
@@ -95,7 +102,7 @@ static std::vector<int64_t> expectValueSketch(
     int64_t fromEnd = std::min(rank, n - 1 - rank);
     if (fromEnd >= kTail || (rank > 0 && sorted[(size_t)rank] == sorted[(size_t)rank - 1])) continue;
     EXPECT_NEAR((double)rank, sketch.countBelow(sorted[(size_t)rank]),
-                std::max(1.0, (double)fromEnd * 2 / NumColumnFormat::SKETCH_TOLERANCE)) << "rank=" << rank;
+                sketchTailTolerance((double)fromEnd)) << "rank=" << rank;
   }
   return sorted;
 }
@@ -1559,7 +1566,7 @@ TEST_F(IntColTest, valueSketchEstimates) {
     };
     auto tolerance = [&](double rank) {
       double fromEnd = std::min(rank, (double)n - rank);
-      return fromEnd < (double)kTail ? std::max(1.0, fromEnd / 16) + 1
+      return fromEnd < (double)kTail ? sketchTailTolerance(fromEnd) + 1
                                      : (double)n / 25;
     };
     double previous = -1;
@@ -1615,10 +1622,87 @@ TEST_F(IntColTest, valueSketchEstimates) {
     EXPECT_EQ(500000, sketch.valueAt(trueBelow(500000) + mass / 2));
   });
 
+  // Short runs far apart: each is within tolerance of the line through the
+  // others, and keeps its count. The order of the values does not matter.
+  std::vector<int64_t> steps(16384);
+  for (int64_t i = 0; i < (int64_t)steps.size(); i++) steps[(size_t)i] = i / 256 * 1000;
+  for (bool shuffled : {false, true}) {
+    if (shuffled) std::shuffle(steps.begin(), steps.end(), std::mt19937_64(7));
+    check(steps, [&](auto& sketch, auto&) {
+      EXPECT_EQ(128, sketch.size());
+      for (int64_t v = 0; v < 64000; v += 1000) {
+        EXPECT_NEAR(256, sketch.countBelow(v + 1) - sketch.countBelow(v), 4) << "v=" << v;
+      }
+      EXPECT_EQ(256, sketch.countBelow(32001) - sketch.countBelow(32000));
+    });
+  }
+
+  // A jump between two sampled ranks: their spacing and the thinning compound.
+  std::vector<int64_t> jump(30000);
+  for (int64_t r = 0; r < (int64_t)jump.size(); r++) {
+    jump[(size_t)r] = 8193 <= r && r < 8712 ? 8711000 + (r - 8193) : 1000 * r;
+  }
+  check(jump, none);
+
   // Rising and falling streams fill the high or the low tail on every
   // value; the selection trims keep them exact.
   std::vector<int64_t> falling(ramp.rbegin(), ramp.rend());
   check(falling, none);
+}
+
+// thinSketch against the points it is given: the ends stay, every run of equal
+// values keeps both of its own, and the rank read at any point's value is within
+// 1/SKETCH_TOLERANCE of its distance from the nearer end, or under one.
+TEST_F(IntColTest, thinSketchKeepsRanksAndSteps) {
+  using Point = NumColumnFormat::SketchPoint;
+  auto thin = [](const std::vector<Point>& points) {
+    auto kept = points;
+    NumColumnFormat::thinSketch(kept);
+    EXPECT_EQ(points.front().rank, kept.front().rank);
+    EXPECT_EQ(points.back().rank, kept.back().rank);
+    int64_t last = points.back().rank;
+    NumColumnFormat::ValueSketch sketch((const char*)kept.data(), (int64_t)kept.size(), last + 1);
+    auto keeps = [&](const Point& p) {
+      auto at = std::ranges::lower_bound(kept, p.rank, {}, &Point::rank);
+      return at != kept.end() && at->rank == p.rank && at->value == p.value;
+    };
+    for (size_t i = 0, end; i < points.size(); i = end) {
+      for (end = i + 1; end < points.size() && points[end].value == points[i].value;) end++;
+      if (end - i > 1) {
+        EXPECT_TRUE(keeps(points[i]) && keeps(points[end - 1])) << "rank=" << points[i].rank;
+      }
+      double tolerance = (double)std::min(points[i].rank, last - points[i].rank) / NumColumnFormat::SKETCH_TOLERANCE;
+      EXPECT_NEAR((double)points[i].rank, sketch.countBelow(points[i].value), std::max(1.0, tolerance) + 1e-6)
+          << "rank=" << points[i].rank;
+    }
+    return kept.size();
+  };
+
+  std::vector<Point> ramp, constant, steps;
+  for (int64_t i = 0; i < 100000; i++) {
+    ramp.push_back({i, i * 7 - 50000});
+    constant.push_back({i, 42});
+    steps.push_back({i, i / 100 * 1000});
+  }
+  EXPECT_EQ(2u, thin(ramp));
+  EXPECT_EQ(2u, thin(constant));
+  EXPECT_EQ(2000u, thin(steps));
+  EXPECT_EQ(1u, thin({{0, 5}}));
+  EXPECT_EQ(2u, thin({{0, INT64_MIN}, {9, INT64_MAX}}));
+
+  // Random spacing, runs and jumps, up to the whole int64 range.
+  std::mt19937_64 random(7);
+  for (int round = 0; round < 500; round++) {
+    std::vector<Point> points;
+    Point p{0, round % 2 ? INT64_MIN : -1000};
+    for (int i = 0; i < 300; i++) {
+      points.push_back(p);
+      p.rank += 1 + (int64_t)(random() % (random() % 8 ? 4 : 500));
+      uint64_t gap = random() % 3 == 0 ? 0 : random() % 20 ? random() % 1000 : random() >> 10;
+      if ((uint64_t)INT64_MAX - (uint64_t)p.value > gap) p.value = (int64_t)((uint64_t)p.value + gap);
+    }
+    thin(points);
+  }
 }
 
 // Only the columns field-sort planning reads persist a value sketch: a
