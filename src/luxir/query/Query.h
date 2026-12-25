@@ -966,6 +966,11 @@ public:
       // supplier must bound what a full read costs. Its windows and matches
       // stay those it produces without the hint.
       int64_t prefixSpan = std::numeric_limits<int64_t>::max();
+      // Economics only: the fewest documents a sibling matches, where the
+      // consumer reads this supplier's whole membership to intersect it with
+      // its siblings'. Declining leaves the consumer to a plan that can check
+      // that sibling's documents instead.
+      int64_t siblingCost = std::numeric_limits<int64_t>::max();
       // Ask only whether native pruned scores need no survivor rescoring.
       bool requireExactRankingScores = false;
       // With it: ask whether one clause makes the whole score. Then no pass
