@@ -537,7 +537,7 @@ TEST(DirectWriterTest, VersityBusyStagingDefersAutomaticButForcedUsesCache) {
       allowance = std::max(allowance, numberedBytes(inputInventory(writer, bucket.options.bucket, bucket.prefix, name)));
     }
   }
-  LuxirNode writer(bucket.config(cold, 2 * MiB, allowance), Mode::PULL);
+  LuxirNode writer(bucket.config(cold, kTooSmallCache, allowance), Mode::PULL);
   auto main = CollectionHelper(writer).getIndexWriter();
   CollectionHelper otherHelper(writer, "other");
   auto other = otherHelper.getIndexWriter();

@@ -14,6 +14,7 @@
 #include "luxir/store/StorageReadError.h"
 #include "luxir/store/cache/CacheDirFactory.h"
 #include "luxir/index/SegmentMerger.h"
+#include "luxir/reader/PointsReader.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -445,20 +446,18 @@ TEST(CacheLayerConfigurationTest, ChunkSizeOptionReachesTheCache) {
 
 // A force merge whose inputs are several times the cache: each batch releases
 // what it read, and a term merge holds only windows of its sources.
-class CacheLimitedMergeTest : public ::testing::TestWithParam<bool> {};
+class CacheLimitedMergeTest : public ::testing::TestWithParam<std::tuple<bool, const char*>> {};
 
 TEST_P(CacheLimitedMergeTest, MergesInputsLargerThanTheCache) {
   auto path = std::filesystem::temp_directory_path() / ("luxir-cache-merge-" + newUuid());
   auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
-  auto window = SegmentMerger::readWindowBytes;
-  SegmentMerger::readWindowBytes = 64 << 10;
-  auto restore = scope_guard([&] { SegmentMerger::readWindowBytes = window; });
   auto config = cachedConfig("fs", path.string());
-  config.store.options["cache"]["bytes"] = "16MiB";
+  auto [sorted, cacheBytes] = GetParam();
+  config.store.options["cache"]["bytes"] = cacheBytes;
   config.index.merge_factor = 1000;
   LuxirNode node(config, LuxirNode::Mode::PULL);
   CollectionHelper h(node);
-  if (GetParam()) {
+  if (sorted) {
     std::pmr::monotonic_buffer_resource arena;
     api::SchemaDef def;
     std::string error;
@@ -517,7 +516,79 @@ TEST_P(CacheLimitedMergeTest, MergesInputsLargerThanTheCache) {
   EXPECT_EQ(before, counts());
 }
 
-INSTANTIATE_TEST_SUITE_P(Orders, CacheLimitedMergeTest, ::testing::Bool());
+// Points and ordinals of several values, with more bytes of points than the
+// smallest cache holds: a merge reads their leaves a window at a time.
+TEST_P(CacheLimitedMergeTest, MergesColumnsLargerThanTheCache) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-cache-columns-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  auto config = cachedConfig("fs", path.string());
+  auto [sorted, cacheBytes] = GetParam();
+  config.store.options["cache"]["bytes"] = cacheBytes;
+  config.index.merge_factor = 1000;
+  LuxirNode node(config, LuxirNode::Mode::PULL);
+  CollectionHelper h(node);
+  if (sorted) {
+    std::pmr::monotonic_buffer_resource arena;
+    api::SchemaDef def;
+    std::string error;
+    ASSERT_TRUE(api::read_json(def, R"({"index_sort":{"keys":[{"field":"rank_i"}]}})", arena, &error)) << error;
+    h.collection().updateSchema(def, api::SchemaRequest_::Mode::SET);
+  }
+  constexpr int SEGMENTS = 4, DOCS = 10000, POINTS = 24;
+  uint64_t random = 11;
+  auto next = [&] { return random = random * 6364136223846793005ULL + 1442695040888963407ULL; };
+  // By value; the merge gives documents new ids, so each point names its document by key.
+  std::vector<std::pair<int64_t, int64_t>> expected;
+  for (int seg = 0; seg < SEGMENTS; ++seg) {
+    CollectionHelper::UpdateBuilder update;
+    for (int i = 0; i < DOCS; ++i) {
+      std::vector<int64_t> when;
+      for (int v = 0; v < POINTS; ++v) when.push_back((int64_t)(next() >> 17));
+      std::vector<std::string> tags;
+      for (int v = 0; v < 4; ++v) tags.push_back("tag" + std::to_string((next() >> 33) % 5000));
+      update.add(flatdoc("id", std::to_string(seg * DOCS + i), "when_dts", when, "tags_ss", tags,
+                         "rank_i", (int)((next() >> 33) % 1000), "key_i", seg * DOCS + i));
+      for (auto value : when) expected.emplace_back(value, seg * DOCS + i);
+    }
+    ASSERT_TRUE(h.submit(update.commit()).success);
+  }
+  uint64_t leaves = 0;
+  auto pointsOf = [&](bool merged) {
+    std::vector<std::pair<int64_t, int64_t>> values;
+    auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+    EXPECT_EQ(merged ? 1u : (size_t)SEGMENTS, reader->segments().size());
+    for (auto& segment : reader->segments()) {
+      OperationReadScope reads;
+      ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
+      auto& postings = segment.postingsReader();
+      auto field = postings.fieldInfo("when_dts");
+      leaves += field->points()->leavesBytes;
+      IntColReader keys(postings, *postings.fieldInfo("key_i"));
+      IntColReader::BlockValues keyAt(keys, false);
+      ColumnRange window;
+      PointsReader points(postings, *field, &window);
+      std::vector<int64_t> leaf(points.maxPointsPerLeaf());
+      std::vector<uint32_t> docs(leaf.size()), scratch(leaf.size());
+      for (uint32_t i = 0; i < points.leafCount(); ++i) {
+        auto n = points.decodeLeafInto(i, leaf, docs, scratch);
+        for (uint32_t p = 0; p < n; ++p) values.emplace_back(leaf[p], keyAt.valueAt(docs[p]));
+      }
+    }
+    std::ranges::sort(values);
+    return values;
+  };
+  std::ranges::sort(expected);
+  ASSERT_EQ(expected, pointsOf(false));
+  ASSERT_GT(leaves, 4ULL << 20);
+
+  CollectionHelper::UpdateBuilder merge;
+  auto merged = h.submit(merge.commit(true, 1));
+  ASSERT_TRUE(merged.success) << merged.error_code << " " << merged.error_message;
+  EXPECT_EQ(expected, pointsOf(true));
+}
+
+INSTANTIATE_TEST_SUITE_P(Orders, CacheLimitedMergeTest,
+                         ::testing::Combine(::testing::Bool(), ::testing::Values("16MiB", "8MiB", "4MiB")));
 
 namespace {
 // How a force merge is made to fail, and what it must leave behind: every
