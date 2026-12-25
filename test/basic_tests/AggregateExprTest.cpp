@@ -2985,7 +2985,8 @@ TEST_F(AggregateExprTest, denseInlineMergePropagatesAggregateFailure) {
   req->execute(true);
 
   ASSERT_TRUE(req->ok()) << req->errorMsg();
-  EXPECT_GT(stats.denseMerges.load(), 0u);
+  // One worker can take all the segments, and then there is nothing to merge.
+  EXPECT_EQ(stats.denseTables.load() > 1, stats.denseMerges.load() > 0);
   const auto* result = req->responses[0]->proto.ops.at("f")->facetResult();
   const auto& values =
       std::get<api::ArrVal>(result->ops.at("metric")->kind).v;
