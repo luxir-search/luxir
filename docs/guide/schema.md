@@ -1091,6 +1091,32 @@ the conjunction of their distinct terms. Indexed hits use phrase frequency,
 so scores can differ across segments. Verification reads and re-analyzes
 candidates, so selective filters can reduce its cost.
 
+### Value ends
+
+Set `"endpos": true` on a text field with indexed positions to search from the
+[start or end of a value](query-language.md#phrases-at-value-boundaries). Each text
+variant can record the ends of its own analysis. New collections enable this
+for `_name` and `_names`; set it explicitly for a field based on `_t`.
+Set `"endpos": false` to turn it off. Omitting it keeps the inherited setting.
+
+The read-only integer field `title__endpos` exposes the ends recorded for
+`title`. For a single value it gives the number of analyzed positions,
+including holes left by removed words. Retrieve it with
+`"fields":["id","title__endpos"]`, or filter with `title__endpos:[0 TO 3]`
+for titles with at most three positions. The end for variant `title__en` is
+`title__endpos_en`.
+
+For several values, the ends are absolute positions. For `["a b","c d"]` the
+ends are `[2,104]`. Subtract the preceding end and 100 to get each later
+value's width. A range on the integer view matches any of its ends.
+
+After enabling the switch on a populated field, rewrite every live document
+that supplies it, or delete the documents you no longer need. Queries using
+marks or the end field (including `"fields":["title__*"]`) fail with `value_ends_incomplete`, naming the segment
+and asking you to reindex, until every live value is covered. If old segments
+lack indexed positions, build a new collection with positions and reindex
+into it.
+
 ### BM25 parameters
 
 A larger `k1` lets repeated terms keep adding score; `0` scores presence only.
@@ -1255,6 +1281,7 @@ Templates can carry variants and defaults. The default schema includes
     "_name": {
       "type": "text",
       "analyzer": {"tokenizer": "unicode_word", "filters": ["nfkc_cf", "fold"]},
+      "endpos": true,
       "variants": {"s": {"parent": "_s"}},
       "defaults": {"value": "s"}
     },

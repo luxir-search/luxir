@@ -306,9 +306,12 @@ Set exactly one input form:
 | `words` | Unanalyzed word strings, each passed through analysis. |
 | `terms` | Already analyzed string terms. |
 | `terms_bin` | Already analyzed byte terms for typed protobuf callers. |
-| `positions` | Optional explicit positions aligned with `terms`/`terms_bin`. |
+| `positions` | Optional explicit positions aligned with `words`, `terms`, or `terms_bin`, including any marks. |
 | `slop` | Maximum spread of query-adjusted positions. Default `0`; must be non-negative. |
 | `analyzer` | Optional [registered analyzer name](#query-time-analyzer) for `text` or `words`. Incompatible with `terms` and `terms_bin`. |
+
+On fields with `endpos: true`, [value marks](query-language.md#phrases-at-value-boundaries)
+anchor a phrase to the beginning or end of one value.
 
 Slop is not simply the number of intervening words. An adjacent transposition
 costs `2`, and multi-valued text fields have a position gap of `100`. See
@@ -339,9 +342,11 @@ of the expansions' postings rather than once per expansion, and the last
 position scores as one term whose document frequency is the expansions'
 combined. Phrases with an expanded position do not use block-max pruning.
 
-Text that analyzes to a single word matches documents containing any
-expansion. Text that analyzes to no words, or a prefix with no indexed
-expansion, matches nothing. The expression form is
+A single word with [value marks](query-language.md#phrases-at-value-boundaries)
+expands and matches within those marks. Without marks, a single word matches
+documents containing any expansion. A string made only of marks follows the
+same rules as `phrase`. Other text that analyzes to no words, or a prefix with
+no indexed expansion, matches nothing. The expression form is
 `match_phrase_prefix('way of ki', field=title_t, slop=1)`.
 
 ## Prefix
