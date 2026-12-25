@@ -15,6 +15,7 @@
 #include "luxir/search/IndexReader.h"
 #include "test/CollectionHelper.h"
 #include "test/DurableIndexInfo.h"
+#include "test/ExamplePluginHooks.h"
 #include "test/LuxirTest.h"
 #include "test/SignalGate.h"
 #include "test/TestUtils.h"
@@ -22,7 +23,6 @@
 using namespace luxir;
 using namespace luxir::test;
 
-void exampleSetOverlayOpenMode(int mode);
 void exampleFailOverlayBuilds(int count, bool expired = false);
 void exampleSetOverlayVersion(uint32_t version);
 std::string exampleFieldListText(const AuxReader& reader);
@@ -215,7 +215,7 @@ TEST_F(SegmentOverlayPluginTest, invalidDefinitionsFailTheSchemaRequest) {
     }
   };
   expectError(R"({"segment_overlays":[{"name":"f","kind":"nope","fields":["a_s"]}]})",
-              "unknown segment overlay kind 'nope'; valid kinds: example_field_list, example_field_list_required");
+              "unknown segment overlay kind 'nope'; valid kinds: example_absent_prefix, example_field_list, example_field_list_required");
   expectError(R"({"segment_overlays":[{"name":"F","kind":"example_field_list","fields":["a_s"]}]})", "invalid overlay name");
   expectError(R"({"segment_overlays":[{"name":"f","kind":"example_field_list"}]})", "names no fields");
   expectError(R"({"segment_overlays":[{"name":"f","kind":"example_field_list","fields":["a_s"],"params":{"x":1}}]})",

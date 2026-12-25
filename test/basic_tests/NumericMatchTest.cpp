@@ -9,6 +9,7 @@
 #include "luxir/query/NumericPredicateQuery.h"
 #include "luxir/query/QueryPrep.h"
 #include "luxir/util/NumericUtils.h"
+#include "luxir/util/random.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
@@ -195,6 +196,56 @@ TEST_F(NumericMatchTest, rareLeadUsesPostingsAndCandidateFilterUsesColumn) {
     EXPECT_EQ(lo == 8 ? 6 : 1021, count);
   }
 
+}
+
+// A dense flag's column fills cheaper than its postings; a rare one's does not.
+// Either way the postings are kept for the exact count.
+TEST_F(NumericMatchTest, denseFlagFillsFromTheColumn) {
+  constexpr int N = 8192;
+  CollectionHelper helper;
+  SchemaBuilder schema;
+  for (auto name : {"half", "rare"}) {
+    auto& f = schema.field(name);
+    f.type = FC::INT;
+    f.index = IM::MATCH;
+    f.multi = MM::SINGLE;
+  }
+  schema.set(helper.collection());
+  SplitMix64 rng(7);
+  std::vector<Doc> docs;
+  std::array<std::vector<int32_t>, 2> expected;
+  for (int i = 0; i < N; i++) {
+    std::array<int, 2> flag{(int)rng.rint(2), i % 500 == 3};
+    docs.push_back(flatdoc("half", flag[0], "rare", flag[1]));
+    for (size_t f = 0; f < 2; f++) if (flag[f]) expected[f].push_back(i);
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto& segment = reader->segments()[0];
+  for (size_t f = 0; f < 2; f++) {
+    SCOPED_TRACE(f);
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    NumericPredicateQuery query(f ? "rare" : "half", 1, 1);
+    auto* supplier = query.createWeight(context, 0)->scorerSupplier(pool, segment);
+    ASSERT_NE(nullptr, supplier);
+    EXPECT_EQ((int64_t)expected[f].size(), supplier->cost());
+    auto plan = supplier->planBulk(Query::ExecutionUse::COUNT_WINDOWS, {});
+    ASSERT_EQ(Query::ScorerSupplier::BulkAnswer::YES, plan.available);
+    SkipStatsScope stats;
+    auto* bulk = supplier->buildBulk(pool, plan);
+    EXPECT_EQ(f == 0 ? 1 : 0, SkipStats::numericPredicateZoneArms);
+    EXPECT_EQ(f == 0 ? 0 : 1, SkipStats::numericPredicatePostingsArms);
+    DocSetBuilder matches(segment.maxDoc());
+    int64_t count = 0;
+    for (int32_t cursor = 0; cursor < N;) {
+      cursor = bulk->countNextWindow(count, &matches, nullptr, cursor, N);
+    }
+    EXPECT_EQ((int64_t)expected[f].size(), count);
+    auto docs = matches.build();
+    for (int32_t doc : expected[f]) ASSERT_TRUE(docs->get(doc)) << doc;
+  }
 }
 
 TEST_F(NumericMatchTest, mixedIndexModesKeepCompleteResultsAfterMerge) {

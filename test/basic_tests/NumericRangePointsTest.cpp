@@ -384,7 +384,7 @@ TEST_F(NumericRangePointsTest, plansAndBuildsTheRequestedArm) {
     }
     const int64_t values[] = {0, 1};
     inverter.getIndexHandler("multi").index(inverter, std::span<const int64_t>(values));
-    inverter.getIndexHandler("crossing").index(inverter, (int64_t)(doc % 2));
+    inverter.getIndexHandler("crossing").index(inverter, (int64_t)(doc % 3));
     inverter.getIndexHandler("constant").index(inverter, (int64_t)1);
     inverter.getIndexHandler("body_w").index(
         inverter, std::string_view(doc % 100 == 0 ? "lead" : "all"));
