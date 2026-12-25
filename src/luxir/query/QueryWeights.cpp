@@ -454,7 +454,7 @@ PhrasePrefixQuery::Rewrite PhrasePrefixQuery::rewrite(Context& context) const {
   auto last = context.pool.make_span<std::string_view>(expansions.size());
   for (size_t i = 0; i < expansions.size(); i++) last[i] = expansions[i].term;
 
-  if (terms.empty()) {
+  if (terms.empty() && !anchors.any()) {
     // A lone prefix: the expansions share one slot's stats, as they would
     // as the last slot of a phrase.
     Similarity::TermStats slotStats = {};
@@ -472,7 +472,7 @@ PhrasePrefixQuery::Rewrite PhrasePrefixQuery::rewrite(Context& context) const {
   auto slots = context.pool.make_span<std::span<const std::string_view>>(terms.size() + 1);
   for (size_t i = 0; i < terms.size(); i++) slots[i] = terms.subspan(i, 1);
   slots[terms.size()] = last;
-  return {context.pool.make<PhraseQuery>(context.pool, field, slots, positions, slop), last};
+  return {context.pool.make<PhraseQuery>(context.pool, field, slots, positions, slop, anchors, endColumn), last};
 }
 
 const PhrasePrefixQuery::Rewrite& PhrasePrefixQuery::logicalRewrite(Context& context) const {
@@ -572,7 +572,8 @@ bool PhraseQuery::computeOverlapClasses(std::span<const std::span<const std::str
 
 void PhraseQuery::visitImpl(QueryVisitor& visitor, Context&, float boost) const {
   if (anchors.any()) {
-    visitor.markedPhrase(field, singleTermSlots(terms), positions, slop, anchors, boost);
+    if (slotTerms.empty()) visitor.markedPhrase(field, singleTermSlots(terms), positions, slop, anchors, boost);
+    else visitor.markedPhrase(field, slotTerms, positions, slop, anchors, boost);
     return;
   }
   if (!slotTerms.empty()) {
@@ -584,7 +585,7 @@ void PhraseQuery::visitImpl(QueryVisitor& visitor, Context&, float boost) const 
 
 void PhrasePrefixQuery::visitImpl(QueryVisitor& visitor, Context& context, float boost) const {
   const auto& rewritten = logicalRewrite(context);
-  if (terms.empty() && !rewritten.prefixTerms.empty()) {
+  if (!anchors.any() && terms.empty() && !rewritten.prefixTerms.empty()) {
     visitor.phrase(field, std::span(&rewritten.prefixTerms, 1), positions, slop, boost);
     return;
   }

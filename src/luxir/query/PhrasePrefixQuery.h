@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+#include "PhraseAnchors.h"
 #include "Query.h"
 
 namespace luxir {
@@ -33,6 +34,8 @@ class PhrasePrefixQuery final : public Query {
   std::string_view prefix;
   int32_t slop;
   int32_t maxExpansions;
+  PhraseAnchors anchors;
+  std::string_view endColumn;
 
 public:
   // Default expansion cap (Elasticsearch parity).
@@ -45,10 +48,11 @@ public:
 
   PhrasePrefixQuery(std::string_view field, std::span<std::string_view> terms,
                     std::span<const int32_t> positions, std::string_view prefix,
-                    int32_t slop, int32_t maxExpansions)
+                    int32_t slop, int32_t maxExpansions,
+                    PhraseAnchors anchors = {}, std::string_view endColumn = {})
       : Query(QueryKind::PHRASE_PREFIX), field(field), terms(terms),
         positions(positions), prefix(prefix), slop(slop),
-        maxExpansions(maxExpansions) {
+        maxExpansions(maxExpansions), anchors(anchors), endColumn(endColumn) {
     assert(positions.size() == terms.size() + 1);
     assert(slop >= 0);
     assert(maxExpansions > 0);
@@ -59,7 +63,7 @@ public:
   bool equalsSameKind(const Query& other) const override {
     const auto& rhs = static_cast<const PhrasePrefixQuery&>(other);
     return field == rhs.field && prefix == rhs.prefix && slop == rhs.slop
-        && maxExpansions == rhs.maxExpansions
+        && maxExpansions == rhs.maxExpansions && anchors == rhs.anchors && endColumn == rhs.endColumn
         && std::ranges::equal(terms, rhs.terms)
         && std::ranges::equal(positions, rhs.positions);
   }
@@ -69,6 +73,11 @@ public:
     value = mixHash(value, prefix);
     value = mixHash(value, slop);
     value = mixHash(value, maxExpansions);
+    if (anchors.any()) {
+      value = mixHash(value, anchors.start);
+      value = mixHash(value, anchors.end);
+      value = mixHash(value, endColumn);
+    }
     value = mixSampledSequence(
         value, terms,
         [](uint64_t seed, std::string_view term) {
@@ -95,13 +104,18 @@ public:
     out.appendKind(kind);
     unused(ctx);
     out.appendString(field);
-    out.appendSize(terms.size());
+    out.appendSize(2 * terms.size() + anchors.any());
     for (std::string_view term : terms) out.appendTerm(term);
     out.appendSize(positions.size());
     for (int32_t position : positions) out.appendInt32(position);
     out.appendTerm(prefix);
     out.appendInt32(slop);
     out.appendInt32(maxExpansions);
+    if (anchors.any()) {
+      out.appendInt32(anchors.start);
+      out.appendInt32(anchors.end);
+      out.appendString(endColumn);
+    }
     return FilterKeyScope::CORE_STABLE;
   }
 
@@ -112,6 +126,10 @@ public:
 
   Query::Weight* createWeight(Context& context, int32_t flags,
                               float multiplier = 1.0f) override;
+  void validateLogicalImpl(PlanningContext& planning, float multiplier) const override {
+    if (anchors.any()) planning.topReader.requireValueEnds(field);
+    Query::validateLogicalImpl(planning, multiplier);
+  }
   void visitImpl(QueryVisitor& visitor, Context& context, float boost) const override;
   void declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
                     float multiplier) const override;

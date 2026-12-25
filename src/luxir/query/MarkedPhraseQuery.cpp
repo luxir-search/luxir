@@ -3,6 +3,8 @@
 
 #include "luxir/query/ListPhraseMatcher.h"
 
+#include <unordered_set>
+
 #include "luxir/reader/IntColReader.h"
 #include "luxir/util/proto.h"
 
@@ -152,23 +154,31 @@ struct MarkedPositions {
   PhrasePositionLists lists;
   ListPhraseMatcher matcher;
   struct WordPositions {
+    DocsPosEnum* docs;
     PosEnum* stream;
     std::vector<int32_t>* list;
     int32_t next = -1;
   };
   std::vector<WordPositions> postings;
   bool wholeWord;
+  bool hasAlternatives;
 
   MarkedPositions(IndexReader::Segment& segment, const DecodedFieldRecord& field, const PhraseQuery& query, int64_t candidates)
       : intervals(segment, field, query, candidates),
-        matcher(lists, PhraseQuery::singleTermSlots(query.getTerms()),
+        matcher(lists, query.hasMultiTermSlots() ? query.getSlotTerms()
+                                                : std::span<const std::span<const std::string_view>>(
+                                                    PhraseQuery::singleTermSlots(query.getTerms())),
                 query.getPositions(), query.getSlop(), query.getAnchors()),
-        wholeWord(query.wholeWord()) {}
+        wholeWord(query.wholeWord()), hasAlternatives(query.hasMultiTermSlots()) {}
 
-  void startPositions() {
+  void startPositions(int32_t doc) {
     for (auto& word : postings) {
-      word.stream->startPositions();
-      word.next = -1;
+      if (word.docs->docId() == doc) {
+        word.stream->startPositions();
+        word.next = -1;
+      } else {
+        word.next = PostingsReader::END;
+      }
     }
   }
 
@@ -185,7 +195,9 @@ struct MarkedPositions {
       nextPosition = std::max(nextPosition, word.next);
       if (auto* stats = MarkedPhraseStats::probe) stats->positionsRead += list.size();
     }
-    return nextPosition;
+    // For a slot with alternatives the bound is the first position in
+    // its union, rather than the maximum of the individual word cursors.
+    return hasAlternatives ? 0 : nextPosition;
   }
 };
 
@@ -223,7 +235,7 @@ public:
         return {true};
       }
       if (!loaded) {
-        state->startPositions();
+        state->startPositions(scorer.docid);
         loaded = true;
       }
       auto nextPosition = state->readPositions(start, end);
@@ -261,23 +273,22 @@ Query::Scorer* PhraseQuery::Weight::buildMarkedScorer(
   auto* similarity = normFree ? normFreeScorer : simScorer;
   auto* state = arenaCreate<MarkedPositions>(*arena, segment, info, query, estimate.approximationCost);
 
-  auto build = [&]<DocsEnumTier Tier, bool Sloppy>() -> Query::Scorer* {
-    using Docs = BasicDocsEnum<Tier>;
+  auto build = [&]<class Docs, bool Sloppy>(auto open) -> Query::Scorer* {
     auto conjuncts = targetPool.make_span<Docs*>(estimate.conjunctionOrder.size());
-    auto impacts = similarity && !Sloppy ? targetPool.make_span<ImpactsIndex>(conjuncts.size())
-                                        : std::span<ImpactsIndex>{};
+    std::span<ImpactsIndex> impacts;
+    if constexpr (!Sloppy && !std::is_same_v<Docs, UnionDocsPosEnum>) {
+      if (similarity) impacts = targetPool.make_span<ImpactsIndex>(conjuncts.size());
+    }
     bool allImpacts = true;
     for (size_t i = 0; i < conjuncts.size(); ++i) {
-      size_t slot = (size_t)estimate.conjunctionOrder[i];
-      auto* docs = cachedTermInfos[slot]->useDocsEnum<Tier>(targetPool, segment);
+      auto* docs = open(estimate.conjunctionOrder[i]);
       if (!docs) return nullptr;
       conjuncts[i] = docs;
-      if constexpr (Tier == DocsEnumTier::POSITIONS) {
-        state->postings.push_back({targetPool.make<PosEnum>(*docs), state->lists.find(query.terms[slot])});
-      }
-      if (!impacts.empty()) {
-        impacts[i].build(targetPool, *docs, *similarity, 1.0f, true);
-        allImpacts &= !impacts[i].empty();
+      if constexpr (!Sloppy && !std::is_same_v<Docs, UnionDocsPosEnum>) {
+        if (!impacts.empty()) {
+          impacts[i].build(targetPool, *docs, *similarity, 1.0f, true);
+          allImpacts &= !impacts[i].empty();
+        }
       }
     }
     using Policy = MarkedMatcher<Sloppy>;
@@ -290,12 +301,36 @@ Query::Scorer* PhraseQuery::Weight::buildMarkedScorer(
     scorer->bindMatcher(*state);
     return scorer;
   };
-  if (omitPositions) {
-    if (!needsScores()) return build.template operator()<DocsEnumTier::DOCS, false>();
-    return build.template operator()<DocsEnumTier::FREQS, false>();
+  auto addPositions = [&](std::string_view term, DocsPosEnum& docs) {
+    state->postings.push_back({&docs, targetPool.make<PosEnum>(docs), state->lists.find(term)});
+  };
+  if (!slotTermInfos.empty()) {
+    // Unions align all their posting cursors to the candidate. Keep one of
+    // those cursors per real term for the clipped position lists.
+    std::unordered_set<std::string_view> added;
+    auto open = [&](int32_t slot) {
+      return openUnionSlot(targetPool, segment, slot, [&](std::string_view term, DocsPosEnum& docs) {
+        if (added.insert(term).second) addPositions(term, docs);
+      });
+    };
+    if (query.slop > 0) return build.template operator()<UnionDocsPosEnum, true>(open);
+    return build.template operator()<UnionDocsPosEnum, false>(open);
   }
-  if (query.slop > 0) return build.template operator()<DocsEnumTier::POSITIONS, true>();
-  return build.template operator()<DocsEnumTier::POSITIONS, false>();
+  if (omitPositions) {
+    if (!needsScores()) return build.template operator()<DocsOnlyEnum, false>([&](int32_t slot) {
+      return cachedTermInfos[slot]->useDocsEnum<DocsEnumTier::DOCS>(targetPool, segment);
+    });
+    return build.template operator()<DocsFreqEnum, false>([&](int32_t slot) {
+      return cachedTermInfos[slot]->useDocsEnum<DocsEnumTier::FREQS>(targetPool, segment);
+    });
+  }
+  auto open = [&](int32_t slot) {
+    auto* docs = cachedTermInfos[slot]->useDocsEnum<DocsEnumTier::POSITIONS>(targetPool, segment);
+    if (docs) addPositions(query.terms[slot], *docs);
+    return docs;
+  };
+  if (query.slop > 0) return build.template operator()<DocsPosEnum, true>(open);
+  return build.template operator()<DocsPosEnum, false>(open);
 }
 
 } // namespace luxir

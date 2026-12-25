@@ -150,11 +150,6 @@ TEST(MarkedPhraseTest, formsScoresAndValueSemantics) {
   EXPECT_OK(windows);
   EXPECT_EQ(1, windows->getMatchCount());
   EXPECT_TRUE(renderSearchResponseBody(windows->responses.front()->proto).contains("\"val\":\"x\""));
-  auto highlighted = request(helper, R"({"query":{"phrase":{"field":"title","text":"\u0002x\u0003"}},
-    "highlight":{},"fields":["id"]})");
-  highlighted->execute(-2);
-  EXPECT_FALSE(highlighted->ok());
-  EXPECT_TRUE(highlighted->errorMsg().contains("Highlighting marked phrases"));
   auto explain = request(helper, query);
   auto notes = helper.getSearchEngine().explain(explain->rawRequest(), "");
   EXPECT_TRUE(std::ranges::any_of(notes, [](auto& note) { return note.contains("both boundaries"); }));
@@ -214,6 +209,9 @@ TEST(MarkedPhraseTest, matchUsesTheTokenizerForValueMarks) {
       R"({"multi_match":{"fields":["literal","title","plain"],"text":"a\u0002\u0003z","mode":"per_field"}})"}) {
     expectIds(helper, query, {"literal"});
   }
+  auto prefix = request(helper, R"({"query":{"match_phrase_prefix":{"field":"plain","text":"x z\u0003"}}})");
+  prefix->execute(-2);
+  EXPECT_EQ("value_ends_disabled", prefix->errorCode());
 }
 
 TEST(MarkedPhraseTest, emptyOnlyAndLongRows) {
@@ -279,6 +277,38 @@ TEST(MarkedPhraseTest, ordinaryReadsLeaveEndsAlone) {
   EXPECT_EQ(positions, counters->checksOf(PartKind::POSITIONS));
   EXPECT_EQ(1, probe.zonesSkipped);
   EXPECT_EQ(513, probe.endsRead);
+}
+
+TEST(MarkedPhraseTest, prefixAndPerFieldPhrasesRespectMarks) {
+  CollectionHelper helper("phrase_mark_expansions");
+  setSchema(helper, schema);
+  ASSERT_TRUE(helper.indexAll({
+      flatdoc("id", "foal", "title", "red foal"),
+      flatdoc("id", "fox", "title", "red fox", "lines", std::vector<std::string>{"red fox"}),
+      flatdoc("id", "hole", "title", "red fox the"),
+      flatdoc("id", "lone", "title", "fox"),
+      flatdoc("id", "split", "lines", std::vector<std::string>{"red", "fox"}),
+      flatdoc("id", "twice", "title", "fox fox"),
+      flatdoc("id", "over", "title", "great red fox"),
+      flatdoc("id", "array", "lines", std::vector<std::string>{"extra red foal", "red fox"})
+  }, UpdateMessage::COMMIT).success);
+
+  expectIds(helper, R"({"match_phrase_prefix":{"field":"title","text":"\u0002red fo\u0003","max_expansions":1}})",
+            {"foal"});
+  expectIds(helper, R"({"match_phrase_prefix":{"field":"title","text":"\u0002red fo\u0003","max_expansions":2}})",
+            {"foal", "fox"});
+  expectIds(helper, R"({"match_phrase_prefix":{"field":"title","text":"\u0002red fo\u0003","slop":1}})",
+            {"foal", "fox", "hole", "over"});
+  expectIds(helper, R"({"match_phrase_prefix":{"field":"title","text":"\u0002fo\u0003"}})", {"lone"});
+  expectIds(helper, R"({"match_phrase_prefix":{"field":"title","text":"\u0002fox fo\u0003","slop":1}})", {"twice"});
+  expectIds(helper, R"({"match_phrase_prefix":{"field":"lines","text":"\u0002red fo\u0003","slop":0}})",
+            {"array", "fox"});
+  expectIds(helper, R"({"multi_match":{"fields":["title","lines"],"mode":"per_field","phrase":{},
+                         "text":"\u0002red fox\u0003"}})", {"array", "fox"});
+  auto unsupported = request(helper, R"({"query":{"multi_match":{"fields":["title","plain"],
+                         "mode":"per_field","phrase":{},"text":"\u0002red fox\u0003"}}})");
+  unsupported->execute(-2);
+  EXPECT_EQ("value_ends_disabled", unsupported->errorCode());
 }
 
 bool bruteValue(std::span<const uint8_t> value, std::span<const int32_t> words,

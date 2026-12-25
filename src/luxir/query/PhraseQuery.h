@@ -351,11 +351,12 @@ public:
   // Every set is nonempty; a slot with one term behaves as a plain slot.
   PhraseQuery(MemPool& pool, std::string_view field,
               std::span<const std::span<const std::string_view>> slotTerms,
-              std::span<const int32_t> positions, int32_t slop = 0)
+              std::span<const int32_t> positions, int32_t slop = 0,
+              PhraseAnchors anchors = {}, std::string_view endColumn = {})
       : Query(QueryKind::PHRASE), field(field), positions(positions),
-        slop(slop), slotTerms(slotTerms) {
+        slop(slop), anchors(anchors), endColumn(endColumn), slotTerms(slotTerms) {
     assert(slotTerms.size() == positions.size());
-    assert(slotTerms.size() >= 2);
+    assert(slotTerms.size() >= 2 || (anchors.any() && !slotTerms.empty()));
     assert(slop >= 0);
     terms = pool.make_span<std::string_view>(slotTerms.size());
     for (size_t i = 0; i < slotTerms.size(); i++) {
@@ -542,7 +543,11 @@ public:
 
     // Multi-term mode only: the indexed terms of each slot (terms absent from
     // every segment dropped). cachedTermInfos is then unused.
-    std::span<std::span<CachedTermInfo*>> slotTermInfos;
+    struct SlotTerm {
+      std::string_view term;
+      CachedTermInfo* info;
+    };
+    std::span<std::span<SlotTerm>> slotTermInfos;
     // Sloppy multi-term mode only: per query slot, the smallest slot whose
     // term set it shares a term with, transitively, or -1 when it shares none.
     std::span<int32_t> overlapClass;
@@ -569,7 +574,7 @@ public:
         size_t slot, IndexReader::Segment& segment) const {
       TermsEnum::PostingsState state;
       int64_t docFreq = 0;
-      for (const auto* termInfo : slotTermInfos[slot]) {
+      for (const auto& [term, termInfo] : slotTermInfos[slot]) {
         const auto* termState = termInfo->statsState((size_t)segment.ord);
         if (termState == nullptr) continue;
         docFreq += termState->docFreq;
@@ -693,16 +698,16 @@ public:
         // terms' (capped at the field's doc count), so expanding a prefix
         // to more terms does not inflate the phrase's IDF.
         auto slots = query.getSlotTerms();
-        slotTermInfos = context.pool.make_span<std::span<CachedTermInfo*>>(slots.size());
+        slotTermInfos = context.pool.make_span<std::span<SlotTerm>>(slots.size());
         for (size_t i = 0; i < slots.size(); i++) {
-          auto infos = context.pool.make_span<CachedTermInfo*>(slots[i].size());
+          auto infos = context.pool.make_span<SlotTerm>(slots[i].size());
           size_t found = 0;
           Similarity::TermStats slotStats = {};
           for (std::string_view term : slots[i]) {
             CachedTermInfo* info = context.getCachedTerminfo(*cachedFieldInfo, term,
                 TERM_STATS | TERM_DOCS | TERM_POSITIONS | (needScores ? FIELD_NORMS : 0));
             if (info == nullptr) continue;
-            infos[found++] = info;
+            infos[found++] = {term, info};
             slotStats.docFreq += info->termStats.docFreq;
             slotStats.totalTermFreq += info->termStats.totalTermFreq;
           }
@@ -798,27 +803,31 @@ public:
       return assembleScorer<UnionDocsPosEnum, UnionPosEnum>(
           targetPool, segment, estimate,
           [&](int32_t slot) -> std::pair<UnionDocsPosEnum*, UnionPosEnum*> {
-            std::span<CachedTermInfo*> infos = slotTermInfos[(size_t) slot];
-            auto subs = targetPool.make_span<DocsPosEnum*>(infos.size());
-            auto subPos = targetPool.make_span<PosEnum*>(infos.size());
+            auto subPos = targetPool.make_span<PosEnum*>(slotTermInfos[(size_t)slot].size());
             size_t count = 0;
-            for (CachedTermInfo* info : infos) {
-              DocsPosEnum* docsEnum =
-                  info->useDocsEnum<DocsEnumTier::POSITIONS>(targetPool, segment);
-              if (docsEnum == nullptr) continue;
-              subs[count] = docsEnum;
-              subPos[count] = targetPool.make<PosEnum>(*docsEnum);
-              count++;
-            }
-            assert(count > 0);
-            if (count == 0) return {nullptr, nullptr};
-            TermsEnum::PostingsState state = slotState((size_t) slot, segment);
-            auto* docsEnum = targetPool.make<UnionDocsPosEnum>(
-                targetPool, subs.first(count), state.docFreq,
-                state.totalTermFreq);
-            return {docsEnum, targetPool.make<UnionPosEnum>(
-                targetPool, *docsEnum, subPos.first(count))};
+            auto* docs = openUnionSlot(targetPool, segment, slot, [&](std::string_view, DocsPosEnum& term) {
+              subPos[count++] = targetPool.make<PosEnum>(term);
+            });
+            if (!docs) return {nullptr, nullptr};
+            return {docs, targetPool.make<UnionPosEnum>(targetPool, *docs, subPos.first(count))};
           });
+    }
+
+    template<class AddTerm>
+    UnionDocsPosEnum* openUnionSlot(MemPool& pool, IndexReader::Segment& segment, int32_t slot, AddTerm addTerm) {
+      auto infos = slotTermInfos[(size_t)slot];
+      auto subs = pool.make_span<DocsPosEnum*>(infos.size());
+      size_t count = 0;
+      for (const auto& [term, info] : infos) {
+        auto* docs = info->useDocsEnum<DocsEnumTier::POSITIONS>(pool, segment);
+        if (!docs) continue;
+        subs[count++] = docs;
+        addTerm(term, *docs);
+      }
+      assert(count > 0);
+      if (!count) return nullptr;
+      auto stats = slotState((size_t)slot, segment);
+      return pool.make<UnionDocsPosEnum>(pool, subs.first(count), stats.docFreq, stats.totalTermFreq);
     }
 
     // Wires per-slot cursors into a scorer per the estimate. openSlot(slot)

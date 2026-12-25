@@ -314,6 +314,7 @@ private:
 
   // Return the exclusive end for continuous analysis, or the extra positions
   // that explicit coordinates must carry through to the end mark.
+  template<bool Fit = true>
   int64_t analyzePhraseWords(const ResolvedFieldHandle& target, std::span<const std::string_view> values,
                              std::span<const int32_t> valuePositions,
                              std::vector<std::string_view>& terms, std::vector<int64_t>& positions) {
@@ -322,7 +323,8 @@ private:
     TokenStream& tail = *tc.tail;
 
     auto emit = [&](int64_t position) {
-      terms.push_back(poolCopy(fitTerm(target, tok.text)));
+      if constexpr (Fit) terms.push_back(poolCopy(fitTerm(target, tok.text)));
+      else terms.push_back(poolCopy(tok.text));
       positions.push_back(position);
     };
 
@@ -1365,6 +1367,10 @@ public:
   Query* createMultiMatchField(const ResolvedWeightedField& field,
                               std::string_view text, Operator op, int minMatch,
                               std::optional<int32_t> phraseSlop = {}) {
+    if (phraseSlop && hasValueMarks(text)) {
+      return createMarkedPhrase(*field.target, std::span<const std::string_view>(&text, 1),
+          {}, *phraseSlop, PhraseInput::TEXT, field.weight);
+    }
     if (phraseSlop && field.target->fieldType->type() == FieldType::TEXT) {
       return createPhraseQuery(*field.target, std::span<const std::string_view>(&text, 1),
           {}, *phraseSlop, field.weight);
@@ -1455,11 +1461,31 @@ public:
     return interval ? createRangeFieldPredicate(field, window, relation) : createNumericPredicate(field, window);
   }
 
-  enum class PhraseInput { TEXT, WORDS, TERMS };
+  enum class PhraseInput { TEXT, WORDS, TERMS, PREFIX };
+
+private:
+  struct MarkedPhraseInput {
+    std::vector<std::string_view> terms;
+    std::vector<int64_t> positions;
+    PhraseAnchors anchors;
+    std::string_view endColumn;
+    bool marksOnly = false;
+  };
+
+  MarkedPhraseInput analyzeMarkedPhrase(const ResolvedFieldHandle& target,
+      std::span<const std::string_view> values, std::span<const int32_t> positions,
+      int32_t slop, PhraseInput input);
+
+  Query* buildPhrasePrefix(const ResolvedFieldHandle& target, std::span<const std::string_view> tokens,
+      std::span<const int64_t> positions, int32_t slop, int32_t maxExpansions,
+      PhraseAnchors anchors = {}, std::string_view endColumn = {});
+
+public:
 
   Query* createMarkedPhrase(const ResolvedFieldHandle& target,
                             std::span<const std::string_view> values,
-                            std::span<const int32_t> positions, int32_t slop, PhraseInput input);
+                            std::span<const int32_t> positions, int32_t slop, PhraseInput input,
+                            float boost = 1.0f);
 
   // Build a phrase query from un-analyzed input by running the field's analyzer.
   // `values` is the raw text to analyze: a single element for a whole text
@@ -1514,9 +1540,6 @@ public:
 
   Query* createMatchPhrasePrefixQuery(const ResolvedFieldHandle& target, std::string_view text,
                                       int32_t slop = 0, int32_t maxExpansions = 0) {
-    if (hasValueMarks(text)) {
-      throw RequestError("Value marks in match_phrase_prefix require an explicit phrase");
-    }
     if (slop < 0) {
       throw std::runtime_error("match_phrase_prefix slop must be nonnegative");
     }
@@ -1525,44 +1548,25 @@ public:
           "match_phrase_prefix max_expansions must not be negative (got {})", maxExpansions));
     }
     if (maxExpansions == 0) maxExpansions = PhrasePrefixQuery::DEFAULT_MAX_EXPANSIONS;
+    auto values = std::span<const std::string_view>(&text, 1);
+    if (hasValueMarks(text)) {
+      auto marked = analyzeMarkedPhrase(target, values, {}, slop, PhraseInput::PREFIX);
+      if (marked.marksOnly || marked.terms.empty()) {
+        if (reader) reader->requireValueEnds(target.physicalName);
+        if (!marked.marksOnly) return matchNoDocs();
+        return buildPhrase(target, {}, {}, slop, 1.0f, marked.anchors, marked.endColumn);
+      }
+      return buildPhrasePrefix(target, marked.terms, marked.positions, slop, maxExpansions,
+                               marked.anchors, marked.endColumn);
+    }
     if (!textFieldType(target).hasPositions()) {
       throw std::runtime_error(std::format(
           "match_phrase_prefix requires indexed positions on field: {}", target.physicalName));
     }
-    TokenChain& tc = textChain(target);
-    Token& tok = tc.getToken();
-    TokenStream& tail = *tc.tail;
-
     std::vector<std::string_view> tokens;
-    std::vector<int64_t> tokenPositions;
-    int64_t pos = -1;  // first token's positionIncrement (>= 1) lands it at >= 0
-    tc.setValue(text);
-    tc.reset();
-    while (tail.incrementToken()) {
-      pos += (int64_t) tok.positionIncrement;
-      tokens.push_back(poolCopy(tok.text));
-      tokenPositions.push_back(pos);
-    }
-    if (tokens.empty()) return matchNoDocs();
-    if (maxExpansions > PhrasePrefixQuery::DEFAULT_MAX_EXPANSIONS) {
-      checkLiteralPrefix("match_phrase_prefix", target.physicalName, tokens.back(), tokens.back().size());
-    }
-
-    auto terms = pool.make_span<std::string_view>(tokens.size() - 1);
-    auto positions = pool.make_span<int32_t>(tokens.size());
-    for (size_t i = 0; i < tokens.size(); i++) {
-      int64_t normalized = tokenPositions[i] - tokenPositions[0];
-      if (normalized > std::numeric_limits<int32_t>::max()) {
-        throw std::runtime_error(
-            "match_phrase_prefix normalized positions must be in [0, INT_MAX]");
-      }
-      positions[i] = (int32_t) normalized;
-      if (i + 1 < tokens.size()) terms[i] = fitTerm(target, tokens[i]);
-    }
-    // The prefix stays unfitted: a fitted (hashed or truncated) form would
-    // not be a prefix of the terms it should reach.
-    return pool.make<PhrasePrefixQuery>(poolCopy(target.physicalName), terms, positions,
-                                        tokens.back(), slop, maxExpansions);
+    std::vector<int64_t> positions;
+    analyzePhraseWords<false>(target, values, {}, tokens, positions);
+    return buildPhrasePrefix(target, tokens, positions, slop, maxExpansions);
   }
 
   // Build a phrase query from already-analyzed terms; the terms are used

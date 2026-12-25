@@ -2,15 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/query/QueryBuilder.h"
+#include "luxir/schema/ValueEndsName.h"
 
 namespace luxir {
 
-Query* QueryBuilder::createMarkedPhrase(const ResolvedFieldHandle& target,
+QueryBuilder::MarkedPhraseInput QueryBuilder::analyzeMarkedPhrase(const ResolvedFieldHandle& target,
     std::span<const std::string_view> values, std::span<const int32_t> valuePositions,
     int32_t slop, PhraseInput input) {
   if (slop < 0) throw RequestError("Phrase query slop must be nonnegative");
   validatePositions(valuePositions, values.size(), input == PhraseInput::TERMS ? "terms" : "words");
-  bool text = input == PhraseInput::TEXT;
+  bool text = input == PhraseInput::TEXT || input == PhraseInput::PREFIX;
   bool start = text ? values.front().starts_with(VALUE_START) : values.front() == "\x02";
   bool end = text ? values.back().ends_with(VALUE_END) : values.back() == "\x03";
   size_t first = !text && start ? 1 : 0;
@@ -60,15 +61,14 @@ Query* QueryBuilder::createMarkedPhrase(const ResolvedFieldHandle& target,
     } else {
       auto innerText = valueAt(first);
       auto words = text ? std::span<const std::string_view>(&innerText, 1) : values.subspan(first, past - first);
-      auto span = analyzePhraseWords(target, words, coords, terms, positions);
+      auto span = input == PhraseInput::PREFIX
+          ? analyzePhraseWords<false>(target, words, coords, terms, positions)
+          : analyzePhraseWords(target, words, coords, terms, positions);
       if (coords.empty()) right = span;
       else right += span;
     }
   }
-  if (!marksOnly && terms.empty()) {
-    if (reader) reader->requireValueEnds(target.physicalName);
-    return matchNoDocs();
-  }
+  if (!marksOnly && terms.empty()) return {};
   if (!positions.empty() && ((start && positions.front() < left) ||
                              (end && right <= positions.back()))) {
     throw RequestError("Phrase positions must place the start at or before the first word and the end after the last word");
@@ -84,14 +84,43 @@ Query* QueryBuilder::createMarkedPhrase(const ResolvedFieldHandle& target,
   };
   for (auto& position : positions) position = coordinate(position);
   PhraseAnchors anchors{start ? coordinate(left) : -1, end ? coordinate(right) : -1};
-  if (reader) reader->requireValueEnds(target.physicalName);
-  std::string column = target.logicalName + "__endpos";
-  if (target.physicalName != target.logicalName) {
-    column.append("_").append(std::string_view(target.physicalName).substr(target.logicalName.size() + 2));
-  }
   fields.note(std::format("marked phrase on '{}' with {} and slop {}", target.physicalName,
       anchors.whole() ? "both boundaries" : anchors.hasStart() ? "the value start" : "the value end", slop));
-  return buildPhrase(target, terms, positions, slop, 1.0f, anchors, poolCopy(column));
+  return {std::move(terms), std::move(positions), anchors, poolCopy(valueEndsName(target.physicalName)), marksOnly};
+}
+
+Query* QueryBuilder::createMarkedPhrase(const ResolvedFieldHandle& target,
+    std::span<const std::string_view> values, std::span<const int32_t> valuePositions,
+    int32_t slop, PhraseInput input, float boost) {
+  auto marked = analyzeMarkedPhrase(target, values, valuePositions, slop, input);
+  if (reader) reader->requireValueEnds(target.physicalName);
+  if (!marked.anchors.any()) return matchNoDocs();
+  return buildPhrase(target, marked.terms, marked.positions, slop, boost, marked.anchors, marked.endColumn);
+}
+
+Query* QueryBuilder::buildPhrasePrefix(const ResolvedFieldHandle& target, std::span<const std::string_view> tokens,
+    std::span<const int64_t> tokenPositions, int32_t slop, int32_t maxExpansions,
+    PhraseAnchors anchors, std::string_view endColumn) {
+  if (tokens.empty()) return matchNoDocs();
+  auto prefix = tokens.back();
+  if (maxExpansions > PhrasePrefixQuery::DEFAULT_MAX_EXPANSIONS) {
+    checkLiteralPrefix("match_phrase_prefix", target.physicalName, prefix, prefix.size());
+  }
+  auto terms = pool.make_span<std::string_view>(tokens.size() - 1);
+  auto positions = pool.make_span<int32_t>(tokens.size());
+  int64_t base = anchors.any() ? 0 : tokenPositions.front();
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    int64_t normalized = tokenPositions[i] - base;
+    if (normalized < 0 || normalized > INT32_MAX) {
+      throw RequestError("match_phrase_prefix normalized positions must be in [0, INT_MAX]");
+    }
+    positions[i] = (int32_t)normalized;
+    if (i < terms.size()) terms[i] = fitTerm(target, tokens[i]);
+  }
+  if (anchors.any() && reader) reader->requireValueEnds(target.physicalName);
+  // Fitting the prefix could hash it into bytes absent from those terms.
+  return pool.make<PhrasePrefixQuery>(poolCopy(target.physicalName), terms, positions,
+      prefix, slop, maxExpansions, anchors, endColumn);
 }
 
 } // namespace luxir

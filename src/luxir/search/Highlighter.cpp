@@ -33,6 +33,7 @@ struct Phrase {
   std::vector<std::vector<std::string_view>> slots;
   std::vector<int32_t> positions;
   int32_t slop;
+  PhraseAnchors anchors;
   bool operator==(const Phrase&) const = default;
 };
 
@@ -55,6 +56,7 @@ struct Variant {
   boost::unordered_flat_map<std::string_view, Term, PackedTermHash, PackedTermEqual> terms;
   std::vector<Pattern> patterns;
   std::vector<std::pair<Phrase, uint32_t>> phrases;
+  bool hasAnchors = false;
 
   Variant(const TextFieldType* type, std::string_view physical, uint32_t& units)
       : type(type), physical(physical), units(units) {}
@@ -196,10 +198,12 @@ class VariantWalk {
   std::pmr::vector<TokenSpan> tokens;
   std::pmr::vector<size_t> cursors;  // Forward token cursor per slot.
   std::pmr::vector<size_t> pieces;   // Match index per value of the current phrase witness.
+  using ValueSpan = std::pair<int32_t, int32_t>;
   RequestControl& control;
   WorkCheck work;
 
-  void reportPhrases(std::span<TokenSpan> hits, FieldMatches& out, bool byteAxis, size_t valueCount) {
+  void reportPhrases(std::span<TokenSpan> hits, FieldMatches& out, bool byteAxis, size_t valueCount,
+                     std::function_ref<std::optional<ValueSpan>(uint32_t)> spanOf) {
     if (hits.empty() || matchers.empty()) return;
     for (auto& token : hits) {
       work.tick();
@@ -212,7 +216,7 @@ class VariantWalk {
       control.check();
       const auto& [phrase, unit] = entry;
       cursors.assign(phrase.slots.size(), 0);
-      matcher.forEachMatch([&](std::span<const int32_t> positions, int32_t) {
+      auto report = [&](std::span<const int32_t> positions, int32_t) {
         work.tick();
         size_t firstPiece = out.matches.size();
         for (size_t slot = 0; slot < positions.size(); ++slot) {
@@ -247,7 +251,18 @@ class VariantWalk {
           work.tick();
           pieces[out.matches[i].value] = SIZE_MAX;
         }
-      });
+      };
+      if (!phrase.anchors.any()) {
+        matcher.forEachMatch(report);
+      } else {
+        uint32_t previous = UINT32_MAX;
+        for (const auto& hit : hits) {
+          work.tick();
+          if (hit.value == previous) continue;
+          previous = hit.value;
+          if (auto span = spanOf(hit.value)) matcher.forEachMatch(report, span->first, span->second);
+        }
+      }
     }
     for (auto& token : hits) {
       work.tick();
@@ -263,17 +278,21 @@ public:
     for (const auto& [phrase, unit] : variant.phrases) {
       slots.clear();
       for (const auto& slot : phrase.slots) slots.emplace_back(slot);
-      matchers.emplace_back(lists, slots, phrase.positions, phrase.slop);
+      matchers.emplace_back(lists, slots, phrase.positions, phrase.slop, phrase.anchors);
     }
   }
 
   void analyze(std::span<const std::string_view> values, bool byteAxis, FieldMatches& out) {
     TextTokenWalk walk;
+    std::pmr::vector<std::optional<ValueSpan>> spans(tokens.get_allocator().resource());
+    if (variant.hasAnchors) spans.resize(values.size());
+    bool positionsValid = true;
+    auto spanOf = [&](uint32_t value) { return spans[value]; };
     for (uint32_t value = 0; value < values.size(); ++value) {
       control.check();
       size_t first = out.matches.size(), firstToken = tokens.size();
       try {
-        walk.value(*chain, values[value], variant.type->longTerms, variant.physical,
+        auto span = walk.value(*chain, values[value], variant.type->longTerms, variant.physical,
                    [&](std::string_view text, int32_t position) {
           work.tick();
           auto term = variant.terms.find(text);
@@ -301,6 +320,9 @@ public:
             if (predicate.accepts(text)) record(unit);
           }
         });
+        if (variant.hasAnchors && positionsValid && span.end < PostingsReader::END) {
+          spans[value] = ValueSpan{(int32_t)span.start, (int32_t)span.end};
+        }
         for (const auto& match : std::span(out.matches).subspan(first)) {
           work.tick();
           ++out.frequencies[match.unit];
@@ -312,11 +334,12 @@ public:
         out.matches.resize(first);
         tokens.resize(firstToken);
       }
-      reportPhrases(tokens, out, byteAxis, values.size());
+      reportPhrases(tokens, out, byteAxis, values.size(), spanOf);
       tokens.clear();
       walk = TextTokenWalk();
+      positionsValid = false;
     }
-    reportPhrases(tokens, out, byteAxis, values.size());
+    reportPhrases(tokens, out, byteAxis, values.size(), spanOf);
     tokens.clear();
     control.check();
   }
@@ -380,7 +403,8 @@ public:
         hit.marked = true;
       }
     }
-    reportPhrases(row.tokens, out, false, values.size());
+    auto spanOf = [&](uint32_t value) -> std::optional<ValueSpan> { return checkpoints.valueSpan(value); };
+    reportPhrases(row.tokens, out, false, values.size(), spanOf);
     BucketAnalysis analysis(variant, *chain, checkpoints, values, row.tokens, req);
     auto resolve = [&](Match& match) { analysis.resolve(match); };
     auto fragments = select(values, out.matches, out.frequencies, width, options, control, mr,
@@ -425,15 +449,21 @@ class Highlighter final : public HitDecorator, private QueryVisitor {
     }
   }
 
-  void markedPhrase(std::string_view, std::span<const std::span<const std::string_view>>,
-                    std::span<const int32_t>, int32_t, PhraseAnchors, float) override {
-    throw RequestError("Highlighting marked phrases is not supported yet");
+  void markedPhrase(std::string_view name, std::span<const std::span<const std::string_view>> slots,
+                    std::span<const int32_t> positions, int32_t slop, PhraseAnchors anchors, float) override {
+    addPhrase(name, slots, positions, slop, anchors);
   }
 
   void phrase(std::string_view name, std::span<const std::span<const std::string_view>> slots,
               std::span<const int32_t> positions, int32_t slop, float) override {
+    addPhrase(name, slots, positions, slop, {});
+  }
+
+  void addPhrase(std::string_view name, std::span<const std::span<const std::string_view>> slots,
+                 std::span<const int32_t> positions, int32_t slop, PhraseAnchors anchors) {
+    if (slots.empty()) return;
     if (auto t = target(name)) {
-      Phrase phrase{{}, {positions.begin(), positions.end()}, slop};
+      Phrase phrase{{}, {positions.begin(), positions.end()}, slop, anchors};
       for (auto slot : slots) {
         auto& terms = phrase.slots.emplace_back(slot.begin(), slot.end());
         std::ranges::sort(terms);
@@ -442,6 +472,7 @@ class Highlighter final : public HitDecorator, private QueryVisitor {
       }
       if (!std::ranges::contains(t->phrases, phrase, [](const auto& p) -> const Phrase& { return p.first; })) {
         t->phrases.emplace_back(std::move(phrase), t->units++);
+        t->hasAnchors |= anchors.any();
       }
     }
   }

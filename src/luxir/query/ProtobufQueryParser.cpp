@@ -746,9 +746,6 @@ luxir::Query* ProtobufQueryParser::parseMultiMatch(const luxir::api::MultiMatchQ
   QueryBuilder builder(
       pool, schema, context.coerceContext, context.opName, context.warnings, &context.fields, context.view.get());
   auto resolved = builder.multiMatchFields(query.fields, context.view);
-  if (query.phrase && hasValueMarks(query.text)) {
-    throw RequestError("Value marks in multi_match phrase mode are not supported yet");
-  }
   auto op = builderOperator(query.operator_);
   switch (query.mode) {
     case Mode::COMBINED: {

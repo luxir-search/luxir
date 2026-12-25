@@ -768,6 +768,35 @@ TEST_F(HighlighterTest, postingsAvailabilityFallbacks) {
   }
 }
 
+TEST_F(HighlighterTest, markedPhrasesHighlightTheAcceptedValueOnBothPaths) {
+  std::pmr::monotonic_buffer_resource mr;
+  api::SchemaDef schema;
+  ASSERT_TRUE(api::read_json(schema, R"({"fields":{"body_w":{"type":"text","endpos":true,"multi":"array",
+    "analyzer":{"tokenizer":"whitespace","filters":[{"name":"stop","params":{"words":["the"]}}]}}}})", mr));
+  helper.collection().updateSchema(schema, api::SchemaRequest_::Mode::SET);
+  std::string longValue = "red fox ";
+  for (int i = 0; i < 3000; ++i) longValue += "padding ";
+  longValue += "red fox the";
+  ASSERT_TRUE(helper.index(flatdoc("id", "x", "body_w",
+      std::vector<std::string>{"red fox", longValue, "red fox the"}),
+      UpdateMessage::COMMIT).success);
+  for (auto query : {
+      R"({"phrase":{"field":"body_w","text":"red fox the\u0003"}})",
+      R"({"match_phrase_prefix":{"field":"body_w","text":"red fo the\u0003"}})"}) {
+    auto json = top(query, R"({"max_fragments":3,"fragment_size":54})");
+    HighlightPathStats stats;
+    auto fast = run(json, stats);
+    ASSERT_OK(fast);
+    ASSERT_EQ(1, stats.rows[(size_t)HighlightPath::POSTINGS].load());
+    const auto excerpts = tagged(*fast->docList());
+    ASSERT_EQ(2, excerpts.size());
+    for (auto excerpt : excerpts) {
+      EXPECT_TRUE(excerpt.contains("<em>red</em> <em>fox</em> the")) << excerpt;
+    }
+    expectWhole(json, *fast->docList());
+  }
+}
+
 TEST_F(HighlighterTest, checkpointsFallBackAfterMultiBecomesSingle) {
   SchemaBuilder schema;
   auto& body = schema.field("body_w");
