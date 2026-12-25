@@ -502,15 +502,45 @@ LUXIR_NOINLINE void countIntColCodes(const NumColumn& values, int64_t begin, int
   }
 }
 
+// Whether block `info` packs its values, two at most, at one bit each: a
+// packed word holds 64 of them, a set bit for the greater.
+inline bool intColBlockOneBit(const NumBlockInfo& info) {
+  return info.residualComparable() && info.bits() == 1;
+}
+
+// The in-domain values among ranks [begin, end) of a one-bit block
+// (intColBlockOneBit), begin a multiple of 64: how many are the block's
+// lesser value and how many its greater. No array domain.
+LUXIR_NOINLINE inline std::pair<int64_t, int64_t> countIntColBits(
+    const NumColumn& values, int64_t begin, int64_t end, IntZoneRun::Kind kind,
+    const uint64_t* words) {
+  assert(begin % 64 == 0 && kind != IntZoneRun::Kind::ARRAY);
+  int64_t block = begin / NumColumnFormat::BLOCK_SIZE;
+  const char* packed = values.blockPayload(block)
+      + (begin - block * NumColumnFormat::BLOCK_SIZE) / 8;
+  int64_t total = 0;
+  int64_t greater = 0;
+  for (int64_t rank = begin; rank < end; rank += 64, packed += 8) {
+    uint64_t in = kind == IntZoneRun::Kind::BITS ? words[rank / 64] : ~0ULL;
+    if (end - rank < 64) in &= (1ULL << (end - rank)) - 1;
+    total += std::popcount(in);
+    // The last load can pass the packed values, within LinearPack::TAIL_PAD.
+    greater += std::popcount(in & loadUnaligned<uint64_t>(packed));
+  }
+  return {total - greater, greater};
+}
+
 // Whether a zone walk (walkIntColZones) reads block `info` by its structure
-// rather than frame by frame: a constant or RUNS block, or a DICT block
-// small enough to count for a visitor with valueCount.
+// rather than frame by frame: a constant or RUNS block, or, for a visitor
+// with valueCount, a one-bit block or a DICT block small enough to count.
 template <class V>
 bool intColBlockStructured(const NumBlockInfo& info) {
   if (info.runShaped()) return true;
   if constexpr (requires(V& v) { v.valueCount(int64_t(), int64_t()); }) {
+    if (V::needsDocs()) return false;
+    if (intColBlockOneBit(info)) return true;
     // Codes of at most 8 bits index the count table whatever they hold.
-    return !V::needsDocs() && info.kind() == NumBlockKind::DICT && info.bits() <= 8
+    return info.kind() == NumBlockKind::DICT && info.bits() <= 8
         && info.dictSize() * INT_COL_CODE_REPEATS <= NumColumnFormat::LEAF_ZONE_SIZE;
   }
   return false;
@@ -518,8 +548,9 @@ bool intColBlockStructured(const NumBlockInfo& info) {
 
 // Walks ranks [begin, end) of a structured block (intColBlockStructured) by
 // its structure, out of line so the frame walk that carries the other
-// blocks keeps its shape: a run-shaped block run by run, a DICT block by
-// code counts (no array domain; walkIntColZones point-reads those).
+// blocks keeps its shape: a run-shaped block run by run, a one-bit block by
+// its packed words and a DICT block by code counts (no array domain for
+// either; walkIntColZones point-reads those).
 template <class V>
 LUXIR_NOINLINE void walkIntColStructure(const NumColumn& values, int64_t begin, int64_t end,
                                         IntZoneRun::Kind kind, const uint64_t* words,
@@ -532,6 +563,12 @@ LUXIR_NOINLINE void walkIntColStructure(const NumColumn& values, int64_t begin, 
   }
   if constexpr (requires { visitor.valueCount(begin, end); }) {
     assert(kind != IntZoneRun::Kind::ARRAY);
+    if (intColBlockOneBit(info)) {
+      auto [lesser, greater] = countIntColBits(values, begin, end, kind, words);
+      if (lesser != 0) visitor.valueCount((int64_t)info.baseBits, lesser);
+      if (greater != 0) visitor.valueCount((int64_t)(info.baseBits + info.gcd), greater);
+      return;
+    }
     countIntColCodes(values, begin, end, kind, words, visitor);
   } else {
     assert(false);
@@ -553,6 +590,8 @@ LUXIR_NOINLINE void walkIntColStructure(const NumColumn& values, int64_t begin, 
 //     visitor that defines valueCount(value, count) and needs no docs,
 //     counts its dictionary codes over the zone's in-domain values and calls
 //     valueCount once per code present, in code (value) order.
+//   - a one-bit block, for such a visitor, counts its two values from its
+//     packed words, 64 at a time.
 // Either way a zone's runs and counts follow its zone() call, as its values
 // otherwise would. Under an array domain, blocks and leaves holding none of
 // its docs are skipped without a zone() call, and the docs of a DICT or
@@ -658,10 +697,10 @@ void walkIntColZones(DocSet* domain, const NumColumnFormat::LeafMeta& leaves,
     }
     const NumColumn& column = values();
     if (classifiedBlock != begin / BLOCK) classify(begin / BLOCK);
-    // A block with a structure (constant, RUNS, a small DICT) is walked by
-    // it, out of line, except under an array domain too sparse for its runs
-    // (or a DICT block under any array domain): those docs point-read below
-    // like any block's.
+    // A block with a structure (constant, RUNS, one-bit, a small DICT) is
+    // walked by it, out of line, except under an array domain too sparse for
+    // its runs (or a block without runs under any array domain): those docs
+    // point-read below like any block's.
     if (structured) [[unlikely]] {
       if (kind != Kind::ARRAY
           || (structuredRuns && (arrNext - arrBegin) * INT_COL_ARRAY_RUN_DOCS >= end - begin)) {

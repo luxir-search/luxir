@@ -95,8 +95,9 @@ void LUXIR_NOINLINE countFromTerms(
 
 // Counts a single-valued column zone by zone (forEachIntColZone): a zone of
 // one value adds its in-domain count at once, as do the runs of a RUNS
-// block, and a DICT block counts its codes before mapping them to values;
-// other blocks decode a frame at a time. add(value, count) is called with
+// block, a one-bit block counts 64 values at a time, and a DICT block counts
+// its codes before mapping them to values; other blocks decode a frame at a
+// time. add(value, count) is called with
 // positive counts.
 template <class Add>
 struct TermZoneCounter {
