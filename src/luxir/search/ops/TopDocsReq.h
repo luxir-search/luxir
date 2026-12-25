@@ -1672,10 +1672,12 @@ public:
       }
       size_t n = domains.size();
       bool ranked = subCalcs.empty() && op.requirements.needRankedDocs && op.topCount > 0;
+      bool sharesBound = ranked && !MetricGroups && rankingSharesBound();
       FanoutKind kind = !ranked ? FanoutKind::EXHAUSTIVE
-          : !MetricGroups && rankingSharesBound() ? FanoutKind::PRUNED : FanoutKind::SERIAL;
+          : sharesBound ? FanoutKind::PRUNED
+          : MetricGroups ? FanoutKind::SERIAL : exactCountFanout();
 #ifndef NDEBUG
-      prunedFanout = kind == FanoutKind::PRUNED;
+      prunedFanout = sharesBound;
 #endif
       bool back = fanoutCallerStartsAtBack(tg);
       auto segmentAt = [&](size_t i) {
@@ -2126,6 +2128,19 @@ public:
           && (!op.rankingWeight || op.rankingWeight->allowsPruning())
           && (!op.wholeRankingWeight || op.wholeRankingWeight->allowsPruning())
           && (!op.collapse || (!op.requirements.needsCount() && !disableCollapsePruningForTests));
+    }
+
+    // How a score-ranked list with an exact total fans out. Every segment counts
+    // all its matches, so none can end early on another's hits. Ranking may
+    // still prune where the count is known or made apart; those routes share
+    // the bound. A field sort with a known count prunes by its own collector's
+    // hits, and collapse keeps groups per collector: both keep caller order.
+    FanoutKind exactCountFanout() const {
+      const auto& op = static_cast<const TopDocsReq&>(this->op);
+      if (op.requirements.countLimit >= 0 || op.sortPlan.useFieldSort || op.collapse) return FanoutKind::SERIAL;
+      bool mayPrune = (op.rankingWeight && op.rankingWeight->allowsPruning())
+          || (op.wholeRankingWeight && op.wholeRankingWeight->allowsPruning());
+      return mayPrune ? FanoutKind::PRUNED : FanoutKind::EXHAUSTIVE;
     }
 
     MaxScoreAccumulator* checkedRankingBound(MaxScoreAccumulator* accumulator) {
