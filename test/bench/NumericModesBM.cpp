@@ -46,14 +46,14 @@ struct FieldSpec {
   bool sorted = false;
   int32_t run = 0;  // clustered: the run length, by default one column block
   bool negated = false;
-  bool sparse = false;  // one doc in ten has no value
+  int32_t missing = 0;  // percent of docs without a value
 
   std::string name() const {
     return fmt::format("{}/{}{}", date ? "date" : "bool",
         sorted ? "sorted" : shuffled ? "shuffled" : date ? "near"
             : run ? fmt::format("run{}", run) : "clustered",
         date ? "" : fmt::format("/d{}{}{}", density / 10.0, negated ? "_false" : "",
-                                sparse ? "_sparse" : ""));
+                                missing ? fmt::format("_missing{}", missing) : ""));
   }
 };
 
@@ -124,7 +124,7 @@ struct Corpus {
     equality = spec.date ? values[(size_t)(both - leadFlags().begin())]
         : spec.negated ? 0 : 1;
     present.assign(values.size(), 1);
-    if (spec.sparse) for (auto& p : present) p = rng.rint(10) != 0;
+    if (spec.missing) for (auto& p : present) p = rng.rint(100) >= spec.missing;
   }
 };
 
@@ -363,7 +363,9 @@ void registerQuery(FieldSpec spec, int perMille, int lead, int mode, std::option
                          FieldSpec{false, false, 500, false, 300},
                          FieldSpec{false, false, 500, false, 40},
                          FieldSpec{false, true, 500, false, 0, true},
-                         FieldSpec{false, true, 500, false, 0, false, true}}) {
+                         FieldSpec{false, true, 500, false, 0, false, 10},
+                         FieldSpec{false, true, 1, false, 0, false, 10},
+                         FieldSpec{false, true, 500, false, 0, false, 97}}) {
     for (int lead = 0; lead < 3; lead++) {
       for (int mode = 0; mode < 3; mode++) registerQuery(spec, 0, lead, mode, std::nullopt);
     }

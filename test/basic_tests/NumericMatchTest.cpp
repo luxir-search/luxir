@@ -198,13 +198,15 @@ TEST_F(NumericMatchTest, rareLeadUsesPostingsAndCandidateFilterUsesColumn) {
 
 }
 
-// A dense flag's column fills cheaper than its postings; a rare one's does not.
+// A dense flag's column fills cheaper than its postings; a rare one's, or one
+// with documents that have no value, does not.
 // Either way the postings are kept for the exact count.
 TEST_F(NumericMatchTest, denseFlagFillsFromTheColumn) {
   constexpr int N = 8192;
   CollectionHelper helper;
   SchemaBuilder schema;
-  for (auto name : {"half", "rare"}) {
+  constexpr std::array<const char*, 3> FLAGS = {"half", "rare", "gaps"};
+  for (auto name : FLAGS) {
     auto& f = schema.field(name);
     f.type = FC::INT;
     f.index = IM::MATCH;
@@ -213,21 +215,23 @@ TEST_F(NumericMatchTest, denseFlagFillsFromTheColumn) {
   schema.set(helper.collection());
   SplitMix64 rng(7);
   std::vector<Doc> docs;
-  std::array<std::vector<int32_t>, 2> expected;
+  std::array<std::vector<int32_t>, 3> expected;
   for (int i = 0; i < N; i++) {
-    std::array<int, 2> flag{(int)rng.rint(2), i % 500 == 3};
+    bool valued = i % 10 != 0;
+    std::array<int, 3> flag{(int)rng.rint(2), i % 500 == 3, valued && rng.rint(2) != 0};
     docs.push_back(flatdoc("half", flag[0], "rare", flag[1]));
-    for (size_t f = 0; f < 2; f++) if (flag[f]) expected[f].push_back(i);
+    if (valued) docs.back().push_back({"gaps", (int64_t)flag[2]});
+    for (size_t f = 0; f < 3; f++) if (flag[f]) expected[f].push_back(i);
   }
   ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
   auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
   ASSERT_EQ(1u, reader->segments().size());
   auto& segment = reader->segments()[0];
-  for (size_t f = 0; f < 2; f++) {
+  for (size_t f = 0; f < 3; f++) {
     SCOPED_TRACE(f);
     MemPool pool;
     Query::Context context(pool, *reader);
-    NumericPredicateQuery query(f ? "rare" : "half", 1, 1);
+    NumericPredicateQuery query(FLAGS[f], 1, 1);
     auto* supplier = query.createWeight(context, 0)->scorerSupplier(pool, segment);
     ASSERT_NE(nullptr, supplier);
     EXPECT_EQ((int64_t)expected[f].size(), supplier->cost());

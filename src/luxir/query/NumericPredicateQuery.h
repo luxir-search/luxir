@@ -80,8 +80,6 @@ public:
   // Observe actual verification, not column decoding or metadata navigation.
   // Tests install this only after the product has been built.
   static inline thread_local void (*verificationObserver)(const NumericPredicateQuery&, int32_t) = nullptr;
-  // Rank-to-document selects on sparse docsWithField in zone fills.
-  static inline thread_local int64_t rankSelectsForTests = 0;
 #endif
 
   NumericPredicateQuery(std::string_view field, int64_t lo, int64_t hi,
@@ -855,9 +853,9 @@ public:
     plan.relation = BlockRelation::CROSSES;
     uint32_t count = (uint32_t)reader.valuesInBlock(blockNum);
     plan.checkEnd = (uint16_t)count;
-    // A dense column's one-bit block is filled whole, so its leaves are not
-    // worth settling. A sparse fill still jumps past its OUTSIDE leaves.
-    if (!isExactSet() && !reader.multiValued() && reader.docsReader().allRows()) {
+    // A single-valued column's one-bit block is filled whole, so its leaves
+    // are not worth settling.
+    if (!isExactSet() && !reader.multiValued()) {
       const NumBlockInfo& info = reader.blockInfo(blockNum);
       if (info.residualComparable() && info.bits() == 1) {
         auto bounds = NumColumnFormat::residualBounds(info, envelope.lo, envelope.hi);
@@ -1226,11 +1224,11 @@ public:
     BlockPlans& blockPlans;
     std::span<const BlockPlan> plans;
     // Sparse docsWithField only. docs sits on the first document with a
-    // value at or after docsTarget; fills step walk from rank to rank and
-    // select only to jump past an OUTSIDE run.
-    screaming::BitSet::Selector* selector = nullptr;
+    // value at or after docsTarget. Single-valued fills place masks of ranks
+    // through cursor; multivalued ones step walk from rank to rank.
     screaming::BitSet::Iterator* docs = nullptr;
     screaming::BitSet::Iterator* walk = nullptr;
+    screaming::BitSet::RankCursor* cursor = nullptr;
     int32_t docsTarget = -1;
     CrossingValues crossing;
     std::span<uint64_t> iterBits;
@@ -1316,22 +1314,6 @@ public:
       }
     }
 
-    // The document of rank, past an OUTSIDE run. Sparse: a select; past max,
-    // walk stays behind for the next window.
-    template <bool SPARSE>
-    LUXIR_INLINE int32_t jumpDoc(int32_t rank, int32_t max) {
-      if constexpr (SPARSE) {
-#ifndef NDEBUG
-        rankSelectsForTests++;
-#endif
-        int32_t doc = selector->select(rank);
-        if (doc < max) walk->advance(doc);
-        return doc;
-      } else {
-        return rank;
-      }
-    }
-
     // Dense CROSSES ranks [rank, end), where doc == rank: one mask per
     // 64-value group, ORed in at the group's window offset.
     LUXIR_INLINE void fillCrossing(std::span<uint64_t> words, int32_t min,
@@ -1371,71 +1353,106 @@ public:
       }
     }
 
-    // One source per loop, instantiated per docsWithField density: dense
-    // fills bound each run by the window once, then set INSIDE runs whole and
-    // OR CROSSES runs in a mask per 64-value group; sparse fills step walk,
-    // and in CROSSES runs read each value's bit from its group's mask.
-    // Separate functions keep each loop's work inlined and its registers
-    // independent of the other loop. Pin the start alignment: zone fills
-    // dominate column-only range filters, and a 16-byte shift from unrelated
-    // edits cost frange2 r01_old10 TOP_10 11-18% more cycles at identical
-    // instruction counts (hugin, 2026-10-29).
-    template <bool SPARSE>
-    [[gnu::aligned(64)]] LUXIR_NOINLINE void fillSingle(std::span<uint64_t> words, int32_t min,
-                                   int32_t max, int32_t doc, int32_t rank) {
-      int64_t numValues = reader.numValues();
-      while (doc < max && rank < numValues) {
+    // Dense ranks are documents: bound each run by the window once, then set
+    // INSIDE runs whole and OR CROSSES runs in a mask per 64-value group. Pin
+    // the start alignment: zone fills dominate column-only range filters, and
+    // a 16-byte shift from unrelated edits cost frange2 r01_old10 TOP_10
+    // 11-18% more cycles at identical instruction counts (hugin, 2026-10-29).
+    [[gnu::aligned(64)]] LUXIR_NOINLINE void fillDense(std::span<uint64_t> words, int32_t min,
+                                                       int32_t max, int32_t rank) {
+      int32_t stop = (int32_t)std::min<int64_t>(max, reader.numValues());
+      while (rank < stop) {
         int64_t blockNum = rank / IntColReader::BLOCK_SIZE;
         int64_t blockStart = blockNum * (int64_t)IntColReader::BLOCK_SIZE;
         const BlockPlan& plan = plans[(size_t)blockNum];
-        if constexpr (!SPARSE) {
-          if (plan.wholesale()) {
-            int32_t end = (int32_t)std::min<int64_t>(
-                {blockStart + (int64_t)IntColReader::BLOCK_SIZE, numValues, (int64_t)max});
-            fillWholesale(words, min, rank, end, plan);
-            rank = doc = end;
-            continue;
-          }
+        if (plan.wholesale()) {
+          int32_t end = (int32_t)std::min<int64_t>(blockStart + IntColReader::BLOCK_SIZE, stop);
+          fillWholesale(words, min, rank, end, plan);
+          rank = end;
+          continue;
         }
         BlockPlan::Run run = plan.runAt((uint32_t)(rank - blockStart));
-        int64_t runEnd = std::min<int64_t>(numValues, blockStart + run.end);
+        int32_t end = (int32_t)std::min<int64_t>(blockStart + run.end, stop);
+        if (run.relation == BlockRelation::INSIDE) setRun(words, min, rank, end);
+        else if (run.relation == BlockRelation::CROSSES) fillCrossing(words, min, rank, end, plan);
+        rank = end;
+      }
+    }
+
+    // Sparse ranks map to documents through docsWithField: each group of up to
+    // 64 ranks yields a mask, which cursor moves to the documents' bits.
+    // doc, below max, is the document of rank; blocks from stop on may have no
+    // plan.
+    LUXIR_NOINLINE void fillSparse(std::span<uint64_t> words, int32_t min, int32_t max,
+                                   int32_t doc, int32_t rank, int32_t stop) {
+      cursor->seek(doc);
+      bool aligned = (min & 63) == 0;
+      auto set = [&](int32_t start, uint64_t found) LUXIR_INLINE {
+        // A pull consumer's window starts at a candidate, so off alignment
+        // too, no branch depends on found. Bits below min or past the last
+        // word are clear.
+        int32_t index = start - min;
+        if (index < 0) {
+          words[0] |= found >> -index;
+          return;
+        }
+        size_t word = (size_t)(index >> 6);
+        uint32_t shift = (uint32_t)index & 63;
+        words[word] |= found << shift;
+        if (!aligned && word + 1 < words.size()) words[word + 1] |= found >> (64 - shift);
+      };
+      // Whether the window has room past these ranks.
+      auto place = [&](uint64_t bits, uint32_t n) LUXIR_INLINE {
+        return cursor->place(bits, n, max, set);
+      };
+      auto placeRun = [&](bool matches, int64_t n) {
+        if (!matches) return cursor->skip(n, max);
+        bool room = true;
+        for (; n > 0 && room; n -= 64) {
+          room = place(~0ULL, (uint32_t)std::min<int64_t>(n, 64));
+        }
+        return room;
+      };
+      while (rank < stop) {
+        int64_t blockNum = rank / IntColReader::BLOCK_SIZE;
+        int64_t blockStart = blockNum * (int64_t)IntColReader::BLOCK_SIZE;
+        const BlockPlan& plan = plans[(size_t)blockNum];
+        BlockPlan::Run run = plan.runAt((uint32_t)(rank - blockStart));
+        int64_t end = std::min<int64_t>(stop, blockStart + run.end);
+        bool room = true;
         if (run.relation == BlockRelation::OUTSIDE) {
-          rank = (int32_t)runEnd;
-          if (rank >= numValues) break;
-          doc = jumpDoc<SPARSE>(rank, max);
-          continue;
-        }
-        if constexpr (!SPARSE) {
-          int32_t end = (int32_t)std::min<int64_t>(runEnd, max);
-          if (run.relation == BlockRelation::INSIDE) setRun(words, min, rank, end);
-          else fillCrossing(words, min, rank, end, plan);
-          rank = end;
-          doc = end;
-          continue;
-        }
-        if (run.relation == BlockRelation::INSIDE) {
-          while (rank < runEnd && doc < max) {
-            setBit(words, min, doc);
-            rank++;
-            doc = nextDoc<SPARSE>(rank);
-          }
-          continue;
-        }
-        // max bounds documents, not ranks: a group's mask may cover values
-        // past it, but walk consumes ranks only while doc < max.
-        while (rank < runEnd && doc < max) {
-          int32_t groupEnd = rank + (int32_t)CrossingValues::groupChunk(rank, runEnd);
-          uint64_t bits = crossing.mask(rank, (uint32_t)(groupEnd - rank), plan, query);
-          do {
+          room = placeRun(false, end - rank);
+        } else if (run.relation == BlockRelation::INSIDE) {
+          room = placeRun(true, end - rank);
+        } else {
 #ifndef NDEBUG
-            if (verificationObserver != nullptr) verificationObserver(query, doc);
+          if (verificationObserver != nullptr) {
+            for (int64_t r = rank; r < end; r++) {
+              int32_t tested = reader.docsReader().bitset()->select((int32_t)r);
+              if (tested >= max) break;
+              verificationObserver(query, tested);
+            }
+          }
 #endif
-            if ((bits & 1) != 0) setBit(words, min, doc);
-            bits >>= 1;
-            rank++;
-            doc = nextDoc<SPARSE>(rank);
-          } while (rank < groupEnd && doc < max);
+          if (plan.oneBit) {
+            forEachOneBitWord(reader, plan, rank, end,
+                [&](int64_t, uint64_t bits, uint32_t n) LUXIR_INLINE {
+                  room = room && place(bits, n);
+                });
+          } else if (plan.runs) {
+            reader.valueColumn().forEachRun(rank, end, [&](int64_t from, int64_t to, int64_t value) {
+              room = room && placeRun(query.matchesValue(value), to - from);
+            });
+          } else {
+            for (int64_t r = rank; r < end && room;) {
+              uint32_t n = CrossingValues::groupChunk(r, end);
+              room = place(crossing.mask(r, n, plan, query), n);
+              r += n;
+            }
+          }
         }
+        if (!room) return;
+        rank = (int32_t)end;
       }
     }
 
@@ -1467,22 +1484,28 @@ public:
     LUXIR_INLINE void fillWindow(std::span<uint64_t> words, int32_t min, int32_t max) {
       auto [doc, rank] = firstDocRank<SPARSE>(min);
       if (doc >= max) return;
+      int32_t stop = reader.docsWithField();
       if (eager) {
         if (plans.empty()) classifyAllPlans();
       } else {
-        int32_t lastRank = firstDocRank<SPARSE>(max).second;
+        stop = firstDocRank<SPARSE>(max).second;
         int64_t begin = rank;
-        int64_t end = lastRank;
+        int64_t end = stop;
         if (reader.multiValued()) {
           begin = reader.getStartValueRank(rank);
-          end = reader.getStartValueRank(lastRank);
+          end = reader.getStartValueRank(stop);
         }
         if (begin == end) return;
         plans = blockPlans.forValues(begin, end);
       }
-      if constexpr (SPARSE) walkTo(doc);
-      if (reader.multiValued()) fillMulti<SPARSE>(words, min, max, doc, rank);
-      else fillSingle<SPARSE>(words, min, max, doc, rank);
+      if (reader.multiValued()) {
+        if constexpr (SPARSE) walkTo(doc);
+        fillMulti<SPARSE>(words, min, max, doc, rank);
+      } else if constexpr (SPARSE) {
+        fillSparse(words, min, max, doc, rank, stop);
+      } else {
+        fillDense(words, min, max, rank);
+      }
     }
 
     // Out of line, so fillWindowBits' dense entry carries no sparse code: an
@@ -1539,7 +1562,7 @@ public:
       iterWindowStart = iterWindowEnd = 0;
       if (docs != nullptr) {
         docs->reset();
-        walk->reset();
+        if (walk != nullptr) walk->reset();
       }
       docsTarget = -1;
     }
@@ -1553,10 +1576,9 @@ public:
           iterBits(pool.make_arr<uint64_t>(ITER_WINDOW_WORDS), ITER_WINDOW_WORDS),
           query(query), maxDoc(maxDoc), initialMaxDoc(maxDoc), eager(eager) {
       if (const auto* bits = reader.docsReader().bitset()) {
-        selector = pool.make<screaming::BitSet::Selector>(
-            *bits, pool.make_span<int32_t>((size_t)bits->nBuckets + 1));
         docs = pool.make<screaming::BitSet::Iterator>(*bits);
-        walk = pool.make<screaming::BitSet::Iterator>(*bits);
+        if (reader.multiValued()) walk = pool.make<screaming::BitSet::Iterator>(*bits);
+        else cursor = pool.make<screaming::BitSet::RankCursor>(*bits);
       }
       std::fill(iterBits.begin(), iterBits.end(), 0);
     }
@@ -1571,7 +1593,7 @@ public:
       skipCount(SkipStats::countBulkFillCalls);
       assert(min >= 0 && min <= max && max <= maxDoc);
       if (min == max) return;
-      if (selector == nullptr) fillWindow<false>(words, min, max);
+      if (docs == nullptr) fillWindow<false>(words, min, max);
       else fillSparseWindow(words, min, max);
     }
 
@@ -1810,24 +1832,30 @@ public:
     static constexpr double FLAG_PROBE_POINTS = 448;
     static constexpr double POINT_INSTRUCTIONS = 10;    // MembershipWork's unit
 
-    // Whether a dense single-valued column holds just two adjacent values, as
+    // Beyond the second fill itself, whose price a sparse column's documents
+    // set: break even at a lead of about 1.6% with one value in ten missing.
+    static constexpr double SPARSE_FLAG_PROBE_POINTS = 192;
+    // Move a sparse flag's bits to one word of documents, or to one document
+    // where few have a value.
+    static constexpr double FLAG_PLACE_WORD_POINTS = 9;
+    static constexpr double FLAG_PLACE_VALUE_POINTS = 3;
+
+    // Whether a single-valued column holds just two adjacent values, as
     // booleans do. Its blocks are then constant, one-bit or runs, none of
     // which is tested a value at a time.
     static bool flagColumn(const IntColReader& reader) {
       const auto& leaves = reader.leafMeta();
-      return !reader.multiValued() && reader.docsReader().allRows() && leaves.numLeafZones() > 0
+      return !reader.multiValued() && leaves.numLeafZones() > 0
           && (uint64_t)leaves.leafZone(leaves.leafByMaxDescending(0)).max
               - (uint64_t)leaves.leafZone(leaves.leafByMinAscending(0)).min == 1;
     }
 
-    // `points`: points can produce the range. They match a flag column's fills
-    // on their own and beat them under a lead, so the column competes at the
-    // price of testing its values. Postings often lose to a fill, so they
-    // compete with its real price.
+    // `indexed`: an index that beats a flag column's fills can produce the
+    // range, so the column competes at the price of testing its values.
     ColumnCosts priceColumn(
         const IntColReader& reader, NumColumnFormat::LeafMeta::RangeSummary summary,
-        bool points) const {
-      bool flags = !points && !query.isExactSet() && flagColumn(reader);
+        bool indexed) const {
+      bool flags = !indexed && !query.isExactSet() && flagColumn(reader);
       int64_t prunable = summary.outside + summary.insideLower;
       int64_t denominator = ZONE_MAP_MIN_PRUNABLE_FRACTION_DENOMINATOR;
       bool single = !reader.multiValued();
@@ -1836,6 +1864,18 @@ public:
       // visit documents whose values are entirely outside the predicate.
       double insideWords = single && reader.docsReader().allRows()
           ? (double)((summary.insideLower + 63) / 64) : -1;
+      double emission = insideWords >= 0 ? INSIDE_WORD_POINTS * insideWords
+          : INSIDE_VALUE_POINTS * (double)summary.insideLower;
+      if (flags && insideWords >= 0) {
+        emission += FLAG_WORD_POINTS * (double)(reader.numValues() - prunable) / 64;
+      } else if (flags) {
+        // The bits spread over every word of the documents, whatever matches.
+        const auto* docs = reader.docsReader().bitset();
+        double words = docs == nullptr ? 0
+            : docs->nBuckets * (double)screaming::BitSet::Bits::fixedNumWords;
+        emission = std::min(FLAG_PLACE_WORD_POINTS * words,
+                            FLAG_PLACE_VALUE_POINTS * (double)reader.docsWithField());
+      }
       return {
         flags || prunable >= reader.numValues() / denominator
             + (reader.numValues() % denominator != 0),
@@ -1843,10 +1883,7 @@ public:
         reader.docsWithField() - (single ? (int32_t)summary.outside : 0),
         single ? (int32_t)summary.insideLower : 0,
         flags ? 0.0 : (double)(reader.numValues() - prunable),
-        flags ? INSIDE_WORD_POINTS * insideWords
-                + FLAG_WORD_POINTS * (double)(reader.numValues() - prunable) / 64
-            : insideWords >= 0 ? INSIDE_WORD_POINTS * insideWords
-            : INSIDE_VALUE_POINTS * (double)summary.insideLower,
+        emission,
         single ? 0.0 : (double)reader.docsWithField(),
         flags,
       };
@@ -2064,7 +2101,7 @@ public:
           if (weight.query.isExactSet() && !allMatch) {
             summary.insideLower = summary.insideUpper = 0;
           }
-          columnCosts = weight.priceColumn(reader, summary, points != nullptr);
+          columnCosts = weight.priceColumn(reader, summary, indexBeatsFill());
         }
         return *columnCosts;
       }
@@ -2167,6 +2204,20 @@ public:
                 std::max(zones, 1 - hull()), count};
       }
 
+      // Points match a flag column's fills on their own and beat them under a
+      // lead. Postings often lose to a dense fill, so they compete with its
+      // real price, but beat a sparse one about twofold.
+      bool indexBeatsFill() const {
+        return points || (postings && !reader.docsReader().allRows());
+      }
+
+      // Advance a flag column into one window of a conjunction.
+      double flagProbePrice() const {
+        if (reader.docsReader().allRows()) return FLAG_PROBE_POINTS;
+        double windows = std::max(1.0, (double)segment.maxDoc() / ZoneMapScorer::ITER_WINDOW_SIZE);
+        return SPARSE_FLAG_PROBE_POINTS + column().inside / windows;
+      }
+
       // The cheapest producer under `reach`. Points materialize every match;
       // zones classify the column's blocks (all of them when built for the
       // whole segment) and refine what is reached; a scan tests the values
@@ -2180,7 +2231,7 @@ public:
           double classified = producerSpan >= segment.maxDoc() ? 1.0 : reach.classified;
           double price = zonePrice(reader, costs, reach.zones, classified)
               + (costs.flags ? FLAG_PULL_POINTS * reach.pulled
-                  + FLAG_PROBE_POINTS * reach.probed : 0);
+                  + flagProbePrice() * reach.probed : 0);
           if (price < best.points) best = {ScorerArm::ZONE_MAP, price};
         } else if (!points) {
           // Preserve scan as the fallback when points and prunable zones
@@ -2617,7 +2668,7 @@ public:
             points(points), postings(postings), blockPlans(planPool, reader, weight.query),
             pointRanges(pointRanges), pointValueCount(pointValueCount),
             estimatedCost(estimatedCost), matchState(matchState), allMatch(allMatch) {
-        if (summary) columnCosts = weight.priceColumn(reader, *summary, points != nullptr);
+        if (summary) columnCosts = weight.priceColumn(reader, *summary, indexBeatsFill());
         if (points) {
           bool complement = useComplement(pointValueCount);
           uint64_t emitted = complement ? points->pointCount() - pointValueCount : pointValueCount;
