@@ -114,8 +114,9 @@ bool LuxirTest::cachedStorage() {
 
 bool LuxirTest::isDefaultSchema(const std::shared_ptr<Schema>& schema) {
   if (schema == nullptr) return false;
-  // A schema that keeps _source is not the default, or the next test inherits it.
+  // A schema that keeps _source or sorts segments is not the default, or the next test inherits it.
   if (schema->source.enabled) return false;
+  if (schema->indexSort) return false;
   static const std::shared_ptr<Schema> defaultSchema = Schema::createDefaultSchema();
   if (schema->idMode != defaultSchema->idMode) return false;
   if (schema->fieldTypeMap.size() != defaultSchema->fieldTypeMap.size()) return false;
