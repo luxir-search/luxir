@@ -23,27 +23,19 @@
 #include "luxir/value/AggregateExpr.h"
 #include "luxir/value/PluginValueFunction.h"
 #include "luxir/value/ValueFunctionSupport.h"
+#include "luxir/value/ValueScalarKernel.h"
 #include "luxir/util/Decimal.h"
 #include "luxir/schema/ValCoerce.h"
 
 namespace luxir {
+
+[[gnu::noinline]] double valuefn::linearDecayScore(double ratio, double coefficient) {
+  return std::max(0.0, 1.0 - ratio * coefficient);
+}
+
 namespace {
 
 using namespace valuefn;
-
-ValueResult decodeScalarColumnValue(const ValueNode& node, int64_t raw) {
-  if (node.columnType == FieldType::FLOAT) {
-    double decoded = (double)sortableInt32ToFloat((int32_t)raw);
-    return std::isnan(decoded) ? ValueResult::missing(node.type)
-                               : ValueResult::floating(decoded);
-  }
-  if (node.columnType == FieldType::DOUBLE) {
-    double decoded = sortableInt64ToDouble(raw);
-    return std::isnan(decoded) ? ValueResult::missing(node.type)
-                               : ValueResult::floating(decoded);
-  }
-  return ValueResult::integer(raw);
-}
 
 bool sumFunction(const ValueNode& node) {
   return node.kind == ValueNodeKind::FUNCTION && node.opcode == ValueOpcode::NONE
@@ -258,299 +250,6 @@ ResolvedValue geoDistanceResolve(std::span<const ResolvedValue> args) {
           ValueNature::NUMBER};
 }
 
-enum class ScalarKernelFailure : uint8_t {
-  NONE,
-  INTEGER_OVERFLOW,
-  NON_FINITE,
-};
-
-template <class Int>
-struct ScalarKernelValue {
-  bool valid = false;
-  bool floating = false;
-  ScalarKernelFailure failure = ScalarKernelFailure::NONE;
-  Int intValue = 0;
-  double doubleValue = 0.0;
-};
-
-template <class Int>
-ScalarKernelValue<Int> integerKernelValue(Int value) {
-  ScalarKernelValue<Int> result;
-  result.valid = true;
-  result.intValue = value;
-  return result;
-}
-
-template <class Int>
-ScalarKernelValue<Int> floatingKernelValue(double value) {
-  ScalarKernelValue<Int> result;
-  result.valid = true;
-  result.floating = true;
-  result.doubleValue = value;
-  return result;
-}
-
-template <class Int>
-ScalarKernelValue<Int> failedKernelValue(ScalarKernelFailure failure,
-                                         bool floating) {
-  ScalarKernelValue<Int> result;
-  result.floating = floating;
-  result.failure = failure;
-  return result;
-}
-
-template <class Int>
-double kernelDouble(const ScalarKernelValue<Int>& value) {
-  return value.floating ? value.doubleValue : (double)value.intValue;
-}
-
-template <class Int>
-bool kernelTruthy(const ScalarKernelValue<Int>& value) {
-  return value.floating ? value.doubleValue != 0.0 : value.intValue != 0;
-}
-
-bool comparisonOpcode(ValueOpcode opcode) {
-  return opcode == ValueOpcode::LT || opcode == ValueOpcode::LE
-      || opcode == ValueOpcode::GT || opcode == ValueOpcode::GE
-      || opcode == ValueOpcode::EQ || opcode == ValueOpcode::NE;
-}
-
-template <class T>
-bool compareValues(ValueOpcode opcode, T a, T b) {
-  switch (opcode) {
-    case ValueOpcode::LT: return a < b;
-    case ValueOpcode::LE: return a <= b;
-    case ValueOpcode::GT: return a > b;
-    case ValueOpcode::GE: return a >= b;
-    case ValueOpcode::EQ: return a == b;
-    case ValueOpcode::NE: return a != b;
-    case ValueOpcode::NONE:
-    case ValueOpcode::DEF:
-    case ValueOpcode::ADD:
-    case ValueOpcode::SUB:
-    case ValueOpcode::MUL:
-    case ValueOpcode::DIV:
-    case ValueOpcode::NEG:
-    case ValueOpcode::ABS:
-    case ValueOpcode::SQRT:
-    case ValueOpcode::LOG:
-    case ValueOpcode::LOG1P:
-    case ValueOpcode::MIN:
-    case ValueOpcode::MAX:
-    case ValueOpcode::AVG:
-    case ValueOpcode::AND:
-    case ValueOpcode::OR:
-    case ValueOpcode::NOT:
-    case ValueOpcode::IF:
-    case ValueOpcode::RANDOM:
-    case ValueOpcode::DECAY:
-    case ValueOpcode::GEO_DISTANCE:
-      throw std::logic_error("invalid comparison ValueExpr opcode");
-  }
-  std::unreachable();
-}
-
-template <class Int>
-ScalarKernelValue<Int> evalUnaryKernel(
-    ValueOpcode opcode, const ScalarKernelValue<Int>& input,
-    bool outputDouble) {
-  if (!input.valid) return {};
-  if (opcode == ValueOpcode::NOT) {
-    return integerKernelValue<Int>(kernelTruthy(input) ? 0 : 1);
-  }
-  if (outputDouble) {
-    double value = kernelDouble(input);
-    double output = 0.0;
-    switch (opcode) {
-      case ValueOpcode::NEG: output = -value; break;
-      case ValueOpcode::ABS: output = std::abs(value); break;
-      case ValueOpcode::SQRT:
-      case ValueOpcode::LOG:
-      case ValueOpcode::LOG1P:
-      case ValueOpcode::NONE:
-      case ValueOpcode::DEF:
-      case ValueOpcode::ADD:
-      case ValueOpcode::SUB:
-      case ValueOpcode::MUL:
-      case ValueOpcode::DIV:
-      case ValueOpcode::MIN:
-      case ValueOpcode::MAX:
-      case ValueOpcode::AVG:
-      case ValueOpcode::LT:
-      case ValueOpcode::LE:
-      case ValueOpcode::GT:
-      case ValueOpcode::GE:
-      case ValueOpcode::EQ:
-      case ValueOpcode::NE:
-      case ValueOpcode::AND:
-      case ValueOpcode::OR:
-      case ValueOpcode::NOT:
-      case ValueOpcode::IF:
-      case ValueOpcode::RANDOM:
-      case ValueOpcode::DECAY:
-      case ValueOpcode::GEO_DISTANCE:
-        throw std::logic_error("invalid unary ValueExpr opcode");
-    }
-    if (!std::isfinite(output)
-        && opcode != ValueOpcode::MIN && opcode != ValueOpcode::MAX) {
-      return failedKernelValue<Int>(ScalarKernelFailure::NON_FINITE, true);
-    }
-    return floatingKernelValue<Int>(output);
-  }
-
-  Int output = 0;
-  bool overflow = false;
-  switch (opcode) {
-    case ValueOpcode::NEG:
-      overflow = __builtin_sub_overflow((Int)0, input.intValue, &output);
-      break;
-    case ValueOpcode::ABS:
-      if (input.intValue >= 0) return integerKernelValue(input.intValue);
-      overflow = __builtin_sub_overflow((Int)0, input.intValue, &output);
-      break;
-    case ValueOpcode::NONE:
-    case ValueOpcode::DEF:
-    case ValueOpcode::ADD:
-    case ValueOpcode::SUB:
-    case ValueOpcode::MUL:
-    case ValueOpcode::DIV:
-    case ValueOpcode::SQRT:
-    case ValueOpcode::LOG:
-    case ValueOpcode::LOG1P:
-    case ValueOpcode::MIN:
-    case ValueOpcode::MAX:
-    case ValueOpcode::AVG:
-    case ValueOpcode::LT:
-    case ValueOpcode::LE:
-    case ValueOpcode::GT:
-    case ValueOpcode::GE:
-    case ValueOpcode::EQ:
-    case ValueOpcode::NE:
-    case ValueOpcode::AND:
-    case ValueOpcode::OR:
-    case ValueOpcode::NOT:
-    case ValueOpcode::IF:
-    case ValueOpcode::RANDOM:
-    case ValueOpcode::DECAY:
-    case ValueOpcode::GEO_DISTANCE:
-      throw std::logic_error("invalid integer unary ValueExpr opcode");
-  }
-  return overflow
-      ? failedKernelValue<Int>(ScalarKernelFailure::INTEGER_OVERFLOW, false)
-      : integerKernelValue(output);
-}
-
-template <class Int>
-ScalarKernelValue<Int> evalBinaryKernel(
-    ValueOpcode opcode, const ScalarKernelValue<Int>& left,
-    const ScalarKernelValue<Int>& right, bool outputDouble) {
-  if (opcode == ValueOpcode::AND || opcode == ValueOpcode::OR) {
-    if (!left.valid) return {};
-    bool leftTrue = kernelTruthy(left);
-    if (opcode == ValueOpcode::AND && !leftTrue) return integerKernelValue<Int>(0);
-    if (opcode == ValueOpcode::OR && leftTrue) return integerKernelValue<Int>(1);
-    if (!right.valid) return {};
-    return integerKernelValue<Int>(kernelTruthy(right) ? 1 : 0);
-  }
-  if (!left.valid || !right.valid) return {};
-  if (comparisonOpcode(opcode)) {
-    bool result = left.floating || right.floating
-        ? compareValues(opcode, kernelDouble(left), kernelDouble(right))
-        : compareValues(opcode, left.intValue, right.intValue);
-    return integerKernelValue<Int>(result ? 1 : 0);
-  }
-  if (outputDouble) {
-    double a = kernelDouble(left);
-    double b = kernelDouble(right);
-    if (opcode == ValueOpcode::DIV && b == 0.0) return {};
-    double output = 0.0;
-    switch (opcode) {
-      case ValueOpcode::ADD: output = a + b; break;
-      case ValueOpcode::SUB: output = a - b; break;
-      case ValueOpcode::MUL: output = a * b; break;
-      case ValueOpcode::DIV: output = a / b; break;
-      case ValueOpcode::MIN: output = std::min(a, b); break;
-      case ValueOpcode::MAX: output = std::max(a, b); break;
-      case ValueOpcode::NONE:
-      case ValueOpcode::DEF:
-      case ValueOpcode::NEG:
-      case ValueOpcode::ABS:
-      case ValueOpcode::SQRT:
-      case ValueOpcode::LOG:
-      case ValueOpcode::LOG1P:
-      case ValueOpcode::AVG:
-      case ValueOpcode::LT:
-      case ValueOpcode::LE:
-      case ValueOpcode::GT:
-      case ValueOpcode::GE:
-      case ValueOpcode::EQ:
-      case ValueOpcode::NE:
-      case ValueOpcode::AND:
-      case ValueOpcode::OR:
-      case ValueOpcode::NOT:
-      case ValueOpcode::IF:
-      case ValueOpcode::RANDOM:
-      case ValueOpcode::DECAY:
-      case ValueOpcode::GEO_DISTANCE:
-        throw std::logic_error("invalid binary ValueExpr opcode");
-    }
-    if (!std::isfinite(output)
-        && opcode != ValueOpcode::MIN && opcode != ValueOpcode::MAX) {
-      return failedKernelValue<Int>(ScalarKernelFailure::NON_FINITE, true);
-    }
-    return floatingKernelValue<Int>(output);
-  }
-
-  Int output = 0;
-  bool overflow = false;
-  switch (opcode) {
-    case ValueOpcode::ADD:
-      overflow = __builtin_add_overflow(left.intValue, right.intValue,
-                                        &output);
-      break;
-    case ValueOpcode::SUB:
-      overflow = __builtin_sub_overflow(left.intValue, right.intValue,
-                                        &output);
-      break;
-    case ValueOpcode::MUL:
-      overflow = __builtin_mul_overflow(left.intValue, right.intValue,
-                                        &output);
-      break;
-    case ValueOpcode::MIN:
-      output = std::min(left.intValue, right.intValue);
-      break;
-    case ValueOpcode::MAX:
-      output = std::max(left.intValue, right.intValue);
-      break;
-    case ValueOpcode::NONE:
-    case ValueOpcode::DEF:
-    case ValueOpcode::DIV:
-    case ValueOpcode::NEG:
-    case ValueOpcode::ABS:
-    case ValueOpcode::SQRT:
-    case ValueOpcode::LOG:
-    case ValueOpcode::LOG1P:
-    case ValueOpcode::AVG:
-    case ValueOpcode::LT:
-    case ValueOpcode::LE:
-    case ValueOpcode::GT:
-    case ValueOpcode::GE:
-    case ValueOpcode::EQ:
-    case ValueOpcode::NE:
-    case ValueOpcode::AND:
-    case ValueOpcode::OR:
-    case ValueOpcode::NOT:
-    case ValueOpcode::IF:
-    case ValueOpcode::RANDOM:
-    case ValueOpcode::DECAY:
-    case ValueOpcode::GEO_DISTANCE:
-      throw std::logic_error("invalid integer binary ValueExpr opcode");
-  }
-  return overflow
-      ? failedKernelValue<Int>(ScalarKernelFailure::INTEGER_OVERFLOW, false)
-      : integerKernelValue(output);
-}
-
 ScalarKernelValue<int64_t> kernelValue(const ValueResult& value) {
   if (!value.valid) return {};
   return value.type == ValueType::DOUBLE
@@ -558,8 +257,8 @@ ScalarKernelValue<int64_t> kernelValue(const ValueResult& value) {
       : integerKernelValue<int64_t>(value.intValue);
 }
 
-ValueResult evalBinaryScalar(const ValueNode& node, const ValueResult& left, const ValueResult& right,
-                             int32_t docid) {
+[[gnu::noinline]] ValueResult evalBinaryScalar(
+    const ValueNode& node, const ValueResult& left, const ValueResult& right, int32_t docid) {
   ScalarKernelValue<int64_t> result = evalBinaryKernel(
       node.opcode, kernelValue(left), kernelValue(right),
       node.type == ValueType::DOUBLE);
@@ -978,10 +677,6 @@ ResolvedValue decayResolve(std::span<const ResolvedValue> args) {
   return {ValueType::DOUBLE, ValueNature::NUMBER};
 }
 
-enum class DecayShape : uint8_t { GAUSS, EXP, LINEAR };
-
-// A decay node keeps its shape in intValue and its precomputed coefficient
-// (1 - decay for linear, ln(decay) otherwise) in doubleValue.
 template <DecayShape Shape>
 void prepareDecay(ValueNode& node, std::span<const ValueNode* const> args) {
   double origin = numberOf(*args[1]);
@@ -1000,29 +695,6 @@ void prepareDecay(ValueNode& node, std::span<const ValueNode* const> args) {
   }
   node.intValue = (int64_t)Shape;
   node.doubleValue = Shape == DecayShape::LINEAR ? 1.0 - decay : std::log(decay);
-}
-
-double decayDistance(const ValueResult& value, const ValueResult& origin, double offset) {
-  double distance;
-  if (value.type == ValueType::INT64 && origin.type == ValueType::INT64) {
-    __int128 delta = (__int128)value.intValue - origin.intValue;
-    distance = (double)(delta < 0 ? -delta : delta);
-  } else {
-    double v = value.type == ValueType::DOUBLE ? value.doubleValue : (double)value.intValue;
-    double o = origin.type == ValueType::DOUBLE ? origin.doubleValue : (double)origin.intValue;
-    distance = std::abs(v - o);
-  }
-  return std::max(0.0, distance - offset);
-}
-
-double decayScore(const ValueNode& node, double distance, double scale) {
-  double ratio = distance / scale;
-  switch ((DecayShape)node.intValue) {
-    case DecayShape::GAUSS: return std::exp(node.doubleValue * (ratio * ratio));
-    case DecayShape::EXP: return std::exp(node.doubleValue * ratio);
-    case DecayShape::LINEAR: return std::max(0.0, 1.0 - ratio * node.doubleValue);
-  }
-  std::unreachable();
 }
 
 ValueResult evalDecayPoint(BoundValueProgram& program, const ValueNode& node,
@@ -2593,26 +2265,24 @@ ValueResult BoundValueProgram::evalColumnSequential(
   return decodeScalarColumnValue(node, raw);
 }
 
-template <bool Ranked>
-static inline LUXIR_INLINE bool readBoundColumn(BoundValueNode& bound, int32_t docid, int64_t& raw) {
-  assert(bound.column);
-  if (docid < bound.bulkLastDoc) {
-    bound.bulkIterator.reset();
-    bound.bulkIterator.emplace(*bound.column);
-  }
-  bound.bulkLastDoc = docid;
-  int32_t found = bound.bulkIterator->docId();
-  if (found < docid) found = bound.bulkIterator->advance(docid);
+template <bool Ranked, class Iterator>
+static inline LUXIR_INLINE bool readBoundColumn(
+    Iterator& iterator, int32_t& lastDoc, int32_t docid, int64_t& raw) {
+  if (docid < lastDoc) iterator.reset();
+  lastDoc = docid;
+  int32_t found = iterator.docId();
+  if (found < docid) found = iterator.advance(docid);
   if (found != docid) return false;
-  raw = bound.bulkIterator->value<Ranked>();
+  raw = iterator.template value<Ranked>();
   return true;
 }
 
 bool BoundValueProgram::readColumnSequential(uint32_t index, int32_t docid, int64_t& raw) {
   auto& bound = nodes[index];
   if (!bound.column) return false;
-  return bound.column->multiValued() ? readBoundColumn<true>(bound, docid, raw)
-                                    : readBoundColumn<false>(bound, docid, raw);
+  return bound.column->multiValued()
+      ? readBoundColumn<true>(*bound.bulkIterator, bound.bulkLastDoc, docid, raw)
+      : readBoundColumn<false>(*bound.bulkIterator, bound.bulkLastDoc, docid, raw);
 }
 
 ValueResult BoundValueProgram::evalSingleValue(uint32_t index, int32_t docid,
@@ -2677,92 +2347,32 @@ bool BoundValueProgram::evalSequentialDouble(int32_t docid, double& value) {
   return true;
 }
 
-void BoundValueProgram::evalColumnBatch(
-    uint32_t index, std::span<const int32_t> docids,
-    std::span<ValueResult> results) {
+void BoundValueProgram::evalScalarColumnBlock(
+    uint32_t index, std::span<const int32_t> docids, std::span<ScalarValueResult> results,
+    bool forward) {
   const auto& node = program.nodes[index];
   auto& bound = nodes[index];
   if (!bound.column) {
-    std::ranges::fill(results, ValueResult::missing(node.type));
+    std::ranges::fill(results, ScalarValueResult{});
     return;
   }
-  auto run = [&]<bool Ranked>() {
-    for (size_t i = 0; i < docids.size(); i++) {
-      int64_t raw;
-      results[i] = readBoundColumn<Ranked>(bound, docids[i], raw)
-          ? decodeScalarColumnValue(node, raw) : ValueResult::missing(node.type);
-    }
-  };
-  if (bound.column->multiValued()) run.template operator()<true>();
-  else run.template operator()<false>();
-}
-
-void BoundValueProgram::evalScalarBatch(
-    std::span<const int32_t> docids,
-    std::span<ScalarValueResult> results) {
-  if (results.size() != docids.size()) {
-    throw std::runtime_error("ValueExpr scalar batch spans have different lengths");
-  }
-  const ValueNode& root = program.root();
-  if (root.kind == ValueNodeKind::COLUMN && !valueArray(root.type)) {
-    auto& bound = nodes[program.rootNode];
-    if (!bound.column) {
-      std::ranges::fill(results, ScalarValueResult{});
-      return;
-    }
-    auto scan = [&]<bool Ranked>(auto&& convert) {
+  auto scan = [&](auto& iterator, int32_t& lastDoc) {
+    auto run = [&]<bool Ranked>() {
       for (size_t i = 0; i < docids.size(); i++) {
         int64_t raw;
-        results[i] = readBoundColumn<Ranked>(bound, docids[i], raw) ? convert(raw) : ScalarValueResult{};
+        results[i] = readBoundColumn<Ranked>(iterator, lastDoc, docids[i], raw)
+            ? decodeScalarColumnValue<ScalarValueResult>(node, raw) : ScalarValueResult{};
       }
     };
-    auto visit = [&](auto&& convert) {
-      if (bound.column->multiValued()) scan.template operator()<true>(convert);
-      else scan.template operator()<false>(convert);
-    };
-    if (root.type == ValueType::DOUBLE) {
-      auto result = [](double value) {
-        return std::isnan(value) ? ScalarValueResult{} : ScalarValueResult::floating(value);
-      };
-      if (root.columnType == FieldType::FLOAT) {
-        visit([&](int64_t raw) { return result((double)sortableInt32ToFloat((int32_t)raw)); });
-      } else {
-        visit([&](int64_t raw) { return result(sortableInt64ToDouble(raw)); });
-      }
-    } else {
-      visit([](int64_t raw) { return ScalarValueResult::integer(raw); });
-    }
-    return;
-  }
-  for (size_t i = 0; i < docids.size(); i++) {
-    ValueResult value = evalSequentialPoint(docids[i], 0.0f);
-    if (!value.valid) {
-      results[i] = ScalarValueResult{};
-    } else if (root.type == ValueType::DOUBLE) {
-      results[i] = ScalarValueResult::floating(value.doubleValue);
-    } else {
-      results[i] = ScalarValueResult::integer(value.intValue);
-    }
-  }
-}
-
-void BoundValueProgram::evalBatch(std::span<const int32_t> docids,
-                                  std::span<const float> scores,
-                                  std::span<ValueResult> results) {
-  if (results.size() != docids.size() || (!scores.empty() && scores.size() != docids.size())) {
-    throw std::runtime_error("ValueExpr batch spans have different lengths");
-  }
-  const ValueNode& root = program.root();
-  if (root.kind == ValueNodeKind::COLUMN && !valueArray(root.type)) {
-    evalColumnBatch(program.rootNode, docids, results);
-    return;
-  }
-  if (root.kind == ValueNodeKind::FUNCTION) {
-    root.function->evalBatch(*this, root, docids, scores, results);
-    return;
-  }
-  for (size_t i = 0; i < docids.size(); i++) {
-    results[i] = evalNode(program.rootNode, docids[i], scores.empty() ? 0.0f : scores[i]);
+    if (bound.column->multiValued()) run.template operator()<true>();
+    else run.template operator()<false>();
+  };
+  if (forward) {
+    scan(*bound.bulkIterator, bound.bulkLastDoc);
+  } else {
+    IntColReader::SparseIterator iterator(*bound.column);
+    int32_t lastDoc = -1;
+    scan(iterator, lastDoc);
   }
 }
 

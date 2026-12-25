@@ -379,6 +379,42 @@ TEST_F(RescoreQueryTest, clippedImpactBoundDoesNotCoverTheRestOfTheZone) {
   EXPECT_EQ(std::bit_cast<uint32_t>(strong), std::bit_cast<uint32_t>(window.scores[0]));
 }
 
+TEST_F(RescoreQueryTest, factorsNarrowOnlyAfterMultiplication) {
+  constexpr double factor = 1.0 + 0x1.fffffep-25;
+  CollectionHelper helper;
+  std::vector<Doc> docs(1024, flatdoc("body_w", "alpha", "v_d", factor));
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto schema = helper.collection().getSchema();
+  google::protobuf::Arena arena;
+  TermQuery term("body_w", "alpha");
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  auto& segment = reader->segments().front();
+  auto* raw = term.createWeight(context, Query::NEED_SCORES)->createScorer(pool, segment);
+  ASSERT_EQ(0, raw->next());
+  float unscaled = raw->score();
+  float want = (float)((double)unscaled * factor);
+  ASSERT_NE(want, unscaled * (float)factor);
+  for (const auto& source : {std::string("v_d"), fmt::format("{:.17g}", factor)}) {
+    SCOPED_TRACE(source);
+    auto text = fmt::format("score * {}", source);
+    RescoreQuery query(&term, parseValue(arena, *schema, text));
+    auto* supplier = query.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING)
+        ->scorerSupplier(pool, segment);
+    auto plan = supplier->planBulk(Query::ExecutionUse::SCORED_WINDOWS, {});
+    ASSERT_EQ(Query::ScorerSupplier::BulkAnswer::YES, plan.available);
+    auto* bulk = supplier->buildBulk(pool, plan);
+    ASSERT_NE(nullptr, bulk);
+    bulk->setTopKDepth(10, true);
+    ScoreWindow window;
+    bulk->scoreNextWindow(window, nullptr, 0, segment.maxDoc(), want);
+    ASSERT_GT(window.size, 0);
+    EXPECT_EQ(0, window.docs[0]);
+    EXPECT_EQ(std::bit_cast<uint32_t>(want), std::bit_cast<uint32_t>(window.scores[0]));
+  }
+}
+
 TEST_F(RescoreQueryTest, scoredWindowRetainsRoundedTie) {
   CollectionHelper helper;
   std::vector<Doc> docs(2048, flatdoc("body_w", "alpha"));

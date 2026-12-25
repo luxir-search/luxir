@@ -39,6 +39,7 @@ class RescoreQuery::BulkScorer final : public luxir::BulkScorer {
   float ceiling;
   uint32_t factor;
   std::optional<double> constant;
+  std::span<ScalarValueResult> factors;
   float previousFloor = std::numeric_limits<float>::lowest();
   float translatedFloor = std::numeric_limits<float>::lowest();
   Query::Scorer* boundsScorer;
@@ -117,6 +118,26 @@ class RescoreQuery::BulkScorer final : public luxir::BulkScorer {
         out.docs[write] = out.docs[i];
         out.scores[write++] = score;
       }
+    } else if (!factors.empty()) {
+      ValueType type = expression->program.nodes[factor].type;
+      size_t size = (size_t)out.size;
+      for (size_t begin = 0; begin < size; begin += factors.size()) {
+        size_t count = std::min(factors.size(), size - begin);
+        expression->evalScalarBatch(factor, out.docs.subspan(begin, count), factors.first(count));
+        for (size_t i = 0; i < count; i++) {
+          size_t read = begin + i;
+          int32_t doc = out.docs[read];
+          if (!factors[i].valid) {
+            convertResult(ValueResult::missing(ValueType::DOUBLE), multiplier, doc);
+          }
+          double value = type == ValueType::DOUBLE
+              ? factors[i].doubleValue : (double)factors[i].intValue;
+          float score = (float)((double)out.scores[read] * value) * multiplier;
+          if (!(score >= floor)) continue;
+          out.docs[write] = doc;
+          out.scores[write++] = score;
+        }
+      }
     } else {
       for (int32_t i = 0; i < out.size; i++) {
         int32_t doc = out.docs[i];
@@ -145,9 +166,10 @@ class RescoreQuery::BulkScorer final : public luxir::BulkScorer {
 public:
   BulkScorer(luxir::BulkScorer* child, BoundValueProgram* expression,
              float multiplier, float ceiling, uint32_t factor, std::optional<double> constant,
-             Query::Scorer* boundsScorer, float segmentMaxScore, bool zones)
+             std::span<ScalarValueResult> factors, Query::Scorer* boundsScorer,
+             float segmentMaxScore, bool zones)
     : child(child), expression(expression), multiplier(multiplier),
-      ceiling(ceiling), factor(factor), constant(constant),
+      ceiling(ceiling), factor(factor), constant(constant), factors(factors),
       boundsScorer(boundsScorer), segmentMaxScore(segmentMaxScore), zones(zones) {}
 
   void setTopKDepth(int32_t topK, bool allowPruning) override {
@@ -278,14 +300,18 @@ luxir::BulkScorer* RescoreQuery::Supplier::buildBulk(MemPool& targetPool, const 
   }
   auto* child = childSupplier->buildBulk(targetPool, state.childPlan);
   if (child == nullptr) return nullptr;
+  std::span<ScalarValueResult> factors;
+  if (finite && !constant) {
+    factors = targetPool.make_span<ScalarValueResult>(BoundValueProgram::SCALAR_BLOCK_SIZE);
+  }
   // Sparse posting streams may inspect several column leaves per match.
   // Leave those skips to the child's postings and impacts.
-  constexpr int64_t zoneDensityInverse = 64;
+  constexpr int64_t zoneDensityInverse = NumColumnFormat::BULK_SIZE;
   bool zones = finite && state.ceiling > 0.0f && expression->hasColumnWindows()
       && childSupplier->cost() >= ((int64_t)segment->maxDoc() + zoneDensityInverse - 1)
             / zoneDensityInverse;
   return targetPool.make<BulkScorer>(child, expression, multiplier,
-                                     finite ? state.ceiling : 0.0f, state.factor, constant,
+                                     finite ? state.ceiling : 0.0f, state.factor, constant, factors,
                                      validator, childBounds.hi, zones);
 }
 

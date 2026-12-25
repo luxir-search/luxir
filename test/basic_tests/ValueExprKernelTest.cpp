@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -181,6 +182,24 @@ TEST_F(ValueExprKernelTest, pointBatchMissingPrecisionReducersAndBounds) {
   EXPECT_FALSE(scalarBatch[1].valid);
   ASSERT_TRUE(scalarBatch[2].valid);
   EXPECT_EQ(-5, scalarBatch[2].intValue);
+  for (auto expression : {"1 + log1p(max(0, def(x_i, 4)))",
+                          "exp_decay(f_f, 0, 3)",
+                          "linear_decay(f_f, 0, 4.7, 0, 0.3)",
+                          "def(log1p(max(0, x_i)), log1p(max(0, f_f)))"}) {
+    SCOPED_TRACE(expression);
+    auto* value = parseValue(memory, *schema, expression);
+    auto* evaluator = value->bind(pool, segment, value->resolveFields(pool, *reader));
+    evaluator->evalBatch(docs, {}, batch);
+    evaluator->evalScalarBatch(docs, scalarBatch);
+    for (size_t i = 0; i < docs.size(); i++) {
+      auto point = evaluator->evalPoint(docs[i], 0.0f);
+      ASSERT_TRUE(point.valid && batch[i].valid && scalarBatch[i].valid);
+      EXPECT_EQ(std::bit_cast<uint64_t>(point.doubleValue),
+                std::bit_cast<uint64_t>(batch[i].doubleValue));
+      EXPECT_EQ(std::bit_cast<uint64_t>(point.doubleValue),
+                std::bit_cast<uint64_t>(scalarBatch[i].doubleValue));
+    }
+  }
   for (auto [expression, expectedValue] : {
            std::pair<std::string_view, double>{"min(values_is)", -3.0},
            {"max(values_is)", 5.0}, {"avg(values_is)", 1.0},
@@ -329,6 +348,42 @@ TEST_F(ValueExprKernelTest, pointBatchMissingPrecisionReducersAndBounds) {
   EXPECT_EQ(BoundsCertainty::UNBOUNDED, absentBounds.certainty);
   EXPECT_TRUE(absentBounds.alwaysMissing);
   EXPECT_FALSE(absentBound->evalPoint(0, 0.0f).valid);
+}
+
+TEST_F(ValueExprKernelTest, scalarBatchesMatchPointBitsAcrossDensities) {
+  CollectionHelper helper;
+  std::vector<Doc> docs;
+  for (int i = 0; i < 4096; i++) {
+    if (i % 23 == 0) docs.push_back(flatdoc("id", std::to_string(i)));
+    else docs.push_back(flatdoc("v_d", 0.00031 * ((i * 3719) % 829), "x_i", i));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto& segment = reader->segments().front();
+  auto schema = helper.collection().getSchema();
+  ArenaOwner memory;
+  MemPool pool;
+  for (const char* text : {"v_d", "1 + log1p(def(v_d, 0.1))",
+                           "linear_decay(v_d, 0.137, 0.081, 0.005, 0.31)",
+                           "exp_decay(v_d, 0.137, 0.081, 0.005, 0.31)"}) {
+    SCOPED_TRACE(text);
+    auto* program = parseValue(memory, *schema, text);
+    auto* bound = program->bind(pool, segment, program->resolveFields(pool, *reader));
+    std::array<ScalarValueResult, 128> rows;
+    std::array<int32_t, 128> candidates;
+    for (int stride : {31, 1, 31}) {
+      for (size_t i = 0; i < candidates.size(); i++) candidates[i] = (int32_t)i * stride;
+      bound->evalScalarBatch(candidates, rows);
+      for (size_t i = 0; i < rows.size(); i++) {
+        auto point = bound->evalPoint(candidates[i], 0.0f);
+        ASSERT_EQ(point.valid, rows[i].valid);
+        if (point.valid) {
+          EXPECT_EQ(std::bit_cast<uint64_t>(point.doubleValue),
+                    std::bit_cast<uint64_t>(rows[i].doubleValue));
+        }
+      }
+    }
+  }
 }
 
 TEST_F(ValueExprKernelTest, negativeValuesAndRuntimeFiniteGuard) {

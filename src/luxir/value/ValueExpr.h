@@ -239,6 +239,16 @@ class BoundValueProgram {
   // whose per-leaf stats can narrow bounds.
   std::span<uint32_t> windowColumns;
   std::span<ValueBounds> windowScratch;
+  struct ScalarBatch {
+    uint32_t root = UINT32_MAX;
+    std::span<uint32_t> order;
+    std::span<ScalarValueResult> values;
+  };
+  ScalarBatch* scalarBatch = nullptr;
+
+  bool prepareScalarBatch(uint32_t root);
+  void evalScalarBlock(std::span<const int32_t> docids,
+                       std::span<ScalarValueResult> results);
 
 public:
   const ValueProgram& program;
@@ -268,6 +278,9 @@ public:
   ValueResult evalSingleValue(uint32_t node, int32_t docid, float score, bool sequential);
   void evalBatch(std::span<const int32_t> docids, std::span<const float> scores,
                  std::span<ValueResult> results);
+  static constexpr size_t SCALAR_BLOCK_SIZE = 128;
+  void evalScalarBatch(uint32_t root, std::span<const int32_t> docids,
+                       std::span<ScalarValueResult> results);
   void evalScalarBatch(std::span<const int32_t> docids,
                        std::span<ScalarValueResult> results);
   ValueResult evalArrayElement(const ValueArrayRef& array, int64_t index);
@@ -302,8 +315,8 @@ private:
   void seekColumn(uint32_t index, int32_t docid);
   ValueResult evalColumnSequential(uint32_t node, int32_t docid,
                                    float score);
-  void evalColumnBatch(uint32_t node, std::span<const int32_t> docids,
-                       std::span<ValueResult> results);
+  void evalScalarColumnBlock(uint32_t node, std::span<const int32_t> docids,
+                             std::span<ScalarValueResult> results, bool forward);
   void propagateBounds(const ValueBounds& scoreBounds);
   int32_t narrowColumnToWindow(uint32_t node, int32_t doc);
 };
