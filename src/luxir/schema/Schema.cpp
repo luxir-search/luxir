@@ -117,12 +117,13 @@ static bool isIdChar(char c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
 }
 
+static constexpr size_t MAX_FIELD_NAME_BYTES = 127;
+
 bool Schema::validFieldName(std::string_view name) {
   // Field names land in filenames (block-bounds, vector overlays), so bound
   // them well under the 255-byte filesystem component limit.
-  constexpr size_t kMaxFieldNameBytes = 127;
   if (name == "_version_") return true;
-  if (name.empty() || name.size() > kMaxFieldNameBytes || name.contains("__")) return false;
+  if (name.empty() || name.size() > MAX_FIELD_NAME_BYTES || name.contains("__")) return false;
   bool first = true;
   for (char c : name) {
     if (c == '.') {
@@ -1770,10 +1771,6 @@ Schema::RootField Schema::findComponent(std::string_view root) const {
   // Tests can insert or replace FieldTypes directly without a logical definition.
   if (logical != logicalFields.end() && logical->second->primary == entry->second) {
     owner = logical->second.get();
-    if (root.size() > owner->maxRootLength) {
-      throw RequestError("Template instance root exceeds " + std::to_string(owner->maxRootLength) +
-                         " bytes needed to fit its variants: " + std::string(root), "invalid_field_name");
-    }
   }
   return {&entry->second, owner};
 }
@@ -1815,6 +1812,7 @@ const std::shared_ptr<FieldType>* Schema::findPhysical(std::string_view name) co
         ? &exact->second : nullptr;
   }
   // Generated names are resolved root-first. Never suffix-match their tails.
+  if (name.size() > MAX_FIELD_NAME_BYTES) return nullptr;
   auto split = name.rfind("__");
   if (split == std::string_view::npos) return findRoot(name).primary;
   auto label = name.substr(split + 2);
@@ -1828,7 +1826,13 @@ const std::shared_ptr<FieldType>* Schema::findPhysical(std::string_view name) co
 static ResolvedFieldHandle handle(std::string_view root, std::string_view label,
                                    FieldType& type, const LogicalField* owner) {
   std::string physicalName(root);
-  if (label != "self") physicalName.append("__").append(label);
+  if (label != "self") {
+    if (root.size() + 2 + label.size() > MAX_FIELD_NAME_BYTES) {
+      throw RequestError("Generated field name exceeds 127 bytes: " + physicalName + "__" +
+                         std::string(label), "invalid_field_name");
+    }
+    physicalName.append("__").append(label);
+  }
   return {std::string(root), std::move(physicalName), &type,
           label == "self" ? FieldRole::PRIMARY : FieldRole::VARIANT, owner,
           std::string(spaceParentPath(root))};
@@ -1841,6 +1845,10 @@ ResolvedFieldHandle Schema::resolveInput(std::string_view docKey) const {
   }
   auto root = findRoot(docKey);
   if (!root.primary) throw RequestError("Field not found: " + std::string(docKey), "unknown_field");
+  if (root.owner && docKey.size() > root.owner->maxRootLength) {
+    throw RequestError("Template instance root exceeds " + std::to_string(root.owner->maxRootLength) +
+                       " bytes needed to fit its variants: " + std::string(docKey), "invalid_field_name");
+  }
   return handle(docKey, "self", **root.primary, root.owner);
 }
 
@@ -2001,14 +2009,16 @@ std::vector<std::string> Schema::searchableFields(
       if (!getFieldTypePtr(root)) continue;
       target = resolveFor(root, OpClass::SEARCH);
     } catch (const RequestError&) {
-      // A schema edit can retire an old dynamic root or make it too long.
+      // The selected search representation can outgrow an existing template instance.
       continue;
     }
     auto relative = path.empty() ? root : root.substr(path.size() + 1);
     if (termTarget(*target.fieldType)) names.emplace_back(relative);
     if (target.owner) {
       for (const auto& [label, type] : target.owner->variants) {
-        if (termTarget(*type) && !type->hiddenOutput()) names.push_back(std::string(relative) + "__" + label);
+        if (root.size() + 2 + label.size() <= MAX_FIELD_NAME_BYTES && termTarget(*type) && !type->hiddenOutput()) {
+          names.push_back(std::string(relative) + "__" + label);
+        }
       }
     }
   }

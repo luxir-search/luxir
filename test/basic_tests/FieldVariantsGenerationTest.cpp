@@ -55,6 +55,25 @@ protected:
   }
 };
 
+TEST_F(FieldVariantsGenerationTest, longerTemplateInstanceRemainsMergeableAfterAddingVariant) {
+  CollectionHelper helper;
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(1000);
+  put(helper.collection(), R"({"templates":{"_tt":{"type":"text","analyzer":"whitespace"}}})");
+  auto name = std::string(123, 'x') + "_tt";
+  for (auto id : {"1", "2"}) {
+    ASSERT_TRUE(helper.index(flatdoc("id", id, name, "one two"), UpdateMessage::COMMIT).success);
+  }
+  put(helper.collection(), R"({"templates":{"_tt":{"type":"text","analyzer":"whitespace",
+                                     "variants":{"vv":"string"}}}})");
+  CollectionHelper::UpdateBuilder merge;
+  merge.commit(true, 1);
+  ASSERT_TRUE(helper.submit(merge).success);
+  EXPECT_EQ(1u, writer->snapshots.readers.getReader()->segments().size());
+  EXPECT_EQ((std::vector<std::string>{"1", "2"}), hits(helper, name + ":one"));
+  EXPECT_THROW(helper.collection().getSchema()->resolveInput(name), RequestError);
+}
+
 TEST_F(FieldVariantsGenerationTest, cachedRootVariantCoverageSurvivesReopenAndMerge) {
   uint64_t before, introduced;
   {

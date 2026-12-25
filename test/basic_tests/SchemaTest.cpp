@@ -2161,8 +2161,9 @@ TEST_F(SchemaTest, variantPhysicalLengthsAndUnboundedSelfSelector) {
   EXPECT_EQ(127u, templ->resolveFor(dynamic + "__longest", OpClass::VALUE).physicalName.size());
   dynamic = "a" + dynamic;
   EXPECT_THROW(templ->resolveInput(dynamic), RequestError);
-  EXPECT_THROW(templ->resolveFor(dynamic + "__short", OpClass::VALUE), RequestError);
-  EXPECT_THROW(templ->getFieldTypePtr(dynamic), RequestError);
+  EXPECT_EQ(dynamic + "__short", templ->resolveFor(dynamic + "__short", OpClass::VALUE).physicalName);
+  EXPECT_THROW(templ->resolveFor(dynamic + "__longest", OpClass::VALUE), RequestError);
+  EXPECT_TRUE(templ->getFieldTypePtr(dynamic));
   SchemaBuilder b;
   std::string longRoot(127, 'x');
   b.field(longRoot).type = FieldClass::STRING;
