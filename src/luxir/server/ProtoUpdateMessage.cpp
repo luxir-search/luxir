@@ -233,6 +233,7 @@ static void indexDocs(Inverter& inverter, const api::UpdateRequest& request, con
       // allocation failure has the same segment-fatal policy.
       throw;
     } catch (...) {
+      if (inverter.failed()) throw;
       // Segment-fatal failures were rethrown above.  A document's own faults
       // announce themselves (DocumentError, RequestError from the handlers);
       // anything else is an engine fault, reported on the document it hit and

@@ -182,8 +182,13 @@ public:
   }
 
   void indexSingle(Inverter& inverter, int64_t val) {
-    longStream.addVal(inverter.pool, val);
-    docs.addDoc(inverter.pool, inverter.getDoc());
+    try {
+      longStream.addVal(inverter.pool, val);
+      docs.addDoc(inverter.pool, inverter.getDoc());
+    } catch (...) {
+      inverter.fail(std::current_exception());
+      throw;
+    }
     numValues++;
   }
 
@@ -326,11 +331,16 @@ public:
       std::ranges::sort(docValues);
       docValues.erase(std::unique(docValues.begin(), docValues.end()), docValues.end());
     }
-    for (int64_t val : docValues) longStream.addVal(inverter.pool, val);
-    int64_t n = (int64_t)docValues.size();
-    numValues += n;
-    docs.addDoc(inverter.pool, inverter.getDoc());
-    lengthStream.addVal(inverter.pool, n);
+    try {
+      for (int64_t val : docValues) longStream.addVal(inverter.pool, val);
+      int64_t n = (int64_t)docValues.size();
+      numValues += n;
+      docs.addDoc(inverter.pool, inverter.getDoc());
+      lengthStream.addVal(inverter.pool, n);
+    } catch (...) {
+      inverter.fail(std::current_exception());
+      throw;
+    }
     docsWithField++;
   }
 
