@@ -2447,15 +2447,15 @@ public:
     if (depth >= maxOpDepth) throw RequestError("row_ops exceeds the operation nesting limit");
     // Explicit names can be validated now. The emitter checks discovered fields
     // against the row operation's extra column when there are rows to return.
-    auto returned = resolveReturnFields(req, *view(), fields, {}, false);
+    auto returned = resolveReturnFields(req, *view(), fields, {}, false, owner.decorators);
     for (auto& [name, wire] : lastWins(rowOps)) {
       validateName(name, "row operation");
       if (name.starts_with('_')) throw RequestError("reserved row operation name '" + std::string(name) + "'");
-      for (const auto& field : returned) if (field.outputKey == name) {
-        throw RequestError("row operation '" + std::string(name) + "' conflicts with a returned field");
-      }
       for (const auto& decorator : owner.decorators) if (decorator.decorator->columnName() == name) {
         throw RequestError("row operation '" + std::string(name) + "' conflicts with a decorator");
+      }
+      for (const auto& field : returned) if (field.outputKey == name) {
+        throw RequestError("row operation '" + std::string(name) + "' conflicts with a returned field");
       }
       const auto& spec = **wire;
       auto* top = std::get_if<api::TopDocs>(&spec.kind);

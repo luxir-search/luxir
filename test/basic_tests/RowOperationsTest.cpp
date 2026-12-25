@@ -54,6 +54,23 @@ protected:
   }
 };
 
+TEST_F(RowOperationsTest, matchedQueryColumnBesideRowOperation) {
+  auto req = localReq(helper.getSearchEngine());
+  ASSERT_TRUE(api::read_json(req->rawRequest(), R"j({"ops":{"q":{"top_docs":{
+    "query":{"name":"q","expr":"items:(color:red)"},"matched_queries":{},
+    "fields":["id","_matched_queries_"],"document_format":"rows","row_ops":{"matched":{
+      "domain":{"replay":"q"},"top_docs":{"fields":["color"]}}}
+  }}}})j", req->mr));
+  req->execute(1);
+  ASSERT_OK(req);
+  glz::generic_i64 result;
+  ASSERT_FALSE(glz::read_json(result, renderSearchResponseBody(req->responses.back()->proto)));
+  auto& hits = result["ops"]["q"]["docs"].get_array();
+  ASSERT_EQ(2, hits.size());
+  EXPECT_TRUE(hits.front().get_object().contains("_matched_queries_"));
+  EXPECT_TRUE(hits.front().get_object().contains("matched"));
+}
+
 TEST_F(RowOperationsTest, matchedAndRestatedRowsComposeWithFiltersAndAnExplicitQuery) {
   // Run over one segment per document, then over one merged segment, where
   // one scorer serves every family of the page; a descending page returns
