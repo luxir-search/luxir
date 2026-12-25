@@ -687,7 +687,7 @@ TEST_F(ScorerResetTest, freshProductsAcrossProtocolsAndEncodings) {
   }
   // Scored bit fills must retain exact cursor state. In particular a sparse
   // predicate must not leave an unverified doc at the next window's start.
-  for (Query* query : {zone, sparse, scan, multi, all, prefix, pointBits}) {
+  for (Query* query : {zone, sparse, scan, multi, all, prefix, pointBits, exists, existsRare}) {
     for (int64_t leadCost : {int64_t(0), int64_t(N)}) {
       Products reused(*reader, *query, Query::NEED_SCORES);
       auto* scorer = reused.pullPlan(leadCost, Use::PULL)->build(reused.pool);

@@ -762,6 +762,48 @@ public:
       return nextBucket<Bounded>();
     }
 
+    // OR the members in [min, max) into words, bit i for min + i, leaving out
+    // any before val(). Moves to the first member at or past max, unless val()
+    // is already there.
+    void fillWords(std::span<uint64_t> words, int32_t min, int32_t max) {
+      assert(min >= 0 && (int64_t)words.size() * 64 >= (int64_t)max - min);
+      if (min >= max) return;
+      if (curr < min) advance(min);
+      while (curr < max) {
+        if (bucketType == SPARSE) {
+          const uint16_t* values = bucket.sparse.values;
+          int32_t index = bucket.sparse.index;
+          int32_t doc = curr;
+          do {
+            int32_t bit = doc - min;
+            uint64_t* word = words.data() + (bit >> 6);
+            int32_t shift = bit & 63;
+            if (index + 63 < bucketSize && values[index + 63] - values[index] == 63 && max - doc >= 64) {
+              // 64 members in a row: clustered fields hold long runs.
+              *word |= ~0ULL << shift;
+              if (shift != 0) word[1] |= ~0ULL >> (64 - shift);
+              index += 63;
+            } else {
+              *word |= 1ULL << shift;
+            }
+            if (++index == bucketSize) break;
+            doc = bucketBase + values[index];
+          } while (doc < max);
+          if (index == bucketSize) {
+            nextBucket();
+          } else {
+            bucket.sparse.index = index;
+            curr = doc;
+          }
+        } else {
+          int32_t end = (int32_t)std::min<int64_t>(max, (int64_t)bucketBase + BUCKET_SIZE);
+          orDense(words.data(), min, end);
+          curr = end - 1;
+          denseNextMaybe();
+        }
+      }
+    }
+
     // NOTE: if one is calling next() followed by rank(), it's more efficient to just increment the previous rank by 1.
     // This is only useful in conjunction with advance.
     int32_t rank() {
@@ -801,6 +843,39 @@ public:
 
 
   protected:
+    // OR this dense bucket's members in [curr, end) into words, bit i for min + i.
+    [[gnu::noinline]] void orDense(uint64_t* words, int32_t min, int32_t end) const {
+      assert(curr >= min && curr >= bucketBase && end > curr);
+      const uint64_t* source = bucket.bits.obs.words;
+      int32_t origin = min - bucketBase;  // the bucket's bit for bit 0; may be negative
+      int32_t shift = origin & 63;
+      int32_t offset = origin >> 6;
+      // A word at either edge can reach outside the bucket.
+      auto edge = [&](int32_t w) {
+        int32_t at = offset + w;
+        uint64_t bits = at >= 0 ? source[at] >> shift : 0;
+        if (shift != 0 && at + 1 < (int32_t)Bits::fixedNumWords) bits |= source[at + 1] << (64 - shift);
+        return bits;
+      };
+      int32_t first = (curr - min) >> 6;
+      int32_t last = (end - 1 - min) >> 6;
+      uint64_t firstMask = ~0ULL << ((curr - min) & 63);
+      uint64_t lastMask = ~0ULL >> (63 - ((end - 1 - min) & 63));
+      if (first == last) {
+        words[first] |= edge(first) & firstMask & lastMask;
+        return;
+      }
+      words[first] |= edge(first) & firstMask;
+      if (shift == 0) {
+        for (int32_t w = first + 1; w < last; w++) words[w] |= source[offset + w];
+      } else {
+        for (int32_t w = first + 1; w < last; w++) {
+          words[w] |= (source[offset + w] >> shift) | (source[offset + w + 1] << (64 - shift));
+        }
+      }
+      words[last] |= edge(last) & lastMask;
+    }
+
     template<bool Bounded = false>
     int32_t nextBucket() {
       if (bucketIdx+1 >= set->nBuckets) {
