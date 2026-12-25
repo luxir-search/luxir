@@ -194,12 +194,36 @@ TEST_F(NumericTermsFacetTest, plannerWalksDictionaryForLowCardinality) {
   EXPECT_NE(std::string::npos, unique.find("parent-count=column-domain")) << unique;
 }
 
+// A column of two values counts by the word under a bitset domain, except over
+// all docs, where docFreqs answer, or nearly all, where they need few reads.
+TEST_F(NumericTermsFacetTest, twoValuedColumnCountsByWords) {
+  CollectionHelper helper;
+  setSchema(helper, FC::INT, MM::SINGLE);
+  std::vector<Doc> docs;
+  for (int i = 0; i < 5000; i++) {
+    int64_t value = i * 7 % 10 < 3;
+    docs.push_back(flatdoc("id", std::to_string(i), "m", value, "n", value,
+                           "g", i % 10 < 9 ? "hi" : "lo"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  FacetShape shape{2, 0, false, false};
+  std::string all, wide;
+  EXPECT_EQ(facetBytes(helper, "n", Domain::ALL, shape), facetBytes(helper, "m", Domain::ALL, shape, &all));
+  EXPECT_EQ(facetBytes(helper, "n", Domain::WIDE, shape), facetBytes(helper, "m", Domain::WIDE, shape, &wide));
+  EXPECT_NE(all.npos, all.find("docFreq-only dictionary walk")) << all;
+  EXPECT_NE(wide.npos, wide.find("parent-count=column-domain")) << wide;
+  ASSERT_TRUE(helper.deleteByIds({"3", "4000"}, UpdateMessage::COMMIT).success);
+  std::string few;
+  EXPECT_EQ(facetBytes(helper, "n", Domain::ALL, shape), facetBytes(helper, "m", Domain::ALL, shape, &few));
+  EXPECT_NE(few.npos, few.find("parent-count=column-complement")) << few;
+}
+
 TEST_F(NumericTermsFacetTest, wideFilterWithFewWidelySpacedKeysUsesPostings) {
   CollectionHelper helper;
   setSchema(helper, FC::INT, MM::SINGLE);
   std::vector<Doc> docs;
   for (int i = 0; i < 4096; i++) {
-    int64_t value = (i % 2) * 86400000;
+    int64_t value = (i % 3) * 86400000;
     docs.push_back(flatdoc("id", std::to_string(i), "m", value, "n", value,
                            "g", i % 10 < 7 ? "hi" : "lo"));
   }
