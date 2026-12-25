@@ -55,6 +55,8 @@ public:
   virtual size_t size() { return (size_t)imageBytes; }
   // See CacheCore::readThroughBytes. Zero for a direct image.
   uint64_t readThroughBytes() const noexcept { return imageCore ? imageCore->readThroughBytes(*imageState) : 0; }
+  // See CacheCore::finishedReading. Nothing for a direct image.
+  void finishedReading(ReadExtent extent) const noexcept { if (imageCore) imageCore->finishedReading(*imageState, extent); }
 };
 
 class ReadPart {

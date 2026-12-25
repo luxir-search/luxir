@@ -39,6 +39,9 @@ struct CacheRead {
   std::shared_ptr<FileState> file;
   ReadExtent extent;
   PartKind kind;
+  // The reader takes the data once, in order, and does not expect it back. The cache may evict it before
+  // other data once finishedReading() names it. Shared with an ordinary read, it is kept like any other.
+  bool onePass = false;
 };
 
 struct CacheResult {
@@ -112,6 +115,9 @@ public:
   virtual void adopt(Ledger& parent, Ledger& round) noexcept = 0;
   // Once, after users and submissions finish or discard, for an unadopted ledger or an owning parent.
   virtual void release(Ledger& ledger) noexcept = 0;
+  // A CacheRead::onePass reader is done with these bytes. A hint, after which reading them again is still
+  // correct: the cache may take them before anything else when it needs room, and keeps them otherwise.
+  virtual void finishedReading(FileState& file, ReadExtent extent) noexcept {}
 };
 
 } // namespace luxir::cache

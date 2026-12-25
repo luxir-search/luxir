@@ -337,6 +337,9 @@ public:
   uint64_t release() noexcept;
 };
 
+// Set in an age while only one-pass reads (CacheRead::onePass) asked for the chunk. The rest is the age.
+inline constexpr uint8_t kOnePass = 0x80;
+
 // The fields of a cached file that a pin reads. None is written after open.
 struct PinFile {
   char* base = nullptr;        // The reservation: file byte i lives at base + i.
@@ -402,12 +405,20 @@ struct PinFile {
   }
   // Small pins keep their chunks young; large ones rely on the restore skip.
   void touch(uint32_t first, uint32_t last) noexcept {
-    if (last - first >= 4) return;
+    if (last - first >= 4) return makeOrdinary(first, last);
     for (uint64_t c = first; c <= last; ++c) touchOne((uint32_t)c);
+  }
+  // An ordinary read of these chunks: a one-pass reader's hint no longer covers them.
+  void makeOrdinary(uint32_t first, uint32_t last) noexcept {
+    for (uint64_t c = first; c <= last; ++c) {
+      std::atomic_ref<uint8_t> age(ages[c]);
+      if (age.load(std::memory_order_relaxed) & kOnePass) age.store(1, std::memory_order_relaxed);
+    }
   }
   void touchOne(uint32_t chunk) noexcept {
     std::atomic_ref<uint8_t> age(ages[chunk]);
-    if (!age.load(std::memory_order_relaxed)) age.store(1, std::memory_order_relaxed);
+    uint8_t now = age.load(std::memory_order_relaxed);
+    if (!now || (now & kOnePass)) age.store(1, std::memory_order_relaxed);  // An ordinary hit: no longer one-pass.
   }
 };
 

@@ -1603,6 +1603,263 @@ TEST_F(CacheCoreTest, eviction_off_enforces_the_cap_and_evicts_nothing) {
   fx.cache->release(*later);
 }
 
+// ---- One-pass reads
+
+struct ScanFixture : Fixture {
+  static constexpr uint64_t kWindow = 8, kHot = 24, kCap = 80;  // In chunks.
+  std::shared_ptr<GateSource> hot = std::make_shared<GateSource>("hot", kChunk * kHot);
+  std::shared_ptr<GateSource> big = std::make_shared<GateSource>("big", kChunk * kCap * 10);
+  std::shared_ptr<FileState> hotFile, bigFile;
+  uint64_t cap;
+
+  static CacheOptions options() {
+    auto options = smallOptions();
+    options.capacityBytes = engineOverhead(options) + kChunk * kCap;
+    options.reclaimBatchBytes = kChunk * kWindow;
+    return options;
+  }
+  ScanFixture() : Fixture(options()), cap(options().capacityBytes) {
+    hotFile = open(hot);
+    bigFile = open(big);
+    for (uint64_t c = 0; c < kHot; c++) warm(hotFile, *hot, c * kChunk, 100);
+  }
+  CacheRead window(uint64_t w, bool onePass) const {
+    auto read = want(bigFile, *big, w * kWindow * kChunk, kWindow * kChunk);
+    read.onePass = onePass;
+    return read;
+  }
+  // Reads the big file a window at a time, one ahead, as a flat vector scan does. `each` runs with the
+  // window pinned.
+  void scan(bool onePass, const std::function<void(uint64_t)>& each = {}) {
+    uint64_t windows = big->size() / (kWindow * kChunk);
+    std::shared_ptr<Ledger> held;
+    for (uint64_t w = 0; w < windows; w++) {
+      if (held) cache->release(*held);
+      held = ledger();
+      Round round(1);
+      CacheRead read = window(w, onePass), ahead = window(std::min(w + 1, windows - 1), onePass);
+      round.submit(*cache, *held, std::span(&read, 1), std::span(&ahead, 1));
+      round.wait();
+      ASSERT_TRUE(viewOk(round.slots[0], w * kWindow * kChunk, kWindow * kChunk));
+      if (onePass && w) cache->finishedReading(*bigFile, window(w - 1, true).extent);
+      EXPECT_LE(charged(), cap);
+      if (each) each(w);
+    }
+    cache->release(*held);
+    if (onePass) cache->finishedReading(*bigFile, window(windows - 1, true).extent);
+  }
+};
+
+// Ten capacities go past; what other readers use stays. As ordinary reads the same scan displaces it.
+TEST_F(CacheCoreTest, a_one_pass_scan_keeps_the_rest_of_the_cache) {
+  for (bool onePass : {true, false}) {
+    ScanFixture fx;
+    uint64_t before = fx.hot->ops();
+    fx.scan(onePass);
+    for (uint64_t c = 0; c < fx.kHot; c++) fx.warm(fx.hotFile, *fx.hot, c * kChunk, 100);
+    if (onePass) {
+      EXPECT_EQ(fx.hot->ops(), before);
+      EXPECT_GT(fx.cache->stats().finishedEvictions, fx.kCap * 8);
+    } else {
+      EXPECT_GT(fx.hot->ops(), before);
+      EXPECT_EQ(fx.cache->stats().finishedEvictions, (uint64_t)0);
+    }
+  }
+}
+
+// An ordinary read that joins the scan's fill, or that hits its chunk afterwards, keeps the chunk.
+TEST_F(CacheCoreTest, an_ordinary_read_keeps_what_a_one_pass_scan_loaded) {
+  ScanFixture fx;
+  auto first = fx.window(0, true);
+  auto scan = fx.ledger(), reader = fx.ledger();
+  fx.big->gated = true;
+  Round scanned(1), joined(1);
+  scanned.submit(*fx.cache, *scan, std::span(&first, 1));
+  CacheRead ordinary = fx.want(fx.bigFile, *fx.big, 0, fx.kWindow * kChunk);
+  joined.submit(*fx.cache, *reader, std::span(&ordinary, 1));
+  fx.big->gated = false;
+  fx.big->release();
+  scanned.wait();
+  joined.wait();
+  ASSERT_TRUE(viewOk(joined.slots[0], 0, fx.kWindow * kChunk));
+  fx.cache->release(*scan);
+  fx.cache->release(*reader);
+  auto second = fx.window(1, true);
+  auto ledger = fx.ledger();
+  Round round(1);
+  round.submit(*fx.cache, *ledger, std::span(&second, 1));
+  round.wait();
+  fx.cache->release(*ledger);
+  // Two kinds of hit, inside the second window: a round's and a direct pin's.
+  fx.warm(fx.bigFile, *fx.big, 10 * kChunk, 100);
+  auto direct = fx.ledger();
+  EXPECT_TRUE(fx.tryPin(*direct, fx.bigFile, *fx.big, 12 * kChunk, 100).has_value());
+  fx.cache->release(*direct);
+  fx.cache->finishedReading(*fx.bigFile, first.extent);
+  fx.cache->finishedReading(*fx.bigFile, second.extent);
+  fx.cache->reclaim(4 * kChunk);
+  auto check = fx.ledger();
+  for (uint64_t c : {0, 1, 2, 3, 4, 5, 6, 7, 10, 12}) {
+    EXPECT_TRUE(fx.tryPin(*check, fx.bigFile, *fx.big, c * kChunk, 100).has_value()) << c;
+  }
+  for (uint64_t c : {9, 11, 13}) EXPECT_FALSE(fx.tryPin(*check, fx.bigFile, *fx.big, c * kChunk, 100).has_value()) << c;
+  EXPECT_EQ(fx.cache->stats().finishedEvictions, (uint64_t)4);
+  fx.cache->release(*check);
+}
+
+// Without pressure nothing leaves: a second pass over data that fits reads nothing, and a range named
+// again and again costs no memory. A pinned chunk survives being named.
+TEST_F(CacheCoreTest, finished_ranges_are_only_a_hint) {
+  ScanFixture fx;
+  auto read = fx.window(0, true);
+  auto ledger = fx.ledger();
+  Round round(1);
+  round.submit(*fx.cache, *ledger, std::span(&read, 1));
+  round.wait();
+  uint64_t charged = fx.charged(), ops = fx.big->ops();
+  for (int i = 0; i < 5000; i++) fx.cache->finishedReading(*fx.bigFile, read.extent);
+  EXPECT_EQ(fx.charged(), charged);
+  fx.cache->reclaim(4 * kChunk);
+  EXPECT_TRUE(viewOk(round.slots[0], 0, fx.kWindow * kChunk));
+  fx.cache->release(*ledger);
+  auto again = fx.ledger();
+  EXPECT_TRUE(fx.tryPin(*again, fx.bigFile, *fx.big, 0, fx.kWindow * kChunk).has_value());
+  EXPECT_EQ(fx.big->ops(), ops);
+  fx.cache->release(*again);
+}
+
+// Finished ranges go with their file: a file that gets its id next is not evicted by them, whatever its size.
+TEST_F(CacheCoreTest, finished_ranges_do_not_outlive_their_file) {
+  Fixture fx;
+  auto large = std::make_shared<GateSource>("large", kChunk * 4000);
+  auto file = fx.open(large);
+  CacheRead read = fx.want(file, *large, 3900 * kChunk, 8 * kChunk);
+  read.onePass = true;
+  auto ledger = fx.ledger();
+  Round round(1);
+  round.submit(*fx.cache, *ledger, std::span(&read, 1));
+  round.wait();
+  fx.cache->release(*ledger);
+  ledger.reset();
+  fx.cache->finishedReading(*file, read.extent);
+  fx.cache->finishedReading(*file, ReadExtent(large->size(), 0, 2 * kChunk));
+  read.file.reset();
+  file.reset();
+  fx.cache->settle();
+  auto small = std::make_shared<GateSource>("small", kChunk * 2);
+  auto next = fx.open(small);
+  read = fx.want(next, *small, 0, 2 * kChunk);
+  read.onePass = true;
+  auto reader = fx.ledger();
+  Round again(1);
+  again.submit(*fx.cache, *reader, std::span(&read, 1));
+  again.wait();
+  fx.cache->release(*reader);
+  fx.cache->reclaim(kChunk);
+  EXPECT_EQ(fx.cache->stats().finishedEvictions, (uint64_t)0);
+}
+
+// What one scan is done with may still be pinned by another scan of the same data. A pass that gets nothing
+// from those chunks turns the clock instead of failing the ask.
+TEST_F(CacheCoreTest, finished_but_pinned_chunks_do_not_fail_an_admission) {
+  ScanFixture fx;
+  auto other = fx.ledger();
+  uint64_t pinned = 48;
+  for (uint64_t w = 0; w < pinned / fx.kWindow; w++) {
+    CacheRead read = fx.window(w, true);
+    Round round(1);
+    round.submit(*fx.cache, *other, std::span(&read, 1));
+    round.wait();
+    ASSERT_FALSE(round.slots[0].error);
+  }
+  for (int again = 0; again < 20; again++) {
+    for (uint64_t c = 0; c < pinned; c++) {
+      fx.cache->finishedReading(*fx.bigFile, ReadExtent(fx.big->size(), c * kChunk, kChunk));
+    }
+  }
+  // The rest of the cache is the hot set, unpinned: asks succeed at its expense.
+  for (uint64_t w = 10; w < 13; w++) {
+    CacheRead read = fx.window(w, true);
+    auto ledger = fx.ledger();
+    Round round(1);
+    round.submit(*fx.cache, *ledger, std::span(&read, 1));
+    round.wait();
+    EXPECT_TRUE(viewOk(round.slots[0], w * fx.kWindow * kChunk, fx.kWindow * kChunk)) << w;
+    fx.cache->release(*ledger);
+  }
+  EXPECT_EQ(fx.cache->stats().admissionWaits, (uint64_t)0);
+  fx.cache->release(*other);
+}
+
+// Scans of the same file and of their own, with ordinary readers and the background thread, under pressure.
+TEST_F(CacheCoreTest, concurrent_one_pass_scans) {
+  auto options = smallOptions();
+  options.capacityBytes = engineOverhead(options) + kChunk * 600;
+  options.reclaimReserveBytes = 64 * kChunk;
+  options.reclaimBatchBytes = 16 * kChunk;
+  Fixture fx(options, false);
+  auto hot = std::make_shared<GateSource>("hot", kChunk * 100);
+  auto hotFile = fx.open(hot);
+  std::vector<std::shared_ptr<GateSource>> sources;
+  std::vector<std::shared_ptr<FileState>> files;
+  for (int i = 0; i < 3; i++) {
+    sources.push_back(std::make_shared<GateSource>("scan" + std::to_string(i), kChunk * 3000));
+    files.push_back(fx.open(sources.back()));
+  }
+  std::atomic<bool> stop = false;
+  std::atomic<uint64_t> bad = 0;
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 4; t++) threads.emplace_back([&, t] {
+    size_t f = (size_t)std::min(t, 2);  // The last two scan the same file.
+    const auto& source = *sources[f];
+    std::shared_ptr<Ledger> held;
+    for (uint64_t c = 0; c < 3000; c += 8) {
+      auto ledger = fx.ledger();
+      CacheRead read = fx.want(files[f], source, c * kChunk, 8 * kChunk);
+      read.onePass = true;
+      Round round(1);
+      round.submit(*fx.cache, *ledger, std::span(&read, 1));
+      round.wait();
+      if (!viewOk(round.slots[0], c * kChunk, 8 * kChunk)) bad++;
+      fx.cache->release(*ledger);
+      fx.cache->finishedReading(*files[f], read.extent);
+    }
+  });
+  std::thread reader([&] {
+    for (uint64_t i = 0; !stop; i++) {
+      auto ledger = fx.ledger();
+      uint64_t c = i * 37 % 99;
+      if (!viewOk(fx.pin(*ledger, hotFile, *hot, c * kChunk, 100), c * kChunk, 100)) bad++;
+      fx.cache->release(*ledger);
+    }
+  });
+  for (auto& thread : threads) thread.join();
+  stop = true;
+  reader.join();
+  EXPECT_EQ(bad.load(), (uint64_t)0);
+  EXPECT_GT(fx.cache->stats().finishedEvictions, (uint64_t)0);
+  EXPECT_LE(fx.cache->stats().peakChargedBytes, options.capacityBytes);
+}
+
+// A failed source read fails its window and nothing else; the pins and the charge go back.
+TEST_F(CacheCoreTest, a_failed_one_pass_read_leaves_nothing_behind) {
+  ScanFixture fx;
+  auto read = fx.window(0, true);
+  uint64_t charged = fx.charged();
+  fx.big->fault = [](const ReadOp&, uint64_t) { return std::make_exception_ptr(std::runtime_error("injected")); };
+  auto ledger = fx.ledger();
+  Round round(1);
+  round.submit(*fx.cache, *ledger, std::span(&read, 1));
+  round.wait();
+  EXPECT_TRUE(failedWith<std::runtime_error>(round.slots[0].error));
+  fx.cache->release(*ledger);
+  ledger.reset();
+  fx.cache->finishedReading(*fx.bigFile, read.extent);
+  EXPECT_LE(fx.charged(), charged);
+  fx.big->fault = nullptr;
+  fx.scan(true);
+}
+
 TEST_F(CacheCoreTest, the_allocation_account_is_a_cap_too) {
   Fixture fx;
   fx.alloc->limit = kChunk * 12;

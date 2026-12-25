@@ -449,6 +449,52 @@ TEST(KnnScanWindowTest, splitWalksReadAsTheWholeWalk) {
   }
 }
 
+// Whole scans of columns that together are far larger than the cache leave what another search reads resident:
+// the cache takes the windows the scans are done with.
+TEST(KnnScanWindowTest, scansLeaveOtherReadsResident) {
+  auto saved = KnnQuery::tuning;
+  auto restore = scope_guard([&] { KnnQuery::tuning = saved; });
+  KnnQuery::tuning.scanWindowBytes = kWindowBytes;
+  KnnQuery::tuning.scanAheadBytes = kAheadBytes;
+  auto path = std::filesystem::temp_directory_path() / ("luxir-knnwin-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  {
+    LuxirNode node(cachedConfig(path));
+    indexCorpus(node);
+  }
+  auto config = cachedConfig(path);
+  config.store.options = {{"cache", {{"bytes", "10MiB"}, {"headroom", "false"}}}};
+  LuxirNode node(config);
+  uint64_t scanned = 0;
+  for (const char* field : {"dense_v", "multi_vs"}) {
+    for (const auto& column : columns(node, field)) scanned += column.length;
+  }
+  ASSERT_GT(scanned, 15u << 20);
+  auto hot = [&] { return exactKnn(node, "sparse_v", "r_s", "y"); };
+  auto hotReads = [&] {
+    uint64_t bytes = 0;
+    for (const auto& column : columns(node, "sparse_v")) bytes += bytesOf(readsOf(column));
+    return bytes;
+  };
+  sourceLog().clear();
+  auto expected = hot();
+  uint64_t cold = hotReads();
+  ASSERT_GT(cold, 0u);
+  EXPECT_EQ(expected, hot());
+  auto dense = exactKnn(node, "dense_v"), multi = exactKnn(node, "multi_vs");
+  sourceLog().clear();
+  for (int i = 0; i < 3; i++) {
+    EXPECT_EQ(dense, exactKnn(node, "dense_v"));
+    EXPECT_EQ(multi, exactKnn(node, "multi_vs"));
+  }
+  uint64_t reread = 0;
+  for (const auto& column : columns(node, "dense_v")) reread += bytesOf(readsOf(column));
+  EXPECT_GT(reread, 0u);  // The scans did not fit.
+  EXPECT_EQ(expected, hot());
+  // A slow machine can need a chunk before a scan reports a window it is done with, so a few may go.
+  EXPECT_LT(hotReads(), cold / 2);
+}
+
 // A failed read fails the search that needed it, and leaves later searches alone.
 TEST(KnnScanWindowTest, failedReadsFailTheSearch) {
   auto saved = KnnQuery::tuning;

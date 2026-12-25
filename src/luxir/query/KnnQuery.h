@@ -2880,10 +2880,12 @@ public:
       // window: loading a window pins it in its own operation scope, which the
       // next window replaces, and advises the windows of the next
       // tuning.scanAheadBytes, so their fills run together and overlap
-      // scoring. Ranks may move anywhere; an ascending scan loads each window
-      // once. A sparser walk reads vector by vector, and RowReadAhead advises
-      // the vectors of each batch ahead, so it fills only what it reads rather
-      // than windows it mostly skips.
+      // scoring. These are one-pass reads: under pressure the cache takes the
+      // windows the scan is done with before other data. Ranks may move
+      // anywhere; an ascending scan loads each window once. A sparser walk reads
+      // vector by vector, and RowReadAhead advises the vectors of each batch
+      // ahead, so it fills only what it reads rather than windows it mostly
+      // skips.
       class ScanWindows {
         VectorReader& vr;
         int64_t stride;
@@ -2895,13 +2897,20 @@ public:
         int64_t begin = 0, end = 0, advised = -1;
         const char* base = nullptr;
         std::unique_ptr<ShortReadScope> pins;  // the loaded window
+        std::optional<ReadRange> loaded;       // its range
 
         ReadRange windowRange(int64_t window) const {
           int64_t from = window * rows;
-          return vr.rowRange(from, std::min(numVals, from + rows));
+          return vr.rowRange(from, std::min(numVals, from + rows)).asOnePass();
+        }
+
+        static void finished(const std::optional<ReadRange>& range) noexcept {
+          if (range) range->file().finishedReading(range->extent());
         }
 
         LUXIR_NOINLINE void load(int64_t rank) {
+          // Reported on the way out, when the next window is pinned: the two may share a cache chunk.
+          auto report = scope_guard([previous = std::exchange(loaded, std::nullopt)] { finished(previous); });
           while (true) {
             // Read ahead only within the range; a run crossing its end loads
             // the next windows on demand.
@@ -2926,6 +2935,7 @@ public:
               round.adopt();
               begin = window * rows;
               end = std::min(numVals, begin + rows);
+              loaded = windowRange(window);
               return;
             } catch (const ResourceExhaustedError& e) {
               // The request's pin limit refuses this window: take smaller ones.
@@ -2954,6 +2964,13 @@ public:
             if (numVals > 0) base = vr.rowAtRank(0).data();
           }
         }
+
+        ~ScanWindows() {
+          pins.reset();
+          finished(loaded);
+        }
+        ScanWindows(const ScanWindows&) = delete;
+        ScanWindows& operator=(const ScanWindows&) = delete;
 
         // How the scan's RowReadAhead works with these reads: unchanged on a
         // direct column and for vector-by-vector reads (it advises each
