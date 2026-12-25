@@ -242,18 +242,25 @@ struct StringShape {
   int32_t terms;        // dictionary size; 0 for one term per doc
   bool sorted = false;  // docs in term order, which the column stores as runs
   bool heavy = false;   // the first two terms take 45% of the docs each
+  int32_t segments = 1;
 };
 
 constexpr StringShape HALF{"half", 12, false, true};
+constexpr StringShape BROAD_TERMS{"df10pct", 10};
+constexpr StringShape MEDIUM_TERMS{"df3pct", 32};
 constexpr StringShape DENSE_TERMS{"df1pct", 100};
 constexpr StringShape SPARSE_TERMS{"df100", 10000};
 constexpr StringShape UNIQUE_TERMS{"unique", 0};
 constexpr StringShape SORTED_TERMS{"sorted1pct", 100, true};
+constexpr StringShape SPLIT_TERMS{"split1pct", 100, false, false, 16};
 
 constexpr std::array<const char*, 5> kLeads{"l100", "l0.1pct", "l1pct", "l10pct", "alone"};
 constexpr int ALONE = 4;
 enum class Consumer { COUNT, TOP10, EXPAND };
 constexpr std::array<const char*, 3> kConsumers{"count", "top10", "expand"};
+struct StringArm { const char* name; ScorerMode mode; };
+constexpr std::array<StringArm, 3> kStringArms{{{"auto", ScorerMode::AUTO}, {"eager", ScorerMode::FORCE_EAGER},
+                                                {"verify", ScorerMode::FORCE_ORDINAL}}};
 
 struct StringCorpus {
   TestIndex ti;
@@ -287,10 +294,12 @@ struct StringCorpus {
       for (int32_t i = 0; i < count; i++) leads[(size_t) order[(size_t) i]] |= (uint8_t) (1 << lead);
     }
 
-    auto& inverter = ti.getInverter();
-    auto& value = inverter.getIndexHandler("value_s");
-    auto& body = inverter.getIndexHandler("body_w");
+    ti.initWriter();
+    ti.iw->setMergeFactor(1000);
     for (int32_t doc = 0; doc < size; doc++) {
+      auto& inverter = ti.getInverter();
+      auto& value = inverter.getIndexHandler("value_s");
+      auto& body = inverter.getIndexHandler("body_w");
       std::string text = "pad";
       for (int lead = 0; lead < ALONE; lead++) {
         if (leads[(size_t) doc] & (1 << lead)) text.append(" ").append(kLeads[(size_t) lead]);
@@ -299,12 +308,12 @@ struct StringCorpus {
       value.index(inverter, std::string_view(dictionary[(size_t) values[(size_t) doc]]));
       body.index(inverter, std::string_view(text));
       inverter.finishDoc();
+      if ((doc + 1) % (size / shape.segments) == 0) ti.flush();
     }
-    ti.flush();
     // Not TestIndex's own reader: the tests' strict storage may not map its files.
     reader = std::make_shared<IndexReader>(ti.dir);
-    if (reader->segments().size() != 1 || reader->segments()[0].maxDoc() != size) {
-      throw std::logic_error("string filter bench requires one complete segment");
+    if (reader->segments().size() != (size_t) shape.segments) {
+      throw std::logic_error("string filter bench segments merged");
     }
   }
 };
@@ -348,47 +357,46 @@ struct StringFilter {
 int64_t runStringFilter(StringCorpus& corpus, StringFilter& filter, int lead, Consumer consumer) {
   MemPool pool;
   Query::Context context(pool, *corpus.reader);
-  auto& segment = context.topReader.segments()[0];
-  if (consumer == Consumer::EXPAND) {
-    auto* supplier = filter.query().createWeight(context, 0)->scorerSupplier(pool, segment);
-    supplier->fillExpansionMemo(supplier->makePlanContext(Query::Demand{}));
-    return filter.expected;
-  }
   TermQuery term("body_w", kLeads[(size_t) lead]);
   std::array<Query*, 1> required{&term}, filters{&filter.query()};
   BooleanQuery conjunction(required, {}, {}, filters);
   Query& query = lead == ALONE ? filter.query() : (Query&) conjunction;
   bool ranked = consumer == Consumer::TOP10;
-  auto* supplier = query.createWeight(context, ranked ? Query::NEED_SCORES | Query::ALLOW_PRUNING : 0)
-      ->scorerSupplier(pool, segment);
-  if (supplier == nullptr) return 0;
-  if (ranked) {
-    TopDocsCollector collector(10);
-    auto plan = supplier->planBulk(Query::ExecutionUse::SCORED_WINDOWS, {});
-    if (plan.available == Query::ScorerSupplier::BulkAnswer::YES) {
-      collectTopKWindowed(0, supplier->buildBulk(pool, plan), nullptr, collector, nullptr, segment.maxDoc());
-    } else if (auto* scorer = supplier->resolve(pool, supplier->makePlanContext(Query::Demand{}))->build(pool)) {
-      collectTopK(0, scorer, nullptr, nullptr, collector);
-    }
-    return (int64_t) collector.sort().size();
-  }
+  auto* weight = query.createWeight(context, ranked ? Query::NEED_SCORES | Query::ALLOW_PRUNING : 0);
+  TopDocsCollector collector(10);
   int64_t count = 0;
-  auto plan = supplier->planBulk(Query::ExecutionUse::COUNT_WINDOWS, {});
-  if (plan.available == Query::ScorerSupplier::BulkAnswer::YES) {
-    auto* bulk = supplier->buildBulk(pool, plan);
-    for (int32_t cursor = 0; cursor < segment.maxDoc();) {
-      cursor = bulk->countNextWindow(count, nullptr, nullptr, cursor, segment.maxDoc());
+  for (auto& segment : context.topReader.segments()) {
+    auto* supplier = weight->scorerSupplier(pool, segment);
+    if (supplier == nullptr) continue;
+    if (consumer == Consumer::EXPAND) {
+      supplier->fillExpansionMemo(supplier->makePlanContext(Query::Demand{}));
+      continue;
     }
-    return count;
+    auto plan = supplier->planBulk(ranked ? Query::ExecutionUse::SCORED_WINDOWS
+                                          : Query::ExecutionUse::COUNT_WINDOWS, {});
+    auto* bulk = plan.available == Query::ScorerSupplier::BulkAnswer::YES
+        ? supplier->buildBulk(pool, plan) : nullptr;
+    auto* scorer = bulk ? nullptr
+        : supplier->resolve(pool, supplier->makePlanContext(Query::Demand{}))->build(pool);
+    if (ranked) {
+      if (bulk) collectTopKWindowed(segment.ord, bulk, nullptr, collector, nullptr, segment.maxDoc());
+      else if (scorer) collectTopK(segment.ord, scorer, nullptr, nullptr, collector);
+    } else if (bulk) {
+      for (int32_t cursor = 0; cursor < segment.maxDoc();) {
+        cursor = bulk->countNextWindow(count, nullptr, nullptr, cursor, segment.maxDoc());
+      }
+    } else {
+      while (scorer && scorer->next() != PostingsReader::END) count++;
+    }
   }
-  auto* scorer = supplier->resolve(pool, supplier->makePlanContext(Query::Demand{}))->build(pool);
-  while (scorer && scorer->next() != PostingsReader::END) count++;
-  return count;
+  if (consumer == Consumer::EXPAND) return filter.expected;
+  return ranked ? (int64_t) collector.sort().size() : count;
 }
 
 void stringFilterBench(benchmark::State& state, const StringShape& shape, bool contiguous,
-                       int32_t count, int lead, Consumer consumer) {
+                       int32_t count, int lead, Consumer consumer, ScorerMode mode) {
   luxir::test::TestReadScope reads;
+  ScorerModeGuard guard(mode);
   auto& corpus = stringCorpus(shape);
   StringFilter filter(corpus, contiguous, count, lead);
   int64_t expected = consumer == Consumer::TOP10 ? std::min<int64_t>(10, filter.expected) : filter.expected;
@@ -402,29 +410,37 @@ void stringFilterBench(benchmark::State& state, const StringShape& shape, bool c
   state.counters["matches"] = (double) filter.expected;
   state.counters["terms"] = (double) filter.terms.size();
   state.counters["unions"] = (double) SkipStats::multitermUnionBuilds;
+  state.counters["verifies"] = (double) SkipStats::multitermOrdinalVerifies;
 }
 
+// The arms differ only under a lead.
 void registerStringFilter(const StringShape& shape, bool contiguous, int32_t count, int lead,
                           Consumer consumer) {
-  auto name = fmt::format("BM_StringFilter/{}/{}{}/{}/{}/auto", shape.name,
-      contiguous ? "range" : "set", count, kLeads[(size_t) lead], kConsumers[(size_t) consumer]);
-  benchmark::RegisterBenchmark(name.c_str(), [=](benchmark::State& state) {
-    stringFilterBench(state, shape, contiguous, count, lead, consumer);
-  })->UseRealTime()->Unit(benchmark::kMicrosecond);
+  for (auto [arm, mode] : kStringArms) {
+    if (lead == ALONE && mode != ScorerMode::AUTO) continue;
+    auto name = fmt::format("BM_StringFilter/{}/{}{}/{}/{}/{}", shape.name,
+        contiguous ? "range" : "set", count, kLeads[(size_t) lead], kConsumers[(size_t) consumer], arm);
+    benchmark::RegisterBenchmark(name.c_str(), [=](benchmark::State& state) {
+      stringFilterBench(state, shape, contiguous, count, lead, consumer, mode);
+    })->UseRealTime()->Unit(benchmark::kMicrosecond);
+  }
 }
 
 [[maybe_unused]] bool registeredStringFilters = [] {
   struct Row { StringShape shape; std::vector<int32_t> counts; };
-  for (const auto& [shape, counts] : {Row{HALF, {2}}, Row{DENSE_TERMS, {2, 10, 50}},
+  for (const auto& [shape, counts] : {Row{HALF, {2}}, Row{BROAD_TERMS, {2, 5}}, Row{MEDIUM_TERMS, {10}},
+                                      Row{DENSE_TERMS, {2, 10, 50}},
                                       Row{SPARSE_TERMS, {2, 10, 100, 1000}},
-                                      Row{UNIQUE_TERMS, {100, 1000}}, Row{SORTED_TERMS, {10}}}) {
+                                      Row{UNIQUE_TERMS, {100, 1000}}, Row{SORTED_TERMS, {10}},
+                                      Row{SPLIT_TERMS, {2, 50}}}) {
     for (int32_t count : counts) {
       for (bool contiguous : {false, true}) {
         for (int lead = 0; lead <= ALONE; lead++) {
           registerStringFilter(shape, contiguous, count, lead, Consumer::COUNT);
         }
-        // The shortest and a middling scored lead; both prune.
-        for (int lead : {0, 2}) registerStringFilter(shape, contiguous, count, lead, Consumer::TOP10);
+        for (int lead = 0; lead < ALONE; lead++) {
+          registerStringFilter(shape, contiguous, count, lead, Consumer::TOP10);
+        }
         registerStringFilter(shape, contiguous, count, ALONE, Consumer::EXPAND);
       }
     }
