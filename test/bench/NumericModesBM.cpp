@@ -367,9 +367,11 @@ void registerQuery(FieldSpec spec, int perMille, int lead, int mode, std::option
     for (int lead = 0; lead < 3; lead++) {
       for (int mode = 0; mode < 3; mode++) registerQuery(spec, 0, lead, mode, std::nullopt);
     }
-    registerQuery(spec, 0, COUNT, 0, std::nullopt);
+    for (int mode : {0, 2}) registerQuery(spec, 0, COUNT, mode, std::nullopt);
   }
-  for (int density : {10, 500}) registerQuery({false, true, density}, 0, COUNT, 0, std::nullopt);
+  for (int density : {10, 500}) {
+    for (int mode : {0, 2}) registerQuery({false, true, density}, 0, COUNT, mode, std::nullopt);
+  }
   for (bool date : {false, true}) {
     for (int layout = 0; layout < (date ? 3 : 2); layout++) {
       bool shuffled = layout == 0;
@@ -385,7 +387,7 @@ void registerQuery(FieldSpec spec, int perMille, int lead, int mode, std::option
             for (Arm arm : {Arm::POINTS, Arm::SPARSE_VERIFY, Arm::POSTINGS, Arm::COMPLEMENT,
                             Arm::ZONE_MAP, Arm::SCAN}) {
               if (arm == Arm::POSTINGS && perMille != 0) continue;
-              if (arm == Arm::ZONE_MAP && shuffled) continue;
+              if (arm == Arm::ZONE_MAP && shuffled && date) continue;
               if (arm == Arm::COMPLEMENT && (date ? !spec.sorted : density != 900)) continue;
               if (!date && shuffled && density == 500 && lead == 1
                   && (arm == Arm::POINTS || arm == Arm::SPARSE_VERIFY)) continue;

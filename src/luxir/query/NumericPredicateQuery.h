@@ -1803,6 +1803,11 @@ public:
     static constexpr double DOC_VISIT_POINTS = CHECK_POINTS;  // combine one document's values
     static constexpr double FLAG_WORD_POINTS = CHECK_POINTS;  // fill 64 values of a flag column
     static constexpr double FLAG_PULL_POINTS = 8;       // advance a flag column to one candidate
+    // A window conjunction first advances each clause into the window, which
+    // fills it once more. Charged where the consumer may take candidates
+    // instead: verifying and filling break even at a lead of about 0.9%
+    // (1M docs, one segment, 2026-12-25).
+    static constexpr double FLAG_PROBE_POINTS = 448;
     static constexpr double POINT_INSTRUCTIONS = 10;    // MembershipWork's unit
 
     // Whether a dense single-valued column holds just two adjacent values, as
@@ -1815,13 +1820,14 @@ public:
               - (uint64_t)leaves.leafZone(leaves.leafByMinAscending(0)).min == 1;
     }
 
-    // `indexed`: points or postings can produce the range. They match a flag
-    // column's fills on their own and beat them under a lead, so the column
-    // competes at the price of testing its values.
+    // `points`: points can produce the range. They match a flag column's fills
+    // on their own and beat them under a lead, so the column competes at the
+    // price of testing its values. Postings often lose to a fill, so they
+    // compete with its real price.
     ColumnCosts priceColumn(
         const IntColReader& reader, NumColumnFormat::LeafMeta::RangeSummary summary,
-        bool indexed) const {
-      bool flags = !indexed && !query.isExactSet() && flagColumn(reader);
+        bool points) const {
+      bool flags = !points && !query.isExactSet() && flagColumn(reader);
       int64_t prunable = summary.outside + summary.insideLower;
       int64_t denominator = ZONE_MAP_MIN_PRUNABLE_FRACTION_DENOMINATOR;
       bool single = !reader.multiValued();
@@ -2058,7 +2064,7 @@ public:
           if (weight.query.isExactSet() && !allMatch) {
             summary.insideLower = summary.insideUpper = 0;
           }
-          columnCosts = weight.priceColumn(reader, summary, points || postings);
+          columnCosts = weight.priceColumn(reader, summary, points != nullptr);
         }
         return *columnCosts;
       }
@@ -2127,6 +2133,7 @@ public:
         double scan;
         double classified;
         double pulled = 0;  // candidates a pull consumer advances to
+        double probed = 0;  // windows a conjunction advances into, then fills
       };
 
       // A single-valued column's OUTSIDE leaves are docid runs no match can
@@ -2172,7 +2179,8 @@ public:
         if (costs.useZones) {
           double classified = producerSpan >= segment.maxDoc() ? 1.0 : reach.classified;
           double price = zonePrice(reader, costs, reach.zones, classified)
-              + (costs.flags ? FLAG_PULL_POINTS * reach.pulled : 0);
+              + (costs.flags ? FLAG_PULL_POINTS * reach.pulled
+                  + FLAG_PROBE_POINTS * reach.probed : 0);
           if (price < best.points) best = {ScorerArm::ZONE_MAP, price};
         } else if (!points) {
           // Preserve scan as the fallback when points and prunable zones
@@ -2423,7 +2431,9 @@ public:
                   Consumption::WINDOWS};
         }
         double verify = eitherVerifyPoints(demand);
-        Production producer = cheapestProducer(windowReach(demand.span), demand.span, verify);
+        Reach reach = windowReach(demand.span);
+        reach.probed = reach.zones * segment.maxDoc() / ZoneMapScorer::ITER_WINDOW_SIZE;
+        Production producer = cheapestProducer(reach, demand.span, verify);
         if (verify <= producer.points) {
           return {ScorerArm::SPARSE_VERIFY, Consumption::CANDIDATES};
         }
@@ -2607,7 +2617,7 @@ public:
             points(points), postings(postings), blockPlans(planPool, reader, weight.query),
             pointRanges(pointRanges), pointValueCount(pointValueCount),
             estimatedCost(estimatedCost), matchState(matchState), allMatch(allMatch) {
-        if (summary) columnCosts = weight.priceColumn(reader, *summary, points || postings);
+        if (summary) columnCosts = weight.priceColumn(reader, *summary, points != nullptr);
         if (points) {
           bool complement = useComplement(pointValueCount);
           uint64_t emitted = complement ? points->pointCount() - pointValueCount : pointValueCount;
@@ -2826,7 +2836,8 @@ public:
             if (query.isExactSet() && bounds && !query.covers(bounds->min, bounds->max)) {
               summary->insideLower = summary->insideUpper = 0;
             }
-            available = summary->outside != 0 || summary->insideLower != 0;
+            available = summary->outside != 0 || summary->insideLower != 0
+                || (!query.isExactSet() && flagColumn(*reader));
             break;
           case ScorerArm::SPARSE_VERIFY:
           case ScorerArm::SCAN:
@@ -2885,6 +2896,8 @@ public:
           }
         }
         double budget = SCAN_POINTS * (double)reader->numValues();
+        // Not at the fill's price: a flag's postings are kept for their exact
+        // count and yield even where the fill is the cheaper producer.
         auto costs = priceColumn(*reader, *summary, true);
         if (costs.useZones) budget = std::min(budget, zonePrice(*reader, costs));
         if (query.forcedArm == ScorerArm::POSTINGS) budget = std::numeric_limits<double>::infinity();

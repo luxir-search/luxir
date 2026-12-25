@@ -1311,6 +1311,18 @@ TEST_F(NumericRangeZoneMapTest, flagColumnsFillBlocksAndEstimateTheirYield) {
                 supplier->planBulk(Query::ExecutionUse::COUNT_WINDOWS, {}).available);
     }
   }
+  // A window conjunction fills each window twice, so a sparse lead verifies.
+  for (bool sparse : {true, false}) {
+    MemPool pool;
+    Query::Context context(pool, *index.reader);
+    NumericPredicateQuery query("half_i", 1, 1);
+    auto* supplier = query.createWeight(context, 0)->scorerSupplier(pool, segment);
+    auto planContext = supplier->makePlanContext(
+        Query::Demand::fromCandidatesAndSpan(sparse ? N / 200 : N / 50, N));
+    planContext.membershipConsumption = Query::MembershipConsumption::EITHER;
+    EXPECT_EQ(sparse ? Query::ReportedTwoPhase::YES : Query::ReportedTwoPhase::NO,
+              supplier->resolve(pool, planContext)->shape().reportedTwoPhase);
+  }
 }
 
 TEST_F(NumericRangeZoneMapTest, columnOnlyCountsFromZones) {
