@@ -44,14 +44,19 @@ class RescoreQuery::BulkScorer final : public luxir::BulkScorer {
   float translatedFloor = std::numeric_limits<float>::lowest();
   Query::Scorer* boundsScorer;
   float segmentMaxScore;
+  int32_t maxDoc;
+  bool termProducer;
   ColumnWindowBackoff zoneBackoff;
   int32_t childMax = 0;
   int32_t zoneEnd = -1;
   float zoneFactor = 0.0f;
   float zoneUpper = std::numeric_limits<float>::infinity();
   bool zones;
-  bool firstWindow = true;
-  bool primeFloor = false;
+  bool batchRanking = false;
+  ScoreWindow pending;
+  int32_t pendingRead = 0;
+  int32_t pendingNext = PostingsReader::END;
+  float pendingCeiling = 0.0f;
 
   struct ScoredRange {
     int32_t min;
@@ -151,6 +156,36 @@ class RescoreQuery::BulkScorer final : public luxir::BulkScorer {
     out.size = write;
   }
 
+  // The raw window has no per-call domain filter. Keep its unread suffix
+  // until the collector calls back with the floor after this batch.
+  [[gnu::noinline]] int32_t finishBatch(ScoreWindow& out, DocSet* filter,
+                                      int32_t min, int32_t max, float floor) {
+    int32_t start = pendingRead;
+    DocSetProbe accepted(filter);
+    out.docs = pending.docs.subspan((size_t)start);
+    out.scores = pending.scores.subspan((size_t)start);
+    out.min = min;
+    out.canonicalScores = true;
+    int32_t count = 0;
+    while (pendingRead < pending.size && count < (int32_t)factors.size()) {
+      int32_t doc = pending.docs[pendingRead];
+      if (doc >= max) break;
+      float score = pending.scores[pendingRead++];
+      if (upperScore(score, pendingCeiling) < floor || !accepted.get(doc)) continue;
+      out.docs[count] = doc;
+      out.scores[count++] = score;
+    }
+    out.size = count;
+    if (count != 0) rescoreWindow(out, floor);
+    if (pendingRead < pending.size) {
+      int32_t next = pending.docs[pendingRead];
+      out.max = std::min(next, max);
+      return next < max ? next : PostingsReader::END;
+    }
+    out.max = std::min(pending.max, max);
+    return pendingNext >= max ? PostingsReader::END : pendingNext;
+  }
+
   float childFloor(float floor) {
     if (floor != previousFloor) {
       previousFloor = floor;
@@ -167,13 +202,14 @@ public:
   BulkScorer(luxir::BulkScorer* child, BoundValueProgram* expression,
              float multiplier, float ceiling, uint32_t factor, std::optional<double> constant,
              std::span<ScalarValueResult> factors, Query::Scorer* boundsScorer,
-             float segmentMaxScore, bool zones)
+             float segmentMaxScore, int32_t maxDoc, bool termProducer, bool zones)
     : child(child), expression(expression), multiplier(multiplier),
       ceiling(ceiling), factor(factor), constant(constant), factors(factors),
-      boundsScorer(boundsScorer), segmentMaxScore(segmentMaxScore), zones(zones) {}
+      boundsScorer(boundsScorer), segmentMaxScore(segmentMaxScore), maxDoc(maxDoc),
+      termProducer(termProducer), zones(zones) {}
 
   void setTopKDepth(int32_t topK, bool allowPruning) override {
-    primeFloor = allowPruning && topK <= (int32_t)NumColumnFormat::LEAF_ZONE_SIZE;
+    batchRanking = allowPruning && topK > 0;
     child->setTopKDepth(topK, allowPruning);
   }
 
@@ -185,11 +221,26 @@ public:
 
   int32_t scoreNextWindow(ScoreWindow& out, DocSet* filter, int32_t min,
                           int32_t max, float floor) override {
+    if (min >= max) {
+      out.min = out.max = min;
+      out.size = 0;
+      out.canonicalScores = false;
+      return PostingsReader::END;
+    }
+    if (pendingRead < pending.size) {
+      const int32_t* docs = pending.docs.data();
+      if (docs[pendingRead] < min) {
+        pendingRead = (int32_t)(screaming::gallopLowerBound(
+            docs + pendingRead + 1, docs + pending.size, min) - docs);
+      }
+      if (pendingRead < pending.size) return finishBatch(out, filter, min, max, floor);
+    }
     ScoredRange range{min, max, ceiling};
-    if (zones && min < max && (floor > 0.0f || (firstWindow && primeFloor))) {
+    // Keep the producer on bounded ranges while the collector fills its
+    // heap or holds the floor back to count matches.
+    if (zones && (floor > 0.0f || batchRanking)) {
       boundScoredRange(range, floor);
     }
-    firstWindow = false;
     if (range.min >= max) {
       out.canonicalScores = false;
       out.min = out.max = max;
@@ -204,11 +255,29 @@ public:
       range.ceiling = ceiling;
     }
     childMax = range.max;
-    // Only the segment ceiling can set the child's latched floor.
-    int32_t next = child->scoreNextWindow(out, filter, range.min, range.max, childFloor(floor));
+    // A term profits from its native filter at any density. Compound windows
+    // amortize an unfiltered read only when at least half the segment is live
+    // in the filter. The suffix then supports a different filter on resumption.
+    bool batches = batchRanking && !factors.empty()
+        && (filter == nullptr
+            || (!termProducer && filter->type == DocSet::BITSET
+                && (int64_t)filter->card() * 2 >= maxDoc));
+    auto& raw = batches ? pending : out;
+    int32_t next = child->scoreNextWindow(
+        raw, batches ? nullptr : filter, range.min, range.max, childFloor(floor));
+    if (SkipStats::enabled) SkipStats::rescoreRawDocs += raw.size;
+    if (range.max < max) next = std::min(next, range.max);
+    if (batches) {
+      // A caller can extend the bound while draining this window. An END
+      // from the child only exhausts the range it was originally asked for.
+      pendingNext = std::min(next, range.max);
+      pendingCeiling = range.ceiling;
+      pendingRead = 0;
+      return finishBatch(out, filter, min, max, floor);
+    }
     out.canonicalScores = true;
     if (out.size != 0) rescoreWindow(out, floor);
-    return range.max < max ? std::min(next, range.max) : next;
+    return next;
   }
 
   int32_t matchNextWindow(ScoreWindow& out, DocSet* filter,
@@ -314,8 +383,8 @@ luxir::BulkScorer* RescoreQuery::Supplier::buildBulk(MemPool& targetPool, const 
   }
   const auto& state = *static_cast<const BulkState*>(plan.buildState);
   auto demand = Query::Demand::fromLeadCost(std::numeric_limits<int64_t>::max());
-  auto* validator = childSupplier->resolve(
-      targetPool, childSupplier->makePlanContext(demand))->build(targetPool);
+  auto* validatorPlan = childSupplier->resolve(targetPool, childSupplier->makePlanContext(demand));
+  auto* validator = validatorPlan->build(targetPool);
   if (validator == nullptr) return nullptr;
   auto* expression = &targetPool == &pool ? state.expression
       : bindExpression(targetPool, *program, *segment, fieldInfos);
@@ -339,9 +408,10 @@ luxir::BulkScorer* RescoreQuery::Supplier::buildBulk(MemPool& targetPool, const 
   bool zones = finite && state.ceiling > 0.0f && expression->hasColumnWindows()
       && childSupplier->cost() >= ((int64_t)segment->maxDoc() + zoneDensityInverse - 1)
             / zoneDensityInverse;
+  bool termProducer = validatorPlan->shape().directKind == Query::DirectScorerKind::TERM;
   return targetPool.make<BulkScorer>(child, expression, multiplier,
                                      finite ? state.ceiling : 0.0f, state.factor, constant, factors,
-                                     validator, childBounds.hi, zones);
+                                     validator, childBounds.hi, segment->maxDoc(), termProducer, zones);
 }
 
 } // namespace luxir

@@ -522,6 +522,111 @@ TEST_F(RescoreQueryTest, factorsNarrowOnlyAfterMultiplication) {
   }
 }
 
+TEST_F(RescoreQueryTest, liveFactorFloorOnBestLast) {
+  CollectionHelper helper;
+  std::vector<Doc> docs;
+  constexpr int32_t zone = NumColumnFormat::LEAF_ZONE_SIZE;
+  for (int32_t i = 0; i < 12 * zone; i++) {
+    bool strong = i < zone || i >= 11 * zone;
+    docs.push_back(flatdoc("id", std::to_string(i), "v_i", 100 + i / zone,
+        "body_w", strong ? "alpha alpha alpha alpha alpha alpha alpha alpha"
+                         : "alpha padding padding padding padding padding padding padding"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto schema = helper.collection().getSchema();
+  google::protobuf::Arena arena;
+  TermQuery term("body_w", "alpha");
+  RescoreQuery query(&term, parseValue(arena, *schema, "score * v_i"));
+  auto want = collect(*reader, query, false, 10);
+  auto pull = collect(*reader, query, true, 10);
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  auto& segment = reader->segments().front();
+  auto* supplier = query.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING)
+      ->scorerSupplier(pool, segment);
+  auto plan = supplier->planBulk(Query::ExecutionUse::SCORED_WINDOWS, {});
+  ASSERT_EQ(Query::ScorerSupplier::BulkAnswer::YES, plan.available);
+  auto* bulk = supplier->buildBulk(pool, plan);
+  ASSERT_NE(nullptr, bulk);
+  TopDocsCollector collector(10);
+  SkipStatsScope stats;
+  collectTopKWindowed(segment.ord, bulk, nullptr, collector, nullptr, segment.maxDoc());
+  auto got = collector.sort();
+  ASSERT_EQ(want.docs.size(), got.size());
+  for (size_t i = 0; i < got.size(); i++) {
+    EXPECT_EQ(want.docs[i].doc, got[i].doc);
+    EXPECT_EQ(std::bit_cast<uint32_t>(want.docs[i].score),
+              std::bit_cast<uint32_t>(got[i].score));
+  }
+  EXPECT_LT(SkipStats::rescoreRawDocs, segment.maxDoc() / 2);
+  EXPECT_LE(SkipStats::rescoreWindowDocs,
+            pull.visited + 2 * (int32_t)BoundValueProgram::SCALAR_BLOCK_SIZE);
+}
+
+TEST_F(RescoreQueryTest, sparseFirstZoneKeepsLaterZonePruning) {
+  constexpr int32_t zone = NumColumnFormat::LEAF_ZONE_SIZE;
+  constexpr int32_t zoneCount = 80;
+  constexpr int32_t maxDepth = zone + 8;
+  auto factor = [](int32_t doc) {
+    int32_t leaf = doc / zone;
+    return leaf == 2 || leaf % 8 == 1 ? 100000 + doc * 7919 % 100000 : doc % 3;
+  };
+  CollectionHelper helper;
+  std::vector<Doc> docs;
+  for (int32_t doc = 0; doc < zoneCount * zone; doc++) {
+    bool dense = doc / zone == 1 || doc / zone == 2;
+    docs.push_back(flatdoc("body_w", dense || doc % 64 == 2 ? "alpha" : "other",
+                           "v_i", factor(doc)));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto schema = helper.collection().getSchema();
+  google::protobuf::Arena arena;
+  TermQuery term("body_w", "alpha");
+  RescoreQuery query(&term, parseValue(arena, *schema, "score * v_i"));
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  auto& segment = reader->segments().front();
+  auto* raw = term.createWeight(context, Query::NEED_SCORES)->createScorer(pool, segment);
+  TopDocsCollector oracle(maxDepth);
+  for (int32_t doc = raw->next(); doc != PostingsReader::END; doc = raw->next()) {
+    oracle.collect(segment.ord, doc, (float)((double)raw->score() * factor(doc)));
+  }
+  auto want = oracle.sort();
+  ASSERT_EQ((size_t)maxDepth, want.size());
+
+  for (auto [depth, countLimit] : {std::pair{10, 0}, {maxDepth, 0}, {4, 256}}) {
+    SCOPED_TRACE(fmt::format("depth={} countLimit={}", depth, countLimit));
+    auto* supplier = query.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING)
+        ->scorerSupplier(pool, segment);
+    auto plan = supplier->planBulk(Query::ExecutionUse::SCORED_WINDOWS, {});
+    ASSERT_EQ(Query::ScorerSupplier::BulkAnswer::YES, plan.available);
+    auto* bulk = supplier->buildBulk(pool, plan);
+    ASSERT_NE(nullptr, bulk);
+    TopDocsCollector collector(depth);
+    MaxScoreAccumulator accumulator;
+    accumulator.holdUntilHits(countLimit, false);
+    SkipStatsScope stats;
+    collectTopKWindowed(segment.ord, bulk, nullptr, collector, &accumulator, segment.maxDoc());
+    if (countLimit != 0) {
+      EXPECT_GE(collector.totalHits(), countLimit);
+      EXPECT_TRUE(collector.countIncomplete);
+    }
+    auto got = collector.sort();
+    ASSERT_EQ((size_t)depth, got.size());
+    for (size_t i = 0; i < got.size(); i++) {
+      EXPECT_EQ(want[i].doc, got[i].doc);
+      EXPECT_EQ(std::bit_cast<uint32_t>(want[i].score), std::bit_cast<uint32_t>(got[i].score));
+    }
+    // The two dense zones and the sparse zones with competitive bounds.
+    EXPECT_GT(SkipStats::rescoreRawDocs, 0);
+    EXPECT_LE(SkipStats::rescoreRawDocs, 2 * zone + (zoneCount / 8 + 2) * 8);
+  }
+}
+
 TEST_F(RescoreQueryTest, scoredWindowRetainsRoundedTie) {
   CollectionHelper helper;
   std::vector<Doc> docs(2048, flatdoc("body_w", "alpha"));
