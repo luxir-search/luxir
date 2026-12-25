@@ -632,6 +632,7 @@ public:
       FORCE_EAGER,
       FORCE_WINDOWED,
       FORCE_HEAP,
+      FORCE_ORDINAL,
     };
 
     Demand demand;
