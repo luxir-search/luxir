@@ -8800,8 +8800,9 @@ TEST_F(SearchEngineTest, maxParallelNeverChangesResults) {
   };
   struct Case { std::string_view body; bool adaptive; size_t docs; std::vector<std::string_view> shows; };
   // count_limit 0 keeps score-ranked lists on the shared-bound (PRUNED) path,
-  // independent of the filter cache. Exact counts, field sorts and collapse
-  // stay serial under 0; kNN scan units fan out.
+  // independent of the filter cache. An exact count fans out too when scores
+  // rank the list; field sorts and collapse stay serial under 0. kNN scan
+  // units fan out.
   FanoutLoadGuard load;
   FanoutGrainGuard grain(1);
   for (const Case& c : std::initializer_list<Case>{
@@ -8815,7 +8816,11 @@ TEST_F(SearchEngineTest, maxParallelNeverChangesResults) {
           "total":{"expr_op":"sum(n_i)"}}})j", true, 0, {"\"found\":240",
           "\"cats\":{\"buckets\":[{\"count\":41,\"val\":\"c3\"}",
           "\"ranges\":{\"buckets\":[{\"count\":30,\"val\":[0,50]}", "\"total\":48040"}},
-      {R"j({"query":"body_w:alpha","get_scores":true,"count_limit":-1,"fields":["id"],"limit":15})j", false, 15, {"\"found\":240"}},
+      {R"j({"query":"body_w:alpha","get_scores":true,"count_limit":-1,"fields":["id"],"limit":15})j", true, 15, {"\"found\":240"}},
+      {R"j({"query":"body_w:\"alpha beta\"","get_scores":true,"count_limit":-1,"fields":["id"],"limit":15})j", true, 15, {"\"found\":80"}},
+      {R"j({"query":"body_w:alpha body_w:gamma","get_scores":true,"count_limit":-1,"fields":["id"],"limit":15})j", true, 15, {"\"found\":400"}},
+      {R"j({"query":"body_w:beta AND NOT body_w:gamma","get_scores":true,"count_limit":-1,"fields":["id"],"limit":15})j", true, 15, {"\"found\":80"}},
+      {R"j({"query":"n_i:[30 TO 350]","get_scores":true,"count_limit":-1,"fields":["id"],"limit":15})j", true, 15, {"\"found\":321"}},
       {R"j({"query":"n_i:[30 TO 350]","sort":"n_i desc","count_limit":-1,"fields":["id","n_i"],"limit":15})j", false, 15, {"\"found\":321"}},
       {R"j({"query":"body_w:gamma","collapse":"key_s","sort":"n_i asc","count_limit":-1,"fields":["id"],"limit":8})j", false, 8, {"\"found\":"}},
       {R"j({"query":{"knn":{"field":"v_v","query":[3,4],"k":12}},"get_scores":true,"count_limit":-1,"fields":["id"],"limit":12})j", true, 12, {"_score_"}}}) {

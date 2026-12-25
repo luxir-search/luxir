@@ -825,7 +825,7 @@ TEST_F(TaskWorkTest, adaptiveZeroMatchesSerial) {
     TaskSpawnCounter counter;
     helper.getSearchEngine().dispatch(*req.get(), 0, SearchEngine::Receiver::MAY_EXECUTE);
     ASSERT_OK(req);
-    if (route == "score") { EXPECT_GT(counter.count(), 0); }
+    if (route == "score" || route == "exact_count") { EXPECT_GT(counter.count(), 0); }
     else { EXPECT_EQ(0, counter.count()); }
   }
 }
