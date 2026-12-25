@@ -518,3 +518,142 @@ TEST_P(CacheLimitedMergeTest, MergesInputsLargerThanTheCache) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Orders, CacheLimitedMergeTest, ::testing::Bool());
+
+namespace {
+// How a force merge is made to fail, and what it must leave behind: every
+// document, unchanged, in this process and after a restart.
+struct MergeFault {
+  const char* name;
+  const char* signal;    // a Signal to throw from (nullptr: none)
+  int after;             // emissions of it that pass first
+  bool indexSort;
+  const char* cacheBytes;
+  int fullFileAfter;     // >= 0: that many files opened by the merge write normally, the next to /dev/full
+};
+std::ostream& operator<<(std::ostream& out, const MergeFault& fault) { return out << fault.name; }
+}  // namespace
+
+class MergeFaultTest : public ::testing::TestWithParam<MergeFault> {};
+
+TEST_P(MergeFaultTest, FailedMergeKeepsEveryDocument) {
+  auto fault = GetParam();
+  auto path = std::filesystem::temp_directory_path() / ("luxir-merge-fault-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  auto config = cachedConfig("fs", path.string());
+  config.store.options["cache"]["bytes"] = "64MiB";
+  config.index.merge_factor = 1000;
+  constexpr int SEGMENTS = 4, DOCS = 3000, WORDS = 120;
+  auto contents = [&](LuxirNode& node) {
+    std::vector<uint64_t> out;
+    auto run = [&](auto build) {
+      auto req = localReq(node.getSearchEngine());
+      req->collection("main");
+      auto& top = req->topDocs("q");
+      build(top);
+      top.withStats().fields({"id", "key_s", "rank_i"}).limit(SEGMENTS * DOCS);
+      req->execute(-2);
+      EXPECT_TRUE(req->ok()) << req->errorMsg();
+      if (!req->ok()) return;
+      out.push_back(req->responses[0]->proto.ops.at("q")->docList()->found.value());
+      // Order-free digest of the returned rows: a merge may renumber documents.
+      std::vector<uint64_t> rows;
+      for (auto& doc : req->getAllDocs("q")) rows.push_back(std::hash<std::string>{}(test::docToString(doc)));
+      std::ranges::sort(rows);
+      uint64_t digest = 0;
+      for (auto row : rows) digest = digest * 1099511628211ULL + row;
+      out.push_back(rows.size());
+      out.push_back(digest);
+    };
+    run([&](auto& top) { top.matchQuery("body_w", "needle"); });
+    for (auto term : {"thread", "w0", "w7", "w49", "w1234"}) run([&](auto& top) { top.matchQuery("body_w", term); });
+    run([&](auto& top) { top.phraseQuery("body_w", {"needle", "thread"}); });
+    return out;
+  };
+  std::vector<uint64_t> before;
+  {
+    LuxirNode node(config);
+    CollectionHelper h(node);
+    if (fault.indexSort) {
+      std::pmr::monotonic_buffer_resource arena;
+      api::SchemaDef def;
+      std::string error;
+      ASSERT_TRUE(api::read_json(def, R"({"index_sort":{"keys":[{"field":"rank_i"}]}})", arena, &error)) << error;
+      h.collection().updateSchema(def, api::SchemaRequest_::Mode::SET);
+    }
+    uint64_t random = 7;
+    auto next = [&] { return random = random * 6364136223846793005ULL + 1442695040888963407ULL; };
+    for (int seg = 0; seg < SEGMENTS; ++seg) {
+      CollectionHelper::UpdateBuilder update;
+      for (int i = 0; i < DOCS; ++i) {
+        int id = seg * DOCS + i;
+        std::string words = i % 2 ? "needle thread " : "needle ";
+        for (int w = 0; w < WORDS; ++w) words += "w" + std::to_string((next() >> 33) % (w % 2 ? 50 : 100000)) + " ";
+        update.add(flatdoc("id", std::to_string(id), "body_w", words, "rank_i", (int)(next() % 1000),
+                           "key_s", "key-" + std::to_string(next())));
+      }
+      ASSERT_TRUE(h.submit(update.commit()).success);
+    }
+    before = contents(node);
+    ASSERT_FALSE(HasFailure());
+  }
+
+  {
+    // The restart with the cache size under test.
+    auto limited = config;
+    limited.store.options["cache"]["bytes"] = fault.cacheBytes;
+    LuxirNode node(limited);
+    CollectionHelper h(node);
+    std::atomic<int> emitted = 0, opened = 0;
+    std::atomic<bool> merging = false;
+    Signal::listen("mergeOrderStart", [&](void*, void*, void*) -> void* { merging = true; return nullptr; });
+    if (fault.signal) {
+      Signal::listen(fault.signal, [&](void*, void*, void*) -> void* {
+        if (emitted++ == fault.after) throw std::runtime_error("injected merge failure");
+        return nullptr;
+      });
+    }
+    if (fault.fullFileAfter >= 0) {
+      Signal::listen("fsFileOpened", [&](void*, void*, void* fd) -> void* {
+        if (merging && opened++ == fault.fullFileAfter) {
+          int full = ::open("/dev/full", O_WRONLY);
+          EXPECT_GE(::dup2(full, *(int*)fd), 0);
+          ::close(full);
+        }
+        return nullptr;
+      });
+    }
+    auto unlisten = scope_guard([&] {
+      Signal::unlisten("mergeOrderStart");
+      Signal::unlisten("fsFileOpened");
+      if (fault.signal) Signal::unlisten(fault.signal);
+    });
+    CollectionHelper::UpdateBuilder merge;
+    auto merged = h.submit(merge.commit(true, 1));
+    h.getIndexWriter()->testDrain();
+    fprintf(stderr, "FAULT %s merged=%d emitted=%d opened=%d segments=%zu %s\n", fault.name, (int)merged.success,
+            emitted.load(), opened.load(), h.durableSegmentCount(), merged.error_message.c_str());
+    EXPECT_FALSE(merged.success) << "the fault did not fail the merge";
+  }
+
+  {
+    LuxirNode node(config);
+    EXPECT_EQ(before, contents(node)) << "after restart";
+    CollectionHelper h(node);
+    CollectionHelper::UpdateBuilder merge;
+    auto merged = h.submit(merge.commit(true, 1));
+    EXPECT_TRUE(merged.success) << merged.error_message;
+    EXPECT_EQ(1u, h.durableSegmentCount());
+    EXPECT_EQ(before, contents(node)) << "after the retried merge";
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(Faults, MergeFaultTest, ::testing::Values(
+    MergeFault{"cacheFull", nullptr, 0, false, "2MiB", -1},
+    MergeFault{"cacheFullSorted", nullptr, 0, true, "2MiB", -1},
+    MergeFault{"firstLane", "mergeFieldLane", 0, false, "64MiB", -1},
+    MergeFault{"thirdLane", "mergeFieldLane", 2, false, "64MiB", -1},
+    MergeFault{"midTerms", "mergePostingStreams", 500, true, "64MiB", -1},
+    MergeFault{"lastBatch", "segmentMergeBody", 2, true, "64MiB", -1},
+    MergeFault{"mergedOutput", "mergeVectorOverlayPrepare", 0, false, "64MiB", -1},
+    MergeFault{"diskFull0", nullptr, 0, false, "64MiB", 0},
+    MergeFault{"diskFull1", nullptr, 0, true, "64MiB", 1}));
