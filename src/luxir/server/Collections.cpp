@@ -937,11 +937,15 @@ std::shared_ptr<Collection> Collections::openCollection(const CollectionId& name
   return col;
 }
 
+// The open itself needs no tenant lock. Registering does: a rename, swap or
+// restore replaces the tenant's whole listing with one it built earlier under
+// that lock, and would drop a collection registered in between.
 void Collections::openOne(Opened& row, Role role, const std::shared_ptr<Collection>& expected) {
   // Keep the name and its data on failure. Attach updates the existing
   // placeholder in place; only a successful open replaces its map binding.
   auto failed = [&](std::string reason) {
     row.error = std::move(reason);
+    auto registering = catalog(row.id.tenant).transition();
     if (expected) {
       expected->fail(row.error);
       row.collection = expected;
@@ -962,6 +966,7 @@ void Collections::openOne(Opened& row, Role role, const std::shared_ptr<Collecti
     if (row.incarnation && !CommitId::validIncarnation(*row.incarnation)) throw std::runtime_error("catalog selects an invalid incarnation");
     if (!row.incarnation && role == Role::FOLLOWER) return; // Preserve a restarted download's reservation.
     auto collection = openCollection(row.id, role, selected);
+    auto registering = storage.transition();
     {
       std::lock_guard lock(cachePolicyMutex);
       applyCachePolicy(row.id, collection);
@@ -971,6 +976,7 @@ void Collections::openOne(Opened& row, Role role, const std::shared_ptr<Collecti
     }
     row.collection = std::move(collection);
     events.registered(row.id, row.collection, revision(row.id.tenant));
+    registering.unlock();
     if (expected) {
       {
         std::lock_guard lock(slotsMutex);
@@ -1642,6 +1648,9 @@ std::shared_ptr<Collection> Collections::attach(const CollectionId& key, Role ro
     if (!force) throw CollectionServedByError(entry->node);
     if (!storage.assign(entry->id, entry->node, config.node.id)) throw CollectionUnavailableError("collection assignment changed before attach");
   }
+  // The transition keeps the name for this attach. Opening is a series of round
+  // trips on a remote store, so the tenant's other collections change meanwhile.
+  transition.catalogLock.unlock();
   // A read-only view follows the catalog selection; owned() would refuse another node's incarnation.
   Opened row{key, nullptr, role == Role::WRITER ? std::optional(entry->id) : std::nullopt, {}};
   openOne(row, role, expected);

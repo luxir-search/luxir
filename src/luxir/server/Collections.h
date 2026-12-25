@@ -36,8 +36,9 @@ class ControlExecutor;
 // Creation, removal and activation own their name for their whole duration
 // and announce their result before releasing it: a second transition of the
 // same name fails fast instead of waiting. Lifecycle mutations serialize per
-// tenant through catalog publication and announcement; lookup locks never cover
-// I/O. Concurrent auto-creators wait on the map's creation slot instead.
+// tenant through catalog publication and announcement, except that an attach
+// opens its collection outside that lock; lookup locks never cover I/O.
+// Concurrent auto-creators wait on the map's creation slot instead.
 // Staged candidates hold leases on their incarnation directories, and
 // retirement removes only directories nothing selects, leases or retains.
 // Publications within an incarnation are not transitions; they reach the
