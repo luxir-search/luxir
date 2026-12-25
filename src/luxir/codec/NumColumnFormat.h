@@ -441,15 +441,17 @@ struct NumColumnFormat {
   // increasing from 0 (the minimum) to numValues - 1 (the maximum). A field
   // sort reads it to estimate where its k-th best key falls (ValueSketch),
   // which sits in a tail of the distribution whenever k is small next to
-  // the domain, so the tails are exact: every rank within SKETCH_DENSE of
-  // either end, then ranks spaced at most 1/32 of their distance from that
+  // the domain, so the tails are read exactly: every rank within SKETCH_DENSE
+  // of either end, then ranks spaced at most 1/32 of their distance from that
   // end, through SKETCH_TAIL. Past the tails a systematic sample - the
   // values at every stride-th position in column order, the stride doubling
   // to keep between SKETCH_SAMPLES and 2 * SKETCH_SAMPLES - 1 of them - places
   // a point per sampled value at its expected rank. thinSketch then drops the
   // points the line through the others already gives within 1/32 of their
-  // distance from the nearer end, so what is kept follows the shape of the
-  // distribution: usually 10 to 150 points (under 3 KB) at any column size.
+  // distance from the nearer end, except the two ends of a run of equal
+  // values, so what is kept follows the shape of the distribution: usually 10
+  // to 200 points (about 3 KB) at any column size, and up to about 700 for a
+  // column spread over some 500 to 2,000 distinct values.
   // The tails cost the writer amortized O(1) per
   // value (candidate buffers trimmed by selection) and 512 KB while writing,
   // so only the columns field-sort planning reads persist one
@@ -522,8 +524,10 @@ struct NumColumnFormat {
   // The points that keep the rank read at every dropped point's value within
   // 1/SKETCH_TOLERANCE of that point's distance from its nearer end (less than
   // one rank within SKETCH_TOLERANCE of it): a greedy spline corridor, one
-  // pass. The first and last points stay. `points` are ordered by rank, with
-  // nondecreasing values.
+  // pass. The first and last points stay, and so do both ends of every run of
+  // equal values: a range's count is the difference of two rank reads, so a
+  // run dropped within tolerance would count as empty. `points` are ordered by
+  // rank, with nondecreasing values.
   static constexpr int64_t SKETCH_TOLERANCE = 32;
   static void thinSketch(std::vector<SketchPoint>& points) {
     if (points.empty()) return;
@@ -551,7 +555,8 @@ struct NumColumnFormat {
             / (double)((uint64_t)p.value - (uint64_t)base.value);
       };
       double rank = (double)p.rank;
-      if (p.value != base.value && (slope(rank) < lower || slope(rank) > upper)) {
+      if (p.value != base.value
+          && (p.value == previous.value || slope(rank) < lower || slope(rank) > upper)) {
         keep(previous);
       }
       if (p.value == base.value) {
