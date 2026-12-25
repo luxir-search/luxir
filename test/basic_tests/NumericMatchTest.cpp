@@ -11,8 +11,10 @@
 #include <thread>
 #include <vector>
 #include "luxir/index/SegmentMerger.h"
+#include "luxir/query/BooleanQuery.h"
 #include "luxir/query/NumericPredicateQuery.h"
 #include "luxir/query/QueryPrep.h"
+#include "luxir/query/TermQuery.h"
 #include "luxir/util/NumericUtils.h"
 #include "luxir/util/random.h"
 #include "test/CollectionHelper.h"
@@ -254,6 +256,56 @@ TEST_F(NumericMatchTest, denseFlagFillsFromTheColumn) {
     EXPECT_EQ((int64_t)expected[f].size(), count);
     auto docs = matches.build();
     for (int32_t doc : expected[f]) ASSERT_TRUE(docs->get(doc)) << doc;
+  }
+}
+
+// A flag leading a window conjunction is filled, not pulled a document at a
+// time, so it takes the column where its postings cost more than two fills.
+TEST_F(NumericMatchTest, leadingFlagIsPricedByItsWindows) {
+  constexpr int N = 65536;
+  CollectionHelper helper;
+  SchemaBuilder schema;
+  for (auto name : {"tenth", "hundredth"}) {
+    auto& f = schema.field(name);
+    f.type = FC::INT;
+    f.index = IM::MATCH;
+    f.multi = MM::SINGLE;
+  }
+  schema.set(helper.collection());
+  SplitMix64 rng(7);
+  std::vector<Doc> docs;
+  std::array<int64_t, 2> expected{};
+  for (int i = 0; i < N; i++) {
+    std::array<int, 2> flag{rng.rint(10) == 0, rng.rint(100) == 0};
+    bool half = rng.rint(2) != 0;
+    docs.push_back(flatdoc("tenth", flag[0], "hundredth", flag[1], "body_w", half ? "half" : "other"));
+    for (size_t f = 0; f < 2; f++) expected[f] += flag[f] && half;
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto& segment = reader->segments()[0];
+  for (size_t f = 0; f < 2; f++) {
+    SCOPED_TRACE(f);
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    NumericPredicateQuery flag(f ? "hundredth" : "tenth", 1, 1);
+    TermQuery half("body_w", "half");
+    std::array<Query*, 1> required{&half}, filters{&flag};
+    BooleanQuery query(required, {}, {}, filters);
+    auto* supplier = query.createWeight(context, 0)->scorerSupplier(pool, segment);
+    ASSERT_NE(nullptr, supplier);
+    auto plan = supplier->planBulk(Query::ExecutionUse::COUNT_WINDOWS, {});
+    ASSERT_EQ(Query::ScorerSupplier::BulkAnswer::YES, plan.available);
+    SkipStatsScope stats;
+    auto* bulk = supplier->buildBulk(pool, plan);
+    EXPECT_EQ(f == 0 ? 1 : 0, SkipStats::numericPredicateZoneArms);
+    EXPECT_EQ(f == 0 ? 0 : 1, SkipStats::numericPredicatePostingsArms);
+    int64_t count = 0;
+    for (int32_t cursor = 0; cursor < N;) {
+      cursor = bulk->countNextWindow(count, nullptr, nullptr, cursor, N);
+    }
+    EXPECT_EQ(expected[f], count);
   }
 }
 
