@@ -133,6 +133,14 @@ public:
   std::vector<CollectionEntry> collectionEntries(std::string_view tenant) { return collections_->entries(tenant); }
   std::vector<std::string> tenants() { return collections_->tenants(); }
 
+  struct SchemaPublication {
+    CollectionId id;
+    std::shared_ptr<const CommitSnapshot> snapshot;
+    bool created;
+  };
+  // Publishes the change, using it as the initial schema on an auto-created collection.
+  SchemaPublication updateSchema(const CollectionId& id, const api::SchemaDef& def, api::SchemaRequest_::Mode mode);
+
   std::shared_ptr<Collection> createCollection(const CollectionId& id, const api::SchemaDef* schema = nullptr);
   std::shared_ptr<Collection> createCollection(std::string_view name, const api::SchemaDef* schema = nullptr) {
     return createCollection(CollectionId::of(name), schema);

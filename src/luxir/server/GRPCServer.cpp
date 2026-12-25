@@ -1440,15 +1440,12 @@ static void handleSetSchema(GenericCallData& call, grpc::ByteBuffer& readBuf) {
         auto state = std::make_shared<State>();
         auto& proto = request->proto;
         auto target = LuxirNode::target(proto.tenant, proto.collection);
-        // A schema change is an update: the gate refuses it before the
-        // collection is resolved (or created), as it refuses an update.
-        call.server.getLuxirNode().checkUpdate(target);
-        auto collection = call.server.getLuxirNode().getOrCreateCollection(target);
-        auto newSchema = collection->updateSchema(*proto.schema, proto.mode);
-        auto wait = call.server.getLuxirNode().getCommitWaits().preparePublication(collection->getId(), newSchema->id, options);
-        newSchema->schema->toProto(&state->response.schema.emplace(), state->arena);
-        state->response.commit = api::build::arenaStr(state->arena, newSchema->id.token());
-        state->response.warnings = newSchema->schema->responseWarnings(state->arena);
+        auto [id, snapshot, created] = call.server.getLuxirNode().updateSchema(target, *proto.schema, proto.mode);
+        auto members = created ? ReplicationSource::Members::SUBSCRIBED : ReplicationSource::Members::SERVING;
+        auto wait = call.server.getLuxirNode().getCommitWaits().preparePublication(std::move(id), snapshot->id, options, members);
+        snapshot->schema->toProto(&state->response.schema.emplace(), state->arena);
+        state->response.commit = api::build::arenaStr(state->arena, snapshot->id.token());
+        state->response.warnings = snapshot->schema->responseWarnings(state->arena);
         respondPublished(call, state, std::move(wait), stop);
       } catch (const std::exception& e) {
         finishWithException(call, e, requestContext(request->proto));

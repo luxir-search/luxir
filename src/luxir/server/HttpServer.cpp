@@ -3459,19 +3459,16 @@ private:
     auto shardPin = makeShardPin();
     enqueue(node_.getControlExecutor(), [self = shared_from_this(), state, shardPin, mode, wait, target = LuxirNode::target(tenant_, coll)] {
       try {
-        // A schema change is an update: the gate refuses it before the
-        // collection is resolved (or created), as it refuses an update.
-        self->node_.checkUpdate(target);
-        auto collection = self->node_.getOrCreateCollection(target);
-        auto newSchema = collection->updateSchema(state->def, mode);
-        self->respondPublished(shardPin, collection->getId(), newSchema->id, wait, ReplicationSource::Members::SERVING,
-            [newSchema](const CommitWaits::PublicationResult& result) {
+        auto [id, snapshot, created] = self->node_.updateSchema(target, state->def, mode);
+        auto members = created ? ReplicationSource::Members::SUBSCRIBED : ReplicationSource::Members::SERVING;
+        self->respondPublished(shardPin, std::move(id), snapshot->id, wait, members,
+            [snapshot](const CommitWaits::PublicationResult& result) {
               std::pmr::monotonic_buffer_resource arena;
               api::SchemaResponse response;
-              newSchema->schema->toProto(&response.schema.emplace(), arena);
-              response.commit = api::build::arenaStr(arena, newSchema->id.token());
+              snapshot->schema->toProto(&response.schema.emplace(), arena);
+              response.commit = api::build::arenaStr(arena, snapshot->id.token());
               result.apply(response);
-              response.warnings = newSchema->schema->responseWarnings(arena);
+              response.warnings = snapshot->schema->responseWarnings(arena);
               std::string out;
               if (!api::write_json(response, out)) throw std::runtime_error("failed to serialize schema response");
               return out;

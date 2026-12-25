@@ -1554,6 +1554,12 @@ Changing the mode affects only later writes. See
 The same operations are available over gRPC as `luxir.Admin/GetSchema`,
 `SetSchema`, and `CreateCollection`; see the [gRPC API](grpc.md).
 
+With auto-create enabled (the default), a schema write to a missing collection
+validates the schema before creating the collection. A validation error leaves
+the name free. On success the first commit already contains the requested
+schema. `set` keeps the built-in templates and `replace_all` omits them unless
+you supply them. Both honor `--indexing.source-default` when you omit `_source_`.
+
 ### Resolved view
 
 The default `GET`, also available as `?view=authored`, stays sparse: explicit

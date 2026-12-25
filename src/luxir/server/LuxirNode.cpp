@@ -377,6 +377,18 @@ std::shared_ptr<Collection> LuxirNode::getOrCreateCollection(const CollectionId&
   return checkLoaded(collections_->getOrCreate(id, config.ingest.auto_create_collection));
 }
 
+LuxirNode::SchemaPublication LuxirNode::updateSchema(const CollectionId& id, const api::SchemaDef& def,
+    api::SchemaRequest_::Mode mode) {
+  if (readOnly()) throw ReadOnlyError("cannot update schemas on a read-only node");
+  // The gate may refuse a request before its target is resolved or created.
+  checkUpdate(id);
+  auto [collection, snapshot] = collections_->getOrCreateWriter(id,
+      !following() && config.ingest.auto_create_collection, {&def, mode});
+  if (snapshot) return {id, std::move(snapshot), true};
+  snapshot = checkLoaded(collection)->updateSchema(def, mode);
+  return {collection->getId(), std::move(snapshot), false};
+}
+
 std::shared_ptr<Collection> LuxirNode::createCollection(const CollectionId& id, const api::SchemaDef* schema) {
   if (following()) throw ReadOnlyError("cannot create collections on a follower");
   return collections_->create(id, schema);
