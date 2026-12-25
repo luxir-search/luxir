@@ -23,7 +23,7 @@ void CountingReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexce
     counts.ops += ops.size();
     for (auto op : ops) {
       counts.bytes += op.length;
-      counts.submissions.push_back({round, op.offset, op.length});
+      counts.submissions.push_back({round, op.offset, op.length, op.advisory, op.metadata, op.context});
     }
   } catch (...) {
     auto error = std::current_exception();
@@ -31,6 +31,14 @@ void CountingReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexce
     return;
   }
   inner->read(ops, std::move(done));
+}
+
+void CountingReadSource::promote(const ReadOp& op) noexcept {
+  try {
+    std::lock_guard lock(mutex);
+    counts.promotions.push_back({counts.calls, op.offset, op.length, op.advisory, op.metadata, op.context});
+  } catch (...) {}  // A hint: losing the record loses nothing else.
+  inner->promote(op);
 }
 
 CountingReadSource::Counts CountingReadSource::snapshot() const {
@@ -110,6 +118,8 @@ void GatedReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexcept 
       };
       {
         std::lock_guard lock(state->mutex);
+        // A drain lowers the limit, then completes the tickets it can see. Add none after that.
+        if (i >= state->accepted) throw std::system_error(EAGAIN, std::generic_category(), "gated enqueue failure");
         state->pending.emplace(state->nextTicket++, pending);
       }
       inner->read(ops.subspan(i, 1), std::move(callback));
@@ -155,6 +165,7 @@ struct DelayingReadSource::State {
   State(std::shared_ptr<ReadSource> inner, ReadDelay delay) : inner(std::move(inner)), delay(delay) {}
 
   void read(ReadOp op, uint64_t sequence) {
+    if (delay.onStart) delay.onStart(op);
     auto due = std::chrono::steady_clock::now() + delay.latency;
     if (delay.bytesPerSecond) {
       double seconds = (double)op.length / (double)delay.bytesPerSecond;
@@ -169,6 +180,14 @@ struct DelayingReadSource::State {
       }
       nextByte = begin + duration;
       due = nextByte;
+    }
+    if (op.context) {
+      // Latency is waiting to start: past the reader's deadline or stop, give the op up (ReadContext).
+      std::mutex waiting;
+      std::condition_variable_any woken;
+      std::unique_lock lock(waiting);
+      woken.wait_until(lock, op.context->stop, std::min(due, op.context->deadline), [] { return false; });
+      op.context->check();
     }
     std::this_thread::sleep_until(due);
     if (delay.throttleEvery && (sequence + 1) % delay.throttleEvery == 0) {
@@ -198,7 +217,7 @@ DelayingReadSource::DelayingReadSource(std::shared_ptr<ReadSource> inner, ReadDe
   if (!state->inner || delay.latency.count() < 0 || delay.latency > std::chrono::hours(24)) {
     throw std::invalid_argument("invalid delaying source options");
   }
-  pool = std::make_shared<ReadIOPool>(delay.concurrency, delay.queuedOps);
+  pool = std::make_shared<ReadIOPool>(delay.concurrency);
 }
 
 DelayingReadSource::~DelayingReadSource() = default;
@@ -245,7 +264,7 @@ void DelayingReadSource::read(std::span<const ReadOp> ops, ReadDone done) noexce
           --state->active;
         }
         (*completion)(i, failure);
-      })) throw std::system_error(EAGAIN, std::generic_category(), "delaying source queue is full");
+      }, &op)) throw std::system_error(ECANCELED, std::generic_category(), "delaying source is stopping");
       continue;
     } catch (...) { error = std::current_exception(); }
     (*completion)(i, error);

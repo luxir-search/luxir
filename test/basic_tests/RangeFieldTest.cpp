@@ -581,8 +581,8 @@ TEST_F(RangeFieldTest, matchBoostMultiMatchAndParsers) {
     for (auto query : {
       fmt::format(R"({{"match":{{"field":"{}","val":17}}}})", field),
       fmt::format(R"({{"expr":"{}:17"}})", field),
-      fmt::format(R"({{"simple_query":{{"q":"{}:17","fields":["id"]}}}})", field),
-      fmt::format(R"({{"simple_query":{{"q":"{}:\"17\"","fields":["id"]}}}})", field)}) {
+      fmt::format(R"({{"simple_query":{{"q":"{}:17","fields":["id"],"qualifiers":["*"]}}}})", field),
+      fmt::format(R"({{"simple_query":{{"q":"{}:\"17\"","fields":["id"],"qualifiers":["*"]}}}})", field)}) {
       EXPECT_EQ((Ids{"a", "b"}), ids(query));
     }
   }

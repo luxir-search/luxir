@@ -1,10 +1,15 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <optional>
 #include <pthread.h>
 #include <semaphore>
@@ -15,12 +20,18 @@
 #include "luxir/BuildInfo.h"
 #include "luxir/KernelInfo.h"
 #include "luxir/server/Promotion.h"
+#include "luxir/util/CrashHandler.h"
+#include "luxir/util/InflightRegistry.h"
 #include "luxir/util/ProcessAllocator.h"
+#include "luxir/util/SystemdNotify.h"
 #include "luxir/util/luxir_util.h"
 #include "luxir/util/thread.h"
 #include "luxir/server/GRPCServer.h"
 #include "luxir/server/HttpServer.h"
+#include "luxir/server/NodeSummary.h"
 #include "luxir/server/ReplicationFollower.h"
+#include "luxir/server/Tls.h"
+#include "luxir/util/Fips.h"
 #include "luxir/LuxirConfig.h"
 #include <CLI/CLI.hpp>
 
@@ -42,7 +53,7 @@ sigset_t shutdownSignals() {
 // blocked in every thread (see luxir_main), so only sigwait here sees them.
 // The first signal releases `stop`; a second one while draining force-exits.
 class SignalWatcher {
-  std::binary_semaphore& stop;
+  std::counting_semaphore<8>& stop;
   std::atomic<bool> done{false};
   std::thread thread;
 
@@ -60,12 +71,14 @@ class SignalWatcher {
       }
       LOG_INFO("Received {}; shutting down", strsignal(sig));
       stopping = true;
+      // A process killed or forced out before the drain ends reports why.
+      InflightRegistry::recordFatalSignal(sig);
       stop.release();
     }
   }
 
 public:
-  explicit SignalWatcher(std::binary_semaphore& stop) : stop(stop), thread([this] { run(); }) {}
+  explicit SignalWatcher(std::counting_semaphore<8>& stop) : stop(stop), thread([this] { run(); }) {}
 
   ~SignalWatcher() {
     done.store(true, std::memory_order_release);
@@ -74,10 +87,74 @@ public:
   }
 };
 
+// Keeps systemd's watchdog (WatchdogSec) fed while Luxir is healthy.  Until
+// probe() names the HTTP port it pings unconditionally (startup); after that a
+// ping needs GET /health to answer, which proves the accept thread, an I/O
+// shard and routing are alive, not just this thread.  Without a success for
+// the whole timeout systemd aborts Luxir (a core shows where it hung) and
+// restarts it.  Attempts run every quarter of the timeout, each bounded by a
+// quarter, so a slow but live server still gets a ping in.
+class ServiceWatchdog {
+  std::chrono::microseconds timeout;
+  std::mutex mu;
+  std::condition_variable cv;
+  std::string host;
+  int port = 0;
+  bool tls = false;
+  bool done = false;
+  std::thread thread;
+
+  void run() {
+    nameThisThread("luxir_watchdog");
+    auto period = (std::max)(std::chrono::duration_cast<std::chrono::milliseconds>(timeout / 4),
+                             std::chrono::milliseconds(1));
+    bool failing = false;
+    std::unique_lock lock(mu);
+    while (!cv.wait_for(lock, period, [this] { return done; })) {
+      int p = port;
+      std::string h = host;
+      bool secure = tls;
+      lock.unlock();
+      if (p == 0 || systemd::probeHealth(h, p, secure, period)) {
+        systemd::notify("WATCHDOG=1");
+        if (failing) LOG_INFO("Watchdog: GET /health answers again");
+        failing = false;
+      } else if (!failing) {
+        LOG_WARN("Watchdog: GET /health on port {} failed; systemd aborts Luxir after {} ms "
+                 "without an answer", p, (long long)(timeout.count() / 1000));
+        failing = true;
+      }
+      lock.lock();
+    }
+  }
+
+public:
+  explicit ServiceWatchdog(std::chrono::microseconds timeout)
+      : timeout(timeout), thread([this] { run(); }) {
+    LOG_INFO("systemd watchdog: {} ms", (long long)(timeout.count() / 1000));
+  }
+
+  void probe(std::string bindHost, int httpPort, bool overTls) {
+    std::lock_guard lock(mu);
+    host = std::move(bindHost);
+    port = httpPort;
+    tls = overTls;
+  }
+
+  ~ServiceWatchdog() {
+    {
+      std::lock_guard lock(mu);
+      done = true;
+    }
+    cv.notify_all();
+    thread.join();
+  }
+};
+
 } // namespace
 
 int luxir_main(int argc, char** argv, void (*addPlugins)(PluginRegistry&)) {
-  spdlog::set_pattern("%L %H:%M:%S.%f T%t %s:%# %v");
+  logs::setFormat("text");  // until config.apply() sets the configured one
 
   CLI::App app{"Luxir search engine"};
   const auto& build = buildInfo();
@@ -90,12 +167,16 @@ int luxir_main(int argc, char** argv, void (*addPlugins)(PluginRegistry&)) {
   pull->add_option("dir", config.store.data_dir, "Destination data directory")->required();
   auto* promote = app.add_subcommand("promote", "Make a stopped follower data directory an independent writer");
   promote->add_option("dir", config.store.data_dir, "Follower data directory")->required();
+  bool noCrashHandler = false;
+  app.add_flag("--no-crash-handler", noCrashHandler,
+      "Do not report fatal signals and std::terminate on stderr (for debuggers); the process still dumps core");
 
   try {
     app.parse(argc, argv);
   } catch (const CLI::ParseError &e) {
     return app.exit(e);
   }
+  if (!noCrashHandler) installCrashHandler();
   if (*pull) {
     if (config.replication.source.empty() || config.store.data_dir.empty()) {
       std::cerr << "pull requires nonempty source and directory arguments\n";
@@ -128,6 +209,20 @@ int luxir_main(int argc, char** argv, void (*addPlugins)(PluginRegistry&)) {
     LOG_ERROR("Invalid configuration: {}", e.what());
     return 1;
   }
+
+  // Before anything uses OpenSSL, so every TLS context and digest that follows
+  // is bound to the FIPS provider.
+  if (config.fips.enabled) {
+    try {
+      LOG_INFO("FIPS mode: {}", enableFips(config.fips));
+    } catch (const std::exception &e) {
+      LOG_ERROR("FIPS mode failed: {}", e.what());
+      return 1;
+    }
+  }
+  // gRPC takes its TLS 1.2 cipher list from the environment, read once when
+  // the library initializes; keep it to the same list the HTTP listeners use.
+  if (config.server.tls.enabled()) setenv("GRPC_SSL_CIPHER_SUITES", config.server.tls.ciphers.c_str(), 0);
 
   try {
     initPlugins(addPlugins);
@@ -165,35 +260,98 @@ int luxir_main(int argc, char** argv, void (*addPlugins)(PluginRegistry&)) {
            config.max_ram_mb, config.index.max_ram_mb, config.index.max_inverter_ram_mb,
            systemRamBytes() / (1024 * 1024));
 
-  LOG_INFO("Logging: compile-time={}, runtime={}",
+  LOG_INFO("Logging: compile-time={}, runtime={}, format={}, slow-search-ms={}, slow-index-ms={}, "
+           "slow-storage-ms={}, rate-limit-ms={}, summary-interval-s={}",
            spdlog::level::to_string_view((spdlog::level::level_enum)SPDLOG_ACTIVE_LEVEL),
-           spdlog::level::to_string_view(spdlog::get_level()));
+           spdlog::level::to_string_view(spdlog::get_level()), config.log.format, config.log.slow_search_ms,
+           config.log.slow_index_ms, config.log.slow_storage_ms, config.log.rate_limit_ms,
+           config.log.summary_interval_s);
 
   bool started = false;
   try {
     // Released by the first SIGTERM/SIGINT, or when gRPC run() returns early.
-    std::binary_semaphore stop{0};
+    // Counting: every gRPC server thread releases it when its run() returns.
+    std::counting_semaphore<8> stop{0};
+    // Under systemd's WatchdogSec the watchdog runs from the first moment
+    // (startup is bounded by TimeoutStartSec instead of a health check).
+    std::optional<ServiceWatchdog> watchdog;
+    if (auto timeout = systemd::watchdogTimeout(); timeout.count() > 0) watchdog.emplace(timeout);
     LuxirNode node{config};
+    // Destroyed (and joined) before the node it reads.
+    std::optional<NodeSummary> summary;
+    if (config.log.summary_interval_s > 0) summary.emplace(node, std::chrono::seconds(config.log.summary_interval_s));
 
-    // The HTTP/JSON server runs on its own connection-I/O shards and accept
-    // thread; start it (non-blocking) before gRPC.
-    std::optional<HttpServer> httpServer;
-    if (config.server.http.enabled) {
-      httpServer.emplace(node, config.server.http.resolveThreads(), config.server.http.port);
-      httpServer->start();
+    // Data and admin listeners per protocol, or one combined listener each.
+    const auto& srv = config.server;
+    bool split = !srv.admin.combined;
+    ListenerRole dataRole = split ? ListenerRole::DATA : ListenerRole::ALL;
+    if (split && srv.host != srv.admin.host) {
+      LOG_INFO("Admin listeners bind {}, data listeners bind {}", srv.admin.host, srv.host);
+    }
+    if (srv.host != "127.0.0.1" && srv.host != "::1" && !srv.tls.enabled()) {
+      LOG_WARN("Data listeners bind {} without TLS (--tls.cert); traffic is plaintext", srv.host);
+    }
+    if (!split && srv.host != "127.0.0.1" && srv.host != "::1") {
+      LOG_WARN("--server.admin.combined serves collection deletes and index files on {}, which has no authentication",
+               srv.host);
     }
 
-    GRPCServer server(node, config.server.grpc.resolveThreads(), config.server.grpc.port);
+    // The HTTP/JSON servers run on their own connection-I/O shards and accept
+    // threads; start them (non-blocking) before gRPC.
+    std::optional<HttpServer> httpServer;
+    std::optional<HttpServer> adminHttpServer;
+    if (srv.http.enabled) {
+      httpServer.emplace(node, srv.http.resolveThreads(), srv.http.port);
+      httpServer->listen(srv.host, dataRole);
+      if (srv.tls.enabled()) httpServer->listenTls(srv.tls);
+      httpServer->start();
+      if (split) {
+        adminHttpServer.emplace(node, 1, srv.admin.http_port);
+        adminHttpServer->listen(srv.admin.host, ListenerRole::ADMIN);
+        if (srv.tls.enabled()) adminHttpServer->listenTls(srv.tls);
+        adminHttpServer->start();
+      }
+    }
+
+    GRPCServer server(node, srv.grpc.resolveThreads(), srv.grpc.port);
+    server.listen(srv.host, dataRole, srv.tls);
+    std::optional<GRPCServer> adminServer;
+    if (split) {
+      adminServer.emplace(node, 1, srv.admin.grpc_port);
+      adminServer->listen(srv.admin.host, ListenerRole::ADMIN, srv.tls);
+    }
     // Declared after the servers so it is joined before they are destroyed.
     SignalWatcher signals{stop};
     std::thread grpcThread([&] { server.run(); stop.release(); });
-    started = server.waitForStart();
-    if (started) stop.acquire();
+    std::thread adminThread;
+    if (adminServer) {
+      try {
+        adminThread = std::thread([&] { adminServer->run(); stop.release(); });
+      } catch (...) {
+        server.shutdown();
+        grpcThread.join();
+        throw;
+      }
+    }
+    started = server.waitForStart() && (!adminServer || adminServer->waitForStart());
+    if (started) {
+      systemd::notify("READY=1");
+      if (watchdog && httpServer) watchdog->probe(srv.host, httpServer->getPort(), srv.tls.enabled());
+      stop.acquire();
+      systemd::notify("STOPPING=1");
+    }
+    // Load balancers take the node out of rotation (GET /ready) while it
+    // drains. systemd does not enforce the watchdog while the unit stops.
+    node.beginDrain();
+    watchdog.reset();
 
     // Drain: stop accepting, let in-flight requests finish, then join threads.
     server.shutdown();
+    if (adminServer) adminServer->shutdown();
     grpcThread.join();
+    if (adminThread.joinable()) adminThread.join();
     if (httpServer) httpServer->shutdown();
+    if (adminHttpServer) adminHttpServer->shutdown();
   } catch (const std::exception &e) {
     LOG_ERROR("Startup failed: {}", e.what());
     return 1;

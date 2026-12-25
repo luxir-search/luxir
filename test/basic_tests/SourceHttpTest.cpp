@@ -73,13 +73,13 @@ TEST_F(SourceHttpTest, keepsTheBytesOfBufferedNdjsonAndInlineDocs) {
   post("/collections/src_capture/_update?commit=true", std::string(R"({"docs":[ )") + kOdd + R"(, {"id":"b","title_t":"hello  world"}]})");
   post("/collections/src_capture/_update?commit=true",
        "{\"id\":\"c\",\"k_is\": [1, 2]}\n"
-       R"({"_update_":{"docs":[{"id":"d", "y_i":2, "x_i":1}]}})" "\n",
+       R"({"_update_":{"docs":[{"id":"d", "y_i":2, "x_i":1, "f_f":1.50}]}})" "\n",
        "application/x-ndjson");
   auto lines = exportSources("src_capture");
   EXPECT_EQ(R"({"id":"a","n_i":"0042","z_i":1,"b_i":2,"b_i":3})" "\n"
             R"({"id":"b","title_t":"hello  world"})" "\n"
             R"({"id":"c","k_is":[1,2]})" "\n"
-            R"({"id":"d","y_i":2,"x_i":1})" "\n", lines);
+            R"({"id":"d","y_i":2,"x_i":1,"f_f":1.50})" "\n", lines);
   // The projection splices the same bytes into the response, unquoted.
   auto projected = post("/collections/src_capture/_search?format=docs",
                         R"({"query":{"match":{"id":"a"}},"fields":["_source"]})");
@@ -217,13 +217,6 @@ TEST_F(SourceHttpTest, sourceBackedStoredValuesStillValidate) {
   EXPECT_EQ("", post("/collections/src_validation/_search?format=docs", R"({"query":{"all":true},"fields":["id"]})"));
 }
 
-TEST_F(SourceHttpTest, exportIncludesEveryLiveDocumentWithADuplicateId) {
-  createWithSource("src_dups");
-  post("/collections/src_dups/_update?commit=true", R"({"allow_dups":true,"docs":[{"id":"same","n_i":1}]})");
-  post("/collections/src_dups/_update?commit=true", R"({"allow_dups":true,"docs":[{"id":"same","n_i":2}]})");
-  EXPECT_EQ(R"({"id":"same","n_i":1})" "\n" R"({"id":"same","n_i":2})" "\n", exportSources("src_dups"));
-}
-
 TEST_F(SourceHttpTest, sourceParamIsValidated) {
   createWithSource("src_param");
   post("/collections/src_param/_update?commit=true", R"({"docs":[{"id":"1"}]})");
@@ -328,7 +321,7 @@ TEST_F(SourceNodeTest, newSourceIsRequiredForFirstCommit) {
   {
     auto unlisten = scope_guard([] { Signal::unlisten("commitDataSync"); });
     auto failed = post(server, "/collections/fresh/_update?commit=true", R"({"docs":[{"id":"a"}]})");
-    EXPECT_NE(std::string::npos, failed.find("FSDirectory::sync")) << failed;
+    EXPECT_NE(std::string::npos, failed.find("internal error (ref")) << failed;
   }
   ASSERT_FALSE(source.empty());
   std::filesystem::rename(quarantined, source);

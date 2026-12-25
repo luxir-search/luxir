@@ -8,12 +8,15 @@
 #include <memory_resource>
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <string>
 
 #include "luxir/index/UpdateMessage.h"
 #include "CommitWaits.h"
+#include "UpdateAdmission.h"
 #include "luxir/api/build.h"
 #include "luxir/util/Clock.h"
+#include "luxir/util/InflightRegistry.h"
 
 namespace luxir {
 
@@ -31,8 +34,9 @@ private:
   std::unique_ptr<ResponseProto> ownedResponse;
   ResponseProto* response = nullptr;
   // The response is NON-OWNING; its message data (request_id, error strings, ids) and the
-  // variable-count errors/ids arrays are backed by this monotonic arena. Update processing
-  // for one message is single-threaded, so a plain monotonic resource suffices.
+  // variable-count errors/ids arrays are backed by this monotonic arena. Only the thread
+  // handling the message writes it (a split message's chunks buffer their outcomes and
+  // merge them afterwards), so a plain monotonic resource suffices.
   std::unique_ptr<std::pmr::monotonic_buffer_resource> mr_ = std::make_unique<std::pmr::monotonic_buffer_resource>();
   luxir::api::build::SpanBuilder<DocError> errors_{*mr_};
   luxir::api::build::SpanBuilder<std::string_view> ids_{*mr_};
@@ -51,6 +55,7 @@ public:
   void clearIds() { ids_.clear(); }
 
   const RequestProto* req;  // The request object may become unavailable after the callback is called
+  bool addsDocuments() const override { return req != nullptr && !req->docs.empty(); }
   // The bytes each of req->docs arrived as (JSON), when the transport kept them
   // for a collection that stores its source; empty otherwise, or when the count
   // does not match. They must outlive handle().
@@ -58,23 +63,38 @@ public:
   // The collection the transport resolved and submitted to; replica waits
   // target it rather than re-resolving req->collection.
   CollectionId target;
+  // The update's slot in the node's in-flight table, from admission until
+  // takeCompletion() (or the message's destruction).
+  InflightRegistry::Entry inflight;
+  // Called with the target's writer just before submission.
+  virtual void prepare(IndexWriter&) {}
+  // The clock NOW-relative date values resolve against; the current time
+  // unless the caller supplies one.
   const int64_t dateMathNowEpochMillis;
-  explicit ProtoUpdateMessage(const RequestProto* req)
-    : req(req), dateMathNowEpochMillis(currentEpochMillis()) {
+  // The transport's node-wide admission slot (UpdateAdmission).  It goes
+  // with the message, so whichever path ends it - done(), or deleting it
+  // after a failed submission - releases the slot exactly once.
+  UpdateAdmission::Ticket admission;
+  // The transport has already partitioned a record stream into update messages.
+  bool preBatched : 1 = false;
+  explicit ProtoUpdateMessage(const RequestProto* req,
+                              std::optional<int64_t> forcedDateMathNowEpochMillis = std::nullopt)
+    : req(req), dateMathNowEpochMillis(forcedDateMathNowEpochMillis.value_or(currentEpochMillis())) {
+    fromRequest = true;
+    result.context = {"update", {}, req->collection, req->request_id};
     if (req->commit.has_value()) {
       commit = COMMIT;
       const auto& params = *req->commit;
       commit_within_ms = (int64_t)std::min<uint64_t>(
           params.commit_within_ms, (uint64_t)std::numeric_limits<int64_t>::max());
-      if (params.wait_for_replicas.has_value()) {
-        ReplicationSource::validate(*params.wait_for_replicas);
-        commit_within_ms = 0;
-      }
+      if (params.wait_for_replicas) ReplicationSource::validate(*params.wait_for_replicas);
+      if (params.wait_for_replicas || params.wait_for_bucket) commit_within_ms = 0;
       waitForMerges = params.wait_for_merges;
       constexpr uint32_t maxInt32 = (uint32_t)std::numeric_limits<int32_t>::max();
       maxSegments = params.max_segments > maxInt32
                       ? std::numeric_limits<int32_t>::max()
                       : (int32_t)params.max_segments;
+      respectMergeCaps = params.respect_merge_caps;
       buildAuxIndexes.reserve(params.build_aux_indexes.size());
       for (const auto& name : params.build_aux_indexes) {
         buildAuxIndexes.emplace_back(name);
@@ -100,6 +120,7 @@ public:
   ResponseProto* finishResponse() {
     auto* rsp = getResponse();
     rsp->update_version = updateVersion;
+    rsp->writer_epoch = writerEpoch;
     if (resultingCommit) rsp->commit = api::build::arenaStr(*mr_, resultingCommit->token());
     if (result.errored()) {
       rsp->status = ResponseStatus::ERROR;
@@ -125,15 +146,19 @@ public:
   bool metricFailed() const { return response && response->status == ResponseStatus::ERROR; }
 
   // This owns only response data and a copied wait specification. The transport
-  // releases its request and message before starting the replica wait.
+  // releases its request and message before starting publication waits.
   struct Completion : std::enable_shared_from_this<Completion> {
     std::unique_ptr<std::pmr::monotonic_buffer_resource> arena;
     ResponseProto response;
     std::optional<CommitId> commit;
-    std::optional<CommitWaits::ReplicaWait> wait;
+    std::optional<CommitWaits::Publication> wait;
     void await(LuxirNode& node, std::function<void(std::shared_ptr<Completion>)> delivery, std::stop_token stop = {});
   };
   std::shared_ptr<Completion> takeCompletion(LuxirNode& node);
+
+  // Claims the update's in-flight slot. Call once target is set, before
+  // submitting the message to its writer.
+  void track(LuxirNode& node, InflightTransport transport);
 
   // For now, we will allow the handler to obtain/release an inverter.  We could also optionally pass it
   // as a param in the future if obtain/release becomes more complex.

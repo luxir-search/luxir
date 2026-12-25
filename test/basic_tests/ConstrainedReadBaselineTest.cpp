@@ -7,6 +7,7 @@
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/search/FilterCache.h"
 #include "luxir/util/random.h"
+#include "test/CacheTestUtils.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
@@ -32,7 +33,7 @@ protected:
   std::shared_ptr<StrictStorageCounters> counters() {
     auto previous = std::exchange(StrictStorageCounters::productionEngine, GetParam());
     auto restore = scope_guard([&] { StrictStorageCounters::productionEngine = previous; });
-    return std::make_shared<StrictStorageCounters>(4096);
+    return std::make_shared<StrictStorageCounters>(minCacheChunk());
   }
 
   template<class Check>
@@ -111,7 +112,7 @@ Asks siblingAsks(IndexReader& direct, int firstDead, bool positioned) {
     auto& postings = segment.postingsReader();
     auto& core = postings.core();
     auto& field = *postings.fieldInfo(body);
-    EXPECT_EQ(field_parts::NormsMode::SPARSE, field.norms()->mode);
+    EXPECT_EQ(field_parts::NormsMode::CONSTANT, field.norms()->mode);
     addAsk(expected, core, field.normsValues(segment.maxDoc()), PartKind::NORMS);
     addAsk(expected, core, field.docsBitmap(), PartKind::DOCS_BITMAP);
     MemPool pool;
@@ -270,8 +271,7 @@ TEST_P(ConstrainedReadBaselineTest, RareAndSkipsDeadSiblingDocsAndSparseNorms) {
   });
 }
 
-TEST_P(ConstrainedReadBaselineTest, LiveDisjunctionStillAsksForDeadPhraseStreams) {
-  constexpr size_t deadPhraseAsks = 6;
+TEST_P(ConstrainedReadBaselineTest, LiveDisjunctionOmitsDeadPhraseStreams) {
   siblings(1, false, true);
   readers([&](auto direct, auto cached, auto& counts) {
     auto search = [&](auto reader) {
@@ -283,12 +283,12 @@ TEST_P(ConstrainedReadBaselineTest, LiveDisjunctionStillAsksForDeadPhraseStreams
     auto control = search(direct);
     control->execute(-2);
     auto req = search(cached);
-    auto expected = siblingAsks(*direct, 0, true);
+    auto deadOnly = siblingAsks(*direct, 0, true);
+    ASSERT_EQ(6u, deadOnly.size());
     auto actual = deadAsks(*req, counts, *cached, 0);
     Asks phraseAsks;
-    std::ranges::set_intersection(actual, expected, std::inserter(phraseAsks, phraseAsks.end()));
-    EXPECT_EQ(deadPhraseAsks, phraseAsks.size());
-    EXPECT_EQ(expected, phraseAsks);
+    std::ranges::set_intersection(actual, deadOnly, std::inserter(phraseAsks, phraseAsks.end()));
+    EXPECT_TRUE(phraseAsks.empty()) << testing::PrintToString(phraseAsks);
     compareAnswer(*req, *control, "q", 4);
     checkStats(*req, body, witness, 0, 0);
     checkStats(*req, body, first, 128, 256);
@@ -549,7 +549,7 @@ TEST_P(ConstrainedReadBaselineTest, SmallPageReadsHitChunksAndOrdinalPoints) {
     auto& postings = direct->segments().front().postingsReader();
     const auto& idField = *postings.fieldInfo("id");
     auto id = idField.ordColumn()->values();
-    uint64_t width = std::bit_width((uint64_t)idField.indexedTotals().numTerms);
+    uint64_t width = OrdColumnFormat::directWidth(idField.indexedTotals().numTerms, 1);  // Every doc has an id.
     auto* field = postings.fieldInfo(Postings::STORED_DEFAULT_RESOURCE);
     auto stored = field->stored()->chunks();
     StoredFieldsReader oracle(postings, *field);

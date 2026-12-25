@@ -5,8 +5,28 @@ set -euo pipefail
 
 repo_dir=$(cd "$(dirname "$0")/.." && pwd)
 engine=${CONTAINER_ENGINE:-docker}
-image=${LUXIR_DEV_IMAGE:-luxir-dev:jammy-gcc16}
+# The default image is named by the dependency key (tools/benchmarks/deps-key.py),
+# so a change to the dependency recipe selects a new image instead of running a
+# stale one. The Dependency image workflow publishes it; build-image builds it.
+image=${LUXIR_DEV_IMAGE:-}
+if [[ -z $image ]]; then
+  case "$(uname -m)" in
+    x86_64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;;
+    *) echo "No development image for $(uname -m)" >&2; exit 2 ;;
+  esac
+  registry=${LUXIR_DEV_REGISTRY:-ghcr.io/luxir-search/luxir-dev}
+  image="${registry,,}:$(python3 "$repo_dir/tools/benchmarks/deps-key.py" "$repo_dir")-$arch"
+  if [[ ${1:-} != build-image && ${1:-} != --help ]] &&
+     ! "$engine" image inspect "$image" > /dev/null 2>&1 && ! "$engine" pull "$image" >&2; then
+    echo "No image $image for this dependency recipe; build it with tools/dev-container build-image" >&2
+    exit 1
+  fi
+fi
 
+if [[ ${1:-} == image ]]; then
+  echo "$image"
+  exit 0
+fi
 if [[ ${1:-} == build-image ]]; then
   shift
   exec "$engine" build -f "$repo_dir/.devcontainer/Dockerfile" -t "$image" "$@" "$repo_dir"
@@ -14,11 +34,15 @@ fi
 if [[ ${1:-} == --help ]]; then
   cat <<'HELP'
 Usage: tools/dev-container build-image [docker build options]
+       tools/dev-container image
        tools/dev-container [command [arguments...]]
 
 Without a command, opens a shell. Source and build outputs stay in this checkout.
-Use container-debug, container-release, or container-asan CMake presets.
-Set CONTAINER_ENGINE, LUXIR_DEV_IMAGE, or Docker's standard DOCKER_CONTEXT to override defaults.
+Use container-debug, container-release, container-asan, or container-ubsan CMake presets.
+The image is LUXIR_DEV_REGISTRY (default ghcr.io/luxir-search/luxir-dev) tagged with
+this checkout's dependency key and architecture, pulled when missing; build-image
+builds it locally instead, and image prints its name. Set LUXIR_DEV_IMAGE to use
+another image, or CONTAINER_ENGINE or Docker's DOCKER_CONTEXT to override defaults.
 HELP
   exit 0
 fi

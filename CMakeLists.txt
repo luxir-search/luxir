@@ -24,8 +24,11 @@ if(DEFINED LUXIR_NATIVE_DEPS AND NOT DEFINED VCPKG_TARGET_TRIPLET)
   elseif(LUXIR_NATIVE_DEPS STREQUAL "native-asan")
     set(_luxir_host_triplet ${_luxir_triplet}-host)
     string(APPEND _luxir_triplet -asan)
+  elseif(LUXIR_NATIVE_DEPS STREQUAL "clang-asan")
+    set(_luxir_host_triplet ${_luxir_triplet}-host)
+    set(_luxir_triplet x64-linux-luxir-clang-asan)
   else()
-    message(FATAL_ERROR "LUXIR_NATIVE_DEPS must be native or native-asan")
+    message(FATAL_ERROR "LUXIR_NATIVE_DEPS must be native, native-asan or clang-asan")
   endif()
   set(VCPKG_TARGET_TRIPLET ${_luxir_triplet} CACHE STRING "")
   set(VCPKG_HOST_TRIPLET ${_luxir_host_triplet} CACHE STRING "")
@@ -84,7 +87,39 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   # bytes would occur. Index-data hot paths that keep one opt out with
   # LUXIR_NO_STACK_PROTECTOR.
   add_compile_options(-fstack-protector)
+  # Hand the assembly to the assembler through a pipe instead of a temporary
+  # file. A test TU with full debug info emits about 40 MB of assembly text, so
+  # a clean build otherwise writes and rereads some 20 GB under /tmp.
+  add_compile_options(-pipe)
 endif()
+
+# Debug info for tests and generated code. Test TUs instantiate the engine's
+# templates, and with full -g their debug info was over 90% of a 3.2 GB
+# luxir_test that every link rewrote: a debug build held 8.6 GB of objects and
+# linking luxir_test took 15.8 GB of memory. Line tables (-g1) cut the objects
+# to 3.4 GB and the link to 9 GB, trim a test TU's peak memory by a fifth, and
+# keep functions, inlined frames, and source lines, which backtraces and
+# breakpoints need. Turn this on to inspect a test's local variables in a debugger. Engine
+# code (luxir_lib) keeps the preset's level.
+option(LUXIR_FULL_TEST_DEBUG_INFO "Give tests and generated proto code the build type's full debug info" OFF)
+function(luxir_line_tables_only target)
+  if(LUXIR_FULL_TEST_DEBUG_INFO OR NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    return()
+  endif()
+  # A later -g level wins. Only configurations that carry debug info get it,
+  # Release included where a preset adds -g (container-release, macos-release).
+  set(_configs "")
+  foreach(_config IN ITEMS Debug RelWithDebInfo Release MinSizeRel)
+    string(TOUPPER "${_config}" _upper)
+    if(" ${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${_upper}} " MATCHES " -g(gdb)?[123]? ")
+      list(APPEND _configs "$<CONFIG:${_config}>")
+    endif()
+  endforeach()
+  if(_configs)
+    list(JOIN _configs "," _configs)
+    target_compile_options(${target} PRIVATE "$<$<OR:${_configs}>:-g1>")
+  endif()
+endfunction()
 
 # A program the build itself runs (code generator, dependency check) must run
 # on the build machine, which need not support a named LUXIR_CPU_TARGET tier:
@@ -158,38 +193,25 @@ option(LUXIR_PROBE_WRAPPER_TRIMS
 
 # Build acceleration
 # ---- Build parallelism: compile limit sized from this machine ----
-# hpp-proto template instantiation makes each heavy TU expensive to compile, so the build
-# tool's default -j (logical cores) can exhaust memory. tools/build-jobs sizes the limit
-# from physical cores and memory (cgroup limits included): at most one compile per core,
-# never above 16 (hyperthreads add little compile throughput). Measured peak RSS of the
-# heaviest single compile: 2.7G at -O0, 3.1G at -Og, 3.9G at -Og with ASan. Links need no
-# limit: mold links luxir_test in under 2s with about 1.4G of anonymous memory. Override
-# with -DLUXIR_COMPILE_JOBS=N. It is a cap, not a forced -j: a smaller -j still wins.
-if(NOT DEFINED LUXIR_COMPILE_JOBS)
-  if(_luxir_sanitizer)
-    set(_luxir_compile_mb 4000)
-  else()
-    set(_luxir_compile_mb 3000)
-  endif()
-  execute_process(COMMAND "${CMAKE_SOURCE_DIR}/tools/build-jobs" ${_luxir_compile_mb}
-                  OUTPUT_VARIABLE LUXIR_COMPILE_JOBS OUTPUT_STRIP_TRAILING_WHITESPACE
-                  RESULT_VARIABLE _luxir_jobs_result ERROR_QUIET)
-  if(NOT _luxir_jobs_result EQUAL 0 OR NOT LUXIR_COMPILE_JOBS MATCHES "^[0-9]+$")
-    message(WARNING "tools/build-jobs failed; assuming 4 compile jobs")
-    set(LUXIR_COMPILE_JOBS 4)
-  endif()
-  if(LUXIR_COMPILE_JOBS GREATER 16)
-    set(LUXIR_COMPILE_JOBS 16)
-  endif()
+# Ninja caps concurrent compiles by CPU. The launcher also accounts for the
+# very different memory requirements of individual sources, across worktrees.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/tools/build-jobs")
+execute_process(COMMAND "${CMAKE_SOURCE_DIR}/tools/build-jobs" --limits
+                OUTPUT_VARIABLE _luxir_limits OUTPUT_STRIP_TRAILING_WHITESPACE
+                RESULT_VARIABLE _luxir_jobs_result)
+if(NOT _luxir_jobs_result EQUAL 0 OR NOT _luxir_limits MATCHES "^[0-9]+;[0-9]+$")
+  message(FATAL_ERROR "Could not determine CPU and memory limits with tools/build-jobs")
 endif()
-message(STATUS "Luxir compile-job cap: ${LUXIR_COMPILE_JOBS}")
+list(GET _luxir_limits 0 _luxir_cores)
+list(GET _luxir_limits 1 _luxir_memory_mb)
+if(NOT DEFINED LUXIR_COMPILE_JOBS)
+  set(LUXIR_COMPILE_JOBS "${_luxir_cores}")
+elseif(NOT LUXIR_COMPILE_JOBS MATCHES "^[1-9][0-9]*$")
+  message(FATAL_ERROR "LUXIR_COMPILE_JOBS must be a positive integer")
+endif()
 set_property(GLOBAL PROPERTY JOB_POOLS luxir_compile=${LUXIR_COMPILE_JOBS})
 set(CMAKE_JOB_POOL_COMPILE luxir_compile)
 
-# The Ninja pool only sees this build. Compiles also hold one of LUXIR_COMPILE_JOBS
-# machine-wide lock files (tools/build-slot), so concurrent builds from other worktrees,
-# presets, or the development container share the limit instead of each assuming the
-# whole machine. Set LUXIR_BUILD_SLOT_DIR to an empty string to limit this build alone.
 if(DEFINED ENV{LUXIR_CACHE_DIR})
   set(_luxir_cache_dir "$ENV{LUXIR_CACHE_DIR}")
 elseif(DEFINED ENV{XDG_CACHE_HOME})
@@ -198,15 +220,15 @@ else()
   set(_luxir_cache_dir "$ENV{HOME}/.cache/luxir")
 endif()
 set(LUXIR_BUILD_SLOT_DIR "${_luxir_cache_dir}/build-slots" CACHE PATH
-    "Directory of machine-wide build slot locks shared by concurrent builds; empty disables")
-find_program(LUXIR_FLOCK flock)
-set(_luxir_compile_launcher "")
-if(LUXIR_BUILD_SLOT_DIR AND LUXIR_FLOCK)
-  file(MAKE_DIRECTORY "${LUXIR_BUILD_SLOT_DIR}")
-  set(_luxir_compile_launcher
-      "${CMAKE_SOURCE_DIR}/tools/build-slot;${LUXIR_BUILD_SLOT_DIR}/compile;${LUXIR_COMPILE_JOBS}")
-  message(STATUS "Luxir: build slots shared through ${LUXIR_BUILD_SLOT_DIR}")
+    "Shared compiler lock directory. Empty limits this build independently.")
+set(_luxir_slots "${LUXIR_BUILD_SLOT_DIR}")
+if(NOT _luxir_slots)
+  set(_luxir_slots "${CMAKE_BINARY_DIR}/CMakeFiles/build-slots")
 endif()
+file(MAKE_DIRECTORY "${_luxir_slots}")
+message(STATUS "Luxir: ${LUXIR_COMPILE_JOBS} compile jobs, ${_luxir_memory_mb} MiB RAM, locks in ${_luxir_slots}")
+set(_luxir_compile_launcher "${CMAKE_SOURCE_DIR}/tools/build-slot" "${_luxir_slots}"
+    "${LUXIR_COMPILE_JOBS}" "${_luxir_memory_mb}")
 
 # ccache: transparent compiler cache. No-op if ccache is not installed.
 # pch_defines,time_macros sloppiness is required to get cache hits on TUs that
@@ -220,10 +242,11 @@ endif()
 # build directory as configured (Ninja runs every compile there, and ccache ignores a PWD
 # naming another directory), so the prefix map still applies to a checkout reached through
 # a symlink. Relative paths only match between checkouts when the build directory is
-# physically inside its checkout. It is off by default because compiler diagnostics and
-# __FILE__ then name sources relative to the build directory, and debuggers resolve
-# sources from the checkout root.
-option(LUXIR_CCACHE_RELATIVE_PATHS "Use checkout-relative paths so ccache shares objects across checkouts" OFF)
+# physically inside its checkout. It is on by default because worktrees (one per agent
+# or task) otherwise each recompile the whole tree. The costs: compiler diagnostics and
+# __FILE__ name sources relative to the build directory, and debuggers resolve sources
+# from the checkout root.
+option(LUXIR_CCACHE_RELATIVE_PATHS "Use checkout-relative paths so ccache shares objects across checkouts" ON)
 find_program(CCACHE_PROGRAM ccache)
 if(CCACHE_PROGRAM)
   list(APPEND _luxir_compile_launcher "${CMAKE_SOURCE_DIR}/tools/ccache-launch" CCACHE_SLOPPINESS=pch_defines,time_macros)
@@ -326,13 +349,15 @@ include_directories(./src)
 find_package(xxHash CONFIG REQUIRED)
 
 #from clion docs
-find_package(Boost CONFIG REQUIRED COMPONENTS core thread sort)
+find_package(Boost CONFIG REQUIRED COMPONENTS core thread sort intrusive)
 
 find_package(TBB CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
 find_package(CLI11 CONFIG REQUIRED)
 find_package(lz4 CONFIG REQUIRED)
 find_package(zstd CONFIG REQUIRED)
+find_package(CURL CONFIG REQUIRED)
+find_package(OpenSSL REQUIRED)
 # JSON (both the proto-JSON dialect and the HTTP envelope) is glaze, which comes in
 # via luxir_proto_concrete. Boost.Beast/Asio (the HTTP transport) are header-only and
 # come with the Boost include dir found above.
@@ -350,6 +375,9 @@ endif()
 # luxir_lib now that myproto is gone; they used to arrive transitively via myproto.
 find_package(Protobuf CONFIG REQUIRED)
 find_package(gRPC CONFIG REQUIRED)
+# TLS on the HTTP listeners and the replication client, and FIPS mode, use
+# OpenSSL directly (gRPC links the same static libssl/libcrypto).
+find_package(OpenSSL REQUIRED)
 find_package(absl CONFIG REQUIRED)
 if(LUXIR_JEMALLOC)
   # The vcpkg port installs a static archive and pkg-config metadata only.
@@ -405,13 +433,6 @@ add_library(fastpfor STATIC
   deps/FastPFOR/src/streamvbyte.c)
 target_include_directories(fastpfor PUBLIC deps/FastPFOR/headers)
 
-#Print out all env vars... useful while build system is in development
-get_cmake_property(_variableNames VARIABLES)
-list (SORT _variableNames)
-foreach (_variableName ${_variableNames})
-    message(STATUS "${_variableName}=${${_variableName}}")
-endforeach()
-
 # set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-omit-frame-pointer")   #for profiling release
 # sanitizer settings.. can leave this first one on while developing for linux
 #set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++2b -g -O1 -fno-omit-frame-pointer -fsanitize=address")
@@ -444,6 +465,8 @@ elseif (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
   #add_link_options("/nodefaultlib:msvcrt")
 endif()
 
+add_subdirectory(src/luxir/store/cache)
+
 # Include protobuf/grpc generated *.pb.h files
 include_directories("${CMAKE_CURRENT_BINARY_DIR}")
 
@@ -454,9 +477,11 @@ include_directories("${CMAKE_CURRENT_BINARY_DIR}")
 # (test/CMakeLists.txt has had this for the same reason.)
 file(GLOB_RECURSE Proj_SOURCES CONFIGURE_DEPENDS src/*.cpp src/*.h)
 list(FILTER Proj_SOURCES EXCLUDE REGEX .*/main.cpp)
+list(REMOVE_ITEM Proj_SOURCES ${LUXIR_CACHE_CORE_SOURCES})
 
 include(cmake/BuildInfo.cmake)
 add_library(luxir_lib STATIC ${Proj_SOURCES} "${CMAKE_CURRENT_BINARY_DIR}/BuildInfo.cpp")
+target_link_libraries(luxir_lib PRIVATE luxir_cache_core)
 target_compile_definitions(luxir_lib PUBLIC
   # oneTBB preview API for task_arena::leave_policy (LuxirNode). Global so
   # every translation unit, and the precompiled headers that include
@@ -474,6 +499,13 @@ target_compile_definitions(luxir_lib PUBLIC
 
 add_executable(luxir src/luxir/main.cpp)
 target_link_libraries(luxir PRIVATE luxir_lib)
+# The scorer's row and block kernels must round alike; it spells out its fused
+# operations instead (see RaBitQScorer.h). Precompiled headers are built
+# without this option.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  set_source_files_properties(src/luxir/query/RaBitQScorer.cpp PROPERTIES
+    COMPILE_OPTIONS "-ffp-contract=off" SKIP_PRECOMPILE_HEADERS ON)
+endif()
 # Declare the executable's baseline, without marking optional dependency kernels
 # as unconditional requirements. The loader can reject an unsupported CPU early.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
@@ -511,7 +543,34 @@ target_precompile_headers(luxir_lib PRIVATE
 # hpp luxir::proto is underway (big-bang). protos/ uses hpp_proto_generate().
 include(cmake/hpp_proto.cmake)
 
+# The validated OpenSSL FIPS provider (deps/ports/openssl-fips-provider), laid
+# out beside the binaries the way --fips looks for it by default:
+# bin/luxir, lib/ossl-modules/fips.so, and the same release's openssl program
+# for fipsinstall under tools/openssl-fips-provider.
+set(LUXIR_FIPS_MODULE "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/lib/ossl-modules/fips.so")
+set(LUXIR_FIPS_TOOLS "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/tools/openssl-fips-provider")
+# The staged files are real outputs of the copy: a target with a COMMAND always
+# runs, so a built tree would never be up to date (tools/package-release checks).
+if(EXISTS "${LUXIR_FIPS_MODULE}")
+  file(GLOB_RECURSE _luxir_fips_tools RELATIVE "${LUXIR_FIPS_TOOLS}" "${LUXIR_FIPS_TOOLS}/*")
+  set(_luxir_fips_inputs "${LUXIR_FIPS_MODULE}")
+  set(_luxir_fips_staged "${CMAKE_BINARY_DIR}/lib/ossl-modules/fips.so")
+  foreach(_luxir_fips_tool IN LISTS _luxir_fips_tools)
+    list(APPEND _luxir_fips_inputs "${LUXIR_FIPS_TOOLS}/${_luxir_fips_tool}")
+    list(APPEND _luxir_fips_staged "${CMAKE_BINARY_DIR}/tools/openssl-fips-provider/${_luxir_fips_tool}")
+  endforeach()
+  add_custom_command(OUTPUT ${_luxir_fips_staged}
+    COMMAND ${CMAKE_COMMAND} -E copy "${LUXIR_FIPS_MODULE}"
+            "${CMAKE_BINARY_DIR}/lib/ossl-modules/fips.so"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${LUXIR_FIPS_TOOLS}"
+            "${CMAKE_BINARY_DIR}/tools/openssl-fips-provider"
+    DEPENDS ${_luxir_fips_inputs}
+    COMMENT "Staging the OpenSSL FIPS provider")
+  add_custom_target(luxir_fips_module ALL DEPENDS ${_luxir_fips_staged})
+endif()
+
 add_subdirectory(protos)
+enable_testing()
 add_subdirectory(test)
 
 # Compiled-in plugins (docs/dev/plugins.md). LUXIR_PLUGIN_DIRS lists directories whose
@@ -566,6 +625,11 @@ set_property(SOURCE src/luxir/util/ProcessAllocator.cpp APPEND PROPERTY
     "LUXIR_SANITIZER_NAME=\"${_luxir_sanitizer}\"")
 
 target_link_libraries(luxir_lib PRIVATE TBB::tbb)
+# std::stacktrace (the crash handler's symbolized trace) lives in libstdc++exp,
+# a static archive, so it adds no runtime library.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_libraries(luxir_lib PUBLIC stdc++exp)
+endif()
 get_target_property(_luxir_tbb_type TBB::tbb TYPE)
 if(_luxir_tbb_type STREQUAL "STATIC_LIBRARY")
   # Preserve TBB's internal allocator when its weak references cannot dlopen
@@ -592,6 +656,7 @@ target_link_libraries(luxir_lib PRIVATE fastpfor)
 target_link_libraries(luxir_lib PUBLIC luxir_proto_concrete)
 target_link_libraries(luxir_lib PUBLIC protobuf::libprotobuf)
 target_link_libraries(luxir_lib PUBLIC gRPC::grpc++ gRPC::grpc++_reflection)
+target_link_libraries(luxir_lib PUBLIC OpenSSL::SSL OpenSSL::Crypto)
 # IANA zones decode from the system's compiled TZif files (DateTime.cpp).
 target_link_libraries(luxir_lib PRIVATE absl::time)
 # log.h is included by tests and other dependents; propagate spdlog's compiled
@@ -599,7 +664,7 @@ target_link_libraries(luxir_lib PRIVATE absl::time)
 target_link_libraries(luxir_lib PUBLIC spdlog::spdlog)
 target_link_libraries(luxir_lib PRIVATE CLI11::CLI11)
 target_link_libraries(luxir_lib PRIVATE lz4::lz4)
-target_link_libraries(luxir_lib PRIVATE zstd::libzstd)
+target_link_libraries(luxir_lib PRIVATE zstd::libzstd CURL::libcurl OpenSSL::Crypto Boost::intrusive)
 target_link_libraries(luxir_lib PRIVATE faiss)
 if(NOT APPLE)
   target_link_libraries(luxir_lib PRIVATE OpenBLAS::OpenBLAS)
@@ -615,6 +680,13 @@ target_link_libraries(luxir_lib PRIVATE uni_algo)
 # (cached per build dir, so a bench build dir sets it once). Targets the file
 # adds should be EXCLUDE_FROM_ALL and built by name, so enabling it costs an
 # ordinary build nothing.
+# Fuzz targets (fuzz/).  Every build gets the corpus replay runners
+# (bin/fuzz_*_replay), which need no fuzzing engine and run under any sanitizer
+# preset; LUXIR_FUZZ (the clang-fuzz preset) adds the libFuzzer binaries.
+option(LUXIR_FUZZ "Build libFuzzer targets (clang only)" OFF)
+
+add_subdirectory(fuzz)
+
 option(LUXIR_LOCAL_TARGETS "Include the untracked LocalTargets.cmake" OFF)
 if(LUXIR_LOCAL_TARGETS)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/LocalTargets.cmake")

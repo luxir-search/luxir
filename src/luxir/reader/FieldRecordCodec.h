@@ -27,7 +27,7 @@ namespace luxir {
 //   have options, a location and the predicted payload length when needed.
 //   Bytes columns have options, a values slice and optional end offsets.
 //   Points have a location, leaves length and leaf capacity.
-//   Norms have options and a location.
+//   Norms have a mode and a location, then the region size of a packed layout.
 //   Stored resources have chunk counts and maximum size, codec and chunk limits,
 //   location and three lengths, then first-doc and chunk-offset slices.
 //   The docs bitmap, end value ranks, owners and id filter are standalone slices.
@@ -82,17 +82,29 @@ struct FieldRecordHeader {
   field_parts::IndexedTotals indexedTotals;  // Zero for an unindexed field.
   field_parts::Bounds bounds;  // Value range for pruning, if available.
 
+  field_parts::ColumnKind columnKind() const noexcept {
+    return parts.has(FieldPart::COLUMN) ? field_parts::columnKind(type, flags) : field_parts::ColumnKind::NONE;
+  }
+
   bool operator==(const FieldRecordHeader&) const = default;
 };
 
 // Segments sharing a schema field must agree on the persisted type and its parameters.
-inline void requireCompatibleType(const auto& field, const auto& other) {
-  if (field.type != other.type || field.typeParameters != other.typeParameters) {
-    throw std::runtime_error(std::format(
+inline bool compatiblePersistedType(const auto& field, const auto& other) noexcept {
+  return field.type == other.type && field.typeParameters == other.typeParameters;
+}
+
+inline void requireCompatibleType(std::string_view name, const auto& field, const auto& other) {
+  if (!compatiblePersistedType(field, other)) {
+    throw RequestError(std::format(
         "Incompatible persisted types for field '{}': {} and {}",
-        std::string_view(field.name), FieldType::describeType(field.type, field.typeParameters),
+        name, FieldType::describeType(field.type, field.typeParameters),
         FieldType::describeType(other.type, other.typeParameters)));
   }
+}
+
+inline void requireCompatibleType(const auto& field, const auto& other) {
+  requireCompatibleType(std::string_view(field.name), field, other);
 }
 
 // Byte offset from the start of the decoded record to one part.
@@ -173,7 +185,7 @@ private:
   // The column part holds exactly the kind the field's type and flags call for.
   template <class T>
   const T* columnAt(field_parts::ColumnKind kind) const noexcept {
-    return field_parts::columnKind(type, flags) == kind ? partAt<T>(FieldPart::COLUMN) : nullptr;
+    return columnKind() == kind ? partAt<T>(FieldPart::COLUMN) : nullptr;
   }
 
   // The bounds slot holds exactly the kind the field's type and flags call for.
@@ -221,6 +233,9 @@ public:
   int32_t bytesStride() const noexcept;
 
   bool hasColumn() const noexcept { return parts.has(FieldPart::COLUMN); }
+  field_parts::ColumnKind columnKind() const noexcept {
+    return hasColumn() ? field_parts::columnKind(type, flags) : field_parts::ColumnKind::NONE;
+  }
 
   // The column, if the field has one of this kind. A field has at most one column.
   const field_parts::NumberColumn* numberColumn() const noexcept {

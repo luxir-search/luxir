@@ -53,14 +53,14 @@ void Engine::selectVictims(uint64_t targetBytes, bool respectAge, uint64_t& byte
           if (!moveState(states, c, STALE, FREEING)) continue;  // A fill claimed it first.
           uint64_t charge = file->pin.chargeFor((uint32_t)c, (uint32_t)c + 1);
           if (discard(*file, (uint32_t)c, 1)) {
-            setState(states, c, ABSENT);
+            moveOwnedState(states, c, FREEING, ABSENT);
             depopulate(*file, (uint32_t)c, 1);
             file->staleChunks.fetch_sub(1, std::memory_order_relaxed);
             counters.staleChunks.fetch_sub(1, std::memory_order_relaxed);
-            unreserve(*file, charge);
+            releaseFreed(*file, charge);
             freed += charge;
           } else {
-            setState(states, c, STALE);
+            moveOwnedState(states, c, FREEING, STALE);
             counters.discardFailures.fetch_add(1, std::memory_order_relaxed);
           }
           wakeFreeing();
@@ -100,11 +100,12 @@ void Engine::selectVictims(uint64_t targetBytes, bool respectAge, uint64_t& byte
   }
 }
 
-// Reads one node's records under the lock of whichever group owns it now.
-template <class Visit> void Engine::scanNode(Node* node, Visit&& visit) noexcept {
+// Reads one node's records under its currently published group or private lock.
+template <bool Hooks, class Visit> void Engine::scanNode(Node* node, Visit&& visit) noexcept {
   for (;;) {
     SpinLock* lock = node->lock.load();
-    if (!lock) return;  // Pooled. A ledger that takes it from here on appends after this pass retired.
+    if (!lock) return;  // Pooled. Its next owner publishes records after this pass retired.
+    if constexpr (Hooks) hook(HookPoint::SCAN_LOCK_LOADED);
     lock->lock();
     if (node->lock.load() != lock) {  // Adopted or recycled while this waited.
       lock->unlock();
@@ -125,10 +126,14 @@ template <class Visit> void Engine::scanNode(Node* node, Visit&& visit) noexcept
 // see RETIRED. Needs no memory.
 template <class Visit> void Engine::scanNodes(bool hooks, Visit&& visit) noexcept {
   uint32_t count = nodes.count.load();
-  if (hooks) hook(HookPoint::PASS_SNAPSHOT);
-  for (uint32_t id = 0; id < count; ++id) {
-    scanNode(nodes.at(id), visit);
-    if (hooks) hook(HookPoint::SCAN_NODE);
+  if (hooks && opts.testHook) {
+    hook(HookPoint::PASS_SNAPSHOT);
+    for (uint32_t id = 0; id < count; ++id) {
+      scanNode<true>(nodes.at(id), visit);
+      hook(HookPoint::SCAN_NODE);
+    }
+  } else {
+    for (uint32_t id = 0; id < count; ++id) scanNode<false>(nodes.at(id), visit);
   }
   counters.scannedNodes.fetch_add(count, std::memory_order_relaxed);
 }
@@ -156,8 +161,19 @@ void Engine::growPassBuffers(size_t want) noexcept {
   victimCapacity = want;
 }
 
+// Gives a pass's freed bytes back, except what its asker still wants: that stays charged, and the asker
+// takes it as credit, so no other reservation can take it between the pass and the asker's retry.
+void Engine::releaseFreed(FileImpl& file, uint64_t bytes) noexcept {
+  uint64_t keep = std::min(bytes, claimWant - claimed);
+  claimed += keep;
+  if (file.account) file.account->release(bytes);
+  budget.release(bytes - keep);
+  file.chargedBytes.fetch_sub(bytes, std::memory_order_relaxed);
+}
+
 PassResult Engine::pass(uint64_t targetBytes, bool force) noexcept {
   PassResult result;
+  claimed = 0;
   if (!opts.evict) return result;
   if (!finishDrain()) { result.drainBlocked = true; return result; }
   auto started = std::chrono::steady_clock::now();
@@ -168,9 +184,11 @@ PassResult Engine::pass(uint64_t targetBytes, bool force) noexcept {
   growPassBuffers((size_t)(targetBytes >> shift) + 2);
   uint64_t bytes = 0;
   uint64_t staleFreed = 0;
+  hook(HookPoint::PASS_RETIRING);
   selectVictims(targetBytes, true, bytes, staleFreed);
   if (force && bytes + staleFreed < targetBytes) selectVictims(targetBytes, false, bytes, staleFreed);
   result.freedBytes = staleFreed;
+  result.claimedBytes = claimed;
   hook(HookPoint::PASS_RETIRED);
   if (!victimCount) {
     hook(HookPoint::PASS_END);
@@ -229,14 +247,14 @@ PassResult Engine::pass(uint64_t targetBytes, bool force) noexcept {
     uint64_t runBytes = file.pin.chargeFor(c, c + run);
     // Absent once the memory is gone. If it would not go, the chunks stay charged and are STALE: no
     // ask may take them for an ordinary miss and reserve the same memory a second time.
-    for (uint32_t x = 0; x < run; ++x) setState(states, c + x, discarded ? ABSENT : STALE);
+    for (uint32_t x = 0; x < run; ++x) moveOwnedState(states, c + x, FREEING, discarded ? ABSENT : STALE);
     wakeFreeing();
     file.residentBytes.fetch_sub(runBytes, std::memory_order_relaxed);
     counters.residentBytes.fetch_sub(runBytes, std::memory_order_relaxed);
     if (discarded) {
       depopulate(file, c, run);
       counters.discardedChunks.fetch_add(run, std::memory_order_relaxed);
-      unreserve(file, runBytes);  // Only now: the memory is gone.
+      releaseFreed(file, runBytes);  // Only now: the memory is gone.
       result.freedBytes += runBytes;
     } else {
       counters.discardFailures.fetch_add(1, std::memory_order_relaxed);
@@ -245,19 +263,22 @@ PassResult Engine::pass(uint64_t targetBytes, bool force) noexcept {
     }
     i = j;
   }
+  result.claimedBytes = claimed;
   counters.discardNs.fetch_add(discardNs, std::memory_order_relaxed);
   counters.passNs.fetch_add(nanosSince(started), std::memory_order_relaxed);
   hook(HookPoint::PASS_END);
   return result;
 }
 
-PassResult Engine::reclaimFor(uint64_t needed) noexcept {
+PassResult Engine::reclaimFor(uint64_t needed, uint64_t claim) noexcept {
   switchHeadroom(HeadroomSwitch::REQUIRED);
   counters.admissionAttempts.fetch_add(1, std::memory_order_relaxed);
   PassResult result;
   {
     std::lock_guard<std::mutex> lock(reclaimMu);
+    claimWant = claim;
     result = pass(std::max(needed, opts.reclaimBatchBytes), true);
+    claimWant = 0;
     drainClosedLocked(false);
   }
   hook(HookPoint::ADMISSION_RECLAIMED);
@@ -376,7 +397,9 @@ void Engine::reclaimLoop() noexcept {
       if ((headroomGate.load() & 1) && !headroomDrained.load()) waitBank = 2;
       else if (gracePending) waitBank = (int)((gracePending - 1) & 1);
       needsPass = reserveLow() && finishDrain();
-      if (needsPass) result = pass(opts.reclaimBatchBytes, false);
+      // Back up to the reserve in one pass when fills outran the batch: each pass scans every ledger node.
+      if (needsPass) result = pass(std::max<uint64_t>(opts.reclaimBatchBytes,
+          (uint64_t)((int64_t)opts.reclaimReserveBytes - budget.headroom())), false);
     }
     if (needsPass) {
       if (result.freedBytes) backoff = std::chrono::microseconds(0);

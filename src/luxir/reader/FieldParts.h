@@ -67,13 +67,15 @@ struct TermRun {
   bool operator==(const TermRun&) const = default;
 };
 
-// Dictionary blocks, packed field-relative block starts, then the trie, contiguous in one file.
+// Dictionary blocks, packed field-relative starts, padded trie and optional guide.
 struct Terms {
   seg_location location;          // First dictionary block.
   uint64_t dictionaryBytes = 0;   // Byte length of the dictionary blocks.
   uint64_t trieBytes = 0;         // Trie extent including decoder slack.
   uint64_t trieRootOffset = 0;    // Root offset relative to the start of the trie.
   std::span<const TermRun> runs;  // Run starts in term order.
+  uint32_t guideBytes = 0;        // Unaligned directory for cold exact lookups.
+  mutable uint32_t guidedBytes = 0;  // Not stored: dictionary bytes that lookups chose through the directory.
 
   Slice dictionaryBlocks() const { return {location, dictionaryBytes}; }
 
@@ -88,9 +90,12 @@ struct Terms {
     return {dictionaryBlocks().end(), LinearPack::packedByteSize(blocks, width)};
   }
 
+  Slice guide(Slice trie) const { return {trie.end(), guideBytes}; }
+
   bool operator==(const Terms& other) const {
     return location == other.location && dictionaryBytes == other.dictionaryBytes && trieBytes == other.trieBytes
-        && trieRootOffset == other.trieRootOffset && std::ranges::equal(runs, other.runs);
+        && trieRootOffset == other.trieRootOffset && guideBytes == other.guideBytes
+        && std::ranges::equal(runs, other.runs);
   }
 };
 
@@ -110,9 +115,14 @@ struct NumberColumn {
   bool operator==(const NumberColumn&) const = default;
 };
 
-// DIRECT packs fixed-width ordinals. PREDICTED packs residuals against a
+// DIRECT packs each ordinal less the column's minOrdinal at a fixed width, so
+// a column that never stores zero packs ordinals 1..numTerms in
+// bit_width(numTerms - 1) bits. PREDICTED packs residuals against a
 // line fitted to each block of 4096 values. The fit is in the block metadata.
-enum class OrdMode : uint8_t { DIRECT, PREDICTED, LAST = PREDICTED };
+// RUNS stores each such block as maximal runs of one ordinal (BlockRuns), each
+// run's ordinal less the block's lowest. The block metadata is in the same
+// form (OrdColumnFormat::PredictedBlockInfo).
+enum class OrdMode : uint8_t { DIRECT, PREDICTED, RUNS, LAST = RUNS };
 // DOC_ID stores one entry per doc ID and uses zero for missing values.
 // RANK stores one entry per value, addressed through the doc rank.
 enum class OrdIndexing : uint8_t { DOC_ID, RANK, LAST = RANK };
@@ -120,7 +130,7 @@ enum class OrdIndexing : uint8_t { DOC_ID, RANK, LAST = RANK };
 // Column of term ordinals for a field that also has a term dictionary, opened by
 // OrdColReader.
 struct OrdColumn {
-  seg_location location;                       // Packed values followed immediately by predicted metadata.
+  seg_location location;                       // Packed values followed immediately by block metadata.
   uint64_t valuesBytes = 0;                    // Packed payload length, derived for DIRECT.
   OrdMode mode = OrdMode::DIRECT;              // Packing mode.
   OrdIndexing indexing = OrdIndexing::DOC_ID;  // Whether entries follow doc IDs or value ranks.
@@ -128,6 +138,11 @@ struct OrdColumn {
   // Ordinals may be addressed by doc ID or by value rank.
   static uint64_t encodedCount(OrdIndexing indexing, int32_t maxDoc, int64_t numValues) noexcept {
     return indexing == OrdIndexing::DOC_ID ? maxDoc : numValues;
+  }
+  // The lowest ordinal an entry holds: zero, a missing doc, only in a sparse
+  // DOC_ID column, and one otherwise.
+  static uint32_t minOrdinal(OrdIndexing indexing, bool dense) noexcept {
+    return dense || indexing == OrdIndexing::RANK;
   }
   Slice values() const { return {location, valuesBytes}; }
   bool operator==(const OrdColumn&) const = default;
@@ -137,15 +152,39 @@ struct OrdColumn {
 Slice ordBlockMetadata(const OrdColumn& column, uint64_t count);
 
 // Column of concatenated byte strings, opened by StrColReader and VectorReader.
+// A plain column stores every value in rank order. A dictionary column stores
+// its distinct values once, sorted, and the entry ordinal of each value rank
+// as an ord column, as an indexed string column stores its term ordinals.
 struct BytesColumn {
-  Slice values;      // All values in rank order.
-  Slice endOffsets;  // Monotonic end byte offsets, null for fixed stride.
+  Slice values;      // Plain: all values in rank order. Dictionary: the sorted entries.
+  Slice endOffsets;  // Monotonic end byte offsets of `values`, null for fixed stride.
   uint8_t vectorEncoding = 0;  // VECTOR only: the values' VectorEncoding, as written for this segment.
+  // VECTOR only, never BIT: every value was a unit vector when it was written
+  // (see VectorReader::writtenUnit).
+  bool vectorWrittenUnit = false;
+  // Dictionary only: 1 + the entry ordinal of each value rank, so ordinals
+  // follow the ord column's convention (0 reserved, `entries` the highest).
+  // PREDICTED and indexed by value rank.
+  OrdColumn ords{};
+  uint64_t entries = 0;     // Dictionary entries, 0 for a plain column.
+  uint64_t valueBytes = 0;  // Dictionary only: the bytes of all values, as a plain column holds them.
 
+  bool dictionary() const noexcept { return entries != 0; }
+  // Number of byte strings in `values`.
+  int64_t storedStrings(int64_t numValues) const noexcept { return entries ? (int64_t)entries : numValues; }
+  // The packed ordinals of a dictionary column, without their descriptors
+  // (ordBlockMetadata). Null for a plain column.
+  Slice ordValues() const { return entries ? ords.values() : Slice{}; }
+  // Bytes of all values as a plain column holds them.
+  uint64_t plainBytes() const noexcept { return entries ? valueBytes : values.bytes; }
   bool operator==(const BytesColumn&) const = default;
 };
 
-// Fixed stride in bytes, or -1 for variable offsets or an invalid fixed size.
+// Null for a plain column.
+Slice ordBlockMetadata(const BytesColumn& column, int64_t numValues);
+
+// Fixed stride in bytes of the stored strings, or -1 for variable offsets or
+// an invalid fixed size.
 int32_t bytesStride(const BytesColumn& column, int64_t numValues) noexcept;
 
 // The kinds of column. A field has at most one column.
@@ -177,23 +216,34 @@ uint64_t pointCount(FieldType::Type type, int64_t numValues) noexcept;
 uint64_t pointLeafCount(const Points& points, FieldType::Type type, int64_t numValues) noexcept;
 Slice pointsDirectory(const Points& points, FieldType::Type type, int64_t numValues);
 
-// FLAT stores a byte per doc ID. SPARSE stores a byte per doc with the field in rank order.
-enum class NormsMode : uint8_t { FLAT, SPARSE, LAST = SPARSE };
+// FLAT stores a byte per doc ID. SPARSE stores a byte per doc with the field in
+// rank order. CONSTANT stores the one byte every doc with the field has. PACKED
+// stores bit-packed codes (see NormsLayout) in packedBytes.
+enum class NormsMode : uint8_t { FLAT, SPARSE, CONSTANT, PACKED, LAST = PACKED };
 
-// Length norms of a text field, one byte per document.
+// Length norms of a text field: a norm byte per document, stored in the layout
+// the mode selects.
 struct Norms {
-  seg_location location;             // One byte per doc selected by the mode.
-  NormsMode mode = NormsMode::FLAT;  // Whether entries follow doc IDs or docs-with-field ranks.
+  seg_location location;             // Norm bytes in the layout the mode selects.
+  NormsMode mode = NormsMode::FLAT;  // Layout of the bytes at location.
+  uint64_t packedBytes = 0;          // Region size of a PACKED layout, 0 otherwise.
 
-  static uint64_t bytes(NormsMode mode, int32_t maxDoc, int32_t docsWithField) noexcept {
-    return mode == NormsMode::FLAT ? maxDoc : docsWithField;
+  static uint64_t bytes(NormsMode mode, int32_t maxDoc, int32_t docsWithField,
+                        uint64_t packedBytes) noexcept {
+    switch (mode) {
+      case NormsMode::FLAT: return (uint64_t)maxDoc;
+      case NormsMode::SPARSE: return (uint64_t)docsWithField;
+      case NormsMode::CONSTANT: return 1;
+      case NormsMode::PACKED: return packedBytes;
+    }
+    return 0;
   }
   bool operator==(const Norms&) const = default;
 };
 
 // Extent of the norm bytes in the selected layout.
 inline Slice normsValues(const Norms& norms, int32_t maxDoc, int32_t docsWithField) {
-  return {norms.location, Norms::bytes(norms.mode, maxDoc, docsWithField)};
+  return {norms.location, Norms::bytes(norms.mode, maxDoc, docsWithField, norms.packedBytes)};
 }
 
 // A stored-fields resource: the retrievable values of every field assigned to it,

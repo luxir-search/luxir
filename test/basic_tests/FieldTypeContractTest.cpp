@@ -26,6 +26,12 @@ void setValueType(CollectionHelper& helper, api::FieldDef::FieldClass type) {
   schema.set(helper.collection());
 }
 
+void expectMergeQueueDrained(IndexWriter& writer) {
+  // Force completion and first-commit publication can each queue a policy check.
+  writer.testDrain();
+  EXPECT_FALSE(writer.testMergeRunning());
+}
+
 IndexResult forceMerge(CollectionHelper& helper) {
   CollectionHelper::UpdateBuilder request;
   request.commit(true, 1);
@@ -248,9 +254,39 @@ TEST_F(FieldTypeContractTest, mixedDateUnitsRefuseMerge) {
   EXPECT_FALSE(result.success);
   EXPECT_NE(std::string::npos, result.error_message.find("type 'date' unit 'ms'"));
   EXPECT_NE(std::string::npos, result.error_message.find("type 'date' unit 'ns'"));
-  EXPECT_FALSE(writer->testMergeRunning());
   EXPECT_EQ(2u, helper.durableSegmentCount());
   EXPECT_EQ(2u, allIds(helper).size());
+  expectMergeQueueDrained(*writer);
+}
+
+TEST_F(FieldTypeContractTest, backgroundMergeSeparatesDateUnits) {
+  CollectionHelper helper;
+  auto writer = helper.getIndexWriter();
+  writer->setMergeFactor(100);
+  setValueType(helper, api::FieldDef::FieldClass::DATE);
+  ASSERT_TRUE(helper.index(flatdoc("id", "old", "value", 1), UpdateMessage::COMMIT).success);
+  SchemaBuilder{}.replaceAll(helper.collection());
+  SchemaBuilder schema;
+  auto& field = schema.field("value");
+  field.type = api::FieldDef::FieldClass::DATE;
+  field.unit = api::FieldDef::DateUnit::NS;
+  schema.set(helper.collection());
+  for (std::string id : {"new", "peer"}) {
+    ASSERT_TRUE(helper.index(flatdoc("id", id, "value", 2), UpdateMessage::COMMIT).success);
+  }
+  writer->setMergeFactor(3);
+  expectMergeQueueDrained(*writer);
+
+  auto reader = writer->snapshots.readers.getReader();
+  ASSERT_EQ(2u, reader->segments().size());
+  const auto* old = reader->segments()[0].postingsReader().fieldInfo("value");
+  const auto* merged = reader->segments()[1].postingsReader().fieldInfo("value");
+  ASSERT_NE(nullptr, old);
+  ASSERT_NE(nullptr, merged);
+  EXPECT_EQ(old->type, merged->type);
+  EXPECT_NE(old->typeParameters, merged->typeParameters);
+  EXPECT_EQ(2, merged->docsWithField);
+  EXPECT_FALSE(writer->testLastMergeFailure());
 }
 
 TEST_F(FieldTypeContractTest, schemaMismatchFailsOnlyFieldUsers) {
@@ -282,46 +318,66 @@ TEST_F(FieldTypeContractTest, schemaMismatchFailsOnlyFieldUsers) {
 }
 
 TEST_F(FieldTypeContractTest, refusedMergeReleasesPolicyAndOtherMergesProceed) {
-  CollectionHelper helper;
-  auto writer = helper.getIndexWriter();
-  writer->setMergeFactor(100);
-  setValueType(helper, api::FieldDef::FieldClass::INT);
-  ASSERT_TRUE(helper.index(flatdoc("id", "old", "value", 1), UpdateMessage::COMMIT).success);
-  setValueType(helper, api::FieldDef::FieldClass::DATE);
-  ASSERT_TRUE(helper.index(flatdoc("id", "new", "value", 2), UpdateMessage::COMMIT).success);
+  using Class = api::FieldDef::FieldClass;
+  for (bool historicalVector : {false, true}) {
+    SCOPED_TRACE(historicalVector);
+    CollectionHelper helper;
+    helper.clear();
+    auto writer = helper.getIndexWriter();
+    writer->setMergeFactor(100);
+    SchemaBuilder schema;
+    auto& value = schema.field("value");
+    auto& layout = schema.field("layout");
+    layout.type = Class::STRING;
+    layout.column = true;
+    layout.index = api::FieldDef::IndexMode::NONE;
+    value.type = historicalVector ? Class::VECTOR : Class::INT;
+    schema.set(helper.collection());
+    auto old = historicalVector ? flatdoc("id", "old", "layout", "s", "value", std::vector<float>{1, 2, 3})
+                                : flatdoc("id", "old", "layout", "s", "value", 1);
+    ASSERT_TRUE(helper.indexAll({old, flatdoc("id", "keep")}, UpdateMessage::COMMIT).success);
+    layout.index = api::FieldDef::IndexMode::MATCH;
+    value.type = historicalVector ? Class::INT : Class::DATE;
+    schema.set(helper.collection());
+    ASSERT_TRUE(helper.index(flatdoc("id", "new", "layout", "s", "value", 2), UpdateMessage::COMMIT).success);
 
-  ExpectLog quiet("Incompatible persisted types for field 'value'");
-  auto refused = forceMerge(helper);
-  EXPECT_FALSE(refused.success);
-  EXPECT_NE(std::string::npos, refused.error_message.find("Incompatible persisted types"));
-  EXPECT_NE(std::string::npos, refused.error_message.find("'int'"));
-  EXPECT_NE(std::string::npos, refused.error_message.find("'date'"));
-  ASSERT_EQ(2u, helper.durableSegmentCount());
-  EXPECT_FALSE(writer->testMergeRunning());
-  auto failure = writer->testLastMergeFailure();
-  ASSERT_TRUE(failure.has_value());
-  EXPECT_FALSE(failure->outputPublished);
-  EXPECT_EQ("segment_merge", failure->phase);
+    // The persisted type error wins even though 'layout' also conflicts.
+    ExpectLog quiet("Incompatible persisted types for field 'value'");
+    auto refused = forceMerge(helper);
+    EXPECT_FALSE(refused.success);
+    EXPECT_EQ(ErrorKind::INVALID_REQUEST, refused.error_kind);
+    EXPECT_EQ("invalid_request", refused.error_code);
+    EXPECT_TRUE(refused.error_message.contains("Incompatible persisted types for field 'value'")) << refused.error_message;
+    EXPECT_TRUE(refused.error_message.contains("'int'")) << refused.error_message;
+    EXPECT_TRUE(refused.error_message.contains(historicalVector ? "'vector'" : "'date'")) << refused.error_message;
+    auto before = readDurableIndexInfo(writer->dir);
+    ASSERT_EQ(2u, before->segments.size());
+    expectMergeQueueDrained(*writer);
+    auto failure = writer->testLastMergeFailure();
+    ASSERT_TRUE(failure);
+    EXPECT_EQ("select_sources", failure->phase);
+    EXPECT_FALSE(failure->outputPublished);
+    EXPECT_EQ((std::vector{before->segments[1].seg_id, before->segments[0].seg_id}), failure->sourceSegIds);
 
-  // Two larger compatible segments can merge at another level even while
-  // the original incompatible pair remains present at level zero.
-  writer->setMergeFactor(2);
-  for (int segment = 0; segment < 2; segment++) {
-    CollectionHelper::UpdateBuilder request;
-    for (int i = 0; i < 2; i++) request.add(flatdoc(
-        "id", std::format("large{}-{}", segment, i), "value", 3));
-    request.commit(true);
-    ASSERT_TRUE(helper.submit(request).success);
+    // Each source has fewer than three rows, so the same proposal starts
+    // with the historical type followed by both compatible peers.
+    ASSERT_TRUE(helper.index(flatdoc("id", "peer", "value", 3), UpdateMessage::COMMIT).success);
+    writer->setMergeFactor(3);
+    expectMergeQueueDrained(*writer);
+    auto after = readDurableIndexInfo(writer->dir);
+    ASSERT_EQ(2u, after->segments.size());
+    EXPECT_EQ(before->segments[0].seg_id, after->segments[0].seg_id);
+    EXPECT_EQ(2, after->segments[1].max_doc);
+    EXPECT_EQ(vecs("keep", "new", "old", "peer"), allIds(helper));
+
+    ASSERT_TRUE(helper.deleteById("old", UpdateMessage::COMMIT).success);
+    ASSERT_TRUE(forceMerge(helper).success);
+    expectMergeQueueDrained(*writer);
+    ASSERT_EQ(1u, helper.durableSegmentCount());
+    auto reader = writer->snapshots.readers.getReader();
+    EXPECT_EQ(historicalVector ? FieldType::INT : FieldType::DATE, reader->field("value").at(0)->type);
+    EXPECT_EQ(vecs("keep", "new", "peer"), allIds(helper));
   }
-  EXPECT_FALSE(writer->testMergeRunning());
-  EXPECT_EQ(3u, helper.durableSegmentCount());
-  EXPECT_EQ(6u, allIds(helper).size());
-
-  ASSERT_TRUE(helper.deleteById("old", UpdateMessage::COMMIT).success);
-  ASSERT_TRUE(forceMerge(helper).success);
-  EXPECT_FALSE(writer->testMergeRunning());
-  EXPECT_EQ(1u, helper.durableSegmentCount());
-  EXPECT_EQ(5u, allIds(helper).size());
 }
 
 } // namespace luxir::test

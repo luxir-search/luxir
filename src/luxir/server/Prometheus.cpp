@@ -1,9 +1,11 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "Prometheus.h"
+#include "luxir/util/Metrics.h"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <map>
 #include <stdexcept>
 
 namespace luxir {
@@ -47,8 +49,8 @@ public:
                   bounds, a.duration, labels);
   }
   void histogram(std::string_view name, std::string_view help, std::span<const double> bounds,
-                 const api::HistogramStats& h) {
-    out.histogram(name, help, bounds, h);
+                 const api::HistogramStats& h, std::string_view labels = {}) {
+    out.histogram(name, help, bounds, h, labels);
   }
 };
 
@@ -70,13 +72,39 @@ void service(Renderer& r, const api::ServiceStats& s) {
     r.counter("luxir_response_body_bytes_total", "Application payload bytes submitted for sending, including failed deliveries.", (double)transport->sent_bytes, t);
     r.counter("luxir_stream_pauses_total", "Response producers paused by flow control.", (double)transport->stream_pauses, t);
   }
+  const auto& admission = s.update_admission;
+  r.gauge("luxir_update_admission_in_flight", "Updates admitted node-wide and not yet complete.", (double)admission.in_flight);
+  r.gauge("luxir_update_admission_in_flight_bytes", "Raw request bytes of admitted, incomplete updates.", (double)admission.in_flight_bytes);
+  r.gauge("luxir_update_admission_max_in_flight", "Node-wide limit on admitted updates; zero means unlimited.", (double)admission.max_in_flight);
+  r.gauge("luxir_update_admission_max_bytes", "Node-wide limit on admitted update bytes; zero means unlimited.", (double)admission.max_bytes);
+  r.counter("luxir_update_admission_rejected_total", "Unary gRPC and buffered HTTP updates refused by node-wide admission.", (double)admission.rejected);
+  r.counter("luxir_update_admission_paused_total", "Times an update stream stopped reading for want of node-wide admission room.", (double)admission.paused);
   r.gauge("luxir_http_connections", "Live HTTP sessions, including idle keep-alive connections.", (double)s.http.connections);
   r.gauge("luxir_http_io_threads", "Running HTTP connection shard threads (excludes the accept thread).", (double)s.http.io_threads);
+  r.counter("luxir_http_rejected_connections_total", "HTTP connections closed on accept past server.http.max-connections.",
+            (double)s.http.rejected_connections);
+  r.counter("luxir_http_accept_errors_total", "Failed HTTP accepts (such as EMFILE), each retried after a backoff.",
+            (double)s.http.accept_errors);
+  for (auto [kind, count] : {std::pair{"header", s.http.header_timeouts}, {"body", s.http.body_timeouts},
+                             {"idle", s.http.idle_timeouts}})
+    r.counter("luxir_http_timeouts_total", "HTTP connections closed waiting on the client, by what they waited for.",
+              (double)count, PrometheusText::label("kind", kind));
+  r.gauge("luxir_http_buffered_body_bytes", "Bytes reserved by buffered HTTP request bodies being read or served.",
+          (double)s.http.buffered_body_bytes);
+  r.counter("luxir_http_buffered_body_rejections_total", "HTTP requests refused with 503 at server.http.max-buffered-body-bytes.",
+            (double)s.http.buffered_body_rejections);
   r.activity("luxir_searches", "luxir_search_duration_seconds", s.search, s.request_duration_bounds);
   r.histogram("luxir_search_execution_duration_seconds", "Search body execution, excluding scheduler waits and later streaming drains.",
               s.request_duration_bounds, s.search_execution);
+  r.histogram("luxir_search_queue_wait_seconds", "Searches waiting to execute, from submission or the end of a min_commit wait.",
+              s.request_duration_bounds, s.search_queue_wait);
   r.counter("luxir_search_resource_exhausted_total", "Searches rejected by resource limits, including the request memory breaker.", (double)s.search_resource_exhausted);
   r.counter("luxir_search_warnings_total", "Searches that reported at least one warning.", (double)s.search_warnings);
+  r.counter("luxir_search_read_rounds_total", "Cache rounds searches waited for.", (double)s.search_read_rounds);
+  r.counter("luxir_search_read_ranges_total", "Ranges searches read through cache rounds.", (double)s.search_read_ranges);
+  r.counter("luxir_search_read_bytes_total", "Bytes of the ranges searches read through cache rounds.", (double)s.search_read_bytes);
+  r.counter("luxir_search_source_requests_total", "Preads and object GETs sent for reads searches started.", (double)s.search_source_requests);
+  r.counter("luxir_search_source_bytes_total", "Bytes those requests returned.", (double)s.search_source_bytes);
   const auto& f = s.search_fanout;
   r.counter("luxir_search_fanout_parallel_searches_total",
             "Adaptive (max_parallel 0) searches that published at least one fan-out share.", (double)f.parallel_searches);
@@ -86,6 +114,8 @@ void service(Renderer& r, const api::ServiceStats& s) {
     r.counter("luxir_search_fanout_decisions_total", fanoutDecisions, (double)count, PrometheusText::label("outcome", outcome));
   r.counter("luxir_search_fanout_shares_total", "Fan-out shares submitted by adaptive evaluations.", (double)f.shares);
   r.activity("luxir_index_batches", "luxir_index_batch_duration_seconds", s.index_batches, s.request_duration_bounds);
+  r.histogram("luxir_index_update_wait_seconds", "Update messages waiting in a writer, from submission to the start of processing.",
+              s.request_duration_bounds, s.update_wait);
   constexpr std::string_view docs = "Documents accepted into indexing or rejected/rolled back; acceptance is not durable acknowledgment.";
   r.counter("luxir_ingest_documents_total", docs, (double)s.documents_accepted, "outcome=\"accepted\"");
   r.counter("luxir_ingest_documents_total", docs, (double)s.documents_rejected, "outcome=\"rejected\"");
@@ -93,8 +123,10 @@ void service(Renderer& r, const api::ServiceStats& s) {
     r.counter("luxir_ingest_document_errors_total", "Documents rejected with an error of their own, by error kind.",
               (double)count, PrometheusText::label("kind", kind));
   r.counter("luxir_ingest_delete_ids_total", "Accepted delete IDs, not the number of matching documents removed.", (double)s.delete_ids_accepted);
-  for (auto [kind, activity] : {std::pair{"flush", &s.flush}, {"commit", &s.commit}, {"delete_pass", &s.delete_pass}, {"merge", &s.merge},
-                                {"vector_build", &s.vector_build}, {"reader_refresh", &s.reader_refresh}})
+  for (auto [kind, activity] : {std::pair{"flush", &s.flush}, {"commit", &s.commit}, {"merge_publish", &s.merge_publish},
+                                {"delete_pass", &s.delete_pass}, {"merge", &s.merge}, {"vector_build", &s.vector_build},
+                                {"reader_refresh", &s.reader_refresh},
+                                {"reader_wait", &s.reader_wait}})
     r.activity("luxir_background", "luxir_background_duration_seconds", *activity, s.background_duration_bounds,
                PrometheusText::label("kind", kind));
   r.gauge("luxir_control_threads", "Control executor threads (administration, replication transfers, detailed stats).", (double)s.control_threads);
@@ -105,6 +137,26 @@ void service(Renderer& r, const api::ServiceStats& s) {
 
 void memory(Renderer& r, const api::MemoryStats& m) {
   r.gauge("luxir_search_request_memory_limit_bytes", "Per-request tracked search memory ceiling; zero disables rejection.", (double)m.search_request_limit_bytes);
+  r.gauge("luxir_search_node_request_memory_bytes", "Query memory tracked across all running searches.", (double)m.search_node_request_bytes);
+  r.gauge("luxir_search_node_request_memory_limit_bytes", "Node-wide ceiling on tracked search memory; zero means unlimited.", (double)m.search_node_request_limit_bytes);
+  const auto& p = m.pressure;
+  for (auto state : {"normal", "soft", "hard"})
+    r.gauge("luxir_memory_pressure_state", "Memory pressure admission state; 1 for the current one.", p.state == state,
+            PrometheusText::label("state", state));
+  r.gauge("luxir_memory_pressure_used_bytes", "Memory pressure measure: unreclaimable cgroup usage, or process anonymous RSS.", (double)p.used_bytes);
+  r.gauge("luxir_memory_pressure_limit_bytes", "Limit the memory pressure thresholds are fractions of.", (double)p.limit_bytes);
+  for (auto [level, ratio] : {std::pair{"soft", p.soft_ratio}, {"hard", p.hard_ratio}})
+    r.gauge("luxir_memory_pressure_threshold_ratio", "Memory pressure thresholds as fractions of the limit.", ratio,
+            PrometheusText::label("level", level));
+  r.counter("luxir_memory_pressure_transitions_total", "Memory pressure state changes.", (double)p.transitions);
+  constexpr std::string_view rejections = "Requests refused at admission, by the work refused and its cause.";
+  for (auto [work, cause, count] : {std::tuple{"update", "memory_pressure_soft", p.rejected_updates_soft},
+                                    {"update", "memory_pressure_hard", p.rejected_updates_hard},
+                                    {"update_batch", "memory_pressure_hard", p.rejected_update_batches},
+                                    {"search", "memory_pressure_hard", p.rejected_searches},
+                                    {"search", "node_request_memory", m.search_node_request_rejected}})
+    r.counter("luxir_admission_rejections_total", rejections, (double)count,
+              PrometheusText::label("work", work) + "," + PrometheusText::label("cause", cause));
   r.gauge("luxir_node_memory_budget_bytes", "Configured budget for managed memory; not an RSS ceiling. Zero means unlimited.", (double)m.node_budget_bytes);
   if (m.range_cache) {
     const auto& c = *m.range_cache;
@@ -117,12 +169,38 @@ void memory(Renderer& r, const api::MemoryStats& m) {
     r.counter("luxir_range_cache_drain_admission_failures_total", "Required asks refused while the headroom drain prevented reclaim.",
         (double)c.drain_admission_failures);
     r.gauge("luxir_range_cache_closed_grace_bytes", "Closed-file bytes awaiting headroom readers.", (double)c.closed_grace_bytes);
+    for (auto [name, help, value] : {
+             std::tuple{"luxir_range_cache_capacity_bytes", "Configured cap on everything the range cache charges.", c.capacity_bytes},
+             {"luxir_range_cache_chunk_bytes", "Unit the range cache loads and evicts.", c.chunk_bytes},
+             {"luxir_range_cache_charged_bytes", "Bytes charged now: data, file state and engine bookkeeping.", c.charged_bytes},
+             {"luxir_range_cache_peak_charged_bytes", "Highest charged bytes since start.", c.peak_charged_bytes},
+             {"luxir_range_cache_engine_bytes", "Charged bytes of the engine's own bookkeeping.", c.engine_bytes},
+             {"luxir_range_cache_resident_bytes", "Readable chunk bytes.", c.resident_bytes},
+             {"luxir_range_cache_loading_bytes", "Bytes of fetches in flight.", c.loading_bytes},
+             {"luxir_range_cache_stale_chunks", "Chunks whose memory could not be discarded: charged, not readable.", c.stale_chunks},
+             {"luxir_range_cache_files", "File states alive, including closed ones still waiting to be freed.", c.files}})
+      r.gauge(name, help, (double)value);
+    for (auto [name, help, value] : {
+             std::tuple{"luxir_range_cache_fetches_total", "Source reads the range cache completed.", c.fetches},
+             {"luxir_range_cache_fetch_bytes_total", "Chunk bytes source reads loaded, merged gap chunks included.", c.fetch_bytes},
+             {"luxir_range_cache_fetch_failures_total", "Source reads that failed.", c.fetch_failures},
+             {"luxir_range_cache_fetch_retries_total", "Reissued source reads after a transient failure.", c.fetch_retries},
+             {"luxir_range_cache_joins_total", "Required asks that waited on a fetch another ask had started.", c.joins},
+             {"luxir_range_cache_gap_bytes_total", "Bytes read only because a merged fetch crossed them.", c.gap_bytes},
+             {"luxir_range_cache_advisory_dropped_total", "Read advice not acted on: no room, or its request expired.", c.advisory_dropped},
+             {"luxir_range_cache_admission_attempts_total", "Reclaim attempts made for a required ask at the cap.", c.admission_attempts},
+             {"luxir_range_cache_admission_waits_total", "Admission attempts made after waiting for room.", c.admission_waits},
+             {"luxir_range_cache_admission_failures_total", "Required asks refused for want of room, drain refusals included.", c.admission_failures},
+             {"luxir_range_cache_passes_total", "Eviction passes.", c.passes},
+             {"luxir_range_cache_discarded_chunks_total", "Chunks evicted.", c.discarded_chunks}})
+      r.counter(name, help, (double)value);
   }
   const auto& ram = m.indexing_budget;
   r.gauge("luxir_index_ram_reserved_bytes", "Indexing RAM reservations, which may temporarily exceed the soft cap.", (double)ram.reserved_bytes);
   r.gauge("luxir_index_ram_budget_bytes", "Shared indexing RAM cap; zero means unlimited.", (double)ram.limit_bytes);
   r.gauge("luxir_index_ram_draining_bytes", "Reserved indexing RAM currently draining through flushes.", (double)ram.draining_bytes);
   r.gauge("luxir_index_ram_pending_merge_bytes", "Pending merge demand, capped at the indexing RAM budget when limited.", (double)ram.pending_merge_bytes);
+  r.gauge("luxir_index_ram_admission_held", "1 while document updates are held for the indexing RAM budget.", ram.admission_held ? 1 : 0);
   r.gauge("luxir_index_ram_retained_delete_bytes", "Resident delete packets across all owners; part of the reservations and not freed by flushing.", (double)ram.retained_delete_bytes);
   r.gauge("luxir_storage_ram_bytes", "RAM storage bytes owned by the node; not disk usage.", (double)m.storage_ram.used_bytes);
   r.gauge("luxir_storage_ram_limit_bytes", "RAM storage cap; zero means unlimited or not applicable.", (double)m.storage_ram.limit_bytes);
@@ -149,6 +227,25 @@ void memory(Renderer& r, const api::MemoryStats& m) {
     r.gauge("luxir_allocator_arena_allocated_bytes", "Live arena allocations.", (double)arena->allocated_bytes, PrometheusText::label("arena", name));
     r.gauge("luxir_allocator_arena_resident_bytes", "Allocator estimate of resident arena memory.", (double)arena->resident_bytes, PrometheusText::label("arena", name));
   }
+}
+
+void uncleanExit(Renderer& r, const api::UncleanExitStats& e) {
+  r.gauge("luxir_unclean_exit_info", "The previous process on this data directory did not shut down cleanly; cause is its likeliest reason.", 1,
+          PrometheusText::label("cause", e.cause) + "," + PrometheusText::label("version", e.version));
+  r.gauge("luxir_unclean_exit_timestamp_seconds", "Last sign of life of the previous process (its last memory sample, else its start), since Unix epoch.",
+          (double)(e.last_sample ? e.last_sample : e.started) / 1e3);
+  r.gauge("luxir_unclean_exit_resident_bytes", "Resident memory of the previous process at its last memory sample.", (double)e.resident_bytes);
+  if (e.cgroup_bytes >= 0)
+    r.gauge("luxir_unclean_exit_cgroup_memory_bytes", "Cgroup memory.current of the previous process at its last memory sample.", (double)e.cgroup_bytes);
+  if (e.cgroup_max_bytes > 0)
+    r.gauge("luxir_unclean_exit_cgroup_memory_max_bytes", "Cgroup memory.max of the previous process at its last memory sample.", (double)e.cgroup_max_bytes);
+  std::map<std::pair<std::string_view, std::string_view>, int> running;
+  for (const auto& request : e.requests) running[{request.tenant, request.collection}]++;
+  r.gauge("luxir_unclean_exit_requests", "Requests the previous process was running when it died, including untracked ones.",
+          (double)(e.requests.size() + e.untracked));
+  for (const auto& [id, count] : running)
+    r.gauge("luxir_unclean_exit_collection_requests", "Requests the previous process was running when it died, by collection.",
+            (double)count, PrometheusText::label("tenant", id.first) + "," + PrometheusText::label("collection", id.second));
 }
 
 void scrub(Renderer& r, const api::ScrubStats& s) {
@@ -189,7 +286,9 @@ void collectionActivity(Renderer& r, const api::CollectionActivityStats& a, cons
            std::tuple{"luxir_collection_searches", "luxir_collection_search_seconds_total",
                       "Searches that reached the collection, by outcome.", &a.searches},
            {"luxir_collection_index_batches", "luxir_collection_index_batch_seconds_total",
-            "Index batches the collection's writer processed, by outcome.", &a.index_batches}}) {
+            "Index batches the collection's writer processed, by outcome.", &a.index_batches},
+           {"luxir_collection_commits", "luxir_collection_commit_seconds_total",
+            "Whole commits of the collection, by outcome; kept across writer reopens.", &a.commits}}) {
     auto total = std::string(name) + "_total";
     r.counter(total, help, (double)o->ok, labels + ",outcome=\"ok\"");
     r.counter(total, help, (double)o->error, labels + ",outcome=\"error\"");
@@ -203,10 +302,80 @@ void collectionActivity(Renderer& r, const api::CollectionActivityStats& a, cons
   r.counter("luxir_collection_delete_ids_total", "Accepted delete IDs.", (double)a.delete_ids_accepted, labels);
 }
 
+void indexLock(Renderer& r, const api::IndexLockStats& l, const std::string& labels) {
+  r.histogram("luxir_index_lock_hold_seconds", "How long the writer's index lock was held.", backgroundBounds, l.hold, labels);
+  r.gauge("luxir_index_lock_max_hold_seconds", "The longest index lock hold since the writer opened.", l.max_hold_us / 1e6, labels);
+  r.counter("luxir_index_lock_long_holds_total", "Index lock holds of 100 ms or more.", (double)l.long_holds, labels);
+  r.histogram("luxir_index_lock_wait_seconds", "How long contended acquisitions of the writer's index lock waited.",
+              backgroundBounds, l.wait, labels);
+  r.gauge("luxir_index_lock_max_wait_seconds", "The longest index lock wait since the writer opened.", l.max_wait_us / 1e6, labels);
+  r.counter("luxir_index_lock_long_waits_total", "Index lock waits of 100 ms or more.", (double)l.long_waits, labels);
+  r.counter("luxir_writer_segment_opens_total", "Segment readers the writer opened rather than reused.", (double)l.segment_opens, labels);
+  r.counter("luxir_writer_locked_segment_opens_total", "Segment readers the writer opened while holding its index lock.",
+            (double)l.locked_segment_opens, labels);
+  r.counter("luxir_writer_locked_segment_open_seconds_total", "Time spent opening segment readers under the index lock.",
+            l.locked_segment_open_us / 1e6, labels);
+}
+
+void commitPhases(Renderer& r, const api::CommitPhaseStats& c, const std::string& labels) {
+  r.counter("luxir_commit_phase_commits_total", "Published commits and merge publications timed by phase.", (double)c.commits, labels);
+  constexpr std::string_view help = "Time published commits spent in each phase.";
+  for (auto [phase, us] : {std::pair{"queued", c.queued_us}, {"deletes", c.deletes_us}, {"prepare", c.prepare_us},
+                           {"overlays", c.overlays_us}, {"sync", c.sync_us}, {"publish", c.publish_us},
+                           {"cleanup", c.cleanup_us}})
+    r.counter("luxir_commit_phase_seconds_total", help, us / 1e6, labels + "," + PrometheusText::label("phase", phase));
+  r.gauge("luxir_commit_max_seconds", "The longest published commit since the writer opened, admission to cleanup.", c.max_us / 1e6, labels);
+  r.counter("luxir_commit_synced_files_total", "Files published commits made durable.", (double)c.synced_files, labels);
+}
+
+void deleteLookups(Renderer& r, const api::DeleteLookupStats& d, const std::string& labels) {
+  r.counter("luxir_delete_lookup_segments_total", "Segments commits and delete passes offered delete ids.", (double)d.segments, labels);
+  constexpr std::string_view help = "Delete ids offered to segments, by outcome; offered = clipped + unindexed + filtered + probed.";
+  for (auto [outcome, count] : {std::pair{"offered", d.offered}, {"clipped", d.clipped}, {"unindexed", d.unindexed},
+                                {"filtered", d.filtered}, {"probed", d.probed}, {"found", d.found}})
+    r.counter("luxir_delete_lookup_ids_total", help, (double)count, labels + "," + PrometheusText::label("outcome", outcome));
+}
+
+void bucketSync(Renderer& r, const api::BucketSyncStatus& sync, std::string_view name, std::string_view collection = {}) {
+  auto gauge = [&](std::string_view measure, double value, std::string_view labels = {}) {
+    r.gauge(name, "Bucket snapshot synchronization status.", value,
+            join(join(PrometheusText::label("measure", measure), collection), labels));
+  };
+  gauge("local_generation", (double)sync.local_generation);
+  gauge("bucket_generation", (double)sync.bucket_generation);
+  gauge("bytes_pending", (double)sync.bytes_pending);
+  if (sync.seconds_since_in_sync) gauge("seconds_since_in_sync", *sync.seconds_since_in_sync);
+  gauge("state", 1, PrometheusText::label("state", sync.state));
+}
+
+void s3Client(Renderer& r, const api::S3ClientStats& s) {
+  auto labels = PrometheusText::label("role", s.role);
+  for (auto [name, help, value] : {
+           std::tuple{"luxir_s3_requests_total", "Logical S3 submissions, including submit refusals and excluding provider HTTP.", s.requests},
+           {"luxir_s3_attempts_total", "S3 transfer starts, including failed connects.", s.attempts},
+           {"luxir_s3_retries_total", "Extra S3 transfer starts, including throttling and authentication retries.", s.retries},
+           {"luxir_s3_backoffs_total", "Retry delays scheduled, including delays later cancelled.", s.backoffs},
+           {"luxir_s3_ambiguous_begins_total", "Multipart initiations that may have applied.", s.ambiguous_begins},
+           {"luxir_s3_throttles_total", "Recognized S3 throttle replies.", s.throttles},
+           {"luxir_s3_credential_fetches_total", "Completed credential provider rounds, including the successful open.", s.credential_fetches},
+           {"luxir_s3_credential_failures_total", "Credential provider rounds with a fetch error or refused reply.", s.credential_failures},
+           {"luxir_s3_credential_unchanged_total", "Credential provider rounds that repeated the credentials in use.", s.credential_unchanged},
+           {"luxir_s3_credential_rejections_total", "Rejected credential generations still current at renewal.", s.credential_rejections},
+           {"luxir_s3_auth_replays_total", "S3 requests requeued for new credentials.", s.auth_replays},
+           {"luxir_s3_request_errors_total", "S3 requests completed with an exception, including cancellation.", s.request_errors},
+           {"luxir_s3_unknown_writes_total", "Conditional writes returned as unknown before caller verification.", s.unknown_writes}})
+    r.counter(name, help, (double)value, labels);
+  r.gauge("luxir_s3_credential_waiters", "S3 requests currently waiting for credentials.", (double)s.credential_waiters, labels);
+  if (s.credential_seconds) {
+    r.gauge("luxir_s3_credential_seconds", "Whole seconds remaining until the signing cutoff.", (double)*s.credential_seconds, labels);
+  }
+}
+
 void collections(Renderer& r, const api::StatsResponse& stats) {
   uint64_t available = 0, unavailable = 0;
   for (const auto& c : stats.collections) {
     auto labels = PrometheusText::label("tenant", c.tenant) + "," + PrometheusText::label("collection", c.name);
+    if (c.bucket_sync) bucketSync(r, *c.bucket_sync, "luxir_collection_bucket_sync", labels);
     bool ok = !c.error && !c.shards.empty();
     ++(ok ? available : unavailable);
     r.gauge("luxir_collection_available", "Collection is available for requests.", ok, labels);
@@ -235,7 +404,7 @@ void collections(Renderer& r, const api::StatsResponse& stats) {
     r.gauge("luxir_index_uncommitted_segments", "Flushed segments not in the last published snapshot.",
             t.segments > t.committed_segments ? (double)(t.segments - t.committed_segments) : 0, labels);
     r.gauge("luxir_index_committed_bytes", "Bytes in the current snapshot file descriptors; excludes in-flight and retained files.", (double)t.committed_bytes, labels);
-    if (t.bytes) r.gauge("luxir_index_directory_bytes", "Bytes in the index directory listing, including metadata and in-flight files.", (double)*t.bytes, labels);
+    if (t.bytes) r.gauge("luxir_index_directory_bytes", "Bytes in the index directory listing, including metadata and finished files not yet published.", (double)*t.bytes, labels);
     r.gauge("luxir_index_last_commit_timestamp_seconds", "Last published commit time since Unix epoch; age alone does not imply stale data.", index.commit_time / 1e6, labels);
     r.gauge("luxir_snapshot_pins", "Current snapshot pins.", (double)index.snapshot_pins, labels);
     r.gauge("luxir_snapshot_retained_bytes", "Retired bytes held only by snapshot pins.", (double)index.pin_retained_bytes, labels);
@@ -245,8 +414,15 @@ void collections(Renderer& r, const api::StatsResponse& stats) {
     r.gauge("luxir_inverters", "Indexing inverters by state.", (double)index.inverters_busy, labels + ",state=\"busy\"");
     r.gauge("luxir_inverters", "Indexing inverters by state.", (double)index.inverters_idle, labels + ",state=\"idle\"");
     r.gauge("luxir_inverters", "Indexing inverters by state.", (double)index.inverters_flushing, labels + ",state=\"flushing\"");
-    r.counter("luxir_index_commits_total", "Commits since the writer opened.", (double)index.commits, labels);
+    r.counter("luxir_merge_reclaims_total", "Merges started to reclaim deletes of segments the merge policy no longer merges.", (double)index.reclaim_merges, labels);
+    r.gauge("luxir_index_pending_update_versions", "Writer only: update versions accepted but not yet in a durable commit.", (double)index.pending_update_version, labels);
+    r.gauge("luxir_index_held_update_batches", "Writer only: updates and commits held back while the indexing RAM budget is over its cap.", (double)index.held_update_batches, labels);
+    r.counter("luxir_index_held_update_batches_total", "Writer only: updates and commits held back since the writer opened.", (double)index.held_update_batches_total, labels);
+    r.gauge("luxir_index_held_update_longest_wait_seconds", "Writer only: longest wait of a held update or commit since the writer opened.", index.held_update_longest_wait_us / 1e6, labels);
     r.gauge("luxir_index_retained_delete_bytes", "Delete packets retained by the writer, counted once per packet.", (double)index.retained_delete_bytes, labels);
+    if (index.index_lock) indexLock(r, *index.index_lock, labels);
+    if (index.commit_phases) commitPhases(r, *index.commit_phases, labels);
+    if (index.delete_lookups) deleteLookups(r, *index.delete_lookups, labels);
     if (c.activity) collectionActivity(r, *c.activity, labels);
     cache(r, index.query_cache, labels);
   }
@@ -452,6 +628,59 @@ std::string renderPrometheus(const api::StatsResponse& stats) {
   if (stats.system) systemStats(r, *stats.system);
   if (stats.host) hostStats(r, *stats.host);
   if (stats.scrub) scrub(r, *stats.scrub);
+  if (stats.bucket_sync) bucketSync(r, *stats.bucket_sync, "luxir_bucket_sync");
+  if (stats.s3) s3Client(r, *stats.s3);
+  if (stats.object_retirement_dropped) {
+    r.counter("luxir_object_retirement_dropped_total", "Direct bucket file retirement hints dropped.",
+              (double)*stats.object_retirement_dropped);
+  }
+  if (stats.object_retirement_pending) {
+    r.gauge("luxir_object_retirement_pending", "Queued, held and in-flight direct bucket file retirements.",
+            (double)*stats.object_retirement_pending);
+  }
+  if (stats.object_retirement_retrying) {
+    r.gauge("luxir_object_retirement_retrying", "Direct bucket file retirements on retry lists.",
+            (double)*stats.object_retirement_retrying);
+  }
+  if (stats.object_upload_tail_bytes) {
+    r.gauge("luxir_object_upload_tail_bytes", "Retained direct writer upload buffer capacity.",
+            (double)*stats.object_upload_tail_bytes);
+  }
+  if (stats.object_upload_peak_tail_bytes) {
+    r.gauge("luxir_object_upload_peak_tail_bytes", "Peak retained direct writer upload buffer capacity.",
+            (double)*stats.object_upload_peak_tail_bytes);
+  }
+  if (stats.object_upload_flight_bytes) {
+    r.gauge("luxir_object_upload_flight_bytes", "Direct writer upload capacity charged through retries.",
+            (double)*stats.object_upload_flight_bytes);
+  }
+  if (stats.object_upload_peak_flight_bytes) {
+    r.gauge("luxir_object_upload_peak_flight_bytes", "Peak direct writer upload capacity charged through retries.",
+            (double)*stats.object_upload_peak_flight_bytes);
+  }
+  if (stats.object_merge_stage) {
+    const auto& s = *stats.object_merge_stage;
+    r.gauge("luxir_object_merge_stage_limit_bytes", "Merge staging allowance.", (double)s.limit_bytes);
+    r.gauge("luxir_object_merge_stage_reserved_bytes", "Merge staging bytes reserved.", (double)s.reserved_bytes);
+    r.gauge("luxir_object_merge_stage_peak_reserved_bytes", "Peak merge staging bytes reserved.", (double)s.peak_reserved_bytes);
+    r.counter("luxir_object_merge_stage_staged_total", "Merge input sets staged.", (double)s.staged);
+    r.counter("luxir_object_merge_stage_fallback_limit_total", "Merge staging fallbacks over the allowance.", (double)s.fallback_limit);
+    r.counter("luxir_object_merge_stage_fallback_busy_total", "Forced merges falling back while staging is busy.", (double)s.fallback_busy);
+    r.counter("luxir_object_merge_stage_fallback_space_total", "Merge staging fallbacks for disk space.", (double)s.fallback_space);
+    r.counter("luxir_object_merge_stage_fallback_ram_total", "Merge staging fallbacks for copy RAM.", (double)s.fallback_ram);
+    r.counter("luxir_object_merge_stage_failures_total", "Failures before staged inputs reach the merge.", (double)s.failures);
+    r.counter("luxir_object_merge_stage_ranges_total", "Merge staging range requests.", (double)s.ranges);
+    r.counter("luxir_object_merge_stage_read_bytes_total", "Bytes read for merge staging.", (double)s.read_bytes);
+    r.counter("luxir_object_merge_stage_files_total", "Files installed for merge staging.", (double)s.files);
+    r.counter("luxir_object_merge_stage_mismatches_total", "Merge staging verification mismatches.", (double)s.mismatches);
+    r.counter("luxir_object_merge_stage_busy_deferrals_total", "Automatic merges deferred while staging is busy.", (double)s.busy_deferrals);
+    r.counter("luxir_object_merge_stage_cleanup_errors_total", "Failed merge staging directory removals.", (double)s.cleanup_errors);
+  }
+  if (const auto& cleanup = stats.bucket_cleanup) {
+    r.counter("luxir_bucket_cleanup_keys_removed_total", "Bucket keys removed by cleanup.", (double)cleanup->keys_removed);
+    r.counter("luxir_bucket_cleanup_bytes_removed_total", "Bucket bytes removed by cleanup.", (double)cleanup->bytes_removed);
+  }
+  if (stats.unclean_exit) uncleanExit(r, *stats.unclean_exit);
   r.counter("luxir_multiterm_expansion_refills_total", "Process-wide multi-term expansion refills.", (double)stats.multiterm_expansion_refills);
   r.gauge("luxir_stats_duration_seconds", "Time gathering this response, excluding serialization and transmission.", stats.duration_seconds);
   return out.str();

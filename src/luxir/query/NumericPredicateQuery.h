@@ -22,11 +22,16 @@
 #include <immintrin.h>
 #endif
 
+#include "luxir/query/ExistsQuery.h"
 #include "luxir/query/Query.h"
 #include "luxir/query/PointsMaterialize.h"
 #include "luxir/query/NumericIndexPrice.h"
 #include "luxir/reader/IntColReader.h"
 #include "luxir/reader/PointsReader.h"
+#include "luxir/reader/SharedPartRound.h"
+#include "luxir/store/RequestControl.h"
+#include "luxir/store/ReadScopeBinding.h"
+#include "luxir/util/Once.h"
 #include "CatalogPredicates.h"
 #include "luxir/reader/DocsEnum.h"
 #include "luxir/util/NumericUtils.h"
@@ -135,6 +140,24 @@ public:
   }
 
   std::string_view getField() const { return field; }
+
+  // What a supplier for a segment reads, settled from the column's bounds
+  // before anything is opened: nothing when the range misses them, the
+  // documents with a value when it covers them, else the column, with the
+  // points when the supplier reaches them without first pricing numeric
+  // postings. The read declaration names the same parts.
+  enum class RangeParts : uint8_t { NONE, DOCS, COLUMN, COLUMN_POINTS };
+  RangeParts rangeParts(const DecodedFieldRecord& info) const {
+    const auto* bounds = info.scalarBounds();
+    if (info.docsWithField == 0 || !bounds || getHi() < getLo() || !intersects(bounds->min, bounds->max)) {
+      return RangeParts::NONE;
+    }
+    if (covers(bounds->min, bounds->max)) return RangeParts::DOCS;
+    return info.points() && !info.terms() ? RangeParts::COLUMN_POINTS : RangeParts::COLUMN;
+  }
+
+  void declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
+                    float multiplier) const override;
   int64_t getLo() const { return envelope.lo; }
   int64_t getHi() const { return envelope.hi; }
   bool isExactSet() const { return !exactValues.empty(); }
@@ -231,11 +254,13 @@ public:
   // with IntColReader::Iterator, the benchmark's full column-scan baseline.
   template <class ColIter>
   class PredicateScorer final : public Query::ConstantScorer {
+    static constexpr bool kBulk = std::is_same_v<ColIter, IntColReader::Iterator>;
     IntColReader& reader;
     ColIter iter;
     const NumericPredicateQuery& query;
     bool allMatch;
     bool multi;
+    bool valueRange;  // every document has one value, and one range takes it
     int32_t docid = -1;
 
     LUXIR_INLINE void observe(int32_t doc) {
@@ -264,6 +289,56 @@ public:
       return docid != PostingsReader::END && rankMatches(docid, iter.rank());
     }
 
+    // Bit i: whether values[i] is in the query's range, for the n <= 64 of them.
+    LUXIR_INLINE uint64_t rangeMask(const int64_t* values, int32_t n) const {
+      const uint64_t lo = (uint64_t)query.envelope.lo, width = query.envelopeWidth;
+      uint64_t bits = 0;
+      if (n == 64) [[likely]] {
+        for (int32_t i = 0; i < 64; i++) bits |= (uint64_t)((uint64_t)values[i] - lo <= width) << i;
+        return bits;
+      }
+#pragma GCC novector
+      for (int32_t i = 0; i < n; i++) bits |= (uint64_t)((uint64_t)values[i] - lo <= width) << i;
+      return bits;
+    }
+
+    // The first document of [doc, end) with a value in the range, or end. Loads
+    // nothing but values per document: with the cursor's bounds and the query in
+    // memory, the time of a scan hung on where its loop was in the program.
+    LUXIR_NOINLINE int32_t scanValues(int32_t doc, int32_t end) {
+      const uint64_t lo = (uint64_t)query.envelope.lo, width = query.envelopeWidth;
+      while (doc < end) {
+        auto decoded = iter.values().valuesFrom(doc);
+        const int64_t* values = decoded.data();
+        const int32_t n = (int32_t)std::min<int64_t>((int64_t)decoded.size(), end - doc);
+        int32_t i = 0;
+        while (i < n && (uint64_t)values[i] - lo > width) i++;
+#ifndef NDEBUG
+        for (int32_t k = 0; k < std::min(i + 1, n); k++) observe(doc + k);
+#endif
+        doc += i;
+        if (i < n) break;
+      }
+      return doc;
+    }
+
+    // The same, with the next few values tested here: where many are in the
+    // range, a call for each would cost more than it saves.
+    LUXIR_INLINE int32_t scanRange(int32_t doc, int32_t end) {
+      constexpr int32_t kNear = 4;
+      if (end - doc >= kNear) {
+        auto values = iter.values().valuesFrom(doc);
+        if (values.size() >= (size_t)kNear) {
+#pragma GCC unroll 4
+          for (int32_t i = 0; i < kNear; i++, doc++) {
+            observe(doc);
+            if ((uint64_t)values[(size_t)i] - (uint64_t)query.envelope.lo <= query.envelopeWidth) return doc;
+          }
+        }
+      }
+      return scanValues(doc, end);
+    }
+
     // Calls scan(test) with this column's per-document test. Scans step with
     // iter.nextWhere, which keeps the cursor in registers, and store docid
     // once per call; a single-valued predicate gets its own small loop so the
@@ -284,7 +359,8 @@ public:
                 bool allMatch,
                 float constantScore)
       : Query::ConstantScorer(constantScore), reader(reader), iter(reader),
-        query(query), allMatch(allMatch), multi(reader.multiValued()) {}
+        query(query), allMatch(allMatch), multi(reader.multiValued()),
+        valueRange(kBulk && !allMatch && !multi && iter.allRows() && query.exactValues.empty()) {}
 
     [[gnu::cold]] void reset() override {
       iter.reset();
@@ -311,6 +387,10 @@ public:
     }
 
     int32_t next() override {
+      if constexpr (kBulk) if (valueRange) {
+        if (docid == PostingsReader::END) return docid;
+        return docid = iter.advance(scanRange(docid + 1, iter.rankEnd()));
+      }
       docid = withTest([this](auto test) { return iter.nextWhere(test); });
       return docid;
     }
@@ -318,6 +398,9 @@ public:
       assert(docid < target);
       docid = iter.advance(target);
       if (docid == PostingsReader::END) return docid;
+      if constexpr (kBulk) if (valueRange) {
+        return docid = iter.advance(scanRange(docid, iter.rankEnd()));
+      }
       docid = withTest([this](auto test) {
         return test(docid, iter.rank()) ? docid : iter.nextWhere(test);
       });
@@ -335,6 +418,9 @@ public:
       if (min >= max) return max;
       if (docid < min) docid = iter.advance(min);
       if (docid >= max) return docid;
+      if constexpr (kBulk) if (valueRange) {
+        return docid = iter.advance(scanRange(docid, std::min(max, iter.rankEnd())));
+      }
       docid = withTest([this, max](auto test) {
         if (test(docid, iter.rank())) return docid;
         return iter.nextWhere([&test, max](int32_t doc, int32_t rank) LUXIR_INLINE {
@@ -346,17 +432,47 @@ public:
 
     void intersectCandidateBits(std::span<uint64_t> words, int32_t min) override {
       // Keep each value loop's registers independent of the filter dispatch.
+      // A word's matches gather in a register and are stored once: clearing
+      // a bit per miss made every value test's outcome a branch, which a
+      // filter matching some of a sparse lead's candidates mispredicts.
       docid = withTest([this, words, min](auto test) LUXIR_NOINLINE {
+        uint64_t* const data = words.data();
+        const size_t count = words.size();
         int32_t current = docid;
-        for (size_t w = 0; w < words.size(); w++) {
-          uint64_t candidates = words[w];
-          while (candidates != 0) {
-            int32_t bit = (int32_t)std::countr_zero(candidates);
-            int32_t doc = min + (int32_t)(w * 64) + bit;
-            if (current < doc) current = iter.advance(doc);
-            if (current != doc || !test(doc, iter.rank())) words[w] &= ~(1ULL << bit);
-            candidates &= candidates - 1;
+        int32_t wordMin = min;
+        if (iter.allRows() && current <= min) {
+          // A candidate's rank is its docid, so nothing steps the cursor
+          // per candidate: it moves once, to the last one.
+          const int64_t end = iter.rankEnd();
+          int32_t last = -1;
+          for (size_t w = 0; w < count; w++, wordMin += 64) {
+            uint64_t candidates = data[w];
+            if (candidates == 0) continue;
+            last = wordMin + 63 - (int32_t)std::countl_zero(candidates);
+            if (last >= end) {
+              candidates = wordMin < end ? candidates & ((1ULL << (end - wordMin)) - 1) : 0;
+            }
+            uint64_t matched = 0;
+            for (; candidates != 0; candidates &= candidates - 1) {
+              int32_t bit = (int32_t)std::countr_zero(candidates);
+              matched |= (uint64_t)test(wordMin + bit, wordMin + bit) << bit;
+            }
+            data[w] = matched;
           }
+          return last < 0 ? current : iter.advance(last);
+        }
+        for (size_t w = 0; w < count; w++, wordMin += 64) {
+          uint64_t candidates = data[w];
+          if (candidates == 0) continue;
+          uint64_t matched = 0;
+          do {
+            int32_t bit = (int32_t)std::countr_zero(candidates);
+            int32_t doc = wordMin + bit;
+            if (current < doc) current = iter.advance(doc);
+            if (current == doc) matched |= (uint64_t)test(doc, iter.rank()) << bit;
+            candidates &= candidates - 1;
+          } while (candidates != 0);
+          data[w] = matched;
         }
         return current;
       });
@@ -368,6 +484,20 @@ public:
       if (min >= max) return;
       if (docid < min) docid = iter.advance(min);
       if (docid >= max) return;
+      if constexpr (kBulk) if (valueRange) {
+        const int32_t end = std::min(max, iter.rankEnd());
+        for (int32_t doc = docid, n; doc < end; doc += n) {
+          auto values = iter.values().valuesFrom(doc);
+          int32_t index = doc - min, bit = index & 63;
+          n = (int32_t)std::min<int64_t>((int64_t)values.size(), std::min(end - doc, 64 - bit));
+          words[(size_t)(index >> 6)] |= rangeMask(values.data(), n) << bit;
+#ifndef NDEBUG
+          for (int32_t i = 0; i < n; i++) observe(doc + i);
+#endif
+        }
+        docid = iter.advance(max);
+        return;
+      }
       docid = withTest([this, words, min, max](auto test) {
         auto mark = [&test, words, min, max](int32_t doc, int32_t rank) LUXIR_INLINE {
           if (doc >= max) return true;
@@ -407,7 +537,15 @@ public:
     uint8_t leafCrossing = 0;
     // Classification already establishes the domain of the residual bounds.
     // Do not re-read codec metadata and query kind for every crossing value.
-    bool residualComparable = false;
+    // The residuals are the block's packed slots (NumBlockInfo::
+    // slotComparable): FOR residuals, DICT codes, or the ALP scaled
+    // integers of a block without exceptions. Other blocks (patched ones
+    // among them) decode their CROSSES values and compare those.
+    // The two flags share a byte, which keeps a plan at 20 bytes.
+    bool residualComparable : 1 = false;
+    // A RUNS block whose matching runs are not adjacent: CROSSES values are
+    // compared a run at a time (CrossingValues::runMask), never decoded.
+    bool runs : 1 = false;
     // In-block ranks outside [checkBegin, checkEnd) cannot match; ranks in
     // [insideBegin, insideEnd) all match.
     uint16_t checkBegin = 0;
@@ -656,6 +794,47 @@ public:
     }
   };
 
+  // What a RUNS block's runs settle (classifyBlock): its leaves exactly, and
+  // the in-block ranks [first, last) of its matching runs when those are
+  // adjacent. Returned by value: classifyBlock's plan must not have its
+  // address taken, or it is built on the stack with narrow stores and
+  // copied out whole, a store-forwarding stall on every block classified.
+  struct RunsClass {
+    uint8_t leafInside = 0;
+    uint8_t leafCrossing = 0;
+    bool adjacent = true;
+    uint16_t first = 0;
+    uint16_t last = 0;
+  };
+
+  LUXIR_NOINLINE RunsClass classifyRuns(const IntColReader& reader, int64_t blockNum,
+                                        uint32_t count) const {
+    constexpr uint32_t LEAF = BlockPlan::LEAF_SIZE;
+    int64_t blockStart = blockNum * (int64_t)IntColReader::BLOCK_SIZE;
+    uint8_t leafMatch = 0;
+    uint8_t leafMiss = 0;
+    uint32_t first = count;
+    uint32_t last = 0;
+    bool adjacent = true;
+    reader.valueColumn().forEachRun(blockStart, blockStart + count,
+        [&](int64_t from, int64_t to, int64_t value) {
+          uint32_t begin = (uint32_t)(from - blockStart);
+          uint32_t end = (uint32_t)(to - blockStart);
+          uint8_t leaves = (uint8_t)((2u << ((end - 1) / LEAF)) - (1u << (begin / LEAF)));
+          if (!matchesValue(value)) {
+            leafMiss |= leaves;
+            return;
+          }
+          leafMatch |= leaves;
+          if (first == count) first = begin;
+          else if (last != begin) adjacent = false;
+          last = end;
+        });
+    if (first == count) first = last = 0;
+    return {(uint8_t)(leafMatch & ~leafMiss), (uint8_t)(leafMatch & leafMiss), adjacent,
+            (uint16_t)first, (uint16_t)last};
+  }
+
   BlockPlan classifyBlock(const IntColReader& reader, int64_t blockNum) const {
     BlockPlan plan;
     NumBlockZone zone = reader.blockZone(blockNum);
@@ -687,8 +866,23 @@ public:
       plan.leafCrossing = (uint8_t)((1u << leaves) - 1);
     }
 
+    // A FOR block takes the tests below as they are; what the other kinds
+    // add to them is read out of line (classifyRuns, codecSlotBounds).
     if (plan.leafCrossing != 0) {
-      if (auto bounds = reader.rankBounds(blockNum, envelope.lo, envelope.hi)) {
+      if (reader.blockInfo(blockNum).kind() == NumBlockKind::RUNS) [[unlikely]] {
+        // A RUNS block settles from its runs, one compare per run: the
+        // leaves exactly, and when the matching runs are adjacent (a sorted
+        // or clustered block) the whole block as one inside interval.
+        RunsClass runs = classifyRuns(reader, blockNum, count);
+        plan.leafInside = runs.leafInside;
+        plan.leafCrossing = runs.leafCrossing;
+        if (runs.adjacent) {
+          plan.checkBegin = plan.insideBegin = runs.first;
+          plan.checkEnd = plan.insideEnd = runs.last;
+        } else {
+          plan.runs = true;
+        }
+      } else if (auto bounds = reader.rankBounds(blockNum, envelope.lo, envelope.hi)) {
         plan.checkBegin = (uint16_t)bounds->checkBegin;
         plan.checkEnd = (uint16_t)bounds->checkEnd;
         // An exact set's envelope proves exclusion, not inclusion.
@@ -718,20 +912,35 @@ public:
     }
 
     if (!anyCrossing || isExactSet()) return plan;
-    auto block = reader.blockInfo(blockNum);
-    if (block.residualComparable()) {
-      auto bounds = NumColumnFormat::residualBounds(
-          block, envelope.lo, envelope.hi);
-      // No lattice point falls in the range, so nothing in the block matches.
-      if (bounds.lower > bounds.upper) {
-        assert(!anyInside);
-        return BlockPlan();
-      }
-      plan.residualLower = bounds.lower;
-      plan.residualWidth = bounds.upper - bounds.lower;
-      plan.residualComparable = true;
+    // Every slotComparable kind decodes nondecreasingly in its slot, so the
+    // range maps to one slot interval. A block with exceptions (patched
+    // kinds) decodes and compares, as sloped or wide FOR blocks do.
+    const NumBlockInfo& info = reader.blockInfo(blockNum);
+    NumColumnFormat::ResidualBounds bounds;
+    if (info.residualComparable()) {
+      bounds = NumColumnFormat::residualBounds(info, envelope.lo, envelope.hi);
+    } else if (info.kind() != NumBlockKind::FOR && info.slotComparable()
+               && info.exceptions() == 0) [[unlikely]] {
+      bounds = codecSlotBounds(reader, blockNum);
+    } else {
+      return plan;
     }
+    // No slot falls in the range, so nothing in the block matches.
+    if (bounds.lower > bounds.upper) {
+      assert(!anyInside);
+      return BlockPlan();
+    }
+    plan.residualLower = bounds.lower;
+    plan.residualWidth = bounds.upper - bounds.lower;
+    plan.residualComparable = true;
     return plan;
+  }
+
+  // The slot interval of the range in a DICT or exception-free ALP or
+  // patched block, which searches the block's payload.
+  LUXIR_NOINLINE NumColumnFormat::ResidualBounds codecSlotBounds(
+      const IntColReader& reader, int64_t blockNum) const {
+    return *reader.slotBounds(blockNum, envelope.lo, envelope.hi);
   }
 
   // The values of CROSSES runs, decoded one 128-value codec frame at a time
@@ -760,6 +969,30 @@ public:
 
     LUXIR_NOINLINE void decodeRaw(int64_t rank) {
       rawStart = reader.decodeValueSubBlock(rank, raw, rawCount);
+    }
+
+    // mask() for a RUNS block: each matching run sets its bits at once.
+    LUXIR_NOINLINE uint64_t runMask(int64_t rank, uint32_t n,
+                                    const NumericPredicateQuery& query) const {
+      uint64_t bits = 0;
+      reader.valueColumn().forEachRun(rank, rank + n,
+          [&](int64_t from, int64_t to, int64_t value) {
+            if (!query.matchesValue(value)) return;
+            uint32_t width = (uint32_t)(to - from);
+            uint64_t ones = width == 64 ? ~0ULL : (1ULL << width) - 1;
+            bits |= ones << (from - rank);
+          });
+      return bits;
+    }
+
+    // any() for a RUNS block.
+    LUXIR_NOINLINE bool anyRun(int64_t rank, int64_t end,
+                               const NumericPredicateQuery& query) const {
+      bool found = false;
+      reader.valueColumn().forEachRun(rank, end, [&](int64_t, int64_t, int64_t value) {
+        found = found || query.matchesValue(value);
+      });
+      return found;
     }
 
     LUXIR_INLINE const uint32_t* residualsAt(int64_t rank) {
@@ -853,6 +1086,9 @@ public:
         }
         return bits;
       }
+      // Only blocks that decode reach here, so the runs test stays off the
+      // slot compare path.
+      if (plan.runs) [[unlikely]] return runMask(rank, n, query);
       const int64_t* values = rawAt(rank);
       assert(rank + n <= rawStart + (int64_t)rawCount);
 #pragma GCC novector
@@ -879,6 +1115,7 @@ public:
             }
           }
         } else {
+          if (plan.runs) [[unlikely]] return anyRun(rank, end, query);
           const int64_t* values = rawAt(rank);
           frameEnd = std::min<int64_t>(end, rawStart + (int64_t)rawCount);
 #pragma GCC novector
@@ -1256,6 +1493,9 @@ public:
 
     int32_t advanceWindow(int32_t min, int32_t max) override {
       if (min >= max) return max;
+      // The cached window still holds the decided docs before the last answer.
+      min = std::max(min, docid);
+      if (min >= max) return min;
       if (min >= maxDoc) return docid = PostingsReader::END;
       int32_t limit = std::min(max, maxDoc);
       int32_t found = findInIterationWindow(min);
@@ -1301,60 +1541,12 @@ public:
     int32_t windowStart = 0;
     int32_t windowEnd = 0;
     float constantScore;
-
-    static uint64_t validMask(int32_t remaining) {
-      if (remaining >= 64) return ~0ULL;
-      if (remaining <= 0) return 0;
-      return (1ULL << remaining) - 1ULL;
-    }
+    DomainWindow domain;
 
     void setWindowBounds(int32_t min, int32_t max) {
       windowStart = min;
       windowEnd = (int32_t)std::min<int64_t>(
           std::min(maxDoc, max), (int64_t)min + WINDOW_SIZE);
-    }
-
-    void applyBitFilter(const FixedBitSet& filter) {
-      int32_t sourceWords = (int32_t)FixedBitSet::sizeInWords(filter.size());
-      for (int32_t w = 0; w < WINDOW_WORDS; w++) {
-        int32_t firstDoc = windowStart + (w << 6);
-        int32_t remaining = windowEnd - firstDoc;
-        if (remaining <= 0) {
-          windowBits[(size_t)w] = 0;
-          continue;
-        }
-        int32_t sourceWord = firstDoc >> 6;
-        int32_t shift = firstDoc & 63;
-        uint64_t source = 0;
-        if (sourceWord < sourceWords) {
-          source = filter.words[sourceWord] >> shift;
-          if (shift != 0 && sourceWord + 1 < sourceWords) {
-            source |= filter.words[sourceWord + 1] << (64 - shift);
-          }
-        }
-        windowBits[(size_t)w] &= source & validMask(remaining);
-      }
-    }
-
-    void applyFilter(DocSet* filter) {
-      if (filter == nullptr) return;
-      if (filter->type == DocSet::BITSET) {
-        applyBitFilter(((BitDocSet*)filter)->bits());
-        return;
-      }
-      int32_t nbits = windowEnd - windowStart;
-      for (int32_t w = 0; w < WINDOW_WORDS; w++) {
-        uint64_t bits = windowBits[(size_t)w];
-        while (bits != 0) {
-          int32_t bit = (int32_t)std::countr_zero(bits);
-          int32_t index = (w << 6) + bit;
-          if (index >= nbits) break;
-          if (!filter->get(windowStart + index)) {
-            windowBits[(size_t)w] &= ~(1ULL << bit);
-          }
-          bits &= bits - 1;
-        }
-      }
     }
 
     int32_t windowCardinality() const {
@@ -1364,10 +1556,12 @@ public:
     }
 
     void fillWindow(DocSet* filter, int32_t min, int32_t max) {
-      setWindowBounds(min, max);
+      setWindowBounds(std::min(domain.next(filter, min), max), max);
+      windowEnd = domain.end(filter, windowStart, windowEnd);
       std::fill(windowBits.begin(), windowBits.end(), 0);
+      if (windowStart == windowEnd) return;
       scorer->fillWindowBits(windowBits, windowStart, windowEnd);
-      applyFilter(filter);
+      domain.intersect(filter, windowBits, windowStart, windowEnd);
     }
 
   public:
@@ -1375,6 +1569,7 @@ public:
       unused(target);
       assert(target >= 0 && target <= maxDoc);
       scorer->reset();
+      domain = {};
       windowStart = windowEnd = 0;
     }
 
@@ -1473,6 +1668,11 @@ public:
     NumericPredicateQuery& query;
     IndexReader::FieldSegments segInfos;
     float constantScore;
+    // Cached images only: the view and the segments its suppliers may build on.
+    // The first supplier binds all of their parts in one shared round.
+    IndexReader* cachedView = nullptr;
+    Context::ConsumerSegments cachedConsumers;
+    OnceFlag cachedPartsBound;
 
     // Crossing values cost about 2x a dense scan. Require at least
     // half the values to be structurally prunable before using zone maps.
@@ -1555,7 +1755,7 @@ public:
       return count;
     }
 
-    static constexpr double SCAN_POINTS = 6; // test one value of a scanned column
+    static constexpr double SCAN_POINTS = PointsMaterialize::SCAN_POINTS;
     struct PostingMatches {
       std::span<const TermsEnum::PostingsState> states;
       NumericIndexPrice::PostingsWork work;
@@ -1614,11 +1814,69 @@ public:
           constantScore(constantScore) {
       traits |= IS_CONSTANT_SCORING;
       segInfos = context.topReader.field(query.getField());
+      if (context.topReader.hasCachedBaseImages() && !query.forcedArm) {
+        cachedView = &context.topReader;
+        cachedConsumers = context.consumers();
+      }
     }
 
+    RangeParts rangeParts(const DecodedFieldRecord& info) const { return query.rangeParts(info); }
+
+    // The parts of rangeParts, which a supplier for this segment pins whole.
+    void addSupplierParts(SharedPartRound& round, IndexReader::Segment& segment,
+                          const DecodedFieldRecord& info) const {
+      auto parts = rangeParts(info);
+      if (parts == RangeParts::NONE) return;
+      auto& postings = segment.postingsReader();
+      auto& core = postings.core();
+      if (info.docsWithField != postings.maxDoc()) round.add(core, info.docsBitmap(), PartKind::DOCS_BITMAP);
+      if (parts == RangeParts::DOCS) return;
+      const auto& column = *info.numberColumn();
+      round.add(core, column.blocks(), PartKind::COLUMN);
+      round.add(core, column.index(), PartKind::COLUMN_INDEX);
+      if (auto ranks = info.endValueRanks()) round.add(core, ranks, PartKind::COLUMN_INDEX);
+      if (parts != RangeParts::COLUMN_POINTS) return;
+      round.add(core, info.points()->leaves(), PartKind::POINTS);
+      round.add(core, info.pointsDirectory(), PartKind::POINTS_INDEX);
+    }
+
+    // Without this, each segment's supplier waits on three to four dependent
+    // reads of its own. Waits until the root's proof settles which segments
+    // execution visits, so a pruned segment reads nothing.
+    void bindCachedParts() {
+      if (!cachedConsumers.settled()) return;
+      callOnce(cachedPartsBound, [this] {
+        if (auto* caller = currentReadFrame.caller) caller->check();
+        auto* scope = currentReadScope();
+        if (!scope) return;
+        try {
+          SharedPartRound round(*scope);
+          for (auto& segment : cachedView->segments()) {
+            if (!cachedConsumers.includes((size_t)segment.ord)) continue;
+            if (const auto* info = segmentInfo(segment)) addSupplierParts(round, segment, *info);
+          }
+          if (round.finish()) skipCount(SkipStats::numericPartRounds);
+        } catch (const RequestInterrupted&) {
+          throw;
+        } catch (...) {
+          // Best effort: each supplier still reads its own parts on demand.
+        }
+      });
+    }
+
+    // A single-valued column-only count may decode this many crossing values
+    // at supplier level: points decode up to two 512-value boundary leaves per
+    // interval there, and two blocks leave room for a few jittered leaves
+    // around each bound.
+    static constexpr int64_t SUPPLIER_CROSSING_VALUES =
+        2 * (int64_t)IntColReader::BLOCK_SIZE;
+
     // Bounds answer covering and disjoint ranges without opening points.
-    // Partial single-valued indexed counts resolve at supplier construction;
-    // other counts walk the column only at execution.
+    // Partial single-valued indexed counts resolve at supplier construction.
+    // A single-valued column without points or postings bounds its crossing
+    // values from the leaf zones: with none the count is exact, else the
+    // supplier decodes the crossing leaves, at supplier level while they are
+    // few. Other counts walk the column only at execution.
     CountShortcut countShortcutImpl(IndexReader::Segment& segment, DocSet* domain) override {
       if (query.forcedArm) return countBound(segment, domain, segment.maxDoc());
       if (query.getHi() < query.getLo()) return {0, CountHow::METADATA};
@@ -1637,8 +1895,21 @@ public:
           ? CountHow::METADATA
           : (info->points() || (info->flags & FieldType::INDEX_DOCS)) && !info->endValueRanks()
               ? CountHow::SUPPLIER : CountHow::ITERATE;
-      auto shortcut = countBound(segment, domain, info->docsWithField, how);
-      if (shortcut.how == CountHow::SUPPLIER) shortcut.resolver = this;
+      int64_t docs = info->docsWithField;
+      if (how == CountHow::ITERATE && !info->endValueRanks() && !query.isExactSet()) {
+        // Single-valued, so a value is a document. The leaf zones are in the
+        // column index; the value blocks are read only if the count resolves.
+        IntColReader::Index index(segment.postingsReader(), *info);
+        auto summary = index.leafMeta().summarizeRange(query.getLo(), query.getHi());
+        docs = info->numValues - summary.outside;
+        int64_t crossing = docs - summary.insideLower;
+        how = crossing == 0 ? CountHow::METADATA
+            : crossing <= SUPPLIER_CROSSING_VALUES ? CountHow::SUPPLIER : CountHow::INDEX_WALK;
+      }
+      auto shortcut = countBound(segment, domain, docs, how);
+      if (shortcut.how == CountHow::SUPPLIER || shortcut.how == CountHow::INDEX_WALK) {
+        shortcut.resolver = this;
+      }
       return shortcut;
     }
 
@@ -2447,8 +2718,23 @@ public:
         MemPool& targetPool, IndexReader::Segment& segment,
         Query::SupplierExecutionMode executionMode) override {
       unused(executionMode);
-      if (!query.forcedArm && query.getHi() < query.getLo()) return nullptr;
       const auto* segInfo = segmentInfo(segment);
+      if (!query.forcedArm) {
+        // A covered segment matches its documents with a value, so it reads
+        // only them; a missed one reads nothing.
+        auto parts = segInfo ? rangeParts(*segInfo) : RangeParts::NONE;
+        if (parts == RangeParts::NONE) return nullptr;
+        if (cachedView) bindCachedParts();
+        if (parts == RangeParts::DOCS) {
+          return targetPool.make<ExistsQuery::Weight::Supplier>(segment, *segInfo, constantScore, needsScores(), true);
+        }
+      }
+      return columnSupplier(targetPool, segment, segInfo);
+    }
+
+    // A supplier over the column, whatever the range's relation to its bounds.
+    Supplier* columnSupplier(MemPool& targetPool, IndexReader::Segment& segment,
+                             const DecodedFieldRecord* segInfo) {
       auto* reader = segInfo ? targetPool.make<IntColReader>(segment.postingsReader(), *segInfo)
           : nullptr;
       const auto* bounds = segInfo ? segInfo->scalarBounds() : nullptr;
@@ -2544,14 +2830,14 @@ public:
 
     Query::Scorer* createPointsScorerForTests(MemPool& targetPool,
                                               IndexReader::Segment& segment) {
-      auto* supplier = static_cast<Supplier*>(scorerSupplier(targetPool, segment));
+      auto* supplier = columnSupplier(targetPool, segment, segmentInfo(segment));
       return supplier == nullptr ? nullptr
           : supplier->createPointsScorerForTests(targetPool);
     }
 
     Query::Scorer* createComplementScorerForTests(
         MemPool& targetPool, IndexReader::Segment& segment) {
-      auto* supplier = static_cast<Supplier*>(scorerSupplier(targetPool, segment));
+      auto* supplier = columnSupplier(targetPool, segment, segmentInfo(segment));
       return supplier == nullptr ? nullptr
           : supplier->createComplementScorerForTests(targetPool);
     }

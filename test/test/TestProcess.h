@@ -6,6 +6,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <poll.h>
 #include <spawn.h>
 #include <sys/socket.h>
@@ -53,7 +54,8 @@ public:
   static void reply(char value) { send(childSocket, value); }
   static char command() { return receive(childSocket); }
 
-  TestProcess(const std::filesystem::path& path, std::string role) {
+  TestProcess(const std::filesystem::path& path, std::string role,
+              std::function<void(std::vector<std::string>&)> editEnvironment = {}) {
     int fds[2];
     if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) < 0) throw std::runtime_error("test socketpair failed");
     auto close = scope_guard([&] { ::close(fds[0]); ::close(fds[1]); });
@@ -77,6 +79,7 @@ public:
     }
     environment.push_back("LUXIR_TEST_PROCESS_ROLE=" + role);
     environment.push_back("LUXIR_TEST_PROCESS_PATH=" + path.string());
+    if (editEnvironment) editEnvironment(environment);
     std::vector<char*> env;
     for (auto& entry : environment) env.push_back(entry.data());
     env.push_back(nullptr);

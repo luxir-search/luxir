@@ -6,6 +6,7 @@
 #include "luxir/analysis/Analyzer.h"
 #include "luxir/codec/VectorCodec.h"
 #include "luxir/reader/Postings.h"
+#include "luxir/search/Similarity.h"
 #include "luxir/util/DateTime.h"
 #include "luxir/util/StrRef.h"
 #include "luxir/value/ValueTypes.h"
@@ -42,6 +43,11 @@ struct CoerceContext {
 // before indexing any data.
 class FieldType {
 public:
+  // Ingest only: a zero-length string counts as no value. Set from the schema's
+  // coerce option on INT, FLOAT, DOUBLE and DECIMAL fields; query parsing still
+  // rejects it.
+  bool emptyStringIsMissing = false;
+
   // Field records persist these ordinals. Append new types and update LAST_TYPE.
   enum Type {
     NONE=0,
@@ -62,7 +68,8 @@ public:
     // [min, max] interval (RangeFieldType); the column holds two encoded
     // int64 values per document, min then max.
     INTERVAL,
-    LAST_TYPE = INTERVAL
+    SPARSE_VECTOR, // f16-in-freq postings
+    LAST_TYPE = SPARSE_VECTOR
   };
 
   enum class Storage { NONE, TERMS, TEXT, BIN, INT64, VECTOR };
@@ -71,7 +78,7 @@ public:
     switch (type) {
       case NONE: case NESTED: return Storage::NONE;
       case STRING: case ID: case IP: return Storage::TERMS;
-      case TEXT: return Storage::TEXT;
+      case TEXT: case SPARSE_VECTOR: return Storage::TEXT;
       case BIN: return Storage::BIN;
       case INT: case FLOAT: case DOUBLE: case DATE: case GEO_POINT: case BOOLEAN: case DECIMAL: case INTERVAL: return Storage::INT64;
       case VECTOR: return Storage::VECTOR;
@@ -84,6 +91,10 @@ public:
   static constexpr bool isNumericColumn(Type type) {
     return storage(type) == Storage::INT64 && type != GEO_POINT && type != INTERVAL;
   }
+
+  // Every type in the shared int64 column, also geo points and intervals:
+  // the column layout is the same, only the meaning of each value differs.
+  static constexpr bool isInt64Column(Type type) { return storage(type) == Storage::INT64; }
 
   static constexpr uint32_t DICTIONARY_BOUNDS_CAP = 32;
 
@@ -116,9 +127,18 @@ public:
   // Type support only; callers validate indexing and column configuration.
   virtual uint32_t capabilities() const;
   virtual std::string_view capabilityRemedy(uint32_t required) const { return {}; }
+  // The schema type name in errors; a class sharing a physical type can differ.
+  virtual std::string_view typeLabel() const { return typeName(type_); }
   bool supports(uint32_t required) const { return (capabilities() & required) == required; }
   void requireCapability(uint32_t required, std::string_view operation,
                          std::string_view fieldName) const;
+
+  // Physical projection available to index sorting under this configuration.
+  enum class KeyProjection { NONE, NUMBER, TERM, HILBERT };
+  virtual KeyProjection keyProjection() const {
+    return hasColumn() && storage(type_) == Storage::INT64 && supports(SORT)
+        ? KeyProjection::NUMBER : KeyProjection::NONE;
+  }
 
   using flag_type = int32_t;
 
@@ -137,19 +157,32 @@ public:
   static constexpr flag_type MULTI_ARRAY = (1 << 7);
   static constexpr flag_type NUM_TOKENS_APPROX = (1 << 8);
   static constexpr flag_type NUM_TOKENS_EXACT = (1 << 9);
+  // TEXT storage: no per-doc length norms. Fields without freqs never carry norms.
+  static constexpr flag_type OMIT_NORMS = (1 << 10);
 
   // Schema-only roles.
   static constexpr flag_type ABSTRACT = (1 << 29);  // Usable via suffix matching or inheritance.
   static constexpr flag_type DERIVED = (1 << 30);   // Named representation of a logical field.
+  // A plugin field type's output: its values come from the type's split of
+  // the submitted value, not the value itself (see FieldTypeRegistry.h).
+  static constexpr flag_type PLUGIN_OUTPUT = (1 << 25);
+  // An output addressable by its exact name only: no patterns or catalogs.
+  static constexpr flag_type OUTPUT_EXPLICIT = (1 << 26);
+  // An output only its type reaches: a request naming it gets the error of an
+  // unknown name, and it is in no pattern or catalog.
+  static constexpr flag_type OUTPUT_PRIVATE = (1 << 27);
+  // An output whose values a request cannot retrieve by name.
+  static constexpr flag_type NOT_RETRIEVABLE = (1 << 28);
 
-  static constexpr flag_type SCHEMA_ROLES = ABSTRACT | DERIVED;
+  static constexpr flag_type SCHEMA_ROLES = ABSTRACT | DERIVED | PLUGIN_OUTPUT | OUTPUT_EXPLICIT
+      | OUTPUT_PRIVATE | NOT_RETRIEVABLE;
   // Every recognized flag, including the roles that stay in the schema.
   static constexpr flag_type KNOWN_FLAGS = [] {
     constexpr flag_type bits[] = {
       INDEX_DOCS, INDEX_DOCS_FREQS ^ INDEX_DOCS,
       INDEX_DOCS_FREQS_POSITIONS ^ INDEX_DOCS_FREQS,
       COLUMN_STORED, MULTI_VALUED, STORED, INDEX_RANGE, MULTI_ARRAY,
-      NUM_TOKENS_APPROX, NUM_TOKENS_EXACT
+      NUM_TOKENS_APPROX, NUM_TOKENS_EXACT, OMIT_NORMS
     };
     flag_type used = SCHEMA_ROLES;
     for (auto bit : bits) {
@@ -166,6 +199,8 @@ public:
   const bool rawTextTerms;
   // Determines indexed and query term bytes.
   TermPolicy longTerms = TermPolicy::HASH128;
+  // BM25 scoring parameters; read at query time, so changes need no reindex.
+  Bm25Params bm25;
   // When STORED is set, raw values are routed to the stored-fields resource
   // with this name (default: Postings::STORED_DEFAULT_RESOURCE).  Shared by
   // TEXT, STRING, and ID.  Ignored by field types that don't support STORED.
@@ -197,6 +232,9 @@ public:
 
   bool isAbstract() { return (bool) (flags_ & ABSTRACT); }
   bool isDerived() const { return (bool) (flags_ & DERIVED); }
+  bool isPluginOutput() const { return (bool) (flags_ & PLUGIN_OUTPUT); }
+  // Left out of patterns and catalogs: an explicit or private output.
+  bool hiddenOutput() const { return (bool) (flags_ & (OUTPUT_EXPLICIT | OUTPUT_PRIVATE)); }
 
   // Segment flags record the schema's indexing and value semantics. End ranks
   // are optional for singleton columns.
@@ -218,21 +256,28 @@ public:
   // bit-and would report a DOCS-only field as having freqs/positions.
   static bool hasFreqs(flag_type flags) { return (flags & INDEX_DOCS_FREQS) == INDEX_DOCS_FREQS; }
   static bool hasPositions(flag_type flags) { return (flags & INDEX_DOCS_FREQS_POSITIONS) == INDEX_DOCS_FREQS_POSITIONS; }
+  // Length norms (and the block impacts built from them) for TEXT postings.
+  static bool hasNorms(Type type, flag_type flags) {
+    return type == TEXT && hasFreqs(flags) && !(flags & OMIT_NORMS);
+  }
 
   bool hasFreqs() { return hasFreqs(flags_); }
 
   bool hasPositions() { return hasPositions(flags_); }
 
-  bool hasNumTokens() { return (bool) (flags_ & (NUM_TOKENS_APPROX | NUM_TOKENS_EXACT)); }
+  bool hasNorms() const { return hasNorms(type_, flags_); }
+  bool hasStoredPhraseSource() const {
+    return isStored() && (type_ == TEXT || type_ == STRING || type_ == ID);
+  }
 
   bool multiValued() { return (bool) (flags_ & MULTI_VALUED); }
   bool multiArray() const { return (flags_ & MULTI_ARRAY) != 0; }
   bool multiSet() const { return (flags_ & MULTI_VALUED) && !multiArray(); }
   static bool arrayOnly(Type type) { return type == TEXT || type == VECTOR || type == GEO_POINT; }
 
-  bool hasColumn() { return (bool) (flags_ & COLUMN_STORED); }
+  bool hasColumn() const { return (bool) (flags_ & COLUMN_STORED); }
 
-  bool isStored() { return (bool) (flags_ & STORED); }
+  bool isStored() const { return (bool) (flags_ & STORED); }
 
   // ---- Val -> field-native coercion ----
   // One contract shared by ingest and query build so both sides coerce
@@ -314,6 +359,15 @@ public:
   // The compiled plan (analysis/Analyzer.h), shared by fields inheriting the same
   // authored definition; equal inline definitions may have separate plans.
   std::shared_ptr<const Analyzer> analyzer_;
+  bool storedPhrases = false;
+  // Whether the field can tell a phrase from its words.
+  bool matchesPhrases() { return hasPositions() || storedPhrases; }
+  bool offsets = true;  // Record position checkpoints beside stored text.
+
+  // Positions jump by this between values of a multi-valued text field. The
+  // gap discourages ordinary phrase matches but does not isolate values:
+  // slop >= 100 can cross the boundary (adjacent raw positions differ by 101).
+  static constexpr int POSITION_INCREMENT_GAP = TextPosition::GAP;
 
   TextFieldType(std::string_view name, int flags, std::shared_ptr<const Analyzer> analyzer)
     : FieldType(name, FieldType::TEXT, flags, true), analyzer_(std::move(analyzer)) {}
@@ -342,6 +396,12 @@ public:
 class StrFieldType : public FieldType {
 public:
   std::shared_ptr<const Analyzer> normalizer;
+  // Set only by FlattenedFieldType; see flattenedType().
+  const bool flattened = false;
+
+  KeyProjection keyProjection() const override {
+    return hasColumn() && (segmentFlags() & INDEX_DOCS) ? KeyProjection::TERM : KeyProjection::NONE;
+  }
 
   StrFieldType(std::string_view name, int flags=INDEX_DOCS | COLUMN_STORED,
                std::shared_ptr<const Analyzer> normalizer = {})
@@ -353,7 +413,53 @@ public:
 
   std::string_view coerceTerm(const api::Val& val, std::string_view fieldName,
                               std::span<char> buf) const override;
+
+protected:
+  StrFieldType(std::string_view name, int flags, bool flattened)
+    : FieldType(name, FieldType::STRING, flags, true), flattened(flattened) {}
 };
+
+// The FLATTENED schema class. Each value is a JSON object whose leaves are
+// indexed into this one multi-valued STRING field (schema/Flattened.h):
+//
+//   "<key path>\0<leaf>"   one per leaf, the key path joining keys with '.'
+//   "\0<leaf>"             the same leaf without its key (bare-value terms)
+//
+// Segments record a plain STRING with an ord column, so writers, merges and
+// readers are unchanged and the index format does not move. A query or facet
+// on "field.key.path" resolves to the root with that path's term prefix
+// (ResolvedFieldHandle::flatPrefix), so only term-dictionary operations apply.
+class FlattenedFieldType final : public StrFieldType {
+public:
+  static constexpr int32_t DEFAULT_DEPTH_LIMIT = 20;
+  // Ingest-time options: kept out of the signature, since changing them does
+  // not change what existing segments hold.
+  int32_t depthLimit;
+  int32_t ignoreAbove;  // leaves longer than this are not indexed; 0 = no limit
+
+  FlattenedFieldType(std::string_view name, int flags, int32_t depthLimit = DEFAULT_DEPTH_LIMIT,
+                     int32_t ignoreAbove = 0)
+    : StrFieldType(name, flags, true), depthLimit(depthLimit), ignoreAbove(ignoreAbove) {}
+
+  void signatureProps(SignatureProps& out) const override;
+  // Term-dictionary operations only: values have no per-key column, and an
+  // automaton would have to skip the key path inside each term.
+  uint32_t capabilities() const override {
+    return MATCH | ANY_OF | PREFIX | RANGE | FIELD_FACET | TERM_FILTER;
+  }
+  std::string_view capabilityRemedy(uint32_t) const override {
+    return "flattened fields support match, any_of, prefix, range and exists queries and field facets";
+  }
+  std::string_view typeLabel() const override { return "flattened"; }
+  // Terms mix key paths, so no term orders a document.
+  KeyProjection keyProjection() const override { return KeyProjection::NONE; }
+};
+
+// The field as a FLATTENED field, or null.
+inline const FlattenedFieldType* flattenedType(const FieldType* type) {
+  if (type == nullptr || type->type_ != FieldType::STRING) return nullptr;
+  return static_cast<const StrFieldType*>(type)->flattened ? static_cast<const FlattenedFieldType*>(type) : nullptr;
+}
 
 class IpFieldType : public FieldType {
 public:
@@ -467,13 +573,38 @@ public:
 // DATE stores int64 epoch units directly in the standard int column. Signed
 // counts sort chronologically without a transform. Numeric ingest uses the
 // field's unit; ISO text is converted from milliseconds plus a sub-ms remainder.
+//
+// A local date (schema type LOCAL_DATE) is a calendar date with no time of
+// day: a birthday or an invoice date.  It stores the same int64 epoch millis
+// of UTC midnight in the same column, so segments, sorting, merging and
+// output are DATE's, and the segment records FieldType::DATE.  What differs
+// is the civil frame: ingest accepts only values at UTC midnight, and query
+// literals, date math and calendar range facets resolve in UTC whatever the
+// request or facet time_zone, so a date never shifts into a neighbouring day.
 class DateFieldType : public FieldType {
 public:
   DateUnit unit;
+  const bool local;
 
-  DateFieldType(std::string_view name, int flags=COLUMN_STORED, DateUnit unit=DateUnit::MILLIS)
-    : FieldType(name, FieldType::DATE, flags), unit(unit) {
+  DateFieldType(std::string_view name, int flags=COLUMN_STORED, DateUnit unit=DateUnit::MILLIS,
+                bool local=false)
+    : FieldType(name, FieldType::DATE, flags), unit(unit), local(local) {
     typeParametersForUnit(unit);
+    assert(!local || unit == DateUnit::MILLIS);
+  }
+
+  // Whether `fieldType` is a DATE field with calendar-date semantics.
+  static bool isLocal(FieldType& fieldType) {
+    return fieldType.type() == FieldType::DATE && ((DateFieldType&)fieldType).local;
+  }
+
+  // The civil frame this field resolves literals in: UTC for a local date,
+  // the request's zone otherwise.
+  CoerceContext frame(const CoerceContext& context) const {
+    if (!local) return context;
+    CoerceContext utc = context;
+    utc.timeZone = TimeZone::utc();
+    return utc;
   }
 
   static uint32_t typeParametersForUnit(DateUnit unit);
@@ -505,6 +636,8 @@ public:
   bool ignoreMalformed;
   // Accept a third (z, altitude) coordinate and drop it; otherwise reject it.
   bool ignoreZValue;
+
+  KeyProjection keyProjection() const override { return hasColumn() ? KeyProjection::HILBERT : KeyProjection::NONE; }
 
   GeoPointFieldType(std::string_view name, int flags=COLUMN_STORED,
                     bool ignoreMalformed = false, bool ignoreZValue = true)
@@ -575,6 +708,20 @@ public:
   IntWindow coerceIngestBound(const api::Val& val, LiteralUse use, std::string_view fieldName,
       const CoerceContext& context) const;
 
+};
+
+class SparseVectorFieldType : public FieldType {
+public:
+  static constexpr flag_type FLAGS = INDEX_DOCS_FREQS | OMIT_NORMS;
+
+  explicit SparseVectorFieldType(std::string_view name)
+    : FieldType(name, SPARSE_VECTOR, FLAGS) {
+    longTerms = TermPolicy::REJECT;
+  }
+
+  uint32_t capabilities() const override { return MATCH | ANY_OF; }
+  std::string_view coerceTerm(const api::Val& val, std::string_view fieldName,
+                            std::span<char> buf) const override;
 };
 
 // Unique id field
@@ -692,6 +839,11 @@ public:
   Metric metric() const { return metric_; }
   bool normalized() const { return normalized_; }
   bool normalizeOnWrite() const { return normalizeOnWrite_; }
+  // Whether segments written under this type get unit vectors: cosine with
+  // write-time normalization or caller-asserted unit input.  A segment records
+  // what it got on its column (VectorReader::writtenUnit); readers and merges
+  // never take it from here.
+  bool writesUnitVectors() const { return metric_ == METRIC_COSINE && (normalized_ || normalizeOnWrite_); }
   VectorEncoding encoding() const { return encoding_; }
   const VectorAnnConfig& ann() const { return ann_; }
 

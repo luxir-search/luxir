@@ -85,14 +85,14 @@ protected:
     std::array<int32_t, 256> maxTfPerNorm;
     for (int32_t span = 0; span < numSpans; span++) {
       expected.offsets.push_back((int32_t) expected.tfs.size());
-      if (!(hasFreqs && hasNorms)) {
+      if (!hasFreqs) {
         continue;
       }
       maxTfPerNorm.fill(0);
       int32_t start = span * spanDocs;
       int32_t end = std::min(start + spanDocs, numDocs);
       for (int32_t doc = start; doc < end; doc++) {
-        int32_t norm = SmallFloat::intToByte4(impactTokenCountForDoc(doc));
+        int32_t norm = hasNorms ? SmallFloat::intToByte4(impactTokenCountForDoc(doc)) : 0;
         maxTfPerNorm[(size_t) norm] = std::max(maxTfPerNorm[(size_t) norm], impactTfForDoc(doc));
       }
       int32_t runningMaxTf = 0;
@@ -186,7 +186,7 @@ protected:
       }
       writer.endTerm(tref);
       finfo.setPostings(writer.endField());
-      luxir::test::writeFieldPresence(postingsWriter, finfo, std::views::iota(0, (int32_t)tfs.size()));
+      luxir::test::writeTextFieldPresence(postingsWriter, finfo, std::views::iota(0, (int32_t)tfs.size()), norms);
     }
     luxir::test::writeUnversionedRuns(postingsWriter);
     postingsWriter.finish();
@@ -401,7 +401,7 @@ protected:
       for (const auto& model : models) {
         for (const auto& posting : model.postings) docs.insert(posting.docid);
       }
-      luxir::test::writeFieldPresence(postingsWriter, finfo, docs);
+      luxir::test::writeTextFieldPresence(postingsWriter, finfo, docs, norms);
     }
     luxir::test::writeUnversionedRuns(postingsWriter);
     postingsWriter.finish();
@@ -464,7 +464,7 @@ protected:
       TextWriter writer(postingsWriter);
       auto& finfo = postingsWriter.addField(SpaceOrdinal::ROOT, "f");
       finfo.header.type = FieldType::TEXT;
-      finfo.header.flags = FieldType::INDEX_DOCS_FREQS;
+      finfo.header.flags = FieldType::INDEX_DOCS_FREQS | FieldType::OMIT_NORMS;
       writer.startField(finfo.space, finfo);
 
       TermRef tref(pool, term.data(), (uint32_t) term.size());
@@ -1647,12 +1647,12 @@ TEST_F(DocsEnumAdvanceTest, blockImpactHeadersRoundTrip) {
   std::vector<int32_t> expectedNoNorms = expectedBlockMinNorm(N, false);
   DocsEnumMeta::ImpactFrontiers expectedFrontiers =
       expectedSpanFrontiers(N, true, true, Postings::DOCS_BLOCK_SIZE);
-  DocsEnumMeta::ImpactFrontiers expectedNoFrontiers =
-      expectedSpanFrontiers(N, true, false, Postings::DOCS_BLOCK_SIZE);
   DocsEnumMeta::ImpactFrontiers expectedGroupFrontiers =
       expectedSpanFrontiers(N, true, true, DocsEnumMeta::L1_DOCS);
-  DocsEnumMeta::ImpactFrontiers expectedNoGroupFrontiers =
-      expectedSpanFrontiers(N, true, false, DocsEnumMeta::L1_DOCS);
+  auto zeroNormFrontiers = expectedSpanFrontiers(N, true, false, Postings::DOCS_BLOCK_SIZE);
+  auto zeroNormGroupFrontiers = expectedSpanFrontiers(N, true, false, DocsEnumMeta::L1_DOCS);
+  auto docsOnlyFrontiers = expectedSpanFrontiers(N, false, false, Postings::DOCS_BLOCK_SIZE);
+  auto docsOnlyGroupFrontiers = expectedSpanFrontiers(N, false, false, DocsEnumMeta::L1_DOCS);
 
   {
     TestIndex testIndex;
@@ -1685,10 +1685,10 @@ TEST_F(DocsEnumAdvanceTest, blockImpactHeadersRoundTrip) {
                                 &expectedFrontiers, &expectedGroupFrontiers);
   }
 
-  checkRawImpactHeaders(FieldType::INDEX_DOCS_FREQS, expectedFreqImpacts, expectedNoNorms, N,
-                        "docs+freqs", &expectedNoFrontiers, &expectedNoGroupFrontiers);
+  checkRawImpactHeaders(FieldType::INDEX_DOCS_FREQS | FieldType::OMIT_NORMS, expectedFreqImpacts,
+                        expectedNoNorms, N, "docs+freqs", &zeroNormFrontiers, &zeroNormGroupFrontiers);
   checkRawImpactHeaders(FieldType::INDEX_DOCS, expectedDocsOnlyImpacts, expectedNoNorms, N,
-                        "docs-only", &expectedNoFrontiers, &expectedNoGroupFrontiers);
+                        "docs-only", &docsOnlyFrontiers, &docsOnlyGroupFrontiers);
 }
 
 TEST_F(DocsEnumAdvanceTest, packedL1GroupFrontierRoundTripShapesAndWidths) {

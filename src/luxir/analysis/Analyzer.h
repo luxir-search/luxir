@@ -414,8 +414,17 @@ std::unique_ptr<TokenStream> makeAccentFoldFilter(std::unique_ptr<TokenStream> s
 class AnalysisRegistry;
 namespace api { struct AnalyzerComponent; struct AnalyzerDef; }  // authored definitions (api/luxir_types.hpp)
 
+// Absolute positions include removed tokens and the gap between values.
+struct TextPosition {
+  static constexpr int GAP = 100;
+  int64_t current = -1;
+
+  int64_t step(int increment) { return current += increment; }
+};
+
 // Component factories, Lucene's TokenizerFactory / TokenFilterFactory split:
-// one factory per configured component, built ONCE at schema-build time from
+// one factory per configured component, built ONCE per compiled definition
+// (at registry freeze for a named analyzer, at schema build otherwise) from
 // the authored name + params by the registry below, creating a fresh
 // non-thread-safe stage per chain.  Expensive shared state (a stop set, a
 // synonym map) belongs in the factory, which the compiled Analyzer below
@@ -424,6 +433,12 @@ class TokenStreamFactory {
 public:
   std::string name;       // registry name, e.g. "unicode_word", "lowercase"
   bool stateful = false;  // the stage buffers state across tokens; a chain containing one must reset() per value
+  // Each position has at most one token. Spans are nonempty, ordered, disjoint
+  // and on character boundaries; a filter keeps or drops a token, never changes
+  // its span. Analyzing a value from its start or any token's start, up to any
+  // later token's start or the end, gives the tokens of the whole walk there.
+  // Only a slice that starts at a token may change that token's increment.
+  bool tokenLocal = false;
   virtual ~TokenStreamFactory() = default;
 };
 
@@ -474,9 +489,10 @@ private:
 public:
   std::unique_ptr<TokenStream> tail; // the top of the chain; pull from here
   bool stateful;                     // true iff any stage buffers state across tokens/values
+  const bool tokenLocal;             // all stages opt in and the chain has no char filters
 
   TokenChain(Tokenizer &head, std::unique_ptr<TokenStream> tail, bool stateful = false,
-             std::vector<CharStage> cleanups = {});
+             std::vector<CharStage> cleanups = {}, bool tokenLocal = false);
 
   TokenChain(const TokenChain&) = delete;
   TokenChain& operator=(const TokenChain&) = delete;
@@ -497,6 +513,13 @@ public:
     if (stateful) tail->reset();
   }
 
+  // Whether the tokenizer finds a word in a value, also one that a filter drops.
+  bool hasWord(std::string_view value) {
+    setValue(value);
+    reset();
+    return head.incrementToken();
+  }
+
   // Read once after incrementToken() returns false, before the next value.
   // Chains without stop filters keep this at zero, with no per-token work.
   int end() { return head.getToken().finalPositionIncrement; }
@@ -513,6 +536,7 @@ public:
   bool hasCharFilters() const noexcept { return !charStages.empty(); }
   // Token ends exclude trailing deletions; this is not the source value's length.
   int sourceOffset(int offset, bool isEnd);
+
 private:
   void normalizeCharFilters(std::string& term);
   void setFilteredValue(std::string_view value);
@@ -520,8 +544,8 @@ private:
 
 
 // The compiled analysis plan for one effective AnalyzerDef (Lucene's Analyzer):
-// immutable and thread-safe. Schema::fromProto shares it per authored definition;
-// equal inline definitions compile separately.
+// immutable and thread-safe. Named presets without overrides are shared by
+// the frozen registry. Schemas share inline analyzers per authored definition.
 // compile() runs the component registry, so an Analyzer only exists for a
 // fully validated definition and owns everything it needs (the authored
 // views may be freed right after); createChain() instantiates a fresh
@@ -551,6 +575,7 @@ public:
   // pass, and only non-ASCII tokens pay for Unicode lowercase.
   const bool fusedLowercase;
   const bool stateful;  // some stage buffers state across tokens: chains reset() per value
+  const bool tokenLocal;  // all stages opt in and the chain has no char filters
 
   // An absent tokenizer means "whitespace".  Throws std::invalid_argument with a
   // teaching message for an unknown or unnamed component or a parameter it
@@ -577,6 +602,5 @@ private:
            std::vector<std::unique_ptr<const CharFilterFactory>> cs, std::string canonical,
            std::string presetName);
 };
-
 
 } // end namespace

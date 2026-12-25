@@ -10,6 +10,9 @@ namespace luxir {
 class ReadAdvice {
 public:
   static bool isDirect(const InputFile& file) noexcept { return file.directImage; }
+  static uint64_t dataCapacity(const InputFile& file) noexcept {
+    return file.imageCore ? file.imageCore->dataCapacity() : UINT64_MAX;
+  }
   static void direct(ReadRange range) {
     auto& file = range.file();
     if (file.directImage && range.extent().length()) file.adviseDirect(range.extent());

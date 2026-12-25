@@ -76,7 +76,7 @@ void FilterCache::Ledger::production(
     work += requestWork.resolve((double)nanos);
     referenceNanos = nanos;
     measured = true;
-    completed = std::chrono::steady_clock::now();
+    completed = FineClock::now();
     owed = 0;
     debt.store(debt.load(std::memory_order_relaxed) + nanos, std::memory_order_relaxed);
   }
@@ -1132,7 +1132,7 @@ FilterCache::Work FilterCache::Use::work(size_t segmentOrd) const {
 }
 
 void FilterCache::Use::settle(size_t segmentOrd, uint64_t nanos,
-    std::chrono::steady_clock::time_point started) {
+    FineClock::time_point started) {
   if (cache == nullptr || segmentOrd >= requestSlotCount
       || segmentOrd >= slotsByOrd.size() || slotsByOrd[segmentOrd] == nullptr) return;
   auto& request = requestSlots[segmentOrd];
@@ -1180,7 +1180,7 @@ FilterCache::UseRegistry::SegmentScope::SegmentScope(UseRegistry& registry, size
       previousSegment(timedSegment), outermost(timedObservation != registry.observation.get() || timedSegment != segmentOrd) {
   assert(segmentOrd < registry.segments.size());
   if (!outermost) return;
-  started = std::chrono::steady_clock::now();
+  started = FineClock::now();
   timedObservation = registry.observation.get();
   timedSegment = segmentOrd;
 }
@@ -1188,7 +1188,7 @@ FilterCache::UseRegistry::SegmentScope::SegmentScope(UseRegistry& registry, size
 FilterCache::UseRegistry::SegmentScope::~SegmentScope() {
   if (!outermost) return;
   registry.addSegmentNanos(segmentOrd, (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-      std::chrono::steady_clock::now() - started).count());
+      FineClock::now() - started).count());
   timedObservation = previousObservation;
   timedSegment = previousSegment;
 }

@@ -21,7 +21,9 @@ Inside the dev container, run CMake and test binaries directly; the
 
 Install Docker with BuildKit and confirm that `docker info` works in your current
 login. If you just joined the `docker` group, start a new login session to activate
-that membership. Then run from a source checkout:
+that membership. When the checkout's dependency recipe has a published image,
+`tools/dev-container` pulls it on first use and no image build is needed (see
+[Registry images](#registry-images)). Otherwise run from a source checkout:
 
 ```bash
 git submodule update --init
@@ -47,6 +49,8 @@ Explorer archive; ARM64 builds the GCC 16.2.0 release source with a recorded
 SHA-512 checksum in its own stage. CMake uses a checksum-verified native archive. Ubuntu packages receive current security updates when that
 apt layer is rebuilt; the Dockerfile is not a bit-for-bit reproducibility claim.
 The vcpkg source pin is `builtin-baseline` in [the manifest](../../deps/vcpkg.json).
+Rebuild the dependency image when adopting the S3 client so both architectures
+get the manifest's OpenSSL libcurl build. The base includes TLS trust roots.
 The FAISS and OpenBLAS overlays retain the upstream port structure; OpenBLAS also
 keeps its upstream patches.
 The jemalloc overlay uses the release tarball, embeds allocator defaults, and
@@ -58,22 +62,27 @@ The copied port files use [vcpkg's MIT license](../../deps/ports/LICENSE.vcpkg).
 ```bash
 ./tools/dev-container cmake --preset container-debug
 ./tools/dev-container cmake --build --preset container-debug
-./tools/dev-container build/container-debug/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+./tools/dev-container ctest --test-dir build/container-debug -j 8 --output-on-failure
 
 ./tools/dev-container cmake --preset container-release
 ./tools/dev-container cmake --build --preset container-release
-./tools/dev-container build/container-release/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+./tools/dev-container ctest --test-dir build/container-release -j 8 --output-on-failure
 
 ./tools/dev-container cmake --preset container-asan
 ./tools/dev-container cmake --build --preset container-asan
-./tools/dev-container env ASAN_OPTIONS=detect_leaks=1:allow_addr2line=1 build/container-asan/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+./tools/dev-container env ASAN_OPTIONS=detect_leaks=1:allow_addr2line=1 ctest --test-dir build/container-asan -j 8 --output-on-failure
+
+./tools/dev-container cmake --preset container-ubsan
+./tools/dev-container cmake --build --preset container-ubsan
+./tools/dev-container env UBSAN_OPTIONS=print_stacktrace=1 ctest --test-dir build/container-ubsan --output-on-failure
 ```
 
-The compile job limit accounts for physical cores, container CPU and memory
-limits, and ASan's larger compiler processes. Concurrent container and host
-builds share it through the build slots in the shared Luxir cache; see
+The compile pool defaults to one job per physical core, subject to the
+container CPU limit. The compiler launcher accounts for memory separately
+and shares reservations with host builds. See
 [Parallelism and shared caches](build-setup.md#parallelism-and-shared-caches).
-Override it with `-DLUXIR_COMPILE_JOBS=N` when configuring if necessary.
+`-DLUXIR_COMPILE_JOBS=N` overrides the job count while preserving the memory
+budget.
 
 CMake downloads checksum-verified book and Unicode fixtures into each build's
 `test/data/` directory, so they survive between container commands. If a download
@@ -89,7 +98,9 @@ the container's ccache (shared by all worktrees) and the build slots.
 Native build directories and presets remain usable.
 The wrapper grants `SYS_PTRACE` for debugging within the container. It honors
 Docker's `DOCKER_CONTEXT`, `CONTAINER_ENGINE` (default `docker`), and
-`LUXIR_DEV_IMAGE` (default `luxir-dev:jammy-gcc16`).
+`LUXIR_DEV_IMAGE`. Without `LUXIR_DEV_IMAGE`, the image is the one for this
+checkout's dependency recipe (see [Registry images](#registry-images));
+`tools/dev-container image` prints its name.
 With a remote Docker context, the checkout, its Git directory, and the shared
 cache must exist at the same absolute paths on the daemon host so the bind
 mounts resolve.
@@ -148,28 +159,24 @@ CPU compatibility validation.
 Others can use the same image without compiling the dependencies:
 
 ```bash
-docker save luxir-dev:jammy-gcc16 | gzip > luxir-dev-jammy-gcc16.tar.gz
+docker save "$(./tools/dev-container image)" | gzip > luxir-dev.tar.gz
 # On another machine:
-gunzip -c luxir-dev-jammy-gcc16.tar.gz | docker load
+gunzip -c luxir-dev.tar.gz | docker load
 ```
 
 They still initialize the source checkout and run the same wrapper commands.
-An image can also be stored in a registry; set `LUXIR_DEV_IMAGE` to its pinned
-registry digest. The Dependency image workflow publishes the full `dev` target
-as `ghcr.io/<repository-owner>/luxir-dev:<key>-<arch>`. For a matching checkout, compute
-the key and use the published image to skip the first dependency build:
 
-```bash
-key=$(python3 tools/benchmarks/deps-key.py .)
-case "$(uname -m)" in
-  x86_64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) exit 2 ;;
-esac
-export LUXIR_DEV_IMAGE="ghcr.io/luxir-search/luxir-dev:$key-$arch"
-docker pull "$LUXIR_DEV_IMAGE"
-./tools/dev-container cmake --preset container-release
-```
+### Registry images
 
-Use the publishing fork's owner instead of `luxir-search` when testing a fork.
+The Dependency image workflow publishes the full `dev` target as
+`ghcr.io/<repository-owner>/luxir-dev:<key>-<arch>`, where the key is
+`python3 tools/benchmarks/deps-key.py .` for the checkout. `tools/dev-container`
+uses that name by default and pulls the image when it is missing, so a checkout
+whose dependency recipe changed gets the matching image rather than a stale one.
+`tools/dev-container build-image` builds and tags the same name locally, for a
+recipe with no published image. Set `LUXIR_DEV_REGISTRY` (default
+`ghcr.io/luxir-search/luxir-dev`) to use a fork's images, or `LUXIR_DEV_IMAGE`
+to a pinned registry digest to use one image regardless of the recipe.
 The key covers all seven Dockerfile stages and their copied inputs, including
 ASan dependencies; only the `BUILD_JOBS` default is normalized. The workflow
 skips existing tags independently for `amd64` and `arm64`. Each architecture

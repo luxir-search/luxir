@@ -63,6 +63,19 @@ private:
   Stats counters;
   Now now;
   const std::chrono::milliseconds retention;
+  std::stop_source retirementOwner; // Cancels queued remote deletes on detach.
+  // One deadline for all history imported from disk, set by the first sweep.
+  std::optional<Clock::time_point> historyDeadline;
+  std::optional<Clock::time_point> nextExpiry; // Lower bound on outstanding holds.
+  // Names whose unlink failed, guarded by retirementMutex, each with the
+  // order it was last tried in. A name stays until its unlink succeeds; each
+  // retire() first retries the kUnlinkRetriesPerRetire least recently tried.
+  // Bounded so a dead store cannot grow it; a writer's open sweep finds what
+  // did not fit.
+  static constexpr size_t kMaxUnlinkRetries = 4096;
+  static constexpr size_t kUnlinkRetriesPerRetire = 64;
+  boost::unordered_flat_map<std::string, uint64_t> unlinkFailures;
+  uint64_t unlinkTries = 0;
   bool closed = false;
   std::map<CommitId, Pin> pins;
   // The current snapshot's descriptors by name, rebuilt once per publication
@@ -84,6 +97,11 @@ private:
   void enforceBudgetLocked(std::vector<std::string>& retired);
   decltype(pins)::iterator oldestReclaimableLocked();
   void unlink(std::span<const std::string> names) noexcept;
+  // The current snapshot's files by name. Caller holds mutex.
+  auto currentFilesLocked() -> const decltype(indexedFiles)&;
+  // A retirement's unlinks, after a bounded share of the recorded failures.
+  void unlinkRetired(std::vector<std::string>& retired) noexcept;
+  // Records failures for later retirements. Callers hold retirementMutex.
   void unlinkFiles(std::span<const std::string> names) noexcept;
   void notifyChange() noexcept;
   void retireUnreferenced(std::span<const Directory::FileInfo> listing);
@@ -91,6 +109,7 @@ private:
   void retain(const CommitSnapshot& snapshot, Clock::time_point until);
   void retainHistory(std::span<const Directory::FileInfo> listing, const CommitSnapshot& current);
   void requireHeld(const FileDescriptor& descriptor);
+  auto openPinned(const CommitId& id, std::string_view name, std::stop_token* cancellation, auto&& open);
 public:
   explicit CommitSnapshotRegistry(Directory& dir, FilterCacheConfig config = {}, Now now = Clock::now,
                                   std::shared_ptr<SchemaCache> schemas = {}, std::string schemaScope = "t0",
@@ -109,7 +128,9 @@ public:
   // Stop pins and join retirement while admitted searches retain readers.
   void detach() noexcept;
   // The snapshot's STATE tip must already be installed before publication.
-  void publish(std::shared_ptr<const CommitSnapshot> snapshot, std::shared_ptr<IndexReader> opened = {});
+  // `opened` and `idle` as for ReaderManager::publish.
+  void publish(std::shared_ptr<const CommitSnapshot> snapshot, std::shared_ptr<IndexReader> opened = {},
+               bool idle = false);
   // Installers other than the writer: make `snapshot`'s root durable, publish it
   // with the prepared reader, then retire the previous root and the files only
   // it referenced. Throws before publication if the root may not be durable,
@@ -121,6 +142,16 @@ public:
   // Only opening failures retry against a newer root, never hash failures.
   // Returns the marker names read by the attempt that published the reader.
   std::vector<std::string> openLocalSnapshot(bool verify = false);
+  struct SharedObservation {
+    std::shared_ptr<const CommitSnapshot> snapshot;
+    std::shared_ptr<IndexReader> reader; // Empty when the installed tip still matches STATE.
+    Clock::time_point started;
+  };
+  // A reader observation can be prepared concurrently with other collections.
+  std::string readSharedTip();
+  SharedObservation prepareShared(Clock::time_point started, std::string_view incarnation, std::string_view tip,
+                                  bool localWriter = false, bool verify = false);
+  bool publishShared(SharedObservation observation);
   // Control executor only: follow the exact STATE tip and confirm catalog selection before publication.
   bool refreshShared(Clock::time_point started, const std::function<bool()>& selected, bool localWriter);
   void sweepOrphans(Manifest& manifest, uint64_t writerEpoch);
@@ -132,6 +163,7 @@ public:
   // never re-enter the registry or perform I/O from a callback.
   std::shared_ptr<const CommitSnapshot> acquire(std::stop_token* cancellation = nullptr);
   std::shared_ptr<InputFile> openFile(const CommitId& id, std::string_view name, std::stop_token* cancellation = nullptr);
+  std::shared_ptr<ReadSource> openSource(const CommitId& id, std::string_view name, std::stop_token* cancellation = nullptr);
   // A file by identity (name, size and digest) from the current or any pinned
   // snapshot, without pinning: peers serve verified copies this way.
   std::shared_ptr<InputFile> openFile(const FileDescriptor& descriptor);
@@ -139,7 +171,8 @@ public:
   // outlives a retirement, so a file retired mid-pass still hashes. Null when
   // the file is held but missing on disk (expected on a read-only node).
   std::shared_ptr<ChecksumReader> openChecksum(const FileDescriptor& descriptor, bool direct);
-  bool touch(const CommitId& id, uint64_t bytes);
+  bool touch(const CommitId& id, bool activity = true);
+  std::chrono::milliseconds pinIdleTimeout();
   // Storage pressure skips current snapshots and open transfers. Retention
   // budget eviction can still revoke any pin to enforce its bound.
   std::optional<Clock::time_point> oldestReclaimablePin();
@@ -150,7 +183,8 @@ public:
   Stats stats(bool expire = true);
   void expire();
   void retire(std::span<const std::string> names);
-  void retirePrefix(std::string_view prefix);
+  // True while a pin or a time hold tracks this name.
+  bool holds(std::string_view name);
   // Quiescent tests only; retains the owner's identity and joins all cleanup.
   void testReset();
 };

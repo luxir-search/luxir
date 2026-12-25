@@ -10,6 +10,7 @@
 #include <limits>
 #include <functional>
 #include "SearchOp.h"
+#include "luxir/util/Once.h"
 #include "luxir/util/Signal.h"
 #include "FacetExecution.h"
 #include "MetricGroup.h"
@@ -32,6 +33,8 @@
 #include "luxir/util/AtomicMerger.h"
 
 namespace luxir {
+
+struct RowVectorReplay;
 
 struct ParsedFilter {
   Query* query;
@@ -56,10 +59,11 @@ struct ParsedFilter {
 // Build weights for a filter list after serial logical validation.
 std::span<Query::Weight*> buildFilterWeights(
     std::span<ParsedFilter> filters, Query::Context& qcontext,
-    int32_t requestFlags);
+    int32_t requestFlags, Query::ReadEdge::Role role = Query::ReadEdge::Role::FILTER);
 
 void declareFilterReads(ReadDeclarer& reads, std::span<ParsedFilter> filters,
-                        Query::PlanningContext& planning, int32_t requestFlags);
+                        Query::PlanningContext& planning, int32_t requestFlags,
+                        Query::ReadEdge::Role role = Query::ReadEdge::Role::FILTER);
 
 enum class TopDocsPlacement : uint8_t {
   ROOT_OP,
@@ -176,12 +180,15 @@ public:
   bool estimateCount = false;
   QueryPrep::WholeMembershipPlan wholeMembershipPlan;
   QueryPrep::ExactDomainPlan exactDomainPlan;
+  // The whole constraint of exactDomainPlan, when it is one range of a column.
+  std::optional<ColumnRange> columnRange;
   // Every field-sort collector's primaryValues (see sortValueEnvelope).
   std::optional<Query::ValueEnvelope> sortValues;
 
   class CalcBase;
-  std::vector<TopDocsReq*> rowOps;
-  std::span<ReturnField> rowFields;
+  std::span<ReturnField> emptyRowFields; // Explicit selectors validated without field discovery.
+  OnceFlag rowFieldsOnce;
+  std::span<ReturnField> rowFields; // Resolved by the first row operation with results.
   MetricGroupPlan* metricOrder = nullptr;
   boost::unordered_flat_map<std::string_view, SearchOp*> groupOps;
 
@@ -217,7 +224,9 @@ public:
   // Check execution traits after materializing a row operation.
   void validateRowExecution() const;
 
-  std::vector<ExtraColumn> rowColumns();
+  // A row operation replaying a named kNN clause (replay) scores rows
+  // with this instead of its weight's score; see RowVectorReplay.
+  RowVectorReplay* vectorReplay = nullptr;
 
   // Exact COUNT + pruned TOP_100 over the 5M/301-union cohort crossed between
   // glass (0.758%, 1.008 compose/exhaustive) and philadelphia (0.861%, 0.977).
@@ -285,6 +294,9 @@ public:
   // complete constant-scoring top-k requests, and disables the limit-only
   // bounded drain for parity tests.
   static inline bool disableConstantWindowCaptureForTests = false;
+  // Reads every segment of a constant-scoring top-k in full, as the baseline
+  // of its early stop.
+  static inline bool disableConstantEarlyStopForTests = false;
   // A bounded count pass counts ranges of this many docids (several count
   // windows), checking the shared total after each: a stop overshoots the
   // limit by at most one range.
@@ -431,10 +443,18 @@ public:
     return result;
   }
 
-  static bool fieldSortCanUseMaskedBestFirst(const SortPlan& sortPlan) {
-    if (sortPlan.clauses.size() != 1
-        || sortPlan.clauses[0].getKind() != SortClause::COLUMN) {
+  // The exact-domain driver can serve the sort: a numeric primary column, and
+  // any later clause resolvable without scores (FieldCollector::keyColumn).
+  // Collapse keeps the group admission protocol on sole-clause sorts.
+  static bool fieldSortCanUseMaskedBestFirst(const SortPlan& sortPlan,
+                                             bool collapsed = false) {
+    if (sortPlan.clauses.empty()
+        || sortPlan.clauses[0].getKind() != SortClause::COLUMN
+        || (sortPlan.clauses.size() > 1 && collapsed)) {
       return false;
+    }
+    for (size_t i = 1; i < sortPlan.clauses.size(); i++) {
+      if (sortPlan.clauses[i].getKind() == SortClause::SCORE) return false;
     }
     return FieldType::isNumericColumn(const_cast<FieldType&>(
         sortPlan.clauses[0].getSortField().getFieldType()).type());
@@ -447,9 +467,9 @@ public:
   // segment's cached Field leaf metadata, as offered by the comparator.
   static std::vector<std::optional<SegmentKeys>> fieldSortSegmentKeys(
       IndexReader& reader, const SortPlan& sortPlan,
-      std::optional<Query::ValueEnvelope> envelope) {
+      std::optional<Query::ValueEnvelope> envelope, bool collapsed = false) {
     std::vector<std::optional<SegmentKeys>> keys;
-    if (!fieldSortCanUseMaskedBestFirst(sortPlan)) return keys;
+    if (!fieldSortCanUseMaskedBestFirst(sortPlan, collapsed)) return keys;
     const SortField& sortField = sortPlan.clauses[0].getSortField();
     auto fields = reader.field(sortField.getFieldName());
     keys.reserve(reader.segments().size());
@@ -465,37 +485,37 @@ public:
     return keys;
   }
 
-  // Whether a segment without keys may hold docs that beat every key: under
-  // MISSING_FIRST a doc without a value sorts first, and it is collected
-  // unless an envelope, which no missing value satisfies, keeps it out.
-  static bool fieldSortMissingFirst(
+  // The key a segment without keys ranks at: its docs without a value sort
+  // at the primary clause's missing key (an edge, or a literal's key), and
+  // are collected unless an envelope, which no missing value satisfies,
+  // keeps them out (then they rank last).
+  static int64_t fieldSortMissingKey(
       const SortPlan& sortPlan,
       const std::optional<Query::ValueEnvelope>& envelope) {
-    return !envelope.has_value() && !sortPlan.clauses.empty()
-        && sortPlan.clauses[0].getKind() == SortClause::COLUMN
-        && sortPlan.clauses[0].getSortField().getMissingValue()
-            == FieldComparator::MISSING_FIRST;
+    if (envelope.has_value() || sortPlan.clauses.empty()
+        || sortPlan.clauses[0].getKind() != SortClause::COLUMN) {
+      return std::numeric_limits<int64_t>::max();
+    }
+    return sortPlan.clauses[0].getSortField().missingKey();
   }
 
   // Field-sort segment visit order: best first by each segment's
   // topCount-th best in-envelope key (its worst when it holds fewer
   // values), ties in segment order. A segment without keys (its column
-  // absent, sparse, or multi-valued there) ranks at the missing value's
-  // edge: first when `missingFirst` (fieldSortMissingFirst), as its docs
-  // without a value beat every key, and last otherwise. The heap then
+  // absent, sparse, or multi-valued there) ranks at `missingKey`
+  // (fieldSortMissingKey), where its docs without a value sort. The heap then
   // fills from the segments holding the best keys, so later segments
   // settle at their first bounds: newest first for a descending sort on a
   // time-ordered key. The kept top K is order-independent (segdoc breaks
   // ties), so the order only moves work.
   static std::vector<int32_t> fieldSortVisitOrder(
       std::span<const std::optional<SegmentKeys>> keys, int64_t topCount,
-      bool missingFirst) {
+      int64_t missingKey) {
     std::vector<std::pair<int64_t, int32_t>> ranked;
     ranked.reserve(keys.size());
     for (size_t s = 0; s < keys.size(); s++) {
-      int64_t key = !keys[s].has_value() && missingFirst
-          ? std::numeric_limits<int64_t>::min()
-          : std::numeric_limits<int64_t>::max();
+      int64_t key = !keys[s].has_value()
+          ? missingKey : std::numeric_limits<int64_t>::max();
       if (keys[s].has_value() && keys[s]->values() > 0) {
         key = keys[s]->keyAt(
             std::min(1.0, (double)topCount / keys[s]->values()));
@@ -558,8 +578,13 @@ public:
       return false;
     }
     int64_t filterCost = 0;
+    bool evaluated = false;
     MemPool pool;
     for (auto& segment : reader.segments()) {
+      // A segment the weight proves empty never runs the route, so it adds
+      // no filter cost, and its filters' readers are not opened there.
+      if (weight.provenEmpty(segment)) continue;
+      evaluated = true;
       auto savepoint = pool.getSavePoint();
       int64_t segmentCost =
           weight.sparseFilteredTopKCost(pool, segment);
@@ -569,6 +594,12 @@ public:
         return false;
       }
       filterCost += segmentCost;
+    }
+    // Proven empty everywhere (the empty weight of a root no segment can
+    // match): nothing to reroute, the verdict the weight's cost would give.
+    if (!evaluated) {
+      skipCount(SkipStats::sparseFilteredTopKShapeRejects);
+      return false;
     }
     bool admitted = filterCost <= std::max<int64_t>(
         1, reader.maxDoc() / densityInverse);
@@ -883,6 +914,47 @@ public:
       } else return ConstantScoreDisposition::COMPLETE;
     }
 
+    // Whether a segment can change neither the kept hits nor the reported
+    // count of a constant-scoring ranking. Equal scores rank by (segment,
+    // doc), so hits kept from earlier segments win. The count is settled once
+    // it is incomplete: it then reports the limit whatever is counted later.
+    bool constantRankingSettled(int32_t segnum, const auto* collector) const {
+      if (std::remove_cvref_t<decltype(*collector)>::isCollapsed) return false;
+      const auto& op = static_cast<const TopDocsReq&>(this->op);
+      return op.weight != nullptr && op.weight->isConstantScoring()
+          && !op.sortPlan.useFieldSort
+          && (!op.requirements.needsCount() || (op.boundedCount && collector->countIncomplete))
+          && !op.estimateCount && !op.requirements.needExactDomain
+          && output.empty() && op.domainVariants.empty() && op.wholeMembershipPlan.empty()
+          && !TopDocsReq::disableConstantEarlyStopForTests
+          && collector->fullBefore(segnum);
+    }
+
+    // The documents a constant-scoring first-k drain expects to read before
+    // it holds its hits and its bounded count, with matches spread evenly, or
+    // max when it reads the whole segment. An estimate for plans only.
+    int64_t constantPrefixSpan(Query::ScorerSupplier& supplier, DocSet* filter,
+                               const auto& collector, int32_t maxDoc) const {
+      constexpr int64_t whole = std::numeric_limits<int64_t>::max();
+      const auto& op = static_cast<const TopDocsReq&>(this->op);
+      if (std::remove_cvref_t<decltype(collector)>::isCollapsed
+          || collector.topCount <= 0 || !op.weight->isConstantScoring()
+          || (op.requirements.needsCount() && !op.boundedCount)
+          || TopDocsReq::disableConstantEarlyStopForTests) return whole;
+      double matches = (double)supplier.cost();
+      if (filter != nullptr) matches *= (double)filter->card() / std::max(1, maxDoc);
+      double needed = (double)std::max(collector.topCount, scoreAccumulator.hitsToPrune());
+      return needed >= matches ? whole : (int64_t)std::ceil(needed / matches * maxDoc);
+    }
+
+    static Query::Scorer* buildPrefixPullScorer(
+        MemPool& pool, Query::ScorerSupplier& supplier, int64_t prefixSpan) {
+      auto context = supplier.makePlanContext(Query::Demand::fromLeadCost(
+          std::numeric_limits<int64_t>::max()));
+      context.prefixSpan = prefixSpan;
+      return supplier.resolve(pool, context)->build(pool);
+    }
+
     static Query::Scorer* buildBoundedConstantScorer(
         MemPool& pool, Query::ScorerSupplier& supplier,
         DocSet* filter, int64_t topCount) {
@@ -1037,6 +1109,7 @@ public:
         auto& collector,
         int32_t maxDoc, bool allowPruning,
         BulkScorer* exactScorer = nullptr) {
+      if (count == 0) return;
       int64_t before = collector.totalHits();
       rankTopK(pool, segnum, rankingSupplier, collectorFilter, collector,
                maxDoc, allowPruning,
@@ -1044,7 +1117,8 @@ public:
                exactScorer);
       int64_t ranked = collector.totalHits() - before;
       assert(count >= ranked);
-      collector.hitCount += count - ranked;
+      // Collapse counts for itself: some matches may have no group.
+      if constexpr (!std::remove_cvref_t<decltype(collector)>::isCollapsed) collector.hitCount += count - ranked;
     }
 
     // This segment's matches added to the request's bounded total with the
@@ -1085,6 +1159,7 @@ public:
         auto* countSupplier = thisOp().boundedCountWeight->scorerSupplier(pool, seg);
         if (countSupplier == nullptr) return true;
         Query::ScorerSupplier::BulkScorerContext context;
+        context.hitsRankedApart = collector.topCount;
         auto plan = countSupplier->planBulk(
             Query::ScorerSupplier::BulkUse::COUNT_WINDOWS, context);
         // Candidate-by-candidate verification would be repeated by ranking.
@@ -1109,6 +1184,32 @@ public:
       return true;
     }
 
+    // A pruning disjunction adds its non-essential clauses after the essential
+    // ones, so a pruned sum can round differently from the clause-ordered sum
+    // that exhaustive ranking and exact-count composition produce. Equal docs
+    // would then tie on one route and not on another, and ties break by
+    // (seg, docid) only when every route ranks by the same score bits. A
+    // pruned bulk pass rescores its competitive candidates in that canonical
+    // order with an independent scorer, built only once one needs it.
+    static bool canRescoreCanonically(BulkScorer& rankingBulk, bool allowPruning) {
+      return allowPruning && rankingBulk.supportsExactCandidateScoring();
+    }
+
+    BulkScorer* canonicalRescorer(MemPool& pool, int32_t segnum) {
+      auto& seg = thisOp().planning.topReader.segments()[segnum];
+      auto* supplier = mainScorerSupplier(pool, seg);
+      if (supplier == nullptr) return nullptr;
+      Query::ScorerSupplier::BulkScorerContext bulkContext;
+      auto plan = supplier->planBulk(
+          Query::ScorerSupplier::BulkUse::EXACT_CANDIDATE_SCORING, bulkContext);
+      if (plan.available != Query::ScorerSupplier::BulkAnswer::YES
+          || plan.supportsExactCandidateScoring != Query::ScorerSupplier::BulkAnswer::YES) {
+        return nullptr;
+      }
+      auto* rescorer = supplier->buildBulk(pool, plan);
+      return rescorer != nullptr && rescorer->supportsExactCandidateScoring() ? rescorer : nullptr;
+    }
+
     void rankTopK(
         MemPool& pool, int32_t segnum,
         Query::ScorerSupplier* rankingSupplier, DocSet* collectorFilter,
@@ -1128,9 +1229,16 @@ public:
               bulkContext, plan);
         }
         if (rankingBulk != nullptr) {
-          collectTopKWindowed(
-              segnum, rankingBulk, collectorFilter, collector,
-              accumulator, maxDoc, allowPruning, exactScorer);
+          if (exactScorer == nullptr && canRescoreCanonically(*rankingBulk, allowPruning)) {
+            collectTopKWindowed(
+                segnum, rankingBulk, collectorFilter, collector,
+                accumulator, maxDoc, allowPruning,
+                [&] { return canonicalRescorer(pool, segnum); });
+          } else {
+            collectTopKWindowed(
+                segnum, rankingBulk, collectorFilter, collector,
+                accumulator, maxDoc, allowPruning, exactScorer);
+          }
         } else {
           auto* rankingScorer = buildPullScorer(pool, *rankingSupplier);
           if (rankingScorer != nullptr) {
@@ -1159,10 +1267,10 @@ public:
     // weight (windowed when it can, else pulled), then rank with pruning.
     void countThenRankWithoutRescoring(
         MemPool& pool, int32_t segnum,
-        Query::ScorerSupplier& countSupplier, DocSet* collectorFilter,
-        auto& collector, int32_t maxDoc) {
+        Query::ScorerSupplier& countSupplier, const Query::ScorerSupplier::BulkPlan& countPlan,
+        DocSet* collectorFilter, auto& collector, int32_t maxDoc) {
       int64_t count = QueryPrep::countSegment(
-          pool, &countSupplier, collectorFilter, maxDoc);
+          pool, countSupplier, countPlan, collectorFilter, maxDoc);
       auto* rankingSupplier = thisOp().rankingWeight->scorerSupplier(
           pool, thisOp().planning.topReader.segments()[segnum]);
       collectKnownCountTopK(
@@ -1175,14 +1283,26 @@ public:
         Query::ScorerSupplier& scoringSupplier,
         auto&& countSupplierFor, DocSet* collectorFilter,
         auto& collector, int32_t maxDoc, bool nativeScores) {
+      using BulkUse = Query::ScorerSupplier::BulkUse;
+      using BulkAnswer = Query::ScorerSupplier::BulkAnswer;
       Query::ScorerSupplier::BulkScorerContext bulkContext;
       bulkContext.requireExactRankingScores = nativeScores;
-      auto scoringPlan = scoringSupplier.planBulk(
-          Query::ScorerSupplier::BulkUse::EXACT_CANDIDATE_SCORING,
-          bulkContext);
-      if (bulkContext.requireExactRankingScores
-          && scoringPlan.rankingScoresExact != Query::ScorerSupplier::BulkAnswer::YES) {
-        skipCount(thisOp().forcedExactCountTopKComposition
+      auto scoringPlan = scoringSupplier.planBulk(BulkUse::EXACT_CANDIDATE_SCORING, bulkContext);
+      auto& segment = thisOp().planning.topReader.segments()[segnum];
+      bool forced = thisOp().forcedExactCountTopKComposition;
+      // One pass can also count and rank a clause that is the whole score. A pass
+      // apart for the count pays when it takes whole windows, which a small
+      // segment has none of, and ranking skips blocks of postings, which have to
+      // outnumber the hits for that.
+      if (nativeScores && scoringPlan.rankingScoresExact != BulkAnswer::YES
+          && (forced || (maxDoc >= DocsEnumMeta::L1_DOCS
+              && thisOp().countWeight->countShortcut(segment, nullptr).minimum()
+                  >= (int64_t)collector.topCount * Postings::DOCS_BLOCK_SIZE))) {
+        bulkContext.requireLoneScore = true;
+        scoringPlan = scoringSupplier.planBulk(BulkUse::EXACT_CANDIDATE_SCORING, bulkContext);
+      }
+      if (nativeScores && scoringPlan.rankingScoresExact != BulkAnswer::YES) {
+        skipCount(forced
             ? SkipStats::forcedExactCountTopKCertificateRejects
             : SkipStats::provedDensityCompositionCertificateRejects);
         return false;
@@ -1190,6 +1310,8 @@ public:
       auto* countSource = countSupplierFor();
       if (countSource == nullptr) return false;
       auto& countSupplier = *countSource;
+      auto countPlan = countSupplier.planBulk(BulkUse::COUNT_WINDOWS, {});
+      if (bulkContext.requireLoneScore && !forced && countPlan.available != BulkAnswer::YES) return false;
       bool scoringDeclined =
           scoringPlan.available
               != Query::ScorerSupplier::BulkAnswer::YES
@@ -1201,16 +1323,13 @@ public:
             Query::ScorerSupplier::BulkUse::EXACT_CANDIDATE_SCORING,
             bulkContext, scoringPlan);
         countThenRankWithoutRescoring(
-            pool, segnum, countSupplier, collectorFilter, collector, maxDoc);
+            pool, segnum, countSupplier, countPlan, collectorFilter, collector, maxDoc);
         return true;
       }
       if (scoringDeclined) {
-        auto countPlan = countSupplier.planBulk(
-            Query::ScorerSupplier::BulkUse::COUNT_WINDOWS,
-            bulkContext);
         countSupplier.recordBulkPlanCommitment(
             Query::ScorerSupplier::BulkUse::COUNT_WINDOWS,
-            bulkContext, countPlan);
+            {}, countPlan);
         if (countPlan.available
             != Query::ScorerSupplier::BulkAnswer::NO) {
           scoringSupplier.recordBulkPlanCommitment(
@@ -1220,20 +1339,16 @@ public:
         return false;
       }
 
-      auto countPlan = countSupplier.planBulk(
-          Query::ScorerSupplier::BulkUse::COUNT_WINDOWS,
-          bulkContext);
       if (countPlan.available
           != Query::ScorerSupplier::BulkAnswer::YES) {
         countSupplier.recordBulkPlanCommitment(
             Query::ScorerSupplier::BulkUse::COUNT_WINDOWS,
-            bulkContext, countPlan);
+            {}, countPlan);
         return false;
       }
       auto* countBulk = countSupplier.buildBulk(pool, countPlan);
       if (countBulk == nullptr) return false;
-      auto* rankingSupplier = thisOp().rankingWeight->scorerSupplier(
-          pool, thisOp().planning.topReader.segments()[segnum]);
+      auto* rankingSupplier = thisOp().rankingWeight->scorerSupplier(pool, segment);
       auto* exactScorer = scoringSupplier.buildBulk(pool, scoringPlan);
       if (exactScorer == nullptr) return false;
       assert(exactScorer->supportsExactCandidateScoring());
@@ -1399,13 +1514,29 @@ public:
       assert(domains.size() == thisOp().view->segments().size());
       // Ranked lists keep their visit order on the caller.
       auto& op = thisOp();
+      // Before the visit order, which reads each segment's sort column index.
+      std::vector<IndexReader::FieldSegments> columns;
+      if (op.sortPlan.useFieldSort && op.topCount > 0) {
+        for (const auto& clause : op.sortPlan.clauses) {
+          if (clause.getKind() != SortClause::COLUMN) continue;
+          const auto& sort = clause.getSortField();
+          if (FieldType::isNumericColumn(const_cast<FieldType&>(sort.getFieldType()).type())) {
+            columns.push_back(op.view->field(sort.getFieldName()));
+          }
+        }
+      }
+      for (auto& calc : subCalcs) {
+        if (auto column = calc->wholeColumn(); column.exists()) columns.push_back(column);
+      }
+      readColumnsAhead(op.req, *op.view, columns, domains);
       std::vector<int32_t> order;
       if (domains.size() > 1 && subCalcs.empty()
           && op.sortPlan.useFieldSort && op.topCount > 0
           && !disableFieldSortPruning) {
         order = fieldSortVisitOrder(
-            fieldSortSegmentKeys(*op.view, op.sortPlan, op.sortValues),
-            op.topCount, fieldSortMissingFirst(op.sortPlan, op.sortValues));
+            fieldSortSegmentKeys(*op.view, op.sortPlan, op.sortValues,
+                                 op.collapse != nullptr),
+            op.topCount, fieldSortMissingKey(op.sortPlan, op.sortValues));
       }
       size_t n = domains.size();
       bool ranked = subCalcs.empty() && op.requirements.needRankedDocs && op.topCount > 0;
@@ -1799,6 +1930,7 @@ public:
             // scorer-driven collection because their in-window filtering does
             // not expose pre-filter match words yet.
             result.captureSharedRaw = true;
+            Signal::emit("searchTopDocsCapturePlanned", this);
           }
           break;
         }
@@ -1873,6 +2005,16 @@ public:
       }
     }
 
+    // The documents of op.columnRange in a segment without deletes where each
+    // document holds at most one value of the column (takesColumnRange).
+    int64_t countColumnRange(MemPool& pool, IndexReader::Segment& segment) {
+      const auto& range = *thisOp().columnRange;
+      PointsReader points(segment.postingsReader(), *thisOp().view->field(range.field).at((size_t)segment.ord));
+      auto residuals = pool.make_span<uint32_t>(points.maxPointsPerLeaf());
+      auto raw = pool.make_span<int64_t>(points.maxPointsPerLeaf());
+      return (int64_t)PointsReader::OrdinalCursor(points, &range.values, residuals, raw).count();
+    }
+
     template <bool Collapsed, bool MetricGroups>
     auto* skipSegment(IndexReader::Segment& seg, DomainHandle& domain, std::vector<std::string> details) {
       auto& op = thisOp();
@@ -1931,6 +2073,10 @@ public:
       std::optional<RoutedProduction> routedProduction;
       DocSet* routedBaseDomain = nullptr;
       int64_t numSegs = (int64_t)op.view->segments().size();
+      // Sub-ops that take op.columnRange itself, and the match count when all
+      // of them do and nothing else needs the matches materialized.
+      std::vector<char> rangeChildren;
+      std::optional<int64_t> columnRangeCount;
 
       auto& seg = op.planning.topReader.segments()[segnum];
       std::vector<std::string> details;
@@ -1998,7 +2144,8 @@ public:
           auto* fieldCollector = data->template fields<Collapsed, Admission>();
           using ActiveFieldCollector = FieldCollector<Collapsed, Admission>;
 
-          bool recordCount = !Collapsed && canRecordSegmentCount(seg, domain);
+          bool settled = constantRankingSettled(segnum, scoreCollector);
+          bool recordCount = !Collapsed && !settled && canRecordSegmentCount(seg, domain);
 
           // A segment ranking never pruned has its exact count already. Track
           // pruning per segment, restoring the collector's own flag afterward.
@@ -2025,7 +2172,16 @@ public:
           bool exactDomain = false;
           DocSet* exactDomainDocs = nullptr;
           FilterCache::UseRegistry::SegmentScope cacheTiming(*op.planning.filterUses, (size_t)segnum);
-          if (!requiresWholeIndexPrepare && op.requirements.needExactDomain
+          if (!Collapsed && op.columnRange && domain == nullptr && !seg.hasDeletes()
+              && !requiresWholeIndexPrepare && op.domainVariants.empty()) {
+            bool all = data->topCount() == 0 && !subCalcs.empty();
+            for (auto& calc : subCalcs) {
+              rangeChildren.push_back(calc->takesColumnRange(segnum, *op.columnRange));
+              all = all && rangeChildren.back();
+            }
+            if (all) columnRangeCount = countColumnRange(poolGuard.pool(), seg);
+          }
+          if (!columnRangeCount && !requiresWholeIndexPrepare && op.requirements.needExactDomain
               && !op.exactDomainPlan.empty()) {
             auto result = op.exactDomainPlan.produce(
                 poolGuard.pool(), *op.view, seg, domain);
@@ -2084,8 +2240,11 @@ public:
               !wholeMembershipAvailable && op.wholeMembershipPlan.hasCacheUse();
           // A root, non-prepared filter-only Boolean can expose its one cached
           // required clause as the exact result. Outer domains remain explicit
-          // intersections and must use the collection ladder below.
-          if (!Collapsed && !exactDomain && !wholeMembershipAvailable
+          // intersections and must use the collection ladder below. So must a
+          // capture: a set cached since it was planned would replace the walk
+          // that fills the sub-op domains.
+          if (!Collapsed && !settled && !exactDomain && !columnRangeCount
+              && !wholeMembershipAvailable && !captureSharedRaw
               && op.weight != nullptr && !requiresWholeIndexPrepare
               && domain == nullptr && op.filterWeights.empty()
               && op.weight->isConstantScoring()
@@ -2109,9 +2268,10 @@ public:
           bool identityResult = !Collapsed &&
               ((wholeMembershipAvailable && !wholeTopKCountAvailable
                                          && !wholeFieldSortAvailable)
-               || exactDomain || matchEverything
+               || exactDomain || columnRangeCount || matchEverything
                || borrowedDomain != nullptr || routedDefaultIdentity)
               && (rankFromDocOrder || data->topCount() == 0);
+          assert(!captureSharedRaw || (!identityResult && !wholeMembershipAvailable));
 
           if (captureSharedRaw
               || (output.size() > 0 && !identityResult
@@ -2121,7 +2281,9 @@ public:
 
           // Known document counts cannot supply distinct-group totals or
           // missing=drop eligibility. Those plans are disabled at parse time.
-          if (!Collapsed && wholeTopKCountAvailable) {
+          if (settled) {
+            skipCount(SkipStats::constantSettledSegments);
+          } else if (!Collapsed && wholeTopKCountAvailable) {
             assert(rankFromDocOrder);
             assert(scoreCollector->topCount > 0);
             if (op.wholeConstantRanking) {
@@ -2182,7 +2344,8 @@ public:
                             : routedDomainsReady
                                   ? routedProduction->domains[0].get()
                                   : domain;
-            int64_t total = wholeMembershipAvailable
+            int64_t total = columnRangeCount ? *columnRangeCount
+                : wholeMembershipAvailable
                 ? wholeMembershipResult.count
                 : identityDomain == nullptr
                       ? seg.maxDoc() : identityDomain->card();
@@ -2328,7 +2491,6 @@ public:
               if (maySkipNoncompetitiveDocs
                   && (!requiresWholeIndexPrepare || wholeFieldSortAvailable)
                   && !fieldCollector->needsScores
-                  && !fieldCollector->hasExpr
                   && fieldCollector->topCount > 0) {
                 DocSet* domainSet = nullptr;
                 bool allDocs = false;
@@ -2358,6 +2520,13 @@ public:
                   auto exactDomain = planExactDomainSort(
                       *fieldCollector, card, firstDoc, lastDoc);
                   if (exactDomain.available()) {
+                    // Expressions can break primary ties here; their cursors
+                    // tolerate the driver's out-of-order leaf visits.
+                    std::optional<typename ActiveFieldCollector::ExpressionBindings> expressionBindings;
+                    if (fieldCollector->hasExpr) {
+                      expressionBindings.emplace(
+                          *fieldCollector, poolGuard.pool(), seg);
+                    }
                     if (!allDocs && domainSet->type == DocSet::ARRAY) {
                       collectTopKArrayDomain(
                           segnum, ((ArrDocSet*)domainSet)->docs(),
@@ -2435,7 +2604,6 @@ public:
                   && maySkipNoncompetitiveDocs && !disableFieldSortSeeding
                   && !disableFieldSortBulk && !requiresWholeIndexPrepare
                   && !fieldCollector->needsScores
-                  && !fieldCollector->hasExpr
                   && fieldCollector->topCount > 0) {
                 auto plan = fieldCollector->maskedKeyBlockPlan();
                 if (plan.batch != nullptr && plan.blockCount > 0
@@ -2481,6 +2649,11 @@ public:
                         && !bulkPlan.hasConstantCount()) {
                       auto* bulk = supplier->buildBulk(poolGuard.pool(), bulkPlan);
                       if (bulk != nullptr) {
+                        std::optional<typename ActiveFieldCollector::ExpressionBindings> expressionBindings;
+                        if (fieldCollector->hasExpr) {
+                          expressionBindings.emplace(
+                              *fieldCollector, poolGuard.pool(), seg);
+                        }
                         if (fieldSortSeedBudgetPerMilleForTests > 0) {
                           seedBudget = std::max<int64_t>(
                               1, seedBudget
@@ -2507,6 +2680,15 @@ public:
                     plan.available != Query::ScorerSupplier::BulkAnswer::YES
                     || plan.supportsMatchWindows
                         != Query::ScorerSupplier::BulkAnswer::YES;
+                // A primary pruner's seed windows (a plugin sort key's) fill
+                // the heap with real matches near the best keys before the
+                // pruned sweep, through the same repositioned product.
+                bool seedWindows = !plannedNo && maySkipNoncompetitiveDocs
+                    && builderPtr == nullptr && !disableFieldSortSeeding
+                    && fieldCollector->offersSeedWindows()
+                    && plan.supportsReposition()
+                        == Query::ScorerSupplier::BulkAnswer::YES
+                    && !plan.hasConstantCount();
                 auto* bulk = plannedNo
                     ? nullptr : supplier->buildBulk(poolGuard.pool(), plan);
                 if (plannedNo) {
@@ -2522,10 +2704,16 @@ public:
                         *fieldCollector, poolGuard.pool(), seg);
                   }
                   skipCount(SkipStats::fieldSortBulkCollections);
-                  collectTopKMatchWindowed(
-                      segnum, bulk, collectorFilter, builderPtr,
-                      *fieldCollector, seg.maxDoc(),
-                      maySkipNoncompetitiveDocs);
+                  if (seedWindows) {
+                    collectTopKMatchWindowedSeedWindows(
+                        segnum, bulk, collectorFilter, *fieldCollector,
+                        seg.maxDoc());
+                  } else {
+                    collectTopKMatchWindowed(
+                        segnum, bulk, collectorFilter, builderPtr,
+                        *fieldCollector, seg.maxDoc(),
+                        maySkipNoncompetitiveDocs);
+                  }
                   fieldCollector->recordSegmentSkipStats(segnum);
                   usedBulk = true;
                 }
@@ -2536,6 +2724,16 @@ public:
                 Query::ScorerPlan* pullPlan = supplier->resolve(poolGuard.pool(), pullContext);
                 Query::ReportedTwoPhase reportedTwoPhase =
                     pullPlan->shape().reportedTwoPhase;
+                // The seed windows on the pull path (no match-window product,
+                // or bulk declined): the same scorer runs the windows, resets
+                // to the segment start and sweeps. Unscored only: reset is an
+                // unscored-use capability, and scored sorts stay unseeded.
+                bool seedWindows = maySkipNoncompetitiveDocs
+                    && builderPtr == nullptr && !captureSharedRaw
+                    && !disableFieldSortSeeding
+                    && !fieldCollector->needsScores
+                    && fieldCollector->offersSeedWindows()
+                    && pullPlan->supportsReset();
                 auto* scorer = pullPlan->build(poolGuard.pool());
                 if (scorer != nullptr) {
                   std::optional<typename ActiveFieldCollector::ExpressionBindings> expressionBindings;
@@ -2543,13 +2741,19 @@ public:
                     expressionBindings.emplace(
                         *fieldCollector, poolGuard.pool(), seg);
                   }
-                  collectTopK(segnum, scorer, collectorFilter, builderPtr,
-                              *fieldCollector,
-                              maySkipNoncompetitiveDocs, checkedRankingBound(nullptr),
-                              captureSharedRaw
-                                  ? DomainBuildMode::RAW_QUERY_MATCHES
-                                  : DomainBuildMode::FILTERED_MATCHES,
-                              routedBaseDomain, reportedTwoPhase);
+                  if (seedWindows) {
+                    collectTopKSeedWindows(segnum, scorer, collectorFilter,
+                                           *fieldCollector, seg.maxDoc(),
+                                           reportedTwoPhase);
+                  } else {
+                    collectTopK(segnum, scorer, collectorFilter, builderPtr,
+                                *fieldCollector,
+                                maySkipNoncompetitiveDocs, checkedRankingBound(nullptr),
+                                captureSharedRaw
+                                    ? DomainBuildMode::RAW_QUERY_MATCHES
+                                    : DomainBuildMode::FILTERED_MATCHES,
+                                routedBaseDomain, reportedTwoPhase);
+                  }
                   fieldCollector->recordSegmentSkipStats(segnum);
                 }
               }
@@ -2638,22 +2842,23 @@ public:
                   && op.weight->isConstantScoring()
                   && op.weight->prefersPullForSparseArrayDomain()
                   && supplier->cost() <= DocSetBuilder::arrayLimitFor(seg.maxDoc());
+              int64_t prefixSpan = builderPtr != nullptr || captureSharedRaw
+                  ? std::numeric_limits<int64_t>::max()
+                  : constantPrefixSpan(*supplier, collectorFilter, *scoreCollector, seg.maxDoc());
               auto buildDeclaredBulk = [&]() -> BulkScorer* {
                 // Count-only bulk windows omit document identities. Group
                 // totals must visit every key, even at limit zero.
                 if (captureSharedRaw || (Collapsed && (scoreCollector->topCount == 0
                     || constantRoute == ConstantScoreDisposition::LIMIT_ONLY))) return nullptr;
-                Query::ScorerSupplier::BulkUse use = Collapsed
-                    ? Query::ScorerSupplier::BulkUse::SCORED_WINDOWS :
-                    constantRoute
-                            == ConstantScoreDisposition::LIMIT_ONLY
-                        ? Query::ScorerSupplier::BulkUse::SCORED_WINDOWS
-                        : scoreCollector->topCount == 0
-                                || op.weight->isConstantScoring()
-                                || builderPtr != nullptr
-                            ? Query::ScorerSupplier::BulkUse::COUNT_WINDOWS
-                            : Query::ScorerSupplier::BulkUse::SCORED_WINDOWS;
+                // A domain is built by counting, and another bulk ranks it.
+                bool counts = builderPtr != nullptr
+                    || (!Collapsed && constantRoute != ConstantScoreDisposition::LIMIT_ONLY
+                        && (scoreCollector->topCount == 0 || op.weight->isConstantScoring()));
+                Query::ScorerSupplier::BulkUse use = counts
+                    ? Query::ScorerSupplier::BulkUse::COUNT_WINDOWS
+                    : Query::ScorerSupplier::BulkUse::SCORED_WINDOWS;
                 Query::ScorerSupplier::BulkScorerContext bulkContext;
+                bulkContext.prefixSpan = prefixSpan;
                 auto plan = supplier->planBulk(use, bulkContext);
                 if (plan.available != Query::ScorerSupplier::BulkAnswer::YES) {
                   supplier->recordBulkPlanCommitment(
@@ -2680,11 +2885,18 @@ public:
                       *scoreCollector);
                 }
               } else if ((bulk = buildDeclaredBulk()) != nullptr) {
+                DocSetBuilder* observedCountBuilder = nullptr;
+                if (SkipStats::enabled) {
+                  SkipStats::CollectorSelection selected{seg.ord, seg.maxDoc(), scoreCollector->topCount == 0
+                      ? SkipStats::Collector::COUNT_WINDOWS : SkipStats::Collector::SCORE_WINDOWS};
+                  observedCountBuilder = static_cast<DocSetBuilder*>(Signal::emit("topDocsCollector", &selected, bulk));
+                }
                 if (scoreCollector->topCount == 0) {
                   (void)checkedRankingBound(nullptr);
                   // limit 0: the collector keeps nothing but the total, so count
                   // windows without materializing docs or scores.
-                  collectCountWindowed(bulk, collectorFilter, builderPtr, *scoreCollector,
+                  auto* countBuilder = builderPtr ? builderPtr : observedCountBuilder;
+                  collectCountWindowed(bulk, collectorFilter, countBuilder, *scoreCollector,
                                        seg.maxDoc());
                 } else if (!Collapsed && op.weight->isConstantScoring()
                            && !disableConstantWindowCaptureForTests) {
@@ -2728,6 +2940,12 @@ public:
                       poolGuard.pool(), segnum, bulk, rankingSupplier,
                       collectorFilter, builderPtr, *scoreCollector,
                       seg.maxDoc(), allowPruning);
+                } else if (canRescoreCanonically(*bulk, allowPruning)) {
+                  collectTopKWindowed(
+                      segnum, bulk, collectorFilter, *scoreCollector,
+                      checkedRankingBound(allowPruning ? &scoreAccumulator : nullptr),
+                      seg.maxDoc(), allowPruning,
+                      [&] { return canonicalRescorer(poolGuard.pool(), segnum); });
                 } else {
                   collectTopKWindowed(
                       segnum, bulk, collectorFilter, *scoreCollector,
@@ -2735,13 +2953,24 @@ public:
                       seg.maxDoc(), allowPruning);
                 }
               } else {
-                auto* scorer = constantRoute
-                        == ConstantScoreDisposition::LIMIT_ONLY
+                if (SkipStats::enabled) SkipStats::collectingSegment = seg.ord;
+                // A first-k pull without a filter already verifies for K hits.
+                bool boundedPull = constantRoute == ConstantScoreDisposition::LIMIT_ONLY
+                    && (collectorFilter == nullptr || prefixSpan >= seg.maxDoc());
+                auto* scorer = boundedPull
                     ? buildBoundedConstantScorer(
                           poolGuard.pool(), *supplier, collectorFilter,
                           Collapsed ? supplier->cost() : scoreCollector->topCount)
-                    : buildPullScorer(poolGuard.pool(), *supplier);
+                    : buildPrefixPullScorer(poolGuard.pool(), *supplier, prefixSpan);
+                if (SkipStats::enabled) SkipStats::collectingSegment = -1;
                 if (scorer != nullptr) {
+                  DocSetBuilder* observedCountBuilder = nullptr;
+                  if (SkipStats::enabled) {
+                    SkipStats::CollectorSelection selected{seg.ord, seg.maxDoc(), SkipStats::Collector::PULL};
+                    bool countOnly = scoreCollector->topCount == 0;
+                    observedCountBuilder = static_cast<DocSetBuilder*>(Signal::emit("topDocsCollector", &selected, scorer,
+                                                                                  &countOnly));
+                  }
                   if (constantRoute
                           == ConstantScoreDisposition::LIMIT_ONLY
                       || (!Collapsed && op.boundedCount
@@ -2752,8 +2981,9 @@ public:
                         scoreCollector->topCount,
                         checkedRankingBound(op.boundedCount ? &scoreAccumulator : nullptr));
                   } else {
+                    auto* pullBuilder = builderPtr ? builderPtr : observedCountBuilder;
                     collectTopK(
-                        segnum, scorer, collectorFilter, builderPtr,
+                        segnum, scorer, collectorFilter, pullBuilder,
                         *scoreCollector, allowPruning,
                         checkedRankingBound(&scoreAccumulator),
                         captureSharedRaw
@@ -2765,6 +2995,7 @@ public:
               }
             }
           }
+          if (SkipStats::enabled) Signal::emit("topDocsCollectorDone", &segnum);
           if (recordCount) {
             op.wholeMembershipPlan.recordCount(seg, scoreCollector->totalHits() - hitsBeforeSegment);
           }
@@ -2802,7 +3033,7 @@ public:
           }
         }
       }
-      if (!output.empty()) {
+      if (!output.empty() && !columnRangeCount) {
         output[(size_t)segnum] = canonicalLiveDomain(std::move(output[(size_t)segnum]));
       }
       auto childDomain = [&](size_t child) {
@@ -2830,10 +3061,13 @@ public:
       task_group_fanout(tg, subCalcs.size(), [&](size_t i) {
         size_t child = subCalcs.size() - 1 - i;
         auto* subCalc = subCalcs[child].get();
-        auto domain = childDomain(child);
-        return [subCalc, tg, segnum, domain = std::move(domain)]() {
+        bool byRange = !rangeChildren.empty() && rangeChildren[child];
+        assert(byRange || !columnRangeCount);
+        auto domain = byRange ? DomainHandle{} : childDomain(child);
+        return [this, subCalc, tg, segnum, byRange, domain = std::move(domain)]() {
           Signal::emit("searchTopDocsChildStart", subCalc);
-          subCalc->accept(tg, segnum, domain);
+          if (byRange) subCalc->calcColumnRange(segnum, *thisOp().columnRange);
+          else subCalc->accept(tg, segnum, domain);
         };
       });
       auto count = [&] {

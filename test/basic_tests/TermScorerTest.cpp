@@ -445,6 +445,29 @@ TEST_F(TermScorerDomainTest, ArrayCursorRevalidatesReusedStorage) {
   EXPECT_EQ((std::array<int32_t, 2>{6, 8}), docs);
 }
 
+// Whatever was asked before, also of another array, or for a part of a range.
+TEST_F(TermScorerDomainTest, ArrayCursorFindsAnyRange) {
+  std::array<ArrDocSet, 3> filters{ArrDocSet(std::vector<int32_t>{}), ArrDocSet(std::vector<int32_t>{7}),
+                                   ArrDocSet(std::vector<int32_t>{0, 1, 5, 6, 7, 20, 21, 40, 63, 64, 90})};
+  std::mt19937 rng(1);
+  ArrayDocSetCursor cursor;
+  int32_t min = 0;
+  for (int i = 0; i < 20000; i++) {
+    const ArrDocSet& filter = filters[rng() % 8 == 0 ? rng() % 3 : 2];
+    min = rng() % 4 == 0 ? (int32_t) (rng() % 100) : std::min(99, min + (int32_t) (rng() % 9));
+    auto docs = filter.docs();
+    auto from = std::ranges::lower_bound(docs, min);
+    if (rng() % 2 == 0) {
+      ASSERT_EQ(from == docs.end() ? PostingsReader::END : *from, cursor.advance(filter, min));
+      continue;
+    }
+    int32_t max = min + (int32_t) (rng() % 40);
+    auto range = cursor.range(filter, min, max);
+    ASSERT_EQ(std::vector<int32_t>(from, std::ranges::lower_bound(docs, max)),
+              std::vector<int32_t>(range.begin(), range.end()));
+  }
+}
+
 TEST_F(TermScorerDomainTest, ReusedBulkCrossesArrayAndBitsetBounds) {
   Scorers scorers(helper);
   ArrDocSet first(std::vector<int32_t>{2, 5});
@@ -5288,56 +5311,71 @@ TEST_F(TermScorerTest, termImpactGroupBoundsHandleFinalPartialGroup) {
                   scorer->impacts.maxImpactInRange(fromBlock, toBlock));
 }
 
-TEST_F(TermScorerTest, termImpactGroupBoundsHandleFreqOnlyScalarHeaders) {
-  const int32_t N = DocsEnumMeta::L1_DOCS + 19;
-  RAMDir dir;
-  MemPool pool;
-  PostingsWriter postingsWriter(dir, 0, 1, N + 16);
-  {
-    TextWriter writer(postingsWriter);
-    auto& finfo = postingsWriter.addField(SpaceOrdinal::ROOT, "f");
-    finfo.header.type = FieldType::TEXT;
-    finfo.header.flags = FieldType::INDEX_DOCS_FREQS;
-    writer.startField(finfo.space, finfo);
-    TermRef hot(pool, "hot", 3);
-    writer.startTerm(hot);
-    for (int32_t doc = 0; doc < N; doc++) {
-      writer.addDoc(doc, 1 + (doc % 9));
-    }
-    writer.endTerm(hot);
-    finfo.setPostings(writer.endField());
-    luxir::test::writeFieldPresence(postingsWriter, finfo, std::views::iota(0, N));
+TEST_F(TermScorerTest, normFreeImpactsAreLazyAndTightenBlockBounds) {
+  CollectionHelper target("norm_free_impacts");
+  target.clear();
+  auto writer = target.getIndexWriter();
+  SchemaBuilder schema;
+  auto& freq = schema.field("freq");
+  freq.type = api::FieldDef::FieldClass::TEXT;
+  freq.index_options = api::FieldDef::IndexOptions::FREQS;
+  freq.norms = false;
+  freq.stored = false;
+  auto& pos = schema.field("pos");
+  pos.type = api::FieldDef::FieldClass::TEXT;
+  pos.index_options = api::FieldDef::IndexOptions::POSITIONS;
+  pos.norms = false;
+  pos.stored = false;
+  schema.set(target.collection());
+
+  constexpr int32_t numDocs = 8 * DocsEnumMeta::L1_DOCS + 19;
+  Inverter& inverter = writer->obtainInverter();
+  auto& id = inverter.getIndexHandler("id");
+  auto& freqHandler = inverter.getIndexHandler("freq");
+  auto& posHandler = inverter.getIndexHandler("pos");
+  for (int32_t doc = 0; doc < numDocs; ++doc) {
+    std::string_view body = doc == Postings::DOCS_BLOCK_SIZE ? "hot hot hot hot" : "hot";
+    inverter.startDoc();
+    id.index(inverter, std::to_string(doc));
+    freqHandler.index(inverter, body);
+    posHandler.index(inverter, body);
+    inverter.finishDoc();
   }
-  luxir::test::writeUnversionedRuns(postingsWriter);
-  postingsWriter.finish();
+  writer->releaseInverter(inverter, true);
+  target.commit();
 
-  SegmentCore readerCore(dir, 0, 1);
-  auto& reader = readerCore.rootReader();
-  FieldCursor fieldCursor(reader);
-  ASSERT_TRUE(fieldCursor.next());
-  const auto& fieldInfo = *reader.fieldInfo(fieldCursor.ordinal());
-  TermsEnum tenum(pool, reader, fieldInfo);
-  ASSERT_TRUE(tenum.seek("hot"));
-  DocsFreqEnum denum(tenum);
-  EXPECT_FALSE(denum.hasTermImpacts());
+  auto reader = writer->snapshots.readers.getReader();
+  ASSERT_EQ(reader->segments().size(), 1u);
+  auto& segment = reader->segments()[0];
+  for (const char* field : {"freq", "pos"}) {
+    SCOPED_TRACE(field);
+    MemPool pool;
+    SkipStatsGuard stats;
+    Query::Context context(pool, *reader);
+    TermQuery query(field, "hot");
+    auto* weight = query.createWeight(context, Query::NEED_SCORES);
+    auto* scorer = dynamic_cast<TermQuery::Scorer*>(weight->createScorer(pool, segment));
+    ASSERT_NE(scorer, nullptr);
+    ASSERT_TRUE(scorer->hasImpacts());
+    ASSERT_GT(scorer->impacts.numGroups(), 8);
+    EXPECT_EQ(SkipStats::impactGroupHeaderParses, 0);
+    float termBound = scorer->getMaxScoreForSetup(PostingsReader::END);
+    ASSERT_TRUE(std::isfinite(termBound));
+    EXPECT_EQ(1, scorer->docsEnum.visitTermImpactFrontier([](int32_t tf, int32_t norm) {
+      EXPECT_EQ(tf, 4);
+      EXPECT_EQ(norm, 0);
+    }));
+    EXPECT_EQ(scorer->advanceShallowForSetup(0), DocsEnumMeta::L1_DOCS - 1);
+    EXPECT_EQ(SkipStats::impactGroupHeaderParses, 0);
 
-  Similarity::FieldStats fieldStats;
-  fieldStats.sumTotalTermFreq = tenum.sumTotalTermFreq();
-  fieldStats.sumDocFreq = tenum.sumDocFreq();
-  fieldStats.docsWithField = fieldInfo.docsWithField;
-  fieldStats.maxDoc = reader.maxDoc();
-  Similarity::TermStats termStats;
-  termStats.docFreq = denum.numDocs();
-  termStats.totalTermFreq = denum.totalTermFreq();
-  Similarity sim;
-  auto simScorer = sim.getScorer(1.0f, fieldStats, termStats);
-  SkipStatsGuard stats;
-  ImpactsIndex impacts;
-  impacts.build(pool, denum, simScorer, 1.0f, true);
-  ASSERT_FALSE(impacts.empty());
-  EXPECT_FLOAT_EQ(impacts.maxGroupImpactFrom(0),
-                  impacts.maxImpactInRange(0, impacts.blockCount() - 1));
-  EXPECT_EQ(SkipStats::impactGroupHeaderParses, 0);
+    ASSERT_EQ(scorer->next(), 0);
+    EXPECT_FLOAT_EQ(scorer->impacts.maxGroupImpactInRange(0, 0), termBound);
+    EXPECT_EQ(SkipStats::impactGroupHeaderParses, 1);
+    EXPECT_LT(scorer->impacts.maxGroupImpactInRange(1, 1), termBound);
+    float blockBound = scorer->impacts.impact(0);
+    EXPECT_LT(blockBound, termBound);
+    EXPECT_FLOAT_EQ(blockBound, scorer->score());
+  }
 }
 
 TEST_F(TermScorerTest, termImpactFrontierTopKMatchesCornerAndExhaustive) {
@@ -7051,6 +7089,76 @@ TEST_F(TermScorerTest, conjunctionDenseScoredLatchBackResumesExactScoring) {
   EXPECT_EQ(bulkCollector.totalHits(), pullCollector.totalHits());
   assertTopKEquivalent(
       sortedCollectorDocs(pullCollector), sortedCollectorDocs(bulkCollector));
+}
+
+// CONSTANT and docid-addressed PACKED norms take the dense scored path with
+// scores bit-identical to pull scoring, also when some docs lack the field.
+TEST_F(TermScorerTest, conjunctionDenseScoredServesConstantAndPackedNorms) {
+  DenseScoredGuard denseScoredGuard(false);
+  const int32_t N = 10 * DocsEnumMeta::L1_DOCS + 37;
+  struct Variant {
+    bool varyLength;
+    bool sparse;
+  };
+  for (Variant v : {Variant{false, false}, Variant{true, false},
+                    Variant{false, true}, Variant{true, true}}) {
+    SkipStatsGuard stats;
+    TestIndex testIndex;
+    TestField f(testIndex, "body_w");
+    f.startIndexing();
+    for (int32_t doc = 0; doc < N; doc++) {
+      if (v.sparse && doc % 5 == 4) continue;
+      std::string body = "dn_a dn_b";
+      appendRepeatedTerm(body, "filler", 1 + (v.varyLength ? doc % 4 : 0));
+      f.add(doc, body);
+    }
+    testIndex.flush();
+    f.startReading();
+    // One length with no gaps is CONSTANT; otherwise docid-addressed PACKED
+    // (with gaps, byte 0 is a code), never a raw fallback.
+    auto& postings = testIndex.reader->segments()[0].postingsReader();
+    const auto* info = postings.fieldInfo("body_w");
+    ASSERT_TRUE(info != nullptr && info->norms());
+    auto expectedMode = !v.varyLength && !v.sparse ? field_parts::NormsMode::CONSTANT
+                                                   : field_parts::NormsMode::PACKED;
+    EXPECT_EQ(expectedMode, info->norms()->mode)
+        << "varyLength=" << v.varyLength << " sparse=" << v.sparse;
+    EXPECT_TRUE(NormsReader(postings, *info).isByDoc());
+
+    auto poolFree = testIndex.pool.rewindScopeGuard();
+    Query::Context qContext(testIndex.pool, *testIndex.reader);
+    auto& segment = qContext.topReader.segments()[0];
+    std::array<std::string_view, 2> terms = {"dn_a", "dn_b"};
+    auto queries = makeTermQueries(terms);
+    auto mandatory = queryPointers(queries);
+    std::span<Query*> empty;
+    constexpr int32_t topK = 100;
+    std::span<Query*> mand(mandatory.data(), mandatory.size());
+
+    BooleanQuery pullQuery(mand, empty, empty, empty);
+    auto* pullScorer = pullQuery.createWeight(qContext, Query::NEED_SCORES)
+                           ->createScorer(testIndex.pool, segment);
+    ASSERT_NE(pullScorer, nullptr);
+    TopDocsCollector pullCollector(topK);
+    collectTopK(0, pullScorer, nullptr, nullptr, pullCollector, false);
+
+    BooleanQuery bulkQuery(mand, empty, empty, empty);
+    auto* supplier = bulkQuery.createWeight(qContext, Query::NEED_SCORES)
+                         ->scorerSupplier(testIndex.pool, segment);
+    ASSERT_NE(supplier, nullptr);
+    auto* bulk = dynamic_cast<BooleanQuery::ConjunctionBulkScorer*>(
+        supplier->bulkScorer(testIndex.pool));
+    ASSERT_NE(bulk, nullptr);
+    TopDocsCollector bulkCollector(topK);
+    collectTopKWindowed(0, bulk, nullptr, bulkCollector, nullptr,
+                        segment.maxDoc(), false);
+
+    EXPECT_GT(SkipStats::conjDenseScoredWindows, 0)
+        << "varyLength=" << v.varyLength << " sparse=" << v.sparse;
+    EXPECT_EQ(bulkCollector.totalHits(), pullCollector.totalHits());
+    assertTopKEquivalent(
+        sortedCollectorDocs(pullCollector), sortedCollectorDocs(bulkCollector));
+  }
 }
 
 TEST_F(TermScorerTest, conjunctionDenseScoredRejectsAsymmetricClauseCosts) {

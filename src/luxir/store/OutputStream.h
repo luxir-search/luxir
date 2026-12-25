@@ -4,6 +4,9 @@
 #pragma once
 
 #include <memory_resource>
+#include <chrono>
+#include <exception>
+#include <optional>
 
 #include "StorageMemory.h"
 
@@ -91,6 +94,7 @@ class File {
 
 protected:
   std::string name_;
+  size_t writeBufferLimit = SIZE_MAX;
 
   virtual void flush(OutputStream& os, bool deferNewBuff, size_t minCapacity) = 0;
 
@@ -104,14 +108,25 @@ protected:
   static void returnBuffer(OutputStream& source, OutputStream& dest) noexcept;
 
 public:
+  struct PendingWrite {
+    std::optional<std::chrono::steady_clock::time_point> began = {};
+    std::exception_ptr error = {};
+  };
+
+  static constexpr size_t NORMAL_WRITE_BUFFER = 128 << 10;
+  void limitWriteBuffer(size_t bytes) { writeBufferLimit = bytes; }
+
   explicit File(const std::string_view &name) : name_(name) {}
 
   const std::string& name() { return name_; }
 
   virtual size_t size() = 0;
-  // Valid after close and Directory::finishFile.
+  // Valid once OutputStream::close() succeeds, before Directory::finishFile.
   virtual uint64_t digest() const = 0;
   FileDescriptor descriptor() { return {name_, size(), digest()}; }
+  virtual size_t pendingWriteBytes() const noexcept { return 0; }
+  virtual PendingWrite pendingWrite() const noexcept { return {}; }
+  virtual void cancelWrite() noexcept {}
 
   /// Appends the input RAMFile by stealing its buffers. OutputStream::appendFile
   /// is the normal entry point because it also repairs the attached stream.
@@ -126,6 +141,7 @@ class OutputStream {
 
   friend class RAMFile;
   friend class SizedRAMFile;
+  friend class ObjectFile;
   friend class FSFile;
 
   // the associated File object controls the lifetime of the buffer
@@ -421,6 +437,14 @@ public:
   void appendTo(OutputStream& out) const {
     for (const auto& buffer : buffers) {
       out.write(buffer.data.get(), buffer.used);
+    }
+  }
+
+  /// Visits the written bytes in order, one buffer at a time. Flush the
+  /// stream writing to this file first.
+  void forEachBuffer(auto&& visit) const {
+    for (const auto& buffer : buffers) {
+      if (buffer.used) visit(std::string_view(buffer.data.get(), buffer.used));
     }
   }
 

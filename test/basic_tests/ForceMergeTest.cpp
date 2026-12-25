@@ -270,6 +270,7 @@ TEST_F(ForceMergeTest, targetAboveOneSelectsSmallestLiveSegmentsAndPolicyRecover
   writer->setMergeFactor(2);
   ASSERT_TRUE(addSegment(helper, "policy-", 1));
   EXPECT_TRUE(commit(helper, 0, /*waitForMerges=*/true).success);
+  writer->testDrain();  // Publishing the merged layout queues a policy check.
   EXPECT_FALSE(writer->testMergeRunning());
 }
 
@@ -414,6 +415,48 @@ TEST_F(ForceMergeTest, emptyCommitIsResumeForm) {
   empty.commit(false, 1);
   EXPECT_TRUE(helper.submit(empty).success);
   EXPECT_EQ(1u, helper.durableSegmentCount());
+}
+
+// Segments flushed out of time order (b, a, untimed n, c), each with
+// descending times, force-merged into one. Returns the merged doc order.
+static std::vector<std::string> mergedOrder(bool indexSort) {
+  LuxirConfig config;
+  config.store.backend = "ram";
+  LuxirNode node(config);
+  CollectionHelper helper(node);
+  helper.getIndexWriter()->setMergeFactor(100);
+  if (indexSort) {
+    SchemaBuilder b;
+    b.indexSort("ts_i");
+    b.set(helper.collection());
+  }
+  const std::pair<std::string, int> segments[] = {{"b", 200}, {"a", 100}, {"n", 0}, {"c", 300}};
+  for (const auto& [prefix, base] : segments) {
+    CollectionHelper::UpdateBuilder request;
+    for (int i = 0; i < 2; i++) {
+      std::string id = prefix + std::to_string(i);
+      request.add(base ? flatdoc("id", id, "ts_i", (int64_t)(base - i)) : flatdoc("id", id));
+    }
+    request.commit();
+    EXPECT_TRUE(helper.submit(request).success);
+  }
+  EXPECT_TRUE(commit(helper, 1, true).success);
+  EXPECT_EQ(1u, helper.durableSegmentCount());
+
+  auto* req = LocalReq::create(helper.getSearchEngine());
+  req->topDocs("q").allQuery().fields({"id"}).limit(-1);
+  req->execute();
+  std::vector<std::string> ids;
+  for (const auto& doc : req->getDocs()) ids.push_back(std::get<std::string>(*find(doc, "id")));
+  req->done();
+  return ids;
+}
+
+// Without an index sort sources concatenate in creation order; with one the
+// documents themselves are sorted, and those without a value go last.
+TEST_F(ForceMergeTest, indexSortOrdersMergedDocuments) {
+  EXPECT_EQ(vecs("b0", "b1", "a0", "a1", "n0", "n1", "c0", "c1"), mergedOrder(false));
+  EXPECT_EQ(vecs("a1", "a0", "b1", "b0", "c1", "c0", "n0", "n1"), mergedOrder(true));
 }
 
 } // namespace luxir::test

@@ -20,6 +20,7 @@
 #include "luxir/store/DelegatingDirectory.h"
 #include "luxir/store/ReadAdvice.h"
 #include "luxir/util/Signal.h"
+#include "test/CacheTestUtils.h"
 #include "test/CollectionHelper.h"
 #include "test/DurableIndexInfo.h"
 #include "test/LocalReq.h"
@@ -128,7 +129,7 @@ public:
 
   const Images images;
   const bool gated;
-  StrictStorageCounters counts = StrictStorageCounters(4096);
+  StrictStorageCounters counts = StrictStorageCounters(minCacheChunk());
   std::map<std::string, LiveSource, std::less<>> liveSources;
   std::vector<uint64_t> advisedBytes;
 
@@ -314,6 +315,7 @@ TEST_F(LiveDocsTest, deleteOnlyReopenAdvisesChangedGenerations) {
 }
 
 TEST_F(LiveDocsTest, matchAllAdvisesOnlyCachedLiveImages) {
+  if (LuxirTest::cachedStorage()) GTEST_SKIP() << "compares direct and cached images";
   CollectionHelper collection;
   ASSERT_NO_FATAL_FAILURE(indexWithDeletes(collection, 2));
   using Images = LiveReadDirectory::Images;
@@ -400,8 +402,11 @@ TEST_F(LiveDocsTest, writerPicksSmallerKindAndReaderRestoresBits) {
 
     auto before = liveDocsMemory.sparseRoots.bytes.load();
     auto views = liveDocsMemory.views.bytes.load();
-    auto live = LiveDocs::create(dir, 1, 1, 1, 1, 100, 100 - deletes, expected, false);
+    uint64_t reserved = 0;
+    auto live = LiveDocs::create(dir, 1, 1, 1, 1, 100, 100 - deletes, expected, false, false,
+                                 [&](size_t bytes) { reserved += bytes; });
     ASSERT_NE(nullptr, live);
+    EXPECT_EQ(live->heapBytes(), reserved);
     // A sparse file is expanded into a heap bitmap with its own counter; child
     // live views keep theirs.
     uint64_t heap = sparse ? sizeof(LiveDocs) + 16 : 0;

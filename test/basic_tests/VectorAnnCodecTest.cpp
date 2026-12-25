@@ -23,6 +23,8 @@
 #include "luxir/schema/Schema.h"
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/server/LuxirNode.h"
+#include "luxir/util/Signal.h"
+#include "luxir/util/luxir_util.h"
 #include "luxir/util/random.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
@@ -279,15 +281,17 @@ TEST_F(VectorAnnCodecTest, amplitudesFollowListOffsetsAcrossListsAndMerge) {
           ASSERT_NE(aux[seg], nullptr);
           auto* ivf = dynamic_cast<faiss::IndexIVFRaBitQ*>(aux[seg]->getFaissIndex());
           ASSERT_NE(ivf, nullptr);
-          const auto& amplitudes = aux[seg]->getAmplitudes();
-          EXPECT_EQ(amplitudes.offsets.back(), (size_t)ivf->ntotal);
+          const auto& lists = aux[seg]->getLists();
+          EXPECT_EQ(lists.compute_ntotal(), (size_t)ivf->ntotal);
           auto& segment = reader->segments()[seg];
           const auto& columnInfo = *segment.postingsReader().fieldInfo("emb_v");
           VectorReader column(segment.postingsReader(), columnInfo);
           std::vector<float> x((size_t)dims), rotated((size_t)dims), centroid((size_t)dims);
           for (size_t list = 0; list < ivf->nlist; list++) {
             ivf->quantizer->reconstruct((faiss::idx_t)list, centroid.data());
-            auto span = amplitudes.list(list);
+            auto span = lists.withList(list, [](const OverlayInvertedLists::List& l) {
+              return std::vector<float>(l.amplitudes, l.amplitudes + l.count);
+            });
             ASSERT_EQ(span.size(), ivf->invlists->list_size(list));
             std::unique_ptr<faiss::FlatCodesDistanceComputer> computer(
                 ivf->rabitq.get_distance_computer(0, centroid.data()));
@@ -383,6 +387,101 @@ TEST_F(VectorAnnCodecTest, mergeRebuildsWithFieldCodecAndSharesRotation) {
   EXPECT_EQ(aux[0]->getRaBitQBits(), 2);
   EXPECT_EQ(aux[0]->getFaissIndex()->ntotal, 2000);
   EXPECT_GE(recallVsExact(h), 0.9);
+}
+
+// An index-sorting merge rebuilds the overlay over the merged doc ids: the
+// ANN path recalls the exact neighbors as well as without the sort.
+TEST_F(VectorAnnCodecTest, reorderingMergeRebuildsOverlayOverNewDocIds) {
+  IvfTestGuard guard;
+  bool reordered = false;
+  Signal::listen("mergeReorder", [&](void* merged, void*, void*) -> void* {
+    reordered |= *(bool*)merged;
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("mergeReorder"); });
+  std::array<double, 2> recall{};
+  for (bool sorted : {false, true}) {
+    CollectionHelper h("main");
+    h.clear();
+    h.collection().setSchema(Schema::createDefaultSchema());
+    SchemaBuilder b;
+    auto& f = b.field("emb_v");
+    f.type = api::FieldDef_::FieldClass::VECTOR;
+    f.dims = DIMS;
+    f.metric = api::VectorMetric::L2;
+    f.ann = rabitqAnn(0, 2);
+    if (sorted) b.indexSort("k_i");
+    b.set(h.collection());
+    for (int64_t first : {0, 1000}) {
+      std::vector<Doc> docs;
+      for (int64_t i = first; i < first + 1000; i++) {
+        docs.push_back(flatdoc("id", "d" + std::to_string(i), "emb_v", clustered(i, (int32_t)(i % CLUSTERS)),
+                               "k_i", (int64_t)((i * 7919) % 2000)));
+      }
+      h.indexAll(docs);
+      h.commit({"*"});
+    }
+    h.getIndexWriter()->mergeSegments();
+    std::shared_ptr<IndexReader> reader;
+    auto aux = overlays(h, reader);
+    ASSERT_EQ(aux.size(), 1u);
+    ASSERT_NE(aux[0], nullptr);
+    EXPECT_EQ(aux[0]->getFaissIndex()->ntotal, 2000);
+    recall[sorted] = recallVsExact(h);
+  }
+  EXPECT_TRUE(reordered);
+  EXPECT_GE(recall[1], 0.9);
+  EXPECT_GE(recall[1], recall[0] - 0.05);
+}
+
+// 1-bit lists also carry their block layout, rebuilt by merges: each block
+// packs the list's row codes, and the block kernel returns the row kernel's results.
+TEST_F(VectorAnnCodecTest, oneBitListBlocksFollowMerges) {
+  ForceIvfGuard forceIvf;
+  IvfTestGuard guard;
+  CollectionHelper h("main");
+  h.getIndexWriter()->rabitqBlocks = true;
+  installAnn(h.collection(), api::VectorMetric::L2, rabitqAnn(0, 1));
+  indexSegment(h, 0, 1000);
+  indexSegment(h, 1000, 1000);
+  auto check = [&](size_t segments) {
+    std::shared_ptr<IndexReader> reader;
+    auto aux = overlays(h, reader);
+    ASSERT_EQ(aux.size(), segments);
+    RaBitQBlockLayout layout(DIMS);
+    std::vector<uint8_t> expected(layout.bytes);
+    for (const auto* overlay : aux) {
+      ASSERT_NE(overlay, nullptr);
+      auto* ivf = dynamic_cast<faiss::IndexIVF*>(overlay->getFaissIndex());
+      ASSERT_TRUE(overlay->hasBlockLists());
+      const auto& lists = overlay->getLists();
+      ASSERT_EQ(lists.blockBytes(), layout.bytes);
+      for (size_t list = 0; list < ivf->nlist; list++) {
+        size_t size = ivf->invlists->list_size(list);
+        faiss::InvertedLists::ScopedCodes codes(ivf->invlists, list);
+        lists.withList(list, [&](const OverlayInvertedLists::List& l) {
+          ASSERT_EQ(l.blocks == nullptr, size == 0);
+          for (size_t off = 0; off < size; off += RaBitQBlockLayout::ROWS) {
+            layout.pack(codes.get() + off * ivf->code_size, ivf->code_size,
+                        std::min(RaBitQBlockLayout::ROWS, size - off), expected.data());
+            ASSERT_EQ(0, std::memcmp(expected.data(), l.blocks + off / RaBitQBlockLayout::ROWS * layout.bytes,
+                                     layout.bytes));
+          }
+        });
+      }
+    }
+    SearchOverridesGuard saved(KnnQuery::rowRaBitQKernel);
+    for (int32_t q = 0; q < 4; q++) {
+      auto query = clustered(2'000'000 + q, q % CLUSTERS);
+      KnnQuery::rowRaBitQKernel = false;
+      auto blocked = knnIds(h, query, false, 0);
+      KnnQuery::rowRaBitQKernel = true;
+      EXPECT_EQ(knnIds(h, query, false, 0), blocked);
+    }
+  };
+  check(2);
+  h.getIndexWriter()->mergeSegments();
+  check(1);
 }
 
 // A codec change applies to overlays built afterwards; existing segments keep

@@ -544,8 +544,8 @@ TEST_F(MultiMatchQueryTest, dateGroupsKeepRangeSemantics) {
   int64_t now = *parseDateToEpochMillis("2024-06-25T10:30:45.123Z");
   QueryBuilder builder(parsePool, *schema, CoerceContext{now});
   ParseView view(*schema);
-  QueryBuilder::WeightedField fields[] = {{"when_dt", 2.0f}};
-  auto resolved = builder.resolveWeightedFields(fields, view);
+  api::WeightedField fields[] = {{"when_dt", 2.0f}};
+  auto resolved = builder.multiMatchFields(fields, view);
   for (auto text : {"2024-06", "NOW", "NOW/DAY"}) {
     auto* expected = builder.createMatchQuery("when_dt", text, QueryBuilder::Operator::OR, 0, 2.0f);
     for (auto* actual : {builder.createMultiMatchCombined(resolved, text, QueryBuilder::Operator::OR, 0),
@@ -775,15 +775,18 @@ TEST_F(MultiMatchQueryTest, phraseValidation) {
   EXPECT_NE(std::string::npos, error.find("'slop' must not be negative")) << error;
 }
 
-TEST_F(MultiMatchQueryTest, phraseRequiresPositions) {
+TEST_F(MultiMatchQueryTest, phraseCapabilityDependsOnAnalyzedSlotCount) {
   auto schema = Schema::createDefaultSchema();
   schema->fieldTypeMap["no_positions"] = std::make_shared<TextFieldType>(
       "no_positions", FieldType::INDEX_DOCS_FREQS);
   ParseContext context{parsePool, *schema, protoArena, CoerceContext{}, ""};
-  for (auto text : {"", "dune", "dune messiah"}) {
-    EXPECT_THROW(ProtobufQueryParser(context).parse(multiMatch(text, {{"no_positions", {}}},
-                     Mode::PER_FIELD, {}, api::PhraseOptions{})), std::runtime_error);
-  }
+  auto parsePhrase = [&](std::string_view text) {
+    return ProtobufQueryParser(context).parse(
+        multiMatch(text, {{"no_positions", {}}}, Mode::PER_FIELD, {}, api::PhraseOptions{}));
+  };
+  EXPECT_EQ(QueryKind::NONE, parsePhrase("")->getKind());
+  EXPECT_EQ(QueryKind::TERM, parsePhrase("dune")->getKind());
+  EXPECT_THROW(parsePhrase("dune messiah"), std::runtime_error);
 }
 
 TEST_F(MultiMatchQueryTest, wildcardFields) {

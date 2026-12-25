@@ -8,7 +8,7 @@
 #include "luxir/reader/SegmentCore.h"
 #include "luxir/reader/DocsEnum.h"
 #include "luxir/reader/PosEnum.h"
-#include "luxir/query/ImpactsIndex.h"
+#include "luxir/query/TermQuery.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -42,7 +42,7 @@ protected:
         for (int32_t i = 0; i < n; i++) {
           int32_t doc = i * docStep;
           int32_t tf = 1 + i % 3;
-          if (flags == FieldType::INDEX_DOCS_FREQS_POSITIONS) {
+          if (FieldType::hasPositions(flags)) {
             writer.startDoc(doc);
             for (int32_t j = 0; j < tf; j++) writer.addPositionDelta(j == 0 ? 2 + i % 17 : 1);
             writer.endDoc(doc, tf);
@@ -53,8 +53,8 @@ protected:
         writer.endTerm(term);
       }
       field.setPostings(writer.endField());
-      writeFieldPresence(postings, field, std::views::iota(0, sizes.back())
-          | std::views::transform([docStep](int32_t doc) { return doc * docStep; }));
+      writeTextFieldPresence(postings, field, std::views::iota(0, sizes.back())
+          | std::views::transform([docStep](int32_t doc) { return doc * docStep; }), norms);
     }
     writeUnversionedRuns(postings);
     postings.finish();
@@ -96,8 +96,8 @@ TEST_F(PostingsGroupTableTest, boundariesAndAdvanceSweeps) {
       DocsOnlyEnum meta(state);
       EXPECT_EQ(count >= 128, meta.hasGroupTable());
       int32_t groups = PostingsGroupTable::groupCount(count);
-      uint32_t frontierBytes = groups != 0 && state.hasPositions
-          ? (uint32_t) PostingsGroupTable::read<4>(state.docIS.ptr(state.docsEnd - 4))
+      uint32_t frontierBytes = groups != 0 && state.hasFreqs
+          ? PostingsGroupTable::frontierEnd(state.docIS.ptr(state.docsEnd))
           : 0;
       int64_t metadataBytes = terms.groupMetadataBytes();
       EXPECT_EQ((int64_t) groups * PostingsGroupTable::entryBytes(state.hasFreqs, state.hasPositions)
@@ -146,26 +146,31 @@ TEST_F(PostingsGroupTableTest, sequentialIgnoresTableAndFrontiers) {
 
 TEST_F(PostingsGroupTableTest, positionsAfterGroupSeeks) {
   constexpr int32_t count = 65 * 4096 + 77;
-  writeTerms(FieldType::INDEX_DOCS_FREQS_POSITIONS, {count});
-  SegmentCore core(dir, 0, 1);
-  TermsEnum terms(pool, core.rootReader(), *core.rootReader().fieldInfo("f"));
-  ASSERT_TRUE(terms.seek(std::format("t{:08}", count)));
-  DocsPosEnum docs(terms);
-  PosEnum positions(docs);
-  for (int32_t target : {7, 4096 * 3, 4096 * 3 + 1001, 32 * 4096 * 3 + 7, 64 * 4096 * 3 + 101, (count - 3) * 3}) {
-    ASSERT_EQ(expected(target, count), docs.advance(target));
-    for (int32_t i = 0; i < 2; i++) {
-      int32_t ordinal = docs.docId() / 3;
-      ASSERT_EQ(1 + ordinal % 3, docs.termFreq());
-      positions.startPositions();
-      int32_t n = ordinal + 1;
-      EXPECT_EQ(6LL * (n / 3) + (n % 3) * (n % 3 + 1) / 2,
-                docs.cumulativeTermFreqForTests());
-      for (int32_t j = 0; j < docs.termFreq(); j++) EXPECT_EQ(1 + ordinal % 17 + j, positions.nextPosition());
-      docs.nextDoc();
+  constexpr auto positionsFlags = FieldType::INDEX_DOCS_FREQS_POSITIONS;
+  for (auto flags : {positionsFlags, positionsFlags | FieldType::OMIT_NORMS}) {
+    SCOPED_TRACE(flags);
+    dir = RAMDir();
+    writeTerms(flags, {count});
+    SegmentCore core(dir, 0, 1);
+    TermsEnum terms(pool, core.rootReader(), *core.rootReader().fieldInfo("f"));
+    ASSERT_TRUE(terms.seek(std::format("t{:08}", count)));
+    DocsPosEnum docs(terms);
+    PosEnum positions(docs);
+    for (int32_t target : {7, 4096 * 3, 4096 * 3 + 1001, 32 * 4096 * 3 + 7, 64 * 4096 * 3 + 101, (count - 3) * 3}) {
+      ASSERT_EQ(expected(target, count), docs.advance(target));
+      for (int32_t i = 0; i < 2; i++) {
+        int32_t ordinal = docs.docId() / 3;
+        ASSERT_EQ(1 + ordinal % 3, docs.termFreq());
+        positions.startPositions();
+        int32_t n = ordinal + 1;
+        EXPECT_EQ(6LL * (n / 3) + (n % 3) * (n % 3 + 1) / 2,
+                  docs.cumulativeTermFreqForTests());
+        for (int32_t j = 0; j < docs.termFreq(); j++) EXPECT_EQ(1 + ordinal % 17 + j, positions.nextPosition());
+        docs.nextDoc();
+      }
     }
+    EXPECT_EQ(DocsEnumMeta::END, docs.advance(DocsEnumMeta::END));
   }
-  EXPECT_EQ(DocsEnumMeta::END, docs.advance(DocsEnumMeta::END));
 }
 
 TEST_F(PostingsGroupTableTest, tableOffsetsStayInTerm) {
@@ -197,7 +202,7 @@ TEST_F(PostingsGroupTableTest, tableOffsetsStayInTerm) {
         }
       }
     }
-    if (original.hasPositions) {
+    if (original.hasFreqs) {
       auto state = original;
       std::vector<char> bytes(state.docIS.ptr(state.docsStart), state.docIS.ptr(state.docsEnd));
       std::fill(bytes.end() - 4, bytes.end(), (char) 0xff);
@@ -335,6 +340,89 @@ TEST_F(PostingsGroupTableTest, warmedGroupsTightenSuffixBounds) {
   EXPECT_LT(index.maxImpactFrom(32), first);
 }
 
+TEST_F(PostingsGroupTableTest, linearScoresAndImpacts) {
+  constexpr int32_t blockSize = Postings::DOCS_BLOCK_SIZE;
+  constexpr int32_t groupSize = DocsEnumMeta::L1_DOCS;
+  constexpr int32_t count = 2 * groupSize + blockSize + 17;
+  constexpr uint16_t codes[] = {0x0001, 0x03ff, 0x3c01, 0x4200, 0x7bff};
+  constexpr float weights[] = {0x1p-24f, 0x1.ff8p-15f, 1.0009765625f, 3.0f, 65504.0f};
+  constexpr float boost = 0.37f;
+  auto weightIndex = [](int32_t doc) {
+    return doc % blockSize == 1 ? 1 + (doc / blockSize) % 2 + doc / groupSize : 0;
+  };
+
+  PostingsWriter postings(dir, 0, 1, count);
+  {
+    TextWriter writer(postings);
+    auto& field = postings.addField(SpaceOrdinal::ROOT, "f");
+    field.header.type = FieldType::TEXT;
+    field.header.flags = FieldType::INDEX_DOCS_FREQS | FieldType::OMIT_NORMS;
+    writer.startField(field.space, field);
+    TermRef term(pool, "weighted");
+    writer.startTerm(term);
+    for (int32_t doc = 0; doc < count; doc++) writer.addDoc(doc, codes[weightIndex(doc)]);
+    writer.endTerm(term);
+    field.setPostings(writer.endField());
+    writeFieldPresence(postings, field, std::views::iota(0, count));
+  }
+  writeUnversionedRuns(postings);
+  postings.finish();
+  SegmentCore core(dir, 0, 1);
+  auto& reader = core.rootReader();
+  TermsEnum terms(pool, reader, *reader.fieldInfo("f"));
+  ASSERT_TRUE(terms.seek("weighted"));
+  DocsFreqEnum scalarDocs(terms), blockDocs(terms);
+  ASSERT_TRUE(scalarDocs.hasTermImpacts());
+  Similarity::FeatureScorer linear;
+  TermQuery::Scorer scalar(pool, scalarDocs, nullptr, &linear, boost);
+  TermQuery::Scorer bulk(blockDocs, nullptr, &linear, boost);
+
+  ASSERT_TRUE(scalar.hasImpacts());
+  auto& impacts = scalar.impacts;
+  std::vector<float> blockMax((size_t) impacts.blockCount());
+  std::vector<float> groupMax((size_t) impacts.numGroups());
+  int32_t docs[blockSize];
+  float scores[blockSize];
+  for (int32_t base = 0; base < count; base += blockSize) {
+    int32_t size = std::min(blockSize, count - base);
+    ASSERT_EQ(size, bulk.fillScoreBlock(docs, scores, blockSize, PostingsReader::END));
+    for (int32_t i = 0; i < size; i++) {
+      int32_t doc = base + i;
+      float expected = boost * weights[weightIndex(doc)];
+      ASSERT_EQ(doc, scalar.next());
+      ASSERT_EQ(doc, docs[i]);
+      ASSERT_EQ(expected, scalar.score()) << doc;
+      ASSERT_EQ(expected, scores[i]) << doc;
+      auto& blockBound = blockMax[(size_t) doc / blockSize];
+      auto& groupBound = groupMax[(size_t) doc / groupSize];
+      blockBound = std::max(blockBound, expected);
+      groupBound = std::max(groupBound, expected);
+    }
+  }
+  EXPECT_EQ(*std::max_element(groupMax.begin(), groupMax.end()),
+            scalar.getMaxScore(PostingsReader::END));
+  for (int32_t g = 0; g < impacts.numGroups(); g++) {
+    EXPECT_FALSE(impacts.groupParsed(g));
+    EXPECT_EQ(groupMax[(size_t) g], impacts.maxGroupImpactInRange(g, g));
+  }
+  for (int32_t b = 0; b < impacts.blockCount(); b++) {
+    EXPECT_EQ(blockMax[(size_t) b], impacts.impact(b));
+  }
+}
+
+TEST_F(PostingsGroupTableTest, positiveBinary16Codes) {
+  EXPECT_EQ(0x0001, encodePositiveBinary16(0x1p-40));
+  EXPECT_EQ(0x7bff, encodePositiveBinary16(MAX_BINARY16));
+  EXPECT_EQ(1.0009765625f, decodeBinary16(encodePositiveBinary16(1.000488281251)));
+  float previous = 0.0f;
+  for (uint16_t code = 1; code <= 0x7bff; code++) {
+    float decoded = decodeBinary16(code);
+    ASSERT_GT(decoded, previous) << code;
+    ASSERT_EQ(code, encodePositiveBinary16(decoded));
+    previous = decoded;
+  }
+}
+
 TEST_F(PostingsGroupTableTest, groupFrontiersAndCachedIntervals) {
   constexpr int32_t count = 65 * 4096 + 77;
   writeTerms(FieldType::INDEX_DOCS_FREQS_POSITIONS, {count});
@@ -393,7 +481,7 @@ TEST_F(PostingsGroupTableTest, tfDeltaIsBoundedPerBlock) {
     for (int32_t doc = 0; doc < count; doc++) writer.addDoc(doc, tf);
     writer.endTerm(term);
     field.setPostings(writer.endField());
-    writeFieldPresence(postings, field, std::views::iota(0, count));
+    writeTextFieldPresence(postings, field, std::views::iota(0, count), norms);
   }
   writeUnversionedRuns(postings);
   postings.finish();

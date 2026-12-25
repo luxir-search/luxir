@@ -22,6 +22,7 @@
 #include "luxir/reader/FilteredTermsEnum.h"
 #include "luxir/search/RequestMemTracker.h"
 #include "luxir/util/screaming.h"
+#include "luxir/util/Signal.h"
 #include "CatalogPredicates.h"
 
 namespace luxir {
@@ -63,8 +64,23 @@ public:
   // the request size already bounds them; the scan budgets still apply.
   virtual bool capsExpansions() const { return true; }
 
+  // The terms the request names, sorted and unique, when the query declares
+  // them as exact lookups (TermInSetQuery). On a field read through the range
+  // cache the weight then binds them through the request's term facts, read
+  // in the same rounds as term queries, instead of walking the dictionary.
+  // Empty when the query enumerates the dictionary.
+  virtual std::span<const std::string_view> declaredTerms() const { return {}; }
+
   // Names the query in limit errors, e.g. "prefix query 'ab' on field 'f'".
   virtual std::string describe() const = 0;
+
+  // True when the filtered enum scans the dictionary rather than seeking
+  // terms the request names. A staged dictionary is then declared and held
+  // whole in every segment before the per-segment scans start.
+  virtual bool scansDictionary() const { return false; }
+
+  void declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
+                    float multiplier) const override;
 
   Weight* createWeight(Context& context, int32_t flags,
                        float multiplier = 1.0f) override;
@@ -202,6 +218,9 @@ public:
 
     MultiTermQuery& query;
     CachedFieldInfo* cachedFieldInfo = nullptr;
+    // Bound facts of the query's declared terms in term order, null for a
+    // term no segment holds. Empty when expansions walk the dictionary.
+    std::span<CachedTermInfo*> declaredTerms;
     float boost;
     bool canUseLazy;
     google::protobuf::Arena& memoArena;
@@ -278,6 +297,16 @@ public:
             ? budget.maxExpansions() : std::numeric_limits<int32_t>::max()) {
       traits |= IS_CONSTANT_SCORING;  // every match scores the same
       cachedFieldInfo = context.getCachedFieldInfo(query.getField());
+      // A resident dictionary is walked forward; a cached one would read a
+      // block per term on demand, so the declared terms bind as a term query's.
+      if (cachedFieldInfo != nullptr && cachedFieldInfo->staged() && query.maxExpansions == 0) {
+        auto terms = query.declaredTerms();
+        declaredTerms = context.pool.make_span<CachedTermInfo*>(terms.size());
+        for (size_t i = 0; i < terms.size(); ++i) {
+          declaredTerms[i] = context.getDeferredTermInfo(query, *cachedFieldInfo, terms[i], TERM_STATS | TERM_DOCS);
+        }
+      }
+      if (cachedFieldInfo != nullptr && query.scansDictionary()) context.bindDictionaries(*cachedFieldInfo);
       // A disjoint count can supply completeness separately from bounded
       // first-K ranking, including when whole-membership caching is bypassed.
       if (needsScores() && !allowsPruning() && cachedFieldInfo != nullptr) {
@@ -353,7 +382,7 @@ public:
         FilteredTermsEnum& fenum, size_t limit, std::pmr::vector<TopTerm>& heap) {
       size_t ord = 0;
       while (fenum.next()) {
-        TopTerm candidate{fenum.terms().postingsState(), ord++};
+        TopTerm candidate{fenum.terms().docsState(), ord++};
         if (heap.size() < limit) {
           if (heap.size() == heap.capacity()) {
             heap.reserve(std::min(limit, std::max((size_t) 1, heap.capacity() * 2)));
@@ -386,6 +415,23 @@ public:
       return nullptr;
     }
 
+    // The next declared term the segment holds, in term order, from the
+    // postings its bind published.
+    bool nextDeclaredState(IndexReader::Segment& segment, size_t& next,
+                           TermsEnum::PostingsState& out) const {
+      while (next < declaredTerms.size()) {
+        auto* term = declaredTerms[next++];
+        if (term == nullptr) continue;
+        if (auto* state = term->postingsStates[segment.ord]) {
+          out = *state;
+          return true;
+        }
+        // Throws unless the segment lacks the term; builds no enum otherwise.
+        term->useDocsEnum<DocsEnumTier::DOCS>(context.pool, segment);
+      }
+      return false;
+    }
+
     bool fillExpansionMemo(
         MemPool& scratchPool, IndexReader::Segment& segment,
         const Query::PlanContext& buildContext) {
@@ -415,12 +461,14 @@ public:
         auto* fieldInfo = cachedFieldInfo->segInfos.at(segment.ord);
         if (fieldInfo != nullptr) {
           auto scratchGuard = scratchPool.rewindScopeGuard();
-          auto* termsEnum = scratchPool.make<TermsEnum>(
-              scratchPool, segment.postingsReader(), *fieldInfo);
-          FilteredTermsEnum* fenum =
-              query.createFilteredEnum(scratchPool, *termsEnum);
+          FilteredTermsEnum* fenum = nullptr;
+          if (declaredTerms.empty()) {
+            auto* termsEnum = scratchPool.make<TermsEnum>(
+                scratchPool, segment.postingsReader(), *fieldInfo);
+            fenum = query.createFilteredEnum(scratchPool, *termsEnum);
+            fenum->setAllowance(budget.scanAllowance());
+          }
           int64_t unchargedPostings = 0;
-          fenum->setAllowance(budget.scanAllowance());
           skipCount(SkipStats::multitermExpansions);
           std::optional<RequestMemResource> selectionMemory;
           if (query.maxExpansions > 0) {
@@ -432,14 +480,16 @@ public:
             selectTopTerms(*fenum, (size_t) query.maxExpansions, topTerms);
           }
           size_t nextTop = 0;
+          size_t nextDeclared = 0;
           auto nextState = [&](TermsEnum::PostingsState& out) {
+            if (!fenum) return nextDeclaredState(segment, nextDeclared, out);
             if (query.maxExpansions > 0) {
               if (nextTop == topTerms.size()) return false;
               out = topTerms[nextTop++].state;
               return true;
             }
             if (!fenum->next()) return false;
-            out = fenum->terms().postingsState();
+            out = fenum->terms().docsState();
             return true;
           };
           TermsEnum::PostingsState state;
@@ -477,7 +527,7 @@ public:
             // No state views have escaped; return all heap blocks at spill.
             facts->statePool.rewind(facts->stateStart, 0);
           }
-          if (fenum->stoppedAtVisitLimit()) {
+          if (fenum && fenum->stoppedAtVisitLimit()) {
             budget.throwTermsExamined(query.describe());
           }
           if (!budget.chargePostings(unchargedPostings)) {
@@ -503,6 +553,7 @@ public:
         ++facts->refills;
         multitermExpansionRefills.fetch_add(1, std::memory_order_relaxed);
       }
+      Signal::emit("multiTermExpanded", &query);
       return true;
     }
 
@@ -592,19 +643,22 @@ public:
       static Query::ScorerShape shapeFor(
           Query::MatchState matchState, ExpansionMode mode,
           const Query::PlanContext& planContext) {
+        bool fills = mode == ExpansionMode::EAGER
+            && !planContext.multiTermDisableDenseFillForTests;
         return {
           .matchState = matchState,
           .directKind = Query::DirectScorerKind::OTHER,
           .reportedTwoPhase = Query::ReportedTwoPhase::NO,
-          .windowFillClause = mode == ExpansionMode::EAGER
-                  && !planContext.multiTermDisableDenseFillForTests
-              ? Query::ClauseShape::DIRECT
-              : Query::ClauseShape::NONE,
+          .windowFillClause = fills ? Query::ClauseShape::DIRECT : Query::ClauseShape::NONE,
           .termDisjunctionClause = Query::ClauseShape::NONE,
           .termConjunctionClause = Query::ClauseShape::NONE,
           .independentTerm = Query::IndependentTermAccess::UNSUPPORTED,
           .docsOnly = Query::DocsOnlyAccess::UNSUPPORTED,
           .directDocSet = Query::DirectDocSetAccess::UNSUPPORTED,
+          .membershipConsumption = fills
+                  && planContext.membershipConsumption == Query::MembershipConsumption::CANDIDATES
+              ? Query::MembershipConsumption::CANDIDATES
+              : Query::MembershipConsumption::WINDOWS,
         };
       }
 
@@ -663,39 +717,14 @@ public:
         } else if (facts != nullptr) {
           matchState = facts->matchState;
         }
-        Query::ScorerShape shape{
-          .matchState = matchState,
-          .directKind = Query::DirectScorerKind::OTHER,
-          .reportedTwoPhase = Query::ReportedTwoPhase::NO,
-          .windowFillClause = Query::ClauseShape::NONE,
-          .termDisjunctionClause = Query::ClauseShape::NONE,
-          .termConjunctionClause = Query::ClauseShape::NONE,
-          .independentTerm = Query::IndependentTermAccess::UNSUPPORTED,
-          .docsOnly = Query::DocsOnlyAccess::UNSUPPORTED,
-          .directDocSet = Query::DirectDocSetAccess::UNSUPPORTED,
-        };
         if (facts != nullptr) {
-          ExpansionMode mode = chooseMode(
-              weight.canUseLazy, buildContext, *facts);
-          if (mode == ExpansionMode::EAGER
-              && !buildContext.multiTermDisableDenseFillForTests) {
-            shape.windowFillClause = Query::ClauseShape::DIRECT;
-            if (buildContext.membershipConsumption == Query::MembershipConsumption::CANDIDATES) {
-              shape.membershipConsumption = Query::MembershipConsumption::CANDIDATES;
-            }
-          }
-          return shape;
+          return shapeFor(matchState, chooseMode(weight.canUseLazy, buildContext, *facts), buildContext);
         }
         bool eagerGuaranteed = !weight.canUseLazy
             || buildContext.multiTermScorerModeForTests
                 == ScorerMode::FORCE_EAGER;
-        if (eagerGuaranteed
-            && !buildContext.multiTermDisableDenseFillForTests) {
-          shape.windowFillClause = Query::ClauseShape::DIRECT;
-          if (buildContext.membershipConsumption == Query::MembershipConsumption::CANDIDATES) {
-            shape.membershipConsumption = Query::MembershipConsumption::CANDIDATES;
-          }
-        }
+        Query::ScorerShape shape = shapeFor(
+            matchState, eagerGuaranteed ? ExpansionMode::EAGER : ExpansionMode::WINDOWED, buildContext);
         if (!weight.canUseLazy) return shape;
         switch (buildContext.multiTermScorerModeForTests) {
           case ScorerMode::FORCE_WINDOWED:

@@ -33,12 +33,17 @@ Slice ordBlockMetadata(const OrdColumn& column, uint64_t count) {
   return {column.location.addOffset(column.valuesBytes), OrdColumnFormat::metadataBytes(count)};
 }
 
+Slice ordBlockMetadata(const BytesColumn& column, int64_t numValues) {
+  return column.dictionary() ? ordBlockMetadata(column.ords, (uint64_t)numValues) : Slice{};
+}
+
 int32_t bytesStride(const BytesColumn& column, int64_t numValues) noexcept {
   if (column.endOffsets) return -1;
-  assert(numValues > 0);
+  auto strings = column.storedStrings(numValues);
+  if (strings <= 0) return -1;
   auto bytes = column.values.bytes;
-  auto stride = bytes / (uint64_t)numValues;
-  if (stride > INT32_MAX || bytes % (uint64_t)numValues) return -1;
+  auto stride = bytes / (uint64_t)strings;
+  if (stride > INT32_MAX || bytes % (uint64_t)strings) return -1;
   return (int32_t)stride;
 }
 
@@ -101,6 +106,7 @@ Slice DecodedFieldRecord::normsValues(int32_t maxDoc) const {
 }
 
 Slice DecodedFieldRecord::ordBlockMetadata(int32_t maxDoc) const {
+  if (const auto* bytes = bytesColumn()) return field_parts::ordBlockMetadata(*bytes, numValues);
   const auto* column = ordColumn();
   return column ? field_parts::ordBlockMetadata(*column, OrdColumn::encodedCount(column->indexing, maxDoc, numValues))
                 : Slice();

@@ -210,6 +210,17 @@ TEST_P(CountShortcutTest, scalarCountUsesConstantsWindowsAndPull) {
 
   EXPECT_EQ(2, SkipStats::scalarCountWindows);
 
+  // A constant score leaves the windows of its child to those who only match.
+  ConstantScoreQuery constant(&conjunction, 2.0f);
+  auto planOf = [&](int32_t flags, Query::ExecutionUse use) {
+    return constant.createWeight(context, flags)->scorerSupplier(pool, segment)->planBulk(use, {}).available;
+  };
+  EXPECT_EQ(Query::ScorerSupplier::BulkAnswer::YES, planOf(0, Query::ExecutionUse::COUNT_WINDOWS));
+  EXPECT_EQ(Query::ScorerSupplier::BulkAnswer::NO, planOf(Query::NEED_SCORES, Query::ExecutionUse::SCORED_WINDOWS));
+  EXPECT_EQ(DOCS / 2, QueryPrep::countSegment(pool, constant.createWeight(context, 0)
+      ->scorerSupplier(pool, segment), nullptr, DOCS));
+  EXPECT_EQ(3, SkipStats::scalarCountWindows);
+
   std::array<std::string_view, 2> terms{"alpha", "beta"};
   std::array<int32_t, 2> positions{0, 1};
   PhraseQuery phrase("body_w", terms, positions);
@@ -237,7 +248,7 @@ TEST_P(CountShortcutTest, numericLevelsAgree) {
         NumericPredicateQuery query(field, lo, hi);
         auto expected = lo > hi || lo > 100 || lo < -100
             ? Query::CountHow::METADATA
-            : std::string_view(field) == "numbers" || std::string_view(field) == "scan"
+            : std::string_view(field) == "numbers"
                 ? Query::CountHow::ITERATE : Query::CountHow::SUPPLIER;
         check(query, expected);
       }
@@ -391,13 +402,14 @@ TEST_P(CountShortcutTest, resolverReusesOwnSupplierAndBuildsOnlyLeaf) {
 }
 
 TEST_P(CountShortcutTest, topDocsResolvesPointsBeforeFilterCache) {
+  for (auto field : {"number", "scan"})
   for (int shape = 0; shape < 3; shape++) {
     for (int repeat = 0; repeat < 3; repeat++) {
       CountStats stats;
       auto req = localReq(luxirNode->getSearchEngine());
       req->collection("main");
       auto& op = req->topDocs("q").limit(0).countLimit();
-      auto query = qb::range(op.mr(), "number", qb::valI64(op.mr(), -10), nullptr,
+      auto query = qb::range(op.mr(), field, qb::valI64(op.mr(), -10), nullptr,
                              qb::valI64(op.mr(), 10), nullptr);
       if (shape == 2) {
         op.allQuery().filter(query);
@@ -412,7 +424,7 @@ TEST_P(CountShortcutTest, topDocsResolvesPointsBeforeFilterCache) {
       EXPECT_EQ(0u, cache->counters().buildAttempts);
       MemPool pool;
       Query::Context context(pool, *reader);
-      NumericPredicateQuery reference("number", -10, 10);
+      NumericPredicateQuery reference(field, -10, 10);
       auto* weight = reference.createWeight(context, 0);
       int64_t expected = 0;
       for (auto& segment : reader->segments()) {
@@ -424,7 +436,7 @@ TEST_P(CountShortcutTest, topDocsResolvesPointsBeforeFilterCache) {
 }
 
 TEST_P(CountShortcutTest, topDocsKeepsNumericCountExecutor) {
-  for (auto field : {"numbers", "scan"}) {
+  for (auto field : {"numbers"}) {
     CountStats stats;
     auto req = localReq(luxirNode->getSearchEngine());
     req->collection("main");

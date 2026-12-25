@@ -7,6 +7,7 @@
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/TaskSpawnCounter.h"
+#include "test/TestUtils.h"
 #include "luxir/server/HttpServer.h"
 #include "luxir/server/Prometheus.h"
 #include "luxir/server/Stats.h"
@@ -141,6 +142,9 @@ TEST_F(StatsMetricsTest, EveryNumericFieldIsRenderedOrJsonOnly) {
       "collections.schema_gen", "collections.shards.shard_id", "collections.shards.index.index_gen",
       "collections.shards.index.core_gen", "collections.shards.index.schema_gen",
       "collections.shards.index.update_version", "collections.shards.index.aux_indexes.built_core_gen",
+      // Version tokens for reconciling updates; the pending difference is rendered.
+      "collections.shards.index.writer_epoch", "collections.shards.index.accepted_update_version",
+      "collections.shards.index.durable_update_version",
       "collections.shards.index.aux_indexes.bytes", "collections.shards.index.aux_indexes.commit_time",
       "collections.shards.index.segments.spaces.max_doc",
       "collections.shards.index.segments.spaces.ends_bytes",
@@ -151,6 +155,30 @@ TEST_F(StatsMetricsTest, EveryNumericFieldIsRenderedOrJsonOnly) {
       "collections.shards.index.segments.merge_level", "collections.shards.index.segments.min_update_version",
       "collections.shards.index.segments.overlays.built_core_gen", "collections.shards.index.segments.overlays.bytes",
       "collections.shards.index.segments.overlays.commit_time", "collections.shards.index.segments.schema_gen",
+      // Per-segment column zone statistics, on demand via columns=true.
+      "collections.shards.index.segments.columns.values", "collections.shards.index.segments.columns.blocks",
+      "collections.shards.index.segments.columns.min", "collections.shards.index.segments.columns.max",
+      "collections.shards.index.segments.columns.mean_block_span",
+      "collections.shards.index.segments.columns.tight_blocks",
+      "collections.shards.index.segments.columns.zone_overlap",
+      "collections.shards.index.segments.columns.offset_blocks",
+      "collections.shards.index.segments.columns.linear_blocks",
+      "collections.shards.index.segments.columns.raw_blocks",
+      "collections.shards.index.segments.columns.dict_blocks",
+      "collections.shards.index.segments.columns.runs_blocks",
+      "collections.shards.index.segments.columns.patched_blocks",
+      "collections.shards.index.segments.columns.bits_per_value",
+      // Per-field storage report, on demand via field_bytes=true.
+      "collections.shards.index.field_bytes.bytes", "collections.shards.index.field_bytes.column_bytes",
+      "collections.shards.index.field_bytes.column_index_bytes", "collections.shards.index.field_bytes.docs",
+      "collections.shards.index.field_bytes.docs_with_field_bytes", "collections.shards.index.field_bytes.norms_bytes",
+      "collections.shards.index.field_bytes.points_bytes", "collections.shards.index.field_bytes.positions",
+      "collections.shards.index.field_bytes.positions_bytes", "collections.shards.index.field_bytes.postings",
+      "collections.shards.index.field_bytes.postings_bytes", "collections.shards.index.field_bytes.segments",
+      "collections.shards.index.field_bytes.stored_bytes", "collections.shards.index.field_bytes.term_index_bytes",
+      "collections.shards.index.field_bytes.terms", "collections.shards.index.field_bytes.terms_bytes",
+      "collections.shards.index.field_bytes.values", "collections.shards.index.field_bytes.vector_bytes",
+      "collections.shards.index.field_bytes.vector_index_bytes", "collections.shards.index.unattributed_bytes",
       // Sums of the per-index series, which Prometheus aggregates itself.
       "totals.bytes", "totals.collections", "totals.committed_bytes", "totals.committed_segments",
       "totals.deleted_docs", "totals.live_docs", "totals.max_docs", "totals.segments", "totals.shards",
@@ -166,7 +194,12 @@ TEST_F(StatsMetricsTest, EveryNumericFieldIsRenderedOrJsonOnly) {
       // A process-relative steady-clock instant, not a Prometheus wall-clock timestamp.
       "memory.range_cache.switch_time_ns",
       // HTTP only.
-      "service.grpc.connections", "service.grpc.io_threads",
+      "service.grpc.connections", "service.grpc.io_threads", "service.grpc.rejected_connections",
+      "service.grpc.accept_errors", "service.grpc.header_timeouts", "service.grpc.body_timeouts",
+      "service.grpc.idle_timeouts", "service.grpc.buffered_body_bytes", "service.grpc.buffered_body_rejections",
+      // Post-mortem detail; the log line and JSON carry it.
+      "unclean_exit.detected", "unclean_exit.pid", "unclean_exit.requests.max_parallel",
+      "unclean_exit.resident_peak_bytes", "unclean_exit.started", "unclean_exit.untracked",
   };
   std::pmr::monotonic_buffer_resource resource;
   api::StatsResponse response;
@@ -175,6 +208,7 @@ TEST_F(StatsMetricsTest, EveryNumericFieldIsRenderedOrJsonOnly) {
   const_cast<api::CollectionStats&>(response.collections[0]).error.reset();
   // Rendered in seconds, from microseconds and milliseconds.
   static const std::map<std::string, double> perSecond = {{"collections.shards.index.commit_time", 1e6},
+      {"collections.shards.index.held_update_longest_wait_us", 1e6},
       {"collections.shards.index.query_cache.build_us", 1e6},
       {"collections.shards.index.query_cache.estimated_saved_us", 1e6},
       {"collections.shards.index.query_cache.unpaid_build_us", 1e6},
@@ -184,8 +218,19 @@ TEST_F(StatsMetricsTest, EveryNumericFieldIsRenderedOrJsonOnly) {
       {"collections.shards.index.freshness.retention_ms", 1e3},
       {"collections.shards.index.freshness.observation_age_ms", 1e3},
       {"collections.shards.index.freshness.refresh_lag_ms", 1e3},
+      {"collections.shards.index.index_lock.max_hold_us", 1e6},
+      {"collections.shards.index.index_lock.max_wait_us", 1e6},
+      {"collections.shards.index.index_lock.locked_segment_open_us", 1e6},
+      {"collections.shards.index.commit_phases.queued_us", 1e6},
+      {"collections.shards.index.commit_phases.deletes_us", 1e6},
+      {"collections.shards.index.commit_phases.prepare_us", 1e6},
+      {"collections.shards.index.commit_phases.overlays_us", 1e6},
+      {"collections.shards.index.commit_phases.sync_us", 1e6},
+      {"collections.shards.index.commit_phases.publish_us", 1e6},
+      {"collections.shards.index.commit_phases.cleanup_us", 1e6},
+      {"collections.shards.index.commit_phases.max_us", 1e6},
       {"memory.range_cache.drain_ns", 1e9},
-      {"scrub.last_pass_end", 1e3}};
+      {"scrub.last_pass_end", 1e3}, {"unclean_exit.last_sample", 1e3}};
   auto rendered = renderedNumbers(renderPrometheus(response));
   std::string json;
   ASSERT_TRUE(api::write_json(response, json));
@@ -299,6 +344,11 @@ TEST_F(StatsMetricsTest, HttpTrafficAndIndexingOutcomes) {
   EXPECT_EQ(2, sample(text, "luxir_collection_documents_total{" + collection + ",outcome=\"accepted\"}"));
   EXPECT_EQ(1, sample(text, "luxir_collection_index_batches_total{" + collection + ",outcome=\"ok\"}"));
   EXPECT_EQ(1, sample(text, "luxir_index_batches_total{outcome=\"ok\"}"));
+  // Both updates committed: once each, for the node and the collection.
+  EXPECT_EQ(2, sample(text, "luxir_background_total{kind=\"commit\",outcome=\"ok\"}"));
+  EXPECT_EQ(2, sample(text, "luxir_collection_commits_total{" + collection + ",outcome=\"ok\"}"));
+  EXPECT_GE(sample(text, "luxir_index_update_wait_seconds_count"), 2);
+  EXPECT_EQ(1, sample(text, "luxir_search_queue_wait_seconds_count"));
   EXPECT_EQ(2, sample(text, "luxir_request_duration_seconds_count{transport=\"http\",operation=\"update\"}"));
   EXPECT_EQ(2, sample(text, "luxir_request_duration_seconds_bucket{transport=\"http\",operation=\"update\",le=\"+Inf\"}"));
   // Directory bytes need files=true; the cheap walk lists no directories.
@@ -384,6 +434,43 @@ TEST_F(StatsMetricsTest, ConcurrentScrapesAndCollectionRemoval) {
   EXPECT_EQ(std::string::npos, render(node).find("collection=\"metrics\""));
 }
 
+// A forced merge publishes its layout on the commit stage, but the client's
+// commit counts once.
+TEST_F(StatsMetricsTest, ForcedMergeCountsOneCommit) {
+  LuxirNode node;
+  CollectionHelper helper(node, "metrics");
+  helper.index(flatdoc("id", "a"), UpdateMessage::COMMIT);
+  helper.index(flatdoc("id", "b"), UpdateMessage::COMMIT);
+  auto ok = [&](MetricStage stage) {
+    return node.metrics->counts().activities[metricActivity(stage)].completed[(size_t)MetricOutcome::OK];
+  };
+  auto commits = ok(MetricStage::COMMIT), publishes = ok(MetricStage::MERGE_PUBLISH);
+  auto collectionCommits = helper.collection().getMetrics().counts().commits[(size_t)MetricOutcome::OK];
+  ASSERT_TRUE(helper.index(flatdoc("id", "c"), UpdateMessage::COMMIT, 1).success);
+  EXPECT_EQ(commits + 1, ok(MetricStage::COMMIT));
+  EXPECT_GT(ok(MetricStage::MERGE_PUBLISH), publishes);
+  EXPECT_EQ(collectionCommits + 1, helper.collection().getMetrics().counts().commits[(size_t)MetricOutcome::OK]);
+}
+
+// Node-wide commits outlive their collection; the collection's own counter
+// starts over when a new collection is created under the same name.
+TEST_F(StatsMetricsTest, NodeCommitsSurviveCollectionDelete) {
+  LuxirNode node;
+  auto nodeCommits = [&] { return node.metrics->counts().activities[metricActivity(MetricStage::COMMIT)].completed[(size_t)MetricOutcome::OK]; };
+  {
+    CollectionHelper helper(node, "metrics");
+    helper.index(flatdoc("id", "a"), UpdateMessage::COMMIT);
+  }
+  auto before = nodeCommits();
+  node.deleteCollection("metrics");
+  EXPECT_EQ(before, nodeCommits());
+  CollectionHelper helper(node, "metrics");
+  EXPECT_EQ(0u, helper.collection().getMetrics().counts().commits[(size_t)MetricOutcome::OK]);
+  helper.index(flatdoc("id", "b"), UpdateMessage::COMMIT);
+  EXPECT_EQ(before + 1, nodeCommits());
+  EXPECT_EQ(1u, helper.collection().getMetrics().counts().commits[(size_t)MetricOutcome::OK]);
+}
+
 TEST_F(StatsMetricsTest, EscapingAndHistogramBuckets) {
   Metrics metrics;
   auto activity = metricActivity(MetricStage::SEARCH_EXECUTION);
@@ -415,8 +502,11 @@ TEST_F(StatsMetricsTest, CheapDefaultsAndOptInSections) {
   gatherStats(node, {}, cheap, resource);
   EXPECT_TRUE(cheap.service && cheap.memory);
   EXPECT_FALSE(cheap.totals || cheap.system);
+  EXPECT_FALSE(cheap.object_retirement_pending || cheap.object_retirement_retrying);
   EXPECT_TRUE(cheap.collections.empty());
   auto text = renderPrometheus(cheap);
+  EXPECT_FALSE(text.contains("luxir_object_retirement_pending"));
+  EXPECT_FALSE(text.contains("luxir_object_retirement_retrying"));
   EXPECT_EQ(std::string::npos, text.find("collection=\"metrics\""));
   EXPECT_EQ(std::string::npos, text.find("process_cpu_seconds_total"));
   EXPECT_NE(std::string::npos, text.find("luxir_index_ram_draining_bytes "));

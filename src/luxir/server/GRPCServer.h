@@ -4,17 +4,24 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <thread>
 #include <latch>
 #include <oneapi/tbb/info.h>
 #include <grpcpp/grpcpp.h>
 #include <grpcpp/generic/async_generic_service.h>
 #include "LuxirNode.h"
+#include "ListenerRole.h"
 
 namespace luxir {
 
 class GRPCServer {
   std::stop_source stopping;
+  std::atomic<bool> startupFailed{false};
+  std::mutex shutdownMutex;
+  // How long shutdown() lets open calls finish before gRPC cancels them; 0 waits for all.
+  std::chrono::milliseconds drainTimeout;
 public:
   std::stop_token stopToken() const { return stopping.get_token(); }
   // gRPC performance guidelines suggest having numcpu threads and 2 threads per completion queue.
@@ -29,14 +36,28 @@ public:
   /// Per-call cap on buffered response bytes (flow-control high-water mark).
   int64_t streamBufferBytes() const { return streamBufferBytes_; }
 
+  /// Before run(): the bind address, which services this listener serves,
+  /// and its TLS settings (disabled: plaintext).  Defaults: 127.0.0.1, ALL,
+  /// plaintext.
+  void listen(std::string host, ListenerRole listenerRole, TlsConfig tlsConfig = {}) {
+    bindHost = std::move(host);
+    role = listenerRole;
+    tls = std::move(tlsConfig);
+  }
+  ListenerRole getRole() const { return role; }
+
   /// This starts the server and blocks the current thread until shutdown.
-  void run();
+  // False on startup failure; safe to invoke from an owning server thread.
+  bool run();
 
   /// wait for the server to come up, returns false on failure
   bool waitForStart();
 
   /// This stops the server and should cause run() to return
   void shutdown();
+
+  /// Before shutdown(): overrides server.drain_timeout_ms.
+  void setDrainTimeout(std::chrono::milliseconds timeout) { drainTimeout = timeout; }
 
 
   /// Get the associated LuxirNode.
@@ -77,7 +98,11 @@ private:
   int nthreads;
   int serverPort = 0;
   int requestedPort = 0;
+  std::string bindHost = "127.0.0.1";
+  ListenerRole role = ListenerRole::ALL;
+  TlsConfig tls;
   int64_t streamBufferBytes_;
+  std::atomic<int64_t> calls = 0;  // Live CallData objects, waiting acceptors included.
 
 
   // this is run for each thread

@@ -4,7 +4,9 @@
 #pragma once
 
 #include "TestUtils.h"
+#include "luxir/api/weighted_field.h"
 #include "luxir/search/SearchRequest.h"
+#include "luxir/search/SearchEngine.h"
 
 #include <cassert>
 #include <deque>
@@ -77,7 +79,9 @@ public:
   OpCursor& regexQuery(std::string_view field, std::string_view pattern);
   OpCursor& fuzzyQuery(std::string_view field, std::string_view term,
                        int maxEdits = -1, int prefixLength = -1, int maxExpansions = 0);
-  OpCursor& simpleQuery(std::string_view q, std::initializer_list<std::string> fieldNames);
+  // Without other `names`, any field can be typed as name:value.
+  OpCursor& simpleQuery(std::string_view q, std::initializer_list<std::string> fieldNames,
+                        std::initializer_list<std::string_view> names = {"*"});
   OpCursor& exprQuery(std::string_view q);
   OpCursor& phraseQuery(std::string_view field, std::initializer_list<std::string> words);
   OpCursor& phraseText(std::string_view field, std::string_view text);
@@ -88,6 +92,7 @@ public:
   OpCursor& countLimit(int64_t n = -1);
   OpCursor& getScores(bool v = true);
   OpCursor& minScore(float v);
+  OpCursor& matchedQueries(bool scores = false);  // every name; TopDocs / Fusion, by op kind
   OpCursor& documentFormat(luxir::api::DocFormat v);
   OpCursor& withStats() { return countLimit().getScores(); }
 
@@ -168,6 +173,13 @@ public:
   }
 
   // --- request-level setters ---
+  // The search waits (up to timeoutMs) until the collection serves `token`
+  // or a later commit (a replica refreshes on it).
+  LocalReq& minCommit(std::string_view token, uint64_t timeoutMs) {
+    view.min_commit = build::arenaStr(mr, token);
+    view.min_commit_timeout_ms = timeoutMs;
+    return *this;
+  }
   LocalReq& collection(std::string_view name) {
     view.collection = build::arenaStr(mr, name);
     return *this;
@@ -624,14 +636,19 @@ inline OpCursor& OpCursor::matchFilter(std::string_view field, std::string_view 
   m.val = v;
   return filter(q);
 }
-inline OpCursor& OpCursor::simpleQuery(std::string_view q, std::initializer_list<std::string> fieldNames) {
+inline OpCursor& OpCursor::simpleQuery(std::string_view q, std::initializer_list<std::string> fieldNames,
+                                       std::initializer_list<std::string_view> names) {
   auto& s = getOrCreateQuery().kind.emplace<luxir::api::SimpleQuery>();
   s.q = build::arenaStr(req_->mr, q);
   auto* arr = build::allocArray(s.fields, fieldNames.size(), req_->mr);
-  size_t i = 0;
   for (const auto& f : fieldNames) {
-    arr[i++] = build::arenaStr(req_->mr, f);
+    [[maybe_unused]] bool valid =  // name or name^weight
+        luxir::api::splitWeightedField(build::arenaStr(req_->mr, f), arr->field, arr->weight);
+    assert(valid);
+    arr++;
   }
+  auto* qualifier = build::allocArray(s.qualifiers, names.size(), req_->mr);
+  for (auto name : names) (qualifier++)->first = build::arenaStr(req_->mr, name);
   return *this;
 }
 inline OpCursor& OpCursor::exprQuery(std::string_view q) {
@@ -701,6 +718,13 @@ inline OpCursor& OpCursor::batchSize(int32_t n) { asTopDocs().batch_size = n; re
 inline OpCursor& OpCursor::countLimit(int64_t n) { asTopDocs().count_limit = n; return *this; }
 inline OpCursor& OpCursor::getScores(bool v) { asTopDocs().get_scores = v; return *this; }
 inline OpCursor& OpCursor::minScore(float v) { asTopDocs().min_score = v; return *this; }
+inline OpCursor& OpCursor::matchedQueries(bool scores) {
+  auto* matched = req_->arenaNew<luxir::api::MatchedQueries>();
+  matched->scores = scores;
+  if (auto* td = std::get_if<luxir::api::TopDocs>(&op_->kind)) td->matched_queries = matched;
+  else std::get<luxir::api::Fusion>(op_->kind).matched_queries = matched;
+  return *this;
+}
 inline OpCursor& OpCursor::documentFormat(luxir::api::DocFormat v) { asTopDocs().document_format = v; return *this; }
 
 inline OpCursor& OpCursor::limit(int64_t n) {

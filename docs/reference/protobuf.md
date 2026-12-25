@@ -31,6 +31,7 @@ defaults and constraints are described in the comments and guides.
 | <a id="method-luxir.admin.deletecollection"></a>[`DeleteCollection`](#method-luxir.admin.deletecollection) | [`DeleteCollectionRequest`](#message-luxir.deletecollectionrequest) | [`DeleteCollectionResponse`](#message-luxir.deletecollectionresponse) |  |
 | <a id="method-luxir.admin.renamecollection"></a>[`RenameCollection`](#method-luxir.admin.renamecollection) | [`RenameCollectionRequest`](#message-luxir.renamecollectionrequest) | [`RenameCollectionResponse`](#message-luxir.renamecollectionresponse) |  |
 | <a id="method-luxir.admin.swapcollections"></a>[`SwapCollections`](#method-luxir.admin.swapcollections) | [`SwapCollectionsRequest`](#message-luxir.swapcollectionsrequest) | [`SwapCollectionsResponse`](#message-luxir.swapcollectionsresponse) |  |
+| <a id="method-luxir.admin.splitcollection"></a>[`SplitCollection`](#method-luxir.admin.splitcollection) | [`SplitCollectionRequest`](#message-luxir.splitcollectionrequest) | [`SplitCollectionResponse`](#message-luxir.splitcollectionresponse) |  |
 | <a id="method-luxir.admin.stats"></a>[`Stats`](#method-luxir.admin.stats) | [`StatsRequest`](#message-luxir.statsrequest) | [`StatsResponse`](#message-luxir.statsresponse) |  |
 | <a id="method-luxir.admin.cachecontrol"></a>[`CacheControl`](#method-luxir.admin.cachecontrol) | [`CacheControlRequest`](#message-luxir.cachecontrolrequest) | [`CacheControlResponse`](#message-luxir.cachecontrolresponse) |  |
 
@@ -44,6 +45,7 @@ defaults and constraints are described in the comments and guides.
 |---|---|---|---|
 | <a id="method-luxir.indexer.update"></a>[`Update`](#method-luxir.indexer.update) | [`UpdateRequest`](#message-luxir.updaterequest) | [`UpdateResponse`](#message-luxir.updateresponse) | Index or delete documents, with an optional commit. |
 | <a id="method-luxir.indexer.updatestream"></a>[`UpdateStream`](#method-luxir.indexer.updatestream) | stream [`UpdateRequest`](#message-luxir.updaterequest) | stream [`UpdateResponse`](#message-luxir.updateresponse) | One response per request; request\_id correlates responses with requests. |
+| <a id="method-luxir.indexer.delete"></a>[`Delete`](#method-luxir.indexer.delete) | [`DeleteRequest`](#message-luxir.deleterequest) | [`UpdateResponse`](#message-luxir.updateresponse) | Delete documents by id, with an optional commit. |
 
 <a id="service-luxir.searcher"></a>
 
@@ -54,6 +56,7 @@ defaults and constraints are described in the comments and guides.
 | Method | Request | Response | Description |
 |---|---|---|---|
 | <a id="method-luxir.searcher.search"></a>[`Search`](#method-luxir.searcher.search) | stream [`SearchRequest`](#message-luxir.searchrequest) | stream [`SearchResponse`](#message-luxir.searchresponse) | Each request produces one or more responses, ending with more=false. Use request\_id to correlate responses when sending multiple requests. |
+| <a id="method-luxir.searcher.get"></a>[`Get`](#method-luxir.searcher.get) | stream [`GetRequest`](#message-luxir.getrequest) | stream [`SearchResponse`](#message-luxir.searchresponse) | Fetch documents by id. Runs as a search (see GetRequest) and answers like Search: one or more responses per request, ending with more=false. |
 
 ## Messages
 
@@ -77,6 +80,9 @@ defaults and constraints are described in the comments and guides.
 - [`AuxStats`](#message-luxir.auxstats)
 - [`BooleanQuery`](#message-luxir.booleanquery)
 - [`BoostQuery`](#message-luxir.boostquery)
+- [`BucketCleanupStatus`](#message-luxir.bucketcleanupstatus)
+- [`BucketResult`](#message-luxir.bucketresult)
+- [`BucketSyncStatus`](#message-luxir.bucketsyncstatus)
 - [`CacheControlRequest`](#message-luxir.cachecontrolrequest)
 - [`CacheControlResponse`](#message-luxir.cachecontrolresponse)
 - [`CacheEntryDump`](#message-luxir.cacheentrydump)
@@ -98,13 +104,19 @@ defaults and constraints are described in the comments and guides.
 - [`CollectionCommit`](#message-luxir.collectioncommit)
 - [`CollectionStats`](#message-luxir.collectionstats)
 - [`Column`](#message-luxir.column)
+- [`ColumnZoneStats`](#message-luxir.columnzonestats)
 - [`CommitParams`](#message-luxir.commitparams)
+- [`CommitPhaseStats`](#message-luxir.commitphasestats)
+- [`CompositeFacet`](#message-luxir.compositefacet)
+- [`CompositeSource`](#message-luxir.compositesource)
 - [`ConstantScoreQuery`](#message-luxir.constantscorequery)
 - [`CpuTimes`](#message-luxir.cputimes)
 - [`CreateCollectionRequest`](#message-luxir.createcollectionrequest)
 - [`CreateCollectionResponse`](#message-luxir.createcollectionresponse)
 - [`DeleteCollectionRequest`](#message-luxir.deletecollectionrequest)
 - [`DeleteCollectionResponse`](#message-luxir.deletecollectionresponse)
+- [`DeleteLookupStats`](#message-luxir.deletelookupstats)
+- [`DeleteRequest`](#message-luxir.deleterequest)
 - [`DisMaxQuery`](#message-luxir.dismaxquery)
 - [`DiskStats`](#message-luxir.diskstats)
 - [`Diversify`](#message-luxir.diversify)
@@ -118,6 +130,7 @@ defaults and constraints are described in the comments and guides.
 - [`ExprOp`](#message-luxir.exprop)
 - [`ExprQuery`](#message-luxir.exprquery)
 - [`FacetResult`](#message-luxir.facetresult)
+- [`FieldBytesStats`](#message-luxir.fieldbytesstats)
 - [`FieldDef`](#message-luxir.fielddef)
 - [`FieldDefaults`](#message-luxir.fielddefaults)
 - [`FieldFacet`](#message-luxir.fieldfacet)
@@ -134,15 +147,19 @@ defaults and constraints are described in the comments and guides.
 - [`GeoPolygon`](#message-luxir.geopolygon)
 - [`GeoPolygonQuery`](#message-luxir.geopolygonquery)
 - [`GeoRing`](#message-luxir.georing)
+- [`GetRequest`](#message-luxir.getrequest)
 - [`GroupComponent`](#message-luxir.groupcomponent)
 - [`GroupKey`](#message-luxir.groupkey)
 - [`GroupTable`](#message-luxir.grouptable)
+- [`Highlight`](#message-luxir.highlight)
 - [`HistogramStats`](#message-luxir.histogramstats)
 - [`HostCpuStats`](#message-luxir.hostcpustats)
 - [`HostMemoryStats`](#message-luxir.hostmemorystats)
 - [`HostStats`](#message-luxir.hoststats)
+- [`IndexLockStats`](#message-luxir.indexlockstats)
 - [`IndexRamStats`](#message-luxir.indexramstats)
 - [`IndexStats`](#message-luxir.indexstats)
+- [`InflightRequestStats`](#message-luxir.inflightrequeststats)
 - [`JemallocStats`](#message-luxir.jemallocstats)
 - [`KnnQuery`](#message-luxir.knnquery)
 - [`KnnQuery.Ivf`](#message-luxir.knnquery.ivf)
@@ -151,12 +168,16 @@ defaults and constraints are described in the comments and guides.
 - [`ListTenantsResponse`](#message-luxir.listtenantsresponse)
 - [`Map`](#message-luxir.map)
 - [`Match`](#message-luxir.match)
+- [`MatchPhrasePrefixQuery`](#message-luxir.matchphraseprefixquery)
+- [`MatchedQueries`](#message-luxir.matchedqueries)
+- [`MemoryPressureStats`](#message-luxir.memorypressurestats)
 - [`MemoryStats`](#message-luxir.memorystats)
 - [`MergePolicyDef`](#message-luxir.mergepolicydef)
 - [`MultiMatchQuery`](#message-luxir.multimatchquery)
 - [`MultiVector`](#message-luxir.multivector)
 - [`NetworkInterfaceStats`](#message-luxir.networkinterfacestats)
 - [`NormalizerDef`](#message-luxir.normalizerdef)
+- [`ObjectMergeStageStats`](#message-luxir.objectmergestagestats)
 - [`OutcomeStats`](#message-luxir.outcomestats)
 - [`PhraseOptions`](#message-luxir.phraseoptions)
 - [`PhraseQuery`](#message-luxir.phrasequery)
@@ -166,6 +187,7 @@ defaults and constraints are described in the comments and guides.
 - [`PressureStats`](#message-luxir.pressurestats)
 - [`ProcessIoStats`](#message-luxir.processiostats)
 - [`ProcessStats`](#message-luxir.processstats)
+- [`Qualifier`](#message-luxir.qualifier)
 - [`Query`](#message-luxir.query)
 - [`QueryBucket`](#message-luxir.querybucket)
 - [`QueryCacheStats`](#message-luxir.querycachestats)
@@ -173,6 +195,10 @@ defaults and constraints are described in the comments and guides.
 - [`RangeCacheStats`](#message-luxir.rangecachestats)
 - [`RangeFacet`](#message-luxir.rangefacet)
 - [`RangeQuery`](#message-luxir.rangequery)
+- [`RankFeatureLog`](#message-luxir.rankfeaturelog)
+- [`RankFeatureQuery`](#message-luxir.rankfeaturequery)
+- [`RankFeatureSaturation`](#message-luxir.rankfeaturesaturation)
+- [`RankFeatureSigmoid`](#message-luxir.rankfeaturesigmoid)
 - [`RegexQuery`](#message-luxir.regexquery)
 - [`RenameCollectionRequest`](#message-luxir.renamecollectionrequest)
 - [`RenameCollectionResponse`](#message-luxir.renamecollectionresponse)
@@ -187,7 +213,11 @@ defaults and constraints are described in the comments and guides.
 - [`RescoreQuery`](#message-luxir.rescorequery)
 - [`RowSpaceStats`](#message-luxir.rowspacestats)
 - [`RrfFusion`](#message-luxir.rrffusion)
+- [`S3ClientStats`](#message-luxir.s3clientstats)
 - [`SchemaDef`](#message-luxir.schemadef)
+- [`SchemaDef.AppendOnly`](#message-luxir.schemadef.appendonly)
+- [`SchemaDef.IndexSort`](#message-luxir.schemadef.indexsort)
+- [`SchemaDef.IndexSort.Key`](#message-luxir.schemadef.indexsort.key)
 - [`SchemaRequest`](#message-luxir.schemarequest)
 - [`SchemaResponse`](#message-luxir.schemaresponse)
 - [`ScrubStats`](#message-luxir.scrubstats)
@@ -195,6 +225,7 @@ defaults and constraints are described in the comments and guides.
 - [`SearchOp`](#message-luxir.searchop)
 - [`SearchRequest`](#message-luxir.searchrequest)
 - [`SearchResponse`](#message-luxir.searchresponse)
+- [`SegmentOverlayDef`](#message-luxir.segmentoverlaydef)
 - [`SegmentStats`](#message-luxir.segmentstats)
 - [`ServiceStats`](#message-luxir.servicestats)
 - [`ShardCacheControl`](#message-luxir.shardcachecontrol)
@@ -202,6 +233,11 @@ defaults and constraints are described in the comments and guides.
 - [`SimpleQuery`](#message-luxir.simplequery)
 - [`SnapshotFreshnessStats`](#message-luxir.snapshotfreshnessstats)
 - [`SortSpec`](#message-luxir.sortspec)
+- [`SourceNormalization`](#message-luxir.sourcenormalization)
+- [`SparseQuery`](#message-luxir.sparsequery)
+- [`SplitCollectionPart`](#message-luxir.splitcollectionpart)
+- [`SplitCollectionRequest`](#message-luxir.splitcollectionrequest)
+- [`SplitCollectionResponse`](#message-luxir.splitcollectionresponse)
 - [`StatsRequest`](#message-luxir.statsrequest)
 - [`StatsResponse`](#message-luxir.statsresponse)
 - [`StatsTotals`](#message-luxir.statstotals)
@@ -215,6 +251,8 @@ defaults and constraints are described in the comments and guides.
 - [`ToParentQuery`](#message-luxir.toparentquery)
 - [`TopDocs`](#message-luxir.topdocs)
 - [`TransportStats`](#message-luxir.transportstats)
+- [`UncleanExitStats`](#message-luxir.uncleanexitstats)
+- [`UpdateAdmissionStats`](#message-luxir.updateadmissionstats)
 - [`UpdateRequest`](#message-luxir.updaterequest)
 - [`UpdateResponse`](#message-luxir.updateresponse)
 - [`UpdateResponse.DocError`](#message-luxir.updateresponse.docerror)
@@ -459,6 +497,47 @@ A list of vectors, used as a per-doc cell for multi-valued vector fields.
 | <a id="field-luxir.boostquery.query"></a>[`query`](#field-luxir.boostquery.query) | 1 | [`Query`](#message-luxir.query) | singular |  |
 | <a id="field-luxir.boostquery.boost"></a>[`boost`](#field-luxir.boostquery.boost) | 2 | `float` | optional | Score multiplier. Unset = 1.0; 0 preserves matches with zero scores. Must be finite and &gt;= 0. |
 
+<a id="message-luxir.bucketcleanupstatus"></a>
+
+### luxir.BucketCleanupStatus
+
+Removal of superseded files and deleted collections from the bucket, since start.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.bucketcleanupstatus.keys_removed"></a>[`keys_removed`](#field-luxir.bucketcleanupstatus.keys_removed) | 1 | `uint64` | singular |  |
+| <a id="field-luxir.bucketcleanupstatus.bytes_removed"></a>[`bytes_removed`](#field-luxir.bucketcleanupstatus.bytes_removed) | 2 | `uint64` | singular |  |
+| <a id="field-luxir.bucketcleanupstatus.last_error"></a>[`last_error`](#field-luxir.bucketcleanupstatus.last_error) | 3 | `string` | singular | kept after a later success |
+
+<a id="message-luxir.bucketresult"></a>
+
+### luxir.BucketResult
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.bucketresult.generation"></a>[`generation`](#field-luxir.bucketresult.generation) | 1 | `uint64` | optional | Latest generation proven visible for the incarnation, if any. |
+| <a id="field-luxir.bucketresult.outcome"></a>[`outcome`](#field-luxir.bucketresult.outcome) | 2 | [`BucketResult.Outcome`](#enum-luxir.bucketresult.outcome) | optional | independent of local commit success |
+| <a id="field-luxir.bucketresult.reason"></a>[`reason`](#field-luxir.bucketresult.reason) | 3 | `string` | singular | on cancellation: removed, stopped, on hold, or shutting down |
+
+<a id="message-luxir.bucketsyncstatus"></a>
+
+### luxir.BucketSyncStatus
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.bucketsyncstatus.local_generation"></a>[`local_generation`](#field-luxir.bucketsyncstatus.local_generation) | 1 | `uint64` | singular |  |
+| <a id="field-luxir.bucketsyncstatus.bucket_generation"></a>[`bucket_generation`](#field-luxir.bucketsyncstatus.bucket_generation) | 2 | `uint64` | singular |  |
+| <a id="field-luxir.bucketsyncstatus.bytes_pending"></a>[`bytes_pending`](#field-luxir.bucketsyncstatus.bytes_pending) | 3 | `uint64` | singular |  |
+| <a id="field-luxir.bucketsyncstatus.seconds_since_in_sync"></a>[`seconds_since_in_sync`](#field-luxir.bucketsyncstatus.seconds_since_in_sync) | 4 | `double` | optional |  |
+| <a id="field-luxir.bucketsyncstatus.state"></a>[`state`](#field-luxir.bucketsyncstatus.state) | 5 | `string` | singular |  |
+| <a id="field-luxir.bucketsyncstatus.last_error"></a>[`last_error`](#field-luxir.bucketsyncstatus.last_error) | 6 | `string` | singular |  |
+
 <a id="message-luxir.cachecontrolrequest"></a>
 
 ### luxir.CacheControlRequest
@@ -695,6 +774,7 @@ Partition matching documents by an exact, single-valued key.
 | <a id="field-luxir.collapse.get_count"></a>[`get_count`](#field-luxir.collapse.get_count) | 4 | `bool` | singular | Count members of each returned group in the finalized match set. |
 | <a id="field-luxir.collapse.ops"></a>[`ops`](#field-luxir.collapse.ops) | 5 | map&lt;`string`, [`SearchOp`](#message-luxir.searchop)&gt; | map | Per-group operations on matching members; facet count units start at docs. Explicit group units still resolve to this nearest enclosing collapse. |
 | <a id="field-luxir.collapse.sort"></a>[`sort`](#field-luxir.collapse.sort) | 6 | [`SortSpec`](#message-luxir.sortspec) | repeated | Exhaustive group order by metrics in ops; missing/failed values last. Ties use the best member under the list sort, then document order. |
+| <a id="field-luxir.collapse.owner"></a>[`owner`](#field-luxir.collapse.owner) | 7 | `string` | singular | In a nested child view (domain.to), adds each row's owner as a structural key component: "/" for the root document, ".." for the immediate parent, "../.." for its parent, and so on, as in domain.to. The owner must be a strict ancestor of the view. No field is named or decoded; field may then be empty. |
 
 <a id="message-luxir.collectionactivitystats"></a>
 
@@ -711,6 +791,7 @@ Engine work that reached this collection since it was opened. The node's Service
 | <a id="field-luxir.collectionactivitystats.documents_accepted"></a>[`documents_accepted`](#field-luxir.collectionactivitystats.documents_accepted) | 3 | `uint64` | singular |  |
 | <a id="field-luxir.collectionactivitystats.documents_rejected"></a>[`documents_rejected`](#field-luxir.collectionactivitystats.documents_rejected) | 4 | `uint64` | singular |  |
 | <a id="field-luxir.collectionactivitystats.delete_ids_accepted"></a>[`delete_ids_accepted`](#field-luxir.collectionactivitystats.delete_ids_accepted) | 5 | `uint64` | singular |  |
+| <a id="field-luxir.collectionactivitystats.commits"></a>[`commits`](#field-luxir.collectionactivitystats.commits) | 6 | [`OutcomeStats`](#message-luxir.outcomestats) | singular | Whole commits of the collection and their summed duration, kept across writer reopens; see ServiceStats.commit. |
 
 <a id="message-luxir.collectioncachecontrol"></a>
 
@@ -736,6 +817,7 @@ Engine work that reached this collection since it was opened. The node's Service
 | <a id="field-luxir.collectioncommit.commit"></a>[`commit`](#field-luxir.collectioncommit.commit) | 1 | `string` | singular | Durable snapshot identity, retained even if the replica wait fails. |
 | <a id="field-luxir.collectioncommit.replicas"></a>[`replicas`](#field-luxir.collectioncommit.replicas) | 2 | [`ReplicaResult`](#message-luxir.replicaresult) | singular |  |
 | <a id="field-luxir.collectioncommit.error"></a>[`error`](#field-luxir.collectioncommit.error) | 3 | [`Error`](#message-luxir.error) | singular | Local commit failure for this collection. |
+| <a id="field-luxir.collectioncommit.bucket"></a>[`bucket`](#field-luxir.collectioncommit.bucket) | 4 | [`BucketResult`](#message-luxir.bucketresult) | singular |  |
 
 <a id="message-luxir.collectionstats"></a>
 
@@ -753,6 +835,7 @@ Engine work that reached this collection since it was opened. The node's Service
 | <a id="field-luxir.collectionstats.error"></a>[`error`](#field-luxir.collectionstats.error) | 5 | [`Error`](#message-luxir.error) | singular | Set for a collection that is not serving (failed to load, being deleted, or a delete failed partway): kind is UNAVAILABLE and the message is the reason. A node-wide walk also reports here a collection whose statistics could not be read, with the failure's kind. |
 | <a id="field-luxir.collectionstats.storage_ram_bytes"></a>[`storage_ram_bytes`](#field-luxir.collectionstats.storage_ram_bytes) | 6 | `uint64` | singular |  |
 | <a id="field-luxir.collectionstats.activity"></a>[`activity`](#field-luxir.collectionstats.activity) | 8 | [`CollectionActivityStats`](#message-luxir.collectionactivitystats) | singular | Set for a serving collection. |
+| <a id="field-luxir.collectionstats.bucket_sync"></a>[`bucket_sync`](#field-luxir.collectionstats.bucket_sync) | 9 | [`BucketSyncStatus`](#message-luxir.bucketsyncstatus) | singular |  |
 
 <a id="message-luxir.column"></a>
 
@@ -780,6 +863,32 @@ One slot per document, including missing values, aligned with DocList rows. Scal
 | <a id="field-luxir.column.col_vec"></a>[`col_vec`](#field-luxir.column.col_vec) | 16 | [`ColVector`](#message-luxir.colvector) | oneof [`kind`](#oneof-luxir.column.kind) | single-valued vector column: one Vector per doc; missing = unset oneof |
 | <a id="field-luxir.column.multi_vec"></a>[`multi_vec`](#field-luxir.column.multi_vec) | 17 | [`MultiVector`](#message-luxir.multivector) | oneof [`kind`](#oneof-luxir.column.kind) | multi-valued vector column: one ArrVector per doc; missing = empty list |
 
+<a id="message-luxir.columnzonestats"></a>
+
+### luxir.ColumnZoneStats
+
+How tightly one INT or DATE column's 4096-value block zones (per-block min/max) cluster, which decides how many blocks range filters can skip or take whole. Spans are relative to the column span max - min in this segment. Computed at read time from the column index (block descriptors and zones), reading no values.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.columnzonestats.field"></a>[`field`](#field-luxir.columnzonestats.field) | 1 | `string` | singular |  |
+| <a id="field-luxir.columnzonestats.values"></a>[`values`](#field-luxir.columnzonestats.values) | 2 | `uint64` | singular |  |
+| <a id="field-luxir.columnzonestats.blocks"></a>[`blocks`](#field-luxir.columnzonestats.blocks) | 3 | `uint64` | singular |  |
+| <a id="field-luxir.columnzonestats.min"></a>[`min`](#field-luxir.columnzonestats.min) | 4 | `int64` | singular |  |
+| <a id="field-luxir.columnzonestats.max"></a>[`max`](#field-luxir.columnzonestats.max) | 5 | `int64` | singular |  |
+| <a id="field-luxir.columnzonestats.mean_block_span"></a>[`mean_block_span`](#field-luxir.columnzonestats.mean_block_span) | 6 | `double` | singular | Mean of block span / column span: about 1 / blocks for values that arrive in order, close to 1 for values in random order. |
+| <a id="field-luxir.columnzonestats.tight_blocks"></a>[`tight_blocks`](#field-luxir.columnzonestats.tight_blocks) | 7 | `double` | singular | Fraction of blocks whose span is at most 1% of the column span. |
+| <a id="field-luxir.columnzonestats.zone_overlap"></a>[`zone_overlap`](#field-luxir.columnzonestats.zone_overlap) | 8 | `double` | singular | Sum of block span / column span: the expected number of block zones that hold a point of \[min, max\]. About 1 when sorted whatever the block count, about \`blocks\` when random, under 1 when the values cluster with gaps. |
+| <a id="field-luxir.columnzonestats.offset_blocks"></a>[`offset_blocks`](#field-luxir.columnzonestats.offset_blocks) | 9 | `uint64` | singular | Blocks by encoding. Frame of reference splits into offset\_blocks (offsets from the block minimum), linear\_blocks (offsets from a fitted line, how ordered timestamps encode) and raw\_blocks (plain 64-bit). |
+| <a id="field-luxir.columnzonestats.linear_blocks"></a>[`linear_blocks`](#field-luxir.columnzonestats.linear_blocks) | 10 | `uint64` | singular |  |
+| <a id="field-luxir.columnzonestats.raw_blocks"></a>[`raw_blocks`](#field-luxir.columnzonestats.raw_blocks) | 11 | `uint64` | singular |  |
+| <a id="field-luxir.columnzonestats.bits_per_value"></a>[`bits_per_value`](#field-luxir.columnzonestats.bits_per_value) | 12 | `double` | singular | Encoded payload bits per value over all blocks: packed values plus dictionaries, run layouts and patched exceptions. Raw blocks count 64. |
+| <a id="field-luxir.columnzonestats.dict_blocks"></a>[`dict_blocks`](#field-luxir.columnzonestats.dict_blocks) | 13 | `uint64` | singular | A per-block dictionary of distinct values, then packed codes. |
+| <a id="field-luxir.columnzonestats.runs_blocks"></a>[`runs_blocks`](#field-luxir.columnzonestats.runs_blocks) | 14 | `uint64` | singular | Runs of equal values, each value stored once. |
+| <a id="field-luxir.columnzonestats.patched_blocks"></a>[`patched_blocks`](#field-luxir.columnzonestats.patched_blocks) | 15 | `uint64` | singular | Frame of reference over all but a few outliers, which are stored apart. |
+
 <a id="message-luxir.commitparams"></a>
 
 ### luxir.CommitParams
@@ -794,8 +903,73 @@ Parameters governing how a commit is performed. Presence of this message in an U
 | <a id="field-luxir.commitparams.build_aux_indexes"></a>[`build_aux_indexes`](#field-luxir.commitparams.build_aux_indexes) | 2 | `string` | repeated | Build missing aux overlays as part of this commit. An overlay already present on a segment is retained rather than rebuilt. \[\] - request no aux builds \["\*"\] - build every eligible missing vector overlay \["vec.title\_v"\] - build the missing vector overlay for title\_v Only "\*" and exact overlay names are supported; no partial-name patterns. |
 | <a id="field-luxir.commitparams.wait_for_merges"></a>[`wait_for_merges`](#field-luxir.commitparams.wait_for_merges) | 3 | `bool` | singular | If true, this commit will wait for any in-flight merges to finish before publishing. |
 | <a id="field-luxir.commitparams.max_segments"></a>[`max_segments`](#field-luxir.commitparams.max_segments) | 4 | `uint32` | singular | Merge down so the data visible at this commit resides in at most this many segments. 0 (default) = no forced merging. The response is not sent until the merged index is durably published: at return, everything this commit made visible lives in &lt;= max\_segments segments (concurrent ingestion after this commit may add new segments; they are not covered by the promise). The response waits for the merged layout even when commit\_within\_ms is positive. |
+| <a id="field-luxir.commitparams.respect_merge_caps"></a>[`respect_merge_caps`](#field-luxir.commitparams.respect_merge_caps) | 9 | `bool` | singular | With max\_segments: merge only within the collection's merge caps (max\_merged\_segment\_bytes, max\_merged\_segment\_docs) and the merge working-set limit, through a sequence of merges that pack segId-adjacent segments first-fit. A segment over half of either cap is left as it is. The merging stops at max\_segments or when no further merge fits the caps, so the response may report more than max\_segments segments; max\_segments 1 asks for as few segments as the caps allow. false (default) merges the smallest segments into one regardless of the caps. |
 | <a id="field-luxir.commitparams.wait_for_replicas"></a>[`wait_for_replicas`](#field-luxir.commitparams.wait_for_replicas) | 5 | [`ReplicaRequirement`](#message-luxir.replicarequirement) | singular | Forces an immediate commit. All captures live followers at commit completion; members that go non-live stop counting. |
 | <a id="field-luxir.commitparams.wait_for_replicas_timeout_ms"></a>[`wait_for_replicas_timeout_ms`](#field-luxir.commitparams.wait_for_replicas_timeout_ms) | 6 | `uint64` | optional | Visibility wait deadline. Absent defaults to 30000; timeout never undoes commit. |
+| <a id="field-luxir.commitparams.wait_for_bucket"></a>[`wait_for_bucket`](#field-luxir.commitparams.wait_for_bucket) | 7 | `bool` | singular | Forces an immediate commit and waits for its incarnation to be visible in the bucket. |
+| <a id="field-luxir.commitparams.wait_for_bucket_timeout_ms"></a>[`wait_for_bucket_timeout_ms`](#field-luxir.commitparams.wait_for_bucket_timeout_ms) | 8 | `uint64` | optional | Absent defaults to 30000. Zero checks existing proof without requesting publication. |
+
+<a id="message-luxir.commitphasestats"></a>
+
+### luxir.CommitPhaseStats
+
+Published commits and merge publications, with their phase durations summed in microseconds. A delta between two stats calls gives the split of the commits between them; the slow-commit log gives it per commit.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.commitphasestats.commits"></a>[`commits`](#field-luxir.commitphasestats.commits) | 1 | `uint64` | singular |  |
+| <a id="field-luxir.commitphasestats.queued_us"></a>[`queued_us`](#field-luxir.commitphasestats.queued_us) | 2 | `uint64` | singular | admission to the commit body: flushes, merge waits, earlier commits |
+| <a id="field-luxir.commitphasestats.deletes_us"></a>[`deletes_us`](#field-luxir.commitphasestats.deletes_us) | 3 | `uint64` | singular | delete application and merge reconciliation |
+| <a id="field-luxir.commitphasestats.prepare_us"></a>[`prepare_us`](#field-luxir.commitphasestats.prepare_us) | 4 | `uint64` | singular | segment composition and sync dependencies |
+| <a id="field-luxir.commitphasestats.overlays_us"></a>[`overlays_us`](#field-luxir.commitphasestats.overlays_us) | 5 | `uint64` | singular | aux indexes and segment overlays |
+| <a id="field-luxir.commitphasestats.sync_us"></a>[`sync_us`](#field-luxir.commitphasestats.sync_us) | 6 | `uint64` | singular | making new files durable |
+| <a id="field-luxir.commitphasestats.publish_us"></a>[`publish_us`](#field-luxir.commitphasestats.publish_us) | 7 | `uint64` | singular | writing the manifest |
+| <a id="field-luxir.commitphasestats.cleanup_us"></a>[`cleanup_us`](#field-luxir.commitphasestats.cleanup_us) | 8 | `uint64` | singular | retiring replaced segments |
+| <a id="field-luxir.commitphasestats.max_us"></a>[`max_us`](#field-luxir.commitphasestats.max_us) | 9 | `uint64` | singular | the longest commit, admission to cleanup |
+| <a id="field-luxir.commitphasestats.synced_files"></a>[`synced_files`](#field-luxir.commitphasestats.synced_files) | 10 | `uint64` | singular |  |
+
+<a id="message-luxir.compositefacet"></a>
+
+### luxir.CompositeFacet
+
+Buckets of value tuples, one key per source, for paging through every combination in key order. bucket\_ids holds one array per bucket, the keys in source order. Buckets order by the first source, then the next, each in its own direction.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.compositefacet.sources"></a>[`sources`](#field-luxir.compositefacet.sources) | 1 | [`CompositeSource`](#message-luxir.compositesource) | repeated | required, nonempty |
+| <a id="field-luxir.compositefacet.limit"></a>[`limit`](#field-luxir.compositefacet.limit) | 2 | `sint64` | optional | Maximum buckets. Unset = 5; 0 = none; -1 = all. |
+| <a id="field-luxir.compositefacet.mincount"></a>[`mincount`](#field-luxir.compositefacet.mincount) | 3 | `int64` | optional | Minimum bucket count; must be positive. Unset = 1, which keeps only the page in memory; a larger value counts every tuple after \`after\` first. |
+| <a id="field-luxir.compositefacet.after"></a>[`after`](#field-luxir.compositefacet.after) | 4 | [`Val`](#message-luxir.val) | repeated | Starts the page after this tuple: an array with one value per source, null for a missing key, such as the previous page's FacetResult.next\_after.arr.v. The tuple need not exist. An empty array starts at the first page. |
+| <a id="field-luxir.compositefacet.ops"></a>[`ops`](#field-luxir.compositefacet.ops) | 5 | map&lt;`string`, [`SearchOp`](#message-luxir.searchop)&gt; | map | sub-operations performed per bucket |
+| <a id="field-luxir.compositefacet.count_unit"></a>[`count_unit`](#field-luxir.compositefacet.count_unit) | 6 | [`FieldFacet.CountUnit`](#enum-luxir.fieldfacet.countunit) | optional | A composite facet counts documents. Where facets inherit a group measure (under a collapsed list, or below a facet counting groups or distinct keys), unset is an error and DOCS must be explicit. GROUPS is not supported. |
+
+<a id="message-luxir.compositesource"></a>
+
+### luxir.CompositeSource
+
+One key of a composite facet's tuple. The field must be single-valued with a column, as a collapse key.
+
+[Source](../../protos/luxir_types.proto)
+
+<a id="oneof-luxir.compositesource.gap_kind"></a>
+
+**oneof `gap_kind`:** at most one member can be set.
+
+Set: histogram buckets over an INT, DATE, FLOAT, or DOUBLE field, on the grid of a RangeFacet with DATA bounds. The key of a value is the lower bound of the bucket holding it, in the field's encoding (a FLOAT key is a float). A value with no bucket (NaN, infinity, or one whose bucket would start outside the field's range) is left out of every tuple, even with missing\_bucket.
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.compositesource.field"></a>[`field`](#field-luxir.compositesource.field) | 1 | `string` | singular | the key's field |
+| <a id="field-luxir.compositesource.order"></a>[`order`](#field-luxir.compositesource.order) | 2 | [`SortSpec.SortDir`](#enum-luxir.sortspec.sortdir) | singular | DESC sorts this key descending; otherwise ascending |
+| <a id="field-luxir.compositesource.missing_bucket"></a>[`missing_bucket`](#field-luxir.compositesource.missing_bucket) | 3 | `bool` | singular | Documents without a value get a null key, ordered first ascending and last descending. Otherwise they are left out of every bucket. |
+| <a id="field-luxir.compositesource.gap"></a>[`gap`](#field-luxir.compositesource.gap) | 4 | [`Val`](#message-luxir.val) | oneof [`gap_kind`](#oneof-luxir.compositesource.gap_kind) | positive fixed width in field units; integer field units for DATE |
+| <a id="field-luxir.compositesource.calendar_gap"></a>[`calendar_gap`](#field-luxir.compositesource.calendar_gap) | 5 | [`CalendarGap`](#message-luxir.calendargap) | oneof [`gap_kind`](#oneof-luxir.compositesource.gap_kind) | civil gap for DATE fields only |
+| <a id="field-luxir.compositesource.origin"></a>[`origin`](#field-luxir.compositesource.origin) | 6 | [`Val`](#message-luxir.val) | singular | Fixed gaps only. Fences are origin + k \* gap; for DATE, origin is a wall-clock phase in the zone, as RangeFacet.origin. Default 0. |
+| <a id="field-luxir.compositesource.time_zone"></a>[`time_zone`](#field-luxir.compositesource.time_zone) | 7 | `string` | singular | Empty inherits SearchRequest.time\_zone; DATE histograms only; LOCAL\_DATE ignores it. |
 
 <a id="message-luxir.constantscorequery"></a>
 
@@ -839,6 +1013,8 @@ Parameters governing how a commit is performed. Presence of this message in an U
 | <a id="field-luxir.createcollectionrequest.tenant"></a>[`tenant`](#field-luxir.createcollectionrequest.tenant) | 3 | `string` | singular | Administration only: the owning tenant. Empty is the caller's tenant (the default tenant until credentials carry one). |
 | <a id="field-luxir.createcollectionrequest.wait_for_replicas"></a>[`wait_for_replicas`](#field-luxir.createcollectionrequest.wait_for_replicas) | 4 | [`ReplicaRequirement`](#message-luxir.replicarequirement) | singular | All counts live followers subscribed to the tenant that serve any collection, since none serves the new one yet. |
 | <a id="field-luxir.createcollectionrequest.wait_for_replicas_timeout_ms"></a>[`wait_for_replicas_timeout_ms`](#field-luxir.createcollectionrequest.wait_for_replicas_timeout_ms) | 5 | `uint64` | optional | absent = 30000 |
+| <a id="field-luxir.createcollectionrequest.wait_for_bucket"></a>[`wait_for_bucket`](#field-luxir.createcollectionrequest.wait_for_bucket) | 6 | `bool` | singular | As CommitParams.wait\_for\_bucket. |
+| <a id="field-luxir.createcollectionrequest.wait_for_bucket_timeout_ms"></a>[`wait_for_bucket_timeout_ms`](#field-luxir.createcollectionrequest.wait_for_bucket_timeout_ms) | 7 | `uint64` | optional | absent = 30000 |
 
 <a id="message-luxir.createcollectionresponse"></a>
 
@@ -851,6 +1027,7 @@ Parameters governing how a commit is performed. Presence of this message in an U
 | <a id="field-luxir.createcollectionresponse.commit"></a>[`commit`](#field-luxir.createcollectionresponse.commit) | 2 | `string` | singular | exact snapshot published by creation |
 | <a id="field-luxir.createcollectionresponse.name"></a>[`name`](#field-luxir.createcollectionresponse.name) | 1 | `string` | singular |  |
 | <a id="field-luxir.createcollectionresponse.replicas"></a>[`replicas`](#field-luxir.createcollectionresponse.replicas) | 3 | [`ReplicaResult`](#message-luxir.replicaresult) | singular |  |
+| <a id="field-luxir.createcollectionresponse.bucket"></a>[`bucket`](#field-luxir.createcollectionresponse.bucket) | 4 | [`BucketResult`](#message-luxir.bucketresult) | singular |  |
 
 <a id="message-luxir.deletecollectionrequest"></a>
 
@@ -872,6 +1049,39 @@ Parameters governing how a commit is performed. Presence of this message in an U
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
 | <a id="field-luxir.deletecollectionresponse.name"></a>[`name`](#field-luxir.deletecollectionresponse.name) | 1 | `string` | singular |  |
+
+<a id="message-luxir.deletelookupstats"></a>
+
+### luxir.DeleteLookupStats
+
+Delete ids that commits and delete passes offered to segments, counted once per target segment: offered = clipped + unindexed + filtered + probed.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.deletelookupstats.segments"></a>[`segments`](#field-luxir.deletelookupstats.segments) | 1 | `uint64` | singular | segments offered ids |
+| <a id="field-luxir.deletelookupstats.offered"></a>[`offered`](#field-luxir.deletelookupstats.offered) | 2 | `uint64` | singular |  |
+| <a id="field-luxir.deletelookupstats.clipped"></a>[`clipped`](#field-luxir.deletelookupstats.clipped) | 3 | `uint64` | singular | outside the segment's id range |
+| <a id="field-luxir.deletelookupstats.unindexed"></a>[`unindexed`](#field-luxir.deletelookupstats.unindexed) | 4 | `uint64` | singular | the segment has no id field |
+| <a id="field-luxir.deletelookupstats.filtered"></a>[`filtered`](#field-luxir.deletelookupstats.filtered) | 5 | `uint64` | singular | proved absent by the id filter, or inert |
+| <a id="field-luxir.deletelookupstats.probed"></a>[`probed`](#field-luxir.deletelookupstats.probed) | 6 | `uint64` | singular | looked up in the id dictionary |
+| <a id="field-luxir.deletelookupstats.found"></a>[`found`](#field-luxir.deletelookupstats.found) | 7 | `uint64` | singular | of those, present in the dictionary |
+
+<a id="message-luxir.deleterequest"></a>
+
+### luxir.DeleteRequest
+
+Delete documents by id: an update with only delete\_ids.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.deleterequest.request_id"></a>[`request_id`](#field-luxir.deleterequest.request_id) | 1 | `string` | singular | Optional opaque identifier, echoed in the response for correlation. |
+| <a id="field-luxir.deleterequest.collection"></a>[`collection`](#field-luxir.deleterequest.collection) | 2 | `string` | singular | empty selects the default collection, "main" |
+| <a id="field-luxir.deleterequest.ids"></a>[`ids`](#field-luxir.deleterequest.ids) | 3 | `string` | repeated | Ids to delete, in their indexed form. Deleting an id with no document is a no-op. At least one. |
+| <a id="field-luxir.deleterequest.commit"></a>[`commit`](#field-luxir.deleterequest.commit) | 4 | [`CommitParams`](#message-luxir.commitparams) | singular | Commit parameters. If present, this request will commit. |
 
 <a id="message-luxir.dismaxquery"></a>
 
@@ -925,6 +1135,7 @@ A document cap, applied before paging in the list's ordinary rank order.
 |---|---|---|---|---|
 | <a id="field-luxir.diversify.field"></a>[`field`](#field-luxir.diversify.field) | 1 | `string` | repeated | One field or an exact tuple, as in Collapse. |
 | <a id="field-luxir.diversify.missing"></a>[`missing`](#field-luxir.diversify.missing) | 3 | [`Collapse.MissingPolicy`](#enum-luxir.collapse.missingpolicy) | singular |  |
+| <a id="field-luxir.diversify.owner"></a>[`owner`](#field-luxir.diversify.owner) | 4 | `string` | singular | "/", "..": cap child rows per owner row, as in Collapse.owner. |
 | <a id="field-luxir.diversify.max_per_key"></a>[`max_per_key`](#field-luxir.diversify.max_per_key) | 2 | `int64` | oneof [`kind`](#oneof-luxir.diversify.kind) | Positive cap; keeps each key's best documents. |
 
 <a id="message-luxir.doclist"></a>
@@ -960,7 +1171,7 @@ Overrides an operation's incoming document set, including beneath facet and grou
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
-| <a id="field-luxir.domain.from_match"></a>[`from_match`](#field-luxir.domain.from_match) | 7 | `string` | optional | In row\_ops, select this named clause's matching descendant rows. |
+| <a id="field-luxir.domain.replay"></a>[`replay`](#field-luxir.domain.replay) | 7 | `string` | optional | In row\_ops, replay this named clause of the list over the row's descendant rows: its matching rows, and a kNN clause's exact ranking. |
 | <a id="field-luxir.domain.to"></a>[`to`](#field-luxir.domain.to) | 6 | `string` | optional | Relative descendant path, .. steps to ancestors, or / for root documents. |
 | <a id="field-luxir.domain.query"></a>[`query`](#field-luxir.domain.query) | 2 | [`Query`](#message-luxir.query) | singular | If present, replaces the incoming domain with this query's matches within live documents and the enclosing structural bucket identities. If absent, inherits the incoming domain. |
 | <a id="field-luxir.domain.apply_parent_filters"></a>[`apply_parent_filters`](#field-luxir.domain.apply_parent_filters) | 3 | `bool` | optional | With query set, reapply the owning list's filters, including facet selections, while respecting except\_ops. Default false discards them. Requires query; does not restore matching queries above this operation. |
@@ -979,6 +1190,7 @@ A failure. The same shape everywhere an error appears: SearchResponse.error, Upd
 | <a id="field-luxir.error.kind"></a>[`kind`](#field-luxir.error.kind) | 1 | [`Error.Kind`](#enum-luxir.error.kind) | singular |  |
 | <a id="field-luxir.error.code"></a>[`code`](#field-luxir.error.code) | 2 | `string` | singular |  |
 | <a id="field-luxir.error.message"></a>[`message`](#field-luxir.error.message) | 3 | `string` | singular |  |
+| <a id="field-luxir.error.fields"></a>[`fields`](#field-luxir.error.fields) | 4 | map&lt;`string`, `string`&gt; | map | Named values a caller acts on, part of the contract like code (for example the node a refused update should be sent to). Absent for most errors. HTTP renders them as the error's "fields" object. |
 
 <a id="message-luxir.executionprofile"></a>
 
@@ -996,6 +1208,11 @@ Execution details for instrumented operations. STRING/ID field facets provide pr
 | <a id="field-luxir.executionprofile.pinned_bytes"></a>[`pinned_bytes`](#field-luxir.executionprofile.pinned_bytes) | 4 | `uint64` | singular | Charged eviction entitlement; zero on a headroom-only request. |
 | <a id="field-luxir.executionprofile.pinned_peak_bytes"></a>[`pinned_peak_bytes`](#field-luxir.executionprofile.pinned_peak_bytes) | 5 | `uint64` | singular |  |
 | <a id="field-luxir.executionprofile.pin_protection"></a>[`pin_protection`](#field-luxir.executionprofile.pin_protection) | 6 | `string` | singular | none, headroom, recorded or mixed; pinned bytes are charged entitlement. |
+| <a id="field-luxir.executionprofile.read_rounds"></a>[`read_rounds`](#field-luxir.executionprofile.read_rounds) | 7 | `uint64` | singular | Cached reads the whole request waited for, from all of its threads and streamed batches: ranges its read scopes did not already protect, read in rounds through the cache. Zero on RAM and mmap storage, whose views cost nothing. A range still resident in the cache counts, as does one that joins another request's fill; reads into shared reader state do not.<br><br>Rounds submitted with at least one such range. |
+| <a id="field-luxir.executionprofile.read_ranges"></a>[`read_ranges`](#field-luxir.executionprofile.read_ranges) | 8 | `uint64` | singular |  |
+| <a id="field-luxir.executionprofile.read_bytes"></a>[`read_bytes`](#field-luxir.executionprofile.read_bytes) | 9 | `uint64` | singular | The ranges' lengths, before chunk rounding. |
+| <a id="field-luxir.executionprofile.source_requests"></a>[`source_requests`](#field-luxir.executionprofile.source_requests) | 10 | `uint64` | singular | What the store's sources did for the reads this request started, as of its reply: preads or object GETs sent, retries included, and the bytes they returned. Chunk rounding and merging make these differ from the ranges. A fill another request started counts there, and a warm search sends none. Zero on RAM and mmap storage. Like read\_\*, they leave out reads into shared reader state and the stored field and IVF list reads, which run in their own read scopes. |
+| <a id="field-luxir.executionprofile.source_bytes"></a>[`source_bytes`](#field-luxir.executionprofile.source_bytes) | 11 | `uint64` | singular |  |
 
 <a id="message-luxir.executionprofileop"></a>
 
@@ -1077,6 +1294,40 @@ An expression in the Luxir query language, with strict syntax and precise parse 
 | <a id="field-luxir.facetresult.missing"></a>[`missing`](#field-luxir.facetresult.missing) | 4 | `int64` | optional | the number of documents that do not have this field |
 | <a id="field-luxir.facetresult.ops"></a>[`ops`](#field-luxir.facetresult.ops) | 22 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map | sub-operation results performed per bucket, like a sub-facet or statistics. |
 | <a id="field-luxir.facetresult.offset"></a>[`offset`](#field-luxir.facetresult.offset) | 6 | `int64` | singular |  |
+| <a id="field-luxir.facetresult.sum_other_counts"></a>[`sum_other_counts`](#field-luxir.facetresult.sum_other_counts) | 7 | `int64` | optional | With FieldFacet.sum\_other\_counts: the summed counts of the values that could be ordinary buckets (passing term\_filter and after, at any count) but are not on the ordinary page. Selected buckets appended after the page count here. |
+| <a id="field-luxir.facetresult.next_after"></a>[`next_after`](#field-luxir.facetresult.next_after) | 8 | [`Val`](#message-luxir.val) | singular | When FieldFacet.sort begins with \`val\`: the last ordinary bucket's value as in bucket\_ids, to pass as the next page's FieldFacet.after. Selected buckets appended after the page do not count. A CompositeFacet always sets its last tuple, for CompositeFacet.after. Unset when the ordinary page is empty, which ends the walk. |
+
+<a id="message-luxir.fieldbytesstats"></a>
+
+### luxir.FieldBytesStats
+
+Storage one field uses across the segments of a snapshot, from the lengths each segment's field records give for every structure. Counts are summed per segment and include deleted docs, so terms is not the number of distinct terms.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.fieldbytesstats.field"></a>[`field`](#field-luxir.fieldbytesstats.field) | 1 | `string` | singular | physical field name |
+| <a id="field-luxir.fieldbytesstats.type"></a>[`type`](#field-luxir.fieldbytesstats.type) | 2 | `string` | singular | physical type (string, text, int, vector, bin, ...) |
+| <a id="field-luxir.fieldbytesstats.segments"></a>[`segments`](#field-luxir.fieldbytesstats.segments) | 3 | `uint32` | singular |  |
+| <a id="field-luxir.fieldbytesstats.bytes"></a>[`bytes`](#field-luxir.fieldbytesstats.bytes) | 4 | `uint64` | singular | sum of the structure bytes below |
+| <a id="field-luxir.fieldbytesstats.terms_bytes"></a>[`terms_bytes`](#field-luxir.fieldbytesstats.terms_bytes) | 5 | `uint64` | singular | term blocks, with per-term metadata and impact frontiers |
+| <a id="field-luxir.fieldbytesstats.term_index_bytes"></a>[`term_index_bytes`](#field-luxir.fieldbytesstats.term_index_bytes) | 6 | `uint64` | singular | term trie, block offset table, lookup guide and id filter |
+| <a id="field-luxir.fieldbytesstats.postings_bytes"></a>[`postings_bytes`](#field-luxir.fieldbytesstats.postings_bytes) | 7 | `uint64` | singular | doc ids, freqs and block skip/impact headers |
+| <a id="field-luxir.fieldbytesstats.positions_bytes"></a>[`positions_bytes`](#field-luxir.fieldbytesstats.positions_bytes) | 8 | `uint64` | singular |  |
+| <a id="field-luxir.fieldbytesstats.norms_bytes"></a>[`norms_bytes`](#field-luxir.fieldbytesstats.norms_bytes) | 9 | `uint64` | singular |  |
+| <a id="field-luxir.fieldbytesstats.docs_with_field_bytes"></a>[`docs_with_field_bytes`](#field-luxir.fieldbytesstats.docs_with_field_bytes) | 10 | `uint64` | singular | presence bitsets of sparse fields |
+| <a id="field-luxir.fieldbytesstats.column_bytes"></a>[`column_bytes`](#field-luxir.fieldbytesstats.column_bytes) | 11 | `uint64` | singular | int, ord or str column values and their metadata |
+| <a id="field-luxir.fieldbytesstats.column_index_bytes"></a>[`column_index_bytes`](#field-luxir.fieldbytesstats.column_index_bytes) | 12 | `uint64` | singular | monotonic rank, offset and value-to-doc side columns |
+| <a id="field-luxir.fieldbytesstats.points_bytes"></a>[`points_bytes`](#field-luxir.fieldbytesstats.points_bytes) | 13 | `uint64` | singular | 1-D points leaves and inner nodes |
+| <a id="field-luxir.fieldbytesstats.stored_bytes"></a>[`stored_bytes`](#field-luxir.fieldbytesstats.stored_bytes) | 14 | `uint64` | singular | stored-fields resource (the field is the resource) |
+| <a id="field-luxir.fieldbytesstats.vector_bytes"></a>[`vector_bytes`](#field-luxir.fieldbytesstats.vector_bytes) | 15 | `uint64` | singular | vector column rows |
+| <a id="field-luxir.fieldbytesstats.vector_index_bytes"></a>[`vector_index_bytes`](#field-luxir.fieldbytesstats.vector_index_bytes) | 16 | `uint64` | singular | ANN overlay files (segment overlays naming the field) |
+| <a id="field-luxir.fieldbytesstats.docs"></a>[`docs`](#field-luxir.fieldbytesstats.docs) | 17 | `uint64` | singular | docs with a value |
+| <a id="field-luxir.fieldbytesstats.values"></a>[`values`](#field-luxir.fieldbytesstats.values) | 18 | `uint64` | singular | column values |
+| <a id="field-luxir.fieldbytesstats.terms"></a>[`terms`](#field-luxir.fieldbytesstats.terms) | 19 | `uint64` | singular |  |
+| <a id="field-luxir.fieldbytesstats.postings"></a>[`postings`](#field-luxir.fieldbytesstats.postings) | 20 | `uint64` | singular | sum of doc freqs |
+| <a id="field-luxir.fieldbytesstats.positions"></a>[`positions`](#field-luxir.fieldbytesstats.positions) | 21 | `uint64` | singular | sum of term freqs, for fields with positions |
 
 <a id="message-luxir.fielddef"></a>
 
@@ -1090,7 +1341,7 @@ A field, template, or variant definition, named by its enclosing map key. Unset 
 |---|---|---|---|---|
 | <a id="field-luxir.fielddef.parent"></a>[`parent`](#field-luxir.fielddef.parent) | 1 | `string` | singular | inherit properties from this field or template |
 | <a id="field-luxir.fielddef.type"></a>[`type`](#field-luxir.fielddef.type) | 2 | [`FieldDef.FieldClass`](#enum-luxir.fielddef.fieldclass) | optional | required unless inherited from parent |
-| <a id="field-luxir.fielddef.index"></a>[`index`](#field-luxir.fielddef.index) | 3 | [`FieldDef.IndexMode`](#enum-luxir.fielddef.indexmode) | optional | Unset inherits, falling back to MATCH for STRING/TEXT/ID and NONE for other types. Other type/mode combinations are rejected. |
+| <a id="field-luxir.fielddef.index"></a>[`index`](#field-luxir.fielddef.index) | 3 | [`FieldDef.IndexMode`](#enum-luxir.fielddef.indexmode) | optional | Unset inherits, falling back to MATCH for STRING/TEXT/ID/IP and SPARSE\_VECTOR, and NONE for other types. |
 | <a id="field-luxir.fielddef.column"></a>[`column`](#field-luxir.fielddef.column) | 4 | `bool` | optional | store values in a per-field column |
 | <a id="field-luxir.fielddef.multi"></a>[`multi`](#field-luxir.fielddef.multi) | 5 | [`FieldDef.MultiMode`](#enum-luxir.fielddef.multimode) | optional | unset inherits, falling back to SINGLE |
 | <a id="field-luxir.fielddef.analyzer"></a>[`analyzer`](#field-luxir.fielddef.analyzer) | 6 | [`AnalyzerDef`](#message-luxir.analyzerdef) | singular | TEXT only. Unset or empty inherits; a nonempty definition replaces the entire analyzer. Without an inherited analyzer, defaults to whitespace. |
@@ -1105,33 +1356,44 @@ A field, template, or variant definition, named by its enclosing map key. Unset 
 | <a id="field-luxir.fielddef.defaults"></a>[`defaults`](#field-luxir.fielddef.defaults) | 14 | [`FieldDefaults`](#message-luxir.fielddefaults) | singular | default search and value representations |
 | <a id="field-luxir.fielddef.normalizer"></a>[`normalizer`](#field-luxir.fielddef.normalizer) | 15 | [`NormalizerDef`](#message-luxir.normalizerdef) | singular | whole-value STRING normalization |
 | <a id="field-luxir.fielddef.long_terms"></a>[`long_terms`](#field-luxir.fielddef.long_terms) | 16 | [`FieldDef.LongTerms`](#enum-luxir.fielddef.longterms) | optional | absent: inherit from parent, else hash128 |
+| <a id="field-luxir.fielddef.index_options"></a>[`index_options`](#field-luxir.fielddef.index_options) | 17 | [`FieldDef.IndexOptions`](#enum-luxir.fielddef.indexoptions) | optional | absent: inherit from parent, else positions |
+| <a id="field-luxir.fielddef.norms"></a>[`norms`](#field-luxir.fielddef.norms) | 18 | `bool` | optional | TEXT only: keep per-document length norms for BM25. false scores every document as if it had the average field length. True is unsupported at DOCS. Absent: inherit from parent, else true (false at DOCS). |
+| <a id="field-luxir.fielddef.offsets"></a>[`offsets`](#field-luxir.fielddef.offsets) | 41 | `bool` | optional | TEXT only: store a sample of source offsets, one per 128 positions, beside long stored text that is indexed with positions. They speed up highlighting and never change its results. Unset inherits, else true. A change applies to newly indexed documents; merges keep what each document has. |
 | <a id="field-luxir.fielddef.truncate_dims"></a>[`truncate_dims`](#field-luxir.fielddef.truncate_dims) | 19 | `int32` | optional | VECTOR only. Keep the first truncate\_dims components of every indexed and query vector, for Matryoshka (MRL) embeddings whose prefixes are usable embeddings. Requires dims (the full input dimension, which must be larger) and metric COSINE, which renormalizes the prefix, or HAMMING, which needs a multiple of 8. normalized=true is rejected. Inputs carry dims components, or truncate\_dims for a vector already truncated. The column, ANN overlays and kNN scoring use truncate\_dims. Unset inherits. A value of 0 disables truncation. |
 | <a id="field-luxir.fielddef.encoding"></a>[`encoding`](#field-luxir.fielddef.encoding) | 20 | [`VectorEncoding`](#enum-luxir.vectorencoding) | optional | VECTOR only. Column storage encoding. Unset inherits, falling back to BIT for metric HAMMING and F32 otherwise. F16 rejects elements with a magnitude above 65504. Applies to newly written segments; merges rewrite older segments in it. Merges do not convert across the BIT boundary, and a schema change that makes a field resolve across it is rejected if a published segment holds values for the field on the other side. |
 | <a id="field-luxir.fielddef.ann"></a>[`ann`](#field-luxir.fielddef.ann) | 22 | [`VectorAnnDef`](#message-luxir.vectoranndef) | singular | VECTOR only: ANN overlay settings. Absent inherits the parent's whole definition (no per-property merge), else every VectorAnnDef default. |
 | <a id="field-luxir.fielddef.scale"></a>[`scale`](#field-luxir.fielddef.scale) | 25 | `int32` | optional | DECIMAL only, and required there: digits after the decimal point, 0 to 18. Excess fractional digits round half away from zero. |
 | <a id="field-luxir.fielddef.unit"></a>[`unit`](#field-luxir.fielddef.unit) | 24 | [`FieldDef.DateUnit`](#enum-luxir.fielddef.dateunit) | optional |  |
-| <a id="field-luxir.fielddef.ignore_malformed"></a>[`ignore_malformed`](#field-luxir.fielddef.ignore_malformed) | 28 | `bool` | optional | GEO\_POINT only. Skip a value that is not a valid point (unreadable, out of range, or a z coordinate when ignore\_z\_value is false) and index the rest of the document; in a multi-valued field only the bad points are skipped. Unset inherits, else false: a malformed point fails the document. |
+| <a id="field-luxir.fielddef.ignore_malformed"></a>[`ignore_malformed`](#field-luxir.fielddef.ignore_malformed) | 28 | `bool` | optional | GEO\_POINT and plugin\_type fields. Skip a value that is not a valid point (unreadable, out of range, or a z coordinate when ignore\_z\_value is false) and index the rest of the document; in a multi-valued field only the bad points are skipped. With a plugin\_type, skip the type's outputs for a value the type rejects. Unset inherits, else false: a malformed value fails the document. |
 | <a id="field-luxir.fielddef.ignore_z_value"></a>[`ignore_z_value`](#field-luxir.fielddef.ignore_z_value) | 29 | `bool` | optional | GEO\_POINT only. Accept a third (z, altitude) coordinate and drop it. Unset inherits, else true. Set false to reject a point with a z coordinate. |
 | <a id="field-luxir.fielddef.reverse_map"></a>[`reverse_map`](#field-luxir.fielddef.reverse_map) | 30 | `bool` | optional | NESTED only. Store child-to-owner row lookups in segments written later. Unset inherits, else true. Changing it does not rewrite existing segments. |
+| <a id="field-luxir.fielddef.stored_phrases"></a>[`stored_phrases`](#field-luxir.fielddef.stored_phrases) | 32 | `bool` | optional | TEXT only: allow phrase verification against the logical field's stored source in segments without positions. Requires a stored source. Absent: inherit from parent, else false. Off skips those segments. A multi-slot phrase is an error if the current definition has no positions and this option is off. Zero or one analyzed slots still yield match-none or a term query. Verified hits score as the conjunction of their distinct terms. Changes take effect at query time and need no reindex. |
+| <a id="field-luxir.fielddef.k1"></a>[`k1`](#field-luxir.fielddef.k1) | 33 | `float` | optional | TEXT, STRING and ID fields. BM25 term frequency saturation: a larger k1 lets repeated terms keep adding score, 0 scores presence only. Must be finite and &gt;= 0. Unset inherits, else 1.2. Read at query time, so a change applies to existing segments without reindexing. |
+| <a id="field-luxir.fielddef.b"></a>[`b`](#field-luxir.fielddef.b) | 34 | `float` | optional | TEXT only. BM25 length normalization: 0 ignores field length, 1 scales fully by length relative to the field average. Must be in \[0, 1\]. Unset inherits, else 0.75. Read at query time like k1. Fields that are combined by a multi\_match in combined mode must share k1 and b to share a group. |
+| <a id="field-luxir.fielddef.depth_limit"></a>[`depth_limit`](#field-luxir.fielddef.depth_limit) | 35 | `int32` | optional | FLATTENED only. The deepest object nesting accepted in one value; a deeper document is rejected. Must be &gt;= 1. Unset inherits, else 20. |
+| <a id="field-luxir.fielddef.ignore_above"></a>[`ignore_above`](#field-luxir.fielddef.ignore_above) | 36 | `int32` | optional | FLATTENED only. Leaf values longer than this many bytes are not indexed (a stored copy keeps them). Must be &gt;= 0. Unset inherits, else 0 (no limit). |
+| <a id="field-luxir.fielddef.coerce"></a>[`coerce`](#field-luxir.fielddef.coerce) | 40 | `bool` | optional | INT, FLOAT, DOUBLE and DECIMAL only. Treat a zero-length string as no value, like a null or an absent field. A whitespace-only or otherwise unparsable string still fails the document. Unset inherits, else true. Set false to reject empty strings too. |
+| <a id="field-luxir.fielddef.plugin_type"></a>[`plugin_type`](#field-luxir.fielddef.plugin_type) | 37 | [`AnalyzerComponent`](#message-luxir.analyzercomponent) | singular | A field type a plugin registered (Registries::fieldTypes), with its params. Without \`type\`, the field is plugin-typed: each submitted value goes to the type, which splits it into outputs, representations named &lt;field&gt;\_\_&lt;label&gt; that the type declares like variants. With a built-in \`type\`, the field keeps its own value and representations, and the type's outputs are added beside them. A plugin-typed field takes only parent, multi, ignore\_malformed (skip a value the type rejects and index the rest of the document) and defaults. Absent inherits; an empty name clears it. HTTP JSON also reads {"type": "&lt;name&gt;", "params": {...}} for a name that is not a built-in type. The type's name, canonical params and version are part of each output's signature. See docs/dev/plugins.md#field-types. |
 
 <a id="message-luxir.fielddefaults"></a>
 
 ### luxir.FieldDefaults
 
-Default representations for bare field names. Each binding names "self" or a local variant label. Absent inherits the parent's defaults; present replaces both bindings. An omitted value binding on a TEXT primary selects its sole STRING variant; an omitted search binding on a STRING primary selects its sole TEXT variant. Multiple candidates require an explicit binding. With no candidate, or for other type combinations, use self. Inference uses resolved types; operations still check index/column support. Explicit &lt;field&gt;\_\_&lt;label&gt; and &lt;field&gt;\_\_self selectors bypass these defaults.
+Default representations for bare field names. Each binding names "self" or a local variant label (or a plugin type's output that is not private). Absent inherits the parent's defaults; present replaces every binding. An omitted value binding on a TEXT primary selects its sole STRING variant; an omitted search binding on a STRING primary selects its sole TEXT variant. Multiple candidates require an explicit binding. With no candidate, or for other type combinations, use self. Inference uses resolved types; operations still check index/column support. Explicit &lt;field&gt;\_\_&lt;label&gt; and &lt;field&gt;\_\_self selectors bypass these defaults.
 
 [Source](../../protos/luxir_types.proto)
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
 | <a id="field-luxir.fielddefaults.search"></a>[`search`](#field-luxir.fielddefaults.search) | 1 | `string` | optional | Match, phrase, simple query, expression terms, prefix, fuzzy, wildcard, and regex queries, including their use in filters. |
-| <a id="field-luxir.fielddefaults.value"></a>[`value`](#field-luxir.fielddefaults.value) | 2 | `string` | optional | AnyOfQuery, ranges, field/range facets, sorts, and column expressions. Bare field names in retrieval, exists, kNN, and geo use the primary. |
+| <a id="field-luxir.fielddefaults.value"></a>[`value`](#field-luxir.fielddefaults.value) | 2 | `string` | optional | AnyOfQuery, ranges, field/range facets, sorts (see sort), and column expressions. Bare field names in retrieval, exists, kNN, and geo use the primary (or a plugin-typed field's exists and primary bindings). |
+| <a id="field-luxir.fielddefaults.sort"></a>[`sort`](#field-luxir.fielddefaults.sort) | 3 | `string` | optional | Sorts: every field name in a sort expression. Absent falls back to the value binding (for a plugin-typed field, to its type's sort binding when it declares one). |
 
 <a id="message-luxir.fieldfacet"></a>
 
 ### luxir.FieldFacet
 
-Buckets of distinct field values, using the field's value binding. STRING/ID, INT/DATE/FLOAT/DOUBLE, and TEXT support counts, limits, mincount, missing, selections, sub-operations, and metric sorts. Distinct counts are supported except on TEXT; metric sorts with distinct counts are unsupported.
+Buckets of distinct field values, using the field's value binding. STRING/ID, INT/DATE/FLOAT/DOUBLE, and TEXT support counts, limits, mincount, missing, selections, sub-operations, and sorts. Distinct counts are supported except on TEXT; metric sorts with distinct counts are unsupported.
 
 [Source](../../protos/luxir_types.proto)
 
@@ -1141,13 +1403,15 @@ Buckets of distinct field values, using the field's value binding. STRING/ID, IN
 | <a id="field-luxir.fieldfacet.limit"></a>[`limit`](#field-luxir.fieldfacet.limit) | 2 | `sint64` | optional | Maximum ordinary buckets. Unset = 5; 0 = none; -1 = all. Selected buckets outside the ordinary page are appended after it. |
 | <a id="field-luxir.fieldfacet.mincount"></a>[`mincount`](#field-luxir.fieldfacet.mincount) | 3 | `int64` | optional | Minimum bucket count. Unset includes only buckets with matches. STRING/ID/TEXT also accept 0 to include indexed terms absent from the domain. INT/DATE/FLOAT/DOUBLE require a positive value when set. |
 | <a id="field-luxir.fieldfacet.missing"></a>[`missing`](#field-luxir.fieldfacet.missing) | 4 | `bool` | singular | Return the count without a value, in the chosen count unit. |
-| <a id="field-luxir.fieldfacet.sort"></a>[`sort`](#field-luxir.fieldfacet.sort) | 5 | [`SortSpec`](#message-luxir.sortspec) | repeated | One metric sub-operation name. Unset sorts by count descending, then bucket value ascending. |
+| <a id="field-luxir.fieldfacet.sort"></a>[`sort`](#field-luxir.fieldfacet.sort) | 5 | [`SortSpec`](#message-luxir.sortspec) | repeated | Order of the ordinary buckets. Each key's expr is \`count\` (the bucket count), \`val\` (the bucket value), or the name of a metric sub-operation; dir DESC sorts descending, otherwise ascending. Later keys break ties, and the bucket value ascending breaks any tie left. A key may appear once. Unset sorts by count descending, then bucket value ascending. Strings order by indexed bytes; numbers, dates, and booleans by value. |
 | <a id="field-luxir.fieldfacet.ops"></a>[`ops`](#field-luxir.fieldfacet.ops) | 6 | map&lt;`string`, [`SearchOp`](#message-luxir.searchop)&gt; | map | sub-facets or search operations performed per bucket |
 | <a id="field-luxir.fieldfacet.selected"></a>[`selected`](#field-luxir.fieldfacet.selected) | 7 | [`Val`](#message-luxir.val) | singular | Scalar or array of selected values, coerced as AnyOfQuery values. Selected buckets missing from the ordinary page append in input order with exact counts, even below mincount or absent from the index. Null is an error. |
 | <a id="field-luxir.fieldfacet.selection_mode"></a>[`selection_mode`](#field-luxir.fieldfacet.selection_mode) | 8 | [`SelectionMode`](#enum-luxir.selectionmode) | singular | ALL requires a nonempty selection |
 | <a id="field-luxir.fieldfacet.count_unit"></a>[`count_unit`](#field-luxir.fieldfacet.count_unit) | 9 | [`FieldFacet.CountUnit`](#enum-luxir.fieldfacet.countunit) | optional | Unset inherits a parent facet's measure, or counts groups beneath a collapsed list; entering group ops defaults to docs. Explicit GROUPS uses the nearest enclosing collapse, including inside a group. Controls count, count order, mincount, and missing; metrics still fold documents. |
 | <a id="field-luxir.fieldfacet.count_distinct"></a>[`count_distinct`](#field-luxir.fieldfacet.count_distinct) | 10 | [`Collapse`](#message-luxir.collapse) | singular | Exact distinct keys per bucket, also usable without collapse. Same key types and missing policies as Collapse. Conflicting measures are errors. |
 | <a id="field-luxir.fieldfacet.term_filter"></a>[`term_filter`](#field-luxir.fieldfacet.term_filter) | 11 | [`TermFilter`](#message-luxir.termfilter) | singular | STRING/ID only. Restricts which terms can be ordinary buckets while counts stay exact; see TermFilter. It applies to the ordinary page and to mincount=0 padding. \`missing\` still counts every document in the domain without a value, and selected buckets are returned whether or not they pass the filter. |
+| <a id="field-luxir.fieldfacet.after"></a>[`after`](#field-luxir.fieldfacet.after) | 12 | [`Val`](#message-luxir.val) | singular | Starts the ordinary page after this bucket value, for paging in value order: requires sort to begin with \`val\`, and keeps only values after it in that key's direction. Pass the previous page's FacetResult.next\_after. Coerced as a selected value, except on a TEXT field, where it is an indexed term taken as given (no analysis). The value need not exist. |
+| <a id="field-luxir.fieldfacet.sum_other_counts"></a>[`sum_other_counts`](#field-luxir.fieldfacet.sum_other_counts) | 13 | `bool` | singular | Return FacetResult.sum\_other\_counts. |
 
 <a id="message-luxir.fieldmetadatastats"></a>
 
@@ -1245,6 +1509,7 @@ Required fusion method: exactly one.
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
+| <a id="field-luxir.fusion.row_ops"></a>[`row_ops`](#field-luxir.fusion.row_ops) | 28 | map&lt;`string`, [`SearchOp`](#message-luxir.searchop)&gt; | map | Operations evaluated on each returned fused row, as TopDocs.row\_ops. domain.replay may name a clause of any enabled source or of filter. |
 | <a id="field-luxir.fusion.decorate"></a>[`decorate`](#field-luxir.fusion.decorate) | 27 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map | Plugin result decorators, executed only for emitted rows. |
 | <a id="field-luxir.fusion.sources"></a>[`sources`](#field-luxir.fusion.sources) | 1 | map&lt;`string`, [`TopDocs`](#message-luxir.topdocs)&gt; | map | Named source queries. At least one source is required. |
 | <a id="field-luxir.fusion.filter"></a>[`filter`](#field-luxir.fusion.filter) | 2 | [`Filter`](#message-luxir.filter) | repeated | Filters applied to every source. except\_ops is not supported here or in source filters. |
@@ -1260,6 +1525,9 @@ Required fusion method: exactly one.
 | <a id="field-luxir.fusion.collapse"></a>[`collapse`](#field-luxir.fusion.collapse) | 17 | [`Collapse`](#message-luxir.collapse) | singular | Collapse the fused document list before paging. Source windows never refill. found counts eligible groups; found\_docs counts eligible fused documents. |
 | <a id="field-luxir.fusion.ops"></a>[`ops`](#field-luxir.fusion.ops) | 15 | map&lt;`string`, [`SearchOp`](#message-luxir.searchop)&gt; | map | Runs over the union of filtered source ranked lists, even with collapse. Fusion limit and offset do not affect this candidate domain. |
 | <a id="field-luxir.fusion.weights"></a>[`weights`](#field-luxir.fusion.weights) | 16 | map&lt;`string`, `double`&gt; | map | Per-source weights keyed by source name, used by the fusion method. A source without an entry has weight 1. Weights must be finite, &gt;= 0, and within float range, every key must name a source, and at least one source must have a weight &gt; 0. A zero weight disables its source: it is not executed and its documents do not enter the fused list, found, or the ops domain. |
+| <a id="field-luxir.fusion.matched_queries"></a>[`matched_queries`](#field-luxir.fusion.matched_queries) | 18 | [`MatchedQueries`](#message-luxir.matchedqueries) | singular | As TopDocs.matched\_queries, over the names of every enabled source and of filter: a fused document lists the names it matches in any source. Per-source matched\_queries is ignored. |
+| <a id="field-luxir.fusion.explain_sources"></a>[`explain_sources`](#field-luxir.fusion.explain_sources) | 29 | `bool` | singular | Return each fused row's per-source evidence in the \_fusion\_sources\_ column: a map keyed by source name whose value is null when the source did not return the document, and otherwise a map of score (the source's raw score; null for a field-sorted source), normalized (linear: the normalized score; rrf: 1 / (k + rank), before the weight) and rank (the 1-based rank in the source's ranked list). |
+| <a id="field-luxir.fusion.highlight"></a>[`highlight`](#field-luxir.fusion.highlight) | 30 | [`Highlight`](#message-luxir.highlight) | singular | As TopDocs.highlight, over the union of the enabled sources' queries. |
 
 <a id="message-luxir.fuzzyquery"></a>
 
@@ -1273,9 +1541,13 @@ Matches indexed terms within byte-wise Levenshtein distance of \`term\`. TEXT fi
 |---|---|---|---|---|
 | <a id="field-luxir.fuzzyquery.field"></a>[`field`](#field-luxir.fuzzyquery.field) | 1 | `string` | singular |  |
 | <a id="field-luxir.fuzzyquery.term"></a>[`term`](#field-luxir.fuzzyquery.term) | 2 | `string` | singular |  |
-| <a id="field-luxir.fuzzyquery.max_edits"></a>[`max_edits`](#field-luxir.fuzzyquery.max_edits) | 3 | `int32` | optional | Maximum edit distance, 0..2. Unset = AUTO by term length: 0 for &lt;=2 bytes, 1 for &lt;=5, else 2. |
-| <a id="field-luxir.fuzzyquery.prefix_length"></a>[`prefix_length`](#field-luxir.fuzzyquery.prefix_length) | 4 | `int32` | optional | Leading bytes that must match exactly. Unset = 1; 0 = no required prefix. |
-| <a id="field-luxir.fuzzyquery.max_expansions"></a>[`max_expansions`](#field-luxir.fuzzyquery.max_expansions) | 5 | `int32` | singular | Max term expansions, closest terms first. Unset/0 = default 50. A positive value is honored as given, with no upper bound. Negative values are rejected. |
+| <a id="field-luxir.fuzzyquery.max_edits"></a>[`max_edits`](#field-luxir.fuzzyquery.max_edits) | 3 | `int32` | optional | Maximum edit distance, 0..2, counted in code points. Unset = AUTO by term length: 0 for &lt;=2 code points, 1 for &lt;=5, else 2. |
+| <a id="field-luxir.fuzzyquery.prefix_length"></a>[`prefix_length`](#field-luxir.fuzzyquery.prefix_length) | 4 | `int32` | optional | Leading code points that must match exactly. Unset = 1; 0 = no required prefix. |
+| <a id="field-luxir.fuzzyquery.max_expansions"></a>[`max_expansions`](#field-luxir.fuzzyquery.max_expansions) | 5 | `int32` | singular | Max term expansions, closest terms first. Unset/0 = default 50. A positive value is honored as given, with no upper bound. Negative values are rejected. Ignored by the CONSTANT\_SCORE rewrite. |
+| <a id="field-luxir.fuzzyquery.transpositions"></a>[`transpositions`](#field-luxir.fuzzyquery.transpositions) | 6 | `bool` | optional | Count an adjacent transposition ("ab" &lt;-&gt; "ba") as one edit (Damerau / optimal string alignment). Unset = true. |
+| <a id="field-luxir.fuzzyquery.fuzziness"></a>[`fuzziness`](#field-luxir.fuzzyquery.fuzziness) | 7 | `string` | optional | Elasticsearch-style fuzziness, instead of max\_edits: "AUTO" (= AUTO:3,6), "AUTO:low,high" (0 edits below low code points, 1 below high, else 2), or "0", "1", "2". AUTO is case-insensitive. Setting both is an error. |
+| <a id="field-luxir.fuzzyquery.rewrite"></a>[`rewrite`](#field-luxir.fuzzyquery.rewrite) | 8 | [`FuzzyRewrite`](#enum-luxir.fuzzyrewrite) | singular | How expanded terms become the query; see FuzzyRewrite. |
+| <a id="field-luxir.fuzzyquery.rewrite_size"></a>[`rewrite_size`](#field-luxir.fuzzyquery.rewrite_size) | 9 | `int32` | singular | Top-terms rewrites: keep at most this many closest terms (Lucene top\_terms\_N). Unset/0 = max\_expansions decides. Negative is rejected. |
 
 <a id="message-luxir.geoboxquery"></a>
 
@@ -1359,6 +1631,23 @@ A ring lists its vertices in order; the last connects back to the first, and rep
 |---|---|---|---|---|
 | <a id="field-luxir.georing.points"></a>[`points`](#field-luxir.georing.points) | 1 | [`GeoLatLon`](#message-luxir.geolatlon) | repeated |  |
 
+<a id="message-luxir.getrequest"></a>
+
+### luxir.GetRequest
+
+Fetch documents by id. Runs as a search with one top\_docs op, "docs", whose query is an any\_of term lookup on the id field, so it sees what searches see (documents become visible when committed) and returns the search response shape. Documents come back in index order; an id with no live document is absent from the results.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.getrequest.request_id"></a>[`request_id`](#field-luxir.getrequest.request_id) | 1 | `string` | singular | Optional opaque identifier, echoed in the response for correlation. |
+| <a id="field-luxir.getrequest.collection"></a>[`collection`](#field-luxir.getrequest.collection) | 2 | `string` | singular | empty selects the default collection, "main" |
+| <a id="field-luxir.getrequest.ids"></a>[`ids`](#field-luxir.getrequest.ids) | 3 | `string` | repeated | Ids to fetch, in their indexed form (a numeric id as its canonical string, "123"). At least one. |
+| <a id="field-luxir.getrequest.fields"></a>[`fields`](#field-luxir.getrequest.fields) | 4 | `string` | repeated | Returned fields, as TopDocs.fields; empty returns the default set, and a list without "id" gains it. |
+| <a id="field-luxir.getrequest.min_commit"></a>[`min_commit`](#field-luxir.getrequest.min_commit) | 5 | `string` | singular | As SearchRequest.min\_commit and min\_commit\_timeout\_ms: wait until the collection has published this commit token (from an UpdateResponse). |
+| <a id="field-luxir.getrequest.min_commit_timeout_ms"></a>[`min_commit_timeout_ms`](#field-luxir.getrequest.min_commit_timeout_ms) | 6 | `uint64` | optional |  |
+
 <a id="message-luxir.groupcomponent"></a>
 
 ### luxir.GroupComponent
@@ -1405,6 +1694,25 @@ Columns aligned with a collapsed list's returned rows. Absent columns were not r
 | <a id="field-luxir.grouptable.counts"></a>[`counts`](#field-luxir.grouptable.counts) | 2 | `sint64` | repeated |  |
 | <a id="field-luxir.grouptable.ranks"></a>[`ranks`](#field-luxir.grouptable.ranks) | 3 | [`ArrVal`](#message-luxir.arrval) | repeated | Metric sort values, or list rank values when head\_sort chooses another member. |
 | <a id="field-luxir.grouptable.ops"></a>[`ops`](#field-luxir.grouptable.ops) | 4 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map | Each operation is an array aligned with keys, as in FacetResult.ops. |
+
+<a id="message-luxir.highlight"></a>
+
+### luxir.Highlight
+
+Highlight matches in the stored text of returned documents.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.highlight.fields"></a>[`fields`](#field-luxir.highlight.fields) | 1 | `string` | repeated | Empty selects the query's highlightable fields. |
+| <a id="field-luxir.highlight.query"></a>[`query`](#field-luxir.highlight.query) | 2 | [`Query`](#message-luxir.query) | singular | Query to highlight instead of the list's query. |
+| <a id="field-luxir.highlight.max_fragments"></a>[`max_fragments`](#field-luxir.highlight.max_fragments) | 3 | `int32` | optional | Per field, default 3, maximum 100. Zero returns whole values. |
+| <a id="field-luxir.highlight.fragment_size"></a>[`fragment_size`](#field-luxir.highlight.fragment_size) | 4 | `int32` | optional | Target characters per fragment, default 150, range 1 to 65536. |
+| <a id="field-luxir.highlight.pre_tag"></a>[`pre_tag`](#field-luxir.highlight.pre_tag) | 5 | `string` | optional | Default "&lt;em&gt;". TAGGED only. |
+| <a id="field-luxir.highlight.post_tag"></a>[`post_tag`](#field-luxir.highlight.post_tag) | 6 | `string` | optional | Default "&lt;/em&gt;". TAGGED only. |
+| <a id="field-luxir.highlight.escape_html"></a>[`escape_html`](#field-luxir.highlight.escape_html) | 7 | `bool` | optional | Default true. TAGGED only. |
+| <a id="field-luxir.highlight.format"></a>[`format`](#field-luxir.highlight.format) | 8 | [`Highlight.Format`](#enum-luxir.highlight.format) | singular |  |
 
 <a id="message-luxir.histogramstats"></a>
 
@@ -1493,6 +1801,27 @@ Host-wide statistics, as node\_exporter reports them. Collectors are listed as i
 | <a id="field-luxir.hoststats.available"></a>[`available`](#field-luxir.hoststats.available) | 7 | `string` | repeated |  |
 | <a id="field-luxir.hoststats.unavailable"></a>[`unavailable`](#field-luxir.hoststats.unavailable) | 8 | `string` | repeated |  |
 
+<a id="message-luxir.indexlockstats"></a>
+
+### luxir.IndexLockStats
+
+The writer's index lock serializes commits, flushes, batch releases and merge selection. A long hold stalls all of them. Durations use ServiceStats.background\_duration\_bounds. Counted since the writer opened.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.indexlockstats.hold"></a>[`hold`](#field-luxir.indexlockstats.hold) | 1 | [`HistogramStats`](#message-luxir.histogramstats) | singular | every hold |
+| <a id="field-luxir.indexlockstats.max_hold_us"></a>[`max_hold_us`](#field-luxir.indexlockstats.max_hold_us) | 2 | `uint64` | singular |  |
+| <a id="field-luxir.indexlockstats.long_holds"></a>[`long_holds`](#field-luxir.indexlockstats.long_holds) | 3 | `uint64` | singular | holds of 100 ms or more |
+| <a id="field-luxir.indexlockstats.max_hold_site"></a>[`max_hold_site`](#field-luxir.indexlockstats.max_hold_site) | 4 | `string` | singular | What the longest hold was doing: commit, delete\_pass, merge\_publish, merge\_selection, merge, flush, update, update\_finish or other. |
+| <a id="field-luxir.indexlockstats.wait"></a>[`wait`](#field-luxir.indexlockstats.wait) | 5 | [`HistogramStats`](#message-luxir.histogramstats) | singular | contended acquisitions only |
+| <a id="field-luxir.indexlockstats.max_wait_us"></a>[`max_wait_us`](#field-luxir.indexlockstats.max_wait_us) | 6 | `uint64` | singular |  |
+| <a id="field-luxir.indexlockstats.long_waits"></a>[`long_waits`](#field-luxir.indexlockstats.long_waits) | 7 | `uint64` | singular | waits of 100 ms or more |
+| <a id="field-luxir.indexlockstats.segment_opens"></a>[`segment_opens`](#field-luxir.indexlockstats.segment_opens) | 8 | `uint64` | singular | Segment readers the writer opened rather than reused, and those it opened while holding the lock, with their summed duration. A cold open under the lock is a remote read every waiter pays for. |
+| <a id="field-luxir.indexlockstats.locked_segment_opens"></a>[`locked_segment_opens`](#field-luxir.indexlockstats.locked_segment_opens) | 9 | `uint64` | singular |  |
+| <a id="field-luxir.indexlockstats.locked_segment_open_us"></a>[`locked_segment_open_us`](#field-luxir.indexlockstats.locked_segment_open_us) | 10 | `uint64` | singular |  |
+
 <a id="message-luxir.indexramstats"></a>
 
 ### luxir.IndexRamStats
@@ -1508,6 +1837,7 @@ Indexing RAM budget: the configured limit and the bytes reserved against it.
 | <a id="field-luxir.indexramstats.draining_bytes"></a>[`draining_bytes`](#field-luxir.indexramstats.draining_bytes) | 3 | `uint64` | singular | reserved bytes currently draining through flushes |
 | <a id="field-luxir.indexramstats.pending_merge_bytes"></a>[`pending_merge_bytes`](#field-luxir.indexramstats.pending_merge_bytes) | 4 | `uint64` | singular | pending merge demand, capped at the limit when limited |
 | <a id="field-luxir.indexramstats.retained_delete_bytes"></a>[`retained_delete_bytes`](#field-luxir.indexramstats.retained_delete_bytes) | 5 | `uint64` | singular | Resident delete packets across all owners, including commit and merge catch-up references. Included in reserved\_bytes; flushing does not free them. |
+| <a id="field-luxir.indexramstats.admission_held"></a>[`admission_held`](#field-luxir.indexramstats.admission_held) | 6 | `bool` | singular | Document updates are being held: reservations are over the budget while flushes can still drain them. |
 
 <a id="message-luxir.indexstats"></a>
 
@@ -1535,8 +1865,40 @@ Indexing RAM budget: the configured limit and the bytes reserved against it.
 | <a id="field-luxir.indexstats.inverters_busy"></a>[`inverters_busy`](#field-luxir.indexstats.inverters_busy) | 15 | `uint64` | singular | Writer only: indexing inverters by state. |
 | <a id="field-luxir.indexstats.inverters_idle"></a>[`inverters_idle`](#field-luxir.indexstats.inverters_idle) | 16 | `uint64` | singular |  |
 | <a id="field-luxir.indexstats.inverters_flushing"></a>[`inverters_flushing`](#field-luxir.indexstats.inverters_flushing) | 17 | `uint64` | singular |  |
-| <a id="field-luxir.indexstats.commits"></a>[`commits`](#field-luxir.indexstats.commits) | 18 | `uint64` | singular | writer only: commits since the writer opened |
 | <a id="field-luxir.indexstats.retained_delete_bytes"></a>[`retained_delete_bytes`](#field-luxir.indexstats.retained_delete_bytes) | 19 | `uint64` | singular | Writer only: resident delete packets held by its pending set or merge catch-up, deduplicated across owners. Included in the node indexing reservation. |
+| <a id="field-luxir.indexstats.reclaim_merges"></a>[`reclaim_merges`](#field-luxir.indexstats.reclaim_merges) | 21 | `uint64` | singular | Writer only: merges started to reclaim the deletes of segments the merge policy no longer merges (MergePolicyDef.deletes\_pct\_allowed). |
+| <a id="field-luxir.indexstats.field_bytes"></a>[`field_bytes`](#field-luxir.indexstats.field_bytes) | 24 | [`FieldBytesStats`](#message-luxir.fieldbytesstats) | repeated | Set by StatsRequest.field\_bytes: bytes per field and structure, summed over the segments of the current search snapshot, largest field first. |
+| <a id="field-luxir.indexstats.unattributed_bytes"></a>[`unattributed_bytes`](#field-luxir.indexstats.unattributed_bytes) | 25 | `uint64` | singular | Segment bytes no field owns: file headers, the segment catalog, version runs, ownership columns and padding. With field\_bytes, the two sum to the segment data files of the snapshot. |
+| <a id="field-luxir.indexstats.writer_epoch"></a>[`writer_epoch`](#field-luxir.indexstats.writer_epoch) | 26 | `uint64` | singular | Writer only: the epoch of the writer, which a writer claims when it opens. Its versions restart from the durable version, so the versions below compare with an UpdateResponse's update\_version only while its writer\_epoch matches. |
+| <a id="field-luxir.indexstats.accepted_update_version"></a>[`accepted_update_version`](#field-luxir.indexstats.accepted_update_version) | 27 | `uint64` | singular | Writer only: the highest update version the writer assigned (update\_version). |
+| <a id="field-luxir.indexstats.durable_update_version"></a>[`durable_update_version`](#field-luxir.indexstats.durable_update_version) | 28 | `uint64` | singular | Writer only: every update at or below this version that succeeded is in a commit published through the collection's directory; a later one is pending until a commit publishes it. |
+| <a id="field-luxir.indexstats.pending_update_version"></a>[`pending_update_version`](#field-luxir.indexstats.pending_update_version) | 29 | `uint64` | singular | Writer only: accepted\_update\_version - durable\_update\_version. |
+| <a id="field-luxir.indexstats.index_lock"></a>[`index_lock`](#field-luxir.indexstats.index_lock) | 47 | [`IndexLockStats`](#message-luxir.indexlockstats) | singular | Writer only: how long the writer's index lock was held and waited for. |
+| <a id="field-luxir.indexstats.commit_phases"></a>[`commit_phases`](#field-luxir.indexstats.commit_phases) | 48 | [`CommitPhaseStats`](#message-luxir.commitphasestats) | singular | Writer only: where published commits spent their time. |
+| <a id="field-luxir.indexstats.delete_lookups"></a>[`delete_lookups`](#field-luxir.indexstats.delete_lookups) | 49 | [`DeleteLookupStats`](#message-luxir.deletelookupstats) | singular | Writer only: delete ids that commits and delete passes offered to segments. |
+| <a id="field-luxir.indexstats.held_update_batches"></a>[`held_update_batches`](#field-luxir.indexstats.held_update_batches) | 50 | `uint64` | singular | Writer only: updates and commits the writer holds back while the indexing RAM budget is over its cap: the number held now, the number held since the writer opened, and the longest any of them waited, counting those still held. |
+| <a id="field-luxir.indexstats.held_update_batches_total"></a>[`held_update_batches_total`](#field-luxir.indexstats.held_update_batches_total) | 51 | `uint64` | singular |  |
+| <a id="field-luxir.indexstats.held_update_longest_wait_us"></a>[`held_update_longest_wait_us`](#field-luxir.indexstats.held_update_longest_wait_us) | 52 | `uint64` | singular |  |
+
+<a id="message-luxir.inflightrequeststats"></a>
+
+### luxir.InflightRequestStats
+
+A request that was running when the previous process died.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.inflightrequeststats.kind"></a>[`kind`](#field-luxir.inflightrequeststats.kind) | 1 | `string` | singular | search, update or admin |
+| <a id="field-luxir.inflightrequeststats.transport"></a>[`transport`](#field-luxir.inflightrequeststats.transport) | 2 | `string` | singular | grpc, http or internal |
+| <a id="field-luxir.inflightrequeststats.phase"></a>[`phase`](#field-luxir.inflightrequeststats.phase) | 3 | `string` | singular | queued, running or replying |
+| <a id="field-luxir.inflightrequeststats.tenant"></a>[`tenant`](#field-luxir.inflightrequeststats.tenant) | 4 | `string` | singular |  |
+| <a id="field-luxir.inflightrequeststats.collection"></a>[`collection`](#field-luxir.inflightrequeststats.collection) | 5 | `string` | singular |  |
+| <a id="field-luxir.inflightrequeststats.request_id"></a>[`request_id`](#field-luxir.inflightrequeststats.request_id) | 6 | `string` | singular |  |
+| <a id="field-luxir.inflightrequeststats.operation"></a>[`operation`](#field-luxir.inflightrequeststats.operation) | 7 | `string` | singular | Search: "name:kind" per op; update: document and delete counts; admin: the operation. Truncated to 87 bytes. |
+| <a id="field-luxir.inflightrequeststats.max_parallel"></a>[`max_parallel`](#field-luxir.inflightrequeststats.max_parallel) | 8 | `int32` | singular | search only |
+| <a id="field-luxir.inflightrequeststats.started"></a>[`started`](#field-luxir.inflightrequeststats.started) | 9 | `uint64` | singular | Unix milliseconds |
 
 <a id="message-luxir.jemallocstats"></a>
 
@@ -1595,13 +1957,21 @@ Search effort for IVF indexes.
 
 ### luxir.LinearFusion
 
-Weighted linear fusion of normalized scores: fused\_score(d) = sum over sources s of weight\_s \* normalized\_s(d), where weight\_s comes from Fusion.weights and sources without d contribute nothing. Each source's scores are normalized over its ranked list after merging across segments. Sources must rank by relevance score: a source with a sort other than score descending (optionally followed by \_docid\_ ascending) is rejected.
+Weighted linear fusion of normalized scores. Each source's scores are normalized over its ranked list after merging across segments, then combined per document by \`combination\`; the default, SUM, is fused\_score(d) = sum over sources s of weight\_s \* normalized\_s(d), where weight\_s comes from Fusion.weights. \`missing\` sets what a source that did not return d contributes (by default 0). Sources must rank by relevance score: a source with a sort other than score descending (optionally followed by \_docid\_ ascending) is rejected.<br><br>normalization and its parameters apply to every source; per\_source replaces them for the named sources. In every normalization a NaN score contributes 0 (the document stays a candidate) and statistics cover only finite scores.
 
 [Source](../../protos/luxir_types.proto)
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
 | <a id="field-luxir.linearfusion.normalization"></a>[`normalization`](#field-luxir.linearfusion.normalization) | 1 | [`LinearFusion.Normalization`](#enum-luxir.linearfusion.normalization) | singular | unset selects MIN\_MAX |
+| <a id="field-luxir.linearfusion.combination"></a>[`combination`](#field-luxir.linearfusion.combination) | 7 | [`LinearFusion.Combination`](#enum-luxir.linearfusion.combination) | singular | unset selects SUM |
+| <a id="field-luxir.linearfusion.missing"></a>[`missing`](#field-luxir.linearfusion.missing) | 8 | [`LinearFusion.Missing`](#enum-luxir.linearfusion.missing) | singular | unset selects ZERO |
+| <a id="field-luxir.linearfusion.missing_value"></a>[`missing_value`](#field-luxir.linearfusion.missing_value) | 9 | `double` | optional | The VALUE contribution, required with VALUE and rejected otherwise: finite and within float range. |
+| <a id="field-luxir.linearfusion.min"></a>[`min`](#field-luxir.linearfusion.min) | 2 | `double` | optional | FIXED bounds, both required with FIXED and rejected otherwise: finite, within float range, and max &gt; min.<br><br>FIXED lower bound |
+| <a id="field-luxir.linearfusion.max"></a>[`max`](#field-luxir.linearfusion.max) | 3 | `double` | optional | FIXED upper bound |
+| <a id="field-luxir.linearfusion.scale"></a>[`scale`](#field-luxir.linearfusion.scale) | 4 | `double` | optional | SIGMOID parameters, rejected with other normalizations.<br><br>SIGMOID: finite and &gt; 0; unset selects 1 |
+| <a id="field-luxir.linearfusion.midpoint"></a>[`midpoint`](#field-luxir.linearfusion.midpoint) | 5 | `double` | optional | SIGMOID: finite; unset selects 0 |
+| <a id="field-luxir.linearfusion.per_source"></a>[`per_source`](#field-luxir.linearfusion.per_source) | 6 | map&lt;`string`, [`SourceNormalization`](#message-luxir.sourcenormalization)&gt; | map | Per-source normalization keyed by source name. An entry replaces the normalization and all of its parameters for that source; every key must name a source. |
 
 <a id="message-luxir.listcollectionsresponse"></a>
 
@@ -1651,7 +2021,63 @@ Matches one field. TEXT, STRING, and ID accept string, bytes, numeric, or boolea
 | <a id="field-luxir.match.val"></a>[`val`](#field-luxir.match.val) | 2 | [`Val`](#message-luxir.val) | singular |  |
 | <a id="field-luxir.match.operator"></a>[`operator`](#field-luxir.match.operator) | 3 | [`Match.Operator`](#enum-luxir.match.operator) | singular | How to combine the multiple terms an analyzed text field can produce. Unset = OR. |
 | <a id="field-luxir.match.min_match"></a>[`min_match`](#field-luxir.match.min_match) | 4 | `int32` | singular | Minimum number of the analyzed terms that must match (the OR..AND middle ground). When set it overrides \`operator\`; clamped to the term count. Mirrors BooleanQuery.min\_match. |
+| <a id="field-luxir.match.analyzer"></a>[`analyzer`](#field-luxir.match.analyzer) | 6 | `string` | singular | Analyzes TEXT query input with this named analyzer (AnalyzerDef.name: "standard", "english", "whitespace", "keyword", or one a plugin provides) instead of the field's. Unset = the field's analyzer. An unknown name, or one set on a non-text field, is an error. With case\_insensitive, simple Unicode case expansion starts from the tokens this analyzer emits, without further field analysis. |
 | <a id="field-luxir.match.case_insensitive"></a>[`case_insensitive`](#field-luxir.match.case_insensitive) | 10 | `bool` | singular | Match TEXT tokens and STRING/ID values regardless of simple Unicode case, after query analysis/normalization. Indexed case variants score as one word, with the query's exact case preferred slightly: frequency weight 1.0 for the analyzed/normalized query token, 0.9 for other variants. Frequencies sum before BM25 saturation, with shared statistics. Slower than a folding variant (\_t, \_un, \_wl), recommended for frequent use. Alternates come from analyzed tokens; case-preserving stemmers can be asymmetric (KStem stems lowercase only). Numeric and DATE fields ignore it. |
+| <a id="field-luxir.match.fuzziness"></a>[`fuzziness`](#field-luxir.match.fuzziness) | 5 | `string` | optional | Fuzzy matching: when set, each analyzed term (the single term of a string or id field) matches like a FuzzyQuery on that term, with FuzzyQuery.fuzziness syntax ("AUTO", "AUTO:3,6", "0", "1", "2"). operator and min\_match combine the fuzzy terms as usual. Numeric and date fields reject it. |
+| <a id="field-luxir.match.prefix_length"></a>[`prefix_length`](#field-luxir.match.prefix_length) | 7 | `int32` | optional | FuzzyQuery.prefix\_length for each term. Only with fuzziness. |
+| <a id="field-luxir.match.max_expansions"></a>[`max_expansions`](#field-luxir.match.max_expansions) | 8 | `int32` | optional | FuzzyQuery.max\_expansions for each term. Only with fuzziness. |
+| <a id="field-luxir.match.transpositions"></a>[`transpositions`](#field-luxir.match.transpositions) | 9 | `bool` | optional | FuzzyQuery.transpositions for each term. Only with fuzziness. |
+| <a id="field-luxir.match.fuzzy_rewrite"></a>[`fuzzy_rewrite`](#field-luxir.match.fuzzy_rewrite) | 11 | [`FuzzyRewrite`](#enum-luxir.fuzzyrewrite) | optional | FuzzyQuery.rewrite for each term. Only with fuzziness. |
+
+<a id="message-luxir.matchphraseprefixquery"></a>
+
+### luxir.MatchPhrasePrefixQuery
+
+A phrase whose last analyzed word is a prefix (search-as-you-type): "quick bro" matches "quick brown" and "quick brother". The prefix expands to the first max\_expansions indexed terms in term order, and the phrase matches with any of them in the last position. One analyzed word matches documents containing any expansion.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.matchphraseprefixquery.field"></a>[`field`](#field-luxir.matchphraseprefixquery.field) | 1 | `string` | singular |  |
+| <a id="field-luxir.matchphraseprefixquery.text"></a>[`text`](#field-luxir.matchphraseprefixquery.text) | 2 | `string` | singular | un-analyzed text; its last analyzed word is the prefix |
+| <a id="field-luxir.matchphraseprefixquery.slop"></a>[`slop`](#field-luxir.matchphraseprefixquery.slop) | 3 | `int32` | singular | Same as PhraseQuery.slop. Must be nonnegative. |
+| <a id="field-luxir.matchphraseprefixquery.max_expansions"></a>[`max_expansions`](#field-luxir.matchphraseprefixquery.max_expansions) | 4 | `int32` | singular | Max terms the prefix expands to. Unset/0 = default 50. Negative values are rejected. |
+
+<a id="message-luxir.matchedqueries"></a>
+
+### luxir.MatchedQueries
+
+Which named clauses (Query.name) of a result list \_matched\_queries\_ reports. A list's names are its query and filters (a Fusion's: its enabled sources' query and filters and its filters). Names are unique within a list, and other lists may reuse them.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.matchedqueries.names"></a>[`names`](#field-luxir.matchedqueries.names) | 1 | `string` | repeated | The names to report. Empty reports every name of the list. Each must name a clause of the list in the list's own view; a prohibited clause never matches. |
+| <a id="field-luxir.matchedqueries.scores"></a>[`scores`](#field-luxir.matchedqueries.scores) | 2 | `bool` | singular | Report a map of name to that clause's own score instead of a list of names; both are ordered by name. A document matching none has no value. |
+
+<a id="message-luxir.memorypressurestats"></a>
+
+### luxir.MemoryPressureStats
+
+Node-wide memory pressure admission. used\_bytes excludes reclaimable page cache (mapped segment files never count): the limiting cgroup's memory.current less its file pages, or this process's anonymous RSS.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.memorypressurestats.state"></a>[`state`](#field-luxir.memorypressurestats.state) | 1 | `string` | singular | normal, soft or hard. |
+| <a id="field-luxir.memorypressurestats.source"></a>[`source`](#field-luxir.memorypressurestats.source) | 2 | `string` | singular | cgroup, process, none (sampling off or no source) or injected (tests). |
+| <a id="field-luxir.memorypressurestats.used_bytes"></a>[`used_bytes`](#field-luxir.memorypressurestats.used_bytes) | 3 | `uint64` | singular |  |
+| <a id="field-luxir.memorypressurestats.limit_bytes"></a>[`limit_bytes`](#field-luxir.memorypressurestats.limit_bytes) | 4 | `uint64` | singular |  |
+| <a id="field-luxir.memorypressurestats.soft_ratio"></a>[`soft_ratio`](#field-luxir.memorypressurestats.soft_ratio) | 5 | `double` | singular | Thresholds as fractions of limit\_bytes. |
+| <a id="field-luxir.memorypressurestats.hard_ratio"></a>[`hard_ratio`](#field-luxir.memorypressurestats.hard_ratio) | 6 | `double` | singular |  |
+| <a id="field-luxir.memorypressurestats.transitions"></a>[`transitions`](#field-luxir.memorypressurestats.transitions) | 7 | `uint64` | singular | State changes since start. |
+| <a id="field-luxir.memorypressurestats.rejected_updates_soft"></a>[`rejected_updates_soft`](#field-luxir.memorypressurestats.rejected_updates_soft) | 8 | `uint64` | singular | New update requests refused at soft and at hard pressure. |
+| <a id="field-luxir.memorypressurestats.rejected_updates_hard"></a>[`rejected_updates_hard`](#field-luxir.memorypressurestats.rejected_updates_hard) | 9 | `uint64` | singular |  |
+| <a id="field-luxir.memorypressurestats.rejected_update_batches"></a>[`rejected_update_batches`](#field-luxir.memorypressurestats.rejected_update_batches) | 10 | `uint64` | singular | Further batches of running update streams refused at hard pressure. |
+| <a id="field-luxir.memorypressurestats.rejected_searches"></a>[`rejected_searches`](#field-luxir.memorypressurestats.rejected_searches) | 11 | `uint64` | singular | New searches refused at hard pressure. |
 
 <a id="message-luxir.memorystats"></a>
 
@@ -1673,19 +2099,27 @@ Node memory: Luxir's own budgets and usage, and the process allocator's statisti
 | <a id="field-luxir.memorystats.live_docs_heaps"></a>[`live_docs_heaps`](#field-luxir.memorystats.live_docs_heaps) | 8 | `uint64` | singular | Live docs generations loaded from sparse files and expanded to heap bitmaps, held by readers and in-flight writer work. Dense generations are mapped and not counted. |
 | <a id="field-luxir.memorystats.live_docs_heap_bytes"></a>[`live_docs_heap_bytes`](#field-luxir.memorystats.live_docs_heap_bytes) | 9 | `uint64` | singular | Heap bytes of those generations. |
 | <a id="field-luxir.memorystats.range_cache"></a>[`range_cache`](#field-luxir.memorystats.range_cache) | 10 | [`RangeCacheStats`](#message-luxir.rangecachestats) | singular | Present when the cache storage layer is enabled. |
+| <a id="field-luxir.memorystats.pressure"></a>[`pressure`](#field-luxir.memorystats.pressure) | 40 | [`MemoryPressureStats`](#message-luxir.memorypressurestats) | singular |  |
+| <a id="field-luxir.memorystats.search_node_request_bytes"></a>[`search_node_request_bytes`](#field-luxir.memorystats.search_node_request_bytes) | 41 | `uint64` | singular | Query memory tracked across all running searches, its node-wide ceiling (zero is unlimited), and the charges that ceiling refused. |
+| <a id="field-luxir.memorystats.search_node_request_limit_bytes"></a>[`search_node_request_limit_bytes`](#field-luxir.memorystats.search_node_request_limit_bytes) | 42 | `uint64` | singular |  |
+| <a id="field-luxir.memorystats.search_node_request_rejected"></a>[`search_node_request_rejected`](#field-luxir.memorystats.search_node_request_rejected) | 43 | `uint64` | singular |  |
 
 <a id="message-luxir.mergepolicydef"></a>
 
 ### luxir.MergePolicyDef
 
-A merge policy selection (SchemaDef.merge\_policy).
+A merge policy selection (SchemaDef.merge\_policy) and the size limits the collection's merges respect under any policy.
 
 [Source](../../protos/luxir_types.proto)
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
-| <a id="field-luxir.mergepolicydef.name"></a>[`name`](#field-luxir.mergepolicydef.name) | 1 | `string` | singular |  |
+| <a id="field-luxir.mergepolicydef.name"></a>[`name`](#field-luxir.mergepolicydef.name) | 1 | `string` | singular | empty selects "log" |
 | <a id="field-luxir.mergepolicydef.params"></a>[`params`](#field-luxir.mergepolicydef.params) | 2 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map | Typed params, read by the policy's maker. "log" takes merge\_factor: the number of same-level segments that merge into one (&gt;= 2). |
+| <a id="field-luxir.mergepolicydef.max_merged_segment_bytes"></a>[`max_merged_segment_bytes`](#field-luxir.mergepolicydef.max_merged_segment_bytes) | 3 | `uint64` | optional | Live bytes a background merge may produce (0 = unlimited). A segment over half of either cap takes no further part in log policy merges. Absent: the node's --indexing.merge-max-bytes\* for the collection's kind, by default 1 GiB on a remote directory, else 32 GiB when the schema has a vector field, else 5 GiB. Bytes are the segment's own data files prorated by its live docs; shared stored source files do not count. For multi-TB collections, raise it to about the collection's live bytes / 128 (a power of two, 5 to 64 GiB) to keep the segment count near a hundred. |
+| <a id="field-luxir.mergepolicydef.max_merged_segment_docs"></a>[`max_merged_segment_docs`](#field-luxir.mergepolicydef.max_merged_segment_docs) | 4 | `uint64` | optional | Live docs a background merge may produce (0 = unlimited, at most 2147483647). Absent: the node's --indexing.merge-max-docs\* for the collection's kind, by default 10M on a remote directory, else 8M with a vector field, else 50M. |
+| <a id="field-luxir.mergepolicydef.deletes_pct_allowed"></a>[`deletes_pct_allowed`](#field-luxir.mergepolicydef.deletes_pct_allowed) | 5 | `uint32` | optional | A segment no longer merged by the policy is rewritten once more than this percent of its docs are deleted (1 to 100; 100 never rewrites). Absent: 20. Not applied on a remote directory yet. |
+| <a id="field-luxir.mergepolicydef.idle_merge_after_ms"></a>[`idle_merge_after_ms`](#field-luxir.mergepolicydef.idle_merge_after_ms) | 6 | `uint64` | optional | Once no segment has been flushed for this long (milliseconds), the policy may merge the small segments its ordinary merges leave behind (log packs them, in segment order, into merges that fit the caps). One such merge runs per quiet period. 0 = never; at most 2592000000 (30 days). Absent: 60000. |
 
 <a id="message-luxir.multimatchquery"></a>
 
@@ -1757,6 +2191,32 @@ Whole-value STRING normalization using a keyword input and only normalizing filt
 |---|---|---|---|---|
 | <a id="field-luxir.normalizerdef.filters"></a>[`filters`](#field-luxir.normalizerdef.filters) | 1 | [`AnalyzerComponent`](#message-luxir.analyzercomponent) | repeated |  |
 
+<a id="message-luxir.objectmergestagestats"></a>
+
+### luxir.ObjectMergeStageStats
+
+Node-wide input staging on a direct bucket writer.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.objectmergestagestats.limit_bytes"></a>[`limit_bytes`](#field-luxir.objectmergestagestats.limit_bytes) | 1 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.reserved_bytes"></a>[`reserved_bytes`](#field-luxir.objectmergestagestats.reserved_bytes) | 2 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.peak_reserved_bytes"></a>[`peak_reserved_bytes`](#field-luxir.objectmergestagestats.peak_reserved_bytes) | 3 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.staged"></a>[`staged`](#field-luxir.objectmergestagestats.staged) | 4 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.fallback_limit"></a>[`fallback_limit`](#field-luxir.objectmergestagestats.fallback_limit) | 5 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.fallback_busy"></a>[`fallback_busy`](#field-luxir.objectmergestagestats.fallback_busy) | 6 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.fallback_space"></a>[`fallback_space`](#field-luxir.objectmergestagestats.fallback_space) | 7 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.fallback_ram"></a>[`fallback_ram`](#field-luxir.objectmergestagestats.fallback_ram) | 8 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.failures"></a>[`failures`](#field-luxir.objectmergestagestats.failures) | 9 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.ranges"></a>[`ranges`](#field-luxir.objectmergestagestats.ranges) | 10 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.read_bytes"></a>[`read_bytes`](#field-luxir.objectmergestagestats.read_bytes) | 11 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.files"></a>[`files`](#field-luxir.objectmergestagestats.files) | 12 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.mismatches"></a>[`mismatches`](#field-luxir.objectmergestagestats.mismatches) | 13 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.busy_deferrals"></a>[`busy_deferrals`](#field-luxir.objectmergestagestats.busy_deferrals) | 14 | `uint64` | singular |  |
+| <a id="field-luxir.objectmergestagestats.cleanup_errors"></a>[`cleanup_errors`](#field-luxir.objectmergestagestats.cleanup_errors) | 15 | `uint64` | singular |  |
+
 <a id="message-luxir.outcomestats"></a>
 
 ### luxir.OutcomeStats
@@ -1799,6 +2259,7 @@ Phrase matching options. A present empty message requests an exact phrase.
 | <a id="field-luxir.phrasequery.terms_bin"></a>[`terms_bin`](#field-luxir.phrasequery.terms_bin) | 5 | `bytes` | repeated | analyzed list of binary (raw bytes) terms |
 | <a id="field-luxir.phrasequery.slop"></a>[`slop`](#field-luxir.phrasequery.slop) | 6 | `int32` | singular | Maximum spread of rebased positions: max(docPos-queryPos) minus min(docPos-queryPos). Must be nonnegative. Adjacent transposition costs 2; this is not the number of words between terms. Zero is exact. |
 | <a id="field-luxir.phrasequery.positions"></a>[`positions`](#field-luxir.phrasequery.positions) | 15 | `int32` | repeated | optional positions of the terms |
+| <a id="field-luxir.phrasequery.analyzer"></a>[`analyzer`](#field-luxir.phrasequery.analyzer) | 7 | `string` | singular | Analyzes text or words with this named analyzer instead of the field's; the same names as Match.analyzer. Not valid with terms or terms\_bin. |
 
 <a id="message-luxir.pluginop"></a>
 
@@ -1898,6 +2359,19 @@ This process's I/O accounting (/proc/self/io).
 | <a id="field-luxir.processstats.open_fds"></a>[`open_fds`](#field-luxir.processstats.open_fds) | 15 | `uint64` | singular |  |
 | <a id="field-luxir.processstats.start_time_seconds"></a>[`start_time_seconds`](#field-luxir.processstats.start_time_seconds) | 16 | `double` | singular | since the Unix epoch |
 
+<a id="message-luxir.qualifier"></a>
+
+### luxir.Qualifier
+
+What a name typed as name:value in a SimpleQuery searches: free text, or with filter an exact value. name:(a b) is a group of such values, name:a and name:b, and name:\* finds documents with a value in any of the fields.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.qualifier.fields"></a>[`fields`](#field-luxir.qualifier.fields) | 1 | [`WeightedField`](#message-luxir.weightedfield) | repeated | Unset = the schema's field with the typed name. Without filter the unfielded terms' rules for SimpleQuery.fields hold here too. With it a field can be of any type that matches a value, and has no weight. |
+| <a id="field-luxir.qualifier.filter"></a>[`filter`](#field-luxir.qualifier.filter) | 2 | `bool` | singular | The value is an exact one, in any of the fields; in a text field, all of its terms, or their phrase when the value is quoted and the field can match phrases. It goes into the filter list of its clause level, so it always restricts that level, whatever the operator, and never scores. So does a group of only filters and exclusions. Alternatives that are all filters (year:1965 \| year:1966) are one filter; beside any other alternative it is an ordinary one that adds no score. A filter has no vote of its own in min\_match, but it can give the vote of such alternatives, which are together one clause. A value that none of the fields can read is literal text. |
+
 <a id="message-luxir.query"></a>
 
 ### luxir.Query
@@ -1912,7 +2386,7 @@ An unset kind selects all documents, same as \`all\`.
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
-| <a id="field-luxir.query.name"></a>[`name`](#field-luxir.query.name) | 28 | `string` | optional | A request-unique reference to this clause; does not affect query identity. |
+| <a id="field-luxir.query.name"></a>[`name`](#field-luxir.query.name) | 28 | `string` | optional | A reference to this clause, unique within its result list (see MatchedQueries); does not affect query identity. matched\_queries reports it per returned document, and a row operation's domain.replay uses it. |
 | <a id="field-luxir.query.match"></a>[`match`](#field-luxir.query.match) | 1 | [`Match`](#message-luxir.match) | oneof [`kind`](#oneof-luxir.query.kind) | selects all documents with a value match in the specified field |
 | <a id="field-luxir.query.boolean"></a>[`boolean`](#field-luxir.query.boolean) | 2 | [`BooleanQuery`](#message-luxir.booleanquery) | oneof [`kind`](#oneof-luxir.query.kind) |  |
 | <a id="field-luxir.query.all"></a>[`all`](#field-luxir.query.all) | 3 | `bool` | oneof [`kind`](#oneof-luxir.query.kind) | selects all documents |
@@ -1937,6 +2411,9 @@ An unset kind selects all documents, same as \`all\`.
 | <a id="field-luxir.query.dis_max"></a>[`dis_max`](#field-luxir.query.dis_max) | 25 | [`DisMaxQuery`](#message-luxir.dismaxquery) | oneof [`kind`](#oneof-luxir.query.kind) | best query score plus tie times the other scores |
 | <a id="field-luxir.query.plugin"></a>[`plugin`](#field-luxir.query.plugin) | 26 | [`PluginQuery`](#message-luxir.pluginquery) | oneof [`kind`](#oneof-luxir.query.kind) | a query type registered by a compiled-in plugin |
 | <a id="field-luxir.query.to_parent"></a>[`to_parent`](#field-luxir.query.to_parent) | 27 | [`ToParentQuery`](#message-luxir.toparentquery) | oneof [`kind`](#oneof-luxir.query.kind) | reduces child matches onto their owners |
+| <a id="field-luxir.query.sparse"></a>[`sparse`](#field-luxir.query.sparse) | 29 | [`SparseQuery`](#message-luxir.sparsequery) | oneof [`kind`](#oneof-luxir.query.kind) | sparse dot-product query |
+| <a id="field-luxir.query.rank_feature"></a>[`rank_feature`](#field-luxir.query.rank_feature) | 30 | [`RankFeatureQuery`](#message-luxir.rankfeaturequery) | oneof [`kind`](#oneof-luxir.query.kind) | a function of one sparse\_vector dimension |
+| <a id="field-luxir.query.match_phrase_prefix"></a>[`match_phrase_prefix`](#field-luxir.query.match_phrase_prefix) | 31 | [`MatchPhrasePrefixQuery`](#message-luxir.matchphraseprefixquery) | oneof [`kind`](#oneof-luxir.query.kind) | phrase whose last word is a prefix |
 
 <a id="message-luxir.querybucket"></a>
 
@@ -2007,7 +2484,7 @@ Named query buckets. A document may contribute to more than one bucket.
 
 ### luxir.RangeCacheStats
 
-Protection mode and the one-way transition to recorded cache pins.
+The range cache layer: its protection mode and the one-way transition to recorded cache pins, what it holds now, and node totals of its source fetches and admission pressure. The totals are monotonic, so a benchmark can diff them around a run. Fields are sampled independently.
 
 [Source](../../protos/luxir_types.proto)
 
@@ -2022,6 +2499,27 @@ Protection mode and the one-way transition to recorded cache pins.
 | <a id="field-luxir.rangecachestats.drain_ns"></a>[`drain_ns`](#field-luxir.rangecachestats.drain_ns) | 7 | `uint64` | singular |  |
 | <a id="field-luxir.rangecachestats.drain_admission_failures"></a>[`drain_admission_failures`](#field-luxir.rangecachestats.drain_admission_failures) | 8 | `uint64` | singular |  |
 | <a id="field-luxir.rangecachestats.closed_grace_bytes"></a>[`closed_grace_bytes`](#field-luxir.rangecachestats.closed_grace_bytes) | 9 | `uint64` | singular |  |
+| <a id="field-luxir.rangecachestats.capacity_bytes"></a>[`capacity_bytes`](#field-luxir.rangecachestats.capacity_bytes) | 10 | `uint64` | singular | The configured cap on everything the cache charges. |
+| <a id="field-luxir.rangecachestats.chunk_bytes"></a>[`chunk_bytes`](#field-luxir.rangecachestats.chunk_bytes) | 11 | `uint64` | singular | The unit the cache loads and evicts. |
+| <a id="field-luxir.rangecachestats.charged_bytes"></a>[`charged_bytes`](#field-luxir.rangecachestats.charged_bytes) | 12 | `uint64` | singular | Everything charged now: data, file state and engine bookkeeping. |
+| <a id="field-luxir.rangecachestats.peak_charged_bytes"></a>[`peak_charged_bytes`](#field-luxir.rangecachestats.peak_charged_bytes) | 13 | `uint64` | singular |  |
+| <a id="field-luxir.rangecachestats.engine_bytes"></a>[`engine_bytes`](#field-luxir.rangecachestats.engine_bytes) | 14 | `uint64` | singular | Of charged\_bytes, the engine's own bookkeeping. |
+| <a id="field-luxir.rangecachestats.resident_bytes"></a>[`resident_bytes`](#field-luxir.rangecachestats.resident_bytes) | 15 | `uint64` | singular | Readable chunk bytes. |
+| <a id="field-luxir.rangecachestats.loading_bytes"></a>[`loading_bytes`](#field-luxir.rangecachestats.loading_bytes) | 16 | `uint64` | singular | Bytes of fetches in flight. |
+| <a id="field-luxir.rangecachestats.stale_chunks"></a>[`stale_chunks`](#field-luxir.rangecachestats.stale_chunks) | 17 | `uint64` | singular | Chunks whose memory could not be discarded: charged, not readable. |
+| <a id="field-luxir.rangecachestats.files"></a>[`files`](#field-luxir.rangecachestats.files) | 18 | `uint64` | singular | File states alive, including closed ones still waiting to be freed. |
+| <a id="field-luxir.rangecachestats.fetches"></a>[`fetches`](#field-luxir.rangecachestats.fetches) | 19 | `uint64` | singular | Source reads completed. |
+| <a id="field-luxir.rangecachestats.fetch_bytes"></a>[`fetch_bytes`](#field-luxir.rangecachestats.fetch_bytes) | 20 | `uint64` | singular | Chunk bytes those reads loaded, merged gap chunks included. |
+| <a id="field-luxir.rangecachestats.fetch_failures"></a>[`fetch_failures`](#field-luxir.rangecachestats.fetch_failures) | 21 | `uint64` | singular |  |
+| <a id="field-luxir.rangecachestats.fetch_retries"></a>[`fetch_retries`](#field-luxir.rangecachestats.fetch_retries) | 22 | `uint64` | singular | Reissues of a fetch whose read was transient. |
+| <a id="field-luxir.rangecachestats.joins"></a>[`joins`](#field-luxir.rangecachestats.joins) | 23 | `uint64` | singular | Required asks that waited on a fetch another ask had started. |
+| <a id="field-luxir.rangecachestats.gap_bytes"></a>[`gap_bytes`](#field-luxir.rangecachestats.gap_bytes) | 24 | `uint64` | singular | Bytes read only because a merged fetch crossed them. |
+| <a id="field-luxir.rangecachestats.advisory_dropped"></a>[`advisory_dropped`](#field-luxir.rangecachestats.advisory_dropped) | 25 | `uint64` | singular | Read advice not acted on: no room, or its request expired. |
+| <a id="field-luxir.rangecachestats.admission_attempts"></a>[`admission_attempts`](#field-luxir.rangecachestats.admission_attempts) | 26 | `uint64` | singular | Reclaim attempts made for a required ask at the cap. |
+| <a id="field-luxir.rangecachestats.admission_waits"></a>[`admission_waits`](#field-luxir.rangecachestats.admission_waits) | 27 | `uint64` | singular | Of those, attempts made after waiting for room. |
+| <a id="field-luxir.rangecachestats.admission_failures"></a>[`admission_failures`](#field-luxir.rangecachestats.admission_failures) | 28 | `uint64` | singular | Required asks refused for want of room, drain refusals included. |
+| <a id="field-luxir.rangecachestats.passes"></a>[`passes`](#field-luxir.rangecachestats.passes) | 29 | `uint64` | singular | Eviction passes. |
+| <a id="field-luxir.rangecachestats.discarded_chunks"></a>[`discarded_chunks`](#field-luxir.rangecachestats.discarded_chunks) | 30 | `uint64` | singular | Chunks evicted. |
 
 <a id="message-luxir.rangefacet"></a>
 
@@ -2045,7 +2543,7 @@ Numeric or DATE buckets using the field's value binding. Each bucket is inclusiv
 | <a id="field-luxir.rangefacet.mincount"></a>[`mincount`](#field-luxir.rangefacet.mincount) | 5 | `int64` | optional | minimum bucket count; unset = 0; must be &gt;= 0 |
 | <a id="field-luxir.rangefacet.missing"></a>[`missing`](#field-luxir.rangefacet.missing) | 6 | `bool` | singular | Return the count without a value, in the chosen count unit. |
 | <a id="field-luxir.rangefacet.ops"></a>[`ops`](#field-luxir.rangefacet.ops) | 8 | map&lt;`string`, [`SearchOp`](#message-luxir.searchop)&gt; | map | sub-facets or search operations performed per bucket |
-| <a id="field-luxir.rangefacet.time_zone"></a>[`time_zone`](#field-luxir.rangefacet.time_zone) | 9 | `string` | singular | empty inherits SearchRequest.time\_zone; DATE fields only |
+| <a id="field-luxir.rangefacet.time_zone"></a>[`time_zone`](#field-luxir.rangefacet.time_zone) | 9 | `string` | singular | empty inherits SearchRequest.time\_zone; DATE fields only; LOCAL\_DATE ignores it |
 | <a id="field-luxir.rangefacet.selected"></a>[`selected`](#field-luxir.rangefacet.selected) | 11 | [`Val`](#message-luxir.val) | singular | Scalar or array naming generated bucket lower bounds. Selected buckets are returned even below mincount. Null, nongenerated bounds, and duplicate bounds after coercion are errors. Not supported with DATA bounds. |
 | <a id="field-luxir.rangefacet.selection_mode"></a>[`selection_mode`](#field-luxir.rangefacet.selection_mode) | 12 | [`SelectionMode`](#enum-luxir.selectionmode) | singular | same filtering rules as FieldFacet; see SelectionMode |
 | <a id="field-luxir.rangefacet.count_unit"></a>[`count_unit`](#field-luxir.rangefacet.count_unit) | 13 | [`FieldFacet.CountUnit`](#enum-luxir.fieldfacet.countunit) | optional | Inherits the parent measure; GROUPS uses the nearest collapse. |
@@ -2069,6 +2567,63 @@ Matches documents whose field value falls in the given range. All bounds are opt
 | <a id="field-luxir.rangequery.lte"></a>[`lte`](#field-luxir.rangequery.lte) | 4 | [`Val`](#message-luxir.val) | singular | upper bound, inclusive (&lt;=) |
 | <a id="field-luxir.rangequery.lt"></a>[`lt`](#field-luxir.rangequery.lt) | 5 | [`Val`](#message-luxir.val) | singular | upper bound, exclusive (&lt;) |
 | <a id="field-luxir.rangequery.relation"></a>[`relation`](#field-luxir.rangequery.relation) | 15 | [`RangeQuery.Relation`](#enum-luxir.rangequery.relation) | singular | Range fields only; rejected on other field types unless INTERSECTS. |
+
+<a id="message-luxir.rankfeaturelog"></a>
+
+### luxir.RankFeatureLog
+
+ln(scaling\_factor + weight).
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.rankfeaturelog.scaling_factor"></a>[`scaling_factor`](#field-luxir.rankfeaturelog.scaling_factor) | 1 | `float` | singular | Finite and &gt;= 1, so scores stay nonnegative. |
+
+<a id="message-luxir.rankfeaturequery"></a>
+
+### luxir.RankFeatureQuery
+
+Scores documents by a function of their weight in one sparse\_vector dimension, as Elasticsearch's rank\_feature query. Matches the documents that have the dimension. Scores are nonnegative and nondecreasing in the weight; wrap the query in boost to scale it. Unset function selects saturation with the default pivot.
+
+[Source](../../protos/luxir_types.proto)
+
+<a id="oneof-luxir.rankfeaturequery.function"></a>
+
+**oneof `function`:** at most one member can be set.
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.rankfeaturequery.field"></a>[`field`](#field-luxir.rankfeaturequery.field) | 1 | `string` | singular | The sparse\_vector field. |
+| <a id="field-luxir.rankfeaturequery.dimension"></a>[`dimension`](#field-luxir.rankfeaturequery.dimension) | 2 | `string` | singular | The dimension's key; an integer id uses its shortest decimal text. |
+| <a id="field-luxir.rankfeaturequery.saturation"></a>[`saturation`](#field-luxir.rankfeaturequery.saturation) | 3 | [`RankFeatureSaturation`](#message-luxir.rankfeaturesaturation) | oneof [`function`](#oneof-luxir.rankfeaturequery.function) |  |
+| <a id="field-luxir.rankfeaturequery.log"></a>[`log`](#field-luxir.rankfeaturequery.log) | 4 | [`RankFeatureLog`](#message-luxir.rankfeaturelog) | oneof [`function`](#oneof-luxir.rankfeaturequery.function) |  |
+| <a id="field-luxir.rankfeaturequery.sigmoid"></a>[`sigmoid`](#field-luxir.rankfeaturequery.sigmoid) | 5 | [`RankFeatureSigmoid`](#message-luxir.rankfeaturesigmoid) | oneof [`function`](#oneof-luxir.rankfeaturequery.function) |  |
+
+<a id="message-luxir.rankfeaturesaturation"></a>
+
+### luxir.RankFeatureSaturation
+
+weight / (weight + pivot), in \[0, 1).
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.rankfeaturesaturation.pivot"></a>[`pivot`](#field-luxir.rankfeaturesaturation.pivot) | 1 | `float` | optional | Finite and &gt; 0. Unset selects the weight at the dimension's mean binary16 code over the searched segments, roughly its geometric mean weight. |
+
+<a id="message-luxir.rankfeaturesigmoid"></a>
+
+### luxir.RankFeatureSigmoid
+
+weight^exponent / (weight^exponent + pivot^exponent), in \[0, 1).
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.rankfeaturesigmoid.pivot"></a>[`pivot`](#field-luxir.rankfeaturesigmoid.pivot) | 1 | `float` | singular | Finite and &gt; 0. |
+| <a id="field-luxir.rankfeaturesigmoid.exponent"></a>[`exponent`](#field-luxir.rankfeaturesigmoid.exponent) | 2 | `float` | singular | Finite and &gt; 0; pivot^exponent must be finite and &gt; 0. |
 
 <a id="message-luxir.regexquery"></a>
 
@@ -2260,6 +2815,33 @@ Reciprocal Rank Fusion: fused\_score(d) = sum over sources s of weight\_s / (k +
 |---|---|---|---|---|
 | <a id="field-luxir.rrffusion.k"></a>[`k`](#field-luxir.rrffusion.k) | 1 | `int32` | optional | rank-smoothing constant, &gt;= 0; unset selects 60 |
 
+<a id="message-luxir.s3clientstats"></a>
+
+### luxir.S3ClientStats
+
+Node-wide S3 client counters and credential gauges.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.s3clientstats.role"></a>[`role`](#field-luxir.s3clientstats.role) | 1 | `string` | singular | storage or bucket\_sync |
+| <a id="field-luxir.s3clientstats.requests"></a>[`requests`](#field-luxir.s3clientstats.requests) | 2 | `uint64` | singular | Logical S3 submissions including those rejected at submit. Excludes provider HTTP. |
+| <a id="field-luxir.s3clientstats.attempts"></a>[`attempts`](#field-luxir.s3clientstats.attempts) | 3 | `uint64` | singular | Transfer starts including failed connects. Curl internal replays count once. |
+| <a id="field-luxir.s3clientstats.retries"></a>[`retries`](#field-luxir.s3clientstats.retries) | 4 | `uint64` | singular | Extra starts, including throttling and authentication retries. |
+| <a id="field-luxir.s3clientstats.backoffs"></a>[`backoffs`](#field-luxir.s3clientstats.backoffs) | 5 | `uint64` | singular | Delays scheduled, even if cancelled. |
+| <a id="field-luxir.s3clientstats.ambiguous_begins"></a>[`ambiguous_begins`](#field-luxir.s3clientstats.ambiguous_begins) | 6 | `uint64` | singular | Multipart initiations that may have applied. Actual orphan count is unknown. |
+| <a id="field-luxir.s3clientstats.throttles"></a>[`throttles`](#field-luxir.s3clientstats.throttles) | 7 | `uint64` | singular | Recognized throttle replies including those past the retry deadline. |
+| <a id="field-luxir.s3clientstats.credential_fetches"></a>[`credential_fetches`](#field-luxir.s3clientstats.credential_fetches) | 8 | `uint64` | singular | Completed provider rounds including successful open. |
+| <a id="field-luxir.s3clientstats.credential_failures"></a>[`credential_failures`](#field-luxir.s3clientstats.credential_failures) | 9 | `uint64` | singular | Rounds with a fetch error or refused reply. |
+| <a id="field-luxir.s3clientstats.credential_unchanged"></a>[`credential_unchanged`](#field-luxir.s3clientstats.credential_unchanged) | 10 | `uint64` | singular | Repeated keys and expiry, or repeated withdrawn keys regardless of expiry. |
+| <a id="field-luxir.s3clientstats.credential_waiters"></a>[`credential_waiters`](#field-luxir.s3clientstats.credential_waiters) | 11 | `uint64` | singular | Requests currently waiting for credentials. |
+| <a id="field-luxir.s3clientstats.credential_seconds"></a>[`credential_seconds`](#field-luxir.s3clientstats.credential_seconds) | 12 | `uint64` | optional | Whole seconds to the earlier clock's signing cutoff, 30 s before expiry. Zero when withdrawn or past cutoff. Omit for fixed keys. |
+| <a id="field-luxir.s3clientstats.credential_rejections"></a>[`credential_rejections`](#field-luxir.s3clientstats.credential_rejections) | 13 | `uint64` | singular | Rejected generations still current when the renewal worker notices. |
+| <a id="field-luxir.s3clientstats.auth_replays"></a>[`auth_replays`](#field-luxir.s3clientstats.auth_replays) | 14 | `uint64` | singular | Requests requeued for new credentials, even if never sent again. |
+| <a id="field-luxir.s3clientstats.request_errors"></a>[`request_errors`](#field-luxir.s3clientstats.request_errors) | 15 | `uint64` | singular | Requests completed with an exception, including cancellation. |
+| <a id="field-luxir.s3clientstats.unknown_writes"></a>[`unknown_writes`](#field-luxir.s3clientstats.unknown_writes) | 16 | `uint64` | singular | Conditional writes returned UNKNOWN before any caller proof. |
+
 <a id="message-luxir.schemadef"></a>
 
 ### luxir.SchemaDef
@@ -2268,10 +2850,49 @@ Reciprocal Rank Fusion: fused\_score(d) = sum over sources s of weight\_s / (k +
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
-| <a id="field-luxir.schemadef.fields"></a>[`fields`](#field-luxir.schemadef.fields) | 1 | map&lt;`string`, [`FieldDef`](#message-luxir.fielddef)&gt; | map | Concrete fields, keyed by field name. Exact-name lookup consults only this map. The reserved "id" and "\_version\_" fields are always materialized: a REPLACE\_ALL that omits them gets the defaults; redefining them incompatibly, or defining a second ID-class field, is an error. \_version\_ is fixed and retrieval-only: it returns the update version of the request that indexed each document, including allow\_dups and documents without an ID. |
+| <a id="field-luxir.schemadef.fields"></a>[`fields`](#field-luxir.schemadef.fields) | 1 | map&lt;`string`, [`FieldDef`](#message-luxir.fielddef)&gt; | map | Concrete fields, keyed by field name. Exact-name lookup consults only this map. The reserved "id" and "\_version\_" fields are always materialized: a REPLACE\_ALL that omits them gets the defaults; redefining them incompatibly, or defining a second ID-class field, is an error. \_version\_ is fixed and retrieval-only: it returns the update version of the request that indexed each document, including documents without an ID. |
 | <a id="field-luxir.schemadef.templates"></a>[`templates`](#field-luxir.schemadef.templates) | 2 | map&lt;`string`, [`FieldDef`](#message-luxir.fielddef)&gt; | map | Abstract definitions, keyed by template name. Never directly usable as a doc field; suffix matching ("title\_w" -&gt; "\_w") consults only this map, and any field/template may name one as parent. A name in both maps is an error. |
+| <a id="field-luxir.schemadef.index_sort"></a>[`index_sort`](#field-luxir.schemadef.index_sort) | 3 | [`SchemaDef.IndexSort`](#message-luxir.schemadef.indexsort) | singular | The order segments keep their documents in. Absent in a SET request keeps the current setting; present without keys clears it. Changes affect future merges only. Not allowed on a schema with nested fields. |
 | <a id="field-luxir.schemadef.stored_resources"></a>[`stored_resources`](#field-luxir.schemadef.stored_resources) | 4 | map&lt;`string`, [`StoredResourceDef`](#message-luxir.storedresourcedef)&gt; | map | Stored-field groups, keyed by the name fields use as stored\_resource. A name is '\_', ASCII letters, digits, or underscores, and a closing '\_' (for example "\_stored\_body\_"), so it never matches a field or suffix template. A field may name only an entry here or the default "\_stored\_", which uses the defaults without one. mode=set replaces the named entries and keeps the others. The reserved "\_source\_" entry is the document source store; mode=replace\_all keeps the current one unless the replacement names it. |
+| <a id="field-luxir.schemadef.id_mode"></a>[`id_mode`](#field-luxir.schemadef.id_mode) | 9 | [`SchemaDef.IdMode`](#enum-luxir.schemadef.idmode) | optional |  |
 | <a id="field-luxir.schemadef.merge_policy"></a>[`merge_policy`](#field-luxir.schemadef.merge_policy) | 6 | [`MergePolicyDef`](#message-luxir.mergepolicydef) | singular | Selects a registered merge policy and its params. The default is "log" with the node's --indexing.merge-factor. A request that supplies an unknown policy or invalid param fails. A mode=set update that omits merge\_policy keeps it without re-checking it. Stored schemas with invalid policies load with a warning and use the default policy. Changes apply to subsequent merge decisions. |
+| <a id="field-luxir.schemadef.append_only"></a>[`append_only`](#field-luxir.schemadef.append_only) | 8 | [`SchemaDef.AppendOnly`](#message-luxir.schemadef.appendonly) | singular | Makes the collection append-only: documents bring no ids and nothing is deleted, so no write ever looks up existing documents. Absent in a SET request keeps the current setting; present with enabled=false clears it. Documents indexed before it was enabled keep their ids. With id\_mode GENERATE the engine still assigns ids, which needs no lookup; id\_mode REQUIRE cannot be combined with it. |
+| <a id="field-luxir.schemadef.segment_overlays"></a>[`segment_overlays`](#field-luxir.schemadef.segment_overlays) | 7 | [`SegmentOverlayDef`](#message-luxir.segmentoverlaydef) | repeated | Per-segment overlays of kinds plugins register (for example term filters). Merges build them for the segments they write; a flushed segment and one written before the overlay was defined have none until a merge rewrites them. Entries are keyed by name: mode=set sets the named overlays and keeps the others, and an entry with an empty kind removes that name. A request that supplies an unknown kind or an invalid param fails. Stored schemas whose kind the binary lacks load with a warning: nothing builds that overlay, and the overlays already built are kept. The next commit drops from the segments the overlays whose definition was removed or changed. |
+
+<a id="message-luxir.schemadef.appendonly"></a>
+
+### luxir.SchemaDef.AppendOnly
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.schemadef.appendonly.enabled"></a>[`enabled`](#field-luxir.schemadef.appendonly.enabled) | 1 | `bool` | singular | true makes the collection append-only; false clears it |
+| <a id="field-luxir.schemadef.appendonly.ids"></a>[`ids`](#field-luxir.schemadef.appendonly.ids) | 2 | [`SchemaDef.AppendOnly.IdPolicy`](#enum-luxir.schemadef.appendonly.idpolicy) | singular | what happens to a document that carries an id |
+
+<a id="message-luxir.schemadef.indexsort"></a>
+
+### luxir.SchemaDef.IndexSort
+
+A merge writes its documents sorted by these keys, first key most significant: postings, columns, stored fields, norms and points all follow the new doc ids, so a merged segment is exactly sorted, and the manifest records that. Ties keep merge source order. A flushed segment keeps arrival order and is recorded as sorted only when that order already satisfies the keys; the writer sorts the others in the background, one segment at a time, when no ordinary merge is about to take them.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.schemadef.indexsort.keys"></a>[`keys`](#field-luxir.schemadef.indexsort.keys) | 1 | [`SchemaDef.IndexSort.Key`](#message-luxir.schemadef.indexsort.key) | repeated | at most 4 |
+
+<a id="message-luxir.schemadef.indexsort.key"></a>
+
+### luxir.SchemaDef.IndexSort.Key
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.schemadef.indexsort.key.field"></a>[`field`](#field-luxir.schemadef.indexsort.key.field) | 1 | `string` | singular | A concrete field or template instance with a column: an int, date, float, double, decimal or boolean field or an indexed string field (ordered by term) for ASC and DESC, a geo\_point field for HILBERT. |
+| <a id="field-luxir.schemadef.indexsort.key.order"></a>[`order`](#field-luxir.schemadef.indexsort.key.order) | 2 | [`SchemaDef.IndexSort.Order`](#enum-luxir.schemadef.indexsort.order) | singular | unset selects ASC |
+| <a id="field-luxir.schemadef.indexsort.key.missing"></a>[`missing`](#field-luxir.schemadef.indexsort.key.missing) | 3 | [`SchemaDef.IndexSort.Missing`](#enum-luxir.schemadef.indexsort.missing) | singular | unset selects LAST |
 
 <a id="message-luxir.schemarequest"></a>
 
@@ -2287,6 +2908,8 @@ Reciprocal Rank Fusion: fused\_score(d) = sum over sources s of weight\_s / (k +
 | <a id="field-luxir.schemarequest.schema"></a>[`schema`](#field-luxir.schemarequest.schema) | 3 | [`SchemaDef`](#message-luxir.schemadef) | singular |  |
 | <a id="field-luxir.schemarequest.wait_for_replicas"></a>[`wait_for_replicas`](#field-luxir.schemarequest.wait_for_replicas) | 5 | [`ReplicaRequirement`](#message-luxir.replicarequirement) | singular | Updates only: as CommitParams.wait\_for\_replicas. |
 | <a id="field-luxir.schemarequest.wait_for_replicas_timeout_ms"></a>[`wait_for_replicas_timeout_ms`](#field-luxir.schemarequest.wait_for_replicas_timeout_ms) | 6 | `uint64` | optional | absent = 30000 |
+| <a id="field-luxir.schemarequest.wait_for_bucket"></a>[`wait_for_bucket`](#field-luxir.schemarequest.wait_for_bucket) | 7 | `bool` | singular | Updates only: as CommitParams.wait\_for\_bucket. |
+| <a id="field-luxir.schemarequest.wait_for_bucket_timeout_ms"></a>[`wait_for_bucket_timeout_ms`](#field-luxir.schemarequest.wait_for_bucket_timeout_ms) | 8 | `uint64` | optional | absent = 30000 |
 
 <a id="message-luxir.schemaresponse"></a>
 
@@ -2299,6 +2922,8 @@ Reciprocal Rank Fusion: fused\_score(d) = sum over sources s of weight\_s / (k +
 | <a id="field-luxir.schemaresponse.commit"></a>[`commit`](#field-luxir.schemaresponse.commit) | 2 | `string` | singular | exact snapshot published by a schema update |
 | <a id="field-luxir.schemaresponse.schema"></a>[`schema`](#field-luxir.schemaresponse.schema) | 1 | [`SchemaDef`](#message-luxir.schemadef) | singular | the resulting schema after the operation |
 | <a id="field-luxir.schemaresponse.replicas"></a>[`replicas`](#field-luxir.schemaresponse.replicas) | 3 | [`ReplicaResult`](#message-luxir.replicaresult) | singular |  |
+| <a id="field-luxir.schemaresponse.warnings"></a>[`warnings`](#field-luxir.schemaresponse.warnings) | 4 | [`Warning`](#message-luxir.warning) | repeated | Settings a schema update dropped without naming them, e.g. "index\_sort\_cleared" when a REPLACE\_ALL omits the current index\_sort. |
+| <a id="field-luxir.schemaresponse.bucket"></a>[`bucket`](#field-luxir.schemaresponse.bucket) | 5 | [`BucketResult`](#message-luxir.bucketresult) | singular |  |
 
 <a id="message-luxir.scrubstats"></a>
 
@@ -2354,6 +2979,7 @@ A named search operation. The name is its key in the enclosing ops map.
 | <a id="field-luxir.searchop.field_facet"></a>[`field_facet`](#field-luxir.searchop.field_facet) | 8 | [`FieldFacet`](#message-luxir.fieldfacet) | oneof [`kind`](#oneof-luxir.searchop.kind) |  |
 | <a id="field-luxir.searchop.range_facet"></a>[`range_facet`](#field-luxir.searchop.range_facet) | 9 | [`RangeFacet`](#message-luxir.rangefacet) | oneof [`kind`](#oneof-luxir.searchop.kind) |  |
 | <a id="field-luxir.searchop.query_facet"></a>[`query_facet`](#field-luxir.searchop.query_facet) | 10 | [`QueryFacet`](#message-luxir.queryfacet) | oneof [`kind`](#oneof-luxir.searchop.kind) |  |
+| <a id="field-luxir.searchop.composite_facet"></a>[`composite_facet`](#field-luxir.searchop.composite_facet) | 11 | [`CompositeFacet`](#message-luxir.compositefacet) | oneof [`kind`](#oneof-luxir.searchop.kind) |  |
 | <a id="field-luxir.searchop.expr_op"></a>[`expr_op`](#field-luxir.searchop.expr_op) | 15 | [`ExprOp`](#message-luxir.exprop) | oneof [`kind`](#oneof-luxir.searchop.kind) |  |
 | <a id="field-luxir.searchop.plugin"></a>[`plugin`](#field-luxir.searchop.plugin) | 16 | [`PluginOp`](#message-luxir.pluginop) | oneof [`kind`](#oneof-luxir.searchop.kind) | an operation registered by a compiled-in plugin |
 | <a id="field-luxir.searchop.domain"></a>[`domain`](#field-luxir.searchop.domain) | 20 | [`Domain`](#message-luxir.domain) | singular | optional override of the incoming document domain |
@@ -2373,7 +2999,7 @@ Top-level search request that can contain multiple search operations.
 | <a id="field-luxir.searchrequest.request_id"></a>[`request_id`](#field-luxir.searchrequest.request_id) | 1 | `string` | singular | Optional opaque identifier, echoed in every response to this request. Use distinct identifiers to correlate requests and responses in a stream. |
 | <a id="field-luxir.searchrequest.collection"></a>[`collection`](#field-luxir.searchrequest.collection) | 2 | `string` | singular | empty selects the default collection, "main" |
 | <a id="field-luxir.searchrequest.ops"></a>[`ops`](#field-luxir.searchrequest.ops) | 3 | map&lt;`string`, [`SearchOp`](#message-luxir.searchop)&gt; | map | Multiple search operations in a single request. |
-| <a id="field-luxir.searchrequest.freshness_ms"></a>[`freshness_ms`](#field-luxir.searchrequest.freshness_ms) | 4 | `uint64` | singular | Index view freshness tolerance in milliseconds. 0 (the default) requires the latest advertised commit: wait for an immediate commit's response, and a freshness\_ms=0 search is guaranteed to see it. A positive value lets the search reuse a reader up to this stale, avoiding reader churn under frequent commits. It is a tolerance, not a latency bound: there is no guaranteed time from ingest to visibility. |
+| <a id="field-luxir.searchrequest.freshness_ms"></a>[`freshness_ms`](#field-luxir.searchrequest.freshness_ms) | 4 | `uint64` | singular | Index view freshness tolerance in milliseconds. 0 (the default) requires the latest advertised commit: wait for an immediate commit's response, and a freshness\_ms=0 search is guaranteed to see it. Commits open their reader before the commit is advertised, so the current reader is normally the latest. A positive value lets the search keep a reader up to this stale when it lags (the collection was idle, or its open at commit failed) instead of reopening it or waiting for another search's reopen. A schema change always requires the new reader. It is a tolerance, not a latency bound: there is no guaranteed time from ingest to visibility. |
 | <a id="field-luxir.searchrequest.time_zone"></a>[`time_zone`](#field-luxir.searchrequest.time_zone) | 5 | `string` | singular | Time zone for date math and date literals without an offset. Empty is UTC; accepts Z, UTC, fixed offsets, or a case-sensitive IANA zone name. |
 | <a id="field-luxir.searchrequest.response_format"></a>[`response_format`](#field-luxir.searchrequest.response_format) | 6 | [`ResponseFormat`](#enum-luxir.responseformat) | singular | HTTP response framing. ENVELOPE (default): one JSON envelope per batch. DOCS: one document per line, with optional \_header\_ metadata records. The HTTP ?format=docs parameter also selects DOCS. gRPC rejects DOCS. See docs/guide/http-api.md for the NDJSON formats. |
 | <a id="field-luxir.searchrequest.profile"></a>[`profile`](#field-luxir.searchrequest.profile) | 7 | `bool` | singular | Return execution details for instrumented operations; see ExecutionProfile. |
@@ -2402,6 +3028,22 @@ Top-level response to a Search request
 | <a id="field-luxir.searchresponse.took_us"></a>[`took_us`](#field-luxir.searchresponse.took_us) | 8 | `uint64` | singular | Server-side wall time in microseconds from receipt of the complete request message until its final response is ready to serialize. Includes parsing, any min\_commit wait, execution, and earlier streamed batches, including any pause while the client reads them. Excludes serializing, queueing, and sending the final response. Final response only. |
 | <a id="field-luxir.searchresponse.more"></a>[`more`](#field-luxir.searchresponse.more) | 15 | `bool` | singular | if true, expect at least one more streaming response to the logical request. |
 
+<a id="message-luxir.segmentoverlaydef"></a>
+
+### luxir.SegmentOverlayDef
+
+One plugin overlay of a collection's segments (SchemaDef.segment\_overlays). What decides an overlay's content is its kind, the kind's version, its fields and its params: changing any of them rebuilds it, reordering fields or params does not. Changing min\_docs rebuilds nothing; renaming defines a new overlay and drops the old one.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.segmentoverlaydef.name"></a>[`name`](#field-luxir.segmentoverlaydef.name) | 1 | `string` | singular | \[a-z0-9\_\]+, unique in the schema |
+| <a id="field-luxir.segmentoverlaydef.kind"></a>[`kind`](#field-luxir.segmentoverlaydef.kind) | 2 | `string` | singular | a kind registered by a plugin |
+| <a id="field-luxir.segmentoverlaydef.fields"></a>[`fields`](#field-luxir.segmentoverlaydef.fields) | 3 | `string` | repeated | The physical fields the overlay covers: exact names, or globs with one '\*'. |
+| <a id="field-luxir.segmentoverlaydef.params"></a>[`params`](#field-luxir.segmentoverlaydef.params) | 4 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map | read by the kind's maker |
+| <a id="field-luxir.segmentoverlaydef.min_docs"></a>[`min_docs`](#field-luxir.segmentoverlaydef.min_docs) | 5 | `int32` | singular | segments with fewer documents get no overlay |
+
 <a id="message-luxir.segmentstats"></a>
 
 ### luxir.SegmentStats
@@ -2427,6 +3069,9 @@ Ids and generations that appear in filenames are reported in their filesystem sp
 | <a id="field-luxir.segmentstats.overlays"></a>[`overlays`](#field-luxir.segmentstats.overlays) | 13 | [`AuxStats`](#message-luxir.auxstats) | repeated |  |
 | <a id="field-luxir.segmentstats.bytes"></a>[`bytes`](#field-luxir.segmentstats.bytes) | 14 | `uint64` | singular |  |
 | <a id="field-luxir.segmentstats.spaces"></a>[`spaces`](#field-luxir.segmentstats.spaces) | 15 | [`RowSpaceStats`](#message-luxir.rowspacestats) | repeated | non-root spaces; bytes already included in the segment |
+| <a id="field-luxir.segmentstats.terminal"></a>[`terminal`](#field-luxir.segmentstats.terminal) | 16 | `bool` | singular | Over half of a merge cap (MergePolicyDef): background merges no longer select it; deletes past deletes\_pct\_allowed rewrite it. |
+| <a id="field-luxir.segmentstats.index_sort"></a>[`index_sort`](#field-luxir.segmentstats.index_sort) | 17 | `string` | singular | The index sort the segment's documents are in, as "field\[:desc\|:hilbert\] \[:missing\_first\]" per key joined by commas; empty when they are in no recorded order (a flushed segment not yet merged or sorted). |
+| <a id="field-luxir.segmentstats.columns"></a>[`columns`](#field-luxir.segmentstats.columns) | 18 | [`ColumnZoneStats`](#message-luxir.columnzonestats) | repeated | Set by StatsRequest.columns, for segments of the current search snapshot. |
 
 <a id="message-luxir.servicestats"></a>
 
@@ -2443,26 +3088,36 @@ Process-wide service counters since start. Counters reset on restart and cache-c
 | <a id="field-luxir.servicestats.source_commit"></a>[`source_commit`](#field-luxir.servicestats.source_commit) | 23 | `string` | singular | The full Git commit the binary was built from, or "unknown". |
 | <a id="field-luxir.servicestats.faiss_simd"></a>[`faiss_simd`](#field-luxir.servicestats.faiss_simd) | 24 | `string` | singular | The SIMD level FAISS selected for this CPU at startup: NONE, AVX2, AVX512, AVX512\_VPOPCNT, AVX512\_SPR, ARM\_NEON or ARM\_SVE. FAISS\_SIMD\_LEVEL overrides it. |
 | <a id="field-luxir.servicestats.blas_core"></a>[`blas_core`](#field-luxir.servicestats.blas_core) | 25 | `string` | singular | The BLAS kernels selected for this CPU at startup: the OpenBLAS core name, or "Accelerate" on macOS. |
+| <a id="field-luxir.servicestats.update_admission"></a>[`update_admission`](#field-luxir.servicestats.update_admission) | 64 | [`UpdateAdmissionStats`](#message-luxir.updateadmissionstats) | singular | Node-wide update admission across both transports. |
 | <a id="field-luxir.servicestats.read_only"></a>[`read_only`](#field-luxir.servicestats.read_only) | 2 | `bool` | singular |  |
-| <a id="field-luxir.servicestats.request_duration_bounds"></a>[`request_duration_bounds`](#field-luxir.servicestats.request_duration_bounds) | 3 | `double` | repeated | Upper bounds, in seconds, of the request, search execution and index batch histograms. |
-| <a id="field-luxir.servicestats.background_duration_bounds"></a>[`background_duration_bounds`](#field-luxir.servicestats.background_duration_bounds) | 4 | `double` | repeated | Upper bounds, in seconds, of the flush, commit, delete pass, merge, vector build and reader refresh histograms. |
+| <a id="field-luxir.servicestats.request_duration_bounds"></a>[`request_duration_bounds`](#field-luxir.servicestats.request_duration_bounds) | 3 | `double` | repeated | Upper bounds, in seconds, of the request, search execution, index batch and queue wait histograms. |
+| <a id="field-luxir.servicestats.background_duration_bounds"></a>[`background_duration_bounds`](#field-luxir.servicestats.background_duration_bounds) | 4 | `double` | repeated | Upper bounds, in seconds, of the flush, commit, merge publication, delete pass, merge, vector build, reader refresh and reader wait histograms. |
 | <a id="field-luxir.servicestats.http"></a>[`http`](#field-luxir.servicestats.http) | 5 | [`TransportStats`](#message-luxir.transportstats) | singular |  |
 | <a id="field-luxir.servicestats.grpc"></a>[`grpc`](#field-luxir.servicestats.grpc) | 6 | [`TransportStats`](#message-luxir.transportstats) | singular |  |
 | <a id="field-luxir.servicestats.search"></a>[`search`](#field-luxir.servicestats.search) | 21 | [`ActivityStats`](#message-luxir.activitystats) | singular | Searches the engine accepted, from submission to the final response. A gRPC Search call can carry many, so this is the per-search view there. |
 | <a id="field-luxir.servicestats.search_execution"></a>[`search_execution`](#field-luxir.servicestats.search_execution) | 7 | [`HistogramStats`](#message-luxir.histogramstats) | singular | Search body execution, excluding scheduler waits and streaming drains. |
+| <a id="field-luxir.servicestats.search_queue_wait"></a>[`search_queue_wait`](#field-luxir.servicestats.search_queue_wait) | 27 | [`HistogramStats`](#message-luxir.histogramstats) | singular | Searches waiting to execute: from submission, or the end of a min\_commit wait, to the start of execution. |
 | <a id="field-luxir.servicestats.search_resource_exhausted"></a>[`search_resource_exhausted`](#field-luxir.servicestats.search_resource_exhausted) | 8 | `uint64` | singular |  |
 | <a id="field-luxir.servicestats.search_warnings"></a>[`search_warnings`](#field-luxir.servicestats.search_warnings) | 9 | `uint64` | singular |  |
+| <a id="field-luxir.servicestats.search_read_rounds"></a>[`search_read_rounds`](#field-luxir.servicestats.search_read_rounds) | 34 | `uint64` | singular | Finished searches' ExecutionProfile read\_\* counts, counted with or without a profile. |
+| <a id="field-luxir.servicestats.search_read_ranges"></a>[`search_read_ranges`](#field-luxir.servicestats.search_read_ranges) | 35 | `uint64` | singular |  |
+| <a id="field-luxir.servicestats.search_read_bytes"></a>[`search_read_bytes`](#field-luxir.servicestats.search_read_bytes) | 36 | `uint64` | singular |  |
+| <a id="field-luxir.servicestats.search_source_requests"></a>[`search_source_requests`](#field-luxir.servicestats.search_source_requests) | 65 | `uint64` | singular | Finished searches' ExecutionProfile source\_\* counts, likewise. |
+| <a id="field-luxir.servicestats.search_source_bytes"></a>[`search_source_bytes`](#field-luxir.servicestats.search_source_bytes) | 66 | `uint64` | singular |  |
 | <a id="field-luxir.servicestats.index_batches"></a>[`index_batches`](#field-luxir.servicestats.index_batches) | 10 | [`ActivityStats`](#message-luxir.activitystats) | singular |  |
+| <a id="field-luxir.servicestats.update_wait"></a>[`update_wait`](#field-luxir.servicestats.update_wait) | 28 | [`HistogramStats`](#message-luxir.histogramstats) | singular | Update messages waiting in a collection's writer, from submission to the start of processing. Commit requests and internal commits are messages too. |
 | <a id="field-luxir.servicestats.documents_accepted"></a>[`documents_accepted`](#field-luxir.servicestats.documents_accepted) | 11 | `uint64` | singular | Accepted into indexing (not durably acknowledged) or rejected/rolled back. |
 | <a id="field-luxir.servicestats.documents_rejected"></a>[`documents_rejected`](#field-luxir.servicestats.documents_rejected) | 12 | `uint64` | singular |  |
 | <a id="field-luxir.servicestats.delete_ids_accepted"></a>[`delete_ids_accepted`](#field-luxir.servicestats.delete_ids_accepted) | 13 | `uint64` | singular |  |
 | <a id="field-luxir.servicestats.document_errors"></a>[`document_errors`](#field-luxir.servicestats.document_errors) | 19 | map&lt;`string`, `uint64`&gt; | map | Documents rejected with an error of their own, keyed by error kind. The rest of documents\_rejected were rolled back with a failed batch. |
 | <a id="field-luxir.servicestats.flush"></a>[`flush`](#field-luxir.servicestats.flush) | 14 | [`ActivityStats`](#message-luxir.activitystats) | singular |  |
-| <a id="field-luxir.servicestats.commit"></a>[`commit`](#field-luxir.servicestats.commit) | 15 | [`ActivityStats`](#message-luxir.activitystats) | singular |  |
+| <a id="field-luxir.servicestats.commit"></a>[`commit`](#field-luxir.servicestats.commit) | 15 | [`ActivityStats`](#message-luxir.activitystats) | singular | Whole commits: client, deferred and merge-triggered. A merge layout's publication counts under merge\_publish. |
+| <a id="field-luxir.servicestats.merge_publish"></a>[`merge_publish`](#field-luxir.servicestats.merge_publish) | 29 | [`ActivityStats`](#message-luxir.activitystats) | singular |  |
 | <a id="field-luxir.servicestats.delete_pass"></a>[`delete_pass`](#field-luxir.servicestats.delete_pass) | 22 | [`ActivityStats`](#message-luxir.activitystats) | singular | Delete passes, which apply deletes between commits without flushing, syncing or publishing. |
 | <a id="field-luxir.servicestats.merge"></a>[`merge`](#field-luxir.servicestats.merge) | 16 | [`ActivityStats`](#message-luxir.activitystats) | singular |  |
 | <a id="field-luxir.servicestats.vector_build"></a>[`vector_build`](#field-luxir.servicestats.vector_build) | 17 | [`ActivityStats`](#message-luxir.activitystats) | singular |  |
-| <a id="field-luxir.servicestats.reader_refresh"></a>[`reader_refresh`](#field-luxir.servicestats.reader_refresh) | 18 | [`ActivityStats`](#message-luxir.activitystats) | singular |  |
+| <a id="field-luxir.servicestats.reader_refresh"></a>[`reader_refresh`](#field-luxir.servicestats.reader_refresh) | 18 | [`ActivityStats`](#message-luxir.activitystats) | singular | Reader opens: on publication (commits, schema updates, replicated snapshots) and, when that open was skipped or failed, by a search. |
+| <a id="field-luxir.servicestats.reader_wait"></a>[`reader_wait`](#field-luxir.servicestats.reader_wait) | 90 | [`ActivityStats`](#message-luxir.activitystats) | singular | Searches that waited for another thread's reader open because the published reader did not satisfy their freshness\_ms or min\_commit. |
 | <a id="field-luxir.servicestats.control_threads"></a>[`control_threads`](#field-luxir.servicestats.control_threads) | 60 | `uint64` | singular | The control executor (server.control\_threads): administration, schema changes, collection lifecycle, replication transfers and timers, and detailed stats. |
 | <a id="field-luxir.servicestats.control_busy"></a>[`control_busy`](#field-luxir.servicestats.control_busy) | 61 | `uint64` | singular | tasks running now |
 | <a id="field-luxir.servicestats.control_queued"></a>[`control_queued`](#field-luxir.servicestats.control_queued) | 62 | `uint64` | singular | tasks waiting for a thread |
@@ -2500,17 +3155,18 @@ Process-wide service counters since start. Counters reset on restart and cache-c
 
 ### luxir.SimpleQuery
 
-Forgiving end-user query for raw search-box input. Malformed query text degrades to a valid query. Reported degradations appear in SearchResponse.warnings.<br><br>Syntax: bare words (searched across \`fields\`), + (the NEXT clause is required; needs a preceding clause to combine with, so a leading + is inert), -word (must not; under the default OR this is its own all-except-word clause - restrictive negation needs operator AND), a \| b (or), "a phrase", (grouping), trailing \* (prefix), word~N (fuzzy; bare ~ = auto edits), \\ escapes the next character, and field:value / field:"a phrase" fielded terms. A colon token whose field name is not queryable degrades to literal text against \`fields\`.
+Forgiving end-user query for raw search-box input. Malformed query text degrades to a valid query. Reported degradations appear in SearchResponse.warnings.<br><br>Syntax: bare words (searched across \`fields\`), +a (required, under the default OR too: +a b needs a, and b adds to the score), -a (excluded from the whole, under OR too: a -b needs a and not b; exclusions alone find everything else), a \| b (either one; it binds tighter than the space, so under AND a \| b c is (a or b) and c), "a phrase", (grouping), trailing \* (prefix), word~N (fuzzy; bare ~ = auto edits), \\ makes the next character text, and field:value / field:"a phrase" fielded terms. field:(a b) searches a group in the field, except for clauses in it with a field name of their own; a sign before the name is for the whole group. A colon token whose field name is not queryable, or whose value the field cannot read, degrades to literal text against \`fields\`. A value in field:(...) that the field cannot read is searched as if it stood outside that group.
 
 [Source](../../protos/luxir_types.proto)
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
 | <a id="field-luxir.simplequery.q"></a>[`q`](#field-luxir.simplequery.q) | 1 | `string` | singular | the raw user input |
-| <a id="field-luxir.simplequery.fields"></a>[`fields`](#field-luxir.simplequery.fields) | 2 | `string` | repeated | The fields unfielded (bare) terms search; scores sum across fields. Required and non-empty. Invalid request parameters can cause errors even though malformed q text is tolerated. |
+| <a id="field-luxir.simplequery.fields"></a>[`fields`](#field-luxir.simplequery.fields) | 2 | [`WeightedField`](#message-luxir.weightedfield) | repeated | The fields unfielded (bare) terms search; scores sum across fields, each multiplied by its field's weight. A field typed as field:value has weight 1. Duplicate physical targets keep the first place and the largest weight. Required and non-empty, without patterns. Invalid request parameters can cause errors even though malformed q text is tolerated. |
 | <a id="field-luxir.simplequery.operator"></a>[`operator`](#field-luxir.simplequery.operator) | 3 | [`Match.Operator`](#enum-luxir.match.operator) | singular | How adjacent clauses combine. Unset = OR (any clause may match). |
 | <a id="field-luxir.simplequery.min_match"></a>[`min_match`](#field-luxir.simplequery.min_match) | 4 | `int32` | singular | Minimum number of top-level optional clauses that must match (mirrors BooleanQuery.min\_match). Silently inapplicable when the parsed top level cannot honor it (a single clause, required clauses from + or the AND operator). |
-| <a id="field-luxir.simplequery.allowed_fields"></a>[`allowed_fields`](#field-luxir.simplequery.allowed_fields) | 5 | `string` | repeated | Narrows which field names the field:value syntax may reach. Empty = every queryable schema field. It can only narrow that set - listing a name the schema cannot query does not make it work. A field: token outside the allowed set is literal text, never an error. |
+| <a id="field-luxir.simplequery.qualifiers"></a>[`qualifiers`](#field-luxir.simplequery.qualifiers) | 5 | map&lt;`string`, [`Qualifier`](#message-luxir.qualifier)&gt; | map | The names that name:value syntax may use. Empty = none: every other name is literal text, never an error.<br><br>An entry without fields stands for the schema's field with that name, typed as it is written here. The name can be a pattern, in which '\*' matches any characters: "\*" is every queryable field, "\*\_attr" those with that ending. As in other field patterns, names that begin with '\_' and \_\_self are left out, and variants need a pattern with "\_\_". The typed name is compared with the pattern and then looked up, so the field need not exist yet. A flattened field includes its key paths, and a key path only itself. A name that the schema cannot query is no error and stays text when it is typed.<br><br>An entry with fields is a name of the request's own. It can be typed in capital or small ASCII letters, and two must not differ only in that. It must not be empty, start with '+', '-' or '\|', or contain a space, '\*', ':', '"', '(', ')' or '\\'. Its fields are checked with the request, whether q uses it or not.<br><br>For a name with several entries, one of the request's own comes first, then the name itself, then the longest pattern, and of equally long ones the first in byte order.<br><br>In JSON a list of names is short for entries without settings: \["title\_t", "\*\_attr"\] is {"title\_t": {}, "\*\_attr": {}}. An expression takes only such a list. |
+| <a id="field-luxir.simplequery.analyzer"></a>[`analyzer`](#field-luxir.simplequery.analyzer) | 6 | `string` | singular | Analyzes clauses on TEXT fields with this named analyzer instead of each field's; the same names as Match.analyzer. Clauses on other field types are unaffected. Prefix and fuzzy terms keep the field's normalization. |
 
 <a id="message-luxir.snapshotfreshnessstats"></a>
 
@@ -2543,7 +3199,79 @@ Shared stores only: how recently this node confirmed the selected snapshot.
 |---|---|---|---|---|
 | <a id="field-luxir.sortspec.expr"></a>[`expr`](#field-luxir.sortspec.expr) | 1 | `string` | singular |  |
 | <a id="field-luxir.sortspec.vars"></a>[`vars`](#field-luxir.sortspec.vars) | 2 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map |  |
+| <a id="field-luxir.sortspec.missing"></a>[`missing`](#field-luxir.sortspec.missing) | 3 | [`Val`](#message-luxir.val) | singular | Where documents without a sort value go: "\_last" (the default) or "\_first" under either direction, or a literal of the sort value's type (a number, a DATE string or epoch millis, or a string for STRING/ID fields) that such documents sort as. |
 | <a id="field-luxir.sortspec.dir"></a>[`dir`](#field-luxir.sortspec.dir) | 10 | [`SortSpec.SortDir`](#enum-luxir.sortspec.sortdir) | singular |  |
+| <a id="field-luxir.sortspec.mode"></a>[`mode`](#field-luxir.sortspec.mode) | 11 | [`SortSpec.SortMode`](#enum-luxir.sortspec.sortmode) | singular | value picked from a multi-valued field; unset is min asc, max desc |
+
+<a id="message-luxir.sourcenormalization"></a>
+
+### luxir.SourceNormalization
+
+One source's normalization in LinearFusion.per\_source; the fields mean what the LinearFusion fields of the same names mean.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.sourcenormalization.normalization"></a>[`normalization`](#field-luxir.sourcenormalization.normalization) | 1 | [`LinearFusion.Normalization`](#enum-luxir.linearfusion.normalization) | singular | unset selects MIN\_MAX |
+| <a id="field-luxir.sourcenormalization.min"></a>[`min`](#field-luxir.sourcenormalization.min) | 2 | `double` | optional | FIXED lower bound |
+| <a id="field-luxir.sourcenormalization.max"></a>[`max`](#field-luxir.sourcenormalization.max) | 3 | `double` | optional | FIXED upper bound |
+| <a id="field-luxir.sourcenormalization.scale"></a>[`scale`](#field-luxir.sourcenormalization.scale) | 4 | `double` | optional | SIGMOID: finite and &gt; 0; unset selects 1 |
+| <a id="field-luxir.sourcenormalization.midpoint"></a>[`midpoint`](#field-luxir.sourcenormalization.midpoint) | 5 | `double` | optional | SIGMOID: finite; unset selects 0 |
+
+<a id="message-luxir.sparsequery"></a>
+
+### luxir.SparseQuery
+
+Dot product over a sparse\_vector field. Supply either a nonempty query map or nonempty parallel arrays. Weights are finite and nonnegative. Dimensions must be unique, including dimensions with zero weight.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.sparsequery.field"></a>[`field`](#field-luxir.sparsequery.field) | 1 | `string` | singular | The sparse\_vector field to search. |
+| <a id="field-luxir.sparsequery.query"></a>[`query`](#field-luxir.sparsequery.query) | 2 | map&lt;`string`, `float`&gt; | map | Dimension names and their query weights. |
+| <a id="field-luxir.sparsequery.indices"></a>[`indices`](#field-luxir.sparsequery.indices) | 3 | `uint32` | repeated | Dimension ids, equivalent to their shortest decimal names. |
+| <a id="field-luxir.sparsequery.values"></a>[`values`](#field-luxir.sparsequery.values) | 4 | `float` | repeated | Query weights in the same order as indices. |
+
+<a id="message-luxir.splitcollectionpart"></a>
+
+### luxir.SplitCollectionPart
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.splitcollectionpart.name"></a>[`name`](#field-luxir.splitcollectionpart.name) | 1 | `string` | singular |  |
+| <a id="field-luxir.splitcollectionpart.docs"></a>[`docs`](#field-luxir.splitcollectionpart.docs) | 2 | `uint64` | singular | live documents |
+| <a id="field-luxir.splitcollectionpart.segments"></a>[`segments`](#field-luxir.splitcollectionpart.segments) | 3 | `uint32` | singular |  |
+
+<a id="message-luxir.splitcollectionrequest"></a>
+
+### luxir.SplitCollectionRequest
+
+Divides a collection's committed documents among new collections of its tenant. The source commits first and is not changed; updates it accepts later are in no part. Segment files are linked rather than copied, so a part has the source's schema and update versions. Either every part is created or none is.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.splitcollectionrequest.from"></a>[`from`](#field-luxir.splitcollectionrequest.from) | 1 | `string` | singular |  |
+| <a id="field-luxir.splitcollectionrequest.to"></a>[`to`](#field-luxir.splitcollectionrequest.to) | 2 | `string` | repeated | part names, each free; or |
+| <a id="field-luxir.splitcollectionrequest.parts"></a>[`parts`](#field-luxir.splitcollectionrequest.parts) | 3 | `uint32` | singular | with no \`to\`: this many parts named &lt;from&gt;\_0, &lt;from&gt;\_1, ... |
+| <a id="field-luxir.splitcollectionrequest.tenant"></a>[`tenant`](#field-luxir.splitcollectionrequest.tenant) | 4 | `string` | singular |  |
+| <a id="field-luxir.splitcollectionrequest.key"></a>[`key`](#field-luxir.splitcollectionrequest.key) | 5 | `string` | singular | Empty: each part receives whole segments, balanced by live documents. Otherwise the id or a string field: a document goes to part xxh3\_64(value, seed 1) % parts, by its least value if it has several, and to the first part if it has none. Route later updates the same way. |
+
+<a id="message-luxir.splitcollectionresponse"></a>
+
+### luxir.SplitCollectionResponse
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.splitcollectionresponse.from"></a>[`from`](#field-luxir.splitcollectionresponse.from) | 1 | `string` | singular |  |
+| <a id="field-luxir.splitcollectionresponse.parts"></a>[`parts`](#field-luxir.splitcollectionresponse.parts) | 2 | [`SplitCollectionPart`](#message-luxir.splitcollectionpart) | repeated |  |
 
 <a id="message-luxir.statsrequest"></a>
 
@@ -2562,6 +3290,8 @@ Which statistics to gather. The node scope (no collection, no tenant) always ret
 | <a id="field-luxir.statsrequest.files"></a>[`files`](#field-luxir.statsrequest.files) | 6 | `bool` | singular | Also list index directories, filling the \`bytes\` totals, segment bytes and aux index bytes. Implies \`collections\` at node scope. |
 | <a id="field-luxir.statsrequest.system"></a>[`system`](#field-luxir.statsrequest.system) | 7 | `bool` | singular | Node scope only: this process, the data directory's filesystem and the process's cgroup v2, read from procfs and cgroupfs (Linux only). |
 | <a id="field-luxir.statsrequest.host"></a>[`host`](#field-luxir.statsrequest.host) | 8 | `bool` | singular | Node scope only: host-wide CPU, memory, network, TCP, disk and pressure statistics from procfs (Linux only), which node\_exporter also reports. Inside a container most of them describe the host, not the container. |
+| <a id="field-luxir.statsrequest.field_bytes"></a>[`field_bytes`](#field-luxir.statsrequest.field_bytes) | 14 | `bool` | singular | Add per-field storage accounting (IndexStats.field\_bytes) for the segments of the current search snapshot. Reads every segment's field records; reads no data. Implies \`files\` (ANN overlay files are charged to their fields). |
+| <a id="field-luxir.statsrequest.columns"></a>[`columns`](#field-luxir.statsrequest.columns) | 15 | `bool` | singular | Add per-segment column zone statistics (SegmentStats.columns); implies segments. Reads the index (block descriptors and zones) of every INT and DATE column in the current search snapshot, so it costs O(blocks) per column but reads no values. |
 
 <a id="message-luxir.statsresponse"></a>
 
@@ -2580,6 +3310,18 @@ Which statistics to gather. The node scope (no collection, no tenant) always ret
 | <a id="field-luxir.statsresponse.host"></a>[`host`](#field-luxir.statsresponse.host) | 15 | [`HostStats`](#message-luxir.hoststats) | singular | Set by StatsRequest.host. |
 | <a id="field-luxir.statsresponse.duration_seconds"></a>[`duration_seconds`](#field-luxir.statsresponse.duration_seconds) | 13 | `double` | singular | Time spent gathering this response, excluding serialization. |
 | <a id="field-luxir.statsresponse.scrub"></a>[`scrub`](#field-luxir.statsresponse.scrub) | 14 | [`ScrubStats`](#message-luxir.scrubstats) | singular | Node-wide checksum scrub counters; set when store.scrub-interval-s is. |
+| <a id="field-luxir.statsresponse.bucket_sync"></a>[`bucket_sync`](#field-luxir.statsresponse.bucket_sync) | 16 | [`BucketSyncStatus`](#message-luxir.bucketsyncstatus) | singular |  |
+| <a id="field-luxir.statsresponse.bucket_cleanup"></a>[`bucket_cleanup`](#field-luxir.statsresponse.bucket_cleanup) | 17 | [`BucketCleanupStatus`](#message-luxir.bucketcleanupstatus) | singular |  |
+| <a id="field-luxir.statsresponse.object_retirement_dropped"></a>[`object_retirement_dropped`](#field-luxir.statsresponse.object_retirement_dropped) | 18 | `uint64` | optional | Node-wide dropped retirement hints on a direct bucket writer. |
+| <a id="field-luxir.statsresponse.object_upload_tail_bytes"></a>[`object_upload_tail_bytes`](#field-luxir.statsresponse.object_upload_tail_bytes) | 19 | `uint64` | optional | Current and peak retained upload buffer capacity on a direct bucket writer. |
+| <a id="field-luxir.statsresponse.object_upload_peak_tail_bytes"></a>[`object_upload_peak_tail_bytes`](#field-luxir.statsresponse.object_upload_peak_tail_bytes) | 20 | `uint64` | optional |  |
+| <a id="field-luxir.statsresponse.object_upload_flight_bytes"></a>[`object_upload_flight_bytes`](#field-luxir.statsresponse.object_upload_flight_bytes) | 21 | `uint64` | optional | Current and peak upload capacity charged through transfers and retries. |
+| <a id="field-luxir.statsresponse.object_upload_peak_flight_bytes"></a>[`object_upload_peak_flight_bytes`](#field-luxir.statsresponse.object_upload_peak_flight_bytes) | 22 | `uint64` | optional |  |
+| <a id="field-luxir.statsresponse.object_merge_stage"></a>[`object_merge_stage`](#field-luxir.statsresponse.object_merge_stage) | 23 | [`ObjectMergeStageStats`](#message-luxir.objectmergestagestats) | singular |  |
+| <a id="field-luxir.statsresponse.s3"></a>[`s3`](#field-luxir.statsresponse.s3) | 24 | [`S3ClientStats`](#message-luxir.s3clientstats) | singular | Node scope only, while an S3 client is open. |
+| <a id="field-luxir.statsresponse.object_retirement_pending"></a>[`object_retirement_pending`](#field-luxir.statsresponse.object_retirement_pending) | 25 | `uint64` | optional | Node-wide queued, held and in-flight file retirements on a direct bucket writer. |
+| <a id="field-luxir.statsresponse.object_retirement_retrying"></a>[`object_retirement_retrying`](#field-luxir.statsresponse.object_retirement_retrying) | 26 | `uint64` | optional | File retirements on the two retry lists, a subset of object\_retirement\_pending. |
+| <a id="field-luxir.statsresponse.unclean_exit"></a>[`unclean_exit`](#field-luxir.statsresponse.unclean_exit) | 30 | [`UncleanExitStats`](#message-luxir.uncleanexitstats) | singular | Node scope only. Set when the previous process on this data directory did not shut down cleanly, until a later start follows a clean shutdown. |
 
 <a id="message-luxir.statstotals"></a>
 
@@ -2598,7 +3340,7 @@ Rolled-up counts. Only the fields meaningful at a given level are set, so "colle
 | <a id="field-luxir.statstotals.max_docs"></a>[`max_docs`](#field-luxir.statstotals.max_docs) | 5 | `uint64` | singular |  |
 | <a id="field-luxir.statstotals.live_docs"></a>[`live_docs`](#field-luxir.statstotals.live_docs) | 6 | `uint64` | singular |  |
 | <a id="field-luxir.statstotals.deleted_docs"></a>[`deleted_docs`](#field-luxir.statstotals.deleted_docs) | 7 | `uint64` | singular |  |
-| <a id="field-luxir.statstotals.bytes"></a>[`bytes`](#field-luxir.statstotals.bytes) | 8 | `uint64` | optional | On-disk bytes from a directory listing, present only with StatsRequest.files: the whole index directory, including metadata and in-flight files. Compare committed\_bytes. |
+| <a id="field-luxir.statstotals.bytes"></a>[`bytes`](#field-luxir.statstotals.bytes) | 8 | `uint64` | optional | On-disk bytes from a directory listing, present only with StatsRequest.files: the whole index directory, including metadata and finished files not yet published. Compare committed\_bytes. |
 | <a id="field-luxir.statstotals.committed_bytes"></a>[`committed_bytes`](#field-luxir.statstotals.committed_bytes) | 9 | `uint64` | singular | Bytes referenced by the current published snapshot, summed from its file descriptors without touching the filesystem. Excludes in-flight and pin-retained files, so it is normally below \`bytes\`. |
 
 <a id="message-luxir.storageramstats"></a>
@@ -2697,7 +3439,7 @@ TCP counters for this network namespace (/proc/net/snmp).
 
 ### luxir.TermFilter
 
-Restricts which terms of a STRING or ID field can become ordinary buckets of a FieldFacet. Every set condition must hold (AND). Counts are exact: the filter chooses buckets after counting and never narrows the query domain, so it is not the same as adding a filter to the search. Terms are tested as indexed: prefix, regex, include, and exclude values are normalized the way the field normalizes query text, and ID fields use them verbatim.
+Restricts which terms of a STRING or ID field can become ordinary buckets of a FieldFacet. Every set condition must hold (AND). Counts are exact: the filter chooses buckets after counting and never narrows the query domain, so it is not the same as adding a filter to the search. Terms are tested as indexed: prefix, regex, include, and exclude values are normalized the way the field normalizes query text, and ID fields use them verbatim. INT/DATE/FLOAT/DOUBLE fields accept only include and exclude. include and exclude take a scalar or an array, coerced as FieldFacet.selected values (a number for a numeric field, a date string or number for a DATE field).
 
 [Source](../../protos/luxir_types.proto)
 
@@ -2706,8 +3448,8 @@ Restricts which terms of a STRING or ID field can become ordinary buckets of a F
 | <a id="field-luxir.termfilter.prefix"></a>[`prefix`](#field-luxir.termfilter.prefix) | 1 | `string` | singular | Keeps terms starting with this prefix. Empty = unset. |
 | <a id="field-luxir.termfilter.regex"></a>[`regex`](#field-luxir.termfilter.regex) | 2 | `string` | singular | Keeps terms matching this regular expression in full, with RegexQuery syntax. Empty = unset. |
 | <a id="field-luxir.termfilter.exclude_regex"></a>[`exclude_regex`](#field-luxir.termfilter.exclude_regex) | 3 | `string` | singular | Drops terms matching this regular expression in full. Empty = unset. |
-| <a id="field-luxir.termfilter.include"></a>[`include`](#field-luxir.termfilter.include) | 4 | `string` | repeated | Keeps only these exact terms. An empty list is unset, so it cannot be used to match nothing. |
-| <a id="field-luxir.termfilter.exclude"></a>[`exclude`](#field-luxir.termfilter.exclude) | 5 | `string` | repeated | Drops these exact terms. |
+| <a id="field-luxir.termfilter.include"></a>[`include`](#field-luxir.termfilter.include) | 4 | [`Val`](#message-luxir.val) | singular | Keeps only these exact values. An empty array is unset, so it cannot be used to match nothing. Null is an error. |
+| <a id="field-luxir.termfilter.exclude"></a>[`exclude`](#field-luxir.termfilter.exclude) | 5 | [`Val`](#message-luxir.val) | singular | Drops these exact values. Null is an error. |
 | <a id="field-luxir.termfilter.partition"></a>[`partition`](#field-luxir.termfilter.partition) | 6 | `uint32` | singular | Keeps terms whose stable hash (64-bit FNV-1a of the indexed term bytes) modulo num\_partitions equals partition, so num\_partitions requests with partition 0..num\_partitions-1 together return every term once. Unset when num\_partitions is 0; otherwise partition must be below num\_partitions. |
 | <a id="field-luxir.termfilter.num_partitions"></a>[`num_partitions`](#field-luxir.termfilter.num_partitions) | 7 | `uint32` | singular |  |
 
@@ -2749,6 +3491,8 @@ Restricts which terms of a STRING or ID field can become ordinary buckets of a F
 | <a id="field-luxir.topdocs.collapse"></a>[`collapse`](#field-luxir.topdocs.collapse) | 11 | [`Collapse`](#message-luxir.collapse) | singular | limit, offset and found count groups; found\_docs counts eligible documents. |
 | <a id="field-luxir.topdocs.min_score"></a>[`min_score`](#field-luxir.topdocs.min_score) | 14 | `float` | optional | Minimum score cut-off. When set, documents whose query score is below this value do not match: they are excluded from the returned documents, from the match count, and from the domain of ops (facets and metrics). The score compared is the query's own relevance score (filters do not score), computed even when the request sorts by fields or does not return scores. Must be finite. As a Fusion source, the cut-off applies to that source's ranked list. |
 | <a id="field-luxir.topdocs.ops"></a>[`ops`](#field-luxir.topdocs.ops) | 15 | map&lt;`string`, [`SearchOp`](#message-luxir.searchop)&gt; | map | sub-facets or search operations performed over docs that match this query. |
+| <a id="field-luxir.topdocs.matched_queries"></a>[`matched_queries`](#field-luxir.topdocs.matched_queries) | 16 | [`MatchedQueries`](#message-luxir.matchedqueries) | singular | If present, return for each document the pseudo-field \_matched\_queries\_ naming the clauses of query and filter that the document matches. |
+| <a id="field-luxir.topdocs.highlight"></a>[`highlight`](#field-luxir.topdocs.highlight) | 27 | [`Highlight`](#message-luxir.highlight) | singular | Return snippets of stored text in the \_highlight\_ column. |
 
 <a id="message-luxir.transportstats"></a>
 
@@ -2767,6 +3511,54 @@ Request traffic on one transport. Replication routes are not counted.
 | <a id="field-luxir.transportstats.stream_pauses"></a>[`stream_pauses`](#field-luxir.transportstats.stream_pauses) | 5 | `uint64` | singular | response producers paused by flow control |
 | <a id="field-luxir.transportstats.connections"></a>[`connections`](#field-luxir.transportstats.connections) | 6 | `uint64` | singular | HTTP only: live sessions, including idle keep-alive |
 | <a id="field-luxir.transportstats.io_threads"></a>[`io_threads`](#field-luxir.transportstats.io_threads) | 7 | `int64` | singular | HTTP only: running connection shard threads |
+| <a id="field-luxir.transportstats.rejected_connections"></a>[`rejected_connections`](#field-luxir.transportstats.rejected_connections) | 8 | `uint64` | singular | HTTP only: connections closed on accept past server.http.max-connections. |
+| <a id="field-luxir.transportstats.accept_errors"></a>[`accept_errors`](#field-luxir.transportstats.accept_errors) | 9 | `uint64` | singular | HTTP only: failed accepts (such as EMFILE), each retried after a backoff. |
+| <a id="field-luxir.transportstats.header_timeouts"></a>[`header_timeouts`](#field-luxir.transportstats.header_timeouts) | 10 | `uint64` | singular | HTTP only: connections closed waiting on the client for request headers (or a new connection's first bytes), a request body, or the next request. |
+| <a id="field-luxir.transportstats.body_timeouts"></a>[`body_timeouts`](#field-luxir.transportstats.body_timeouts) | 11 | `uint64` | singular |  |
+| <a id="field-luxir.transportstats.idle_timeouts"></a>[`idle_timeouts`](#field-luxir.transportstats.idle_timeouts) | 12 | `uint64` | singular |  |
+| <a id="field-luxir.transportstats.buffered_body_bytes"></a>[`buffered_body_bytes`](#field-luxir.transportstats.buffered_body_bytes) | 13 | `uint64` | singular | HTTP only: bytes reserved by buffered request bodies being read or served. |
+| <a id="field-luxir.transportstats.buffered_body_rejections"></a>[`buffered_body_rejections`](#field-luxir.transportstats.buffered_body_rejections) | 14 | `uint64` | singular | HTTP only: requests refused with 503 at server.http.max-buffered-body-bytes. |
+
+<a id="message-luxir.uncleanexitstats"></a>
+
+### luxir.UncleanExitStats
+
+The previous process on this data directory did not shut down cleanly. Read from the request table it kept in a file in the data directory, which survives SIGKILL; see the operations guide, "Post-mortem".
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.uncleanexitstats.cause"></a>[`cause`](#field-luxir.uncleanexitstats.cause) | 1 | `string` | singular | signal, uncaught\_exception, oom\_kill (the cgroup's oom\_kill counter rose), memory\_limit (memory was within 10% of the limit at the last sample), or unknown (killed without a report). |
+| <a id="field-luxir.uncleanexitstats.detail"></a>[`detail`](#field-luxir.uncleanexitstats.detail) | 2 | `string` | singular |  |
+| <a id="field-luxir.uncleanexitstats.pid"></a>[`pid`](#field-luxir.uncleanexitstats.pid) | 3 | `uint32` | singular |  |
+| <a id="field-luxir.uncleanexitstats.version"></a>[`version`](#field-luxir.uncleanexitstats.version) | 4 | `string` | singular |  |
+| <a id="field-luxir.uncleanexitstats.started"></a>[`started`](#field-luxir.uncleanexitstats.started) | 5 | `uint64` | singular | Unix milliseconds |
+| <a id="field-luxir.uncleanexitstats.last_sample"></a>[`last_sample`](#field-luxir.uncleanexitstats.last_sample) | 6 | `uint64` | singular | Unix milliseconds of the last memory sample; 0 if none |
+| <a id="field-luxir.uncleanexitstats.resident_bytes"></a>[`resident_bytes`](#field-luxir.uncleanexitstats.resident_bytes) | 7 | `uint64` | singular | at the last sample |
+| <a id="field-luxir.uncleanexitstats.resident_peak_bytes"></a>[`resident_peak_bytes`](#field-luxir.uncleanexitstats.resident_peak_bytes) | 8 | `uint64` | singular |  |
+| <a id="field-luxir.uncleanexitstats.cgroup_bytes"></a>[`cgroup_bytes`](#field-luxir.uncleanexitstats.cgroup_bytes) | 9 | `int64` | singular | -1 when unknown |
+| <a id="field-luxir.uncleanexitstats.cgroup_max_bytes"></a>[`cgroup_max_bytes`](#field-luxir.uncleanexitstats.cgroup_max_bytes) | 10 | `int64` | singular | -1 when unknown or unlimited |
+| <a id="field-luxir.uncleanexitstats.detected"></a>[`detected`](#field-luxir.uncleanexitstats.detected) | 11 | `uint64` | singular | Unix milliseconds this process found the record |
+| <a id="field-luxir.uncleanexitstats.untracked"></a>[`untracked`](#field-luxir.uncleanexitstats.untracked) | 12 | `uint64` | singular | Requests that were running past a full table, not listed below. |
+| <a id="field-luxir.uncleanexitstats.requests"></a>[`requests`](#field-luxir.uncleanexitstats.requests) | 13 | [`InflightRequestStats`](#message-luxir.inflightrequeststats) | repeated |  |
+
+<a id="message-luxir.updateadmissionstats"></a>
+
+### luxir.UpdateAdmissionStats
+
+Updates admitted and not yet complete, against indexing.max-inflight-updates and indexing.max-inflight-update-bytes. Past either limit a unary gRPC Update fails with RESOURCE\_EXHAUSTED, a buffered HTTP update gets 429, and streams (gRPC UpdateStream, NDJSON) stop reading until there is room.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.updateadmissionstats.in_flight"></a>[`in_flight`](#field-luxir.updateadmissionstats.in_flight) | 1 | `int64` | singular | updates admitted and not yet complete |
+| <a id="field-luxir.updateadmissionstats.in_flight_bytes"></a>[`in_flight_bytes`](#field-luxir.updateadmissionstats.in_flight_bytes) | 2 | `int64` | singular | their raw request bytes |
+| <a id="field-luxir.updateadmissionstats.max_in_flight"></a>[`max_in_flight`](#field-luxir.updateadmissionstats.max_in_flight) | 3 | `int64` | singular | zero is unlimited |
+| <a id="field-luxir.updateadmissionstats.max_bytes"></a>[`max_bytes`](#field-luxir.updateadmissionstats.max_bytes) | 4 | `int64` | singular | zero is unlimited |
+| <a id="field-luxir.updateadmissionstats.rejected"></a>[`rejected`](#field-luxir.updateadmissionstats.rejected) | 5 | `uint64` | singular | unary gRPC and buffered HTTP updates refused |
+| <a id="field-luxir.updateadmissionstats.paused"></a>[`paused`](#field-luxir.updateadmissionstats.paused) | 6 | `uint64` | singular | times a stream stopped reading for want of room |
 
 <a id="message-luxir.updaterequest"></a>
 
@@ -2782,7 +3574,6 @@ Index or delete documents, with an optional commit.
 | <a id="field-luxir.updaterequest.collection"></a>[`collection`](#field-luxir.updaterequest.collection) | 3 | `string` | singular | empty selects the default collection, "main" |
 | <a id="field-luxir.updaterequest.docs"></a>[`docs`](#field-luxir.updaterequest.docs) | 4 | [`Map`](#message-luxir.map) | repeated | Documents to index. Input fields named \_version\_ after field mapping are rejected with a document error: the field is assigned by the engine and optimistic concurrency is not supported. |
 | <a id="field-luxir.updaterequest.delete_ids"></a>[`delete_ids`](#field-luxir.updaterequest.delete_ids) | 6 | `string` | repeated | Document IDs to delete. Deletes never fail per-id; deleting a nonexistent id is a no-op. |
-| <a id="field-luxir.updaterequest.allow_dups"></a>[`allow_dups`](#field-luxir.updaterequest.allow_dups) | 7 | `bool` | singular | Skip overwrite/dedupe for faster indexing when incoming IDs are known to be unique and do not already exist in the collection. Default (false) overwrites any existing document with the same ID. |
 | <a id="field-luxir.updaterequest.all_or_none"></a>[`all_or_none`](#field-luxir.updaterequest.all_or_none) | 8 | `bool` | singular | If true, all documents in this request must be successfully indexed or none will be. Processing stops at the first failing document: documents already indexed by this request are rolled back, queued delete\_ids from this request are rolled back, and later documents are not attempted (and not listed in errors). Atomicity is per-request; it does not span multiple requests in a stream. |
 | <a id="field-luxir.updaterequest.return_ids"></a>[`return_ids`](#field-luxir.updaterequest.return_ids) | 9 | `bool` | singular | If true, return the ids of indexed documents in the response. |
 | <a id="field-luxir.updaterequest.commit"></a>[`commit`](#field-luxir.updaterequest.commit) | 10 | [`CommitParams`](#message-luxir.commitparams) | singular | Commit parameters. If present, this request will commit; if absent, no commit is performed. |
@@ -2790,6 +3581,7 @@ Index or delete documents, with an optional commit.
 | <a id="field-luxir.updaterequest.drop_unmapped"></a>[`drop_unmapped`](#field-luxir.updaterequest.drop_unmapped) | 12 | `bool` | singular | If true, doc keys not present in field\_map are dropped instead of indexed. Requires a non-empty field\_map (note "id" is dropped too unless mapped). |
 | <a id="field-luxir.updaterequest.source_includes"></a>[`source_includes`](#field-luxir.updaterequest.source_includes) | 13 | `string` | repeated | Override the collection's source includes/excludes (SourceDef) for this request's docs: setting either replaces both. At most one of the two, with the same path syntax. Ignored by a collection that does not store sources. |
 | <a id="field-luxir.updaterequest.source_excludes"></a>[`source_excludes`](#field-luxir.updaterequest.source_excludes) | 14 | `string` | repeated |  |
+| <a id="field-luxir.updaterequest.writer_precondition"></a>[`writer_precondition`](#field-luxir.updaterequest.writer_precondition) | 16 | `string` | singular | A writer precondition, opaque to the engine, that a storage plugin checks before the request is admitted: for example the writer generation (epoch) the caller expects this node to hold for the collection. Empty: none. A plugin that recognizes the value refuses the request when it does not hold (FAILED\_PRECONDITION, with a code of the plugin's), so nothing of it (documents, deletes, commit) is applied; a value no plugin on the node checks is refused too (writer\_precondition\_unchecked). A commit carrying it runs only on the writer the caller expects, never on a later writer of the collection (the same node after a restart) that did not see the caller's earlier updates. |
 
 <a id="message-luxir.updateresponse"></a>
 
@@ -2802,9 +3594,10 @@ The response to an update request. In streaming mode the server sends exactly on
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
 | <a id="field-luxir.updateresponse.request_id"></a>[`request_id`](#field-luxir.updateresponse.request_id) | 1 | `string` | singular | This is the request\_id from the UpdateRequest, if it was set. |
-| <a id="field-luxir.updateresponse.update_version"></a>[`update_version`](#field-luxir.updateresponse.update_version) | 2 | `uint64` | singular | The update version assigned to the update request. |
+| <a id="field-luxir.updateresponse.update_version"></a>[`update_version`](#field-luxir.updateresponse.update_version) | 2 | `uint64` | singular | The update version assigned to the update request. Versions restart from the durable version when a writer opens, so a version names an update only together with writer\_epoch. |
+| <a id="field-luxir.updateresponse.writer_epoch"></a>[`writer_epoch`](#field-luxir.updateresponse.writer_epoch) | 13 | `uint64` | singular | The epoch of the writer that assigned update\_version; with it, the token a client compares against IndexStats.writer\_epoch and durable\_update\_version. Zero when the request was refused before a version was assigned. |
 | <a id="field-luxir.updateresponse.status"></a>[`status`](#field-luxir.updateresponse.status) | 3 | [`UpdateResponse.Status`](#enum-luxir.updateresponse.status) | singular |  |
-| <a id="field-luxir.updateresponse.ids"></a>[`ids`](#field-luxir.updateresponse.ids) | 4 | `string` | repeated | ids of documents that were successfully indexed, if return\_ids was set to true in the request. In request order; failed documents are omitted (align against docs by skipping errors\[\].index). A successfully indexed doc without a string/bytes id contributes an empty string. Only meaningful when status is OK or PARTIAL; on a request-level ERROR the listed documents may have been rolled back. |
+| <a id="field-luxir.updateresponse.ids"></a>[`ids`](#field-luxir.updateresponse.ids) | 4 | `string` | repeated | ids of documents that were successfully indexed, if return\_ids was set to true in the request. In request order; failed documents are omitted (align against docs by skipping errors\[\].index). Numbers are in their canonical string form, and a document indexed without an id in a collection with SchemaDef.id\_mode GENERATE reports its generated id. A document indexed without an id (id\_mode ALLOW\_MISSING) contributes an empty string. An id over 255 bytes is reported as given; it is indexed and returned by searches in its long\_terms form unless the id field is stored. Only meaningful when status is OK or PARTIAL; on a request-level ERROR the listed documents may have been rolled back. |
 | <a id="field-luxir.updateresponse.errors"></a>[`errors`](#field-luxir.updateresponse.errors) | 5 | [`UpdateResponse.DocError`](#message-luxir.updateresponse.docerror) | repeated | Per-document failures. A failed document has no effect on search results; the previous version of the document, if any, is untouched. |
 | <a id="field-luxir.updateresponse.total_errors"></a>[`total_errors`](#field-luxir.updateresponse.total_errors) | 7 | `int64` | singular | Number of failed documents. Equals the length of errors unless the transport retained only a prefix (the NDJSON stream keeps the first 100 per group). |
 | <a id="field-luxir.updateresponse.error"></a>[`error`](#field-luxir.updateresponse.error) | 6 | [`Error`](#message-luxir.error) | singular | Request-level failure (not tied to a single document), e.g. a failure in the commit pipeline. Set exactly when status == ERROR for a non-document failure. |
@@ -2812,6 +3605,7 @@ The response to an update request. In streaming mode the server sends exactly on
 | <a id="field-luxir.updateresponse.replicas"></a>[`replicas`](#field-luxir.updateresponse.replicas) | 9 | [`ReplicaResult`](#message-luxir.replicaresult) | singular |  |
 | <a id="field-luxir.updateresponse.commits"></a>[`commits`](#field-luxir.updateresponse.commits) | 10 | map&lt;`string`, [`CollectionCommit`](#message-luxir.collectioncommit)&gt; | map | NDJSON URL EOF commit outcomes, including for a single collection. Any collection error sets the response status to ERROR and a top-level error; every admitted collection outcome is retained. HTTP status remains 200. |
 | <a id="field-luxir.updateresponse.took_us"></a>[`took_us`](#field-luxir.updateresponse.took_us) | 11 | `uint64` | singular | Server-side wall time in microseconds from receipt of the complete request message until its response is ready to serialize, including parsing and any commit and replica wait. Excludes serializing, queueing, and sending the response. HTTP NDJSON stream acknowledgments do not carry this field. |
+| <a id="field-luxir.updateresponse.bucket"></a>[`bucket`](#field-luxir.updateresponse.bucket) | 12 | [`BucketResult`](#message-luxir.bucketresult) | singular |  |
 
 <a id="message-luxir.updateresponse.docerror"></a>
 
@@ -2821,7 +3615,7 @@ The response to an update request. In streaming mode the server sends exactly on
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
-| <a id="field-luxir.updateresponse.docerror.id"></a>[`id`](#field-luxir.updateresponse.docerror.id) | 1 | `string` | singular | the id of the failed document as given in the request (empty if absent or not a string/bytes value) |
+| <a id="field-luxir.updateresponse.docerror.id"></a>[`id`](#field-luxir.updateresponse.docerror.id) | 1 | `string` | singular | the id of the failed document as given in the request, numbers in their canonical string form (empty if absent, null, or not a scalar) |
 | <a id="field-luxir.updateresponse.docerror.index"></a>[`index`](#field-luxir.updateresponse.docerror.index) | 2 | `int32` | singular | position of the failed document within the request's document list |
 | <a id="field-luxir.updateresponse.docerror.error"></a>[`error`](#field-luxir.updateresponse.docerror.error) | 3 | [`Error`](#message-luxir.error) | singular |  |
 
@@ -2919,14 +3713,14 @@ A nonfatal degradation reported by the query parser or engine. Documented defaul
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
-| <a id="field-luxir.warning.code"></a>[`code`](#field-luxir.warning.code) | 1 | `string` | singular | stable machine key, e.g. "fuzzy\_clamped", "field\_narrowed" |
+| <a id="field-luxir.warning.code"></a>[`code`](#field-luxir.warning.code) | 1 | `string` | singular | stable machine key, e.g. "fuzzy\_clamped", "depth\_clamped" |
 | <a id="field-luxir.warning.message"></a>[`message`](#field-luxir.warning.message) | 2 | `string` | singular | human-readable detail |
 
 <a id="message-luxir.weightedfield"></a>
 
 ### luxir.WeightedField
 
-One search field and its weight. TEXT weights scale term frequency and length in COMBINED; all other weights multiply the field's score. JSON also accepts a bare field name or "name^weight" as shorthand.
+One search field and its weight. TEXT weights scale term frequency and length in COMBINED multi\_match; all other weights multiply the field's score. JSON also accepts a bare field name or "name^weight" as shorthand.
 
 [Source](../../protos/luxir_types.proto)
 
@@ -2951,6 +3745,7 @@ Matches an entire indexed term. \`\*\` matches any bytes, \`?\` matches one code
 
 ## Enums
 
+- [`BucketResult.Outcome`](#enum-luxir.bucketresult.outcome)
 - [`CalendarGap.Unit`](#enum-luxir.calendargap.unit)
 - [`Collapse.MissingPolicy`](#enum-luxir.collapse.missingpolicy)
 - [`DocFormat`](#enum-luxir.docformat)
@@ -2958,10 +3753,15 @@ Matches an entire indexed term. \`\*\` matches any bytes, \`?\` matches one code
 - [`FieldDef.DateUnit`](#enum-luxir.fielddef.dateunit)
 - [`FieldDef.FieldClass`](#enum-luxir.fielddef.fieldclass)
 - [`FieldDef.IndexMode`](#enum-luxir.fielddef.indexmode)
+- [`FieldDef.IndexOptions`](#enum-luxir.fielddef.indexoptions)
 - [`FieldDef.LongTerms`](#enum-luxir.fielddef.longterms)
 - [`FieldDef.MultiMode`](#enum-luxir.fielddef.multimode)
 - [`FieldFacet.CountUnit`](#enum-luxir.fieldfacet.countunit)
+- [`FuzzyRewrite`](#enum-luxir.fuzzyrewrite)
 - [`GroupComponent.Type`](#enum-luxir.groupcomponent.type)
+- [`Highlight.Format`](#enum-luxir.highlight.format)
+- [`LinearFusion.Combination`](#enum-luxir.linearfusion.combination)
+- [`LinearFusion.Missing`](#enum-luxir.linearfusion.missing)
 - [`LinearFusion.Normalization`](#enum-luxir.linearfusion.normalization)
 - [`Match.Operator`](#enum-luxir.match.operator)
 - [`MultiMatchQuery.Mode`](#enum-luxir.multimatchquery.mode)
@@ -2971,15 +3771,32 @@ Matches an entire indexed term. \`\*\` matches any bytes, \`?\` matches one code
 - [`ReplicationCollectionStatus.State`](#enum-luxir.replicationcollectionstatus.state)
 - [`RequestFlagBit`](#enum-luxir.requestflagbit)
 - [`ResponseFormat`](#enum-luxir.responseformat)
+- [`SchemaDef.AppendOnly.IdPolicy`](#enum-luxir.schemadef.appendonly.idpolicy)
+- [`SchemaDef.IdMode`](#enum-luxir.schemadef.idmode)
+- [`SchemaDef.IndexSort.Missing`](#enum-luxir.schemadef.indexsort.missing)
+- [`SchemaDef.IndexSort.Order`](#enum-luxir.schemadef.indexsort.order)
 - [`SchemaRequest.Mode`](#enum-luxir.schemarequest.mode)
 - [`SelectionMode`](#enum-luxir.selectionmode)
 - [`SortSpec.SortDir`](#enum-luxir.sortspec.sortdir)
+- [`SortSpec.SortMode`](#enum-luxir.sortspec.sortmode)
 - [`StoredResourceDef.Codec`](#enum-luxir.storedresourcedef.codec)
 - [`StoredResourceDef.Layout`](#enum-luxir.storedresourcedef.layout)
 - [`UpdateResponse.Status`](#enum-luxir.updateresponse.status)
 - [`VectorAnnDef.Codec`](#enum-luxir.vectoranndef.codec)
 - [`VectorEncoding`](#enum-luxir.vectorencoding)
 - [`VectorMetric`](#enum-luxir.vectormetric)
+
+<a id="enum-luxir.bucketresult.outcome"></a>
+
+### luxir.BucketResult.Outcome
+
+[Source](../../protos/luxir_types.proto)
+
+| Value | Number | Description |
+|---|---|---|
+| <a id="value-luxir.bucketresult.outcome.satisfied"></a>[`SATISFIED`](#value-luxir.bucketresult.outcome.satisfied) | 0 |  |
+| <a id="value-luxir.bucketresult.outcome.timed_out"></a>[`TIMED_OUT`](#value-luxir.bucketresult.outcome.timed_out) | 1 |  |
+| <a id="value-luxir.bucketresult.outcome.cancelled"></a>[`CANCELLED`](#value-luxir.bucketresult.outcome.cancelled) | 2 |  |
 
 <a id="enum-luxir.calendargap.unit"></a>
 
@@ -3077,20 +3894,37 @@ DATE only: unit of numeric ingest and stored epoch values. ISO-8601 text is conv
 | <a id="value-luxir.fielddef.fieldclass.long_range"></a>[`LONG_RANGE`](#value-luxir.fielddef.fieldclass.long_range) | 18 | Single-valued intervals written as {"gte"\|"gt": a, "lte"\|"lt": b}; either side may be omitted for an open end. Ingest rejects fractional long endpoints, out-of-domain endpoints, NaN, and empty intervals. Partial dates name their whole granule, in UTC without an explicit offset. index=range adds a query index; index=none is the default. match and explicit multi\_match selectors are supported; wildcard field selectors do not select range fields. Multi-valued ranges are unsupported.<br><br>int64 endpoints |
 | <a id="value-luxir.fielddef.fieldclass.double_range"></a>[`DOUBLE_RANGE`](#value-luxir.fielddef.fieldclass.double_range) | 19 | double endpoints |
 | <a id="value-luxir.fielddef.fieldclass.date_range"></a>[`DATE_RANGE`](#value-luxir.fielddef.fieldclass.date_range) | 20 | DATE endpoints (epoch millis, ISO-8601 or date math) |
+| <a id="value-luxir.fielddef.fieldclass.sparse_vector"></a>[`SPARSE_VECTOR`](#value-luxir.fielddef.fieldclass.sparse_vector) | 10 | learned sparse weights (SPLADE, BGE-M3) |
+| <a id="value-luxir.fielddef.fieldclass.local_date"></a>[`LOCAL_DATE`](#value-luxir.fielddef.fieldclass.local_date) | 21 | calendar date with no time of day (birthday, invoice date), stored like DATE as the epoch millis of UTC midnight. Ingest rejects any other instant; query literals, date math and range facets resolve in UTC and ignore time\_zone, so a date never shifts into a neighbouring day. |
+| <a id="value-luxir.fielddef.fieldclass.flattened"></a>[`FLATTENED`](#value-luxir.fielddef.fieldclass.flattened) | 17 | JSON object with open-ended keys, indexed into one string field as key-path and bare leaf terms. Query and facet a leaf as field.key.path. |
 
 <a id="enum-luxir.fielddef.indexmode"></a>
 
 ### luxir.FieldDef.IndexMode
 
-Index acceleration. Numeric Match/Range and geographic predicates can scan a column with NONE. Term queries on STRING/TEXT/ID/IP require MATCH; STRING columns alone do not provide term-query support.
+Index acceleration. Numeric Match/Range and geographic predicates can scan a column with NONE. Term queries on STRING/TEXT/ID/IP and SPARSE\_VECTOR require MATCH.
 
 [Source](../../protos/luxir_types.proto)
 
 | Value | Number | Description |
 |---|---|---|
 | <a id="value-luxir.fielddef.indexmode.none"></a>[`NONE`](#value-luxir.fielddef.indexmode.none) | 0 | no index |
-| <a id="value-luxir.fielddef.indexmode.match"></a>[`MATCH`](#value-luxir.fielddef.indexmode.match) | 1 | term index for STRING/TEXT/ID, including term ranges |
+| <a id="value-luxir.fielddef.indexmode.match"></a>[`MATCH`](#value-luxir.fielddef.indexmode.match) | 1 | term or dimension index |
 | <a id="value-luxir.fielddef.indexmode.range"></a>[`RANGE`](#value-luxir.fielddef.indexmode.range) | 2 | numeric Match/Range, GEO\_POINT or range-field predicates; requires column=true |
+
+<a id="enum-luxir.fielddef.indexoptions"></a>
+
+### luxir.FieldDef.IndexOptions
+
+TEXT only: what the postings record per term. Lower levels are smaller and index faster. Phrases use positions in any segment that has them. At DOCS every match scores with term frequency 1. A change applies to newly indexed documents; a merge keeps only what both the current schema and every merged segment have. See stored\_phrases for positionless segments.
+
+[Source](../../protos/luxir_types.proto)
+
+| Value | Number | Description |
+|---|---|---|
+| <a id="value-luxir.fielddef.indexoptions.docs"></a>[`DOCS`](#value-luxir.fielddef.indexoptions.docs) | 0 | doc ids only; every match has term frequency 1, no norms |
+| <a id="value-luxir.fielddef.indexoptions.freqs"></a>[`FREQS`](#value-luxir.fielddef.indexoptions.freqs) | 1 | doc ids and term frequencies |
+| <a id="value-luxir.fielddef.indexoptions.positions"></a>[`POSITIONS`](#value-luxir.fielddef.indexoptions.positions) | 2 | doc ids, term frequencies and positions |
 
 <a id="enum-luxir.fielddef.longterms"></a>
 
@@ -3132,6 +3966,21 @@ SINGLE is one value; DEFAULT enables the type's default multi mode. SET sorts an
 | <a id="value-luxir.fieldfacet.countunit.docs"></a>[`DOCS`](#value-luxir.fieldfacet.countunit.docs) | 0 | Count documents. |
 | <a id="value-luxir.fieldfacet.countunit.groups"></a>[`GROUPS`](#value-luxir.fieldfacet.countunit.groups) | 1 | Distinct keys of the nearest enclosing collapsed list. |
 
+<a id="enum-luxir.fuzzyrewrite"></a>
+
+### luxir.FuzzyRewrite
+
+How a fuzzy query turns its expanded terms into the query that runs. Edit distance is counted in code points; terms are kept closest first.
+
+[Source](../../protos/luxir_types.proto)
+
+| Value | Number | Description |
+|---|---|---|
+| <a id="value-luxir.fuzzyrewrite.top_terms_blended_freqs"></a>[`TOP_TERMS_BLENDED_FREQS`](#value-luxir.fuzzyrewrite.top_terms_blended_freqs) | 0 | Disjunction of the closest terms, scored with one blended (max) document frequency so a rare misspelling does not outscore the common spelling; each term's score is scaled by its similarity. |
+| <a id="value-luxir.fuzzyrewrite.top_terms"></a>[`TOP_TERMS`](#value-luxir.fuzzyrewrite.top_terms) | 1 | Disjunction of the closest terms, each scored with its own statistics and scaled by its similarity. |
+| <a id="value-luxir.fuzzyrewrite.top_terms_boost"></a>[`TOP_TERMS_BOOST`](#value-luxir.fuzzyrewrite.top_terms_boost) | 2 | Disjunction of the closest terms, each contributing a constant of boost times its similarity. |
+| <a id="value-luxir.fuzzyrewrite.constant_score"></a>[`CONSTANT_SCORE`](#value-luxir.fuzzyrewrite.constant_score) | 3 | Every term within the distance, as one constant-score union: no closest-N selection (the operator's multi-term limits still apply). |
+
 <a id="enum-luxir.groupcomponent.type"></a>
 
 ### luxir.GroupComponent.Type
@@ -3148,6 +3997,51 @@ SINGLE is one value; DEFAULT enables the type's default multi mode. SET sorts an
 | <a id="value-luxir.groupcomponent.type.decimal"></a>[`DECIMAL`](#value-luxir.groupcomponent.type.decimal) | 5 |  |
 | <a id="value-luxir.groupcomponent.type.ip"></a>[`IP`](#value-luxir.groupcomponent.type.ip) | 6 |  |
 
+<a id="enum-luxir.highlight.format"></a>
+
+### luxir.Highlight.Format
+
+[Source](../../protos/luxir_types.proto)
+
+| Value | Number | Description |
+|---|---|---|
+| <a id="value-luxir.highlight.format.tagged"></a>[`TAGGED`](#value-luxir.highlight.format.tagged) | 0 | Strings with pre\_tag and post\_tag around matches. |
+| <a id="value-luxir.highlight.format.parts"></a>[`PARTS`](#value-luxir.highlight.format.parts) | 1 | Maps with value ordinal, start in Unicode code points, and alternating plain and matched text. |
+
+<a id="enum-luxir.linearfusion.combination"></a>
+
+### luxir.LinearFusion.Combination
+
+How each document's per-source values combine into its fused score. x\_s is the normalized score of source s (or the missing value), w\_s its weight, v\_s = w\_s \* x\_s, and the sums run over the counted sources: every source, or with missing SKIP only those that returned the document. n is the number of sources that returned the document.
+
+[Source](../../protos/luxir_types.proto)
+
+| Value | Number | Description |
+|---|---|---|
+| <a id="value-luxir.linearfusion.combination.sum"></a>[`SUM`](#value-luxir.linearfusion.combination.sum) | 0 | sum of v\_s (CombSUM) |
+| <a id="value-luxir.linearfusion.combination.mnz"></a>[`MNZ`](#value-luxir.linearfusion.combination.mnz) | 1 | sum of v\_s times n (CombMNZ) |
+| <a id="value-luxir.linearfusion.combination.anz"></a>[`ANZ`](#value-luxir.linearfusion.combination.anz) | 2 | sum of v\_s divided by n (CombANZ) |
+| <a id="value-luxir.linearfusion.combination.maximum"></a>[`MAXIMUM`](#value-luxir.linearfusion.combination.maximum) | 3 | largest v\_s (CombMAX) |
+| <a id="value-luxir.linearfusion.combination.minimum"></a>[`MINIMUM`](#value-luxir.linearfusion.combination.minimum) | 4 | smallest v\_s (CombMIN) |
+| <a id="value-luxir.linearfusion.combination.median"></a>[`MEDIAN`](#value-luxir.linearfusion.combination.median) | 5 | median v\_s; the mean of the middle two for an even count (CombMED) |
+| <a id="value-luxir.linearfusion.combination.arithmetic_mean"></a>[`ARITHMETIC_MEAN`](#value-luxir.linearfusion.combination.arithmetic_mean) | 6 | sum of v\_s / sum of w\_s |
+| <a id="value-luxir.linearfusion.combination.geometric_mean"></a>[`GEOMETRIC_MEAN`](#value-luxir.linearfusion.combination.geometric_mean) | 7 | exp(sum of w\_s \* ln(x\_s) / sum of w\_s); 0 when any counted x\_s &lt;= 0 |
+| <a id="value-luxir.linearfusion.combination.harmonic_mean"></a>[`HARMONIC_MEAN`](#value-luxir.linearfusion.combination.harmonic_mean) | 8 | sum of w\_s / sum of (w\_s / x\_s); 0 when any counted x\_s &lt;= 0 |
+
+<a id="enum-luxir.linearfusion.missing"></a>
+
+### luxir.LinearFusion.Missing
+
+What a source that did not return a document contributes before combination.
+
+[Source](../../protos/luxir_types.proto)
+
+| Value | Number | Description |
+|---|---|---|
+| <a id="value-luxir.linearfusion.missing.zero"></a>[`ZERO`](#value-luxir.linearfusion.missing.zero) | 0 | x\_s = 0: the geometric and harmonic means are then 0 |
+| <a id="value-luxir.linearfusion.missing.skip"></a>[`SKIP`](#value-luxir.linearfusion.missing.skip) | 1 | the source is left out of the document's combination |
+| <a id="value-luxir.linearfusion.missing.value"></a>[`VALUE`](#value-luxir.linearfusion.missing.value) | 2 | x\_s = missing\_value |
+
 <a id="enum-luxir.linearfusion.normalization"></a>
 
 ### luxir.LinearFusion.Normalization
@@ -3156,7 +4050,15 @@ SINGLE is one value; DEFAULT enables the type's default multi mode. SET sorts an
 
 | Value | Number | Description |
 |---|---|---|
-| <a id="value-luxir.linearfusion.normalization.min_max"></a>[`MIN_MAX`](#value-luxir.linearfusion.normalization.min_max) | 0 | (score - min) / (max - min) over the source's ranked list, so its best document gets 1 and its worst gets 0. A list whose scores are all equal (including a single document) normalizes every document to 1. NaN scores contribute 0 and are left out of min and max; +inf normalizes to 1 and -inf to 0. |
+| <a id="value-luxir.linearfusion.normalization.min_max"></a>[`MIN_MAX`](#value-luxir.linearfusion.normalization.min_max) | 0 | (score - min) / (max - min) over the source's ranked list, so its best document gets 1 and its worst gets 0. A list whose scores are all equal (including a single document) normalizes every document to 1. +inf normalizes to 1 and -inf to 0. |
+| <a id="value-luxir.linearfusion.normalization.none"></a>[`NONE`](#value-luxir.linearfusion.normalization.none) | 1 | Raw scores, unchanged; +inf and -inf saturate to the largest finite float of their sign. For a transform of your own, put it in a rescore expression on the source. |
+| <a id="value-luxir.linearfusion.normalization.l2"></a>[`L2`](#value-luxir.linearfusion.normalization.l2) | 2 | score / sqrt(sum of score^2). Signs are kept. A zero norm normalizes every document to 0; +inf normalizes to 1 and -inf to -1. |
+| <a id="value-luxir.linearfusion.normalization.l1"></a>[`L1`](#value-luxir.linearfusion.normalization.l1) | 3 | score / sum of \|score\|. Signs are kept. A zero sum normalizes every document to 0; +inf normalizes to 1 and -inf to -1. |
+| <a id="value-luxir.linearfusion.normalization.max"></a>[`MAX`](#value-luxir.linearfusion.normalization.max) | 4 | score / max \|score\|. Signs are kept, so a list of negative scores maps into \[-1, 0). A zero maximum normalizes every document to 0; +inf normalizes to 1 and -inf to -1. |
+| <a id="value-luxir.linearfusion.normalization.z_score"></a>[`Z_SCORE`](#value-luxir.linearfusion.normalization.z_score) | 5 | max(0, (score - mean) / stddev + 2), with the sample standard deviation (n - 1). The shift ranks a document the source did not return (which contributes 0) as two standard deviations below the mean rather than at it, so a returned document never ranks under a missing one, and results are non-negative. A list with fewer than two finite scores or a zero stddev normalizes every document to 2; +inf takes the list's highest result and -inf normalizes to 0. |
+| <a id="value-luxir.linearfusion.normalization.dbsf"></a>[`DBSF`](#value-luxir.linearfusion.normalization.dbsf) | 6 | Distribution-based score fusion: min-max between mean - 3 \* stddev and mean + 3 \* stddev (sample stddev), clamped to \[0, 1\]. A list with fewer than two finite scores or a zero stddev normalizes every document to 0.5; +inf normalizes to 1 and -inf to 0. |
+| <a id="value-luxir.linearfusion.normalization.fixed"></a>[`FIXED`](#value-luxir.linearfusion.normalization.fixed) | 7 | (score - min) / (max - min) with the request's min and max, clamped to \[0, 1\]. Depends on no other document, so scores are stable across pages and source limits. +inf normalizes to 1 and -inf to 0. |
+| <a id="value-luxir.linearfusion.normalization.sigmoid"></a>[`SIGMOID`](#value-luxir.linearfusion.normalization.sigmoid) | 8 | 1 / (1 + exp(-(score - midpoint) / scale)). Depends on no other document. +inf normalizes to 1 and -inf to 0. |
 
 <a id="enum-luxir.match.operator"></a>
 
@@ -3260,6 +4162,56 @@ Bit positions in the packed request option word, not masks. The two date bits fo
 | <a id="value-luxir.responseformat.envelope"></a>[`ENVELOPE`](#value-luxir.responseformat.envelope) | 0 |  |
 | <a id="value-luxir.responseformat.docs"></a>[`DOCS`](#value-luxir.responseformat.docs) | 1 |  |
 
+<a id="enum-luxir.schemadef.appendonly.idpolicy"></a>
+
+### luxir.SchemaDef.AppendOnly.IdPolicy
+
+[Source](../../protos/luxir_types.proto)
+
+| Value | Number | Description |
+|---|---|---|
+| <a id="value-luxir.schemadef.appendonly.idpolicy.reject_ids"></a>[`REJECT_IDS`](#value-luxir.schemadef.appendonly.idpolicy.reject_ids) | 0 | a document with an id is rejected (a document error) |
+| <a id="value-luxir.schemadef.appendonly.idpolicy.drop_ids"></a>[`DROP_IDS`](#value-luxir.schemadef.appendonly.idpolicy.drop_ids) | 1 | the id is dropped and the document indexed without it |
+
+<a id="enum-luxir.schemadef.idmode"></a>
+
+### luxir.SchemaDef.IdMode
+
+What a document without an id (absent, JSON null, or the empty string) does. Explicit ids are used as given (numbers in their canonical string form) and a document with an id replaces the live document with that id. Absent in a SET request keeps the current setting.
+
+[Source](../../protos/luxir_types.proto)
+
+| Value | Number | Description |
+|---|---|---|
+| <a id="value-luxir.schemadef.idmode.allow_missing"></a>[`ALLOW_MISSING`](#value-luxir.schemadef.idmode.allow_missing) | 0 | The document is indexed without an id: it can be searched, but not fetched, overwritten or deleted by id. |
+| <a id="value-luxir.schemadef.idmode.generate"></a>[`GENERATE`](#value-luxir.schemadef.idmode.generate) | 1 | The engine assigns a unique id (13 characters, Crockford base32 of a 64-bit snowflake: 41 bits of milliseconds since 2026-01-01, 10 bits of writer lifetime, 12 bits of sequence; string order is creation order). Generated ids are returned by return\_ids. |
+| <a id="value-luxir.schemadef.idmode.require"></a>[`REQUIRE`](#value-luxir.schemadef.idmode.require) | 2 | The document is rejected with a document error. |
+
+<a id="enum-luxir.schemadef.indexsort.missing"></a>
+
+### luxir.SchemaDef.IndexSort.Missing
+
+Where documents without a value for the key go. A multi-valued document sorts by its minimum value under ASC, its maximum under DESC and its minimum Hilbert key under HILBERT.
+
+[Source](../../protos/luxir_types.proto)
+
+| Value | Number | Description |
+|---|---|---|
+| <a id="value-luxir.schemadef.indexsort.missing.last"></a>[`LAST`](#value-luxir.schemadef.indexsort.missing.last) | 0 |  |
+| <a id="value-luxir.schemadef.indexsort.missing.first"></a>[`FIRST`](#value-luxir.schemadef.indexsort.missing.first) | 1 |  |
+
+<a id="enum-luxir.schemadef.indexsort.order"></a>
+
+### luxir.SchemaDef.IndexSort.Order
+
+[Source](../../protos/luxir_types.proto)
+
+| Value | Number | Description |
+|---|---|---|
+| <a id="value-luxir.schemadef.indexsort.order.asc"></a>[`ASC`](#value-luxir.schemadef.indexsort.order.asc) | 0 |  |
+| <a id="value-luxir.schemadef.indexsort.order.desc"></a>[`DESC`](#value-luxir.schemadef.indexsort.order.desc) | 1 |  |
+| <a id="value-luxir.schemadef.indexsort.order.hilbert"></a>[`HILBERT`](#value-luxir.schemadef.indexsort.order.hilbert) | 2 | The 64-bit Hilbert curve key of the encoded longitude and latitude, so spatially close points get close doc ids: geo leaves and column zones cover small areas. Only the last key may use it. |
+
 <a id="enum-luxir.schemarequest.mode"></a>
 
 ### luxir.SchemaRequest.Mode
@@ -3295,6 +4247,23 @@ How facet selections filter the enclosing TopDocs results and its sub-operations
 | <a id="value-luxir.sortspec.sortdir.unknown"></a>[`UNKNOWN`](#value-luxir.sortspec.sortdir.unknown) | 0 |  |
 | <a id="value-luxir.sortspec.sortdir.asc"></a>[`ASC`](#value-luxir.sortspec.sortdir.asc) | 1 |  |
 | <a id="value-luxir.sortspec.sortdir.desc"></a>[`DESC`](#value-luxir.sortspec.sortdir.desc) | 2 |  |
+
+<a id="enum-luxir.sortspec.sortmode"></a>
+
+### luxir.SortSpec.SortMode
+
+Which value of a multi-valued field keys the sort. Unset picks min for ascending and max for descending. SUM, AVG, and MEDIAN require a numeric value; SUM also rejects DATE.
+
+[Source](../../protos/luxir_types.proto)
+
+| Value | Number | Description |
+|---|---|---|
+| <a id="value-luxir.sortspec.sortmode.mode_unset"></a>[`MODE_UNSET`](#value-luxir.sortspec.sortmode.mode_unset) | 0 |  |
+| <a id="value-luxir.sortspec.sortmode.min"></a>[`MIN`](#value-luxir.sortspec.sortmode.min) | 1 |  |
+| <a id="value-luxir.sortspec.sortmode.max"></a>[`MAX`](#value-luxir.sortspec.sortmode.max) | 2 |  |
+| <a id="value-luxir.sortspec.sortmode.sum"></a>[`SUM`](#value-luxir.sortspec.sortmode.sum) | 3 |  |
+| <a id="value-luxir.sortspec.sortmode.avg"></a>[`AVG`](#value-luxir.sortspec.sortmode.avg) | 4 |  |
+| <a id="value-luxir.sortspec.sortmode.median"></a>[`MEDIAN`](#value-luxir.sortspec.sortmode.median) | 5 |  |
 
 <a id="enum-luxir.storedresourcedef.codec"></a>
 

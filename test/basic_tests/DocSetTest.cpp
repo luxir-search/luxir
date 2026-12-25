@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gtest/gtest.h>
+#include <array>
 #include <thread>
 
 #include "test/LuxirTest.h"
@@ -295,6 +296,44 @@ TEST_F(DocSetTest, andNotNullBaseAndRanges) {
   RAMBitDocSet wrongSize(64);
   EXPECT_THROW(DocSet::andNot(&wrongSize, exclusions, 130), std::invalid_argument);
   EXPECT_THROW(DocSet::andNot(nullptr, exclusions, 64), std::invalid_argument);
+}
+
+// Windows that follow a filter keep exactly its docs, start at one of them if it
+// is an array, and leave no doc behind.
+TEST_F(DocSetTest, domainWindowsKeepTheDocsOfTheFilter) {
+  constexpr int32_t kMaxDoc = 2000, kWidth = 256;
+  for (int round = 0; round < 50; round++) {
+    std::vector<int32_t> docs;
+    RAMBitDocSet bits(kMaxDoc);
+    int32_t gap = (int32_t) rng.rint(1, 400);
+    for (int32_t doc = (int32_t) rng.rint(gap); doc < kMaxDoc; doc += (int32_t) rng.rint(1, gap + 1)) {
+      docs.push_back(doc);
+      bits.mutableBits().set(doc);
+    }
+    ArrDocSet array(std::vector<int32_t>{docs});
+    for (DocSet* filter : {(DocSet*) &array, (DocSet*) &bits, (DocSet*) nullptr}) {
+      DomainWindow domain;
+      std::vector<int32_t> kept;
+      int32_t start = 0;
+      while ((start = domain.next(filter, start)) < kMaxDoc) {
+        int32_t end = domain.end(filter, start, std::min(start + kWidth, kMaxDoc));
+        ASSERT_GT(end, start);
+        std::array<uint64_t, kWidth / 64> words;
+        words.fill(~0ULL);
+        domain.intersect(filter, words, start, end);
+        for (int32_t doc = start; doc < end; doc++) {
+          if ((words[(size_t) (doc - start) >> 6] >> ((doc - start) & 63)) & 1) kept.push_back(doc);
+        }
+        if (filter == &array) {
+          ASSERT_EQ(start, domain.arrayDocs().front());
+          ASSERT_EQ(end - 1, domain.arrayDocs().back());
+        }
+        start = end;
+      }
+      if (filter != nullptr) ASSERT_EQ(docs, kept);
+      else ASSERT_EQ((size_t) kMaxDoc, kept.size());
+    }
+  }
 }
 
 TEST_F(DocSetTest, builderAddWindowWordsMasksFinalPartialWord) {

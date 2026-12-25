@@ -19,11 +19,14 @@
 namespace luxir {
 
 // Owns the typed CLI values behind maker readers, for the duration of stack construction.
+using ComponentOptions = std::map<std::string, std::map<std::string, std::string>>;
+
 class StorageOptions {
   std::pmr::monotonic_buffer_resource arena;
   std::map<std::string, api::Map, std::less<>> components;
 public:
-  explicit StorageOptions(const StoreConfig& config);
+  explicit StorageOptions(const ComponentOptions& options);
+  explicit StorageOptions(const StoreConfig& config) : StorageOptions(config.options) {}
   ParamReader reader(std::string_view component, std::string owner) const;
 };
 

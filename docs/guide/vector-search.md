@@ -105,6 +105,10 @@ is empty. With the default `unit: "docs"`, `k` still selects documents before
 list collapse, so repeated keys can leave fewer than `k` groups. `groups`
 without an enclosing collapse is a request error.
 
+In a nested child view, `collapse: {"owner": "/"}` makes each chunk's
+document its group, so `k` counts documents while the list returns their best
+chunks; see [chunks capped per document](nested.md#chunks-capped-per-document).
+
 `exact: true` finds the exact nearest groups and their best members. ANN
 uses group-aware admission while scanning and refining candidates, but
 both group recall and the choice of representative can be approximate.
@@ -204,9 +208,10 @@ Search scores the query, which stays float32, against the stored values:
 `exact: true`, the scan of segments without an overlay, and the rescore of
 approximate candidates are all exact over the stored vectors, not over the
 vectors you submitted, and a `similarity` threshold compares those scores.
-Cosine over `f16`, `bf16` and `sq8` divides by the norm of the stored vector,
-so scores remain cosines. Vectors read back in `fields` are the stored values
-decoded to float32.
+Cosine is the cosine of the stored vector: the score divides by its length
+where rounding changed that (`f16` and `bf16`) or `normalize_on_write` was
+`false`. Vectors read back in `fields` are the stored values decoded to
+float32.
 
 `encoding` applies to segments written after the change. A merge writes the
 field's current encoding: it copies the vectors of inputs already in it and
@@ -474,7 +479,8 @@ filtered vectors from the filter's size and an estimated cost of each. A
 selective filter is usually cheaper to score exactly, and then returns exact
 results for that segment. If a segment on its index ends up costing more than
 an exact scan would, for example because the filter excludes the vectors
-nearest the query, it switches to an exact scan partway through the query.
+nearest the query, or because a query far from the data leaves too many
+candidates to rescore, it switches to an exact scan partway through the query.
 
 Each boolean evaluates every `filter` and `prohibited` clause independently
 against its incoming domain. Documents that pass all filters and match no
@@ -603,7 +609,10 @@ has no root shorthand, so both request and response use named `ops`.
 | `filter` | Shared by every source, computed once per segment; ANDed with each source's own filter. |
 | `weights` | Per-source weights keyed by source name; a source without an entry has weight `1`. |
 | `rrf.k` | The rank-smoothing constant, `>= 0`. Omitted selects `60`, the conventional choice. |
-| `linear.normalization` | Score normalization for [linear fusion](#linear-fusion); `min_max`, the default, is the only one today. |
+| `linear.normalization` | Score normalization for [linear fusion](#linear-fusion): `min_max` (the default), `none`, `l2`, `l1`, `max`, `z_score`, `dbsf`, `fixed`, or `sigmoid`. |
+| `linear.min`, `linear.max` | Bounds for `fixed` normalization. |
+| `linear.scale`, `linear.midpoint` | Parameters for `sigmoid` normalization. |
+| `linear.per_source` | Per-source normalization keyed by source name, replacing the defaults above for that source. |
 | `limit`, `offset`, `fields`, `get_scores`, `count_limit`, `document_format` | Response shape, on the fusion, not on a source. |
 | `ops` | Operations over the fused candidate set, including collapsed `top_docs`. |
 
@@ -722,18 +731,25 @@ request.
 ### Linear fusion
 
 `linear` combines the sources' scores instead of their ranks. Each source's
-scores are rescaled to `[0, 1]` over its ranked list, then summed with the
-source weights:
+scores are normalized over its ranked list, then, by default, summed with the
+source weights (see [Combinations](#combinations) for the alternatives):
+
+```text
+fused(d) = sum over sources s of weight_s * normalized_s(d)
+```
+
+A source's ranked list is its top `limit` documents after filters, merged
+across every segment, so results do not depend on how documents fall into
+segments. The default normalization, `min_max`, rescales each list to
+`[0, 1]`:
 
 ```text
 normalized_s(d) = (score_s(d) - min_s) / (max_s - min_s)
-fused(d)        = sum over sources s of weight_s * normalized_s(d)
 ```
 
 `min_s` and `max_s` are the lowest and highest scores in source `s`'s ranked
-list, that is its top `limit` documents after filters, merged across every
-segment. A source's best document gets `1` and its worst gets `0`, whatever
-the score scale: BM25, a dot product that can be negative, or a rescore
+list. A source's best document gets `1` and its worst gets `0`, whatever the
+score scale: BM25, a dot product that can be negative, or a rescore
 expression. With two sources, weights `alpha` and `1 - alpha` give the
 familiar convex combination.
 
@@ -750,17 +766,96 @@ familiar convex combination.
 }
 ```
 
-`"linear": {}` selects the same `min_max` normalization. Edge cases:
+`"linear": {}` selects the same `min_max` normalization.
 
-- A source that did not return a document contributes `0` to it.
+#### Normalizations
+
+`linear.normalization` applies to every source. `linear.per_source` replaces
+the normalization and all of its parameters for the sources it names, so
+sources on different scales can each get a fitting one:
+
+```json
+"linear": {
+  "normalization": "sigmoid", "midpoint": 12, "scale": 4,
+  "per_source": {"semantic": {"normalization": "fixed", "min": -1, "max": 1}}
+}
+```
+
+Here the lexical source's BM25 scores pass through a sigmoid centered on 12,
+and the semantic source's cosine similarities map linearly from `[-1, 1]` to
+`[0, 1]`. Every `per_source` key must name a source. Parameters belong to
+their normalization: `min` and `max` only to `fixed`, `scale` and `midpoint`
+only to `sigmoid`; any other combination rejects the request.
+
+| Normalization | `normalized_s(d)` | Degenerate list | `+inf`, `-inf` |
+|---|---|---|---|
+| `min_max` | `(score - min) / (max - min)` | all equal, or a single document: `1` | `1`, `0` |
+| `none` | `score` | - | largest finite float of each sign |
+| `l2` | `score / sqrt(sum of score^2)` | zero norm: `0` | `1`, `-1` |
+| `l1` | `score / sum of abs(score)` | zero sum: `0` | `1`, `-1` |
+| `max` | `score / max of abs(score)` | zero maximum: `0` | `1`, `-1` |
+| `z_score` | `max(0, (score - mean) / stddev + 2)` | fewer than two scores, or zero stddev: `2` | the list's highest result, `0` |
+| `dbsf` | `(score - (mean - 3 stddev)) / (6 stddev)`, clamped to `[0, 1]` | fewer than two scores, or zero stddev: `0.5` | `1`, `0` |
+| `fixed` | `(score - min) / (max - min)` with the request's bounds, clamped to `[0, 1]` | - | `1`, `0` |
+| `sigmoid` | `1 / (1 + exp(-(score - midpoint) / scale))` | - | `1`, `0` |
+
+`stddev` is the sample standard deviation (divided by `n - 1`), as in
+OpenSearch's `z_score` and Qdrant's distribution-based score fusion (DBSF).
+
+- `none` passes scores through. Use it when a source's scores are already on
+  the scale you want, or to apply your own transform with a `rescore`
+  expression on the source (saturation such as `score / (score + 10)`, a log,
+  a calibrated sigmoid) without linear fusion rescaling it again.
+- `l2`, `l1`, and `max` divide by a norm of the list and keep signs, so a
+  negative score stays negative: a list of negative dot products maps into
+  `[-1, 0)`, and a document absent from the source (which contributes `0`)
+  then outranks one the source scored. `max` puts the score of largest
+  magnitude at `1` or `-1`; `l2` and `l1` shrink every score as the list
+  grows.
+- `z_score` measures each score in standard deviations from its list's
+  mean, which suits sources whose score spreads differ, and adds `2`. A
+  document a source did not return contributes `0`; with a plain z-score
+  that is the source's mean, so every document the source returned below
+  its mean would rank under one it missed, although a source's list is its
+  best matches and a missed document scored lower than all of them. The
+  shift instead places missing documents two standard deviations below the
+  mean, the estimate Montague and Aslam use for unretrieved documents in
+  "Relevance Score Normalization for Metasearch" (CIKM 2001); under a
+  weighted sum this ranks as giving them `-2` would. Results are floored
+  at `0`, so they are never negative and a returned document never ranks
+  under a missing one. The floor reaches only scores more than two standard
+  deviations below the mean; those tie at `0`, which is where the ranking
+  departs from a plain z-score. OpenSearch's `z_score` differs: it floors
+  every score below the mean to `0.001`, which discards the order of the
+  lower half of each list.
+- `dbsf` is min-max between `mean - 3 stddev` and `mean + 3 stddev`. One
+  extreme score sets the whole range of `min_max`; here it only widens the
+  stddev, which compresses the rest of the list less once the list has a few
+  dozen scores, and leaves the rest near `0.5` rather than near `0`. Scores
+  beyond three standard deviations clamp to `0` or `1`; Qdrant leaves them
+  outside `[0, 1]`.
+- `fixed` and `sigmoid` look at no other document, so a document's
+  normalized score does not change with the source's `limit`, its other
+  matches, or the page. Use `fixed` when the score range is known (cosine
+  similarity in `[-1, 1]`, a bounded rescore expression) and `sigmoid` for
+  unbounded scores such as BM25, with `midpoint` near a typical good score and
+  `scale` setting how quickly the curve saturates. `fixed` requires finite
+  `min` and `max` within float range with `max > min`; `sigmoid` takes a
+  finite `scale > 0` (default `1`) and a finite `midpoint` (default `0`).
+
+Edge cases common to every normalization:
+
+- A source that did not return a document contributes `0` to it, unless
+  `missing` says otherwise (see [Combinations](#combinations)).
 - A source with no documents contributes nothing.
-- A list whose scores are all equal, including a single document, normalizes
-  every document to `1`: each is the source's top match. A filter-like source
-  (say a `constant_score` query) therefore adds its full weight to every
-  document it returns.
-- Non-finite scores are mapped before `min_s` and `max_s` are taken, and
-  those cover only finite scores: `NaN` contributes `0` (the document stays a
-  candidate), `+inf` normalizes to `1`, and `-inf` to `0`.
+- List statistics (min, max, norms, mean, standard deviation) cover only
+  finite scores; a `NaN` score contributes `0` and the document stays a
+  candidate.
+- Fused sums saturate at the largest finite float of each sign.
+- A list whose scores are all equal normalizes under `min_max` to `1`: each
+  document is the source's top match. A filter-like source (say a
+  `constant_score` query) therefore adds its full weight to every document it
+  returns.
 
 The candidate set is the same as with `rrf`: `found` and the fusion's `ops`
 see every document in any enabled source's list, including documents whose
@@ -775,10 +870,91 @@ Prefer `rrf` when the score distributions are unknown or unstable, when a
 source is field-sorted, or as a robust default that needs no tuning. Prefer
 `linear` when score magnitudes carry information that ranks discard (a clear
 winner in one source should beat a near tie in another) and you can tune the
-weights against relevance judgments. Min-max normalization is sensitive to
-outliers and to the pool size: one extreme score compresses the rest of its
-list, and a larger source `limit` usually lowers `min_s`, so retune weights
-after changing source limits.
+weights against relevance judgments. List-based normalizations (`min_max`,
+`l1`, `l2`, `max`, `z_score`, `dbsf`) depend on the pool: a larger source
+`limit` usually lowers `min_s` and shifts the mean, so retune weights after
+changing source limits. `min_max` is also sensitive to outliers: one extreme
+score compresses the rest of its list; `dbsf` or `z_score` soften that. For
+scores that stay stable across pool sizes and pages, use `fixed`, `sigmoid`,
+or `none` with a per-source `rescore`.
+
+#### Combinations
+
+`linear.combination` sets how a document's per-source values merge into its
+fused score. With `x_s` the normalized score from source `s` (or the missing
+value, below), `w_s` the source weight, and `v_s = w_s * x_s`:
+
+| Combination | Fused score |
+|---|---|
+| `sum` (default) | `sum of v_s` (CombSUM) |
+| `mnz` | `sum of v_s` times the number of sources that returned the document (CombMNZ) |
+| `anz` | `sum of v_s` divided by the number of sources that returned the document (CombANZ) |
+| `maximum` | the largest `v_s` (CombMAX) |
+| `minimum` | the smallest `v_s` (CombMIN) |
+| `median` | the median `v_s`; the mean of the middle two for an even count (CombMED) |
+| `arithmetic_mean` | `sum of v_s / sum of w_s` |
+| `geometric_mean` | `exp(sum of w_s * ln(x_s) / sum of w_s)`; `0` when any `x_s <= 0` |
+| `harmonic_mean` | `sum of w_s / sum of (w_s / x_s)`; `0` when any `x_s <= 0` |
+
+`linear.missing` sets what a source that did not return the document
+contributes before combination:
+
+- `zero` (default): `x_s = 0`, and the source counts in every sum, minimum,
+  median and mean.
+- `skip`: the source is left out of the document's combination, so the means,
+  the minimum and the median cover only the sources that returned it.
+- `value`: `x_s = missing_value`, which is then required (finite, within float
+  range); it is rejected with the other policies.
+
+```json
+"weights": {"lexical": 0.3, "semantic": 0.7},
+"linear": {"combination": "geometric_mean", "missing": "skip"}
+```
+
+Choosing one:
+
+- `sum` is the weighted convex combination above, and `mnz` its classic
+  stronger variant from Fox and Shaw (TREC-2): it multiplies the sum by the
+  number of sources that found the document, rewarding agreement.
+- `maximum` suits "either source is enough", such as an identifier lookup
+  next to semantic search: a perfect match in one source is not diluted by a
+  miss in the other.
+- `minimum` and the geometric and harmonic means reward documents that every
+  source scores well. Under `missing: zero` a document one source did not
+  return gets `0` from `minimum`, `geometric_mean` and `harmonic_mean`, so
+  they act as an intersection; under `skip` they combine whatever sources
+  found the document. A normalized score of exactly `0` (the worst document
+  of a `min_max` list) also zeroes the geometric and harmonic means; `fixed`
+  or `sigmoid` normalization, or `missing: value` with a small positive
+  value, avoids that.
+- `arithmetic_mean`, `geometric_mean` and `harmonic_mean` are OpenSearch's
+  normalization-processor combination techniques with the same weighted
+  formulas. They differ in how a missing or zero score is treated. OpenSearch
+  gives a source that did not return the document a score of `0`: its
+  arithmetic mean counts that `0` with the source's weight, which is
+  `missing: zero` here, while its geometric and harmonic means leave out every
+  score `<= 0`, which is `missing: skip` here. OpenSearch's `min_max` also
+  floors a returned document's normalized score at `0.001`, so its geometric
+  and harmonic means never see a `0` from a returned document; Luxir's
+  `min_max` gives the worst document of a list `0`, which zeroes both means.
+
+#### Per-source evidence
+
+`explain_sources: true` on the fusion adds a `_fusion_sources_` value to every
+returned row, keyed by source name. A source that did not return the
+document maps to `null`; otherwise to its raw `score` (`null` for a
+field-sorted source), its `normalized` score (under `rrf`, `1 / (k + rank)`
+before the weight), and its 1-based `rank` in that source's list:
+
+```json
+"_fusion_sources_": {
+  "lexical": {"score": 12.7, "normalized": 1.0, "rank": 1},
+  "semantic": null
+}
+```
+
+It is off by default. A `row_ops` entry named `_fusion_sources_` conflicts
+with it and rejects the request.
 
 ## Approximate search
 
@@ -811,19 +987,24 @@ carry it forward and delete-only commits keep it (deleted documents are
 filtered out at query time).
 
 Whether a segment gets an overlay is size based. An overlay is built only
-when the segment has enough vectors (8192 for RaBitQ, about 10,000 for PQ,
-which must train its codebooks) and enough scan cost to justify it; smaller
-segments stay on the exact column scan, which is faster than an index at that
-size and exact. A single query routinely uses
-the index for large segments and exact scan for small ones, with the same
-results contract either way. A merged segment gets fresh
+when the segment has enough vectors to train it (1024 for RaBitQ, about
+10,000 for PQ, which must train its codebooks); smaller segments stay on the
+exact column scan. A field with fewer than 8192 live vectors in total is
+always scanned exactly, so small collections keep exact results. In a larger
+collection the planner chooses per segment, and a single query routinely
+uses the index for some segments and exact scan for others, with the same
+results contract either way. At default effort a segment under 8192 vectors
+probes a minimum number of its lists, because its few coarse lists would
+otherwise lose recall. A merged segment gets fresh
 overlays for the fields being built, when it passes the same
 thresholds. If a merge-time build fails, the merged segment is published
 without the overlay and that field is served by exact scan until a later
 explicit build succeeds.
 
 Builds run as indexing tasks, so their parallelism is bounded by the indexing
-arena, sized by `--server.workers` (see [Threads and streaming backpressure](operations.md#threads-and-streaming-backpressure)).
+arena, sized by `--server.workers`. While searches are running a build narrows
+to `--indexing.background-threads` threads (default half the workers) and
+widens again once they stop (see [Threads and streaming backpressure](operations.md#threads-and-streaming-backpressure)).
 
 ### Index settings
 
@@ -866,7 +1047,14 @@ positive `m` requires dimensions pinned in the schema.
 
 **RaBitQ** (default) stores sign bits of randomly rotated residuals from IVF
 centroids, plus correction factors. A 768-dimension 1-bit vector uses 104 code
-bytes plus a 4-byte error amplitude (108 bytes). Multi-bit codes use
+bytes plus a 4-byte error amplitude (108 bytes). On x86-64 machines with AVX2
+but not the AVX-512 extensions the scan uses, 1-bit overlays also store their
+lists a second time in 32-row blocks for the SIMD scan, another `D/8 + 10`
+bytes per vector (106 at 768 dimensions). Other CPUs, ARM included, never read
+the blocks, so an overlay built there leaves them out. When the machines that
+serve an index are not the kind that builds it, set `--indexing.rabitq-blocks`
+to `always` or `never`: both layouts are readable everywhere and return the
+same results. Multi-bit codes use
 `ceil(D/8) + 12 + ceil(D*(bits-1)/8) + 8` bytes, plus one float32 amplitude
 (4 bytes), stored in list order. Every overlay vector, for either codec, also
 stores a 4-byte list id. Only the IVF centroids are trained.
@@ -883,7 +1071,7 @@ intended corpus when changed.
 **PQ** (explicit) splits each vector into `m` sub-vectors and stores one learned
 codebook entry per sub-vector. PQ's automatic `m` scales with stored
 dimensions above 256: for example, 768 dimensions selects `m=96`, or 96 code
-bytes at 8 bits, close to 1-bit RaBitQ's 108 including its amplitude. This improves high-dimensional recall
+bytes at 8 bits, close to 1-bit RaBitQ's 108 including its amplitude (before its block copy). This improves high-dimensional recall
 over `m=32` at the cost of larger codes and more scan work; see the
 [codec measurements](../design/vector-search.md#codec-measurements).
 For L2, the reader retains the `nlist * m * 2^bits`-float precomputed table
@@ -1041,6 +1229,13 @@ any enclosing `boost`. Trimmed documents are not matches: they leave `found`,
 facets, and metrics as well as the returned list, on exact and approximate
 segments and in parallel execution alike.
 
+On RaBitQ fields the threshold also prunes during the scan: candidates whose
+best possible score is below it are neither kept nor reread, and a scan round
+that finds nothing able to reach it stops widening, so lists further out are
+not searched for the rare value that would. Pruning uses the same confidence
+bounds as the rest of the RaBitQ scan, and a threshold near or above the
+`k`-th score makes the search much cheaper.
+
 Cosine fields normalize on write by default (`normalize_on_write: true`), so
 reading the vector column back returns the unit vector rather than the bytes
 you submitted. Vector fields are returned only when named in `fields`:
@@ -1063,9 +1258,13 @@ POST /collections/books/_search
 ```
 
 That is `[0.6, 0.3, 0.1]` at unit length. Set `normalize_on_write: false` to
-keep the raw vectors in the column; candidate rescoring then normalizes at
-query time. Zero and near-zero cosine vectors have no direction: they are
-skipped at index time, and a kNN query with one is rejected.
+keep the raw vectors in the column; scoring then normalizes at query time.
+Each segment records which kind of vectors it holds, so existing vectors keep
+scoring correctly when you change the setting or the metric. They also keep
+their length: only vectors indexed after the change are normalized, and merges
+do not normalize the others. Zero and near-zero cosine vectors have no
+direction: they are skipped at index time, and a kNN query with one is
+rejected.
 
 ### Measure recall
 
@@ -1098,8 +1297,13 @@ an `f16`, `bf16` or `sq8` encoding this measures the approximate index against t
 encoding; to measure the encoding itself, compare against the same vectors
 in an `f32` field.
 
-Results are deterministic. A query run with intra-request parallelism returns
-bit-identical results to a serial run of the same query.
+Exact results (`exact: true`) are deterministic: a parallel run returns the
+same ids and scores as a serial run. Approximate results with the default
+RaBitQ codec are not guaranteed to be. Its confidence pruning checks
+candidates against a bound that parallel scan tasks share, so which tasks have
+published results by the time a list is scanned changes the work done and can,
+rarely, change which near-tie candidates survive. A serial run
+(`max_parallel: 1`) scans in a fixed order and is repeatable.
 
 ## Limits
 

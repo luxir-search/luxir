@@ -31,6 +31,7 @@
 #include "test/LuxirTest.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
+#include "test/SignalGate.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -73,6 +74,39 @@ void holdDeletePasses(LuxirNode& node) { node.getIndexRamBudget().setTotalBytes(
 // in ONE segment, and a duplicate id within the message is overwritten in memory
 // (straddling would-be flush boundaries). If the request were split, the two copies
 // would share one updateVersion and the earlier one could not be superseded.
+TEST_F(AutoFlushTest, completionCanClaimAQuietInverterBelowThePressureFloor) {
+  LuxirNode node;
+  CollectionHelper h(node);
+  auto w = h.getIndexWriter();
+  auto& budget = node.getIndexRamBudget();
+  budget.setTotalBytes(256LL << 20);
+  auto& victim = w->obtainInverter();
+  auto& busy = w->obtainInverter();
+  auto& text = victim.getIndexHandler("body_t");
+  victim.startDoc();
+  text.index(victim, "pending");
+  victim.finishDoc();
+  victim.pool.alloc(3 << 20);
+  w->releaseInverter(victim);
+  ASSERT_LT(victim.ramGuard.size(), 4 << 20);
+  SignalGate flushed("flushInstalled", 0, 0, w.get());
+  auto claim = budget.registerMergeDemand([] {});
+  claim.publish(254LL << 20, 254LL << 20);
+  w->testDrain();
+  EXPECT_TRUE(flushed.calls().empty());
+  std::atomic<int> wakes = 0;
+  Signal::listen("rejectDeadlineWake", [&](void* target, void*, void*) -> void* {
+    return target == w.get() && ++wakes == 1 ? target : nullptr;
+  });
+  auto clear = scope_guard([] { Signal::unlisten("rejectDeadlineWake"); });
+  w->releaseInverter(busy);
+  ASSERT_TRUE(flushed.wait());
+  EXPECT_GE(wakes.load(), 2);
+  claim.publish(0);
+  w->testDrain();
+  EXPECT_EQ(1u, flushed.calls().size());
+}
+
 TEST_F(AutoFlushTest, singleMessageKeptWholeAndOverwritesResolve) {
   CollectionHelper helper;
   CapGuard capGuard(helper.getIndexWriter());
@@ -85,7 +119,7 @@ TEST_F(AutoFlushTest, singleMessageKeptWholeAndOverwritesResolve) {
     std::string id = (i == 1 || i == 17) ? "dup" : ("id" + std::to_string(i));
     docs.push_back(flatdoc("id", id, "foo_w", "brown fox jumped"));
   }
-  helper.indexAll(docs, UpdateMessage::COMMIT, /*overwrite=*/true);  // one message, overwrite mode
+  helper.indexAll(docs, UpdateMessage::COMMIT);  // one message, overwrite mode
 
   auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
   ASSERT_EQ(reader->segments().size(), 1u)
@@ -166,17 +200,17 @@ TEST_F(AutoFlushTest, deleteOnlyGrowthAccountsAndFlushes) {
 
 TEST_F(AutoFlushTest, retainedDeletesTransferWithoutDraining) {
   for (int shape : {0, 1, 2, 3}) {
-    SCOPED_TRACE(shape); // overwrite-only, delete-only, allow_dups+delete, mixed
+    SCOPED_TRACE(shape); // overwrite-only, delete-only, overwrite+delete, mixed
     LuxirNode node;
     CollectionHelper helper(node);
     auto iw = helper.getIndexWriter();
     auto& budget = node.getIndexRamBudget();
     holdDeletePasses(node);
     if (shape != 1) {
-      ASSERT_TRUE(helper.index(flatdoc("id", std::string(200, 'a')), UpdateMessage::NO_COMMIT, shape == 0).success);
+      ASSERT_TRUE(helper.index(flatdoc("id", std::string(200, 'a')), UpdateMessage::NO_COMMIT).success);
     }
     if (shape == 3) {
-      ASSERT_TRUE(helper.index(flatdoc("id", std::string(100, 'x')), UpdateMessage::NO_COMMIT, true).success);
+      ASSERT_TRUE(helper.index(flatdoc("id", std::string(100, 'x')), UpdateMessage::NO_COMMIT).success);
     }
     if (shape != 0) {
       ASSERT_TRUE(helper.deleteById("absent").success);
@@ -206,7 +240,7 @@ TEST_F(AutoFlushTest, retainedDeletesTransferWithoutDraining) {
     ASSERT_EQ(1, iw->pendingDeletes.size());
     const auto& packet = **iw->pendingDeletes.deletes.begin();
     ASSERT_EQ(1, packet.lists().size());
-    EXPECT_EQ(shape == 3 ? 2 : 1, packet.lists()[0].size());
+    EXPECT_EQ(shape == 3 ? 3 : shape == 2 ? 2 : 1, packet.lists()[0].size());
     EXPECT_GT(packet.getSmallestVersion(), 0);
     EXPECT_EQ(packetBytes, packet.memSize());
     EXPECT_EQ(packetBytes, budget.retainedDeleteBytesCount());
@@ -220,26 +254,26 @@ TEST_F(AutoFlushTest, retainedDeletesTransferWithoutDraining) {
 }
 
 TEST_F(AutoFlushTest, rollbackRetainedDeleteAccounting) {
-  for (bool overwrite : {false, true}) {
+  for (bool priorWrites : {false, true}) {
     LuxirNode node;
     CollectionHelper helper(node);
     auto iw = helper.getIndexWriter();
     auto& budget = node.getIndexRamBudget();
     holdDeletePasses(node);
-    if (overwrite) {
-      ASSERT_TRUE(helper.index(flatdoc("id", "old"), UpdateMessage::NO_COMMIT, true).success);
+    if (priorWrites) {
+      ASSERT_TRUE(helper.index(flatdoc("id", "old"), UpdateMessage::NO_COMMIT).success);
       ASSERT_TRUE(helper.deleteById("absent").success);
     }
     CollectionHelper::UpdateBuilder request;
     request.add(flatdoc("id", "new")).add(flatdoc("id", "old"))
         .add(flatdoc("id", "bad", "no_such_field", "fail"))
-        .overwrite().allOrNone();
-    if (overwrite) request.remove("absent").remove("rolled-back");
+        .allOrNone();
+    if (priorWrites) request.remove("absent").remove("rolled-back");
     EXPECT_FALSE(helper.submit(request).success);
     auto& inverter = iw->obtainInverter();
     iw->releaseInverter(inverter, true);
     iw->updateGraph->wait_for_all();
-    if (overwrite) {
+    if (priorWrites) {
       ASSERT_EQ(1, iw->pendingDeletes.size());
       EXPECT_EQ((*iw->pendingDeletes.deletes.begin())->memSize(), budget.retainedDeleteBytesCount());
     } else {
@@ -308,7 +342,7 @@ TEST_F(AutoFlushTest, pressureCountsPacketLeftBehind) {
   iw->pressureFlushFloorBytes = 1;
   std::vector<Doc> docs;
   for (int i = 0; i < 2000; i++) docs.push_back(flatdoc("id", std::string(100, 'x') + std::to_string(i)));
-  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::NO_COMMIT, true).success);
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::NO_COMMIT).success);
   iw->updateGraph->wait_for_all();
   ASSERT_EQ(0, iw->segInfos.size());
   int64_t deletes = budget.liveDeleteBytesCount();
@@ -329,17 +363,39 @@ TEST_F(AutoFlushTest, uniqueOverwritesRetireWithoutCommit) {
   CollectionHelper helper(node);
   auto iw = helper.getIndexWriter();
   auto& budget = node.getIndexRamBudget();
+  iw->setMergeFactor(INT32_MAX); // a quiet policy merge can publish a commit
+  auto commits = [&] { return helper.collection().getMetrics().counts().commits[(size_t)MetricOutcome::OK]; };
+  const auto initialCommits = commits();
   iw->perInverterRamBytes = 1; // every batch flushes
   int64_t peak = 0;
   std::vector<Doc> batch(500, flatdoc("id", std::string()));
-  for (int64_t done = 0; done < scaleTestWork(25'000); done += (int64_t)batch.size()) {
-    for (size_t i = 0; i < batch.size(); i++) std::get<std::string>(batch[i][0].val) = std::to_string(done + (int64_t)i);
-    ASSERT_TRUE(helper.indexAll(batch, UpdateMessage::NO_COMMIT, true).success);
-    peak = std::max(peak, budget.retainedDeleteBytesCount());
+  int64_t sent = 0;
+  auto sendBatch = [&] {
+    for (auto& doc : batch) std::get<std::string>(doc[0].val) = std::to_string(sent++);
+    return helper.indexAll(batch, UpdateMessage::NO_COMMIT).success;
+  };
+  {
+    SignalGate installs("beforeFlushInstall", 1, 2), retired("deletePassFinished", 0, 0, iw.get());
+    ASSERT_TRUE(sendBatch());
+    ASSERT_TRUE(installs.wait());
+    ASSERT_TRUE(sendBatch());
+    ASSERT_TRUE(installs.wait(2));
+    installs.open(1);
+    ASSERT_TRUE(retired.wait());
+    auto progress = iw->stats(false, false);
+    EXPECT_EQ(batch.size(), progress.deletePassNewFacts);
+    EXPECT_GT(progress.deletePassRetiredBytes, 0u);
   }
-  iw->updateGraph->wait_for_all();
+  while (sent < scaleTestWork(25'000)) {
+    ASSERT_TRUE(sendBatch());
+    peak = std::max(peak, budget.retainedDeleteBytesCount());
+    if (sent % (5 * batch.size())) continue;
+    iw->testDrain();
+    ASSERT_EQ(0, budget.retainedDeleteBytesCount());
+    ASSERT_EQ((uint64_t)sent, iw->stats(false, false).deletePassNewFacts);
+  }
   auto stats = iw->stats(false, false);
-  EXPECT_GT(stats.deletePassCount, 0);
+  EXPECT_EQ(initialCommits, commits());
   EXPECT_GT((int64_t)stats.deletePassRetiredBytes, 8 * peak);
   helper.commit();
 }
@@ -353,7 +409,7 @@ TEST_F(AutoFlushTest, pressureShedsIdHeavyInverter) {
   auto iw = helper.getIndexWriter();
   std::vector<Doc> docs;
   for (int i = 0; i < 2000; i++) docs.push_back(flatdoc("id", std::string(100, 'x') + std::to_string(i)));
-  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::NO_COMMIT, true).success);
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::NO_COMMIT).success);
   iw->updateGraph->wait_for_all();
   ASSERT_EQ(1, iw->idleInverters.size());
   auto* inverter = iw->idleInverters.begin()->first;
@@ -417,7 +473,7 @@ TEST_F(AutoFlushTest, uniqueOverwritesAboveInverterCapStayInBudget) {
   std::vector<Doc> batch(500, flatdoc("id", std::string()));
   for (int64_t done = 0; done < scaleTestWork(100'000); done += (int64_t)batch.size()) {
     for (size_t i = 0; i < batch.size(); i++) std::get<std::string>(batch[i][0].val) = std::to_string(done + (int64_t)i);
-    ASSERT_TRUE(helper.indexAll(batch, UpdateMessage::NO_COMMIT, true).success);
+    ASSERT_TRUE(helper.indexAll(batch, UpdateMessage::NO_COMMIT).success);
     peak = std::max(peak, budget.liveDeleteBytesCount() + budget.retainedDeleteBytesCount()
                               - budget.retirableDeleteBytesCount());
   }
@@ -586,6 +642,89 @@ TEST(PressureShedDirectTest, concurrentShedsWithInFlightDiscount) {
   }
 }
 
+// Update admission: while the budget is over its cap with a flush draining,
+// a batch that adds documents is held (pressure alone discounts draining
+// inverters, so without the hold each new generation of inverters fills while
+// the old ones drain, without bound). A commit submitted behind it waits too,
+// so it still covers the batch; both run once the flush releases its RAM.
+TEST(PressureShedDirectTest, fullBudgetHoldsDocumentBatchesUntilFlushDrains) {
+  RAMDir dir;
+  auto schema = std::make_shared<Schema>();
+  schema->fieldTypeMap["body"] = std::make_shared<TextFieldType>(
+      "body", FieldType::INDEX_DOCS_FREQS_POSITIONS, "whitespace");
+
+  class DocBatch final : public UpdateMessage {
+  public:
+    int docs;
+    bool flush;
+    std::atomic<bool> finished{false};
+    DocBatch(int docs, bool flush) : docs(docs), flush(flush) {}
+    bool addsDocuments() const override { return true; }
+    void handle(IndexWriter& iw) override {
+      auto& inverter = iw.obtainInverter(updateVersion, schema);
+      for (int i = 0; i < docs; i++) {
+        inverter.startDoc();
+        inverter.getIndexHandler("body").index(inverter, std::string_view("some repeated body text for sizing"));
+        inverter.finishDoc();
+      }
+      iw.releaseInverter(inverter, flush);
+    }
+    void done(IndexWriter& iw) override {
+      unused(iw);
+      finished.store(true);
+    }
+  };
+  auto await = [](auto&& done) {
+    for (int i = 0; i < 5000 && !done(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return done();
+  };
+
+  IndexRamBudget budget(1);  // any accounted inverter RAM overdraws the cap
+  // Admitted request bytes (UpdateAdmission) stay charged until their update
+  // completes, which a held batch never reaches: they must not hold it.
+  auto requestBytes = budget.forceAcquireTransient(1000);
+  std::atomic<int> flushesStarted{0};
+  std::atomic<bool> releaseFlushes{false};
+  Signal::listen("segmentFlushBody", [&](void*, void*, void*) -> void* {
+    flushesStarted.fetch_add(1);
+    while (!releaseFlushes.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return nullptr;
+  });
+  auto cleanup = luxir::scope_guard([]() { Signal::unlisten("segmentFlushBody"); });
+
+  {
+    CommitSnapshotRegistry iwSnapshots(test::reserveIncarnation(dir));
+    IndexWriter iw(iwSnapshots, schema, &budget);
+    DocBatch first(30, true), second(30, false);
+    ASSERT_TRUE(iw.submitUpdate(&first));
+    ASSERT_TRUE(await([&] { return first.finished.load() && flushesStarted.load() == 1; }));
+    ASSERT_TRUE(budget.admissionHeld()) << "test premise: over cap with a flush draining";
+
+    ASSERT_TRUE(iw.submitUpdate(&second));
+    std::atomic<bool> committed{false};
+    iw.commit([&] { committed.store(true); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_EQ(iw.heldUpdateBatches(), 2u);
+    auto held = iw.stats(false, false);
+    EXPECT_EQ(held.heldUpdateBatches, 2u);
+    EXPECT_EQ(held.heldUpdateBatchesTotal, 2u);
+    EXPECT_GE(held.heldUpdateLongestWaitMicros, 100'000u);
+    EXPECT_FALSE(second.finished.load()) << "a document batch must wait while the flush drains";
+    EXPECT_FALSE(committed.load()) << "a commit must not overtake the batch held before it";
+
+    releaseFlushes.store(true);
+    ASSERT_TRUE(await([&] { return committed.load(); }));
+    EXPECT_TRUE(second.finished.load());
+    EXPECT_EQ(iw.heldUpdateBatches(), 0u);
+    auto released = iw.stats(false, false);
+    EXPECT_EQ(released.heldUpdateBatchesTotal, 2u);
+    EXPECT_GE(released.heldUpdateLongestWaitMicros, held.heldUpdateLongestWaitMicros);
+    int64_t totalDocs = 0;
+    for (const auto& seg : iw.snapshots.readers.getReader()->segments()) totalDocs += seg.maxDoc();
+    EXPECT_EQ(totalDocs, 60);
+  }
+}
+
 // Demand publication itself must wake an idle writer.  There is deliberately
 // no releaseInverter call after demand appears: without the pressure-listener
 // registry this inverter would pin the pool forever and the merge driver would
@@ -734,6 +873,7 @@ TEST(PressureShedDirectTest, mergeDemandRestoresParallelAdmission) {
   std::atomic<int> sourceFlushesStarted = 0;
   std::atomic<int> pressureFlushesStarted = 0;
   std::atomic<int> mergeBodies = 0;
+  std::atomic<int64_t> serialLane = 0;
   std::atomic<int64_t> maxDemand = 0;
   std::atomic<int32_t> maxHypotheticalStreams = 0;
   std::atomic<bool> releaseSourceFlush = false;
@@ -747,6 +887,7 @@ TEST(PressureShedDirectTest, mergeDemandRestoresParallelAdmission) {
     Signal::unlisten("segmentFlushBody");
     Signal::unlisten("segmentMergeBody");
     Signal::unlisten("mergeAdmissionDemand");
+    Signal::unlisten("mergeSerialLane");
   });
 
   Signal::listen("segmentFlushBody", [&](void* a, void*, void*) -> void* {
@@ -768,6 +909,10 @@ TEST(PressureShedDirectTest, mergeDemandRestoresParallelAdmission) {
     while (!releaseMerges.load(std::memory_order_relaxed)) {
       std::this_thread::yield();
     }
+    return nullptr;
+  });
+  Signal::listen("mergeSerialLane", [&](void*, void* lane, void*) -> void* {
+    serialLane = *(int64_t*)lane;
     return nullptr;
   });
   Signal::listen("mergeAdmissionDemand", [&](void* a, void* b, void*) -> void* {
@@ -795,7 +940,8 @@ TEST(PressureShedDirectTest, mergeDemandRestoresParallelAdmission) {
 
   iw.releaseInverter(parkedInverter);
   int64_t cap = 16 * MergeCostModel::LIGHT_BYTES;
-  parkedInverter.ramGuard.forceResize(cap);
+  // Let row-version metadata finish. The first denied purchase must be the field lane.
+  parkedInverter.ramGuard.forceResize(cap - (128 << 10));
   budget.setTotalBytes(cap);
   releaseSourceFlush.store(true, std::memory_order_relaxed);
 
@@ -804,7 +950,8 @@ TEST(PressureShedDirectTest, mergeDemandRestoresParallelAdmission) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   ASSERT_EQ(1, pressureFlushesStarted.load(std::memory_order_relaxed));
-  EXPECT_EQ(6 * (MergeCostModel::LIGHT_BYTES + 4),
+  EXPECT_GT(serialLane.load(), MergeCostModel::LIGHT_BYTES);
+  EXPECT_EQ(6 * serialLane.load(),
             maxDemand.load(std::memory_order_relaxed))
       << "all six text batches fit the expanded virtual stream schedule";
   EXPECT_EQ(18, maxHypotheticalStreams.load(std::memory_order_relaxed));

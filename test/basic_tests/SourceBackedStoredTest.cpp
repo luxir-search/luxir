@@ -166,6 +166,33 @@ TEST_F(SourceBackedStoredTest, mergeThatDropsSourcesStoresTheirValues) {
   EXPECT_EQ((std::vector<std::string>{"p|q", "-", "-"}), values("body_ts"));
 }
 
+TEST_F(SourceBackedStoredTest, originalAndProjectedValuesFollowBothMergeOrders) {
+  enableSource();
+  helper.getIndexWriter()->setMergeFactor(1000);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id","c","n_i",9,"title_t","third"),
+                               flatdoc("id","a","n_i",2,"title_t","first")}, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.index(flatdoc("id","b","n_i",5,"title_t","second"), UpdateMessage::COMMIT).success);
+  auto original = values("_source");
+  ASSERT_EQ(3u, original.size());
+  ASSERT_NE(original[0].find("third"), std::string::npos);
+  ASSERT_NE(original[1].find("first"), std::string::npos);
+  ASSERT_NE(original[2].find("second"), std::string::npos);
+  SchemaBuilder ascending;
+  ascending.indexSort("n_i");
+  ascending.set(helper.collection());
+  ASSERT_TRUE(forceMerge().success);
+  EXPECT_EQ((std::vector<std::string>{original[1], original[2], original[0]}), values("_source"));
+  EXPECT_EQ((std::vector<std::string>{"first","second","third"}), values("title_t"));
+  SchemaBuilder descending;
+  descending.storedResource(Postings::SOURCE_RESOURCE).enabled = false;
+  descending.indexSort("n_i", api::SchemaDef::IndexSort::Order::DESC);
+  descending.set(helper.collection());
+  ASSERT_TRUE(forceMerge().success);
+  EXPECT_FALSE(helper.getIndexWriter()->snapshots.readers.getReader()->segments()[0].source());
+  EXPECT_EQ((std::vector<std::string>{"third","second","first"}), values("title_t"));
+  EXPECT_TRUE(storedHas("title_t", 0));
+}
+
 TEST_F(SourceBackedStoredTest, storedFalseAndSourceOffKeepNeither) {
   SchemaBuilder b;
   auto& title = b.field("title_t");

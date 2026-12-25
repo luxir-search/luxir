@@ -10,12 +10,15 @@ namespace luxir {
 struct IntFacetRangeReq::DataCounts : MergeableData {
   RangeFacetCountWindow window;
   int64_t missing_num = 0;
+  // Inline sub-op entries keyed by cell lower fence (init()).
+  std::unique_ptr<InlineData> inlineData;
   explicit DataCounts(IntFacetRangeReq& op)
       : window(*op.grid, op.req.memoryTracker, std::format("facet '{}'", op.name)) {}
   static DataCounts* merge(DataCounts* a, DataCounts* b) {
     if (a->window.size() < b->window.size()) std::swap(a, b);
     a->window.mergeFrom(b->window);
     a->missing_num += b->missing_num;
+    mergeInlineData(a->inlineData, b->inlineData);
     return a;
   }
 };
@@ -120,46 +123,80 @@ class IntFacetRangeReq::DataCalc : public FixedBucketFacetReq::Calc<Distinct, Gr
     return std::isfinite(sortableInt64ToDouble(value));
   }
 
-  bool pointsSegment(DataCounts& data, int32_t segnum, DocSet* domain) {
+  // WHOLE when a zone's [min, max] lies inside one grid cell. Its bounds can
+  // come from docs outside the domain, so classifying never throws: a bound
+  // the grid rejects decodes, and only an in-domain value fails.
+  IntZoneVerdict cellZone(const RangeFacetGrid& grid, const RangeFacetCountWindow& window,
+                          int64_t min, int64_t max) {
+    if constexpr (Floating) {
+      if (!finite(min) || !finite(max)) return IntZoneVerdict::VALUES;
+    }
+    // The directory is one contiguous run of cells, so a bound outside it
+    // lies in a different cell from a bound inside it.
+    auto first = window.find(min), last = window.find(max);
+    if (first || last) {
+      return first && last && *first == *last
+          ? IntZoneVerdict::WHOLE : IntZoneVerdict::VALUES;
+    }
+    auto [lowest, highest] = grid.valueBounds();
+    if (min < lowest || max > highest) return IntZoneVerdict::VALUES;
+    try {
+      return max < grid.next(grid.floor(min)).key
+          ? IntZoneVerdict::WHOLE : IntZoneVerdict::VALUES;
+    } catch (const std::runtime_error&) {
+      return IntZoneVerdict::VALUES;
+    }
+  }
+
+  // The record of a segment that countPoints can count.
+  const DecodedFieldRecord* pointsInfo(int32_t segnum) {
+    if constexpr (Distinct) return nullptr;
+    const auto* info = rangeOp().pointsFacetInfo(segnum);
+    return info && info->scalarBounds() ? info : nullptr;
+  }
+
+  // Counts the segment's cells from its points fences, over the documents
+  // with a value in `clip` (null: every document).
+  void countPoints(DataCounts& data, int32_t segnum, const DecodedFieldRecord& info,
+                   const PointsReader::ValueRange* clip) {
     auto& range = rangeOp();
     auto& segment = range.reader.segments()[(size_t)segnum];
-    const auto* info = range.segInfos.at((size_t)segnum);
-    if (disablePointsRangeFacetForTests || domain || segment.hasDeletes() || !range.subOps.empty()
-        || !info || !numericIdentityPoints(*info)
-        || !valuesAreDocuments(*info)) return false;
-    const auto* bounds = info->scalarBounds();
-    if (!bounds) return false;
-    auto [lo, hi] = *bounds;
+    auto [lo, hi] = *info.scalarBounds();
     auto pool = MemPool::threadLocalPoolGuard();
-    IntColReader column(segment.postingsReader(), *info);
-    PointsReader points(segment.postingsReader(), *info);
+    IntColReader column(segment.postingsReader(), info);
+    PointsReader points(segment.postingsReader(), info);
     if (points.pointCount() != (uint64_t)column.numValues()) {
       throw std::runtime_error("IntFacetRangeReq: points/column value count mismatch");
     }
-    data.missing_num += segment.maxDoc() - column.docsWithField();
+    // A document in the clip has a value.
+    if (!clip) data.missing_num += segment.maxDoc() - column.docsWithField();
+    skipCount(SkipStats::rangeFacetPointsArms);
     auto residual = pool.pool().make_span<uint32_t>(points.maxPointsPerLeaf());
     auto raw = pool.pool().make_span<int64_t>(points.maxPointsPerLeaf());
+    int64_t least = lo, greatest = hi;
+    if (clip) {
+      least = std::max(least, clip->lo);
+      greatest = std::min(greatest, clip->hi);
+    }
     if constexpr (Floating) if (!finite(lo) || !finite(hi)) {
       double max = range.valueType == FieldType::FLOAT
           ? (double)std::numeric_limits<float>::max() : std::numeric_limits<double>::max();
-      int64_t finiteLo = range.grid->encode(-max), finiteHi = range.grid->encode(max);
-      auto span = points.fenceRange(finiteLo, finiteHi);
-      if (span.empty) {
-        skipCount(SkipStats::rangeFacetPointsArms);
-        return true;
-      }
+      least = std::max(least, range.grid->encode(-max));
+      greatest = std::min(greatest, range.grid->encode(max));
+    }
+    if (least != lo || greatest != hi) {
+      // The extrema of the values left, which are occupied as the segment's are.
+      auto span = points.fenceRange(least, greatest);
+      if (span.empty) return;
       size_t count = points.decodeLeafValuesInto(span.firstLeaf, raw, residual);
-      auto first = std::lower_bound(raw.begin(), raw.begin() + count, finiteLo);
-      if (first == raw.begin() + count || *first > finiteHi) {
-        skipCount(SkipStats::rangeFacetPointsArms);
-        return true;
-      }
+      auto first = std::lower_bound(raw.begin(), raw.begin() + count, least);
+      if (first == raw.begin() + count || *first > greatest) return;
       lo = *first;
       count = points.decodeLeafValuesInto(span.lastLeaf, raw, residual);
-      hi = *std::prev(std::upper_bound(raw.begin(), raw.begin() + count, finiteHi));
+      hi = *std::prev(std::upper_bound(raw.begin(), raw.begin() + count, greatest));
     }
 
-    // Exact segment extrema are occupied. Extend through the grid once;
+    // Exact extrema are occupied. Extend through the grid once;
     // reuse that canonical fence window for ordinal counting, including
     // when this contributor already owns other segments' cells.
     auto& window = data.window;
@@ -167,15 +204,20 @@ class IntFacetRangeReq::DataCalc : public FixedBucketFacetReq::Calc<Distinct, Gr
     window.observe(hi);
     size_t first = window.observe(lo), last = window.observe(hi);
     int64_t end = range.grid->next(range.grid->floor(hi)).key;
-    uint64_t ordinal = points.ordinalOfFirstAtLeast(window.cellKey(first), residual, raw);
+    PointsReader::OrdinalCursor ordinals(points, clip, residual, raw);
+    uint64_t ordinal = ordinals.next(window.cellKey(first));
     for (size_t i = first; i <= last; i++) {
       int64_t edge = i == last ? end : window.cellKey(i + 1);
-      uint64_t next = points.ordinalOfFirstAtLeast(edge, residual, raw);
+      uint64_t next = ordinals.next(edge);
       window.entry(i) += (int64_t)(next - ordinal);
       ordinal = next;
     }
-    skipCount(SkipStats::rangeFacetPointsArms);
-    return true;
+  }
+
+  bool collectsColumnRange(int32_t segnum) override { return pointsInfo(segnum) != nullptr; }
+
+  void collectColumnRange(Data& data, int32_t segnum, const PointsReader::ValueRange& range) override {
+    if constexpr (!Distinct) countPoints(data, segnum, *pointsInfo(segnum), &range);
   }
 
   void collectSegment(Data& data, int32_t segnum, const DomainHandle& base) override {
@@ -196,10 +238,15 @@ class IntFacetRangeReq::DataCalc : public FixedBucketFacetReq::Calc<Distinct, Gr
                 [&](int32_t doc) { missingBucket(group(doc)); });
           });
     } else {
-      if (pointsSegment(data, segnum, domain)) return;
-      // A zone inside one grid cell counts without a decode. Its bounds can
-      // come from docs outside the domain, so classifying never throws: a
-      // bound the grid rejects decodes, and only an in-domain value fails.
+      if (!range.inlineSubOps.empty()) {
+        collectInline(data, segnum, domain);
+        return;
+      }
+      if (const auto* info = domain ? nullptr : pointsInfo(segnum)) {
+        countPoints(data, segnum, *info, nullptr);
+        return;
+      }
+      // A zone inside one grid cell counts without a decode (cellZone).
       struct WindowCounter {
         DataCalc& calc;
         const RangeFacetGrid& grid;
@@ -207,25 +254,8 @@ class IntFacetRangeReq::DataCalc : public FixedBucketFacetReq::Calc<Distinct, Gr
         int64_t zoneMin = 0;
         static constexpr bool needsDocs() { return false; }
         IntZoneVerdict zone(int64_t min, int64_t max) {
-          if constexpr (Floating) {
-            if (!calc.finite(min) || !calc.finite(max)) return IntZoneVerdict::VALUES;
-          }
           zoneMin = min;
-          // The directory is one contiguous run of cells, so a bound outside
-          // it lies in a different cell from a bound inside it.
-          auto first = window.find(min), last = window.find(max);
-          if (first || last) {
-            return first && last && *first == *last
-                ? IntZoneVerdict::WHOLE : IntZoneVerdict::VALUES;
-          }
-          auto [lowest, highest] = grid.valueBounds();
-          if (min < lowest || max > highest) return IntZoneVerdict::VALUES;
-          try {
-            return max < grid.next(grid.floor(min)).key
-                ? IntZoneVerdict::WHOLE : IntZoneVerdict::VALUES;
-          } catch (const std::runtime_error&) {
-            return IntZoneVerdict::VALUES;
-          }
+          return calc.cellZone(grid, window, min, max);
         }
         void run(const IntZoneRun& run) {
           window.add(zoneMin, run.count);
@@ -234,6 +264,11 @@ class IntFacetRangeReq::DataCalc : public FixedBucketFacetReq::Calc<Distinct, Gr
         LUXIR_INLINE void value(int64_t, int64_t value) {
           if constexpr (Floating) if (!calc.finite(value)) return;
           window.add(value);
+        }
+        // A DICT block's values, counted per dictionary value.
+        void valueCount(int64_t value, int64_t count) {
+          if constexpr (Floating) if (!calc.finite(value)) return;
+          window.add(value, count);
         }
       } counter{*this, *range.grid, data.window};
       if (range.facetSegIntZones(domain, segnum, data.missing_num, counter)) return;
@@ -247,6 +282,55 @@ class IntFacetRangeReq::DataCalc : public FixedBucketFacetReq::Calc<Distinct, Gr
             return data.window.cellKey(index);
           }, [&](int32_t, int64_t) LUXIR_INLINE { data.window.entry(index)++; });
     }
+  }
+
+  // Counts and inline metrics in one walk, entries keyed by the cell's lower
+  // fence. A zone inside one cell counts without a decode and feeds its docs
+  // to the metrics as one run.
+  LUXIR_NOINLINE void collectInline(DataCounts& data, int32_t segnum, DocSet* domain) {
+    auto& range = rangeOp();
+    auto& window = data.window;
+    this->withInlineSegment(data.inlineData, segnum, domain,
+        [&](InlineData&, InlineFeed& feed) {
+          if (feed.keyed) {
+            struct Visitor {
+              static constexpr bool needsDocs() { return true; }
+              DataCalc& calc;
+              const RangeFacetGrid& grid;
+              RangeFacetCountWindow& window;
+              InlineFeed& feed;
+              int64_t zoneMin = 0;
+              IntZoneVerdict zone(int64_t min, int64_t max) {
+                zoneMin = min;
+                return calc.cellZone(grid, window, min, max);
+              }
+              void run(const IntZoneRun& run) {
+                size_t index = window.observe(zoneMin);
+                window.entry(index) += run.count;
+                feed.run(window.cellKey(index), run);
+                skipCount(SkipStats::rangeFacetZoneRuns);
+              }
+              LUXIR_INLINE void value(int64_t doc, int64_t value) {
+                if constexpr (Floating) if (!calc.finite(value)) return;
+                size_t index = window.observe(value);
+                window.entry(index)++;
+                feed.add(window.cellKey(index), (int32_t)doc);
+              }
+            } visitor{*this, *range.grid, window, feed};
+            if (range.facetSegIntZones(domain, segnum, data.missing_num, visitor)) return;
+          }
+          // observe() may rebase the directory: key by the stable lower fence.
+          size_t index = 0;
+          range.facetSegIntBuckets(domain, segnum, data.missing_num,
+              [&](int64_t value) -> std::optional<int64_t> {
+                if constexpr (Floating) if (!finite(value)) return std::nullopt;
+                index = window.observe(value);
+                return window.cellKey(index);
+              }, [&](int32_t doc, int64_t key) LUXIR_INLINE {
+                window.entry(index)++;
+                feed.add(key, doc);
+              });
+        });
   }
 
   void feedBucketDomains(size_t segnum,

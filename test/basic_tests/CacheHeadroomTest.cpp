@@ -5,6 +5,7 @@
 #include "luxir/store/cache/PinPath.h"
 #include "luxir/store/RAMReadSource.h"
 #include "luxir/store/ReadRound.h"
+#include "luxir/store/ReadScopeAccess.h"
 #include "luxir/store/StorageReadError.h"
 #include "luxir/store/StorageAllocationAccount.h"
 #include "test/CollectionHelper.h"
@@ -16,13 +17,14 @@
 using namespace luxir;
 using namespace luxir::test;
 namespace {
-constexpr uint64_t CHUNK = 4096;
+const uint64_t CHUNK = minCacheChunk();
 
 class Pins final : public PinAccount {
 public:
   uint64_t bytes = 0;
   uint64_t charges = 0;
   uint64_t releases = 0;
+  bool allowsResidentRead() const noexcept override { return true; }
   void charge(uint64_t n) override { bytes += n; ++charges; }
   void release(uint64_t n) noexcept override { EXPECT_GE(bytes, n); bytes -= n; ++releases; }
 };
@@ -86,19 +88,56 @@ TEST_P(CacheHeadroomModes, WarmViewsHaveTheSameIdentityWithNoHeadroomLedgerOrCha
 }
 INSTANTIATE_TEST_SUITE_P(Protection, CacheHeadroomModes, ::testing::Bool());
 
+TEST(CacheHeadroomTest, AStageBorrowsItsRequestsEnrollment) {
+  auto core = std::make_shared<cache::RangeCache>(options());
+  CachedInputFile file(core, source(), {});
+  warm(file);
+  auto pins = std::make_shared<Pins>();
+  ReadScope request(ReadRole::REQUEST, pins);
+  {
+    ReadScope early(ReadScope::Stage{}, request); // Nothing to borrow yet.
+    ASSERT_TRUE(early.tryPin(range(file)));
+    EXPECT_EQ(1u, core->stats().headroomRequests);
+  }
+  ASSERT_TRUE(request.tryPin(range(file)));
+  ReadScope stage(ReadScope::Stage{}, request);
+  auto view = stage.tryPin(range(file, CHUNK, 4));
+  ASSERT_TRUE(view);
+  EXPECT_EQ(request.pin(range(file, CHUNK, 4)).data(), view->data());
+  EXPECT_STREQ("headroom", stage.protection());
+  EXPECT_EQ(1u, core->stats().headroomRequests);
+  EXPECT_EQ(0u, pins->charges);
+}
+
 TEST(CacheHeadroomTest, ColdMaterializationAfterSwitchKeepsTheOriginalTicket) {
   auto core = std::make_shared<cache::RangeCache>(options());
   CachedInputFile file(core, source(), {});
+  std::optional<CachedInputFile> other;
   { ReadScope warmup(ReadRole::OPERATION, {}); warmup.pin(range(file)); }
   auto pins = std::make_shared<Pins>();
   [[maybe_unused]] auto before = core->stats();
   {
     ReadScope reads(ReadRole::REQUEST, pins);
     ASSERT_TRUE(reads.tryPin(range(file)));
+    ReadScopeAccess access(reads);
+    ReadScopeAccess::ItemRead firstProbe(access, file, 1);
+    ASSERT_TRUE(firstProbe);
+    ReadPart first(file, 0, CHUNK, PartKind::DOCS);
+    ASSERT_NE(nullptr, firstProbe.tryBindScratch(first, 0, 1));
+    other.emplace(core, source(4 * CHUNK, "two"), nullptr);
+    ReadScopeAccess::ItemRead secondProbe(access, *other, 1);
+    ASSERT_TRUE(secondProbe);
+    ReadPart second(*other, 2 * CHUNK, 19, PartKind::DOCS);
+    EXPECT_EQ(nullptr, secondProbe.tryBindScratch(second, 0, 19));
     EXPECT_EQ(0u, core->reclaim(CHUNK, true));
     EXPECT_TRUE(core->stats().draining);
-    auto view = reads.pin(range(file, 2 * CHUNK, 19));
+    auto view = reads.pin(second.whole());
     EXPECT_EQ((char)((2 * CHUNK) % 113), view[0]);
+    EXPECT_EQ(0u, core->reclaim(2 * CHUNK, true));
+    auto* firstData = firstProbe.tryBindScratch(first, 0, 1);
+    ASSERT_TRUE(firstData);
+    EXPECT_EQ((char)0, *firstData);
+    EXPECT_EQ(view.data(), secondProbe.tryBindScratch(second, 0, 19));
     EXPECT_STREQ("headroom", reads.protection());
     EXPECT_EQ(0u, pins->charges);
 #ifndef NDEBUG
@@ -107,7 +146,7 @@ TEST(CacheHeadroomTest, ColdMaterializationAfterSwitchKeepsTheOriginalTicket) {
     EXPECT_EQ(1u, core->stats().headroomRequests);
   }
   ASSERT_TRUE(waitForCache([&] { return !core->stats().draining; }));
-  EXPECT_GT(core->reclaim(CHUNK, true), 0u);
+  EXPECT_EQ(2 * CHUNK, core->reclaim(2 * CHUNK, true));
   EXPECT_EQ(0u, pins->releases);
 }
 
@@ -216,11 +255,12 @@ TEST(CacheHeadroomTest, RequiredAndAdvisoryRoundsShareTheTicketAndDrainTheirFail
   ReadRound demand(reads);
   auto ok = demand.require(range(file)), failed = demand.require(range(file, 2 * CHUNK));
   demand.submit();
-  ASSERT_TRUE(waitForCache([&] { return gate->pending().size() == 1; }));
+  // The advice holds the file's one slot, so the demand's own read goes out beside it.
+  ASSERT_TRUE(waitForCache([&] { return gate->pending().size() == 2; }));
   EXPECT_EQ(0u, core->reclaim(CHUNK, true));
-  gate->complete(gate->pending()[0]);
-  ASSERT_TRUE(waitForCache([&] { return gate->pending().size() == 1; }));
-  gate->complete(gate->pending()[0], readSourceError(gate->identity(), EIO));
+  auto pending = gate->pending();
+  gate->complete(pending[0]);
+  gate->complete(pending[1], readSourceError(gate->identity(), EIO));
   demand.wait();
   ASSERT_TRUE(demand.ok(ok)); EXPECT_FALSE(demand.ok(failed));
   demand.adopt();

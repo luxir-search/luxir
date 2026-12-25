@@ -39,13 +39,39 @@ Most of what follows depends on segments being immutable:
 
 - Writers never modify what readers are using. A search pins a consistent
   snapshot for its whole lifetime; new commits swap in atomically without
-  pausing queries.
+  pausing queries. The publisher (the commit, a schema update, a follower
+  install) opens the new reader before it advertises the snapshot, so
+  searches never reopen readers on their own threads in the normal path. A
+  writer skips that open for a collection no search used in the last minute;
+  its next search reopens.
 - Crash safety comes from the write protocol: `Directory::sync` makes both
   file bytes and names durable before `publishFile` atomically publishes a
   durable commit point. `deleteDurably` persists removals. After a crash the
   index reopens at a complete commit.
 - Compaction is concurrent merging: merges produce new segments in the
   background and never stall ingest or search.
+- A merge concatenates whole source segments and keeps each source's
+  documents in arrival order, unless the schema sets an `index_sort`: then
+  the merge writes its documents in key order (up to four keys, each
+  ascending, descending or, for a geo point, along a Hilbert curve), and
+  every per-doc structure (postings with their positions, norms, stored
+  fields, every column kind, points, request-version runs) follows the new
+  doc ids. Correctness never depends on doc order: deletes resolve by
+  `_version_`, and deletes that arrive during a merge map through the
+  merge's doc map, monotone or not. Order does shape the layout (tied hit
+  order, column zones, postings and points encodings), which is why it is
+  configurable. A flush preserves arrival order and checks its finished
+  columns. A merge sorts the attainable prefix and an idle writer rewrites
+  remaining eligible segments one at a time. Readers may rely on the typed
+  prefix certified in each segment's `SegmentInfo.index_sort`. Disjoint sorted sources
+  use extents. Certified overlaps share a packed source-order tape for
+  forward emission and a compact monotone destination sequence for each
+  source. An inverted source owns its local permutation. Delete diffs use
+  the original live rank through the swap. Automatic merging reserves a
+  complete serial execution before buying parallel field lanes. A layout-only
+  publication after idle sorting replaces only matching source IDs and live
+  generations in the latest durable manifest. It preserves the update
+  watermark and unrelated segment records.
 
 ## Designed for modern hardware
 
@@ -192,8 +218,8 @@ membership and replay them into each request that uses the value.
 ## Vector search, natively integrated
 
 Vectors are stored as ordinary columns. Exact kNN scans the column;
-approximate search uses per-segment ANN indexes (IVF with PQ codes by default,
-or opt-in RaBitQ, chosen per field) built as segment overlays, which follow the segment lifecycle and are served
+approximate search uses per-segment ANN indexes (IVF with RaBitQ codes by default,
+or explicit PQ, chosen per field) built as segment overlays, which follow the segment lifecycle and are served
 zero-copy from memory-mapped files like everything else. Approximate
 candidates are rescored at full precision. Because the ANN index is part of
 the segment, there is no separate vector store to keep in sync with your

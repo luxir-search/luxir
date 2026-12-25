@@ -6,13 +6,17 @@
 #include "luxir/store/Manifest.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/luxir_util.h"
+#include <atomic>
 #include <future>
 #include <latch>
 #include <memory_resource>
+#include <thread>
+#include <utility>
 #include "luxir/server/CommitWaits.h"
 #include "luxir/server/Stats.h"
 #include "test/CollectionHelper.h"
 #include "test/LuxirTest.h"
+#include "test/SchemaBuilder.h"
 #include "test/TestUtils.h"
 
 using namespace luxir;
@@ -52,6 +56,23 @@ TEST_F(CollectionsTest, installActivatesOnlyOverTheExpectedEntry) {
   auto again = collections.stage(CollectionId::of("main"), copy);
   collections.discard(again);
   EXPECT_EQ(std::vector<std::string>{copy}, storage.incarnations("main"));
+}
+
+TEST_F(CollectionsTest, copySnapshotPropagatesCertifiedStateFailure) {
+  auto manifest = Manifest::load(*storage.directory(selected));
+  auto caller = std::this_thread::get_id();
+  void* target = nullptr;
+  Signal::listen("publishWritten", [&, caller](void* source, void* name, void*) -> void* {
+    if (std::this_thread::get_id() != caller) return nullptr;
+    auto file = *(std::string_view*)name;
+    if (file.starts_with(Manifest::kPrefix)) target = source;
+    if (source == target && file == "STATE") throw FileIOException("copied STATE was not installed");
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("publishWritten"); });
+  IncarnationState claimed;
+  EXPECT_THROW(copySnapshot(storage, "main", selected, manifest, false, &claimed), PublicationNotApplied);
+  EXPECT_TRUE(claimed.version.empty());
 }
 
 TEST_F(CollectionsTest, ownsOneCatalogPerTenant) {
@@ -98,6 +119,106 @@ TEST_F(CollectionsTest, creationOwnsItsNameUntilAnnounced) {
   EXPECT_EQ(created, collections.get(CollectionId::of("other")));
   collections.remove(CollectionId::of("other"));
   EXPECT_FALSE(collections.get(CollectionId::of("other")));
+}
+
+TEST_F(CollectionsTest, concurrentFirstSchemaWritesHaveIndependentResults) {
+  for (bool invalidFirst : {false, true}) {
+    SCOPED_TRACE(invalidFirst);
+    auto id = CollectionId::of(invalidFirst ? "invalid_first" : "valid_first");
+    SchemaBuilder first, second;
+    auto& field = first.field("first");
+    if (invalidFirst) field.plugin_type.emplace().name = "strng";
+    else field.type = api::FieldDef::FieldClass::STRING;
+    second.field("second").type = api::FieldDef::FieldClass::STRING;
+    // Hold the creator before validation until this thread joins its slot.
+    std::promise<void> preparing, resume;
+    std::atomic<bool> paused{false};
+    Signal::listen("initialSchemaPreparing", [&](void* source, void*, void*) -> void* {
+      if (source == &collections && !paused.exchange(true)) {
+        preparing.set_value();
+        EXPECT_EQ(std::future_status::ready, resume.get_future().wait_for(std::chrono::seconds(10)));
+      }
+      return nullptr;
+    });
+    auto waiter = std::this_thread::get_id();
+    bool joined = false;
+    Signal::listen("sharedLazyBuildWait", [&](void*, void*, void*) -> void* {
+      if (std::this_thread::get_id() == waiter && !std::exchange(joined, true)) resume.set_value();
+      return nullptr;
+    });
+    auto unlisten = scope_guard([] {
+      Signal::unlisten("sharedLazyBuildWait");
+      Signal::unlisten("initialSchemaPreparing");
+    });
+    auto one = std::async(std::launch::async, [&] {
+      return node.updateSchema(id, first.def(), api::SchemaRequest_::Mode::SET);
+    });
+    ASSERT_EQ(std::future_status::ready, preparing.get_future().wait_for(std::chrono::seconds(10)));
+    EXPECT_FALSE(collections.get(id));
+    EXPECT_TRUE(storage.incarnations(id.name).empty());
+    auto published = node.updateSchema(id, second.def(), api::SchemaRequest_::Mode::SET);
+    EXPECT_TRUE(joined);
+    EXPECT_EQ(invalidFirst, published.created);
+    EXPECT_EQ(invalidFirst ? 1u : 2u, published.snapshot->id.index_gen);
+    EXPECT_NE(nullptr, published.snapshot->schema->getFieldTypePtr("second"));
+    EXPECT_EQ(!invalidFirst, published.snapshot->schema->getFieldTypePtr("first") != nullptr);
+    if (invalidFirst) {
+      EXPECT_THROW(one.get(), SchemaError);
+    } else {
+      auto initial = one.get();
+      EXPECT_TRUE(initial.created);
+      EXPECT_EQ(1u, initial.snapshot->id.index_gen);
+      EXPECT_EQ(initial.snapshot->id.incarnation, published.snapshot->id.incarnation);
+      EXPECT_NE(nullptr, initial.snapshot->schema->getFieldTypePtr("first"));
+      EXPECT_EQ(nullptr, initial.snapshot->schema->getFieldTypePtr("second"));
+    }
+  }
+}
+
+TEST_F(CollectionsTest, firstSchemaWriteOpensExistingCatalogSelection) {
+  auto id = CollectionId::of("catalog_schema");
+  auto reserved = storage.reserve(id.name);
+  auto dir = storage.directory(reserved);
+  SchemaBuilder before;
+  before.field("prior").type = api::FieldDef::FieldClass::STRING;
+  {
+    CommitSnapshotRegistry snapshots(*dir);
+    IndexWriter writer(snapshots, before.build(), nullptr, 10, reserved);
+  }
+  storage.activate(id.name, reserved);
+  SchemaBuilder after;
+  after.field("next").type = api::FieldDef::FieldClass::STRING;
+  auto publication = node.updateSchema(id, after.def(), api::SchemaRequest_::Mode::SET);
+  EXPECT_FALSE(publication.created);
+  EXPECT_EQ(reserved, publication.snapshot->id.incarnation);
+  EXPECT_EQ(2u, publication.snapshot->id.index_gen);
+  EXPECT_NE(nullptr, publication.snapshot->schema->getFieldTypePtr("prior"));
+  EXPECT_NE(nullptr, publication.snapshot->schema->getFieldTypePtr("next"));
+}
+
+// A delete that blocks in storage (slow fsyncs) must not take the periodic
+// retirement sweep with it: the sweep shares the small control pool.
+TEST_F(CollectionsTest, retirementSweepSkipsATenantWithADeleteInProgress) {
+  collections.create(CollectionId::of("other"));
+  std::atomic<bool> blocked{false};
+  std::latch removing(1), resume(1);
+  Signal::listen("incarnationStateRemoved", [&](void*, void*, void*) -> void* {
+    if (!blocked.exchange(true)) { removing.count_down(); resume.wait(); }
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("incarnationStateRemoved"); });
+  auto deletion = std::async(std::launch::async, [&] { collections.remove(CollectionId::of("other")); });
+  removing.wait();
+  EXPECT_TRUE(storage.hasPendingRetirements());
+  auto sweep = std::async(std::launch::async, [&] { collections.expireRetirements(); });
+  auto status = sweep.wait_for(std::chrono::seconds(10));
+  resume.count_down();
+  deletion.get();
+  sweep.get();
+  EXPECT_EQ(std::future_status::ready, status);
+  EXPECT_FALSE(collections.get(CollectionId::of("other")));
+  collections.expireRetirements();
+  EXPECT_FALSE(storage.hasPendingRetirements());
 }
 
 TEST_F(CollectionsTest, tenantsSeparateSameNamedCollections) {

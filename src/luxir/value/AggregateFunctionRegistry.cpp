@@ -1382,6 +1382,85 @@ ResolvedAggregate resolvePercentile(
   return {BucketValueType::DOUBLE, input->nature, ops};
 }
 
+// value_count: the number of values, an uint64_t that cannot overflow (a
+// request sees fewer than 2^63 values). A bare column binds with countsValues,
+// so its raw inputs are per-document value counts (BoundValueCounts) read from
+// the column shape: every stored value counts, a repeat in an ARRAY included,
+// for every type. A document without values still adds a count of 0 and an
+// empty domain counts 0. Any other input counts each value it yields. The
+// parser lowers sum(count(f)) over a bare column f to value_count(f), so both
+// share one state.
+LUXIR_UNALIGNED_START
+struct ValueCountState {
+  uint64_t values = 0;
+  bool seen = false;
+} LUXIR_UNALIGNED_END;
+
+void addValueCountBy(void* target, uint64_t count) {
+  ValueCountState state = loadState<ValueCountState>(target);
+  storeState(target, ValueCountState{state.values + count, true});
+}
+
+void addValueCount(void* target, const ValueResult& value,
+                   std::span<const AggregateConstant> arguments) {
+  unused(value);
+  unused(arguments);
+  addValueCountBy(target, 1);
+}
+
+void addValueCountBatch(void* target, std::span<const ScalarValueResult> values,
+                        std::span<const AggregateConstant> arguments) {
+  unused(arguments);
+  if (values.empty()) return;
+  uint64_t count = 0;
+  for (const ScalarValueResult& value : values) count += value.valid ? 1 : 0;
+  addValueCountBy(target, count);
+}
+
+void addValueCountRaw(void* target, int64_t count, FieldType::Type columnType,
+                      std::span<const AggregateConstant> arguments) {
+  unused(columnType);
+  unused(arguments);
+  assert(count >= 0);
+  addValueCountBy(target, (uint64_t)count);
+}
+
+void addValueCountRawBatch(void* target, std::span<const int64_t> counts,
+                           FieldType::Type columnType,
+                           std::span<const AggregateConstant> arguments) {
+  unused(columnType);
+  unused(arguments);
+  if (counts.empty()) return;
+  uint64_t count = 0;
+  for (int64_t value : counts) count += (uint64_t)value;
+  addValueCountBy(target, count);
+}
+
+void mergeValueCount(void* target, const void* source,
+                     std::span<const AggregateConstant> arguments) {
+  unused(arguments);
+  ValueCountState state = loadState<ValueCountState>(source);
+  if (state.seen) addValueCountBy(target, state.values);
+}
+
+// No value to count is 0, not missing.
+BucketScalar finishValueCount(const void* source,
+                              std::span<const AggregateConstant> arguments) {
+  unused(arguments);
+  return BucketScalar::integer((__int128)loadState<ValueCountState>(source).values);
+}
+
+ResolvedAggregate resolveValueCount(
+    const ValueNode* input, std::span<AggregateConstant> arguments) {
+  unused(input);
+  assert(arguments.empty());
+  AggregateStateOps ops{sizeof(ValueCountState), initState<ValueCountState>, addValueCount,
+      addValueCountBatch, addValueCountRaw, addValueCountRawBatch, mergeValueCount,
+      finishValueCount, addKeyedRaw<addValueCountRaw>};
+  ops.countsValues = true;
+  return {BucketValueType::INT128, ValueNature::NUMBER, ops};
+}
+
 AggregateConstant canonicalCardinalityArgument(
     std::span<const AggregateConstant> arguments, uint8_t index) {
   assert(index == 0);
@@ -1400,6 +1479,7 @@ constexpr AggregateFunction FUNCTIONS[] = {
     {"min", 1, 1, resolveMin, false, 0, nullptr, NaturePolicy::SAME},
     {"max", 1, 1, resolveMax, false, 0, nullptr, NaturePolicy::SAME},
     {"cardinality", 1, 2, resolveCardinality, true, 0, canonicalCardinalityArgument, NaturePolicy::RAW},
+    {"value_count", 1, 1, resolveValueCount, true, 0, nullptr, NaturePolicy::RAW, true},
     {"percentile_rank", 2, 2, resolveRank, true},
     {"percentile", 2, 3, resolvePercentile, true, 1, canonicalPercentileArgument, NaturePolicy::DECIMAL},
     {"cardinality_state", 1, 2, resolveCardinalityState, true, 0, canonicalCardinalityArgument,
@@ -1408,6 +1488,11 @@ constexpr AggregateFunction FUNCTIONS[] = {
 };
 
 } // namespace
+
+const AggregateFunction& AggregateFunctionRegistry::valueCount() {
+  static const AggregateFunction& function = *find("value_count");
+  return function;
+}
 
 bool AggregateFunction::sameStateArguments(
     std::span<const AggregateConstant> left,

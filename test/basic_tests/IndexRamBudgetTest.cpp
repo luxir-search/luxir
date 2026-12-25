@@ -5,9 +5,45 @@
 
 #include <atomic>
 
-#include "luxir/index/IndexRamBudget.h"
+#include "luxir/index/MergeReservations.h"
 
 using namespace luxir;
+
+TEST(IndexRamBudgetTest, hundredMillionInvertedRowsRefusePlacementBeforeAllocating) {
+  IndexRamBudget pool(256LL << 20);
+  MergeReservations reserves(pool);
+  try {
+    reserves.reservePermutation(100000000);
+    FAIL() << "expected the forward permutation to exceed the configured cap";
+  } catch (const MergeBudgetLimit& error) {
+    EXPECT_EQ(400000000, error.required);
+    EXPECT_EQ(256LL << 20, error.limit);
+    EXPECT_EQ("index_sort_order_budget", error.code);
+  }
+  EXPECT_EQ(0, pool.reservedBytes());
+}
+
+TEST(IndexRamBudgetTest, completionKeepsTheFieldLeaseForTheOverlay) {
+  IndexRamBudget pool(100);
+  auto first = pool.registerMergeDemand([] {});
+  auto second = pool.registerMergeDemand([] {});
+  first.publish(100, 100);
+  second.publish(100, 100);
+  {
+    MergeReservations merge(pool);
+    merge.resume(first);
+    merge.require(merge.output, 100);
+    auto field = merge.output.splitWork(80);
+    merge.returnWork(field);
+    MergeReservations other(pool);
+    EXPECT_THROW(other.resume(second), MergeBudgetBusy);
+    merge.require(merge.workspace, 80);
+    EXPECT_EQ(100, pool.reservedBytes());
+  }
+  MergeReservations other(pool);
+  other.resume(second);
+  EXPECT_EQ(100, other.credit.size());
+}
 
 TEST(IndexRamBudgetTest, UnlimitedBudgetAlwaysAcquires) {
   IndexRamBudget budget;
@@ -111,7 +147,7 @@ TEST(IndexRamBudgetTest, MergeDemandAggregatesCapsAndUnregisters) {
   second.publish(8);
   EXPECT_EQ(10, budget.pendingMergeDemandBytes());
   EXPECT_TRUE(budget.pressureNeeded());
-  EXPECT_FALSE(budget.liveOverBudget());
+  EXPECT_FALSE(budget.needsImmediateRelief());
   EXPECT_GT(pressurePings.load(std::memory_order_relaxed), 0);
 
   first.reset();
@@ -132,9 +168,25 @@ TEST(IndexRamBudgetTest, MergeDemandPressureCappedAtHalfBudget) {
   EXPECT_FALSE(budget.pressureNeeded());
   EXPECT_TRUE(guard->tryResize(6));
   EXPECT_TRUE(budget.pressureNeeded());
-  EXPECT_FALSE(budget.liveOverBudget());
+  EXPECT_FALSE(budget.needsImmediateRelief());
   guard->forceResize(11);
-  EXPECT_TRUE(budget.liveOverBudget());
+  EXPECT_TRUE(budget.needsImmediateRelief());
+}
+
+TEST(IndexRamBudgetTest, CompletionWaitsForActualReleaseOfTheIdleInverter) {
+  IndexRamBudget budget(256);
+  auto idle = budget.forceAcquire(96);
+  int wakes = 0;
+  auto merge = budget.registerMergeDemand([&] { ++wakes; });
+  merge.publish(200, 200);
+  EXPECT_FALSE(budget.needsImmediateRelief());
+  EXPECT_TRUE(budget.needsCompletionSpace());
+  ASSERT_TRUE(idle.tryMarkDrainingForPressure());
+  EXPECT_FALSE(budget.needsImmediateRelief());
+  EXPECT_EQ(0, wakes);
+  idle.release();
+  EXPECT_EQ(1, wakes);
+  ASSERT_TRUE(budget.tryAcquireGuard(200));
 }
 
 TEST(IndexRamBudgetTest, DrainingDiscountsPressureUntilReservationRelease) {

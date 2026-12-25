@@ -4,7 +4,7 @@
 // Standalone measurement of the production cache core through the CacheCore seam: the hot and cold
 // workload of the pin protocol harness (storage-iface-harness-2026-11-28.md), with the virtual calls,
 // a pin account per request and an allocation account, against a plain mmap of the same file.
-// Built by build.sh, on its own: it has its own main and is not part of the luxir test binary.
+// Build the cache_core_bench CMake target to run it.
 //
 // The data file holds, in every 8-byte word, that word's own file offset, so every read is checked.
 //   cache_core_bench key=value ...     (see Config below)
@@ -235,11 +235,6 @@ struct Target {
   uint64_t fsize = 0;
 };
 
-struct Settled {
-  std::atomic<uint32_t> done = 0;
-  ReadView view;
-  std::exception_ptr error;
-};
 
 // What ReadScope::tryPin does: the inline path when it has one, the seam otherwise or when that declines.
 inline std::optional<ReadView> pinVia(Target& target, Ledger& ledger, PinLedger* fast, uint64_t off, uint64_t len) {
@@ -265,15 +260,11 @@ template <class Call> auto insist(uint64_t& refusals, Call&& call) {
 
 // One required ask, waited for: what ReadScope::pin does after a tryPin miss.
 const char* demand(Target& target, Ledger& ledger, uint64_t off, uint64_t len, bool& refused) {
-  Settled settled;
+  CacheResult settled;
   CacheRead read = {target.file, ReadExtent(target.fsize, off, len), PartKind::DOCS};
-  target.core->submit(ledger, std::span<const CacheRead>(&read, 1), {}, [&settled](size_t, ReadView view, std::exception_ptr error) {
-    settled.view = view;
-    settled.error = error;
-    settled.done.store(1);
-    settled.done.notify_one();
-  });
-  settled.done.wait(0);
+  auto submitted = target.core->submit(ledger, std::span(&read, 1), {}, std::span(&settled, 1));
+  if (submitted.error) settled.error = std::move(submitted.error);
+  if (submitted.pending) submitted.pending->finish(0, settled);
   refused = false;
   if (!settled.error) return settled.view.data();
   try {
@@ -547,7 +538,7 @@ int main(int argc, char** argv) {
   if (useCore) {
     // Threads inherit the creator's affinity: read workers share the cold CPUs, the coordinator gets its own.
     if (cfg.pin) pinCpus(16, 14);
-    pool = std::make_shared<ReadIOPool>((uint32_t)cfg.io, 4096);
+    pool = std::make_shared<ReadIOPool>((uint32_t)cfg.io);
     PreadOptions pread;
     pread.direct = cfg.direct != 0;
     auto source = std::make_shared<PreadReadSource>(cfg.file, pool, ReadIdentity{"fs", "bench", "1", ""}, pread);
@@ -626,6 +617,12 @@ int main(int argc, char** argv) {
       for (const PartDef& a : asks) sink += (uintptr_t)pinVia(target, *ledger, fast, a.off, a.len)->data();
     }
     uint64_t t1 = ticks();
+    // The same asks submitted through the seam while the ledger holds them: a submit with nothing to load.
+    for (int r = 0; r < rounds; r++) {
+      bool refused = false;
+      for (const PartDef& a : asks) sink += (uintptr_t)demand(target, *ledger, a.off, a.len, refused);
+    }
+    uint64_t tc = ticks();
     core.release(*ledger);
     for (int r = 0; r < rounds; r++) {
       auto fresh = core.createLedger(ReadRole::REQUEST, pins());
@@ -643,11 +640,13 @@ int main(int argc, char** argv) {
     uint64_t t3 = ticks();
     double n = (double)asks.size();
     double repeat = (double)toNs(t1 - t0) / rounds / n;
+    double covered = (double)toNs(tc - t1) / rounds / n;
     double oneLedger = (double)toNs(t3 - t2) / rounds;
-    double fresh = ((double)toNs(t2 - t1) / rounds - oneLedger) / (n - 1);
-    printf("MICRO tag=%s variant=%s account=%d asks=%zu (pieces=%d parts=%d): repeat ask %.1f ns, new pin %.1f ns, "
-           "ledger create + one pin + release %.0f ns (sink %" PRIu64 ")\n",
-           cfg.tag.c_str(), cfg.variant.c_str(), cfg.account, asks.size(), cfg.pieces, cfg.parts, repeat, fresh, oneLedger,
+    double fresh = ((double)toNs(t2 - tc) / rounds - oneLedger) / (n - 1);
+    printf("MICRO tag=%s variant=%s account=%d asks=%zu (pieces=%d parts=%d): repeat ask %.1f ns, covered submit %.1f ns, "
+           "new pin %.1f ns, ledger create + one pin + release %.0f ns (sink %" PRIu64 ")\n",
+           cfg.tag.c_str(), cfg.variant.c_str(), cfg.account, asks.size(), cfg.pieces, cfg.parts, repeat, covered, fresh,
+           oneLedger,
            sink & 1);
     target.file.reset();
     cache.reset();

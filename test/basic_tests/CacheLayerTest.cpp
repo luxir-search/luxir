@@ -6,12 +6,14 @@
 #include "test/CacheTestUtils.h"
 #include "test/TestUtils.h"
 #include "luxir/store/ReadAdvice.h"
+#include "luxir/server/Prometheus.h"
 #include "luxir/server/Stats.h"
 #include "luxir/store/ReadRound.h"
 #include "luxir/store/ReadScope.h"
 #include "luxir/store/ReadOnlyDirectory.h"
 #include "luxir/store/StorageReadError.h"
 #include "luxir/store/cache/CacheDirFactory.h"
+#include "luxir/index/SegmentMerger.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -179,6 +181,25 @@ TEST(CacheLayerConfigurationTest, HeadroomOptionsExposeTheEffectiveGapAndForcedR
   }
 }
 
+TEST(CacheLayerConfigurationTest, MergeGapOptionReachesTheCacheAndLocalSourcesDeclareNoGap) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-cache-gap-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  {
+    auto config = cachedConfig("fs", path.string());
+    CLI::App app; config.addOptions(app);
+    app.parse("--store.option cache.merge-gap-bytes=1MiB");
+    LuxirNode node(config, LuxirNode::Mode::PULL);
+    populate(node);
+    query(node, CollectionId::of("main"));
+    EXPECT_NE(std::string::npos, node.collections().storage().describe().find("merge-gap-bytes=1048576]"));
+    auto dir = node.getCollection("main")->getShard()->getDirectory();
+    EXPECT_EQ(0u, dir->openSource("STATE")->shape().gapBytes);  // Local reads keep the ratio alone.
+  }
+  auto config = cachedConfig();
+  config.store.options["cache"]["merge-gap-bytes"] = "2GiB";
+  EXPECT_THROW((LuxirNode(config, LuxirNode::Mode::PULL)), std::invalid_argument);
+}
+
 TEST(CacheLayerConfigurationTest, PinLimitIsConfiguredSeparatelyFromHeapAndStorageLimits) {
   auto config = cachedConfig();
   CLI::App app; config.addOptions(app);
@@ -217,6 +238,108 @@ TEST(CacheLayerConfigurationTest, ReadOnlySharedNodeQueriesThroughTheCacheAndFol
   reader.collections().refreshSharedStorage(reader.getControlExecutor()).get();
   query(reader, CollectionId::of("main"), 3);
   EXPECT_GT(reader.collections().storage().find<CacheDirFactory>()->cacheStorage()->engine()->stats().fetches, fetches);
+}
+
+TEST(CacheLayerConfigurationTest, SearchProfilesAndServiceStatsCountColdReads) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-cache-reads-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  auto config = cachedConfig("shared_fs", path.string());
+  config.store.layers.clear(); config.store.options.clear();
+  LuxirNode writer(config, LuxirNode::Mode::PULL);
+  {
+    // Larger than a few cache chunks, so the request reads more than the reader's open did.
+    std::vector<Doc> docs;
+    for (int i = 0; i < 30000; i++) docs.push_back(flatdoc("id", std::to_string(i), "text_w", "w" + std::to_string(i)));
+    CollectionHelper h(writer, "main");
+    ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  config = cachedConfig("shared_fs", path.string());
+  config.read_only = true; config.node.id = "cache-reader";
+  LuxirNode reader(config, LuxirNode::Mode::PULL);
+  auto service = [&](LuxirNode& node) {
+    std::pmr::monotonic_buffer_resource resource;
+    api::StatsResponse response;
+    gatherStats(node, {}, response, resource);
+    auto& s = *response.service;
+    return std::array{s.search_read_rounds, s.search_read_ranges, s.search_read_bytes,
+                      s.search_source_requests, s.search_source_bytes};
+  };
+  auto profiled = [&](LuxirNode& node) {
+    auto req = localReq(node.getSearchEngine());
+    req->collection("main").profile();
+    req->topDocs("q").matchQuery("text_w", "w29999").fields({"id"});
+    req->execute(-2);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    auto& p = *req->responses.back()->proto.profile;
+    return std::array{p.read_rounds, p.read_ranges, p.read_bytes, p.source_requests, p.source_bytes};
+  };
+  auto cold = profiled(reader);
+  EXPECT_GT(cold[0], 0u); EXPECT_GE(cold[1], cold[0]); EXPECT_GE(cold[2], cold[1]);
+  EXPECT_GT(cold[3], 0u); EXPECT_GE(cold[4], 64u << 10);  // Whole chunks, from preads.
+  EXPECT_EQ(cold, service(reader));
+  EXPECT_EQ((std::array<uint64_t, 5>{}), profiled(reader));  // Warm: the cache holds it all.
+  EXPECT_EQ(cold, service(reader));
+  EXPECT_EQ((std::array<uint64_t, 5>{}), profiled(writer));  // Direct images read nothing in rounds.
+  EXPECT_EQ((std::array<uint64_t, 5>{}), service(writer));
+}
+
+TEST(CacheLayerConfigurationTest, NodeStatsExportCacheFetchesAndResidency) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-cache-stats-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  auto config = cachedConfig("shared_fs", path.string());
+  config.store.layers.clear(); config.store.options.clear();
+  LuxirNode writer(config, LuxirNode::Mode::PULL);
+  {
+    // Larger than a few cache chunks, so the request reads more than the reader's open did.
+    std::vector<Doc> docs;
+    for (int i = 0; i < 30000; i++) docs.push_back(flatdoc("id", std::to_string(i), "text_w", "w" + std::to_string(i)));
+    CollectionHelper h(writer, "main");
+    ASSERT_TRUE(h.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  config = cachedConfig("shared_fs", path.string());
+  config.read_only = true; config.node.id = "cache-reader";
+  LuxirNode reader(config, LuxirNode::Mode::PULL);
+  auto search = [&] {
+    auto req = localReq(reader.getSearchEngine());
+    req->collection("main");
+    req->topDocs("q").matchQuery("text_w", "w29999").fields({"id"});
+    req->execute(-2);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+  };
+  auto* cache = reader.collections().storage().find<CacheDirFactory>();
+  ASSERT_NE(nullptr, cache);
+  auto settled = [&] { return waitForCache([&] { return cache->stats().loadingBytes == 0; }); };
+  auto rangeCache = [](LuxirNode& node, std::string* metrics = nullptr) {
+    std::pmr::monotonic_buffer_resource resource;
+    api::StatsResponse response;
+    gatherStats(node, {}, response, resource);
+    if (metrics) *metrics = renderPrometheus(response);
+    return response.memory->range_cache;
+  };
+  ASSERT_TRUE(settled());
+  auto before = rangeCache(reader);
+  ASSERT_TRUE(before);
+  EXPECT_EQ(CAPACITY, before->capacity_bytes);
+  EXPECT_EQ(64u << 10, before->chunk_bytes);
+  search();
+  ASSERT_TRUE(settled());
+  std::string metrics;
+  auto cold = rangeCache(reader, &metrics);
+  EXPECT_GT(cold->fetches, before->fetches);
+  EXPECT_GT(cold->fetch_bytes, before->fetch_bytes);
+  EXPECT_GT(cold->resident_bytes, 0u);
+  EXPECT_LE(cold->charged_bytes, cold->peak_charged_bytes);
+  EXPECT_LE(cold->charged_bytes, CAPACITY);
+  EXPECT_EQ(0u, cold->admission_failures);
+  EXPECT_NE(std::string::npos, metrics.find("luxir_range_cache_fetches_total " + std::to_string(cold->fetches) + "\n"));
+  EXPECT_NE(std::string::npos, metrics.find("luxir_range_cache_fetch_bytes_total " + std::to_string(cold->fetch_bytes) + "\n"));
+  search();  // Warm: the cache holds it all.
+  ASSERT_TRUE(settled());
+  auto warm = rangeCache(reader);
+  EXPECT_EQ(cold->fetches, warm->fetches);
+  EXPECT_EQ(cold->fetch_bytes, warm->fetch_bytes);
+  EXPECT_FALSE(rangeCache(writer, &metrics));  // No cache layer, no section and no series.
+  EXPECT_EQ(std::string::npos, metrics.find("luxir_range_cache_"));
 }
 
 TEST(CacheLayerConfigurationTest, SourceWrappersFillTheCacheAndExpiryKeepsItsIdentity) {
@@ -299,3 +422,238 @@ TEST(CacheLayerConfigurationTest, CheckedWrapperEnforcesBothOpenPathsAndRamLimit
   EXPECT_TRUE(waitForCache([&] { return storage->engine()->stats().loadingBytes == 0; }));
   EXPECT_LE(node.storageBytes(), 1u << 20);
 }
+
+TEST(CacheLayerConfigurationTest, ChunkSizeOptionReachesTheCache) {
+  // A chunk is at least a page, so the non-default size is two pages.
+  uint64_t chunk = 2 * minCacheChunk();
+  if (chunk > (64 << 10)) GTEST_SKIP() << "only the default chunk size fits this page size";
+  auto config = cachedConfig();
+  config.store.options["cache"]["chunk-bytes"] = std::to_string(chunk >> 10) + "KiB";
+  {
+    LuxirNode node(config, LuxirNode::Mode::PULL);
+    populate(node);
+    query(node, CollectionId::of("main"));
+    EXPECT_NE(std::string::npos,
+              node.collections().storage().describe().find("chunk-bytes=" + std::to_string(chunk) + ","));
+    EXPECT_EQ(chunk, node.collections().storage().find<CacheDirFactory>()->chunkBytes());
+  }
+  for (auto invalid : {"2KiB", "12KiB", "128KiB"}) {
+    config.store.options["cache"]["chunk-bytes"] = invalid;
+    EXPECT_THROW((LuxirNode(config, LuxirNode::Mode::PULL)), std::invalid_argument) << invalid;
+  }
+}
+
+// A force merge whose inputs are several times the cache: each batch releases
+// what it read, and a term merge holds only windows of its sources.
+class CacheLimitedMergeTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(CacheLimitedMergeTest, MergesInputsLargerThanTheCache) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-cache-merge-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  auto window = SegmentMerger::readWindowBytes;
+  SegmentMerger::readWindowBytes = 64 << 10;
+  auto restore = scope_guard([&] { SegmentMerger::readWindowBytes = window; });
+  auto config = cachedConfig("fs", path.string());
+  config.store.options["cache"]["bytes"] = "16MiB";
+  config.index.merge_factor = 1000;
+  LuxirNode node(config, LuxirNode::Mode::PULL);
+  CollectionHelper h(node);
+  if (GetParam()) {
+    std::pmr::monotonic_buffer_resource arena;
+    api::SchemaDef def;
+    std::string error;
+    ASSERT_TRUE(api::read_json(def, R"({"index_sort":{"keys":[{"field":"rank_i"}]}})", arena, &error)) << error;
+    h.collection().updateSchema(def, api::SchemaRequest_::Mode::SET);
+  }
+  constexpr int SEGMENTS = 4, DOCS = 8000, WORDS = 250;
+  uint64_t random = 7;
+  auto next = [&] { return random = random * 6364136223846793005ULL + 1442695040888963407ULL; };
+  for (int seg = 0; seg < SEGMENTS; ++seg) {
+    CollectionHelper::UpdateBuilder update;
+    for (int i = 0; i < DOCS; ++i) {
+      int id = seg * DOCS + i;
+      std::string words = i % 2 ? "needle thread " : "needle ";
+      for (int w = 0; w < WORDS; ++w) words += "w" + std::to_string((next() >> 33) % (w % 2 ? 50 : 100000)) + " ";
+      update.add(flatdoc("id", std::to_string(id), "body_w", words, "rank_i", (int)(next() % 1000),
+                         "key_s", "key-" + std::to_string(next())));
+    }
+    ASSERT_TRUE(h.submit(update.commit()).success);
+  }
+  std::vector<std::string> deleted;
+  for (int i = 0; i < SEGMENTS * DOCS; i += 97) deleted.push_back(std::to_string(i));
+  ASSERT_TRUE(h.deleteByIds(deleted, UpdateMessage::COMMIT).success);
+
+  auto counts = [&] {
+    std::vector<uint64_t> out;
+    auto count = [&](auto build) {
+      auto req = localReq(node.getSearchEngine());
+      req->collection("main");
+      auto& top = req->topDocs("q");
+      build(top);
+      top.withStats().limit(1);
+      req->execute(-2);
+      EXPECT_TRUE(req->ok()) << req->errorMsg();
+      out.push_back(req->responses[0]->proto.ops.at("q")->docList()->found.value());
+    };
+    for (auto term : {"needle", "thread", "w0", "w7", "w49", "w1234"})
+      count([&](auto& top) { top.matchQuery("body_w", term); });
+    count([&](auto& top) { top.phraseQuery("body_w", {"needle", "thread"}); });
+    for (int i = 0; i < 40; ++i) {
+      auto first = "w" + std::to_string(i), second = "w" + std::to_string((i * 7) % 50);
+      count([&](auto& top) { top.phraseQuery("body_w", {first, second}); });
+    }
+    return out;
+  };
+  auto before = counts();
+  uint64_t bytes = 0;
+  for (auto& file : std::filesystem::recursive_directory_iterator(path))
+    if (file.is_regular_file()) bytes += file.file_size();
+  ASSERT_GT(bytes, 2 * (16ULL << 20));
+
+  CollectionHelper::UpdateBuilder merge;
+  auto merged = h.submit(merge.commit(true, 1));
+  ASSERT_TRUE(merged.success) << merged.error_code << " " << merged.error_message;
+  ASSERT_EQ(1u, h.durableSegmentCount());
+  EXPECT_EQ(before, counts());
+}
+
+INSTANTIATE_TEST_SUITE_P(Orders, CacheLimitedMergeTest, ::testing::Bool());
+
+namespace {
+// How a force merge is made to fail, and what it must leave behind: every
+// document, unchanged, in this process and after a restart.
+struct MergeFault {
+  const char* name;
+  const char* signal;    // a Signal to throw from (nullptr: none)
+  int after;             // emissions of it that pass first
+  bool indexSort;
+  const char* cacheBytes;
+  int fullFileAfter;     // >= 0: that many files opened by the merge write normally, the next to /dev/full
+};
+std::ostream& operator<<(std::ostream& out, const MergeFault& fault) { return out << fault.name; }
+}  // namespace
+
+class MergeFaultTest : public ::testing::TestWithParam<MergeFault> {};
+
+TEST_P(MergeFaultTest, FailedMergeKeepsEveryDocument) {
+  auto fault = GetParam();
+  auto path = std::filesystem::temp_directory_path() / ("luxir-merge-fault-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  auto config = cachedConfig("fs", path.string());
+  config.store.options["cache"]["bytes"] = "64MiB";
+  config.index.merge_factor = 1000;
+  constexpr int SEGMENTS = 4, DOCS = 3000, WORDS = 120;
+  auto contents = [&](LuxirNode& node) {
+    std::vector<uint64_t> out;
+    auto run = [&](auto build) {
+      auto req = localReq(node.getSearchEngine());
+      req->collection("main");
+      auto& top = req->topDocs("q");
+      build(top);
+      top.withStats().fields({"id", "key_s", "rank_i"}).limit(SEGMENTS * DOCS);
+      req->execute(-2);
+      EXPECT_TRUE(req->ok()) << req->errorMsg();
+      if (!req->ok()) return;
+      out.push_back(req->responses[0]->proto.ops.at("q")->docList()->found.value());
+      // Order-free digest of the returned rows: a merge may renumber documents.
+      std::vector<uint64_t> rows;
+      for (auto& doc : req->getAllDocs("q")) rows.push_back(std::hash<std::string>{}(test::docToString(doc)));
+      std::ranges::sort(rows);
+      uint64_t digest = 0;
+      for (auto row : rows) digest = digest * 1099511628211ULL + row;
+      out.push_back(rows.size());
+      out.push_back(digest);
+    };
+    run([&](auto& top) { top.matchQuery("body_w", "needle"); });
+    for (auto term : {"thread", "w0", "w7", "w49", "w1234"}) run([&](auto& top) { top.matchQuery("body_w", term); });
+    run([&](auto& top) { top.phraseQuery("body_w", {"needle", "thread"}); });
+    return out;
+  };
+  std::vector<uint64_t> before;
+  {
+    LuxirNode node(config);
+    CollectionHelper h(node);
+    if (fault.indexSort) {
+      std::pmr::monotonic_buffer_resource arena;
+      api::SchemaDef def;
+      std::string error;
+      ASSERT_TRUE(api::read_json(def, R"({"index_sort":{"keys":[{"field":"rank_i"}]}})", arena, &error)) << error;
+      h.collection().updateSchema(def, api::SchemaRequest_::Mode::SET);
+    }
+    uint64_t random = 7;
+    auto next = [&] { return random = random * 6364136223846793005ULL + 1442695040888963407ULL; };
+    for (int seg = 0; seg < SEGMENTS; ++seg) {
+      CollectionHelper::UpdateBuilder update;
+      for (int i = 0; i < DOCS; ++i) {
+        int id = seg * DOCS + i;
+        std::string words = i % 2 ? "needle thread " : "needle ";
+        for (int w = 0; w < WORDS; ++w) words += "w" + std::to_string((next() >> 33) % (w % 2 ? 50 : 100000)) + " ";
+        update.add(flatdoc("id", std::to_string(id), "body_w", words, "rank_i", (int)(next() % 1000),
+                           "key_s", "key-" + std::to_string(next())));
+      }
+      ASSERT_TRUE(h.submit(update.commit()).success);
+    }
+    before = contents(node);
+    ASSERT_FALSE(HasFailure());
+  }
+
+  {
+    // The restart with the cache size under test.
+    auto limited = config;
+    limited.store.options["cache"]["bytes"] = fault.cacheBytes;
+    LuxirNode node(limited);
+    CollectionHelper h(node);
+    std::atomic<int> emitted = 0, opened = 0;
+    std::atomic<bool> merging = false;
+    Signal::listen("mergeOrderStart", [&](void*, void*, void*) -> void* { merging = true; return nullptr; });
+    if (fault.signal) {
+      Signal::listen(fault.signal, [&](void*, void*, void*) -> void* {
+        if (emitted++ == fault.after) throw std::runtime_error("injected merge failure");
+        return nullptr;
+      });
+    }
+    if (fault.fullFileAfter >= 0) {
+      Signal::listen("fsFileOpened", [&](void*, void*, void* fd) -> void* {
+        if (merging && opened++ == fault.fullFileAfter) {
+          int full = ::open("/dev/full", O_WRONLY);
+          EXPECT_GE(::dup2(full, *(int*)fd), 0);
+          ::close(full);
+        }
+        return nullptr;
+      });
+    }
+    auto unlisten = scope_guard([&] {
+      Signal::unlisten("mergeOrderStart");
+      Signal::unlisten("fsFileOpened");
+      if (fault.signal) Signal::unlisten(fault.signal);
+    });
+    CollectionHelper::UpdateBuilder merge;
+    auto merged = h.submit(merge.commit(true, 1));
+    h.getIndexWriter()->testDrain();
+    fprintf(stderr, "FAULT %s merged=%d emitted=%d opened=%d segments=%zu %s\n", fault.name, (int)merged.success,
+            emitted.load(), opened.load(), h.durableSegmentCount(), merged.error_message.c_str());
+    EXPECT_FALSE(merged.success) << "the fault did not fail the merge";
+  }
+
+  {
+    LuxirNode node(config);
+    EXPECT_EQ(before, contents(node)) << "after restart";
+    CollectionHelper h(node);
+    CollectionHelper::UpdateBuilder merge;
+    auto merged = h.submit(merge.commit(true, 1));
+    EXPECT_TRUE(merged.success) << merged.error_message;
+    EXPECT_EQ(1u, h.durableSegmentCount());
+    EXPECT_EQ(before, contents(node)) << "after the retried merge";
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(Faults, MergeFaultTest, ::testing::Values(
+    MergeFault{"cacheFull", nullptr, 0, false, "2MiB", -1},
+    MergeFault{"cacheFullSorted", nullptr, 0, true, "2MiB", -1},
+    MergeFault{"firstLane", "mergeFieldLane", 0, false, "64MiB", -1},
+    MergeFault{"thirdLane", "mergeFieldLane", 2, false, "64MiB", -1},
+    MergeFault{"midTerms", "mergePostingStreams", 500, true, "64MiB", -1},
+    MergeFault{"lastBatch", "segmentMergeBody", 2, true, "64MiB", -1},
+    MergeFault{"mergedOutput", "mergeVectorOverlayPrepare", 0, false, "64MiB", -1},
+    MergeFault{"diskFull0", nullptr, 0, false, "64MiB", 0},
+    MergeFault{"diskFull1", nullptr, 0, true, "64MiB", 1}));

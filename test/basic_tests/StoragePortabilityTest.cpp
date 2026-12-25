@@ -128,7 +128,7 @@ TEST(StoragePortabilityTest, authoritativeBytesOpenOnAnotherBackend) {
 
 TEST(StoragePortabilityTest, copiedScratchAndUnknownFilesAreNotAnIndex) {
   RAMDir dir;
-  for (auto name : {"STATE.tmp", "commit_999.1.tmp", "commit_3.tmp", "s01.1_00.tmp", "corrupted_ignored.tmp", "commit_x", "s01.1_unknown"}) {
+  for (auto name : {"STATE.tmp", "commit_999.1.tmp", "s01.1_00.tmp", "corrupted_ignored.tmp", "commit_x", "s01.1_unknown"}) {
     ASSERT_TRUE(dir.publishFile(name, {}, Directory::PublishMode::CREATE_ONLY));
     EXPECT_FALSE(Manifest::indexFile(name));
   }

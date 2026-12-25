@@ -168,8 +168,9 @@ public:
   ~IntColHandler() override = default;
 
   void index(Inverter& inverter, const IndexVal& val) override {
-    // explicit null means "no value", same as an absent field
-    if (coerce::isNull(val)) return;
+    // explicit null means "no value", same as an absent field; a numeric
+    // variant under a non-numeric field sees an empty string here
+    if (coerce::isNull(val) || (fieldType->emptyStringIsMissing && coerce::isEmptyString(val))) return;
     indexSingle(inverter, fieldType->coerceColInt64(
         val, std::string_view(fieldName), inverter.coerceContext));
   }
@@ -181,8 +182,13 @@ public:
   }
 
   void indexSingle(Inverter& inverter, int64_t val) {
-    longStream.addVal(inverter.pool, val);
-    docs.addDoc(inverter.pool, inverter.getDoc());
+    try {
+      longStream.addVal(inverter.pool, val);
+      docs.addDoc(inverter.pool, inverter.getDoc());
+    } catch (...) {
+      inverter.fail(std::current_exception());
+      throw;
+    }
     numValues++;
   }
 
@@ -281,12 +287,13 @@ public:
       index(inverter, std::get<int64_t>(val.kind));
       return;
     }
-    if (coerce::isNull(val)) return;
+    if (coerce::isNull(val) || (fieldType->emptyStringIsMissing && coerce::isEmptyString(val))) return;
     // Validate/materialize before mutating any stream. A failed coercion may
     // retain scratch capacity, which still belongs to the inverter's budget.
     docValues.clear();
     auto account = scope_guard([&] { accountExtraRam(inverter, docValues.capacity() * sizeof(int64_t)); });
     bool wasArray = coerce::forEachElement(val, [&](const IndexVal& elem) {
+      if (fieldType->emptyStringIsMissing && coerce::isEmptyString(elem)) return;
       docValues.push_back(fieldType->coerceColInt64(
           elem, std::string_view(fieldName), inverter.coerceContext));
     });
@@ -324,11 +331,16 @@ public:
       std::ranges::sort(docValues);
       docValues.erase(std::unique(docValues.begin(), docValues.end()), docValues.end());
     }
-    for (int64_t val : docValues) longStream.addVal(inverter.pool, val);
-    int64_t n = (int64_t)docValues.size();
-    numValues += n;
-    docs.addDoc(inverter.pool, inverter.getDoc());
-    lengthStream.addVal(inverter.pool, n);
+    try {
+      for (int64_t val : docValues) longStream.addVal(inverter.pool, val);
+      int64_t n = (int64_t)docValues.size();
+      numValues += n;
+      docs.addDoc(inverter.pool, inverter.getDoc());
+      lengthStream.addVal(inverter.pool, n);
+    } catch (...) {
+      inverter.fail(std::current_exception());
+      throw;
+    }
     docsWithField++;
   }
 

@@ -267,6 +267,15 @@ hash_bucket(account_id_l, 100, 7) < 10 ? 1.2 : 1
 
 boosts a fixed 10% of accounts.
 
+## Plugin functions
+
+A plugin can add functions (see `docs/dev/plugins.md`), which take field names,
+numbers, quoted strings (`'text'` or `"text"`) and `$variables` as arguments.
+Strings are arguments of plugin functions only. A plugin function that reads a
+multi-valued field picks one value: wrap the call in `min(...)` or `max(...)`, or
+sort on it with mode `min` or `max`. A sort on a plugin function may skip
+documents the plugin proves cannot rank, with the same results.
+
 ## Porting Lucene expressions and Painless scripts
 
 Scoring scripts need rewriting to use Luxir expressions. The following

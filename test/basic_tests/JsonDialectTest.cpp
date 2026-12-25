@@ -150,6 +150,20 @@ TEST(JsonDialect, ValNumberArrays) {
   }
 }
 
+// Composite cursor components have independent types, even for an all-number array.
+TEST(JsonDialect, CompositeCursor) {
+  std::pmr::monotonic_buffer_resource mr;
+  P::SearchOp op, decoded;
+  ASSERT_TRUE(P::read_json(op, R"({"composite_facet":{"after":[9007199254740993,0.5]}})", mr));
+  std::vector<std::byte> wire;
+  ASSERT_TRUE(P::encode(op, wire));
+  ASSERT_TRUE(P::decode(decoded, P::copyToPaddedInput(wire, mr), mr));
+  auto keys = std::get<P::CompositeFacet>(decoded.kind).after;
+  ASSERT_EQ(2u, keys.size());
+  EXPECT_EQ(std::get<int64_t>(keys[0].kind), 9007199254740993);
+  EXPECT_EQ(std::get<double>(keys[1].kind), 0.5);
+}
+
 // Malformed numbers stay JSON errors, as scalars and in any array position.
 TEST(JsonDialect, ValNumberRejects) {
   std::pmr::monotonic_buffer_resource mr;
@@ -381,12 +395,42 @@ TEST(JsonDialect, MatchSugar) {
   EXPECT_EQ(m.operator_, P::Match::Operator::AND);
   EXPECT_EQ(m.min_match, 1);
 
+  m = {};
+  ASSERT_TRUE(P::read_json(m, R"({"analyzer":"english","keyword":"dune"})", mr));
+  EXPECT_EQ(m.field, "keyword");
+  EXPECT_EQ(m.analyzer, "english");
+  EXPECT_EQ(std::get<std::string_view>(m.val->kind), "dune");
+
+  m = {};
+  ASSERT_TRUE(P::read_json(m, R"({"title_w":"dune","fuzziness":"AUTO:3,6","prefix_length":0,)"
+                              R"("max_expansions":9,"transpositions":false,)"
+                              R"("fuzzy_rewrite":"top_terms"})", mr));
+  EXPECT_EQ(m.field, "title_w");
+  EXPECT_EQ(*m.fuzziness, "AUTO:3,6");
+  EXPECT_EQ(*m.prefix_length, 0);
+  EXPECT_EQ(*m.max_expansions, 9);
+  EXPECT_FALSE(*m.transpositions);
+  EXPECT_EQ(*m.fuzzy_rewrite, P::FuzzyRewrite::TOP_TERMS);
+
   // two unknown keys / sugar mixed with explicit field or val are rejected
   EXPECT_FALSE(P::read_json(m, R"({"a":"x","b":"y"})", mr));
   EXPECT_FALSE(P::read_json(m, R"({"field":"a","b":"y"})", mr));
   std::string err;
   EXPECT_FALSE(P::read_json(m, R"({"title_w":"x","val":"y"})", mr, &err));
   EXPECT_FALSE(err.empty());
+}
+
+TEST(JsonDialect, FuzzyOptions) {
+  std::pmr::monotonic_buffer_resource mr;
+  P::Query q;
+  ASSERT_TRUE(P::read_json(q, R"({"fuzzy":{"field":"name_s","term":"smith",)"
+                              R"("fuzziness":"AUTO:4,8","transpositions":false,)"
+                              R"("rewrite":"constant_score","rewrite_size":3}})", mr));
+  const auto& f = std::get<P::FuzzyQuery>(q.kind);
+  EXPECT_EQ(*f.fuzziness, "AUTO:4,8");
+  EXPECT_FALSE(*f.transpositions);
+  EXPECT_EQ(f.rewrite, P::FuzzyRewrite::CONSTANT_SCORE);
+  EXPECT_EQ(f.rewrite_size, 3);
 }
 
 TEST(JsonDialect, RangeQuery) {
@@ -554,6 +598,22 @@ TEST(JsonDialect, OpDomainUsesStrictKeysAndBareFilterQueries) {
   EXPECT_FALSE(P::read_json(unknown, R"json({"expr_op":"sum(price_i)",
     "domain":{"query":{"all":true},"unknown":1}})json", mr, &error));
   EXPECT_NE(std::string::npos, error.find("unknown")) << error;
+}
+
+TEST(JsonDialect, OptionalStringsOutliveJsonInput) {
+  std::pmr::monotonic_buffer_resource mr;
+  P::Query q;
+  std::string json = R"({"name":"red","fuzzy":{"field":"color","term":"red","fuzziness":"\u0041UTO"}})";
+  ASSERT_TRUE(P::read_json(q, json, mr));
+  // The HTTP body can be reused before the search runs. Cover both the
+  // hand-written Query reader and the generated FuzzyQuery reader.
+  std::memset(json.data(), 'Z', json.size());
+  EXPECT_EQ("red", q.name);
+  EXPECT_EQ("AUTO", std::get<P::FuzzyQuery>(q.kind).fuzziness);
+
+  P::Query unnamed;
+  ASSERT_TRUE(P::read_json(unnamed, R"({"all":true,"name":null})", mr));
+  EXPECT_FALSE(unnamed.name);
 }
 
 TEST(JsonDialect, QueryBoostSiblingSugarAndArm) {
@@ -917,6 +977,26 @@ TEST(JsonDialect, MultiMatchWeightedFields) {
   ASSERT_TRUE(match.fields[0].weight);
   EXPECT_FLOAT_EQ(2.0f, *match.fields[0].weight);
   EXPECT_FALSE(match.fields[1].weight);
+
+  P::Query simple;
+  ASSERT_TRUE(P::read_json(simple, R"({"simple_query":{"q":"dune","fields":["title_t^2","body_t"]}})", mr));
+  EXPECT_EQ(2.0f, std::get<P::SimpleQuery>(simple.kind).fields[0].weight);
+  EXPECT_EQ("body_t", std::get<P::SimpleQuery>(simple.kind).fields[1].field);
+  ASSERT_TRUE(P::read_json(simple,
+      R"({"simple_query":{"qualifiers":{"t":{"fields":["title_t^2","body_t"]},"year":{"fields":["year_i"],"filter":true}}}})", mr));
+  std::string simpleJson;
+  ASSERT_TRUE(P::write_json(simple, simpleJson));
+  EXPECT_EQ(R"({"simple_query":{"qualifiers":{"t":{"fields":[{"field":"title_t","weight":2},{"field":"body_t"}]},"year":{"fields":[{"field":"year_i"}],"filter":true}}}})",
+            simpleJson);
+  // A list of names is an entry without settings for each.
+  ASSERT_TRUE(P::read_json(simple, R"({"simple_query":{"qualifiers":[ "title_t", "*_attr" ],"q":"dune"}})", mr));
+  ASSERT_TRUE(P::write_json(simple, simpleJson));
+  EXPECT_EQ(R"({"simple_query":{"q":"dune","qualifiers":{"title_t":{},"*_attr":{}}}})", simpleJson);
+  ASSERT_TRUE(P::read_json(simple, R"({"simple_query":{"qualifiers":[]}})", mr));
+  EXPECT_TRUE(std::get<P::SimpleQuery>(simple.kind).qualifiers.empty());
+  for (auto list : {R"([1])", R"(["a")", R"(["a",])", R"("a")", R"([{"a":{}}])", "[\"\xff\"]"}) {
+    EXPECT_FALSE(P::read_json(simple, std::format(R"({{"simple_query":{{"qualifiers":{}}}}})", list), mr)) << list;
+  }
 
   P::WeightedField root;
   ASSERT_TRUE(P::read_json(root, R"("title_t^2")", mr));

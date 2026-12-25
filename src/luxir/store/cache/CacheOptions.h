@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <stdexcept>
@@ -24,8 +23,12 @@ enum class HookPoint : uint8_t {
   OPEN_BUILT,      // open() looked up its identity, found nothing and built a state it has not yet published.
   CLOSE_BEGIN,     // A handle's last reference is gone; its close has not taken any lock yet.
   CLOSE_MARKED,    // The close marked its state as without a handle; the state is not yet looked at.
+  FILL_PUBLISHING,   // Final bytes written; loadMu held, before the first lane becomes resident.
+  FILL_PUBLISHED,    // Resident states and summary published; loadMu held.
+  PASS_RETIRING,    // Before victim selection takes any chunk-group stripe.
   PASS_RETIRED,    // Victims are retired; the node table is not yet read.
   PASS_SNAPSHOT,   // The node count is read; no ledger node is scanned yet.
+  SCAN_LOCK_LOADED, // The scanner has a published lock pointer but has not locked it yet.
   SCAN_NODE,       // One more node has been scanned; others have not.
   PASS_SCANNED,    // Every node is scanned; no victim is resolved yet.
   PASS_FREEING,    // A run of unpinned victims is marked freeing; its memory is not yet discarded.
@@ -39,7 +42,8 @@ enum class HookPoint : uint8_t {
   PRESSURE_ARM,    // Background reserve was sufficient, before arming; no lock is held.
   PRESSURE_WAIT,   // Armed, final reserve check sufficient, sampled kick current; immediately before wait.
   HEADROOM_GRACE,  // A close batch was sealed and the generation advanced; reclaimMu is held.
-  ADMISSION_RECLAIMED // A required admission spent its reclaim attempt; no lock is held.
+  ADMISSION_RECLAIMED, // A required admission spent its reclaim attempt; no lock is held.
+  RETRY_QUEUED        // A lone transient read was requeued; no lock is held.
 };
 
 struct CacheOptions {
@@ -59,11 +63,14 @@ struct CacheOptions {
   // Headroom the background coordinator keeps under capacityBytes. Zero disables background eviction;
   // the headroom coordinator still services pressure drains and closed-file grace periods.
   uint64_t reclaimReserveBytes = 64 * 1024 * 1024;
+  // How long a required ask that finds the cap reached keeps reclaiming and waiting for fills, pins
+  // and other asks to give room back before it fails, unless its request's deadline comes first.
+  uint64_t admissionWaitMs = 2000;
   uint32_t restoredSkips = 8;  // Sweeps of the clock hand that pass over a chunk a scan found pinned.
   uint64_t maxReadBytes = 4 * 1024 * 1024;  // Size cap of one source op, merged runs included.
   double mergeAmplification = 1.25;  // Bytes read over bytes asked that a merge across a gap may reach.
+  uint64_t mergeGapBytes = 0;  // A gap a merge reads through whatever it amplifies. Zero: the source's.
   uint32_t transientRetries = 3;  // Reissues of one shared fetch whose op reported EAGAIN.
-  std::chrono::microseconds retryDelay = std::chrono::microseconds(1000);  // Before a reissue no completion paces.
   std::function<void(HookPoint)> testHook;  // Called at each HookPoint when set.
   std::function<bool()> testFailDiscard;    // When set and true, the next discard of chunk memory fails.
 };
@@ -120,7 +127,7 @@ struct CacheStats {
   uint64_t loadingBytes = 0;
   uint64_t residentBytes = 0;
   uint64_t files = 0;             // File states alive, including ones waiting for records or close grace.
-  uint64_t ledgerNodes = 0;       // Ledger nodes ever created; idle ones stay pooled.
+  uint64_t ledgerNodes = 0;       // Ledger and item nodes ever created; idle ones stay pooled.
   uint64_t ledgerGroups = 0;      // Pin groups ever created; idle ones stay pooled.
   uint64_t fetches = 0;           // Source ops completed.
   uint64_t fetchBytes = 0;
@@ -128,8 +135,9 @@ struct CacheStats {
   uint64_t fetchRetries = 0;
   uint64_t joins = 0;             // Required asks that waited on a fetch another ask started.
   uint64_t gapBytes = 0;          // Bytes read only because a merge crossed them.
-  uint64_t advisoryDropped = 0;
+  uint64_t advisoryDropped = 0;   // Advice not read: no room, or its context expired while queued.
   uint64_t admissionAttempts = 0; // Reclaim attempts run for a required ask.
+  uint64_t admissionWaits = 0;    // Of those, attempts made after waiting for room: the first did not fit.
   uint64_t admissionFailures = 0;
   uint64_t rescues = 0;           // Retired chunks an asker took back.
   uint64_t passes = 0;
@@ -142,6 +150,13 @@ struct CacheStats {
   uint64_t discardFailures = 0;
   uint64_t scannedNodes = 0;
   uint64_t scannedRecords = 0;
+  uint64_t itemCheckouts = 0;        // Item loans taken: one per recording file-bound item read.
+  uint64_t itemCheckoutDeclines = 0; // Checkouts refused because no record node could be had.
+  uint64_t itemLoans = 0;            // Item loans open now.
+  // Sum over pool shards of each shard's peak of open loans: a bound on how many were open at
+  // once. Threads keep to their own shard, so with fewer threads than shards it is the sum of
+  // each thread's peak.
+  uint64_t itemLoanPeak = 0;
 };
 
 } // namespace luxir::cache

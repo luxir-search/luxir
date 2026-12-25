@@ -10,6 +10,12 @@ locations, browse `src/luxir/<area>/`.
 1. **Server Layer** (`src/luxir/server/`)
    - `GRPCServer`: Manages gRPC services and thread pool
    - `HttpServer`: JSON/HTTP API (Boost.Beast), including NDJSON streaming ingest
+   - `ListenerRole`: which half of the API a listener serves (data, admin, or both);
+     `luxir_main` starts a data and an admin listener per protocol
+   - `Tls`: TLS contexts for the HTTP listeners and the replication client, and
+     `HttpStream`, the plain-or-TLS stream a connection uses; the gRPC
+     listeners build their credentials from the same `TlsConfig`; `util/Fips`
+     loads the validated OpenSSL FIPS provider for `--fips` before anything uses OpenSSL
    - `LuxirNode`: Central coordinator wiring collections and services; owns the search
      arena (`getTaskArena`), the index arena (`getIndexArena`) and the control executor
    - `ControlExecutor`: Dedicated threads, outside the TBB worker pool, for administration,
@@ -26,18 +32,48 @@ locations, browse `src/luxir/<area>/`.
      tenant/incarnation. Stages missing data, then applies each tenant mapping
      through `Collections` for ready bindings, leaving dependent names unavailable
      when their old data now belongs to another name
+   - `util/InflightRegistry`: Fixed table of running requests (search, update, admin), claimed
+     lock-free per request and readable from a signal handler; file-backed under `node/inflight`
+     (MAP_SHARED) so the next start reports an unclean exit, with `CrashHandler` dumping it on a fatal signal
    - `Scrubber`: Paced background re-verification of published snapshot files; a mismatch
      fails the collection (`Collections::fail`) and a follower repairs it
    - `ReplicationSource`: Local discovery catalog, cursors, follower liveness and acknowledgments,
      fed by the ordered `CollectionEvents` interface.
    - `CommitWaits`: Node-local publication floors and replica barriers; owns deadlines,
      cancellation and captured follower expiry. Satisfied floors retain their exact collection.
+   - `MemoryPressure`: Node-wide memory pressure monitor sampled on the `DeadlineScheduler`
+     (unreclaimable cgroup usage, or process anonymous RSS); `SearchEngine::dispatch` and the
+     transports' update admission read its state, and soft pressure lowers the `IndexRamBudget`
+     cap to flush indexing. `NodeRequestMemory` (in `search/RequestMemTracker.h`) bounds every
+     request tracker's charges together.
    - `ProtoUpdateMessage::Completion`: Owning local result plus copied replica-wait specification;
      transports release indexing bodies before waiting for visibility.
+   - `DocRequests`: Get and delete by id for both transports: a get becomes a search
+     (an `any_of` lookup on `id`), a delete an update with only `delete_ids`.
+   - `UpdateAdmission`: Node-wide count and raw-byte limit on updates between transport
+     admission and `done()`; the ticket rides on the `ProtoUpdateMessage`. Unary gRPC and
+     buffered HTTP are refused past it, gRPC `UpdateStream` and NDJSON park a resume and stop
+     reading. Admitted bytes are transient `IndexRamBudget` reservations.
+   - `submitUpdate` / `UpdateSubmission` (`UpdateSubmission.h`): In-process updates (plugins,
+     background jobs) through admission, resolution and the writer, completing exactly once;
+     `submitUpdateMessage` is the resolve-and-submit step the transports share.
 
 2. **Search Engine** (`src/luxir/search/`)
    - `ReaderManager`: Per-collection snapshot publication, reader refresh, and filter cache;
      searches do not require an `IndexWriter`. Schema-only snapshots share physical cores.
+     Publishers `prepare()` the reader and `publish()` it before advertising the snapshot,
+     so `getReader` normally returns from its lock-free path. `prepare()` takes no lock;
+     `publish()` holds `indexReaderMutex` only for the swap. When that open was skipped
+     (no search within `idleAfterUs`, a writer reopening an existing index) or failed,
+     one search reopens, outside `indexReaderMutex` (which guards only publication and
+     the `opening` flag) and under its own `OperationReadScope`; requests the old reader
+     satisfies (freshness and schema) keep it, the rest wait (`READER_WAIT`) until the
+     reopen or a `publish()` serves them, `close()`, or the request's deadline or
+     cancellation. A failed reopen fails the waiters it leaves unserved with its
+     error; the next search opens again. At the deadline, or cancelled, a waiter
+     searches the published reader (a cancelled `READER_WAIT`), or fails
+     `reader_opening` if none, if it predates a schema change, or on shared-store
+     admission.
    - `ResolvedSchema.cpp`: Declared representations and segment-generation coverage
    - `IndexReader` is a view of one path in a snapshot, with a leaf per bundle;
      a reopen shares each unchanged `SegmentCore`, live docs and overlay with the
@@ -50,7 +86,14 @@ locations, browse `src/luxir/<area>/`.
      - Ordinary preparation is shared with HTTP `?explain=resolved`;
        `?explain=request` only parses and serializes
    - `EmitDocs`: `ReturnField` separates the requested output key from the physical
-     read source; wildcard discovery returns logical primaries only
+     read source. Wildcard discovery returns logical primaries only.
+   - `Highlighter`: built-in hit decorator for TopDocs and Fusion. Binds query
+     units and available positional postings by physical TEXT representation.
+     Uses checkpoints from the same stored batch to verify and place marks in
+     selected byte windows, with whole analysis as the fallback. Both paths use
+     `ListPhraseMatcher` for phrase witnesses.
+   - `HighlightFragments`: selects position or byte windows, places Unicode-safe
+     edges, and renders tagged strings or verbatim parts.
 
 3. **Segment Reading** (`src/luxir/reader/`)
    - `SegmentCore` owns a segment bundle's open files and catalog scope, root
@@ -69,7 +112,8 @@ locations, browse `src/luxir/<area>/`.
      invalid segment bytes throw `SegmentCorruptError`, an internal `ApiError`
    - `IdFilter`: the root id field's FILTER part, a membership filter over its
      dictionary terms that names its own kind (split-block Bloom or binary fuse) and
-     parameters. `IdFilter::Options` picks what a writer builds (none by default).
+     parameters. `IdFilter::Options` picks what a writer builds (fuse16 by default; bloom 32
+     above the fuse key cap).
      `SegmentCore::idFilter` reads it; the writer's delete application skips ids
      and segments it excludes. After core open it prefetches whole filters, then
      survivors' whole lookup parts.
@@ -84,9 +128,28 @@ locations, browse `src/luxir/<area>/`.
      store an order-preserving encoded int64. End-value ranks in the record
      describe the column layout. A singleton column can omit them even when
      the schema permits multiple values. Interval endpoints always carry ranks.
+     Each 4096-value block of a field value column takes the smallest of
+     its kinds (`NumBlockKind` in `codec/NumColumnFormat.h`, chosen by
+     `codec/NumBlockPlanner.h`): FOR (min + gcd + endpoint
+     linear fit, or raw), FOR_PATCHED (FOR with a few outliers patched),
+     DICT (sorted
+     per-block dictionary + codes), RUNS (`codec/BlockRuns.h` run layout +
+     packed run values) and, for FLOAT/DOUBLE, ALP decimal
+     scaling with patched exceptions. All decode to the same int64s;
+     internal point-read columns (monotonic sidecars, OrdMap columns) stay
+     FOR. Range queries compare FOR residuals, DICT codes and the ALP
+     integers of blocks without exceptions against bounds mapped into the
+     block's slot domain (`NumBlockInfo::slotComparable`), and settle RUNS
+     blocks per run. `walkIntColZones` (`search/ops/DomainIter.h`)
+     hands constant blocks and runs to its visitors whole
+     (`valueRun`, or `zone(v, v)` then `run`) and DICT code counts to
+     visitors with `valueCount`.
    - `PointsReader` reads the optional 1-D sorted-leaf points index of a
      `RANGE`-indexed numeric field (value-sorted leaves + fence directory;
-     exact ordinal counts). `BasicBKDReader<PointTraits>` shares 2-D tree
+     exact ordinal counts). A leaf is a 5-byte header (docBase, delta width;
+     plus a u64 gcd when it exceeds 1), then docids, then FOR-packed deltas
+     of `(value - leafMin) / gcd` (low/high streams past 32 bits); leaf
+     count, docid codec and leafMin come from the directory. `BasicBKDReader<PointTraits>` shares 2-D tree
      traversal and leaf decoding: `BKDInt32Traits` serves geo coordinates
      (`BKDReader`), and `BKDInt64Traits` serves range endpoints. Traits own
      scalar types, format layouts, and coordinate codecs. The record
@@ -129,9 +192,16 @@ locations, browse `src/luxir/<area>/`.
      the list and its routed variants after preparation. Explain reports
      planned exclusions and the pruning profile records actual segment skips.
      See [storage design](../design/storage.md#query-time-pruning).
+   - `PhraseQuery` slots may each hold a term set (MultiPhrase-style); such a
+     phrase reads every slot through `UnionDocsPosEnum`/`UnionPosEnum`
+     (`reader/UnionPosEnum.h`), heap merges of the terms' doc and position
+     streams, so the exact and sloppy matchers run unchanged.
+     `PhrasePrefixQuery` (match_phrase_prefix) expands its prefix at weight
+     creation and rewrites to such a phrase
    - `NumericRangeQuery` executes through the points index when present
      (direct materialization or complement), else zone-map pruned or full
-     column scans. `BKDQueryWeight<QueryType, Relation>` serves geo box,
+     column scans (single-valued counts come from block and leaf zones,
+     decoding only crossing leaves). `BKDQueryWeight<QueryType, Relation>` serves geo box,
      distance, polygon, and range-field queries through the shared BKD reader.
      `GeoPointSource` and `RangePointSource`, selected by the query, own point
      cardinality, column decoding, reader traits, pricing, and skip counters.
@@ -144,7 +214,8 @@ locations, browse `src/luxir/<area>/`.
      with one mutable analysis/normalization chain per field descriptor;
      lowering retains the resolved physical target
    - String parsers emit `api::Query` subtrees and lower through the same path:
-     `SimpleQueryParser` (lenient search-box input that never fails to parse) and `ExprParser` (the strict
+     `parseSimpleQuery` (lenient search-box input that never fails to parse: `SimpleQueryInput` holds
+     what was typed and where, `SimpleQueryLowering` makes the tree) and `ExprParser` (the strict
      `expr` query language; `Cursor` is its bounds-checked input, `ExprFunctions.h` the
      reflection-driven function-form registry)
 
@@ -153,6 +224,13 @@ locations, browse `src/luxir/<area>/`.
      - Manages `Inverter` instances, flushing, merging, and commits.
      - Atomically pins schema at update admission; stale inverters flush at
        checkout or release, keeping one schema per segment
+   - `IdGenerator`: Snowflake ids for `id_mode` GENERATE; the worker bits are the
+     writer epoch (claimed in STATE on every open) and the clock floor is the
+     commit's `id_clock_ms`, so no coordination service is involved.
+     `ProtoUpdateMessage` applies the collection's `id_mode` per document.
+     - A large update message is split into chunks indexed into separate
+       inverters in parallel (`ProtoUpdateMessage::handle`); every copy of an
+       id stays in one chunk so same-version overwrites resolve in memory
    - `CommitSnapshotRegistry`: Shard-owned current snapshot and commit-ID pins,
      lazy idle expiry, and retained-byte eviction. Publishes into its ReaderManager;
      accepts retirement from a writer or installer independently. Retirement preserves
@@ -168,6 +246,16 @@ locations, browse `src/luxir/<area>/`.
      `LogMergePolicy` ("log") is the default; `MergePolicyRegistry` holds the
      named makers plugins extend, and the schema's `merge_policy` selects one per
      collection. Scheduling, admission and concurrency stay in `IndexWriter`.
+     `MergeLimits` holds the collection's merged-segment byte and doc caps,
+     `deletes_pct_allowed` and `idle_merge_after_ms`, resolved by
+     `resolveMergeLimits` from the schema's `merge_policy` (defaults depend on
+     remote storage and vector fields); the writer enforces the caps at
+     admission, runs delete-reclaim merges, and asks `findIdleMerges` once a
+     collection has gone quiet.
+   - `SegmentOverlayRegistry`: plugin segment overlay kinds. The schema's
+     `segment_overlays` selects them per collection; merges build them for their
+     outputs, and each commit drops those whose definition hash is stale. Each
+     kind is a row of the reader's overlay kind table (`OverlayKinds.h`).
    - `LiveDocsWriter`: one immutable file per delete generation (indexing errors,
      applied deletes, merge live docs diffs): a DENSE live bitmap, mapped in place
      by `LiveDocs::create`, or with few deletes a SPARSE list of deleted doc ids,
@@ -178,6 +266,13 @@ locations, browse `src/luxir/<area>/`.
      serves range endpoints. The int64 coordinate codec splits wide residuals
      into low/high FOR streams. `SegmentMerger` carries 1-D points forward by
      run-merging and rebuilds 2-D BKDs from the merged column.
+   - `MergeOrder` proves disjoint extents, interleaves ordered key streams,
+     and sorts inverted inputs in local runs. `rows()` replays physical
+     source and local IDs in destination order. `mapLocal()` uses the
+     source placement and initial live rank for postings and late deletes.
+     `IndexWriter::flushedIndexSort` checks arrival order. Merges scan the
+     finished columns before publishing the attained prefix; idle selection
+     rewrites eligible singletons after ordinary merges have had their turn.
 
 6. **Vector Search** (`src/luxir/index/`, `src/luxir/reader/`)
    - `VectorReader`: reads column-stored vectors in the segment's `VectorEncoding`
@@ -252,6 +347,12 @@ locations, browse `src/luxir/<area>/`.
      manifests reference a schema file, segments record historical bindings
    - `SchemaCache`: Node-wide weak cache by location/version; snapshots and readers
      share parsed schemas and their tenant memory charge
+   - `FieldTypeRegistry`: plugin field types (`FieldDef.plugin_type`). A type's
+     outputs compile as variants of the field (`<field>__<label>`, flagged
+     `PLUGIN_OUTPUT` with their access); `PluginSplitHandler` hands each value to
+     the type and indexes the outputs; `PluginProjection.cpp` retrieves the field.
+     `Schema::pluginIdentities` records the definitions a field's data was written
+     with (see docs/dev/plugins.md#field-types)
    - Analysis (`src/luxir/analysis/`): `AnalysisRegistry` (name -> maker for tokenizers,
      token filters, char filters, plus named analyzers) is the only path from an authored
      `AnalyzerDef` to stages; its constructor seeds built-ins, plugins add
@@ -259,7 +360,11 @@ locations, browse `src/luxir/<area>/`.
      its definition (the canonical JSON, and so segment metadata, never names the preset)
      and builds an immutable plan; `createChain` instantiates a per-thread `TokenChain`
      (char filters, tokenizer, token filters). All callers feed text through
-     `TokenChain::setValue`, which runs the char filters; `sourceOffset` maps token offsets back
+     `TokenChain::setValue`, which runs the char filters; `sourceOffset` maps token offsets back.
+     `PositionCheckpoints` / `FieldTokenStream`: packed position spans and grid anchors
+     that `FullTextHandler` writes as `_checkpoints_<field>` for eligible stored text,
+     a lookup of the byte range around a position, and a token stream over all
+     values or one such range, with source offsets.
 
 9. **Plugins** (`src/luxir/plugin/`, `cmake/LuxirPlugins.cmake`)
    - `Plugin` / `PluginRegistry` / `Registries`: compiled-in extensions registered once by
@@ -284,7 +389,7 @@ locations, browse `src/luxir/<area>/`.
 
 **Search**: gRPC/HTTP Request -> SearchEngine -> Query Parsing -> Weight Creation -> Per-Segment Plan Resolution and Execution -> Result Collection -> Response
 
-**Indexing**: gRPC/HTTP Request -> IndexWriter -> Document Processing (Inverter) -> Segment Writing -> optional Commit
+**Indexing**: gRPC/HTTP Request -> UpdateAdmission -> IndexWriter -> Document Processing (Inverter) -> Segment Writing -> optional Commit
 
 HTTP update bodies are not decoded on the connection's I/O shard thread. A
 buffered JSON body is decoded in the index-arena task that submits it. An

@@ -4,6 +4,7 @@
 #include "luxir/search/ReaderManager.h"
 #include "luxir/store/Manifest.h"
 #include <glaze/glaze.hpp>
+#include <format>
 
 namespace luxir {
 
@@ -38,6 +39,15 @@ std::string ReaderManager::resolvedSchema() {
         logical["bindings"][name] = nullptr;
       }
     }
+    // A sort binding is shown only where it differs from the value binding.
+    try {
+      auto sort = schema->resolveFor(signature.logicalName, OpClass::SORT).physicalName;
+      if (!logical["bindings"]["value"].is_string() || logical["bindings"]["value"].get_string() != sort) {
+        logical["bindings"]["sort"] = sort;
+      }
+    } catch (const RequestError& e) {
+      if (e.code != "retrieval_only") throw;
+    }
     auto& rep = logical["representations"][signature.label];
     rep["name"] = name;
     for (const auto& [property, value] : signature.properties) {
@@ -47,11 +57,28 @@ std::string ReaderManager::resolvedSchema() {
     auto* type = schema->physical(name);
     rep["stored"] = type->isStored();
     if (type->isStored()) rep["stored_resource"] = type->storedResource_;
+    // Query-time scoring options, kept out of the signature for the same
+    // reason as the ingest-time options below. Written as the shortest decimal
+    // of the float, so 1.2 does not read back as 1.2000000476837158.
+    auto number = [](float value) { return std::stod(std::format("{}", value)); };
+    if (type->type() == FieldType::TEXT || type->type() == FieldType::STRING || type->type() == FieldType::ID) {
+      rep["k1"] = number(type->bm25.k1);
+    }
+    if (type->type() == FieldType::TEXT) rep["b"] = number(type->bm25.b);
     // Ingest-time options: kept out of the signature, since changing them does
     // not change what existing segments hold.
     if (auto* geo = dynamic_cast<const GeoPointFieldType*>(type)) {
       rep["ignore_malformed"] = geo->ignoreMalformed;
       rep["ignore_z_value"] = geo->ignoreZValue;
+    }
+    if (auto* flat = flattenedType(type)) {
+      rep["depth_limit"] = flat->depthLimit;
+      rep["ignore_above"] = flat->ignoreAbove;
+    }
+    // _version_ is an int the engine writes itself, so the option does not apply.
+    if (name != "_version_" && (type->type() == FieldType::INT || type->type() == FieldType::FLOAT
+        || type->type() == FieldType::DOUBLE || type->type() == FieldType::DECIMAL)) {
+      rep["coerce"] = type->emptyStringIsMissing;
     }
     // The analyzer property is always the expanded definition; a named analyzer
     // additionally reports the name it came from.

@@ -7,6 +7,7 @@
 #include "test/QueryBuild.h"
 #include "test/TestUtils.h"
 #include "test/SchemaBuilder.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/query/BooleanQuery.h"
 #include "luxir/query/CombinedFieldQuery.h"
 #include "luxir/query/ConstantScoreQuery.h"
@@ -22,6 +23,7 @@
 #include "luxir/query/RescoreQuery.h"
 #include "luxir/query/ProtobufQueryParser.h"
 #include "luxir/query/ReadDeclarer.h"
+#include "luxir/query/TermInSetQuery.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/search/ProtobufSearchParser.h"
 #include "luxir/search/ops/RootOp.h"
@@ -154,6 +156,27 @@ TEST_F(ReadDeclarationTest, ScoredMandatoryCacheAndDisMax) {
   }
 }
 
+TEST_F(ReadDeclarationTest, TermSetDeclaresItsTermsUntilTheCap) {
+  auto view = reader();
+  MemPool pool;
+  Query::Context context(pool, *view);
+  auto& planning = context.planningContext();
+  std::string_view few[] = {"alpha", "gamma", "zeta"};
+  std::vector<std::string> names;
+  for (size_t i = 0; i <= TermInSetQuery::MAX_DECLARED_TERMS; ++i) names.push_back(std::format("beta{:05d}", i));
+  std::vector<std::string_view> many(names.begin(), names.end());
+  TermInSetQuery small("body_w", few), large("body_w", many);
+  ReadVerification reads(false);
+  for (auto* query : {&small, &large}) {
+    query->validateLogical(planning);
+    reads.root(*query, planning, Query::NEED_SCORES);
+    const auto& demands = reads.demands(*query, planning, Query::NEED_SCORES);
+    EXPECT_TRUE(demands.contains({&planning, "body_w", std::nullopt}));
+    EXPECT_EQ(query == &small ? TERM_STATS | TERM_DOCS : 0, products(reads, *query, planning, Query::NEED_SCORES, "zeta"));
+    context.createRootWeight(*query, Query::NEED_SCORES);
+  }
+}
+
 TEST_F(ReadDeclarationTest, CombinedFieldWantsLengthsEvenWithoutAnOwnTerm) {
   auto view = reader();
   MemPool pool;
@@ -260,6 +283,7 @@ TEST_F(ReadDeclarationTest, EmptyRootDefersProofAttribution) {
 }
 
 TEST_F(ReadDeclarationTest, JoinProjectsIntoChildViewWithReductionFlags) {
+  if (LuxirTest::cachedStorage()) GTEST_SKIP() << "over cached images a join declares its child as its own root";
   CollectionHelper nested("read_declaration_nested");
   SchemaBuilder schema;
   using Type = api::FieldDef::FieldClass;
@@ -329,6 +353,7 @@ TEST_F(ReadDeclarationTest, ResidentCountOmitsItsDeclarationAndContext) {
                                        qb::match(req->mr, "body_w", "beta")});
   auto* root = ProtobufSearchParser(*req).parse();
   auto* op = static_cast<TopDocsReq*>(root->subOps.at("q"));
+  ReadFrameBinding reqReads(ReadFrame::independent(&req->readScope));
   req->materialize();
   EXPECT_EQ(nullptr, op->weight);
   EXPECT_EQ(nullptr, op->weightContext);
@@ -345,6 +370,7 @@ TEST_F(ReadDeclarationTest, CountAndRankingProjectSeparateModes) {
   auto* root = ProtobufSearchParser(*req).parse();
   auto* op = static_cast<TopDocsReq*>(root->subOps.at("q"));
   ReadVerification reads(false);
+  ReadFrameBinding reqReads(ReadFrame::independent(&req->readScope));
   req->materialize();
   EXPECT_EQ(TERM_STATS | TERM_DOCS, products(reads, *op->query, op->planning, 0, "alpha"));
   EXPECT_EQ(0, products(reads, *op->query, op->planning, 0, "beta"));
@@ -373,10 +399,11 @@ TEST_F(ReadDeclarationTest, MissingSiblingDemandIsCaughtAfterExemptRewrite) {
     context.createRootWeight(query, Query::NEED_SCORES);
     FAIL() << "undeclared term lookup succeeded";
   } catch (const std::logic_error& error) {
-    EXPECT_TRUE(std::string_view(error.what()).ends_with("term alpha")) << error.what();
+    EXPECT_NE(std::string_view::npos, std::string_view(error.what()).find("field body_w")) << error.what();
   }
   EXPECT_GT(reads.countsFor(QueryKind::FUZZY).lookupsExempt, 0u);
-  EXPECT_GT(reads.countsFor(QueryKind::PREFIX).lookupsExempt, 0u);
+  // A prefix declares the dictionary it scans, so its lookups are checked.
+  EXPECT_GT(reads.countsFor(QueryKind::PREFIX).lookupsChecked, 0u);
 }
 
 TEST_F(ReadDeclarationTest, DirectWeightBuildRequiresRootScope) {
@@ -392,6 +419,42 @@ TEST_F(ReadDeclarationTest, DirectWeightBuildRequiresRootScope) {
     FAIL() << "weight built outside a root scope";
   } catch (const std::logic_error& error) {
     EXPECT_TRUE(std::string_view(error.what()).starts_with("weight without a root scope")) << error.what();
+  }
+}
+
+TEST_F(ReadDeclarationTest, RepeatedPhraseRequiresBothDeclarations) {
+  auto view = reader();
+  bool previous = std::exchange(BooleanQuery::disableMandatoryCacheForTests, true);
+  auto restore = scope_guard([&] { BooleanQuery::disableMandatoryCacheForTests = previous; });
+  TermQuery alpha("body_w", "alpha");
+  TermQuery gamma("body_w", "gamma");
+  std::string_view words[] = {"beta", "gamma"};
+  int32_t positions[] = {0, 1};
+  PhraseQuery phrase("body_w", words, positions);
+  Query* leftTerms[] = {&alpha, &phrase};
+  Query* rightTerms[] = {&gamma, &phrase};
+  BooleanQuery left(leftTerms, {}, {}, {});
+  BooleanQuery right(rightTerms, {}, {}, {});
+  Query* alternatives[] = {&left, &right};
+  BooleanQuery query({}, alternatives, {}, {});
+  for (size_t slot : {0, 1}) {
+    SCOPED_TRACE(slot);
+    MemPool attemptPool;
+    Query::Context attempt(attemptPool, *view);
+    auto& attemptPlanning = attempt.planningContext();
+    query.validateLogical(attemptPlanning);
+    ReadVerification reads(false);
+    ReadVerification::suppressForTests(QueryKind::PHRASE, slot);
+    reads.root(query, attemptPlanning, Query::NEED_SCORES);
+    try {
+      attempt.createRootWeight(query, Query::NEED_SCORES);
+      FAIL() << "a repeated phrase used its sibling's declaration";
+    } catch (const std::logic_error& error) {
+      std::string_view message = error.what();
+      EXPECT_TRUE(message.starts_with("undeclared lookup")) << message;
+      EXPECT_NE(std::string_view::npos, message.find(std::format("root/optional[{}]/mandatory[1]", slot))) << message;
+      EXPECT_NE(std::string_view::npos, message.find("field body_w")) << message;
+    }
   }
 }
 
@@ -424,7 +487,7 @@ TEST_F(ReadDeclarationTest, AnotherRootsDeclarationDoesNotCoverLookups) {
     context.createRootWeight(second, 0);
     FAIL() << "undeclared term lookup reused another root's declaration";
   } catch (const std::logic_error& error) {
-    EXPECT_TRUE(std::string_view(error.what()).ends_with("term alpha")) << error.what();
+    EXPECT_NE(std::string_view::npos, std::string_view(error.what()).find("field body_w")) << error.what();
   }
 }
 

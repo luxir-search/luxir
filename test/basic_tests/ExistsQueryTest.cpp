@@ -405,16 +405,12 @@ TEST_F(ExistsQueryTest, QueryabilityErrorsAndSimpleDegradation) {
   EXPECT_TRUE(stored->ok()) << stored->errorMsg();
   EXPECT_TRUE(stored->hasWarning("exists_field_unqueryable"));
 
-  auto narrowed = localReq(helper.getSearchEngine());
-  auto& narrowedCursor = narrowed->collection("main").topDocs("q");
-  narrowedCursor.simpleQuery("body_w:*", {"dense_w"}).fields({"id"}).limit(-1);
-  auto& sq = std::get<api::SimpleQuery>(narrowedCursor.rawQuery().kind);
-  std::string_view* allowed = api::build::allocArray(sq.allowed_fields, 1,
-                                                      narrowedCursor.mr());
-  allowed[0] = "dense_w";
-  narrowed->execute();
-  EXPECT_TRUE(narrowed->ok()) << narrowed->errorMsg();
-  EXPECT_TRUE(narrowed->hasWarning("field_narrowed"));
+  auto unlisted = localReq(helper.getSearchEngine());
+  unlisted->collection("main").topDocs("q").simpleQuery("body_w:*", {"dense_w"}, {"dense_w"}).fields({"id"}).limit(-1);
+  unlisted->execute();
+  EXPECT_TRUE(unlisted->ok()) << unlisted->errorMsg();
+  EXPECT_EQ(0u, unlisted->getDocs().size());
+  EXPECT_TRUE(unlisted->respWarnings().empty());
 }
 
 TEST_F(ExistsQueryTest, MissingFieldSegmentHasNoSupplier) {

@@ -128,6 +128,10 @@ size_t StoredDecompressionDictionary::allocatedBytes() const {
   return sizeof(*this) + ZSTD_sizeof_DDict(ddict.get());
 }
 
+int64_t StoredChunkDecompressor::contextBytes(StoredChunkFormat::Codec codec) {
+  return codec == StoredChunkFormat::ZSTD ? (int64_t)ZSTD_estimateDCtxSize() : 0;
+}
+
 void StoredChunkDecompressor::decompress(StoredChunkFormat::Codec codec, const StoredDecompressionDictionary* dictionary,
                                          const char* src, size_t srcSize, char* dst, size_t dstSize) {
   if (codec == StoredChunkFormat::ZSTD) {

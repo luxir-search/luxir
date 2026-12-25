@@ -11,7 +11,7 @@
 #include <stdexcept>
 #include <utility>
 
-#include "Query.h"
+#include "BoostQuery.h"
 #include "QueryPrep.h"
 
 namespace luxir {
@@ -41,6 +41,7 @@ class MinScoreQuery final : public Query {
     float multiplier;
     float current = 0.0f;
     int32_t doc = -1;
+    int32_t confirmed = -1;  // the match that advanceWindow returned last
     bool scored;
 
     bool acceptScore() {
@@ -129,7 +130,8 @@ class MinScoreQuery final : public Query {
       if (min >= max) return max;
       int32_t candidate = advanceApproximationWindow(min, max);
       while (candidate < max) {
-        if (matches()) return candidate;
+        if (candidate == confirmed) return candidate;
+        if (matches()) return confirmed = candidate;
         candidate = approximationNext();
       }
       return candidate;
@@ -445,11 +447,11 @@ public:
     const auto& rhs = static_cast<const MinScoreQuery&>(other);
     return std::bit_cast<uint32_t>(minScore)
                == std::bit_cast<uint32_t>(rhs.minScore)
-        && child->equals(*rhs.child);
+        && sameScoringClause(child, rhs.child);
   }
 
   uint64_t hashImpl() const override {
-    return mixHash(mixHash(Query::hashImpl(), child->hash()),
+    return mixHash(mixHash(Query::hashImpl(), scoringClauseHash(child)),
                    std::bit_cast<uint32_t>(minScore));
   }
 
@@ -534,7 +536,7 @@ public:
            float multiplier)
       : Query::Weight(context, query, flags), minScore(query.minScore),
         multiplier(multiplier), scored((flags & NEED_SCORES) != 0) {
-      childWeight = context.buildChildWeight(
+      childWeight = context.buildForwardedChildWeight(
           query, *query.child, childFlags(flags),
           1.0f);
       // Only preparation traits carry over: match-all, constant

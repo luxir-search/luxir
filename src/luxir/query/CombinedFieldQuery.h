@@ -74,6 +74,8 @@ private:
   std::span<const float> weights;
   std::span<const Term> terms;
 
+  Query& membershipQuery(PlanningContext& planning) const;
+
 public:
   CombinedFieldQuery(std::span<const std::string_view> fields,
                      std::span<const float> weights, std::span<const Term> terms)
@@ -184,11 +186,15 @@ public:
       DocsFreqEnum* docs;
       float weight;
     };
-    // lengths[code] is the field weight times the decoded field length.
+    // Codes index weighted lengths. A field without norms uses codes 0
+    // (absent) and 1 (present), with its own presence iterator if sparse.
     struct Norms {
       const double* lengths;
       const uint8_t* flat = nullptr;
+      // Docid-addressed CONSTANT or PACKED (NormsReader::isByDoc).
+      const NormsReader* byDoc = nullptr;
       NormsReader::Iterator* sparse = nullptr;
+      screaming::BitSet::Iterator* presence = nullptr;
     };
 
   private:
@@ -243,8 +249,14 @@ public:
     // A document without the field reads as code 0, which decodes to length 0.
     static uint8_t codeAt(Norms& n, int32_t target) {
       if (n.flat != nullptr) return n.flat[target];
-      if (n.sparse->docId() < target) n.sparse->advance(target);
-      return n.sparse->docId() == target ? n.sparse->value() : 0;
+      if (n.byDoc != nullptr) return n.byDoc->byDocValue(target);
+      if (n.sparse != nullptr) {
+        if (n.sparse->docId() < target) n.sparse->advance(target);
+        return n.sparse->docId() == target ? n.sparse->value() : 0;
+      }
+      if (n.presence == nullptr) return 1;
+      if (n.presence->val() < target) n.presence->advance(target);
+      return n.presence->val() == target;
     }
 
     // Sums in field order, as the reference sum_f w_f * length_f(d) does. A
@@ -288,6 +300,11 @@ public:
     LUXIR_INLINE static void gatherCodes(Norms& n, const int32_t* docs, int32_t count, F&& f) {
       if (n.flat != nullptr) {
         for (int32_t i = 0; i < count; i++) f(i, n.flat[docs[i]]);
+      } else if (n.byDoc != nullptr) {
+        // One decode of the batch, then plain bytes as for flat norms.
+        uint8_t codes[BATCH];
+        n.byDoc->byDocValues(docs, count, codes);
+        for (int32_t i = 0; i < count; i++) f(i, codes[i]);
       } else {
         for (int32_t i = 0; i < count; i++) f(i, codeAt(n, docs[i]));
       }
@@ -432,8 +449,9 @@ public:
         auto lengths = context.pool.make_span<double>(n * 256);
         auto singleNorms = context.pool.make_span<uint8_t>(n * 256);
         for (size_t i = 0; i < n; i++) {
+          double weight = (double)query.weights[i];
           for (size_t code = 0; code < 256; code++) {
-            double length = (double)query.weights[i] * (double)SmallFloat::decodeLengthByte((uint8_t)code);
+            double length = weight * (double)SmallFloat::decodeLengthByte((uint8_t)code);
             lengths[i * 256 + code] = length;
             singleNorms[i * 256 + code] = encodeLength(length);
           }
@@ -488,26 +506,21 @@ public:
       int64_t docCount = 0;
       double sumTotalTermFreq = 0.0;
       bool anyTerm = false;
-      std::optional<bool> fieldHasNorms;
+      bool fieldHasNorms = false;
       for (size_t i = 0; i < n; i++) {
         fieldInfos[i] = context.getCachedFieldInfo(query.fields[i]);
         if (fieldInfos[i] == nullptr) continue;
-        // Use segment metadata, as in TermQuery; older fields need not be
-        // listed in the current schema. Query builders keep these modes apart.
+        // Length scoring is enabled if any segment wrote norms for a field
+        // in the group. Scoring still uses the length source of each row.
         const auto& segInfos = fieldInfos[i]->segInfos;
-        for (size_t seg = 0; seg < segInfos.size(); seg++) {
-          if (const auto* info = segInfos.at(seg)) {
-            bool text = FieldType::storage(info->type) == FieldType::Storage::TEXT;
-            assert(!fieldHasNorms || *fieldHasNorms == text);
-            fieldHasNorms = text;
-            break;
-          }
+        for (size_t seg = 0; (flags & NEED_SCORES) && !fieldHasNorms && seg < segInfos.size(); seg++) {
+          if (const auto* info = segInfos.at(seg)) fieldHasNorms = info->norms() != nullptr;
         }
         const auto& stats = fieldInfos[i]->fieldStats;
         docCount = std::max(docCount, stats.docsWithField);
         sumTotalTermFreq += (double)query.weights[i] * (double)stats.sumTotalTermFreq;
       }
-      hasNorms = (flags & NEED_SCORES) && fieldHasNorms.value_or(false);
+      hasNorms = fieldHasNorms;
       for (size_t i = 0; i < query.terms.size(); i++) {
         const auto& term = query.terms[i];
         auto* fieldInfo = fieldInfos[term.field];
@@ -521,7 +534,12 @@ public:
         }
       }
       if (anyTerm && docCount > 0) {
-        Similarity similarity;
+        // Fields of a group share one parameter set; the builder groups by it.
+        Bm25Params params;
+        for (auto* info : fieldInfos) {
+          if (info != nullptr) { params = info->bm25; break; }
+        }
+        Similarity similarity(params);
         float idf = similarity.idf(termStats.docFreq, docCount);
         float avgdl = (float)(sumTotalTermFreq / (double)docCount);
         // Keep membership even with empty statistics or float overflow from
@@ -626,28 +644,47 @@ public:
       }
       auto norms = targetPool.make_span<Scorer::Norms>(hasNorms ? n : 0);
       size_t lastNormsField = 0;
+      bool exactTables = true;
       for (size_t i = 0; hasNorms && i < n; i++) {
         if (fieldInfos[i] == nullptr) continue;
         const DecodedFieldRecord* segInfo = fieldInfos[i]->segInfos.at(segment);
         if (segInfo == nullptr) continue;
-        assert(FieldType::storage(segInfo->type) == FieldType::Storage::TEXT);
-        if (!segInfo->norms()) continue;
+        assert(segInfo->type == FieldType::TEXT);
 #ifndef NDEBUG
         fieldInfos[i]->assertNormsReady((size_t)segment.ord);
 #endif
+        if (!segInfo->norms()) {
+          // Impute weighted average length only for rows with this field.
+          const auto& stats = fieldInfos[i]->fieldStats;
+          assert(stats.docsWithField > 0);
+          auto lengths = targetPool.make_span<double>(2);
+          lengths[0] = 0.0;
+          lengths[1] = (double)query.weights[i] * (double)stats.sumTotalTermFreq / (double)stats.docsWithField;
+          auto& field = norms[numNorms++];
+          field = {.lengths = lengths.data()};
+          if (segInfo->docsWithField != segment.maxDoc()) {
+            auto* presence = targetPool.make<DocsReader>(segment.postingsReader(), *segInfo);
+            field.presence = targetPool.make<screaming::BitSet::Iterator>(presence->bitmapIterator());
+          }
+          exactTables = false;
+          continue;
+        }
         auto* reader = targetPool.make<NormsReader>(segment.postingsReader(), *segInfo);
         lastNormsField = i;
         const double* lengths = normTables->lengths + i * 256;
         if (reader->isFlat()) {
           norms[numNorms++] = {.lengths = lengths, .flat = reader->flatBase()};
+        } else if (reader->isByDoc()) {
+          norms[numNorms++] = {.lengths = lengths, .byDoc = reader};
         } else {
           norms[numNorms++] = {.lengths = lengths, .sparse = targetPool.make<NormsReader::Iterator>(*reader)};
         }
       }
       if (numPostings == 0) return nullptr;
       // Only a two-field query has a pair table, so two norms are fields 0 and 1.
-      const uint8_t* singleNorms = numNorms == 1 ? normTables->singleNorms + lastNormsField * 256 : nullptr;
-      const uint8_t* pairNorms = numNorms == 2 ? normTables->pairNorms : nullptr;
+      const uint8_t* singleNorms = exactTables && numNorms == 1
+          ? normTables->singleNorms + lastNormsField * 256 : nullptr;
+      const uint8_t* pairNorms = exactTables && numNorms == 2 ? normTables->pairNorms : nullptr;
       return targetPool.make<Scorer>(postings.first(numPostings), norms.first(numNorms), simScorer,
                                      singleNorms, pairNorms);
     }

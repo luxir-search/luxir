@@ -3,19 +3,19 @@
 
 #include "TopDocsReq.h"
 #include "luxir/reader/OwnershipMapper.h"
+#include "luxir/search/RowVectorReplay.h"
 
 namespace luxir {
 
-std::vector<ExtraColumn> TopDocsReq::rowColumns() {
+std::vector<ExtraColumn> SearchOp::rowColumns() {
   std::vector<ExtraColumn> columns;
   for (auto* operation : rowOps) {
     columns.push_back({operation->name, {},
         [operation, source = view](SearchResponse& response,
-            std::span<const segdoc> docs, std::span<const uint32_t> rows,
+            std::span<const segdoc> docs, std::span<const uint32_t> rows, std::span<const float>,
             std::span<api::Val> values, RequestMemResource& memory) {
       auto& op = *operation;
       auto& target = *op.view;
-      auto fields = op.rowFields;
       DocBatchScratch scratch;
       ScoreCollector<> scores(op.topCount);
       std::unique_ptr<FieldSortCollector> sorted;
@@ -58,6 +58,9 @@ std::vector<ExtraColumn> TopDocsReq::rowColumns() {
         }
       }
       auto uniform = scorer ? scorer->constantContribution() : std::nullopt;
+      std::optional<RowVectorReplay::Segment> replay;
+      if (op.vectorReplay) replay.emplace(*op.vectorReplay, target, segment);
+      bool replayScores = replay && op.vectorReplay->scores && !op.topDocsProto.query;
       std::optional<FieldSortCollector::ExpressionBindings> expressions;
       if (sorted) {
         sorted->setSegment(segment, &pool);
@@ -70,10 +73,8 @@ std::vector<ExtraColumn> TopDocsReq::rowColumns() {
       size_t position = 0;
       for (auto row : rows) {
         // Check cancellation between rows, including empty families.
-        if (op.req.waitCancellation.get_token().stop_requested()
-            || oneapi::tbb::is_current_task_group_canceling()) {
-          throw RequestError("request cancelled");
-        }
+        if (op.req.control.stopRequested()) [[unlikely]] op.req.control.check();
+        if (oneapi::tbb::is_current_task_group_canceling()) [[unlikely]] op.req.control.taskCancelled();
         skipCount(SkipStats::rowOperationRows);
         auto bounds = ranges[position++];
         if (bounds == previous) {
@@ -83,11 +84,20 @@ std::vector<ExtraColumn> TopDocsReq::rowColumns() {
         scores.reset();
         if (sorted) sorted->reset();
         if (scorer && bounds.first < bounds.second) {
+          if (replay) replay->startFamily();
           auto collect = [&](int32_t doc) {
-            float score = uniform ? *uniform : op.weight->needsScores() ? scorer->score() : 0;
+            float score;
+            if (replay) {
+              // The replayed kNN restricts to rows it would score, and ranks
+              // them unless the operation brings its own query.
+              auto similarity = replay->score(doc);
+              if (!similarity) return true;
+              score = replayScores ? *similarity
+                  : uniform ? *uniform : op.weight->needsScores() ? scorer->score() : 0;
+            } else score = uniform ? *uniform : op.weight->needsScores() ? scorer->score() : 0;
             if (sorted) sorted->collect(segment.ord, doc, score);
             else scores.collect(segment.ord, doc, score);
-            if (!sorted && op.weight->isConstantScoring()
+            if (!sorted && op.weight->isConstantScoring() && !replayScores
                 && !op.requirements.needsCount()
                 && scores.hitCount >= op.topCount) {
               return false;
@@ -114,6 +124,19 @@ std::vector<ExtraColumn> TopDocsReq::rowColumns() {
         if (sorted) select(sorted->sort());
         else select(scores.sort());
         result.row_count = (int32_t)selected.size();
+        auto fields = op.emptyRowFields;
+        if (!selected.empty()) {
+          callOnce(op.rowFieldsOnce, [&] {
+            std::vector<ExtraColumn> sortValues;
+            if (sortValuesRequested(op.topDocsProto.fields)) {
+              sortValues.push_back(sortValuesColumn(&op.sortPlan, target, op.flags));
+            }
+            auto full = resolveReturnFields(op.req, target, op.topDocsProto.fields, sortValues);
+            resolveReturnFieldMetadata(target, full);
+            op.rowFields = full;
+          });
+          fields = op.rowFields;
+        }
         auto placement = op.topDocsProto.document_format;
         if (placement == api::DocFormat::DEFAULT) placement = op.req.docFormatDefault;
         loadDocuments(response, target, selected, fields, result, memory,

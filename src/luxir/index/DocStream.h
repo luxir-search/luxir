@@ -105,48 +105,76 @@ public:
 
 } LUXIR_UNALIGNED_END;
 
+// Docs and supplied frequencies for one term.
 LUXIR_UNALIGNED_START
-class DocFreqStream {
-
-public:
-
-
+class alignas(1) DocFreqStream {
   Stream docs;
   int lastDoc;
-  int docFreq;
-  int lastDocCode;
+  int lastDocDelta;
+
+protected:
   int termFreq;
 
-  explicit DocFreqStream(int docid) : lastDoc(docid), docFreq(1), lastDocCode(docid << 1), termFreq(1) {
+public:
+  DocFreqStream(MemPool&, int docid, int freq)
+    : lastDoc(docid), lastDocDelta(docid), termFreq(freq) {
+    assert(freq > 0);
   }
 
-  DocFreqStream(const DocFreqStream &) = delete;
+  DocFreqStream(const DocFreqStream&) = delete;
+  DocFreqStream(DocFreqStream&&) = delete;
 
-  DocFreqStream(DocFreqStream &&) = delete;
+  int getLastDoc() const { return lastDoc; }
 
-
-  void addDoc(MemPool &pool, int docid) {
+  void addDoc(MemPool& pool, int docid, int freq) {
     int delta = docid - lastDoc;
-    if (delta == 0) {
-      // same document
-      ++termFreq;
-    } else {
-      // new document... first write doc+freq for prev document
-      int code = termFreq != 1 ? lastDocCode : (lastDocCode | 0x01);
-      docs.writeVInt(pool, code);
-      if (termFreq != 1) {
-        docs.writeVInt(pool, termFreq);
-      }
+    assert(delta > 0 && freq > 0);
+    uint32_t code = ((uint32_t)lastDocDelta << 1) | (termFreq == 1);
+    docs.writeVInt(pool, (int)code);
+    if (termFreq != 1) docs.writeVInt(pool, termFreq);
+    termFreq = freq;
+    lastDoc = docid;
+    lastDocDelta = delta;
+  }
 
-      // now handle stuff for new doc
-      termFreq = 1;
-      lastDocCode = delta << 1;
-      lastDoc = docid;
-      ++docFreq;
+  /// Calls sink.addDoc(docid, tf) for each doc.
+  template <class PostingsConsumer>
+  void pushDocs(MemPool& pool, PostingsConsumer& sink) {
+    StreamReader dstream(docs, pool);
+    int docid = 0;
+    while (!dstream.eof()) {
+      uint32_t docCode = (uint32_t) dstream.readVint();
+      docid += (int) (docCode >> 1);
+      int tf = (docCode & 0x01) != 0 ? 1 : dstream.readVint();
+      sink.addDoc(docid, tf);
     }
+    sink.addDoc(lastDoc, termFreq);
   }
 }
   LUXIR_UNALIGNED_END;
+
+// Count distinct positions for analyzed text without recording positions.
+LUXIR_UNALIGNED_START
+class alignas(1) DocFreqPositionStream : public DocFreqStream {
+  int lastPos;
+
+public:
+  DocFreqPositionStream(MemPool& pool, int docid, int pos)
+    : DocFreqStream(pool, docid, 1), lastPos(pos) {}
+
+  void addDoc(MemPool& pool, int docid, int pos) {
+    if (docid != getLastDoc()) {
+      DocFreqStream::addDoc(pool, docid, 1);
+    } else {
+      if (pos == lastPos) return;
+      if (pos < lastPos) {
+        throw std::runtime_error("Term positions must be strictly increasing within a document");
+      }
+      ++termFreq;
+    }
+    lastPos = pos;
+  }
+} LUXIR_UNALIGNED_END;
 
 // TODO: consider indexing payloads as separate type? (separate index options)
 // That would save 1 bit per position.

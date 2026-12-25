@@ -17,24 +17,8 @@
 
 namespace luxir {
 
-// Where the docs of one merge input land in the merged segment: the merge's
-// own mapping (SegmentMerger::docMapping), so the source layout follows
-// whatever order the merge produces.  `remap` takes an input doc to its
-// position among the input's surviving docs, -1 when it is dropped; empty
-// means every doc survives in order.  `base` is where the input starts.
-struct SourceDocMapping {
-  std::span<const int32_t> remap;
-  int32_t base = 0;
-
-  int32_t operator()(int32_t doc) const {
-    if (remap.empty()) return base + doc;
-    int32_t mapped = remap[(size_t)doc];
-    return mapped < 0 ? -1 : base + mapped;
-  }
-};
-
-// One mapping per merge input, in input order.
-using SourceDocMap = std::span<const SourceDocMapping>;
+// Root placement from the pinned initial generation. A negative destination drops the row.
+using SourceDocMap = std::function<int32_t(size_t source, int32_t local)>;
 
 // Moves records between files on behalf of the layout below, which knows
 // files, ordinals and counts but nothing about a record.  One instance serves
@@ -70,6 +54,8 @@ struct SourceMergeResult {
   std::vector<std::string> unreadable;     // files kept by reference because they could not be verified
 };
 
+int64_t sourceMapWorkspace(size_t maxPieces, std::span<const SourceMap* const> inputs);
+
 // Builds the merged segment's source map.  A merge moves pointers, not bytes:
 // a file that still has at least settings.minLiveRatio of its records live, is
 // at least settings.minFileBytes, and holds at least 1/settings.maxFiles of the
@@ -80,7 +66,7 @@ struct SourceMergeResult {
 // referenced instead, so an unreadable file never costs more than it already
 // has.  Documents land where docMap puts them.
 SourceMergeResult mergeSources(const SourceSettings& settings, std::span<const SourceMap* const> inputs,
-                               SourceDocMap docMap, SourceRelocation& relocation);
+                               SourceDocMap docMap, SourceRelocation& relocation, size_t maxPieces = 0);
 
 // The relocation for the source file format: verifies block checksums, copies
 // a full block as it is and repacks the records of a partial one (a flush's

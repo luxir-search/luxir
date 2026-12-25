@@ -414,8 +414,8 @@ TEST_F(QueryAnalysisTest, oversizedStringValuesHaveDistinctHashes) {
 
 TEST_F(QueryAnalysisTest, oversizedIdHashesConsistently) {
   std::string longId(PackedTerm::MAX_LEN + 9, 'i');
-  helper.index(flatdoc("id", longId, "body_w", "first"), UpdateMessage::NO_COMMIT, true /*overwrite*/);
-  helper.index(flatdoc("id", longId, "body_w", "second"), UpdateMessage::COMMIT, true /*overwrite*/);
+  helper.index(flatdoc("id", longId, "body_w", "first"), UpdateMessage::NO_COMMIT);
+  helper.index(flatdoc("id", longId, "body_w", "second"), UpdateMessage::COMMIT);
   // The same oversized id overwrites, it does not duplicate.
   EXPECT_EQ(0, matchCount("body_w", "first"));
   EXPECT_EQ(1, matchCount("body_w", "second"));
@@ -544,4 +544,115 @@ TEST_F(QueryAnalysisTest, matchMinShouldMatchScoreIncludesAllMatches) {
   };
 
   EXPECT_FLOAT_EQ(score(0), score(2));  // OR vs min-should-match, same matched set
+}
+
+// Set the query-named analyzer on whichever arm the cursor built.
+static void setAnalyzer(OpCursor& cur, std::string_view analyzer) {
+  std::visit([&](auto& arm) {
+    if constexpr (requires { arm.analyzer; }) arm.analyzer = analyzer;
+  }, cur.rawQuery().kind);
+}
+
+// A query-named analyzer replaces the field's for match, phrase, and
+// simple_query text. body_un folds case, so THOMAS matches by default.
+TEST_F(QueryAnalysisTest, queryAnalyzerOverridesFieldAnalyzer) {
+  auto count = [&](auto build, std::string_view analyzer) {
+    auto req = localReq(helper.getSearchEngine());
+    auto& cur = build(req->collection("main").topDocs("q"));
+    setAnalyzer(cur, analyzer);
+    cur.withStats();
+    req->execute();
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    return req->getMatchCount();
+  };
+  auto match = [](OpCursor& c) -> OpCursor& { return c.matchQuery("body_un", "THOMAS"); };
+  auto phrase = [](OpCursor& c) -> OpCursor& { return c.phraseText("body_un", "THOMAS ANDERSON"); };
+  auto simple = [](OpCursor& c) -> OpCursor& { return c.simpleQuery("THOMAS", {"body_un"}); };
+  for (std::string_view analyzer : {"", "standard"}) {
+    EXPECT_EQ(2, count(match, analyzer)) << analyzer;
+    EXPECT_EQ(1, count(phrase, analyzer)) << analyzer;
+    EXPECT_EQ(2, count(simple, analyzer)) << analyzer;
+  }
+  for (std::string_view analyzer : {"whitespace", "keyword"}) {
+    EXPECT_EQ(0, count(match, analyzer)) << analyzer;
+    EXPECT_EQ(0, count(phrase, analyzer)) << analyzer;
+    EXPECT_EQ(0, count(simple, analyzer)) << analyzer;
+  }
+  // keyword keeps the whole value as one term
+  auto exact = [](OpCursor& c) -> OpCursor& { return c.matchQuery("body_w", "Thomas"); };
+  EXPECT_EQ(2, count(exact, "keyword"));
+  auto twoWords = [](OpCursor& c) -> OpCursor& { return c.matchQuery("body_w", "Thomas met"); };
+  EXPECT_EQ(2, count(twoWords, ""));
+  EXPECT_EQ(0, count(twoWords, "keyword"));
+
+  auto expr = [&](std::string_view q) {
+    auto req = localReq(helper.getSearchEngine());
+    req->collection("main").topDocs("q").exprQuery(q).withStats();
+    req->execute();
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    return req->getMatchCount();
+  };
+  EXPECT_EQ(2, expr("match(THOMAS, field=body_un)"));
+  EXPECT_EQ(0, expr("match(THOMAS, field=body_un, analyzer=whitespace)"));
+  EXPECT_EQ(0, expr("phrase(THOMAS ANDERSON, field=body_un, analyzer=whitespace)"));
+
+  ASSERT_TRUE(helper.index(flatdoc("id", "stem", "body_w", "pony aid"), UpdateMessage::COMMIT).success);
+  auto stemMatch = [](OpCursor& c) -> OpCursor& { return c.matchQuery("body_w", "PONIES"); };
+  auto stemPhrase = [](OpCursor& c) -> OpCursor& { return c.phraseText("body_w", "PONIES AIDED"); };
+  auto stemSimple = [](OpCursor& c) -> OpCursor& {
+    return c.simpleQuery(R"(+id:stem +PONIES +"PONIES AIDED")", {"body_w"});
+  };
+  EXPECT_EQ(1, count(stemMatch, "english"));
+  EXPECT_EQ(1, count(stemPhrase, "english"));
+  EXPECT_EQ(1, count(stemSimple, "english"));
+  EXPECT_EQ(0, count(stemSimple, "standard"));
+  EXPECT_EQ(1, expr("match(PONIES, field=body_w, analyzer=english)"));
+  EXPECT_EQ(1, expr("phrase(PONIES AIDED, field=body_w, analyzer=english)"));
+}
+
+TEST_F(QueryAnalysisTest, caseInsensitiveExpandsOverrideTokens) {
+  ASSERT_TRUE(helper.index(flatdoc("id", "stem", "body_t", "Ponies CAF\u00c9",
+                                  "body_un", "Ponies"), UpdateMessage::COMMIT).success);
+  auto count = [&](std::string_view field, bool caseInsensitive, std::string_view value = "PONIES") {
+    auto req = localReq(helper.getSearchEngine());
+    auto& cur = req->collection("main").topDocs("q").matchQuery(field, value).withStats();
+    auto& match = std::get<api::Match>(cur.rawQuery().kind);
+    match.analyzer = "whitespace";
+    match.case_insensitive = caseInsensitive;
+    req->execute();
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    return req->getMatchCount();
+  };
+  EXPECT_EQ(0, count("body_un", false));
+  EXPECT_EQ(1, count("body_un", true));
+  EXPECT_EQ(0, count("body_t", true));  // simple case expansion cannot bridge stemming
+  EXPECT_EQ(0, count("body_t", true, "CAF\u00c9"));  // nor the field's accent folding
+}
+
+TEST_F(QueryAnalysisTest, queryAnalyzerErrors) {
+  auto error = [&](auto build, std::string_view analyzer, std::string_view code) {
+    auto req = localReq(helper.getSearchEngine());
+    auto& cur = build(req->collection("main").topDocs("q"));
+    setAnalyzer(cur, analyzer);
+    req->execute();
+    EXPECT_FALSE(req->ok());
+    EXPECT_EQ(ErrorKind::INVALID_REQUEST, req->errorKind()) << req->errorMsg();
+    EXPECT_EQ(code, req->errorCode()) << req->errorMsg();
+    if (code == "unknown_analyzer") {
+      EXPECT_NE(std::string::npos, req->errorMsg().find("valid analyzers: ")) << req->errorMsg();
+    }
+  };
+  auto match = [](OpCursor& c) -> OpCursor& { return c.matchQuery("body_un", "x"); };
+  for (std::string_view name : {"nope", "body_un", "_wl"}) error(match, name, "unknown_analyzer");
+  auto phrase = [](OpCursor& c) -> OpCursor& { return c.phraseText("body_un", "x y"); };
+  error(phrase, "body_un", "unknown_analyzer");
+  auto expr = [](OpCursor& c) -> OpCursor& { return c.exprQuery("match(x, field=body_un, analyzer=_wl)"); };
+  error(expr, "", "unknown_analyzer");
+  auto onId = [](OpCursor& c) -> OpCursor& { return c.matchQuery("id", "d1"); };
+  error(onId, "standard", "invalid_analyzer");
+  auto terms = [](OpCursor& c) -> OpCursor& { return c.phraseTerms("body_un", {"a", "b"}); };
+  error(terms, "standard", "invalid_analyzer");
+  // validated even when no clause is analyzed
+  auto simple = [](OpCursor& c) -> OpCursor& { return c.simpleQuery("d1", {"id"}); };
+  error(simple, "nope", "unknown_analyzer");
 }

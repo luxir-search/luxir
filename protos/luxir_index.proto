@@ -16,7 +16,7 @@ message IndexInfo {
   uint64 commit_time = 2;             // Commit time of this index (microseconds since epoch)
   uint64 index_gen = 3;               // Generation of this index (incremented on each commit)
   uint64 core_gen = 4;                // Segment composition generation (incremented only when segments change, not deletes)
-  uint64 update_version = 5;          // Highest update version in this index (incremented on each update)
+  uint64 update_version = 5;          // Highest update version reflected: a high-water mark, lower versions may be absent
   FileDescriptor schema_file = 6;    // Immutable schema definition and introduction history
   SchemaReference schema = 7;        // Schema binding at commit
   string incarnation = 8;            // Timestamp lineage id, also the incarnation directory name
@@ -28,6 +28,9 @@ message IndexInfo {
   // SegmentInfo.overlays.
   repeated AuxIndexInfo aux_indexes = 16;
 
+  // Generated-id clock high-water mark (milliseconds since 2026-01-01): a
+  // reopened writer never generates an id timestamp below it.
+  uint64 id_clock_ms = 19;
   // Allocation high-water mark for source file names ("v<seq>.<epoch>"), including files
   // that are no longer referenced. Durable only at commit: the writer epoch in
   // the name keeps a sequence number reused after a crash from naming the same file.
@@ -53,6 +56,18 @@ message SchemaReference {
 message SchemaInfo {
   bytes source_def = 1; // encoded luxir.SchemaDef
   map<string, SchemaVersion> introduced = 2; // physical field name to introduction version
+  // The plugin field type definitions whose data each plugin-typed field may
+  // still hold: the current one and earlier ones it accepted. A reopen asks the
+  // registered type about each; a refused or missing one makes the field
+  // unavailable, with a warning.
+  repeated PluginFieldIdentity plugin_fields = 3;
+}
+
+// One accepted definition of a field with a plugin type (FieldDef.plugin_type).
+message PluginFieldIdentity {
+  string field = 1;     // the field or template name
+  // {"name": type, "params": canonical params, "version": n} as sorted JSON
+  string identity = 2;
 }
 
 // An auxiliary index entry built at a particular commit. Used for both
@@ -70,6 +85,11 @@ message AuxIndexInfo {
   // Index-level core_gen stamp. Segment overlays, including vector ANN
   // overlays, leave this at 0; their validity is segment liveness.
   uint64 built_core_gen = 8;
+
+  // Plugin segment overlays: a hash of the canonical definition the overlay
+  // was built from (kind, kind version, sorted fields and params). Empty for
+  // built-in kinds.
+  string definition_hash = 9;
 }
 
 // Per-segment information.
@@ -78,6 +98,15 @@ message CatalogRange {
   uint64 offset = 1;
   uint64 length = 2;
   fixed64 xxh3 = 3;
+}
+
+// A resolved index sort key, including the physical encoding its comparison uses.
+message IndexSortKey {
+  string field = 1;       // physical field name
+  uint32 order = 2;       // 0 ascending, 1 descending, 2 Hilbert
+  bool missing_first = 3; // documents without a value lead instead of trail
+  uint32 type = 4;        // physical field record type
+  uint32 type_parameters = 5; // includes date unit or decimal scale
 }
 
 message SegmentInfo {
@@ -103,4 +132,8 @@ message SegmentInfo {
   // Generation of the segment's source map ("s<seg>.<epoch>__S<gen>"), 0 = no source
   // store for this segment. The map lists the source files holding its documents.
   uint64 source_gen = 30;
+  // The index sort this segment's documents are in, first key most
+  // significant; empty when they are in no recorded order. It is the order
+  // the segment was written in, whatever the schema's index_sort says now.
+  repeated IndexSortKey index_sort = 16;
 }

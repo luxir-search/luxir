@@ -20,12 +20,15 @@
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <expected>
 #include <memory>
 #include <new>
 #include <optional>
 #include <thread>
+#include <utility>
 #include <version>
 #include "CacheBudget.h"
+#include "CacheOptions.h"
 #include "CoverSet.h"
 #include "luxir/store/CacheCore.h"
 
@@ -93,11 +96,9 @@ inline constexpr uint32_t kNoRec = 0xffffffffu;
 inline constexpr uint32_t kNodeRecs = 80;
 inline constexpr uint32_t kNodeSlotBits = 7;  // Bits of a record reference that name the slot in its node.
 
-// Chunk states are byte lanes of 64-bit words, eight chunks to a word, and every access is an atomic
-// operation on the whole word: a range check reads words, and a transition is a compare-exchange
-// that leaves the other seven lanes as it found them. The words are plain integers in zeroed
-// storage, reached through std::atomic_ref, so no atomic object is conjured from raw memory.
+// Eight chunk-state bytes share one atomic word.
 inline constexpr uint64_t kEveryLaneResident = 0x0202020202020202ull;
+inline constexpr uint64_t kResidentReadBytes = 512 * 1024;
 
 inline uint64_t loadWord(const uint64_t* word, std::memory_order order = std::memory_order_seq_cst) noexcept {
   return std::atomic_ref<uint64_t>(*const_cast<uint64_t*>(word)).load(order);
@@ -106,8 +107,8 @@ inline uint8_t stateAt(const uint64_t* words, uint64_t chunk,
                        std::memory_order order = std::memory_order_seq_cst) noexcept {
   return (uint8_t)(loadWord(words + (chunk >> 3), order) >> ((chunk & 7) * 8));
 }
-// Moves one chunk from one state to another. False, changing nothing, when it is in a third.
-inline bool moveState(uint64_t* words, uint64_t chunk, uint8_t from, uint8_t to) noexcept {
+// Move one exact state while preserving the sibling lanes.
+inline bool moveState(uint64_t* words, uint64_t chunk, ChunkState from, ChunkState to) noexcept {
   std::atomic_ref<uint64_t> word(words[chunk >> 3]);
   uint32_t shift = (uint32_t)(chunk & 7) * 8;
   uint64_t seen = word.load();
@@ -117,11 +118,8 @@ inline bool moveState(uint64_t* words, uint64_t chunk, uint8_t from, uint8_t to)
     if (word.compare_exchange_weak(seen, next)) return true;
   }
 }
-inline void setState(uint64_t* words, uint64_t chunk, uint8_t to) noexcept {
-  std::atomic_ref<uint64_t> word(words[chunk >> 3]);
-  uint32_t shift = (uint32_t)(chunk & 7) * 8;
-  uint64_t seen = word.load();
-  while (!word.compare_exchange_weak(seen, (seen & ~((uint64_t)0xff << shift)) | ((uint64_t)to << shift))) {}
+inline void moveOwnedState(uint64_t* words, uint64_t chunk, ChunkState from, ChunkState to) noexcept {
+  if (!moveState(words, chunk, from, to)) std::terminate();
 }
 
 // One pin: the chunks [first, last] of a file. A removed slot has file == kNoFile.
@@ -132,16 +130,22 @@ struct Rec {
 };
 
 // A stable block of pin records, entered once in the engine's node table and read by the coordinator.
-// A ledger owns a chain of them; adoption moves a node between ledgers without touching its records.
+// Ledgers chain them and can adopt them. An item loan owns a detached node.
+struct PinLedger;
+
 struct alignas(64) Node {
-  std::atomic<SpinLock*> lock = nullptr;  // The owning pin group's lock; null while the node is pooled.
+  std::atomic<SpinLock*> lock = nullptr;  // The owning group or private lock; null while pooled.
   uint32_t id = 0;             // Its place in the node table: with a slot, the name of a record.
   uint32_t used = 0;           // Slots handed out, removed ones included. Under the lock, as all below.
   uint32_t live = 0;
   uint32_t freeHead = kNoRec;  // Removed slots, chained through Rec::first.
   Node* next = nullptr;        // The owning ledger's chain, or the pool's free list.
   Rec recs[kNodeRecs];
+  SpinLock itemLock;           // In tail padding, with a stable address even after recycle.
+  Node** link = nullptr;       // Points to this node from its ledger list for constant-time removal.
+  PinLedger* host = nullptr;   // Owns the node regardless of whose records occupy its slots.
 };
+static_assert(sizeof(Node) == 1024);
 
 // Every record node the engine ever made, by id. It grows by blocks; a block, and a node once it is
 // entered, stay for the engine's life. The count is what a pass reads after it has retired.
@@ -249,12 +253,14 @@ public:
 
   // Everything below: writers, under the group lock.
 
+  uint32_t reservations() const noexcept { return promised; }
+
   // True when `more` entries, beyond what children were promised, fit without a larger table.
   bool roomFor(uint32_t more) const noexcept {
     const Table* current = table.load(std::memory_order_relaxed);
     return current != &empty.head && ((uint64_t)current->used + promised + more) * 4 <= ((uint64_t)3 << current->bits);
   }
-  // The slot that holds the key, or the empty slot where it would go. Needs roomFor(1).
+  // The slot that holds the key, or the empty slot where it would go. Needs room or a promise for one entry.
   Slot* probe(uint64_t key) noexcept {
     Table* current = table.load(std::memory_order_relaxed);
     Slot* slots = current->slots();
@@ -339,13 +345,19 @@ struct PinFile {
   uint32_t shift = 0;          // log2 of the chunk size.
   uint32_t chunks = 0;
   uint32_t tailCharge = 0;     // Bytes charged for the last chunk: its pages.
-  uint64_t* states = nullptr;  // One ChunkState per chunk, eight to a word.
+  uint64_t* states = nullptr;  // Eight chunk states per word.
   uint64_t* summary = nullptr; // One bit per whole group of 64 chunks: all resident.
   uint8_t* ages = nullptr;     // Sweeps of the clock hand a resident chunk still survives.
   std::atomic<uint64_t>* rescues = nullptr;  // The engine's count of chunks an asker took back.
   const NodeTable* nodes = nullptr;          // The engine's node table: which engine the file belongs to.
 
   uint64_t chunkBytes() const noexcept { return (uint64_t)1 << shift; }
+  // The nonempty tail determines the inclusive end, including decoder slack.
+  std::pair<uint32_t, uint32_t> protectedChunks(uint64_t start, uint64_t logicalEnd) const noexcept {
+    // Native files have at most uint32_t chunks of at most 1 GiB.
+    auto lastByte = std::min(logicalEnd + kReadViewSlack - 1, size - 1);
+    return {(uint32_t)(start >> shift), (uint32_t)(lastByte >> shift)};
+  }
   // The bytes charged for the chunks [first, end).
   uint64_t chargeFor(uint32_t first, uint32_t end) const noexcept {
     return ((uint64_t)(end - first) << shift) - (end == chunks ? chunkBytes() - tailCharge : 0);
@@ -353,17 +365,21 @@ struct PinFile {
   uint64_t chargeFor(CoverSet::Delta delta, uint32_t last) const noexcept {
     return ((uint64_t)delta.chunks << shift) - (delta.last && last + 1 == chunks ? chunkBytes() - tailCharge : 0);
   }
+  bool fitsResidentSlot(uint32_t first, uint32_t last) const noexcept {
+    return last - first < (kResidentReadBytes >> shift) || chargeFor(first, last + 1) <= kResidentReadBytes;
+  }
   bool statesResident(uint32_t first, uint32_t last) const noexcept {
     uint64_t word = first >> 3;
     uint64_t lastWord = last >> 3;
     uint64_t head = ~(uint64_t)0 << ((first & 7) * 8);
     uint64_t tail = ~(uint64_t)0 >> ((7 - (last & 7)) * 8);
-    if (word == lastWord) return ((loadWord(states + word) ^ kEveryLaneResident) & head & tail) == 0;
-    if ((loadWord(states + word) ^ kEveryLaneResident) & head) return false;
+    uint64_t headDifference = (loadWord(states + word) ^ kEveryLaneResident) & head;
+    if (word == lastWord) return !(headDifference & tail);
+    if (headDifference) return false;
     for (++word; word < lastWord; ++word) {
       if (loadWord(states + word) != kEveryLaneResident) return false;
     }
-    return ((loadWord(states + lastWord) ^ kEveryLaneResident) & tail) == 0;
+    return !((loadWord(states + lastWord) ^ kEveryLaneResident) & tail);
   }
   bool groupResident(uint32_t group) const noexcept {
     const uint64_t* at = states + ((uint64_t)group << 3);
@@ -387,18 +403,100 @@ struct PinFile {
   // Small pins keep their chunks young; large ones rely on the restore skip.
   void touch(uint32_t first, uint32_t last) noexcept {
     if (last - first >= 4) return;
-    for (uint64_t c = first; c <= last; ++c) {
-      std::atomic_ref<uint8_t> age(ages[c]);
-      if (!age.load(std::memory_order_relaxed)) age.store(1, std::memory_order_relaxed);
+    for (uint64_t c = first; c <= last; ++c) touchOne((uint32_t)c);
+  }
+  void touchOne(uint32_t chunk) noexcept {
+    std::atomic_ref<uint8_t> age(ages[chunk]);
+    if (!age.load(std::memory_order_relaxed)) age.store(1, std::memory_order_relaxed);
+  }
+};
+
+class Engine;
+
+// A synchronous loan outside all ledger chains. One or two slots hold at most 512 KiB each,
+// until overwritten, reset before a wait, or destroyed. The caller's open file must outlive the
+// loan and keep the engine alive through node return. Publish under the node lock, then look:
+// a pass that misses this record retired first, and a successful take-back wins its RETIRED-to-FREEING race.
+class ItemRecords {
+  Engine* engine = nullptr; // Borrowed through the caller's open file.
+  PinFile* image = nullptr; // Immutable native geometry for the bound file.
+  Node* node = nullptr; // Non-null while this cursor owns the node's loan.
+  uint32_t home = 0; // The worker's pool shard, independent of the request ledger's shard.
+  uint32_t spare = 0; // The slot that can be replaced without losing the current view.
+
+  struct Published {
+    uint32_t first = UINT32_MAX; // Empty. Every real first chunk is smaller.
+    uint32_t last = 0; // Inclusive last protected chunk.
+
+    bool covers(uint32_t from, uint32_t through) const noexcept {
+      return first <= from && through <= last;
     }
+  };
+  Published published[2]; // Single-writer copies of the successfully published slots.
+
+  [[gnu::cold]] const char* declineScratch() noexcept;
+
+  template<bool Promote>
+  [[gnu::always_inline]] const char* tryBind(uint64_t offset, uint64_t bytes) noexcept {
+    auto& file = *image;
+    assert(bytes && offset <= file.size && bytes <= file.size - offset);
+    if constexpr (Promote) assert(node->used == 2);
+    auto [first, last] = file.protectedChunks(offset, offset + bytes);
+    // A pass can retire these chunks but must restore them while the record is published.
+    // Reuse needs no age hint: the record keeps them live, and restore refreshes their age.
+    if constexpr (Promote) {
+      if (published[spare ^ 1].covers(first, last)) return file.base + offset;
+    }
+    if (published[spare].covers(first, last)) {
+      if constexpr (Promote) spare ^= 1;
+      return file.base + offset;
+    }
+    if (!file.fitsResidentSlot(first, last)) [[unlikely]] {
+      return declineScratch();
+    }
+    {
+      SpinGuard guard(node->itemLock);
+      node->recs[spare] = {file.id, first, last};
+      if (!file.residentOrRescue(first, last)) [[unlikely]] {
+        node->recs[spare].file = kNoFile;
+        published[spare].first = UINT32_MAX;
+        return nullptr;
+      }
+    }
+    published[spare] = {first, last};
+    if constexpr (Promote) spare ^= 1;
+    file.touch(first, last);
+    return file.base + offset;
+  }
+
+public:
+  ItemRecords() = default;
+  ItemRecords(const ItemRecords&) = delete;
+  ItemRecords& operator=(const ItemRecords&) = delete;
+  ~ItemRecords();
+  explicit operator bool() const noexcept { return node != nullptr; }
+  bool tryCheckout(Ledger& ledger, FileState& file, uint32_t slots) noexcept;
+  void resetScratch() noexcept {
+    SpinGuard guard(node->itemLock);
+    node->recs[spare].file = kNoFile;
+    published[spare].first = UINT32_MAX;
+  }
+  void reset() noexcept;
+  [[gnu::always_inline]] const char* tryBindScratch(uint64_t offset, uint64_t bytes) noexcept {
+    return tryBind<false>(offset, bytes);
+  }
+  [[gnu::always_inline]] const char* tryBindCurrent(uint64_t offset, uint64_t bytes) noexcept {
+    return tryBind<true>(offset, bytes);
   }
 };
 
 // The recorded state, absent altogether on the facade's warm headroom path.
 struct PinLedger {
   Group* group = nullptr;
-  Node* head = nullptr; // Newest node, where records are appended. Under the group lock.
-  PinLedger* host = this; // Immutable: a child's records occupy its parent's nodes until adoption or release.
+  // Owned nodes can coexist with records borrowed from the parent.
+  Node* room = nullptr; // Owned nodes with an appendable slot, under the group lock.
+  Node* full = nullptr; // Owned nodes that move back to room when their first slot is freed.
+  PinLedger* host = this; // Immutable host of newly appended records: this ledger or its immediate parent.
   CoverIndex* parentIndex = nullptr; // Coverage the child may borrow, and room promised for adoption.
   const NodeTable* nodes = nullptr; // Engine identity and stable node lookup.
   uint32_t promises = 0; // Entries promised in the parent's index, under the group lock.
@@ -408,6 +506,26 @@ struct PinLedger {
   bool holds(uint64_t key, uint32_t last) const noexcept {
     return index.covers(key, last) || (parentIndex && parentIndex->covers(key, last));
   }
+  bool holds(const PinFile& file, uint32_t first, uint32_t last) const noexcept {
+    return holds(CoverIndex::key(file.id, first), last);
+  }
+};
+
+// Temporary resident coverage using a free record in an enrolled request ledger.
+class ResidentBorrow {
+  Group* group = nullptr; // The parent request outlives the borrow.
+  Node* node = nullptr; // A borrowed record stays outside the ledger's coverage index.
+  uint32_t slot = 0;
+
+public:
+  ResidentBorrow() = default;
+  ResidentBorrow(const ResidentBorrow&) = delete;
+  ResidentBorrow& operator=(const ResidentBorrow&) = delete;
+  ~ResidentBorrow() { reset(); }
+
+  enum class Decline { MISS, NEEDS_CHARGE };
+  void reset() noexcept;
+  std::expected<ReadView, Decline> tryBind(PinLedger& ledger, PinFile& file, const ReadExtent& extent, bool entitled);
 };
 
 // The chunks an extent's protected bytes lie in, and the key of a record that starts there.
@@ -424,8 +542,27 @@ inline ChunkRange chunksOf(const PinFile& file, uint64_t offset, uint64_t protec
 // appendRecord(), removeRecord() and commitRecord() run under the group lock of the ledger they work
 // for; pinResident() takes it.
 
-inline bool hasRecordRoom(const Node* node) noexcept {
-  return node && (node->used < kNodeRecs || node->freeHead != kNoRec);
+inline void unlinkNode(Node* node) noexcept {
+  *node->link = node->next;
+  if (node->next) node->next->link = node->link;
+  node->next = nullptr;
+  node->link = nullptr;
+  node->host = nullptr;
+}
+
+inline void linkNode(PinLedger& host, Node* node) noexcept {
+  Node*& list = node->live < kNodeRecs ? host.room : host.full;
+  node->host = &host;
+  node->link = &list;
+  node->next = list;
+  if (list) list->link = &node->next;
+  list = node;
+}
+
+inline void relinkNode(Node* node) noexcept {
+  PinLedger& host = *node->host;
+  unlinkNode(node);
+  linkNode(host, node);
 }
 
 // Puts a record in a node that has room, and returns its slot. From the moment the lock is dropped
@@ -439,22 +576,22 @@ inline uint32_t appendRecord(Node* node, uint32_t file, uint32_t first, uint32_t
     at = node->used++;
   }
   node->recs[at] = Rec{file, first, last};
-  ++node->live;
+  if (++node->live == kNodeRecs) relinkNode(node);
   return at;
 }
 
 inline void removeRecord(Node* node, uint32_t slot) noexcept {
   node->recs[slot] = Rec{kNoFile, node->freeHead, 0};
   node->freeHead = slot;
-  --node->live;
+  if (node->live-- == kNodeRecs) relinkNode(node);
 }
 
 // The record is in its node and its chunks were seen resident after that, under this same hold of
 // the lock. Charges the account for what the record newly retains, then publishes it: in `slot`, the
 // index's place for the key, when that is empty. When the ledger already has a record for the same
 // start that ends earlier, that record grows in place and this one goes: one record per start,
-// however the asks arrived. Returns whether the record stays. A throw (the account's refusal, or
-// MetaFull from its cover set) removes the record.
+// however the asks arrived. Returns whether the record stays. On a throw the accounting rolls
+// back and the caller still owns the pending record.
 //
 // Growing the older record moves protection to another node, which a running pass may already have
 // read. It is safe here because the look at the chunk states is in this same critical section: a pass
@@ -474,7 +611,6 @@ inline bool commitRecord(PinLedger& ledger, PinFile& file, Node* node, uint32_t 
       }
     } catch (...) {
       if (added) group.cover.remove(file.id, range.first, range.last);
-      removeRecord(node, at);
       throw;
     }
   }
@@ -503,9 +639,9 @@ enum class PinStep : uint8_t {
 inline PinStep pinResident(PinLedger& ledger, PinFile& file, const ChunkRange& range) {
   Group& group = *ledger.group;
   group.mu.lock();
-  Node* head = ledger.host->head;
+  Node* head = ledger.host->room;
   // Whatever needs memory is settled before the record goes in.
-  if (!hasRecordRoom(head) || !ledger.index.makeRoom(1)) {
+  if (!head || !ledger.index.makeRoom(1)) {
     group.mu.unlock();
     return PinStep::SLOW;
   }
@@ -539,6 +675,7 @@ inline PinStep pinResident(PinLedger& ledger, PinFile& file, const ChunkRange& r
     try {
       kept = commitRecord(ledger, file, head, at, range, slot);
     } catch (...) {
+      removeRecord(head, at);
       if (promised) ledger.parentIndex->unpromise(1);
       group.mu.unlock();
       throw;
@@ -554,40 +691,56 @@ inline PinStep pinResident(PinLedger& ledger, PinFile& file, const ChunkRange& r
   return PinStep::DONE;
 }
 
+// A headroom ticket already protects any resident bytes from reclaim.
+inline const char* residentAddress(const PinFile& file, uint64_t start, uint64_t end) noexcept {
+  assert(start < end && end <= file.size);
+  auto [first, last] = file.protectedChunks(start, end);
+  return file.rangeResident(first, last) ? file.base + start : nullptr;
+}
+
 // The whole fast path, and the first half of the engine's own tryPin. A view when the ledger holds
 // the bytes or they are resident and could be pinned here; nullopt for everything the engine has to
 // answer: a miss, a mismatched size, memory that has to be found, a ledger whose pins a test watches.
-template <bool Recorded>
-[[gnu::always_inline]] inline std::optional<ReadView> tryPinView(
-    const NodeTable* nodes, PinLedger* ledger, PinFile& file, const ReadExtent& extent) {
-  if (extent.fileSize() != file.size || file.nodes != nodes) return std::nullopt;
+[[gnu::always_inline]] inline std::optional<ReadView> tryPinInline(
+    PinLedger& ledger, PinFile& file, const ReadExtent& extent) {
+  if (extent.fileSize() != file.size || file.nodes != ledger.nodes) return std::nullopt;
   uint64_t protectedBytes = extent.protectedLength();
   if (!protectedBytes) return ReadView(file.base + extent.offset(), 0);
   ChunkRange range = chunksOf(file, extent.offset(), protectedBytes);
-  if constexpr (Recorded) {
-    if (!ledger->holds(range.key, range.last)) {
-      if (!ledger->inlinePins) return std::nullopt;
-      try {
-        if (pinResident(*ledger, file, range) != PinStep::DONE) return std::nullopt;
-      } catch (const MetaFull&) {
-        return std::nullopt; // The engine answers this with its reclaim attempt.
-      }
+  if (!ledger.holds(range.key, range.last)) {
+    if (!ledger.inlinePins) return std::nullopt;
+    try {
+      if (pinResident(ledger, file, range) != PinStep::DONE) return std::nullopt;
+    } catch (const MetaFull&) {
+      return std::nullopt; // The engine answers this with its reclaim attempt.
     }
-  } else if (!file.rangeResident(range.first, range.last)) return std::nullopt;
+  }
   return ReadView(file.base + extent.offset(), (size_t)extent.length());
-}
-[[gnu::always_inline]] inline std::optional<ReadView> tryPinInline(
-    PinLedger& ledger, PinFile& file, const ReadExtent& extent) {
-  return tryPinView<true>(ledger.nodes, &ledger, file, extent);
 }
 inline std::optional<ReadView> tryPinHeadroom(
     const NodeTable* nodes, PinFile& file, const ReadExtent& extent) {
-  return tryPinView<false>(nodes, nullptr, file, extent);
+  if (extent.fileSize() != file.size || file.nodes != nodes) return std::nullopt;
+  if (!extent.length()) return ReadView(file.base + extent.offset(), 0);
+  if (auto* data = residentAddress(file, extent.offset(), extent.end())) return ReadView(data, (size_t)extent.length());
+  return std::nullopt;
+}
+
+[[noreturn, gnu::cold]] void throwForeignExtent(const NodeTable* nodes, const PinFile& file);
+// An enrolled headroom owner's whole pin: the file must belong to its engine and the extent name its size.
+[[gnu::always_inline]] inline std::optional<ReadView> tryPinResident(
+    const NodeTable* nodes, const PinFile& file, const ReadExtent& extent) {
+  if (file.nodes != nodes || extent.fileSize() != file.size) [[unlikely]] throwForeignExtent(nodes, file);
+  if (!extent.length()) return ReadView(file.base + extent.offset(), 0);
+  if (auto* data = residentAddress(file, extent.offset(), extent.end())) return ReadView(data, (size_t)extent.length());
+  return std::nullopt;
 }
 
 // What the facade keeps beside a FileState and a Ledger to use the inline path. Null when the
 // object is not a recorded RangeCache owner. The two must come from the same RangeCache.
 PinFile* pinFile(FileState& state) noexcept;
 PinLedger* pinLedger(Ledger& ledger) noexcept;
+#ifndef NDEBUG
+uint64_t ledgerLiveSubmissions(Ledger& ledger) noexcept;
+#endif
 
 } // namespace luxir::cache

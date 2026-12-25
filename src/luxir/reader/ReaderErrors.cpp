@@ -19,6 +19,16 @@ void corruptSegment(std::string_view segment, std::string_view reason,
   throw SegmentCorruptError(std::format("{} is corrupt or in an unsupported format: {}", context, reason));
 }
 
+void corruptSegmentFrom(const std::exception& cause, std::string_view segment, std::string_view reason) {
+  try {
+    corruptSegment(segment, reason);
+  } catch (SegmentCorruptError& error) {
+    const auto* api = dynamic_cast<const ApiError*>(&cause);
+    error.redact = api == nullptr || api->redact;
+    throw;
+  }
+}
+
 void SegmentReadContext::invalid(std::string_view reason, std::string_view prefix) const {
   std::string message;
   if (!prefix.empty()) {

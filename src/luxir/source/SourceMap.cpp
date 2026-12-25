@@ -95,7 +95,11 @@ int64_t SourceMap::coveredDocs() const {
 
 void SourceMap::write(Directory& dir, const std::string& name, std::vector<std::string>* names,
                       std::vector<FileDescriptor>* descriptors) const {
-  std::string out(Postings::LUXIR_HEADER);
+  size_t bytes = 32 + 16 * runs.size();
+  for (const auto& f : files) bytes += 16 + f.name.size();
+  std::string out;
+  out.reserve(bytes);
+  out.append(Postings::LUXIR_HEADER);
   auto put = [&](auto v) { out.append((const char*)&v, sizeof(v)); };
   put(kMapFormat);
   put((uint32_t)files.size());
@@ -132,7 +136,8 @@ SourceMap SourceMap::read(Directory& dir, const std::string& name, int32_t maxDo
   return read(*file, name, maxDoc);
 }
 
-SourceMap SourceMap::read(InputFile& file, const std::string& name, int32_t maxDoc) {
+SourceMap SourceMap::read(InputFile& file, const std::string& name, int32_t maxDoc,
+                          std::function_ref<void(size_t)> charge) {
   auto bad = [&](const char* why) { return std::runtime_error("source map " + name + ": " + why); };
   OperationReadScope reads;
   auto view = reads.scope.pin(ReadPart::wholeFile(file, PartKind::CONTROL).whole());
@@ -148,6 +153,12 @@ SourceMap SourceMap::read(InputFile& file, const std::string& name, int32_t maxD
   const char* p = data.data() + fixed;
   const char* end = data.data() + data.size() - 8;
   SourceMap map;
+  size_t entries = (uint64_t)nFiles * 16 + (uint64_t)nRuns * 16;
+  if (entries > (size_t)(end - p)) throw bad("truncated directory");
+  size_t names = (size_t)(end - p) - entries;
+  charge(nFiles * sizeof(SourceFileRef) + nRuns * sizeof(SourceRun) + names + nFiles);
+  map.files.reserve(nFiles);
+  map.runs.reserve(nRuns);
   for (uint32_t i = 0; i < nFiles; i++) {
     if (end - p < 4) throw bad("truncated");
     uint32_t len = load<uint32_t>(p);

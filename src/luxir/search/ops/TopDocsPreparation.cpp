@@ -2,28 +2,57 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/search/ops/TopDocsReq.h"
+#include "luxir/query/NumericPredicateQuery.h"
 #include "luxir/query/ReadDeclarer.h"
 
 namespace luxir {
 
 namespace {
+using WeightRole = Query::ReadEdge::Role;
+
 template <class F>
 void forEachFilterSource(std::span<ParsedFilter> filters, F&& visit) {
   for (const auto& filter : filters) {
     for (size_t i = 0; i < filter.sourceCount(); i++) visit(*filter.source(i));
   }
 }
+
+// Adds a required query to a conjunction that constrains one numeric range at
+// most, kept in `sole`; false when it adds any other constraint.
+bool addToSoleRange(const Query& query, const NumericPredicateQuery*& sole) {
+  if (exactDomainIdentity(query)) return true;
+  switch (query.getKind()) {
+    case QueryKind::BOOST:
+      return addToSoleRange(*static_cast<const BoostQuery&>(query).getChild(), sole);
+    case QueryKind::CONSTANT_SCORE:
+      return addToSoleRange(*static_cast<const ConstantScoreQuery&>(query).getChild(), sole);
+    case QueryKind::BOOLEAN:
+      return static_cast<const BooleanQuery&>(query).shapeEveryRequiredClause(
+          [&](const Query& clause) { return addToSoleRange(clause, sole); });
+    case QueryKind::NUMERIC_PREDICATE: {
+      const auto& range = static_cast<const NumericPredicateQuery&>(query);
+      if (sole || range.isExactSet() || range.forcedArm || range.getHi() < range.getLo()) return false;
+      sole = &range;
+      return true;
+    }
+    default:
+      return false;
+  }
+}
 } // namespace
 
 void declareFilterReads(ReadDeclarer& reads, std::span<ParsedFilter> filters,
-                        Query::PlanningContext& planning, int32_t requestFlags) {
+                        Query::PlanningContext& planning, int32_t requestFlags, WeightRole role) {
   int32_t flags = Query::membershipWeightFlags(requestFlags);
-  forEachFilterSource(filters, [&](Query& query) { reads.root(query, planning, flags); });
+  size_t source = 0;
+  forEachFilterSource(filters, [&](Query& query) {
+    reads.independentRoot(query, planning, flags, {role, source++});
+  });
 }
 
 std::span<Query::Weight*> buildFilterWeights(
     std::span<ParsedFilter> filters,
-    Query::Context& qcontext, int32_t requestFlags) {
+    Query::Context& qcontext, int32_t requestFlags, WeightRole role) {
   if (filters.empty()) return {};
   // Filters constrain matches but never contribute to score. Preserve any
   // future request flags, but clear NEED_SCORES.
@@ -35,7 +64,8 @@ std::span<Query::Weight*> buildFilterWeights(
   auto weights = qcontext.pool.make_span<Query::Weight*>(sourceCount);
   size_t source = 0;
   forEachFilterSource(filters, [&](Query& query) {
-    weights[source++] = qcontext.createRootWeight(query, filterFlags);
+    weights[source] = qcontext.createRootWeight(query, filterFlags, {role, source});
+    ++source;
   });
   assert(source == weights.size());
   return weights;
@@ -251,33 +281,35 @@ void TopDocsReq::declareReads(ReadDeclarer& reads) const {
   int32_t ranking = Query::rankingWeightFlags(selected.requestFlags);
   bool separateFilters = buildsFilterWeights();
   if (!selected.omitMainWeight) {
-    reads.root(*query, planning, selected.mainWeightFlags);
-    if (preparation.routedFilters) reads.root(*query, planning, membership);
+    reads.independentRoot(*query, planning, selected.mainWeightFlags, {WeightRole::MAIN});
+    if (preparation.routedFilters)
+      reads.independentRoot(*query, planning, membership, {WeightRole::ROUTED_MEMBERSHIP});
     if (mayRerouteMainWeight()) {
-      reads.root(*query, planning, Query::exhaustiveWeightFlags(selected.mainWeightFlags));
+      reads.independentRoot(*query, planning, Query::exhaustiveWeightFlags(selected.mainWeightFlags), {WeightRole::EXHAUSTIVE});
     }
     if (mayComposeExactCountTopK()) {
-      reads.root(*query, planning, membership);
-      reads.root(*query, planning, ranking);
+      reads.independentRoot(*query, planning, membership, {WeightRole::COMPOSED_COUNT});
+      reads.independentRoot(*query, planning, ranking, {WeightRole::COMPOSED_RANKING});
     }
     // Whole count and field-sort reuse the main weight. Whole top-K may
     // construct an independent membership weight and then a ranking weight.
     if (!QueryPrep::disableWholeMembershipPlanForTests
         && preparation.exactCountTopKShape && !separateFilters
         && selected.cacheFirstMembershipUse == nullptr) {
-      reads.root(*query, planning, membership);
-      if (!preparation.boundedCount) reads.root(*query, planning, ranking);
+      reads.independentRoot(*query, planning, membership, {WeightRole::WHOLE_MEMBERSHIP});
+      if (!preparation.boundedCount)
+        reads.independentRoot(*query, planning, ranking, {WeightRole::WHOLE_RANKING});
     }
     if (preparation.boundedCount && !separateFilters
         && selected.cacheFirstMembershipUse == nullptr
         && !preparation.estimateCount && !disableBoundedCountSplit) {
-      reads.root(*query, planning, membership);
+      reads.independentRoot(*query, planning, membership, {WeightRole::BOUNDED_COUNT});
     }
   }
   if (separateFilters) declareFilterReads(reads, filters, planning, selected.requestFlags);
   if (hasOrdinaryExactDomain() && buildsSeparateExactDomain()) {
-    reads.root(*preparation.domainQuery, planning, membership);
-    declareFilterReads(reads, filters, planning, membership);
+    reads.independentRoot(*preparation.domainQuery, planning, membership, {WeightRole::EXACT_DOMAIN});
+    declareFilterReads(reads, filters, planning, membership, WeightRole::DOMAIN_FILTER);
   }
   domainVariants.declareReads(reads, planning, selected.requestFlags);
 }
@@ -305,7 +337,7 @@ void TopDocsReq::materialize() {
     skipCount(SkipStats::queryContextsCreated);
   }
   auto* weight = omitMainWeight
-      ? nullptr : qcontext->createRootWeight(*query, mainWeightFlags);
+      ? nullptr : qcontext->createRootWeight(*query, mainWeightFlags, {WeightRole::MAIN});
   Query::Weight* variantMembershipWeight = nullptr;
   if (preparation.routedFilters) {
     assert(weight != nullptr);
@@ -314,7 +346,7 @@ void TopDocsReq::materialize() {
     variantMembershipWeight =
         !weight->needsScores() && !weight->allowsPruning()
             ? weight
-            : qcontext->createRootWeight(*query, membershipFlags);
+            : qcontext->createRootWeight(*query, membershipFlags, {WeightRole::ROUTED_MEMBERSHIP});
   }
   if (cacheFirstTopKCount && weight != nullptr) {
     skipCount(SkipStats::cacheFirstTopKRankingWeights);
@@ -327,7 +359,7 @@ void TopDocsReq::materialize() {
     bool unionFamily = weight->sparseFilteredTopKFamily()
         == Query::Weight::SparseFilteredTopKFamily::UNION;
     mainWeightFlags = Query::exhaustiveWeightFlags(mainWeightFlags);
-    weight = qcontext->createRootWeight(*query, mainWeightFlags);
+    weight = qcontext->createRootWeight(*query, mainWeightFlags, {WeightRole::EXHAUSTIVE});
     requestFlags = Query::exhaustiveWeightFlags(requestFlags);
     skipCount(SkipStats::sparseFilteredTopKReroutes);
     if (unionFamily) {
@@ -370,8 +402,8 @@ void TopDocsReq::materialize() {
         Query::membershipWeightFlags(requestFlags);
     int32_t rankingFlags =
         Query::rankingWeightFlags(requestFlags);
-    countWeight = qcontext->createRootWeight(*query, countFlags);
-    rankingWeight = qcontext->createRootWeight(*query, rankingFlags);
+    countWeight = qcontext->createRootWeight(*query, countFlags, {WeightRole::COMPOSED_COUNT});
+    rankingWeight = qcontext->createRootWeight(*query, rankingFlags, {WeightRole::COMPOSED_RANKING});
   }
   auto filterWeights = buildsFilterWeights()
     ? buildFilterWeights(filters, *qcontext, requestFlags)
@@ -387,9 +419,9 @@ void TopDocsReq::materialize() {
       int32_t domainFlags =
           Query::membershipWeightFlags(requestFlags);
       domainQueryWeight =
-          qcontext->createRootWeight(*preparation.domainQuery, domainFlags);
+          qcontext->createRootWeight(*preparation.domainQuery, domainFlags, {WeightRole::EXACT_DOMAIN});
       domainFilterWeights =
-          buildFilterWeights(filters, *qcontext, domainFlags);
+          buildFilterWeights(filters, *qcontext, domainFlags, WeightRole::DOMAIN_FILTER);
     } else {
       domainQueryWeight = weight;
       domainFilterWeights = filterWeights;
@@ -435,7 +467,7 @@ void TopDocsReq::materialize() {
       int32_t membershipFlags =
           Query::membershipWeightFlags(requestFlags);
       wholeMembershipWeight =
-          qcontext->createRootWeight(*query, membershipFlags);
+          qcontext->createRootWeight(*query, membershipFlags, {WeightRole::WHOLE_MEMBERSHIP});
     }
     if (wholeMembershipWeight != nullptr) {
       assert(!wholeMembershipWeight->needsScores());
@@ -496,7 +528,7 @@ void TopDocsReq::materialize() {
         int32_t rankingFlags =
             Query::rankingWeightFlags(requestFlags);
         countFreeRankingWeight =
-            qcontext->createRootWeight(*query, rankingFlags);
+            qcontext->createRootWeight(*query, rankingFlags, {WeightRole::WHOLE_RANKING});
       }
       bool reroute = !preparation.boundedCount && preparation.foldFilters
           && !countFreeRankingWeight->needsPrepare()
@@ -599,6 +631,15 @@ void TopDocsReq::materialize() {
     assert(source == domainFilterWeights.size());
   }
 
+  if (!exactDomainPlan.empty()) {
+    const NumericPredicateQuery* range = nullptr;
+    bool sole = addToSoleRange(*preparation.domainQuery, range);
+    for (const auto& filter : filters) {
+      sole = sole && !filter.composesUnion() && addToSoleRange(*filter.query, range);
+    }
+    if (sole && range) columnRange = {range->getField(), {range->getLo(), range->getHi()}};
+  }
+
   forcedExactCountTopKComposition = forcedComposition && countWeight != nullptr;
   provedDensitySegments = provedSegments;
   boundedCount = preparation.boundedCount && wholeMembershipWeight == nullptr
@@ -625,7 +666,7 @@ void TopDocsReq::materialize() {
       auto bound = weight->countShortcut(segment, nullptr).maxMatches;
       if (bound > remaining) {
         boundedCountWeight = qcontext->createRootWeight(
-            *query, Query::membershipWeightFlags(requestFlags));
+            *query, Query::membershipWeightFlags(requestFlags), {WeightRole::BOUNDED_COUNT});
         break;
       }
       remaining -= bound;
@@ -662,6 +703,9 @@ void TopDocsReq::CalcBase::prepareDomains(FanoutScope* tg) {
   auto& op = thisOp();
   auto baseDomains = std::span<DocSet* const>(inputDomainViews.data(), inputDomainViews.size());
   Query::Weight::PrepareContext baseCtx{*op.view, baseDomains, tg, &op.req};
+  // The list's own query and filters keep named kNN selections; variants,
+  // resets and facet domains below prepare again without.
+  baseCtx.keepSelections = true;
   bool routed = !op.domainVariants.empty();
   bool mainNeedsPrepare = op.weight != nullptr && (op.wholeMembershipPlan.preparesMainWeight(*op.weight) ||
                                                    op.weight->needsPrepare());
@@ -702,6 +746,7 @@ void TopDocsReq::CalcBase::prepareDomains(FanoutScope* tg) {
       Query::Weight::PrepareContext queryCtx{
           *op.view, std::span<DocSet* const>(effectiveDomainViews.data(), effectiveDomainViews.size()),
           tg, &op.req};
+      queryCtx.keepSelections = true;
       if (op.wholeMembershipPlan.preparesMainWeight(*op.weight)) {
         preparedWeight = op.wholeMembershipPlan.prepareMainWeight(queryCtx);
       } else {
@@ -752,6 +797,7 @@ void TopDocsReq::CalcBase::prepareDomains(FanoutScope* tg) {
   Query::Weight::PrepareContext queryCtx{
       *op.view, std::span<DocSet* const>(effectiveDomainViews.data(), effectiveDomainViews.size()),
       tg, &op.req};
+  queryCtx.keepSelections = true;
   if (op.weight != nullptr && op.wholeMembershipPlan.preparesMainWeight(*op.weight)) {
     preparedWeight = op.wholeMembershipPlan.prepareMainWeight(queryCtx);
   } else if (op.weight != nullptr && op.weight->needsPrepare()) {

@@ -60,7 +60,16 @@ inline void buildRawField(RAMDir& dir, MemPool& pool, FieldType::flag_type flags
                    const std::vector<RawTermSpec>& terms,
                    std::unique_ptr<SegmentCore>& reader, int32_t blockTerms = Postings::TERMS_BLOCK_SIZE) {
   PostingsWriter postingsWriter(dir, 0, 1, 1000000);
-  writeRawTermField(postingsWriter, pool, "f", flags, terms, blockTerms);
+  auto& field = writeRawTermField(postingsWriter, pool, "f", flags, terms, blockTerms);
+  if (field.header.docsWithField > 0 && FieldType::hasNorms(field.header.type, flags)) {
+    // The raw impact writer uses constant zero norms when no values are supplied.
+    auto out = postingsWriter.getOutputStream();
+    std::vector<char> zeros((size_t)field.header.docsWithField);
+    out->write(zeros.data(), zeros.size());
+    auto values = postingsWriter.finishStream(std::move(out));
+    field.setNorms({values.location, field.header.parts.has(FieldPart::DOCS)
+        ? field_parts::NormsMode::SPARSE : field_parts::NormsMode::FLAT});
+  }
   luxir::test::writeUnversionedRuns(postingsWriter);
   postingsWriter.finish();
 

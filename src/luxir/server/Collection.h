@@ -70,6 +70,8 @@ class Shard {
   std::shared_ptr<Directory> dir;  // does this need to be shared_ptr?  Perhaps not if we have a shared ptr to a parent object (Shard or Collection?)
   std::unique_ptr<CommitSnapshotRegistry> snapshots;
   std::shared_ptr<IndexWriter> iw; // absent on read-only collections
+  // Set by Collections::demote: the writer is closed, the collection serves reads only.
+  std::atomic<bool> readOnly{false};
 
 public:
   explicit Shard(Collection& collection) : collection(collection) {
@@ -91,9 +93,12 @@ public:
   ReaderManager& getReaderManager() const { return snapshots->readers; }
   CommitSnapshotRegistry& getSnapshots() const { return *snapshots; }
   std::shared_ptr<IndexWriter> requireIndexWriter() {
-    if (!iw) throw ReadOnlyError("collection has no index writer");
+    if (!iw || readOnly.load(std::memory_order_acquire)) throw ReadOnlyError("collection has no index writer");
     return iw;
   }
+  // A demoted writer (Collections::demote): its writer is committed and
+  // closed, searches go on, updates are refused as read-only.
+  bool isReadOnly() const { return !iw || readOnly.load(std::memory_order_acquire); }
 
   std::shared_ptr<Directory> getDirectory() {
     return dir;
@@ -134,8 +139,9 @@ public:
   // placeholder's reason, or a failure found while serving (a scrub mismatch).
   // A placeholder can update its reason after a failed open. On a writer the
   // first reason sticks and the IndexWriter fails too, so nothing
-  // more is read from or published over its files.
-  void fail(const std::string& reason);
+  // more is read from or published over its files. `superseded`: the writer
+  // failed because another took over (IndexWriter::wasSuperseded).
+  void fail(const std::string& reason, bool superseded = false);
   bool isFailed() const { return failed.load(std::memory_order_acquire); }
   // An unavailable entry: a failed load, delete or create, or a deletion in
   // progress. Resolution rejects it with `reason`.
@@ -154,10 +160,8 @@ public:
 
   // The schema mutation transaction: applies `def` to the current schema
   // (SET) or replaces it (REPLACE_ALL), persists, swaps, and returns the
-  // published snapshot. All external schema mutation (gRPC, HTTP) goes through
-  // here; concurrent calls serialize per collection.
-  std::shared_ptr<const CommitSnapshot> updateSchema(const luxir::api::SchemaDef& def,
-                                       luxir::api::SchemaRequest_::Mode mode);
+  // published snapshot. Concurrent calls serialize per collection.
+  std::shared_ptr<const CommitSnapshot> updateSchema(const api::SchemaDef& def, api::SchemaRequest_::Mode mode);
 
   // Publishes a copy of this schema over the last committed physical snapshot.
   void setSchema(std::shared_ptr<Schema> newSchema);

@@ -68,7 +68,7 @@ void buildMergedIndex(CollectionHelper& helper) {
   iw->setMergeFactor(1000);
   auto docs = mergeCorpus();
   for (const auto& doc : docs) {
-    auto result = helper.index(doc, UpdateMessage::COMMIT, true);
+    auto result = helper.index(doc, UpdateMessage::COMMIT);
     ASSERT_TRUE(result.success);
   }
   iw->mergeSegments();
@@ -132,7 +132,7 @@ TEST(MergeParallelismTest, SerialAndParallelMergedContentEquivalent) {
   BudgetTotalGuard guard(budget);
   CollectionHelper helper("main");
 
-  budget.setTotalBytes(1);
+  budget.setTotalBytes(4 << 20);
   buildMergedIndex(helper);
   auto serialDocs = allMergedDocs(helper);
   int64_t serialOdd = countTitleMatches(helper, "odd");
@@ -185,27 +185,28 @@ TEST(MergeParallelismTest, RowMapsShareOneReservationUntilMergerDestruction) {
         ASSERT_TRUE(helper.deleteById("a", UpdateMessage::COMMIT).success);
       }
       auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
-      std::vector<std::shared_ptr<SegmentCore>> cores{reader->segments()[0].segmentCoreShared()};
-      std::vector<LiveDocs*> live{reader->segments()[0].liveDocs()};
+      const auto& segment = reader->segments()[0];
+      std::array inputs{MergeInput{segment.segmentCoreShared(), segment.liveDocsShared(), segment.segInfo.sort}};
       for (bool fail : {false, true}) {
         if (fail && !deleted) continue;
         SCOPED_TRACE(::testing::Message() << nested << '/' << deleted << '/' << fail);
         RAMDir output;
-        IndexRamBudget budget(1);
+        IndexRamBudget budget;
         StoredDictionaryRegistry dictionaries;
         bool seen = false;
-        size_t bytes = deleted ? (size_t)(3 + (nested ? 5 : 0)) * sizeof(int32_t) : 0;
+        size_t bytes = deleted ? (size_t)(1 + (nested ? 5 : 0)) * sizeof(int32_t) : 0;
         Signal::listen("mergeRowMaps", [&](void* value, void*, void*) -> void* {
           seen = true;
           EXPECT_EQ(bytes, ((SegmentMerger*)value)->rowMapBytes());
-          EXPECT_EQ((int64_t)bytes, budget.reservedBytes());
+          EXPECT_EQ((int64_t)bytes + ((SegmentMerger*)value)->outputReservation(), budget.reservedBytes());
           if (fail) throw std::runtime_error("row map failure");
           return nullptr;
         });
         auto unlisten = scope_guard([] { Signal::unlisten("mergeRowMaps"); });
         {
           PostingsWriter writer(output, 100, 1);
-          SegmentMerger merger(cores, live, writer, budget, INT64_MAX, 1, 4, *reader->schema(), dictionaries);
+          MergeReservations reserves(budget);
+          SegmentMerger merger(inputs, writer, reserves, INT64_MAX, 1, 4, *reader->schema(), dictionaries);
           if (fail) {
             EXPECT_THROW(merger.merge(), std::runtime_error);
           } else {
@@ -213,7 +214,7 @@ TEST(MergeParallelismTest, RowMapsShareOneReservationUntilMergerDestruction) {
             EXPECT_TRUE(writer.finish());
           }
           EXPECT_TRUE(seen);
-          EXPECT_EQ((int64_t)bytes, budget.reservedBytes());
+          EXPECT_EQ((int64_t)bytes + merger.outputReservation(), budget.reservedBytes());
         }
         EXPECT_EQ(0, budget.reservedBytes());
       }

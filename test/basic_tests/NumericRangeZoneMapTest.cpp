@@ -5,20 +5,25 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <format>
 #include <limits>
+#include <random>
 #include <span>
 #include <vector>
 
 #include "luxir/query/NumericPredicateQuery.h"
 #include "luxir/query/QueryPrep.h"
 #include "luxir/reader/PostingsReader.h"
+#include "luxir/schema/ValCoerce.h"
 #include "luxir/util/NumericUtils.h"
 #include "luxir/util/random.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
 #include "test/LuxirTest.h"
+#include "test/NumericCorpora.h"
 #include "test/TestIndex.h"
 #include "test/TestUtils.h"
 
@@ -68,8 +73,10 @@ RangeRun runQuery(IndexReader& reader, NumericPredicateQuery& query) {
     auto* sparsePlan = resolveScorerPlanForTests(pool, *sparseSupplier, 0);
     auto* sparse = sparsePlan->build(pool);
     run.matchState = sparsePlan->shape().matchState;
-    // A segment proven empty needs no verification phase.
-    if (run.matchState != Query::MatchState::EMPTY) {
+    // A segment proven empty needs no verification phase, nor does one whose
+    // column the range covers: it matches the documents with a value.
+    const auto* bounds = segment.postingsReader().fieldInfo(query.getField())->scalarBounds();
+    if (run.matchState != Query::MatchState::EMPTY && !query.covers(bounds->min, bounds->max)) {
       EXPECT_EQ(Query::ReportedTwoPhase::YES,
                 sparsePlan->shape().reportedTwoPhase);
     }
@@ -300,6 +307,52 @@ TEST_F(NumericRangeZoneMapTest, randomizedMultiBlockOracleAndCount) {
   EXPECT_LT(selective.cost, N);
 }
 
+// The scan of one value per document tests decoded values in groups, also from
+// the middle of a decoded block and up to a bound inside of one.
+TEST_F(NumericRangeZoneMapTest, scanOfARangeMatchesValues) {
+  constexpr int32_t N = 5003;
+  std::mt19937 random(271828);
+  std::vector<int64_t> values((size_t)N);
+  TestIndex index;
+  TestField field(index, "scan_i");
+  field.startIndexing();
+  for (int32_t doc = 0; doc < N; doc++) field.add(doc, values[(size_t)doc] = (int64_t)(random() % 1000) - 500);
+  index.flush();
+  index.initReader();
+  MemPool pool;
+  Query::Context context(pool, *index.reader);
+  for (auto [lo, hi] : {std::pair{-500, 400}, {0, 20}, {7, 7}, {-100, 100}, {250, 260}}) {
+    SCOPED_TRACE(std::format("[{}, {}]", lo, hi));
+    NumericPredicateQuery query("scan_i", lo, hi);
+    auto* weight = static_cast<NumericPredicateQuery::Weight*>(query.createWeight(context, 0));
+    auto scorer = [&] { return weight->createFullScanScorerForTests(pool, index.reader->segments()[0]); };
+    auto firstFrom = [&](int32_t doc) {
+      while (doc < N && (values[(size_t)doc] < lo || values[(size_t)doc] > hi)) doc++;
+      return doc < N ? doc : PostingsReader::END;
+    };
+    auto *stepped = scorer(), *advanced = scorer(), *bounded = scorer(), *filled = scorer();
+    for (int32_t doc = -1; doc != PostingsReader::END;) {
+      doc = firstFrom(doc + 1);
+      ASSERT_EQ(doc, stepped->next());
+    }
+    EXPECT_EQ(PostingsReader::END, stepped->next());
+    for (int32_t doc = 0; doc < N; doc = advanced->docId() == PostingsReader::END ? N
+             : std::max(doc, advanced->docId()) + 1 + (int32_t)(random() % 300)) {
+      ASSERT_EQ(firstFrom(doc), advanced->advance(doc));
+    }
+    for (int32_t min = 0, max; min < N; min = max) {
+      max = std::min(N, min + 1 + (int32_t)(random() % 300));
+      int32_t first = firstFrom(min), found = bounded->advanceWindow(min, max);
+      ASSERT_EQ(std::min(first, max), std::min(found, max));
+      std::vector<uint64_t> words((size_t)(max - min + 63) / 64);
+      filled->fillWindowBits(words, min, max);
+      for (int32_t doc = min; doc < max; doc++) {
+        ASSERT_EQ(firstFrom(doc) == doc, (words[(size_t)(doc - min) / 64] >> ((doc - min) & 63)) & 1) << doc;
+      }
+    }
+  }
+}
+
 TEST_F(NumericRangeZoneMapTest, deletedOnlyMatchesKeepScorerPresent) {
   constexpr int32_t N = 2 * IntColReader::BLOCK_SIZE;
   CollectionHelper helper;
@@ -462,7 +515,7 @@ TEST_F(NumericRangeZoneMapTest, materializeFiltersBitAndArrayDomains) {
             intersectDomain(expected, arrayDomain));
 
   // QueryPrep starts at zero, so explicitly start a bulk count window at an
-  // odd offset to cover applyBitFilter's cross-word source shift.
+  // odd offset to cover the cross-word shift of the filter's bits.
   auto* supplier = weight->scorerSupplier(pool, segment);
   ASSERT_NE(supplier, nullptr);
   auto* bulk = supplier->bulkScorer(pool);
@@ -580,6 +633,135 @@ int64_t zoneVerifications(IndexReader& reader, std::string_view field,
 }
 
 } // namespace
+
+// Each block kind (NumBlockKind) through flush, a second segment and a
+// merge, single and multivalued. Range plans compare DICT codes and the
+// ALP integers of blocks without exceptions against bounds mapped into
+// their slot domain, decode patched blocks, and settle RUNS blocks per run;
+// every collection path agrees with the oracle, including ranges only
+// exceptions satisfy.
+TEST_F(NumericRangeZoneMapTest, codecBlocksMatchAllCollectionPaths) {
+  constexpr int32_t PER_SEGMENT = 2 * IntColReader::BLOCK_SIZE + 200;
+  struct Field {
+    std::string_view corpus;
+    const char* name;
+    FieldType::Type type;
+    bool multi;
+  };
+  const Field fields[] = {{"prices", "price_d", FieldType::DOUBLE, false},
+                          {"signed_doubles", "amount_d", FieldType::DOUBLE, false},
+                          {"float_readings", "reading_f", FieldType::FLOAT, false},
+                          {"clustered_ints", "time_i", FieldType::INT, false},
+                          {"status_codes", "status_i", FieldType::INT, false},
+                          {"outliers", "count_i", FieldType::INT, false},
+                          {"outliers", "counts_is", FieldType::INT, true}};
+  // Stored column values per field, per doc.
+  std::vector<std::vector<std::vector<int64_t>>> values(std::size(fields));
+  std::vector<NumBlockKind> kinds(std::size(fields));
+
+  TestIndex index;
+  auto addSegment = [&](uint64_t seed) {
+    Inverter& inverter = index.getInverter();
+    std::vector<std::vector<int64_t>> columns(std::size(fields));
+    for (size_t f = 0; f < std::size(fields); f++) {
+      int32_t n = fields[f].multi ? 2 * PER_SEGMENT : PER_SEGMENT;
+      for (auto& corpus : numericCorpora((size_t)n, seed)) {
+        if (corpus.name != fields[f].corpus) continue;
+        columns[f] = corpus.values;
+        kinds[f] = corpus.kind;
+      }
+    }
+    for (int32_t doc = 0; doc < PER_SEGMENT; doc++) {
+      inverter.startDoc();
+      for (size_t f = 0; f < std::size(fields); f++) {
+        auto& handler = inverter.getIndexHandler(fields[f].name);
+        std::vector<int64_t> stored;
+        for (int32_t i = 0; i < (fields[f].multi ? 2 : 1); i++) {
+          int64_t v = columns[f][(size_t)(fields[f].multi ? 2 * doc + i : doc)];
+          stored.push_back(v);
+          if (fields[f].multi) continue;
+          if (fields[f].type == FieldType::DOUBLE) {
+            handler.index(inverter, coerce::scalarVal(sortableInt64ToDouble(v)));
+          } else if (fields[f].type == FieldType::FLOAT) {
+            handler.index(inverter, coerce::scalarVal(sortableInt32ToFloat((int32_t)v)));
+          } else {
+            handler.index(inverter, v);
+          }
+        }
+        if (fields[f].multi) handler.index(inverter, std::span<const int64_t>(stored));
+        // Numeric sets hold a doc's values sorted and deduplicated.
+        std::sort(stored.begin(), stored.end());
+        stored.erase(std::unique(stored.begin(), stored.end()), stored.end());
+        values[f].push_back(stored);
+      }
+      inverter.finishDoc();
+    }
+    index.flush();
+  };
+
+  auto check = [&] {
+    index.initReader();
+    ASSERT_EQ(1u, index.reader->segments().size());
+    auto& segment = index.reader->segments()[0];
+    for (size_t f = 0; f < std::size(fields); f++) {
+      SCOPED_TRACE(fields[f].name);
+      const auto* info = segment.postingsReader().fieldInfo(fields[f].name);
+      ASSERT_NE(nullptr, info);
+      IntColReader column(segment.postingsReader(), *info);
+      std::vector<int64_t> flat;
+      for (const auto& doc : values[f]) flat.insert(flat.end(), doc.begin(), doc.end());
+      ASSERT_EQ((int64_t)flat.size(), column.numValues());
+      IntColReader::BulkValues bulk(column);
+      for (int64_t rank = 0; rank < column.numValues(); rank++) {
+        ASSERT_EQ(flat[(size_t)rank], bulk.valueAt(rank)) << "rank=" << rank;
+      }
+      // Every whole block takes the corpus's kind (a tail of a few hundred
+      // values may not: too few gaps or outliers to pay for it).
+      for (int64_t b = 0; b < column.numBlocks(); b++) {
+        if (column.valuesInBlock(b) < (int32_t)IntColReader::BLOCK_SIZE) continue;
+        EXPECT_EQ((int)kinds[f], (int)column.blockInfo(b).kind()) << "block=" << b;
+      }
+      std::vector<int64_t> sorted = flat;
+      std::sort(sorted.begin(), sorted.end());
+      size_t n = sorted.size();
+      std::vector<std::pair<int64_t, int64_t>> ranges = {
+          {sorted[n / 3], sorted[n / 3 + n / 50]},
+          {sorted[n / 2], sorted[n / 2]},
+          {sorted[0], sorted[n / 10]},
+          {sorted[n - n / 7], sorted[n - 1]},
+          {sorted[n - 1], sorted[n - 1]}};
+      // Ranges only exceptions satisfy: the outliers, NaN, the infinities,
+      // -0.0 and the irrational values.
+      if (std::string_view(fields[f].name).starts_with("count")) {
+        ranges.push_back({(int64_t)1 << 40, (int64_t)1 << 40});
+        ranges.push_back({1000, (int64_t)1 << 40});
+      }
+      if (fields[f].name == std::string_view("amount_d")) {
+        double sqrts[] = {std::sqrt(7.0), std::sqrt(407.0)};
+        for (double v : sqrts) {
+          ranges.push_back({doubleToSortableInt64(v), doubleToSortableInt64(v)});
+        }
+        ranges.push_back({doubleToSortableInt64(-0.0), doubleToSortableInt64(-0.0)});
+        ranges.push_back({doubleToSortableInt64(std::numeric_limits<double>::infinity()),
+                          std::numeric_limits<int64_t>::max()});
+        ranges.push_back({std::numeric_limits<int64_t>::min(),
+                          doubleToSortableInt64(-std::numeric_limits<double>::infinity())});
+        ranges.push_back({doubleToSortableInt64(2.5), doubleToSortableInt64(2.75)});
+      }
+      for (auto [lo, hi] : ranges) {
+        SCOPED_TRACE(::testing::Message() << "[" << lo << ", " << hi << "]");
+        expectRun(runRange(*index.reader, fields[f].name, lo, hi),
+                  oracle(values[f], lo, hi));
+      }
+    }
+  };
+
+  addSegment(7);
+  check();
+  addSegment(8);
+  index.iw->mergeSegments();
+  check();
+}
 
 // Linear-fit blocks (sorted ramps, the shape time-sorted timestamps get)
 // resolve crossing blocks to rank runs; every bound placement and slope sign
@@ -1062,3 +1244,81 @@ INSTANTIATE_TEST_SUITE_P(Tails, CrossingMaskTest,
                                            (int32_t)IntColReader::BLOCK_SIZE + 64));
 
 } // namespace
+
+TEST_F(NumericRangeZoneMapTest, columnOnlyCountsFromZones) {
+  constexpr int32_t N = 3 * IntColReader::BLOCK_SIZE + 100;
+  constexpr int64_t B = IntColReader::BLOCK_SIZE;
+  constexpr int64_t L = NumColumnFormat::LEAF_ZONE_SIZE;
+  std::vector<int32_t> perm((size_t)N);
+  std::iota(perm.begin(), perm.end(), 0);
+  SplitMix64 rng(0x2c0ffee);
+  for (int32_t i = N - 1; i > 0; i--) std::swap(perm[(size_t)i], perm[(size_t)rng.rint(i + 1)]);
+
+  std::vector<std::vector<int64_t>> sorted((size_t)N), shuffled((size_t)N),
+      sparse((size_t)N), multi((size_t)N);
+  for (bool deleted : {false, true}) {
+    TestIndex index;
+    Inverter& inverter = index.getInverter();
+    for (int32_t doc = 0; doc < N; doc++) {
+      sorted[(size_t)doc] = {doc * 10LL};
+      shuffled[(size_t)doc] = {perm[(size_t)doc] * 10LL};
+      sparse[(size_t)doc].clear();
+      if (doc % 3) sparse[(size_t)doc] = {doc * 10LL};
+      multi[(size_t)doc].clear();
+      if (doc % 5) multi[(size_t)doc] = {doc * 10LL, doc * 10LL + 5};
+      inverter.startDoc();
+      inverter.getIndexHandler("sorted_i").index(inverter, sorted[(size_t)doc][0]);
+      inverter.getIndexHandler("shuffled_i").index(inverter, shuffled[(size_t)doc][0]);
+      if (doc % 3) inverter.getIndexHandler("sparse_i").index(inverter, sparse[(size_t)doc][0]);
+      inverter.getIndexHandler("multi_is").index(
+          inverter, std::span<const int64_t>(multi[(size_t)doc]));
+      inverter.finishDoc();
+    }
+    if (deleted) {
+      for (int32_t doc = 0; doc < N; doc += 7) index.deleteDoc(doc);
+    }
+    index.flush();
+    index.initReader();
+    auto& segment = index.reader->segments()[0];
+    ASSERT_EQ(deleted, segment.liveDocs() != nullptr);
+
+    using How = Query::CountHow;
+    struct Case {
+      std::string_view field;
+      const std::vector<std::vector<int64_t>>* values;
+      int64_t lo, hi;
+      How how;
+    };
+    const std::array<Case, 9> cases{{
+        {"sorted_i", &sorted, B * 10, (2 * B - 1) * 10, How::METADATA},
+        {"sorted_i", &sorted, L * 10, (3 * L - 1) * 10, How::METADATA},
+        {"sorted_i", &sorted, 1000 * 10 + 5, 9000 * 10, How::SUPPLIER},
+        {"sorted_i", &sorted, 15, 15, How::SUPPLIER},
+        {"sparse_i", &sparse, 1000 * 10 + 5, 9000 * 10, How::SUPPLIER},
+        {"sparse_i", &sparse, 0, (N - 1) * 10LL, How::METADATA},
+        {"shuffled_i", &shuffled, 1000 * 10 + 5, 9000 * 10, How::INDEX_WALK},
+        {"multi_is", &multi, 1000 * 10 + 5, 9000 * 10, How::ITERATE},
+        {"multi_is", &multi, B * 10, (2 * B - 1) * 10, How::ITERATE},
+    }};
+    for (const auto& test : cases) {
+      SCOPED_TRACE(std::format("{} [{},{}] deleted={}", test.field, test.lo, test.hi, deleted));
+      int64_t expected = 0;
+      for (int32_t doc : oracle(*test.values, test.lo, test.hi)) {
+        expected += !segment.liveDocs() || segment.liveDocs()->docset().get(doc);
+      }
+      MemPool pool;
+      Query::Context context(pool, *index.reader);
+      NumericPredicateQuery query(test.field, test.lo, test.hi);
+      auto* weight = query.createWeight(context, 0);
+      auto shortcut = weight->countShortcut(segment, nullptr);
+      EXPECT_EQ(deleted ? How::ITERATE : test.how, shortcut.how);
+      EXPECT_GE(shortcut.maxMatches, expected);
+      auto resolved = QueryPrep::resolveCount(shortcut, [&](Query::Weight& resolver) {
+        return resolver.scorerSupplier(pool, segment);
+      }, How::INDEX_WALK);
+      EXPECT_EQ(shortcut.how != How::ITERATE, resolved.has_value());
+      if (resolved) { EXPECT_EQ(expected, *resolved); }
+      EXPECT_EQ(deleted ? -1 : expected, countForTests(weight, segment));
+    }
+  }
+}

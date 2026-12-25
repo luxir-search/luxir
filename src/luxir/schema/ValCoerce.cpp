@@ -7,6 +7,7 @@
 
 #include "luxir/schema/ValCoerce.h"
 #include "luxir/schema/RangeBounds.h"
+#include "luxir/schema/SparseDimensions.h"
 
 #include "luxir/schema/FieldType.h"
 #include <array>
@@ -423,8 +424,18 @@ DateColumnCoercion tryDateColumn(const api::Val& val, DateUnit unit, const Coerc
 
 int64_t DateFieldType::coerceColInt64(const api::Val& val, std::string_view fieldName,
                                       const CoerceContext& context) const {
-  auto parsed = tryDateColumn(val, unit, context);
-  if (parsed.value) return *parsed.value;
+  auto parsed = tryDateColumn(val, unit, frame(context));
+  if (parsed.value) {
+    // A local date is a whole UTC day: a time of day is rejected rather than
+    // truncated, so "2024-06-01T23:30-05:00" cannot silently become June 2.
+    if (local && *parsed.value % datetime_detail::kMsPerDay != 0) {
+      throw RequestError(fmt::format(
+          "LOCAL_DATE field '{}': {} is not a calendar date "
+          "(expected a date such as 2024-06-01, or epoch millis at UTC midnight)",
+          fieldName, coerce::describe(val)), "invalid_value");
+    }
+    return *parsed.value;
+  }
   throwDateCoerce(val, fieldName, unit, parsed.outsideRange);
 }
 
@@ -477,19 +488,29 @@ std::optional<FieldType::IntWindow> DateFieldType::tryCoerceIntWindow(
     const api::Val& val, LiteralUse use, std::string_view fieldName,
     const CoerceContext& context) const {
   unused(fieldName);
+  // A local date's literals resolve in UTC. A time of day is still a valid
+  // literal there: its window holds no stored date.
+  CoerceContext literalContext = frame(context);
   if (use == LiteralUse::MEMBER) {
-    auto parsed = tryDateColumn(val, unit, context);
+    auto parsed = tryDateColumn(val, unit, literalContext);
     if (parsed.value) return IntWindow{*parsed.value, *parsed.value};
     if (parsed.outsideRange) return IntWindow{1, 0};
     return std::nullopt;
   }
-  if (auto window = tryDateWindow(val, unit, context)) return literalWindow(window->encoded(), use);
+  if (auto window = tryDateWindow(val, unit, literalContext)) {
+    return literalWindow(window->encoded(), use);
+  }
   return std::nullopt;
 }
 
 std::string_view TextFieldType::coerceTerm(const api::Val& val, std::string_view fieldName,
                                            std::span<char> buf) const {
   return coerce::toText(val, fieldName, buf);
+}
+
+std::string_view SparseVectorFieldType::coerceTerm(const api::Val& val, std::string_view fieldName,
+                                                   std::span<char> buf) const {
+  return sparse::checkTerm<RequestError>(coerce::toText(val, fieldName, buf), fieldName);
 }
 
 std::string_view StrFieldType::coerceTerm(const api::Val& val, std::string_view fieldName,

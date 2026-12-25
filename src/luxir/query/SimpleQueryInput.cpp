@@ -1,0 +1,383 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "luxir/query/SimpleQueryInput.h"
+
+#include <algorithm>
+#include <charconv>
+#include <limits>
+#include <string>
+#include <utility>
+
+#include "luxir/api/build.h"
+#include "luxir/util/Cursor.h"
+
+namespace luxir {
+namespace {
+
+// Byte-oriented lexing over a bounds-checked Cursor: every metachar is ASCII
+// and UTF-8 is self-synchronizing, so multi-byte sequences pass through
+// opaquely.  Whitespace is space, tab, newline, return and U+3000
+// (ideographic space).
+class InputParser {
+  static constexpr size_t NPOS = (size_t)-1;
+
+  using Unit = SimpleQueryUnit;
+  using Kind = Unit::Kind;
+  using Sign = Unit::Sign;
+
+  std::pmr::memory_resource& arena;
+  Cursor cur;
+
+  // What waits for the unit right after it: a sign, and the name: of a group.
+  Sign sign = Sign::NONE;
+  std::string_view groupHead;
+  size_t waitingStart = NPOS;
+
+  std::string buf;  // the token or phrase being read, without escapes
+  std::vector<Unit> units;
+
+  // Whether a '(' is closed depends on the quotes behind it (a ')' inside "..."
+  // closes nothing), and what a quote does depends on whether that '(' opens a
+  // group.  So each '(' is taken for a group until the end of the input proves
+  // that nothing closes it; the input then reads again with it as an extraneous
+  // character.  Two or three reads are enough for almost everything.  Input that
+  // is made to need more than MAX_READS loses all its groups.
+  static constexpr int MAX_READS = 8;
+  std::vector<size_t> open;   // the '(' read and not closed so far
+  std::vector<bool> ignored;  // by position: a '(' that nothing closes
+
+public:
+  InputParser(std::string_view q, std::pmr::memory_resource& arena) : arena(arena), cur(q) { units.reserve(8); }
+
+  std::vector<Unit> parse() {
+    // Input that is exactly "*" (ignoring whitespace) selects everything
+    // (Lucene SimpleQueryParser special case).
+    Cursor scan = cur;
+    scan.skipWs();
+    size_t first = scan.position();
+    bool star = scan.consume('*');
+    scan.skipWs();
+    if (star && scan.atEnd()) {
+      add({.kind = Kind::ALL, .raw = {first, first + 1}});
+      return std::move(units);
+    }
+    for (int reads = 1;; reads++) {
+      readRange(0);
+      if (open.empty()) return std::move(units);
+      ignored.resize(cur.size());
+      for (size_t paren : open) ignored[paren] = true;
+      if (reads + 1 == MAX_READS) ignored.assign(cur.size(), true);
+      open.clear();
+      units.clear();
+      dropWaiting();
+      cur.seek(0);
+    }
+  }
+
+private:
+  void add(Unit unit) {
+    if (waitingStart != NPOS) {
+      unit.sign = sign;
+      unit.raw.start = waitingStart;
+    }
+    units.push_back(unit);
+    dropWaiting();
+  }
+
+  void dropWaiting() {
+    sign = Sign::NONE;
+    groupHead = {};
+    waitingStart = NPOS;
+  }
+
+  // What was read since `start`.  Reading only ever drops bytes, so an equal
+  // length means the input itself says it.
+  std::string_view readSince(size_t start) {
+    return buf.size() == cur.position() - start ? cur.slice(start, cur.position())
+                                                : api::build::arenaStr(arena, buf);
+  }
+
+  // Reads the whole input, or a group up to its ')'.  Returns whether it holds a
+  // unit that says something, as anything with a name: does.
+  //
+  // '+' '-' '|' are operators only at a clause boundary: the start of the
+  // range, just after whitespace, or just after an opening '('.  Anywhere
+  // else they are ordinary term bytes (see tokenFinished), so `+foo`/`-foo`
+  // is a modifier but `a+b`/`c++`/`a|b` is one literal token, and only the
+  // FIRST leading sign is a modifier (`+-foo` = require the term "-foo").
+  // A quote opens a phrase at a boundary OR right after that one sign
+  // (-"a b" prohibits the phrase); anywhere else it is a term byte.
+  // Several '|' in a row are one.
+  // Whitespace re-opens a boundary and drops a sign that never reached a unit.
+  bool readRange(int depth) {
+    size_t outside = open.size();
+    bool any = false;
+    bool atBoundary = true;
+    bool afterOp = false;  // one operator consumed; a value may follow
+    while (!cur.atEnd()) {
+      size_t pos = cur.position();
+      char c = cur.peek();
+      bool quoteOpens = std::exchange(afterOp, false) || atBoundary;
+      if (atBoundary && (c == '+' || c == '-' || c == '|')) {
+        if (c == '|') {
+          while (cur.peekAt(1) == '|') cur.advance();
+          add({.kind = Kind::PIPE, .raw = {pos, cur.position() + 1}});
+        } else {
+          sign = c == '+' ? Sign::REQUIRED : Sign::PROHIBITED;
+          waitingStart = pos;
+        }
+        cur.advance();
+        atBoundary = false;
+        afterOp = true;
+        continue;
+      }
+      if (c == '(') {
+        // An extraneous '(' and a group without content leave the boundary
+        // as it was.
+        if (readGroup(depth)) {
+          any = true;
+          atBoundary = false;
+        }
+      } else if (c == ')') {
+        // Extraneous, or of a '(' beyond the depth limit: neutral for the boundary
+        if (open.size() > outside) open.pop_back();
+        else if (depth > 0) break;
+        cur.advance();
+      } else if (c == '"' && quoteOpens) {
+        any |= readPhrase();
+        atBoundary = false;
+      } else if (size_t n = cur.wsLen()) {
+        cur.advance(n);
+        atBoundary = true;
+      } else {
+        any |= readToken(depth);
+        if (!groupHead.empty()) continue;
+        atBoundary = false;
+      }
+      dropWaiting();
+    }
+    return any;
+  }
+
+  // At '('.  Returns whether a group with content was read.
+  bool readGroup(int depth) {
+    size_t start = cur.position();
+    bool group = atGroup(depth);
+    cur.advance();
+    if (isIgnored(start)) return false;
+    open.push_back(start);
+    if (!group) {
+      add({.kind = Kind::TOO_DEEP, .raw = {start, start + 1}});
+      return false;
+    }
+    size_t at = units.size();
+    add({.kind = Kind::GROUP, .raw = {start, start}, .head = groupHead});
+    bool any = readRange(depth + 1) || !units[at].head.empty();
+    if (cur.atEnd()) return any;  // not closed: the input reads again
+    units[at].value = {start + 1, cur.position()};
+    units[at].members = units.size() - at - 1;
+    cur.advance();
+    units[at].raw.end = cur.position();
+    open.pop_back();
+    return any;
+  }
+
+  bool isIgnored(size_t paren) const { return !ignored.empty() && ignored[paren]; }
+
+  // Whether readGroup() will find a group at the cursor.
+  bool atGroup(int depth) const {
+    if (cur.atEnd() || cur.peek() != '(' || isIgnored(cur.position())) return false;
+    return depth + 1 < SIMPLE_QUERY_LEVELS || cur.peekAt(1) == ')';
+  }
+
+  // At a quote that may open a phrase.
+  bool readPhrase() {
+    size_t start = cur.position();
+    auto phrase = readQuoted();
+    if (!phrase) return false;
+    phrase->raw = {start, cur.position()};
+    add(*phrase);
+    return !phrase->text.empty();
+  }
+
+  // At an opening quote: the text up to the closing one, with a ~ suffix.  A
+  // quote without a partner is extraneous: the cursor then stands after it, and
+  // what follows reparses as tokens.
+  std::optional<Unit> readQuoted() {
+    cur.advance();
+    size_t start = cur.position();
+    buf.clear();
+    bool escaped = false;
+    for (; !cur.atEnd(); cur.advance()) {
+      char c = cur.peek();
+      if (!escaped && c == '\\') {
+        escaped = true;
+        continue;
+      }
+      if (!escaped && c == '"') {
+        Unit phrase{.kind = Kind::PHRASE, .value = {start, cur.position()}, .text = readSince(start)};
+        cur.advance();
+        if (cur.consume('~')) readSlop(phrase);
+        return phrase;
+      }
+      escaped = false;
+      buf.push_back(c);
+    }
+    cur.seek(start);
+    return std::nullopt;
+  }
+
+  // After the '~' of a phrase: everything up to a token boundary.
+  void readSlop(Unit& phrase) {
+    std::string_view suffix = restOfToken();
+    uint32_t value = 0;
+    auto [last, error] = std::from_chars(suffix.data(), suffix.data() + suffix.size(), value);
+    constexpr auto MAX = std::numeric_limits<int32_t>::max();
+    if (error == std::errc::invalid_argument || last != suffix.data() + suffix.size()) {
+      phrase.slopSuffix = Unit::Slop::MALFORMED;
+    } else if (error == std::errc::result_out_of_range || value > (uint32_t)MAX) {
+      phrase.slopSuffix = Unit::Slop::CLAMPED;
+      phrase.slop = MAX;
+    } else {
+      phrase.slopSuffix = Unit::Slop::NUMBER;
+      phrase.slop = (int32_t)value;
+    }
+  }
+
+  // A token ends at a paren or whitespace.  The operator characters '+' '-'
+  // '|' do NOT end a token: they are operators only at a clause boundary
+  // (see readRange), so mid-token they are ordinary term bytes and pass
+  // through to analysis (c++, at&t, a|b, rock-n-roll ... stay one token).
+  // Quotes do not end a token either: a quote opens a phrase only where a
+  // value can begin - at a clause boundary, after one leading sign, or right
+  // after a token's first ':' (field:"...") - so can"t and say"hi stay one
+  // token (same positional rule, applied to quotes).
+  static bool tokenFinished(const Cursor& scan) {
+    char c = scan.peek();
+    return c == '(' || c == ')' || scan.wsLen() > 0;
+  }
+
+  std::string_view restOfToken() {
+    size_t start = cur.position();
+    while (!cur.atEnd() && !tokenFinished(cur)) cur.advance();
+    return cur.slice(start, cur.position());
+  }
+
+  // Is the '~' at the cursor a clean trailing fuzzy operator: '~' then optional
+  // ASCII digits then a token boundary (or end)?  If not - '~' with non-digit
+  // junk after it, e.g. abc~2+d or abc~xyz - the '~' is a literal term byte,
+  // like '*' anywhere but the token end.  Mangled decorations read as text.
+  bool atFuzzySuffix() const {
+    Cursor scan = cur;
+    scan.advance();
+    while (scan.peek() >= '0' && scan.peek() <= '9') scan.advance();
+    return scan.atEnd() || tokenFinished(scan);
+  }
+
+  // After the '~' of a word.  A number no int can hold counts as 0.
+  std::optional<int32_t> readEdits() {
+    std::string_view digits = restOfToken();
+    if (digits.empty()) return std::nullopt;
+    int32_t edits = 0;
+    auto [last, error] = std::from_chars(digits.data(), digits.data() + digits.size(), edits);
+    return error == std::errc() ? edits : 0;
+  }
+
+  // Returns whether the token says something.  The name: of a group does not
+  // yet: it waits for the group.
+  bool readToken(int depth) {
+    size_t start = cur.position();
+    size_t valueStart = start;
+    size_t headSize = 0;  // in buf, up to and including the first unescaped ':'
+    bool colonSeen = false;
+    bool quoteDropped = false;
+    bool escaped = false;
+    bool star = false;
+    bool fuzzy = false;
+    buf.clear();
+    while (!cur.atEnd()) {
+      char c = cur.peek();
+      if (!escaped) {
+        if (c == '\\') {
+          escaped = true;
+          star = false;
+          cur.advance();
+          continue;
+        }
+        if (tokenFinished(cur)) break;
+        if (c == '"' && headSize > 0 && headSize == buf.size()) {
+          // Right after the token's first ':' a quote delimits the value.
+          // Anywhere else it is an ordinary term byte.
+          std::string_view head = readSince(start);
+          if (auto phrase = readQuoted()) {
+            phrase->raw = {start, cur.position()};
+            phrase->head = head;
+            add(*phrase);
+            return true;
+          }
+          quoteDropped = true;
+          buf = head;
+          continue;
+        }
+        if (c == '~' && !buf.empty() && atFuzzySuffix()) {
+          fuzzy = true;
+          break;
+        }
+        if (c == ':' && !std::exchange(colonSeen, true) && !buf.empty()) {
+          headSize = buf.size() + 1;
+          valueStart = cur.position() + 1;
+        }
+        star = c == '*' && !buf.empty();
+      }
+      escaped = false;
+      buf.push_back(c);
+      cur.advance();
+    }
+    if (buf.empty()) return false;
+    if (headSize == buf.size() && !quoteDropped && atGroup(depth)) {
+      groupHead = readSince(start);
+      waitingStart = std::min(waitingStart, start);
+      return false;
+    }
+
+    Unit unit{.kind = Kind::WORD, .value = {valueStart, cur.position()}, .token = readSince(start)};
+    if (cur.slice(start, cur.position()) == "*:*") {
+      // the traditional Lucene/Solr match-all spelling; escaped it is text
+      add({.kind = Kind::ALL, .raw = {start, cur.position()}});
+      return true;
+    }
+    if (fuzzy) {
+      unit.kind = Kind::FUZZY;
+      cur.advance();
+      unit.edits = readEdits();
+    } else if (star) {
+      unit.kind = Kind::PREFIX;
+      unit.token.remove_suffix(1);
+      unit.value.end--;
+    }
+    unit.suffix = cur.slice(unit.value.end, cur.position());
+    unit.raw = {start, cur.position()};
+    unit.head = unit.token.substr(0, headSize);
+    unit.text = unit.token.substr(headSize);
+    add(unit);
+    return true;
+  }
+};
+
+} // namespace
+
+bool typeableName(std::string_view name) {
+  if (name.empty() || std::string_view("+-|").contains(name[0])) return false;
+  Cursor scan(name);
+  for (; !scan.atEnd(); scan.advance()) {
+    if (std::string_view("*:\"()\\").contains(scan.peek()) || scan.wsLen() > 0) return false;
+  }
+  return true;
+}
+
+SimpleQueryInput parseSimpleQueryInput(std::string_view q, std::pmr::memory_resource& arena) {
+  return {q, InputParser(q, arena).parse()};
+}
+
+} // namespace luxir

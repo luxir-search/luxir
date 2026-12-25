@@ -72,7 +72,10 @@ public:
     options.expectedSize = bytes;
     auto deleteFile = dir.createFile(deleteFileName, options);
     if (!deleteFile) {
-      throw FileIOException("Failed to create liveDocs file " + deleteFileName);
+      // Names the file, not its path: safe for the client.
+      FileIOException error("Failed to create liveDocs file " + deleteFileName);
+      error.redact = false;
+      throw error;
     }
 
     OutputStream out(deleteFile.get());

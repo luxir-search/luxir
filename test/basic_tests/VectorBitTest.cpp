@@ -9,6 +9,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <future>
 #include <map>
 #include <random>
 #include <string>
@@ -23,6 +24,7 @@
 #include "test/LuxirTest.h"
 #include "test/QueryBuild.h"
 #include "test/SchemaBuilder.h"
+#include "test/SignalGate.h"
 #include "test/TestUtils.h"
 
 using namespace luxir;
@@ -366,6 +368,38 @@ TEST_F(VectorBitTest, mergeNeverConvertsAcrossBit) {
   EXPECT_EQ(0u, failed.suppressed());
 }
 
+// The reverse: batches pinned to a hamming schema stay bit when published
+// under cosine, and a merge does not record them as the unit vectors that
+// the field writes now.
+TEST_F(VectorBitTest, mergeKeepsBitUnderCosine) {
+  CollectionHelper h("main");
+  std::map<std::string, Vec> expected;
+  for (uint32_t bits : {0x00FFu, 0xF0F0u}) {
+    // Installing the schema again gives the next batch a fresh inverter.
+    installField(h.collection(), "emb", api::VectorMetric::HAMMING, 16);
+    std::string id = "b" + std::to_string(bits);
+    h.index(flatdoc("id", id, "emb", signs(bits)));
+    Vec stored(16);
+    for (int i = 0; i < 16; i++) stored[(size_t)i] = (float)((bits >> (15 - i)) & 1);
+    expected[id] = stored;
+  }
+  installField(h.collection(), "emb", api::VectorMetric::COSINE, 16);
+  h.commit();
+  ASSERT_EQ(std::vector(2, VectorEncoding::BIT), segmentEncodings(h, "emb"));
+  {
+    ExpectLog kept("keeping the inputs' bit encoding");
+    ASSERT_TRUE(forceMerge(h).success);
+    EXPECT_EQ(1u, kept.suppressed());
+  }
+  EXPECT_EQ(std::vector{VectorEncoding::BIT}, segmentEncodings(h, "emb"));
+  EXPECT_EQ(expected, retrieved("emb"));
+  auto r = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, r->segments().size());
+  const DecodedFieldRecord* column = r->segments()[0].postingsReader().fieldInfo("emb");
+  ASSERT_NE(nullptr, column);
+  EXPECT_FALSE(VectorReader::writtenUnitOf(*column));
+}
+
 TEST_F(VectorBitTest, mergePrefersMajorityWhenSmallestSegmentIsOnOldSide) {
   CollectionHelper h("main");
   h.index(flatdoc("id", std::string("f"), "emb_v", Vec(16, 0.25f)));
@@ -389,6 +423,51 @@ TEST_F(VectorBitTest, mergePrefersMajorityWhenSmallestSegmentIsOnOldSide) {
   installField(h.collection(), "other_v", api::VectorMetric::HAMMING, 16);
 }
 
+TEST_F(VectorBitTest, backgroundMergeSeparatesStoredDimensions) {
+  CollectionHelper h("main");
+  auto writer = h.getIndexWriter();
+  writer->setMergeFactor(100);
+  for (int i = 0; i < 3; ++i) {
+    int dims = i == 0 ? 8 : 16;
+    ASSERT_TRUE(h.index(flatdoc("id", std::to_string(i), "emb_v", Vec(dims, 0.5f)), UpdateMessage::COMMIT).success);
+  }
+  writer->setMergeFactor(3);
+  writer->testDrain();
+
+  ASSERT_EQ(2u, h.durableSegmentCount());
+  auto reader = writer->snapshots.readers.getReader();
+  const auto& old = *reader->segments()[0].postingsReader().fieldInfo("emb_v");
+  const auto& merged = *reader->segments()[1].postingsReader().fieldInfo("emb_v");
+  EXPECT_EQ(VectorReader::encodingOf(old), VectorReader::encodingOf(merged));
+  EXPECT_EQ(8, VectorReader::dimensionsOf(old, old.bytesStride()));
+  EXPECT_EQ(16, VectorReader::dimensionsOf(merged, merged.bytesStride()));
+  EXPECT_EQ(2, merged.docsWithField);
+  EXPECT_FALSE(writer->testLastMergeFailure());
+
+  writer->setMergeFactor(100);
+  auto before = readDurableIndexInfo(writer->dir);
+  CollectionHelper::UpdateBuilder request;
+  request.add(flatdoc("id", "committed"));
+  ExpectLog quiet("different stored dimensions for vector field 'emb_v'");
+  auto refused = h.submit(request.commit(true, 1));
+  EXPECT_FALSE(refused.success);
+  EXPECT_EQ(ErrorKind::FAILED_PRECONDITION, refused.error_kind);
+  EXPECT_EQ("mixed_vector_dimensions", refused.error_code);
+  EXPECT_TRUE(refused.error_message.contains("'emb_v'")) << refused.error_message;
+  EXPECT_TRUE(refused.error_message.contains("Data commit succeeded")) << refused.error_message;
+  writer->testDrain();
+  auto failure = writer->testLastMergeFailure();
+  ASSERT_TRUE(failure);
+  EXPECT_EQ("select_sources", failure->phase);
+  EXPECT_EQ(0u, failure->outputSegId);
+  auto after = readDurableIndexInfo(writer->dir);
+  ASSERT_EQ(3u, after->segments.size());
+  for (const auto& seg : before->segments) {
+    EXPECT_TRUE(std::ranges::contains(after->segments, seg.seg_id, &api::SegmentInfo::seg_id));
+  }
+  EXPECT_EQ(vecs("0", "1", "2", "committed"), allIds(h));
+}
+
 TEST_F(VectorBitTest, knnIgnoresDeletedVectorsAcrossBit) {
   CollectionHelper h("main");
   SchemaBuilder b;
@@ -399,6 +478,7 @@ TEST_F(VectorBitTest, knnIgnoresDeletedVectorsAcrossBit) {
   b.set(h.collection());
   h.index(flatdoc("id", std::string("old"), "emb", std::vector<Vec>{Vec(12, 1.0f), Vec(12, 2.0f)}));
   h.index(flatdoc("id", std::string("keep")));
+  h.index(flatdoc("id", std::string("spare")));
   field.dims = 16;
   field.metric = api::VectorMetric::HAMMING;
   b.set(h.collection());
@@ -420,5 +500,16 @@ TEST_F(VectorBitTest, knnIgnoresDeletedVectorsAcrossBit) {
 
   ASSERT_TRUE(h.deleteById("old", UpdateMessage::COMMIT).success);
   EXPECT_EQ((std::vector{VectorEncoding::F32, VectorEncoding::BIT}), segmentEncodings(h, "emb"));
+  EXPECT_EQ((std::vector<Hit>{{"b0", 1.0f}, {"b1", 15.0f / 16.0f}}), knnHits("emb", signs(1), 2, true));
+  SignalGate membership("inspectMergeMembership", 1);
+  auto force = std::async(std::launch::async, [&] { return forceMerge(h); });
+  auto release = scope_guard([&] { membership.open(); });
+  ASSERT_TRUE(membership.wait());
+  ASSERT_TRUE(h.deleteById("spare", UpdateMessage::COMMIT).success);
+  membership.open();
+  ASSERT_TRUE(force.get().success);
+  EXPECT_EQ(2u, membership.calls().size());
+  ASSERT_EQ(1u, h.durableSegmentCount());
+  EXPECT_EQ(std::vector{VectorEncoding::BIT}, segmentEncodings(h, "emb"));
   EXPECT_EQ((std::vector<Hit>{{"b0", 1.0f}, {"b1", 15.0f / 16.0f}}), knnHits("emb", signs(1), 2, true));
 }

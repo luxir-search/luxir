@@ -9,13 +9,12 @@
 #include "luxir/reader/Postings.h"
 #include "luxir/reader/OwnershipMapper.h"
 #include "luxir/reader/ReaderErrors.h"
-#include "luxir/reader/TestOverlayAuxReader.h"
-#include "luxir/reader/VectorAuxReader.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/schema/SchemaCache.h"
 #include "luxir/store/OperationReadScope.h"
 #include "luxir/store/ReadAdvice.h"
 #include "luxir/store/ReadRound.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/util/ApiError.h"
 #include "luxir/util/MemPool.h"
 #include "luxir/util/log.h"
@@ -29,6 +28,7 @@
 #include <cstring>
 #include <map>
 #include <memory_resource>
+#include <set>
 #include <span>
 
 #include "OrdMapImpl.h"
@@ -42,24 +42,6 @@ std::string segmentAuxKey(uint64_t segId, std::string_view name) {
   key.push_back(':');
   key.append(name);
   return key;
-}
-
-std::shared_ptr<AuxReader> openKnownAux(Directory& dir,
-                                        const luxir::api::AuxIndexInfo& info,
-                                        bool missingFileOK) {
-  if (info.kind == VectorAuxReader::KIND) {
-    return VectorAuxReader::open(dir, info, missingFileOK);
-  }
-  if (info.kind == TestOverlayAuxReader::KIND) {
-    return TestOverlayAuxReader::open(dir, info, missingFileOK);
-  }
-  IREADER_DEBUG("Skipping unknown aux kind '{}' for '{}'", info.kind, info.name);
-  return nullptr;
-}
-
-OverlayPolicy overlayPolicyOf(std::string_view kind) {
-  if (kind == TestOverlayAuxReader::KIND) return TestOverlayAuxReader::policyForTests;
-  return OverlayPolicy::REQUIRED;
 }
 
 } // namespace
@@ -76,18 +58,17 @@ DomainHandle canonicalLiveDomain(DomainHandle domain) {
   return DomainHandle::pinned(&live->docset(), live).scoped(segment);
 }
 
-bool SegmentOverlay::knownKind(std::string_view kind) {
-  return kind == VectorAuxReader::KIND || kind == TestOverlayAuxReader::KIND;
-}
-
 std::shared_ptr<SegmentOverlay> SegmentOverlay::open(Directory& dir, const luxir::api::AuxIndexInfo& entry,
-                                                     std::string segment, bool missingFileOK) {
-  assert(knownKind(entry.kind));
+                                                     std::string segment, bool missingFileOK, OpenOptions options) {
+  // Callers skip unknown kinds first.
+  const auto* row = findOverlayKind(entry.kind);
+  if (!row) throw std::logic_error(std::format("Unknown overlay kind '{}' for '{}'", entry.kind, entry.name));
   std::vector<std::shared_ptr<InputFile>> files;
   files.reserve(entry.files.size());
   for (const auto& descriptor : entry.files) {
     // Overlay files were synced before the manifest naming them was published.
-    auto file = dir.openFile(descriptor.name, {.expectSynced = true, .size = descriptor.size});
+    options.size = descriptor.size;
+    auto file = dir.openFile(descriptor.name, options);
     if (!file) {
       if (missingFileOK) {
         IREADER_DEBUG("Overlay file {} missing for '{}', will retry", descriptor.name, entry.name);
@@ -99,7 +80,7 @@ std::shared_ptr<SegmentOverlay> SegmentOverlay::open(Directory& dir, const luxir
     }
     files.push_back(std::move(file));
   }
-  return std::make_shared<SegmentOverlay>(fromWire(entry), overlayPolicyOf(entry.kind), std::move(segment),
+  return std::make_shared<SegmentOverlay>(fromWire(entry), *row, std::move(segment),
                                           std::move(files));
 }
 
@@ -108,13 +89,19 @@ std::shared_ptr<AuxReader> SegmentOverlay::get() {
     std::pmr::monotonic_buffer_resource arena;
     auto entry = toWire(info, arena);
     try {
-      if (files.size() != 1) {
-        corruptSegment(segment, std::format("overlay '{}': expected 1 file, got {}", info.name, files.size()));
+      std::shared_ptr<AuxReader> opened;
+      {
+        // Parts the open reads but does not keep are released when it returns.
+        OperationReadScope staging;
+        ReadRound round(staging.scope);
+        opened = row->openOverlay(*row, files, entry, segment, round);
       }
-      if (info.kind == VectorAuxReader::KIND) return VectorAuxReader::open(files.front(), entry, segment);
-      return TestOverlayAuxReader::open(files.front(), entry, segment);
+      // A kind that opens nothing has nothing to serve: treated as invalid
+      // bytes, so an advisory overlay is cached as unusable, not just absent.
+      if (!opened) corruptSegment(segment, std::format("overlay '{}' (kind '{}') opened no reader", info.name, info.kind));
+      return opened;
     } catch (const SegmentCorruptError& e) {
-      if (policy != OverlayPolicy::ADVISORY) throw;
+      if (row->policy != OverlayPolicy::ADVISORY) throw;
       LOG_WARN("Advisory overlay '{}' is unusable and reads as absent: {}", info.name, e.what());
       unusable.store(true, std::memory_order_relaxed);
       return nullptr;
@@ -185,12 +172,13 @@ struct LiveFile {
 // Opens the live docs file of generation `liveGen`, whose manifest records
 // `size` bytes; a file of another size is corrupt.
 LiveFile openLiveFile(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uint64_t liveGen, uint64_t liveEpoch,
-                      uint64_t size, bool missingFileOK, bool expectSynced) {
+                      uint64_t size, bool missingFileOK, OpenOptions options) {
   LiveFile live;
   live.segment = Postings::segmentKey(segId, creatorEpoch);
   live.name = Postings::getLiveDocsFileName(live.segment, liveGen, liveEpoch);
   // With the manifest's size, size() needs no request; see Directory::openFile.
-  live.file = dir.openFile(live.name, {.expectSynced = expectSynced, .size = size});
+  options.size = size;
+  live.file = dir.openFile(live.name, options);
   if (!live.file) {
     if (missingFileOK) {
       IREADER_DEBUG("Delete file {} not found for segment s{} (liveGen={})", live.name, live.segment, liveGen);
@@ -260,9 +248,9 @@ void SegmentLive::advise(ReadRound& round) const {
 
 std::shared_ptr<SegmentLive> SegmentLive::open(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uint64_t liveGen,
                                                uint64_t liveEpoch, int32_t maxDoc, int32_t numLive, uint64_t size,
-                                               bool missingFileOK, bool expectSynced) {
+                                               bool missingFileOK, OpenOptions options) {
   assert(liveGen > 0 && maxDoc > 0 && numLive >= 0 && size > 0);
-  auto live = openLiveFile(dir, segId, creatorEpoch, liveGen, liveEpoch, size, missingFileOK, expectSynced);
+  auto live = openLiveFile(dir, segId, creatorEpoch, liveGen, liveEpoch, size, missingFileOK, options);
   if (!live.file) return nullptr;
   return std::make_shared<SegmentLive>(std::move(live.file), std::move(live.name), std::move(live.segment),
                                        size, maxDoc, numLive);
@@ -270,10 +258,48 @@ std::shared_ptr<SegmentLive> SegmentLive::open(Directory& dir, uint64_t segId, u
 
 std::shared_ptr<LiveDocs> LiveDocs::create(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uint64_t liveGen,
                                            uint64_t liveEpoch, int32_t maxDoc, int32_t numLive, uint64_t size,
-                                           bool missingFileOK, bool expectSynced) {
+                                           bool missingFileOK, bool expectSynced, const std::function<void(size_t)>& reserve) {
   assert(liveGen > 0 && maxDoc > 0 && numLive >= 0 && size > 0);
-  auto live = openLiveFile(dir, segId, creatorEpoch, liveGen, liveEpoch, size, missingFileOK, expectSynced);
-  return live.file ? decode(std::move(live.file), size, live.name, live.segment, maxDoc, numLive) : nullptr;
+  auto live = openLiveFile(dir, segId, creatorEpoch, liveGen, liveEpoch, size, missingFileOK, {.expectSynced = expectSynced});
+  return live.file ? decode(std::move(live.file), size, live.name, live.segment, maxDoc, numLive, reserve) : nullptr;
+}
+
+std::vector<IndexReader::ListedPart> IndexReader::listParts(std::span<const std::string_view> dataFields,
+                                                            bool allData) {
+  std::vector<ListedPart> parts;
+  auto data = [&](std::string_view, std::string_view field) {
+    return allData || std::ranges::find(dataFields, field) != dataFields.end();
+  };
+  for (auto& segment : segments()) {
+    auto& core = segment.segmentCore();
+    auto name = core.segmentName();
+    core.listParts(data, [&](const SegmentCore::ListedPart& part) {
+      parts.push_back({Postings::getIndexFileName(name, part.slice.location.filenum()), part.slice.location.offset(),
+                       part.slice.bytes, part.kind, std::string(part.space), std::string(part.field)});
+    });
+  }
+  return parts;
+}
+
+size_t IndexReader::warm(std::span<const std::string_view> dataFields, bool allData) {
+  size_t advised = 0;
+  auto data = [&](std::string_view, std::string_view field) {
+    return allData || std::ranges::find(dataFields, field) != dataFields.end();
+  };
+  OperationReadScope operation;
+  ReadFrameBinding binding(ReadFrame::independent(&operation.scope));
+  ReadRound round(operation.scope);
+  for (auto& segment : segments()) {
+    auto& core = segment.segmentCore();
+    core.listParts(data, [&](const SegmentCore::ListedPart& part) {
+      try {
+        round.advise(core.part(part.slice, part.kind).whole());
+        ++advised;
+      } catch (...) { /* A failed hint leaves the demand path available. */ }
+    });
+  }
+  round.submit();
+  return advised;
 }
 
 std::shared_ptr<LiveDocs> SegmentLive::shared() {
@@ -286,7 +312,8 @@ std::shared_ptr<LiveDocs> SegmentLive::shared() {
 }
 
 std::shared_ptr<LiveDocs> LiveDocs::decode(std::shared_ptr<InputFile> file, uint64_t size, std::string_view name,
-                                           std::string_view segment, int32_t maxDoc, int32_t numLive) {
+                                           std::string_view segment, int32_t maxDoc, int32_t numLive,
+                                           const std::function<void(size_t)>& reserve) {
   auto invalid = [&](std::string_view reason) {
     corruptSegment(segment, std::format("live docs file '{}': {}", name, reason));
   };
@@ -321,6 +348,7 @@ std::shared_ptr<LiveDocs> LiveDocs::decode(std::shared_ptr<InputFile> file, uint
 
   if (format == LiveDocsWriter::SPARSE) {
     // Expand the sorted deleted ids into an owned bitmap; the operation releases all source pins.
+    if (reserve) reserve(sizeof(LiveDocs) + FixedBitSet::sizeInWords(maxDoc) * sizeof(uint64_t));
     auto words = FixedBitSet::allocate(maxDoc, true);
     const char* ids = in.ptr();
     int64_t prev = -1;
@@ -379,6 +407,7 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
                                                 std::shared_ptr<Schema> preferredSchema,
                                                 std::shared_ptr<const std::vector<std::byte>> manifest,
                                                 std::span<const std::weak_ptr<SegmentCore>> published) {
+  const OpenOptions fileOptions = {.expectSynced = true, .allowDeferredMissing = (bool)manifest};
   assert(published.empty() || manifest);  // aligned with that manifest's segments
   auto core = std::make_shared<PhysicalCore>();
   const auto* previous = previousReader ? previousReader->snapshot->core.get() : nullptr;
@@ -448,14 +477,26 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
         schema = previousReader->schema();
       } else {
         SchemaCache schemas; // standalone readers have no node owner
-        schema = schemas.load(dir, indexInfo);
+        schema = schemas.load(dir, indexInfo, fileOptions.allowDeferredMissing);
       }
       indexGen = indexInfo.index_gen;
       core->segmentFiles.clear();
       core->auxFiles.clear();
-      for (const auto& segment : indexInfo.segments) {
+      for (size_t i = 0; i < indexInfo.segments.size(); ++i) {
+        const auto& segment = indexInfo.segments[i];
         auto& files = core->segmentFiles.emplace_back();
         files.segId = segment.seg_id;
+        if (!segment.index_sort.empty()) {
+          IndexSortPtr old;
+          if (previous) {
+            if (i < previous->segmentFiles.size() && previous->segmentFiles[i].segId == segment.seg_id) {
+              old = previous->segmentFiles[i].sort;
+            } else if (auto* bundle = previous->bundle(segment.seg_id)) {
+              old = bundle->info.sort;
+            }
+          }
+          files.sort = indexSortFromManifest(segment.index_sort, old);
+        }
         files.catalog = catalogRangeFromManifest(segment.catalog);
         files.maxDoc = segment.max_doc;
         files.liveDocs = SegmentLive::splitFiles(segment, files.files);
@@ -504,7 +545,7 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
           segmentCore = prevSeg->core;
         }
       }
-      SegmentCore::open(dir, indexInfo.segments, segmentCores, missingFileOK, true);
+      SegmentCore::open(dir, indexInfo.segments, segmentCores, missingFileOK, fileOptions);
 
       segs.reserve(indexInfo.segments.size());
       for (int i = 0; i < (int)indexInfo.segments.size(); i++) {
@@ -530,7 +571,7 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
           liveDocs = prevSeg->live;
         } else if (files.liveDocs) {
           liveDocs = SegmentLive::open(dir, segId, segment.creator_epoch, liveGen, segment.live_epoch, nDocs,
-                                       segment.live_docs, files.liveDocs->size, missingFileOK, true);
+                                       segment.live_docs, files.liveDocs->size, missingFileOK, fileOptions);
           if (!liveDocs) {
             // Failed to create LiveDocs (delete file not found) - trigger retry
             retry = true;
@@ -560,7 +601,7 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
           }
 
           auto overlay = SegmentOverlay::open(dir, info, Postings::segmentKey(segId, segment.creator_epoch),
-                                              missingFileOK);
+                                              missingFileOK, fileOptions);
           if (!overlay) {
             IREADER_DEBUG("Segment overlay file missing for '{}' seg=s{} - triggering retry",
                           info.name, Postings::segmentKey(segId, segment.creator_epoch));
@@ -580,7 +621,7 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
           if (prevSeg && prevSeg->source && prevSeg->source->healthy() && prevSeg->source->name() == mapName) {
             source = prevSeg->source;
           } else {
-            source = std::make_shared<SourceReader>(dir, std::move(mapName), nDocs, files.files);
+            source = std::make_shared<SourceReader>(dir, std::move(mapName), nDocs, files.files, fileOptions.allowDeferredMissing);
           }
         }
 
@@ -593,6 +634,7 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
         segmentInfo.max_doc = nDocs;
         segmentInfo.commit_time = segment.commit_time;
         segmentInfo.live_docs = segment.live_docs;
+        segmentInfo.sort = files.sort;
 
         auto childLives = prevSeg && prevSeg->core == segmentCore && prevSeg->live == liveDocs
             ? prevSeg->childLives : liveDocs && segmentCore->spaces().size() > 1
@@ -625,11 +667,12 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
 
           // Dispatch by kind.  Unknown kinds are silently skipped so older
           // binaries can read indexes that contain newer aux kinds.
-          std::shared_ptr<AuxReader> aux = openKnownAux(dir, info, missingFileOK);
-          if (!aux && info.kind != VectorAuxReader::KIND
-                   && info.kind != TestOverlayAuxReader::KIND) {
+          const auto* row = findOverlayKind(info.kind);
+          if (!row || !row->openAux) {
+            IREADER_DEBUG("Skipping unknown aux kind '{}' for '{}'", info.kind, info.name);
             continue;
           }
+          std::shared_ptr<AuxReader> aux = row->openAux(dir, info, missingFileOK, fileOptions);
 
           if (!aux) {
             IREADER_DEBUG("Aux file missing for '{}' - triggering retry", info.name);
@@ -689,6 +732,7 @@ void IndexReader::adviseSmallLiveDocs() const noexcept {
   if (!(core.readFlags.fetch_and((uint8_t)~LIVE_ADVICE_PENDING, std::memory_order_relaxed) & LIVE_ADVICE_PENDING)) return;
   try {
     OperationReadScope operation;
+    ReadFrameBinding binding(ReadFrame::independent(&operation.scope));
     ReadRound round(operation.scope);
     for (int32_t ord : core.liveAdviceOrds) {
       try {
@@ -796,6 +840,12 @@ const IndexReader::FieldNameEntry* IndexReader::FieldCache::insert(std::unique_p
   return kept;
 }
 
+Bm25Params IndexReader::bm25(std::string_view name) const {
+  if (!snapshot->schema) return {};
+  auto* type = snapshot->schema->getFieldTypePtr(name);
+  return type ? type->bm25 : Bm25Params{};
+}
+
 IndexReader::FieldLookup IndexReader::lookupField(std::string_view name) const {
   size_t hash = PackedTermHash{}(name);
   const FieldNameEntry* entry = space->fields->find(name, hash);
@@ -838,7 +888,11 @@ IndexReader::FieldSegments IndexReader::field(std::string_view name) const {
 std::shared_ptr<OrdMap> IndexReader::getOrdMap(std::string_view name) {
   auto fields = field(name);
   if (!fields.exists()) return {};
-  return fields.entry->ordMap.getOrCreate([&] { return OrdMap::build(fields, *this); });
+  return fields.entry->ordMap.getOrCreate([&] {
+    OperationReadScope operation;
+    ReadFrameBinding binding(ReadFrame::independent(&operation.scope));
+    return OrdMap::build(fields, *this);
+  });
 }
 
 std::string_view IndexReader::FieldSegments::name() const noexcept {
@@ -892,6 +946,8 @@ const IndexReader::FieldTotals& IndexReader::FieldSegments::totals() const {
       fresh->stats.sumDocFreq += header.indexedTotals.sumDocFreq;
       fresh->stats.sumTotalTermFreq += header.indexedTotals.sumTotalTermFreq;
       fresh->segFlags |= header.segFlags;
+      fresh->normFreeText |= header.type == FieldType::TEXT
+          && (header.flags & FieldType::INDEX_DOCS) && !header.parts.has(FieldPart::NORMS);
     }
     if (entry->totals.compare_exchange_strong(totals, fresh.get(),
                                                std::memory_order_release,
@@ -907,16 +963,39 @@ const Similarity::FieldStats& IndexReader::FieldSegments::stats() const {
   return totals().stats;
 }
 
+FieldType::Type IndexReader::FieldSegments::type() const {
+  return totals().type;
+}
+
 uint8_t IndexReader::FieldSegments::segFlags() const {
   return entry ? totals().segFlags : 0;
 }
 
+bool IndexReader::FieldSegments::hasNormFreeText() const {
+  return entry && totals().normFreeText;
+}
+
 void IndexReader::SpaceState::buildFieldNameLists() {
   callOnce(fieldNamesOnce, [this] {
+    ReadFrameBinding binding(ReadFrame::independent());
     // Both name sources are views into segment files held open by the
     // segment core's space reader: the field table and the stored
     // resource's cached metadata. No copies needed.
     std::map<std::string_view, ProjectableField> sources;
+    auto addStored = [&](std::string_view physicalName, const StoredFieldsMetadata& metadata) {
+      for (auto term : metadata.fieldNames()) {
+        auto& resources = sources[std::string_view(term)].storedResources;
+        if (std::ranges::find(resources, physicalName) == resources.end()) resources.push_back(physicalName);
+      }
+    };
+    struct MissingNames {
+      PostingsReader* reader;
+      const DecodedFieldRecord* field;
+      std::string_view physicalName;
+    };
+    std::vector<MissingNames> missing;
+    std::optional<ResourceReadScope> staging;
+    std::optional<ReadRound> round;
     for (auto& seg : segs) {
       if (!seg.hasSpace()) continue;
       auto& postingsReader = seg.postingsReader();
@@ -925,31 +1004,55 @@ void IndexReader::SpaceState::buildFieldNameLists() {
         auto physicalName = std::string_view(header.name);
         if (header.parts.has(FieldPart::STORED)) {
           const auto* field = postingsReader.fieldInfo(ordinal);
-          for (auto term : postingsReader.openStoredMetadata(*field)->fieldNames()) {
-            auto name = std::string_view(term);
-            auto& resources = sources[name].storedResources;
-            if (std::ranges::find(resources, physicalName) == resources.end()) {
-              resources.push_back(physicalName);
+          if (auto* metadata = postingsReader.openStoredMetadata(*field, postingsReader.core().hasCachedBaseImages())) {
+            addStored(physicalName, *metadata);
+          } else {
+            if (!round) {
+              staging.emplace(ReadRole::PERSISTENT);
+              round.emplace(staging->scope);
             }
+            round->require(postingsReader.core().part(field->stored()->names(), PartKind::STORED_INDEX).whole());
+            missing.push_back({&postingsReader, field, physicalName});
           }
         } else if (FieldType::storage(header.type) != FieldType::Storage::BIN) {
           sources[physicalName].column |= (header.flags & FieldType::COLUMN_STORED) != 0;
         }
       }
     }
+    if (round) {
+      round->submit();
+      round->wait();
+      for (size_t i = 0; i < missing.size(); ++i) {
+        if (!round->ok(i)) std::rethrow_exception(round->error(i));
+        const auto& item = missing[i];
+        addStored(item.physicalName, *item.reader->openStoredMetadata(*item.field));
+      }
+    }
     std::vector<ProjectableField> fields;
-    std::vector<std::string_view> names;
     fields.reserve(sources.size());
-    names.reserve(sources.size());
     for (auto& [name, source] : sources) {
-      names.push_back(name);
       if (source.column || !source.storedResources.empty()) {
         source.name = name;
         fields.push_back(std::move(source));
       }
     }
     projectable = std::move(fields);
-    physicalNames = std::move(names);
+  });
+}
+
+void IndexReader::SpaceState::buildPhysicalNames() {
+  callOnce(physicalNamesOnce, [this] {
+    std::set<std::string_view> names;
+    for (auto& seg : segs) if (seg.hasSpace()) {
+      auto& postings = seg.postingsReader();
+      for (int32_t i = 0; i < postings.numFields(); ++i) {
+        auto field = postings.fieldHeader(i);
+        if (!field.parts.has(FieldPart::STORED) && FieldType::storage(field.type) != FieldType::Storage::BIN) {
+          names.insert(std::string_view(field.name));
+        }
+      }
+    }
+    physicalNames.assign(names.begin(), names.end());
   });
 }
 
@@ -970,6 +1073,11 @@ std::span<const IndexReader::RetrievableField> IndexReader::retrievableFields() 
         continue;
       }
       if (!type) continue;
+      // A plugin type's output is listed only when public and retrievable.
+      if (derived && type->isPluginOutput()
+          && (type->hiddenOutput() || (type->flags_ & FieldType::NOT_RETRIEVABLE))) {
+        continue;
+      }
       // Variants have no stored copy; only a primary's own source admits a root.
       bool stored = !derived && type->isStored() && std::ranges::find(source.storedResources,
           std::string_view(type->storedResource_)) != source.storedResources.end();

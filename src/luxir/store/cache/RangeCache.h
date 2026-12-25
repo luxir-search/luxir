@@ -3,6 +3,7 @@
 #pragma once
 
 #include <memory>
+#include <string>
 #include "CacheOptions.h"
 #include "luxir/store/CacheCore.h"
 
@@ -18,13 +19,8 @@ class Engine;
 // File handles, ledgers and reads in flight each keep the engine's state alive: any of them may
 // outlive the RangeCache object, which then only stops the background coordinator.
 //
-// Completions (CacheDone). A required slot's callback runs exactly once: before submit() returns, on
-// a source thread, or on another submitter's thread that completed a read the slot shared. No lock of
-// the core is held, and a completion that falls due while a core is issuing reads on this thread is
-// delivered after that issuing has returned, through the engine the slot belongs to; so a callback
-// may call tryPin and submit, also for the same file. That is what this core tolerates, not an
-// invitation: the contract in CacheCore.h stands, a callback publishes and returns and never waits
-// for source I/O.
+// A completed fill publishes its outcome independently of the owning round. Only the owner
+// finishes required slots or discards their pending protection.
 class RangeCache final : public CacheCore {
   std::shared_ptr<Engine> engine;
 public:
@@ -37,9 +33,13 @@ public:
   ~RangeCache() override;  // Stops the background coordinator.
   RangeCache(const RangeCache&) = delete;
   RangeCache& operator=(const RangeCache&) = delete;
+  uint64_t dataCapacity() const noexcept override;
+  uint64_t readThroughBytes(FileState& file) const noexcept override;
 
   ScopeOwner* admit(const std::shared_ptr<CacheCore>& self, ReadRole role,
       const std::shared_ptr<PinAccount>& account) override;
+  ScopeOwner* admitInto(const std::shared_ptr<CacheCore>& self, ReadRole role,
+      const std::shared_ptr<PinAccount>& account, ReadOwnerStorage& storage) override;
 
   // One state per identity for as long as a handle, a ledger record or a read in flight retains it:
   // an open in that time returns the same state, also when no handle was left, and must agree on
@@ -54,8 +54,9 @@ public:
   std::shared_ptr<Ledger> createLedger(ReadRole role, std::shared_ptr<PinAccount> account,
       std::shared_ptr<Ledger> parent = {}) override;
   std::optional<ReadView> tryPin(Ledger& ledger, FileState& file, ReadExtent extent, PartKind kind) override;
-  void submit(Ledger& round, std::span<const CacheRead> required,
-      std::span<const CacheRead> advisory, CacheDone done) noexcept override;
+  SubmitResult submit(Ledger& round, std::span<const CacheRead> required,
+      std::span<const CacheRead> advisory, std::span<CacheResult> results, RequestControl* caller = nullptr,
+      const ReadContextPtr& context = {}) noexcept override;
   void adopt(Ledger& parent, Ledger& round) noexcept override;
   void release(Ledger& ledger) noexcept override;
 
@@ -68,8 +69,19 @@ public:
   // The ledger's nodes and live records, for tests of the memory bound.
   size_t ledgerNodes(const Ledger& ledger) const;
   size_t ledgerRecords(const Ledger& ledger) const;
+  size_t parkedWaitersForTests(FileState& file) const;
   // Which of the account buckets an account falls in, for tests that need accounts to share one.
   static size_t accountBucket(const PinAccount* account) noexcept;
 };
+
+// Each open cached file reserves address space the size of the file. MAP_NORESERVE keeps that free
+// of commit charge under heuristic overcommit, and cgroup memory limits count only the pages reads
+// fill. Two host settings count the reservation itself, and then opening a large index fails with
+// ENOMEM: strict overcommit (vm.overcommit_memory=2), and an address space limit (RLIMIT_AS). Says
+// which of them applies, or nothing when neither does. overcommitMode is -1 when unknown;
+// addressSpaceBytes is UINT64_MAX when unlimited.
+std::string reservationLimits(int overcommitMode, uint64_t addressSpaceBytes);
+// The same for this process, from /proc/sys/vm/overcommit_memory and getrlimit(RLIMIT_AS).
+std::string reservationLimits();
 
 } // namespace luxir::cache

@@ -64,7 +64,7 @@ TEST_F(IncarnationStateTest, removalAndRecreationFencePriorVersions) {
   auto stale = IncarnationState::claim(dir);
   std::array<std::string, 1> names{"STATE"};
   dir.deleteDurably(names);
-  EXPECT_THROW(stale.advance(dir, "1.1"), WriterSupersededError);
+  EXPECT_THROW((void)stale.advance(dir, "1.1"), WriterSupersededError);
   EXPECT_THROW(IncarnationState::claim(dir), WriterSupersededError);
   EXPECT_THROW(IncarnationState::install(dir, "1.1"), WriterSupersededError);
   EXPECT_THROW(Manifest::load(dir), WriterSupersededError);
@@ -74,6 +74,6 @@ TEST_F(IncarnationStateTest, removalAndRecreationFencePriorVersions) {
   EXPECT_EQ(0u, fresh.value.epoch);
   EXPECT_NE(stale.value.owner, fresh.value.owner);
   EXPECT_FALSE(dir.publishFile("STATE", {}, Directory::PublishCondition::match(stale.version)));
-  EXPECT_THROW(stale.advance(dir, "1.1"), WriterSupersededError);
+  EXPECT_THROW((void)stale.advance(dir, "1.1"), WriterSupersededError);
   EXPECT_EQ(1u, IncarnationState::claim(dir).value.epoch);
 }

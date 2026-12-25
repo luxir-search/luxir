@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <format>
 #include <iomanip>
 #include <random>
 #include <set>
@@ -209,6 +210,34 @@ std::vector<std::string> makeFuzzKeys(std::mt19937_64& rng, uint32_t round) {
 }
 
 } // namespace
+
+TEST(TrieTest, completedNodesSpendStagingBeforeOpeningScratch) {
+  std::vector<std::string> keys;
+  for (int i = 0; i < 32000; ++i) keys.emplace_back(std::format("{:05}", i));
+  auto expected = buildTrie(keys);
+  ASSERT_GT(expected.bytes.size(), 128u << 10);
+  for (int64_t cap : {128 << 10, 2 << 20}) {
+    int64_t charged = 0;
+    bool refused = false;
+    TrieBuilder trie;
+    trie.useScratch(std::filesystem::temp_directory_path(), [&](int64_t delta) {
+      if (charged + delta > cap) { refused = true; return false; }
+      charged += delta;
+      return true;
+    });
+    for (size_t i = 0; i < keys.size(); ++i) trie.add(keys[i], (uint32_t)i + 1);
+    EXPECT_EQ(expected.root, trie.finish());
+    RAMFile file("trie");
+    OutputStream out(&file);
+    std::vector<char> actual(trie.writeTo(out));
+    out.close();
+    ASSERT_EQ(actual.size(), file.copyTo(actual.data()));
+    EXPECT_EQ(expected.bytes, actual);
+    EXPECT_EQ(cap == (128 << 10), refused);
+    trie.reset();
+    EXPECT_EQ(0, charged);
+  }
+}
 
 TEST(TrieTest, WorkedExample) {
   std::vector<std::string> keys = {"b", "bd", "bdx", "c"};

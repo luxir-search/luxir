@@ -7,22 +7,42 @@
 namespace luxir {
 
 class ReadScope;
-inline thread_local ReadScope* currentReadScope = nullptr;
+class RequestControl;
 
-class ReadScopeBinding {
-  ReadScope* previous;  // Restore a pointer only; the bound request may already be destroyed.
+struct ReadFrame {
+  ReadScope* scope = nullptr;
+  RequestControl* caller = nullptr;
+
+  constexpr ReadFrame() noexcept = default;
+  constexpr ReadFrame(ReadScope* scope, RequestControl* caller) noexcept : scope(scope), caller(caller) {}
+
+  static constexpr ReadFrame independent(ReadScope* scope = nullptr) noexcept {
+    return ReadFrame(scope, nullptr);
+  }
+};
+
+inline thread_local ReadFrame currentReadFrame;
+
+inline ReadScope* currentReadScope() noexcept { return currentReadFrame.scope; }
+
+class ReadFrameBinding {
+  ReadFrame previous;  // Restore borrowed pointers by value, even after the request is destroyed.
 public:
-  explicit ReadScopeBinding(ReadScope* scope) noexcept : previous(std::exchange(currentReadScope, scope)) {}
-  ~ReadScopeBinding() { restore(); }
-  ReadScopeBinding(const ReadScopeBinding&) = delete;
-  ReadScopeBinding& operator=(const ReadScopeBinding&) = delete;
-  void restore() const noexcept { currentReadScope = previous; }
+  explicit ReadFrameBinding(ReadFrame frame) noexcept : previous(std::exchange(currentReadFrame, frame)) {}
+  ~ReadFrameBinding() { currentReadFrame = previous; }
+  ReadFrameBinding(const ReadFrameBinding&) = delete;
+  ReadFrameBinding& operator=(const ReadFrameBinding&) = delete;
 };
 
 template<class F>
-decltype(auto) withReadScope(ReadScope* scope, F&& action) {
-  ReadScopeBinding binding(scope);
+decltype(auto) withReadFrame(ReadFrame frame, F&& action) {
+  ReadFrameBinding binding(frame);
   return std::forward<F>(action)();
+}
+
+template<class F>
+decltype(auto) withReadScope(ReadScope* scope, F&& action) {
+  return withReadFrame({scope, currentReadFrame.caller}, std::forward<F>(action));
 }
 
 } // namespace luxir

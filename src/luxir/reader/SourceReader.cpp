@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "SourceReader.h"
+#include "luxir/store/RequestControl.h"
 
 #include <algorithm>
 #include <memory_resource>
@@ -9,17 +10,19 @@
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/api/padded_input.h"
 #include "luxir/store/ReadRound.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/store/SourceFiles.h"
+#include "luxir/store/StorageReadError.h"
 #include "luxir/util/log.h"
 
 namespace luxir {
 
 SourceReader::SourceReader(Directory& dir, std::string mapName, int32_t maxDoc,
-                           std::span<const FileDescriptor> segmentFiles)
+                           std::span<const FileDescriptor> segmentFiles, bool bound)
     : mapName(std::move(mapName)), maxDoc(maxDoc) {
   auto open = [&](const std::string& name, uint64_t size) -> std::shared_ptr<InputFile> {
     try {
-      auto input = dir.openFile(name, {.size = size});
+      auto input = dir.openFile(name, {.allowDeferredMissing = bound && !segmentFiles.empty(), .size = size});
       if (!input) LOG_WARN("source file {} is missing", name);
       if (input && size && input->size() != size) {
         LOG_WARN("source file {} is {} bytes, its manifest records {}", name, input->size(), size);
@@ -33,6 +36,7 @@ SourceReader::SourceReader(Directory& dir, std::string mapName, int32_t maxDoc,
   };
   if (segmentFiles.empty()) {
     // No manifest listing: the map names the files, so it is read now.
+    ReadFrameBinding binding(ReadFrame::independent());
     try {
       map = SourceMap::read(dir, this->mapName, maxDoc);
     } catch (const std::exception& e) {
@@ -67,10 +71,13 @@ SourceReader::SourceReader(Directory& dir, std::string mapName, int32_t maxDoc,
 
 void SourceReader::load() const {
   callOnce(loaded, [&] {
+    ReadFrameBinding binding(ReadFrame::independent());
     if (!map) {
       if (mapInput) {
         try {
           map = SourceMap::read(*mapInput, mapName, maxDoc);
+        } catch (const ReadRetryExhaustedError&) {
+          throw;
         } catch (const std::exception& e) {
           LOG_WARN("source map unreadable: {}", e.what());
         }
@@ -95,7 +102,10 @@ void SourceReader::load() const {
 }
 
 const SourceMap* SourceReader::sourceMap() const {
-  load();
+  try { load(); }
+  catch (const ReadRetryExhaustedError&) {
+    return nullptr; // Keep the map handle and let the next fetch try again.
+  }
   return map ? &*map : nullptr;
 }
 
@@ -119,6 +129,7 @@ std::optional<source::FileReader> SourceReader::openByRange(InputFile& input, Re
 
 const source::FileReader* SourceReader::OpenFile::get(const std::string& name, ReadScope* seeds) const {
   callOnce(parsed, [&] {
+    ReadFrameBinding binding(ReadFrame::independent());
     if (!input) return;
     std::string error;
     if (readsByRange(*input)) {
@@ -184,12 +195,16 @@ void SourceReader::prefetch(std::span<const int32_t> docs, Cursor& cursor) const
         round.submit();
         round.wait();
         round.adopt();  // failed slots are read again below
+      } catch (const RequestInterrupted&) {
+        throw;
       } catch (const std::exception&) {
         // Left for the reads below.
       }
       for (uint32_t fileIndex : unread) {
         try {
           files[fileIndex]->get(map->files[fileIndex].name, &seeds.scope);
+        } catch (const RequestInterrupted&) {
+          throw;
         } catch (const std::exception&) {
           // Left for the fetch, which reads the index again.
         }
@@ -206,6 +221,8 @@ void SourceReader::prefetch(std::span<const int32_t> docs, Cursor& cursor) const
       const source::FileReader* reader = nullptr;
       try {
         reader = files[fileIndex]->get(map->files[fileIndex].name);
+      } catch (const RequestInterrupted&) {
+        throw;
       } catch (const std::exception&) {
       }
       size_t end = first;
@@ -233,6 +250,9 @@ void SourceReader::prefetch(std::span<const int32_t> docs, Cursor& cursor) const
       cursor.prefetched[i].bytes = std::string_view(view.data(), view.size());
     }
     round.adopt();
+  } catch (const RequestInterrupted&) {
+    cursor.prefetched.clear();
+    throw;
   } catch (const std::exception&) {
     // Left for the fetches, which read their blocks again.
     cursor.prefetched.clear();
@@ -241,7 +261,7 @@ void SourceReader::prefetch(std::span<const int32_t> docs, Cursor& cursor) const
   cursor.pins = std::move(pins);
 }
 
-SourceReader::Status SourceReader::fetch(int32_t doc, Cursor& cursor, source::Record& out) const {
+SourceReader::Status SourceReader::fetch(int32_t doc, Cursor& cursor, source::Record& out) const try {
   if (!sourceMap()) return Status::UNREADABLE;
   uint32_t fileIndex = 0, ordinal = 0;
   if (!map->locate(doc, cursor.run, fileIndex, ordinal)) return Status::NONE;
@@ -279,6 +299,11 @@ SourceReader::Status SourceReader::fetch(int32_t doc, Cursor& cursor, source::Re
   }
   out = cursor.decoded.record(ordinal - cursor.decoded.firstOrdinal);
   return out.flags & source::kFlagMissing ? Status::NONE : Status::OK;
+} catch (const StorageReadExpiredError&) {
+  failed = true;
+  return Status::UNREADABLE;
+} catch (const ReadRetryExhaustedError&) {
+  return Status::UNREADABLE;
 }
 
 bool SourceReader::renderJson(const source::Record& record, std::string& out) {

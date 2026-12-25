@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "CacheEngine.h"
+#include "luxir/store/ReadScope.h"
 
 #include <algorithm>
 #include <cassert>
@@ -12,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <system_error>
 #include <unistd.h>
 
@@ -28,6 +30,44 @@ CacheFullError::CacheFullError(uint64_t needed, uint64_t budget, uint64_t charge
                      : std::string(", pinned not observed: no reclaim scan ran"))),
       neededBytes(needed), budgetBytes(budget), chargedBytes(charged), loadingBytes(loading),
       pinnedBytes(pinnedObserved), didScan(scanned), drain(draining) {}
+
+std::string reservationLimits(int overcommitMode, uint64_t addressSpaceBytes) {
+  std::string limits;
+  if (overcommitMode == 2) {
+    limits = "vm.overcommit_memory=2 (strict accounting) charges each cached file's address reservation, the "
+             "size of the file, to the commit limit";
+  }
+  if (addressSpaceBytes != UINT64_MAX) {
+    if (!limits.empty()) limits += "; ";
+    limits += "RLIMIT_AS (ulimit -v) is " + std::to_string(addressSpaceBytes) +
+              " bytes, and each open cached file reserves address space the size of the file";
+  }
+  return limits;
+}
+
+std::string reservationLimits() {
+  int mode = -1;
+  if (FILE* f = std::fopen("/proc/sys/vm/overcommit_memory", "r")) {
+    if (std::fscanf(f, "%d", &mode) != 1) mode = -1;
+    std::fclose(f);
+  }
+  uint64_t addressSpace = UINT64_MAX;
+  struct rlimit limit;
+  if (::getrlimit(RLIMIT_AS, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY) addressSpace = (uint64_t)limit.rlim_cur;
+  return reservationLimits(mode, addressSpace);
+}
+
+namespace {
+// ENOMEM from a reservation names the host setting behind it, when one applies.
+[[noreturn]] void throwReservationFailed(int error, const char* what, uint64_t bytes) {
+  std::string message = std::string(what) + " of " + std::to_string(bytes) + " bytes";
+  if (error == ENOMEM) {
+    std::string limits = reservationLimits();
+    if (!limits.empty()) message += " (" + limits + ")";
+  }
+  throw std::system_error(error, std::generic_category(), message);
+}
+} // namespace
 
 // ---- CoverIndex
 
@@ -175,7 +215,7 @@ void FileImpl::reserve(const ReadIdentity& fileIdentity, uint64_t fileSize, uint
     // Address space only: pages appear as reads fill them and go again when a chunk is discarded.
     int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
     void* mapped = ::mmap(nullptr, mapBytes, PROT_READ | PROT_WRITE, flags, -1, 0);
-    if (mapped == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "cache address reservation");
+    if (mapped == MAP_FAILED) throwReservationFailed(errno, "cache address reservation", mapBytes);
     pin.base = (char*)mapped;
 #ifdef MADV_NOHUGEPAGE
     ::madvise(pin.base, mapBytes, MADV_NOHUGEPAGE);  // A huge page would span chunks that are discarded apart.
@@ -191,7 +231,7 @@ void FileImpl::reserve(const ReadIdentity& fileIdentity, uint64_t fileSize, uint
   if (metaBytes > 64 * 1024) {
     // Zero pages on demand: the state of a large file costs memory only where chunks are used.
     void* mapped = ::mmap(nullptr, metaBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mapped == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "cache chunk state");
+    if (mapped == MAP_FAILED) throwReservationFailed(errno, "cache chunk state", metaBytes);
     meta = mapped;
     metaMapped = true;
   } else {
@@ -244,6 +284,8 @@ Engine::Engine(CacheOptions options, std::shared_ptr<AllocationAccount> account)
   }
   headroomGap = opts.capacityBytes ? std::max(opts.reclaimReserveBytes,
       opts.headroomReserveBytes ? opts.headroomReserveBytes : opts.capacityBytes / 8) : 0;
+  if (opts.evict && opts.capacityBytes) advisoryFloor = std::min(opts.reclaimReserveBytes, opts.capacityBytes / 16) / 2;
+  opts.admissionWaitMs = std::min<uint64_t>(opts.admissionWaitMs, 24ull * 3600 * 1000);
   if (!opts.headroom) { headroomGate.store(1); headroomDrained.store(true); graceDone = UINT64_MAX; }
   for (auto& block : slotBlocks) block.store(nullptr, std::memory_order_relaxed);
 
@@ -251,12 +293,12 @@ Engine::Engine(CacheOptions options, std::shared_ptr<AllocationAccount> account)
   size_t victimSlots = (size_t)(opts.reclaimBatchBytes >> shift) + 2;
   uint64_t batchBytes = (uint64_t)victimSlots * (sizeof(uint64_t) + 1);
   fixedBytes = sizeof(Engine) + (uint64_t)kStripes * sizeof(Stripe) + (sizeof(AccountBucket) << kAccountBucketBits);
-  if (!budget.tryReserveMeta(fixedBytes)) throwFull(fixedBytes + batchBytes, 0, false);
+  if (!budget.tryReserveMeta(fixedBytes)) throwFull(fixedBytes + batchBytes, Admission());
   try {
     stripes.reset(new Stripe[kStripes]);
     accounts.reset(new AccountBucket[(size_t)1 << kAccountBucketBits]);
     growPassBuffers(victimSlots);  // A pass must be able to hold one batch.
-    if (victimCapacity < victimSlots) throwFull(fixedBytes + batchBytes, 0, false);
+    if (victimCapacity < victimSlots) throwFull(fixedBytes + batchBytes, Admission());
     background = opts.headroom || (opts.evict && opts.capacityBytes && opts.reclaimReserveBytes);
     budget.onPressure(this, [](void* owner) noexcept { static_cast<Engine*>(owner)->maybeKick(); },
         opts.testHook ? +[](void* owner) noexcept { static_cast<Engine*>(owner)->hook(HookPoint::META_RETURN); } : nullptr);
@@ -411,7 +453,10 @@ Engine::~Engine() {
 
 void Engine::throwSizeMismatch() { throw std::invalid_argument("cache: the extent names another file size"); }
 
-void Engine::throwFull(uint64_t needed, uint64_t observedPinned, bool attempted, bool drainBlocked) {
+void Engine::throwFull(uint64_t needed, const Admission& admission) {
+  uint64_t observedPinned = admission.observedPinned;
+  bool attempted = admission.attempts != 0;
+  bool drainBlocked = admission.drainBlocked;
   counters.admissionFailures.fetch_add(1, std::memory_order_relaxed);
   uint64_t charged = (uint64_t)std::max<int64_t>(0, budget.charged());
   switchHeadroom(HeadroomSwitch::REQUIRED);
@@ -424,12 +469,16 @@ void Engine::throwFull(uint64_t needed, uint64_t observedPinned, bool attempted,
 
 // ---- Engine: budget
 
-bool Engine::reserve(FileImpl& file, uint64_t bytes) noexcept {
-  if (!budget.tryReserve(bytes)) return false;
+bool Engine::reserve(FileImpl& file, uint64_t bytes, uint64_t* credit, Refusal* refusal) noexcept {
+  uint64_t from = credit ? std::min(*credit, bytes) : 0;
+  if (refusal) *refusal = Refusal::CAP;
+  if (from < bytes && !budget.tryReserve(bytes - from)) return false;
   if (file.account && !file.account->tryReserve(bytes)) {
-    budget.release(bytes);
+    budget.release(bytes - from);
+    if (refusal) *refusal = Refusal::ACCOUNT;
     return false;
   }
+  if (credit) *credit -= from;
   file.chargedBytes.fetch_add(bytes, std::memory_order_relaxed);
   return true;
 }
@@ -443,12 +492,64 @@ void Engine::unreserve(FileImpl& file, uint64_t bytes) noexcept {
 
 void Engine::reserveMeta(uint64_t bytes) {
   if (budget.tryReserveMeta(bytes)) return;
-  PassResult attempt;
-  if (opts.evict) {
-    attempt = reclaimFor(bytes);
-    if (budget.tryReserveMeta(bytes)) return;
+  Admission admission;
+  Refusal refusal = metaAccount && budget.headroom() >= (int64_t)bytes ? Refusal::UNKNOWN : Refusal::CAP;
+  while (admit(admission, bytes, bytes, true, refusal, 0, 0, nullptr)) {
+    bool byAccount = false;
+    bool done = budget.tryReserveMeta(bytes, admission.credit, byAccount);
+    dropCredit(admission);
+    if (done) return;
+    refusal = byAccount ? Refusal::ACCOUNT : Refusal::CAP;
   }
-  throwFull(bytes, attempt.restoredBytes, opts.evict, attempt.drainBlocked);
+  throwFull(bytes, admission);
+}
+
+bool Engine::admit(Admission& admission, uint64_t needed, uint64_t target, bool handOff, Refusal refusal,
+                   uint64_t ownPinned, uint64_t ownLoading, RequestControl* caller) noexcept {
+  using Clock = std::chrono::steady_clock;
+  if (!opts.evict || admission.drainBlocked) return false;  // A drain refuses by design: it does not wait.
+  // An account's refusal is not this cap's to relieve; reclaim lowers the charge both hold, once.
+  if (refusal == Refusal::ACCOUNT && admission.waiting) return false;
+  auto now = Clock::now();
+  if (!admission.attempts) admission.started = now;
+  if (admission.waiting) {
+    // Waiting helps only while something other than the request itself can give room back: a fill
+    // that will finish, a pass that still frees, or pins held by others.
+    if (!opts.capacityBytes) return false;
+    // Room under the cap when the caller cannot tell what refused: it came back since, so retry once
+    // without a pass, or an allocation account refused.
+    if (refusal == Refusal::UNKNOWN && budget.headroom() >= (int64_t)needed) {
+      return !std::exchange(admission.retriedRoom, true);
+    }
+    uint64_t room = (uint64_t)std::max<int64_t>(0, budget.dataLimit());
+    uint64_t own = ownPinned + ownLoading;
+    if (own >= room || needed > room - own) return false;
+    uint64_t loading = loadingBytes.load();
+    bool othersLoading = loading > ownLoading;
+    // Nothing freed and nothing else in flight: wait only for pins the pass saw beyond the request's own.
+    // (A pass sees one batch of victims, so a request pinning more than a batch on a cache pinned full
+    // can still fail here: the old fast failure.)
+    if (!othersLoading && !admission.freed && admission.observedPinned <= ownPinned) return false;
+    auto limit = admission.started + std::chrono::milliseconds(opts.admissionWaitMs);
+    if (caller) limit = std::min(limit, caller->stopDeadline());
+    if (now >= limit) return false;
+    if (caller && caller->observe() != RequestControl::StopReason::NONE) return false;
+    // Partial credit goes back first: an asker that sleeps holds nothing another could finish with.
+    dropCredit(admission);
+    // Background passes and fills run meanwhile; the next attempt runs a pass of its own.
+    auto pause = std::chrono::microseconds(100 << std::min<uint32_t>(admission.attempts, 8));
+    std::this_thread::sleep_for(std::min<Clock::duration>(pause, limit - now));
+    counters.admissionWaits.fetch_add(1, std::memory_order_relaxed);
+  }
+  admission.waiting = true;
+  ++admission.attempts;
+  uint64_t claim = handOff ? needed - std::min(admission.credit, needed) : 0;
+  PassResult attempt = reclaimFor(target, claim);
+  admission.observedPinned = attempt.restoredBytes;
+  admission.drainBlocked = attempt.drainBlocked;
+  admission.freed = attempt.freedBytes;
+  admission.credit += attempt.claimedBytes;
+  return true;
 }
 
 void Engine::maybeKick() noexcept {
@@ -507,7 +608,8 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
   }
   // The one state of an identity, for as long as a handle, a ledger record or a read retains it. A
   // state whose last handle is gone but which records still name is found here and gets a new handle.
-  auto existing = [&]() -> std::shared_ptr<FileState> {  // Under filesMu.
+  // Sets refused, and returns nothing, when that handle's box finds no room.
+  auto existing = [&](bool& refused) -> std::shared_ptr<FileState> {  // Under filesMu.
     auto it = byIdentity.find(identity);
     if (it == byIdentity.end()) return nullptr;
     FileImpl* file = it->second;
@@ -515,7 +617,10 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
     if (std::shared_ptr<FileState> live = file->handle.lock()) return live;
     // The handle before this one is gone, but its box may not have finished closing yet.
     bool second = file->boxes != 0;
-    if (second && !reserve(*file, kHandleBytes)) throwFull(kHandleBytes, 0, false);
+    if (second && !reserve(*file, kHandleBytes)) {
+      refused = true;
+      return nullptr;
+    }
     std::shared_ptr<FileState> handle;
     try {
       handle = makeHandle(self, file, file->handleGeneration + 1);
@@ -528,10 +633,30 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
     if (file->closing.exchange(false)) closedFiles.fetch_sub(1);
     return handle;
   };
+  // A reclaim pass cannot run under filesMu: a refused box drops the lock for each attempt, then
+  // looks again, since the state may have gone, or gained a handle, meanwhile.
+  auto reopen = [&](std::unique_lock<std::mutex>& lock) -> std::shared_ptr<FileState> {
+    bool refused = false;
+    std::shared_ptr<FileState> found = existing(refused);
+    if (!refused) return found;
+    Admission admission;
+    for (;;) {
+      lock.unlock();
+      bool again = admit(admission, kHandleBytes, kHandleBytes, false, Refusal::UNKNOWN, 0, 0, nullptr);
+      lock.lock();
+      if (!again) break;
+      refused = false;
+      found = existing(refused);
+      if (!refused) return found;
+    }
+    throwFull(kHandleBytes, admission);
+  };
   {
-    std::lock_guard<std::mutex> lock(filesMu);
-    if (std::shared_ptr<FileState> found = existing()) return found;
+    std::unique_lock<std::mutex> lock(filesMu);
+    if (std::shared_ptr<FileState> found = reopen(lock)) return found;
   }
+
+  ReadSource::Shape shape = source->shape();
 
   // Built outside the lock: its reservations may run a reclaim pass. Everything is reserved before
   // it is allocated: the object and its chunk state from the file's account, its place in the file
@@ -539,18 +664,28 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
   // With 64 bytes for the identity map's node, and the box behind one handle.
   uint64_t charge = sizeof(FileImpl) + FileImpl::stateBytes(size, shift) + 2 * identityBytes(identity) + 64 +
                     kHandleBytes;
-  auto take = [&]() noexcept {
-    if (!budget.tryReserve(charge)) return false;
+  Refusal refusal = Refusal::CAP;
+  auto take = [&](uint64_t& credit) noexcept {
+    uint64_t from = std::min(credit, charge);
+    refusal = Refusal::CAP;
+    if (from < charge && !budget.tryReserve(charge - from)) return false;
     if (account && !account->tryReserve(charge)) {
-      budget.release(charge);
+      budget.release(charge - from);
+      refusal = Refusal::ACCOUNT;
       return false;
     }
+    credit -= from;
     return true;
   };
-  if (!take()) {
-    PassResult attempt;
-    if (opts.evict) attempt = reclaimFor(charge);
-    if (!opts.evict || !take()) throwFull(charge, attempt.restoredBytes, opts.evict, attempt.drainBlocked);
+  uint64_t none = 0;
+  if (!take(none)) {
+    Admission admission;
+    bool taken = false;
+    while (!taken && admit(admission, charge, charge, true, refusal, 0, 0, nullptr)) {
+      taken = take(admission.credit);
+      dropCredit(admission);
+    }
+    if (!taken) throwFull(charge, admission);
   }
   uint64_t slotBytes = 0;  // Engine bookkeeping reserved for the slot this file may add to the table.
   std::unique_ptr<FileImpl> file;
@@ -583,12 +718,14 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
   file->pin.rescues = &counters.rescues;
   file->pin.nodes = &nodes;
   file->source = std::move(source);
-  ReadSource::Shape shape = file->source->shape();
   file->concurrency = std::max<uint32_t>(1, shape.concurrency);
+  file->queuedBytes = shape.queuedBytes;
   uint64_t readBytes = opts.maxReadBytes;
   if (shape.preferredBytes && shape.preferredBytes < readBytes) readBytes = shape.preferredBytes;
   if (shape.maxBytes && shape.maxBytes < readBytes) readBytes = shape.maxBytes;
   file->readChunks = (uint32_t)std::max<uint64_t>(1, readBytes >> shift);
+  uint64_t gapBytes = opts.mergeGapBytes ? opts.mergeGapBytes : shape.gapBytes;
+  file->gapChunks = (uint32_t)std::min<uint64_t>(file->readChunks, gapBytes >> shift);
   // A preference may be rounded up to a chunk. The source's maximum may not: a chunk is then read
   // with several ops and published when the last has completed.
   if (shape.maxBytes && shape.maxBytes < opts.chunkBytes) file->maxOpBytes = shape.maxBytes;
@@ -598,10 +735,10 @@ std::shared_ptr<FileState> Engine::open(const std::shared_ptr<Engine>& self, con
   uint32_t id = 0;
   bool reused = false;
   {
-    std::lock_guard<std::mutex> lock(filesMu);
+    std::unique_lock<std::mutex> lock(filesMu);
     try {
       // Another open of the identity may have published meanwhile. The size is checked again.
-      if (std::shared_ptr<FileState> found = existing()) {
+      if (std::shared_ptr<FileState> found = reopen(lock)) {
         discardBuilt = true;
         return found;
       }
@@ -717,7 +854,7 @@ void Engine::publish(FileImpl& file, uint32_t first, uint32_t end) noexcept {
     SpinGuard lock(stripe(file, group));
     for (uint32_t i = c; i < groupEnd; ++i) {
       std::atomic_ref<uint8_t>(file.pin.ages[i]).store(1, std::memory_order_relaxed);
-      setState(file.pin.states, i, RESIDENT);
+      moveOwnedState(file.pin.states, i, LOADING, RESIDENT);
     }
     setSummaryLocked(file, group);
     // A group lies in one block.
@@ -750,7 +887,7 @@ void Engine::depopulate(FileImpl& file, uint32_t first, uint32_t count) noexcept
 // Pools are per shard, and a ledger gives back to the shard it took from. Adoption and release on
 // other threads still move nodes and groups between shards, so an empty shard looks at the others
 // before it makes a new one: the pools then hold what was live at the peak, not what ever moved.
-Node* Engine::acquireNode(uint32_t home) {
+Node* Engine::acquireNode(uint32_t home, NodeGrowth growth) {
   Shard& shard = shards[home];
   auto take = [](Shard& from) -> Node* {
     if (!from.freeNodes.load(std::memory_order_relaxed)) return nullptr;
@@ -773,8 +910,13 @@ Node* Engine::acquireNode(uint32_t home) {
   }
   // A new node, and when the table needs one a new block of it: each reserved before it is allocated
   // and kept for the engine's life. The block is reserved and made outside the lock, then offered.
+  auto reserve = [&](uint64_t bytes) {
+    if (growth == NodeGrowth::OPTIONAL) return budget.tryReserveMeta(bytes);
+    reserveMeta(bytes);
+    return true;
+  };
   uint64_t blockBytes = ((uint64_t)sizeof(std::atomic<Node*>)) << NodeTable::kBlockBits;
-  reserveMeta(sizeof(Node));
+  if (!reserve(sizeof(Node))) return nullptr;
   Node* node = new (std::nothrow) Node();
   std::atomic<Node*>* spare = nullptr;
   bool full = false;
@@ -802,7 +944,7 @@ Node* Engine::acquireNode(uint32_t home) {
         }
       }
       if (entered || spare) continue;  // Done, or another thread used the place the spare was made for.
-      reserveMeta(blockBytes);
+      if (!reserve(blockBytes)) break;
       spare = new (std::nothrow) std::atomic<Node*>[1u << NodeTable::kBlockBits]();
       if (!spare) {
         budget.releaseMeta(blockBytes);
@@ -810,6 +952,10 @@ Node* Engine::acquireNode(uint32_t home) {
       }
     }
   } catch (...) {
+    if (spare) {
+      delete[] spare;
+      budget.releaseMeta(blockBytes);
+    }
     delete node;
     budget.releaseMeta(sizeof(Node));
     throw;
@@ -821,6 +967,7 @@ Node* Engine::acquireNode(uint32_t home) {
   if (entered) return node;
   delete node;
   budget.releaseMeta(sizeof(Node));
+  if (growth == NodeGrowth::OPTIONAL) return nullptr;
   if (full) throw std::length_error("too many ledger nodes");
   throw std::bad_alloc();
 }
@@ -830,6 +977,87 @@ void Engine::recycleNode(Node* node, uint32_t home) noexcept {
   SpinGuard lock(shard.mu);
   node->next = shard.freeNodes.load(std::memory_order_relaxed);
   shard.freeNodes.store(node, std::memory_order_relaxed);
+}
+
+void ResidentBorrow::reset() noexcept {
+  if (!node) return;
+  SpinGuard lock(group->mu);
+  removeRecord(node, slot);
+  node = nullptr;
+}
+
+std::expected<ReadView, ResidentBorrow::Decline> ResidentBorrow::tryBind(
+    PinLedger& ledger, PinFile& file, const ReadExtent& extent, bool entitled) {
+  assert(!node && extent.length() && file.nodes == ledger.nodes && file.size == extent.fileSize());
+  auto [first, last] = file.protectedChunks(extent.offset(), extent.end());
+  ReadView view(file.base + extent.offset(), extent.length());
+  if (ledger.holds(file, first, last)) return view;
+  if (!entitled || !file.fitsResidentSlot(first, last)) return std::unexpected(Decline::NEEDS_CHARGE);
+  SpinGuard lock(ledger.group->mu);
+  Node* available = ledger.host->room;  // Only nodes with a free record are on this list.
+  if (!available) return std::unexpected(Decline::NEEDS_CHARGE);
+  uint32_t at = appendRecord(available, file.id, first, last);
+  if (!file.residentOrRescue(first, last)) {
+    removeRecord(available, at);
+    return std::unexpected(Decline::MISS);
+  }
+  group = ledger.group;
+  node = available;
+  slot = at;
+  file.touch(first, last);
+  return view;
+}
+
+bool ItemRecords::tryCheckout(Ledger& native, FileState& file, uint32_t slots) noexcept {
+  assert(!node);
+  assert(slots == 1 || slots == 2);
+  auto* ledger = dynamic_cast<LedgerImpl*>(&native);
+  auto* pin = pinFile(file);
+  if (!ledger || ledger->unrecorded || ledger->released || !pin || pin->nodes != ledger->pin.nodes) return false;
+  engine = ledger->engine;
+  home = Engine::threadShard();
+  node = engine->acquireNode(home, Engine::NodeGrowth::OPTIONAL);
+  auto& shard = engine->shards[home];
+  if (!node) {
+    shard.itemDeclines.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  shard.itemCheckouts.fetch_add(1, std::memory_order_relaxed);
+  int64_t open = shard.itemLoans.fetch_add(1, std::memory_order_relaxed) + 1;
+  int64_t peak = shard.itemLoanPeak.load(std::memory_order_relaxed);
+  while (open > peak && !shard.itemLoanPeak.compare_exchange_weak(peak, open, std::memory_order_relaxed)) {}
+  image = pin;
+  SpinGuard guard(node->itemLock);
+  assert(!node->lock.load() && !node->used && !node->live && node->freeHead == kNoRec && !node->next);
+  node->recs[0] = node->recs[1] = {kNoFile, 0, 0};
+  node->used = slots;
+  node->lock.store(&node->itemLock);
+  return true;
+}
+
+const char* ItemRecords::declineScratch() noexcept {
+  resetScratch();
+  return nullptr;
+}
+
+void ItemRecords::reset() noexcept {
+  if (!node) return;
+  SpinGuard guard(node->itemLock);
+  node->recs[0].file = node->recs[1].file = kNoFile;
+  published[0].first = published[1].first = UINT32_MAX;
+}
+
+ItemRecords::~ItemRecords() {
+  if (!node) return;
+  {
+    SpinGuard guard(node->itemLock);
+    node->recs[0].file = node->recs[1].file = kNoFile;
+    node->used = 0;
+    node->lock.store(nullptr);
+  }
+  // live and freeHead never participate in a private borrow and still have their pooled values.
+  engine->shards[home].itemLoans.fetch_sub(1, std::memory_order_relaxed);
+  engine->recycleNode(node, home);
 }
 
 Group* Engine::acquireGroupLocked(Shard& shard) noexcept {
@@ -988,8 +1216,7 @@ std::shared_ptr<Ledger> Engine::createLedger(ReadRole role, std::shared_ptr<PinA
   } else {
     // Independent root ledgers of one account find each other through a bucket any thread can reach.
     AccountBucket& bucket = bucketOf(key);
-    bool attempted = false;
-    PassResult attempt;
+    Admission admission;
     while (!group) {
       uint64_t needed = 0;
       try {
@@ -1006,24 +1233,22 @@ std::shared_ptr<Ledger> Engine::createLedger(ReadRole role, std::shared_ptr<PinA
           ++group->ledgers;
         }
       } catch (const MetaFull& full) {
-        needed = full.bytes;  // The map could not grow under its lock. One attempt, outside it.
+        needed = full.bytes;  // The map could not grow under its lock. Reclaim outside it.
       } catch (...) {
         putBack();
         throw;
       }
       if (group) break;
-      if (attempted || !opts.evict) {
+      if (!admit(admission, needed, needed, false, Refusal::UNKNOWN, 0, 0, nullptr)) {
         putBack();
-        throwFull(needed, attempt.restoredBytes, attempted, attempt.drainBlocked);
+        throwFull(needed, admission);
       }
-      attempted = true;
-      attempt = reclaimFor(needed);
     }
   }
   ledger->pin.group = group;
   if (node) {  // Ready for the first record. Its lock pointer is set before it can hold one.
     node->lock.store(&group->mu);
-    ledger->pin.head = node;
+    linkNode(ledger->pin, node);
     node = nullptr;
   }
   if (fresh) putBack();  // The account already had its group.
@@ -1051,8 +1276,7 @@ void Engine::prepareLedger(LedgerImpl& ledger) {
   uint32_t parentBits = 0;
   {
     SpinGuard lock(group.mu);
-    Node* head = host.head;
-    needNode = !head || (head->used == kNodeRecs && head->freeHead == kNoRec);
+    needNode = !host.room;
     if (!ledger.pin.index.roomFor(1)) {
       ownBits = ledger.pin.index.bitsToGrow();
       if (!ownBits) ledger.pin.index.useFirst();
@@ -1063,17 +1287,13 @@ void Engine::prepareLedger(LedgerImpl& ledger) {
     }
   }
   if (needNode) {
-    Node* fresh = acquireNode(ledger.shard);
+    Node* fresh = acquireNode(ledger.shard, NodeGrowth::REQUIRED);
     fresh->lock.store(&group.mu);
     bool linked;
     {
       SpinGuard lock(group.mu);
-      Node* head = host.head;
-      linked = !head || (head->used == kNodeRecs && head->freeHead == kNoRec);
-      if (linked) {
-        fresh->next = head;
-        host.head = fresh;
-      }
+      linked = !host.room;
+      if (linked) linkNode(host, fresh);
     }
     if (!linked) {  // Another thread of the ledger made room first.
       fresh->lock.store(nullptr);
@@ -1111,8 +1331,8 @@ void Engine::appendPending(LedgerImpl& ledger, Demand& demand) {
   for (;;) {
     {
       SpinGuard lock(group.mu);
-      Node* head = ledger.pin.host->head;
-      if (hasRecordRoom(head) && ledger.pin.index.promise()) {
+      Node* head = ledger.pin.host->room;
+      if (head && ledger.pin.index.promise()) {
         if (!ledger.pin.parentIndex || ledger.pin.parentIndex->promise()) {
           demand.node = head;
           demand.rec = appendRecord(head, demand.file->pin.id, demand.first, demand.last);
@@ -1144,8 +1364,7 @@ std::optional<ReadView> Engine::pinSlow(LedgerImpl& ledger, FileImpl& file, cons
   if (extent.fileSize() != file.pin.size) throwSizeMismatch();
   if (ledger.unrecorded) return tryPinHeadroom(&nodes, file.pin, extent);
   ChunkRange range = chunksOf(file.pin, extent.offset(), extent.protectedLength());  // Not empty: that was answered.
-  bool attempted = false;
-  PassResult attempt;
+  Admission admission;
   for (;;) {
     hook(HookPoint::PIN_SLOW);
     try {
@@ -1154,10 +1373,10 @@ std::optional<ReadView> Engine::pinSlow(LedgerImpl& ledger, FileImpl& file, cons
       if (step == PinStep::MISS) return std::nullopt;
       prepareLedger(ledger);  // A node, or a larger index.
     } catch (const MetaFull& full) {
-      // The account's cover set could not grow under the lock. One attempt, outside it.
-      if (attempted || !opts.evict) throwFull(full.bytes, attempt.restoredBytes, attempted, attempt.drainBlocked);
-      attempted = true;
-      attempt = reclaimFor(full.bytes);
+      // The account's cover set could not grow under the lock. Reclaim outside it.
+      if (!admit(admission, full.bytes, full.bytes, false, Refusal::UNKNOWN, 0, 0, nullptr)) {
+        throwFull(full.bytes, admission);
+      }
     }
   }
 }
@@ -1227,40 +1446,34 @@ void Engine::adopt(LedgerImpl& parent, LedgerImpl& round) noexcept {
   into->mu.lock();
   if (from != into) from->mu.lock();
   if (round.pin.parentIndex) {
-    // A child: its records are already in the parent's nodes. They only change hands, entry by entry,
-    // into the room the child was promised when it pinned.
+    // The promises cover records the child wrote into the parent's nodes.
     parent.pin.index.unpromise(round.pin.promises);
     round.pin.promises = 0;
     round.pin.index.each([&](CoverIndex::Slot& entry) {
-      absorbLocked(parent, *into, nodes.at(entry.ref >> kNodeSlotBits), entry.ref & ((1u << kNodeSlotBits) - 1));
+      auto* node = nodes.at(entry.ref >> kNodeSlotBits);
+      if (node->host == &parent.pin) {
+        absorbLocked(parent, *into, node, entry.ref & ((1u << kNodeSlotBits) - 1));
+      }
     });
-  } else {
-    if (!parent.pin.index.roomFor(0)) parent.pin.index.useFirst();
-    Node* node = round.pin.head;
-    round.pin.head = nullptr;
-    while (node) {
-      Node* next = node->next;
-      for (uint32_t i = 0; i < node->used; ++i) {
-        if (node->recs[i].file != kNoFile) absorbLocked(parent, *into, node, i);
-      }
-      if (!node->live) {
-        node->used = 0;
-        node->freeHead = kNoRec;
-        node->lock.store(nullptr);
-        node->next = idle;
-        idle = node;
-      } else {
-        // The node stays in the table and keeps its records; only its owner, and so its lock, changes.
-        if (from != into) node->lock.store(&into->mu);
-        if (parent.pin.head) {
-          node->next = parent.pin.head->next;
-          parent.pin.head->next = node;
-        } else {
-          node->next = nullptr;
-          parent.pin.head = node;
-        }
-      }
-      node = next;
+  }
+  // A child can own nodes through earlier adoptions. Transfer their records here, including any
+  // that did not fit in the donor's index.
+  if ((round.pin.room || round.pin.full) && !parent.pin.index.roomFor(0)) parent.pin.index.useFirst();
+  while (Node* node = round.pin.room ? round.pin.room : round.pin.full) {
+    for (uint32_t i = 0; i < node->used; ++i) {
+      if (node->recs[i].file != kNoFile) absorbLocked(parent, *into, node, i);
+    }
+    unlinkNode(node);
+    if (!node->live) {
+      node->used = 0;
+      node->freeHead = kNoRec;
+      node->lock.store(nullptr);
+      node->next = idle;
+      idle = node;
+    } else {
+      // The node keeps its record IDs when ownership and the group's lock change.
+      if (from != into) node->lock.store(&into->mu);
+      linkNode(parent.pin, node);
     }
   }
   if (from == into) --into->ledgers;
@@ -1296,11 +1509,9 @@ void Engine::release(LedgerImpl& ledger) noexcept {
   bool watching = closedFiles.load() != 0;
   bool namesClosed = false;
   bool recycle = false;  // The group has no ledger left.
-  Node* chain;
+  Node* chain = nullptr;
   {
     SpinGuard lock(group->mu);
-    chain = ledger.pin.head;
-    ledger.pin.head = nullptr;
     if (ledger.pin.parentIndex) {
       // A child that was not adopted: its records come out of the parent's nodes, one per entry of
       // its index, and the room it was promised in the parent's index is free again.
@@ -1320,7 +1531,7 @@ void Engine::release(LedgerImpl& ledger) noexcept {
       });
     }
     bool alone = account && group->ledgers == 1;  // Nothing else of the account retains anything.
-    for (Node* node = chain; node; node = node->next) {
+    while (Node* node = ledger.pin.room ? ledger.pin.room : ledger.pin.full) {
       if ((account && !alone) || watching) {
         for (uint32_t i = 0; i < node->used; ++i) {
           const Rec& record = node->recs[i];
@@ -1333,10 +1544,13 @@ void Engine::release(LedgerImpl& ledger) noexcept {
           if (watching && file->closing.load(std::memory_order_relaxed)) namesClosed = true;
         }
       }
+      unlinkNode(node);
       node->used = 0;
       node->live = 0;
       node->freeHead = kNoRec;
       node->lock.store(nullptr, std::memory_order_release);
+      node->next = chain;
+      chain = node;
     }
     if (alone) {
       freed = group->charged;
@@ -1378,16 +1592,19 @@ size_t Engine::ledgerNodes(const LedgerImpl& ledger) {
   if (!ledger.pin.group) return 0;
   SpinGuard lock(ledger.pin.group->mu);
   size_t count = 0;
-  for (Node* node = ledger.pin.head; node; node = node->next) ++count;
+  for (auto* head : {ledger.pin.room, ledger.pin.full}) {
+    for (Node* node = head; node; node = node->next) ++count;
+  }
   return count;
 }
 
 size_t Engine::ledgerRecords(const LedgerImpl& ledger) {
   if (!ledger.pin.group) return 0;
   SpinGuard lock(ledger.pin.group->mu);
-  if (ledger.pin.parentIndex) return ledger.pin.index.entries();  // A child's records sit in its parent's nodes.
-  size_t count = 0;
-  for (Node* node = ledger.pin.head; node; node = node->next) count += node->live;
+  size_t count = ledger.pin.promises;  // The child's records in its parent's nodes.
+  for (auto* head : {ledger.pin.room, ledger.pin.full}) {
+    for (Node* node = head; node; node = node->next) count += node->live;
+  }
   return count;
 }
 
@@ -1409,6 +1626,14 @@ CacheStats Engine::stats() const {
 #ifndef NDEBUG
   for (const auto& shard : shards) s.ledgerCreations += shard.ledgerCreations.load(std::memory_order_relaxed);
 #endif
+  int64_t loans = 0;
+  for (const auto& shard : shards) {
+    s.itemCheckouts += shard.itemCheckouts.load(std::memory_order_relaxed);
+    s.itemCheckoutDeclines += shard.itemDeclines.load(std::memory_order_relaxed);
+    loans += shard.itemLoans.load(std::memory_order_relaxed);
+    s.itemLoanPeak += (uint64_t)shard.itemLoanPeak.load(std::memory_order_relaxed);
+  }
+  s.itemLoans = (uint64_t)std::max<int64_t>(0, loans);
   s.chargedBytes = (uint64_t)std::max<int64_t>(0, budget.charged());
   s.peakChargedBytes = (uint64_t)std::max<int64_t>(0, budget.peak());
   s.engineBytes = budget.meta();
@@ -1426,6 +1651,7 @@ CacheStats Engine::stats() const {
   s.gapBytes = get(counters.gapBytes);
   s.advisoryDropped = get(counters.advisoryDropped);
   s.admissionAttempts = get(counters.admissionAttempts);
+  s.admissionWaits = get(counters.admissionWaits);
   s.admissionFailures = get(counters.admissionFailures);
   s.rescues = get(counters.rescues);
   s.passes = get(counters.passes);
@@ -1443,6 +1669,11 @@ CacheStats Engine::stats() const {
 
 // ---- The inline path's way in, and RangeCache
 
+void throwForeignExtent(const NodeTable* nodes, const PinFile& file) {
+  if (file.nodes != nodes) throw std::invalid_argument("cache: file belongs to another cache");
+  Engine::throwSizeMismatch();
+}
+
 PinFile* pinFile(FileState& state) noexcept {
   FileImpl* file = dynamic_cast<FileImpl*>(&state);
   return file ? &file->pin : nullptr;
@@ -1453,6 +1684,12 @@ PinLedger* pinLedger(Ledger& ledger) noexcept {
   return impl && !impl->unrecorded ? &impl->pin : nullptr;
 }
 
+#ifndef NDEBUG
+uint64_t ledgerLiveSubmissions(Ledger& ledger) noexcept {
+  return static_cast<LedgerImpl&>(ledger).liveSubmissions.load(std::memory_order_relaxed);
+}
+#endif
+
 namespace {
 // The recording allocation stays at the pre-headroom size and contains no ticket state.
 class RecordedScope final : public ScopeOwner {
@@ -1462,6 +1699,7 @@ public:
       : ScopeOwner(core, engine.createLedger(role, account, {})) {
     pin = &static_cast<LedgerImpl&>(*ledger).pin;
   }
+  const NodeTable* pinNodes() const noexcept override { return pin->nodes; }
   ~RecordedScope() override {
     auto& held = static_cast<LedgerImpl&>(*ledger);
     held.engine->release(held);
@@ -1475,9 +1713,12 @@ class HeadroomScope final : public ScopeOwner {
   std::atomic<bool> ready = false; // Release-publishes one materialization to concurrent first misses.
 public:
   HeadroomScope(const std::shared_ptr<CacheCore>& core, Engine& engine, HeadroomTicket ticket)
-      : ScopeOwner(core, {}), engine(&engine), ticket(std::move(ticket)) { pin = nullptr; }
+      : ScopeOwner(core, {}), engine(&engine), ticket(std::move(ticket)) {
+    pin = nullptr;
+    residentNodes = engine.pinNodes();
+  }
   ~HeadroomScope() override { if (ledger) engine->release(static_cast<LedgerImpl&>(*ledger)); }
-  bool headroom() const noexcept override { return true; }
+  const NodeTable* pinNodes() const noexcept override { return engine->pinNodes(); }
   const std::shared_ptr<Ledger>& getLedger(ReadRole role, const std::shared_ptr<PinAccount>& account) override {
     if (!ready.load(std::memory_order_acquire)) {
       std::lock_guard lock(mutex);
@@ -1489,26 +1730,41 @@ public:
     return ledger;
   }
   std::optional<ReadView> tryPin(FileState& state, ReadExtent extent, PartKind) override {
-    auto& file = static_cast<FileImpl&>(state);
-    if (file.pin.nodes != engine->pinNodes()) throw std::invalid_argument("cache: file belongs to another cache");
-    if (extent.fileSize() != file.pin.size) Engine::throwSizeMismatch();
-    return tryPinHeadroom(engine->pinNodes(), file.pin, extent);
+    return tryPinResident(residentNodes, static_cast<FileImpl&>(state).pin, extent);
   }
-  void advise(std::span<const CacheRead> reads) noexcept override { engine->submit(nullptr, {}, reads, {}); }
+  void advise(std::span<const CacheRead> reads, RequestControl* caller,
+              const ReadContextPtr& context) noexcept override {
+    engine->submit(nullptr, {}, reads, {}, caller, context);
+  }
 };
+// In the caller's storage when given, else on the heap.
+template <class Owner, class... Args>
+ScopeOwner* place(ReadOwnerStorage* storage, Args&&... args) {
+  static_assert(sizeof(Owner) <= sizeof(ReadOwnerStorage) && alignof(Owner) <= alignof(ReadOwnerStorage));
+  if (storage) return new (storage->bytes) Owner(std::forward<Args>(args)...);
+  return new Owner(std::forward<Args>(args)...);
+}
 // Enrollment, ticket construction and its unwind state are absent from the closed-gate path.
-[[gnu::noinline]] ScopeOwner* admitHeadroom(const std::shared_ptr<CacheCore>& core, Engine& engine,
-                                         ReadRole role, const std::shared_ptr<PinAccount>& account) {
+[[gnu::noinline]] ScopeOwner* admitHeadroom(const std::shared_ptr<CacheCore>& core, Engine& engine, ReadRole role,
+                                           const std::shared_ptr<PinAccount>& account, ReadOwnerStorage* storage) {
   HeadroomTicket ticket;
-  if (engine.enterHeadroom(ticket)) return new HeadroomScope(core, engine, std::move(ticket));
-  return new RecordedScope(core, engine, role, account);
+  if (engine.enterHeadroom(ticket)) return place<HeadroomScope>(storage, core, engine, std::move(ticket));
+  return place<RecordedScope>(storage, core, engine, role, account);
+}
+ScopeOwner* admitOwner(const std::shared_ptr<CacheCore>& self, Engine& engine, ReadRole role,
+                       const std::shared_ptr<PinAccount>& account, ReadOwnerStorage* storage) {
+  if (role == ReadRole::REQUEST && engine.headroomOpen()) return admitHeadroom(self, engine, role, account, storage);
+  return place<RecordedScope>(storage, self, engine, role, account);
 }
 }
 
 ScopeOwner* RangeCache::admit(const std::shared_ptr<CacheCore>& self, ReadRole role,
                             const std::shared_ptr<PinAccount>& account) {
-  if (role == ReadRole::REQUEST && engine->headroomOpen()) return admitHeadroom(self, *engine, role, account);
-  return new RecordedScope(self, *engine, role, account);
+  return admitOwner(self, *engine, role, account, nullptr);
+}
+ScopeOwner* RangeCache::admitInto(const std::shared_ptr<CacheCore>& self, ReadRole role,
+                                  const std::shared_ptr<PinAccount>& account, ReadOwnerStorage& storage) {
+  return admitOwner(self, *engine, role, account, &storage);
 }
 
 RangeCache::RangeCache(CacheOptions options, std::shared_ptr<AllocationAccount> metadata)
@@ -1517,6 +1773,13 @@ RangeCache::RangeCache(CacheOptions options, std::shared_ptr<AllocationAccount> 
 }
 
 RangeCache::~RangeCache() { engine->stop(); }
+
+uint64_t RangeCache::dataCapacity() const noexcept { return engine->dataCapacity(); }
+
+uint64_t RangeCache::readThroughBytes(FileState& file) const noexcept {
+  auto& impl = static_cast<FileImpl&>(file);
+  return (uint64_t)impl.gapChunks << impl.pin.shift;
+}
 
 std::shared_ptr<FileState> RangeCache::open(const ReadIdentity& identity, uint64_t size,
     std::shared_ptr<ReadSource> source, std::shared_ptr<AllocationAccount> account) {
@@ -1537,9 +1800,10 @@ std::optional<ReadView> RangeCache::tryPin(Ledger& ledger, FileState& file, Read
   return engine->tryPin(static_cast<LedgerImpl&>(ledger), static_cast<FileImpl&>(file), extent);
 }
 
-void RangeCache::submit(Ledger& round, std::span<const CacheRead> required, std::span<const CacheRead> advisory,
-                        CacheDone done) noexcept {
-  engine->submit(static_cast<LedgerImpl*>(&round), required, advisory, std::move(done));
+SubmitResult RangeCache::submit(Ledger& round, std::span<const CacheRead> required,
+    std::span<const CacheRead> advisory, std::span<CacheResult> results, RequestControl* caller,
+    const ReadContextPtr& context) noexcept {
+  return engine->submit(static_cast<LedgerImpl*>(&round), required, advisory, results, caller, context);
 }
 
 void RangeCache::adopt(Ledger& parent, Ledger& round) noexcept {
@@ -1557,6 +1821,13 @@ size_t RangeCache::ledgerNodes(const Ledger& ledger) const {
 }
 size_t RangeCache::ledgerRecords(const Ledger& ledger) const {
   return Engine::ledgerRecords(static_cast<const LedgerImpl&>(ledger));
+}
+size_t RangeCache::parkedWaitersForTests(FileState& input) const {
+  auto& file = static_cast<FileImpl&>(input);
+  std::lock_guard lock(file.loadMu);
+  size_t count = 0;
+  for (auto& [first, fetch] : file.active) count += fetch->outcome->parkedCountForTests();
+  return count;
 }
 
 } // namespace luxir::cache

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <deque>
 #include <filesystem>
+#include <fcntl.h>
 #include <limits>
 #include <unistd.h>
 
@@ -150,6 +151,30 @@ TEST_F(VectorColTest, singleValuedRoundTrip) {
   }
 }
 
+// prefetchRow is a cache hint only: it reads nothing and leaves every row as
+// it was, whatever byte budget it is given (beyond the row, or none).
+TEST_F(VectorColTest, prefetchRowLeavesRowsUnchanged) {
+  TestIndex testIndex;
+  auto& inverter = testIndex.getInverter();
+  auto& handler = inverter.getIndexHandler("vec_v");
+  std::pmr::monotonic_buffer_resource mr;
+  for (int32_t doc = 0; doc < 3; doc++) {
+    inverter.setDoc(doc);
+    auto val = makeVec(mr, {(float)doc, 1.0f, -2.0f, 0.5f});
+    indexVal(inverter, handler, val);
+  }
+  testIndex.flush();
+  testIndex.initReader();
+  auto& seg = testIndex.reader->segments()[0];
+  VectorReader vr(seg.postingsReader(), *seg.postingsReader().fieldInfo("vec_v"), VectorReader::Values::DEFERRED);
+  for (int64_t rank = 0; rank < vr.numVectors(); rank++) {
+    for (int32_t bytes : {0, 1, vr.valueBytes(), 4096}) vr.prefetchRow(rank, bytes);
+    auto span = vr.vectorAtRank(rank);
+    EXPECT_FLOAT_EQ((float)rank, span[0]);
+    EXPECT_FLOAT_EQ(-2.0f, span[2]);
+  }
+}
+
 // Vector payloads use a staged checkout, separate from the inverter pool and
 // extraRamBytes.
 TEST_F(VectorColTest, payloadUsesStagedCheckout) {
@@ -187,6 +212,9 @@ TEST_F(VectorColTest, payloadUsesStagedCheckout) {
 TEST_F(VectorColTest, ioFailureAbortsStreamedSegment) {
   constexpr size_t VECTOR_VALUES =
       PostingsWriter::RAM_SPILL_BYTES / sizeof(float) + 512;
+  int full = ::open("/dev/full", O_WRONLY | O_CLOEXEC);
+  if (full < 0) GTEST_SKIP() << "/dev/full is unavailable";
+  auto close = scope_guard([&] { ::close(full); });
   std::string pathTemplate =
       (std::filesystem::temp_directory_path() / "luxir_vector_io_XXXXXX").string();
   ASSERT_NE(nullptr, ::mkdtemp(pathTemplate.data()));
@@ -224,18 +252,21 @@ TEST_F(VectorColTest, ioFailureAbortsStreamedSegment) {
       return message.result.ok();
     };
 
-    std::string firstFile = Postings::getIndexFileName(Postings::segmentKey(1, 1), 1);
-    std::filesystem::path failingTmp = path / (firstFile + ".tmp");
-    std::filesystem::create_symlink("/dev/full", failingTmp);
-
-    EXPECT_FALSE(submit(false));
-    iw.updateGraph->wait_for_all();
+    {
+      auto firstFile = Postings::getIndexFileName(Postings::segmentKey(1, 1), 1);
+      Signal::listen("fsFileOpened", [&](void*, void* name, void* fd) -> void* {
+        if (*(std::string_view*)name == firstFile) {
+          EXPECT_GE(::dup2(full, *(int*)fd), 0);
+        }
+        return nullptr;
+      });
+      auto unlisten = scope_guard([] { Signal::unlisten("fsFileOpened"); });
+      EXPECT_FALSE(submit(false));
+      iw.updateGraph->wait_for_all();
+    }
     EXPECT_TRUE(iw.segInfos.empty());
     EXPECT_TRUE(iw.idleInverters.empty());
 
-    // FSDirectory intentionally ignores non-regular entries during its prefix
-    // sweep. Remove the test-only device symlink before the healthy request.
-    std::filesystem::remove(failingTmp);
     EXPECT_TRUE(submit(true));
     iw.updateGraph->wait_for_all();
     EXPECT_EQ(1, iw.snapshots.readers.getReader()->maxDoc());

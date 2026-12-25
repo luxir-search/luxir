@@ -38,7 +38,8 @@ Content-Type: application/json
   "update_version": 1,
   "status": "ok",
   "ids": ["b1", "b2"],
-  "took_us": 2140
+  "took_us": 2140,
+  "writer_epoch": 1
 }
 ```
 
@@ -55,13 +56,13 @@ are:
 | `request_id` | Opaque correlation value echoed in the response. |
 | `docs` | Row-oriented JSON documents. |
 | `delete_ids` | IDs to delete; an absent ID is a successful no-op. |
-| `allow_dups` | Skip ID overwrite/deduplication for faster indexing when IDs are known to be unique. Default `false`. |
 | `all_or_none` | Roll back the whole request if one document fails. Default `false`. |
-| `return_ids` | Include successfully indexed IDs in request order. |
+| `return_ids` | Include successfully indexed IDs in request order, including generated ones (see [IDs](#ids-overwrites-and-deletes)). |
 | `commit` | Make changes visible, with optional commit controls. |
 | `field_map` | Rename input document keys onto schema fields for this request. |
 | `drop_unmapped` | Drop doc keys not present in `field_map` instead of indexing them. |
 | `source_includes` / `source_excludes` | Keep only (or all but) these paths in the stored source of this request's docs, replacing the collection's lists; see [Documents](documents.md#keeping-only-part-of-the-source). |
+| `writer_precondition` | A value a storage plugin checks before the request is admitted (for example the writer generation the caller expects); a request whose precondition does not hold, or that no plugin checks, is refused and applies nothing. See [Plugins](../dev/plugins.md#writer-preconditions). |
 
 Built-in field templates give `title_t` its text type and `year_i` its integer
 type. You can also define fields explicitly or add templates for new groups
@@ -111,9 +112,11 @@ Three record forms make up a stream:
 - A normal JSON object is a document.
 - `{"_update_": {...}}` opens a group. The inner object is the HTTP JSON form
   of the protobuf [`UpdateRequest`](../reference/protobuf.md#message-luxir.updaterequest) message,
-  with options such as `request_id`, `allow_dups`, `all_or_none`, `return_ids`,
-  `field_map`, `drop_unmapped`, `source_includes` / `source_excludes`, or a
-  collection override.
+  with options such as `request_id`, `all_or_none`, `return_ids`,
+  `field_map`, `drop_unmapped`, `source_includes` / `source_excludes`,
+  `writer_precondition` (checked before each batch of the group, or when a
+  group that submits nothing closes; with `?commit=true` also before the final
+  commit), or a collection override.
 - `{"_end_": {...}}` closes the group and may commit. An empty object is a
   checkpoint that closes and reports the current group without ending the
   HTTP stream.
@@ -184,12 +187,12 @@ incarnation is an 11-digit hexadecimal millisecond timestamp). The
 incarnation is part of the identity: deleting and recreating a collection changes its incarnation. Updates acknowledged before publication
 (including deferred commits) omit it. A forced merge returns the final merged
 snapshot's id. An NDJSON URL EOF commit always returns
-`commits: {name: {commit?, replicas?, error?}}`, including for one collection.
-`replicas` appears only when requested. Each entry retains its durable token
-if a subsequent replica wait times out or is cancelled. The wait reports
-`replicas.outcome` independently of local commit success. All admitted outcomes
-are collected; a local collection commit failure sets `status: "error"` and a top-level `error`, with HTTP 200.
-Unary updates and explicit group commits keep `commit`/`replicas`.
+`commits: {name: {commit?, replicas?, bucket?, error?}}`, including for one collection.
+The wait results appear only when requested. They report their outcomes independently
+of local commit success and preserve the commit token on timeout or cancellation.
+Unary updates and explicit group commits return the same fields at the top level.
+All admitted outcomes are collected. A local collection commit failure sets
+`status: "error"` and a top-level `error`, with HTTP 200.
 
 The request's `commit` object may contain:
 
@@ -200,12 +203,16 @@ The request's `commit` object may contain:
 | `wait_for_merges` | Wait for in-flight merges before publishing. |
 | `wait_for_replicas` | Typed requirement: `{"count": N}` or `{"all": {}}`. Forces an immediate commit; see [Replication](replication.md#2-commit-and-wait-for-followers). |
 | `wait_for_replicas_timeout_ms` | Visibility wait deadline; absent = 30000, zero checks immediately. Does not undo the local commit. |
+| `wait_for_bucket` | Forces an immediate commit and waits for the bucket to serve it. Requires [bucket sync](operations.md#bucket-sync-experimental). |
+| `wait_for_bucket_timeout_ms` | Absent defaults to 30000. Zero checks existing proof without requesting publication. |
 | `max_segments` | Force the committed data down to at most this many segments before returning. `0` means no forced merge. |
+| `respect_merge_caps` | With `max_segments`: merge only within the collection's [merge caps](schema.md#merge-policy) and working-set limit, packing adjacent segments into cap-sized ones. Stops at `max_segments` or when nothing more fits, so more segments may remain; `max_segments: 1` asks for as few as the caps allow. |
 
 On the HTTP path, `?commit=true` guarantees the request is published before
 it completes: a JSON body commits immediately (`commit_within_ms` is forced
 to `0`; its other commit options still apply), and an NDJSON stream commits
-at the end of the stream.
+at the end of the stream. `?wait_for_bucket=true` also implies this commit.
+When both waits are requested, the response contains both results after each has ended.
 
 Commits are crash-safe: segments are immutable and a commit point is
 published atomically, so a crash reopens the previous commit rather than a
@@ -214,19 +221,112 @@ an explicit maintenance action, not a normal ingest setting. See
 [Operating Luxir](operations.md#visibility-policy) for choosing a commit
 interval.
 
+### Reconciling an uncertain write
+
+An update is applied before its commit runs. When the commit fails or times
+out, the update is not undone: the next successful commit publishes it, or it
+is lost if the writer fails or the node stops first. To tell which, keep the
+response's `writer_epoch` and `update_version` as a token `(e, v)` and read the
+collection's writer stats (`collections[].shards[].index`):
+
+| Field | Meaning |
+|---|---|
+| `writer_epoch` | Epoch of the current writer. A writer that opens claims a new one. |
+| `accepted_update_version` | Highest update version the writer assigned. |
+| `durable_update_version` | Every update at or below this version that succeeded is in a published commit. Commits run in update order, so a commit covers all earlier updates. |
+| `pending_update_version` | `accepted_update_version - durable_update_version`; above zero while accepted updates wait for a commit. |
+
+While `writer_epoch == e`, the update is durable once
+`durable_update_version >= v` and pending before; commit again to publish it.
+Once the epoch changed, compare nothing: a new writer restarts its versions
+from the durable state, so a later update can reuse the version of one that
+was dropped. The update is then durable if and only if its documents read back
+(by id, or by a search after the reopen). Updates dropped by a writer failure
+or reopen are not reported.
+
+With a directory that publishes in the background, "durable" means committed
+through the directory, which may still be uploading it.
+
 ## IDs, overwrites, and deletes
 
-By default, indexing a document whose `id` already exists replaces the old
-document. Replacement is whole-document replacement, not a field patch: a
-field omitted by the new version is absent from the new document.
+Indexing a document whose `id` already exists replaces the old document.
+Replacement is whole-document replacement, not a field patch: a field omitted
+by the new version is absent from the new document. An ID is used as given;
+a numeric ID is stored and returned as its canonical string, so `123` and
+`"123"` are the same document.
 
-When you know the incoming IDs are unique and do not already exist in the
-collection, set `allow_dups: true` to improve indexing performance by skipping
-ID overwrite/deduplication. This disables overwrites for that request. If
-the IDs are not in fact unique, the outcome is unspecified: some duplicates
-remain as separate documents, and others replace each other.
+What a document without an ID (absent, `null`, or `""`) does is the collection's
+[`id_mode`](schema.md#document-ids):
 
-Delete by ID with no document body:
+| `id_mode` | A document without an ID |
+|---|---|
+| `allow_missing` (default) | Is indexed without one: searchable, but not fetchable, replaceable or deletable by ID. |
+| `generate` | Gets a unique ID from the engine, returned by `return_ids`. |
+| `require` | Is rejected with a `missing_id` document error. |
+
+Generated IDs are 13-character strings (Crockford base32 of a 64-bit
+snowflake: milliseconds since 2026-01-01, the writer lifetime, a sequence).
+They sort in creation order within one writer lifetime and are unique per
+collection without any coordination service. Each writer open claims the
+collection's writer state, which numbers the lifetime, and each commit
+records the generator's clock so a reopened writer never goes back in time.
+Because a generated ID is new by construction, those documents skip the
+overwrite bookkeeping, which makes `generate` the fastest way to bulk-load
+documents that have no natural key.
+
+```http
+POST /collections/events/_schema
+
+{"id_mode":"generate"}
+```
+
+```http
+POST /collections/events/_update
+
+{"docs":[{"msg":"started"},{"msg":"stopped"}],"return_ids":true,"commit":{}}
+```
+
+```json
+{"update_version":3,"status":"ok","ids":["0E4M2Z9K8C000","0E4M2Z9K8C001"]}
+```
+
+### Get by ID
+
+Fetch documents by ID. A get runs as a search for those IDs, so it sees what
+searches see: documents become visible when committed. The response has the
+search response shape, with the documents in op `docs` in index order; an ID
+with no live document is simply absent.
+
+```http
+GET /collections/books/_doc/b1
+GET /collections/books/_doc/b1?fields=title_t,year_i
+POST /collections/books/_mget
+
+{"ids":["b1","b2"],"fields":["title_t"]}
+```
+
+`_mget` also takes `min_commit` (with `min_commit_timeout_ms`), like a search,
+to wait for a commit token returned by an update. `?format=docs` returns bare
+document lines, as for `_search`. In a path, percent-encode an ID containing
+`/` or `%` (`/_doc/a%2Fb`).
+
+### Delete by ID
+
+```http
+DELETE /collections/books/_doc/b1?commit=true
+POST /collections/books/_delete?commit=true
+
+{"ids":["b1","b2"]}
+```
+
+```json
+{"update_version":2,"status":"ok"}
+```
+
+A delete is an update with only `delete_ids`; deleting an absent ID is a
+successful no-op. It takes the same URL options as `_update` (`commit`,
+`wait_for_replicas`), and the body may carry `commit` options instead. The
+same deletes can be sent in any update request:
 
 ```http
 POST /collections/books/_update
@@ -234,9 +334,9 @@ POST /collections/books/_update
 {"delete_ids":["b1","b2"],"commit":{}}
 ```
 
-```json
-{"update_version":2,"status":"ok"}
-```
+Over gRPC, `Searcher.Get` and `Indexer.Delete` take
+[`GetRequest`](../reference/protobuf.md#message-luxir.getrequest) and
+[`DeleteRequest`](../reference/protobuf.md#message-luxir.deleterequest).
 
 ## Field mapping
 

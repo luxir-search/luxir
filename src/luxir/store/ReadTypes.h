@@ -20,8 +20,22 @@ inline constexpr size_t kReadViewAlign = 16;
 enum class PartKind : uint8_t {
   HEADER, CATALOG, CONTROL, TERM_BLOCKS, TERM_OFFSETS, TERM_TRIE, DOCS, POSITIONS, NORMS,
   DOCS_BITMAP, COLUMN, COLUMN_INDEX, POINTS, POINTS_INDEX, STORED, STORED_INDEX, VECTORS,
-  VECTOR_LISTS, ID_FILTER, VERSIONS, LIVE_DOCS
+  VECTOR_LISTS, ID_FILTER, VERSIONS, LIVE_DOCS, TERM_GUIDE,
+  OVERLAY  // a plugin segment overlay's bytes
 };
+
+// Metadata is what locates data: headers, the catalog, term routing, column and
+// block indexes, filters and version runs. Everything else is data.
+constexpr bool isMetadata(PartKind kind) noexcept {
+  switch (kind) {
+    case PartKind::HEADER: case PartKind::CATALOG: case PartKind::CONTROL: case PartKind::TERM_OFFSETS:
+    case PartKind::TERM_TRIE: case PartKind::TERM_GUIDE: case PartKind::COLUMN_INDEX: case PartKind::POINTS_INDEX:
+    case PartKind::STORED_INDEX: case PartKind::ID_FILTER: case PartKind::VERSIONS:
+      return true;
+    default:
+      return false;
+  }
+}
 
 using ReadView = std::span<const char>;
 
@@ -39,6 +53,19 @@ public:
     if (protectedLength() > std::numeric_limits<size_t>::max()) {
       throw std::out_of_range("read extent slack exceeds addressable length");
     }
+  }
+  uint64_t checkedSubrangeOffset(uint64_t relativeOffset, uint64_t length) const {
+    if (relativeOffset > bytes || length > bytes - relativeOffset) {
+      throw std::out_of_range("read range exceeds parent part");
+    }
+    return start + relativeOffset;
+  }
+  ReadExtent subrange(uint64_t relativeOffset, uint64_t length) const {
+    // Its logical end and its slack stay within the already validated parent.
+    auto child = *this;
+    child.start = checkedSubrangeOffset(relativeOffset, length);
+    child.bytes = length;
+    return child;
   }
   uint64_t fileSize() const noexcept { return fileBytes; }
   uint64_t offset() const noexcept { return start; }

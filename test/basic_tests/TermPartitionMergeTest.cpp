@@ -11,6 +11,7 @@
 #include "luxir/reader/PosEnum.h"
 #include "luxir/reader/PostingsReader.h"
 #include "luxir/reader/TermsEnum.h"
+#include "luxir/util/BackgroundGate.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/luxir_util.h"
 #include "test/SegmentTest.h"
@@ -365,17 +366,16 @@ void verifyGroupSeeks(TermsEnum& terms) {
 
 FieldSnapshot mergePair(TestIndex& left, TestIndex& right, bool partitioned,
                         int32_t& runCount, bool& hasMidFieldTail) {
-  std::array<std::shared_ptr<SegmentCore>, 2> readers = {
-      left.reader->segments()[0].segmentCoreShared(),
-      right.reader->segments()[0].segmentCoreShared()};
-  std::array<LiveDocs*, 2> liveDocs = {nullptr, nullptr};
+  std::array inputs{MergeInput{left.reader->segments()[0].segmentCoreShared()},
+                    MergeInput{right.reader->segments()[0].segmentCoreShared()}};
   RAMDir outputDir;
   PostingsWriter writer(outputDir, 900, 1, -1);
   IndexRamBudget budget;
   Schema schema;
   StoredDictionaryRegistry dictionaries;
   dictionaries.setSchema(StoredDictionaryRegistry::prepareSchema(schema));
-  SegmentMerger merger(readers, liveDocs, writer, budget,
+  MergeReservations reserves(budget);
+  SegmentMerger merger(inputs, writer, reserves,
                        partitioned ? 1 : INT64_MAX, 1, 4, schema, dictionaries);
   CapturedTermRouting captured;
   merger.merge();
@@ -385,9 +385,9 @@ FieldSnapshot mergePair(TestIndex& left, TestIndex& right, bool partitioned,
   auto& outputReader = outputReaderCore.rootReader();
   VersionRuns::Cursor outputBirths(outputReader.core().versionRuns());
   int32_t base = 0;
-  for (const auto& core : readers) {
-    VersionRuns::Cursor inputBirths(core->versionRuns());
-    int32_t count = core->rootReader().maxDoc();
+  for (const auto& input : inputs) {
+    VersionRuns::Cursor inputBirths(input.core->versionRuns());
+    int32_t count = input.core->rootReader().maxDoc();
     for (int32_t doc = 0; doc < count; doc++) EXPECT_EQ(inputBirths.birth(doc), outputBirths.birth(base + doc));
     base += count;
   }
@@ -773,6 +773,9 @@ TEST(TermPartitionMergeTest, RoutingExpansionValidatesTotals) {
 
 TEST(TermPartitionMergeTest, EmptyRangesAreOmitted) {
   if (!canHoldFourRanges()) GTEST_SKIP() << "needs >= 4 TBB workers";
+  // The listener below holds each range until all four have started, which a
+  // merge narrowed by an earlier test's search never gets to.
+  SearchActivity::resetForTests();
   auto schema = textSchema();
   TestIndex oneRange;
   std::atomic<int32_t> checkedOut = 0;
@@ -821,46 +824,68 @@ TEST(TermPartitionMergeTest, EmptyRangesAreOmitted) {
   EXPECT_FALSE(emptyTerms.nextTerm());
 }
 
-TEST(TermPartitionMergeTest, TinyBudgetStillPartitions) {
-  auto schema = textSchema();
-  IndexRamBudget budget(64);
-  TestIndex index;
-  buildSources(index, schema, true, 0, &budget);
-  const auto& info = readBodyInfo(index.reader->segments()[0]);
-  ASSERT_TRUE(info.terms());
-  ASSERT_TRUE(info.flags & FieldType::INDEX_DOCS);
-  EXPECT_GT(info.indexedTotals().numTerms, 0);
-  EXPECT_GT(info.terms()->runs.size(), 1u);
+TEST(TermPartitionMergeTest, AdmittedFieldCompletesSeriallyOrWithOneRangeLane) {
+  for (bool partition : {false, true}) {
+    auto schema = textSchema();
+    IndexRamBudget budget;
+    TestIndex index;
+    int plans = 0;
+    Signal::listen("mergeFieldLane", [](void* name, void* borrowed, void*) -> void* {
+      if (((std::string*)name)->contains('#')) { EXPECT_NE(nullptr, borrowed); }
+      return nullptr;
+    });
+    std::atomic<int> ranges = 0, swaps = 0;
+    Signal::listen("termPartitionReservation", [&](void* serial, void* completion, void*) -> void* {
+      ++plans;
+      auto spare = *(int64_t*)completion - *(int64_t*)serial;
+      EXPECT_GT(spare, 0);
+      budget.setTotalBytes(budget.reservedBytes() + spare - (partition ? 0 : 1));
+      return nullptr;
+    });
+    Signal::listen("termRangeStreamsCheckedOut", [&](void*, void*, void*) -> void* {
+      ++ranges;
+      return nullptr;
+    });
+    Signal::listen("mergeSwap", [&](void*, void*, void*) -> void* { ++swaps; return nullptr; });
+    auto cleanup = scope_guard([] {
+      Signal::unlisten("mergeFieldLane");
+      Signal::unlisten("termPartitionReservation");
+      Signal::unlisten("termRangeStreamsCheckedOut");
+      Signal::unlisten("mergeSwap");
+    });
+    buildSources(index, schema, true, 0, &budget);
+    ASSERT_EQ(1u, index.reader->segments().size());
+    EXPECT_EQ(1, plans);
+    EXPECT_EQ(1, swaps);
+    EXPECT_EQ(partition ? 4 : 0, ranges);
+    const auto& field = readBodyInfo(index.reader->segments()[0]);
+    ASSERT_TRUE(field.terms());
+    EXPECT_EQ(partition ? 4u : 1u, field.terms()->runs.size());
+  }
 }
 
-// Every range and its term-block charge must be forced through a full budget.
-// Completed ranges keep their term blocks charged until stitch, and everything
-// is released by the time the merge returns.
-TEST(TermPartitionMergeTest, PartitionsUnderOccupiedBudget) {
+TEST(TermPartitionMergeTest, StitchesWideFittedTermsInsideTheReservation) {
   auto schema = textSchema();
   TestIndex sources;
   constexpr int32_t termCount = 18'000;
   buildWideDictionarySources(sources, schema, termCount);
 
-  std::vector<std::shared_ptr<SegmentCore>> readers;
-  std::vector<LiveDocs*> liveDocs;
+  std::vector<MergeInput> inputs;
   for (auto& segment : sources.reader->segments()) {
-    readers.push_back(segment.segmentCoreShared());
-    liveDocs.push_back(nullptr);
+    inputs.push_back({segment.segmentCoreShared(), segment.liveDocsShared(), segment.segInfo.sort});
     EXPECT_TRUE(segment.postingsReader().fieldInfo("body")->segFlags & FieldSegmentFlags::MAY_HAVE_FITTED);
   }
 
-  int64_t cap = 2 * MergeCostModel::LIGHT_BYTES;
+  int64_t cap = 128 * MergeCostModel::LIGHT_BYTES;
   IndexRamBudget budget(cap);
-  [[maybe_unused]] auto blocker = budget.forceAcquire(cap);
-  ASSERT_EQ(cap, budget.reservedBytes());
+
   RAMDir outputDir;
   PostingsWriter writer(outputDir, 901, 1, -1);
   StoredDictionaryRegistry dictionaries;
   dictionaries.setSchema(StoredDictionaryRegistry::prepareSchema(*schema));
   std::atomic<int64_t> maxCharged = 0;
   Signal::listen("termRangeStreamsCheckedOut", [&](void*, void*, void*) -> void* {
-    int64_t charged = budget.reservedBytes() - cap;
+    int64_t charged = budget.reservedBytes();
     int64_t seen = maxCharged.load();
     while (charged > seen && !maxCharged.compare_exchange_weak(seen, charged)) {}
     return nullptr;
@@ -868,10 +893,15 @@ TEST(TermPartitionMergeTest, PartitionsUnderOccupiedBudget) {
   auto signalCleanup = luxir::scope_guard([]() {
     Signal::unlisten("termRangeStreamsCheckedOut");
   });
-  SegmentMerger merger(readers, liveDocs, writer, budget, 1, 1, 4, *schema, dictionaries);
-  merger.merge();
-  writer.finish();
-  EXPECT_EQ(cap, budget.reservedBytes());
+  {
+    MergeReservations reserves(budget);
+    SegmentMerger merger(inputs, writer, reserves, 1, 1, 4, *schema, dictionaries);
+    merger.merge();
+    writer.finish();
+    EXPECT_EQ(merger.outputReservation(), budget.reservedBytes());
+  }
+  EXPECT_EQ(0, budget.reservedBytes());
+  EXPECT_LE(maxCharged.load(), cap);
 
   SegmentCore outputReaderCore(outputDir, 901, 1);
   auto& outputReader = outputReaderCore.rootReader();

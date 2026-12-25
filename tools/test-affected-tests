@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+# Copyright 2020-2026 Yonik Seeley and Luxir contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Exercise affected-test selection against a temporary Git checkout."""
+
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+class AffectedTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        # The script takes its checkout from its own path.
+        tools = self.root / "tools"
+        tools.mkdir()
+        self.script = tools / "affected-tests"
+        shutil.copyfile(Path(__file__).with_name("affected-tests"), self.script)
+        self.cache_source = "src/luxir/store/cache/CacheLoad.cpp"
+        self.cache_test = "test/cache/standalone/cache_core_test.cpp"
+        self.decoded_test = "test/basic_tests/DecodedSuccessorTest.cpp"
+        self.ordinary_test = "test/basic_tests/WriterTest.cpp"
+        for name, text in ((self.cache_source, "int cacheLoad;"),
+                           (self.cache_test, "TEST_F(CacheCoreTest, Load) {}"),
+                           (self.decoded_test, "TEST(DecodedSuccessorTest, Decode) {}"),
+                           (self.ordinary_test, "TEST(WriterTest, Write) {}")):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text + "\n")
+        self.run_command("git", "init", "-q")
+        self.run_command("git", "add", ".")
+        self.run_command("git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                         "commit", "-qm", "Fixture")
+
+    def run_command(self, *args):
+        return subprocess.check_output(args, cwd=self.root, text=True).strip()
+
+    def change(self, path):
+        with (self.root / path).open("a") as stream:
+            stream.write("// changed\n")
+
+    def select(self, *args):
+        return self.run_command(sys.executable, self.script, "--base", "HEAD", *args)
+
+    @unittest.skipUnless(sys.platform == "linux", "cache_core_test is a Linux target")
+    def test_cache_implementation_without_matching_header(self):
+        self.change(self.cache_source)
+        expected = "cache_core_test --gtest_filter=CacheCoreTest.*:*/CacheCoreTest.*:CacheCoreTest/*"
+        self.assertEqual(self.select(), expected)
+        self.assertEqual(self.select("--deps"), expected)
+        self.assertEqual(self.select("--list"), self.cache_test)
+
+    def test_simd_source_selects_each_executable(self):
+        self.change(self.decoded_test)
+        targets = [line.split()[0] for line in self.select().splitlines()]
+        self.assertEqual(targets, ["decoded_successor_no_avx512_test",
+                                   "decoded_successor_scalar_test", "luxir_test"])
+        self.assertEqual(self.select("--list"), self.decoded_test)
+
+    def test_main_suite_filter_can_be_passed_directly_to_gtest(self):
+        self.change(self.ordinary_test)
+        self.assertEqual(self.select(), "WriterTest.*:*/WriterTest.*:WriterTest/*")
+
+
+if __name__ == "__main__":
+    unittest.main()

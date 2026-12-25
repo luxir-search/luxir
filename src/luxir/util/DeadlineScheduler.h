@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "luxir/util/log.h"
+#include "luxir/util/Signal.h"
 
 namespace luxir {
 
@@ -37,20 +38,22 @@ public:
     friend class DeadlineScheduler;
     std::function<void()> fn;
     Clock::time_point due = Clock::time_point::max();  // max = disarmed
-    bool registered = false;
     bool running = false;
     bool detached = false;  // terminal: arm() refuses, so an in-flight callback
                             // racing detach() cannot re-register the slot
 
   public:
-    explicit Slot(std::function<void()> fn) : fn(std::move(fn)) {}
+    explicit Slot(std::function<void()> fn) : fn(std::move(fn)) { global().attach(*this); }
+    Slot(const Slot&) = delete;
+    Slot& operator=(const Slot&) = delete;
+    ~Slot() { global().detach(*this); }
   };
 
 private:
   std::mutex mutex;
   std::condition_variable cv;
   std::vector<Slot*> slots;  // registered slots, scanned for the earliest due
-  std::thread worker;        // started on first arm
+  std::thread worker;        // started on first registration
   bool stopping = false;
 
 public:
@@ -62,32 +65,29 @@ public:
   void arm(Slot& slot, Clock::time_point due) {
     const std::lock_guard<std::mutex> lock(mutex);
     if (stopping || slot.detached) return;
-    bool changed = false;
-    if (!slot.registered) {
-      slots.push_back(&slot);
-      slot.registered = true;
-      changed = true;
-    }
     if (due < slot.due) {
       slot.due = due;
-      changed = true;
+      cv.notify_all();
     }
-    if (!worker.joinable()) worker = std::thread([this] { run(); });
-    if (changed) cv.notify_all();  // wake the worker only for a new earliest-candidate
   }
 
   void detach(Slot& slot) {
     std::unique_lock<std::mutex> lock(mutex);
+    if (slot.detached && !slot.running) return;
     slot.detached = true;
-    if (slot.registered) {
-      std::erase(slots, &slot);
-      slot.registered = false;
-    }
+    std::erase(slots, &slot);
     slot.due = Clock::time_point::max();
     cv.wait(lock, [&] { return !slot.running; });
   }
 
 private:
+  void attach(Slot& slot) {
+    Signal::emit("registerDeadlineSlot", &slot);
+    const std::lock_guard lock(mutex);
+    if (!worker.joinable()) worker = std::thread([this] { run(); });
+    slots.push_back(&slot); // Last fallible operation. The slot is still disarmed.
+  }
+
   ~DeadlineScheduler() {
     {
       const std::lock_guard<std::mutex> lock(mutex);
@@ -100,8 +100,8 @@ private:
   void run() {
     std::unique_lock<std::mutex> lock(mutex);
     while (!stopping) {
-      // Few slots (one per writer with a pending deferred commit): a scan beats
-      // heap upkeep, and re-scanning after every wait keeps arms/detaches simple.
+      // Slots register at owner setup. Re-scan after a wake since another
+      // owner can detach or tighten its deadline while the worker waits.
       Slot* next = nullptr;
       for (Slot* s : slots) {
         if (s->due != Clock::time_point::max() && (next == nullptr || s->due < next->due)) {

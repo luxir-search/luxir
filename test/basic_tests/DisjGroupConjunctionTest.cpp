@@ -60,6 +60,7 @@ public:
     GROUP_AND_TERM,
     ROUNDING_ORDER,
     ABSENT_TERM,
+    TERMS_THAT_END,
     FILTER,
     MIN_MATCH_TWO,
     PHRASE_MEMBER
@@ -111,6 +112,10 @@ public:
         break;
       case Shape::ABSENT_TERM:
         required = {termGroup(mr, {"a", "missing"}),
+                    termGroup(mr, {"c", "d"})};
+        break;
+      case Shape::TERMS_THAT_END:
+        required = {termGroup(mr, {"early", "b", "late"}),
                     termGroup(mr, {"c", "d"})};
         break;
       case Shape::FILTER:
@@ -196,6 +201,8 @@ public:
                 " keep_opaque_score_all keep_bulk_score_all"
                 " keep_opaque_score_topk keep_bulk_score_topk";
       }
+      if (doc < 300) body += " early";
+      if (doc > numDocs - 300) body += " late";
       if ((doc % 3) == 0) body += " b";
       if ((doc % 4) == 0) body += " c";
       if ((doc % 5) == 0) body += " d";
@@ -253,7 +260,7 @@ TEST_F(DisjGroupConjunctionTest, bulkAndOpaquePathsMatch) {
   assertRouting();
   for (Shape shape : {Shape::TWO_GROUPS, Shape::THREE_GROUPS,
                       Shape::GROUP_AND_TERM, Shape::ROUNDING_ORDER,
-                      Shape::ABSENT_TERM,
+                      Shape::ABSENT_TERM, Shape::TERMS_THAT_END,
                       Shape::FILTER, Shape::MIN_MATCH_TWO,
                       Shape::PHRASE_MEMBER}) {
     Run opaqueCount = run(shape, true, false);
@@ -290,7 +297,7 @@ TEST_F(DisjGroupConjunctionTest, bulkAndOpaquePathsMatch) {
 
   for (Shape shape : {Shape::TWO_GROUPS, Shape::THREE_GROUPS,
                       Shape::GROUP_AND_TERM, Shape::ROUNDING_ORDER,
-                      Shape::ABSENT_TERM, Shape::FILTER}) {
+                      Shape::ABSENT_TERM, Shape::TERMS_THAT_END, Shape::FILTER}) {
     Run opaqueTopK = run(shape, true, true, true);
     Run bulkTopK = run(shape, false, true, true);
     EXPECT_EQ(opaqueTopK.ids, bulkTopK.ids) << (int) shape;

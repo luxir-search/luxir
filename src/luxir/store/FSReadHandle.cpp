@@ -14,7 +14,7 @@ namespace luxir {
 
 std::shared_ptr<ReadIOPool> FSReadContext::pool() {
   std::lock_guard lock(mutex);
-  if (!ioPool) ioPool = std::make_shared<ReadIOPool>(4, 128);
+  if (!ioPool) ioPool = std::make_shared<ReadIOPool>(4);
   return ioPool;
 }
 
@@ -81,8 +81,13 @@ void FSReadHandle::read(ReadOp op, const PreadOptions& options) {
   bool triedBuffered = false;
   while (completed < op.length) {
     size_t count = (size_t)std::min(op.length - completed, (uint64_t)std::numeric_limits<ssize_t>::max());
+    if (op.context) op.context->requests.fetch_add(1, std::memory_order_relaxed);
     ssize_t n = ::pread(fd, op.dest + completed, count, (off_t)(op.offset + completed));
-    if (n > 0) { completed += (uint64_t)n; continue; }
+    if (n > 0) {
+      completed += (uint64_t)n;
+      if (op.context) op.context->bytes.fetch_add((uint64_t)n, std::memory_order_relaxed);
+      continue;
+    }
     if (!n) throw std::runtime_error("premature EOF in immutable read source");
     int error = errno;
     if (error == EINTR) continue;

@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include <random>
 #include <set>
 
 #include "luxir/reader/SegmentCore.h"
@@ -229,7 +230,7 @@ MetadataRunCodes readFirstBlockMetadataRunCodes(PostingsReader& reader, const De
 
   codes.docsSize = termsIS.readVint();
   codes.packedBlocks = termsIS.readVint();
-  if (FieldType::hasPositions(fieldInfo.flags)) codes.groupFrontiers = termsIS.readVint();
+  if (FieldType::hasFreqs(fieldInfo.flags)) codes.groupFrontiers = termsIS.readVint();
   codes.df = termsIS.readVint();
   if (FieldType::hasFreqs(fieldInfo.flags)) {
     codes.ttfCode = termsIS.readVint();
@@ -237,8 +238,7 @@ MetadataRunCodes readFirstBlockMetadataRunCodes(PostingsReader& reader, const De
   if (FieldType::hasPositions(fieldInfo.flags)) {
     codes.posOff = termsIS.readVint();
   }
-  if (FieldType::hasFreqs(fieldInfo.flags)
-      && FieldType::hasPositions(fieldInfo.flags)) {
+  if (FieldType::hasFreqs(fieldInfo.flags)) {
     codes.termImpact = termsIS.readVint();
   }
   codes.pulsed = termsIS.readVint();
@@ -334,7 +334,8 @@ TEST_F(TermsDictTest, ContiguousRoutingAtTrieLimit) {
   const std::array runsOnWrite{
       TermRun{0, 0, {{1, 8}, firstDocsBytes}, {}},
       TermRun{(int32_t)firstTerm, (int32_t)blocks - 1, {{1, 8 + firstDocsBytes}, 64}, {}}};
-  Terms terms{{0, 8}, dictionaryBytes, trieBytes, trieBytes - 16, runsOnWrite};
+  constexpr uint32_t guideBytes = 1u << 20;
+  Terms terms{{0, 8}, dictionaryBytes, trieBytes, trieBytes - 16, runsOnWrite, guideBytes};
   MemPool pool;
   FieldRecordHeader header{.name = PackedTerm(pool, "f"), .type = FieldType::TEXT,
                            .flags = FieldType::INDEX_DOCS, .parts = {}, .docsWithField = 64,
@@ -348,7 +349,7 @@ TEST_F(TermsDictTest, ContiguousRoutingAtTrieLimit) {
   out.close();
   std::vector<char> bytes(file.size());
   file.copyTo(bytes.data());
-  std::array<uint64_t, 2> sizes{endOfOffsets + trieBytes, 8 + firstDocsBytes + 64};
+  std::array<uint64_t, 2> sizes{endOfOffsets + trieBytes + guideBytes, 8 + firstDocsBytes + 64};
   auto field = FieldRecordCodec::decode(bytes, header.docsWithField, sizes, -1);
   EXPECT_EQ(header.docsWithField, field->docsWithField);
   EXPECT_EQ(0, field->numValues);
@@ -363,6 +364,9 @@ TEST_F(TermsDictTest, ContiguousRoutingAtTrieLimit) {
   EXPECT_EQ(endOfOffsets, field->termTrie().location.offset());
   EXPECT_EQ(endOfDictionary, field->terms()->dictionaryBlocks().end().offset());
   EXPECT_EQ(trieBytes - 16, field->terms()->trieRootOffset);
+  EXPECT_EQ(guideBytes, field->terms()->guideBytes);
+  --sizes[0];
+  EXPECT_THROW(FieldRecordCodec::decode(bytes, header.docsWithField, sizes, -1), SegmentCorruptError);
   ASSERT_TRUE(runs[1].docs);
   EXPECT_EQ(8 + firstDocsBytes, runs[1].docs.location.offset());
 }
@@ -800,7 +804,10 @@ TEST_F(TermsDictTest, StagedExactMatchesWholeAcrossBlocksAndPartialRuns) {
     if (i % 3 == 2) terms.back().docs.push_back({doc + 3, 2});
   }
   for (int32_t i = 1; i <= 256; i++) terms.back().docs.push_back({850000 + i * 3, 2});
-  for (auto flags : {FieldType::INDEX_DOCS, FieldType::INDEX_DOCS_FREQS, FieldType::INDEX_DOCS_FREQS_POSITIONS}) {
+  constexpr auto freq = FieldType::INDEX_DOCS_FREQS;
+  constexpr auto pos = FieldType::INDEX_DOCS_FREQS_POSITIONS;
+  constexpr auto omit = FieldType::OMIT_NORMS;
+  for (auto flags : {FieldType::INDEX_DOCS, freq, freq | omit, pos, pos | omit}) {
     for (int32_t blockTerms : {32, 7}) {
       SCOPED_TRACE(std::format("flags {}, block terms {}", flags, blockTerms));
       auto saved = TextWriter::setRunSplitBytesForTests(blockTerms == 7 ? 0 : UINT64_MAX);
@@ -888,7 +895,7 @@ TEST_F(TermsDictTest, StagedDescriptorsAndDecodingNeverAskStorage) {
   auto& field = *core->rootReader().fieldInfo("body_t");
   OperationReadScope reads;
   auto& scope = reads.scope;
-  ReadScopeBinding unbound(nullptr);
+  ReadFrameBinding unbound(ReadFrame::independent());
   auto checks = counters->totalChecks();
   MemPool pool;
   TermsEnum exact(pool, core->rootReader(), field, TermsEnum::Exact{});
@@ -1452,14 +1459,12 @@ TEST_F(TermsDictTest, SingleDocTermsPulseWithAnyTf) {
         EXPECT_EQ(0, start);
         EXPECT_EQ(0, end);
       }
-      if (hasPositions) {
-        std::vector<int32_t> norms;
-        std::vector<int32_t> tfs;
-        ASSERT_GT(tenum.readTermImpactFrontier(norms, tfs), 0);
-        int32_t maxTf = 0;
-        for (const RawDocSpec& doc : term.docs) maxTf = std::max(maxTf, doc.tf);
-        EXPECT_EQ(tfs.back(), maxTf);
-      }
+      std::vector<int32_t> norms;
+      std::vector<int32_t> tfs;
+      ASSERT_GT(tenum.readTermImpactFrontier(norms, tfs), 0);
+      int32_t maxTf = 0;
+      for (const RawDocSpec& doc : term.docs) maxTf = std::max(maxTf, doc.tf);
+      EXPECT_EQ(tfs.back(), maxTf);
 
       DocsPosEnum docsEnum(state);
       std::unique_ptr<PosEnum> posEnum;
@@ -1650,10 +1655,7 @@ TEST_F(TermsDictTest, PostingsShapesAcrossBlockBoundaries) {
             if (df < Postings::DOCS_BLOCK_SIZE) {
               EXPECT_EQ(blockLastDocs[(size_t) b], docs.back());
               EXPECT_EQ(groups.lastDocs[0], docs.back());
-              // With a term frontier the bound is exact.
-              if (hasPositions) {
-                EXPECT_EQ(blockMaxTf[(size_t) b], blockTf);
-              }
+              EXPECT_EQ(blockMaxTf[(size_t) b], blockTf);
             } else {
               EXPECT_EQ(blockLastDocs[(size_t) b], docs[(size_t) last]);
             }
@@ -1890,4 +1892,49 @@ TEST_F(TermsDictTest, SeeksAcrossPackedBlockOffsets) {
   int64_t sum = 0;
   next.forEachDocFreq([&](int64_t, int32_t df) { sum += df; });
   EXPECT_EQ(count, sum);
+}
+
+// An ordinal jump copies only the suffix bytes that survive. Compare every jump within a block to the terms.
+TEST_F(TermsDictTest, OrdinalJumpsMatchEveryStep) {
+  std::mt19937 random(17);
+  constexpr size_t count = 4 * Postings::TERMS_BLOCK_SIZE + 9;
+  // Terms that extend, cut back and replace long shared prefixes, up to the maximum length.
+  std::set<std::string> names;
+  std::string name = "m";
+  while (names.size() < count) {
+    if (random() % 8 == 0) name.resize(1 + random() % name.size());
+    name.resize(1 + random() % name.size() / 2 + name.size() / 2);
+    size_t grow = 1 + random() % (random() % 4 ? 5 : 60);
+    while (grow-- && name.size() < PackedTerm::MAX_LEN) name += (char)('a' + random() % 3);
+    names.insert(name);
+  }
+  std::vector<RawTermSpec> terms;
+  for (const auto& term : names) terms.push_back({term, {{(int32_t)terms.size(), 1}}});
+  RAMDir dir;
+  MemPool pool;
+  std::unique_ptr<SegmentCore> reader;
+  buildRawField(dir, pool, FieldType::INDEX_DOCS, terms, reader);
+  const auto& field = *reader->rootReader().fieldInfo("f");
+  TermsEnum walk(pool, reader->rootReader(), field);
+  auto blocks = reader->slice(field.terms()->dictionaryBlocks(), PartKind::TERM_BLOCKS);
+  auto offsets = reader->slice(field.termBlockOffsets(), PartKind::TERM_OFFSETS);
+  for (int32_t from = 0; from < (int32_t)count; from++) {
+    int32_t last = std::min((int32_t)count - 1, from | (Postings::TERMS_BLOCK_SIZE - 1));
+    for (int32_t to = from; to <= last; to++) {
+      SCOPED_TRACE(testing::Message() << from << " to " << to);
+      walk.seekOrd(from);
+      walk.seekOrd(to);
+      ASSERT_EQ(terms[(size_t)to].name, (std::string_view)walk.term());
+      TermsEnum checked(pool, reader->rootReader(), field);
+      TermsEnum::BoundedOrdinals bounds;
+      checked.seekOrdBounded(from, blocks, offsets.data(), bounds);
+      checked.seekOrdBounded(to, blocks, offsets.data(), bounds);
+      ASSERT_EQ(terms[(size_t)to].name, (std::string_view)checked.term());
+      // The jump leaves the cursor where a step can go on.
+      ASSERT_EQ(to + 1 < (int32_t)count, walk.nextTerm());
+      if (to + 1 < (int32_t)count) {
+        ASSERT_EQ(terms[(size_t)to + 1].name, (std::string_view)walk.term());
+      }
+    }
+  }
 }

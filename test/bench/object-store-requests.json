@@ -1,0 +1,21 @@
+[
+  {"name":"term-frequent","request":{"query":"body_w:common","limit":10,"fields":["id"]},"different":{"query":"body_w:alpha","limit":10,"fields":["id"]}},
+  {"name":"term-rare","request":{"query":"body_w:needle","limit":10,"fields":["id"]},"different":{"query":"body_w:pin","limit":10,"fields":["id"]}},
+  {"name":"term-absent-in-bounds","request":{"query":"body_w:neverindexed","limit":10,"fields":["id"]},"different":{"query":"body_w:notindexed","limit":10,"fields":["id"]}},
+  {"name":"phrase-frequent","request":{"query":"body_w:\"common alpha\"","limit":10,"fields":["id"]},"different":{"query":"body_w:\"alpha beta\"","limit":10,"fields":["id"]}},
+  {"name":"phrase-rare","request":{"query":"body_w:\"gamma needle\"","limit":10,"fields":["id"]},"different":{"query":"body_w:\"gamma pin\"","limit":10,"fields":["id"]}},
+  {"name":"and-2","request":{"query":"body_w:common AND body_w:alpha","limit":10,"fields":["id"]},"different":{"query":"body_w:common AND body_w:beta","limit":10,"fields":["id"]}},
+  {"name":"and-3","request":{"query":"body_w:common AND body_w:alpha AND body_w:needle","limit":10,"fields":["id"]},"different":{"query":"body_w:common AND body_w:alpha AND body_w:pin","limit":10,"fields":["id"]}},
+  {"name":"and-5","request":{"query":"body_w:common AND body_w:alpha AND body_w:beta AND body_w:gamma AND body_w:needle","limit":10,"fields":["id"]},"different":{"query":"body_w:common AND body_w:alpha AND body_w:beta AND body_w:gamma AND body_w:pin","limit":10,"fields":["id"]}},
+  {"name":"or","request":{"query":"body_w:alpha OR body_w:needle","limit":10,"fields":["id"]},"different":{"query":"body_w:alpha OR body_w:pin","limit":10,"fields":["id"]}},
+  {"name":"numeric-range-filter","request":{"query":"body_w:common","filter":["number_i:[100 TO 350]"],"limit":10,"fields":["id"]},"different":{"query":"body_w:alpha","filter":["number_i:[100 TO 350]"],"limit":10,"fields":["id"]}},
+  {"name":"string-filter","request":{"query":"body_w:common","filter":["group_s:red"],"limit":10,"fields":["id"]},"different":{"query":"body_w:alpha","filter":["group_s:red"],"limit":10,"fields":["id"]}},
+  {"name":"numeric-sort","request":{"query":"body_w:common","sort":"number_i desc","limit":10,"fields":["id"]},"different":{"query":"body_w:alpha","sort":"number_i desc","limit":10,"fields":["id"]}},
+  {"name":"string-sort","request":{"query":"body_w:common","sort":"group_s","limit":10,"fields":["id"]},"different":{"query":"body_w:alpha","sort":"group_s","limit":10,"fields":["id"]}},
+  {"name":"string-facet","request":{"query":"body_w:common","limit":0,"ops":{"g":{"field_facet":{"field":"group_s","limit":10}}}},"different":{"query":"body_w:alpha","limit":0,"ops":{"g":{"field_facet":{"field":"group_s","limit":10}}}}},
+  {"name":"numeric-range-facet","request":{"query":"body_w:common","limit":0,"ops":{"n":{"range_facet":{"field":"number_i","start":0,"end":1024,"gap":128}}}},"different":{"query":"body_w:alpha","limit":0,"ops":{"n":{"range_facet":{"field":"number_i","start":0,"end":1024,"gap":128}}}}},
+  {"name":"top-10-stored","request":{"query":"body_w:common","limit":10,"fields":["id","payload"]},"different":{"query":"body_w:alpha","limit":10,"fields":["id","payload"]}},
+  {"name":"top-10-scores-only","request":{"query":"body_w:common","limit":10,"fields":["_score_"],"get_scores":true},"different":{"query":"body_w:alpha","limit":10,"fields":["_score_"],"get_scores":true}},
+  {"name":"count-only","request":{"query":"body_w:common","limit":0,"count_limit":-1},"different":{"query":"body_w:alpha","limit":0,"count_limit":-1}},
+  {"name":"id-lookup","request":{"query":"id:doc0001","limit":1,"fields":["id","payload"]},"different":{"query":"id:doc0750","limit":1,"fields":["id","payload"]}}
+]

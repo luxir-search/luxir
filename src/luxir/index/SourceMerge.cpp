@@ -10,7 +10,9 @@
 #include <functional>
 #include <stdexcept>
 
+#include "IndexSortEligibility.h"
 #include "SourceWriter.h"
+#include "luxir/reader/SourceReader.h"
 #include "luxir/store/OperationReadScope.h"
 #include "luxir/util/log.h"
 
@@ -41,7 +43,9 @@ public:
          SourceRelocation& relocation)
       : settings(settings), inputs(inputs), docMap(docMap), relocation(relocation) {}
 
-  SourceMergeResult run() {
+  SourceMergeResult run(size_t maxPieces) {
+    pieces.reserve(maxPieces);
+    result.map.runs.reserve(maxPieces);
     collect();
     if (pieces.empty()) return std::move(result);
     decide();
@@ -70,17 +74,15 @@ private:
   }
 
   void collect() {
-    if (docMap.size() != inputs.size()) throw std::logic_error("source merge needs one doc mapping per input");
     for (size_t i = 0; i < inputs.size(); i++) {
       const SourceMap* map = inputs[i];
       if (!map) continue;
-      const SourceDocMapping& mapping = docMap[i];
       for (const auto& run : map->runs) {
         uint32_t file = fileIndex(map->files[run.file]);
         size_t open = SIZE_MAX;  // the piece the previous doc extended
         int32_t runEnd = run.docStart + run.count;
         for (int32_t doc = run.docStart; doc < runEnd; doc++) {
-          int32_t mapped = mapping(doc);
+          int32_t mapped = docMap(i, doc);
           if (mapped < 0) {
             open = SIZE_MAX;
             continue;
@@ -162,6 +164,13 @@ private:
   }
 };
 
+// Whether a merge reads `input` by range, as SourceReader does: only where
+// pins are not free (remote or cached storage) and the file is larger than its
+// index reads.  A directly mapped file is read whole, which costs nothing.
+bool mergeReadsByRange(InputFile& input) {
+  return SourceReader::readsByRange(input) && !ReadPart::wholeFile(input, PartKind::STORED).directlyMapped();
+}
+
 // Relocation over source-format files.
 class FormatRelocation final : public SourceRelocation {
 public:
@@ -180,8 +189,14 @@ public:
         LOG_WARN("source file {} has no block for ordinal {}", file.name, ord);
         return false;
       }
-      if (!verifiedBlock(file, *reader, (size_t)block)) {
-        LOG_WARN("source block {} of {} is damaged", block, file.name);
+      std::optional<OperationReadScope> pins;  // the block, when the file is read by range
+      try {
+        if (!verifiedBlock(file, *reader, (size_t)block, pins)) {
+          LOG_WARN("source block {} of {} is damaged", block, file.name);
+          return false;
+        }
+      } catch (const std::exception& e) {
+        LOG_WARN("source block {} of {} could not be read: {}", block, file.name, e.what());
         return false;
       }
       const auto& ref = reader->blocks()[(size_t)block];
@@ -202,8 +217,15 @@ public:
       const auto& ref = reader->blocks()[(size_t)block];
       uint32_t blockEnd = ref.firstOrdinal + ref.nDocs;
       uint32_t stop = std::min(end, blockEnd);
-      // verify() checked every block a copy reads; its checksum is not computed again.
-      const auto* raw = verifiedBlock(file, *reader, (size_t)block);
+      // verify() checked every block a copy reads. In a file read whole its
+      // checksum is not computed again; a file read by range pins the block
+      // again, and verifies it again, holding only that block.
+      std::optional<OperationReadScope> pins;
+      // A failed read is an input read failure, which the writer may retry; it
+      // says nothing against the block.
+      const auto* raw = inspectMergeRead(MergeReadOrigin::INPUT, [&] {
+        return verifiedBlock(file, *reader, (size_t)block, pins);
+      });
       // A full block compressed as the output would be is copied as it is; a
       // partial one (a flush's last block), or one in another codec or
       // dictionary, is repacked record by record so that small blocks fold
@@ -235,10 +257,12 @@ public:
 private:
   struct OpenFile {
     std::shared_ptr<InputFile> input;
-    std::unique_ptr<OperationReadScope> pins;  // the whole file, while `reader` views it
+    std::unique_ptr<OperationReadScope> pins;  // the whole file, while `reader` views it; none when read by range
     std::optional<source::FileReader> reader;
-    // Blocks whose checksum has passed, by index; the payloads point into `input`.
+    // Blocks whose checksum has passed, by index; the payloads point into `pins`.
+    // A file read by range remembers none: it keeps no bytes between blocks.
     boost::unordered_flat_map<size_t, source::FileReader::RawBlock> verified;
+    source::FileReader::RawBlock lastRaw;  // read by range: the block verifiedBlock() returned last
   };
 
   Directory& dir;
@@ -269,11 +293,21 @@ private:
         if (!entry.input) {
           LOG_WARN("source file {} is missing", file.name);
         } else {
+          // As SourceReader reads it: a file whose pins are not free by range,
+          // so a merge holds the block it copies, not the file. A footer that
+          // does not verify falls back to a whole read.
           std::string error;
-          entry.pins = std::make_unique<OperationReadScope>();
-          auto view = entry.pins->scope.pin(ReadPart::wholeFile(*entry.input, PartKind::STORED).whole());
-          entry.reader = source::FileReader::open(std::string_view(view.data(), view.size()), &error);
-          if (!entry.reader) LOG_WARN("source file {} is unreadable: {}", file.name, error);
+          if (mergeReadsByRange(*entry.input)) {
+            OperationReadScope index;
+            entry.reader = SourceReader::openByRange(*entry.input, index.scope, &error);
+            if (!entry.reader) LOG_WARN("source file {} is read whole: {}", file.name, error);
+          }
+          if (!entry.reader) {
+            entry.pins = std::make_unique<OperationReadScope>();
+            auto view = entry.pins->scope.pin(ReadPart::wholeFile(*entry.input, PartKind::STORED).whole());
+            entry.reader = source::FileReader::open(std::string_view(view.data(), view.size()), &error);
+            if (!entry.reader) LOG_WARN("source file {} is unreadable: {}", file.name, error);
+          }
         }
       } catch (const std::exception& e) {
         LOG_WARN("source file {} could not be opened: {}", file.name, e.what());
@@ -282,14 +316,25 @@ private:
     return entry.reader ? &*entry.reader : nullptr;
   }
 
-  // Block `block` of an open file, verified once and remembered; null if damaged.
+  // Block `block` of an open file, verified; null if damaged. Throws if a
+  // by-range read of it fails.
+  // A file read whole verifies a block once and remembers it. A file read by
+  // range pins the block in `pins`, which the payload views until the next
+  // call for this file or until `pins` is released, and verifies it each time.
   const source::FileReader::RawBlock* verifiedBlock(const SourceFileRef& file, const source::FileReader& reader,
-                                                    size_t block) {
-    auto& verified = opened.find(file.name)->second.verified;
-    if (auto it = verified.find(block); it != verified.end()) return &it->second;
+                                                    size_t block, std::optional<OperationReadScope>& pins) {
+    auto& entry = opened.find(file.name)->second;
+    if (reader.indexOnly()) {
+      auto [offset, length] = reader.blockExtent(block);
+      pins.emplace();
+      auto view = pins->scope.pin(ReadPart(*entry.input, offset, length, PartKind::STORED).whole());
+      if (!reader.rawBlock(block, std::string_view(view.data(), view.size()), entry.lastRaw)) return nullptr;
+      return &entry.lastRaw;
+    }
+    if (auto it = entry.verified.find(block); it != entry.verified.end()) return &it->second;
     source::FileReader::RawBlock raw;
     if (!reader.rawBlock(block, raw)) return nullptr;
-    return &verified.emplace(block, raw).first->second;
+    return &entry.verified.emplace(block, raw).first->second;
   }
 
   bool full(const source::FileReader::RawBlock& raw) const {
@@ -310,9 +355,24 @@ private:
 
 }  // namespace
 
+// The normalization copy coexists with the pieces and the output runs. At
+// serialization only the output table, wire image and output buffer remain.
+int64_t sourceMapWorkspace(size_t maxPieces, std::span<const SourceMap* const> inputs) {
+  int64_t names = 64, refs = 1; // include the one possible relocation file
+  for (auto* input : inputs) if (input) {
+    refs += input->files.size();
+    for (const auto& file : input->files) names += file.name.size() + 1;
+  }
+  int64_t runs = (int64_t)maxPieces * sizeof(SourceRun);
+  int64_t wire = 32 + 16 * refs + names + runs;
+  int64_t fileTables = refs * (2 * sizeof(FileUse) + 2 * sizeof(SourceFileRef) + 128) + 6 * names;
+  return fileTables + std::max<int64_t>((int64_t)maxPieces * sizeof(Piece) + 2 * runs,
+      runs + wire + 1 + std::clamp<int64_t>(2 * wire, 1024, File::NORMAL_WRITE_BUFFER));
+}
+
 SourceMergeResult mergeSources(const SourceSettings& settings, std::span<const SourceMap* const> inputs,
-                               SourceDocMap docMap, SourceRelocation& relocation) {
-  return Layout(settings, inputs, docMap, relocation).run();
+                               SourceDocMap docMap, SourceRelocation& relocation, size_t maxPieces) {
+  return Layout(settings, inputs, docMap, relocation).run(maxPieces);
 }
 
 std::unique_ptr<SourceRelocation> sourceFormatRelocation(
@@ -339,7 +399,7 @@ std::string trainSourceDictionary(Directory& dir, const SourceSettings& settings
   if (fileBytes * 4 < budget) return {};
   struct Open {
     std::shared_ptr<InputFile> input;
-    std::unique_ptr<OperationReadScope> pins;  // the whole file, while `reader` views it
+    std::unique_ptr<OperationReadScope> pins;  // the whole file, while `reader` views it; none when read by range
     source::FileReader reader;
   };
   std::vector<Open> files;
@@ -348,9 +408,19 @@ std::string trainSourceDictionary(Directory& dir, const SourceSettings& settings
     try {
       auto input = dir.openFile(name, {.size = bytes});
       if (!input) continue;
-      auto pins = std::make_unique<OperationReadScope>();
-      auto view = pins->scope.pin(ReadPart::wholeFile(*input, PartKind::STORED).whole());
-      auto reader = source::FileReader::open(std::string_view(view.data(), view.size()));
+      // A file whose pins are not free is read by range: its index now, then
+      // only the blocks sampled.
+      std::unique_ptr<OperationReadScope> pins;
+      std::optional<source::FileReader> reader;
+      if (mergeReadsByRange(*input)) {
+        OperationReadScope index;
+        reader = SourceReader::openByRange(*input, index.scope, nullptr);
+      }
+      if (!reader) {
+        pins = std::make_unique<OperationReadScope>();
+        auto view = pins->scope.pin(ReadPart::wholeFile(*input, PartKind::STORED).whole());
+        reader = source::FileReader::open(std::string_view(view.data(), view.size()));
+      }
       if (!reader) continue;
       blocks += reader->blocks().size();
       files.push_back({std::move(input), std::move(pins), std::move(*reader)});
@@ -376,7 +446,20 @@ std::string trainSourceDictionary(Directory& dir, const SourceSettings& settings
           block -= file.reader.blocks().size();
           continue;
         }
-        if (file.reader.readBlock((size_t)block, codecs, decoded)) {
+        bool read = false;
+        if (file.reader.indexOnly()) {
+          try {
+            auto [offset, length] = file.reader.blockExtent((size_t)block);
+            OperationReadScope pins;
+            auto view = pins.scope.pin(ReadPart(*file.input, offset, length, PartKind::STORED).whole());
+            read = file.reader.readBlock((size_t)block, std::string_view(view.data(), view.size()), codecs, decoded);
+          } catch (const std::exception& e) {
+            LOG_WARN("source block {} could not be read for dictionary training: {}", block, e.what());
+          }
+        } else {
+          read = file.reader.readBlock((size_t)block, codecs, decoded);
+        }
+        if (read) {
           for (uint32_t i = 0; i < decoded.nDocs && samples.size() < budget; i++) {
             auto record = decoded.record(i);
             if (record.body.empty()) continue;

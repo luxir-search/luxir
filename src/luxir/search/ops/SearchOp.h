@@ -5,7 +5,9 @@
 #include "luxir/search/HitDecorator.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <memory>
 #include <cstdlib>
 #include <limits>
 #include <new>
@@ -19,6 +21,9 @@
 
 #include <boost/unordered/unordered_flat_map.hpp>
 
+#include "luxir/reader/IntColReader.h"
+#include "luxir/reader/PointsReader.h"
+#include "luxir/reader/SharedPartRound.h"
 #include "luxir/search/DocSet.h"
 #include "luxir/search/DomainVariantPlan.h"
 #include "luxir/search/RowRelation.h"
@@ -30,8 +35,127 @@
 
 namespace luxir {
 class DocSet;
+class TopDocsReq;
+struct ExtraColumn;
 struct FacetChildContext;
 class FacetChildExecutor;
+
+// The raw values of the bare numeric columns that inline calculators read for
+// one batch of documents. Each column is decoded once per batch, on its first
+// read, and every calculator and producer that reads it shares that decode:
+// sibling metrics over one column cost one column read, not one each.
+class InlineColumnBatch {
+public:
+  static constexpr size_t MAX_DOCS = 256;
+  struct Column {
+    std::string_view name;
+    FieldType::Type type = FieldType::NONE;
+    uint64_t generation = 0;
+    // The batch docs with a value: their positions in the batch, their keys
+    // (for a keyed batch) and their raw values. When every batch doc has a
+    // value (dense), positions and keys are left unset: position j is j and
+    // the keys are the batch's own.
+    uint32_t size = 0;
+    bool dense = false;
+    std::array<uint16_t, MAX_DOCS> positions;
+    std::array<int64_t, MAX_DOCS> keys;
+    std::array<int64_t, MAX_DOCS> raw;
+
+    size_t position(uint32_t j) const { return dense ? j : positions[j]; }
+  };
+
+private:
+  std::vector<std::unique_ptr<Column>> columns;
+  std::span<const int64_t> batchKeys;
+  std::span<const int32_t> batchDocs;
+  uint64_t generation = 0;
+
+  // Out of line: one copy of the decode loop for every caller.
+  LUXIR_NOINLINE void decode(Column& column, IntColReader::BulkIterator* iterator,
+                             const IntColReader* reader) {
+    const int32_t* docs = batchDocs.data();
+    size_t n = batchDocs.size();
+    bool contiguous = n != 0 && reader != nullptr && reader->leafBounded();
+    for (size_t i = 1; contiguous && i < n; i++) contiguous = docs[i] == docs[0] + (int32_t)i;
+    if (contiguous) {
+      // Consecutive docs of a column with one value per doc (value rank is
+      // doc): decode whole frames instead of stepping the iterator.
+      int64_t frame[NumColumnFormat::BULK_SIZE];
+      int64_t* raw = column.raw.data();
+      int64_t rank = docs[0];
+      int64_t end = rank + (int64_t)n;
+      while (rank < end) {
+        uint32_t count = 0;
+        int64_t first = reader->decodeValueSubBlock(rank, frame, count);
+        int64_t stop = std::min(end, first + (int64_t)count);
+        std::copy(frame + (rank - first), frame + (stop - first), raw + (rank - docs[0]));
+        rank = stop;
+      }
+      column.size = (uint32_t)n;
+      column.dense = true;
+      return;
+    }
+    // Staged in locals: stores into the column could alias the iterator.
+    uint16_t positions[MAX_DOCS];
+    int64_t raw[MAX_DOCS];
+    uint32_t size = 0;
+    if (iterator != nullptr) {
+      IntColReader::BulkIterator& values = *iterator;
+      for (size_t i = 0; i < n; i++) {
+        int32_t doc = docs[i];
+        if (values.docId() < doc) values.advance(doc);
+        if (values.docId() == doc) {
+          positions[size] = (uint16_t)i;
+          raw[size++] = values.value();
+        }
+      }
+    }
+    column.size = size;
+    column.dense = size == n;
+    std::copy(raw, raw + size, column.raw.begin());
+    if (column.dense) return;
+    std::copy(positions, positions + size, column.positions.begin());
+    if (!batchKeys.empty()) {
+      for (uint32_t j = 0; j < size; j++) column.keys[j] = batchKeys[positions[j]];
+    }
+  }
+
+public:
+  // A batch of docs (in doc order) and, for a keyed batch, their keys.
+  void start(std::span<const int64_t> keys, std::span<const int32_t> docs) {
+    assert(docs.size() <= MAX_DOCS);
+    assert(keys.empty() || keys.size() == docs.size());
+    batchKeys = keys;
+    batchDocs = docs;
+    generation++;
+  }
+
+  std::span<const int32_t> docs() const { return batchDocs; }
+
+  // The batch's values of a column, read through `reader` and `iterator`
+  // (null when the segment lacks the column) by the first request for it in
+  // this batch.
+  const Column& read(std::string_view name, FieldType::Type type,
+                     const IntColReader* reader, IntColReader::BulkIterator* iterator) {
+    Column* column = nullptr;
+    for (auto& candidate : columns) {
+      if (candidate->name == name && candidate->type == type) {
+        column = candidate.get();
+        break;
+      }
+    }
+    if (column == nullptr) {
+      column = columns.emplace_back(std::make_unique<Column>()).get();
+      column->name = name;
+      column->type = type;
+    }
+    if (column->generation != generation) {
+      decode(*column, iterator, reader);
+      column->generation = generation;
+    }
+    return *column;
+  }
+};
 
 // --- Request-side (non-owning) proto message views ---
 // Sub-messages of the request proto (ReqProto = SearchRequest<non_owning_traits>),
@@ -60,6 +184,40 @@ inline uint64_t fanoutDomainUnits(IndexReader::Segment& segment, const DomainHan
   DocSet* docs = domain.get();
   int32_t card = docs ? docs->cachedCard() : segment.maxDoc();
   return (uint64_t)(card >= 0 ? card : segment.numLive());
+}
+
+// Reads the numeric columns that execution reads whole in each segment (a
+// field sort's keys, a numeric facet's values) in one round over the segments
+// with a domain, so that the per-segment readers find them held instead of
+// waiting on them one after another. Skipped under a request pin limit, where
+// holding every segment's columns at once could refuse a read that would fit
+// on its own. Best effort: a reader still reads and reports on demand.
+inline void readColumnsAhead(SearchRequest& req, IndexReader& reader,
+    std::span<const IndexReader::FieldSegments> fields, std::span<const DomainHandle> domains) {
+  if (fields.empty() || !reader.hasCachedBaseImages() || req.hasReadPinLimit()) return;
+  auto* scope = currentReadScope();
+  if (!scope) return;
+  try {
+    SharedPartRound round(*scope);
+    for (size_t i = 0; i < domains.size(); i++) {
+      auto& segment = reader.segments()[i];
+      if (fanoutDomainUnits(segment, domains[i]) == 0) continue;
+      auto& core = segment.postingsReader().core();
+      for (const auto& field : fields) {
+        const auto* info = field.at(i);
+        const auto* column = info ? info->numberColumn() : nullptr;
+        if (!column) continue;
+        if (info->docsWithField != segment.maxDoc()) round.add(core, info->docsBitmap(), PartKind::DOCS_BITMAP);
+        round.add(core, column->blocks(), PartKind::COLUMN);
+        round.add(core, column->index(), PartKind::COLUMN_INDEX);
+        if (auto ranks = info->endValueRanks()) round.add(core, ranks, PartKind::COLUMN_INDEX);
+      }
+    }
+    round.finish();
+  } catch (const RequestInterrupted&) {
+    throw;
+  } catch (...) {
+  }
 }
 
 struct CollectionRequirements {
@@ -155,6 +313,33 @@ public:
   void materialize();
 };
 
+// How a parallel facet bucket executor (FacetBucketBlockExecutor) may feed
+// result-stage bucket bindings, or call a parent's bucket domain producer.
+// The flags combine with &: a block runs the route every child and the
+// producer allow.
+enum class FacetBucketConcurrency : uint8_t {
+  // One binding at a time, segments in order.
+  SERIAL = 0,
+  // A binding may be fed distinct segments from concurrent tasks, one binding
+  // of the op per segment at a time (the top-level calcAll contract), and
+  // its merged result does not depend on which task fed which segment. A
+  // producer may be called for distinct segments at once.
+  SEGMENTS = 1,
+  // Distinct bindings of the op may run on the same segment at once, each
+  // fed its segments in order by one task. A producer may be called for
+  // disjoint buckets of the same segment at once.
+  BUCKETS = 2,
+  ANY = 3
+};
+
+constexpr FacetBucketConcurrency operator&(FacetBucketConcurrency a, FacetBucketConcurrency b) {
+  return (FacetBucketConcurrency)((uint8_t)a & (uint8_t)b);
+}
+
+constexpr bool allows(FacetBucketConcurrency set, FacetBucketConcurrency flag) {
+  return (set & flag) == flag && flag != FacetBucketConcurrency::SERIAL;
+}
+
 struct InputDomainPlan {
 private:
   // Request arena that owns the execution context.
@@ -177,7 +362,10 @@ class SearchOp {
   std::vector<uint32_t> segmentStateRetentions;
 
 public:
-  std::vector<std::shared_ptr<HitDecorator>> decorators;
+  std::vector<HitDecoratorPlan> decorators;
+  // Operations run per emitted row (row_ops), and their result columns.
+  std::vector<TopDocsReq*> rowOps;
+  std::vector<ExtraColumn> rowColumns();
   SearchRequest& req;
   const std::shared_ptr<IndexReader>& view;
   std::string_view name;
@@ -218,8 +406,10 @@ public:
     }
   }
 
-  // Bucket blocks execute synchronously. Segment tasks otherwise own distinct
-  // slots; a retained ancestor also covers Fusion sources and nested children.
+  // Segment tasks own distinct slots. A parallel bucket block changes a
+  // segment's slot only from the coordinator around its fan-out, or from the
+  // one task that feeds that segment. A retained ancestor also covers Fusion
+  // sources and nested children.
   bool segmentStateRetained(IndexReader::Segment& segment) const noexcept {
     for (auto* owner = this; owner != nullptr; owner = owner->parent) {
       if (owner->segmentStateRetentions[(size_t)segment.ord] != 0) return true;
@@ -256,6 +446,13 @@ public:
     }
   };
 
+  // A segment domain that is exactly the documents with a value of a numeric
+  // column in [values.lo, values.hi], known without materializing them.
+  struct ColumnRange {
+    std::string_view field;
+    PointsReader::ValueRange values;
+  };
+
   class Calculator;
   class InlineCalculator;
   virtual Calculator* createCalculator(
@@ -274,6 +471,12 @@ public:
   // (InlineCalculator::updateKeyedBatch) from bare column reads alone, so a
   // low-cardinality facet can fold it into its single ord pass.
   virtual bool inlinesAsColumnBatch() const { return false; }
+
+  // Whether this op's inline calculator takes keyed batches in the segments
+  // whose columns hold one value per document, and folds per document in the
+  // others, with a result that does not depend on the order segments merge
+  // in: a count pass may fold the op without knowing what the segments hold.
+  virtual bool inlinesAsSegmentColumnBatch() const { return false; }
 
   // Packed state size belongs to the resolved plan, so scheduling can budget
   // inline buckets without constructing their runtime calculators.
@@ -300,6 +503,25 @@ public:
     return std::ranges::any_of(subOps, [](const auto& entry) {
       return entry.second->facetBucketSharesSegmentState();
     });
+  }
+
+  // How bindings of this op tolerate parallel result-stage delivery. SERIAL
+  // is the safe default. An op with result children of its own runs nested
+  // bindings over every segment when a binding completes, so it stays
+  // SERIAL; so does one that gathers complete inputs. SEGMENTS needs the
+  // op's shared state (query weights, multiterm expansions, filter uses) to
+  // be safe for distinct segments at once, as at the top level, and a merge
+  // that is exact in any order. BUCKETS needs bindings to touch only their
+  // own state and immutable op state on a segment another binding reads.
+  virtual FacetBucketConcurrency facetBucketConcurrency() const {
+    return FacetBucketConcurrency::SERIAL;
+  }
+
+  // Whether a binding completes from its own segment feeds alone: no result
+  // children, no gathered complete input, no structural scope.
+  bool facetBucketSegmentLocal() const {
+    return subOps.empty() && bucketDomain == nullptr && !needsStructuralScope
+        && !needsCompleteBucketInput();
   }
 
   // A descendant that gathers segment inputs may ask for earlier structural
@@ -550,6 +772,22 @@ public:
     virtual void calc(FanoutScope* tg, int32_t segnum,
                       DomainHandle domain) = 0;
 
+    // Whether calcColumnRange may deliver this segment in place of calc: the
+    // calculator answers from the column's index what the domain's documents
+    // would give, and each of them holds one value of the column. Asked only
+    // when the segment has no deleted documents.
+    virtual bool takesColumnRange(int32_t segnum, const ColumnRange& range) {
+      unused(segnum);
+      unused(range);
+      return false;
+    }
+    virtual void calcColumnRange(int32_t segnum, const ColumnRange& range) {
+      unused(segnum);
+      unused(range);
+      assert(false);
+      std::unreachable();
+    }
+
     // Extra cost, in documents, for a share's private accumulator and merge.
     virtual uint64_t fanoutStealUnits(int32_t segnum, uint64_t docs) { return 0; }
 
@@ -560,6 +798,10 @@ public:
     //
     // The span storage is borrowed only for this call. Async work copies the
     // individual handles, never the span.
+    // The numeric column this calculator reads whole in each segment with a
+    // domain (readColumnsAhead), or an empty field.
+    virtual IndexReader::FieldSegments wholeColumn() { return {}; }
+
     virtual void calcAll(FanoutScope* tg,
                          std::span<const DomainHandle> domains) {
       assert(structural == nullptr || !structural->hasBucket() || tg == nullptr);
@@ -567,6 +809,9 @@ public:
       if (domains.empty()) {
         calc(tg, -1, {});
         return;
+      }
+      if (auto column = wholeColumn(); column.exists()) {
+        readColumnsAhead(op.req, *op.view, {&column, 1}, domains);
       }
       // Index-order children let the caller probe the last, typically smaller
       // segment first, leaving larger segments available for front shares.
@@ -602,20 +847,36 @@ public:
     virtual void rewind() {}
     virtual void insert(void* entry, int32_t docid) = 0;
     virtual void update(void* entry, int32_t docid) = 0;
-    // Keyed batches: the caller holds one entry per key in a dense array,
-    // `states` pointing at key 0's state for this calculator and `stride`
-    // apart. It initializes a key's state (initEntry) before its first batch;
-    // updateKeyedBatch then adds docs[i] to key keys[i] for every i, in doc
-    // order, exactly as update() per document would.
+    // Keyed batches: the caller initializes a key's state (initEntry) before
+    // its first batch; each update then adds the batch's docs
+    // (columns.docs(), at most InlineColumnBatch::MAX_DOCS, in doc order) to
+    // their states exactly as update() per document would, reading column
+    // values through `columns`.
     virtual bool acceptsKeyedBatches() const { return false; }
     virtual void initEntry(void* entry) { unused(entry); }
+    // A dense table: one entry per key, `states` pointing at key 0's state
+    // for this calculator and `stride` apart; docs[i] goes to keys[i].
     virtual void updateKeyedBatch(char* states, size_t stride,
                                   std::span<const int64_t> keys,
-                                  std::span<const int32_t> docs) {
+                                  InlineColumnBatch& columns) {
       unused(states);
       unused(stride);
       unused(keys);
-      unused(docs);
+      unused(columns);
+      assert(false);
+    }
+    // docs[i] goes to the state at entries[i] + offset.
+    virtual void updateEntryBatch(std::span<char* const> entries, size_t offset,
+                                  InlineColumnBatch& columns) {
+      unused(entries);
+      unused(offset);
+      unused(columns);
+      assert(false);
+    }
+    // Every doc goes to the one state at `entry`.
+    virtual void updateRun(char* entry, InlineColumnBatch& columns) {
+      unused(entry);
+      unused(columns);
       assert(false);
     }
     virtual void merge(void* target, void* from) = 0;
@@ -623,6 +884,9 @@ public:
     virtual void mergeNew(void* target, void* from) = 0;
     virtual void beginFinalize(size_t entries) = 0;
     virtual void finalize(void* entry, int64_t count) = 0;
+    // Finalizes the next slot as a bucket no document reached: the value
+    // fillResult writes for a null entry.
+    virtual void finalizeEmpty() = 0;
     virtual int compare(size_t a, size_t b) = 0;
     virtual bool isMissing(size_t entry) {
       unused(entry);
@@ -676,6 +940,8 @@ class KeyedAggregateTable {
   std::vector<uint32_t> calcEntryBytes;
   MemPool entryPool;
   BigVector<char> denseEntries;
+  // The column reads of the current keyed batch, shared by every calculator.
+  InlineColumnBatch columns;
   std::span<SearchOp::InlineCalculator*> calcs;
   RequestMemTracker* tracker = nullptr;
   InlineFacetEntryStats* stats = nullptr;
@@ -770,8 +1036,7 @@ class KeyedAggregateTable {
     if constexpr (std::is_same_v<Key, int64_t>) if (rep == Rep::DENSE) {
       assert(key >= 0 && key < keySpaceSize);
       char* entry = denseEntryForIndex((size_t)key);
-      // Zero count is the absence sentinel. Inline mincount=0 deliberately
-      // remains touched-only; untouched keys are not synthesized.
+      // Zero count is the absence sentinel: untouched keys have no entry.
       return loadUnaligned<int64_t>(entry) == 0 ? nullptr : entry;
     }
     auto iter = sparseEntries.find(key);
@@ -960,22 +1225,20 @@ public:
     }
   }
 
-  // Whether addKeyedBatch applies: a dense table whose calculators all take
-  // keyed batches.
+  // Whether addKeyedBatch and addRun apply: an initialized table whose
+  // calculators all take keyed batches.
   bool acceptsKeyedBatches() const {
     if constexpr (!std::is_same_v<Key, int64_t> || Payload::BYTES != 0) {
       return false;
     } else {
-      return rep == Rep::DENSE && !disableKeyedInlineBatchesForTests
+      return rep != Rep::UNINITIALIZED && !disableKeyedInlineBatchesForTests
           && std::ranges::all_of(calcs, [](auto* calc) {
                return calc->acceptsKeyedBatches();
              });
     }
   }
 
-  LUXIR_NOINLINE void firstKeyedTouch(int64_t key, char* entry) {
-    ensureTouchedCapacity();
-    touchedKeys.push_back(key);
+  void initCalcStates(char* entry) {
     char* ptr = entry + HEADER_BYTES;
     for (size_t c = 0; c < calcs.size(); c++) {
       calcs[c]->initEntry(ptr);
@@ -983,39 +1246,119 @@ public:
     }
   }
 
-  // add(keys[i], docs[i]) for every i, in doc order: entry counts first,
-  // then one keyed batch per calculator instead of a call per document.
-  void addKeyedBatch(std::span<const int64_t> keys,
-                     std::span<const int32_t> docs) {
+  LUXIR_NOINLINE void firstKeyedTouch(int64_t key, char* entry) {
+    ensureTouchedCapacity();
+    touchedKeys.push_back(key);
+    initCalcStates(entry);
+  }
+
+  // The entry of `key` for a keyed batch, created with initialized calculator
+  // states and a zero count when absent.
+  char* keyedEntry(int64_t key) {
+    if (rep == Rep::DENSE) {
+      assert(key >= 0 && key < keySpaceSize);
+      char* entry = denseEntryForIndex((size_t)key);
+      if (loadUnaligned<int64_t>(entry) == 0) firstKeyedTouch(key, entry);
+      return entry;
+    }
+    auto found = sparseEntries.find(key);
+    if (found != sparseEntries.end()) return found->second;
+    char* entry = sparseFirstTouch(key);
+    storeUnaligned<int64_t>(entry, 0);
+    initCalcStates(entry);
+    return entry;
+  }
+
+  // add(keys[i], docs[i]) for every i, in doc order (at most
+  // InlineColumnBatch::MAX_DOCS): entry counts first, then one batch per
+  // calculator instead of a call per document, every column it reads decoded
+  // once for all of them. A caller that knows where the runs of equal keys
+  // end passes `runEnds`, the last of them keys.size().
+  void addKeyedBatch(std::span<const int64_t> keys, std::span<const int32_t> docs,
+                     std::span<const uint16_t> runEnds = {}) {
     assert(acceptsKeyedBatches());
     assert(keys.size() == docs.size());
-    // Locals, not members: the unaligned entry stores below may alias any
-    // member, which would otherwise be reloaded for every document.
-    char* base = denseEntries.data();
-    size_t entryStride = stride;
-    // One update per run of equal keys when runs are long, else one per
-    // document (a run-detection branch mispredicts on interleaved keys).
+    columns.start(keys, docs);
+    if (rep == Rep::SPARSE) {
+      addSparseBatch(keys);
+    } else {
+      // Locals, not members: the unaligned entry stores below may alias any
+      // member, which would otherwise be reloaded for every document.
+      char* base = denseEntries.data();
+      size_t entryStride = stride;
+      // One update per run of equal keys when runs are long, else one per
+      // document (a run-detection branch mispredicts on interleaved keys).
+      size_t n = keys.size();
+      size_t changes = 0;
+      if (runEnds.empty()) {
+        for (size_t i = 1; i < n; i++) changes += keys[i] != keys[i - 1];
+      }
+      bool runs = 4 * changes < n;
+      auto countDocs = [&](int64_t key, size_t added) LUXIR_INLINE {
+        assert(key >= 0 && key < keySpaceSize);
+        char* entry = base + (size_t)key * entryStride;
+        int64_t count = loadUnaligned<int64_t>(entry);
+        if (count == 0) [[unlikely]] firstKeyedTouch(key, entry);
+        storeUnaligned<int64_t>(entry, count + (int64_t)added);
+      };
+      size_t i = 0;
+      for (uint16_t end : runEnds) {
+        countDocs(keys[i], end - i);
+        i = end;
+      }
+      while (i < n) {
+        int64_t key = keys[i];
+        size_t j = i + 1;
+        if (runs) {
+          while (j < n && keys[j] == key) j++;
+        }
+        countDocs(key, j - i);
+        i = j;
+      }
+      char* states = denseEntries.data() + HEADER_BYTES;
+      for (size_t c = 0; c < calcs.size(); c++) {
+        calcs[c]->updateKeyedBatch(states, stride, keys, columns);
+        states += calcEntryBytes[c];
+      }
+    }
+    if (stats != nullptr) {
+      stats->keyedBatches.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  // Sparse entries: one lookup per run of equal keys, then each calculator
+  // folds the batch through the resolved entries.
+  LUXIR_NOINLINE void addSparseBatch(std::span<const int64_t> keys) {
+    std::array<char*, InlineColumnBatch::MAX_DOCS> entries;
     size_t n = keys.size();
-    size_t changes = 0;
-    for (size_t i = 1; i < n; i++) changes += keys[i] != keys[i - 1];
-    bool runs = 4 * changes < n;
+    char* entry = nullptr;
     for (size_t i = 0; i < n;) {
       int64_t key = keys[i];
-      assert(key >= 0 && key < keySpaceSize);
       size_t j = i + 1;
-      if (runs) {
-        while (j < n && keys[j] == key) j++;
-      }
-      char* entry = base + (size_t)key * entryStride;
-      int64_t count = loadUnaligned<int64_t>(entry);
-      if (count == 0) [[unlikely]] firstKeyedTouch(key, entry);
-      storeUnaligned<int64_t>(entry, count + (int64_t)(j - i));
-      i = j;
+      while (j < n && keys[j] == key) j++;
+      entry = keyedEntry(key);
+      storeUnaligned<int64_t>(entry, loadUnaligned<int64_t>(entry) + (int64_t)(j - i));
+      for (; i < j; i++) entries[i] = entry;
     }
-    char* states = denseEntries.data() + HEADER_BYTES;
+    size_t offset = HEADER_BYTES;
     for (size_t c = 0; c < calcs.size(); c++) {
-      calcs[c]->updateKeyedBatch(states, stride, keys, docs);
-      states += calcEntryBytes[c];
+      calcs[c]->updateEntryBatch(std::span<char* const>(entries.data(), n), offset, columns);
+      offset += calcEntryBytes[c];
+    }
+  }
+
+  // add(key, docs[i]) for every i, in doc order (at most
+  // InlineColumnBatch::MAX_DOCS): a run of docs that all share one key.
+  void addRun(int64_t key, std::span<const int32_t> docs) {
+    assert(acceptsKeyedBatches());
+    if (docs.empty()) return;
+    columns.start({}, docs);
+    char* entry = keyedEntry(key);
+    storeUnaligned<int64_t>(entry, loadUnaligned<int64_t>(entry) + (int64_t)docs.size());
+    char* ptr = entry + HEADER_BYTES;
+    for (size_t c = 0; c < calcs.size(); c++) {
+      calcs[c]->updateRun(ptr, columns);
+      ptr += calcEntryBytes[c];
     }
     if (stats != nullptr) {
       stats->keyedBatches.fetch_add(1, std::memory_order_relaxed);
@@ -1031,6 +1374,10 @@ public:
         stats->mixedMerges.fetch_add(1, std::memory_order_relaxed);
       }
     }
+    // Reserve for the union first: other's sparse iteration order is this
+    // table's probe order, and inserting it into a table that grows during
+    // the loop builds long overflow runs (IntFacetReq::MergeableIntFacet).
+    if (rep == Rep::SPARSE) sparseEntries.reserve(sparseEntries.size() + other.size());
     other.forEachEntry([&](KeyArg key, char* from) {
       decltype(auto) targetKey = remapKey(key);
       char* target = findEntry(targetKey);
@@ -1047,8 +1394,11 @@ public:
     merge(other, [](KeyArg key) -> KeyArg { return key; });
   }
 
-  void finalize() {
-    for (auto* calc : calcs) calc->beginFinalize(size());
+  // Finalizes every entry in forEachEntry order. With `emptySlot`, one more
+  // slot, size(), holds the values of a bucket no document reached, which
+  // every zero-count bucket shares.
+  void finalize(bool emptySlot = false) {
+    for (auto* calc : calcs) calc->beginFinalize(size() + (emptySlot ? 1 : 0));
     forEachEntry([&](KeyArg key, char* entry) {
       unused(key);
       int64_t count = loadUnaligned<int64_t>(entry);
@@ -1058,6 +1408,13 @@ public:
         ptr += calcEntryBytes[i];
       }
     });
+    if (emptySlot) {
+      for (auto* calc : calcs) calc->finalizeEmpty();
+    }
+  }
+
+  bool contains(KeyArg key) {
+    return rep != Rep::UNINITIALIZED && findEntry(key) != nullptr;
   }
 
   template<typename Accept>

@@ -195,19 +195,23 @@ with those dependencies first, then adding the preset back.
 
 ## Parallelism and shared caches
 
-Configure sizes `LUXIR_COMPILE_JOBS` from the machine with `tools/build-jobs`,
-which counts physical cores and memory, honoring cgroup CPU and memory limits:
-one compile per physical core, at most 16, and at most one per 3 GB of memory
-(4 GB with ASan).
+A plain `cmake --build` uses one compile job per physical core by default.
+At configure time, `tools/build-jobs --limits` reports the CPU and memory
+limits visible to the build, including cgroup limits. The Ninja compile pool
+limits the job count. Use `-DLUXIR_COMPILE_JOBS=N` to override that count.
 
-The limit is a Ninja pool, so a plain `cmake --build` needs no `-j`. Compiles
-also take one of that many machine-wide slots (lock files under
-`~/.cache/luxir/build-slots`, see `tools/build-slot`), so concurrent builds from
-other worktrees, presets, or the development container share the limit rather
-than each assuming the whole machine. A compile waiting for a slot sleeps and
-uses no memory. Override the limit with `-DLUXIR_COMPILE_JOBS=N` when
-configuring; set `-DLUXIR_BUILD_SLOT_DIR=` (empty) to limit a build only by its
-own pool.
+`tools/build-slot` also checks that the running compilers and the next source
+fit in memory. It estimates the peak in MiB from the source and compiler
+flags, leaving the larger of 1.5 GiB or 1/16 of RAM for other work. The
+estimates are based on GCC 16 measurements. Actual usage can vary with the
+compiler and source changes. A compile larger than the budget runs alone.
+
+Each compiler holds one file lock recording its reservation until it exits.
+The lock directory defaults to `~/.cache/luxir/build-slots`. Worktrees and
+the development container use the same directory, so the launcher accounts
+for running compilers across builds. Set `-DLUXIR_BUILD_SLOT_DIR=` to use
+private locks in this build tree. This keeps memory accounting within the
+build. Run `tools/test-build-slot` to exercise admission and crash recovery.
 
 Shared state lives outside the checkout, so a new worktree reuses it:
 
@@ -217,14 +221,16 @@ Shared state lives outside the checkout, so a new worktree reuses it:
   `deps/make_deps.sh` run, so a branch that changes dependencies affects every
   native worktree once it is installed.
 - ccache uses its normal cache directory. Objects are shared between worktrees
-  at different paths only when every checkout involved, including the main one,
-  is configured with `-DLUXIR_CCACHE_RELATIVE_PATHS=ON`. That sets
+  at different paths because `LUXIR_CCACHE_RELATIVE_PATHS` is on by default
+  (every checkout involved, including the main one, needs it). It sets
   `CCACHE_BASEDIR` to the checkout and maps the checkout to `.` in debug
   information, with two costs: compiler diagnostics and `__FILE__` name sources
   relative to the build directory (`../../src/...`), and debuggers resolve
   sources from the checkout root, so start GDB there or add it with
-  `directory`. Size the cache for several builds (one debug build is over
-  4 GB of objects), e.g. `ccache -M 20G`.
+  `directory`. Configure with `-DLUXIR_CCACHE_RELATIVE_PATHS=OFF` for absolute
+  paths in a checkout that never shares. Size the cache for several builds,
+  e.g. `ccache -M 40G`: a cache that is too small evicts objects before
+  another worktree can reuse them.
 - `LUXIR_CACHE_DIR` (default `~/.cache/luxir`, or `$XDG_CACHE_HOME/luxir`) holds
   the build slots, the [ARM64](arm64-build.md) toolchain, vcpkg checkout,
   downloads, and binary packages, and the development container's ccache.
@@ -233,7 +239,7 @@ Shared state lives outside the checkout, so a new worktree reuses it:
   corrupt it.
 
 Build directories and per-build installs (such as `build/arm64-deps`) stay in
-each worktree. With `-DLUXIR_CCACHE_RELATIVE_PATHS=ON` they must physically be
+each worktree. With `LUXIR_CCACHE_RELATIVE_PATHS` on they must physically be
 there: ccache rewrites paths relative to the real working directory, so a build
 directory outside the worktree (through `-B` or a `build/` symlink) puts the
 worktree's name in every hashed path and never hits another worktree's objects.
@@ -270,7 +276,7 @@ When working with the native toolchain, use the non-ASan debug build for iterati
 ```bash
 cmake --preset gcc-debug
 cmake --build --preset gcc-debug
-./build/gcc-debug/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+ctest --test-dir build/gcc-debug -j 8 --output-on-failure
 ```
 
 Build the optimized server with:
@@ -280,6 +286,19 @@ cmake --preset gcc-release
 cmake --build --preset gcc-release
 ./build/gcc-release/bin/luxir
 ```
+
+In every preset, luxir_test and the generated proto code get line tables
+(`-g1`) rather than full debug info, which keeps test objects and the
+luxir_test link small. To inspect a test's local variables in a debugger,
+configure with `-DLUXIR_FULL_TEST_DEBUG_INFO=ON`.
+
+To build and run only the tests relevant to the current change while
+iterating, use `tools/affected-tests --run` (see its header for how it picks
+tests). Run the whole suite with CTest before committing. CTest runs the main
+suite in 8 parts, which `-j 8` runs at once, then the tests that compare
+timings on their own. It runs each isolated test executable once. Run the
+binary directly when you need a particular GoogleTest filter or Luxir test
+option, or to rerun a failed test by itself: some are sensitive to the load.
 
 Before committing memory-sensitive work, run the ASan build:
 
@@ -293,13 +312,106 @@ inspect locals under ASan, configure with
 ```bash
 cmake --preset gcc-debug-asan
 cmake --build --preset gcc-debug-asan
-ASAN_OPTIONS=detect_leaks=1 ./build/gcc-debug-asan/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+ASAN_OPTIONS=detect_leaks=1 ctest --test-dir build/gcc-debug-asan -j 8 --output-on-failure
 ```
 
 On macOS, run the tests without `ASAN_OPTIONS` (see
 [macOS](#macos-apple-silicon)).
 
+UndefinedBehaviorSanitizer has its own preset over the normal dependencies (it
+does not replace the allocator, so jemalloc stays). Any finding aborts the run
+with a report: signed overflow, out-of-bounds array indexing, bad shifts,
+invalid enum or bool values, float-to-integer overflow, and unreachable code.
+Some checks are left out:
+
+- `null`, `nonnull-attribute` and `returns-nonnull-attribute`: under GCC they
+  turn off null-pointer-check folding, which breaks compile-time checks that
+  compare function addresses with `nullptr`. A null dereference still crashes,
+  and ASan reports it.
+- `vptr`: oneTBB's flow graph, which runs every update, frees a task by
+  downcasting it after its destructor ran, and GCC cannot suppress a report
+  from inlined third-party code.
+- `alignment`: the term hash packs values unaligned in its memory pool to save
+  space, and segment decoding reads words at arbitrary offsets. Code that
+  reads unaligned data should use `loadUnaligned` and `storeUnaligned`
+  (`util/luxir_util.h`).
+
+UBSan also weakens GCC's value-range analysis, so the presets turn off
+`-Wformat-truncation`, which then reports false positives. They link the
+release builds of the dependencies: the debug oneTBB library is built with
+`TBB_USE_ASSERT`, which changes inline header code, and UBSan's out-of-line
+copies of that code would otherwise mix the two.
+
+```bash
+cmake --preset gcc-debug-ubsan
+cmake --build --preset gcc-debug-ubsan
+UBSAN_OPTIONS=print_stacktrace=1 ctest --test-dir build/gcc-debug-ubsan --output-on-failure
+```
+
+`gcc-debug-asan-ubsan` combines both over the ASan dependencies. Every
+sanitizer run also replays the fuzz corpora (`FuzzCorpusTest`); see
+[Fuzzing](fuzzing.md).
+
+`fips_mode_test` checks FIPS mode against the staged OpenSSL FIPS provider
+(`build/<preset>/lib/ossl-modules/fips.so`, built by the
+`openssl-fips-provider` port). It is a separate binary because FIPS mode
+cannot be turned off in a process:
+
+```bash
+./build/gcc-debug/bin/fips_mode_test --gtest_brief=1
+```
+
 The binaries for every preset are under `build/<preset>/bin/`.
+
+### Object store tests on WSL2
+
+In mirrored networking mode, WSL2 can leave Linux with only 4096 outgoing
+ports, where the usual range has 28232. `sysctl net.ipv4.ip_local_port_range`
+shows yours. A closed connection holds its port for a minute, so object store
+tests that run in parallel against one local server (`tools/s3-test-server`)
+can use up all of them. Tests then fail with "Could not connect to server" or
+"Server returned nothing", although the server is fine.
+
+Let Linux reuse a port after about a second:
+
+```bash
+echo 'net.ipv4.tcp_tw_reuse = 1' | sudo tee /etc/sysctl.d/90-tw-reuse.conf
+sudo sysctl -p /etc/sysctl.d/90-tw-reuse.conf
+```
+
+With systemd enabled in WSL2, the setting survives a restart. Do not widen the
+port range instead: in mirrored mode, Linux shares its ports with Windows.
+
+## Cache tests and benchmarks
+
+The normal Linux build includes `cache_core_test`. It skips on systems with
+pages other than 4 KiB. The test and `cache_core_bench` link the same cache
+objects as `luxir_lib`. The standalone CMake build needs a C++26 compiler,
+GoogleTest and Threads. Point `CMAKE_PREFIX_PATH` at the installed GoogleTest
+prefix, such as the vcpkg triplet directory.
+
+```bash
+CXX=g++-16 cmake -S test/cache -B build/cache-debug -G Ninja \
+  -DCMAKE_BUILD_TYPE=Debug -DCMAKE_PREFIX_PATH="$GTEST_PREFIX"
+cmake --build build/cache-debug
+ctest --test-dir build/cache-debug --output-on-failure
+```
+
+For ThreadSanitizer, configure a fresh build directory with
+`-DCMAKE_BUILD_TYPE=RelWithDebInfo` and
+`-DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer"`.
+
+The Linux x86 benchmark builds on request. Run the measurement driver from
+the directory containing the data file, or set `DATA`. Set `BIN` to use an
+executable from another build directory.
+
+```bash
+CXX=g++-16 cmake -S test/cache -B build/cache-release -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$GTEST_PREFIX" \
+  -DCMAKE_CXX_FLAGS=-march=native
+cmake --build build/cache-release --target cache_core_bench
+test/cache/standalone/bench.sh gate
+```
 
 ## Embedded build information
 

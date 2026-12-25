@@ -89,8 +89,9 @@ void emitPage(const CollapsedPageSettings& settings,
                        size_t begin, DocSet* eligibility, auto&& accept) {
       auto& segment = qr.view->segments()[segnum];
       auto release = scope_guard([&]() noexcept {
+        // Tasks of the list's operations may be using the state of their own queries.
         if constexpr (!Identity) {
-          if (settings.releaseSegment) settings.releaseSegment(qr, segment);
+          if (!qr.segmentStateRetained(segment)) settings.members->releaseSegmentState(segment);
         }
       });
       if constexpr (Identity) {
@@ -254,7 +255,8 @@ void emitPage(const CollapsedPageSettings& settings,
     groupCount, settings.fields,
     settings.batchSize, settings.offset,
     settings.emitCount, settings.getScores,
-    settings.documentFormat, emission, std::move(metadata), false, false, {}, qr.decorators);
+    settings.documentFormat, emission, std::move(metadata), false, false, settings.rowColumns, qr.decorators,
+    &settings.sort);
 }
 CollapsedPageSettings pageSettings(TopDocsReq& op, TopDocsReq::CalcBase& calc) {
   return {op, *op.collapse, *op.topDocsProto.collapse, op.sortPlan,
@@ -265,7 +267,6 @@ CollapsedPageSettings pageSettings(TopDocsReq& op, TopDocsReq::CalcBase& calc) {
           ? static_cast<Query::SegmentSource*>(calc.preparedWeight.get()) : op.weight) : nullptr,
       calc.memberReplay ? std::span<const DomainHandle>(calc.memberReplay->domains)
                         : std::span<const DomainHandle>{}, calc.pageGroups, false,
-      [](SearchOp& owner, IndexReader::Segment& segment) { owner.releaseSegmentState(segment); },
       [](SearchOp::Calculator& base) { static_cast<TopDocsReq::CalcBase&>(base).memberReplay.reset(); }};
 }
 }  // namespace
@@ -304,10 +305,10 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
     if (qr.diversify != nullptr) {
       fillDiversifyResponse(calc, *mergeableCollector);
     } else if (qr.collapse != nullptr) {
-      if (mergeableCollector->useFieldSort) {
-        emitPage(pageSettings(qr, calc), calc, *mergeableCollector->groupFieldCollector);
-      }
-      else emitPage(pageSettings(qr, calc), calc, *mergeableCollector->groupScoreCollector);
+      auto settings = pageSettings(qr, calc);
+      settings.rowColumns = extra;
+      if (mergeableCollector->useFieldSort) emitPage(settings, calc, *mergeableCollector->groupFieldCollector);
+      else emitPage(settings, calc, *mergeableCollector->groupScoreCollector);
     } else if (mergeableCollector->useFieldSort) {
       auto& collector = *mergeableCollector->fieldCollector;
       auto sortDocs = collector.sort();
@@ -322,10 +323,11 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
         qr.requirements.needsCount(),
         qr.topDocsProto.get_scores,
         qr.topDocsProto.document_format,
-        emission, {}, false, false, extra, qr.decorators);
+        emission, {}, false, false, extra, qr.decorators, &qr.sortPlan);
     } else {
       auto& collector = *mergeableCollector->scoreCollector;
       auto scoreDocs = collector.sort();
+      if (SkipStats::enabled) Signal::emit("topDocsSorted", &scoreDocs);
       // Opening the threshold alone does not invalidate an exhaustive count.
       int64_t found = collector.totalHits();
       bool foundGte = qr.boundedCount && collector.countIncomplete;
@@ -350,7 +352,7 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
         qr.requirements.needsCount(),
         qr.topDocsProto.get_scores,
         qr.topDocsProto.document_format,
-        emission, {}, foundGte, foundEstimated, extra, qr.decorators);
+        emission, {}, foundGte, foundEstimated, extra, qr.decorators, &qr.sortPlan);
     }
   }
 

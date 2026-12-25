@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "spdlog/sinks/ostream_sink.h"
 #include "luxir/store/OperationReadScope.h"
 #include "test/StorageTestUtils.h"
 #include <gtest/gtest.h>
@@ -92,6 +93,112 @@ TEST_F(CommitSnapshotTest, startupRetainsAllHistoryForAFullWindow) {
   for (const auto& file : third->files) EXPECT_TRUE(dir.openFile(file.name));
 }
 
+TEST_F(CommitSnapshotTest, laterSweepsDoNotRenewHistory) {
+  RAMDir dir;
+  auto time = CommitSnapshotRegistry::Clock::now();
+  CommitSnapshotRegistry snapshots(reserveIncarnation(dir), {}, [&] { return time; }, {}, "t0", 100ms);
+  IndexWriter writer(snapshots);
+  auto first = snapshots.snapshot();
+  writer.setSchema(Schema::createDefaultSchema());
+  for (int i = 0; i < 3; i++) {
+    time += 40ms;
+    snapshots.sweepOrphans();
+  }
+  snapshots.expire();
+  EXPECT_FALSE(dir.openFile(first->manifestName()));
+  EXPECT_TRUE(dir.openFile(snapshots.snapshot()->manifestName()));
+}
+
+namespace {
+struct ManifestDeletesFail : DelegatingDirectory {
+  void retireFile(std::string_view name, std::stop_token owner) override {
+    if (name.starts_with(Manifest::kPrefix)) throw FileIOException("injected manifest delete failure");
+    delegate->retireFile(name, owner);
+  }
+  using DelegatingDirectory::DelegatingDirectory;
+};
+
+struct HistoryReadFailsOnce : DelegatingDirectory {
+  int readsUntilFailure = 0;
+  using DelegatingDirectory::DelegatingDirectory;
+  std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override {
+    if (name.starts_with(Manifest::kPrefix) && readsUntilFailure && --readsUntilFailure == 0) {
+      throw FileIOException("injected manifest read failure");
+    }
+    return delegate->openFile(name, options);
+  }
+};
+}
+
+TEST_F(CommitSnapshotTest, rediscoveredManifestsDoNotExtendSharedFileHold) {
+  LuxirNode node;
+  CollectionHelper h(node, "main");
+  auto writer = h.getIndexWriter();
+  auto store = std::make_shared<RAMDir>();
+  ManifestDeletesFail dir(store);
+  auto time = CommitSnapshotRegistry::Clock::now();
+  CommitSnapshotRegistry snapshots(reserveIncarnation(dir), {}, [&] { return time; }, {}, "t0", 100ms);
+  auto advance = [&] {
+    auto next = writer->snapshots.snapshot();
+    for (const auto& file : next->files) {
+      if (!store->openFile(file.name)) store->linkFile(writer->dir, file.name);
+    }
+    snapshots.commit(next, {});
+    snapshots.sweepOrphans();
+    return next;
+  };
+  ASSERT_TRUE(h.index(flatdoc("id", "a"), UpdateMessage::COMMIT).success);
+  auto first = advance();
+  ASSERT_TRUE(writer->commit());
+  auto second = advance();
+  ASSERT_NE(first->manifestName(), second->manifestName());
+  ASSERT_EQ(first->files, second->files);
+  auto file = std::ranges::find_if(first->files, [](const auto& file) { return Manifest::segmentDataFile(file.name); });
+  ASSERT_NE(first->files.end(), file);
+  const auto& name = file->name;
+  time += 10ms;
+  ASSERT_TRUE(h.deleteById("a", UpdateMessage::COMMIT).success);
+  auto current = advance();
+  ASSERT_FALSE(std::ranges::contains(current->files, name, &FileDescriptor::name));
+  time += 90ms;
+  snapshots.sweepOrphans();
+  EXPECT_TRUE(store->openFile(name));
+  time += 10ms;
+  snapshots.sweepOrphans();
+  EXPECT_FALSE(store->openFile(name));
+  EXPECT_TRUE(store->openFile(first->manifestName()));
+  EXPECT_TRUE(store->openFile(second->manifestName()));
+}
+
+TEST_F(CommitSnapshotTest, historyImportResumesWithinOriginalWindow) {
+  auto store = std::make_shared<RAMDir>();
+  HistoryReadFailsOnce dir(store);
+  std::string first, second;
+  {
+    CommitSnapshotRegistry snapshots(reserveIncarnation(dir), {}, CommitSnapshotRegistry::Clock::now, {}, "t0", 1h);
+    IndexWriter writer(snapshots);
+    first = snapshots.snapshot()->manifestName();
+    writer.setSchema(Schema::createDefaultSchema());
+    second = snapshots.snapshot()->manifestName();
+    writer.setSchema(Schema::createDefaultSchema());
+  }
+  auto time = CommitSnapshotRegistry::Clock::now();
+  CommitSnapshotRegistry snapshots(dir, {}, [&] { return time; }, {}, "t0", 100ms);
+  snapshots.openLocalSnapshot();
+  dir.readsUntilFailure = 2;
+  EXPECT_THROW(snapshots.sweepOrphans(), FileIOException);
+  time += 40ms;
+  snapshots.sweepOrphans();
+  time += 59ms;
+  snapshots.sweepOrphans();
+  EXPECT_TRUE(store->openFile(first));
+  EXPECT_TRUE(store->openFile(second));
+  time += 1ms;
+  snapshots.sweepOrphans();
+  EXPECT_FALSE(store->openFile(first));
+  EXPECT_FALSE(store->openFile(second));
+}
+
 TEST_F(CommitSnapshotTest, stalledStatePublicationDoesNotConsumeRetention) {
   auto path = std::filesystem::temp_directory_path() / "luxir-retention-publication";
   auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
@@ -138,7 +245,7 @@ TEST_F(CommitSnapshotTest, slowTransferSurvivesDeletesAndMerge) {
   ASSERT_TRUE(h.deleteById("a", UpdateMessage::COMMIT).success);
   auto pin = w->snapshots.acquire();
   ASSERT_TRUE(h.deleteById("b", UpdateMessage::COMMIT).success);
-  ASSERT_TRUE(h.index(flatdoc("id", "d"), UpdateMessage::COMMIT, false, 1).success);
+  ASSERT_TRUE(h.index(flatdoc("id", "d"), UpdateMessage::COMMIT, 1).success);
   ASSERT_EQ(1u, w->snapshots.readers.getReader()->segments().size());
   uint64_t bytes = 0;
   for (const auto& desc : pin->files) {
@@ -181,7 +288,7 @@ TEST_F(CommitSnapshotTest, budgetCountsUniqueRetiredBytesAndEvictsOldest) {
   auto desc = first->files.front();
   auto inFlight = w->snapshots.openFile(first->id, desc.name);
   w->snapshots.setPolicy({60s, UINT64_MAX});
-  ASSERT_TRUE(h.index(flatdoc("id", "b"), UpdateMessage::COMMIT, false, 1).success);
+  ASSERT_TRUE(h.index(flatdoc("id", "b"), UpdateMessage::COMMIT, 1).success);
   uint64_t bytes = 0;
   for (const auto& file : first->files) {
     if (std::ranges::find(w->snapshots.snapshot()->files, file) == w->snapshots.snapshot()->files.end()) bytes += file.size;
@@ -243,7 +350,19 @@ TEST_F(CommitSnapshotTest, currentSnapshotsAreFreeAndRetiredSchemasConsumeBudget
   w->snapshots.setPolicy({60s, 0});
   ASSERT_TRUE(h.index(flatdoc("id", "a"), UpdateMessage::COMMIT).success);
   auto pin = w->snapshots.acquire();
-  w->setSchema(Schema::createDefaultSchema());
+  std::ostringstream log;
+  {
+    auto previous = spdlog::default_logger();
+    auto gap = logs::settings().rateLimitMs.exchange(0);
+    auto restore = scope_guard([&] {
+      spdlog::set_default_logger(previous);
+      logs::settings().rateLimitMs = gap;
+    });
+    spdlog::set_default_logger(std::make_shared<spdlog::logger>(
+        "captured", std::make_shared<spdlog::sinks::ostream_sink_mt>(log)));
+    w->setSchema(Schema::createDefaultSchema());
+  }
+  EXPECT_NE(std::string::npos, log.str().find("pin-retained-bytes")) << log.str();
   auto reader = w->snapshots.readers.getReader();
   EXPECT_NE(pin->id.index_gen, reader->commitId());
   EXPECT_EQ(1u, w->snapshots.stats().budgetDrops);
@@ -300,7 +419,7 @@ TEST_F(CommitSnapshotTest, restartReclaimsFilesOfLostPins) {
     auto w = h.getIndexWriter();
     ASSERT_TRUE(h.index(flatdoc("id", "a"), UpdateMessage::COMMIT).success);
     auto pin = w->snapshots.acquire();
-    ASSERT_TRUE(h.index(flatdoc("id", "b"), UpdateMessage::COMMIT, false, 1).success);
+    ASSERT_TRUE(h.index(flatdoc("id", "b"), UpdateMessage::COMMIT, 1).success);
     ASSERT_GT(w->snapshots.stats().retainedBytes, 0u);
     // Capture the real directory before orderly shutdown releases pins.
     std::vector<Directory::FileInfo> files;
@@ -339,7 +458,7 @@ TEST_F(CommitSnapshotTest, droppedPinCannotUnlinkRecreatedCollection) {
   ASSERT_TRUE(old.index(flatdoc("id", "old"), UpdateMessage::COMMIT).success);
   auto pin = writer->snapshots.acquire();
   auto name = pin->files.front().name;
-  ASSERT_TRUE(old.index(flatdoc("id", "merged"), UpdateMessage::COMMIT, false, 1).success);
+  ASSERT_TRUE(old.index(flatdoc("id", "merged"), UpdateMessage::COMMIT, 1).success);
   std::latch collected(1), resume(1);
   Signal::listen("snapshotPinDropped", [&](void* source, void*, void*) -> void* {
     if (source == &writer->snapshots) {
@@ -387,7 +506,7 @@ TEST_F(CommitSnapshotTest, concurrentBudgetEviction) {
   auto& snapshots = h.collection().getShard()->getSnapshots();
   ASSERT_TRUE(h.index(flatdoc("id", "a"), UpdateMessage::COMMIT).success);
   auto first = snapshots.acquire();
-  ASSERT_TRUE(h.index(flatdoc("id", "b"), UpdateMessage::COMMIT, false, 1).success);
+  ASSERT_TRUE(h.index(flatdoc("id", "b"), UpdateMessage::COMMIT, 1).success);
   std::latch start(2);
   std::thread release([&] { start.count_down(); start.wait(); snapshots.testEvictOldest(); });
   start.count_down();
@@ -532,8 +651,9 @@ TEST_F(CommitSnapshotTest, storagePressureDropsOldestPin) {
   for (auto* h : {&first, &second}) {
     ASSERT_TRUE(h->index(flatdoc("id", "a"), UpdateMessage::COMMIT).success);
     h->collection().getShard()->getSnapshots().acquire();
-    ASSERT_TRUE(h->index(flatdoc("id", "b"), UpdateMessage::COMMIT, false, 1).success);
+    ASSERT_TRUE(h->index(flatdoc("id", "b"), UpdateMessage::COMMIT, 1).success);
     h->collection().getReaderManager().getReader();
+    h->getIndexWriter()->close(); // Its tasks can still release files after the reply.
   }
   auto& snapshots = first.collection().getShard()->getSnapshots();
   ASSERT_GT(snapshots.stats().retainedBytes, 0);
@@ -557,8 +677,9 @@ TEST_F(CommitSnapshotTest, storagePressureSkipsOpenTransfersAndCurrent) {
     ASSERT_TRUE(h->index(flatdoc("id", "a"), UpdateMessage::COMMIT).success);
     auto old = snapshots.acquire();
     if (h == &first) transfer = snapshots.openFile(old->id, old->files.front().name);
-    ASSERT_TRUE(h->index(flatdoc("id", "b"), UpdateMessage::COMMIT, false, 1).success);
+    ASSERT_TRUE(h->index(flatdoc("id", "b"), UpdateMessage::COMMIT, 1).success);
     h->collection().getReaderManager().getReader();
+    h->getIndexWriter()->close(); // Its tasks can still release files after the reply.
   }
   auto& snapshots = first.collection().getShard()->getSnapshots();
   snapshots.acquire(); // The current pin must also survive allocation failure.
@@ -575,4 +696,143 @@ TEST_F(CommitSnapshotTest, storagePressureSkipsOpenTransfersAndCurrent) {
   transfer.reset();
   EXPECT_NO_THROW(file = allocate());
   EXPECT_EQ(1, snapshots.stats().pins);
+}
+
+TEST_F(CommitSnapshotTest, failedSegmentRetirementIsRetried) {
+  LuxirNode node;
+  CollectionHelper h(node, "main");
+  auto writer = h.getIndexWriter();
+  ASSERT_TRUE(h.index(flatdoc("id", "a"), UpdateMessage::COMMIT).success);
+  auto old = writer->snapshots.snapshot();
+  bool fail = true;
+  Signal::listen("segmentRetirement", [&](void* source, void*, void*) -> void* {
+    if (source == writer.get() && std::exchange(fail, false)) throw std::runtime_error("injected retirement failure");
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("segmentRetirement"); });
+  ASSERT_TRUE(h.deleteById("a", UpdateMessage::COMMIT).success);
+  ASSERT_FALSE(fail);
+  for (const auto& file : old->files) EXPECT_TRUE(writer->dir.openFile(file.name)) << file.name;
+  ASSERT_TRUE(h.index(flatdoc("id", "b"), UpdateMessage::COMMIT).success);
+  auto current = writer->snapshots.snapshot();
+  for (const auto& file : old->files) {
+    if (std::ranges::contains(current->files, file.name, &FileDescriptor::name)) continue;
+    EXPECT_FALSE(writer->dir.openFile(file.name)) << file.name;
+  }
+  EXPECT_FALSE(writer->dir.openFile(old->manifestName()));
+}
+
+TEST_F(CommitSnapshotTest, base36TmpEpochNamesAreIndexFiles) {
+  constexpr uint64_t epoch = 38401;
+  auto live = Postings::getLiveDocsFileName(Postings::segmentKey(12, 2), 3, epoch);
+  ASSERT_TRUE(live.ends_with(".tmp"));
+  for (const auto& file : {live, Manifest::name(3, epoch), Postings::getSourceFileName(1, epoch),
+                          Postings::getSegmentOverlayFileName(12, "Geo_Shape.X", 3, 1, 2, epoch)}) {
+    EXPECT_TRUE(Manifest::indexFile(file)) << file;
+    EXPECT_EQ(epoch, Manifest::fileEpoch(file)) << file;
+  }
+}
+
+namespace {
+struct ManifestDeletesFailWhile : DelegatingDirectory {
+  bool failing = false;
+  std::string prefix{Manifest::kPrefix};
+  using DelegatingDirectory::DelegatingDirectory;
+  void retireFile(std::string_view name, std::stop_token owner) override {
+    if (failing && name.starts_with(prefix)) throw FileIOException("injected delete failure");
+    delegate->retireFile(name, owner);
+  }
+};
+}
+
+TEST_F(CommitSnapshotTest, failedUnlinkIsRetriedUntilItSucceeds) {
+  auto ram = std::make_shared<RAMDir>();
+  ManifestDeletesFailWhile dir(ram);
+  CommitSnapshotRegistry snapshots(reserveIncarnation(dir));
+  IndexWriter writer(snapshots);
+  auto first = snapshots.snapshot();
+  dir.failing = true;
+  writer.setSchema(Schema::createDefaultSchema());
+  writer.setSchema(Schema::createDefaultSchema());  // its retry fails too
+  EXPECT_TRUE(ram->openFile(first->manifestName()));
+  dir.failing = false;
+  writer.setSchema(Schema::createDefaultSchema());
+  EXPECT_FALSE(ram->openFile(first->manifestName()));
+  EXPECT_TRUE(ram->openFile(snapshots.snapshot()->manifestName()));
+}
+
+// Expiry reached through a pinned open records a failed unlink too.
+TEST_F(CommitSnapshotTest, unlinkFailedByPinExpiryIsRetried) {
+  auto ram = std::make_shared<RAMDir>();
+  ManifestDeletesFailWhile dir(ram);
+  auto time = CommitSnapshotRegistry::Clock::now();
+  CommitSnapshotRegistry snapshots(reserveIncarnation(dir), {}, [&] { return time; });
+  IndexWriter writer(snapshots);
+  snapshots.setPolicy({100ms, UINT64_MAX});
+  auto old = snapshots.acquire();
+  auto name = old->schema->file.name;
+  writer.setSchema(Schema::createDefaultSchema());
+  ASSERT_TRUE(snapshots.holds(name));
+  dir.prefix = name;
+  dir.failing = true;
+  time += 101ms;
+  EXPECT_THROW(snapshots.openFile(old->id, name), SnapshotExpiredError);
+  EXPECT_FALSE(snapshots.holds(name));
+  EXPECT_TRUE(ram->openFile(name));
+  dir.failing = false;
+  snapshots.retire({});
+  EXPECT_FALSE(ram->openFile(name));
+}
+
+namespace {
+struct DeletesThrowWhile : RAMDir {
+  bool failing = true;
+  bool deleteFile(std::string_view name) override {
+    if (failing) throw 1;  // not a std::exception
+    return RAMDir::deleteFile(name);
+  }
+  void put(const std::string& name) { finishFile(*createFile(name)); }
+};
+}
+
+// A failed unlink, whatever it throws, stays recorded until it succeeds:
+// newer failures cannot displace it, and retirements rotate through them all.
+TEST_F(CommitSnapshotTest, unlinkFailuresStayRecordedUntilTheyGo) {
+  LogLevelGuard quiet;
+  DeletesThrowWhile dir;
+  CommitSnapshotRegistry registry(dir);
+  std::vector<std::string> names;
+  for (int i = 0; i <= 4096; i++) dir.put(names.emplace_back("f" + std::to_string(i)));
+  registry.retire({names.data(), 1});
+  registry.retire({names.data() + 1, 4096});  // the last does not fit
+  dir.failing = false;
+  for (int i = 0; i < 64; i++) registry.retire({});  // 64 retries each
+  size_t left = 0;
+  for (const auto& name : names) left += dir.openFile(name) != nullptr;
+  EXPECT_EQ(1u, left);
+  EXPECT_TRUE(dir.openFile(names.back()));
+}
+
+// A sweep that finds recorded failures again leaves them to the retry budget.
+TEST_F(CommitSnapshotTest, sweepLeavesRecordedFailuresToTheRetryBudget) {
+  LogLevelGuard quiet;
+  struct : RAMDir {
+    bool failing = false;
+    int attempts = 0;
+    bool deleteFile(std::string_view name) override {
+      if (!failing) return RAMDir::deleteFile(name);
+      attempts++;
+      throw FileIOException("injected delete failure");
+    }
+  } dir;
+  CommitSnapshotRegistry registry(reserveIncarnation(dir));
+  IndexWriter writer(registry);
+  std::vector<std::string> names;
+  for (int i = 0; i < 128; i++) dir.finishFile(*dir.createFile(names.emplace_back(Manifest::name(100 + i, 4))));
+  dir.failing = true;
+  registry.retire(names);
+  ASSERT_EQ(128, dir.attempts);
+  dir.attempts = 0;
+  registry.sweepOrphans();
+  EXPECT_EQ(64, dir.attempts);
 }

@@ -1016,6 +1016,7 @@ TEST_F(MultiTermScorerModesTest, bulkPlanningPreservesLazyAndConstraintContracts
 }
 
 TEST_F(MultiTermScorerModesTest, emptyExpansionKeepsFilterOnlyBulkValid) {
+  if (LuxirTest::cachedStorage()) GTEST_SKIP() << "cached terms plan no bulk before they are read";
   TestIndex ti;
   TestField field(ti, "body_w");
   buildCorpus(field, {{0, "qalpha"}, {1, "other"}});

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+
+#include "DestinationRuns.h"
 #include "luxir/reader/SegmentCore.h"
 #include "luxir/store/OperationReadScope.h"
 #include "luxir/store/ReadScopeBinding.h"
@@ -11,8 +13,12 @@
 #include "luxir/reader/FieldCursor.h"
 #include "IndexWriter.h"
 #include "OwnershipWriter.h"
+#include "MergeCompatibility.h"
 #include "MergeCostModel.h"
+#include "MergeOrder.h"
+#include "MergePostings.h"
 #include "OrdCollector.h"
+#include "IndexSortKeys.h"
 #include "OrdColWriter.h"
 #include "NormsWriter.h"
 #include "BKDWriter.h"
@@ -24,19 +30,24 @@
 #include "luxir/reader/PosEnum.h"
 #include "luxir/reader/NormsReader.h"
 #include "luxir/reader/PointsReader.h"
-#include "luxir/reader/SourceReader.h"
 #include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/reader/StrColReader.h"
+#include "luxir/index/StringDictionaryWriter.h"
+#include "luxir/reader/SourceReader.h"
 #include "luxir/reader/OrdColReader.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/search/IndexReader.h"
+#include "luxir/util/ApiError.h"
 #include "luxir/util/geo.h"
 #include "luxir/util/heap.h"
+#include "luxir/store/ScratchBytes.h"
+#include "luxir/util/BackgroundGate.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <limits>
@@ -51,7 +62,10 @@
 // #define MERGER_DEBUG LOG_DEBUG
 
 #include "luxir/util/Signal.h"
+#include "luxir/util/ScratchFile.h"
 #include "luxir/reader/DocsReader.h"
+#include "luxir/reader/ColumnRange.h"
+#include "luxir/reader/ColumnShape.h"
 
 namespace luxir {
 
@@ -61,47 +75,61 @@ class SegmentMerger {
     PostingsReader* postingsReader;
     FieldCursor* fieldCursor;
     int32_t numLive; // number of live documents in this segment
-    int32_t base; // docId base for this segment in the merged segment, accounting for deletions
+    int32_t childBase;
     int ord; // 0-based ordinal (index in original merge list)
-    std::vector<int32_t> remap;  // 0 based (segment local) old to new id mapping, -1 means deleted
+    // Child row spaces compact in family order. Root placement lives through
+    // both late-delete diffs in the merger's MergeOrder.
+    const MergeOrder::Source* rootMap = nullptr;
+    std::vector<int32_t> remap;
 
-    bool hasDeletes() {
-      return !remap.empty();
-    }
-
-    // returns a pair of (mappedDocId, isDeleted)
-    std::pair<int32_t, bool> remapDocId(int32_t localId) const {
-      bool isDeleted = false;
-      int32_t mappedDoc;
-      if (!remap.empty()) {
-        mappedDoc = remap[localId];
-        if (mappedDoc == -1) {
-          isDeleted = true;
-        }
+    bool arbitrary() const { return rootMap && rootMap->kind == MergeOrder::Class::ARBITRARY; }
+    bool hasDeletes() const { return numLive != postingsReader->maxDoc(); }
+    int32_t extentBase() const { return rootMap ? rootMap->base : childBase; }
+    template<class Emit>
+    void visitExtent(Emit emit) const {
+      assert(!rootMap || rootMap->kind == MergeOrder::Class::CONTIGUOUS);
+      int32_t base = extentBase();
+      if (!hasDeletes()) {
+        emit.template operator()<false>([base](int32_t local) { return base + local; });
+      } else if (rootMap) {
+        const auto* words = rootMap->live->words;
+        const auto* ranks = rootMap->blockRanks.data();
+        emit.template operator()<true>([words, ranks, base](int32_t local) {
+          size_t index = (uint32_t)local >> 6;
+          uint64_t word = words[index];
+          uint64_t mask = uint64_t(1) << (local & 63);
+          return (word & mask) ? base + ranks[index] + std::popcount(word & (mask - 1)) : -1;
+        });
       } else {
-        mappedDoc = localId;
+        const auto* ranks = remap.data();
+        emit.template operator()<true>([ranks, base](int32_t local) {
+          auto rank = ranks[local];
+          return rank < 0 ? -1 : base + rank;
+        });
       }
-      mappedDoc += base;
-      return {mappedDoc, isDeleted};
     }
-
-
+    bool isLive(int32_t local) const {
+      return rootMap ? rootMap->isLive(local) : remap.empty() || remap[(size_t)local] >= 0;
+    }
+    int32_t mapLocal(int32_t local) const {
+      if (rootMap) return rootMap->mapLocal(local);
+      auto rank = remap.empty() ? local : remap[(size_t)local];
+      return rank < 0 ? -1 : childBase + rank;
+    }
   };
 
   struct Space {
     SpaceOrdinal ordinal;
-    std::vector<PostingsReader*> preaders;
-    std::span<LiveDocs*> liveDocs; // parallel to preaders, nullptr if no deletes
     std::vector<FieldCursor> fieldCursors;  // todo - pool allocate (& use smart ptr on MergeSeg if destructors needed)
     std::vector<Segment> segs;
     int32_t maxDoc = 0;
 
-    explicit Space(SpaceOrdinal ordinal, std::span<LiveDocs*> liveDocs = {})
-        : ordinal(ordinal), liveDocs(liveDocs) {}
+    explicit Space(SpaceOrdinal ordinal) : ordinal(ordinal) {}
   };
 
   struct MergeFieldInfo {
     FieldRecordPtr record;
+    int64_t emittedValues = 0;
     Segment* seg;  // points to the segment that produced this.
   };
 
@@ -126,19 +154,73 @@ class SegmentMerger {
     uint16_t pointsInLeaf = 0;
     size_t synthesizedIndex = 0;
     MergePoint currentPoint{};
+    std::vector<int32_t> equalDocs;
+    size_t equalIndex = 0;
+    size_t survivingValues = 0;
+
+    bool ready() {
+      if (pointIndex < pointsInLeaf) return true;
+      if (leafIndex == reader->leafCount()) return false;
+      pointsInLeaf = reader->decodeLeafInto(leafIndex++, leafValues, leafDocids, leafResiduals);
+      pointIndex = 0;
+      return pointsInLeaf != 0;
+    }
+
+    // Bound the equal-value group using the decoded leaf and the leaf directory.
+    // Reserve once, without retaining both the old and the new allocation.
+    void reserveGroup(uint64_t firstOrdinal) {
+      auto value = currentPoint.value;
+      uint64_t end;
+      if (leafValues[pointsInLeaf - 1] > value) {
+        auto i = screaming::gallopLowerBound(pointIndex, pointsInLeaf, true,
+            [&](int64_t pos) { return leafValues[pos] > value; });
+        end = reader->leafOrdinalStart(leafIndex - 1) + i;
+      } else {
+        auto nextLeaf = screaming::gallopLowerBound(leafIndex, reader->leafCount(), true,
+            [&](int64_t leaf) { return reader->leafMin((uint32_t)leaf) > value; });
+        end = reader->leafOrdinalEnd((uint32_t)nextLeaf - 1);
+      }
+      size_t limit = std::min((size_t)(end - firstOrdinal), survivingValues);
+      if (limit > equalDocs.capacity()) {
+        std::vector<int32_t>().swap(equalDocs);
+        equalDocs.reserve(limit);
+      }
+    }
+
+    void orderEqualDocs(uint64_t firstOrdinal) {
+      equalDocs.clear();
+      equalIndex = 0;
+      while (ready() && leafValues[pointIndex] == currentPoint.value) {
+        int32_t dest = segment->mapLocal((int32_t)leafDocids[pointIndex++]);
+        if (dest < 0) continue;
+        if (equalDocs.empty()) {
+          reserveGroup(firstOrdinal);
+          equalDocs.push_back(currentPoint.docid);
+        }
+        equalDocs.push_back(dest);
+      }
+      if (!equalDocs.empty()) {
+        std::ranges::sort(equalDocs);
+        currentPoint.docid = equalDocs[equalIndex++];
+      }
+    }
 
   public:
-    PointRun(Segment& segment, PointsReader& reader, MemPool& pool)
+    PointRun(Segment& segment, PointsReader& reader, MemPool& pool, int64_t liveValues)
         : segment(&segment), reader(&reader),
           leafValues(pool.make_span<int64_t>(reader.maxPointsPerLeaf())),
           leafDocids(pool.make_span<uint32_t>(reader.maxPointsPerLeaf())),
-          leafResiduals(pool.make_span<uint32_t>(reader.maxPointsPerLeaf())) {}
+          leafResiduals(pool.make_span<uint32_t>(reader.maxPointsPerLeaf())), survivingValues((size_t)liveValues) {}
 
     PointRun(Segment& segment, std::vector<MergePoint>&& synthesized)
         : segment(&segment), synthesized(std::move(synthesized)) {}
 
     int sourceOrd() const { return segment->ord; }
     const MergePoint& point() const { return currentPoint; }
+    void report(std::string_view field) const {
+      std::array<int64_t, 3> work{leafIndex, (int64_t)equalDocs.capacity(), (int64_t)synthesized.size()};
+      Signal::emit("mergePointRun", &field, &segment->ord, &work);
+    }
 
     bool next() {
       if (reader == nullptr) {
@@ -147,22 +229,19 @@ class SegmentMerger {
         return true;
       }
 
-      for (;;) {
-        if (pointIndex >= pointsInLeaf) {
-          if (leafIndex >= reader->leafCount()) return false;
-          pointsInLeaf = reader->decodeLeafInto(
-              leafIndex++, leafValues, leafDocids, leafResiduals);
-          pointIndex = 0;
-        }
-        uint16_t index = pointIndex++;
-        // Live-doc compaction is monotone, so filtering/remapping cannot
-        // disturb this source run's (value, docid) order.
-        auto [mappedDoc, isDeleted] = segment->remapDocId(
-            (int32_t)leafDocids[index]);
-        if (isDeleted) continue;
-        currentPoint = {leafValues[index], mappedDoc};
+      if (equalIndex < equalDocs.size()) {
+        currentPoint.docid = equalDocs[equalIndex++];
         return true;
       }
+      while (ready()) {
+        uint16_t index = pointIndex++;
+        int32_t mappedDoc = segment->mapLocal((int32_t)leafDocids[index]);
+        if (mappedDoc < 0) continue;
+        currentPoint = {leafValues[index], mappedDoc};
+        if (segment->arbitrary()) orderEqualDocs(reader->leafOrdinalStart(leafIndex - 1) + index);
+        return true;
+      }
+      return false;
     }
   };
 
@@ -178,88 +257,43 @@ class SegmentMerger {
 
   // Runs the per-field merge batches as parallel TBB tasks under IndexRamBudget
   // admission.  Strategy: work waits, threads don't.
-  //  - Batches are enumerated up front and sorted longest-work-first, so the
-  //    longest field merge starts earliest and small column merges pack around it.
-  //    RAM cost is a poor proxy for length: a text field's merge holds only its
-  //    norms, while a short low-cardinality string column holds an ord per doc.
-  //  - admitLoop() launches every pending batch whose streams fit and whose RAM
-  //    reserves.  Failed RAM admissions publish merge demand, and budget capacity
-  //    releases ping the driver to retry, so admission is event-driven and no
-  //    thread ever blocks on the budget.
-  //  - The driver's only wait is tg.wait() on its own running tasks.  If nothing
-  //    is in flight and nothing fits, it force-admits the head batch (bounded
-  //    budget overdraft): the merge always makes progress, an oversized field
-  //    still runs (alone), and a zero-parallelism outcome equals today's serial
-  //    merge rather than a stall.
-  //  - The budget/stream reservation travels INSIDE the task object (moved into
-  //    the capture), because a canceled task_group can destroy queued tasks
-  //    without running them - destruction must still release.  Lock order is
-  //    driver mutex -> budget mutex, never inverted (releases drop the budget
-  //    guard before taking the driver mutex).
-  // Failure containment is unchanged: a throwing batch cancels the group, wait()
-  // rethrows the first exception, and the caller's merge-failure handling applies.
+  // Each level owns enough bytes and streams to finish its largest batch.
+  // A field or range borrows that lane, or pays its whole cost to run beside it.
   class MergeAdmissionDriver {
   public:
-    class HeldStreams {
-      MergeAdmissionDriver* driver = nullptr;
+    struct SerialLane {
+      int64_t bytes = 0;
       int32_t streams = 0;
-
-    public:
-      HeldStreams() = default;
-      HeldStreams(MergeAdmissionDriver& driver, int32_t streams)
-        : driver(&driver), streams(streams) {}
-      HeldStreams(const HeldStreams&) = delete;
-      HeldStreams& operator=(const HeldStreams&) = delete;
-      HeldStreams(HeldStreams&& other) noexcept
-        : driver(other.driver), streams(other.streams) {
-        other.driver = nullptr;
-        other.streams = 0;
-      }
-      HeldStreams& operator=(HeldStreams&& other) noexcept {
-        if (this != &other) {
-          release();
-          driver = other.driver;
-          streams = other.streams;
-          other.driver = nullptr;
-          other.streams = 0;
-        }
-        return *this;
-      }
-      ~HeldStreams() { release(); }
-
-      void release() {
-        MergeAdmissionDriver* target = driver;
-        if (target == nullptr) return;
-        int32_t released = streams;
-        driver = nullptr;
-        streams = 0;
-        {
-          const std::lock_guard<std::mutex> lock(target->mutex);
-          assert(target->inFlightStreams >= released);
-          target->inFlightStreams -= released;
-        }
-        target->admitLoop();
-      }
+      bool busy = false;
     };
 
     class BatchAdmission {
       MergeAdmissionDriver* driver = nullptr;
       IndexRamBudget::Guard ramGuard;
+      SerialLane* borrowed = nullptr;
+      int64_t logicalBytes = 0;
       int32_t streams = 0;
+      bool helper = false;  // holds a BackgroundGate permit
+      bool parked = false;  // held by a partition coordinator, no thread runs it
 
       friend class MergeAdmissionDriver;
 
     public:
       BatchAdmission() = default;
-      BatchAdmission(MergeAdmissionDriver& driver, IndexRamBudget::Guard&& ramGuard, int32_t streams)
-        : driver(&driver), ramGuard(std::move(ramGuard)), streams(streams) {}
+      BatchAdmission(MergeAdmissionDriver& driver, IndexRamBudget::Guard&& guard, SerialLane* borrowed,
+                     int64_t cost, int32_t streams, bool helper = false)
+        : driver(&driver), ramGuard(std::move(guard)), borrowed(borrowed), logicalBytes(cost), streams(streams),
+          helper(helper) {}
       BatchAdmission(const BatchAdmission&) = delete;
       BatchAdmission& operator=(const BatchAdmission&) = delete;
 
       BatchAdmission(BatchAdmission&& other) noexcept
-        : driver(other.driver), ramGuard(std::move(other.ramGuard)), streams(other.streams) {
+        : driver(other.driver), ramGuard(std::move(other.ramGuard)), borrowed(other.borrowed),
+          logicalBytes(other.logicalBytes), streams(other.streams), helper(other.helper), parked(other.parked) {
         other.driver = nullptr;
         other.streams = 0;
+        other.helper = false;
+        other.parked = false;
       }
 
       BatchAdmission& operator=(BatchAdmission&& other) noexcept {
@@ -267,9 +301,15 @@ class SegmentMerger {
           releaseResources(false);
           driver = other.driver;
           ramGuard = std::move(other.ramGuard);
+          borrowed = other.borrowed;
+          logicalBytes = other.logicalBytes;
           streams = other.streams;
+          helper = other.helper;
+          parked = other.parked;
           other.driver = nullptr;
           other.streams = 0;
+          other.helper = false;
+          other.parked = false;
         }
         return *this;
       }
@@ -278,31 +318,30 @@ class SegmentMerger {
         releaseResources(false);
       }
 
-      IndexRamBudget::Guard takeRamGuard() {
-        return std::move(ramGuard);
-      }
-
       bool repriceRam(int64_t bytes) {
-        int64_t oldBytes = ramGuard.size();
-        if (!ramGuard.tryResize(bytes)) return false;
-        if (bytes < oldBytes) driver->admitLoop();
+        int64_t extra = std::max<int64_t>(0, bytes - (borrowed ? borrowed->bytes : 0));
+        if (!ramGuard.tryResize(extra)) return false;
+        logicalBytes = bytes;
         return true;
       }
 
-      void forceRepriceRam(int64_t bytes) {
-        assert(bytes >= ramGuard.size());
-        ramGuard.forceResize(bytes);
-      }
-
-      HeldStreams takeStreams() {
-        assert(driver != nullptr);
-        HeldStreams held(*driver, streams);
-        streams = 0;
-        return held;
-      }
+      int64_t ramBytes() const { return logicalBytes; }
 
       void completeAndAdmit() {
         releaseResources(true);
+      }
+
+      // The task that admitted this batch has handed its work to batches that
+      // run later and keeps only the resources. Running batches alone decide
+      // whether the next one is a helper, and a parked admission holds no
+      // BackgroundGate permit, so a merge whose only admissions are parked
+      // still admits one batch without a permit.
+      void park() {
+        if (driver == nullptr || parked) return;
+        if (std::exchange(helper, false)) BackgroundGate::release();
+        const std::lock_guard<std::mutex> lock(driver->mutex);
+        parked = true;
+        driver->parked++;
       }
 
     private:
@@ -312,8 +351,10 @@ class SegmentMerger {
           return;
         }
         int32_t releasedStreams = streams;
+        bool wasParked = std::exchange(parked, false);
         driver = nullptr;
         streams = 0;
+        if (std::exchange(helper, false)) BackgroundGate::release();
 
         ramGuard.release();
 
@@ -321,8 +362,10 @@ class SegmentMerger {
           const std::lock_guard<std::mutex> lock(target->mutex);
           assert(target->inFlight > 0);
           assert(target->inFlightStreams >= releasedStreams);
+          if (borrowed) borrowed->busy = false;
           target->inFlight--;
           target->inFlightStreams -= releasedStreams;
+          if (wasParked) target->parked--;
         }
 
         if (runAdmit) {
@@ -332,7 +375,9 @@ class SegmentMerger {
     };
 
     struct Batch {
+      SerialLane* lane = nullptr;
       int64_t cost = 0;
+      int64_t postingBytes = 0;
       // Estimated merge work, for ordering only (postings and values processed).
       int64_t work = 0;
       int32_t streams = 0;
@@ -346,13 +391,16 @@ class SegmentMerger {
   private:
     SegmentMerger& merger;
     IndexRamBudget& budget;
-    const int32_t maxStreams;
+    int32_t maxStreams;
     oneapi::tbb::task_group_context context;
     oneapi::tbb::task_group tg;
     std::mutex mutex;
+    SerialLane fields;
+    IndexRamBudget::Guard fieldReservation;
     std::vector<Batch> pending;
     int32_t inFlight = 0;
     int32_t inFlightStreams = 0;
+    int32_t parked = 0;  // admissions in inFlight that no running task holds
     std::exception_ptr callbackFailure;
     IndexRamBudget::MergeDemandRegistration demandRegistration;
 
@@ -367,59 +415,96 @@ class SegmentMerger {
       assert(maxStreams >= MergeCostModel::STREAM_BUDGET_FLOOR);
     }
 
-    void run() {
-      for (;;) {
-        bool admitted = admitLoop();
-        bool force = false;
-        {
-          const std::lock_guard<std::mutex> lock(mutex);
-          if (context.is_group_execution_cancelled()) {
-            break;
-          }
-          if (pending.empty() && inFlight == 0) {
-            break;
-          }
-          force = inFlight == 0 && !pending.empty() && !admitted;
-        }
-
-        if (force) {
-          forceAdmitFirst();
-        }
-
-        tg.wait();
+    ~MergeAdmissionDriver() {
+      demandRegistration.reset();
+      if (!pending.empty()) {
+        // Dropping an unstarted range also releases its coordinator's lease.
+        // Keep the admission state alive until every such lease is gone.
+        context.cancel_group_execution();
+        pending.clear();
       }
-      tg.wait();
-      rethrowCallbackFailure();
+      merger.reservations.returnWork(fieldReservation);
     }
 
-    // Atomically replaces a running parent batch's stream reservation with a
-    // smaller coordinator lease while making its child batches visible.  If
-    // the slots were released first, many text fields could accumulate idle
-    // coordinators and leave no two-stream slot for any range to make progress.
-    void replaceWithBatches(BatchAdmission& parent, int32_t retainedStreams,
-                            HeldStreams& heldStreams, std::vector<Batch>&& batches) {
-      bool accepted = false;
-      {
-        const std::lock_guard<std::mutex> lock(mutex);
-        if (!context.is_group_execution_cancelled()) {
-          assert(parent.driver == this);
-          assert(retainedStreams >= 0 && retainedStreams <= parent.streams);
-          pending.reserve(pending.size() + batches.size());
-          for (auto& batch : batches) {
-            pending.push_back(std::move(batch));
+    void run() {
+      if (pending.empty()) return;
+      for (auto& batch : pending) {
+        fields.bytes = std::max(fields.bytes, batch.cost);
+        fields.streams = std::max(fields.streams, batch.streams);
+        batch.lane = &fields;
+      }
+      auto headerMinimum = merger.minimumCompletion(fields.bytes, fields.streams);
+      Signal::emit("mergeHeaderLane", &budget, &headerMinimum);
+      const auto cap = budget.totalBytes();
+      if (cap && headerMinimum > cap) {
+        fields.bytes = 0;
+        for (auto& batch : pending) {
+          if (merger.minimumCompletion(batch.cost, fields.streams) > cap) {
+            FieldType::Type type;
+            int flags;
+            batchTypeAndFlags(batch.fields, type, flags);
+            if (hasOneDimensionalPoints(type, flags) ||
+                (pricesTermDictionary(type, flags) && merger.postingsWriter.getDirectory().privateTemps.empty()))
+              batch.cost = merger.estimateCost(*batch.space, batch.fields, true) + batch.postingBytes;
+            if (batch.postingBytes && merger.minimumCompletion(batch.cost, fields.streams) > cap) {
+              std::vector<MergeFieldInfo*> inputs;
+              for (auto& field : batch.fields) inputs.push_back(&field);
+              batch.cost -= batch.postingBytes;
+              batch.postingBytes = merger.priceTerms(inputs, flags, {}, {});
+              batch.cost += batch.postingBytes;
+            }
           }
-          std::sort(pending.begin(), pending.end(), longestFirst);
-          int32_t releasedStreams = parent.streams - retainedStreams;
-          assert(inFlightStreams >= releasedStreams);
-          inFlightStreams -= releasedStreams;
-          parent.streams = 0;
-          heldStreams = HeldStreams(*this, retainedStreams);
-          accepted = true;
+          fields.bytes = std::max(fields.bytes, batch.cost);
         }
       }
-      if (accepted) {
-        admitLoop();
+      auto serialMinimum = merger.minimumCompletion(fields.bytes, fields.streams);
+      Signal::emit("mergeSerialLane", &budget, &fields.bytes, &serialMinimum);
+      auto guard = merger.reserveFieldLane(fields.bytes, fields.streams, maxStreams);
+      if (!guard) {
+        auto minimum = merger.minimumCompletion(fields.bytes, fields.streams);
+        auto limit = budget.totalBytes();
+        if (limit && minimum > limit) throw MergeBudgetLimit(minimum, limit);
+        // Publish feasible demand before unwinding so an idle inverter can yield its bytes.
+        int64_t demand = 0;
+        int32_t streams = 0, count = 0;
+        for (const auto& batch : pending) {
+          if (streams + batch.streams > maxStreams) continue;
+          demand += batch.cost;
+          streams += batch.streams;
+          ++count;
+        }
+        Signal::emit("mergeAdmissionDemand", &demand, &streams, &count);
+        demandRegistration.publish(demand);
+        Signal::emit("postingWorkspaceDenied", &merger.postingsWriter.getDirectory());
+        throw MergeBudgetBusy(minimum, demand);
       }
+      {
+        const std::lock_guard lock(mutex);
+        fieldReservation = std::move(*guard);
+        inFlightStreams = fields.streams;
+      }
+      for (;;) {
+        admitLoop();
+        auto status = tg.wait();
+        rethrowCallbackFailure();
+        if (status == oneapi::tbb::canceled) throw std::runtime_error("merge work cancelled");
+        const std::lock_guard lock(mutex);
+        if (pending.empty() && inFlight == 0) break;
+      }
+    }
+
+    void addRanges(SerialLane& lane, std::vector<Batch>&& ranges) {
+      {
+        const std::lock_guard lock(mutex);
+        if (context.is_group_execution_cancelled()) return;
+        pending.reserve(pending.size() + ranges.size());
+        for (auto& batch : ranges) {
+          batch.lane = &lane;
+          pending.push_back(std::move(batch));
+        }
+        std::sort(pending.begin(), pending.end(), longestFirst);
+      }
+      admitLoop();
     }
 
     static bool longestFirst(const Batch& a, const Batch& b) {
@@ -447,14 +532,23 @@ class SegmentMerger {
           int64_t pendingDemand = 0;
           for (size_t i = 0; i < pending.size(); i++) {
             Batch& candidate = pending[i];
-            if (hypotheticalStreams + candidate.streams > maxStreams) {
-              continue;
-            }
-            hypotheticalStreams += candidate.streams;
+            bool borrow = !candidate.lane->busy;
+            int32_t streams = borrow ? 0 : candidate.streams;
+            if (hypotheticalStreams + streams > maxStreams) continue;
+            hypotheticalStreams += streams;
             hypotheticalBatches++;
 
-            auto guard = budget.tryAcquireGuard(candidate.cost);
+            // A batch beyond the first running one is a helper: while
+            // searches run it needs a BackgroundGate permit. Refused, admission
+            // stops until a running batch completes and admits again; with
+            // none running the next batch needs no permit, so the merge
+            // progresses. Parked admissions are in flight but not running.
+            bool helper = inFlight - parked > 0;
+            if (helper && !BackgroundGate::tryAcquire()) break;
+            auto guard = borrow ? std::optional<IndexRamBudget::Guard>(std::in_place, budget, 0)
+                                : budget.tryAcquireGuard(candidate.cost);
             if (!guard) {
+              if (helper) BackgroundGate::release();
               // Pending is longest-work-first.  A RAM-starved candidate consumes
               // virtual stream slots just as if it had admitted, so a cheaper
               // later batch cannot steal the slots being reclaimed for the head
@@ -471,8 +565,10 @@ class SegmentMerger {
             batch = std::move(candidate);
             pending.erase(pending.begin() + (int64_t)i);
             inFlight++;
-            inFlightStreams += batch.streams;
-            admission = BatchAdmission(*this, std::move(*guard), batch.streams);
+            inFlightStreams += streams;
+            if (borrow) batch.lane->busy = true;
+            admission = BatchAdmission(*this, std::move(*guard), borrow ? batch.lane : nullptr, batch.cost, streams,
+                                    helper);
             haveBatch = true;
             admittedAny = true;
             break;
@@ -496,52 +592,11 @@ class SegmentMerger {
       }
     }
 
-    // TODO: overdrafts are currently uncoordinated across writers - every starved
-    // merge force-admits independently, so concurrent collections can overdraw the
-    // budget by one (possibly huge) batch EACH.  See the overdraft-token TODO in
-    // IndexRamBudget.h.
-    bool forceAdmitFirst() {
-      Batch batch;
-      BatchAdmission admission;
-      {
-        const std::lock_guard<std::mutex> lock(mutex);
-        if (context.is_group_execution_cancelled() || pending.empty() || inFlight != 0) {
-          return false;
-        }
-
-        // Only force-admit a batch whose streams fit: unlike RAM, stream slots
-        // must never overdraw (they bound the segment's file count).  Returning
-        // false with pending work is safe from livelock only because held
-        // streams (a partition coordinator's) imply pending two-stream range
-        // work.  replaceWithBatches publishes that work before reducing the
-        // parent to its one-stream lease, so at least one range remains able to
-        // run whenever only coordinator leases remain.
-        size_t selected = pending.size();
-        for (size_t i = 0; i < pending.size(); i++) {
-          if (inFlightStreams + pending[i].streams <= maxStreams) {
-            selected = i;
-            break;
-          }
-        }
-        if (selected == pending.size()) return false;
-
-        batch = std::move(pending[selected]);
-        pending.erase(pending.begin() + (int64_t) selected);
-        IndexRamBudget::Guard guard = budget.forceAcquire(batch.cost);
-        inFlight++;
-        inFlightStreams += batch.streams;
-        admission = BatchAdmission(*this, std::move(guard), batch.streams);
-      }
-
-      spawn(std::move(batch), std::move(admission));
-      // The forced batch is now represented by reserved RAM rather than pending
-      // demand.  Recompute immediately so pressure reclaim targets only the work
-      // that can coexist with its stream reservation.
-      admitLoop();
-      return true;
-    }
-
     void admissionCallback() noexcept {
+      {
+        const std::lock_guard lock(mutex);
+        if (!fieldReservation) return;
+      }
       try {
         admitLoop();
       } catch (...) {
@@ -568,8 +623,15 @@ class SegmentMerger {
       mutable BatchAdmission admission;
 
       void operator()() const {
-        ReadScopeBinding binding(&driver->merger.reads.scope);
-        batch.body(*driver, batch, admission);
+        ReadFrameBinding binding(ReadFrame::independent(&driver->merger.reads.scope));
+        Signal::emit("mergeFieldLane", &batch.name, admission.borrowed);
+        {
+          // What a batch reads is released with the batch: a merger-lifetime
+          // pin of every field's inputs outgrows the cache.
+          OperationReadScope batchReads;
+          ReadFrameBinding batchBinding(ReadFrame::independent(&batchReads.scope));
+          batch.body(*driver, batch, admission);
+        }
         Signal::emit("segmentMergeBody");
         admission.completeAndAdmit();
       }
@@ -583,133 +645,201 @@ class SegmentMerger {
     }
   };
 
-  std::span<const std::shared_ptr<SegmentCore>> cores;
-  OperationReadScope reads;  // Covers prepared readers retained by follow-on partition batches.
-  IndexRamBudget::Guard rowMapsRam;
+  std::span<const MergeInput> inputs;
+  OperationReadScope reads;  // Planning, row maps and admission; each batch body reads under its own scope.
+  MergeReservations& reservations;
   Space root;
   std::vector<std::unique_ptr<Space>> children;
   PostingsWriter& postingsWriter;
   IndexRamBudget& ramBudget;
   std::mutex stagedRamMutex;
-  IndexRamBudget::Guard stagedRam;
-  // Current schema, for per-resource stored-fields formats.
+  int64_t stagedUsed = 0;
+  int64_t stagedLimit = 0;
+  int64_t lateBitmapBytes = 0;
+  // Current schema: per-resource stored-fields formats, and text merges drop
+  // postings levels and norms it no longer asks for.
   const Schema& schema;
   StoredDictionaryRegistry& storedDictionaries;
   const uint64_t estimatedOutputBytes;
   const int32_t streamBudget;
+  const size_t fileBufferBytes;
   int64_t termPartitionMinBytes;
   int64_t termPartitionMinRangeBytes;
   int32_t termPartitionMaxRanges;
+  // Replay merges whose per-source term ord maps (replayOrdMapBytes) reach
+  // this write them to scratch files instead of the heap.
+  int64_t ordMapSpillMinBytes;
 
+  MergeOrder order;
+  bool reorder = false;
 public:
+  // Resident descriptor batch and position payload per arbitrary term.
+  size_t postingRunBytes = 1 << 20;
+  // Bytes of one source stream a term merge keeps pinned over a cached file.
+  // A single term larger than this is pinned whole.
+  static inline uint64_t readWindowBytes = 1 << 20;
+  static inline int64_t storedRunBodyBytes = MergeCostModel::STORED_RUN_BODY_BYTES;
 
-  size_t rowMapBytes() const {
-    size_t bytes = 0;
-    auto count = [&](const Space& space) {
-      for (const auto& seg : space.segs) bytes += seg.remap.capacity() * sizeof(int32_t);
-    };
-    count(root);
-    for (const auto& child : children) count(*child);
-    return bytes;
-  }
+  const MergeOrder& placement() const { return order; }
+
+  size_t rowMapBytes() const { return reservations.maps(); }
 
   int32_t mapDocId(size_t sourceOrd, int32_t localDocId) const {
-    auto [docId, deleted] = root.segs[sourceOrd].remapDocId(localDocId);
-    return deleted ? -1 : docId;
+    return order.mapLocal(sourceOrd, localDocId);
   }
 
-  // The mapping mapDocId applies to input `sourceOrd`: its remap table (empty
-  // when every doc survives in order) and its base in the merged segment.
-  std::pair<std::span<const int32_t>, int32_t> docMapping(size_t sourceOrd) const {
-    return {root.segs[sourceOrd].remap, root.segs[sourceOrd].base};
-  }
-
-
+  // Whether this merge wrote its root documents in a planned order rather
+  // than concatenating its sources.
+  bool reordered() const { return reorder; }
 
   // Set when the merge drops the inputs' _source_ (the store is off): their
   // source readers by input ordinal, null for an input without one. Values of
   // source-backed stored fields are written out of them into stored fields.
   std::function<std::unique_ptr<SourceReader>(size_t)> openDroppedSource;
 
-  SegmentMerger(std::span<const std::shared_ptr<SegmentCore>> cores, std::span<LiveDocs*> liveDocs,
-                PostingsWriter& postingsWriter, IndexRamBudget& ramBudget,
+  SegmentMerger(std::span<const MergeInput> inputs,
+                PostingsWriter& postingsWriter, MergeReservations& reserves,
                 int64_t termPartitionMinBytes, int64_t termPartitionMinRangeBytes,
                 int32_t termPartitionMaxRanges, const Schema& schema,
-                StoredDictionaryRegistry& storedDictionaries)
-  : cores(cores), root(SpaceOrdinal::ROOT, liveDocs), postingsWriter(postingsWriter), ramBudget(ramBudget),
-    stagedRam(ramBudget, 0),
+                StoredDictionaryRegistry& storedDictionaries,
+                int64_t ordMapSpillMinBytes = MergeCostModel::ORD_MAP_SPILL_MIN_BYTES)
+  : inputs(inputs), reservations(reserves), root(SpaceOrdinal::ROOT), postingsWriter(postingsWriter), ramBudget(reserves.budget),
     schema(schema), storedDictionaries(storedDictionaries),
-    estimatedOutputBytes(estimateOutputBytes(cores)),
+    estimatedOutputBytes(estimateOutputBytes(inputs)),
     streamBudget(MergeCostModel::streamBudgetForBytes(estimatedOutputBytes)),
+    fileBufferBytes(postingsWriter.getDirectory().privateTemps.empty() ? 0 :
+        std::clamp<uint64_t>(estimatedOutputBytes, 1024, File::NORMAL_WRITE_BUFFER)),
     termPartitionMinBytes(termPartitionMinBytes),
     termPartitionMinRangeBytes(termPartitionMinRangeBytes),
-    termPartitionMaxRanges(termPartitionMaxRanges)
+    termPartitionMaxRanges(termPartitionMaxRanges), ordMapSpillMinBytes(ordMapSpillMinBytes), order(inputs, schema.indexSort, reservations)
   {
-    assert(cores.size() == liveDocs.size());
-    root.preaders.reserve(cores.size());
-    for (const auto& core : cores) root.preaders.push_back(&core->rootReader());
     assert(termPartitionMinBytes >= 0 && termPartitionMinRangeBytes > 0);
     assert(termPartitionMaxRanges == MergeCostModel::DERIVED_TERM_RANGES
            || (termPartitionMaxRanges >= 2
                && termPartitionMaxRanges <= MergeCostModel::MAX_TERM_PARTITIONS));
-    postingsWriter.setStagedRamAccounting([this](int64_t delta) noexcept {
+    postingsWriter.setOutputAccounting([this](int64_t delta, bool staging) {
+      if (!staging) return true; // The field owns its encoder and finalization workspace.
       const std::lock_guard lock(stagedRamMutex);
-      stagedRam.adjustSize(delta);
-    });
+      if (delta > stagedLimit - stagedUsed) {
+        Signal::emit("mergeStagingRefused");
+        return false;
+      }
+      stagedUsed += delta;
+      assert(stagedUsed >= 0);
+      return true;
+    }, fileBufferBytes ? fileBufferBytes : SIZE_MAX);
   }
 
   ~SegmentMerger() {
-    assert(stagedRam.size() == 0);
-    postingsWriter.setStagedRamAccounting({});
+    assert(stagedUsed == 0);
+    postingsWriter.setOutputAccounting({});
   }
 
-  void merge() {
-    ReadScopeBinding binding(&reads.scope);
+  // All file buffers and staged streams have closed. Retain the output
+  // delete bits and at most one private diff generation through swap.
+  void finishedOutput() { reservations.resize(reservations.output, lateBitmapBytes); }
+
+  int64_t outputReservation() const { return reservations.output.size(); }
+
+  std::optional<IndexSortEligibility> merge() {
+    const auto& plan = order.evidence();
+    ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
     auto guard = MemPool::threadLocalPoolGuard();
-    prepareSpace(root);
+    prepareRoot();
     // Set maxDoc to total number of live documents
     postingsWriter.setMaxDoc(root.maxDoc);
+    planReorder(plan);
 
     MERGER_DEBUG("SegmentMerger: total live docs to merge: {}, estimated bytes: {}, stream budget: {}",
                  root.maxDoc, estimatedOutputBytes, streamBudget);
+    // Price required row-space metadata before buying inline staging.
+    reservations.require(reservations.output, outputFloor(2));
     writeRootVersions();
     prepareChildren();
-    assert(rowMapsRam.size() == (int64_t)rowMapBytes());
+    assert(!reorder || children.empty());
     Signal::emit("mergeRowMaps", this);
     std::vector<MergeAdmissionDriver::Batch> batches;
+    Signal::emit("mergePostingPlan", &postingsWriter.getDirectory(), &postingRunBytes);
+    lateBitmapBytes = (int64_t)screaming::FixedBitSet::sizeInWords(root.maxDoc) * sizeof(uint64_t);
+    size_t largestDiff = 0;
+    for (const auto& src : inputs)
+      largestDiff = std::max(largestDiff, (size_t)screaming::FixedBitSet::sizeInWords(src.core->rootReader().maxDoc()));
+    lateBitmapBytes += sizeof(LiveDocs) + largestDiff * sizeof(uint64_t);
     planFields(root, batches);
     for (auto& child : children) planFields(*child, batches);
+    if (batches.empty()) reservations.require(reservations.output, outputFloor(2));
     std::sort(batches.begin(), batches.end(), MergeAdmissionDriver::longestFirst);
 
     MergeAdmissionDriver driver(*this, ramBudget, streamBudget, std::move(batches));
     driver.run();
+    order.releaseReplay();
 
     // Caller is responsible for calling postingsWriter.finish()
     // so it can collect the filenames written.
+    return plan;
   }
 
 private:
-  void reserveRowMap(std::vector<int32_t>& map, int32_t count) {
-    assert(map.empty() && map.capacity() == 0);
-    // One reservation grows before each allocation. Parent maps determine
-    // child sizes, and both stay charged until the merger releases its maps.
-    int64_t bytes = (int64_t)count * sizeof(int32_t);
-    if (rowMapsRam) rowMapsRam.forceResize(rowMapsRam.size() + bytes);
-    else rowMapsRam = ramBudget.forceAcquire(bytes);
-    map.reserve(count);
-    if (map.capacity() != (size_t)count) {
-      rowMapsRam.forceResize(rowMapsRam.size() + (int64_t)(map.capacity() - count) * sizeof(int32_t));
-    }
+  int64_t outputFloor(int32_t streams) const {
+    // Physical spill files retain their buffers through finish. Include the
+    // primary file and the streams already opened for row-space metadata.
+    return lateBitmapBytes + (std::max(2, streams) + 1) * (int64_t)fileBufferBytes;
   }
 
-  void prepareSpace(Space& space) {
-    space.segs.reserve(space.preaders.size());
-    space.fieldCursors.reserve(space.preaders.size());  // This is important since we take pointers to these! Pool allocate later...
+  void reserveMetadata(IndexRamBudget::Guard& lease, int64_t bytes) {
+    assert(!stagedUsed);
+    stagedLimit = 0;
+    reservations.resize(reservations.output, outputFloor(2));
+    if (&lease == &reservations.children) {
+      auto minimum = reservations.minimum(lease, bytes);
+      Signal::emit("mergeChildMinimum", &ramBudget, &minimum);
+    }
+    reservations.require(lease, bytes);
+    auto extra = std::clamp<int64_t>(reservations.available(), 0, 64 << 10);
+    if (reservations.resize(reservations.output, outputFloor(2) + extra)) stagedLimit = extra;
+  }
+
+  int64_t minimumCompletion(int64_t lane, int32_t streams) const {
+    return reservations.minimum(reservations.output, lane + outputFloor(streams));
+  }
+
+  std::optional<IndexRamBudget::Guard> reserveFieldLane(int64_t lane, int32_t streams, int32_t& maxStreams) {
+    // All pre-field checkouts are closed. Claim the minimum in one operation,
+    // then buy further file slots and inline staging only with spare capacity.
+    assert(!stagedUsed);
+    const int64_t minimum = outputFloor(streams) + lane;
+    if (!reservations.resize(reservations.output, minimum)) return {};
+    auto cap = ramBudget.totalBytes();
+    int64_t spare = cap ? std::max<int64_t>(0, cap - ramBudget.reservedBytes()) : INT64_MAX;
+    auto files = postingsWriter.getDirectory().preferredMergeOutputFiles();
+    maxStreams = (int32_t)std::clamp<uint64_t>(files ? files - 1 : 0, streams, maxStreams);
+    Signal::emit("mergeOutputStreams", &maxStreams);
+    if (fileBufferBytes) {
+      int32_t extra = (int32_t)std::min<int64_t>(maxStreams - streams, spare / (int64_t)fileBufferBytes);
+      maxStreams = streams + extra;
+      spare -= extra * (int64_t)fileBufferBytes;
+    }
+    // Each open stream can stage up to its ordinary file threshold. Share
+    // the available capacity when a tight cap cannot cover them all.
+    int64_t desired = std::clamp<uint64_t>(estimatedOutputBytes, 64 << 10,
+        (uint64_t)maxStreams * PostingsWriter::RAM_SPILL_BYTES);
+    stagedLimit = std::min(desired, spare);
+    if (!reservations.resize(reservations.output, outputFloor(maxStreams) + lane + stagedLimit)) {
+      maxStreams = streams;
+      stagedLimit = 0;
+    }
+    return reservations.output.splitWork(lane);
+  }
+
+  void prepareRoot() {
+    auto& space = root;
+    space.segs.reserve(inputs.size());
+    space.fieldCursors.reserve(inputs.size());  // This is important since we take pointers to these! Pool allocate later...
 
     int64_t totalLive = 0;  // used to set each segment base, will be equal to total live docs after the loop
-    for (size_t i = 0; i < space.preaders.size(); i++) {
-      auto preader = space.preaders[i];
-      auto segLiveDocs = space.liveDocs[i];
+    for (size_t i = 0; i < inputs.size(); i++) {
+      auto* preader = &inputs[i].core->rootReader();
+      auto segLiveDocs = inputs[i].live.get();
       
       MERGER_DEBUG("SegmentMerger: segment {}, maxDoc={}, liveDocs={}",
                i, preader->maxDoc(), segLiveDocs ? segLiveDocs->numLive() : preader->maxDoc());
@@ -718,26 +848,17 @@ private:
       FieldCursor& fieldCursor = space.fieldCursors.back();
 
       int32_t numLive = segLiveDocs ? segLiveDocs->numLive() : preader->maxDoc();
-      space.segs.emplace_back(preader, &fieldCursor, numLive, totalLive, (int)i);
+      space.segs.emplace_back(preader, &fieldCursor, numLive, 0, (int)i, &order.source(i));
       totalLive += numLive;
     }
     space.maxDoc = (int32_t)totalLive;
-    // Now build the docId maps based on liveDocs, then release the liveDocs.
-    for (size_t i = 0; i < space.segs.size(); i++) {
-      auto& seg = space.segs[i];
-      auto* live = space.liveDocs[i];
-      if (live && live->numLive() != seg.postingsReader->maxDoc()) {
-        reserveRowMap(seg.remap, seg.postingsReader->maxDoc());
-        buildDocIdMapping(seg.postingsReader->maxDoc(), live, seg.remap);
-      }
-      // TODO: pass the actual liveDocs shared_ptr into the merger so we can release them.
-    }
+
   }
 
   void prepareChildren() {
     std::set<std::string> paths;
-    for (const auto& core : cores) {
-      for (size_t i = 1; i < core->spaces().size(); i++) paths.emplace(core->spaces()[i].path);
+    for (const auto& input : inputs) {
+      for (size_t i = 1; i < input.core->spaces().size(); i++) paths.emplace(input.core->spaces()[i].path);
     }
     std::map<std::string, Space*, std::less<>> spaces;
     for (const auto& path : paths) {
@@ -746,26 +867,24 @@ private:
       Space* parent = parentPath.empty() ? &root : found == spaces.end() ? nullptr : found->second;
       if (!parent) continue;
       auto space = std::make_unique<Space>(SpaceOrdinal::ROOT);
-      space->preaders.reserve(cores.size());
-      space->segs.reserve(cores.size());
-      space->fieldCursors.reserve(cores.size());
+      space->segs.reserve(inputs.size());
+      space->fieldCursors.reserve(inputs.size());
       int64_t total = 0;
-      for (size_t i = 0; i < cores.size(); i++) {
-        auto* reader = cores[i]->spaceReader(path);
+      for (size_t i = 0; i < inputs.size(); i++) {
+        auto* reader = inputs[i].core->spaceReader(path);
         const auto& owner = parent->segs[i];
         int32_t count = 0;
         if (reader && owner.numLive) {
           if (owner.numLive == owner.postingsReader->maxDoc()) count = reader->maxDoc();
           else {
-            OwnershipShape::Cursor cursor(*cores[i]->ownership(path));
+            OwnershipShape::Cursor cursor(*inputs[i].core->ownership(path));
             for (int32_t p = 0; p < owner.postingsReader->maxDoc(); p++) {
-              if (owner.remapDocId(p).second) continue;
+              if (!owner.isLive(p)) continue;
               auto family = cursor.seek(p);
               count += family.end - family.first;
             }
           }
         }
-        space->preaders.push_back(reader);
         FieldCursor* fields = nullptr;
         if (count) {
           space->fieldCursors.emplace_back(*reader);
@@ -780,23 +899,31 @@ private:
       space->ordinal = postingsWriter.addSpace(path);
       const auto* type = dynamic_cast<const NestedFieldType*>(schema.getFieldTypePtr(path));
       bool reverseMap = !type || type->reverseMap;
-      auto shapeRam = ramBudget.forceAcquire(OwnershipWriter::workspaceBytes(parent->maxDoc, space->maxDoc, reverseMap));
+      int64_t shapeBytes = OwnershipWriter::workspaceBytes(parent->maxDoc, space->maxDoc, reverseMap);
+      int64_t mapBytes = 0;
+      for (const auto& child : space->segs) {
+        if (child.numLive && child.numLive != child.postingsReader->maxDoc())
+          mapBytes += (int64_t)child.postingsReader->maxDoc() * sizeof(int32_t);
+      }
+      auto wanted = reservations.children.size() + shapeBytes + mapBytes;
+      reserveMetadata(reservations.children, wanted);
+      auto shapeRam = reservations.children.splitWork(shapeBytes);
+      auto release = scope_guard([&] { reservations.returnWork(shapeRam); });
       OwnershipWriter shape(postingsWriter, reverseMap);
       int32_t end = 0, owners = 0;
-      for (size_t i = 0; i < cores.size(); i++) {
+      for (size_t i = 0; i < inputs.size(); i++) {
         const auto& owner = parent->segs[i];
         auto& child = space->segs[i];
-        auto* reader = space->preaders[i];
+        auto* reader = inputs[i].core->spaceReader(path);
         if (child.numLive && child.numLive != reader->maxDoc()) {
-          reserveRowMap(child.remap, reader->maxDoc());
           child.remap.assign(reader->maxDoc(), -1);
         }
         int32_t local = 0;
         std::optional<OwnershipShape::Cursor> cursor;
-        if (reader) cursor.emplace(*cores[i]->ownership(path));
+        if (reader) cursor.emplace(*inputs[i].core->ownership(path));
         if (!owner.numLive) continue;
         for (int32_t p = 0; p < owner.postingsReader->maxDoc(); p++) {
-          if (owner.remapDocId(p).second) continue;
+          if (!owner.isLive(p)) continue;
           auto family = cursor ? cursor->seek(p) : OwnershipShape::Family{p, 0, 0};
           if (!child.remap.empty()) {
             for (int32_t row = family.first; row < family.end; row++) child.remap[row] = local++;
@@ -845,15 +972,32 @@ private:
         }
       }
 
+      // Stored resources describe chunks across fields. Ordinary records
+      // contribute type, flags and codec parts only if a populated row survives.
+      inspectMergeRead(MergeReadOrigin::INPUT, [&] {
+        std::erase_if(batch.fields, [](const auto& f) { return !f.record->stored() && !hasLiveFieldValues(f); });
+      });
+      if (batch.fields.empty()) continue;
+
       // Check before route selection, cost estimation, or dispatching field work.
       for (const auto& field : batch.fields) {
         requireCompatibleType(*batch.fields.front().record, *field.record);
+        // A merged string field keeps either its terms or its bytes column, so
+        // mixed sources would lose the values of the column-only ones.
+        if (FieldType::storage(field.record->type) == FieldType::Storage::TERMS &&
+            MergeFieldSignature::hasBytesColumn(*field.record) !=
+                MergeFieldSignature::hasBytesColumn(*batch.fields.front().record))
+          throw mixedStringStorage(batch.name);
       }
 
       // If merging would break any of the segment max constraints (i.e. number of unique terms in a field)
       // we could bail early.
 
       batch.cost = estimateCost(space, batch.fields);
+      if (reorder && !batch.fields.front().record->stored()) {
+        batch.postingBytes = pricePostingStreams(batch.fields);
+        batch.cost += batch.postingBytes;
+      }
       batch.work = estimateWork(batch.fields);
       if (batch.fields[0].record->stored()) {
         auto format = storedFormat(batch.name);
@@ -872,10 +1016,10 @@ private:
     }
   }
 
-  static uint64_t estimateOutputBytes(std::span<const std::shared_ptr<SegmentCore>> cores) {
+  static uint64_t estimateOutputBytes(std::span<const MergeInput> inputs) {
     uint64_t total = 0;
-    for (const auto& core : cores) {
-      uint64_t bytes = core->sizeInBytes();
+    for (const auto& input : inputs) {
+      uint64_t bytes = input.core->sizeInBytes();
       total = bytes > std::numeric_limits<uint64_t>::max() - total
           ? std::numeric_limits<uint64_t>::max() : total + bytes;
     }
@@ -896,23 +1040,13 @@ private:
 
   static bool hasLiveFieldValues(const MergeFieldInfo& field) {
     const auto& seg = *field.seg;
-    // Indexed terms without a column also write row presence. Text records it
-    // with the norms, including rows whose analysis produced no terms.
-    if (seg.numLive == 0) return false;
-    int32_t docsWithField = field.record->docsWithField;
-    // If there are more populated rows than deletes, at least one survives.
-    if (docsWithField > seg.postingsReader->maxDoc() - seg.numLive) return true;
-
-    DocsReader docs(*seg.postingsReader, *field.record);
-    assert(docs.bitset());
-    auto rows = docs.bitmapIterator();
-    for (int32_t row = rows.next(); row != screaming::BitSet::END; row = rows.next()) {
-      if (!seg.remapDocId(row).second) return true;
-    }
-    return false;
+    return hasLiveFieldValue(*seg.postingsReader, *field.record, seg.numLive,
+                                    [&](int32_t row) { return seg.isLive(row); });
   }
 
-  static void batchTypeAndFlags(std::span<const MergeFieldInfo> fields, FieldType::Type& type, int32_t& allFlags) {
+  // Over MergeFieldInfo or FieldCostSource: both name the record `record`.
+  template <class Fields>
+  static void batchTypeAndFlags(const Fields& fields, FieldType::Type& type, int32_t& allFlags) {
     type = FieldType::Type::NONE;
     allFlags = 0;
     bool allIndexed = true;
@@ -937,26 +1071,225 @@ private:
     }
   }
 
-  int64_t estimateCost(const Space& space, std::span<const MergeFieldInfo> fields) const {
+  static int64_t pointValueBound(const MergeFieldInfo& field) {
+    auto& seg = *field.seg;
+    auto& info = *field.record;
+    if (!seg.hasDeletes()) return info.numValues;
+    if (info.numValues == info.docsWithField) return std::min(seg.numLive, info.docsWithField);
+    return info.numValues;
+  }
+
+  static int64_t survivingPointBound(const MergeFieldInfo& field) {
+    auto& seg = *field.seg;
+    auto& info = *field.record;
+    if (!seg.hasDeletes() || info.numValues == info.docsWithField) return pointValueBound(field);
+    OperationReadScope reads;
+    ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
+    ColumnShape shape(*seg.postingsReader, info);
+    ColumnShape::Cursor cursor(shape);
+    const int32_t maxDoc = seg.postingsReader->maxDoc();
+    bool survivors = seg.numLive <= maxDoc - seg.numLive;
+    int64_t values = 0;
+    if (seg.rootMap) {
+      const auto& bits = *seg.rootMap->live;
+      auto next = [&](int32_t from) {
+        if (from == maxDoc) return maxDoc;
+        return survivors ? bits.nextSetBit(from, maxDoc) : bits.nextClearBit(from);
+      };
+      for (int32_t doc = next(0); doc < maxDoc; doc = next(doc + 1))
+        if (cursor.seek(doc)) values += cursor.count();
+    } else {
+      // Child compaction has a dense local remap instead of root live words.
+      for (int32_t doc = 0; doc < maxDoc; ++doc)
+        if (seg.isLive(doc) == survivors && cursor.seek(doc)) values += cursor.count();
+    }
+    Signal::emit("countPointSpans", seg.postingsReader, (void*)&info);
+    return survivors ? values : info.numValues - values;
+  }
+
+  int64_t postingHeaderBound(std::span<MergeFieldInfo*> fields, int flags,
+                             std::optional<std::string_view> lower = {}, std::optional<std::string_view> upper = {}) const {
+    using Bounds = field_parts::DictionaryBounds;
+    std::vector<const MergeFieldInfo*> sorted;
+    for (auto* field : fields) {
+      auto bounds = field->record->dictionaryBounds();
+      if (!bounds || !boundsExcludeTermRange(*bounds, lower, true, upper, false)) sorted.push_back(field);
+    }
+    if (std::ranges::none_of(sorted, [](auto* f) {
+          return f->seg->rootMap && f->seg->rootMap->kind != MergeOrder::Class::CONTIGUOUS;
+        })) return 0;
+    auto lo = [](auto* field) {
+      auto bounds = field->record->dictionaryBounds();
+      return bounds ? std::string_view(bounds->lower) : std::string_view{};
+    };
+    std::ranges::sort(sorted, {}, lo);
+    int64_t maximum = 0;
+    for (size_t i = 0; i < sorted.size();) {
+      size_t begin = i;
+      int64_t docs = 0, deltas = 0;
+      bool mixed = false;
+      std::optional<std::string_view> last;
+      do {
+        auto& field = *sorted[i++];
+        const auto& seg = *field.seg;
+        mixed |= seg.rootMap && seg.rootMap->kind != MergeOrder::Class::CONTIGUOUS;
+        auto bounds = field.record->dictionaryBounds();
+        if (!bounds || bounds->upperMode == Bounds::Upper::UNBOUNDED) last.reset();
+        else if (i == begin + 1 || last)
+          last = std::max(last.value_or(std::string_view{}), std::string_view(bounds->upper));
+        if (!seg.arbitrary()) continue;
+        const auto& totals = field.record->indexedTotals();
+        int64_t df = std::min<int64_t>(field.record->docsWithField, totals.sumDocFreq - totals.numTerms + 1);
+        if (df > 1) {
+          docs += std::min<int64_t>(df, seg.numLive);
+          if (FieldType::hasPositions(flags)) {
+            deltas += externalPositionBound(df, df + totals.sumTotalTermFreq - totals.sumDocFreq);
+          }
+        }
+      } while (i < sorted.size() && (!last || lo(sorted[i]) <= *last));
+      if (mixed) maximum = std::max(maximum, postingWorkspaceBytes(flags, i > begin + 1 ? i - begin : 0,
+          docs, deltas, postingRunBytes, postingsWriter.getDirectory().privateTemps.empty()));
+    }
+    return maximum;
+  }
+
+  int64_t pricePostingStreams(std::span<MergeFieldInfo> fields) const {
+    FieldType::Type type;
+    int flags;
+    batchTypeAndFlags(fields, type, flags);
+    if (!(flags & FieldType::INDEX_DOCS)) return 0;
+    std::vector<MergeFieldInfo*> inputs;
+    for (auto& field : fields) inputs.push_back(&field);
+    return postingHeaderBound(inputs, flags);
+  }
+
+  struct StoredBody {
+    int32_t dest;
+    uint32_t length;
+    uint64_t offset;
+    size_t payloadBytes() const { return length; }
+  };
+  using StoredRuns = DestinationRuns<StoredBody, offsetof(StoredBody, offset)>;
+
+  StoredRuns::Plan storedRunPlan(std::span<const MergeFieldInfo> fields) const {
+    size_t docs = 0, bytes = 0;
+    for (auto& field : fields) {
+      if (!field.seg->arbitrary()) continue;
+      auto& part = *field.record->stored();
+      docs += field.seg->numLive;
+      auto chunks = std::min(field.seg->numLive, part.numChunks);
+      bytes += (size_t)chunks * part.maxChunkBytes;
+    }
+    bool resident = postingsWriter.getDirectory().privateTemps.empty();
+    return StoredRuns::Plan::make(docs, bytes, 32768,
+                                  storedRunBodyBytes, resident);
+  }
+
+  static bool pricesTermDictionary(FieldType::Type type, int flags) {
+    auto storage = FieldType::storage(type);
+    return (flags & FieldType::INDEX_DOCS) && (storage == FieldType::Storage::TEXT || storage == FieldType::Storage::TERMS);
+  }
+
+  // Every block separator is a prefix of an input term. Refine the resident
+  // trie bound only when the header price would otherwise park the merge.
+  static size_t longestDictionaryTerm(std::span<const MergeFieldInfo> fields) {
+    size_t longest = 0;
+    for (const auto& field : fields) {
+      auto count = field.record->indexedTotals().numTerms;
+      if (!count) continue;
+      OperationReadScope reads;
+      ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
+      MemPool pool;
+      TermsEnum terms(pool, *field.seg->postingsReader, *field.record, TermsEnum::Exact{});
+      TermsEnum::OrdinalCursor block;
+      for (int64_t i = 0; i < count; ++i) {
+        terms.seekOrd(i, block);
+        longest = std::max(longest, std::string_view(terms.term()).size());
+        if (longest == PackedTerm::MAX_LEN) return longest;
+      }
+    }
+    return longest;
+  }
+
+  int64_t estimateCost(const Space& space, std::span<const MergeFieldInfo> fields, bool refine = false) const {
     assert(!fields.empty());
     if (fields[0].record->stored()) {
       StoredChunkFormat format = storedFormat(std::string_view(fields[0].record->name));
-      int64_t maxChunkBytes = format.chunkTarget;
+      int64_t largest = format.chunkTarget, orderedReaders = 0, largestTransient = 0;
+      bool stage = false;
+      uint64_t namesBound = 0;
       for (const auto& field : fields) {
-        maxChunkBytes = std::max(
-            maxChunkBytes,
-            field.record->stored()->maxChunkBytes);
+        auto& part = *field.record->stored();
+        largest = std::max(largest, part.maxChunkBytes);
+        namesBound += std::min<uint64_t>(UINT32_MAX - namesBound, part.namesBytes);
+        auto bytes = std::max<int64_t>(format.chunkTarget, part.maxChunkBytes)
+            + StoredChunkDecompressor::contextBytes(part.codec);
+        if (field.seg->rootMap && field.seg->rootMap->kind == MergeOrder::Class::MONOTONE)
+          orderedReaders += bytes;
+        else largestTransient = std::max(largestTransient, bytes);
+        stage |= field.seg->arbitrary();
       }
-      // Stored-field merge processes one source segment at a time.  The
-      // value-scaled buffers are: source decompressed chunk, writer per-doc
-      // staging, writer chunk body, writer assembled uncompressed chunk, and
-      // compression output.  LIGHT_BYTES covers fixed stream/mono scratch,
-      // the small compress-bound overhead above 1x and a ZSTD source's
-      // decompression context; a ZSTD output adds its compression context.
-      return MergeCostModel::storedFieldsBytes(maxChunkBytes)
-          + StoredChunkCompressor::contextBytes(format, maxChunkBytes);
+      // The output can cross the target by one source document. The input
+      // readers coexist during interleave; arbitrary staging visits one at a time.
+      // Every encoded field used at least two bytes for its ID and count.
+      // The merged table can widen the ID by at most four varint bytes.
+      auto idBytes = std::max<int64_t>(1, (std::bit_width(namesBound) + 6) / 7);
+      auto output = format.chunkTarget + largest + largest / 2 * (idBytes - 1) + (int64_t)sizeof(int32_t);
+      return (int64_t)storedRunPlan(fields).workspace() + MergeCostModel::storedFieldsBytes(output) + StoredFieldsWriter::directoryWorkspaceBytes(space.maxDoc)
+          + StoredChunkCompressor::contextBytes(format, output) + orderedReaders + largestTransient
+          + (stage ? largest : 0);
     }
 
+    FieldType::Type type;
+    int32_t allFlags;
+    batchTypeAndFlags(fields, type, allFlags);
+    bool points = hasOneDimensionalPoints(type, allFlags);
+    std::vector<FieldCostSource> sources;
+    sources.reserve(fields.size());
+    for (const auto& field : fields) {
+      sources.push_back({field.record.get(),
+                         points ? (refine ? survivingPointBound(field) : pointValueBound(field)) : field.record->numValues,
+                         field.seg->postingsReader->maxDoc(), field.seg->arbitrary()});
+    }
+    FieldCostContext context;
+    context.mergedMaxDoc = space.maxDoc;
+    context.rootSpace = space.ordinal == SpaceOrdinal::ROOT;
+    context.rootMaxDoc = root.maxDoc;
+    context.reorder = reorder;
+    context.filesystemTemps = !postingsWriter.getDirectory().privateTemps.empty();
+    if (refine && !context.filesystemTemps && pricesTermDictionary(type, allFlags))
+      context.longestTerm = longestDictionaryTerm(fields);
+    context.ordMapSpillMinBytes = ordMapSpillMinBytes;
+    context.idFilter = postingsWriter.idFilterOptions;
+    return estimateFieldCost(sources, context);
+  }
+
+public:
+  // One source of a field's merge, as its cost estimate sees it.
+  struct FieldCostSource {
+    const DecodedFieldRecord* record;
+    int64_t pointValues;  // point values the merge may emit; numValues bounds them
+    int32_t maxDoc;       // the source's rows in this space
+    bool arbitrary = false;  // its rows land out of source order (an index sort)
+  };
+
+  // Merge-wide inputs to a field's cost.
+  struct FieldCostContext {
+    int64_t mergedMaxDoc = 0;  // the merged row space
+    bool rootSpace = false;
+    int64_t rootMaxDoc = 0;  // merged root rows: a reordered text field's norms
+    bool reorder = false;    // the merge writes rows in a planned order
+    bool filesystemTemps = false;
+    size_t longestTerm = PackedTerm::MAX_LEN;  // bounds the term dictionary trie
+    int64_t ordMapSpillMinBytes = MergeCostModel::ORD_MAP_SPILL_MIN_BYTES;
+    IdFilter::Options idFilter;
+  };
+
+  // RAM a non-stored field's merge holds at its peak, from its sources'
+  // field infos. estimateCost prices a merger's batches with it; merge
+  // selection prices candidates with it before a merger exists.
+  static int64_t estimateFieldCost(std::span<const FieldCostSource> fields, const FieldCostContext& context) {
+    assert(!fields.empty());
     FieldType::Type type;
     int32_t allFlags;
     batchTypeAndFlags(fields, type, allFlags);
@@ -967,52 +1300,127 @@ private:
     int64_t synthesizedPointValues = 0;
     bool ordColumn = true;
     bool replay = false;
+    int64_t arbitraryPointValues = 0;
     for (const auto& field : fields) {
+      assert(compatiblePersistedType(*fields.front().record, *field.record));
+      assert(storage != FieldType::Storage::TERMS ||
+             (field.record->bytesColumn() != nullptr) == (fields.front().record->bytesColumn() != nullptr));
       ordColumn = ordColumn && mergesOrdColumn(*field.record);
       replay = replay || replaysOrdColumn(*field.record);
       docsWithField += field.record->docsWithField;
-      auto values = field.record->numValues;
+      auto values = hasOneDimensionalPoints(type, allFlags) ? field.pointValues : field.record->numValues;
       numValues += values;
-      if (!field.record->points()) synthesizedPointValues += values;
+      if (!field.record->points()) {
+        synthesizedPointValues += values;
+      } else if (field.arbitrary) {
+        arbitraryPointValues += values;
+      }
+    }
+    // The field or lexical range adds its posting workspace to this codec cost.
+    int64_t reorderBytes = 0;
+    if (context.reorder) {
+      if (storage == FieldType::Storage::TEXT) reorderBytes = context.rootMaxDoc * MergeCostModel::REORDER_NORM_BYTES;
+      else if (fields.front().record->numberColumn() || fields.front().record->bytesColumn() || (ordColumn && replay)) {
+        for (const auto& field : fields) {
+          auto maxDoc = field.maxDoc;
+          if (field.arbitrary && field.record->docsWithField < maxDoc)
+            reorderBytes += sizeof(int32_t) * (1 + ceilDiv((uint32_t)maxDoc, screaming::BitSet::BUCKET_SIZE));
+        }
+      } else reorderBytes = context.mergedMaxDoc * MergeCostModel::REORDER_RANK_BYTES;
+    }
+    if (fields.front().record->numberColumn()) {
+      auto blocks = ceilDiv((uint64_t)numValues, (uint64_t)NumColumnFormat::BLOCK_SIZE);
+      auto leaves = ceilDiv((uint64_t)numValues, (uint64_t)NumColumnFormat::LEAF_ZONE_SIZE);
+      reorderBytes += (int64_t)(blocks * 3 * (sizeof(NumBlockInfo) + sizeof(NumBlockZone))
+          + leaves * (3 * sizeof(NumBlockZone) + sizeof(uint32_t)));
+      if (type == FieldType::INTERVAL || std::ranges::any_of(fields, [](const auto& f) { return (bool)f.record->endValueRanks(); }))
+        reorderBytes += MonoWriter::workspaceBytes(docsWithField);
+    }
+    if (fields.front().record->bytesColumn()) {
+      // Different fixed strides can also require an output end-offset column.
+      reorderBytes += MonoWriter::workspaceBytes(numValues);
+      // For TERMS, both admission and field planning supply a single string
+      // layout. A bytes batch may build a dictionary (mergeStrDictionary).
+      if (storage == FieldType::Storage::TERMS) {
+        uint64_t plainBytes = 0, entries = 0, inputEntries = 0;
+        for (const auto& field : fields) {
+          const auto* column = field.record->bytesColumn();
+          assert(column);
+          plainBytes += column->plainBytes();
+          entries += column->dictionary() ? column->entries : (uint64_t)field.record->numValues;
+          inputEntries += column->entries;
+        }
+        // Each input dictionary also maps its entries to insertion ids.
+        reorderBytes += (int64_t)(StringDictionary::buildBytesBound(plainBytes, entries) + inputEntries * sizeof(uint32_t));
+      }
+      if (allFlags & FieldType::MULTI_VALUED) {
+        reorderBytes += MonoWriter::workspaceBytes(docsWithField);
+        if (std::ranges::any_of(fields, [](const auto& f) { return (bool)f.record->owners(); }))
+          reorderBytes += MonoWriter::workspaceBytes(numValues);
+      }
+      if (storage == FieldType::Storage::VECTOR)
+        for (const auto& field : fields) {
+          const auto* column = field.record->bytesColumn();
+          // A record without a column has no vector values to transcode.
+          if (!column) continue;
+          auto stride = field_parts::bytesStride(*column, field.record->numValues);
+          // A floating input uses at least one byte per dimension. Two f32
+          // buffers cover every conversion. BIT never converts to a float.
+          if (VectorReader::encodingOf(*field.record) != VectorEncoding::BIT)
+            reorderBytes += 2LL * sizeof(float) * stride;
+        }
     }
     // Indexes rebuilt beside the values: points, and a root id dictionary's
     // filter, which a staged charge covers again while it lives.
-    int64_t rebuiltBytes = hasOneDimensionalPoints(type, allFlags)
-        ? MergeCostModel::pointsBytes((int64_t)fields.size(), numValues,
-                                      synthesizedPointValues)
-        : hasGeoPoints(type, allFlags)
-          ? MergeCostModel::geoPointsBytes(numValues)
-          : hasRangePoints(type, allFlags)
-            ? MergeCostModel::rangePointsBytes(numValues) : 0;
-    if (type == FieldType::ID && space.ordinal == SpaceOrdinal::ROOT) {
-      rebuiltBytes += (int64_t)IdFilter::buildBytes(postingsWriter.idFilterOptions, (uint64_t)space.maxDoc);
+    if (hasOneDimensionalPoints(type, allFlags)) {
+      return MergeCostModel::LIGHT_BYTES + reorderBytes
+          + MergeCostModel::pointsBytes((int64_t)fields.size(), numValues, synthesizedPointValues)
+          + arbitraryPointValues * (int64_t)sizeof(int32_t);
+    }
+    int64_t rebuiltBytes = hasGeoPoints(type, allFlags) ? MergeCostModel::geoPointsBytes(numValues)
+        : hasRangePoints(type, allFlags) ? MergeCostModel::rangePointsBytes(numValues) : 0;
+    if (type == FieldType::ID && context.rootSpace) {
+      rebuiltBytes += (int64_t)IdFilter::buildBytes(context.idFilter, (uint64_t)context.mergedMaxDoc);
     }
 
-    if (storage == FieldType::Storage::TERMS && (allFlags & FieldType::INDEX_DOCS) != 0
-        && ordColumn) {
+    int64_t routing = 0;
+    if (pricesTermDictionary(type, allFlags)) {
+      uint64_t terms = 0;
+      for (const auto& field : fields) terms += field.record->indexedTotals().numTerms;
+      auto blocks = ceilDiv(terms, (uint64_t)Postings::TERMS_BLOCK_SIZE);
+      routing = 3 * blocks * sizeof(uint64_t)
+          + TrieBuilder::encodedWorkspace(blocks, context.filesystemTemps, context.longestTerm)
+          + TextWriter::DictionaryRouting::guideWorkspace(blocks, context.filesystemTemps, context.longestTerm);
+    }
+    if (storage == FieldType::Storage::TERMS && (allFlags & FieldType::INDEX_DOCS) && ordColumn) {
+      auto slots = std::max<int64_t>(context.mergedMaxDoc, numValues);
+      auto ordPlans = 3 * ((slots + OrdColumnFormat::BLOCK_SIZE - 1) / OrdColumnFormat::BLOCK_SIZE)
+          * (int64_t)sizeof(OrdColumnFormat::PredictedBlockPlan);
       // Multi-valued columns are replayed from the source columns and hold
       // only per-source term ord maps.
       if (replay) {
         int64_t mapBytes = 0;
-        for (const auto& field : fields) {
-          mapBytes += (field.record->indexedTotals().numTerms + 1) * sizeof(uint32_t);
+        for (const auto& field : fields) mapBytes += (field.record->indexedTotals().numTerms + 1) * sizeof(uint32_t);
+        // Spilled maps are mapped page cache; the heap keeps a write buffer each.
+        if (context.filesystemTemps && mapBytes >= context.ordMapSpillMinBytes) {
+          mapBytes = (int64_t)fields.size() * (int64_t)ScratchFile::DEFAULT_BUFFER_BYTES;
         }
         // Mapped source runs stream directly; only maps and codec plans grow.
-        int64_t blocks = (numValues + OrdColumnFormat::BLOCK_SIZE - 1) / OrdColumnFormat::BLOCK_SIZE;
+
         return mapBytes + (int64_t)fields.size() * sizeof(std::vector<uint32_t>)
-            + blocks * (2 * sizeof(OrdColumnFormat::PredictedBlockPlan))
-            + MergeCostModel::LIGHT_BYTES + rebuiltBytes;
+            + std::max(routing, ordPlans + (int64_t)MonoWriter::workspaceBytes(docsWithField))
+            + MergeCostModel::LIGHT_BYTES + rebuiltBytes + reorderBytes;
       }
       // Single-valued columns hold the term-order -> doc-order transposition
       // in RAM until the postings pass finishes: OrdCollector's
       // ords[mergedMaxDoc] (int32).
-      return (int64_t)space.maxDoc * 4
+      return context.mergedMaxDoc * (int64_t)sizeof(uint32_t) + std::max(routing, ordPlans)
           + MergeCostModel::LIGHT_BYTES + rebuiltBytes;
     }
     if (storage == FieldType::Storage::TEXT && (allFlags & FieldType::INDEX_DOCS) != 0) {
       // Text postings stream. What accumulates is the norms build (roughly one
       // byte per doc-with-field plus its DocStream).
-      return docsWithField * 2 + MergeCostModel::LIGHT_BYTES + rebuiltBytes;
+      return routing + docsWithField * 2 + MergeCostModel::LIGHT_BYTES + rebuiltBytes + reorderBytes;
     }
     if (storage == FieldType::Storage::INT64) {
       rebuiltBytes += NumColumnWriter::indexBufferBytes(numValues, true,
@@ -1023,10 +1431,11 @@ private:
         rebuiltBytes += NumColumnWriter::indexBufferBytes(docsWithField, false, false);
       }
     }
-    // Fixed codec, value-sketch and stream scratch.
-    return MergeCostModel::LIGHT_BYTES + rebuiltBytes;
+    // Int/str/vector columns and stored fields stream through fixed block buffers.
+    return routing + MergeCostModel::LIGHT_BYTES + rebuiltBytes + reorderBytes;
   }
 
+private:
   // In postings and values processed. A merged term is a heap step over the
   // sources plus per-term encoding, worth many postings.
   static int64_t estimateWork(std::span<const MergeFieldInfo> fields) {
@@ -1039,7 +1448,9 @@ private:
       if (const auto* stored = info.stored()) fieldWork = std::max<int64_t>(fieldWork, stored->numChunks);
       const auto& totals = info.indexedTotals();
       work += totals.numTerms * TERM_WORK;
-      fieldWork = std::max(fieldWork, totals.sumTotalTermFreq);
+      // Only position streams have work proportional to the number of occurrences.
+      fieldWork = std::max(fieldWork, FieldType::hasPositions(info.flags)
+          ? totals.sumTotalTermFreq : totals.sumDocFreq);
       work += fieldWork;
     }
     return work;
@@ -1073,33 +1484,29 @@ private:
              ? MergeCostModel::GEO_POINTS_STREAMS : 0);
   }
 
-  // Helper to build mapping from old doc IDs to new doc IDs for a segment, accounting for deletes
-  // Returns a vector where vector[oldDocId] = newDocId, or -1 if deleted.
-  // This is still 0 based, so add the base in both cases.
-  static void buildDocIdMapping(int32_t maxDoc, const LiveDocs* liveDocs, std::vector<int32_t>& target) {
-    if (liveDocs == nullptr) return;
-    assert(liveDocs->size() == maxDoc); // make sure this is the right liveDocs for the segment.
-    target.resize(maxDoc);
-    int32_t newDocId = 0;
-    const FixedBitSet& bitset = liveDocs->bitset();
-    for (int32_t oldDocId = 0; oldDocId < maxDoc; oldDocId++) {
-      if (bitset.get(oldDocId)) {
-        target[oldDocId] = newDocId++;
-      } else {
-        target[oldDocId] = -1; // Document is deleted
-      }
-    }
-    assert(newDocId == liveDocs->numLive()); // Make sure we got the right number of live documents
-  }
-
   void writeRootVersions() {
-    PostingsWriter::VersionRunsWriter versions(postingsWriter);
+    size_t runs = root.maxDoc;
+    if (!reorder) {
+      size_t sourceRuns = 0;
+      for (const auto& seg : root.segs)
+        if (seg.numLive) sourceRuns += seg.postingsReader->core().versionRuns().size();
+      runs = std::min(runs, sourceRuns);
+    }
+    auto blocks = (uint32_t)ceilDiv(runs, (size_t)VersionRuns::BLOCK_SIZE);
+    reserveMetadata(reservations.workspace, blocks * sizeof(VersionBlockDirectory));
+    auto release = scope_guard([&] { reservations.resize(reservations.workspace, 0); });
+    PostingsWriter::VersionRunsWriter versions(postingsWriter, blocks);
+    if (reorder) {
+      writeReorderedVersions(versions);
+      versions.finish();
+      return;
+    }
     for (size_t i = 0; i < root.segs.size(); i++) {
       const auto& seg = root.segs[i];
       VersionRuns::Iterator runs(seg.postingsReader->core().versionRuns());
       VersionRun current, next;
-      if (seg.remap.empty()) {
-        while (runs.next(current)) versions.add((uint32_t)seg.base + current.firstDocId, current.version);
+      if (!seg.hasDeletes()) {
+        while (runs.next(current)) versions.add((uint32_t)seg.extentBase() + current.firstDocId, current.version);
         continue;
       }
       if (!runs.next(current)) continue;
@@ -1107,8 +1514,8 @@ private:
         bool haveNext = runs.next(next);
         int32_t end = haveNext ? (int32_t)next.firstDocId : seg.postingsReader->maxDoc();
         int32_t first = (int32_t)current.firstDocId;
-        if (seg.remap[first] == -1) first = root.liveDocs[i]->bitset().nextSetBit(first + 1, end);
-        if (first < end) versions.add((uint32_t)(seg.base + seg.remap[first]), current.version);
+        if (!seg.isLive(first)) first = inputs[i].live->bitset().nextSetBit(first + 1, end);
+        if (first < end) versions.add((uint32_t)seg.mapLocal(first), current.version);
         if (!haveNext) break;
         current = next;
       }
@@ -1116,21 +1523,84 @@ private:
     versions.finish();
   }
 
-  void addDocsFreq(TextWriter& textWriter, DocsFreqEnum& docsEnum, const Segment& seg) {
-    for (;;) {
-      int32_t docid = docsEnum.nextDoc();
-      if (docid == INT_MAX) break;
+  void planReorder(const std::optional<IndexSortEligibility>& plan) {
+    if (plan && plan->prefix) {
+      assert(!plan->survivingChildren);
+      if (!Signal::emit("indexSortOrder")) order.sort(inputs, std::span(schema.indexSort->keys).first(plan->prefix), postingsWriter.getDirectory().privateTemps);
+      reorder = order.reordered();
+    } else if (plan && plan->survivingChildren) {
+      std::string_view reason = "child_spaces";
+      Signal::emit("mergeReorderSkipped", &reason);
+    }
+    Signal::emit("mergeExtentsPlaced", &order, &postingsWriter.getDirectory());
+    order.prepareLookup();
+    Signal::emit("mergeOrderBuilt", &order, &postingsWriter.getDirectory());
+    Signal::emit("mergeReorder", &reorder);
+  }
 
-      int mappedDoc = seg.remap.empty() ? docid : seg.remap[docid];
-      if (mappedDoc == -1) {
-        continue;
+  // Under a reorder the request-version runs follow the merged order (they
+  // need not be monotone in version, only in doc id). Interleaving sources
+  // breaks up their runs: in the worst case every merged doc starts a run,
+  // and versions that stepped by one per doc in arrival order no longer form
+  // the affine prefix VersionRuns answers birth() from arithmetically, so a
+  // reordered segment's runs take more bytes and birth() decodes blocks
+  // instead. That cost is the information itself: which request each doc
+  // came from, about log2(requests) bits per doc once the order no longer
+  // follows arrival. A window of docs that is mostly run starts is written
+  // as one run per doc: blocks of consecutive starts store no start column,
+  // which the few runs merged by an equal neighbor would otherwise cost
+  // every block.
+  static constexpr size_t DENSE_VERSION_WINDOW = 256;
+  void writeReorderedVersions(PostingsWriter::VersionRunsWriter& versions) {
+    std::vector<std::unique_ptr<VersionRuns::Cursor>> cursors;
+    cursors.reserve(root.segs.size());
+    for (auto& seg : root.segs) {
+      cursors.push_back(std::make_unique<VersionRuns::Cursor>(seg.postingsReader->core().versionRuns()));
+    }
+    std::array<uint64_t, DENSE_VERSION_WINDOW> window;
+    uint64_t last = 0;
+    auto newToOld = order.rows();
+    for (size_t first = 0; first < newToOld.size(); first += DENSE_VERSION_WINDOW) {
+      size_t count = std::min(DENSE_VERSION_WINDOW, newToOld.size() - first);
+      size_t starts = 0;
+      for (size_t i = 0; i < count; i++) {
+        size_t n = first + i;
+        auto row = newToOld.next();
+        window[i] = cursors[MergeOrder::sourceOf(row)]->birth(MergeOrder::localOf(row));
+        starts += n == 0 || window[i] != (i ? window[i - 1] : last);
       }
-      // termFreq() is 1 for DOCS-only fields, the real freq for DOCS_AND_FREQS.
-      textWriter.addDoc(seg.base + mappedDoc, docsEnum.termFreq());
+      bool dense = starts * 2 > count;
+      for (size_t i = 0; i < count; i++) {
+        size_t n = first + i;
+        if (n == 0 || dense || window[i] != last) versions.add((uint32_t)n, window[i], dense);
+        last = window[i];
+      }
     }
   }
 
-  void addDocsPos(TextWriter& textWriter, DocsPosEnum& docsEnum, const Segment& seg) {
+  template<DocsEnumTier Tier>
+  void addExtentDocs(TextWriter& writer, const TermsEnum::PostingsState& state, const Segment& seg,
+                     OrdCollector* ords, uint32_t ord) {
+    auto emit = [&](int32_t local, int32_t tf) {
+      int32_t dest = seg.mapLocal(local);
+      if (dest >= 0) writeMergedPosting<Tier>(writer, dest, tf, ords, ord, [](auto) {});
+    };
+    // A pulsed posting carries its single document and frequency in the
+    // term metadata. It has no document stream to open.
+    if (state.pulsedDoc >= 0) {
+      emit(state.pulsedDoc, Tier == DocsEnumTier::DOCS ? 1 : (int32_t)state.totalTermFreq);
+      return;
+    }
+    BasicDocsEnum<Tier> docs(state);
+    for (int32_t doc = docs.nextDoc(); doc != INT_MAX; doc = docs.nextDoc()) {
+      int32_t tf = 1;
+      if constexpr (Tier != DocsEnumTier::DOCS) tf = docs.termFreq();
+      emit(doc, tf);
+    }
+  }
+
+  template<bool HasDeletes, class Map>
+  void addMappedDocsPos(TextWriter& textWriter, DocsPosEnum& docsEnum, Map mapDoc) {
     PosEnum positions(docsEnum);
     std::array<int32_t, Postings::DOCS_BLOCK_SIZE> mappedDocs;
     int32_t docid = docsEnum.nextDoc();
@@ -1140,24 +1610,19 @@ private:
       assert(blockCount > 0);
       assert(block.tfreqs.size() == block.docs.size());
 
-      bool allLive = true;
-      if (seg.remap.empty()) {
-        for (int32_t i = 0; i < blockCount; i++) {
-          mappedDocs[(size_t) i] = seg.base + block.docs[(size_t) i];
-        }
-      } else {
-        for (int32_t i = 0; i < blockCount; i++) {
-          int32_t sourceDoc = block.docs[(size_t) i];
-          int32_t mappedDoc = seg.remap[sourceDoc];
-          if (mappedDoc == -1) {
-            allLive = false;
+      int32_t firstHole = blockCount;
+      for (int32_t i = 0; i < blockCount; ++i) {
+        int32_t mapped = mapDoc(block.docs[(size_t)i]);
+        mappedDocs[(size_t)i] = mapped;
+        if constexpr (HasDeletes) {
+          if (mapped < 0) {
+            firstHole = i;
             break;
           }
-          mappedDocs[(size_t) i] = seg.base + mappedDoc;
         }
       }
 
-      if (allLive) {
+      if (firstHole == blockCount) {
         positions.beginPositionDeltaBatch(blockCount);
         textWriter.addDocsWithPositions(
             std::span<const int32_t>(mappedDocs.data(), (size_t) blockCount),
@@ -1173,61 +1638,67 @@ private:
       // tfs continue through the existing deferred position repair.
       for (int32_t i = 0; i < blockCount; i++) {
         assert(docid == block.docs[(size_t) i]);
-        int32_t mappedDoc = seg.remap[docid];
+        int32_t mappedDoc = i <= firstHole ? mappedDocs[(size_t)i] : mapDoc(docid);
         if (mappedDoc != -1) {
-          int32_t newDocid = seg.base + mappedDoc;
           int32_t tf = docsEnum.termFreq();
-          textWriter.startDoc(newDocid);
-          positions.startPositions();
-          for (;;) {
-            auto deltas = positions.nextPositionDeltaSpan();
-            if (deltas.empty()) break;
-            textWriter.appendPositionDeltas(deltas);
-          }
-          textWriter.endDoc(newDocid, tf);
+          writeMergedPosting<DocsEnumTier::POSITIONS>(textWriter, mappedDoc, tf, nullptr, 0,
+              [&](auto accept) { visitPositionDeltas(positions, accept); });
         }
         docid = docsEnum.nextDoc();
       }
     }
   }
 
-  // Add docs and ordinals from the provided postings enum (for string columns,
-  // record ord in docToOrd for each doc, to be written later).
-  void addDocsOrds(TextWriter& textWriter, DocsOnlyEnum& docsEnum, const Segment& seg,
-                   OrdCollector& docToOrd, int64_t ord) {
-    assert(ord > 0 && ord <= INT32_MAX);
-    for(;;) {
-      int32_t docid = docsEnum.nextDoc();
-      if (docid == INT_MAX) break;
-
-      // predictable branch for deleted vs not
-      int mappedDoc = seg.remap.empty() ? docid : seg.remap[docid];
-      if (mappedDoc == -1) {
-        continue; // Document is deleted
-      }
-      int32_t newDocid = seg.base + mappedDoc;
-
-      docToOrd.add(newDocid, (uint32_t)ord);
-      textWriter.addDoc(newDocid, 1);  // DOCS-only string column: no positions to copy
-    }
+  void addDocsPos(TextWriter& writer, DocsPosEnum& docs, const Segment& seg, int64_t& holeCheckedStreams) {
+    seg.visitExtent([&]<bool HasDeletes>(auto map) {
+      if constexpr (HasDeletes) ++holeCheckedStreams;
+      addMappedDocsPos<HasDeletes>(writer, docs, map);
+    });
   }
 
+  // Collects the merged presence set and, when the output keeps norms (every
+  // source then has them), the norm bytes.
   void buildMergedNorms(std::span<MergeFieldInfo*> compactFields, Stream& normBytes,
-                        DocStream& normDocs, int32_t& docsWithNorms, MemPool& pool) {
+                        DocStream& normDocs, int32_t& docsWithNorms, MemPool& pool, bool hasNorms) {
     docsWithNorms = 0;
+    if (reorder) {
+      // Scatter presence and optional norm bytes by merged id (-1: absent), then write them
+      // in merged order.
+      std::vector<int16_t> norms((size_t)root.maxDoc, -1);
+      for (auto* field : compactFields) {
+        auto& seg = *field->seg;
+        NormsReader reader(*seg.postingsReader, *field->record);
+        NormsReader::Iterator iter(reader);
+        bool copyNorm = hasNorms && field->record->norms();
+        for (int32_t localId = iter.next(); localId != NormsReader::ENDDOC; localId = iter.next()) {
+          int32_t mapped = seg.mapLocal(localId);
+          if (mapped >= 0) norms[(size_t)mapped] = copyNorm ? (int16_t)iter.value() : 0;
+        }
+      }
+      for (int32_t doc = 0; doc < (int32_t)norms.size(); doc++) {
+        if (norms[(size_t)doc] < 0) continue;
+        if (hasNorms) normBytes.writeByte(pool, (uint8_t)norms[(size_t)doc]);
+        normDocs.addDoc(pool, doc);
+        docsWithNorms++;
+      }
+      return;
+    }
     for (auto* field : compactFields) {
       auto& seg = *field->seg;
       NormsReader reader(*seg.postingsReader, *field->record);
       NormsReader::Iterator iter(reader);
-      for (int32_t localId = iter.next(); localId != NormsReader::ENDDOC; localId = iter.next()) {
-        auto [mappedDoc, isDeleted] = seg.remapDocId(localId);
-        if (isDeleted) {
-          continue;
+      bool copyNorm = hasNorms && field->record->norms();
+      seg.visitExtent([&]<bool HasDeletes>(auto map) {
+        for (int32_t localId = iter.next(); localId != NormsReader::ENDDOC; localId = iter.next()) {
+          int32_t dest = map(localId);
+          if constexpr (HasDeletes) {
+            if (dest < 0) continue;
+          }
+          if (hasNorms) normBytes.writeByte(pool, copyNorm ? iter.value() : 0);
+          normDocs.addDoc(pool, dest);
+          ++docsWithNorms;
         }
-        normBytes.writeByte(pool, iter.value());
-        normDocs.addDoc(pool, mappedDoc);
-        docsWithNorms++;
-      }
+      });
     }
   }
 
@@ -1237,12 +1708,27 @@ private:
     uint64_t bytes = 0;  // source postings bytes of the range's terms
   };
 
-  // The coordinator holds the merged norms until stitch. Range term blocks are
-  // charged by the ranges as they grow, then handed to the coordinator.
-  static int64_t partitionCoordinatorCost(std::span<MergeFieldInfo*> fields) {
+  // The coordinator retains the merged norms through stitch.
+  int64_t partitionCoordinatorCost(std::span<MergeFieldInfo*> fields) const {
     int64_t docsWithField = 0;
     for (const auto* field : fields) docsWithField += field->record->docsWithField;
-    return docsWithField * 2;
+    int64_t reorderNorms = reorder
+        ? (int64_t)root.maxDoc * MergeCostModel::REORDER_NORM_BYTES : 0;
+    return docsWithField * 2 + reorderNorms;
+  }
+
+  // Each term can expand to its fitted bytes plus postings metadata when the
+  // output block boundaries differ. Include RAMFile growth, separator strings,
+  // routing vectors and the trie being built while all range results are live.
+  int64_t retainedTermBytes(std::span<MergeFieldInfo*> fields, size_t ranges) const {
+    int64_t terms = 0;
+    for (const auto* field : fields) terms += field->record->indexedTotals().numTerms;
+    int64_t blocks = terms / Postings::TERMS_BLOCK_SIZE + (int64_t)ranges;
+    bool filesystem = !postingsWriter.getDirectory().privateTemps.empty();
+    return 2 * terms * (PackedTerm::MAX_BYTES + 64)
+        + blocks * (PackedTerm::MAX_BYTES * 32 + 512)
+        + (int64_t)ranges * (RAMFile::START_BUFFER_SIZE + 2048)
+        + TextWriter::DictionaryRouting::guideWorkspace(blocks, filesystem, PackedTerm::MAX_LEN);
   }
 
   static int64_t sourceTermBlocks(std::span<MergeFieldInfo*> fields) {
@@ -1292,9 +1778,13 @@ private:
     };
 
     int64_t sourceTerms = 0;
+    uint64_t postingBytes = 0;
     for (auto* field : compactFields) {
       sourceTerms += field->record->indexedTotals().numTerms;
+      if (auto* terms = field->record->terms())
+        for (const auto& run : terms->runs) postingBytes += run.docs.bytes + run.positions.bytes;
     }
+    if (postingBytes < (uint64_t)termPartitionMinBytes) return std::nullopt;
     int64_t minimumPartitionBlocks =
         (sourceTerms + Postings::TERMS_BLOCK_SIZE - 1) / Postings::TERMS_BLOCK_SIZE + 1;
     if (minimumPartitionBlocks > (int64_t) Postings::MAX_TERM_BLOCKS) return std::nullopt;
@@ -1304,7 +1794,9 @@ private:
     sourceBlocks.reserve((size_t) (minimumPartitionBlocks / stride) + compactFields.size());
     for (auto* field : compactFields) {
       if (!field->record->terms()) continue;
-      TermsEnum terms(pool, *field->seg->postingsReader, *field->record);
+      OperationReadScope sample;
+      ReadFrameBinding binding(ReadFrame::independent(&sample.scope));
+      TermsEnum terms(pool, *field->seg->postingsReader, *field->record, TermsEnum::Exact{});
       for (auto& block : terms.estimateTermBlocks(stride)) sourceBlocks.push_back(std::move(block));
     }
     if (sourceBlocks.empty()) return std::nullopt;
@@ -1399,16 +1891,18 @@ private:
     void operator()() const {}
   };
 
-  // onTerm runs after each merged term is written.
-  template<DocsEnumTier Tier, bool Array = false, typename OnTerm = NoTermHook>
-  void mergeTermsTier(TextWriter& textWriter, std::span<MergeFieldInfo*> compactFields,
-                      OrdCollector* ordCollector, const std::optional<std::string>& lower,
-                      const std::optional<std::string>& upper, MemPool& pool,
-                      std::vector<std::vector<uint32_t>>* ordMaps = nullptr,
-                      OnTerm onTerm = {}) {
+  // Visit the contributors to each term in physical extent order. The visitor
+  // consumes the current group before any of its dictionary states are reused.
+  template<bool byOrdinal = false>
+  static void visitMergedTerms(std::span<MergeFieldInfo*> compactFields, const std::optional<std::string>& lower,
+                               const std::optional<std::string>& upper, MemPool& pool, auto visitTerm) {
     struct TermsEnumIdx {
       TermsEnum tenum;
       size_t idx;
+      int32_t extentBase;
+      // Walks by ordinal, pinning a dictionary window rather than the whole
+      // dictionary, which a cache may be too small to hold.
+      bool ordinal;
       // tenum.termPrefixKey(), refreshed whenever tenum moves: most queue
       // comparisons are decided by it without touching the terms.
       unsigned __int128 key = 0;
@@ -1418,12 +1912,37 @@ private:
     std::vector<TermsEnumIdx*> tenumPtrs;
     tenumPtrs.reserve(compactFields.size());
 
+    std::vector<TermsEnum::OrdinalCursor> blocks(compactFields.size());
+    auto advance = [&](TermsEnumIdx& e) {
+      if (!e.ordinal) return e.tenum.nextTerm();
+      int64_t next = e.tenum.ord() + 1;
+      if (next >= compactFields[e.idx]->record->indexedTotals().numTerms) return false;
+      e.tenum.seekOrd(next, blocks[e.idx]);
+      return true;
+    };
     for (size_t idx = 0; idx < compactFields.size(); idx++) {
       auto* field = compactFields[idx];
-      tenums.emplace_back(TermsEnumIdx{
-          TermsEnum(pool, *field->seg->postingsReader, *field->record), idx});
-      bool positioned = lower.has_value()
-          ? tenums.back().tenum.seekCeil(*lower) : tenums.back().tenum.nextTerm();
+      if (!field->record->terms()) continue;
+      auto bounds = field->record->dictionaryBounds();
+      if (bounds && boundsExcludeTermRange(*bounds, lower, true, upper, false)) continue;
+      bool cached = field->seg->postingsReader->core().isCached(field->record->terms()->dictionaryBlocks());
+      bool ordinal = byOrdinal || cached;
+      if (cached) blocks[idx].window = readWindowBytes;
+      auto open = [&] {
+        if (ordinal) return TermsEnum(pool, *field->seg->postingsReader, *field->record, TermsEnum::Exact{});
+        return TermsEnum(pool, *field->seg->postingsReader, *field->record);
+      };
+      auto& e = tenums.emplace_back(TermsEnumIdx{open(), idx, field->seg->extentBase(), ordinal});
+      bool positioned;
+      if (ordinal) {
+        auto count = field->record->indexedTotals().numTerms;
+        auto ord = lower ? screaming::gallopLowerBound(0, count, std::string_view(*lower), [&](int64_t probe) {
+          e.tenum.seekOrd(probe, blocks[idx]);
+          return std::string_view(e.tenum.term());
+        }) : 0;
+        positioned = ord < count;
+        if (positioned) e.tenum.seekOrd(ord, blocks[idx]);
+      } else positioned = lower ? e.tenum.seekCeil(*lower) : advance(e);
       if (positioned && (!upper.has_value() || tenums.back().tenum.term() < *upper)) {
         tenums.back().key = tenums.back().tenum.termPrefixKey();
         tenumPtrs.push_back(&tenums.back());
@@ -1433,7 +1952,7 @@ private:
     auto termCmp = [](const TermsEnumIdx& a, const TermsEnumIdx& b) {
       if (a.key != b.key) return b.key < a.key;
       int cmp = b.tenum.term() <=> a.tenum.term();
-      return cmp < 0 || (cmp == 0 && b.idx < a.idx);
+      return cmp < 0 || (cmp == 0 && b.extentBase < a.extentBase);
     };
     IndirectPQ<TermsEnumIdx, decltype(termCmp)> termPQ(tenumPtrs);
 
@@ -1443,142 +1962,430 @@ private:
       PackedTerm term(termBuf);
       first.tenum.term().copyTo(term);
       auto termKey = first.key;
-      int64_t termOrd = textWriter.startTerm(term);
-
-      do {
-        TermsEnumIdx& entry = termPQ.top();
-        BasicDocsEnum<Tier> docsEnum(entry.tenum);
-        if constexpr (Tier == DocsEnumTier::DOCS) {
-          if constexpr (Array) {
-            (*ordMaps)[entry.idx][(size_t)entry.tenum.ord() + 1] = (uint32_t)termOrd;
-            const auto& seg = *compactFields[entry.idx]->seg;
-            for (int32_t doc = docsEnum.nextDoc(); doc != INT_MAX; doc = docsEnum.nextDoc()) {
-              auto [mapped, deleted] = seg.remapDocId(doc);
-              if (!deleted) textWriter.addDoc(mapped, 1);
-            }
+      visitTerm(term, [&](auto accept) {
+        do {
+          auto& entry = termPQ.top();
+          accept(entry.idx, entry.tenum);
+          bool next = advance(entry);
+          if (next && (!upper.has_value() || entry.tenum.term() < *upper)) {
+            entry.key = entry.tenum.termPrefixKey();
+            termPQ.updateTop();
           } else {
-            assert(ordCollector != nullptr);
-            addDocsOrds(textWriter, docsEnum, *compactFields[entry.idx]->seg,
-                        *ordCollector, termOrd);
+            termPQ.removeTop();
           }
-        } else if constexpr (Tier == DocsEnumTier::FREQS) {
-          addDocsFreq(textWriter, docsEnum, *compactFields[entry.idx]->seg);
-        } else {
-          addDocsPos(textWriter, docsEnum, *compactFields[entry.idx]->seg);
-        }
+        } while (termPQ.size() > 0 && termPQ.top().key == termKey &&
+                 termPQ.top().tenum.term() == term);
+      });
+    }
+  }
 
-        bool next = entry.tenum.nextTerm();
-        if (next && (!upper.has_value() || entry.tenum.term() < *upper)) {
-          entry.key = entry.tenum.termPrefixKey();
-          termPQ.updateTop();
-        } else {
-          termPQ.removeTop();
-        }
-      } while (termPQ.size() > 0 && termPQ.top().key == termKey &&
-               termPQ.top().tenum.term() == term);
+  int64_t priceTerms(std::span<MergeFieldInfo*> fields, int flags, const std::optional<std::string>& lower,
+                     const std::optional<std::string>& upper) const {
+    int64_t cost = 0;
+    OperationReadScope reads;
+    ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
+    MemPool pool;
+    bool resident = postingsWriter.getDirectory().privateTemps.empty();
+    Signal::emit("mergePostingPriceWalk", &postingsWriter.getDirectory());
+    visitMergedTerms<true>(fields, lower, upper, pool, [&](PackedTerm, auto contributors) {
+      size_t sources = 0, heads = 0;
+      bool mixed = false;
+      int64_t docs = 0, deltas = 0;
+      contributors([&](size_t i, TermsEnum& terms) {
+        auto& seg = *fields[i]->seg;
+        mixed |= seg.rootMap && seg.rootMap->kind != MergeOrder::Class::CONTIGUOUS;
+        ++sources;
+        int32_t df = terms.docFreq();
+        if (seg.arbitrary() && df > 1) {
+          docs += std::min(df, seg.numLive);
+          if (FieldType::hasPositions(flags)) deltas += externalPositionBound(df, terms.totalTermFreq());
+        } else ++heads;
+      });
+      if (!mixed) return;
+      auto bytes = postingWorkspaceBytes(flags, sources > 1 ? heads : 0, docs, deltas, postingRunBytes, resident);
+      cost = std::max(cost, bytes);
+    });
+    return cost;
+  }
 
+  // Bytes of the per-source term ord maps a replay merge builds.
+  // Storage without private temps (RAM only) keeps its maps on the heap.
+  bool spillsOrdMaps(int64_t mapBytes) const {
+    return mapBytes >= ordMapSpillMinBytes && !postingsWriter.getDirectory().privateTemps.empty();
+  }
+
+  static int64_t replayOrdMapBytes(std::span<MergeFieldInfo*> fields) {
+    int64_t bytes = 0;
+    for (auto* field : fields) bytes += (field->record->indexedTotals().numTerms + 1) * (int64_t)sizeof(uint32_t);
+    return bytes;
+  }
+
+  // Per-source maps from a source term ord (slot ord + 1; slot 0 is unused)
+  // to the merged term ord, for a replay merge. The term walk visits each
+  // source's terms in increasing ord, so a map is written append-only and,
+  // when spilled, streams to a scratch file that is mapped for the column
+  // write: the heap then holds only a write buffer per source.
+  class ReplayOrdMaps {
+    std::vector<std::vector<uint32_t>> heap;
+    std::vector<std::unique_ptr<ScratchFile>> files;
+    std::vector<int64_t> slots;  // per source: map length (nTerms + 1)
+    std::vector<int64_t> next;   // per source: next slot to write (spilled)
+    std::vector<std::span<const uint32_t>> maps;
+
+    void appendZeros(size_t idx, int64_t upTo) {
+      static constexpr uint32_t ZEROS[256] = {};
+      while (next[idx] < upTo) {
+        int64_t n = std::min<int64_t>(upTo - next[idx], 256);
+        files[idx]->append(ZEROS, (size_t)n * sizeof(uint32_t));
+        next[idx] += n;
+      }
+    }
+
+  public:
+    ReplayOrdMaps(std::span<MergeFieldInfo*> fields, bool spill, const std::filesystem::path& temps) {
+      for (auto* field : fields) slots.push_back(field->record->indexedTotals().numTerms + 1);
+      if (!spill) {
+        for (int64_t n : slots) heap.emplace_back((size_t)n);
+        return;
+      }
+      for (size_t i = 0; i < slots.size(); i++) {
+        files.push_back(std::make_unique<ScratchFile>(temps));
+        next.push_back(0);
+      }
+    }
+
+    bool spilled() const { return !files.empty(); }
+
+    void set(size_t idx, int64_t sourceOrd, uint32_t termOrd) {
+      int64_t slot = sourceOrd + 1;
+      assert(slot > 0 && slot < slots[idx]);
+      if (!spilled()) {
+        heap[idx][(size_t)slot] = termOrd;
+        return;
+      }
+      assert(slot >= next[idx]);
+      appendZeros(idx, slot);
+      files[idx]->append(&termOrd, sizeof(termOrd));
+      next[idx] = slot + 1;
+    }
+
+    // Completes every map; call once the term walk is done.
+    void finish() {
+      maps.clear();
+      for (size_t i = 0; i < slots.size(); i++) {
+        if (!spilled()) {
+          maps.emplace_back(heap[i]);
+          continue;
+        }
+        appendZeros(i, slots[i]);
+        auto bytes = files[i]->map();
+        maps.emplace_back((const uint32_t*)bytes.data(), bytes.size() / sizeof(uint32_t));
+      }
+    }
+
+    std::span<const uint32_t> operator[](size_t idx) const { return maps[idx]; }
+  };
+
+  // A forward window over one source's run stream, holding its own pin so that
+  // moving it releases what the merge has already consumed.
+  class RunWindow {
+    std::optional<OperationReadScope> pin;
+    field_parts::Slice covered;
+    ReadView bytes;
+  public:
+    ReadView view(SegmentCore& core, field_parts::Slice part, field_parts::Slice run, PartKind kind) {
+      uint64_t start = part.location.offset();
+      if (!pin || part.location.filenum() != covered.location.filenum() || start < covered.location.offset()
+          || start + part.bytes > covered.location.offset() + covered.bytes) {
+        auto rest = run.location.offset() + run.bytes - start;
+        covered = {part.location, std::min(rest, std::max(readWindowBytes, part.bytes))};
+        bytes = {};
+        pin.reset();
+        bytes = withReadScope(&pin.emplace().scope, [&] { return core.slice(covered, kind); });
+      }
+      return bytes.subspan(start - covered.location.offset(), part.bytes);
+    }
+  };
+
+  struct PostingWindows {
+    RunWindow docs, positions;
+  };
+
+  // The current term's postings state. Over a cached file only windows of the
+  // run are pinned; the state then lasts until this source's next call.
+  template<DocsEnumTier Tier>
+  static TermsEnum::PostingsState termPostings(TermsEnum& terms, MergeFieldInfo& field, PostingWindows& windows) {
+    auto& core = field.seg->postingsReader->core();
+    if (!core.isCached(field.record->terms()->dictionaryBlocks())) return terms.postingsState();
+    TermsEnum::PostingsFacts facts;
+    terms.postingsFacts(facts);
+    const auto& run = terms.dictionaryRun();
+    facts.bindDocs(facts.docs.bytes ? windows.docs.view(core, facts.docs, run.docs, PartKind::DOCS) : ReadView());
+    if constexpr (Tier == DocsEnumTier::POSITIONS) {
+      if (facts.positions.bytes)
+        facts.bindPositions(windows.positions.view(core, facts.positions, run.positions, PartKind::POSITIONS));
+    }
+    // The frontier borrows the dictionary block; the writer computes its own.
+    facts.state.termImpactFrontier = {};
+    return facts.state;
+  }
+
+  // onTerm runs after each merged term is written.
+  template<DocsEnumTier Tier, bool Array = false, typename OnTerm = NoTermHook>
+  void mergeTermsTier(TextWriter& textWriter, std::span<MergeFieldInfo*> compactFields, int64_t postingBytes,
+                      OrdCollector* ordCollector, const std::optional<std::string>& lower,
+                      const std::optional<std::string>& upper, MemPool& pool,
+                      ReplayOrdMaps* ordMaps = nullptr,
+                      OnTerm onTerm = {}) {
+    bool competes = std::ranges::any_of(compactFields, [](const auto* field) {
+      return field->seg->rootMap && field->seg->rootMap->kind != MergeOrder::Class::CONTIGUOUS;
+    });
+    std::vector<PostingSource> sources;
+    if (competes) sources.reserve(compactFields.size());
+    int64_t holeCheckedStreams = 0;
+    auto extent = [&](const TermsEnum::PostingsState& state, const Segment& seg, uint32_t ord) {
+      if constexpr (Tier == DocsEnumTier::POSITIONS) {
+        DocsPosEnum docs(state);
+        addDocsPos(textWriter, docs, seg, holeCheckedStreams);
+      } else {
+        addExtentDocs<Tier>(textWriter, state, seg, ordCollector, ord);
+      }
+    };
+    std::vector<PostingWindows> windows(compactFields.size());
+    visitMergedTerms(compactFields, lower, upper, pool, [&](PackedTerm term, auto contributors) {
+      int64_t termOrd = textWriter.startTerm(term);
+      bool termCompetes = false;
+      contributors([&](size_t i, TermsEnum& terms) {
+        const auto& seg = *compactFields[i]->seg;
+        if constexpr (Array) ordMaps->set(i, terms.ord(), (uint32_t)termOrd);
+        if (competes) {
+          termCompetes |= seg.rootMap->kind != MergeOrder::Class::CONTIGUOUS;
+          sources.push_back({termPostings<Tier>(terms, *compactFields[i], windows[i]), seg.rootMap, seg.ord});
+        } else {
+          extent(termPostings<Tier>(terms, *compactFields[i], windows[i]), seg, (uint32_t)termOrd);
+        }
+      });
+      if (competes) {
+        MergePostingStats stats;
+        if (termCompetes) {
+          stats = mergePostingStreams<Tier>(textWriter, sources, ordCollector, (uint32_t)termOrd,
+              postingsWriter.getDirectory().privateTemps, postingBytes, postingRunBytes);
+        } else {
+          for (auto& source : sources)
+            extent(source.state, root.segs[source.sourceOrd], (uint32_t)termOrd);
+          stats.extents = true;
+        }
+        stats.directory = &postingsWriter.getDirectory();
+        auto name = (std::string_view)compactFields.front()->record->name;
+        auto value = (std::string_view)term;
+        Signal::emit("mergePostingStreams", &name, &value, &stats);
+        sources.clear();
+      }
       textWriter.endTerm(term);
       onTerm();
+    });
+    if constexpr (Tier == DocsEnumTier::POSITIONS) {
+      auto blocks = textWriter.positionBlocksCopied();
+      Signal::emit("mergePositionBlocksCopied", &blocks, &holeCheckedStreams);
     }
   }
 
   template<typename OnTerm = NoTermHook>
   void mergeTerms(TextWriter& textWriter, std::span<MergeFieldInfo*> compactFields,
-                  bool isOrdCol, bool hasPositions, OrdCollector* ordCollector,
+                  int flags, int64_t postingBytes, OrdCollector* ordCollector,
                   const std::optional<std::string>& lower,
                   const std::optional<std::string>& upper, MemPool& pool,
                   OnTerm onTerm = {}) {
-    if (isOrdCol) {
+    if (!FieldType::hasFreqs(flags)) {
       mergeTermsTier<DocsEnumTier::DOCS, false, OnTerm>(
-          textWriter, compactFields, ordCollector, lower, upper, pool, nullptr, onTerm);
-    } else if (hasPositions) {
+          textWriter, compactFields, postingBytes, ordCollector, lower, upper, pool, nullptr, onTerm);
+    } else if (FieldType::hasPositions(flags)) {
       mergeTermsTier<DocsEnumTier::POSITIONS, false, OnTerm>(
-          textWriter, compactFields, ordCollector, lower, upper, pool, nullptr, onTerm);
+          textWriter, compactFields, postingBytes, ordCollector, lower, upper, pool, nullptr, onTerm);
     } else {
-      // This non-ord path also covers ID fields, not only positionless text.
       mergeTermsTier<DocsEnumTier::FREQS, false, OnTerm>(
-          textWriter, compactFields, ordCollector, lower, upper, pool, nullptr, onTerm);
+          textWriter, compactFields, postingBytes, ordCollector, lower, upper, pool, nullptr, onTerm);
     }
   }
 
-  // A replayable, doc-ordered source for the writer's count/plan/encode passes.
-  // Only one source column/cursor is live at a time. Sequence payloads stay on
-  // disk rather than being copied into another merge-time collector.
+  // One cursor over populated output rows. Plain extents walk the source
+  // bitmap. In an interleave each monotone source keeps its forward cursor;
+  // arbitrary locals reuse the sparse column's own on-disk rank index.
+  class ColumnRows {
+    struct Column {
+      const Segment& seg;
+      const DocsReader& docs;
+      screaming::BitSet::Iterator iter;
+      std::vector<int32_t> prefix;
+      std::optional<screaming::BitSet::Selector> random;
+      Column(const Segment& seg, const DocsReader& docs) : seg(seg), docs(docs), iter(docs.bitmapIterator()) {
+        if (auto bits = docs.bitset(); bits && seg.arbitrary()) {
+          prefix.resize((size_t)bits->nBuckets + 1);
+          random.emplace(*bits, prefix);
+        }
+      }
+      int32_t rankOf(int32_t local) {
+        if (docs.allRows()) return local;
+        if (random) return random->rankOf(local);
+        if (iter.val() < local) iter.advance(local);
+        return iter.val() == local ? iter.rank() : -1;
+      }
+    };
+    std::vector<std::unique_ptr<Column>> columns;
+    std::optional<MergeOrder::Rows> rows;
+    int32_t local = -1, source = 0, dest = -1, rank = -1;
+
+    void advanceDense(int32_t count) {
+      local += count - 1;
+      dest += count - 1;
+      rank += count - 1;
+    }
+  public:
+    ColumnRows(size_t sources, const MergeOrder* order) : columns(sources) {
+      if (order) rows.emplace(*order);
+    }
+    void add(const Segment& seg, const DocsReader& docs) {
+      columns[seg.ord] = std::make_unique<Column>(seg, docs);
+    }
+    void rewind() {
+      if (rows) rows->rewind();
+      for (auto& c : columns) if (c) c->iter.reset();
+      local = dest = rank = -1;
+      source = 0;
+    }
+    bool next() { return next([](int32_t) {}, [](int32_t) {}); }
+    void release(int32_t i) { columns[i].reset(); }
+
+    bool next(auto open, auto close) {
+      if (rows) {
+        for (;;) {
+          if (dest >= 0 && columns[source]) {
+            const auto& seg = columns[source]->seg;
+            if (seg.rootMap->kind == MergeOrder::Class::CONTIGUOUS &&
+                seg.extentBase() + seg.numLive == dest + 1) close(source);
+          }
+          if (++dest >= (int32_t)rows->size()) break;
+          auto row = rows->next();
+          source = (int32_t)MergeOrder::sourceOf(row);
+          local = MergeOrder::localOf(row);
+          if (!columns[source]) open(source);
+          if (columns[source] && (rank = columns[source]->rankOf(local)) >= 0) return true;
+        }
+      } else {
+        for (; source < (int32_t)columns.size(); ++source, local = -1) {
+          if (!columns[source]) open(source);
+          if (!columns[source]) continue;
+          auto& c = *columns[source];
+          while (true) {
+            if (c.docs.allRows()) {
+              if (++local == c.docs.docsWithField()) break;
+              rank = local;
+            } else {
+              local = c.iter.next();
+              if (local == screaming::BitSet::END) break;
+              rank = c.iter.rank();
+            }
+            dest = c.seg.mapLocal(local);
+            if (dest >= 0) return true;
+          }
+          close(source);
+        }
+      }
+      dest = INT_MAX;
+      return false;
+    }
+    // Consume an affine stretch in the current dense column. The two mapped
+    // endpoints prove every intervening local survives delete compaction.
+    bool takeDenseExtent(int32_t count) {
+      if (rows) return false;
+      auto& c = *columns[source];
+      if (!c.docs.allRows() || count > c.docs.docsWithField() - local) return false;
+      int32_t last = local + (count - 1);
+      if (c.seg.hasDeletes() && c.seg.mapLocal(last) != (int64_t)dest + count - 1) return false;
+      advanceDense(count);
+      return true;
+    }
+
+    // The current row is live. The run ends at the first hole or source boundary.
+    int32_t takeDenseRun(int32_t limit) {
+      if (rows) return 0;
+      auto& c = *columns[source];
+      if (!c.docs.allRows()) return 0;
+      int32_t count = std::min(limit, c.docs.docsWithField() - local);
+      int32_t end = local + count;
+      if (c.seg.hasDeletes() && c.seg.mapLocal(end - 1) != (int64_t)dest + count - 1) {
+        if (c.seg.rootMap) {
+          end = std::min(end, c.seg.rootMap->live->nextClearBit(local));
+        } else {
+          auto start = c.seg.remap.begin() + local;
+          auto firstDead = std::find_if(start, start + count, [](int32_t row) { return row < 0; });
+          end = local + (int32_t)(firstDead - start);
+        }
+        count = end - local;
+      }
+      advanceDense(count);
+      return count;
+    }
+    int32_t doc() const { return dest; }
+    int32_t sourceOrd() const { return source; }
+    int32_t oldLocal() const { return local; }
+    int32_t populatedRank() const { return rank; }
+  };
+
+  // The ordinal writer can rewind this input for sizing, planning and encoding.
   class MergedSourceOrds {
-    std::span<MergeFieldInfo*> fields;
-    const std::vector<std::vector<uint32_t>>& maps;
-    int32_t maxDoc;
-    int32_t docCount = 0;
+    struct Source {
+      OrdColReader column;
+      OrdColReader::PointOrds values;  // Kept across documents: a RUNS column's cursor stays in its run.
+      std::span<const uint32_t> translation;
+      Source(MergeFieldInfo& field, std::span<const uint32_t> translation)
+          : column(*field.seg->postingsReader, *field.record), values(column), translation(translation) {}
+      Source(const Source&) = delete;
+    };
+    std::vector<std::unique_ptr<Source>> sources;
+    ColumnRows rows;
+    int32_t maxDoc, docCount = 0, previous = -1;
     bool multi = false;
-    mutable size_t fieldIndex = 0;
-    mutable std::optional<OrdColReader> column;
-    mutable std::optional<OrdColReader::Iterator> iter;
-    mutable int32_t nextDoc = -1;
-    mutable int32_t requested = -1;
-
-    void advance() const {
-      while (fieldIndex < fields.size()) {
-        auto& field = *fields[fieldIndex];
-        if (!column) {
-          column.emplace(*field.seg->postingsReader, *field.record);
-          iter.emplace(*column);
-        }
-        for (int32_t doc = iter->next(); doc != OrdColReader::ENDDOC; doc = iter->next()) {
-          auto [mapped, deleted] = field.seg->remapDocId(doc);
-          if (!deleted) { nextDoc = mapped; return; }
-        }
-        iter.reset();
-        column.reset();
-        fieldIndex++;
-      }
-      nextDoc = OrdColReader::ENDDOC;
-    }
-
-    bool seek(int32_t doc) const {
-      if (requested < 0 || doc < requested) {
-        iter.reset();
-        column.reset();
-        fieldIndex = 0;
-        nextDoc = -1;
-      }
-      requested = doc;
-      while (nextDoc < doc) advance();
-      return nextDoc == doc;
-    }
 
   public:
-    MergedSourceOrds(std::span<MergeFieldInfo*> fields,
-                    const std::vector<std::vector<uint32_t>>& maps, int32_t maxDoc)
-        : fields(fields), maps(maps), maxDoc(maxDoc) {
-      for (auto* field : fields) {
-        const auto& info = *field->record;
-        OrdColReader source(*field->seg->postingsReader, info);
-        OrdColReader::Iterator docs(source);
-        for (int32_t doc = docs.next(); doc != OrdColReader::ENDDOC; doc = docs.next()) {
-          if (field->seg->remapDocId(doc).second) continue;
-          docCount++;
-          if (source.multiValued() && !multi) {
-            auto [start, end] = source.getStartEndValueRank(docs.rank());
-            multi = end - start > 1;
-          }
+    MergedSourceOrds(const Space& space, std::span<MergeFieldInfo*> fields,
+                     const ReplayOrdMaps& maps, const MergeOrder* order)
+        : sources(space.segs.size()), rows(sources.size(), order), maxDoc(space.maxDoc) {
+      for (size_t i = 0; i < fields.size(); ++i) {
+        auto& f = *fields[i];
+        auto& source = sources[f.seg->ord];
+        source = std::make_unique<Source>(f, maps[i]);
+        rows.add(*f.seg, source->column.docsReader());
+      }
+      while (rows.next()) {
+        ++docCount;
+        auto& column = sources[rows.sourceOrd()]->column;
+        if (!multi && column.multiValued()) {
+          auto [start, end] = column.getStartEndValueRank(rows.populatedRank());
+          multi = end - start > 1;
         }
       }
+      rows.rewind();
     }
     int32_t size() const { return maxDoc; }
     int32_t docsWithField() const { return docCount; }
     bool multiValued() const { return multi; }
-    bool hasValues(int32_t doc) const { return seek(doc); }
-    void pushValues(int32_t doc, auto&& acceptor) const {
-      if (!seek(doc)) return;
-      const auto& map = maps[fieldIndex];
-      if (!column->multiValued()) {
-        acceptor(map[iter->value()]);
-      } else {
-        auto [start, end] = column->getStartEndValueRank(iter->rank());
-        for (int64_t rank = start; rank < end; rank++) {
-          acceptor(map[iter->values().valueAt(rank)]);
-        }
-      }
+    bool hasValues(int32_t doc) {
+      if (doc < previous) rows.rewind();
+      previous = doc;
+      while (rows.doc() < doc) rows.next();
+      return rows.doc() == doc;
+    }
+    void pushValues(int32_t doc, auto accept) {
+      if (!hasValues(doc)) return;
+      auto& source = *sources[rows.sourceOrd()];
+      auto& column = source.column;
+      int64_t rank = rows.populatedRank();
+      auto& values = source.values;
+      if (column.multiValued()) {
+        auto [begin, end] = column.getStartEndValueRank(rank);
+        for (auto r = begin; r < end; ++r) accept(source.translation[values.valueAt(r)]);
+      } else accept(source.translation[values.valueAt(column.docIdIndexed() ? rows.oldLocal() : rank)]);
     }
   };
 
@@ -1591,8 +2398,8 @@ private:
         const Segment& seg = *field->seg;
         DocsReader docs(*seg.postingsReader, *field->record);
         auto emit = [&](int32_t doc) {
-          auto [mapped, deleted] = seg.remapDocId(doc);
-          if (!deleted) accept(mapped);
+          int32_t mapped = seg.mapLocal(doc);
+          if (mapped >= 0) accept(mapped);
         };
         if (docs.allRows()) {
           for (int32_t doc = 0; doc < docs.docsWithField(); doc++) emit(doc);
@@ -1602,6 +2409,18 @@ private:
         for (int32_t doc = it.next(); doc != screaming::BitSet::END; doc = it.next()) emit(doc);
       }
     };
+    if (reorder) {
+      // Mapped ids are not increasing: mark them, then walk in merged order.
+      // estimateCost's per-doc rank charge covers the bitset.
+      auto words = FixedBitSet::allocate(root.maxDoc);
+      FixedBitSet merged(words.get(), root.maxDoc);
+      int32_t numDocs = 0;
+      forEachDoc([&](int32_t doc) { merged.set(doc); numDocs++; });
+      return PresenceWriter::write(pool, postingsWriter, space, numDocs, [&](auto&& accept) {
+        for (int32_t doc = merged.nextSetBit(0, root.maxDoc); doc < root.maxDoc;
+             doc = merged.nextSetBit(doc + 1, root.maxDoc)) accept(doc);
+      });
+    }
     int32_t docsWithField = 0;
     forEachDoc([&](int32_t) { docsWithField++; });
     return PresenceWriter::write(pool, postingsWriter, space, docsWithField, forEachDoc);
@@ -1628,22 +2447,23 @@ private:
   // the sources already hold the doc-major order, so replaying them is faster
   // and its workspace does not grow with the values.
   void LUXIR_NOINLINE mergeOrdColumnByReplay(
-      std::span<MergeFieldInfo*> fields, PostingsWriter::IndexFieldInfo& output,
-      MemPool& pool) {
-    std::vector<std::vector<uint32_t>> ordMaps;
-    for (auto* field : fields) {
-      ordMaps.emplace_back((size_t)field->record->indexedTotals().numTerms + 1);
-    }
-    // Scoped so its term index is freed before the column write.
+      const Space& space, std::span<MergeFieldInfo*> fields, PostingsWriter::IndexFieldInfo& output,
+      MemPool& pool, int64_t postingBytes) {
+    ReplayOrdMaps ordMaps(fields, spillsOrdMaps(replayOrdMapBytes(fields)),
+                          postingsWriter.getDirectory().privateTemps);
     auto written = [&] {
       TextWriter textWriter(postingsWriter);
       textWriter.startField(output.space, output);
-      mergeTermsTier<DocsEnumTier::DOCS, true>(textWriter, fields, nullptr,
+      textWriter.boundMergeTrie();
+      mergeTermsTier<DocsEnumTier::DOCS, true>(textWriter, fields, postingBytes, nullptr,
           std::nullopt, std::nullopt, pool, &ordMaps);
       return textWriter.endField();
     }();
 
-    MergedSourceOrds ords(fields, ordMaps, postingsWriter.getMaxDoc(output.space));
+    ordMaps.finish();
+    bool spilled = ordMaps.spilled();
+    Signal::emit("mergeOrdColumnByReplay", &output, &spilled);
+    MergedSourceOrds ords(space, fields, ordMaps, reorder ? &order : nullptr);
     BasicOrdColWriter<MergedSourceOrds> writer(pool, postingsWriter, output.space, output.header.flags, ords);
     auto column = writer.finish(written.totals.numTerms);
     output.setPostings(written);
@@ -1654,8 +2474,6 @@ private:
     struct RangeOutput {
       TermRangePlan plan;
       RAMFile termsFile;
-      // Holds the dictionary bytes until appended and the routing vectors until packed.
-      IndexRamBudget::Guard termsGuard;
       TextWriter::RangeResult result;
       field_parts::Slice docs;
       field_parts::Slice positions;
@@ -1668,9 +2486,10 @@ private:
     SegmentMerger& merger;
     Space& space;
     MergeAdmissionDriver& driver;
-    IndexRamBudget::Guard ramGuard;
-    MergeAdmissionDriver::HeldStreams heldStreams;
+    MergeAdmissionDriver::BatchAdmission parent;
+    MergeAdmissionDriver::SerialLane lane;
     std::vector<MergeFieldInfo> fields;
+    const DecodedFieldRecord& sourceField;
     std::vector<MergeFieldInfo*> compactFields;
     std::vector<TermRangePlan> plans;
     MemPool pool;
@@ -1681,13 +2500,15 @@ private:
     std::vector<std::unique_ptr<RangeOutput>> outputs;
     std::atomic<int32_t> completed = 0;
     int32_t flags;
+    int64_t postingBytes;
 
   public:
     PartitionCoordinator(SegmentMerger& merger, Space& space, MergeAdmissionDriver& driver,
                          std::vector<MergeFieldInfo>&& fields,
-                         std::vector<TermRangePlan>&& plans, int32_t flags)
-      : merger(merger), space(space), driver(driver), fields(std::move(fields)), plans(std::move(plans)),
-        normDocs(pool), flags(flags) {
+                         std::vector<TermRangePlan>&& plans, int32_t flags, int64_t postingBytes, int64_t rangeBytes)
+      : merger(merger), space(space), driver(driver), lane{rangeBytes, MergeCostModel::TERM_RANGE_STREAMS},
+        fields(std::move(fields)), sourceField(*this->fields.front().record), plans(std::move(plans)),
+        normDocs(pool), flags(flags), postingBytes(postingBytes) {
       std::vector<MergeFieldInfo*> bySegment(space.segs.size());
       for (auto& field : this->fields) bySegment[(size_t) field.seg->ord] = &field;
       compactFields.reserve(this->fields.size());
@@ -1699,19 +2520,30 @@ private:
     void start(const std::shared_ptr<PartitionCoordinator>& self,
                MergeAdmissionDriver::BatchAdmission& admission, int64_t fieldWork) {
       int32_t docsWithNorms = 0;
+      bool hasNorms = FieldType::hasNorms(sourceField.type, flags);
       merger.buildMergedNorms(compactFields, normBytes, normDocs,
-                              docsWithNorms, pool);
+                              docsWithNorms, pool, hasNorms);
 
       preparedNorms = NormsWriter::prepare(pool, merger.postingsWriter, space.ordinal,
-                                           normBytes, normDocs,
-                                           docsWithNorms);
+                                           normBytes, normDocs, docsWithNorms, hasNorms);
       // Terms are stitched into one shared stream because TermsEnum reuses a
       // single termsIS across range rows.  docsBase and posBase encode their
       // own file numbers, so range postings need no equivalent coordinator file.
       termsStream = merger.postingsWriter.getOutputStream();
 
-      ramGuard = admission.takeRamGuard();
+      parent = std::move(admission);
 
+      std::vector<int64_t> postingCosts(plans.size());
+      if (postingBytes) {
+        int64_t limit = merger.ramBudget.totalBytes();
+        auto available = limit - merger.ramBudget.reservedBytes() - MergeCostModel::termRangeWorkingBytes(compactFields.size());
+        bool refine = limit && available >= 0 && merger.postingHeaderBound(compactFields, flags) == postingBytes;
+        for (size_t i = 0; i < plans.size(); ++i) {
+          const auto& plan = plans[i];
+          auto bound = std::min(postingBytes, merger.postingHeaderBound(compactFields, flags, plan.lower, plan.upper));
+          postingCosts[i] = refine && bound > available ? merger.priceTerms(compactFields, flags, plan.lower, plan.upper) : bound;
+        }
+      }
       outputs.reserve(plans.size());
       for (size_t i = 0; i < plans.size(); i++) {
         outputs.push_back(std::make_unique<RangeOutput>(std::move(plans[i]), (int32_t) i));
@@ -1725,27 +2557,29 @@ private:
           MergeCostModel::termRangeWorkingBytes((int64_t) compactFields.size());
       for (size_t i = 0; i < outputs.size(); i++) {
         MergeAdmissionDriver::Batch batch;
-        batch.cost = rangeCost;
+        batch.postingBytes = postingCosts[i];
+        batch.cost = rangeCost + batch.postingBytes;
+        assert(batch.cost <= lane.bytes);
         // Cuts land on block-leading terms, so a range holding a heavy term
         // runs long: queue ranges by their share of the source bytes.
         batch.work = planBytes == 0 ? fieldWork / (int64_t) outputs.size()
             : (int64_t) ((__int128) fieldWork * outputs[i]->plan.bytes / planBytes);
         batch.streams = MergeCostModel::TERM_RANGE_STREAMS;
-        batch.name = std::string(std::string_view(compactFields[0]->record->name))
-            + "#" + std::to_string(i);
+        batch.name = std::string(std::string_view(sourceField.name)) + "#" + std::to_string(i);
         batch.body = [self, i](MergeAdmissionDriver&, MergeAdmissionDriver::Batch& current,
-                               MergeAdmissionDriver::BatchAdmission& rangeAdmission) {
-          self->mergeRange(i, current.cost, rangeAdmission);
+                               MergeAdmissionDriver::BatchAdmission&) {
+          self->mergeRange(i, current.postingBytes);
         };
         batches.push_back(std::move(batch));
       }
-      driver.replaceWithBatches(admission, MergeCostModel::TERM_COORDINATOR_STREAMS,
-                                heldStreams, std::move(batches));
+      // This task ends once the ranges are queued: the first range takes its
+      // thread rather than a helper permit.
+      parent.park();
+      driver.addRanges(lane, std::move(batches));
     }
 
   private:
-    void mergeRange(size_t rangeOrd, int64_t workingBytes,
-                    MergeAdmissionDriver::BatchAdmission& admission) {
+    void mergeRange(size_t rangeOrd, int64_t rangePostingBytes) {
       RangeOutput& output = *outputs[rangeOrd];
       auto poolGuard = MemPool::threadLocalPoolGuard();
       MemPool& rangePool = poolGuard.pool();
@@ -1755,26 +2589,13 @@ private:
       OutputStream& docsOut = *rangeStreams[0];
       OutputStream& posOut = *rangeStreams[1];
       TextWriter writer(merger.postingsWriter, termsOut, docsOut, posOut);
-      writer.startField(space.ordinal, compactFields[0]->record->name, flags);
-      if (FieldType::hasPositions(flags)) {
+      writer.startField(space.ordinal, sourceField.name, flags, sourceField.type);
+      if (FieldType::hasNorms(sourceField.type, flags)) {
         writer.setNorms(preparedNorms.textView());
       }
-      // Term blocks stay in RAM until stitch, so charge them as they grow
-      // rather than reserving an upper bound for the whole field up front.
-      int64_t chargedTerms = 0;
-      auto chargeTerms = [&] {
-        int64_t bytes = (int64_t) termsOut.size();
-        if (bytes - chargedTerms < MergeCostModel::TERM_RANGE_RESYNC_BYTES) return;
-        chargedTerms = bytes;
-        admission.forceRepriceRam(workingBytes + chargedTerms);
-      };
-      merger.mergeTerms(writer, compactFields, false, FieldType::hasPositions(flags), nullptr,
-                        output.plan.lower, output.plan.upper, rangePool, chargeTerms);
+      merger.mergeTerms(writer, compactFields, flags, rangePostingBytes, nullptr,
+                        output.plan.lower, output.plan.upper, rangePool);
       output.result = writer.finishRange();
-      // Release the working set, keeping the term blocks and their block index
-      // charged until stitch.
-      output.termsGuard = admission.takeRamGuard();
-      output.termsGuard.forceResize((int64_t)termsOut.size() + output.result.indexBytes());
       termsOut.flush(true);
       Signal::emit("termRangeStreamsCheckedOut", &rangeOrd);
       output.docs = merger.postingsWriter.finishNonemptyStream(std::move(rangeStreams[0]));
@@ -1789,7 +2610,7 @@ private:
       OutputStream& termsOut = *termsStream;
       std::vector<field_parts::TermRun> runs;
       std::string firstTerm;
-      TextWriter::DictionaryTrie trieBuilder(merger.postingsWriter);
+      TextWriter::DictionaryRouting routing(merger.postingsWriter);
       std::string previousLastTerm;
       int64_t termOrd = 0;
       int32_t blockOrd = 0;
@@ -1802,28 +2623,28 @@ private:
         auto& result = output.result;
         if (result.nTerms == 0) {
           result = {};
-          output.termsGuard.release();
           continue;
         }
 
         if (!Postings::fitsTermBlocks(blockOrd, result.nBlocks)) {
           throw std::length_error(Postings::TERM_BLOCK_LIMIT_ERROR);
         }
+        auto start = termsOut.size();
         if (blockOrd != 0) {
-          trieBuilder.add(TextWriter::separatorKey(previousLastTerm, result.firstTerm),
-                          (uint32_t) blockOrd);
+          routing.add(TextWriter::separatorKey(previousLastTerm, result.firstTerm), (uint32_t)blockOrd, start);
         } else {
+          routing.add({}, 0, start);
           firstTerm = std::move(result.firstTerm);
         }
         assert((uint32_t)result.nBlocks == Postings::termBlockCount(result.nTerms));
         assert(result.separatorKeys.size() == (size_t) result.nBlocks - 1);
         for (size_t i = 0; i < result.separatorKeys.size(); i++) {
-          trieBuilder.add(result.separatorKeys[i], (uint32_t) blockOrd + (uint32_t) i + 1);
+          routing.add(result.separatorKeys[i], (uint32_t)blockOrd + (uint32_t)i + 1,
+                      start + result.termBlockOffsets[i + 1]);
         }
 
         assert(result.dictionaryBytes == output.termsFile.size());
         termsOut.appendFile(output.termsFile);
-        output.termsGuard.adjustSize(-(int64_t) result.dictionaryBytes);
         result.appendRuns(runs, (int32_t)termOrd, blockOrd, output.docs, output.positions);
         termOrd += result.nTerms;
         blockOrd += result.nBlocks;
@@ -1837,8 +2658,8 @@ private:
       if (termOrd == 0) {
         merger.postingsWriter.finishNonemptyStream(std::move(termsStream));
       } else {
-        assert(blockOrd == (int32_t) trieBuilder.blockCount());
-        written.terms = TextWriter::finishDictionary(merger.postingsWriter, std::move(termsStream), 0, trieBuilder,
+        assert(blockOrd == (int32_t) routing.blockCount());
+        written.terms = TextWriter::finishDictionary(merger.postingsWriter, std::move(termsStream), 0, routing,
             [&](LinearPack::Writer& offsets) {
               uint64_t start = 0;
               for (const auto& output : outputs) {
@@ -1846,26 +2667,48 @@ private:
                 for (auto offset : result.termBlockOffsets) offsets.append(start + offset);
                 start += result.dictionaryBytes;
                 result = {};
-                output->termsGuard.release();
               }
             });
-        TextWriter::finishTermRuns(merger.postingsWriter, written, runs, FieldType::TEXT, flags,
+        TextWriter::finishTermRuns(merger.postingsWriter, written, runs, sourceField.type, flags,
                                    firstTerm, previousLastTerm);
 
         Signal::emit("termRoutingWritten", &written.terms, &termOrd);
       }
 
       auto norms = NormsWriter::writeValues(pool, merger.postingsWriter, preparedNorms, normDocs);
-      auto& field = merger.postingsWriter.addField(space.ordinal, compactFields[0]->record->name);
-      field.header.type = FieldType::TEXT;
+      auto& field = merger.postingsWriter.addField(space.ordinal, sourceField.name);
+      field.header.type = sourceField.type;
       field.header.flags = flags;
+      field.header.typeParameters = sourceField.typeParameters;
       field.setPostings(std::move(written));
       field.setPresence(preparedNorms.presence);
       if (norms) field.setNorms(*norms);
-      heldStreams.release();
-      ramGuard.release();
+
     }
   };
+
+  // Output flags for TEXT storage. A level above DOCS (freqs, positions) and
+  // norms survive only when every indexed source has them: a source cannot
+  // supply positions or lengths it never recorded. indexedFlags and
+  // commonFlags are the union and intersection over indexed sources. The
+  // current schema can lower the result further, so merges downgrade
+  // segments written under an older definition.
+  int32_t textMergeFlags(const DecodedFieldRecord& source, int32_t allFlags, int32_t indexedFlags,
+                         int32_t commonFlags) const {
+    constexpr int32_t upperLevels = FieldType::INDEX_DOCS_FREQS_POSITIONS & ~FieldType::INDEX_DOCS;
+    // With no indexed source the output has no postings at all.
+    int32_t levels = (indexedFlags & FieldType::INDEX_DOCS)
+        ? FieldType::INDEX_DOCS | (commonFlags & upperLevels) : 0;
+    bool norms = (indexedFlags & FieldType::OMIT_NORMS) == 0;
+    FieldType* current = schema.getFieldTypePtr((std::string_view) source.name);
+    if (current != nullptr && current->type() == source.type && current->indexed()) {
+      levels &= current->flags_ | ~upperLevels;
+      norms = norms && current->hasNorms();
+    }
+    int32_t flags = (allFlags & ~(FieldType::INDEX_DOCS_FREQS_POSITIONS | FieldType::OMIT_NORMS)) | levels;
+    if (FieldType::hasFreqs(flags) && !norms) flags |= FieldType::OMIT_NORMS;
+    return flags;
+  }
 
   void mergeField(Space& space, MergeAdmissionDriver::Batch& batch,
                   MergeAdmissionDriver& admissionDriver,
@@ -1880,9 +2723,6 @@ private:
       mergeStoredFields(space, mergeFieldInfos, batch.bootstrapStoredDictionary);
       return;
     }
-
-    // Drop the field before any route can register it or write its indexes.
-    if (std::ranges::none_of(mergeFieldInfos, hasLiveFieldValues)) return;
 
     int32_t nDocs = space.maxDoc;
     auto poolGuard = MemPool::threadLocalPoolGuard();
@@ -1909,55 +2749,66 @@ private:
     int32_t allFlags;
     FieldType::Type type;
     batchTypeAndFlags(mergeFieldInfos, type, allFlags);
+    int32_t commonFlags = ~0;
+    int32_t indexedFlags = 0;
+    for (auto* field : compactFields) {
+      // A source whose field was not indexed (index=none text) contributes no
+      // postings, so it does not limit the levels or norms of indexed sources.
+      if (field->record->flags & FieldType::INDEX_DOCS) {
+        commonFlags &= field->record->flags;
+        indexedFlags |= field->record->flags;
+      }
+    }
     auto storage = FieldType::storage(type);
-    bool isText = storage == FieldType::Storage::TEXT;
+    bool textStorage = storage == FieldType::Storage::TEXT;
+    if (textStorage) {
+      allFlags = textMergeFlags(firstInfo, allFlags, indexedFlags, commonFlags);
+    }
     bool isIndexedTerms = storage == FieldType::Storage::TERMS && (allFlags & FieldType::INDEX_DOCS);
     bool isOrdCol = isIndexedTerms
         && std::ranges::all_of(compactFields, [](auto* f) { return mergesOrdColumn(*f->record); });
     if (isIndexedTerms && !isOrdCol) allFlags &= ~FieldType::COLUMN_STORED;
-    bool hasImpactNorms = isText && FieldType::hasPositions(allFlags);
-    if (isText && (allFlags & FieldType::INDEX_DOCS) != 0) {
-      int64_t serialCost = estimateCost(space, mergeFieldInfos);
+    bool hasImpactNorms = FieldType::hasNorms(type, allFlags);
+    if (textStorage && (allFlags & FieldType::INDEX_DOCS) != 0) {
+      int64_t serialCost = batch.cost;
       int64_t coordinatorCost = partitionCoordinatorCost(compactFields);
-      // Partitioning is an on-disk plan decision, so it must not depend on
-      // transient pool occupancy after this batch has started.  Planning holds
-      // one estimate per source term block; afterwards the coordinator keeps
-      // only the merged norms.  Forced growth notifies budget pressure
-      // immediately, allowing inverter shedding where reclaimable RAM exists
-      // without blocking or retrying in this batch.
-      admission.forceRepriceRam(
-          std::max(serialCost, coordinatorCost + termPlanCost(compactFields)));
-      auto rangePlan = planTermRanges(compactFields, pool);
-      if (rangePlan.has_value()) {
-        if (!admission.repriceRam(coordinatorCost)) std::unreachable();
-        auto coordinator = std::make_shared<PartitionCoordinator>(
-            *this, space, admissionDriver, std::move(mergeFieldInfos),
-            std::move(*rangePlan), allFlags);
-        coordinator->start(coordinator, admission, batch.work);
-        return;
+      if (admission.repriceRam(std::max(serialCost, coordinatorCost + termPlanCost(compactFields)))) {
+        auto ranges = planTermRanges(compactFields, pool);
+        if (ranges) {
+          int64_t rangeBytes = MergeCostModel::termRangeWorkingBytes(compactFields.size()) + batch.postingBytes;
+          int64_t completion = coordinatorCost + rangeBytes + retainedTermBytes(compactFields, ranges->size());
+          Signal::emit("termPartitionReservation", &serialCost, &completion, &rangeBytes);
+          if (admission.repriceRam(std::max(serialCost, completion))) {
+            auto coordinator = std::make_shared<PartitionCoordinator>(
+                *this, space, admissionDriver, std::move(mergeFieldInfos),
+                std::move(*ranges), allFlags, batch.postingBytes, rangeBytes);
+            coordinator->start(coordinator, admission, batch.work);
+            return;
+          }
+        }
+        if (!admission.repriceRam(serialCost)) std::unreachable();
       }
-      if (!admission.repriceRam(serialCost)) std::unreachable();
     }
     Stream normBytes;
     DocStream normDocs(pool);
     int32_t docsWithNorms = 0;
-    if (isText) {
-      buildMergedNorms(compactFields, normBytes, normDocs, docsWithNorms, pool);
+    if (textStorage) {
+      buildMergedNorms(compactFields, normBytes, normDocs, docsWithNorms, pool, hasImpactNorms);
     }
 
-    PostingsWriter::IndexFieldInfo& outputFieldInfo = postingsWriter.addField(space.ordinal, compactFields[0]->record->name);
+    PostingsWriter::IndexFieldInfo& outputFieldInfo = postingsWriter.addField(space.ordinal, firstInfo.name);
     outputFieldInfo.header.type = type;
     outputFieldInfo.header.flags = allFlags;
     outputFieldInfo.header.typeParameters = firstInfo.typeParameters;
     NormsWriter::PreparedNorms preparedNorms;
-    if (isText) {
+    if (textStorage) {
       preparedNorms = NormsWriter::prepare(pool, postingsWriter, space.ordinal, normBytes,
-                                           normDocs, docsWithNorms);
+                                           normDocs, docsWithNorms, hasImpactNorms);
     }
 
     if (isOrdCol && std::ranges::any_of(compactFields, [](auto* f) {
           return replaysOrdColumn(*f->record); })) {
-      mergeOrdColumnByReplay(compactFields, outputFieldInfo, pool);
+      mergeOrdColumnByReplay(space, compactFields, outputFieldInfo, pool, batch.postingBytes);
       return;
     }
     std::optional<OrdCollector> ordCollector;
@@ -1972,11 +2823,12 @@ private:
     if (allFlags & FieldType::INDEX_DOCS) {
       TextWriter textWriter(postingsWriter);
       textWriter.startField(space.ordinal, outputFieldInfo);
+      textWriter.boundMergeTrie();
       if (hasImpactNorms) {
         textWriter.setNorms(preparedNorms.textView());
       }
 
-      mergeTerms(textWriter, compactFields, isOrdCol, FieldType::hasPositions(allFlags),
+      mergeTerms(textWriter, compactFields, allFlags, batch.postingBytes,
                  isOrdCol ? &ordCollector.value() : nullptr,
                  std::nullopt, std::nullopt, pool);
       outputFieldInfo.setPostings(textWriter.endField());
@@ -1988,7 +2840,7 @@ private:
       outputFieldInfo.setColumn(column);
     } else if (isIndexedTerms) {
       outputFieldInfo.setPresence(mergeDocsWithField(compactFields, space.ordinal, pool));
-    } else if (isText) {
+    } else if (textStorage) {
       outputFieldInfo.setPresence(preparedNorms.presence);
       if (auto norms = NormsWriter::writeValues(pool, postingsWriter, preparedNorms, normDocs)) {
         outputFieldInfo.setNorms(*norms);
@@ -1997,20 +2849,21 @@ private:
                && !(allFlags & FieldType::INDEX_DOCS)) {
       // Non-indexed string/binary column (column-only storage).  Vector columns use
       // the same fixed-size binary blob format (VectorHandler extends StrColHandler),
-      // with values in the encoding VectorTranscoder chooses.
+      // with values in the form VectorTranscoder chooses.
       std::optional<VectorTranscoder> vectors;
       if (storage == FieldType::Storage::VECTOR) {
-        std::vector<VectorEncoding> encodings;
-        encodings.reserve(compactFields.size());
+        std::vector<const DecodedFieldRecord*> inputs;
+        inputs.reserve(compactFields.size());
         for (auto* f : compactFields) {
-          if (f->record->bytesColumn()) encodings.push_back(VectorReader::encodingOf(*f->record));
+          if (f->record->bytesColumn()) inputs.push_back(&*f->record);
         }
-        if (!encodings.empty()) {
+        if (!inputs.empty()) {
           auto name = (std::string_view)compactFields[0]->record->name;
-          vectors.emplace(name, schema.getFieldTypePtr(name), encodings);
+          vectors.emplace(name, schema.getFieldTypePtr(name), inputs);
         }
       }
-      if (auto column = mergeStrCol(space, sortedFields, allFlags, vectors ? &*vectors : nullptr)) {
+      if (auto column = mergeStrCol(space, sortedFields, allFlags, vectors ? &*vectors : nullptr,
+                                    storage == FieldType::Storage::TERMS)) {
         outputFieldInfo.setColumn(*column);
       }
     } else {
@@ -2070,6 +2923,7 @@ private:
     std::vector<char> samples;
     if (!chunks) return samples;
     samples.reserve(budget);
+    std::optional<OperationReadScope> sourceReads;
     std::unique_ptr<StoredFieldsReader> reader;
     int source = -1;
     // Bit-reversed order visits 0, half, quarter, three quarters, ... across
@@ -2089,11 +2943,13 @@ private:
             continue;
           }
           if (source != seg.ord) {
-            reader = std::make_unique<StoredFieldsReader>(*seg.postingsReader, *field);
+            reader.reset();
+            ReadFrameBinding binding(ReadFrame::independent(&sourceReads.emplace().scope));
+            reader = std::make_unique<StoredFieldsReader>(*seg.postingsReader, *field, StoredFieldsReader::Access::STREAM_CHUNKS);
             source = seg.ord;
           }
           reader->readChunkDocs((int32_t)chunk, [&](int32_t doc, std::string_view encoded) {
-            if (seg.remapDocId(doc).second || encoded.empty() || encoded[0] == 0) return true;
+            if (!seg.isLive(doc) || encoded.empty() || encoded[0] == 0) return true;
             size_t bytes = std::min(encoded.size(), budget - samples.size());
             samples.insert(samples.end(), encoded.data(), encoded.data() + bytes);
             return samples.size() < budget;
@@ -2149,181 +3005,372 @@ private:
     return storedDictionaries.lookup(resource, format);
   }
 
-  // Merge one stored-fields resource (default or named column family).
-  // Writes a fresh StoredFieldsWriter for the same resource name in the
-  // resource's current format. Sources in that layout within the dirt threshold
-  // can be copied as compressed chunks; the rest have their live docs re-added
-  // in merged-docID order. Adopt the largest eligible chunk region's field table
-  // first so earlier re-added fields cannot prevent its copy. Re-added docs pack
-  // together, but a copy boundary can seal another partial chunk. Each partial
-  // chunk a merge leaves costs about 100 chunks of later recompression when its
-  // segment crosses 1%; this is an amortization rule, not an output invariant.
-  // Multi-valued fields keep their grouping through single addValues calls.
-  void mergeStoredFields(Space& space, std::vector<MergeFieldInfo>& mergeFieldInfos, bool bootstrap) {
-    // Resource name comes from the (identical across segments) field name.
-    auto resourceName = std::string_view(mergeFieldInfos[0].record->name);
-
-    // Build a per-segment field-info vector indexed by seg ord.  Null for
-    // segments whose source had no stored-fields resource.  Readers are opened
-    // one source segment at a time below so decompressed chunk scratch does not
-    // accumulate across sources.
-    std::vector<const DecodedFieldRecord*> fieldInfos(space.segs.size());
-    for (auto& mfi : mergeFieldInfos) {
-      fieldInfos[mfi.seg->ord] = mfi.seg->postingsReader->fieldInfo(resourceName);
-    }
-
-    auto format = storedFormat(resourceName);
-    StoredFieldsWriter writer(postingsWriter, format,
-                              storedDictionary(space, resourceName, format, fieldInfos, bootstrap));
-    std::vector<int64_t> srcChunkFirstDocs, srcChunkOffsets;
-
-    // Dropping the inputs' sources: source-backed values move into stored fields.
-    const bool dropSource = space.ordinal == SpaceOrdinal::ROOT && (bool)openDroppedSource;
-    auto sourceBackedNames = [](const StoredFieldsMetadata& metadata) {
-      std::vector<std::string_view> names;
-      auto all = metadata.fieldNames();
-      for (size_t i = 0; i < all.size(); i++) {
-        if (metadata.sourceBacked(i)) names.push_back(std::string_view(all[i]));
-      }
-      return names;
-    };
-    auto copyable = [&](Segment& seg, const field_parts::Stored& part) {
-      if (seg.hasDeletes() || StoredFieldsWriter::tooDirty(part.numChunks, part.numDirtyChunks)) return false;
-      if (dropSource && part.sourceBacked) return false;
-      auto slice = part.dictionary();
-      auto dictionary = slice ? std::string_view(reads.scope.pin(seg.postingsReader->core().part(slice, PartKind::STORED).whole())) : std::string_view();
-      return writer.canCopyChunks(part.format(), dictionary);
-    };
-    const StoredFieldsMetadata* bestSource = nullptr;
-    int64_t bestBytes = 0;
-    for (auto& seg : space.segs) {
-      const auto* fieldInfo = fieldInfos[seg.ord];
-      if (!fieldInfo) continue;
-      const auto& part = *fieldInfo->stored();
-      if (part.chunksBytes > bestBytes && copyable(seg, part)) {
-        bestSource = seg.postingsReader->openStoredMetadata(*fieldInfo);
-        bestBytes = part.chunksBytes;
-      }
-    }
-    if (bestSource) {
-      writer.adoptFieldTable(bestSource->fieldNames());  // writer's table is still empty
-    }
-
-    for (auto& seg : space.segs) {
-      const auto* fieldInfo = fieldInfos[seg.ord];
-      if (!fieldInfo) continue;  // segment had no stored-fields; writer pads automatically
-      const auto& metadata = *seg.postingsReader->openStoredMetadata(*fieldInfo);
-      // Values the docs' sources hold stay there unless the merge drops the sources.
-      const auto& part = *fieldInfo->stored();
-      std::vector<std::string_view> backed;
-      if (part.sourceBacked) {
-        backed = sourceBackedNames(metadata);
-        if (!dropSource) {
-          for (auto name : backed) writer.markSourceBacked(name);
-        }
-      }
-
-      // Verbatim chunk copy: with no deletions every local doc maps to
-      // base + localId, and compressed chunk bodies are position-independent,
-      // so the whole source region is copied without decompression - the
-      // dominant cost of a large merge is otherwise this resource's serial
-      // recompression.  The source must have the output's codec and chunk
-      // limits, the same dictionary and few enough dirty (partially filled)
-      // chunks, and bodies reference its field-id table, so it must adopt into
-      // ours; deletions, another layout or dictionary, too many dirty chunks or
-      // a table mismatch fall back to the doc-by-doc re-add below, which packs
-      // these docs with adjacent re-added sources.
-      bool copy = copyable(seg, part)
-          && writer.adoptFieldTable(metadata.fieldNames());
-      using Access = StoredFieldsReader::Access;
-      StoredFieldsReader reader(*seg.postingsReader, *fieldInfo, copy ? Access::COPY_CHUNKS : Access::DECOMPRESS);
-      // Test seam: resource name, source ordinal, and copy versus re-add.
-      Signal::emit("storedFieldsMergeSource", &resourceName, &seg.ord, &copy);
-      if (copy) {
-        writer.alignForRawAppend(seg.base);
-        reader.readChunkDirectory(srcChunkFirstDocs, srcChunkOffsets);
-        writer.appendRawChunkRegion(seg.base, reader.chunkRegionPtr(),
-                                    reader.chunkRegionBytes(),
-                                    srcChunkFirstDocs, srcChunkOffsets,
-                                    reader.maxDoc(), reader.maxChunkBytes(),
-                                    reader.numDirtyChunks());
-        continue;
-      }
-
-      if (dropSource && part.sourceBacked) {
-        materializeStoredFields(seg, reader, writer, backed);
-        continue;
-      }
-      int32_t maxDocIn = seg.postingsReader->maxDoc();
-      for (int32_t localId = 0; localId < maxDocIn; localId++) {
-        auto [mappedDoc, isDeleted] = seg.remapDocId(localId);
-        if (isDeleted) continue;
-        reader.readDoc(localId, [&](std::string_view name, std::span<const std::string_view> values) {
-          if (values.size() == 1) {
-            writer.addValue(mappedDoc, name, values[0]);
-          } else {
-            writer.addValues(mappedDoc, name, values);
-          }
-        });
-      }
-    }
-
-    if (auto stored = writer.finish(space.maxDoc)) {
-      postingsWriter.addStoredField(space.ordinal, resourceName, space.maxDoc, *stored);
-    }
-  }
-
-  void materializeStoredFields(const Segment& seg, StoredFieldsReader& reader, StoredFieldsWriter& writer,
-                               std::span<const std::string_view> backed) {
-    std::unique_ptr<SourceReader> source;
+  // Reuse compressed contiguous sources when their format, field table and
+  // deletes permit. Interleaved sources retain one forward reader each.
+  // An inverted source stages its initial survivors in physical order.
+  // Source-backed values remain in the original record unless this merge
+  // disables that store. Materialize the missing values on the emitted row.
+  struct SourceStoredValues {
+    std::vector<std::string_view> names;
+    std::vector<bool> found;
+    bool opened = false;
+    std::unique_ptr<SourceReader> reader;
     SourceReader::Cursor cursor;
     SourceReader::Fields fields;
     source::Record record;
-    std::vector<bool> found(backed.size());
-    bool openedSource = false;
-    int32_t maxDocIn = seg.postingsReader->maxDoc();
-    for (int32_t localId = 0; localId < maxDocIn; localId++) {
-      auto [mappedDoc, isDeleted] = seg.remapDocId(localId);
-      if (isDeleted) continue;
-      std::fill(found.begin(), found.end(), false);
-      reader.readDoc(localId, [&](std::string_view name, std::span<const std::string_view> values) {
-        for (size_t i = 0; i < backed.size(); i++) found[i] = found[i] || backed[i] == name;
-        writer.addValues(mappedDoc, name, values);
+    std::vector<std::string_view> scratch;
+
+    void add(StoredFieldsWriter& writer, int32_t dest, int32_t local, std::string_view body,
+             std::span<const PackedTerm> table, auto open) {
+      found.assign(names.size(), false);
+      StoredFieldsReader::decodeDoc(body, table, scratch, [&](auto name, auto values) {
+        for (size_t i = 0; i < names.size(); ++i) if (names[i] == name) found[i] = true;
+        writer.addValues(dest, name, values);
       });
-      if (std::ranges::all_of(found, [](bool value) { return value; })) continue;
-      if (!openedSource) {
-        source = openDroppedSource(seg.ord);
-        openedSource = true;
-      }
-      if (!source) continue;
-      auto status = source->fetch(localId, cursor, record);
-      if (status == SourceReader::Status::UNREADABLE) {
-        throw std::runtime_error(std::format("stored fields of doc {} may live in unreadable source {}",
-                                             localId, source->name()));
-      }
-      if (status != SourceReader::Status::OK || !fields.parse(record)) continue;
-      for (size_t i = 0; i < backed.size(); i++) {
-        if (found[i]) continue;
-        fields.values(backed[i], [&](std::span<const std::string_view> values) {
-          writer.addValues(mappedDoc, backed[i], values);
-        });
+      if (std::ranges::all_of(found, [](bool present) { return present; })) return;
+      if (!opened) { reader = open(); opened = true; }
+      if (!reader) return;
+      auto status = reader->fetch(local, cursor, record);
+      if (status == SourceReader::Status::UNREADABLE)
+        throw std::runtime_error(std::format("stored fields of doc {} may live in unreadable source {}", local, reader->name()));
+      if (status != SourceReader::Status::OK || !fields.parse(record)) return;
+      for (size_t i = 0; i < names.size(); ++i) {
+        if (!found[i]) fields.values(names[i], [&](auto values) { writer.addValues(dest, names[i], values); });
       }
     }
+  };
+
+  void mergeStoredFields(Space& space, std::vector<MergeFieldInfo>& fields, bool bootstrap) {
+    auto name = std::string_view(fields.front().record->name);
+    std::vector<const DecodedFieldRecord*> infos(space.segs.size());
+    for (auto& field : fields) infos[field.seg->ord] = field.record.get();
+    auto format = storedFormat(name);
+    StoredFieldsWriter writer(postingsWriter, format, storedDictionary(space, name, format, infos, bootstrap));
+    using Access = StoredFieldsReader::Access;
+    struct Source {
+      std::optional<OperationReadScope> indexReads;
+      std::unique_ptr<StoredFieldsReader> reader;
+      std::span<const PackedTerm> names;
+      int32_t remaining = 0;
+      std::unique_ptr<SourceStoredValues> backed;
+    };
+    std::vector<Source> sources(space.segs.size());
+    auto continuous = [](const Segment& seg) {
+      return !seg.rootMap || seg.rootMap->kind == MergeOrder::Class::CONTIGUOUS;
+    };
+    auto metadata = [&](const Segment& seg) {
+      return seg.postingsReader->openStoredMetadata(*infos[seg.ord]);
+    };
+    for (auto& seg : space.segs) {
+      sources[seg.ord].remaining = seg.numLive;
+      if (!infos[seg.ord] || !infos[seg.ord]->stored()->sourceBacked) continue;
+      const auto& meta = *metadata(seg);
+      for (size_t i = 0; i < meta.fieldNames().size(); ++i) if (meta.sourceBacked(i)) {
+        auto field = std::string_view(meta.fieldNames()[i]);
+        if (space.ordinal == SpaceOrdinal::ROOT && openDroppedSource) {
+          auto& backed = sources[seg.ord].backed;
+          if (!backed) backed = std::make_unique<SourceStoredValues>();
+          backed->names.push_back(field);
+        } else writer.markSourceBacked(field);
+      }
+    }
+    auto emit = [&](const Segment& seg, int32_t dest, int32_t local, std::string_view body, auto names) {
+      auto& backed = sources[seg.ord].backed;
+      if (!backed) writer.addEncodedDoc(dest, body, names);
+      else backed->add(writer, dest, local, body, names, [&] { return openDroppedSource(seg.ord); });
+    };
+    auto copyable = [&](const Segment& seg) {
+      auto& part = *infos[seg.ord]->stored();
+      return !sources[seg.ord].backed && !StoredFieldsWriter::tooDirty(part.numChunks, part.numDirtyChunks)
+          && writer.canCopyChunks(part.format(), metadata(seg)->dictionary());
+    };
+    const Segment* best = nullptr;
+    for (auto& seg : space.segs) {
+      auto* info = infos[seg.ord];
+      if (info && continuous(seg) && !seg.hasDeletes() && (!best || info->stored()->chunksBytes > infos[best->ord]->stored()->chunksBytes)
+          && copyable(seg)) best = &seg;
+    }
+    if (best) writer.adoptFieldTable(metadata(*best)->fieldNames());
+
+    auto& temps = postingsWriter.getDirectory().privateTemps;
+    StoredRuns runs(temps, storedRunPlan(fields), "stored fields");
+    uint64_t headerBytes = 0, bodyBytes = 0;
+    size_t bodyBound = 0;
+    for (auto& field : fields) {
+      auto& seg = *field.seg;
+      if (!seg.arbitrary()) continue;
+      auto& source = sources[seg.ord];
+      OperationReadScope reads;
+      ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
+      StoredFieldsReader reader(*seg.postingsReader, *field.record, Access::STREAM_CHUNKS);
+      source.names = reader.fieldNames();
+      bodyBound = std::max(bodyBound, (size_t)reader.maxChunkBytes());
+      int32_t local = -1;
+      for (int i = 0; i < seg.numLive; ++i) {
+        local = seg.rootMap->nextLocal(local);
+        auto body = reader.encodedDoc(local);
+        runs.add({seg.mapLocal(local), (uint32_t)body.size(), 0}, [&](auto append) { append(body); });
+        headerBytes += offsetof(StoredBody, offset);
+        bodyBytes += body.size();
+      }
+    }
+    runs.finish([&](const auto& file) { Signal::emit("storedRangesSealed", (void*)&temps, (void*)&file); });
+    bool spilled = runs.runCount() != 0;
+    if (reorder) Signal::emit("storedFieldsReorderScratch", &name, &spilled);
+    Signal::emit("storedFieldsStaged", &name, &headerBytes, &bodyBytes);
+
+    auto extent = [&](Segment& seg) {
+      auto* info = infos[seg.ord];
+      if (!info || !seg.numLive) return;
+      OperationReadScope reads;
+      ReadFrameBinding binding(ReadFrame::independent(&reads.scope));
+      bool layout = copyable(seg);
+      auto names = metadata(seg)->fieldNames();
+      // Deleted rows can be the only owners of a field name. Learn IDs
+      // from surviving bodies until their complete table matches.
+      bool sameIds = seg.hasDeletes() ? writer.containsFieldTable(names) : writer.adoptFieldTable(names);
+      bool fullCopy = layout && !seg.hasDeletes() && sameIds;
+      StoredFieldsReader reader(*seg.postingsReader, *info, fullCopy ? Access::COPY_CHUNKS : Access::STREAM_CHUNKS);
+      Signal::emit("storedFieldsMergeSource", &name, &seg.ord, &fullCopy);
+      int32_t dest = seg.extentBase();
+      int32_t copiedChunks = 0;
+      if (fullCopy) {
+        copiedChunks = reader.numChunks();
+        writer.appendRawChunkRegion(dest, reader, 0, copiedChunks);
+      } else {
+        int32_t run = 0;
+        auto copyThrough = [&](int32_t end) {
+          if (run == end) return;
+          writer.appendRawChunkRegion(dest, reader, run, end);
+          dest += reader.chunkDocBoundary(end) - reader.chunkDocBoundary(run);
+          copiedChunks += end - run;
+        };
+        for (int32_t chunk = 0; chunk < reader.numChunks(); ++chunk) {
+          int32_t first = reader.chunkDocBoundary(chunk), end = reader.chunkDocBoundary(chunk + 1);
+          int32_t count = end - first;
+          if (count <= 0) throw SegmentCorruptError("invalid stored document range");
+          if (layout && sameIds) {
+            int32_t mapped = seg.mapLocal(first);
+            if (mapped >= 0 && seg.mapLocal(end - 1) == (int64_t)mapped + count - 1) continue;
+          }
+          copyThrough(chunk);
+          for (int32_t doc = first; doc < end; ++doc) if (seg.isLive(doc)) {
+            auto body = reader.encodedDoc(doc);
+            if (sameIds && !sources[seg.ord].backed) writer.addEncodedDoc(dest++, body);
+            else {
+              size_t previousSize = writer.fieldCount();
+              emit(seg, dest++, doc, body, names);
+              if (writer.fieldCount() != previousSize) sameIds = writer.containsFieldTable(names);
+            }
+          }
+          run = chunk + 1;
+        }
+        copyThrough(reader.numChunks());
+      }
+      sources[seg.ord].backed.reset();
+      Signal::emit("storedExtentChunksCopied", &copiedChunks);
+    };
+    if (!reorder) {
+      for (auto& seg : space.segs) extent(seg);
+    } else {
+      assert(space.ordinal == SpaceOrdinal::ROOT);
+      std::vector<char> body;
+      body.reserve(bodyBound);
+      auto rows = order.rows();
+      for (int32_t dest = 0; dest < space.maxDoc; ++dest) {
+        auto row = rows.next();
+        auto& seg = space.segs[MergeOrder::sourceOf(row)];
+        auto* info = infos[seg.ord];
+        if (!info) continue;
+        int32_t local = MergeOrder::localOf(row);
+        auto& source = sources[seg.ord];
+        if (continuous(seg)) {
+          if (dest == seg.extentBase()) extent(seg);
+          continue;
+        }
+        if (seg.arbitrary()) {
+          auto entry = runs.head();
+          if (entry.dest != dest || entry.length > info->stored()->maxChunkBytes)
+            throw FileIOException("invalid stored document scratch record");
+          body.clear();
+          runs.pop([&](std::span<const char> chunk) { body.insert(body.end(), chunk.begin(), chunk.end()); });
+          emit(seg, dest, local, {body.data(), body.size()}, source.names);
+        } else {
+          if (!source.reader) {
+            ReadFrameBinding binding(ReadFrame::independent(&source.indexReads.emplace().scope));
+            source.reader = std::make_unique<StoredFieldsReader>(*seg.postingsReader, *info, Access::STREAM_CHUNKS);
+          }
+          emit(seg, dest, local, source.reader->encodedDoc(local), source.reader->fieldNames());
+        }
+        if (--source.remaining == 0) {
+          source.backed.reset();
+          source.reader.reset();
+          source.indexReads.reset();
+        }
+      }
+    }
+    if (auto stored = writer.finish(space.maxDoc))
+      postingsWriter.addStoredField(space.ordinal, name, space.maxDoc, *stored);
+  }
+
+  // Whether a sample of the input values (DictionarySample) rejects a merged
+  // dictionary, before one is built. Inputs are sampled one at a time in
+  // input order, deleted values included: they seldom change the verdict, and
+  // skipping them would cost a liveness check per sampled value. Inputs are
+  // read in whole ColumnRange pages, so a tile spans several of them: with
+  // short tiles every page holds a sampled one and the sample fetches the
+  // whole column, a second full read when the column does not stay cached.
+  static constexpr uint64_t SAMPLE_TILE_PAGES = 4;
+  template <typename Open>
+  static bool sampleRejectsDictionary(std::span<MergeFieldInfo*> sortedFields, uint64_t inputValues,
+                                      uint64_t inputBytes, Open&& open) {
+    DictionarySample sample(inputValues, inputBytes, SAMPLE_TILE_PAGES * ColumnRange::PAGE_BYTES);
+    if (!sample.active()) return false;
+    uint64_t base = 0;
+    bool sampling = true;
+    for (auto* f : sortedFields) {
+      if (!sampling) break;
+      if (!f || !f->record->bytesColumn()) continue;
+      auto count = (uint64_t)f->record->numValues;
+      auto input = open(*f);
+      sample.forEachRun(base, base + count, [&](uint64_t begin, uint64_t end) {
+        for (auto r = begin; sampling && r < end; r++) {
+          sampling = sample.add(input->column.stringAt(input->column.entryOf((int64_t)(r - base))));
+        }
+      });
+      base += count;
+    }
+    return sample.rejects();
+  }
+
+  // Merges string columns into a sorted dictionary when that pays
+  // (StringDictionary::pays). A first pass over the merged rows collects the
+  // live values' distinct entries and their plain size, reading each input
+  // dictionary entry once; a second writes the entries, ordinals and rank
+  // indexes. Inputs that stayed plain are tried too: values repeated across
+  // small flushes may pay only once merged. Returns nothing, having written
+  // nothing, when the dictionary would not pay, outgrows its limit or a sample
+  // of the inputs rejects it first (DictionarySample): the caller then writes
+  // a plain column.
+  std::optional<WrittenColumn<field_parts::BytesColumn>> mergeStrDictionary(
+      const Space& space, std::span<MergeFieldInfo*> sortedFields, bool multiValued) {
+    uint64_t inputBytes = 0, inputValues = 0;
+    for (auto* f : sortedFields) {
+      if (!f || !f->record->bytesColumn()) continue;
+      inputBytes += f->record->bytesColumn()->plainBytes();
+      inputValues += (uint64_t)f->record->numValues;
+    }
+
+    auto poolGuard = MemPool::threadLocalPoolGuard();
+    auto& pool = poolGuard.pool();
+    StringDictionary dictionary(StringDictionary::budget(inputBytes));
+    struct Input {
+      OperationReadScope pins;
+      ColumnRange window;
+      StrColReader column;
+      explicit Input(MergeFieldInfo& f)
+          : column(withReadScope(&pins.scope, [&] { return StrColReader(*f.seg->postingsReader, *f.record, &window); })) {}
+      std::pair<int64_t, int64_t> valueRanks(int64_t rank) const {
+        return column.multiValued() ? column.getStartEndValueRank(rank) : std::pair{rank, rank + 1};
+      }
+    };
+    if (sampleRejectsDictionary(sortedFields, inputValues, inputBytes, [](MergeFieldInfo& f) { return std::make_unique<Input>(f); })) {
+      return {};
+    }
+    std::vector<std::unique_ptr<Input>> inputs(space.segs.size());
+    // An input dictionary entry's insertion id, filled when the entry is first seen.
+    constexpr uint32_t UNSEEN = UINT32_MAX;
+    std::vector<std::vector<uint32_t>> entryIds(space.segs.size());
+    ColumnRows rows(inputs.size(), reorder ? &order : nullptr);
+    auto open = [&](int32_t i) {
+      auto* field = sortedFields[i];
+      if (!field || !field->record->bytesColumn()) return;
+      auto& input = inputs[i] = std::make_unique<Input>(*field);
+      if (input->column.dictionaryEncoded() && entryIds[i].empty())
+        entryIds[i].assign((size_t)input->column.storedStrings(), UNSEEN);
+      withReadScope(&input->pins.scope, [&] { rows.add(*field->seg, input->column.docsReader()); });
+    };
+    auto close = [&](int32_t i) {
+      rows.release(i);
+      inputs[i].reset();
+    };
+
+    uint64_t plainBytes = 0;
+    int64_t totalValues = 0;
+    while (rows.next(open, close)) {
+      auto source = rows.sourceOrd();
+      auto& input = *inputs[source];
+      auto [start, end] = input.valueRanks(rows.populatedRank());
+      for (auto r = start; r < end; ++r) {
+        auto entry = input.column.entryOf(r);
+        auto [lo, hi] = input.column.stringOffsets(entry);
+        plainBytes += (uint64_t)(hi - lo);
+        totalValues++;
+        if (input.column.dictionaryEncoded()) {
+          auto& id = entryIds[source][(size_t)entry];
+          if (id == UNSEEN) {
+            auto added = dictionary.add(input.column.stringAt(entry));
+            if (!added) return {};
+            id = *added;
+          }
+        } else if (!dictionary.add(input.column.stringAt(entry))) {
+          return {};
+        }
+      }
+    }
+    if (!totalValues || !StringDictionary::pays(dictionary.bytes(), dictionary.size(), (uint64_t)totalValues, plainBytes)) {
+      return {};
+    }
+    dictionary.finish();
+
+    PresenceWriter docsWriter(pool, postingsWriter, space.ordinal);
+    u_ptr<MonoWriter> endValueRankWriter;
+    OutputStreamPtr endValueRankOut;
+    if (multiValued) {
+      endValueRankOut = postingsWriter.getOutputStream();
+      endValueRankWriter = pool.make_unique_align<MonoWriter>(8, pool, *endValueRankOut);
+    }
+    rows.rewind();
+    int64_t written = 0;
+    auto bytes = writeStringDictionary(postingsWriter, pool, dictionary, plainBytes, [&](auto&& add) {
+      while (rows.next(open, close)) {
+        auto source = rows.sourceOrd();
+        auto& input = *inputs[source];
+        auto [start, end] = input.valueRanks(rows.populatedRank());
+        for (auto r = start; r < end; ++r) {
+          auto entry = input.column.entryOf(r);
+          auto id = input.column.dictionaryEncoded() ? entryIds[source][(size_t)entry]
+                                                     : *dictionary.find(input.column.stringAt(entry));
+          add(dictionary.ord(id));
+        }
+        written += end - start;
+        if (endValueRankWriter) endValueRankWriter->addInt64(written);
+        docsWriter.startDoc(rows.doc());
+      }
+    });
+    assert(written == totalValues);
+    field_parts::Slice endValueRanks;
+    if (endValueRankWriter) endValueRanks = endValueRankWriter->finish(postingsWriter, std::move(endValueRankOut));
+    return WrittenColumn{bytes, totalValues, docsWriter.finish(), endValueRanks, field_parts::Slice{}, {}};
   }
 
   // Merges non-indexed string/binary columns written by StrColHandler.
   // Rebuilds the value bytes, end offsets for variable-size values and end value
   // ranks for multi-valued docs.  A vector column's values pass through
-  // vectors, which also chooses the column's encoding.
+  // vectors, which also chooses the column's encoding. Strings may be written
+  // as a dictionary instead (mergeStrDictionary).
   std::optional<WrittenColumn<field_parts::BytesColumn>> mergeStrCol(const Space& space, std::span<MergeFieldInfo*> sortedFields,
-                                                                     int32_t flags, VectorTranscoder* vectors) {
+                                                                     int32_t flags, VectorTranscoder* vectors,
+                                                                     bool strings) {
     assert(sortedFields.size() == space.segs.size());
+    assert(!(flags & FieldType::INDEX_DOCS));
+    bool multiValued = (flags & FieldType::MULTI_VALUED) != 0;
+    if (strings && !vectors) {
+      if (auto dictionary = mergeStrDictionary(space, sortedFields, multiValued)) return dictionary;
+    }
 
     auto poolGuard = MemPool::threadLocalPoolGuard();
     auto& pool = poolGuard.pool();
-
-    assert(!(flags & FieldType::INDEX_DOCS));
-    bool multiValued = (flags & FieldType::MULTI_VALUED) != 0;
 
     // Output stream for the concatenated value bytes.
     OutputStreamPtr valuesOut = postingsWriter.getOutputStream();
@@ -2391,45 +3438,45 @@ private:
       totalValues++;
     };
 
-    // Process segments in order - since doc remapping is monotonic,
-    // we can simply iterate through each segment sequentially.
-    for (size_t segnum = 0; segnum < sortedFields.size(); segnum++) {
-      auto* field = sortedFields[segnum];
-      auto& seg = space.segs[segnum];
-
-      const auto* bytes = field ? field->record->bytesColumn() : nullptr;
-      if (!bytes) continue;
-
-      assert(field->seg == &seg);
-
-      StrColReader reader(*field->seg->postingsReader, *field->record);
-      StrColReader::Iterator iter(reader);
-      bool sourceMultiValued = reader.multiValued();
-
-      if (vectors) vectors->startInput(*field->seg->postingsReader, *field->record);
-      auto convert = [&](std::string_view value) { return vectors ? (*vectors)(value) : value; };
-
-      for (int32_t localId = iter.advance(0); localId != StrColReader::Iterator::ENDDOC; localId = iter.next()) {
-        auto [mappedDoc, isDeleted] = seg.remapDocId(localId);
-        if (isDeleted) {
-          continue;
-        }
-
-        if (multiValued) {
-          int64_t rank = iter.rank();
-          auto [startValueRank, endValueRank] = sourceMultiValued ? iter.valueRange() : std::pair(rank, rank + 1);
-          for (int64_t r = startValueRank; r < endValueRank; r++) {
-            emitValue(convert(reader.valueAt(r)));
-            if (ownerWriter) ownerWriter->addInt64(mappedDoc);
-          }
-          endValueRankWriter->addInt64(totalValues);
-        } else {
-          emitValue(convert(iter.value()));
-        }
-
-        docsWriter.startDoc(mappedDoc);
+    struct Input {
+      OperationReadScope pins;
+      ColumnRange window;
+      StrColReader column;
+      std::optional<VectorTranscoder> convert;
+      Input(MergeFieldInfo& f, const VectorTranscoder* vectors)
+          : column(withReadScope(&pins.scope, [&] { return StrColReader(*f.seg->postingsReader, *f.record, &window); })) {
+        if (vectors) convert.emplace(*vectors).startInput(*f.record);
       }
+    };
+    std::vector<std::unique_ptr<Input>> inputs(space.segs.size());
+    ColumnRows rows(inputs.size(), reorder ? &order : nullptr);
+    auto open = [&](int32_t i) {
+      auto* field = sortedFields[i];
+      if (!field || !field->record->bytesColumn()) return;
+      Signal::emit("mergeColumnSource", field->seg->postingsReader, (void*)field->record.get());
+      auto& input = inputs[i] = std::make_unique<Input>(*field, vectors);
+      withReadScope(&input->pins.scope, [&] { rows.add(*field->seg, input->column.docsReader()); });
+    };
+    auto close = [&](int32_t i) {
+      rows.release(i);
+      if (inputs[i] && inputs[i]->convert) vectors->addClamped(inputs[i]->convert->clampedCount());
+      inputs[i].reset();
+    };
+    while (rows.next(open, close)) {
+      auto& input = *inputs[rows.sourceOrd()];
+      int64_t rank = rows.populatedRank();
+      auto [start, end] = input.column.multiValued() ? input.column.getStartEndValueRank(rank)
+                                                     : std::pair{rank, rank + 1};
+      for (auto r = start; r < end; ++r) {
+        auto value = input.column.stringAt(input.column.entryOf(r));
+        emitValue(input.convert ? (*input.convert)(value) : value);
+        if (ownerWriter) ownerWriter->addInt64(rows.doc());
+      }
+      if (endValueRankWriter) endValueRankWriter->addInt64(totalValues);
+      docsWriter.startDoc(rows.doc());
     }
+    for (const auto& input : inputs)
+      if (input && input->convert) vectors->addClamped(input->convert->clampedCount());
 
     if (vectors) vectors->finish();
     if (docsWriter.numAdded() == 0) return {};
@@ -2451,30 +3498,32 @@ private:
     }
 
     auto presence = docsWriter.finish();
-    field_parts::BytesColumn bytes{postingsWriter.finishStream(std::move(valuesOut)), endOffsets,
-                                   vectors ? (uint8_t)vectors->outputEncoding() : (uint8_t)0};
+    field_parts::BytesColumn bytes;
+    bytes.values = postingsWriter.finishStream(std::move(valuesOut));
+    bytes.endOffsets = endOffsets;
+    bytes.vectorEncoding = vectors ? (uint8_t)vectors->outputEncoding() : (uint8_t)0;
+    bytes.vectorWrittenUnit = vectors && vectors->outputUnit();
     return WrittenColumn{bytes, totalValues, presence, endValueRanks, owners, {}};
   }
 
   std::vector<MergePoint> synthesizePointRun(MergeFieldInfo& field) {
     Segment& segment = *field.seg;
     const auto& info = *field.record;
-    IntColReader reader(*segment.postingsReader, info);
-    IntColReader::Iterator docs(reader);
+    OperationReadScope pins;
+    ReadFrameBinding binding(ReadFrame::independent(&pins.scope));
+    ColumnRange bytes;
+    IntColReader reader(*segment.postingsReader, info, &bytes);
+    IntColReader::BlockValues values(reader, false);
+    const auto& docs = reader.docsReader();
+    auto it = docs.bitmapIterator();
     std::vector<MergePoint> run;
-    run.reserve((size_t)reader.numValues());
-    for (int32_t localDoc = docs.next(); localDoc != IntColReader::ENDDOC;
-         localDoc = docs.next()) {
-      auto [mappedDoc, isDeleted] = segment.remapDocId(localDoc);
-      if (!reader.multiValued()) {
-        if (!isDeleted) run.push_back({docs.value(), mappedDoc});
-        continue;
-      }
-      auto [start, end] = reader.getStartEndValueRank(docs.rank());
-      if (isDeleted) continue;
-      for (int64_t rank = start; rank < end; rank++) {
-        run.push_back({docs.values().valueAt(rank), mappedDoc});
-      }
+    run.reserve((size_t)field.emittedValues);
+    for (int32_t rank = 0; rank < docs.docsWithField(); ++rank) {
+      auto mapped = segment.mapLocal(docs.allRows() ? rank : it.next());
+      if (mapped < 0) continue;
+      auto [lo, hi] = reader.multiValued() ? reader.getStartEndValueRank(rank)
+                                           : std::pair<int64_t, int64_t>{rank, rank + 1LL};
+      for (auto r = lo; r < hi; ++r) run.push_back({values.valueAt(r), mapped});
     }
     sortPointsByValueDocid(std::span<MergePoint>(run));
     return run;
@@ -2484,17 +3533,19 @@ private:
                                                  [[maybe_unused]] int64_t numValues) {
     auto poolGuard = MemPool::threadLocalPoolGuard();
     MemPool& pool = poolGuard.pool();
-    std::vector<PointRun> runs;
-    runs.reserve(sortedFields.size());
-    for (MergeFieldInfo* field : sortedFields) {
-      if (!field || !field->record->numberColumn()) continue;
+    auto makeRun = [&](MergeFieldInfo* field) {
       if (field->record->points()) {
         auto* reader = pool.make<PointsReader>(
             *field->seg->postingsReader, *field->record);
-        runs.emplace_back(*field->seg, *reader, pool);
-      } else {
-        runs.emplace_back(*field->seg, synthesizePointRun(*field));
+        return PointRun(*field->seg, *reader, pool, field->emittedValues);
       }
+      return PointRun(*field->seg, synthesizePointRun(*field));
+    };
+
+    std::vector<PointRun> runs;
+    runs.reserve(sortedFields.size());
+    for (MergeFieldInfo* field : sortedFields) {
+      if (field && field->record->numberColumn()) runs.push_back(makeRun(field));
     }
 
     std::vector<PointRun*> active;
@@ -2513,43 +3564,49 @@ private:
       if (run.next()) queue.updateTop();
       else queue.removeTop();
     }
+    for (const PointRun& run : runs) run.report((std::string_view)sortedFields[run.sourceOrd()]->record->name);
     assert(writer.numPoints() == (uint64_t)numValues);
     return writer.finish(postingsWriter, std::move(output));
   }
 
+  struct NoNumberMergeHook {
+    void operator()(int64_t, int32_t, int64_t) const {}
+  };
+
   WrittenColumn<field_parts::NumberColumn> mergeIntCol(const Space& space, std::span<MergeFieldInfo*> sortedFields,
-                            const FieldRecordHeader& header, std::vector<BKDWriter::Point>* geoPoints,
+                            const FieldRecordHeader& field, std::vector<BKDWriter::Point>* geoPoints,
                             std::vector<BasicBKDWriter<BKDInt64Traits>::Point>* rangePoints) {
+    auto type = field.type;
     if (geoPoints) {
-      return writeMergedIntCol(space, sortedFields, header, [&](int64_t value, int32_t doc, int64_t) {
+      return writeMergedIntCol(space, sortedFields, field, [&](int64_t value, int32_t doc, int64_t) {
         geoPoints->push_back({geo::unpackLatitude(value), geo::unpackLongitude(value), doc});
       });
     }
     if (rangePoints) {
       int64_t low = 0;
-      return writeMergedIntCol(space, sortedFields, header, [&](int64_t value, int32_t doc, int64_t valueRank) {
+      return writeMergedIntCol(space, sortedFields, field, [&](int64_t value, int32_t doc, int64_t valueRank) {
         if ((valueRank & 1) == 0) low = value;
         else rangePoints->push_back({low, value, doc});
       });
     }
-    if (header.type == FieldType::GEO_POINT) {
+    if (type == FieldType::GEO_POINT) {
       field_parts::GeoBounds bounds;
-      auto written = writeMergedIntCol(space, sortedFields, header, [&](int64_t value, int32_t, int64_t) {
+      auto written = writeMergedIntCol(space, sortedFields, field, [&](int64_t value, int32_t, int64_t) {
         bounds.include(geo::unpackLatitude(value), geo::unpackLongitude(value));
       });
       if (written.numValues != 0) written.bounds = bounds;
       return written;
     }
-    if (header.type == FieldType::INTERVAL) {
+    if (type == FieldType::INTERVAL) {
       field_parts::IntervalBounds bounds;
-      auto written = writeMergedIntCol(space, sortedFields, header, [&](int64_t value, int32_t, int64_t valueRank) {
+      auto written = writeMergedIntCol(space, sortedFields, field, [&](int64_t value, int32_t, int64_t valueRank) {
         auto& axis = (valueRank & 1) == 0 ? bounds.low : bounds.high;
         axis.include(value, value);
       });
       if (written.numValues != 0) written.bounds = bounds;
       return written;
     }
-    return writeMergedIntCol(space, sortedFields, header, [](int64_t, int32_t, int64_t) {});
+    return writeMergedIntCol(space, sortedFields, field, NoNumberMergeHook{});
   }
 
   // Merges int64 columns. The output is dense (no docs-with-field bitset, so
@@ -2558,18 +3615,19 @@ private:
   // docs without a value were all deleted.
   template <class EmitValue>
   WrittenColumn<field_parts::NumberColumn> writeMergedIntCol(const Space& space, std::span<MergeFieldInfo*> sortedFields,
-                                  const FieldRecordHeader& header, EmitValue emitValue) {
+                                  const FieldRecordHeader& field, EmitValue emitValue) {
+    auto type = field.type;
     assert(sortedFields.size() == space.segs.size());  // expect non-compacted fields to make the code a little simpler.
 
     auto poolGuard = MemPool::threadLocalPoolGuard();
     auto& pool = poolGuard.pool();
 
-    bool hasEndValueRanks = header.type == FieldType::INTERVAL
+    bool hasEndValueRanks = type == FieldType::INTERVAL
         || std::ranges::any_of(sortedFields, [](const auto* field) {
           return field && field->record->endValueRanks();
         });
     auto valuesOut = postingsWriter.getOutputStream();
-    IntColWriter valuesWriter(*valuesOut, header, hasEndValueRanks);
+    IntColWriter valuesWriter(*valuesOut, field, hasEndValueRanks);
     PresenceWriter docsWriter(pool, postingsWriter, space.ordinal);
     OutputStreamPtr ranksOut;
     std::optional<MonoWriter> endRanks;
@@ -2579,35 +3637,81 @@ private:
     }
 
     int64_t endOut = 0;
-    for (size_t segnum = 0; segnum < sortedFields.size(); segnum++) {
-      auto* field = sortedFields[segnum];
-      const auto& seg = space.segs[segnum];
-      if (!field || !seg.numLive || !field->record->numberColumn()) continue;
-      assert(field->seg == &seg);
+    // Appends one doc's values [startIn, endIn).
+    auto emitDoc = [&](MergeFieldInfo& field, auto& values, int64_t startIn, int64_t endIn, int32_t mapped) {
+      field.emittedValues += endIn - startIn;
+      docsWriter.startDoc(mapped);
+      endOut += endIn - startIn;
+      if (endRanks) endRanks->addInt64(endOut);
 
-      IntColReader reader(*seg.postingsReader, *field->record);
-      IntColReader::Iterator docs(reader);
-      const auto* sourceEnds = reader.getEndValueRankReader();
-      assert(header.type != FieldType::INTERVAL || sourceEnds);
-      int64_t endIn = 0;
-      for (int32_t doc = docs.next(); doc != IntColReader::ENDDOC; doc = docs.next()) {
-        int64_t startIn = endIn;
-        endIn = sourceEnds ? sourceEnds->valueAt(docs.rank()) : (int64_t)docs.rank() + 1;
-        auto [mapped, deleted] = seg.remapDocId(doc);
-        if (deleted) continue;
+      for (int64_t rank = startIn; rank < endIn; rank++) {
+        int64_t value = values.valueAt(rank);
+        valuesWriter.addInt64(value);
+        emitValue(value, mapped, rank - startIn);
+      }
+    };
 
-        docsWriter.startDoc(mapped);
-        endOut += endIn - startIn;
-        if (endRanks) endRanks->addInt64(endOut);
-
-        for (int64_t rank = startIn; rank < endIn; rank++) {
-          int64_t value = docs.values().valueAt(rank);
-          valuesWriter.addInt64(value);
-          emitValue(value, mapped, rank - startIn);
+    struct Input {
+      OperationReadScope pins;
+      ColumnRange bytes;
+      IntColReader column;
+      IntColReader::BlockValues values;
+      explicit Input(MergeFieldInfo& f)
+          : column(withReadScope(&pins.scope, [&] { return IntColReader(*f.seg->postingsReader, *f.record, &bytes); })),
+            values(column, f.seg->arbitrary()) {}
+    };
+    std::vector<std::unique_ptr<Input>> inputs(sortedFields.size());
+    ColumnRows rows(inputs.size(), reorder ? &order : nullptr);
+    auto open = [&](int32_t i) {
+      auto* field = sortedFields[i];
+      if (!field || !field->record->numberColumn()) return;
+      Signal::emit("mergeColumnSource", field->seg->postingsReader, (void*)field->record.get());
+      auto& input = inputs[i] = std::make_unique<Input>(*field);
+      withReadScope(&input->pins.scope, [&] { rows.add(*field->seg, input->column.docsReader()); });
+    };
+    auto close = [&](int32_t i) { rows.release(i); inputs[i].reset(); };
+    bool canCopy = !reorder && !hasEndValueRanks && FieldType::isNumericColumn(type);
+    int64_t copiedBlocks = 0;
+    while (rows.next(open, close)) {
+      auto source = rows.sourceOrd();
+      auto& input = *inputs[source];
+      constexpr int32_t block = IntColWriter::BLOCK_SIZE;
+      int64_t first = rows.populatedRank();
+      int32_t dest = rows.doc();
+      if (canCopy && endOut % block == 0 &&
+          first % block == 0 && (!IntColWriter::writesLeafSums(type, field.flags) || input.column.leafMeta().leafSum(first / NumColumnFormat::LEAF_ZONE_SIZE)) &&
+          rows.takeDenseExtent(block)) {
+        valuesWriter.copyBlock(input.column, first / block);
+        sortedFields[source]->emittedValues += block;
+        docsWriter.startRange(dest, block);
+        endOut += block;
+        ++copiedBlocks;
+        continue;
+      }
+      auto ends = input.column.getEndValueRankReader();
+      assert(type != FieldType::INTERVAL || ends);
+      if constexpr (std::is_same_v<EmitValue, NoNumberMergeHook>) {
+        if (!ends && !endRanks) {
+          // If a short replay makes both streams aligned, offer the next
+          // full block to the existing copy path.
+          int32_t limit = canCopy && first % block == endOut % block
+              ? block - (int32_t)(first % block) : INT_MAX;
+          int32_t count = rows.takeDenseRun(limit);
+          if (count > 1) {
+            valuesWriter.append(input.values, first, count);
+            sortedFields[source]->emittedValues += count;
+            docsWriter.startRange(dest, count);
+            endOut += count;
+            continue;
+          }
         }
       }
+      int64_t rank = rows.populatedRank();
+      auto [start, end] = ends ? ends->valuesAt(rank) : std::pair{rank, rank + 1};
+      emitDoc(*sortedFields[source], input.values, start, end, rows.doc());
     }
 
+    Signal::emit("mergeNumericBlocksCopied", &copiedBlocks);
     assert(docsWriter.numAdded() > 0);
     auto written = valuesWriter.finish(postingsWriter, std::move(valuesOut));
     assert(endOut == written.numValues);
@@ -2619,7 +3723,7 @@ private:
     }
     auto presence = docsWriter.finish();
     return {written.column, written.numValues, presence, endValueRanks, {},
-            FieldType::isNumericColumn(header.type) && !written.bounds.empty() ? field_parts::Bounds(written.bounds) : field_parts::Bounds{}};
+            FieldType::isNumericColumn(type) && !written.bounds.empty() ? field_parts::Bounds(written.bounds) : field_parts::Bounds{}};
   }
 
 };

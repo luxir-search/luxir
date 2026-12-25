@@ -23,6 +23,42 @@ struct SkipStats {
 
   static inline bool enabled = false;
 
+  enum class Collector { COUNT_WINDOWS, SCORE_WINDOWS, PULL };
+  struct CollectorSelection {
+    int32_t segment;
+    int32_t maxDoc;
+    Collector collector;
+  };
+  struct ConjunctionSelection {
+    int32_t segment;
+    int64_t leadCost;
+    size_t clauses;
+    int route; // A negative route denotes the pull conjunction.
+  };
+  static inline int32_t collectingSegment = -1;
+  static inline bool trackAdvanceDfs = false;
+  static inline std::array<int32_t, 16> advanceDfs{};
+  static inline size_t advanceDfCount = 0;
+
+  static void countAdvance(int32_t df) {
+    ++advanceCalls;
+    if (!trackAdvanceDfs || advanceDfCount == advanceDfs.size()) return;
+    for (size_t i = 0; i < advanceDfCount; ++i) {
+      if (advanceDfs[i] == df) return;
+    }
+    advanceDfs[advanceDfCount++] = df;
+  }
+
+  // Catalog probes and words allocated for segment membership in weight planning.
+  static inline int64_t catalogVisits = 0;
+  static inline int64_t segmentMaskWords = 0;
+  static inline int64_t proofMemoEntries = 0;
+  static inline int64_t proofFrames = 0;
+
+  // Boolean scorer shapes described while planning. A description covers the
+  // Booleans nested below it, so repeats multiply with depth.
+  static inline int64_t booleanDescriptions = 0;
+
   // Calls to TermsEnum::seek(), including unsuccessful seeks.
   static inline int64_t termDictionarySeeks = 0;
 
@@ -75,6 +111,9 @@ struct SkipStats {
   // Competitive conjunction evaluations whose certified horizon was extended
   // by the adaptive geometric back-off.
   static inline int64_t conjEvalBackoffs = 0;
+  // Docs that a conjunction with verifiers or a min_match decided in bounded
+  // membership.
+  static inline int64_t boundedVerifies = 0;
   static inline int64_t posBlocksSkipped = 0;
   static inline int64_t posBlocksDecoded = 0;
   // Phrase per-candidate outcomes: docs rejected by the pre-position score
@@ -263,6 +302,8 @@ struct SkipStats {
   static inline int64_t constantPullDomainCollections = 0;
   static inline int64_t constantWindowCaptures = 0;
   static inline int64_t constantLimitOnlyCollections = 0;
+  // Segments a constant-scoring ranking skipped: its hits and count are settled.
+  static inline int64_t constantSettledSegments = 0;
   static inline int64_t fieldSortBlocksSkipped = 0;
   static inline int64_t fieldSortCandidateActivations = 0;
   static inline int64_t fieldSortCandidateTerminations = 0;
@@ -329,6 +370,16 @@ struct SkipStats {
   static inline int64_t fieldSortSeedFillAborts = 0;
   static inline int64_t fieldSortSeedRounds = 0;
   static inline int64_t fieldSortSeedPass2Skips = 0;
+  // Plugin sort keys (SortKeyPruner): segments seeded through seedWindows,
+  // and the windows run before their sweep; the seeded segments that ran
+  // through a pull scorer (no match-window product); the rounds after the
+  // first one asked for more windows because the heap was not full; the
+  // competitiveDocs answers that ended a segment.
+  static inline int64_t fieldSortSeedWindowActivations = 0;
+  static inline int64_t fieldSortSeedWindows = 0;
+  static inline int64_t fieldSortSeedWindowPullActivations = 0;
+  static inline int64_t fieldSortSeedWindowRounds = 0;
+  static inline int64_t fieldSortPrunerTerminations = 0;
   static inline int64_t filterDocSetIdentityCollections = 0;
   static inline int64_t exactDomainDocSetCollections = 0;
   static inline int64_t exactDomainStreamFallbacks = 0;
@@ -348,6 +399,8 @@ struct SkipStats {
   static inline int64_t termReadProjections = 0;
   static inline int64_t termReadBatches = 0;
   static inline int64_t termReadRounds = 0;
+  static inline int64_t termWindowSegments = 0; // Conjunction segments read by postings group windows.
+  static inline int64_t termWindowGroups = 0; // Follower groups those segments read.
   static inline int64_t cacheFirstQueryContextsOmitted = 0;
   static inline int64_t wholeTopKCountHits = 0;
   static inline int64_t wholeTopKCountBuilds = 0;
@@ -384,11 +437,15 @@ struct SkipStats {
   static inline int64_t numericPredicateScanArms = 0;
   static inline int64_t numericPredicateClassifiedBlocks = 0;
   static inline int64_t numericPredicateProofIndexes = 0;
+  static inline int64_t numericPartRounds = 0;
+  static inline int64_t existsPartRounds = 0;
   static inline int64_t rangeFacetPointsArms = 0;
   // Range facet zones (blocks or leaves) counted whole, without a decode.
   static inline int64_t rangeFacetZoneRuns = 0;
   // Range facet zones added whole to sub-op bucket domains.
   static inline int64_t rangeFacetZoneDomainRuns = 0;
+  // Documents a stopping consumer's scan read ahead of materializing a BKD.
+  static inline int64_t bkdPrefixScanDocs = 0;
   static inline int64_t geoBKDArms = 0;
   static inline int64_t geoScanArms = 0;
   static inline int64_t geoSparseVerifyArms = 0;
@@ -443,6 +500,10 @@ struct SkipStats {
   static void reset() {
     rowOperationRows = rowOperationLeafPlans = 0;
     docBlocksDecoded = 0;
+    catalogVisits = 0;
+    segmentMaskWords = 0;
+    proofMemoEntries = proofFrames = 0;
+    booleanDescriptions = 0;
     termDictionarySeeks = 0;
     collapseDocsVisited = 0;
     ownershipReverseReads = 0;
@@ -463,6 +524,7 @@ struct SkipStats {
     wandAdvancePrunes = 0;
     wandCandidatePrunes = 0;
     conjEvalBackoffs = 0;
+    boundedVerifies = 0;
     posBlocksSkipped = 0;
     posBlocksDecoded = 0;
     phraseBoundRejects = 0;
@@ -633,6 +695,7 @@ struct SkipStats {
     constantPullDomainCollections = 0;
     constantWindowCaptures = 0;
     constantLimitOnlyCollections = 0;
+    constantSettledSegments = 0;
     fieldSortBlocksSkipped = 0;
     fieldSortCandidateActivations = 0;
     fieldSortCandidateTerminations = 0;
@@ -667,6 +730,11 @@ struct SkipStats {
     fieldSortSeedFillAborts = 0;
     fieldSortSeedRounds = 0;
     fieldSortSeedPass2Skips = 0;
+    fieldSortSeedWindowActivations = 0;
+    fieldSortSeedWindows = 0;
+    fieldSortSeedWindowPullActivations = 0;
+    fieldSortSeedWindowRounds = 0;
+    fieldSortPrunerTerminations = 0;
     filterDocSetIdentityCollections = 0;
     exactDomainDocSetCollections = 0;
     exactDomainStreamFallbacks = 0;
@@ -686,6 +754,8 @@ struct SkipStats {
     termReadProjections = 0;
     termReadBatches = 0;
     termReadRounds = 0;
+    termWindowSegments = 0;
+    termWindowGroups = 0;
     cacheFirstQueryContextsOmitted = 0;
     wholeTopKCountHits = 0;
     wholeTopKCountBuilds = 0;
@@ -721,9 +791,12 @@ struct SkipStats {
     numericPredicateScanArms = 0;
     numericPredicateClassifiedBlocks = 0;
     numericPredicateProofIndexes = 0;
+    numericPartRounds = 0;
+    existsPartRounds = 0;
     rangeFacetPointsArms = 0;
     rangeFacetZoneRuns = 0;
     rangeFacetZoneDomainRuns = 0;
+    bkdPrefixScanDocs = 0;
     geoBKDArms = 0;
     geoScanArms = 0;
     geoSparseVerifyArms = 0;

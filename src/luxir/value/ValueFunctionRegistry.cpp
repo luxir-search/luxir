@@ -13,6 +13,7 @@
 #include <utility>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include <fmt/format.h>
 
@@ -20,6 +21,7 @@
 #include "luxir/util/NumericUtils.h"
 #include "luxir/util/geo.h"
 #include "luxir/value/AggregateExpr.h"
+#include "luxir/value/PluginValueFunction.h"
 #include "luxir/value/ValueFunctionSupport.h"
 #include "luxir/util/Decimal.h"
 #include "luxir/schema/ValCoerce.h"
@@ -41,6 +43,45 @@ ValueResult decodeScalarColumnValue(const ValueNode& node, int64_t raw) {
                                : ValueResult::floating(decoded);
   }
   return ValueResult::integer(raw);
+}
+
+bool sumFunction(const ValueNode& node) {
+  return node.kind == ValueNodeKind::FUNCTION && node.opcode == ValueOpcode::NONE
+      && node.function != nullptr && node.function->name == "sum";
+}
+
+// A one-argument array reducer that a single value reduces to itself (up to
+// the sum's finite check and its 0.0 + v).
+bool singleValueReducer(const ValueNode& node) {
+  if (node.kind != ValueNodeKind::FUNCTION || node.childCount != 1 || valueArray(node.type)) return false;
+  return node.opcode == ValueOpcode::MIN || node.opcode == ValueOpcode::MAX
+      || node.opcode == ValueOpcode::AVG || sumFunction(node);
+}
+
+// The reducer `node` over a document's one column value `raw`, with the same
+// arithmetic evalSumPoint and evalReducerPoint apply to a one-element array.
+ValueResult reduceSingleValue(const ValueNode& node, const ValueNode& column,
+                              int64_t raw, int32_t docid) {
+  ValueResult value = decodeScalarColumnValue(column, raw);
+  if (!value.valid) return ValueResult::missing(node.type);
+  if (node.opcode == ValueOpcode::MIN || node.opcode == ValueOpcode::MAX) {
+    return promote(value, node.type);
+  }
+  if (node.opcode == ValueOpcode::AVG) {
+    double sum = 0.0;
+    __int128 intSum = 0;
+    if (value.type == ValueType::DOUBLE) sum += value.doubleValue;
+    else intSum += (__int128)value.intValue;
+    double out = sum + (double)intSum;
+    if (!std::isfinite(out)) runtimeInvalid(node, docid, "produced NaN or infinity");
+    return ValueResult::floating(out);
+  }
+  if (node.type == ValueType::DOUBLE) {
+    double sum = 0.0;
+    sum += value.type == ValueType::DOUBLE ? value.doubleValue : (double)value.intValue;
+    return std::isfinite(sum) ? ValueResult::floating(sum) : ValueResult::missing(node.type);
+  }
+  return ValueResult::integer(value.intValue);
 }
 
 ResolvedValue unaryDemote(std::span<const ResolvedValue> args) {
@@ -152,6 +193,14 @@ ResolvedValue sumResolve(std::span<const ResolvedValue> args) {
     throw std::runtime_error("sum() cannot reduce a DATE array");
   }
   return {valueScalarType(args[0].type), args[0].nature};
+}
+
+ResolvedValue medianResolve(std::span<const ResolvedValue> args) {
+  requireNumeric(args);
+  if (!valueArray(args[0].type)) {
+    throw std::runtime_error("median() requires a numeric array");
+  }
+  return {ValueType::DOUBLE, args[0].nature};
 }
 
 // count() takes any value (an ANY operand): it counts a STRING or ID
@@ -610,6 +659,11 @@ bool reducerOpcode(ValueOpcode opcode) {
 
 ValueResult evalSumPoint(BoundValueProgram& program, const ValueNode& node,
                          int32_t docid, float score) {
+  // Parse-time constant analysis binds no nodes.
+  uint32_t index = nodeIndex(program, node);
+  if (index < program.nodes.size() && program.nodes[index].singleValueColumn != UINT32_MAX) {
+    return program.evalSingleValue(index, docid, score, false);
+  }
   ValueResult input = program.evalNode(node.children[0], docid, score);
   if (!input.valid || input.array.size == 0) {
     return ValueResult::missing(node.type);
@@ -636,6 +690,37 @@ ValueResult evalSumPoint(BoundValueProgram& program, const ValueNode& node,
   return ValueResult::integer((int64_t)intSum);
 }
 
+// The middle present value, or the mean of the two middle values for an
+// even count (Elasticsearch's median sort mode).
+ValueResult evalMedianPoint(BoundValueProgram& program, const ValueNode& node,
+                            int32_t docid, float score) {
+  ValueResult input = program.evalNode(node.children[0], docid, score);
+  if (!input.valid || input.array.size == 0) {
+    return ValueResult::missing(node.type);
+  }
+  thread_local std::vector<double> values;
+  values.clear();
+  for (int64_t i = 0; i < input.array.size; i++) {
+    ValueResult value = program.evalArrayElement(input.array, i);
+    if (!value.valid) continue;
+    double number = value.type == ValueType::DOUBLE ? value.doubleValue
+                                                    : (double)value.intValue;
+    // Like avg(), a NaN or infinite input fails the document whichever
+    // position it would take.
+    if (!std::isfinite(number)) runtimeInvalid(node, docid, "produced NaN or infinity");
+    values.push_back(number);
+  }
+  if (values.empty()) return ValueResult::missing(node.type);
+  size_t mid = values.size() / 2;
+  std::nth_element(values.begin(), values.begin() + (ptrdiff_t)mid, values.end());
+  double upper = values[mid];
+  if (values.size() % 2 == 1) return ValueResult::floating(upper);
+  double lower = *std::max_element(values.begin(), values.begin() + (ptrdiff_t)mid);
+  double out = lower + (upper - lower) / 2;
+  if (!std::isfinite(out)) runtimeInvalid(node, docid, "produced NaN or infinity");
+  return ValueResult::floating(out);
+}
+
 ValueResult evalCountPoint(BoundValueProgram& program, const ValueNode& node,
                            int32_t docid, float score) {
   if (program.program.nodes[node.children[0]].type == ValueType::COLUMN_ONLY) {
@@ -646,6 +731,14 @@ ValueResult evalCountPoint(BoundValueProgram& program, const ValueNode& node,
     }
     if (column == nullptr || !column->cursor.seek(docid)) return ValueResult::integer(0);
     return ValueResult::integer(column->cursor.count());
+  }
+  // A scalar column whose stored values are all values (no NaN) counts
+  // its presence; its value is never decoded.
+  const ValueNode& child = program.program.nodes[node.children[0]];
+  const BoundValueNode& boundChild = program.nodes[node.children[0]];
+  if (child.kind == ValueNodeKind::COLUMN && !valueArray(child.type)
+      && boundChild.storedAreValues && !boundChild.mapping) {
+    return ValueResult::integer(program.columnHasValue(node.children[0], docid) ? 1 : 0);
   }
   ValueResult input = program.evalNode(node.children[0], docid, score);
   if (!input.valid) return ValueResult::integer(0);
@@ -669,6 +762,11 @@ ValueResult invalidReducerElement(
 
 ValueResult evalSumElement(BoundValueProgram& program, const ValueNode& node,
                            const ValueArrayRef& array, int64_t index) {
+  return invalidReducerElement(program, node, array, index);
+}
+
+ValueResult evalMedianElement(BoundValueProgram& program, const ValueNode& node,
+                              const ValueArrayRef& array, int64_t index) {
   return invalidReducerElement(program, node, array, index);
 }
 
@@ -715,6 +813,11 @@ ValueResult evalBinaryPoint(BoundValueProgram& program, const ValueNode& node,
 
 ValueResult evalReducerPoint(BoundValueProgram& program, const ValueNode& node,
                              int32_t docid, float score) {
+  // Parse-time constant analysis binds no nodes.
+  uint32_t index = nodeIndex(program, node);
+  if (index < program.nodes.size() && program.nodes[index].singleValueColumn != UINT32_MAX) {
+    return program.evalSingleValue(index, docid, score, false);
+  }
   ValueResult first = program.evalNode(node.children[0], docid, score);
   if (!first.valid || first.array.size == 0) return ValueResult::missing(node.type);
   if (node.opcode != ValueOpcode::AVG
@@ -1358,6 +1461,19 @@ ValueBounds sumBounds(const ValueNode& node,
   return ValueBounds::unbounded(node.type, true, args[0].alwaysMissing);
 }
 
+// A median lies within its array's bounds.
+ValueBounds medianBounds(const ValueNode& node,
+                         std::span<const ValueBounds> args) {
+  if (invalid(args[0])) return retag(args[0], node.type);
+  ValueBounds out = args[0];
+  if (bounded(out)) {
+    out.doubleMin = boundMinAsDouble(args[0]);
+    out.doubleMax = boundMaxAsDouble(args[0]);
+  }
+  out.type = ValueType::DOUBLE;
+  return out;
+}
+
 ValueBounds countBounds(const ValueNode& node,
                         std::span<const ValueBounds> args) {
   if (invalid(args[0])) return retag(args[0], node.type);
@@ -1647,6 +1763,9 @@ constexpr ValueFunction FUNCTIONS[] = {
      propagateBounds, evalFunctionElement, 1, 1, {RAW}, nullptr, nullptr, NaturePolicy::DECIMAL},
     {ValueOpcode::NONE, "sum", sumResolve, evalSumPoint, evalFunctionBatch,
      sumBounds, evalSumElement, 1, 1, {RAW}, nullptr, nullptr, NaturePolicy::DECIMAL},
+    {ValueOpcode::NONE, "median", medianResolve, evalMedianPoint,
+     evalFunctionBatch, medianBounds, evalMedianElement, 1, 1, {RAW}, nullptr, nullptr,
+     NaturePolicy::DECIMAL},
     {ValueOpcode::NONE, "count", countResolve, evalCountPoint,
      evalFunctionBatch, countBounds, evalCountElement, 1, 1, {ANY_VALUE}, nullptr},
     {ValueOpcode::LT, "lt", truthResolve, evalBinaryPoint, evalFunctionBatch,
@@ -1833,12 +1952,17 @@ ValueFunctionRegistry::Entries allFunctions() {
 
 } // namespace
 
-const ValueFunction* ValueFunctionRegistry::find(std::string_view name) {
+const ValueFunction* ValueFunctionRegistry::findBuiltin(std::string_view name) {
   if (name == "ln") name = "log";
   for (const ValueFunction& function : allFunctions()) {
     if (function.name == name) return &function;
   }
   return nullptr;
+}
+
+const ValueFunction* ValueFunctionRegistry::find(std::string_view name) {
+  if (const ValueFunction* function = findBuiltin(name)) return function;
+  return PluginValueFunctionRegistry::global().find(name);
 }
 
 ValueFunctionRegistry::Entries ValueFunctionRegistry::entries() {
@@ -1943,6 +2067,7 @@ size_t nodeHash(const ValueProgram& program, const ValueNode& node) {
     }
   } else if (kind == ValueNodeKind::FUNCTION) {
     add(node.function);
+    add(node.plugin);
     add((uint8_t)node.opcode);
     add(node.intValue);
     add(node.intValue2);
@@ -1982,7 +2107,10 @@ bool nodeEqual(const ValueProgram& a, const ValueNode& left,
           && (left.source == nullptr) == (right.source == nullptr)
           && (!left.source || left.source->path() == right.source->path());
     case ValueNodeKind::FUNCTION:
-      return left.function == right.function && left.opcode == right.opcode
+      // Plugin calls are equal only to themselves: their arguments are
+      // the call object's.
+      return left.function == right.function && left.plugin == right.plugin
+          && left.opcode == right.opcode
           && left.childCount == right.childCount && left.intValue == right.intValue
           && left.intValue2 == right.intValue2
           && std::bit_cast<uint64_t>(left.doubleValue) == std::bit_cast<uint64_t>(right.doubleValue)
@@ -2055,10 +2183,45 @@ BoundValueProgram* ValueProgram::bind(MemPool& pool,
   return pool.make<BoundValueProgram>(pool, *this, segment, fields);
 }
 
+namespace {
+
+// Column endpoints in the stored encoding (see DecodedFieldRecord::scalarBounds)
+// to bounds over the decoded values.
+// Segment-wide endpoints are observed values; a leaf zone's are only a range.
+ValueBounds decodeColumnBounds(const ValueNode& node, int64_t min, int64_t max,
+                               bool mayBeMissing, bool observed) {
+  ValueBounds out;
+  if (node.columnType == FieldType::FLOAT) {
+    double lo = (double)sortableInt32ToFloat((int32_t)min);
+    double hi = (double)sortableInt32ToFloat((int32_t)max);
+    out = observed ? ValueBounds::observedFloating(lo, hi, mayBeMissing)
+                   : ValueBounds::floatingRange(lo, hi, mayBeMissing);
+  } else if (node.columnType == FieldType::DOUBLE) {
+    double lo = sortableInt64ToDouble(min);
+    double hi = sortableInt64ToDouble(max);
+    out = observed ? ValueBounds::observedFloating(lo, hi, mayBeMissing)
+                   : ValueBounds::floatingRange(lo, hi, mayBeMissing);
+  } else {
+    out = observed ? ValueBounds::observedInteger(min, max, mayBeMissing)
+                   : ValueBounds::integerRange(min, max, mayBeMissing);
+  }
+  out.type = node.type;
+  if (valueDouble(node.type) && bounded(out)
+      && (std::isnan(out.doubleMin) || std::isnan(out.doubleMax))) {
+    // NaN column values evaluate as missing. Encoded endpoint metadata
+    // cannot exclude those values to recover the non-NaN interval.
+    return ValueBounds::unbounded(node.type, true);
+  }
+  return out;
+}
+
+} // namespace
+
 BoundValueProgram::BoundValueProgram(MemPool& pool, const ValueProgram& program,
                                      IndexReader::Segment& segment, ValueFieldInfos fields)
-    : program(program), segment(&segment),
+    : pool(&pool), program(program), segment(&segment),
       nodes(pool.make_span<BoundValueNode>(program.nodes.size())) {
+  uint32_t windowColumnCount = 0;
   for (uint32_t index = 0; index < program.nodes.size(); index++) {
     const ValueNode& node = program.nodes[index];
     BoundValueNode& bound = nodes[index];
@@ -2087,28 +2250,36 @@ BoundValueProgram::BoundValueProgram(MemPool& pool, const ValueProgram& program,
         bound.bulkIterator.emplace(*bound.column);
         bool missing = node.source || bound.column->docsWithField() < source.maxDoc();
         const auto* encoded = fieldInfo->scalarBounds();
-        if (!encoded) {
-          bound.bounds = ValueBounds::unbounded(node.type, true, true);
-        } else if (node.columnType == FieldType::FLOAT) {
-          double min = (double)sortableInt32ToFloat((int32_t)encoded->min);
-          double max = (double)sortableInt32ToFloat((int32_t)encoded->max);
-          bound.bounds = ValueBounds::observedFloating(min, max, missing);
-          bound.bounds.type = node.type;
-        } else if (node.columnType == FieldType::DOUBLE) {
-          double min = sortableInt64ToDouble(encoded->min);
-          double max = sortableInt64ToDouble(encoded->max);
-          bound.bounds = ValueBounds::observedFloating(min, max, missing);
-          bound.bounds.type = node.type;
+        if (encoded) {
+          bound.bounds = decodeColumnBounds(node, encoded->min, encoded->max, missing, true);
         } else {
-          bound.bounds = ValueBounds::observedInteger(encoded->min, encoded->max, missing);
-          bound.bounds.type = node.type;
+          // Geo point columns keep geo bounds, not scalar ones: no scalar bounds
+          // means no values only when the column has no docs.
+          bound.bounds = ValueBounds::unbounded(node.type, missing,
+                                                bound.column->docsWithField() == 0);
         }
-        if (valueDouble(node.type) && bounded(bound.bounds)
-            && (std::isnan(bound.bounds.doubleMin)
-                || std::isnan(bound.bounds.doubleMax))) {
-          // NaN column values evaluate as missing. Encoded endpoint metadata
-          // cannot exclude those values to recover the non-NaN interval.
-          bound.bounds = ValueBounds::unbounded(node.type, true);
+        // Every stored value is a value unless the column can hold NaN: a
+        // FLOAT or DOUBLE one whose extremes are not both numbers (NaN
+        // sorts outside the infinities, so numbers at both ends exclude it).
+        // Read from the encoded extremes: decodeColumnBounds widens a NaN
+        // extreme to unbounded.
+        bool floating = node.columnType == FieldType::FLOAT || node.columnType == FieldType::DOUBLE;
+        bool numbers = false;
+        if (floating && encoded) {
+          auto decode = [&](int64_t bits) {
+            return node.columnType == FieldType::FLOAT ? (double)sortableInt32ToFloat((int32_t)bits)
+                                                       : sortableInt64ToDouble(bits);
+          };
+          numbers = !std::isnan(decode(encoded->min)) && !std::isnan(decode(encoded->max));
+        }
+        bound.storedAreValues = !floating || numbers;
+        // Leaf zones are per value rank, which is the document rank only when
+        // this segment's column has one value per document. That can hold for
+        // a multi-valued field too, so ask the column and not the node type.
+        if (FieldType::isNumericColumn(node.columnType)
+            && !bound.column->multiValued() && encoded != nullptr && !node.source) {
+          bound.hasWindowBounds = true;
+          windowColumnCount++;
         }
       } else {
         bound.bounds = ValueBounds::unbounded(node.type, true, true);
@@ -2120,6 +2291,28 @@ BoundValueProgram::BoundValueProgram(MemPool& pool, const ValueProgram& program,
             : pool.make<ColumnShape>(source.postingsReader(), *fieldInfo);
         bound.mapping = pool.make<BoundColumnRange>(pool, mapper, *shape);
       }
+    } else if (node.plugin != nullptr) {
+      bound.plugin = node.plugin->bind(segment, pool);
+      if (bound.plugin == nullptr) {
+        throw std::logic_error(fmt::format("plugin value function {}() bound no segment", node.text));
+      }
+    } else if (singleValueReducer(node) && !disableSingleValueColumnsForTests) {
+      // Children bind first. A column without end value ranks holds at most
+      // one value per document in this segment, so the reducer is that value.
+      uint32_t child = node.children[0];
+      const ValueNode& column = program.nodes[child];
+      const BoundValueNode& input = nodes[child];
+      if (column.kind == ValueNodeKind::COLUMN && valueArray(column.type) && !column.source
+          && input.column && input.mapping == nullptr && !input.column->multiValued()) {
+        bound.singleValueColumn = child;
+      }
+    }
+  }
+  if (windowColumnCount > 0) {
+    windowColumns = pool.make_span<uint32_t>(windowColumnCount);
+    windowColumnCount = 0;
+    for (uint32_t index = 0; index < nodes.size(); index++) {
+      if (nodes[index].hasWindowBounds) windowColumns[windowColumnCount++] = index;
     }
   }
   propagateBounds(ValueBounds::unbounded(ValueType::DOUBLE));
@@ -2133,6 +2326,10 @@ void BoundValueProgram::propagateBounds(const ValueBounds& scoreBounds) {
     if (node.kind == ValueNodeKind::SCORE) {
       bound.bounds = scoreBounds;
       bound.bounds.type = ValueType::DOUBLE;
+    } else if (node.plugin != nullptr) {
+      auto bounds = bound.plugin->bounds();
+      bound.bounds = bounds.has_value() ? *bounds : ValueBounds::unbounded(node.type, true);
+      bound.bounds.type = node.type;
     } else if (node.kind == ValueNodeKind::FUNCTION) {
       std::array<ValueBounds, VALUE_MAX_ARITY> children{};
       for (uint8_t child = 0; child < node.childCount; child++) {
@@ -2157,6 +2354,93 @@ const ValueBounds& BoundValueProgram::boundsForScore(
     propagateBounds(scoreBounds);
   }
   return nodes[program.rootNode].bounds;
+}
+
+int32_t BoundValueProgram::narrowColumnToWindow(uint32_t index, int32_t doc) {
+  const ValueNode& node = program.nodes[index];
+  BoundValueNode& bound = nodes[index];
+  IntColReader& column = *bound.column;
+  auto missingToEnd = [&] {
+    bound.windowBounds = ValueBounds::unbounded(node.type, true, true);
+    return (int32_t)PostingsReader::END;
+  };
+  constexpr int64_t LEAF = NumColumnFormat::LEAF_ZONE_SIZE;
+  int64_t count = column.docsWithField();
+  int64_t rank = doc;
+  bool dense = column.docsReader().allRows();
+  if (!dense) {
+    if (bound.windowDocs == nullptr) {
+      const auto* bitset = column.docsReader().bitset();
+      if (bitset == nullptr) return missingToEnd();
+      const auto& bits = *bitset;
+      bound.windowDocs = pool->make<screaming::BitSet::Iterator>(bits);
+      bound.windowSelector = pool->make<screaming::BitSet::Selector>(
+          bits, pool->make_span<int32_t>((size_t)bits.nBuckets + 1));
+    } else if (doc < bound.windowDocs->val()) {
+      bound.windowDocs->reset();
+    }
+    int32_t found = doc > bound.windowDocs->val()
+        ? bound.windowDocs->advance(doc) : bound.windowDocs->val();
+    if (found == screaming::BitSet::END) return missingToEnd();
+    rank = bound.windowDocs->rank();
+  } else if (rank >= count) {
+    return missingToEnd();
+  }
+  int64_t leaf = rank / LEAF;
+  int64_t endRank = std::min((leaf + 1) * LEAF, count);
+  int32_t lastDoc;
+  if (dense) {
+    lastDoc = (int32_t)endRank - 1;
+  } else {
+    lastDoc = endRank < count ? bound.windowSelector->select((int32_t)endRank) - 1
+                              : (int32_t)PostingsReader::END;
+  }
+  bool mayBeMissing = !dense
+      && (lastDoc == (int32_t)PostingsReader::END
+          || (int64_t)lastDoc - doc + 1 != endRank - rank);
+  NumBlockZone zone = column.leafMeta().leafZone(leaf);
+  ValueBounds narrowed = decodeColumnBounds(
+      node, zone.min, zone.max, mayBeMissing, false);
+  // A leaf value need not be a matching doc's value, so nothing is attained.
+  bound.windowBounds = narrowed;
+  return lastDoc;
+}
+
+int32_t BoundValueProgram::columnWindowUpTo(int32_t doc) {
+  int32_t upTo = PostingsReader::END;
+  for (uint32_t index : windowColumns) {
+    upTo = std::min(upTo, narrowColumnToWindow(index, doc));
+  }
+  return upTo;
+}
+
+const ValueBounds& BoundValueProgram::boundsForColumnWindow(
+    const ValueBounds& scoreBounds) {
+  if (windowScratch.empty()) {
+    windowScratch = pool->make_span<ValueBounds>(nodes.size());
+  }
+  for (uint32_t index = 0; index < program.nodes.size(); index++) {
+    const ValueNode& node = program.nodes[index];
+    const BoundValueNode& bound = nodes[index];
+    ValueBounds& out = windowScratch[index];
+    if (node.kind == ValueNodeKind::SCORE) {
+      out = scoreBounds;
+      out.type = ValueType::DOUBLE;
+    } else if (node.kind == ValueNodeKind::FUNCTION && node.plugin == nullptr) {
+      std::array<ValueBounds, VALUE_MAX_ARITY> children{};
+      for (uint8_t child = 0; child < node.childCount; child++) {
+        children[child] = windowScratch[node.children[child]];
+      }
+      out = node.function->bounds(
+          node, std::span<const ValueBounds>(children.data(), node.childCount));
+    } else if (bound.hasWindowBounds) {
+      out = bound.windowBounds;
+    } else {
+      out = bound.bounds;
+    }
+    if (invalid(out)) out = ValueBounds::unbounded(node.type, true);
+  }
+  return windowScratch[program.rootNode];
 }
 
 std::string_view BoundValueProgram::firstUnboundedNode() const {
@@ -2208,21 +2492,9 @@ ValueResult BoundValueProgram::evalConstant(uint32_t index, int32_t docid, float
   return ValueResult::arrayValue(node.type, index, docid, score, node.arraySize);
 }
 
-ValueResult BoundValueProgram::evalColumn(uint32_t index, int32_t docid, float score) {
+inline LUXIR_INLINE void BoundValueProgram::seekColumn(uint32_t index, int32_t docid) {
   const ValueNode& node = program.nodes[index];
   BoundValueNode& bound = nodes[index];
-  if (bound.mapping) {
-    if (bound.cachedDoc != docid) {
-      auto [first, end] = bound.mapping->range(docid);
-      bound.cachedDoc = docid;
-      bound.valueStart = first;
-      bound.valueEnd = end;
-      bound.cachedPresent = first < end;
-    }
-    return bound.cachedPresent ? ValueResult::arrayValue(node.type, index, docid, score, bound.valueEnd - bound.valueStart)
-        : ValueResult::missing(node.type);
-  }
-  if (!bound.column) return ValueResult::missing(node.type);
   if (bound.cachedDoc != docid) {
     if (!bound.iterator || bound.iterator->docId() > docid) {
       bound.iterator.reset();
@@ -2243,6 +2515,24 @@ ValueResult BoundValueProgram::evalColumn(uint32_t index, int32_t docid, float s
       }
     }
   }
+}
+
+ValueResult BoundValueProgram::evalColumn(uint32_t index, int32_t docid, float score) {
+  const ValueNode& node = program.nodes[index];
+  BoundValueNode& bound = nodes[index];
+  if (bound.mapping) {
+    if (bound.cachedDoc != docid) {
+      auto [first, end] = bound.mapping->range(docid);
+      bound.cachedDoc = docid;
+      bound.valueStart = first;
+      bound.valueEnd = end;
+      bound.cachedPresent = first < end;
+    }
+    return bound.cachedPresent ? ValueResult::arrayValue(node.type, index, docid, score, bound.valueEnd - bound.valueStart)
+        : ValueResult::missing(node.type);
+  }
+  if (!bound.column) return ValueResult::missing(node.type);
+  seekColumn(index, docid);
   if (!bound.cachedPresent) return ValueResult::missing(node.type);
   if (valueArray(node.type)) {
     return ValueResult::arrayValue(node.type, index, docid, score,
@@ -2250,6 +2540,14 @@ ValueResult BoundValueProgram::evalColumn(uint32_t index, int32_t docid, float s
   }
   return decodeScalarColumnValue(
       node, bound.iterator->values().valueAt(bound.valueStart));
+}
+
+bool BoundValueProgram::columnHasValue(uint32_t index, int32_t docid) {
+  BoundValueNode& bound = nodes[index];
+  assert(!bound.mapping);
+  if (!bound.column) return false;
+  seekColumn(index, docid);
+  return bound.cachedPresent;
 }
 
 ValueResult BoundValueProgram::evalShared(uint32_t index, const ValueNode& node,
@@ -2313,11 +2611,30 @@ bool BoundValueProgram::readColumnSequential(
   return true;
 }
 
+ValueResult BoundValueProgram::evalSingleValue(uint32_t index, int32_t docid,
+                                               float score, bool sequential) {
+  const ValueNode& node = program.nodes[index];
+  uint32_t column = nodes[index].singleValueColumn;
+  assert(column != UINT32_MAX);
+  int64_t raw;
+  if (sequential) {
+    if (!readColumnSequential(column, docid, raw)) return ValueResult::missing(node.type);
+  } else {
+    if (!evalColumn(column, docid, score).valid) return ValueResult::missing(node.type);
+    BoundValueNode& bound = nodes[column];
+    raw = bound.iterator->values().valueAt(bound.valueStart);
+  }
+  return reduceSingleValue(node, program.nodes[column], raw, docid);
+}
+
 ValueResult BoundValueProgram::evalSequentialPoint(int32_t docid,
                                                    float score) {
   const ValueNode& root = program.root();
   if (root.kind == ValueNodeKind::COLUMN && !valueArray(root.type)) {
     return evalColumnSequential(program.rootNode, docid, score);
+  }
+  if (!nodes.empty() && nodes[program.rootNode].singleValueColumn != UINT32_MAX) {
+    return evalSingleValue(program.rootNode, docid, score, true);
   }
   return evalPoint(docid, score);
 }
@@ -2326,6 +2643,11 @@ bool BoundValueProgram::evalSequentialInt64(int32_t docid, int64_t& value) {
   const ValueNode& root = program.root();
   if (root.kind == ValueNodeKind::COLUMN && root.type == ValueType::INT64) {
     return readColumnSequential(program.rootNode, docid, value);
+  }
+  // An integer sum, min or max of one integer is that integer.
+  if (root.type == ValueType::INT64 && !nodes.empty()
+      && nodes[program.rootNode].singleValueColumn != UINT32_MAX) {
+    return readColumnSequential(nodes[program.rootNode].singleValueColumn, docid, value);
   }
   ValueResult result = evalSequentialPoint(docid, 0.0f);
   if (!result.valid) return false;

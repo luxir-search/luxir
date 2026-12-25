@@ -589,7 +589,7 @@ TEST_F(PostingsReaderTest, startPositionsClampsWideTermFreq) {
     writer.addDoc(1, INT32_MAX);
     writer.endTerm(term);
     field.setPostings(writer.endField());
-    test::writeFieldPresence(postings, field, std::views::iota(0, 2));
+    test::writeTextFieldPresence(postings, field, std::views::iota(0, 2), norms);
   }
   test::writeUnversionedRuns(postings);
   postings.finish();

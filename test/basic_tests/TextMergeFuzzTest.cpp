@@ -442,7 +442,7 @@ TEST_F(TextMergeFuzzTest, rawZeroAndWideDeltas) {
     TextWriter writer(sourcePostings);
     auto& fieldInfo = sourcePostings.addField(SpaceOrdinal::ROOT, "pos");
     fieldInfo.header.type = FieldType::TEXT;
-    fieldInfo.header.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS;
+    fieldInfo.header.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS | FieldType::OMIT_NORMS;
     writer.startField(fieldInfo.space, fieldInfo);
     TermRef term(pool, "term", 4);
     writer.startTerm(term);
@@ -477,7 +477,7 @@ TEST_F(TextMergeFuzzTest, rawZeroAndWideDeltas) {
     TextWriter writer(targetPostings);
     auto& fieldInfo = targetPostings.addField(SpaceOrdinal::ROOT, "pos");
     fieldInfo.header.type = FieldType::TEXT;
-    fieldInfo.header.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS;
+    fieldInfo.header.flags = FieldType::INDEX_DOCS_FREQS_POSITIONS | FieldType::OMIT_NORMS;
     writer.startField(fieldInfo.space, fieldInfo);
     TermRef term(pool, "term", 4);
     writer.startTerm(term);

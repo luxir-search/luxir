@@ -20,6 +20,7 @@ class InputFile {
   friend class ReadPart;
   friend class ReadScope;
   friend class ReadScopeAccess;
+  friend struct ScopedReadPin;
   friend class ReadRound;
   friend class ReadAdvice;
   friend class SegmentCore;
@@ -47,12 +48,17 @@ protected:
 public:
   InputFile(std::shared_ptr<cache::CacheCore> core, std::shared_ptr<ReadSource> source,
             std::shared_ptr<AllocationAccount> account);
+  InputFile(const InputFile&) = delete;
+  InputFile& operator=(const InputFile&) = delete;
   virtual ~InputFile() = default;
 
   virtual size_t size() { return (size_t)imageBytes; }
+  // See CacheCore::readThroughBytes. Zero for a direct image.
+  uint64_t readThroughBytes() const noexcept { return imageCore ? imageCore->readThroughBytes(*imageState) : 0; }
 };
 
 class ReadPart {
+  friend class ReadScopeAccess;
   InputFile* input;
   ReadExtent bounds;
   PartKind partKind;
@@ -60,12 +66,10 @@ public:
   ReadPart(InputFile& file, uint64_t offset, uint64_t length, PartKind kind)
       : input(&file), bounds(file.imageSize(), offset, length), partKind(kind) {}
   static ReadPart wholeFile(InputFile& file, PartKind kind);
+  bool directlyMapped() const { return input->directImage; }
   ReadRange whole() const { return ReadRange(*input, bounds, partKind); }
   ReadRange subrange(uint64_t relativeOffset, uint64_t length) const {
-    if (relativeOffset > bounds.length() || length > bounds.length() - relativeOffset) {
-      throw std::out_of_range("read range exceeds parent part");
-    }
-    return ReadRange(*input, ReadExtent(bounds.fileSize(), bounds.offset() + relativeOffset, length), partKind);
+    return ReadRange(*input, bounds.subrange(relativeOffset, length), partKind);
   }
 };
 

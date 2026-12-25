@@ -18,6 +18,7 @@
 #include <variant>
 #include <vector>
 #include <gtest/gtest.h>
+#include "plugins/example/ExampleNodeState.h"
 #include "test/GrpcClient.h"
 #include "oneapi/tbb/task_group.h"
 #include "test/GrpcLuxirTest.h"
@@ -26,8 +27,11 @@
 #include "test/LocalReq.h"
 #include "test/QueryBuild.h"
 #include "test/SchemaBuilder.h"
+#include "luxir/server/RequestId.h"
 #include "luxir/server/RpcStatus.h"
+#include "luxir/util/log.h"
 #include "luxir/util/Signal.h"
+#include "luxir/util/luxir_util.h"
 
 // TODO - use a different logger for RPC stuff some point
 // redefine DEBUG to TRACE level which shouldn't currently be logged!
@@ -529,6 +533,41 @@ TEST_F(GrpcIndexTest, maxSegmentsCommitDurablyPublishesMergedLayout) {
 }
 
 
+TEST_F(GrpcIndexTest, getAndDeleteById) {
+  auto rows = [&](std::vector<std::string_view> ids) -> int64_t {
+    grpc::ClientContext context;
+    HppClientReaderWriter<luxir::api::GetRequest, luxir::api::SearchResponse> stream(channel.get(), rpc::Get, &context);
+    luxir::api::GetRequest get;
+    get.ids = ids;
+    EXPECT_TRUE(stream.Write(get));
+    EXPECT_TRUE(stream.WritesDone());
+    Reply<luxir::api::SearchResponse> reply;
+    EXPECT_TRUE(stream.Read(&reply));
+    int64_t count = std::get<luxir::api::DocList>(reply.msg.ops.at("docs")->kind).row_count;
+    EXPECT_TRUE(stream.Finish().ok());
+    return count;
+  };
+  {
+    Reply<luxir::api::UpdateResponse> response;
+    grpc::ClientContext context;
+    CollectionHelper::UpdateBuilder b;
+    b.add(flatdoc("id", "ga")).add(flatdoc("id", "gb")).commit();
+    ASSERT_TRUE(hppUnaryCall(channel.get(), rpc::Update, &context, b.finish(), &response).ok());
+  }
+  EXPECT_EQ(2, rows({"ga", "gb", "missing"}));
+
+  Reply<luxir::api::UpdateResponse> deleted;
+  grpc::ClientContext context;
+  luxir::api::DeleteRequest del;
+  std::array<std::string_view, 1> ids = {"ga"};
+  del.ids = ids;
+  del.commit.emplace();
+  ASSERT_TRUE(hppUnaryCall(channel.get(), rpc::Delete, &context, del, &deleted).ok());
+  EXPECT_EQ(luxir::api::UpdateResponse_::Status::OK, deleted.msg.status);
+  EXPECT_FALSE(deleted.msg.commit.empty());
+  EXPECT_EQ(1, rows({"ga", "gb"}));
+}
+
 TEST_F(GrpcIndexTest, streamingSearch) {
   TrivialSearchRequest fixture;
   Reply<luxir::api::SearchResponse> result;
@@ -857,6 +896,49 @@ TEST_F(GrpcIndexTest, geoPointFormatsOverProtobuf) {
   EXPECT_EQ((std::vector<std::string>{"geojson", "obj", "strs"}), ids);
 }
 
+// A writer precondition no plugin holds refuses the update before admission,
+// with the plugin's code in the status details (the example plugin checks
+// "example:<generation>"; the node holds generation 1).
+TEST_F(GrpcIndexTest, writerPreconditionRefusal) {
+  auto call = [&](std::string_view precondition, grpc::Status& status) {
+    std::pmr::monotonic_buffer_resource mr;
+    api::UpdateRequest request;
+    std::string error;
+    EXPECT_TRUE(api::read_json(request, std::format(R"({{"docs":[{{"id":"grpc-wp"}}],"commit":{{}},"writer_precondition":"{}"}})", precondition), mr, &error)) << error;
+    Reply<api::UpdateResponse> response;
+    grpc::ClientContext context;
+    status = hppUnaryCall(channel.get(), rpc::Update, &context, request, &response);
+    return response.msg.status;
+  };
+  for (auto [precondition, code] : {std::pair{"example:7", "epoch_stale"},
+                                    std::pair{"unknown:1", "writer_precondition_unchecked"}}) {
+    grpc::Status status;
+    call(precondition, status);
+    EXPECT_EQ(grpc::StatusCode::FAILED_PRECONDITION, status.error_code()) << precondition;
+    std::pmr::monotonic_buffer_resource arena;
+    luxir::api::Error detail;
+    ASSERT_TRUE(decodeRpcStatusDetails(status.error_details(), detail, arena));
+    EXPECT_EQ(code, detail.code);
+    if (detail.code == "epoch_stale") {
+      ASSERT_NE(nullptr, detail.fields.find("epoch"));
+      EXPECT_EQ("1", *detail.fields.find("epoch"));
+    }
+  }
+  grpc::Status status;
+  EXPECT_EQ(api::UpdateResponse_::Status::OK, call("example:1", status));
+  EXPECT_TRUE(status.ok()) << status.error_message();
+
+  // Replaced between the first check and the capture of the writer.
+  auto* state = luxirNode->pluginState<example::NodeState>("example");
+  auto reset = scope_guard([state]() {
+    state->checksUntilMove.store(0);
+    state->writerGeneration.store(1);
+  });
+  state->checksUntilMove.store(1);
+  call("example:1", status);
+  EXPECT_EQ(grpc::StatusCode::FAILED_PRECONDITION, status.error_code()) << status.error_message();
+}
+
 TEST_F(GrpcIndexTest, unsafeCollectionNameIsInvalidArgument) {
   CollectionHelper::UpdateBuilder b;
   Reply<luxir::api::UpdateResponse> response;
@@ -884,6 +966,85 @@ TEST_F(GrpcIndexTest, unsafeCollectionNameIsInvalidArgument) {
   Reply<luxir::api::DeleteCollectionResponse> delReply;
   auto delStatus = hppUnaryCall(channel.get(), rpc::DeleteCollection, &delContext, del, &delReply);
   EXPECT_EQ(grpc::StatusCode::INVALID_ARGUMENT, delStatus.error_code()) << delStatus.error_message();
+}
+
+// A request id sent as x-request-id call metadata names the call in the
+// server's log lines (and response echoes) when the message carries no
+// request_id of its own; a message's request_id wins.
+TEST_F(GrpcIndexTest, metadataRequestIdWhenTheMessageHasNone) {
+  struct NoRateLimit {  // rejection lines are rate-limited per call site
+    int64_t saved = logs::settings().rateLimitMs;
+    NoRateLimit() { logs::settings().rateLimitMs = 0; }
+    ~NoRateLimit() { logs::settings().rateLimitMs = saved; }
+  } noRateLimit;
+  // A search's failure line is written once its response is out: poll.
+  auto logged = [](const ExpectLog& log) {
+    for (int i = 0; i < 500 && log.suppressed() == 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return log.suppressed() > 0;
+  };
+  auto update = [&](std::string_view collection, std::string_view messageId, const char* metadataId,
+                    Reply<api::UpdateResponse>& response) {
+    CollectionHelper::UpdateBuilder b;
+    b.collection(collection);
+    if (!messageId.empty()) b.requestId(messageId);
+    b.add(flatdoc("id", "rid-doc"));
+    grpc::ClientContext context;
+    context.AddMetadata("x-request-id", metadataId);
+    return hppUnaryCall(channel.get(), rpc::Update, &context, b.finish(), &response).error_code();
+  };
+
+  {
+    ExpectLog log("meta-update-1");
+    Reply<api::UpdateResponse> response;
+    EXPECT_EQ(grpc::StatusCode::INVALID_ARGUMENT, update("../bad", "", "meta-update-1", response));
+    EXPECT_TRUE(logged(log));
+    EXPECT_EQ(grpc::StatusCode::OK, update("main", "", "meta-update-1", response));
+    EXPECT_EQ("meta-update-1", response.msg.request_id);
+  }
+  {
+    ExpectLog log("meta-search-1");
+    auto lreq = localReq(luxirNode->getSearchEngine());
+    lreq->collection("no_such_collection").topDocs("q").allQuery();
+    grpc::ClientContext context;
+    context.AddMetadata("x-request-id", "meta-search-1");
+    HppClientReaderWriter<api::SearchRequest, api::SearchResponse> stream(channel.get(), rpc::Search, &context);
+    ASSERT_TRUE(stream.Write(lreq->proto));
+    stream.WritesDone();
+    Reply<api::SearchResponse> response;
+    while (stream.Read(&response)) {}
+    (void)stream.Finish();
+    EXPECT_TRUE(logged(log));
+  }
+  {
+    // SetSchema has no request_id field: only the metadata names it.
+    ExpectLog log("meta-schema-1");
+    api::SchemaRequest schema;
+    schema.collection = "../bad";
+    schema.schema.emplace();
+    grpc::ClientContext context;
+    context.AddMetadata("x-request-id", "meta-schema-1");
+    Reply<api::SchemaResponse> changed;
+    EXPECT_EQ(grpc::StatusCode::INVALID_ARGUMENT,
+              hppUnaryCall(channel.get(), rpc::SetSchema, &context, schema, &changed).error_code());
+    EXPECT_TRUE(logged(log));
+  }
+  {
+    ExpectLog wins("message-id-1");
+    ExpectLog loses("meta-loses-1");
+    Reply<api::UpdateResponse> response;
+    EXPECT_EQ(grpc::StatusCode::INVALID_ARGUMENT, update("../bad", "message-id-1", "meta-loses-1", response));
+    EXPECT_TRUE(logged(wins));
+    EXPECT_EQ(grpc::StatusCode::OK, update("main", "message-id-1", "meta-loses-1", response));
+    EXPECT_EQ("message-id-1", response.msg.request_id);
+    EXPECT_EQ(0u, loses.suppressed());
+  }
+}
+
+TEST(RequestIdTest, sanitizeKeepsPrintableAsciiAndCapsLength) {
+  EXPECT_EQ("abc-123_x.y:z/9", sanitizeRequestId("abc-123_x.y:z/9"));
+  EXPECT_EQ("abinjected=1", sanitizeRequestId("a b\n\"injected=1\x01\xc3\xa9'"));
+  EXPECT_EQ(kMaxMetadataRequestIdBytes, sanitizeRequestId(std::string(1000, 'r')).size());
+  EXPECT_EQ("", sanitizeRequestId("\n\r\t "));
 }
 
 // The receive limit defaults to --indexing.max-request-body, well above gRPC's
@@ -1096,6 +1257,34 @@ TEST_F(GrpcIndexTest, pipelinedUpdatesEnableReplicaWaitAfterAdmission) {
     EXPECT_EQ(8, responses);
     EXPECT_EQ(4, waits);
   }
+}
+
+TEST_F(GrpcIndexTest, invalidSchemaDoesNotCreateCollection) {
+  api::SchemaRequest request;
+  request.collection = "grpc_schema_validation";
+  SchemaBuilder builder;
+  auto& field = builder.field("x");
+  field.plugin_type.emplace().name = "strng";
+  request.schema = builder.def();
+  grpc::ClientContext invalid;
+  Reply<api::SchemaResponse> reply;
+  auto status = hppUnaryCall(channel.get(), rpc::SetSchema, &invalid, request, &reply);
+  EXPECT_EQ(grpc::StatusCode::INVALID_ARGUMENT, status.error_code());
+  std::pmr::monotonic_buffer_resource arena;
+  api::Error detail;
+  ASSERT_TRUE(decodeRpcStatusDetails(status.error_details(), detail, arena));
+  EXPECT_EQ("invalid_schema", detail.code);
+  EXPECT_THROW(luxirNode->getCollection(request.collection), CollectionNotFoundError);
+  EXPECT_TRUE(luxirNode->collections().catalog().incarnations(request.collection).empty());
+
+  field.plugin_type.reset();
+  field.type = api::FieldDef::FieldClass::STRING;
+  grpc::ClientContext valid;
+  ASSERT_TRUE(hppUnaryCall(channel.get(), rpc::SetSchema, &valid, request, &reply).ok());
+  auto snapshot = luxirNode->getCollection(request.collection)->getShard()->getSnapshots().snapshot();
+  EXPECT_EQ(1u, snapshot->id.index_gen);
+  EXPECT_EQ(snapshot->id.token(), reply.msg.commit);
+  EXPECT_NE(nullptr, snapshot->schema->getFieldTypePtr("x"));
 }
 
 TEST_F(GrpcIndexTest, createAndSchemaWaitForReplicas) {

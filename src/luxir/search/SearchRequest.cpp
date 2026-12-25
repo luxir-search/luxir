@@ -14,6 +14,7 @@
 #include "luxir/api/build.h"
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/search/ops/SearchOp.h"
+#include "luxir/util/log.h"
 
 namespace luxir {
 
@@ -81,9 +82,8 @@ Query::PlanningContext* SearchRequest::createPlanningContext(IndexReader& view) 
 
 void SearchRequest::checkTermRead(void* request) {
   auto& req = *static_cast<SearchRequest*>(request);
-  if (req.waitCancellation.stop_requested() || oneapi::tbb::is_current_task_group_canceling()) {
-    throw RequestError("request cancelled");
-  }
+  req.control.check();
+  if (oneapi::tbb::is_current_task_group_canceling()) [[unlikely]] req.control.taskCancelled();
 }
 
 void SearchRequest::addMaterializationStep(SearchOp& op) {
@@ -110,7 +110,7 @@ void SearchRequest::materialize() {
 }
 
 void SearchRequest::materializeCached() {
-  assert(currentReadScope == &readScope);
+  assert(currentReadScope() == &readScope);
   checkTermRead(this);
   skipCount(SkipStats::termSourceSelectionSweeps);
   for (const auto& step : materializationSteps) {
@@ -149,7 +149,7 @@ void SearchRequest::runMaterializationSteps([[maybe_unused]] bool cachedBase) {
 }
 
 void SearchRequest::resolveRemainingTermReads(const TermReadBatch::Demand& initiating) {
-  assert(currentReadScope == &readScope && !termReadBatch.onMiss);
+  assert(currentReadScope() == &readScope && !termReadBatch.onMiss);
   TermReadResolver::Checkpoint checkpoint{this, checkTermRead};
   checkpoint();
   RequestMemResource projectionMemory(memoryTracker, "term reads", "term read projection");
@@ -228,7 +228,8 @@ SearchRequest::SearchRequest(SearchEngine& engine, const ReqProto& proto,
     : engine(engine), searchConfig(engine.searchConfig()),
       memoryTracker(forcedRequestMemoryMaxBytes != 0
                         ? forcedRequestMemoryMaxBytes
-                        : searchConfig.request_memory_max_bytes),
+                        : searchConfig.request_memory_max_bytes,
+                    &engine.nodeRequestMemory()),
       multiTermBudget(MultiTermLimits{
           .maxExpansions = searchConfig.multiterm_max_expansions,
           .maxTermsExamined = searchConfig.multiterm_max_terms_examined,
@@ -236,8 +237,11 @@ SearchRequest::SearchRequest(SearchEngine& engine, const ReqProto& proto,
       }),
       pruning(std::make_shared<QueryPruning>()),
       proto(proto), arena(arena),
+      adviceBudget(searchConfig.read_ahead_max_bytes),
       readPins(engine.requestPinBytes()),
-      readScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins)),
+      readContext(std::make_shared<ReadContext>()),
+      readScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins), readContext,
+                &adviceBudget, &readOwner, &readCounts),
       dateMathNowEpochMillis(
           forcedDateMathNowEpochMillis.value_or(currentEpochMillis())),
       startTime(startTime),
@@ -256,6 +260,39 @@ void SearchRequest::count(MetricOutcome outcome, std::chrono::steady_clock::time
   auto nanos = nanosSince(submitted, end);
   engine.metrics().complete(metricActivity(MetricStage::SEARCH), outcome, nanos);
   if (collectionMetrics) collectionMetrics->search(outcome, nanos);
+}
+
+// One WARN line for a search slower than --log.slow-search-ms: where the time
+// went (queued before dispatch vs. running) and the request itself, truncated
+// to --log.slow-search-source-chars.
+void SearchRequest::logIfSlow(std::chrono::steady_clock::time_point end) {
+  auto& settings = logs::settings();
+  uint64_t nanos = nanosSince(startTime, end);
+  if (!logs::slow(settings.slowSearchMs, nanos)) return;
+  uint64_t queuedNanos = counting && submitted > startTime ? nanosSince(startTime, submitted) : 0;
+  std::string ops;
+  for (const auto& entry : proto.ops) {
+    if (!ops.empty()) ops += ',';
+    ops += entry.first;
+  }
+  std::string source;
+  if (auto limit = settings.slowSearchSourceChars.load(std::memory_order_relaxed); limit > 0) {
+    std::string json;
+    if (api::write_json(proto, json)) {
+      if (json.size() > (size_t)limit) {
+        json.resize((size_t)limit);
+        json += "...";
+      }
+      source = std::move(json);
+    }
+  }
+  const auto& error = lastResponse->proto.error;
+  LOG_DEFERRED(&deferredLogs, warn,
+               "slow search: tenant='{}' collection='{}' request_id='{}' took={:.1f}ms queued={:.1f}ms "
+               "outcome={} segments={} max_parallel={} ops=[{}] warnings={} request={}",
+               tenant, proto.collection, proto.request_id, logs::millis(nanos), logs::millis(queuedNanos),
+               error ? std::string(error->code) : std::string("ok"), reader ? reader->segments().size() : 0,
+               maxParallel, ops, warnings.size(), source);
 }
 
 void SearchRequest::replyCallback(SearchResponse& response) {
@@ -304,20 +341,101 @@ void SearchRequest::maybeSendFinal(bool endingStream) {
       if (lastResponse->proto.error.has_value()) lastResponse->proto.ops = {};
     }
   }
-  if (send) {
-    settleFilterUses(!lastResponse->proto.error.has_value() && !waitCancellation.stop_requested());
-    // The only clock read at the end of a request: no other thread touches
-    // lastResponse once finalSent is decided.
-    auto end = std::chrono::steady_clock::now();
-    lastResponse->proto.took_us = microsSince(startTime, end);
-    if (!warnings.empty()) engine.metrics().add(MetricCounter::SEARCH_WARNINGS);
-    if (counting) count(lastResponse->proto.error ? MetricOutcome::ERROR : MetricOutcome::OK, end);
-    reply(*lastResponse);  // may delete *this*; nothing after this call
+  if (!send) return;
+  // Log lines are formatted before the reply but written after it: a log write
+  // can block on a contended disk, and the client must not wait on it.
+  // reply() may delete *this*, so the lines move to a local first.
+  logs::DeferredLog afterReply;
+  try {
+    prepareReply();
+    deferredLogs.moveTo(afterReply);
+    Signal::emit("searchReply");
+  } catch (...) {
+    failDelivery();  // may delete *this*
+    return;
   }
+  reply(*lastResponse);  // may delete *this*; nothing after this call
+}
+
+void SearchRequest::prepareReply() {
+  settleFilterUses(!lastResponse->proto.error.has_value() && !control.stopRequested());
+  // The only clock read at the end of a request: no other thread touches
+  // lastResponse once finalSent is decided.
+  auto end = std::chrono::steady_clock::now();
+  lastResponse->proto.took_us = microsSince(startTime, end);
+  if (!warnings.empty()) engine.metrics().add(MetricCounter::SEARCH_WARNINGS);
+  // Every task and stream has ended: the read counts are final.
+  uint64_t readRounds = readCounts.rounds.load(std::memory_order_relaxed);
+  uint64_t readRanges = readCounts.ranges.load(std::memory_order_relaxed);
+  uint64_t readBytes = readCounts.bytes.load(std::memory_order_relaxed);
+  // Readahead still in flight may add to these later; the reply does not wait for it.
+  uint64_t sourceRequests = readContext->requests.load(std::memory_order_relaxed);
+  uint64_t sourceBytes = readContext->bytes.load(std::memory_order_relaxed);
+  if (auto& profile = lastResponse->proto.profile) {
+    profile->source_requests = sourceRequests;
+    profile->source_bytes = sourceBytes;
+    profile->read_rounds = readRounds;
+    profile->read_ranges = readRanges;
+    profile->read_bytes = readBytes;
+  }
+  if (sourceRequests) {
+    auto& metrics = engine.metrics();
+    metrics.add(MetricCounter::SEARCH_SOURCE_REQUESTS, sourceRequests);
+    metrics.add(MetricCounter::SEARCH_SOURCE_BYTES, sourceBytes);
+  }
+  if (readRounds) {
+    auto& metrics = engine.metrics();
+    metrics.add(MetricCounter::SEARCH_READ_ROUNDS, readRounds);
+    metrics.add(MetricCounter::SEARCH_READ_RANGES, readRanges);
+    metrics.add(MetricCounter::SEARCH_READ_BYTES, readBytes);
+  }
+  if (counting) {
+    const auto& error = lastResponse->proto.error;
+    auto outcome = !error ? MetricOutcome::OK
+        : error->code == "request_cancelled" ? MetricOutcome::CANCELLED : MetricOutcome::ERROR;
+    count(outcome, end);
+  }
+  logIfSlow(end);
+  inflight.phase(InflightPhase::REPLYING);
+}
+
+static ErrorInfo failureInfo(const RequestControl& control, ErrorKind fallback,
+                             const std::exception_ptr& escape, const std::exception* caught) {
+  using Reason = RequestControl::StopReason;
+  auto reason = control.latchedReason();
+  assert(reason != Reason::NONE);
+  if (reason == Reason::DEADLINE) {
+    return {ErrorKind::UNAVAILABLE, "deadline_exceeded", "request deadline exceeded"};
+  }
+  if (reason == Reason::SIBLING_FAILURE) {
+    if (auto primary = control.primaryFailure()) {
+      if (primary != escape) {
+        try { std::rethrow_exception(primary); }
+        catch (const std::exception& e) { return classifyException(e, fallback); }
+        catch (...) {}
+      } else if (caught) return classifyException(*caught, fallback);
+      return ErrorInfo::of(fallback, "unknown non-standard exception");
+    }
+  }
+  // Ambient scheduler cancellation without a primary has the cancelled result.
+  return {ErrorKind::UNAVAILABLE, "request_cancelled", "request cancelled"};
+}
+
+std::optional<ErrorInfo> SearchRequest::setFailure(ErrorKind fallback, const std::exception_ptr& escape,
+                                                  const std::exception* caught) {
+  std::lock_guard lock(mutex);
+  if (lastResponse && lastResponse->proto.error) return std::nullopt;
+  auto info = failureInfo(control, fallback, escape, caught);
+  setErrorLocked(info);
+  return info;
 }
 
 void SearchRequest::setError(const ErrorInfo& info) {
   std::lock_guard<std::mutex> lock(mutex);
+  setErrorLocked(info);
+}
+
+void SearchRequest::setErrorLocked(const ErrorInfo& info) {
   if (lastResponse == nullptr) lastResponse = SearchResponse::create(*this, true);
   if (lastResponse->proto.error.has_value()) return;  // the first failure wins
   if (info.kind == ErrorKind::RESOURCE_EXHAUSTED)

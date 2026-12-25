@@ -34,8 +34,9 @@ Builds size their compile parallelism from cores and memory, and
 concurrent builds (other worktrees, presets, or the dev container) share one
 machine-wide limit, so running several at once needs no manual `-j` or job
 caps. Native vcpkg dependencies and the ARM64 toolchain and packages are
-shared between worktrees; ccache objects are shared only when the checkouts are
-configured with `-DLUXIR_CCACHE_RELATIVE_PATHS=ON`.
+shared between worktrees, and so are ccache objects (`LUXIR_CCACHE_RELATIVE_PATHS`
+is on by default; keep the build directory inside the worktree). Create
+worktrees with `tools/worktree add NAME`.
 See [Parallelism and shared caches](docs/dev/build-setup.md#parallelism-and-shared-caches).
 
 ### Iterate (default): non-ASan, fastest edit-build-test
@@ -62,12 +63,27 @@ to watch individual tests execute - only failing tests print output, passing
 ones collapse to the final tally. This matters most for agents: gtest's
 per-test/per-suite lines otherwise burn context on every green run.
 
+CTest runs `luxir_test` as 8 parts (`luxir_test_0` to `luxir_test_7`), then the
+tests that compare timings on their own. Pass `-j 8` to run the parts at once,
+which takes about a quarter of the time; without it they run one after another.
+Some tests are sensitive to the load. Rerun a failed test by itself, with
+`--gtest_filter`, before treating it as a real failure, and say so if it then
+passes.
+
 ```bash
 # Run all tests (iteration build)
-./build/gcc-debug/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+ctest --test-dir build/gcc-debug -j 8 --output-on-failure
 
 # Run specific test suite
 ./build/gcc-debug/bin/luxir_test --gtest_filter="IndexWriterTest.*" --gtest_brief=1 --gtest_print_time=0
+
+# While iterating: build and run only the suites relevant to the
+# change (test files that changed, include a changed header, or are named after
+# a changed source; diffed against origin/main). Run the whole suite before
+# committing.
+tools/affected-tests --run
+tools/affected-tests            # just print the filters
+tools/affected-tests --list     # just list the selected test files
 
 # Run benchmarks (NOTE: builds production-scale corpora - slow setup, use
 # gcc-release and memory caps appropriate to the machine for real measurements.
@@ -82,8 +98,25 @@ per-test/per-suite lines otherwise burn context on every green run.
 ./build/gcc-release/bin/luxir_test --bench --benchmark_filter='-BM_Vector'
 
 # Run the same suite under ASan before committing
-./build/gcc-debug-asan/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+ctest --test-dir build/gcc-debug-asan -j 8 --output-on-failure
 ```
+
+The object store tests skip unless a local S3 server is configured. Start one
+in a container (versitygw by default, or `rustfs`), run with its environment,
+and stop it:
+
+```bash
+T=$(mktemp -d); tools/s3-test-server start $T > $T.env    # or: start $T rustfs
+# HTTPS with virtual-hosted addressing instead: start $T versitygw tls (or rustfs tls)
+(. $T.env; ctest --test-dir build/gcc-debug -j 8 --output-on-failure)
+tools/s3-test-server stop $T; rm -rf $T $T.env
+```
+
+On WSL2, see [Object store tests on WSL2](docs/dev/build-setup.md#object-store-tests-on-wsl2)
+if they fail to reach the server.
+
+The Linux cache core suite also builds independently of the engine. See
+[Cache tests and benchmarks](docs/dev/build-setup.md#cache-tests-and-benchmarks).
 
 ## Code Conventions
 

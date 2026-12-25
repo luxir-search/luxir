@@ -111,7 +111,8 @@ void ReplicationSource::remapped(std::string_view tenant, uint64_t catalogRevisi
   } catch (...) { LOG_ERROR("Replication mapping notification failed"); }
 }
 
-void ReplicationSource::updated(const CollectionId& name, const Collection& collection) noexcept {
+void ReplicationSource::updated(const CollectionId& name, const Collection& collection,
+                          const CommitSnapshotRegistry*) noexcept {
   try {
     std::map<uint64_t, std::function<void()>> ready;
     {

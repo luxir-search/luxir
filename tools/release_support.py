@@ -57,10 +57,13 @@ def macos_baseline(root):
 def macho_libraries(listing):
     import re
     libraries = re.findall(r'^\s+(\S+) \(compatibility version', listing, re.M)
+    # libcurl links SystemConfiguration, Security, and CoreServices.
+    frameworks = ('Accelerate', 'CoreFoundation', 'CoreServices', 'Security',
+                  'SystemConfiguration')
     allowed = {'/usr/lib/libSystem.B.dylib', '/usr/lib/libiconv.2.dylib',
                '/usr/lib/libresolv.9.dylib',
-               '/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation',
-               '/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate'}
+               *(f'/System/Library/Frameworks/{name}.framework/Versions/A/{name}'
+                 for name in frameworks)}
     if not libraries or set(libraries) - allowed:
         raise ValueError(f'Unexpected Mach-O runtime libraries: {libraries}')
     return libraries

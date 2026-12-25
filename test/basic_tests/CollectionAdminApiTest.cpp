@@ -424,6 +424,43 @@ TEST_F(CollectionAdminApiTest, initialSchemaPublishesOneManifest) {
   EXPECT_NE(nullptr, collection->getSchema()->getFieldTypePtr("id"));
 }
 
+TEST_F(CollectionAdminApiTest, httpSchemaWriteCreatesOnlyAfterValidation) {
+  LuxirConfig config;
+  config.store.backend = "ram";
+  config.index.source_default = true;
+  LuxirNode node(config);
+  HttpServer server(node, 2, 0);
+  server.start();
+  auto& catalog = node.collections().catalog();
+  auto before = catalog.read().rev;
+  auto refused = httpRequest(server.getPort(), http::verb::post, "/collections/schema_set/_schema",
+                             R"({"fields":{"x":"strng"}})");
+  EXPECT_EQ(400, refused.result_int()) << refused.body();
+  EXPECT_NE(std::string::npos, refused.body().find("invalid_schema")) << refused.body();
+  EXPECT_EQ(404, httpRequest(server.getPort(), http::verb::get, "/collections/schema_set/_schema").result_int());
+  EXPECT_EQ(before, catalog.read().rev);
+  EXPECT_TRUE(catalog.incarnations("schema_set").empty());
+
+  for (bool replace : {false, true}) {
+    const char* name = replace ? "schema_replace" : "schema_set";
+    auto path = std::string("/collections/") + name + "/_schema";
+    if (replace) path += "?mode=replace_all";
+    auto response = httpRequest(server.getPort(), http::verb::post, path, R"({"fields":{"x":"string"}})");
+    ASSERT_EQ(200, response.result_int()) << response.body();
+    std::pmr::monotonic_buffer_resource arena;
+    api::SchemaResponse published;
+    ASSERT_TRUE(api::read_json(published, response.body(), arena));
+    auto snapshot = node.getCollection(name)->getShard()->getSnapshots().snapshot();
+    EXPECT_EQ(1u, snapshot->id.index_gen);
+    EXPECT_EQ(snapshot->id.token(), published.commit);
+    EXPECT_NE(nullptr, snapshot->schema->getFieldTypePtr("x"));
+    EXPECT_NE(nullptr, snapshot->schema->getFieldTypePtr("id"));
+    EXPECT_EQ(!replace, snapshot->schema->getFieldTypePtr("dynamic_s") != nullptr);
+    EXPECT_TRUE(snapshot->schema->source.enabled);
+  }
+  server.shutdown();
+}
+
 } // namespace luxir::test
 
 namespace luxir::test {

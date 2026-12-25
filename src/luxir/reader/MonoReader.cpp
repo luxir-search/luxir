@@ -3,6 +3,7 @@
 
 #include "MonoReader.h"
 #include "SegmentCore.h"
+#include "luxir/codec/NumColumnPoints.h"
 
 namespace luxir {
 
@@ -33,19 +34,15 @@ MonoReader MonoReader::openEndValueRanks(PostingsReader& reader, const DecodedFi
   return ranks;
 }
 
+// Monotonic columns are FOR only: NumericPointBlock::monotonic rejects the
+// other block kinds before the extent check reads the descriptor as a FOR
+// frame.
+void MonoReader::checkBlock(int64_t block, SegmentReadContext context) const {
+  NumericPointBlock::monotonic(values.blockInfo(block), values.valuesInBlock(block), values.payloadBytes(), context);
+}
+
 int64_t MonoReader::checkedValueAt(int64_t rank, SegmentReadContext context) const {
-  auto block = rank / BLOCK_SIZE;
-  const auto& info = values.blockInfo(block);
-  auto bits = info.bits();
-  if (info.gcd != 1 || (bits > NumBlockInfo::MAX_PACKED_BITS && bits != NumBlockInfo::RAW_BITS)) {
-    context.invalid("invalid monotonic endpoint block encoding");
-  }
-  auto count = values.valuesInBlock(block);
-  auto bytes = bits == NumBlockInfo::RAW_BITS ? count * sizeof(int64_t) : LinearPack::packedByteSize(count, bits);
-  auto limit = values.payloadBytes();
-  if (info.payloadOffset() > limit || bytes > limit - info.payloadOffset()) {
-    context.invalid("monotonic endpoint block payload exceeds its index");
-  }
+  checkBlock(rank / BLOCK_SIZE, context);
   return valueAt(rank);
 }
 

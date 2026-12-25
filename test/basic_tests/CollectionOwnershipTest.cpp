@@ -1,12 +1,15 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 #include "test/CollectionHelper.h"
+#include "test/HttpReq.h"
 #include "test/TestUtils.h"
+#include "luxir/server/HttpServer.h"
 #include "luxir/store/StorageRegistry.h"
 #include "luxir/server/ReplicationSource.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/Uuid.h"
 #include <atomic>
+#include <thread>
 
 using namespace luxir;
 using namespace luxir::test;
@@ -30,7 +33,7 @@ public:
     return root(r).directory(r, path, std::move(options));
   }
   std::vector<Child> children(StorageRoot r, std::string_view path) override { operations++; return root(r).children(r, path); }
-  void removeTree(StorageRoot r, std::string_view path) override { operations++; root(r).removeTree(r, path); }
+  bool removeTree(StorageRoot r, std::string_view path) override { operations++; return root(r).removeTree(r, path); }
 };
 
 const bool registered = [] {
@@ -60,6 +63,30 @@ protected:
   void startB() { b = std::make_unique<LuxirNode>(config("B")); }
   std::string catalogBytes() {
     return shared.directory(StorageRoot::AUTHORITATIVE, "t/t0")->readAll("CATALOG").value();
+  }
+  // Updates without a commit of their own (each acknowledged before any
+  // commit) race `end`, which ends the writer of `c` on A. Returns the
+  // documents acknowledged: each update is in the final commit or refused
+  // whole, so they are exactly the documents that commit holds.
+  template <class End> int64_t raceUpdates(CollectionHelper& c, End&& end, int iteration) {
+    constexpr int threads = 4, batches = 40, batchDocs = 5;
+    std::atomic<int64_t> acknowledged{0};
+    std::vector<std::thread> writers;
+    for (int t = 0; t < threads; t++) {
+      writers.emplace_back([&, t] {
+        for (int batch = 0; batch < batches; batch++) {
+          std::vector<Doc> docs;
+          for (int d = 0; d < batchDocs; d++) {
+            docs.push_back(flatdoc("id", std::to_string(t) + "_" + std::to_string(batch) + "_" + std::to_string(d)));
+          }
+          if (c.indexAll(docs).success) acknowledged += batchDocs;
+        }
+      });
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(100 * (iteration % 8)));
+    end();
+    for (auto& writer : writers) writer.join();
+    return acknowledged.load();
   }
   template <class F> void servedBy(F&& operation, std::string_view node = "A") {
     try { operation(); ADD_FAILURE() << "operation succeeded"; }
@@ -126,7 +153,7 @@ TEST_F(CollectionOwnershipTest, forceAttachTakesOverTheLastCommitOfAStoppedNode)
   EXPECT_EQ("B", b->collections().catalog().find("c")->node);
 }
 
-TEST_F(CollectionOwnershipTest, failedFinalCommitStillClosesAndHandsOff) {
+TEST_F(CollectionOwnershipTest, failedFinalCommitRefusesDetachAndCloseUnlessDiscarding) {
   startA();
   CollectionHelper c(*a, "c");
   ASSERT_TRUE(c.index(flatdoc("id", "durable"), UpdateMessage::COMMIT).success);
@@ -139,8 +166,52 @@ TEST_F(CollectionOwnershipTest, failedFinalCommitStillClosesAndHandsOff) {
   });
   auto unlisten = scope_guard([] { Signal::unlisten("commitDataSync"); });
   EXPECT_THROW(a->detachCollection("c", "B"), std::runtime_error);
+  EXPECT_THROW(a->closeCollection("c"), std::runtime_error);
+  // Refused whole: still loaded, still owned here, still taking updates.
+  EXPECT_FALSE(writer->isClosed());
+  EXPECT_EQ("A", b->collections().catalog().find("c")->node);
+  ASSERT_TRUE(c.index(flatdoc("id", "after")).success);
+  EXPECT_NO_THROW(a->detachCollection("c", "B", true));
   EXPECT_TRUE(writer->isClosed());
   EXPECT_EQ("B", b->collections().catalog().find("c")->node);
+  servedBy([&] { a->getCollection("c"); }, "B");
+  EXPECT_EQ(1, b->attachCollection("c")->getReaderManager().getReader()->liveDocs());
+}
+
+TEST_F(CollectionOwnershipTest, detachAfterARefusedOneCommitsTheKeptUpdates) {
+  startA();
+  CollectionHelper c(*a, "c");
+  ASSERT_TRUE(c.index(flatdoc("id", "buffered")).success);
+  startB();
+  auto writer = c.getIndexWriter();
+  {
+    Signal::listen("commitDataSync", [&](void* source, void*, void*) -> void* {
+      if (source == writer.get()) throw std::runtime_error("injected final commit failure");
+      return nullptr;
+    });
+    auto unlisten = scope_guard([] { Signal::unlisten("commitDataSync"); });
+    EXPECT_THROW(a->detachCollection("c", "B"), std::runtime_error);
+  }
+  a->detachCollection("c", "B");
+  EXPECT_EQ(1, b->attachCollection("c")->getReaderManager().getReader()->liveDocs());
+}
+
+TEST_F(CollectionOwnershipTest, detachOfAFailedWriterDropsItsUpdatesAndSucceeds) {
+  startA();
+  CollectionHelper c(*a, "c");
+  ASSERT_TRUE(c.index(flatdoc("id", "durable"), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(c.index(flatdoc("id", "buffered")).success);
+  startB();
+  auto writer = c.getIndexWriter();
+  writer->fail("injected publication failure");
+  int closes = 0;
+  Signal::listen("writerCloseDrain", [&](void* source, void*, void*) -> void* {
+    if (source == writer.get()) ++closes;
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("writerCloseDrain"); });
+  EXPECT_NO_THROW(a->detachCollection("c", "B"));
+  EXPECT_EQ(1, closes);
   servedBy([&] { a->getCollection("c"); }, "B");
   EXPECT_EQ(1, b->attachCollection("c")->getReaderManager().getReader()->liveDocs());
 }
@@ -225,7 +296,8 @@ TEST_F(CollectionOwnershipTest, failedAttachKeepsThePlaceholderAndUpdatesItsReas
   EXPECT_THROW(b->attachCollection("c"), std::runtime_error);
   Signal::unlisten("collectionInitialized");
   EXPECT_EQ(placeholder, b->collections().get(CollectionId::of("c")));
-  EXPECT_NE(std::string::npos, placeholder->getUnavailableReason().find("injected open failure"));
+  // The reason is client-visible: it names the failure, the detail goes to the log.
+  EXPECT_EQ("failed to load (see server log)", placeholder->getUnavailableReason());
   EXPECT_NE(placeholder, b->attachCollection("c"));
 }
 
@@ -395,6 +467,46 @@ TEST_F(CollectionOwnershipTest, failedCreateRollsBackOnlyItsOwnIncarnation) {
   EXPECT_EQ(1, b->getCollection("d")->getReaderManager().getReader()->liveDocs());
 }
 
+TEST_F(CollectionOwnershipTest, createReconcilesTheInitialStateDirectorySyncFailure) {
+  auto path = std::filesystem::weakly_canonical(std::filesystem::temp_directory_path()) / ("luxir-create-" + newUuid());
+  auto cleanup = scope_guard([&] { a.reset(); std::filesystem::remove_all(path); });
+  auto cfg = config("A");
+  cfg.store.backend = "fs";
+  cfg.store.data_dir = path;
+  a = std::make_unique<LuxirNode>(cfg);
+  auto& catalog = a->collections().catalog();
+  auto caller = std::this_thread::get_id();
+  std::filesystem::path initialDirectory;
+  int syncs = 0, syncsAtClaim = 0;
+  Signal::listen("catalogPublished", [&, caller](void* source, void*, void*) -> void* {
+    if (std::this_thread::get_id() != caller) return nullptr;
+    if (source == &catalog && initialDirectory.empty()) {
+      if (auto entry = catalog.find("c")) initialDirectory = path / "t/t0/i" / entry->id;
+    }
+    return nullptr;
+  });
+  Signal::listen("fsDirectorySyncOpened", [&, caller](void* directory, void*, void*) -> void* {
+    if (std::this_thread::get_id() != caller) return nullptr;
+    if (*(const std::filesystem::path*)directory == initialDirectory && ++syncs == 1) {
+      throw FileIOException("initial STATE directory sync failed");
+    }
+    return nullptr;
+  });
+  Signal::listen("publishOpened", [&, caller](void*, void* name, void*) -> void* {
+    if (std::this_thread::get_id() != caller) return nullptr;
+    if (syncs && !syncsAtClaim && *(std::string_view*)name == "STATE") syncsAtClaim = syncs;
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] {
+    Signal::unlisten("catalogPublished");
+    Signal::unlisten("fsDirectorySyncOpened");
+    Signal::unlisten("publishOpened");
+  });
+  EXPECT_TRUE(a->createCollection("c")->getShard());
+  EXPECT_EQ(2, syncsAtClaim);
+  EXPECT_THROW(a->createCollection("c"), CollectionExistsError);
+}
+
 TEST_F(CollectionOwnershipTest, mutationRechecksAssignmentAfterAConflict) {
   startA(); startB(); b->createCollection("b");
   auto& catalog = b->collections().catalog();
@@ -444,14 +556,14 @@ TEST_F(CollectionOwnershipTest, newOwnerRetainsThePreviousOwnersSnapshots) {
     ASSERT_TRUE(c.index(flatdoc("id", "first"), UpdateMessage::COMMIT).success);
     old = c.collection().getShard()->getSnapshots().snapshot();
     dir = c.collection().getShard()->getDirectory();
-    ASSERT_TRUE(c.index(flatdoc("id", "second"), UpdateMessage::COMMIT, false, 1).success);
+    ASSERT_TRUE(c.index(flatdoc("id", "second"), UpdateMessage::COMMIT, 1).success);
     incarnation = *a->collections().catalog().current("c");
   }
   ASSERT_TRUE(a->collections().catalog().assign(incarnation, "A", "B"));
   a.reset(); startB();
   ASSERT_TRUE(dir->openFile(old->manifestName()));
   CollectionHelper c(*b, "c");
-  ASSERT_TRUE(c.index(flatdoc("id", "third"), UpdateMessage::COMMIT, false, 1).success);
+  ASSERT_TRUE(c.index(flatdoc("id", "third"), UpdateMessage::COMMIT, 1).success);
   EXPECT_TRUE(dir->openFile(old->manifestName()));
   for (const auto& file : old->files) EXPECT_TRUE(dir->openFile(file.name));
   EXPECT_EQ(1, IndexReader(*dir, *old).liveDocs());
@@ -481,6 +593,50 @@ TEST_F(CollectionOwnershipTest, sharedFilesystemReopensOnlyTheAssignedCollection
   cfg.node.id = "A";
   a = std::make_unique<LuxirNode>(cfg);
   servedBy([&] { a->getCollection("c"); }, "B");
+}
+
+TEST_F(CollectionOwnershipTest, sharedFilesystemRecoversFromMissingTipByListing) {
+  auto cfg = config("A");
+  cfg.store.backend = "shared_fs";
+  auto path = std::filesystem::temp_directory_path() / ("luxir-shared-fs-" + newUuid());
+  auto cleanup = scope_guard([&] { a.reset(); std::filesystem::remove_all(path); });
+  cfg.store.data_dir = path;
+  a = std::make_unique<LuxirNode>(cfg, LuxirNode::Mode::PULL);
+  std::shared_ptr<Directory> dir;
+  std::string incarnation, missing;
+  {
+    CollectionHelper collection(*a);
+    ASSERT_TRUE(collection.index(flatdoc("id", "first"), UpdateMessage::COMMIT).success);
+    ASSERT_TRUE(collection.index(flatdoc("id", "second"), UpdateMessage::COMMIT).success);
+    auto shard = collection.collection().getShard();
+    auto latest = shard->getSnapshots().snapshot();
+    incarnation = latest->id.incarnation;
+    missing = latest->manifestName();
+    dir = shard->getDirectory();
+  }
+  a.reset();
+  ASSERT_TRUE(dir->deleteFile(missing));
+  a = std::make_unique<LuxirNode>(cfg, LuxirNode::Mode::PULL);
+  EXPECT_NE(incarnation, a->collections().catalog().current("main"));
+  EXPECT_EQ(1, a->getCollection("main")->getReaderManager().getReader()->liveDocs());
+}
+
+TEST_F(CollectionOwnershipTest, sharedFilesystemReassignmentFencesOldWriterOnRefresh) {
+  auto cfg = config("A");
+  cfg.store.backend = "shared_fs";
+  cfg.store.data_dir = std::filesystem::temp_directory_path() / ("luxir-shared-fs-" + newUuid());
+  auto cleanup = scope_guard([&] { b.reset(); a.reset(); std::filesystem::remove_all(cfg.store.data_dir); });
+  a = std::make_unique<LuxirNode>(cfg, LuxirNode::Mode::PULL);
+  CollectionHelper old(*a);
+  ASSERT_TRUE(old.index(flatdoc("id", "first"), UpdateMessage::COMMIT).success);
+  cfg.node.id = "B";
+  b = std::make_unique<LuxirNode>(cfg, LuxirNode::Mode::PULL);
+  ASSERT_TRUE(b->attachCollection("main", true));
+  ASSERT_FALSE(old.getIndexWriter()->isClosed());
+  a->collections().refreshSharedStorage(a->getControlExecutor()).get();
+  EXPECT_TRUE(old.getIndexWriter()->isClosed());
+  EXPECT_FALSE(old.index(flatdoc("id", "refused")).success);
+  EXPECT_EQ(1, b->getCollection("main")->getReaderManager().getReader()->liveDocs());
 }
 
 TEST_F(CollectionOwnershipTest, sharedFilesystemRefusesToFollow) {
@@ -660,4 +816,243 @@ TEST_F(CollectionOwnershipTest, untouchedTenantBelongsToItsFirstProcessUntilRest
   b.reset(); b = std::make_unique<LuxirNode>(config("A"));
   CollectionHelper c(*b, CollectionId{"late", "c"});
   EXPECT_TRUE(c.index(flatdoc("id", "after"), UpdateMessage::COMMIT).success);
+}
+
+TEST_F(CollectionOwnershipTest, demotedWriterServesReadsAndRefusesUpdates) {
+  startA();
+  CollectionHelper c(*a, "c");
+  ASSERT_TRUE(c.index(flatdoc("id", "first"), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(c.index(flatdoc("id", "buffered")).success);
+  a->demoteCollection(CollectionId::of("c"));
+  a->demoteCollection(CollectionId::of("c")); // idempotent
+  EXPECT_TRUE(c.getIndexWriter()->isClosed());
+  EXPECT_EQ(2, c.collection().getReaderManager().getReader()->liveDocs()); // demote committed the buffered doc
+  EXPECT_THROW(c.collection().getShard()->requireIndexWriter(), ReadOnlyError);
+  a->detachCollection("c", "B"); // a demoted writer is handed off without a second commit
+  servedBy([&] { a->getCollection("c"); }, "B");
+}
+
+TEST_F(CollectionOwnershipTest, readOnlyAttachServesTheSelectedSnapshotWithoutTheAssignment) {
+  startA();
+  { CollectionHelper c(*a, "c"); ASSERT_TRUE(c.index(flatdoc("id", "durable"), UpdateMessage::COMMIT).success); }
+  startB();
+  auto collection = b->attachCollection(CollectionId::of("c"), Collections::Role::READ_ONLY);
+  EXPECT_EQ(1, collection->getReaderManager().getReader()->liveDocs());
+  EXPECT_TRUE(collection->getShard()->isReadOnly());
+  EXPECT_EQ("A", b->collections().catalog().find("c")->node);
+}
+
+TEST_F(CollectionOwnershipTest, demotedShardRefusesSchemaUpdates) {
+  startA();
+  CollectionHelper c(*a, "c");
+  ASSERT_TRUE(c.index(flatdoc("id", "first"), UpdateMessage::COMMIT).success);
+  a->demoteCollection(CollectionId::of("c"));
+  EXPECT_THROW(c.collection().setSchema(std::make_shared<Schema>()), ReadOnlyError);
+  api::SchemaDef def;
+  EXPECT_THROW(c.collection().updateSchema(def, api::SchemaRequest_::Mode::SET), ReadOnlyError);
+}
+
+TEST_F(CollectionOwnershipTest, readOnlyAttachOnAWriterNodeRefusesUpdates) {
+  startA();
+  { CollectionHelper c(*a, "c"); ASSERT_TRUE(c.index(flatdoc("id", "durable"), UpdateMessage::COMMIT).success); }
+  startB();
+  auto attached = b->attachCollection(CollectionId::of("c"), Collections::Role::READ_ONLY);
+  EXPECT_THROW(attached->getShard()->requireIndexWriter(), ReadOnlyError);
+  auto& catalog = b->collections().catalog();
+  EXPECT_EQ("A", catalog.find("c")->node);
+}
+
+TEST_F(CollectionOwnershipTest, closeOfAFailedWriterDropsItsUpdatesAndSucceeds) {
+  startA();
+  CollectionHelper c(*a, "c");
+  ASSERT_TRUE(c.index(flatdoc("id", "durable"), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(c.index(flatdoc("id", "buffered")).success);
+  auto writer = c.getIndexWriter();
+  writer->fail("injected publication failure");
+  EXPECT_NO_THROW(a->closeCollection(CollectionId::of("c")));
+  EXPECT_TRUE(writer->isClosed());
+  EXPECT_THROW(a->closeCollection(CollectionId::of("c")), CollectionNotFoundError); // nothing loaded to close
+  auto reopened = a->attachCollection(CollectionId::of("c"));
+  EXPECT_EQ(1, reopened->getReaderManager().getReader()->liveDocs());
+}
+
+TEST_F(CollectionOwnershipTest, closeKeepsTheAssignmentAndForceAttachTakesIt) {
+  startA();
+  CollectionHelper c(*a, "c");
+  ASSERT_TRUE(c.index(flatdoc("id", "first"), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(c.index(flatdoc("id", "buffered")).success);
+  a->closeCollection(CollectionId::of("c"));
+  EXPECT_TRUE(c.getIndexWriter()->isClosed());
+  EXPECT_THROW(c.collection().getShard()->requireIndexWriter(), ReadOnlyError); // refused before the final commit
+  EXPECT_EQ("A", a->collections().catalog().find("c")->node);
+  startB();
+  auto view = b->attachCollection(CollectionId::of("c"), Collections::Role::READ_ONLY);
+  EXPECT_EQ(2, view->getReaderManager().getReader()->liveDocs()); // close committed the buffered doc
+  b->closeCollection(CollectionId::of("c"));
+  EXPECT_THROW(b->closeCollection(CollectionId::of("c")), CollectionNotFoundError);
+  auto writer = b->attachCollection(CollectionId::of("c"), Collections::Role::WRITER, true);
+  EXPECT_EQ("B", b->collections().catalog().find("c")->node);
+  EXPECT_EQ(2, writer->getReaderManager().getReader()->liveDocs());
+}
+
+TEST_F(CollectionOwnershipTest, reopenHealsAPlaceholderLeftByAFailedStartupOpen) {
+  startA();
+  { CollectionHelper c(*a, "c"); ASSERT_TRUE(c.index(flatdoc("id", "durable"), UpdateMessage::COMMIT).success); }
+  a.reset();
+  Signal::listen("collectionInitialized", [](void*, void*, void*) -> void* { throw std::runtime_error("injected transient read failure"); });
+  auto unlisten = scope_guard([] { Signal::unlisten("collectionInitialized"); });
+  startA();
+  Signal::unlisten("collectionInitialized");
+  auto id = CollectionId::of("c");
+  auto placeholder = a->collections().get(id);
+  ASSERT_FALSE(placeholder->getShard());
+  EXPECT_EQ("failed to load (see server log)", placeholder->getUnavailableReason());
+  auto reopened = a->reopenCollection(id);
+  EXPECT_NE(placeholder, reopened);
+  EXPECT_EQ(1, reopened->getReaderManager().getReader()->liveDocs());
+  CollectionHelper c(*a, "c");
+  EXPECT_TRUE(c.index(flatdoc("id", "after"), UpdateMessage::COMMIT).success);
+  EXPECT_THROW(a->reopenCollection(id), CollectionExistsError); // healthy now
+  EXPECT_THROW(a->reopenCollection("missing"), CollectionNotFoundError);
+}
+
+TEST_F(CollectionOwnershipTest, reopenKeepsAFailedReadOnlyViewReadOnly) {
+  startA();
+  { CollectionHelper c(*a, "c"); ASSERT_TRUE(c.index(flatdoc("id", "durable"), UpdateMessage::COMMIT).success); }
+  startB();
+  auto id = CollectionId::of("c");
+  auto view = b->attachCollection(id, Collections::Role::READ_ONLY);
+  view->fail("injected failure");
+  auto reopened = b->reopenCollection(id);
+  EXPECT_NE(view, reopened);
+  EXPECT_TRUE(reopened->getShard()->isReadOnly());
+  EXPECT_EQ(1, reopened->getReaderManager().getReader()->liveDocs());
+  EXPECT_EQ("A", b->collections().catalog().find("c")->node);
+}
+
+// Reopen owns the name: a detach or close that starts meanwhile fails fast. A
+// controller move that lands while it opens wins: the reopened writer is
+// closed again and the name answers "served by" the new owner.
+TEST_F(CollectionOwnershipTest, reopenRacingDetachAndAMoveRefusesTheMovedAssignment) {
+  startA();
+  CollectionHelper c(*a, "c");
+  ASSERT_TRUE(c.index(flatdoc("id", "durable"), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(c.index(flatdoc("id", "buffered")).success);
+  startB();
+  auto id = CollectionId::of("c");
+  a->collections().get(id)->fail("injected failure");
+  std::shared_ptr<IndexWriter> reopenedWriter;
+  bool raced = false;
+  Signal::listen("collectionInitialized", [&](void* value, void*, void*) -> void* {
+    auto& collection = *(Collection*)value;
+    if (raced || collection.getId().name != "c") return nullptr;
+    raced = true;
+    reopenedWriter = collection.getShard()->getIndexWriter();
+    EXPECT_THROW(a->detachCollection("c", "B"), CollectionUnavailableError);
+    EXPECT_THROW(a->closeCollection(id), CollectionUnavailableError);
+    EXPECT_THROW(a->reopenCollection(id), CollectionUnavailableError);
+    b->attachCollection("c", true);
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("collectionInitialized"); });
+  servedBy([&] { a->reopenCollection(id); }, "B");
+  ASSERT_TRUE(raced);
+  ASSERT_TRUE(reopenedWriter);
+  EXPECT_TRUE(reopenedWriter->isClosed());
+  servedBy([&] { a->getCollection("c"); }, "B");
+  EXPECT_EQ("B", b->collections().catalog().find("c")->node);
+  EXPECT_EQ(1, b->getCollection("c")->getReaderManager().getReader()->liveDocs()); // the buffered update was dropped
+}
+
+// Every path that ends a writer (demote, close, detach) leaves each update in
+// its final commit or refused whole: none is acknowledged and then dropped.
+TEST_F(CollectionOwnershipTest, updatesRacingDemoteAreInTheFinalCommitOrRefused) {
+  startA();
+  for (int iteration = 0; iteration < 15; iteration++) {
+    std::string name = "demote_" + std::to_string(iteration);
+    CollectionHelper c(*a, name);
+    auto acknowledged = raceUpdates(c, [&] { a->demoteCollection(CollectionId::of(name)); }, iteration);
+    EXPECT_EQ(acknowledged, c.collection().getReaderManager().getReader()->liveDocs()) << name;
+  }
+}
+
+TEST_F(CollectionOwnershipTest, updatesRacingCloseAreInTheFinalCommitOrRefused) {
+  startA();
+  for (int iteration = 0; iteration < 15; iteration++) {
+    std::string name = "close_" + std::to_string(iteration);
+    int64_t acknowledged = 0;
+    {
+      CollectionHelper c(*a, name);
+      acknowledged = raceUpdates(c, [&] { a->closeCollection(CollectionId::of(name)); }, iteration);
+    }
+    auto reopened = a->attachCollection(CollectionId::of(name));
+    EXPECT_EQ(acknowledged, reopened->getReaderManager().getReader()->liveDocs()) << name;
+  }
+}
+
+TEST_F(CollectionOwnershipTest, updatesRacingDetachAreInTheFinalCommitOrRefused) {
+  startA();
+  startB();
+  for (int iteration = 0; iteration < 15; iteration++) {
+    std::string name = "detach_" + std::to_string(iteration);
+    int64_t acknowledged = 0;
+    {
+      CollectionHelper c(*a, name);
+      acknowledged = raceUpdates(c, [&] { a->detachCollection(name, "B"); }, iteration);
+    }
+    auto attached = b->attachCollection(CollectionId::of(name));
+    EXPECT_EQ(acknowledged, attached->getReaderManager().getReader()->liveDocs()) << name;
+  }
+}
+
+// An NDJSON stream holds its writer: a demote between its batches ends the
+// stream at a batch boundary. Every batch it acknowledged is in the final
+// commit, and only whole batches are (a batch admitted before the demote but
+// not yet reported when the stream ended is in it too).
+TEST_F(CollectionOwnershipTest, streamRacingDemoteKeepsWhatItAcknowledged) {
+  auto settings = config("A");
+  settings.ingest.stream_batch_docs = 3;
+  a = std::make_unique<LuxirNode>(settings);
+  HttpServer server(*a, 2, 0);
+  server.start();
+  constexpr int docs = 600;
+  std::string body;
+  for (int d = 0; d < docs; d++) body += "{\"id\":\"" + std::to_string(d) + "\"}\n";
+  for (int iteration = 0; iteration < 10; iteration++) {
+    std::string name = "stream_" + std::to_string(iteration);
+    a->createCollection(name);
+    std::string response;
+    std::thread stream([&] {
+      response = httpRequest(server.getPort(), http::verb::post, "/collections/" + name + "/_update", body,
+                             "application/x-ndjson").body();
+    });
+    std::this_thread::sleep_for(std::chrono::microseconds(300 * (iteration % 6)));
+    a->demoteCollection(CollectionId::of(name));
+    stream.join();
+    int64_t acknowledged = docs;
+    if (auto at = response.find("docs_indexed_so_far="); at != std::string::npos) {
+      acknowledged = std::stoll(response.substr(at + std::string_view("docs_indexed_so_far=").size()));
+    } else {
+      EXPECT_EQ(std::string::npos, response.find("\"status\":\"error\"")) << response;
+    }
+    auto collection = a->getCollection(name);
+    int64_t live = collection->getReaderManager().getReader()->liveDocs();
+    EXPECT_LE(acknowledged, live) << name << ": " << response;
+    EXPECT_EQ(0, live % 3) << name << ": " << response;
+  }
+  server.shutdown();
+}
+
+TEST_F(CollectionOwnershipTest, stoppedAdmissionRefusesUpdatesAndSchemaChanges) {
+  startA();
+  CollectionHelper c(*a, "c");
+  auto writer = c.getIndexWriter();
+  writer->stopAdmission();
+  EXPECT_TRUE(writer->admissionStopped());
+  api::SchemaDef def;
+  EXPECT_THROW(c.collection().updateSchema(def, api::SchemaRequest_::Mode::SET), ReadOnlyError);
+  EXPECT_FALSE(c.index(flatdoc("id", "refused"), UpdateMessage::COMMIT).success);
+  writer->resumeAdmission();
+  EXPECT_TRUE(c.index(flatdoc("id", "admitted"), UpdateMessage::COMMIT).success);
+  EXPECT_EQ(1, c.collection().getReaderManager().getReader()->liveDocs());
 }

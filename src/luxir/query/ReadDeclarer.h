@@ -8,9 +8,9 @@
 #include <array>
 #include <bit>
 #include <iosfwd>
+#include <list>
 #include <map>
 #include <memory_resource>
-#include <unordered_map>
 #include <tuple>
 
 namespace luxir {
@@ -21,43 +21,52 @@ struct ReadConsumer {
   const Query& query;
   Query::PlanningContext& planning;
   QueryPruning::Membership& membership;
+  const ReadConsumer* parent; // Same planning space only.
+  SegmentUse use;
+  bool scored = false;
   std::pmr::vector<StreamUse> products;
 
   ReadConsumer(const Query& query, Query::PlanningContext& planning, QueryPruning::Membership& membership,
-               std::pmr::memory_resource* memory)
-      : query(query), planning(planning), membership(membership), products(memory) {}
+               const ReadConsumer* parent, std::pmr::memory_resource* memory)
+      : query(query), planning(planning), membership(membership), parent(parent),
+        use{&membership.mask, parent ? &parent->use : nullptr}, products(memory) {}
 };
 
-using ReadConsumers = std::pmr::unordered_map<const QueryPruning::Membership*, ReadConsumer>;
+using ReadConsumers = std::pmr::list<ReadConsumer>;
 
 class ReadDeclarer {
   bool complete = true;
   const Query::PlanningContext* rootPlanning = nullptr; // Identity of the mask's row space.
-  const Query* rootQuery = nullptr;
   QueryPruning::Membership* rootMembership = nullptr; // A nested root replaces the outer membership.
+  ReadConsumer* occurrence = nullptr; // Active declaration edge; unrelated roots start afresh.
   ReadConsumers consumers;
   bool guardProducts;
+  bool trackEdges;
 
 protected:
+  std::vector<Query::ReadEdge> declarationPath;
+  const SegmentUse* declaredUse() const noexcept { return occurrence ? &occurrence->use : nullptr; }
   virtual void record(Query::PlanningContext&, std::string_view,
                       std::optional<std::string_view>, uint8_t, SegmentSet);
   virtual bool suppresses(const Query&) const { return false; }
 
 public:
-  explicit ReadDeclarer(std::pmr::memory_resource* memory = nullptr)
-      : consumers(memory ? memory : std::pmr::get_default_resource()), guardProducts(memory != nullptr) {}
+  explicit ReadDeclarer(std::pmr::memory_resource* memory = nullptr, bool trackEdges = false)
+      : consumers(memory ? memory : std::pmr::get_default_resource()), guardProducts(memory != nullptr), trackEdges(trackEdges) {}
   virtual ~ReadDeclarer() = default;
   const ReadConsumers& guardedReads() const noexcept { return consumers; }
 
   virtual void root(const Query& query, Query::PlanningContext& planning,
             int32_t flags, float multiplier = 1.0f);
+  void independentRoot(const Query& query, Query::PlanningContext& planning, int32_t flags, Query::ReadEdge edge = {});
   void child(const Query& query, Query::PlanningContext& planning,
-             int32_t flags, float multiplier = 1.0f);
-  void independentChild(const Query& query, Query::PlanningContext& planning, int32_t flags);
+             int32_t flags, float multiplier = 1.0f, Query::ReadEdge edge = {});
+  void independentChild(const Query& query, Query::PlanningContext& planning, int32_t flags, Query::ReadEdge edge = {});
   void term(Query::PlanningContext& planning, std::string_view field,
             std::string_view term, uint8_t products);
+  // Field parts may be wanted in only some segments: `within` narrows the root's.
   void field(Query::PlanningContext& planning, std::string_view field,
-             uint8_t products = 0);
+             uint8_t products = 0, SegmentSet within = {});
   virtual void undeclared(const Query&) { complete = false; }
   // The op has no projection for any of its weights.
   virtual void undeclaredOwner() { complete = false; }
@@ -70,15 +79,19 @@ public:
 // Test bookkeeping is separate from the view's union of wanted products.
 // Each mode retains only the lookups declared by that root.
 class ReadVerification final : public ReadDeclarer {
+  friend struct VerifiedRead;
+  struct Declaration;
   // A root's identity includes the planning view, flags, and multiplier bits.
   using RootMode = std::tuple<const Query::PlanningContext*, const Query*, int32_t, uint32_t>;
-  using RootKey = std::pair<RootMode, uint64_t>;
+  // Independent roots also belong to the declaration that led to their edge.
+  using RootKey = std::tuple<RootMode, uint64_t, std::vector<Query::ReadEdge>, const Declaration*>;
 
 public:
   using Lookup = std::tuple<const Query::PlanningContext*, std::string_view,
                             std::optional<std::string_view>>;
   struct Demand : ReadDemand {
     bool lookedUp = false;
+    VerifiedRead binding;
 
     // For fixtures with independently known product needs, not the lookup oracle.
     int unusedProducts(uint8_t needed) const { return std::popcount((unsigned)(products & ~needed)); }
@@ -99,15 +112,21 @@ private:
   static thread_local ReadVerification* current;
   // Negative tests omit a single kind without changing its exemption status.
   static thread_local std::optional<QueryKind> suppressed;
+  static thread_local std::optional<size_t> suppressedIndex;
   ReadVerification* previous;
   // Per-mode lookups, separate from the shared cache's resident union.
-  std::map<RootKey, Demands> declarations;
+  struct Declaration {
+    Demands summary;
+    std::map<std::vector<Query::ReadEdge>, Demands> occurrences;
+  };
+  std::map<RootKey, Declaration> declarations;
   uint64_t activeOwner = 0;
   uint64_t nextOwner = 0;
   // The root mode currently being projected, if any.
-  Demands* recording = nullptr;
+  Declaration* recording = nullptr;
   // The root mode tested by the current weight build, if any.
-  Demands* reading = nullptr;
+  Declaration* reading = nullptr;
+  std::vector<Query::ReadEdge> readingPath;
   // The first unsupported ancestor of the current weight call.
   std::optional<QueryKind> exempt;
   // The innermost query making the current lookup.
@@ -120,6 +139,7 @@ private:
   uint64_t lookupsUnscoped = 0;
   // Focused fixtures can keep their counts out of the suite-wide report.
   bool aggregate;
+  bool widenPositions = false;
   uint64_t failures = 0;
 
   static RootMode mode(const Query& query, const Query::PlanningContext& planning,
@@ -129,7 +149,7 @@ private:
   [[noreturn]] void fail(std::string message);
   void record(Query::PlanningContext&, std::string_view,
               std::optional<std::string_view>, uint8_t, SegmentSet) override;
-  bool suppresses(const Query& query) const override { return suppressed == query.getKind(); }
+  bool suppresses(const Query& query) const override;
   void undeclared(const Query& query) override;
 
 public:
@@ -143,8 +163,12 @@ public:
 #endif
     return nullptr;
   }
-  static void suppressForTests(std::optional<QueryKind> kind) { suppressed = kind; }
+  static void suppressForTests(std::optional<QueryKind> kind, std::optional<size_t> index = {}) {
+    suppressed = kind;
+    suppressedIndex = index;
+  }
   static bool report(std::ostream& out);
+  void widenFirstOptionalPositionsForTests() noexcept { widenPositions = true; }
 
   void root(const Query& query, Query::PlanningContext& planning,
             int32_t flags, float multiplier = 1.0f) override;
@@ -161,31 +185,55 @@ public:
     ReadVerification& verification;
     uint64_t previousOwner;
     bool previousOpaque;
+    Declaration* previousRecording;
+    Declaration* previousReading;
+    std::vector<Query::ReadEdge> previousDeclarationPath;
+    std::vector<Query::ReadEdge> previousReadingPath;
   public:
     explicit OwnerScope(ReadVerification& verification)
         : verification(verification),
           previousOwner(std::exchange(verification.activeOwner, ++verification.nextOwner)),
-          previousOpaque(std::exchange(verification.opaqueOwner, false)) {}
+          previousOpaque(std::exchange(verification.opaqueOwner, false)),
+          previousRecording(std::exchange(verification.recording, nullptr)),
+          previousReading(std::exchange(verification.reading, nullptr)),
+          previousDeclarationPath(std::exchange(verification.declarationPath, {})),
+          previousReadingPath(std::exchange(verification.readingPath, {})) {}
     ~OwnerScope() {
       verification.activeOwner = previousOwner;
       verification.opaqueOwner = previousOpaque;
+      verification.recording = previousRecording;
+      verification.reading = previousReading;
+      verification.declarationPath = std::move(previousDeclarationPath);
+      verification.readingPath = std::move(previousReadingPath);
     }
   };
 
   // Independent roots exchange verification state, including inside another root.
   class RootScope {
     ReadVerification* verification;
-    Demands* previousReading = nullptr;
+    Declaration* previousReading = nullptr;
     std::optional<QueryKind> previousExempt;
+    std::vector<Query::ReadEdge> previousPath;
   public:
     RootScope(const Query& query, const Query::PlanningContext& planning,
               int32_t flags, float multiplier, bool empty);
     ~RootScope();
   };
 
+  class EdgeScope {
+    ReadVerification* verification;
+  public:
+    explicit EdgeScope(Query::ReadEdge edge) : verification(active()) {
+      if (verification) verification->readingPath.push_back(edge);
+    }
+    ~EdgeScope() {
+      if (verification) verification->readingPath.pop_back();
+    }
+  };
+
   Query::Weight* buildChild(Query& query, Query::Context& context, int32_t flags, float multiplier);
-  void check(const Query::PlanningContext& planning, std::string_view field,
-             std::optional<std::string_view> term, uint8_t products, SegmentSet segments);
+  const VerifiedRead* check(const Query::PlanningContext& planning, std::string_view field,
+                          std::optional<std::string_view> term, uint8_t products, SegmentSet segments);
 };
 
 } // namespace luxir

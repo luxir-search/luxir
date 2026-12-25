@@ -55,16 +55,8 @@ SourceSettings settings(double minLiveRatio = 0.5, uint64_t minFileBytes = 0, ui
 }
 
 // Explicit merged positions per input doc, -1 for a dropped one.
-struct DocMaps {
-  std::vector<std::vector<int32_t>> mapped;
-  std::vector<SourceDocMapping> maps;
-  operator SourceDocMap() const { return maps; }
-};
-
-DocMaps sequential(std::vector<std::vector<int32_t>> mapped) {
-  DocMaps result{std::move(mapped), {}};
-  for (const auto& input : result.mapped) result.maps.push_back({input, 0});
-  return result;
+SourceDocMap sequential(std::vector<std::vector<int32_t>> mapped) {
+  return [mapped = std::move(mapped)](size_t source, int32_t local) { return mapped.at(source).at(local); };
 }
 
 }  // namespace

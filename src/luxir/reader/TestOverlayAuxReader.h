@@ -22,8 +22,10 @@ namespace luxir {
 
 /// Cheap test-only overlay kind. It pins its file on first overlay use so
 /// lifecycle and retry tests can exercise the same path as vector overlays
-/// without requiring a vector field or FAISS training.
+/// without requiring a vector field or FAISS training. Its two kinds differ
+/// only in the policy their row of the overlay kind table gives them.
 class TestOverlayAuxReader : public AuxReader {
+  std::string kind;
   std::string name;
   std::shared_ptr<InputFile> file;
   ResourceReadScope reads = ResourceReadScope(ReadRole::PERSISTENT);
@@ -32,35 +34,39 @@ class TestOverlayAuxReader : public AuxReader {
 public:
   static constexpr std::string_view KIND = "test_overlay";
   static constexpr std::string_view NAME = "test.overlay";
+  // The same overlay under an advisory kind.
+  static constexpr std::string_view ADVISORY_KIND = "test_overlay_advisory";
+  static constexpr std::string_view ADVISORY_NAME = "test.overlay.advisory";
+  static constexpr std::string_view NAME_SPACE = "test";
+  static_assert(NAME.starts_with(NAME_SPACE) && NAME[NAME_SPACE.size()] == '.' && ADVISORY_NAME.starts_with(NAME));
 
   // Production gate: builds for this kind run only when a test enables them.
-  // Without this, any client commit naming "test.overlay" in
+  // Without this, any client commit naming a test overlay in
   // build_aux_indexes would write test overlay files into a real index.
   static inline bool enabledForTests = false;
-  // The policy readers open this kind under.
-  static inline OverlayPolicy policyForTests = OverlayPolicy::REQUIRED;
   // What the writer stores in the overlay's file; anything else is invalid.
   static constexpr std::string_view PAYLOAD = "luxir test overlay\n";
 
-  TestOverlayAuxReader(std::string name, uint64_t gen, uint64_t builtCoreGen,
+  TestOverlayAuxReader(std::string kind, std::string name, uint64_t gen, uint64_t builtCoreGen,
                        std::shared_ptr<InputFile> file)
-    : AuxReader(gen, builtCoreGen), name(std::move(name)), file(std::move(file)),
+    : AuxReader(gen, builtCoreGen), kind(std::move(kind)), name(std::move(name)), file(std::move(file)),
       bytes(reads.scope.pin(ReadPart::wholeFile(*this->file, PartKind::CONTROL).whole())) {}
 
-  std::string_view getKind() const override { return KIND; }
+  std::string_view getKind() const override { return kind; }
   std::string_view getName() const override { return name; }
   size_t size() const noexcept { return bytes.size(); }
 
   static std::shared_ptr<TestOverlayAuxReader> open(Directory& dir,
                                                     const luxir::api::AuxIndexInfo& info,
-                                                    bool missingFileOK) {
+                                                    bool missingFileOK, OpenOptions options = {.expectSynced = true}) {
     if (info.files.size() != 1) {
       throw std::runtime_error(std::format(
         "TestOverlayAuxReader: expected 1 file, got {} for overlay '{}'",
         info.files.size(), info.name));
     }
     std::string_view fname = info.files[0].name;
-    auto file = dir.openFile(fname, {.expectSynced = true, .size = info.files[0].size});
+    options.size = info.files[0].size;
+    auto file = dir.openFile(fname, options);
     if (file == nullptr) {
       if (missingFileOK) {
         LOG_TRACE("TestOverlayAuxReader::open: file {} missing for overlay '{}', will retry",
@@ -80,7 +86,7 @@ public:
                                                     const luxir::api::AuxIndexInfo& info,
                                                     std::string_view segment = {}) {
     auto reader = std::make_shared<TestOverlayAuxReader>(
-      std::string(info.name), info.gen, info.built_core_gen, std::move(file));
+      std::string(info.kind), std::string(info.name), info.gen, info.built_core_gen, std::move(file));
     if (std::string_view(reader->bytes) != PAYLOAD) {
       corruptSegment(segment, std::format("overlay '{}': unexpected payload", info.name));
     }

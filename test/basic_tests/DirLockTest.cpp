@@ -245,6 +245,22 @@ TEST(DirLockTest, publicationTempsBelongToOnlyOneNode) {
   EXPECT_EQ("root", files[0].name);
 }
 
+TEST(DirLockTest, dataFileTempsUseFactoryPrivateDirectory) {
+  TempDir tempDir;
+  FSDirFactory factory(tempDir.path(), false, FSDirFactory::Mode::SHARED, "A");
+  auto dir = factory.directory(StorageRoot::AUTHORITATIVE, "data");
+  auto file = dir->createFile("segment");
+  OutputStream out(file.get());
+  out.writeBytes("data");
+  out.close();
+  auto temps = tempDir.path() / "node/A/tmp";
+  EXPECT_EQ(std::filesystem::perms::owner_all, std::filesystem::status(temps).permissions());
+  EXPECT_FALSE(std::filesystem::is_empty(temps));
+  EXPECT_TRUE(std::filesystem::is_empty(tempDir.path() / "data"));
+  dir->finishFile(*file);
+  EXPECT_TRUE(std::filesystem::is_empty(temps));
+}
+
 TEST(DirLockTest, refusesTheEarlierCollectionsDirectory) {
   TempDir tempDir;
   std::filesystem::create_directories(tempDir.path() / "c" / "default" / "main");

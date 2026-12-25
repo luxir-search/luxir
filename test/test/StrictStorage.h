@@ -36,6 +36,7 @@ private:
   std::map<std::string, FileStats, std::less<>> files;
   std::function<void(std::string_view, ReadExtent, PartKind)> checkObserver;
   uint64_t checks = 0;
+  std::map<PartKind, uint64_t> checksByKind;
   std::atomic<uint64_t> injectedFailures{0};
 
 public:
@@ -46,8 +47,13 @@ public:
   };
   // Selected before creating test nodes; explicit reference fixtures are unaffected.
   static inline bool productionEngine = false;
-  explicit StrictStorageCounters(uint64_t chunkBytes = 64ULL << 10, double mergeAmplification = 1.25);
+  // Headroom is off by default: the oracle exercises exact pin entitlement and forced reclamation.
+  explicit StrictStorageCounters(uint64_t chunkBytes = 64ULL << 10, double mergeAmplification = 1.25,
+                                 bool headroom = false, std::shared_ptr<AllocationAccount> account = {},
+                                 std::shared_ptr<AllocationAccount> metadata = {});
   uint64_t sourceReads() const;
+  uint64_t sourceCalls() const;
+  uint64_t sourceBytes() const;
   ReadCounts readCounts() const;
   uint64_t discardUnpinned(); // Reference churn or a forced production eviction pass; returns bytes discarded.
   void observeRounds(std::function<void(std::span<const cache::CacheRead>)> observe);
@@ -56,6 +62,7 @@ public:
   std::shared_ptr<InputFile> image(std::shared_ptr<ReadSource> source);
   FileStats fileStats(std::string_view name) const;
   uint64_t totalChecks() const;
+  uint64_t checksOf(PartKind kind) const;
   void logSummary() const;
 
   // The next `count` scope checks throw

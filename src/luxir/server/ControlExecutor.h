@@ -39,19 +39,23 @@ public:
 private:
   mutable std::mutex mutex;
   std::condition_variable wake;
-  std::deque<std::move_only_function<void()>> tasks;
+  std::deque<std::move_only_function<void()>> tasks, priority;
   bool stopping = false;
   int width = 0;
+  int reserved = 0; // Workers that only run priority tasks.
   int live = 0;  // threads not yet exited
+  const char* prefix;
   std::atomic<uint64_t> busy{0};
   std::atomic<uint64_t> completed{0};
   std::vector<std::thread> threads;
 
-  void push(std::move_only_function<void()> run);
+  void push(std::move_only_function<void()> run, bool urgent);
   void runThread(int index);
 
 public:
-  explicit ControlExecutor(int n);  // threads, at least one
+  // At least one ordinary worker. Threads are named <prefix><index> (the prefix
+  // at most 10 characters, to fit the 15 a thread name allows).
+  explicit ControlExecutor(int n, int reserved = 0, const char* prefix = "luxir_ctl_");
   ~ControlExecutor() { stop(); }
   ControlExecutor(const ControlExecutor&) = delete;
   ControlExecutor& operator=(const ControlExecutor&) = delete;
@@ -60,7 +64,10 @@ public:
   // queued before or during stop() still run; enqueue once stop() has
   // drained the queue throws std::runtime_error.
   template <class F>
-  void enqueue(F&& f) { push(std::move_only_function<void()>(std::forward<F>(f))); }
+  void enqueue(F&& f) { push(std::move_only_function<void()>(std::forward<F>(f)), false); }
+
+  template <class F>
+  void enqueuePriority(F&& f) { push(std::move_only_function<void()>(std::forward<F>(f)), true); }
 
   // Runs every queued task, including ones they queue, then joins.
   void stop();

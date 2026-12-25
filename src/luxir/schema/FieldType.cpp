@@ -28,6 +28,12 @@ static void termSignatureProps(const FieldType& type, FieldType::SignatureProps&
 void TextFieldType::signatureProps(SignatureProps& out) const {
   FieldType::signatureProps(out);
   termSignatureProps(*this, out);
+  if (flags_ & INDEX_DOCS) {
+    out["index_options"] = hasPositions(flags_) ? "\"positions\"" : hasFreqs(flags_) ? "\"freqs\"" : "\"docs\"";
+    out["norms"] = hasNorms() ? "true" : "false";
+  }
+  out["offsets"] = offsets ? "true" : "false";
+  out["stored_phrases"] = storedPhrases ? "true" : "false";
   out["analyzer"] = analyzer_->canonical;
 }
 
@@ -43,6 +49,13 @@ void StrFieldType::signatureProps(SignatureProps& out) const {
   }
 }
 
+// A string field and a flattened one hold different terms, so the type
+// differs; depth_limit and ignore_above are ingest-time options.
+void FlattenedFieldType::signatureProps(SignatureProps& out) const {
+  StrFieldType::signatureProps(out);
+  out["type"] = "\"flattened\"";
+}
+
 void IdFieldType::signatureProps(SignatureProps& out) const {
   FieldType::signatureProps(out);
   termSignatureProps(*this, out);
@@ -51,6 +64,7 @@ void IdFieldType::signatureProps(SignatureProps& out) const {
 void DateFieldType::signatureProps(SignatureProps& out) const {
   FieldType::signatureProps(out);
   out["unit"] = "\"" + std::string(dateUnitName(unit)) + "\"";
+  if (local) out["type"] = "\"local_date\"";
 }
 
 void DecimalFieldType::signatureProps(SignatureProps& out) const {
@@ -70,7 +84,7 @@ void VectorFieldType::signatureProps(SignatureProps& out) const {
 
 std::string_view FieldType::typeName(Type type) {
   static constexpr std::string_view names[] = {
-    "none", "string", "text", "bin", "int", "float", "double", "id", "vector", "date", "geo_point", "boolean", "decimal", "ip", "nested", "interval"
+    "none", "string", "text", "bin", "int", "float", "double", "id", "vector", "date", "geo_point", "boolean", "decimal", "ip", "nested", "interval", "sparse_vector"
   };
   return (unsigned)type < std::size(names) ? names[(unsigned)type] : "unknown";
 }
@@ -91,7 +105,7 @@ uint32_t FieldType::capabilities() const {
 void FieldType::requireCapability(uint32_t required, std::string_view operation,
                                    std::string_view fieldName) const {
   if (!supports(required)) {
-    auto message = std::format("{} is not supported on {} field '{}'", operation, typeName(type_), fieldName);
+    auto message = std::format("{} is not supported on {} field '{}'", operation, typeLabel(), fieldName);
     auto remedy = capabilityRemedy(required);
     if (!remedy.empty()) message.append("; ").append(remedy);
     throw RequestError(message);
@@ -112,7 +126,7 @@ const char* FieldType::typeParametersError(Type type, uint32_t parameters) noexc
           : typeParametersError(element, parameters >> RangeFieldType::ELEMENT_PARAMETERS_SHIFT);
     }
     case NONE: case STRING: case TEXT: case BIN: case INT: case FLOAT:
-    case DOUBLE: case ID: case VECTOR: case GEO_POINT: case BOOLEAN: case IP:
+    case DOUBLE: case ID: case VECTOR: case GEO_POINT: case BOOLEAN: case IP: case SPARSE_VECTOR:
       return parameters == 0 ? nullptr : "unexpected parameters for persisted field type";
   }
   return "unknown persisted field type";

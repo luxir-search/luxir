@@ -34,9 +34,13 @@ message SearchRequest {
   // Index view freshness tolerance in milliseconds. 0 (the default) requires the
   // latest advertised commit: wait for an immediate commit's response, and a
   // freshness_ms=0 search is guaranteed to see it.
-  // A positive value lets the search reuse a reader up to this stale, avoiding
-  // reader churn under frequent commits. It is a tolerance, not a latency bound:
-  // there is no guaranteed time from ingest to visibility.
+  // Commits open their reader before the commit is advertised, so the current
+  // reader is normally the latest. A positive value lets the search keep a
+  // reader up to this stale when it lags (the collection was idle, or its open
+  // at commit failed) instead of reopening it or waiting for another search's
+  // reopen. A schema change always requires the new reader. It is a
+  // tolerance, not a latency bound: there is no guaranteed time from ingest to
+  // visibility.
   uint64 freshness_ms = 4;
 
   // Time zone for date math and date literals without an offset. Empty is UTC;
@@ -94,6 +98,7 @@ message SearchOp {
     FieldFacet field_facet = 8;
     RangeFacet range_facet = 9;
     QueryFacet query_facet = 10;
+    CompositeFacet composite_facet = 11;
     ExprOp expr_op = 15;
     PluginOp plugin = 16;           // an operation registered by a compiled-in plugin
   }
@@ -160,12 +165,19 @@ message Collapse {
   // Exhaustive group order by metrics in ops; missing/failed values last.
   // Ties use the best member under the list sort, then document order.
   repeated SortSpec sort = 6;
+  // In a nested child view (domain.to), adds each row's owner as a
+  // structural key component: "/" for the root document, ".." for the
+  // immediate parent, "../.." for its parent, and so on, as in domain.to. The
+  // owner must be a strict ancestor of the view. No field is named or
+  // decoded; field may then be empty.
+  string owner = 7;
 }
 
 // A document cap, applied before paging in the list's ordinary rank order.
 message Diversify {
   repeated string field = 1; // One field or an exact tuple, as in Collapse.
   Collapse.MissingPolicy missing = 3;
+  string owner = 4;          // "/", "..": cap child rows per owner row, as in Collapse.owner.
   oneof kind {
     int64 max_per_key = 2; // Positive cap; keeps each key's best documents.
   }
@@ -225,6 +237,43 @@ message TopDocs {
   optional float min_score = 14;
 
   map<string, SearchOp> ops = 15;  // sub-facets or search operations performed over docs that match this query.
+
+  // If present, return for each document the pseudo-field _matched_queries_
+  // naming the clauses of query and filter that the document matches.
+  MatchedQueries matched_queries = 16;
+
+  // Return snippets of stored text in the _highlight_ column.
+  Highlight highlight = 27;
+}
+
+// Which named clauses (Query.name) of a result list _matched_queries_ reports.
+// A list's names are its query and filters (a Fusion's: its enabled sources'
+// query and filters and its filters). Names are unique within a list, and
+// other lists may reuse them.
+message MatchedQueries {
+  // The names to report. Empty reports every name of the list. Each must
+  // name a clause of the list in the list's own view; a prohibited clause
+  // never matches.
+  repeated string names = 1;
+  // Report a map of name to that clause's own score instead of a list of
+  // names; both are ordered by name. A document matching none has no value.
+  bool scores = 2;
+}
+
+// Highlight matches in the stored text of returned documents.
+message Highlight {
+  enum Format {
+    TAGGED = 0;  // Strings with pre_tag and post_tag around matches.
+    PARTS = 1;   // Maps with value ordinal, start in Unicode code points, and alternating plain and matched text.
+  }
+  repeated string fields = 1;        // Empty selects the query's highlightable fields.
+  Query query = 2;                   // Query to highlight instead of the list's query.
+  optional int32 max_fragments = 3;  // Per field, default 3, maximum 100. Zero returns whole values.
+  optional int32 fragment_size = 4;  // Target characters per fragment, default 150, range 1 to 65536.
+  optional string pre_tag = 5;       // Default "<em>". TAGGED only.
+  optional string post_tag = 6;      // Default "</em>". TAGGED only.
+  optional bool escape_html = 7;     // Default true. TAGGED only.
+  Format format = 8;
 }
 
 // Hybrid-search fusion: run several source queries (each a full TopDocs spec)
@@ -241,6 +290,9 @@ message TopDocs {
 //
 // The fusion-level `filter` is ANDed with each source's own filters.
 message Fusion {
+  // Operations evaluated on each returned fused row, as TopDocs.row_ops.
+  // domain.replay may name a clause of any enabled source or of filter.
+  map<string, SearchOp> row_ops = 28;
   // Plugin result decorators, executed only for emitted rows.
   map<string, Val> decorate = 27;
   // Named source queries. At least one source is required.
@@ -292,6 +344,22 @@ message Fusion {
   // not executed and its documents do not enter the fused list, found, or the
   // ops domain.
   map<string, double> weights = 16;
+
+  // As TopDocs.matched_queries, over the names of every enabled source and
+  // of filter: a fused document lists the names it matches in any source.
+  // Per-source matched_queries is ignored.
+  MatchedQueries matched_queries = 18;
+
+  // Return each fused row's per-source evidence in the _fusion_sources_
+  // column: a map keyed by source name whose value is null when the source
+  // did not return the document, and otherwise a map of score (the source's
+  // raw score; null for a field-sorted source), normalized (linear: the
+  // normalized score; rrf: 1 / (k + rank), before the weight) and rank (the
+  // 1-based rank in the source's ranked list).
+  bool explain_sources = 29;
+
+  // As TopDocs.highlight, over the union of the enabled sources' queries.
+  Highlight highlight = 30;
 }
 
 // Reciprocal Rank Fusion: fused_score(d) = sum over sources s of
@@ -302,27 +370,125 @@ message RrfFusion {
   optional int32 k = 1;  // rank-smoothing constant, >= 0; unset selects 60
 }
 
-// Weighted linear fusion of normalized scores: fused_score(d) = sum over
-// sources s of weight_s * normalized_s(d), where weight_s comes from
-// Fusion.weights and sources without d contribute nothing. Each source's
-// scores are normalized over its ranked list after merging across segments.
+// Weighted linear fusion of normalized scores. Each source's scores are
+// normalized over its ranked list after merging across segments, then
+// combined per document by `combination`; the default, SUM, is
+// fused_score(d) = sum over sources s of weight_s * normalized_s(d), where
+// weight_s comes from Fusion.weights. `missing` sets what a source that did
+// not return d contributes (by default 0).
 // Sources must rank by relevance score: a source with a sort other than
 // score descending (optionally followed by _docid_ ascending) is rejected.
+//
+// normalization and its parameters apply to every source; per_source
+// replaces them for the named sources. In every normalization a NaN score
+// contributes 0 (the document stays a candidate) and statistics cover only
+// finite scores.
 message LinearFusion {
   enum Normalization {
     // (score - min) / (max - min) over the source's ranked list, so its best
     // document gets 1 and its worst gets 0. A list whose scores are all
     // equal (including a single document) normalizes every document to 1.
-    // NaN scores contribute 0 and are left out of min and max; +inf
-    // normalizes to 1 and -inf to 0.
+    // +inf normalizes to 1 and -inf to 0.
     MIN_MAX = 0;
+    // Raw scores, unchanged; +inf and -inf saturate to the largest finite
+    // float of their sign. For a transform of your own, put it in a rescore
+    // expression on the source.
+    NONE = 1;
+    // score / sqrt(sum of score^2). Signs are kept. A zero norm normalizes
+    // every document to 0; +inf normalizes to 1 and -inf to -1.
+    L2 = 2;
+    // score / sum of |score|. Signs are kept. A zero sum normalizes every
+    // document to 0; +inf normalizes to 1 and -inf to -1.
+    L1 = 3;
+    // score / max |score|. Signs are kept, so a list of negative scores maps
+    // into [-1, 0). A zero maximum normalizes every document to 0; +inf
+    // normalizes to 1 and -inf to -1.
+    MAX = 4;
+    // max(0, (score - mean) / stddev + 2), with the sample standard
+    // deviation (n - 1). The shift ranks a document the source did not
+    // return (which contributes 0) as two standard deviations below the
+    // mean rather than at it, so a returned document never ranks under a
+    // missing one, and results are non-negative. A list with fewer than two
+    // finite scores or a zero stddev normalizes every document to 2; +inf
+    // takes the list's highest result and -inf normalizes to 0.
+    Z_SCORE = 5;
+    // Distribution-based score fusion: min-max between mean - 3 * stddev and
+    // mean + 3 * stddev (sample stddev), clamped to [0, 1]. A list with fewer
+    // than two finite scores or a zero stddev normalizes every document to
+    // 0.5; +inf normalizes to 1 and -inf to 0.
+    DBSF = 6;
+    // (score - min) / (max - min) with the request's min and max, clamped to
+    // [0, 1]. Depends on no other document, so scores are stable across
+    // pages and source limits. +inf normalizes to 1 and -inf to 0.
+    FIXED = 7;
+    // 1 / (1 + exp(-(score - midpoint) / scale)). Depends on no other
+    // document. +inf normalizes to 1 and -inf to 0.
+    SIGMOID = 8;
+  }
+  // How each document's per-source values combine into its fused score.
+  // x_s is the normalized score of source s (or the missing value), w_s its
+  // weight, v_s = w_s * x_s, and the sums run over the counted sources: every
+  // source, or with missing SKIP only those that returned the document. n is
+  // the number of sources that returned the document.
+  enum Combination {
+    SUM = 0;             // sum of v_s (CombSUM)
+    MNZ = 1;             // sum of v_s times n (CombMNZ)
+    ANZ = 2;             // sum of v_s divided by n (CombANZ)
+    MAXIMUM = 3;         // largest v_s (CombMAX)
+    MINIMUM = 4;         // smallest v_s (CombMIN)
+    MEDIAN = 5;          // median v_s; the mean of the middle two for an even count (CombMED)
+    // sum of v_s / sum of w_s
+    ARITHMETIC_MEAN = 6;
+    // exp(sum of w_s * ln(x_s) / sum of w_s); 0 when any counted x_s <= 0
+    GEOMETRIC_MEAN = 7;
+    // sum of w_s / sum of (w_s / x_s); 0 when any counted x_s <= 0
+    HARMONIC_MEAN = 8;
+  }
+  // What a source that did not return a document contributes before
+  // combination.
+  enum Missing {
+    ZERO = 0;   // x_s = 0: the geometric and harmonic means are then 0
+    SKIP = 1;   // the source is left out of the document's combination
+    VALUE = 2;  // x_s = missing_value
   }
   Normalization normalization = 1;  // unset selects MIN_MAX
+  Combination combination = 7;      // unset selects SUM
+  Missing missing = 8;              // unset selects ZERO
+  // The VALUE contribution, required with VALUE and rejected otherwise:
+  // finite and within float range.
+  optional double missing_value = 9;
+  // FIXED bounds, both required with FIXED and rejected otherwise: finite,
+  // within float range, and max > min.
+  optional double min = 2;  // FIXED lower bound
+  optional double max = 3;  // FIXED upper bound
+  // SIGMOID parameters, rejected with other normalizations.
+  optional double scale = 4;     // SIGMOID: finite and > 0; unset selects 1
+  optional double midpoint = 5;  // SIGMOID: finite; unset selects 0
+  // Per-source normalization keyed by source name. An entry replaces the
+  // normalization and all of its parameters for that source; every key must
+  // name a source.
+  map<string, SourceNormalization> per_source = 6;
+}
+
+// One source's normalization in LinearFusion.per_source; the fields mean
+// what the LinearFusion fields of the same names mean.
+message SourceNormalization {
+  LinearFusion.Normalization normalization = 1;  // unset selects MIN_MAX
+  optional double min = 2;       // FIXED lower bound
+  optional double max = 3;       // FIXED upper bound
+  optional double scale = 4;     // SIGMOID: finite and > 0; unset selects 1
+  optional double midpoint = 5;  // SIGMOID: finite; unset selects 0
 }
 
 message SortSpec {
   string expr = 1;
   map<string, Val> vars = 2;
+
+  // Where documents without a sort value go: "_last" (the default) or
+  // "_first" under either direction, or a literal of the sort value's type
+  // (a number, a DATE string or epoch millis, or a string for STRING/ID
+  // fields) that such documents sort as.
+  Val missing = 3;
 
   enum SortDir {
     UNKNOWN = 0;
@@ -330,10 +496,25 @@ message SortSpec {
     DESC = 2;
   }
   SortDir dir = 10;
+
+  // Which value of a multi-valued field keys the sort. Unset picks min for
+  // ascending and max for descending. SUM, AVG, and MEDIAN require a numeric
+  // value; SUM also rejects DATE.
+  enum SortMode {
+    MODE_UNSET = 0;
+    MIN = 1;
+    MAX = 2;
+    SUM = 3;
+    AVG = 4;
+    MEDIAN = 5;
+  }
+  SortMode mode = 11;  // value picked from a multi-valued field; unset is min asc, max desc
 }
 
 message Query {
-  // A request-unique reference to this clause; does not affect query identity.
+  // A reference to this clause, unique within its result list (see
+  // MatchedQueries); does not affect query identity. matched_queries reports
+  // it per returned document, and a row operation's domain.replay uses it.
   optional string name = 28;
   // An unset kind selects all documents, same as `all`.
   oneof kind {
@@ -361,6 +542,9 @@ message Query {
     DisMaxQuery dis_max = 25;       // best query score plus tie times the other scores
     PluginQuery plugin = 26;        // a query type registered by a compiled-in plugin
     ToParentQuery to_parent = 27;   // reduces child matches onto their owners
+    SparseQuery sparse = 29;        // sparse dot-product query
+    RankFeatureQuery rank_feature = 30; // a function of one sparse_vector dimension
+    MatchPhrasePrefixQuery match_phrase_prefix = 31; // phrase whose last word is a prefix
   }
 }
 
@@ -472,6 +656,14 @@ message Match {
   // Mirrors BooleanQuery.min_match.
   int32 min_match = 4;
 
+  // Analyzes TEXT query input with this named analyzer (AnalyzerDef.name:
+  // "standard", "english", "whitespace", "keyword", or one a plugin
+  // provides) instead of the field's. Unset = the field's analyzer. An
+  // unknown name, or one set on a non-text field, is an error. With
+  // case_insensitive, simple Unicode case expansion starts from the tokens
+  // this analyzer emits, without further field analysis.
+  string analyzer = 6;
+
   // Match TEXT tokens and STRING/ID values regardless of simple Unicode case,
   // after query analysis/normalization. Indexed case variants score as one word,
   // with the query's exact case preferred slightly: frequency weight 1.0 for
@@ -482,6 +674,22 @@ message Match {
   // lowercase only). Numeric and DATE fields ignore it.
   bool case_insensitive = 10;
 
+  // Fuzzy matching: when set, each analyzed term (the single term of a string
+  // or id field) matches like a FuzzyQuery on that term, with
+  // FuzzyQuery.fuzziness syntax ("AUTO", "AUTO:3,6", "0", "1", "2").
+  // operator and min_match combine the fuzzy terms as usual. Numeric and date
+  // fields reject it.
+  optional string fuzziness = 5;
+
+  // FuzzyQuery.prefix_length for each term. Only with fuzziness.
+  optional int32 prefix_length = 7;
+  // FuzzyQuery.max_expansions for each term. Only with fuzziness.
+  optional int32 max_expansions = 8;
+  // FuzzyQuery.transpositions for each term. Only with fuzziness.
+  optional bool transpositions = 9;
+  // FuzzyQuery.rewrite for each term. Only with fuzziness.
+  optional FuzzyRewrite fuzzy_rewrite = 11;
+
   enum Operator {
     OPERATOR_UNSPECIFIED = 0;  // treated as OR
     OR = 1;                    // a doc matches if any analyzed term matches
@@ -490,7 +698,7 @@ message Match {
 }
 
 // One search field and its weight. TEXT weights scale term frequency and
-// length in COMBINED; all other weights multiply the field's score.
+// length in COMBINED multi_match; all other weights multiply the field's score.
 // JSON also accepts a bare field name or "name^weight" as shorthand.
 message WeightedField {
   string field = 1;
@@ -596,6 +804,49 @@ message AnyOfQuery {
 message PluginQuery {
   string name = 1;
   map<string, Val> params = 2;
+}
+
+// Dot product over a sparse_vector field. Supply either a nonempty query map
+// or nonempty parallel arrays. Weights are finite and nonnegative. Dimensions
+// must be unique, including dimensions with zero weight.
+message SparseQuery {
+  string field = 1; // The sparse_vector field to search.
+  map<string, float> query = 2; // Dimension names and their query weights.
+  repeated uint32 indices = 3; // Dimension ids, equivalent to their shortest decimal names.
+  repeated float values = 4; // Query weights in the same order as indices.
+}
+
+// Scores documents by a function of their weight in one sparse_vector
+// dimension, as Elasticsearch's rank_feature query. Matches the documents that
+// have the dimension. Scores are nonnegative and nondecreasing in the weight;
+// wrap the query in boost to scale it. Unset function selects saturation with
+// the default pivot.
+message RankFeatureQuery {
+  string field = 1;     // The sparse_vector field.
+  string dimension = 2; // The dimension's key; an integer id uses its shortest decimal text.
+  oneof function {
+    RankFeatureSaturation saturation = 3;
+    RankFeatureLog log = 4;
+    RankFeatureSigmoid sigmoid = 5;
+  }
+}
+
+// weight / (weight + pivot), in [0, 1).
+message RankFeatureSaturation {
+  // Finite and > 0. Unset selects the weight at the dimension's mean binary16
+  // code over the searched segments, roughly its geometric mean weight.
+  optional float pivot = 1;
+}
+
+// ln(scaling_factor + weight).
+message RankFeatureLog {
+  float scaling_factor = 1; // Finite and >= 1, so scores stay nonnegative.
+}
+
+// weight^exponent / (weight^exponent + pivot^exponent), in [0, 1).
+message RankFeatureSigmoid {
+  float pivot = 1;    // Finite and > 0.
+  float exponent = 2; // Finite and > 0; pivot^exponent must be finite and > 0.
 }
 
 // Matches documents whose field value falls in the given range.  All bounds
@@ -783,17 +1034,53 @@ message FuzzyQuery {
   string field = 1;
   string term = 2;
 
-  // Maximum edit distance, 0..2. Unset = AUTO by term length:
-  // 0 for <=2 bytes, 1 for <=5, else 2.
+  // Maximum edit distance, 0..2, counted in code points. Unset = AUTO by
+  // term length: 0 for <=2 code points, 1 for <=5, else 2.
   optional int32 max_edits = 3;
 
-  // Leading bytes that must match exactly. Unset = 1; 0 = no required prefix.
+  // Leading code points that must match exactly. Unset = 1; 0 = no required
+  // prefix.
   optional int32 prefix_length = 4;
 
   // Max term expansions, closest terms first. Unset/0 = default 50. A
   // positive value is honored as given, with no upper bound. Negative values
   // are rejected.
+  // Ignored by the CONSTANT_SCORE rewrite.
   int32 max_expansions = 5;
+
+  // Count an adjacent transposition ("ab" <-> "ba") as one edit (Damerau /
+  // optimal string alignment). Unset = true.
+  optional bool transpositions = 6;
+
+  // Elasticsearch-style fuzziness, instead of max_edits: "AUTO" (= AUTO:3,6),
+  // "AUTO:low,high" (0 edits below low code points, 1 below high, else 2), or
+  // "0", "1", "2". AUTO is case-insensitive. Setting both is an error.
+  optional string fuzziness = 7;
+
+  // How expanded terms become the query; see FuzzyRewrite.
+  FuzzyRewrite rewrite = 8;
+
+  // Top-terms rewrites: keep at most this many closest terms (Lucene
+  // top_terms_N). Unset/0 = max_expansions decides. Negative is rejected.
+  int32 rewrite_size = 9;
+}
+
+// How a fuzzy query turns its expanded terms into the query that runs. Edit
+// distance is counted in code points; terms are kept closest first.
+enum FuzzyRewrite {
+  // Disjunction of the closest terms, scored with one blended (max) document
+  // frequency so a rare misspelling does not outscore the common spelling;
+  // each term's score is scaled by its similarity.
+  TOP_TERMS_BLENDED_FREQS = 0;
+  // Disjunction of the closest terms, each scored with its own statistics
+  // and scaled by its similarity.
+  TOP_TERMS = 1;
+  // Disjunction of the closest terms, each contributing a constant of boost
+  // times its similarity.
+  TOP_TERMS_BOOST = 2;
+  // Every term within the distance, as one constant-score union: no closest-N
+  // selection (the operator's multi-term limits still apply).
+  CONSTANT_SCORE = 3;
 }
 
 message PhraseQuery {
@@ -810,6 +1097,27 @@ message PhraseQuery {
   // 2; this is not the number of words between terms. Zero is exact.
   int32 slop = 6;
   repeated int32 positions = 15; // optional positions of the terms
+
+  // Analyzes text or words with this named analyzer instead of the field's;
+  // the same names as Match.analyzer. Not valid with terms or terms_bin.
+  string analyzer = 7;
+}
+
+// A phrase whose last analyzed word is a prefix (search-as-you-type):
+// "quick bro" matches "quick brown" and "quick brother". The prefix expands
+// to the first max_expansions indexed terms in term order, and the phrase
+// matches with any of them in the last position. One analyzed word matches
+// documents containing any expansion.
+message MatchPhrasePrefixQuery {
+  string field = 1;
+  string text = 2;  // un-analyzed text; its last analyzed word is the prefix
+
+  // Same as PhraseQuery.slop. Must be nonnegative.
+  int32 slop = 3;
+
+  // Max terms the prefix expands to. Unset/0 = default 50. Negative values
+  // are rejected.
+  int32 max_expansions = 4;
 }
 
 // An expression in the Luxir query language, with strict syntax and precise
@@ -837,21 +1145,27 @@ message ExprQuery {
 // Forgiving end-user query for raw search-box input. Malformed query text
 // degrades to a valid query. Reported degradations appear in SearchResponse.warnings.
 //
-// Syntax: bare words (searched across `fields`), + (the NEXT clause is
-// required; needs a preceding clause to combine with, so a leading + is
-// inert), -word (must not; under the default OR this is its own
-// all-except-word clause - restrictive negation needs operator AND),
-// a | b (or), "a phrase", (grouping), trailing * (prefix), word~N (fuzzy;
-// bare ~ = auto edits), \ escapes the next character, and field:value /
-// field:"a phrase" fielded terms.  A colon token whose field name is not
-// queryable degrades to literal text against `fields`.
+// Syntax: bare words (searched across `fields`), +a (required, under the
+// default OR too: +a b needs a, and b adds to the score), -a (excluded from the
+// whole, under OR too: a -b needs a and not b; exclusions alone find everything
+// else), a | b (either one; it binds tighter than the space, so under AND
+// a | b c is (a or b) and c), "a phrase", (grouping), trailing * (prefix),
+// word~N (fuzzy; bare ~ = auto edits), \ makes the next character text, and
+// field:value / field:"a phrase" fielded terms.  field:(a b) searches a group
+// in the field, except for clauses in it with a field name of their own; a sign
+// before the name is for the whole group.  A colon token whose field name is not
+// queryable, or whose value the field cannot read, degrades to literal text
+// against `fields`.  A value in field:(...) that the field cannot read is
+// searched as if it stood outside that group.
 message SimpleQuery {
   string q = 1;  // the raw user input
 
-  // The fields unfielded (bare) terms search; scores sum across fields.
-  // Required and non-empty. Invalid request parameters can cause errors even
-  // though malformed q text is tolerated.
-  repeated string fields = 2;
+  // The fields unfielded (bare) terms search; scores sum across fields, each
+  // multiplied by its field's weight. A field typed as field:value has weight
+  // 1. Duplicate physical targets keep the first place and the largest weight.
+  // Required and non-empty, without patterns. Invalid request parameters can
+  // cause errors even though malformed q text is tolerated.
+  repeated WeightedField fields = 2;
 
   // How adjacent clauses combine.  Unset = OR (any clause may match).
   Match.Operator operator = 3;
@@ -862,13 +1176,60 @@ message SimpleQuery {
   // AND operator).
   int32 min_match = 4;
 
-  // Narrows which field names the field:value syntax may reach.  Empty =
-  // every queryable schema field.  It can only narrow that set - listing a
-  // name the schema cannot query does not make it work.  A field: token
-  // outside the allowed set is literal text, never an error.
-  repeated string allowed_fields = 5;
+  // The names that name:value syntax may use. Empty = none: every other name is
+  // literal text, never an error.
+  //
+  // An entry without fields stands for the schema's field with that name, typed
+  // as it is written here. The name can be a pattern, in which '*' matches any
+  // characters: "*" is every queryable field, "*_attr" those with that ending.
+  // As in other field patterns, names that begin with '_' and __self are left
+  // out, and variants need a pattern with "__". The typed name is compared with
+  // the pattern and then looked up, so the field need not exist yet. A
+  // flattened field includes its key paths, and a key path only itself. A name
+  // that the schema cannot query is no error and stays text when it is typed.
+  //
+  // An entry with fields is a name of the request's own. It can be typed in
+  // capital or small ASCII letters, and two must not differ only in that. It must
+  // not be empty, start with '+', '-' or '|', or contain a space, '*', ':', '"',
+  // '(', ')' or '\'. Its fields are checked with the request, whether q uses it
+  // or not.
+  //
+  // For a name with several entries, one of the request's own comes first, then
+  // the name itself, then the longest pattern, and of equally long ones the first
+  // in byte order.
+  //
+  // In JSON a list of names is short for entries without settings:
+  // ["title_t", "*_attr"] is {"title_t": {}, "*_attr": {}}. An expression takes
+  // only such a list.
+  map<string, Qualifier> qualifiers = 5;
+
+  // Analyzes clauses on TEXT fields with this named analyzer instead of
+  // each field's; the same names as Match.analyzer. Clauses on other field
+  // types are unaffected. Prefix and fuzzy terms keep the field's
+  // normalization.
+  string analyzer = 6;
 }
 
+// What a name typed as name:value in a SimpleQuery searches: free text, or with
+// filter an exact value. name:(a b) is a group of such values, name:a and name:b,
+// and name:* finds documents with a value in any of the fields.
+message Qualifier {
+  // Unset = the schema's field with the typed name. Without filter the unfielded
+  // terms' rules for SimpleQuery.fields hold here too. With it a field can be of
+  // any type that matches a value, and has no weight.
+  repeated WeightedField fields = 1;
+
+  // The value is an exact one, in any of the fields; in a text field, all of its
+  // terms, or their phrase when the value is quoted and the field can match
+  // phrases. It goes into the filter list of its clause level, so it always
+  // restricts that level, whatever the operator, and never scores. So does a
+  // group of only filters and exclusions. Alternatives that are all filters
+  // (year:1965 | year:1966) are one filter; beside any other alternative it is
+  // an ordinary one that adds no score. A filter has no vote of its own in
+  // min_match, but it can give the vote of such alternatives, which are together
+  // one clause. A value that none of the fields can read is literal text.
+  bool filter = 2;
+}
 
 // How facet selections filter the enclosing TopDocs results and its
 // sub-operations. Nonempty selected is supported only on facets directly in
@@ -888,6 +1249,9 @@ enum SelectionMode {
 // it is not the same as adding a filter to the search. Terms are tested as
 // indexed: prefix, regex, include, and exclude values are normalized the way
 // the field normalizes query text, and ID fields use them verbatim.
+// INT/DATE/FLOAT/DOUBLE fields accept only include and exclude. include and
+// exclude take a scalar or an array, coerced as FieldFacet.selected values (a
+// number for a numeric field, a date string or number for a DATE field).
 message TermFilter {
   // Keeps terms starting with this prefix. Empty = unset.
   string prefix = 1;
@@ -899,12 +1263,12 @@ message TermFilter {
   // Drops terms matching this regular expression in full. Empty = unset.
   string exclude_regex = 3;
 
-  // Keeps only these exact terms. An empty list is unset, so it cannot be used
-  // to match nothing.
-  repeated string include = 4;
+  // Keeps only these exact values. An empty array is unset, so it cannot be
+  // used to match nothing. Null is an error.
+  Val include = 4;
 
-  // Drops these exact terms.
-  repeated string exclude = 5;
+  // Drops these exact values. Null is an error.
+  Val exclude = 5;
 
   // Keeps terms whose stable hash (64-bit FNV-1a of the indexed term bytes)
   // modulo num_partitions equals partition, so num_partitions requests with
@@ -916,7 +1280,7 @@ message TermFilter {
 
 // Buckets of distinct field values, using the field's value binding.
 // STRING/ID, INT/DATE/FLOAT/DOUBLE, and TEXT support counts, limits, mincount,
-// missing, selections, sub-operations, and metric sorts. Distinct counts are
+// missing, selections, sub-operations, and sorts. Distinct counts are
 // supported except on TEXT; metric sorts with distinct counts are unsupported.
 message FieldFacet {
   enum CountUnit {
@@ -935,8 +1299,12 @@ message FieldFacet {
   optional int64 mincount = 3;
   bool missing = 4; // Return the count without a value, in the chosen count unit.
 
-  // One metric sub-operation name. Unset sorts by count
-  // descending, then bucket value ascending.
+  // Order of the ordinary buckets. Each key's expr is `count` (the bucket
+  // count), `val` (the bucket value), or the name of a metric sub-operation;
+  // dir DESC sorts descending, otherwise ascending. Later keys break ties, and
+  // the bucket value ascending breaks any tie left. A key may appear once.
+  // Unset sorts by count descending, then bucket value ascending. Strings
+  // order by indexed bytes; numbers, dates, and booleans by value.
   repeated SortSpec sort = 5;
   map<string, SearchOp> ops = 6;  // sub-facets or search operations performed per bucket
 
@@ -960,6 +1328,66 @@ message FieldFacet {
   // without a value, and selected buckets are returned whether or not they
   // pass the filter.
   TermFilter term_filter = 11;
+
+  // Starts the ordinary page after this bucket value, for paging in value
+  // order: requires sort to begin with `val`, and keeps only values after it
+  // in that key's direction. Pass the previous page's FacetResult.next_after.
+  // Coerced as a selected value, except on a TEXT field, where it is an
+  // indexed term taken as given (no analysis). The value need not exist.
+  Val after = 12;
+
+  // Return FacetResult.sum_other_counts.
+  bool sum_other_counts = 13;
+}
+
+// Buckets of value tuples, one key per source, for paging through every
+// combination in key order. bucket_ids holds one array per bucket, the keys
+// in source order. Buckets order by the first source, then the next, each in
+// its own direction.
+message CompositeFacet {
+  repeated CompositeSource sources = 1; // required, nonempty
+  // Maximum buckets. Unset = 5; 0 = none; -1 = all.
+  optional sint64 limit = 2;
+  // Minimum bucket count; must be positive. Unset = 1, which keeps only the
+  // page in memory; a larger value counts every tuple after `after` first.
+  optional int64 mincount = 3;
+  // Starts the page after this tuple: an array with one value per source,
+  // null for a missing key, such as the previous page's
+  // FacetResult.next_after.arr.v. The tuple need not exist. An empty
+  // array starts at the first page.
+  repeated Val after = 4;
+  map<string, SearchOp> ops = 5; // sub-operations performed per bucket
+  // A composite facet counts documents. Where facets inherit a group
+  // measure (under a collapsed list, or below a facet counting groups or
+  // distinct keys), unset is an error and DOCS must be explicit. GROUPS is
+  // not supported.
+  optional FieldFacet.CountUnit count_unit = 6;
+}
+
+// One key of a composite facet's tuple. The field must be single-valued
+// with a column, as a collapse key.
+message CompositeSource {
+  string field = 1;  // the key's field
+  SortSpec.SortDir order = 2;  // DESC sorts this key descending; otherwise ascending
+  // Documents without a value get a null key, ordered first ascending and
+  // last descending. Otherwise they are left out of every bucket.
+  bool missing_bucket = 3;
+  // Set: histogram buckets over an INT, DATE, FLOAT, or DOUBLE field, on the
+  // grid of a RangeFacet with DATA bounds. The key of a value is the lower
+  // bound of the bucket holding it, in the field's encoding (a FLOAT key is a
+  // float). A value with no bucket (NaN, infinity, or one whose bucket would
+  // start outside the field's range) is left out of every tuple, even with
+  // missing_bucket.
+  oneof gap_kind {
+    Val gap = 4; // positive fixed width in field units; integer field units for DATE
+    CalendarGap calendar_gap = 5; // civil gap for DATE fields only
+  }
+  // Fixed gaps only. Fences are origin + k * gap; for DATE, origin is a
+  // wall-clock phase in the zone, as RangeFacet.origin. Default 0.
+  Val origin = 6;
+  // Empty inherits SearchRequest.time_zone; DATE histograms only; LOCAL_DATE
+  // ignores it.
+  string time_zone = 7;
 }
 
 message CalendarGap {
@@ -997,7 +1425,7 @@ message RangeFacet {
   optional int64 mincount = 5; // minimum bucket count; unset = 0; must be >= 0
   bool missing = 6; // Return the count without a value, in the chosen count unit.
   map<string, SearchOp> ops = 8;  // sub-facets or search operations performed per bucket
-  string time_zone = 9; // empty inherits SearchRequest.time_zone; DATE fields only
+  string time_zone = 9; // empty inherits SearchRequest.time_zone; DATE fields only; LOCAL_DATE ignores it
 
   // Scalar or array naming generated bucket lower bounds. Selected buckets
   // are returned even below mincount. Null, nongenerated bounds, and duplicate
@@ -1057,8 +1485,9 @@ message QueryFacet {
 // scope; child membership can differ from the parent's counted window.
 // Not supported directly in Fusion.ops.
 message Domain {
-  // In row_ops, select this named clause's matching descendant rows.
-  optional string from_match = 7;
+  // In row_ops, replay this named clause of the list over the row's
+  // descendant rows: its matching rows, and a kNN clause's exact ranking.
+  optional string replay = 7;
   // Relative descendant path, .. steps to ancestors, or / for root documents.
   optional string to = 6;
   // If present, replaces the incoming domain with this query's matches
@@ -1079,7 +1508,7 @@ message Domain {
 // A nonfatal degradation reported by the query parser or engine. Documented
 // defaults, ignored parameters, and clamps need not produce warnings.
 message Warning {
-  string code = 1;     // stable machine key, e.g. "fuzzy_clamped", "field_narrowed"
+  string code = 1;     // stable machine key, e.g. "fuzzy_clamped", "depth_clamped"
   string message = 2;  // human-readable detail
 }
 
@@ -1104,6 +1533,10 @@ message Error {
   Kind kind = 1;
   string code = 2;
   string message = 3;
+  // Named values a caller acts on, part of the contract like code (for
+  // example the node a refused update should be sent to). Absent for most
+  // errors. HTTP renders them as the error's "fields" object.
+  map<string, string> fields = 4;
 }
 
 // Execution details for instrumented operations. STRING/ID field facets
@@ -1115,6 +1548,22 @@ message ExecutionProfile {
   uint64 pinned_bytes = 4; // Charged eviction entitlement; zero on a headroom-only request.
   uint64 pinned_peak_bytes = 5;
   string pin_protection = 6; // none, headroom, recorded or mixed; pinned bytes are charged entitlement.
+  // Cached reads the whole request waited for, from all of its threads and streamed batches:
+  // ranges its read scopes did not already protect, read in rounds through the cache. Zero on
+  // RAM and mmap storage, whose views cost nothing. A range still resident in the cache counts,
+  // as does one that joins another request's fill; reads into shared reader state do not.
+  uint64 read_rounds = 7; // Rounds submitted with at least one such range.
+  uint64 read_ranges = 8;
+  uint64 read_bytes = 9; // The ranges' lengths, before chunk rounding.
+  // What the store's sources did for the reads this request started, as of its
+  // reply: preads or object GETs sent, retries included, and the bytes they
+  // returned. Chunk rounding and merging make these differ from the ranges. A
+  // fill another request started counts there, and a warm search sends none.
+  // Zero on RAM and mmap storage. Like read_*, they leave out reads into shared
+  // reader state and the stored field and IVF list reads, which run in their own
+  // read scopes.
+  uint64 source_requests = 10;
+  uint64 source_bytes = 11;
 }
 
 message ExecutionProfileOp {
@@ -1232,6 +1681,16 @@ message FacetResult {
   optional int64 missing = 4; // the number of documents that do not have this field
   map<string, Val> ops = 22;  // sub-operation results performed per bucket, like a sub-facet or statistics.
   int64 offset = 6;
+  // With FieldFacet.sum_other_counts: the summed counts of the values that could be
+  // ordinary buckets (passing term_filter and after, at any count) but are not
+  // on the ordinary page. Selected buckets appended after the page count here.
+  optional int64 sum_other_counts = 7;
+  // When FieldFacet.sort begins with `val`: the last ordinary bucket's value
+  // as in bucket_ids, to pass as the next page's FieldFacet.after. Selected
+  // buckets appended after the page do not count. A CompositeFacet always sets
+  // its last tuple, for CompositeFacet.after. Unset when the ordinary page is
+  // empty, which ends the walk.
+  Val next_after = 8;
 }
 
 //
@@ -1269,11 +1728,25 @@ message CommitParams {
   // positive.
   uint32 max_segments = 4;
 
+  // With max_segments: merge only within the collection's merge caps
+  // (max_merged_segment_bytes, max_merged_segment_docs) and the merge
+  // working-set limit, through a sequence of merges that pack segId-adjacent
+  // segments first-fit. A segment over half of either cap is left as it is.
+  // The merging stops at max_segments or when no further merge fits the caps,
+  // so the response may report more than max_segments segments; max_segments
+  // 1 asks for as few segments as the caps allow. false (default) merges the
+  // smallest segments into one regardless of the caps.
+  bool respect_merge_caps = 9;
+
   // Forces an immediate commit. All captures
   // live followers at commit completion; members that go non-live stop counting.
   ReplicaRequirement wait_for_replicas = 5;
   // Visibility wait deadline. Absent defaults to 30000; timeout never undoes commit.
   optional uint64 wait_for_replicas_timeout_ms = 6;
+  // Forces an immediate commit and waits for its incarnation to be visible in the bucket.
+  bool wait_for_bucket = 7;
+  // Absent defaults to 30000. Zero checks existing proof without requesting publication.
+  optional uint64 wait_for_bucket_timeout_ms = 8;
 }
 
 // Exactly one requirement is required, including an explicit count of zero.
@@ -1297,12 +1770,25 @@ message ReplicaResult {
   optional Outcome outcome = 3; // independent of local commit success
 }
 
+message BucketResult {
+  enum Outcome {
+    SATISFIED = 0;
+    TIMED_OUT = 1;
+    CANCELLED = 2;
+  }
+  // Latest generation proven visible for the incarnation, if any.
+  optional uint64 generation = 1;
+  optional Outcome outcome = 2; // independent of local commit success
+  string reason = 3; // on cancellation: removed, stopped, on hold, or shutting down
+}
+
 message CollectionCommit {
   // Durable snapshot identity, retained even if the replica wait fails.
   string commit = 1;
   ReplicaResult replicas = 2;
   // Local commit failure for this collection.
   Error error = 3;
+  BucketResult bucket = 4;
 }
 
 // Index or delete documents, with an optional commit.
@@ -1321,10 +1807,8 @@ message UpdateRequest {
   // is a no-op.
   repeated string delete_ids = 6;
 
-  // Skip overwrite/dedupe for faster indexing when incoming IDs are known to be
-  // unique and do not already exist in the collection.
-  // Default (false) overwrites any existing document with the same ID.
-  bool allow_dups = 7;
+  reserved 7;  // allow_dups, removed: a document with an id always replaces the
+               // live document with that id
 
   // If true, all documents in this request must be successfully indexed or none will be.
   // Processing stops at the first failing document: documents already indexed by this
@@ -1357,6 +1841,51 @@ message UpdateRequest {
   // the same path syntax. Ignored by a collection that does not store sources.
   repeated string source_includes = 13;
   repeated string source_excludes = 14;
+
+  // A writer precondition, opaque to the engine, that a storage plugin checks
+  // before the request is admitted: for example the writer generation
+  // (epoch) the caller expects this node to hold for the collection. Empty:
+  // none. A plugin that recognizes the value refuses the request when it does
+  // not hold (FAILED_PRECONDITION, with a code of the plugin's), so nothing of
+  // it (documents, deletes, commit) is applied; a value no plugin on the node
+  // checks is refused too (writer_precondition_unchecked). A commit carrying
+  // it runs only on the writer the caller expects, never on a later writer of
+  // the collection (the same node after a restart) that did not see the
+  // caller's earlier updates.
+  string writer_precondition = 16;
+}
+
+// Fetch documents by id. Runs as a search with one top_docs op, "docs", whose
+// query is an any_of term lookup on the id field, so it sees what searches
+// see (documents become visible when committed) and returns the search
+// response shape. Documents come back in index order; an id with no live
+// document is absent from the results.
+message GetRequest {
+  // Optional opaque identifier, echoed in the response for correlation.
+  string request_id = 1;
+  string collection = 2; // empty selects the default collection, "main"
+  // Ids to fetch, in their indexed form (a numeric id as its canonical string,
+  // "123"). At least one.
+  repeated string ids = 3;
+  // Returned fields, as TopDocs.fields; empty returns the default set, and a
+  // list without "id" gains it.
+  repeated string fields = 4;
+  // As SearchRequest.min_commit and min_commit_timeout_ms: wait until the
+  // collection has published this commit token (from an UpdateResponse).
+  string min_commit = 5;
+  optional uint64 min_commit_timeout_ms = 6;
+}
+
+// Delete documents by id: an update with only delete_ids.
+message DeleteRequest {
+  // Optional opaque identifier, echoed in the response for correlation.
+  string request_id = 1;
+  string collection = 2; // empty selects the default collection, "main"
+  // Ids to delete, in their indexed form. Deleting an id with no document is a
+  // no-op. At least one.
+  repeated string ids = 3;
+  // Commit parameters.  If present, this request will commit.
+  CommitParams commit = 4;
 }
 
 // The response to an update request.  In streaming mode the server sends exactly one
@@ -1365,8 +1894,14 @@ message UpdateResponse {
   // This is the request_id from the UpdateRequest, if it was set.
   string request_id = 1;
 
-  // The update version assigned to the update request.
+  // The update version assigned to the update request. Versions restart from the
+  // durable version when a writer opens, so a version names an update only
+  // together with writer_epoch.
   uint64 update_version = 2;
+  // The epoch of the writer that assigned update_version; with it, the token a
+  // client compares against IndexStats.writer_epoch and durable_update_version.
+  // Zero when the request was refused before a version was assigned.
+  uint64 writer_epoch = 13;
 
   enum Status {
     UNKNOWN = 0;          // the default
@@ -1383,14 +1918,17 @@ message UpdateResponse {
 
   // ids of documents that were successfully indexed, if return_ids was set to true in the
   // request.  In request order; failed documents are omitted (align against docs by
-  // skipping errors[].index).  A successfully indexed doc without a string/bytes id
-  // contributes an empty string.  Only meaningful when status is OK or PARTIAL; on a
-  // request-level ERROR the listed documents may have been rolled back.
+  // skipping errors[].index).  Numbers are in their canonical string form, and a document
+  // indexed without an id in a collection with SchemaDef.id_mode GENERATE reports its
+  // generated id.  A document indexed without an id (id_mode ALLOW_MISSING) contributes
+  // an empty string.  An id over 255 bytes is reported as given; it is indexed and
+  // returned by searches in its long_terms form unless the id field is stored.  Only meaningful when status is
+  // OK or PARTIAL; on a request-level ERROR the listed documents may have been rolled back.
   repeated string ids = 4;
 
   message DocError {
-    // the id of the failed document as given in the request (empty if absent or not a
-    // string/bytes value)
+    // the id of the failed document as given in the request, numbers in their canonical
+    // string form (empty if absent, null, or not a scalar)
     string id = 1;
 
     // position of the failed document within the request's document list
@@ -1424,6 +1962,7 @@ message UpdateResponse {
   // commit and replica wait. Excludes serializing, queueing, and sending the
   // response. HTTP NDJSON stream acknowledgments do not carry this field.
   uint64 took_us = 11;
+  BucketResult bucket = 12;
 }
 
 
@@ -1596,12 +2135,16 @@ message CreateCollectionRequest {
   // collection, since none serves the new one yet.
   ReplicaRequirement wait_for_replicas = 4;
   optional uint64 wait_for_replicas_timeout_ms = 5; // absent = 30000
+  // As CommitParams.wait_for_bucket.
+  bool wait_for_bucket = 6;
+  optional uint64 wait_for_bucket_timeout_ms = 7; // absent = 30000
 }
 
 message CreateCollectionResponse {
   string commit = 2; // exact snapshot published by creation
   string name = 1;
   ReplicaResult replicas = 3;
+  BucketResult bucket = 4;
 }
 
 message DeleteCollectionRequest {
@@ -1625,6 +2168,32 @@ message SwapCollectionsRequest {
   string tenant = 3;
 }
 message SwapCollectionsResponse { string a = 1; string b = 2; }
+
+// Divides a collection's committed documents among new collections of its
+// tenant. The source commits first and is not changed; updates it accepts
+// later are in no part. Segment files are linked rather than copied, so a part
+// has the source's schema and update versions. Either every part is created or
+// none is.
+message SplitCollectionRequest {
+  string from = 1;
+  repeated string to = 2; // part names, each free; or
+  uint32 parts = 3;       // with no `to`: this many parts named <from>_0, <from>_1, ...
+  string tenant = 4;
+  // Empty: each part receives whole segments, balanced by live documents.
+  // Otherwise the id or a string field: a document goes to part
+  // xxh3_64(value, seed 1) % parts, by its least value if it has several, and
+  // to the first part if it has none. Route later updates the same way.
+  string key = 5;
+}
+message SplitCollectionPart {
+  string name = 1;
+  uint64 docs = 2;     // live documents
+  uint32 segments = 3;
+}
+message SplitCollectionResponse {
+  string from = 1;
+  repeated SplitCollectionPart parts = 2;
+}
 
 // Names of every collection of one tenant, sorted. HTTP-only: GET or POST
 // /collections/_list (also GET /collections) for the caller's tenant, or
@@ -1667,6 +2236,88 @@ message StatsRequest {
   // statistics from procfs (Linux only), which node_exporter also reports.
   // Inside a container most of them describe the host, not the container.
   bool host = 8;
+  // Add per-field storage accounting (IndexStats.field_bytes) for the
+  // segments of the current search snapshot. Reads every segment's field
+  // records; reads no data. Implies `files`
+  // (ANN overlay files are charged to their fields).
+  bool field_bytes = 14;
+  // Add per-segment column zone statistics (SegmentStats.columns); implies
+  // segments. Reads the index (block descriptors and zones) of every INT and
+  // DATE column in the current search snapshot, so it costs O(blocks) per
+  // column but reads no values.
+  bool columns = 15;
+}
+
+message BucketSyncStatus {
+  uint64 local_generation = 1;
+  uint64 bucket_generation = 2;
+  uint64 bytes_pending = 3;
+  optional double seconds_since_in_sync = 4;
+  string state = 5;
+  string last_error = 6;
+}
+
+// Removal of superseded files and deleted collections from the bucket, since start.
+message BucketCleanupStatus {
+  uint64 keys_removed = 1;
+  uint64 bytes_removed = 2;
+  string last_error = 3; // kept after a later success
+}
+
+// Node-wide input staging on a direct bucket writer.
+message ObjectMergeStageStats {
+  uint64 limit_bytes = 1;
+  uint64 reserved_bytes = 2;
+  uint64 peak_reserved_bytes = 3;
+  uint64 staged = 4;
+  uint64 fallback_limit = 5;
+  uint64 fallback_busy = 6;
+  uint64 fallback_space = 7;
+  uint64 fallback_ram = 8;
+  uint64 failures = 9;
+  uint64 ranges = 10;
+  uint64 read_bytes = 11;
+  uint64 files = 12;
+  uint64 mismatches = 13;
+  uint64 busy_deferrals = 14;
+  uint64 cleanup_errors = 15;
+}
+
+// Node-wide S3 client counters and credential gauges.
+message S3ClientStats {
+  // storage or bucket_sync
+  string role = 1;
+  // Logical S3 submissions including those rejected at submit. Excludes provider HTTP.
+  uint64 requests = 2;
+  // Transfer starts including failed connects. Curl internal replays count once.
+  uint64 attempts = 3;
+  // Extra starts, including throttling and authentication retries.
+  uint64 retries = 4;
+  // Delays scheduled, even if cancelled.
+  uint64 backoffs = 5;
+  // Multipart initiations that may have applied. Actual orphan count is unknown.
+  uint64 ambiguous_begins = 6;
+  // Recognized throttle replies including those past the retry deadline.
+  uint64 throttles = 7;
+  // Completed provider rounds including successful open.
+  uint64 credential_fetches = 8;
+  // Rounds with a fetch error or refused reply.
+  uint64 credential_failures = 9;
+  // Repeated keys and expiry, or repeated withdrawn keys regardless of expiry.
+  uint64 credential_unchanged = 10;
+  // Requests currently waiting for credentials.
+  uint64 credential_waiters = 11;
+  // Whole seconds to the earlier clock's signing cutoff, 30 s before expiry.
+  // Zero when withdrawn or past cutoff. Omit for fixed keys.
+  optional uint64 credential_seconds = 12;
+  // Rejected generations still current when the renewal worker notices.
+  uint64 credential_rejections = 13;
+  // Requests requeued for new credentials, even if never sent again.
+  uint64 auth_replays = 14;
+  // Requests completed with an exception, including cancellation.
+  uint64 request_errors = 15;
+  // Conditional writes returned UNKNOWN before any caller proof.
+  uint64 unknown_writes = 16;
 }
 
 message StatsResponse {
@@ -1688,6 +2339,26 @@ message StatsResponse {
   double duration_seconds = 13;
   // Node-wide checksum scrub counters; set when store.scrub-interval-s is.
   ScrubStats scrub = 14;
+  BucketSyncStatus bucket_sync = 16;
+  BucketCleanupStatus bucket_cleanup = 17;
+  // Node-wide dropped retirement hints on a direct bucket writer.
+  optional uint64 object_retirement_dropped = 18;
+  // Current and peak retained upload buffer capacity on a direct bucket writer.
+  optional uint64 object_upload_tail_bytes = 19;
+  optional uint64 object_upload_peak_tail_bytes = 20;
+  // Current and peak upload capacity charged through transfers and retries.
+  optional uint64 object_upload_flight_bytes = 21;
+  optional uint64 object_upload_peak_flight_bytes = 22;
+  ObjectMergeStageStats object_merge_stage = 23;
+  // Node scope only, while an S3 client is open.
+  S3ClientStats s3 = 24;
+  // Node-wide queued, held and in-flight file retirements on a direct bucket writer.
+  optional uint64 object_retirement_pending = 25;
+  // File retirements on the two retry lists, a subset of object_retirement_pending.
+  optional uint64 object_retirement_retrying = 26;
+  // Node scope only. Set when the previous process on this data directory did
+  // not shut down cleanly, until a later start follows a clean shutdown.
+  UncleanExitStats unclean_exit = 30;
 }
 
 // Cumulative duration histogram. counts[i] is the number of observations at or
@@ -1723,6 +2394,32 @@ message TransportStats {
   uint64 stream_pauses = 5;  // response producers paused by flow control
   uint64 connections = 6;    // HTTP only: live sessions, including idle keep-alive
   int64 io_threads = 7;      // HTTP only: running connection shard threads
+  // HTTP only: connections closed on accept past server.http.max-connections.
+  uint64 rejected_connections = 8;
+  // HTTP only: failed accepts (such as EMFILE), each retried after a backoff.
+  uint64 accept_errors = 9;
+  // HTTP only: connections closed waiting on the client for request headers
+  // (or a new connection's first bytes), a request body, or the next request.
+  uint64 header_timeouts = 10;
+  uint64 body_timeouts = 11;
+  uint64 idle_timeouts = 12;
+  // HTTP only: bytes reserved by buffered request bodies being read or served.
+  uint64 buffered_body_bytes = 13;
+  // HTTP only: requests refused with 503 at server.http.max-buffered-body-bytes.
+  uint64 buffered_body_rejections = 14;
+}
+
+// Updates admitted and not yet complete, against indexing.max-inflight-updates
+// and indexing.max-inflight-update-bytes. Past either limit a unary gRPC
+// Update fails with RESOURCE_EXHAUSTED, a buffered HTTP update gets 429, and
+// streams (gRPC UpdateStream, NDJSON) stop reading until there is room.
+message UpdateAdmissionStats {
+  int64 in_flight = 1;        // updates admitted and not yet complete
+  int64 in_flight_bytes = 2;  // their raw request bytes
+  int64 max_in_flight = 3;    // zero is unlimited
+  int64 max_bytes = 4;        // zero is unlimited
+  uint64 rejected = 5;        // unary gRPC and buffered HTTP updates refused
+  uint64 paused = 6;          // times a stream stopped reading for want of room
 }
 
 // Process-wide service counters since start. Counters reset on restart and
@@ -1740,12 +2437,14 @@ message ServiceStats {
   // The BLAS kernels selected for this CPU at startup: the OpenBLAS core name,
   // or "Accelerate" on macOS.
   string blas_core = 25;
+  // Node-wide update admission across both transports.
+  UpdateAdmissionStats update_admission = 64;
   bool read_only = 2;
-  // Upper bounds, in seconds, of the request, search execution and index batch
-  // histograms.
+  // Upper bounds, in seconds, of the request, search execution, index batch
+  // and queue wait histograms.
   repeated double request_duration_bounds = 3;
-  // Upper bounds, in seconds, of the flush, commit, delete pass, merge,
-  // vector build and reader refresh histograms.
+  // Upper bounds, in seconds, of the flush, commit, merge publication, delete
+  // pass, merge, vector build, reader refresh and reader wait histograms.
   repeated double background_duration_bounds = 4;
   TransportStats http = 5;
   TransportStats grpc = 6;
@@ -1754,9 +2453,22 @@ message ServiceStats {
   ActivityStats search = 21;
   // Search body execution, excluding scheduler waits and streaming drains.
   HistogramStats search_execution = 7;
+  // Searches waiting to execute: from submission, or the end of a min_commit
+  // wait, to the start of execution.
+  HistogramStats search_queue_wait = 27;
   uint64 search_resource_exhausted = 8;
   uint64 search_warnings = 9;
+  // Finished searches' ExecutionProfile read_* counts, counted with or without a profile.
+  uint64 search_read_rounds = 34;
+  uint64 search_read_ranges = 35;
+  uint64 search_read_bytes = 36;
+  // Finished searches' ExecutionProfile source_* counts, likewise.
+  uint64 search_source_requests = 65;
+  uint64 search_source_bytes = 66;
   ActivityStats index_batches = 10;
+  // Update messages waiting in a collection's writer, from submission to the
+  // start of processing. Commit requests and internal commits are messages too.
+  HistogramStats update_wait = 28;
   // Accepted into indexing (not durably acknowledged) or rejected/rolled back.
   uint64 documents_accepted = 11;
   uint64 documents_rejected = 12;
@@ -1765,13 +2477,21 @@ message ServiceStats {
   // rest of documents_rejected were rolled back with a failed batch.
   map<string, uint64> document_errors = 19;
   ActivityStats flush = 14;
+  // Whole commits: client, deferred and merge-triggered. A merge layout's
+  // publication counts under merge_publish.
   ActivityStats commit = 15;
+  ActivityStats merge_publish = 29;
   // Delete passes, which apply deletes between commits without flushing,
   // syncing or publishing.
   ActivityStats delete_pass = 22;
   ActivityStats merge = 16;
   ActivityStats vector_build = 17;
+  // Reader opens: on publication (commits, schema updates, replicated
+  // snapshots) and, when that open was skipped or failed, by a search.
   ActivityStats reader_refresh = 18;
+  // Searches that waited for another thread's reader open because the
+  // published reader did not satisfy their freshness_ms or min_commit.
+  ActivityStats reader_wait = 90;
   // The control executor (server.control_threads): administration, schema
   // changes, collection lifecycle, replication transfers and timers, and
   // detailed stats.
@@ -2031,6 +2751,44 @@ message ScrubStats {
   uint64 errors = 6;          // other file check errors; retried on the next pass
 }
 
+// A request that was running when the previous process died.
+message InflightRequestStats {
+  string kind = 1;        // search, update or admin
+  string transport = 2;   // grpc, http or internal
+  string phase = 3;       // queued, running or replying
+  string tenant = 4;
+  string collection = 5;
+  string request_id = 6;
+  // Search: "name:kind" per op; update: document and delete counts; admin:
+  // the operation. Truncated to 87 bytes.
+  string operation = 7;
+  int32 max_parallel = 8; // search only
+  uint64 started = 9;     // Unix milliseconds
+}
+
+// The previous process on this data directory did not shut down cleanly.
+// Read from the request table it kept in a file in the data directory, which
+// survives SIGKILL; see the operations guide, "Post-mortem".
+message UncleanExitStats {
+  // signal, uncaught_exception, oom_kill (the cgroup's oom_kill counter rose),
+  // memory_limit (memory was within 10% of the limit at the last sample), or
+  // unknown (killed without a report).
+  string cause = 1;
+  string detail = 2;
+  uint32 pid = 3;
+  string version = 4;
+  uint64 started = 5;          // Unix milliseconds
+  uint64 last_sample = 6;      // Unix milliseconds of the last memory sample; 0 if none
+  uint64 resident_bytes = 7;   // at the last sample
+  uint64 resident_peak_bytes = 8;
+  int64 cgroup_bytes = 9;      // -1 when unknown
+  int64 cgroup_max_bytes = 10; // -1 when unknown or unlimited
+  uint64 detected = 11;        // Unix milliseconds this process found the record
+  // Requests that were running past a full table, not listed below.
+  uint64 untracked = 12;
+  repeated InflightRequestStats requests = 13;
+}
+
 // Cached field metadata payload, excluding allocator overhead and unused
 // hash-table capacity.
 message FieldMetadataStats {
@@ -2053,7 +2811,9 @@ message FieldMetadataStats {
   uint64 live_view_bytes = 11;
 }
 
-// Protection mode and the one-way transition to recorded cache pins.
+// The range cache layer: its protection mode and the one-way transition to recorded cache pins,
+// what it holds now, and node totals of its source fetches and admission pressure. The totals
+// are monotonic, so a benchmark can diff them around a run. Fields are sampled independently.
 message RangeCacheStats {
   string mode = 1;
   bool draining = 2;
@@ -2064,6 +2824,27 @@ message RangeCacheStats {
   uint64 drain_ns = 7;
   uint64 drain_admission_failures = 8;
   uint64 closed_grace_bytes = 9;
+  uint64 capacity_bytes = 10; // The configured cap on everything the cache charges.
+  uint64 chunk_bytes = 11; // The unit the cache loads and evicts.
+  uint64 charged_bytes = 12; // Everything charged now: data, file state and engine bookkeeping.
+  uint64 peak_charged_bytes = 13;
+  uint64 engine_bytes = 14; // Of charged_bytes, the engine's own bookkeeping.
+  uint64 resident_bytes = 15; // Readable chunk bytes.
+  uint64 loading_bytes = 16; // Bytes of fetches in flight.
+  uint64 stale_chunks = 17; // Chunks whose memory could not be discarded: charged, not readable.
+  uint64 files = 18; // File states alive, including closed ones still waiting to be freed.
+  uint64 fetches = 19; // Source reads completed.
+  uint64 fetch_bytes = 20; // Chunk bytes those reads loaded, merged gap chunks included.
+  uint64 fetch_failures = 21;
+  uint64 fetch_retries = 22; // Reissues of a fetch whose read was transient.
+  uint64 joins = 23; // Required asks that waited on a fetch another ask had started.
+  uint64 gap_bytes = 24; // Bytes read only because a merged fetch crossed them.
+  uint64 advisory_dropped = 25; // Read advice not acted on: no room, or its request expired.
+  uint64 admission_attempts = 26; // Reclaim attempts made for a required ask at the cap.
+  uint64 admission_waits = 27; // Of those, attempts made after waiting for room.
+  uint64 admission_failures = 28; // Required asks refused for want of room, drain refusals included.
+  uint64 passes = 29; // Eviction passes.
+  uint64 discarded_chunks = 30; // Chunks evicted.
 }
 
 // Node memory: Luxir's own budgets and usage, and the process allocator's
@@ -2088,6 +2869,36 @@ message MemoryStats {
   // Heap bytes of those generations.
   uint64 live_docs_heap_bytes = 9;
   RangeCacheStats range_cache = 10; // Present when the cache storage layer is enabled.
+  MemoryPressureStats pressure = 40;
+  // Query memory tracked across all running searches, its node-wide ceiling
+  // (zero is unlimited), and the charges that ceiling refused.
+  uint64 search_node_request_bytes = 41;
+  uint64 search_node_request_limit_bytes = 42;
+  uint64 search_node_request_rejected = 43;
+}
+
+// Node-wide memory pressure admission. used_bytes excludes reclaimable page
+// cache (mapped segment files never count): the limiting cgroup's
+// memory.current less its file pages, or this process's anonymous RSS.
+message MemoryPressureStats {
+  // normal, soft or hard.
+  string state = 1;
+  // cgroup, process, none (sampling off or no source) or injected (tests).
+  string source = 2;
+  uint64 used_bytes = 3;
+  uint64 limit_bytes = 4;
+  // Thresholds as fractions of limit_bytes.
+  double soft_ratio = 5;
+  double hard_ratio = 6;
+  // State changes since start.
+  uint64 transitions = 7;
+  // New update requests refused at soft and at hard pressure.
+  uint64 rejected_updates_soft = 8;
+  uint64 rejected_updates_hard = 9;
+  // Further batches of running update streams refused at hard pressure.
+  uint64 rejected_update_batches = 10;
+  // New searches refused at hard pressure.
+  uint64 rejected_searches = 11;
 }
 
 // Full catalog for a discovery cursor, scoped to this source boot.
@@ -2168,7 +2979,7 @@ message StatsTotals {
   uint64 deleted_docs = 7;
   // On-disk bytes from a directory listing, present only with
   // StatsRequest.files: the whole index directory, including metadata and
-  // in-flight files. Compare committed_bytes.
+  // finished files not yet published. Compare committed_bytes.
   optional uint64 bytes = 8;
   // Bytes referenced by the current published snapshot, summed from its file
   // descriptors without touching the filesystem. Excludes in-flight and
@@ -2196,6 +3007,7 @@ message CollectionStats {
   uint64 storage_ram_bytes = 6;
   // Set for a serving collection.
   CollectionActivityStats activity = 8;
+  BucketSyncStatus bucket_sync = 9;
 }
 
 // Engine work that reached this collection since it was opened. The node's
@@ -2208,6 +3020,9 @@ message CollectionActivityStats {
   uint64 documents_accepted = 3;
   uint64 documents_rejected = 4;
   uint64 delete_ids_accepted = 5;
+  // Whole commits of the collection and their summed duration, kept across
+  // writer reopens; see ServiceStats.commit.
+  OutcomeStats commits = 6;
 }
 
 // Completed work by outcome, and its summed duration.
@@ -2257,11 +3072,124 @@ message IndexStats {
   uint64 inverters_busy = 15;
   uint64 inverters_idle = 16;
   uint64 inverters_flushing = 17;
-  uint64 commits = 18; // writer only: commits since the writer opened
+  reserved 18;
+  reserved "commits";
   // Writer only: resident delete packets held by its pending set or merge
   // catch-up, deduplicated across owners. Included in the node indexing
   // reservation.
   uint64 retained_delete_bytes = 19;
+  // Writer only: merges started to reclaim the deletes of segments the merge
+  // policy no longer merges (MergePolicyDef.deletes_pct_allowed).
+  uint64 reclaim_merges = 21;
+  // Set by StatsRequest.field_bytes: bytes per field and structure, summed
+  // over the segments of the current search snapshot, largest field first.
+  repeated FieldBytesStats field_bytes = 24;
+  // Segment bytes no field owns: file headers, the segment catalog, version
+  // runs, ownership columns and padding. With field_bytes, the two sum to the
+  // segment data files of the snapshot.
+  uint64 unattributed_bytes = 25;
+  // Writer only: the epoch of the writer, which a writer claims when it opens.
+  // Its versions restart from the durable version, so the versions below
+  // compare with an UpdateResponse's update_version only while its
+  // writer_epoch matches.
+  uint64 writer_epoch = 26;
+  // Writer only: the highest update version the writer assigned (update_version).
+  uint64 accepted_update_version = 27;
+  // Writer only: every update at or below this version that succeeded is in a
+  // commit published through the collection's directory; a later one is
+  // pending until a commit publishes it.
+  uint64 durable_update_version = 28;
+  // Writer only: accepted_update_version - durable_update_version.
+  uint64 pending_update_version = 29;
+  // Writer only: how long the writer's index lock was held and waited for.
+  IndexLockStats index_lock = 47;
+  // Writer only: where published commits spent their time.
+  CommitPhaseStats commit_phases = 48;
+  // Writer only: delete ids that commits and delete passes offered to segments.
+  DeleteLookupStats delete_lookups = 49;
+  // Writer only: updates and commits the writer holds back while the indexing
+  // RAM budget is over its cap: the number held now, the number held since the
+  // writer opened, and the longest any of them waited, counting those still held.
+  uint64 held_update_batches = 50;
+  uint64 held_update_batches_total = 51;
+  uint64 held_update_longest_wait_us = 52;
+}
+
+// The writer's index lock serializes commits, flushes, batch releases and
+// merge selection. A long hold stalls all of them. Durations use
+// ServiceStats.background_duration_bounds. Counted since the writer opened.
+message IndexLockStats {
+  HistogramStats hold = 1;   // every hold
+  uint64 max_hold_us = 2;
+  uint64 long_holds = 3;     // holds of 100 ms or more
+  // What the longest hold was doing: commit, delete_pass, merge_publish,
+  // merge_selection, merge, flush, update, update_finish or other.
+  string max_hold_site = 4;
+  HistogramStats wait = 5;   // contended acquisitions only
+  uint64 max_wait_us = 6;
+  uint64 long_waits = 7;     // waits of 100 ms or more
+  // Segment readers the writer opened rather than reused, and those it
+  // opened while holding the lock, with their summed duration. A cold open
+  // under the lock is a remote read every waiter pays for.
+  uint64 segment_opens = 8;
+  uint64 locked_segment_opens = 9;
+  uint64 locked_segment_open_us = 10;
+}
+
+// Published commits and merge publications, with their phase durations summed
+// in microseconds. A delta between two stats calls gives the split of the
+// commits between them; the slow-commit log gives it per commit.
+message CommitPhaseStats {
+  uint64 commits = 1;
+  uint64 queued_us = 2;    // admission to the commit body: flushes, merge waits, earlier commits
+  uint64 deletes_us = 3;   // delete application and merge reconciliation
+  uint64 prepare_us = 4;   // segment composition and sync dependencies
+  uint64 overlays_us = 5;  // aux indexes and segment overlays
+  uint64 sync_us = 6;      // making new files durable
+  uint64 publish_us = 7;   // writing the manifest
+  uint64 cleanup_us = 8;   // retiring replaced segments
+  uint64 max_us = 9;       // the longest commit, admission to cleanup
+  uint64 synced_files = 10;
+}
+
+// Delete ids that commits and delete passes offered to segments, counted once
+// per target segment: offered = clipped + unindexed + filtered + probed.
+message DeleteLookupStats {
+  uint64 segments = 1;   // segments offered ids
+  uint64 offered = 2;
+  uint64 clipped = 3;    // outside the segment's id range
+  uint64 unindexed = 4;  // the segment has no id field
+  uint64 filtered = 5;   // proved absent by the id filter, or inert
+  uint64 probed = 6;     // looked up in the id dictionary
+  uint64 found = 7;      // of those, present in the dictionary
+}
+
+// Storage one field uses across the segments of a snapshot, from the lengths
+// each segment's field records give for every structure. Counts are summed
+// per segment and include deleted docs, so terms is not the number of
+// distinct terms.
+message FieldBytesStats {
+  string field = 1;  // physical field name
+  string type = 2;   // physical type (string, text, int, vector, bin, ...)
+  uint32 segments = 3;
+  uint64 bytes = 4;  // sum of the structure bytes below
+  uint64 terms_bytes = 5;          // term blocks, with per-term metadata and impact frontiers
+  uint64 term_index_bytes = 6;     // term trie, block offset table, lookup guide and id filter
+  uint64 postings_bytes = 7;       // doc ids, freqs and block skip/impact headers
+  uint64 positions_bytes = 8;
+  uint64 norms_bytes = 9;
+  uint64 docs_with_field_bytes = 10; // presence bitsets of sparse fields
+  uint64 column_bytes = 11;        // int, ord or str column values and their metadata
+  uint64 column_index_bytes = 12;  // monotonic rank, offset and value-to-doc side columns
+  uint64 points_bytes = 13;        // 1-D points leaves and inner nodes
+  uint64 stored_bytes = 14;        // stored-fields resource (the field is the resource)
+  uint64 vector_bytes = 15;        // vector column rows
+  uint64 vector_index_bytes = 16;  // ANN overlay files (segment overlays naming the field)
+  uint64 docs = 17;      // docs with a value
+  uint64 values = 18;    // column values
+  uint64 terms = 19;
+  uint64 postings = 20;  // sum of doc freqs
+  uint64 positions = 21; // sum of term freqs, for fields with positions
 }
 
 // Ids and generations that appear in filenames are reported in their
@@ -2289,6 +3217,15 @@ message SegmentStats {
   repeated AuxStats overlays = 13;
   uint64 bytes = 14;
   repeated RowSpaceStats spaces = 15; // non-root spaces; bytes already included in the segment
+  // Over half of a merge cap (MergePolicyDef): background merges no longer
+  // select it; deletes past deletes_pct_allowed rewrite it.
+  bool terminal = 16;
+  // The index sort the segment's documents are in, as "field[:desc|:hilbert]
+  // [:missing_first]" per key joined by commas; empty when they are in no
+  // recorded order (a flushed segment not yet merged or sorted).
+  string index_sort = 17;
+  // Set by StatsRequest.columns, for segments of the current search snapshot.
+  repeated ColumnZoneStats columns = 18;
 }
 
 message RowSpaceStats {
@@ -2296,6 +3233,43 @@ message RowSpaceStats {
   int32 max_doc = 2; // physical child rows, including rows of deleted roots
   uint64 ends_bytes = 3; // payload, alignment and block directory
   uint64 owners_bytes = 4; // zero when the reverse map is absent
+}
+
+// How tightly one INT or DATE column's 4096-value block zones (per-block
+// min/max) cluster, which decides how many blocks range filters can skip or
+// take whole. Spans are relative to the column span max - min in this
+// segment. Computed at read time from the column index (block descriptors
+// and zones), reading no values.
+message ColumnZoneStats {
+  string field = 1;
+  uint64 values = 2;
+  uint64 blocks = 3;
+  int64 min = 4;
+  int64 max = 5;
+  // Mean of block span / column span: about 1 / blocks for values that arrive
+  // in order, close to 1 for values in random order.
+  double mean_block_span = 6;
+  // Fraction of blocks whose span is at most 1% of the column span.
+  double tight_blocks = 7;
+  // Sum of block span / column span: the expected number of block zones that
+  // hold a point of [min, max]. About 1 when sorted whatever the block count,
+  // about `blocks` when random, under 1 when the values cluster with gaps.
+  double zone_overlap = 8;
+  // Blocks by encoding. Frame of reference splits into offset_blocks
+  // (offsets from the block minimum), linear_blocks (offsets from a fitted
+  // line, how ordered timestamps encode) and raw_blocks (plain 64-bit).
+  uint64 offset_blocks = 9;
+  uint64 linear_blocks = 10;
+  uint64 raw_blocks = 11;
+  // Encoded payload bits per value over all blocks: packed values plus
+  // dictionaries, run layouts and patched exceptions. Raw blocks count 64.
+  double bits_per_value = 12;
+  // A per-block dictionary of distinct values, then packed codes.
+  uint64 dict_blocks = 13;
+  // Runs of equal values, each value stored once.
+  uint64 runs_blocks = 14;
+  // Frame of reference over all but a few outliers, which are stored apart.
+  uint64 patched_blocks = 15;
 }
 
 message AuxStats {
@@ -2361,6 +3335,9 @@ message IndexRamStats {
   // Resident delete packets across all owners, including commit and merge
   // catch-up references. Included in reserved_bytes; flushing does not free them.
   uint64 retained_delete_bytes = 5;
+  // Document updates are being held: reservations are over the budget while
+  // flushes can still drain them.
+  bool admission_held = 6;
 }
 
 // jemalloc's process-wide statistics (stats.*), read at one statistics epoch
@@ -2528,8 +3505,8 @@ message FieldVariants {
 }
 
 // Default representations for bare field names. Each binding names "self"
-// or a local variant label. Absent inherits the parent's defaults; present
-// replaces both bindings. An omitted value binding on a TEXT primary selects
+// or a local variant label (or a plugin type's output that is not private).
+// Absent inherits the parent's defaults; present replaces every binding. An omitted value binding on a TEXT primary selects
 // its sole STRING variant; an omitted search binding on a STRING primary
 // selects its sole TEXT variant. Multiple candidates require an explicit
 // binding. With no candidate, or for other type combinations, use self.
@@ -2540,9 +3517,15 @@ message FieldDefaults {
   // and regex queries, including their use in filters.
   optional string search = 1;
 
-  // AnyOfQuery, ranges, field/range facets, sorts, and column expressions.
-  // Bare field names in retrieval, exists, kNN, and geo use the primary.
+  // AnyOfQuery, ranges, field/range facets, sorts (see sort), and column
+  // expressions. Bare field names in retrieval, exists, kNN, and geo use the
+  // primary (or a plugin-typed field's exists and primary bindings).
   optional string value = 2;
+
+  // Sorts: every field name in a sort expression. Absent falls back to the
+  // value binding (for a plugin-typed field, to its type's sort binding when
+  // it declares one).
+  optional string sort = 3;
 }
 
 // Whole-value STRING normalization using a keyword input and only normalizing
@@ -2651,20 +3634,29 @@ message FieldDef {
     LONG_RANGE = 18;   // int64 endpoints
     DOUBLE_RANGE = 19; // double endpoints
     DATE_RANGE = 20;   // DATE endpoints (epoch millis, ISO-8601 or date math)
+    SPARSE_VECTOR = 10; // learned sparse weights (SPLADE, BGE-M3)
+    // calendar date with no time of day (birthday, invoice date), stored like
+    // DATE as the epoch millis of UTC midnight. Ingest rejects any other
+    // instant; query literals, date math and range facets resolve in UTC and
+    // ignore time_zone, so a date never shifts into a neighbouring day.
+    LOCAL_DATE = 21;
+    // JSON object with open-ended keys, indexed into one string field as
+    // key-path and bare leaf terms. Query and facet a leaf as field.key.path.
+    FLATTENED = 17;
   }
   optional FieldClass type = 2; // required unless inherited from parent
 
   // Index acceleration. Numeric Match/Range and geographic predicates can
-  // scan a column with NONE. Term queries on STRING/TEXT/ID/IP require MATCH;
-  // STRING columns alone do not provide term-query support.
+  // scan a column with NONE. Term queries on STRING/TEXT/ID/IP and
+  // SPARSE_VECTOR require MATCH.
   enum IndexMode {
     NONE = 0;    // no index
-    MATCH = 1;   // term index for STRING/TEXT/ID, including term ranges
+    MATCH = 1;   // term or dimension index
     RANGE = 2;   // numeric Match/Range, GEO_POINT or range-field predicates; requires column=true
   }
 
-  // Unset inherits, falling back to MATCH for STRING/TEXT/ID and NONE
-  // for other types. Other type/mode combinations are rejected.
+  // Unset inherits, falling back to MATCH for STRING/TEXT/ID/IP and
+  // SPARSE_VECTOR, and NONE for other types.
   optional IndexMode index = 3;
 
   optional bool column = 4;      // store values in a per-field column
@@ -2742,6 +3734,29 @@ message FieldDef {
   }
   optional LongTerms long_terms = 16; // absent: inherit from parent, else hash128
 
+  // TEXT only: what the postings record per term. Lower levels are smaller and
+  // index faster. Phrases use positions in any segment that has them. At
+  // DOCS every match scores with term frequency 1. A change applies to newly
+  // indexed documents; a merge keeps only what both the current schema and
+  // every merged segment have. See stored_phrases for positionless segments.
+  enum IndexOptions {
+    DOCS = 0;      // doc ids only; every match has term frequency 1, no norms
+    FREQS = 1;     // doc ids and term frequencies
+    POSITIONS = 2; // doc ids, term frequencies and positions
+  }
+  optional IndexOptions index_options = 17; // absent: inherit from parent, else positions
+
+  // TEXT only: keep per-document length norms for BM25. false scores every
+  // document as if it had the average field length. True is unsupported at
+  // DOCS. Absent: inherit from parent, else true (false at DOCS).
+  optional bool norms = 18;
+
+  // TEXT only: store a sample of source offsets, one per 128 positions, beside
+  // long stored text that is indexed with positions. They speed up highlighting
+  // and never change its results. Unset inherits, else true. A change applies
+  // to newly indexed documents; merges keep what each document has.
+  optional bool offsets = 41;
+
   // VECTOR only. Keep the first truncate_dims components of every indexed
   // and query vector, for Matryoshka (MRL) embeddings whose prefixes are
   // usable embeddings. Requires dims (the full input dimension, which must be
@@ -2778,10 +3793,12 @@ message FieldDef {
   }
   optional DateUnit unit = 24;
 
-  // GEO_POINT only. Skip a value that is not a valid point (unreadable, out of
-  // range, or a z coordinate when ignore_z_value is false) and index the rest
-  // of the document; in a multi-valued field only the bad points are skipped.
-  // Unset inherits, else false: a malformed point fails the document.
+  // GEO_POINT and plugin_type fields. Skip a value that is not a valid point
+  // (unreadable, out of range, or a z coordinate when ignore_z_value is false)
+  // and index the rest of the document; in a multi-valued field only the bad
+  // points are skipped. With a plugin_type, skip the type's outputs for a
+  // value the type rejects. Unset inherits, else false: a malformed value
+  // fails the document.
   optional bool ignore_malformed = 28;
 
   // GEO_POINT only. Accept a third (z, altitude) coordinate and drop it. Unset
@@ -2791,6 +3808,54 @@ message FieldDef {
   // NESTED only. Store child-to-owner row lookups in segments written later.
   // Unset inherits, else true. Changing it does not rewrite existing segments.
   optional bool reverse_map = 30;
+
+  // TEXT only: allow phrase verification against the logical field's stored
+  // source in segments without positions. Requires a stored source. Absent:
+  // inherit from parent, else false. Off skips those segments. A multi-slot
+  // phrase is an error if the current definition has no positions and this
+  // option is off. Zero or one analyzed slots still yield match-none or a
+  // term query. Verified hits score as the conjunction of their distinct
+  // terms. Changes take effect at query time and need no reindex.
+  optional bool stored_phrases = 32;
+
+  // TEXT, STRING and ID fields. BM25 term frequency saturation: a larger k1
+  // lets repeated terms keep adding score, 0 scores presence only. Must be
+  // finite and >= 0. Unset inherits, else 1.2. Read at query time, so a change
+  // applies to existing segments without reindexing.
+  optional float k1 = 33;
+
+  // TEXT only. BM25 length normalization: 0 ignores field length, 1 scales
+  // fully by length relative to the field average. Must be in [0, 1]. Unset
+  // inherits, else 0.75. Read at query time like k1. Fields that are combined
+  // by a multi_match in combined mode must share k1 and b to share a group.
+  optional float b = 34;
+
+  // FLATTENED only. The deepest object nesting accepted in one value; a
+  // deeper document is rejected. Must be >= 1. Unset inherits, else 20.
+  optional int32 depth_limit = 35;
+
+  // FLATTENED only. Leaf values longer than this many bytes are not indexed
+  // (a stored copy keeps them). Must be >= 0. Unset inherits, else 0 (no limit).
+  optional int32 ignore_above = 36;
+
+  // INT, FLOAT, DOUBLE and DECIMAL only. Treat a zero-length string as no
+  // value, like a null or an absent field. A whitespace-only or otherwise
+  // unparsable string still fails the document. Unset inherits, else true. Set
+  // false to reject empty strings too.
+  optional bool coerce = 40;
+
+  // A field type a plugin registered (Registries::fieldTypes), with its
+  // params. Without `type`, the field is plugin-typed: each submitted value
+  // goes to the type, which splits it into outputs, representations named
+  // <field>__<label> that the type declares like variants. With a built-in
+  // `type`, the field keeps its own value and representations, and the type's
+  // outputs are added beside them. A plugin-typed field takes only parent,
+  // multi, ignore_malformed (skip a value the type rejects and index the rest
+  // of the document) and defaults. Absent inherits; an empty name clears it.
+  // HTTP JSON also reads {"type": "<name>", "params": {...}} for a name that
+  // is not a built-in type. The type's name, canonical params and version are
+  // part of each output's signature. See docs/dev/plugins.md#field-types.
+  AnalyzerComponent plugin_type = 37;
 }
 
 // Chunk settings for one stored-field group (a FieldDef stored_resource).
@@ -2893,13 +3958,55 @@ message SchemaDef {
   // REPLACE_ALL that omits them gets the defaults; redefining them incompatibly, or
   // defining a second ID-class field, is an error. _version_ is fixed and
   // retrieval-only: it returns the update version of the request that indexed
-  // each document, including allow_dups and documents without an ID.
+  // each document, including documents without an ID.
   map<string, FieldDef> fields = 1;
 
   // Abstract definitions, keyed by template name.  Never directly usable as a
   // doc field; suffix matching ("title_w" -> "_w") consults only this map, and
   // any field/template may name one as parent.  A name in both maps is an error.
   map<string, FieldDef> templates = 2;
+
+  // The order segments keep their documents in. Absent in a SET request
+  // keeps the current setting; present without keys clears it. Changes affect
+  // future merges only. Not allowed on a schema with nested fields.
+  IndexSort index_sort = 3;
+
+  // A merge writes its documents sorted by these keys, first key most
+  // significant: postings, columns, stored fields, norms and points all
+  // follow the new doc ids, so a merged segment is exactly sorted, and the
+  // manifest records that. Ties keep merge source order. A flushed segment
+  // keeps arrival order and is recorded as sorted only when that order already
+  // satisfies the keys; the writer sorts the others in the background, one
+  // segment at a time, when no ordinary merge is about to take them.
+  message IndexSort {
+    repeated Key keys = 1;  // at most 4
+
+    message Key {
+      // A concrete field or template instance with a column: an int, date,
+      // float, double, decimal or boolean field or an indexed string field
+      // (ordered by term) for ASC and DESC, a geo_point field for HILBERT.
+      string field = 1;
+      Order order = 2;      // unset selects ASC
+      Missing missing = 3;  // unset selects LAST
+    }
+
+    enum Order {
+      ASC = 0;
+      DESC = 1;
+      // The 64-bit Hilbert curve key of the encoded longitude and latitude,
+      // so spatially close points get close doc ids: geo leaves and column
+      // zones cover small areas. Only the last key may use it.
+      HILBERT = 2;
+    }
+
+    // Where documents without a value for the key go. A multi-valued
+    // document sorts by its minimum value under ASC, its maximum under DESC
+    // and its minimum Hilbert key under HILBERT.
+    enum Missing {
+      LAST = 0;
+      FIRST = 1;
+    }
+  }
 
   // Stored-field groups, keyed by the name fields use as stored_resource. A
   // name is '_', ASCII letters, digits, or underscores, and a closing '_' (for
@@ -2910,6 +4017,23 @@ message SchemaDef {
   // mode=replace_all keeps the current one unless the replacement names it.
   map<string, StoredResourceDef> stored_resources = 4;
 
+  // What a document without an id (absent, JSON null, or the empty string) does. Explicit ids are
+  // used as given (numbers in their canonical string form) and a document with
+  // an id replaces the live document with that id. Absent in a SET request
+  // keeps the current setting.
+  enum IdMode {
+    // The document is indexed without an id: it can be searched, but not
+    // fetched, overwritten or deleted by id.
+    ALLOW_MISSING = 0;
+    // The engine assigns a unique id (13 characters, Crockford base32 of a
+    // 64-bit snowflake: 41 bits of milliseconds since 2026-01-01, 10 bits of
+    // writer lifetime, 12 bits of sequence; string order is creation order).
+    // Generated ids are returned by return_ids.
+    GENERATE = 1;
+    // The document is rejected with a document error.
+    REQUIRE = 2;
+  }
+  optional IdMode id_mode = 9;
   // Selects a registered merge policy and its params. The default is "log"
   // with the node's --indexing.merge-factor. A request that supplies an unknown
   // policy or invalid param fails. A mode=set update that omits merge_policy
@@ -2917,14 +4041,81 @@ message SchemaDef {
   // with a warning and use the default policy. Changes apply to subsequent
   // merge decisions.
   MergePolicyDef merge_policy = 6;
+
+  // Makes the collection append-only: documents bring no ids and nothing is
+  // deleted, so no write ever looks up existing documents. Absent in a SET
+  // request keeps the current setting; present with enabled=false clears it.
+  // Documents indexed before it was enabled keep their ids. With id_mode
+  // GENERATE the engine still assigns ids, which needs no lookup; id_mode
+  // REQUIRE cannot be combined with it.
+  AppendOnly append_only = 8;
+  message AppendOnly {
+    bool enabled = 1;  // true makes the collection append-only; false clears it
+    enum IdPolicy {
+      REJECT_IDS = 0;  // a document with an id is rejected (a document error)
+      DROP_IDS = 1;    // the id is dropped and the document indexed without it
+    }
+    IdPolicy ids = 2;  // what happens to a document that carries an id
+  }
+
+  // Per-segment overlays of kinds plugins register (for example term
+  // filters). Merges build them for the segments they write; a flushed
+  // segment and one written before the overlay was defined have none until a
+  // merge rewrites them. Entries are keyed by name: mode=set sets the named
+  // overlays and keeps the others, and an entry with an empty kind removes
+  // that name. A request that supplies an unknown kind or an invalid param
+  // fails. Stored schemas whose kind the binary lacks load with a warning:
+  // nothing builds that overlay, and the overlays already built are kept.
+  // The next commit drops from the segments the overlays whose definition
+  // was removed or changed.
+  repeated SegmentOverlayDef segment_overlays = 7;
 }
 
-// A merge policy selection (SchemaDef.merge_policy).
+// A merge policy selection (SchemaDef.merge_policy) and the size limits the
+// collection's merges respect under any policy.
 message MergePolicyDef {
-  string name = 1;
+  string name = 1; // empty selects "log"
   // Typed params, read by the policy's maker. "log" takes merge_factor:
   // the number of same-level segments that merge into one (>= 2).
   map<string, Val> params = 2;
+  // Live bytes a background merge may produce (0 = unlimited). A segment over
+  // half of either cap takes no further part in log policy merges. Absent: the
+  // node's --indexing.merge-max-bytes* for the collection's kind, by default
+  // 1 GiB on a remote directory, else 32 GiB when the schema has a vector field,
+  // else 5 GiB. Bytes are the segment's own data files prorated by its live
+  // docs; shared stored source files do not count. For multi-TB collections,
+  // raise it to about the collection's live bytes / 128 (a power of two,
+  // 5 to 64 GiB) to keep the segment count near a hundred.
+  optional uint64 max_merged_segment_bytes = 3;
+  // Live docs a background merge may produce (0 = unlimited, at most
+  // 2147483647). Absent: the node's --indexing.merge-max-docs* for the
+  // collection's kind, by default 10M on a remote directory, else 8M with a
+  // vector field, else 50M.
+  optional uint64 max_merged_segment_docs = 4;
+  // A segment no longer merged by the policy is rewritten once more than this
+  // percent of its docs are deleted (1 to 100; 100 never rewrites). Absent:
+  // 20. Not applied on a remote directory yet.
+  optional uint32 deletes_pct_allowed = 5;
+  // Once no segment has been flushed for this long (milliseconds), the
+  // policy may merge the small segments its ordinary merges leave behind
+  // (log packs them, in segment order, into merges that fit the caps). One
+  // such merge runs per quiet period. 0 = never; at most 2592000000 (30
+  // days). Absent: 60000.
+  optional uint64 idle_merge_after_ms = 6;
+}
+
+// One plugin overlay of a collection's segments (SchemaDef.segment_overlays).
+// What decides an overlay's content is its kind, the kind's version, its
+// fields and its params: changing any of them rebuilds it, reordering fields
+// or params does not. Changing min_docs rebuilds nothing; renaming defines a
+// new overlay and drops the old one.
+message SegmentOverlayDef {
+  string name = 1;  // [a-z0-9_]+, unique in the schema
+  string kind = 2;  // a kind registered by a plugin
+  // The physical fields the overlay covers: exact names, or globs with one '*'.
+  repeated string fields = 3;
+  map<string, Val> params = 4;  // read by the kind's maker
+  int32 min_docs = 5;           // segments with fewer documents get no overlay
 }
 
 message SchemaRequest {
@@ -2947,10 +4138,17 @@ message SchemaRequest {
   // Updates only: as CommitParams.wait_for_replicas.
   ReplicaRequirement wait_for_replicas = 5;
   optional uint64 wait_for_replicas_timeout_ms = 6; // absent = 30000
+  // Updates only: as CommitParams.wait_for_bucket.
+  bool wait_for_bucket = 7;
+  optional uint64 wait_for_bucket_timeout_ms = 8; // absent = 30000
 }
 
 message SchemaResponse {
   string commit = 2; // exact snapshot published by a schema update
   SchemaDef schema = 1;         // the resulting schema after the operation
   ReplicaResult replicas = 3;
+  // Settings a schema update dropped without naming them, e.g.
+  // "index_sort_cleared" when a REPLACE_ALL omits the current index_sort.
+  repeated Warning warnings = 4;
+  BucketResult bucket = 5;
 }

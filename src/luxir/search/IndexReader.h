@@ -19,9 +19,11 @@
 #include "Similarity.h"
 #include "luxir/index/AuxInfo.h"
 #include "luxir/reader/AuxReader.h"
+#include "luxir/reader/OverlayKinds.h"
 #include "luxir/reader/SegmentCore.h"
 #include "luxir/reader/RankLiveBitmap.h"
 #include "luxir/reader/SourceReader.h"
+#include "luxir/schema/IndexSort.h"
 #include "luxir/util/screaming.h"
 #include "luxir/util/Once.h"
 #include "luxir/util/SharedLazyCell.h"
@@ -63,13 +65,15 @@ public:
   // Decodes the live docs file `name` of `segment`, `size` bytes long. Invalid
   // bytes or a live count other than `numLive` throw SegmentCorruptError.
   static std::shared_ptr<LiveDocs> decode(std::shared_ptr<InputFile> file, uint64_t size, std::string_view name,
-                                          std::string_view segment, int32_t maxDoc, int32_t numLive);
+                                          std::string_view segment, int32_t maxDoc, int32_t numLive,
+                                          const std::function<void(size_t)>& reserve = {});
   // Opens and decodes generation `liveGen` at once, for the writer. `size`
   // and `numLive` are what the writer recorded for the generation. Null
   // when the file is missing and missingFileOK is set.
   static std::shared_ptr<LiveDocs> create(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uint64_t liveGen,
                                           uint64_t liveEpoch, int32_t maxDoc, int32_t numLive, uint64_t size,
-                                          bool missingFileOK = true, bool expectSynced = false);
+                                          bool missingFileOK = true, bool expectSynced = false,
+                                          const std::function<void(size_t)>& reserve = {});
 
   // Field names identify immutable physical columns across ANN overlay replacements.
   // Callers must retain this LiveDocs and alias its shared_ptr to the returned
@@ -165,7 +169,7 @@ public:
   // the file is missing and missingFileOK is set, so the caller can reload the manifest.
   static std::shared_ptr<SegmentLive> open(Directory& dir, uint64_t segId, uint64_t creatorEpoch, uint64_t liveGen,
                                            uint64_t liveEpoch, int32_t maxDoc, int32_t numLive, uint64_t size,
-                                           bool missingFileOK, bool expectSynced);
+                                           bool missingFileOK, OpenOptions options);
 
   int32_t numLive() const noexcept { return liveCount; }
   int32_t size() const noexcept { return maxDoc; }
@@ -178,35 +182,35 @@ public:
 };
 
 // A segment overlay of known kind. Its files retain the snapshot's identities;
-// cold reads remain retention-bounded. Its reader opens on first use under
-// the kind's OverlayPolicy, from these files rather than the directory.
+// cold reads remain retention-bounded. Its reader opens on first use through
+// the kind's row, under its OverlayPolicy, from these files rather than the directory.
 // A failed open publishes nothing, so the next use retries it,
 // except that an advisory overlay with invalid bytes stays absent.
 class SegmentOverlay {
   AuxInfo info;
-  OverlayPolicy policy;
+  const OverlayKind* row;
   std::string segment;
   std::vector<std::shared_ptr<InputFile>> files;
   SharedLazyCell<AuxReader> reader;
   std::atomic<bool> unusable = false;  // An advisory overlay whose bytes were found invalid.
 
 public:
-  SegmentOverlay(AuxInfo info, OverlayPolicy policy, std::string segment,
+  SegmentOverlay(AuxInfo info, const OverlayKind& row, std::string segment,
                  std::vector<std::shared_ptr<InputFile>> files)
-      : info(std::move(info)), policy(policy), segment(std::move(segment)), files(std::move(files)) {}
+      : info(std::move(info)), row(&row), segment(std::move(segment)), files(std::move(files)) {}
 
   // Whether readers open overlays of this kind; others are left out.
-  static bool knownKind(std::string_view kind);
+  static bool knownKind(std::string_view kind) { return findOverlayKind(kind) != nullptr; }
   // Opens the entry's files. Null when one is missing and missingFileOK is
   // set, so the caller can reload the manifest.
   static std::shared_ptr<SegmentOverlay> open(Directory& dir, const luxir::api::AuxIndexInfo& entry,
-                                              std::string segment, bool missingFileOK);
+                                              std::string segment, bool missingFileOK, OpenOptions options = {.expectSynced = true});
 
   std::string_view name() const noexcept { return info.name; }
   std::string_view kind() const noexcept { return info.kind; }
   uint64_t gen() const noexcept { return info.gen; }
   uint64_t builtCoreGen() const noexcept { return info.built_core_gen; }
-  OverlayPolicy openPolicy() const noexcept { return policy; }
+  OverlayPolicy openPolicy() const noexcept { return row->policy; }
   bool isOpen() const noexcept { return reader.peek() != nullptr; }
   bool isUnusable() const noexcept { return unusable.load(std::memory_order_relaxed); }
   // The reader, opened on first use; null for an advisory overlay whose bytes are invalid.
@@ -250,6 +254,7 @@ public:
       uint64_t commit_time;     // first time this segment was committed as part of the index
       int32_t  max_doc;         // Number of documents in this segment, deleted ones included
       int32_t  live_docs;       // Number of live documents in this segment
+      IndexSortPtr sort{};      // the index sort its documents are in; null for none
     };
 
     const SegmentInfo segInfo;    // metadata read from the index info file about the segment
@@ -397,8 +402,11 @@ public:
     bool exists() const noexcept;
     size_t size() const noexcept;
     const Similarity::FieldStats& stats() const;
+    FieldType::Type type() const;
     // Union of the segment-specific flags over the field's segments.
     uint8_t segFlags() const;
+    // Some segment holds the field as text written without length norms.
+    bool hasNormFreeText() const;
     bool operator==(const FieldSegments&) const = default;
   };
 
@@ -424,6 +432,7 @@ private:
   struct FieldTotals {
     Similarity::FieldStats stats;
     uint8_t segFlags = 0;  // See FieldSegmentFlags.
+    bool normFreeText = false;
     FieldType::Type type = FieldType::NONE;
     uint32_t typeParameters = 0;
   };
@@ -480,6 +489,7 @@ private:
     std::string path;
     std::vector<Segment> segs;
     OnceFlag fieldNamesOnce;
+    OnceFlag physicalNamesOnce;
     std::vector<std::string_view> physicalNames;
     std::vector<ProjectableField> projectable;
     std::shared_ptr<FieldCache> fields;
@@ -493,9 +503,10 @@ private:
       return projectable;
     }
     std::span<const std::string_view> physicalFieldNames() {
-      buildFieldNameLists();
+      buildPhysicalNames();
       return physicalNames;
     }
+    void buildPhysicalNames();
   };
 
   struct PhysicalCore {
@@ -533,6 +544,7 @@ private:
     struct SegmentFiles {
       uint64_t segId;
       CatalogRange catalog;
+      IndexSortPtr sort;
       int32_t maxDoc;
       std::vector<FileDescriptor> files;
       std::optional<FileDescriptor> liveDocs;
@@ -675,11 +687,37 @@ public:
   // on access. Unused fields never prevent opening or using a reader.
   FieldSegments field(std::string_view name) const;
 
+  // BM25 parameters of a physical field in this reader's schema; the defaults
+  // when the schema does not list it.
+  Bm25Params bm25(std::string_view name) const;
+
   struct FieldLookup {
     FieldSegments segments;
     FieldType* mismatchedSchemaType = nullptr;
   };
   FieldLookup lookupField(std::string_view name) const;
+
+  // A part of a segment file, as listParts() lists it.
+  struct ListedPart {
+    std::string file;  // The segment file's name.
+    uint64_t offset = 0;
+    uint64_t length = 0;
+    PartKind kind = PartKind::HEADER;  // isMetadata(kind) tells navigation from data.
+    std::string space;  // Row space path, empty for the root.
+    std::string field;  // Physical field name, empty for a part of the segment.
+  };
+  // Lists, for each segment of the snapshot, the file headers, the catalog,
+  // version runs and ownership columns, every field's navigation parts (term
+  // routing data, column and block indexes, points directories, stored
+  // indexes, id filters), and the data parts of the fields named in
+  // `dataFields` (physical names, in any row space), or of every field with
+  // allData. Reads nothing from storage: it walks the decoded catalogs.
+  std::vector<ListedPart> listParts(std::span<const std::string_view> dataFields = {}, bool allData = false);
+  // Advises the cache of every listed part through one ReadRound on an
+  // operation scope, so reads that follow find them resident or loading.
+  // Best effort and asynchronous: it does not wait for the fills. Returns
+  // the number of parts advised.
+  size_t warm(std::span<const std::string_view> dataFields = {}, bool allData = false);
 
   std::shared_ptr<OrdMap> getOrdMap(std::string_view name);
 

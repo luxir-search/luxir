@@ -13,11 +13,13 @@
 
 namespace luxir {
 
+class Query;
 class ReadScope;
 class RequestMemTracker;
 class TermFactsCache;
 class ReadDeclarer;
-struct RootTermReads;
+struct TermReadUse;
+struct StreamUse;
 struct CachedFieldInfo;
 struct CachedTermInfo;
 
@@ -26,8 +28,9 @@ struct TermReadBatch {
   struct Demand {
     TermFactsCache& cache;
     CachedFieldInfo& field;
-    CachedTermInfo* term; // Null for independently requested field norms.
+    CachedTermInfo* term; // Null for a field-wide demand.
     SegmentSet segments;
+    uint8_t products = 0; // A field-wide demand's FIELD_NORMS or TERM_DICTIONARY.
   };
 
   void* owner = nullptr;
@@ -45,8 +48,15 @@ class TermReadResolver {
   enum class BindResult { Done, NeedsBatch };
   static BindResult bindTerm(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field,
                        std::string_view term, CachedTermInfo& info, uint8_t products, SegmentSet segments);
-  static size_t tryProducts(ReadScope& scope, TermFactsCache& cache, RootTermReads& root);
+  static size_t tryProducts(ReadScope& scope, TermFactsCache& cache, TermReadUse& root);
+  // A conjunction of exact terms reads by windows where its terms' whole docs
+  // would not fit the pin ceiling, and publishes its matches there. A scored
+  // lead is read and bound whole; only the other terms are windowed.
+  static void bindWindows(ReadScope& scope, TermFactsCache& cache, std::span<const StreamUse> products,
+                          const Query& owner, const CachedTermInfo* lead);
   static BindResult bindNorms(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field, SegmentSet segments);
+  static BindResult bindDictionaries(ReadScope& scope, TermFactsCache& cache, CachedFieldInfo& field,
+                                     SegmentSet segments);
 
 public:
   struct Checkpoint {
@@ -85,6 +95,14 @@ public:
 
   using Observer = std::function_ref<void(const WaveEvent&)>;
   static constexpr uint64_t SMALL_DICTIONARY_BYTES = 64ULL << 10;
+  // Leaves scanned dictionaries to the scans' on-demand reads, for comparisons.
+  static inline bool disableDictionariesForTests = false;
+  // Binds a conjunction's whole docs even when they exceed the pin ceiling, for comparisons.
+  static inline bool disableWindowsForTests = false;
+  // Leaves declared field parts to their suppliers' shared round, for comparisons.
+  static inline bool disableFieldPartsForTests = false;
+  // Trie plus block starts up to this size are read whole: about one request, and later lookups need no other.
+  static constexpr uint64_t SMALL_ROUTING_BYTES = 1ULL << 20;
 
   // Scope protects the views of all consumers, including certified cache hits.
   // Pass each cache once. Distinct caches may refer to the same dictionary.
@@ -93,6 +111,7 @@ public:
                               const TermReadBatch::Demand* initiating = nullptr,
                               const ReadDeclarer* projection = nullptr);
   static uint64_t setSmallDictionaryBytesForTests(uint64_t bytes);
+  static uint64_t setSmallRoutingBytesForTests(uint64_t bytes);
   static const Observer* setObserverForTests(const Observer* observer);
 };
 

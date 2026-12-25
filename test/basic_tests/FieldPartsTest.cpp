@@ -76,7 +76,7 @@ void checkCorruptRecord(const EncodedFieldRecord& record, std::vector<uint64_t> 
     EXPECT_THROW(FieldRecordCodec::fieldHeader(corrupt, NUM_DOCS), std::runtime_error) << (int)level;
   }
   ASSERT_EQ(FieldType::NUM_TOKENS_EXACT, record.field.header.flags & FieldType::NUM_TOKENS_EXACT);
-  for (auto bit : {FieldType::NUM_TOKENS_APPROX, 1 << 10, FieldType::ABSTRACT, FieldType::DERIVED}) {
+  for (auto bit : {FieldType::NUM_TOKENS_APPROX, 1 << 11, FieldType::ABSTRACT, FieldType::DERIVED}) {
     corrupt = record.bytes;
     std::array<char, MAX_VLONG_SIZE> encoded;
     auto* end = writeVLong(encoded.data(), flagsValue | bit);
@@ -113,6 +113,7 @@ void checkCorruptRecord(const EncodedFieldRecord& record, std::vector<uint64_t> 
   }
 
   terms.checkedVlong();  // Trie root.
+  terms.checkedVlong();  // Term directory length.
   terms.checkedVint();  // Dictionary file.
   terms.checkedVlong();  // Dictionary start.
   auto docsStart = record.headerBytes + terms.offset();
@@ -216,6 +217,69 @@ TEST(FieldRecordCodecTest, presentEmptySliceAtFileEnd) {
   EXPECT_EQ(0u, decoded->bytesColumn()->values.bytes);
 }
 
+TEST(FieldRecordCodecTest, stringDictionaryRoundTripsAndChecksItsParts) {
+  RAMDir dir;
+  PostingsWriter writer(dir, 1, 1, 2);
+  auto& field = writer.addField(ROOT, "dictionary");
+  field.header.type = FieldType::STRING;
+  field.header.flags = FieldType::COLUMN_STORED;
+  auto offset = Postings::LUXIR_HEADER.size();
+  // Two 3-byte entries, then the ordinals: at most one payload byte, then one descriptor.
+  field_parts::BytesColumn column;
+  column.values = {{0, offset}, 6};
+  column.ords = {{0, offset + 6}, 1, field_parts::OrdMode::PREDICTED, field_parts::OrdIndexing::RANK};
+  column.entries = 2;
+  column.valueBytes = 6;
+  std::array<uint64_t, 1> files{offset + 64};
+  auto decode = [&](const field_parts::BytesColumn& candidate) {
+    field.setColumn(WrittenColumn{candidate, 2, {2, {}}, {}, {}, {}});
+    EncodedFieldRecord record(field, 2);
+    return FieldRecordCodec::decode(record.bytes, 2, files, -1);
+  };
+  auto decoded = decode(column);
+  ASSERT_TRUE(decoded->bytesColumn());
+  EXPECT_EQ(column, *decoded->bytesColumn());
+  EXPECT_EQ(3, decoded->bytesStride());
+
+  auto single = column;
+  single.entries = 1;
+  single.ords.location = {0, offset + 3};
+  single.ords.valuesBytes = 0;
+  single.values.bytes = 3;
+  EXPECT_EQ(single, *decode(single)->bytesColumn());
+
+  // The record ends with the column: entries, plain size, then the ord column's
+  // options, file, offset and payload size, one byte each.
+  field.setColumn(WrittenColumn{column, 2, {2, {}}, {}, {}, {}});
+  EncodedFieldRecord record(field, 2);
+  ASSERT_LT(offset + 6, 128u);
+  auto end = record.bytes.size();
+  auto expectInvalid = [&](const std::vector<char>& bytes, std::string_view reason) {
+    try {
+      FieldRecordCodec::decode(bytes, 2, files, -1);
+      ADD_FAILURE() << "Expected corruption: " << reason;
+    } catch (const std::runtime_error& e) {
+      EXPECT_TRUE(std::string_view(e.what()).contains(reason)) << e.what();
+    }
+  };
+  ASSERT_EQ(2, record.bytes[end - 6]);
+  ASSERT_EQ(1, record.bytes[end - 4]);  // PREDICTED, indexed by rank.
+  ASSERT_EQ(1, record.bytes[end - 1]);
+  auto tooMany = record.bytes;
+  tooMany[end - 6] = 3;
+  expectInvalid(tooMany, "more dictionary entries than values");
+  auto direct = record.bytes;  // A DIRECT ord column records no payload size.
+  direct[end - 4] = 0;
+  direct.pop_back();
+  expectInvalid(direct, "dictionary ordinal mode");
+  auto docIndexed = record.bytes;
+  docIndexed[end - 4] = 3;
+  expectInvalid(docIndexed, "dictionary ordinal mode");
+  auto oversized = record.bytes;  // Two values over two entries take one bit each.
+  oversized[end - 1] = 2;
+  expectInvalid(oversized, "predicted ordinal payload size");
+}
+
 TEST(FieldRecordCodecTest, zeroDocRecordIsRejectedAndOmitted) {
   RAMDir dir;
   PostingsWriter writer(dir, 1, 1, 2);
@@ -245,6 +309,34 @@ TEST(FieldRecordCodecTest, zeroDocFieldWithPartsIsWriterMisuse) {
   field.setNorms({seg_location(0, IndexFormat::HEADER.size()), field_parts::NormsMode::FLAT});
   writeUnversionedRuns(writer);
   EXPECT_THROW(writer.finish(), std::logic_error);
+}
+
+TEST(FieldRecordCodecTest, textNormsPartMustMatchFlags) {
+  MemPool pool;
+  const auto offset = IndexFormat::HEADER.size();
+  const std::array<uint64_t, 1> files{offset + 1};
+  for (bool hasNorms : {false, true}) {
+    SCOPED_TRACE(hasNorms);
+    IndexFieldInfo field;
+    field.header = {.name = PackedTerm(pool, "text"), .type = FieldType::TEXT,
+                    .flags = FieldType::INDEX_DOCS_FREQS | FieldType::NUM_TOKENS_EXACT,
+                    .parts = {}, .docsWithField = 1, .indexedTotals = {}, .bounds = {}};
+    if (hasNorms) field.setNorms({seg_location(0, offset), field_parts::NormsMode::FLAT});
+    else field.header.flags |= FieldType::OMIT_NORMS;
+    EncodedFieldRecord valid(field, 1);
+    valid.check(1, files);
+
+    field.header.flags ^= FieldType::OMIT_NORMS;
+    EXPECT_THROW(EncodedFieldRecord(field, 1), std::logic_error);
+    // Both flag values have a two-byte encoding. Flip OMIT_NORMS in the
+    // second byte to keep the valid record's parts and their bytes intact.
+    InputStream input(valid.bytes.data(), valid.bytes.data() + valid.bytes.size());
+    input.checkedPackedTerm();
+    input.checkedVint();  // Type.
+    valid.bytes[(size_t)input.offset() + 1] ^= (char)(FieldType::OMIT_NORMS >> 7);
+    EXPECT_THROW(FieldRecordCodec::fieldHeader(valid.bytes, 1), SegmentCorruptError);
+    EXPECT_THROW(FieldRecordCodec::decode(valid.bytes, 1, files, 0), SegmentCorruptError);
+  }
 }
 
 TEST(FieldRecordCodecTest, intervalValuesRequireBounds) {
@@ -544,7 +636,7 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
   ASSERT_TRUE(norms);
   termsField.setNorms(*norms);
 
-  auto& plain = addField("no_positions", FieldType::TEXT, FieldType::INDEX_DOCS_FREQS);
+  auto& plain = addField("no_positions", FieldType::TEXT, FieldType::INDEX_DOCS_FREQS | FieldType::OMIT_NORMS);
   TextWriter noPositions(writer);
   noPositions.startField(ROOT, plain);
   noPositions.startTerm(term);
@@ -699,7 +791,13 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
     reject("vec", [](auto& record) { record.field.bytes.vectorEncoding = (uint8_t)VectorEncoding::BIT + 1; },
            "unknown vector encoding");
     reject("bytes", [](auto& record) { record.field.bytes.vectorEncoding = (uint8_t)VectorEncoding::F16; },
-           "vector encoding on a non-vector column");
+           "vector options on a non-vector column");
+    reject("bytes", [](auto& record) { record.field.bytes.vectorWrittenUnit = true; },
+           "vector options on a non-vector column");
+    reject("vec", [](auto& record) {
+      record.field.bytes.vectorEncoding = (uint8_t)VectorEncoding::BIT;
+      record.field.bytes.vectorWrittenUnit = true;
+    }, "bit column recorded as unit vectors");
     reject("vec", [](auto& record) {
       record.field.bytes.vectorEncoding = (uint8_t)VectorEncoding::F16;
       record.field.bytes.values.bytes = 7;
@@ -832,7 +930,7 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
   EXPECT_FALSE(numInfo.bytesColumn());
   IntColReader currentNumbers(postings, numInfo);
   IntColReader::Iterator numberDocs(currentNumbers);
-  IntColReader numberAtSlice(blocks.data(), indexBytes, NUM_DOCS);
+  IntColReader numberAtSlice(blocks, indexBytes, NUM_DOCS);
   IntColReader::Iterator slicedNumbers(numberAtSlice);
   for (int32_t i = 0; i < NUM_DOCS; ++i) {
     ASSERT_EQ(i, slicedNumbers.next());
@@ -910,7 +1008,7 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
   const auto& normInfo = textInfo;
   EXPECT_EQ(*normInfo.norms(), *norms);
   EXPECT_EQ((uint64_t)normCount, textInfo.normsValues(NUM_DOCS).bytes);
-  EXPECT_EQ(alternate ? field_parts::NormsMode::SPARSE : field_parts::NormsMode::FLAT, norms->mode);
+  EXPECT_EQ(alternate ? field_parts::NormsMode::CONSTANT : field_parts::NormsMode::FLAT, norms->mode);
   EXPECT_EQ(2u, NormsReader(postings, normInfo).value(0));
   EXPECT_EQ(alternate, prepared.presence.bitmap.has_value());
   if (prepared.presence.bitmap) {

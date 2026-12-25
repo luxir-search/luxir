@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <future>
 #include <barrier>
+#include <fstream>
+#include <semaphore>
+#include "luxir/store/FSReadHandle.h"
 #include "luxir/store/cache/CacheDirectory.h"
 #include "luxir/store/StorageAllocationAccount.h"
 #include "luxir/store/StorageReadError.h"
@@ -18,7 +21,7 @@ using namespace luxir::test;
 using namespace std::chrono_literals;
 
 namespace {
-constexpr uint64_t CHUNK = 4096;
+const uint64_t CHUNK = minCacheChunk();
 
 cache::CacheOptions options(uint64_t budget = 4ULL << 20) {
   cache::CacheOptions result;
@@ -53,8 +56,9 @@ struct Fixture {
   std::shared_ptr<CacheStorage> cache;
   std::shared_ptr<Sources> sources = std::make_shared<Sources>(ram);
   CacheDirectory dir;
-  explicit Fixture(uint64_t budget = 4ULL << 20)
-      : cache(std::make_shared<CacheStorage>(options(budget), node)), dir(sources, cache, incarnation) {}
+  explicit Fixture(uint64_t budget = 4ULL << 20) : Fixture(options(budget)) {}
+  explicit Fixture(const cache::CacheOptions& settings)
+      : cache(std::make_shared<CacheStorage>(settings, node)), dir(sources, cache, incarnation) {}
 };
 
 TEST(CacheDirectoryTest, ReservationsAreBoundedNonReclaimingAndRollBackTheHierarchy) {
@@ -282,6 +286,182 @@ TEST(CacheDirectoryTest, SourceThrottlingRetriesInsideTheSharedFetch) {
   EXPECT_EQ('x', scope.pin(part.subrange(0, 1))[0]);
   EXPECT_EQ('x', scope.pin(part.subrange(2 * CHUNK, 1))[0]);
   EXPECT_EQ(1u, f.cache->engine()->stats().fetchRetries);
+}
+
+TEST(CacheDirectoryTest, ASourceGapOrTheKnobMergesScatteredAsksIntoOneRead) {
+  class GapSource final : public ReadSource {
+    std::shared_ptr<ReadSource> inner;
+    uint64_t gap;
+  public:
+    GapSource(std::shared_ptr<ReadSource> inner, uint64_t gap) : inner(std::move(inner)), gap(gap) {}
+    uint64_t size() const override { return inner->size(); }
+    const ReadIdentity& identity() const override { return inner->identity(); }
+    Shape shape() const override { auto shape = inner->shape(); shape.gapBytes = gap; return shape; }
+    void read(std::span<const ReadOp> ops, ReadDone done) noexcept override { inner->read(ops, std::move(done)); }
+  };
+  // Source gap, knob, ops for eight asks on every other chunk. A set knob wins, even under a chunk.
+  for (auto [gap, knob, ops] : {std::tuple{0ul, 0ul, 8ul}, {CHUNK, 0ul, 1ul}, {0ul, CHUNK, 1ul}, {4 * CHUNK, CHUNK / 2, 8ul}}) {
+    auto settings = options();
+    settings.mergeGapBytes = knob;
+    Fixture f(settings);
+    put(*f.ram, "f", std::string(16 * CHUNK, 'x'));
+    auto counted = std::make_shared<CountingReadSource>(f.ram->openSource("f"));
+    f.sources->sources["f"] = std::make_shared<GapSource>(counted, gap);
+    auto file = f.dir.openFile("f"); auto part = ReadPart::wholeFile(*file, PartKind::DOCS);
+    ReadScope scope(ReadRole::REQUEST, {});
+    ReadRound round(scope);
+    for (uint64_t i = 0; i < 8; ++i) round.require(part.subrange(i * 2 * CHUNK, 1));
+    round.submit(); round.wait();
+    for (size_t i = 0; i < 8; ++i) { ASSERT_TRUE(round.ok(i)) << i; EXPECT_EQ('x', round.view(i)[0]); }
+    EXPECT_EQ(ops, counted->snapshot().ops) << gap << " " << knob;
+    EXPECT_EQ(ops == 1 ? 7 * CHUNK : 0, f.cache->engine()->stats().gapBytes);
+  }
+}
+
+TEST(CacheDirectoryTest, ManyColdFilesOnPreadQueueOnTheReadPoolWithoutRefusals) {
+  std::string path = "/tmp/luxir-cache-pool-XXXXXX";
+  ASSERT_NE(nullptr, ::mkdtemp(path.data()));
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  const int files = 64, ranges = 4;
+  const uint64_t stride = 512 * 1024;
+  auto wanted = [&](size_t slot) { return (char)('a' + (slot / ranges + slot % ranges) % 26); };
+  for (int i = 0; i < files; ++i) {
+    auto name = std::filesystem::path(path) / std::to_string(i);
+    std::ofstream out(name, std::ios::binary);
+    for (int r = 0; r < ranges; ++r) {
+      out.seekp((std::streamoff)(r * stride));
+      out.put(wanted(i * ranges + r));
+    }
+    out.close();
+    ASSERT_TRUE(out);
+    std::filesystem::resize_file(name, (ranges - 1) * stride + CHUNK);  // Sparse.
+  }
+
+  for (bool fromCompletion : {false, true}) {
+    SCOPED_TRACE(fromCompletion);
+    auto node = std::make_shared<StorageMemory>();
+    auto incarnation = node->child("incarnation");
+    {
+      auto reads = std::make_shared<FSReadContext>();
+      auto fs = std::make_shared<FSDirectory>(path, std::filesystem::path(), std::make_shared<FSDirectory::ParentSync>(),
+                                             std::filesystem::path(), reads);
+      auto pool = reads->pool();
+      ASSERT_EQ(4u, pool->concurrency());
+      auto settings = options(64ULL << 20);
+      settings.maxReadBytes = CHUNK;
+      settings.transientRetries = 0;
+      auto cache = std::make_shared<CacheStorage>(settings, node);
+      CacheDirectory dir(fs, cache, incarnation);
+      std::vector<std::shared_ptr<InputFile>> opened;
+      for (int i = 0; i < files; ++i) opened.push_back(dir.openFile(std::to_string(i)));
+      auto require = [&](ReadRound& round) {
+        for (auto& file : opened) {
+          for (int r = 0; r < ranges; ++r) round.require(ReadPart(*file, r * stride, 1, PartKind::DOCS).whole());
+        }
+      };
+      auto verify = [&](ReadRound& round) {
+        round.wait();
+        size_t settled = 0;
+        for (int i = 0; i < files * ranges; ++i) {
+          if (round.ok(i)) {
+            ++settled;
+            EXPECT_EQ(wanted(i), round.view(i)[0]) << i;
+          }
+        }
+        EXPECT_EQ(files * ranges, settled);
+      };
+      auto before = incarnation->bytes();
+      ReadScope scope(ReadRole::REQUEST, {});
+      ReadRound round(scope);
+      require(round);
+
+      // The marker after the trigger read is queued before the callback can submit. It parks the
+      // last worker after the callback has returned and ahead of every read the callback submitted.
+      struct Gates {
+        std::counting_semaphore<4> parked;
+        std::counting_semaphore<4> leave;
+        std::binary_semaphore submitted;
+        Gates() : parked(0), leave(0), submitted(0) {}
+      };
+      auto parkWorkers = [&](const std::shared_ptr<Gates>& gates, int count) {
+        for (int i = 0; i < count; ++i) {
+          if (!pool->enqueue([gates] { gates->parked.release(); gates->leave.acquire(); })) return false;
+        }
+        for (int i = 0; i < count; ++i) {
+          if (!gates->parked.try_acquire_for(10s)) return false;
+        }
+        return true;
+      };
+      auto gates = std::make_shared<Gates>();
+      auto trigger = fs->openSource("0");
+      char byte = 0;
+      std::binary_semaphore start(0), callbackDone(0);
+      std::exception_ptr triggerError;
+      bool ranInline = false;
+      auto caller = std::this_thread::get_id();
+      std::jthread submitter;
+      {
+        bool issuedTrigger = false;
+        bool releasedStart = false;
+        auto release = scope_guard([&] {
+          if (!releasedStart) start.release();
+          gates->leave.release(4);
+          if (issuedTrigger) callbackDone.acquire();
+        });
+        ASSERT_TRUE(parkWorkers(gates, fromCompletion ? 3 : 4));
+        if (fromCompletion) {
+          issuedTrigger = true;
+          ReadOp op = {0, 1, &byte};
+          trigger->read(std::span(&op, 1), [&](size_t, std::exception_ptr error) noexcept {
+            triggerError = std::move(error);
+            ranInline = std::this_thread::get_id() == caller;
+            if (!triggerError && !ranInline) {
+              start.acquire();
+              round.submit();
+            }
+            callbackDone.release();
+          });
+          ASSERT_TRUE(pool->enqueue([gates] { gates->submitted.release(); gates->leave.acquire(); }));
+          start.release();
+          releasedStart = true;
+        } else {
+          submitter = std::jthread([&] { round.submit(); gates->submitted.release(); });
+        }
+        ASSERT_TRUE(gates->submitted.try_acquire_for(10s)) << "submit blocked with the pool occupied";
+        auto queued = cache->engine()->stats();
+        EXPECT_EQ(files * ranges * CHUNK, queued.loadingBytes);
+        EXPECT_EQ(0u, queued.fetches);
+        EXPECT_EQ(0u, queued.fetchFailures);
+        EXPECT_EQ(0u, queued.fetchRetries);
+        EXPECT_EQ(before + queued.loadingBytes, incarnation->bytes());
+        EXPECT_EQ(queued.chargedBytes, node->bytes());
+      }
+      if (submitter.joinable()) submitter.join();
+      ASSERT_FALSE(triggerError);
+      ASSERT_FALSE(ranInline);
+      if (fromCompletion) { EXPECT_EQ(wanted(0), byte); }
+      verify(round);  // The round rejects multiple settlements of any slot.
+      auto cold = cache->engine()->stats();
+      EXPECT_EQ((uint64_t)(files * ranges), cold.fetches);
+      EXPECT_EQ(0u, cold.fetchFailures);
+      EXPECT_EQ(0u, cold.fetchRetries);
+      EXPECT_EQ(0u, cold.loadingBytes);
+
+      ReadScope warmScope(ReadRole::REQUEST, {});
+      ReadRound warm(warmScope);
+      require(warm);
+      warm.submit();
+      verify(warm);
+      EXPECT_EQ(cold.fetches, cache->engine()->stats().fetches);
+
+      // Wait for the workers to leave the completions before checking teardown's accounts.
+      auto drain = std::make_shared<Gates>();
+      auto release = scope_guard([&] { drain->leave.release(4); });
+      ASSERT_TRUE(parkWorkers(drain, 4));
+    }
+    EXPECT_EQ(0u, incarnation->bytes());
+    EXPECT_EQ(0u, node->bytes());
+  }
 }
 
 TEST(CacheDirectoryTest, NodeRefusalAtConstructionIsAnAPIResourceError) {

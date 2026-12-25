@@ -18,6 +18,7 @@
 #include <xxhash.h>
 #include "Directory.h"
 #include "FSReadHandle.h"
+#include "luxir/util/ApiError.h"
 #include "luxir/util/Signal.h"
 #include "luxir/util/Uuid.h"
 #include "luxir/util/luxir_util.h"
@@ -146,9 +147,10 @@ class FSFile : public File {
   friend class OutputStream;
   friend class FSDirectory;
 
-  std::filesystem::path path_;
-  std::filesystem::path tmpPath_;  // write to temp, install create-only on finish
-  int fd_ = -1;
+  std::filesystem::path path;
+  std::filesystem::path tempDirectory;
+  std::filesystem::path tempPath;  // Owned until finishFile unlinks it.
+  int fd = -1;
   size_t fileSize_ = 0;
   XXH3_state_t hash;
 
@@ -157,25 +159,26 @@ class FSFile : public File {
   size_t bufCapacity_ = 0;
 
   static constexpr size_t START_BUFFER_SIZE = 1024;
-  static constexpr size_t MAX_BUFFER_SIZE = 0x20000; // 128 KiB
 
-  void openFd() {
-    if (fd_ >= 0) return;
-    fd_ = ::open(tmpPath_.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd_ < 0) {
-      throw FileIOException("FSFile: failed to create file: " + tmpPath_.string() + ": " + strerror(errno));
+  void openFd();
+
+  void closeFd() {
+    if (fd >= 0) {
+      ::close(fd);
+      fd = -1;
     }
   }
 
   void writeToFd(const char* data, size_t len) {
     XXH3_64bits_update(&hash, data, len);
     while (len > 0) {
-      auto n = ::write(fd_, data, len);
+      auto n = ::write(fd, data, len);
       if (n < 0) {
-        throw FileIOException("FSFile: write failed for: " + path_.string() + ": " + strerror(errno));
+        int error = errno;
+        throw FileSystemIOError("FSFile: write failed for: " + path.string() + ": " + strerror(error), error);
       }
       if (n == 0) {
-        throw FileIOException("FSFile: write returned zero for: " + path_.string());
+        throw FileIOException("FSFile: write returned zero for: " + path.string());
       }
       data += n;
       len -= (size_t)n;
@@ -194,9 +197,15 @@ class FSFile : public File {
     os.start = os.pos = os.end = nullptr;
 
     if (!deferNewBuff) {
-      size_t needed = std::max(START_BUFFER_SIZE, std::min(bufCapacity_ > 0 ? bufCapacity_ << 1 : START_BUFFER_SIZE, MAX_BUFFER_SIZE));
+      if (minCapacity > writeBufferLimit)
+        throw ResourceExhaustedError("contiguous file buffer exceeds the merge allowance", "merge_posting_workspace_limit");
+      size_t preferred = std::min(NORMAL_WRITE_BUFFER, writeBufferLimit);
+      size_t needed = std::max(START_BUFFER_SIZE, std::min(bufCapacity_ * 2, preferred));
       needed = std::max(needed, minCapacity);
       if (bufCapacity_ != needed) {
+        // The previous buffer was written above. Only the new capacity is live.
+        buf_.reset();
+        bufCapacity_ = 0;
         buf_ = std::make_unique_for_overwrite<char[]>(needed);
         bufCapacity_ = needed;
       }
@@ -211,26 +220,15 @@ class FSFile : public File {
   }
 
 public:
-  FSFile(std::string_view name, const std::filesystem::path& path)
-      : File(name), path_(path), tmpPath_(path.string() + ".tmp") {
+  FSFile(std::string_view name, std::filesystem::path path, std::filesystem::path tempDirectory)
+      : File(name), path(std::move(path)), tempDirectory(std::move(tempDirectory)) {
     XXH3_64bits_reset(&hash);
   }
 
-  ~FSFile() override {
-    if (fd_ >= 0) {
-      ::close(fd_);
-    }
-  }
+  ~FSFile() override;
 
   size_t size() override { return fileSize_; }
   uint64_t digest() const override { return XXH3_64bits_digest(&hash); }
-
-  void closeFd() {
-    if (fd_ >= 0) {
-      ::close(fd_);
-      fd_ = -1;
-    }
-  }
 
   void destructiveAppend(RAMFile& in) override {
     auto otherSize = in.size();
@@ -263,9 +261,9 @@ private:
   std::filesystem::path basePath_;
   std::filesystem::path durabilityRoot;
   std::shared_ptr<ParentSync> parents;
-  std::filesystem::path publishTemps;
   std::shared_ptr<FSReadContext> reads;  // One lazy I/O pool shared by the backend's directory views.
   ReadIdentity identity;
+  bool checkWriteback; // Private staging verifies the temp fd before installing its name.
 
   static PublicationVersion versionOf(int fd, std::span<const std::byte> bytes);
 
@@ -284,6 +282,12 @@ private:
   }
 
 public:
+  std::optional<uint64_t> availableBytes() const override {
+    std::error_code error;
+    auto space = std::filesystem::space(basePath_, error);
+    if (error || space.available == (uintmax_t)-1) return {};
+    return space.available;
+  }
   Capabilities capabilities() const override {
     return HARD_LINK | ATOMIC_RENAME | DURABLE_SYNC | MEMORY_MAPPED | (identity.backend == "shared_fs" ? REMOTE : 0);
   }
@@ -297,7 +301,7 @@ public:
   explicit FSDirectory(const std::filesystem::path& path, std::filesystem::path root = {},
                        std::shared_ptr<ParentSync> parents = std::make_shared<ParentSync>(),
                        std::filesystem::path publishTemps = {}, std::shared_ptr<FSReadContext> reads = {},
-                       ReadIdentity identity = {});
+                       ReadIdentity identity = {}, bool checkWriteback = false);
 
   void listFiles(std::vector<FileInfo>& target) override {
     if (!std::filesystem::exists(basePath_)) return;
@@ -329,7 +333,7 @@ public:
 
   std::unique_ptr<File> createFile(std::string_view name) override {
     std::filesystem::create_directories(basePath_);
-    return std::make_unique<FSFile>(name, filePath(name));
+    return std::make_unique<FSFile>(name, filePath(name), privateTemps);
   }
 
   bool deleteFile(std::string_view name) override {
@@ -361,18 +365,7 @@ public:
     }
   }
 
-  void finishFile(File& file) override {
-    auto& fsFile = dynamic_cast<FSFile&>(file);
-    // If nothing was ever flushed (empty file), still create it on disk
-    if (fsFile.fd_ < 0) {
-      fsFile.openFd();
-    }
-    fsFile.closeFd();
-    if (::link(fsFile.tmpPath_.c_str(), fsFile.path_.c_str()) < 0) {
-      throw FileIOException("File install failed: " + fsFile.path_.string() + ": " + strerror(errno));
-    }
-    if (::unlink(fsFile.tmpPath_.c_str()) < 0) throw FileIOException("Cannot remove file temp: " + fsFile.tmpPath_.string());
-  }
+  void finishFile(File& file) override;
 
   std::optional<Publication> readPublished(std::string_view name) override;
 
@@ -386,6 +379,7 @@ public:
       int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
       if (fd < 0) throw FileIOException("Cannot open directory for fsync: " + path.string() + ": " + strerror(errno));
       auto close = scope_guard([&] { ::close(fd); });
+      Signal::emit("fsDirectorySyncOpened", (void*)&path, &fd);
       if (::fsync(fd) < 0) throw FileIOException("Directory fsync failed: " + path.string() + ": " + strerror(errno));
       Signal::emit("fsSynced", (void*)&path);
     };

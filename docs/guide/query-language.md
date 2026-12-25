@@ -306,6 +306,11 @@ The same positional rule applies to match-all, numeric and geo ranges, prefix,
 wildcard, regex, and term-range queries: their default constant is `1` and a
 required clause contributes `0`. Filter and prohibited clauses never score.
 
+The filters of a request can make its main query such a required clause, so a
+main query like `rating_i:5` scores `1` without filters and may score `0` with
+them. Hits and counts are the same. If something uses the score, such as a sort
+expression or a fusion of lists, set it: `rating_i:5^=1`.
+
 Prefix and fuzzy text is folded the way the field folds - `title_t:Runn*`
 finds what "Runner" indexed - but never split into words. On unanalyzed
 string fields a configured normalizer applies without splitting the value;
@@ -313,10 +318,23 @@ otherwise the text is used exactly as written, so `author_s:Herbet~1` finds
 `Herbert` while `author_s:herbet~1` does not on a string field with no
 normalizer.
 
-Fuzzy matching currently requires the first byte to match exactly (the
+Fuzzy distance counts characters (Unicode code points), and swapping two
+adjacent characters is one edit, so `teh~1` finds "the" and `cafe~1` finds
+"caf&eacute;". Fuzzy matching requires the first character to match exactly (the
 default `prefix_length` is 1, which bounds the scan); `hte~1` will not find
 "the". Pass `prefix_length=0` through the `fuzzy(...)` function to trade a
-wider scan for first-position typos.
+wider scan for first-position typos. The function form also takes
+Elasticsearch-style `fuzziness` (`AUTO`, `AUTO:low,high`, `0`, `1`, `2`),
+`transpositions=false`, and a `rewrite`:
+
+```
+fuzzy(herbet, field=author_s, fuzziness="AUTO:4,7", transpositions=false)
+fuzzy(herbet, field=author_s, rewrite=constant_score)
+match(quikc brwon, field=title_t, operator=AND, fuzziness=AUTO)
+```
+
+Quote `AUTO:low,high` in a function argument, since `,` separates arguments.
+See [Fuzzy](query-reference.md#fuzzy) for the options.
 
 ## Wildcards and regular expressions
 
@@ -414,7 +432,9 @@ reference:
 match(dune messiah, field=title_t, operator=AND, min_match=2)
 phrase(dune messiah, field=title_t)
 phrase(dune messiah, field=title_t, slop=2)
+match_phrase_prefix(dune mess, field=title_t)
 fuzzy(smith, field=name_s, max_edits=2, prefix_length=0)
+match(smiht jon, field=name_t, fuzziness=AUTO)
 prefix(mess, field=title_t)
 prefix(m, field=title_t, max_expansions=50)
 wildcard(du*, field=title_t)
@@ -426,7 +446,8 @@ boost(title_t:dune, boost=2)
 constant_score(status_s:active AND year_i:>=1960, score=1.0)
 rescore(title_t:dune, expr=score * log1p(popularity_i))
 boolean(required=[status_s:active], optional=[title_t:dune, title_t:messiah], min_match=1)
-simple_query($user_input, fields=[title_t, body_t], operator=AND)
+simple_query($user_input, fields=[title_t^2, body_t], operator=AND)
+simple_query($user_input, fields=[title_t^2, body_t], qualifiers=[author_s, "*_attr"])
 multi_match(dune messiah, fields=[title_t^2, description_t], operator=and)
 multi_match(dune, fields=[title_t^2, description_t], mode=per_field, tie=0)
 dis_max(queries=[title_t:dune, description_t:dune], tie=0.3)
@@ -461,6 +482,11 @@ multi_match(dune messiah, fields=[title_t^2, description_t], mode=per_field, phr
 Objects can nest; `phrase={}` supplies a present message with its default
 values, requesting an exact phrase. Unknown and duplicate members are errors.
 Query arguments take sub-expressions, as in `boost(title_t:dune, boost=2)`.
+
+The [`qualifiers`](query-reference.md#qualifiers) of `simple_query`, the names
+that can be typed in its input, are a list here, as in
+`qualifiers=[title_t, "*_attr"]`. Names with `fields` or `filter` need the
+structured form of the query.
 
 Quoting an argument protects it from the grammar but does not change what
 it means: `match("foo bar")` and `match(foo bar)` search the same text. Use

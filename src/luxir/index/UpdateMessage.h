@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <deque>
 #include "CommitSnapshot.h"
 #include "Inverter.h"
@@ -32,7 +33,8 @@ public:
   // making this an atomic is not enough to avoid race conditions since we also depend on coordination with
   // inverter->updateMessage, among other things.
   uint32_t leftToFlush = 0;
-
+  // Constructed when the commit is admitted, for the slow-commit log.
+  std::chrono::steady_clock::time_point admitted = std::chrono::steady_clock::now();
 };
 
 // An update message to be processed by the TBB update flow graph.
@@ -48,6 +50,11 @@ public:
   // Called after all operations are complete.  Would typically delete this instance if it was heap allocated.
   // Consumers of UpdateMessage will not touch it after this call.
   virtual void done(IndexWriter& iw) = 0;
+
+  // Whether handling this message adds documents to an inverter.  Such a
+  // message may be held back while the indexing RAM budget is full
+  // (IndexWriter::submitUpdate); commits and deletes never are.
+  virtual bool addsDocuments() const { return false; }
 
   // Internal commit-kind enum.  The proto API exposes commit-or-not via presence of
   // luxir::api::CommitParams; SILENT_COMMIT and CONSISTENT_COMMIT are placeholders for future
@@ -67,6 +74,14 @@ public:
   // IndexWriter::startUpdateBody).  0 = commit immediately.
   int64_t commit_within_ms = 0;
   int32_t maxSegments = 0;  // 0 means no client-requested merge target.
+  // With maxSegments: reach it only through merges that respect the
+  // collection's merge caps and working-set gate (CommitParams.respect_merge_caps).
+  bool respectMergeCaps = false;
+
+  // An update request from a client (any transport): admission refuses it
+  // once the writer stopped admission (IndexWriter::stopAdmission). Commits,
+  // merges and maintenance the engine submits itself are not.
+  bool fromRequest = false;
 
   // Internal synthetic commits use this to publish an already-produced segment
   // layout without flushing unrelated inverter state that arrived later.
@@ -91,8 +106,11 @@ public:
   /// Filled in by the IndexWriter when the message is received.  Do not change.
   /// A message rejected at the graph entry (closed writer) keeps these defaults.
   uint64_t updateVersion = 0;         // Durable version used for document and delete ordering
+  uint64_t writerEpoch = 0;           // Epoch of the writer that assigned updateVersion
   std::shared_ptr<Schema> schema;     // Pinned at writer admission, before assigning sequence numbers
   uint64_t updateOrdinal = 0;         // Session-local, 0-based update sequencer tag
+  // When the message was submitted; its queue wait runs from here to processing.
+  std::chrono::steady_clock::time_point submitted;
   uint64_t commitNum = 0;             // The 0-based commit number of this update, used to ensure commits are finished in order
   std::unique_ptr<CommitInfo> commitInfo;  // Commit info for this update, if any.  This is set by the IndexWriter when the commit is processed.
 
@@ -102,8 +120,7 @@ public:
 class MergeMessage : public UpdateMessage {
 public:
   UpdateMessage* forcedBy = nullptr;  // Client commit whose layout promise this merge completes.
-  // An earlier policy merge in this chain changed the layout.
-  bool publishOnDrain = false;
+  bool publishesIdleLayout = false;
 };
 
 }

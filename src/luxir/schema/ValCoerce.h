@@ -58,6 +58,11 @@ inline bool isNull(const api::Val& val) {
       || std::holds_alternative<google::protobuf::NullValue>(val.kind);
 }
 
+inline bool isEmptyString(const api::Val& val) {
+  auto s = std::get_if<std::string_view>(&val.kind);
+  return s && s->empty();
+}
+
 inline bool isArray(const api::Val& val) {
   return std::holds_alternative<api::ArrVal>(val.kind)
       || std::holds_alternative<api::ArrStr>(val.kind)
@@ -251,6 +256,17 @@ inline std::string_view toText(const api::Val& val, std::string_view fieldName,
   if (auto d = std::get_if<double>(&val.kind)) return toTextScalar(*d, fieldName, buf);
   if (auto f = std::get_if<float>(&val.kind)) return toTextScalar(*f, fieldName, buf);
   throwCoerce(fieldName, val, "text");
+}
+
+// The indexed form of a document id: strings and bytes as given, numbers and
+// booleans in canonical text (so 123 and "123" are the same id). nullopt for no
+// value, null or the empty string; arrays and maps throw. Valid while val and
+// buf live.
+inline std::optional<std::string_view> idText(const api::Val& val, std::span<char> buf) {
+  if (isNull(val)) return std::nullopt;
+  auto text = toText(val, "id", buf);
+  if (text.empty()) return std::nullopt;
+  return text;
 }
 
 // Visit the elements of an array-arm Val as scalar Vals, for element-wise

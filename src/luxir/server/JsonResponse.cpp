@@ -419,19 +419,34 @@ void appendWarnings(std::string& out, std::span<const luxir::api::Warning> warni
   out += ']';
 }
 
+// The error object; `fields` (pairs of name and value) render as its
+// "fields" object when there are any.
+template <class Fields>
 void appendError(std::string& out, std::string_view kind, std::string_view code,
-                 std::string_view message) {
+                        std::string_view message, const Fields& fields) {
   out += R"({"kind":)";
   appendJsonString(out, kind);
   out += R"(,"code":)";
   appendJsonString(out, code);
   out += R"(,"message":)";
   appendJsonString(out, message);
+  if (!fields.empty()) {
+    out += R"(,"fields":{)";
+    bool first = true;
+    for (const auto& [name, value] : fields) {
+      if (!first) out += ',';
+      first = false;
+      appendJsonString(out, name);
+      out += ':';
+      appendJsonString(out, value);
+    }
+    out += '}';
+  }
   out += '}';
 }
 
 void appendError(std::string& out, const luxir::api::Error& error) {
-  appendError(out, luxir::errorKindName((luxir::ErrorKind)error.kind), error.code, error.message);
+  appendError(out, luxir::errorKindName((luxir::ErrorKind)error.kind), error.code, error.message, error.fields);
 }
 
 template <bool Int64Str>
@@ -488,6 +503,12 @@ void appendExecutionProfile(std::string& out, const luxir::api::ExecutionProfile
   appendInt<Int64Str>(out, profile.pinned_bytes);
   out += R"(,"pinned_peak_bytes":)";
   appendInt<Int64Str>(out, profile.pinned_peak_bytes);
+  out += R"(,"read_rounds":)";
+  appendInt<Int64Str>(out, profile.read_rounds);
+  out += R"(,"read_ranges":)";
+  appendInt<Int64Str>(out, profile.read_ranges);
+  out += R"(,"read_bytes":)";
+  appendInt<Int64Str>(out, profile.read_bytes);
   if (!profile.pin_protection.empty()) {
     out += R"(,"pin_protection":)";
     appendJsonString(out, profile.pin_protection);
@@ -591,6 +612,14 @@ void appendFacetResult(std::string& out, const luxir::api::FacetResult& facet) {
   if (facet.missing.has_value()) {
     out += R"(,"missing":)";
     appendInt<Int64Str>(out, *facet.missing);
+  }
+  if (facet.sum_other_counts.has_value()) {
+    out += R"(,"sum_other_counts":)";
+    appendInt<Int64Str>(out, *facet.sum_other_counts);
+  }
+  if (facet.next_after.has_value()) {
+    out += R"(,"next_after":)";
+    appendOpVal<Int64Str>(out, *facet.next_after);
   }
   out += '}';
 }
@@ -800,6 +829,7 @@ bool frameDocRun(const DocRun& run, DocLinesState& state,
       first = false;
     }
     if (state.multiOp) {
+      if (!first) marker += ',';
       marker += R"("op":)";
       appendJsonString(marker, run.op);
       first = false;
@@ -865,7 +895,7 @@ std::string renderErrorBody(const ErrorInfo& info, std::string_view requestId) {
     out += ',';
   }
   out += R"("error":)";
-  appendError(out, errorKindName(info.kind), info.code, info.message);
+  appendError(out, errorKindName(info.kind), info.code, info.message, info.fields);
   out += '}';
   return out;
 }

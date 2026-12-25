@@ -26,6 +26,7 @@
 #include "test/QueryBuild.h"
 #include "test/SchemaBuilder.h"
 #include "test/TaskSpawnCounter.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/query/BooleanWeight.h"
 #include "luxir/query/ParseContext.h"
 #include "luxir/query/ProtobufQueryParser.h"
@@ -1776,7 +1777,7 @@ TEST_F(SearchEngineTest, wholeMembershipCachesPureCountQueryFamilies) {
                 req->errorMsg().find("query boost product must be finite"));
       EXPECT_EQ(0, SkipStats::cacheFirstMembershipWeightSkips);
     }
-    if (name == "duplicate terms") {
+    if (name == "duplicate terms") {  // whose boosts add up to more than a float holds
       auto req = localReq(helper.getSearchEngine());
       req->collection(collection);
       auto& topDocs = req->topDocs("q").countLimit().limit(0);
@@ -1791,11 +1792,7 @@ TEST_F(SearchEngineTest, wholeMembershipCachesPureCountQueryFamilies) {
 
       SkipStatsGuard stats;
       req->execute(false);
-      EXPECT_FALSE(req->ok());
-      EXPECT_NE(std::string::npos,
-                req->errorMsg().find(
-                    "summed duplicate-clause boost must be finite"));
-      EXPECT_EQ(0, SkipStats::cacheFirstMembershipWeightSkips);
+      EXPECT_TRUE(req->ok()) << req->errorMsg();
     }
   }
 
@@ -3352,8 +3349,9 @@ TEST_F(SearchEngineTest, wholeFieldSortContinuationGatesAndScoreExclusions) {
   EXPECT_EQ(2, emptyHit.constants);
   EXPECT_EQ(0, emptyBypass.bypasses + emptyBuild.builds + emptyHit.hits);
   EXPECT_EQ(0, emptyBuild.cachedBestFirst + emptyHit.cachedBestFirst);
-  EXPECT_EQ(2, emptyBuild.ladderFallbacks);
-  EXPECT_EQ(2, emptyHit.ladderFallbacks);
+  // Cached storage serves the empty sort without the ladder.
+  EXPECT_EQ(cachedStorage() ? 0 : 2, emptyBuild.ladderFallbacks);
+  EXPECT_EQ(cachedStorage() ? 0 : 2, emptyHit.ladderFallbacks);
 }
 
 TEST_F(SearchEngineTest, uncacheableFieldSortKeepsItsOrdinarySource) {
@@ -3379,6 +3377,7 @@ TEST_F(SearchEngineTest, uncacheableFieldSortKeepsItsOrdinarySource) {
     };
     auto inspection = makeRequest();
     auto* root = ProtobufSearchParser(*inspection).parse();
+    ReadFrameBinding inspectionReads(ReadFrame::independent(&inspection->readScope));
     inspection->materialize();
     auto* op = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
     ASSERT_NE(nullptr, op);
@@ -4424,6 +4423,53 @@ TEST_F(SearchEngineTest, routedSharedBitSetIsFrozenForSiblingConsumers) {
             resultFacetMap(*req, "q", "colors"));
 }
 
+// A filter cached by another request once a list has planned to capture its matches.
+TEST_F(SearchEngineTest, capturedMatchesSurviveALateCacheFill) {
+  CollectionHelper helper;
+  auto cache = std::make_shared<FilterCache>(FilterCacheConfig{
+      .maxEntryBytes = 1 << 20, .minSegmentDocs = 0, .maxMetadataBytes = 1 << 20});
+  helper.getIndexWriter()->snapshots.readers.filterCache = cache;
+  std::vector<Doc> docs;
+  for (int32_t doc = 0; doc < 16; doc++) {
+    docs.push_back(flatdoc("id", std::to_string(doc), "keep_s", doc % 4 == 0 ? "no" : "yes",
+        "color_s", doc % 2 == 0 ? "red" : "blue"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+
+  auto run = [&](bool twoDomains) {
+    auto req = localReq(luxirNode->getSearchEngine());
+    auto& top = req->collection("main").topDocs("q").countLimit().limit(0);
+    top.rawQuery() = qb::boolean(top.mr(), {}, {}, {}, {qb::match(top.mr(), "keep_s", "yes")});
+    top.facet("colors", "color_s").limit(-1);
+    if (twoDomains) {
+      auto& domain = top.facet("reds", "color_s").limit(-1).rawOp().domain.emplace();
+      qb::setSpan(domain.filter, top.mr(), std::vector{qb::match(top.mr(), "color_s", "red")});
+    }
+    req->execute(false);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(12, req->getMatchCount());
+    EXPECT_EQ((std::map<std::string, int64_t>{{"blue", 8}, {"red", 4}}), resultFacetMap(*req, "q", "colors"));
+    if (twoDomains) {
+      EXPECT_EQ((std::map<std::string, int64_t>{{"red", 4}}), resultFacetMap(*req, "q", "reds"));
+    }
+  };
+  // Built once, then without room until the capture is planned.
+  for (int i = 0; i < 3; i++) run(false);
+  cache->resize(1);
+  ASSERT_EQ(0u, cache->bytesUsed());
+  int captures = 0;
+  auto cleaner = scope_guard([] { Signal::unlisten("searchTopDocsCapturePlanned"); });
+  Signal::listen("searchTopDocsCapturePlanned", [&](void*, void*, void*) -> void* {
+    captures++;
+    cache->resize(64 << 20);
+    std::thread([&] { for (int i = 0; i < 100 && cache->bytesUsed() == 0; i++) run(false); }).join();
+    EXPECT_GT(cache->bytesUsed(), 0u);
+    return nullptr;
+  });
+  run(true);
+  EXPECT_EQ(1, captures);
+}
+
 TEST_F(SearchEngineTest, routedNestedTopDocsRespectsInheritedLiveDomain) {
   CollectionHelper helper;
   helper.indexAll(std::array{
@@ -4462,6 +4508,7 @@ TEST_F(SearchEngineTest, routedNestedTopDocsRespectsInheritedLiveDomain) {
 }
 
 TEST_F(SearchEngineTest, routedDomainArtifactsUseRequestMemoryBreaker) {
+  if (LuxirTest::cachedStorage()) GTEST_SKIP() << "term reads reach a 1 byte limit first";
   CollectionHelper helper;
   helper.indexAll(std::array{
     flatdoc("id", "1", "brand_s", "acme"),
@@ -4784,6 +4831,7 @@ TEST_F(SearchEngineTest, structurallyEqualDomainsShareVariant) {
   req->reader = helper.getIndexWriter()->snapshots.readers.getReader();
   ProtobufSearchParser parser(*req);
   auto* root = parser.parse();
+  ReadFrameBinding reqReads(ReadFrame::independent(&req->readScope));
   req->materialize();
   auto* parsed = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
   ASSERT_NE(nullptr, parsed);
@@ -5623,6 +5671,46 @@ TEST_F(SearchEngineTest,
   EXPECT_EQ(0, pruned.reroutes);
 }
 
+// The reroute's filter cost counts only the segments the query can match:
+// a segment where the term is outside the dictionary bounds adds nothing,
+// however dense the filter is there. A query no segment can match is not
+// rerouted.
+TEST_F(SearchEngineTest, sparseFilteredTopKCostSkipsPrunedSegments) {
+  constexpr std::string_view collection = "sparse_filtered_topk_pruned";
+  CollectionHelper helper(collection);
+  indexSparseFilteredTopKDocs(helper);  // half "dense", no "zulu"
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < 16; doc++) {
+    docs.push_back(flatdoc("id", "zulu_" + std::to_string(doc), "body_w", "zulu",
+                           "filter_w", doc % 8 == 0 ? "dense" : "other"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto run = [&](std::string_view term) {
+    auto req = localReq(luxirNode->getSearchEngine());
+    req->collection(collection);
+    req->topDocs("q").getScores().fields({"id"}).limit(10).matchQuery("body_w", term).matchFilter("filter_w", "dense");
+    SkipStatsGuard statsGuard;
+    req->execute(false);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    return std::tuple(resultIds(*req, "q"), SkipStats::sparseFilteredTopKReroutes,
+                      SkipStats::sparseFilteredTopKShapeRejects);
+  };
+  std::vector<std::string> expected;
+  {
+    SparseFilteredTopKRerouteGuard guard(true);
+    expected = std::get<0>(run("zulu"));
+  }
+  SparseFilteredTopKRerouteGuard guard(false);
+  auto [ids, reroutes, shapeRejects] = run("zulu");
+  EXPECT_EQ(2u, ids.size());
+  EXPECT_EQ(expected, ids);
+  EXPECT_EQ(1, reroutes);
+  auto [none, noneReroutes, noneRejects] = run("zzzz");
+  EXPECT_TRUE(none.empty());
+  EXPECT_EQ(0, noneReroutes);
+  EXPECT_EQ(1, noneRejects);
+}
+
 TEST_F(SearchEngineTest, sparseFilteredTopKRerouteUsesFamilyDensityKnees) {
   constexpr std::string_view collection = "sparse_filtered_topk_knees";
   CollectionHelper helper(collection);
@@ -6013,6 +6101,35 @@ TEST_F(SearchEngineTest, exactCountComposesForUnfilteredTextQueries) {
     check(program, [program](auto& mr) {
       return qb::rescore(mr, qb::phraseWords(mr, "body_w", {"alpha", "beta"}), program);
     });
+  }
+}
+
+// Here the order in which a union adds up decides between two hits. A clause
+// given twice is one plain term, and a clause without matches changes nothing,
+// so the ranking adds the largest first, on a repeat as well.
+TEST_F(SearchEngineTest, exactCountOfUnionKeepsItsWinnerBesideSparseFilter) {
+  constexpr std::string_view collection = "exact_composition_sum_order";
+  CollectionHelper helper(collection);
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < 5000; doc++) {
+    auto word = [&](std::string_view w, int from, int to) { return doc >= from && doc < to ? w : "pad"; };
+    docs.push_back(flatdoc("id", std::to_string(doc),
+                           "body_w", std::format("{} {} {}", word("alpha", 0, 37), word("beta", 1, 38), word("gamma", 0, 37)),
+                           "filter_w", doc < 2 || (doc >= 1024 && doc < 1135) ? "keep" : "other"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1).success);
+  for (int times = 0; times < 2; times++) {
+    auto req = localReq(luxirNode->getSearchEngine());
+    auto& top = req->collection(collection).topDocs("q").withStats().fields({"id"}).limit(1);
+    auto& mr = top.mr();
+    auto gamma = qb::boost(mr, qb::match(mr, "body_w", "gamma"), 1 << 24);
+    top.rawQuery() = qb::boolean(mr, {}, {qb::match(mr, "body_w", "alpha"), qb::match(mr, "body_w", "beta"), gamma, gamma,
+                                          qb::multiMatch(mr, "absent", {{"body_w", 2.0f}})},
+                                 {}, {qb::match(mr, "filter_w", "keep")}, 1);
+    req->execute(false);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(2, req->getMatchCount("q"));
+    EXPECT_EQ(std::vector<std::string>{"0"}, resultIds(*req, "q"));
   }
 }
 
@@ -6933,10 +7050,14 @@ TEST_F(SearchEngineTest, filteredConstantTopKLimitOnly) {
               req->execute(parallel);
               ASSERT_OK(req);
               if (parallel == 1) {
-                EXPECT_EQ(!count ? 3 : 0,
+                // The first segment fills the page, which settles the others;
+                // a collapsed page keeps reading.
+                EXPECT_EQ(count ? 0 : collapsed ? 3 : 1,
                           SkipStats::constantLimitOnlyCollections);
+                EXPECT_EQ(!count && !collapsed ? 2 : 0,
+                          SkipStats::constantSettledSegments);
                 if (!passive && !count) {
-                  EXPECT_EQ(!pull && !collapsed ? 3 : 0,
+                  EXPECT_EQ(!pull && !collapsed ? 1 : 0,
                             SkipStats::constantWindowCaptures);
                 }
               }
@@ -7917,6 +8038,7 @@ TEST_F(SearchEngineTest, forcedCountCompositionKeepsCanonicalScores) {
   req->schema = helper.collection().getSchema();
   req->topDocs("q").exprQuery("body_w:(+alpha +beta)").countLimit().getScores().limit(10);
   auto* root = ProtobufSearchParser(*req).parse();
+  ReadFrameBinding reqReads(ReadFrame::independent(&req->readScope));
   req->materialize();
   auto* top = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
   ASSERT_NE(nullptr, top);
@@ -8018,6 +8140,7 @@ TEST_F(SearchEngineTest, provedDensitySelectsSegmentsBeforeConstructingCompanion
   auto inspect = [&](std::string_view query, bool companions) {
     auto req = make(query);
     auto* root = ProtobufSearchParser(*req).parse();
+    ReadFrameBinding reqReads(ReadFrame::independent(&req->readScope));
     req->materialize();
     auto* op = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
     EXPECT_EQ(companions, op->countWeight != nullptr);
@@ -8072,6 +8195,7 @@ TEST_F(SearchEngineTest, provedDensitySelectsSegmentsBeforeConstructingCompanion
     disableTopDocsFilterFold = true;
     auto req = make("+wide -excluded", true);
     auto* root = ProtobufSearchParser(*req).parse();
+    ReadFrameBinding reqReads(ReadFrame::independent(&req->readScope));
     req->materialize();
     auto* op = dynamic_cast<TopDocsReq*>(root->subOps.at("q"));
     EXPECT_EQ(nullptr, op->countWeight);
@@ -8519,8 +8643,8 @@ TEST_F(SearchEngineTest, maxParallelNeverChangesResults) {
   };
   struct Case { std::string_view body; bool adaptive; size_t docs; std::vector<std::string_view> shows; };
   // count_limit 0 keeps score-ranked lists on the shared-bound (PRUNED) path,
-  // independent of the filter cache. Exact counts, field sorts, collapse and
-  // kNN stay serial under 0.
+  // independent of the filter cache. Exact counts, field sorts and collapse
+  // stay serial under 0; kNN scan units fan out.
   FanoutLoadGuard load;
   FanoutGrainGuard grain(1);
   for (const Case& c : std::initializer_list<Case>{
@@ -8537,7 +8661,7 @@ TEST_F(SearchEngineTest, maxParallelNeverChangesResults) {
       {R"j({"query":"body_w:alpha","get_scores":true,"count_limit":-1,"fields":["id"],"limit":15})j", false, 15, {"\"found\":240"}},
       {R"j({"query":"n_i:[30 TO 350]","sort":"n_i desc","count_limit":-1,"fields":["id","n_i"],"limit":15})j", false, 15, {"\"found\":321"}},
       {R"j({"query":"body_w:gamma","collapse":"key_s","sort":"n_i asc","count_limit":-1,"fields":["id"],"limit":8})j", false, 8, {"\"found\":"}},
-      {R"j({"query":{"knn":{"field":"v_v","query":[3,4],"k":12}},"get_scores":true,"count_limit":-1,"fields":["id"],"limit":12})j", false, 12, {"_score_"}}}) {
+      {R"j({"query":{"knn":{"field":"v_v","query":[3,4],"k":12}},"get_scores":true,"count_limit":-1,"fields":["id"],"limit":12})j", true, 12, {"_score_"}}}) {
     SCOPED_TRACE(c.body);
     auto serial = run(c.body, -2, c.docs);
     EXPECT_EQ(0, serial.spawns);

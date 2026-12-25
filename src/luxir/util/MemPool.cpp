@@ -5,6 +5,7 @@
 #include <stdexcept>
 
 #include "MemPool.h"
+#include "Signal.h"
 
 namespace luxir {
 
@@ -26,6 +27,7 @@ MemPool::~MemPool() {
 }
 
 void MemPool::nextBuffer(size_t sz) {
+  Signal::emit("memPoolNextBuffer", this);
   auto currSize = bufferSize(buffer);
   auto nextSize = std::min(currSize * 2, BYTE_BLOCK_SIZE);  // double the size of the next buffer
   if (sz + HEADER_SIZE > nextSize) {

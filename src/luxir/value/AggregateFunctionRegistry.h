@@ -30,6 +30,8 @@ struct AggregateFunction {
   uint32_t readoutArguments = 0;
   CanonicalArgument canonicalArgument = nullptr;
   NaturePolicy natures = NaturePolicy::NUMBER;
+  // Counts values without reading them, so a GEO_POINT input is valid.
+  bool acceptsGeoPoints = false;
 
   bool sameStateArguments(std::span<const AggregateConstant> left,
                           std::span<const AggregateConstant> right) const;
@@ -49,6 +51,8 @@ public:
 
 class AggregateFunctionRegistry {
 public:
+  // value_count, which sum(count(f)) over a bare column f lowers to.
+  static const AggregateFunction& valueCount();
   static const AggregateFunction* find(std::string_view name);
   static std::span<const AggregateFunction> entries();
 };

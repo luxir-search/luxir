@@ -5,9 +5,11 @@
 #include <utility>
 #include <vector>
 
+#include "luxir/reader/Postings.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/search/FilterCache.h"
 #include "luxir/search/SearchOverrides.h"
+#include "luxir/search/ops/TopDocsReq.h"
 #include "luxir/server/JsonRequest.h"
 #include "luxir/server/JsonResponse.h"
 #include "test/CollectionHelper.h"
@@ -57,6 +59,7 @@ protected:
   static auto ranked(const LocalReq& request) {
     std::vector<std::pair<std::string, float>> out;
     const auto* docs = request.docList();
+    if (docs->columns.find("id") == nullptr) return out;
     const auto& ids = std::get<api::ColStr>(docs->columns.at("id").kind);
     const auto& scores = std::get<api::ColFloat>(docs->columns.at("_score_").kind);
     for (size_t i = 0; i < ids.v.size(); i++) out.emplace_back(std::string(ids.v[i]), scores.v[i]);
@@ -145,7 +148,11 @@ TEST_F(BoundedCountTest, provenConstantLimitOnly) {
     EXPECT_EQ(100, bounded->getMatchCount());
     EXPECT_TRUE(bounded->docList()->found_gte);
     EXPECT_EQ(ranked(*exact), ranked(*bounded));
-    if (parallel == 1) { EXPECT_EQ(4, SkipStats::constantLimitOnlyCollections); }
+    // The first segment holds the page and settles the count.
+    if (parallel == 1) {
+      EXPECT_EQ(1, SkipStats::constantLimitOnlyCollections);
+      EXPECT_EQ(3, SkipStats::constantSettledSegments);
+    }
   }
 }
 
@@ -200,14 +207,16 @@ TEST_F(BoundedCountTest, conjunctionCountsApartFromRanking) {
 
 TEST_F(BoundedCountTest, aMetadataUpperBoundKeepsOneScorerPerSegment) {
   SearchOverridesGuard split(disableBoundedCountSplit);
-  std::string query = "body_w:beta AND n_i:[0 TO 1999]";
+  // The range covers the first three segments, which match their documents
+  // with a value, and crosses the last one's column.
+  std::string query = "body_w:beta AND n_i:[0 TO 1998]";
   SkipStatsScope stats;
   for (int64_t limit : {667, 668, 10000}) {
     disableBoundedCountSplit = false;
     SkipStats::reset();
     auto bounded = run(search(query, limit), 1);
     EXPECT_EQ(0, SkipStats::boundedCountSegments);
-    EXPECT_EQ(4, SkipStats::numericPredicateSparseVerifyArms + SkipStats::numericPredicateScanArms
+    EXPECT_EQ(1, SkipStats::numericPredicateSparseVerifyArms + SkipStats::numericPredicateScanArms
         + SkipStats::numericPredicateZoneArms);
     EXPECT_EQ(667, bounded->getMatchCount());
     if (limit > 667) { EXPECT_FALSE(bounded->docList()->found_gte); }
@@ -236,6 +245,41 @@ TEST_F(BoundedCountTest, phraseVerificationKeepsOneRankingPass) {
     EXPECT_EQ(ranked(*held), ranked(*bounded));
     EXPECT_EQ(held->docList()->found, bounded->docList()->found);
     EXPECT_EQ(held->docList()->found_gte, bounded->docList()->found_gte);
+  }
+}
+
+// Ranking skips blocks of postings if there are more of them than hits. With
+// fewer, a pass apart for the count would read the same postings once more.
+TEST_F(BoundedCountTest, fewPostingsBesideAnExclusionAreReadOnce) {
+  CollectionHelper helper("bounded_windows");
+  helper.getIndexWriter()->snapshots.readers.filterCache = std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0});
+  std::vector<Doc> docs;
+  for (int i = 0; i < 8192; i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "body_w",
+        std::string(i % 4 == 1 ? "alpha" : i % 4 == 2 ? "beta" : "pad") + (i % 5 ? "" : " zulu")));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  SearchOverridesGuard split(disableBoundedCountSplit);
+  SkipStatsScope stats;
+  for (auto [query, postings] : {std::pair{"body_w:beta -body_w:zulu", 2048}, {"+body_w:beta -body_w:zulu", 2048},
+                                 {"body_w:beta body_w:alpha -body_w:zulu", 4096}}) {
+    int blocks = postings / Postings::DOCS_BLOCK_SIZE;
+    for (int page : {blocks, blocks + 1}) {
+      auto execute = [&](bool held) {
+        disableBoundedCountSplit = held;
+        SkipStats::reset();
+        auto req = localReq(helper.getSearchEngine());
+        req->collection("bounded_windows");
+        req->topDocs().exprQuery(query).limit(page).countLimit(1000).getScores().fields({"id"});
+        req->execute(1); EXPECT_OK(req);
+        EXPECT_EQ(!held && page == blocks, SkipStats::boundedCountSegments > 0) << query << page;
+        return req;
+      };
+      auto held = execute(true), bounded = execute(false);
+      EXPECT_EQ(ranked(*held), ranked(*bounded)) << query;
+      EXPECT_EQ(1000, bounded->getMatchCount()) << query;
+      EXPECT_TRUE(bounded->docList()->found_gte) << query;
+    }
   }
 }
 
@@ -363,4 +407,140 @@ TEST_F(BoundedCountTest, stopsAtABulkWindowAndDoesNotRankAProvenEmptySegment) {
   EXPECT_EQ(1, SkipStats::boundedCountSegments);
   EXPECT_EQ(1, SkipStats::numericPredicateSparseVerifyArms + SkipStats::numericPredicateScanArms
       + SkipStats::numericPredicateZoneArms);
+}
+
+// Constant-scoring rankings that stop early against the same requests reading
+// every segment in full: hits, scores and the reported count are the same.
+class ConstantEarlyStopTest : public BoundedCountTest {
+protected:
+  static constexpr int32_t LARGE = 32768;
+  size_t deleted = 0;
+
+  // Two segments large enough to scan and six small ones. In `p`, `ps` (two
+  // points) and `r` 90% of the documents match, spread evenly; in `late` the
+  // first 4500 of each large segment do not.
+  void SetUp() override {
+    clearCollection("bounded");
+    CollectionHelper helper("bounded");
+    helper.getIndexWriter()->snapshots.readers.filterCache =
+        std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0});
+    std::pmr::monotonic_buffer_resource arena;
+    api::SchemaDef schema;
+    // The merge policy keeps the segments apart.
+    ASSERT_TRUE(api::read_json(schema, R"({"merge_policy":{"params":{"merge_factor":1000},
+        "deletes_pct_allowed":100,"idle_merge_after_ms":0},"fields":{
+        "p":{"type":"geo_point","index":"range"},"late":{"type":"geo_point","index":"range"},
+        "ps":{"type":"geo_point","index":"range","multi":true},"r":{"type":"long_range","index":"range"},
+        "n":{"type":"int","index":"range"}}})", arena));
+    helper.collection().updateSchema(schema, api::SchemaRequest_::Mode::SET);
+    int32_t id = 0;
+    for (int32_t size : {LARGE, LARGE, 500, 500, 500, 500, 500, 500}) {
+      CollectionHelper::UpdateBuilder builder;
+      for (int32_t i = 0; i < size; i++, id++) {
+        bool match = i % 10 != 3;
+        double lon = match ? 10 + (i % 997) * 0.01 : -40;
+        double late = i >= 4500 ? 10 : -40;
+        std::string json = fmt::format(
+            R"({{"id":"{}","tag_s":"{}","n_i":{},"n":{},"p":[{},5.5],"late":[{},5.5],"ps":[[{},5.5],[-41.0,7.5]],"r":{{"gte":{},"lte":{}}}}})",
+            id, i % 3 ? "a" : "b", i, i, lon, late, lon, match ? 10 : 900, match ? 20 : 950);
+        builder.addRaw([json](api::Map& doc, std::pmr::memory_resource& mr) {
+          std::string error;
+          if (!api::read_json(doc, api::build::arenaStr(mr, json), mr, &error)) throw std::runtime_error(error);
+        });
+      }
+      builder.commit();
+      ASSERT_TRUE(helper.submit(builder).success);
+    }
+    ASSERT_EQ(8u, segments());
+  }
+
+  static size_t segments() {
+    return CollectionHelper("bounded").collection().getReaderManager().getReader()->segments().size();
+  }
+
+  static std::string body(const std::string& query, int64_t countLimit, const std::string& extra) {
+    return R"({"query":)" + query
+        + R"(,"fields":["id"],"get_scores":true,"document_format":"columns","limit":10,"count_limit":)"
+        + std::to_string(countLimit) + extra + "}";
+  }
+
+  static std::string box(const std::string& field) {
+    return R"({"geo_box":{"field":")" + field + R"(","min_lat":0,"max_lat":60,"min_lon":0,"max_lon":20}})";
+  }
+
+  void compare(const std::string& query, const std::string& extra) {
+    SearchOverridesGuard guard(TopDocsReq::disableConstantEarlyStopForTests);
+    auto exact = run(body(query, -1, extra), 1);
+    for (int64_t limit : {0, 1, 9, 50, 1000, 3000, 28000, 45000, 61677, 1000000}) {
+      for (int parallel : {1, -1}) {
+        TopDocsReq::disableConstantEarlyStopForTests = true;
+        auto full = run(body(query, limit, extra), parallel);
+        TopDocsReq::disableConstantEarlyStopForTests = false;
+        auto early = run(body(query, limit, extra), parallel);
+        auto context = query + extra + " " + std::to_string(limit);
+        ASSERT_TRUE(full->docList() && early->docList()) << context;
+        EXPECT_EQ(ranked(*full), ranked(*early)) << context;
+        if (parallel != 1) {
+          // Concurrent segments may finish before any of them stops, on either path.
+          if (limit > 0) expectCount(*early, exact->getMatchCount(), limit);
+          continue;
+        }
+        EXPECT_EQ(full->docList()->found, early->docList()->found) << context;
+        EXPECT_EQ(full->docList()->found_gte, early->docList()->found_gte) << context;
+      }
+    }
+  }
+};
+
+TEST_F(ConstantEarlyStopTest, matchesTheFullRead) {
+  std::string polygon = R"({"geo_polygon":{"field":"p","polygons":[{"points":[
+      {"lat":0,"lon":0},{"lat":60,"lon":0},{"lat":60,"lon":20},{"lat":0,"lon":20}]}]}})";
+  std::vector<std::string> queries = {box("p"), box("ps"), box("late"), polygon,
+      R"({"range":{"field":"r","gte":5,"lte":30}})",
+      R"({"range":{"field":"n_i","gte":100,"lte":31000}})",
+      R"({"range":{"field":"n","gte":100,"lte":31000}})",
+      R"({"constant_score":{"query":)" + box("p") + R"(,"score":2}})",
+      R"({"boolean":{"filter":[)" + box("p") + "]}}",
+      R"({"boolean":{"filter":[)" + box("p") + R"(,{"match":{"field":"tag_s","val":"a"}}]}})"};
+  auto all = [&] {
+    for (const auto& query : queries) {
+      for (std::string extra : {"", R"(,"offset":40)", R"(,"filter":["tag_s:b"])", R"(,"limit":0)",
+                                R"(,"filter":["n_i:>=32000"])"}) {
+        compare(query, extra);
+      }
+    }
+  };
+  all();
+  // Deletes in a scanned, a later large and a small segment.
+  std::vector<std::string> ids;
+  for (int32_t i = 0; i < 300; i++) ids.push_back(std::to_string(i));
+  for (int32_t i = 0; i < 40; i++) ids.push_back(std::to_string(LARGE + 7 * i));
+  for (int32_t i = 0; i < 40; i++) ids.push_back(std::to_string(2 * LARGE + i));
+  ASSERT_TRUE(CollectionHelper("bounded").deleteByIds(ids, UpdateMessage::COMMIT).success);
+  ASSERT_EQ(8u, segments());
+  all();
+}
+
+TEST_F(ConstantEarlyStopTest, readsAPrefixAndSkipsSettledSegments) {
+  SearchOverridesGuard guard(TopDocsReq::disableConstantEarlyStopForTests);
+  SkipStatsScope stats;
+  TopDocsReq::disableConstantEarlyStopForTests = true;
+  run(body(box("p"), 1000, ""), 1);
+  EXPECT_EQ(8, SkipStats::geoBKDArms);
+  TopDocsReq::disableConstantEarlyStopForTests = false;
+  for (std::string query : {box("p"), R"({"constant_score":{"query":)" + box("p") + "}}"}) {
+    SkipStats::reset();
+    auto result = run(body(query, 1000, ""), 1);
+    EXPECT_TRUE(result->docList()->found_gte);
+    EXPECT_EQ(0, SkipStats::geoBKDArms) << query;
+    EXPECT_EQ(4096, SkipStats::bkdPrefixScanDocs) << query;
+    EXPECT_EQ(7, SkipStats::constantSettledSegments) << query;
+  }
+  // The scan meets no match, so the BKD completes the segment.
+  SkipStats::reset();
+  run(body(box("late"), 1000, ""), 1);
+  EXPECT_EQ(4096, SkipStats::bkdPrefixScanDocs);
+  EXPECT_EQ(1, SkipStats::geoBKDArms);
+  // The small segments have no match and are pruned.
+  EXPECT_EQ(1, SkipStats::constantSettledSegments);
 }

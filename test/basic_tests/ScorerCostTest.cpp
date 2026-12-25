@@ -7,7 +7,7 @@
 #include "test/CollectionHelper.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/query/PhraseQuery.h"
-#include "luxir/query/BooleanQuery.h"
+#include "luxir/query/BooleanWeight.h"
 #include "luxir/query/ConstantScoreQuery.h"
 #include "luxir/query/ForcePrepareQuery.h"
 #include "luxir/query/AllQuery.h"
@@ -74,6 +74,50 @@ public:
     return q->createWeight(ctx, flags)->isConstantScoring();
   }
 };
+
+TEST_F(ScorerCostTest, reorderedSumBoundsCoverFloatScore) {
+  auto& segment = reader->segments()[0];
+  Query::Context context(pool, *reader);
+  AllQuery all;
+  auto scorers = pool.make_span<Query::Scorer*>(6);
+  for (size_t i = 0; i < scorers.size(); ++i) {
+    auto* query = pool.make<ConstantScoreQuery>(&all, i == 0 ? 1.0f : 0x1.4p-24f);
+    scorers[i] = query->createWeight(context, Query::NEED_SCORES)->createScorer(pool, segment);
+    ASSERT_NE(nullptr, scorers[i]);
+  }
+  BooleanQuery::MaxScoreDisjunctionScorer scorer(pool, scorers, segment.maxDoc());
+  scorer.setMinCompetitiveScore(1.0f);
+  ASSERT_EQ(0, scorer.next());
+  int32_t upTo = scorer.advanceShallow(0);
+  float score = scorer.score();
+  EXPECT_EQ(0x1.00000ap0f, score);
+  EXPECT_GE(scorer.getMaxScore(upTo), score);
+  EXPECT_GE(scorer.refineMaxScore(upTo), score);
+  EXPECT_GE(scorer.getScoreBounds(upTo).hi, score);
+  EXPECT_GE(scorer.refineScoreBounds(upTo).hi, score);
+}
+
+TEST(SumScoreBoundsTest, cancellationUsesMagnitude) {
+  constexpr float small = 0x1.4p-24f;
+  for (float sign : {1.0f, -1.0f}) {
+    BooleanQuery::SumScoreBounds bounds;
+    for (float value : {-sign, sign, sign * small, sign * small}) {
+      bounds.add(ScoreBounds::exact(value));
+    }
+    float score = ((sign + sign * small) + sign * small) - sign;
+    EXPECT_LE(bounds.bounds().lo, score);
+    EXPECT_GE(bounds.bounds().hi, score);
+  }
+}
+
+TEST(SumScoreBoundsTest, disMaxLowerBoundCoversTieRounding) {
+  constexpr float tie = 0x1.000002p-2f;
+  constexpr float clause = -0x1.c00002p0f;
+  BooleanQuery::DisMaxBounds bounds;
+  bounds.add(ScoreBounds::exact(clause));
+  EXPECT_LE(bounds.bounds(tie, 1.0 + 5 * 0x1p-24).lo, (1.0f - tie) * clause + tie * clause);
+  EXPECT_EQ(clause, bounds.bounds(0.0f, 1.0).lo);
+}
 
 TEST_F(ScorerCostTest, docSetSupplierCarriesItsConstantThroughPullAndBulk) {
   auto& segment = reader->segments()[0];

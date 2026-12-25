@@ -12,6 +12,7 @@
 #include <array>
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <limits>
 #include <optional>
@@ -689,8 +690,9 @@ std::unique_ptr<CharFilter> makeNfkcCfCharFilter() {
 }
 
 TokenChain::TokenChain(Tokenizer& head, std::unique_ptr<TokenStream> tail, bool stateful,
-                       std::vector<CharStage> cleanups)
-    : charStages(std::move(cleanups)), head(head), tail(std::move(tail)), stateful(stateful) {}
+                       std::vector<CharStage> cleanups, bool tokenLocal)
+    : charStages(std::move(cleanups)), head(head), tail(std::move(tail)), stateful(stateful),
+      tokenLocal(tokenLocal) {}
 
 void TokenChain::setFilteredValue(std::string_view value) {
   if (value.size() > (size_t) std::numeric_limits<int>::max())
@@ -768,6 +770,7 @@ std::unique_ptr<TokenFilterFactory> kstemFilter(const api::AnalyzerComponent& de
   auto factory = std::make_unique<Factory>();
   factory->name = std::string(def.name);
   factory->normalizing = false;
+  factory->tokenLocal = true;
   for (const auto& [key, value] : def.params) {
     if (key != "possessive") {
       throw std::invalid_argument("filter 'kstem': unknown parameter '" + std::string(key) +
@@ -803,6 +806,7 @@ std::unique_ptr<const TokenizerFactory> plainTokenizer(const api::AnalyzerCompon
   auto factory = std::make_unique<Factory>();
   factory->name = std::string(def.name);
   factory->stateful = Stateful;
+  factory->tokenLocal = true;
   return factory;
 }
 
@@ -819,6 +823,7 @@ std::unique_ptr<TokenFilterFactory> plainFilter(const api::AnalyzerComponent& de
   factory->name = std::string(def.name);
   factory->stateful = Stateful;
   factory->normalizing = Normalizing;
+  factory->tokenLocal = true;
   return factory;
 }
 
@@ -890,6 +895,7 @@ std::unique_ptr<TokenFilterFactory> stopFilter(const api::AnalyzerComponent& def
   auto factory = std::make_unique<Factory>();
   factory->name = def.name;
   factory->stateful = true;
+  factory->tokenLocal = true;
   auto add = [&](std::string_view word) {
     factory->authored.emplace_back(word);
   };
@@ -944,6 +950,12 @@ void AnalysisRegistry::registerBuiltins() {
   std::array<api::AnalyzerComponent, 3> englishFilters{nfkc, fold, kstem};
   english.filters = englishFilters;
   addAnalyzer("english", english);
+  api::AnalyzerDef whitespace;
+  whitespace.tokenizer.emplace().name = "whitespace";
+  addAnalyzer("whitespace", whitespace);
+  api::AnalyzerDef keyword;
+  keyword.tokenizer.emplace().name = "keyword";
+  addAnalyzer("keyword", keyword);
 }
 
 std::unique_ptr<const TokenizerFactory> makeTokenizerFactory(const api::AnalyzerComponent& def) {
@@ -971,16 +983,11 @@ std::shared_ptr<const Analyzer> Analyzer::compile(const api::AnalyzerDef& author
       throw std::invalid_argument("analyzer '" + std::string(authored.name) +
                                   "' is a named analyzer; it takes no tokenizer or filters");
     }
-    const api::AnalyzerDef* preset = registry.findAnalyzer(authored.name);
-    if (!preset) {
-      std::string valid;
-      for (const auto& name : registry.analyzerNames()) {
-        if (!valid.empty()) valid += ", ";
-        valid += name;
-      }
-      throw std::invalid_argument("unknown analyzer '" + std::string(authored.name) + "'; valid analyzers: " +
-                                  (valid.empty() ? "none" : valid));
+    if (authored.char_filters.empty()) {
+      if (const auto& compiled = registry.compiledAnalyzer(authored.name)) return compiled;
     }
+    const api::AnalyzerDef* preset = registry.findAnalyzer(authored.name);
+    if (!preset) throw std::invalid_argument(registry.unknownAnalyzerMessage(authored.name));
     // char_filters next to a name replace the preset's, as they do when a
     // field sets only char_filters under an inherited analyzer.
     def = *preset;
@@ -1031,7 +1038,9 @@ Analyzer::Analyzer(std::unique_ptr<const TokenizerFactory> tok,
       fusedFold(fusedHead && filters.size() > 1 && filters[1]->name == "fold"),
       fusedLowercase(tokenizer->name == "unicode_word" && !filters.empty() && filters[0]->name == "lowercase"),
       stateful(tokenizer->stateful ||
-               std::any_of(filters.begin(), filters.end(), [](const auto& f) { return f->stateful; })) {}
+               std::any_of(filters.begin(), filters.end(), [](const auto& f) { return f->stateful; })),
+      tokenLocal(charFilters.empty() && tokenizer->tokenLocal &&
+                 std::ranges::all_of(filters, [](const auto& f) { return f->tokenLocal; })) {}
 
 std::unique_ptr<TokenChain> Analyzer::createChain() const {
   std::unique_ptr<Tokenizer> head =
@@ -1045,7 +1054,7 @@ std::unique_ptr<TokenChain> Analyzer::createChain() const {
   }
   std::vector<TokenChain::CharStage> cleanups;
   for (const auto& factory : charFilters) cleanups.push_back({factory->create(), factory->normalizing});
-  return std::make_unique<TokenChain>(headRef, std::move(tail), stateful, std::move(cleanups));
+  return std::make_unique<TokenChain>(headRef, std::move(tail), stateful, std::move(cleanups), tokenLocal);
 }
 
 }  // namespace luxir

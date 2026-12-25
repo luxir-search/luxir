@@ -26,9 +26,17 @@ class CheckedDirectory : public Directory {
   CheckedDirMode mode_;
   bool verbose_;
 
-  // Files that have been finishFile()'d but not yet sync()'d in this session.
-  boost::unordered_flat_set<std::string> unsyncedFiles_;
-  std::mutex mu_;
+  struct Writes {
+    // Shared by all checked views of one namespace, including successive claims.
+    boost::unordered_flat_set<std::string> unsynced;
+    std::mutex mutex;
+  };
+  std::shared_ptr<Writes> writes;
+
+  void forgetPrefix(std::string_view prefix) {
+    std::lock_guard lock(writes->mutex);
+    boost::unordered::erase_if(writes->unsynced, [&](const auto& name) { return name.starts_with(prefix); });
+  }
 
   void reportUnsynced(std::string_view operation, const std::string& name) {
     std::string msg = "CheckedDirectory: " + std::string(operation) + " of unsynced file: " + name;
@@ -41,9 +49,9 @@ class CheckedDirectory : public Directory {
 
   void checkOpen(std::string_view name, OpenOptions options, std::string_view operation) {
     if (options.expectSynced) {
-      std::lock_guard lock(mu_);
-      auto it = unsyncedFiles_.find(std::string(name));
-      if (it != unsyncedFiles_.end()) {
+      std::lock_guard lock(writes->mutex);
+      auto it = writes->unsynced.find(std::string(name));
+      if (it != writes->unsynced.end()) {
         reportUnsynced(std::string("expectSynced ") + std::string(operation), *it);
       }
     }
@@ -52,11 +60,33 @@ class CheckedDirectory : public Directory {
 
 public:
   CheckedDirectory(std::shared_ptr<Directory> inner, CheckedDirMode mode, bool verbose = false)
-      : delegate(std::move(inner)), mode_(mode), verbose_(verbose) {}
+      : Directory(inner->privateTemps), delegate(std::move(inner)), mode_(mode), verbose_(verbose),
+        writes(std::make_shared<Writes>()) {}
+
+  std::shared_ptr<CheckedDirectory> checkedClaim(std::shared_ptr<Directory> inner) const {
+    auto claim = std::make_shared<CheckedDirectory>(std::move(inner), mode_, verbose_);
+    claim->writes = writes;
+    return claim;
+  }
 
   void listFiles(std::vector<FileInfo>& target) override { delegate->listFiles(target); }
   Directory& underlying() override { return delegate->underlying(); }
   Capabilities capabilities() const override { return delegate->capabilities(); }
+  std::optional<uint64_t> availableBytes() const override { return delegate->availableBytes(); }
+  uint64_t preferredMergeOutputFiles() const override { return delegate->preferredMergeOutputFiles(); }
+  std::chrono::milliseconds uploadMaxAge() const override { return delegate->uploadMaxAge(); }
+  void watchUploadFailures(std::function<void()> wake) override { delegate->watchUploadFailures(std::move(wake)); }
+  ManifestRecovery manifestRecovery() const override { return delegate->manifestRecovery(); }
+  void abandonFile(const std::string& name) override {
+    delegate->abandonFile(name);
+    std::lock_guard lock(writes->mutex);
+    writes->unsynced.erase(name);
+  }
+  void abandonPrefix(std::string_view prefix) override {
+    delegate->abandonPrefix(prefix);
+    forgetPrefix(prefix);
+  }
+  void stopWrites() noexcept override { delegate->stopWrites(); }
   std::shared_ptr<ChecksumReader> openChecksum(std::string_view name, bool direct = false) override {
     return delegate->openChecksum(name, direct);
   }
@@ -74,11 +104,12 @@ public:
   // Readers share an open segment rather than reopening it, so most reads
   // never reach openFile(expectSynced): publication checks every file.
   void expectSynced(std::span<const FileDescriptor> files) override {
-    std::lock_guard lock(mu_);
+    std::lock_guard lock(writes->mutex);
     for (const auto& file : files) {
-      if (unsyncedFiles_.contains(file.name)) reportUnsynced("publication", file.name);
+      if (writes->unsynced.contains(file.name)) reportUnsynced("publication", file.name);
     }
   }
+
 
   std::unique_ptr<File> createFile(std::string_view name) override {
     // A non-null test listener result injects a file creation failure.
@@ -96,24 +127,23 @@ public:
 
   bool deleteFile(std::string_view name) override {
     {
-      std::lock_guard lock(mu_);
-      unsyncedFiles_.erase(std::string(name));
+      std::lock_guard lock(writes->mutex);
+      writes->unsynced.erase(std::string(name));
     }
     if (verbose_) LOG_DEBUG("CheckedDirectory: deleteFile({})", name);
     return delegate->deleteFile(name);
   }
 
-  void deletePrefix(std::string_view prefix) override {
+  void retireFile(std::string_view name, std::stop_token owner) override {
     {
-      std::lock_guard lock(mu_);
-      for (auto it = unsyncedFiles_.begin(); it != unsyncedFiles_.end();) {
-        if (it->starts_with(prefix)) {
-          it = unsyncedFiles_.erase(it);
-        } else {
-          ++it;
-        }
-      }
+      std::lock_guard lock(writes->mutex);
+      writes->unsynced.erase(std::string(name));
     }
+    delegate->retireFile(name, owner);
+  }
+
+  void deletePrefix(std::string_view prefix) override {
+    forgetPrefix(prefix);
     if (verbose_) LOG_DEBUG("CheckedDirectory: deletePrefix({})", prefix);
     delegate->deletePrefix(prefix);
   }
@@ -121,8 +151,8 @@ public:
   void finishFile(File& file) override {
     delegate->finishFile(file);
     {
-      std::lock_guard lock(mu_);
-      unsyncedFiles_.insert(std::string(file.name()));
+      std::lock_guard lock(writes->mutex);
+      writes->unsynced.insert(std::string(file.name()));
     }
     if (verbose_) LOG_DEBUG("CheckedDirectory: finishFile({}) size={}", file.name(), file.size());
   }
@@ -130,33 +160,37 @@ public:
   std::optional<PublicationVersion> publishFile(std::string_view name, std::span<const std::byte> bytes, PublishCondition condition) override {
     std::optional<PublicationVersion> applied;
     try { applied = delegate->publishFile(name, bytes, condition); }
+    catch (const PublicationNotApplied&) { throw; }
     catch (...) {
-      std::lock_guard lock(mu_);
-      unsyncedFiles_.insert(std::string(name)); // installation may have preceded the failure
+      std::lock_guard lock(writes->mutex);
+      writes->unsynced.insert(std::string(name)); // installation may have preceded the failure
       throw;
     }
     if (applied) {
-      std::lock_guard lock(mu_);
-      unsyncedFiles_.erase(std::string(name));
+      std::lock_guard lock(writes->mutex);
+      writes->unsynced.erase(std::string(name));
     }
     if (verbose_) LOG_DEBUG("CheckedDirectory: publishFile({}, applied={})", name, applied.has_value());
     return applied;
+  }
+  std::optional<std::chrono::milliseconds> publicationRetryDelay(int rounds) const noexcept override {
+    return delegate->publicationRetryDelay(rounds);
   }
 
   std::optional<Publication> readPublished(std::string_view name) override { return delegate->readPublished(name); }
 
   void deleteDurably(std::span<const std::string> names) override {
     delegate->deleteDurably(names);
-    std::lock_guard lock(mu_);
-    for (const auto& name : names) unsyncedFiles_.erase(name);
+    std::lock_guard lock(writes->mutex);
+    for (const auto& name : names) writes->unsynced.erase(name);
   }
 
   void sync(std::span<const std::string> filenames) override {
     delegate->sync(filenames);
     {
-      std::lock_guard lock(mu_);
+      std::lock_guard lock(writes->mutex);
       for (auto& name : filenames) {
-        unsyncedFiles_.erase(name);
+        writes->unsynced.erase(name);
       }
     }
     if (verbose_) LOG_DEBUG("CheckedDirectory: sync({} files)", filenames.size());
@@ -164,8 +198,8 @@ public:
 
   void clear() override {
     {
-      std::lock_guard lock(mu_);
-      unsyncedFiles_.clear();
+      std::lock_guard lock(writes->mutex);
+      writes->unsynced.clear();
     }
     if (verbose_) LOG_DEBUG("CheckedDirectory: clear()");
     delegate->clear();
@@ -193,18 +227,20 @@ public:
   DirectoryFactory* inner() override { return delegate.get(); }
   std::shared_ptr<Directory> directory(StorageRoot root, std::string_view path, ViewOptions options = {}) override {
     auto key = std::pair(root, checkedPath(root, path));
+    bool writer = options.writer;
     auto dir = delegate->directory(root, path, std::move(options));
     std::lock_guard lock(mu_);
     auto& checked = opened_[key];
-    if (!checked) checked = std::make_shared<CheckedDirectory>(std::move(dir), mode_, verbose_);
-    return checked;
+    if (!checked) checked = std::make_shared<CheckedDirectory>(dir, mode_, verbose_);
+    return writer ? checked->checkedClaim(std::move(dir)) : checked;
   }
-  void removeTree(StorageRoot root, std::string_view path) override {
-    delegate->removeTree(root, path);
+  bool removeTree(StorageRoot root, std::string_view path) override {
+    if (!delegate->removeTree(root, path)) return false;
     std::lock_guard lock(mu_);
     std::erase_if(opened_, [&](const auto& entry) {
       return entry.first.first == root && (entry.first.second == path || entry.first.second.starts_with(std::string(path) + '/'));
     });
+    return true;
   }
 
 };

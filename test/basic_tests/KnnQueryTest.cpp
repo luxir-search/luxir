@@ -3,6 +3,8 @@
 
 #include <gtest/gtest.h>
 
+#include <faiss/IndexFlat.h>
+#include <faiss/IndexIVFFlat.h>
 #include <faiss/IndexIVFRaBitQ.h>
 #include <faiss/impl/DistanceComputer.h>
 #include <faiss/impl/RaBitQuantizer.h>
@@ -146,6 +148,7 @@ public:
 
 class KnnQueryTest : public LuxirTest {
 protected:
+  SmallIvfQueryGuard smallIvf;
   struct TopDocsFilterFoldGuard {
     bool saved;
 
@@ -1554,6 +1557,18 @@ TEST_F(KnnBooleanDomainTest, inheritedDomainFilterUsesPreparedParentKnnMatches) 
   }
 }
 
+TEST_F(KnnBooleanDomainTest, inheritedDomainFilterUsesFilteredTermMatches) {
+  cache->resize(0);
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":{"boolean":{"required":["all_s:t"],"filter":[)" + exactDomainKnn(3, 2)
+      + R"(]}},"get_scores":true,"count_limit":-1,"ops":{"child":)" + inheritedDomainChild(exactDomainKnn(0)) + "}}",
+      req->rawRequest(), req->mr);
+  req->execute(1);
+  ASSERT_OK(req);
+  EXPECT_EQ(2, req->docList()->found);
+  expectDomainIds(*req->docList()->ops.at("child")->docList(), {"2"});
+}
+
 TEST_F(KnnBooleanDomainTest, inheritedDomainFilterSelectsGloballyAcrossSegments) {
   ASSERT_TRUE(helper.index(flatdoc("id", "5", "rank_i", (int64_t)5, "cat_s", "x",
       "body_v", std::vector<float>{0.5f, 0}), UpdateMessage::COMMIT).success);
@@ -2842,6 +2857,353 @@ TEST_F(KnnQueryTest, booleanNestedKnnPropagatesParallelism) {
   req->done();
 }
 
+// max_parallel 0 (the default) fans out kNN scan units and IVF rescore
+// buckets once they earn credit, with the same ids and scores as 1 and -1.
+TEST_F(KnnQueryTest, adaptiveFanoutPublishesScanAndRescore) {
+  FanoutLoadGuard load;
+  FanoutGrainGuard grain(1);
+  ScanGrainGuard grains(/*scanGrainVectors=*/1, /*rescoreGrainCandidates=*/1);
+  CollectionHelper h("main");
+  auto check = [&](bool exact, int32_t nprobe, bool rescores) {
+    std::vector<float> queryVec{40.3f, 0.5f, 0.0f, 0.0f};
+    auto run = [&](int32_t maxParallel) {
+      auto* req = makeKnnReq(*luxirNode, "embedding_v", queryVec, 10, nprobe, 0, exact);
+      req->execute(maxParallel);
+      auto out = std::make_pair(resultIds(*req), resultScores(*req));
+      req->done();
+      return out;
+    };
+    auto serial = run(1);
+    int64_t scans = KnnQuery::parallelScanRoundsForTests.load();
+    int64_t rescoreStages = KnnQuery::parallelRescoreStagesForTests.load();
+    auto adaptive = run(0);
+    EXPECT_GT(KnnQuery::parallelScanRoundsForTests.load(), scans);
+    EXPECT_EQ(rescores, KnnQuery::parallelRescoreStagesForTests.load() > rescoreStages);
+    ASSERT_EQ(serial.first.size(), 10u);
+    EXPECT_EQ(serial, adaptive);
+    EXPECT_EQ(serial, run(-1));
+  };
+  auto indexSegments = [&](int docs) {
+    for (int seg = 0; seg < 3; seg++) {
+      for (int i = 0; i < docs; i++) {
+        h.index(flatdoc("id", std::to_string(seg) + "_" + std::to_string(i), "embedding_v",
+                        std::vector<float>{(float)i + 0.25f * (float)seg, (float)seg, 0.0f, 0.0f}));
+      }
+      h.commit({"*"});
+    }
+    ASSERT_EQ(h.getIndexWriter()->snapshots.readers.getReader()->segments().size(), 3u);
+  };
+  {
+    SCOPED_TRACE("exact over flat segments");
+    installVecSchema(h.collection(), api::VectorMetric::L2, std::nullopt, 4);
+    indexSegments(60);
+    check(/*exact=*/true, /*nprobe=*/0, /*rescores=*/false);
+  }
+  {
+    SCOPED_TRACE("IVF-PQ scan and rescore");
+    ForceIvfGuard forceIvf;
+    IvfTestGuard guard(/*minTraining=*/16);
+    h.clear();
+    installVecSchema(h.collection(), api::VectorMetric::L2, pqAnn(4, 2, 2), 4);
+    indexSegments(160);
+    ASSERT_NE(h.getIndexWriter()->snapshots.readers.getReader()->segments()[0].getAuxReader("vec.embedding_v"), nullptr);
+    check(/*exact=*/false, /*nprobe=*/4, /*rescores=*/true);
+  }
+}
+
+// One segment's rescore bucket splits into grain-sized pieces by position, so
+// a single-segment IVF search publishes its terminal reads under 0 too, with
+// the same ids and scores as 1 and -1.
+TEST_F(KnnQueryTest, adaptiveFanoutPublishesSplitRescoreBuckets) {
+  FanoutLoadGuard load;
+  FanoutGrainGuard grain(1);
+  ForceIvfGuard forceIvf;
+  IvfTestGuard guard(/*minTraining=*/16);
+  ScanGrainGuard grains(/*scanGrainVectors=*/1 << 20, /*rescoreGrainCandidates=*/2);
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, pqAnn(4, 2, 2), 4);
+  for (int i = 0; i < 320; i++)
+    h.index(flatdoc("id", std::to_string(i), "embedding_v", std::vector<float>{(float)i * 0.5f, (float)(i % 3), 0.0f, 0.0f}));
+  h.commit({"*"});
+  ASSERT_EQ(h.getIndexWriter()->snapshots.readers.getReader()->segments().size(), 1u);
+  std::vector<float> queryVec{40.3f, 0.5f, 0.0f, 0.0f};
+  auto run = [&](int32_t maxParallel) {
+    auto* req = makeKnnReq(*luxirNode, "embedding_v", queryVec, 10, 4, 0, false);
+    req->execute(maxParallel);
+    auto out = std::make_pair(resultIds(*req), resultScores(*req));
+    req->done();
+    return out;
+  };
+  auto serial = run(1);
+  ASSERT_EQ(serial.first.size(), 10u);
+  int64_t before = KnnQuery::parallelRescoreStagesForTests.load();
+  EXPECT_EQ(serial, run(0));
+  // Cached lists rescore through staged reads instead.
+  if (!cachedStorage()) {
+    EXPECT_GT(KnnQuery::parallelRescoreStagesForTests.load(), before);
+  }
+  EXPECT_EQ(serial, run(-1));
+}
+
+// One large flat segment (the usual shape after merges) splits its exact scan
+// into rank ranges at the production grains, so it fans out under 0 and -1
+// instead of running as one unit; ranges return what the serial scan does,
+// with and without deletes (the filtered sequential arm).
+TEST_F(KnnQueryTest, exactScanOfOneSegmentSplitsIntoRankRanges) {
+  FanoutGrainGuard grain(50'000);  // the server default, search.fanout-grain-us 50
+  FanoutLoadGuard load;
+  constexpr int dims = 1024;
+  int docs = 2 * (int)std::max<int64_t>(KnnQuery::scanTaskGrainVectors, KnnQuery::flatScanTaskGrainValues / dims) + 100;
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, std::nullopt, dims);
+  uint32_t state = 7;
+  auto next = [&] { state = state * 1664525u + 1013904223u; return (float)(state >> 8) / (float)(1u << 24); };
+  std::vector<float> queryVec(dims);
+  for (auto& v : queryVec) v = next();
+  for (int i = 0; i < docs; i++) {
+    std::vector<float> vec(dims);
+    for (auto& v : vec) v = next();
+    h.index(flatdoc("id", std::to_string(i), "embedding_v", vec));
+  }
+  h.commit({"*"});
+  ASSERT_EQ(h.getIndexWriter()->snapshots.readers.getReader()->segments().size(), 1u);
+  auto check = [&]() -> std::vector<std::string> {
+    auto run = [&](int32_t maxParallel) {
+      auto* req = makeKnnReq(*luxirNode, "embedding_v", queryVec, 10, 0, 0, /*exact=*/true);
+      req->execute(maxParallel);
+      auto out = std::make_pair(resultIds(*req), resultScores(*req));
+      req->done();
+      return out;
+    };
+    auto serial = run(1);
+    EXPECT_EQ(serial.first.size(), 10u);
+    for (int32_t maxParallel : {0, -1}) {
+      SCOPED_TRACE(maxParallel);
+      int64_t scans = KnnQuery::parallelScanRoundsForTests.load();
+      EXPECT_EQ(serial, run(maxParallel));
+      EXPECT_GT(KnnQuery::parallelScanRoundsForTests.load(), scans);
+    }
+    return serial.first;
+  };
+  auto before = check();
+  std::vector<std::string> del{before[0], std::to_string(docs - 1)};
+  h.deleteByIds(del, UpdateMessage::COMMIT);
+  auto after = check();
+  ASSERT_EQ(before.size(), 10u);
+  ASSERT_EQ(after.size(), 10u);
+  EXPECT_EQ(std::vector<std::string>(before.begin() + 1, before.begin() + 10),
+            std::vector<std::string>(after.begin(), after.begin() + 9));
+}
+
+// Every flat scan shape splits into ranges and returns what the whole scan
+// does: dense, sparse and multi-valued fields; no filter, a probed filter and
+// a walked filter (member ranges); deletes; ties that cross range boundaries;
+// group collapse; under 0, 1 and -1. Grains of 8 force many ranges per
+// segment, and a multi-valued run never splits.
+TEST_F(KnnQueryTest, flatScanRangesMatchWholeScan) {
+  FanoutLoadGuard load;
+  FanoutGrainGuard grain(1);
+  ScanGrainGuard grains(/*scanGrainVectors=*/8, /*rescoreGrainCandidates=*/1);
+  SearchOverridesGuard saved(KnnQuery::flatScanTaskGrainValues, KnnQuery::tuning.flatDomainDensityThreshold,
+                             KnnQuery::tuning.scanWindowBytes);
+  // Deferred columns align ranges to scan windows: 8 vectors here.
+  KnnQuery::tuning.scanWindowBytes = 128;
+  CollectionHelper h("main");
+  SchemaBuilder b;
+  auto vector = [&](const char* name, bool multi) {
+    auto& f = b.templ(name);
+    f.type = api::FieldDef::FieldClass::VECTOR;
+    f.column = true;
+    f.metric = api::VectorMetric::L2;
+    if (multi) f.multi = api::FieldDef::MultiMode::DEFAULT;
+  };
+  vector("_v", false);
+  vector("_vs", true);
+  b.set(h.collection());
+  // Coordinates repeat every 7 docs so ties cross range boundaries.
+  auto add = [&](int i) {
+    float x = (float)(i % 7);
+    const char* keep = i % 10 < 8 ? "most" : "few";
+    const char* half = i % 2 ? "odd" : "even";
+    std::string many = std::to_string(i % 40);
+    if (i % 3 == 0) {
+      h.index(flatdoc("id", std::to_string(i), "dense_v", std::vector<float>{x, 1, 0, 0},
+                      "sparse_v", std::vector<float>{x, 0, 1, 0},
+                      "multi_vs", std::vector<std::vector<float>>{{x, 0, 0, 0}}, "keep_s", keep, "half_s", half,
+                      "many_s", many));
+    } else {
+      h.index(flatdoc("id", std::to_string(i), "dense_v", std::vector<float>{x, 1, 0, 0},
+                      "multi_vs", std::vector<std::vector<float>>{{x, 0, 0, 0}, {x + 3, 0, 0, 0}, {x, 2, 0, 0}},
+                      "keep_s", keep, "half_s", half, "many_s", many));
+    }
+  };
+  for (int i = 0; i < 150; i++) add(i);
+  h.commit();
+  for (int i = 150; i < 260; i++) add(i);
+  h.commit();
+  h.deleteByIds({"4", "11", "155"}, UpdateMessage::COMMIT);
+
+  // Groups by many_s keep k 6 of up to 40 groups, close to the 8 value
+  // ranges, so each range offers nearly its whole top to the fold.
+  auto run = [&](std::string_view field, const char* filter, const char* value, const char* groups, int32_t maxParallel) {
+    auto req = localReq(h.getSearchEngine());
+    auto& cur = req->collection("main").topDocs("q");
+    configKnn(cur, field, {1.25f, 0, 0, 0}, groups && std::string_view(groups) == "many_s" ? 6 : 10, 0, 0, /*exact=*/true);
+    if (filter) addMatchFilter(cur, filter, value);
+    api::Collapse collapse;
+    std::array<std::string_view, 1> fields{groups ? groups : ""};
+    if (groups) {
+      std::get<api::KnnQuery>(cur.rawQuery().kind).unit = "groups";
+      collapse.field = fields;
+      std::get<api::TopDocs>(cur.rawOp().kind).collapse = &collapse;
+    }
+    req->execute(maxParallel);
+    EXPECT_OK(req);
+    return std::pair{resultIds(*req), resultScores(*req)};
+  };
+  using Filter = std::pair<const char*, const char*>;
+  int64_t rangesBefore = KnnQuery::flatRangeUnitsForTests.load();
+  // -1 never walks a filter's members, INFINITY always does.
+  for (double walk : {-1.0, 0.6, (double)INFINITY}) {
+    KnnQuery::tuning.flatDomainDensityThreshold = walk;
+    for (std::string_view field : {"dense_v", "sparse_v", "multi_vs"}) {
+      for (auto [filter, value] : {Filter{nullptr, nullptr}, Filter{"keep_s", "most"}, Filter{"half_s", "odd"}}) {
+        for (const char* groups : {(const char*)nullptr, "half_s", "many_s"}) {
+          SCOPED_TRACE(::testing::Message() << field << " filter=" << (filter ? filter : "none")
+                       << " groups=" << (groups ? groups : "none") << " walk=" << walk);
+          KnnQuery::flatScanTaskGrainValues = (int64_t)1 << 40;
+          auto whole = run(field, filter, value, groups, 1);
+          size_t expected = !groups ? 10u : std::string_view(groups) == "many_s" ? 6u
+              : filter && std::string_view(filter) == "half_s" ? 1u : 2u;
+          EXPECT_EQ(whole.first.size(), expected);
+          EXPECT_EQ(rangesBefore, KnnQuery::flatRangeUnitsForTests.load());
+          KnnQuery::flatScanTaskGrainValues = 8;
+          int64_t published = KnnQuery::parallelScanRoundsForTests.load();
+          for (int32_t maxParallel : {1, 0, -1}) {
+            rangesBefore = KnnQuery::flatRangeUnitsForTests.load();
+            EXPECT_EQ(whole, run(field, filter, value, groups, maxParallel)) << maxParallel;
+            // Every shape split, the walk, multi-valued and grouped ones too.
+            EXPECT_GT(KnnQuery::flatRangeUnitsForTests.load(), rangesBefore) << maxParallel;
+          }
+          rangesBefore = KnnQuery::flatRangeUnitsForTests.load();
+          EXPECT_GT(KnnQuery::parallelScanRoundsForTests.load(), published);
+        }
+      }
+    }
+  }
+  // A range that starts while another holds its segment's top scans into a
+  // top of its own, below the floor the shared top last had, which is folded
+  // in later. Parallel runs repeat until both happened.
+  KnnQuery::tuning.flatDomainDensityThreshold = -1;
+  for (const char* groups : {(const char*)nullptr, "many_s"}) {
+    SCOPED_TRACE(groups ? groups : "none");
+    KnnQuery::flatScanTaskGrainValues = (int64_t)1 << 40;
+    auto whole = run("dense_v", nullptr, nullptr, groups, 1);
+    KnnQuery::flatScanTaskGrainValues = 8;
+    int64_t folds = KnnQuery::flatRangeFoldsForTests.load(), skips = KnnQuery::flatRangeFloorSkipsForTests.load();
+    for (int i = 0; i < 200 && (KnnQuery::flatRangeFoldsForTests.load() == folds
+                                || KnnQuery::flatRangeFloorSkipsForTests.load() == skips); i++) {
+      EXPECT_EQ(whole, run("dense_v", nullptr, nullptr, groups, -1));
+    }
+    EXPECT_GT(KnnQuery::flatRangeFoldsForTests.load(), folds);
+    EXPECT_GT(KnnQuery::flatRangeFloorSkipsForTests.load(), skips);
+  }
+}
+
+// A boolean filter around a kNN clause is materialized per segment during
+// prepare, concurrently for a request that publishes every task; the result
+// must match the serial run.
+TEST_F(KnnQueryTest, booleanFilterDomainsParallelMatchesSerial) {
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, std::nullopt, 4);
+  for (int seg = 0; seg < 4; seg++) {
+    for (int i = 0; i < 20; i++) {
+      int n = seg * 20 + i;
+      h.index(flatdoc("id", std::to_string(n), "foo_w", n == 39 ? "apple banana" : n % 3 == 0 ? "apple" : "pear",
+                      "embedding_v", std::vector<float>{(float)n, 0.0f, 0.0f, 0.0f}));
+    }
+    h.commit();
+  }
+  h.deleteByIds(std::vector<std::string>{"21", "42"}, UpdateMessage::COMMIT);
+  ASSERT_EQ(4u, h.getIndexWriter()->snapshots.readers.getReader()->segments().size());
+
+  auto run = [&](bool parallel) {
+    auto* req = LocalReq::create(luxirNode->getSearchEngine());
+    auto& cur = req->collection("main").topDocs("q");
+    cur.getScores().limit(10).countLimit().fields({"id"});
+    cur.rawQuery() = qb::boolean(cur.mr(),
+        /*required=*/{qb::knn(cur.mr(), "embedding_v", {40.2f, 0.0f, 0.0f, 0.0f}, 6)},
+        /*optional=*/{}, /*prohibited=*/{qb::match(cur.mr(), "foo_w", "banana")},
+        /*filter=*/{qb::match(cur.mr(), "foo_w", "apple")});
+    req->execute(parallel);
+    auto out = std::make_pair(resultIds(*req), resultScores(*req));
+    req->done();
+    return out;
+  };
+  auto serial = run(false);
+  auto parallel = run(true);
+  ASSERT_EQ(serial.first.size(), 6u);
+  EXPECT_EQ(serial.first, parallel.first);
+  EXPECT_EQ(serial.second, parallel.second);
+  for (const auto& id : serial.first) {
+    EXPECT_EQ(std::stoi(id) % 3, 0) << id;
+    EXPECT_NE("39", id);
+  }
+}
+
+// The rank ranges of a split flat scan fold into the segment's top k: with k
+// equal to the range size every range returns all its vectors, and the round
+// must still hold about k exact hits (interval units, host records), not one
+// per vector of the segment.
+TEST_F(KnnQueryTest, splitExactScanKeepsTopKPerSegment) {
+  constexpr int dims = 8;
+  constexpr int docs = 16384;
+  constexpr int k = 32;
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, std::nullopt, dims);
+  uint32_t state = 7;
+  auto next = [&] { state = state * 1664525u + 1013904223u; return (float)(state >> 8) / (float)(1u << 24); };
+  std::vector<float> queryVec(dims);
+  for (auto& v : queryVec) v = next();
+  for (int i = 0; i < docs; i++) {
+    std::vector<float> vec(dims);
+    for (auto& v : vec) v = next();
+    h.index(flatdoc("id", std::to_string(i), "embedding_v", vec));
+  }
+  h.commit({"*"});
+  ASSERT_EQ(h.getIndexWriter()->snapshots.readers.getReader()->segments().size(), 1u);
+
+  struct Run { std::vector<std::string> ids; size_t peak = 0; bool split = false; };
+  auto run = [&] {
+    auto* req = LocalReq::create(luxirNode->getSearchEngine());
+    auto& cur = req->collection("main").topDocs("q");
+    configKnn(cur, "embedding_v", queryVec, k, 0, 0, /*exact=*/true, 0.0f);
+    cur.limit(-1);  // all k hits, not the default page
+    int64_t scans = KnnQuery::parallelScanRoundsForTests.load();
+    req->execute(-1);  // publishes every range, so a split shows in the counter
+    Run out{resultIds(*req), req->memoryTracker.peak(), KnnQuery::parallelScanRoundsForTests.load() > scans};
+    req->done();
+    return out;
+  };
+  SearchOverridesGuard saved(KnnQuery::scanTaskGrainVectors, KnnQuery::flatScanTaskGrainValues,
+                             KnnQuery::tuning.scanWindowBytes);
+  KnnQuery::scanTaskGrainVectors = std::numeric_limits<int64_t>::max() / 4;
+  KnnQuery::flatScanTaskGrainValues = std::numeric_limits<int64_t>::max() / 4;
+  Run whole = run();
+  ASSERT_EQ(whole.ids.size(), (size_t)k);
+
+  // docs / k ranges of k vectors; a deferred column aligns boundaries to its
+  // scan window, so make the window one range.
+  KnnQuery::scanTaskGrainVectors = k;
+  KnnQuery::flatScanTaskGrainValues = 1;
+  KnnQuery::tuning.scanWindowBytes = (int64_t)dims * (int64_t)sizeof(float) * k;
+  Run split = run();
+  ASSERT_TRUE(split.split);
+  EXPECT_EQ(whole.ids, split.ids);
+  // Before the fold: 2.3 MB for 16384 hits against 4.7 KB whole.
+  EXPECT_LE(split.peak, 2 * whole.peak + (128u << 10)) << "whole " << whole.peak << " split " << split.peak;
+}
+
 // Unfiltered queries on a segment with deletes use the rank-space liveness
 // bitmap as their eligibility set, built once per liveDocs generation and
 // cached on LiveDocs: a second query must not rebuild it, and a commit
@@ -4043,6 +4405,36 @@ TEST(KnnIntervalCollectorTest, finalFloorSupport) {
   check.operator()<true>();
 }
 
+// A similarity minimum drops records below it but never fills a witness slot.
+TEST(KnnIntervalCollectorTest, minimumDropsRecordsNotWitnesses) {
+  RequestMemTracker tracker(0);
+  KnnIntervalCollector<false> collector(2, tracker, "v", 12.0f);
+  auto* resource = collector.memoryResource();
+  KnnIntervalCollector<false>::Batch batch(resource);
+  batch.emplace_back(VectorEngineHit{10, 0, 0}, 9, 11, (uint64_t)1, resource);
+  batch.emplace_back(VectorEngineHit{11, 0, 1}, 10, 11.5f, (uint64_t)2, resource);
+  collector.offer(batch);
+  EXPECT_EQ(9, collector.floorScore());
+  EXPECT_EQ(12, collector.retentionFloor());
+  EXPECT_TRUE(collector.retained().empty());
+  EXPECT_EQ(2u, collector.unitCount());
+  EXPECT_EQ(0, collector.takeAdmitted());
+  batch.emplace_back(VectorEngineHit{13, 0, 2}, 12.5f, 14, (uint64_t)3, resource);
+  collector.offer(batch);
+  EXPECT_EQ(10, collector.floorScore());
+  EXPECT_EQ(1u, collector.retained().size());
+  EXPECT_EQ(1, collector.takeAdmitted());
+  EXPECT_TRUE(collector.minimumDropped());
+  // Only the witness at or above the minimum vouches for an exact unit.
+  std::vector<VectorEngineHit> exact{{13, 0, 2}};
+  EXPECT_EQ(0, collector.unsupportedFloorShortfall(exact));
+  exact.clear();
+  EXPECT_EQ(1, collector.unsupportedFloorShortfall(exact));
+  collector.offerExact({12, 0, 4}, (uint64_t)4);
+  EXPECT_EQ(1, collector.takeAdmitted());
+  EXPECT_EQ(12, collector.floorScore());
+}
+
 TEST_F(KnnQueryTest, intervalWitnessesCountDocumentsNotValues) {
   ForceIvfGuard forceIvf;
   IvfTestGuard ivf;
@@ -4133,6 +4525,83 @@ TEST_F(KnnQueryTest, intervalBreadthCarriesWitnessesWithoutRescanningLists) {
   }
 }
 
+// A similarity threshold seeds interval retention: the result is the
+// unthresholded top k cut at the threshold, with fewer retained records and
+// terminal reads, and no more rounds. An unreachable IP or cosine threshold
+// retains and reads nothing.
+TEST_F(KnnQueryTest, similarityThresholdPrunesIntervalRecords) {
+  ForceIvfGuard forceIvf;
+  IvfTestGuard ivf;
+  CollectionHelper h("main");
+  int64_t baseRetained = 0, cutRetained = 0, baseReads = 0, cutReads = 0;
+  for (auto metric : {api::VectorMetric::L2, api::VectorMetric::IP, api::VectorMetric::COSINE}) {
+    for (bool multi : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "metric=" << (int)metric << " multi=" << multi);
+      h.clear();
+      const char* field = multi ? "emb_vs" : "embedding_v";
+      if (multi) installMultiVecSchema(h.collection(), metric, rabitqAnn(16, 4), 8);
+      else installVecSchema(h.collection(), metric, rabitqAnn(16, 4), 8);
+      std::mt19937 rng(11);
+      std::normal_distribution<float> gauss;
+      auto gaussVec = [&]() {
+        std::vector<float> v(8);
+        for (auto& x : v) x = gauss(rng);
+        return v;
+      };
+      std::vector<Doc> docs;
+      for (int i = 0; i < 1024; i++) {
+        if (multi) docs.push_back(flatdoc("id", std::to_string(i), field,
+            std::vector<std::vector<float>>{gaussVec(), gaussVec()}));
+        else docs.push_back(flatdoc("id", std::to_string(i), field, gaussVec()));
+      }
+      h.indexAll(docs);
+      h.commit({"*"});
+      std::vector<float> query = gaussVec();
+      struct Run { std::vector<std::string> ids; std::vector<float> scores; int64_t retained, reads, rounds; };
+      auto run = [&](std::optional<float> similarity) {
+        KnnQuery::Stats stats;
+        SearchOverridesGuard counters(KnnQuery::statsForTests);
+        KnnQuery::statsForTests = &stats;
+        auto req = localReq(h.getSearchEngine());
+        auto& cur = req->collection("main").topDocs("q");
+        cur.getScores().countLimit().fields({"id"});
+        cur.rawQuery() = qb::knn(cur.mr(), field, std::span<const float>(query), 10, 0, false, 0, 0, similarity);
+        // Serial: parallel scan tasks share the pruning floor, so two runs can
+        // differ in the work they do.
+        req->execute(1);
+        EXPECT_OK(req);
+        return Run{resultIds(*req), resultScores(*req), stats.retainedTerminal.load(),
+                   stats.terminalReads.load(), stats.rounds.load()};
+      };
+      auto base = run(std::nullopt);
+      ASSERT_EQ(10u, base.ids.size());
+      ASSERT_EQ(10u, base.scores.size());
+      ASSERT_GT(base.scores[4], base.scores[5]);
+      // A threshold between the 5th and 6th scores, in the metric's space.
+      float score = (base.scores[4] + base.scores[5]) / 2;
+      float similarity = metric == api::VectorMetric::L2 ? std::sqrt(1.0f / score - 1.0f) : score;
+      auto cut = run(similarity);
+      EXPECT_EQ(std::vector<std::string>(base.ids.begin(), base.ids.begin() + 5), cut.ids);
+      EXPECT_EQ(std::vector<float>(base.scores.begin(), base.scores.begin() + 5), cut.scores);
+      EXPECT_LE(cut.retained, base.retained);
+      EXPECT_LE(cut.rounds, base.rounds);
+      baseRetained += base.retained; cutRetained += cut.retained;
+      baseReads += base.reads; cutReads += cut.reads;
+
+      auto none = run(metric == api::VectorMetric::L2 ? 0.0f : 1.0e6f);
+      EXPECT_TRUE(none.ids.empty());
+      EXPECT_LE(none.rounds, base.rounds);
+      if (metric != api::VectorMetric::L2) {
+        // L2 upper scores clamp to 1, which a zero distance threshold reaches.
+        EXPECT_EQ(0, none.retained);
+        EXPECT_EQ(0, none.reads);
+      }
+    }
+  }
+  EXPECT_LT(cutRetained, baseRetained);
+  EXPECT_LT(cutReads, baseReads);
+}
+
 // An approximate engine (the PQ shape: scores bucketed, order inverted within
 // each bucket) must be corrected by the host: rescore appended candidates
 // from the full-precision column, sort, then collapse.  Without the rescore
@@ -4216,8 +4685,8 @@ TEST_F(KnnQueryTest, mixedExactSegmentsSkipColumnRescore) {
 }
 
 // COSINE with normalize_on_write=false stores RAW vectors in the column, so
-// the rescore path must renormalize each candidate on the fly (the persisted
-// cosineNormalizeColumnOnRescore policy).  The quantizing wrapper forces a
+// the rescore path must renormalize each candidate on the fly (the segment's
+// column is not recorded as unit vectors).  The quantizing wrapper forces a
 // rescore; correct cosine order AND scores prove the raw-column normalization
 // ran (without it, rescore would return raw dot products like 5.0).
 TEST_F(KnnQueryTest, cosineRawColumnRescoreNormalizes) {
@@ -4566,8 +5035,9 @@ TEST_F(KnnQueryTest, scanAndRescoreFanoutSpawnCounts) {
             spawns = counter.count();
           }
           int64_t expected = parallel ? segments - 1 : 0;
-          if (parallel && approximate && grain == 1) expected += segments - 1;
-          EXPECT_EQ(expected, spawns);
+          // Grain 1 splits every rescore bucket, so count at least one task each.
+          if (parallel && approximate && grain == 1) EXPECT_GE(spawns, expected + segments - 1);
+          else EXPECT_EQ(expected, spawns);
           int hits = 0;
           for (auto& segment : reader->segments()) {
             auto* scorer = prepared->createScorer(pool, segment);
@@ -4600,7 +5070,7 @@ TEST_F(KnnQueryTest, ivfScanGrainSpawnCounts) {
   for (bool parallel : {false, true}) {
     for (int64_t grain : {1, 1000}) {
       SCOPED_TRACE(::testing::Message() << "parallel=" << parallel << ", grain=" << grain);
-      ScanGrainGuard grains(grain, 1);
+      ScanGrainGuard grains(grain, 1 << 20);
       MemPool pool;
       Query::Context context(pool, *reader);
       KnnQuery query("embedding_v", fieldType, queryVec, 10, 4, 160, 1, false);
@@ -5179,6 +5649,282 @@ TEST_F(KnnQueryTest, rabitqScorerMatchesFaissOnRealOverlays) {
   }
 }
 
+// The block kernel reads the overlay's blocks and returns the row kernel's
+// integer dots and estimates bit for bit; filtered blocks at every density too.
+TEST_F(KnnQueryTest, rabitqBlockKernelMatchesRowKernel) {
+  if (LuxirTest::cachedStorage()) GTEST_SKIP() << "compares kernels over direct lists";
+  ForceIvfGuard forceIvf;
+  IvfTestGuard ivf(16);
+  for (auto metric : {api::VectorMetric::L2, api::VectorMetric::IP}) {
+    for (int32_t dims : {7, 64, 100, 128, 384, 768, 1536}) {
+      SCOPED_TRACE(::testing::Message() << (int)metric << '/' << dims);
+      CollectionHelper h("main");
+      h.clear();
+      h.getIndexWriter()->rabitqBlocks = true;
+      installVecSchema(h.collection(), metric, rabitqAnn(4), dims);
+      std::mt19937 rng((uint32_t)dims);
+      for (int i = 0; i < 300; i++)
+        h.index(flatdoc("id", std::to_string(i), "emb_v", rabitqTestVector(rng, dims, (float)(i % 4))));
+      h.commit({"*"});
+      auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+      ASSERT_EQ(1u, reader->segments().size());
+      auto* aux = (VectorAuxReader*)reader->segments()[0].getAuxReader("vec.emb_v").get();
+      ASSERT_NE(nullptr, aux);
+      auto* index = dynamic_cast<faiss::IndexIVFRaBitQ*>(aux->getFaissIndex());
+      ASSERT_NE(nullptr, index);
+      ASSERT_TRUE(aux->hasBlockLists());
+      const auto& lists = aux->getLists();
+      ASSERT_TRUE(lists.direct());
+      RaBitQBlockLayout layout((size_t)dims);
+      ASSERT_EQ(layout.bytes, lists.blockBytes());
+      bool ip = metric == api::VectorMetric::IP;
+      auto query = rabitqTestVector(rng, dims, 0.5f);
+      std::vector<float> centroid((size_t)dims);
+      size_t codeSize = index->code_size;
+      for (auto level : RaBitQScorer::supported()) for (int32_t qb = 1; qb <= 4; qb++) {
+        SCOPED_TRACE(::testing::Message() << (int)level << '/' << qb);
+        RaBitQScorer rowScorer(dims, qb, ip, query.data(), level), blockScorer(dims, qb, ip, query.data(), level, true);
+        RaBitQScorer lazyScorer(dims, qb, ip, query.data(), level, true);
+        for (size_t list = 0; list < index->nlist; list++) {
+          size_t count = index->invlists->list_size(list);
+          if (count == 0) continue;
+          index->quantizer->reconstruct((faiss::idx_t)list, centroid.data());
+          rowScorer.setList(centroid.data());
+          blockScorer.setList(centroid.data());
+          faiss::InvertedLists::ScopedCodes codes(index->invlists, list);
+          const uint8_t* listBlocks = lists.list(list, lists.directBytes(list)).blocks;
+          ASSERT_EQ(0u, (uintptr_t)listBlocks % VectorAuxListsFooter::BLOCK_ALIGN);
+          auto block = [&](size_t row) { return listBlocks + row / RaBitQBlockLayout::ROWS * layout.bytes; };
+          for (size_t row = 0; row < count; row++) {
+            const uint8_t* code = codes.get() + row * codeSize;
+            if (qb == 1) {
+              for (size_t i = 0; i < (size_t)dims; i++)
+                ASSERT_EQ((code[i / 8] >> (i % 8)) & 1, layout.bit(block(row), row % RaBitQBlockLayout::ROWS, i)) << row << '/' << i;
+            }
+            uint32_t dots[RaBitQBlockLayout::ROWS];
+            blockScorer.blockDots(block(row), dots);
+            ASSERT_EQ(rowScorer.counts(code).dot, dots[row % RaBitQBlockLayout::ROWS]) << row;
+          }
+          std::mt19937 pick((uint32_t)list);
+          for (size_t begin = 0; begin < count; begin += RaBitQScorer::BLOCK_ROWS) {
+            size_t rows = std::min(count - begin, RaBitQScorer::BLOCK_ROWS);
+            const uint8_t* rowCodes = codes.get() + begin * codeSize;
+            std::vector<float> expected(RaBitQScorer::BLOCK_ROWS), actual(RaBitQScorer::BLOCK_ROWS);
+            rowScorer.score(rowCodes, codeSize, rows, expected.data());
+            blockScorer.scoreBlocks(block(begin), rows, actual.data());
+            for (size_t k = 0; k < rows; k++)
+              ASSERT_EQ(std::bit_cast<uint32_t>(expected[k]), std::bit_cast<uint32_t>(actual[k])) << begin + k;
+            // From one row per block to all of them: sparse blocks take the row kernel.
+            for (uint32_t keep : {1u, 3u, 8u, 16u, 31u, 32u}) {
+              std::vector<uint16_t> selected;
+              for (size_t k = 0; k < rows; k++) if (pick() % 32 < keep) selected.push_back((uint16_t)k);
+              rowScorer.score(rowCodes, codeSize, selected.data(), selected.size(), expected.data());
+              auto work = blockScorer.score(rowCodes, codeSize, block(begin), selected.data(), selected.size(), actual.data());
+              size_t blockRows = 0, blocksScored = 0;
+              for (size_t i = 0; i < selected.size();) {
+                size_t j = i;
+                while (j < selected.size() && selected[j] / 32 == selected[i] / 32) j++;
+                if (j - i >= RaBitQScorer::blockMinRows(dims)) { blocksScored++; blockRows += j - i; }
+                i = j;
+              }
+              EXPECT_EQ(blocksScored, work.blocks);
+              EXPECT_EQ(blockRows, work.rows);
+              for (size_t k = 0; k < selected.size(); k++)
+                ASSERT_EQ(std::bit_cast<uint32_t>(expected[k]), std::bit_cast<uint32_t>(actual[k])) << keep << '/' << selected[k];
+              // A lazily prepared list builds only the tables of the kernels it uses.
+              lazyScorer.setList(centroid.data(), RaBitQScorer::LAZY);
+              EXPECT_EQ(0, lazyScorer.preparedKernels());
+              auto lazyWork = lazyScorer.score(rowCodes, codeSize, block(begin), selected.data(), selected.size(), actual.data());
+              EXPECT_EQ(work.blocks, lazyWork.blocks);
+              int kernels = (blockRows < selected.size() ? RaBitQScorer::ROW_KERNEL : 0)
+                  | (blocksScored ? RaBitQScorer::BLOCK_KERNEL : 0);
+              EXPECT_EQ(kernels, lazyScorer.preparedKernels()) << keep;
+              for (size_t k = 0; k < selected.size(); k++)
+                ASSERT_EQ(std::bit_cast<uint32_t>(expected[k]), std::bit_cast<uint32_t>(actual[k])) << keep << '/' << selected[k];
+            }
+          }
+        }
+      }
+      EXPECT_FALSE(RaBitQScorer::blockKernel(5));
+      EXPECT_EQ(RaBitQScorer::supported().back() == RaBitQScorer::Level::AVX2, RaBitQScorer::blockKernel(4));
+    }
+  }
+}
+
+// At the widest block layout every bit of every code set: the uint16 popcount
+// and the u16 row sums of the block kernel reach their largest values and
+// still equal the row kernel's counts and estimates.
+TEST(RaBitQBlockLayoutTest, widestCodes) {
+  constexpr int32_t DIMS = RaBitQBlockLayout::MAX_DIMS;
+  EXPECT_TRUE(RaBitQBlockLayout::supports(DIMS));
+  EXPECT_FALSE(RaBitQBlockLayout::supports(DIMS + 1));
+  EXPECT_FALSE(RaBitQBlockLayout::supports(65535));
+  constexpr size_t ROWS = RaBitQBlockLayout::ROWS;
+  RaBitQBlockLayout layout(DIMS);
+  ASSERT_EQ((size_t)DIMS, layout.codeBytes * 8);
+  size_t codeSize = layout.codeBytes + 2 * sizeof(float);
+  std::vector<uint8_t> codes(ROWS * codeSize, 0xff), block(layout.bytes);
+  for (size_t row = 0; row < ROWS; row++) {
+    float factors[2] = {1.0f + (float)row, 0.25f};
+    std::memcpy(codes.data() + row * codeSize + layout.codeBytes, factors, sizeof(factors));
+  }
+  layout.pack(codes.data(), codeSize, ROWS, block.data());
+  for (size_t row = 0; row < ROWS; row++) {
+    uint16_t popcount;
+    std::memcpy(&popcount, block.data() + layout.popcountOffset() + row * sizeof(uint16_t), sizeof(popcount));
+    EXPECT_EQ((uint16_t)DIMS, popcount) << row;
+  }
+  // Every residual but the first quantizes to the top code.
+  std::vector<float> query((size_t)DIMS, 1.0f), zero((size_t)DIMS, 0.0f);
+  query[0] = 0;
+  for (auto level : RaBitQScorer::supported()) for (int32_t qb = 1; qb <= 4; qb++) {
+    SCOPED_TRACE(::testing::Message() << (int)level << '/' << qb);
+    RaBitQScorer row(DIMS, qb, false, query.data(), level), blocked(DIMS, qb, false, query.data(), level, true);
+    row.setList(zero.data());
+    blocked.setList(zero.data(), RaBitQScorer::LAZY);
+    uint32_t dots[ROWS];
+    blocked.blockDots(block.data(), dots);
+    auto counts = row.counts(codes.data());
+    EXPECT_EQ((uint64_t)(DIMS - 1) * ((1u << qb) - 1), counts.dot);
+    EXPECT_EQ((uint64_t)DIMS, counts.popcount);
+    alignas(64) float expected[ROWS], actual[ROWS];
+    row.score(codes.data(), codeSize, ROWS, expected);
+    blocked.scoreBlocks(block.data(), ROWS, actual);
+    for (size_t k = 0; k < ROWS; k++) {
+      EXPECT_EQ(counts.dot, dots[k]) << k;
+      ASSERT_EQ(std::bit_cast<uint32_t>(expected[k]), std::bit_cast<uint32_t>(actual[k])) << k;
+    }
+  }
+}
+
+// counts() prepares the row kernel's planes of the current list, which a lazy
+// setList() leaves unbuilt.
+TEST(RaBitQBlockLayoutTest, countsAfterLazyList) {
+  constexpr int32_t DIMS = 100;
+  std::mt19937 rng(7);
+  std::normal_distribution<float> normal(0, 1);
+  std::vector<float> query(DIMS), first(DIMS), second(DIMS);
+  for (auto* v : {&query, &first, &second}) for (auto& x : *v) x = normal(rng);
+  std::vector<uint8_t> code((DIMS + 7) / 8 + 2 * sizeof(float));
+  for (auto& b : code) b = (uint8_t)rng();
+  for (auto level : RaBitQScorer::supported()) for (int32_t qb : {1, 4, 6}) {
+    SCOPED_TRACE(::testing::Message() << (int)level << '/' << qb);
+    RaBitQScorer fresh(DIMS, qb, false, query.data(), level, true), reused(DIMS, qb, false, query.data(), level, true);
+    fresh.setList(second.data());
+    reused.setList(first.data());
+    reused.setList(second.data(), RaBitQScorer::LAZY);
+    EXPECT_EQ(fresh.counts(code.data()).dot, reused.counts(code.data()).dot);
+    EXPECT_EQ(fresh.planeByte(0, 0), reused.planeByte(0, 0));
+  }
+}
+
+// An overlay holds blocks where this machine scans them, or as the writer is
+// told, and answers alike without them from about half the bytes.
+TEST_F(KnnQueryTest, rabitqBlocksAreWrittenWhereUsed) {
+  ForceIvfGuard forceIvf;
+  IvfTestGuard ivf(16);
+  constexpr int32_t DIMS = 768;
+  std::vector<std::string> ids[3];
+  std::vector<float> scores[3];
+  uint64_t bytes[3];
+  const std::optional<bool> settings[3] = {true, false, std::nullopt};
+  for (int arm = 0; arm < 3; arm++) {
+    CollectionHelper h("main");
+    h.clear();
+    h.getIndexWriter()->rabitqBlocks = settings[arm];
+    installVecSchema(h.collection(), api::VectorMetric::L2, rabitqAnn(4), DIMS);
+    std::mt19937 rng(5);
+    for (int i = 0; i < 1200; i++)
+      h.index(flatdoc("id", std::to_string(i), "emb_v", rabitqTestVector(rng, DIMS, (float)(i % 4))));
+    h.commit({"*"});
+    auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+    auto* aux = (VectorAuxReader*)reader->segments()[0].getAuxReader("vec.emb_v").get();
+    ASSERT_NE(nullptr, aux);
+    ASSERT_NE(nullptr, aux->getFaissIndex());
+    EXPECT_EQ(settings[arm].value_or(RaBitQScorer::blockKernel(4)), aux->hasBlockLists());
+    bytes[arm] = aux->getLists().bytesOf(0, aux->getLists().nlist);
+    auto req = localReq(h.getSearchEngine());
+    configKnn(req->collection("main").topDocs("q"), "emb_v", rabitqTestVector(rng, DIMS, 1.0f), 10, 16, 0);
+    req->execute(false);
+    ASSERT_OK(req);
+    ids[arm] = resultIds(*req);
+    scores[arm] = resultScores(*req);
+  }
+  EXPECT_EQ(10u, ids[0].size());
+  EXPECT_LT(bytes[1] * 10, bytes[0] * 6);
+  for (int arm : {1, 2}) {
+    EXPECT_EQ(ids[0], ids[arm]);
+    EXPECT_EQ(scores[0], scores[arm]);
+  }
+}
+
+// The block layout changes no result: ids, scores and selector work equal the
+// row kernel's, unfiltered and filtered, from dense to sparse selections.
+TEST_F(KnnQueryTest, rabitqBlockScanMatchesRowKernel) {
+  ForceIvfGuard forceIvf;
+  IvfTestGuard ivf(16);
+  SearchOverridesGuard saved(KnnQuery::statsForTests, KnnQuery::rowRaBitQKernel, KnnQuery::tuning.selector,
+                             RaBitQScorer::blockMinRowsOverride);
+  for (auto metric : {api::VectorMetric::L2, api::VectorMetric::IP}) for (int32_t dims : {100, 768}) {
+    CollectionHelper h("main");
+    h.clear();
+    h.getIndexWriter()->rabitqBlocks = true;
+    installVecSchema(h.collection(), metric, rabitqAnn(4), dims);
+    std::mt19937 rng((uint32_t)dims);
+    for (int i = 0; i < 1200; i++)
+      h.index(flatdoc("id", std::to_string(i), "keep_s", i % 3 == 0 ? "yes" : "no", "rare_s", i % 37 == 0 ? "yes" : "no",
+                      "emb_v", rabitqTestVector(rng, dims, (float)(i % 4))));
+    h.commit({"*"});
+    auto query = rabitqTestVector(rng, dims, 1.0f);
+    for (bool deletes : {false, true}) {
+      if (deletes) h.deleteByIds({"0", "6", "900"}, UpdateMessage::COMMIT);
+      // The measured threshold, and one low enough that filtered lists mix both kernels.
+      for (size_t minRows : {(size_t)0, (size_t)11}) for (int mode : {0, 1, 2, 3}) for (int refine : {0, 40}) {
+        SCOPED_TRACE(::testing::Message() << (int)metric << '/' << dims << '/' << deletes << '/' << minRows << '/' << mode << '/' << refine);
+        RaBitQScorer::blockMinRowsOverride = minRows;
+        KnnQuery::tuning.selector = mode == 2 ? KnnPlanner::Selector::FOLD : KnnPlanner::Selector::RESOLVE;
+        std::vector<std::string> ids[2];
+        std::vector<uint32_t> scores[2];
+        KnnQuery::Stats stats[2];
+        for (int kernel : {0, 1}) {
+          KnnQuery::rowRaBitQKernel = kernel == 1;
+          KnnQuery::statsForTests = &stats[kernel];
+          auto req = localReq(h.getSearchEngine());
+          auto& cur = req->collection("main").topDocs("q");
+          configKnn(cur, "emb_v", query, 10, 16, refine);
+          if (mode == 1 || mode == 2) addMatchFilter(cur, "keep_s", "yes");
+          if (mode == 3) addMatchFilter(cur, "rare_s", "yes");
+          req->execute(false);
+          ASSERT_OK(req);
+          ids[kernel] = resultIds(*req);
+          for (float score : resultScores(*req)) scores[kernel].push_back(std::bit_cast<uint32_t>(score));
+        }
+        EXPECT_FALSE(ids[0].empty());
+        EXPECT_EQ(ids[1], ids[0]);
+        EXPECT_EQ(scores[1], scores[0]);
+        for (auto field : {&VectorSearchWork::oneBitScores, &VectorSearchWork::physicalEntries, &VectorSearchWork::selectorPasses,
+                           &VectorSearchWork::listSetups, &VectorSearchWork::seedReads, &VectorSearchWork::remainingReads})
+          EXPECT_EQ(stats[1].work.*field, stats[0].work.*field);
+        EXPECT_EQ(0, stats[1].work.blockRows);
+        EXPECT_LE(stats[0].work.blockScores, stats[0].work.oneBitScores);
+        EXPECT_GE(stats[0].work.blockRows, stats[0].work.blockScores);
+        // Unfiltered lists take the block kernel; one row in 37 mostly the row kernel.
+        if (!RaBitQScorer::blockKernel(4)) {
+          EXPECT_EQ(0, stats[0].work.blockRows);
+        } else if (mode == 0) {
+          EXPECT_GT(stats[0].work.blockScores, stats[0].work.oneBitScores / 2);
+        } else if (mode == 3) {
+          EXPECT_LT(stats[0].work.blockScores, stats[0].work.oneBitScores / 2);
+        } else if (minRows != 0) {
+          // One row in 3 puts about 11 rows in a block: some reach 11, some not.
+          EXPECT_GT(stats[0].work.blockScores, 0);
+          EXPECT_LT(stats[0].work.blockScores, stats[0].work.oneBitScores);
+        }
+      }
+    }
+  }
+}
+
 // One request through both kernels, on every selector and result path.
 TEST_F(KnnQueryTest, rabitqScorerScanMatchesFaissComputer) {
   ForceIvfGuard forceIvf;
@@ -5401,10 +6147,84 @@ TEST_F(KnnQueryTest, forcedCompletionMatchesExactAcrossSegments) {
   }
 }
 
+// A query whose 1-bit intervals barely separate leaves too many survivors to
+// read; the terminal check replaces the IVF arm with an exact scan. An
+// in-distribution query keeps the IVF arm, and the repriced terminal estimate
+// tracks the reads in both cases.
+TEST_F(KnnQueryTest, terminalCompletionOnLowContrastQueries) {
+  ForceIvfGuard forceIvf;
+  IvfTestGuard ivf(16);
+  SearchOverridesGuard saved(KnnQuery::tuning.completion, KnnQuery::statsForTests);
+  KnnQuery::tuning.completion = KnnQuery::Completion::AUTO;
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, rabitqAnn(8), 64);
+  std::mt19937 rng(11);
+  std::normal_distribution<float> normal;
+  std::vector<std::vector<float>> vectors;
+  for (int i = 0; i < 1500; i++) {
+    std::vector<float> v(64);
+    for (auto& x : v) x = normal(rng);
+    h.index(flatdoc("id", std::to_string(i), "emb_v", v));
+    vectors.push_back(std::move(v));
+  }
+  h.commit({"*"});
+  int32_t maxParallel = 0;
+  auto run = [&](const std::vector<float>& q, bool exact, KnnQuery::Stats* stats, int k = 10) {
+    KnnQuery::statsForTests = stats;
+    auto req = localReq(h.getSearchEngine());
+    auto& cur = req->collection("main").topDocs("q");
+    configKnn(cur, "emb_v", q, k, 0, 0, exact);
+    req->execute(maxParallel);
+    EXPECT_OK(req);
+    return resultIds(*req);
+  };
+  // A random point in the data's own distribution has no near neighbors.
+  std::vector<float> lowContrast(64);
+  for (auto& x : lowContrast) x = normal(rng);
+  auto near = vectors[7];
+  near[0] += 0.01f;
+  for (int32_t mode : {0, 1, -1}) {
+    SCOPED_TRACE(::testing::Message() << "max_parallel=" << mode);
+    maxParallel = mode;
+    KnnQuery::tuning.completion = KnnQuery::Completion::AUTO;
+    KnnQuery::Stats low;
+    auto lowIds = run(lowContrast, false, &low);
+    EXPECT_EQ(lowIds, run(lowContrast, true, nullptr));
+    ASSERT_EQ(1u, low.completions.size());
+    EXPECT_STREQ("terminal", low.completions[0].reason);
+    EXPECT_EQ(0, low.terminalReads.load()) << "a completed segment's interval records are superseded";
+
+    auto within3x = [](const KnnQuery::Stats& stats) {
+      double reads = (double)stats.terminalReads.load(), predicted = stats.predictedTerminalReads.load();
+      ASSERT_GT(reads, 0);
+      EXPECT_LT(predicted, 3 * reads);
+      EXPECT_GT(predicted, reads / 3);
+    };
+    // Without the switch the estimate must track the expensive reads too.
+    KnnQuery::tuning.completion = KnnQuery::Completion::OFF;
+    KnnQuery::Stats kept;
+    run(lowContrast, false, &kept);
+    within3x(kept);
+    KnnQuery::tuning.completion = KnnQuery::Completion::AUTO;
+
+    // A k-th neighbor this close leaves almost no overlapping intervals.
+    KnnQuery::Stats high;
+    auto highIds = run(near, false, &high, 1);
+    ASSERT_EQ(highIds.size(), 1u);
+    EXPECT_EQ(highIds[0], "7");
+    EXPECT_EQ(0u, high.completions.size());
+    within3x(high);
+  }
+}
+
 TEST_F(KnnQueryTest, runtimeCompletionDistinguishesFarAndIndependentFilters) {
   ForceIvfGuard forceIvf;
   IvfTestGuard ivf;
-  SearchOverridesGuard saved(KnnQuery::tuning.completion, KnnQuery::statsForTests);
+  SearchOverridesGuard saved(KnnQuery::tuning.completion, KnnQuery::statsForTests, KnnQuery::tuning.plannerCosts);
+  // Scan-side completion only: terminal reads on this tiny corpus always
+  // price above an exact scan of its 4-d vectors.
+  KnnQuery::tuning.plannerCosts.units[KnnPlanner::TERMINAL_READ] = 0;
+  KnnQuery::tuning.plannerCosts.units[KnnPlanner::TERMINAL_DIM] = 0;
   CollectionHelper h("main");
   installVecSchema(h.collection(), api::VectorMetric::L2, rabitqAnn(16, 4), 4);
   for (int i = 0; i < 512; i++)
@@ -6054,4 +6874,91 @@ TEST_F(KnnQueryTest, candidateCapStillAdmitsLaterExactHits) {
   EXPECT_EQ((std::vector<std::string>{"flat"}), resultIds(*req));
   ASSERT_EQ(1u, resultScores(*req).size());
   EXPECT_FLOAT_EQ(1 + 1.0f / 101, resultScores(*req)[0]);
+}
+
+TEST_F(KnnQueryTest, smallFieldsScanExactlyAndSmallSegmentsProbeMinimumLists) {
+  IvfTestGuard ivf;
+  SearchOverridesGuard saved(KnnQuery::statsForTests, KnnQuery::tuning.routing,
+                             KnnQuery::tuning.segmentMinListMaxVectors);
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, rabitqAnn(), 4);
+  std::mt19937 rng(5);
+  std::normal_distribution<float> gauss;
+  for (int n : {2000, 200}) {
+    for (int i = 0; i < n; i++) h.index(flatdoc("id", std::to_string(n) + "_" + std::to_string(i),
+        "embedding_v", std::vector<float>{gauss(rng), gauss(rng), gauss(rng), gauss(rng)}));
+    h.commit({"*"});
+  }
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(reader->segments().size(), 2u);
+  ASSERT_EQ(reader->segments()[1].maxDoc(), 200);
+  auto run = [&]() {
+    auto stats = std::make_unique<KnnQuery::Stats>();
+    KnnQuery::statsForTests = stats.get();
+    auto req = localReq(h.getSearchEngine());
+    configKnn(req->collection("main").topDocs("q"), "embedding_v", {0, 0, 0, 0}, 5, 0, 0);
+    req->execute();
+    EXPECT_OK(req);
+    KnnQuery::statsForTests = nullptr;
+    return stats;
+  };
+
+  // Both segments have overlays, but the field is under exactBelowVectors.
+  KnnQuery::tuning.routing = KnnQuery::Routing::AUTO;
+  KnnQuery::tuning.exactBelowVectors = 8192;
+  auto small = run();
+  EXPECT_EQ(small->plannedExact.load(), 2);
+  EXPECT_EQ(small->plannedIvf.load(), 0);
+
+  // On IVF the small segment probes ceil(2 * sqrt(14)) = 8 of its 14 lists
+  // (dimFactor 1 at 4 dims); the shared budget alone gives it fewer.
+  KnnQuery::tuning.routing = KnnQuery::Routing::FORCE_IVF;
+  KnnQuery::tuning.segmentMinListMaxVectors = 1000;
+  KnnQuery::tuning.segmentMinListScale = 2;
+  EXPECT_EQ(run()->segmentWork[1].listSetups, 8);
+  KnnQuery::tuning.segmentMinListScale = 0;
+  EXPECT_LT(run()->segmentWork[1].listSetups, 8);
+}
+
+// The lazy coarse ranking must reproduce FAISS's full k = nlist quantizer
+// search exactly (distances and order, ties included), however far it has
+// been advanced.  Duplicate centroids force exact distance ties on both
+// FAISS result paths (heap below 100 lists, reservoir above).
+TEST(KnnCoarseRanking, lazyRankingMatchesFullQuantizerSearch) {
+  std::mt19937 rng(7);
+  std::uniform_real_distribution<float> uni(-1.0f, 1.0f);
+  for (int d : {8, 128, 768}) for (auto metric : {faiss::METRIC_L2, faiss::METRIC_INNER_PRODUCT}) {
+    for (int nlist : {1, 50, 300}) {
+      faiss::IndexFlat quantizer(d, metric);
+      std::vector<float> centroids;
+      for (int j = 0; j < nlist; j++) {
+        if (j % 3 == 2) {
+          std::vector<float> prev(centroids.end() - d, centroids.end());
+          centroids.insert(centroids.end(), prev.begin(), prev.end());
+        } else {
+          for (int c = 0; c < d; c++) centroids.push_back(uni(rng));
+        }
+      }
+      quantizer.add(nlist, centroids.data());
+      faiss::IndexIVFFlat ivf(&quantizer, d, (size_t)nlist, metric);
+      for (int q = 0; q < 5; q++) {
+        std::vector<float> query(d);
+        for (auto& x : query) x = uni(rng);
+        std::vector<faiss::idx_t> ids((size_t)nlist);
+        std::vector<float> dists((size_t)nlist);
+        quantizer.search(1, query.data(), nlist, dists.data(), ids.data());
+        auto ranking = KnnQuery::rankCentroids(ivf, query.data());
+        ASSERT_EQ(ranking.ranked, 0u) << "a flat quantizer ranks lazily";
+        ASSERT_EQ(ranking.entries.size(), (size_t)nlist);
+        for (size_t i = 0; i < (size_t)nlist; i++) {
+          ASSERT_TRUE(ranking.valid(i));
+          ASSERT_EQ(ranking.entries[i].listId, ids[i])
+              << "d " << d << " metric " << (int)metric << " nlist " << nlist << " rank " << i;
+          ASSERT_EQ(std::bit_cast<uint32_t>(ranking.entries[i].dist),
+                    std::bit_cast<uint32_t>(dists[i]));
+        }
+        EXPECT_FALSE(ranking.valid((size_t)nlist));
+      }
+    }
+  }
 }

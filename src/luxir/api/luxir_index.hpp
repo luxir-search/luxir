@@ -43,9 +43,15 @@ struct SchemaReference {
   SchemaVersion version;
 };
 
+struct PluginFieldIdentity {
+  std::string_view field;
+  std::string_view identity;
+};
+
 struct SchemaInfo {
   ::hpp_proto::bytes_view source_def;
   map_view<std::string_view, SchemaVersion> introduced;
+  std::span<const PluginFieldIdentity> plugin_fields;
 };
 
 struct AuxIndexInfo {
@@ -57,6 +63,7 @@ struct AuxIndexInfo {
   std::span<const FileDescriptor> files;
   ::hpp_proto::bytes_view opaque_meta;
   uint64_t built_core_gen = 0;
+  std::string_view definition_hash;
 };
 
 struct CatalogRange {
@@ -64,6 +71,14 @@ struct CatalogRange {
   uint64_t length = 0;
   uint64_t xxh3 = 0;
   bool operator==(const CatalogRange&) const = default;
+};
+
+struct IndexSortKey {
+  std::string_view field;
+  uint32_t order = 0;
+  bool missing_first = false;
+  uint32_t type = 0;
+  uint32_t type_parameters = 0;
 };
 
 struct SegmentInfo {
@@ -80,6 +95,7 @@ struct SegmentInfo {
   SchemaReference schema;
   std::span<const AuxIndexInfo> overlays;
   std::span<const FileDescriptor> files;
+  std::span<const IndexSortKey> index_sort;
   int32_t max_doc = 0;
   int32_t live_docs = 0;
   std::optional<int32_t> merge_rows;
@@ -97,13 +113,15 @@ struct IndexInfo {
   uint64_t index_gen = 0;
   uint64_t core_gen = 0;
   uint64_t update_version = 0;
+  uint64_t id_clock_ms = 0;
   std::span<const SegmentInfo> segments;
   std::span<const AuxIndexInfo> aux_indexes;
 };
 
 #define LUXIR_TD(M) static_assert(std::is_trivially_destructible_v<M>);
 LUXIR_TD(CatalogRange) LUXIR_TD(IndexInfo) LUXIR_TD(SegmentInfo) LUXIR_TD(AuxIndexInfo)
-LUXIR_TD(SchemaVersion) LUXIR_TD(SchemaReference) LUXIR_TD(SchemaInfo) LUXIR_TD(FileDescriptor)
+LUXIR_TD(SchemaVersion) LUXIR_TD(SchemaReference) LUXIR_TD(SchemaInfo) LUXIR_TD(PluginFieldIdentity) LUXIR_TD(FileDescriptor)
+LUXIR_TD(IndexSortKey)
 #undef LUXIR_TD
 
 #define LUXIR_ENTRY(M)                                                                  \

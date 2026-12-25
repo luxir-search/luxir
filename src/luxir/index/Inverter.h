@@ -52,8 +52,8 @@ public:
 
   // Running total of RAM held OUTSIDE `pool` (heap hash tables, IdHandler's idPool,
   // string column RAMFiles). Handlers that hold such memory bump this via
-  // IndexHandler::accountExtraRam at their allocation sites, so memSize() is O(1) -
-  // no per-doc walk of indexHandlers.
+  // IndexHandler::accountExtraRam at their allocation sites, so memSize()
+  // never walks the index handlers.
   size_t extraRamBytes = 0;
   void addExtraRam(int64_t delta) { extraRamBytes = (size_t)((int64_t)extraRamBytes + delta); }
 
@@ -102,6 +102,10 @@ public:
   // Published at release under indexMutex; never inspect a busy builder.
   uint64_t minDocVersion = UINT64_MAX;
   int32_t acquisitionMaxDoc = 0;
+  // The version of the last request split across several inverters at once,
+  // 0 if none. A failed flush of such a request's inverter cannot be confined
+  // to that request: its other inverters may already be installed.
+  uint64_t splitVersion = 0;
 
   // When true, indexing an id field will automatically queue a delete for previous
   // versions. Set before indexing docs.
@@ -172,6 +176,9 @@ public:
   // Record an explicit delete-by-id. Routes through IdHandler's delete hash
   // so all deletes end up as sorted lists after flush.
   void deleteId(std::string_view id, uint64_t version);
+  // Indexes an engine-generated id for the current document. Generated ids are
+  // new by construction, so no older document is looked up or replaced.
+  void indexGeneratedId(std::string_view id);
   size_t retainedDeleteBytes() const;
   size_t deleteCount() const;
 
@@ -245,6 +252,13 @@ public:
       unused(inverter, points);
       unsupportedValue("typed geo point array");
     }
+    // One value as analyzed tokens with their positions (non-decreasing,
+    // >= 0), for a plugin field type's text output.
+    virtual void indexTokens(Inverter& inverter, std::span<const std::string_view> terms,
+                             std::span<const int32_t> positions) {
+      unused(inverter, terms, positions);
+      unsupportedValue("token");
+    }
 
     virtual void index(Inverter& inverter, const IndexVal& val) {
       if (std::holds_alternative<std::string_view>(val.kind)) {
@@ -271,6 +285,13 @@ public:
     }
 
     virtual void flush(Inverter &inverter) = 0;
+
+    // Text handlers of a stored field record position checkpoints per
+    // document; the field's input handler stores them beside its value.
+    virtual void recordCheckpoints() {}
+    virtual void storeCheckpoints(Inverter& inverter, StoredFieldsWriter& writer) {
+      unused(inverter, writer);
+    }
 
     // Extra (non-pool) RAM accounting. A handler that holds memory outside the
     // inverter's pool tracks its current such size and calls accountExtraRam once
@@ -328,6 +349,7 @@ public:
     void store(Inverter& inverter, const IndexVal& val);
     void checkShape(const IndexVal& val) const;
     void indexPoints(Inverter& inverter, std::span<const GeoPoint> points);
+    void indexFlattened(Inverter& inverter, const IndexVal& val, const FlattenedFieldType& type);
 
     template<typename F>
     void forEachBranch(F&& index) {
@@ -376,6 +398,8 @@ public:
                             PackedTermHash, PackedTermEqual> indexHandlers;
   boost::unordered_flat_map<std::string, u_ptr<InputHandler>,
                             PackedTermHash, PackedTermEqual> inputHandlers;
+  // The plugin field types' split branches, which own no field of their own.
+  std::vector<u_ptr<IndexHandler>> pluginSplits;
 
   InputHandler& getIndexHandler(std::string_view name) {
     auto iter = inputHandlers.find(name);
@@ -443,11 +467,10 @@ public:
   void clearUndoLog();
 
   // Rough (conservative) RAM estimate: the inverter's pool plus everything handlers
-  // hold outside it (extraRamBytes). O(1) - no walk. Over-estimates slightly (pool
-  // capacity steps by chunk), so a size-based flush trips a touch early, never late.
+  // hold outside it (extraRamBytes). Streaming output also samples the open files.
   size_t memSize() {
     return pool.size() + extraRamBytes + versionRuns.allocatedBytes()
-        + (size_t)stagedRamBytes.load(std::memory_order_relaxed);
+        + (size_t)stagedRamBytes.load(std::memory_order_relaxed) + postingsWriter.retainedOutputBytes();
   }
 
   // True when this inverter has grown past a size cap and should be flushed to a

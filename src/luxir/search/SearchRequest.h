@@ -4,7 +4,6 @@
 #pragma once
 
 #include <chrono>
-#include <stop_token>
 
 #include <atomic>
 #include <functional>
@@ -23,6 +22,7 @@
 #include "FilterCache.h"
 #include "RequestMemTracker.h"
 #include "luxir/store/ReadScope.h"
+#include "luxir/store/RequestControl.h"
 #include "luxir/query/Query.h"
 #include "luxir/query/ExecutionWarnings.h"
 #include "luxir/query/MultiTermBudget.h"
@@ -30,6 +30,8 @@
 #include "luxir/schema/Schema.h"
 #include "luxir/util/Clock.h"
 #include "luxir/util/DateTime.h"
+#include "luxir/util/log.h"
+#include "luxir/util/InflightRegistry.h"
 #include "luxir/util/proto.h"
 
 namespace luxir {
@@ -97,6 +99,9 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
     explicit ReadPins(uint64_t limit) : limit(limit) {}
     ~ReadPins() override { assert(bytes() == 0); }
     bool hasLimit() const { return limit != 0; }
+    bool allowsResidentRead() const noexcept override { return !hasLimit(); }
+    uint64_t pinCeiling() const noexcept override { return hasLimit() ? limit : UINT64_MAX; }
+    uint64_t pinnedBytes() const noexcept override { return bytes(); }
     uint64_t bytes() const { return retained.load(std::memory_order_relaxed); }
     uint64_t peak() const {
       auto current = retained.load(std::memory_order_acquire);
@@ -118,6 +123,8 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
   friend class SearchEngine;
   friend class ProtobufSearchParser;
   void count(MetricOutcome outcome, std::chrono::steady_clock::time_point end);
+  void setErrorLocked(const ErrorInfo& info);
+  void logIfSlow(std::chrono::steady_clock::time_point end);
   void settleFilterUses(bool completed) noexcept;
   static void checkTermRead(void* request);
   void runMaterializationSteps(bool cachedBase);
@@ -125,7 +132,7 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
   void resolveRemainingTermReads(const TermReadBatch::Demand& initiating);
 
 public:
-  std::stop_source waitCancellation{std::nostopstate};
+  RequestControl control;  // Outlives the read scope and all request tasks.
   // The request's tenant, owned for asynchronous resolution; empty is the
   // default tenant.
   std::string tenant;
@@ -138,10 +145,18 @@ public:
   // counts from then until its final response, or as cancelled without one.
   // An explain is prepared but never dispatched, so it does not count.
   std::chrono::steady_clock::time_point submitted;
+  // When the request became ready to run: submission, or the end of its
+  // min_commit wait. Its queue wait runs from here to execution.
+  std::chrono::steady_clock::time_point ready;
   bool counting = false;
   // Every returned document must have a stored _source (an export): one without
   // fails the request instead of coming back null.
   bool requireSource = false;
+  // The transport that received the request, as the in-flight table shows it.
+  InflightTransport transport = InflightTransport::INTERNAL;
+  // The request's slot in the node's in-flight table, claimed by dispatch()
+  // and released with the request.
+  InflightRegistry::Entry inflight;
   SearchEngine& engine;
   const SearchConfig searchConfig;
   RequestMemTracker memoryTracker;
@@ -154,8 +169,14 @@ public:
   google::protobuf::Arena& arena;   // engine object allocator (NOT proto storage)
   std::shared_ptr<IndexReader> reader;
 private:
+  AdviceBudget adviceBudget;  // search.read-ahead-max-bytes, shared by every scope of the request.
   ReadPins readPins;  // Embedded account outlives readScope, with no shared control-block allocation.
+  // The request's deadline and stop token, for the sources of every fill its read scopes start.
+  // Taken from `control` when the body is submitted; fills keep it alive after the request ends.
+  std::shared_ptr<ReadContext> readContext;
+  ReadOwnerStorage readOwner;  // Holds readScope's first cache owner, with no allocation per request.
 public:
+  ReadCounts readCounts;  // Cached reads every scope of the request waited for; outlives them.
   ReadScope readScope;  // Outlives calculators, caches and pools; releases before reader and tracker.
   // One Use per distinct filter key for the whole request, even with the shared
   // cache disabled: duplicate filters in separate operation trees share the
@@ -193,12 +214,17 @@ public:
   // copied onto the FINAL response's SearchResponse.warnings.  Message views
   // point into requestPool, which outlives response serialization.
   std::vector<api::Warning> warnings;
+  // Log lines about this request (slow search, failure, slow reader refresh),
+  // written only after its final reply is sent so a blocked log write never
+  // delays the response.
+  logs::DeferredLog deferredLogs;
   // Optional sink for explain; filled by actual parse/lowering, never execution.
   std::vector<std::string>* resolvedFields = nullptr;
 
-  // Record the request's failure on its final response; the first failure
-  // wins.  Takes `mutex`: a paused emitter may be assembling its final batch
-  // into lastResponse concurrently.  A failed request reports no op results.
+  // Record the latched cause once on the final response. A paused emitter may
+  // be assembling that response, so both entry points take mutex.
+  std::optional<ErrorInfo> setFailure(ErrorKind fallback, const std::exception_ptr& escape = {},
+                                     const std::exception* caught = nullptr);
   void setError(const ErrorInfo& info);
   // Empty, with no backing allocation, unless an instrumented op observes
   // proto.profile=true during parsing.
@@ -226,9 +252,8 @@ public:
 
   virtual ~SearchRequest();
 
-  ReadScope makeReadScope() {
-    return ReadScope(ReadRole::REQUEST, std::shared_ptr<PinAccount>(std::shared_ptr<PinAccount>(), &readPins));
-  }
+  ReadScope makeReadScope() { return ReadScope(ReadScope::Stage{}, readScope); }
+  uint64_t adviceDeclaredBytes() const { return adviceBudget.bytes(); }
 
   uint64_t readPinnedBytes() const { return readPins.bytes(); }
   uint64_t readPinnedPeak() const { return readPins.peak(); }
@@ -326,6 +351,13 @@ public:
     releaseArena(&arena);
   };
 
+  // Last resort when the final response cannot be completed, not even with an
+  // error; called only inside a catch block, with the failure in flight.
+  // Transports must terminate their outstanding request before releasing this
+  // arena. Local callers retain ownership and can inspect the absence of a
+  // response.
+  virtual void failDelivery() noexcept {}
+
   // --- Streaming-emit completion protocol -----------------------------------
   //
   // A paused emitter outlives submitBody(): its op task returns after parking,
@@ -364,6 +396,8 @@ private:
   bool finalSent = false;
 
   void maybeSendFinal(bool endingStream);
+  // Completes the final response, with what the request did.
+  void prepareReply();
 };
 
 // A response object that can be used to send back results to the client.

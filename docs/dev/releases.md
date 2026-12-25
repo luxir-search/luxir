@@ -27,12 +27,11 @@ for preset in container-release container-release-v3 container-release-v4 \
   ./tools/dev-container cmake --preset "$preset" &&
   ./tools/dev-container cmake --build --preset "$preset" &&
   ./tools/dev-container env ASAN_OPTIONS=detect_leaks=1:allow_addr2line=1 \
-    "build/$preset/bin/luxir_test" --gtest_brief=1 --gtest_print_time=0 || break
+    ctest --test-dir "build/$preset" --output-on-failure || break
 done
 ```
 
-Also run `decoded_successor_no_avx512_test` and `decoded_successor_scalar_test`
-from each build's `bin/` directory. Internally, configure ASan at v3 and v4 to
+Configure ASan at v3 and v4 to
 cover engine code absent from the v2 diagnostic build:
 
 ```bash
@@ -40,7 +39,7 @@ cover engine code absent from the v2 diagnostic build:
   -DLUXIR_CPU_TARGET=x86-64-v3
 ./tools/dev-container cmake --build build/container-asan-v3
 ./tools/dev-container env ASAN_OPTIONS=detect_leaks=1:allow_addr2line=1 \
-  build/container-asan-v3/bin/luxir_test --gtest_brief=1 --gtest_print_time=0
+  ctest --test-dir build/container-asan-v3 --output-on-failure
 ```
 
 Repeat with v4. Validate final binaries on the minimum OS and restricted CPU
@@ -58,7 +57,7 @@ x86 required-ISA note, dynamic libraries, and glibc symbol requirements. It does
 replace the test and CPU validation above. Record the immutable builder image:
 
 ```bash
-builder_image=$(docker image inspect "${LUXIR_DEV_IMAGE:-luxir-dev:jammy-gcc16}" \
+builder_image=$(docker image inspect "$(./tools/dev-container image)" \
   --format '{{.Id}}')
 for preset in container-release container-release-v3 container-release-v4 \
               container-debug container-asan; do
@@ -119,30 +118,52 @@ archives, the ARM64 release executable and its executable/symbol archives,
 the macOS Apple silicon executable and its executable/symbol archives,
 and one combined `SHA256SUMS`. Assets are named `luxir-nightly-<platform>`
 (`tools/package-release --label nightly`), so download URLs stay fixed across
-version changes; use the release commit and packaged manifests to identify a
-particular nightly.
+version changes. Use `luxir --version` or the packaged `BUILD.json` to identify
+a particular binary.
 Both keyed dependency images (`<key>-amd64` and `<key>-arm64`) must already
 have been published by `deps-image.yml`. The macOS dependency artifact must also exist. Missing any dependency fails planning.
 These public images are pulled without registry sign-in.
 
-Tests are advisory: each leg records all three test binaries' statuses and
-output in its workflow artifact and job summary. Unsupported CPU tiers are
-reported as `not run on this CPU`; containers use the hosted runner's CPU.
+Each leg reports advisory results for `luxir_test`, the two decoded-successor
+binaries, and `cache_core_test` on Linux in its workflow artifact and job
+summary. Unsupported CPU tiers show as `not run on this CPU`. Containers use
+the hosted runner's CPU.
 Release notes list the commit, builder images, and per-(platform, preset) test results.
+The `container-ubsan` leg is test-only: it reports results but publishes no binaries.
 Artifacts and full logs are retained for 14 days.
 
-Every (platform, preset) leg must build and package successfully or nothing is published and
-the previous nightly remains intact. Assets are uploaded to a staging draft
-before replacing the previous release and moving the `nightly` tag. GitHub
-does not offer an atomic release/tag replacement: a failure during the final
-replacement can require manual recovery from the staging draft. A failed
-upload leaves the previous nightly untouched and may leave a staging draft.
+The `cache-standalone` job runs `cache_core_test` under ThreadSanitizer using
+the standalone CMake build in the amd64 dependency image. Publishing proceeds
+independently of this job.
+
+Likewise, a `fuzz` job (`tools/nightly-fuzz`), which runs only when the
+repository variable `NIGHTLY_FUZZ` is `true`, runs every libFuzzer target for
+a bounded time on top of the amd64 dependency image and carries its corpus
+between nights as an artifact; see [Fuzzing](fuzzing.md#nightly). Its
+artifacts are named `fuzz-*`, so publish never gathers them.
+
+Each platform and preset advances independently. If a build fails or never
+gets a runner, the publisher keeps its last successful package, including
+matching symbols. It checks the previous files against GitHub's SHA-256
+digests and includes them in the new `SHA256SUMS`. The release notes give
+the original commit and date for each retained build and list any missing
+builds. The tag and test table describe the new run.
+
+If no leg with binaries succeeded, or a download or validation fails, the
+previous nightly remains intact. Assets are uploaded to a staging draft
+before the switch. The workflow temporarily saves the previous release as a
+draft and restores it if promotion fails and no public nightly is visible.
+It moves the `nightly` tag after publication, then deletes the previous draft.
+GitHub cannot switch releases atomically. An interrupted switch may need
+manual recovery from the staging or previous draft.
 Tag rules must allow the workflow token to move `nightly`; release immutability
 must not be enabled for this rolling prerelease.
 
 For local execution of one leg from a clean checkout with initialized
 submodules, set `LUXIR_DEV_IMAGE` to the keyed registry image and run
-`BUILD_JOBS=$(nproc) tools/nightly-build container-release`. Use a fresh
+`tools/nightly-build container-release`. CMake sizes the compile pool from
+CPU capacity. `BUILD_JOBS=N` overrides the job count. Compiler memory
+reservations still apply. Use a fresh
 `build/nightly/linux-amd64-container-release` (or `linux-arm64-container-release`) output directory for each run. Packaging
 checks embedded metadata without execution on CPUs that cannot run the selected
 tier; the manifest records whether the runtime version check was performed.

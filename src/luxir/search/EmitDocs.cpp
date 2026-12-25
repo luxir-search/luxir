@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "EmitDocs.h"
+#include "luxir/analysis/PositionCheckpoints.h"
 #include <set>
 
 namespace luxir {
@@ -36,6 +37,102 @@ void mergeFields(std::vector<ReturnField>& fields, std::span<const ReturnField> 
 }
 
 } // namespace
+
+void HitDecoratorPlan::bind(IndexReader& reader, std::span<const HitDecorator::QuerySource> sources) {
+  decorator->bind(sources);
+  auto names = decorator->storedInputs();
+  if (names.empty()) return;
+  FieldResolver resolver(*reader.schema(), nullptr, reader.path());
+  inputs.reserve(names.size());
+  for (auto input : names) {
+    try {
+      if (input.starts_with('/') || input.starts_with("..") || input.find_first_of("*?") != std::string_view::npos) {
+        throw RequestError("expected a single field in the list's row space");
+      }
+      const bool binary = PositionCheckpoints::isEntry(input);
+      const auto& field = resolver.resolveLocal(binary ? PositionCheckpoints::fieldOf(input) : input, OpClass::RETRIEVE);
+      auto* type = binary ? reader.schema()->physical(field.logicalName) : field.fieldType;
+      if (!type->hasStoredPhraseSource() || flattenedType(type) || type->isPluginOutput()) {
+        throw RequestError("expected a stored TEXT, STRING or ID field");
+      }
+      auto resource = std::string_view(type->storedResource_);
+      auto infos = !binary && type->type() != FieldType::TEXT
+          ? reader.field(field.physicalName) : IndexReader::FieldSegments();
+      auto storedName = binary ? PositionCheckpoints::storedName(field.physicalName) : field.physicalName;
+      static StoredFieldType checkpointType("checkpoints");
+      if (binary) type = &checkpointType;
+      inputs.push_back({std::move(storedName), resource, type, infos, reader.field(resource)});
+    } catch (const RequestError& error) {
+      throw RequestError(std::format("Decorator '{}' stored input '{}': {}", name, input, error.what()),
+                         "invalid_field");
+    }
+  }
+}
+
+void decorateStored(SearchRequest& req, const DocLoadFanout& fanout,
+                    std::span<const segdoc> docs, SegmentRuns runs,
+                    std::span<const StoredDecoration> decorations, std::pmr::memory_resource& mr) {
+  auto inputBytes = [](const StoredDecoration& decoration, RowIndex row) {
+    uint64_t bytes = 0;
+    for (const auto& input : decoration.inputs) {
+      for (auto value : input.values(row)) bytes += value.size();
+    }
+    return bytes;
+  };
+  uint64_t totalBytes = 0;
+  for (const auto& decoration : decorations) {
+    for (RowIndex row = 0; row < docs.size(); ++row) totalBytes += inputBytes(decoration, row);
+  }
+  uint64_t targetBytes = std::max<uint64_t>(64 * 1024, totalBytes / 128);
+  struct Job {
+    const StoredDecoration& decoration;
+    std::span<const RowIndex> rows;
+    uint64_t bytes;
+  };
+  std::vector<Job> jobs;
+  for (const auto& decoration : decorations) {
+    for (auto run : runs) {
+      size_t first = 0;
+      uint64_t bytes = 0;
+      for (size_t i = 0; i < run.size(); ++i) {
+        uint64_t rowBytes = inputBytes(decoration, run[i]);
+        if (i > first && bytes + rowBytes > targetBytes) {
+          jobs.push_back({decoration, run.subspan(first, i - first), bytes});
+          first = i;
+          bytes = 0;
+        }
+        bytes += rowBytes;
+      }
+      jobs.push_back({decoration, run.subspan(first), bytes});
+    }
+  }
+
+  std::optional<FanoutScope> scope;
+  auto* tasks = fanout.policy ? &scope.emplace(fanout.arena, *fanout.policy, true) : nullptr;
+  try {
+    auto published = task_group_fanout(tasks, jobs.size(), FanoutKind::EXHAUSTIVE,
+        [&](size_t i) { return FanoutSize{std::max<uint64_t>(1, jobs[i].bytes)}; },
+        [&](size_t i) {
+      return [&, i] {
+        req.control.check();
+        const auto& job = jobs[i];
+        const auto& decoration = job.decoration;
+        auto stored = [&](size_t input, uint32_t row) { return decoration.inputs[input].values(row); };
+        decoration.plan.decorator->decorate(docs, job.rows, stored, decoration.output, mr);
+      };
+    });
+    if (tasks) {
+      Signal::emit("emitDocsDecoratorsWait", &req, tasks, &published);
+      tasks->join();
+    }
+  } catch (const RequestInterrupted& stop) {
+    req.control.taskFailed(stop);
+    throw;
+  } catch (...) {
+    req.control.taskFailed(std::current_exception());
+    throw;
+  }
+}
 
 void loadMappedFields(SearchResponse& response, const ReturnField& field,
                       std::span<const segdoc> docs, std::span<RowIndex> rows,
@@ -73,7 +170,7 @@ void loadMappedFields(SearchResponse& response, const ReturnField& field,
 }
 
 bool appendMappedSelector(SearchRequest& req, IndexReader& reader, std::string_view selector,
-                          std::vector<ReturnField>& picked) {
+                          std::vector<ReturnField>& picked, bool discover) {
   ArenaResource mr(&req.arena);
   std::string_view name = selector, path = reader.path();
   if (name.starts_with('/') || name.starts_with("..")) {
@@ -92,10 +189,11 @@ bool appendMappedSelector(SearchRequest& req, IndexReader& reader, std::string_v
     }
     if (name.find('.') != std::string_view::npos) selectorError(selector, "up then down is not supported; select the ancestor's own fields");
     if (name == "_score_") selectorError(selector, "an ancestor has no score in this result");
+    if (name == "_sort_") selectorError(selector, "an ancestor has no sort values in this result");
     auto& target = *req.pinView(path);
     std::vector<ReturnField> inner;
     std::string_view selectors[]{name};
-    appendReturnFields(req, target, selectors, inner);
+    appendReturnFields(req, target, selectors, inner, {}, discover);
     AncestorRows* mapping = nullptr;
     for (const auto& field : picked) {
       if (field.rows && &field.rows->reader == &target) mapping = field.rows;
@@ -135,11 +233,12 @@ bool appendMappedSelector(SearchRequest& req, IndexReader& reader, std::string_v
   if (dot != std::string_view::npos) {
     auto inner = name.substr(dot + 1);
     if (inner == "_score_") selectorError(selector, "a child row has no score in this result");
+    if (inner == "_sort_") selectorError(selector, "a child row has no sort values in this result");
     std::string_view selectors[]{inner};
     std::vector<ReturnField> additions;
-    appendReturnFields(req, child, selectors, additions);
+    appendReturnFields(req, child, selectors, additions, {}, discover);
     mergeFields(mapping->fields, additions);
-  } else {
+  } else if (discover) {
     std::string_view own[]{"*"};
     std::vector<ReturnField> additions;
     appendReturnFields(req, child, own, additions);

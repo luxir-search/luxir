@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
 #include <limits>
 #include <map>
 #include <memory>
@@ -1358,16 +1359,293 @@ TEST_F(LinearFusionTest, validation) {
               std::string(e.what()).find("fusion takes exactly one method: rrf or linear"))
         << e.what();
   }
-  EXPECT_ANY_THROW(run(LEX, R"("linear":{"normalization":"l2"})"));
+  EXPECT_ANY_THROW(run(LEX, R"("linear":{"normalization":"l3"})"));
   {
     auto req = localReq(luxirNode->getSearchEngine());
     auto& fusion = req->collection("main").topDocs("f").rawOp().kind.emplace<api::Fusion>();
     fusion.method.emplace<api::LinearFusion>().normalization =
-        (api::LinearFusion::Normalization)7;
+        (api::LinearFusion::Normalization)42;
     setTextSource(addSource(fusion, "lex", req->mr), req->mr, "foo_w", "apple", 5);
     ExpectLog quiet("Search request rejected");
     req->execute();
     EXPECT_NE(std::string::npos, req->errorMsg().find(
-        "fusion 'f': unsupported LinearFusion.normalization 7")) << req->errorMsg();
+        "fusion 'f': linear has unsupported normalization 42")) << req->errorMsg();
   }
+}
+
+// Per-normalization math and edge cases on the static normalizers.
+TEST_F(LinearFusionTest, normalizers) {
+  using N = FusionOp::Normalization;
+  auto norm = [](N kind, std::vector<float> scores, double a = 0, double b = 1) {
+    FusionOp::Normalizer n{kind};
+    if (kind == N::FIXED) n.min = a, n.max = b;
+    if (kind == N::SIGMOID) n.scale = a, n.midpoint = b;
+    FusionOp::normalize(n, scores);
+    return scores;
+  };
+  auto expectNear = [](std::vector<float> want, std::vector<float> got) {
+    ASSERT_EQ(want.size(), got.size());
+    for (size_t i = 0; i < want.size(); i++) EXPECT_FLOAT_EQ(want[i], got[i]) << i;
+  };
+  constexpr float inf = std::numeric_limits<float>::infinity();
+  constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+  constexpr float big = std::numeric_limits<float>::max();
+  expectNear({3, 0, big, -big, -2}, norm(N::NONE, {3, nan, inf, -inf, -2}));
+  expectNear({0.6f, -0.8f, 0, 1, -1}, norm(N::L2, {3, -4, nan, inf, -inf}));
+  expectNear({0.25f, -0.75f, 0, 1}, norm(N::L1, {1, -3, nan, inf}));
+  expectNear({-1, -0.5f}, norm(N::MAX, {-2, -1}));
+  expectNear({0.5f, -1, 0.25f, -1}, norm(N::MAX, {2, -4, 1, -inf}));
+  for (auto kind : {N::L2, N::L1, N::MAX}) {
+    expectNear({0, 0}, norm(kind, {0, 0}));
+    expectNear({}, norm(kind, {}));
+  }
+  // z_score: sample stddev, shifted by 2 and floored at 0; +inf takes the
+  // highest result, -inf 0.
+  expectNear({1, 2, 3, 3, 0, 0}, norm(N::Z_SCORE, {1, 2, 3, inf, -inf, nan}));
+  expectNear({2, 2}, norm(N::Z_SCORE, {7, 7}));
+  expectNear({2, 2, 0}, norm(N::Z_SCORE, {5, inf, -inf}));
+  std::vector<float> low(10, 0.0f);
+  low.push_back(-100);  // z about -3.02: floored
+  EXPECT_EQ(0.0f, norm(N::Z_SCORE, low).back());
+  // dbsf: [mean - 3 sd, mean + 3 sd] = [-1, 5] here; clamped beyond.
+  expectNear({1.0f / 3, 0.5f, 2.0f / 3, 1, 0, 0}, norm(N::DBSF, {1, 2, 3, inf, -inf, nan}));
+  expectNear({0.5f}, norm(N::DBSF, {5}));
+  expectNear({0.5f, 0.5f}, norm(N::DBSF, {7, 7}));
+  std::vector<float> outlier(10, 0.0f);
+  outlier.push_back(100);  // past mean + 3 sd
+  EXPECT_EQ(1.0f, norm(N::DBSF, outlier).back());
+  expectNear({0, 0.5f, 1, 1, 0, 0}, norm(N::FIXED, {-5, 5, 15, inf, -inf, nan}, 0, 10));
+  expectNear({0.5f, 1 / (1 + std::exp(-1.0f)), 1, 0, 0},
+             norm(N::SIGMOID, {1, 3, inf, -inf, nan}, 2, 1));
+}
+
+// The same sources rank differently under different normalizations:
+//   lex = b 30, c 20, a 10;  vec = a -0.5, b -1, d -2, c -3.
+TEST_F(LinearFusionTest, normalizationsRankDifferently) {
+  indexCorpus("main", 5);
+  auto sources = join(LEX, VEC);
+  // Raw sums: lex dominates.
+  expectResult(*run(sources, R"("linear":{"normalization":"none"})"),
+               {"b", "c", "a", "d"}, {29, 17, 9.5f, -2});
+  expectResult(*run(sources, R"("linear":{"normalization":"min_max"})"),
+               {"b", "a", "c", "d"}, {1.8f, 1, 0.5f, 0.4f});
+  // Shifted z-scores: lex b 3, c 2, a 1.  c, below vec's mean, still ranks
+  // above d, which lex did not return (a plain z-score would put d first).
+  double mean = -1.625, sd = std::sqrt(3.6875 / 3);
+  auto z = [&](double x) { return (float)((x - mean) / sd + 2); };
+  expectResult(*run(sources, R"("linear":{"normalization":"z_score"})"),
+               {"b", "a", "c", "d"}, {3 + z(-1), 1 + z(-0.5), 2 + z(-3), z(-2)});
+  // Fixed bounds per source: lex over [0, 30], vec over [-4, 0].
+  expectResult(*run(sources, R"("linear":{"normalization":"fixed","min":0,"max":30,
+                   "per_source":{"vec":{"normalization":"fixed","min":-4,"max":0}}})"),
+               {"b", "a", "c", "d"}, {1.75f, 1.0f / 3 + 0.875f, 2.0f / 3 + 0.25f, 0.5f});
+}
+
+// A product past the float range does not cap the sum: lex puts b at 6e38
+// and vec brings it back to 3e38, above a's 5e37.  A total past the range
+// saturates, and c and d then tie.
+TEST_F(LinearFusionTest, sumsNarrowOnce) {
+  indexCorpus("main", 5);
+  constexpr float big = std::numeric_limits<float>::max();
+  expectResult(*run(join(LEX, VEC), R"("weights":{"lex":2e37,"vec":3e38},"linear":{"normalization":"none"})"),
+               {"b", "a", "c", "d"}, {3e38f, 5e37f, -big, -big});
+}
+
+TEST_F(LinearFusionTest, normalizationValidation) {
+  indexCorpus("main", 5);
+  auto expectError = [&](std::string_view linear, std::string_view msg) {
+    ExpectLog quiet("Search request rejected");
+    auto req = run(join(LEX, VEC), linear);
+    EXPECT_NE(std::string::npos, req->errorMsg().find("fusion 'f': " + std::string(msg)))
+        << linear << ": " << req->errorMsg();
+  };
+  expectError(R"("linear":{"normalization":"fixed","min":0})",
+              "linear: fixed normalization requires min and max");
+  expectError(R"("linear":{"normalization":"fixed","min":1,"max":1})",
+              "linear: fixed min and max must be finite, within float range, and max > min");
+  expectError(R"("linear":{"normalization":"fixed","min":0,"max":1e300})",
+              "linear: fixed min and max must be finite, within float range, and max > min");
+  expectError(R"("linear":{"normalization":"sigmoid","scale":0})",
+              "linear: sigmoid scale must be finite and > 0");
+  expectError(R"("linear":{"max":1})", "linear: min and max apply only to fixed normalization");
+  expectError(R"("linear":{"normalization":"l2","midpoint":1})",
+              "linear: scale and midpoint apply only to sigmoid normalization");
+  expectError(R"("linear":{"per_source":{"pear":{}}})",
+              "linear.per_source names unknown source 'pear'");
+  expectError(R"("linear":{"per_source":{"vec":{"normalization":"sigmoid","scale":-1}}})",
+              "linear.per_source 'vec': sigmoid scale must be finite and > 0");
+  // An override replaces the parameters: lex's sigmoid needs no fixed bounds.
+  auto ok = run(join(LEX, VEC), R"("linear":{"normalization":"sigmoid","midpoint":20,"scale":5,
+                   "per_source":{"vec":{"normalization":"l2"}}})");
+  ASSERT_OK(ok);
+}
+
+// Combination operators on hand-computed inputs.  The weighted means follow
+// OpenSearch's normalization-processor formulas: weights 0.3 and 0.7 over
+// scores 0.6 and 0.9.
+TEST_F(LinearFusionTest, combineOperators) {
+  using C = FusionOp::Combination;
+  auto combine = [](C c, std::vector<FusionOp::CombineTerm> terms, int32_t found) {
+    return FusionOp::combine(c, terms, found);
+  };
+  std::vector<FusionOp::CombineTerm> os{{0.3, 0.6}, {0.7, 0.9}};
+  EXPECT_NEAR(0.81, combine(C::ARITHMETIC_MEAN, os, 2), 1e-12);
+  EXPECT_NEAR(std::pow(0.6, 0.3) * std::pow(0.9, 0.7), combine(C::GEOMETRIC_MEAN, os, 2), 1e-12);
+  EXPECT_NEAR(1 / (0.3 / 0.6 + 0.7 / 0.9), combine(C::HARMONIC_MEAN, os, 2), 1e-12);
+  // A zero factor zeroes the geometric and harmonic means.
+  EXPECT_EQ(0, combine(C::GEOMETRIC_MEAN, {{1, 0.5}, {1, 0}}, 1));
+  EXPECT_EQ(0, combine(C::HARMONIC_MEAN, {{1, 0.5}, {1, 0}}, 1));
+  // Weighted values: 3, 2, 1 and 4, 1, 2, 3.
+  EXPECT_DOUBLE_EQ(2, combine(C::MEDIAN, {{1, 3}, {2, 1}, {1, 1}}, 3));
+  EXPECT_DOUBLE_EQ(2.5, combine(C::MEDIAN, {{1, 4}, {1, 1}, {1, 2}, {1, 3}}, 4));
+  EXPECT_DOUBLE_EQ(-1, combine(C::MINIMUM, {{1, 2}, {0.5, -2}}, 2));
+  EXPECT_DOUBLE_EQ(2, combine(C::MAXIMUM, {{1, 2}, {0.5, -2}}, 2));
+  // MNZ and ANZ scale by the sources that found the document, not the terms.
+  EXPECT_DOUBLE_EQ(1.5, combine(C::SUM, {{1, 1}, {1, 0.5}, {1, 0}}, 2));
+  EXPECT_DOUBLE_EQ(3, combine(C::MNZ, {{1, 1}, {1, 0.5}, {1, 0}}, 2));
+  EXPECT_DOUBLE_EQ(0.75, combine(C::ANZ, {{1, 1}, {1, 0.5}, {1, 0}}, 2));
+}
+
+// Three sources with fixed normalization, weights lex 1, vec 2, pear 0.5
+// (x = normalized score, v = weight * x):
+//   a: lex x 1/3, vec x 7/8         -> v 1/3, 7/4
+//   b: lex x 1,   vec x 3/4         -> v 1, 3/2
+//   c: lex x 2/3, vec x 1/4         -> v 2/3, 1/2
+//   d: vec x 1/2, pear x 1/6        -> v 1, 1/12
+//   e: pear x 1/2                   -> v 1/4
+TEST_F(LinearFusionTest, combinations) {
+  indexCorpus("main", 5);
+  auto sources = join(join(LEX, VEC),
+      R"("pear":{"query":{"rescore":{"query":{"match":{"foo_w":"pear"}},"expr":"p_i"}}})");
+  auto fuse = [&](std::string_view options) {
+    auto req = run(sources, R"("weights":{"vec":2,"pear":0.5},"linear":{"normalization":"fixed",
+        "min":0,"max":30,"per_source":{"vec":{"normalization":"fixed","min":-4,"max":0}})"
+        + std::string(options) + "}");
+    EXPECT_TRUE(req->ok()) << options << ": " << req->errorMsg();
+    std::map<std::string, double> scores;
+    auto ids = resultIds(*req);
+    auto got = resultScores(*req);
+    for (size_t i = 0; i < ids.size() && i < got.size(); i++) scores[ids[i]] = got[i];
+    return scores;
+  };
+  auto expectScores = [&](std::string_view options, std::map<std::string, double> want) {
+    auto got = fuse(options);
+    ASSERT_EQ(want.size(), got.size()) << options;
+    for (auto& [id, score] : want) EXPECT_NEAR(score, got[id], 1e-6) << options << " " << id;
+  };
+  double a = 1.0 / 3 + 1.75, b = 2.5, c = 2.0 / 3 + 0.5, d = 1 + 1.0 / 12, e = 0.25;
+  // missing: skip combines only the sources that returned each document.
+  auto skip = [](std::string_view combination) {
+    return R"(,"missing":"skip","combination":")" + std::string(combination) + "\"";
+  };
+  expectScores(skip("sum"), {{"a", a}, {"b", b}, {"c", c}, {"d", d}, {"e", e}});
+  expectScores(skip("mnz"), {{"a", 2 * a}, {"b", 2 * b}, {"c", 2 * c}, {"d", 2 * d}, {"e", e}});
+  expectScores(skip("anz"), {{"a", a / 2}, {"b", b / 2}, {"c", c / 2}, {"d", d / 2}, {"e", e}});
+  expectScores(skip("maximum"), {{"a", 1.75}, {"b", 1.5}, {"c", 2.0 / 3}, {"d", 1}, {"e", e}});
+  expectScores(skip("minimum"), {{"a", 1.0 / 3}, {"b", 1}, {"c", 0.5}, {"d", 1.0 / 12}, {"e", e}});
+  expectScores(skip("median"), {{"a", a / 2}, {"b", b / 2}, {"c", c / 2}, {"d", d / 2}, {"e", e}});
+  expectScores(skip("arithmetic_mean"),
+               {{"a", a / 3}, {"b", b / 3}, {"c", c / 3}, {"d", d / 2.5}, {"e", 0.5}});
+  expectScores(skip("geometric_mean"),
+               {{"a", std::exp((std::log(1.0 / 3) + 2 * std::log(0.875)) / 3)},
+                {"b", std::exp(2 * std::log(0.75) / 3)},
+                {"c", std::exp((std::log(2.0 / 3) + 2 * std::log(0.25)) / 3)},
+                {"d", std::exp((2 * std::log(0.5) + 0.5 * std::log(1.0 / 6)) / 2.5)},
+                {"e", 0.5}});
+  expectScores(skip("harmonic_mean"),
+               {{"a", 3 / (3 + 2 / 0.875)}, {"b", 3 / (1 + 2 / 0.75)}, {"c", 3 / (1.5 + 8)},
+                {"d", 2.5 / (4 + 3.0)}, {"e", 0.5}});
+  // missing: zero (the default) counts every source.
+  EXPECT_EQ(fuse(""), fuse(R"(,"combination":"sum","missing":"zero")"));
+  expectScores("", {{"a", a}, {"b", b}, {"c", c}, {"d", d}, {"e", e}});
+  expectScores(R"(,"combination":"median")",
+               {{"a", 1.0 / 3}, {"b", 1}, {"c", 0.5}, {"d", 1.0 / 12}, {"e", 0}});
+  expectScores(R"(,"combination":"arithmetic_mean")",
+               {{"a", a / 3.5}, {"b", b / 3.5}, {"c", c / 3.5}, {"d", d / 3.5}, {"e", e / 3.5}});
+  expectScores(R"(,"combination":"geometric_mean")",
+               {{"a", 0}, {"b", 0}, {"c", 0}, {"d", 0}, {"e", 0}});
+  // missing: value fills the absent sources.
+  expectScores(R"(,"combination":"geometric_mean","missing":"value","missing_value":0.1)",
+               {{"a", std::exp((std::log(1.0 / 3) + 2 * std::log(0.875) + 0.5 * std::log(0.1)) / 3.5)},
+                {"b", std::exp((2 * std::log(0.75) + 0.5 * std::log(0.1)) / 3.5)},
+                {"c", std::exp((std::log(2.0 / 3) + 2 * std::log(0.25) + 0.5 * std::log(0.1)) / 3.5)},
+                {"d", std::exp((std::log(0.1) + 2 * std::log(0.5) + 0.5 * std::log(1.0 / 6)) / 3.5)},
+                {"e", std::exp((3 * std::log(0.1) + 0.5 * std::log(0.5)) / 3.5)}});
+  // Ranking follows the combination: maximum puts d above c.
+  auto req = run(sources, R"("weights":{"vec":2,"pear":0.5},"linear":{"normalization":"fixed",
+      "min":0,"max":30,"per_source":{"vec":{"normalization":"fixed","min":-4,"max":0}},
+      "combination":"maximum"})");
+  ASSERT_OK(req);
+  EXPECT_EQ((std::vector<std::string>{"a", "b", "d", "c", "e"}), resultIds(*req));
+}
+
+TEST_F(LinearFusionTest, combinationValidation) {
+  indexCorpus("main", 5);
+  auto expectError = [&](std::string_view linear, std::string_view msg) {
+    ExpectLog quiet("Search request rejected");
+    auto req = run(join(LEX, VEC), linear);
+    EXPECT_NE(std::string::npos, req->errorMsg().find("fusion 'f': " + std::string(msg)))
+        << linear << ": " << req->errorMsg();
+  };
+  expectError(R"("linear":{"missing":"value"})", "linear: missing value requires missing_value");
+  expectError(R"("linear":{"missing_value":1})", "linear: missing_value applies only to missing value");
+  expectError(R"("linear":{"missing":"skip","missing_value":1})",
+              "linear: missing_value applies only to missing value");
+  expectError(R"("linear":{"missing":"value","missing_value":1e300})",
+              "linear: missing_value must be finite and within float range");
+  EXPECT_ANY_THROW(run(LEX, R"("linear":{"combination":"mode"})"));
+  auto req = localReq(luxirNode->getSearchEngine());
+  auto& fusion = req->collection("main").topDocs("f").rawOp().kind.emplace<api::Fusion>();
+  fusion.method.emplace<api::LinearFusion>().combination = (api::LinearFusion::Combination)42;
+  setTextSource(addSource(fusion, "lex", req->mr), req->mr, "foo_w", "apple", 5);
+  ExpectLog quiet("Search request rejected");
+  req->execute();
+  EXPECT_NE(std::string::npos, req->errorMsg().find(
+      "fusion 'f': linear has unsupported combination 42")) << req->errorMsg();
+}
+
+// explain_sources returns each source's raw score, normalized score and
+// rank per hit, null where the source did not return the document.
+TEST_F(LinearFusionTest, explainSources) {
+  indexCorpus("main", 5);
+  auto sources = join(LEX, VEC);
+  auto off = run(sources);
+  ASSERT_OK(off);
+  EXPECT_EQ(nullptr, off->docList("f")->columns.find(FusionOp::SOURCES_COLUMN));
+
+  auto explained = [&](std::string_view method) {
+    auto req = run(sources, R"("explain_sources":true,)" + std::string(method));
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    return req;
+  };
+  auto entry = [](const LocalReq& req, size_t row, std::string_view source) -> const api::Val& {
+    const auto* column = req.docList("f")->columns.find(FusionOp::SOURCES_COLUMN);
+    EXPECT_NE(nullptr, column);
+    const auto& value = std::get<api::ColVal>(column->kind).v[row];
+    return **std::get<api::Map>(value.kind).fields.find(source);
+  };
+  auto get = [](const api::Val& entry, std::string_view key) -> const api::Val& {
+    return **std::get<api::Map>(entry.kind).fields.find(key);
+  };
+
+  // Linear (min-max): b, a, c, d.
+  auto linear = explained(R"("linear":{})");
+  ASSERT_EQ((std::vector<std::string>{"b", "a", "c", "d"}), resultIds(*linear));
+  const auto& bLex = entry(*linear, 0, "lex");
+  EXPECT_EQ(30.0f, std::get<float>(get(bLex, "score").kind));
+  EXPECT_EQ(1.0f, std::get<float>(get(bLex, "normalized").kind));
+  EXPECT_EQ(1, std::get<int64_t>(get(bLex, "rank").kind));
+  const auto& bVec = entry(*linear, 0, "vec");
+  EXPECT_EQ(-1.0f, std::get<float>(get(bVec, "score").kind));
+  EXPECT_FLOAT_EQ(0.8f, std::get<float>(get(bVec, "normalized").kind));
+  EXPECT_EQ(2, std::get<int64_t>(get(bVec, "rank").kind));
+  EXPECT_TRUE(entry(*linear, 3, "lex").isNull());
+  EXPECT_EQ(3, std::get<int64_t>(get(entry(*linear, 3, "vec"), "rank").kind));
+
+  // RRF: normalized is 1 / (k + rank).  b: lex 1st, vec 2nd.
+  auto rrf = explained(R"("rrf":{})");
+  ASSERT_EQ("b", resultIds(*rrf).front());
+  EXPECT_FLOAT_EQ(1.0f / 62, std::get<float>(get(entry(*rrf, 0, "vec"), "normalized").kind));
+  EXPECT_EQ(2, std::get<int64_t>(get(entry(*rrf, 0, "vec"), "rank").kind));
+  EXPECT_FLOAT_EQ(1.0f / 61, std::get<float>(get(entry(*rrf, 0, "lex"), "normalized").kind));
 }

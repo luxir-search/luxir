@@ -16,9 +16,11 @@ namespace luxir {
 class DelegatingDirectory : public Directory {
 protected:
   std::shared_ptr<Directory> delegate;
+  // A scoped view can borrow a directory owned by its caller.
+  explicit DelegatingDirectory(Directory& inner) : Directory(inner.privateTemps), delegate(std::shared_ptr<Directory>(), &inner) {}
 
 public:
-  explicit DelegatingDirectory(std::shared_ptr<Directory> inner) : delegate(std::move(inner)) {}
+  explicit DelegatingDirectory(std::shared_ptr<Directory> inner) : Directory(inner->privateTemps), delegate(std::move(inner)) {}
 
   void listFiles(std::vector<FileInfo>& target) override { delegate->listFiles(target); }
   std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override {
@@ -33,10 +35,15 @@ public:
     return delegate->createFile(name, std::move(options));
   }
   bool deleteFile(std::string_view name) override { return delegate->deleteFile(name); }
+  void retireFile(std::string_view name, std::stop_token owner) override { delegate->retireFile(name, owner); }
   void deletePrefix(std::string_view prefix) override { delegate->deletePrefix(prefix); }
   void finishFile(File& file) override { delegate->finishFile(file); }
+  void stopWrites() noexcept override { delegate->stopWrites(); }
   std::optional<PublicationVersion> publishFile(std::string_view name, std::span<const std::byte> bytes, PublishCondition condition) override {
     return delegate->publishFile(name, bytes, condition);
+  }
+  std::optional<std::chrono::milliseconds> publicationRetryDelay(int rounds) const noexcept override {
+    return delegate->publicationRetryDelay(rounds);
   }
   std::optional<Publication> readPublished(std::string_view name) override { return delegate->readPublished(name); }
   void deleteDurably(std::span<const std::string> names) override { delegate->deleteDurably(names); }
@@ -48,6 +55,13 @@ public:
     return delegate->openChecksum(name, direct);
   }
   Capabilities capabilities() const override { return delegate->capabilities(); }
+  std::optional<uint64_t> availableBytes() const override { return delegate->availableBytes(); }
+  uint64_t preferredMergeOutputFiles() const override { return delegate->preferredMergeOutputFiles(); }
+  std::chrono::milliseconds uploadMaxAge() const override { return delegate->uploadMaxAge(); }
+  void watchUploadFailures(std::function<void()> wake) override { delegate->watchUploadFailures(std::move(wake)); }
+  ManifestRecovery manifestRecovery() const override { return delegate->manifestRecovery(); }
+  void abandonFile(const std::string& name) override { delegate->abandonFile(name); }
+  void abandonPrefix(std::string_view prefix) override { delegate->abandonPrefix(prefix); }
 };
 
 
@@ -66,7 +80,7 @@ public:
     return delegate->directory(root, path, std::move(options));
   }
   std::vector<Child> children(StorageRoot root, std::string_view path) override { return delegate->children(root, path); }
-  void removeTree(StorageRoot root, std::string_view path) override { delegate->removeTree(root, path); }
+  bool removeTree(StorageRoot root, std::string_view path) override { return delegate->removeTree(root, path); }
   std::shared_ptr<StorageMemory> memory() override { return delegate->memory(); }
   std::string describe() const override { return delegate->describe(); }
   std::string diskPath() const override { return delegate->diskPath(); }
