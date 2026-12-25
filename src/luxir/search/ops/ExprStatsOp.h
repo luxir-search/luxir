@@ -27,6 +27,7 @@
 #include "luxir/util/SegmentMergeDriver.h"
 #include "luxir/value/AggregateExpr.h"
 #include "luxir/value/AggregateFunctionRegistry.h"
+#include "luxir/value/AggregateSketchState.h"
 
 namespace luxir {
 
@@ -52,6 +53,9 @@ class ExprStatsOp : public SearchOp {
   // Followers use the producer set and bound fields of this leader.
   ExprStatsOp* producerLeader = nullptr;
   std::vector<ExprStatsOp*> members;
+  // Term hashes shared by this op's string sketch states. Destroyed with the
+  // op, before the request and its memory tracker.
+  std::optional<AggregateTermHashCache> termHashes;
 
   // Producers that read one bare numeric column, fed from a single walk of it
   // per segment instead of one walk (or one count() per document) each.
@@ -108,8 +112,11 @@ class ExprStatsOp : public SearchOp {
   }
 
   template <typename Output>
-  static void writeOutputValue(api::Val& target, const BucketScalar& value, const Output& output) {
-    if constexpr (std::is_same_v<Output, NativeValueOutput>) {
+  static void writeOutputValue(api::Val& target, const BucketScalar& value, const Output& output,
+                               std::pmr::memory_resource& mr) {
+    if (value.type == BucketValueType::BYTES) {
+      writeAggregateValue(target, value, mr);
+    } else if constexpr (std::is_same_v<Output, NativeValueOutput>) {
       writeAggregateValue(target, integerAggregateOutput(value));
     } else if (!value.valid) {
       if constexpr (std::is_same_v<Output, IsoValueOutput>) {
@@ -150,6 +157,15 @@ public:
     // The first recorded step in the group may belong to a follower.
     bindAggregateOrdinals(leader.aggregate, *leader.view, leader.fields);
     leader.fieldsBound = true;
+    for (AggregateProducer& producer : leader.aggregate.producers) {
+      if (producer.ordinalSource.ords == nullptr || producer.resolved.state.initProducer == nullptr) {
+        continue;
+      }
+      if (!leader.termHashes) {
+        leader.termHashes.emplace(req.memoryTracker, fmt::format("metric '{}' term hashes", leader.name));
+      }
+      producer.ordinalSource.hashes = &*leader.termHashes;
+    }
     for (auto* member : leader.members) {
       member->fields = leader.fields;
       member->fieldsBound = true;
@@ -501,7 +517,7 @@ public:
         member.withOutput(member.flags, mr, [&](auto output) {
           getTarget(nullptr, member, [&](api::Val& val) {
             routeTarget<api::ArrVal>(val, mr, [&](api::Val& target) {
-              writeOutputValue(target, result, output);
+              writeOutputValue(target, result, output, mr);
             });
           });
         });
@@ -1347,7 +1363,7 @@ public:
           if (entries[i] == nullptr && !empty) empty = emptyValue();
           BucketScalar result = entries[i] == nullptr ? *empty : finishState(entries[i], counts[i]);
           thisOp().warnFailure(result);
-          writeOutputValue(const_cast<api::Val&>(arr.v[i]), result, output);
+          writeOutputValue(const_cast<api::Val&>(arr.v[i]), result, output, mr);
           if (entries[i] != nullptr) entries[i] += entryBytes;
         }
       });
@@ -1561,7 +1577,7 @@ public:
             assert(bucket.owner.value >= 0);
             assert(bucket.output.value >= 0);
             writeOutputValue(const_cast<api::Val&>(arr.v[(size_t)bucket.output.value]),
-                             results[(size_t)bucket.owner.value], output);
+                             results[(size_t)bucket.owner.value], output, mr);
           }
         });
       }
@@ -1690,8 +1706,11 @@ public:
   }
 
   bool canInline() override {
-    // An inline leader would not write its followers' results.
+    // An inline leader would not write its followers' results. A serialized
+    // state (a merge of $var states) is never inline: it is neither a sort key
+    // nor a fixed-size entry.
     return !producerLeader && members.empty() && !aggregate.hasIndirectStates
+        && aggregate.root().type != BucketValueType::BYTES
         && std::ranges::all_of(aggregate.producers, [](const AggregateProducer& producer) {
       return producer.resolved.state.inlineCapable
           && (producer.countsColumnValues()
