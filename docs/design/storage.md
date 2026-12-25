@@ -352,6 +352,16 @@ cache without charging scope pins. Advice has no result slot. A required slot
 that joins an advisory fill receives that fill's error if it fails.
 Direct advisory ranges use mmap advice.
 
+`ReadRange::asOnePass()` marks data a reader takes once, in order, and does not
+expect back, such as the windows of a flat vector scan. The reader names each
+range with `InputFile::finishedReading()` when it is done. A reclaim pass takes
+those chunks before the clock looks at any other, oldest first; without pressure
+they stay. A chunk whose fill an ordinary read joined, or that one hit since, is
+kept like any other; a hit before the cache first runs short may not count. The
+hint changes neither results nor the memory bound: fills and pins are charged as
+usual, and the cache remembers a fixed number of finished ranges. It concerns
+this cache only; layers below it, such as a disk cache, do not see it.
+
 A round captures the caller at its first nonempty cached declaration, including advice.
 The caller and the scope are independent borrows. A signaled caller leaves
 an unpublished round by throwing RequestInterrupted and dropping all its

@@ -202,6 +202,7 @@ public:
   }
   void adopt(cache::Ledger& parent, cache::Ledger& round) noexcept override { core->adopt(parent, round); }
   void release(cache::Ledger& ledger) noexcept override { core->release(ledger); }
+  void finishedReading(cache::FileState& file, ReadExtent extent) noexcept override { core->finishedReading(file, extent); }
 };
 
 class RoundDirectory final : public DelegatingDirectory {

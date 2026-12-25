@@ -207,7 +207,7 @@ bool Engine::settle(LedgerImpl& ledger, Demand& demand, CacheResult& result, Req
 // A required ask (demand set) waits on each fetch it needs; an advisory one only starts what fits.
 // Throws to fail a required ask; whatever was claimed before still loads.
 void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& plan, uint32_t first, uint32_t last,
-                     Demand* demand, bool metadata, const ReadContextPtr& context,
+                     Demand* demand, bool metadata, bool onePass, const ReadContextPtr& context,
                      const std::shared_ptr<FileState>& handle, RequestControl* caller) {
   // What the ask brings to a fetch it starts, grows or joins: ops the fetch has yet to issue say so.
   // The first demand to reach advice that has issued no op takes it over, context included; an op in
@@ -224,6 +224,8 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
     }
     if (demand) fetch.advisory = false;
     if (metadata) fetch.metadata = true;
+    if (started) fetch.onePass = onePass;
+    else if (!onePass) fetch.onePass = false;  // Shared with an ordinary read: kept like one.
     file.queue.reclass(&fetch, readClass(fetch.advisory, fetch.metadata), takeOver ? context.get() : fetch.context.get());
     if (takeOver) fetch.context = context;
   };
@@ -268,6 +270,7 @@ void Engine::planAsk(FileImpl& file, std::unique_lock<std::mutex>& lock, Plan& p
     uint32_t c = (uint32_t)at;
     uint8_t seen = stateAt(states, c);
     if (seen == RESIDENT) {
+      if (!onePass) file.pin.makeOrdinary(c, c);
       ++at;
       continue;
     }
@@ -458,6 +461,7 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
     uint32_t index;
     bool advisory;
     bool metadata;
+    bool onePass;
   };
   SubmitResult submitted;
   LoadSubmission* owner = nullptr;
@@ -487,6 +491,7 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
     ChunkRange range = chunksOf(file->pin, demand.offset, protectedBytes);
     demand.first = range.first;
     demand.last = range.last;
+    if (!read.onePass) file->pin.makeOrdinary(range.first, range.last);
     return ledger->unrecorded ? !file->pin.rangeResident(range.first, range.last)
                               : !ledger->pin.holds(range.key, range.last);
   };
@@ -578,7 +583,8 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
           demand.group = ledger->pin.group;
           appendPending(*ledger, demand);
         }
-        asks.push_back(Ask{demand.file, demand.first, demand.last, (uint32_t)i, false, isMetadata(required[i].kind)});
+        asks.push_back(Ask{demand.file, demand.first, demand.last, (uint32_t)i, false, isMetadata(required[i].kind),
+                           required[i].onePass});
         planned = true;
       }
     } catch (...) {
@@ -594,7 +600,7 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
     auto range = adviceRange(read);
     if (!range) continue;
     asks.push_back(Ask{static_cast<FileImpl*>(read.file.get()), range->first, range->last, (uint32_t)i, true,
-                       isMetadata(read.kind)});
+                       isMetadata(read.kind), read.onePass});
   }
 
   // By file, then by offset: neighbouring runs of different asks become one op.
@@ -613,7 +619,7 @@ SubmitResult Engine::submit(LedgerImpl* ledger, std::span<const CacheRead> requi
         Demand* demand = ask.advisory ? nullptr : &owner->demandOf(ask.index);
         const std::shared_ptr<FileState>& handle = ask.advisory ? advisory[ask.index].file : required[ask.index].file;
         try {
-          planAsk(file, lock, plan, ask.first, ask.last, demand, ask.metadata, context, handle, caller);
+          planAsk(file, lock, plan, ask.first, ask.last, demand, ask.metadata, ask.onePass, context, handle, caller);
         } catch (const RequestInterrupted&) {
           break;
         } catch (...) {
@@ -738,7 +744,7 @@ void Engine::onRead(Fetch* fetch, std::exception_ptr error) noexcept {
         file.queue.pushFront(fetch);
       } else {
         hook(HookPoint::FILL_PUBLISHING);
-        publish(file, first, first + count);
+        publish(file, first, first + count, fetch->onePass);
         hook(HookPoint::FILL_PUBLISHED);
         file.active.erase(first);
       }

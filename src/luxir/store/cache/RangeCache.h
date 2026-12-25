@@ -59,6 +59,7 @@ public:
       const ReadContextPtr& context = {}) noexcept override;
   void adopt(Ledger& parent, Ledger& round) noexcept override;
   void release(Ledger& ledger) noexcept override;
+  void finishedReading(FileState& file, ReadExtent extent) noexcept override;
 
   CacheStats stats() const;
   // Runs one coordinator pass now, whatever the headroom, and returns the bytes it freed. With force

@@ -18,6 +18,71 @@ uint64_t nanosSince(std::chrono::steady_clock::time_point start) noexcept {
 }
 } // namespace
 
+// RESIDENT -> RETIRED, and into the pass's victims.
+bool Engine::retire(FileImpl& file, uint32_t c, uint64_t& bytes) noexcept {
+  uint32_t group = c >> 6;
+  {
+    // The summary bit goes before the chunk does, under the stripe that also guards setting it.
+    SpinGuard lock(stripe(file, group));
+    bool whole = ((uint64_t)group << 6) + 64 <= file.pin.chunks;
+    if (whole) std::atomic_ref<uint64_t>(file.pin.summary[group >> 6]).fetch_and(~((uint64_t)1 << (group & 63)));
+    if (!moveState(file.pin.states, c, RESIDENT, RETIRED)) return false;
+  }
+  victims[victimCount++] = ((uint64_t)file.pin.id << 32) | c;
+  bytes += file.pin.chargeFor(c, c + 1);
+  return true;
+}
+
+void Engine::finishedReading(FileImpl& file, uint32_t first, uint32_t last) noexcept {
+  std::lock_guard<std::mutex> lock(finishedMu);
+  if (finishedCount == kFinishedRanges) {
+    finishedHead = (finishedHead + 1) % kFinishedRanges;
+    finishedCount--;
+  }
+  finished[(finishedHead + finishedCount++) % kFinishedRanges] = {file.pin.id, first, last};
+}
+
+// Takes what one-pass readers finished with, oldest first, before the clock looks at anything. A chunk
+// that an ordinary read hit since its fill, or that is resident for one, is the clock's.
+void Engine::selectFinished(uint64_t targetBytes, uint64_t& bytes) noexcept {
+  while (bytes < targetBytes && victimCount < victimCapacity) {
+    FinishedRange range;
+    {
+      std::lock_guard<std::mutex> lock(finishedMu);
+      if (!finishedCount) return;
+      range = finished[finishedHead];
+      finishedHead = (finishedHead + 1) % kFinishedRanges;
+      finishedCount--;
+    }
+    FileImpl* file = fileAt(range.file);
+    if (!file) continue;
+    uint32_t c = range.first;
+    for (; c <= range.last && bytes < targetBytes && victimCount < victimCapacity; ++c) {
+      if (stateAt(file->pin.states, c, std::memory_order_relaxed) != RESIDENT) continue;
+      if (!(std::atomic_ref<uint8_t>(file->pin.ages[c]).load(std::memory_order_relaxed) & kOnePass)) continue;
+      if (retire(*file, c, bytes)) finishedEvictions.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (c <= range.last) {
+      std::lock_guard<std::mutex> lock(finishedMu);
+      if (finishedCount == kFinishedRanges) return;  // Refilled meanwhile: this is the oldest, so forget it.
+      finishedHead = (finishedHead + kFinishedRanges - 1) % kFinishedRanges;
+      finished[finishedHead] = {range.file, c, range.last};
+      finishedCount++;
+      return;
+    }
+  }
+}
+
+void Engine::forgetFinished(uint32_t file) noexcept {
+  std::lock_guard<std::mutex> lock(finishedMu);
+  uint32_t kept = 0;
+  for (uint32_t i = 0; i < finishedCount; ++i) {
+    FinishedRange range = finished[(finishedHead + i) % kFinishedRanges];
+    if (range.file != file) finished[(finishedHead + kept++) % kFinishedRanges] = range;
+  }
+  finishedCount = kept;
+}
+
 // Moves the clock hand over populated chunks until the victims hold targetBytes. A chunk with an age
 // is made one sweep older and passed over, so a second lap takes what nothing touched in between. A
 // stale chunk, which no pin can hold, gets another try at its discard on the spot.
@@ -70,24 +135,12 @@ void Engine::selectVictims(uint64_t targetBytes, bool respectAge, uint64_t& byte
         if (respectAge) {
           std::atomic_ref<uint8_t> age(file->pin.ages[c]);
           uint8_t sweeps = age.load(std::memory_order_relaxed);
-          if (sweeps) {
+          if (sweeps & ~kOnePass) {
             age.store((uint8_t)(sweeps - 1), std::memory_order_relaxed);
             continue;
           }
         }
-        uint32_t group = (uint32_t)(c >> 6);
-        bool retired;
-        {
-          // The summary bit goes before the chunk does, under the stripe that also guards setting it.
-          SpinGuard lock(stripe(*file, group));
-          bool whole = ((uint64_t)group << 6) + 64 <= file->pin.chunks;
-          if (whole) std::atomic_ref<uint64_t>(file->pin.summary[group >> 6]).fetch_and(~((uint64_t)1 << (group & 63)));
-          retired = moveState(states, c, RESIDENT, RETIRED);
-        }
-        if (retired) {
-          victims[victimCount++] = ((uint64_t)file->pin.id << 32) | c;
-          bytes += file->pin.chargeFor((uint32_t)c, (uint32_t)c + 1);
-        }
+        retire(*file, (uint32_t)c, bytes);
       }
     }
     if (c >= file->pin.chunks) {
@@ -171,7 +224,9 @@ void Engine::releaseFreed(FileImpl& file, uint64_t bytes) noexcept {
   file.chargedBytes.fetch_sub(bytes, std::memory_order_relaxed);
 }
 
-PassResult Engine::pass(uint64_t targetBytes, bool force) noexcept {
+// Retires up to targetBytes. When what one-pass readers finished with covers neededBytes it stops there:
+// a batch saves passes, which is no reason to evict data in use. clockOnly leaves the finished ranges alone.
+PassResult Engine::pass(uint64_t neededBytes, uint64_t targetBytes, bool force, bool clockOnly) noexcept {
   PassResult result;
   claimed = 0;
   if (!opts.evict) return result;
@@ -185,8 +240,10 @@ PassResult Engine::pass(uint64_t targetBytes, bool force) noexcept {
   uint64_t bytes = 0;
   uint64_t staleFreed = 0;
   hook(HookPoint::PASS_RETIRING);
-  selectVictims(targetBytes, true, bytes, staleFreed);
-  if (force && bytes + staleFreed < targetBytes) selectVictims(targetBytes, false, bytes, staleFreed);
+  if (!clockOnly) selectFinished(targetBytes, bytes);
+  result.finishedOnly = bytes && bytes >= neededBytes;
+  if (!result.finishedOnly) selectVictims(targetBytes, true, bytes, staleFreed);
+  if (!result.finishedOnly && force && bytes + staleFreed < targetBytes) selectVictims(targetBytes, false, bytes, staleFreed);
   result.freedBytes = staleFreed;
   result.claimedBytes = claimed;
   hook(HookPoint::PASS_RETIRED);
@@ -223,8 +280,9 @@ PassResult Engine::pass(uint64_t targetBytes, bool force) noexcept {
       {
         SpinGuard lock(stripe(file, c >> 6));
         moveState(states, c, RETIRED, RESIDENT);
-        std::atomic_ref<uint8_t>(file.pin.ages[c]).store((uint8_t)std::min<uint32_t>(opts.restoredSkips, 255),
-                                                         std::memory_order_relaxed);
+        std::atomic_ref<uint8_t> age(file.pin.ages[c]);
+        uint8_t was = age.load(std::memory_order_relaxed);
+        age.store((uint8_t)((was & kOnePass) | std::min<uint32_t>(opts.restoredSkips, 127)), std::memory_order_relaxed);
         setSummaryLocked(file, c >> 6);
       }
       result.restoredBytes += file.pin.chargeFor(c, c + 1);
@@ -277,7 +335,18 @@ PassResult Engine::reclaimFor(uint64_t needed, uint64_t claim) noexcept {
   {
     std::lock_guard<std::mutex> lock(reclaimMu);
     claimWant = claim;
-    result = pass(std::max(needed, opts.reclaimBatchBytes), true);
+    uint64_t target = std::max(needed, opts.reclaimBatchBytes);
+    result = pass(needed, target, true);
+    if (result.finishedOnly && result.freedBytes < needed) {
+      // Some of it is still pinned, by another reader of the same data. This one turns the clock.
+      auto first = result;
+      claimWant = claim - std::min(claim, first.claimedBytes);
+      result = pass(needed - first.freedBytes, target, true, true);
+      result.retiredBytes += first.retiredBytes;
+      result.restoredBytes += first.restoredBytes;
+      result.freedBytes += first.freedBytes;
+      result.claimedBytes += first.claimedBytes;
+    }
     claimWant = 0;
     drainClosedLocked(false);
   }
@@ -288,7 +357,7 @@ PassResult Engine::reclaimFor(uint64_t needed, uint64_t claim) noexcept {
 uint64_t Engine::reclaimNow(uint64_t targetBytes, bool force) {
   switchHeadroom(HeadroomSwitch::EXPLICIT);
   std::lock_guard<std::mutex> lock(reclaimMu);
-  PassResult result = pass(targetBytes, force);
+  PassResult result = pass(targetBytes, targetBytes, force);
   drainClosedLocked(false);
   return result.freedBytes;
 }
@@ -347,6 +416,7 @@ void Engine::drainClosedLocked(bool all) noexcept {
         if (it != byIdentity.end() && it->second == file) byIdentity.erase(it);
         std::atomic<FileImpl*>* block = slotBlocks[file->pin.id >> kSlotBlockBits].load(std::memory_order_relaxed);
         block[file->pin.id & ((1u << kSlotBlockBits) - 1)].store(nullptr);
+        forgetFinished(file->pin.id);
         freeSlots.push_back(file->pin.id);  // Capacity was reserved when the slot was first taken.
         closedFiles.fetch_sub(1);
         file->closeNext = doomed;
@@ -398,8 +468,10 @@ void Engine::reclaimLoop() noexcept {
       else if (gracePending) waitBank = (int)((gracePending - 1) & 1);
       needsPass = reserveLow() && finishDrain();
       // Back up to the reserve in one pass when fills outran the batch: each pass scans every ledger node.
-      if (needsPass) result = pass(std::max<uint64_t>(opts.reclaimBatchBytes,
-          (uint64_t)((int64_t)opts.reclaimReserveBytes - budget.headroom())), false);
+      if (needsPass) {
+        auto low = (uint64_t)((int64_t)opts.reclaimReserveBytes - budget.headroom());
+        result = pass(low, std::max<uint64_t>(opts.reclaimBatchBytes, low), false);
+      }
     }
     if (needsPass) {
       if (result.freedBytes) backoff = std::chrono::microseconds(0);

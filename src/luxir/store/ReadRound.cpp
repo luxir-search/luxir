@@ -82,7 +82,7 @@ size_t ReadRound::require(ReadRange range) try {
   }
   impl->slots.push_back(slot);
   if (slot.round) {
-    try { impl->slots.back().index = slot.round->require({file.imageState, extent, range.kind()}); }
+    try { impl->slots.back().index = slot.round->require({file.imageState, extent, range.kind(), range.onePass()}); }
     catch (...) { impl->slots.pop_back(); throw; }
     impl->cachedRanges++;
     impl->cachedBytes += extent.length();
@@ -107,7 +107,7 @@ void ReadRound::advise(ReadRange range) {
   }
   impl->captureCaller();
   file.checkRead(range.extent(), range.kind());
-  try { impl->group(file).advice.push_back({file.imageState, range.extent(), range.kind()}); }
+  try { impl->group(file).advice.push_back({file.imageState, range.extent(), range.kind(), range.onePass()}); }
   catch (...) { /* Advisory admission, including ledger allocation, never fails demand. */ }
 }
 

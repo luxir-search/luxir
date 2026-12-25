@@ -652,8 +652,10 @@ turn and advises the windows of the next `--knn.scan-ahead-bytes` (default
 `64MB`) while it scores, so their fills run together. A window is released when
 the next one loads, so a scanning thread pins one window per segment. A filtered
 scan that reads fewer than half of the vectors advises and pins only the vectors
-it reads. This bounds what a request pins and what a selective search fills;
-how long filled bytes stay resident is up to the cache. Mapped and RAM files
+it reads. This bounds what a request pins and what a selective search fills.
+When the cache needs room it first takes windows a scan is done with, so a scan
+of a column larger than the cache displaces little of what other searches use. A
+column that fits stays resident while nothing else needs the room. Mapped and RAM files
 are scanned in place.
 
 The exact rescoring of approximate (IVF) candidates on cached storage reads its

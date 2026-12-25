@@ -139,6 +139,7 @@ struct CacheStats {
   uint64_t admissionAttempts = 0; // Reclaim attempts run for a required ask.
   uint64_t admissionWaits = 0;    // Of those, attempts made after waiting for room: the first did not fit.
   uint64_t admissionFailures = 0;
+  uint64_t finishedEvictions = 0; // Chunks retired first because their one-pass reader was done.
   uint64_t rescues = 0;           // Retired chunks an asker took back.
   uint64_t passes = 0;
   uint64_t passNs = 0;
