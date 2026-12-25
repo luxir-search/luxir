@@ -110,6 +110,42 @@ TEST_F(FloatFieldTest, roundTrip) {
   EXPECT_CONTAINS_DOC(docs, flatdoc("id_s", "d3", "weight_d", std::numeric_limits<double>::infinity()));
 }
 
+// NaN sorts above Infinity in the column, but no bound admits it.
+TEST_F(FloatFieldTest, openEndedRangeExcludesNaN) {
+  CollectionHelper helper;
+  double inf = std::numeric_limits<double>::infinity();
+  double nan = std::numeric_limits<double>::quiet_NaN();
+  for (auto [id, value] : {std::pair{"low", -inf}, {"one", 1.0}, {"ten", 10.0}, {"top", inf}, {"nan", nan}}) {
+    helper.index(flatdoc("id", id, "x_f", (float)value, "x_d", value), UpdateMessage::NO_COMMIT);
+  }
+  helper.index(flatdoc("id", "missing"), UpdateMessage::COMMIT);
+
+  using Ids = std::vector<std::string>;
+  std::pair<std::string_view, Ids> cases[] = {
+      {R"("gte":5)", {"ten", "top"}},
+      {R"("gt":5)", {"ten", "top"}},
+      {R"("gt":"Infinity")", {}},
+      {R"("gte":"Infinity")", {"top"}},
+      {R"("gte":"-Infinity")", {"low", "one", "ten", "top"}},
+      {R"("lte":5)", {"low", "one"}},
+      {"", {"low", "nan", "one", "ten", "top"}}};  // no bounds: exists
+  for (auto field : {"x_f", "x_d"}) {
+    for (const auto& [bounds, expected] : cases) {
+      SCOPED_TRACE(fmt::format("{} {}", field, bounds));
+      auto req = localReq(helper.getSearchEngine());
+      parseQueryRequest(fmt::format(R"({{"query":{{"range":{{"field":"{}"{}{}}}}},"fields":["id"],"limit":-1}})",
+          field, bounds.empty() ? "" : ",", bounds), req->rawRequest(), req->mr);
+      req->collection("main");
+      req->execute();
+      ASSERT_OK(req);
+      Ids ids;
+      for (auto& doc : req->getDocs()) ids.push_back(std::get<std::string>(*find(doc, "id")));
+      std::ranges::sort(ids);
+      EXPECT_EQ(expected, ids);
+    }
+  }
+}
+
 // Sorting compares the encoded column values directly; negative values are
 // where a raw IEEE-bits encoding would order wrong.
 TEST_F(FloatFieldTest, sortFloat) {

@@ -904,6 +904,7 @@ public:
                           const FuzzyOptions& opts) {
     validateFuzzyOptions(opts);
     target.fieldType->requireCapability(FieldType::FUZZY, "Fuzzy query", target.physicalName);
+    checkIndexedField("Fuzzy", target);
     term = normalizeLiteral(target, term, false);
     return makeFuzzyQuery(target, term, opts);
   }
@@ -1020,6 +1021,7 @@ private:
   Query* createMatchQueryImpl(const ResolvedFieldHandle& target, FieldType::TermWindow window,
                               Operator op, int minMatch, float boost, bool caseInsensitive,
                               const FuzzyOptions* fuzzy = nullptr) {
+    checkIndexedField("Match", target);
     auto field = poolCopy(target.physicalName);
     FieldType& fieldType = *target.fieldType;
     if (!window.point()) {
@@ -1057,7 +1059,6 @@ private:
           // Character mappings can span scalars or be non-idempotent. In
           // that case use the analyzed bytes verbatim for case expansion.
           if (chain->hasCharFilters() || !automaton::caseAlternatesFoldToSelf(term, folder)) {
-            checkIndexedField("Match", target);
             return makeCaseInsensitiveTerm(AutomatonQuery::Kind::MATCH, target, field, term, boost);
           }
           return pool.make<TermQuery>(field, fitTerm(target, term), boost);
@@ -1077,7 +1078,6 @@ private:
           return boost == 1.0f ? query : pool.make<BoostQuery>(query, boost);
         }
         if (caseInsensitive) {
-          checkIndexedField("Match", target);
           return makeCaseInsensitiveTerm(AutomatonQuery::Kind::MATCH, target, field,
                                          normalizeLiteral(target, value, false), boost);
         }
@@ -1363,6 +1363,10 @@ public:
     bool hasLte = bounds[2] != nullptr, hasLt = bounds[3] != nullptr;
 
     if (!numeric) {
+      if (!fieldType.indexed()) {
+        if (!hasGte && !hasGt && !hasLte && !hasLt) return createExistsQuery(target);
+        checkIndexedField("Range", target);
+      }
       auto termBound = [&](const api::Val& v) -> std::string_view {
         char buf[coerce::TEXT_BUF_SIZE];
         std::string_view t = fieldType.coerceTerm(v, field, buf);
@@ -1390,6 +1394,12 @@ public:
     }
 
     auto domain = interval ? ((RangeFieldType&)fieldType).domainBounds() : FieldType::IntWindow{};
+    // The column orders NaN above Infinity. Only a range with no bounds, an exists query, matches it.
+    if (hasGte || hasGt || hasLte || hasLt) {
+      constexpr double inf = std::numeric_limits<double>::infinity();
+      if (fieldType.type() == FieldType::FLOAT) domain.hi = floatToSortableInt32((float)inf);
+      else if (fieldType.type() == FieldType::DOUBLE) domain.hi = doubleToSortableInt64(inf);
+    }
     auto window = foldRangeBounds(bounds, domain,
         [&](const api::Val& value, FieldType::LiteralUse use) { return coerceIntWindow(target, value, use); });
     return interval ? createRangeFieldPredicate(field, window, relation) : createNumericPredicate(field, window);
