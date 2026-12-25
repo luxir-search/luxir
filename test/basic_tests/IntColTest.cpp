@@ -1601,64 +1601,69 @@ TEST_F(IntColTest, leafVisitOrdersAfterMerge) {
 }
 
 TEST_F(IntColTest, shiftedNumericMergeMatchesFreshColumnBytes) {
-  TestIndex source, fresh;
-  TestField dense(source, "dense_i"), sparse(source, "sparse_is");
-  TestField freshDense(fresh, "dense_i"), freshSparse(fresh, "sparse_is");
-  freshDense.startIndexing();
-  freshSparse.startIndexing();
+  CollectionHelper source("shifted_numeric"), fresh("fresh_numeric");
+  auto writer = source.getIndexWriter();
+  writer->setMergeFactor(1000);
+  CollectionHelper::UpdateBuilder survivors, deletions;
   SplitMix64 random(2147);
-  int32_t dest = 0;
   constexpr int block = IntColWriter::BLOCK_SIZE;
   for (int seg = 0; seg < 3; ++seg) {
-    dense.startIndexing();
-    sparse.startIndexing();
-    int32_t docs = (seg == 0 ? 2 : 1) * block + 77 + seg * 29;
-    for (int32_t doc = 0; doc < docs; ++doc) {
+    CollectionHelper::UpdateBuilder input;
+    int docs = (seg == 0 ? 2 : 1) * block + 77 + seg * 29;
+    for (int doc = 0; doc < docs; ++doc) {
       auto bits = random();
       int64_t value = seg == 0 ? (int64_t)(bits % 17) : seg == 1 ? doc / 31 : (int64_t)bits;
-      std::array<int64_t, 2> pair = {value, value / 2};
-      auto array = std::span<const int64_t>(pair.data(), seg == 0 ? 1 : 2);
-      bool missing = bits % 5 == 0;
-      dense.add(doc, value);
-      if (!missing) sparse.add(doc, array);
-      if (seg == 2 && bits % 11 == 0) {
-        source.deleteDoc(doc);
-        continue;
+      double price = (double)(value % 1048576) / 8;
+      auto id = fmt::format("{}-{}", seg, doc);
+      auto json = fmt::format(R"({{"id":"{}","dense_i":{},"items_nested":[{{"price_d":{}}},{{"price_d":{}}}])",
+                              id, value, price, -price);
+      if (bits % 5 != 0) {
+        if (seg == 0) json += fmt::format(R"(,"sparse_is":[{}])", value);
+        else json += fmt::format(R"(,"sparse_is":[{},{}])", value, value / 2);
       }
-      freshDense.add(dest, value);
-      if (!missing) freshSparse.add(dest, array);
-      ++dest;
+      json += '}';
+      auto add = [&](auto& out) { out.addRaw([&](auto& map, auto& arena) {
+        ASSERT_TRUE(api::read_json(map, json, arena));
+      }); };
+      add(input);
+      if (seg == 2 && (doc & 1) != 0) deletions.remove(id);
+      else add(survivors);
     }
-    source.flush();
+    ASSERT_TRUE(source.submit(input.commit()).success);
   }
-  fresh.flush();
-  source.iw->mergeSegments();
-  source.initReader();
-  fresh.initReader();
-  ASSERT_EQ(1u, source.reader->segments().size());
-  EXPECT_EQ(dest, source.reader->maxDoc());
-  auto& merged = source.reader->segments()[0].postingsReader();
-  auto& indexed = fresh.reader->segments()[0].postingsReader();
+  ASSERT_TRUE(fresh.submit(survivors.commit()).success);
+  ASSERT_TRUE(source.submit(deletions.commit(true, 1)).success);
+  auto merged = writer->snapshots.readers.getReader();
+  auto indexed = fresh.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, merged->segments().size());
   OperationReadScope reads;
   auto bytes = [&](PostingsReader& reader, field_parts::Slice part, PartKind kind) {
     if (!part) return std::string{};
     auto data = reads.scope.pin(reader.core().part(part, kind).whole());
     return std::string(data.data(), data.size());
   };
-  for (auto name : {"dense_i", "sparse_is"}) {
+  for (auto [path, name] : std::array{
+           std::pair{"", "dense_i"}, std::pair{"", "sparse_is"},
+           std::pair{"items_nested", "items_nested.price_d"}}) {
     SCOPED_TRACE(name);
-    const auto& a = *merged.fieldInfo(name);
-    const auto& b = *indexed.fieldInfo(name);
-    EXPECT_EQ(a.docsWithField, b.docsWithField);
-    EXPECT_EQ(a.numValues, b.numValues);
-    EXPECT_EQ(*a.scalarBounds(), *b.scalarBounds());
-    EXPECT_TRUE(bytes(merged, a.numberColumn()->blocks(), PartKind::COLUMN)
-             == bytes(indexed, b.numberColumn()->blocks(), PartKind::COLUMN));
-    EXPECT_TRUE(bytes(merged, a.numberColumn()->index(), PartKind::COLUMN_INDEX)
-             == bytes(indexed, b.numberColumn()->index(), PartKind::COLUMN_INDEX));
-    EXPECT_TRUE(bytes(merged, a.docsBitmap(), PartKind::DOCS_BITMAP)
-             == bytes(indexed, b.docsBitmap(), PartKind::DOCS_BITMAP));
-    EXPECT_TRUE(bytes(merged, a.endValueRanks(), PartKind::COLUMN) == bytes(indexed, b.endValueRanks(), PartKind::COLUMN));
+    auto& a = *merged->segments()[0].segmentCore().spaceReader(path);
+    auto& b = *indexed->segments()[0].segmentCore().spaceReader(path);
+    ASSERT_EQ(b.maxDoc(), a.maxDoc());
+    auto* actual = a.fieldInfo(name);
+    auto* expected = b.fieldInfo(name);
+    ASSERT_NE(nullptr, actual);
+    ASSERT_NE(nullptr, expected);
+    EXPECT_EQ(expected->docsWithField, actual->docsWithField);
+    EXPECT_EQ(expected->numValues, actual->numValues);
+    EXPECT_EQ(*expected->scalarBounds(), *actual->scalarBounds());
+    EXPECT_TRUE(bytes(a, actual->numberColumn()->blocks(), PartKind::COLUMN)
+             == bytes(b, expected->numberColumn()->blocks(), PartKind::COLUMN));
+    EXPECT_TRUE(bytes(a, actual->numberColumn()->index(), PartKind::COLUMN_INDEX)
+             == bytes(b, expected->numberColumn()->index(), PartKind::COLUMN_INDEX));
+    EXPECT_TRUE(bytes(a, actual->docsBitmap(), PartKind::DOCS_BITMAP)
+             == bytes(b, expected->docsBitmap(), PartKind::DOCS_BITMAP));
+    EXPECT_TRUE(bytes(a, actual->endValueRanks(), PartKind::COLUMN)
+             == bytes(b, expected->endValueRanks(), PartKind::COLUMN));
   }
 }
 

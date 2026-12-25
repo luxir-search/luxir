@@ -95,7 +95,7 @@ public:
     std::vector<char> bytes;         // the encoded block, for the writer
   };
 
-  static void plan(std::span<const int64_t> values,
+  static LUXIR_NOINLINE void plan(std::span<const int64_t> values,
                    NumColumnFormat::BlockPlan& plan, ValueDomain domain,
                    Payload& payload) {
     uint64_t n = values.size();

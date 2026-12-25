@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+#include <array>
+#include <bit>
+#include <cstring>
 #include <numeric>
 
 #include "PostingsWriter.h"
@@ -64,13 +67,29 @@ public:
                      writesValueSketch(field.type, hasEndValueRanks),
                      writesLeafSums(field.type, hasEndValueRanks), fieldColumnCodecs(field.type)) {}
 
-  void addInt64(int64_t val) {
+  LUXIR_INLINE void addInt64(int64_t val) {
     writer.addInt64(val);
   }
 
-  void append(IntColReader::BlockValues& source, int64_t first, int32_t count) {
+  LUXIR_INLINE void append(IntColReader::BlockValues& source, int64_t first, int32_t count) {
     writer.append(first, (size_t)count, [&](int64_t rank, std::span<int64_t> out) {
       source.read(rank, out);
+    });
+  }
+
+  LUXIR_NOINLINE void appendMasked(IntColReader::BlockValues& source, int64_t first, int32_t size,
+                                   const std::array<uint64_t, 2>& live, int32_t count) {
+    int64_t frame[NumColumnFormat::BULK_SIZE];
+    source.read(first, {frame, (size_t)size});
+    size_t kept = 0;
+    for (size_t i = 0; i < live.size(); ++i) {
+      for (uint64_t word = live[i]; word != 0; word &= word - 1) {
+        frame[kept++] = frame[64 * i + std::countr_zero(word)];
+      }
+    }
+    assert(kept == (size_t)count);
+    writer.append(0, (size_t)count, [&](int64_t offset, std::span<int64_t> out) {
+      std::memcpy(out.data(), frame + offset, out.size_bytes());
     });
   }
 
@@ -105,7 +124,7 @@ public:
     unused(pool);
   }
 
-  void addInt64(int64_t val) {
+  LUXIR_INLINE void addInt64(int64_t val) {
     writer.addInt64(val);
   }
 

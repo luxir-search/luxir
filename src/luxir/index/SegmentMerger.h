@@ -2431,12 +2431,14 @@ private:
     std::optional<MergeOrder::Rows> rows;
     int32_t local = -1, source = 0, dest = -1, rank = -1;
 
-    void advanceDense(int32_t count) {
-      local += count - 1;
-      dest += count - 1;
-      rank += count - 1;
-    }
   public:
+    struct DenseBatch {
+      int32_t first;
+      int32_t count;
+      int32_t frameSize = 0;
+      std::array<uint64_t, 2> live = {};
+    };
+
     ColumnRows(size_t sources, const MergeOrder* order) : columns(sources) {
       if (order) rows.emplace(*order);
     }
@@ -2490,37 +2492,52 @@ private:
       dest = INT_MAX;
       return false;
     }
-    // Consume an affine stretch in the current dense column. The two mapped
-    // endpoints prove every intervening local survives delete compaction.
-    bool takeDenseExtent(int32_t count) {
-      if (rows) return false;
+    // Take a contiguous extent if all its rows survive, otherwise consume
+    // the live rows through the end of the current decode frame.
+    DenseBatch takeDense(int32_t limit) {
+      if (rows) return {local, 0};
       auto& c = *columns[source];
-      if (!c.docs.allRows() || count > c.docs.docsWithField() - local) return false;
-      int32_t last = local + (count - 1);
-      if (c.seg.hasDeletes() && c.seg.mapLocal(last) != (int64_t)dest + count - 1) return false;
-      advanceDense(count);
-      return true;
-    }
+      if (!c.docs.allRows()) return {local, 0};
 
-    // The current row is live. The run ends at the first hole or source boundary.
-    int32_t takeDenseRun(int32_t limit) {
-      if (rows) return 0;
-      auto& c = *columns[source];
-      if (!c.docs.allRows()) return 0;
       int32_t count = std::min(limit, c.docs.docsWithField() - local);
-      int32_t end = local + count;
-      if (c.seg.hasDeletes() && c.seg.mapLocal(end - 1) != (int64_t)dest + count - 1) {
-        if (c.seg.rootMap) {
-          end = std::min(end, c.seg.rootMap->live->nextClearBit(local));
-        } else {
-          auto start = c.seg.remap.begin() + local;
-          auto firstDead = std::find_if(start, start + count, [](int32_t row) { return row < 0; });
-          end = local + (int32_t)(firstDead - start);
-        }
-        count = end - local;
+      int32_t last = local + count - 1;
+      if (!c.seg.hasDeletes() || c.seg.mapLocal(last) == (int64_t)dest + count - 1) {
+        int32_t first = local;
+        local = rank = last;
+        dest += count - 1;
+        return {first, count};
       }
-      advanceDense(count);
-      return count;
+
+      constexpr int32_t frame = NumColumnFormat::BULK_SIZE;
+      static_assert(frame == 128);
+      int32_t first = local & ~(frame - 1);
+      int32_t size = std::min(frame, last - first + 1);
+      DenseBatch batch{first, 0, size};
+      for (int32_t i = 0; i < size; i += 64) {
+        int32_t lo = std::max(local - first - i, 0);
+        int32_t hi = std::min(size - i, 64);
+        if (lo >= hi) continue;
+        uint64_t word = 0;
+        if (c.seg.rootMap) {
+          word = c.seg.rootMap->live->words[(first + i) / 64];
+          word &= (~uint64_t(0) << lo) & (~uint64_t(0) >> (64 - hi));
+        } else {
+          const int32_t* ranks = c.seg.remap.data() + first + i;
+          for (int32_t bit = lo; bit < hi; ++bit) {
+            word |= (uint64_t)(ranks[bit] >= 0) << bit;
+          }
+        }
+        batch.live[i / 64] = word;
+        batch.count += std::popcount(word);
+      }
+      assert(batch.count > 0);
+      if (batch.count == first + size - local) {
+        batch.first = local;
+        batch.frameSize = 0;
+      }
+      local = rank = first + size - 1;
+      dest += batch.count - 1;
+      return batch;
     }
     int32_t doc() const { return dest; }
     int32_t sourceOrd() const { return source; }
@@ -3890,37 +3907,34 @@ private:
     while (rows.next(open, close)) {
       auto source = rows.sourceOrd();
       auto& input = *inputs[source];
-      constexpr int32_t block = IntColWriter::BLOCK_SIZE;
-      int64_t first = rows.populatedRank();
       int32_t dest = rows.doc();
-      if (canCopy && endOut % block == 0 &&
-          first % block == 0 && (!IntColWriter::writesLeafSums(type, hasEndValueRanks) || input.column.leafMeta().leafSum(first / NumColumnFormat::LEAF_ZONE_SIZE)) &&
-          rows.takeDenseExtent(block)) {
-        valuesWriter.copyBlock(input.column, first / block);
-        sortedFields[source]->emittedValues += block;
-        docsWriter.startRange(dest, block);
-        endOut += block;
-        ++copiedBlocks;
-        continue;
-      }
-      auto ends = input.column.getEndValueRankReader();
-      assert(type != FieldType::INTERVAL || ends);
       if constexpr (std::is_same_v<EmitValue, NoNumberMergeHook>) {
-        if (!ends && !endRanks) {
-          // If a short replay makes both streams aligned, offer the next
-          // full block to the existing copy path.
-          int32_t limit = canCopy && first % block == endOut % block
-              ? block - (int32_t)(first % block) : INT_MAX;
-          int32_t count = rows.takeDenseRun(limit);
-          if (count > 1) {
-            valuesWriter.append(input.values, first, count);
-            sortedFields[source]->emittedValues += count;
-            docsWriter.startRange(dest, count);
-            endOut += count;
+        if (!endRanks) {
+          constexpr int32_t block = IntColWriter::BLOCK_SIZE;
+          int32_t first = rows.populatedRank();
+          bool aligned = canCopy && first % block == endOut % block;
+          // Stop at the next block boundary if both streams can reach it together.
+          auto batch = rows.takeDense(aligned ? block - first % block : INT_MAX);
+          if (batch.count != 0) {
+            if (batch.count == block && aligned &&
+                (!IntColWriter::writesLeafSums(type, hasEndValueRanks) ||
+                 input.column.leafMeta().leafSum(first / NumColumnFormat::LEAF_ZONE_SIZE))) {
+              valuesWriter.copyBlock(input.column, first / block);
+              ++copiedBlocks;
+            } else if (batch.frameSize != 0) {
+              valuesWriter.appendMasked(input.values, batch.first, batch.frameSize, batch.live, batch.count);
+            } else {
+              valuesWriter.append(input.values, batch.first, batch.count);
+            }
+            sortedFields[source]->emittedValues += batch.count;
+            docsWriter.startRange(dest, batch.count);
+            endOut += batch.count;
             continue;
           }
         }
       }
+      auto ends = input.column.getEndValueRankReader();
+      assert(type != FieldType::INTERVAL || ends);
       int64_t rank = rows.populatedRank();
       auto [start, end] = ends ? ends->valuesAt(rank) : std::pair{rank, rank + 1};
       emitDoc(*sortedFields[source], input.values, start, end, rows.doc());

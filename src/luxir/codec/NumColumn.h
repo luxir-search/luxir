@@ -671,7 +671,7 @@ public:
   // packed-wide, the other block kinds), so inlining it into a caller's
   // per-value loop bloats that loop and spills its cursor state to the
   // stack. Measured on dense numeric faceting: inlined, the per-value path
-  // reloads decodedStart/decodedEnd from stack every iteration and the whole
+  // reloads the frame bounds from stack every iteration and the whole
   // facet is ~25% slower.
   LUXIR_NOINLINE int64_t decodeFrame(int64_t rank, int64_t* out,
                                      uint32_t& count) const {
@@ -740,13 +740,15 @@ public:
     const NumColumnT& column;
     int64_t index_ = -1;
     int64_t decodedStart = -1;
-    int64_t decodedEnd = -1;
+    uint32_t decodedCount = 0;
     int64_t decoded[BULK_SIZE];
 
+    LUXIR_INLINE bool contains(int64_t rank) const {
+      return (uint64_t)rank - (uint64_t)decodedStart < decodedCount;
+    }
+
     void decode(int64_t index) {
-      uint32_t count;
-      decodedStart = column.decodeFrame(index, decoded, count);
-      decodedEnd = decodedStart + count;
+      decodedStart = column.decodeFrame(index, decoded, decodedCount);
     }
 
   public:
@@ -757,7 +759,7 @@ public:
     }
 
     int64_t value() const {
-      assert(index_ >= decodedStart && index_ < decodedEnd);
+      assert(contains(index_));
       return decoded[index_ - decodedStart];
     }
 
@@ -766,7 +768,7 @@ public:
         index_ = ENDINDEX;
         return index_;
       }
-      if (index_ >= decodedEnd) decode(index_);
+      if (!contains(index_)) decode(index_);
       return index_;
     }
 
@@ -777,7 +779,7 @@ public:
         index_ = ENDINDEX;
         return index_;
       }
-      if (index_ < decodedStart || index_ >= decodedEnd) decode(index_);
+      if (!contains(index_)) decode(index_);
       return index_;
     }
 
@@ -785,15 +787,20 @@ public:
     // it once per value, and only the frame decode belongs out of line.
     LUXIR_INLINE int64_t valueAt(int64_t index) {
       assert(index >= 0 && index < column.numValues());
-      if (index < decodedStart || index >= decodedEnd) decode(index);
-      return decoded[index - decodedStart];
+      uint64_t offset = (uint64_t)index - (uint64_t)decodedStart;
+      if (offset >= decodedCount) {
+        decode(index);
+        offset = (uint64_t)index - (uint64_t)decodedStart;
+      }
+      return decoded[offset];
     }
 
     // The decoded values from index on, at least one.
     LUXIR_INLINE std::span<const int64_t> valuesFrom(int64_t index) {
       assert(index >= 0 && index < column.numValues());
-      if (index < decodedStart || index >= decodedEnd) decode(index);
-      return {decoded + (index - decodedStart), (size_t)(decodedEnd - index)};
+      if (!contains(index)) decode(index);
+      size_t offset = (size_t)(index - decodedStart);
+      return {decoded + offset, decodedCount - offset};
     }
 
     void read(int64_t first, std::span<int64_t> out) {
@@ -803,15 +810,16 @@ public:
         size_t count;
         if ((first & (BULK_SIZE - 1)) == 0 && out.size() >= BULK_SIZE) {
           // A complete frame can decode directly into the destination.
-          uint32_t decodedCount;
-          column.decodeFrame(first, out.data(), decodedCount);
-          assert(decodedCount == BULK_SIZE);
+          uint32_t frameCount;
+          column.decodeFrame(first, out.data(), frameCount);
+          assert(frameCount == BULK_SIZE);
           count = BULK_SIZE;
         } else {
-          // Consecutive runs around deletes may share this frame.
-          if (first < decodedStart || first >= decodedEnd) decode(first);
-          count = std::min(out.size(), (size_t)(decodedEnd - first));
-          std::memcpy(out.data(), decoded + (first - decodedStart), count * sizeof(int64_t));
+          // A destination block boundary can split this frame.
+          if (!contains(first)) decode(first);
+          size_t offset = (size_t)(first - decodedStart);
+          count = std::min(out.size(), decodedCount - offset);
+          std::memcpy(out.data(), decoded + offset, count * sizeof(int64_t));
         }
         first += (int64_t)count;
         out = out.subspan(count);

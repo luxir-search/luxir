@@ -322,7 +322,7 @@ struct NumColumnFormat {
   // leafZones == false skips the per-leaf extrema pass for writers that never
   // persist zones (monotonic sidecars), whose finish() drops them anyway.
   template<class Values>
-  static BlockPlan planBlock(const Values& values, std::vector<uint64_t>& quotients,
+  static LUXIR_INLINE BlockPlan planBlock(const Values& values, std::vector<uint64_t>& quotients,
                             bool useGcd = true, bool leafZones = true) {
     assert(!values.empty() && values.size() <= BLOCK_SIZE);
 
@@ -495,7 +495,7 @@ struct NumColumnFormat {
     int64_t threshold = 0;
     bool trimmed = false;
 
-    void trim() {
+    LUXIR_NOINLINE void trim() {
       std::nth_element(candidates.begin(),
                        candidates.begin() + (ptrdiff_t)(depth - 1),
                        candidates.end(), Before());
@@ -507,7 +507,7 @@ struct NumColumnFormat {
   public:
     explicit TailBuffer(int64_t depth) : depth(depth) {}
 
-    void add(int64_t value) {
+    LUXIR_INLINE void add(int64_t value) {
       if (trimmed && Before()(threshold, value)) return;
       candidates.push_back(value);
       if ((int64_t)candidates.size() == 2 * depth) {
@@ -588,7 +588,7 @@ struct NumColumnFormat {
     int64_t count = 0;
     SplitMix64 random{0};
 
-    void addSample(std::span<const int64_t> values) {
+    LUXIR_INLINE void addSample(std::span<const int64_t> values) {
       while (next < (int64_t)values.size()) {
         sample.push_back(values[(size_t)next]);
         if ((int64_t)sample.size() == 2 * SKETCH_SAMPLES) {
@@ -610,7 +610,7 @@ struct NumColumnFormat {
 
   public:
     // Continues the value stream with `values`.
-    void add(std::span<const int64_t> values) {
+    LUXIR_INLINE void add(std::span<const int64_t> values) {
       for (int64_t value : values) {
         low.add(value);
         high.add(value);

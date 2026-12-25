@@ -179,12 +179,14 @@ public:
     NumericBlockInfo info{};
     NumColumn block;
     std::optional<NumColumn::Bulk> bulk;
-    void seekBlock(int64_t next) {
-      if (current != next) {
-        block = source.readBlock(next, info);
-        if (!arbitrary) bulk.emplace(block);
-        current = next;
-      }
+    LUXIR_NOINLINE void loadBlock(int64_t next) {
+      block = source.readBlock(next, info);
+      if (!arbitrary) bulk.emplace(block);
+      current = next;
+    }
+
+    LUXIR_INLINE void seekBlock(int64_t next) {
+      if (current != next) loadBlock(next);
     }
   public:
     BlockValues(IntColReader& source, bool arbitrary) : source(source), arbitrary(arbitrary) {}

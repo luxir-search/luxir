@@ -49,7 +49,8 @@ private:
   bool sketchEnabled = false;
   bool sumsEnabled = false;
 
-  void addBlock(std::span<const int64_t> block) LUXIR_NOINLINE {
+  // Share the encoding and sketch loops across all the append paths.
+  LUXIR_NOINLINE void addBlock(std::span<const int64_t> block) {
     NumColumnFormat::BlockPlan plan =
         NumColumnFormat::planBlock(block, quotients, useGcd, zonesEnabled);
     if (codecs.enabled) {
@@ -139,7 +140,7 @@ public:
   }
 
   template<class Read>
-  LUXIR_NOINLINE void append(int64_t first, size_t count, Read read) {
+  LUXIR_INLINE void append(int64_t first, size_t count, Read read) {
     assert(!finished);
     nAdded += (int64_t)count;
     while (count != 0) {
@@ -158,7 +159,7 @@ public:
   // The caller has proved that the complete aligned input block survives in order.
   // Only offsets and the output-wide sketch depend on the destination.
   template<class Column>
-  void copyBlock(const Column& column, int64_t block) {
+  LUXIR_NOINLINE void copyBlock(const Column& column, int64_t block) {
     assert(buffered == 0 && zonesEnabled && !finished);
     assert(column.valuesInBlock(block) == NumColumnFormat::BLOCK_SIZE);
     auto info = column.blockInfo(block);
