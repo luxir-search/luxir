@@ -1120,7 +1120,10 @@ eligible for removal after their retention window and any follower pins expire.
 The first sweep after startup (a writer's at open, a follower's after its first
 advance) holds older manifests and their files for one full retention window;
 later sweeps do not extend it. Writer startup sweeps unreferenced index files
-from fenced, older epochs; it leaves files of newer epochs alone.
+from fenced, older epochs; it leaves files of newer epochs alone. While older
+manifests exist it holds all of these files for that window, including output
+a crash left before any commit referenced it. Each restart begins a new window,
+so a writer that keeps restarting sooner than that frees none of them.
 A removal that fails is retried by later retirements, up to 64 files each,
 least recently tried first, until it succeeds; up to 4096 failed files are
 remembered. A direct bucket writer hands removals to a background queue, which

@@ -42,29 +42,51 @@ auto CommitSnapshotRegistry::retentionDeadline() -> Clock::time_point {
 void CommitSnapshotRegistry::retain(const CommitSnapshot& snapshot, Clock::time_point until) {
   std::lock_guard lock(mutex);
   if (closed) return;
-  auto hold = [&](const std::string& name, uint64_t size) {
-    auto& ref = files.try_emplace(name, FileRef{size}).first->second;
-    if (!ref.until && ref.retired && ref.pins) counters.retainedBytes -= ref.size;
-    ref.until = std::max(ref.until.value_or(until), until);
-  };
+  for (const auto& file : snapshot.files) holdLocked(file.name, file.size, until);
+  holdLocked(snapshot.manifestName(), snapshot.bytes->size() + 16, until);
+}
+
+void CommitSnapshotRegistry::holdLocked(const std::string& name, uint64_t size, Clock::time_point until) {
+  auto& ref = files.try_emplace(name, FileRef{size}).first->second;
+  if (!ref.until && ref.retired && ref.pins) counters.retainedBytes -= ref.size;
+  ref.until = std::max(ref.until.value_or(until), until);
   nextExpiry = std::min(nextExpiry.value_or(until), until);
-  for (const auto& file : snapshot.files) hold(file.name, file.size);
-  hold(snapshot.manifestName(), snapshot.bytes->size() + 16);
+}
+
+auto CommitSnapshotRegistry::historyWindowLocked() -> std::optional<Clock::time_point> {
+  if (closed || !retention.count()) return {};
+  // Publication times are unknown after restart. History found on disk gets
+  // one window from the first sweep. A later sweep that meets a manifest
+  // again (its unlink failed) never holds it or its files past that.
+  if (!historyDeadline) historyDeadline = retentionDeadline();
+  if (*historyDeadline <= now()) return {};
+  return historyDeadline;
+}
+
+void CommitSnapshotRegistry::retainListed(std::span<const Directory::FileInfo> listing, const CommitSnapshot& current) {
+  auto history = [&](const auto& file) {
+    auto generation = Manifest::generationOf(file.name);
+    return generation && generation < current.id.index_gen;
+  };
+  if (std::ranges::none_of(listing, history)) return;
+  auto root = current.manifestName();
+  boost::unordered_flat_set<std::string_view> live{root};
+  for (const auto& file : current.files) live.insert(file.name);
+  std::lock_guard lock(mutex);
+  auto until = historyWindowLocked();
+  if (!until) return;
+  for (const auto& file : listing) {
+    if (Manifest::indexFile(file.name) && !live.contains(file.name)) holdLocked(file.name, file.size, *until);
+  }
 }
 
 void CommitSnapshotRegistry::retainHistory(std::span<const Directory::FileInfo> listing, const CommitSnapshot& current) {
-  if (!retention.count()) return;
-  Clock::time_point until;
+  std::optional<Clock::time_point> until;
   {
     std::lock_guard lock(mutex);
-    if (closed) return;
-    // Publication times are unknown after restart. History found on disk gets
-    // one window from the first sweep. A later sweep that meets a manifest
-    // again (its unlink failed) never holds it or its files past that.
-    if (!historyDeadline) historyDeadline = retentionDeadline();
-    until = *historyDeadline;
-    if (until <= now()) return;
+    until = historyWindowLocked();
   }
+  if (!until) return;
   for (const auto& file : listing) {
     auto [generation, epoch] = Manifest::candidate(file.name);
     if (!generation || generation >= current.id.index_gen) continue;
@@ -73,7 +95,7 @@ void CommitSnapshotRegistry::retainHistory(std::span<const Directory::FileInfo> 
       std::lock_guard lock(mutex);
       if (files.contains(file.name)) continue;
     }
-    if (auto bytes = Manifest::read(dir, generation, epoch)) retain(*CommitSnapshot::fromBytes(std::move(bytes)), until);
+    if (auto bytes = Manifest::read(dir, generation, epoch)) retain(*CommitSnapshot::fromBytes(std::move(bytes)), *until);
   }
 }
 
@@ -222,6 +244,10 @@ void CommitSnapshotRegistry::sweepOrphans(Manifest& manifest, uint64_t writerEpo
     auto epoch = Manifest::fileEpoch(file.name);
     return !epoch || epoch >= writerEpoch;
   });
+  // A new writer never references an older epoch's unreferenced file again, so
+  // holding all of them covers every older commit without reading its root.
+  // On an object store those reads would each delay the open by a round trip.
+  retainListed(listing, *snapshot());
   retireUnreferenced(listing);
 }
 
