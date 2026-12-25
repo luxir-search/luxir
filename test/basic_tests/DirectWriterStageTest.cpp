@@ -356,7 +356,8 @@ TEST(DirectWriterTest, VersityLostCompleteRebuildsTheMergeOutput) {
 }
 
 // The lost Complete can still reach the bucket after the merge was rebuilt. Its object belongs to no
-// snapshot: readers never see it, nothing deletes it by name, and the next writer's sweep removes it.
+// snapshot: readers never see it, nothing deletes it by name, and the next writer's sweep removes it. With
+// older commits in the bucket that sweep first holds every file it does not reference for the retention.
 TEST(DirectWriterTest, VersityCompleteLandingAfterTheRebuildIsSweptLater) {
   if (!versityConfigured()) GTEST_SKIP() << "no S3 test server (tools/s3-test-server)";
   if (!proxyOrigin()) GTEST_SKIP() << "the proxy needs an HTTP origin";
@@ -397,10 +398,20 @@ TEST(DirectWriterTest, VersityCompleteLandingAfterTheRebuildIsSweptLater) {
 
     outage.index->close(); // The same writer identity opens again on an empty scratch directory.
     Temp scratch;
-    LuxirNode reopened(outage.config(scratch), Mode::PULL);
+    CleanupTime time;
+    auto config = outage.config(scratch);
+    constexpr int64_t RETENTION_MS = 60'000;
+    config.store.retention_ms = RETENTION_MS;
+    LuxirNode reopened(config, Mode::PULL, time.clock());
+    EXPECT_EQ(40u, searchRows(reopened).size());
+    auto& snapshots = reopened.getCollection("main")->getShard()->getSnapshots();
+    time.advance(RETENTION_MS - 1);
+    snapshots.expire();
+    EXPECT_TRUE(bucket.origin.probe(orphan));
+    time.advance(1);
+    snapshots.expire();
     EXPECT_TRUE(poll([&] { return !bucket.origin.probe(orphan); }));
     EXPECT_TRUE(bucket.origin.probe(winner));
-    EXPECT_EQ(40u, searchRows(reopened).size());
     EXPECT_EQ(40u, outage.readerRows());
   };
   for (bool exhausted : {false, true}) {

@@ -107,6 +107,13 @@ private:
   void retireUnreferenced(std::span<const Directory::FileInfo> listing);
   Clock::time_point retentionDeadline();
   void retain(const CommitSnapshot& snapshot, Clock::time_point until);
+  void holdLocked(const std::string& name, uint64_t size, Clock::time_point until);
+  // The deadline for history imported from disk; empty once it has passed.
+  std::optional<Clock::time_point> historyWindowLocked();
+  // Holds every listed file the current snapshot does not use, if the listing
+  // has older commits. Only for files no later commit can reference again.
+  void retainListed(std::span<const Directory::FileInfo> listing, const CommitSnapshot& current);
+  // Holds the files of each older commit in the listing, reading its root.
   void retainHistory(std::span<const Directory::FileInfo> listing, const CommitSnapshot& current);
   void requireHeld(const FileDescriptor& descriptor);
   auto openPinned(const CommitId& id, std::string_view name, std::stop_token* cancellation, auto&& open);

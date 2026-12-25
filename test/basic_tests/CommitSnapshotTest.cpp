@@ -9,6 +9,7 @@
 #include <functional>
 #include <thread>
 #include <latch>
+#include <set>
 #include <utility>
 #include "luxir/util/Signal.h"
 #include <filesystem>
@@ -91,6 +92,65 @@ TEST_F(CommitSnapshotTest, startupRetainsAllHistoryForAFullWindow) {
   }
   EXPECT_TRUE(dir.openFile(third->manifestName()));
   for (const auto& file : third->files) EXPECT_TRUE(dir.openFile(file.name));
+}
+
+namespace {
+struct ManifestReads : DelegatingDirectory {
+  std::set<std::string> roots;
+  using DelegatingDirectory::DelegatingDirectory;
+  std::shared_ptr<InputFile> openFile(std::string_view name, OpenOptions options = {}) override {
+    if (name.starts_with(Manifest::kPrefix)) roots.emplace(name);
+    return delegate->openFile(name, options);
+  }
+};
+}
+
+TEST_F(CommitSnapshotTest, writerOpenHoldsHistoryWithoutReadingIt) {
+  auto store = std::make_shared<RAMDir>();
+  std::vector<std::shared_ptr<const CommitSnapshot>> commits;
+  {
+    CommitSnapshotRegistry snapshots(reserveIncarnation(*store), {}, CommitSnapshotRegistry::Clock::now, {}, "t0", 1h);
+    IndexWriter writer(snapshots);
+    for (int i = 0; i < 40; i++) {
+      writer.setSchema(Schema::createDefaultSchema());
+      commits.push_back(snapshots.snapshot());
+    }
+  }
+  auto current = commits.back();
+  commits.pop_back();
+  // Left by a crash before publication; it has no commit to be found through.
+  auto stray = Manifest::name(current->id.index_gen + 1, 1);
+  store->finishFile(*store->createFile(stray));
+  auto time = CommitSnapshotRegistry::Clock::now(), start = time;
+  ManifestReads dir(store);
+  {
+    CommitSnapshotRegistry snapshots(dir, {}, [&] { return time; }, {}, "t0", 100ms);
+    IndexWriter reopened(snapshots);
+    EXPECT_EQ(std::set{current->manifestName()}, dir.roots);
+  }
+  // Closed before the window ended: the next open finds the same files.
+  time = start + 50ms;
+  dir.roots.clear();
+  CommitSnapshotRegistry snapshots(dir, {}, [&] { return time; }, {}, "t0", 100ms);
+  IndexWriter reopened(snapshots);
+  EXPECT_EQ(std::set{current->manifestName()}, dir.roots);
+  reopened.setSchema(Schema::createDefaultSchema()); // Superseded inside the window.
+  time = start + 150ms - 1us;
+  snapshots.expire();
+  for (const auto& old : commits) {
+    EXPECT_TRUE(store->openFile(old->manifestName()));
+    for (const auto& file : old->files) EXPECT_TRUE(store->openFile(file.name));
+  }
+  time = start + 150ms;
+  snapshots.expire();
+  for (const auto& old : commits) {
+    EXPECT_FALSE(store->openFile(old->manifestName()));
+    for (const auto& file : old->files) EXPECT_FALSE(store->openFile(file.name));
+  }
+  EXPECT_FALSE(store->openFile(stray));
+  auto latest = snapshots.snapshot();
+  EXPECT_TRUE(store->openFile(latest->manifestName()));
+  for (const auto& file : latest->files) EXPECT_TRUE(store->openFile(file.name));
 }
 
 TEST_F(CommitSnapshotTest, laterSweepsDoNotRenewHistory) {

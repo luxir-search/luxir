@@ -176,7 +176,11 @@ commit timestamps and publication stalls do not shorten the window. Readers on
 other nodes must refresh their view more often than X. `--store.retention-ms`
 sets X: by default 0 on exclusive stores and 5 minutes on shared stores.
 A new writer holds every older manifest and its files for a full X from startup,
-since their supersession times are unknown. Snapshot holds need no new metadata.
+since their supersession times are unknown. If its opening listing has an older
+manifest, it holds every unreferenced file of older epochs there, so the older
+manifests are not read and the open takes no longer with more of them. Files no
+commit ever referenced then wait for the same deadline. Snapshot holds need no
+new metadata.
 
 A previously active incarnation also keeps its tree for X after retirement.
 The catalog records its retirement wall time after retirement is visible, so
