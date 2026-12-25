@@ -543,7 +543,7 @@ TEST_F(ScorerResetTest, freshProductsAcrossProtocolsAndEncodings) {
   // One block of a sorted ramp: its linear fit leaves only the range edges
   // to verify, so the zone-map arm takes it.
   checkBulk(*reader, *sparse, true);
-  checkBulk(*reader, *scan, false);
+  checkBulk(*reader, *scan, std::nullopt);  // only counts have a plan
   checkBulk(*reader, *exists, false);
   checkBulk(*reader, *constant, true);
   {

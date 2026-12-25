@@ -12576,9 +12576,33 @@ class BooleanQuery::Weight final : public Query::Weight {
     BulkPlan planFilterOnlyBulk(BulkUse use, const BulkScorerContext& bulkContext) {
       boost::container::small_vector<PlannedBulkSupplier, 16> entries;
       entries.reserve(filterSuppliers.size());
+      // Every filter is read over the whole segment, however few documents
+      // another one leaves. Tell each the least any other matches: one that
+      // is dear to read and cheap to check then declines.
+      const Query::ScorerSupplier* rarest = nullptr;
+      int64_t least = std::numeric_limits<int64_t>::max(), nextLeast = least;
+      if (filterSuppliers.size() > 1) {
+        for (auto* supplier : filterSuppliers) {
+          if (supplier == nullptr) return noBulkPlan();
+          // cost() can be a prior; a column's sketch knows its range's yield.
+          int64_t matches = std::min(supplier->cost(),
+              (int64_t)std::ceil(supplier->membershipWork(segment.maxDoc()).matches));
+          if (matches < least) {
+            nextLeast = least;
+            least = matches;
+            rarest = supplier;
+          } else {
+            nextLeast = std::min(nextLeast, matches);
+          }
+        }
+      }
+      auto withSiblings = [&](const Query::ScorerSupplier* child, BulkScorerContext context) {
+        context.siblingCost = std::min(bulkContext.siblingCost, child == rarest ? nextLeast : least);
+        return context;
+      };
       for (auto* supplier : filterSuppliers) {
         if (supplier == nullptr) return noBulkPlan();
-        BulkPlan child = supplier->planBulk(use, {});
+        BulkPlan child = supplier->planBulk(use, withSiblings(supplier, {}));
         if (child.available != BulkAnswer::YES
             || child.hasConstantCount()) return noBulkPlan();
         entries.push_back({supplier, supplier->cost(), child});
@@ -12591,7 +12615,7 @@ class BooleanQuery::Weight final : public Query::Weight {
       if (!entries.empty() && std::min(bulkContext.expectedConsumption.span,
                                        bulkContext.prefixSpan) < segment.maxDoc()) {
         auto& lead = entries[0];
-        lead.plan = lead.supplier->planBulk(use, bulkContext);
+        lead.plan = lead.supplier->planBulk(use, withSiblings(lead.supplier, bulkContext));
         if (lead.plan.available != BulkAnswer::YES || lead.plan.hasConstantCount()) return noBulkPlan();
       }
       auto* state = pool.make<FilterOnlyPlan>();

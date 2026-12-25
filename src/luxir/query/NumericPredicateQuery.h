@@ -1830,6 +1830,11 @@ public:
     // instead: verifying and filling break even at a lead of about 0.9%
     // (1M docs, one segment, 2026-12-25).
     static constexpr double FLAG_PROBE_POINTS = 448;
+    // Test one value in a scan's windows, against checking a sibling filter's
+    // documents: those of a Boolean of filters break even where the sibling
+    // has 1-3% of the documents, and above 32 bits a value near 9% (1M docs,
+    // one segment, 2026-12-25). This switches at about 9%.
+    static constexpr double SCAN_FILL_POINTS = 1.75;
     static constexpr double POINT_INSTRUCTIONS = 10;    // MembershipWork's unit
 
     // Beyond the second fill itself, whose price a sparse column's documents
@@ -2595,6 +2600,7 @@ public:
           POSTINGS,
           POINTS,
           ZONE_MAP,
+          SCAN,
         };
 
         Arm arm;
@@ -2782,9 +2788,22 @@ public:
         return context;
       }
 
+      // Whether a scan serves this consumer in windows of 64 compares, not match
+      // by match: only a dense column of one value per document has that kernel.
+      // A consumer that may stop early or skip keeps the pull, and so does one
+      // with a sibling so rare that checking its documents is cheaper.
+      bool scansInBulk(BulkUse use, const BulkScorerContext& bulkContext) const {
+        int64_t maxDoc = segment.maxDoc();
+        return use == BulkUse::COUNT_WINDOWS
+            && !reader.multiValued() && reader.docsReader().allRows() && !weight.query.isExactSet()
+            && std::min(bulkContext.expectedConsumption.span, bulkContext.prefixSpan) >= maxDoc
+            && (weight.query.forcedArm
+                || PointsMaterialize::verifyPrice((double)std::min(bulkContext.siblingCost, maxDoc), {})
+                    > SCAN_FILL_POINTS * (double)reader.numValues());
+      }
+
       BulkPlan planBulk(
           BulkUse use, const BulkScorerContext& bulkContext) override {
-        unused(use);
         if (bulkContext.requireConstantCount) {
           if (weight.query.forcedArm) return {};
           auto shortcut = weight.countShortcut(segment, nullptr);
@@ -2812,10 +2831,12 @@ public:
         int64_t span = bulkContext.expectedConsumption.span;
         Production producer = cheapestProducer(windowReach(span), span);
         if (producer.arm == ScorerArm::POINTS || producer.arm == ScorerArm::POSTINGS
-            || producer.arm == ScorerArm::ZONE_MAP) {
+            || producer.arm == ScorerArm::ZONE_MAP
+            || (producer.arm == ScorerArm::SCAN && scansInBulk(use, bulkContext))) {
           auto* state = planPool.make<BulkState>(this,
               producer.arm == ScorerArm::POINTS ? BulkState::Arm::POINTS
                   : producer.arm == ScorerArm::POSTINGS ? BulkState::Arm::POSTINGS
+                  : producer.arm == ScorerArm::SCAN ? BulkState::Arm::SCAN
                   : BulkState::Arm::ZONE_MAP,
               use);
           state->eager = bulkContext.expectedConsumption.span >= segment.maxDoc();
@@ -2847,6 +2868,11 @@ public:
             *static_cast<const BulkState*>(plan.buildState);
         if (state.arm == BulkState::Arm::ZONE_MAP) {
           return zoneBulkScorer(targetPool, state.eager);
+        }
+        if (state.arm == BulkState::Arm::SCAN) {
+          return targetPool.make<PredicateBulkScorer>(targetPool,
+              buildScorer(targetPool, ScorerArm::SCAN, false, segment.maxDoc()),
+              segment.maxDoc(), weight.constantScore);
         }
         if (state.arm == BulkState::Arm::POSTINGS) {
           skipCount(SkipStats::numericPredicatePostingsArms);
