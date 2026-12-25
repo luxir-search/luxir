@@ -34,11 +34,14 @@ using namespace luxir::test;
 namespace {
 
 constexpr std::array<const char*, 3> MODES{"none", "range", "match"};
-constexpr std::array<const char*, 7> LEADS{"alone", "l1", "l10", "l100", "count", "l50", "l90"};
+constexpr std::array<const char*, 10> LEADS{
+  "alone", "l1", "l10", "l100", "count", "l50", "l90", "l01", "l05", "l2"};
 // The bare predicate answered from metadata or block plans, without windows.
 constexpr int COUNT = 4;
 // Other filters denser than most flags, which then lead the conjunction.
 constexpr int L50 = 5, L90 = 6;
+// Leads of 0.1%, 0.5% and 2%, around where checking candidates beats a fill.
+constexpr int L01 = 7, L05 = 8, L2 = 9;
 constexpr int64_t EPOCH_MS = 1'700'000'000'000;
 
 struct FieldSpec {
@@ -66,12 +69,12 @@ void shuffle(std::span<T> values, SplitMix64& rng) {
   }
 }
 
-const std::vector<uint8_t>& leadFlags() {
+const std::vector<uint16_t>& leadFlags() {
   static const auto flags = [] {
     // LUXIR_BENCH_LOG2_DOCS sizes the corpus beyond the caches.
     const char* log2 = std::getenv("LUXIR_BENCH_LOG2_DOCS");
     int32_t size = unit_tests ? 8192 : 1 << (log2 ? std::atoi(log2) : 20);
-    std::vector<uint8_t> result((size_t)size);
+    std::vector<uint16_t> result((size_t)size);
     std::vector<int32_t> order((size_t)size);
     std::iota(order.begin(), order.end(), 0);
     SplitMix64 rng(0x1ead);
@@ -80,9 +83,9 @@ const std::vector<uint8_t>& leadFlags() {
       int32_t count = lead == 3 ? std::min(size, 100) : size / (lead == 1 ? 100 : 10);
       for (int32_t i = 0; i < count; i++) result[(size_t)order[(size_t)i]] |= 1 << (lead - 1);
     }
-    for (int lead : {L50, L90}) {
+    for (auto [lead, perMille] : {std::pair{L50, 500}, {L90, 900}, {L01, 1}, {L05, 5}, {L2, 20}}) {
       for (auto& bits : result) {
-        if (rng.rint(100) < (lead == L50 ? 50 : 90)) bits |= 1 << (lead - 1);
+        if (rng.rint(1000) < perMille) bits |= 1 << (lead - 1);
       }
     }
     return result;
@@ -126,7 +129,7 @@ struct Corpus {
     }
     // Exercise a nonempty equality under both leads even on the small corpus.
     auto both = std::find_if(leadFlags().begin(), leadFlags().end(),
-        [](uint8_t flags) { return (flags & 3) == 3; });
+        [](uint16_t flags) { return (flags & 3) == 3; });
     if (both == leadFlags().end()) throw std::logic_error("numeric bench leads do not overlap");
     equality = spec.date ? values[(size_t)(both - leadFlags().begin())]
         : spec.negated ? 0 : 1;
@@ -392,6 +395,18 @@ void registerQuery(FieldSpec spec, int perMille, int lead, int mode, std::option
         FieldSpec spec{false, shuffled, density};
         for (int mode : {0, 2}) registerQuery(spec, 0, lead, mode, std::nullopt);
         for (Arm arm : {Arm::POSTINGS, Arm::ZONE_MAP}) registerQuery(spec, 0, lead, 2, arm);
+      }
+    }
+  }
+  // Sparse leads, under which a flag is either checked or filled.
+  for (int density : {100, 500, 900}) {
+    for (int run : {-1, 0, 300, 40}) {
+      for (int lead : {L01, L05, 1, L2, 2}) {
+        FieldSpec spec{false, run < 0, density, false, std::max(run, 0)};
+        bool swept = (run <= 0 || density == 500) && (lead == 1 || lead == 2);
+        if (swept) continue;
+        for (int mode : {0, 2}) registerQuery(spec, 0, lead, mode, std::nullopt);
+        for (Arm arm : {Arm::SPARSE_VERIFY, Arm::ZONE_MAP}) registerQuery(spec, 0, lead, 2, arm);
       }
     }
   }
