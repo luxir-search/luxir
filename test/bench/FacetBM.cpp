@@ -11,6 +11,7 @@
 #include <tbb/task_group.h>
 
 #include "bench/luxir_bench.h"
+#include "luxir/schema/ValCoerce.h"
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/search/ops/FacetOp.h"
 #include "luxir/server/JsonRequest.h"
@@ -1417,3 +1418,166 @@ static void BM_IntFacetCountMerge(benchmark::State& state) {
   state.counters["entries"] = (double)entries;
 }
 LUXIR_BENCHMARK(BM_IntFacetCountMerge)->Arg(75'000)->Unit(benchmark::kMillisecond);
+
+// Field facets over columns of two values, in one segment or ten ("seg10"): boolean flags by
+// density, order and index mode, a two-valued int whose values are far apart,
+// and ints of 10 and a million values. Domains are terms matching that percent
+// of the documents; "del" is no filter over a segment with 1% deleted.
+namespace {
+
+struct FlagField {
+  std::string name;
+  int permille = 0;       // true values per thousand; 0 for the int fields
+  bool clustered = false; // runs of 1000 documents
+  int64_t values = 2;
+  int64_t step = 1;
+};
+
+constexpr std::array<std::string_view, 3> FLAG_INDEXES{"none", "range", "match"};
+constexpr std::array<int, 5> FLAG_DOMAINS{1, 4, 10, 50, 90};
+
+const std::vector<FlagField>& flagFields() {
+  static const std::vector<FlagField> fields = [] {
+    std::vector<FlagField> result;
+    for (std::string_view index : FLAG_INDEXES) {
+      for (int permille : {10, 100, 500}) {
+        for (bool clustered : {false, true}) {
+          result.push_back({fmt::format("{}{}_{}", clustered ? "clustered" : "shuffled",
+                                        permille / 10, index), permille, clustered});
+        }
+      }
+      if (index != "range") {
+        result.push_back({fmt::format("apart_{}", index), 0, false, 2, 86'400'000});
+        result.push_back({fmt::format("int10_{}", index), 0, false, 10});
+      }
+    }
+    result.push_back({"wide_none", 0, false, 1'000'000});
+    return result;
+  }();
+  return fields;
+}
+
+void buildFlagFacetIndex(CollectionHelper& helper, int32_t docs, int32_t segments, bool deletes) {
+  helper.clear();
+  helper.getIndexWriter()->setMergeFactor(1000);
+  SchemaBuilder schema;
+  using Def = api::FieldDef;
+  for (const auto& field : flagFields()) {
+    auto& def = schema.field(field.name);
+    def.type = field.permille ? Def::FieldClass::BOOLEAN : Def::FieldClass::INT;
+    def.index = field.name.ends_with("_range") ? Def::IndexMode::RANGE
+        : field.name.ends_with("_match") ? Def::IndexMode::MATCH : Def::IndexMode::NONE;
+    def.multi = Def::MultiMode::SINGLE;
+    def.column = true;
+  }
+  schema.set(helper.collection());
+  auto writer = helper.getIndexWriter();
+  SplitMix64 rng(0xf1a6);
+  std::vector<bool> run(flagFields().size());
+  std::string text;
+  std::vector<std::string> deleted;
+  for (int32_t segment = 0, doc = 0; segment < segments; segment++) {
+    auto& inverter = writer->obtainInverter();
+    auto& id = inverter.getIndexHandler("id");
+    auto& body = inverter.getIndexHandler("body_w");
+    std::vector<Inverter::InputHandler*> handlers;
+    for (const auto& field : flagFields()) handlers.push_back(&inverter.getIndexHandler(field.name));
+    for (; doc < docs / segments * (segment + 1); doc++) {
+      inverter.startDoc();
+      std::string key = std::to_string(doc);
+      if (deletes && doc % 100 == 7) deleted.push_back(key);
+      id.index(inverter, key);
+      text = "all";
+      for (int percent : FLAG_DOMAINS) {
+        if (rng.rint(100) < percent) text += fmt::format(" d{}", percent);
+      }
+      body.index(inverter, text);
+      for (size_t f = 0; f < handlers.size(); f++) {
+        const auto& field = flagFields()[f];
+        if (field.permille == 0) {
+          handlers[f]->index(inverter, (int64_t)rng.rint(field.values) * field.step);
+          continue;
+        }
+        if (!field.clustered || doc % 1000 == 0) run[f] = rng.rint(1000) < field.permille;
+        handlers[f]->index(inverter, coerce::scalarVal((bool)run[f]));
+      }
+      inverter.finishDoc();
+    }
+    writer->releaseInverter(inverter, true);
+    helper.commit();
+  }
+  if (deletes) {
+    ASSERT_TRUE(helper.deleteByIds(std::span<const std::string>(deleted), UpdateMessage::COMMIT).success);
+  }
+}
+
+// domain: percent, 0 for none. sum: sum(field) instead of its facet.
+void flagFacetBench(benchmark::State& state, std::string field, int domain, int32_t segments,
+                    bool deletes, FieldFacetStrategy strategy, bool sum) {
+  luxir::test::TestReadScope reads;
+  int32_t docs = unit_tests ? 5000 : 1'000'000;
+  std::string collection = fmt::format("facet_flag{}{}_bm", segments, deletes ? "_del" : "");
+  CollectionHelper helper(collection);
+  std::vector<int32_t> shape((size_t)segments, docs / segments);
+  if (!helper.indexMatchesShape(shape)) buildFlagFacetIndex(helper, docs, segments, deletes);
+  SearchOverridesGuard guard(forcedFieldFacetStrategy);
+  forcedFieldFacetStrategy = strategy;
+  int64_t fingerprint = -1;
+  for (auto _ : state) {
+    auto req = localReq(helper.getSearchEngine());
+    req->collection(collection);
+    int64_t current = 0;
+    if (domain == 0 && !sum) {
+      req->facet("f", field).limit(10);
+    } else {
+      auto& top = req->topDocs("q").limit(0);
+      if (domain == 0) top.allQuery();
+      else top.matchQuery("body_w", fmt::format("d{}", domain));
+      if (sum) top.sum("f", field);
+      else top.facet("f", field).limit(10);
+    }
+    req->execute(false);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    const auto& ops = domain == 0 && !sum ? req->responses[0]->proto.ops : req->docList("q")->ops;
+    if (sum) current = std::get<int64_t>(ops.at("f")->kind);
+    else for (auto count : ops.at("f")->facetResult()->counts) current = current * 31 + count;
+    benchmark::DoNotOptimize(current);
+    if (fingerprint != -1) { ASSERT_EQ(fingerprint, current); }
+    fingerprint = current;
+  }
+  state.counters["fp"] = (double)fingerprint;
+}
+
+[[maybe_unused]] bool flagFacetsRegistered = [] {
+  auto add = [](const std::string& field, int domain, bool deletes, FieldFacetStrategy strategy,
+                std::string_view suffix, bool sum = false, int32_t segments = 1) {
+    std::string where = deletes ? "del" : domain == 0 ? "all" : fmt::format("d{}", domain);
+    std::string name = fmt::format("BM_FlagFacet/{}/{}{}{}", field, where, sum ? "/sum" : "",
+                                   segments > 1 ? fmt::format("/seg{}", segments) : suffix);
+    benchmark::RegisterBenchmark(name.c_str(), [=](benchmark::State& state) {
+      flagFacetBench(state, field, domain, segments, deletes, strategy, sum);
+    })->UseRealTime()->Unit(benchmark::kMicrosecond);
+  };
+  for (const auto& field : flagFields()) {
+    for (int domain : {0, 1, 4, 10, 50, 90}) add(field.name, domain, false, FieldFacetStrategy::AUTO, "");
+    add(field.name, 0, true, FieldFacetStrategy::AUTO, "");
+    if (field.permille == 100 || field.permille == 0) {
+      for (int domain : {0, 10}) add(field.name, domain, false, FieldFacetStrategy::AUTO, "", false, 10);
+    }
+    if (field.name.starts_with("shuffled") && field.name.ends_with("_none")) {
+      for (int domain : {10, 50}) add(field.name, domain, false, FieldFacetStrategy::AUTO, "", true);
+    }
+    if (!field.name.ends_with("_match") || field.clustered) continue;
+    for (int domain : {0, 10, 50, 90}) {
+      add(field.name, domain, false, FieldFacetStrategy::COLUMN_DOMAIN, "/column");
+      add(field.name, domain, false, FieldFacetStrategy::COLUMN_COMPLEMENT, "/complement");
+      add(field.name, domain, false, FieldFacetStrategy::TERM_DRIVEN, "/term");
+    }
+    add(field.name, 0, true, FieldFacetStrategy::COLUMN_DOMAIN, "/column");
+    add(field.name, 0, true, FieldFacetStrategy::COLUMN_COMPLEMENT, "/complement");
+    add(field.name, 0, true, FieldFacetStrategy::TERM_DRIVEN, "/term");
+  }
+  return true;
+}();
+
+} // namespace
