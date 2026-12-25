@@ -2221,7 +2221,10 @@ public:
 
       // Advance a flag column into one window of a conjunction.
       double flagProbePrice() const {
-        if (reader.docsReader().allRows()) return FLAG_PROBE_POINTS;
+        if (reader.docsReader().allRows()) {
+          // Next to nothing where a leaf holds one value.
+          return FLAG_PROBE_POINTS * (column().possibleDocs - column().insideDocs) / segment.maxDoc();
+        }
         double windows = std::max(1.0, (double)segment.maxDoc() / ZoneMapScorer::ITER_WINDOW_SIZE);
         return SPARSE_FLAG_PROBE_POINTS + column().inside / windows;
       }

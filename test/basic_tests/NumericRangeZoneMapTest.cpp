@@ -1271,11 +1271,12 @@ TEST_F(NumericRangeZoneMapTest, flagColumnsFillBlocksAndEstimateTheirYield) {
   TestIndex index;
   Inverter& inverter = index.getInverter();
   SplitMix64 rng(0xb001);
-  // The third has a value in nine documents of ten.
-  constexpr std::array<std::string_view, 3> FLAGS = {"half_i", "rare_i", "gaps_i"};
-  std::array<int64_t, 3> trues = {}, valued = {};
+  // The third has a value in nine documents of ten; the last one's blocks are constant.
+  constexpr std::array<std::string_view, 4> FLAGS = {"half_i", "rare_i", "gaps_i", "runs_i"};
+  std::array<int64_t, 4> trues = {}, valued = {};
   for (int32_t doc = 0; doc < N; doc++) {
-    std::array<bool, 3> flag = {rng.rint(2) != 0, rng.rint(500) == 0, rng.rint(2) != 0};
+    std::array<bool, 4> flag = {rng.rint(2) != 0, rng.rint(500) == 0, rng.rint(2) != 0,
+                                doc / IntColReader::BLOCK_SIZE % 2 != 0};
     inverter.startDoc();
     for (size_t f = 0; f < FLAGS.size(); f++) {
       if (f == 2 && doc % 10 == 0) continue;
@@ -1303,9 +1304,10 @@ TEST_F(NumericRangeZoneMapTest, flagColumnsFillBlocksAndEstimateTheirYield) {
     }
   }
   // A window conjunction fills each window twice, so a sparse lead verifies.
-  // Documents without a value make the fill dearer.
+  // Documents without a value make the fill dearer, and constant blocks cheaper.
   for (auto [name, lead, fills] : {std::tuple{"half_i", N / 200, false}, {"half_i", N / 50, true},
-                                   {"gaps_i", N / 50, false}, {"gaps_i", N / 10, true}}) {
+                                   {"gaps_i", N / 50, false}, {"gaps_i", N / 10, true},
+                                   {"runs_i", N / 200, true}}) {
     SCOPED_TRACE(::testing::Message() << name << " lead " << lead);
     MemPool pool;
     Query::Context context(pool, *index.reader);
