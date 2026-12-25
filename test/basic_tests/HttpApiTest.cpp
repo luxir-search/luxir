@@ -1065,8 +1065,8 @@ TEST_F(HttpApiTest, searchNamedQueries) {
   ASSERT_EQ(200, update.result_int()) << update.body();
   auto search = [&](const std::string& extra) {
     auto res = httpRequest(port(), http::verb::post, "/collections/main/_search",
-        R"({"query":{"boolean":{"required":[{"match":{"title_w":"named"},"_name":"base"}],)"
-        R"("optional":[{"match":{"title_w":"red"},"_name":"red","boost":2}]}},)"
+        R"({"max_parallel":1,"query":{"boolean":{"required":[{"match":{"title_w":"named"},"_name":"base"}],)"
+        R"("optional":[{"match":{"title_w":"red"},"_name":"r\u0065d","boost":2}]}},)"
         R"("sort":"id asc","fields":["id"],"matched_queries":)" + extra + "}");
     EXPECT_EQ(200, res.result_int()) << res.body();
     return res.body();

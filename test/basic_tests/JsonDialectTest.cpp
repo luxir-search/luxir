@@ -600,6 +600,22 @@ TEST(JsonDialect, OpDomainUsesStrictKeysAndBareFilterQueries) {
   EXPECT_NE(std::string::npos, error.find("unknown")) << error;
 }
 
+TEST(JsonDialect, OptionalStringsOutliveJsonInput) {
+  std::pmr::monotonic_buffer_resource mr;
+  P::Query q;
+  std::string json = R"({"name":"red","fuzzy":{"field":"color","term":"red","fuzziness":"\u0041UTO"}})";
+  ASSERT_TRUE(P::read_json(q, json, mr));
+  // The HTTP body can be reused before the search runs. Cover both the
+  // hand-written Query reader and the generated FuzzyQuery reader.
+  std::memset(json.data(), 'Z', json.size());
+  EXPECT_EQ("red", q.name);
+  EXPECT_EQ("AUTO", std::get<P::FuzzyQuery>(q.kind).fuzziness);
+
+  P::Query unnamed;
+  ASSERT_TRUE(P::read_json(unnamed, R"({"all":true,"name":null})", mr));
+  EXPECT_FALSE(unnamed.name);
+}
+
 TEST(JsonDialect, QueryBoostSiblingSugarAndArm) {
   std::pmr::monotonic_buffer_resource mr;
   P::Query flat;
