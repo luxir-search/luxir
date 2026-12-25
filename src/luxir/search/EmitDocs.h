@@ -317,7 +317,7 @@ inline void loadStrColForSegment(SearchRequest& req, IndexReader& reader, const 
   if (!info) return;
   auto& postings = reader.segments()[docs[rows.front()].segment()].postingsReader();
   auto* column = info->ordColumn();
-  if (column && info->endValueRanks()) [[unlikely]] {
+  if (column && info->endValueRanks() && fieldType.multiValued()) [[unlikely]] {
     retrieval::loadMappedOrdinalArrays(req, postings, *info, rows, docs, multiple, mr, output);
     return;
   }

@@ -83,7 +83,7 @@ struct GeoPointSource {
   // The point of the iterator's document when it holds exactly one: the
   // iterator's current value, with no access by rank.
   [[gnu::always_inline]] static std::pair<PointTraits::Scalar, PointTraits::Scalar> docPoint(auto& iter) {
-    return unpack(iter.value());
+    return unpack(iter.template value<false>());
   }
 };
 

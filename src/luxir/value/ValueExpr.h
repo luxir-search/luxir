@@ -176,7 +176,7 @@ struct BoundStringColumn {
   // cursor.seek(docid) found it.
   int32_t storedOrd(int32_t docid, int64_t rank) {
     assert(ords != nullptr && rank >= cursor.begin() && rank < cursor.end());
-    int64_t index = !ords->multiValued() && ords->docIdIndexed() ? docid : rank;
+    int64_t index = ords->docIdIndexed() ? docid : rank;
     return ordValues->valueAt(index);
   }
 };
@@ -285,6 +285,7 @@ public:
   std::string_view firstUnboundedNode() const;
 
   ValueResult evalColumn(uint32_t node, int32_t docid, float score);
+  bool readColumnSequential(uint32_t node, int32_t docid, int64_t& raw);
   // Whether scalar column node `node` has a value for docid, not decoding
   // it (a node without a value mapping).
   bool columnHasValue(uint32_t node, int32_t docid);
@@ -298,7 +299,6 @@ private:
   void seekColumn(uint32_t index, int32_t docid);
   ValueResult evalColumnSequential(uint32_t node, int32_t docid,
                                    float score);
-  bool readColumnSequential(uint32_t node, int32_t docid, int64_t& raw);
   void evalColumnBatch(uint32_t node, std::span<const int32_t> docids,
                        std::span<ValueResult> results);
   void propagateBounds(const ValueBounds& scoreBounds);

@@ -961,7 +961,7 @@ TEST_P(FieldPartsTest, IndexAndColumnSlices) {
   EXPECT_FALSE(ordInfo.bytesColumn());
   OrdColReader currentOrds(postings, ordInfo);
   for (int32_t doc = 0; doc < NUM_DOCS; ++doc) {
-    EXPECT_EQ(doc % 2 + 1, currentOrds.firstOrdAt(doc));
+    EXPECT_EQ(doc % 2 + 1, currentOrds.ordAt(doc));
   }
 
   auto& bytesInfo = *postings.fieldInfo("bytes");

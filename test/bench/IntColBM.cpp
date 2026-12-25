@@ -81,7 +81,7 @@ static void BM_IntCol(benchmark::State& state, int32_t nDocs, int32_t docDelta, 
     IterType it(intColReader);
     if (skip==1) {
       while (it.next() != IntColReader::ENDDOC) {
-        ret += it.value();
+        ret += it.template value<false>();
         count++;
       }
     } else {
@@ -92,7 +92,7 @@ static void BM_IntCol(benchmark::State& state, int32_t nDocs, int32_t docDelta, 
         if (doc == IntColReader::ENDDOC) {
           break;
         }
-        ret += it.value();
+        ret += it.template value<false>();
         count++;
       }
     }

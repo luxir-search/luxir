@@ -2493,7 +2493,6 @@ ValueResult BoundValueProgram::evalConstant(uint32_t index, int32_t docid, float
 }
 
 inline LUXIR_INLINE void BoundValueProgram::seekColumn(uint32_t index, int32_t docid) {
-  const ValueNode& node = program.nodes[index];
   BoundValueNode& bound = nodes[index];
   if (bound.cachedDoc != docid) {
     if (!bound.iterator || bound.iterator->docId() > docid) {
@@ -2505,7 +2504,7 @@ inline LUXIR_INLINE void BoundValueProgram::seekColumn(uint32_t index, int32_t d
     bound.cachedDoc = docid;
     bound.cachedPresent = found == docid;
     if (bound.cachedPresent) {
-      if (node.columnMultiValued && bound.column->multiValued()) {
+      if (bound.column->multiValued()) {
         auto range = bound.column->getStartEndValueRank(bound.iterator->rank());
         bound.valueStart = range.first;
         bound.valueEnd = range.second;
@@ -2538,8 +2537,7 @@ ValueResult BoundValueProgram::evalColumn(uint32_t index, int32_t docid, float s
     return ValueResult::arrayValue(node.type, index, docid, score,
                                    bound.valueEnd - bound.valueStart);
   }
-  return decodeScalarColumnValue(
-      node, bound.iterator->values().valueAt(bound.valueStart));
+  return decodeScalarColumnValue(node, bound.iterator->values().valueAt(bound.valueStart));
 }
 
 bool BoundValueProgram::columnHasValue(uint32_t index, int32_t docid) {
@@ -2595,10 +2593,9 @@ ValueResult BoundValueProgram::evalColumnSequential(
   return decodeScalarColumnValue(node, raw);
 }
 
-bool BoundValueProgram::readColumnSequential(
-    uint32_t index, int32_t docid, int64_t& raw) {
-  BoundValueNode& bound = nodes[index];
-  if (!bound.column) return false;
+template <bool Ranked>
+static inline LUXIR_INLINE bool readBoundColumn(BoundValueNode& bound, int32_t docid, int64_t& raw) {
+  assert(bound.column);
   if (docid < bound.bulkLastDoc) {
     bound.bulkIterator.reset();
     bound.bulkIterator.emplace(*bound.column);
@@ -2607,8 +2604,15 @@ bool BoundValueProgram::readColumnSequential(
   int32_t found = bound.bulkIterator->docId();
   if (found < docid) found = bound.bulkIterator->advance(docid);
   if (found != docid) return false;
-  raw = bound.bulkIterator->values().valueAt(bound.bulkIterator->rank());
+  raw = bound.bulkIterator->value<Ranked>();
   return true;
+}
+
+bool BoundValueProgram::readColumnSequential(uint32_t index, int32_t docid, int64_t& raw) {
+  auto& bound = nodes[index];
+  if (!bound.column) return false;
+  return bound.column->multiValued() ? readBoundColumn<true>(bound, docid, raw)
+                                    : readBoundColumn<false>(bound, docid, raw);
 }
 
 ValueResult BoundValueProgram::evalSingleValue(uint32_t index, int32_t docid,
@@ -2676,9 +2680,21 @@ bool BoundValueProgram::evalSequentialDouble(int32_t docid, double& value) {
 void BoundValueProgram::evalColumnBatch(
     uint32_t index, std::span<const int32_t> docids,
     std::span<ValueResult> results) {
-  for (size_t i = 0; i < docids.size(); i++) {
-    results[i] = evalColumnSequential(index, docids[i], 0.0f);
+  const auto& node = program.nodes[index];
+  auto& bound = nodes[index];
+  if (!bound.column) {
+    std::ranges::fill(results, ValueResult::missing(node.type));
+    return;
   }
+  auto run = [&]<bool Ranked>() {
+    for (size_t i = 0; i < docids.size(); i++) {
+      int64_t raw;
+      results[i] = readBoundColumn<Ranked>(bound, docids[i], raw)
+          ? decodeScalarColumnValue(node, raw) : ValueResult::missing(node.type);
+    }
+  };
+  if (bound.column->multiValued()) run.template operator()<true>();
+  else run.template operator()<false>();
 }
 
 void BoundValueProgram::evalScalarBatch(
@@ -2689,18 +2705,32 @@ void BoundValueProgram::evalScalarBatch(
   }
   const ValueNode& root = program.root();
   if (root.kind == ValueNodeKind::COLUMN && !valueArray(root.type)) {
-    if (root.type == ValueType::DOUBLE) {
+    auto& bound = nodes[program.rootNode];
+    if (!bound.column) {
+      std::ranges::fill(results, ScalarValueResult{});
+      return;
+    }
+    auto scan = [&]<bool Ranked>(auto&& convert) {
       for (size_t i = 0; i < docids.size(); i++) {
-        double value;
-        results[i] = evalSequentialDouble(docids[i], value)
-            ? ScalarValueResult::floating(value) : ScalarValueResult{};
+        int64_t raw;
+        results[i] = readBoundColumn<Ranked>(bound, docids[i], raw) ? convert(raw) : ScalarValueResult{};
+      }
+    };
+    auto visit = [&](auto&& convert) {
+      if (bound.column->multiValued()) scan.template operator()<true>(convert);
+      else scan.template operator()<false>(convert);
+    };
+    if (root.type == ValueType::DOUBLE) {
+      auto result = [](double value) {
+        return std::isnan(value) ? ScalarValueResult{} : ScalarValueResult::floating(value);
+      };
+      if (root.columnType == FieldType::FLOAT) {
+        visit([&](int64_t raw) { return result((double)sortableInt32ToFloat((int32_t)raw)); });
+      } else {
+        visit([&](int64_t raw) { return result(sortableInt64ToDouble(raw)); });
       }
     } else {
-      for (size_t i = 0; i < docids.size(); i++) {
-        int64_t value;
-        results[i] = evalSequentialInt64(docids[i], value)
-            ? ScalarValueResult::integer(value) : ScalarValueResult{};
-      }
+      visit([](int64_t raw) { return ScalarValueResult::integer(raw); });
     }
     return;
   }

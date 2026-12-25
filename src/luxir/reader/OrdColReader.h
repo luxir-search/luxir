@@ -369,42 +369,41 @@ public:
     return endValueRanks.valuesAt(docRank);
   }
 
+  int64_t startValueRank(int32_t docRank) const {
+    assert(endValueRanks);
+    return docRank == 0 ? 0 : endValueRanks.valueAt(docRank - 1);
+  }
+
+  template <bool Ranked>
   int32_t ordAt(int32_t doc) const {
-    assert(doc >= 0 && doc < maxDoc);
-    assert(!multiValued());
-    uint32_t ord;
-    if (indexing == field_parts::OrdIndexing::DOC_ID) {
-      ord = valueAt(doc);
-    } else if (docs.allRows()) {
-      ord = valueAt(doc);
+    assert(doc >= 0 && doc < maxDoc && multiValued() == Ranked);
+    if constexpr (Ranked) {
+      int32_t rank = docs.allRows() ? doc : docs.rankOf(doc);
+      return rank < 0 ? 0 : (int32_t)valueAt(startValueRank(rank));
     } else {
-      int32_t rank = docs.rankOf(doc);
-      if (rank < 0) return 0;
-      ord = valueAt(rank);
+      uint32_t ord;
+      if (indexing == field_parts::OrdIndexing::DOC_ID) {
+        ord = valueAt(doc);
+      } else if (docs.allRows()) {
+        ord = valueAt(doc);
+      } else {
+        int32_t rank = docs.rankOf(doc);
+        if (rank < 0) return 0;
+        ord = valueAt(rank);
+      }
+      return (int32_t)ord;
     }
-    return (int32_t)ord;
+  }
+
+  // First stored ordinal: the minimum for single-valued and set columns.
+  int32_t ordAt(int32_t doc) const {
+    return multiValued() ? ordAt<true>(doc) : ordAt<false>(doc);
   }
 
   // Minimum term ordinal, independent of the stored sequence order.
   int32_t minOrdAt(int32_t doc) const {
     if (multiValued() && array) return selectedArrayOrdAt(doc, false);
-    return firstOrdAt(doc);
-  }
-
-  // First stored ordinal: the minimum for single-valued and set columns.
-  int32_t firstOrdAt(int32_t doc) const {
-    if (!multiValued()) return ordAt(doc);
-    assert(doc >= 0 && doc < maxDoc);
-    assert(indexing == field_parts::OrdIndexing::RANK);
-
-    int32_t docRank = doc;
-    if (!docs.allRows()) {
-      docRank = docs.rankOf(doc);
-      if (docRank < 0) return 0;
-    }
-    auto [start, end] = getStartEndValueRank(docRank);
-    assert(start < end);
-    return (int32_t)valueAt(start);
+    return ordAt(doc);
   }
 
   // Single values by index, in any order. A RUNS column reads through a
@@ -424,7 +423,7 @@ public:
 
     // ordAt(doc) for a single-valued column.
     LUXIR_INLINE int32_t ordAt(int32_t doc) {
-      if (!cursor || !col.docIdIndexed()) return col.ordAt(doc);
+      if (!cursor || !col.docIdIndexed()) return col.ordAt<false>(doc);
       assert(doc >= 0 && doc < col.maxDoc);
       return valueAt(doc);
     }
@@ -619,10 +618,15 @@ public:
     int32_t rank() const noexcept { return docRank; }
     BulkOrds& values() noexcept { return values_; }
 
+    template <bool Ranked>
+    LUXIR_INLINE int32_t value() {
+      assert(col.multiValued() == Ranked);
+      if constexpr (Ranked) return values_.valueAt(col.startValueRank(docRank));
+      else return values_.valueAt(col.docIdIndexed() ? doc : docRank);
+    }
+
     int32_t value() {
-      assert(!col.multiValued());
-      int64_t index = col.indexing == field_parts::OrdIndexing::DOC_ID ? doc : docRank;
-      return values_.valueAt(index);
+      return col.multiValued() ? value<true>() : value<false>();
     }
 
     int32_t advance(int32_t target) {
@@ -656,7 +660,6 @@ public:
                               std::ranges::input_range auto&& sortedIds,
                               auto&& callback) {
     OrdColReader reader(postingsReader, fieldInfo);
-    assert(!reader.multiValued());
     auto visit = [&](auto&& valueAt) {
       size_t inputIndex = 0;
       for (int32_t doc : sortedIds) {
@@ -665,6 +668,14 @@ public:
         inputIndex++;
       }
     };
+    if (reader.multiValued()) {
+      Iterator iter(reader);
+      visit([&](int32_t doc) {
+        if (iter.docId() < doc) iter.advance(doc);
+        return iter.docId() == doc ? iter.value<true>() : 0;
+      });
+      return;
+    }
     if constexpr (BulkPredicted && std::ranges::random_access_range<decltype(sortedIds)> &&
                   std::ranges::sized_range<decltype(sortedIds)>) {
       auto size = std::ranges::size(sortedIds);
@@ -683,7 +694,7 @@ public:
       visit([&](int32_t doc) { return ords.ordAt(doc); });
       return;
     }
-    visit([&](int32_t doc) { return reader.ordAt(doc); });
+    visit([&](int32_t doc) { return reader.ordAt<false>(doc); });
   }
 
 

@@ -3376,7 +3376,7 @@ TEST_F(TermScorerTest, nonTextTermScoresIgnoreSegmentOrdinals) {
     auto& segment = segments[(size_t)seg];
     const auto& columnInfo = *segment.postingsReader().fieldInfo("value_s");
     OrdColReader column(segment.postingsReader(), columnInfo);
-    int64_t ord = column.firstOrdAt(seg);
+    int64_t ord = column.ordAt(seg);
     if (seg > 0) {
       EXPECT_NE(ord, previousOrd);
     }

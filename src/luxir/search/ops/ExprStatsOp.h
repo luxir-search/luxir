@@ -95,7 +95,7 @@ class ExprStatsOp : public SearchOp {
       auto* field = infos.at((size_t)segment.ord);
       if (!field) return nullptr;
       const auto& info = *field;
-      if (info.docsWithField != segment.maxDoc()) return nullptr;
+      if (info.docsWithField != segment.maxDoc() || info.endValueRanks()) return nullptr;
     }
     return producer.resolved.denseFacetState;
   }
@@ -442,7 +442,8 @@ public:
     const auto* number = info ? info->numberColumn() : nullptr;
     if (!number || !info->numValues) return true;
     if (reducer && !foldsColumnValues(producer, column, *info, domain)) return false;
-    if (domain && (info->docsWithField != segment.maxDoc() || info->endValueRanks())) return false;
+    if (info->endValueRanks() && (domain || !reducer)) return false;
+    if (domain && info->docsWithField != segment.maxDoc()) return false;
     if (sparseIntColWalk(domain) && !arrayCoversLeaf(domain, segment.maxDoc())) return false;
 
     size_t summarized = 0;
@@ -636,7 +637,12 @@ public:
         if (bound.mapping != nullptr) return;
         if (node == nullptr) node = &bound;
       }
-      if (!values.empty()) node = &bind(values.front());
+      if (!values.empty()) {
+        const auto& first = values.front();
+        node = &bind(first);
+        if (node->column && node->column->multiValued()
+            && !op.aggregate.producers[first.producer].input->nodes[first.node].columnMultiValued) return;
+      }
       for (const ColumnWalk::Reader& reader : values) done[reader.producer] = 1;
       for (const ColumnWalk::Reader& reader : counts) done[reader.producer] = 1;
 

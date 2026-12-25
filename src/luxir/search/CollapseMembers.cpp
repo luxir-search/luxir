@@ -108,7 +108,7 @@ void sortValues(const SortPlan* sort, IndexReader& reader, std::span<const segdo
             if (iter.advance(docids[k]) != docids[k]) continue;
             int64_t raw = column.multiValued()
                 ? column.selectedValue(iter.rank(), maximum, iter.values())
-                : iter.value();
+                : iter.value<false>();
             auto& v = value(k, i);
             if (type == FieldType::FLOAT) v.kind = sortableInt32ToFloat((int32_t)raw);
             else if (type == FieldType::DOUBLE) v.kind = sortableInt64ToDouble(raw);

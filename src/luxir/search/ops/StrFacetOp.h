@@ -2363,7 +2363,7 @@ public:
       if (childIterator.docId() < docid) childIterator.advance(docid);
       if (childIterator.docId() != docid) return false;
       if constexpr (!ChildMulti) {
-        int32_t storedOrd = childIterator.value();
+        int32_t storedOrd = childIterator.value<false>();
         if (storedOrd == 0) return false;
         visit(childMapping.globalOrd((int64_t)storedOrd - 1));
         return true;

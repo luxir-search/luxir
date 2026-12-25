@@ -1015,9 +1015,9 @@ public:
 // the comparators' hot paths depend on it folding into their callers.
 LUXIR_INLINE inline int32_t selectedSortOrd(const OrdColReader& reader, int32_t docid,
                                             bool pickMax) {
-  if (!reader.multiValued()) return reader.ordAt(docid);
+  if (!reader.multiValued()) return reader.ordAt<false>(docid);
   if (reader.multiArray()) return reader.selectedArrayOrdAt(docid, pickMax);
-  if (!pickMax) return reader.firstOrdAt(docid);
+  if (!pickMax) return reader.ordAt<true>(docid);
   const DocsReader& docs = reader.docsReader();
   int32_t docRank = docid;
   if (!docs.allRows()) {
