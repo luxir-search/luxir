@@ -136,11 +136,12 @@ public:
   // filtered list pays only for the kernels its selected rows need.
   enum ListKernels { LAZY = 0, ROW_KERNEL = 1, BLOCK_KERNEL = 2 };
 
-  // The block kernel takes query bits 1 to 4.
-  static bool blockQueryBits(int32_t queryBits) { return queryBits >= 1 && queryBits <= 4; }
+  static constexpr int32_t MAX_BLOCK_QUERY_BITS = 4;
+  static bool blockQueryBits(int32_t queryBits) { return queryBits >= 1 && queryBits <= MAX_BLOCK_QUERY_BITS; }
   // Whether scans of block lists use the block kernel: the planner and the
-  // scan both decide by this. True where AVX2 is the widest supported level;
-  // the AVX-512 row kernel has not been measured against the block kernel.
+  // scan both decide by this, and by default an overlay is built with blocks
+  // only where it holds. True where AVX2 is the widest supported level; the
+  // AVX-512 row kernel has not been measured against the block kernel.
   static bool blockKernel(int32_t queryBits);
   // A filtered block with at least this many selected rows is scored whole by
   // the block kernel; sparser blocks use the row kernel on the row codes. The

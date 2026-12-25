@@ -297,7 +297,8 @@ A scorer takes the widest level its CPU supports, except that codes of at most
 scorer packs its query planes for the chosen kernel and dispatches once per
 block of rows.
 
-1-bit overlays also store their lists in 32-row blocks
+1-bit overlays built where the block kernel runs (or with
+`--indexing.rabitq-blocks=always`) also store their lists in 32-row blocks
 (`VectorAuxMeta::LIST_ROWS_AND_BLOCKS`, `RaBitQBlockLayout`): per code byte,
 32 bytes holding the two 4-dimension nibbles of every row, then the rows'
 `or_minus_c`, `dp_multiplier` and a uint16 code popcount. With query bits 1-4

@@ -261,6 +261,7 @@ public:
     collection_ = node.getOrCreateCollection(id);
     getIndexWriter()->setMergeFactor(node.getConfig().index.merge_factor);
     getIndexWriter()->setAutomaticMerges(true);
+    getIndexWriter()->rabitqBlocks.reset();
     // Tests lay out segments one update message at a time (see LuxirTest.cpp).
     getIndexWriter()->parallelUpdateChunkDocs = 0;
   }
