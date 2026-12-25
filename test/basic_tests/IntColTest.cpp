@@ -393,6 +393,130 @@ TEST_F(IntColTest, linearRankBoundsProofs) {
   }
 }
 
+// Use the same fit and encoder, with full sorting and no cost bounds on
+// the dictionary or on any split of the patched frame.
+TEST_F(IntColTest, numericPlannerMatchesUnprunedCandidates) {
+  using Format = NumColumnFormat;
+  using Planner = NumBlockPlanner;
+  RAMDir dir;
+  auto encode = [&](const char* name, auto plan, auto& payload, auto values, auto& quotients) {
+    auto file = dir.createFile(name);
+    OutputStream out(file.get());
+    NumBlockCodec::write(out, 0, values, plan, quotients, &payload);
+    out.close();
+    dir.finishFile(*file);
+    auto in = dir.openFile(name);
+    OperationReadScope reads;
+    auto bytes = reads.scope.pin(ReadPart(*in, 0, in->size(), PartKind::CONTROL).whole());
+    return std::pair{plan.info, std::string(bytes.begin(), bytes.end())};
+  };
+  SplitMix64 rng(2824);
+  for (int trial = 0; trial < 240; ++trial) {
+    SCOPED_TRACE(trial);
+    int n = std::array{127, 128, 129, 255, 256, 257}[trial % 6];
+    int family = trial / 6 % 4;
+    int64_t gcd = std::array{1, 3, 64}[trial / 24 % 3];
+    int64_t edge = 1 + trial / 6 % 3;
+    std::vector<int64_t> values(n);
+    for (int i = 0; i < n; ++i) {
+      int64_t v;
+      switch (family) {
+      case 0: v = i + (int64_t)(rng() % (n / 2 + edge)); break;
+      case 1: v = std::array<int64_t, 4>{0, 1, 2, 14 + edge}[rng() % 4]; break;
+      default: v = 25 + (int64_t)(rng() % (13 + edge)); break;
+      }
+      values[i] = -101 + gcd * v;
+    }
+    if (family >= 2) {
+      values[n / 3] = -101;
+      values[n / 2] = -101 + gcd * (62 + edge);
+      if (family == 3) {
+        for (int i = 0; i < n / 8 + edge - 2; ++i) values[i] = -101;
+        std::shuffle(values.begin(), values.end(), std::mt19937(trial));
+      }
+    }
+    // These distributions rule out RUNS, and the integer domain rules out ALP.
+    ASSERT_GT(BlockRuns::countRuns(std::span<const int64_t>(values)) * Planner::RUNS_MIN_LENGTH, (uint32_t)n);
+    std::vector<uint64_t> q;
+    Planner::Payload actualPayload, referencePayload;
+    auto actual = Format::planBlock(values, q);
+    auto reference = actual;
+    std::span<const uint64_t> quotients(q);
+    auto fit = *LinearFit::evaluate(quotients, 0, 0, Format::SLOPE_SHIFT);
+    auto linear = LinearFit::planLinearFit(quotients, Format::SLOPE_SHIFT);
+    if (linear && linear->bits + Format::MIN_LINEAR_BITS_SAVED <= fit.bits) fit = *linear;
+    reference.fit = fit;
+    reference.bits = fit.bits;
+    reference.info.scaledSlope = fit.scaledSlope;
+    reference.info.baseBits = (uint64_t)reference.zone.min + reference.info.gcd * (uint64_t)fit.intercept;
+    EXPECT_EQ(reference.bits, actual.bits);
+    EXPECT_EQ(reference.info.scaledSlope, actual.info.scaledSlope);
+    EXPECT_EQ(reference.info.baseBits, actual.info.baseBits);
+
+    if (n >= (int)Planner::MIN_CODEC_BLOCK) {
+      auto sorted = values;
+      std::ranges::sort(sorted);
+      auto& dict = referencePayload.dict;
+      std::ranges::unique_copy(sorted, std::back_inserter(dict));
+      uint64_t forCost = (uint64_t)n * fit.bits;
+      uint64_t best = forCost;
+      auto wins = [&](uint64_t cost, uint64_t savings) {
+        return cost < best && cost + n * savings <= forCost;
+      };
+      int dictBits = std::bit_width(dict.size() - 1);
+      uint64_t dictCost = (uint64_t)n * dictBits + 64 * dict.size();
+      if (dict.size() >= 2 && dict.size() <= Planner::MAX_DICT_SIZE &&
+          wins(dictCost, Planner::DICT_MIN_SAVED_BITS)) {
+        best = dictCost;
+        reference.kind = NumBlockKind::DICT;
+        reference.bits = (uint8_t)dictBits;
+        reference.info = {0, 0, dict.size(), 0};
+      }
+      auto step = actual.info.gcd;
+      int64_t lo = 0, hi = 0;
+      for (int patches = 1; patches <= std::min(n / 8, (int)Planner::MAX_PATCHES); ++patches) {
+        for (int left = 0; left <= patches; ++left) {
+          int64_t a = sorted[left], b = sorted[n - 1 - patches + left];
+          int bits = std::bit_width(((uint64_t)b - (uint64_t)a) / step);
+          uint64_t cost = (uint64_t)n * bits + patches * Planner::EXCEPTION_BITS;
+          if (!wins(cost, Planner::PATCHED_MIN_SAVED_BITS)) continue;
+          best = cost;
+          lo = a;
+          hi = b;
+          reference.kind = NumBlockKind::FOR_PATCHED;
+          reference.bits = (uint8_t)bits;
+        }
+      }
+      for (int i = 0; i < n; ++i) {
+        auto v = values[i];
+        if (reference.kind == NumBlockKind::DICT) {
+          referencePayload.slots.push_back(std::ranges::lower_bound(dict, v) - dict.begin());
+        } else if (reference.kind == NumBlockKind::FOR_PATCHED) {
+          bool exception = v < lo || v > hi;
+          referencePayload.slots.push_back(exception ? 0 : ((uint64_t)v - (uint64_t)lo) / step);
+          if (exception) {
+            referencePayload.positions.push_back((uint16_t)i);
+            referencePayload.exceptions.push_back(v);
+          }
+        }
+      }
+      if (reference.kind == NumBlockKind::FOR_PATCHED) {
+        reference.info = {0, (uint64_t)lo, step, (int64_t)referencePayload.positions.size()};
+      }
+    }
+    Planner::plan(values, actual, Format::ValueDomain::INT, actualPayload);
+    auto [got, bytes] = encode("actual", actual, actualPayload, std::span(values), q);
+    auto [want, expected] = encode("reference", reference, referencePayload, std::span(values), q);
+    EXPECT_EQ(want.offsetAndBits, got.offsetAndBits);
+    EXPECT_EQ(want.baseBits, got.baseBits);
+    EXPECT_EQ(want.gcd, got.gcd);
+    EXPECT_EQ(want.scaledSlope, got.scaledSlope);
+    EXPECT_TRUE(bytes == expected);
+    dir.deleteFile("actual");
+    dir.deleteFile("reference");
+  }
+}
+
 TEST_F(IntColTest, residualBoundsProofs) {
   constexpr int64_t MIN = std::numeric_limits<int64_t>::min();
   constexpr int64_t MAX = std::numeric_limits<int64_t>::max();
