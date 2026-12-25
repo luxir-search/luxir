@@ -11411,6 +11411,33 @@ class BooleanQuery::Weight final : public Query::Weight {
       std::unreachable();
     }
 
+    [[gnu::noinline]] BulkPlan planCanonicalScoredWindows(
+        BulkUse use, const BulkScorerContext& bulkContext) {
+      if (use != BulkUse::SCORED_WINDOWS || mandatoryShapeSuppliers.size() < 2
+          || !optionalSources.empty() || !prohibitedSources.empty()
+          || !filterSuppliers.empty()) return noBulkPlan();
+      auto childContext = bulkContext;
+      childContext.requireCanonicalWindowScores = false;
+      auto plan = planBulk(use, childContext);
+      if (plan.available != BulkAnswer::YES) return plan;
+      const auto& state = *static_cast<const BooleanBulkBuildState*>(plan.buildState);
+      if (state.kind != BooleanBulkBuildState::Kind::CONJUNCTION) return noBulkPlan();
+      const auto& conjunction = static_cast<const ConjunctionPlan&>(state);
+      // Direct positive term scores have the same block and point values.
+      // With at most two addends, lead order cannot change the rounded sum.
+      size_t scoring = 0;
+      for (const PlannedEntry& entry : conjunction.entries) {
+        if (!entry.scoring) continue;
+        if (++scoring > 2
+            || entry.plan->shape().directKind != Query::DirectScorerKind::TERM
+            || entry.supplier->planBulk(use, bulkContext).windowScores != WindowScores::EXACT_NONNEGATIVE) {
+          return noBulkPlan();
+        }
+      }
+      if (scoring != 0) plan.windowScores = WindowScores::EXACT_NONNEGATIVE;
+      return plan;
+    }
+
     bool filteredDisjunctionDensityDecline() const {
       if (disableFilteredDisjunctionBatchForTests || allowsPruning
           || !mandatoryShapeSuppliers.empty() || optionalSources.size() < 2
@@ -12567,7 +12594,7 @@ class BooleanQuery::Weight final : public Query::Weight {
       auto* filter = targetPool.make<WindowFilter>(
           targetPool, scorers, plan.probe, plan.filterCost);
       BulkScorer* bulk = plan.bodySupplier->buildBulk(targetPool, plan.bodyPlan);
-      assert(bulk != nullptr);
+      if (bulk == nullptr) return nullptr;
       bool attached = bulk->attachWindowFilter(filter);
       assert(attached);
       return attached ? bulk : nullptr;
@@ -12696,6 +12723,9 @@ class BooleanQuery::Weight final : public Query::Weight {
     BulkPlan planBulk(
         BulkUse use, const BulkScorerContext& bulkContext) override {
       if (scorePolicy.kind != ScorePolicy::SUM) return noBulkPlan();
+      if (bulkContext.requireCanonicalWindowScores) {
+        return planCanonicalScoredWindows(use, bulkContext);
+      }
       if (bulkContext.requireExactRankingScores) {
         BulkPlan plan;
         if (bulkContext.requireLoneScore) {

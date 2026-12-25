@@ -281,7 +281,10 @@ public:
   int32_t columnWindowUpTo(int32_t doc);
   // Bounds of the program over the window columnWindowUpTo last computed.
   // Never throws: a proof of invalidity inside a window only makes it unbounded.
-  const ValueBounds& boundsForColumnWindow(const ValueBounds& scoreBounds);
+  const ValueBounds& boundsForColumnWindow(const ValueBounds& scoreBounds) {
+    return boundsForColumnWindow(program.rootNode, scoreBounds);
+  }
+  const ValueBounds& boundsForColumnWindow(uint32_t node, const ValueBounds& scoreBounds);
   std::string_view firstUnboundedNode() const;
 
   ValueResult evalColumn(uint32_t node, int32_t docid, float score);

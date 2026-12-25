@@ -856,22 +856,9 @@ public:
     return product;
   }
 
-  // The floor a child score must reach for its scaled score to reach `floor`.
-  // The scaled score is child * multiplier rounded to float, which reaches a
-  // floor from up to half an ulp below it. For a zero or subnormal floor that
-  // half ulp is an absolute 2^-150, which division by a multiplier under 1 can
-  // stretch past the one-ulp margin, so it is taken off the floor before
-  // dividing. The subtraction is exact in double for floors below 2^-97 and
-  // absorbed above that, where the one-ulp step down already covers the half
-  // ulp.
-  static float unscaleScoreFloor(float floor, float multiplier) {
-    assert(multiplier > 0.0f);
-    return multiplier == 1.0f
-        ? floor
-        : std::nextafter(
-              (float)(((double)floor - 0x1p-150) / (double)multiplier),
-              -std::numeric_limits<float>::infinity());
-  }
+  // The first float whose scaled score reaches the inclusive floor.
+  // The multiplier is finite and positive.
+  static float unscaleScoreFloor(float floor, double multiplier);
 
   /// The constant a uniform-scoring weight contributes: its boost product
   /// when scores are requested, 0 otherwise (built unscored means score 0
@@ -977,6 +964,9 @@ public:
       // With it: ask whether one clause makes the whole score. Then no pass
       // adds anything, which says nothing about what a parent would add.
       bool requireLoneScore = false;
+      // A score-transforming consumer needs canonical scores before it can
+      // use a window. Planners may use this to skip resolving other routes.
+      bool requireCanonicalWindowScores = false;
       // For COUNT_WINDOWS: a pass of its own ranks this many hits beside the
       // count. Without a plan one pass does both.
       int64_t hitsRankedApart = 0;
@@ -991,6 +981,8 @@ public:
     };
 
     enum class WindowFilterConsumption : uint8_t { NO, FILL, FILL_OR_PROBE };
+
+    enum class WindowScores : uint8_t { UNKNOWN, EXACT_NONNEGATIVE };
 
     struct BulkPlan {
       BulkAnswer available = BulkAnswer::NO;
@@ -1007,6 +999,9 @@ public:
       // For EXACT_CANDIDATE_SCORING, with no bulk: one scorer produces every
       // score, so a pruned ranking pass needs no rescoring of its survivors.
       BulkAnswer rankingScoresExact = BulkAnswer::NO;
+      // EXACT_NONNEGATIVE promises exhaustive pull bits and no negative
+      // scores, including when competitive pruning is enabled.
+      WindowScores windowScores = WindowScores::UNKNOWN;
 
       [[gnu::cold]] BulkAnswer supportsReposition() const noexcept {
         if (buildState == nullptr) return statelessReposition;

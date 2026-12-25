@@ -502,6 +502,56 @@ Query::Weight* RescoreQuery::createWeight(
       context, *this, flags, multiplier);
 }
 
+float Query::unscaleScoreFloor(float floor, double multiplier) {
+  assert(std::isfinite(multiplier) && multiplier > 0.0);
+  constexpr float infinity = std::numeric_limits<float>::infinity();
+  if (multiplier == 1.0 || floor == -infinity || std::isnan(floor)) return floor;
+
+  // Halfway between FLT_MAX and 2^128, where rounding starts to overflow.
+  constexpr double overflow = 0x1.ffffffp127;
+  float lower = std::nextafter(floor, -infinity);
+  double boundary = floor == infinity ? overflow
+      : lower == -infinity ? -overflow
+      : ((double)floor + lower) * 0.5;
+  float candidate = (float)(boundary / multiplier);
+  auto reaches = [=](float value) { return (float)((double)value * multiplier) >= floor; };
+  // Verify ties and overflow against the very same forward computation.
+  while (!reaches(candidate)) candidate = std::nextafter(candidate, infinity);
+  float previous = std::nextafter(candidate, -infinity);
+  while (previous != candidate && reaches(previous)) {
+    candidate = previous;
+    previous = std::nextafter(candidate, -infinity);
+  }
+  return candidate;
+}
+
+float RescoreQuery::Scorer::score() {
+  if (!cacheValid || cachedDoc != doc) {
+    float childScore = needsChildScore ? child->score() : 0.0f;
+    auto result = expression->evalPoint(doc, childScore);
+    cachedOutput = convertResult(result, multiplier, doc);
+    cachedDoc = doc;
+    cacheValid = true;
+  }
+  return cachedOutput;
+}
+
+void RescoreQuery::throwConversionError(ConversionError error, int32_t doc) {
+  switch (error) {
+    case ConversionError::MISSING:
+      throw RequestError(fmt::format(
+          "rescore expression is missing for matched segment doc {}; use def() "
+          "in the expression or exists() in the child query", doc));
+    case ConversionError::EXPRESSION_RANGE:
+      throw RequestError(fmt::format(
+          "rescore expression result is outside the finite float score range at segment doc {}", doc));
+    case ConversionError::OUTPUT_RANGE:
+      throw RequestError(fmt::format(
+          "rescore output is outside the finite float score range at segment doc {}", doc));
+  }
+  std::unreachable();
+}
+
 
 FilteredTermsEnum* TermInSetQuery::createFilteredEnum(MemPool& pool,
                                                       TermsEnum& te) {

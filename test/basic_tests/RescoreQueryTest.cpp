@@ -4,6 +4,7 @@
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <string>
 #include <string_view>
@@ -15,12 +16,14 @@
 #include "luxir/query/AllQuery.h"
 #include "luxir/query/ConstantScoreQuery.h"
 #include "luxir/query/ForcePrepareQuery.h"
+#include "luxir/query/MinScoreQuery.h"
 #include "luxir/query/ParseContext.h"
 #include "luxir/query/PhraseQuery.h"
 #include "luxir/query/ProtobufQueryParser.h"
 #include "luxir/query/RescoreQuery.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/search/Collector.h"
+#include "luxir/util/luxir_util.h"
 #include "luxir/value/ValueExprParser.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
@@ -113,6 +116,309 @@ TEST_F(RescoreQueryTest, nativeDecayPruningMatchesExhaustiveResults) {
     RescoreQuery query(&child, program);
     expectSameTopK(*reader, query, name);
   }
+}
+
+TEST_F(RescoreQueryTest, scoredWindowsResumeWithDeletes) {
+  using Use = Query::ExecutionUse;
+  CollectionHelper helper;
+  std::vector<Doc> docs;
+  for (int i = 0; i < 4800; i++) {
+    Doc doc = flatdoc("id", std::to_string(i),
+                      "body_w", i % 3 == 0 ? "alpha alpha beta" : "alpha beta beta",
+                      "v_i", 1 + i % 5);
+    if (i % 4 != 0) doc.push_back(flatdoc("m_is", vec_i(2, i % 7 + 1))[0]);
+    docs.push_back(std::move(doc));
+    if (i == 2399) {
+      ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+      docs.clear();
+    }
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.deleteById("12", UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto schema = helper.collection().getSchema();
+  google::protobuf::Arena arena;
+  TermQuery alpha("body_w", "alpha"), beta("body_w", "beta");
+  Query* terms[] = {&alpha, &beta};
+  BooleanQuery conjunction(terms, {}, {}, {});
+  for (Query* child : {static_cast<Query*>(&alpha), static_cast<Query*>(&conjunction)}) {
+    for (auto text : {"score * 3", "v_i * score", "score * (1 + def(max(m_is), 0))",
+                      "score * (1 + log1p(max(0, v_i)))",
+                      "score * (1 + exp_decay(v_i, 0, 3))"}) {
+      SCOPED_TRACE(text);
+      RescoreQuery query(child, parseValue(arena, *schema, text));
+      MemPool pool;
+      Query::Context context(pool, *reader);
+      auto* weight = query.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING, 0.37f);
+      for (auto& segment : reader->segments()) {
+        auto* live = segment.liveDocSet();
+        auto* supplier = weight->scorerSupplier(pool, segment);
+        ASSERT_NE(nullptr, supplier);
+        auto plan = supplier->planBulk(Use::SCORED_WINDOWS, {});
+        ASSERT_EQ(Query::ScorerSupplier::BulkAnswer::YES, plan.available);
+        auto* bulk = supplier->buildBulk(pool, plan);
+        ASSERT_NE(nullptr, bulk);
+        bulk->setTopKDepth(10, true);
+        auto* pull = query.createWeight(context, Query::NEED_SCORES, 0.37f)
+            ->createScorer(pool, segment);
+        float floor = std::numeric_limits<float>::lowest();
+        for (int32_t min = 0; min < segment.maxDoc();) {
+          int32_t max = std::min(min + 257, segment.maxDoc());
+          ScoreWindow out;
+          int32_t next = bulk->scoreNextWindow(out, live, min, max, floor);
+          int32_t end = std::min(next, max);
+          int32_t i = 0;
+          for (int32_t doc = pull->docId() < min ? pull->advance(min) : pull->docId();
+               doc < end; doc = pull->next()) {
+            if (live != nullptr && !live->get(doc)) continue;
+            float score = pull->score();
+            if (score < floor) continue;
+            ASSERT_LT(i, out.size);
+            EXPECT_EQ(doc, out.docs[i]);
+            EXPECT_EQ(std::bit_cast<uint32_t>(score), std::bit_cast<uint32_t>(out.scores[i]));
+            i++;
+          }
+          ASSERT_EQ(i, out.size);
+          if (i != 0) floor = std::max(floor, out.scores[i - 1]);
+          ASSERT_GT(end, min);
+          min = end;
+        }
+      }
+    }
+  }
+}
+
+TEST_F(RescoreQueryTest, unsupportedScoredPlansStayOnPull) {
+  using Use = Query::ExecutionUse;
+  CollectionHelper helper;
+  std::vector<Doc> docs(512, flatdoc("body_w", "alpha beta", "cat_s", "keep", "v_i", 1));
+  docs[0].push_back(flatdoc("m_is", vec_i(2, 3))[0]);
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto schema = helper.collection().getSchema();
+  google::protobuf::Arena arena;
+  TermQuery alpha("body_w", "alpha"), beta("body_w", "beta");
+  Query* terms[] = {&alpha, &beta};
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  TermQuery keep("cat_s", "keep"), negative("body_w", "alpha", -1.0f);
+  Query* gate[] = {&keep};
+  BooleanQuery filtered(terms, {}, {}, gate), excluded(terms, {}, gate, {});
+  MinScoreQuery threshold(&alpha, 0.01f);
+  for (auto [child, expr] : {
+           std::pair<Query*, const char*>{&alpha, "score * (score > 1 ? 3 : 1)"},
+           {&threshold, "score * 3"}, {&filtered, "score * 3"},
+           {&excluded, "score * 3"}, {&negative, "score * 3"},
+           {&alpha, "score * max(m_is)"}, {&alpha, "v_i"},
+           {&alpha, "score * -1"}}) {
+    RescoreQuery query(child, parseValue(arena, *schema, expr));
+    auto* weight = query.createWeight(context, Query::NEED_SCORES);
+    auto* supplier = weight->scorerSupplier(pool, reader->segments()[0]);
+    EXPECT_EQ(Query::ScorerSupplier::BulkAnswer::NO,
+              supplier->planBulk(Use::SCORED_WINDOWS, {}).available) << expr;
+  }
+}
+
+TEST_F(RescoreQueryTest, filteredCollapseNamesAndFacetsMatchPull) {
+  CollectionHelper helper;
+  std::vector<Doc> docs;
+  for (int i = 0; i < 2400; i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "body_w", "alpha",
+        "v_i", 1 + i % 5, "group_s", std::to_string(i % 23),
+        "cat_s", i % 4 == 1 ? "skip" : "keep"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.deleteById("12", UpdateMessage::COMMIT).success);
+  auto collapsed = [&](int limit) {
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("main").topDocs("q");
+    auto inner = qb::match(top.mr(), "body_w", "alpha");
+    inner.name = "inner";
+    top.rawQuery() = qb::rescore(top.mr(), inner, "score * v_i");
+    top.rawQuery().name = "outer";
+    top.matchFilter("cat_s", "keep").fields({"id"}).getScores()
+        .matchedQueries(true).documentFormat(api::DocFormat::COLUMNS).countLimit().limit(limit);
+    auto& docList = std::get<api::TopDocs>(top.rawOp().kind);
+    auto* collapse = api::build::allocMessage<api::Collapse>(top.mr());
+    api::build::allocArray(collapse->field, 1, top.mr())[0] = "group_s";
+    docList.collapse = collapse;
+    top.facet("categories", "cat_s");
+    req->execute(false);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    return req;
+  };
+  auto actual = collapsed(10);
+  auto expected = [&] {
+    TermQuery::disableScoredBulkForTests = true;
+    auto restore = scope_guard([]() noexcept { TermQuery::disableScoredBulkForTests = false; });
+    return collapsed(-1);
+  }();
+  ASSERT_TRUE(actual->ok() && expected->ok());
+  EXPECT_EQ(expected->getMatchCount(), actual->getMatchCount());
+  const auto& a = *actual->docList();
+  const auto& e = *expected->docList();
+  const auto& ids = std::get<api::ColStr>(a.columns.at("id").kind).v;
+  const auto& scores = std::get<api::ColFloat>(a.columns.at("_score_").kind).v;
+  const auto& named = std::get<api::ColVal>(a.columns.at("_matched_queries_").kind).v;
+  ASSERT_EQ(10u, ids.size());
+  for (size_t i = 0; i < ids.size(); i++) {
+    EXPECT_EQ(std::get<api::ColStr>(e.columns.at("id").kind).v[i], ids[i]);
+    EXPECT_EQ(std::bit_cast<uint32_t>(std::get<api::ColFloat>(e.columns.at("_score_").kind).v[i]),
+              std::bit_cast<uint32_t>(scores[i]));
+    const auto& match = std::get<api::Map>(named[i].kind).fields;
+    const auto& pullMatch = std::get<api::Map>(
+        std::get<api::ColVal>(e.columns.at("_matched_queries_").kind).v[i].kind).fields;
+    for (auto name : {"inner", "outer"}) {
+      EXPECT_EQ(std::bit_cast<uint32_t>(std::get<float>((*pullMatch.find(name))->kind)),
+                std::bit_cast<uint32_t>(std::get<float>((*match.find(name))->kind)));
+    }
+    EXPECT_EQ(scores[i], std::get<float>((*match.find("outer"))->kind));
+  }
+  auto facet = [](const api::DocList& list) {
+    return std::get<api::FacetResult>((*list.ops.find("categories"))->kind).counts[0];
+  };
+  EXPECT_EQ(facet(e), facet(a));
+}
+
+TEST_F(RescoreQueryTest, scoredWindowsSkipColumnZonesAndResume) {
+  CollectionHelper helper;
+  std::vector<Doc> docs;
+  constexpr int32_t zone = NumColumnFormat::LEAF_ZONE_SIZE;
+  for (int32_t i = 0; i < 9 * zone; i++) {
+    // The second zone beats the first and can latch a high child floor if
+    // it sees its local factor. The last wins with a lower child score.
+    int32_t value = i < zone ? 10 : i < 2 * zone ? 11 : i >= 8 * zone ? 64 : 0;
+    docs.push_back(flatdoc("id", std::to_string(i), "v_i", value,
+        "best_first_i", i < zone ? 10 : 0,
+        "body_w", i < 2 * zone ? "alpha alpha alpha alpha alpha alpha alpha alpha"
+                               : "alpha padding padding padding padding padding padding padding"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto schema = helper.collection().getSchema();
+  google::protobuf::Arena arena;
+  TermQuery term("body_w", "alpha");
+  for (auto [field, expected] : {std::pair{"best_first_i", zone}, {"v_i", 3 * zone}}) {
+    SCOPED_TRACE(field);
+    RescoreQuery query(&term, parseValue(arena, *schema, fmt::format("score * {}", field)));
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    auto& segment = reader->segments().front();
+    auto* supplier = query.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING)
+        ->scorerSupplier(pool, segment);
+    auto plan = supplier->planBulk(Query::ExecutionUse::SCORED_WINDOWS, {});
+    ASSERT_EQ(Query::ScorerSupplier::BulkAnswer::YES, plan.available);
+    auto* bulk = supplier->buildBulk(pool, plan);
+    ASSERT_NE(nullptr, bulk);
+    auto* raw = term.createWeight(context, Query::NEED_SCORES)->createScorer(pool, segment);
+    TopDocsCollector oracle(10);
+    for (int32_t doc = raw->next(); doc != PostingsReader::END; doc = raw->next()) {
+      int value = doc < zone ? 10 : doc < 2 * zone ? 11 : doc >= 8 * zone ? 64 : 0;
+      if (field == std::string_view("best_first_i")) value = doc < zone ? 10 : 0;
+      oracle.collect(segment.ord, doc, (float)((double)raw->score() * value));
+    }
+    auto want = oracle.sort();
+    ASSERT_EQ(10u, want.size());
+    EXPECT_EQ(field == std::string_view("v_i") ? 8 * zone : 0, want.front().doc.docId());
+    TopDocsCollector collector(10);
+    SkipStatsScope stats;
+    collectTopKWindowed(segment.ord, bulk, nullptr, collector, nullptr, segment.maxDoc());
+    auto got = collector.sort();
+    ASSERT_EQ(want.size(), got.size());
+    for (size_t i = 0; i < got.size(); i++) {
+      EXPECT_EQ(want[i].doc, got[i].doc);
+      EXPECT_EQ(std::bit_cast<uint32_t>(want[i].score),
+                std::bit_cast<uint32_t>(got[i].score));
+    }
+    EXPECT_GT(SkipStats::rescoreWindowDocs, 0);
+    EXPECT_LE(SkipStats::rescoreWindowDocs, expected);
+  }
+}
+
+TEST_F(RescoreQueryTest, clippedImpactBoundDoesNotCoverTheRestOfTheZone) {
+  CollectionHelper helper;
+  constexpr int32_t block = Postings::DOCS_BLOCK_SIZE;
+  constexpr int32_t zone = NumColumnFormat::LEAF_ZONE_SIZE;
+  std::vector<Doc> docs;
+  for (int32_t i = 0; i < 4 * zone; i++) {
+    docs.push_back(flatdoc("v_i", i < zone ? 2 : 1,
+        "body_w", i < block ? "alpha padding padding padding padding padding padding padding"
+                            : "alpha alpha alpha alpha alpha alpha alpha alpha"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto schema = helper.collection().getSchema();
+  google::protobuf::Arena arena;
+  TermQuery term("body_w", "alpha");
+  RescoreQuery query(&term, parseValue(arena, *schema, "score * v_i"));
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  auto& segment = reader->segments().front();
+  auto* raw = term.createWeight(context, Query::NEED_SCORES)->createScorer(pool, segment);
+  ASSERT_EQ(0, raw->next());
+  float weak = raw->score() * 2.0f;
+  ASSERT_EQ(block, raw->advance(block));
+  float strong = raw->score() * 2.0f;
+  ASSERT_GT(strong, weak);
+  float floor = std::midpoint(weak, strong);
+  auto* supplier = query.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING)
+      ->scorerSupplier(pool, segment);
+  auto plan = supplier->planBulk(Query::ExecutionUse::SCORED_WINDOWS, {});
+  ASSERT_EQ(Query::ScorerSupplier::BulkAnswer::YES, plan.available);
+  auto* bulk = supplier->buildBulk(pool, plan);
+  ASSERT_NE(nullptr, bulk);
+  bulk->setTopKDepth(10, true);
+
+  ScoreWindow window;
+  EXPECT_GE(bulk->scoreNextWindow(window, nullptr, 0, block, floor), block);
+  EXPECT_EQ(0, window.size);
+  bulk->scoreNextWindow(window, nullptr, block, zone, floor);
+  ASSERT_GT(window.size, 0);
+  EXPECT_EQ(block, window.docs[0]);
+  EXPECT_EQ(std::bit_cast<uint32_t>(strong), std::bit_cast<uint32_t>(window.scores[0]));
+}
+
+TEST_F(RescoreQueryTest, scoredWindowRetainsRoundedTie) {
+  CollectionHelper helper;
+  std::vector<Doc> docs(2048, flatdoc("body_w", "alpha"));
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto schema = helper.collection().getSchema();
+  auto& segment = reader->segments()[0];
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  TermQuery term("body_w", "alpha");
+  auto* pull = term.createWeight(context, Query::NEED_SCORES)->createScorer(pool, segment);
+  ASSERT_TRUE(std::isfinite(pull->getScoreBounds(PostingsReader::END).hi));
+  ASSERT_EQ(0, pull->next());
+  const float rawScore = pull->score();
+  // Find a reachable positive child score whose rounded product divides back
+  // to the next float. A single exact floor must keep this doc.
+  float boost = 1.5f / rawScore;
+  google::protobuf::Arena arena;
+  auto* program = parseValue(arena, *schema, "score * 3");
+  for (int attempt = 0; attempt < 64; attempt++) {
+    float childScore = boost * rawScore;
+    float floor = childScore * 3.0f;
+    if (floor / 3.0f > childScore) {
+      TermQuery scaled("body_w", "alpha", boost);
+      RescoreQuery query(&scaled, program);
+      auto* weight = query.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING);
+      auto* supplier = weight->scorerSupplier(pool, segment);
+      auto plan = supplier->planBulk(Query::ExecutionUse::SCORED_WINDOWS, {});
+      ASSERT_EQ(Query::ScorerSupplier::BulkAnswer::YES, plan.available);
+      auto* bulk = supplier->buildBulk(pool, plan);
+      ASSERT_NE(nullptr, bulk);
+      ScoreWindow out;
+      bulk->scoreNextWindow(out, nullptr, 0, 1, floor);
+      ASSERT_EQ(1, out.size);
+      EXPECT_EQ(floor, out.scores[0]);
+      return;
+    }
+    boost = std::nextafter(boost, std::numeric_limits<float>::infinity());
+  }
+  FAIL() << "no rounded tie in test data";
 }
 
 TEST_F(RescoreQueryTest, columnWindowBoundsMatchExhaustiveResults) {
@@ -421,7 +727,7 @@ TEST_F(RescoreQueryTest, rescoredMatchAllStillRanks) {
 TEST_F(RescoreQueryTest, missingErrorsNameBothTotalizationChoices) {
   CollectionHelper helper;
   helper.index(flatdoc("id_s", "present", "body_w", "alpha",
-                       "popularity_i", 4, "huge_d", 1e100),
+                       "votes_i", 4, "huge_d", 1e100),
                UpdateMessage::NO_COMMIT);
   helper.index(flatdoc("id_s", "missing", "body_w", "alpha"),
                UpdateMessage::COMMIT);
@@ -434,16 +740,20 @@ TEST_F(RescoreQueryTest, missingErrorsNameBothTotalizationChoices) {
     return std::pair{req->ok(), req->errorMsg()};
   };
 
-  auto [ok, error] = run("rescore(body_w:alpha, popularity_i)");
+  auto [ok, error] = run("rescore(body_w:alpha, votes_i)");
   EXPECT_FALSE(ok);
   EXPECT_NE(std::string::npos, error.find("def()")) << error;
   EXPECT_NE(std::string::npos, error.find("exists()")) << error;
 
   auto [defaulted, defaultError] =
-      run("rescore(body_w:alpha, def(popularity_i,0))");
+      run("rescore(body_w:alpha, def(votes_i,0))");
   EXPECT_TRUE(defaulted) << defaultError;
+  auto [factorMissing, factorError] =
+      run("rescore(body_w:alpha, score * votes_i)");
+  EXPECT_FALSE(factorMissing);
+  EXPECT_NE(std::string::npos, factorError.find("def()")) << factorError;
   auto [restricted, restrictedError] =
-      run("rescore(exists(popularity_i), popularity_i)");
+      run("rescore(exists(votes_i), votes_i)");
   EXPECT_TRUE(restricted) << restrictedError;
 
   auto [absent, absentError] = run("rescore(body_w:alpha, never_i)");
@@ -455,6 +765,9 @@ TEST_F(RescoreQueryTest, missingErrorsNameBothTotalizationChoices) {
   EXPECT_FALSE(finite);
   EXPECT_NE(std::string::npos, finiteError.find("finite float"))
       << finiteError;
+  auto [factorFinite, factorFiniteError] = run("rescore(body_w:alpha, score * huge_d)");
+  EXPECT_FALSE(factorFinite);
+  EXPECT_NE(std::string::npos, factorFiniteError.find("finite float")) << factorFiniteError;
 }
 
 TEST_F(RescoreQueryTest, normalizationIsIdentityOnly) {

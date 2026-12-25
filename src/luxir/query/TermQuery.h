@@ -372,6 +372,11 @@ public:
           BulkAnswer::NO,
         };
         plan.windowFilterConsumption = WindowFilterConsumption::FILL_OR_PROBE;
+        if (bulkContext.requireCanonicalWindowScores && use == BulkUse::SCORED_WINDOWS
+            && !weight.sparse && weight.boost > 0.0f) {
+          // Point and block scoring use the same kernel for this term.
+          plan.windowScores = WindowScores::EXACT_NONNEGATIVE;
+        }
         if (!weight.needsScores() && isMembershipWindowUse(use)) {
           plan.statelessReposition = BulkAnswer::YES;
         }

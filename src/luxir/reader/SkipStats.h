@@ -168,6 +168,7 @@ struct SkipStats {
   static inline int64_t mandOptBulkCompactions = 0;
   static inline int64_t mandOptBulkOptDrivenWindows = 0;
   static inline int64_t mandOptBulkScalarFillFallbacks = 0;
+  static inline int64_t rescoreWindowDocs = 0;
   // Min-score child windows filtered, and candidate scores checked. Bulk
   // checks are added once per window; pull checks count verifier calls.
   static inline int64_t minScoreBulkWindows = 0;
@@ -580,6 +581,7 @@ struct SkipStats {
     mandOptBulkCompactions = 0;
     mandOptBulkOptDrivenWindows = 0;
     mandOptBulkScalarFillFallbacks = 0;
+    rescoreWindowDocs = 0;
     minScoreBulkWindows = 0;
     minScoreChecks = 0;
     scoreBlockArrayWindows = 0;

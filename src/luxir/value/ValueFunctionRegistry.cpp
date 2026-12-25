@@ -2415,11 +2415,11 @@ int32_t BoundValueProgram::columnWindowUpTo(int32_t doc) {
 }
 
 const ValueBounds& BoundValueProgram::boundsForColumnWindow(
-    const ValueBounds& scoreBounds) {
+    uint32_t root, const ValueBounds& scoreBounds) {
   if (windowScratch.empty()) {
     windowScratch = pool->make_span<ValueBounds>(nodes.size());
   }
-  for (uint32_t index = 0; index < program.nodes.size(); index++) {
+  for (uint32_t index = 0; index <= root; index++) {
     const ValueNode& node = program.nodes[index];
     const BoundValueNode& bound = nodes[index];
     ValueBounds& out = windowScratch[index];
@@ -2440,7 +2440,7 @@ const ValueBounds& BoundValueProgram::boundsForColumnWindow(
     }
     if (invalid(out)) out = ValueBounds::unbounded(node.type, true);
   }
-  return windowScratch[program.rootNode];
+  return windowScratch[root];
 }
 
 std::string_view BoundValueProgram::firstUnboundedNode() const {

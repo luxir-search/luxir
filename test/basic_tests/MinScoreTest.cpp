@@ -113,31 +113,32 @@ protected:
   }
 };
 
-// A child score below the child floor never reaches the floor once scaled:
-// the score is child * multiplier in float, so checking the float just below
-// the child floor covers every lower one. Zero and subnormal floors round
-// absolutely, which a multiplier under 1 magnifies past the one-ulp margin.
-TEST(MinScoreFloorTest, childFloorKeepsEveryChildThatReachesTheFloor) {
-  constexpr float NEG_INF = -std::numeric_limits<float>::infinity();
+TEST(MinScoreFloorTest, firstChildThatReachesTheFloor) {
+  constexpr float inf = std::numeric_limits<float>::infinity();
+  constexpr float max = std::numeric_limits<float>::max();
   const float step = std::numeric_limits<float>::denorm_min();
   SplitMix64 rng(17);
-  std::vector<float> floors{0.0f};
+  std::vector<float> floors{0.0f, max, std::nextafter(max, 0.0f), inf};
   for (int k = 1; k <= 64; k++) floors.push_back((float)k * step);
   for (int i = 0; i < 4000; i++) {
     floors.push_back(std::ldexp(1.0f + (float)(rng() % 4096) / 4096.0f, (int)(rng() % 270) - 150));
   }
-  for (float multiplier : {0.1f, 0.3f, 0.5f, 0.75f, 0.99999994f, 1.0f, 2.5f,
-                           1e-20f, 1e-40f, 1e20f}) {
-    EXPECT_EQ(-5.0f, MinScoreQuery::childFloor(NEG_INF, -5.0f, multiplier, true));
+  for (double multiplier : {0.1, 0.3, 0.5, 0.75, 0.99999994, 1.0, 2.5,
+                            1e-20, 1e-40, 1e20, (double)step, (double)max}) {
+    auto scale = [&](float child) { return (float)((double)child * multiplier); };
     for (float magnitude : floors) {
       for (float floor : {magnitude, -magnitude}) {
-        float child = MinScoreQuery::childFloor(floor, NEG_INF, multiplier, true);
-        float below = std::nextafter(child, NEG_INF);
-        ASSERT_FALSE(below * multiplier >= floor)
-            << "floor " << floor << " multiplier " << multiplier << " child floor " << child;
+        float child = Query::unscaleScoreFloor(floor, multiplier);
+        ASSERT_GE(scale(child), floor) << "multiplier " << multiplier << " child floor " << child;
+        if (child != -inf) {
+          ASSERT_LT(scale(std::nextafter(child, -inf)), floor)
+              << "multiplier " << multiplier << " child floor " << child;
+        }
       }
     }
   }
+  EXPECT_EQ(-5.0f, MinScoreQuery::childFloor(-inf, -5.0f, 2.0f, true));
+  EXPECT_EQ(Query::unscaleScoreFloor(inf, 2.0), MinScoreQuery::childFloor(inf, -5.0f, 2.0f, true));
 }
 
 TEST_F(MinScoreTest, topDocsExcludesHitsCountsAndFacets) {
