@@ -809,6 +809,53 @@ TEST_F(GeoBoxQueryTest, mergeMixedGeoColumnsAndRebuildBKD) {
   EXPECT_EQ(expected, points);
 }
 
+// The schema at merge time decides whether the merged column gets a BKD.
+TEST_F(GeoBoxQueryTest, mergeFollowsCurrentIndexMode) {
+  for (bool range : {true, false}) {
+    SCOPED_TRACE(range);
+    CollectionHelper helper;
+    helper.clear();
+    auto writer = helper.getIndexWriter();
+    writer->setMergeFactor(1000);
+    // The first source has the other mode, the second the current one.
+    for (int i = 0; i < 8; i++) {
+      if (i % 4 == 0) setGeoSchema(helper, (i == 0) != range);
+      Doc doc = flatdoc("id", std::to_string(i), "geo_single", std::vector<double>{20.0 + i, 10.0 + i},
+                        "geo_multi", std::vector<std::vector<double>>{{20.0 + i, 10.0 + i}, {-20.0 - i, -10.0 - i}});
+      ASSERT_TRUE(helper.index(doc, i % 4 == 3 ? UpdateMessage::COMMIT : UpdateMessage::NO_COMMIT).success);
+    }
+    for (auto id : {"1", "6"}) ASSERT_TRUE(helper.deleteById(id, UpdateMessage::COMMIT).success);
+    auto before = writer->snapshots.readers.getReader();
+    ASSERT_EQ(2u, before->segments().size());
+    for (std::string_view field : {"geo_single", "geo_multi"}) {
+      EXPECT_EQ(!range, (bool)fieldInfo(before->segments()[0], field).points());
+      EXPECT_EQ(range, (bool)fieldInfo(before->segments()[1], field).points());
+    }
+    writer->mergeSegments();
+
+    auto merged = writer->snapshots.readers.getReader();
+    ASSERT_EQ(1u, merged->segments().size());
+    auto& segment = merged->segments()[0];
+    for (std::string_view field : {"geo_single", "geo_multi"}) {
+      SCOPED_TRACE(field);
+      const auto& info = fieldInfo(segment, field);
+      ASSERT_EQ(range, (bool)info.points());
+      if (range) {
+        BKDReader bkd(segment.postingsReader(), info);
+        EXPECT_NO_THROW(bkd.validate());
+        EXPECT_EQ(field == "geo_single" ? 6u : 12u, bkd.readAll().size());
+      }
+      auto req = localReq(helper.getSearchEngine());
+      auto& cur = req->collection("main").topDocs("q").limit(10).countLimit();
+      cur.rawQuery() = qb::geoBox(cur.mr(), field, 10.5, 15.5, 20.5, 25.5);
+      req->execute();
+      ASSERT_TRUE(req->ok()) << req->errorMsg();
+      // Documents 1 to 5 lie in the box; 1 is deleted.
+      EXPECT_EQ(4, req->getMatchCount());
+    }
+  }
+}
+
 TEST_F(GeoBoxQueryTest, mergeRebuildsSingleAndMultiBKDWithDeletes) {
   CollectionHelper helper;
   setGeoSchema(helper);
