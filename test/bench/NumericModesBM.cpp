@@ -8,6 +8,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -33,19 +34,26 @@ using namespace luxir::test;
 namespace {
 
 constexpr std::array<const char*, 3> MODES{"none", "range", "match"};
-constexpr std::array<const char*, 4> LEADS{"alone", "l1", "l10", "l100"};
+constexpr std::array<const char*, 5> LEADS{"alone", "l1", "l10", "l100", "count"};
+// The bare predicate answered from metadata or block plans, without windows.
+constexpr int COUNT = 4;
 constexpr int64_t EPOCH_MS = 1'700'000'000'000;
 
 struct FieldSpec {
   bool date;
   bool shuffled;
-  int32_t density;
+  int32_t density;  // true values per thousand
   bool sorted = false;
+  int32_t run = 0;  // clustered: the run length, by default one column block
+  bool negated = false;
+  bool sparse = false;  // one doc in ten has no value
 
   std::string name() const {
     return fmt::format("{}/{}{}", date ? "date" : "bool",
-        sorted ? "sorted" : shuffled ? "shuffled" : date ? "near" : "clustered",
-        date ? "" : fmt::format("/d{}", density));
+        sorted ? "sorted" : shuffled ? "shuffled" : date ? "near"
+            : run ? fmt::format("run{}", run) : "clustered",
+        date ? "" : fmt::format("/d{}{}{}", density / 10.0, negated ? "_false" : "",
+                                sparse ? "_sparse" : ""));
   }
 };
 
@@ -58,7 +66,9 @@ void shuffle(std::span<T> values, SplitMix64& rng) {
 
 const std::vector<uint8_t>& leadFlags() {
   static const auto flags = [] {
-    int32_t size = unit_tests ? 8192 : 1 << 20;
+    // LUXIR_BENCH_LOG2_DOCS sizes the corpus beyond the caches.
+    const char* log2 = std::getenv("LUXIR_BENCH_LOG2_DOCS");
+    int32_t size = unit_tests ? 8192 : 1 << (log2 ? std::atoi(log2) : 20);
     std::vector<uint8_t> result((size_t)size);
     std::vector<int32_t> order((size_t)size);
     std::iota(order.begin(), order.end(), 0);
@@ -75,6 +85,7 @@ const std::vector<uint8_t>& leadFlags() {
 
 struct Corpus {
   std::vector<int64_t> values;
+  std::vector<uint8_t> present;
   int64_t equality;
 
   explicit Corpus(FieldSpec spec) : values(leadFlags().size()) {
@@ -82,7 +93,7 @@ struct Corpus {
     if (spec.date) {
       std::iota(values.begin(), values.end(), EPOCH_MS);
     } else {
-      std::fill_n(values.begin(), (size_t)((int64_t)size * spec.density / 100), 1);
+      std::fill_n(values.begin(), (size_t)((int64_t)size * spec.density / 1000), 1);
     }
     SplitMix64 rng(0x5eed + (uint64_t)spec.density);
     if (spec.shuffled) {
@@ -96,7 +107,8 @@ struct Corpus {
     } else if (!spec.date) {
       // Shuffle whole runs, retaining exact density and long constant zones.
       // Small runs still span a column leaf, so zone forcing is available.
-      int32_t run = unit_tests ? 512 : 4096;
+      // A run length off the block size mixes both values in most blocks.
+      int32_t run = spec.run ? spec.run : unit_tests ? 512 : 4096;
       std::vector<int32_t> order((size_t)(size / run));
       std::iota(order.begin(), order.end(), 0);
       shuffle<int32_t>(order, rng);
@@ -109,7 +121,10 @@ struct Corpus {
     auto both = std::find_if(leadFlags().begin(), leadFlags().end(),
         [](uint8_t flags) { return (flags & 3) == 3; });
     if (both == leadFlags().end()) throw std::logic_error("numeric bench leads do not overlap");
-    equality = spec.date ? values[(size_t)(both - leadFlags().begin())] : 1;
+    equality = spec.date ? values[(size_t)(both - leadFlags().begin())]
+        : spec.negated ? 0 : 1;
+    present.assign(values.size(), 1);
+    if (spec.sparse) for (auto& p : present) p = rng.rint(10) != 0;
   }
 };
 
@@ -165,7 +180,9 @@ struct NumericIndex {
     auto& body = inverter.getIndexHandler("body_w");
     for (size_t doc = 0; doc < data.values.size(); doc++) {
       inverter.startDoc();
-      if (date) value.index(inverter, data.values[doc]);
+      if (!data.present[doc]) {
+        // No value: the column is sparse.
+      } else if (date) value.index(inverter, data.values[doc]);
       else value.index(inverter, coerce::scalarVal(data.values[doc] != 0));
       body.index(inverter, TEXT[leadFlags()[doc]]);
       inverter.finishDoc();
@@ -218,7 +235,7 @@ Predicate predicateFor(const Corpus& data, bool date, int perMille) {
 int64_t expectedCount(const Corpus& data, Predicate predicate, int lead) {
   int64_t count = 0;
   for (size_t doc = 0; doc < data.values.size(); doc++) {
-    if ((lead == 0 || (leadFlags()[doc] & (1 << (lead - 1))) != 0)
+    if (data.present[doc] && (lead == 0 || lead == COUNT || (leadFlags()[doc] & (1 << (lead - 1))) != 0)
         && predicate.lo <= data.values[doc] && data.values[doc] <= predicate.hi) count++;
   }
   return count;
@@ -231,15 +248,23 @@ int64_t run(NumericIndex& index, Predicate bounds, int lead, std::optional<Arm> 
   Query::Context context(pool, *index.reader);
   NumericPredicateQuery predicate("value", bounds.lo, bounds.hi);
   predicate.forcedArm = arm;
-  TermQuery term("body_w", LEADS[(size_t)lead]);
+  bool bare = lead == 0 || lead == COUNT;
+  TermQuery term("body_w", LEADS[(size_t)(bare ? 0 : lead)]);
   std::array<Query*, 1> required{&term}, filters{&predicate};
   BooleanQuery filtered(required, {}, {}, filters);
-  Query& query = lead == 0 ? (Query&)predicate : (Query&)filtered;
+  Query& query = bare ? (Query&)predicate : (Query&)filtered;
   auto& segment = index.reader->segments()[0];
   int64_t count = 0;
   auto* weight = query.createWeight(context, 0);
   auto* supplier = weight->scorerSupplier(pool, segment);
   if (!supplier) return 0;
+  if (lead == COUNT) {
+    Query::ScorerSupplier::BulkScorerContext constant;
+    constant.requireConstantCount = true;
+    auto counted = supplier->planBulk(Query::ExecutionUse::COUNT_WINDOWS, constant);
+    if (!counted.hasConstantCount()) throw std::logic_error("numeric bench has no constant count");
+    return counted.constantCount;
+  }
   auto plan = supplier->planBulk(Query::ExecutionUse::COUNT_WINDOWS, {});
   if (plan.available == Query::ScorerSupplier::BulkAnswer::YES) {
     auto* bulk = supplier->buildBulk(pool, plan);
@@ -324,18 +349,32 @@ void registerQuery(FieldSpec spec, int perMille, int lead, int mode, std::option
 [[maybe_unused]] bool registered = [] {
   // Register the format-work gate first, independently runnable by its name.
   for (Arm arm : {Arm::POINTS, Arm::SPARSE_VERIFY}) {
-    registerQuery({false, true, 50}, 0, 1, 1, arm);
+    registerQuery({false, true, 500}, 0, 1, 1, arm);
   }
   // A fixed 100-doc lead makes the verify-side planning budget visible.
   for (int mode = 0; mode < 3; mode++) registerQuery({true, true, 0}, 500, 3, mode, std::nullopt);
   for (Arm arm : {Arm::POINTS, Arm::COMPLEMENT, Arm::SPARSE_VERIFY, Arm::SCAN}) {
     registerQuery({true, true, 0}, 500, 3, 1, arm);
   }
+  // Shapes the sweep below leaves out: rare flags, whose blocks are runs, runs
+  // that straddle blocks, the complement, documents without a value, COUNT.
+  for (FieldSpec spec : {FieldSpec{false, true, 1}, FieldSpec{false, true, 5},
+                         FieldSpec{false, true, 999},
+                         FieldSpec{false, false, 500, false, 300},
+                         FieldSpec{false, false, 500, false, 40},
+                         FieldSpec{false, true, 500, false, 0, true},
+                         FieldSpec{false, true, 500, false, 0, false, true}}) {
+    for (int lead = 0; lead < 3; lead++) {
+      for (int mode = 0; mode < 3; mode++) registerQuery(spec, 0, lead, mode, std::nullopt);
+    }
+    registerQuery(spec, 0, COUNT, 0, std::nullopt);
+  }
+  for (int density : {10, 500}) registerQuery({false, true, density}, 0, COUNT, 0, std::nullopt);
   for (bool date : {false, true}) {
     for (int layout = 0; layout < (date ? 3 : 2); layout++) {
       bool shuffled = layout == 0;
-      for (int density : {1, 10, 50, 90}) {
-        if (date && density != 1) continue;
+      for (int density : {10, 100, 500, 900}) {
+        if (date && density != 10) continue;
         FieldSpec spec{date, shuffled, date ? 0 : density, layout == 2};
         for (int perMille : {0, 1, 10, 100, 500}) {
           if (!date && perMille != 0) continue;
@@ -347,8 +386,8 @@ void registerQuery(FieldSpec spec, int perMille, int lead, int mode, std::option
                             Arm::ZONE_MAP, Arm::SCAN}) {
               if (arm == Arm::POSTINGS && perMille != 0) continue;
               if (arm == Arm::ZONE_MAP && shuffled) continue;
-              if (arm == Arm::COMPLEMENT && (date ? !spec.sorted : density != 90)) continue;
-              if (!date && shuffled && density == 50 && lead == 1
+              if (arm == Arm::COMPLEMENT && (date ? !spec.sorted : density != 900)) continue;
+              if (!date && shuffled && density == 500 && lead == 1
                   && (arm == Arm::POINTS || arm == Arm::SPARSE_VERIFY)) continue;
               registerQuery(spec, perMille, lead, arm == Arm::POSTINGS ? 2 : 1, arm);
             }

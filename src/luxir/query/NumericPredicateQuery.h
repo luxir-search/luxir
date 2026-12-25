@@ -541,11 +541,14 @@ public:
     // slotComparable): FOR residuals, DICT codes, or the ALP scaled
     // integers of a block without exceptions. Other blocks (patched ones
     // among them) decode their CROSSES values and compare those.
-    // The two flags share a byte, which keeps a plan at 20 bytes.
+    // The flags share a byte, which keeps a plan at 20 bytes.
     bool residualComparable : 1 = false;
     // A RUNS block whose matching runs are not adjacent: CROSSES values are
     // compared a run at a time (CrossingValues::runMask), never decoded.
     bool runs : 1 = false;
+    // A residual-comparable block of one-bit residuals: a packed word, or its
+    // complement, is the mask of its 64 values (forEachOneBitWord).
+    bool oneBit : 1 = false;
     // In-block ranks outside [checkBegin, checkEnd) cannot match; ranks in
     // [insideBegin, insideEnd) all match.
     uint16_t checkBegin = 0;
@@ -561,6 +564,9 @@ public:
       BlockRelation relation;
       uint32_t end;
     };
+
+    // Whether whole blocks resolve without testing values one at a time.
+    bool wholesale() const { return oneBit || runs; }
 
     // The relation shared by in-block ranks [rank, end). end is capped at
     // BLOCK_SIZE, not at the block's value count; callers clamp it.
@@ -849,6 +855,21 @@ public:
     plan.relation = BlockRelation::CROSSES;
     uint32_t count = (uint32_t)reader.valuesInBlock(blockNum);
     plan.checkEnd = (uint16_t)count;
+    // A dense column's one-bit block is filled whole, so its leaves are not
+    // worth settling. A sparse fill still jumps past its OUTSIDE leaves.
+    if (!isExactSet() && !reader.multiValued() && reader.docsReader().allRows()) {
+      const NumBlockInfo& info = reader.blockInfo(blockNum);
+      if (info.residualComparable() && info.bits() == 1) {
+        auto bounds = NumColumnFormat::residualBounds(info, envelope.lo, envelope.hi);
+        if (bounds.lower > bounds.upper) return BlockPlan();
+        plan.leafCrossing = (uint8_t)((1u << ((count + BlockPlan::LEAF_SIZE - 1)
+                                              / BlockPlan::LEAF_SIZE)) - 1);
+        plan.residualLower = bounds.lower;
+        plan.residualWidth = bounds.upper - bounds.lower;
+        plan.residualComparable = plan.oneBit = true;
+        return plan;
+      }
+    }
     int64_t firstLeaf = blockNum * NumColumnFormat::LEAVES_PER_BLOCK;
     uint32_t leaves = (count + BlockPlan::LEAF_SIZE - 1) / BlockPlan::LEAF_SIZE;
     if (firstLeaf + leaves <= reader.numLeafZones()) {
@@ -919,6 +940,7 @@ public:
     NumColumnFormat::ResidualBounds bounds;
     if (info.residualComparable()) {
       bounds = NumColumnFormat::residualBounds(info, envelope.lo, envelope.hi);
+      plan.oneBit = info.bits() == 1;
     } else if (info.kind() != NumBlockKind::FOR && info.slotComparable()
                && info.exceptions() == 0) [[unlikely]] {
       bounds = codecSlotBounds(reader, blockNum);
@@ -941,6 +963,47 @@ public:
   LUXIR_NOINLINE NumColumnFormat::ResidualBounds codecSlotBounds(
       const IntColReader& reader, int64_t blockNum) const {
     return *reader.slotBounds(blockNum, envelope.lo, envelope.hi);
+  }
+
+  // f(rank, bits, n) for the 64-value groups of ranks [rank, end) of one
+  // oneBit block: bit i reports whether the value at rank + i matches.
+  template <class F>
+  static LUXIR_INLINE void forEachOneBitWord(const IntColReader& reader, const BlockPlan& plan,
+                                             int64_t rank, int64_t end, F&& f) {
+    assert(plan.oneBit && rank < end);
+    int64_t block = rank / IntColReader::BLOCK_SIZE;
+    int64_t start = block * (int64_t)IntColReader::BLOCK_SIZE;
+    const char* payload = reader.valueColumn().blockPayload(block);
+    uint64_t zeros = plan.residualLower == 0 ? ~0ULL : 0;
+    uint64_t ones = plan.residualLower + plan.residualWidth >= 1 ? ~0ULL : 0;
+    while (rank < end) {
+      uint32_t inBlock = (uint32_t)(rank - start);
+      uint32_t shift = inBlock & 63;
+      uint32_t n = (uint32_t)std::min<int64_t>(end - rank, 64 - shift);
+      // The last word can read past the packed values, within LinearPack's
+      // TAIL_PAD; those bits are masked off.
+      uint64_t word = loadUnaligned<uint64_t>(payload + (size_t)(inBlock >> 6) * 8);
+      word = ((word & ones) | (~word & zeros)) >> shift;
+      if (n < 64) word &= (1ULL << n) - 1;
+      f(rank, word, n);
+      rank += n;
+    }
+  }
+
+  // The matches among ranks [rank, end) of one wholesale block.
+  LUXIR_NOINLINE int64_t countWholesale(const IntColReader& reader, const BlockPlan& plan,
+                                        int64_t rank, int64_t end) const {
+    int64_t count = 0;
+    if (plan.oneBit) {
+      forEachOneBitWord(reader, plan, rank, end, [&](int64_t, uint64_t bits, uint32_t) LUXIR_INLINE {
+        count += std::popcount(bits);
+      });
+    } else {
+      reader.valueColumn().forEachRun(rank, end, [&](int64_t from, int64_t to, int64_t value) {
+        if (matchesValue(value)) count += to - from;
+      });
+    }
+    return count;
   }
 
   // The values of CROSSES runs, decoded one 128-value codec frame at a time
@@ -1287,6 +1350,27 @@ public:
       }
     }
 
+    // Dense ranks [rank, end) of one wholesale block: its packed words or its
+    // matching runs, past any refinement into leaves.
+    LUXIR_NOINLINE void fillWholesale(std::span<uint64_t> words, int32_t min,
+                                      int32_t rank, int32_t end, const BlockPlan& plan) {
+#ifndef NDEBUG
+      if (verificationObserver != nullptr) {
+        for (int32_t doc = rank; doc < end; doc++) verificationObserver(query, doc);
+      }
+#endif
+      if (plan.oneBit) {
+        forEachOneBitWord(reader, plan, rank, end,
+            [&](int64_t at, uint64_t bits, uint32_t n) LUXIR_INLINE {
+              orBits(words, (int32_t)at - min, bits, n);
+            });
+      } else {
+        reader.valueColumn().forEachRun(rank, end, [&](int64_t from, int64_t to, int64_t value) {
+          if (query.matchesValue(value)) setRun(words, min, (int32_t)from, (int32_t)to);
+        });
+      }
+    }
+
     // One source per loop, instantiated per docsWithField density: dense
     // fills bound each run by the window once, then set INSIDE runs whole and
     // OR CROSSES runs in a mask per 64-value group; sparse fills step walk,
@@ -1304,6 +1388,15 @@ public:
         int64_t blockNum = rank / IntColReader::BLOCK_SIZE;
         int64_t blockStart = blockNum * (int64_t)IntColReader::BLOCK_SIZE;
         const BlockPlan& plan = plans[(size_t)blockNum];
+        if constexpr (!SPARSE) {
+          if (plan.wholesale()) {
+            int32_t end = (int32_t)std::min<int64_t>(
+                {blockStart + (int64_t)IntColReader::BLOCK_SIZE, numValues, (int64_t)max});
+            fillWholesale(words, min, rank, end, plan);
+            rank = doc = end;
+            continue;
+          }
+        }
         BlockPlan::Run run = plan.runAt((uint32_t)(rank - blockStart));
         int64_t runEnd = std::min<int64_t>(numValues, blockStart + run.end);
         if (run.relation == BlockRelation::OUTSIDE) {
@@ -1475,6 +1568,7 @@ public:
 
     void fillWindowBits(std::span<uint64_t> words, int32_t min,
                         int32_t max) override {
+      skipCount(SkipStats::countBulkFillCalls);
       assert(min >= 0 && min <= max && max <= maxDoc);
       if (min == max) return;
       if (selector == nullptr) fillWindow<false>(words, min, max);
@@ -1693,6 +1787,8 @@ public:
       double checks;
       double inside;
       double docVisits;
+      // A flag column's blocks are filled whole (BlockPlan::wholesale).
+      bool flags;
     };
     // Column prices in point emissions (see Query::Demand). Block classification was
     // measured by forcing each arm under a 35-candidate pull lead (5M docs,
@@ -1705,9 +1801,27 @@ public:
     static constexpr double INSIDE_WORD_POINTS = 3;     // emit one dense inside mask word
     static constexpr double INSIDE_VALUE_POINTS = 1;    // emit one inside value's document
     static constexpr double DOC_VISIT_POINTS = CHECK_POINTS;  // combine one document's values
+    static constexpr double FLAG_WORD_POINTS = CHECK_POINTS;  // fill 64 values of a flag column
+    static constexpr double FLAG_PULL_POINTS = 8;       // advance a flag column to one candidate
+    static constexpr double POINT_INSTRUCTIONS = 10;    // MembershipWork's unit
 
-    static ColumnCosts priceColumn(
-        const IntColReader& reader, NumColumnFormat::LeafMeta::RangeSummary summary) {
+    // Whether a dense single-valued column holds just two adjacent values, as
+    // booleans do. Its blocks are then constant, one-bit or runs, none of
+    // which is tested a value at a time.
+    static bool flagColumn(const IntColReader& reader) {
+      const auto& leaves = reader.leafMeta();
+      return !reader.multiValued() && reader.docsReader().allRows() && leaves.numLeafZones() > 0
+          && (uint64_t)leaves.leafZone(leaves.leafByMaxDescending(0)).max
+              - (uint64_t)leaves.leafZone(leaves.leafByMinAscending(0)).min == 1;
+    }
+
+    // `indexed`: points or postings can produce the range. They match a flag
+    // column's fills on their own and beat them under a lead, so the column
+    // competes at the price of testing its values.
+    ColumnCosts priceColumn(
+        const IntColReader& reader, NumColumnFormat::LeafMeta::RangeSummary summary,
+        bool indexed) const {
+      bool flags = !indexed && !query.isExactSet() && flagColumn(reader);
       int64_t prunable = summary.outside + summary.insideLower;
       int64_t denominator = ZONE_MAP_MIN_PRUNABLE_FRACTION_DENOMINATOR;
       bool single = !reader.multiValued();
@@ -1717,15 +1831,18 @@ public:
       double insideWords = single && reader.docsReader().allRows()
           ? (double)((summary.insideLower + 63) / 64) : -1;
       return {
-        prunable >= reader.numValues() / denominator
+        flags || prunable >= reader.numValues() / denominator
             + (reader.numValues() % denominator != 0),
         summary.outside != 0,
         reader.docsWithField() - (single ? (int32_t)summary.outside : 0),
         single ? (int32_t)summary.insideLower : 0,
-        (double)(reader.numValues() - prunable),
-        insideWords >= 0 ? INSIDE_WORD_POINTS * insideWords
+        flags ? 0.0 : (double)(reader.numValues() - prunable),
+        flags ? INSIDE_WORD_POINTS * insideWords
+                + FLAG_WORD_POINTS * (double)(reader.numValues() - prunable) / 64
+            : insideWords >= 0 ? INSIDE_WORD_POINTS * insideWords
             : INSIDE_VALUE_POINTS * (double)summary.insideLower,
         single ? 0.0 : (double)reader.docsWithField(),
+        flags,
       };
     }
 
@@ -1941,7 +2058,7 @@ public:
           if (weight.query.isExactSet() && !allMatch) {
             summary.insideLower = summary.insideUpper = 0;
           }
-          columnCosts = priceColumn(reader, summary);
+          columnCosts = weight.priceColumn(reader, summary, points || postings);
         }
         return *columnCosts;
       }
@@ -2009,6 +2126,7 @@ public:
         double zones;
         double scan;
         double classified;
+        double pulled = 0;  // candidates a pull consumer advances to
       };
 
       // A single-valued column's OUTSIDE leaves are docid runs no match can
@@ -2039,7 +2157,7 @@ public:
         double maxDoc = (double)std::max(1, segment.maxDoc());
         double zones = std::min(1.0, count * ZoneMapScorer::ITER_WINDOW_SIZE / maxDoc);
         return {zones, std::min(1.0, count / std::max(1.0, estimatedMatches())),
-                std::max(zones, 1 - hull())};
+                std::max(zones, 1 - hull()), count};
       }
 
       // The cheapest producer under `reach`. Points materialize every match;
@@ -2053,7 +2171,8 @@ public:
         Production best{ScorerArm::SPARSE_VERIFY, budget};
         if (costs.useZones) {
           double classified = producerSpan >= segment.maxDoc() ? 1.0 : reach.classified;
-          double price = zonePrice(reader, costs, reach.zones, classified);
+          double price = zonePrice(reader, costs, reach.zones, classified)
+              + (costs.flags ? FLAG_PULL_POINTS * reach.pulled : 0);
           if (price < best.points) best = {ScorerArm::ZONE_MAP, price};
         } else if (!points) {
           // Preserve scan as the fallback when points and prunable zones
@@ -2442,6 +2561,11 @@ public:
             const BlockPlan& plan = plans[(size_t)blockNum];
             int64_t start =
                 blockNum * (int64_t)IntColReader::BLOCK_SIZE;
+            if (plan.wholesale()) {
+              count += weight.query.countWholesale(
+                  reader, plan, start, start + reader.valuesInBlock(blockNum));
+              continue;
+            }
             plan.forEachRun(
                 (uint32_t)reader.valuesInBlock(blockNum),
                 [&](BlockRelation relation, uint32_t begin, uint32_t end) {
@@ -2483,7 +2607,7 @@ public:
             points(points), postings(postings), blockPlans(planPool, reader, weight.query),
             pointRanges(pointRanges), pointValueCount(pointValueCount),
             estimatedCost(estimatedCost), matchState(matchState), allMatch(allMatch) {
-        if (summary) columnCosts = priceColumn(reader, *summary);
+        if (summary) columnCosts = weight.priceColumn(reader, *summary, points || postings);
         if (points) {
           bool complement = useComplement(pointValueCount);
           uint64_t emitted = complement ? points->pointCount() - pointValueCount : pointValueCount;
@@ -2512,6 +2636,7 @@ public:
         // bound for multiple values per doc). Other suppliers retain the
         // column prior until resolution chooses a producer or verifier.
         double production = postings ? std::min(postingsPrice(), 64.0 * reader.numValues())
+            : column().flags ? POINT_INSTRUCTIONS * zonePrice(reader, column())
             : 64.0 * reader.numValues();
         // A dense single-valued column's leaf summary places the matches'
         // docids; sparse columns' value-less documents need not spread evenly.
@@ -2760,7 +2885,7 @@ public:
           }
         }
         double budget = SCAN_POINTS * (double)reader->numValues();
-        auto costs = priceColumn(*reader, *summary);
+        auto costs = priceColumn(*reader, *summary, true);
         if (costs.useZones) budget = std::min(budget, zonePrice(*reader, costs));
         if (query.forcedArm == ScorerArm::POSTINGS) budget = std::numeric_limits<double>::infinity();
         int64_t termsLower = 0;
@@ -2807,6 +2932,17 @@ public:
         int64_t possible = reader->numValues() - summary->outside;
         int64_t estimate = query.isExactSet() ? possible
             : summary->insideLower + (possible - summary->insideLower + 1) / 2;
+        // The leaves of a flag column say little about its yield, and half
+        // is far off for a rare flag. The sketch counts its two values.
+        if (possible != 0 && !query.isExactSet() && flagColumn(*reader)) {
+          const auto& sketch = reader->leafMeta().valueSketch();
+          if (!sketch.empty()) {
+            double below = sketch.countBelow(colMax);
+            estimate = std::clamp<int64_t>(std::llround(
+                query.getLo() <= colMin ? below : (double)reader->numValues() - below),
+                std::max<int64_t>(1, summary->insideLower), possible);
+          }
+        }
         cost = std::min<int64_t>(estimate, reader->docsWithField());
         matchState = possible == 0 ? Query::MatchState::EMPTY
             : summary->insideLower > 0 ? Query::MatchState::NONEMPTY
