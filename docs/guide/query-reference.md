@@ -104,7 +104,8 @@ The HTTP dialect also accepts the field-name form:
 | `fuzzy_rewrite` | The fuzzy `rewrite` for each term. Only with `fuzziness`. |
 
 Text values are analyzed with the resolved field analyzer. String values use
-their normalizer, if configured, and match as exact terms. Numeric and date
+their normalizer, if configured, and match as exact terms. Both need an
+indexed field; `match` on a column-only string is an error. Numeric and date
 values are coerced through the same rules as indexing and matched through
 their columns.
 
@@ -475,12 +476,14 @@ Use at most one lower bound (`gte` or `gt`) and one upper bound (`lte` or
 `lt`). Omit one side for an open range. With no bounds, the range becomes an
 exists query.
 
-Numeric and date fields compare column values. Date bounds accept epoch
+Numeric and date fields compare column values. A NaN in a float or double
+field is outside every range that has a bound. Date bounds accept epoch
 numbers in the field's unit (`ms` or `ns`), ISO-8601, partial dates, and date math; see
 [Dates and time zones](dates.md). String, ID, and text fields range over indexed
 terms in byte order with constant scores. Text bounds receive the field's
 normalization/folding but are not tokenized; STRING bounds use its normalizer.
 The bare field uses the value binding, including a range with no bounds.
+A term range with a bound needs an indexed field.
 Term ranges are subject to any operator-configured [Expansion limits](#expansion-limits).
 
 ## Expansion limits

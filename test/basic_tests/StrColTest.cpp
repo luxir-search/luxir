@@ -2112,3 +2112,35 @@ TEST_F(StrColTest, dictionarySortSkipsBlocksAndMatchesTheIndexedCopy) {
     EXPECT_GT(SkipStats::fieldSortBlocksSkipped, 0) << field;
   }
 }
+
+// A column-only string has no terms, so a query on its values must fail
+// rather than match nothing.
+TEST_F(StrColTest, columnOnlyStringRejectsTermQueries) {
+  CollectionHelper helper;
+  helper.index(flatdoc("id", "1", "color_s", "red", "color_sc", "red"), UpdateMessage::COMMIT);
+  auto run = [&](std::string query) {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(R"({"query":)" + query + "}", req->rawRequest(), req->mr);
+    req->collection("main").execute();
+    return req;
+  };
+  for (std::string_view query : {
+      R"({{"match":{{"field":"{}","val":"red"}}}})",
+      R"({{"match":{{"field":"{}","val":"RED","case_insensitive":true}}}})",
+      R"({{"match":{{"field":"{}","val":"rad","fuzziness":"1"}}}})",
+      R"({{"multi_match":{{"fields":["{}"],"text":"red"}}}})",
+      R"({{"fuzzy":{{"field":"{}","term":"rad"}}}})",
+      R"({{"range":{{"field":"{}","gte":"a"}}}})"}) {
+    SCOPED_TRACE(query);
+    auto indexed = run(std::vformat(query, std::make_format_args("color_s")));
+    ASSERT_OK(indexed);
+    EXPECT_EQ(1u, indexed->getDocs().size());
+    auto columnOnly = run(std::vformat(query, std::make_format_args("color_sc")));
+    EXPECT_FALSE(columnOnly->ok());
+    EXPECT_NE(std::string::npos, columnOnly->errorMsg().find("requires an indexed field")) << columnOnly->errorMsg();
+  }
+  // A range with no bounds is an exists query, which reads the column.
+  auto exists = run(R"({"range":{"field":"color_sc"}})");
+  ASSERT_OK(exists);
+  EXPECT_EQ(1u, exists->getDocs().size());
+}
