@@ -6,6 +6,7 @@
 #include "DestinationRuns.h"
 #include "luxir/reader/SegmentCore.h"
 #include "luxir/store/OperationReadScope.h"
+#include "luxir/store/ReadAdvice.h"
 #include "luxir/store/ReadScopeBinding.h"
 #include "luxir/reader/OwnershipShape.h"
 #include <map>
@@ -273,6 +274,7 @@ class SegmentMerger {
       IndexRamBudget::Guard ramGuard;
       SerialLane* borrowed = nullptr;
       int64_t logicalBytes = 0;
+      int64_t pins = 0;  // cache bytes its reads may hold, until it parks or ends
       int32_t streams = 0;
       bool helper = false;  // holds a BackgroundGate permit
       bool parked = false;  // held by a partition coordinator, no thread runs it
@@ -282,16 +284,18 @@ class SegmentMerger {
     public:
       BatchAdmission() = default;
       BatchAdmission(MergeAdmissionDriver& driver, IndexRamBudget::Guard&& guard, SerialLane* borrowed,
-                     int64_t cost, int32_t streams, bool helper = false)
-        : driver(&driver), ramGuard(std::move(guard)), borrowed(borrowed), logicalBytes(cost), streams(streams),
-          helper(helper) {}
+                     int64_t cost, int64_t pins, int32_t streams, bool helper = false)
+        : driver(&driver), ramGuard(std::move(guard)), borrowed(borrowed), logicalBytes(cost), pins(pins),
+          streams(streams), helper(helper) {}
       BatchAdmission(const BatchAdmission&) = delete;
       BatchAdmission& operator=(const BatchAdmission&) = delete;
 
       BatchAdmission(BatchAdmission&& other) noexcept
         : driver(other.driver), ramGuard(std::move(other.ramGuard)), borrowed(other.borrowed),
-          logicalBytes(other.logicalBytes), streams(other.streams), helper(other.helper), parked(other.parked) {
+          logicalBytes(other.logicalBytes), pins(other.pins), streams(other.streams), helper(other.helper),
+          parked(other.parked) {
         other.driver = nullptr;
+        other.pins = 0;
         other.streams = 0;
         other.helper = false;
         other.parked = false;
@@ -304,10 +308,12 @@ class SegmentMerger {
           ramGuard = std::move(other.ramGuard);
           borrowed = other.borrowed;
           logicalBytes = other.logicalBytes;
+          pins = other.pins;
           streams = other.streams;
           helper = other.helper;
           parked = other.parked;
           other.driver = nullptr;
+          other.pins = 0;
           other.streams = 0;
           other.helper = false;
           other.parked = false;
@@ -343,6 +349,7 @@ class SegmentMerger {
         const std::lock_guard<std::mutex> lock(driver->mutex);
         parked = true;
         driver->parked++;
+        driver->inFlightPins -= std::exchange(pins, 0);
       }
 
     private:
@@ -366,6 +373,7 @@ class SegmentMerger {
           if (borrowed) borrowed->busy = false;
           target->inFlight--;
           target->inFlightStreams -= releasedStreams;
+          target->inFlightPins -= std::exchange(pins, 0);
           if (wasParked) target->parked--;
         }
 
@@ -381,6 +389,7 @@ class SegmentMerger {
       int64_t postingBytes = 0;
       // Estimated merge work, for ordering only (postings and values processed).
       int64_t work = 0;
+      int64_t pins = 0;  // cache bytes its reads may hold at once
       int32_t streams = 0;
       std::string name;
       std::vector<MergeFieldInfo> fields;
@@ -404,6 +413,7 @@ class SegmentMerger {
     std::vector<Batch> pending;
     int32_t inFlight = 0;
     int32_t inFlightStreams = 0;
+    int64_t inFlightPins = 0;
     int32_t parked = 0;  // admissions in inFlight that no running task holds
     std::exception_ptr callbackFailure;
     IndexRamBudget::MergeDemandRegistration demandRegistration;
@@ -540,6 +550,11 @@ class SegmentMerger {
           int64_t pendingDemand = 0;
           for (size_t i = 0; i < pending.size(); i++) {
             Batch& candidate = pending[i];
+            // Batches read their inputs through the cache and pin what they
+            // hold. Too many at once would leave it nothing to evict, so this
+            // one waits for running ones to end; one alone always runs. It
+            // takes no virtual stream slots: a lighter batch may fit beside.
+            if (inFlight > parked && candidate.pins > merger.pinLimit - inFlightPins) continue;
             bool borrow = !candidate.lane->busy;
             int32_t streams = borrow ? 0 : candidate.streams;
             if (hypotheticalStreams + streams > maxStreams) continue;
@@ -574,9 +589,10 @@ class SegmentMerger {
             pending.erase(pending.begin() + (int64_t)i);
             inFlight++;
             inFlightStreams += streams;
+            inFlightPins += batch.pins;
             if (borrow) batch.lane->busy = true;
-            admission = BatchAdmission(*this, std::move(*guard), borrow ? batch.lane : nullptr, batch.cost, streams,
-                                    helper);
+            admission = BatchAdmission(*this, std::move(*guard), borrow ? batch.lane : nullptr, batch.cost,
+                                    batch.pins, streams, helper);
             haveBatch = true;
             admittedAny = true;
             break;
@@ -680,12 +696,18 @@ class SegmentMerger {
 
   MergeOrder order;
   bool reorder = false;
+  // What this merge's running batches may pin of the inputs' cache: half of
+  // it. Merges do not count each other's. No limit over uncached files.
+  int64_t pinLimit = std::numeric_limits<int64_t>::max();
+  uint64_t readWindow = READ_WINDOW_BYTES;
 public:
   // Resident descriptor batch and position payload per arbitrary term.
   size_t postingRunBytes = 1 << 20;
   // Bytes of one source stream a term merge keeps pinned over a cached file.
   // A single term larger than this is pinned whole.
-  static inline uint64_t readWindowBytes = 1 << 20;
+  // Smaller over a cache that could not hold a few batches of them.
+  static constexpr uint64_t READ_WINDOW_BYTES = 1 << 20;
+  static constexpr uint64_t MIN_READ_WINDOW_BYTES = 64 << 10;
   static inline int64_t storedRunBodyBytes = MergeCostModel::STORED_RUN_BODY_BYTES;
 
   const MergeOrder& placement() const { return order; }
@@ -725,6 +747,7 @@ public:
     termPartitionMinRangeBytes(termPartitionMinRangeBytes),
     termPartitionMaxRanges(termPartitionMaxRanges), ordMapSpillMinBytes(ordMapSpillMinBytes), order(inputs, schema.indexSort, reservations)
   {
+    boundPins();
     assert(termPartitionMinBytes >= 0 && termPartitionMinRangeBytes > 0);
     assert(termPartitionMaxRanges == MergeCostModel::DERIVED_TERM_RANGES
            || (termPartitionMaxRanges >= 2
@@ -1017,6 +1040,7 @@ private:
         std::string_view resource = batch.name;
         Signal::emit("storedFieldsMergePlan", &resource, &batch.cost, &batch.bootstrapStoredDictionary);
       }
+      batch.pins = estimatePins(batch.fields);
       batch.body = [this](MergeAdmissionDriver& driver, MergeAdmissionDriver::Batch& current,
                           MergeAdmissionDriver::BatchAdmission& admission) {
         mergeField(*current.space, current, driver, admission);
@@ -1521,6 +1545,92 @@ public:
   }
 
 private:
+  // A term merge holds a window of the dictionary, docs and positions of each
+  // source. The cache pins whole chunks, so a window costs up to two more.
+  static constexpr int64_t TERM_WINDOWS = 3;
+  static constexpr int64_t PINNED_CHUNK_SLACK = 128 << 10;
+  static constexpr int64_t PIN_LANES = 4;  // Term batches the window size leaves room for.
+
+  void boundPins() {
+    uint64_t capacity = UINT64_MAX;
+    for (const auto& input : inputs) {
+      input.core->forEachBaseFile([&](uint32_t number, uint64_t) {
+        // Zero is a cache without a limit of its own.
+        if (auto bytes = ReadAdvice::dataCapacity(*input.core->getFile(number))) capacity = std::min(capacity, bytes);
+      });
+    }
+    if (capacity > (uint64_t)std::numeric_limits<int64_t>::max()) return;
+    pinLimit = (int64_t)(capacity / 2);
+    auto share = pinLimit / (PIN_LANES * TERM_WINDOWS * std::max<int64_t>(1, (int64_t)inputs.size()));
+    readWindow = std::bit_floor((uint64_t)std::clamp<int64_t>(share - PINNED_CHUNK_SLACK, MIN_READ_WINDOW_BYTES,
+                                                              READ_WINDOW_BYTES));
+  }
+
+  bool boundsPins() const { return pinLimit != std::numeric_limits<int64_t>::max(); }
+
+  // One source's part of a term walk: the block offsets and a window of each
+  // stream it has. A single term larger than the window is pinned whole and
+  // is not foreseen here.
+  int64_t termPins(const DecodedFieldRecord& info) const {
+    if (!boundsPins() || !info.terms()) return 0;
+    uint64_t docs = 0, positions = 0;
+    for (const auto& run : info.terms()->runs) {
+      docs = std::max(docs, run.docs.bytes);
+      positions = std::max(positions, run.positions.bytes);
+    }
+    int64_t pins = (int64_t)info.termBlockOffsets().bytes;
+    for (auto bytes : {info.terms()->dictionaryBytes, docs, positions})
+      if (bytes) pins += (int64_t)std::min(bytes, readWindow) + PINNED_CHUNK_SLACK;
+    return pins;
+  }
+
+  int64_t termPins(std::span<MergeFieldInfo* const> fields) const {
+    int64_t pins = 0;
+    for (const auto* field : fields) pins += termPins(*field->record);
+    return pins;
+  }
+
+  // The parts of one source's column that its reader holds whole, and a page
+  // of the values.
+  static int64_t columnPins(const DecodedFieldRecord& info, int32_t maxDoc) {
+    uint64_t pins = PINNED_CHUNK_SLACK + ColumnRange::PAGE_BYTES;
+    pins += info.docsBitmap().bytes + info.endValueRanks().bytes + info.owners().bytes;
+    if (const auto* number = info.numberColumn()) pins += number->index().bytes;
+    if (const auto* ords = info.ordColumn()) pins += ords->valuesBytes + info.ordBlockMetadata(maxDoc).bytes;
+    if (const auto* bytes = info.bytesColumn()) {
+      pins += bytes->endOffsets.bytes;
+      if (bytes->dictionary())
+        pins += bytes->values.bytes + field_parts::ordBlockMetadata(*bytes, info.numValues).bytes;
+    }
+    return (int64_t)pins;
+  }
+
+  int64_t estimatePins(std::span<const MergeFieldInfo> fields) const {
+    if (!boundsPins()) return 0;
+    int64_t pins = 0, columns = 0, widest = 0;
+    bool replaysOrds = std::ranges::any_of(fields, [](const auto& f) { return replaysOrdColumn(*f.record); });
+    for (const auto& field : fields) {
+      const auto& info = *field.record;
+      int32_t maxDoc = field.seg->postingsReader->maxDoc();
+      pins += termPins(info);
+      if (info.norms()) pins += (int64_t)info.normsValues(maxDoc).bytes;
+      if (const auto* stored = info.stored())
+        pins += 2 * PINNED_CHUNK_SLACK + (int64_t)(stored->firstDocs.bytes + stored->chunkOffsets.bytes);
+      if (info.points() && hasOneDimensionalPoints(info.type, info.flags))
+        pins += PINNED_CHUNK_SLACK + (int64_t)(std::min(info.points()->leavesBytes, readWindow) + info.pointsDirectory().bytes);
+      // Which documents have the field, for norms and presence.
+      if (!info.hasColumn()) pins += (int64_t)info.docsBitmap().bytes;
+      // Without a replay the postings give the ordinals.
+      if (!info.hasColumn() || (info.ordColumn() && !replaysOrds)) continue;
+      auto column = columnPins(info, maxDoc);
+      columns += column;
+      widest = std::max(widest, column);
+    }
+    // Sources are read one after another, unless their rows interleave or
+    // their ordinals are replayed together.
+    return pins + (reorder || replaysOrds ? columns : widest);
+  }
+
   // In postings and values processed. A merged term is a heap step over the
   // sources plus per-term encoding, worth many postings.
   static int64_t estimateWork(std::span<const MergeFieldInfo> fields) {
@@ -1979,8 +2089,8 @@ private:
   // Visit the contributors to each term in physical extent order. The visitor
   // consumes the current group before any of its dictionary states are reused.
   template<bool byOrdinal = false>
-  static void visitMergedTerms(std::span<MergeFieldInfo*> compactFields, const std::optional<std::string>& lower,
-                               const std::optional<std::string>& upper, MemPool& pool, auto visitTerm) {
+  void visitMergedTerms(std::span<MergeFieldInfo*> compactFields, const std::optional<std::string>& lower,
+                               const std::optional<std::string>& upper, MemPool& pool, auto visitTerm) const {
     struct TermsEnumIdx {
       TermsEnum tenum;
       size_t idx;
@@ -2012,7 +2122,7 @@ private:
       if (bounds && boundsExcludeTermRange(*bounds, lower, true, upper, false)) continue;
       bool cached = field->seg->postingsReader->core().isCached(field->record->terms()->dictionaryBlocks());
       bool ordinal = byOrdinal || cached;
-      if (cached) blocks[idx].window = readWindowBytes;
+      if (cached) blocks[idx].window = readWindow;
       auto open = [&] {
         if (ordinal) return TermsEnum(pool, *field->seg->postingsReader, *field->record, TermsEnum::Exact{});
         return TermsEnum(pool, *field->seg->postingsReader, *field->record);
@@ -2178,12 +2288,13 @@ private:
     field_parts::Slice covered;
     ReadView bytes;
   public:
-    ReadView view(SegmentCore& core, field_parts::Slice part, field_parts::Slice run, PartKind kind) {
+    ReadView view(SegmentCore& core, field_parts::Slice part, field_parts::Slice run, PartKind kind,
+                  uint64_t window) {
       uint64_t start = part.location.offset();
       if (!pin || part.location.filenum() != covered.location.filenum() || start < covered.location.offset()
           || start + part.bytes > covered.location.offset() + covered.bytes) {
         auto rest = run.location.offset() + run.bytes - start;
-        covered = {part.location, std::min(rest, std::max(readWindowBytes, part.bytes))};
+        covered = {part.location, std::min(rest, std::max(window, part.bytes))};
         bytes = {};
         pin.reset();
         bytes = withReadScope(&pin.emplace().scope, [&] { return core.slice(covered, kind); });
@@ -2199,16 +2310,16 @@ private:
   // The current term's postings state. Over a cached file only windows of the
   // run are pinned; the state then lasts until this source's next call.
   template<DocsEnumTier Tier>
-  static TermsEnum::PostingsState termPostings(TermsEnum& terms, MergeFieldInfo& field, PostingWindows& windows) {
+  TermsEnum::PostingsState termPostings(TermsEnum& terms, MergeFieldInfo& field, PostingWindows& windows) const {
     auto& core = field.seg->postingsReader->core();
     if (!core.isCached(field.record->terms()->dictionaryBlocks())) return terms.postingsState();
     TermsEnum::PostingsFacts facts;
     terms.postingsFacts(facts);
     const auto& run = terms.dictionaryRun();
-    facts.bindDocs(facts.docs.bytes ? windows.docs.view(core, facts.docs, run.docs, PartKind::DOCS) : ReadView());
+    facts.bindDocs(facts.docs.bytes ? windows.docs.view(core, facts.docs, run.docs, PartKind::DOCS, readWindow) : ReadView());
     if constexpr (Tier == DocsEnumTier::POSITIONS) {
       if (facts.positions.bytes)
-        facts.bindPositions(windows.positions.view(core, facts.positions, run.positions, PartKind::POSITIONS));
+        facts.bindPositions(windows.positions.view(core, facts.positions, run.positions, PartKind::POSITIONS, readWindow));
     }
     // The frontier borrows the dictionary block; the writer computes its own.
     facts.state.termImpactFrontier = {};
@@ -2650,6 +2761,7 @@ private:
         batch.work = planBytes == 0 ? fieldWork / (int64_t) outputs.size()
             : (int64_t) ((__int128) fieldWork * outputs[i]->plan.bytes / planBytes);
         batch.streams = MergeCostModel::TERM_RANGE_STREAMS;
+        batch.pins = merger.termPins(compactFields);
         batch.name = std::string(std::string_view(sourceField.name)) + "#" + std::to_string(i);
         batch.body = [self, i](MergeAdmissionDriver&, MergeAdmissionDriver::Batch& current,
                                MergeAdmissionDriver::BatchAdmission&) {
@@ -3625,10 +3737,12 @@ private:
   void mergePointRuns(std::span<MergeFieldInfo*> sortedFields, Emit emit) {
     auto poolGuard = MemPool::threadLocalPoolGuard();
     MemPool& pool = poolGuard.pool();
+    // Each run decodes its leaves in order.
+    std::vector<std::unique_ptr<ColumnRange>> windows;
     auto makeRun = [&](MergeFieldInfo* field) {
       if (field->record->points()) {
         auto* reader = pool.make<PointsReader>(
-            *field->seg->postingsReader, *field->record);
+            *field->seg->postingsReader, *field->record, windows.emplace_back(std::make_unique<ColumnRange>(readWindow)).get());
         return PointRun(*field->seg, *reader, pool, field->emittedValues);
       }
       return PointRun(*field->seg, synthesizePointRun(*field));

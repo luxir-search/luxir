@@ -176,10 +176,10 @@ TEST(DirectWriterTest, VersityCacheLimitedMergeWaitsForInputChange) {
     ASSERT_NO_FATAL_FAILURE(buildMergeCorpus(writer, MergeCorpus::SMALL, 32000));
     inputs = inputInventory(writer, bucket.options.bucket, bucket.prefix);
   }
-  ASSERT_GT(inputs.largestRun, 2 * MiB);
+  ASSERT_GT(inputs.largestRun, kTooSmallCache);
   SignalGate starts("mergeStart"), stageReads("mergeStageCopy");
   {
-    LuxirNode writer(bucket.config(cold, 2 * MiB), Mode::PULL);
+    LuxirNode writer(bucket.config(cold, kTooSmallCache), Mode::PULL);
     CollectionHelper helper(writer);
     auto index = helper.getIndexWriter();
     auto select = [&] {
@@ -220,7 +220,7 @@ TEST(DirectWriterTest, VersityCacheLimitedMergeWaitsForInputChange) {
   }
   {
     uint64_t size = numberedBytes(inputs);
-    LuxirNode writer(bucket.config(smallerAllowance, 2 * MiB, size - 1), Mode::PULL);
+    LuxirNode writer(bucket.config(smallerAllowance, kTooSmallCache, size - 1), Mode::PULL);
     auto index = CollectionHelper(writer).getIndexWriter();
     index->setMergeFactor(3);
     index->testDrain();
@@ -238,7 +238,7 @@ TEST(DirectWriterTest, VersityCacheLimitedMergeWaitsForInputChange) {
     EXPECT_FALSE(result.success);
     EXPECT_EQ("cache_memory_limit", result.error_code);
     EXPECT_TRUE(result.error_message.contains("staging=limit")) << result.error_message;
-    EXPECT_TRUE(result.error_message.contains("cache.bytes=2097152"));
+    EXPECT_TRUE(result.error_message.contains(std::format("cache.bytes={}", kTooSmallCache)));
     EXPECT_TRUE(result.error_message.contains(std::format("stage_input_bytes={}", size)));
     auto stats = writer.collections().objectMergeStageStats().value();
     EXPECT_EQ(2u, stats.fallback_limit);

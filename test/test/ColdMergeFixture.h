@@ -28,6 +28,9 @@ struct ColdMergeBucket {
   }
 };
 
+// Merging the SMALL corpus over a cache of this size fails with "cache full", even one batch at a time.
+inline constexpr uint64_t kTooSmallCache = 448 << 10;
+
 inline bool numbered(const InputInventory::File& file) {
   return file.kind.starts_with("primary/") || file.kind.starts_with("spill/");
 }
