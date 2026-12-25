@@ -129,6 +129,7 @@ defaults and constraints are described in the comments and guides.
 - [`ExistsQuery`](#message-luxir.existsquery)
 - [`ExprOp`](#message-luxir.exprop)
 - [`ExprQuery`](#message-luxir.exprquery)
+- [`ExprRerank`](#message-luxir.exprrerank)
 - [`FacetResult`](#message-luxir.facetresult)
 - [`FieldBytesStats`](#message-luxir.fieldbytesstats)
 - [`FieldDef`](#message-luxir.fielddef)
@@ -181,8 +182,10 @@ defaults and constraints are described in the comments and guides.
 - [`OutcomeStats`](#message-luxir.outcomestats)
 - [`PhraseOptions`](#message-luxir.phraseoptions)
 - [`PhraseQuery`](#message-luxir.phrasequery)
+- [`PhraseRerank`](#message-luxir.phrasererank)
 - [`PluginOp`](#message-luxir.pluginop)
 - [`PluginQuery`](#message-luxir.pluginquery)
+- [`PluginRerank`](#message-luxir.pluginrerank)
 - [`PrefixQuery`](#message-luxir.prefixquery)
 - [`PressureStats`](#message-luxir.pressurestats)
 - [`ProcessIoStats`](#message-luxir.processiostats)
@@ -210,6 +213,8 @@ defaults and constraints are described in the comments and guides.
 - [`ReplicationInstalled`](#message-luxir.replicationinstalled)
 - [`ReplicationStatus`](#message-luxir.replicationstatus)
 - [`ReplicationTenant`](#message-luxir.replicationtenant)
+- [`RerankSignal`](#message-luxir.reranksignal)
+- [`RerankStage`](#message-luxir.rerankstage)
 - [`RescoreQuery`](#message-luxir.rescorequery)
 - [`RowSpaceStats`](#message-luxir.rowspacestats)
 - [`RrfFusion`](#message-luxir.rrffusion)
@@ -261,6 +266,7 @@ defaults and constraints are described in the comments and guides.
 - [`VectorAnnDef`](#message-luxir.vectoranndef)
 - [`VectorAnnDef.Pq`](#message-luxir.vectoranndef.pq)
 - [`VectorAnnDef.RaBitQ`](#message-luxir.vectoranndef.rabitq)
+- [`VectorRerank`](#message-luxir.vectorrerank)
 - [`Warning`](#message-luxir.warning)
 - [`WeightedField`](#message-luxir.weightedfield)
 - [`WildcardQuery`](#message-luxir.wildcardquery)
@@ -1281,6 +1287,19 @@ An expression in the Luxir query language, with strict syntax and precise parse 
 | <a id="field-luxir.exprquery.q"></a>[`q`](#field-luxir.exprquery.q) | 1 | `string` | singular | the expression |
 | <a id="field-luxir.exprquery.vars"></a>[`vars`](#field-luxir.exprquery.vars) | 2 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map | Values referenced from the expression as $name. Bound as VALUES (never re-parsed as syntax), so end-user input is safe to pass through: {"q": "simple\_query($input, fields=\[title\])", "vars": {"input": ...}}. |
 
+<a id="message-luxir.exprrerank"></a>
+
+### luxir.ExprRerank
+
+A value expression over the hit's scores, named signals and columns.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.exprrerank.expr"></a>[`expr`](#field-luxir.exprrerank.expr) | 1 | `string` | singular |  |
+| <a id="field-luxir.exprrerank.signals"></a>[`signals`](#field-luxir.exprrerank.signals) | 2 | map&lt;`string`, [`RerankSignal`](#message-luxir.reranksignal)&gt; | map |  |
+
 <a id="message-luxir.facetresult"></a>
 
 ### luxir.FacetResult
@@ -1510,6 +1529,7 @@ Required fusion method: exactly one.
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
 | <a id="field-luxir.fusion.row_ops"></a>[`row_ops`](#field-luxir.fusion.row_ops) | 28 | map&lt;`string`, [`SearchOp`](#message-luxir.searchop)&gt; | map | Operations evaluated on each returned fused row, as TopDocs.row\_ops. domain.replay may name a clause of any enabled source or of filter. |
+| <a id="field-luxir.fusion.rerank"></a>[`rerank`](#field-luxir.fusion.rerank) | 31 | [`RerankStage`](#message-luxir.rerankstage) | repeated | Second-phase ranking stages over the fused list, applied in order. |
 | <a id="field-luxir.fusion.decorate"></a>[`decorate`](#field-luxir.fusion.decorate) | 27 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map | Plugin result decorators, executed only for emitted rows. |
 | <a id="field-luxir.fusion.sources"></a>[`sources`](#field-luxir.fusion.sources) | 1 | map&lt;`string`, [`TopDocs`](#message-luxir.topdocs)&gt; | map | Named source queries. At least one source is required. |
 | <a id="field-luxir.fusion.filter"></a>[`filter`](#field-luxir.fusion.filter) | 2 | [`Filter`](#message-luxir.filter) | repeated | Filters applied to every source. except\_ops is not supported here or in source filters. |
@@ -2261,6 +2281,21 @@ Phrase matching options. A present empty message requests an exact phrase.
 | <a id="field-luxir.phrasequery.positions"></a>[`positions`](#field-luxir.phrasequery.positions) | 15 | `int32` | repeated | optional positions of the terms |
 | <a id="field-luxir.phrasequery.analyzer"></a>[`analyzer`](#field-luxir.phrasequery.analyzer) | 7 | `string` | singular | Analyzes text or words with this named analyzer instead of the field's; the same names as Match.analyzer. Not valid with terms or terms\_bin. |
 
+<a id="message-luxir.phrasererank"></a>
+
+### luxir.PhraseRerank
+
+Phrase and proximity scores, summed over fields and phrases.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.phrasererank.text"></a>[`text`](#field-luxir.phrasererank.text) | 1 | `string` | singular | analyzed by each field's own analyzer |
+| <a id="field-luxir.phrasererank.fields"></a>[`fields`](#field-luxir.phrasererank.fields) | 2 | [`WeightedField`](#message-luxir.weightedfield) | repeated | text fields with positions or stored\_phrases |
+| <a id="field-luxir.phrasererank.slop"></a>[`slop`](#field-luxir.phrasererank.slop) | 3 | `int32` | singular | as PhraseQuery.slop |
+| <a id="field-luxir.phrasererank.shingles"></a>[`shingles`](#field-luxir.phrasererank.shingles) | 4 | `int32` | repeated | Lengths, in words, of the runs of consecutive words to score as phrases: \[2, 3\] scores every pair and every triple. Unset scores the whole text as one phrase. Each length must be in 2..10. |
+
 <a id="message-luxir.pluginop"></a>
 
 ### luxir.PluginOp
@@ -2287,6 +2322,19 @@ A query type registered by a compiled-in plugin (see docs/dev/plugins.md). The J
 |---|---|---|---|---|
 | <a id="field-luxir.pluginquery.name"></a>[`name`](#field-luxir.pluginquery.name) | 1 | `string` | singular |  |
 | <a id="field-luxir.pluginquery.params"></a>[`params`](#field-luxir.pluginquery.params) | 2 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map |  |
+
+<a id="message-luxir.pluginrerank"></a>
+
+### luxir.PluginRerank
+
+A stage registered by a compiled-in plugin. JSON also accepts the registered name as the arm key: {"my\_ranker": {...}}.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.pluginrerank.name"></a>[`name`](#field-luxir.pluginrerank.name) | 1 | `string` | singular |  |
+| <a id="field-luxir.pluginrerank.params"></a>[`params`](#field-luxir.pluginrerank.params) | 2 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map |  |
 
 <a id="message-luxir.prefixquery"></a>
 
@@ -2776,6 +2824,49 @@ Full catalog for a discovery cursor, scoped to this source boot.
 |---|---|---|---|---|
 | <a id="field-luxir.replicationtenant.tenant"></a>[`tenant`](#field-luxir.replicationtenant.tenant) | 1 | `string` | singular |  |
 | <a id="field-luxir.replicationtenant.revision"></a>[`revision`](#field-luxir.replicationtenant.revision) | 2 | `uint64` | singular |  |
+
+<a id="message-luxir.reranksignal"></a>
+
+### luxir.RerankSignal
+
+One named input of an ExprRerank, computed for every hit in the window.
+
+[Source](../../protos/luxir_types.proto)
+
+<a id="oneof-luxir.reranksignal.kind"></a>
+
+**oneof `kind`:** at most one member can be set.
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.reranksignal.vector"></a>[`vector`](#field-luxir.reranksignal.vector) | 1 | [`VectorRerank`](#message-luxir.vectorrerank) | oneof [`kind`](#oneof-luxir.reranksignal.kind) |  |
+| <a id="field-luxir.reranksignal.query"></a>[`query`](#field-luxir.reranksignal.query) | 2 | [`Query`](#message-luxir.query) | oneof [`kind`](#oneof-luxir.reranksignal.kind) |  |
+| <a id="field-luxir.reranksignal.phrase"></a>[`phrase`](#field-luxir.reranksignal.phrase) | 3 | [`PhraseRerank`](#message-luxir.phrasererank) | oneof [`kind`](#oneof-luxir.reranksignal.kind) |  |
+
+<a id="message-luxir.rerankstage"></a>
+
+### luxir.RerankStage
+
+Rescores or reorders the first \`window\` hits of a ranked list, after segments (or fusion sources) merge and before paging. Hits below the window keep their order and score, below the window's hits.
+
+[Source](../../protos/luxir_types.proto)
+
+<a id="oneof-luxir.rerankstage.kind"></a>
+
+**oneof `kind`:** at most one member can be set.
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.rerankstage.vector"></a>[`vector`](#field-luxir.rerankstage.vector) | 1 | [`VectorRerank`](#message-luxir.vectorrerank) | oneof [`kind`](#oneof-luxir.rerankstage.kind) |  |
+| <a id="field-luxir.rerankstage.query"></a>[`query`](#field-luxir.rerankstage.query) | 2 | [`Query`](#message-luxir.query) | oneof [`kind`](#oneof-luxir.rerankstage.kind) | the hit's score under another query |
+| <a id="field-luxir.rerankstage.phrase"></a>[`phrase`](#field-luxir.rerankstage.phrase) | 3 | [`PhraseRerank`](#message-luxir.phrasererank) | oneof [`kind`](#oneof-luxir.rerankstage.kind) |  |
+| <a id="field-luxir.rerankstage.expr"></a>[`expr`](#field-luxir.rerankstage.expr) | 4 | [`ExprRerank`](#message-luxir.exprrerank) | oneof [`kind`](#oneof-luxir.rerankstage.kind) |  |
+| <a id="field-luxir.rerankstage.plugin"></a>[`plugin`](#field-luxir.rerankstage.plugin) | 5 | [`PluginRerank`](#message-luxir.pluginrerank) | oneof [`kind`](#oneof-luxir.rerankstage.kind) |  |
+| <a id="field-luxir.rerankstage.window"></a>[`window`](#field-luxir.rerankstage.window) | 10 | `int32` | optional | Default 100, 1..10000. Independent of offset and limit, and never larger than the previous stage's window. |
+| <a id="field-luxir.rerankstage.combine"></a>[`combine`](#field-luxir.rerankstage.combine) | 11 | `string` | singular | The hit's new score, from \_rerank (this stage's score) and score (its score coming in). Unset: \_rerank. Required with query and phrase. |
+| <a id="field-luxir.rerankstage.vars"></a>[`vars`](#field-luxir.rerankstage.vars) | 12 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map | $variables of combine or expr.expr |
+| <a id="field-luxir.rerankstage.on_error"></a>[`on_error`](#field-luxir.rerankstage.on_error) | 13 | `string` | singular | fail (default) fails the request; skip leaves the stage's input untouched and adds a rerank\_skipped warning. |
+| <a id="field-luxir.rerankstage.score_column"></a>[`score_column`](#field-luxir.rerankstage.score_column) | 14 | `string` | singular | returns this stage's own score per hit |
 
 <a id="message-luxir.rescorequery"></a>
 
@@ -3475,6 +3566,7 @@ Restricts which terms of a STRING or ID field can become ordinary buckets of a F
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
+| <a id="field-luxir.topdocs.rerank"></a>[`rerank`](#field-luxir.topdocs.rerank) | 28 | [`RerankStage`](#message-luxir.rerankstage) | repeated | Second-phase ranking stages, applied in order. |
 | <a id="field-luxir.topdocs.row_ops"></a>[`row_ops`](#field-luxir.topdocs.row_ops) | 26 | map&lt;`string`, [`SearchOp`](#message-luxir.searchop)&gt; | map | Operations evaluated on each returned row, with that row as incoming domain. |
 | <a id="field-luxir.topdocs.decorate"></a>[`decorate`](#field-luxir.topdocs.decorate) | 25 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map | Plugin result decorators, executed only for emitted rows. |
 | <a id="field-luxir.topdocs.query"></a>[`query`](#field-luxir.topdocs.query) | 1 | [`Query`](#message-luxir.query) | singular | unset selects all documents (browse / filter-only search) |
@@ -3702,6 +3794,19 @@ Approximate nearest-neighbor index settings for a VECTOR field: the codec and pa
 |---|---|---|---|---|
 | <a id="field-luxir.vectoranndef.rabitq.bits"></a>[`bits`](#field-luxir.vectoranndef.rabitq.bits) | 1 | `int32` | optional | Bits per dimension, 0..9. Absent or 0: 2 below 384 stored dims, 1 at or above. Above 1 (extended RaBitQ) a 1-bit pass prunes with the error bound and survivors are re-estimated with the extra bits. |
 | <a id="field-luxir.vectoranndef.rabitq.query_bits"></a>[`query_bits`](#field-luxir.vectoranndef.rabitq.query_bits) | 2 | `int32` | optional | Query quantization bits, 0..8; 0 scans with the float query. Absent: 4. Read at search time, so a change applies to existing overlays. |
+
+<a id="message-luxir.vectorrerank"></a>
+
+### luxir.VectorRerank
+
+Exact similarity between the stored vectors of a field and a query vector, under the field's metric. A multi-valued field scores its closest vector.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.vectorrerank.field"></a>[`field`](#field-luxir.vectorrerank.field) | 1 | `string` | singular |  |
+| <a id="field-luxir.vectorrerank.query"></a>[`query`](#field-luxir.vectorrerank.query) | 2 | [`Vector`](#message-luxir.vector) | singular |  |
 
 <a id="message-luxir.warning"></a>
 

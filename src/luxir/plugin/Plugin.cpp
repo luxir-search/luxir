@@ -41,7 +41,7 @@ PluginRegistry& PluginRegistry::global() {
 
 Registries Registries::global() {
   return {PluginRegistry::global(), AnalysisRegistry::global(), StorageRegistry::global(), QueryRegistry::global(),
-          SearchOpRegistry::global(), HttpRouteRegistry::global(), HitDecoratorRegistry::global(),
+          SearchOpRegistry::global(), HttpRouteRegistry::global(), HitDecoratorRegistry::global(), RerankerRegistry::global(),
           MergePolicyRegistry::global(), SegmentOverlayRegistry::global(), FieldTypeRegistry::global(),
           PluginValueFunctionRegistry::global()};
 }
@@ -54,6 +54,7 @@ void Registries::freeze() {
   searchOps.freeze();
   http.freeze();
   hitDecorators.freeze();
+  rerankers.freeze();
   mergePolicies.freeze();
   segmentOverlays.freeze();
   fieldTypes.freeze();
@@ -79,6 +80,9 @@ void initPlugins(void (*addPlugins)(PluginRegistry&)) {
     };
     api::pluginArmNames.isDecorator = [](std::string_view name) {
       return HitDecoratorRegistry::global().contains(name);
+    };
+    api::pluginArmNames.isReranker = [](std::string_view name) {
+      return RerankerRegistry::global().find(name) != nullptr;
     };
     api::pluginArmNames.isOp = [](std::string_view name) {
       return SearchOpRegistry::global().find(name) != nullptr;

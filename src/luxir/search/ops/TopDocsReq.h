@@ -28,6 +28,7 @@
 #include "luxir/search/EmitDocs.h"
 #include "luxir/search/FieldSortCollector.h"
 #include "luxir/search/MergeableCollector.h"
+#include "luxir/search/Reranker.h"
 #include "luxir/search/SortField.h"
 #include "luxir/search/SearchRequest.h"
 #include "luxir/util/AtomicMerger.h"
@@ -217,6 +218,8 @@ public:
 
   // Bind the decorators against this source's materialized query.
   void bindDecorators();
+  RerankPlan rerank;
+  void bindRerank();
   // Open the execution context on demand if cache-first selection omitted it.
   Query::Context& decoratorQueryContext();
   // Check execution traits after materializing a row operation.
@@ -3157,6 +3160,7 @@ public:
     size_t bytes = saturatingAdd(sizeof(CalcBase), heap);
     bytes = saturatingAdd(
         bytes, view->segments().size() * 4 * sizeof(DomainHandle));
+    bytes = saturatingAdd(bytes, rerank.residentBytes(topCount, 0));
     for (const auto& [name, child] : subOps) {
       unused(name);
       bytes = saturatingAdd(bytes, child->facetBucketResidentBytes());

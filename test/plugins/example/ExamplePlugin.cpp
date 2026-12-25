@@ -25,6 +25,9 @@
 #include "test/StrictStorage.h"
 #include "luxir/server/UpdateSubmission.h"
 
+void registerExampleReranker(luxir::RerankerRegistry&);
+void registerMmrReranker(luxir::RerankerRegistry&);
+
 namespace luxir::example {
 
 namespace {
@@ -380,6 +383,8 @@ public:
   PluginInfo info() const override { return {"example", "1.0", "exercises the plugin framework"}; }
 
   void registerComponents(Registries& r) override {
+    registerExampleReranker(r.rerankers);
+    registerMmrReranker(r.rerankers);
     r.analysis.addFilter("example_reverse", [](const api::AnalyzerComponent& def) {
       noParams(def);
       struct Factory : TokenFilterFactory {

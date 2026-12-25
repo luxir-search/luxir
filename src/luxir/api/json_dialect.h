@@ -720,6 +720,91 @@ struct from<JSON, luxir::api::SearchOp> {
   }
 };
 
+// ----- ExprRerank: bare string = expr-only sugar -----
+template <>
+struct from<JSON, luxir::api::ExprRerank> {
+  template <auto Opts>
+  static void op(luxir::api::ExprRerank &value, hpp_proto::concepts::is_non_owning_context auto &ctx,
+                 auto &it, auto &end) {
+    if constexpr (!check_ws_handled(Opts)) {
+      if (skip_ws<Opts>(ctx, it, end)) return;
+    }
+    static constexpr auto O = ws_handled<Opts>();
+    if ((char)*it == '"') {
+      util::from_json<O>(value.expr, ctx, it, end);
+      return;
+    }
+    static constexpr auto V = opening_handled_off<ws_handled_off<Opts>()>();
+    std::string_view key;
+    decltype(auto) keyTarget = ::hpp_proto::detail::as_modifiable(ctx, key);
+    util::scan_object_fields<O, true>(
+        ctx, it, end, keyTarget, [](auto &, auto &) {},
+        [&](auto &vit, auto &vend) {
+          if (key == "expr") {
+            util::from_json<V>(value.expr, ctx, vit, vend);
+          } else if (key == "signals") {
+            decltype(auto) signals = ::hpp_proto::detail::as_modifiable(ctx, value.signals);
+            glz::util::parse_repeated<V>(true, signals, ctx, vit, vend);
+          } else {
+            ctx.error = error_code::unknown_key;
+            return true;
+          }
+          return bool(ctx.error);
+        },
+        [](auto &, auto &) {});
+  }
+};
+
+// ----- RerankStage: one kind arm beside the stage options; a registered
+// plugin name reads as the plugin arm -----
+template <>
+struct from<JSON, luxir::api::RerankStage> {
+  template <auto Opts>
+  static void op(luxir::api::RerankStage &value, hpp_proto::concepts::is_non_owning_context auto &ctx,
+                 auto &it, auto &end) {
+    namespace api = luxir::api;
+    static constexpr auto V = opening_handled_off<ws_handled_off<Opts>()>();
+    std::string_view key;
+    decltype(auto) keyTarget = ::hpp_proto::detail::as_modifiable(ctx, key);
+    util::scan_object_fields<Opts, true>(
+        ctx, it, end, keyTarget, [](auto &, auto &) {},
+        [&](auto &vit, auto &vend) {
+          if (key == "window") {
+            util::from_json<V>(value.window, ctx, vit, vend);
+          } else if (key == "combine") {
+            util::from_json<V>(value.combine, ctx, vit, vend);
+          } else if (key == "vars") {
+            decltype(auto) vars = ::hpp_proto::detail::as_modifiable(ctx, value.vars);
+            glz::util::parse_repeated<V>(true, vars, ctx, vit, vend);
+          } else if (key == "on_error") {
+            util::from_json<V>(value.on_error, ctx, vit, vend);
+          } else if (key == "score_column") {
+            util::from_json<V>(value.score_column, ctx, vit, vend);
+          } else if (value.kind.index() != 0) {
+            ctx.error = error_code::syntax_error;
+            ctx.custom_error_message = "a rerank stage takes exactly one kind";
+          } else if (key == "vector") {
+            util::from_json<V>(value.kind.template emplace<api::VectorRerank>(), ctx, vit, vend);
+          } else if (key == "query") {
+            util::from_json<V>(value.kind.template emplace<api::Query>(), ctx, vit, vend);
+          } else if (key == "phrase") {
+            util::from_json<V>(value.kind.template emplace<api::PhraseRerank>(), ctx, vit, vend);
+          } else if (key == "expr") {
+            util::from_json<V>(value.kind.template emplace<api::ExprRerank>(), ctx, vit, vend);
+          } else if (key == "plugin") {
+            util::from_json<V>(value.kind.template emplace<api::PluginRerank>(), ctx, vit, vend);
+          } else if (api::isPluginRerankArm(key)) {
+            auto &plugin = value.kind.template emplace<api::PluginRerank>();
+            readPluginArm<V>(key, plugin.name, plugin.params, (std::nullptr_t *)nullptr, ctx, vit, vend);
+          } else {
+            ctx.error = error_code::unknown_key;
+          }
+          return bool(ctx.error);
+        },
+        [](auto &, auto &) {});
+  }
+};
+
 // ----- WeightedField: canonical object, or name/name^weight string sugar -----
 template <>
 struct from<JSON, luxir::api::WeightedField> {
@@ -1648,6 +1733,9 @@ struct from<JSON, luxir::api::TopDocs> {
           } else if (key == "ops") {
             decltype(auto) ops = ::hpp_proto::detail::as_modifiable(ctx, value.ops);
             glz::util::parse_repeated<O>(true, ops, ctx, vit, vend);
+          } else if (key == "rerank") {
+            decltype(auto) stages = ::hpp_proto::detail::as_modifiable(ctx, value.rerank);
+            glz::util::parse_repeated<O>(false, stages, ctx, vit, vend);
           } else if (key == "decorate") {
             decltype(auto) decorators = ::hpp_proto::detail::as_modifiable(ctx, value.decorate);
             glz::util::parse_repeated<O>(true, decorators, ctx, vit, vend);
@@ -1728,6 +1816,9 @@ struct from<JSON, luxir::api::Fusion> {
               util::from_json<O>(value.method.template emplace<luxir::api::LinearFusion>(),
                                  ctx, vit, vend);
             }
+          } else if (key == "rerank") {
+            decltype(auto) stages = ::hpp_proto::detail::as_modifiable(ctx, value.rerank);
+            glz::util::parse_repeated<O>(false, stages, ctx, vit, vend);
           } else if (key == "decorate") {
             decltype(auto) decorators = ::hpp_proto::detail::as_modifiable(ctx, value.decorate);
             glz::util::parse_repeated<O>(true, decorators, ctx, vit, vend);
@@ -1978,6 +2069,9 @@ struct from<JSON, luxir::api::SearchRequest> {
           } else if (key == "row_ops") {
             decltype(auto) ops = ::hpp_proto::detail::as_modifiable(ctx, shorthand().row_ops);
             glz::util::parse_repeated<O>(true, ops, ctx, vit, vend);
+          } else if (key == "rerank") {
+            decltype(auto) stages = ::hpp_proto::detail::as_modifiable(ctx, shorthand().rerank);
+            glz::util::parse_repeated<O>(false, stages, ctx, vit, vend);
           } else if (key == "decorate") {
             decltype(auto) decorators = ::hpp_proto::detail::as_modifiable(ctx, shorthand().decorate);
             glz::util::parse_repeated<O>(true, decorators, ctx, vit, vend);

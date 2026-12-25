@@ -335,6 +335,9 @@ Anywhere a query goes, it can be a structured object or an expression string.
 - [Diversified lists](guide/searching.md#diversifying-a-document-list):
   `diversify` keeps at most `max_per_key` documents per key in an ordinary
   document list.
+- [Reranking](guide/searching.md#reranking): ordered stages rescore the best
+  hits of a list or a fusion by exact vector similarity, another query, phrases
+  or shingles, or an expression over several signals. Plugins can add stages.
 - Field projection: named fields, `*` wildcard patterns, or every retrievable
   field when `fields` is omitted. Row- or column-oriented documents per
   request (`document_format`): HTTP defaults to rows (a missing field is an

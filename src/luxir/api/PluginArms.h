@@ -15,6 +15,7 @@ struct PluginArmNames {
   bool (*isQuery)(std::string_view name) = nullptr;
   bool (*isOp)(std::string_view name) = nullptr;
   bool (*isDecorator)(std::string_view name) = nullptr;
+  bool (*isReranker)(std::string_view name) = nullptr;
 };
 
 inline PluginArmNames pluginArmNames;
@@ -29,6 +30,10 @@ inline bool isPluginOpArm(std::string_view name) {
 
 inline bool isPluginDecoratorArm(std::string_view name) {
   return pluginArmNames.isDecorator && pluginArmNames.isDecorator(name);
+}
+
+inline bool isPluginRerankArm(std::string_view name) {
+  return pluginArmNames.isReranker && pluginArmNames.isReranker(name);
 }
 
 } // namespace luxir::api
