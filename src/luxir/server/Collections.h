@@ -164,6 +164,9 @@ private:
     // more per update than this load.
     std::atomic<bool> installed = false;
     std::atomic<std::shared_ptr<const UpdateGate>> gate;
+    std::shared_ptr<const UpdateGate> get() const {
+      return installed.load(std::memory_order_acquire) ? gate.load(std::memory_order_acquire) : nullptr;
+    }
   };
   std::shared_ptr<UpdateGateSlot> updateGate = std::make_shared<UpdateGateSlot>();
   // Replaces the gate (null removes it) and returns once no writer is inside
@@ -172,11 +175,23 @@ private:
   friend class LuxirNode;
 
   std::shared_ptr<Collection> makeCollection(const CollectionId& id, std::shared_ptr<Directory> directory);
-  std::shared_ptr<Schema> newCollectionSchema(const api::SchemaDef* requested) const;
+  struct InitialSchema {
+    const api::SchemaDef* def = nullptr;
+    api::SchemaRequest_::Mode mode = api::SchemaRequest_::Mode::SET;
+  };
+  struct WriterInitialization {
+    std::shared_ptr<Collection> collection;
+    std::shared_ptr<const CommitSnapshot> initialSnapshot; // set only by the creator
+  };
+  std::shared_ptr<Schema> newCollectionSchema(InitialSchema requested) const;
+  std::shared_ptr<Collection> inCreationSlot(const CollectionId& id,
+      const std::function<std::shared_ptr<Collection>()>& build);
+  WriterInitialization getOrCreateWriter(const CollectionId& id, bool autoCreate, InitialSchema requested);
+  WriterInitialization openOrCreateWriter(const CollectionId& id, InitialSchema requested, bool startup = false);
   void openOne(Opened& row, Role role, const std::shared_ptr<Collection>& expected = {});
   std::shared_ptr<Collection> openCollection(const CollectionId& id, Role role, const std::optional<TenantCatalog::Entry>& selected);
-  std::shared_ptr<Collection> initWriter(const CollectionId& id, std::shared_ptr<Schema> initialSchema = {}, bool startup = false,
-                                        std::optional<TenantCatalog::Entry> entry = {});
+  WriterInitialization initWriter(const CollectionId& id, const TenantCatalog::Entry& entry,
+                                  std::shared_ptr<Schema> initialSchema = {}, bool startup = false);
   void unload(const Transition& transition, const std::shared_ptr<Collection>& expected, std::string reason);
   // Closes a shard's writer, if any, without a commit: refuses new updates
   // and drops what it accepted but did not publish. reopen's close step.

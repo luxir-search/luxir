@@ -148,6 +148,7 @@ TEST_F(FlattenedFieldTest, keyPathQueries) {
   EXPECT_EQ((V{"d1", "d2", "d3"}), ids(helper, "labels:*"));
   // A key path names leaves: tier holds an object, not a value.
   EXPECT_EQ((V{}), ids(helper, "labels.tier:*"));
+  EXPECT_EQ((V{}), ids(helper, "labels." + std::string(400, 'x') + ":*"));  // longer than any term
   EXPECT_EQ((V{}), ids(helper, "labels.env:web"));
   // attrs.s is longer than ignore_above, so it was not indexed.
   EXPECT_EQ((V{"d3"}), ids(helper, "attrs.n:1"));

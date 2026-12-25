@@ -4,6 +4,7 @@
 #include "luxir/util/Fips.h"
 
 #include <filesystem>
+#include <memory>
 #include <stdexcept>
 
 #include <openssl/bio.h>
@@ -94,8 +95,11 @@ std::string enableFips(const FipsConfig& config) {
   NCONF_free(conf);
   if (!loaded) fail("cannot load the FIPS provider with " + moduleConfig);
 
-  OSSL_PROVIDER* fips = OSSL_PROVIDER_load(nullptr, "fips");  // already active: a reference
-  if (fips == nullptr || OSSL_PROVIDER_self_test(fips) != 1) fail("FIPS provider self test failed");
+  // Already active, so this is a second reference. Unless it is released,
+  // OpenSSL cannot free the module at exit; the first one keeps FIPS mode on.
+  std::unique_ptr<OSSL_PROVIDER, decltype(&OSSL_PROVIDER_unload)> fips(OSSL_PROVIDER_load(nullptr, "fips"),
+                                                                       &OSSL_PROVIDER_unload);
+  if (!fips || OSSL_PROVIDER_self_test(fips.get()) != 1) fail("FIPS provider self test failed");
   if (EVP_default_properties_enable_fips(nullptr, 1) != 1) fail("cannot require fips=yes");
 
   // Approved-only operation, checked rather than assumed: SHA-256 must come
@@ -109,8 +113,8 @@ std::string enableFips(const FipsConfig& config) {
   ERR_clear_error();
   if (!approved || !md5Refused) throw std::runtime_error("FIPS provider loaded but non-approved algorithms remain available");
 
-  return providerParam(fips, OSSL_PROV_PARAM_NAME) + " " + providerParam(fips, OSSL_PROV_PARAM_VERSION) +
-         " (" + providerParam(fips, OSSL_PROV_PARAM_BUILDINFO) + ")";
+  return providerParam(fips.get(), OSSL_PROV_PARAM_NAME) + " " + providerParam(fips.get(), OSSL_PROV_PARAM_VERSION) +
+         " (" + providerParam(fips.get(), OSSL_PROV_PARAM_BUILDINFO) + ")";
 }
 
 bool fipsEnabled() {

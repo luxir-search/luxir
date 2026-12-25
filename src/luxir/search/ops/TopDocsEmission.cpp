@@ -89,8 +89,9 @@ void emitPage(const CollapsedPageSettings& settings,
                        size_t begin, DocSet* eligibility, auto&& accept) {
       auto& segment = qr.view->segments()[segnum];
       auto release = scope_guard([&]() noexcept {
+        // Tasks of the list's operations may be using the state of their own queries.
         if constexpr (!Identity) {
-          if (settings.releaseSegment) settings.releaseSegment(qr, segment);
+          if (!qr.segmentStateRetained(segment)) settings.members->releaseSegmentState(segment);
         }
       });
       if constexpr (Identity) {
@@ -266,7 +267,6 @@ CollapsedPageSettings pageSettings(TopDocsReq& op, TopDocsReq::CalcBase& calc) {
           ? static_cast<Query::SegmentSource*>(calc.preparedWeight.get()) : op.weight) : nullptr,
       calc.memberReplay ? std::span<const DomainHandle>(calc.memberReplay->domains)
                         : std::span<const DomainHandle>{}, calc.pageGroups, false,
-      [](SearchOp& owner, IndexReader::Segment& segment) { owner.releaseSegmentState(segment); },
       [](SearchOp::Calculator& base) { static_cast<TopDocsReq::CalcBase&>(base).memberReplay.reset(); }};
 }
 }  // namespace

@@ -8202,7 +8202,8 @@ TEST(DocSetScorerTest, bulkScorerPreservesSparseWindowsAndDomains) {
     EXPECT_EQ(expectEmptyWindow, result.sawEmptyWindow);
   };
 
-  expectCount(arraySource, nullptr, true);
+  // The docs of an array lead the windows, so alone it has no empty one.
+  expectCount(arraySource, nullptr, false);
   expectCount(arraySource, &bitFilter, true);
   expectCount(arraySource, &arrayFilter, true);
   expectCount(bitSource, nullptr, true);

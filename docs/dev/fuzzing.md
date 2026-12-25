@@ -11,7 +11,7 @@ Each target lives in `fuzz/targets/` and registers itself with
 
 | Target | Input | Code under test |
 |---|---|---|
-| `simple_query` | a `simple_query` string | `parseSimpleQuery` |
+| `simple_query` | a `simple_query` string | reading it, building its query, and the search over a few documents |
 | `expr` | an expr query string | `parseExpr` |
 | `regex` | first byte: case-insensitive flag; rest: pattern | `automaton::compileRegex` |
 | `date` | a date, date-math, or numeric date string | `parseDateRange`, `parseDateToEpochMillis` |

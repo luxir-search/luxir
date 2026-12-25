@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "luxir/search/ops/TopDocsReq.h"
+#include "luxir/query/NumericPredicateQuery.h"
 #include "luxir/query/ReadDeclarer.h"
 
 namespace luxir {
@@ -13,6 +14,29 @@ template <class F>
 void forEachFilterSource(std::span<ParsedFilter> filters, F&& visit) {
   for (const auto& filter : filters) {
     for (size_t i = 0; i < filter.sourceCount(); i++) visit(*filter.source(i));
+  }
+}
+
+// Adds a required query to a conjunction that constrains one numeric range at
+// most, kept in `sole`; false when it adds any other constraint.
+bool addToSoleRange(const Query& query, const NumericPredicateQuery*& sole) {
+  if (exactDomainIdentity(query)) return true;
+  switch (query.getKind()) {
+    case QueryKind::BOOST:
+      return addToSoleRange(*static_cast<const BoostQuery&>(query).getChild(), sole);
+    case QueryKind::CONSTANT_SCORE:
+      return addToSoleRange(*static_cast<const ConstantScoreQuery&>(query).getChild(), sole);
+    case QueryKind::BOOLEAN:
+      return static_cast<const BooleanQuery&>(query).shapeEveryRequiredClause(
+          [&](const Query& clause) { return addToSoleRange(clause, sole); });
+    case QueryKind::NUMERIC_PREDICATE: {
+      const auto& range = static_cast<const NumericPredicateQuery&>(query);
+      if (sole || range.isExactSet() || range.forcedArm || range.getHi() < range.getLo()) return false;
+      sole = &range;
+      return true;
+    }
+    default:
+      return false;
   }
 }
 } // namespace
@@ -605,6 +629,15 @@ void TopDocsReq::materialize() {
       }
     }
     assert(source == domainFilterWeights.size());
+  }
+
+  if (!exactDomainPlan.empty()) {
+    const NumericPredicateQuery* range = nullptr;
+    bool sole = addToSoleRange(*preparation.domainQuery, range);
+    for (const auto& filter : filters) {
+      sole = sole && !filter.composesUnion() && addToSoleRange(*filter.query, range);
+    }
+    if (sole && range) columnRange = {range->getField(), {range->getLo(), range->getHi()}};
   }
 
   forcedExactCountTopKComposition = forcedComposition && countWeight != nullptr;

@@ -503,7 +503,7 @@ nothing.
 | `too_many_expansions` | A query expands more terms in one segment than the configured cap. A merge can change whether the query passes. |
 | `too_many_terms_examined` | Dictionary scans, matching or not, exceed the request-wide configured visit limit, including fuzzy scans and refills. |
 | `too_many_expansion_postings` | The summed docFreq of selected terms exceeds the configured request-wide estimate limit. This counts estimated postings, not postings decoded; fuzzy's scored rewrite does not count toward it. |
-| `pattern_prefix_too_short` | An unbounded prefix, wildcard, or regex query has fewer literal leading bytes than the configured minimum. This rule looks only at the normalized pattern, never the index or cache. A type-ahead endpoint using N rejects keystrokes shorter than N. |
+| `pattern_prefix_too_short` | An unbounded prefix, wildcard, or regex query has fewer literal leading bytes than the configured minimum. This rule looks only at the normalized pattern, never the index or cache. `simple_query` searches a shorter prefix as a word instead. |
 
 A prefix query with `max_expansions` keeps at most that many terms per segment.
 The selected count is subject to any configured `too_many_expansions` cap, and
@@ -554,12 +554,12 @@ extend to the int64 limits.
 
 A `match` on a range field, and `field:[a TO b]` in the
 [query language](query-language.md), are `intersects` queries; `match` with
-one value finds intervals containing it. Explicit field literals also work
-in `simple_query`. `multi_match` accepts explicitly named range fields in
-both modes, applies field weights, and skips literals that cannot coerce to
-an endpoint, as for numeric fields. Wildcard field selectors do not select
-range fields. `relation` is rejected on other field types unless it is
-`intersects`.
+one value finds intervals containing it. Field literals also work in
+`simple_query`, for the names in its [`qualifiers`](#qualifiers). `multi_match`
+accepts explicitly named range fields in both modes, applies field weights, and
+skips literals that cannot coerce to an endpoint, as for numeric fields.
+Wildcard field selectors do not select range fields. `relation` is rejected on
+other field types unless it is `intersects`.
 
 Returned intervals omit open ends. Date endpoints follow the request's
 `date_iso`, `date_ms`, or `date_ns` output mode in ROWS and COLUMNS responses,
@@ -656,10 +656,10 @@ applies when the rescore is a non-scoring filter. In the expression form:
 {
   "simple_query": {
     "q": "dune | messiah -movie",
-    "fields": ["title_t","description_t"],
+    "fields": ["title_t^2","description_t"],
     "operator": "or",
     "min_match": 1,
-    "allowed_fields": ["title_t","author_s"]
+    "qualifiers": ["title_t","author_s"]
   }
 }
 ```
@@ -667,21 +667,171 @@ applies when the rescore is a non-scoring filter. In the expression form:
 | Field | Meaning |
 |---|---|
 | `q` | Raw user input. |
-| `fields` | Required non-empty fields for unfielded terms; scores add across fields. |
+| `fields` | Required non-empty fields for unfielded terms, each with an optional weight as in [Multi-match](#fields-and-weights); weights multiply a field's score, and scores add across fields. Names only, without `*` patterns. |
 | `operator` | Default adjacency: `or` (default) or `and`. |
 | `min_match` | Minimum top-level optional clauses when the parsed shape can apply it. |
-| `allowed_fields` | Optional allowlist for `field:value`; empty permits every queryable schema field. |
+| `qualifiers` | The [names that can be typed as `name:value`](#qualifiers). None by default, so `title_t:dune` is text; `["*"]` allows every queryable field. |
 | `analyzer` | Optional [registered analyzer name](#query-time-analyzer) for term and phrase clauses on text fields. Other fields and prefix and fuzzy clauses are unaffected. |
 
+What can be typed:
+
+| Input | Finds |
+|---|---|
+| `dune messiah` | either word, or with `"operator": "and"` both |
+| `+dune` | only documents with it |
+| `-dune` | only documents without it |
+| `dune \| messiah` | either one, whatever the `operator` |
+| `"dune messiah"`, `"dune messiah"~2` | the phrase, exactly or with up to two positions of slop |
+| `( ... )` | a group, which counts as one clause |
+| `mess*` | words that begin so |
+| `mesiah~`, `mesiah~1` | similar words, by default with edits for the length of the word, `2` at most |
+| `title_t:dune`, `title_t:"dune messiah"`, `title_t:( ... )` | a value, a phrase or a group in one field, if `qualifiers` has the name |
+| `title_t:*` | documents with any value in such a field |
+| `*`, `*:*` | every document |
+
+`+`, `-` and `|` mean something only at the beginning of the input, after a space
+or after `(`, so `rock-n-roll`, `c++` and `dune|messiah` are words, and `|` needs
+a space before it. A quote opens a phrase only there too, or after a sign or a
+name. `*` and `~` count at the end of a word. A `\` makes the next character text;
+the characters that can need one are `+ - | " ( ) * ~ :` and `\` itself. Input
+with every one of them escaped is searched as words: `\*:\*` is not every
+document.
+
+What has no word in any of the text fields it searches, such as `&`, is no clause
+beside others: with `"operator": "and"`, `rock & roll` needs two words. Nor is a
+stop word that all of them drop. One that only some drop stays a clause, and has
+to be in one of the others.
+
+`|` makes alternatives of the two clauses beside it, and it binds tighter than
+the space. With `"operator": "and"`, `dune | messiah herbert` therefore means
+(`dune` or `messiah`) and `herbert`. Use parentheses for the other reading:
+
+```text
+dune | (messiah herbert)
+```
+
+A `-` clause beside a `|` stays an exclusion, and the `|` reaches through it:
+`dune | -messiah | herbert` needs `dune` or `herbert`, and excludes `messiah`.
+
+Such a name right before parentheses searches the group in that field. A name
+inside wins, and a sign before the name is for the whole group:
+
+```text
+title_t:(dune "god emperor") -title_t:(movie | game)
+title_t:(dune author_s:Herbert)
+```
+
+A value that the field cannot read, such as `dune` in `year_i:(dune 1965)`, is
+searched as if it stood outside the group, with a warning: in the field of the
+group around it, or in `fields`.
+
+A name that `qualifiers` does not have is literal text, and what follows it is
+searched on its own: `site:(a b)` is the text `site:` and the group, and `site:"a b"` is the
+text and the phrase. A sign before the name is for both, so `-site:(a b)` reads
+as `-(site: (a b))`, and with `"operator": "and"` they are together one
+alternative beside a `|`.
+
 Unsupported syntax in `q` degrades to literal terms or produces a search
-warning. The [Quickstart](quickstart.md#forgiving-end-user-search)
+warning. Text that a field cannot be asked for does not fail the request
+either. In a text field with neither positions nor `stored_phrases`, a phrase
+finds the documents with all of its words. A prefix shorter than the server's
+minimum is searched as a word. A field that rejects long terms has no match for
+a longer value. What can still fail a request for what was typed are the other
+[expansion limits](#expansion-limits), which are off by default: a prefix such as
+`r*` can exceed any of them, and a fuzzy word the one on examined terms. The
+[Quickstart](quickstart.md#forgiving-end-user-search)
 shows the intended search-box use.
 
 Expansion fields are resolved through `search` and deduplicated by physical
 identity: `author_name` and `author_name__self` from the
-[author example](documents.md#field-variants) produce one expansion.
-`allowed_fields` restricts exact resolved search targets; allowing one
-representation does not grant access to its siblings.
+[author example](documents.md#field-variants) produce one expansion, with the
+larger of their weights. A weight applies to unfielded terms only: a typed
+`title_t:dune` has weight `1`.
+
+### Qualifiers
+
+By default no name has a meaning: `title_t:dune` is searched as text.
+`qualifiers` lists the names that do. For fields of the schema a list is enough,
+and `*` in a name matches any characters:
+
+```json
+{"simple_query": {"q": "dune color_attr:red", "fields": ["title_t"], "qualifiers": ["title_t","*_attr"]}}
+```
+
+`["*"]` allows every queryable field, for a tool whose users know the schema. The
+long form says what each name does, and can define names of your own:
+
+```json
+{
+  "simple_query": {
+    "q": "t:dune herbert year:1965",
+    "fields": ["title_t^2","description_t"],
+    "qualifiers": {
+      "t": {"fields": ["title_t^2","alt_title_t"]},
+      "year": {"fields": ["year_i"], "filter": true},
+      "person": {"fields": ["author_s","editor_s"], "filter": true},
+      "*_attr": {"filter": true},
+      "author_s": {}
+    }
+  }
+}
+```
+
+- `fields` is what a name of your own searches, and `t:*` finds documents with a
+  value in any of these fields. They follow the same rules as the top-level
+  `fields`: words, prefixes, fuzzy words and phrases all work, a field can have a
+  weight, and numbers and dates need `filter`. Without `fields` the entry stands
+  for the schema's field with the typed name, which can be of any type that
+  matches a value.
+- `"filter": true` matches an exact value instead, in any of the fields, which
+  can also be numbers, dates or strings but have no weights. In a text field it
+  matches all the terms of the value, or their phrase if the value is quoted and
+  the field can match phrases. It restricts the results without scoring them,
+  whatever the `operator`: the query above needs `t:dune` or `herbert`, and the
+  year. Several filters all apply. For a choice, use `year:(1965 | 1966)`, or
+  `year:1965 | year:1966`, which is one filter. A value that no document can
+  have, such as one that is too long for the field, finds nothing. Only a value
+  without a word in a text field, such as a stop word, is left out as everywhere.
+
+Beside any other clause, `|` makes a filter an ordinary alternative that adds no
+score: `dune | year:1965` finds either. `-year:1965` excludes the documents that
+have the value in any of the fields. So does `year:(-1965)`: a group of only
+filters and exclusions restricts as a filter does. A `+` before a filter matters
+only beside a `|`. With `"operator": "or"` it requires what it stands before, and
+the filters beside that say nothing: `+dune | year:1965` needs `dune`.
+
+A filter has no vote of its own in `min_match`, but it can give the vote of the
+alternatives that it is one of. They are together one clause, whatever the
+`operator`. With `"min_match": 2`:
+
+| Input | Needs |
+|---|---|
+| `dune \| messiah` | both words |
+| `dune \| year:1965 \| messiah` | any one of the three |
+| `dune \| year:1965 herbert` | `herbert`, and `dune` or the year |
+| `dune \| year:1965 messiah \| kind:book` | one from each pair, so the two filters alone are enough |
+
+A value that none of the fields can read, such as `year:dune`, is literal text
+with a warning, and so is a filter's value with `*` or `~` behind it, such as
+`year:196*`.
+
+If several entries fit a typed name, one of your own comes first, then the name
+itself, then the longest pattern, and of equally long ones the first in byte
+order. So `{"*": {}, "*_s": {"filter": true}}` allows every field, and makes
+filters of those that end in `_s`.
+
+- A name of a field is typed as the schema writes it. The typed name is what is
+  looked up, so the field can come later, through a template too; a name that the
+  schema cannot query is text and no error.
+- Patterns follow the rules of [Field patterns](#field-patterns) for names, but
+  cover fields of every type: names that begin with `_` and the `__self` alias
+  have to be listed as they are, and variants need a pattern with `__`.
+- A [flattened](schema.md#flattened-objects) field includes its key paths, while
+  a key path is only itself. `attrs.*` is every key path.
+- A name of your own is typed in capital or small letters: `Year:1965` works too,
+  and two of them must not differ only in that. It must not be empty, start with
+  `+`, `-` or `|`, or contain a space, `*`, `:`, `"`, `(`, `)` or `\`. Its fields
+  are checked with the request, whether the input uses it or not.
 
 ## Multi-match
 

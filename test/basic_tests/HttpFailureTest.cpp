@@ -95,4 +95,52 @@ TEST_F(HttpFailureTest, finalizationFailureKeepsPausedEmitterAliveUntilCompletio
   small.shutdown();
 }
 
+TEST_F(HttpFailureTest, aFailureBeforeTheFinalReplyEndsTheRequest) {
+  helper.indexAll(std::array{flatdoc("id", "a"), flatdoc("id", "b"), flatdoc("id", "c")}, UpdateMessage::COMMIT);
+  HttpServer small(*luxirNode, 1, 0, 1);
+  small.start();
+  Signal::listen("searchReply", [](void*, void*, void*) -> void* { throw std::bad_alloc(); });
+  auto search = [&](const char* body) {
+    return httpRequest(small.getPort(), http::verb::post, "/collections/main/_search", body);
+  };
+  EXPECT_EQ(429, search(R"({"query":{"all":true}})").result_int());
+  // The end of a paused stream: the client sees that the response is cut off.
+  EXPECT_THROW(search(R"({"query":{"all":true},"batch_size":1})"), beast::system_error);
+  Signal::unlisten("searchReply");
+  EXPECT_EQ(200, search(R"({"query":{"all":true},"batch_size":1})").result_int());
+  small.shutdown();
+}
+
+// The failure of a batch is the answer; the end of the stream adds no second one.
+TEST_F(HttpFailureTest, aBatchThatCannotBeRenderedIsAnsweredOnce) {
+  helper.indexAll(std::array{flatdoc("id", "a"), flatdoc("id", "b"), flatdoc("id", "c")}, UpdateMessage::COMMIT);
+  for (const char* format : {"envelope", "docs"}) {
+    std::atomic<int> rendered{0};
+    Signal::listen("httpSearchRender", [&](void*, void*, void*) -> void* {
+      if (rendered++ == 0) throw std::runtime_error("cannot render");
+      return nullptr;
+    });
+    net::io_context context;
+    tcp::socket socket(context);
+    socket.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), (unsigned short)port()));
+    http::request<http::string_body> request(http::verb::post, "/collections/main/_search", 11);
+    request.set(http::field::host, "127.0.0.1");
+    request.set(http::field::content_type, "application/json");
+    request.body() = std::string(R"({"request_id":"render","query":{"all":true},"batch_size":1,"fields":["id"],"response_format":")") + format + "\"}";
+    request.prepare_payload();
+    http::write(socket, request);
+    beast::flat_buffer buffer;
+    http::response<http::string_body> response, second;
+    http::read(socket, buffer, response);
+    EXPECT_EQ(500, response.result_int()) << response.body();
+    EXPECT_NE(std::string::npos, response.body().find("\"code\":\"internal\"")) << response.body();
+    EXPECT_NE(std::string::npos, response.body().find("\"request_id\":\"render\"")) << response.body();
+    beast::error_code error;
+    http::read(socket, buffer, second, error);
+    EXPECT_EQ(http::error::end_of_stream, error) << second.body();
+    EXPECT_EQ(1, rendered.load());
+    Signal::unlisten("httpSearchRender");
+  }
+}
+
 } // namespace luxir::test

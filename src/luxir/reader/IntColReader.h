@@ -179,17 +179,31 @@ public:
     NumericBlockInfo info{};
     NumColumn block;
     std::optional<NumColumn::Bulk> bulk;
-  public:
-    BlockValues(IntColReader& source, bool arbitrary) : source(source), arbitrary(arbitrary) {}
-    int64_t valueAt(int64_t rank) {
-      auto next = rank / BLOCK_SIZE;
+    void seekBlock(int64_t next) {
       if (current != next) {
         block = source.readBlock(next, info);
         if (!arbitrary) bulk.emplace(block);
         current = next;
       }
+    }
+  public:
+    BlockValues(IntColReader& source, bool arbitrary) : source(source), arbitrary(arbitrary) {}
+    LUXIR_INLINE int64_t valueAt(int64_t rank) {
+      seekBlock(rank / BLOCK_SIZE);
       auto within = rank % BLOCK_SIZE;
       return arbitrary ? block.valueAt(within) : bulk->valueAt(within);
+    }
+    void read(int64_t first, std::span<int64_t> out) {
+      assert(!arbitrary && first >= 0 && first <= source.numValues()
+          && out.size() <= (size_t)(source.numValues() - first));
+      while (!out.empty()) {
+        seekBlock(first / BLOCK_SIZE);
+        int64_t within = first % BLOCK_SIZE;
+        size_t count = std::min(out.size(), (size_t)(block.numValues() - within));
+        bulk->read(within, out.first(count));
+        first += (int64_t)count;
+        out = out.subspan(count);
+      }
     }
   };
 
@@ -454,6 +468,10 @@ public:
 
     LUXIR_INLINE int64_t valueAt(int64_t index) {
       return values.valueAt(index);
+    }
+
+    LUXIR_INLINE std::span<const int64_t> valuesFrom(int64_t index) {
+      return values.valuesFrom(index);
     }
   };
 

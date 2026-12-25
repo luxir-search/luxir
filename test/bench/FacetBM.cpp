@@ -174,7 +174,7 @@ static void buildRangeFacetBenchIndex(CollectionHelper& helper,
 
 static void BM_RangeFacet(benchmark::State& state, int64_t nDocs,
                           std::string_view shape, bool forceWalk,
-                          bool zones = true) {
+                          bool zones = true, bool ownRange = false) {
   luxir::test::TestReadScope reads;
   if (luxir::unit_tests) nDocs = LuxirTest::scaleTestWork(200);
   std::vector<int32_t> docsPerSeg;
@@ -197,9 +197,17 @@ static void BM_RangeFacet(benchmark::State& state, int64_t nDocs,
   for (auto _ : state) {
     auto req = localReq(LuxirTest::luxirNode->getSearchEngine());
     req->collection("facet_range_bm");
-    req->rangeFacet("f", "range_bm_i").range(-500, 10'000'500, 100'003);
+    // ownRange: under a query that is only a range on the facet's field.
+    if (ownRange) {
+      req->topDocs("q").limit(0).exprQuery("range_bm_i:[2000000 TO 4499999]")
+          .rangeFacet("f", "range_bm_i").range(-500, 10'000'500, 100'003);
+    } else {
+      req->rangeFacet("f", "range_bm_i").range(-500, 10'000'500, 100'003);
+    }
     req->execute(false);
-    const auto* result = req->responses[0]->proto.ops.at("f")->facetResult();
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    const auto& ops = ownRange ? req->docList("q")->ops : req->responses[0]->proto.ops;
+    const auto* result = ops.at("f")->facetResult();
     int64_t current = 0;
     const auto& bounds = std::get<api::ArrArrInt>(result->bucket_ids->kind).v;
     for (size_t i = 0; i < result->counts.size(); i++) {
@@ -1224,6 +1232,8 @@ LUXIR_BENCHMARK_CAPTURE(BM_FacetPageOrdered, seq_i_desc_mid_walk,    "seq_i", "v
 LUXIR_BENCHMARK_CAPTURE(BM_RangeFacet, points,      nDocs, shape, false);
 LUXIR_BENCHMARK_CAPTURE(BM_RangeFacet, forced_walk, nDocs, shape, true);
 LUXIR_BENCHMARK_CAPTURE(BM_RangeFacet, forced_doc_walk, nDocs, shape, true, false);
+LUXIR_BENCHMARK_CAPTURE(BM_RangeFacet, own_range,   nDocs, shape, false, true, true);
+LUXIR_BENCHMARK_CAPTURE(BM_RangeFacet, own_range_walk, nDocs, shape, true, true, true);
 LUXIR_BENCHMARK_CAPTURE(BM_DateHistogram, hour_all_zones,        nDocs, shape, false, DateFacet::HOUR,       true);
 LUXIR_BENCHMARK_CAPTURE(BM_DateHistogram, hour_all_walk,         nDocs, shape, false, DateFacet::HOUR,       false);
 LUXIR_BENCHMARK_CAPTURE(BM_DateHistogram, hour_filt_zones,       nDocs, shape, true,  DateFacet::HOUR,       true);

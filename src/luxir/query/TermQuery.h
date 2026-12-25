@@ -1283,6 +1283,7 @@ public:
     int32_t windowEnd = 0;
     float minCompetitiveScore = std::numeric_limits<float>::lowest();
     ArrayDocSetCursor candidates;
+    DomainWindow domain;
 
     void setWindowBounds(int32_t start, int32_t max) {
       windowStart = start;
@@ -1291,31 +1292,6 @@ public:
 
     void clearWindowBits() {
       std::fill(windowBits.begin(), windowBits.end(), 0);
-    }
-
-    void applyDomainBits(const FixedBitSet* domainBits) {
-      assert(domainBits != nullptr);
-      intersectBitSetWindow(
-          windowBits, windowStart, windowEnd, *domainBits);
-    }
-
-    void applyDocSetFilter(DocSet* filter) {
-      int32_t innerSize = windowEnd - windowStart;
-      for (int32_t word = 0; word < kWindowWords; word++) {
-        uint64_t bits = windowBits[(size_t) word];
-        while (bits != 0) {
-          int32_t bit = (int32_t) std::countr_zero(bits);
-          int32_t index = (word << 6) + bit;
-          if (index >= innerSize) {
-            break;
-          }
-          int32_t doc = windowStart + index;
-          if (!filter->get(doc)) {
-            windowBits[(size_t) word] &= ~(1ULL << bit);
-          }
-          bits &= bits - 1;
-        }
-      }
     }
 
     int64_t popCountWindowBits() const {
@@ -1344,7 +1320,7 @@ public:
       return windowFilter != nullptr && !windowFilter->probes();
     }
 
-    bool prepareWindowFilter() {
+    LUXIR_INLINE bool prepareWindowFilter() {
       return !hasFillFilter() || windowFilter->prepare(windowStart, windowEnd) != 0;
     }
 
@@ -1410,20 +1386,21 @@ public:
       return windowEnd >= max ? PostingsReader::END : windowEnd;
     }
 
-    // Shared fill for the exhaustive window paths: term bits, then the
-    // incoming DocSet, then the attached WindowFilter. Returns false when the
-    // window filter proves the window empty before the term is consulted.
-    bool fillFilteredWindowBits(DocSet* filter) {
-      if (!prepareWindowFilter()) {
-        return false;
+    // Shared fill for the exhaustive window paths: the next window from min,
+    // as term bits, then the incoming DocSet, then the attached WindowFilter.
+    // Returns false when the window is empty before the term is consulted.
+    LUXIR_INLINE bool fillFilteredWindowBits(DocSet* filter, int32_t min, int32_t max) {
+      if (asArray(filter) == nullptr) {
+        setWindowBounds(min, max);
+      } else {
+        setWindowBounds(std::min(domain.next(filter, min), max), max);
+        windowEnd = domain.end(filter, windowStart, windowEnd);
+        if (windowStart == windowEnd) return false;
       }
+      if (!prepareWindowFilter()) return false;
       clearWindowBits();
       scorer->fillWindowBits(windowBits, windowStart, windowEnd);
-      if (filter != nullptr && filter->type == DocSet::BITSET) {
-        applyDomainBits(&((BitDocSet*) filter)->bits());
-      } else if (filter != nullptr) {
-        applyDocSetFilter(filter);
-      }
+      domain.intersect(filter, windowBits, windowStart, windowEnd);
       if (windowFilter != nullptr) {
         windowFilter->intersect(windowBits, windowStart);
       }
@@ -1470,6 +1447,7 @@ public:
       // block seek handles target on the first window.
       if (windowFilter != nullptr) windowFilter->reset();
       candidates = {};
+      domain = {};
       windowStart = windowEnd = 0;
       minCompetitiveScore = std::numeric_limits<float>::lowest();
     }
@@ -1502,8 +1480,7 @@ public:
         return PostingsReader::END;
       }
 
-      setWindowBounds(min, max);
-      if (!fillFilteredWindowBits(filter)) {
+      if (!fillFilteredWindowBits(filter, min, max)) {
         return windowEnd >= max ? PostingsReader::END : windowEnd;
       }
       int32_t wordCard = (int32_t) popCountWindowBits();
@@ -1540,12 +1517,10 @@ public:
         return PostingsReader::END;
       }
 
-      setWindowBounds(min, max);
+      bool filled = fillFilteredWindowBits(filter, min, max);
       out.min = windowStart;
       out.max = windowEnd;
-      if (fillFilteredWindowBits(filter)) {
-        emitWindowBits(out);
-      }
+      if (filled) emitWindowBits(out);
       return windowEnd >= max ? PostingsReader::END : windowEnd;
     }
 

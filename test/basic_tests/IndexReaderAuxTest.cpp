@@ -392,7 +392,8 @@ TEST_F(IndexReaderAuxTest, vectorHeaderMustMatchCopiedMetadata) {
     auto footer = VectorAuxListsFooter::fromFileTail(payload.data(), payload.size(), original.name);
     EXPECT_EQ(footer.faissHeaderBytes, meta.faissHeaderBytes);
     EXPECT_EQ(footer.blockBytes > 0, meta.listLayout == VectorAuxMeta::LIST_ROWS_AND_BLOCKS);
-    EXPECT_EQ(meta.listLayout == VectorAuxMeta::LIST_ROWS_AND_BLOCKS, meta.engine == VectorAuxMeta::ENGINE_IVFRABITQ && meta.rabitqBits == 1);
+    EXPECT_EQ(meta.listLayout == VectorAuxMeta::LIST_ROWS_AND_BLOCKS, meta.engine == VectorAuxMeta::ENGINE_IVFRABITQ && meta.rabitqBits == 1
+              && RaBitQScorer::blockKernel(4));
     for (int corrupt = 0; corrupt < 5; corrupt++) {
       auto bad = footer;
       if (corrupt == 0) bad.version--;

@@ -68,6 +68,12 @@ public:
     writer.addInt64(val);
   }
 
+  void append(IntColReader::BlockValues& source, int64_t first, int32_t count) {
+    writer.append(first, (size_t)count, [&](int64_t rank, std::span<int64_t> out) {
+      source.read(rank, out);
+    });
+  }
+
   void copyBlock(const IntColReader& source, int64_t block) { writer.copyBlock(source, block); }
 
   [[nodiscard]] WrittenNumberColumn finish(PostingsWriter& postings, OutputStreamPtr&& out) {

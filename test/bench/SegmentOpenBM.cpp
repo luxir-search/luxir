@@ -556,6 +556,20 @@ void BM_ExactRequest(benchmark::State& state, int mode) {
         top.rawQuery() = qb::boolean(mr, {qb::match(mr, "field0_w", "needle"),
                                         qb::match(mr, "field0_w", "neighbor")});
       }
+      if (mode == 5) {
+        auto& mr = request->mr;
+        auto word = [&](std::string_view text) {
+          return qb::boolean(mr, {}, {qb::match(mr, "field0_w", text), qb::match(mr, "field2_w", text)});
+        };
+        auto& top = request->topDocs("and_fields").fields({"_score_"}).limit(5).getScores();
+        top.rawQuery() = qb::boolean(mr, {word("needle"), word("neighbor")});
+      }
+      if (mode == 6) request->topDocs("term").simpleQuery("needle", {"field0_w"}).fields({"_score_"}).limit(5).getScores();
+      if (mode == 7) {
+        auto& top = request->topDocs("and_fields").simpleQuery("needle neighbor", {"field0_w", "field2_w"})
+            .fields({"_score_"}).limit(5).getScores();
+        std::get<api::SimpleQuery>(top.rawQuery().kind).operator_ = api::Match_::Operator::AND;
+      }
       request->execute(-2);
       if (!request->ok()) {
         state.SkipWithError(request->errorMsg());
@@ -573,6 +587,10 @@ BENCHMARK_CAPTURE(BM_ExactRequest, term_id, 3)->UseManualTime();
 BENCHMARK_CAPTURE(BM_ExactRequest, phrase, 1)->UseManualTime();
 BENCHMARK_CAPTURE(BM_ExactRequest, two_top_docs, 2)->UseManualTime();
 BENCHMARK_CAPTURE(BM_ExactRequest, phrase_and_10, 4)->UseManualTime();
+BENCHMARK_CAPTURE(BM_ExactRequest, and_fields, 5)->UseManualTime();
+// The simple_query form of a cell above; the difference is its parse.
+BENCHMARK_CAPTURE(BM_ExactRequest, simple_term, 6)->UseManualTime();
+BENCHMARK_CAPTURE(BM_ExactRequest, simple_and_fields, 7)->UseManualTime();
 
 BENCHMARK(BM_SegmentOpen)
     ->ArgNames({"segments", "fields", "nested", "fs"})

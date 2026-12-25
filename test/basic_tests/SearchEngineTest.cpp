@@ -1777,7 +1777,7 @@ TEST_F(SearchEngineTest, wholeMembershipCachesPureCountQueryFamilies) {
                 req->errorMsg().find("query boost product must be finite"));
       EXPECT_EQ(0, SkipStats::cacheFirstMembershipWeightSkips);
     }
-    if (name == "duplicate terms") {
+    if (name == "duplicate terms") {  // whose boosts add up to more than a float holds
       auto req = localReq(helper.getSearchEngine());
       req->collection(collection);
       auto& topDocs = req->topDocs("q").countLimit().limit(0);
@@ -1792,11 +1792,7 @@ TEST_F(SearchEngineTest, wholeMembershipCachesPureCountQueryFamilies) {
 
       SkipStatsGuard stats;
       req->execute(false);
-      EXPECT_FALSE(req->ok());
-      EXPECT_NE(std::string::npos,
-                req->errorMsg().find(
-                    "summed duplicate-clause boost must be finite"));
-      EXPECT_EQ(0, SkipStats::cacheFirstMembershipWeightSkips);
+      EXPECT_TRUE(req->ok()) << req->errorMsg();
     }
   }
 
@@ -6105,6 +6101,35 @@ TEST_F(SearchEngineTest, exactCountComposesForUnfilteredTextQueries) {
     check(program, [program](auto& mr) {
       return qb::rescore(mr, qb::phraseWords(mr, "body_w", {"alpha", "beta"}), program);
     });
+  }
+}
+
+// Here the order in which a union adds up decides between two hits. A clause
+// given twice is one plain term, and a clause without matches changes nothing,
+// so the ranking adds the largest first, on a repeat as well.
+TEST_F(SearchEngineTest, exactCountOfUnionKeepsItsWinnerBesideSparseFilter) {
+  constexpr std::string_view collection = "exact_composition_sum_order";
+  CollectionHelper helper(collection);
+  std::vector<Doc> docs;
+  for (int doc = 0; doc < 5000; doc++) {
+    auto word = [&](std::string_view w, int from, int to) { return doc >= from && doc < to ? w : "pad"; };
+    docs.push_back(flatdoc("id", std::to_string(doc),
+                           "body_w", std::format("{} {} {}", word("alpha", 0, 37), word("beta", 1, 38), word("gamma", 0, 37)),
+                           "filter_w", doc < 2 || (doc >= 1024 && doc < 1135) ? "keep" : "other"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1).success);
+  for (int times = 0; times < 2; times++) {
+    auto req = localReq(luxirNode->getSearchEngine());
+    auto& top = req->collection(collection).topDocs("q").withStats().fields({"id"}).limit(1);
+    auto& mr = top.mr();
+    auto gamma = qb::boost(mr, qb::match(mr, "body_w", "gamma"), 1 << 24);
+    top.rawQuery() = qb::boolean(mr, {}, {qb::match(mr, "body_w", "alpha"), qb::match(mr, "body_w", "beta"), gamma, gamma,
+                                          qb::multiMatch(mr, "absent", {{"body_w", 2.0f}})},
+                                 {}, {qb::match(mr, "filter_w", "keep")}, 1);
+    req->execute(false);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(2, req->getMatchCount("q"));
+    EXPECT_EQ(std::vector<std::string>{"0"}, resultIds(*req, "q"));
   }
 }
 

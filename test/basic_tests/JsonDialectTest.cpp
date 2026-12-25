@@ -600,6 +600,22 @@ TEST(JsonDialect, OpDomainUsesStrictKeysAndBareFilterQueries) {
   EXPECT_NE(std::string::npos, error.find("unknown")) << error;
 }
 
+TEST(JsonDialect, OptionalStringsOutliveJsonInput) {
+  std::pmr::monotonic_buffer_resource mr;
+  P::Query q;
+  std::string json = R"({"name":"red","fuzzy":{"field":"color","term":"red","fuzziness":"\u0041UTO"}})";
+  ASSERT_TRUE(P::read_json(q, json, mr));
+  // The HTTP body can be reused before the search runs. Cover both the
+  // hand-written Query reader and the generated FuzzyQuery reader.
+  std::memset(json.data(), 'Z', json.size());
+  EXPECT_EQ("red", q.name);
+  EXPECT_EQ("AUTO", std::get<P::FuzzyQuery>(q.kind).fuzziness);
+
+  P::Query unnamed;
+  ASSERT_TRUE(P::read_json(unnamed, R"({"all":true,"name":null})", mr));
+  EXPECT_FALSE(unnamed.name);
+}
+
 TEST(JsonDialect, QueryBoostSiblingSugarAndArm) {
   std::pmr::monotonic_buffer_resource mr;
   P::Query flat;
@@ -961,6 +977,26 @@ TEST(JsonDialect, MultiMatchWeightedFields) {
   ASSERT_TRUE(match.fields[0].weight);
   EXPECT_FLOAT_EQ(2.0f, *match.fields[0].weight);
   EXPECT_FALSE(match.fields[1].weight);
+
+  P::Query simple;
+  ASSERT_TRUE(P::read_json(simple, R"({"simple_query":{"q":"dune","fields":["title_t^2","body_t"]}})", mr));
+  EXPECT_EQ(2.0f, std::get<P::SimpleQuery>(simple.kind).fields[0].weight);
+  EXPECT_EQ("body_t", std::get<P::SimpleQuery>(simple.kind).fields[1].field);
+  ASSERT_TRUE(P::read_json(simple,
+      R"({"simple_query":{"qualifiers":{"t":{"fields":["title_t^2","body_t"]},"year":{"fields":["year_i"],"filter":true}}}})", mr));
+  std::string simpleJson;
+  ASSERT_TRUE(P::write_json(simple, simpleJson));
+  EXPECT_EQ(R"({"simple_query":{"qualifiers":{"t":{"fields":[{"field":"title_t","weight":2},{"field":"body_t"}]},"year":{"fields":[{"field":"year_i"}],"filter":true}}}})",
+            simpleJson);
+  // A list of names is an entry without settings for each.
+  ASSERT_TRUE(P::read_json(simple, R"({"simple_query":{"qualifiers":[ "title_t", "*_attr" ],"q":"dune"}})", mr));
+  ASSERT_TRUE(P::write_json(simple, simpleJson));
+  EXPECT_EQ(R"({"simple_query":{"q":"dune","qualifiers":{"title_t":{},"*_attr":{}}}})", simpleJson);
+  ASSERT_TRUE(P::read_json(simple, R"({"simple_query":{"qualifiers":[]}})", mr));
+  EXPECT_TRUE(std::get<P::SimpleQuery>(simple.kind).qualifiers.empty());
+  for (auto list : {R"([1])", R"(["a")", R"(["a",])", R"("a")", R"([{"a":{}}])", "[\"\xff\"]"}) {
+    EXPECT_FALSE(P::read_json(simple, std::format(R"({{"simple_query":{{"qualifiers":{}}}}})", list), mr)) << list;
+  }
 
   P::WeightedField root;
   ASSERT_TRUE(P::read_json(root, R"("title_t^2")", mr));

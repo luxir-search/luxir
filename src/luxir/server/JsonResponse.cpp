@@ -829,6 +829,7 @@ bool frameDocRun(const DocRun& run, DocLinesState& state,
       first = false;
     }
     if (state.multiOp) {
+      if (!first) marker += ',';
       marker += R"("op":)";
       appendJsonString(marker, run.op);
       first = false;

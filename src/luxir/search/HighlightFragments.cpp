@@ -49,6 +49,11 @@ uint32_t advance(std::string_view text, uint32_t at, int budget) {
   return at;
 }
 
+// A code point has one byte that does not continue another.
+int64_t codePoints(std::string_view text) {
+  return std::ranges::count_if(text, [](char c) { return ((uint8_t)c & 0xc0) != 0x80; });
+}
+
 struct Edge { uint32_t byte; int length; };
 
 Edge leftEdge(std::string_view text, uint32_t lower, uint32_t start, int spare) {
@@ -328,6 +333,9 @@ api::Val render(std::span<const std::string_view> values, std::span<const Fragme
   auto* entries = build::allocArray(result.kind.emplace<ArrVal>().v, fragments.size(), out);
   std::pmr::vector<std::string_view> parts(&scratch);
   size_t cursor = 0;
+  std::optional<uint32_t> countedValue;
+  size_t countedBytes = 0;
+  int64_t countedCodePoints = 0;
   for (const auto& [value, bytes, core] : fragments) {
     control.check();
     auto [start, end] = bytes;
@@ -384,9 +392,17 @@ api::Val render(std::span<const std::string_view> values, std::span<const Fragme
     parts.push_back(text.substr(plain, end - plain));
     auto& entry = *entries++;
     if (options.parts) {
+      // Fragments of a value come in text order, so each count continues the last.
+      if (countedValue != value) {
+        countedValue = value;
+        countedBytes = 0;
+        countedCodePoints = 0;
+      }
+      countedCodePoints += codePoints(text.substr(countedBytes, start - countedBytes));
+      countedBytes = start;
       auto& map = entry.kind.emplace<Map>().fields;
       build::mapSlot(map, 3, "value", out)->kind = (int64_t)value;
-      build::mapSlot(map, 3, "start", out)->kind = (int64_t)start;
+      build::mapSlot(map, 3, "start", out)->kind = countedCodePoints;
       auto& strings = build::mapSlot(map, 3, "parts", out)->kind.emplace<ArrStr>();
       auto* arr = build::allocArray(strings.v, parts.size(), out);
       for (auto part : parts) {

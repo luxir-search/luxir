@@ -13,7 +13,8 @@
 #include <memory_resource>
 #include <string>
 
-#include "luxir/query/SimpleQueryParser.h"
+#include "luxir/api/weighted_field.h"
+#include "luxir/query/SimpleQueryLowering.h"
 #include "luxir/schema/Schema.h"
 
 #include "test/LuxirTest.h"
@@ -27,8 +28,8 @@ class SimpleQueryParserTest : public LuxirTest {
 public:
   std::pmr::monotonic_buffer_resource arena;
   std::shared_ptr<Schema> schema = Schema::createDefaultSchema();
-  std::vector<std::string_view> fields{"body"};
-  std::vector<std::string_view> allowed;  // empty = every queryable field
+  std::vector<std::string_view> fields{"body"};  // name or name^weight
+  std::string_view qualifiers = R"(["*"])";  // as in a JSON request
   Operator op = Operator::OPERATOR_UNSPECIFIED;
   int32_t minMatch = 0;
 
@@ -46,11 +47,18 @@ public:
 
   SimpleQueryResult parse(std::string_view q) {
     SimpleQueryOptions opts(CoerceContext{});
-    opts.fields = std::span<const std::string_view>(fields.data(), fields.size());
+    std::vector<api::WeightedField> weighted(fields.size());
+    for (size_t i = 0; i < fields.size(); i++) {
+      EXPECT_TRUE(api::splitWeightedField(fields[i], weighted[i].field, weighted[i].weight)) << fields[i];
+    }
+    opts.fields = weighted;
     opts.schema = schema.get();
-    opts.allowed_fields = std::span<const std::string_view>(allowed.data(), allowed.size());
     opts.operator_ = op;
     opts.min_match = minMatch;
+    api::SimpleQuery request;
+    std::string error;
+    EXPECT_TRUE(api::read_json(request, fmt::format(R"({{"qualifiers":{}}})", qualifiers), arena, &error)) << error;
+    opts.qualifiers = request.qualifiers;
     return parseSimpleQuery(q, opts, arena);
   }
 
@@ -74,6 +82,30 @@ public:
       if (w.code == code) return true;
     }
     return false;
+  }
+
+  // The tree in the input's own notation: +required, optional, -prohibited,
+  // #filter, and leaf^boost.  An asserted min_match shows as @n.
+  static std::string show(const api::Query* q) {
+    if (q == nullptr) return "nothing";
+    if (std::holds_alternative<bool>(q->kind)) return "*:*";
+    if (const auto* m = std::get_if<api::Match>(&q->kind)) return fmt::format("{}:{}", m->field, m->val->asString());
+    if (const auto* p = std::get_if<api::PhraseQuery>(&q->kind)) return fmt::format("{}:\"{}\"~{}", p->field, p->text, p->slop);
+    if (const auto* p = std::get_if<api::PrefixQuery>(&q->kind)) return fmt::format("{}:{}*", p->field, p->prefix);
+    if (const auto* e = std::get_if<api::ExistsQuery>(&q->kind)) return fmt::format("{}:*", e->field);
+    if (const auto* f = std::get_if<api::FuzzyQuery>(&q->kind)) {
+      return fmt::format("{}:{}~{}", f->field, f->term, f->max_edits ? std::to_string(*f->max_edits) : "");
+    }
+    if (const auto* b = std::get_if<api::BoostQuery>(&q->kind)) return fmt::format("{}^{}", show(&*b->query), *b->boost);
+    if (const auto* c = std::get_if<api::ConstantScoreQuery>(&q->kind)) return fmt::format("const{}", show(&*c->query));
+    const auto& b = asBool(*q);
+    std::string clauses;
+    for (const auto& c : b.filter) clauses += " #" + show(&c);
+    for (const auto& c : b.required) clauses += " +" + show(&c);
+    for (const auto& c : b.optional) clauses += " " + show(&c);
+    for (const auto& c : b.prohibited) clauses += " -" + show(&c);
+    if (b.min_match > 0) clauses += fmt::format(" @{}", b.min_match);
+    return "(" + clauses.substr(1) + ")";
   }
 };
 
@@ -149,14 +181,13 @@ TEST_F(SimpleQueryParserTest, orConjunction) {
   ASSERT_EQ(2u, b.optional.size());
   EXPECT_TRUE(b.required.empty());
 
-  // under the default AND, '|' keeps its two operands optional (classic
-  // QueryParser: an OR conjunction demotes the preceding clause); a bare
-  // neighbor stays required
+  // under AND, '|' binds tighter than the space: it makes one required clause
+  // of its two operands.  Parentheses give the other reading.
   op = Operator::AND;
-  const auto& b2 = asBool(*parse("foo | bar baz").root);
-  ASSERT_EQ(2u, b2.optional.size());  // foo, bar
-  ASSERT_EQ(1u, b2.required.size());  // baz
-  EXPECT_EQ("baz", matchVal(b2.required[0]));
+  EXPECT_EQ("(+(body:foo body:bar) +body:baz)", show(parse("foo | bar baz").root));
+  EXPECT_EQ("(+body:foo +(body:bar body:baz))", show(parse("foo bar | baz").root));
+  EXPECT_EQ("(body:foo (+body:bar +body:baz))", show(parse("foo | (bar baz)").root));
+  EXPECT_EQ("(body:foo body:bar)", show(parse("foo | bar").root));
 }
 
 TEST_F(SimpleQueryParserTest, negation) {
@@ -289,6 +320,9 @@ TEST_F(SimpleQueryParserTest, prefixOperator) {
   EXPECT_EQ("ab*c", matchVal(*parse("ab*c").root));
   // escaped star is literal
   EXPECT_EQ("abc*", matchVal(*parse("abc\\*").root));
+  // and so *:* is a word like any other
+  EXPECT_EQ("*:*", matchVal(*parse("\\*:\\*").root));
+  EXPECT_EQ("*", matchVal(*parse("\\*").root));
 }
 
 TEST_F(SimpleQueryParserTest, fuzzyOperator) {
@@ -378,6 +412,27 @@ TEST_F(SimpleQueryParserTest, multiFieldExpansionSums) {
   EXPECT_EQ("foo", matchVal(b.optional[0]));
 }
 
+TEST_F(SimpleQueryParserTest, weightBoostsItsField) {
+  fields = {"title^3", "status^1", "body"};
+  EXPECT_EQ("(title:foo^3 status:foo body:foo)", show(parse("foo").root));
+  EXPECT_EQ("(title:foo*^3 status:foo* body:foo*)", show(parse("foo*").root));
+  EXPECT_EQ("(title:foo~1^3 status:foo~1 body:foo~1)", show(parse("foo~1").root));
+  EXPECT_EQ("(title:\"foo bar\"~2^3 status:foo bar body:\"foo bar\"~2)", show(parse("\"foo bar\"~2").root));
+  // It belongs to the list, not to the name.
+  EXPECT_EQ("title:foo", show(parse("title:foo").root));
+
+  fields = {"title^0.5"};
+  EXPECT_EQ("title:foo^0.5", show(parse("foo").root));
+  // A field named twice keeps its place and the largest weight.
+  fields = {"title", "body^2", "title^3", "body"};
+  EXPECT_EQ("(title:foo^3 body:foo^2)", show(parse("foo").root));
+
+  for (auto bad : {"title^0", "title^-1", "title^inf", "title^nan"}) {
+    fields = {"body", bad};
+    EXPECT_THROW(parse("foo"), std::runtime_error) << bad;
+  }
+}
+
 TEST_F(SimpleQueryParserTest, fieldedTerm) {
   auto r = parse("status:in_stock");
   const auto& m = asMatch(*r.root);
@@ -434,13 +489,6 @@ TEST_F(SimpleQueryParserTest, onlyFirstColonIsStructural) {
   const auto& m = asMatch(*r.root);
   EXPECT_EQ("url", m.field);
   EXPECT_EQ("https://x", matchVal(*r.root));
-}
-
-TEST_F(SimpleQueryParserTest, narrowedFieldDegradesWithWarning) {
-  allowed = {"title", "body", "url"};
-  auto r = parse("status:x");
-  EXPECT_EQ("status:x", matchVal(*r.root));
-  EXPECT_TRUE(hasWarning(r, "field_narrowed"));
 }
 
 TEST_F(SimpleQueryParserTest, unknownFieldPhraseSplits) {
@@ -539,23 +587,25 @@ TEST_F(SimpleQueryParserTest, quotedNumericValueIsExactMatch) {
 }
 
 TEST_F(SimpleQueryParserTest, numericFieldWildcardDegrades) {
-  // '*' has no numeric meaning: the whole token becomes text, with a teaching
-  // warning
-  auto r = parse("count:10*");
-  const auto* p = std::get_if<api::PrefixQuery>(&r.root->kind);
-  ASSERT_NE(nullptr, p);
-  EXPECT_EQ("body", p->field);
-  EXPECT_EQ("count:10", p->prefix);
-  EXPECT_TRUE(hasWarning(r, "numeric_field_syntax"));
+  // '*' has no numeric meaning: all that is typed becomes a word, with a
+  // teaching warning
+  for (auto [q, text] : {std::pair{"count:10*", "count:10*"}, {"count:1\\0*", "count:10*"}, {"-count:10*", "count:10*"}}) {
+    auto r = parse(q);
+    const api::Query& leaf = q[0] == '-' ? asBool(*r.root).prohibited[0] : *r.root;
+    EXPECT_EQ("body", asMatch(leaf).field) << q;
+    EXPECT_EQ(text, matchVal(leaf)) << q;
+    EXPECT_TRUE(hasWarning(r, "numeric_field_syntax"));
+  }
 }
 
 TEST_F(SimpleQueryParserTest, numericFieldFuzzyDegrades) {
-  auto r = parse("count:10~1");
-  const auto* f = std::get_if<api::FuzzyQuery>(&r.root->kind);
-  ASSERT_NE(nullptr, f);
-  EXPECT_EQ("body", f->field);
-  EXPECT_EQ("count:10", f->term);
-  EXPECT_TRUE(hasWarning(r, "numeric_field_syntax"));
+  for (std::string_view q : {"count:10~1", "count:10~", "count:10~7"}) {
+    auto r = parse(q);
+    EXPECT_EQ("body", asMatch(*r.root).field);
+    EXPECT_EQ(q, matchVal(*r.root));
+    ASSERT_EQ(1u, r.warnings.size());
+    EXPECT_EQ("numeric_field_syntax", r.warnings[0].code);
+  }
 }
 
 TEST_F(SimpleQueryParserTest, numericFieldExistenceStar) {
@@ -772,4 +822,375 @@ TEST_F(SimpleQueryParserTest, parenTableMatchesQuoteRule) {
   ASSERT_EQ(2u, t.optional.size());
   EXPECT_EQ("say\"hi", matchVal(t.optional[0]));
   EXPECT_EQ(2u, asBool(t.optional[1]).optional.size());
+}
+
+// ---- corners where one character changes what its neighbors mean ----
+
+TEST_F(SimpleQueryParserTest, corners) {
+  struct Case { std::string_view q, any, all; };  // the tree under OR and under AND
+  for (const auto& c : {
+      // under AND '|' joins the units beside it, even after an explicit '+'
+      Case{"a | +b c", "(+body:b body:a body:c)", "(+(body:a body:b) +body:c)"},
+      {"a | b | c d", "(body:a body:b body:c body:d)", "(+(body:a body:b body:c) +body:d)"},
+      {"a | b c | d", "(body:a body:b body:c body:d)", "(+(body:a body:b) +(body:c body:d))"},
+      {"(a | b c) d", "((body:a body:b body:c) body:d)", "(+(+(body:a body:b) +body:c) +body:d)"},
+      {"a | b -c", "(body:a body:b -body:c)", "(body:a body:b -body:c)"},
+      {"site:\"a b\" | c", "(body:site: body:\"a b\"~0 body:c)", "((+body:site: +body:\"a b\"~0) body:c)"},
+      {"title:a | b c", "(title:a body:b body:c)", "(+(title:a body:b) +body:c)"},
+      {"site:(a | b c)", "(body:site: (body:a body:b body:c))", "(+body:site: +(+(body:a body:b) +body:c))"},
+      // an exclusion is no alternative, but '|' on both sides of it reaches through
+      {"a | -b c", "(body:a body:c -body:b)", "(+body:a +body:c -body:b)"},
+      {"a -b | c", "(body:a body:c -body:b)", "(+body:a +body:c -body:b)"},
+      {"a | -b | c", "(body:a body:c -body:b)", "(body:a body:c -body:b)"},
+      {"a | -b | -c | d", "(body:a body:d -body:b -body:c)", "(body:a body:d -body:b -body:c)"},
+      {"a | -b -c | d", "(body:a body:d -body:b -body:c)", "(+body:a +body:d -body:b -body:c)"},
+      {"a | -b | c d", "(body:a body:c body:d -body:b)", "(+(body:a body:c) +body:d -body:b)"},
+      {"-b | a | c", "(body:a body:c -body:b)", "(body:a body:c -body:b)"},
+      {"site:\"x y\" | -b | c", "(body:site: body:\"x y\"~0 body:c -body:b)",
+       "((+body:site: +body:\"x y\"~0) body:c -body:b)"},
+      {"-a | b", "(body:b -body:a)", "(+body:b -body:a)"},
+      {"| a b", "(body:a body:b)", "(+body:a +body:b)"},
+      // several '|' in a row are one
+      {"a || b c", "(body:a body:b body:c)", "(+(body:a body:b) +body:c)"},
+      {"||a ||| (|| b)", "(body:a body:b)", "(body:a body:b)"},
+      {"a||b |", "body:a||b", "body:a||b"},
+      // an empty phrase or group takes the sign and the '|' before it
+      {"a | \"\" b", "(body:a body:b)", "(+body:a +body:b)"},
+      {"a | () b", "(body:a body:b)", "(+body:a +body:b)"},
+      {"a -\"\"b", "(body:a body:b)", "(+body:a +body:b)"},
+      // an unpaired quote or parenthesis takes only the sign
+      {"-\"a", "body:a", "body:a"},
+      {"a | \"b", "(body:a body:b)", "(body:a body:b)"},
+      {"+(a", "body:a", "body:a"},
+      {"\"-a", "body:-a", "body:-a"},
+      {"(-a", "(+*:* -body:a)", "(+*:* -body:a)"},
+      // only a unit ends the boundary a sign needs
+      {"(a)-b", "(body:a body:-b)", "(+body:a +body:-b)"},
+      {"()-b", "(+*:* -body:b)", "(+*:* -body:b)"},
+      {"(title:\"\")-b", "body:-b", "body:-b"},
+      {"(site:\"\")-b", "(body:site: body:-b)", "(+body:site: +body:-b)"},
+      // a field name without a value is text
+      {"title:", "body:title:", "body:title:"},
+      {"title:\"", "body:title:", "body:title:"},
+      {"title:~1", "body:title:~1", "body:title:~1"},
+      {":a", "body::a", "body::a"},
+      // a sign before a name that is text covers its phrase too
+      {"-site:\"a b\"", "(+*:* -(body:site: body:\"a b\"~0))", "(+*:* -(+body:site: +body:\"a b\"~0))"},
+      {"+site:\"a b\" c", "(+(body:site: body:\"a b\"~0) body:c)", "(+(+body:site: +body:\"a b\"~0) +body:c)"},
+      {"c | -site:\"a b\" | d", "(body:c body:d -(body:site: body:\"a b\"~0))",
+       "(body:c body:d -(+body:site: +body:\"a b\"~0))"},
+      {"-count:\"x\"~2", "(+*:* -(body:count: body:\"x\"~2))", "(+*:* -(+body:count: +body:\"x\"~2))"},
+      {"-site:\"\" a", "(body:a -body:site:)", "(+body:a -body:site:)"},
+      // suffixes
+      {"a*~1", "body:a*~1", "body:a*~1"},
+      {"a~99999999999", "body:a", "body:a"},
+      {"*:*~2", "(*:* body:~2)", "(+*:* +body:~2)"},
+      // a group ends the boundary if something is in it
+      {"-((a )\"x) \"b\"", "(body:\"b\"~0 -(body:a body:\"x))", "(+body:\"b\"~0 -(+body:a +body:\"x))"},
+      {"(( )\"x) b\" c)", "(body:\"x) b\"~0 body:c)", "(+body:\"x) b\"~0 +body:c)"}}) {
+    SCOPED_TRACE(c.q);
+    op = Operator::OR;
+    EXPECT_EQ(c.any, show(parse(c.q).root));
+    op = Operator::AND;
+    EXPECT_EQ(c.all, show(parse(c.q).root));
+  }
+}
+
+TEST_F(SimpleQueryParserTest, nameBeforeGroup) {
+  qualifiers = R"(["title","status","count"])";
+  struct Case { std::string_view q, any, all; };  // the tree under OR and under AND
+  for (const auto& c : {
+      Case{"title:(a b)", "(title:a title:b)", "(+title:a +title:b)"},
+      {"title:(\"a b\"~2 c* d~1)", "(title:\"a b\"~2 title:c* title:d~1)", "(+title:\"a b\"~2 +title:c* +title:d~1)"},
+      {"c title:(a | b)", "(body:c (title:a title:b))", "(+body:c +(title:a title:b))"},
+      // the sign and the '|' are for the group
+      {"-title:(a b) c", "(body:c -(title:a title:b))", "(+body:c -(+title:a +title:b))"},
+      {"+title:(a b) c", "(+(title:a title:b) body:c)", "(+(+title:a +title:b) +body:c)"},
+      {"title:(a b) | c", "((title:a title:b) body:c)", "((+title:a +title:b) body:c)"},
+      // a name inside wins, for what it stands before
+      {"title:(a status:x (b status:(y z)) c)", "(title:a status:x (title:b (status:y status:z)) title:c)",
+       "(+title:a +status:x +(+title:b +(+status:y +status:z)) +title:c)"},
+      {"title:(a *:*)", "(title:a *:*)", "(+title:a +*:*)"},
+      // text that looks like a name is text of the field
+      {"title:(site:a)", "title:site:a", "title:site:a"},
+      {"title:(-site:\"a b\" c)", "(title:c -(title:site: title:\"a b\"~0))", "(+title:c -(+title:site: +title:\"a b\"~0))"},
+      // a value the field cannot read is text for what is around the group
+      {"count:(1 | 2)", "(count:1 count:2)", "(count:1 count:2)"},
+      {"count:(a 1 b* \"c d\")", "(body:a count:1 body:b* body:\"c d\"~0)", "(+body:a +count:1 +body:b* +body:\"c d\"~0)"},
+      {"title:(count:(a 1))", "(title:a count:1)", "(+title:a +count:1)"},
+      {"title:(count:a)", "title:count:a", "title:count:a"},
+      // nothing inside says nothing, like ()
+      {"title:()", "nothing", "nothing"},
+      {"a title:() b", "(body:a body:b)", "(+body:a +body:b)"},
+      {"title:()-b", "body:-b", "body:-b"},
+      // of a name that is text, a sign covers both parts, and so does '|' under AND
+      {"a -site:(b c)", "(body:a -(body:site: (body:b body:c)))", "(+body:a -(+body:site: +(+body:b +body:c)))"},
+      {"a +site:(b)", "(+(body:site: body:b) body:a)", "(+body:a +(+body:site: +body:b))"},
+      {"a | site:(b c)", "(body:a body:site: (body:b body:c))", "(body:a (+body:site: +(+body:b +body:c)))"},
+      {"site:(a b) | c d", "(body:site: (body:a body:b) body:c body:d)",
+       "(+((+body:site: +(+body:a +body:b)) body:c) +body:d)"},
+      {"-site:() a", "(body:a -body:site:)", "(+body:a -body:site:)"},
+      {"site:()-a", "(body:site: body:-a)", "(+body:site: +body:-a)"},
+      {"title:(-site:(a))", "(+*:* -(title:site: title:a))", "(+*:* -(+title:site: +title:a))"},
+      // the name has to touch, and the group has to be one
+      {"title: (a)", "(body:title: body:a)", "(+body:title: +body:a)"},
+      {"title:(a", "(body:title: body:a)", "(+body:title: +body:a)"},
+      {"title:\"(a)", "(body:title: body:a)", "(+body:title: +body:a)"},
+      {"title\\:(a)", "(body:title: body:a)", "(+body:title: +body:a)"},
+      {"rating:(1)", "(body:rating: body:1)", "(+body:rating: +body:1)"}}) {
+    SCOPED_TRACE(c.q);
+    op = Operator::OR;
+    EXPECT_EQ(c.any, show(parse(c.q).root));
+    op = Operator::AND;
+    EXPECT_EQ(c.all, show(parse(c.q).root));
+  }
+  EXPECT_EQ("'a' is not a valid integer value for field 'count'; treated as text",
+            parse("count:(1 a)").warnings[0].message);
+  EXPECT_TRUE(parse("count:(1 2) site:(1) rating:(1)").warnings.empty());
+  // Beyond the depth limit the name is text, as the parenthesis is.
+  std::string nested = std::string(63, '(') + "title:(a)" + std::string(63, ')');  // the result refers to it
+  auto deep = parse(nested);
+  EXPECT_EQ("(+body:title: +body:a)", show(deep.root));
+  EXPECT_TRUE(hasWarning(deep, "depth_clamped"));
+}
+
+TEST_F(SimpleQueryParserTest, warningsFollowTheInput) {
+  auto codes = [&](std::string_view q) {
+    std::string out;
+    for (const auto& w : parse(q).warnings) out += fmt::format("{} ", w.code);
+    return out;
+  };
+  // Each kind is declared once, for the first text that caused it.
+  EXPECT_EQ("numeric_field_value fuzzy_clamped phrase_slop_malformed ", codes("count:x a~5 \"b c\"~z count:y d~9"));
+  EXPECT_EQ("'x' is not a valid integer value for field 'count'; treated as text",
+            parse("count:x count:y").warnings[0].message);
+  EXPECT_EQ("phrase_slop_clamped exists_field_unknown ", codes("\"a b\"~99999999999 site:* site:a"));
+  // Depth is declared where the first ignored parenthesis stands.
+  EXPECT_EQ("fuzzy_clamped depth_clamped numeric_field_value ",
+            codes("a~5 " + std::string(64, '(') + "count:x" + std::string(64, ')') + " b~6"));
+  // A name that the request does not have is text.
+  qualifiers = "[]";
+  EXPECT_EQ("", codes("count:x count:* status:\"a b\" status:\"a site:* title:(b)"));
+}
+
+// ---- qualifiers: names of the schema, and the request's own ----
+
+TEST_F(SimpleQueryParserTest, qualifiersWithoutFieldsAreSchemaNames) {
+  struct Case { std::string_view qualifiers, q, tree; };
+  for (const auto& c : std::initializer_list<Case>{
+      {"{}", "a title:b", "(body:a body:title:b)"},
+      {"{}", "title:*", "body:title:*"},
+      {R"(["title","nosuch"])", "title:a status:b Title:c nosuch:d", "(title:a body:status:b body:Title:c body:nosuch:d)"},
+      {R"(["*"])", "title:a count:1 nosuch:b new_s:*", "(title:a count:1 body:nosuch:b new_s:*)"},
+      // the schema is asked for what is typed, so the field need not exist
+      {R"(["*_s"])", "new_s:a new_t:b status:c _x_s:d", "(new_s:a body:new_t:b body:status:c body:_x_s:d)"},
+      {R"(["t*e","*t*"])", "title:(a status:b) count:1 url:c", "((title:a status:b) count:1 body:url:c)"},
+      // a filter, where the field can read the value
+      {R"({"*":{"filter":true}})", "a status:x -count:1 rating:*", "(#status:x #rating:* body:a -count:1 @1)"},
+      {R"({"*":{"filter":true}})", "count:x status:y*", "(body:count:x body:status:y*)"},
+      // the name itself, then the longest pattern, then the first in byte order
+      {R"({"*":{"filter":true},"title":{},"titl*":{"filter":true}})", "title:a body:b", "(#body:b title:a @1)"},
+      {R"({"*":{},"st*":{"filter":true}})", "status:a title:b", "(#status:a title:b @1)"},
+      {R"({"sta*":{},"*tus":{"filter":true}})", "status:a", "(#status:a)"},
+      {R"({"*tus":{"filter":true},"sta*":{}})", "status:a", "(#status:a)"},
+      {R"({"*":{},"*":{"filter":true}})", "status:a", "(#status:a)"},
+      // the request's own names before those of the schema
+      {R"({"*":{"filter":true},"status":{},"Status":{"fields":["title"]}})", "status:a url:b", "(#url:b title:a @1)"}}) {
+    SCOPED_TRACE(fmt::format("{} with {}", c.q, c.qualifiers));
+    qualifiers = c.qualifiers;
+    EXPECT_EQ(c.tree, show(parse(c.q).root));
+  }
+}
+
+TEST_F(SimpleQueryParserTest, qualifiersWithFieldsAreOwnNames) {
+  qualifiers = R"({"t":{"fields":["title^2","body"]}, "n":{"fields":["count"],"filter":true}, "s":{"fields":["status"],"filter":true}, "one":{"fields":["title"]}})";
+  struct Case { std::string_view q, any, all; };  // the tree under OR and under AND
+  for (const auto& c : {
+      Case{"t:a", "(title:a^2 body:a)", "(title:a^2 body:a)"},
+      {"t:a* one:b~1", "((title:a*^2 body:a*) title:b~1)", "(+(title:a*^2 body:a*) +title:b~1)"},
+      {"T:a", "(title:a^2 body:a)", "(title:a^2 body:a)"},
+      {"-t:\"a b\"~2", "(+*:* -(title:\"a b\"~2^2 body:\"a b\"~2))", "(+*:* -(title:\"a b\"~2^2 body:\"a b\"~2))"},
+      // having a value scores the same for one field as for several
+      {"t:*", "const(title:* body:*)", "const(title:* body:*)"},
+      {"one:*", "consttitle:*", "consttitle:*"},
+      {"title:a status:b", "(body:title:a body:status:b)", "(+body:title:a +body:status:b)"},
+      {"title:(a)", "(body:title: body:a)", "(+body:title: +body:a)"},
+      {"t:(a b)", "((title:a^2 body:a) (title:b^2 body:b))", "(+(title:a^2 body:a) +(title:b^2 body:b))"},
+      // each value of a filter's group is a filter
+      {"n:(1 | 2)", "(#(count:1 count:2))", "(#(count:1 count:2))"},
+      {"a n:(1 | 2)", "(#(count:1 count:2) body:a @1)", "(#(count:1 count:2) +body:a)"},
+      {"n:(1 2)", "(#count:1 #count:2)", "(#count:1 #count:2)"},
+      {"a -n:(1 2)", "(body:a -(#count:1 #count:2))", "(+body:a -(#count:1 #count:2))"},
+      {"n:(b 1)", "(#count:1 body:b @1)", "(#count:1 +body:b)"},
+      {"n:(one:a 1 s:x)", "(#count:1 #status:x title:a @1)", "(#count:1 #status:x +title:a)"},
+      {"t:(a n:(b 1))", "((title:a^2 body:a) (#count:1 (title:b^2 body:b) @1))",
+       "(+(title:a^2 body:a) +(#count:1 +(title:b^2 body:b)))"},
+      {"a | n:(1 b)", "(body:a (#count:1 body:b @1))", "(body:a (#count:1 +body:b))"},
+      {"n:(x:\"1\" | 2)", "(#(count:1 count:2) body:x: @1)", "((#count:1 +body:x:) (#count:2))"},
+      // a filter restricts its level under OR too
+      {"n:1", "(#count:1)", "(#count:1)"},
+      {"a b n:1", "(#count:1 body:a body:b @1)", "(#count:1 +body:a +body:b)"},
+      {"a n:1 s:\"x y\"", "(#count:1 #status:x y body:a @1)", "(#count:1 #status:x y +body:a)"},
+      {"+a b +n:1", "(#count:1 +body:a body:b)", "(#count:1 +body:a +body:b)"},
+      {"a -n:1", "(body:a -count:1)", "(+body:a -count:1)"},
+      {"n:1 -a", "(#count:1 -body:a)", "(#count:1 -body:a)"},
+      {"a n:*", "(#count:* body:a @1)", "(#count:* +body:a)"},
+      {"a \"\" n:1", "(#count:1 body:a @1)", "(#count:1 +body:a)"},
+      // parentheses around filters change nothing
+      {"a (n:1)", "(#count:1 body:a @1)", "(#count:1 +body:a)"},
+      {"a (b n:1)", "(body:a (#count:1 body:b @1))", "(+body:a +(#count:1 +body:b))"},
+      // and so does a group that only excludes, if a filter is among that
+      {"-n:1", "(#*:* -count:1)", "(#*:* -count:1)"},
+      {"a n:(-1)", "(#(#*:* -count:1) body:a @1)", "(#(#*:* -count:1) +body:a)"},
+      {"a (-n:1 -b)", "(#(#*:* -count:1 -body:b) body:a @1)", "(#(#*:* -count:1 -body:b) +body:a)"},
+      {"a (-b)", "(body:a (+*:* -body:b))", "(+body:a +(+*:* -body:b))"},
+      // beside '|' it is an alternative without a score
+      {"a | n:1", "(body:a (#count:1))", "(body:a (#count:1))"},
+      {"n:1 | a b", "(((#count:1) body:a) body:b)", "(+((#count:1) body:a) +body:b)"},
+      {"a | -b | n:1", "(body:a (#count:1) -body:b)", "(body:a (#count:1) -body:b)"},
+      {"a | (n:1 s:x)", "(body:a (#count:1 #status:x))", "(body:a (#count:1 #status:x))"},
+      // and alternatives that are all filters are one filter
+      {"a n:1 | n:2", "(#(count:1 count:2) body:a @1)", "(#(count:1 count:2) +body:a)"},
+      // a '+' under OR requires its alternative, and the filters beside it say nothing
+      {"+a | n:1 b", "(+body:a body:b)", "(+(body:a (#count:1)) +body:b)"},
+      {"n:1 | a | +b", "(+body:b body:a)", "((#count:1) body:a body:b)"},
+      {"+n:1 | a b", "(+(#count:1) body:a body:b)", "(+((#count:1) body:a) +body:b)"},
+      {"+n:1 | n:2 a", "(#count:1 body:a @1)", "(#(count:1 count:2) +body:a)"},
+      {"n:1 | n:2", "(#(count:1 count:2))", "(#(count:1 count:2))"},
+      {"n:1 | -a", "(#count:1 -body:a)", "(#count:1 -body:a)"},
+      // what the field cannot match is text
+      {"a n:x", "(body:a body:n:x)", "(+body:a +body:n:x)"},
+      {"n:1* s:x~1", "(body:n:1* body:s:x~1)", "(+body:n:1* +body:s:x~1)"},
+      {"n:\"x y\"", "(body:n: body:\"x y\"~0)", "(+body:n: +body:\"x y\"~0)"}}) {
+    SCOPED_TRACE(c.q);
+    op = Operator::OR;
+    EXPECT_EQ(c.any, show(parse(c.q).root));
+    op = Operator::AND;
+    EXPECT_EQ(c.all, show(parse(c.q).root));
+  }
+  // one value, so all of its terms, under OR too
+  op = Operator::OR;
+  qualifiers = R"({"b":{"fields":["body"],"filter":true}})";
+  auto value = parse("b:sci-fi");
+  EXPECT_EQ(Operator::AND, std::get<api::Match>(asBool(*value.root).filter[0].kind).operator_);
+  // A value in any of several fields: those that can read it.
+  qualifiers = R"({"who":{"fields":["count","status","count","rating"],"filter":true}, "n":{"fields":["count","rating"],"filter":true}})";
+  EXPECT_EQ("(#(count:1 status:1 rating:1) body:a @1)", show(parse("a who:1").root));
+  EXPECT_EQ("(#(count:1 status:1 rating:1) -status:x)", show(parse("who:1 -who:x").root));
+  EXPECT_EQ("(#(count:* status:* rating:*))", show(parse("who:*").root));
+  EXPECT_EQ("(#rating:1.5)", show(parse("n:1.5").root));
+  EXPECT_EQ("body:n:x", show(parse("n:x").root));
+  EXPECT_EQ("numeric_field_value", parse("n:x").warnings[0].code);
+  qualifiers = R"({"n":{"fields":["count"],"filter":true},"s":{"fields":["status"],"filter":true}})";
+  minMatch = 2;
+  EXPECT_EQ("(#count:1 body:a body:b body:c @2)", show(parse("a b c n:1").root));
+  // A filter has no vote of its own: alternatives with one are a single clause.
+  EXPECT_EQ("((body:a (#count:1)) body:b @2)", show(parse("a | n:1 b").root));
+  EXPECT_EQ("((body:a body:b (#count:1)) body:c @2)", show(parse("a | b | n:1 c").root));
+  EXPECT_EQ("(body:a body:b body:c @2)", show(parse("a | b c").root));
+  for (auto each : {Operator::OR, Operator::AND}) {
+    op = each;
+    EXPECT_EQ("(body:a (#count:1))", show(parse("a | n:1").root));
+    EXPECT_EQ("(#count:2 body:a (#count:1) @1)", show(parse("a | n:1 n:2").root));
+  }
+
+  auto message = [&](std::string_view q) { return std::string(parse(q).warnings[0].message); };
+  EXPECT_EQ("'x' is not a valid integer value for field 'n'; treated as text", message("n:x"));
+  EXPECT_TRUE(message("s:x*").starts_with("field 's' requires exact-match syntax"));
+  EXPECT_TRUE(parse("title:a title:* N:1").warnings.empty());
+}
+
+// The same spelling can lead to one field for searching and to another for
+// having a value, so the order of a qualifier's fields must not matter.
+TEST_F(SimpleQueryParserTest, hasValueResolvesFieldsOnItsOwn) {
+  api::SchemaDef def;
+  std::string error;
+  ASSERT_TRUE(api::read_json(def, R"({"fields":{"id":"id","body":{"type":"text"},
+      "genre":{"type":"string","index":"none","column":false,"stored":true,"variants":{"t":{"type":"text"}},"defaults":{"search":"t"}}}})",
+      arena, &error)) << error;
+  schema = Schema::fromProto(def, nullptr);
+  for (std::string_view order : {R"(["genre","genre__t"])", R"(["genre__t","genre"])"}) {
+    SCOPED_TRACE(order);
+    std::string binding = fmt::format(R"({{"g":{{"fields":{}}}}})", order);
+    qualifiers = binding;
+    auto r = parse("g:*");
+    EXPECT_EQ("constgenre__t:*", show(r.root));
+    EXPECT_TRUE(r.warnings.empty());
+  }
+}
+
+TEST_F(SimpleQueryParserTest, everyQualifierIsChecked) {
+  auto error = [&](std::string_view json) -> std::string {
+    qualifiers = json;
+    try {
+      parse("foo");
+    } catch (const std::exception& e) {
+      return e.what();
+    }
+    return "accepted";
+  };
+  for (auto [json, part] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+      {R"({"x":{"fields":["title","nosuch"]}})", "nosuch"},
+      {R"({"x":{"fields":["count"]}})", "not supported on int field"},
+      {R"({"x":{"fields":["title^0"]}})", "must be finite and > 0"},
+      {R"({"x":{"fields":["count","nosuch"],"filter":true}})", "nosuch"},
+      {R"({"x":{"fields":["count^2"],"filter":true}})", "field 'count' has a weight, but a filter adds no score"},
+      {R"({"x":{"fields":[{"field":""}],"filter":true}})", ""}}) {
+    auto text = error(json);
+    EXPECT_TRUE(text.starts_with("simple_query qualifier 'x': ")) << json << ": " << text;
+    EXPECT_TRUE(text.contains(part)) << json << ": " << text;
+  }
+  for (auto name : {"", "*", "a*", "a b", "a:b", "a\\\"b", "a(", ")", "a\\\\b", "-a", "+a", "|a", "\xe3\x80\x80"}) {
+    EXPECT_TRUE(error(fmt::format(R"({{"{}":{{"fields":["count"],"filter":true}}}})", name)).contains("a name with 'fields' must not be empty")) << name;
+  }
+  EXPECT_TRUE(error(R"({"year":{"fields":["count"],"filter":true},"Year":{"fields":["status"],"filter":true}})").contains("differs only in case"));
+  EXPECT_EQ("accepted", error(R"({"price-usd":{"fields":["count"],"filter":true},"#":{"fields":["status"],"filter":true}})"));
+}
+
+// ---- the input itself: units and where they stand ----
+
+TEST_F(SimpleQueryParserTest, unitsKeepTheirPlaceInTheInput) {
+  using Kind = SimpleQueryUnit::Kind;
+  using Sign = SimpleQueryUnit::Sign;
+  std::string_view q = "+title:\"\xc3\xa9\\\"x\"~2 -(foo\\:bar | (baz*) \"open) site:qux~1 *:* -title:(a) site:(b)";
+  auto input = parseSimpleQueryInput(q, arena);
+  struct Expected {
+    Kind kind;
+    std::string_view raw, value, head, text;
+    Sign sign = Sign::NONE;
+    size_t members = 0;
+  };
+  const Expected expected[] = {
+      {Kind::PHRASE, "+title:\"\xc3\xa9\\\"x\"~2", "\xc3\xa9\\\"x", "title:", "\xc3\xa9\"x", Sign::REQUIRED},
+      {Kind::GROUP, "-(foo\\:bar | (baz*) \"open)", "foo\\:bar | (baz*) \"open", "", "", Sign::PROHIBITED, 5},
+      {Kind::WORD, "foo\\:bar", "foo\\:bar", "", "foo:bar"},
+      {Kind::PIPE, "|", "", "", ""},
+      {Kind::GROUP, "(baz*)", "baz*", "", "", Sign::NONE, 1},
+      {Kind::PREFIX, "baz*", "baz", "", "baz"},
+      {Kind::WORD, "open", "open", "", "open"},
+      {Kind::FUZZY, "site:qux~1", "qux", "site:", "qux"},
+      {Kind::ALL, "*:*", "", "", ""},
+      {Kind::GROUP, "-title:(a)", "a", "title:", "", Sign::PROHIBITED, 1},
+      {Kind::WORD, "a", "a", "", "a"},
+      {Kind::GROUP, "site:(b)", "b", "site:", "", Sign::NONE, 1},
+      {Kind::WORD, "b", "b", "", "b"}};
+  EXPECT_EQ(q, input.raw);
+  ASSERT_EQ(std::size(expected), input.units.size());
+  auto slice = [&](SourceSpan span) { return q.substr(span.start, span.end - span.start); };
+  for (size_t i = 0; i < input.units.size(); i++) {
+    const auto& unit = input.units[i];
+    const auto& want = expected[i];
+    SCOPED_TRACE(want.raw);
+    EXPECT_EQ(want.kind, unit.kind);
+    EXPECT_EQ(want.raw, slice(unit.raw));
+    EXPECT_EQ(want.value, slice(unit.value));
+    EXPECT_EQ(want.head, unit.head);
+    EXPECT_EQ(want.text, unit.text);
+    EXPECT_EQ(want.sign, unit.sign);
+    EXPECT_EQ(want.members, unit.members);
+  }
+  // Text without escapes is not copied.
+  EXPECT_EQ(q.data() + input.units[5].value.start, input.units[5].text.data());
+  EXPECT_EQ("site:qux", input.units[7].token);
+  EXPECT_EQ(1, input.units[7].edits);
 }

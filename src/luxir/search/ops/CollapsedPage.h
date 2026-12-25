@@ -30,7 +30,6 @@ struct CollapsedPageSettings {
   std::span<const DomainHandle> domains;
   api::GroupTable*& pageGroups;
   bool alwaysRank = false;
-  void (*releaseSegment)(SearchOp&, IndexReader::Segment&) = nullptr;
   void (*releaseMembers)(SearchOp::Calculator&) = nullptr;
   // Row operation columns, computed for each emitted group head.
   std::span<const ExtraColumn> rowColumns = {};

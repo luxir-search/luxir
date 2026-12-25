@@ -5,9 +5,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <format>
 #include <memory>
 #include <map>
+#include <span>
+#include <stdexcept>
 #include <vector>
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_node_map.hpp>
@@ -15,6 +18,25 @@
 #include "luxir/util/StrRef.h"
 
 namespace luxir {
+
+// Which fields the field: syntax of the string dialects can reach.
+//
+// Indexed term fields.  FREE_TEXT controls bare expansion; fields without it
+// take only exact-match literals, like numerics.
+inline bool termQueryable(FieldType& type) {
+  auto storage = FieldType::storage(type.type());
+  return type.supports(FieldType::MATCH) && type.indexed()
+      && (storage == FieldType::Storage::TERMS || storage == FieldType::Storage::TEXT);
+}
+
+// Column-numeric fields and range fields take exact-match field: syntax
+// (field:value or a quoted value). Wildcard/fuzzy syntax has no endpoint
+// meaning. Requires column storage: the match scan reads the column, so a
+// field without it is not targetable.
+inline bool columnMatchQueryable(FieldType& type) {
+  return type.supports(FieldType::MATCH) && type.hasColumn()
+      && (FieldType::isNumericColumn(type.type()) || type.supports(FieldType::RANGE_RELATION));
+}
 
 // Parse-local handles bridge schema-aware syntax and query lowering without
 // changing request spellings. Neither names nor mutable chains enter Schema.
@@ -145,5 +167,46 @@ public:
     return *found->second;
   }
 };
+
+struct ResolvedWeightedField {
+  std::string_view name;  // the spelling that led to the target first
+  const ResolvedFieldHandle* target;
+  float weight = 1.0f;
+
+  FieldType& type() const { return *target->fieldType; }
+};
+
+// The weighted fields of `query`, one per physical target. One named twice
+// keeps its first place and its largest weight. resolve(name, add) calls
+// add(spelling, target) for each target of one entry; add returns how many
+// distinct targets there are so far.
+template <typename Resolve>
+std::vector<ResolvedWeightedField> resolveWeightedFields(
+    std::span<const api::WeightedField> requested, std::string_view query, Resolve&& resolve) {
+  for (const auto& field : requested) {
+    if (field.field.empty()) throw std::runtime_error(std::format("{}: empty field name", query));
+    float weight = field.weight.value_or(1.0f);
+    if (!std::isfinite(weight) || weight <= 0.0f) {
+      throw std::runtime_error(std::format(
+          "{}: weight of field '{}' must be finite and > 0 (got {})", query, field.field, weight));
+    }
+  }
+  std::vector<ResolvedWeightedField> resolved;
+  boost::unordered_flat_map<std::string_view, size_t, PackedTermHash, PackedTermEqual> seen;
+  for (const auto& field : requested) {
+    float weight = field.weight.value_or(1.0f);
+    resolve(field.field, [&](std::string_view name, const ResolvedFieldHandle& target) {
+      auto [entry, inserted] = seen.try_emplace(target.physicalName, resolved.size());
+      if (inserted) {
+        resolved.push_back({name, &target, weight});
+      } else {
+        auto& first = resolved[entry->second];
+        first.weight = std::max(first.weight, weight);
+      }
+      return resolved.size();
+    });
+  }
+  return resolved;
+}
 
 } // namespace luxir

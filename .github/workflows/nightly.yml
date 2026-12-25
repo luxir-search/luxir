@@ -171,13 +171,12 @@ jobs:
           overwrite: true
           retention-days: 14
 
-  # Add future platform build jobs to needs. Publishes whichever legs succeeded,
-  # so one failed or unscheduled runner does not hold back the rest.
+  # Publish successful builds and retain the previous packages for missing legs.
   publish:
     needs: [plan, build]
     if: ${{ !cancelled() && needs.plan.outputs.build == 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: write
       actions: read

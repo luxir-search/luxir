@@ -5660,6 +5660,7 @@ TEST_F(KnnQueryTest, rabitqBlockKernelMatchesRowKernel) {
       SCOPED_TRACE(::testing::Message() << (int)metric << '/' << dims);
       CollectionHelper h("main");
       h.clear();
+      h.getIndexWriter()->rabitqBlocks = true;
       installVecSchema(h.collection(), metric, rabitqAnn(4), dims);
       std::mt19937 rng((uint32_t)dims);
       for (int i = 0; i < 300; i++)
@@ -5817,6 +5818,46 @@ TEST(RaBitQBlockLayoutTest, countsAfterLazyList) {
   }
 }
 
+// An overlay holds blocks where this machine scans them, or as the writer is
+// told, and answers alike without them from about half the bytes.
+TEST_F(KnnQueryTest, rabitqBlocksAreWrittenWhereUsed) {
+  ForceIvfGuard forceIvf;
+  IvfTestGuard ivf(16);
+  constexpr int32_t DIMS = 768;
+  std::vector<std::string> ids[3];
+  std::vector<float> scores[3];
+  uint64_t bytes[3];
+  const std::optional<bool> settings[3] = {true, false, std::nullopt};
+  for (int arm = 0; arm < 3; arm++) {
+    CollectionHelper h("main");
+    h.clear();
+    h.getIndexWriter()->rabitqBlocks = settings[arm];
+    installVecSchema(h.collection(), api::VectorMetric::L2, rabitqAnn(4), DIMS);
+    std::mt19937 rng(5);
+    for (int i = 0; i < 1200; i++)
+      h.index(flatdoc("id", std::to_string(i), "emb_v", rabitqTestVector(rng, DIMS, (float)(i % 4))));
+    h.commit({"*"});
+    auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+    auto* aux = (VectorAuxReader*)reader->segments()[0].getAuxReader("vec.emb_v").get();
+    ASSERT_NE(nullptr, aux);
+    ASSERT_NE(nullptr, aux->getFaissIndex());
+    EXPECT_EQ(settings[arm].value_or(RaBitQScorer::blockKernel(4)), aux->hasBlockLists());
+    bytes[arm] = aux->getLists().bytesOf(0, aux->getLists().nlist);
+    auto req = localReq(h.getSearchEngine());
+    configKnn(req->collection("main").topDocs("q"), "emb_v", rabitqTestVector(rng, DIMS, 1.0f), 10, 16, 0);
+    req->execute(false);
+    ASSERT_OK(req);
+    ids[arm] = resultIds(*req);
+    scores[arm] = resultScores(*req);
+  }
+  EXPECT_EQ(10u, ids[0].size());
+  EXPECT_LT(bytes[1] * 10, bytes[0] * 6);
+  for (int arm : {1, 2}) {
+    EXPECT_EQ(ids[0], ids[arm]);
+    EXPECT_EQ(scores[0], scores[arm]);
+  }
+}
+
 // The block layout changes no result: ids, scores and selector work equal the
 // row kernel's, unfiltered and filtered, from dense to sparse selections.
 TEST_F(KnnQueryTest, rabitqBlockScanMatchesRowKernel) {
@@ -5827,6 +5868,7 @@ TEST_F(KnnQueryTest, rabitqBlockScanMatchesRowKernel) {
   for (auto metric : {api::VectorMetric::L2, api::VectorMetric::IP}) for (int32_t dims : {100, 768}) {
     CollectionHelper h("main");
     h.clear();
+    h.getIndexWriter()->rabitqBlocks = true;
     installVecSchema(h.collection(), metric, rabitqAnn(4), dims);
     std::mt19937 rng((uint32_t)dims);
     for (int i = 0; i < 1200; i++)

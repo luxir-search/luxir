@@ -22,10 +22,10 @@
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/util/Cursor.h"
 #include "luxir/query/ExprFunctions.h"
+#include "luxir/query/FieldResolver.h"
 #include "luxir/query/ParseView.h"
 #include "luxir/query/QueryRegistry.h"
 #include "luxir/query/QueryBuilder.h"
-#include "luxir/query/SimpleQueryParser.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/value/ValueLex.h"
 
@@ -239,12 +239,6 @@ private:
   }
 
   // ---- schema consultation (arm selection only; text stays uninterpreted) ----
-
-  static bool termQueryable(FieldType& ft) { return SimpleQueryParser::termQueryable(ft); }
-
-  static bool columnMatchQueryable(FieldType& ft) {
-    return SimpleQueryParser::columnMatchQueryable(ft);
-  }
 
   FieldType& resolveField(std::string_view name, size_t pos, OpClass op) {
     try {
@@ -1326,6 +1320,8 @@ private:
       member = parseQueryList(argName);
     } else if constexpr (std::is_same_v<T, std::span<const int32_t>>) {
       member = parseIntList(argName);
+    } else if constexpr (std::is_same_v<T, api::map_view<std::string_view, api::Qualifier>>) {
+      member = parseQualifierNames(argName);
     } else if constexpr (std::is_aggregate_v<T>) {
       parseObject(fn, argName, member);
     } else {
@@ -1519,6 +1515,20 @@ private:
       }
     }
     return {fields, entries.size()};
+  }
+
+  // [title_t, "*_attr"], each an entry without settings, as the list in JSON.
+  api::map_view<std::string_view, api::Qualifier> parseQualifierNames(std::string_view argName) {
+    cur.skipWs();
+    if (cur.peek() == '{') {
+      fail(cur.position(), fmt::format("argument '{}' takes only names here: {}=[a, b]; for their "
+                                       "'fields' or 'filter' use the structured form", argName, argName));
+    }
+    auto names = parseStringList(argName);
+    api::map_view<std::string_view, api::Qualifier> qualifiers;
+    auto* entry = api::build::allocArray(qualifiers, names.size(), mr);
+    for (auto name : names) *entry++ = {name, {}};
+    return qualifiers;
   }
 
   std::span<const api::Query> parseQueryList(std::string_view argName) {

@@ -10,6 +10,7 @@
 #include "luxir/util/Signal.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/schema/ValCoerce.h"
+#include "luxir/source/MapOrder.h"
 #include "luxir/source/SourceFilter.h"
 #include "luxir/source/SourceJson.h"
 
@@ -117,7 +118,8 @@ class SourceCapture {
   std::string json;
   std::string filteredJson;
   std::vector<std::byte> bytes;
-  std::pmr::monotonic_buffer_resource arena;
+  alignas(std::max_align_t) std::byte initial[4096];
+  std::pmr::monotonic_buffer_resource arena{initial, sizeof(initial)};
 
 public:
   explicit SourceCapture(const source::SourceFilter& filter) : filter(filter.empty() ? nullptr : &filter) {}
@@ -140,15 +142,10 @@ public:
     if (asJson) {
       flags |= source::kFlagMinifiedJson;
     } else {
-      const api::Map* kept = &doc;
-      api::Map filtered;
-      if (filter) {
-        arena.release();
-        filtered = filter->filterMap(doc, arena);
-        kept = &filtered;
-      }
+      arena.release();
+      api::Map kept = source::sortKeys(filter ? filter->filterMap(doc, arena) : doc, arena);
       bytes.clear();
-      if (!api::encode(*kept, bytes)) throw std::runtime_error("failed to serialize document source");
+      if (!api::encode(kept, bytes)) throw std::runtime_error("failed to serialize document source");
       body = std::string_view((const char*)bytes.data(), bytes.size());
       flags |= source::kFlagProtoMap;
     }
@@ -233,6 +230,7 @@ static void indexDocs(Inverter& inverter, const api::UpdateRequest& request, con
       // allocation failure has the same segment-fatal policy.
       throw;
     } catch (...) {
+      if (inverter.failed()) throw;
       // Segment-fatal failures were rethrown above.  A document's own faults
       // announce themselves (DocumentError, RequestError from the handlers);
       // anything else is an engine fault, reported on the document it hit and

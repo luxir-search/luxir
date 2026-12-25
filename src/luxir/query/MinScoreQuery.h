@@ -41,6 +41,7 @@ class MinScoreQuery final : public Query {
     float multiplier;
     float current = 0.0f;
     int32_t doc = -1;
+    int32_t confirmed = -1;  // the match that advanceWindow returned last
     bool scored;
 
     bool acceptScore() {
@@ -129,7 +130,8 @@ class MinScoreQuery final : public Query {
       if (min >= max) return max;
       int32_t candidate = advanceApproximationWindow(min, max);
       while (candidate < max) {
-        if (matches()) return candidate;
+        if (candidate == confirmed) return candidate;
+        if (matches()) return confirmed = candidate;
         candidate = approximationNext();
       }
       return candidate;

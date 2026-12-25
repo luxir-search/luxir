@@ -6,6 +6,8 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <format>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <random>
@@ -23,6 +25,7 @@
 #include "luxir/reader/PostingsReader.h"
 #include "test/CollectionHelper.h"
 #include "test/LuxirTest.h"
+#include "test/MembershipAsks.h"
 #include "test/SchemaBuilder.h"
 #include "test/TestUtils.h"
 
@@ -47,6 +50,11 @@ struct Products {
   Query::ScorerPlan* pullPlan(int64_t leadCost, Use use = Use::MATCH_WINDOWS) {
     return supplier->resolve(pool, supplier->makePlanContext(
         Query::Demand::fromLeadCost(leadCost, use)));
+  }
+
+  // Null if it is known that nothing matches.
+  Query::Scorer* pull(int64_t leadCost) {
+    return supplier ? pullPlan(leadCost)->build(pool) : nullptr;
   }
 };
 
@@ -190,13 +198,20 @@ void checkBoundedPull(IndexReader& reader, Query& query, int64_t leadCost) {
       if ((words[(size_t)bit >> 6] >> (bit & 63)) & 1) actual.push_back(doc);
     }
     EXPECT_EQ(expected, actual);
-    // A conjunction partner may re-enter below a match the scorer found past
-    // empty navigation chunks. The answer is still that match.
-    scorer->reset();
-    int32_t first = scorer->advanceWindow(min, max);
-    if (first < max && first > min) {
-      EXPECT_EQ(first, scorer->advanceWindow(min + 1, max));
-    }
+  }
+}
+
+void checkAsks(IndexReader& reader, Query& query, int64_t leadCost, int32_t flags = 0) {
+  int32_t maxDoc = reader.segments()[0].maxDoc();
+  Products fresh(reader, query, flags);
+  auto* all = fresh.pull(leadCost);
+  if (all == nullptr) return;
+  auto matches = pullDocs(*all, 0, maxDoc, false);
+  for (uint32_t seed = 0; seed < 8; seed++) {
+    SCOPED_TRACE(::testing::Message() << "asks seed=" << seed << " leadCost=" << leadCost);
+    Products product(reader, query, flags);
+    if (auto* scorer = product.pull(leadCost)) checkMembershipAsks(*scorer, matches, maxDoc, seed);
+    else EXPECT_TRUE(matches.empty());  // an exclusion was cached in between
   }
 }
 
@@ -479,6 +494,18 @@ TEST_F(ScorerResetTest, freshProductsAcrossProtocolsAndEncodings) {
     checkPull(*reader, *query, 0);
     checkBoundedPull(*reader, *query, N);
     checkBoundedPull(*reader, *query, 0);
+    checkAsks(*reader, *query, N);
+    checkAsks(*reader, *query, 0);
+  }
+  using MultiTermMode = MultiTermQuery::Weight::ScorerMode;
+  for (auto mode : {MultiTermMode::FORCE_WINDOWED, MultiTermMode::FORCE_HEAP}) {
+    SCOPED_TRACE(::testing::Message() << "union mode " << (int)mode);
+    SearchOverridesGuard guard(MultiTermQuery::Weight::scorerModeForTests);
+    MultiTermQuery::Weight::scorerModeForTests = mode;
+    // qpacked, qpulse and qshort leave gaps, and long ones behind qp's docs.
+    for (std::string_view text : {"qp", "ql", "qs"}) {
+      checkAsks(*reader, *queries.make<PrefixQuery>("body_w", text), N, Query::NEED_SCORES | Query::ALLOW_PRUNING);
+    }
   }
   for (Query* query : {dense, word, packed, shortTerm, pulse, conjunction, lookahead, disjunction,
                       nested, nestedFiltered, excluded, filtered, filterOnly, optional, all, prefix,
@@ -518,7 +545,7 @@ TEST_F(ScorerResetTest, freshProductsAcrossProtocolsAndEncodings) {
   checkBulk(*reader, *sparse, true);
   checkBulk(*reader, *scan, false);
   checkBulk(*reader, *exists, false);
-  checkBulk(*reader, *constant, false);
+  checkBulk(*reader, *constant, true);
   {
     // Ordinary unscored normalization drops score-only optionals. Keep
     // them here to exercise the reset contracts of the MandOpt products.
@@ -798,4 +825,52 @@ TEST_F(ScorerResetTest, freshProductsAcrossProtocolsAndEncodings) {
       checkEnum<DocsFreqEnum>(state, N);
     }
   }
+
+  // Last, as they leave the docs of excluded phrases cached for this reader.
+  Query* leaves[] = {dense, word, packed, shortTerm, pulse, term("qlate"), prefix, zone, zoneLate, pointArray,
+                     pointBits, sparse, scan, multi, existsRare, &phrase, &sloppy};
+  std::function<Query*(int)> tree = [&](int depth) -> Query* {
+    if (depth == 0 || random() % 4 == 0) return leaves[random() % std::size(leaves)];
+    auto some = [&](uint32_t n) {
+      auto clauses = queries.make_span<Query*>(n);
+      for (auto& clause : clauses) clause = tree(depth - 1);
+      return clauses;
+    };
+    uint32_t required = random() % 3, optional = random() % 4 + 2 * (required == 0);
+    return boolean(some(required), some(optional), some(random() % 2), some(random() % 4 == 0),
+                   (int)(random() % (optional + 1)));
+  };
+  for (int i = 0; i < 200; i++) {
+    SCOPED_TRACE(::testing::Message() << "random tree " << i);
+    checkAsks(*reader, *tree(2), i % 2 ? N : 0);
+  }
+}
+
+// Scoring can stop at a full output with docs of the leading group read ahead.
+// The count that goes on from there has to find them.
+TEST_F(ScorerResetTest, countGoesOnBehindTheReadAheadOfALeadingGroup) {
+  constexpr int32_t kWindow = DocsEnumMeta::L1_DOCS, N = 4 * kWindow;
+  CollectionHelper helper;
+  std::vector<Doc> docs;
+  for (int32_t doc = 0; doc < N; doc++) {
+    bool first = doc < 2049 || (doc >= kWindow && doc < 6501);
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w", std::format("{} {}",
+        first ? "qa" : doc < 9001 ? "qb" : "pad", doc < kWindow - 64 || doc >= kWindow ? "qc" : "pad")));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT, 1);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  TermQuery a("body_w", "qa"), b("body_w", "qb"), c("body_w", "qc");
+  std::array<Query*, 2> either{&a, &b};
+  BooleanQuery group({}, either, {}, {});
+  std::array<Query*, 2> both{&group, &c};
+  BooleanQuery query(both, {}, {}, {});
+  Products products(*reader, query, Query::NEED_SCORES);
+  auto plan = products.supplier->planBulk(Use::SCORED_WINDOWS, {});
+  ASSERT_EQ(Answer::YES, plan.available);
+  auto* bulk = products.supplier->buildBulk(products.pool, plan);
+  ScoreWindow out;
+  int32_t resume = bulk->scoreNextWindow(out, nullptr, 0, kWindow + 64, std::numeric_limits<float>::lowest());
+  ASSERT_EQ(kWindow, resume);
+  bulk->prepareMembership();
+  EXPECT_EQ(9001 - kWindow, bulkCount(*bulk, nullptr, resume, N));
 }

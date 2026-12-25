@@ -212,10 +212,6 @@ struct PointsMaterialize {
     float constantScore;
     int64_t windowIndex = 0;
 
-    bool accepted(DocSet* filter, int32_t doc) const {
-      return filter == nullptr || filter->get(doc);
-    }
-
   public:
     PointsArrayBulkScorer(MemPool& pool, std::span<const int32_t> docs,
                           float constantScore)
@@ -245,11 +241,10 @@ struct PointsMaterialize {
           base + windowIndex, docsEnd, min);
       const int32_t* end = screaming::gallopLowerBound(begin, docsEnd, max);
       windowIndex = end - base;
-      for (const int32_t* it = begin; it != end; ++it) {
-        if (!accepted(filter, *it)) continue;
-        if (domainOut != nullptr) domainOut->add(*it);
+      DocSetProbe(filter).intersect({begin, end}, [&](int32_t doc, int32_t) LUXIR_INLINE {
+        if (domainOut != nullptr) domainOut->add(doc);
         count++;
-      }
+      });
       if (domainOut != nullptr) skipCount(SkipStats::bulkDomainWindowsFed);
       return PostingsReader::END;
     }
@@ -271,12 +266,11 @@ struct PointsMaterialize {
           base + windowIndex, docsEnd, min);
       const int32_t* end = screaming::gallopLowerBound(begin, docsEnd, max);
       windowIndex = end - base;
-      for (const int32_t* it = begin; it != end; ++it) {
-        if (!accepted(filter, *it)) continue;
-        outDocs[(size_t)out.size] = *it;
+      DocSetProbe(filter).intersect({begin, end}, [&](int32_t doc, int32_t) LUXIR_INLINE {
+        outDocs[(size_t)out.size] = doc;
         outScores[(size_t)out.size] = constantScore;
         out.size++;
-      }
+      });
       return PostingsReader::END;
     }
   };
@@ -380,6 +374,7 @@ struct PointsMaterialize {
     int32_t windowStart = 0;
     int32_t windowEnd = 0;
     float constantScore;
+    DomainWindow domain;
 
     static uint64_t validMask(int32_t remaining) {
       if (remaining >= 64) return ~0ULL;
@@ -387,11 +382,9 @@ struct PointsMaterialize {
       return (1ULL << remaining) - 1ULL;
     }
 
-    void loadSource(int32_t min, int32_t max) {
-      windowStart = min;
-      windowEnd = (int32_t)std::min<int64_t>(
-          std::min(bits.size(), max), (int64_t)min + WINDOW_SIZE);
-      if (fill != nullptr) fill->require(windowEnd);
+    void loadSource() {
+      // An empty window sits at the end of the range: nothing to complete.
+      if (fill != nullptr && windowStart < windowEnd) fill->require(windowEnd);
       int32_t sourceWords = (int32_t)FixedBitSet::sizeInWords(bits.size());
       for (int32_t w = 0; w < WINDOW_WORDS; w++) {
         int32_t firstDoc = windowStart + (w << 6);
@@ -411,41 +404,6 @@ struct PointsMaterialize {
       }
     }
 
-    void applyFilter(DocSet* filter) {
-      if (filter == nullptr) return;
-      if (filter->type == DocSet::BITSET) {
-        const auto& filterBits = ((BitDocSet*)filter)->bits();
-        int32_t sourceWords = (int32_t)FixedBitSet::sizeInWords(filterBits.size());
-        for (int32_t w = 0; w < WINDOW_WORDS; w++) {
-          int32_t firstDoc = windowStart + (w << 6);
-          int32_t remaining = windowEnd - firstDoc;
-          if (remaining <= 0) continue;
-          int32_t sourceWord = firstDoc >> 6;
-          int32_t shift = firstDoc & 63;
-          uint64_t source = sourceWord < sourceWords
-              ? filterBits.words[sourceWord] >> shift : 0;
-          if (shift != 0 && sourceWord + 1 < sourceWords) {
-            source |= filterBits.words[sourceWord + 1] << (64 - shift);
-          }
-          windowBits[(size_t)w] &= source & validMask(remaining);
-        }
-        return;
-      }
-      int32_t nbits = windowEnd - windowStart;
-      for (int32_t w = 0; w < WINDOW_WORDS; w++) {
-        uint64_t word = windowBits[(size_t)w];
-        while (word != 0) {
-          int32_t bit = (int32_t)std::countr_zero(word);
-          int32_t index = (w << 6) + bit;
-          if (index >= nbits) break;
-          if (!filter->get(windowStart + index)) {
-            windowBits[(size_t)w] &= ~(1ULL << bit);
-          }
-          word &= word - 1;
-        }
-      }
-    }
-
     int32_t cardinality() const {
       int32_t count = 0;
       for (uint64_t word : windowBits) count += (int32_t)std::popcount(word);
@@ -453,14 +411,18 @@ struct PointsMaterialize {
     }
 
     void fillWindow(DocSet* filter, int32_t min, int32_t max) {
-      loadSource(min, max);
-      applyFilter(filter);
+      windowStart = std::min(domain.next(filter, min), max);
+      windowEnd = domain.end(filter, windowStart, (int32_t)std::min<int64_t>(
+          std::min(bits.size(), max), (int64_t)windowStart + WINDOW_SIZE));
+      loadSource();
+      domain.intersect(filter, windowBits, windowStart, windowEnd);
     }
 
   public:
     [[gnu::cold]] void reposition(int32_t target) override {
       unused(target);
       assert(target >= 0 && target <= bits.size());
+      domain = {};
       windowStart = windowEnd = 0;
     }
 

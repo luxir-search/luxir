@@ -160,10 +160,8 @@ public:
 
   // The schema mutation transaction: applies `def` to the current schema
   // (SET) or replaces it (REPLACE_ALL), persists, swaps, and returns the
-  // published snapshot. All external schema mutation (gRPC, HTTP) goes through
-  // here; concurrent calls serialize per collection.
-  std::shared_ptr<const CommitSnapshot> updateSchema(const luxir::api::SchemaDef& def,
-                                       luxir::api::SchemaRequest_::Mode mode);
+  // published snapshot. Concurrent calls serialize per collection.
+  std::shared_ptr<const CommitSnapshot> updateSchema(const api::SchemaDef& def, api::SchemaRequest_::Mode mode);
 
   // Publishes a copy of this schema over the last committed physical snapshot.
   void setSchema(std::shared_ptr<Schema> newSchema);

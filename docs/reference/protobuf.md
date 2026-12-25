@@ -187,6 +187,7 @@ defaults and constraints are described in the comments and guides.
 - [`PressureStats`](#message-luxir.pressurestats)
 - [`ProcessIoStats`](#message-luxir.processiostats)
 - [`ProcessStats`](#message-luxir.processstats)
+- [`Qualifier`](#message-luxir.qualifier)
 - [`Query`](#message-luxir.query)
 - [`QueryBucket`](#message-luxir.querybucket)
 - [`QueryCacheStats`](#message-luxir.querycachestats)
@@ -2358,6 +2359,19 @@ This process's I/O accounting (/proc/self/io).
 | <a id="field-luxir.processstats.open_fds"></a>[`open_fds`](#field-luxir.processstats.open_fds) | 15 | `uint64` | singular |  |
 | <a id="field-luxir.processstats.start_time_seconds"></a>[`start_time_seconds`](#field-luxir.processstats.start_time_seconds) | 16 | `double` | singular | since the Unix epoch |
 
+<a id="message-luxir.qualifier"></a>
+
+### luxir.Qualifier
+
+What a name typed as name:value in a SimpleQuery searches: free text, or with filter an exact value. name:(a b) is a group of such values, name:a and name:b, and name:\* finds documents with a value in any of the fields.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.qualifier.fields"></a>[`fields`](#field-luxir.qualifier.fields) | 1 | [`WeightedField`](#message-luxir.weightedfield) | repeated | Unset = the schema's field with the typed name. Without filter the unfielded terms' rules for SimpleQuery.fields hold here too. With it a field can be of any type that matches a value, and has no weight. |
+| <a id="field-luxir.qualifier.filter"></a>[`filter`](#field-luxir.qualifier.filter) | 2 | `bool` | singular | The value is an exact one, in any of the fields; in a text field, all of its terms, or their phrase when the value is quoted and the field can match phrases. It goes into the filter list of its clause level, so it always restricts that level, whatever the operator, and never scores. So does a group of only filters and exclusions. Alternatives that are all filters (year:1965 \| year:1966) are one filter; beside any other alternative it is an ordinary one that adds no score. A filter has no vote of its own in min\_match, but it can give the vote of such alternatives, which are together one clause. A value that none of the fields can read is literal text. |
+
 <a id="message-luxir.query"></a>
 
 ### luxir.Query
@@ -3141,17 +3155,17 @@ Process-wide service counters since start. Counters reset on restart and cache-c
 
 ### luxir.SimpleQuery
 
-Forgiving end-user query for raw search-box input. Malformed query text degrades to a valid query. Reported degradations appear in SearchResponse.warnings.<br><br>Syntax: bare words (searched across \`fields\`), + (the NEXT clause is required; needs a preceding clause to combine with, so a leading + is inert), -word (must not; under the default OR this is its own all-except-word clause - restrictive negation needs operator AND), a \| b (or), "a phrase", (grouping), trailing \* (prefix), word~N (fuzzy; bare ~ = auto edits), \\ escapes the next character, and field:value / field:"a phrase" fielded terms. A colon token whose field name is not queryable degrades to literal text against \`fields\`.
+Forgiving end-user query for raw search-box input. Malformed query text degrades to a valid query. Reported degradations appear in SearchResponse.warnings.<br><br>Syntax: bare words (searched across \`fields\`), +a (required, under the default OR too: +a b needs a, and b adds to the score), -a (excluded from the whole, under OR too: a -b needs a and not b; exclusions alone find everything else), a \| b (either one; it binds tighter than the space, so under AND a \| b c is (a or b) and c), "a phrase", (grouping), trailing \* (prefix), word~N (fuzzy; bare ~ = auto edits), \\ makes the next character text, and field:value / field:"a phrase" fielded terms. field:(a b) searches a group in the field, except for clauses in it with a field name of their own; a sign before the name is for the whole group. A colon token whose field name is not queryable, or whose value the field cannot read, degrades to literal text against \`fields\`. A value in field:(...) that the field cannot read is searched as if it stood outside that group.
 
 [Source](../../protos/luxir_types.proto)
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
 | <a id="field-luxir.simplequery.q"></a>[`q`](#field-luxir.simplequery.q) | 1 | `string` | singular | the raw user input |
-| <a id="field-luxir.simplequery.fields"></a>[`fields`](#field-luxir.simplequery.fields) | 2 | `string` | repeated | The fields unfielded (bare) terms search; scores sum across fields. Required and non-empty. Invalid request parameters can cause errors even though malformed q text is tolerated. |
+| <a id="field-luxir.simplequery.fields"></a>[`fields`](#field-luxir.simplequery.fields) | 2 | [`WeightedField`](#message-luxir.weightedfield) | repeated | The fields unfielded (bare) terms search; scores sum across fields, each multiplied by its field's weight. A field typed as field:value has weight 1. Duplicate physical targets keep the first place and the largest weight. Required and non-empty, without patterns. Invalid request parameters can cause errors even though malformed q text is tolerated. |
 | <a id="field-luxir.simplequery.operator"></a>[`operator`](#field-luxir.simplequery.operator) | 3 | [`Match.Operator`](#enum-luxir.match.operator) | singular | How adjacent clauses combine. Unset = OR (any clause may match). |
 | <a id="field-luxir.simplequery.min_match"></a>[`min_match`](#field-luxir.simplequery.min_match) | 4 | `int32` | singular | Minimum number of top-level optional clauses that must match (mirrors BooleanQuery.min\_match). Silently inapplicable when the parsed top level cannot honor it (a single clause, required clauses from + or the AND operator). |
-| <a id="field-luxir.simplequery.allowed_fields"></a>[`allowed_fields`](#field-luxir.simplequery.allowed_fields) | 5 | `string` | repeated | Narrows which field names the field:value syntax may reach. Empty = every queryable schema field. It can only narrow that set - listing a name the schema cannot query does not make it work. A field: token outside the allowed set is literal text, never an error. |
+| <a id="field-luxir.simplequery.qualifiers"></a>[`qualifiers`](#field-luxir.simplequery.qualifiers) | 5 | map&lt;`string`, [`Qualifier`](#message-luxir.qualifier)&gt; | map | The names that name:value syntax may use. Empty = none: every other name is literal text, never an error.<br><br>An entry without fields stands for the schema's field with that name, typed as it is written here. The name can be a pattern, in which '\*' matches any characters: "\*" is every queryable field, "\*\_attr" those with that ending. As in other field patterns, names that begin with '\_' and \_\_self are left out, and variants need a pattern with "\_\_". The typed name is compared with the pattern and then looked up, so the field need not exist yet. A flattened field includes its key paths, and a key path only itself. A name that the schema cannot query is no error and stays text when it is typed.<br><br>An entry with fields is a name of the request's own. It can be typed in capital or small ASCII letters, and two must not differ only in that. It must not be empty, start with '+', '-' or '\|', or contain a space, '\*', ':', '"', '(', ')' or '\\'. Its fields are checked with the request, whether q uses it or not.<br><br>For a name with several entries, one of the request's own comes first, then the name itself, then the longest pattern, and of equally long ones the first in byte order.<br><br>In JSON a list of names is short for entries without settings: \["title\_t", "\*\_attr"\] is {"title\_t": {}, "\*\_attr": {}}. An expression takes only such a list. |
 | <a id="field-luxir.simplequery.analyzer"></a>[`analyzer`](#field-luxir.simplequery.analyzer) | 6 | `string` | singular | Analyzes clauses on TEXT fields with this named analyzer instead of each field's; the same names as Match.analyzer. Clauses on other field types are unaffected. Prefix and fuzzy terms keep the field's normalization. |
 
 <a id="message-luxir.snapshotfreshnessstats"></a>
@@ -3699,14 +3713,14 @@ A nonfatal degradation reported by the query parser or engine. Documented defaul
 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
-| <a id="field-luxir.warning.code"></a>[`code`](#field-luxir.warning.code) | 1 | `string` | singular | stable machine key, e.g. "fuzzy\_clamped", "field\_narrowed" |
+| <a id="field-luxir.warning.code"></a>[`code`](#field-luxir.warning.code) | 1 | `string` | singular | stable machine key, e.g. "fuzzy\_clamped", "depth\_clamped" |
 | <a id="field-luxir.warning.message"></a>[`message`](#field-luxir.warning.message) | 2 | `string` | singular | human-readable detail |
 
 <a id="message-luxir.weightedfield"></a>
 
 ### luxir.WeightedField
 
-One search field and its weight. TEXT weights scale term frequency and length in COMBINED; all other weights multiply the field's score. JSON also accepts a bare field name or "name^weight" as shorthand.
+One search field and its weight. TEXT weights scale term frequency and length in COMBINED multi\_match; all other weights multiply the field's score. JSON also accepts a bare field name or "name^weight" as shorthand.
 
 [Source](../../protos/luxir_types.proto)
 
@@ -3992,7 +4006,7 @@ How a fuzzy query turns its expanded terms into the query that runs. Edit distan
 | Value | Number | Description |
 |---|---|---|
 | <a id="value-luxir.highlight.format.tagged"></a>[`TAGGED`](#value-luxir.highlight.format.tagged) | 0 | Strings with pre\_tag and post\_tag around matches. |
-| <a id="value-luxir.highlight.format.parts"></a>[`PARTS`](#value-luxir.highlight.format.parts) | 1 | Maps with value ordinal, byte start, and alternating plain and matched text. |
+| <a id="value-luxir.highlight.format.parts"></a>[`PARTS`](#value-luxir.highlight.format.parts) | 1 | Maps with value ordinal, start in Unicode code points, and alternating plain and matched text. |
 
 <a id="enum-luxir.linearfusion.combination"></a>
 

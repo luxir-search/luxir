@@ -374,6 +374,7 @@ public:
   // policy (MergePolicyContext::nodeMergeFactor). Protected by indexMutex.
   int32_t mergeFactor = LogMergePolicy::DEFAULT_MERGE_FACTOR;
   MergeLimitDefaults mergeLimitDefaults;  // protected by indexMutex
+  bool automaticMerges = true;            // protected by indexMutex
 
   // Tracks current segments in the index.  Keyed by uint64_t segId.
   // There needs to be higher level protection for transactions like replacing N segments with a new merged segment.
@@ -741,6 +742,9 @@ public:
   // merge_policy fields win. For a writer still being opened: the next merge
   // decision uses them, but none is requested here.
   void setMergeLimitDefaults(const MergeLimitDefaults& defaults);
+  // Off, only force merges run. For benchmarks, whose segments must not
+  // change while they are measured.
+  void setAutomaticMerges(bool enabled);
 
   // Per-inverter auto-flush caps, evaluated once at the end of each update batch
   // (ProtoUpdateMessage::handle): an inverter past either cap is flushed to a
@@ -760,6 +764,8 @@ public:
   // The id filter that flushes and merges write (IdFilter.h). Set before the
   // first write; a merge moves its output to the current choice.
   IdFilter::Options idFilterOptions;
+  // VectorIndexBuilder::rabitqBlocks of every overlay this writer builds.
+  std::optional<bool> rabitqBlocks;
   // Delete ids per application task within one segment.
   size_t deleteApplyChunkEntries = 64 * 1024;
   // Small indexes still batch delete-only buffers: per-id cost was about 2x the

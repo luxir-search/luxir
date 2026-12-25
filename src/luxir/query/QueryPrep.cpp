@@ -12,25 +12,27 @@ int64_t countSegment(MemPool& pool, Query::ScorerSupplier* supplier,
     skipCount(SkipStats::scalarCountConstants);
     return 0;
   }
-  Query::ScorerSupplier::BulkScorerContext bulkContext;
-  auto plan = supplier->planBulk(Query::ExecutionUse::COUNT_WINDOWS, bulkContext);
+  return countSegment(pool, *supplier, supplier->planBulk(Query::ExecutionUse::COUNT_WINDOWS, {}), domain, maxDoc);
+}
+
+int64_t countSegment(MemPool& pool, Query::ScorerSupplier& supplier, const Query::ScorerSupplier::BulkPlan& plan,
+                     DocSet* domain, int32_t maxDoc) {
   if (plan.available == Query::ScorerSupplier::BulkAnswer::YES) {
     if (plan.hasConstantCount()) {
       if (domain == nullptr) {
         skipCount(SkipStats::scalarCountConstants);
         return plan.constantCount;
       }
-    } else if (auto* bulk = supplier->buildBulk(pool, plan)) {
+    } else if (auto* bulk = supplier.buildBulk(pool, plan)) {
       skipCount(SkipStats::scalarCountWindows);
       return countMatchesWindowed(bulk, domain, nullptr, maxDoc);
     }
   } else {
-    supplier->recordBulkPlanCommitment(
-        Query::ExecutionUse::COUNT_WINDOWS, bulkContext, plan);
+    supplier.recordBulkPlanCommitment(Query::ExecutionUse::COUNT_WINDOWS, {}, plan);
   }
   skipCount(SkipStats::scalarCountPulls);
   auto demand = Query::Demand::fromLeadCost(std::numeric_limits<int64_t>::max());
-  auto* pull = supplier->resolve(pool, supplier->makePlanContext(demand));
+  auto* pull = supplier.resolve(pool, supplier.makePlanContext(demand));
   auto* scorer = pull->build(pool);
   return scorer ? countMatchesInRange(scorer, domain, 0, maxDoc) : 0;
 }

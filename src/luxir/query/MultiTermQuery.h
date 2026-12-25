@@ -22,6 +22,7 @@
 #include "luxir/reader/FilteredTermsEnum.h"
 #include "luxir/search/RequestMemTracker.h"
 #include "luxir/util/screaming.h"
+#include "luxir/util/Signal.h"
 #include "CatalogPredicates.h"
 
 namespace luxir {
@@ -552,6 +553,7 @@ public:
         ++facts->refills;
         multitermExpansionRefills.fetch_add(1, std::memory_order_relaxed);
       }
+      Signal::emit("multiTermExpanded", &query);
       return true;
     }
 
@@ -641,19 +643,22 @@ public:
       static Query::ScorerShape shapeFor(
           Query::MatchState matchState, ExpansionMode mode,
           const Query::PlanContext& planContext) {
+        bool fills = mode == ExpansionMode::EAGER
+            && !planContext.multiTermDisableDenseFillForTests;
         return {
           .matchState = matchState,
           .directKind = Query::DirectScorerKind::OTHER,
           .reportedTwoPhase = Query::ReportedTwoPhase::NO,
-          .windowFillClause = mode == ExpansionMode::EAGER
-                  && !planContext.multiTermDisableDenseFillForTests
-              ? Query::ClauseShape::DIRECT
-              : Query::ClauseShape::NONE,
+          .windowFillClause = fills ? Query::ClauseShape::DIRECT : Query::ClauseShape::NONE,
           .termDisjunctionClause = Query::ClauseShape::NONE,
           .termConjunctionClause = Query::ClauseShape::NONE,
           .independentTerm = Query::IndependentTermAccess::UNSUPPORTED,
           .docsOnly = Query::DocsOnlyAccess::UNSUPPORTED,
           .directDocSet = Query::DirectDocSetAccess::UNSUPPORTED,
+          .membershipConsumption = fills
+                  && planContext.membershipConsumption == Query::MembershipConsumption::CANDIDATES
+              ? Query::MembershipConsumption::CANDIDATES
+              : Query::MembershipConsumption::WINDOWS,
         };
       }
 
@@ -712,39 +717,14 @@ public:
         } else if (facts != nullptr) {
           matchState = facts->matchState;
         }
-        Query::ScorerShape shape{
-          .matchState = matchState,
-          .directKind = Query::DirectScorerKind::OTHER,
-          .reportedTwoPhase = Query::ReportedTwoPhase::NO,
-          .windowFillClause = Query::ClauseShape::NONE,
-          .termDisjunctionClause = Query::ClauseShape::NONE,
-          .termConjunctionClause = Query::ClauseShape::NONE,
-          .independentTerm = Query::IndependentTermAccess::UNSUPPORTED,
-          .docsOnly = Query::DocsOnlyAccess::UNSUPPORTED,
-          .directDocSet = Query::DirectDocSetAccess::UNSUPPORTED,
-        };
         if (facts != nullptr) {
-          ExpansionMode mode = chooseMode(
-              weight.canUseLazy, buildContext, *facts);
-          if (mode == ExpansionMode::EAGER
-              && !buildContext.multiTermDisableDenseFillForTests) {
-            shape.windowFillClause = Query::ClauseShape::DIRECT;
-            if (buildContext.membershipConsumption == Query::MembershipConsumption::CANDIDATES) {
-              shape.membershipConsumption = Query::MembershipConsumption::CANDIDATES;
-            }
-          }
-          return shape;
+          return shapeFor(matchState, chooseMode(weight.canUseLazy, buildContext, *facts), buildContext);
         }
         bool eagerGuaranteed = !weight.canUseLazy
             || buildContext.multiTermScorerModeForTests
                 == ScorerMode::FORCE_EAGER;
-        if (eagerGuaranteed
-            && !buildContext.multiTermDisableDenseFillForTests) {
-          shape.windowFillClause = Query::ClauseShape::DIRECT;
-          if (buildContext.membershipConsumption == Query::MembershipConsumption::CANDIDATES) {
-            shape.membershipConsumption = Query::MembershipConsumption::CANDIDATES;
-          }
-        }
+        Query::ScorerShape shape = shapeFor(
+            matchState, eagerGuaranteed ? ExpansionMode::EAGER : ExpansionMode::WINDOWED, buildContext);
         if (!weight.canUseLazy) return shape;
         switch (buildContext.multiTermScorerModeForTests) {
           case ScorerMode::FORCE_WINDOWED:

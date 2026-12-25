@@ -618,12 +618,35 @@ TEST_F(ExprParserTest, functionBooleanAndLists) {
   EXPECT_EQ(1, bq->min_match);
 
   const auto* sq = std::get_if<api::SimpleQuery>(
-      &parse("simple_query(dune messiah, fields=[title, body], operator=AND)")->kind);
+      &parse("simple_query(dune messiah, fields=[title^3, body], operator=AND)")->kind);
   ASSERT_NE(nullptr, sq);
   EXPECT_EQ("dune messiah", sq->q);
   ASSERT_EQ(2u, sq->fields.size());
-  EXPECT_EQ("title", sq->fields[0]);
+  EXPECT_EQ("title", sq->fields[0].field);
+  EXPECT_EQ(3.0f, sq->fields[0].weight);
+  EXPECT_FALSE(sq->fields[1].weight);
   EXPECT_EQ(Operator::AND, sq->operator_);
+}
+
+TEST_F(ExprParserTest, qualifiersAreAListOfNames) {
+  static constexpr std::string_view NAMES[] = {"title", "*_attr"};
+  api::Val names;
+  names.kind = api::ArrStr{.v = NAMES};
+  bindVar("names", names);
+  for (auto q : {R"(simple_query(title:dune, fields=[body], qualifiers=[title, "*_attr"]))",
+                 "simple_query(title:dune, fields=[body], qualifiers=$names)"}) {
+    const auto* sq = std::get_if<api::SimpleQuery>(&parse(q)->kind);
+    ASSERT_NE(nullptr, sq) << q;
+    EXPECT_EQ("title:dune", sq->q);
+    ASSERT_EQ(std::size(NAMES), sq->qualifiers.size()) << q;
+    for (size_t i = 0; i < std::size(NAMES); i++) {
+      EXPECT_EQ(NAMES[i], sq->qualifiers[i].first);
+      EXPECT_TRUE(sq->qualifiers[i].second.fields.empty());
+      EXPECT_FALSE(sq->qualifiers[i].second.filter);
+    }
+  }
+  expectContains(parseErr("simple_query(x, fields=[body], qualifiers={title: {filter: true}})"), "use the structured form");
+  expectContains(parseErr("simple_query(x, fields=[body], qualifiers=title)"), "expects a list");
 }
 
 TEST_F(ExprParserTest, functionVarArgs) {

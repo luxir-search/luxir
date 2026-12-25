@@ -440,6 +440,7 @@ TEST_F(VectorAnnCodecTest, oneBitListBlocksFollowMerges) {
   ForceIvfGuard forceIvf;
   IvfTestGuard guard;
   CollectionHelper h("main");
+  h.getIndexWriter()->rabitqBlocks = true;
   installAnn(h.collection(), api::VectorMetric::L2, rabitqAnn(0, 1));
   indexSegment(h, 0, 1000);
   indexSegment(h, 1000, 1000);

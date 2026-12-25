@@ -270,6 +270,11 @@ TEST_F(FacetBucketFanoutTest, memoryBudgetFallsBackToSerial) {
 // ones do, with the same response: blocks shrink and stop fanning out
 // before the request fails.
 TEST_F(FacetBucketFanoutTest, requestCeilingKeepsSerialOutcome) {
+  // Keep all metrics in the result stage. Inline metrics can trip the
+  // breaker first if several segments count concurrently, before the
+  // bucket executor gets a chance to fall back to serial delivery.
+  SearchOverridesGuard inlineMode(forcedFacetSubOpInline);
+  forcedFacetSubOpInline = FacetSubOpInlineMode::SORT_KEY_ONLY;
   std::string metrics(METRICS);
   for (const auto& facet : std::vector<std::string>{
            R"j("field_facet":{"field":"cat_s","limit":-1,)j" + metrics,
@@ -288,7 +293,10 @@ TEST_F(FacetBucketFanoutTest, requestCeilingKeepsSerialOutcome) {
       parseQueryRequest(json, req->rawRequest(), req->mr);
       req->collection("main");
       req->execute(1);
-      if (!req->ok()) break;
+      if (!req->ok()) {
+        EXPECT_EQ("request_memory_exceeded", req->errorCode()) << req->errorMsg();
+        break;
+      }
       std::string serial = renderSearchResponseBody(req->responses[0]->proto);
       stats.buckets = stats.segments = 0;
       EXPECT_EQ(serial, run(json, -1));

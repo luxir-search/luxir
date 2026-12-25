@@ -1047,9 +1047,14 @@ positive `m` requires dimensions pinned in the schema.
 
 **RaBitQ** (default) stores sign bits of randomly rotated residuals from IVF
 centroids, plus correction factors. A 768-dimension 1-bit vector uses 104 code
-bytes plus a 4-byte error amplitude (108 bytes). 1-bit overlays also store
-their lists a second time in 32-row blocks for the SIMD scan, another
-`D/8 + 10` bytes per vector (106 at 768 dimensions). Multi-bit codes use
+bytes plus a 4-byte error amplitude (108 bytes). On x86-64 machines with AVX2
+but not the AVX-512 extensions the scan uses, 1-bit overlays also store their
+lists a second time in 32-row blocks for the SIMD scan, another `D/8 + 10`
+bytes per vector (106 at 768 dimensions). Other CPUs, ARM included, never read
+the blocks, so an overlay built there leaves them out. When the machines that
+serve an index are not the kind that builds it, set `--indexing.rabitq-blocks`
+to `always` or `never`: both layouts are readable everywhere and return the
+same results. Multi-bit codes use
 `ceil(D/8) + 12 + ceil(D*(bits-1)/8) + 8` bytes, plus one float32 amplitude
 (4 bytes), stored in list order. Every overlay vector, for either codec, also
 stores a 4-byte list id. Only the IVF centroids are trained.

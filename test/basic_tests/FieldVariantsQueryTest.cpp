@@ -484,22 +484,33 @@ TEST_F(FieldVariantsQueryTest, scopesBindEachLeafAndSelectorsFreeze) {
   EXPECT_EQ((std::vector<std::string>{"a"}), expr("book_number__s:(42 AND >=40)"));
 }
 
-TEST_F(FieldVariantsQueryTest, simpleQueryDeduplicatesAliasesAndRestrictsExactTargets) {
+TEST_F(FieldVariantsQueryTest, simpleQueryDeduplicatesAliases) {
   auto req = run(R"({"query":{"simple_query":{"q":"Le","fields":["author","author__self"]}},"fields":["id"],"limit":-1})");
   EXPECT_EQ((std::vector<std::string>{"a", "c", "d"}), ids(*req));
   const auto& top = std::get<api::TopDocs>(req->rawRequest().ops.at("q")->kind);
   ASSERT_NE(nullptr, std::get_if<api::Match>(&top.query->kind));
   EXPECT_EQ("author", std::get<api::Match>(top.query->kind).field);
 
-  auto allowed = run(R"({"query":{"simple_query":{"q":"author__self:Le","fields":["title"],"allowed_fields":["author"]}},"fields":["id"],"limit":-1})");
-  EXPECT_EQ((std::vector<std::string>{"a", "c", "d"}), ids(*allowed));
-  EXPECT_FALSE(allowed->hasWarning("field_narrowed"));
-  auto denied = run(R"({"query":{"simple_query":{"q":"author__s:Le","fields":["title"],"allowed_fields":["author"]}},"fields":["id"],"limit":-1})");
-  EXPECT_TRUE(ids(*denied).empty());
-  EXPECT_TRUE(denied->hasWarning("field_narrowed"));
-  auto searchDefault = run(R"({"query":{"simple_query":{"q":"genre__t:Science","fields":["genre","genre__t"],"allowed_fields":["genre"]}},"fields":["id"],"limit":-1})");
-  EXPECT_EQ((std::vector<std::string>{"a", "c"}), ids(*searchDefault));
-  EXPECT_FALSE(searchDefault->hasWarning("field_narrowed"));
+  auto weighted = run(R"({"query":{"simple_query":{"q":"Le","fields":["author","title","author__self^3"]}},"fields":["id"],"limit":-1})");
+  EXPECT_EQ((std::vector<std::string>{"a", "c", "d"}), ids(*weighted));
+  const auto& weightedTop = std::get<api::TopDocs>(weighted->rawRequest().ops.at("q")->kind);
+  std::string tree;
+  ASSERT_TRUE(api::write_json(*weightedTop.query, tree));
+  EXPECT_EQ(R"({"boolean":{"optional":[{"boost":{"query":{"match":{"field":"author","val":"Le"}},"boost":3}},{"match":{"field":"title","val":"Le"}}]}})", tree);
+}
+
+// A typed variant has to be named as it is, or by a pattern with "__".
+TEST_F(FieldVariantsQueryTest, simpleQueryNamesOfVariants) {
+  auto found = [&](std::string_view q, std::string_view qualifiers) {
+    return ids(*run(std::format(R"({{"query":{{"simple_query":{{"q":"{}","fields":["title"],"qualifiers":[{}]}}}},"fields":["id"],"limit":-1}})", q, qualifiers)));
+  };
+  using Ids = std::vector<std::string>;
+  std::string_view exact = R"(author__s:\"Ursula K. Le Guin\")";
+  EXPECT_EQ((Ids{"a", "c", "d"}), found("author:Le", R"("*")"));
+  EXPECT_EQ((Ids{"a", "c", "d"}), found("author__self:Le", R"("author__self")"));
+  for (auto qualifiers : {R"("author","*")", R"("*__*")"}) EXPECT_EQ(Ids{}, found("author__self:Le", qualifiers)) << qualifiers;
+  for (auto qualifiers : {R"("author__s")", R"("*__s")"}) EXPECT_EQ((Ids{"a", "c"}), found(exact, qualifiers)) << qualifiers;
+  EXPECT_EQ(Ids{}, found(exact, R"("author","*","*__t")"));
 }
 
 TEST_F(FieldVariantsQueryTest, inferredBindingsStillEnforceOperationCapabilities) {

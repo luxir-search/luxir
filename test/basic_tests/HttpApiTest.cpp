@@ -1065,8 +1065,8 @@ TEST_F(HttpApiTest, searchNamedQueries) {
   ASSERT_EQ(200, update.result_int()) << update.body();
   auto search = [&](const std::string& extra) {
     auto res = httpRequest(port(), http::verb::post, "/collections/main/_search",
-        R"({"query":{"boolean":{"required":[{"match":{"title_w":"named"},"_name":"base"}],)"
-        R"("optional":[{"match":{"title_w":"red"},"_name":"red","boost":2}]}},)"
+        R"({"max_parallel":1,"query":{"boolean":{"required":[{"match":{"title_w":"named"},"_name":"base"}],)"
+        R"("optional":[{"match":{"title_w":"red"},"_name":"r\u0065d","boost":2}]}},)"
         R"("sort":"id asc","fields":["id"],"matched_queries":)" + extra + "}");
     EXPECT_EQ(200, res.result_int()) << res.body();
     return res.body();
@@ -4803,6 +4803,15 @@ TEST_F(HttpApiTest, envelopeEchoesRequestId) {
   auto lines = splitLines(docs.body());
   ASSERT_EQ(2u, lines.size()) << docs.body();
   EXPECT_EQ(R"({"_header_":{"request_id":"q10"}})", lines[0]) << docs.body();
+
+  // With several operations the header names its own as well.
+  auto ops = httpRequest(port(), http::verb::post, "/collections/main/_search?format=docs&request_id=q11",
+                         R"({"ops":{"a":{"top_docs":{"query":"title_w:requestid","fields":["id"]}},)"
+                         R"("b":{"top_docs":{"query":"title_w:requestid","fields":["id"]}}}})");
+  ASSERT_EQ(200, ops.result_int()) << ops.body();
+  lines = splitLines(ops.body());
+  ASSERT_EQ(4u, lines.size()) << ops.body();
+  EXPECT_TRUE(lines[0].starts_with(R"({"_header_":{"request_id":"q11","op":")")) << ops.body();
 }
 
 TEST_F(HttpApiTest, updateErrorsAreStructured) {

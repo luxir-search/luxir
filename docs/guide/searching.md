@@ -1120,8 +1120,9 @@ fragments in text order. In `parts` format, for example:
 {"_highlight_":{"body_t":[{"value":0,"start":0,"parts":["The ","pony"," ran."]}]}}
 ```
 
-`value` is the zero-based value ordinal and `start` is the byte offset in
-that value as retrieved. Pieces alternate plain, match, plain, and always
+`value` is the zero-based value ordinal and `start` counts Unicode code points
+before the fragment in that value as retrieved (in JavaScript, use `[...text]`
+to index by code point). Pieces alternate plain, match, plain, and always
 start and end with a plain piece, which may be empty. They preserve the
 source text byte for byte. A phrase can span multiple values when slop
 permits it. Values rejected by analysis supply no marks.

@@ -262,8 +262,8 @@ TEST_F(SparseVectorTest, simpleQueryUsesExactDimensionsAndWarnsOnUnsupportedSynt
   Batch batch;
   addDoc(batch, R"({"id":"a","sv":{"x":2,"two words":3},"body_w":"unrelated"})");
   ASSERT_TRUE(ch.submit(batch.commit()).success);
-  search(ch, R"({"simple_query":{"q":"sv:x","fields":["body_w"]}})", {{"a", 2}});
-  search(ch, R"({"simple_query":{"q":"sv:\"two words\"","fields":["body_w"]}})", {{"a", 3}});
+  search(ch, R"({"simple_query":{"q":"sv:x","fields":["body_w"],"qualifiers":["sv"]}})", {{"a", 2}});
+  search(ch, R"({"simple_query":{"q":"sv:\"two words\"","fields":["body_w"],"qualifiers":["sv"]}})", {{"a", 3}});
   for (auto q : {"sv:x*", "sv:x~"}) {
     auto req = localReq(ch.getSearchEngine());
     req->topDocs().simpleQuery(q, {"body_w"}).fields({"id"}).getScores();

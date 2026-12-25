@@ -148,46 +148,55 @@ class IntFacetRangeReq::DataCalc : public FixedBucketFacetReq::Calc<Distinct, Gr
     }
   }
 
-  bool pointsSegment(DataCounts& data, int32_t segnum, DocSet* domain) {
+  // The record of a segment that countPoints can count.
+  const DecodedFieldRecord* pointsInfo(int32_t segnum) {
+    if constexpr (Distinct) return nullptr;
+    const auto* info = rangeOp().pointsFacetInfo(segnum);
+    return info && info->scalarBounds() ? info : nullptr;
+  }
+
+  // Counts the segment's cells from its points fences, over the documents
+  // with a value in `clip` (null: every document).
+  void countPoints(DataCounts& data, int32_t segnum, const DecodedFieldRecord& info,
+                   const PointsReader::ValueRange* clip) {
     auto& range = rangeOp();
     auto& segment = range.reader.segments()[(size_t)segnum];
-    const auto* info = range.segInfos.at((size_t)segnum);
-    if (disablePointsRangeFacetForTests || domain || segment.hasDeletes() || !range.subOps.empty()
-        || !info || !numericIdentityPoints(*info)
-        || !valuesAreDocuments(*info)) return false;
-    const auto* bounds = info->scalarBounds();
-    if (!bounds) return false;
-    auto [lo, hi] = *bounds;
+    auto [lo, hi] = *info.scalarBounds();
     auto pool = MemPool::threadLocalPoolGuard();
-    IntColReader column(segment.postingsReader(), *info);
-    PointsReader points(segment.postingsReader(), *info);
+    IntColReader column(segment.postingsReader(), info);
+    PointsReader points(segment.postingsReader(), info);
     if (points.pointCount() != (uint64_t)column.numValues()) {
       throw std::runtime_error("IntFacetRangeReq: points/column value count mismatch");
     }
-    data.missing_num += segment.maxDoc() - column.docsWithField();
+    // A document in the clip has a value.
+    if (!clip) data.missing_num += segment.maxDoc() - column.docsWithField();
+    skipCount(SkipStats::rangeFacetPointsArms);
     auto residual = pool.pool().make_span<uint32_t>(points.maxPointsPerLeaf());
     auto raw = pool.pool().make_span<int64_t>(points.maxPointsPerLeaf());
+    int64_t least = lo, greatest = hi;
+    if (clip) {
+      least = std::max(least, clip->lo);
+      greatest = std::min(greatest, clip->hi);
+    }
     if constexpr (Floating) if (!finite(lo) || !finite(hi)) {
       double max = range.valueType == FieldType::FLOAT
           ? (double)std::numeric_limits<float>::max() : std::numeric_limits<double>::max();
-      int64_t finiteLo = range.grid->encode(-max), finiteHi = range.grid->encode(max);
-      auto span = points.fenceRange(finiteLo, finiteHi);
-      if (span.empty) {
-        skipCount(SkipStats::rangeFacetPointsArms);
-        return true;
-      }
+      least = std::max(least, range.grid->encode(-max));
+      greatest = std::min(greatest, range.grid->encode(max));
+    }
+    if (least != lo || greatest != hi) {
+      // The extrema of the values left, which are occupied as the segment's are.
+      auto span = points.fenceRange(least, greatest);
+      if (span.empty) return;
       size_t count = points.decodeLeafValuesInto(span.firstLeaf, raw, residual);
-      auto first = std::lower_bound(raw.begin(), raw.begin() + count, finiteLo);
-      if (first == raw.begin() + count || *first > finiteHi) {
-        skipCount(SkipStats::rangeFacetPointsArms);
-        return true;
-      }
+      auto first = std::lower_bound(raw.begin(), raw.begin() + count, least);
+      if (first == raw.begin() + count || *first > greatest) return;
       lo = *first;
       count = points.decodeLeafValuesInto(span.lastLeaf, raw, residual);
-      hi = *std::prev(std::upper_bound(raw.begin(), raw.begin() + count, finiteHi));
+      hi = *std::prev(std::upper_bound(raw.begin(), raw.begin() + count, greatest));
     }
 
-    // Exact segment extrema are occupied. Extend through the grid once;
+    // Exact extrema are occupied. Extend through the grid once;
     // reuse that canonical fence window for ordinal counting, including
     // when this contributor already owns other segments' cells.
     auto& window = data.window;
@@ -195,15 +204,20 @@ class IntFacetRangeReq::DataCalc : public FixedBucketFacetReq::Calc<Distinct, Gr
     window.observe(hi);
     size_t first = window.observe(lo), last = window.observe(hi);
     int64_t end = range.grid->next(range.grid->floor(hi)).key;
-    uint64_t ordinal = points.ordinalOfFirstAtLeast(window.cellKey(first), residual, raw);
+    PointsReader::OrdinalCursor ordinals(points, clip, residual, raw);
+    uint64_t ordinal = ordinals.next(window.cellKey(first));
     for (size_t i = first; i <= last; i++) {
       int64_t edge = i == last ? end : window.cellKey(i + 1);
-      uint64_t next = points.ordinalOfFirstAtLeast(edge, residual, raw);
+      uint64_t next = ordinals.next(edge);
       window.entry(i) += (int64_t)(next - ordinal);
       ordinal = next;
     }
-    skipCount(SkipStats::rangeFacetPointsArms);
-    return true;
+  }
+
+  bool collectsColumnRange(int32_t segnum) override { return pointsInfo(segnum) != nullptr; }
+
+  void collectColumnRange(Data& data, int32_t segnum, const PointsReader::ValueRange& range) override {
+    if constexpr (!Distinct) countPoints(data, segnum, *pointsInfo(segnum), &range);
   }
 
   void collectSegment(Data& data, int32_t segnum, const DomainHandle& base) override {
@@ -228,7 +242,10 @@ class IntFacetRangeReq::DataCalc : public FixedBucketFacetReq::Calc<Distinct, Gr
         collectInline(data, segnum, domain);
         return;
       }
-      if (pointsSegment(data, segnum, domain)) return;
+      if (const auto* info = domain ? nullptr : pointsInfo(segnum)) {
+        countPoints(data, segnum, *info, nullptr);
+        return;
+      }
       // A zone inside one grid cell counts without a decode (cellZone).
       struct WindowCounter {
         DataCalc& calc;

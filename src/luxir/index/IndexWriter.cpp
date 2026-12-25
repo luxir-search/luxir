@@ -920,6 +920,14 @@ void IndexWriter::setMergeFactor(int32_t factor) {
   _requestMergeCheckLocked();
 }
 
+void IndexWriter::setAutomaticMerges(bool enabled) {
+  const std::lock_guard lock(indexMutex);
+  if (automaticMerges == enabled) return;
+  automaticMerges = enabled;
+  ++policyInputsGeneration;
+  if (enabled) _requestMergeCheckLocked();
+}
+
 void IndexWriter::setMergeLimitDefaults(const MergeLimitDefaults& defaults) {
   const std::lock_guard lock(indexMutex);
   mergeLimitDefaults = defaults;
@@ -1853,7 +1861,9 @@ IndexWriter::PolicyMergeSelection IndexWriter::selectPolicyMerge(std::unique_loc
                                                                SelectionFailures& skipped, MergeStage& stage) {
   // A second counted message on this serial node is a force awaiting its
   // physical turn. A force that only owns publication no longer blocks us.
-  auto maySelect = [&] { return !isClosed() && !_forceMergePendingLocked() && outstandingMerges == 1; };
+  auto maySelect = [&] {
+    return automaticMerges && !isClosed() && !_forceMergePendingLocked() && outstandingMerges == 1;
+  };
   if (!maySelect() || segInfos.empty()) return {};
   // Every automatic merge waits out a store outage: each would fail the same way after paying
   // for staging and a rebuild. Flushes, budget changes and stale timers also wake selection.
@@ -4281,6 +4291,7 @@ std::vector<AuxInfo> IndexWriter::buildConcreteVectorOverlays(
     uint64_t overlayGen = nextSegmentOverlayGen(seg);
     VectorIndexBuilder vb(outputDir, std::span<const VectorIndexBuilder::SegInput>(&input, 1),
                           schema, overlayGen, writerEpoch, indexRamBudget, reservations);
+    vb.rabitqBlocks = rabitqBlocks;
     std::vector<std::string> oneSelector{overlayName};
     MetricWork metric(*metrics, MetricStage::VECTOR_BUILD);
     auto started = std::chrono::steady_clock::now();

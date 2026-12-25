@@ -511,11 +511,8 @@ private:
       }
       result.byClause[i] = slot;
       duplicate.count++;
-      duplicate.boost += peeled.boost;
-      if (!std::isfinite(duplicate.boost)) {
-        throw std::runtime_error(
-            "summed duplicate-clause boost must be finite");
-      }
+      // Equal clauses are one, also where only an infinite float has their sum.
+      duplicate.boost = std::min(duplicate.boost + peeled.boost, std::numeric_limits<float>::max());
     }
     return result;
   }
@@ -1178,6 +1175,19 @@ public:
         || anyLogicalConsumer(filter, match) || (match == DomainConsumer::ANY && anyLogicalConsumer(prohibited));
   }
 
+  // Visits the clauses a match must satisfy; false when it stops early or
+  // when the query is not exactly their conjunction.
+  template <typename Visit>
+  bool shapeEveryRequiredClause(Visit&& visit) const {
+    if (!prohibited.empty() || minShouldMatch > (int)optional.size()) return false;
+    if (mandatory.empty() && filter.empty()) {
+      return optional.size() == 1 && visit(*optional.front());
+    }
+    if (!optional.empty()) return false;
+    auto required = [&](Query* clause) { return visit(*clause); };
+    return std::ranges::all_of(mandatory, required) && std::ranges::all_of(filter, required);
+  }
+
   bool shapeExactDomainIdentity() const {
     return mandatory.empty() && filter.empty() && prohibited.empty() && optional.size() == 1
         && minShouldMatch <= 1 && luxir::exactDomainIdentity(*optional.front());
@@ -1333,12 +1343,6 @@ public:
   static PostingsCandidateBatch copyPostingsCandidates(
       DocsOnlyEnum& docsEnum, std::span<int32_t> outDocs,
       int32_t nextDoc, int32_t min, int32_t upTo);
-  static void applyDomainBitsToWindow(std::span<uint64_t> windowBits,
-                                      int32_t windowStart, int32_t windowEnd,
-                                      const FixedBitSet* domainBits);
-  static void applyDocSetToWindow(std::span<uint64_t> windowBits,
-                                  int32_t windowStart, int32_t windowEnd,
-                                  DocSet* filter);
 };
 
 } // namespace luxir

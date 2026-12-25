@@ -1259,6 +1259,34 @@ TEST_F(GrpcIndexTest, pipelinedUpdatesEnableReplicaWaitAfterAdmission) {
   }
 }
 
+TEST_F(GrpcIndexTest, invalidSchemaDoesNotCreateCollection) {
+  api::SchemaRequest request;
+  request.collection = "grpc_schema_validation";
+  SchemaBuilder builder;
+  auto& field = builder.field("x");
+  field.plugin_type.emplace().name = "strng";
+  request.schema = builder.def();
+  grpc::ClientContext invalid;
+  Reply<api::SchemaResponse> reply;
+  auto status = hppUnaryCall(channel.get(), rpc::SetSchema, &invalid, request, &reply);
+  EXPECT_EQ(grpc::StatusCode::INVALID_ARGUMENT, status.error_code());
+  std::pmr::monotonic_buffer_resource arena;
+  api::Error detail;
+  ASSERT_TRUE(decodeRpcStatusDetails(status.error_details(), detail, arena));
+  EXPECT_EQ("invalid_schema", detail.code);
+  EXPECT_THROW(luxirNode->getCollection(request.collection), CollectionNotFoundError);
+  EXPECT_TRUE(luxirNode->collections().catalog().incarnations(request.collection).empty());
+
+  field.plugin_type.reset();
+  field.type = api::FieldDef::FieldClass::STRING;
+  grpc::ClientContext valid;
+  ASSERT_TRUE(hppUnaryCall(channel.get(), rpc::SetSchema, &valid, request, &reply).ok());
+  auto snapshot = luxirNode->getCollection(request.collection)->getShard()->getSnapshots().snapshot();
+  EXPECT_EQ(1u, snapshot->id.index_gen);
+  EXPECT_EQ(snapshot->id.token(), reply.msg.commit);
+  EXPECT_NE(nullptr, snapshot->schema->getFieldTypePtr("x"));
+}
+
 TEST_F(GrpcIndexTest, createAndSchemaWaitForReplicas) {
   api::CreateCollectionRequest create;
   create.name = "grpc_waits";

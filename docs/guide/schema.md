@@ -98,7 +98,8 @@ IPv6 match one address. Range bounds and `any_of` members must be addresses;
 CIDR is rejected there. Numbers, zone ids, and text containing NUL reject.
 Prefix, wildcard/regexp, case-insensitive match, fuzzy matching, and facet
 `term_filter` are unsupported. IP fields cannot be bare-word fields in
-`simple_query`, but `addr:10.0.0.1` is an exact match. Wildcard `multi_match`
+`simple_query`, but as one of its [qualifiers](query-reference.md#qualifiers)
+`addr:10.0.0.1` is an exact match. Wildcard `multi_match`
 field expansion probes each IP field and skips text it cannot parse.
 
 ### Booleans
@@ -1079,8 +1080,9 @@ without usable stored values for the field contribute no verified matches.
 If the current definition has no positions and `stored_phrases` is off, a
 phrase with two or more analyzed slots returns a capability error. A phrase
 that analyzes to zero slots matches nothing, and one slot becomes a term
-query. These rules apply to `phrase` queries and phrases in `expr` and
-`simple_query` strings.
+query. These rules apply to `phrase` queries and phrases in `expr`. In
+`simple_query` a phrase does not fail: on such a field it finds the documents
+with all of its words.
 
 Documents containing every phrase term are candidates for stored verification.
 The verifier uses the field's current analyzer and applies the same slop
@@ -1554,6 +1556,12 @@ Changing the mode affects only later writes. See
 
 The same operations are available over gRPC as `luxir.Admin/GetSchema`,
 `SetSchema`, and `CreateCollection`; see the [gRPC API](grpc.md).
+
+With auto-create enabled (the default), a schema write to a missing collection
+validates the schema before creating the collection. A validation error leaves
+the name free. On success the first commit already contains the requested
+schema. `set` keeps the built-in templates and `replace_all` omits them unless
+you supply them. Both honor `--indexing.source-default` when you omit `_source_`.
 
 ### Resolved view
 

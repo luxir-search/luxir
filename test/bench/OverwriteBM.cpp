@@ -56,7 +56,7 @@ static void BM_Overwrite(benchmark::State& state, int nThreads, int64_t maxDoc, 
         std::vector<Doc> docs(batchSize);
         for (int i = 0; i < batchSize; i++) {
           if (generated) {
-            docs[i] = extraInt ? Doc{{"ver_i", (int64_t)0}} : Doc{};
+            if (extraInt) docs[i] = {{"ver_i", (int64_t)0}};
           } else if (extraInt) {
             docs[i] = {{"id", std::string()}, {"ver_i", (int64_t)0}};
           } else {
@@ -170,7 +170,9 @@ static void BM_OverwriteUniqueNoCommit(benchmark::State& state, int nThreads, in
         // Each producer takes its own id range, so no id ever collides.
         int64_t begin = totalDocs * t / nThreads, end = totalDocs * (t + 1) / nThreads;
         std::vector<Doc> docs(batchSize);
-        for (auto& d : docs) d = generated ? Doc{} : Doc{{"id", std::string()}};
+        if (!generated) {
+          for (auto& d : docs) d = {{"id", std::string()}};
+        }
 
         for (int64_t done = begin; done < end; ) {
           int thisBatch = (int)std::min(end - done, (int64_t)batchSize);

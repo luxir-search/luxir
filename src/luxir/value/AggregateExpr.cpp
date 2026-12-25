@@ -156,10 +156,11 @@ void AggregateStateView::addOrdBatch(
 }
 
 bool AggregateStateView::addColumnRange(
-    uint32_t producerIndex, NumBlockZone bounds, uint64_t count, std::optional<__int128> sum) {
+    uint32_t producerIndex, FieldType::Type columnType, NumBlockZone bounds, uint64_t count,
+    std::optional<__int128> sum) {
   const AggregateProducer& producer = program->producers[producerIndex];
   return failed() || producer.resolved.state.accumulateColumnRange(
-      producerState(producer), producer.input->root().columnType, bounds, count, sum);
+      producerState(producer), columnType, bounds, count, sum);
 }
 
 void AggregateStateView::fail(AggregateFailure reason) {
@@ -270,9 +271,10 @@ void AggregateAccumulator::addRawBatch(
 }
 
 bool AggregateAccumulator::addColumnRange(
-    uint32_t producerIndex, NumBlockZone bounds, uint64_t count, std::optional<__int128> sum) {
+    uint32_t producerIndex, FieldType::Type columnType, NumBlockZone bounds, uint64_t count,
+    std::optional<__int128> sum) {
   return AggregateStateView(*program, states.data()).addColumnRange(
-      producerIndex, bounds, count, sum);
+      producerIndex, columnType, bounds, count, sum);
 }
 
 void AggregateAccumulator::addOrdBatch(

@@ -118,8 +118,8 @@ archives, the ARM64 release executable and its executable/symbol archives,
 the macOS Apple silicon executable and its executable/symbol archives,
 and one combined `SHA256SUMS`. Assets are named `luxir-nightly-<platform>`
 (`tools/package-release --label nightly`), so download URLs stay fixed across
-version changes; use the release commit and packaged manifests to identify a
-particular nightly.
+version changes. Use `luxir --version` or the packaged `BUILD.json` to identify
+a particular binary.
 Both keyed dependency images (`<key>-amd64` and `<key>-arm64`) must already
 have been published by `deps-image.yml`. The macOS dependency artifact must also exist. Missing any dependency fails planning.
 These public images are pulled without registry sign-in.
@@ -142,13 +142,20 @@ a bounded time on top of the amd64 dependency image and carries its corpus
 between nights as an artifact; see [Fuzzing](fuzzing.md#nightly). Its
 artifacts are named `fuzz-*`, so publish never gathers them.
 
-Publishing takes every (platform, preset) leg that succeeded and lists the
-others in the release notes. If no leg with binaries succeeded, or an artifact
-fails validation, the previous nightly remains intact. Assets are uploaded to a staging draft
-before replacing the previous release and moving the `nightly` tag. GitHub
-does not offer an atomic release/tag replacement: a failure during the final
-replacement can require manual recovery from the staging draft. A failed
-upload leaves the previous nightly untouched and may leave a staging draft.
+Each platform and preset advances independently. If a build fails or never
+gets a runner, the publisher keeps its last successful package, including
+matching symbols. It checks the previous files against GitHub's SHA-256
+digests and includes them in the new `SHA256SUMS`. The release notes give
+the original commit and date for each retained build and list any missing
+builds. The tag and test table describe the new run.
+
+If no leg with binaries succeeded, or a download or validation fails, the
+previous nightly remains intact. Assets are uploaded to a staging draft
+before the switch. The workflow temporarily saves the previous release as a
+draft and restores it if promotion fails and no public nightly is visible.
+It moves the `nightly` tag after publication, then deletes the previous draft.
+GitHub cannot switch releases atomically. An interrupted switch may need
+manual recovery from the staging or previous draft.
 Tag rules must allow the workflow token to move `nightly`; release immutability
 must not be enabled for this rolling prerelease.
 

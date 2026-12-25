@@ -7,7 +7,9 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <format>
 #include <limits>
+#include <random>
 #include <ranges>
 #include <span>
 #include <vector>
@@ -306,6 +308,52 @@ TEST_F(NumericRangeZoneMapTest, randomizedMultiBlockOracleAndCount) {
   EXPECT_LT(selective.cost, N);
 }
 
+// The scan of one value per document tests decoded values in groups, also from
+// the middle of a decoded block and up to a bound inside of one.
+TEST_F(NumericRangeZoneMapTest, scanOfARangeMatchesValues) {
+  constexpr int32_t N = 5003;
+  std::mt19937 random(271828);
+  std::vector<int64_t> values((size_t)N);
+  TestIndex index;
+  TestField field(index, "scan_i");
+  field.startIndexing();
+  for (int32_t doc = 0; doc < N; doc++) field.add(doc, values[(size_t)doc] = (int64_t)(random() % 1000) - 500);
+  index.flush();
+  index.initReader();
+  MemPool pool;
+  Query::Context context(pool, *index.reader);
+  for (auto [lo, hi] : {std::pair{-500, 400}, {0, 20}, {7, 7}, {-100, 100}, {250, 260}}) {
+    SCOPED_TRACE(std::format("[{}, {}]", lo, hi));
+    NumericPredicateQuery query("scan_i", lo, hi);
+    auto* weight = static_cast<NumericPredicateQuery::Weight*>(query.createWeight(context, 0));
+    auto scorer = [&] { return weight->createFullScanScorerForTests(pool, index.reader->segments()[0]); };
+    auto firstFrom = [&](int32_t doc) {
+      while (doc < N && (values[(size_t)doc] < lo || values[(size_t)doc] > hi)) doc++;
+      return doc < N ? doc : PostingsReader::END;
+    };
+    auto *stepped = scorer(), *advanced = scorer(), *bounded = scorer(), *filled = scorer();
+    for (int32_t doc = -1; doc != PostingsReader::END;) {
+      doc = firstFrom(doc + 1);
+      ASSERT_EQ(doc, stepped->next());
+    }
+    EXPECT_EQ(PostingsReader::END, stepped->next());
+    for (int32_t doc = 0; doc < N; doc = advanced->docId() == PostingsReader::END ? N
+             : std::max(doc, advanced->docId()) + 1 + (int32_t)(random() % 300)) {
+      ASSERT_EQ(firstFrom(doc), advanced->advance(doc));
+    }
+    for (int32_t min = 0, max; min < N; min = max) {
+      max = std::min(N, min + 1 + (int32_t)(random() % 300));
+      int32_t first = firstFrom(min), found = bounded->advanceWindow(min, max);
+      ASSERT_EQ(std::min(first, max), std::min(found, max));
+      std::vector<uint64_t> words((size_t)(max - min + 63) / 64);
+      filled->fillWindowBits(words, min, max);
+      for (int32_t doc = min; doc < max; doc++) {
+        ASSERT_EQ(firstFrom(doc) == doc, (words[(size_t)(doc - min) / 64] >> ((doc - min) & 63)) & 1) << doc;
+      }
+    }
+  }
+}
+
 TEST_F(NumericRangeZoneMapTest, deletedOnlyMatchesKeepScorerPresent) {
   constexpr int32_t N = 2 * IntColReader::BLOCK_SIZE;
   CollectionHelper helper;
@@ -468,7 +516,7 @@ TEST_F(NumericRangeZoneMapTest, materializeFiltersBitAndArrayDomains) {
             intersectDomain(expected, arrayDomain));
 
   // QueryPrep starts at zero, so explicitly start a bulk count window at an
-  // odd offset to cover applyBitFilter's cross-word source shift.
+  // odd offset to cover the cross-word shift of the filter's bits.
   auto* supplier = weight->scorerSupplier(pool, segment);
   ASSERT_NE(supplier, nullptr);
   auto* bulk = supplier->bulkScorer(pool);

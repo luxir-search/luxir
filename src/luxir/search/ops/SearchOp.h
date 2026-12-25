@@ -22,6 +22,7 @@
 #include <boost/unordered/unordered_flat_map.hpp>
 
 #include "luxir/reader/IntColReader.h"
+#include "luxir/reader/PointsReader.h"
 #include "luxir/reader/SharedPartRound.h"
 #include "luxir/search/DocSet.h"
 #include "luxir/search/DomainVariantPlan.h"
@@ -445,6 +446,13 @@ public:
     }
   };
 
+  // A segment domain that is exactly the documents with a value of a numeric
+  // column in [values.lo, values.hi], known without materializing them.
+  struct ColumnRange {
+    std::string_view field;
+    PointsReader::ValueRange values;
+  };
+
   class Calculator;
   class InlineCalculator;
   virtual Calculator* createCalculator(
@@ -763,6 +771,22 @@ public:
     // segnum=-1 is also used for an empty index reader (no segments).
     virtual void calc(FanoutScope* tg, int32_t segnum,
                       DomainHandle domain) = 0;
+
+    // Whether calcColumnRange may deliver this segment in place of calc: the
+    // calculator answers from the column's index what the domain's documents
+    // would give, and each of them holds one value of the column. Asked only
+    // when the segment has no deleted documents.
+    virtual bool takesColumnRange(int32_t segnum, const ColumnRange& range) {
+      unused(segnum);
+      unused(range);
+      return false;
+    }
+    virtual void calcColumnRange(int32_t segnum, const ColumnRange& range) {
+      unused(segnum);
+      unused(range);
+      assert(false);
+      std::unreachable();
+    }
 
     // Extra cost, in documents, for a share's private accumulator and merge.
     virtual uint64_t fanoutStealUnits(int32_t segnum, uint64_t docs) { return 0; }

@@ -38,7 +38,7 @@
 #include "luxir/query/RescoreQuery.h"
 #include "luxir/schema/SparseDimensions.h"
 #include "luxir/query/MinScoreQuery.h"
-#include "luxir/query/SimpleQueryParser.h"
+#include "luxir/query/SimpleQueryLowering.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/search/IndexReader.h"
@@ -488,17 +488,17 @@ luxir::Query* ProtobufQueryParser::parseSimpleQuery(
 
   // The parser is schema-aware (arm selection by FieldType; analysis still
   // happens at build) and applies min_match itself, where user clauses are
-  // distinguishable from per-field expansion.  allowed_fields only narrows;
-  // entries the schema cannot query are dead.
+  // distinguishable from per-field expansion.
   SimpleQueryOptions options(context.coerceContext);
   options.fields = sq.fields;
   options.schema = &schema;
   options.fieldResolver = &context.fields;
-  options.allowed_fields = sq.allowed_fields;
+  options.qualifiers = sq.qualifiers;
   options.operator_ = sq.operator_;
   options.min_match = sq.min_match;
   queryAnalyzer(sq.analyzer);  // an unknown name is an error even with no TEXT clause
   options.analyzer = sq.analyzer;
+  options.min_prefix_length = context.minLiteralPrefix;
 
   SimpleQueryResult result = luxir::parseSimpleQuery(sq.q, options, pool);
   for (const auto& w : result.warnings) {
@@ -519,6 +519,12 @@ luxir::Query* ProtobufQueryParser::parseSimpleQuery(
   // inside node.kind and dies here; everything it fed (options, result) was
   // copied or points at request/pool bytes that outlive the splice.
   const_cast<luxir::api::Query&>(node).kind = result.root->kind;
+  // The expansion does not draw on what the request has left, or parentheses
+  // that a user types would fail a request, depending on the queries around it.
+  // That is safe: its nesting is bounded, and as it holds no simple_query of its
+  // own, a path from the root of the request gets this allowance at most once.
+  int left = std::exchange(context.nestingBudget, SIMPLE_QUERY_NESTING);
+  auto restore = scope_guard([&]() noexcept { context.nestingBudget = left; });
   return parse(*result.root);
 }
 
@@ -728,22 +734,9 @@ luxir::Query* ProtobufQueryParser::parseMultiMatch(const luxir::api::MultiMatchQ
   if (query.fields.empty()) {
     throw std::runtime_error("multi_match requires a non-empty 'fields' list");
   }
-  std::vector<QueryBuilder::WeightedField> fields;
-  for (const auto& field : query.fields) {
-    float weight = field.weight.value_or(1.0f);
-    if (field.field.empty()) {
-      throw std::runtime_error("multi_match: empty field name");
-    }
-    if (!std::isfinite(weight) || weight <= 0.0f) {
-      throw std::runtime_error(std::format(
-          "multi_match: weight of field '{}' must be finite and > 0 (got {})",
-          field.field, weight));
-    }
-    fields.push_back({field.field, weight});
-  }
   QueryBuilder builder(
       pool, schema, context.coerceContext, context.opName, context.warnings, &context.fields, context.view.get());
-  auto resolved = builder.resolveWeightedFields(fields, context.view);
+  auto resolved = builder.multiMatchFields(query.fields, context.view);
   auto op = builderOperator(query.operator_);
   switch (query.mode) {
     case Mode::COMBINED: {

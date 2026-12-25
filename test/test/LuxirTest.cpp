@@ -31,6 +31,7 @@
 // https://github.com/llvm/llvm-project/issues/102443
 #include "absl/base/config.h"
 #include "luxir/util/Signal.h"
+#include "luxir/util/TbbWorkers.h"
 
 namespace absl {
 ABSL_NAMESPACE_BEGIN
@@ -386,6 +387,7 @@ int main(int argc, char **argv) {
   testing::AddGlobalTestEnvironment(new luxir::LuxirEnvironment());
 
   int ret = 0;
+  luxir::TbbWorkerJoin tbbWorkers;  // outlives the node and the arena
   luxir::initPlugins(luxir::addConfiguredPlugins);
   luxir::LuxirNode node{config};
   luxir::LuxirTest::luxirNode = &node;

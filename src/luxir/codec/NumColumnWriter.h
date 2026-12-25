@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+#include <memory>
+
 #include "luxir/codec/NumBlockCodec.h"
 #include "luxir/codec/StreamVByte.h"
 #include "luxir/reader/FieldStats.h"
@@ -36,7 +38,9 @@ private:
   std::vector<NumBlockZone> leafZones;
   std::vector<NumColumnFormat::LeafSum> leafSums;
   NumColumnFormat::ValueSketcher sketcher;
-  std::vector<int64_t> values;
+  std::unique_ptr<int64_t[]> values =
+      std::make_unique_for_overwrite<int64_t[]>(NumColumnFormat::BLOCK_SIZE);
+  size_t buffered = 0;
   std::vector<uint64_t> quotients;
   NumBlockPlanner::Payload payload;
   NumColumnFormat::BlockCodecs codecs;
@@ -45,7 +49,7 @@ private:
   bool sketchEnabled = false;
   bool sumsEnabled = false;
 
-  void addBlock(std::span<const int64_t> block) {
+  void addBlock(std::span<const int64_t> block) LUXIR_NOINLINE {
     NumColumnFormat::BlockPlan plan =
         NumColumnFormat::planBlock(block, quotients, useGcd, zonesEnabled);
     if (codecs.enabled) {
@@ -115,23 +119,39 @@ public:
     assert(!writeSketch || writeZones);
     assert(!writeSums || writeZones);
     assert(!codecs.enabled || useGcd);
-    values.reserve(NumColumnFormat::BLOCK_SIZE);
     quotients.reserve(NumColumnFormat::BLOCK_SIZE);
   }
 
   size_t monoRamBytes() const {
     assert(!zonesEnabled);
-    return (values.capacity() + quotients.capacity()) * sizeof(int64_t)
+    return (NumColumnFormat::BLOCK_SIZE + quotients.capacity()) * sizeof(int64_t)
         + blockInfo.capacity() * sizeof(NumBlockInfo);
   }
 
-  void addInt64(int64_t val) {
+  LUXIR_INLINE void addInt64(int64_t val) {
     assert(!finished);
     nAdded++;
-    values.push_back(val);
-    if (values.size() == NumColumnFormat::BLOCK_SIZE) {
-      addBlock(values);
-      values.clear();
+    values[buffered++] = val;
+    if (buffered == NumColumnFormat::BLOCK_SIZE) {
+      addBlock({values.get(), buffered});
+      buffered = 0;
+    }
+  }
+
+  template<class Read>
+  LUXIR_NOINLINE void append(int64_t first, size_t count, Read read) {
+    assert(!finished);
+    nAdded += (int64_t)count;
+    while (count != 0) {
+      size_t length = std::min(count, NumColumnFormat::BLOCK_SIZE - buffered);
+      read(first, std::span<int64_t>(values.get() + buffered, length));
+      buffered += length;
+      if (buffered == NumColumnFormat::BLOCK_SIZE) {
+        addBlock({values.get(), buffered});
+        buffered = 0;
+      }
+      first += (int64_t)length;
+      count -= length;
     }
   }
 
@@ -139,7 +159,7 @@ public:
   // Only offsets and the output-wide sketch depend on the destination.
   template<class Column>
   void copyBlock(const Column& column, int64_t block) {
-    assert(values.empty() && zonesEnabled && !finished);
+    assert(buffered == 0 && zonesEnabled && !finished);
     assert(column.valuesInBlock(block) == NumColumnFormat::BLOCK_SIZE);
     auto info = column.blockInfo(block);
     auto bytes = column.encodedBlock(block);
@@ -163,15 +183,14 @@ public:
       }
     }
     if (sketchEnabled) {
-      values.resize(NumColumnFormat::BULK_SIZE);
+      std::span<int64_t> frame(values.get(), NumColumnFormat::BULK_SIZE);
       int64_t rank = block * NumColumnFormat::BLOCK_SIZE;
-      for (size_t i = 0; i < NumColumnFormat::BLOCK_SIZE; i += values.size()) {
+      for (size_t i = 0; i < NumColumnFormat::BLOCK_SIZE; i += frame.size()) {
         uint32_t count;
-        column.decodeValueSubBlock(rank + (int64_t)i, values.data(), count);
-        assert(count == values.size());
-        sketcher.add(values);
+        column.decodeValueSubBlock(rank + (int64_t)i, frame.data(), count);
+        assert(count == frame.size());
+        sketcher.add(frame);
       }
-      values.clear();
     }
     nAdded += NumColumnFormat::BLOCK_SIZE;
   }
@@ -179,9 +198,9 @@ public:
   FinishData finish(bool writeZones) {
     assert(!finished);
     assert(!writeZones || zonesEnabled);
-    if (!values.empty()) {
-      addBlock(values);
-      values.clear();
+    if (buffered != 0) {
+      addBlock({values.get(), buffered});
+      buffered = 0;
     }
 
     uint64_t blocksBytes = out.size() - colStart;

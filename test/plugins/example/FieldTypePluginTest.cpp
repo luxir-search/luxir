@@ -162,6 +162,11 @@ TEST_F(FieldTypePluginTest, indexSearchAndRetrieve) {
   EXPECT_EQ((std::vector<std::string>{"1", "2"}), ids(*exists));
   auto byKey = search(helper, R"({"query":{"match":{"p__key":"blue-fox"}},"fields":["id"]})");
   EXPECT_EQ((std::vector<std::string>{"2"}), ids(*byKey));
+  for (auto [names, found] : {std::pair{R"("*","*__*")", 0u}, {R"("p__key")", 1u}}) {
+    auto typed = search(helper, std::format(
+        R"({{"query":{{"simple_query":{{"q":"p__key:blue-fox","fields":["id"],"qualifiers":[{}]}}}},"fields":["id"]}})", names));
+    EXPECT_EQ(found, ids(*typed).size()) << names;
+  }
 
   auto got = search(helper, R"({"query":{"match":{"id":"1"}},"fields":["p","p__a","p__key"]})");
   ASSERT_TRUE(got->ok()) << got->errorMsg();

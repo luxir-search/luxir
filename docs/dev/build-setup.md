@@ -312,7 +312,7 @@ inspect locals under ASan, configure with
 ```bash
 cmake --preset gcc-debug-asan
 cmake --build --preset gcc-debug-asan
-ASAN_OPTIONS=detect_leaks=1 ctest --test-dir build/gcc-debug-asan --output-on-failure
+ASAN_OPTIONS=detect_leaks=1 ctest --test-dir build/gcc-debug-asan -j 8 --output-on-failure
 ```
 
 On macOS, run the tests without `ASAN_OPTIONS` (see
