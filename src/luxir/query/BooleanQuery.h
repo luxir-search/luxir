@@ -1178,6 +1178,19 @@ public:
         || anyLogicalConsumer(filter, match) || (match == DomainConsumer::ANY && anyLogicalConsumer(prohibited));
   }
 
+  // Visits the clauses a match must satisfy; false when it stops early or
+  // when the query is not exactly their conjunction.
+  template <typename Visit>
+  bool shapeEveryRequiredClause(Visit&& visit) const {
+    if (!prohibited.empty() || minShouldMatch > (int)optional.size()) return false;
+    if (mandatory.empty() && filter.empty()) {
+      return optional.size() == 1 && visit(*optional.front());
+    }
+    if (!optional.empty()) return false;
+    auto required = [&](Query* clause) { return visit(*clause); };
+    return std::ranges::all_of(mandatory, required) && std::ranges::all_of(filter, required);
+  }
+
   bool shapeExactDomainIdentity() const {
     return mandatory.empty() && filter.empty() && prohibited.empty() && optional.size() == 1
         && minShouldMatch <= 1 && luxir::exactDomainIdentity(*optional.front());

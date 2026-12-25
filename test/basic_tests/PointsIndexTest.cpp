@@ -212,6 +212,41 @@ TEST_F(PointsIndexTest, ordinalOfFirstAtLeast) {
   });
 }
 
+// A cursor over ascending edges, several to a leaf or skipping leaves, counts
+// the points of a value range that lie before each edge.
+TEST_F(PointsIndexTest, ordinalCursorClipsAscendingEdges) {
+  constexpr int64_t min = std::numeric_limits<int64_t>::min(), max = std::numeric_limits<int64_t>::max();
+  std::vector<Point> points;
+  for (int i = 0; i < 40; i++) points.push_back({i / 3 * 10, i});
+  points.push_back({max, 40});
+  std::vector<int64_t> dense{min, max}, sparse{min, -1, 0, 0, 55, 121, max};
+  for (int64_t edge = -5; edge < 140; edge++) dense.push_back(edge);
+  std::ranges::sort(dense);
+  using Range = PointsReader::ValueRange;
+  withPoints(points, 4, [&](const PointsReader& reader, const PointsWriter::Data&, const InputStream&) {
+    std::vector<uint32_t> residuals(reader.maxPointsPerLeaf());
+    std::vector<int64_t> raw(reader.maxPointsPerLeaf());
+    for (Range range : {Range{min, max}, Range{0, 130}, Range{25, 90}, Range{30, 30}, Range{31, 39},
+                        Range{-9, -1}, Range{100, max}, Range{200, 300}}) {
+      for (const auto& edges : {dense, sparse}) {
+        PointsReader::OrdinalCursor cursor(reader, &range, residuals, raw);
+        PointsReader::OrdinalCursor whole(reader, nullptr, residuals, raw);
+        std::vector<uint64_t> clipped;
+        for (int64_t edge : edges) clipped.push_back(cursor.next(edge));
+        for (size_t i = 0; i < edges.size(); i++) {
+          auto before = [&](const Point& p) { return p.value < edges[i]; };
+          auto inside = [&](const Point& p) { return p.value >= range.lo && p.value <= range.hi; };
+          EXPECT_EQ(std::ranges::count_if(points, [&](const Point& p) { return inside(p) && before(p); }),
+                    (int64_t)(clipped[i] - clipped[0])) << range.lo << " " << range.hi << " " << edges[i];
+          EXPECT_EQ((uint64_t)std::ranges::count_if(points, before), whole.next(edges[i])) << edges[i];
+        }
+        EXPECT_EQ((uint64_t)std::ranges::count_if(points,
+            [&](const Point& p) { return p.value >= range.lo && p.value <= range.hi; }), cursor.count());
+      }
+    }
+  });
+}
+
 TEST_F(PointsIndexTest, valueEncodingExtremes) {
   const int64_t i64min = std::numeric_limits<int64_t>::min();
   const int64_t i64max = std::numeric_limits<int64_t>::max();

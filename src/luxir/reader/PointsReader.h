@@ -470,6 +470,52 @@ public:
     return leafOrdinalStart(lo) + bounds.lower;
   }
 
+  // Ordinals of the points of an inclusive value range (null: every point)
+  // for a walk over ascending edges. next() is ordinalOfFirstAtLeast among
+  // those points: the difference of two edges' ordinals counts the points in
+  // the range that lie between the edges. A leaf is decoded once however many
+  // edges fall inside it, so many narrow cells cost no more than its values.
+  // The scratch spans belong to the cursor while it is in use.
+  class OrdinalCursor {
+    const PointsReader& points;
+    const ValueRange* range;
+    std::span<uint32_t> residuals;
+    std::span<int64_t> raw;
+    uint64_t begin = 0, end = 0;
+    int64_t leaf = 0;    // the first leaf that may hold a value past the last edge
+    int64_t decoded = 0; // values of `leaf` in raw, 0 until it is decoded
+    int64_t position = 0;
+
+  public:
+    OrdinalCursor(const PointsReader& points, const ValueRange* range,
+                  std::span<uint32_t> residualScratch, std::span<int64_t> rawScratch)
+      : points(points), range(range), residuals(residualScratch), raw(rawScratch),
+        end(points.pointCount()) {
+      if (!range) return;
+      auto find = [&](int64_t value) { return points.ordinalOfFirstAtLeast(value, residuals, raw); };
+      begin = find(range->lo);
+      if (range->hi != std::numeric_limits<int64_t>::max()) end = std::max(begin, find(range->hi + 1));
+    }
+    uint64_t count() const { return end - begin; }
+    uint64_t next(int64_t edge) {
+      if (range && edge <= range->lo) return begin;
+      if (range && edge > range->hi) return end;
+      int64_t at = screaming::gallopLowerBound(leaf, (int64_t)points.leavesCount, edge,
+          [&](int64_t index) { return points.leafMax((uint32_t)index); });
+      if (at != leaf) {
+        leaf = at;
+        decoded = position = 0;
+      }
+      if (leaf == (int64_t)points.leavesCount) return points.pointsCount;
+      uint64_t start = points.leafOrdinalStart((uint32_t)leaf);
+      if (edge <= points.leafMin((uint32_t)leaf)) return start;
+      if (!decoded) decoded = points.decodeLeafValuesInto((uint32_t)leaf, raw, residuals);
+      position = screaming::gallopLowerBound(position, decoded, edge,
+          [&](int64_t index) { return raw[(size_t)index]; });
+      return start + (uint64_t)position;
+    }
+  };
+
   template <class EmitDoc, class EmitRun, class EmitWord>
   void emitDocids(uint32_t leafIndex, uint16_t begin, uint16_t end,
                   std::span<uint32_t> docScratch, EmitDoc emitDoc,

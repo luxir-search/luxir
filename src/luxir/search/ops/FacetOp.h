@@ -2378,6 +2378,18 @@ public:
         std::span<const SelectedFacetBucket<size_t>> block, DomainHandle eligibility,
         FacetBucketFeed feed) = 0;
     virtual Query::Weight* bucketSelection(size_t) { return nullptr; }
+    // A segment whose domain is a range of this facet's own column.
+    virtual bool collectsColumnRange(int32_t segnum) {
+      unused(segnum);
+      return false;
+    }
+    virtual void collectColumnRange(Data& data, int32_t segnum, const PointsReader::ValueRange& range) {
+      unused(data);
+      unused(segnum);
+      unused(range);
+      assert(false);
+      std::unreachable();
+    }
     virtual void prepareGatheredDomains(FanoutScope* tg) {
       unused(tg);
     }
@@ -2605,6 +2617,19 @@ public:
           1, std::memory_order_acq_rel) + 1;
       assert(seen <= (int32_t)input.size());
       if (seen == (int32_t)input.size()) prepareAndDispatch(tg);
+    }
+
+    bool takesColumnRange(int32_t segnum, const SearchOp::ColumnRange& range) final {
+      return op.inputDomain == nullptr && input.empty() && range.field == fixedOp().fieldName
+          && collectsColumnRange(segnum);
+    }
+
+    void calcColumnRange(int32_t segnum, const SearchOp::ColumnRange& range) final {
+      driver.contribute([&](Data& data) {
+        storage.initialize(fixedOp(), data);
+        collectColumnRange(data, segnum, range.values);
+        if constexpr (Storage::growing) storage.observe(data);
+      });
     }
 
     void calcAll(FanoutScope* tg,
@@ -2901,6 +2926,40 @@ public:
     for (auto name : moved) subOps.erase(name);
   }
 
+  // The column record of a segment whose buckets count from its points: no
+  // deletes, one value per document, and no sub-op that reads documents.
+  const DecodedFieldRecord* pointsFacetInfo(int32_t segnum) const {
+    if (disablePointsRangeFacetForTests || !subOps.empty() || !inlineSubOps.empty()
+        || reader.segments()[(size_t)segnum].hasDeletes()) return nullptr;
+    const auto* info = numberFieldInfo(segnum);
+    return info && numericIdentityPoints(*info) && valuesAreDocuments(*info) ? info : nullptr;
+  }
+
+  // Counts a segment's buckets from its points fences, over the documents
+  // with a value in `range` (null: every document). A document in a range has
+  // a value, so only the unclipped count has missing ones.
+  void countPoints(MergeableFixedBuckets& data, int32_t segnum, const DecodedFieldRecord& info,
+                   const PointsReader::ValueRange* range) {
+    auto& segment = reader.segments()[(size_t)segnum];
+    auto pool = MemPool::threadLocalPoolGuard();
+    IntColReader column(segment.postingsReader(), info);
+    PointsReader points(segment.postingsReader(), info);
+    if (points.pointCount() != (uint64_t)column.numValues()) {
+      throw std::runtime_error("IntFacetRangeReq: points/column value count mismatch");
+    }
+    if (!range) data.missing_num += segment.maxDoc() - column.docsWithField();
+    auto residuals = pool.pool().make_span<uint32_t>(points.maxPointsPerLeaf());
+    auto raw = pool.pool().make_span<int64_t>(points.maxPointsPerLeaf());
+    PointsReader::OrdinalCursor ordinals(points, range, residuals, raw);
+    uint64_t ordinal = ordinals.next(fences.front());
+    for (size_t bucket = 0; bucket < bucketCount(); bucket++) {
+      uint64_t next = ordinals.next(fences[bucket + 1]);
+      data.counts[bucket] += (int64_t)(next - ordinal);
+      ordinal = next;
+    }
+    skipCount(SkipStats::rangeFacetPointsArms);
+  }
+
   std::vector<size_t> emittedBuckets(
       CountView merged,
       std::span<const uint8_t> pinned) const override {
@@ -2960,6 +3019,17 @@ public:
 
     IndexReader::FieldSegments wholeColumn() override { return rangeOp().segInfos; }
 
+    bool hasBuckets() { return rangeOp().fences.front() < rangeOp().fences.back(); }
+
+    bool collectsColumnRange(int32_t segnum) override {
+      return !Distinct && hasBuckets() && rangeOp().pointsFacetInfo(segnum) != nullptr;
+    }
+
+    void collectColumnRange(typename Base::Data& data, int32_t segnum,
+                            const PointsReader::ValueRange& range) override {
+      if constexpr (!Distinct) rangeOp().countPoints(data, segnum, *rangeOp().pointsFacetInfo(segnum), &range);
+    }
+
     void collectSegment(
         typename Base::Data& data, int32_t segnum, const DomainHandle& base) override {
       auto* domain = base.get();
@@ -2983,42 +3053,10 @@ public:
         collectInline(data, segnum, domain);
         return;
       }
-      int64_t start = rangeOp().fences.front();
-      int64_t end = rangeOp().fences.back();
-      auto& segment = rangeOp().reader.segments()[segnum];
-      bool noSubOps = rangeOp().subOps.empty();
-      if (!IntFacetRangeReq::disablePointsRangeFacetForTests
-          && domain == nullptr && !segment.hasDeletes() && noSubOps
-          && start < end) {
-        auto poolGuard = MemPool::threadLocalPoolGuard();
-        if (auto* info = rangeOp().numberFieldInfo(segnum)) {
-          const auto& fieldInfo = *info;
-          bool oneDimensionalNumeric = FieldType::isNumericColumn(fieldInfo.type);
-          if (fieldInfo.points() && oneDimensionalNumeric
-              && valuesAreDocuments(fieldInfo)) {
-            IntColReader column(segment.postingsReader(), fieldInfo);
-            PointsReader points(segment.postingsReader(), fieldInfo);
-            if (points.pointCount() != (uint64_t)column.numValues()) {
-              throw std::runtime_error(
-                  "IntFacetRangeReq: points/column value count mismatch");
-            }
-            data.missing_num += segment.maxDoc() - column.docsWithField();
-            auto residualScratch = poolGuard.pool().make_span<uint32_t>(
-                points.maxPointsPerLeaf());
-            auto rawScratch = poolGuard.pool().make_span<int64_t>(
-                points.maxPointsPerLeaf());
-            uint64_t ordinal = points.ordinalOfFirstAtLeast(
-                start, residualScratch, rawScratch);
-            for (size_t bucket = 0; bucket < rangeOp().bucketCount(); bucket++) {
-              int64_t edge = rangeOp().fences[bucket + 1];
-              uint64_t nextOrdinal = points.ordinalOfFirstAtLeast(
-                  edge, residualScratch, rawScratch);
-              data.counts[bucket] += (int64_t)(nextOrdinal - ordinal);
-              ordinal = nextOrdinal;
-            }
-            skipCount(SkipStats::rangeFacetPointsArms);
-            return;
-          }
+      if (domain == nullptr && hasBuckets()) {
+        if (const auto* info = rangeOp().pointsFacetInfo(segnum)) {
+          rangeOp().countPoints(data, segnum, *info, nullptr);
+          return;
         }
       }
       struct Counter {
