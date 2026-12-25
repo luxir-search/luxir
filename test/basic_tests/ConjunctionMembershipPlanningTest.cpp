@@ -43,6 +43,8 @@ protected:
     return sample(doc, seed) % 100 < (uint64_t)percent;
   }
   static bool narrow(int32_t doc) { return a(doc) >= 49995 && a(doc) <= 50004; }
+  // A run of 40 equal values, too short for the value sketch's sample to see.
+  static int64_t under(int32_t doc) { return doc % (N / 40) == 0 ? 50000 : a(doc); }
   static int64_t mixed(int32_t doc) {
     return doc < N / 4 ? 0 : doc >= 3 * N / 4 ? 100000 : a(doc);
   }
@@ -63,7 +65,7 @@ protected:
       docs.push_back(flatdoc("id", std::to_string(doc), "body_w", body,
           "a_i", a(doc), "b_i", b(doc), "mixed_i", mixed(doc), "cluster_i", doc,
           "points_i", a(doc), "multi_is", vec_i(a(doc), b(doc)),
-          "under_i", doc % 64 == 0 ? (int64_t)49900 : a(doc)));
+          "under_i", under(doc)));
       if (doc % 3 != 0) docs.back().push_back({"missing_i", a(doc)});
     }
     ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
@@ -284,7 +286,7 @@ TEST_F(ConjunctionMembershipPlanningTest, UnderestimatedYieldDoesNotClearLeadMar
   NumericPredicateQuery range("under_i", 49995, 50004);
   std::array<Query*, 1> terms{&t45}, filters{&range};
   BooleanQuery query(terms, {}, {}, filters);
-  auto matches = [](int32_t doc) { return doc % 64 != 0 && narrow(doc); };
+  auto matches = [](int32_t doc) { return under(doc) >= 49995 && under(doc) <= 50004; };
   MemPool pool;
   Query::Context context(pool, *reader);
   auto* supplier = range.createWeight(context, 0)->scorerSupplier(pool, reader->segments()[0]);
@@ -300,7 +302,7 @@ TEST_F(ConjunctionMembershipPlanningTest, UnderestimatedYieldDoesNotClearLeadMar
 }
 
 TEST_F(ConjunctionMembershipPlanningTest, AdverseYieldRejectsAnOtherwiseCheaperLead) {
-  NumericPredicateQuery incumbent("b_i", 10000, 89999), challenger("a_i", 25000, 74999);
+  NumericPredicateQuery incumbent("b_i", 10000, 89999), challenger("a_i", 26000, 73999);
   std::array<Query*, 1> mandatory{&incumbent}, filters{&challenger};
   BooleanQuery query(mandatory, {}, {}, filters);
   MemPool pool;
@@ -323,7 +325,7 @@ TEST_F(ConjunctionMembershipPlanningTest, AdverseYieldRejectsAnOtherwiseCheaperL
   for (auto use : {Use::COUNT_WINDOWS, Use::MATCH_WINDOWS}) {
     auto result = run(query, use, {}, split);
     EXPECT_EQ((std::vector<size_t>{0}), result.stages[0]);
-    EXPECT_EQ(ids([](int32_t doc) { return b(doc) >= 10000 && b(doc) < 90000 && a(doc) >= 25000 && a(doc) < 75000; }), result.docs);
+    EXPECT_EQ(ids([](int32_t doc) { return b(doc) >= 10000 && b(doc) < 90000 && a(doc) >= 26000 && a(doc) < 74000; }), result.docs);
   }
 }
 
@@ -360,9 +362,10 @@ TEST_F(ConjunctionMembershipPlanningTest, UnquotedSuppliersKeepCostOrder) {
   }
 }
 
-TEST_F(ConjunctionMembershipPlanningTest, AdmissionSketchAliasKeepsTheIncumbent) {
-  // Scale the admission fixture's prefix to get past the exact 16k sketch
-  // tail without building millions of documents in a unit test.
+TEST_F(ConjunctionMembershipPlanningTest, PeriodicValuesDoNotMisleadAdmission) {
+  // Zeros at a power-of-two period in the second half, which a fixed sampling
+  // stride would read alone. The size gets past the exact 16k sketch tail
+  // without building millions of documents in a unit test.
   constexpr int32_t M = 524288;
   CollectionHelper alias("membership_alias");
   auto writer = alias.getIndexWriter();
@@ -391,7 +394,7 @@ TEST_F(ConjunctionMembershipPlanningTest, AdmissionSketchAliasKeepsTheIncumbent)
   auto* supplier = range.createWeight(context, 0)->scorerSupplier(pool, reader->segments()[0]);
   ASSERT_NE(nullptr, supplier);
   auto truth = ids([&](int32_t doc) { return value(doc) < 10000; }, 0, M);
-  EXPECT_GT(supplier->membershipWork(M).matches, (double)truth.size() * 3);
+  EXPECT_NEAR((double)truth.size(), supplier->membershipWork(M).matches, M / 25.0);
   auto result = run(query, Use::COUNT_WINDOWS);
   EXPECT_EQ((std::vector<size_t>{0, 1}), result.stages[0]);
   EXPECT_EQ((std::vector<size_t>{2}), result.stages[1]);

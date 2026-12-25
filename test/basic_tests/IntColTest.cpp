@@ -1705,6 +1705,70 @@ TEST_F(IntColTest, thinSketchKeepsRanksAndSteps) {
   }
 }
 
+// The sample between the tails does not follow the order of the values: columns
+// that repeat in step with a power of two, sorted, reversed, shuffled and constant
+// ones read alike. The sketch depends on the values only, not on how they are added.
+TEST_F(IntColTest, valueSketchSamplesAnyOrder) {
+  using Point = NumColumnFormat::SketchPoint;
+  auto sketchOf = [](std::span<const int64_t> values, size_t chunk) {
+    NumColumnFormat::ValueSketcher sketcher;
+    for (size_t i = 0; i < values.size(); i += chunk) {
+      sketcher.add(values.subspan(i, std::min(chunk, values.size() - i)));
+    }
+    return sketcher.finish();
+  };
+  auto check = [&](const std::vector<int64_t>& values) {
+    auto points = sketchOf(values, values.size());
+    for (size_t chunk : {1, 128, 1000}) {
+      EXPECT_TRUE(std::ranges::equal(points, sketchOf(values, chunk), [](const Point& a, const Point& b) {
+        return a.rank == b.rank && a.value == b.value;
+      })) << "chunk=" << chunk;
+    }
+    auto sorted = values;
+    std::ranges::sort(sorted);
+    int64_t n = (int64_t)values.size();
+    EXPECT_EQ(sorted.front(), points.front().value);
+    EXPECT_EQ(sorted.back(), points.back().value);
+    NumColumnFormat::ValueSketch sketch((const char*)points.data(), (int64_t)points.size(), n);
+    double worst = 0;
+    for (int64_t i = 0; i < n; i++) {
+      if (i > 0 && sorted[(size_t)i] == sorted[(size_t)i - 1]) continue;
+      worst = std::max(worst, std::abs(sketch.countBelow(sorted[(size_t)i]) - (double)i));
+    }
+    EXPECT_LE(worst, (double)n / 25);
+    return points.size();
+  };
+
+  // 2,047 to 2,049 values: the first doubling of the stride.
+  for (int64_t n : {1, 2047, 2048, 2049, 65536, 300000}) {
+    SCOPED_TRACE(n);
+    for (int64_t period : {4, 64, 1024, 4096}) {
+      SCOPED_TRACE(period);
+      std::vector<int64_t> flags, cycle;
+      for (int64_t i = 0; i < n; i++) {
+        flags.push_back(i % period == 0);
+        cycle.push_back(i % period < period / 4 ? i : 1000000 + i % period);
+      }
+      check(flags);
+      check(cycle);
+    }
+    std::vector<int64_t> values;
+    for (int64_t i = 0; i < n; i++) values.push_back(i * i);
+    check(values);
+    std::ranges::reverse(values);
+    check(values);
+    std::ranges::shuffle(values, std::mt19937_64(7));
+    check(values);
+    EXPECT_EQ(std::min<size_t>((size_t)n, 2), check(std::vector<int64_t>((size_t)n, 42)));
+  }
+  // The ones start at rank 49152, the last a tail holds exactly.
+  std::vector<int64_t> quarter;
+  for (int64_t i = 0; i < 65536; i++) quarter.push_back(i % 4 == 0);
+  auto points = sketchOf(quarter, quarter.size());
+  NumColumnFormat::ValueSketch sketch((const char*)points.data(), (int64_t)points.size(), 65536);
+  EXPECT_NEAR(49152, sketch.countBelow(1), 65536.0 / 25);
+}
+
 // Only the columns field-sort planning reads persist a value sketch: a
 // single-valued INT column, flushed or merged. A multi-valued one writes an
 // empty sketch and keeps its bounds in the field record.
