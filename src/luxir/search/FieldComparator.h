@@ -506,8 +506,9 @@ public:
 // that can be compared across different segments.
 class SimpleNumericFieldComparator : public FieldComparator,
                                      public FieldComparator::KeyBatch {
-  // IntColBM break-even: decodeFrame wins at eight gathered values per frame.
-  static constexpr size_t FRAME_DECODE_MIN = 8;
+  // IntColBM measured the vector path's break-even at eight values per frame.
+  static constexpr size_t FRAME_DECODE_MIN =
+      NumColumn::BULK_SIZE / NumColumn::MAX_DOCS_PER_VALUE;
 
   std::optional<IntColReader> reader;
   std::optional<IntColReader::Iterator> iter;

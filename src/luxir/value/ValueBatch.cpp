@@ -6,6 +6,7 @@
 
 #include <boost/container/small_vector.hpp>
 
+#include "luxir/codec/NumColumn.h"
 #include "luxir/value/ValueExpr.h"
 #include "luxir/value/ValueFunctionSupport.h"
 #include "luxir/value/ValueScalarKernel.h"
@@ -130,9 +131,9 @@ bool BoundValueProgram::prepareScalarBatch(uint32_t root) {
     std::span<const int32_t> docids, std::span<ScalarValueResult> results) {
   // The forward decoder pays for a whole value frame. A widely spread
   // batch uses points, even when the preceding batch was dense.
-  constexpr int64_t docsPerValue = 16;
   bool forward = docids.size() > 1
-      && (int64_t)docids.back() - docids.front() + 1 <= docsPerValue * (int64_t)docids.size();
+      && (int64_t)docids.back() - docids.front() + 1
+          <= NumColumn::MAX_DOCS_PER_VALUE * (int64_t)docids.size();
   auto lanes = [&](uint32_t index) {
     return index == scalarBatch->root ? results
         : scalarBatch->values.subspan(index * SCALAR_BLOCK_SIZE, docids.size());

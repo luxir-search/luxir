@@ -663,6 +663,9 @@ public:
     }
   }
 
+  // Maximum span per requested value for choosing frame decode over point reads.
+  static constexpr int64_t MAX_DOCS_PER_VALUE = LinearPack::HAS_VECTOR_UNPACK32 ? 16 : 8;
+
   // Decode the 128-aligned frame containing rank. Returns the global rank of
   // out[0] and stores the number of valid values in count.
   //
