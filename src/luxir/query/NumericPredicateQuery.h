@@ -2197,6 +2197,14 @@ public:
         return {fraction, fraction, fraction};
       }
 
+      // A window conjunction fills `span` documents, after advancing each
+      // clause into each window.
+      Reach conjunctionReach(int64_t span) const {
+        Reach reach = windowReach(span);
+        reach.probed = reach.zones * segment.maxDoc() / ZoneMapScorer::ITER_WINDOW_SIZE;
+        return reach;
+      }
+
       // A pull consumer's candidates each land in one zone iteration window,
       // and a scan advanced to a candidate tests values up to the next match.
       // A candidate ahead of the next zone match walks the windows up to it,
@@ -2469,10 +2477,12 @@ public:
                   Consumption::CANDIDATES};
         }
         if (context.membershipConsumption == Consumption::WINDOWS) {
-          // An explicit exposure fills windows; any other window consumer
-          // pulls the candidates of its lead, or those the consumer expects
-          // to reach this clause.
+          // An explicit exposure fills windows, and so does a conjunction
+          // whose windows cover the segment, as its lead's do. Any other
+          // window consumer pulls the candidates of its lead, or those the
+          // consumer expects to reach this clause.
           bool windows = fillsExposedWindows(context);
+          bool wholeSegment = isMembershipWindowUse(demand.horizon) && demand.span == segment.maxDoc();
           // A pull verifier sees only the candidates its approximation, the
           // documents with a value, lands on.
           double candidates = windows ? (double)demand.candidates
@@ -2481,15 +2491,14 @@ public:
                   : (double)demand.span;
           double verify = PointsMaterialize::verifyPrice(candidates, demand);
           Production producer = cheapestProducer(
-              windows ? windowReach(context.expectedSpan) : pullReach(demand.span),
+              windows ? windowReach(context.expectedSpan)
+                  : wholeSegment ? conjunctionReach(demand.span) : pullReach(demand.span),
               context.expectedSpan, verify);
           return {verify <= producer.points ? ScorerArm::SPARSE_VERIFY : producer.arm,
                   Consumption::WINDOWS};
         }
         double verify = eitherVerifyPoints(demand);
-        Reach reach = windowReach(demand.span);
-        reach.probed = reach.zones * segment.maxDoc() / ZoneMapScorer::ITER_WINDOW_SIZE;
-        Production producer = cheapestProducer(reach, demand.span, verify);
+        Production producer = cheapestProducer(conjunctionReach(demand.span), demand.span, verify);
         if (verify <= producer.points) {
           return {ScorerArm::SPARSE_VERIFY, Consumption::CANDIDATES};
         }

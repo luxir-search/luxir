@@ -34,9 +34,11 @@ using namespace luxir::test;
 namespace {
 
 constexpr std::array<const char*, 3> MODES{"none", "range", "match"};
-constexpr std::array<const char*, 5> LEADS{"alone", "l1", "l10", "l100", "count"};
+constexpr std::array<const char*, 7> LEADS{"alone", "l1", "l10", "l100", "count", "l50", "l90"};
 // The bare predicate answered from metadata or block plans, without windows.
 constexpr int COUNT = 4;
+// Other filters denser than most flags, which then lead the conjunction.
+constexpr int L50 = 5, L90 = 6;
 constexpr int64_t EPOCH_MS = 1'700'000'000'000;
 
 struct FieldSpec {
@@ -77,6 +79,11 @@ const std::vector<uint8_t>& leadFlags() {
       shuffle<int32_t>(order, rng);
       int32_t count = lead == 3 ? std::min(size, 100) : size / (lead == 1 ? 100 : 10);
       for (int32_t i = 0; i < count; i++) result[(size_t)order[(size_t)i]] |= 1 << (lead - 1);
+    }
+    for (int lead : {L50, L90}) {
+      for (auto& bits : result) {
+        if (rng.rint(100) < (lead == L50 ? 50 : 90)) bits |= 1 << (lead - 1);
+      }
     }
     return result;
   }();
@@ -170,9 +177,13 @@ struct NumericIndex {
   }
 
   double ingest() {
-    static constexpr std::array<const char*, 8> TEXT{
-      "all", "all l1", "all l10", "all l1 l10",
-      "all l100", "all l1 l100", "all l10 l100", "all l1 l10 l100"};
+    std::array<std::string, 1 << LEADS.size()> text;
+    for (size_t bits = 0; bits < text.size(); bits++) {
+      text[bits] = "all";
+      for (size_t lead = 1; lead < LEADS.size(); lead++) {
+        if (bits >> (lead - 1) & 1) text[bits] += fmt::format(" {}", LEADS[lead]);
+      }
+    }
     auto writer = helper->getIndexWriter();
     auto start = std::chrono::steady_clock::now();
     auto& inverter = writer->obtainInverter();
@@ -184,7 +195,7 @@ struct NumericIndex {
         // No value: the column is sparse.
       } else if (date) value.index(inverter, data.values[doc]);
       else value.index(inverter, coerce::scalarVal(data.values[doc] != 0));
-      body.index(inverter, TEXT[leadFlags()[doc]]);
+      body.index(inverter, std::string_view(text[leadFlags()[doc]]));
       inverter.finishDoc();
     }
     writer->releaseInverter(inverter, true);
@@ -373,6 +384,16 @@ void registerQuery(FieldSpec spec, int perMille, int lead, int mode, std::option
   }
   for (int density : {10, 500}) {
     for (int mode : {0, 2}) registerQuery({false, true, density}, 0, COUNT, mode, std::nullopt);
+  }
+  // A flag that leads the conjunction, and one that follows it.
+  for (int density : {10, 50, 100, 200, 500, 900}) {
+    for (bool shuffled : {true, false}) {
+      for (int lead : {L50, L90}) {
+        FieldSpec spec{false, shuffled, density};
+        for (int mode : {0, 2}) registerQuery(spec, 0, lead, mode, std::nullopt);
+        for (Arm arm : {Arm::POSTINGS, Arm::ZONE_MAP}) registerQuery(spec, 0, lead, 2, arm);
+      }
+    }
   }
   for (bool date : {false, true}) {
     for (int layout = 0; layout < (date ? 3 : 2); layout++) {
