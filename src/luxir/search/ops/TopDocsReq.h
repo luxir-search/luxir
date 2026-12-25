@@ -180,6 +180,8 @@ public:
   bool estimateCount = false;
   QueryPrep::WholeMembershipPlan wholeMembershipPlan;
   QueryPrep::ExactDomainPlan exactDomainPlan;
+  // The whole constraint of exactDomainPlan, when it is one range of a column.
+  std::optional<ColumnRange> columnRange;
   // Every field-sort collector's primaryValues (see sortValueEnvelope).
   std::optional<Query::ValueEnvelope> sortValues;
 
@@ -2003,6 +2005,16 @@ public:
       }
     }
 
+    // The documents of op.columnRange in a segment without deletes where each
+    // document holds at most one value of the column (takesColumnRange).
+    int64_t countColumnRange(MemPool& pool, IndexReader::Segment& segment) {
+      const auto& range = *thisOp().columnRange;
+      PointsReader points(segment.postingsReader(), *thisOp().view->field(range.field).at((size_t)segment.ord));
+      auto residuals = pool.make_span<uint32_t>(points.maxPointsPerLeaf());
+      auto raw = pool.make_span<int64_t>(points.maxPointsPerLeaf());
+      return (int64_t)PointsReader::OrdinalCursor(points, &range.values, residuals, raw).count();
+    }
+
     template <bool Collapsed, bool MetricGroups>
     auto* skipSegment(IndexReader::Segment& seg, DomainHandle& domain, std::vector<std::string> details) {
       auto& op = thisOp();
@@ -2061,6 +2073,10 @@ public:
       std::optional<RoutedProduction> routedProduction;
       DocSet* routedBaseDomain = nullptr;
       int64_t numSegs = (int64_t)op.view->segments().size();
+      // Sub-ops that take op.columnRange itself, and the match count when all
+      // of them do and nothing else needs the matches materialized.
+      std::vector<char> rangeChildren;
+      std::optional<int64_t> columnRangeCount;
 
       auto& seg = op.planning.topReader.segments()[segnum];
       std::vector<std::string> details;
@@ -2156,7 +2172,16 @@ public:
           bool exactDomain = false;
           DocSet* exactDomainDocs = nullptr;
           FilterCache::UseRegistry::SegmentScope cacheTiming(*op.planning.filterUses, (size_t)segnum);
-          if (!requiresWholeIndexPrepare && op.requirements.needExactDomain
+          if (!Collapsed && op.columnRange && domain == nullptr && !seg.hasDeletes()
+              && !requiresWholeIndexPrepare && op.domainVariants.empty()) {
+            bool all = data->topCount() == 0 && !subCalcs.empty();
+            for (auto& calc : subCalcs) {
+              rangeChildren.push_back(calc->takesColumnRange(segnum, *op.columnRange));
+              all = all && rangeChildren.back();
+            }
+            if (all) columnRangeCount = countColumnRange(poolGuard.pool(), seg);
+          }
+          if (!columnRangeCount && !requiresWholeIndexPrepare && op.requirements.needExactDomain
               && !op.exactDomainPlan.empty()) {
             auto result = op.exactDomainPlan.produce(
                 poolGuard.pool(), *op.view, seg, domain);
@@ -2218,7 +2243,8 @@ public:
           // intersections and must use the collection ladder below. So must a
           // capture: a set cached since it was planned would replace the walk
           // that fills the sub-op domains.
-          if (!Collapsed && !settled && !exactDomain && !wholeMembershipAvailable && !captureSharedRaw
+          if (!Collapsed && !settled && !exactDomain && !columnRangeCount
+              && !wholeMembershipAvailable && !captureSharedRaw
               && op.weight != nullptr && !requiresWholeIndexPrepare
               && domain == nullptr && op.filterWeights.empty()
               && op.weight->isConstantScoring()
@@ -2242,7 +2268,7 @@ public:
           bool identityResult = !Collapsed &&
               ((wholeMembershipAvailable && !wholeTopKCountAvailable
                                          && !wholeFieldSortAvailable)
-               || exactDomain || matchEverything
+               || exactDomain || columnRangeCount || matchEverything
                || borrowedDomain != nullptr || routedDefaultIdentity)
               && (rankFromDocOrder || data->topCount() == 0);
           assert(!captureSharedRaw || (!identityResult && !wholeMembershipAvailable));
@@ -2318,7 +2344,8 @@ public:
                             : routedDomainsReady
                                   ? routedProduction->domains[0].get()
                                   : domain;
-            int64_t total = wholeMembershipAvailable
+            int64_t total = columnRangeCount ? *columnRangeCount
+                : wholeMembershipAvailable
                 ? wholeMembershipResult.count
                 : identityDomain == nullptr
                       ? seg.maxDoc() : identityDomain->card();
@@ -3006,7 +3033,7 @@ public:
           }
         }
       }
-      if (!output.empty()) {
+      if (!output.empty() && !columnRangeCount) {
         output[(size_t)segnum] = canonicalLiveDomain(std::move(output[(size_t)segnum]));
       }
       auto childDomain = [&](size_t child) {
@@ -3034,10 +3061,13 @@ public:
       task_group_fanout(tg, subCalcs.size(), [&](size_t i) {
         size_t child = subCalcs.size() - 1 - i;
         auto* subCalc = subCalcs[child].get();
-        auto domain = childDomain(child);
-        return [subCalc, tg, segnum, domain = std::move(domain)]() {
+        bool byRange = !rangeChildren.empty() && rangeChildren[child];
+        assert(byRange || !columnRangeCount);
+        auto domain = byRange ? DomainHandle{} : childDomain(child);
+        return [this, subCalc, tg, segnum, byRange, domain = std::move(domain)]() {
           Signal::emit("searchTopDocsChildStart", subCalc);
-          subCalc->accept(tg, segnum, domain);
+          if (byRange) subCalc->calcColumnRange(segnum, *thisOp().columnRange);
+          else subCalc->accept(tg, segnum, domain);
         };
       });
       auto count = [&] {

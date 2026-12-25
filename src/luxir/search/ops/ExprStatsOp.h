@@ -386,6 +386,25 @@ public:
         ? FacetBucketConcurrency::ANY : FacetBucketConcurrency::SERIAL;
   }
 
+  // Whether folding the column's values answers a producer whose input is a
+  // one-argument reducer over that column (singleValueReducerRead) in this
+  // segment. With one value per document the reducer is that value, except
+  // that a floating sum drops non-finite values and -0.0 (rawSingleValue).
+  // With several, only the least of the documents' least values, or the
+  // greatest of the greatest, is the column's own extreme, and only over every
+  // document. A floating array reduces equal zeros in array order, which the
+  // column's bounds do not record.
+  static bool foldsColumnValues(const AggregateProducer& producer, const ValueNode& column,
+                                const DecodedFieldRecord& info, DocSet* domain) {
+    const ValueNode& root = producer.input->root();
+    bool floating = column.columnType == FieldType::FLOAT || column.columnType == FieldType::DOUBLE;
+    bool extreme = root.opcode == ValueOpcode::MIN || root.opcode == ValueOpcode::MAX;
+    if (!info.endValueRanks()) return extreme || !floating;
+    if (domain || !extreme || producer.function == nullptr
+        || (floating && (info.flags & FieldType::MULTI_ARRAY))) return false;
+    return producer.function->name == (root.opcode == ValueOpcode::MIN ? "min" : "max");
+  }
+
   // Try the field record first, then the column index. Only a contributing
   // partial leaf or inconclusive bound needs the value payload. A filtered
   // rank walk requires a dense scalar column, where ranks equal doc ids.
@@ -394,37 +413,46 @@ public:
     const AggregateProducer& producer = aggregate.producers[index];
     const ValueNode& root = producer.input->root();
     // A value count takes the column shape route (accumulateValueCounts).
-    if (root.kind != ValueNodeKind::COLUMN || root.source || root.columnMultiValued
-        || !producer.resolved.state.accumulateColumnRange || producer.countsColumnValues()
+    if (!producer.resolved.state.accumulateColumnRange || producer.countsColumnValues()
         || disableColumnSummaryAggregatesForTests || disableColumnBatchWalkForTests) return false;
-    const auto* info = fields[index].values[producer.input->rootNode].at(segment);
+    uint32_t node = producer.input->rootNode;
+    bool reducer = root.kind != ValueNodeKind::COLUMN;
+    if (reducer) {
+      if (BoundValueProgram::disableSingleValueColumnsForTests
+          || !singleValueReducerRead(producer, node)) return false;
+    } else if (root.source || root.columnMultiValued) return false;
+    const ValueNode& column = producer.input->nodes[node];
+    const auto* info = fields[index].values[node].at(segment);
     const auto* number = info ? info->numberColumn() : nullptr;
     if (!number || !info->numValues) return true;
+    if (reducer && !foldsColumnValues(producer, column, *info, domain)) return false;
     if (domain && (info->docsWithField != segment.maxDoc() || info->endValueRanks())) return false;
     if (sparseIntColWalk(domain) && !arrayCoversLeaf(domain, segment.maxDoc())) return false;
 
     size_t summarized = 0;
     const auto* bounds = info->scalarBounds();
     if (!domain && bounds && accumulator.addColumnRange(
-            index, {bounds->min, bounds->max}, info->numValues, std::nullopt)) {
+            index, column.columnType, {bounds->min, bounds->max}, info->numValues, std::nullopt)) {
       summarized = NumColumnFormat::LeafMeta::leafCount(info->numValues);
     } else {
-      IntColReader::Index column(segment.postingsReader(), *info);
-      const auto& leaves = column.leafMeta();
+      IntColReader::Index reader(segment.postingsReader(), *info);
+      const auto& leaves = reader.leafMeta();
       auto consume = [&](std::span<const int64_t> batch) {
-        accumulator.addRawBatch(index, batch, root.columnType);
+        accumulator.addRawBatch(index, batch, column.columnType);
       };
       using Batch = IntColBatchVisitor<decltype(consume)>;
       struct Visitor : Batch {
         AggregateAccumulator& accumulator;
         uint32_t index;
+        FieldType::Type columnType;
         const NumColumnFormat::LeafMeta& leaves;
         size_t& summarized;
 
         bool coveredLeaf(int64_t begin, int64_t end) {
           if (this->count) this->flush();
           int64_t leaf = begin / NumColumnFormat::LEAF_ZONE_SIZE;
-          bool used = accumulator.addColumnRange(index, leaves.leafZone(leaf), end - begin, leaves.leafSum(leaf));
+          bool used = accumulator.addColumnRange(index, columnType, leaves.leafZone(leaf), end - begin,
+                                                 leaves.leafSum(leaf));
           summarized += used;
           return used;
         }
@@ -433,7 +461,7 @@ public:
         // constant block) and a DICT code's values fold like a range whose
         // bounds are that value, without decoding.
         void valueRun(const IntZoneRun& run, int64_t value) {
-          if (!accumulator.addColumnRange(index, {value, value}, (uint64_t)run.count,
+          if (!accumulator.addColumnRange(index, columnType, {value, value}, (uint64_t)run.count,
                                           (__int128)value * run.count)) {
             Batch::valueRun(run, value);
           }
@@ -443,8 +471,8 @@ public:
         }
       };
       int64_t buffer[Batch::BATCH];
-      Visitor visitor{{buffer, consume}, accumulator, index, leaves, summarized};
-      walkIntColZones(domain, leaves, [&]() -> const NumColumn& { return column.openValues(); }, visitor);
+      Visitor visitor{{buffer, consume}, accumulator, index, column.columnType, leaves, summarized};
+      walkIntColZones(domain, leaves, [&]() -> const NumColumn& { return reader.openValues(); }, visitor);
       if (visitor.count) visitor.flush();
     }
     if (aggregateExecutionStatsForTests) {
@@ -632,7 +660,7 @@ public:
             rest.clear();
             for (const ColumnWalk::Reader& reader : values) {
               if (program.producers[reader.producer].resolved.state.accumulateColumnRange
-                  && accumulator.addColumnRange(reader.producer, leaves.leafZone(leaf),
+                  && accumulator.addColumnRange(reader.producer, columnType, leaves.leafZone(leaf),
                                                 end - begin, leaves.leafSum(leaf))) {
                 summarized++;
               } else {

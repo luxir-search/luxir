@@ -301,8 +301,11 @@ public:
                    FieldType::Type columnType);
   void addOrdBatch(uint32_t producer, std::span<const int64_t> ords,
                    int64_t numOrds, size_t maxSetBytes);
-  bool addColumnRange(uint32_t producer, NumBlockZone bounds, uint64_t count,
-                      std::optional<__int128> sum);
+  // Folds a range of a column's values from its bounds, count and sum; false
+  // when the state needs the values. columnType is the column's own type: the
+  // producer's input may be a reducer over it.
+  bool addColumnRange(uint32_t producer, FieldType::Type columnType, NumBlockZone bounds,
+                      uint64_t count, std::optional<__int128> sum);
   void fail(AggregateFailure reason);
   bool failed() const { return failure() != AggregateFailure::NONE; }
   void merge(const AggregateStateView& source);
@@ -330,8 +333,8 @@ public:
                    FieldType::Type columnType);
   void addOrdBatch(uint32_t producer, std::span<const int64_t> ords,
                    int64_t numOrds, size_t maxSetBytes);
-  bool addColumnRange(uint32_t producer, NumBlockZone bounds, uint64_t count,
-                      std::optional<__int128> sum);
+  bool addColumnRange(uint32_t producer, FieldType::Type columnType, NumBlockZone bounds,
+                      uint64_t count, std::optional<__int128> sum);
   void fail(AggregateFailure reason);
   bool failed() const;
   BucketScalar finish(AggregateEvalScratch& scratch) const;
