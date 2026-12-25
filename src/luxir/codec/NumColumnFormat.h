@@ -23,6 +23,7 @@
 #include "luxir/util/encoding.h"
 #include "luxir/util/NumericUtils.h"
 #include "luxir/util/luxir_util.h"
+#include "luxir/util/random.h"
 
 namespace luxir {
 
@@ -443,14 +444,16 @@ struct NumColumnFormat {
   // which sits in a tail of the distribution whenever k is small next to
   // the domain, so the tails are read exactly: every rank within SKETCH_DENSE
   // of either end, then ranks spaced at most 1/32 of their distance from that
-  // end, through SKETCH_TAIL. Past the tails a systematic sample - the
-  // values at every stride-th position in column order, the stride doubling
-  // to keep between SKETCH_SAMPLES and 2 * SKETCH_SAMPLES - 1 of them - places
-  // a point per sampled value at its expected rank. thinSketch then drops the
+  // end, through SKETCH_TAIL. Past the tails a stratified sample - the value at
+  // a pseudorandom position in each stretch of `stride` in column order, so no
+  // period of the column biases it, the stride doubling to keep about
+  // SKETCH_SAMPLES to 2 * SKETCH_SAMPLES of them - places a point per sampled
+  // value at its expected rank. The same values always give the same sketch.
+  // thinSketch then drops the
   // points the line through the others already gives within 1/32 of their
   // distance from the nearer end, except the two ends of a run of equal
   // values, so what is kept follows the shape of the distribution: usually 10
-  // to 200 points (about 3 KB) at any column size, and up to about 700 for a
+  // to 200 points (about 3 KB) at any column size, and up to about 1,200 for a
   // column spread over some 500 to 2,000 distinct values.
   // The tails cost the writer amortized O(1) per
   // value (candidate buffers trimmed by selection) and 512 KB while writing,
@@ -578,28 +581,31 @@ struct NumColumnFormat {
     TailBuffer<std::greater<int64_t>> high{SKETCH_TAIL};
     std::vector<int64_t> sample;
     int64_t stride = 1;
-    // Offset of the next sampled position from the start of the next add().
+    // Offsets from the start of the next add(): the next sampled position, and
+    // the end of the stretch of `stride` positions it was drawn from.
     int64_t next = 0;
+    int64_t stretchEnd = 1;
     int64_t count = 0;
+    SplitMix64 random{0};
 
     void addSample(std::span<const int64_t> values) {
-      int64_t i = next;
-      for (; i < (int64_t)values.size(); i += stride) {
-        sample.push_back(values[(size_t)i]);
+      while (next < (int64_t)values.size()) {
+        sample.push_back(values[(size_t)next]);
         if ((int64_t)sample.size() == 2 * SKETCH_SAMPLES) {
-          // Keep the even entries: the positions that are multiples of the
-          // doubled stride. The next sampled position, (2 * SKETCH_SAMPLES)
-          // * stride, is one of them, so it is reached with the old stride.
+          // Keep one of each two neighbors, at random: a uniform pick from the
+          // stretch of the doubled stride that the two cover.
           for (int64_t j = 0; j < SKETCH_SAMPLES; j++) {
-            sample[(size_t)j] = sample[(size_t)(2 * j)];
+            sample[(size_t)j] = sample[(size_t)(2 * j + (int64_t)(random() & 1))];
           }
           sample.resize((size_t)SKETCH_SAMPLES);
-          i += stride;
           stride *= 2;
-          i -= stride;
         }
+        next = stretchEnd;
+        if (stride > 1) next += (int64_t)(random() & (uint64_t)(stride - 1));
+        stretchEnd += stride;
       }
-      next = i - (int64_t)values.size();
+      next -= (int64_t)values.size();
+      stretchEnd -= (int64_t)values.size();
     }
 
   public:
