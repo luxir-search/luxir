@@ -94,14 +94,7 @@ public:
 
     void fillWindowBits(std::span<uint64_t> words, int32_t min,
                         int32_t max) override {
-      if (min >= max) return;
-      int32_t doc = iterator.val();
-      if (doc < min) doc = iterator.advance(min);
-      while (doc < max) {
-        int32_t bit = doc - min;
-        words[(size_t)bit >> 6] |= 1ULL << (bit & 63);
-        doc = iterator.next();
-      }
+      iterator.fillWords(words, min, max);
     }
   };
 
@@ -169,9 +162,20 @@ public:
       const DecodedFieldRecord& fieldInfo;
       float constantScore;
       bool needsScores;
-      // A sparse presence set fills windows only when asked to; a numeric
-      // range covering the column keeps the window fill its column arms offer.
+      // Every consumer may fill windows: the field is on every document, or a
+      // numeric range covering the column keeps the fill its column arms offer.
       bool fillsWindows;
+
+      // Scored windows from fewer lead documents cost more to set up than
+      // seeking the presence set for each of them.
+      static constexpr int64_t SCORED_LEAD_DENSITY_INVERSE = 512;
+
+      bool offersWindows(const Query::PlanContext& context) const {
+        auto horizon = context.demand.horizon;
+        if (fillsWindows || isMembershipWindowUse(horizon)) return true;
+        return horizon != Query::ExecutionUse::PULL
+            && context.demand.candidates >= segment.maxDoc() / SCORED_LEAD_DENSITY_INVERSE;
+      }
 
       class Plan final : public Query::ScorerPlan {
         Supplier& supplier;
@@ -217,12 +221,11 @@ public:
 
       Query::ScorerShape describeScorer(
           const Query::PlanContext& buildContext) const override {
-        unused(buildContext);
         return {
           .matchState = Query::MatchState::NONEMPTY,
           .directKind = Query::DirectScorerKind::OTHER,
           .reportedTwoPhase = Query::ReportedTwoPhase::NO,
-          .windowFillClause = fillsWindows ? Query::ClauseShape::DIRECT : Query::ClauseShape::NONE,
+          .windowFillClause = offersWindows(buildContext) ? Query::ClauseShape::DIRECT : Query::ClauseShape::NONE,
           .termDisjunctionClause = Query::ClauseShape::NONE,
           .termConjunctionClause = Query::ClauseShape::NONE,
           .independentTerm =

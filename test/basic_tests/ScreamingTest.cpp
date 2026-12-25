@@ -3,6 +3,7 @@
 
 
 #include <gtest/gtest.h>
+#include <array>
 #include <iostream>
 #include <vector>
 #include <random>
@@ -404,6 +405,56 @@ TEST_F(ScreamingTest, fixedRangeOr) {
           EXPECT_EQ(expected, actual);
         }
       }
+    }
+  }
+}
+
+TEST_F(ScreamingTest, fillWordsMatchesIteration) {
+  std::mt19937 random(0x3f11);
+  for (int trial = 0; trial < 4; trial++) {
+    SStreamBuilder set;
+    for (int bucket = 0; bucket < 5; bucket++) {
+      // Empty, sparse, and dense with a fifth or half of the docs.
+      uint32_t gap = std::array<uint32_t, 4>{0, 97, 5, 2}[(size_t)(bucket + trial) % 4];
+      for (int doc = bucket << 16; gap != 0 && doc < (bucket + 1) << 16; doc++) {
+        if (random() % gap == 0) set.add(doc);
+        // Sparse buckets hold runs too, some shorter than a word.
+        if (gap == 97 && random() % 2000 == 0) {
+          for (int n = (int)(random() % 200); n > 0 && doc + 1 < (bucket + 1) << 16; n--) set.add(++doc);
+        }
+      }
+    }
+    set.finishBuild();
+    int32_t limit = 5 * 65536 + 100;
+    for (int32_t longest : {70, 4096, 3 * 65536}) {
+      screaming::BitSet::Iterator actual(*set.bitset), expected(*set.bitset);
+      for (int32_t min = 0; min < limit;) {
+        // Before a window: skipped docs, or a cursor inside or behind it.
+        int32_t ahead = min + (int32_t)(random() % 100);
+        if (random() % 4 == 0 && expected.val() < ahead) {
+          ASSERT_EQ(expected.advance(ahead), actual.advance(ahead));
+        }
+        int32_t max = min + (random() % 2 ? longest : (int32_t)(random() % (uint32_t)longest));
+        std::vector<uint64_t> want((size_t)(max - min + 63) / 64, 1ULL << 40);
+        auto got = want;
+        if (min < max) {
+          int32_t doc = expected.val();
+          if (doc < min) doc = expected.advance(min);
+          for (; doc < max; doc = expected.next()) want[(size_t)(doc - min) >> 6] |= 1ULL << ((doc - min) & 63);
+        }
+        actual.fillWords(got, min, max);
+        ASSERT_EQ(want, got) << min << ':' << max;
+        ASSERT_EQ(expected.val(), actual.val()) << min << ':' << max;
+        if (actual.val() >= 0 && actual.val() != screaming::BitSet::END) {
+          ASSERT_EQ(expected.rank(), actual.rank());
+        }
+        min = max + (random() % 3 == 0 ? (int32_t)(random() % 9000) : 0);
+      }
+      // The last skip can pass the end of the set without a window there.
+      uint64_t past = 0;
+      actual.fillWords(std::span(&past, 1), limit + 9000, limit + 9064);
+      EXPECT_EQ(0u, past);
+      EXPECT_EQ(screaming::BitSet::END, actual.val());
     }
   }
 }
