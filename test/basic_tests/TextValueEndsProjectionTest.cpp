@@ -269,6 +269,23 @@ TEST(TextValueEndsProjectionTest, missingCoverageSurvivesNestedResolution) {
   }
 }
 
+TEST(TextValueEndsProjectionTest, collectionDefaultsEnableEndsOnlyForNames) {
+  CollectionHelper helper("ends_default_names");
+  auto schema = helper.collection().getSchema();
+  for (auto field : {"author_name", "authors_names"}) {
+    auto* type = dynamic_cast<TextFieldType*>(schema->getFieldTypePtr(field));
+    ASSERT_TRUE(type);
+    EXPECT_TRUE(type->endpos);
+  }
+  EXPECT_FALSE(static_cast<TextFieldType*>(schema->getFieldTypePtr("body_t"))->endpos);
+  ASSERT_TRUE(helper.index(flatdoc("id", "a", "author_name", "Ursula Le Guin",
+      "authors_names", std::vector<std::string>{"Le Guin", "Butler"}), UpdateMessage::COMMIT).success);
+  EXPECT_TRUE(search(helper, R"({"query":"author_name__endpos:3","fields":["id"]})").contains("\"a\""));
+  EXPECT_TRUE(search(helper, R"({"query":"authors_names__endpos:103","fields":["id"]})").contains("\"a\""));
+  auto old = Schema::createDefaultSchema();
+  EXPECT_FALSE(static_cast<TextFieldType*>(old->getFieldTypePtr("author_name"))->endpos);
+}
+
 TEST(TextValueEndsProjectionTest, schemaValidationAndInheritedDynamicFields) {
   CollectionHelper helper("ends_schema");
   EXPECT_THROW(setSchema(helper, R"({"fields":{"n":{"type":"int","endpos":false}}})"), SchemaError);

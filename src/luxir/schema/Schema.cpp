@@ -2088,7 +2088,7 @@ void Schema::toProto(luxir::api::SchemaDef* def, std::pmr::memory_resource& aren
 }
 
 
-std::shared_ptr<Schema> Schema::createDefaultSchema() {
+std::shared_ptr<Schema> Schema::createDefaultSchema(bool newCollection) {
   // Authored-source build: sparse defs that lean on the per-type defaults, so
   // the persisted/echoed schema reads the way a person would have written it.
   // All strings are literals; the pair vectors + arena outlive the fromProto call.
@@ -2189,6 +2189,7 @@ std::shared_ptr<Schema> Schema::createDefaultSchema() {
 
   // Names search as folded words and use the original whole value for facets/sort.
   auto& name = add(templates, "_name", FieldClass::TEXT);
+  if (newCollection) name.endpos = true;
   setAnalyzer(name, "unicode_word", {"nfkc_cf", "fold"});
   auto* wholeName = api::build::allocMessage<api::FieldDef>(arena);
   wholeName->parent = "_s";

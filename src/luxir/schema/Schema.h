@@ -8,6 +8,7 @@
 #include <memory>
 #include <memory_resource>
 #include <map>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include "luxir/api/luxir_types.hpp"
@@ -71,6 +72,7 @@ struct LogicalField {
   Shape shape = Shape::SCALAR;
   bool multi = false;
   size_t maxRootLength = 127;
+  size_t maxPhysicalRootLength = 127;
   // Null unless the field names a plugin field type.
   std::shared_ptr<const PluginField> plugin;
 
@@ -169,7 +171,8 @@ public:
 
   // Ingest accepts logical document keys only. The returned primary handle
   // exposes the owner and its variants for the later ingest dispatcher.
-  ResolvedFieldHandle resolveInput(std::string_view docKey) const;
+  ResolvedFieldHandle resolveInput(std::string_view docKey,
+      std::function_ref<bool(std::string_view)> existing = [](std::string_view) { return false; }) const;
   ResolvedFieldHandle resolveFor(std::string_view name, OpClass op) const;
   // A key path inside a FLATTENED field ("field.key.path"), else nullopt.
   std::optional<ResolvedFieldHandle> resolveKeyPath(std::string_view name, OpClass op) const;
@@ -249,7 +252,7 @@ public:
   static bool validVariantLabel(std::string_view label);
 
   // Create the default schema with built-in fields.
-  static std::shared_ptr<Schema> createDefaultSchema();
+  static std::shared_ptr<Schema> createDefaultSchema(bool newCollection = false);
 
   // Legacy alias
   static std::shared_ptr<Schema> createSchema() {

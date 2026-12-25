@@ -830,7 +830,7 @@ static void clearMarkers(const CollectionId& name, Directory& dir, std::span<con
 // SET starts with the built-in fields and templates. The source default also
 // applies to REPLACE_ALL, just as if the default schema had already been saved.
 std::shared_ptr<Schema> Collections::newCollectionSchema(InitialSchema requested) const {
-  auto base = requested.mode == api::SchemaRequest_::Mode::SET ? Schema::createDefaultSchema() : nullptr;
+  auto base = requested.mode == api::SchemaRequest_::Mode::SET ? Schema::createDefaultSchema(true) : nullptr;
   if (!requested.def && !config.index.source_default) return base;
   api::StoredResourceDef defaultSource;
   return compileSchemaChange(requested.def ? *requested.def : api::SchemaDef{}, requested.mode, base.get(),
