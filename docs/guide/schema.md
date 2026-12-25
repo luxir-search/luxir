@@ -115,8 +115,8 @@ The default is `index: "none"`, as for `int`; `index: "range"` and
 `index: "match"` add the corresponding numeric indexes. For filtering on a
 boolean, `range` is the faster of the two, and the `_b`/`_bs` templates use it.
 If every document has the flag, filtering on it alone without an index is about
-as fast; an index still helps when few documents match, or when another clause
-is selective.
+as fast, and a few times slower if some have no value; an index still helps when
+few documents match, or when another clause is selective.
 
 Retrieved values are JSON booleans. Document columns have no boolean kind,
 so gRPC returns a `col_val` column holding one boolean value (or array) per

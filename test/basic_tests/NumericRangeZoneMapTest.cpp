@@ -1043,25 +1043,6 @@ TEST_F(ZoneFillWindowTest, probesMatchValues) {
   });
 }
 
-// Sparse fills walk ranks with a cursor and select only to jump past an
-// OUTSIDE run: far fewer selects than ranks.
-TEST_F(ZoneFillWindowTest, sparseFillsSelectOnlyAtOutsideJumps) {
-#ifdef NDEBUG
-  GTEST_SKIP() << "select counts are debug-only";
-#else
-  forEachCase([&](size_t f, int64_t, int64_t, Query::Scorer* scorer) {
-    std::array<uint64_t, 64> words{};
-    NumericPredicateQuery::rankSelectsForTests = 0;
-    for (int32_t min = 0; min < N; min += 4096) {
-      scorer->fillWindowBits(words, min, std::min(N, min + 4096));
-    }
-    int64_t ranks = std::ranges::count_if(values[f],
-                                          [](const auto& v) { return !v.empty(); });
-    EXPECT_LT(NumericPredicateQuery::rankSelectsForTests * 64, ranks);
-  });
-#endif
-}
-
 } // namespace
 
 namespace {
@@ -1075,12 +1056,13 @@ namespace {
 class CrossingMaskTest : public LuxirTest,
                          public ::testing::WithParamInterface<int32_t> {
 protected:
-  static constexpr std::array<std::string_view, 13> FIELDS = {
+  static constexpr std::array<std::string_view, 16> FIELDS = {
       "res_i", "raw_i", "ramp_i", "sparse_i", "multi_is", "rawmulti_is",
       // Two values each: random bits, bits over a gcd, over negative and
       // extreme bases, rare ones (runs), one leading one (a sloped block of
-      // width 0), sparse and multivalued.
-      "bit_i", "gcd_i", "minus_i", "ends_i", "rare_i", "first_i", "sparsebit_i"};
+      // width 0), then with missing values: random, rare, and in few documents.
+      "bit_i", "gcd_i", "minus_i", "ends_i", "rare_i", "first_i", "sparsebit_i",
+      "sparserare_i", "fewbit_i", "tailbit_i"};
   const int32_t N = GetParam();
   // Ranks 63, 64 and 127 alone; n = 63, 64 and 63 + 1; unaligned mins and
   // maxes mid-run; sparse maxes in holes (doc % 100 >= 60); block edges; the
@@ -1096,7 +1078,7 @@ protected:
     for (auto [min, max] : std::initializer_list<std::pair<int32_t, int32_t>>{
              {0, N}, {63, 64}, {64, 65}, {127, 128}, {1, 64}, {64, 128},
              {65, 129}, {37, 4133}, {130, 175}, {170, 263}, {8191, 8257},
-             {N - 13, N}, {N / 128 * 128, N}, {4000, 4200}, {4100, 4300},
+             {0, 4101}, {4101, 8197}, {N - 13, N}, {N / 128 * 128, N}, {4000, 4200}, {4100, 4300},
              {500, 700}, {N - 100, N}}) {
       if (min < N) windows.push_back({min, std::min(max, N)});
     }
@@ -1139,6 +1121,10 @@ protected:
       values[10][(size_t)doc] = {doc % 1500 == 700};
       values[11][(size_t)doc] = {doc % IntColReader::BLOCK_SIZE == 0};
       if (doc % 100 < 60) values[12][(size_t)doc] = {bit};
+      if (doc % 100 < 60) values[13][(size_t)doc] = {doc % 1500 == 700};
+      if (doc % 40 == 3) values[14][(size_t)doc] = {bit};
+      // Its second column block starts at document BLOCK_SIZE + 5.
+      if (doc >= 5) values[15][(size_t)doc] = {bit};
 
       docs.push_back(flatdoc("id", std::to_string(doc)));
       for (size_t f = 0; f < FIELDS.size(); f++) {
@@ -1220,7 +1206,7 @@ TEST_P(CrossingMaskTest, masksMatchScalarOracle) {
   everyBlock("rawmulti_is", [](const auto& info) { return !info.residualComparable(); });
 
   auto oneBit = [](const auto& info) { return info.residualComparable() && info.bits() == 1; };
-  for (size_t f : {6, 7, 8, 9, 12}) everyBlock(FIELDS[f], oneBit);
+  for (size_t f : {6, 7, 8, 9, 12, 14, 15}) everyBlock(FIELDS[f], oneBit);
   {
     const auto& info = *segment.postingsReader().fieldInfo("rare_i");
     IntColReader rare(segment.postingsReader(), info);
@@ -1285,25 +1271,30 @@ TEST_F(NumericRangeZoneMapTest, flagColumnsFillBlocksAndEstimateTheirYield) {
   TestIndex index;
   Inverter& inverter = index.getInverter();
   SplitMix64 rng(0xb001);
-  std::array<int64_t, 2> trues = {0, 0};
+  // The third has a value in nine documents of ten.
+  constexpr std::array<std::string_view, 3> FLAGS = {"half_i", "rare_i", "gaps_i"};
+  std::array<int64_t, 3> trues = {}, valued = {};
   for (int32_t doc = 0; doc < N; doc++) {
-    std::array<bool, 2> flag = {rng.rint(2) != 0, rng.rint(500) == 0};
+    std::array<bool, 3> flag = {rng.rint(2) != 0, rng.rint(500) == 0, rng.rint(2) != 0};
     inverter.startDoc();
-    inverter.getIndexHandler("half_i").index(inverter, (int64_t)flag[0]);
-    inverter.getIndexHandler("rare_i").index(inverter, (int64_t)flag[1]);
+    for (size_t f = 0; f < FLAGS.size(); f++) {
+      if (f == 2 && doc % 10 == 0) continue;
+      inverter.getIndexHandler(FLAGS[f]).index(inverter, (int64_t)flag[f]);
+      trues[f] += flag[f];
+      valued[f]++;
+    }
     inverter.finishDoc();
-    for (size_t f = 0; f < 2; f++) trues[f] += flag[f];
   }
   index.flush();
   index.initReader();
   auto& segment = index.reader->segments()[0];
-  for (size_t f = 0; f < 2; f++) {
+  for (size_t f = 0; f < FLAGS.size(); f++) {
     for (int64_t value : {1, 0}) {
       SCOPED_TRACE(::testing::Message() << "field " << f << " value " << value);
-      int64_t expected = value ? trues[f] : N - trues[f];
+      int64_t expected = value ? trues[f] : valued[f] - trues[f];
       MemPool pool;
       Query::Context context(pool, *index.reader);
-      NumericPredicateQuery query(f ? "rare_i" : "half_i", value, value);
+      NumericPredicateQuery query(FLAGS[f], value, value);
       auto* supplier = query.createWeight(context, 0)->scorerSupplier(pool, segment);
       ASSERT_NE(nullptr, supplier);
       EXPECT_NEAR((double)expected, (double)supplier->cost(), 0.02 * N + 1);
@@ -1312,15 +1303,17 @@ TEST_F(NumericRangeZoneMapTest, flagColumnsFillBlocksAndEstimateTheirYield) {
     }
   }
   // A window conjunction fills each window twice, so a sparse lead verifies.
-  for (bool sparse : {true, false}) {
+  // Documents without a value make the fill dearer.
+  for (auto [name, lead, fills] : {std::tuple{"half_i", N / 200, false}, {"half_i", N / 50, true},
+                                   {"gaps_i", N / 50, false}, {"gaps_i", N / 10, true}}) {
+    SCOPED_TRACE(::testing::Message() << name << " lead " << lead);
     MemPool pool;
     Query::Context context(pool, *index.reader);
-    NumericPredicateQuery query("half_i", 1, 1);
+    NumericPredicateQuery query(name, 1, 1);
     auto* supplier = query.createWeight(context, 0)->scorerSupplier(pool, segment);
-    auto planContext = supplier->makePlanContext(
-        Query::Demand::fromCandidatesAndSpan(sparse ? N / 200 : N / 50, N));
+    auto planContext = supplier->makePlanContext(Query::Demand::fromCandidatesAndSpan(lead, N));
     planContext.membershipConsumption = Query::MembershipConsumption::EITHER;
-    EXPECT_EQ(sparse ? Query::ReportedTwoPhase::YES : Query::ReportedTwoPhase::NO,
+    EXPECT_EQ(fills ? Query::ReportedTwoPhase::NO : Query::ReportedTwoPhase::YES,
               supplier->resolve(pool, planContext)->shape().reportedTwoPhase);
   }
 }

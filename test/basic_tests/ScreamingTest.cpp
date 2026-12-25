@@ -902,6 +902,49 @@ TEST_F(ScreamingTest, select) {
   ASSERT_TRUE(set.verifyIteratorSkips());
 }
 
+TEST_F(ScreamingTest, rankCursorPlacesBitsOnMembers) {
+  // Sparse and dense buckets, with a gap, crossed in groups of any size.
+  OutputStreamBuilder set;
+  set.addSmallBucket(1 + rng.rint(3));
+  set.addMidBucket();
+  set.nextBucket(3);
+  set.addSmallBucket();
+  set.addMidBucket();
+  set.finishBuild();
+  const auto& bits = *set.bitset;
+  std::vector<int32_t> members;
+  screaming::BitSet::Iterator iter(bits);
+  while (iter.next() != screaming::BitSet::END) members.push_back(iter.val());
+
+  screaming::BitSet::RankCursor cursor(bits);  // seeks go backward too
+  for (int i = 0; i < 200; i++) {
+    size_t rank = (size_t)rng.rint((int)members.size());
+    size_t last = std::min(members.size() - 1, rank + (size_t)rng.rint(6000));
+    int32_t max = members[last] + rng.rint(2);
+    std::vector<int32_t> expected, got;
+    cursor.seek(members[rank]);
+    bool room = members[rank] < max;
+    while (room && rank < members.size()) {
+      uint32_t n = (uint32_t)std::min<size_t>(1 + (size_t)rng.rint(64), members.size() - rank);
+      int kind = rng.rint(4);
+      uint64_t group = kind == 0 ? ~0ULL : kind == 1 ? 0 : (uint64_t)rng.rlong();
+      if (kind == 1) n = (uint32_t)std::min<size_t>((size_t)n * 100, members.size() - rank);
+      bool fits = members[rank + n - 1] < max;
+      for (uint32_t j = 0; j < n; j++, rank++) {
+        if (members[rank] < max && kind != 1 && (group >> j & 1) != 0) expected.push_back(members[rank]);
+      }
+      auto collect = [&](int32_t start, uint64_t found) {
+        ASSERT_EQ(0, start % 64);
+        for (; found != 0; found &= found - 1) got.push_back(start + std::countr_zero(found));
+      };
+      room = group == 0 ? cursor.skip(n, max) : cursor.place(group, n, max, collect);
+      ASSERT_TRUE(room || !fits);
+      if (!fits) break;
+    }
+    ASSERT_EQ(expected, got);
+  }
+}
+
 TEST_F(ScreamingTest, selectSingleValue) {
   // Boundary: a one-element set.
   std::ostringstream ss;

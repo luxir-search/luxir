@@ -588,6 +588,7 @@ public:
   }
 
   class Selector;
+  class RankCursor;
   class Iterator {
     friend class Selector;
     const BitSet *set;  // could also try making a direct copy so there's no indirection?
@@ -964,6 +965,17 @@ public:
 #endif
   }
 
+  // The low bits of `bits`, in order, moved to the set positions of mask.
+  static uint64_t depositBits(uint64_t bits, uint64_t mask) {
+#if defined(__BMI2__)
+    return _pdep_u64(bits, mask);
+#else
+    uint64_t out = 0;
+    for (; mask != 0; mask &= mask - 1, bits >>= 1) out |= (mask & -mask) & -(bits & 1);
+    return out;
+#endif
+  }
+
   // The number of bytes taken up by a block, including its alignment padding
   // (every block occupies a multiple of BLOCK_ALIGN bytes - see the invariant
   // comment above; the builder's flushBucket writes matching padding).
@@ -1042,6 +1054,115 @@ public:
 
 
 
+
+// Maps bits held in rank order to the members they belong to, a word of a dense
+// bucket at a time. Holds a pointer to the set.
+class BitSet::RankCursor {
+  const BitSet* set;
+  const Bits::word_type* words = nullptr;  // null in a sparse bucket
+  const uint16_t* values = nullptr;
+  uint64_t rest = 0;     // dense: members of words[index] not yet passed
+  int32_t bucket = -1;
+  int32_t base = 0;
+  int32_t index = 0;     // dense: a word; sparse: the next value
+  int32_t size = 0;      // sparse: the bucket's cardinality
+
+  void enter(int32_t b) {
+    bucket = b;
+    const BucketDescriptor& desc = set->descriptors[b];
+    base = (int32_t)desc.upperBits << BUCKET_BITS;
+    size = (int32_t)desc.size + 1;
+    index = 0;
+    const char* data = set->start + desc.offset;
+    bool sparse = (uint32_t)size <= BUCKET_SPARSE_MAX;
+    values = sparse ? (const uint16_t*)data : nullptr;
+    words = sparse ? nullptr : (const Bits::word_type*)data;
+    rest = sparse ? 0 : words[0];
+  }
+
+public:
+  explicit RankCursor(const BitSet& set) : set(&set) {}
+
+  // Position on doc, which must be a member.
+  void seek(int32_t doc) {
+    int32_t b = bucket >= 0 && base <= doc ? bucket : 0;
+    while ((int32_t)set->descriptors[b].upperBits < doc >> BUCKET_BITS) b++;
+    if (b != bucket) enter(b);
+    assert(base == (int32_t)(doc & BUCKET_MASK_UPPERBITS));
+    if (words != nullptr) {
+      index = (doc - base) >> 6;
+      rest = words[index] & (~0ULL << (doc & 63));
+    } else {
+      index = (int32_t)(std::lower_bound(values, values + size, (uint16_t)doc) - values);
+    }
+  }
+
+  // Pass the next n members. False once a member at or past max is reached;
+  // seek before going on.
+  bool skip(int64_t n, int32_t max) {
+    while (n != 0) {
+      if (words == nullptr) {
+        int64_t step = std::min<int64_t>(n, size - index);
+        index += (int32_t)step;
+        n -= step;
+        if (index < size) return base + values[index] < max;
+        if (n != 0) enter(bucket + 1);
+        continue;
+      }
+      if (base + (index << 6) >= max) return false;
+      int32_t count = std::popcount(rest);
+      if (count > n) {
+        rest ^= depositBits((1ULL << n) - 1, rest);
+        return true;
+      }
+      n -= count;
+      rest = 0;
+      if (n == 0) return true;
+      if (++index == (int32_t)Bits::fixedNumWords) enter(bucket + 1);
+      else rest = words[index];
+    }
+    return true;
+  }
+
+  // Pass the next n <= 64 members, bit i of bits belonging to the i-th, and
+  // call f(start, found) with those whose bit is set and that are below max:
+  // bit j of found is member start + j, start a multiple of 64 below max.
+  // False once a member at or past max is reached; seek before going on.
+  template <class F>
+  [[gnu::always_inline]] bool place(uint64_t bits, uint32_t n, int32_t max, F&& f) {
+    while (n != 0) {
+      if (words == nullptr) {
+        for (; n != 0 && index < size; n--, index++, bits >>= 1) {
+          int32_t doc = base + values[index];
+          if (doc >= max) return false;
+          f(doc & ~63, (bits & 1) << (doc & 63));
+        }
+        if (n != 0) enter(bucket + 1);
+        continue;
+      }
+      if (rest == 0) {
+        if (++index == (int32_t)Bits::fixedNumWords) enter(bucket + 1);
+        else rest = words[index];
+        continue;
+      }
+      int32_t start = base + (index << 6);
+      if (start >= max) return false;
+      uint64_t members = rest;
+      uint32_t count = (uint32_t)std::popcount(members);
+      if (count > n) {
+        members = depositBits((1ULL << n) - 1, members);
+        count = n;
+      }
+      uint64_t found = depositBits(bits, members);
+      if (max - start < 64) found &= (1ULL << (max - start)) - 1;
+      f(start, found);
+      rest ^= members;
+      n -= count;
+      bits = count == 64 ? 0 : bits >> count;
+    }
+    return true;
+  }
+};
 
 template <class Derived>
 class Builder {
