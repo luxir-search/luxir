@@ -140,8 +140,9 @@ TEST_F(RescoreQueryTest, scoredWindowsResumeWithDeletes) {
   google::protobuf::Arena arena;
   TermQuery alpha("body_w", "alpha"), beta("body_w", "beta");
   Query* terms[] = {&alpha, &beta};
-  BooleanQuery conjunction(terms, {}, {}, {});
-  for (Query* child : {static_cast<Query*>(&alpha), static_cast<Query*>(&conjunction)}) {
+  BooleanQuery conjunction(terms, {}, {}, {}), disjunction({}, terms, {}, {});
+  for (Query* child : {static_cast<Query*>(&alpha), static_cast<Query*>(&conjunction),
+                       static_cast<Query*>(&disjunction)}) {
     for (auto text : {"score * 3", "v_i * score", "score * (1 + def(max(m_is), 0))",
                       "score * (1 + log1p(max(0, v_i)))",
                       "score * (1 + exp_decay(v_i, 0, 3))"}) {
@@ -278,6 +279,112 @@ TEST_F(RescoreQueryTest, filteredCollapseNamesAndFacetsMatchPull) {
     return std::get<api::FacetResult>((*list.ops.find("categories"))->kind).counts[0];
   };
   EXPECT_EQ(facet(e), facet(a));
+}
+
+TEST_F(RescoreQueryTest, sumPlansWithExactCountAndFacets) {
+  struct Case { int terms; bool any; bool ties; std::optional<bool> windows; int depth = 10; bool tiny = false; };
+  constexpr Case cases[] = {
+    {1, false, false, true}, {2, true, false, true}, {3, false, true, true},
+    {5, false, false, true}, {17, false, false, true}, {17, false, true, std::nullopt},
+    {3, true, false, false}, {3, false, true, true, 100},
+    {2, false, false, false, 10, true},
+  };
+  for (int segments : {1, 3}) {
+    SCOPED_TRACE(segments);
+    CollectionHelper helper;
+    for (int seg = 0; seg < segments; seg++) {
+      std::vector<Doc> docs;
+      for (int i = 0; i < 4600; i++) {
+        std::string body;
+        for (int term = 0; term < 17; term++) {
+          if (i % 128 >= term) body += fmt::format(" distinct{}", term);
+          if (i % 128 < 112) body += fmt::format(" tied{}", term);
+        }
+        if (i < 301) body += " narrow0";
+        if (i == 0 || (i >= 301 && i < 601)) body += " narrow1";
+        docs.push_back(flatdoc("id", fmt::format("{}-{}", seg, i), "body_w", body,
+            "v_i", i < 512 ? 12 : 0, "cat_s", i % 2 ? "a" : "b"));
+      }
+      ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    }
+    ASSERT_TRUE(helper.deleteById("0-8", UpdateMessage::COMMIT).success);
+    for (auto [n, any, ties, windows, depth, tiny] : cases) {
+      SCOPED_TRACE(fmt::format("terms={} any={} ties={} depth={} tiny={}", n, any, ties, depth, tiny));
+      for (bool facet : {false, true}) {
+        auto search = [&](bool exhaustive) {
+          auto req = localReq(helper.getSearchEngine());
+          auto& top = req->collection("main").topDocs("q");
+          std::vector<api::Query> terms;
+          for (int term = 0; term < n; term++) {
+            auto text = fmt::format("{}{}", tiny ? "narrow" : ties ? "tied" : "distinct", term);
+            auto query = qb::match(top.mr(), "body_w", text);
+            terms.push_back(term == 0 ? query
+                : qb::boost(top.mr(), query, std::ldexp(1.0f, -20 - term % 8)));
+          }
+          api::Query sum = n == 1 ? terms.front()
+              : any ? qb::boolean(top.mr(), std::span<const api::Query>{}, terms)
+                    : qb::boolean(top.mr(), terms);
+          top.rawQuery() = qb::rescore(top.mr(), sum, "score * v_i");
+          top.fields({"id"}).getScores().limit(exhaustive ? -1 : depth).countLimit();
+          if (facet) top.facet("categories", "cat_s");
+          req->execute(false);
+          EXPECT_TRUE(req->ok()) << req->errorMsg();
+          return req;
+        };
+        int64_t evaluated;
+        auto got = [&] {
+          SkipStatsScope stats;
+          auto result = search(false);
+          evaluated = SkipStats::rescoreWindowDocs;
+          if (depth == 100) {
+            EXPECT_GT(SkipStats::conjDenseScoredWindows, 0);
+          }
+          return result;
+        }();
+        auto want = [&] {
+          TermQuery::disableScoredBulkForTests = true;
+          auto restore = scope_guard([]() noexcept { TermQuery::disableScoredBulkForTests = false; });
+          return search(true);
+        }();
+        ASSERT_TRUE(want->ok() && got->ok());
+        EXPECT_EQ(want->getMatchCount(), got->getMatchCount());
+        // std::sort may retain ties on a given library. In that case the
+        // large tied plan may score windows, with the same pull bits.
+        if (windows) {
+          EXPECT_EQ(*windows, evaluated > 0) << "facet=" << facet;
+        }
+        if (windows.value_or(false) && depth == 10 && (facet || n <= 5)) {
+          EXPECT_LT(evaluated, got->getMatchCount()) << "facet=" << facet;
+        }
+        const auto& gotIds = std::get<api::ColStr>(got->docList()->columns.at("id").kind).v;
+        const auto& wantIds = std::get<api::ColStr>(want->docList()->columns.at("id").kind).v;
+        auto gotScores = resultScores(*got);
+        auto wantScores = resultScores(*want);
+        ASSERT_EQ((size_t)(tiny ? segments : depth), gotIds.size());
+        for (size_t i = 0; i < gotIds.size(); i++) {
+          EXPECT_EQ(wantIds[i], gotIds[i]);
+          EXPECT_EQ(std::bit_cast<uint32_t>(wantScores[i]), std::bit_cast<uint32_t>(gotScores[i]));
+        }
+        if (facet) {
+          auto categories = [](const LocalReq& req) -> const api::FacetResult* {
+            for (const auto* response : req.responses | std::views::reverse) {
+              auto* op = response->proto.ops.find("q");
+              if (op == nullptr || (*op)->docList() == nullptr) continue;
+              auto* value = (*op)->docList()->ops.find("categories");
+              if (value != nullptr) return (*value)->facetResult();
+            }
+            return nullptr;
+          };
+          const auto* a = categories(*got);
+          const auto* b = categories(*want);
+          ASSERT_NE(nullptr, a);
+          ASSERT_NE(nullptr, b);
+          ASSERT_EQ((tiny ? 1u : 2u), a->counts.size());
+          EXPECT_TRUE(std::ranges::equal(a->counts, b->counts));
+        }
+      }
+    }
+  }
 }
 
 TEST_F(RescoreQueryTest, scoredWindowsSkipColumnZonesAndResume) {

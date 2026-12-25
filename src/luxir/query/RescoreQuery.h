@@ -585,6 +585,11 @@ public:
       if (scored) fieldInfos = program->resolveFields(context.pool, context.topReader);
       childWeight = context.buildForwardedChildWeight(query, *query.child, childFlags(flags, needsChildScore), 1.0f);
       traits = childWeight->getFlags() & ~IS_CONSTANT_SCORING;
+      if (needsChildScore && multiplier > 0.0f && factorNode(*program) != UINT32_MAX) {
+        // The child's separate count may have relied on an exact candidate
+        // scorer. This wrapper composes through the proved-density route.
+        traits &= ~CAN_COMPOSE_EXACT_COUNT_TOPK;
+      }
       if (!scored || query.constantOutput.has_value()) {
         traits |= IS_CONSTANT_SCORING;
       }

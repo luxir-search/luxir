@@ -231,9 +231,19 @@ Query::ScorerSupplier::BulkPlan RescoreQuery::Supplier::planBulk(
   if (use == BulkUse::SCORED_WINDOWS && !bulkContext.requireConstantCount
       && needsChildScore && multiplier > 0.0f) {
     uint32_t factor = factorNode(*program);
-    if (factor == UINT32_MAX || childSupplier->cost() < 16) return {};
+    if (factor == UINT32_MAX) return {};
     const ValueNode& value = program->nodes[factor];
-    if (value.kind == ValueNodeKind::CONSTANT || value.kind == ValueNodeKind::VARIABLE) {
+    bool fixed = value.kind == ValueNodeKind::CONSTANT || value.kind == ValueNodeKind::VARIABLE;
+    int32_t maxDoc = segment->maxDoc();
+    // Column work needs enough nearby matches to pay for range probes,
+    // window setup and scoring another stream of postings.
+    constexpr int64_t docsPerMatch = NumColumnFormat::LEAF_ZONE_SIZE;
+    int64_t minMatches = Postings::DOCS_BLOCK_SIZE;
+    if (!fixed) minMatches = std::max(minMatches, ((int64_t)maxDoc + docsPerMatch - 1) / docsPerMatch);
+    if (childSupplier->cost() < minMatches) return {};
+    auto work = childSupplier->membershipWork(maxDoc);
+    if (!work.knownMatches || work.matches < minMatches) return {};
+    if (fixed) {
       double number = value.type == ValueType::DOUBLE ? value.doubleValue : (double)value.intValue;
       if (!(number >= 0.0)) return {};
     }
@@ -258,15 +268,28 @@ Query::ScorerSupplier::BulkPlan RescoreQuery::Supplier::planBulk(
     return plan;
   }
   if (!bulkContext.requireConstantCount) {
-    BulkPlan plan{
-      BulkAnswer::NO, BulkAnswer::NO, BulkAnswer::NO,
-      BulkAnswer::NO,
-    };
-    // Candidates are rescored through the child, so only a child that
-    // needs no rescoring lets the program compose with an exact count.
+    if (use == BulkUse::COUNT_WINDOWS || use == BulkUse::MATCH_WINDOWS) {
+      // A ranked request with a domain consumer (e.g. a facet) builds that
+      // domain through membership, then ranks with an independent scorer.
+      // Keep the fused pull path if there is no native scored pass.
+      if (planBulk(BulkUse::SCORED_WINDOWS, bulkContext).available == BulkAnswer::YES) {
+        return childSupplier->planBulk(use, bulkContext);
+      }
+      return {};
+    }
+    BulkPlan plan;
     if (use == BulkUse::EXACT_CANDIDATE_SCORING) {
-      plan.rankingScoresExact =
-          childSupplier->planBulk(use, bulkContext).rankingScoresExact;
+      // This probe selects independent count and ranking. The scored plan
+      // can answer it even when the child offers a repair scorer of its own.
+      auto rankingContext = bulkContext;
+      rankingContext.requireExactRankingScores = false;
+      if (bulkContext.requireExactRankingScores
+          && planBulk(BulkUse::SCORED_WINDOWS, rankingContext).available == BulkAnswer::YES) {
+        plan.rankingScoresExact = BulkAnswer::YES;
+      } else {
+        plan.rankingScoresExact =
+            childSupplier->planBulk(use, bulkContext).rankingScoresExact;
+      }
     }
     return plan;
   }
@@ -275,6 +298,10 @@ Query::ScorerSupplier::BulkPlan RescoreQuery::Supplier::planBulk(
 
 void RescoreQuery::Supplier::recordBulkPlanCommitment(
     BulkUse use, const BulkScorerContext& bulkContext, const BulkPlan& plan) {
+  if (use == BulkUse::COUNT_WINDOWS || use == BulkUse::MATCH_WINDOWS) {
+    childSupplier->recordBulkPlanCommitment(use, bulkContext, plan);
+    return;
+  }
   if (use != BulkUse::SCORED_WINDOWS || plan.buildState == nullptr
       || plan.buildState->owner != this) return;
   const auto& state = *static_cast<const BulkState*>(plan.buildState);
@@ -282,7 +309,9 @@ void RescoreQuery::Supplier::recordBulkPlanCommitment(
 }
 
 luxir::BulkScorer* RescoreQuery::Supplier::buildBulk(MemPool& targetPool, const BulkPlan& plan) {
-  assert(plan.buildState != nullptr && plan.buildState->owner == this);
+  if (plan.buildState == nullptr || plan.buildState->owner != this) {
+    return childSupplier->buildBulk(targetPool, plan);
+  }
   const auto& state = *static_cast<const BulkState*>(plan.buildState);
   auto demand = Query::Demand::fromLeadCost(std::numeric_limits<int64_t>::max());
   auto* validator = childSupplier->resolve(

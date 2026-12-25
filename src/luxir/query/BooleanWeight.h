@@ -9416,6 +9416,12 @@ class BooleanQuery::Weight final : public Query::Weight {
       }
 
     public:
+      bool hasRequiredScoreOrder(const auto& entries) const {
+        return std::ranges::equal(required, entries, [](const auto& pull, const auto& bulk) {
+          return pull.scoring && pull.supplier == bulk.supplier;
+        });
+      }
+
       [[gnu::cold]] bool supportsReset() const noexcept override {
         return unscoredResetUse() && !supplier.needsScores && !requiredUnsatisfiable
             && resettableChildren(required)
@@ -11370,6 +11376,38 @@ class BooleanQuery::Weight final : public Query::Weight {
           BulkAnswer::NO, WindowFilterConsumption::FILL);
     }
 
+    static bool exactPositiveTerm(const auto& entry, const BulkScorerContext& bulkContext) {
+      return entry.plan->shape().directKind == Query::DirectScorerKind::TERM
+          && entry.supplier->planBulk(BulkUse::SCORED_WINDOWS, bulkContext).windowScores
+              == WindowScores::EXACT_NONNEGATIVE;
+    }
+
+    [[gnu::noinline]] WindowScores conjunctionWindowScores(
+        const ConjunctionPlan& plan, const BulkScorerContext& bulkContext) {
+      if (!needsScores || plan.mode != ConjunctionMode::SCORED_BODY
+          || plan.route != ConjunctionRoute::GENERIC || !filterSuppliers.empty()
+          || !optionalSources.empty() || !prohibitedSources.empty()) return WindowScores::UNKNOWN;
+      for (const PlannedEntry& entry : plan.entries) {
+        if (!entry.scoring || entry.plan->cost() != entry.cost
+            || !exactPositiveTerm(entry, bulkContext)) return WindowScores::UNKNOWN;
+      }
+      // Both native drives add direct terms in entry order. Pull uses the
+      // same cost order for distinct term costs, which do not change at
+      // resolve time. Two nonnegative addends can also be swapped exactly.
+      if (plan.entries.size() <= 2
+          || std::adjacent_find(plan.entries.begin(), plan.entries.end(),
+              [](const PlannedEntry& a, const PlannedEntry& b) { return a.cost >= b.cost; })
+              == plan.entries.end()) return WindowScores::EXACT_NONNEGATIVE;
+
+      // Pull sorts ties by the order left by its initial cost-only sort.
+      // Compare the actual resolved order, including above the sort's
+      // insertion threshold. Do not change either execution's score bits.
+      auto demand = Query::Demand::fromLeadCost(std::numeric_limits<int64_t>::max());
+      auto* pull = static_cast<PullScorerPlan*>(resolve(pool, makePlanContext(demand)));
+      return pull->hasRequiredScoreOrder(plan.entries)
+          ? WindowScores::EXACT_NONNEGATIVE : WindowScores::UNKNOWN;
+    }
+
     BulkPlan planConjunctionBulk(
         BulkUse use, ConjunctionMode mode,
         AcceptedConjunctionRoutes acceptedRoutes,
@@ -11399,6 +11437,9 @@ class BooleanQuery::Weight final : public Query::Weight {
               acceptsWindowFilter
                   ? WindowFilterConsumption::FILL_OR_PROBE : WindowFilterConsumption::NO);
           resolveConjunctionChildren(pool, planning.plan);
+          if (use == BulkUse::SCORED_WINDOWS && bulkContext.requireCanonicalWindowScores) {
+            bulkPlan.windowScores = conjunctionWindowScores(planning.plan, bulkContext);
+          }
           auto* buildPlan = pool.make<ConjunctionPlan>(planning.plan);
           buildPlan->owner = this;
           bulkPlan.buildState = buildPlan;
@@ -11409,33 +11450,6 @@ class BooleanQuery::Weight final : public Query::Weight {
           return noBulkPlan();
       }
       std::unreachable();
-    }
-
-    [[gnu::noinline]] BulkPlan planCanonicalScoredWindows(
-        BulkUse use, const BulkScorerContext& bulkContext) {
-      if (use != BulkUse::SCORED_WINDOWS || mandatoryShapeSuppliers.size() < 2
-          || !optionalSources.empty() || !prohibitedSources.empty()
-          || !filterSuppliers.empty()) return noBulkPlan();
-      auto childContext = bulkContext;
-      childContext.requireCanonicalWindowScores = false;
-      auto plan = planBulk(use, childContext);
-      if (plan.available != BulkAnswer::YES) return plan;
-      const auto& state = *static_cast<const BooleanBulkBuildState*>(plan.buildState);
-      if (state.kind != BooleanBulkBuildState::Kind::CONJUNCTION) return noBulkPlan();
-      const auto& conjunction = static_cast<const ConjunctionPlan&>(state);
-      // Direct positive term scores have the same block and point values.
-      // With at most two addends, lead order cannot change the rounded sum.
-      size_t scoring = 0;
-      for (const PlannedEntry& entry : conjunction.entries) {
-        if (!entry.scoring) continue;
-        if (++scoring > 2
-            || entry.plan->shape().directKind != Query::DirectScorerKind::TERM
-            || entry.supplier->planBulk(use, bulkContext).windowScores != WindowScores::EXACT_NONNEGATIVE) {
-          return noBulkPlan();
-        }
-      }
-      if (scoring != 0) plan.windowScores = WindowScores::EXACT_NONNEGATIVE;
-      return plan;
     }
 
     bool filteredDisjunctionDensityDecline() const {
@@ -12092,6 +12106,15 @@ class BooleanQuery::Weight final : public Query::Weight {
       BulkPlan plan = matchWindowBulkPlan();
       plan.buildState = state;
       plan.windowFilterConsumption = WindowFilterConsumption::FILL;
+      if (use == BulkUse::SCORED_WINDOWS && bulkContext.requireCanonicalWindowScores
+          && needsScores && state->optional.size() == 2 && optionalSources.size() == 2
+          && mandatoryShapeSuppliers.empty() && filterSuppliers.empty() && prohibitedSources.empty()
+          && exactPositiveTerm(state->optional[0], bulkContext)
+          && exactPositiveTerm(state->optional[1], bulkContext)) {
+        // Two nonnegative addends have the same sum in either MaxScore
+        // partition order, and an unmatched term contributes nothing.
+        plan.windowScores = WindowScores::EXACT_NONNEGATIVE;
+      }
       // A pure scored disjunction rescores candidates exactly, which the
       // exact-count composition needs from its scoring bulk.
       if (needsScores && use == BulkUse::EXACT_CANDIDATE_SCORING
@@ -12723,9 +12746,6 @@ class BooleanQuery::Weight final : public Query::Weight {
     BulkPlan planBulk(
         BulkUse use, const BulkScorerContext& bulkContext) override {
       if (scorePolicy.kind != ScorePolicy::SUM) return noBulkPlan();
-      if (bulkContext.requireCanonicalWindowScores) {
-        return planCanonicalScoredWindows(use, bulkContext);
-      }
       if (bulkContext.requireExactRankingScores) {
         BulkPlan plan;
         if (bulkContext.requireLoneScore) {
