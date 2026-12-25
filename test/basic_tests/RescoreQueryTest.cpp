@@ -627,6 +627,52 @@ TEST_F(RescoreQueryTest, sparseFirstZoneKeepsLaterZonePruning) {
   }
 }
 
+TEST_F(RescoreQueryTest, risingFloorStopsSegmentBeforeProbingMoreZones) {
+  constexpr int32_t zone = NumColumnFormat::LEAF_ZONE_SIZE;
+  constexpr float multiplier = 1.25f;
+  CollectionHelper helper;
+  std::vector<Doc> docs;
+  for (int32_t i = 0; i < 24 * zone; i++) {
+    docs.push_back(flatdoc("body_w", "alpha", "v_i", i % 2 == 0 ? 10 : 1));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, reader->segments().size());
+  auto schema = helper.collection().getSchema();
+  auto& segment = reader->segments().front();
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  TermQuery term("body_w", "alpha");
+  auto* pull = term.createWeight(context, Query::NEED_SCORES)->createScorer(pool, segment);
+  ASSERT_EQ(0, pull->next());
+  float tie = (float)((double)pull->score() * 10) * multiplier;
+  google::protobuf::Arena arena;
+  RescoreQuery query(&term, parseValue(arena, *schema, "score * v_i"));
+  auto* supplier = query.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING,
+                                      multiplier)
+      ->scorerSupplier(pool, segment);
+  auto plan = supplier->planBulk(Query::ExecutionUse::SCORED_WINDOWS, {});
+  ASSERT_EQ(Query::ScorerSupplier::BulkAnswer::YES, plan.available);
+  auto* bulk = supplier->buildBulk(pool, plan);
+  ASSERT_NE(nullptr, bulk);
+
+  SkipStatsScope stats;
+  ScoreWindow window;
+  int32_t next = bulk->scoreNextWindow(window, nullptr, 0, segment.maxDoc(), tie);
+  ASSERT_GT(next, 0);
+  ASSERT_LE(next, zone);
+  ASSERT_GT(window.size, 0);
+  EXPECT_EQ(0, window.docs.front());
+  EXPECT_EQ(std::bit_cast<uint32_t>(tie), std::bit_cast<uint32_t>(window.scores.front()));
+  ASSERT_EQ(1, SkipStats::rescoreZoneProbes);
+
+  float aboveTie = std::nextafter(tie, std::numeric_limits<float>::infinity());
+  EXPECT_EQ(PostingsReader::END,
+            bulk->scoreNextWindow(window, nullptr, next, segment.maxDoc(), aboveTie));
+  EXPECT_EQ(0, window.size);
+  EXPECT_EQ(1, SkipStats::rescoreZoneProbes);
+}
+
 TEST_F(RescoreQueryTest, scoredWindowRetainsRoundedTie) {
   CollectionHelper helper;
   std::vector<Doc> docs(2048, flatdoc("body_w", "alpha"));

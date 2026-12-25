@@ -78,6 +78,7 @@ class RescoreQuery::BulkScorer final : public luxir::BulkScorer {
     while (range.min < range.max) {
       bool newRange = range.min > zoneEnd;
       if (newRange) {
+        if (SkipStats::enabled) [[unlikely]] ++SkipStats::rescoreZoneProbes;
         zoneEnd = expression->columnWindowUpTo(range.min);
         float local = factorCeiling(expression->boundsForColumnWindow(
             factor, ValueBounds::unbounded(ValueType::DOUBLE)));
@@ -239,7 +240,12 @@ public:
     // Keep the producer on bounded ranges while the collector fills its
     // heap or holds the floor back to count matches.
     if (zones && (floor > 0.0f || batchRanking)) {
-      boundScoredRange(range, floor);
+      // A supplied floor can be inclusive, even when it comes from another segment.
+      if (upperScore(segmentMaxScore, ceiling) < floor) {
+        range.min = max;
+      } else {
+        boundScoredRange(range, floor);
+      }
     }
     if (range.min >= max) {
       out.canonicalScores = false;
