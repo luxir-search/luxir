@@ -229,7 +229,8 @@ public:
   api::Query genUnionWithExclusions(std::pmr::memory_resource& mr) {
     std::vector<api::Query> any;
     for (int64_t n = rng.rint(1, 4); n > 0; n--) any.push_back(rng.rint(2) ? genLeaf(mr) : qb::boolean(mr, {}, {genLeaf(mr)}, {genLeaf(mr)}));
-    return qb::boolean(mr, {}, any, {genLeaf(mr)});
+    const api::Query excluded[] = {genLeaf(mr)};
+    return qb::boolean(mr, {}, any, excluded);
   }
 
   static std::string querySummary(const api::Query& q) {
