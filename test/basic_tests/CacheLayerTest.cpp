@@ -13,6 +13,7 @@
 #include "luxir/store/ReadOnlyDirectory.h"
 #include "luxir/store/StorageReadError.h"
 #include "luxir/store/cache/CacheDirFactory.h"
+#include "luxir/index/SegmentMerger.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -441,3 +442,79 @@ TEST(CacheLayerConfigurationTest, ChunkSizeOptionReachesTheCache) {
     EXPECT_THROW((LuxirNode(config, LuxirNode::Mode::PULL)), std::invalid_argument) << invalid;
   }
 }
+
+// A force merge whose inputs are several times the cache: each batch releases
+// what it read, and a term merge holds only windows of its sources.
+class CacheLimitedMergeTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(CacheLimitedMergeTest, MergesInputsLargerThanTheCache) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-cache-merge-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  auto window = SegmentMerger::readWindowBytes;
+  SegmentMerger::readWindowBytes = 64 << 10;
+  auto restore = scope_guard([&] { SegmentMerger::readWindowBytes = window; });
+  auto config = cachedConfig("fs", path.string());
+  config.store.options["cache"]["bytes"] = "16MiB";
+  config.index.merge_factor = 1000;
+  LuxirNode node(config, LuxirNode::Mode::PULL);
+  CollectionHelper h(node);
+  if (GetParam()) {
+    std::pmr::monotonic_buffer_resource arena;
+    api::SchemaDef def;
+    std::string error;
+    ASSERT_TRUE(api::read_json(def, R"({"index_sort":{"keys":[{"field":"rank_i"}]}})", arena, &error)) << error;
+    h.collection().updateSchema(def, api::SchemaRequest_::Mode::SET);
+  }
+  constexpr int SEGMENTS = 4, DOCS = 8000, WORDS = 250;
+  uint64_t random = 7;
+  auto next = [&] { return random = random * 6364136223846793005ULL + 1442695040888963407ULL; };
+  for (int seg = 0; seg < SEGMENTS; ++seg) {
+    CollectionHelper::UpdateBuilder update;
+    for (int i = 0; i < DOCS; ++i) {
+      int id = seg * DOCS + i;
+      std::string words = i % 2 ? "needle thread " : "needle ";
+      for (int w = 0; w < WORDS; ++w) words += "w" + std::to_string((next() >> 33) % (w % 2 ? 50 : 100000)) + " ";
+      update.add(flatdoc("id", std::to_string(id), "body_w", words, "rank_i", (int)(next() % 1000),
+                         "key_s", "key-" + std::to_string(next())));
+    }
+    ASSERT_TRUE(h.submit(update.commit()).success);
+  }
+  std::vector<std::string> deleted;
+  for (int i = 0; i < SEGMENTS * DOCS; i += 97) deleted.push_back(std::to_string(i));
+  ASSERT_TRUE(h.deleteByIds(deleted, UpdateMessage::COMMIT).success);
+
+  auto counts = [&] {
+    std::vector<uint64_t> out;
+    auto count = [&](auto build) {
+      auto req = localReq(node.getSearchEngine());
+      req->collection("main");
+      auto& top = req->topDocs("q");
+      build(top);
+      top.withStats().limit(1);
+      req->execute(-2);
+      EXPECT_TRUE(req->ok()) << req->errorMsg();
+      out.push_back(req->responses[0]->proto.ops.at("q")->docList()->found.value());
+    };
+    for (auto term : {"needle", "thread", "w0", "w7", "w49", "w1234"})
+      count([&](auto& top) { top.matchQuery("body_w", term); });
+    count([&](auto& top) { top.phraseQuery("body_w", {"needle", "thread"}); });
+    for (int i = 0; i < 40; ++i) {
+      auto first = "w" + std::to_string(i), second = "w" + std::to_string((i * 7) % 50);
+      count([&](auto& top) { top.phraseQuery("body_w", {first, second}); });
+    }
+    return out;
+  };
+  auto before = counts();
+  uint64_t bytes = 0;
+  for (auto& file : std::filesystem::recursive_directory_iterator(path))
+    if (file.is_regular_file()) bytes += file.file_size();
+  ASSERT_GT(bytes, 2 * (16ULL << 20));
+
+  CollectionHelper::UpdateBuilder merge;
+  auto merged = h.submit(merge.commit(true, 1));
+  ASSERT_TRUE(merged.success) << merged.error_code << " " << merged.error_message;
+  ASSERT_EQ(1u, h.durableSegmentCount());
+  EXPECT_EQ(before, counts());
+}
+
+INSTANTIATE_TEST_SUITE_P(Orders, CacheLimitedMergeTest, ::testing::Bool());

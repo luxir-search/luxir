@@ -597,6 +597,9 @@ public:
     return capturePostings<true>();
   }
 
+  // The run holding the current term: the extent a windowed reader stays within.
+  const field_parts::TermRun& dictionaryRun() const { return *run; }
+
   // For docs-only consumers: the run's positions stream is neither read nor
   // bound, so the state supports only a DOCS-tier enum.
   PostingsState docsState() {
@@ -1319,9 +1322,14 @@ public:
 
   // An Exact cursor seeking by ordinal borrows offsets from the enclosing
   // read scope. Only its current dictionary block needs a replaceable pin.
+  // A forward walk sets `window` to pin that many dictionary bytes at a time
+  // instead of one block, so a cold file is not read block by block.
   struct OrdinalCursor {
     std::optional<OperationReadScope> pin;
     ReadView bytes;
+    uint64_t window = 0;
+    uint64_t windowStart = 0;  // dictionary offset of `windowed`
+    ReadView windowed;
   };
   void seekOrd(int64_t targetOrd, OrdinalCursor& block);
 
