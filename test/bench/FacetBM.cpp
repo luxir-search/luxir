@@ -1351,10 +1351,11 @@ static void BM_IntFacetCountMerge(benchmark::State& state) {
 }
 LUXIR_BENCHMARK(BM_IntFacetCountMerge)->Arg(75'000)->Unit(benchmark::kMillisecond);
 
-// Field facets over columns of two values, in one segment or ten ("seg10"): boolean flags by
-// density, order and index mode, a two-valued int whose values are far apart,
-// and ints of 10 and a million values. Domains are terms matching that percent
-// of the documents; "del" is no filter over a segment with 1% deleted.
+// Field facets over columns of two values, in one segment or ten ("seg10"):
+// boolean flags by density, order and index mode, a two-valued int whose values
+// are far apart, and ints of 10 and a million values. Domains are terms
+// matching that percent of the documents; "del100" is no filter over a segment
+// with one document in 100 deleted.
 namespace {
 
 struct FlagField {
@@ -1389,7 +1390,8 @@ const std::vector<FlagField>& flagFields() {
   return fields;
 }
 
-void buildFlagFacetIndex(CollectionHelper& helper, int32_t docs, int32_t segments, bool deletes) {
+void buildFlagFacetIndex(CollectionHelper& helper, int32_t docs, int32_t segments,
+                         int32_t deleteEvery) {
   helper.clear();
   helper.getIndexWriter()->setMergeFactor(1000);
   SchemaBuilder schema;
@@ -1417,7 +1419,7 @@ void buildFlagFacetIndex(CollectionHelper& helper, int32_t docs, int32_t segment
     for (; doc < docs / segments * (segment + 1); doc++) {
       inverter.startDoc();
       std::string key = std::to_string(doc);
-      if (deletes && doc % 100 == 7) deleted.push_back(key);
+      if (deleteEvery && doc % deleteEvery == 7) deleted.push_back(key);
       id.index(inverter, key);
       text = "all";
       for (int percent : FLAG_DOMAINS) {
@@ -1438,20 +1440,21 @@ void buildFlagFacetIndex(CollectionHelper& helper, int32_t docs, int32_t segment
     writer->releaseInverter(inverter, true);
     helper.commit();
   }
-  if (deletes) {
+  if (deleteEvery) {
     ASSERT_TRUE(helper.deleteByIds(std::span<const std::string>(deleted), UpdateMessage::COMMIT).success);
   }
 }
 
 // domain: percent, 0 for none. sum: sum(field) instead of its facet.
 void flagFacetBench(benchmark::State& state, std::string field, int domain, int32_t segments,
-                    bool deletes, FieldFacetStrategy strategy, bool sum) {
+                    int32_t deleteEvery, FieldFacetStrategy strategy, bool sum) {
   luxir::test::TestReadScope reads;
   int32_t docs = unit_tests ? 5000 : 1'000'000;
-  std::string collection = fmt::format("facet_flag{}{}_bm", segments, deletes ? "_del" : "");
+  std::string collection = fmt::format("facet_flag{}{}_bm", segments,
+                                       deleteEvery ? fmt::format("_del{}", deleteEvery) : "");
   CollectionHelper helper(collection);
   std::vector<int32_t> shape((size_t)segments, docs / segments);
-  if (!helper.indexMatchesShape(shape)) buildFlagFacetIndex(helper, docs, segments, deletes);
+  if (!helper.indexMatchesShape(shape)) buildFlagFacetIndex(helper, docs, segments, deleteEvery);
   SearchOverridesGuard guard(forcedFieldFacetStrategy);
   forcedFieldFacetStrategy = strategy;
   int64_t fingerprint = -1;
@@ -1481,33 +1484,40 @@ void flagFacetBench(benchmark::State& state, std::string field, int domain, int3
 }
 
 [[maybe_unused]] bool flagFacetsRegistered = [] {
-  auto add = [](const std::string& field, int domain, bool deletes, FieldFacetStrategy strategy,
+  auto add = [](const std::string& field, int domain, int32_t deleteEvery, FieldFacetStrategy strategy,
                 std::string_view suffix, bool sum = false, int32_t segments = 1) {
-    std::string where = deletes ? "del" : domain == 0 ? "all" : fmt::format("d{}", domain);
+    std::string where = deleteEvery ? fmt::format("del{}", deleteEvery)
+        : domain == 0 ? "all" : fmt::format("d{}", domain);
     std::string name = fmt::format("BM_FlagFacet/{}/{}{}{}", field, where, sum ? "/sum" : "",
                                    segments > 1 ? fmt::format("/seg{}", segments) : suffix);
     benchmark::RegisterBenchmark(name.c_str(), [=](benchmark::State& state) {
-      flagFacetBench(state, field, domain, segments, deletes, strategy, sum);
+      flagFacetBench(state, field, domain, segments, deleteEvery, strategy, sum);
     })->UseRealTime()->Unit(benchmark::kMicrosecond);
   };
   for (const auto& field : flagFields()) {
-    for (int domain : {0, 1, 4, 10, 50, 90}) add(field.name, domain, false, FieldFacetStrategy::AUTO, "");
-    add(field.name, 0, true, FieldFacetStrategy::AUTO, "");
+    for (int domain : {0, 1, 4, 10, 50, 90}) add(field.name, domain, 0, FieldFacetStrategy::AUTO, "");
+    add(field.name, 0, 100, FieldFacetStrategy::AUTO, "");
     if (field.permille == 100 || field.permille == 0) {
-      for (int domain : {0, 10}) add(field.name, domain, false, FieldFacetStrategy::AUTO, "", false, 10);
+      for (int domain : {0, 10}) add(field.name, domain, 0, FieldFacetStrategy::AUTO, "", false, 10);
     }
     if (field.name.starts_with("shuffled") && field.name.ends_with("_none")) {
-      for (int domain : {10, 50}) add(field.name, domain, false, FieldFacetStrategy::AUTO, "", true);
+      for (int domain : {10, 50}) add(field.name, domain, 0, FieldFacetStrategy::AUTO, "", true);
     }
     if (!field.name.ends_with("_match") || field.clustered) continue;
     for (int domain : {0, 10, 50, 90}) {
-      add(field.name, domain, false, FieldFacetStrategy::COLUMN_DOMAIN, "/column");
-      add(field.name, domain, false, FieldFacetStrategy::COLUMN_COMPLEMENT, "/complement");
-      add(field.name, domain, false, FieldFacetStrategy::TERM_DRIVEN, "/term");
+      add(field.name, domain, 0, FieldFacetStrategy::COLUMN_DOMAIN, "/column");
+      add(field.name, domain, 0, FieldFacetStrategy::COLUMN_COMPLEMENT, "/complement");
+      add(field.name, domain, 0, FieldFacetStrategy::TERM_DRIVEN, "/term");
     }
-    add(field.name, 0, true, FieldFacetStrategy::COLUMN_DOMAIN, "/column");
-    add(field.name, 0, true, FieldFacetStrategy::COLUMN_COMPLEMENT, "/complement");
-    add(field.name, 0, true, FieldFacetStrategy::TERM_DRIVEN, "/term");
+    for (int32_t every : {100, 1000, 10'000}) {
+      if (every != 100) {
+        if (field.permille != 100 && field.step == 1) continue;
+        add(field.name, 0, every, FieldFacetStrategy::AUTO, "");
+      }
+      add(field.name, 0, every, FieldFacetStrategy::COLUMN_DOMAIN, "/column");
+      add(field.name, 0, every, FieldFacetStrategy::COLUMN_COMPLEMENT, "/complement");
+      add(field.name, 0, every, FieldFacetStrategy::TERM_DRIVEN, "/term");
+    }
   }
   return true;
 }();

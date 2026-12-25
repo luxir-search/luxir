@@ -36,6 +36,8 @@ struct FieldFacetCountInputs {
   double complementTermCost;  // Cost per term when subtracting the staged complement.
   double complementValueWork;  // Column scan and counter updates for excluded docs.
   double complementSetupWork;  // Bitset and staging allocation work.
+  // The column counts the domain 64 documents at a time, whatever its size.
+  bool columnByWords = false;
 };
 
 // Chosen strategy and optional reason a forced strategy could not run.
