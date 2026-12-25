@@ -412,6 +412,27 @@ TEST_F(SketchStateTest, digestMergeIsDeterministicAndKeepsTheCoarserCompression)
       mergeDigests(std::vector<std::string>{small[2], small[0]}), small[1]}));
   EXPECT_EQ(digestState(std::vector<double>{3, 1, 2, 10, 0.5, 7}, 20), exact);
   EXPECT_DOUBLE_EQ(2.5, quantile(exact, 0.5));
+
+  // Exact states that together hold more raw values than a digest buffers:
+  // still a function of the set of states, with exact extremes.
+  std::vector<std::string> raws;
+  std::vector<double> every;
+  for (int i = 0; i < 3; i++) {
+    std::vector<double> part;
+    for (int j = 0; j < 4000; j++) part.push_back(values(random));
+    every.insert(every.end(), part.begin(), part.end());
+    raws.push_back(digestState(part, 1000));
+    ASSERT_EQ(sketch_state::FORM_VALUES, (uint8_t)raws.back()[3]);
+  }
+  std::string large = mergeDigests(raws);
+  EXPECT_EQ(sketch_state::FORM_SKETCH, (uint8_t)large[3]);
+  EXPECT_EQ(large, mergeDigests(std::vector<std::string>{raws[2], raws[0], raws[1]}));
+  std::sort(every.begin(), every.end());
+  EXPECT_EQ(every.front(), quantile(large, 0.0));
+  EXPECT_EQ(every.back(), quantile(large, 1.0));
+  double median = quantile(large, 0.5);
+  EXPECT_NEAR(0.5, (double)(std::upper_bound(every.begin(), every.end(), median) - every.begin())
+                       / (double)every.size(), 0.005);
 }
 
 TEST_F(SketchStateTest, distinctMergeIsCommutativeAssociativeAndFoldsPrecision) {
@@ -615,5 +636,87 @@ TEST_F(SketchStateTest, sketchAggregatesTakeEveryValueOfMultiValuedInputs) {
     bad->execute(-1);
     ASSERT_FALSE(bad->ok()) << json;
     EXPECT_NE(std::string::npos, bad->errorMsg().find(expected)) << bad->errorMsg();
+  }
+}
+
+TEST_F(SketchStateTest, statesRunBesideColumnMetricsAndUnderFacets) {
+  CollectionHelper helper;
+  std::vector<double> numbers;
+  for (int segment = 0; segment < 2; segment++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 40; i++) {
+      int64_t n = (segment * 40 + i) * 7 % 53;
+      numbers.push_back((double)n);
+      docs.push_back(flatdoc("id", std::to_string(segment * 100 + i), "n_i", n, "g_i", (int64_t)(i % 3),
+          "cat_s", i % 3 == 0 ? "a" : i % 3 == 1 ? "b" : "c", "user_s", "u" + std::to_string(n % 11)));
+    }
+    helper.indexAll(docs, UpdateMessage::COMMIT);
+  }
+  auto run = [&](const std::string& json) {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(json, req->rawRequest(), req->mr);
+    req->collection("main");
+    req->execute(-1);
+    return req;
+  };
+  auto digestCount = [](const api::Val& value) {
+    sketch_state::DigestMerger merger;
+    merger.add(stateBytes(value));
+    return (int64_t)merger.finish().count();
+  };
+  auto distinctCount = [](const api::Val& value) {
+    sketch_state::DistinctMerger merger;
+    merger.add(stateBytes(value));
+    return merger.finish().estimate();
+  };
+
+  // Sibling metrics over one column share its walk; states among them match
+  // the states of a lone metric.
+  auto root = run(R"j({"ops":{"total":"sum(n_i)","values":"value_count(n_i)",
+      "digest":"percentile_state(n_i)","again":"percentile_state(n_i)","p50":"percentile(n_i, 50)",
+      "distinct":"cardinality_state(n_i)","count":"cardinality(n_i, 40000)"}})j");
+  ASSERT_TRUE(root->ok()) << root->errorMsg();
+  EXPECT_EQ(80, root->scalar<int64_t>("values"));
+  EXPECT_EQ(digestState(numbers, 100), state(*root, "digest"));
+  EXPECT_EQ(state(*root, "digest"), state(*root, "again"));
+  EXPECT_DOUBLE_EQ(root->scalar<double>("p50"), quantile(state(*root, "digest"), 0.5));
+  EXPECT_EQ(root->scalar<int64_t>("count"), distinctCount(opValue(*root, "distinct")));
+
+  std::string users = state(*run(R"j({"ops":{"users":"cardinality_state(user_s)"}})j"), "users");
+  std::string ops = R"j("ops":{"total":"sum(n_i)","values":"value_count(n_i)",
+      "digest":"percentile_state(n_i)","users":"cardinality_state(user_s)",
+      "exact":"cardinality(user_s, 40000)",
+      "merged":{"expr_op":{"expr":"cardinality_merge($s)","vars":{"s":")j" + base64(users) + R"j("}}},
+      "merged_state":{"expr_op":{"expr":"cardinality_merge_state($s)","vars":{"s":")j"
+      + base64(users) + R"j("}}}})j";
+  for (std::string facet : {
+           R"j("field_facet":{"field":"cat_s","sort":["total desc"],)j",
+           R"j("field_facet":{"field":"cat_s","mincount":0,)j",
+           R"j("field_facet":{"field":"g_i","sort":["values asc"],)j",
+           R"j("range_facet":{"field":"g_i","start":0,"end":3,"gap":1,)j"}) {
+    auto req = run(R"j({"ops":{"f":{)j" + facet + ops + "}}}}");
+    ASSERT_TRUE(req->ok()) << facet << ": " << req->errorMsg();
+    const auto* result = opValue(*req, "f").facetResult();
+    ASSERT_NE(nullptr, result) << facet;
+    auto column = [&](std::string_view name) -> const auto& {
+      return std::get<api::ArrVal>(result->ops.at(name)->kind).v;
+    };
+    ASSERT_EQ(3u, column("digest").size()) << facet;
+    int64_t all = 0;
+    for (size_t i = 0; i < 3; i++) {
+      EXPECT_EQ(column("values")[i].asInt(), digestCount(column("digest")[i])) << facet;
+      EXPECT_EQ(column("exact")[i].asInt(), distinctCount(column("users")[i])) << facet;
+      EXPECT_EQ(11, column("merged")[i].asInt()) << facet;
+      EXPECT_EQ(users, stateBytes(column("merged_state")[i])) << facet;
+      all += column("values")[i].asInt();
+    }
+    EXPECT_EQ(80, all) << facet;
+  }
+
+  // A state is not a sort key.
+  for (std::string_view key : {"digest", "merged_state"}) {
+    auto bad = run(R"j({"ops":{"f":{"field_facet":{"field":"cat_s","sort":[")j" + std::string(key)
+        + R"j( desc"],)j" + ops + "}}}}");
+    EXPECT_FALSE(bad->ok()) << key;
   }
 }

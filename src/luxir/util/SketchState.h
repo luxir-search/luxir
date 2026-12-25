@@ -291,7 +291,14 @@ public:
   // Requires !empty().
   TDigest finish(std::pmr::memory_resource* resource = std::pmr::get_default_resource()) {
     TDigest digest(compression, resource);
-    sortFiniteDoubles(values);
+    // sortFiniteDoubles keeps per-thread scratch as large as its input for
+    // the life of the thread, outside request accounting. That suits one
+    // digest's buffers; a merge of any number of states sorts in place.
+    if (values.size() <= 2 * TDigest::bufferLimitFor(TDigest::MAX_COMPRESSION)) {
+      sortFiniteDoubles(values);
+    } else {
+      boost::sort::pdqsort_branchless(values.begin(), values.end());
+    }
     digest.min = min;
     digest.max = max;
     digest.buffer.assign(values.begin(), values.end());
