@@ -1425,10 +1425,10 @@ TEST_F(InstantQueryTest, planningAddsNoWarning) {
 
 namespace {
 
-LocalReqHandle runSelectionList(CollectionHelper& helper, std::string_view body) {
+LocalReqHandle runSelectionList(CollectionHelper& helper, std::string_view body, int32_t maxParallel = -1) {
   auto req = localReq(helper.getSearchEngine());
   parseQueryRequest(body, req->rawRequest(), req->mr);
-  req->collection(helper.collection().getId().name).execute();
+  req->collection(helper.collection().getId().name).execute(maxParallel);
   EXPECT_TRUE(req->ok()) << req->errorMsg();
   return req;
 }
@@ -1477,6 +1477,133 @@ void expectSameList(const api::DocList& want, const api::DocList& got, std::stri
 }
 
 } // namespace
+
+TEST_F(InstantQueryTest, borrowedBonusAndRelaxThreshold) {
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef def;
+  ASSERT_TRUE(api::read_json(def, R"({"fields":{
+    "title_name":{"type":"text","endpos":true,"analyzer":{"tokenizer":"whitespace"}},
+    "author_names":{"type":"text","endpos":true,"multi":"array","analyzer":{"tokenizer":"whitespace"}}
+  }})", arena));
+  helper.collection().updateSchema(def, api::SchemaRequest_::Mode::SET);
+  constexpr int32_t size = 32768;
+  std::vector<Doc> docs;
+  docs.reserve(size);
+  for (int32_t i = 0; i < size; ++i) {
+    std::string title = i < 10 ? "t" : i < 20 ? "red t amber"
+        : i % 59 == 1 ? "t red amber orchard and peach"
+        : i % 5 < 3 ? "the red amber orchard and peach" : "red amber forest under pale moon";
+    std::vector<std::string> author{i % 11 == 0 ? "trask reed" : "alex reed", "john dale", "june cole"};
+    docs.push_back(flatdoc("id", std::to_string(i), "title_name", std::move(title), "author_names", std::move(author)));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1).success);
+  ASSERT_EQ(helper.getIndexWriter()->snapshots.readers.getReader()->segments().size(), 1u);
+  SearchOverridesGuard guard(TypoQuery::exhaustiveProximityForTests);
+  for (auto q : {"t", "red t"}) {
+    auto run = [&](std::string_view options, int32_t limit, int32_t count, bool exhaustive = false) {
+      TypoQuery::exhaustiveProximityForTests = exhaustive;
+      return runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{"q":"{}",
+        "fields":["title_name","author_names"]{}}}}},"limit":{},"count_limit":{},"get_scores":true,
+        "fields":["id"],"max_parallel":-2}})", q, options, limit, count));
+    };
+    auto counted = run(R"(,"relax":false)", 0, -1);
+    ASSERT_OK(counted);
+    int64_t matches = counted->docList()->found.value_or(0);
+    auto want = run(R"(,"relax":false)", 10, 0, true);
+    ASSERT_OK(want);
+    for (auto [options, limit] : {std::pair{"", 10}, {R"(,"typos":false)", 10},
+                                {R"(,"relax":false)", 10}, {R"(,"relax":false)", 20}}) {
+      SCOPED_TRACE(std::format("{} [{}] limit {}", q, options, limit));
+      SkipStatsScope stats;
+      auto got = run(options, limit, 0);
+      ASSERT_OK(got);
+      EXPECT_EQ(selectionStep(*got), 0);
+      if (limit == 10) expectSameList(*want->docList(), *got->docList(), "unused");
+      auto& top = static_cast<const TopDocsReq&>(*static_cast<RootOp::Calc*>(got->rootCalc.get())->getOp().subOps.at("q"));
+      fmt::print("Cross bonus [{}] [{}] matched {} limit {} heap {} scored {} passed {} facts {} text {} positions {} front {}\n",
+                 q, options, matches, limit, top.topCount,
+                 SkipStats::typoDocsScored, SkipStats::typoDocsPassedOver, SkipStats::proximityFactCuts,
+                 SkipStats::proximityTextCuts, SkipStats::proximityPositionDocs, SkipStats::typoFrontDocsScored);
+      if (limit == 10) {
+        EXPECT_EQ(top.topCount, 10);
+        if (std::string_view(q) == "t") {
+          EXPECT_LT(SkipStats::typoDocsScored, matches / 20);
+        } else {
+          EXPECT_LT(SkipStats::proximityPositionDocs, matches / 5);
+        }
+      }
+    }
+    if (std::string_view(q) != "t") {
+      auto options = std::format(R"(,"relax":{{"below":{},"missing":1}})", size + 1);
+      auto compact = run(options, 10, 0);
+      auto full = run(options, 10, -1);
+      ASSERT_OK(compact);
+      ASSERT_OK(full);
+      EXPECT_GT(selectionStep(*compact), 0);
+      EXPECT_EQ(selectionStep(*compact), selectionStep(*full));
+      expectSameRows(*full->docList(), *compact->docList(), "unused");
+    }
+  }
+}
+
+TEST_F(InstantQueryTest, shortRelaxStepKeepsAllHits) {
+  helper.clear();
+  auto writer = helper.getIndexWriter();
+  writer->setAutomaticMerges(false);
+  constexpr std::pair<std::string_view, int> cases[] = {
+      {"amber", 9}, {"bread", 10}, {"clock", 11}, {"denim", 19}, {"eagle", 20}, {"forest", 21}};
+  for (int segment = 0; segment < 4; ++segment) {
+    std::vector<Doc> docs;
+    for (int i = segment; i < 24; i += 4) {
+      std::string title = "computer";
+      for (auto [word, hits] : cases) if (i < hits) title.append(" ").append(word);
+      docs.push_back(flatdoc("id", std::to_string(i), "title_name", std::move(title)));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  for (bool merged : {false, true}) {
+    if (merged) writer->mergeSegments();
+    ASSERT_EQ(writer->snapshots.readers.getReader()->segments().size(), merged ? 1u : 4u);
+    for (int parallel : {-2, -1}) {
+      for (auto [word, hits] : cases) {
+        SCOPED_TRACE(std::format("{} hits, merged={}, max_parallel={}", hits, merged, parallel));
+        auto run = [&](int limit) {
+          return runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{"q":"computer {} ",
+            "fields":["title_name"],"typos":false,"relax":{{"below":20,"missing":1}}}}}},
+            "limit":{},"count_limit":0,"get_scores":true,"fields":["id"]}})", word, limit), parallel);
+        };
+        auto compact = run(10);
+        auto full = run(24);
+        ASSERT_OK(compact);
+        ASSERT_OK(full);
+        EXPECT_EQ(selectionStep(*compact) > 0, hits < 20);
+        EXPECT_EQ(selectionStep(*compact), selectionStep(*full));
+        auto step = [](const LocalReq& req) -> const ListStep& {
+          auto& root = static_cast<RootOp::Calc*>(req.rootCalc.get())->getOp();
+          return *static_cast<const TopDocsReq&>(*root.subOps.at("q")).step;
+        };
+        if (hits < 20) {
+          ASSERT_TRUE(step(*compact).first);
+          ASSERT_TRUE(step(*full).first);
+          EXPECT_EQ(step(*compact).first->size(), (size_t)hits);
+          EXPECT_TRUE(std::ranges::equal(*step(*compact).first, *step(*full).first));
+          EXPECT_EQ(step(*compact).firstSource, nullptr);
+        } else {
+          EXPECT_FALSE(step(*compact).first);
+        }
+        const auto& want = *full->docList();
+        const auto& got = *compact->docList();
+        expectSameCounts(want, got);
+        ASSERT_EQ(got.row_count, 10);
+        auto ids = [](const api::DocList& list) { return std::get<api::ColStr>(list.columns.at("id").kind).v; };
+        auto scores = [](const api::DocList& list) { return std::get<api::ColFloat>(list.columns.at("_score_").kind).v; };
+        auto bits = [](float score) { return std::bit_cast<uint32_t>(score); };
+        EXPECT_TRUE(std::ranges::equal(ids(want).first(10), ids(got)));
+        EXPECT_TRUE(std::ranges::equal(scores(want).first(10), scores(got), {}, bits, bits));
+      }
+    }
+  }
+}
 
 TEST_F(InstantQueryTest, caretAndRemainingMatchContract) {
   struct Text {

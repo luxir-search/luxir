@@ -147,6 +147,12 @@ private:
   bool buildsSeparateExactDomain() const;
   bool mayRerouteMainWeight() const;
   bool mayComposeExactCountTopK() const;
+  // Materialization can give a score heap just the page and hold score
+  // pruning until it has seen enough matches for the first step.
+  bool countsStepHits() const {
+    return step && step->step == 0 && topCount == pageEnd && topCount > 0
+        && topCount < std::min<int64_t>(step->enough, view->maxDoc());
+  }
   bool mayLackWords() const;
   bool ownSegmentState = true;  // conservative until materialization completes
   // Those of the weights below that hold state of a segment, once that is known.
@@ -749,6 +755,8 @@ public:
       if (op.boundedCount && !op.tallies) {
         scoreAccumulator.holdUntilHits(op.requirements.countLimit, op.countLimitProven);
         boundedTotal.setLimit(op.requirements.countLimit);
+      } else if (op.countsStepHits()) {
+        scoreAccumulator.holdUntilHits(op.step->enough, false, op.stepDocs);
       }
 
       if (op.subOps.size() > 0) {

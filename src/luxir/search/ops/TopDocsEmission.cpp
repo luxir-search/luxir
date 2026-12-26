@@ -377,8 +377,8 @@ bool TopDocsReq::fewerThan(CalcBase& calc, int64_t n) const {
   }
   auto* data = calc.collectorMerger.getData();
   auto few = [&](auto& collector) {
-    // What a collector skips, uncounted, has a full heap ahead of it.
-    if (topCount > 0) return (int64_t)collector.size() < n;
+    // A step-sized heap reaches the threshold before it can prune.
+    if (topCount > 0 && !countsStepHits()) return (int64_t)collector.size() < n;
     if constexpr (requires { collector.groups->totalGroups(); }) {
       if (collapse) return collector.groups->totalGroups() < n;
     }
@@ -457,16 +457,23 @@ void TopDocsReq::handOnFirst(CalcBase& calc) {
     else step->firstSource = weight;
     return;
   }
-  // They are all among the rows, which would have had place for more.
-  auto keep = [&](auto& collector) {
+  auto* data = calc.collectorMerger.getData();
+  auto fromHeap = [&](auto& collector) {
     auto docs = stepDocs.first((size_t)collector.size());
     std::ranges::transform(collector.scoreDocs(), docs.begin(), [](const auto& row) { return row.doc; });
-    std::ranges::sort(docs);
-    step->first = docs;
+    return docs;
   };
-  auto* data = calc.collectorMerger.getData();
-  if (data->useFieldSort) keep(*data->fieldCollector);
-  else keep(*data->scoreCollector);
+  std::span<segdoc> docs;
+  if (countsStepHits()) {
+    int64_t hits = calc.scoreAccumulator.hitsCounted.load(std::memory_order_relaxed);
+    assert(hits == data->scoreCollector->totalHits());
+    docs = stepDocs.first((size_t)hits);
+  } else {
+    // The step-sized heap could hold every hit.
+    docs = data->useFieldSort ? fromHeap(*data->fieldCollector) : fromHeap(*data->scoreCollector);
+  }
+  std::ranges::sort(docs);
+  step->first = docs;
 }
 
 bool TopDocsReq::endStep(CalcBase& calc) {
@@ -493,7 +500,7 @@ bool TopDocsReq::endStep(CalcBase& calc) {
   }
   if (!again) return false;
   if (step->step == 0) {
-    if (!few) stepDocs = {}; // The heap may have retained only part of the first step.
+    if (!few) stepDocs = {};
     handOnFirst(calc);
   }
   req.runAgain(*step);

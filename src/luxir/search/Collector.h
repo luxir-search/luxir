@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -427,12 +428,14 @@ public:
   int64_t hitThreshold = 0;
   std::atomic<int64_t> hitsCounted{0};
   std::atomic<bool> pruningOpen{true};
+  std::span<segdoc> hitDocs;
 
   MaxScoreAccumulator() : maxScore(std::numeric_limits<float>::lowest()) {
   }
 
-  void holdUntilHits(int64_t threshold, bool boundProven) {
+  void holdUntilHits(int64_t threshold, bool boundProven, std::span<segdoc> docs = {}) {
     hitThreshold = threshold;
+    hitDocs = docs;
     pruningOpen.store(boundProven || threshold <= 0, std::memory_order_relaxed);
   }
 
@@ -447,11 +450,18 @@ public:
   }
 
   // Returns whether pruning is open after counting `hits` more.
-  bool countHits(int64_t hits) {
+  bool countHits(int64_t hits, int32_t segment = 0, std::span<const int32_t> docs = {}) {
     if (canPrune()) return true;
-    if (hitsCounted.fetch_add(hits, std::memory_order_relaxed) + hits >= hitThreshold) {
+    int64_t from = hitsCounted.fetch_add(hits, std::memory_order_relaxed);
+    if (from + hits >= hitThreshold) {
       pruningOpen.store(true, std::memory_order_relaxed);
       return true;
+    }
+    if (!hitDocs.empty()) {
+      // The count reserves disjoint ranges. The list reads them after all
+      // streams finish, and only if the threshold was never reached.
+      assert(docs.size() == (size_t)hits && (size_t)(from + hits) <= hitDocs.size());
+      std::ranges::transform(docs, hitDocs.begin() + from, [segment](int32_t doc) { return segdoc(segment, doc); });
     }
     return false;
   }
@@ -493,13 +503,15 @@ public:
 class HeldHitCounter {
   static constexpr int64_t kBatch = 32;
   MaxScoreAccumulator* accumulator;
+  int32_t segment;
   int64_t pending = 0;
+  std::array<int32_t, kBatch> docs;
 
 public:
   bool holding;
 
-  HeldHitCounter(MaxScoreAccumulator* accumulator, bool active)
-      : accumulator(accumulator),
+  HeldHitCounter(MaxScoreAccumulator* accumulator, bool active, int32_t segment = 0)
+      : accumulator(accumulator), segment(segment),
         holding(active && accumulator != nullptr && !accumulator->canPrune()) {}
 
   HeldHitCounter(const HeldHitCounter&) = delete;
@@ -510,7 +522,11 @@ public:
   }
 
   bool flush() {
-    if (holding && pending > 0) holding = !accumulator->countHits(pending);
+    if (holding && pending > 0) {
+      auto saved = accumulator->hitDocs.empty()
+          ? std::span<const int32_t>{} : std::span<const int32_t>(docs).first((size_t)pending);
+      holding = !accumulator->countHits(pending, segment, saved);
+    }
     pending = 0;
     return !holding;
   }
@@ -519,9 +535,18 @@ public:
   bool add(int64_t hits) {
     pending += hits;
     if (pending < kBatch) return false;
-    holding = !accumulator->countHits(pending);
-    pending = 0;
-    return !holding;
+    return flush();
+  }
+
+  bool addDoc(int32_t doc) {
+    if (accumulator->hitDocs.empty()) return add(1);
+    docs[(size_t)pending++] = doc;
+    return pending >= std::min(kBatch, accumulator->hitThreshold) && flush();
+  }
+
+  void addWindow(std::span<const int32_t> window) {
+    if (accumulator->hitDocs.empty()) add((int64_t)window.size());
+    else if (!window.empty()) holding = !accumulator->countHits((int64_t)window.size(), segment, window);
   }
 };
 
@@ -559,7 +584,7 @@ void collectTopK(int32_t segnum, Query::Scorer* scorer, DocSet* filter,
   float lastPushedMinCompetitiveScore = std::numeric_limits<float>::lowest();
   int32_t accumulatorPollCount = 0;
   // A bounded hit count holds theta at lowest until enough hits are counted.
-  HeldHitCounter held(accumulator, allowPruning && builder == nullptr);
+  HeldHitCounter held(accumulator, allowPruning && builder == nullptr, segnum);
   auto localMinCompetitiveScore = [&](int32_t nextDoc) {
     if constexpr (requires {
         collector.minCompetitiveScoreForNextDoc(segnum, nextDoc);
@@ -610,7 +635,7 @@ void collectTopK(int32_t segnum, Query::Scorer* scorer, DocSet* filter,
       collector.collect(segnum, doc, score);
       bool localRise = collector.minCompetitiveVal > oldMinCompetitiveVal;
       bool periodicPoll = false;
-      if (held.holding) periodicPoll = held.add(1);
+      if (held.holding) periodicPoll = held.addDoc(doc);
       if (allowPruning && builder == nullptr && accumulator != nullptr) {
         accumulatorPollCount++;
         if (accumulatorPollCount >= kAccumulatorPollPeriod) {
@@ -2564,7 +2589,7 @@ void collectTopKWindowed(int32_t segnum, BulkScorer* bulk, DocSet* filter,
   // wrapper may forward an inner bulk's window and then change its scores.
   bool trustCanonical = bulk->supportsExactCandidateScoring();
   bulk->setTopKDepth(collector.topCount, allowPruning);
-  HeldHitCounter held(accumulator, allowPruning);
+  HeldHitCounter held(accumulator, allowPruning, segnum);
   int32_t cursor = 0;
   ScoreWindow window;
   while (cursor != PostingsReader::END && cursor < maxDoc) {
@@ -2633,7 +2658,7 @@ void collectTopKWindowed(int32_t segnum, BulkScorer* bulk, DocSet* filter,
     } else {
       for (int32_t i = 0; i < window.size; i++) collect(i);
     }
-    if (held.holding) held.add(window.size);
+    if (held.holding) held.addWindow(window.docs.first((size_t)window.size));
 
     if (next == PostingsReader::END) {
       break;

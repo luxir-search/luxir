@@ -635,6 +635,20 @@ void TopDocsReq::materialize() {
                 : weight->isConstantScoring());
   }
 
+  // The first step needs a hit threshold independently of the size
+  // of its score heap. Use the ranking stream to certify enough hits.
+  if (step && step->step == 0 && pageEnd > 0 && topCount > pageEnd
+      && !requirements.needsCount() && !requirements.needExactDomain
+      && !sortPlan.useFieldSort && collapse == nullptr && diversify == nullptr
+      && filters.empty() && !preparation.routedFilters && !topDocsProto.min_score
+      && weight && weight->allowsPruning() && weight->tallies()
+      && !weight->needsPrepare() && !weight->isConstantScoring()) {
+    topCount = pageEnd;
+  }
+  if (step && step->any() && step->step == 0 && topCount > 0 && !collapse && !diversify) {
+    stepDocs = req.requestPool.make_span<segdoc>((size_t)std::min(step->enough, view->maxDoc()));
+  }
+
   weightContext = qcontext;
   this->weight = weight;
   this->variantMembershipWeight = variantMembershipWeight;

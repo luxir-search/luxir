@@ -2731,9 +2731,9 @@ public:
     if (limit > 0 && placement != TopDocsPlacement::FUSION_SOURCE) {
       pageEnd = offset >= maxDoc ? maxDoc : offset + std::min(limit, maxDoc - offset);
     }
-    // Whether the next step runs must be known exactly on every route. A heap
-    // skips nothing before it is full, so one that could hold enough results
-    // tells; without a page, a count does.
+    // Reserve room for the first step's threshold. Materialization can use
+    // a page heap if the ranking stream can certify the threshold directly.
+    // Without a page, a count certifies it.
     int64_t topCount = pageEnd;
     if (list && list->enough > 0) {
       if (limit > 0) {
@@ -2942,9 +2942,6 @@ public:
     req.addMaterializationStep(*qr);
     if (list && list->any()) {
       qr->stepRun = list->record->addQueryProfile(name);
-      if (list->step == 0 && topCount > 0 && !collapse && !diversify) {
-        qr->stepDocs = req.requestPool.make_span<segdoc>((size_t)std::min(list->enough, maxDoc));
-      }
       if (list->enough > 0 && req.resolvedFields) {
         req.resolvedFields->push_back(std::format(
             "op {}: step {} of the query; the next one runs for fewer than {} {}{}",
