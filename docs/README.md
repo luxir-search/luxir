@@ -57,23 +57,27 @@ state, and commits are crash-safe on immutable segments.
    child rows.
 10. [Faceting](guide/faceting.md) - field, range, date, and query facets;
    nested facets, metrics, top documents per bucket, and multi-select.
-11. [Vector and hybrid search](guide/vector-search.md) - exact and approximate
+11. [Typo tolerance](guide/typo-tolerance.md) - misspelled, split and joined
+    words in a search box: what is found, which fields suit it, and tuning.
+12. [Instant search](guide/instant-search.md) - a search box with results from the
+    first letter on, up to the code in the browser.
+13. [Vector and hybrid search](guide/vector-search.md) - exact and approximate
     kNN, filters inside the search, and rank or score fusion.
-12. [Geo search](guide/geo-search.md) - points, bounding boxes, distance
+14. [Geo search](guide/geo-search.md) - points, bounding boxes, distance
     queries, and the dateline.
-13. [Dates and time zones](guide/dates.md) - date values, date math, civil
+15. [Dates and time zones](guide/dates.md) - date values, date math, civil
     time, and calendar buckets.
-14. [HTTP API conventions](guide/http-api.md) - endpoints, framing, strict
+16. [HTTP API conventions](guide/http-api.md) - endpoints, framing, strict
     JSON, explain modes, and errors.
-15. [gRPC API](guide/grpc.md) - services, streams, and how the typed surface
+17. [gRPC API](guide/grpc.md) - services, streams, and how the typed surface
     maps onto the JSON one.
-16. [Operating Luxir](guide/operations.md) - persistence, ports, memory
+18. [Operating Luxir](guide/operations.md) - persistence, ports, memory
     budgets, read-only nodes, and the current security and availability
     boundary.
 
-17. [Index replication](guide/replication.md) - following a source, discovery,
+19. [Index replication](guide/replication.md) - following a source, discovery,
     pinned snapshots, resumable downloads, and installation status.
-18. [Security](guide/security.md) - data and admin listeners, TLS and mutual
+20. [Security](guide/security.md) - data and admin listeners, TLS and mutual
     TLS, replication over TLS, FIPS mode, and error redaction.
 
 ## Reference

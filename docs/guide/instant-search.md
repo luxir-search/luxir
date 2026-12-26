@@ -1,0 +1,378 @@
+# Instant search
+
+An instant search box shows results from the first letter on, and the list gets
+better with every key. For that a search has to finish the word that someone is
+typing, forgive mistakes, and answer before the next key.
+
+[`instant_query`](query-reference.md#instant-query) does this in one request per
+key. It needs no index of its own: it searches the text fields that are there. This
+page builds a film search with it, from the fields to the code in the browser. How
+misspelled words are found has a page of its own, [Typo tolerance](typo-tolerance.md).
+
+## Try it
+
+Index a few films:
+
+```http
+POST /collections/films/_update
+
+{
+  "docs": [
+    {"id":"1","title_name":"Blade Runner","cast_names":["Harrison Ford","Rutger Hauer","Sean Young"],"genre_ss":["sci-fi","thriller"],"year_i":1982,"votes_i":850000},
+    {"id":"2","title_name":"Blade Runner 2049","cast_names":["Ryan Gosling","Harrison Ford","Ana de Armas"],"genre_ss":["sci-fi","drama"],"year_i":2017,"votes_i":700000},
+    {"id":"3","title_name":"Blade: Trinity","cast_names":["Wesley Snipes","Ryan Reynolds"],"genre_ss":["action","horror"],"year_i":2004,"votes_i":200000},
+    {"id":"4","title_name":"The Runner","cast_names":["Nicolas Cage"],"genre_ss":["drama"],"year_i":2015,"votes_i":4000},
+    {"id":"5","title_name":"Run Lola Run","cast_names":["Franka Potente"],"genre_ss":["thriller"],"year_i":1998,"votes_i":210000},
+    {"id":"6","title_name":"The Fugitive","cast_names":["Harrison Ford","Tommy Lee Jones"],"genre_ss":["action","thriller"],"year_i":1993,"votes_i":330000},
+    {"id":"7","title_name":"When Harry Met Sally","cast_names":["Billy Crystal","Meg Ryan"],"genre_ss":["comedy","romance"],"year_i":1989,"votes_i":250000},
+    {"id":"8","title_name":"Harry Brown","cast_names":["Michael Caine"],"genre_ss":["drama","thriller"],"year_i":2009,"votes_i":100000},
+    {"id":"9","title_name":"Up","cast_names":["Edward Asner"],"genre_ss":["animation"],"year_i":2009,"votes_i":1100000},
+    {"id":"10","title_name":"Upgrade","cast_names":["Logan Marshall-Green"],"genre_ss":["sci-fi","action"],"year_i":2018,"votes_i":210000}
+  ],
+  "commit": {}
+}
+```
+
+Then search for what somebody has typed so far, `blade r`:
+
+```http
+POST /collections/films/_search
+
+{
+  "query": {
+    "instant_query": {
+      "q": "blade r",
+      "fields": ["title_name","cast_names"],
+      "popularity": {"field": "votes_i","reference": 100000}
+    }
+  },
+  "limit": 3,
+  "fields": ["title_name","year_i"],
+  "highlight": {"fields": ["title_name"],"max_fragments": 0}
+}
+```
+
+```json
+{
+  "docs": [
+    {
+      "title_name": "Blade Runner",
+      "year_i": 1982,
+      "_highlight_": {
+        "title_name": [
+          "<em>Blade</em> <em>Runner</em>"
+        ]
+      }
+    },
+    {
+      "title_name": "Blade Runner 2049",
+      "year_i": 2017,
+      "_highlight_": {
+        "title_name": [
+          "<em>Blade</em> <em>Runner</em> 2049"
+        ]
+      }
+    },
+    {
+      "title_name": "Blade: Trinity",
+      "year_i": 2004,
+      "_highlight_": {
+        "title_name": [
+          "<em>Blade</em>: Trinity"
+        ]
+      }
+    }
+  ]
+}
+```
+
+`blade` is a finished word and `r` the beginning of one, as nothing follows it. This
+is how the list changes while someone types:
+
+| Typed | First results |
+|---|---|
+| `u` | *Up*, *Upgrade* |
+| `up` | *Up*, *Upgrade* |
+| `blad` | *Blade Runner*, *Blade: Trinity*, *Blade Runner 2049* |
+| `blaed run` | *Blade Runner*, *Blade Runner 2049*, *Blade: Trinity* |
+| `bladeru` | *Blade Runner*, *Blade Runner 2049*, *Blade: Trinity* |
+| `harrison f` | *The Fugitive*, *Blade Runner*, *Blade Runner 2049* |
+| `ford blade` | *Blade Runner*, *Blade Runner 2049*, *Blade: Trinity* |
+
+- The words can be in different fields: *Blade Runner* has `ford` in the cast and
+  `blade` in the title.
+- When few films have every word, others follow that lack one: *Blade: Trinity* has
+  no `ford`.
+- *Up* comes before *Upgrade* for `up`: a whole word counts more than a beginning.
+- Words count more if they stand together as typed, begin the title, or are all of it.
+- The unfinished word can match as a whole word or as a beginning. `dont` can
+  find `Don't` and `bladeru` can find `Blade Runner`.
+
+## Choose the fields
+
+**Use `_name` fields** for titles, names and brands, or `_names` if a document has
+several. They keep words as they are written, so every beginning of a word finds it.
+A `_t` field shortens words to their stems, and *Raging* becomes `rage`. Then `ragi`
+and `raging` find *Raging Bull*, but `ragin` in between loses it. Corrections suffer
+too: `shiing` finds *The Shining* only in a `_name` field. These fields also record
+where a value ends. With that, a title that is exactly what was typed can come before
+longer ones.
+
+**Put the most important field first.** Without weights the fields count 1, 1/3, 1/5
+and so on, in their order. A word counts in its best field only, so a film doesn't
+rise because a name is in the title and in the cast. Give weights,
+such as `["title_name^2","cast_names"]`, to decide yourself.
+
+**Finish only where it makes sense.** In a field with part numbers, `100` should not
+find `1000`. A field entry can say so, and can also turn off corrections:
+
+```json
+"fields": [
+  "title_name",
+  {"field": "sku_name", "prefix": false, "typos": false}
+]
+```
+
+**Add popularity** if you have a number for it, such as sales, views or votes. Few
+letters fit many documents, and among those people nearly always want a well-known
+one. `reference` is a value that counts as popular. A document with that value gets
+three times the score of one with none, and the effect grows slowly above it.
+`strength` changes how much it matters.
+
+## The box in the browser
+
+Send one request per key. Waiting for a pause in the typing only makes the page feel
+slower. Two details matter:
+
+- **Answers can arrive in the wrong order.** Never let an older one replace a newer
+  one.
+- **People go back and correct a word in the middle.** Send the position of the caret,
+  and that word is the unfinished one. Luxir counts it in Unicode code points,
+  JavaScript in UTF-16 units.
+
+```js
+const input = document.querySelector("#search");
+const list = document.querySelector("#results");
+let sent = 0, shown = 0;
+
+input.addEventListener("input", async () => {
+  const number = ++sent;
+  const caret = [...input.value.slice(0, input.selectionStart)].length;
+  const response = await fetch("/api/films?" + new URLSearchParams({q: input.value, caret}));
+  if (!response.ok || number < shown) return;
+  const result = await response.json();
+  if (number < shown) return;
+  shown = number;
+  list.replaceChildren(...result.docs.map(film => {
+    const item = document.createElement("li");
+    // Highlights are escaped, so the only tags in them are <em>.
+    if (film._highlight_?.title_name) item.innerHTML = film._highlight_.title_name[0];
+    else item.textContent = film.title_name;
+    return item;
+  }));
+});
+```
+
+`/api/films` is a route of your own server. **Do not let browsers talk to Luxir
+directly:** it has [no authentication](security.md), and who can search can also
+write. The route takes the text and the caret and adds the rest, so nobody
+outside can change the fields, the filters or the limit:
+
+```js
+app.get("/api/films", async (req, res) => {
+  const answer = await fetch("http://localhost:9400/collections/films/_search", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({
+      query: {instant_query: {
+        q: String(req.query.q ?? "").slice(0, 200),
+        caret: Math.max(0, parseInt(req.query.caret) || 0),
+        fields: ["title_name", "cast_names"],
+        popularity: {field: "votes_i", reference: 100000}
+      }},
+      limit: 8,
+      fields: ["id", "title_name", "year_i"],
+      highlight: {fields: ["title_name"], max_fragments: 0}
+    })
+  });
+  res.status(answer.status).json(await answer.json());
+});
+```
+
+What people type never makes a request fail for its syntax: an open quote, a lone
+`-` or a stray `:` is read as well as it can be. **An empty box** finds every
+document, the most popular first, so the same request fills the page before anybody
+types.
+
+Someone looking at a list that follows their typing has no use for facet counts or
+statistics that they cannot see. Leave them out of these requests, and send them with
+the one for the results page.
+
+## Fewer words than typed
+
+When few documents have every word, the list goes on with documents that lack
+one, and then two. A plain word can be missing, including the unfinished one.
+Each result still needs a scoring match. A required phrase or group can supply
+it, so `"blade runner" paperback` can show films with that phrase alone.
+
+```http
+POST /collections/films/_search
+
+{
+  "query": {
+    "instant_query": {
+      "q": "blade runner paperback edition",
+      "fields": ["title_name","cast_names"]
+    }
+  },
+  "limit": 3,
+  "fields": ["title_name"],
+  "count_limit": -1
+}
+```
+
+```json
+{
+  "found": 2,
+  "found_complete": 0,
+  "docs": [
+    {
+      "title_name": "Blade Runner"
+    },
+    {
+      "title_name": "Blade Runner 2049"
+    }
+  ]
+}
+```
+
+`found_complete` counts the documents that have all the words. If it is `0`, a page
+can say "No results for all the words. Similar:" above the list.
+It is left out if counting stopped early (`count_limit`) before it came to such a document.
+[Few results](query-reference.md#few-results) has the exact order and the settings.
+
+## Filters and facets
+
+A click on a facet belongs into [`selected`](faceting.md#easy-multi-select-with-selected),
+as on any page. For people who prefer to type, `qualifiers` gives names a meaning:
+
+```http
+POST /collections/films/_search
+
+{
+  "query": {
+    "instant_query": {
+      "q": "blade year:2017",
+      "fields": ["title_name","cast_names"],
+      "qualifiers": {
+        "year": {"fields": ["year_i"],"filter": true},
+        "actor": {"fields": ["cast_names"]}
+      }
+    }
+  },
+  "fields": ["title_name"],
+  "ops": {
+    "genres": {"field_facet": {"field": "genre_ss","selected": ["sci-fi"]}}
+  }
+}
+```
+
+```json
+{
+  "docs": [
+    {
+      "title_name": "Blade Runner 2049"
+    }
+  ],
+  "ops": {
+    "genres": {
+      "buckets": [
+        {
+          "val": "drama",
+          "count": 1
+        },
+        {
+          "val": "sci-fi",
+          "count": 1
+        }
+      ]
+    }
+  }
+}
+```
+
+While the value is still missing, as in `blade year:`, the name is left out of the
+search and the list stays. A name that is not in `qualifiers` is a word like any
+other: `terminator: dark fate` finds the film. Conditions that no user may remove,
+such as a tenant or "in stock", belong into the
+[`filter`](query-reference.md#filters-routing-and-domains) of the request, not into
+the text.
+
+## Suggest searches
+
+The same query can suggest searches instead of documents. Collect what people have
+searched for in a collection of its own, one document for each text, with a number for
+how often it was searched and found something:
+
+```json
+{"id": "blade runner", "text_name": "blade runner", "count_i": 5210}
+```
+
+Then search `text_name` with `"popularity": {"field": "count_i","reference": 1000}`
+and show the texts below the box. Add `"relax": false`, as a suggestion without one of
+the typed words helps nobody. Leave out searches that only a few people have made: they
+can contain names or other private things.
+
+## Change what it does
+
+| Wish | Setting |
+|---|---|
+| No completion, only finished words | `"prefix": false`, or in a field's entry |
+| No corrections | `"typos": false` |
+| Digits have to be right: `rtx 3080` is not `rtx 3090` | `"typos": {"no_edits": "digits"}` |
+| Every result has all the words | `"relax": false` |
+| Popularity matters less, or more | `"strength"` in `popularity`, default `2` |
+| Popularity decides alone | a [`sort`](searching.md#sorting) by that field |
+| Matches in several fields count together | `"tie": 0.3` |
+| Where the words stand does not matter | `"proximity": false` |
+| Last names count as much as first names | `"proximity": {"start": 0}` |
+| Any one of the words is enough | `"operator": "or"` |
+
+[`?explain=resolved`](http-api.md#explain-modes) shows the settings that a request
+ends up with.
+
+## Coming from Algolia, Typesense or Meilisearch
+
+Most settings have a counterpart. In Luxir all of these belong to the request, so
+trying another value needs no change to the index.
+
+| Algolia | Typesense | Meilisearch | Luxir |
+|---|---|---|---|
+| `searchableAttributes`, in order | `query_by`, `query_by_weights` | `searchableAttributes`, `attributesToSearchOn` | `fields`: their order, or weights |
+| `customRanking` | `sort_by` after `_text_match` | a rule such as `votes:desc` | `popularity`; or [`rescore`](query-reference.md#rescore) for a formula |
+| `typoTolerance` | `num_typos` | `typoTolerance.enabled` | `typos` |
+| `minWordSizefor1Typo`, `minWordSizefor2Typos` | `min_len_1typo`, `min_len_2typo` | `minWordSizeForTypos` | `"typos": [4,8]` |
+| `disableTypoToleranceOnAttributes` | `num_typos`, one for each field | `disableOnAttributes` | `"typos": false` in the field's entry |
+| `disableTypoToleranceOnWords` | none | `disableOnWords` | `no_edit_words` in `typos` |
+| `allowTyposOnNumericTokens` | `enable_typos_for_numerical_tokens`, `enable_typos_for_alpha_numerical_tokens` | `disableOnNumbers` | `no_edits` in `typos` |
+| `queryType` | `prefix` | `prefixSearch` | `prefix` |
+| `minProximity`, the `proximity` criterion | part of `_text_match`, `prioritize_token_position` | the `proximity` rule, `proximityPrecision` | [`proximity`](query-reference.md#words-close-together) |
+| `removeWordsIfNoResults` | `drop_tokens_threshold` | `matchingStrategy` | `relax` |
+| `facets`, `facetFilters` | `facet_by`, `filter_by` | `facets`, `filter` | `field_facet` with `selected` |
+| `attributesToHighlight` | `highlight_fields` | `attributesToHighlight` | `highlight` |
+
+The main difference is the ranking. Algolia and Meilisearch compare results by one
+criterion after the other, such as the number of typos, and the next one only decides
+between results that are equal so far. Typesense makes one number of the text
+criteria and compares your own fields after it. Luxir has one score for everything:
+correcting a word that exists lowers it to a fifth, and popularity multiplies it. So a famous film
+with one corrected letter can come before an unknown one that has the word as typed.
+To let a number of your own decide only between results that match about equally well,
+sort by a rounded score first:
+
+```json
+"sort": [{"expr": "floor(log(score) * 4)", "dir": "desc"}, "votes_i desc"]
+```
+
+Synonyms at search time, results pinned to a position and rules that react to certain
+texts are not available yet.

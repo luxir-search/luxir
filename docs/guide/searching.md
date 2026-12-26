@@ -647,6 +647,7 @@ clauses, filters, fusion sources, or another query wrapper.
 | Constant score | `{"constant_score":{"query":...,"score":1.0}}` | Replaces child scores without changing its match set. |
 | Boost | `{"boost":{"query":...,"boost":2.0}}` | Multiplies child scores. A numeric `boost` sibling is input sugar. |
 | Simple query | `{"simple_query":{"q":"dune | messiah","fields":["title_t"]}}` | Never-failing syntax for raw search-box input. |
+| Instant query | `{"instant_query":{"q":"blaed runer","fields":["title_t","cast_t"]}}` | The same syntax for results while someone types: needs every word, and tolerates typos. See [Instant query](query-reference.md#instant-query). |
 | Multi-match | `{"multi_match":{"text":"dune","fields":["title_t^2","description_t"]}}` | `combined` (default) uses BM25F within TEXT analyzer groups; non-TEXT matches form singleton groups. `per_field` weights each match or phrase score. `tie` defaults to `1` (sum); field patterns expand to at most `64` physical targets. |
 | Disjunction max | `{"dis_max":{"queries":[{"match":{"title_t":"dune"}},{"match":{"description_t":"dune"}}],"tie":0.3}}` | Best matching query score plus `tie` times the other scores. Default `tie: 0` keeps the best; `tie: 1` is a boolean disjunction. Duplicates contribute separately. |
 | Expression | `"title_t:dune AND year_i:>=1965"` | Strict developer syntax with exact parse errors and safe `$vars`. |
@@ -662,7 +663,8 @@ produces several terms. Boolean `optional` clauses rank but do not constrain a
 query that already has `required` or `filter` clauses unless `min_match` is set.
 
 There are two syntaxes for text queries. Text a person typed goes through
-[`simple_query`](query-reference.md#simple-query), which never fails to
+[`simple_query`](query-reference.md#simple-query) or
+[`instant_query`](query-reference.md#instant-query), which never fail to
 parse. Text your application authored uses the strict
 [query language](query-language.md), which reports parse errors with a byte
 offset; its `$vars` are substituted as values rather than syntax, so user
@@ -1427,7 +1429,8 @@ POST /collections/books/_search?format=docs
 
 Each line is one bare document. If a count was requested or warnings are present, a
 leading `_header_` record carries them. Multi-operation document streams use
-header markers to name the following operation. The output pipes directly into
+header markers to name the following operation, the first of which carries its
+count and warnings. The output pipes directly into
 the [NDJSON update endpoint](indexing.md#unbounded-ndjson-ingest), which
 recognizes and skips header lines.
 

@@ -1349,7 +1349,7 @@ Two byte counts measure different things and will disagree:
 
 `service` counters are process-wide and reset on restart. Each activity
 (`operations` per transport, `search`, `index_batches`, `flush`, `commit`,
-`merge_publish`, `delete_pass`, `merge`, `vector_build`, `reader_refresh`, `reader_wait`) reports `in_flight`, completions by outcome
+`merge_publish`, `delete_pass`, `merge`, `vector_build`, `fuzzy_table_build`, `reader_refresh`, `reader_wait`) reports `in_flight`, completions by outcome
 (`ok`, `error`, `cancelled`) and a `duration` histogram. `search_execution`,
 `search_queue_wait` and `update_wait` are histograms alone. Histogram `counts` are
 cumulative, aligned with `service.request_duration_bounds` (requests, search
@@ -1547,7 +1547,7 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_http_timeouts_total` | HTTP connections closed waiting on the client, by `kind`: `header` (a new connection's first bytes or a request's headers), `body`, `idle` (between keep-alive requests). |
 | `luxir_http_buffered_body_bytes`, `luxir_http_buffered_body_rejections_total` | Bytes reserved by buffered HTTP request bodies, and requests refused with 503 at `--server.http.max-buffered-body-bytes`. |
 | `luxir_control_threads`, `luxir_control_busy`, `luxir_control_queued`, `luxir_control_tasks_total` | Control executor thread count, tasks running, tasks queued, and tasks completed. |
-| `luxir_background_total`, `luxir_background_in_flight`, `luxir_background_duration_seconds` | Flush, commit, merge-publish, delete-pass, merge, vector-build, reader-refresh (reader opens, normally on the publishing thread) and reader-wait (searches waiting for another thread's reader open) stages by `kind`. `commit` counts whole commits (client, deferred, and merge-triggered) once each; publishing a merged layout, including a forced merge's, counts as `merge_publish`. Commit, merge-publish and delete-pass share one serial stage per collection. |
+| `luxir_background_total`, `luxir_background_in_flight`, `luxir_background_duration_seconds` | Flush, commit, merge-publish, delete-pass, merge, vector-build, fuzzy-table-build ([tables for fuzzy queries](#tables-for-fuzzy-queries); refused ones count as cancelled), reader-refresh (reader opens, normally on the publishing thread) and reader-wait (searches waiting for another thread's reader open) stages by `kind`. `commit` counts whole commits (client, deferred, and merge-triggered) once each; publishing a merged layout, including a forced merge's, counts as `merge_publish`. Commit, merge-publish and delete-pass share one serial stage per collection. |
 | `luxir_node_memory_budget_bytes`, `luxir_search_request_memory_limit_bytes` | Configured managed-memory budget and tracked per-search ceiling. Neither is a process RSS limit. |
 | `luxir_search_node_request_memory_bytes`, `luxir_search_node_request_memory_limit_bytes` | Query memory tracked across all running searches, and its node-wide ceiling (zero is unlimited). |
 | `luxir_memory_pressure_state`, `luxir_memory_pressure_used_bytes`, `luxir_memory_pressure_limit_bytes`, `luxir_memory_pressure_threshold_ratio`, `luxir_memory_pressure_transitions_total` | Memory pressure admission: the current `state` (1 for normal, soft or hard), the measure and its limit, the thresholds by `level`, and state changes. See [Memory pressure admission](#memory-pressure-admission). |
@@ -1555,9 +1555,16 @@ and shares the search's final-response endpoint with `took_us`.
 | `luxir_index_ram_*_bytes` | Indexing reservations, budget, draining reservations, pending merge demand, and retained delete packets (part of the reservations, never freed by a flush). The budget is soft; pending demand is capped at that budget when limited. |
 | `luxir_storage_ram_bytes`, `luxir_storage_ram_limit_bytes` | RAM storage consumption and its cap, separate from filesystem usage. |
 | `luxir_field_metadata_objects`, `luxir_field_metadata_bytes` | Cached field metadata by `part` (directory, page, entry, opened_page, opened_entry, name, live_view). The `live_view` count includes materialized child live-doc views and cached vector rank-liveness views. A dense single-valued rank view borrows the live-doc words and contributes only its metadata to the byte count. |
+| `luxir_fuzzy_tables`, `luxir_fuzzy_tables_bytes`, `luxir_fuzzy_tables_max_bytes` | [Tables for fuzzy queries](#tables-for-fuzzy-queries): how many, their memory including builds under way, and its limit (absent when unlimited). |
+| `luxir_fuzzy_tables_refusals_total`, `luxir_fuzzy_tables_evictions_total` | Builds refused for want of room, and tables evicted for others. `luxir_background_*` has the builds, as `fuzzy_table_build`. |
+| `luxir_fuzzy_tables_lookups_total` | Searches of one segment's terms for similar ones, by whether a `table` was there (`yes`, `no`). |
+| `luxir_word_rows`, `luxir_word_rows_bytes`, `luxir_word_rows_max_bytes` | Positional row tables, charged memory including builds, and the budget. |
+| `luxir_word_rows_ready_bytes`, `luxir_word_rows_peak_bytes` | Memory in completed row tables and peak charged memory. |
+| `luxir_word_rows_refusals_total`, `luxir_word_rows_evictions_total`, `luxir_word_rows_lookups_total` | Build refusals, evictions, and lookups by table availability. |
 | `luxir_allocator_bytes`, `luxir_allocator_arena_*_bytes` | Jemalloc allocated, active, resident, mapped, retained, dirty, and metadata memory, plus indexing/big-buffer arenas. Resident is an allocator estimate, not process RSS. Absent without jemalloc; check `luxir_allocator_stats_available`. |
 | `luxir_scrub_*_total`, `luxir_scrub_last_pass_end_timestamp_seconds` | Checksum scrub passes, files, read bytes, mismatches, and other check errors, and when the last pass ended. Present only while scrubbing is enabled; the timestamp is absent before the first pass. |
 | `luxir_multiterm_expansion_refills_total` | Process-wide multi-term expansion refills. |
+| `luxir_uncorrected_words_total` | Process-wide times that the corrections or completions of a typed word were given up because the search reached one of the [expansion limits](query-reference.md#expansion-limits). Without completions, the word at the caret is searched as finished. `simple_query` also reports it as a warning; `instant_query` does not. |
 | `luxir_build_info`, `luxir_node_read_only` | Build version, CPU target, source commit, and the FAISS SIMD level and BLAS core selected at startup; read-only configuration. |
 | `luxir_stats_duration_seconds` | Time gathering the response, excluding serialization. |
 
@@ -2162,7 +2169,8 @@ Search has its own limits:
 ```
 
 - `search.request-memory-max-bytes` is a per-request breaker for query memory
-  such as facet aggregate state and prefix top-term selection; `0` (the default) is unlimited.
+  such as facet aggregate state, prefix top-term selection and the set of docs
+  a prefix, pattern or string range matches; `0` (the default) is unlimited.
 - `search.read-ahead-max-bytes` caps the bytes one request may declare for
   read-ahead (advisory reads) across all its rounds; the default is 256 MiB and
   `0` is unlimited. Once the cap is reached the request stops declaring and
@@ -2174,6 +2182,14 @@ Search has its own limits:
   with the retryable `node_request_memory_exceeded` (HTTP `429` with
   `Retry-After`). It defaults to half of `--max-ram-mb`, the share indexing
   leaves, and is unlimited when that is; `0` is unlimited.
+- `search.fuzzy-tables-max-bytes` bounds the memory of the tables that make
+  fuzzy queries fast. It defaults to a sixteenth of `--max-ram-mb`, and is
+  unlimited when that is; `0` builds no tables. See
+  [Tables for fuzzy queries](#tables-for-fuzzy-queries).
+- `search.word-rows-max-bytes` bounds memory for positional word rows, including
+  builds and tables pinned by older readers. It defaults to a sixteenth of
+  `--max-ram-mb`, or 256 MiB when the node has no RAM limit. Set it to `0`
+  to disable builds. Scoring can read positions from postings on a cache miss.
 - `search.max-op-depth` bounds how deeply operations may nest in one request.
 - Multi-term expansion limits are operator opt-ins, all off by default (`0`).
   With limits off, broad patterns on high-cardinality fields simply run. Operators
@@ -2194,8 +2210,8 @@ Search has its own limits:
     Finite languages are exempt. It never consults the index or cache. Default `0`
     disables the rule.
 
-  For a search box, use the minimum prefix length: `simple_query` searches a
-  shorter prefix as a word, and the request does not fail. The other three also
+  For a search box, use the minimum prefix length: `simple_query` and
+  `instant_query` search a shorter prefix as a word, and the request does not fail. The other three also
   hold for what a user types, and fail the request: a typed prefix such as `r*`
   can exceed any of them, and a fuzzy word such as `roc~` the one on examined terms.
 - `multi_match` field lists containing patterns may resolve to at most `64`
@@ -2251,6 +2267,13 @@ Search has its own limits:
   the set its filter spelling would use, under the same timed rule; a term or
   phrase that is constant only because the request asked for no scores does
   not.
+  A prefix, wildcard, regexp or string range clause uses the set of its filter
+  spelling whatever part it plays: scored, optional, or the whole query. When a
+  request gathers all the lists of such a clause, the set is offered to the
+  cache as a byproduct. A clause that reads some lists through cursors charges
+  the time before that, for the dictionary and the short lists, and gathers the
+  rest once the charges cover its price. These clauses are remembered apart from
+  filters, so typed prefixes do not make the cache forget a filter it saw once.
   `build_us` counts claimed production, including rejected publications and
   excluding byproducts. `estimated_saved_us` sums credits; assumed and observed
   credits are estimates of savings. `unrepaid_evictions` counts capacity
@@ -2294,6 +2317,44 @@ Search has its own limits:
   selected. The setting is kept when a collection is replaced (for example by
   a follower's re-download), dropped when the collection is deleted, and not
   persisted: a restart returns to `query-cache-bytes`.
+
+## Tables for fuzzy queries
+
+To find the terms within some edits of a word, a fuzzy query or a `match` with
+`fuzziness` walks the field's term dictionary in each segment, or the part of it
+whose terms begin with the same `prefix_length` characters. The server keeps
+tables of how a field's terms begin, and with one it goes to the few places
+where similar terms can be. That is many times faster with `prefix_length` 0,
+where they can begin with any character, and several times with the default
+of 1. The gain gets smaller with each character more, and above 3 tables are not
+used. They change how long a search takes, and not what it finds or its scores,
+except that one near a limit on the
+[terms examined](query-reference.md#expansion-limits) may pass or fail with a
+table where it would not without.
+
+There is nothing to turn on. Tables are only in memory. The server builds those
+of a field in the background once enough requests searched it within some
+minutes: two with two edits and `prefix_length` 0, or about 15 with one edit, and
+more behind a prefix. From then on new segments get theirs after a refresh or a
+merge. A collection that is idle keeps its tables. Those of a field go with
+the first commit after an hour in which it was not searched. No search waits for
+a build. Fewer than 256 terms, in a dictionary or behind a prefix, need no table.
+Other requests are not affected.
+
+A table of words takes one to two bytes for each distinct term of a dictionary
+with many millions of them, and three to four for one with some ten or hundred
+thousand. For small dictionaries, and for short words in scripts with many
+characters, it can be ten. Terms that begin alike take much less. A build needs
+no more memory than its table. `search.fuzzy-tables-max-bytes` bounds both
+together. When a new table finds no room, others are evicted for it if all of
+them together lately saved clearly less time than it would have. If not, it is
+refused and searches go on walking until it fits or the field is searched more
+than others.
+
+`memory.fuzzy_tables` in `GET /_stats` has the tables, their bytes, refusals and
+evictions, and how many lookups had a table. `service.fuzzy_table_build` has the
+builds. Many lookups without a table, together with refusals or evictions, mean
+that the limit is too low.
 
 ## Time-zone data
 

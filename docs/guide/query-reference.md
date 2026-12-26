@@ -503,8 +503,14 @@ When a configured limit is exceeded, the request fails with
 `RESOURCE_EXHAUSTED`, naming the query and limit, never a truncated match set.
 A request cannot raise or disable an operator limit. The outcome depends only
 on the request's total, not timing, though work can run slightly past a limit
-before the request stops. A filter served from cache scans nothing and counts
-nothing.
+before the request stops. A clause whose set is already in the query cache,
+filter or not, scans nothing and counts nothing: a request that exceeded a limit
+can pass once the set is there. In a segment that has a
+[table](operations.md#tables-for-fuzzy-queries) for the field, a fuzzy query is
+charged for its time, as the number of terms it would examine in that time
+without one. As a rule that is far fewer, but it can be a few times as many where
+terms often begin alike. So the outcome of a query near the terms-examined limit
+can also change when a table is built.
 
 | Error code | Cause |
 |---|---|
@@ -680,6 +686,7 @@ applies when the rescore is a non-scoring filter. In the expression form:
 | `min_match` | Minimum top-level optional clauses when the parsed shape can apply it. |
 | `qualifiers` | The [names that can be typed as `name:value`](#qualifiers). None by default, so `title_t:dune` is text; `["*"]` allows every queryable field. |
 | `analyzer` | Optional [registered analyzer name](#query-time-analyzer) for term and phrase clauses on text fields. Other fields and prefix and fuzzy clauses are unaffected. |
+| `typos` | `true` also finds [other spellings](#typos) of plain words. Off by default. |
 
 What can be typed:
 
@@ -840,6 +847,241 @@ filters of those that end in `_s`.
   and two of them must not differ only in that. It must not be empty, start with
   `+`, `-` or `|`, or contain a space, `*`, `:`, `"`, `(`, `)` or `\`. Its fields
   are checked with the request, whether the input uses it or not.
+
+### Typos
+
+With `"typos": true`, plain words also find words that are spelled a little
+differently in the index. [Typo tolerance](typo-tolerance.md) shows it with examples,
+and which fields to use.
+
+| Typed | Also finds | Share of the score |
+|---|---|---|
+| `wi-fi` | `wifi`, `wi fi` | 1 |
+| `c.e. brock` | `c. e. brock`, `c-e brock`, `ce brock` | 1 |
+| `wifi`, `wi fi` | each other, and `wi-fi` | 1/2 |
+| `20000`, `20 000`, `20,000` | each other | 1/2 |
+| `blade` | `blaze` | 1/5 |
+
+Commas group thousands when the first group has one to three digits and each
+later group has exactly three. This also recognizes multiple commas in
+`1,000,000`. Forms such as `3,5`, `1,2,3`, and `1234,567` keep their commas.
+
+Where every word is needed, the most different one decides the share for all of
+them.
+
+The table is for words that some document has as they are typed. The corrections of
+a word that is in no document count in full: if `blaed` is nowhere, `blade` has the
+full score. Each edit more than the nearest correction has leaves a quarter. If such
+a word is split in two, the pair counts a half, or in full
+
+- if it is in more documents than every word one edit away. It is then the nearest
+  spelling, with no edit at all.
+- if the two words are together at least ten times as often as chance would have
+  it.
+
+The parts of a number, as in `20 000` for `20000`, always count a half.
+
+Up to 64 corrections of a word are used, the closest and most frequent ones.
+[`?explain=resolved`](http-api.md#explain-modes) says when there were more.
+
+A word of 5 letters or more may have one edit, and one of 9 letters or more two:
+a letter added, left out or changed, or two neighbors swapped. From 4 and 7
+letters on, that also holds for a word that is at least 10 times as frequent as
+the typed one. Set your own lengths as `[4,8]` or `"4,8"`, short for
+`{"lengths":[4,8]}`; `[4]` never allows two edits.
+
+Both `simple_query` and `instant_query` accept these protections in the
+`typos` object, alongside `lengths`:
+
+- By default, digits can change like letters. With `"no_edits":"digits"`,
+  a correction can add or remove letters, but every digit must survive
+  unchanged. An edit cannot add or remove a digit, replace one, or swap one
+  with its neighbor. With two edits available, moving a letter by deleting
+  and reinserting it is allowed if the digits themselves stay untouched.
+  For example, `rxt3080` can still find `rtx3080`.
+- With `"no_edits":"digit_words"`, a typed word containing any digit gets
+  no corrected spellings. Use this for product codes whose letters matter
+  too. Use `digits` to prevent adding a digit to a word typed with only letters.
+- With `"no_edit_words":["Nike"]`, each word produced by the field's query
+  analyzer is protected. In a field that lowercases text, this protects
+  `nike`. The match is on the analyzed word, so a shorter typed beginning
+  such as `nik` does not yet match that list entry.
+
+Digits include all Unicode decimal digits that the analyzer leaves, including
+ASCII and Arabic-Indic digits. An analyzer that folds a digit uses the
+resulting indexed form. The same protections apply
+to the unfinished word at the caret. The suffix of a completion can include
+digits, even when the beginning needed an allowed edit. Splits, joins, and changes to
+spacing marks remain available.
+
+An absent word gets a free correction only if an allowed spelling exists.
+A protected word with no exact, spacing, or completion match still has its
+place in the query. If every word is required there is no hit. A step that
+allows that place to be missing treats it like any other missing word.
+
+Quoted text, excluded words, filters, words with `*` or `~`, and values of string
+and id fields are matched as typed. Other spellings are looked up among the
+indexed terms, so this works best in text fields without stemming. A list of
+fields with a text field in it cannot mix [nested paths](nested.md) then.
+
+If a [plugin](../dev/plugins.md) analyzes a field into overlapping tokens, such as
+n-grams or synonyms, a word with such tokens is matched as typed in all of
+`fields`. Search that field with a query of its own where typos matter.
+
+A field entry in either query can set its own `typos`. When omitted, the
+field uses the query's settings. The field setting replaces those settings
+as a group. Use `false` to prevent corrections in that field and keep the
+query's spacing changes and completions. A word gets a free correction only
+when it has no as-typed match in any searched field, including fields that
+offer no corrections.
+
+### Words close together
+
+`proximity` gives extra credit when a hit has all the words in a run and they
+occur close together in one field and one value. For example, `star wars` can
+rank a title with those words together ahead of one with the same words far
+apart. It never changes which documents are found. Quotes and alternatives
+separated by `|` are separate clauses. In a simple query without typos, the
+bonus uses words as typed after analysis.
+An exact join across a space or an exact split counts as one piece for proximity,
+including the start and whole-value bonuses.
+
+It is on in `instant_query` and off in `simple_query`. Set `true` or `false`, or
+options in an object:
+
+- `weight` multiplies the bonus. It defaults to 1 and must be finite and
+  nonnegative. A weight of 0 turns the bonus off.
+- `start` and `whole` reward matching from the start of a value and matching
+  the whole value. Each defaults to 0.25 where the field has value ends.
+  Use `"start": 0` for person names if the start of the value should get no
+  extra credit. The whole-value bonus can still apply.
+- In a `fields` entry, use `"proximity": false` to give that field no bonus.
+  A field object can override `start` and `whole`, set `factor` to change how
+  much the field counts, or set `completions` to control credit for a begun word.
+  The factor normally favors shorter fields. Completion credit normally
+  follows the field's `endpos` setting. This setting leaves ordinary
+  completion matches available.
+
+Proximity needs indexed word positions. The start and whole-value shares need
+value ends (`endpos`). Setting a share on the query applies it wherever ends
+are available. Setting one on a particular field requires that field to have
+complete ends. Shares and the field factor must be between 0 and 1.
+
+## Instant query
+
+`instant_query` is for a search box that shows results while someone types. It
+reads the syntax of [`simple_query`](#simple-query), with defaults that suit most
+boxes as they are. [Instant search](instant-search.md) builds a page with it.
+
+```json
+{
+  "instant_query": {
+    "q": "blaed runer",
+    "fields": ["title_t","cast_t","description_t"],
+    "popularity": {"field": "votes_i","reference": 100000}
+  }
+}
+```
+
+| | `simple_query` | `instant_query` |
+|---|---|---|
+| Words needed | any | all, each in any of the fields; fewer if a list has [few results](#few-results) |
+| [Typos](#typos) | off | on |
+| Score of a word | the sum over the fields | its best field |
+| Credit for [words close together](#words-close-together) | off | on |
+| Fields without weights | count the same | count 1, 1/3, 1/5 and so on, in their order |
+| `"` that is not closed | is ignored | begins a phrase that goes to the end |
+| `-` before a digit, or at the very beginning | excludes | is part of the word: `-10an fitting` |
+| Nothing to search for, such as `""` or `&` | finds nothing | finds every document, with score `1` |
+| Only filters and exclusions | score `0` | score `1`, so `popularity` orders them |
+| A name in `qualifiers` without a value at the end, such as `shoes brand:` | is text | is left out, as the value is still to come |
+| Syntax that cannot apply | is text, with a warning | is text |
+
+At the very beginning, `-` still excludes what only a syntax can mean: a quote, a
+group, a word with `*` or `~`, or `name:` with a name that `qualifiers` has.
+
+| Field | Meaning |
+|---|---|
+| `q` | Raw user input. |
+| `fields` | As in `simple_query`, but without weights the order says which field counts more: `["title_t","cast_t","description_t"]` is `title_t^1`, `cast_t^0.33`, `description_t^0.2`. Put the most important field first, usually the title. As soon as one field has a weight, those without one count `1`: `["title_t","cast_t^2"]` is `title_t^1`, `cast_t^2`. [`?explain=resolved`](http-api.md#explain-modes) shows the weights. |
+| `qualifiers`, `analyzer` | As in `simple_query`. The weights of a qualifier's `fields` follow the rule for `fields` here. |
+| `operator` | `and` (default) or `or`. |
+| `prefix` | `true` by default. With `false` every word is finished. A field entry such as `{"field":"sku_t","prefix":false}` makes the word at the caret finished in that field. If several entries name the same field, an explicit `false` wins. |
+| `caret` | An offset in Unicode code points from the start of `q`. Unset or past the end uses the end. Negative offsets are an error. With `prefix:false` the caret has no effect. |
+| `typos` | `true` (default), `false`, or [length and protection settings](#typos). With `false` no word is replaced, but `wi-fi` still finds `wifi` and `wi fi`. |
+| `relax` | What a list with [few results](#few-results) does: `true`, `false`, or `{"below": 20,"missing": 2}`. |
+| `tie` | Adds this share of the scores of the other fields to the best one. In `[0, 1]`, default `0`. |
+| `proximity` | `true` (default), `false`, or [settings](#words-close-together) of the credit for words that stand together. |
+| `popularity` | Raises popular documents: `field` is a number with a column, `reference` a value that counts as popular, and `strength` (default `2`) how much that raises a score: a document with the reference value has `1 + strength` times the score of one with none. The effect grows with the logarithm of the value. It multiplies the score of this query only, not of what stands beside it. A list is accepted as well, but with only one entry for now. |
+
+What is typed never adds a warning, and fails the request only where it does so
+in `simple_query`, by the operator's [expansion limits](#expansion-limits). Wrong
+settings fail it.
+
+Inside or directly after a word, the caret makes that whole word unfinished, so
+`ultra` finds `ultrasonic`. Behind a space or a closing quote or parenthesis there
+is no unfinished word. A word after the caret is finished. Filter qualifiers
+match exact values. Given `typos.lengths` apply as written to the word at the
+caret too. With default lengths a corrected beginning needs one more letter
+than a whole-word correction. The word at the caret also gets the usual
+whole-word corrections, splits and marks. Marks are matched exactly, as in
+`dont` finding `Don't`. A split can complete its second half when that half
+has at least two typed letters, as in `bladeru` finding `Blade Runner`. When the
+unfinished word already matches, such a split is offered from the second step.
+
+A split must match at least as many documents as the word or its completions.
+If nothing starts the way someone typed, corrected whole words and corrected
+beginnings count in full alike, under the rules for [words in no document](#typos).
+The rule for splits there also holds while the second half is unfinished.
+Typing a space finishes the word, which can change what is found.
+At the caret, whatever stands for the whole word gets a tenth extra: the word itself,
+a corrected word, `Don't` for `dont`, `wifi` for `wi fi`, or a finished split. For
+completions, the exact word among them included, the length of the field has half its
+usual effect on the score. Neither holds in an open quote of two or more words.
+
+If a quote is still open and the caret is at the end of its last word,
+the phrase completes that word. `"blade run` finds `blade runner` with the
+words in order and adjacent. `"blade ` is the phrase of the finished words
+typed so far. A closed quote always matches as a regular phrase.
+
+Prefer `simple_query` where people know the syntax and expect it to do exactly
+what it says, where a page shows warnings about it, where any of the words is
+enough and `min_match` sets how many, or where the fields are stemmed and other
+spellings would not help.
+
+### Few results
+
+A list first has the documents with all the words: as they are typed, with other
+spaces and marks, and corrected only if no document has the word. While it has
+fewer than `below` results (default `20`), it goes on:
+
+1. with every correction, and with the documents that lack one of the words,
+2. then with those that lack two.
+
+The threshold counts results before applying facet selections and any list
+filters a facet excludes from its counts. The list also goes on if those
+selections and filters leave it empty.
+
+`missing` is how many words a document may lack at most, `0` to `2` (the
+default). With `0` the list only gets more corrections. Documents that lack a
+word rank by score behind the last result from the first step.
+When returned, `found_complete` counts the results that have all the words, so a
+page can tell readers when the list includes partial matches.
+
+At least one scoring match stays. A required phrase, group, `+` word, scoring
+qualifier or alternative can supply it, even with `"typos": false`. A filter,
+exclusion, match-all, field existence check or optional clause cannot. Plain
+words, including the unfinished one, can be missing, while words required by
+syntax stay required. With `"operator": "or"` only corrections are added.
+
+With `"relax": false` the list stays with what it has first.
+
+`relax` is for the query of a list at the root of the request, or one in the
+`required` clauses of that query. Everywhere else, as in a filter, an
+`instant_query` allows every correction at once and needs all the words, and
+`relax` can only be `false` there. If a list requires two of them, neither goes
+on, unless the other one has `"relax": false`.
+[`?explain=resolved`](http-api.md#explain-modes) says so.
 
 ## Multi-match
 

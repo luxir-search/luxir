@@ -246,6 +246,10 @@ POST /collections/books/_search
 }
 ```
 
+For results that appear while someone types, use `instant_query` with the same
+syntax: see [Instant search](instant-search.md). It finds misspelled words too, and so
+does `simple_query` if asked: see [Typo tolerance](typo-tolerance.md).
+
 ### The query language
 
 When you're the one writing the query, a bare string anywhere a query object

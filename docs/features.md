@@ -299,6 +299,14 @@ Anywhere a query goes, it can be a structured object or an expression string.
   allow `name:value` terms: listed fields, patterns such as `*_attr`, or names of
   your own such as `year:1965`, which can search several fields or filter without
   scoring.
+- [Typo tolerance](guide/typo-tolerance.md) in `simple_query`: misspelled words
+  (`blaed runer`), and words that are split or joined differently (`wifi`, `wi-fi`,
+  `wi fi`), ranked behind what was typed. Word lengths, digits that must not
+  change and words to leave alone are configurable, for each field too.
+- [Instant search](guide/instant-search.md) with `instant_query`: the same syntax for
+  results while someone types. Completes the word at the caret, tolerates typos in it
+  too, needs all words, each in its best field, multiplies in a popularity field, and
+  goes on with documents that lack a word if a list has few results.
 - `expr`, the [query language](guide/query-language.md) for developers: a
   bare string anywhere the JSON API takes a query. Fielded terms and phrases,
   AND/OR/NOT with real precedence, `+`/`-`, ranges (`year_i:[1960 TO 1970}`)
