@@ -51,14 +51,18 @@ TermFreqStats scan(IndexReader::Segment& segment, const DecodedFieldRecord& fiel
   return total;
 }
 
+double estimateUnion(int64_t sum, int64_t largest, int64_t docsWithField) {
+  double exponent = -(double)(sum - largest) / (double)docsWithField;
+  // Keep the multiplication rounded in binary64 before subtracting.
+  volatile double adjustment = (double)(docsWithField - largest) * std::expm1(exponent);
+  return std::round((double)largest - adjustment);
+}
+
 } // namespace
 
 int64_t PrefixFieldStats::estimate() const {
   if (lower == upper) return lower;
-  double exponent = -(double)(sum - largest) / (double)docsWithField;
-  // Keep the multiplication rounded in binary64 before subtracting.
-  volatile double adjustment = (double)(docsWithField - largest) * std::expm1(exponent);
-  double rounded = std::round((double)largest - adjustment);
+  double rounded = estimateUnion(sum, largest, docsWithField);
   if (rounded <= (double)lower) return lower;
   if (rounded >= (double)upper) return upper;
   return (int64_t)rounded;
@@ -195,6 +199,20 @@ const PrefixFieldStats& PrefixFrequency::statistics() const {
   return admittedUse().prefixStats->field;
 }
 
+int64_t PrefixFrequency::estimate() const {
+  const auto& stats = statistics();
+  if (stats.sum == 0 || query.getKind() != QueryKind::PREFIX) return stats.estimate();
+  auto frequent = context.topReader.findFrequentWords(query.getField());
+  if (!frequent) return stats.estimate();
+  const auto prefix = static_cast<const PrefixQuery&>(query).getPrefix();
+  auto term = std::ranges::lower_bound(frequent->words, prefix, {}, &IndexReader::FrequentWords::Word::term);
+  int64_t largest = (stats.docsWithField - 1) / 50 + 1;
+  for (; term != frequent->words.end() && term->term.starts_with(prefix); ++term) {
+    largest = std::max(largest, term->df);
+  }
+  return (int64_t)estimateUnion(stats.sum, std::min(stats.sum, largest), stats.docsWithField);
+}
+
 std::span<const PrefixUseStats::Segment> PrefixFrequency::segments() const {
   return admittedUse().prefixStats->segments;
 }
@@ -207,6 +225,42 @@ Query::Weight* PrefixFrequency::createWeight(int32_t flags, float multiplier) co
   auto* previous = std::exchange(context.limits.multiTermBudget, &replay);
   auto restore = scope_guard([&] { context.limits.multiTermBudget = previous; });
   return query.createWeight(context, flags, multiplier);
+}
+
+bool PrefixFrequency::hasLiveMatch(std::span<const PrefixFrequency> fields) {
+  for (const auto& field : fields) {
+    auto& stats = *field.admittedUse().prefixStats;
+    if (stats.live == 1) return true;
+    if (stats.live == 0) continue;
+    auto segments = field.context.topReader.segments();
+    for (const auto& segment : segments) {
+      const auto& leaf = stats.segments[(size_t)segment.ord];
+      if (leaf.upper() > 0 && leaf.lower() > segment.numDeletes()) {
+        stats.live = 1;
+        return true;
+      }
+    }
+    Query::Weight* weight = nullptr;
+    for (auto& segment : segments) {
+      if (stats.segments[(size_t)segment.ord].upper() == 0 || segment.numLive() == 0) continue;
+      if (!weight) weight = field.createWeight(0);
+      MemPool scratch;
+      auto release = scope_guard([&] { weight->releaseSegmentState(segment); });
+      auto* scorer = weight->createScorer(scratch, segment);
+      if (!scorer) continue;
+      const auto* live = segment.liveDocSet();
+      int32_t examined = 0;
+      for (int32_t doc; (doc = scorer->next()) != PostingsReader::END;) {
+        if (!live || live->get(doc)) {
+          stats.live = 1;
+          return true;
+        }
+        if ((++examined & 4095) == 0) pollReadRequest();
+      }
+    }
+    stats.live = 0;
+  }
+  return false;
 }
 
 bool PrefixFrequency::atMost(std::span<const PrefixFrequency> fields, int64_t threshold) {

@@ -7,8 +7,8 @@ struct ProximityPlan {
   struct Field {
     const IndexReader::FrequentWords* frequent = nullptr;
     float factor = 0.0f;
-    float start = 0.0f;
-    float whole = 0.0f;
+    closeness::RunShares shares;
+    float wholeShare = 0.0f;  // Uncombined setting for explain.
     bool ends = false;
     // Begun occurrences follow the schema so rewriting segments does not
     // change their eligibility. Complete coverage separately enables shares.
@@ -61,8 +61,8 @@ struct ProximityPlan {
         values = frequent->valueCount;
         result.frequent = frequent.get();
         result.ends = true;
-        result.start = settings.start.value_or(options.start.value_or(0.25f));
-        result.whole = settings.whole.value_or(options.whole.value_or(0.25f));
+        result.wholeShare = settings.whole.value_or(options.whole.value_or(0.25f));
+        result.shares = {settings.start.value_or(options.start.value_or(0.25f)), result.wholeShare};
       }
     }
     auto tokens = info.exists() ? info.stats().sumTotalTermFreq : 0;
@@ -81,7 +81,7 @@ struct ProximityPlan {
         double price = (double)a.weight * a.bm25.highestScore();
         text += a.completion ? 1.1 * price : price;
         const auto& field = plan.fields[(size_t)a.field];
-        best = std::max(best, price * (double)field.factor * (1.0 + field.start + field.whole));
+        best = std::max(best, price * (double)field.factor * (double)field.shares.multiple.whole);
       }
       positional += best;
     }
@@ -116,8 +116,6 @@ struct ProximityPlan {
   }
 
   static bool original(const TypoQuery& query, const Spellings::Edge& edge, const Spelling& spelling) {
-    if ((spelling.kind != Spelling::Kind::TYPED && spelling.kind != Spelling::Kind::COMPLETION)
-        || spelling.caretCorrection) return false;
     const auto& words = query.getTyped().words;
     const auto& layout = *query.getLayout();
     for (size_t i = 0; i < words.size(); ++i) {

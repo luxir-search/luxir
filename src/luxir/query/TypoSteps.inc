@@ -36,24 +36,31 @@ Query* TypoSteps::add(const TypedWords& typed, float tie, int32_t minMatch, bool
     assert(!chosen->typed || chosen->isFor(typed));
     choice = &chosen->next;
   }
-  bool withoutCaret = list && list->step == list->withoutCaretFrom;
+  using Caret = TypedWords::Place::Caret;
+  int32_t requested = mayLack ? relax.missing : 0;
+  int32_t n = (int32_t)typed.places.size();
+  auto caret = requested > 0 && n > 1
+      ? std::ranges::find_if(typed.places, [](const auto& place) { return place.caret != Caret::NONE; })
+      : typed.places.end();
+  bool canOmitCaret = caret != typed.places.end() && caret->caret == Caret::OPTIONAL;
+  bool withoutCaret = canOmitCaret && list && list->step == list->withoutCaretFrom;
+  int32_t missing = caret != typed.places.end() && !withoutCaret ? std::min(requested, n - 2) : requested;
   auto form = [&](int32_t step, int32_t missing) {
     TypedWords ofStep = typed;
     if (step == 0) {
       ofStep.rules.loosest = std::min(typed.rules.loosest, Reading::SPACING);
       ofStep.rules.correctAbsentCaret = typed.rules.loosest == Reading::CORRECTED;
     }
-    if (withoutCaret && mayLack) {
+    if (withoutCaret) {
       auto places = context.pool.make_span<TypedWords::Place>(typed.places.size());
       std::ranges::copy(typed.places, places.begin());
-      for (auto& place : places) {
-        if (place.caret) place.needed = false;
-      }
+      size_t at = (size_t)(caret - typed.places.begin());
+      places[at].needed = false;
+      if (n == 2) places[1 - at].needed = true;
       ofStep.places = places;
     }
     return context.pool.make<TypoQuery>(ofStep, tie, minMatch, std::min(step, missing), chosen, layout, proximity);
   };
-  int32_t missing = mayLack ? relax.missing : 0;
   auto hasNext = [&](int32_t from) {
     if (from == 0 && (typed.rules.loosest == Reading::CORRECTED || typed.rules.correctAbsentCaret)) return true;
     if (from >= missing) return false;
@@ -69,9 +76,7 @@ Query* TypoSteps::add(const TypedWords& typed, float tie, int32_t minMatch, bool
     // A step that cannot find more is left out, and so are those behind it.
     bool more = hasNext(step);
     goesOn |= more;
-    if (!more && missing > 0 && typed.places.size() > 1) {
-      mayOmitCaret |= std::ranges::any_of(typed.places, [](const auto& place) { return place.caret; });
-    }
+    mayOmitCaret |= !more && canOmitCaret;
   }
   if (query->getOmissions() > 0) {
     assert(!list->words);

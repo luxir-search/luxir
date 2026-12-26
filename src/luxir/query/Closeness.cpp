@@ -19,31 +19,13 @@ namespace luxir {
 namespace {
 
 constexpr float absent = -1.0f;
-constexpr int64_t deviation = 7;
 constexpr int64_t maxDistance = TextPosition::GAP;
-constexpr float gapWeight[] = {
-    0.125f, 0.125f, 0.125f, 0.125f, 0.25f, 0.25f, 0.5f, 1.0f,
-    0.5f, 0.25f, 0.25f, 0.125f, 0.125f, 0.125f, 0.125f,
-};
-
-// Keep these boundaries even when this file is built with contraction on.
-float binary32(float value) {
-#if defined(__has_builtin) && __has_builtin(__builtin_assoc_barrier)
-  return __builtin_assoc_barrier(value);
-#elif defined(__has_builtin) && __has_builtin(__arithmetic_fence)
-  return __arithmetic_fence(value);
-#else
-  volatile float rounded = value;
-  return rounded;
-#endif
-}
-
-float link(float from, float to, int64_t miss) {
-  return binary32(binary32(binary32(from + to) * 0.5f) * gapWeight[miss + deviation]);
-}
+using closeness::deviation;
+using closeness::link;
+using closeness::round;
 
 float extend(float previous, float price) {
-  return previous == absent ? absent : binary32(previous + price);
+  return previous == absent ? absent : round(previous + price);
 }
 
 using Kind = ClosenessPlace::Kind;
@@ -61,9 +43,7 @@ class ClosenessKernel {
   struct Run {
     int64_t leading;
     int64_t trailing;
-    float base;
-    float start;
-    float whole;
+    const closeness::Shares& shares;
   };
 
   void visit() {
@@ -94,7 +74,7 @@ class ClosenessKernel {
       int64_t miss = distance - gap;
       exact &= distance > 0 && distance <= maxDistance && miss == 0;
       if (distance > 0 && distance <= maxDistance && -deviation <= miss && miss <= deviation) {
-        forward = binary32(forward + link(previous->price, current.price, miss));
+        forward = round(forward + link(previous->price, current.price, miss));
         backward = 0.0f;
         best = std::max(best, forward);
       } else {
@@ -103,23 +83,23 @@ class ClosenessKernel {
         forward = 0.0f;
         if (distance > 0 && distance <= maxDistance && -deviation <= miss && miss <= deviation
             && previous->kind != Kind::BEGUN && current.kind != Kind::BEGUN) {
-          backward = binary32(backward + link(previous->price, current.price, miss));
-          best = std::max(best, binary32(0.25f * backward));
+          backward = round(backward + link(previous->price, current.price, miss));
+          best = std::max(best, round(0.25f * backward));
         } else {
           backward = 0.0f;
         }
       }
       literal &= current.kind == Kind::LITERAL;
-      sum = binary32(sum + current.price);
+      sum = round(sum + current.price);
       previous = &current;
     }
     if (!exact) return;
     int64_t start = (int64_t)slots.front().places.front().first - run.leading;
     bool whole = literal && (int64_t)previous->last + 1 + run.trailing == value.end;
-    float share = whole ? run.whole : run.start;
-    best = std::max(best, binary32(run.base * sum));
-    if (start == value.start) best = std::max(best, binary32(share * sum));
-    else if (seekLead && start == (int64_t)value.start + 1) offerLead(0, binary32(share * sum));
+    float share = whole ? run.shares.whole : run.shares.start;
+    best = std::max(best, round(run.shares.exact * sum));
+    if (start == value.start) best = std::max(best, round(share * sum));
+    else if (seekLead && start == (int64_t)value.start + 1) offerLead(0, round(share * sum));
   }
 
   template<bool SingleValue>
@@ -177,9 +157,9 @@ class ClosenessKernel {
         } else if (low <= high) {
           auto forward = [&](const ClosenessState& from, int64_t distance) {
             int64_t miss = distance - gap;
-            state.forward = std::max(state.forward, binary32(from.forward + link(from.price, state.price, miss)));
+            state.forward = std::max(state.forward, round(from.forward + link(from.price, state.price, miss)));
             if (miss == 0 && from.exact != absent) {
-              state.exact = std::max(state.exact, binary32(from.exact + state.price));
+              state.exact = std::max(state.exact, round(from.exact + state.price));
               for (size_t a = 0; a < 2; ++a) {
                 state.aligned[a] = std::max(state.aligned[a], extend(from.aligned[a], state.price));
                 if (literalPrice != absent) {
@@ -191,7 +171,7 @@ class ClosenessKernel {
           auto backward = [&](const ClosenessState& from, int64_t distance) {
             if (from.backwardPrice == absent) return;
             state.backward = std::max(state.backward,
-                binary32(from.backward + link(from.backwardPrice, state.backwardPrice, distance - gap)));
+                round(from.backward + link(from.backwardPrice, state.backwardPrice, distance - gap)));
           };
           auto sameValue = [&](const ClosenessState& from) { return SingleValue || from.value == valueIndex; };
           if (end <= 2) {
@@ -221,15 +201,15 @@ class ClosenessKernel {
               }
             }
           }
-          best = std::max({best, state.forward, binary32(0.25f * state.backward)});
+          best = std::max({best, state.forward, round(0.25f * state.backward)});
         }
         if (terminal) {
           if (state.exact != absent) {
-            best = std::max({best, binary32(run.base * state.exact), binary32(run.start * state.aligned[0])});
-            float pending = binary32(run.start * state.aligned[1]);
+            best = std::max({best, round(run.shares.exact * state.exact), round(run.shares.start * state.aligned[0])});
+            float pending = round(run.shares.start * state.aligned[1]);
             if ((int64_t)place.last + 1 + run.trailing == value.end) {
-              best = std::max(best, binary32(run.whole * state.literal[0]));
-              pending = std::max(pending, binary32(run.whole * state.literal[1]));
+              best = std::max(best, round(run.shares.whole * state.literal[0]));
+              pending = std::max(pending, round(run.shares.whole * state.literal[1]));
             }
             if (seekLead) offerLead((size_t)valueIndex, pending);
           }
@@ -244,7 +224,7 @@ class ClosenessKernel {
 
 public:
   ClosenessKernel(const ClosenessField& field, ClosenessScratch scratch)
-      : field(field), scratch(scratch), seekLead(field.frequentLead && (field.start > 0 || field.whole > 0)) {}
+      : field(field), scratch(scratch), seekLead(field.frequentLead && field.shares.single.whole > 0.0f) {}
 
   float score() {
     if (seekLead && field.values.size() > 1) {
@@ -266,10 +246,8 @@ public:
         single &= field.slots[end++].places.size() == 1;
       }
       auto slots = field.slots.subspan(first, end - first);
-      float base = slots.size() == 1 ? 0.0f : 1.0f;
-      float start = binary32(base + field.start);
       Run run{word.first, (int64_t)field.runs[(size_t)word.run].end - 1 - slots.back().typed.last,
-              base, start, binary32(start + field.whole)};
+              field.shares.forRun(slots.size() > 1)};
       if (singleValue && single) singlePath(slots, run);
       else if (singleValue) runPaths<true>(slots, run);
       else runPaths<false>(slots, run);
@@ -285,7 +263,7 @@ public:
         }
       }
     }
-    return binary32(field.factor * best);
+    return closeness::total(field.weight, field.factor, best);
   }
 };
 

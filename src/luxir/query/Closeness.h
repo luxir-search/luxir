@@ -12,6 +12,63 @@
 
 namespace luxir {
 
+namespace closeness {
+
+inline float round(float value) {
+#if defined(__has_builtin) && __has_builtin(__builtin_assoc_barrier)
+  return __builtin_assoc_barrier(value);
+#elif defined(__has_builtin) && __has_builtin(__arithmetic_fence)
+  return __arithmetic_fence(value);
+#else
+  volatile float rounded = value;
+  return rounded;
+#endif
+}
+
+inline constexpr int64_t deviation = 7;
+
+inline float link(float from, float to, int64_t miss = 0) {
+  constexpr float gapWeight[] = {0.125f, 0.125f, 0.125f, 0.125f, 0.25f, 0.25f, 0.5f, 1.0f,
+                                 0.5f, 0.25f, 0.25f, 0.125f, 0.125f, 0.125f, 0.125f};
+  return round(round(round(from + to) * 0.5f) * gapWeight[miss + deviation]);
+}
+
+inline float total(float weight, float factor, float score) {
+  return round(weight * round(factor * score));
+}
+
+inline float completeScore(float text, float factor, float bonus) {
+  return round(factor * round(text + bonus));
+}
+
+inline float mixedScore(float text, float factor, float bonus) {
+  return round(text + round(factor * bonus));
+}
+
+// Coefficients for a complete typed run, with and without value alignment.
+struct Shares {
+  float exact;
+  float start;
+  float whole;
+};
+
+struct RunShares {
+  Shares single;
+  Shares multiple;
+
+  static Shares make(float exact, float start, float whole) {
+    start = round(exact + start);
+    return {exact, start, round(start + whole)};
+  }
+
+  RunShares(float start = 0.0f, float whole = 0.0f)
+      : single(make(0.0f, start, whole)), multiple(make(1.0f, start, whole)) {}
+
+  const Shares& forRun(bool many) const { return many ? multiple : single; }
+};
+
+} // namespace closeness
+
 // One occurrence at a tf-1 price. The inclusive extent has width 0 or 1.
 struct ClosenessPlace {
   enum class Kind : uint8_t { LITERAL, FINISHED, BEGUN };
@@ -37,10 +94,10 @@ struct ClosenessField {
   std::span<const TypedLayout::Run> runs; // indexed by slots' run ordinals
   std::span<const ClosenessValue> values; // ascending, disjoint, including empty values
   float factor = 1.0f;
-  float start = 0.25f;
-  float whole = 0.25f;
+  closeness::RunShares shares{0.25f, 0.25f};
   // Whether a globally frequent word occurs at the given value's start.
   std::optional<std::function_ref<bool(int32_t)>> frequentLead = {};
+  float weight = 1.0f;
 };
 
 struct ClosenessState {

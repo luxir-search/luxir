@@ -47,7 +47,8 @@ struct TypedWords {
   struct Place {
     Link next = Link::SPACE;
     bool needed : 1 = false;  // must match even in a query that allows places to be missing
-    bool caret : 1 = false;   // required because this place is at the caret
+    enum class Caret : uint8_t { NONE, OPTIONAL, REQUIRED };
+    Caret caret : 2 = Caret::NONE;  // OPTIONAL becomes omissible if the list stays empty
 
     bool operator==(const Place&) const = default;
   };
@@ -165,8 +166,9 @@ struct Spelling {
   std::string_view second = {};  // SPLIT: the other half
   int32_t group = 0;
   Kind kind = Kind::TYPED;
-  uint8_t readings = 0;   // the ones that allow it, one bit each
+  Reading from = Reading::TYPED;  // The strongest reading that allows it.
   bool caretCorrection = false;
+  bool priceWithCorrections = false;  // An absent word split that did not qualify as free.
   int32_t edits = 0;
   float discount = 1.0f;  // for being further away than the closest replacement
   int64_t count = 0;      // for choosing: documents in the field that has it in most
@@ -182,7 +184,7 @@ struct Spelling {
     return docFreq[field] > 0 ? Presence::SEEN
         : !unseen.empty() && unseen[field] ? Presence::UNSEEN : Presence::ABSENT;
   }
-  bool allowedIn(Reading reading) const { return readings >> (int)reading & 1; }
+  bool allowedIn(Reading reading) const { return from <= reading; }
   // SPLIT: finds the documents. Its scorers are of the class PhraseQuery::Scorer.
   Query::Weight& phrase(Query::Context& context, std::string_view field) const;
 };
@@ -202,15 +204,14 @@ struct Spelling {
 //   E = D * (1 - exp(-P / D)),  P = A * B / T * (T - N) / T
 // of them would have the two, where A and B are the occurrences of each, T is
 // those of all words, of which N have none behind them, and D the documents that
-// have the rarer one. Each segment has its own E from its own numbers, and these E are
-// added up. A field in which n documents have the two has no such split if
+// have the rarer one. These are totals over the reader. A field in which n
+// documents have the two has no such split if
 //   sqrt(n + 1) + 3 < sqrt(E),
 // a distance that small numbers do not reach by accident. If the rarer word is in
 // more than splitSample documents, that is decided by the largest sample and not by
-// all of them: n is of it, and E in proportion. The decision depends on the
-// segments and the two words and on nothing else, so a merge can change it for a
-// split near that line.
-// A word that is nowhere keeps the split: nothing says what else it may be.
+// all of them: n is of it, and E in proportion. A merge can change the sample.
+// For a word that is nowhere, a split is free if that chance test passes and
+// the split is more frequent than every nearest correction.
 //
 // Known loss: "thename", which is in 2 documents, is not split into "the name",
 // which is in 59,109, because by chance it would be in 76,440. Letting a split
@@ -218,8 +219,8 @@ struct Spelling {
 // apart: some that are meant are in 30 times as many, some that are not in 150.
 //
 // Plain data that points only into the pool it was made in. It depends on the
-// terms and frequencies of the segments, so on the reader's core, and on
-// everything in TypedWords but the weights.
+// terms, raw frequencies and live documents of the reader and on everything
+// in TypedWords but the weights.
 struct Spellings {
   // Corrections a word keeps in each group.
   static constexpr size_t MAX_CORRECTIONS = 64;
@@ -242,8 +243,9 @@ struct Spellings {
     int32_t end() const { return first + places; }
     // An unseen split counts as rare.
     int64_t scoredDocFreq(const Spelling& spelling, size_t field) const {
-      return spelling.kind == Spelling::Kind::CORRECTION ? correctionDocFreq[field]
-          : spelling.in(field) == Spelling::Presence::UNSEEN ? 1 : spelling.docFreq[field];
+      if (spelling.kind == Spelling::Kind::CORRECTION) return correctionDocFreq[field];
+      int64_t freq = spelling.in(field) == Spelling::Presence::UNSEEN ? 1 : spelling.docFreq[field];
+      return spelling.priceWithCorrections ? std::max(freq, correctionDocFreq[field]) : freq;
     }
   };
 

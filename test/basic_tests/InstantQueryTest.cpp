@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <bit>
 #include <cmath>
 #include <random>
 
@@ -125,7 +126,7 @@ TEST_F(InstantQueryTest, anUnfinishedWordCanSplitOrJoin) {
                    flatdoc("id", "5", "title_un", "blade runners"),
                    flatdoc("id", "6", "title_un", "bladerust")}, UpdateMessage::COMMIT);
   auto found = [&](std::string_view q, std::string_view settings = "") {
-    return scores(run(std::format(R"({{"instant_query":{{"fields":["title_un","body_un"]{}}}}})", settings),
+    return scores(run(std::format(R"({{"instant_query":{{"fields":["title_un","body_un"],"typos":[100]{}}}}})", settings),
                       q, true));
   };
   const auto early = found("bladeru", R"(,"relax":false)");
@@ -140,6 +141,215 @@ TEST_F(InstantQueryTest, anUnfinishedWordCanSplitOrJoin) {
   EXPECT_TRUE(both.contains("5"));
   EXPECT_FALSE(found("blader", R"(,"relax":false)").contains("1"));
   EXPECT_TRUE(found("wi f").contains("1"));
+}
+
+TEST_F(InstantQueryTest, aFinishedWordAlwaysStays) {
+  helper.clear();
+  helper.indexAll({flatdoc("id", "1", "title_un", "King Ralph"),
+                   flatdoc("id", "2", "title_un", "Ralph Breaks the Internet"),
+                   flatdoc("id", "3", "title_un", "Point Break"),
+                   flatdoc("id", "4", "title_un", "Star Trek")}, UpdateMessage::COMMIT);
+  auto found = [&](std::string_view q, std::string_view settings) {
+    return scores(type(q, settings, true));
+  };
+
+  auto ralph = found("ralph brek", R"(,"relax":true)");
+  ASSERT_EQ(2u, ralph.size());
+  EXPECT_TRUE(ralph.contains("1"));
+  EXPECT_TRUE(ralph.contains("2"));
+  EXPECT_EQ(ralph, found("+ralph brek", R"(,"relax":true)"));
+  EXPECT_TRUE(found("ralph +brek", R"(,"relax":true)").empty());
+
+  auto oneMissing = found("king brek ralph", R"(,"caret":9,"relax":{"missing":1})");
+  ASSERT_EQ(1u, oneMissing.size());
+  EXPECT_TRUE(oneMissing.contains("1"));
+  auto twoMissing = found("king brek ralph", R"(,"caret":9,"relax":{"missing":2})");
+  ASSERT_EQ(2u, twoMissing.size());
+  EXPECT_TRUE(twoMissing.contains("1"));
+  EXPECT_TRUE(twoMissing.contains("2"));
+}
+
+TEST_F(InstantQueryTest, aTypedBeginningCanAlsoCorrectAsAWholeWord) {
+  helper.clear();
+  helper.indexAll({flatdoc("id", "1", "title_un", "Himeko"),
+                   flatdoc("id", "2", "title_un", "Home")}, UpdateMessage::COMMIT);
+  auto first = scores(type("hime", R"(,"relax":false)", true));
+  ASSERT_EQ(1u, first.size());
+  EXPECT_TRUE(first.contains("1"));
+  auto corrected = scores(type("hime", R"(,"relax":true)", true));
+  ASSERT_EQ(2u, corrected.size());
+  EXPECT_EQ(first.at("1"), corrected.at("1"));
+  EXPECT_GT(corrected.at("1"), corrected.at("2"));
+
+  helper.indexAll({flatdoc("id", "3", "title_un", "Hime")}, UpdateMessage::COMMIT);
+  auto exact = scores(type("hime", R"(,"relax":true)", true));
+  ASSERT_EQ(2u, exact.size());
+  EXPECT_FALSE(exact.contains("2"));
+}
+
+TEST_F(InstantQueryTest, splittingAnExistingBeginningCostsSpacing) {
+  helper.clear();
+  helper.indexAll({flatdoc("id", "1", "title_un", "Dave Made a Maze"),
+                   flatdoc("id", "2", "title_un", "Madeas Big Happy Family")}, UpdateMessage::COMMIT);
+  auto split = scores(type("madea", R"(,"relax":true)", true));
+  auto literal = scores(type("made "));
+  ASSERT_EQ(2u, split.size());
+  EXPECT_EQ(literal.at("1") * 0.5f, split.at("1"));
+  EXPECT_GT(split.at("2"), split.at("1"));
+}
+
+TEST_F(InstantQueryTest, prefixPricesUseReaderTotals) {
+  helper.clear();
+  CollectionHelper repartitioned{"other"};
+  repartitioned.getIndexWriter()->setMergeFactor(1000);
+  SchemaBuilder schema;
+  auto& field = schema.field("title_name");
+  field.type = api::FieldDef::FieldClass::TEXT;
+  field.endpos = true;
+  schema.analyzer(field, "whitespace");
+  schema.set(helper.collection());
+  schema.set(repartitioned.collection());
+  std::mt19937 rng(3319);
+  const std::array titles{"amber rock", "amber moss", "amber rocky", "amber rock rock", "cedar moss",
+                          "cedar shake", "turquoise quartz", "amber shale", "cedar", "silver shale"};
+  using Row = std::pair<std::string, uint32_t>;
+  auto write = [&](CollectionHelper& to, int maxBatch) {
+    for (int i = 0; i < 240;) {
+      int end = std::min(240, i + maxBatch);
+      std::vector<Doc> docs;
+      for (; i < end; ++i) {
+        docs.push_back(flatdoc("id", std::to_string(i), "title_name",
+                               i < 5 ? "rare ray" : titles[(size_t)(i % titles.size())]));
+      }
+      ASSERT_TRUE(to.indexAll(docs, UpdateMessage::COMMIT).success);
+      if (maxBatch != 240) maxBatch = 7 + (int)(rng() % 21);
+    }
+  };
+  write(helper, 240);
+  write(repartitioned, 12);
+  auto single = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto many = repartitioned.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(1u, single->segments().size());
+  ASSERT_GT(many->segments().size(), 1u);
+  ASSERT_TRUE(single->findFrequentWords("title_name"));
+  ASSERT_TRUE(many->findFrequentWords("title_name"));
+  auto hits = [&](CollectionHelper& from, std::string_view collection, std::string_view q) {
+    auto req = localReq(from.getSearchEngine());
+    auto& top = req->collection(collection).topDocs("q").fields({"id"}).getScores().limit(-1);
+    std::string error;
+    auto json = std::format(R"({{"instant_query":{{"q":"{}","fields":["title_name"],"relax":true}}}})", q);
+    EXPECT_TRUE(api::read_json(top.rawQuery(), json, top.mr(), &error)) << error;
+    req->execute();
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    std::vector<Row> out;
+    if (!req->ok()) return out;
+    const auto& scores = std::get<api::ColFloat>(req->docList()->columns.at("_score_").kind).v;
+    for (const auto& doc : req->getDocs()) {
+      out.emplace_back(std::get<std::string>(*find(doc, "id")), std::bit_cast<uint32_t>(scores[out.size()]));
+    }
+    return out;
+  };
+  for (auto q : {"a", "amber r", "sh", "ra", "ambersh", "cedar shake ", "amberrock "}) {
+    SCOPED_TRACE(q);
+    auto expected = hits(helper, "main", q);
+    auto actual = hits(repartitioned, "other", q);
+    EXPECT_EQ(std::min<size_t>(10, expected.size()), std::min<size_t>(10, actual.size()));
+    EXPECT_TRUE(std::ranges::equal(expected | std::views::take(10), actual | std::views::take(10)));
+    std::ranges::sort(expected);
+    std::ranges::sort(actual);
+    EXPECT_EQ(expected, actual);
+  }
+}
+
+TEST_F(InstantQueryTest, commonWordsSkipSplittingInEveryStep) {
+  helper.clear();
+  std::vector<Doc> docs;
+  for (int i = 0; i < 2003; ++i) {
+    docs.push_back(flatdoc("id", std::to_string(i + 10), "title_un", i < 1001 ? "wifi" : "wi fi"));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT);
+  auto wifi = [&](std::string_view relax) {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"wifi ","fields":["title_un"],"relax":{}}}}},
+                                      "limit":3000,"get_scores":true,"fields":["id"]}})", relax),
+                      req->rawRequest(), req->mr);
+    req->collection("main").execute();
+    return scores(std::move(req));
+  };
+  auto first = wifi("false");
+  auto later = wifi(R"({"below":2003,"missing":0})");
+  EXPECT_TRUE(first.contains("10"));
+  EXPECT_FALSE(first.contains("1011"));
+  EXPECT_TRUE(later.contains("10"));
+  EXPECT_FALSE(later.contains("1011"));
+}
+
+TEST_F(InstantQueryTest, explainReportsWhenCorrectionsAreCut) {
+  std::vector<Doc> docs;
+  for (int at = 0; at < 5; ++at) {
+    for (char c = 'f'; c < 't'; ++c) {
+      std::string term = "abcde";
+      term[(size_t)at] = c;
+      docs.push_back(flatdoc("id", term, "title_un", term));
+    }
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT);
+  auto& search = helper.getSearchEngine();
+  auto request = localReq(search);
+  parseQueryRequest(R"({"query":{"instant_query":{"q":"abcde ","fields":["title_un"],"relax":false}}})",
+                    request->rawRequest(), request->mr);
+  request->collection("main");
+  auto notes = search.explain(request->rawRequest(), "");
+  EXPECT_TRUE(std::ranges::any_of(notes, [](const std::string& note) {
+    return note.find("'abcde': kept 64 of 70 spelling corrections") != note.npos;
+  }));
+  EXPECT_EQ(64u, scores(type("abcde ", R"(,"relax":false)", true)).size());
+}
+
+TEST_F(InstantQueryTest, freeCorrectionsCanCombineWithSpacing) {
+  helper.clear();
+  helper.indexAll({flatdoc("id", "1", "title_un", "blade wifi"),
+                   flatdoc("id", "2", "title_un", "webcam color")}, UpdateMessage::COMMIT);
+  for (auto [typed, literal, id] : {
+           std::tuple{"blaed wi fi ", "blade wifi ", "1"},
+           std::tuple{"web cam colur ", "webcam color ", "2"}}) {
+    auto combined = scores(type(typed, R"(,"relax":false)"));
+    auto exact = scores(type(literal, R"(,"relax":false)"));
+    ASSERT_TRUE(combined.contains(id));
+    ASSERT_TRUE(exact.contains(id));
+    EXPECT_FLOAT_EQ(exact.at(id) * 0.5f, combined.at(id));
+  }
+}
+
+TEST_F(InstantQueryTest, aSplitMustBeatTheClosestCorrectionToBeFree) {
+  helper.clear();
+  helper.indexAll({flatdoc("id", "1", "title_un", "the ri state"),
+                   flatdoc("id", "2", "title_un", "their house"),
+                   flatdoc("id", "3", "title_un", "their garden"),
+                   flatdoc("id", "4", "title_un", "blade runner"),
+                   flatdoc("id", "5", "title_un", "ice cream"),
+                   flatdoc("id", "6", "title_un", "icecreams")}, UpdateMessage::COMMIT);
+  auto their = scores(type("theri ", R"(,"relax":false)"));
+  ASSERT_EQ(3u, their.size());
+  EXPECT_GT(their.at("2"), their.at("1"));
+  EXPECT_GT(their.at("3"), their.at("1"));
+  EXPECT_EQ(scores(type("blade ")), scores(type("bladerunner ", R"(,"relax":false)")));
+  auto icecream = scores(type("icecream ", R"(,"relax":false)"));
+  ASSERT_EQ(2u, icecream.size());
+  EXPECT_GT(icecream.at("6"), icecream.at("5"));
+}
+
+TEST_F(InstantQueryTest, deadSpellingsDoNotBlockLiveCorrections) {
+  helper.clear();
+  helper.indexAll({flatdoc("id", "1", "title_un", "blaed"),
+                   flatdoc("id", "2", "title_un", "blade"),
+                   flatdoc("id", "3", "title_un", "abcdgfzz"),
+                   flatdoc("id", "4", "title_un", "abcdxyzz"),
+                   flatdoc("id", "5", "title_un", "other")}, UpdateMessage::COMMIT);
+  ASSERT_TRUE(helper.deleteByIds({"1", "3"}, UpdateMessage::COMMIT).success);
+  EXPECT_EQ("2", ids("blaed ", R"(,"relax":false)"));
+  EXPECT_EQ("4", ids("abcdefzz ", R"(,"relax":false,"typos":[4,7])"));
+  EXPECT_EQ("2", ids("blaed", R"(,"prefix":true,"relax":false)"));
 }
 
 TEST_F(InstantQueryTest, everyWordIsNeeded) {

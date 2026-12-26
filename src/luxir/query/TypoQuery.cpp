@@ -74,7 +74,7 @@ public:
     CachedTermInfo* info;   // also the whole term of a completion
     Query::Weight* phrase;
     int32_t field;
-    uint8_t readings;
+    Reading from;
     float weight;    // the field's, times the spelling's discount
     std::array<CachedTermInfo*, 2> halves = {};  // the terms of a pair, for its scores
     FieldBm25 bm25 = {};  // one for all corrections in a field
@@ -114,8 +114,6 @@ private:
   std::span<const Edge> edges;
   ProximityPlan* proximity = nullptr;
   size_t completions = 0;
-  // For each reading those that allow all that it does.
-  std::array<uint8_t, std::size(READINGS)> includedBy = {};
 
   class Supplier;
 
@@ -179,7 +177,7 @@ public:
                   : context.getDeferredTermInfo(query, *fields[f], s.term,
                       TERM_STATS | TERM_DOCS | (scored ? FIELD_NORMS : 0) | (positions ? TERM_POSITIONS : 0)),
               .phrase = split ? &s.phrase(context, typedFields[f].name) : nullptr,
-              .field = (int32_t)f, .readings = s.readings, .weight = typedFields[f].weight * s.discount});
+              .field = (int32_t)f, .from = s.from, .weight = typedFields[f].weight * s.discount});
           if (completes) {
             auto& prefixQuery = *s.prefixes[f];
 #ifndef NDEBUG
@@ -212,7 +210,8 @@ public:
                 completes ? s.caretCorrection ? Shape::TERMS : Shape::PREFIX : Shape::TERM;
             std::span<const std::string_view> terms;
             if (shape == Shape::TERMS) terms = static_cast<TermInSetQuery&>(*s.prefixes[f]).getTerms();
-            bool literal = ProximityPlan::original(query, edge, s);
+            bool literal = ((shape == Shape::TERM && s.kind == Spelling::Kind::TYPED)
+                            || shape == Shape::PREFIX) && ProximityPlan::original(query, edge, s);
             int32_t changes = s.edits + (s.kind == Spelling::Kind::SPLIT || s.kind == Spelling::Kind::MARK);
             if (geometry[f].origin == TypedLayout::Origin::MARK && s.kind != Spelling::Kind::MARK) ++changes;
             if (geometry[f].origin != TypedLayout::Origin::ORIGINAL) changes += edge.places - 1;
@@ -248,32 +247,13 @@ public:
       proximity->edges = pool.copy_span(std::span(proximityEdges));
       ProximityPlan::validateScoreRange(*proximity, found, multiplier);
     }
-    for (Reading less : READINGS) {
-      for (Reading more : READINGS) {
-        bool includes = std::ranges::all_of(edges, [&](const Edge& edge) {
-          return std::ranges::all_of(edge.alternatives, [&](const Alternative& a) {
-            return !(a.readings & bitOf(less)) || (a.readings & bitOf(more));
-          });
-        });
-        if (includes) includedBy[(int)less] |= bitOf(more);
-      }
-    }
+
   }
 
 
   const TypoQuery& getQuery() const { return query; }
   std::span<const Edge> getEdges() const { return edges; }
   const ProximityPlan* getProximity() const { return proximity; }
-
-  // If all places are required, a match has them all by one reading. Of those that
-  // are asked for, the ones that allow the most are enough: just one if words may be
-  // corrected.
-  uint8_t widestOf(uint8_t readings) const {
-    for (Reading reading : READINGS) {
-      if (readings & includedBy[(int)reading] & ~bitOf(reading)) readings &= (uint8_t)~bitOf(reading);
-    }
-    return readings;
-  }
 
   bool tallies() const noexcept override { return needsScores(); }
 
@@ -993,6 +973,14 @@ TypoQuery::TypoQuery(const TypedWords& typed, float tie, int32_t minMatch, int32
   }));
 }
 
+int32_t TypoQuery::optionalCaretForSingletons() const {
+  if (needed > 0 || getOmissions() == 0 || getOmissions() != (int32_t)typed.places.size() - 1) return -1;
+  auto caret = std::ranges::find_if(typed.places, [](const auto& place) {
+    return place.caret == TypedWords::Place::Caret::OPTIONAL;
+  });
+  return caret == typed.places.end() ? -1 : (int32_t)(caret - typed.places.begin());
+}
+
 #include "TypoSteps.inc"
 
 const Spellings& TypoQuery::spellings(Context& context) const {
@@ -1065,7 +1053,8 @@ void TypoQuery::noteProximity(FieldResolver& resolver, IndexReader& reader, cons
     auto field = ProximityPlan::field(reader, name, reader.field(name), options, f, frequent);
     resolver.note(std::format("Words close together in '{}': weight {}, field factor {}, start share {}, "
                               "whole share {}, completions {}",
-                              name, options.weight, field.factor, field.start, field.whole,
+                              name, options.weight, field.factor, field.shares.single.start,
+                              field.wholeShare,
                               field.factor > 0.0f && field.begun ? "on" : "off"));
   }
 }
@@ -1092,6 +1081,7 @@ FilterKeyScope TypoQuery::appendFilterKey(FilterKeyBuilder& out, const FilterKey
   out.appendKind(kind);
   out.appendInt32(requiredPlaces());
   out.appendInt32(getOmissions());
+  out.appendInt32(optionalCaretForSingletons());
   out.appendSize(typed.places.size());
   for (const auto& place : typed.places) {
     out.appendByte((uint8_t)place.next);
@@ -1137,7 +1127,12 @@ FilterKeyScope TypoQuery::appendFilterKey(FilterKeyBuilder& out, const FilterKey
     return FilterKeyScope::UNCACHEABLE;
   }
   // What is left of the request's allowance may decide as well.
-  return ctx.limitedScans ? FilterKeyScope::REQUEST_STABLE : FilterKeyScope::CORE_STABLE;
+  if (ctx.limitedScans) return FilterKeyScope::REQUEST_STABLE;
+  if ((typed.rules.replaceMissing || typed.rules.loosest != Reading::TYPED)
+      && std::ranges::any_of(typed.words, [](const auto& word) { return word.kind == TypedWords::Word::Kind::TYPED; })) {
+    return FilterKeyScope::READER_STABLE;
+  }
+  return FilterKeyScope::CORE_STABLE;
 }
 
 void TypoQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags, float) const {

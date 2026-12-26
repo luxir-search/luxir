@@ -120,31 +120,29 @@ TEST(TypoOracleTest, movedSpaces) {
 }
 
 TEST(TypoOracleTest, freeReplacements) {
-  // One edit, no split: counts in full in the first reading.
+  // A space change costs half even beside a free correction.
   std::vector docs{doc({"webcam color"}), doc({"web cam color"}), doc({"web cam"})};
   float web = idf(2, 3);
   float color = idf(2, 3);
   float webcam = idf(1, 3);
-  // Not beside a moved space.
-  EXPECT_EQ(scores(docs, query("web cam colur")), (Scores{0.2f * (webcam + color), web + web + color, 0}));
-  // One body with the word ends that for every document, also a deleted one.
+  EXPECT_EQ(scores(docs, query("web cam colur")), (Scores{0.5f * (webcam + color), web + web + color, 0}));
+  // A deleted body does not make the typo present.
   auto q = query("web cam colur");
   q.fields.push_back({.name = "body", .bm25 = {0.0f, 0.75f}});
   docs.push_back(doc({}, {"colur"}));
   docs.back().deleted = true;
-  EXPECT_EQ(scores(docs, q), (Scores{0.2f * (webcam + color), 0.2f * (web + web + color), 0, 0}));
+  EXPECT_EQ(scores(docs, q), (Scores{0.5f * (webcam + color), web + web + color, 0, 0}));
 
-  // Beside a split every edit is a further one, in every document.
+  // A split tied with the closest correction costs half.
   docs = {doc({"ice cream"}), doc({"icecreams"}), doc({"icecreamsx"})};
   EXPECT_EQ(scores(docs, query("icecream")),
-            (Scores{idf(1, 3), 0.25f * idf(1, 3), 0.0625f * idf(1, 3)}));
+            (Scores{0.5f * idf(1, 3), idf(1, 3), 0.25f * idf(1, 3)}));
   docs[0] = doc({"ice"});
   EXPECT_EQ(scores(docs, query("icecream")), (Scores{0, idf(1, 3), 0.25f * idf(1, 3)}));
-  // So is a mark.
-  EXPECT_EQ(scores({doc({"wi-fi"}), doc({"wifis"})}, query("wifi")), (Scores{idf(1, 2), 0.25f * idf(1, 2)}));
-  // It is a word of its own, not one of the corrections and their frequency.
+  // A marked form and a correction each get their own price.
+  EXPECT_EQ(scores({doc({"wi-fi"}), doc({"wifis"})}, query("wifi")), (Scores{idf(1, 2), idf(1, 2)}));
   EXPECT_EQ(scores({doc({"wi-fi"}), doc({"wi-fi"}), doc({"wifis"})}, query("wifi")),
-            (Scores{idf(2, 3), idf(2, 3), 0.25f * idf(1, 3)}));
+            (Scores{idf(2, 3), idf(2, 3), idf(1, 3)}));
   EXPECT_EQ(scores({doc({"childrens"})}, query("children's")), (Scores{idf(1, 1)}));
   // So may a point, but not between digits: 3.5 is not 35.
   EXPECT_EQ(scores({doc({"c.e"}), doc({"ce"})}, query("ce")), (Scores{0.5f * idf(1, 2), idf(1, 2)}));
@@ -336,12 +334,12 @@ TEST(TypoOracleTest, omissions) {
   q.places[1].needed = true;
   EXPECT_EQ(scores(docs, q), (Scores{all, join + color, join, 0, 0}));
 
-  // Words in readings that do not go together are not all words.
+  // A free correction and a spacing change together cover every word.
   docs = {doc({"summers wi fi"}), doc({"wifi"})};
   q = query("sumers wifi");
   q.loosest = Reading::SPACING;
   q.omissions = 1;
-  EXPECT_EQ(scores(docs, q), (Scores{0.1f * idf(1, 2), 0.1f * idf(1, 2)}));
+  EXPECT_EQ(scores(docs, q), (Scores{idf(1, 2), 0.1f * idf(1, 2)}));
 }
 
 TEST(TypoOracleTest, orderWithOmissions) {
@@ -437,7 +435,7 @@ TEST(TypoOracleTest, literalTitleSurvivesTheMoreExpensiveAlias) {
   EXPECT_EQ(Oracle(docs, q).match(0)->bonus, Oracle(docs, q).match(0, Oracle::Paths::TEXT_WINNERS, false)->bonus);
 }
 
-TEST(TypoOracleTest, spacingWinsEvenWhenTheTypedReadingPricesMoreEdges) {
+TEST(TypoOracleTest, spacingLaneAlsoPricesFreeCorrections) {
   auto q = query("turn-key installation");
   q.lengths = {{4, 8}};
   q.closeness = 1.0f;
@@ -452,10 +450,10 @@ TEST(TypoOracleTest, spacingWinsEvenWhenTheTypedReadingPricesMoreEdges) {
     Oracle reference(docs, q);
     auto ranked = reference.ranked();
     ASSERT_EQ(ranked.size(), 2u);
-    EXPECT_EQ(ranked.front().doc, 0);
-    EXPECT_EQ(ranked.front().parts.front().reading, Reading::SPACING);
-    EXPECT_FLOAT_EQ(ranked.front().score, 3.375f);
-    EXPECT_FLOAT_EQ(ranked.back().score, 3.2f);
+    EXPECT_EQ(ranked.front().doc, 1);
+    EXPECT_EQ(ranked.front().parts.front().reading, Reading::TYPED);
+    EXPECT_FLOAT_EQ(ranked.front().score, 3.2f);
+    EXPECT_FLOAT_EQ(ranked.back().score, 3.1f);
     for (const auto& hit : ranked) {
       EXPECT_EQ(reference.match(hit.doc)->score, hit.score);
     }
@@ -752,11 +750,11 @@ TEST(TypoOracleTest, loosestReading) {
   EXPECT_EQ(all("sumers", Oracle::Reading::TYPED), (Scores{u, 0, 0}));
   EXPECT_EQ(all("sumers", Oracle::Reading::TYPED, false), (Scores{0, 0, 0}));
   EXPECT_EQ(all("sumers", Oracle::Reading::CORRECTED, false), (Scores{0.2f * u, 0, 0}));
-  // A letter that differs is not in the spacing reading, also a free one.
+  // A free correction is available in both the spacing and corrected readings.
   docs = {doc({"summers wifi"}), doc({"summers wi-fi"})};
   u = idf(2, 2);
-  EXPECT_EQ(all("sumers wifi", Oracle::Reading::SPACING), (Scores{u + idf(1, 2), 0}));
-  EXPECT_EQ(all("sumers wifi", Oracle::Reading::CORRECTED), (Scores{u + idf(1, 2), 0.2f * (u + idf(1, 2))}));
+  EXPECT_EQ(all("sumers wifi", Oracle::Reading::SPACING), (Scores{u + idf(1, 2), 0.5f * (u + idf(1, 2))}));
+  EXPECT_EQ(all("sumers wifi", Oracle::Reading::CORRECTED), (Scores{u + idf(1, 2), 0.5f * (u + idf(1, 2))}));
 }
 
 TEST(TypoOracleTest, wordAtTheCaret) {

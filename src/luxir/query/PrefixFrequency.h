@@ -29,7 +29,9 @@ public:
   // False means a multi-term limit rejected the word.
   static bool collect(std::span<const PrefixFrequency> fields, FanoutScope* tasks = nullptr);
   const PrefixFieldStats& statistics() const;
+  int64_t estimate() const;
   std::span<const PrefixUseStats::Segment> segments() const;
+  static bool hasLiveMatch(std::span<const PrefixFrequency> fields);
   static bool atMost(std::span<const PrefixFrequency> fields, int64_t threshold);
 
   // Only weights built through this handle replay the admitted scan without

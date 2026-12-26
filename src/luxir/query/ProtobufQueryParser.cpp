@@ -559,7 +559,7 @@ void setTypoOptions(SimpleQueryOptions& options, const Request& request, bool de
   }
 }
 
-// Turn this on once every pruning bound includes the closeness bonus.
+// Keep opt-in until the relevance and latency gates for the default pass.
 static constexpr bool INSTANT_PROXIMITY_DEFAULT = false;
 
 static std::optional<TypedProximity> proximityOptions(const std::optional<api::Proximity>& settings,

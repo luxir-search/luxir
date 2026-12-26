@@ -1,6 +1,61 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+// The clause arithmetic rounds each product before a sum. Isolate its
+// batch loops from contraction even when the compiler vectorizes them.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+struct TypedScoreBatch {
+  LUXIR_NOINLINE static void mix(float* part, const float* best, const float* sum, size_t size, float tie) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    const float keep = 1.0f - tie;
+    for (size_t i = 0; i < size; ++i) {
+      part[i] = best[i] > NO_MATCH ? keep * best[i] + tie * sum[i] : NO_MATCH;
+    }
+  }
+
+  LUXIR_NOINLINE static void singleton(float* base, const float* whole, size_t size, float* longer, float* exact,
+                                       closeness::Shares shares, float weight, float fieldFactor, float readingFactor) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    auto bound = [&](float text, float price, float share) {
+      if (text == NO_MATCH) return NO_MATCH;
+      return closeness::completeScore(text, readingFactor,
+                                     closeness::total(weight, fieldFactor, closeness::round(share * price)));
+    };
+    for (size_t i = 0; i < size; ++i) {
+      float literal = std::min(base[i], whole[i]);
+      longer[i] = bound(base[i], base[i], shares.start);
+      exact[i] = bound(roundedClauseScore(literal * WHOLE_COMPLETION), literal, shares.whole);
+      base[i] = std::max(longer[i], exact[i]);
+    }
+  }
+
+  template<class Mask>
+  LUXIR_NOINLINE static void cut(float* text, const float* shares, size_t size, float floor,
+                                float weight, float fieldFactor, float readingFactor, const Mask& joined) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    for (size_t i = 0; i < size; ++i) {
+      float bonus = closeness::total(weight, fieldFactor, closeness::round(shares[i] * text[i]));
+      float upper = closeness::completeScore(text[i], readingFactor, bonus);
+      // Relative roundoff bounds need normal intermediate prices.
+      if (!joined.test(i) && text[i] >= std::numeric_limits<float>::min() * 65536.0f && upper < floor) {
+        text[i] = NO_MATCH;
+      }
+    }
+  }
+};
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
+
 // Windows of documents side by side, 1 << shift of them in each.
 struct Windows {
   int32_t base = 0;
@@ -246,10 +301,10 @@ public:
   void raiseSingleton(const TypoWeight::Alternative& a, MemPool& pool, const TypoWeight& weight,
                       IndexReader::Segment& segment, const Windows& windows, Distance distance,
                       int64_t mostBlocks, float* to, const CompletionState& expansion,
-                      const NormMask* candidates, float factor, float start, float literal, float weightOfBonus,
+                      const NormMask* candidates, float factor, closeness::Shares shares, float weightOfBonus, float readingFactor,
                       float* longerLimit, float* exactLimit) {
     raiseCompletion<true>(a, pool, weight, segment, windows, distance, mostBlocks, to,
-                          expansion, candidates, 0, factor, start, literal, weightOfBonus, longerLimit, exactLimit);
+                          expansion, candidates, 0, factor, shares, weightOfBonus, readingFactor, longerLimit, exactLimit);
   }
 
 private:
@@ -257,8 +312,9 @@ private:
   LUXIR_NOINLINE void raiseCompletion(const TypoWeight::Alternative& a, MemPool& pool, const TypoWeight& weight,
       IndexReader::Segment& segment, const Windows& windows, Distance distance, int64_t mostBlocks,
       float* to, const CompletionState& expansion, const NormMask* candidates,
-      uint8_t minNorm, float factor = 0.0f, float start = 0.0f, float literal = 0.0f,
-      float weightOfBonus = 1.0f, float* longerLimit = nullptr, float* exactLimit = nullptr) {
+      uint8_t minNorm, float factor = 0.0f, closeness::Shares shares = {},
+      float weightOfBonus = 1.0f, float readingFactor = 1.0f,
+      float* longerLimit = nullptr, float* exactLimit = nullptr) {
     if (!lengths) {
       auto [norms, bm25] = a.bm25.at(pool, segment, weight.getField(a.field));
       int32_t shortest = norms && norms->isConstant() ? norms->constantValue() : 0;
@@ -293,25 +349,16 @@ private:
         base = norm == 256 ? NO_MATCH : completionPrice(a.weight, *lengths->bm25, std::max(norm, (int32_t)minNorm));
       }
       if constexpr (Singleton) {
-        float exact = std::min(base, whole[w]);
-        auto bound = [&](float text, float price, float share) {
-          if (text == NO_MATCH) return NO_MATCH;
-          // Keep the scorer's binary32 products even in the window loop,
-          // where GCC can contract through a scalar association barrier.
-          volatile float shared = share * price;
-          volatile float weightedField = factor * shared;
-          volatile float bonus = weightOfBonus * weightedField;
-          return roundedClauseScore(text + bonus);
-        };
-        longerLimit[w] = bound(base, base, start);
-        exactLimit[w] = bound(roundedClauseScore(exact * WHOLE_COMPLETION), exact, literal);
-        to[w] = std::max(longerLimit[w], exactLimit[w]);
+        to[w] = base;
       } else if (begunPair) {
         to[w] = std::max(to[w], std::min(base, whole[w]));
       } else {
         float boosted = roundedClauseScore(std::min(base, whole[w]) * WHOLE_COMPLETION);
         to[w] = std::max({to[w], base, boosted});
       }
+    }
+    if constexpr (Singleton) {
+      TypedScoreBatch::singleton(to, whole.data(), size, longerLimit, exactLimit, shares, weightOfBonus, factor, readingFactor);
     }
   }
 };
@@ -725,13 +772,8 @@ private:
       }
     }
     if (!any) return false;
-    if constexpr (std::is_same_v<Capture, TextOnly>) {
-      for (size_t i = 0; i < size; i++) {
-        part[i] = best[i] > NO_MATCH ? disMaxScore(best[i], sum[i], tie) : NO_MATCH;
-      }
-    } else {
-      capture.mix(part, best, sum, size, tie);
-    }
+    if (tie == 0.0f) std::copy_n(best.begin(), size, part.begin());
+    else TypedScoreBatch::mix(part.data(), best.data(), sum.data(), size, tie);
     return true;
   }
 
@@ -991,6 +1033,8 @@ private:
               int32_t tf = second ? std::min((*first)[n], (*second)[n]) : (*first)[n];
               frequencies[i] = std::min(tf, std::max(0, longest[n] - others));
             }
+            // The scalar term and the impact frontier use this same BM25
+            // denominator, including contraction on CPUs with FMA.
             bound.bm25->scoreBlock(frequencies.data(), codes.data(), 1.0f, upper.data(), (int32_t)codes.size());
           }
           for (size_t i = 0; i < codes.size(); ++i) {
@@ -1078,14 +1122,14 @@ public:
       : pool(pool), weight(weight), segment(segment), demand(demand), mode(mode), paths(weight.getQuery()),
         states(paths), tie(weight.getQuery().getTie()), expansions(expansions) {
     using Alternative = TypoWeight::Alternative;
-    auto allows = [](const Alternative& a, Reading reading) { return (a.readings >> (int)reading & 1) != 0; };
+    auto allows = [](const Alternative& a, Reading reading) { return a.from <= reading; };
     std::vector<std::vector<const Alternative*>> present;  // by edge
     for (const auto& edge : weight.getEdges()) {
       auto& here = present.emplace_back();
       for (const auto& a : edge.alternatives) {
         if (a.docFreq(segment) > 0) here.push_back(&a);
       }
-      std::ranges::stable_sort(here, {}, [](const Alternative* a) { return std::pair(a->field, a->readings); });
+      std::ranges::stable_sort(here, {}, [](const Alternative* a) { return std::pair(a->field, a->from); });
     }
     // A reading that allows no more than one with a larger factor is never the
     // best one, or not the first one.
@@ -1114,10 +1158,10 @@ public:
     for (size_t e = 0; e < edges.size(); e++) {
       const auto& from = weight.getEdges()[e];
       size_t begin = allRows.size();
-      uint8_t readings = 0;
+      Reading fromReading = Reading::TYPED;
       for (const Alternative* a : present[e]) {
-        if (allRows.size() == begin || allRows.back().field != a->field || readings != a->readings) {
-          readings = a->readings;
+        if (allRows.size() == begin || allRows.back().field != a->field || fromReading != a->from) {
+          fromReading = a->from;
           uint8_t in = 0;
           for (size_t l = 0; l < kept; l++) in |= (uint8_t)((int)allows(*a, lanes[l].reading) << l);
           allRows.push_back({.field = a->field, .lanes = in, .minNorm = from.minNorm,

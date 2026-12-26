@@ -66,7 +66,7 @@ void BM_Closeness(benchmark::State& state) {
   for (auto _ : state) {
     const auto& doc = docs[i++ % docs.size()];
     float score = fieldCloseness({std::span(doc.slots).first(slotCount), runs, values,
-                                  1.0f, 0.25f, 0.25f, noFrequentWord}, {scratch});
+                                  1.0f, {0.25f, 0.25f}, noFrequentWord}, {scratch});
     benchmark::DoNotOptimize(score);
   }
 #ifdef __linux__

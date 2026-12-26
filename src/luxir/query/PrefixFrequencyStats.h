@@ -34,6 +34,7 @@ struct PrefixUseStats {
   };
   std::vector<Segment> segments;
   PrefixFieldStats field;
+  int8_t live = -1;  // Unknown, no live match, or a live witness.
 
   explicit PrefixUseStats(size_t segmentCount) : segments(segmentCount) {}
 };

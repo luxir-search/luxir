@@ -93,6 +93,9 @@ public:
     return std::min(omissions, (int32_t)typed.places.size() - std::max(needed, 1));
   }
 
+  // The caret to exclude from single-place paths, if no place is required.
+  int32_t optionalCaretForSingletons() const;
+
   // Chosen once per request, for every weight.
   const Spellings& spellings(Context& context) const;
 

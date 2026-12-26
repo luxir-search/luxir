@@ -1961,6 +1961,11 @@ public:
       termFacts.bindFieldNorms(field, consumerSegments);
     }
 
+    bool hasLivePosting(const IndexReader::Segment& segment, const DecodedFieldRecord& field,
+                        TermsEnum& terms, int32_t deletes) {
+      return termFacts.hasLivePosting(segment, field, terms, deletes);
+    }
+
     // A query that scans the field's dictionary holds it first, in one
     // round across segments with the request's other declared reads.
     void bindDictionaries(CachedFieldInfo& field) {

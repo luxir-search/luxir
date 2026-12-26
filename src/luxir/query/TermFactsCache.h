@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <new>
 #include <span>
@@ -296,6 +297,7 @@ class TermFactsCache {
   MemPool& pool;
   IndexReader& reader;
   FieldInfoMap fieldInfoMap;
+  std::map<std::pair<const DecodedFieldRecord*, int64_t>, bool> livePostingWitnesses;
   RequestMemTracker* memoryTracker;
   TermReadResolver::Checkpoint checkpoint;
   // Borrowed request slot, armed only during serial materialization.
@@ -490,6 +492,9 @@ public:
     }
     return true;
   }
+
+  bool hasLivePosting(const IndexReader::Segment& segment, const DecodedFieldRecord& field,
+                      TermsEnum& terms, int32_t deletes);
 
   // A shared staged bind can retain request-pool allocations for sibling weights.
   // Callers must not rewind the request pool across any staged bind.

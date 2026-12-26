@@ -612,7 +612,8 @@ private:
       auto* needed = api::build::allocArray(places, original.size(), arena);
       std::ranges::copy(original, needed);
       auto& atCaret = needed[(size_t)words.text.caretPlace];
-      atCaret.caret = !atCaret.needed;
+      using Caret = TypedWords::Place::Caret;
+      atCaret.caret = atCaret.needed ? Caret::REQUIRED : Caret::OPTIONAL;
       atCaret.needed = true;
     }
     words.text.words.rules = *opts.words;

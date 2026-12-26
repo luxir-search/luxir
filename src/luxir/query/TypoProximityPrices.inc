@@ -54,8 +54,7 @@ class ProximityPrices : public Prices {
     ClosenessSource* source = nullptr;
     std::optional<NormsReader::Iterator> lengths = {};
     float factor = 0.0f;
-    float start = 0.0f;
-    float whole = 0.0f;
+    closeness::RunShares shares;
     int32_t doc = -1;
     int32_t norm = 0;
 
@@ -102,7 +101,7 @@ class ProximityPrices : public Prices {
   std::span<Floats> boundValues;
   std::span<Floats> boundLiterals;
   float mostFieldFactor = 0.0f;
-  float mostShare = 0.0f;
+  std::array<float, 2> mostWhole = {};
   int32_t singleField = -1;
   std::span<const Original> originals;
   std::vector<int32_t, MemPool::allocator<int32_t>>& chosen;
@@ -169,30 +168,7 @@ class ProximityPrices : public Prices {
         to = term;
       }
     }
-
-    static void mix(Floats& part, const Floats& best, const Floats& sum, size_t n, float tie) {
-      mixRounded(part, best, sum, n, tie);
-    }
   };
-
-  // GCC's vectorizer can fuse the products and add despite the scalar
-  // association barriers in disMaxScore. Keep the exact policy's products
-  // rounded separately, including when scoring a partial batch.
-#if defined(__GNUC__) && !defined(__clang__)
-  [[gnu::optimize("fp-contract=off")]]
-#endif
-  [[gnu::noinline]] static void mixRounded(Floats& part, const Floats& best, const Floats& sum, size_t n, float tie) {
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#endif
-    if (tie == 0.0f) {
-      std::copy_n(best.begin(), n, part.begin());
-      return;
-    }
-    for (size_t i = 0; i < n; ++i) {
-      part[i] = best[i] > NO_MATCH ? disMaxScore(best[i], sum[i], tie) : NO_MATCH;
-    }
-  }
 
   struct BoundCapture {
     ProximityPrices& prices;
@@ -217,9 +193,6 @@ class ProximityPrices : public Prices {
         }
       }
     }
-    static void mix(Floats& part, const Floats& best, const Floats& sum, size_t n, float tie) {
-      mixRounded(part, best, sum, n, tie);
-    }
   };
 
   float positionalLimit(std::span<const EdgePrices> text, size_t at, bool coupled, bool oneToken) {
@@ -236,8 +209,9 @@ class ProximityPrices : public Prices {
           literal = std::max(literal, boundLiterals[e][at]);
         }
       }
-      float upper = std::max(times(fields[0].start, standalone), times(mostShare, literal));
-      return times(plan.weight, times(mostFieldFactor, upper));
+      const auto& shares = fields[0].shares.single;
+      float upper = std::max(times(shares.start, standalone), times(shares.whole, literal));
+      return closeness::total(plan.weight, mostFieldFactor, upper);
     }
     struct Ops {
       ProximityPrices& scorer;
@@ -263,7 +237,7 @@ class ProximityPrices : public Prices {
         to.sum = std::max(to.sum, roundedClauseScore(from.sum + value));
         to.last = std::max(to.last, value);
         float link = rootEdge ? 0.0f
-            : roundedClauseScore(0.5f * roundedClauseScore(from.last + value));
+            : closeness::link(from.last, value);
         to.links = std::max(to.links, roundedClauseScore(from.links + link));
         if (literal != NO_MATCH && from.literal != NO_MATCH) {
           to.literal = std::max(to.literal, roundedClauseScore(from.literal + literal));
@@ -274,24 +248,22 @@ class ProximityPrices : public Prices {
                                   std::span<const Edge>(edges), Ops{*this, text, at, coupled && oneRun})[0];
     if (last.sum == NO_MATCH) return 0.0f;
     if (!std::isfinite(last.sum) || !std::isfinite(last.links)) return std::numeric_limits<float>::infinity();
-    float base = paths.places() == 1 ? 0.0f : 1.0f;
+    bool many = paths.places() > 1;
     float aligned;
     if (coupled && oneRun) {
-      float share = roundedClauseScore(base + fields[0].start);
-      aligned = times(share, last.sum);
-      if (last.literal != NO_MATCH) {
-        aligned = std::max(aligned, times(roundedClauseScore(share + fields[0].whole), last.literal));
-      }
+      const auto& shares = fields[0].shares.forRun(many);
+      aligned = times(shares.start, last.sum);
+      if (last.literal != NO_MATCH) aligned = std::max(aligned, times(shares.whole, last.literal));
     } else {
-      aligned = times(roundedClauseScore(base + mostShare), last.sum);
+      aligned = times(mostWhole[many], last.sum);
     }
-    float anywhere = paths.places() == 1 ? 0.0f : last.links;
-    return times(plan.weight, times(mostFieldFactor, std::max(anywhere, aligned)));
+    return closeness::total(plan.weight, mostFieldFactor, std::max(many ? last.links : 0.0f, aligned));
   }
 
   void boundRows(uint32_t wanted, std::span<Floats> limits, size_t n, std::span<const uint8_t> codes = {}) {
     for (auto& limit : limits) std::fill_n(limit.begin(), n, NO_MATCH);
     for (auto& best : parts) std::fill_n(best.begin(), n, NO_MATCH);
+    bool all = paths.all();
     bool mixed = (wanted >> wholes()) != 0;
     Floats optionalBonus;
     std::fill_n(optionalBonus.begin(), n, 0.0f);
@@ -301,7 +273,7 @@ class ProximityPrices : public Prices {
       if (oneRun) capture.literal = joint->literalUnits;
     }
     for (size_t l = 0; l < lanes.size(); ++l) {
-      bool complete = paths.all() && (wanted >> l & 1);
+      bool complete = all && (wanted >> l & 1);
       if (!complete && !mixed) continue;
       auto text = edgePrices.subspan(l * edges.size(), edges.size());
       for (size_t e = 0; e < edges.size(); ++e) {
@@ -312,22 +284,24 @@ class ProximityPrices : public Prices {
           std::fill_n(text[e].text.begin(), n, NO_MATCH);
         }
       }
-      if (!complete && paths.all()) continue;
+      if (!complete && all) continue;
       if (complete) {
         scoreComplete(limits[l].data(), n, [&](const Edge& edge) {
           return &text[(size_t)(&edge - edges.data())].text;
         });
       }
       for (size_t i = 0; i < n; ++i) {
+        if (all && limits[l][i] == NO_MATCH) continue;
         float bonus = positionalLimit(text, i, !codes.empty(), !codes.empty() && codes[i] == 1);
-        if (complete && limits[l][i] != NO_MATCH) {
-          limits[l][i] = times(lanes[l].factor, roundedClauseScore(limits[l][i] + bonus));
+        if (all) {
+          limits[l][i] = closeness::completeScore(limits[l][i], lanes[l].factor, bonus);
+        } else {
+          optionalBonus[i] = std::max(optionalBonus[i], times(lanes[l].factor, bonus));
         }
-        if (!paths.all()) optionalBonus[i] = std::max(optionalBonus[i], times(lanes[l].factor, bonus));
       }
     }
     if (!mixed) return;
-    if (!paths.all()) {
+    if (!all) {
       scoreEnough(limits[0].data(), n);
       for (size_t i = 0; i < n; ++i) {
         if (limits[0][i] != NO_MATCH) limits[0][i] = roundedClauseScore(limits[0][i] + optionalBonus[i]);
@@ -552,8 +526,9 @@ class ProximityPrices : public Prices {
   }
 
   float fromExactText(float text, float mixed, float factor, float bonus) const {
-    float a = times(factor, roundedClauseScore(text + bonus));
-    return paths.all() ? a : std::max(a, roundedClauseScore(mixed + times(factor, bonus)));
+    // In exact arithmetic each mixed part is at least its factored price
+    // in this reading, so factor * text cannot improve the mixed score.
+    return paths.all() ? closeness::completeScore(text, factor, bonus) : closeness::mixedScore(mixed, factor, bonus);
   }
 
   // Four covers the widest 2.5x total with room for binary32 roundoff in
@@ -563,7 +538,7 @@ class ProximityPrices : public Prices {
     if (paths.places() > 32768 || !(text >= std::numeric_limits<float>::min() * 65536.0f)) {
       return std::numeric_limits<float>::infinity();
     }
-    return text * (4.0f * std::max(1.0f, plan.weight * std::max(1.0f, mostShare)));
+    return text * (4.0f * std::max(1.0f, plan.weight * std::max(1.0f, mostWhole[0])));
   }
 
   float fieldLimit(const Field& field, std::span<const ClosenessValue> values, bool frequent) const {
@@ -587,26 +562,26 @@ class ProximityPrices : public Prices {
         const auto& before = slotBounds[i - 1];
         width += (int64_t)slot.geometry.first - before.geometry.last;
         if (before.present() && slot.present()) {
-          float link = roundedClauseScore(0.5f * roundedClauseScore(before.price + slot.price));
+          float link = closeness::link(before.price, slot.price);
           chain = roundedClauseScore(chain + link);
           anywhere = std::max(anywhere, chain);
         } else chain = 0.0f;
       }
       most = std::max(most, anywhere);
       if (!complete) continue;
-      float share = roundedClauseScore((end - start == 1 ? 0.0f : 1.0f) + field.start);
-      most = std::max(most, times(share, total));
-      if (field.whole == 0.0f || !allLiteral) continue;
+      const auto& shares = field.shares.forRun(end - start > 1);
+      most = std::max(most, times(shares.start, total));
+      if (shares.whole == shares.start || !allLiteral) continue;
       const auto& run = weight.getQuery().getLayout()->runs[(size_t)first.run];
       width += (int64_t)run.end - 1 - slotBounds[end - 1].geometry.last;
       if (values.empty() || std::ranges::any_of(values, [&](auto value) {
             int64_t size = (int64_t)value.end - value.start;
             return size == width || (frequent && size == width + 1);
           })) {
-        most = std::max(most, times(roundedClauseScore(share + field.whole), literal));
+        most = std::max(most, times(shares.whole, literal));
       }
     }
-    return times(plan.weight, times(field.factor, most));
+    return closeness::total(plan.weight, field.factor, most);
   }
 
   float positionalBonus(Field& field, const ProximityPlan::Field& planned,
@@ -614,9 +589,9 @@ class ProximityPrices : public Prices {
     kernel.resize(2 * largest);
     leads.resize(values.size());
     auto lead = [&](int32_t start) { return field.source->frequentLead(start); };
-    ClosenessField input{ready, weight.getQuery().getLayout()->runs, values, field.factor, field.start, field.whole};
+    ClosenessField input{ready, weight.getQuery().getLayout()->runs, values, field.factor, field.shares, {}, plan.weight};
     if (planned.frequent && !planned.frequent->words.empty()) input.frequentLead.emplace(lead);
-    return times(plan.weight, fieldCloseness(input, {kernel, leads}));
+    return fieldCloseness(input, {kernel, leads});
   }
 
   float bonus(std::span<const int32_t> path, size_t lane, int32_t doc, size_t batchDoc,
@@ -624,7 +599,7 @@ class ProximityPrices : public Prices {
     float best = 0.0f;
     for (size_t f = 0; f < fields.size(); ++f) {
       Field& field = fields[f];
-      if (field.factor == 0.0f || (path.size() == 1 && (field.start == 0.0f && field.whole == 0.0f))) continue;
+      if (field.factor == 0.0f || (path.size() == 1 && field.shares.single.whole == 0.0f)) continue;
       const auto* record = weight.getField((int32_t)f).segInfos.at(segment.ord);
       const auto& planned = plan.fields[f];
       slotBounds.clear();
@@ -642,16 +617,15 @@ class ProximityPrices : public Prices {
               const auto& alternative = *terms[t].alternative;
               const auto* sim = CachedFieldInfo::normFree(*record) ? alternative.bm25.normFree : alternative.bm25.scorer;
               const auto& label = labels[t]->label;
-              bool exact = matches[t].exact.test(batchDoc);
-              if (!planned.begun && !exact) continue;
+              auto kind = label.matchedKind(planned.begun, matches[t].exact.test(batchDoc));
+              if (!kind) continue;
               if (!field.source) openField(f);
               // A posting hit establishes that a sparse row has a norm.
               float price = completionPrice(alternative.weight, *sim, field.length(doc));
               slot.price = std::max(slot.price, price);
-              if (exact && label.literal) slot.literal = std::max(slot.literal, price);
+              if (*kind == ClosenessPlace::Kind::LITERAL) slot.literal = std::max(slot.literal, price);
               priced.push_back({&label, price});
-              singleKinds.push_back(!exact ? ClosenessPlace::Kind::BEGUN
-                  : label.literal ? ClosenessPlace::Kind::LITERAL : ClosenessPlace::Kind::FINISHED);
+              singleKinds.push_back(*kind);
             }
           }
         }
@@ -680,11 +654,11 @@ class ProximityPrices : public Prices {
           price = std::max(price, priced[i].price);
           if (singleKinds[i] == ClosenessPlace::Kind::LITERAL) literal = std::max(literal, priced[i].price);
         }
-        float forward = times(field.start, price);
+        float forward = times(field.shares.single.start, price);
         if (typed.last == run.end - 1) {
-          forward = std::max(forward, times(roundedClauseScore(field.start + field.whole), literal));
+          forward = std::max(forward, times(field.shares.single.whole, literal));
         }
-        best = std::max(best, times(plan.weight, times(field.factor, forward)));
+        best = std::max(best, closeness::total(plan.weight, field.factor, forward));
         continue;
       }
       if (occurrences.size() < path.size()) {
@@ -722,7 +696,7 @@ class ProximityPrices : public Prices {
   std::optional<float> singleBonus(int32_t doc, size_t at, float text, float floor, Probe& probe) {
     size_t f = (size_t)singleField;
     auto& field = fields[f];
-    if ((field.start == 0.0f && field.whole == 0.0f)) return 0.0f;
+    if (field.shares.single.whole == 0.0f) return 0.0f;
     const auto& typed = plan.edges[0].geometry[f];
     // With one eligible label, a longer word's text price is already u.
     // An exact hit needs the unboosted value as well.
@@ -736,8 +710,8 @@ class ProximityPrices : public Prices {
       u = completionPrice(a.weight, *sim, field.length(doc));
     }
     const auto& run = weight.getQuery().getLayout()->runs[(size_t)typed.run];
-    float share = literal ? roundedClauseScore(field.start + field.whole) : field.start;
-    float upper = times(plan.weight, times(field.factor, times(share, u)));
+    const auto& shares = field.shares.single;
+    float upper = closeness::total(plan.weight, field.factor, times(literal ? shares.whole : shares.start, u));
     if (fromExactText(text, 0.0f, lanes[0].factor, upper) < floor) return 0.0f;
     field.source->row(doc);
     auto values = field.source->intervals();
@@ -746,7 +720,7 @@ class ProximityPrices : public Prices {
       probe.singleton = true;
       if (typed.first != 0) return 0.0f;
       if (literal && typed.last == run.end - 1) return upper;
-      return times(plan.weight, times(field.factor, times(field.start, u)));
+      return closeness::total(plan.weight, field.factor, times(shares.start, u));
     }
     if (literal) {
       if (occurrences.empty()) occurrences.push_back(pool.make_vec<ClosenessPlace>());
@@ -759,7 +733,7 @@ class ProximityPrices : public Prices {
       // Longer occurrences can earn start alone, at the same tf-1 price.
       // If the literal supplies that much or the remaining bonus cannot
       // meet floor, there is no need to open the completion's position walk.
-      float longer = times(plan.weight, times(field.factor, times(field.start, u)));
+      float longer = closeness::total(plan.weight, field.factor, times(shares.start, u));
       if (exact >= longer || fromExactText(text, 0.0f, lanes[0].factor, longer) < floor) return exact;
     }
     return {};
@@ -831,21 +805,34 @@ class ProximityPrices : public Prices {
     int64_t aligned = (int64_t)last.last + 1;
     int64_t span = aligned - first.first;
     bool lead = plan.fields[0].frequent && !plan.fields[0].frequent->words.empty();
-    float I = straight.size() == 1 ? 0.0f : 1.0f;
-    float H = straight.size() <= 2 ? I * 0.5f
-        : 1.0f + 8.0f * (float)straight.size() * std::numeric_limits<float>::epsilon();
+    const auto& share = field.shares.forRun(straight.size() > 1);
     if (straight.size() > 32768) return nullptr;
+    // Up to 32768 slots, the dyadic padding and its sum with one are exact.
+    float H = straight.size() <= 2 ? closeness::link(share.exact, 0.0f)
+        : 1.0f + 8.0f * (float)straight.size() * std::numeric_limits<float>::epsilon();
     auto* shares = pool.make<Shares>();
-    for (size_t e = 0; e < shares->any.size(); ++e) {
-      bool saturated = e == shares->any.size() - 1;
-      float link = e >= 2 ? H : 0.0f;
-      float exact = saturated || (int64_t)e >= span ? I : 0.0f;
-      float start = saturated || (int64_t)e >= aligned ? roundedClauseScore(I + field.start) : exact;
-      float whole = saturated || (int64_t)e == width || (lead && (int64_t)e == (int64_t)width + 1)
-          ? roundedClauseScore(roundedClauseScore(I + field.start) + field.whole) : 0.0f;
-      shares->any[e] = std::max(link, start);
-      shares->literal[e] = std::max(shares->any[e], whole);
-    }
+    const auto saturated = (int64_t)shares->any.size() - 1;
+    auto fill = [&](int64_t from, int64_t to, float alignedShare) {
+      from = std::min(from, saturated);
+      to = std::min(to, saturated);
+      const auto atLink = std::clamp(int64_t{2}, from, to);
+      std::fill(shares->any.begin() + from, shares->any.begin() + atLink, alignedShare);
+      std::fill(shares->any.begin() + atLink, shares->any.begin() + to, std::max(H, alignedShare));
+    };
+    fill(0, span, 0.0f);
+    fill(span, aligned, share.exact);
+    fill(aligned, saturated, share.start);
+    shares->any.back() = std::max(H, share.start);
+    shares->literal = shares->any;
+    auto allowWhole = [&](int64_t code) {
+      if ((uint64_t)code <= (uint64_t)saturated) {
+        auto& limit = shares->literal[(size_t)code];
+        limit = std::max(limit, share.whole);
+      }
+    };
+    allowWhole(width);
+    if (lead) allowWhole((int64_t)width + 1);
+    allowWhole(saturated);
     return shares;
   }
 
@@ -871,13 +858,7 @@ class ProximityPrices : public Prices {
     }
   }
 
-#if defined(__GNUC__) && !defined(__clang__)
-  [[gnu::optimize("fp-contract=off")]]
-#endif
   bool boundBatch(size_t size, float floor) {
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#endif
     bool bounded = !batchEnds.empty() && floor > 0.0f;
     beforeFacts = {};
     if (bounded) {
@@ -926,14 +907,8 @@ class ProximityPrices : public Prices {
       if (SkipStats::enabled) {
         for (size_t i = 0; i < size; ++i) if (texts[i] != NO_MATCH) beforeFacts.set(i);
       }
-      for (size_t i = 0; i < size; ++i) {
-        float shared = coef[i] * texts[i];
-        float fieldBonus = fields[0].factor * shared;
-        float bonus = plan.weight * fieldBonus;
-        float upper = lanes[lane].factor * (texts[i] + bonus);
-        // Relative roundoff bounds need normal intermediate prices.
-        if (!path.joined.test(i) && texts[i] >= std::numeric_limits<float>::min() * 65536.0f && upper < floor) texts[i] = NO_MATCH;
-      }
+      TypedScoreBatch::cut(texts.data(), coef.data(), size, floor, plan.weight, fields[0].factor,
+                           lanes[lane].factor, path.joined);
     }
     return bounded;
   }
@@ -972,10 +947,9 @@ public:
       if (!record || (planned.ends && !record->valueEnds())) continue;
       auto& field = fields[f];
       field.factor = planned.factor;
-      field.start = planned.start;
-      field.whole = planned.whole;
+      field.shares = planned.shares;
       mostFieldFactor = std::max(mostFieldFactor, field.factor);
-      mostShare = std::max(mostShare, roundedClauseScore(field.start + field.whole));
+      for (bool many : {false, true}) mostWhole[many] = std::max(mostWhole[many], field.shares.forRun(many).whole);
       // The original analysis has one segmentation for this field. Do not
       // admit a path with a hole in its coverage of the query places.
       std::vector<int32_t> original;
@@ -1043,8 +1017,9 @@ public:
             std::span<Floats> limits, const NormMask* candidates = nullptr, float floor = 0.0f) {
     pollReadRequest();
     bool collectKinds = kinds && candidates && distance == Outline::CLOSE;
+    bool singleton = singleField >= 0 && wanted != 0;
     if (collectKinds) kinds->windows = windows;
-    if (singleField >= 0 && wanted != 0) {
+    if (singleton) {
       const auto& field = fields[(size_t)singleField];
       const auto& a = *terms[0].alternative;
       auto& out = limits[0];
@@ -1053,21 +1028,9 @@ public:
       auto* exact = collectKinds ? kinds->upper[1].data() : scratch[1].data();
       outlines[0].raiseSingleton(a, pool, weight, segment, windows, distance, mostBlocks, out.data(),
                                   expansions[a.completion->slot], candidates,
-                                  field.factor, field.start, roundedClauseScore(field.start + field.whole), plan.weight,
+                                  field.factor, field.shares.single, plan.weight, lanes[0].factor,
                                   longer, exact);
-      for (size_t i = 0; i < windows.count(); ++i) {
-        out[i] = times(lanes[0].factor, out[i]);
-        if (collectKinds) {
-          longer[i] = times(lanes[0].factor, longer[i]);
-          exact[i] = times(lanes[0].factor, exact[i]);
-        }
-      }
-      jointLook(windows, distance, limits, floor, [&](auto byLane, auto codes) {
-        boundRows((1u << this->limits()) - 1, byLane, codes.size(), codes);
-      });
-      return;
-    }
-    if (collectKinds) {
+    } else if (collectKinds) {
       size_t size = windows.count();
       for (auto& upper : kinds->upper) std::fill_n(upper.begin(), size, NO_MATCH);
       kinds->factors.fill(0.0f);
@@ -1083,17 +1046,17 @@ public:
         for (auto& upper : kinds->upper) most = std::max(most, upper[i]);
         // Another kind can supply the singleton bonus. Keep the text
         // winner whenever its text plus that common ceiling can compete.
-        float bonus = times(plan.weight, times(mostFieldFactor, times(mostShare, most)));
+        float bonus = closeness::total(plan.weight, mostFieldFactor, times(mostWhole[0], most));
         for (size_t k = 0; k < KINDS; ++k) {
-          kinds->upper[k][i] = std::isfinite(bonus)
-              ? times(kinds->factors[k], roundedClauseScore(kinds->upper[k][i] + bonus))
-              : std::numeric_limits<float>::infinity();
+          auto& text = kinds->upper[k][i];
+          if (!std::isfinite(bonus)) text = std::numeric_limits<float>::infinity();
+          else if (text != NO_MATCH) text = closeness::completeScore(text, kinds->factors[k], bonus);
         }
       }
     } else {
       raiseRows(windows, distance, wanted, mostBlocks, candidates);
     }
-    boundRows(wanted, limits, windows.count());
+    if (!singleton) boundRows(wanted, limits, windows.count());
     jointLook(windows, distance, limits, floor, [&](auto byLane, auto codes) {
       boundRows((1u << this->limits()) - 1, byLane, codes.size(), codes);
     });

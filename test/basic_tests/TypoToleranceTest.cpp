@@ -139,6 +139,7 @@ protected:
   size_t matched = 0, corrected = 0, joined = 0, lacking = 0;  // by checkScorers
 
   void checkScorers(const Oracle::Query& q);
+  void checkDecimalScorers(bool proximity);
   void checkTally(Query::Weight& weight, IndexReader::Segment& segment, const std::vector<int32_t>& docs,
                   const std::vector<float>& scores);
   void checkFloors(Query::Weight& weight, IndexReader::Segment& segment, const std::vector<int32_t>& docs,
@@ -315,7 +316,11 @@ protected:
       bool hasValues = std::ranges::any_of(q.fields, &Oracle::Field::value);
       for (int32_t i = 0; i < (int32_t)q.places.size(); i++) {
         const auto& p = q.places[(size_t)i];
-        places.push_back({(TypedWords::Link)p.next, p.needed, p.caret});
+        using Caret = TypedWords::Place::Caret;
+        auto& place = places.emplace_back();
+        place.next = (TypedWords::Link)p.next;
+        place.needed = p.needed || p.caret;
+        if (p.caret) place.caret = p.needed ? Caret::REQUIRED : Caret::OPTIONAL;
         if (hasText) written.push_back({.form = p.word, .first = i, .unfinished = p.unfinished});
         if (hasValues) {
           written.push_back({.form = p.word, .group = 1, .first = i, .kind = Kind::VALUE, .unfinished = p.unfinished});
@@ -386,6 +391,7 @@ protected:
   void proximityFields(Oracle::Query& q) const {
     q.closeness = 1.0f;
     for (auto& field : q.fields) {
+      field.frequentWords = bool(reader->findFrequentWords(field.name));
       bool ends = field.name != "body_w";
       field.begun = ends;
       field.start = field.whole = ends ? 0.25f : 0.0f;
@@ -441,12 +447,12 @@ void expectSame(const Oracle::Unit& expected, const Spellings::Edge& actual, Rea
     EXPECT_EQ(e.edits, a.edits);
     EXPECT_EQ(e.discount, a.discount);
     EXPECT_EQ(e.count, a.count);
-    for (size_t f = 0; f < e.docFreq.size(); f++) EXPECT_EQ(e.docFreq[f], actual.scoredDocFreq(a, f));
-    for (Reading reading : READINGS) {
-      bool allowed = (int)reading >= (int)e.from && reading <= loosest
-          && !(reading == Reading::SPACING && e.kind == Oracle::Kind::CORRECTION);
-      EXPECT_EQ(allowed, a.allowedIn(reading));
+    for (size_t f = 0; f < e.docFreq.size(); f++) {
+      if (e.kind == Oracle::Kind::SPLIT && e.docFreq[f] == 0) EXPECT_EQ(Spelling::Presence::ABSENT, a.in(f));
+      else EXPECT_EQ(e.docFreq[f], actual.scoredDocFreq(a, f));
     }
+    EXPECT_EQ((int)e.from, (int)a.from);
+    EXPECT_LE(a.from, loosest);
   }
 }
 
@@ -480,8 +486,8 @@ void expectSame(const Spellings& expected, const Spellings& actual) {
       const Spelling& s = e.spellings[j];
       const Spelling& t = a.spellings[j];
       SCOPED_TRACE(s.term);
-      EXPECT_EQ(std::tie(s.term, s.second, s.group, s.kind, s.readings, s.edits, s.discount, s.count),
-                std::tie(t.term, t.second, t.group, t.kind, t.readings, t.edits, t.discount, t.count));
+      EXPECT_EQ(std::tie(s.term, s.second, s.group, s.kind, s.from, s.edits, s.discount, s.count),
+                std::tie(t.term, t.second, t.group, t.kind, t.from, t.edits, t.discount, t.count));
       EXPECT_TRUE(std::ranges::equal(s.docFreq, t.docFreq));
     }
   }
@@ -843,9 +849,9 @@ struct SplitReference {
                          const std::string& first, const std::string& second) {
     Halves halves;
     size_t base = 0;
+    double all = 0, firsts = 0, seconds = 0, firstDocs = 0, secondDocs = 0;
     for (const auto& segment : reader.segments()) {
       Block hasFirst, hasSecond;  // the documents with each half: whether as neighbors
-      double all = 0, firsts = 0, seconds = 0, docs = (double)segment.maxDoc();  // words
       for (size_t doc = base; doc < base + (size_t)segment.maxDoc(); doc++) {
         auto words = wordsOf(texts[doc]);
         bool neighbors = std::ranges::adjacent_find(words, [&](const auto& a, const auto& b) {
@@ -862,9 +868,11 @@ struct SplitReference {
       for (size_t at = 0; at < rarer.size(); at += BLOCK) {
         halves.blocks.emplace_back(rarer.begin() + (int64_t)at, rarer.begin() + (int64_t)std::min(at + BLOCK, rarer.size()));
       }
-      double rare = (double)rarer.size();
-      if (rare > 0) halves.byChance += rare * (1 - std::exp(-firsts * seconds / all * (all - docs) / all / rare));
+      firstDocs += (double)hasFirst.size();
+      secondDocs += (double)hasSecond.size();
     }
+    double rare = std::min(firstDocs, secondDocs);
+    if (rare > 0) halves.byChance = -rare * std::expm1(-firsts * seconds / all * (all - (double)base) / all / rare);
     return halves;
   }
 
@@ -1029,8 +1037,7 @@ TEST_F(TypoToleranceTest, splitsFromSamples) {
 }
 
 // Strewn at random the halves would be next to each other in 323 documents. 224
-// may be that few by accident, 223 not. What is expected of several segments depends
-// on what is in each.
+// may be that few by accident, 223 not. The expectation uses all documents.
 TEST_F(TypoToleranceTest, splitsThatChanceExplains) {
   struct Case { int segments, pairs; bool isSplit; };
   for (auto [segments, pairs, isSplit] : {Case{1, 223, false}, {1, 224, true}, {3, 180, false}, {3, 270, true}}) {
@@ -1064,8 +1071,7 @@ TEST_F(TypoToleranceTest, splitsThatOnlyTheLargestSampleRefuses) {
   EXPECT_EQ("", splitOf("abcd", 2048));
 }
 
-// Words that are hardly ever in the same segment meet by chance less often than their
-// numbers in all of them say.
+// Chance uses the field totals even when the halves mostly occur in different segments.
 TEST_F(TypoToleranceTest, splitsOfUnlikeSegments) {
   for (int segments : {1, 2}) {
     std::vector<Doc> bodies[2];
@@ -1077,9 +1083,28 @@ TEST_F(TypoToleranceTest, splitsOfUnlikeSegments) {
     }
     for (int i = 0; i < segments; i++) ASSERT_TRUE(helper.indexAll(bodies[i], UpdateMessage::COMMIT).success);
     reader = helper.getIndexWriter()->snapshots.readers.getReader();
-    EXPECT_EQ(segments == 1 ? "" : "data base", splitOf("database"));
+    EXPECT_EQ("", splitOf("database"));
     helper.clear();
   }
+}
+
+TEST_F(TypoToleranceTest, repartitioningCanChangeASplitSample) {
+  constexpr int32_t block = Postings::DOCS_BLOCK_SIZE;
+  std::vector<Doc> docs;
+  for (int i = 0; i < 32 * block; ++i) {
+    bool adjacent = i >= 10 * block && i < 10 * block + block / 2;
+    docs.push_back(flatdoc("body_w", adjacent ? "alpha beta" : "alpha other beta"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  EXPECT_EQ("alpha beta", splitOf("alphabeta", 16 * block));
+
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll(std::span(docs).first(block / 2), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.indexAll(std::span(docs).subspan(block / 2), UpdateMessage::COMMIT).success);
+  reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(2u, reader->segments().size());
+  EXPECT_EQ("", splitOf("alphabeta", 16 * block));
 }
 
 // The same against the reference, with halves in several fields and few or many
@@ -1241,7 +1266,8 @@ TEST_F(TypoToleranceTest, values) {
                                flatdoc("id", "3", "tag_s", "summers-winter"),
                                flatdoc("id", "4", "body_w", "amazon.com com amazin")}, UpdateMessage::COMMIT).success);
   reader = helper.getIndexWriter()->snapshots.readers.getReader();
-  std::vector<TypedWords::Place> places{{TypedWords::Link::MARK}, {}};
+  std::vector<TypedWords::Place> places(2);
+  places.front().next = TypedWords::Link::MARK;
   std::vector<TypedWords::Field> fields{{"body_w", 1.0f, 0}, {"tag_s", 1.0f, 1}, {"id", 1.0f, 2}};
   auto spell = [&](std::vector<TypedWords::Word> words) {
     MemPool pool;
@@ -1549,12 +1575,7 @@ void TypoToleranceTest::checkLimits(Query::Weight& weight, IndexReader::Segment&
 void TypoToleranceTest::checkScorers(const Oracle::Query& q) {
   auto referenceRules = rules();
   referenceRules.caretReplacements = q.closeness > 0.0f;
-  std::vector<Oracle::Document> raw;
-  if (q.closeness > 0.0f && std::ranges::any_of(docs, &Oracle::Document::deleted)) {
-    raw = docs;
-    for (auto& doc : raw) doc.deleted = false;
-  }
-  Oracle oracle(raw.empty() ? docs : raw, q, referenceRules);
+  Oracle oracle(docs, q, referenceRules);
   Typed typed(q, rules());
   std::optional<Geometry> geometry;
   if (q.closeness > 0.0f) geometry.emplace(q, typed.written);
@@ -1573,7 +1594,7 @@ void TypoToleranceTest::checkScorers(const Oracle::Query& q) {
   MemPool pool;
   Query::Context context(pool, *reader);
   query.validateLogical(context.planningContext());
-  auto* scoring = query.createWeight(context, Query::NEED_SCORES);
+  auto* scoring = query.createWeight(context, Query::NEED_SCORES, q.boost);
   auto* matching = query.createWeight(context, 0);
   bool splits = std::ranges::any_of(query.spellings(context).edges, [](const auto& edge) {
     return std::ranges::contains(edge.spellings, Spelling::Kind::SPLIT, &Spelling::kind);
@@ -1585,7 +1606,7 @@ void TypoToleranceTest::checkScorers(const Oracle::Query& q) {
     std::vector<int32_t> expected;
     std::vector<Oracle::Match> matches;
     for (int32_t doc = 0; doc < maxDoc; doc++) {
-      auto m = oracle.match(base + doc);
+      auto m = oracle.match(base + doc, Oracle::Paths::TEXT_WINNERS, true, true);
       if (!m) continue;
       expected.push_back(doc);
       matches.push_back(*m);
@@ -1721,6 +1742,11 @@ void TypoToleranceTest::checkScorers(const Oracle::Query& q) {
 }
 
 TEST_F(TypoToleranceTest, proximityScorers) {
+  auto& cache = luxirNode->getWordRows();
+  auto cap = cache.limit();
+  auto restore = scope_guard([&] { cache.setMaxBytes(cap); });
+  cache.setMaxBytes(8 << 20);
+  SearchOverridesGuard route(ClosenessSource::routeForTests);
   const std::string terms[] = {"spider", "man", "homecoming", "spiderman", "splash", "spiderlike",
                                "turnkey", "torn", "key", "installation", "keyinstallation",
                                "harry", "poter", "potter", "blad", "blade", "runner"};
@@ -1768,6 +1794,11 @@ TEST_F(TypoToleranceTest, proximityScorers) {
 
   for (size_t segmentSize : {docs.size(), size_t{12}}) {
     ASSERT_NO_FATAL_FAILURE(indexProximityScorers(segmentSize));
+    auto* wordRows = reader->wordRows();
+    for (auto field : FIELDS) wordRows->prime(reader->path(), field);
+    wordRows->opened(*reader);
+    cache.waitIdle();
+    ClosenessSource::routeForTests = ClosenessSource::Route::AUTO;
     auto compare = [&](std::initializer_list<Oracle::Place> places, int32_t any = 0, int32_t omissions = 0) {
       Oracle::Query q{.places = places, .fields = {{.name = "title_w"}, {.name = "body_w", .weight = 1.6f}},
                       .tie = 0.25f, .minMatch = any, .omissions = omissions, .lengths = {{4, 8}}};
@@ -1794,6 +1825,9 @@ TEST_F(TypoToleranceTest, proximityScorers) {
       ASSERT_NO_FATAL_FAILURE(checkScorers(q));
     }
     for (size_t repeat = 0; repeat < 22; ++repeat) {
+      constexpr ClosenessSource::Route routes[] = {ClosenessSource::Route::AUTO, ClosenessSource::Route::CURSORS,
+                                                  ClosenessSource::Route::MASKED, ClosenessSource::Route::ROWS};
+      ClosenessSource::routeForTests = routes[repeat % std::size(routes)];
       std::vector<Oracle::Place> places;
       for (size_t i = 0, n = 1 + rng() % 4; i < n; ++i) {
         places.push_back({terms[rng() % std::size(terms)], (int32_t)i});
@@ -1811,7 +1845,131 @@ TEST_F(TypoToleranceTest, proximityScorers) {
       if (q.minMatch == 0) q.omissions = (int32_t)(rng() % 2);
       q.tie = (rng() % 2 ? 0.0f : 0.3f);
       proximityFields(q);
+      auto decimal = [&] { return (float)(1 + rng() % 99) / 100.0f; };
+      q.closeness = 1.0f + decimal();
+      q.boost = 2.0f + decimal();
+      for (auto& field : q.fields) {
+        field.closeness = decimal();
+        if (field.name == "body_w") continue;
+        field.start = decimal();
+        field.whole = decimal();
+      }
       ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+    }
+  }
+}
+
+void TypoToleranceTest::checkDecimalScorers(bool proximity) {
+  SCOPED_TRACE(testing::UnitTest::GetInstance()->random_seed());
+  constexpr size_t leaf = 192;
+  docs.resize(leaf * 2);
+  for (size_t i = 0; i < leaf; ++i) {
+    for (auto field : FIELDS) {
+      auto& value = docs[i].fields[std::string(field)].emplace_back();
+      auto add = [&](std::string_view word) { value.push_back({std::string(word), (int32_t)value.size()}); };
+      for (auto word : {"velvet", "lantern", "cobalt"}) {
+        for (size_t n = rng() % 4; n > 0; --n) add(word);
+      }
+      for (size_t n = rng() % 6; n > 0; --n) add("dust");
+      if (value.empty()) add("dust");
+    }
+    docs[leaf + i] = docs[i];
+  }
+  ASSERT_NO_FATAL_FAILURE(indexProximityScorers(leaf));
+  auto decimal = [&] { return (float)(1 + rng() % 99) / 100.0f; };
+  for (int32_t n = 0; n < 6; ++n) {
+    SCOPED_TRACE(n);
+    Oracle::Query q{.places = {{"velvet", 0}, {"lantern", 1}, {"cobalt", 2}},
+                    .fields = {{.name = "title_w"}, {.name = "body_w"}, {.name = "note_w"}},
+                    .tie = decimal(), .minMatch = n % 3, .loosest = Oracle::Reading::TYPED};
+    if (proximity) {
+      proximityFields(q);
+      q.closeness = 0.5f + decimal();
+    }
+    q.boost = 2.0f + decimal();
+    for (auto& field : q.fields) {
+      field.weight = 0.5f + decimal();
+      field.closeness = decimal();
+      if (field.name == "body_w") continue;
+      field.start = decimal();
+      field.whole = decimal();
+    }
+    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+  }
+}
+
+TEST_F(TypoToleranceTest, decimalScorers) {
+  checkDecimalScorers(false);
+}
+
+TEST_F(TypoToleranceTest, proximityDecimalScorers) {
+  checkDecimalScorers(true);
+}
+
+TEST_F(TypoToleranceTest, proximityDecimalSharesAtTiedFloors) {
+  for (int i = 0; i < 6; ++i) {
+    auto& doc = docs.emplace_back();
+    doc.fields["title_w"] = {{{"blade", 0}, {"runner", 1}}};
+  }
+  for (size_t leaf : {docs.size(), size_t{2}}) {
+    indexProximityScorers(leaf);
+    Oracle::Query q{.places = {{"blade", 0}, {"runner", 1}}, .fields = {{.name = "title_w"}}};
+    proximityFields(q);
+    for (const auto& [start, whole] : {std::pair{0.1f, 0.2f}, {0.2f, 0.2f}, {0.45f, 0.1f}}) {
+      q.fields[0].start = start;
+      q.fields[0].whole = whole;
+      const auto plain = std::format(R"({{"simple_query":{{"q":"blade runner","fields":["title_w"],"operator":"and",
+                       "proximity":{{"start":{},"whole":{}}}}}}})", start, whole);
+      for (float boost : {1.0f, 3.1f}) {
+        q.boost = boost;
+        const auto expected = Oracle(docs, q, rules()).ranked();
+        ASSERT_GE(expected.size(), 3u);
+        auto query = boost == 1.0f ? plain : std::format(R"({{"boost":{{"query":{},"boost":{}}}}})", plain, boost);
+        for (const auto floor : {expected.front().score, std::nextafter(expected.front().score, 0.0f)}) {
+          auto req = localReq(helper.getSearchEngine());
+          parseQueryRequest(std::format(R"({{"query":{},"min_score":{},"limit":3,
+                           "get_scores":true,"fields":["id"],"count_limit":0}})", query, floor),
+                            req->rawRequest(), req->mr);
+          req->collection("main").execute(-2);
+          ASSERT_OK(req);
+          const auto* found = req->docList();
+          ASSERT_NE(found, nullptr) << query << ' ' << floor << '\n' << req->toString();
+          ASSERT_EQ(found->row_count, 3) << query << ' ' << floor;
+          auto ids = std::get<api::ColStr>(found->columns.at("id").kind).v;
+          auto scores = std::get<api::ColFloat>(found->columns.at("_score_").kind).v;
+          for (size_t i = 0; i < ids.size(); ++i) {
+            EXPECT_EQ(std::to_string(expected[i].doc), ids[i]);
+            EXPECT_EQ(std::bit_cast<uint32_t>(expected[i].score), std::bit_cast<uint32_t>(scores[i]));
+          }
+        }
+        ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      }
+    }
+  }
+}
+
+TEST_F(TypoToleranceTest, proximityAnyWordCorrectedAndBoosted) {
+  for (int i = 0; i < 6; ++i) {
+    auto& doc = docs.emplace_back();
+    doc.fields["title_w"] = {{{"blade", 0}, {"runner", 1}}};
+  }
+  indexProximityScorers(2);
+  Oracle::Query q{.places = {{"blaxe", 0}, {"runnez", 1}}, .fields = {{.name = "title_w"}},
+                  .minMatch = 1, .replaceMissing = false};
+  proximityFields(q);
+  q.fields[0].whole = 0.0f;  // A correction can reach the full upper share at the start.
+  const auto corrected = Oracle(docs, q, rules()).ranked();
+  ASSERT_EQ(docs.size(), corrected.size());
+  for (const auto& hit : corrected) {
+    ASSERT_TRUE(std::ranges::all_of(hit.parts, [](const auto& part) { return part.reading == Oracle::Reading::CORRECTED; }));
+  }
+  for (float boost : {1.0f, 3.0f, 2.7f, 3.1f, 0.91f}) {
+    q.boost = boost;
+    for (float weight : {0.73f, 1.0f, 1.17f}) {
+      SCOPED_TRACE(std::format("{} {}", boost, weight));
+      q.closeness = weight;
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      if (HasFailure()) return;
     }
   }
 }
@@ -1841,7 +1999,7 @@ TEST_F(TypoToleranceTest, proximityCompletePathFixtures) {
     proximityFields(turn);
     auto match = Oracle(docs, turn, rules()).match(0);
     ASSERT_TRUE(match);
-    EXPECT_EQ(match->parts.front().reading, Oracle::Reading::SPACING);
+    EXPECT_EQ(match->parts.front().reading, Oracle::Reading::TYPED);
     ASSERT_NO_FATAL_FAILURE(checkScorers(turn));
   }
 }
@@ -2075,9 +2233,9 @@ TEST_F(TypoToleranceTest, proximityStepsWithFilterAndFacet) {
   for (const auto* req : {off.get(), on.get()}) {
     const auto* facet = req->docList()->ops.find("cats");
     ASSERT_NE(facet, nullptr);
-    EXPECT_EQ((std::map<std::string, int64_t>{{"y", 4}}), counts(*(**facet).facetResult()));
+    EXPECT_EQ((std::map<std::string, int64_t>{{"y", 3}}), counts(*(**facet).facetResult()));
   }
-  Oracle::Query q{.places = {{"dune", 0}, {"mess", 1, Oracle::Link::SPACE, true, true}},
+  Oracle::Query q{.places = {{"dune", 0}, {.word = "mess", .position = 1, .unfinished = true, .caret = true}},
                   .fields = {{.name = "title_w"}}, .omissions = 1};
   proximityFields(q);
   q.closeness = 1.4f;
@@ -2086,7 +2244,7 @@ TEST_F(TypoToleranceTest, proximityStepsWithFilterAndFacet) {
   Oracle oracle(docs, q);
   auto ids = std::get<api::ColStr>(on->docList()->columns.at("id").kind).v;
   auto scores = std::get<api::ColFloat>(on->docList()->columns.at("_score_").kind).v;
-  ASSERT_EQ(ids.size(), 4u);
+  ASSERT_EQ(ids.size(), 3u);
   for (size_t i = 0; i < ids.size(); ++i) {
     auto match = oracle.match(std::stoi(std::string(ids[i])));
     ASSERT_TRUE(match);
@@ -2444,7 +2602,6 @@ TEST_F(TypoToleranceTest, completionScorers) {
     auto& readers = helper.getIndexWriter()->snapshots.readers;
     readers.testSetFilterCache(std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0}));
     reader = readers.getReader();
-    for (auto& doc : docs) doc.deleted = false;
     for (int i = 0; i < 12; i++) {
       auto q = randomQuery(2 + rng() % 2);
       q.fields = {{.name = "body_w", .weight = 1.5f}, {.name = "title_w"},
@@ -2574,6 +2731,7 @@ TEST_F(TypoToleranceTest, randomCaretSplits) {
           auto text = random() % 2 == 0 ? left[random() % left.size()] : right[random() % right.size()];
           tokens.push_back({text, j});
         }
+        if (random() % 16 == 0) tokens.push_back({"bladerunnerup", (int32_t)tokens.size()});
       }
     }
     indexDocs(32);
@@ -2639,7 +2797,6 @@ TEST_F(TypoToleranceTest, randomCaretCorrections) {
     auto& readers = helper.getIndexWriter()->snapshots.readers;
     readers.testSetFilterCache(std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0}));
     reader = readers.getReader();
-    for (auto& doc : docs) doc.deleted = false;
     for (int i = 0; i < 7; i++) {
       auto term = std::string("abcdefghijkl").substr(0, 4 + rng() % 5);
       if (i % 2) term[rng() % term.size()] = 'x';
@@ -2647,7 +2804,7 @@ TEST_F(TypoToleranceTest, randomCaretCorrections) {
                       .fields = {{.name = "body_w"}, {.name = "title_w", .weight = 0.5f},
                                  {.name = "tag_s", .value = true}},
                       .tie = i % 2 ? 0.0f : 0.2f, .omissions = i % 2,
-                      .lengths = std::pair(4, 6)};
+                      .lengths = i % 2 ? std::optional(std::pair(4, 6)) : std::nullopt};
       if (i % 3 == 0) q.places.pop_back();
       SCOPED_TRACE(describe(q));
       checkScorers(q);
@@ -2664,7 +2821,7 @@ TEST_F(TypoToleranceTest, caretMayBeMissingOnlyOnAnEmptyList) {
   indexDocs(1);
   auto run = [&](std::string word, std::optional<int32_t> only, int32_t below) {
     Oracle::Query q{.places = {{"bound", 0}, {"for", 1},
-                               {.word = std::move(word), .position = 2, .needed = true, .unfinished = true, .caret = true}},
+                               {.word = std::move(word), .position = 2, .unfinished = true, .caret = true}},
                     .fields = {{.name = "body_w"}}, .omissions = 1, .omitCaretIfEmpty = true};
     Typed typed(q, rules());
     TypoQuery query(typed.words, q.tie, q.minMatch);
@@ -2678,7 +2835,7 @@ TEST_F(TypoToleranceTest, caretMayBeMissingOnlyOnAnEmptyList) {
     req->collection("main").execute(-2);
     if (req->ok()) {
       auto reference = docs;
-      if (only) for (size_t i = 0; i < reference.size(); i++) reference[i].deleted = (int32_t)i != *only;
+      if (only) for (size_t i = 0; i < reference.size(); i++) reference[i].filtered = (int32_t)i != *only;
       if (below == 1) {
         q.loosest = Oracle::Reading::SPACING;
         q.correctAbsentCaret = true;
@@ -3003,7 +3160,6 @@ TEST_F(TypoToleranceTest, scorers) {
     size_t perSegment = longQueries ? 30 : round % 4 == 3 ? 6000 : 40 + rng() % 300;  // also more than a window
     if (farApart) indexFarApart();
     else indexRandom(perSegment > 1000 ? 1 : 1 + rng() % 3, perSegment);
-    for (auto& doc : docs) doc.deleted = false;  // scorers do not know them
     for (int i = 0; i < (farApart || perSegment > 1000 ? 6 : 16); i++) {
       auto q = randomQuery(longQueries ? 6 + rng() % 2 : 1 + rng() % 5);
       q.tie = rng() % 2 ? 0.0f : 0.3f;

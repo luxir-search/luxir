@@ -161,18 +161,15 @@ class PostingClosenessSource final : public ClosenessSource {
     auto& members = *pool.make_vec<Member>();
     bool pair = label.shape == Shape::BEGUN_SPLIT;
     std::string_view prefix = pair ? label.second : label.term;
-    auto kind = [&](std::string_view term) {
-      if (label.corrected || term != prefix) return Kind::BEGUN;
-      return label.literal ? Kind::LITERAL : Kind::FINISHED;
-    };
+    const auto kinds = label.kinds(begun);
     if (label.shape == Shape::TERMS) {
-      if (begun) for (auto word : label.words) {
+      if (kinds.completion) for (auto word : label.words) {
         if ((members.size() & 255) == 0) pollReadRequest();
-        if (auto* cursor = literal(word, nullptr)) members.push_back({cursor, Kind::BEGUN});
+        if (auto* cursor = literal(word, nullptr)) members.push_back({cursor, *kinds.completion});
       }
-    } else if (!begun) {
-      if (!label.corrected) if (auto* cursor = literal(prefix, pair ? nullptr : label.firstTerm)) {
-        members.push_back({cursor, kind(prefix)});
+    } else if (!kinds.completion) {
+      if (kinds.exact) if (auto* cursor = literal(prefix, pair ? nullptr : label.firstTerm)) {
+        members.push_back({cursor, *kinds.exact});
       }
     } else {
       MemPool scratch(pool.upstream_resource());
@@ -183,7 +180,7 @@ class PostingClosenessSource final : public ClosenessSource {
         if ((visited++ & 255) == 0) pollReadRequest();
         auto word = matching.termView();
         if (auto* cursor = open(word, [&] { return std::optional(dictionary.postingsState()); })) {
-          members.push_back({cursor, kind(word)});
+          members.push_back({cursor, *kinds.at(kinds.exact && word == prefix)});
         }
       }
     }
@@ -205,7 +202,8 @@ class PostingClosenessSource final : public ClosenessSource {
     bool pair = label.shape == Shape::SPLIT || label.shape == Shape::BEGUN_SPLIT;
     if (pair) set.left = ordinal(label.term);
     std::string_view word = pair ? label.second : label.term;
-    if (label.shape == Shape::TERMS) {
+    const auto kinds = label.kinds(begun);
+    if (label.shape == Shape::TERMS && kinds.completion) {
       auto& found = *pool.make_vec<uint32_t>();
       for (auto term : label.words) {
         pollReadRequest();
@@ -214,13 +212,13 @@ class PostingClosenessSource final : public ClosenessSource {
       }
       std::ranges::sort(found, [&](uint32_t a, uint32_t b) { check(); return a < b; });
       set.terms = found;
-    } else if (label.shape == Shape::TERM || label.shape == Shape::SPLIT || !begun) {
-      if (!label.corrected) set.exact = ordinal(word);
+    } else if (!kinds.completion) {
+      if (kinds.exact) set.exact = ordinal(word);
     } else {
       auto& dictionary = terms();
       if (dictionary.seekCeil(word) && std::string_view(dictionary.term()).starts_with(word)) {
         set.first = (uint32_t)dictionary.ord();
-        if (dictionary.term() == word && !label.corrected) set.exact = set.first;
+        if (kinds.exact && dictionary.term() == word) set.exact = set.first;
         std::string end(word);
         while (!end.empty() && (unsigned char)end.back() == 255) end.pop_back();
         if (!end.empty()) end.back() = (char)((unsigned char)end.back() + 1);
@@ -239,12 +237,9 @@ class PostingClosenessSource final : public ClosenessSource {
     return rowWords;
   }
 
-  static Kind kind(const Label& label, bool exact) {
-    return !exact ? Kind::BEGUN : label.literal ? Kind::LITERAL : Kind::FINISHED;
-  }
-
   void readFromRows(const Label& label, auto& out) {
     const auto& set = ordinals(label);
+    const auto kinds = label.kinds(begun);
     const auto words = readRow();
     bool pair = label.shape == Shape::SPLIT || label.shape == Shape::BEGUN_SPLIT;
     auto wants = [&](uint32_t ord) {
@@ -255,7 +250,7 @@ class PostingClosenessSource final : public ClosenessSource {
     for (const auto& word : words) {
       if ((at++ & 255) == 0) pollReadRequest();
       if (!wants(word.ordinal)) continue;
-      Kind how = kind(label, word.ordinal == set.exact);
+      Kind how = *kinds.at(word.ordinal == set.exact);
       if (!pair) {
         out.push_back({word.first, word.last, how});
       } else if (word.first > 0) {
@@ -280,6 +275,7 @@ class PostingClosenessSource final : public ClosenessSource {
     auto& te = terms();
     ChunkedArray<TermsEnum::PostingsState> states(pool, (size_t)te.numTerms());
     uint32_t exact = NO_ORDINAL;
+    const auto kinds = label.kinds(begun);
     auto add = [&] {
       if ((states.size() & 255) == 0) pollReadRequest();
       auto state = te.postingsState();
@@ -293,7 +289,7 @@ class PostingClosenessSource final : public ClosenessSource {
     } else {
       PrefixTermsEnum matching(te, prefix);
       while (matching.next()) {
-        if (!label.corrected && matching.termView() == prefix) exact = (uint32_t)te.ord();
+        if (kinds.exact && matching.termView() == prefix) exact = (uint32_t)te.ord();
         add();
       }
     }
@@ -321,6 +317,7 @@ class PostingClosenessSource final : public ClosenessSource {
     }
     const auto before = positions->stats();
     const auto matches = positions->read(doc);
+    const auto kinds = label.kinds(begun);
     if (SkipStats::enabled) {
       SkipStats::proximityUnionWalks += (int64_t)(positions->stats().walks - before.walks);
       SkipStats::proximityUnionPostings += (int64_t)(positions->stats().postings - before.postings);
@@ -329,7 +326,7 @@ class PostingClosenessSource final : public ClosenessSource {
     if (label.shape != Shape::BEGUN_SPLIT) {
       for (const auto& hit : matches) {
         check();
-        out.push_back({hit.first, hit.last, kind(label, hit.ordinal == state.exact)});
+        out.push_back({hit.first, hit.last, *kinds.at(hit.ordinal == state.exact)});
       }
     } else {
       auto next = left.data();
@@ -339,7 +336,7 @@ class PostingClosenessSource final : public ClosenessSource {
         if (next == end) break;
         next = screaming::gallopLowerBound(next, end, hit.first - 1);
         if (next != end && *next == hit.first - 1) {
-          out.push_back({*next, hit.last, kind(label, hit.ordinal == state.exact)});
+          out.push_back({*next, hit.last, *kinds.at(hit.ordinal == state.exact)});
         }
       }
     }
@@ -372,7 +369,7 @@ class PostingClosenessSource final : public ClosenessSource {
       }
     };
     if (label.shape == Shape::TERM) {
-      append(literal(label.term, label.firstTerm), label.literal ? Kind::LITERAL : Kind::FINISHED);
+      append(literal(label.term, label.firstTerm), *label.kinds(begun).exact);
     } else if ((label.shape == Shape::PREFIX || label.shape == Shape::TERMS) && begun && route != Route::CURSORS) {
       readFromWalk(label, {}, out);
     } else if (label.shape == Shape::PREFIX || label.shape == Shape::TERMS) {
@@ -398,7 +395,7 @@ class PostingClosenessSource final : public ClosenessSource {
           if (next != end && *next == position + 1) out.push_back({position, position + 1, kind});
         }
       };
-      if (label.shape == Shape::SPLIT) pair(literal(label.second, label.secondTerm), Kind::FINISHED);
+      if (label.shape == Shape::SPLIT) pair(literal(label.second, label.secondTerm), *label.kinds(begun).exact);
       else if (begun && route != Route::CURSORS) readFromWalk(label, from, out);
       else {
         size_t visited = 0;

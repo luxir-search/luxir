@@ -19,6 +19,14 @@ class WordRowsSearch;
 // takes the right term from the beginning. A corrected union uses words.
 struct ClosenessLabel {
   enum class Shape : uint8_t { TERM, PREFIX, TERMS, SPLIT, BEGUN_SPLIT };
+  using Kind = ClosenessPlace::Kind;
+
+  struct Kinds {
+    std::optional<Kind> exact;
+    std::optional<Kind> completion;
+
+    std::optional<Kind> at(bool whole) const { return whole ? exact : completion; }
+  };
 
   Shape shape = Shape::TERM;
   std::string_view term;
@@ -28,6 +36,22 @@ struct ClosenessLabel {
   CachedTermInfo* secondTerm = nullptr;
   bool literal = false;       // the original analyzed token, when its whole term is there
   bool corrected = false;     // corrected prefixes have no exact/finished member
+
+  Kinds kinds(bool begun) const {
+    const auto whole = literal ? Kind::LITERAL : Kind::FINISHED;
+    if (shape == Shape::TERM) return {whole, {}};
+    if (shape == Shape::SPLIT) return {Kind::FINISHED, {}};
+    return {shape == Shape::TERMS || corrected ? std::nullopt : std::optional(whole),
+            begun ? std::optional(Kind::BEGUN) : std::nullopt};
+  }
+
+  std::optional<Kind> matchedKind(bool begun, bool exact) const {
+    auto possible = kinds(begun);
+    // A begun split's text match verifies adjacency but does not identify
+    // whether the right word is exact. Its positions can still prove that.
+    if (shape == Shape::BEGUN_SPLIT && !possible.completion) return possible.exact;
+    return possible.at(exact);
+  }
 };
 
 struct PricedClosenessLabel {

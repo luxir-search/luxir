@@ -289,7 +289,7 @@ TEST_F(TypedTextTest, scoringLayoutFollowsOriginalWordsThroughPointDeduplication
   EXPECT_TRUE(original && mark && join && unfinished);
   const TypedLayout::Word source{0, 0, 0, TypedLayout::Origin::ORIGINAL};
   Spelling split{.term = "blade", .second = "runner", .kind = Spelling::Kind::SPLIT};
-  Spelling free{.term = "color", .kind = Spelling::Kind::CORRECTION, .readings = 1};
+  Spelling free{.term = "color", .kind = Spelling::Kind::CORRECTION, .from = Reading::TYPED};
   EXPECT_EQ(source.spelling(split), TypedLayout::Origin::SPLIT);
   EXPECT_EQ(source.spelling(free), TypedLayout::Origin::FREE_CORRECTION);
 }

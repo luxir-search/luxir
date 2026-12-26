@@ -33,8 +33,8 @@ float score(const ClosenessField& field) {
   return fieldCloseness(field, {scratch, leads});
 }
 
-float product(const ClosenessField& field, std::span<const uint8_t> frequent) {
-  Oracle::Field shares{.start = field.start, .whole = field.whole};
+float product(const ClosenessField& field, std::span<const uint8_t> frequent, float start, float whole) {
+  Oracle::Field shares{.start = start, .whole = whole};
   float best = 0.0f;
   for (size_t v = 0; v < field.values.size(); ++v) {
     const auto interval = field.values[v];
@@ -92,7 +92,7 @@ TEST(ClosenessTest, HolesAndEvidenceBelongToTheSameValue) {
     asked.push_back(start);
     return start == 100;
   };
-  ClosenessField field{.slots = slots, .runs = runs, .values = values, .start = 0.0f, .frequentLead = frequent};
+  ClosenessField field{.slots = slots, .runs = runs, .values = values, .shares = {0.0f, 0.25f}, .frequentLead = frequent};
   EXPECT_EQ(score(field), 0.0f);
   EXPECT_EQ(asked, (std::vector<int32_t>{201}));
   auto actual = [&](int32_t start) {
@@ -217,11 +217,13 @@ TEST(ClosenessTest, RandomAgainstProduct) {
         EXPECT_EQ(++calls[at], 1);
         return frequent[at] != 0;
       };
+      float factor = (float)random(101) / 100.0f;
+      float startShare = (float)random(101) / 100.0f;
+      float wholeShare = (float)random(101) / 100.0f;
       ClosenessField field{std::span(slots).first(n), runs, std::span(values).first(valueCount),
-                           (float)random(101) / 100.0f, (float)random(5) / 8.0f,
-                           (float)random(5) / 8.0f, lead};
+                           factor, {startShare, wholeShare}, lead};
       EXPECT_EQ(std::bit_cast<uint32_t>(score(field)),
-                std::bit_cast<uint32_t>(product(field, std::span(frequent).first(valueCount))));
+                std::bit_cast<uint32_t>(product(field, std::span(frequent).first(valueCount), startShare, wholeShare)));
     }
   }
 }

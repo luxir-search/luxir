@@ -9,9 +9,11 @@ struct Paths {
   size_t required;   // places
   size_t omissions;  // that a document may have nevertheless
   size_t rows = 2;
+  int32_t optionalCaret;
 
   explicit Paths(const TypoQuery& query)
-      : typed(query.getTyped().places), required((size_t)query.requiredPlaces()), omissions((size_t)query.getOmissions()) {}
+      : typed(query.getTyped().places), required((size_t)query.requiredPlaces()), omissions((size_t)query.getOmissions()),
+        optionalCaret(query.optionalCaretForSingletons()) {}
 
   size_t places() const { return typed.size(); }
   bool all() const { return required == places(); }
@@ -167,9 +169,20 @@ std::span<Cell> followPaths(const Paths& paths, const PathStates& states, std::s
       for (size_t s = 0; s < states.count; s++) ops.take(to[states.take(s, edge.places)], from[s]);
     }
   }
-  return row(paths.places());
+  auto last = row(paths.places());
+  if (paths.optionalCaret >= 0 && states.count == paths.places()) {
+    // At this omission count a path takes one singleton edge. Its place must be finished.
+    Cell start;
+    ops.begin(start, true);
+    ops.begin(last.back(), false);
+    for (const Edge& edge : edges) {
+      if (edge.places == 1 && edge.first != paths.optionalCaret && ops.open(edge)) ops.take(last.back(), start);
+    }
+  }
+  return last;
 }
 
 // Readings as a set.
 constexpr uint8_t bitOf(Reading reading) { return (uint8_t)(1 << (int)reading); }
 constexpr uint8_t ALL_READINGS = (uint8_t)((1 << std::size(READINGS)) - 1);
+constexpr uint8_t allowedFrom(Reading from) { return (uint8_t)((ALL_READINGS << (int)from) & ALL_READINGS); }

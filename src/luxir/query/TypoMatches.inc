@@ -264,14 +264,14 @@ public:
       }
       if (alternatives.empty()) continue;
       if (byKind) {
-        std::ranges::stable_sort(alternatives, {}, [](const auto* a) { return std::pair(a->readings, a->kind()); });
+        std::ranges::stable_sort(alternatives, {}, [](const auto* a) { return std::pair(a->from, a->kind()); });
       } else {
-        std::ranges::stable_sort(alternatives, {}, &TypoWeight::Alternative::readings);
+        std::ranges::stable_sort(alternatives, {}, &TypoWeight::Alternative::from);
       }
       for (const auto* a : alternatives) {
         auto kind = byKind ? a->kind() : TypoWeight::Kind::FINISHED;
-        if (groups.empty() || groups.back().readings != a->readings || groups.back().kind != kind) {
-          groups.push_back({.readings = a->readings, .kind = kind, .begin = present.size(),
+        if (groups.empty() || groups.back().readings != allowedFrom(a->from) || groups.back().kind != kind) {
+          groups.push_back({.readings = allowedFrom(a->from), .kind = kind, .begin = present.size(),
                             .end = 0, .docs = 0, .bits = pool.make<Bits>()});
         }
         present.emplace_back(*a, segment, expansions);
@@ -286,7 +286,7 @@ public:
     terms = pool.copy_span(std::span(present));
     next = pool.make_span<int32_t>(terms.size());
     std::ranges::transform(terms, next.begin(), &Reader::firstUnread);
-    if (paths.joins() || !states.byOmitted) cells = pool.make_span<Bits>(paths.rows * states.count);
+    if (paths.joins() || !states.byOmitted || paths.optionalCaret >= 0) cells = pool.make_span<Bits>(paths.rows * states.count);
     lacking = pool.make_span<Bits>(states.byOmitted ? states.count : 1);
   }
 
@@ -348,8 +348,8 @@ public:
   // Adds the documents that have all places by one of these readings.
   void addComplete(uint8_t readings, Bits& to) {
     if (none) return;
-    readings = weight.widestOf(readings);
-    if (!joined && std::has_single_bit(readings) && readings == weight.widestOf(wanted.readings)) {
+    readings = std::bit_floor(readings);
+    if (!joined && std::has_single_bit(readings) && readings == std::bit_floor(wanted.readings)) {
       return add(to, lacking[0], words);
     }
     for (; readings != 0; readings &= (uint8_t)(readings - 1)) {
@@ -381,7 +381,9 @@ public:
     if (none) return;
     size_t most = wanted.omissible;
     std::span<const Bits> reached = lacking;
-    if (joined) reached = follow(PathStates(paths.places() - most, most, true), wanted.readings);
+    if (joined || (paths.optionalCaret >= 0 && most + 1 == paths.places())) {
+      reached = follow(PathStates(paths.places() - most, most, true), wanted.readings);
+    }
     for (size_t w = 0, count = words; w < count; w++) {
       uint64_t left = ~complete[w];
       for (size_t k = 1; k <= most; k++) {
