@@ -15,6 +15,8 @@
 
 namespace luxir {
 
+struct SpellingChoice;
+
 // How freely a document's words are read, and what that costs its score. A
 // document takes the reading that gives it the best score.
 enum class Reading : uint8_t {
@@ -41,6 +43,7 @@ struct TypedWords {
 
   struct Place {
     Link next = Link::SPACE;
+    bool needed = false;  // may not be missing: at the caret, or typed with a sign for it
 
     bool operator==(const Place&) const = default;
   };
@@ -86,8 +89,9 @@ struct TypedWords {
     int64_t splitShare = 800;
     // Of the documents with the rarer half of a split at most about as many are
     // read, evenly spread: a sixteenth of them first, then a quarter, then all, until
-    // it is certain which split most documents have. If it never is, the estimates
-    // decide. So a split is exact unless both halves are in more documents.
+    // it is certain which split most documents have, and that chance does not explain
+    // it. If it never is, the estimates decide. So a split is exact unless both halves
+    // are in more documents.
     int64_t splitSample = 32768;
     Reading loosest = Reading::CORRECTED;
     // A word that is nowhere is replaced at no cost, in every reading. Without
@@ -158,6 +162,27 @@ struct Spelling {
 // word is anywhere, how often, and how far its closest replacement is, are
 // facts about the word in all groups.
 //
+// A word that is somewhere is not split into two that stand next to each other
+// more rarely than by chance. With the words of a field strewn at random over its
+// N documents, about
+//   E = D * (1 - exp(-P / D)),  P = A * B / T * (T - N) / T
+// of them would have the two, where A and B are the occurrences of each, T is
+// those of all words, of which N have none behind them, and D the documents that
+// have the rarer one. Each segment has its own E from its own numbers, and these E are
+// added up. A field in which n documents have the two has no such split if
+//   sqrt(n + 1) + 3 < sqrt(E),
+// a distance that small numbers do not reach by accident. If the rarer word is in
+// more than splitSample documents, that is decided by the largest sample and not by
+// all of them: n is of it, and E in proportion. The decision depends on the
+// segments and the two words and on nothing else, so a merge can change it for a
+// split near that line.
+// A word that is nowhere keeps the split: nothing says what else it may be.
+//
+// Known loss: "thename", which is in 2 documents, is not split into "the name",
+// which is in 59,109, because by chance it would be in 76,440. Letting a split
+// pass that is in many times the documents of the word would not tell such cases
+// apart: some that are meant are in 30 times as many, some that are not in 150.
+//
 // Plain data that points only into the pool it was made in. It depends on the
 // terms and frequencies of the segments, so on the reader's core, and on
 // everything in TypedWords but the weights.
@@ -195,7 +220,22 @@ struct Spellings {
   // Uses the request's allowance for examined dictionary terms. A word whose
   // search it ends has no corrections, rather than some that depend on the
   // order of the segments, and the request a warning.
-  static const Spellings& choose(Query::Context& context, const TypedWords& typed);
+  // Given a list's choice, it takes that or extends it if the typed words still
+  // agree, and typed and its backing data must live in the request pool.
+  static const Spellings& choose(Query::Context& context, const TypedWords& typed, SpellingChoice* choice = nullptr);
+};
+
+// The list's choice, in the request pool. Lists of one request can run at the
+// same time on one segment, so sharing belongs to the list, never to a request
+// and segment. Only serial planning accesses this data. The typed words and
+// spellings already live in the request pool. As all steps of the list use it,
+// what it takes is charged and reported to what stays with the list.
+struct SpellingChoice {
+  MultiTermBudget& budget;
+  ExecutionWarnings& warnings;
+  const TypedWords* typed = nullptr;
+  const Spellings* spellings = nullptr;
+  const IndexReader* reader = nullptr;
 };
 
 } // namespace luxir

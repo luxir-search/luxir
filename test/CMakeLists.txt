@@ -149,7 +149,7 @@ endif()
 
 # luxir_test runs its tests one at a time and they mostly wait, so ctest gets it
 # in parts, which -j runs at once. Tests that compare timings run alone.
-set(luxir_timing_tests "BackgroundGateBuildTest.*")
+set(luxir_timing_tests "BackgroundGateBuildTest.*:TypoToleranceTest.longText")
 foreach(shard RANGE 0 7)
   add_test(NAME luxir_test_${shard} COMMAND luxir_test --gtest_brief=1 --gtest_print_time=0
            "--gtest_filter=-${luxir_timing_tests}" WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")

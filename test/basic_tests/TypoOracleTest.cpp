@@ -309,6 +309,58 @@ TEST(TypoOracleTest, optionalWords) {
   }
 }
 
+TEST(TypoOracleTest, omissions) {
+  std::vector docs{doc({"web cam color"}), doc({"webcam color"}), doc({"webcam"}), doc({"web colour"}), doc({"color"})};
+  float web = idf(2, 5), cam = idf(1, 5), color = idf(3, 5);
+  float join = 0.5f * idf(2, 5), colour = 0.2f * color;
+  float all = web + cam + color, joined = 0.5f * (idf(2, 5) + color);
+  auto q = query("web cam color");
+  // The factor is on the document if it has all words, else on each place.
+  q.omissions = 1;
+  EXPECT_EQ(scores(docs, q), (Scores{all, joined, 0.1f * join, 0.1f * (web + colour), 0}));
+  // What lacks one place is not scored as if it lacked two.
+  q.omissions = 2;
+  EXPECT_EQ(scores(docs, q), (Scores{all, joined, 0.1f * join, 0.1f * (web + colour), 0.01f * color}));
+  // The words that must be there. A join covers two.
+  q.places[2].needed = true;
+  EXPECT_EQ(scores(docs, q), (Scores{all, joined, 0, 0.1f * (web + colour), 0.01f * color}));
+  q.places[0].needed = true;
+  EXPECT_EQ(scores(docs, q), (Scores{all, joined, 0, 0.1f * (web + colour), 0}));
+  q.places[1].needed = true;
+  EXPECT_EQ(scores(docs, q), (Scores{all, joined, 0, 0, 0}));
+  q = query("web cam color");
+  q.minMatch = 1;
+  q.places[1].needed = true;
+  EXPECT_EQ(scores(docs, q), (Scores{all, join + color, join, 0, 0}));
+
+  // Words in readings that do not go together are not all words.
+  docs = {doc({"summers wi fi"}), doc({"wifi"})};
+  q = query("sumers wifi");
+  q.loosest = Reading::SPACING;
+  q.omissions = 1;
+  EXPECT_EQ(scores(docs, q), (Scores{0.1f * idf(1, 2), 0.1f * idf(1, 2)}));
+}
+
+TEST(TypoOracleTest, orderWithOmissions) {
+  auto order = [](const std::vector<Oracle::Document>& docs) {
+    auto q = query("red shoes");
+    q.fields = {{.name = "title", .weight = 10.0f, .bm25 = {0.0f, 0.75f}}, {.name = "body", .weight = 0.1f, .bm25 = {0.0f, 0.75f}}};
+    q.omissions = 1;
+    std::string out;
+    for (const auto& m : Oracle(docs, q).ranked()) {
+      out += std::format("{}{} ", m.doc, m.guarded ? " guarded" : m.lacks > 0 ? " lacks one" : "");
+    }
+    return out;
+  };
+  // Behind the last document that has all words uncorrected everything goes by score.
+  EXPECT_EQ(order({doc({"red"}), doc({}, {"red shoe"}), doc({}, {"red shoes"}), doc({"red shoe"})}),
+            "3 2 guarded 0 lacks one 1 ");
+  EXPECT_EQ(order({doc({"red"}), doc({}, {"red shoe"}), doc({"shoes"}), doc({"red shoe"})}),
+            "3 2 lacks one 0 lacks one 1 ");
+  // Corrected words may be worth more to a document that has the typed ones too.
+  EXPECT_EQ(order({doc({"red"}), doc({"red shoe"}, {"red shoes"})}), "1 guarded 0 lacks one ");
+}
+
 TEST(TypoOracleTest, closeness) {
   std::vector docs{
     doc({"a b"}), doc({"a b x"}), doc({"x a b"}), doc({"a x b"}), doc({"a x x b"}), doc({"b a"}),

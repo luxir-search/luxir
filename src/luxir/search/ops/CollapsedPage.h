@@ -40,6 +40,7 @@ struct CollapsedPageSettings {
   void (*releaseMembers)(SearchOp::Calculator&) = nullptr;
   // Row operation columns, computed for each emitted group head.
   std::span<const ExtraColumn> rowColumns = {};
+  std::optional<int64_t> foundComplete = {};
 };
 
 void emitCollapsedPage(const CollapsedPageSettings& settings,

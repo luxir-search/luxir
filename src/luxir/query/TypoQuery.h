@@ -3,8 +3,10 @@
 
 #pragma once
 
+#include <algorithm>
 #include <optional>
 
+#include "ListStep.h"
 #include "Query.h"
 #include "Spellings.h"
 
@@ -20,10 +22,30 @@ namespace luxir {
 // missing there is no reading of the whole, so each edge takes its own best one.
 // A document has the score of its best edges and reading. None are listed for
 // that: it is the best path over the places.
+//
+// If some may be omitted, documents that have all words are joined by others that lack as
+// few as possible. These score as where words may be missing, times a tenth for each
+// place that they lack.
 class TypoQuery final : public Query {
+public:
+  static constexpr int32_t MAX_OMISSIONS = 2;
+
+  // What a list does to find more. First it has the documents with all words, and
+  // corrections only of those that are nowhere. While these are fewer than `below`, they are
+  // joined by those with any correction or a word less, and then by those with one less
+  // again, up to `missing`. With `below` 0 it stays with the first.
+  struct Relax {
+    int64_t below = 20;
+    int32_t missing = MAX_OMISSIONS;
+  };
+
+private:
   TypedWords typed;
   float tie;
   int32_t minMatch;
+  int32_t omissions;
+  int32_t needed;  // places
+  SpellingChoice* choice;
 
 public:
   // Look for windows to pass over whatever that costs.
@@ -33,16 +55,30 @@ public:
   public:
     // How the current document's words were read, if all of them have to match.
     virtual std::optional<Reading> reading() = 0;
+    // How many places the current document lacks, of those that may be omitted.
+    virtual int32_t lacks() = 0;
+    // Pass over the documents that lack a word. Before the first one is asked for.
+    virtual void onlyComplete() = 0;
   };
 
-  // minMatch is how many places have to be covered, 0 for all of them.
-  TypoQuery(const TypedWords& typed, float tie, int32_t minMatch);
+  // minMatch is how many places have to be covered, or 0 for all of them. Only then may a
+  // document lack some nevertheless, as many as omissions says. It always has the needed
+  // ones, and one at least.
+  TypoQuery(const TypedWords& typed, float tie, int32_t minMatch, int32_t omissions = 0, SpellingChoice* choice = nullptr);
+  // The query of a request that relaxes: the step of its list, or where `steps` has none all
+  // words with any correction. A query that does not is just made, and never has steps.
+  static Query* relaxed(ParseContext& context, const StepSlot& steps, std::string_view type, const TypedWords& typed,
+                        float tie, const Relax& relax);
 
   const TypedWords& getTyped() const { return typed; }
   float getTie() const { return tie; }
   int32_t requiredPlaces() const {
     int32_t n = (int32_t)typed.places.size();
-    return minMatch <= 0 ? n : std::min(minMatch, n);
+    return minMatch <= 0 ? n : std::clamp(minMatch, needed, n);
+  }
+  // How many places a document may lack.
+  int32_t getOmissions() const {
+    return std::min(omissions, (int32_t)typed.places.size() - std::max(needed, 1));
   }
 
   // Chosen once per request, for every weight.

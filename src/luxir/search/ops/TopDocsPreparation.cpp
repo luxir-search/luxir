@@ -4,6 +4,7 @@
 #include "luxir/search/ops/TopDocsReq.h"
 #include "luxir/query/NumericPredicateQuery.h"
 #include "luxir/query/ReadDeclarer.h"
+#include "luxir/query/TypoQuery.h"
 
 namespace luxir {
 
@@ -154,7 +155,9 @@ void TopDocsReq::runSourceSelection(SourceSelectionTiming timing) {
     return planning.lookupExistingFilterUse(
         *query, preparation.placement == TopDocsPlacement::ROOT_OP, scalar);
   };
-  if (preparation.pureCountShape && canOmitWeightForCacheFirstMembership(*query)
+  // Which documents have all words, and their scores, is not in a cached set.
+  bool mayOmit = !mayLackWords();
+  if (mayOmit && preparation.pureCountShape && canOmitWeightForCacheFirstMembership(*query)
       && !directCountAvailable(*query, *view)
       && cache != nullptr && cache->enabled()) {
     auto candidate = lookupWholeCount();
@@ -168,7 +171,7 @@ void TopDocsReq::runSourceSelection(SourceSelectionTiming timing) {
   }
 
   bool cacheFirstTopKCount = false;
-  if (cacheFirstMembershipUse == nullptr
+  if (mayOmit && cacheFirstMembershipUse == nullptr
       && preparation.placement == TopDocsPlacement::ROOT_OP
       && !QueryPrep::disableWholeMembershipPlanForTests
       && preparation.exactCountTopKShape
@@ -194,7 +197,7 @@ void TopDocsReq::runSourceSelection(SourceSelectionTiming timing) {
   bool cacheFirstExactDomain = false;
   bool constantExactDomainRanking = requirements.needRankedDocs
       && scoreProfile.kind != Query::ScoreProfile::Kind::VARIABLE;
-  bool canOmitForExactDomain = collapse == nullptr && diversify == nullptr
+  bool canOmitForExactDomain = mayOmit && collapse == nullptr && diversify == nullptr
       && !preparation.routedFilters
       && preparation.placement == TopDocsPlacement::ROOT_OP
       && requirements.needExactDomain && !sortPlan.useFieldSort
@@ -233,7 +236,7 @@ void TopDocsReq::runSourceSelection(SourceSelectionTiming timing) {
 
   bool cacheFirstFieldSort = false;
   bool cacheFirstFieldSortShape =
-      collapse == nullptr && diversify == nullptr
+      mayOmit && collapse == nullptr && diversify == nullptr
       && preparation.placement == TopDocsPlacement::ROOT_OP
       && !QueryPrep::disableWholeMembershipPlanForTests
       && requirements.needRankedDocs && sortPlan.useFieldSort
@@ -302,6 +305,13 @@ bool TopDocsReq::mayComposeExactCountTopK() const {
       && !disableTopKCountComposition && sourceSelection->exactCountTopK;
 }
 
+// Groups in the order of a metric of all their documents have no front.
+bool TopDocsReq::mayLackWords() const {
+  return step != nullptr && step->words != nullptr
+      && (collapse == nullptr || topDocsProto.collapse->sort.empty())
+      && (requirements.needRankedDocs || reportCount);
+}
+
 void TopDocsReq::declareReads(ReadDeclarer& reads) const {
   assert(sourceSelection);
   const auto& selected = *sourceSelection;
@@ -334,6 +344,7 @@ void TopDocsReq::declareReads(ReadDeclarer& reads) const {
       reads.independentRoot(*query, planning, membership, {WeightRole::BOUNDED_COUNT});
     }
   }
+  if (mayLackWords()) reads.independentRoot(*step->words, planning, membership, {WeightRole::WORDS});
   if (separateFilters) declareFilterReads(reads, filters, planning, selected.requestFlags);
   if (hasOrdinaryExactDomain() && buildsSeparateExactDomain()) {
     reads.independentRoot(*preparation.domainQuery, planning, membership, {WeightRole::EXACT_DOMAIN});
@@ -352,7 +363,6 @@ void TopDocsReq::materialize() {
   for (auto* use : residentExactDomainUses) use->replayAcceptedWarnings(record);
   int32_t requestFlags = selected.requestFlags;
   int32_t mainWeightFlags = selected.mainWeightFlags;
-  bool exactCountTopK = selected.exactCountTopK;
   bool cacheFirstTopKCount = selected.cacheFirstTopKCount;
   bool cacheFirstFieldSort = selected.cacheFirstFieldSort;
   bool cacheFirstVariableRanking = selected.cacheFirstVariableRanking;
@@ -394,6 +404,15 @@ void TopDocsReq::materialize() {
       skipCount(SkipStats::sparseFilteredTopKUnionReroutes);
     }
   }
+  if (mayLackWords()) {
+    wordsWeight = qcontext->createRootWeight(const_cast<TypoQuery&>(*step->words), Query::membershipWeightFlags(requestFlags),
+                                             {WeightRole::WORDS});
+  }
+  // One pass that ranks and counts leaves nothing to compose.
+  bool countsInRanking = weight != nullptr && weight->tallies() && !weight->needsPrepare()
+      && requirements.needRankedDocs && !sortPlan.useFieldSort && collapse == nullptr && diversify == nullptr
+      && !preparation.estimateCount && (requirements.needsCount() || requirements.needExactDomain);
+  bool exactCountTopK = selected.exactCountTopK && !countsInRanking;
   Query::Weight* countWeight = nullptr;
   Query::Weight* rankingWeight = nullptr;
   bool newComposition = exactCountTopK && weight != nullptr && !weight->canComposeExactCountTopK();
@@ -419,7 +438,7 @@ void TopDocsReq::materialize() {
       provedSegments[(size_t)segment.ord] = 1;
     }
   }
-  if (weight != nullptr && mayComposeExactCountTopK()
+  if (weight != nullptr && mayComposeExactCountTopK() && !countsInRanking
       && !weight->needsPrepare()
       && (weight->canComposeExactCountTopK() || forcedComposition || !provedSegments.empty())
       // A constant-score ranking pass is bounded only when no collector
@@ -461,7 +480,10 @@ void TopDocsReq::materialize() {
   FilterCache::Use* wholeMembershipUse = nullptr;
   bool wholeConstantRanking = false;
   bool pureCount = preparation.pureCountShape && filterWeights.empty();
+  // A count known from before does not tell how many documents have all words, and these
+  // cost more to count apart than all do while ranking.
   bool wholeTopKCount = !QueryPrep::disableWholeMembershipPlanForTests
+      && !(countsInRanking && wordsWeight != nullptr)
       && preparation.exactCountTopKShape
       && (cacheFirstTopKCount
           || (weight != nullptr && !weight->needsPrepare()))
@@ -688,11 +710,12 @@ void TopDocsReq::materialize() {
     countLimitProven = minMatches >= requirements.countLimit;
   }
   estimateCount = preparation.estimateCount && boundedCount;
+  tallies = countsInRanking && !countLimitProven;
   // A bounded count that metadata does not settle is counted apart from
   // ranking: an unscored pass stops once the total passes the limit, and
   // ranking prunes from its first page instead of holding its threshold
   // until the limit is reached. Constant scoring keeps its windowed drain.
-  if (boundedCount && !countLimitProven && !estimateCount
+  if (boundedCount && !countLimitProven && !estimateCount && !tallies
       && !disableBoundedCountSplit && weight != nullptr && !weight->needsPrepare()
       && weight->allowsPruning() && !weight->isConstantScoring()) {
     int64_t remaining = requirements.countLimit;

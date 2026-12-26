@@ -511,11 +511,14 @@ struct SkipStats {
   // Documents scored by each reading of typed words that all have to match.
   static inline std::array<int64_t, 3> typoDocsByReading{};
   static inline int64_t typoDocsPassedOver{};
+  static inline int64_t typoDocsScored{};       // by any reading, for a list or its front
+  static inline int64_t typoFrontDocsScored{};  // for the front of a list alone
 
   static void reset() {
     typoTermsExamined = 0;
     typoDocsByReading = {};
     typoDocsPassedOver = 0;
+    typoDocsScored = typoFrontDocsScored = 0;
     rowOperationRows = rowOperationLeafPlans = 0;
     docBlocksDecoded = 0;
     catalogVisits = 0;

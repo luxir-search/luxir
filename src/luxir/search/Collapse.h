@@ -580,6 +580,11 @@ public:
     else return keys[caps.entryKeys[slot]];
   }
 
+  size_t perKey() const {
+    if constexpr (Single) return 1;
+    else return caps.perKey;
+  }
+
   // Hash/equality callbacks point to the key vectors, whose addresses are stable.
   GroupAdmission(const GroupAdmission&) = delete;
   GroupAdmission& operator=(const GroupAdmission&) = delete;

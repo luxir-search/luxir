@@ -41,6 +41,10 @@ namespace luxir::test {
 //
 //   (sum of factor * part) * popularity
 //
+// With omissions the documents that have all words are followed by those that lack
+// one place, then two: they score as if words may be missing, but are worth a tenth
+// for each place. A document takes the interpretations that lack fewest.
+//
 // Tokens and typed words are valid UTF-8 in indexed form, the same in every
 // field.
 class TypoOracle {
@@ -50,6 +54,7 @@ public:
   enum class Reading : uint8_t { TYPED, SPACING, CORRECTED };
   static constexpr Reading READINGS[] = {Reading::TYPED, Reading::SPACING, Reading::CORRECTED};
   static constexpr float FACTORS[] = {1.0f, 0.5f, 0.2f};
+  static constexpr float LACKING[] = {1.0f, 0.1f, 0.01f};  // by places that the document lacks
 
   static constexpr int32_t MAX_CORRECTIONS = 64;
   static constexpr float FURTHER_EDIT = 0.25f;
@@ -65,6 +70,7 @@ public:
     std::map<std::string, std::vector<Value>> fields = {};
     std::vector<double> popularity = {};
     bool deleted = false;  // counts in every statistic, matches nothing
+    int32_t segment = 0;
   };
 
   // What stands between a typed word and the next one. Nothing joins across a
@@ -75,6 +81,7 @@ public:
     std::string word = {};
     int32_t position = 0;
     Link next = Link::SPACE;
+    bool needed = false;  // never missing
   };
 
   struct Field {
@@ -97,6 +104,7 @@ public:
     float tie = 0.0f;
     float closeness = 0.0f;   // w, 0 is off; counts only if all words are required
     int32_t minMatch = 0;     // places a document must cover, 0 for all
+    int32_t omissions = 0;    // places it may lack, behind those that have all
     // Letters from which one and two edits are allowed. Unset: 5 and 9, and 4
     // and 7 for a correction Rules::common times as frequent as the typed word.
     std::optional<std::pair<int32_t, int32_t>> lengths = {};
@@ -166,6 +174,9 @@ public:
     std::vector<Part> parts = {};
     float text = 0.0f;
     float bonus = 0.0f;
+    // With omissions:
+    int32_t lacks = 0;     // places
+    bool guarded = false;  // has all of them in a reading that corrects nothing, which may not be the best one
   };
 
 private:
@@ -297,6 +308,43 @@ private:
     return letters >= lengths.second ? 2 : letters >= lengths.first ? 1 : 0;
   }
 
+  // Takes a split from the fields in which chance explains it: words strewn at random over
+  // the documents of each segment.
+  void mustBeProvable(Spelling& split) const {
+    for (size_t f = 0; f < query.fields.size(); f++) {
+      struct Counts {
+        double words = 0, docsWithField = 0;
+        double docs[2] = {}, occurrences[2] = {};  // of the halves
+      };
+      std::map<int32_t, Counts> segments;
+      for (const Document& doc : documents) {
+        Counts& all = segments[doc.segment];
+        int64_t inDoc[2] = {};
+        for (const Value& value : valuesOf(doc, query.fields[f])) {
+          all.words += (double)value.size();
+          for (const Token& token : value) {
+            inDoc[0] += token.text == split.word;
+            inDoc[1] += token.text == split.second;
+          }
+        }
+        all.docsWithField += !valuesOf(doc, query.fields[f]).empty();
+        for (int half : {0, 1}) {
+          all.docs[half] += inDoc[half] > 0;
+          all.occurrences[half] += (double)inDoc[half];
+        }
+      }
+      double byChance = 0;
+      for (const auto& [_, all] : segments) {
+        double rarer = std::min(all.docs[0], all.docs[1]);
+        if (rarer == 0) continue;
+        double pairs = all.occurrences[0] * all.occurrences[1] / all.words * ((all.words - all.docsWithField) / all.words);
+        byChance += rarer * -std::expm1(-pairs / rarer);
+      }
+      if (std::sqrt((double)split.docFreq[f] + 1) + 3 < std::sqrt(byChance)) split.docFreq[f] = 0;
+    }
+    split.count = std::ranges::max(split.docFreq);
+  }
+
   // The two words of the most frequent split, the leftmost of equals.
   void addSplit(Unit& unit, Reading from) const {
     if (unit.count > std::max(rules.splitCount, (int64_t)documents.size() / rules.splitShare)) return;
@@ -306,6 +354,7 @@ private:
       Spelling s{.kind = Kind::SPLIT, .word = utf8(first), .second = utf8(second),
                  .beginning = unit.unfinished, .once = unit.unfinished, .from = from};
       countDocuments(s);
+      if (unit.count > 0 && !unit.unfinished) mustBeProvable(s);
       if (s.count < std::max<int64_t>(unit.count, 1)) return;
       if (!best || s.count > best->count) best = std::move(s);
     };
@@ -486,7 +535,7 @@ private:
     for (size_t f = 0; f < query.fields.size(); f++) {
       float fieldBest = 0.0f;
       for (const Spelling& s : part.unit->spellings) {
-        if (!allowed(s, reading)) continue;
+        if (!allowed(s, reading) || s.docFreq[f] == 0) continue;
         int32_t tf = 0;
         bool whole = false;
         for (const Value& value : valuesOf(doc, query.fields[f])) {
@@ -585,7 +634,7 @@ private:
         Slots slots(parts.size());
         for (size_t k = 0; k < parts.size(); k++) {
           for (const Spelling& s : parts[k].unit->spellings) {
-            if (!allowed(s, reading)) continue;
+            if (!allowed(s, reading) || s.docFreq[f] == 0) continue;
             for (const Span& p : findIn(value, s)) {
               bool corrected = s.kind == Kind::CORRECTION;
               slots[k].push_back({p.first, p.last, price(doc, f, s, 1, false), p.whole && !corrected,
@@ -631,9 +680,11 @@ private:
   }
 
   static void keepBest(Match match, std::optional<Match>& best) {
+    bool guarded = match.guarded || (best && best->guarded);
     if (!best || match.score > best->score || (match.score == best->score && explainsBetter(match, *best))) {
       best = std::move(match);
     }
+    best->guarded = guarded;
   }
 
   bool allRequired() const {
@@ -650,11 +701,11 @@ private:
     }
     float bonus = query.closeness > 0.0f ? closeness(doc, reading, parts) : 0.0f;
     keepBest({.score = times(FACTORS[(size_t)reading], text + bonus), .parts = parts,
-              .text = text, .bonus = bonus}, best);
+              .text = text, .bonus = bonus, .guarded = query.omissions > 0 && reading != Reading::CORRECTED}, best);
   }
 
   // The best reading for each part, its factor on the part.
-  void factorOnPlaces(const Document& doc, std::vector<Part> parts, std::optional<Match>& best) const {
+  void factorOnPlaces(const Document& doc, std::vector<Part> parts, int32_t lacks, std::optional<Match>& best) const {
     float text = 0.0f;
     for (Part& part : parts) {
       std::optional<Part> chosen;
@@ -668,39 +719,35 @@ private:
       part = *chosen;
       text += part.score;
     }
-    keepBest({.score = text, .parts = parts, .text = text}, best);
+    if (query.omissions == 0) lacks = 0;
+    keepBest({.score = times(LACKING[lacks], text), .parts = parts, .text = text, .lacks = lacks}, best);
   }
 
   // Where the factors go depends on how many places have to be covered.
-  void evaluate(const Document& doc, const std::vector<Part>& parts, std::optional<Match>& best) const {
-    int32_t covered = 0;
-    for (const Part& part : parts) covered += part.unit->places;
-    if (allRequired()) {
-      if (covered < (int32_t)query.places.size()) return;
-      for (Reading reading : READINGS) {
-        if (reading <= query.loosest) factorOnDocument(doc, reading, parts, best);
-      }
-    } else if (covered >= query.minMatch) {
-      factorOnPlaces(doc, parts, best);
+  void evaluate(const Document& doc, const std::vector<Part>& parts, int32_t lacks, std::optional<Match>& best) const {
+    if (lacks > 0 || !allRequired()) return factorOnPlaces(doc, parts, lacks, best);
+    for (Reading reading : READINGS) {
+      if (reading <= query.loosest) factorOnDocument(doc, reading, parts, best);
     }
   }
 
   // Tries every way to cover the places from this one on, or to leave them out.
   // Without the ways that lead nowhere this can be done for many places: a part
-  // that the document lacks, and more places left out than may be missing.
-  void interpret(const Document& doc, size_t place, int32_t omissible, std::vector<Part>& parts,
+  // that the document lacks, and more places left out than may be missing. Fewer may
+  // be only if that is not a matter of omissions.
+  void interpret(const Document& doc, size_t place, int32_t omissible, int32_t lacks, std::vector<Part>& parts,
                  std::optional<Match>& best) const {
-    if (omissible < 0) return;
+    if (lacks > omissible) return;
     if (place == query.places.size()) {
-      if (!parts.empty()) evaluate(doc, parts, best);
-      return;
+      if (parts.empty() || (query.omissions > 0 && lacks < omissible)) return;
+      return evaluate(doc, parts, lacks, best);
     }
-    interpret(doc, place + 1, omissible - 1, parts, best);
+    if (!query.places[place].needed) interpret(doc, place + 1, omissible, lacks + 1, parts, best);
     auto take = [&](const Unit& unit) {
       Part part{.unit = &unit};
       if (!scorePart(doc, Reading::CORRECTED, part)) return;  // allows every spelling
       parts.push_back({.unit = &unit});
-      interpret(doc, place + (size_t)unit.places, omissible, parts, best);
+      interpret(doc, place + (size_t)unit.places, omissible, lacks, parts, best);
       parts.pop_back();
     };
     take(singles[place]);
@@ -724,6 +771,10 @@ public:
       }
     }
     size_t n = this->query.places.size();
+    // One place is always there. If all of them are, that is no question of enough places.
+    int32_t needed = (int32_t)std::ranges::count_if(this->query.places, &Place::needed);
+    if (this->query.minMatch > 0) this->query.minMatch = std::max(this->query.minMatch, needed);
+    this->query.omissions = std::min(this->query.omissions, (int32_t)n - std::max(needed, 1));
     for (size_t i = 0; i < n; i++) singles.push_back(makeUnit((int32_t)i, 1));
     for (size_t i = 0; i < n; i++) {
       bool neighbors = i + 1 < n && this->query.places[i].next != Link::BARRIER
@@ -758,7 +809,9 @@ public:
     }
     std::optional<Match> best;
     std::vector<Part> parts;
-    interpret(d, 0, allRequired() ? 0 : (int32_t)query.places.size() - query.minMatch, parts, best);
+    int32_t omissible = allRequired() ? 0 : (int32_t)query.places.size() - query.minMatch;
+    interpret(d, 0, omissible, 0, parts, best);
+    for (int32_t lacks = 1; !best && lacks <= query.omissions; lacks++) interpret(d, 0, lacks, 0, parts, best);
     if (!best) return std::nullopt;
     best->doc = doc;
     if (query.popularity) best->score = times(best->score, popularityFactor(*query.popularity, d.popularity));
@@ -771,6 +824,18 @@ public:
     for (size_t i = 0; i < documents.size(); i++) {
       if (auto m = match((int32_t)i)) out.push_back(*m);
     }
+    return out;
+  }
+
+  // In the order of the hits. By score, but no document that lacks a place comes
+  // before the last guarded one.
+  std::vector<Match> ranked() const {
+    std::vector<Match> out = matches();
+    auto byScore = [](const Match& a, const Match& b) { return a.score > b.score || (a.score == b.score && a.doc < b.doc); };
+    std::ranges::sort(out, byScore);
+    std::ranges::stable_sort(out, {}, [](const Match& m) { return m.lacks > 0; });
+    auto last = std::ranges::find_last_if(out, &Match::guarded).begin();
+    std::sort(last == out.end() ? out.begin() : last + 1, out.end(), byScore);
     return out;
   }
 };

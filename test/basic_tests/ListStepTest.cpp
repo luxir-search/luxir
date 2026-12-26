@@ -298,18 +298,6 @@ TEST_F(ListStepTest, facetsCountWithTheStepOfTheirList) {
   }
 }
 
-TEST_F(ListStepTest, theListKnowsTheQueryWithTheSteps) {
-  for (int i = 0; i < 60 * effort; i++) {
-    std::vector<std::string> steps{"t_w:w4", "t_w:w70"};
-    steps.resize(1 + rng.rint(2));
-    std::string around = randomArms(), shape = randomShape();
-    auto req = run(topDocs("q", within(around, stepsQuery(steps, 1 + rng.rint(30))), shape));
-    const ListStep& list = stepOf(*req);
-    ASSERT_TRUE(list.query) << around << " " << shape;
-    EXPECT_TRUE(list.query->equals(TermQuery("t_w", list.step == 0 ? "w4" : "w70"))) << around << " " << shape;
-  }
-}
-
 TEST_F(ListStepTest, laterStepsKnowTheDocumentsOfTheFirst) {
   // Equal scores are in the order of the index.
   auto all = ids(*run(topDocs("q", R"({"all":true})", R"("limit":-1,"fields":["id"])")));

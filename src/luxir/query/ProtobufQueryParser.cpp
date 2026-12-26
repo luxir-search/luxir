@@ -896,7 +896,6 @@ Query* StepSlot::build(ParseContext& context, std::string_view type, std::string
                      std::format("query type '{}' has more than {} steps", type, MAX_STEPS));
     }
     list->enough = enough;
-    list->query = query;
     return query;
   }
   auto [query, enough] = make(nullptr);

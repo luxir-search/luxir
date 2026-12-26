@@ -1543,6 +1543,7 @@ struct DocList {                                                // needs Column 
   std::optional<std::int64_t> found;
   std::optional<std::int64_t> found_docs;
   std::optional<std::int64_t> found_groups;
+  std::optional<std::int64_t> found_complete;
   ::hpp_proto::optional_indirect_view<GroupTable> groups;
   map_view<std::string_view, Column> columns;
   // Per-document field maps: docs[i] holds document i's fields not in

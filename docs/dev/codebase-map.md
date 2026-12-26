@@ -138,6 +138,8 @@ locations, browse `src/luxir/<area>/`.
      `query/SimilarTerms.h` merges them over a reader's segments, and `Spellings`
      (`query/Spellings.h`) chooses with it the terms that may stand for typed words. `TypoQuery`
      (`query/TypoQuery.h`) finds and scores the documents that have them.
+     Where some may lack a word (`ListStep::words`), `ListFront` (`search/ops/ListFront.h`)
+     keeps them behind those that were in the list in its first step.
    - `TermHeads` is that table: how a dictionary's terms begin, as columns of bytes that
      `TermHeadsKernel` compares a vector register at a time (`TermHeadsKernelBody.inl` is
      the scan, included once per instruction set). Its builder takes the terms in order.

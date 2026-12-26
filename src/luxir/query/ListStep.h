@@ -8,13 +8,15 @@
 #include <span>
 #include <string_view>
 
+#include "Query.h"
 #include "luxir/search/SegDoc.h"
 
 namespace luxir {
 
 class OpRecord;
 struct ParseContext;
-class Query;
+struct SpellingChoice;
+class TypoQuery;
 
 // The query of a list at the root of a request can have steps: while the list
 // has too few results, it runs again with the next one. The request keeps this
@@ -31,10 +33,10 @@ struct ListStep {
   int64_t enough = 0;
   // How many queries asked for the step. Only one can have steps.
   int32_t takers = 0;
-  // The query with the steps, as built for this one. It stays as it is until
-  // the request ends, whatever planning makes of the queries around it; the
-  // plan may still go without its Weight.
-  const Query* query = nullptr;
+  // The query whose words documents may lack some of in this step, or null if
+  // they must have them all: the query with the steps, or a part of it that all
+  // documents of the list match. Whoever builds the step sets it (see ListFront).
+  const TypoQuery* words = nullptr;
 
   // What the steps hand on.
 
@@ -42,16 +44,21 @@ struct ListStep {
   // record of the operation has only what the last step did. Set for a list
   // whose query has steps.
   OpRecord* record = nullptr;
+  // What has been chosen for the typed words, by a query that has some.
+  SpellingChoice* spellings = nullptr;
   // The documents that the list had in step 0, ascending. Unset until that step
   // has ended, and where the list does not have them all: with groups, a cap or
   // no page.
   std::optional<std::span<const segdoc>> first = {};
+  // Where `first` stays unset: what matches these documents, and none that the
+  // list has only now. Planned and prepared in step 0.
+  Query::SegmentSource* firstSource = nullptr;
 
   // Before each parse of the query.
   void startParse() {
     enough = 0;
     takers = 0;
-    query = nullptr;
+    words = nullptr;
   }
   // False for the query that has only one form.
   bool any() const { return step != 0 || enough != 0; }

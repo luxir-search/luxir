@@ -53,6 +53,7 @@ void TopDocsReq::fillDiversifyResponse(CalcBase& calc, MergeableCollector& data)
     auto target = [&](SearchResponse* response) -> api::DocList& {
       auto& list = *calc.slotArm<api::DocList>(response);
       if (reportCount) list.found_groups = collector.groups->totalGroups();
+      list.found_complete = calc.foundComplete();
       return list;
     };
     emitDocsResponse(req, *view, flags, target, (int64_t)docs.size(),
@@ -63,8 +64,8 @@ void TopDocsReq::fillDiversifyResponse(CalcBase& calc, MergeableCollector& data)
         calc.onlyInFinalResponse() ? DocEmission::FINAL_RESPONSE : DocEmission::STREAM,
         {}, false, false, extra, decorators, &sortPlan);
   };
-  if (data.useFieldSort) emit(*data.diverseFieldCollector);
-  else emit(*data.diverseScoreCollector);
+  if (data.useFieldSort) calc.withPage(data, *data.diverseFieldCollector, emit);
+  else calc.withPage(data, *data.diverseScoreCollector, emit);
 }
 
 } // namespace luxir

@@ -1654,6 +1654,10 @@ message DocList {
   bool found_estimated = 16;
   optional sint64 found_docs = 2; // Collapse only, when count_limit is nonzero, after missing=drop.
   optional sint64 found_groups = 8; // Diversify only, with nonzero count_limit: distinct eligible keys.
+  // What `found` counts of the documents that have all words of the query. Set
+  // with `found` if others may lack some, and never more. Both are lower bounds
+  // with `found_gte`. This is never an estimate: with `found_estimated` it is exact.
+  optional sint64 found_complete = 10;
   GroupTable groups = 7; // Collapse only: complete metadata aligned with this batch's rows.
 
   // Dense columns; each has exactly row_count slots.

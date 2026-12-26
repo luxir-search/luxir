@@ -200,6 +200,7 @@ void emitPage(const CollapsedPageSettings& settings,
                    groupResults = settings.pageGroups, keyAt](
       luxir::api::DocList& list, int64_t begin, int64_t end, std::pmr::memory_resource& mr) {
     if (settings.emitCount) list.found_docs = collector.totalHits();
+    list.found_complete = settings.foundComplete;
     auto* groupTable = build::allocMessage<luxir::api::GroupTable>(mr);
     list.groups = groupTable;
     auto& table = *groupTable;
@@ -287,6 +288,7 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
       // count was requested, so an empty index matches the non-empty contract.
       if (qr.reportCount) {
         docListProto.found = 0;
+        docListProto.found_complete = calc.foundComplete();
         if (qr.collapse != nullptr) docListProto.found_docs = 0;
         if (qr.diversify != nullptr) docListProto.found_groups = 0;
       }
@@ -295,56 +297,19 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
 
     // Resolve the DocList arm under the response lock: sub-op calculators
     // set the same arm through getTargetForSub while this emitter runs.
-    auto getDocList = [&calc](SearchResponse* resp) -> luxir::api::DocList& {
-      return *calc.slotArm<luxir::api::DocList>(resp);
+    auto getDocList = [&calc, complete = calc.foundComplete()](SearchResponse* resp) -> luxir::api::DocList& {
+      auto& list = *calc.slotArm<luxir::api::DocList>(resp);
+      list.found_complete = complete;
+      return list;
     };
     DocEmission emission = calc.onlyInFinalResponse()
         ? DocEmission::FINAL_RESPONSE : DocEmission::STREAM;
     auto extra = qr.rowColumns();
-
-    if (qr.diversify != nullptr) {
-      fillDiversifyResponse(calc, *mergeableCollector);
-    } else if (qr.collapse != nullptr) {
-      auto settings = pageSettings(qr, calc);
-      settings.rowColumns = extra;
-      if (mergeableCollector->useFieldSort) emitPage(settings, calc, *mergeableCollector->groupFieldCollector);
-      else emitPage(settings, calc, *mergeableCollector->groupScoreCollector);
-    } else if (mergeableCollector->useFieldSort) {
-      auto& collector = *mergeableCollector->fieldCollector;
-      auto sortDocs = pageRows(collector.sort(), qr.pageEnd);
+    auto emitDocs = [&](std::ranges::range auto rows, int64_t found, bool foundGte, bool foundEstimated) {
       emitDocsResponse(qr.req, *qr.view, qr.flags, getDocList,
-        (int64_t)sortDocs.size(),
-        [sortDocs](int64_t i) { return sortDocs[i].doc; },
-        [sortDocs](int64_t i) { return sortDocs[i].score; },
-        collector.totalHits(),
-        qr.topDocsProto.fields,
-        qr.topDocsProto.batch_size,
-        qr.topDocsProto.offset,
-        qr.reportCount,
-        qr.topDocsProto.get_scores,
-        qr.topDocsProto.document_format,
-        emission, {}, false, false, extra, qr.decorators, &qr.sortPlan);
-    } else {
-      auto& collector = *mergeableCollector->scoreCollector;
-      auto scoreDocs = pageRows(collector.sort(), qr.pageEnd);
-      if (SkipStats::enabled) Signal::emit("topDocsSorted", &scoreDocs);
-      // Opening the threshold alone does not invalidate an exhaustive count.
-      int64_t found = collector.totalHits();
-      bool foundGte = qr.boundedCount && collector.countIncomplete;
-      bool foundEstimated = false;
-      if (foundGte && qr.estimateCount) {
-        // Ranking pruned somewhere, so the segments' shares are the answer. All
-        // of them can still be exact, from metadata or a full count.
-        found = std::max(collector.estimatedHits, qr.requirements.countLimit);
-        foundEstimated = collector.countEstimated;
-        foundGte = !foundEstimated && collector.countFloored;
-      } else if (foundGte) {
-        found = qr.requirements.countLimit;
-      }
-      emitDocsResponse(qr.req, *qr.view, qr.flags, getDocList,
-        (int64_t)scoreDocs.size(),
-        [scoreDocs](int64_t i) { return scoreDocs[i].doc; },
-        [scoreDocs](int64_t i) { return scoreDocs[i].score; },
+        (int64_t)rows.size(),
+        [rows](int64_t i) { return rows[i].doc; },
+        [rows](int64_t i) { return rows[i].score; },
         found,
         qr.topDocsProto.fields,
         qr.topDocsProto.batch_size,
@@ -353,6 +318,44 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
         qr.topDocsProto.get_scores,
         qr.topDocsProto.document_format,
         emission, {}, foundGte, foundEstimated, extra, qr.decorators, &qr.sortPlan);
+    };
+
+    if (qr.diversify != nullptr) {
+      fillDiversifyResponse(calc, *mergeableCollector);
+    } else if (qr.collapse != nullptr) {
+      auto settings = pageSettings(qr, calc);
+      settings.rowColumns = extra;
+      settings.foundComplete = calc.foundComplete();
+      auto emit = [&](auto& rows) { emitPage(settings, calc, rows); };
+      if (mergeableCollector->useFieldSort) calc.withPage(*mergeableCollector, *mergeableCollector->groupFieldCollector, emit);
+      else calc.withPage(*mergeableCollector, *mergeableCollector->groupScoreCollector, emit);
+    } else if (mergeableCollector->useFieldSort) {
+      auto& collector = *mergeableCollector->fieldCollector;
+      calc.withPage(*mergeableCollector, collector, [&](auto& rows) {
+        emitDocs(pageRows(rows.sort(), qr.pageEnd), collector.totalHits(), false, false);
+      });
+    } else {
+      auto& collector = *mergeableCollector->scoreCollector;
+      // Opening the threshold alone does not invalidate an exhaustive count.
+      int64_t found = collector.totalHits();
+      bool foundGte = qr.boundedCount && collector.countIncomplete;
+      bool foundEstimated = false;
+      if (foundGte && qr.estimateCount) {
+        // Ranking pruned somewhere, so the segments' shares are the answer. All
+        // of them can still be exact, from metadata or a full count.
+        found = std::max({collector.estimatedHits, qr.requirements.countLimit, calc.foundComplete().value_or(0)});
+        foundEstimated = collector.countEstimated;
+        foundGte = !foundEstimated && collector.countFloored;
+      } else if (foundGte) {
+        found = std::max(qr.requirements.countLimit, calc.foundComplete().value_or(0));
+      }
+      calc.withPage(*mergeableCollector, collector, [&](auto& rows) {
+        auto docs = pageRows(rows.sort(), qr.pageEnd);
+        if constexpr (std::is_same_v<decltype(docs), std::span<TopDocsCollector::ScoreDoc>>) {
+          if (SkipStats::enabled) Signal::emit("topDocsSorted", &docs);
+        }
+        emitDocs(docs, found, foundGte, foundEstimated);
+      });
     }
   }
 
@@ -386,6 +389,27 @@ bool TopDocsReq::fewerThan(CalcBase& calc, int64_t n) const {
   return data->useFieldSort ? few(*data->fieldCollector) : few(*data->scoreCollector);
 }
 
+void TopDocsReq::handOnFirst(CalcBase& calc) {
+  if (stepDocs.empty() || (forgetFirstDocsForTests && weight != nullptr)) {
+    assert(weight != nullptr || countsDocuments());
+    // The calculator does not stay.
+    preparedFirst = std::move(calc.preparedWeight);
+    if (preparedFirst) step->firstSource = preparedFirst.get();
+    else step->firstSource = weight;
+    return;
+  }
+  // They are all among the rows, which would have had place for more.
+  auto keep = [&](auto& collector) {
+    auto docs = stepDocs.first((size_t)collector.size());
+    std::ranges::transform(collector.scoreDocs(), docs.begin(), [](const auto& row) { return row.doc; });
+    std::ranges::sort(docs);
+    step->first = docs;
+  };
+  auto* data = calc.collectorMerger.getData();
+  if (data->useFieldSort) keep(*data->fieldCollector);
+  else keep(*data->scoreCollector);
+}
+
 bool TopDocsReq::endStep(CalcBase& calc) {
   bool few = step->enough > 0 && fewerThan(calc, step->enough);
   if (stepRun && !stepRun->pieces.empty()) {
@@ -397,18 +421,7 @@ bool TopDocsReq::endStep(CalcBase& calc) {
     piece.complete = true;
   }
   if (!few) return false;
-  if (!stepDocs.empty()) {
-    // They are all among the rows, which would have had place for more.
-    auto keep = [&](auto& collector) {
-      auto docs = stepDocs.first((size_t)collector.size());
-      std::ranges::transform(collector.scoreDocs(), docs.begin(), [](const auto& row) { return row.doc; });
-      std::ranges::sort(docs);
-      step->first = docs;
-    };
-    auto* data = calc.collectorMerger.getData();
-    if (data->useFieldSort) keep(*data->fieldCollector);
-    else keep(*data->scoreCollector);
-  }
+  if (step->step == 0) handOnFirst(calc);
   req.runAgain(*step);
   return true;
 }

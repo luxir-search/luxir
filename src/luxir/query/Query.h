@@ -117,6 +117,17 @@ struct ScoreBounds {
   static ScoreBounds nonNegative(float hi) { return {0.0f, hi}; }
 };
 
+// What a bulk scorer that takes one tells of the matches in its windows, those included
+// that it passes over as they cannot be among the first hits.
+struct MatchTally {
+  int64_t enough = -1;               // count all matches, until there are more than so many
+  DocSetBuilder* domain = nullptr;   // gets all of them, where they are counted
+  int64_t matches = 0;
+  int64_t complete = 0;              // of the first enough ones, those with all words of the query, where some may lack any
+
+  bool counts() const { return matches <= enough; }
+};
+
 struct ScoreWindow {
   int32_t min = 0;
   int32_t max = 0;
@@ -177,6 +188,13 @@ public:
   // plan's answer. An earlier YES alone does not cover the new filter.
   virtual bool attachWindowFilter(WindowFilter* filter) {
     unused(filter);
+    return false;
+  }
+
+  // Count the matches of the windows that scoreNextWindow goes through in a tally: see
+  // Weight::tallies(). The windows then end where they are counted to.
+  virtual bool attachTally(MatchTally* tally) {
+    unused(tally);
     return false;
   }
 
@@ -409,7 +427,7 @@ public:
     enum class Role {
       CHILD, FORWARD, EQUIVALENT, MANDATORY, RAW_MANDATORY, OPTIONAL, PROHIBITED, FILTER,
       MAIN, ROUTED_MEMBERSHIP, EXHAUSTIVE, COMPOSED_COUNT, COMPOSED_RANKING,
-      EXACT_DOMAIN, DOMAIN_FILTER, WHOLE_MEMBERSHIP, WHOLE_RANKING, BOUNDED_COUNT
+      EXACT_DOMAIN, DOMAIN_FILTER, WHOLE_MEMBERSHIP, WHOLE_RANKING, BOUNDED_COUNT, WORDS
     };
     Role role;
     size_t slot;
@@ -2086,6 +2104,9 @@ public:
     /// True when the request permits scorer-level competitive pruning.
     bool allowsPruning() const noexcept { return (inputFlags & ALLOW_PRUNING) != 0; }
     bool needsScores() const noexcept { return (inputFlags & NEED_SCORES) != 0; }
+    /// Whether scored windows count the matches that they pass over, so that a count
+    /// or a domain costs no exhaustive ranking: see BulkScorer::attachTally().
+    virtual bool tallies() const noexcept { return false; }
 
     /// Metadata-only: no supplier, index walks, locks or cardinality counts.
     /// Levels name the work a count still needs; within a request a level only

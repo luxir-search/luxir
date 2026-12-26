@@ -543,6 +543,11 @@ void appendDocListMembers(std::string& out, const luxir::api::DocList& docs) {
     if (docs.found_gte) out += R"("found_gte":true,)";
     if (docs.found_estimated) out += R"("found_estimated":true,)";
   }
+  if (docs.found_complete.has_value()) {
+    out += R"("found_complete":)";
+    appendInt<Int64Str>(out, *docs.found_complete);
+    out += ',';
+  }
   if (docs.found_docs.has_value()) {
     out += R"("found_docs":)";
     appendInt<Int64Str>(out, *docs.found_docs);
@@ -840,6 +845,10 @@ bool frameDocRun(const DocRun& run, DocLinesState& state,
       appendInt<Int64Str>(marker, *docs.found);
       if (docs.found_gte) marker += R"(,"found_gte":true)";
       if (docs.found_estimated) marker += R"(,"found_estimated":true)";
+      if (docs.found_complete) {
+        marker += R"(,"found_complete":)";
+        appendInt<Int64Str>(marker, *docs.found_complete);
+      }
       first = false;
     }
     if (haveFoundDocs) {

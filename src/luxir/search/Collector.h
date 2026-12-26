@@ -209,11 +209,12 @@ class ScoreCollector {
 
   // Since we use min-heap comparators in our priority queues, the list will be reverse-sorted (smallest last)
   // Repeated calls to pop() on the priority queue will also return the docs in order.
+  // Ends the collection, and may be called again.
   std::span<ScoreDoc> sort() {
     // sort_heap must use the same comparator the heap was built with (scoreAndDocComp),
     // which also gives the stable response order: score desc, then (seg, docid) asc at ties.
     std::span<ScoreDoc> docs = pq.span();
-    std::sort_heap(docs.begin(), docs.end(), scoreAndDocComp);
+    if (!std::is_sorted(docs.begin(), docs.end(), scoreAndDocComp)) std::sort_heap(docs.begin(), docs.end(), scoreAndDocComp);
     return docs;
   }
 
