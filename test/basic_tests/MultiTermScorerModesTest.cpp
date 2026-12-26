@@ -419,6 +419,46 @@ TEST_F(MultiTermScorerModesTest, pulsedSparseParity) {
   expectSelectionAndEarlyExit(ti);
 }
 
+// A sweep adds the score of the members among the candidates and leaves the
+// others alone, or drops them.
+TEST_F(MultiTermScorerModesTest, sweepsFindTheMembers) {
+  TestIndex ti;
+  TestField field(ti, "body_w");
+  buildCorpus(field, pulsedSparseDocs());
+  auto members = collectDocs(ti, ScorerMode::FORCE_EAGER, {0, 0});
+  int32_t maxDoc = ti.reader->segments()[0].maxDoc();
+  PrefixQuery prefix("body_w", "q");
+  Query::Context context(ti.pool, *ti.reader);
+  for (int32_t step : {1, 40, 20000}) {
+    std::vector<int32_t> candidates;
+    for (int32_t doc = 0; doc < maxDoc; doc += 1 + (int32_t) (random() % step)) candidates.push_back(doc);
+    for (auto mode : {ScorerMode::FORCE_EAGER, ScorerMode::FORCE_WINDOWED, ScorerMode::FORCE_HEAP}) {
+      ScorerModeGuard guard(mode);
+      auto* weight = prefix.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING);
+      for (bool required : {false, true}) {
+        auto* scorer = weight->createScorer(ti.pool, ti.reader->segments()[0]);
+        auto docs = candidates;
+        std::vector<float> scores(docs.size(), 0.5f);
+        int32_t half = (int32_t) docs.size() / 2;
+        int32_t kept = scorer->applyToCandidates(docs.data(), scores.data(), half, required);
+        int32_t rest = scorer->applyToCandidates(
+            docs.data() + half, scores.data() + half, (int32_t) docs.size() - half, required);
+        std::vector<int32_t> found;
+        for (auto [from, count] : {std::pair(0, kept), std::pair(half, rest)}) {
+          for (int32_t i = from; i < from + count; i++) {
+            if (scores[(size_t) i] == 1.5f) found.push_back(docs[(size_t) i]);
+            else EXPECT_TRUE(!required && scores[(size_t) i] == 0.5f) << docs[(size_t) i];
+          }
+        }
+        std::vector<int32_t> expected;
+        std::ranges::set_intersection(candidates, members, std::back_inserter(expected));
+        EXPECT_EQ(expected, found) << step << " " << required;
+        if (!required) { EXPECT_EQ(candidates, docs); }
+      }
+    }
+  }
+}
+
 TEST_F(MultiTermScorerModesTest, prefixFillsUnalignedWindows) {
   TestIndex ti;
   TestField field(ti, "body_w");

@@ -111,7 +111,6 @@ public:
   class Scorer;
   class TermBulkScorer;
   static inline bool disableScoredBulkForTests = false;
-  static inline bool disableCandidateLeapfrogForTests = false;
 
   TermQuery(std::string_view field, std::string_view term, float boost = 1.0f,
             bool useFrontierBound = true, const Similarity::FeatureFunction& feature = {})
@@ -698,19 +697,6 @@ public:
       if (!matchedWords.empty()) {
         matchedWords[(size_t) (index >> 6)] |= 1ULL << (index & 63);
       }
-    }
-
-    static int32_t leapfrogCandidate(
-        const int32_t* docs, int32_t size, int32_t index, int32_t current) {
-      if (disableCandidateLeapfrogForTests || current <= docs[index]) {
-        return index;
-      }
-      if (current == PostingsReader::END) {
-        return size;
-      }
-      const int32_t* found = screaming::gallopLowerBound(
-          docs + index, docs + size, current);
-      return (int32_t) (found - docs);
     }
 
     int32_t applyToCandidatesImpl(int32_t* docs, float* scores,

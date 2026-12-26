@@ -2279,6 +2279,8 @@ public:
     // NOTE: no virtual destructor, so subclasses should be made trivially destructible
   };
 
+  static inline bool disableCandidateLeapfrogForTests = false;
+
   // NOTE: no virtual destructor, so subclasses of Scorer should be made trivially destructible
   class Scorer {
   public:
@@ -2360,6 +2362,20 @@ public:
     virtual std::optional<float> constantContribution() const {
       return std::nullopt;
     }
+    /// The first candidate at or after index that a scorer on doc current can
+    /// still match.
+    static int32_t leapfrogCandidate(
+        const int32_t* docs, int32_t size, int32_t index, int32_t current) {
+      if (disableCandidateLeapfrogForTests || current <= docs[index]) {
+        return index;
+      }
+      if (current == PostingsReader::END) {
+        return size;
+      }
+      const int32_t* found = screaming::gallopLowerBound(
+          docs + index, docs + size, current);
+      return (int32_t) (found - docs);
+    }
     /// Sweep this single-phase scorer over a sorted candidate buffer.
     ///
     /// For every candidate doc that this scorer matches, add score() into the
@@ -2376,25 +2392,19 @@ public:
                                       int32_t size, bool required) {
       assert(size >= 0);
       int32_t write = 0;
+      int32_t current = docId();
       for (int32_t i = 0; i < size; i++) {
+        i = leapfrogCandidate(docs, size, i, current);
+        if (i == size) break;
         int32_t target = docs[i];
-        if (docId() < target) {
-          advance(target);
+        if (current < target) current = advance(target);
+        if (current != target) continue;
+        scores[i] += score();
+        if (required && write != i) {
+          docs[write] = target;
+          scores[write] = scores[i];
         }
-        bool matched = docId() == target;
-        if (matched) {
-          scores[i] += score();
-        }
-        if (!required) {
-          continue;
-        }
-        if (matched) {
-          if (write != i) {
-            docs[write] = docs[i];
-            scores[write] = scores[i];
-          }
-          write++;
-        }
+        write++;
       }
       return required ? write : size;
     }
