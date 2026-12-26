@@ -37,7 +37,7 @@ std::string metrics(std::string_view field) {
       + ")\",\"total\":\"sum(" + f + ")\"}";
 }
 
-std::array<std::string, 15> cases(int64_t docsPerSegment) {
+std::array<std::string, 17> cases(int64_t docsPerSegment) {
   std::string intMetrics = R"json({"lo":"min(passengers_i)","hi":"max(passengers_i)","mean":"avg(passengers_i)","total":"sum(passengers_i)"})json";
   // About 4% of the docs.
   std::string_view selective = "passengers_i:1 AND vendor_i:[1 TO 2]";
@@ -64,6 +64,10 @@ std::array<std::string, 15> cases(int64_t docsPerSegment) {
     filtered(metrics("fare_d"), selective),
     filtered(stats("passengers_i")),
     filtered(stats("passengers_i"), range),
+    // One value per doc, declared multi-valued: a sum, and an average as a sum
+    // over a count.
+    R"json({"ops":{"total":"sum(sum(passengers_is))"}})json",
+    R"json({"ops":{"mean":"sum(sum(passengers_is)) / sum(count(passengers_is))"}})json",
   }};
 }
 
@@ -105,6 +109,7 @@ struct MetricAggregateFixture {
       auto& fare = inv.getIndexHandler("fare_d");
       auto& distance = inv.getIndexHandler("distance_d");
       auto& passenger = inv.getIndexHandler("passengers_i");
+      auto& passengerMulti = inv.getIndexHandler("passengers_is");
       auto& vendor = inv.getIndexHandler("vendor_i");
       auto& sequence = inv.getIndexHandler("sequence_i");
       int64_t start = doc, end = start + shape[segment];
@@ -117,7 +122,9 @@ struct MetricAggregateFixture {
         // One fare in sixteen is missing: fare_d is a sparse column.
         if (doc % 16 != 0) fare.index(inv, fareValue);
         distance.index(inv, distanceValue);
-        passenger.index(inv, passengers(random));
+        int64_t passengerCount = passengers(random);
+        passenger.index(inv, passengerCount);
+        passengerMulti.index(inv, passengerCount);
         vendor.index(inv, vendors(random));
         sequence.index(inv, doc - start);
         inv.finishDoc();
@@ -188,6 +195,8 @@ LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, selective_stats, 11);
 LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, selective_metrics, 12);
 LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, filtered_stats_int, 13);
 LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, range_stats_int, 14);
+LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, multi_sum_int, 15);
+LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, multi_avg_int, 16);
 LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, deleted_stats, 0, false, true);
 LUXIR_BENCHMARK_CAPTURE(BM_MetricAggregate, deleted_metrics_dense, 6, false, true);
 

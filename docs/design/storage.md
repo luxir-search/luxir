@@ -559,8 +559,9 @@ followed by its bytes.
 
 A numeric column's index holds per-block metadata, min/max zones per
 4096-value block and per 512-value leaf, the leaf visit orders, and a counted
-value sketch. Scalar INT, DATE, BOOLEAN and DECIMAL columns append the exact
-sum of each leaf's stored integers. Each sum occupies 10 bytes (an unsigned
+value sketch. INT, DATE, BOOLEAN and DECIMAL columns with one value per document,
+however the field is declared, append the exact sum of each leaf's stored
+integers. Each sum occupies 10 bytes (an unsigned
 low 64 bits followed by a signed high 16 bits). The counted sketch fixes the
 trailer offset. A nonempty trailer must contain one sum per leaf.
 
