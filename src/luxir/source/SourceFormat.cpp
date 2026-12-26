@@ -645,6 +645,36 @@ std::optional<FileReader> FileReader::open(std::string_view data, std::string* e
   return reader;
 }
 
+// Where each block, each dictionary and the footer start, in file order.  They
+// are contiguous, so each one before the footer ends where the next starts.
+std::vector<uint64_t> FileReader::bodyStarts(std::span<const std::pair<uint32_t, uint64_t>> dictAt,
+                                             uint64_t footerStart) const {
+  std::vector<uint64_t> starts;
+  starts.reserve(index.size() + dictAt.size() + 1);
+  for (const auto& block : index) starts.push_back(block.offset);
+  for (auto [id, at] : dictAt) starts.push_back(at);
+  starts.push_back(footerStart);
+  std::ranges::sort(starts);
+  return starts;
+}
+
+std::vector<std::pair<uint64_t, uint64_t>> FileReader::indexRangesAfter(uint64_t size, std::string_view suffix) {
+  FileReader reader;
+  std::vector<std::pair<uint32_t, uint64_t>> dictAt;
+  uint64_t footerLen = 0;
+  std::vector<std::pair<uint64_t, uint64_t>> ranges;
+  if (!reader.parseFooter(suffix, size, dictAt, footerLen)) {
+    if (footerLen > suffix.size() && footerLen <= size) ranges.emplace_back(size - footerLen, footerLen);
+    return ranges;
+  }
+  uint64_t footerStart = size - footerLen;
+  auto starts = reader.bodyStarts(dictAt, footerStart);
+  for (auto [id, at] : dictAt) {
+    if (at < footerStart) ranges.emplace_back(at, *std::ranges::upper_bound(starts, at) - at);
+  }
+  return ranges;
+}
+
 std::optional<FileReader> FileReader::openIndex(uint64_t size, const ReadRange& read, std::string* error) {
   auto fail = [&](const char* why) -> std::optional<FileReader> {
     if (error) *error = why;
@@ -661,18 +691,9 @@ std::optional<FileReader> FileReader::openIndex(uint64_t size, const ReadRange& 
   if (!footerOk && footerLen > tailLen) footerOk = reader.parseFooter(read(size - footerLen, footerLen), size, dictAt, footerLen);
   if (!footerOk) return fail("source file footer does not verify");
 
-  // Blocks are contiguous, so each one ends where the next block, a
-  // dictionary or the footer starts.
   uint64_t footerStart = size - footerLen;
-  std::vector<uint64_t> starts;
-  starts.reserve(reader.index.size() + dictAt.size());
-  for (const auto& block : reader.index) starts.push_back(block.offset);
-  for (auto [id, at] : dictAt) starts.push_back(at);
-  std::ranges::sort(starts);
-  auto endOf = [&](uint64_t at) {
-    auto it = std::ranges::upper_bound(starts, at);
-    return it == starts.end() ? footerStart : *it;
-  };
+  auto starts = reader.bodyStarts(dictAt, footerStart);
+  auto endOf = [&](uint64_t at) { return *std::ranges::upper_bound(starts, at); };
   auto inBody = [&](uint64_t at) { return at >= reader.head.size && at < footerStart; };
   reader.ends.reserve(reader.index.size());
   for (const auto& block : reader.index) {

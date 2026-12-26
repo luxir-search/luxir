@@ -55,6 +55,7 @@
 #include "luxir/search/ValueOutput.h"
 #include "luxir/util/MemPool.h"
 #include "luxir/util/NumericUtils.h"
+#include "luxir/util/Once.h"
 #include "luxir/util/StrRef.h"
 #include "luxir/util/geo.h"
 #include "luxir/util/Signal.h"
@@ -388,6 +389,40 @@ inline void loadStrCol(SearchRequest& req, IndexReader& reader, IndexReader::Fie
   loadStrColWithTargets(req, reader, infos, fieldType, starget, mtarget, present, segDocs, runs, loaders, mr, flags, retrieval);
 }
 
+// The rows of one segment whose _source_ records are read, and how many of the
+// first of them prefetchSourceRuns() covered.
+struct SourceRows {
+  const SourceReader* source = nullptr;
+  std::span<RowIndex> rows;
+  // Released when the rows are read: it holds pins and decompression buffers.
+  std::optional<SourceReader::Cursor> cursor{std::in_place};
+  std::vector<int32_t> window;  // the docs of the rows being read
+  size_t prefetched = 0;
+};
+
+// Prefetches the first rows of every segment together, so a page of hits
+// spread over many segments waits for the rounds of one and not for those of
+// each in turn. window(run, start, count) sets run.window to the docs to read
+// of those rows. One segment is left to its own loop, which prefetches the same.
+template <class Window>
+void prefetchSourceRuns(std::span<SourceRows> runs, Window&& window) {
+  if (runs.size() < 2) return;
+  size_t left = SourceReader::kPrefetchRoundDocs;
+  std::vector<SourceReader::Prefetch> segments;
+  std::vector<std::pair<SourceRows*, size_t>> counts;
+  for (auto& run : runs) {
+    if (!run.source) continue;
+    size_t count = std::min({run.rows.size(), SourceReader::kPrefetchDocs, left});
+    if (count == 0) break;
+    window(run, (size_t)0, count);
+    segments.push_back({run.source, run.window, &*run.cursor});
+    counts.emplace_back(&run, count);
+    left -= count;
+  }
+  size_t n = SourceReader::prefetch(segments);
+  for (auto [run, count] : std::span(counts).first(n)) run->prefetched = count;
+}
+
 // The _source_ pseudo-field: each document as it was submitted, from the
 // segment's source store. A string column holding raw JSON text (the JSON
 // response splices it in unquoted); docs without a stored source stay missing,
@@ -401,9 +436,26 @@ inline void loadSource(SearchRequest& req, IndexReader& reader, std::span<const 
   std::span<std::string_view> starget;
   std::span<luxir::api::ArrStr> mtarget;
   uint8_t* present = allocStringColumn(fieldCol, columnSize, false, starget, mtarget, pendingCols, mr);
-  addFieldLoader(loaders, runs, [&req, &reader, segDocs, starget, present, &mr](std::span<RowIndex> idxSpan) {
+  auto window = [segDocs](SourceRows& run, size_t start, size_t count) {
+    run.window.clear();
+    for (RowIndex idx : run.rows.subspan(start, count)) run.window.push_back(segDocs[idx].docId());
+  };
+  // Shared by the loaders, one of which runs for each segment.
+  struct Sources {
+    OnceFlag prefetched;  // by the first loader, so other fields load meanwhile
+    std::vector<SourceRows> runs;
+  };
+  auto sources = std::make_shared<Sources>();
+  sources->runs = std::vector<SourceRows>(runs.size());
+  for (size_t i = 0; i < runs.size(); i++) {
+    sources->runs[i].source = reader.segments()[segDocs[runs[i][0]].segment()].source();
+    sources->runs[i].rows = runs[i];
+  }
+  addFieldLoader(loaders, runs, [&req, &reader, segDocs, starget, present, &mr, sources, window](std::span<RowIndex> idxSpan) {
     const auto& segment = reader.segments()[segDocs[idxSpan[0]].segment()];
-    auto* source = segment.source();
+    callOnce(sources->prefetched, [&] { prefetchSourceRuns(sources->runs, window); });
+    auto& run = *std::ranges::find(sources->runs, idxSpan.data(), [](const SourceRows& r) { return r.rows.data(); });
+    auto* source = run.source;
     auto missing = [&](RowIndex idx, const char* why) {
       if (!req.requireSource) return;
       throw RequestError(std::format("document {} of segment {} has {} stored source; source=true needs every "
@@ -414,18 +466,19 @@ inline void loadSource(SearchRequest& req, IndexReader& reader, std::span<const 
       missing(idxSpan[0], "no");
       return;
     }
-    SourceReader::Cursor cursor;
     source::Record record;
     std::string json;
-    std::vector<int32_t> window;
     // idxSpan is in doc order, so consecutive docs share a decompressed block.
-    for (size_t start = 0; start < idxSpan.size(); start += SourceReader::kPrefetchDocs) {
-      auto part = idxSpan.subspan(start, std::min(SourceReader::kPrefetchDocs, idxSpan.size() - start));
-      window.clear();
-      for (RowIndex idx : part) window.push_back(segDocs[idx].docId());
-      source->prefetch(window, cursor);
-      for (RowIndex idx : part) {
-        auto status = source->fetch(segDocs[idx].docId(), cursor, record);
+    for (size_t start = 0, count = 0; start < idxSpan.size(); start += count) {
+      if (start == 0 && run.prefetched) {
+        count = run.prefetched;
+      } else {
+        count = std::min(SourceReader::kPrefetchDocs, idxSpan.size() - start);
+        window(run, start, count);
+        source->prefetch(run.window, *run.cursor);
+      }
+      for (RowIndex idx : idxSpan.subspan(start, count)) {
+        auto status = source->fetch(segDocs[idx].docId(), *run.cursor, record);
         if (status != SourceReader::Status::OK) {
           missing(idx, status == SourceReader::Status::NONE ? "no" : "an unreadable");
           continue;
@@ -438,6 +491,7 @@ inline void loadSource(SearchRequest& req, IndexReader& reader, std::span<const 
         present[idx] = 1;
       }
     }
+    run.cursor.reset();
   });
 }
 
@@ -953,30 +1007,36 @@ inline void storeValuesInReq(const StoredReq& r, size_t slot, std::span<const st
 // them when it holds its field values at all (source::holdsFieldValues), and
 // they are read back out of it as ingest stored them.  A doc whose record does
 // not hold them had them stored, so it has none.
-inline void loadSourceBackedValues(SourceReader& source, const StoredFieldsMetadata& metadata,
-                                   std::span<const StoredReq> fieldsToLoad, std::span<RowIndex> idxSpan,
-                                   std::span<const segdoc> segDocs) {
+struct SourceBackedRun {
   std::vector<const StoredReq*> reqs;
-  for (const auto& r : fieldsToLoad) {
-    int32_t fid = metadata.fieldId(r.fieldName);
-    if (fid >= 0 && metadata.sourceBacked((size_t)fid)) reqs.push_back(&r);
+  std::span<const segdoc> segDocs;
+
+  // The docs of `count` rows that lack a value, whose records are read.
+  void window(SourceRows& run, size_t start, size_t count) const {
+    run.window.clear();
+    for (RowIndex idx : run.rows.subspan(start, count)) {
+      if (std::ranges::any_of(reqs, [&](const StoredReq* r) { return r->target.values(idx).empty(); })) {
+        run.window.push_back(segDocs[idx].docId());
+      }
+    }
   }
-  if (reqs.empty()) return;
-  SourceReader::Cursor cursor;
+};
+
+inline void loadSourceBackedValues(const SourceBackedRun& backed, SourceRows& run) {
+  const auto& [reqs, segDocs] = backed;
+  const auto& source = *run.source;
+  auto idxSpan = run.rows;
+  auto& cursor = *run.cursor;
   SourceReader::Fields fields;
   source::Record record;
-  std::vector<int32_t> window;
+  size_t next = run.prefetched;  // the first row no prefetch covered
   for (size_t i = 0; i < idxSpan.size(); i++) {
     RowIndex idx = idxSpan[i];
-    if (i % SourceReader::kPrefetchDocs == 0) {
-      // The docs of the next window that lack a value, whose records are read.
-      window.clear();
-      for (size_t j = i; j < std::min(idxSpan.size(), i + SourceReader::kPrefetchDocs); j++) {
-        if (std::ranges::any_of(reqs, [&](const StoredReq* r) { return r->target.values(idxSpan[j]).empty(); })) {
-          window.push_back(segDocs[idxSpan[j]].docId());
-        }
-      }
-      source.prefetch(window, cursor);
+    if (i == next) {
+      size_t count = std::min(SourceReader::kPrefetchDocs, idxSpan.size() - i);
+      backed.window(run, i, count);
+      source.prefetch(run.window, cursor);
+      next += count;
     }
     bool parsed = false;
     for (auto* r : reqs) {
@@ -1833,14 +1893,32 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
   // Project values left out of the stored chunks only after both direct and
   // cached readers have filled the slots for physical copies.
   for (const auto* group : groupsWithSource) {
+    std::vector<SourceBackedRun> backed;
+    std::vector<SourceRows> sources(runs.size());
     for (auto rows : runs) {
       auto* info = sourceBackedRun(*group, rows);
       if (!info) continue;
       auto& segment = group->reader->segments()[group->docs[rows.front()].segment()];
-      if (auto* source = segment.source()) {
-        const auto& metadata = *segment.postingsReader().openStoredMetadata(*info);
-        loadSourceBackedValues(*source, metadata, group->reqs, rows, group->docs);
+      auto* source = segment.source();
+      if (!source) continue;
+      const auto& metadata = *segment.postingsReader().openStoredMetadata(*info);
+      SourceBackedRun run{{}, group->docs};
+      for (const auto& r : group->reqs) {
+        int32_t fid = metadata.fieldId(r.fieldName);
+        if (fid >= 0 && metadata.sourceBacked((size_t)fid)) run.reqs.push_back(&r);
       }
+      if (run.reqs.empty()) continue;
+      sources[backed.size()].source = source;
+      sources[backed.size()].rows = rows;
+      backed.push_back(std::move(run));
+    }
+    auto used = std::span(sources).first(backed.size());
+    prefetchSourceRuns(used, [&](SourceRows& run, size_t start, size_t count) {
+      backed[(size_t)(&run - sources.data())].window(run, start, count);
+    });
+    for (size_t i = 0; i < backed.size(); i++) {
+      loadSourceBackedValues(backed[i], sources[i]);
+      sources[i].cursor.reset();
     }
   }
 

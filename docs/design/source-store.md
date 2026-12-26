@@ -213,9 +213,11 @@ scope (see the storage design's "Held ranges"), so on local storage they are
 views of the mapping and cost nothing. The hits of a response are prefetched in
 windows (`SourceReader::prefetch`): the first index read of each file not read
 yet (its head and tail), then the blocks, each step in one read round over all
-files; the cursor's scope keeps the blocks until the next window. A footer
-longer than the tail and each dictionary cost one more read each, made one
-after the other, once per file. A file at most the size of that first index
+files; the cursor's scope keeps the blocks until the next window. The first
+window of every segment is read together, source maps included, so a page of
+hits spread over many segments waits for the rounds of one segment. A footer
+longer than the tail and the dictionaries cost one more round each, once per
+file. A file at most the size of that first index
 read and a file whose footer does not verify (it is scanned) are read whole,
 pinned for the reader's lifetime. A restarted writer reads the dictionary it
 seeds from the same way.
