@@ -543,7 +543,8 @@ TEST_F(MultiTermLimitsTest, enumsContinueAndStopAcrossSlices) {
     return index.pool.make<RangeTermsEnum>(te, "v1000", true, "v1099", true);
   }, 31, noStats);
   verify([&](TermsEnum& te) { return index.pool.make<ExplicitTermsEnum>(te, explicitTerms); }, 31, noStats);
-  verify([&](TermsEnum& te) { return index.pool.make<FuzzySeekEnum>(index.pool, te, "v", "1050", 2); }, 31, noStats);
+  SimilarPattern similar("v1050", 2, false, true, 1);
+  verify([&](TermsEnum& te) { return index.pool.make<FuzzySeekEnum>(index.pool, te, similar); }, 31, noStats);
   // No suffix uses the smart path; a cyclic pattern with a suffix uses linear
   // ranges; all-live transitions have their own fused sequential path.
   struct DfaCase { const char* pattern; size_t acceptedAtStop; bool linear; };

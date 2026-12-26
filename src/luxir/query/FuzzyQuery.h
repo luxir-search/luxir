@@ -11,13 +11,12 @@
 #include <string_view>
 #include <vector>
 
-#include <boost/unordered/unordered_flat_map.hpp>
-
 #include "FittedTerms.h"
 #include "MatchNoDocsQuery.h"
 #include "Query.h"
+#include "SimilarTerms.h"
 #include "TermQuery.h"
-#include "luxir/reader/FuzzySeekEnum.h"
+#include "luxir/reader/SimilarRanges.h"
 #include "luxir/util/MemPool.h"
 #include "CatalogPredicates.h"
 
@@ -50,7 +49,6 @@ class FuzzyQuery final : public Query {
   std::string_view term;
   int maxEdits;
   int prefixLength;   // code points, clamped to the term's
-  size_t prefixBytes; // bytes of those prefixLength code points
   int maxExpansions;  // 0/unset means DEFAULT_MAX_EXPANSIONS
   bool transpositions;
   FuzzyRewrite rewrite;
@@ -66,8 +64,7 @@ class FuzzyQuery final : public Query {
     Similarity::TermStats termStats = {};
   };
 
-  // Copy transient term bytes (FuzzySeekEnum reuses its buffer across terms)
-  // into `dst` so a string_view can outlive the enum's next advance.
+  // Copy term bytes into `dst` so they outlive the expansion's scratch pool.
   static std::string_view copyTerm(MemPool& dst, std::string_view t) {
     if (t.empty()) return {};
     char* d = dst.alloc(t.size());
@@ -104,7 +101,6 @@ public:
     : Query(QueryKind::FUZZY), field(field), boost(boost), term(term),
       maxEdits(maxEdits),
       prefixLength(std::min(prefixLength, fuzzy_units::count(term))),
-      prefixBytes(fuzzy_units::prefixBytes(term, prefixLength)),
       maxExpansions(maxExpansions), transpositions(transpositions), rewrite(rewrite),
       rewriteSize(rewriteSize), fittedPolicy(fittedPolicy) {}
 
@@ -174,11 +170,8 @@ private:
 
   std::vector<ExpansionCandidate> collectCandidates(Context& context, MemPool& scratch,
                                                      CachedFieldInfo& cachedFieldInfo) const {
-    boost::unordered_flat_map<std::string_view, int32_t,
-                              PackedTermHash, PackedTermEqual> termToIndex;
-    std::vector<ExpansionCandidate> candidates;
-    std::string_view prefix = term.substr(0, prefixBytes);
-    std::string_view suffix = term.substr(prefixBytes);
+    SimilarPattern pattern(term, maxEdits, false, transpositions, prefixLength);
+    SimilarTerms similar(scratch);
     // CONSTANT_SCORE has no cap of its own, so it answers to the operator's
     // expansion limits as the other unselective expansions do.
     bool allTerms = rewrite == FuzzyRewrite::CONSTANT_SCORE;
@@ -190,31 +183,23 @@ private:
       if (fieldInfo == nullptr) continue;
       auto& postingsReader = context.topReader.segments()[s].postingsReader();
       TermsEnum te(scratch, postingsReader, *fieldInfo);
-      FuzzySeekEnum fte(scratch, te, prefix, suffix, maxEdits, false, transpositions);
-      fte.setAllowance(budget.scanAllowance());
-      int32_t expanded = 0;
-      while (fte.next()) {
-        if (allTerms) {
-          if (++expanded > budget.maxExpansions()) budget.throwTooManyExpansions(describe());
-          if (!budget.chargePostings(te.docFreq())) budget.throwPostings(describe());
-        }
-        std::string_view t = fte.termView();
-        auto iter = termToIndex.find(t);
-        if (iter == termToIndex.end()) {
-          std::string_view termCopy = copyTerm(scratch, t);
-          int32_t idx = (int32_t)candidates.size();
-          termToIndex.emplace(termCopy, idx);
-          candidates.push_back({termCopy, fte.currentScore(), {}});
-          iter = termToIndex.find(termCopy);
-        }
-        ExpansionCandidate& candidate = candidates[(size_t)iter->second];
-        candidate.termStats.docFreq += te.docFreq();
-        candidate.termStats.totalTermFreq += te.totalTermFreq();
-      }
+      int64_t expanded = 0;
+      // Segments hold no TermHeads table, so this walks the dictionary.
+      bool complete = visitSimilar(scratch, te, nullptr, pattern, budget.scanAllowance(),
+                                   [&](const SimilarRange& range) {
+        expanded += range.hi - range.lo;
+        if (allTerms && expanded > budget.maxExpansions()) budget.throwTooManyExpansions(describe());
+        int64_t docFreqs = similar.add(te, range);
+        if (allTerms && !budget.chargePostings(docFreqs)) budget.throwPostings(describe());
+      });
       // The scan reported its final visits when it finished.
-      if (fte.stoppedAtVisitLimit()) {
-        budget.throwTermsExamined(describe());
-      }
+      if (!complete) budget.throwTermsExamined(describe());
+    }
+
+    std::vector<ExpansionCandidate> candidates;
+    candidates.reserve(similar.all().size());
+    for (const SimilarTerm& found : similar.all()) {
+      candidates.push_back({found.term, pattern.similarity(found.edits, found.term), found.stats});
     }
     return candidates;
   }

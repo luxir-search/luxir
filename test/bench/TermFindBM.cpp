@@ -27,10 +27,12 @@
 #include "luxir/reader/DocsEnum.h"
 #include "luxir/reader/FuzzySeekEnum.h"
 #include "luxir/reader/PostingsReader.h"
+#include "luxir/reader/SimilarRanges.h"
 #include "luxir/reader/TermsEnum.h"
 #include "luxir/search/Collector.h"
 #include "luxir/store/Directory.h"
 #include "test/SegmentTest.h"
+#include "test/TestTermHeads.h"
 
 using namespace luxir;
 
@@ -665,7 +667,8 @@ static void BM_FuzzyEnum(benchmark::State& state, TermSource source, int maxEdit
     for (const std::string& q : queries) {
       MemPool pool;
       TermsEnum tenum(pool, *corpus->seg.reader, *corpus->fieldInfo);
-      FuzzySeekEnum fe(pool, tenum, "", q, maxEdits);
+      SimilarPattern pattern(q, maxEdits);
+      FuzzySeekEnum fe(pool, tenum, pattern);
       while (fe.next()) {
         fp = fp * 31 + (uint64_t)fe.terms().ord();
         matched++;
@@ -681,6 +684,44 @@ static void BM_FuzzyEnum(benchmark::State& state, TermSource source, int maxEdit
   state.counters["fp"] = (int64_t)(fingerprint % 100000);
   state.counters["matched"] = matched;
   state.counters["jumps"] = jumps;
+}
+
+// All terms similar to a word, for a spread of words with one letter wrong: by
+// walking the dictionary, and with its TermHeads table.
+static void BM_SimilarTerms(benchmark::State& state, TermSource source, int maxEdits, bool prefix, bool withTable) {
+  luxir::test::TestReadScope reads;
+  auto corpus = getTermSeekCorpus(source);
+  if (skipBenchIfDataMissing(state, corpus != nullptr, kDictPath)) return;
+
+  std::vector<std::string> queries;
+  int32_t stride = std::max(1, corpus->nTerms / 64);
+  for (int32_t ord = stride / 2; ord < corpus->nTerms; ord += stride) {
+    std::string word = corpus->terms[(size_t)ord];
+    if (prefix) word.resize(std::min<size_t>(word.size(), 7));
+    word[word.size() / 2] = 'x';
+    queries.push_back(std::move(word));
+  }
+
+  MemPool tablePool;
+  TermsEnum all(tablePool, *corpus->seg.reader, *corpus->fieldInfo);
+  auto bytes = luxir::test::buildTermHeads(all);
+  auto table = TermHeads::parse(bytes).value();
+  int64_t matched = 0;
+  for (auto _ : state) {
+    matched = 0;
+    for (const std::string& q : queries) {
+      MemPool pool;
+      TermsEnum tenum(pool, *corpus->seg.reader, *corpus->fieldInfo);
+      SimilarPattern pattern(q, maxEdits, prefix);
+      visitSimilar(pool, tenum, withTable ? &table : nullptr, pattern, nullptr,
+                   [&](const SimilarRange& range) { matched += range.hi - range.lo; });
+    }
+    benchmark::DoNotOptimize(matched);
+  }
+  state.SetItemsProcessed((int64_t)state.iterations() * (int64_t)queries.size());
+  addSizingCounters(state, *corpus);
+  state.counters["tableBytes"] = (double)bytes.size();
+  state.counters["matched"] = (double)matched;
 }
 
 static void BM_FuzzyTopK(benchmark::State& state) {
@@ -779,6 +820,14 @@ LUXIR_BENCHMARK_CAPTURE(BM_TermStats_cache, compound_warm, TermSource::COMPOUND,
 LUXIR_BENCHMARK_CAPTURE(BM_FuzzyEnum, compound_e2, TermSource::COMPOUND, 2);
 LUXIR_BENCHMARK_CAPTURE(BM_FuzzyEnum, words_e1, TermSource::WORDS, 1);
 LUXIR_BENCHMARK_CAPTURE(BM_FuzzyEnum, words_e2, TermSource::WORDS, 2);
+LUXIR_BENCHMARK_CAPTURE(BM_SimilarTerms, compound_e2_walk, TermSource::COMPOUND, 2, false, false);
+LUXIR_BENCHMARK_CAPTURE(BM_SimilarTerms, compound_e2_table, TermSource::COMPOUND, 2, false, true);
+LUXIR_BENCHMARK_CAPTURE(BM_SimilarTerms, words_e1_walk, TermSource::WORDS, 1, false, false);
+LUXIR_BENCHMARK_CAPTURE(BM_SimilarTerms, words_e1_table, TermSource::WORDS, 1, false, true);
+LUXIR_BENCHMARK_CAPTURE(BM_SimilarTerms, words_prefix_e1_walk, TermSource::WORDS, 1, true, false);
+LUXIR_BENCHMARK_CAPTURE(BM_SimilarTerms, words_prefix_e1_table, TermSource::WORDS, 1, true, true);
+LUXIR_BENCHMARK_CAPTURE(BM_SimilarTerms, words_e2_walk, TermSource::WORDS, 2, false, false);
+LUXIR_BENCHMARK_CAPTURE(BM_SimilarTerms, words_e2_table, TermSource::WORDS, 2, false, true);
 LUXIR_BENCHMARK(BM_FuzzyTopK);
 // about 1.2% slower when not ommitting frame pointer
 // adding term hashes (without using them) resulted in a slowdown of ~1%

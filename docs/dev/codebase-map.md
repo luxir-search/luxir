@@ -123,6 +123,15 @@ locations, browse `src/luxir/<area>/`.
    - `PostingsReader` caches decoded field records. `FieldCursor` walks field ordinals
      in name order and lets merge decode temporary records without populating the cache.
    - `TermsEnum` enumerates or finds indexed terms for a field's record.
+   - `SimilarPattern` is a word or a beginning of one, with how many edits (over code
+     points) a term may be from it. `visitSimilar` (`SimilarRanges.h`) hands over one
+     dictionary's matches as ordinal ranges with their distance, from its `TermHeads`
+     table or, without one, by walking it with `FuzzySeekEnum`.
+     `query/SimilarTerms.h` merges them over a reader's segments.
+   - `TermHeads` is that table: how a dictionary's terms begin, as columns of bytes that
+     `TermHeadsKernel` compares a vector register at a time (`TermHeadsKernelBody.inl` is
+     the scan, included once per instruction set). Its builder takes the terms in order.
+     Only tests and benchmarks build one, and callers pass it to `visitSimilar`.
    - `DocsEnum` returns the documents for a term found with the `TermsEnum`. Optionally returns term positions for each document.
    - `IntColReader` reads the doc-order numeric column. Numeric field classes
      store an order-preserving encoded int64. End-value ranks in the record
