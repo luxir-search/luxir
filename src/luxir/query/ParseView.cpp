@@ -8,7 +8,15 @@ namespace luxir {
 
 ParseView::ParseView(Schema& schema, std::vector<std::string>* explanations,
                     const std::shared_ptr<IndexReader>* reader, SearchRequest* request)
-    : fields(schema, explanations, reader ? (*reader)->path() : std::string_view{}), request(request), current(reader) {}
+    : fields(schema, explanations, reader ? (*reader)->path() : std::string_view{}), request(request), current(reader) {
+  if (reader) fields.reader = reader->get();
+}
+
+bool FieldResolver::covers(std::string_view physicalName) const {
+  if (!reader) return false;
+  auto oldest = reader->oldestSchema();
+  return !oldest || schema.introductionVersion(physicalName) <= *oldest;
+}
 
 ParseView::Scope::Scope(ParseView& view, std::string_view target)
     : view(view), previous(view.current), path(view.fields.path()) {

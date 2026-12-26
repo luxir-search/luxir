@@ -15,6 +15,7 @@
 #include "luxir/query/NumericPredicateQuery.h"
 #include "luxir/query/PhrasePrefixQuery.h"
 #include "luxir/query/PhraseQuery.h"
+#include "luxir/query/PrefixQuery.h"
 #include "luxir/query/RescoreQuery.h"
 #include "luxir/query/TermInSetQuery.h"
 #include "luxir/query/ToParentQuery.h"
@@ -34,6 +35,9 @@ void TermInSetQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning
 }
 
 void PhraseQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags, float multiplier) const {
+  if (unscored && !(flags & NEED_SCORES)) {
+    return reads.child(*unscored, planning, flags, multiplier, {ReadEdge::Role::FORWARD});
+  }
   uint8_t products = TERM_STATS | TERM_DOCS | TERM_POSITIONS | ((flags & NEED_SCORES) ? FIELD_NORMS : 0);
   if (slotTerms.empty()) {
     for (auto term : getTerms()) reads.term(planning, getField(), term, products);
@@ -50,6 +54,11 @@ void PhraseQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, i
 void MultiTermQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t, float) const {
   if (scansDictionary()) reads.field(planning, field, TERM_DICTIONARY);
   else reads.undeclared(*this);
+}
+
+void PrefixQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags, float multiplier) const {
+  if (equivalent) reads.child(*equivalent, planning, flags, multiplier, {ReadEdge::Role::FORWARD});
+  else MultiTermQuery::declareReads(reads, planning, flags, multiplier);
 }
 
 void FuzzyQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t, float) const {

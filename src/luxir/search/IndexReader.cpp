@@ -668,6 +668,7 @@ IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const Inde
         segmentInfo.commit_time = segment.commit_time;
         segmentInfo.live_docs = segment.live_docs;
         segmentInfo.sort = files.sort;
+        segmentInfo.schema = segment.schema.version;
 
         auto childLives = prevSeg && prevSeg->core == segmentCore && prevSeg->live == liveDocs
             ? prevSeg->childLives : liveDocs && segmentCore->spaces().size() > 1

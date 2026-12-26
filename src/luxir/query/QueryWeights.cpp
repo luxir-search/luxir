@@ -379,6 +379,13 @@ Query::Weight* NumericPredicateQuery::createWeight(Context& context, int32_t fla
 
 Query::Weight* PhraseQuery::createWeight(Context& context, int32_t flags,
                                          float multiplier) {
+  if (unscored && !(flags & NEED_SCORES)) {
+    if (auto* notes = context.planningContext().proofNotes) {
+      auto note = std::format("phrase: {} -> {}", field, static_cast<TermQuery*>(unscored)->getField());
+      if (!std::ranges::contains(*notes, note)) notes->push_back(std::move(note));
+    }
+    return context.buildForwardedChildWeight(*this, *unscored, flags, multiplier);
+  }
   return context.pool.make<PhraseQuery::Weight>(context, *this, flags, multiplier);
 }
 
@@ -490,6 +497,11 @@ Query::Weight* PhrasePrefixQuery::createWeight(
   }
 #endif
   return context.buildChildWeight(*this, *rewritten, flags, multiplier);
+}
+
+Query::Weight* PrefixQuery::createWeight(Context& context, int32_t flags, float multiplier) {
+  if (!equivalent) return MultiTermQuery::createWeight(context, flags, multiplier);
+  return context.buildForwardedChildWeight(*this, *equivalent, flags, multiplier);
 }
 
 FilteredTermsEnum* PrefixQuery::createFilteredEnum(MemPool& pool, TermsEnum& te) {

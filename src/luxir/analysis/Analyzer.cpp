@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <boost/unordered/unordered_flat_set.hpp>
+#include <format>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -25,6 +26,7 @@
 #include <glaze/glaze.hpp>
 
 #include <uni_algo/case.h>
+#include <uni_algo/conv.h>
 #include <uni_algo/norm.h>
 #include <uni_algo/ranges_word.h>
 #include <uni_algo/prop.h>
@@ -85,6 +87,11 @@ const char* scriptName(Script script) {
 const char* wordClassName(WordClass wordClass) {
   static constexpr const char* names[] = {"unknown", "alpha", "numeric", "alnum", "other"};
   return names[(size_t) wordClass];
+}
+
+std::optional<size_t> codePointCount(std::string_view text) {
+  if (!una::is_valid_utf8(text)) return std::nullopt;
+  return (size_t) std::ranges::count_if(text, [](char c) { return ((unsigned char) c & 0xC0) != 0x80; });
 }
 
 WordClassification classifyWord(std::string_view word) {
@@ -1008,6 +1015,11 @@ std::shared_ptr<const Analyzer> Analyzer::compile(const api::AnalyzerDef& author
   filters.reserve(def.filters.size());
   for (const auto& filter : def.filters) {
     auto factory = registry.makeFilter(filter);
+    const auto& derived = factory->derived;
+    if (derived.kind == DerivedTerms::Kind::PREFIXES && (derived.minGram < 1 || derived.maxGram < derived.minGram)) {
+      throw std::invalid_argument(std::format("filter '{}': derived prefix lengths must be 1 <= min <= max (got {} to {})",
+                                              filter.name, derived.minGram, derived.maxGram));
+    }
     factory->prepare(preceding, invalidStopWords);
     preceding.stateful = preceding.stateful || factory->stateful;
     preceding.tail = factory->create(std::move(preceding.tail));
@@ -1024,14 +1036,19 @@ std::shared_ptr<const Analyzer> Analyzer::compile(const api::AnalyzerDef& author
   if (def.filters.empty()) value["filters"] = glz::generic_sorted_u64::array_t{};
   if (def.char_filters.empty()) value["char_filters"] = glz::generic_sorted_u64::array_t{};
   if (glz::write_json(value, json)) throw std::runtime_error("Cannot serialize canonical analyzer");
+  std::string baseJson;
+  if (!filters.empty() && filters.back()->derived.kind != DerivedTerms::Kind::NONE) {
+    value["filters"].get_array().pop_back();
+    if (glz::write_json(value, baseJson)) throw std::runtime_error("Cannot serialize canonical analyzer");
+  }
   return std::shared_ptr<const Analyzer>(new Analyzer(std::move(tokenizer), std::move(filters), std::move(cleanups),
-                                                      std::move(json), std::move(presetName)));
+                                                      std::move(json), std::move(presetName), std::move(baseJson)));
 }
 
 Analyzer::Analyzer(std::unique_ptr<const TokenizerFactory> tok,
                    std::vector<std::unique_ptr<const TokenFilterFactory>> fs,
                    std::vector<std::unique_ptr<const CharFilterFactory>> cs, std::string canonical,
-                   std::string presetName)
+                   std::string presetName, std::string baseCanonical)
     : canonical(std::move(canonical)), tokenizer(std::move(tok)),
       filters(std::move(fs)), charFilters(std::move(cs)), presetName(std::move(presetName)),
       fusedHead(tokenizer->name == "unicode_word" && !filters.empty() && filters[0]->name == "nfkc_cf"),
@@ -1040,7 +1057,10 @@ Analyzer::Analyzer(std::unique_ptr<const TokenizerFactory> tok,
       stateful(tokenizer->stateful ||
                std::any_of(filters.begin(), filters.end(), [](const auto& f) { return f->stateful; })),
       tokenLocal(charFilters.empty() && tokenizer->tokenLocal &&
-                 std::ranges::all_of(filters, [](const auto& f) { return f->tokenLocal; })) {}
+                 std::ranges::all_of(filters, [](const auto& f) { return f->tokenLocal; })),
+      onePerPosition(tokenizer->tokenLocal &&
+                     std::ranges::all_of(filters, [](const auto& f) { return f->tokenLocal; })),
+      baseCanonical(std::move(baseCanonical)) {}
 
 std::unique_ptr<TokenChain> Analyzer::createChain() const {
   std::unique_ptr<Tokenizer> head =

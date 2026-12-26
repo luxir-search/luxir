@@ -1244,6 +1244,35 @@ named or bound, and some it exposes are reachable by exact name only. See
 and use [`?explain=resolved`](http-api.md#explain-modes) to see which physical
 field a request used.
 
+### Variants that speed up prefixes and phrases
+
+A text variant can hold terms made for one kind of query: the leading 2 or 3
+characters of every word, or every pair of neighboring words. Filters for
+such terms come from [plugins](../dev/plugins.md#filters-that-derive-terms).
+Name the field as usual; a query on it uses the variant when that gives the
+same hits and scores:
+
+| Query on the field | Runs on a variant that indexes |
+|---|---|
+| [Prefix](query-reference.md#prefix) within the indexed lengths, without `case_insensitive` or `max_expansions` | word prefixes |
+| Exact two-word [phrase](query-reference.md#phrase), where no score is needed: filters, exclusions and counts | word pairs |
+
+The variant's analyzer must be the field's own analyzer plus the deriving
+filter at the end, written out in full if the field uses a named analyzer.
+Declare the variant before indexing. Queries use it only when
+`coverage_complete` is true for both the field and the variant in the
+[resolved view](#resolved-view). That is conservative: a merged segment counts
+as old as its oldest source, so replacing every document in place may never
+turn it true. If a field already has documents, index them into a new
+collection whose schema has the variant.
+
+Outputs of a [plugin type](../dev/plugins.md#field-types) neither use such
+variants nor serve as one. Phrases also need an analyzer that never puts two
+words at one position. [`?explain=resolved`](http-api.md#explain-modes) shows
+each use, for example `prefix: title -> title__grams`. Such a variant needs
+neither positions nor norms: set `index_options` to `docs` and `norms` to
+`false`.
+
 ### Templates and inheritance
 
 Templates can carry variants and defaults. The default schema includes

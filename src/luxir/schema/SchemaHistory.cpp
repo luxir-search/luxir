@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "Schema.h"
+#include <optional>
 #include <set>
 #include "luxir/api/build.h"
 #include "luxir/api/luxir_index.hpp"
@@ -98,6 +99,7 @@ void Schema::inheritIntroductions(const Schema* previous) {
     }
     introducedGen.emplace(name, gen);
   }
+  if (previous) inheritFromHiddenTemplates(*previous);
   // A field without its type has no outputs to sign; keep what they had.
   if (previous) {
     for (const auto& [name, gen] : previous->introducedGen) {
@@ -105,6 +107,48 @@ void Schema::inheritIntroductions(const Schema* previous) {
       if (split == std::string::npos || introducedGen.contains(name)) continue;
       auto root = findRoot(std::string_view(name).substr(0, split));
       if (root.owner && root.owner->plugin && !root.owner->plugin->registered) introducedGen.emplace(name, gen);
+    }
+  }
+}
+
+// A field declared on its own hid its template. Once the declaration is gone
+// the template serves the name again, but the template's introduction says
+// nothing about documents indexed meanwhile. Such a name gets its own entries,
+// kept for as long as they are newer than the template's.
+void Schema::inheritFromHiddenTemplates(const Schema& previous) {
+  auto properties = [](const Schema& schema, const std::string& root, const std::string& name) {
+    std::optional<decltype(FieldSignature::properties)> result;
+    auto* type = schema.getFieldTypePtr(name);
+    if (!type) return result;
+    result = FieldSignature(name, *type).properties;
+    auto* owner = schema.findRoot(root).owner;
+    const auto* plugin = owner ? owner->plugin.get() : nullptr;
+    if (plugin && plugin->registered && (type->isPluginOutput() || (name == root && !plugin->builtinPrimary))) {
+      (*result)["plugin_type"] = plugin->registered->identity.json();
+    }
+    return result;
+  };
+  std::set<std::string> roots;
+  for (const auto& [name, gen] : previous.introducedGen) {
+    auto root = name.substr(0, name.rfind("__"));
+    if (!fieldTypeMap.contains(root)) roots.insert(std::move(root));
+  }
+  for (const auto& root : roots) {
+    auto inherit = [&](const std::string& name) {
+      auto old = properties(previous, root, name);
+      auto gen = old && old == properties(*this, root, name) ? previous.introductionVersion(name) : binding.version;
+      if (gen > introductionVersion(name)) introducedGen.insert_or_assign(name, gen);
+    };
+    try {
+      auto field = findRoot(root);
+      if (!field.primary) continue;
+      inherit(root);
+      if (!field.owner) continue;
+      for (const auto& [label, type] : field.owner->variants) inherit(root + "__" + label);
+    } catch (const RequestError&) {
+      // Too long a name for one of the templates. Start over, so that its
+      // history is not lost if a later template fits it again.
+      introducedGen.insert_or_assign(root, binding.version);
     }
   }
 }
