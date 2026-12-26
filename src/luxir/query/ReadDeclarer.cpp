@@ -15,8 +15,10 @@ namespace {
 
 bool undeclaredKind(QueryKind kind) {
   switch (kind) {
-    // Fuzzy and automaton rewrites look up the terms their scans find.
+    // Fuzzy and automaton rewrites, and typed words, look up the terms their
+    // scans find.
     case QueryKind::FUZZY:
+    case QueryKind::TYPO:
     case QueryKind::AUTOMATON:
     case QueryKind::KNN:
     case QueryKind::GEO_BOX:

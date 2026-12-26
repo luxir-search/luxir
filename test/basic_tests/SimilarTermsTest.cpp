@@ -267,9 +267,10 @@ TEST_F(SimilarTermsTest, mergesSegmentsBeforeChoosing) {
     for (const auto& range : bruteForce(pool, te, pattern)) {
       te.seekOrd(range.lo);
       auto& term = expected[(std::string)(std::string_view)te.term()];
+      if (term.stats.empty()) term.stats = pool.make_span_zeroed<Similarity::TermStats>(1);
       term.edits = range.edits;
-      term.stats.docFreq += te.docFreq();
-      term.stats.totalTermFreq += te.totalTermFreq();
+      term.stats[0].docFreq += te.docFreq();
+      term.stats[0].totalTermFreq += te.totalTermFreq();
       counted += te.docFreq();
     }
     ASSERT_TRUE(visitSimilar(pool, te, &tables.back(), pattern, nullptr, [&](const SimilarRange& range) {
@@ -292,8 +293,8 @@ TEST_F(SimilarTermsTest, mergesSegmentsBeforeChoosing) {
     for (size_t i = 0; i < best.size(); i++) {
       EXPECT_EQ(order[i].term, best[i].term);
       EXPECT_EQ(order[i].edits, best[i].edits);
-      EXPECT_EQ(order[i].stats.docFreq, best[i].stats.docFreq);
-      EXPECT_EQ(order[i].stats.totalTermFreq, best[i].stats.totalTermFreq);
+      EXPECT_EQ(order[i].stats[0].docFreq, best[i].stats[0].docFreq);
+      EXPECT_EQ(order[i].stats[0].totalTermFreq, best[i].stats[0].totalTermFreq);
     }
   }
 }

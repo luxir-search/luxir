@@ -34,6 +34,63 @@ inline float roundedClauseScore(float score) {
 #endif
 }
 
+// What dis_max scores for the best and the sum of its parts. Both products are
+// rounded, so it is the same number wherever it is computed.
+inline float disMaxScore(float best, float sum, float tie) {
+  return tie == 0.0f ? best : roundedClauseScore((1.0f - tie) * best) + roundedClauseScore(tie * sum);
+}
+
+// BM25 for one document frequency in one field. Segments may differ in whether
+// they hold the lengths of a text field.
+struct FieldBm25 {
+  Similarity::BM25Scorer* scorer = nullptr;
+  Similarity::BM25Scorer* normFree = nullptr;  // for segments that left the norms out
+
+  explicit operator bool() const { return scorer != nullptr; }
+
+  // No document of any segment has more.
+  float highestScore() const {
+    return std::max(scorer->highestScore(), normFree != nullptr ? normFree->highestScore() : 0.0f);
+  }
+
+  // shared is a scorer made before for the same statistics, or null.
+  static FieldBm25 make(MemPool& pool, const CachedFieldInfo& field, const Similarity::TermStats& stats,
+                        Similarity::BM25Scorer* shared = nullptr) {
+    Similarity similarity(field.bm25);
+    FieldBm25 made{.scorer = shared};
+    // Segments decide norms, as in at(); the schema may no longer list a field
+    // that older segments still hold.
+    if (made.scorer == nullptr) {
+      made.scorer = pool.make<Similarity::BM25Scorer>(similarity.getScorer(
+          1.0f, field.fieldStats, stats, field.segInfos.type() == FieldType::TEXT));
+    }
+    // Only while some segment holds the field as text without norms.
+    if (field.segInfos.hasNormFreeText()) {
+      made.normFree = pool.make<Similarity::BM25Scorer>(
+          similarity.getNormFreeScorer(1.0f, similarity.idf(field.fieldStats, stats)));
+    }
+    return made;
+  }
+
+  // For a segment that has the field: its norms, or null, and the scorer.
+  std::pair<NormsReader*, const Similarity::BM25Scorer*> at(
+      MemPool& pool, IndexReader::Segment& segment, const CachedFieldInfo& field) const {
+    const auto* info = field.segInfos.at(segment.ord);
+    if (info->norms()) {
+#ifndef NDEBUG
+      field.assertNormsReady((size_t)segment.ord);
+#endif
+      return {pool.make<NormsReader>(segment.postingsReader(), *info), scorer};
+    }
+    // A text segment written without norms (norms: false or index_options: docs).
+    if (CachedFieldInfo::normFree(*info)) {
+      assert(normFree != nullptr);
+      return {nullptr, normFree};
+    }
+    return {nullptr, scorer};
+  }
+};
+
 class TermQuery final : public luxir::Query {
 protected:
   std::string_view field;
@@ -141,8 +198,7 @@ public:
     TermQuery& query;
     luxir::CachedFieldInfo* cachedFieldInfo = nullptr;
     luxir::CachedTermInfo* cachedTermInfo = nullptr;
-    luxir::Similarity::BM25Scorer* simScorer = nullptr;
-    luxir::Similarity::BM25Scorer* normFreeScorer = nullptr;  // segments without norms
+    FieldBm25 bm25;
     const luxir::Similarity::FeatureScorer* featureScorer = nullptr; // sparse_vector fields
     float boost;
     bool sparse = false;
@@ -166,23 +222,9 @@ public:
       // read. FuzzyQuery injects blended stats per clause, so those scorers are
       // weight-local; normal term queries keep sharing the cached scorer.
       if (needScores && !sparse && cachedTermInfo != nullptr) {
-        if (!query.hasInjectedStats()) simScorer = cachedTermInfo->simScorer;
-        if (simScorer == nullptr) {
-          // Segments decide norms, as in the supplier; the schema may no longer
-          // list a field that older segments still hold.
-          simScorer = context.pool.make<luxir::Similarity::BM25Scorer>(
-              luxir::Similarity(cachedFieldInfo->bm25).getScorer(
-                  1.0f, cachedFieldInfo->fieldStats, query.scoringTermStats(*cachedTermInfo),
-                  type == FieldType::TEXT));
-          if (!query.hasInjectedStats()) cachedTermInfo->simScorer = simScorer;
-        }
-        // Only while some segment holds the field as text without norms.
-        if (cachedFieldInfo->segInfos.hasNormFreeText()) {
-          luxir::Similarity similarity(cachedFieldInfo->bm25);
-          normFreeScorer = context.pool.make<luxir::Similarity::BM25Scorer>(
-              similarity.getNormFreeScorer(1.0f, similarity.idf(
-                  cachedFieldInfo->fieldStats, query.scoringTermStats(*cachedTermInfo))));
-        }
+        bm25 = FieldBm25::make(context.pool, *cachedFieldInfo, query.scoringTermStats(*cachedTermInfo),
+                               query.hasInjectedStats() ? nullptr : cachedTermInfo->simScorer);
+        if (!query.hasInjectedStats()) cachedTermInfo->simScorer = bm25.scorer;
       }
     }
 
@@ -226,19 +268,7 @@ public:
                                                   query.shouldUseFrontierBound());
       }
 
-      auto* fieldInfo = cachedFieldInfo->segInfos.at(segment.ord); // this fieldInfo can't be null at this point
-      luxir::NormsReader* normsReader = nullptr;
-      if (fieldInfo->norms()) {
-#ifndef NDEBUG
-        cachedFieldInfo->assertNormsReady((size_t)segment.ord);
-#endif
-        normsReader = targetPool.make<luxir::NormsReader>(segment.postingsReader(), *fieldInfo);
-      } else if (CachedFieldInfo::normFree(*fieldInfo)) {
-        // A text segment written without norms (norms: false or index_options: docs).
-        assert(normFreeScorer != nullptr);
-        return targetPool.make<TermQuery::Scorer>(targetPool, *docsEnum, nullptr, normFreeScorer, boost,
-                                                  query.shouldUseFrontierBound());
-      }
+      auto [normsReader, simScorer] = bm25.at(targetPool, segment, *cachedFieldInfo);
       return targetPool.make<TermQuery::Scorer>(targetPool, *docsEnum, normsReader,
                                                 simScorer, boost,
                                                 query.shouldUseFrontierBound());

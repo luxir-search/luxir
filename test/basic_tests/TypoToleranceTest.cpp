@@ -1,0 +1,997 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <deque>
+#include <format>
+#include <functional>
+#include <map>
+#include <optional>
+#include <random>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "luxir/query/BooleanQuery.h"
+#include "luxir/query/ParseContext.h"
+#include "luxir/query/QueryRegistry.h"
+#include "luxir/query/Spellings.h"
+#include "luxir/query/TypoQuery.h"
+#include "luxir/search/FilterCache.h"
+#include "luxir/server/JsonRequest.h"
+#include "test/CollectionHelper.h"
+#include "test/LocalReq.h"
+#include "test/LuxirTest.h"
+#include "test/MembershipAsks.h"
+#include "test/SchemaBuilder.h"
+#include "test/TypoOracle.h"
+
+using namespace luxir;
+using namespace luxir::test;
+
+namespace {
+
+using Oracle = TypoOracle;
+
+// Words of few letters, so that many are a few edits, a mark or a space apart.
+// Later ones are rarer, and the rarest are in no document.
+struct Words {
+  std::vector<std::string> all;
+  std::discrete_distribution<size_t> common;
+
+  static std::string letter(std::mt19937& rng) {
+    static constexpr std::string_view LETTERS[] = {"a", "b", "c", "3", "e", "\u00e9", "e\u0301", "\u0436"};
+    return std::string(LETTERS[rng() % (rng() % 4 == 0 ? std::size(LETTERS) : 5)]);
+  }
+
+  static std::string variant(std::mt19937& rng, const std::string& word) {
+    std::u32string s = una::utf8to32u(word);
+    static constexpr std::u32string_view MARKS = U"-'.\u2010\u2011\u2019";
+    for (size_t n = 1 + rng() % 2; n > 0; n--) {
+      size_t i = rng() % s.size();
+      switch (rng() % 6) {
+        case 0: if (s.size() > 1) s.erase(i, 1); break;
+        case 1: s.insert(i, una::utf8to32u(letter(rng))); break;
+        case 2: s.replace(i, 1, una::utf8to32u(letter(rng))); break;
+        case 3: if (i > 0) std::swap(s[i - 1], s[i]); break;
+        default: s.insert(i, 1, MARKS[rng() % MARKS.size()]);
+      }
+    }
+    return una::utf32to8(s);
+  }
+
+  explicit Words(std::mt19937& rng) {
+    while (all.size() < 60) {
+      std::string word;
+      if (all.size() < 12) {
+        for (size_t n = 1 + rng() % 9; n > 0; n--) word += letter(rng);
+      } else {
+        word = all[rng() % all.size()];
+        word = rng() % 4 == 0 ? word + all[rng() % 12] : variant(rng, word);
+      }
+      if (word.size() < 40 && std::ranges::find(all, word) == all.end()) all.push_back(word);
+    }
+    std::ranges::shuffle(all, rng);
+    std::vector<double> weights;
+    for (size_t i = 0; i < all.size(); i++) weights.push_back(i < 50 ? std::pow((double)i + 1, -1.5) : 0.0);
+    common = std::discrete_distribution<size_t>(weights.begin(), weights.end());
+  }
+
+  const std::string& any(std::mt19937& rng) const { return all[rng() % all.size()]; }
+
+  // The most frequent one that can be cut in two.
+  std::u32string frequent() const {
+    for (const std::string& word : all) {
+      if (auto whole = una::utf8to32u(word); whole.size() > 1) return whole;
+    }
+    return {};
+  }
+
+  // A word, or sometimes any of them in two pieces.
+  std::vector<std::string> inDocument(std::mt19937& rng) {
+    std::u32string word = una::utf8to32u(any(rng));
+    if (word.size() < 2 || rng() % 8 != 0) return {all[common(rng)]};
+    size_t at = 1 + rng() % (word.size() - 1);
+    return {una::utf32to8(word.substr(0, at)), una::utf32to8(word.substr(at))};
+  }
+};
+
+} // namespace
+
+// Random documents in the engine and in the reference: three fields in several
+// segments, one of them without the last field, and some documents deleted.
+class TypoToleranceTest : public LuxirTest {
+protected:
+  static constexpr std::string_view FIELDS[] = {"title_w", "body_w", "note_w"};
+
+  CollectionHelper helper{"main"};
+  std::mt19937 rng{(uint32_t)rng_seed};  // --gtest_random_seed gives others
+  std::optional<Words> words;
+  std::vector<Oracle::Document> docs;
+  std::shared_ptr<IndexReader> reader;
+  size_t matched = 0, corrected = 0, joined = 0;  // by checkScorers
+
+  void checkScorers(const Oracle::Query& q);
+
+  // Indexes the reference's documents and deletes the ones it calls deleted.
+  void indexDocs(size_t perSegment) {
+    helper.clear();
+    helper.getIndexWriter()->setMergeFactor(100);  // a merge would forget the deleted ones
+    std::vector<Doc> segment;
+    for (size_t i = 0; i < docs.size(); i++) {
+      Doc& indexed = segment.emplace_back(flatdoc("id", std::to_string(i), "cat_s", i % 3 == 0 ? "x" : "y"));
+      for (const auto& [field, values] : docs[i].fields) {
+        std::string text;
+        for (const auto& token : values.at(0)) text += (text.empty() ? "" : " ") + token.text;
+        indexed.push_back({field, text});
+      }
+      if (i % perSegment != perSegment - 1 && i != docs.size() - 1) continue;
+      ASSERT_TRUE(helper.indexAll(segment, UpdateMessage::COMMIT).success);
+      segment.clear();
+    }
+    std::vector<std::string> deleted;
+    for (size_t i = 0; i < docs.size(); i++) {
+      if (docs[i].deleted) deleted.push_back(std::to_string(i));
+    }
+    if (!deleted.empty()) helper.deleteByIds(deleted, UpdateMessage::COMMIT);
+    reader = helper.getIndexWriter()->snapshots.readers.getReader();
+    ASSERT_EQ((docs.size() + perSegment - 1) / perSegment, reader->segments().size());
+  }
+
+  // One field has the forms of a stemmer's, the other the words themselves.
+  void indexTitlesAndBodies() {
+    for (auto [title, body] : {std::pair("sumer", "summers"), {"sumer", "summer's"}, {"sumr", "sumers"}, {"winter", "winters"},
+                               {"summerswinter", "summers-winters"}}) {
+      docs.push_back({.fields = {{"title_w", {{{title, 0}}}}, {"body_w", {{{body, 0}}}}}});
+    }
+    indexDocs(3);
+  }
+
+  void indexRandom(size_t segments, size_t perSegment) {
+    words.emplace(rng);
+    docs.assign(segments * perSegment, {});
+    for (size_t i = 0; i < docs.size(); i++) {
+      docs[i].deleted = rng() % 6 == 0;
+      for (size_t f = 0; f < (i < perSegment ? 2 : 3); f++) {
+        if (rng() % 3 == 0) continue;
+        auto& value = docs[i].fields[std::string(FIELDS[f])].emplace_back();
+        for (size_t n = 1 + rng() % 12; n > 0; n--) {
+          for (std::string& word : words->inDocument(rng)) value.push_back({std::move(word), (int32_t)value.size()});
+        }
+      }
+    }
+    indexDocs(perSegment);
+  }
+
+  Oracle::Query randomQuery(size_t places) {
+    static constexpr Oracle::Link LINKS[] = {Oracle::Link::SPACE, Oracle::Link::SPACE,
+                                             Oracle::Link::HYPHEN, Oracle::Link::BARRIER};
+    static constexpr float WEIGHTS[] = {3.0f, 0.7f, 1.0f, 2.5f};
+    Oracle::Query q;
+    int32_t position = 0;
+    for (size_t i = 0; i < places; i++) {
+      q.places.push_back({words->any(rng), position, LINKS[rng() % 4]});
+      position += rng() % 8 == 0 ? 2 : 1;
+    }
+    if (places > 1 && rng() % 4) {
+      // Two neighbors that are a word if written together.
+      std::u32string whole;
+      while (whole.size() < 2) whole = una::utf8to32u(words->any(rng));
+      size_t at = rng() % (places - 1), half = 1 + rng() % (whole.size() - 1);
+      q.places[at].word = una::utf32to8(whole.substr(0, half));
+      q.places[at + 1].word = una::utf32to8(whole.substr(half));
+      q.places[at].next = LINKS[rng() % 3];
+    }
+    size_t fields = 1 + rng() % 3;
+    for (size_t f = 0; f < fields; f++) {
+      q.fields.push_back({.name = std::string(FIELDS[(f + rng() % 2) % 3]), .weight = WEIGHTS[rng() % 4]});
+      if (f > 0 && q.fields[f].name == q.fields[f - 1].name) q.fields.pop_back(), fields = f;
+    }
+    if (rng() % 8 == 0) q.fields.push_back({.name = "missing_w"});
+    if (rng() % 4 == 0) q.lengths = std::pair(2 + (int32_t)(rng() % 3), 4 + (int32_t)(rng() % 4));
+    if (rng() % 4 == 0) q.loosest = (Oracle::Reading)(rng() % 3);
+    q.replaceMissing = rng() % 8 != 0;
+    return q;
+  }
+
+  using Kind = TypedWords::Word::Kind;
+
+  // The words as the engine takes them. It borrows the query's strings.
+  struct Typed {
+    std::vector<TypedWords::Place> places;
+    std::vector<TypedWords::Field> fields;
+    std::deque<std::string> together;
+    std::vector<TypedWords::Word> written;
+    TypedWords words;
+
+    Typed(const Oracle::Query& q, const Oracle::Rules& rules) {
+      for (int32_t i = 0; i < (int32_t)q.places.size(); i++) {
+        const auto& p = q.places[(size_t)i];
+        places.push_back({(TypedWords::Link)p.next});
+        written.push_back({.form = p.word, .first = i});
+        if (i == 0) continue;
+        const auto& before = q.places[(size_t)i - 1];
+        if (before.next == Oracle::Link::BARRIER || before.position + 1 != p.position) continue;
+        written.push_back({.form = together.emplace_back(before.word + p.word), .first = i - 1, .places = 2,
+                           .kind = Kind::JOIN, .mark = (int32_t)before.word.size()});
+      }
+      for (const auto& f : q.fields) fields.push_back({f.name, f.weight});
+      words = {places, fields, written, {.lengths = q.lengths, .common = rules.common, .splitCount = rules.splitCount,
+                                         .splitShare = rules.splitShare, .loosest = (Reading)q.loosest,
+                                         .replaceMissing = q.replaceMissing}};
+    }
+  };
+
+  // Low enough that some words are too common to be split.
+  static Oracle::Rules rules() { return {.common = 3, .splitCount = 10, .splitShare = 8}; }
+};
+
+namespace {
+
+void expectSame(const Oracle::Unit& expected, const Spellings::Edge& actual, Reading loosest) {
+  SCOPED_TRACE(expected.word);
+  EXPECT_EQ(expected.place, actual.first);
+  EXPECT_EQ(expected.places, actual.places);
+  EXPECT_EQ(expected.count, actual.count);
+  EXPECT_EQ(expected.candidates, actual.candidates);
+  ASSERT_EQ(expected.spellings.size(), actual.spellings.size());
+  for (size_t i = 0; i < expected.spellings.size(); i++) {
+    const Oracle::Spelling& e = expected.spellings[i];
+    const Spelling& a = actual.spellings[i];
+    SCOPED_TRACE(e.word);
+    EXPECT_EQ(e.word, a.term);
+    EXPECT_EQ(e.second, a.second);
+    auto kind = e.kind == Oracle::Kind::TYPED ? Spelling::Kind::TYPED
+        : e.kind == Oracle::Kind::SPLIT ? Spelling::Kind::SPLIT
+        : e.kind == Oracle::Kind::MARK ? Spelling::Kind::MARK : Spelling::Kind::CORRECTION;
+    EXPECT_EQ((int)kind, (int)a.kind);
+    EXPECT_EQ(e.edits, a.edits);
+    EXPECT_EQ(e.discount, a.discount);
+    EXPECT_EQ(e.count, a.count);
+    for (size_t f = 0; f < e.docFreq.size(); f++) EXPECT_EQ(e.docFreq[f], actual.scoredDocFreq(a, f));
+    for (Reading reading : READINGS) {
+      bool allowed = (int)reading >= (int)e.from && reading <= loosest
+          && !(reading == Reading::SPACING && e.kind == Oracle::Kind::CORRECTION);
+      EXPECT_EQ(allowed, a.allowedIn(reading));
+    }
+  }
+}
+
+// The reference's units in the order of the engine's edges.
+void expectSame(const Oracle& expected, size_t places, const Spellings& actual, Reading loosest = Reading::CORRECTED) {
+  auto edge = actual.edges.begin();
+  for (size_t p = 0; p < places; p++) {
+    ASSERT_NE(edge, actual.edges.end());
+    expectSame(expected.word(p), *edge++, loosest);
+    if (p > 0 && expected.join(p - 1)) {
+      ASSERT_NE(edge, actual.edges.end());
+      expectSame(*expected.join(p - 1), *edge++, loosest);
+    }
+  }
+  EXPECT_EQ(edge, actual.edges.end());
+}
+
+} // namespace
+
+TEST_F(TypoToleranceTest, spellings) {
+  size_t splits = 0, marks = 0, corrections = 0, joins = 0;
+  for (int round = 0; round < 6; round++) {
+    indexRandom(1 + (size_t)round % 4, 60);
+    for (int i = 0; i < 40; i++) {
+      auto q = randomQuery(1 + rng() % 4);
+      Typed typed(q, rules());
+      MemPool pool;
+      Query::Context context(pool, *reader);
+      const Spellings& spellings = Spellings::choose(context, typed.words);
+      expectSame(Oracle(docs, q, rules()), q.places.size(), spellings, typed.words.rules.loosest);
+      for (const auto& edge : spellings.edges) {
+        joins += edge.places == 2 && edge.count > 0;
+        for (const Spelling& s : edge.spellings) {
+          splits += s.kind == Spelling::Kind::SPLIT;
+          marks += s.kind == Spelling::Kind::MARK;
+          corrections += s.kind == Spelling::Kind::CORRECTION;
+        }
+      }
+    }
+  }
+  EXPECT_GT(splits, 10u);
+  EXPECT_GT(marks, 20u);
+  EXPECT_GT(corrections, 50u);
+  EXPECT_GT(joins, 10u);
+}
+
+// The cut keeps the closest and most frequent of the whole reader. A limit on
+// examined terms takes all corrections of a word or none, and says so.
+TEST_F(TypoToleranceTest, manyCorrections) {
+  for (int i = 0; i < 240; i++) {
+    std::string word = "abcdef";
+    word[(size_t)i % 5] = (char)('g' + i / 5 % 16);
+    if (i % 3 == 0) word += i % 2 ? "-" : "x";
+    docs.push_back({.fields = {{"body_w", {{{word, 0}}}}}});
+  }
+  indexDocs(100);
+
+  Oracle::Query q{.places = {{"abcdef", 0}, {"abc", 1}, {"def", 2}, {"abcdefgh", 4}}, .fields = {{.name = "body_w"}}};
+  Typed typed(q, rules());
+  for (int64_t limit : {0, 1 << 20, 40}) {
+    MemPool pool;
+    std::vector<api::Warning> warnings;
+    MultiTermBudget budget({.maxTermsExamined = limit});
+    Query::Context context(pool, *reader, &budget, &warnings);
+    const Spellings& spellings = Spellings::choose(context, typed.words);
+    if (limit != 40) {
+      expectSame(Oracle(docs, q, rules()), 4, spellings);
+      EXPECT_GT(spellings.edges[0].candidates, 64);
+      EXPECT_EQ(64u + 1u, spellings.edges[0].spellings.size());
+      EXPECT_TRUE(warnings.empty());
+      continue;
+    }
+    for (const auto& edge : spellings.edges) {
+      EXPECT_EQ(0, edge.candidates);
+      EXPECT_EQ(1u, edge.spellings.size());
+    }
+    ASSERT_EQ(2u, warnings.size());  // the short words have no corrections to look for
+    EXPECT_EQ("typo_tolerance_limited", warnings[0].code);
+  }
+
+  // What is enough for a word is enough if it is typed again.
+  SkipStatsScope stats;
+  int64_t enough = 0;
+  for (size_t times : {1, 2}) {
+    q.places.assign(times, {"abcdef", 0});
+    Typed repeated(q, rules());
+    MemPool pool;
+    std::vector<api::Warning> warnings;
+    MultiTermBudget budget({.maxTermsExamined = enough});
+    Query::Context context(pool, *reader, &budget, &warnings);
+    expectSame(Oracle(docs, q, rules()), times, Spellings::choose(context, repeated.words));
+    EXPECT_TRUE(warnings.empty());
+    enough = SkipStats::typoTermsExamined;
+  }
+}
+
+// Fields with different forms of a word find spellings among their own terms,
+// but share the facts about the word.
+TEST_F(TypoToleranceTest, fieldsWithOtherForms) {
+  indexTitlesAndBodies();
+  auto spell = [&](std::vector<TypedWords::Word> words) {
+    std::vector<TypedWords::Place> places(2);
+    std::vector<TypedWords::Field> fields{{"title_w", 1.0f, 0}, {"body_w", 1.0f, 1}};
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    TypedWords typed{places, fields, words};
+    const Spellings& spellings = Spellings::choose(context, typed);
+    std::string out;
+    for (const auto& edge : spellings.edges) {
+      out += std::format("[{} {}: {}", edge.first, edge.places, edge.count);
+      for (const Spelling& s : edge.spellings) {
+        out += std::format(" {}/{}x{}*{}", s.term, s.group, edge.scoredDocFreq(s, (size_t)s.group), s.discount);
+        if (s.allowedIn(Reading::TYPED)) out += "!";
+      }
+      out += "]";
+    }
+    return out;
+  };
+  // The word is in one field, so nothing replaces it for free in the other one.
+  EXPECT_EQ("[0 1: 1 summer/0x0*1! sumer/0x2*1 summers/1x1*1! summer's/1x1*1 sumers/1x1*1]"
+            "[1 1: 1 winter/0x1*1! winters/1x1*1!]"
+            "[0 2: 1 summerswinter/0x1*1 summerswinters/1x0*1 summers-winters/1x1*1]",
+            spell({{"summer", 0, 0}, {"winter", 0, 1}, {"summers", 1, 0}, {"winters", 1, 1},
+                   {"summerswinter", 0, 0, 2, Kind::JOIN, 7}, {"summerswinters", 1, 0, 2, Kind::JOIN, 7}}));
+  // The second group drops the first word, and has no form for both together.
+  EXPECT_EQ("[0 1: 0 summr/0x0*1! sumer/0x2*1! sumr/0x2*1!]"
+            "[1 1: 1 wintr/0x0*1! winter/0x1*1 winters/1x1*1!]"
+            "[0 2: 0 summrwintr/0x0*1]",
+            spell({{"summr", 0, 0}, {"wintr", 0, 1}, {"winters", 1, 1}, {"summrwintr", 0, 0, 2, Kind::JOIN}}));
+}
+
+// Only positions tell that two words are neighbors.
+TEST_F(TypoToleranceTest, twoWordsForOne) {
+  SchemaBuilder schema;
+  schema.field("body_w").parent = "_w";
+  auto& plain = schema.field("plain");
+  plain.parent = "_w";
+  plain.index_options = api::FieldDef::IndexOptions::DOCS;
+  schema.set(helper.collection());
+  for (auto [body, other] : {std::pair("new york", "new york"), {"york new", "newyork"}, {"newy ork", "new york"}}) {
+    ASSERT_TRUE(helper.index(flatdoc("body_w", body, "plain", other), UpdateMessage::COMMIT).success);
+  }
+  reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  std::vector<TypedWords::Place> places(1);
+  std::vector<TypedWords::Field> fields{{"body_w"}, {"plain"}};
+  std::vector<TypedWords::Word> words{{"newyork"}};
+  TypoQuery query({places, fields, words}, 0.0f, 0);
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  struct : QueryVisitor {
+    std::string seen;
+    void term(std::string_view field, std::string_view text, float boost) override {
+      seen += std::format("{}:{}*{} ", field, text, boost);
+    }
+    void phrase(std::string_view field, std::span<const std::span<const std::string_view>> slots,
+                std::span<const int32_t>, int32_t, float boost) override {
+      seen += std::format("{}:{}+{}*{} ", field, slots[0][0], slots[1][0], boost);
+    }
+  } visitor;
+  query.visit(visitor, context);
+  EXPECT_EQ("plain:newyork*1 body_w:new+york*1 ", visitor.seen);
+}
+
+// However little is read first, the split is the one that most documents have.
+TEST_F(TypoToleranceTest, splitsAsIfAllWereCounted) {
+  size_t splits = 0;
+  for (int round = 0; round < 6; round++) {
+    std::string word;
+    for (int i = 0; i < 6; i++) word += "abc"[rng() % 3];
+    auto half = [&](size_t at, bool second) { return second ? word.substr(at) : word.substr(0, at); };
+    // Two of the splits are about as frequent, and all halves are common.
+    size_t frequent[] = {1 + rng() % 5, 1 + rng() % 5};
+    std::vector<std::string> bodies(2500);
+    for (std::string& body : bodies) {
+      for (size_t n = 1 + rng() % 4; n > 0; n--) {
+        size_t at = 1 + rng() % 5;
+        if (rng() % 8 == 0) body += half(frequent[rng() % 2], false) + " " + half(at = frequent[rng() % 2], true) + " ";
+        else body += (rng() % 40 == 0 ? word : half(at, rng() % 2 != 0)) + " ";
+      }
+    }
+    if (round % 2 != 0) std::ranges::sort(bodies);
+    helper.clear();
+    helper.getIndexWriter()->setMergeFactor(100);
+    std::vector<Doc> segment;
+    for (const std::string& body : bodies) {
+      segment.push_back(flatdoc("body_w", body));
+      if (&body != &bodies.back() && rng() % (round < 2 ? 5000 : 700) != 0) continue;
+      ASSERT_TRUE(helper.indexAll(segment, UpdateMessage::COMMIT).success);
+      segment.clear();
+    }
+    reader = helper.getIndexWriter()->snapshots.readers.getReader();
+    auto choose = [&](int64_t splitCount, int64_t sample) {
+      std::vector<TypedWords::Place> places(1);
+      std::vector<TypedWords::Field> fields{{"body_w"}};
+      std::vector<TypedWords::Word> words{{word}};
+      MemPool pool;
+      Query::Context context(pool, *reader);
+      TypedWords typed{places, fields, words, {.splitCount = splitCount, .splitSample = sample}};
+      auto spellings = Spellings::choose(context, typed).edges[0].spellings;
+      auto split = std::ranges::find(spellings, Spelling::Kind::SPLIT, &Spelling::kind);
+      return split == spellings.end() ? std::pair(std::string(), (int64_t)0)
+          : std::pair(std::string(split->term) + " " + std::string(split->second), split->count);
+    };
+    auto [expected, count] = choose(5000, 1 << 30);
+    splits += !expected.empty();
+    for (int64_t sample : {1, 300, 900}) {
+      SCOPED_TRACE(std::format("{} of {}, {} segments, {} read first", word, count, reader->segments().size(), sample));
+      EXPECT_EQ(expected, choose(5000, sample).first);
+    }
+  }
+  EXPECT_GT(splits, 2u);
+}
+
+// Of two common words only a part of the reader is counted, but if few documents
+// have them next to each other, all of it.
+TEST_F(TypoToleranceTest, twoCommonWordsForOne) {
+  int64_t neighbors = 0;
+  for (int n : {9000, 6000}) {
+    std::vector<Doc> segment;
+    for (int i = 0; i < n; i++) {
+      bool neighbor = rng() % 3 == 0;
+      neighbors += neighbor;
+      segment.push_back(flatdoc("body_w", std::string(neighbor ? "in the of" : "the in of") + (i % 2500 == 0 ? " the" : "")));
+    }
+    ASSERT_TRUE(helper.indexAll(segment, UpdateMessage::COMMIT).success);
+  }
+  reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto found = [&](std::string_view word, int64_t sample) {
+    std::vector<TypedWords::Place> places(1);
+    std::vector<TypedWords::Field> fields{{"body_w"}};
+    std::vector<TypedWords::Word> words{{word}};
+    TypoQuery query({places, fields, words, {.splitSample = sample}}, 0.0f, 0);
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    query.validateLogical(context.planningContext());
+    auto* weight = query.createWeight(context, 0);
+    int64_t docs = 0;
+    for (auto& segment : reader->segments()) {
+      for (auto* scorer = weight->createScorer(pool, segment); scorer->next() != PostingsReader::END;) docs++;
+    }
+    return std::pair(query.spellings(context).edges[0].spellings[1].count, docs);
+  };
+  for (int64_t sample : {2000, 5000, 100000}) {
+    SCOPED_TRACE(sample);
+    auto [count, docs] = found("inthe", sample);
+    EXPECT_EQ(neighbors, docs);
+    EXPECT_NEAR((double)neighbors, (double)count, sample < 15000 ? 0.15 * (double)neighbors : 0);
+    EXPECT_EQ(count, found("inthe", sample).first);
+    EXPECT_EQ((std::pair<int64_t, int64_t>(7, 7)), found("ofthe", sample));
+  }
+}
+
+// Corrections that win by little or lose by little: they are at most as good as
+// their highest score, which many of them nearly reach.
+TEST_F(TypoToleranceTest, correctionsThatHardlyWin) {
+  for (int copies : {1, 3, 60}) {
+    for (int length = 0; length < 60; length++) {
+      Oracle::Document& doc = docs.emplace_back();
+      auto& title = doc.fields["title_w"].emplace_back();
+      for (int i = 0; i < copies; i++) title.push_back({"sumer", i});
+      auto& body = doc.fields["body_w"].emplace_back();
+      body.push_back({"summer", 0});
+      for (int i = 0; i < length; i++) body.push_back({"and", i + 1});
+    }
+  }
+  indexDocs(docs.size());
+  for (float weight : {2.0f, 3.0f, 4.0f}) {
+    for (int32_t minMatch : {0, 1}) {
+      SCOPED_TRACE(std::format("weight {} minMatch {}", weight, minMatch));
+      Oracle::Query q{.places = {{"summer", 0}}, .fields = {{.name = "title_w", .weight = weight}, {.name = "body_w"}},
+                      .minMatch = minMatch};
+      if (minMatch > 0) q.places.push_back({"nowhere", 2});
+      checkScorers(q);
+    }
+  }
+  EXPECT_GT(corrected, 50u);
+  EXPECT_LT(corrected, matched - 100);
+}
+
+// Values are found as they are typed. So is a text where the word may not be
+// changed. A place is there if any of its words is, also one over its neighbors.
+TEST_F(TypoToleranceTest, values) {
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "summers", "tag_s", "sumers", "body_w", "sumers winters"),
+                               flatdoc("id", "sumners", "tag_s", "wint-er", "body_w", "summer's"),
+                               flatdoc("id", "3", "tag_s", "summers-winter")}, UpdateMessage::COMMIT).success);
+  reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  std::vector<TypedWords::Place> places{{TypedWords::Link::MARK}, {}};
+  std::vector<TypedWords::Field> fields{{"body_w", 1.0f, 0}, {"tag_s", 1.0f, 1}, {"id", 1.0f, 2}};
+  auto spell = [&](std::vector<TypedWords::Word> words) {
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    std::string out;
+    for (const auto& edge : Spellings::choose(context, {places, fields, words}).edges) {
+      out += std::format("[{}+{}", edge.first, edge.places);
+      for (const Spelling& s : edge.spellings) {
+        out += std::format(" {}{}", s.term, s.allowedIn(Reading::TYPED) ? "!" : "");
+        for (int64_t docFreq : s.docFreq) out += std::format(" {}", docFreq);
+      }
+      out += "]";
+    }
+    return out;
+  };
+  EXPECT_EQ("[0+1 summers! 0 0 0][0+2 summers-winter! 0 1 0]",
+            spell({{"summers", 1, 0}, {"summers-winter", 1, 0, 2, Kind::VALUE}}));
+  EXPECT_EQ("[0+1 summers! 0 0 0]", spell({{"summers", 0, 0, 1, Kind::VALUE}}));
+  // Nowhere in the text, so replaced for free, unless a value has it.
+  TypedWords::Word winter{"winter", 0, 1};
+  EXPECT_EQ("[1+1 winter! 0 0 0 winters! 1 0 0]", spell({winter}));
+  EXPECT_EQ("[1+1 winter! 0 0 0 winters 1 0 0][0+2 summers-winter! 0 1 0]",
+            spell({winter, {"summers-winter", 1, 0, 2, Kind::VALUE}}));
+  EXPECT_EQ("[0+1 summers! 0 0 0 summer's 1 0 0 sumers 1 0 0 summers! 0 0 1]",
+            spell({{"summers", 0, 0}, {"summers", 2, 0, 1, Kind::VALUE}}));
+}
+
+namespace {
+
+// The query has no form in requests yet, so a test names one by its number.
+std::vector<const TypoQuery*> numbered;
+[[maybe_unused]] const bool registered = [] {
+  QueryRegistry::global().add("numbered_typo", [](PluginQueryContext& ctx) -> Query* {
+    const TypoQuery& query = *numbered.at((size_t)ctx.params.requireInt("n"));
+    ctx.params.rejectUnknown();
+    return ctx.parse.pool.make<TypoQuery>(query.getTyped(), query.getTie(), query.requiredPlaces());
+  });
+  return true;
+}();
+
+std::map<std::string, int64_t> counts(const api::FacetResult& facet) {
+  std::map<std::string, int64_t> result;
+  auto labels = std::get<api::ColStr>(facet.bucket_ids->kind).v;
+  for (size_t i = 0; i < labels.size(); i++) result[std::string(labels[i])] = facet.counts[i];
+  return result;
+}
+
+std::string describe(const Oracle::Match& m) {
+  std::string out = std::format("doc {} scores {}:", m.doc, m.score);
+  for (const Oracle::Part& p : m.parts) {
+    out += std::format(" {}+{} by '{}' in field {}, reading {}: {};", p.unit->place, p.unit->places,
+                       p.spellings[p.field]->word, p.field, (int)p.reading, p.score);
+  }
+  return out;
+}
+
+} // namespace
+
+// Every way to ask a scorer, against the reference's documents, scores and
+// readings of each segment.
+void TypoToleranceTest::checkScorers(const Oracle::Query& q) {
+  Oracle oracle(docs, q, rules());
+  Typed typed(q, rules());
+  TypoQuery query(typed.words, q.tie, q.minMatch);
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  query.validateLogical(context.planningContext());
+  auto* scoring = query.createWeight(context, Query::NEED_SCORES);
+  auto* matching = query.createWeight(context, 0);
+  bool splits = std::ranges::any_of(query.spellings(context).edges, [](const auto& edge) {
+    return std::ranges::contains(edge.spellings, Spelling::Kind::SPLIT, &Spelling::kind);
+  });
+  int32_t base = 0;
+  for (auto& segment : reader->segments()) {
+    SCOPED_TRACE(std::format("docs from {}", base));
+    int32_t maxDoc = segment.maxDoc();
+    std::vector<int32_t> expected;
+    std::vector<Oracle::Match> matches;
+    for (int32_t doc = 0; doc < maxDoc; doc++) {
+      auto m = oracle.match(base + doc);
+      if (!m) continue;
+      expected.push_back(doc);
+      matches.push_back(*m);
+      corrected += m->parts[0].reading == Oracle::Reading::CORRECTED;
+      joined += m->parts[0].unit->places == 2;
+    }
+    base += maxDoc;
+    matched += expected.size();
+    auto sameScore = [&](size_t m, float score) {
+      EXPECT_EQ(std::bit_cast<uint32_t>(matches[m].score), std::bit_cast<uint32_t>(score))
+          << score << " but " << describe(matches[m]);
+    };
+    auto at = [&](int32_t doc) { return (size_t)(std::ranges::lower_bound(expected, doc) - expected.begin()); };
+    auto scorer = [&](Query::Weight* weight) {
+      auto* s = weight->createScorer(pool, segment);
+      EXPECT_TRUE(s != nullptr || expected.empty());
+      return s;
+    };
+
+    auto* pulled = (TypoQuery::Scorer*)scorer(scoring);
+    if (pulled == nullptr) continue;
+    for (size_t m = 0; m < expected.size(); m++) {
+      ASSERT_EQ(expected[m], pulled->next()) << describe(matches[m]);
+      sameScore(m, pulled->score());
+      if (typed.places.size() == (size_t)query.requiredPlaces()) {
+        EXPECT_EQ((int)matches[m].parts[0].reading, (int)*pulled->reading()) << describe(matches[m]);
+      }
+    }
+    EXPECT_EQ(PostingsReader::END, pulled->next());
+
+    auto* skipped = scorer(scoring);
+    for (int32_t target = (int32_t)(rng() % 9); target < maxDoc;) {
+      size_t m = at(target);
+      int32_t doc = skipped->advance(target);
+      ASSERT_EQ(m == expected.size() ? PostingsReader::END : expected[m], doc);
+      if (doc == PostingsReader::END) break;
+      if (rng() % 2) sameScore(m, skipped->score());
+      target = doc + 1 + (int32_t)(rng() % (rng() % 4 ? 10 : 700));
+    }
+
+    auto* blocks = scorer(scoring);
+    std::vector<int32_t> found((size_t)maxDoc);
+    std::vector<float> scores((size_t)maxDoc);
+    size_t m = 0;
+    for (int32_t upTo = 0; upTo < maxDoc;) {
+      upTo = rng() % 4 ? std::min(maxDoc, upTo + (int32_t)(rng() % 600)) : maxDoc;
+      for (int32_t n = 1, count; n > 0;) {
+        count = 1 + (int32_t)(rng() % 300);
+        n = blocks->fillScoreBlock(found.data(), scores.data(), count, upTo);
+        ASSERT_TRUE(n == count || m + (size_t)n == at(upTo));
+        for (int32_t j = 0; j < n; j++, m++) {
+          ASSERT_EQ(expected[m], found[(size_t)j]);
+          sameScore(m, scores[(size_t)j]);
+        }
+      }
+    }
+    EXPECT_EQ(expected.size(), m);
+
+    for (bool required : {false, true}) {
+      auto* applied = scorer(scoring);
+      for (int32_t from = 0; from < maxDoc;) {
+        found.clear();
+        for (int32_t n = 1 + (int32_t)(rng() % 300); n > 0 && from < maxDoc; n--) {
+          found.push_back(from);
+          from += 1 + (int32_t)(rng() % 5);
+        }
+        auto candidates = found;
+        scores.assign(found.size(), 1.5f);
+        int32_t n = applied->applyToCandidates(found.data(), scores.data(), (int32_t)found.size(), required);
+        int32_t j = 0;
+        for (int32_t doc : candidates) {
+          size_t hit = at(doc);
+          bool match = hit < expected.size() && expected[hit] == doc;
+          if (required && !match) continue;
+          ASSERT_LT(j, n);
+          EXPECT_EQ(doc, found[(size_t)j]);
+          EXPECT_EQ(match ? 1.5f + matches[hit].score : 1.5f, scores[(size_t)j]);
+          j++;
+        }
+        EXPECT_EQ(j, n);
+      }
+    }
+
+    uint32_t seed = rng();
+    auto* asked = scorer(matching);
+    auto* supplier = matching->scorerSupplier(pool, segment);
+    bool resets = supplier->resolve(pool, supplier->makePlanContext(Query::Demand::fromLeadCost(maxDoc)))->supportsReset();
+    EXPECT_NE(splits, resets);
+    using Bulk = Query::ScorerSupplier;
+    EXPECT_EQ(resets, supplier->planBulk(Bulk::BulkUse::MATCH_WINDOWS, {}).supportsReposition() == Bulk::BulkAnswer::YES);
+    for (uint32_t n = 0; n < 4; n++) {
+      checkMembershipAsks(*asked, expected, maxDoc, seed + n);
+      if (resets) asked->reset();
+      else asked = scorer(matching);
+    }
+    for (int32_t start = 0; start < maxDoc;) {
+      int32_t end = std::min(maxDoc, start + 1 + (int32_t)(rng() % 4096));
+      std::vector<uint64_t> words(64);
+      asked->fillWindowBits(words, start, end);
+      for (int32_t doc = start; doc < end; doc++) {
+        bool match = at(doc) < expected.size() && expected[at(doc)] == doc;
+        ASSERT_EQ(match, words[(size_t)(doc - start) / 64] >> ((doc - start) % 64) & 1) << doc;
+      }
+      start = end + (int32_t)(rng() % 3 ? 0 : rng() % 200);
+    }
+    if (HasFailure()) return;
+  }
+}
+
+TEST_F(TypoToleranceTest, scorers) {
+  SkipStatsScope stats;
+  for (int round = 0; round < 8; round++) {
+    bool longQueries = round % 4 == 2;  // few documents, as the reference tries every path
+    size_t perSegment = longQueries ? 30 : round % 4 == 3 ? 6000 : 40 + rng() % 300;  // also more than a window
+    indexRandom(perSegment > 1000 ? 1 : 1 + rng() % 3, perSegment);
+    for (auto& doc : docs) doc.deleted = false;  // scorers do not know them
+    for (int i = 0; i < (perSegment > 1000 ? 6 : 16); i++) {
+      auto q = randomQuery(longQueries ? 6 + rng() % 2 : 1 + rng() % 5);
+      q.tie = rng() % 2 ? 0.0f : 0.3f;
+      int32_t n = (int32_t)q.places.size();
+      q.minMatch = longQueries ? n - (int32_t)(rng() % 3) : rng() % 2 ? 0 : 1 + (int32_t)(rng() % (uint32_t)n);
+      SCOPED_TRACE(std::format("round {} query {}", round, i));
+      checkScorers(q);
+      if (HasFailure()) return;
+    }
+    // In two pieces, a word that many documents have: random queries may join few.
+    std::u32string whole = words->frequent();
+    checkScorers({.places = {{una::utf32to8(whole.substr(0, 1)), 0}, {una::utf32to8(whole.substr(1)), 1}},
+                  .fields = {{.name = "body_w"}}});
+    if (HasFailure()) return;
+  }
+  EXPECT_GT(matched, 1000u);
+  EXPECT_GT(corrected, 25u);
+  EXPECT_GT(joined, 50u);
+  // Not every document is looked up again for what a further reading allows.
+  auto& lookedUp = SkipStats::typoDocsByReading;
+  EXPECT_GT(lookedUp[(int)Reading::CORRECTED], 0);
+  EXPECT_GT(lookedUp[(int)Reading::TYPED], lookedUp[(int)Reading::CORRECTED]);
+}
+
+// Half of many words, of which the documents have a few more or less.
+TEST_F(TypoToleranceTest, manyPlaces) {
+  constexpr size_t PLACES = 40;
+  Oracle::Query q{.fields = {{.name = "body_w"}}, .minMatch = PLACES / 2};
+  std::vector<size_t> order;
+  for (size_t p = 0; p < PLACES; p++) {
+    std::string word;
+    while (word.size() < 6) word += (char)('a' + rng() % 26);
+    q.places.push_back({word, (int32_t)p});
+    order.push_back(p);
+  }
+  for (int i = 0; i < 90; i++) {
+    std::vector<std::string> text;
+    std::vector<bool> used(PLACES + 1);
+    used[PLACES] = true;
+    std::ranges::shuffle(order, rng);
+    size_t wanted = 17 + rng() % 6;
+    for (size_t p : order) {
+      if (used[p] || wanted == 0) continue;
+      std::string word = q.places[p].word;
+      used[p] = true;
+      wanted--;
+      if (rng() % 4 == 0 && !used[p + 1] && wanted > 0) {
+        // The first of two may be there alone too, and be worth more than both.
+        for (size_t n = rng() % 2 * 4; n > 0; n--) text.push_back(word);
+        word += q.places[p + 1].word;
+        used[p + 1] = true;
+        wanted--;
+      } else if (rng() % 6 == 0) {
+        word.erase(2, 1);
+      }
+      text.push_back(word);
+    }
+    auto& value = docs.emplace_back().fields["body_w"].emplace_back();
+    for (auto& word : text) value.push_back({word, (int32_t)value.size()});
+  }
+  indexDocs(45);
+  checkScorers(q);
+  EXPECT_GT(matched, 10u);
+}
+
+// The query alone and in every place of a boolean query: hits, counts, facets
+// and sorts, in one thread and several, without cached sets and with them.
+TEST_F(TypoToleranceTest, requests) {
+  helper.getIndexWriter()->snapshots.readers.filterCache =
+      std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0, .admissionThreshold = 2});
+  for (int round = 0; round < 5; round++) {
+    bool large = round == 4;  // more than a window
+    indexRandom(large ? 2 : 1 + (size_t)round, large ? 6000 : 120);
+    for (int i = 0; i < (large ? 3 : 8); i++) {
+      auto q = randomQuery(1 + rng() % 4);
+      q.minMatch = rng() % 2 ? 0 : 1 + (int32_t)(rng() % q.places.size());
+      Oracle oracle(docs, q, rules());
+      Typed typed(q, rules());
+      TypoQuery query(typed.words, q.tie, q.minMatch);
+      numbered.push_back(&query);
+      std::vector<std::optional<Oracle::Match>> matches;
+      for (size_t doc = 0; doc < docs.size(); doc++) matches.push_back(oracle.match((int32_t)doc));
+      std::string typo = std::format(R"({{"numbered_typo":{{"n":{}}}}})", numbered.size() - 1);
+
+      auto inX = [](size_t doc) { return doc % 3 == 0; };  // see indexDocs
+      using Score = std::function<std::optional<float>(size_t, const std::optional<Oracle::Match>&)>;
+      auto matched = [](const auto& m) { return m ? std::optional(m->score) : std::nullopt; };
+      // A required *:* does not score.
+      std::pair<std::string, Score> forms[] = {
+        {typo, [&](size_t, const auto& m) { return matched(m); }},
+        {std::format(R"({{"boolean":{{"required":[{}],"filter":["cat_s:x"]}}}})", typo),
+         [&](size_t doc, const auto& m) { return inX(doc) ? matched(m) : std::nullopt; }},
+        {std::format(R"({{"boolean":{{"required":["*:*"],"prohibited":[{}]}}}})", typo),
+         [&](size_t, const auto& m) { return m ? std::nullopt : std::optional(0.0f); }},
+        {std::format(R"({{"boolean":{{"required":["*:*"],"filter":[{},"cat_s:x"]}}}})", typo),
+         [&](size_t doc, const auto& m) { return m && inX(doc) ? std::optional(0.0f) : std::nullopt; }},
+        {std::format(R"({{"boolean":{{"optional":[{},{{"constant_score":{{"query":"cat_s:x","score":1.5}}}}]}}}})", typo),
+         [&](size_t doc, const auto& m) {
+           return m || inX(doc) ? std::optional((m ? m->score : 0.0f) + (inX(doc) ? 1.5f : 0.0f)) : std::nullopt;
+         }},
+      };
+      for (const auto& [json, score] : forms) {
+        std::vector<std::pair<float, size_t>> expected;  // by score, then document
+        std::map<std::string, int64_t> categories;
+        for (size_t doc = 0; doc < docs.size(); doc++) {
+          if (docs[doc].deleted) continue;
+          if (auto s = score(doc, matches[doc])) {
+            expected.push_back({-*s, doc});
+            categories[inX(doc) ? "x" : "y"]++;
+          }
+        }
+        std::ranges::sort(expected);
+        for (int repeat = 0; repeat < 4; repeat++) {
+          bool byField = repeat == 3;
+          if (byField) std::ranges::sort(expected, {}, [&](const auto& e) { return std::pair(inX(e.second), e.second); });
+          SCOPED_TRACE(std::format("round {} query {} repeat {}: {}", round, i, repeat, json));
+          int limit = repeat ? 10 : 100;  // one response
+          auto req = localReq(helper.getSearchEngine());
+          parseQueryRequest(std::format(
+              R"({{"query":{},"limit":{},{}"count_limit":-1,"get_scores":true,"fields":["id"],
+                  "ops":{{"cats":{{"field_facet":{{"field":"cat_s"}}}}}}}})", json, limit,
+              byField ? R"("sort":"cat_s desc",)" : ""), req->rawRequest(), req->mr);
+          req->collection("main").execute(repeat % 2 == 0);
+          ASSERT_OK(req);
+          EXPECT_EQ((int64_t)expected.size(), req->getMatchCount());
+          const auto& hits = *req->docList();
+          if (!expected.empty()) {  // no facet otherwise
+            EXPECT_EQ(categories, counts(*hits.ops.at("cats")->facetResult()));
+          }
+          ASSERT_EQ(std::min(expected.size(), (size_t)limit), (size_t)hits.row_count);
+          if (hits.row_count == 0) continue;
+          auto ids = std::get<api::ColStr>(hits.columns.at("id").kind).v;
+          auto scores = std::get<api::ColFloat>(hits.columns.at("_score_").kind).v;
+          for (size_t h = 0; h < ids.size(); h++) {
+            auto [score, doc] = expected[h];
+            const auto& m = matches[doc];
+            EXPECT_EQ(-score, scores[h]) << h << " " << (m ? describe(*m) : "");
+            ASSERT_EQ(std::to_string(doc), ids[h]) << h << " " << (m ? describe(*m) : "");
+          }
+        }
+      }
+    }
+    numbered.clear();
+  }
+}
+
+// Beside many rare words under a word that leads or is everywhere: they are
+// counted together, window by window, and which of them have documents changes.
+TEST_F(TypoToleranceTest, oneOfManyAlternatives) {
+  constexpr int32_t WINDOW = DocsEnumMeta::L1_DOCS, WORDS = 40;
+  std::vector<Doc> indexed;
+  for (int32_t doc = 0; doc < 6 * WINDOW; doc++) {
+    int32_t window = doc / WINDOW, word = doc % 97;
+    std::string text = doc % 61 == 0 ? "all rare" : "all";
+    if (word <= WORDS && (window % 2 == 0 || word % 20 == window / 2)) {
+      text += word < WORDS ? std::format(" w{}", word) : doc % 2 ? " summer" : " sumer";
+    }
+    indexed.push_back(flatdoc("id", std::to_string(doc), "body_w", text));
+  }
+  ASSERT_TRUE(helper.indexAll(indexed, UpdateMessage::COMMIT, 1).success);
+  reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto& segment = reader->segments()[0];
+
+  std::vector<TypedWords::Place> places(1);
+  std::vector<TypedWords::Field> fields{{"body_w"}};
+  std::vector<TypedWords::Word> words{{"summer"}};
+  TypoQuery typo({places, fields, words}, 0.0f, 0);
+  std::vector<std::string> names;
+  for (int32_t w = 0; w < WORDS; w++) names.push_back(std::format("w{}", w));
+  std::deque<TermQuery> terms;
+  std::vector<Query*> alternatives{&typo};
+  for (const auto& name : names) alternatives.push_back(&terms.emplace_back("body_w", name));
+  BooleanQuery any({}, alternatives, {}, {});
+  for (const char* word : {"rare", "all"}) {
+    for (bool excluded : {false, true}) {
+      SCOPED_TRACE(std::format("{} {}", word, excluded));
+      TermQuery lead("body_w", word);
+      std::vector<Query*> required{&lead}, prohibited;
+      (excluded ? prohibited : required).push_back(&any);
+      BooleanQuery query(required, {}, prohibited, {});
+      MemPool pool;
+      Query::Context context(pool, *reader);
+      auto* weight = query.createWeight(context, 0);
+      int64_t pulled = 0, counted = 0;
+      auto* scorer = weight->createScorer(pool, segment);
+      while (scorer->next() != PostingsReader::END) pulled++;
+      auto* bulk = weight->scorerSupplier(pool, segment)->bulkScorer(pool);
+      ASSERT_NE(nullptr, bulk);
+      SkipStatsScope stats;
+      for (int32_t doc = 0; doc < segment.maxDoc();) {
+        doc = bulk->countNextWindow(counted, nullptr, nullptr, doc, segment.maxDoc());
+      }
+      EXPECT_GT(pulled, 0);
+      EXPECT_EQ(pulled, counted);
+      EXPECT_TRUE(excluded || SkipStats::conjDisjGroupCountWindows > 0);
+    }
+  }
+}
+
+TEST_F(TypoToleranceTest, refusesWhatLowersScores) {
+  indexTitlesAndBodies();
+  std::vector<TypedWords::Place> places(1);
+  std::vector<TypedWords::Word> words{{"summer"}};
+  auto validate = [&](float tie, float weight) {
+    std::vector<TypedWords::Field> fields{{"body_w", weight}};
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    TypoQuery({places, fields, words}, tie, 0).validateLogical(context.planningContext());
+  };
+  constexpr float NONE = std::numeric_limits<float>::quiet_NaN();
+  for (auto [tie, weight] : {std::pair(0.0f, 0.0f), {1.0f, 2.0f}}) EXPECT_NO_THROW(validate(tie, weight));
+  for (auto [tie, weight] : {std::pair(-0.1f, 1.0f), {1.1f, 1.0f}, {NONE, 1.0f}, {0.0f, -1.0f}, {0.0f, NONE}}) {
+    EXPECT_THROW(validate(tie, weight), std::invalid_argument) << tie << " " << weight;
+  }
+}
+
+// Each field is scored for the forms and spellings of its own group.
+TEST_F(TypoToleranceTest, scoresOfOtherForms) {
+  indexTitlesAndBodies();
+  std::vector<TypedWords::Place> places(1);
+  std::vector<TypedWords::Field> fields{{"title_w", 1.0f, 0}, {"body_w", 1.0f, 1}};
+  auto scores = [&](std::string query) {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(std::format(R"({{"query":{},"get_scores":true,"fields":["id"]}})", query), req->rawRequest(), req->mr);
+    req->collection("main").execute();
+    EXPECT_OK(req);
+    std::map<std::string, float> out;
+    const auto& hits = *req->docList();
+    for (size_t h = 0; h < (size_t)hits.row_count; h++) {
+      out[std::string(std::get<api::ColStr>(hits.columns.at("id").kind).v[h])] =
+          std::get<api::ColFloat>(hits.columns.at("_score_").kind).v[h];
+    }
+    return out;
+  };
+  auto same = [&](std::string_view title, std::string_view body, std::string byHand, size_t found) {
+    std::vector<TypedWords::Word> words{{title, 0}, {body, 1}};
+    TypoQuery query({places, fields, words}, 0.0f, 0);
+    numbered = {&query};
+    auto expected = scores(byHand);
+    auto actual = scores(R"({"numbered_typo":{"n":0}})");
+    numbered.clear();
+    EXPECT_EQ(found, actual.size());
+    ASSERT_EQ(expected.size(), actual.size());
+    for (const auto& [id, score] : expected) EXPECT_FLOAT_EQ(score, actual[id]) << id;
+  };
+  // As typed, by a mark at 1/2, and by corrections at 1/5.
+  same("summer", "summers", R"({"dis_max":{"queries":[
+      {"match":{"field":"body_w","val":"summers"}},
+      {"boost":{"query":{"match":{"field":"body_w","val":"summer's"}},"boost":0.5}},
+      {"boost":{"query":{"match":{"field":"title_w","val":"sumer"}},"boost":0.2}},
+      {"boost":{"query":{"match":{"field":"body_w","val":"sumers"}},"boost":0.2}}]}})", 3);
+  same("winter", "winters", R"({"dis_max":{"queries":[
+      {"match":{"field":"title_w","val":"winter"}}, {"match":{"field":"body_w","val":"winters"}}]}})", 1);
+}

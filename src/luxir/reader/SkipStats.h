@@ -506,8 +506,14 @@ struct SkipStats {
   static inline std::array<int64_t, MAX_SWEEP_LEVELS> maxScoreMatchesByLevel{};
   static inline std::array<int64_t, MAX_SWEEP_LEVELS> maxScoreCompactionInputByLevel{};
   static inline std::array<int64_t, MAX_SWEEP_LEVELS> maxScoreCompactionKeptByLevel{};
+  // Dictionary terms examined for the corrections of typed words (Spellings).
+  static inline int64_t typoTermsExamined = 0;
+  // Documents scored by each reading of typed words that all have to match.
+  static inline std::array<int64_t, 3> typoDocsByReading{};
 
   static void reset() {
+    typoTermsExamined = 0;
+    typoDocsByReading = {};
     rowOperationRows = rowOperationLeafPlans = 0;
     docBlocksDecoded = 0;
     catalogVisits = 0;

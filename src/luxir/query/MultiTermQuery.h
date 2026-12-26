@@ -595,12 +595,10 @@ public:
       while (next < declaredTerms.size()) {
         auto* term = declaredTerms[next++];
         if (term == nullptr) continue;
-        if (auto* state = term->postingsStates[segment.ord]) {
+        if (auto* state = term->docsState((size_t)segment.ord)) {
           out = *state;
           return true;
         }
-        // Throws unless the segment lacks the term; builds no enum otherwise.
-        term->useDocsEnum<DocsEnumTier::DOCS>(context.pool, segment);
       }
       return false;
     }

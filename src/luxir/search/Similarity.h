@@ -241,6 +241,9 @@ public:
     BM25Scorer(float boost, float k1, float b, float idf, float avgdl,
                bool hasNorms = true);
 
+    // No frequency and length score more.
+    float highestScore() const { return weight; }
+
     float score(float termFreq, int64_t encodedNorm) const {
       luxir::unused(boost,k1,b,idf,avgdl); // already folded in
       // Adapted from lucene, see BM25Similarity.java for more details.

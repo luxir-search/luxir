@@ -67,7 +67,8 @@ Query::PlanningContext* SearchRequest::createPlanningContext(IndexReader& view) 
   Query::PlanningContext::Limits limits;
   limits.multiTermBudget = &multiTermBudget;
   auto* planning = arenaCreate<Query::PlanningContext>(arena, requestPool, view, limits, &warnings,
-      FilterKeyContext{.schemaGen = schema->gen_, .timeZone = proto.time_zone},
+      FilterKeyContext{.schemaGen = schema->gen_, .timeZone = proto.time_zone,
+                       .limitedScans = searchConfig.multiterm_max_terms_examined > 0},
       scoped ? scoped->uses : filterUses, &memoryTracker, proto.profile ? this : nullptr);
   planning->pruning = pruning;
   planning->proofNotes = resolvedFields;

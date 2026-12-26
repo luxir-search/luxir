@@ -127,7 +127,9 @@ locations, browse `src/luxir/<area>/`.
      points) a term may be from it. `visitSimilar` (`SimilarRanges.h`) hands over one
      dictionary's matches as ordinal ranges with their distance, from its `TermHeads`
      table or, without one, by walking it with `FuzzySeekEnum`.
-     `query/SimilarTerms.h` merges them over a reader's segments.
+     `query/SimilarTerms.h` merges them over a reader's segments, and `Spellings`
+     (`query/Spellings.h`) chooses with it the terms that may stand for typed words. `TypoQuery`
+     (`query/TypoQuery.h`) finds and scores the documents that have them.
    - `TermHeads` is that table: how a dictionary's terms begin, as columns of bytes that
      `TermHeadsKernel` compares a vector register at a time (`TermHeadsKernelBody.inl` is
      the scan, included once per instruction set). Its builder takes the terms in order.

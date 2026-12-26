@@ -55,6 +55,9 @@ struct FilterKeyContext {
   uint64_t coreGen = 0;
   std::string_view timeZone;
   std::string_view path = {};
+  // The operator limits how many dictionary terms a request may examine, so what
+  // a query finds may depend on the ones beside it.
+  bool limitedScans = false;
 };
 
 class FilterKey {

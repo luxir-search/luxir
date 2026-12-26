@@ -88,6 +88,7 @@ enum class QueryKind : uint8_t {
   PLUGIN,
   TO_PARENT,
   PHRASE_PREFIX,
+  TYPO,
   TEST,
 };
 

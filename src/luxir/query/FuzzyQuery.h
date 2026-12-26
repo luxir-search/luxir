@@ -199,7 +199,7 @@ private:
     std::vector<ExpansionCandidate> candidates;
     candidates.reserve(similar.all().size());
     for (const SimilarTerm& found : similar.all()) {
-      candidates.push_back({found.term, pattern.similarity(found.edits, found.term), found.stats});
+      candidates.push_back({found.term, pattern.similarity(found.edits, found.term), found.stats[0]});
     }
     return candidates;
   }

@@ -22,14 +22,14 @@ static_assert(ExpansionStates::CHUNK_SIZE * sizeof(TermsEnum::PostingsState) == 
 // multi-term query expansion (MultiTermQuery) and string-sort competitive
 // candidate generation (FieldSortCollector).
 
-// Shared skeleton of the windowed constant scorers: set-bit production out
-// of one L1-sized doc window, refilled forward-only by the derived class.
-// fillWindow(target, end) populates windowBits over [target, min(end,
-// target + WINDOW_SIZE)) and leaves nextWindowTarget at the next docid worth
-// filling a window at (>= windowEnd, or >= maxDoc once the postings are
-// exhausted).
-template <class Derived>
-class UnionWindowScorer : public Query::ConstantScorer {
+// Shared skeleton of the windowed scorers: set-bit production out of one
+// L1-sized doc window, refilled forward-only by the derived class.
+// fillWindow(target, end) populates windowBits over [target, windowEnd),
+// where windowEnd is at most min(end, target + WINDOW_SIZE), and leaves
+// nextWindowTarget at the next docid worth filling a window at (>= windowEnd,
+// or >= maxDoc once the postings are exhausted).
+template <class Derived, class Base>
+class WindowScorer : public Base {
 public:
   static constexpr int32_t WINDOW_SIZE = DocsEnumMeta::L1_DOCS;
   static constexpr int32_t WINDOW_WORDS = WINDOW_SIZE / 64;
@@ -41,12 +41,11 @@ protected:
   int32_t windowStart = -1;
   int32_t windowEnd = -1;
   int32_t nextWindowTarget = -1;
-  int32_t answered = 0;  // what advanceWindow returned last, also when docid did not move there
+  int32_t answered = 0;  // the docs before it are decided: advanceWindow answers with none of them
 
-  UnionWindowScorer(std::span<uint64_t> windowBits, int32_t maxDoc,
-                    float constantScore)
-    : Query::ConstantScorer(constantScore), windowBits(windowBits),
-      maxDoc(maxDoc) {
+  template <class... BaseArgs>
+  WindowScorer(std::span<uint64_t> windowBits, int32_t maxDoc, BaseArgs... baseArgs)
+    : Base(baseArgs...), windowBits(windowBits), maxDoc(maxDoc) {
     static_assert((WINDOW_SIZE % 64) == 0);
     assert(windowBits.size() == WINDOW_WORDS);
   }
@@ -91,6 +90,7 @@ protected:
         return target >= maxDoc ? docid = PostingsReader::END : target;
       }
       static_cast<Derived*>(this)->fillWindow(target, end);
+      assert(target < windowEnd && windowEnd <= end && nextWindowTarget >= windowEnd);
       found = findInWindow(target);
       if (found != PostingsReader::END) {
         break;
@@ -121,14 +121,26 @@ public:
   int32_t docId() override { return docid; }
 
 protected:
-  void exhaust() override { maxDoc = 0; }
+  void resetWindow() {
+    docid = windowStart = windowEnd = nextWindowTarget = -1;
+    answered = 0;
+  }
+};
+
+// The ones with a constant score.
+template <class Derived>
+class UnionWindowScorer : public WindowScorer<Derived, Query::ConstantScorer> {
+protected:
+  using WindowScorer<Derived, Query::ConstantScorer>::WindowScorer;
+
+  void exhaust() override { this->maxDoc = 0; }
 };
 
 // Retains a live docs cursor for every term and consults all of them each
 // window. Windows and conjunction-driven advances are monotone, so a postings
 // block is decoded at most once.
 class UnionLazyScorer final : public UnionWindowScorer<UnionLazyScorer> {
-  friend class UnionWindowScorer<UnionLazyScorer>;
+  friend class WindowScorer<UnionLazyScorer, Query::ConstantScorer>;
 
   std::span<DocsOnlyEnum> docsEnums;
 
@@ -182,7 +194,7 @@ public:
 // heap: entries whose term ordinal has left the allowed interval are dropped
 // when they reach the frontier. Bounds may only narrow.
 class UnionHeapScorer final : public UnionWindowScorer<UnionHeapScorer> {
-  friend class UnionWindowScorer<UnionHeapScorer>;
+  friend class WindowScorer<UnionHeapScorer, Query::ConstantScorer>;
 
   ExpansionStates states;
   std::span<DocsOnlyEnum*> enums;  // per-term cursor, built on activation

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cassert>
 #include <cstring>
 #include <span>
 #include <stdint.h>
@@ -23,22 +24,30 @@ namespace luxir {
 struct SimilarTerm {
   std::string_view term;
   int edits;
-  Similarity::TermStats stats;  // Summed over the segments added so far.
+  std::span<Similarity::TermStats> stats;  // By field, summed over the segments added so far.
+
+  // Documents in the field that has the term in most.
+  int64_t count() const {
+    int64_t most = 0;
+    for (const auto& field : stats) most = std::max(most, field.docFreq);
+    return most;
+  }
 };
 
-// Merges the similar terms of a reader's segments by term bytes. A segment
-// adds all of its matches, so the counts are exact, and any choice of the best
-// ones comes after the last segment.
+// Merges the similar terms of a reader's segments, and of the fields searched
+// together, by term bytes. A segment adds all of its matches, so the counts are
+// exact, and any choice of the best ones comes after the last segment.
 class SimilarTerms {
-  MemPool& pool;  // Holds the term bytes.
+  MemPool& pool;  // Holds the term bytes and the statistics.
+  size_t fields;
   boost::unordered_flat_map<std::string_view, uint32_t, PackedTermHash, PackedTermEqual> index;
   std::vector<SimilarTerm> terms;
 
 public:
-  explicit SimilarTerms(MemPool& pool) : pool(pool) {}
+  explicit SimilarTerms(MemPool& pool, size_t fields = 1) : pool(pool), fields(fields) {}
 
   // Adds one segment's range (see visitSimilar) and returns its summed docFreq.
-  int64_t add(TermsEnum& te, const SimilarRange& range) {
+  int64_t add(TermsEnum& te, const SimilarRange& range, size_t field = 0) {
     int64_t docFreqs = 0;
     te.seekOrd(range.lo);
     for (int64_t ord = range.lo; ord < range.hi; ord++) {
@@ -50,9 +59,9 @@ public:
         if (!bytes.empty()) memcpy(copy, bytes.data(), bytes.size());
         std::string_view term(copy, bytes.size());
         found = index.emplace(term, (uint32_t)terms.size()).first;
-        terms.push_back({term, range.edits, {}});
+        terms.push_back({term, range.edits, pool.make_span_zeroed<Similarity::TermStats>(fields)});
       }
-      auto& stats = terms[found->second].stats;
+      auto& stats = terms[found->second].stats[field];
       int32_t docFreq = te.docFreq();
       stats.docFreq += docFreq;
       stats.totalTermFreq += te.totalTermFreq();
@@ -64,9 +73,30 @@ public:
   // In no useful order.
   std::span<const SimilarTerm> all() const { return terms; }
 
+  // Null if no segment had the term. Not after removeIf() or best().
+  const SimilarTerm* find(std::string_view term) const {
+    assert(index.size() == terms.size());
+    auto found = index.find(term);
+    return found == index.end() ? nullptr : &terms[found->second];
+  }
+
+  void clear() {
+    index.clear();
+    terms.clear();
+  }
+
+  // Call it after the last segment.
+  template <class Predicate>
+  void removeIf(Predicate&& unwanted) {
+    index.clear();
+    std::erase_if(terms, unwanted);
+  }
+
   static bool better(const SimilarTerm& a, const SimilarTerm& b) {
     if (a.edits != b.edits) return a.edits < b.edits;
-    if (a.stats.docFreq != b.stats.docFreq) return a.stats.docFreq > b.stats.docFreq;
+    int64_t aCount = a.count();
+    int64_t bCount = b.count();
+    if (aCount != bCount) return aCount > bCount;
     return a.term < b.term;
   }
 

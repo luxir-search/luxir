@@ -4841,7 +4841,7 @@ public:
           best = std::max(best, score);
         }
       }
-      return tie == 0.0f ? best : (1.0f - tie) * best + tie * sum;
+      return disMaxScore(best, sum, tie);
     } else {
       float score = 0.0f;
       for (auto& member : members) {
@@ -5269,7 +5269,7 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
       sum += groupSum;
       best = std::max(best, groupSum);
     }
-    return (1.0f - tie) * best + tie * sum;
+    return disMaxScore(best, sum, tie);
   }
 
   // scoreCurrentDoc for a grouped dis_max. The probe bound adds each group's
@@ -5361,7 +5361,7 @@ class BooleanQuery::MaxScoreDisjunctionScorerT final : public Query::Scorer {
         if (scorer->docId() == docid) add(idx, scorer->score());
       }
       if (tie != 0.0f && splitIndex > 0) sum = canonicalSum(matched);
-      currentScore = tie == 0.0f ? best : (1.0f - tie) * best + tie * sum;
+      currentScore = disMaxScore(best, sum, tie);
     } else {
       float sum = 0.0f;
       for (size_t i = scorers.size(); i-- > 0; ) {

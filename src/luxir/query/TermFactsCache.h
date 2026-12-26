@@ -108,6 +108,13 @@ struct CachedTermInfo {
     return targetPool.make<BasicDocsEnum<Tier>>(*state);
   }
 
+  // The docs of a segment, null if it lacks the term. Throws if they are not bound.
+  const TermsEnum::PostingsState* docsState(size_t segment) const {
+    auto* state = postingsStates[segment];
+    if (state == nullptr) checkAbsent(segment, DocsEnumTier::DOCS);
+    return state;
+  }
+
   // Metadata only: a returned state may have no usable streams yet.
   const TermsEnum::PostingsState* statsState(size_t segment) const {
     return metadataStates[segment];
