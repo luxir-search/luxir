@@ -258,6 +258,14 @@ public:
     return new (storage) vec_type(std::forward<Args>(args)..., getAllocator());
   }
 
+  // An array of a postings block or more starts on a cache line. Small windows
+  // write the start of theirs again and again; where the first vector store
+  // crosses the end of a page, a request can take twice the cycles.
+  // The alignment stays a constant of either call, as small arrays are many.
+  char* allocArray(size_t bytes, size_t alignment) {
+    return bytes >= 512 ? alloc(bytes, std::max<size_t>(alignment, 64)) : alloc(bytes, alignment);
+  }
+
   // make an array of DEFAULT-initialized elements: types with default
   // member initializers (or user default constructors) are constructed, but
   // trivial element types are left UNINITIALIZED - pool memory is recycled,
@@ -269,7 +277,7 @@ public:
   template <typename T>
   T* make_arr(size_t size) {
     static_assert(std::is_trivially_destructible<T>::value, "element type for MemPool::make_arr() must be trivially destructible");
-    char* storage = alloc(sizeof(T)*size, alignof(T));
+    char* storage = allocArray(sizeof(T)*size, alignof(T));
 #ifndef NDEBUG
     memset(storage, 0xA5, sizeof(T) * size);
 #endif
@@ -280,7 +288,7 @@ public:
   template <typename T>
   T* make_arr_zeroed(size_t size) {
     static_assert(std::is_trivially_destructible<T>::value, "element type for MemPool::make_arr_zeroed() must be trivially destructible");
-    char* storage = alloc(sizeof(T)*size, alignof(T));
+    char* storage = allocArray(sizeof(T)*size, alignof(T));
     return new (storage) T[size]();
   }
 

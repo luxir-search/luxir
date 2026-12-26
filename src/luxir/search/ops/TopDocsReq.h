@@ -148,7 +148,17 @@ private:
   bool mayComposeExactCountTopK() const;
   bool mayLackWords() const;
   bool ownSegmentState = true;  // conservative until materialization completes
+  // Those of the weights below that hold state of a segment, once that is known.
+  std::optional<std::span<Query::Weight*>> weightsWithState;
 
+  template <class Fn>
+  void visitWeights(Fn&& fn) const {
+    for (auto* source : {weight, variantMembershipWeight, countWeight,
+                         rankingWeight, wholeRankingWeight, boundedCountWeight, stepCountWeight, wordsWeight}) {
+      if (source) fn(source);
+    }
+    for (auto* source : filterWeights) fn(source);
+  }
   bool hasOwnSegmentState() const;
   void dropOwnState(IndexReader::Segment& segment) noexcept;
 

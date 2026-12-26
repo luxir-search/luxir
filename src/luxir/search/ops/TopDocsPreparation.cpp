@@ -313,24 +313,19 @@ bool TopDocsReq::mayLackWords() const {
 }
 
 bool TopDocsReq::hasOwnSegmentState() const {
-  for (auto* source : {weight, variantMembershipWeight, countWeight,
-                       rankingWeight, wholeRankingWeight, boundedCountWeight, stepCountWeight, wordsWeight}) {
-    if (source && source->hasReleasableSegmentState()) return true;
-  }
-  return std::ranges::any_of(filterWeights, [](const auto* source) {
-           return source->hasReleasableSegmentState();
-         })
+  bool weights = false;
+  if (weightsWithState) weights = !weightsWithState->empty();
+  else visitWeights([&](auto* source) { weights = weights || source->hasReleasableSegmentState(); });
+  return weights
       || wholeMembershipPlan.hasReleasableSegmentState()
       || exactDomainPlan.hasReleasableSegmentState()
       || domainVariants.hasReleasableSegmentState();
 }
 
 void TopDocsReq::dropOwnState(IndexReader::Segment& segment) noexcept {
-  for (auto* source : {weight, variantMembershipWeight, countWeight,
-                       rankingWeight, wholeRankingWeight, boundedCountWeight, stepCountWeight, wordsWeight}) {
-    if (source) source->releaseSegmentState(segment);
-  }
-  for (auto* source : filterWeights) source->releaseSegmentState(segment);
+  auto release = [&](auto* source) { source->releaseSegmentState(segment); };
+  if (weightsWithState) std::ranges::for_each(*weightsWithState, release);
+  else visitWeights(release);
   wholeMembershipPlan.releaseSegmentState(segment);
   exactDomainPlan.releaseSegmentState(segment);
   domainVariants.releaseSegmentState(segment);
@@ -762,6 +757,16 @@ void TopDocsReq::materialize() {
     if (!qcontext) qcontext = Query::Context::create(&req.arena, planning);
     stepCountWeight = qcontext->createRootWeight(
         *preparation.withoutSelections.query, Query::membershipWeightFlags(requestFlags), {WeightRole::BOUNDED_COUNT});
+  }
+  size_t count = 0;
+  visitWeights([&](auto* source) { count += source->hasReleasableSegmentState(); });
+  weightsWithState.emplace();
+  if (count != 0) {
+    weightsWithState = planning.pool.make_span<Query::Weight*>(count);
+    count = 0;
+    visitWeights([&](auto* source) {
+      if (source->hasReleasableSegmentState()) (*weightsWithState)[count++] = source;
+    });
   }
   ownSegmentState = hasOwnSegmentState();
 }

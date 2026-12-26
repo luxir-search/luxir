@@ -374,6 +374,12 @@ TEST_F(MemPoolTest, align) {
   p = myalloc.allocate(MemPool::STATIC_BUFFER_SIZE);
   ASSERT_EQ((size_t)p % 8, 0);
 
+  for (size_t size : {128, 100000, 128}) {
+    pool.alloc(4);
+    EXPECT_EQ((uintptr_t) pool.make_arr<float>(size) % 64, 0);
+    pool.alloc(4);
+    EXPECT_EQ((uintptr_t) pool.make_span_zeroed<int32_t>(size).data() % 64, 0);
+  }
 }
 
 #ifndef MEMPOOL_MALLOC
