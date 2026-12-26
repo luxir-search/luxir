@@ -180,10 +180,13 @@ public:
           bool completes = s.kind == Spelling::Kind::COMPLETION;
           bool correctedBeginning = completes && s.edits > 0;
           if ((split || completes || begun) && scored) context.bindDeferredFieldNorms(query, *fields[f]);
+          bool term = !split && !begun && !correctedBeginning;
+          auto* info = term ? context.getDeferredTermInfo(query, *fields[f], s.term,
+              TERM_STATS | TERM_DOCS | (scored ? FIELD_NORMS : 0) | (positions ? TERM_POSITIONS : 0)) : nullptr;
+          // The dictionary has the word, but an overlay of every segment rules it out.
+          if (term && !info && !completes) continue;
           Alternative& a = alternatives.emplace_back(Alternative{
-              .info = split || begun || correctedBeginning ? nullptr
-                  : context.getDeferredTermInfo(query, *fields[f], s.term,
-                      TERM_STATS | TERM_DOCS | (scored ? FIELD_NORMS : 0) | (positions ? TERM_POSITIONS : 0)),
+              .info = info,
               .phrase = split ? &s.phrase(context, typedFields[f].name) : nullptr,
               .field = (int32_t)f, .from = s.from, .weight = typedFields[f].weight * s.discount,
               .atCaret = s.atCaret});

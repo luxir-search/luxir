@@ -188,13 +188,14 @@ class SplitCount {
 
   void open(Query::Context& context, const Spelling& split, std::string_view field) {
     phrase = &split.phrase(context, field);
+    docs = 0;
     CachedFieldInfo& info = *context.getCachedFieldInfo(field);
     auto* first = context.getCachedTerminfo(info, split.term, TERM_STATS | TERM_DOCS);
     auto* second = context.getCachedTerminfo(info, split.second, TERM_STATS | TERM_DOCS);
+    if (!first || !second) return;  // an overlay of every segment rules it out
     auto expected = chance((double)first->termStats.totalTermFreq, (double)second->termStats.totalTermFreq,
                            (double)std::min(first->termStats.docFreq, second->termStats.docFreq), info.fieldStats, context.topReader);
     byChance = {expected, expected};
-    docs = 0;
     for (auto& segment : context.topReader.segments()) {
       auto* rarer = first->docFreq(segment.ord) <= second->docFreq(segment.ord) ? first : second;
       if (rarer->docFreq(segment.ord) == 0 || phrase->countShortcut(segment, nullptr).maxMatches == 0) continue;
@@ -206,9 +207,10 @@ class SplitCount {
 
   static double prefixChance(Query::Context& context, CachedFieldInfo& info, const Spelling& split,
                              int64_t rightDocs) {
-    const auto& left = context.getCachedTerminfo(info, split.term, TERM_STATS)->termStats;
-    return chance((double)left.totalTermFreq, (double)rightDocs,
-                  (double)std::min(left.docFreq, rightDocs), info.fieldStats, context.topReader);
+    auto* left = context.getCachedTerminfo(info, split.term, TERM_STATS);
+    if (!left) return 0;
+    return chance((double)left->termStats.totalTermFreq, (double)rightDocs,
+                  (double)std::min(left->termStats.docFreq, rightDocs), info.fieldStats, context.topReader);
   }
 
   void boundPrefixChance(Query::Context& context, const Spelling& split, std::string_view field,
