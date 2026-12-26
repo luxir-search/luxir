@@ -42,6 +42,7 @@
 #include "luxir/query/ForcePrepareQuery.h"
 #include "luxir/query/MinScoreQuery.h"
 #include "luxir/query/ProtobufQueryParser.h"
+#include "luxir/query/RescoreQuery.h"
 
 #include "luxir/query/QueryBuilder.h"
 #include "luxir/query/QueryShape.h"
@@ -2805,6 +2806,13 @@ public:
     bool foldFilters = !routedFilters && !filters.empty()
         && !disableTopDocsFilterFold
         && !countClauseDisabled;
+    if (foldFilters && requirements.needRankedDocs && topDocsReq.sort.empty()
+        && collapse == nullptr && diversify == nullptr && query->getKind() == QueryKind::RESCORE) {
+      const auto& rescore = static_cast<const RescoreQuery&>(*query);
+      // The single producer can count the filtered domain as it ranks, if
+      // the materialized filter reaches it before scoring.
+      if (rescore.getChild()->getKind() == QueryKind::TYPO && rescore.hasScoreFactor()) foldFilters = false;
+    }
     if (foldFilters) {
       auto filterClauses = req.requestPool.make_span<Query*>(filters.size());
       for (size_t i = 0; i < filters.size(); i++) {

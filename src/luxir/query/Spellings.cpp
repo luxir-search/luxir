@@ -1033,7 +1033,13 @@ public:
     std::span<int64_t> correctionDocFreq;
     if (!correctionsKnown) correctionDocFreq = pool.make_span_zeroed<int64_t>(typed.fields.size());
     std::vector<Spelling> spellings;
-    std::vector<std::pair<size_t, int64_t>> freeSplits;
+    struct FreeSplit {
+      size_t at;
+      int64_t proven;
+      bool atCaret;
+    };
+    std::vector<FreeSplit> freeSplits;
+    int64_t nearestCaretCount = 0;
     for (size_t i = 0; i < words.size(); i++) {
       const Word& word = *words[i];
       size_t group = (size_t)word.group;
@@ -1053,7 +1059,9 @@ public:
         if (corrections != beginnings->corrected.end()) {
           const auto& chosen = corrections->second;
           spellings.insert(spellings.end(), chosen.spellings.begin(), chosen.spellings.end());
-          if (std::ranges::contains(chosen.spellings, Spelling::Kind::CORRECTION, &Spelling::kind)) {
+          nearestCaretCount = std::max(nearestCaretCount, most(chosen.docFreq));
+          if ((free && !beginsAsTyped) ||
+              std::ranges::contains(chosen.spellings, Spelling::Kind::CORRECTION, &Spelling::kind)) {
             if (correctionDocFreq.empty()) {
               correctionDocFreq = pool.make_span<int64_t>(typed.fields.size());
               std::ranges::copy(earlier->correctionDocFreq, correctionDocFreq.begin());
@@ -1065,8 +1073,17 @@ public:
         }
       }
       if (completes && word.kind == Kind::TYPED && whole(word) && caretSplits) {
-        if (present <= splittable) addSplit(group, word.form, present, beginsAsTyped ? Reading::SPACING : spaced, spellings);
-        if (begunSplits) addSplit(group, word.form, 0, Reading::SPACING, spellings, true);
+        if (present <= splittable) {
+          Reading from = beginsAsTyped ? Reading::SPACING : spaced;
+          size_t at = spellings.size();
+          int64_t proven = addSplit(group, word.form, present, from, spellings);
+          if (spellings.size() != at && spellings[at].from == Reading::TYPED) freeSplits.push_back({at, proven, true});
+        }
+        if (begunSplits) {
+          size_t at = spellings.size();
+          addSplit(group, word.form, 0, Reading::SPACING, spellings, true);
+          if (free && !beginsAsTyped && spellings.size() != at) spellings[at].priceWithCorrections = true;
+        }
       }
       if (correctionsKnown || completes || word.kind == Kind::VALUE) continue;
       if (word.kind == Kind::JOIN) {
@@ -1086,7 +1103,7 @@ public:
         if (whole(word) && present <= splittable) {
           size_t at = spellings.size();
           int64_t proven = addSplit(group, word.form, present, spaced, spellings);
-          if (spellings.size() != at && spellings[at].from == Reading::TYPED) freeSplits.emplace_back(at, proven);
+          if (spellings.size() != at && spellings[at].from == Reading::TYPED) freeSplits.push_back({at, proven, false});
         }
         marks = spellings.size();
         addMarks(searches[i], group, markedForms(word.form), spaced, spellings);
@@ -1097,12 +1114,12 @@ public:
       }
     }
 
+    int64_t nearestCount = 0;
     if (correctionsKnown) {
       edge.candidates = earlier->candidates;
       edge.correctionDocFreq = correctionDocFreq.empty() ? earlier->correctionDocFreq : correctionDocFreq;
     } else {
       int nearest = SimilarPattern::MAX_EDITS;
-      int64_t nearestCount = 0;
       for (const Spelling& s : spellings) {
         if (s.caretCorrection || s.kind != Spelling::Kind::CORRECTION) continue;
         if (s.edits < nearest) {
@@ -1110,12 +1127,6 @@ public:
           nearestCount = 0;
         }
         if (s.edits == nearest) nearestCount = std::max(nearestCount, s.count);
-      }
-      for (auto [at, proven] : freeSplits) {
-        if (proven > nearestCount) continue;
-        auto& split = spellings[at];
-        split.from = Reading::SPACING;
-        split.priceWithCorrections = true;
       }
       for (Spelling& s : spellings) {
         if (s.caretCorrection) {
@@ -1130,6 +1141,12 @@ public:
         }
       }
       edge.correctionDocFreq = correctionDocFreq;
+    }
+    for (auto [at, proven, atCaret] : freeSplits) {
+      if (proven > (atCaret ? nearestCaretCount : nearestCount)) continue;
+      auto& split = spellings[at];
+      split.from = Reading::SPACING;
+      split.priceWithCorrections = true;
     }
     if (allowed == Reading::TYPED) {
       std::erase_if(spellings, [](const Spelling& s) { return s.priceWithCorrections; });

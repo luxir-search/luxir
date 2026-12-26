@@ -83,6 +83,9 @@ class PostingClosenessSource final : public ClosenessSource {
     std::unique_ptr<PositionalUnion> remaining;
     std::unique_ptr<PositionalUnion> batch;
     bool considered = false;
+    int32_t recentBatch = -1;
+    int32_t aheadEnd = -1;
+    uint8_t bursts = 0;
   };
   struct Extent {
     int32_t first, last;
@@ -309,14 +312,34 @@ class PostingClosenessSource final : public ClosenessSource {
                                                        doc, [&](int64_t i) { return state.mask[(size_t)i]; });
     bool covered = state.maskAt < state.mask.size() && state.mask[state.maskAt] == doc;
     auto& positions = covered ? state.remaining : state.batch;
+    if (!covered && state.aheadEnd >= 0 && doc >= state.aheadEnd) {
+      state.aheadEnd = -1;
+      positions.reset();
+    }
     if (!positions) {
       auto access = route == Route::MASKED ? PositionalUnion::Route::MASKED : PositionalUnion::Route::AUTO;
-      const auto docs = covered ? state.mask.subspan(state.maskAt) : candidates;
-      positions = std::make_unique<PositionalUnion>(state.states, docs, access,
-                                                    PositionalUnion::defaultBufferBytes, &positionMemory);
+      // A parent may call us with many small batches and no useful local
+      // neighbor. Amortize repeated walks in nearby batches over one bounded
+      // document range. Later probes still read exact positions.
+      static constexpr int32_t aheadDocs = 8 * DocsEnumMeta::L1_DOCS;
+      if (!covered && state.states.size() > 32) {
+        if (state.recentBatch < 0 || doc - state.recentBatch >= DocsEnumMeta::L1_DOCS) state.bursts = 0;
+        state.recentBatch = doc;
+        if (state.bursts < 4) ++state.bursts;
+        if (state.bursts == 4) {
+          state.aheadEnd = (int32_t)std::min((int64_t)doc + aheadDocs, (int64_t)segment.maxDoc());
+          positions = std::make_unique<PositionalUnion>(state.states, doc, state.aheadEnd, &positionMemory);
+        }
+      }
+      if (!positions) {
+        const auto docs = covered ? state.mask.subspan(state.maskAt) : candidates;
+        positions = std::make_unique<PositionalUnion>(state.states, docs, access,
+                                                      PositionalUnion::defaultBufferBytes, &positionMemory);
+      }
     }
     const auto before = positions->stats();
     const auto matches = positions->read(doc);
+    if (!covered && state.aheadEnd >= 0) state.recentBatch = doc;
     const auto kinds = label.kinds(begun);
     if (SkipStats::enabled) {
       SkipStats::proximityUnionWalks += (int64_t)(positions->stats().walks - before.walks);
@@ -429,7 +452,7 @@ public:
     ReadRequestPoll check;
     for (auto& walk : walks) {
       check();
-      walk.batch.reset();
+      if (walk.aheadEnd < 0) walk.batch.reset();
     }
   }
 

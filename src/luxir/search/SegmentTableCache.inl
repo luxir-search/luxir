@@ -5,13 +5,12 @@
 
 #include <algorithm>
 #include <exception>
-#include <memory_resource>
 #include <ranges>
 
 #include "luxir/index/CommitSnapshot.h"
-#include "luxir/store/Manifest.h"
 #include "luxir/util/BackgroundGate.h"
 #include "luxir/util/log.h"
+#include "luxir/util/screaming.h"
 
 namespace luxir {
 
@@ -259,6 +258,7 @@ auto SegmentTableField<Policy>::slotFor(SegmentId id, const DecodedFieldRecord& 
     slot.work = Policy::work(record);
     slot.buildCost = Policy::buildCost(record);
     slot.size = Policy::estimatedBytes(record, maxDoc);
+    if (slot.work > 0) openingDemand = std::min(openingDemand, WORK_BEFORE_BUILD * slot.buildCost / slot.work);
   }
   return slot;
 }
@@ -267,7 +267,7 @@ template <class Policy>
 bool SegmentTableField<Policy>::ask(Slot& slot, Clock::time_point now) {
   using Room = typename Cache::Room;
   if (slot.table || slot.building || now < slot.retryAt
-      || (!primed && Policy::admissionWork(slot.avoided, saving(slot, now)) < 2 * slot.buildCost)) return false;
+      || (!primed && Policy::admissionWork(slot.avoided, saving(slot, now)) < WORK_BEFORE_BUILD * slot.buildCost)) return false;
   if (slot.refused && !cache->fits(slot.size.peak)) {
     if (slot.refusal == Room::TOO_LARGE && slot.size.peak > cache->limit()) return false;
     if (slot.refusal == Room::PINNED) return false;
@@ -311,11 +311,14 @@ void SegmentTableFields<Policy>::opened(IndexReader& reader) noexcept try {
   if (cache->maxBytes.load(std::memory_order_relaxed) == 0) return;
   auto now = Field::Clock::now();
   for (const auto& field : all()) {
+    {
+      std::lock_guard lock(field->mutex);
+      if (!field->primed && (!field->admitted || field->demand.now(now) < field->openingDemand)) continue;
+    }
     for (const auto& segment : reader.segments()) {
       auto id = SegmentTableField<Policy>::idOf(segment.segmentCore());
       {
         std::lock_guard lock(field->mutex);
-        if (!field->primed && (!field->admitted || field->demand.now(now) == 0)) break;
         if (field->find(id)) continue;
       }
       auto* postings = segment.segmentCore().spaceReader(field->space);
@@ -341,16 +344,15 @@ void SegmentTableFields<Policy>::opened(IndexReader& reader) noexcept try {
 template <class Policy>
 void SegmentTableFields<Policy>::published(const CommitSnapshot& snapshot, Clock::time_point) noexcept try {
   commit.store(snapshot.id.index_gen, std::memory_order_relaxed);
-  auto searched = all();
-  if (searched.empty()) return;
-  std::pmr::monotonic_buffer_resource arena;
-  auto info = Manifest::decode(snapshot.bytes, arena);
-  std::vector<typename Field::SegmentId> segments;
-  for (const auto& segment : info.segments) segments.push_back({segment.seg_id, segment.creator_epoch});
-  std::ranges::sort(segments);
-  for (const auto& field : searched) {
+  for (const auto& field : all()) {
     std::lock_guard lock(field->mutex);
-    if (std::erase_if(field->slots, [&](const auto& slot) { return !std::ranges::binary_search(segments, slot.first); })) {
+    const auto* next = snapshot.segmentKeys.data();
+    const auto* past = next + snapshot.segmentKeys.size();
+    if (std::erase_if(field->slots, [&](const auto& slot) {
+      if (next == past) return true;
+      next = screaming::gallopLowerBound(next, past, slot.first);
+      return next == past || *next != slot.first;
+    })) {
       field->tables.reset();
     }
   }

@@ -242,7 +242,6 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<O
   indexRamBudget.setTotalBytes(this->config.index.max_ram_mb * 1024 * 1024);
   termHeads->setMaxBytes((size_t)this->config.search.fuzzy_tables_max_bytes);
   wordRows->setMaxBytes((size_t)this->config.search.word_rows_max_bytes);
-  wordRows->setMaxBytes(0);
   updateAdmission.setLimits(this->config.ingest.max_inflight_updates, this->config.ingest.max_inflight_update_bytes);
   submissionGate = std::make_shared<UpdateSubmissionGate>(this);
   preWarmTimeZoneDatabase();

@@ -23,8 +23,14 @@ struct PrefixFieldStats {
 
 // A Use owns this data once every field and segment of the word was admitted.
 struct PrefixUseStats {
+  struct HeavyTerm {
+    int64_t ordinal;
+    int32_t df;
+  };
+
   struct Segment {
     TermFreqStats terms;
+    std::vector<HeavyTerm> heavy;
     int32_t docsWithField = 0;
     int32_t exact = -1;
     bool disjoint = false;
@@ -34,6 +40,7 @@ struct PrefixUseStats {
   };
   std::vector<Segment> segments;
   PrefixFieldStats field;
+  int64_t estimate = -1;
   int8_t live = -1;  // Unknown, no live match, or a live witness.
 
   explicit PrefixUseStats(size_t segmentCount) : segments(segmentCount) {}

@@ -200,44 +200,43 @@ TEST_F(InstantQueryTest, splittingAnExistingBeginningCostsSpacing) {
 
 TEST_F(InstantQueryTest, prefixPricesUseReaderTotals) {
   helper.clear();
-  CollectionHelper repartitioned{"other"};
-  repartitioned.getIndexWriter()->setMergeFactor(1000);
+  CollectionHelper five{"five"};
+  CollectionHelper twenty{"twenty"};
   SchemaBuilder schema;
-  auto& field = schema.field("title_name");
-  field.type = api::FieldDef::FieldClass::TEXT;
-  field.endpos = true;
-  schema.analyzer(field, "whitespace");
-  schema.set(helper.collection());
-  schema.set(repartitioned.collection());
-  std::mt19937 rng(3319);
+  for (auto name : {"title_name", "title_plain"}) {
+    auto& field = schema.field(name);
+    field.type = api::FieldDef::FieldClass::TEXT;
+    field.endpos = name == std::string_view("title_name");
+    schema.analyzer(field, "whitespace");
+  }
   const std::array titles{"amber rock", "amber moss", "amber rocky", "amber rock rock", "cedar moss",
                           "cedar shake", "turquoise quartz", "amber shale", "cedar", "silver shale"};
-  using Row = std::pair<std::string, uint32_t>;
-  auto write = [&](CollectionHelper& to, int maxBatch) {
-    for (int i = 0; i < 240;) {
-      int end = std::min(240, i + maxBatch);
+  auto write = [&](CollectionHelper& to, int segments) {
+    to.getIndexWriter()->setMergeFactor(1000);
+    schema.set(to.collection());
+    int batch = 240 / segments;
+    for (int first = 0; first < 240; first += batch) {
       std::vector<Doc> docs;
-      for (; i < end; ++i) {
-        docs.push_back(flatdoc("id", std::to_string(i), "title_name",
-                               i < 5 ? "rare ray" : titles[(size_t)(i % titles.size())]));
+      for (int i = first; i < first + batch; ++i) {
+        auto title = i < 5 ? "rare ray" : titles[(size_t)(i % titles.size())];
+        docs.push_back(flatdoc("id", std::to_string(i), "title_name", title, "title_plain", title));
       }
       ASSERT_TRUE(to.indexAll(docs, UpdateMessage::COMMIT).success);
-      if (maxBatch != 240) maxBatch = 7 + (int)(rng() % 21);
     }
+    auto reader = to.getIndexWriter()->snapshots.readers.getReader();
+    ASSERT_EQ((size_t)segments, reader->segments().size());
+    ASSERT_TRUE(reader->findFrequentWords("title_name"));
+    ASSERT_FALSE(reader->findFrequentWords("title_plain"));
   };
-  write(helper, 240);
-  write(repartitioned, 12);
-  auto single = helper.getIndexWriter()->snapshots.readers.getReader();
-  auto many = repartitioned.getIndexWriter()->snapshots.readers.getReader();
-  ASSERT_EQ(1u, single->segments().size());
-  ASSERT_GT(many->segments().size(), 1u);
-  ASSERT_TRUE(single->findFrequentWords("title_name"));
-  ASSERT_TRUE(many->findFrequentWords("title_name"));
-  auto hits = [&](CollectionHelper& from, std::string_view collection, std::string_view q) {
+  write(helper, 1);
+  write(five, 5);
+  write(twenty, 20);
+  using Row = std::pair<std::string, uint32_t>;
+  auto hits = [&](CollectionHelper& from, std::string_view collection, std::string_view field, std::string_view q) {
     auto req = localReq(from.getSearchEngine());
     auto& top = req->collection(collection).topDocs("q").fields({"id"}).getScores().limit(-1);
     std::string error;
-    auto json = std::format(R"({{"instant_query":{{"q":"{}","fields":["title_name"],"relax":true}}}})", q);
+    auto json = std::format(R"({{"instant_query":{{"q":"{}","fields":["{}"],"relax":true}}}})", q, field);
     EXPECT_TRUE(api::read_json(top.rawQuery(), json, top.mr(), &error)) << error;
     req->execute();
     EXPECT_TRUE(req->ok()) << req->errorMsg();
@@ -249,15 +248,25 @@ TEST_F(InstantQueryTest, prefixPricesUseReaderTotals) {
     }
     return out;
   };
-  for (auto q : {"a", "amber r", "sh", "ra", "ambersh", "cedar shake ", "amberrock "}) {
-    SCOPED_TRACE(q);
-    auto expected = hits(helper, "main", q);
-    auto actual = hits(repartitioned, "other", q);
-    EXPECT_EQ(std::min<size_t>(10, expected.size()), std::min<size_t>(10, actual.size()));
-    EXPECT_TRUE(std::ranges::equal(expected | std::views::take(10), actual | std::views::take(10)));
-    std::ranges::sort(expected);
-    std::ranges::sort(actual);
-    EXPECT_EQ(expected, actual);
+  for (auto field : {"title_name", "title_plain"}) {
+    SCOPED_TRACE(field);
+    for (auto q : {"a", "amber r", "sh", "ra", "ambersh", "cedar shake ", "amberrock "}) {
+      SCOPED_TRACE(q);
+      auto expected = hits(helper, "main", "title_name", q);
+      ASSERT_FALSE(expected.empty());
+      auto compare = [&](CollectionHelper& from, std::string_view collection) {
+        SCOPED_TRACE(collection);
+        auto actual = hits(from, collection, field, q);
+        EXPECT_TRUE(std::ranges::equal(expected | std::views::take(10), actual | std::views::take(10)));
+        std::ranges::sort(actual);
+        auto sorted = expected;
+        std::ranges::sort(sorted);
+        EXPECT_EQ(sorted, actual);
+      };
+      compare(helper, "main");
+      compare(five, "five");
+      compare(twenty, "twenty");
+    }
   }
 }
 
@@ -337,6 +346,25 @@ TEST_F(InstantQueryTest, aSplitMustBeatTheClosestCorrectionToBeFree) {
   auto icecream = scores(type("icecream ", R"(,"relax":false)"));
   ASSERT_EQ(2u, icecream.size());
   EXPECT_GT(icecream.at("6"), icecream.at("5"));
+}
+
+TEST_F(InstantQueryTest, aCaretSplitMustBeatTheClosestCorrectionToBeFree) {
+  helper.clear();
+  helper.indexAll({flatdoc("id", "1", "title_un", "the ri state"),
+                   flatdoc("id", "2", "title_un", "their house"),
+                   flatdoc("id", "3", "title_un", "their garden"),
+                   flatdoc("id", "4", "title_un", "the wall"),
+                   flatdoc("id", "5", "title_un", "blade runner")}, UpdateMessage::COMMIT);
+
+  auto first = scores(type("theri", R"(,"relax":false)", true));
+  ASSERT_EQ(3u, first.size());
+  ASSERT_TRUE(first.contains("1"));
+  ASSERT_TRUE(first.contains("2"));
+  EXPECT_TRUE(first.contains("3"));
+  EXPECT_FLOAT_EQ(scores(type("the ")).at("1") * 0.5f, first.at("1"));
+  EXPECT_FLOAT_EQ(scores(type("their ")).at("2") * 0.2f, first.at("2"));
+  EXPECT_EQ(first, scores(type("theri", R"(,"relax":true)", true)));
+  EXPECT_EQ(scores(type("blade ")), scores(type("bladerunner", R"(,"relax":false)", true)));
 }
 
 TEST_F(InstantQueryTest, deadSpellingsDoNotBlockLiveCorrections) {
@@ -985,6 +1013,101 @@ int32_t selectionStep(const LocalReq& req) {
 }
 
 } // namespace
+
+TEST_F(InstantQueryTest, rescoredWindowsMatchPull) {
+  helper.clear();
+  auto writer = helper.getIndexWriter();
+  writer->setAutomaticMerges(false);
+  const std::array titles{"alpha beta", "alpha beta", "alpha blue", "alpha",
+                          "beta alpha", "webcam", "web cam", "other"};
+  for (int segment = 0; segment < 5; ++segment) {
+    std::vector<Doc> docs;
+    int size = segment == 4 ? 3 : 389;
+    for (int i = 0; i < size; ++i) {
+      double value = std::array{0.0, 1.0, (double)std::nextafter(1.0f, 2.0f), 1e30}[i % 4];
+      Doc doc = flatdoc("id", std::to_string(segment * 400 + i), "title_un", titles[i % titles.size()],
+                        "body_un", i % 5 == 0 ? "beta alpha" : "other words",
+                        "f_d", value, "group_i", i % 11, "keep_i", i % 3);
+      if (i % 13 != 0) doc.push_back({"missing_d", value});
+      docs.push_back(std::move(doc));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+
+  struct Case { const char* q; const char* box; const char* request; int64_t count; bool tallies; bool nested = false; };
+  for (const auto& c : std::array{
+           Case{"alpha b", R"(,"relax":false)", "", -1, true},
+           Case{"alpha b", R"(,"relax":false,"proximity":true)", "", -1, true},
+           Case{"alpha b", R"(,"relax":false)", R"(,"filter":["keep_i:1"])", 23, true},
+           Case{"alpha beta ", R"(,"operator":"or","relax":false,"proximity":true)", "", -1, true},
+           Case{"alpha beta ", R"(,"relax":{"below":4000,"missing":1},"proximity":true)",
+                R"(,"filter":["keep_i:1"],"ops":{"group":{"field_facet":{"field":"group_i"}}})", -1, true},
+           Case{"alpha beta ", R"(,"relax":{"below":4000,"missing":1},"proximity":true)", "", 23, false},
+           Case{"web cam ", R"(,"relax":false,"proximity":true)", "", -1, true},
+           Case{"alpha b", R"(,"relax":false,"proximity":true)", "", -1, false, true},
+           Case{"alpha b", R"(,"relax":false)", R"(,"collapse":"group_i")", -1, false},
+           Case{"alpha b", R"(,"relax":false)", R"(,"min_score":0.5)", -1, false},
+           Case{"alpha b", R"(,"relax":false)", "", 0, false}}) {
+    SCOPED_TRACE(std::format("{} {} {} {} nested={}", c.q, c.box, c.request, c.count, c.nested));
+    auto request = [&](std::string_view factor, bool pull, bool parallel) {
+      auto req = localReq(helper.getSearchEngine());
+      auto box = std::format(R"({{"instant_query":{{"q":"{}","fields":["title_un","body_un"]{}}}}})", c.q, c.box);
+      auto rescore = std::format(R"({{"rescore":{{"query":{},"expr":"score * {}{}"}}}})",
+                                 box, factor, pull ? " + 0" : "");
+      if (c.nested) rescore = std::format(R"({{"rescore":{{"query":{},"expr":"score * 2"}}}})", rescore);
+      auto body = std::format(R"({{"query":{},"get_scores":true,"fields":["id"],"limit":10,"count_limit":{}{}}})",
+                              rescore, c.count, c.request);
+      parseQueryRequest(body, req->rawRequest(), req->mr);
+      req->collection("main").execute(parallel);
+      return req;
+    };
+    auto want = request("f_d", true, false);
+    auto got = request("f_d", false, true);
+    ASSERT_TRUE(want->ok()) << want->errorMsg();
+    ASSERT_TRUE(got->ok()) << got->errorMsg();
+    const auto& a = *want->docList();
+    const auto& b = *got->docList();
+    EXPECT_EQ(a.found, b.found);
+    EXPECT_EQ(a.found_gte, b.found_gte);
+    EXPECT_EQ(a.found_complete, b.found_complete);
+    auto ids = [](const api::DocList& list) {
+      auto values = std::get<api::ColStr>(list.columns.at("id").kind).v;
+      return std::vector<std::string_view>(values.begin(), values.end());
+    };
+    EXPECT_EQ(ids(a), ids(b));
+    auto scores = [](const api::DocList& list) {
+      std::vector<uint32_t> bits;
+      for (float score : std::get<api::ColFloat>(list.columns.at("_score_").kind).v) {
+        bits.push_back(std::bit_cast<uint32_t>(score));
+      }
+      return bits;
+    };
+    EXPECT_EQ(scores(a), scores(b));
+    if (!a.ops.empty()) {
+      std::string before, after;
+      ASSERT_TRUE(api::write_json(**a.ops.find("group"), before));
+      ASSERT_TRUE(api::write_json(**b.ops.find("group"), after));
+      EXPECT_EQ(before, after);
+    }
+    if (c.tallies) {
+      SkipStatsScope stats;
+      auto serial = request("f_d", false, false);
+      ASSERT_TRUE(serial->ok()) << serial->errorMsg();
+      EXPECT_GT(SkipStats::rescoreWindowDocs, 0);
+      auto* root = static_cast<RootOp::Calc*>(serial->rootCalc.get());
+      EXPECT_TRUE(static_cast<const TopDocsReq&>(*root->getOp().subOps.at("q")).tallies);
+    }
+    if (c.request == std::string_view{} && c.count == -1) {
+      for (std::string_view invalid : {"missing_d", "(f_d * 1e100)"}) {
+        auto exact = request(invalid, true, false);
+        auto windowed = request(invalid, false, false);
+        ASSERT_FALSE(exact->ok());
+        ASSERT_FALSE(windowed->ok());
+        EXPECT_EQ(exact->errorMsg(), windowed->errorMsg());
+      }
+    }
+  }
+}
 
 TEST_F(InstantQueryTest, relaxWithSelections) {
   std::mt19937 rng(41239);

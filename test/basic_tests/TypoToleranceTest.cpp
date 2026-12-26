@@ -391,7 +391,6 @@ protected:
   void proximityFields(Oracle::Query& q) const {
     q.closeness = 1.0f;
     for (auto& field : q.fields) {
-      field.frequentWords = bool(reader->findFrequentWords(field.name));
       bool ends = field.name != "body_w";
       field.begun = ends;
       field.start = field.whole = ends ? 0.25f : 0.0f;
@@ -2007,7 +2006,7 @@ TEST_F(TypoToleranceTest, proximityCompletePathFixtures) {
 TEST_F(TypoToleranceTest, proximityAcrossPriceBatches) {
   SearchOverridesGuard guard(ClosenessSource::routeForTests);
   ClosenessSource::routeForTests = ClosenessSource::Route::MASKED;
-  for (int32_t id = 0; id < 271; ++id) {
+  for (int32_t id = 0; id < 663; ++id) {
     auto& doc = docs.emplace_back();
     doc.fields["title_w"] = {{{"blade", 0}, {id % 3 == 0 ? "ru" : "runner" + std::to_string(id % 57),
                                              1 + id % 2}}};
@@ -2024,6 +2023,11 @@ TEST_F(TypoToleranceTest, proximityAcrossPriceBatches) {
   q.fields[0].whole = 0.6f;
   q.fields[0].begun = false;
   ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+
+  Oracle::Query singleton{.places = {{"ru", 0, Oracle::Link::SPACE, false, true}},
+                          .fields = {{.name = "title_w"}}, .loosest = Oracle::Reading::TYPED};
+  proximityFields(singleton);
+  ASSERT_NO_FATAL_FAILURE(checkScorers(singleton));
 }
 
 TEST_F(TypoToleranceTest, perFieldCorrectionsMatchAnEditOracle) {

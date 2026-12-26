@@ -117,7 +117,6 @@ public:
     float start = 0.25f;
     float whole = 0.25f;
     std::vector<SourceWord> source = {};  // original analysis, empty = one token per place
-    bool frequentWords = false;
   };
 
   struct Popularity {
@@ -365,50 +364,32 @@ private:
   }
 
   int64_t beginningFrequency(const Field& field, std::string_view prefix) const {
-    struct Segment {
-      int64_t docs = 0;
-      bool disjoint = true;
-      std::map<std::string_view, int64_t> terms;
-    };
-    std::map<int32_t, Segment> segments;
+    std::map<std::string_view, int64_t> frequencies;
+    int64_t docs = 0;
+    bool disjoint = field.value;
     for (const Document& doc : documents) {
       const auto& values = valuesOf(doc, field);
       if (values.empty()) continue;
-      auto& segment = segments[doc.segment];
-      segment.docs++;
+      docs++;
       std::set<std::string_view> terms;
       for (const Value& value : values) {
         for (const Token& token : value) terms.insert(token.text);
       }
-      segment.disjoint &= terms.size() == 1;
-      for (std::string_view term : terms) {
-        if (term.starts_with(prefix)) segment.terms[term]++;
+      disjoint &= terms.size() == 1;
+      for (auto term : terms) {
+        if (term.starts_with(prefix)) frequencies[term]++;
       }
     }
-    int64_t sum = 0, largest = 0, docs = 0, lower = 0, upper = 0;
-    std::map<std::string_view, int64_t> global;
-    for (const auto& [_, segment] : segments) {
-      int64_t segmentSum = 0, segmentLargest = 0;
-      for (const auto& [term, frequency] : segment.terms) {
-        if (field.frequentWords) global[term] += frequency;
-        segmentSum += frequency;
-        segmentLargest = std::max(segmentLargest, frequency);
-      }
-      sum += segmentSum;
-      largest += segmentLargest;
-      docs += segment.docs;
-      lower += field.value && segment.disjoint ? segmentSum : segmentLargest;
-      upper += std::min(segmentSum, segment.docs);
+    if (frequencies.empty()) return 0;
+    int64_t sum = 0, largest = (docs - 1) / 50 + 1;
+    for (const auto& [term, frequency] : frequencies) {
+      sum += frequency;
+      largest = std::max(largest, frequency);
     }
-    if (sum == 0 || (!field.frequentWords && lower == upper)) return lower;
-    if (field.frequentWords) {
-      largest = (docs - 1) / 50 + 1;
-      for (const auto& [_, frequency] : global) largest = std::max(largest, frequency);
-      largest = std::min(sum, largest);
-    }
+    if (disjoint) return sum;
+    largest = std::min(sum, largest);
     volatile double adjustment = (double)(docs - largest) * std::expm1(-(double)(sum - largest) / (double)docs);
-    auto estimate = (int64_t)std::round((double)largest - adjustment);
-    return field.frequentWords ? estimate : std::clamp(estimate, lower, upper);
+    return (int64_t)std::round((double)largest - adjustment);
   }
 
   // Edits allowed for a word of this many letters.
@@ -730,10 +711,14 @@ private:
       if (s.kind == Kind::CORRECTION) {
         for (int32_t e = nearest; e < s.edits; e++) s.discount *= FURTHER_EDIT;
       }
-      if (free && s.kind == Kind::SPLIT && s.from == Reading::TYPED) {
-        auto witnessed = s;
-        mustBeProvable(witnessed);
-        if (witnessed.count <= nearestCount) {
+      if (s.kind == Kind::SPLIT) {
+        bool priceWithCorrections = s.beginning && typedBeginnings == 0 && unit.count == 0 && query.replaceMissing;
+        if (s.from == Reading::TYPED) {
+          auto witnessed = s;
+          mustBeProvable(witnessed);
+          priceWithCorrections = witnessed.count <= nearestCount;
+        }
+        if (priceWithCorrections) {
           s.from = Reading::SPACING;
           for (size_t f = 0; f < correctionFreq.size(); f++) {
             if (s.docFreq[f] > 0) s.docFreq[f] = std::max(s.docFreq[f], correctionFreq[f]);

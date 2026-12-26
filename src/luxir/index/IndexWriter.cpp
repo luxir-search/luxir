@@ -4561,7 +4561,7 @@ void IndexWriter::publish(api::IndexInfo& info, std::pmr::memory_resource& arena
   auto snapshot = std::make_shared<const CommitSnapshot>(
       std::make_shared<const std::vector<std::byte>>(std::move(serialized)), schema,
       CommitId{incarnation, info.index_gen}, info.commit_time, filesOf(info), CommitSnapshot::populatedOf(info), digest,
-      std::move(openCores));
+      std::move(openCores), CommitSnapshot::segmentKeysOf(info));
   CandidatePublication candidate{snapshot, previous, std::move(dictionarySlots), std::move(segmentIds),
                                  std::move(auxIndexes), std::move(overlays), {},
                                  Manifest::tip(info.index_gen, info.writer_epoch), {}};

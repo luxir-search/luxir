@@ -558,6 +558,24 @@ void FilterCache::Use::storePrefixTerms(size_t ord, const TermFreqStats& terms) 
   if (!slot->prefixTerms) slot->prefixTerms = terms;
 }
 
+std::optional<int64_t> FilterCache::Use::loadPrefixEstimate() const {
+  if (!entry) return {};
+  std::lock_guard lock(entry->mutex);
+  if (entry->prefixEstimateCoreGen != readerCoreGen || entry->prefixEstimate < 0) return {};
+  touchEpoch(entry->lastUsed, epoch);
+  return entry->prefixEstimate;
+}
+
+void FilterCache::Use::storePrefixEstimate(int64_t estimate) {
+  if (!entry) return;
+  std::lock_guard lock(entry->mutex);
+  if (entry->resident && readerCoreGen >= entry->prefixEstimateCoreGen) {
+    entry->prefixEstimateCoreGen = readerCoreGen;
+    entry->prefixEstimate = estimate;
+    touchEpoch(entry->lastUsed, epoch);
+  }
+}
+
 std::optional<int32_t> FilterCache::Use::cardinality(size_t segmentOrd) const {
   auto* slot = segmentSlot(segmentOrd);
   int32_t count = slot ? slot->ledger.rawCardinality.load(std::memory_order_relaxed) : -1;

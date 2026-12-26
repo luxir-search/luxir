@@ -80,9 +80,18 @@ PositionalUnion::PositionalUnion(ExpansionStates states, std::span<const int32_t
       route(route == Route::AUTO ? (states.size() <= 8 ? Route::CURSORS : Route::MASKED) : route),
       buckets(memory), row(memory) {}
 
+PositionalUnion::PositionalUnion(ExpansionStates states, int32_t from, int32_t past,
+                                 std::pmr::memory_resource* memory)
+    : PositionalUnion(states, {}, Route::MASKED, defaultBufferBytes, memory) {
+  assert(0 <= from && from < past);
+  denseStart = from;
+  denseEnd = past;
+}
+
 PositionalUnion::~PositionalUnion() = default;
 
 size_t PositionalUnion::lower(size_t first, size_t past, int32_t target) const {
+  if (denseStart >= 0) return (size_t)std::clamp((int64_t)target - denseStart, (int64_t)first, (int64_t)past);
   return (size_t)screaming::gallopLowerBound((int64_t)first, (int64_t)past, target,
       [&](int64_t i) { return remaining[(size_t)i]; });
 }
@@ -101,8 +110,8 @@ size_t PositionalUnion::estimateStripe() const {
   }
   // Use an average over document IDs, including those outside the mask.
   // Allow for bucket capacity and the temporary overlap when a bucket grows.
-  size_t left = remaining.size() - maskIndex;
-  double room = (double)(limit / (3 * sizeof(Hit))) * ((double)remaining.back() + 1);
+  size_t left = maskSize() - maskIndex;
+  double room = (double)(limit / (3 * sizeof(Hit))) * ((double)at(maskSize() - 1) + 1);
   return positions * (double)left <= room ? left : std::max<size_t>(1, (size_t)(room / positions));
 }
 
@@ -113,8 +122,8 @@ void PositionalUnion::clearBuckets() {
 
 bool PositionalUnion::fill(size_t from, size_t past) {
   clearBuckets();
-  firstWindow = remaining[from] / WINDOW;
-  size_t windows = (size_t)(remaining[past - 1] / WINDOW - firstWindow + 1);
+  firstWindow = at(from) / WINDOW;
+  size_t windows = (size_t)(at(past - 1) / WINDOW - firstWindow + 1);
   if (windows > limit / sizeof(Bucket)) return false;
   buckets.resize(windows);
   ++counts.walks;
@@ -140,8 +149,8 @@ bool PositionalUnion::fill(size_t from, size_t past) {
   for (const auto& state : states) {
     if (!(visited++ & 1023)) pollReadRequest();
     if (state.docsStart == state.docsEnd) {
-      auto at = lower(from, past, state.pulsedDoc);
-      if (at < past && remaining[at] == state.pulsedDoc
+      auto index = lower(from, past, state.pulsedDoc);
+      if (index < past && at(index) == state.pulsedDoc
           && !visitPulsed(state, counts, [&](auto pos, auto ord) { return append(state.pulsedDoc, pos, ord); })) {
         return false;
       }
@@ -150,11 +159,11 @@ bool PositionalUnion::fill(size_t from, size_t past) {
     Cursor cursor(state);
     for (auto i = from; i < past;) {
       if (!(counts.advances++ & 1023)) pollReadRequest();
-      auto doc = cursor.docs.advance(remaining[i]);
+      auto doc = cursor.docs.advance(at(i));
       if (doc == PostingsReader::END) break;
       i = lower(i, past, doc);
       if (i == past) break;
-      if (remaining[i] != doc) continue;
+      if (at(i) != doc) continue;
       if (!cursor.visit(counts, [&](auto pos, auto ord) { return append(doc, pos, ord); })) return false;
       ++i;
     }
@@ -217,7 +226,7 @@ void PositionalUnion::direct(int32_t doc, bool retain) {
 
 void PositionalUnion::masked(int32_t doc) {
   if (maskIndex >= stripeEnd) {
-    auto count = stripeDocs ? std::min(stripeDocs, remaining.size() - maskIndex) : estimateStripe();
+    auto count = stripeDocs ? std::min(stripeDocs, maskSize() - maskIndex) : estimateStripe();
     while (!fill(maskIndex, maskIndex + count)) {
       if (count == 1) {
         clearBuckets();
@@ -254,14 +263,14 @@ std::span<const WordOccurrence> PositionalUnion::read(int32_t doc) {
   current = doc;
   row.clear();
   if (states.empty()) return row;
-  maskIndex = lower(maskIndex, remaining.size(), doc);
-  if (maskIndex == remaining.size() || remaining[maskIndex] != doc) return row;
+  maskIndex = lower(maskIndex, maskSize(), doc);
+  if (maskIndex == maskSize() || at(maskIndex) != doc) return row;
   if (route == Route::CURSORS) direct(doc, true);
   else masked(doc);
   // The caller has a private copy of the returned row. Once it passes the
   // last masked doc in a window the whole underlying bucket is disposable.
   if (route == Route::MASKED && !buckets.empty()
-      && (maskIndex + 1 == stripeEnd || remaining[maskIndex + 1] / WINDOW != doc / WINDOW)) {
+      && (maskIndex + 1 == stripeEnd || at(maskIndex + 1) / WINDOW != doc / WINDOW)) {
     bucketBytes -= buckets[released].capacity() * sizeof(Hit);
     Bucket(buckets.get_allocator().resource()).swap(buckets[released++]);
   }

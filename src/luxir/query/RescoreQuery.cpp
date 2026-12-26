@@ -45,7 +45,8 @@ class RescoreQuery::BulkScorer final : public luxir::BulkScorer {
   Query::Scorer* boundsScorer;
   float segmentMaxScore;
   int32_t maxDoc;
-  bool termProducer;
+  enum class Producer : uint8_t { TERM, COMPOUND, TALLY };
+  Producer producer;
   ColumnWindowBackoff zoneBackoff;
   int32_t childMax = 0;
   int32_t zoneEnd = -1;
@@ -203,14 +204,15 @@ public:
   BulkScorer(luxir::BulkScorer* child, BoundValueProgram* expression,
              float multiplier, float ceiling, uint32_t factor, std::optional<double> constant,
              std::span<ScalarValueResult> factors, Query::Scorer* boundsScorer,
-             float segmentMaxScore, int32_t maxDoc, bool termProducer, bool zones)
+             float segmentMaxScore, int32_t maxDoc, bool termProducer, bool tallying, bool zones)
     : child(child), expression(expression), multiplier(multiplier),
       ceiling(ceiling), factor(factor), constant(constant), factors(factors),
       boundsScorer(boundsScorer), segmentMaxScore(segmentMaxScore), maxDoc(maxDoc),
-      termProducer(termProducer), zones(zones) {}
+      producer(tallying ? Producer::TALLY : termProducer ? Producer::TERM : Producer::COMPOUND),
+      zones(zones) {}
 
   void setTopKDepth(int32_t topK, bool allowPruning) override {
-    batchRanking = allowPruning && topK > 0;
+    batchRanking = allowPruning && topK > 0 && producer != Producer::TALLY;
     child->setTopKDepth(topK, allowPruning);
   }
 
@@ -218,6 +220,9 @@ public:
   bool supportsMatchWindows() const override { return child->supportsMatchWindows(); }
   bool attachWindowFilter(WindowFilter* filter) override {
     return child->attachWindowFilter(filter);
+  }
+  bool attachTally(MatchTally* tally) override {
+    return producer == Producer::TALLY && child->attachTally(tally);
   }
 
   int32_t scoreNextWindow(ScoreWindow& out, DocSet* filter, int32_t min,
@@ -266,7 +271,7 @@ public:
     // in the filter. The suffix then supports a different filter on resumption.
     bool batches = batchRanking && !factors.empty()
         && (filter == nullptr
-            || (!termProducer && filter->type == DocSet::BITSET
+            || (producer == Producer::COMPOUND && filter->type == DocSet::BITSET
                 && (int64_t)filter->card() * 2 >= maxDoc));
     auto& raw = batches ? pending : out;
     int32_t next = child->scoreNextWindow(
@@ -307,33 +312,38 @@ Query::ScorerSupplier::BulkPlan RescoreQuery::Supplier::planBulk(
       && needsChildScore && multiplier > 0.0f) {
     uint32_t factor = factorNode(*program);
     if (factor == UINT32_MAX) return {};
-    const ValueNode& value = program->nodes[factor];
-    bool fixed = value.kind == ValueNodeKind::CONSTANT || value.kind == ValueNodeKind::VARIABLE;
-    int32_t maxDoc = segment->maxDoc();
-    // Column work needs enough nearby matches to pay for range probes,
-    // window setup and scoring another stream of postings.
-    constexpr int64_t docsPerMatch = NumColumnFormat::LEAF_ZONE_SIZE;
-    int64_t minMatches = Postings::DOCS_BLOCK_SIZE;
-    if (!fixed) minMatches = std::max(minMatches, ((int64_t)maxDoc + docsPerMatch - 1) / docsPerMatch);
-    if (childSupplier->cost() < minMatches) return {};
-    auto work = childSupplier->membershipWork(maxDoc);
-    if (!work.knownMatches || work.matches < minMatches) return {};
-    if (fixed) {
-      double number = value.type == ValueType::DOUBLE ? value.doubleValue : (double)value.intValue;
-      if (!(number >= 0.0)) return {};
+    if (!tallying) {
+      const ValueNode& value = program->nodes[factor];
+      bool fixed = value.kind == ValueNodeKind::CONSTANT || value.kind == ValueNodeKind::VARIABLE;
+      int32_t maxDoc = segment->maxDoc();
+      // Column work needs enough nearby matches to pay for range probes,
+      // window setup and scoring another stream of postings.
+      constexpr int64_t docsPerMatch = NumColumnFormat::LEAF_ZONE_SIZE;
+      int64_t minMatches = Postings::DOCS_BLOCK_SIZE;
+      if (!fixed) minMatches = std::max(minMatches, ((int64_t)maxDoc + docsPerMatch - 1) / docsPerMatch);
+      if (childSupplier->cost() < minMatches) return {};
+      auto work = childSupplier->membershipWork(maxDoc);
+      if (!work.knownMatches || work.matches < minMatches) return {};
+      if (fixed) {
+        double number = value.type == ValueType::DOUBLE ? value.doubleValue : (double)value.intValue;
+        if (!(number >= 0.0)) return {};
+      }
     }
     auto childPlan = childSupplier->planBulk(use, canonicalContext(bulkContext));
     if (childPlan.available != BulkAnswer::YES || childPlan.hasConstantCount()
         || childPlan.windowScores != WindowScores::EXACT_NONNEGATIVE) return {};
-    BoundValueProgram* expression;
-    try {
-      expression = program->bind(pool, *segment, fieldInfos);
-    } catch (const ValueEvaluationError&) {
-      // The pull build owns validation errors for a matchable segment.
-      return {};
+    BoundValueProgram* expression = nullptr;
+    float ceiling = -1.0f;
+    if (!tallying) {
+      try {
+        expression = program->bind(pool, *segment, fieldInfos);
+      } catch (const ValueEvaluationError&) {
+        // The pull build owns validation errors for a matchable segment.
+        return {};
+      }
+      ceiling = factorCeiling(expression->bounds(factor));
+      if (ceiling < 0.0f) return {};
     }
-    float ceiling = factorCeiling(expression->bounds(factor));
-    if (ceiling < 0.0f) return {};
     BulkPlan plan;
     plan.available = BulkAnswer::YES;
     plan.supportsMatchWindows = childPlan.supportsMatchWindows;
@@ -392,11 +402,14 @@ luxir::BulkScorer* RescoreQuery::Supplier::buildBulk(MemPool& targetPool, const 
   auto* validatorPlan = childSupplier->resolve(targetPool, childSupplier->makePlanContext(demand));
   auto* validator = validatorPlan->build(targetPool);
   if (validator == nullptr) return nullptr;
-  auto* expression = &targetPool == &pool ? state.expression
+  auto* expression = state.expression != nullptr && &targetPool == &pool ? state.expression
       : bindExpression(targetPool, *program, *segment, fieldInfos);
   ScoreBounds childBounds = validator->getScoreBounds(PostingsReader::END);
   ScoreBounds output = outputBounds(expression->boundsForScore(scoreEnvironment(childBounds)), multiplier);
-  bool finite = std::isfinite(output.lo) && std::isfinite(output.hi);
+  float ceiling = tallying ? factorCeiling(expression->bounds(state.factor)) : state.ceiling;
+  // A tally still needs working scored windows when the factor is unsafe
+  // to bound. Score every match and let point evaluation report errors.
+  bool finite = ceiling >= 0.0f && std::isfinite(output.lo) && std::isfinite(output.hi);
   std::optional<double> constant;
   const ValueNode& factor = program->nodes[state.factor];
   if (finite && (factor.kind == ValueNodeKind::CONSTANT || factor.kind == ValueNodeKind::VARIABLE)) {
@@ -411,13 +424,15 @@ luxir::BulkScorer* RescoreQuery::Supplier::buildBulk(MemPool& targetPool, const 
   // Sparse posting streams may inspect several column leaves per match.
   // Leave those skips to the child's postings and impacts.
   constexpr int64_t zoneDensityInverse = NumColumnFormat::BULK_SIZE;
-  bool zones = finite && state.ceiling > 0.0f && expression->hasColumnWindows()
+  // The producer owns the filtered range for a tally, including matches
+  // whose scores cannot enter the heap.
+  bool zones = !tallying && finite && ceiling > 0.0f && expression->hasColumnWindows()
       && childSupplier->cost() >= ((int64_t)segment->maxDoc() + zoneDensityInverse - 1)
             / zoneDensityInverse;
   bool termProducer = validatorPlan->shape().directKind == Query::DirectScorerKind::TERM;
   return targetPool.make<BulkScorer>(child, expression, multiplier,
-                                     finite ? state.ceiling : 0.0f, state.factor, constant, factors,
-                                     validator, childBounds.hi, segment->maxDoc(), termProducer, zones);
+                                     finite ? ceiling : 0.0f, state.factor, constant, factors,
+                                     validator, childBounds.hi, segment->maxDoc(), termProducer, tallying, zones);
 }
 
 } // namespace luxir

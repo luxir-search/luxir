@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <utility>
 
 #include "luxir/store/ReadScopeBinding.h"
@@ -25,7 +26,8 @@ bool isExpansionLimit(const ResourceExhaustedError& error) {
 }
 
 TermFreqStats scan(IndexReader::Segment& segment, const DecodedFieldRecord& field,
-                  MultiTermQuery& query, MultiTermBudget& budget) {
+                  MultiTermQuery& query, MultiTermBudget& budget,
+                  std::vector<PrefixUseStats::HeavyTerm>* heavy) {
   MemPool pool;
   TermsEnum terms(pool, segment.postingsReader(), field);
   auto& prefix = *query.createFilteredEnum(pool, terms);
@@ -36,12 +38,16 @@ TermFreqStats scan(IndexReader::Segment& segment, const DecodedFieldRecord& fiel
     if (!budget.chargePostings(std::exchange(pending, 0))) budget.throwPostings(query.describe());
   };
   skipCount(SkipStats::multitermExpansions);
+  int32_t cutoff = field.docsWithField / 50;
   while (prefix.next()) {
     auto run = terms.readDocFreqs(prefix.acceptedRun());
     if (run.terms > budget.maxExpansions() - total.terms) budget.throwTooManyExpansions(query.describe());
     total.terms += run.terms;
     total.sum += run.sum; // Both the number of lists and each df fit in int32.
     total.largest = std::max(total.largest, run.largest);
+    if (heavy && run.largest > cutoff) {
+      terms.forEachHeavyInRun(run.terms, cutoff, [&](int64_t ordinal, int32_t df) { heavy->push_back({ordinal, df}); });
+    }
     pending += run.sum;
     if (budget.getLimits().maxPostings > 0 && pending >= MultiTermBudget::POSTINGS_SLICE) charge();
     if ((total.terms & 1023) < run.terms) pollReadRequest();
@@ -49,6 +55,73 @@ TermFreqStats scan(IndexReader::Segment& segment, const DecodedFieldRecord& fiel
   if (prefix.stoppedAtVisitLimit()) budget.throwTermsExamined(query.describe());
   charge();
   return total;
+}
+
+// A term above the reader's floor must exceed at least one leaf's floor.
+int64_t largestPrefixTerm(Query::Context& context, MultiTermQuery& query, CachedFieldInfo& field,
+                          PrefixUseStats& stats, int64_t largest) {
+  context.bindDictionaries(field);
+  struct Candidate {
+    int64_t count = 0;
+    int64_t knownUpper = 0;
+    std::vector<size_t> known;
+  };
+  std::map<std::string, Candidate, std::less<>> candidates;
+  auto segments = context.topReader.segments();
+  MemPool cursors;
+  std::vector<TermsEnum*> terms(segments.size());
+  auto cursor = [&](size_t ord) -> TermsEnum& {
+    if (!terms[ord]) {
+      terms[ord] = cursors.make<TermsEnum>(cursors, segments[ord].postingsReader(), *field.segInfos.at((int32_t)ord));
+    }
+    return *terms[ord];
+  };
+
+  std::vector<int32_t> missingMax(segments.size());
+  int64_t totalMissingMax = 0;
+  for (size_t ord = 0; ord < segments.size(); ++ord) {
+    auto& leaf = stats.segments[ord];
+    int32_t floor = leaf.docsWithField / 50;
+    missingMax[ord] = std::min(leaf.terms.largest, floor);
+    totalMissingMax += missingMax[ord];
+    if (leaf.terms.largest <= floor) continue;
+    pollReadRequest();
+    if (leaf.heavy.empty()) {
+      // The segment aggregate survived from another reader generation or request.
+      MultiTermBudget replay;
+      scan(segments[ord], *field.segInfos.at((int32_t)ord), query, replay, &leaf.heavy);
+    }
+    auto& dictionary = cursor(ord);
+    for (const auto& term : leaf.heavy) {
+      dictionary.seekOrd(term.ordinal);
+      auto name = (std::string_view)dictionary.term();
+      auto found = candidates.lower_bound(name);
+      if (found == candidates.end() || found->first != name) {
+        found = candidates.emplace_hint(found, name, Candidate{});
+      }
+      auto& candidate = found->second;
+      candidate.count += term.df;
+      candidate.knownUpper += missingMax[ord];
+      candidate.known.push_back(ord);
+    }
+  }
+  for (const auto& [term, candidate] : candidates) {
+    pollReadRequest();
+    auto count = candidate.count;
+    auto remaining = totalMissingMax - candidate.knownUpper;
+    size_t known = 0;
+    for (size_t ord = 0; ord < segments.size() && count + remaining > largest; ++ord) {
+      if (known < candidate.known.size() && candidate.known[known] == ord) {
+        ++known;
+      } else if (missingMax[ord] > 0) {
+        remaining -= missingMax[ord];
+        auto& dictionary = cursor(ord);
+        if (dictionary.seek(term)) count += dictionary.docFreq();
+      }
+    }
+    largest = std::max(largest, count);
+  }
+  return largest;
 }
 
 double estimateUnion(int64_t sum, int64_t largest, int64_t docsWithField) {
@@ -141,7 +214,9 @@ bool PrefixFrequency::collect(std::span<const PrefixFrequency> fields, FanoutSco
     auto& job = jobs[i];
     pollReadRequest();
     try {
-      job.out.terms = scan(segments[job.ord], job.info, job.query, budget);
+      auto* heavy = job.query.getKind() == QueryKind::PREFIX && segments.size() > 1 && !job.out.disjoint
+          ? &job.out.heavy : nullptr;
+      job.out.terms = scan(segments[job.ord], job.info, job.query, budget, heavy);
     } catch (const ResourceExhaustedError& error) {
       if (!isExpansionLimit(error)) throw;
       job.rejected = true;
@@ -200,17 +275,37 @@ const PrefixFieldStats& PrefixFrequency::statistics() const {
 }
 
 int64_t PrefixFrequency::estimate() const {
-  const auto& stats = statistics();
+  assertPlanning();
+  auto& use = admittedUse();
+  auto& owned = *use.prefixStats;
+  const auto& stats = owned.field;
+  if (owned.estimate >= 0) return owned.estimate;
   if (stats.sum == 0 || query.getKind() != QueryKind::PREFIX) return stats.estimate();
-  auto frequent = context.topReader.findFrequentWords(query.getField());
-  if (!frequent) return stats.estimate();
-  const auto prefix = static_cast<const PrefixQuery&>(query).getPrefix();
-  auto term = std::ranges::lower_bound(frequent->words, prefix, {}, &IndexReader::FrequentWords::Word::term);
+  if (std::ranges::all_of(owned.segments, [](const auto& leaf) {
+        return leaf.docsWithField == 0 || leaf.disjoint;
+      })) return stats.sum;
   int64_t largest = (stats.docsWithField - 1) / 50 + 1;
-  for (; term != frequent->words.end() && term->term.starts_with(prefix); ++term) {
-    largest = std::max(largest, term->df);
+  auto price = [&](int64_t df) {
+    return (int64_t)estimateUnion(stats.sum, std::min(stats.sum, df), stats.docsWithField);
+  };
+  // The sum of leaf maxima bounds the largest reader frequency.
+  if (stats.largest <= largest) return owned.estimate = price(largest);
+  if (owned.segments.size() == 1) return owned.estimate = price(stats.largest);
+  if (auto frequent = context.topReader.findFrequentWords(query.getField())) {
+    const auto prefix = static_cast<const PrefixQuery&>(query).getPrefix();
+    auto term = std::ranges::lower_bound(frequent->words, prefix, {}, &IndexReader::FrequentWords::Word::term);
+    for (; term != frequent->words.end() && term->term.starts_with(prefix); ++term) {
+      largest = std::max(largest, term->df);
+    }
+  } else {
+    if (auto cached = use.loadPrefixEstimate()) return owned.estimate = *cached;
+    auto& field = *context.getCachedFieldInfo(query.getField());
+    largest = largestPrefixTerm(context, query, field, owned, largest);
+    owned.estimate = price(largest);
+    use.storePrefixEstimate(owned.estimate);
+    return owned.estimate;
   }
-  return (int64_t)estimateUnion(stats.sum, std::min(stats.sum, largest), stats.docsWithField);
+  return owned.estimate = price(largest);
 }
 
 std::span<const PrefixUseStats::Segment> PrefixFrequency::segments() const {

@@ -829,14 +829,15 @@ public:
 
   int32_t scoreNextWindow(ScoreWindow& out, DocSet* filter, int32_t min, int32_t max, float minCompetitiveScore) override {
     max = std::min(max, maxDoc);
-    out = {.min = min, .max = min, .size = 0, .docs = docs, .scores = scores};
+    out = {.min = min, .max = min, .size = 0, .docs = docs, .scores = scores, .canonicalScores = true};
     if (min >= max) return END;
     scorer.setMinCompetitiveScore(minCompetitiveScore);
     int32_t next = min;
     int32_t found = scorer.fillWindows(docs.data(), scores.data(), wanted, next, max, filter);
     wanted = std::min(wanted * 2, MOST);
+    float floor = std::max(0.0f, minCompetitiveScore);
     for (int32_t i = 0; i < found; i++) {
-      if (scores[(size_t)i] < minCompetitiveScore) continue;
+      if (!(scores[(size_t)i] >= floor)) continue;
       docs[(size_t)out.size] = docs[(size_t)i];
       scores[(size_t)out.size++] = scores[(size_t)i];
     }
@@ -913,8 +914,12 @@ public:
     demand.horizon = use;
     demand.drains |= use == BulkUse::COUNT_WINDOWS;
     if (context.hasFilter()) demand.candidates = std::min(demand.candidates, context.filterCost);
+    // Pull and windows price the same paths and omissions with the same
+    // arithmetic. A priced lane may stop below the floor, and only a
+    // competitive, nonnegative score is emitted.
     return {.available = BulkAnswer::YES, .supportsMatchWindows = membership ? BulkAnswer::YES : BulkAnswer::NO,
-            .buildState = scratch.make<BulkState>(BulkState{{this}, demand, membership && resets()})};
+            .buildState = scratch.make<BulkState>(BulkState{{this}, demand, membership && resets()}),
+            .windowScores = membership ? WindowScores::UNKNOWN : WindowScores::EXACT_NONNEGATIVE};
   }
 
   bool bulkStateSupportsReposition(const BulkBuildState& state) const noexcept override {

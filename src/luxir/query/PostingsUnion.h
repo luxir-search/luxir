@@ -484,6 +484,8 @@ public:
 private:
   ExpansionStates states;
   std::span<const int32_t> remaining;
+  int32_t denseStart = -1;
+  int32_t denseEnd = -1;
   size_t limit;
   Route route;
   Stats counts;
@@ -501,6 +503,8 @@ private:
 
   void clearBuckets();
 
+  size_t maskSize() const { return denseStart < 0 ? remaining.size() : (size_t)(denseEnd - denseStart); }
+  int32_t at(size_t i) const { return denseStart < 0 ? remaining[i] : denseStart + (int32_t)i; }
   size_t lower(size_t first, size_t past, int32_t target) const;
   size_t estimateStripe() const;
   size_t memory() const;
@@ -514,6 +518,8 @@ public:
   PositionalUnion(ExpansionStates states, std::span<const int32_t> remaining,
                   Route route = Route::AUTO, size_t bufferBytes = defaultBufferBytes,
                   std::pmr::memory_resource* memory = std::pmr::get_default_resource());
+  PositionalUnion(ExpansionStates states, int32_t from, int32_t past,
+                  std::pmr::memory_resource* memory);
   ~PositionalUnion();
   PositionalUnion(const PositionalUnion&) = delete;
   PositionalUnion& operator=(const PositionalUnion&) = delete;

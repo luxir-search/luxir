@@ -538,6 +538,8 @@ public:
     bool tracksCardinality(size_t segmentOrd) const { return segmentSlot(segmentOrd) != nullptr; }
     std::optional<TermFreqStats> loadPrefixTerms(size_t segmentOrd) const;
     void storePrefixTerms(size_t segmentOrd, const TermFreqStats& terms);
+    std::optional<int64_t> loadPrefixEstimate() const;
+    void storePrefixEstimate(int64_t estimate);
 
     // Look only pins existing membership. Acceptance has the same hit and
     // request-local deduplication effects as probe(), including late hits.
@@ -844,6 +846,10 @@ private:
     size_t slotsCharge = 0;
     bool resident = true;
     std::atomic<bool> readerValueEverPublished{false};
+    // Raw prefix statistics, valid for the postings of one reader generation.
+    // Protected by mutex and included in the entry's metadata charge.
+    uint64_t prefixEstimateCoreGen = 0;
+    int64_t prefixEstimate = -1;
 
     FilterEntry(FilterKeyScope scope, size_t metadataCharge, uint64_t epoch)
       : scope(scope), slots(std::make_shared<const SlotVector>()),

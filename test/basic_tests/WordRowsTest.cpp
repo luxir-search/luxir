@@ -32,6 +32,14 @@ void setWordRowsSchema(CollectionHelper& helper) {
 
 } // namespace
 
+TEST(WordRowsTest, configuredBudget) {
+  LuxirConfig config;
+  config.store.backend = "ram";
+  config.search.word_rows_max_bytes = 17 * 1024 * 1024;
+  LuxirNode node(config);
+  EXPECT_EQ((uint64_t)config.search.word_rows_max_bytes, node.getWordRows().limit());
+}
+
 TEST(WordRowsTest, primingAndPinnedBudget) {
   CollectionHelper helper("word_rows_prime");
   setWordRowsSchema(helper);
@@ -277,6 +285,7 @@ TEST(WordRowsTest, positionsAgreeWithPostings) {
       }
       PositionalUnion direct(admitted.view(), mask, PositionalUnion::Route::CURSORS);
       PositionalUnion masked(admitted.view(), mask, PositionalUnion::Route::MASKED);
+      PositionalUnion range(admitted.view(), 2, segment.maxDoc() - 1, std::pmr::get_default_resource());
       // Small allowance forces a rewalk, including individual rows that
       // cannot be staged in even one bucket.
       PositionalUnion striped(admitted.view(), mask, PositionalUnion::Route::MASKED, 600);
@@ -295,6 +304,11 @@ TEST(WordRowsTest, positionsAgreeWithPostings) {
         if (doc < 96) {
           EXPECT_TRUE(std::ranges::equal(matching, striped.read(doc))) << doc;
         }
+        matching.clear();
+        if (doc >= 2 && doc < segment.maxDoc() - 1) {
+          for (auto occurrence : wanted) if (selected[occurrence.ordinal]) matching.push_back(occurrence);
+        }
+        EXPECT_TRUE(std::ranges::equal(matching, range.read(doc))) << doc;
       }
       EXPECT_EQ(1u, masked.stats().walks);
       EXPECT_GT(striped.stats().walks, 1u);

@@ -1279,7 +1279,10 @@ std::shared_ptr<const IndexReader::FrequentWords> IndexReader::frequentWords(
       std::map<std::string, std::vector<FrequentWords::Hit>, std::less<>> candidates;
       std::unique_ptr<Lookup[]> lookups = std::make_unique<Lookup[]>(source.size());
       int64_t omittedMax = 0;
+      std::vector<std::pair<int32_t, size_t>> bySize;
+      bySize.reserve(source.size());
       for (size_t i = 0; i < source.size(); ++i) {
+        check();
         auto* field = source.at(i);
         if (!field || !field->terms()) continue;
         auto& postings = space->segs[i].postingsReader();
@@ -1288,9 +1291,30 @@ std::shared_ptr<const IndexReader::FrequentWords> IndexReader::frequentWords(
         lookup.field = field;
         lookup.omittedMax = field_parts::frequentTermLocalCutoff(field->docsWithField) - 1;
         omittedMax += lookup.omittedMax;
-        TermsEnum terms(pool, postings, *field, TermsEnum::Exact{});
+        bySize.emplace_back(field->docsWithField, i);
+      }
+
+      // Leave enough listed evidence that every term which can reach the
+      // global cutoff has a name. A small unread segment can contribute at
+      // most its document count. Probe it for the names that can qualify.
+      std::ranges::sort(bySize, [&](const auto& a, const auto& b) {
+        check();
+        return a < b;
+      });
+      for (const auto& [size, index] : bySize) {
+        check();
+        auto& lookup = lookups[index];
+        if (omittedMax + size - lookup.omittedMax >= cutoff) break;
+        omittedMax += size - lookup.omittedMax;
+        lookup.omittedMax = size;
+      }
+      for (size_t i = 0; i < source.size(); ++i) {
+        check();
+        auto& lookup = lookups[i];
+        if (!lookup.field || lookup.omittedMax == lookup.field->docsWithField) continue;
+        TermsEnum terms(pool, *lookup.postings, *lookup.field, TermsEnum::Exact{});
         TermsEnum::OrdinalCursor block;
-        forEachFrequentTerm(postings, *field, [&](field_parts::FrequentTerm entry) {
+        forEachFrequentTerm(*lookup.postings, *lookup.field, [&](field_parts::FrequentTerm entry) {
           check();
           terms.seekOrd(entry.ordinal, block);
           std::string_view key(terms.term());

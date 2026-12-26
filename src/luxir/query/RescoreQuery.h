@@ -336,6 +336,7 @@ class RescoreQuery final : public Query {
     float multiplier;
     bool needsChildScore;
     bool pruning;
+    bool tallying;
 
     struct BulkState : BulkBuildState {
       BulkPlan childPlan;
@@ -385,10 +386,10 @@ class RescoreQuery final : public Query {
     Supplier(MemPool& pool, Query::ScorerSupplier* childSupplier,
              ValueProgram* program, ValueFieldInfos fieldInfos, IndexReader::Segment* segment,
              float multiplier,
-             bool needsChildScore, bool pruning)
+             bool needsChildScore, bool pruning, bool tallying)
       : pool(pool), childSupplier(childSupplier), program(program), fieldInfos(fieldInfos), segment(segment),
         multiplier(multiplier), needsChildScore(needsChildScore),
-        pruning(pruning) {}
+        pruning(pruning), tallying(tallying) {}
 
     int64_t cost() override { return childSupplier->cost(); }
 
@@ -454,13 +455,13 @@ class RescoreQuery final : public Query {
   static Query::ScorerSupplier* wrapSupplier(
       MemPool& targetPool, IndexReader::Segment& segment,
       Query::SegmentSource& childSource, ValueProgram& program, ValueFieldInfos fieldInfos,
-      float multiplier, bool needsChildScore, bool pruning,
+      float multiplier, bool needsChildScore, bool pruning, bool tallying,
       Query::SupplierExecutionMode executionMode) {
     Query::ScorerSupplier* childSupplier =
         childSource.scorerSupplier(targetPool, segment, executionMode);
     if (childSupplier == nullptr) return nullptr;
     return targetPool.make<Supplier>(
-        targetPool, childSupplier, &program, fieldInfos, &segment, multiplier, needsChildScore, pruning);
+        targetPool, childSupplier, &program, fieldInfos, &segment, multiplier, needsChildScore, pruning, tallying);
   }
 
 public:
@@ -482,6 +483,7 @@ public:
 
   Query* getChild() const { return child; }
   ValueProgram& getProgram() const { return *program; }
+  bool hasScoreFactor() const { return factorNode(*program) != UINT32_MAX; }
   const std::optional<float>& getConstantOutput() const {
     return constantOutput;
   }
@@ -520,6 +522,7 @@ public:
     float multiplier;
     bool scored;
     bool needsChildScore;
+    bool tallying;
 
     class Prepared final : public Query::Weight::PreparedWeight {
       QueryPrep::PreparedSource child;
@@ -555,7 +558,7 @@ public:
           return source.scorerSupplier(targetPool, segment, executionMode);
         }
         return wrapSupplier(targetPool, segment, source, *program, fieldInfos, multiplier,
-                            needsChildScore, pruning, executionMode);
+                            needsChildScore, pruning, false, executionMode);
       }
 
       void releaseSegmentState(IndexReader::Segment& segment) noexcept override {
@@ -584,8 +587,12 @@ public:
         needsChildScore(query.childNeedsScore(flags)) {
       if (scored) fieldInfos = program->resolveFields(context.pool, context.topReader);
       childWeight = context.buildForwardedChildWeight(query, *query.child, childFlags(flags, needsChildScore), 1.0f);
+      bool product = needsChildScore && multiplier > 0.0f && query.hasScoreFactor();
+      // Only the typed producer guarantees both tallying and canonical,
+      // nonnegative scored windows on every matching segment.
+      tallying = product && query.child->getKind() == QueryKind::TYPO && childWeight->tallies();
       traits = childWeight->getFlags() & ~IS_CONSTANT_SCORING;
-      if (needsChildScore && multiplier > 0.0f && factorNode(*program) != UINT32_MAX) {
+      if (product) {
         // The child's separate count may have relied on an exact candidate
         // scorer. This wrapper composes through the proved-density route.
         traits &= ~CAN_COMPOSE_EXACT_COUNT_TOPK;
@@ -594,6 +601,8 @@ public:
         traits |= IS_CONSTANT_SCORING;
       }
     }
+
+    bool tallies() const noexcept override { return tallying; }
 
     std::unique_ptr<Query::Weight::PreparedWeight> prepareImpl(
         Query::Weight::PrepareContext& ctx) override {
@@ -625,7 +634,7 @@ public:
             targetPool, segment, executionMode);
       }
       return wrapSupplier(targetPool, segment, *childWeight, *program, fieldInfos,
-                          multiplier, needsChildScore, allowsPruning(),
+                          multiplier, needsChildScore, allowsPruning(), tallying,
                           executionMode);
     }
 

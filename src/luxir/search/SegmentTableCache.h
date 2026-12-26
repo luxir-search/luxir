@@ -8,6 +8,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -173,6 +174,7 @@ struct SegmentTableField {
   using SegmentId = typename Cache::SegmentId;
   using Table = typename Cache::Table;
   using Tables = std::vector<std::pair<SegmentId, std::shared_ptr<const Table>>>;
+  static constexpr double WORK_BEFORE_BUILD = 2;
 
   class Demand {
     double sum = 0;
@@ -210,6 +212,9 @@ struct SegmentTableField {
   Demand demand;  // Decayed field rate, normalized by a segment's work.
   bool primed = false;
   bool admitted = false;  // Some segment has met the build threshold.
+  // Forecast a new segment using the cheapest break-even seen for the field.
+  // Its own costs still decide admission after opening the field record.
+  double openingDemand = std::numeric_limits<double>::infinity();
   std::map<SegmentId, Slot> slots;
   std::shared_ptr<const Tables> tables;  // Request snapshot, cleared when a slot changes.
 

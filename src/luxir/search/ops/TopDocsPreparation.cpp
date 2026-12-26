@@ -435,9 +435,16 @@ void TopDocsReq::materialize() {
                                              {WeightRole::WORDS});
   }
   // One pass that ranks and counts leaves nothing to compose.
+  // Rescored lists report the exact complete-word count even when the
+  // total count is bounded. A bounded tally only counts complete words
+  // among its first matches.
+  float boost = 1.0f;
+  bool exactCompleteWords = preparation.boundedCount && wordsWeight != nullptr
+      && peelBoost(query, boost)->getKind() == QueryKind::RESCORE;
   bool countsInRanking = weight != nullptr && weight->tallies() && !weight->needsPrepare()
       && requirements.needRankedDocs && !sortPlan.useFieldSort && collapse == nullptr && diversify == nullptr
-      && !preparation.estimateCount && (requirements.needsCount() || requirements.needExactDomain);
+      && !preparation.estimateCount && !exactCompleteWords
+      && (requirements.needsCount() || requirements.needExactDomain);
   bool exactCountTopK = selected.exactCountTopK && !countsInRanking;
   Query::Weight* countWeight = nullptr;
   Query::Weight* rankingWeight = nullptr;

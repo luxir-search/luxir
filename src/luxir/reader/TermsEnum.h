@@ -408,6 +408,17 @@ public:
     return result;
   }
 
+  // Visits the heavy terms of the run just consumed by readDocFreqs.
+  template <class F>
+  void forEachHeavyInRun(int32_t count, int32_t cutoff, F&& callback) const {
+    int32_t first = ordInBlock + 1 - count;
+    int64_t firstOrd = ord() + 1 - count;
+    for (int32_t i = first; i <= ordInBlock; ++i) {
+      int32_t freq = (int32_t)docFreqs[(size_t)i];
+      if (freq > cutoff) callback(firstOrd + (i - first), freq);
+    }
+  }
+
   // Sets the docs of the next `count` terms of this block, the current one
   // first, in a bitset over the segment. A list with full docs blocks is not
   // read: its state goes to longList. Leaves the enum on the last of the terms,

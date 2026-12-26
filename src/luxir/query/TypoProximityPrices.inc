@@ -455,6 +455,11 @@ class ProximityPrices : public Prices {
     auto after = neighbors(false, right);
     auto estimate = std::min(before, after);
     if (estimate == INT64_MAX) return {};
+    // A common neighbor can be much broader than the opportunities left by
+    // the other places or the caller's filter. Use the actual batches when
+    // reading ahead would mostly decode rows the scorer never asks for.
+    auto opportunities = weight.demandFor(segment, demand, edges[here].first, past);
+    if (estimate / 8 > opportunities.candidates) return {};
     const auto& postings = before <= after ? left : right;
     ReadRequestPoll check;
     MemPool scratch(pool.upstream_resource());

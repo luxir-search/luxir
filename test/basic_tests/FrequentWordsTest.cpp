@@ -169,6 +169,26 @@ TEST(FrequentWordsTest, UnlistedContributionReachesCutoff) {
   EXPECT_EQ(words->words.end(), std::ranges::find(words->words, std::string("below"), &IndexReader::FrequentWords::Word::term));
 }
 
+TEST(FrequentWordsTest, FrequentWordsStillProbeSmallSegments) {
+  CollectionHelper helper("frequent_small_segments");
+  helper.collection().setSchema(frequentWordsSchema());
+  helper.getIndexWriter()->setAutomaticMerges(false);
+  std::vector<Doc> large;
+  for (int i = 0; i < 401; ++i) {
+    large.push_back(flatdoc("id", std::to_string(i), "title", i < 7 ? "lead close common" : "common"));
+  }
+  ASSERT_TRUE(helper.indexAll(large, UpdateMessage::COMMIT).success);
+  const std::array first{
+      flatdoc("id", "401", "title", "lead close unseen"),
+      flatdoc("id", "402", "title", "lead close unseen")};
+  const std::array second{
+      flatdoc("id", "403", "title", "lead unseen"),
+      flatdoc("id", "404", "title", "unseen")};
+  ASSERT_TRUE(helper.indexAll(first, UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper.indexAll(second, UpdateMessage::COMMIT).success);
+  expectFrequentWords(*helper.getIndexWriter()->snapshots.readers.getReader());
+}
+
 TEST(FrequentWordsTest, CorruptSummary) {
   CollectionHelper helper("frequent_corrupt");
   helper.collection().setSchema(frequentWordsSchema());
