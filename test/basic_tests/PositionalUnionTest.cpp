@@ -12,12 +12,14 @@ TEST(PositionalUnionTest, maskStartingPastFirstWindowAndPulsedPositions) {
   CollectionHelper helper("positional_union_late");
   constexpr int32_t later = DocsEnumMeta::L1_DOCS + 1;
   std::vector<Doc> docs;
-  for (int32_t id = 0; id <= later + 1; ++id) docs.push_back(flatdoc("id", std::to_string(id)));
+  for (int32_t id = 0; id <= later + 3; ++id) docs.push_back(flatdoc("id", std::to_string(id)));
   docs[0].push_back({"title_w", "common"});
   std::string text = "only common";
   for (int i = 0; i < 131; ++i) text += " repeat";
   docs[later].push_back({"title_w", text});
   docs[later + 1].push_back({"title_w", "common"});
+  docs[later + 2].push_back({"title_w", "zebra"});
+  docs[later + 3].push_back({"title_w", "zebra"});
   ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
   auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
   ASSERT_EQ(1u, reader->segments().size());
@@ -25,9 +27,9 @@ TEST(PositionalUnionTest, maskStartingPastFirstWindowAndPulsedPositions) {
   TestReadScope reads;
   MemPool pool;
   TermsEnum terms(pool, postings, *postings.fieldInfo("title_w"));
-  ChunkedArray<TermsEnum::PostingsState> states(pool, 3);
+  ChunkedArray<TermsEnum::PostingsState> states(pool, 4);
   while (terms.nextTerm()) states.push_back(terms.postingsState());
-  ASSERT_EQ(3u, states.size());
+  ASSERT_EQ(4u, states.size());
   std::array<int32_t, 2> mask{later, later + 1};
   RequestMemTracker memory(1 << 20);
   RequestMemResource tracked(memory, "positional union test");
@@ -42,6 +44,7 @@ TEST(PositionalUnionTest, maskStartingPastFirstWindowAndPulsedPositions) {
     EXPECT_TRUE(std::ranges::equal(row, direct.read(later)));
     EXPECT_TRUE(std::ranges::equal(masked.read(later + 1), direct.read(later + 1)));
     EXPECT_EQ(1u, masked.stats().walks);
+    EXPECT_EQ(2u, masked.stats().advances);
     EXPECT_GT(memory.bytes(), 0u);
   }
   EXPECT_EQ(0u, memory.bytes());

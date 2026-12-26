@@ -10,6 +10,7 @@
 #include <set>
 
 #include "luxir/index/NormsWriter.h"
+#include "luxir/query/ClosenessSource.h"
 #include "luxir/query/KnnQuery.h"
 #include "luxir/query/QueryStats.h"
 #include "luxir/query/TypoQuery.h"
@@ -1927,11 +1928,16 @@ static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool ra
       TypoQuery::exhaustiveProximityForTests);
   std::atomic<bool> batched = false;
   std::atomic<bool> floored = false;
+  std::atomic<int64_t> pricedWithFloor = 0;
   std::atomic<int64_t> unfloored = 0;
   Signal::listen("positionalCandidateBatch", [&](void* arg, void* bounded, void*) -> void* {
     if (*(int32_t*)arg > 1) batched.store(true);
-    if (*(bool*)bounded) floored.store(true);
-    else unfloored += *(int32_t*)arg;
+    if (*(bool*)bounded) {
+      floored.store(true);
+      pricedWithFloor += *(int32_t*)arg;
+    } else {
+      unfloored += *(int32_t*)arg;
+    }
     return nullptr;
   });
   auto unlisten = scope_guard([] { Signal::unlisten("positionalCandidateBatch"); });
@@ -2061,6 +2067,7 @@ static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool ra
     TypoQuery::exhaustiveProximityForTests = false;
     if (SkipStats::enabled) SkipStats::reset();
     unfloored.store(0);
+    pricedWithFloor.store(0);
     auto ranked = runSelectionList(helper, request);
     EXPECT_TRUE(exhaustive->ok());
     EXPECT_TRUE(ranked->ok());
@@ -2070,12 +2077,21 @@ static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool ra
   };
   for (std::string_view popularity : {"", R"(,"popularity":{"field":"views_i","reference":19})"}) {
     auto query = std::format(qualified, popularity);
-    auto request = std::format(R"({{"query":{},"filter":[{{"boolean":{{"optional":[{}]}}}}],
-        "limit":1000,"count_limit":0,"get_scores":true,"fields":["id"],"max_parallel":-2}})", query, sparse);
-    auto ranked = compare(request);
-    ASSERT_EQ(80, ranked->docList()->row_count);
-    EXPECT_GT(unfloored.load(), 0);
-    EXPECT_LE(unfloored.load(), 160);
+    for (int limit : {10, 1000}) {
+      SCOPED_TRACE(std::format("{} {}", popularity, limit));
+      auto request = std::format(R"({{"query":{},"filter":[{{"boolean":{{"optional":[{}]}}}}],
+          "limit":{},"count_limit":0,"get_scores":true,"fields":["id"],"max_parallel":-2}})", query, sparse, limit);
+      auto ranked = compare(request);
+      ASSERT_EQ(std::min(limit, 80), ranked->docList()->row_count);
+      EXPECT_GT(unfloored.load(), 0);
+      EXPECT_LE(unfloored.load(), 160);
+      if (limit == 10) {
+        // An empty run can grow. All probes together should still price
+        // fewer documents than one full competitive batch.
+        EXPECT_GT(pricedWithFloor.load(), 0);
+        EXPECT_LT(pricedWithFloor.load(), DocsEnumMeta::L1_DOCS);
+      }
+    }
   }
   for (std::string_view sort : {"", R"(,"sort":"views_i desc")"}) {
     SCOPED_TRACE(sort);
@@ -2102,6 +2118,96 @@ TEST_F(InstantQueryTest, requiredTypedCandidateBatchesPreserveScores) {
   ASSERT_NO_FATAL_FAILURE(checkRequiredTypedCandidateBatches(helper, false, 9));
   ASSERT_NO_FATAL_FAILURE(checkRequiredTypedCandidateBatches(helper, true, 9));
   ASSERT_NO_FATAL_FAILURE(checkRequiredTypedCandidateBatches(helper, false, 28));
+}
+
+TEST_F(InstantQueryTest, openQuotesBesideAFilterThatLeavesOutSegments) {
+  helper.clear();
+  helper.getIndexWriter()->setAutomaticMerges(false);
+  const std::array words{"read", "reading", "reader", "red"};
+  for (int segment = 0; segment < 4; ++segment) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 40 * (segment + 1); ++i) {
+      docs.push_back(flatdoc("id", std::format("{}-{}", segment, i), "tag_s", std::to_string(segment), "title_un",
+          std::format("{} more n{}", words[(size_t)i % 4], i % 7), "body_un", std::format("well {}", words[(size_t)i % 3])));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  for (std::string_view fields : {R"(["title_un"])", R"(["title_un","body_un^0.5"])"}) {
+    for (std::string_view typed : {R"(\"read)", R"(\"more n)", R"(\"reading more n)", "read"}) {
+      SCOPED_TRACE(std::format("{} {}", fields, typed));
+      auto found = [&](std::string_view filter) {
+        auto got = runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{"q":"{}","fields":{},"relax":false,
+            "typos":false}}}}{},"limit":1000,"fields":["id"],"get_scores":true}})", typed, fields, filter));
+        EXPECT_OK(got);
+        return scores(std::move(got));
+      };
+      auto all = found("");
+      EXPECT_GT(all.size(), 20u);
+      std::erase_if(all, [](const auto& hit) { return !hit.first.starts_with("2-"); });
+      EXPECT_FALSE(all.empty());
+      for (int again = 0; again < 2; ++again) EXPECT_EQ(all, found(R"(,"filter":["tag_s:2"])"));
+    }
+  }
+}
+
+TEST_F(InstantQueryTest, competitivePrefixPositionRanges) {
+  SearchOverridesGuard guard(ClosenessSource::routeForTests, TypoQuery::exhaustiveProximityForTests);
+  ClosenessSource::routeForTests = ClosenessSource::Route::MASKED;
+  std::atomic<int> masked = 0;
+  std::atomic<int> outside = 0;
+  Signal::listen("closenessRangeMask", [&](void*, void*, void*) -> void* { ++masked; return nullptr; });
+  Signal::listen("closenessOutsideRangeMask", [&](void*, void*, void*) -> void* { ++outside; return nullptr; });
+  auto unlisten = scope_guard([] {
+    Signal::unlisten("closenessRangeMask");
+    Signal::unlisten("closenessOutsideRangeMask");
+  });
+  SchemaBuilder schema;
+  auto& title = schema.field("title_name");
+  title.parent = "_name";
+  title.endpos = true;
+  constexpr int32_t segmentRows = 18 * DocsEnumMeta::L1_DOCS;
+  for (int segments : {1, 2}) {
+    helper.clear();
+    helper.getIndexWriter()->setAutomaticMerges(false);
+    schema.set(helper.collection());
+    for (int segment = 0; segment < segments; ++segment) {
+      std::vector<Doc> docs;
+      docs.reserve(segmentRows);
+      for (int32_t row = 0; row < segmentRows; ++row) {
+        int32_t id = segment * segmentRows + row;
+        // "pyth" only begins words, "jupy" is one too, in the last segment.
+        bool last = row >= segmentRows - 16;
+        auto pyth = std::format("pyth{}", id % 4093);
+        auto jupy = row == segmentRows - 1 && segment + 1 == segments ? "jupy" : std::format("jupy{}", id % 4093);
+        auto text = last ? std::format("{} {} red green", pyth, jupy) : std::format("red green {} {}", pyth, jupy);
+        // Most titles are too long to compete, which leaves few to read.
+        if (row >= 128 && !last && row % 32 != 0) {
+          for (int n = 0; n < 5; ++n) text += " red blue yellow white black brown";
+        }
+        docs.push_back(flatdoc("id", std::to_string(id), "title_name", std::move(text)));
+      }
+      ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    }
+    ASSERT_EQ((size_t)segments, helper.getIndexWriter()->snapshots.readers.getReader()->segments().size());
+    for (auto prefix : {"pyth", "jupy"}) {
+      SCOPED_TRACE(std::format("{} in {} segments", prefix, segments));
+      auto request = std::format(R"({{"query":{{"instant_query":{{"q":"{}","fields":["title_name"],
+          "typos":false,"relax":false}}}},"limit":10,"fields":["id"],"get_scores":true,"max_parallel":-2}})", prefix);
+      TypoQuery::exhaustiveProximityForTests = true;
+      auto want = runSelectionList(helper, request);
+      ASSERT_OK(want);
+      TypoQuery::exhaustiveProximityForTests = false;
+      masked = 0;
+      auto got = runSelectionList(helper, request);
+      ASSERT_OK(got);
+      ASSERT_EQ(10, got->docList()->row_count);
+      expectSameRows(*want->docList(), *got->docList(), "unused");
+      EXPECT_GT(masked, 0);
+      EXPECT_EQ(0, outside);
+    }
+  }
+  helper.clear();
+  helper.collection().setSchema(Schema::createDefaultSchema(true));
 }
 
 TEST_F(InstantQueryTest, splitRelaxedRankingRecordsCount) {

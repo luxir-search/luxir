@@ -77,6 +77,7 @@ Query::Scorer* RescoreQuery::Supplier::Plan::buildScorer(MemPool& pool) {
     expression = bindExpression(pool, *program, *segment, fieldInfos);
     ScoreBounds input = child.getScoreBounds(PostingsReader::END);
     ScoreBounds output = outputBounds(expression->boundsForScore(scoreEnvironment(input)), multiplier);
+    // The floor provider needs a factor for every match, so a field that may be missing fails this gate.
     if (!std::isfinite(output.lo) || !std::isfinite(output.hi)
         || factorCeiling(expression->bounds(batchFactor)) < 0.0f) return nullptr;
     documentFloor = pool.make<float>(-std::numeric_limits<float>::infinity());

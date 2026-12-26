@@ -92,10 +92,13 @@ public:
 // An optional stable superset of rows in which this label can contribute
 // proximity. A request outside the superset still gets its exact positions.
 using ClosenessMask = std::function<std::span<const int32_t>(int64_t candidateBudget)>;
+// Returns the covered end, or from if a dense walk costs less.
+using ClosenessRangeMask = std::function<int32_t(int32_t from, int32_t to, std::pmr::vector<int32_t>&)>;
 
 ClosenessSource* postingClosenessSource(MemPool& pool,
     const IndexReader& reader, IndexReader::Segment& segment, const DecodedFieldRecord& field,
     bool ends, bool begun, bool hasBegun, const IndexReader::FrequentWords* frequent,
-    int64_t candidates, WordRowsSearch& rows, double savedPostings, RequestMemTracker& memory, ClosenessMask mask);
+    int64_t candidates, WordRowsSearch& rows, double savedPostings, RequestMemTracker& memory,
+    ClosenessMask mask, ClosenessRangeMask rangeMask);
 
 } // namespace luxir

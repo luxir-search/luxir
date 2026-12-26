@@ -61,6 +61,7 @@ class ProximityPrices : public Prices {
   };
   struct Field {
     ClosenessSource* source = nullptr;
+    const NormsReader* norms = nullptr;
     std::optional<NormsReader::Iterator> lengths = {};
     float factor = 0.0f;
     closeness::RunShares shares;
@@ -541,6 +542,60 @@ class ProximityPrices : public Prices {
     return postings;
   }
 
+  // The score of a lone completion, and the bonus of a word longer than the
+  // typed one. competitiveRange must skip no document that singleBonus reads.
+  float alone(float text, float bonus) const { return fromExactText(text, 0.0f, lanes[0].factor, bonus); }
+  float longerBonus(const Field& field, float u) const {
+    return closeness::total(plan.weight, field.factor, times(field.shares.single.start, u));
+  }
+
+  int32_t competitiveRange(int32_t from, int32_t to, std::pmr::vector<int32_t>& docs) {
+    const auto& a = *terms[0].alternative;
+    const auto& field = fields[(size_t)singleField];
+    const auto* norms = field.norms;
+    if (!norms || !norms->isByDoc() || norms->isConstant()) return from;
+    // The longer occurrences only help with start credit. A literal hit
+    // may also ask for these positions, using its boosted text price.
+    auto last = [&](bool exact) {
+      int32_t n = 0;
+      for (; n < 256; ++n) {
+        float u = completionPrice(a.weight, *a.bm25.scorer, n);
+        if (alone(wholeText(u, exact), longerBonus(field, u)) < batchFloor) break;
+      }
+      return n - 1;
+    };
+    auto longer = last(false);
+    if (longer == 255) return from;
+    auto exact = last(true);
+    // The typed beginning need not be a word itself.
+    auto* posting = a.wholeCount(segment.ord) > 0 ? a.info->docsState((size_t)segment.ord) : nullptr;
+    std::optional<DocsOnlyEnum> literal;
+    if (exact > longer && posting) literal.emplace(*posting);
+    int32_t whole = literal ? literal->advance(from) : PostingsReader::END;
+    auto* set = expansions[a.completion->slot].bitSet();
+    NormMask known = set ? NormMask{{set->bits().words, (size_t)(segment.maxDoc() + 63LL) / 64}, 0,
+                                   segment.maxDoc()} : NormMask{};
+    auto covered = [&](int32_t end) { return (size_t)(end - from) >= 8 * docs.size() ? end : from; };
+    docs.push_back(from);
+    ReadRequestPoll poll;
+    for (int32_t base = from + 1; base < to; base += std::min(64, to - base)) {
+      poll();
+      uint64_t hits = (set ? known.word(base) : ~0ull) & (~0ull >> (64 - std::min(64, to - base)));
+      for (; hits; hits &= hits - 1) {
+        int32_t doc = base + std::countr_zero(hits);
+        auto norm = norms->byDocValue(doc);
+        if (norm > longer) {
+          if (norm > exact || !literal) continue;
+          if (whole < doc) whole = literal->advance(doc);
+          if (whole != doc) continue;
+        }
+        if (docs.size() == DocsEnumMeta::L1_DOCS) return covered(doc);
+        docs.push_back(doc);
+      }
+    }
+    return covered(to);
+  }
+
   void openField(size_t f) {
     auto& field = fields[f];
     const auto& info = weight.getField((int32_t)f);
@@ -549,14 +604,19 @@ class ProximityPrices : public Prices {
     field.source = postingClosenessSource(pool, plan.reader, segment, record, planned.ends,
                                           planned.begun, planned.hasBegun, planned.frequent, demand.candidates,
                                           plan.wordRows, planned.hasBegun ? positionPostings(f) : 0, plan.memory,
-                                          [this](int64_t budget) { return sparsePathMask(budget); });
+                                          [this](int64_t budget) { return sparsePathMask(budget); },
+                                          singleField < 0 ? ClosenessRangeMask{} :
+                                              ClosenessRangeMask([this](int32_t from, int32_t to, auto& docs) {
+                                                return competitiveRange(from, to, docs);
+                                              }));
     if (!parentCandidates.empty()) field.source->candidateBatch(parentCandidates);
     field.source->batch(batchDocs, batchFloor > 0.0f);
     if (record.norms()) {
 #ifndef NDEBUG
       info.assertNormsReady((size_t)segment.ord);
 #endif
-      field.lengths.emplace(*pool.make<NormsReader>(segment.postingsReader(), record));
+      field.norms = pool.make<NormsReader>(segment.postingsReader(), record);
+      field.lengths.emplace(*field.norms);
     }
   }
 
@@ -757,8 +817,9 @@ class ProximityPrices : public Prices {
     }
     const auto& run = weight.getQuery().getLayout()->runs[(size_t)typed.run];
     const auto& shares = field.shares.single;
-    float upper = closeness::total(plan.weight, field.factor, times(literal ? shares.whole : shares.start, u));
-    if (probe.cuts(fromExactText(text, 0.0f, lanes[0].factor, upper), floor)) return 0.0f;
+    const float longer = longerBonus(field, u);
+    const float upper = literal ? closeness::total(plan.weight, field.factor, times(shares.whole, u)) : longer;
+    if (probe.cuts(alone(text, upper), floor)) return 0.0f;
     field.source->row(doc);
     auto values = field.source->intervals();
     if (values.empty()) return 0.0f;
@@ -766,7 +827,7 @@ class ProximityPrices : public Prices {
       probe.singleton = true;
       if (typed.first != 0) return 0.0f;
       if (literal && typed.last == run.end - 1) return upper;
-      return closeness::total(plan.weight, field.factor, times(shares.start, u));
+      return longer;
     }
     if (literal) {
       if (occurrences.empty()) occurrences.push_back(pool.make_vec<ClosenessPlace>());
@@ -779,8 +840,7 @@ class ProximityPrices : public Prices {
       // Longer occurrences can earn start alone, at the same tf-1 price.
       // If the literal supplies that much or the remaining bonus cannot
       // meet floor, there is no need to open the completion's position walk.
-      float longer = closeness::total(plan.weight, field.factor, times(shares.start, u));
-      if (exact >= longer || probe.cuts(fromExactText(text, 0.0f, lanes[0].factor, longer), floor)) return exact;
+      if (exact >= longer || probe.cuts(alone(text, longer), floor)) return exact;
     }
     return {};
   }

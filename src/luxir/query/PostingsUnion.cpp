@@ -154,9 +154,11 @@ bool PositionalUnion::fill(size_t from, size_t past) {
   // A pulsed term can intersect the mask before any position decoding.
   // Other terms seek between masked docs without retaining a cursor.
   size_t visited = 0;
+  int32_t firstDoc = at(from), lastDoc = at(past - 1);
   for (const auto& state : states) {
     if (!(visited++ & 1023)) pollReadRequest();
     if (state.docsStart == state.docsEnd) {
+      if (state.pulsedDoc < firstDoc || state.pulsedDoc > lastDoc) continue;
       auto index = lower(from, past, state.pulsedDoc);
       if (index < past && at(index) == state.pulsedDoc
           && !visitPulsed(state, counts, [&](auto pos, auto ord) { return append(state.pulsedDoc, pos, ord); })) {
@@ -164,13 +166,13 @@ bool PositionalUnion::fill(size_t from, size_t past) {
       }
       continue;
     }
+    if (DocsOnlyEnum::firstDocLowerBound(state) > lastDoc) continue;
     Cursor cursor(state);
     for (auto i = from; i < past;) {
       if (!(counts.advances++ & 1023)) pollReadRequest();
       auto doc = cursor.docs.advance(at(i));
-      if (doc == PostingsReader::END) break;
+      if (doc > lastDoc) break;
       i = lower(i, past, doc);
-      if (i == past) break;
       if (at(i) != doc) continue;
       if (!cursor.visit(counts, [&](auto pos, auto ord) { return append(doc, pos, ord); })) return false;
       ++i;

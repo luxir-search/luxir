@@ -16,6 +16,7 @@
 #include "luxir/store/ReadScopeBinding.h"
 #include "luxir/search/RequestMemTracker.h"
 #include "luxir/search/WordRows.h"
+#include "luxir/util/Signal.h"
 #include "luxir/util/thread.h"
 
 namespace luxir {
@@ -83,8 +84,12 @@ class PostingClosenessSource final : public ClosenessSource {
     std::span<const int32_t> mask = {};
     size_t maskAt = 0;
     int32_t rangeEnd = -1;
+    std::pmr::vector<int32_t> rangeMask;
     std::unique_ptr<PositionalUnion> ahead = nullptr;
     std::unique_ptr<PositionalUnion> batch = nullptr;
+
+    Walk(const Label* label, ExpansionStates states, uint32_t exact, std::pmr::memory_resource* memory)
+        : label(label), states(states), exact(exact), rangeMask(memory) {}
   };
   static constexpr int32_t rangeDocs = 8 * DocsEnumMeta::L1_DOCS;
   struct Extent {
@@ -104,6 +109,7 @@ class PostingClosenessSource final : public ClosenessSource {
   bool begun;
   Route route;
   ClosenessMask mask;
+  ClosenessRangeMask rangeMask;
   WordRowsSearch& rowSearch;
   double savedPostings;
   int64_t candidateEstimate;
@@ -344,7 +350,7 @@ class PostingClosenessSource final : public ClosenessSource {
         add();
       }
     }
-    auto& walk = walks.emplace_back(&label, states.view(), exact);
+    auto& walk = walks.emplace_back(&label, states.view(), exact, &positionMemory);
     planWalk(walk, positions / segment.maxDoc());
     return walk;
   }
@@ -367,12 +373,35 @@ class PostingClosenessSource final : public ClosenessSource {
       }
     } else if (state.plan == Plan::RANGE) {
       if (!state.ahead || doc >= state.rangeEnd) {
+        state.ahead.reset();
         state.rangeEnd = doc + std::min(rangeDocs, maxDoc - doc);
-        state.ahead = std::make_unique<PositionalUnion>(state.states, maxDoc, doc, state.rangeEnd, &positionMemory);
+        state.rangeMask.clear();
+        // A sparse band can cover more windows for the same decoding work.
+        int32_t maskedEnd = competitive && rangeMask
+            ? rangeMask(doc, doc + std::min(16 * rangeDocs, maxDoc - doc), state.rangeMask) : doc;
+        if (maskedEnd > doc) {
+          Signal::emit("closenessRangeMask");
+          state.rangeEnd = maskedEnd;
+          state.ahead = std::make_unique<PositionalUnion>(state.states, maxDoc, state.rangeMask, access,
+              PositionalUnion::defaultBufferBytes, &positionMemory);
+          state.maskAt = 0;
+        } else {
+          state.rangeMask.clear();
+          state.ahead = std::make_unique<PositionalUnion>(state.states, maxDoc, doc, state.rangeEnd, &positionMemory);
+        }
       }
-      positions = state.ahead.get();
+      auto& rows = state.rangeMask;
+      if (rows.empty()) positions = state.ahead.get();
+      else {
+        state.maskAt = (size_t)(screaming::gallopLowerBound(rows.data() + state.maskAt,
+            rows.data() + rows.size(), doc) - rows.data());
+        if (state.maskAt < rows.size() && rows[state.maskAt] == doc) positions = state.ahead.get();
+      }
     }
     if (!positions) {
+      // A lookahead mask is tied to the floor at which it was made. A
+      // caller that still needs a row outside it takes the exact batch route.
+      if (state.plan == Plan::RANGE) Signal::emit("closenessOutsideRangeMask");
       const auto docs = parentCandidates.empty() ? candidates : parentCandidates;
       if (!state.batch) state.batch = std::make_unique<PositionalUnion>(state.states, maxDoc, docs,
           access, PositionalUnion::defaultBufferBytes, &positionMemory);
@@ -475,9 +504,9 @@ public:
   PostingClosenessSource(MemPool& pool, const IndexReader& reader, IndexReader::Segment& segment,
                          const DecodedFieldRecord& field, bool ends, bool begun, bool hasBegun,
                          const IndexReader::FrequentWords* frequent, int64_t candidates, WordRowsSearch& rows,
-                         double savedPostings, RequestMemTracker& memory, ClosenessMask mask)
+                         double savedPostings, RequestMemTracker& memory, ClosenessMask mask, ClosenessRangeMask rangeMask)
       : pool(pool), reader(reader), segment(segment), field(field), frequent(frequent), begun(begun), route(routeForTests),
-        mask(std::move(mask)), rowSearch(rows), savedPostings(savedPostings),
+        mask(std::move(mask)), rangeMask(std::move(rangeMask)), rowSearch(rows), savedPostings(savedPostings),
         candidateEstimate(std::clamp<int64_t>(candidates, 1, segment.maxDoc())),
         positionMemory(memory, "closeness positions", "closeness"),
         tryRows(route == Route::ROWS || (route == Route::AUTO && begun && hasBegun)),
@@ -583,9 +612,11 @@ public:
 ClosenessSource* postingClosenessSource(MemPool& pool,
     const IndexReader& reader, IndexReader::Segment& segment, const DecodedFieldRecord& field,
     bool ends, bool begun, bool hasBegun, const IndexReader::FrequentWords* frequent,
-    int64_t candidates, WordRowsSearch& rows, double savedPostings, RequestMemTracker& memory, ClosenessMask mask) {
+    int64_t candidates, WordRowsSearch& rows, double savedPostings, RequestMemTracker& memory,
+    ClosenessMask mask, ClosenessRangeMask rangeMask) {
   return pool.make_scoped<PostingClosenessSource>(pool, reader, segment, field, ends, begun,
-                                             hasBegun, frequent, candidates, rows, savedPostings, memory, std::move(mask));
+                                             hasBegun, frequent, candidates, rows, savedPostings, memory,
+                                             std::move(mask), std::move(rangeMask));
 }
 
 } // namespace luxir

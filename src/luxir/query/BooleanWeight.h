@@ -2076,8 +2076,8 @@ class BooleanQuery::CandidateConjunctionScorer final : public Query::Scorer {
   }
 
   void startCompetitive() {
+    if (!competitive && wanted > 1) wanted = CAPACITY;
     competitive = true;
-    wanted = CAPACITY;
   }
 
 public:
@@ -2099,19 +2099,21 @@ public:
   int32_t next() override {
     // Sequential collectors open with next(). Candidate probes open with
     // advance() and keep their initial run of one.
-    if (current < 0 && !competitive) wanted = Postings::DOCS_BLOCK_SIZE;
+    if (current < 0) wanted = competitive ? CAPACITY : Postings::DOCS_BLOCK_SIZE;
     return current == END ? END : advance(current + 1);
   }
   int32_t advance(int32_t target) override {
     if (current >= target) return current;
+    size_t previous = at;
     at = (size_t)(screaming::gallopLowerBound(docs.data() + at, docs.data() + size, target) - docs.data());
-    if (!competitive) {
-      if (target > current + 1) wanted = 1;
-      else if (at == size && priced == size && size != 0) wanted = std::min(wanted * 2, CAPACITY);
-    }
+    // A probe only needs the next competitive match. Grow when a caller
+    // consumes a priced run, or when another run is needed to answer it.
+    if (target > current + 1) wanted = 1;
+    else if (at >= priced && previous < priced) wanted = std::min(wanted * 2, CAPACITY);
     while (at == size) {
       if (body.docId() == END) return current = END;
       refill(std::max(target, body.docId() + 1));
+      if (size == 0) wanted = std::min(wanted * 2, CAPACITY);
     }
     return current = docs[at];
   }
