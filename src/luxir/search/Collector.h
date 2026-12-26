@@ -5,10 +5,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <numbers>
 #include <type_traits>
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #include "luxir/query/Query.h"
 #include "luxir/search/DocIdRun.h"
@@ -18,6 +23,27 @@
 #include "luxir/search/SegDoc.h"
 
 namespace luxir {
+
+// Which of count scores, at most 16, reach the floor, as a mask. Reads no other.
+inline uint32_t scoresAtLeast(const float* scores, int32_t count, float floor) {
+  assert(count > 0 && count <= 16);
+#if defined(__AVX512F__)
+  auto valid = (__mmask16)(0xffffu >> (16 - count));
+  return _mm512_mask_cmp_ps_mask(valid, _mm512_maskz_loadu_ps(valid, scores), _mm512_set1_ps(floor), _CMP_GE_OQ);
+#else
+#if defined(__AVX2__)
+  if (count == 16) {
+    auto half = [&](int32_t at) {
+      return (uint32_t)_mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(scores + at), _mm256_set1_ps(floor), _CMP_GE_OQ));
+    };
+    return half(0) | half(8) << 8;
+  }
+#endif
+  uint32_t reached = 0;
+  for (int32_t i = 0; i < count; i++) reached |= (uint32_t)(scores[i] >= floor) << i;
+  return reached;
+#endif
+}
 
 struct NoCollapseAdmission {};
 
@@ -127,6 +153,9 @@ class ScoreCollector {
       }
     }
   }
+
+  // Counts hits whose scores are below minCompetitiveVal without a look at each.
+  void countLosers(int64_t hits) requires (!Collapsed) { hitCount += hits; }
 
   bool losesToFloor(int32_t segment, int32_t docid, float score) const requires Collapsed {
     if (pq.size() < (size_t)topCount) return false;
@@ -2565,7 +2594,7 @@ void collectTopKWindowed(int32_t segnum, BulkScorer* bulk, DocSet* filter,
     int32_t next = bulk->scoreNextWindow(window, filter, cursor, maxDoc, theta);
     bool rescoreWindow = rescoring && !(trustCanonical && window.canonicalScores);
 
-    for (int32_t i = 0; i < window.size; i++) {
+    auto collect = [&](int32_t i) LUXIR_INLINE {
       int32_t doc = window.docs[(size_t) i];
       float score = window.scores[(size_t) i];
       if (rescoreWindow) {
@@ -2590,6 +2619,19 @@ void collectTopKWindowed(int32_t segnum, BulkScorer* bulk, DocSet* filter,
       if (accumulator != nullptr && collector.minCompetitiveVal > oldMinCompetitiveVal) {
         accumulator->accumulate(collector.minCompetitiveVal);
       }
+    };
+    if constexpr (requires { collector.countLosers(0); }) {
+      // Most hits of a long list lose to those that are held.
+      constexpr int32_t GROUP = 16;
+      for (int32_t start = 0; start < window.size; start += GROUP) {
+        int32_t count = std::min(GROUP, window.size - start);
+        float floor = collector.minCompetitiveVal;
+        uint32_t hits = scoresAtLeast(window.scores.data() + start, count, rescoreWindow ? belowMargin(floor) : floor);
+        collector.countLosers(count - std::popcount(hits));
+        for (; hits != 0; hits &= hits - 1) collect(start + std::countr_zero(hits));
+      }
+    } else {
+      for (int32_t i = 0; i < window.size; i++) collect(i);
     }
     if (held.holding) held.add(window.size);
 

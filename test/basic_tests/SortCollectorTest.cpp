@@ -30,6 +30,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -659,6 +660,23 @@ TEST_F(SortCollectorTest, numericMissingPlacementIsDirectionIndependent) {
         *reader, "value_i", 4, testCase.order, testCase.missing, false);
     EXPECT_EQ(gathered, fallback);
     EXPECT_EQ(gathered.docs, testCase.expected);
+  }
+}
+
+TEST_F(SortCollectorTest, scoresAtLeast) {
+  constexpr float lowest = std::numeric_limits<float>::lowest();
+  std::mt19937 random(0x52);
+  for (int32_t trial = 0; trial < 2000; trial++) {
+    int32_t count = 1 + (int32_t) (random() % 16);
+    // Exactly as long as the scores, so that a read past them is seen.
+    auto scores = std::make_unique<float[]>((size_t) count);
+    for (int32_t i = 0; i < count; i++) {
+      scores[(size_t) i] = random() % 8 == 0 ? std::numeric_limits<float>::quiet_NaN() : (float) (random() % 4);
+    }
+    float floor = trial % 5 == 0 ? lowest : (float) (random() % 5);
+    uint32_t mask = 0;
+    for (int32_t i = 0; i < count; i++) mask |= (uint32_t) (scores[(size_t) i] >= floor) << i;
+    EXPECT_EQ(mask, scoresAtLeast(scores.get(), count, floor));
   }
 }
 
