@@ -302,6 +302,77 @@ TEST_F(SourceStoreTest, lazyStorageReadsOnlyTheReturnedRecords) {
   }
 }
 
+// A page of hits spread over segments reads every source map in one round, the
+// index of every source file in the next and then the blocks, not three rounds
+// for each segment.
+// A stored field served from the source reads the same way.
+TEST_F(SourceStoreTest, hitsOfSeveralSegmentsAreReadInSharedRounds) {
+  CollectionHelper helper;
+  auto iw = helper.getIndexWriter();
+  iw->setMergeFactor(100);
+  SchemaBuilder b;
+  auto& resource = b.storedResource(Postings::SOURCE_RESOURCE);
+  resource.min_file_bytes = 0;
+  resource.max_files = 100;
+  resource.chunk_size_bytes = 1024;
+  b.storedResource(Postings::STORED_DEFAULT_RESOURCE).stored_copy = false;
+  b.set(helper.collection());
+  constexpr int kSegments = 4, kDocs = 600, kEvery = 200;
+  uint64_t seed = 5;
+  std::vector<std::string> sources, bodies;
+  for (int s = 0; s < kSegments; s++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < kDocs; i++) {
+      auto id = std::to_string(s * kDocs + i);
+      bool pick = i % kEvery == 7;
+      auto body = noise(seed);
+      docs.push_back(flatdoc("id", id, "pick_s", pick ? "yes" : "no", "body_t", body));
+      if (!pick) continue;
+      bodies.push_back(body);
+      sources.push_back(R"({"body_t":")" + body + R"(","id":")" + id + R"(","pick_s":"yes"})");
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  }
+  std::ranges::sort(sources);
+  std::ranges::sort(bodies);
+
+  for (std::string field : {"_source", "body_t"}) {
+    SCOPED_TRACE(field);
+    auto counters = std::make_shared<StrictStorageCounters>();
+    StrictDirectory dir(std::shared_ptr<Directory>(iw, &iw->dir), counters, StrictWholeFiles::COUNT);
+    auto reader = std::make_shared<IndexReader>(dir);
+    ASSERT_EQ((size_t)kSegments, reader->segments().size());
+    // The maps and the heads of source files each round asks for, and the
+    // rounds of blocks that follow the first of the heads.
+    std::vector<int64_t> maps, heads;
+    int blockRounds = 0;
+    counters->observeRounds([&](std::span<const cache::CacheRead> reads) {
+      auto n = std::ranges::count_if(reads, [](const auto& read) {
+        return read.kind == PartKind::HEADER && read.extent.offset() == 0
+            && read.extent.length() == source::FileReader::kIndexHeadBytes;
+      });
+      if (auto m = std::ranges::count(reads, PartKind::CONTROL, &cache::CacheRead::kind)) maps.push_back(m);
+      if (n) heads.push_back(n);
+      else if (!heads.empty()) blockRounds += std::ranges::contains(reads, PartKind::STORED, &cache::CacheRead::kind);
+    });
+    auto clear = scope_guard([&] { counters->observeRounds({}); });
+    auto req = localReq(helper.getSearchEngine());
+    req->collection("main").topDocs("q").matchQuery("pick_s", "yes").fields({field}).limit(-1);
+    req->execute(reader);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    std::vector<std::string> got;
+    for (const auto& doc : req->getDocs()) {
+      const auto* value = find(doc, field);
+      got.push_back(value && std::get_if<std::string>(value) ? std::get<std::string>(*value) : "");
+    }
+    std::ranges::sort(got);
+    EXPECT_EQ(field == "_source" ? sources : bodies, got);
+    EXPECT_EQ(std::vector<int64_t>{kSegments}, maps);
+    EXPECT_EQ(std::vector<int64_t>{kSegments}, heads);
+    EXPECT_EQ(1, blockRounds);
+  }
+}
+
 // On lazy storage a source file whose footer does not verify is read whole and
 // scanned, as on local storage, and still serves every record.
 TEST_F(SourceStoreTest, lazyStorageReadsAFileWithADamagedFooterWhole) {
