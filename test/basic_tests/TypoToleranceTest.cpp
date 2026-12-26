@@ -119,6 +119,12 @@ protected:
   size_t matched = 0, corrected = 0, joined = 0;  // by checkScorers
 
   void checkScorers(const Oracle::Query& q);
+  void checkFloors(Query::Weight& weight, IndexReader::Segment& segment, const std::vector<int32_t>& docs,
+                   const std::vector<float>& scores);
+  void checkLimits(Query::Weight& weight, IndexReader::Segment& segment, const std::vector<int32_t>& docs,
+                   const std::vector<float>& scores);
+
+  void indexFormsInPlaces();
 
   // Indexes the reference's documents and deletes the ones it calls deleted.
   void indexDocs(size_t perSegment) {
@@ -806,6 +812,126 @@ std::string describe(const Oracle::Match& m) {
 
 } // namespace
 
+// With a floor, that of a document or one that rises, no document that has it is
+// missing or scored differently, asked for in blocks and one by one.
+void TypoToleranceTest::checkFloors(Query::Weight& weight, IndexReader::Segment& segment,
+                                    const std::vector<int32_t>& docs, const std::vector<float>& scores) {
+  if (docs.empty()) return;
+  int32_t maxDoc = segment.maxDoc();
+  auto sorted = scores;
+  std::ranges::sort(sorted, std::greater<>());
+  std::vector<int32_t> found((size_t)maxDoc);
+  std::vector<float> given((size_t)maxDoc);
+  for (int n = 0; n < 12; n++) {
+    MemPool pool;
+    auto* scorer = weight.createScorer(pool, segment);
+    size_t m = 0;
+    float floor = std::numeric_limits<float>::lowest();
+    auto raise = [&] {
+      // The highest ones let most be passed over.
+      size_t rank = rng() % 2 ? rng() % std::min<size_t>(sorted.size(), 20) : rng() % sorted.size();
+      floor = std::max(floor, sorted[rank]);
+      scorer->setMinCompetitiveScore(floor);
+    };
+    // The ones before doc that were not returned.
+    auto passOver = [&](int32_t doc) {
+      for (; m < docs.size() && docs[m] < doc; m++) ASSERT_LT(scores[m], floor) << docs[m];
+    };
+    auto check = [&](int32_t doc, float score) {
+      passOver(doc);
+      ASSERT_TRUE(m < docs.size() && docs[m] == doc) << doc;
+      if (scores[m] >= floor) {
+        ASSERT_EQ(std::bit_cast<uint32_t>(scores[m]), std::bit_cast<uint32_t>(score)) << doc;
+      } else {
+        ASSERT_LT(score, floor) << doc;
+      }
+      m++;
+    };
+    if (n % 2 == 0) raise();
+    int32_t changeAt = (int32_t)(rng() % (uint32_t)maxDoc);
+    if (n < 4) {
+      for (int32_t upTo = 0, resume = 0; upTo < maxDoc; resume = upTo) {
+        upTo = rng() % 4 ? std::min(maxDoc, upTo + 1 + (int32_t)(rng() % 6000)) : maxDoc;
+        for (int32_t count = 1, size = 1; size == count;) {
+          count = 1 + (int32_t)(rng() % 300);
+          size = scorer->fillScoreBlock(found.data(), given.data(), count, upTo);
+          for (int32_t j = 0; j < size; j++) check(found[(size_t)j], given[(size_t)j]);
+          if (HasFatalFailure()) return;
+          if (size > 0) resume = found[(size_t)size - 1] + 1;
+          if (size == count && resume > changeAt && rng() % 4 == 0) {
+            passOver(resume);
+            raise();
+          }
+        }
+        passOver(upTo);
+      }
+    } else if (n < 8) {
+      for (int32_t min = 0; min < maxDoc;) {
+        int32_t max = std::min(maxDoc, min + 1 + (int32_t)(rng() % 6000));
+        if (rng() % 4 == 0) {
+          max = std::min(max, min + 4096);
+          std::vector<uint64_t> bits(64);
+          scorer->fillWindowBits(bits, min, max);
+          for (int32_t doc = min; doc < max; doc++) {
+            bool match = m < docs.size() && docs[m] == doc;
+            bool found = (bits[(size_t)(doc - min) / 64] >> ((doc - min) % 64) & 1) != 0;
+            ASSERT_TRUE(match ? found || scores[m] < floor : !found) << doc;
+            m += match;
+          }
+          min = max;
+          continue;
+        }
+        int32_t doc = scorer->advanceWindow(min, max);
+        passOver(std::min(doc, max));
+        if (doc < max) check(doc, scorer->score());
+        if (HasFatalFailure()) return;
+        if (doc > changeAt && rng() % 8 == 0) raise();
+        // Some windows are asked for again.
+        min = doc < max ? doc + 1 : rng() % 4 ? max : min;
+      }
+    } else {
+      for (int32_t doc = scorer->next(); doc != PostingsReader::END;) {
+        check(doc, scorer->score());
+        if (HasFatalFailure()) return;
+        if (doc > changeAt && rng() % 8 == 0) raise();
+        int32_t target = doc + 1 + (int32_t)(rng() % 3 ? 0 : rng() % 6000);
+        if (rng() % 2) {
+          doc = scorer->next();
+        } else {
+          for (; m < docs.size() && docs[m] < target; m++) {}
+          doc = target < maxDoc ? scorer->advance(target) : PostingsReader::END;
+          if (target >= maxDoc) m = docs.size();
+        }
+      }
+      passOver(maxDoc);
+    }
+    if (HasFatalFailure()) return;
+  }
+}
+
+// The best document of each window is not passed over if just its score is asked
+// for: no limit is below it, although it is computed for the window as a whole.
+void TypoToleranceTest::checkLimits(Query::Weight& weight, IndexReader::Segment& segment,
+                                    const std::vector<int32_t>& docs, const std::vector<float>& scores) {
+  SearchOverridesGuard guard(TypoQuery::lookAheadForTests);
+  TypoQuery::lookAheadForTests = true;
+  for (int32_t size : {256, 4096}) {
+    for (size_t m = 0; m < docs.size();) {
+      size_t best = m;
+      for (int32_t window = docs[m] / size; m < docs.size() && docs[m] / size == window; m++) {
+        if (scores[m] > scores[best]) best = m;
+      }
+      MemPool pool;
+      auto* scorer = weight.createScorer(pool, segment);
+      scorer->setMinCompetitiveScore(scores[best]);
+      int32_t doc = scorer->advance(docs[best] / size * size);
+      while (doc < docs[best]) doc = scorer->next();
+      ASSERT_EQ(docs[best], doc);
+      ASSERT_EQ(std::bit_cast<uint32_t>(scores[best]), std::bit_cast<uint32_t>(scorer->score())) << doc;
+    }
+  }
+}
+
 // Every way to ask a scorer, against the reference's documents, scores and
 // readings of each segment.
 void TypoToleranceTest::checkScorers(const Oracle::Query& q) {
@@ -910,6 +1036,17 @@ void TypoToleranceTest::checkScorers(const Oracle::Query& q) {
         EXPECT_EQ(j, n);
       }
     }
+
+    std::vector<float> all;
+    for (const auto& m : matches) all.push_back(m.score);
+    for (bool always : {false, true}) {
+      SearchOverridesGuard guard(TypoQuery::lookAheadForTests);
+      TypoQuery::lookAheadForTests = always;
+      checkFloors(*scoring, segment, expected, all);
+      if (HasFailure()) return;
+    }
+    checkLimits(*scoring, segment, expected, all);
+    if (HasFailure()) return;
 
     uint32_t seed = rng();
     auto* asked = scorer(matching);
@@ -1088,6 +1225,287 @@ TEST_F(TypoToleranceTest, requests) {
     }
     numbered.clear();
   }
+}
+
+std::pair<std::vector<int32_t>, std::vector<float>> matchesOf(Query::Weight& weight, IndexReader::Segment& segment) {
+  MemPool pool;
+  std::vector<int32_t> docs((size_t)segment.maxDoc());
+  std::vector<float> scores(docs.size());
+  auto* scorer = weight.createScorer(pool, segment);
+  int32_t n = scorer == nullptr ? 0 : scorer->fillScoreBlock(docs.data(), scores.data(), segment.maxDoc(), segment.maxDoc());
+  docs.resize((size_t)n);
+  scores.resize((size_t)n);
+  return {docs, scores};
+}
+
+// Documents that have every word at its highest score have what the limits say, to
+// the last bit: the limits are added up in the order of the scores.
+TEST_F(TypoToleranceTest, scoresAtTheLimit) {
+  static constexpr std::string_view WORDS[] = {"alpha", "bravo", "charlie", "delta", "foxtrot"};
+  static constexpr size_t PERIODS[] = {1, 2, 3, 5, 7};
+  std::vector<Doc> indexed;
+  for (size_t i = 0; i < 3 * 4096; i++) {
+    Doc& doc = indexed.emplace_back(flatdoc("id", std::to_string(i)));
+    for (size_t f = 0; f < std::size(FIELDS); f++) {
+      std::string text;
+      for (size_t w = 0; w < std::size(WORDS); w++) text += i % (PERIODS[w] * (f + 1)) == 0 ? std::string(WORDS[w]) + " " : "other ";
+      doc.push_back({std::string(FIELDS[f]), text});
+    }
+  }
+  ASSERT_TRUE(helper.indexAll(indexed, UpdateMessage::COMMIT, 1).success);
+  reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto& segment = reader->segments()[0];
+  for (int i = 0; i < 60; i++) {
+    Oracle::Query q{.tie = i % 2 ? 0.3f : 1.0f};
+    for (auto field : FIELDS) q.fields.push_back({.name = std::string(field), .weight = 0.5f + (float)(rng() % 1000) / 400.0f});
+    std::vector<std::string_view> chosen(std::begin(WORDS), std::end(WORDS));
+    if (i % 3 == 2) chosen = {"alphabravo", "charlie", "delta", "foxtrot"};  // one of them a split
+    std::ranges::shuffle(chosen, rng);
+    for (size_t p = 0; p < 4; p++) q.places.push_back({std::string(chosen[p]), (int32_t)p});
+    if (i % 4 == 3) q.minMatch = 2;
+    Typed typed(q, rules());
+    TypoQuery query(typed.words, q.tie, q.minMatch);
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    auto* weight = query.createWeight(context, Query::NEED_SCORES);
+    auto [found, scores] = matchesOf(*weight, segment);
+    ASSERT_EQ(*std::ranges::max_element(scores), scores[0]);  // document 0 has every word
+    checkLimits(*weight, segment, found, scores);
+    if (HasFailure()) return;
+  }
+}
+
+// Words that stand in few places of the index, so that for a few hits most of it
+// can be passed over. Some documents are deleted.
+void TypoToleranceTest::indexFormsInPlaces() {
+  static constexpr std::string_view FORMS[] = {"summer", "sumer", "sum mer", "winter", "wintr", "summerwinter", "garden"};
+  for (size_t i = 0; i < 3 * 9000; i++) {
+    auto& doc = docs.emplace_back();
+    doc.deleted = rng() % 10 == 0;
+    for (size_t f = 0; f < 2; f++) {
+      auto& value = doc.fields[std::string(FIELDS[f])].emplace_back();
+      for (size_t n = 1 + rng() % 8; n > 0; n--) {
+        size_t form = rng() % std::size(FORMS);
+        bool here = (i / 2500 * 7 + form * 5) % 11 < 4 && (i / 250 + form) % 3 != 0;
+        for (auto word : std::views::split(here ? FORMS[form] : "other", ' ')) {
+          value.push_back({std::string(std::string_view(word)), (int32_t)value.size()});
+        }
+      }
+    }
+  }
+  indexDocs(9000);
+}
+
+// Where only the word as typed can have the floor, the next of its documents may be
+// far away, and those with another spelling before it.
+TEST_F(TypoToleranceTest, otherReadingsBehindAWindow) {
+  docs.resize(4000);
+  for (size_t i = 0; i < docs.size(); i++) {
+    // Looking for the last ones means reading text, which is worth a closer look.
+    std::vector<std::string> text(8, "other");
+    if (i % 16 == 5) {
+      if (i >= 256 && i < 1280) text[0] = "summer";
+      else if (i < 2900) text = {"sumer", "sumer", "sumer"};
+      else text = {"sum", "mer"};
+    }
+    auto& value = docs[i].fields["body_w"].emplace_back();
+    for (auto& word : text) value.push_back({word, (int32_t)value.size()});
+  }
+  indexDocs(docs.size());
+  for (int i = 0; i < 4; i++) checkScorers({.places = {{"summer", 0}}, .fields = {{.name = "body_w"}}});
+}
+
+// A document that a mask finds may have more than any of the last window that was read.
+TEST_F(TypoToleranceTest, scoresBehindAMask) {
+  docs.resize(9000);
+  for (size_t i = 0; i < docs.size(); i++) {
+    auto& value = docs[i].fields["body_w"].emplace_back();
+    value.push_back({i < 200 ? "summer" : i == 6000 ? "sumer" : "other", 0});
+    for (int32_t n = 1; n < 4 && i != 6000; n++) value.push_back({"other", n});
+  }
+  indexDocs(docs.size());
+  Oracle::Query q{.places = {{"summer", 0}}, .fields = {{.name = "body_w"}}};
+  Typed typed(q, rules());
+  TypoQuery query(typed.words, q.tie, q.minMatch);
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  auto* weight = query.createWeight(context, Query::NEED_SCORES);
+  auto& segment = reader->segments()[0];
+  auto* any = weight->createScorer(pool, segment);
+  ASSERT_EQ(6000, any->advance(6000));
+  SearchOverridesGuard guard(TypoQuery::lookAheadForTests);
+  TypoQuery::lookAheadForTests = true;
+  auto* scorer = weight->createScorer(pool, segment);
+  scorer->setMinCompetitiveScore(any->score());
+  EXPECT_EQ(0, scorer->next());
+  uint64_t mask = 1ULL << (6000 % 64);
+  scorer->intersectCandidateBits({&mask, 1}, 6000 / 64 * 64);
+  EXPECT_EQ(1ULL << (6000 % 64), mask);
+  EXPECT_EQ(6000, scorer->advanceWindow(6000, 6001));
+  EXPECT_EQ(any->score(), scorer->score());
+}
+
+// The current document may be asked about again when windows behind it are decided. The
+// window that it was in is not there any more.
+TEST_F(TypoToleranceTest, askedAgainBehindAWindow) {
+  docs.resize(2000);
+  for (size_t i = 0; i < docs.size(); i++) docs[i].fields["body_w"] = {{{i < 200 || i == 500 ? "summer" : "other", 0}}};
+  indexDocs(docs.size());
+  Oracle::Query q{.places = {{"summer", 0}}, .fields = {{.name = "body_w"}}};
+  Typed typed(q, rules());
+  TypoQuery query(typed.words, q.tie, q.minMatch);
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  auto* scorer = query.createWeight(context, 0)->createScorer(pool, reader->segments()[0]);
+  EXPECT_EQ(10, scorer->advanceWindow(10, 2000));
+  EXPECT_EQ(50, scorer->advanceWindow(50, 2000));
+  std::array<uint64_t, 16> words = {};
+  scorer->fillWindowBits(words, 51, 1000);
+  uint64_t mask = 1ULL << 50;
+  scorer->intersectCandidateBits({&mask, 1}, 0);
+  words = {};
+  scorer->fillWindowBits(words, 200, 450);
+  EXPECT_TRUE(std::ranges::all_of(words, [](uint64_t word) { return word == 0; }));
+}
+
+// With a count and without, with a filter, in one thread and several.
+TEST_F(TypoToleranceTest, topHits) {
+  indexFormsInPlaces();
+  int64_t passedOver[2] = {};
+  for (auto [text, minMatch] : {std::pair("summer winter", 0), {"sumer", 0}, {"summerwinter", 0}, {"winter garden summer", 0},
+                                {"winter garden summer", 1}, {"winter garden summer", 2}}) {
+    Oracle::Query q{.fields = {{.name = "title_w", .weight = 3}, {.name = "body_w"}}, .tie = rng() % 2 ? 0.0f : 0.3f,
+                    .minMatch = minMatch};
+    for (auto word : std::views::split(std::string_view(text), ' ')) {
+      q.places.push_back({std::string(std::string_view(word)), (int32_t)q.places.size()});
+    }
+    Typed typed(q, rules());
+    TypoQuery query(typed.words, q.tie, q.minMatch);
+    numbered.push_back(&query);
+    std::vector<std::pair<float, size_t>> all;  // by score, then document
+    MemPool pool;
+    Query::Context context(pool, *reader);
+    auto* weight = query.createWeight(context, Query::NEED_SCORES);
+    size_t base = 0;
+    for (auto& segment : reader->segments()) {
+      auto [found, scores] = matchesOf(*weight, segment);
+      checkFloors(*weight, segment, found, scores);
+      checkLimits(*weight, segment, found, scores);
+      if (HasFailure()) return;
+      for (size_t m = 0; m < found.size(); m++) {
+        size_t doc = base + (size_t)found[m];
+        if (!docs[doc].deleted) all.push_back({-scores[m], doc});
+      }
+      base += (size_t)segment.maxDoc();
+    }
+    std::ranges::sort(all);
+    std::string typo = std::format(R"({{"numbered_typo":{{"n":{}}}}})", numbered.size() - 1);
+    SearchOverridesGuard guard(TypoQuery::lookAheadForTests);
+    for (int i = 0; i < 72; i++) {
+      TypoQuery::lookAheadForTests = i / 36;
+      bool filtered = i % 2, parallel = i / 2 % 2;
+      int limit = std::array{1, 10, 100}[(size_t)i / 4 % 3], countLimit = std::array{0, 5, -1}[(size_t)i / 12 % 3];
+      SCOPED_TRACE(std::format("{} of {}: filtered {} parallel {} limit {} count {}", text, minMatch, filtered, parallel,
+                               limit, countLimit));
+      auto req = localReq(helper.getSearchEngine());
+      parseQueryRequest(std::format(
+          R"({{"query":{},"limit":{},"count_limit":{},"get_scores":true,"fields":["id"]}})",
+          filtered ? std::format(R"({{"boolean":{{"required":[{}],"filter":["cat_s:x"]}}}})", typo) : typo,
+          limit, countLimit), req->rawRequest(), req->mr);
+      std::optional<SkipStatsScope> stats;
+      if (!parallel) stats.emplace();
+      req->collection("main").execute(parallel);
+      ASSERT_OK(req);
+      if (stats) {
+        passedOver[filtered] += SkipStats::typoDocsPassedOver;
+      }
+      auto expected = all;
+      if (filtered) std::erase_if(expected, [](const auto& e) { return e.second % 3 != 0; });  // see indexDocs
+      if (countLimit == -1) {
+        EXPECT_EQ((int64_t)expected.size(), req->getMatchCount());
+      }
+      const auto& hits = *req->docList();
+      ASSERT_EQ(std::min(expected.size(), (size_t)limit), (size_t)hits.row_count);
+      if (hits.row_count == 0) continue;
+      auto ids = std::get<api::ColStr>(hits.columns.at("id").kind).v;
+      auto scores = std::get<api::ColFloat>(hits.columns.at("_score_").kind).v;
+      for (size_t h = 0; h < ids.size(); h++) {
+        ASSERT_EQ(std::to_string(expected[h].second), ids[h]) << h;
+        EXPECT_EQ(-expected[h].first, scores[h]) << h;
+      }
+    }
+  }
+  EXPECT_GT(passedOver[0], 0);
+  EXPECT_GT(passedOver[1], 0);
+  numbered.clear();
+}
+
+// Under other queries, which may ask for less than what is due next, and pass a
+// floor on: the first hits are those of all hits. Always looking ahead meets more
+// of these cases than it pays for.
+TEST_F(TypoToleranceTest, topHitsBesideOtherClauses) {
+  static constexpr std::string_view BESIDE_REQUIRED = R"({"boolean":{"required":[B],"optional":[A]}})";
+  static constexpr std::string_view FORMS[] = {
+    R"({"boolean":{"optional":[A,B]}})", R"({"boolean":{"optional":[B,A]}})", R"({"boolean":{"required":[A],"optional":[B]}})",
+    BESIDE_REQUIRED, R"({"boolean":{"required":[A,B]}})",
+    R"({"boolean":{"required":[A],"filter":[B]}})", R"({"boolean":{"required":[A],"prohibited":[B]}})",
+    R"({"dis_max":{"queries":[A,B]}})", R"({"dis_max":{"queries":[B,A],"tie":0.3}})"};
+  static constexpr std::string_view OTHERS[] = {
+    R"({"match":{"title_w":"garden"}})", R"({"match":{"body_w":"summer"}})", R"({"match":{"title_w":"other"}})", R"({"match":{"cat_s":"x"}})"};
+  indexFormsInPlaces();
+  SearchOverridesGuard guard(TypoQuery::lookAheadForTests);
+  int64_t passedOver = 0;
+  for (int i = 0; i < 60; i++) {
+    std::string_view text = std::array{"summer winter", "sumer", "summerwinter"}[(size_t)i % 3];
+    Oracle::Query q{.fields = {{.name = "title_w", .weight = 3}, {.name = "body_w"}}, .tie = 0.3f};
+    for (auto word : std::views::split(text, ' ')) q.places.push_back({std::string(std::string_view(word)), (int32_t)q.places.size()});
+    Typed typed(q, rules());
+    TypoQuery query(typed.words, q.tie, 0);
+    numbered.push_back(&query);
+    std::string json = std::format(R"({{"numbered_typo":{{"n":{}}}}})", numbered.size() - 1);
+    for (size_t depth = 1 + rng() % 3; depth > 0; depth--) {
+      std::string outer(FORMS[rng() % std::size(FORMS)]);
+      // Optional clauses under an optional one, beside a required one: whatever they
+      // are, the order in which their scores are added up depends on the limit.
+      if (outer == BESIDE_REQUIRED && json.starts_with(FORMS[0].substr(0, FORMS[0].find('A')))) continue;
+      outer.replace(outer.find('B'), 1, OTHERS[rng() % std::size(OTHERS)]);
+      json = outer.replace(outer.find('A'), 1, json);
+    }
+    auto ask = [&](int limit, bool counted, bool parallel) {
+      auto req = localReq(helper.getSearchEngine());
+      parseQueryRequest(std::format(R"({{"query":{},"limit":{},"count_limit":{},"get_scores":true,"fields":["id"]}})", json,
+                                    limit, counted ? -1 : 0), req->rawRequest(), req->mr);
+      req->collection("main").execute(parallel);
+      EXPECT_OK(req);
+      std::vector<std::pair<std::string, float>> out;
+      for (const auto* response : req->responses) {
+        const auto& hits = *(*response->proto.ops.find("q"))->docList();
+        if (hits.row_count == 0) continue;
+        auto ids = std::get<api::ColStr>(hits.columns.at("id").kind).v;
+        auto scores = std::get<api::ColFloat>(hits.columns.at("_score_").kind).v;
+        for (size_t h = 0; h < ids.size(); h++) out.emplace_back(ids[h], scores[h]);
+      }
+      return std::pair(out, counted ? req->getMatchCount() : -1);
+    };
+    TypoQuery::lookAheadForTests = false;
+    auto [all, count] = ask((int)docs.size(), true, false);
+    ASSERT_EQ((int64_t)all.size(), count);
+    for (int n = 0; n < 12; n++) {
+      TypoQuery::lookAheadForTests = n % 2;
+      size_t limit = std::array{1, 10, 100}[(size_t)n / 2 % 3];
+      bool counted = rng() % 4 == 0, parallel = n >= 6;
+      SCOPED_TRACE(std::format("{} in {}: look {} limit {} counted {} parallel {}", text, json, n % 2, limit, counted, parallel));
+      std::optional<SkipStatsScope> stats;
+      if (!parallel) stats.emplace();
+      auto [top, found] = ask((int)limit, counted, parallel);
+      if (stats) passedOver += SkipStats::typoDocsPassedOver;
+      EXPECT_EQ(counted ? count : -1, found);
+      ASSERT_EQ(std::min(all.size(), limit), top.size());
+      for (size_t h = 0; h < top.size(); h++) ASSERT_EQ(all[h], top[h]) << h;
+    }
+  }
+  EXPECT_GT(passedOver, 0);
+  numbered.clear();
 }
 
 // Beside many rare words under a word that leads or is everywhere: they are

@@ -500,8 +500,8 @@ TEST_F(TermScorerDomainTest, ScoreBlockBulkSwitchesToArrayAfterFullTermFill) {
   ScoreBlockBulkScorer bulk(scorers.pool, scorer, maxDoc);
   ScoreWindow window;
   int32_t next = bulk.scoreNextWindow(window, nullptr, 0, split, noFloor);
-  ASSERT_EQ(capacity, window.size);
-  int32_t last = window.docs[capacity - 1];
+  ASSERT_EQ(Postings::DOCS_BLOCK_SIZE, window.size);  // the first one is small
+  int32_t last = window.docs[(size_t)window.size - 1];
   EXPECT_EQ(last, scorer->docId());
   ASSERT_EQ(last + 1, next);
   EXPECT_EQ(next, window.max);

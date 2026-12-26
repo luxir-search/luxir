@@ -79,11 +79,9 @@ protected:
       return docid = PostingsReader::END;
     }
     int32_t found = findInWindow(target);
-    if (found == PostingsReader::END
-        && target >= windowStart && target < windowEnd) {
-      // The consumer can only hold a doc from a filled window, and every
-      // fill leaves nextWindowTarget valid.
-      target = nextWindowTarget;
+    if (found == PostingsReader::END && target >= windowStart) {
+      // Every fill leaves nextWindowTarget valid, and no match before it.
+      target = std::max(target, nextWindowTarget);
     }
     while (found == PostingsReader::END) {
       if (target >= end) {

@@ -510,10 +510,12 @@ struct SkipStats {
   static inline int64_t typoTermsExamined = 0;
   // Documents scored by each reading of typed words that all have to match.
   static inline std::array<int64_t, 3> typoDocsByReading{};
+  static inline int64_t typoDocsPassedOver{};
 
   static void reset() {
     typoTermsExamined = 0;
     typoDocsByReading = {};
+    typoDocsPassedOver = 0;
     rowOperationRows = rowOperationLeafPlans = 0;
     docBlocksDecoded = 0;
     catalogVisits = 0;

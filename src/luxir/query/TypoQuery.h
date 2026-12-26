@@ -26,6 +26,9 @@ class TypoQuery final : public Query {
   int32_t minMatch;
 
 public:
+  // Look for windows to pass over whatever that costs.
+  static inline bool lookAheadForTests = false;
+
   class Scorer : public Query::Scorer {
   public:
     // How the current document's words were read, if all of them have to match.
