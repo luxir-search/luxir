@@ -1972,6 +1972,87 @@ public:
   }
 }; // ConjuctionScorer
 
+// Keep the normal required intersection. Capture the independent siblings'
+// scores while they rest on each survivor, then price the deferred clause
+// against the whole batch, in the original addition order.
+class BooleanQuery::CandidateConjunctionScorer final : public Query::Scorer {
+  static constexpr size_t CAPACITY = DocsEnumMeta::L1_DOCS;
+  static constexpr int32_t END = PostingsReader::END;
+  ConjunctionScorer& body;
+  std::span<Query::Scorer*> after;
+  std::span<Query::Scorer*> before;
+  Query::Scorer& deferred;
+  std::span<int32_t> docs;
+  std::span<int32_t> pricedDocs;
+  std::span<float> prices;
+  std::span<float> trailing;
+  size_t at = 0, size = 0;
+  int32_t current = -1;
+  float floor = 0.0f;
+  double othersMax = 0.0;
+
+  void refill(int32_t target) {
+    size = at = 0;
+    ReadRequestPoll poll;
+    for (int32_t doc = body.advance(target); doc != END;) {
+      poll();
+      docs[size] = pricedDocs[size] = doc;
+      float score = 0.0f;
+      for (auto* scorer : before) score += scorer->score();
+      prices[size] = score;
+      for (size_t i = 0; i < after.size(); ++i) trailing[size * after.size() + i] = after[i]->score();
+      if (++size == CAPACITY) break;
+      doc = body.next();
+    }
+    if (size == 0) return;
+    auto kept = (size_t)deferred.applyToCandidates(pricedDocs.data(), prices.data(), (int32_t)size, true);
+    size_t original = 0;
+    for (size_t i = 0; i < kept; ++i) {
+      while (docs[original] != pricedDocs[i]) ++original;
+      for (size_t j = 0; j < after.size(); ++j) prices[i] += trailing[original * after.size() + j];
+      docs[i] = pricedDocs[i];
+    }
+    size = kept;
+  }
+
+public:
+  // Wide conjunctions benefit more from their scored-window bounds than
+  // speculative pricing over many successive candidate batches.
+  static bool admits(int64_t leadCost) { return leadCost <= 8 * (int64_t)CAPACITY; }
+
+  CandidateConjunctionScorer(MemPool& pool, ConjunctionScorer& body,
+      std::span<Query::Scorer*> scoring, size_t index)
+      : body(body), after(scoring.subspan(index + 1)), before(scoring.first(index)), deferred(*scoring[index]),
+        docs(pool.make_span<int32_t>(CAPACITY)), pricedDocs(pool.make_span<int32_t>(CAPACITY)),
+        prices(pool.make_span<float>(CAPACITY)), trailing(pool.make_span<float>(CAPACITY * after.size())) {
+    for (size_t i = 0; i < scoring.size(); ++i) {
+      if (i != index) othersMax += std::max(0.0f, scoring[i]->getMaxScoreForSetup(END));
+    }
+  }
+
+  int32_t docId() override { return current; }
+  int32_t next() override { return current == END ? END : advance(current + 1); }
+  int32_t advance(int32_t target) override {
+    if (current >= target) return current;
+    at = (size_t)(screaming::gallopLowerBound(docs.data() + at, docs.data() + size, target) - docs.data());
+    while (at == size) {
+      if (body.docId() == END) return current = END;
+      refill(std::max(target, body.docId() + 1));
+    }
+    return current = docs[at];
+  }
+  float score() override { return prices[at]; }
+
+  void setMinCompetitiveScore(float minScore) override {
+    if (minScore <= floor) return;
+    floor = minScore;
+    body.setMinCompetitiveScore(minScore);
+    if (before.empty() && after.empty()) return;  // the body forwarded the exact floor
+    const float child = clauseFloor(floor, othersMax, before.size() + after.size() + 1);
+    if (child > 0.0f) deferred.setMinCompetitiveScore(child);
+  }
+};
+
 struct BooleanQuery::PostingsCandidateBatch {
   int32_t size;
   int32_t nextDoc;
@@ -8455,6 +8536,7 @@ class BooleanQuery::Weight final : public Query::Weight {
     std::span<Query::Scorer*> scoring;
     bool unsatisfiable;
     int64_t cost;
+    size_t deferred = SIZE_MAX;
   };
 
   // Conjunction work a produced clause can spare, in point emissions (see
@@ -8554,6 +8636,8 @@ class BooleanQuery::Weight final : public Query::Weight {
       : targetPool.make_arr<Query::Scorer*>(scoringCapacity);
     size_t allCount = 0;
     size_t scoringCount = 0;
+    size_t deferred = SIZE_MAX;
+    bool multipleDeferred = false;
     for (auto& e : entries) {
       auto* scorer = e.plan->build(targetPool);
       if (scorer == nullptr) return {{}, {}, {}, {}, true, 0};
@@ -8563,12 +8647,19 @@ class BooleanQuery::Weight final : public Query::Weight {
       twoPhase[allCount] = e.plan->shape().reportedTwoPhase
           == Query::ReportedTwoPhase::YES;
       costs[allCount++] = e.cost;
-      if (e.scoring) scoring[scoringCount++] = scorer;
+      if (e.scoring) {
+        if (e.plan->shape().scoresVisitedCandidates) {
+          multipleDeferred |= deferred != SIZE_MAX;
+          deferred = scoringCount;
+        }
+        scoring[scoringCount++] = scorer;
+      }
     }
 
     return {std::span<Query::Scorer*>(all, allCount),
             std::span<int64_t>(costs, allCount), twoPhase.first(allCount),
-            std::span<Query::Scorer*>(scoring, scoringCount), false, leadCost};
+            std::span<Query::Scorer*>(scoring, scoringCount), false, leadCost,
+            multipleDeferred ? SIZE_MAX : deferred};
   }
 
   // The required clauses as one scorer. A lone scoring clause (one
@@ -8582,9 +8673,11 @@ class BooleanQuery::Weight final : public Query::Weight {
       return req.all[0];
     }
     twoPhase = false;
-    return targetPool.make<BooleanQuery::ConjunctionScorer>(
+    auto* body = targetPool.make<BooleanQuery::ConjunctionScorer>(
         targetPool, req.all, req.costs, req.twoPhase, req.scoring,
         allowsPruning, enableTwoPhase);
+    if (req.deferred == SIZE_MAX || !CandidateConjunctionScorer::admits(req.cost)) return body;
+    return targetPool.make<CandidateConjunctionScorer>(targetPool, *body, req.scoring, req.deferred);
   }
 
   // What a nested conjunction emits, which places it: the conjunction yield
@@ -8696,7 +8789,7 @@ class BooleanQuery::Weight final : public Query::Weight {
       twoPhase[j++] = req.twoPhase[i];
     }
     if (j < size) place();
-    return {all, costs, twoPhase, req.scoring, false, req.cost};
+    return {all, costs, twoPhase, req.scoring, false, req.cost, req.deferred};
   }
 
   static Query::Scorer* makeDisjunctionScorer(
@@ -11446,6 +11539,17 @@ class BooleanQuery::Weight final : public Query::Weight {
           enclosingFilterSuppliers, bulkContext);
       switch (planning.status) {
         case ConjunctionPlanStatus::READY: {
+          // The pull conjunction can collect exact survivors before asking
+          // a candidate-priced child for any scores. The scored-window lead
+          // drive would price before the remaining required clauses match.
+          if (needsScores && use == BulkUse::SCORED_WINDOWS &&
+              CandidateConjunctionScorer::admits(planning.plan.leadCost) &&
+              std::ranges::any_of(planning.plan.entries, [](const auto& e) { return e.scoring && e.shape.scoresVisitedCandidates; }) &&
+              std::ranges::count_if(planning.plan.entries, &PlannedEntry::scoring) <= 2) {
+            // Two addends also preserve the native window's score bits when
+            // its cost order would differ from pull.
+            return noBulkPlan();
+          }
           bool acceptsWindowFilter = planning.plan.candidateFilters.empty();
           for (const PlannedEntry& entry : planning.plan.entries) {
             acceptsWindowFilter &=

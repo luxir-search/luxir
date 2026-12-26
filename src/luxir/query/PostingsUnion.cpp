@@ -82,16 +82,16 @@ struct PositionalUnion::Cursor {
   }
 };
 
-PositionalUnion::PositionalUnion(ExpansionStates states, std::span<const int32_t> remaining,
+PositionalUnion::PositionalUnion(ExpansionStates states, int32_t maxDoc, std::span<const int32_t> remaining,
                                  Route route, size_t bufferBytes, std::pmr::memory_resource* memory)
-    : states(states), remaining(remaining), limit(bufferBytes),
-      route(route == Route::AUTO ? (states.size() <= 8 ? Route::CURSORS : Route::MASKED) : route),
+    : states(states), remaining(remaining), maxDoc(maxDoc), limit(bufferBytes),
+      route(route == Route::AUTO ? (states.size() <= cursorTermLimit ? Route::CURSORS : Route::MASKED) : route),
       buckets(memory), row(memory) {}
 
-PositionalUnion::PositionalUnion(ExpansionStates states, int32_t from, int32_t past,
+PositionalUnion::PositionalUnion(ExpansionStates states, int32_t maxDoc, int32_t from, int32_t past,
                                  std::pmr::memory_resource* memory)
-    : PositionalUnion(states, {}, Route::MASKED, defaultBufferBytes, memory) {
-  assert(0 <= from && from < past);
+    : PositionalUnion(states, maxDoc, {}, Route::MASKED, defaultBufferBytes, memory) {
+  assert(0 <= from && from < past && past <= maxDoc);
   denseStart = from;
   denseEnd = past;
 }
@@ -119,7 +119,7 @@ size_t PositionalUnion::estimateStripe() const {
   // Use an average over document IDs, including those outside the mask.
   // Allow for bucket capacity and the temporary overlap when a bucket grows.
   size_t left = maskSize() - maskIndex;
-  double room = (double)(limit / (3 * sizeof(Hit))) * ((double)at(maskSize() - 1) + 1);
+  double room = (double)stripePositionBudget(limit) * maxDoc;
   return positions * (double)left <= room ? left : std::max<size_t>(1, (size_t)(room / positions));
 }
 

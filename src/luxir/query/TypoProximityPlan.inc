@@ -27,7 +27,6 @@ struct ProximityPlan {
     std::span<const TypedLayout::Word> geometry;
   };
 
-  google::protobuf::Arena& arena;
   const IndexReader& reader;
   WordRowsSearch& wordRows;
   RequestMemTracker& memory;

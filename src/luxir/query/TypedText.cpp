@@ -109,7 +109,6 @@ class Reader {
   std::vector<std::span<const std::string_view>> protection;
   std::vector<TypedWords::Place> places;
   std::vector<Word> words;
-  int32_t caretPlace = -1;
 
   std::string_view keep(std::string_view text) { return api::build::arenaStr(arena, text); }
 
@@ -219,10 +218,7 @@ class Reader {
         token.first = unit.first + placesBefore(token.start);
         token.places = unit.first + placesBefore(token.end) - token.first;
         // A different analyzer may have a later token at the caret.
-        if (token.unfinished) {
-          token.unfinished = atCaret < token.first + token.places;
-          if (token.unfinished) caretPlace = atCaret;
-        }
+        if (token.unfinished) token.unfinished = atCaret < token.first + token.places;
         if (!group.hyphens) asTyped[(size_t)(token.first - unit.first)] = true;
         if (before && before->first + before->places == token.first) {
           auto between = text.substr((size_t)before->end, (size_t)(token.start - before->end));
@@ -266,7 +262,6 @@ class Reader {
       auto term = PackedTerm::fitTerm(group.longTerms, value, scratch);
       if (!term) continue;
       bool unfinished = atCaret >= unit.first && group.prefixValue && !value.empty() && value == *term;
-      if (unfinished) caretPlace = atCaret;
       words.push_back({.form = keep(*term), .group = group.id, .first = unit.first, .places = unit.places,
                        .kind = Kind::VALUE, .unfinished = unfinished});
       if constexpr (Capture) geometry->words.emplace_back();
@@ -382,7 +377,7 @@ public:
       }
     }
     return {{.places = keep(places), .fields = keep(fields), .words = keep(words),
-             .groupCorrections = keep(groupCorrections)}, keep(results), layout, caretPlace};
+             .groupCorrections = keep(groupCorrections)}, keep(results), layout};
   }
 
 private:

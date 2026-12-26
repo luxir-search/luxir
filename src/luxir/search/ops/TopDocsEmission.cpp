@@ -481,7 +481,6 @@ bool TopDocsReq::endStep(CalcBase& calc) {
         && !enoughWithoutSelections(domains));
     reason = empty ? "none with selections" : "too few without selections";
   }
-  if (step->step == step->withoutCaretFrom) step->caretOmitted = !fewerThan(calc, 1);
   if (stepRun && !stepRun->pieces.empty()) {
     auto& piece = stepRun->pieces.front();
     piece.wire.kind = "step";

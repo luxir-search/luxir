@@ -42,9 +42,17 @@ class ProximityPrices : public Prices {
     int32_t edge;
   };
   struct Probe {
+    float coarse = std::numeric_limits<float>::infinity();
     bool considered = false;
     bool readPositions = false;
     bool singleton = false;
+    bool saved = false;
+
+    bool cuts(float bound, float floor) {
+      if (!(bound < floor)) return false;
+      saved |= bound >= coarse;
+      return true;
+    }
   };
   struct Original {
     std::span<const int32_t> path;
@@ -115,7 +123,10 @@ class ProximityPrices : public Prices {
   std::vector<ClosenessState, MemPool::allocator<ClosenessState>>& kernel;
   std::vector<float, MemPool::allocator<float>>& leads;
   std::span<const int32_t> batchDocs;
+  std::span<const int32_t> parentCandidates;
+  std::vector<float, MemPool::allocator<float>>& candidateScores;
   float batchFloor = 0.0f;
+  std::span<const int32_t> pathMask;
   std::span<ReadingPath> readingPaths;
   std::span<int32_t> batchEnds;
   bool fixedPath = false;
@@ -407,60 +418,84 @@ class ProximityPrices : public Prices {
     return false;
   }
 
-  std::span<const int32_t> neighborMask(const ClosenessLabel& label, size_t field) {
-    // Every path through this edge has a same-run neighbor on at least one
-    // side, or we use the ordinary batch mask. Include all of that side's
-    // alternative postings, since pricing may choose a different path later.
-    int32_t first = -1, past = -1;
-    for (size_t e = 0; e < edges.size() && first < 0; ++e) {
-      const auto& edge = edges[e];
-      for (size_t r = edge.begin; r < edge.end && first < 0; ++r) {
-        for (size_t t = rows[r].begin; t < rows[r].end; ++t) {
-          if (&labels[t]->label == &label) {
-            first = (int32_t)e;
-            past = edge.first + edge.places;
-            break;
-          }
-        }
+  // Every path that can receive a positional bonus covers every typed place.
+  // A place covered by finite term lists can anchor that path even if it is
+  // far from the begun word, or occurs in another field. A split's first
+  // half is sufficient for this superset.
+  std::span<const int32_t> sparsePathMask(int64_t candidateBudget) {
+    if (!pathMask.empty()) return pathMask.size() <= (size_t)candidateBudget ? pathMask : std::span<const int32_t>{};
+    if (paths.places() < 2 || candidateBudget <= 0) return {};
+    auto ceiling = candidateBudget + 1;
+    std::vector<int64_t> costs(paths.places());
+    auto anchor = [](const TypoWeight::Alternative& alternative) {
+      if (alternative.phrase || alternative.kind() == TypoWeight::Kind::BEGUN_SPLIT) return alternative.halves[0];
+      return alternative.completion ? nullptr : alternative.info;
+    };
+    auto visit = [&](const Edge& edge, auto&& term) {
+      for (size_t r = edge.begin; r < edge.end; ++r) {
+        for (size_t t = rows[r].begin; t < rows[r].end; ++t) term(anchor(*terms[t].alternative));
+      }
+    };
+    ReadRequestPoll poll;
+    for (const auto& edge : edges) {
+      poll();
+      int64_t count = 0;
+      visit(edge, [&](const CachedTermInfo* info) {
+        if (!info) count = ceiling;
+        else count = std::min(ceiling, count + info->docFreq(segment.ord));
+      });
+      for (int32_t place = edge.first; place < edge.first + edge.places; ++place) {
+        auto& cost = costs[(size_t)place];
+        cost = std::min(ceiling, cost + count);
       }
     }
-    assert(first >= 0);
-    const auto here = (size_t)first;
-    int32_t run = plan.edges[here].geometry[field].run;
-    if (run < 0) return {};
-    std::vector<const TermsEnum::PostingsState*> left, right;
-    auto neighbors = [&](bool before, auto& postings) -> int64_t {
-      int64_t docs = 0;
-      for (size_t n = 0; n < edges.size(); ++n) {
-        const auto& edge = edges[n];
-        if (before ? edge.first + edge.places != edges[here].first : edge.first != past) continue;
-        if (plan.edges[n].geometry[field].run != run) return INT64_MAX;
-        for (size_t r = edge.begin; r < edge.end; ++r) {
-          if (rows[r].field != (int32_t)field) continue;
-          for (size_t t = rows[r].begin; t < rows[r].end; ++t) {
-            const auto& a = *terms[t].alternative;
-            if (a.completion) return INT64_MAX;
-            const auto* info = a.phrase ? a.halves[0] : a.info;
-            const auto* state = info->docsState((size_t)segment.ord);
-            if (state) {
-              docs += info->docFreq(segment.ord);
-              postings.push_back(state);
-            }
-          }
+    auto at = std::ranges::min_element(costs);
+    if (*at == ceiling || *at == 0) return {};
+    auto place = (int32_t)(at - costs.begin());
+    std::vector<const TermsEnum::PostingsState*> postings;
+    auto collect = [&](int32_t place) {
+      postings.clear();
+      bool finite = true;
+      for (const auto& edge : edges) {
+        poll();
+        if (edge.first > place || edge.first + edge.places <= place) continue;
+        visit(edge, [&](const CachedTermInfo* info) {
+          if (!info) finite = false;
+          else if (const auto* state = info->docsState((size_t)segment.ord)) postings.push_back(state);
+        });
+      }
+      return finite;
+    };
+    if (!collect(place)) return {};
+    auto docs = gatherPositionMask(postings);
+
+    // The other places can reject most of this set. Probe only these
+    // candidates, using postings that are independent of the text cursors.
+    auto retained = pool.make_span<uint8_t>(docs.size());
+    for (int32_t other = 0; other < (int32_t)costs.size() && !docs.empty(); ++other) {
+      if (other == place || !collect(other) || postings.size() > docs.size()) continue;
+      auto hits = retained.first(docs.size());
+      std::ranges::fill(hits, 0);
+      for (const auto* state : postings) {
+        DocsOnlyEnum term(*state);
+        for (size_t i = 0; i < docs.size();) {
+          poll();
+          if (hits[i]) { ++i; continue; }
+          auto doc = term.advance(docs[i]);
+          i = (size_t)(screaming::gallopLowerBound(docs.data() + i, docs.data() + docs.size(), doc) - docs.data());
+          if (i < docs.size() && docs[i] == doc) hits[i++] = 1;
         }
       }
-      return postings.empty() ? INT64_MAX : docs;
-    };
-    auto before = neighbors(true, left);
-    auto after = neighbors(false, right);
-    auto estimate = std::min(before, after);
-    if (estimate == INT64_MAX) return {};
-    // A common neighbor can be much broader than the opportunities left by
-    // the other places or the caller's filter. Use the actual batches when
-    // reading ahead would mostly decode rows the scorer never asks for.
-    auto opportunities = weight.demandFor(segment, demand, edges[here].first, past);
-    if (estimate / 8 > opportunities.candidates) return {};
-    const auto& postings = before <= after ? left : right;
+      size_t kept = 0;
+      for (size_t i = 0; i < docs.size(); ++i) {
+        if (hits[i]) docs[kept++] = docs[i];
+      }
+      docs = docs.first(kept);
+    }
+    return pathMask = docs;
+  }
+
+  std::span<int32_t> gatherPositionMask(std::span<const TermsEnum::PostingsState* const> postings) {
     ReadRequestPoll check;
     MemPool scratch(pool.upstream_resource());
     auto bits = scratch.make_span_zeroed<uint64_t>(((size_t)segment.maxDoc() + 63) / 64);
@@ -472,19 +507,10 @@ class ProximityPrices : public Prices {
     for (uint64_t word : bits) count += std::popcount(word);
     auto mask = pool.make_span<int32_t>(count);
     size_t at = 0;
-    auto norm = joint ? std::optional<NormsReader::Iterator>(joint->norms) : std::nullopt;
     for (size_t word = 0; word < bits.size(); ++word) {
       check();
       for (uint64_t hit = bits[word]; hit; hit &= hit - 1) {
         int32_t doc = (int32_t)(word * 64 + std::countr_zero(hit));
-        if (norm && norm->advance(doc) == doc) {
-          auto code = norm->value();
-          const auto& total = joint->region[1];
-          if (total.past != -1 && total.byNorm[code] < batchFloor) continue;
-          const auto& ahead = joint->aheadWindows;
-          if (doc >= ahead.base && doc < ahead.end && joint->aheadFloor <= batchFloor
-              && joint->ahead[ahead.of(doc)][code] < batchFloor) continue;
-        }
         mask[at++] = doc;
       }
     }
@@ -517,10 +543,11 @@ class ProximityPrices : public Prices {
     const auto& info = weight.getField((int32_t)f);
     const auto& record = *info.segInfos.at(segment.ord);
     const auto& planned = plan.fields[f];
-    field.source = postingClosenessSource(plan.arena, pool, plan.reader, segment, record, planned.ends,
+    field.source = postingClosenessSource(pool, plan.reader, segment, record, planned.ends,
                                           planned.begun, planned.hasBegun, planned.frequent, demand.candidates,
                                           plan.wordRows, planned.hasBegun ? positionPostings(f) : 0, plan.memory,
-                                          [this, f](const auto& label) { return neighborMask(label, f); });
+                                          [this](int64_t budget) { return sparsePathMask(budget); });
+    if (!parentCandidates.empty()) field.source->candidateBatch(parentCandidates);
     field.source->batch(batchDocs, batchFloor > 0.0f);
     if (record.norms()) {
 #ifndef NDEBUG
@@ -640,8 +667,12 @@ class ProximityPrices : public Prices {
       if (priced.empty()) continue;
       bool frequent = planned.frequent && !planned.frequent->words.empty();
       auto keep = [&](float upper) {
-        return !std::isfinite(upper)
-            || (upper > best && fromExactText(text, mixed, lanes[lane].factor, upper) >= floor);
+        if (!std::isfinite(upper)) return true;
+        if (upper <= best) return false;
+        float bound = fromExactText(text, mixed, lanes[lane].factor, upper);
+        if (bound >= floor) return true;
+        probe.saved |= bound >= probe.coarse;
+        return false;
       };
       if (!keep(fieldLimit(field, {}, frequent))) continue;
       field.source->row(doc);
@@ -717,7 +748,7 @@ class ProximityPrices : public Prices {
     const auto& run = weight.getQuery().getLayout()->runs[(size_t)typed.run];
     const auto& shares = field.shares.single;
     float upper = closeness::total(plan.weight, field.factor, times(literal ? shares.whole : shares.start, u));
-    if (fromExactText(text, 0.0f, lanes[0].factor, upper) < floor) return 0.0f;
+    if (probe.cuts(fromExactText(text, 0.0f, lanes[0].factor, upper), floor)) return 0.0f;
     field.source->row(doc);
     auto values = field.source->intervals();
     if (values.empty()) return 0.0f;
@@ -739,7 +770,7 @@ class ProximityPrices : public Prices {
       // If the literal supplies that much or the remaining bonus cannot
       // meet floor, there is no need to open the completion's position walk.
       float longer = closeness::total(plan.weight, field.factor, times(shares.start, u));
-      if (exact >= longer || fromExactText(text, 0.0f, lanes[0].factor, longer) < floor) return exact;
+      if (exact >= longer || probe.cuts(fromExactText(text, 0.0f, lanes[0].factor, longer), floor)) return exact;
     }
     return {};
   }
@@ -752,7 +783,7 @@ class ProximityPrices : public Prices {
     }
     float f = lanes[lane].factor;
     if (floor > 0.0f && closedLimit(text) != std::numeric_limits<float>::infinity()
-        && closedLimit(fromExactText(text, mixed, f, 0.0f)) < floor) return;
+        && probe.cuts(closedLimit(fromExactText(text, mixed, f, 0.0f)), floor)) return;
     probe.considered = true;
     auto single = singleField >= 0 ? singleBonus(doc, at, text, floor, probe) : std::optional<float>{};
     float b = single ? *single : bonus(path, lane, doc, at, text, mixed, floor, probe);
@@ -863,8 +894,9 @@ class ProximityPrices : public Prices {
     }
   }
 
-  bool boundBatch(size_t size, float floor) {
-    bool bounded = !batchEnds.empty() && floor > 0.0f;
+  template<bool DocFloors>
+  bool boundBatch(size_t size, float floor, const float* floors, size_t& saved) {
+    bool bounded = !batchEnds.empty() && (DocFloors || floor > 0.0f);
     beforeFacts = {};
     if (bounded) {
       if (!fields[0].source) openField(0);
@@ -912,8 +944,12 @@ class ProximityPrices : public Prices {
       if (SkipStats::enabled) {
         for (size_t i = 0; i < size; ++i) if (texts[i] != NO_MATCH) beforeFacts.set(i);
       }
-      TypedScoreBatch::cut(texts.data(), coef.data(), size, floor, plan.weight, fields[0].factor,
-                           lanes[lane].factor, path.joined);
+      auto cut = [&](auto minimum) {
+        return TypedScoreBatch::cut(texts.data(), coef.data(), size, minimum, floor, plan.weight, fields[0].factor,
+                                    lanes[lane].factor, path.joined);
+      };
+      if constexpr (DocFloors) saved = std::max(saved, cut(floors));
+      else cut(floor);
     }
     return bounded;
   }
@@ -931,7 +967,7 @@ public:
         slots(*pool.make_vec<ClosenessSlot>()), occurrences(*pool.make_vec<ClosenessSource::Places*>()),
         priced(*pool.make_vec<PricedClosenessLabel>()), slotBounds(*pool.make_vec<SlotBound>()),
         singleKinds(*pool.make_vec<ClosenessPlace::Kind>()), kernel(*pool.make_vec<ClosenessState>()),
-        leads(*pool.make_vec<float>()) {
+        leads(*pool.make_vec<float>()), candidateScores(*pool.make_vec<float>()) {
     std::vector<uint8_t> present(fields.size());
     for (size_t e = 0; e < edges.size(); ++e) {
       const auto& edge = edges[e];
@@ -1113,12 +1149,25 @@ public:
     return used;
   }
 
-  void score(const int32_t* docs, int32_t n, float* scores, const Limits& limits, float floor,
-             uint8_t* omitted = nullptr, bool known = false, Reading* readings = nullptr) {
+  void candidateBatch(std::span<const int32_t> docs) {
+    parentCandidates = docs;
+    for (Field& field : fields) if (field.source) field.source->candidateBatch(docs);
+  }
+
+  std::span<float> candidatePriceBuffer(size_t size) {
+    candidateScores.resize(size);
+    return candidateScores;
+  }
+
+  template<bool DocFloors = false>
+  size_t score(const int32_t* docs, int32_t n, float* scores, const Limits& limits, float floor,
+               uint8_t* omitted = nullptr, bool known = false, Reading* readings = nullptr,
+               const float* floors = nullptr) {
     assert(n > 0 && n <= BATCH);
     if (paths.omissions > 0 && tie == 0.0f && known && omitted
         && std::ranges::all_of(std::span(omitted, (size_t)n), [](uint8_t lacks) { return lacks > 0; })) {
-      return Prices::score(docs, n, scores, limits, NO_MATCH, omitted, known, readings);
+      Prices::score(docs, n, scores, limits, NO_MATCH, omitted, known, readings);
+      return 0;
     }
     if (SkipStats::enabled) SkipStats::typoDocsScored += n;
     pollReadRequest();
@@ -1130,7 +1179,9 @@ public:
     }
     if (fixedPath) priceText<false>(docs, size);
     else priceText<true>(docs, size);
-    bool tableBound = !readingPaths.empty() && boundBatch(size, floor);
+    size_t savedByBatch = 0;
+    bool tableBound = !readingPaths.empty() && boundBatch<DocFloors>(size, floor, floors, savedByBatch);
+    size_t savedByPath = 0;
     std::span<const Floats> missing;
     if (!paths.all()) scoreEnough(scores, size);
     else {
@@ -1138,11 +1189,20 @@ public:
       if (paths.omissions > 0) missing = follow(states, size, [this](const Edge& edge) { return bestPart(edge); });
     }
     for (size_t i = 0; i < size; ++i) {
+      float minimum = DocFloors ? floors[i] : floor;
+      if constexpr (DocFloors) {
+        if (minimum == std::numeric_limits<float>::infinity()) {
+          scores[i] = NO_MATCH;
+          ++savedByPath;
+          continue;
+        }
+      }
       if (paths.omissions > 0 && known && omitted && omitted[i] > 0) {
         scores[i] = times(OMISSION_FACTORS[omitted[i]], missing[omitted[i]][i]);
         continue;
       }
       Probe probe;
+      if constexpr (DocFloors) probe.coarse = floor;
       bool completePath = false;
       for (size_t l = 0; l < lanes.size(); ++l) {
         auto prices = std::span(edgePrices).subspan(l * edges.size(), edges.size());
@@ -1153,7 +1213,7 @@ public:
         if (text == NO_MATCH) continue;
         completePath = true;
         auto path = replay ? std::span<const int32_t>(chosen) : straight->straight;
-        finishPath(path, l, text, docs[i], i, scores[i], floor, probe, readings ? &readings[i] : nullptr);
+        finishPath(path, l, text, docs[i], i, scores[i], minimum, probe, readings ? &readings[i] : nullptr);
         if (!replay || lanes[l].reading != Reading::TYPED) continue;
         for (const auto& original : originals) {
           if (std::ranges::equal(original.path, chosen)) continue;
@@ -1163,10 +1223,11 @@ public:
           if (!literal) continue;
           float literalText = 0.0f;
           for (int32_t e : original.path) literalText = roundedClauseScore(literalText + prices[(size_t)e].text[i]);
-          finishPath(original.path, l, literalText, docs[i], i, scores[i], floor, probe, readings ? &readings[i] : nullptr);
+          finishPath(original.path, l, literalText, docs[i], i, scores[i], minimum, probe, readings ? &readings[i] : nullptr);
         }
       }
       if (SkipStats::enabled && tableBound && !completePath && beforeFacts.test(i)) ++SkipStats::proximityFactCuts;
+      if constexpr (DocFloors) savedByPath += probe.saved;
       if (SkipStats::enabled && completePath) {
         if (probe.readPositions) ++SkipStats::proximityPositionDocs;
         else if (probe.singleton) ++SkipStats::proximitySingletonProofs;
@@ -1182,5 +1243,6 @@ public:
         omitted[i] = 0;
       }
     }
+    return std::max(savedByBatch, savedByPath);
   }
 };

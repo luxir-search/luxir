@@ -283,12 +283,12 @@ TEST(WordRowsTest, positionsAgreeWithPostings) {
       for (int32_t doc = 0; doc < segment.maxDoc(); ++doc) {
         if ((!live || live->get(doc)) && random() % 3 != 0) mask.push_back(doc);
       }
-      PositionalUnion direct(admitted.view(), mask, PositionalUnion::Route::CURSORS);
-      PositionalUnion masked(admitted.view(), mask, PositionalUnion::Route::MASKED);
-      PositionalUnion range(admitted.view(), 2, segment.maxDoc() - 1, std::pmr::get_default_resource());
+      PositionalUnion direct(admitted.view(), segment.maxDoc(), mask, PositionalUnion::Route::CURSORS);
+      PositionalUnion masked(admitted.view(), segment.maxDoc(), mask, PositionalUnion::Route::MASKED);
+      PositionalUnion range(admitted.view(), segment.maxDoc(), 2, segment.maxDoc() - 1, std::pmr::get_default_resource());
       // Small allowance forces a rewalk, including individual rows that
       // cannot be staged in even one bucket.
-      PositionalUnion striped(admitted.view(), mask, PositionalUnion::Route::MASKED, 600);
+      PositionalUnion striped(admitted.view(), segment.maxDoc(), mask, PositionalUnion::Route::MASKED, 600);
       std::vector<WordOccurrence> decoded, matching;
       for (int32_t doc = 0; doc < segment.maxDoc(); ++doc) {
         auto& wanted = expected[(size_t)doc];
@@ -349,8 +349,8 @@ TEST(WordRowsTest, maskedStripeRecoversAfterAnOversizeRow) {
   while (dictionary.nextTerm()) states.push_back(dictionary.postingsState());
 
   constexpr auto route = PositionalUnion::Route::MASKED;
-  PositionalUnion afterHuge(states.view(), mask, route, 1400);
-  PositionalUnion fresh(states.view(), std::span(mask).subspan(1), route, 1400);
+  PositionalUnion afterHuge(states.view(), (int32_t)docs.size(), mask, route, 1400);
+  PositionalUnion fresh(states.view(), (int32_t)docs.size(), std::span(mask).subspan(1), route, 1400);
   ASSERT_EQ(1500u, afterHuge.read(0).size());
   for (int32_t doc : std::span(mask).subspan(1)) {
     auto expected = fresh.read(doc);

@@ -47,8 +47,6 @@ struct TypedWords {
   struct Place {
     Link next = Link::SPACE;
     bool needed : 1 = false;  // must match even in a query that allows places to be missing
-    enum class Caret : uint8_t { NONE, OPTIONAL, REQUIRED };
-    Caret caret : 2 = Caret::NONE;  // OPTIONAL becomes omissible if the list stays empty
 
     bool operator==(const Place&) const = default;
   };

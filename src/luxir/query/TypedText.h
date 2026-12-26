@@ -48,7 +48,6 @@ struct TypedText {
   TypedWords words;  // with the rules that are usual
   std::span<const Result> units;
   const TypedLayout* layout = nullptr;
-  int32_t caretPlace = -1;  // place at the caret, if an unfinished word covers it
 };
 
 struct FieldTypoPolicy {

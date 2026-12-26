@@ -18,10 +18,6 @@ Query* TypoSteps::build(ParseContext& context, const StepSlot& steps, std::strin
   return steps.build(context, type, "all words with any correction", [&](ListStep* list) -> StepSlot::Form {
     TypoSteps queries(context, relax, list, list ? list->step : 1);
     Query* query = make(queries);
-    if (list && !queries.goesOn && queries.mayOmitCaret && list->withoutCaretFrom < 0) {
-      list->withoutCaretFrom = list->step + 1;
-      return {query, 1};
-    }
     return {query, queries.goesOn ? relax.below : 0};
   });
 }
@@ -36,28 +32,12 @@ Query* TypoSteps::add(const TypedWords& typed, float tie, int32_t minMatch, bool
     assert(!chosen->typed || chosen->isFor(typed));
     choice = &chosen->next;
   }
-  using Caret = TypedWords::Place::Caret;
-  int32_t requested = mayLack ? relax.missing : 0;
-  int32_t n = (int32_t)typed.places.size();
-  auto caret = requested > 0 && n > 1
-      ? std::ranges::find_if(typed.places, [](const auto& place) { return place.caret != Caret::NONE; })
-      : typed.places.end();
-  bool canOmitCaret = caret != typed.places.end() && caret->caret == Caret::OPTIONAL;
-  bool withoutCaret = canOmitCaret && list && list->step == list->withoutCaretFrom;
-  int32_t missing = caret != typed.places.end() && !withoutCaret ? std::min(requested, n - 2) : requested;
+  int32_t missing = mayLack ? relax.missing : 0;
   auto form = [&](int32_t step, int32_t missing) {
     TypedWords ofStep = typed;
     if (step == 0) {
       ofStep.rules.loosest = std::min(typed.rules.loosest, Reading::SPACING);
       ofStep.rules.correctAbsentCaret = typed.rules.loosest == Reading::CORRECTED;
-    }
-    if (withoutCaret) {
-      auto places = context.pool.make_span<TypedWords::Place>(typed.places.size());
-      std::ranges::copy(typed.places, places.begin());
-      size_t at = (size_t)(caret - typed.places.begin());
-      places[at].needed = false;
-      if (n == 2) places[1 - at].needed = true;
-      ofStep.places = places;
     }
     return context.pool.make<TypoQuery>(ofStep, tie, minMatch, std::min(step, missing), chosen, layout, proximity);
   };
@@ -72,12 +52,8 @@ Query* TypoSteps::add(const TypedWords& typed, float tie, int32_t minMatch, bool
     return form(step, 0);
   }
   auto* query = form(step, missing);
-  if (!withoutCaret) {
-    // A step that cannot find more is left out, and so are those behind it.
-    bool more = hasNext(step);
-    goesOn |= more;
-    mayOmitCaret |= !more && canOmitCaret;
-  }
+  // A step that cannot find more is left out, and so are those behind it.
+  goesOn |= hasNext(step);
   if (query->getOmissions() > 0) {
     assert(!list->words);
     list->words = query;

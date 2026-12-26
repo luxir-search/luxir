@@ -453,6 +453,8 @@ class PositionalUnion {
 
 public:
   static constexpr size_t defaultBufferBytes = 16 * 1024 * 1024;
+  static constexpr size_t cursorTermLimit = 8;
+  static constexpr size_t stripePositionBudget(size_t bytes) { return bytes / (3 * sizeof(Hit)); }
   enum class Route { AUTO, CURSORS, MASKED };
   struct Stats {
     uint64_t walks = 0;
@@ -465,6 +467,7 @@ public:
 private:
   ExpansionStates states;
   std::span<const int32_t> remaining;
+  int32_t maxDoc;
   int32_t denseStart = -1;
   int32_t denseEnd = -1;
   size_t limit;
@@ -496,10 +499,10 @@ private:
 public:
   // Supply an allocation-lifetime request resource to charge bucket storage,
   // retained cursors, and returned rows, including growth overlap.
-  PositionalUnion(ExpansionStates states, std::span<const int32_t> remaining,
+  PositionalUnion(ExpansionStates states, int32_t maxDoc, std::span<const int32_t> remaining,
                   Route route = Route::AUTO, size_t bufferBytes = defaultBufferBytes,
                   std::pmr::memory_resource* memory = std::pmr::get_default_resource());
-  PositionalUnion(ExpansionStates states, int32_t from, int32_t past,
+  PositionalUnion(ExpansionStates states, int32_t maxDoc, int32_t from, int32_t past,
                   std::pmr::memory_resource* memory);
   ~PositionalUnion();
   PositionalUnion(const PositionalUnion&) = delete;

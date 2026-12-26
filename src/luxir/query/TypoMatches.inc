@@ -286,7 +286,7 @@ public:
     terms = pool.copy_span(std::span(present));
     next = pool.make_span<int32_t>(terms.size());
     std::ranges::transform(terms, next.begin(), &Reader::firstUnread);
-    if (paths.joins() || !states.byOmitted || paths.optionalCaret >= 0) cells = pool.make_span<Bits>(paths.rows * states.count);
+    if (paths.joins() || !states.byOmitted) cells = pool.make_span<Bits>(paths.rows * states.count);
     lacking = pool.make_span<Bits>(states.byOmitted ? states.count : 1);
   }
 
@@ -381,7 +381,7 @@ public:
     if (none) return;
     size_t most = wanted.omissible;
     std::span<const Bits> reached = lacking;
-    if (joined || (paths.optionalCaret >= 0 && most + 1 == paths.places())) {
+    if (joined) {
       reached = follow(PathStates(paths.places() - most, most, true), wanted.readings);
     }
     for (size_t w = 0, count = words; w < count; w++) {

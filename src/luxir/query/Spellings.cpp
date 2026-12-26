@@ -1271,9 +1271,7 @@ bool SpellingChoice::isFor(const TypedWords& words) const {
   before.rules.correctAbsentCaret = words.rules.correctAbsentCaret;
   return before.rules == words.rules && std::ranges::equal(before.groupCorrections, words.groupCorrections)
       && std::ranges::equal(before.fields, words.fields) && std::ranges::equal(before.words, words.words)
-      && std::ranges::equal(before.places, words.places, [](const auto& a, const auto& b) {
-        return a.next == b.next && a.caret == b.caret;
-      });
+      && std::ranges::equal(before.places, words.places);
 }
 
 const Spellings& Spellings::choose(Query::Context& context, const TypedWords& typed, SpellingChoice* choice) {

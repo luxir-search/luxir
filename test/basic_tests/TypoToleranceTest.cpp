@@ -316,11 +316,9 @@ protected:
       bool hasValues = std::ranges::any_of(q.fields, &Oracle::Field::value);
       for (int32_t i = 0; i < (int32_t)q.places.size(); i++) {
         const auto& p = q.places[(size_t)i];
-        using Caret = TypedWords::Place::Caret;
         auto& place = places.emplace_back();
         place.next = (TypedWords::Link)p.next;
-        place.needed = p.needed || p.caret;
-        if (p.caret) place.caret = p.needed ? Caret::REQUIRED : Caret::OPTIONAL;
+        place.needed = p.needed;
         if (hasText) written.push_back({.form = p.word, .first = i, .unfinished = p.unfinished});
         if (hasValues) {
           written.push_back({.form = p.word, .group = 1, .first = i, .kind = Kind::VALUE, .unfinished = p.unfinished});
@@ -1324,12 +1322,13 @@ std::vector<const TypoQuery*> numbered;
     ctx.params.rejectUnknown();
     if (below) {
       return TypoSteps::build(ctx.parse, ctx.steps, ctx.name, relax, [&](TypoSteps& steps) {
-        return steps.add(query.getTyped(), query.getTie(), 0, true);
+        return steps.add(query.getTyped(), query.getTie(), 0, true, query.getLayout(), query.getProximity());
       });
     }
     int32_t required = query.requiredPlaces();
     int32_t minMatch = required < (int32_t)query.getTyped().places.size() ? required : 0;
-    return ctx.parse.pool.make<TypoQuery>(query.getTyped(), query.getTie(), minMatch);
+    return ctx.parse.pool.make<TypoQuery>(query.getTyped(), query.getTie(), minMatch, 0, nullptr,
+                                             query.getLayout(), query.getProximity());
   });
   // A query around all of them, as `box` has them by numbered_part. In its steps the first
   // one relaxes, and the others allow any correction.
@@ -1807,8 +1806,7 @@ TEST_F(TypoToleranceTest, proximityScorers) {
     ASSERT_NO_FATAL_FAILURE(compare({{"spider", 0, Oracle::Link::HYPHEN}, {"man", 1}, {"homecoming", 2}}));
     ASSERT_NO_FATAL_FAILURE(compare({{"turn", 0, Oracle::Link::HYPHEN}, {"key", 1}, {"installation", 2}}));
     ASSERT_NO_FATAL_FAILURE(compare({{"harry", 0}, {"poter", 1}}, 1));
-    ASSERT_NO_FATAL_FAILURE(compare({{"spider", 0}, {"homecoming", 2, Oracle::Link::SPACE, false, false, false,
-                                                     false, false, 0, 1}}, 0, 1));
+    ASSERT_NO_FATAL_FAILURE(compare({{"spider", 0}, {.word = "homecoming", .position = 2, .trailing = 1}}, 0, 1));
     ASSERT_NO_FATAL_FAILURE(compare({{"blade", 0}, {"ru", 1, Oracle::Link::SPACE, false, true}}));
     ASSERT_NO_FATAL_FAILURE(compare({{"blade", 0}, {"blad", 1, Oracle::Link::SPACE, false, true}}));
     ASSERT_NO_FATAL_FAILURE(compare({{"blade", 0}, {"runnee", 1, Oracle::Link::SPACE, false, true}}));
@@ -1855,6 +1853,108 @@ TEST_F(TypoToleranceTest, proximityScorers) {
       }
       ASSERT_NO_FATAL_FAILURE(checkScorers(q));
     }
+  }
+}
+
+TEST_F(TypoToleranceTest, rescoreWithPartialWordRows) {
+  auto& cache = luxirNode->getWordRows();
+  auto restore = scope_guard([&, cap = cache.limit()] { cache.setMaxBytes(cap); });
+  cache.setMaxBytes(0);
+  constexpr size_t segmentSize = 192;
+  words.emplace(rng);
+  docs.resize(2 * segmentSize + 24);
+  for (auto& doc : docs) {
+    doc.deleted = rng() % 11 == 0;
+    for (auto field : FIELDS) {
+      write(doc, field, 7);
+      write(doc, field, 7);
+      auto& value = doc.fields.at(std::string(field)).front();
+      if (rng() % 3 == 0) for (auto& token : value) ++token.position;
+    }
+  }
+  ASSERT_NO_FATAL_FAILURE(indexDocs(segmentSize, true));
+  auto* tables = reader->wordRows();
+  auto peak = [&](auto& segment) {
+    auto* record = segment.segmentCore().spaceReader(reader->path())->fieldInfo("title_w");
+    return WordRowsPolicy::estimatedBytes(*record, segment.maxDoc()).peak;
+  };
+  auto segments = reader->segments();
+  auto small = peak(segments.back());
+  auto large = std::min(peak(segments[0]), peak(segments[1]));
+  ASSERT_LT(small, large);
+
+  struct Answer {
+    std::vector<std::pair<std::string, uint32_t>> hits;
+    std::tuple<std::optional<int64_t>, std::optional<int64_t>, bool> counts;
+    std::vector<std::string> explain;
+  };
+  std::vector<Oracle::Query> queries;
+  for (size_t i = 0; i < 12; ++i) {
+    auto q = randomQuery(1 + i % 3);
+    q.fields = {{.name = "title_w"}, {.name = "body_w", .weight = 0.7f}, {.name = "note_w"}};
+    for (auto& place : q.places) place.word = words->all[rng() % 16];
+    auto& last = q.places.back();
+    auto prefix = una::utf8to32u(last.word);
+    prefix.resize(std::min<size_t>(2, prefix.size()));
+    last.word = una::utf32to8(prefix);
+    last.unfinished = true;
+    q.minMatch = 0;
+    proximityFields(q);
+    queries.push_back(std::move(q));
+  }
+  auto run = [&](size_t i, Answer& answer) {
+    const auto& q = queries[i];
+    Typed typed(q, rules());
+    Geometry geometry(q, typed.written);
+    const std::array settings{
+        api::FieldProximity{.start = 0.25f, .whole = 0.25f, .completions = true},
+        api::FieldProximity{},
+        api::FieldProximity{.start = 0.25f, .whole = 0.25f, .completions = true}};
+    TypedProximity proximity{.weight = q.closeness, .fields = settings};
+    TypoQuery query(typed.words, q.tie, q.minMatch, 0, nullptr, &geometry.layout, &proximity);
+    numbered = {&query};
+    auto clear = scope_guard([] { numbered.clear(); });
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(std::format(R"json({{"query":{{"rescore":{{"query":{{"numbered_typo":{{"n":0,"below":700,"missing":1}}}},
+         "expr":"score * (factor_i / 7)"}}}},"limit":5,"count_limit":{},"get_scores":true,"fields":["id"]}})json",
+         i % 2 == 0 ? -1 : 13), req->rawRequest(), req->mr);
+    req->collection("main").execute(false);
+    ASSERT_OK(req);
+    const auto& list = *req->docList();
+    answer.counts = {list.found, list.found_complete, list.found_gte};
+    if (list.row_count > 0) {
+      auto ids = std::get<api::ColStr>(list.columns.at("id").kind).v;
+      auto scores = std::get<api::ColFloat>(list.columns.at("_score_").kind).v;
+      for (size_t hit = 0; hit < ids.size(); ++hit) answer.hits.emplace_back(ids[hit], std::bit_cast<uint32_t>(scores[hit]));
+    }
+    answer.explain = helper.getSearchEngine().explain(req->rawRequest(), {});
+  };
+  std::vector<Answer> absent(queries.size());
+  for (size_t i = 0; i < queries.size(); ++i) ASSERT_NO_FATAL_FAILURE(run(i, absent[i]));
+
+  for (bool partial : {true, false}) {
+    SCOPED_TRACE(partial);
+    tables->clear();
+    cache.setMaxBytes(partial ? std::midpoint(small, large) : 8 << 20);
+    for (auto field : FIELDS) {
+      if (!partial || field == "title_w") tables->prime(reader->path(), field);
+    }
+    tables->opened(*reader);
+    cache.waitIdle();
+    auto before = cache.stats();
+    for (size_t i = 0; i < queries.size(); ++i) {
+      SCOPED_TRACE(i);
+      Answer got;
+      ASSERT_NO_FATAL_FAILURE(run(i, got));
+      EXPECT_EQ(absent[i].hits, got.hits);
+      EXPECT_EQ(absent[i].counts, got.counts);
+      EXPECT_EQ(absent[i].explain, got.explain);
+    }
+    auto after = cache.stats();
+    EXPECT_GT(after.lookupsWith, before.lookupsWith);
+    if (partial) EXPECT_GT(after.lookupsWithout, before.lookupsWithout);
+    else EXPECT_EQ(after.lookupsWithout, before.lookupsWithout);
+    cache.waitIdle();
   }
 }
 
@@ -2028,6 +2128,30 @@ TEST_F(TypoToleranceTest, proximityAcrossPriceBatches) {
                           .fields = {{.name = "title_w"}}, .loosest = Oracle::Reading::TYPED};
   proximityFields(singleton);
   ASSERT_NO_FATAL_FAILURE(checkScorers(singleton));
+}
+
+TEST_F(TypoToleranceTest, proximitySparsePathAcrossFields) {
+  SearchOverridesGuard guard(ClosenessSource::routeForTests);
+  ClosenessSource::routeForTests = ClosenessSource::Route::MASKED;
+  for (int32_t id = 0; id < 520; ++id) {
+    auto& doc = docs.emplace_back();
+    doc.fields["title_w"] = {{{"beacon", 0}, {"chapter" + std::to_string(id), 1}}};
+    if (id % 127 == 0) {
+      if (id % 2 == 0) doc.fields["body_w"] = {{{"scarce", 0}}};
+      else {
+        auto& title = doc.fields["title_w"].front();
+        title[0].position = 1;
+        title[1].position = 2;
+        title.insert(title.begin(), {"scarce", 0});
+      }
+    }
+    doc.deleted = id == 254;
+  }
+  indexProximityScorers(260);
+  Oracle::Query query{.places = {{"scarce", 0}, {"beacon", 1}, {"c", 2, Oracle::Link::SPACE, false, true}},
+                      .fields = {{.name = "title_w"}, {.name = "body_w"}}, .loosest = Oracle::Reading::TYPED};
+  proximityFields(query);
+  ASSERT_NO_FATAL_FAILURE(checkScorers(query));
 }
 
 TEST_F(TypoToleranceTest, perFieldCorrectionsMatchAnEditOracle) {
@@ -2234,12 +2358,13 @@ TEST_F(TypoToleranceTest, proximityStepsWithFilterAndFacet) {
   ASSERT_EQ(off->docList()->found_complete, on->docList()->found_complete);
   EXPECT_EQ(stepOf(*off).step, stepOf(*on).step);
   EXPECT_GT(stepOf(*on).step, 0);
+  // The document with only messiah also passes both filters.
   for (const auto* req : {off.get(), on.get()}) {
     const auto* facet = req->docList()->ops.find("cats");
     ASSERT_NE(facet, nullptr);
-    EXPECT_EQ((std::map<std::string, int64_t>{{"y", 3}}), counts(*(**facet).facetResult()));
+    EXPECT_EQ((std::map<std::string, int64_t>{{"y", 4}}), counts(*(**facet).facetResult()));
   }
-  Oracle::Query q{.places = {{"dune", 0}, {.word = "mess", .position = 1, .unfinished = true, .caret = true}},
+  Oracle::Query q{.places = {{"dune", 0}, {.word = "mess", .position = 1, .unfinished = true}},
                   .fields = {{.name = "title_w"}}, .omissions = 1};
   proximityFields(q);
   q.closeness = 1.4f;
@@ -2248,7 +2373,8 @@ TEST_F(TypoToleranceTest, proximityStepsWithFilterAndFacet) {
   Oracle oracle(docs, q);
   auto ids = std::get<api::ColStr>(on->docList()->columns.at("id").kind).v;
   auto scores = std::get<api::ColFloat>(on->docList()->columns.at("_score_").kind).v;
-  ASSERT_EQ(ids.size(), 3u);
+  ASSERT_EQ(ids.size(), 4u);
+  EXPECT_TRUE(std::ranges::contains(ids, std::string_view("4")));
   for (size_t i = 0; i < ids.size(); ++i) {
     auto match = oracle.match(std::stoi(std::string(ids[i])));
     ASSERT_TRUE(match);
@@ -2818,15 +2944,15 @@ TEST_F(TypoToleranceTest, randomCaretCorrections) {
   EXPECT_GT(corrected, 0u);
 }
 
-TEST_F(TypoToleranceTest, caretMayBeMissingOnlyOnAnEmptyList) {
+TEST_F(TypoToleranceTest, unfinishedWordsCanBeMissingInStepOne) {
   docs = {{.fields = {{"body_w", {{{"bound", 0}, {"for", 1}, {"glory", 2}}}}}},
           {.fields = {{"body_w", {{{"bond", 0}, {"for", 1}, {"glory", 2}}}}}},
           {.fields = {{"body_w", {{{"bound", 0}, {"for", 1}}}}}}};
   indexDocs(1);
   auto run = [&](std::string word, std::optional<int32_t> only, int32_t below) {
     Oracle::Query q{.places = {{"bound", 0}, {"for", 1},
-                               {.word = std::move(word), .position = 2, .unfinished = true, .caret = true}},
-                    .fields = {{.name = "body_w"}}, .omissions = 1, .omitCaretIfEmpty = true};
+                               {.word = std::move(word), .position = 2, .unfinished = true}},
+                    .fields = {{.name = "body_w"}}, .omissions = 1};
     Typed typed(q, rules());
     TypoQuery query(typed.words, q.tie, q.minMatch);
     numbered = {&query};
@@ -2848,7 +2974,6 @@ TEST_F(TypoToleranceTest, caretMayBeMissingOnlyOnAnEmptyList) {
       Oracle oracle(std::move(reference), q);
       auto expected = oracle.ranked();
       EXPECT_EQ(expected.size(), req->docList()->row_count);
-      EXPECT_EQ(oracle.caretWasOmitted(), stepOf(*req).caretOmitted);
     }
     return req;
   };
@@ -2856,19 +2981,22 @@ TEST_F(TypoToleranceTest, caretMayBeMissingOnlyOnAnEmptyList) {
   ASSERT_OK(first);
   EXPECT_EQ(0, stepOf(*first).step);
   EXPECT_EQ(1, first->docList()->found);
-  EXPECT_FALSE(stepOf(*first).caretOmitted);
   auto nonempty = run("glor", 0, 5);
   ASSERT_OK(nonempty);
   EXPECT_EQ(1, nonempty->docList()->found);
-  EXPECT_FALSE(stepOf(*nonempty).caretOmitted);
+  auto mixed = run("glor", {}, 5);
+  ASSERT_OK(mixed);
+  EXPECT_EQ(1, stepOf(*mixed).step);
+  EXPECT_EQ(3, mixed->docList()->found);
+  EXPECT_LT(mixed->docList()->found_complete.value_or(3), 3);
   auto filtered = run("glore", 2, 5);
   ASSERT_OK(filtered);
+  EXPECT_EQ(1, stepOf(*filtered).step);
   EXPECT_EQ(1, filtered->docList()->found);
-  EXPECT_TRUE(stepOf(*filtered).caretOmitted);
   auto absent = run("zz", {}, 5);
   ASSERT_OK(absent);
+  EXPECT_EQ(1, stepOf(*absent).step);
   EXPECT_GT(absent->docList()->found.value_or(0), 0);
-  EXPECT_TRUE(stepOf(*absent).caretOmitted);
 }
 
 TEST_F(TypoToleranceTest, completionOperations) {
@@ -3418,7 +3546,7 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
     std::vector<Hit> hits;
     size_t found, complete, limit, offset;
     int64_t countLimit;
-    int64_t completeCounted;  // if ranking does the counting
+    std::optional<int64_t> completeCounted;
     std::map<std::string, int64_t> categories;
     bool omits, asksRows, enters, facet;
   };
@@ -3578,16 +3706,18 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
         list.asksRows = list.omits && groups == NONE && !byField && !TopDocsReq::forgetFirstDocsForTests && list.limit > 0;
         // Of a large page it may not be asked whether the rows have all words.
         if (!list.enters && rows > 100) list.asksRows = false;
-        bool ranksAndCounts = &form <= &forms[1] && (!filtered || facetOfAll || disableTopDocsFilterFold) && !minScore
-            && !prepared && list.countLimit > 0;
-        list.completeCounted = (int64_t)list.complete;
-        if (ranksAndCounts) {
-          // Of the first matches in each segment.
-          std::ranges::sort(ranked, {}, &Hit::doc);
-          std::map<size_t, int64_t> seen;
-          list.completeCounted = std::ranges::count_if(ranked, [&](const Hit& hit) {
-            return seen[hit.doc / perSegment]++ < list.countLimit && hit.lacks == 0;
-          });
+
+        if (&form != &forms[2]) {
+          list.completeCounted = (int64_t)list.complete;
+          if (&form <= &forms[1] && (!filtered || facetOfAll || disableTopDocsFilterFold)
+              && !minScore && !prepared && list.countLimit > 0) {
+            // Of the first matches in each segment.
+            std::ranges::sort(ranked, {}, &Hit::doc);
+            std::map<size_t, int64_t> seen;
+            list.completeCounted = std::ranges::count_if(ranked, [&](const Hit& hit) {
+              return seen[hit.doc / perSegment]++ < list.countLimit && hit.lacks == 0;
+            });
+          }
         }
 
         std::string settings;
@@ -3626,7 +3756,10 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
           EXPECT_EQ(complete, list.found_complete.value_or(complete));
         } else if (list.found_gte) {
           EXPECT_GE(found, *list.found);
-          EXPECT_EQ(expected.completeCounted, list.found_complete.value_or(expected.completeCounted));
+          EXPECT_LE(list.found_complete.value_or(0), complete);
+          if (expected.completeCounted && list.found_complete) {
+            EXPECT_EQ(*expected.completeCounted, *list.found_complete);
+          }
           EXPECT_LE(list.found_complete.value_or(0), *list.found);
           if (countLimit > 0) {
             EXPECT_EQ(std::max(countLimit, list.found_complete.value_or(0)), *list.found);

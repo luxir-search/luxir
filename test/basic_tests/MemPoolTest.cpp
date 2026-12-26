@@ -462,3 +462,24 @@ TEST_F(MemPoolTest, rewindToFullBlockWithAdjacentNextBlock) {
   }
 }
 #endif
+TEST_F(MemPoolTest, scopedObjectsAreDestroyedByRewindAndPoolExit) {
+  int constructed = 0, destroyed = 0;
+  {
+    MemPool pool;
+    pool.make_scoped<X>(constructed, destroyed);
+    auto checkpoint = pool.getSavePoint();
+    {
+      auto scope = pool.rewindScopeGuard();
+      pool.alloc(2 * MemPool::STATIC_BUFFER_SIZE);
+      pool.make_scoped<X>(constructed, destroyed);
+      pool.make_scoped<X>(constructed, destroyed);
+      EXPECT_EQ(0, destroyed);
+    }
+    EXPECT_EQ(2, destroyed);
+    pool.make_scoped<X>(constructed, destroyed);
+    pool.rewind(checkpoint);
+    EXPECT_EQ(3, destroyed);
+  }
+  EXPECT_EQ(constructed, destroyed);
+  EXPECT_EQ(4, destroyed);
+}

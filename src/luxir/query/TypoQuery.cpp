@@ -140,7 +140,7 @@ public:
       }
       if (std::ranges::any_of(scoringFields, [](const auto& f) { return f.factor > 0.0f; })) {
         auto& planning = context.planningContext();
-        proximity = pool.make<ProximityPlan>(context.arena(), context.topReader, planning.wordRows(),
+        proximity = pool.make<ProximityPlan>(context.topReader, planning.wordRows(),
                                              planning.memoryTracker, scoringFields,
                                              std::span<const ProximityPlan::Edge>{}, options.weight);
       }
@@ -255,6 +255,20 @@ public:
   std::span<const Edge> getEdges() const { return edges; }
   const ProximityPlan* getProximity() const { return proximity; }
 
+  bool benefitsFromCandidatePrices(IndexReader::Segment& segment) const {
+    if (!proximity) return false;
+    return std::ranges::any_of(edges, [&](const Edge& edge) {
+      return std::ranges::any_of(edge.alternatives, [&](const Alternative& alternative) {
+        const auto& field = proximity->fields[(size_t)alternative.field];
+        const auto* completion = alternative.completion;
+        return field.factor > 0.0f && field.begun && completion &&
+            (completion->segments.empty() ||
+             completion->segments[(size_t)segment.ord].terms.terms > (int32_t)PositionalUnion::cursorTermLimit);
+      });
+    });
+  }
+
+
   bool tallies() const noexcept override { return needsScores(); }
 
   // What reads them has no reset.
@@ -352,6 +366,23 @@ public:
 
 #include "TypoOutlook.inc"
 
+struct PricingFloors {
+  ScoreFloorProvider* provider = nullptr;
+  int32_t retry = 0;
+  int32_t misses = 0;
+
+  void observe(int32_t doc, size_t priced, size_t saved) {
+    if (saved * 8 >= priced) {
+      misses = 0;
+    } else if (++misses >= 3) {
+      int64_t skip = (int64_t)(4 * Prices::BATCH) << std::min(misses - 3, 8);
+      retry = (int32_t)std::min<int64_t>(END, doc + skip);
+    }
+  }
+};
+
+struct NoScoreFloors {};
+
 template<class Pricing>
 class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Scorer> {
   using Window = WindowScorer<TypoScorer<Pricing>, TypoQuery::Scorer>;
@@ -412,6 +443,7 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
   uint8_t currentLacks = 0;
   Reading currentReading = Reading::TYPED;
   std::array<uint8_t, Prices::BATCH> omitted;
+  [[no_unique_address]] std::conditional_t<positional, PricingFloors, NoScoreFloors> scoreFloors;
 
   Matches& open() {
     if (matches == nullptr) {
@@ -596,6 +628,22 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
     prices->score(&docid, 1, &currentScore, known ? limits : highest, floor, &currentLacks, known, &currentReading);
   }
 
+  [[gnu::noinline]] void scoreWithFloors(const int32_t* docs, int32_t size, float* scores,
+                                       const Prices::Limits& gathered) requires(positional) {
+    std::array<float, Prices::BATCH> floors;
+    if (docs[0] < scoreFloors.retry
+        || !scoreFloors.provider->floors({docs, (size_t)size}, std::span(floors).first((size_t)size))) {
+      prices->score(docs, size, scores, gathered, floor, omitted.data(), true);
+      return;
+    }
+    size_t saved = prices->template score<true>(docs, size, scores, gathered, floor, omitted.data(), true,
+                                                nullptr, floors.data());
+    scoreFloors.observe(docs[size - 1], (size_t)size, saved);
+    for (int32_t i = 0; i < size; i++) {
+      if (!(scores[i] >= floors[(size_t)i])) scores[i] = NO_MATCH;
+    }
+  }
+
   // Matches are gathered, then scored together. The limits of a batch are those of
   // the windows that it is from. Returns how many there are, and moves from behind
   // what was visited. With whole windows there can be more than count of them.
@@ -604,9 +652,22 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
     int32_t filled = 0;
     int32_t done = 0;
     Prices::Limits gathered = limits;
+    bool tryFloors = false;
+    if constexpr (positional) {
+      tryFloors = scoreFloors.provider != nullptr && from >= scoreFloors.retry;
+    }
     auto score = [&] {
-      if (prices != nullptr) prices->score(docs + done, filled - done, scores + done, gathered, floor, omitted.data(), true);
-      else std::fill_n(scores + done, filled - done, 0.0f);
+      bool usedFloors = false;
+      if constexpr (positional) {
+        if (tryFloors) {
+          scoreWithFloors(docs + done, filled - done, scores + done, gathered);
+          usedFloors = true;
+        }
+      }
+      if (!usedFloors) {
+        if (prices != nullptr) prices->score(docs + done, filled - done, scores + done, gathered, floor, omitted.data(), true);
+        else std::fill_n(scores + done, filled - done, 0.0f);
+      }
       done = filled;
       gathered = limits;
     };
@@ -677,6 +738,8 @@ public:
     return fillBlock(docs, scores, count, min, max, true);
   }
 
+  void setScoreFloors(ScoreFloorProvider* provider) requires(positional) { scoreFloors = {provider}; }
+
   // Of any document. Windows are only looked at for a floor of the scorer's own,
   // which a parent can derive from this.
   float getMaxScore(int32_t) override {
@@ -720,6 +783,30 @@ public:
   LUXIR_NO_STACK_PROTECTOR
   int32_t applyToCandidates(int32_t* docs, float* scores, int32_t size, bool required) override {
     if (prices == nullptr) return Query::Scorer::applyToCandidates(docs, scores, size, required);
+    if constexpr (positional) {
+      if (size == 0) return 0;
+      Signal::emit("positionalCandidateBatch", &size);
+      auto found = prices->candidatePriceBuffer((size_t)size);
+      {
+        prices->candidateBatch({docs, (size_t)size});
+        auto endBatch = scope_guard([&] { prices->candidateBatch({}); });
+        for (int32_t i = 0; i < size; i += Prices::BATCH) {
+          int32_t n = std::min(size - i, Prices::BATCH);
+          prices->score(docs + i, n, found.data() + i, highest, required ? floor : NO_MATCH);
+        }
+      }
+      int32_t kept = 0;
+      for (int32_t i = 0; i < size; ++i) {
+        if (found[(size_t)i] == NO_MATCH) continue;
+        scores[i] += found[(size_t)i];
+        if (required) {
+          docs[kept] = docs[i];
+          scores[kept++] = scores[i];
+        }
+      }
+      unvisited = std::max(unvisited, docs[size - 1] + 1);
+      return required ? kept : size;
+    }
     float found[Prices::BATCH];
     int32_t kept = 0;
     for (int32_t i = 0; i < size; i += Prices::BATCH) {
@@ -827,6 +914,14 @@ public:
     return true;
   }
 
+  bool attachScoreFloors(ScoreFloorProvider* provider) override {
+    if constexpr (std::is_same_v<Pricing, ProximityPrices>) {
+      scorer.setScoreFloors(provider);
+      return true;
+    }
+    return false;
+  }
+
   int32_t scoreNextWindow(ScoreWindow& out, DocSet* filter, int32_t min, int32_t max, float minCompetitiveScore) override {
     max = std::min(max, maxDoc);
     out = {.min = min, .max = min, .size = 0, .docs = docs, .scores = scores, .canonicalScores = true};
@@ -897,6 +992,8 @@ public:
       .docsOnly = Query::DocsOnlyAccess::UNSUPPORTED,
       .directDocSet = Query::DirectDocSetAccess::UNSUPPORTED,
       .competitiveFloorPays = weight.needsScores(),
+      .scoresVisitedCandidates = !TypoQuery::disableCandidateConjunctionsForTests
+          && weight.benefitsFromCandidatePrices(segment),
     };
   }
 
@@ -976,14 +1073,6 @@ TypoQuery::TypoQuery(const TypedWords& typed, float tie, int32_t minMatch, int32
     return 0 <= word.first && 1 <= word.places && (size_t)word.end() <= typed.places.size()
         && std::ranges::contains(typed.fields, word.group, &TypedWords::Field::group);
   }));
-}
-
-int32_t TypoQuery::optionalCaretForSingletons() const {
-  if (needed > 0 || getOmissions() == 0 || getOmissions() != (int32_t)typed.places.size() - 1) return -1;
-  auto caret = std::ranges::find_if(typed.places, [](const auto& place) {
-    return place.caret == TypedWords::Place::Caret::OPTIONAL;
-  });
-  return caret == typed.places.end() ? -1 : (int32_t)(caret - typed.places.begin());
 }
 
 #include "TypoSteps.inc"
@@ -1086,7 +1175,6 @@ FilterKeyScope TypoQuery::appendFilterKey(FilterKeyBuilder& out, const FilterKey
   out.appendKind(kind);
   out.appendInt32(requiredPlaces());
   out.appendInt32(getOmissions());
-  out.appendInt32(optionalCaretForSingletons());
   out.appendSize(typed.places.size());
   for (const auto& place : typed.places) {
     out.appendByte((uint8_t)place.next);

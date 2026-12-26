@@ -148,6 +148,22 @@ public:
 #else
   using save_point = std::pair<size_t,size_t>;  // pointers.size(), pool.size() pair
 #endif
+private:
+  struct Owned {
+    Owned* previous;
+    save_point end;
+    int block;
+    void (*destroy)(Owned*) noexcept;
+  };
+  Owned* owned = nullptr;
+  void destroyOwnedFrom(const save_point& savePoint) noexcept;
+  void destroyOwned() noexcept {
+    auto* allocation = owned;
+    owned = allocation->previous;
+    allocation->destroy(allocation);
+  }
+
+public:
   static constexpr char SCRIBBLE_CHAR = 'Z';
 
 // TODO - make a lot of this stuff private
@@ -202,6 +218,22 @@ public:
     assert(alignment >= alignof(T));
     char* storage = alloc(sizeof(T), alignment);
     return make_unique_at<T>(storage, std::forward<Args>(args)...);
+  }
+
+  // Own a destructor until this allocation is rewound, or the pool exits.
+  // Use this for objects that own memory or resources outside the pool.
+  template <typename T, typename... Args>
+  T* make_scoped(Args&&... args) {
+    struct Allocation : Owned { T value; };
+    auto* storage = alloc(sizeof(Allocation), alignof(Allocation));
+    auto* allocation = new (storage) Allocation{
+        {nullptr, {}, 0, [](Owned* node) noexcept { static_cast<Allocation*>(node)->~Allocation(); }},
+        T(std::forward<Args>(args)...)};
+    allocation->previous = owned;
+    allocation->end = getSavePoint();
+    allocation->block = bufferIdx;
+    owned = allocation;
+    return &allocation->value;
   }
 
   template <typename T, typename... Args>
@@ -513,6 +545,7 @@ public:
   /// the largest ones up to MAX_RESERVED_SIZE first. 1 holds as much as all smaller ones together, so
   /// repeating the work just done allocates little or nothing. 0 may be better if one has many pools.
   void rewind(const save_point &savePoint, uint32_t buffersToSave = 1) {
+    if (owned) destroyOwnedFrom(savePoint);
 #ifndef MEMPOOL_MALLOC
     // A save point is never before buffer + HEADER_SIZE. One equal to buffer is the end of
     // the previous, exactly full buffer when upstream returned the two adjacently.

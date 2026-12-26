@@ -58,6 +58,7 @@ public:
   // Look for windows to pass over whatever that costs.
   static inline bool lookAheadForTests = false;
   static inline bool exhaustiveProximityForTests = false;
+  static inline bool disableCandidateConjunctionsForTests = false;
 
   class Scorer : public Query::Scorer {
   public:
@@ -93,9 +94,6 @@ public:
     return std::min(omissions, (int32_t)typed.places.size() - std::max(needed, 1));
   }
 
-  // The caret to exclude from single-place paths, if no place is required.
-  int32_t optionalCaretForSingletons() const;
-
   // Chosen once per request, for every weight.
   const Spellings& spellings(Context& context) const;
 
@@ -120,7 +118,6 @@ class TypoSteps {
   int32_t step;
   SpellingChoice** choice;  // of the next query
   bool goesOn = false;
-  bool mayOmitCaret = false;
 
   TypoSteps(ParseContext& context, const TypoQuery::Relax& relax, ListStep* list, int32_t step);
 

@@ -596,8 +596,7 @@ private:
     return out;
   }
 
-  // If a request may relax the list, a place can be missing if it has no '+'
-  // or name and is away from the caret.
+  // If a request may relax the list, a plain place without '+' or a name can be missing.
   Gathered gather(std::vector<const Operand*> operands, bool relaxes = false) {
     auto isFree = [](const Operand* o) { return !o->plus && !o->named; };
     bool mayLack = relaxes && std::ranges::any_of(operands, isFree);
@@ -610,16 +609,6 @@ private:
     auto layout = captureLayout ? layoutSource(words) : std::vector<TypedText::Source>{};
     words.text = readTypedText(units, words.fields(), analyzer, resolver(), arena, layout, opts.noEditWords,
                                opts.literalOnly, opts.fieldTypos ? &*opts.fieldTypos : nullptr);
-    if (mayLack && words.text.caretPlace >= 0) {
-      auto& places = words.text.words.places;
-      auto original = places;
-      auto* needed = api::build::allocArray(places, original.size(), arena);
-      std::ranges::copy(original, needed);
-      auto& atCaret = needed[(size_t)words.text.caretPlace];
-      using Caret = TypedWords::Place::Caret;
-      atCaret.caret = atCaret.needed ? Caret::REQUIRED : Caret::OPTIONAL;
-      atCaret.needed = true;
-    }
     words.text.words.rules = *opts.words;
     return words;
   }
@@ -650,9 +639,10 @@ private:
   // Tells ?explain=resolved which words are looked up together.
   Gathered noted(Gathered words) {
     if (!resolver().explains()) return words;
+    bool unfinished = std::ranges::any_of(words.text.words.words, &TypedWords::Word::unfinished);
     std::string typed;
     for (const Operand* o : words.operands) {
-      fmt::format_to(std::back_inserter(typed), " {}{}", o->text, o->caret && words.text.caretPlace >= 0 ? "*" : "");
+      fmt::format_to(std::back_inserter(typed), " {}{}", o->text, o->caret && unfinished ? "*" : "");
     }
     resolver().note(fmt::format("{} {}:{} in{}", opts.query, opts.words->loosest == Reading::CORRECTED ? "typos" : "words",
                                 typed, weighted(words.fields())));

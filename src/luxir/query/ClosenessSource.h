@@ -76,8 +76,11 @@ public:
   static inline Route routeForTests = Route::AUTO;
   using Places = std::vector<ClosenessPlace, MemPool::allocator<ClosenessPlace>>;
 
-  // Before a competitive floor, a miss only asks for the next batch.
+  // The source may read ahead, but the norm and interval probes use this batch.
   virtual void batch(std::span<const int32_t> candidates, bool competitive) = 0;
+  // Temporarily borrow the parent batch across several pricing sub-batches.
+  // The array stays immutable until detached.
+  virtual void candidateBatch(std::span<const int32_t> candidates) = 0;
   // Fills exact E for this batch when every row has one value starting at 0.
   virtual bool singleEnds(std::span<int32_t> ends) = 0;
   virtual void row(int32_t doc) = 0;
@@ -88,9 +91,9 @@ public:
 
 // An optional stable superset of rows in which this label can contribute
 // proximity. A request outside the superset still gets its exact positions.
-using ClosenessMask = std::function<std::span<const int32_t>(const ClosenessLabel&)>;
+using ClosenessMask = std::function<std::span<const int32_t>(int64_t candidateBudget)>;
 
-ClosenessSource* postingClosenessSource(google::protobuf::Arena& arena, MemPool& pool,
+ClosenessSource* postingClosenessSource(MemPool& pool,
     const IndexReader& reader, IndexReader::Segment& segment, const DecodedFieldRecord& field,
     bool ends, bool begun, bool hasBegun, const IndexReader::FrequentWords* frequent,
     int64_t candidates, WordRowsSearch& rows, double savedPostings, RequestMemTracker& memory, ClosenessMask mask);

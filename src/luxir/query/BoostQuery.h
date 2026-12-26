@@ -30,6 +30,10 @@ public:
     return child->recoverableAsPredicate();
   }
 
+  bool prefersExternalFiltersForTally() const noexcept override {
+    return boost > 0.0f && child->prefersExternalFiltersForTally();
+  }
+
   bool equalsSameKind(const Query& other) const override {
     const auto& rhs = static_cast<const BoostQuery&>(other);
     return sameScoringClause(this, &rhs);

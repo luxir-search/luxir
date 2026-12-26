@@ -1393,7 +1393,7 @@ TEST_F(SimpleQueryParserTest, unfinishedWords) {
   const auto& typed = second.root.words->typed;
   ASSERT_EQ(2u, typed.places.size());
   EXPECT_FALSE(typed.places[0].needed);
-  EXPECT_TRUE(typed.places[1].needed);
+  EXPECT_FALSE(typed.places[1].needed);
   ASSERT_GE(typed.words.size(), 2u);
   auto first = typed.words[0], last = typed.words[1];
   ASSERT_EQ("red", first.form);
@@ -1405,7 +1405,7 @@ TEST_F(SimpleQueryParserTest, unfinishedWords) {
   EXPECT_NE(typed, lower("red red").root.words->typed);
 }
 
-TEST_F(SimpleQueryParserTest, caretOnlyProtectsWordsFromOmission) {
+TEST_F(SimpleQueryParserTest, caretDoesNotChangeOmissionEligibility) {
   searchBox = true;
   words.emplace();
   using Forms = std::vector<std::string_view>;
@@ -1432,7 +1432,7 @@ TEST_F(SimpleQueryParserTest, caretOnlyProtectsWordsFromOmission) {
       const auto& typed = root.words->typed;
       ASSERT_EQ(2u, typed.places.size());
       EXPECT_FALSE(typed.places[0].needed);
-      EXPECT_EQ(c.mayLack && !space, typed.places[1].needed);
+      EXPECT_FALSE(typed.places[1].needed);
       Forms unfinished;
       for (const auto& word : typed.words) {
         if (word.unfinished) unfinished.push_back(word.form);

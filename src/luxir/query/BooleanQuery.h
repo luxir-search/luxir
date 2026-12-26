@@ -1348,6 +1348,7 @@ public:
   class OptionalScoreBulkScorer;
   class MandNotScorer;
   class ConjunctionScorer;
+  class CandidateConjunctionScorer;
   struct PostingsCandidateBatch;
   class ExactDocsOnlyTermConjunctionBulkScorer;
   class ConjunctionBulkScorer;

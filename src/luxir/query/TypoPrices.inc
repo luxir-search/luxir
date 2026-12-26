@@ -36,20 +36,26 @@ struct TypedScoreBatch {
     }
   }
 
-  template<class Mask>
-  LUXIR_NOINLINE static void cut(float* text, const float* shares, size_t size, float floor,
-                                float weight, float fieldFactor, float readingFactor, const Mask& joined) {
+  template<class Floor, class Mask>
+  LUXIR_NOINLINE static size_t cut(float* text, const float* shares, size_t size, Floor floor, float coarse,
+                                  float weight, float fieldFactor, float readingFactor, const Mask& joined) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
+    size_t saved = 0;
     for (size_t i = 0; i < size; ++i) {
       float bonus = closeness::total(weight, fieldFactor, closeness::round(shares[i] * text[i]));
       float upper = closeness::completeScore(text[i], readingFactor, bonus);
       // Relative roundoff bounds need normal intermediate prices.
-      if (!joined.test(i) && text[i] >= std::numeric_limits<float>::min() * 65536.0f && upper < floor) {
+      float minimum;
+      if constexpr (std::is_same_v<Floor, float>) minimum = floor;
+      else minimum = floor[i];
+      if (!joined.test(i) && text[i] >= std::numeric_limits<float>::min() * 65536.0f && upper < minimum) {
+        if constexpr (!std::is_same_v<Floor, float>) saved += upper >= coarse;
         text[i] = NO_MATCH;
       }
     }
+    return saved;
   }
 };
 #if defined(__GNUC__) && !defined(__clang__)

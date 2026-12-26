@@ -91,7 +91,6 @@ public:
     Link next = Link::SPACE;
     bool needed = false;  // never missing
     bool unfinished = false;
-    bool caret = false;   // the place at the caret of a list that relaxes
     bool pipe = false;    // operand of an explicit pipe
     bool runBreak = false;  // syntax break after this place
     int32_t leading = 0;    // before the first token of a run
@@ -141,7 +140,6 @@ public:
     bool replaceMissing = true;  // a word that is nowhere, at no cost in every reading
     std::optional<Popularity> popularity = {};
     bool correctAbsentCaret = false;
-    bool omitCaretIfEmpty = false;
     float boost = 1.0f;
   };
 
@@ -224,7 +222,6 @@ private:
   std::vector<std::optional<Unit>> joins;     // by first place
   std::vector<std::vector<Unit>> wider;       // original analysis covering more than two places
   int64_t typedBeginnings = 0;
-  bool omittedCaret = false;
 
   // Rounds a product on its own, so that no compiler fuses it with a sum.
   static float times(float a, float b) {
@@ -1228,8 +1225,6 @@ private:
     if (lacks > omissible) return;
     if (place == query.places.size()) {
       if (parts.empty() || (query.omissions > 0 && lacks < omissible)) return;
-      if (query.places.size() > 1 && parts.size() == 1 && parts[0].unit->places == 1
-          && query.places[(size_t)parts[0].unit->place].caret) return;
       return evaluate(doc, parts, lacks, best);
     }
     if (!query.places[place].needed) interpret(doc, place + 1, omissible, lacks + 1, parts, best);
@@ -1269,7 +1264,6 @@ public:
       }
     }
     size_t n = this->query.places.size();
-    int32_t requestedOmissions = this->query.omissions;
     auto joinsNext = [&](size_t i) {
       return i + 1 < n && this->query.places[i].next != Link::BARRIER
           && this->query.places[i + 1].position == this->query.places[i].position + 1;
@@ -1286,13 +1280,9 @@ public:
         typedBeginnings = std::max(typedBeginnings, joined.count);
       }
     }
-    auto caret = std::ranges::find(this->query.places, true, &Place::caret);
-    bool mayOmitCaret = caret != this->query.places.end() && !caret->needed;
-    if (mayOmitCaret) caret->needed = true;
     int32_t needed = (int32_t)std::ranges::count_if(this->query.places, &Place::needed);
     if (this->query.minMatch > 0) this->query.minMatch = std::max(this->query.minMatch, needed);
-    int32_t minimum = caret != this->query.places.end() && n > 1 ? 2 : 1;
-    this->query.omissions = std::min(requestedOmissions, (int32_t)n - std::max(needed, minimum));
+    this->query.omissions = std::min(this->query.omissions, (int32_t)n - std::max(needed, 1));
     for (size_t i = 0; i < n; i++) singles.push_back(makeUnit((int32_t)i, 1));
     for (size_t i = 0; i < n; i++) {
       bool neighbors = joinsNext(i);
@@ -1303,11 +1293,6 @@ public:
     if (this->query.correctAbsentCaret && std::ranges::any_of(singles, [](const Unit& unit) {
           return unit.unfinished && unit.candidates > 0;
         })) this->query.loosest = Reading::CORRECTED;
-    if (this->query.omitCaretIfEmpty && mayOmitCaret && n > 1 && requestedOmissions > 0 && matches().empty()) {
-      caret->needed = false;
-      this->query.omissions = std::min(requestedOmissions, (int32_t)n - std::max(needed - 1, 1));
-      omittedCaret = !matches().empty();
-    }
   }
 
   // Parts point into it.
@@ -1318,7 +1303,6 @@ public:
   const Unit& word(size_t place) const { return singles[place]; }
   // The same for a typed word and the next one written together, if they may be.
   const std::optional<Unit>& join(size_t place) const { return joins[place]; }
-  bool caretWasOmitted() const { return omittedCaret; }
 
   static float popularityFactor(const Popularity& p, const std::vector<double>& values) {
     double value = 0.0;

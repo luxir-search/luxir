@@ -12,6 +12,7 @@ namespace luxir {
 thread_local std::unique_ptr<MemPool> MemPool::pool;
 
 MemPool::~MemPool() {
+  while (owned) destroyOwned();
   for (auto i = 1u; i<buffers.size(); i++) {
     char* buf = buffers[i];
 #ifndef NDEBUG
@@ -24,6 +25,22 @@ MemPool::~MemPool() {
     upstream->deallocate(buf, size);
   }
   assert(allocSize == STATIC_BUFFER_SIZE);
+}
+
+void MemPool::destroyOwnedFrom(const save_point& savePoint) noexcept {
+#ifdef MEMPOOL_MALLOC
+  while (owned && owned->end.first > savePoint.first) destroyOwned();
+#else
+  auto index = bufferIdx;
+  while (index > 0) {
+    auto* block = buffers[(size_t)index];
+    if (savePoint >= block + HEADER_SIZE && savePoint <= block + bufferSize(block)) break;
+    --index;
+  }
+  while (owned && (owned->block > index || (owned->block == index && owned->end > savePoint))) {
+    destroyOwned();
+  }
+#endif
 }
 
 // Gives the current block a next one that has room for the allocation.

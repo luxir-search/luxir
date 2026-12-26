@@ -141,6 +141,12 @@ struct ScoreWindow {
   bool canonicalScores = false;
 };
 
+// Supplies an inclusive floor in the producer's score units for each document
+// in an increasing batch of verified matches. False leaves the window floor in use.
+struct ScoreFloorProvider {
+  virtual bool floors(std::span<const int32_t> docs, std::span<float> out) = 0;
+};
+
 // NOTE: no virtual destructor, so subclasses should not be owned or deleted through this type.
 class BulkScorer {
 public:
@@ -202,6 +208,13 @@ public:
   // Weight::tallies(). The windows then end where they are counted to.
   virtual bool attachTally(MatchTally* tally) {
     unused(tally);
+    return false;
+  }
+
+  // A producer may test these floors during pricing, after recording membership.
+  // It still emits canonical scores in its own units.
+  virtual bool attachScoreFloors(ScoreFloorProvider* provider) {
+    unused(provider);
     return false;
   }
 
@@ -418,6 +431,10 @@ public:
   // choose a window and need fresh preparation over the reset's complete
   // input. Preparation/caching provenance is a separate property.
   virtual bool recoverableAsPredicate() const noexcept { return false; }
+
+  // A ranked tally can take the filtered domain directly. Folding those filters
+  // into a surrounding Boolean would hide that tally from the list.
+  virtual bool prefersExternalFiltersForTally() const noexcept { return false; }
 
   // For what a user typed, who has not asked for warnings.
   void planQuietly() { quiet = true; }
@@ -734,6 +751,9 @@ public:
     // Receiving a floor on this scorer's own score saves work, and a floor
     // that skips nothing has negligible cost. False is always conservative.
     bool competitiveFloorPays = false;
+    // This exact scorer has independent price cursors and can price a batch
+    // after its membership cursor has visited the same documents.
+    bool scoresVisitedCandidates = false;
 
     bool hasUnknown() const noexcept {
       return matchState == MatchState::UNKNOWN
@@ -1707,8 +1727,6 @@ public:
       google::protobuf::Arena arena;
     };
 
-    // Only a stack Context owns the arena and planning state it uses.
-    std::unique_ptr<StackState> stackState;
     PlanningContext& planning;
     google::protobuf::Arena& allocationArena;
     // Bound once to the request view or to private standalone storage.
@@ -1731,10 +1749,7 @@ public:
 #endif
     }
 
-    explicit Context(std::unique_ptr<StackState> state)
-      : Context(state->arena, state->planning, state->termFacts) {
-      stackState = std::move(state);
-    }
+    explicit Context(StackState& state) : Context(state.arena, state.planning, state.termFacts) {}
 
   public:
     using Limits = PlanningContext::Limits;
@@ -1756,13 +1771,18 @@ public:
       assert(!planning.inLogicalPhase());
     }
 
-    // Convenience ctor for stack-allocated Contexts (tests, non-arena code).
+    // Convenience ctor for stack-allocated Contexts (tests, non-arena code). The
+    // pool owns the arena and planning state: what is made in the pool after them
+    // is destroyed first, and may still give its memory back to the tracker.
     Context(MemPool& pool, IndexReader& topReader, Limits limits = {},
             std::vector<api::Warning>* warnings = nullptr,
             FilterKeyContext filterKeyContext = {},
             std::shared_ptr<FilterCache::UseRegistry> filterUses = nullptr)
-      : Context(std::make_unique<StackState>(
+      : Context(*pool.make_scoped<StackState>(
             pool, topReader, limits, warnings, filterKeyContext, std::move(filterUses))) {}
+
+    Context(const Context&) = delete;
+    Context& operator=(const Context&) = delete;
 
     static Context* create(google::protobuf::Arena* arena,
                            PlanningContext& planning) {

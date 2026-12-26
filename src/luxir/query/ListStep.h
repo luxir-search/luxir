@@ -50,10 +50,6 @@ struct ListStep {
   // has ended, and where the list does not have them all: with groups, a cap or
   // no page.
   std::optional<std::span<const segdoc>> first = {};
-  // Only reached from an empty list. The final response can report whether
-  // this step produced results with the caret word allowed to be missing.
-  int32_t withoutCaretFrom = -1;
-  bool caretOmitted = false;
   // Where `first` stays unset: what matches these documents, and none that the
   // list has only now. Planned and prepared in step 0.
   Query::SegmentSource* firstSource = nullptr;

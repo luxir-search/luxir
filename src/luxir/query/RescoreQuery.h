@@ -132,10 +132,11 @@ class RescoreQuery final : public Query {
     int32_t misses = 0;
 
     void observe(int32_t doc, bool skipped) {
+      constexpr int32_t patience = 32;
       if (skipped) {
         misses = 0;
-      } else if (++misses >= 32) {
-        int32_t shift = std::min(misses - 32, 8);
+      } else if (++misses >= patience) {
+        int32_t shift = std::min(misses - patience, 8);
         retry = (int32_t)std::min<int64_t>(
             (int64_t)doc + ((int64_t)NumColumnFormat::LEAF_ZONE_SIZE << shift),
             PostingsReader::END);
@@ -484,6 +485,9 @@ public:
   Query* getChild() const { return child; }
   ValueProgram& getProgram() const { return *program; }
   bool hasScoreFactor() const { return factorNode(*program) != UINT32_MAX; }
+  bool prefersExternalFiltersForTally() const noexcept override {
+    return child->getKind() == QueryKind::TYPO && hasScoreFactor();
+  }
   const std::optional<float>& getConstantOutput() const {
     return constantOutput;
   }
@@ -590,7 +594,7 @@ public:
       bool product = needsChildScore && multiplier > 0.0f && query.hasScoreFactor();
       // Only the typed producer guarantees both tallying and canonical,
       // nonnegative scored windows on every matching segment.
-      tallying = product && query.child->getKind() == QueryKind::TYPO && childWeight->tallies();
+      tallying = product && query.prefersExternalFiltersForTally() && childWeight->tallies();
       traits = childWeight->getFlags() & ~IS_CONSTANT_SCORING;
       if (product) {
         // The child's separate count may have relied on an exact candidate
