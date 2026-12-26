@@ -590,3 +590,118 @@ LUXIR_BENCHMARK_CAPTURE(BM_TwoKeySort, rnd_desc, "rnd_i", qb::DESC, nullptr, Two
 LUXIR_BENCHMARK_CAPTURE(BM_TwoKeySort, rnd_desc_uid, "rnd_i", qb::DESC, "uid_s", TwoKeyFilter::NONE);
 LUXIR_BENCHMARK_CAPTURE(BM_TwoKeySort, ties_desc, "ties_i", qb::DESC, nullptr, TwoKeyFilter::NONE);
 LUXIR_BENCHMARK_CAPTURE(BM_TwoKeySort, ties_desc_uid, "ties_i", qb::DESC, "uid_s", TwoKeyFilter::NONE);
+
+// A numeric sort over one segment where some docs have no value: `missing`
+// of every 1000 docs lack the column, whose values either follow doc order or
+// are random. At 0 the column is dense, which is the reference.
+enum class SparseSort { PLAIN, MISSING_FIRST, RANGE, AND };
+
+static void BM_SparseIntSort(benchmark::State& state, bool clustered,
+                             qb::SortDir direction, const char* query,
+                             SparseSort shape = SparseSort::PLAIN,
+                             const char* queryField = "tag_s", int descent = -1) {
+  DescentGuard descentGuard(descent);
+  int64_t missing = state.range(0);
+  int64_t nDocs = 5'000'000;
+  if (luxir::unit_tests) nDocs = LuxirTest::scaleTestWork(200);
+  std::string collection = std::format("sparse_int_sort_bm_{}_{}", missing, nDocs);
+  CollectionHelper helper(collection);
+  std::vector<int32_t> docsPerSeg{(int32_t)nDocs};
+  bool reused = helper.indexMatchesShape(docsPerSeg);
+  if (!reused) {
+    helper.clear();
+    auto iw = helper.getIndexWriter();
+    Inverter& inverter = iw->obtainInverter();
+    Inverter::InputHandler& id = inverter.getIndexHandler("id");
+    Inverter::InputHandler& time = inverter.getIndexHandler("time_i");
+    Inverter::InputHandler& rnd = inverter.getIndexHandler("rnd_i");
+    Inverter::InputHandler& tag = inverter.getIndexHandler("tag_s");
+    Inverter::InputHandler& rare = inverter.getIndexHandler("rare_s");
+    Inverter::InputHandler& pct = inverter.getIndexHandler("pct_s");
+    for (int64_t doc = 0; doc < nDocs; doc++) {
+      SplitMix64 r(doc);
+      inverter.startDoc();
+      id.index(inverter, std::to_string(doc));
+      if ((int64_t)r.rint(1000) >= missing) {
+        time.index(inverter, 10 * doc + (int64_t)r.rint(1000));
+        rnd.index(inverter, r.rint(1'000'000'000));
+      }
+      tag.index(inverter, std::to_string(r.rint(10)));
+      rare.index(inverter, std::to_string(r.rint(1000)));
+      pct.index(inverter, std::to_string(r.rint(100)));
+      inverter.finishDoc();
+    }
+    iw->releaseInverter(inverter, true);
+    helper.commit();
+  }
+
+  auto execute = [&]() -> int64_t {
+    auto req = localReq(LuxirTest::luxirNode->getSearchEngine());
+    req->collection(collection);
+    auto& top = req->topDocs("q").limit(10).fields({"id"});
+    if (query == nullptr) top.allQuery();
+    else if (shape == SparseSort::AND) {
+      top.rawQuery() = qb::boolean(top.mr(), {qb::match(top.mr(), "tag_s", query),
+                                              qb::match(top.mr(), queryField, query)});
+    } else top.matchQuery(queryField, query);
+    if (shape == SparseSort::RANGE) {  // the middle tenth of the times
+      top.filter(qb::range(top.mr(), "time_i", qb::valI64(top.mr(), 9 * nDocs / 2), nullptr,
+                           nullptr, qb::valI64(top.mr(), 11 * nDocs / 2)));
+    }
+    qb::sort(top, clustered ? "time_i" : "rnd_i", direction);
+    if (shape == SparseSort::MISSING_FIRST) {
+      auto& sorts = std::get<api::TopDocs>(top.rawOp().kind).sort;
+      const_cast<api::SortSpec&>(sorts.back()).missing = qb::valStr(top.mr(), "_first");
+    }
+    req->execute(false);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    int64_t current = 0;
+    for (const auto& batch : req->responses) {
+      const auto* list = batch->proto.ops.at("q")->docList();
+      if (list == nullptr) continue;
+      const auto* column = list->columns.find("id");
+      if (column == nullptr) continue;
+      for (const auto& docId : std::get<api::ColStr>(column->kind).v) {
+        current = current * 31 + java_string_hashcode(docId);
+      }
+    }
+    return current;
+  };
+
+  int64_t fingerprint = execute();
+  {
+    SkipStatsScope stats;
+    ASSERT_EQ(fingerprint, execute());
+    recordFieldSortCounters(state);
+  }
+  for (auto _ : state) {
+    int64_t current = execute();
+    benchmark::DoNotOptimize(current);
+    ASSERT_EQ(fingerprint, current);
+  }
+  state.counters["fp"] = fingerprint;
+  state.counters["reused"] = reused;
+}
+
+#define SPARSE_INT_SORT_CAPTURE(name, ...) \
+  LUXIR_BENCHMARK_CAPTURE(BM_SparseIntSort, name, __VA_ARGS__) \
+      ->Arg(0)->Arg(10)->Arg(100)->Arg(500);
+SPARSE_INT_SORT_CAPTURE(clustered_asc, true, qb::ASC, nullptr)
+SPARSE_INT_SORT_CAPTURE(clustered_desc, true, qb::DESC, nullptr)
+SPARSE_INT_SORT_CAPTURE(random_asc, false, qb::ASC, nullptr)
+SPARSE_INT_SORT_CAPTURE(random_desc, false, qb::DESC, nullptr)
+SPARSE_INT_SORT_CAPTURE(clustered_asc_q10pct, true, qb::ASC, "3")
+SPARSE_INT_SORT_CAPTURE(clustered_desc_q10pct, true, qb::DESC, "3")
+SPARSE_INT_SORT_CAPTURE(clustered_desc_range, true, qb::DESC, nullptr, SparseSort::RANGE)
+SPARSE_INT_SORT_CAPTURE(missing_first, true, qb::DESC, nullptr, SparseSort::MISSING_FIRST)
+SPARSE_INT_SORT_CAPTURE(missing_first_q0p1pct, true, qb::DESC, "3", SparseSort::MISSING_FIRST, "rare_s")
+// Few matches a leaf: the priced arm should track the faster of the forced ones.
+SPARSE_INT_SORT_CAPTURE(random_q0p1pct, false, qb::ASC, "3", SparseSort::PLAIN, "rare_s")
+SPARSE_INT_SORT_CAPTURE(random_q0p1pct_off, false, qb::ASC, "3", SparseSort::PLAIN, "rare_s", 0)
+SPARSE_INT_SORT_CAPTURE(random_q0p1pct_on, false, qb::ASC, "3", SparseSort::PLAIN, "rare_s", 1)
+SPARSE_INT_SORT_CAPTURE(random_and, false, qb::ASC, "3", SparseSort::AND, "pct_s")
+SPARSE_INT_SORT_CAPTURE(random_and_off, false, qb::ASC, "3", SparseSort::AND, "pct_s", 0)
+SPARSE_INT_SORT_CAPTURE(random_and_on, false, qb::ASC, "3", SparseSort::AND, "pct_s", 1)
+SPARSE_INT_SORT_CAPTURE(random_q10pct, false, qb::ASC, "3")
+SPARSE_INT_SORT_CAPTURE(random_q10pct_off, false, qb::ASC, "3", SparseSort::PLAIN, "tag_s", 0)
+SPARSE_INT_SORT_CAPTURE(random_q10pct_on, false, qb::ASC, "3", SparseSort::PLAIN, "tag_s", 1)

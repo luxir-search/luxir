@@ -135,7 +135,7 @@ whole machine. Designed from the start for parallelism on modern hardware.
   work while preserving exact top-k results.
 - **Sort pruning:** Field-sorted top-k queries skip whole blocks of values
   that cannot be competitive. Per-block min/max zone maps enable pruning
-  even without a points (BKD) index.
+  even without a points (BKD) index, also when some documents have no value.
 - **Range pruning:** Numeric ranges and value sets skip irrelevant column
   blocks, accept fully covered blocks, and inspect only the values that
   need it: crossing blocks are split by their 512-value leaf zones, and

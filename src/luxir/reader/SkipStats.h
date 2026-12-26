@@ -370,7 +370,7 @@ struct SkipStats {
   static inline int64_t fieldSortSeedFillAborts = 0;
   static inline int64_t fieldSortSeedRounds = 0;
   static inline int64_t fieldSortSeedPass2Skips = 0;
-  // Plugin sort keys (SortKeyPruner): segments seeded through seedWindows,
+  // Sparse numeric columns and plugin sort keys: segments seeded by windows,
   // and the windows run before their sweep; the seeded segments that ran
   // through a pull scorer (no match-window product); the rounds after the
   // first one asked for more windows because the heap was not full; the
