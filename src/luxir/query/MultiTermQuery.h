@@ -138,8 +138,8 @@ public:
 
     void fillWindowBits(std::span<uint64_t> windowBits, int32_t windowStart,
                         int32_t windowEnd) override {
-      assert(windowStart >= 0 && windowEnd >= windowStart && windowEnd <= maxDoc);
-      bits.orRange(windowBits, windowStart, windowEnd);
+      assert(windowStart >= 0 && windowEnd >= windowStart && windowEnd <= bits.size());
+      if (maxDoc != 0) bits.orRange(windowBits, windowStart, windowEnd);  // 0 when exhausted
     }
 
     DocsFreqEnum* windowFilterProbeDocsEnum() override { return nullptr; }

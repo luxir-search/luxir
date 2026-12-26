@@ -103,6 +103,21 @@ inline uint32_t nonzeroWords(const uint64_t* words, int32_t count) {
 #endif
 }
 
+// The first of words [from, to) that is not zero, or to. A near one is found by
+// branches, which the CPU mostly predicts, a far one by groups.
+inline int32_t nextNonzeroWord(const uint64_t* words, int32_t from, int32_t to) {
+  for (int32_t near = std::min(from + 4, to); from < near; from++) {
+    if (words[from] != 0) return from;
+  }
+  for (; to - from >= 8; from += 8) {
+    uint32_t found = nonzeroWords(words + from, 8);
+    if (found != 0) return from + std::countr_zero(found);
+  }
+  if (from == to) return to;
+  uint32_t found = nonzeroWords(words + from, to - from);
+  return found != 0 ? from + std::countr_zero(found) : to;
+}
+
 // Design:
 //   - Need ability to efficiently find the rank of a value (i.e. the number of values that come before it)
 //     Motivation: bitsets are often used with parallel arrays (i.e. doc values, where each entry has a document id

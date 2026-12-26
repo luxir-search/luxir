@@ -98,17 +98,14 @@ protected:
     int32_t index = target - windowStart;
     int32_t word = index >> 6;
     uint64_t bits = windowBits[(size_t) word] & (~0ULL << (index & 63));
-    while (true) {
-      if (bits != 0) {
-        int32_t found = windowStart + (word << 6) + (int32_t) std::countr_zero(bits);
-        return found < windowEnd ? found : PostingsReader::END;
-      }
-      word++;
-      if (word >= WINDOW_WORDS || windowStart + (word << 6) >= windowEnd) {
-        return PostingsReader::END;
-      }
+    if (bits == 0) {
+      int32_t words = (windowEnd - windowStart + 63) >> 6;
+      word = screaming::nextNonzeroWord(windowBits.data(), word + 1, words);
+      if (word == words) return PostingsReader::END;
       bits = windowBits[(size_t) word];
     }
+    int32_t found = windowStart + (word << 6) + (int32_t) std::countr_zero(bits);
+    return found < windowEnd ? found : PostingsReader::END;
   }
 
   // OR a slice of the current window into a caller's possibly unaligned window.
@@ -134,28 +131,22 @@ protected:
   // membership window decodes only the postings blocks its span covers; with
   // no match before fillEnd, returns a resume point >= fillEnd without moving.
   int32_t seek(int32_t target, int32_t fillEnd = PostingsReader::END) {
-    int32_t end = std::min(maxDoc, fillEnd);
-    if (target >= maxDoc) {
-      return docid = PostingsReader::END;
-    }
     int32_t found = findInWindow(target);
-    if (found == PostingsReader::END && target >= windowStart) {
-      // Every fill leaves nextWindowTarget valid, and no match before it.
-      target = std::max(target, nextWindowTarget);
-    }
-    while (found == PostingsReader::END) {
-      if (target >= end) {
-        return target >= maxDoc ? docid = PostingsReader::END : target;
-      }
+    return found != PostingsReader::END ? docid = found : seekBehindWindow(target, fillEnd);
+  }
+
+  LUXIR_NOINLINE int32_t seekBehindWindow(int32_t target, int32_t fillEnd) {
+    int32_t end = std::min(maxDoc, fillEnd);
+    // Every fill leaves nextWindowTarget valid, and no match before it.
+    if (target >= windowStart) target = std::max(target, nextWindowTarget);
+    while (target < end) {
       static_cast<Derived*>(this)->fillWindow(target, end);
       assert(target < windowEnd && windowEnd <= end && nextWindowTarget >= windowEnd);
-      found = findInWindow(target);
-      if (found != PostingsReader::END) {
-        break;
-      }
+      int32_t found = findInWindow(target);
+      if (found != PostingsReader::END) return docid = found;
       target = nextWindowTarget;
     }
-    return docid = found;
+    return target >= maxDoc ? docid = PostingsReader::END : target;
   }
 
 public:
@@ -182,7 +173,8 @@ public:
     skipCount(SkipStats::countBulkFillCalls);
     int32_t from = std::max({start, answered, docid});
     while (from < end) {
-      int32_t first = docid >= from ? docid : seek(from, end);
+      // An exhausted scorer keeps its doc but has no window.
+      int32_t first = docid >= from && docid < windowEnd ? docid : seek(from, end);
       if (first >= end) {
         answered = first;
         break;
@@ -239,7 +231,7 @@ protected:
         ? PostingsReader::END : gatheredBits().nextSetBit(this->windowEnd);
   }
 
-  void exhaust() override { this->maxDoc = 0; }
+  void exhaust() override { this->maxDoc = this->windowEnd = 0; }
 };
 
 // Retains a live docs cursor for every term and consults all of them each

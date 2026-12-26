@@ -1525,19 +1525,14 @@ public:
       int32_t index = target - iterWindowStart;
       int32_t word = index >> 6;
       uint64_t bits = iterBits[(size_t)word] & (~0ULL << (index & 63));
-      while (true) {
-        if (bits != 0) {
-          int32_t found = iterWindowStart + (word << 6)
-              + (int32_t)std::countr_zero(bits);
-          return found < iterWindowEnd ? found : PostingsReader::END;
-        }
-        word++;
-        if (word >= ITER_WINDOW_WORDS
-            || iterWindowStart + (word << 6) >= iterWindowEnd) {
-          return PostingsReader::END;
-        }
+      if (bits == 0) {
+        int32_t words = (iterWindowEnd - iterWindowStart + 63) >> 6;
+        word = screaming::nextNonzeroWord(iterBits.data(), word + 1, words);
+        if (word == words) return PostingsReader::END;
         bits = iterBits[(size_t)word];
       }
+      int32_t found = iterWindowStart + (word << 6) + (int32_t)std::countr_zero(bits);
+      return found < iterWindowEnd ? found : PostingsReader::END;
     }
 
     int32_t seek(int32_t target) {

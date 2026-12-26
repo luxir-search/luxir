@@ -467,8 +467,13 @@ TEST_F(ScreamingTest, nonzeroWords) {
     // Exactly as long as the words, so that a read past them is seen.
     auto words = std::make_unique<uint64_t[]>((size_t) size);
     for (int32_t i = 0; i < size; i++) words[(size_t) i] = random() % 8 < density ? 1ULL << random() % 64 : 0;
-    int32_t from = (int32_t) (random() % (uint32_t) size);
-    int32_t count = 1 + (int32_t) (random() % (uint32_t) std::min(8, size - from));
+    int32_t from = (int32_t) (random() % (uint32_t) (size + 1));
+    int32_t to = from + (int32_t) (random() % (uint32_t) (size - from + 1));
+    int32_t first = from;
+    while (first < to && words[(size_t) first] == 0) first++;
+    EXPECT_EQ(first, screaming::nextNonzeroWord(words.get(), from, to));
+    int32_t count = std::min(8, to - from);
+    if (count == 0) continue;
     uint32_t mask = 0;
     for (int32_t i = 0; i < count; i++) mask |= (uint32_t) (words[(size_t) (from + i)] != 0) << i;
     EXPECT_EQ(mask, screaming::nonzeroWords(words.get() + from, count));

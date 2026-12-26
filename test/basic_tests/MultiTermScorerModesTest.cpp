@@ -976,6 +976,27 @@ TEST_F(MultiTermScorerModesTest, smallBucketKeepsTheCursors) {
   EXPECT_EQ(0, SkipStats::multitermUnionBuilds);
 }
 
+// A score floor above the constant leaves no window, also not for the doc that
+// the scorer is on.
+TEST_F(MultiTermScorerModesTest, exhaustedUnionFillsNoWindow) {
+  TestIndex ti;
+  TestField field(ti, "body_w");
+  buildCorpus(field, {{3, "qa"}, {70, "qb"}, {130, "qa"}, {200, "other"}});
+  for (ScorerMode mode : {ScorerMode::FORCE_EAGER, ScorerMode::FORCE_WINDOWED, ScorerMode::FORCE_HEAP}) {
+    ScorerModeGuard guard(mode);
+    Query::Context context(ti.pool, *ti.reader);
+    PrefixQuery query("body_w", "q");
+    auto* weight = query.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING);
+    auto* scorer = weight->createScorer(ti.pool, ti.reader->segments()[0]);
+    EXPECT_EQ(70, scorer->advance(5));
+    scorer->setMinCompetitiveScore(2.0f);
+    std::array<uint64_t, 3> bits{};
+    scorer->fillWindowBits(bits, 0, 192);
+    EXPECT_EQ((std::array<uint64_t, 3>{}), bits);
+    EXPECT_EQ(PostingsReader::END, scorer->next());
+  }
+}
+
 // All consumers of an expansion read one set, which is charged once and goes
 // with the segment.
 TEST_F(MultiTermScorerModesTest, consumersShareOneSet) {
