@@ -925,6 +925,12 @@ each kind promises. The declaration must hold for every input under the given
 params, because queries rely on it without checking: a filter that also emits
 the single words must not declare `PAIRS`.
 
+It must also hold for data an earlier version of the plugin indexed. Segments
+do not record what a filter declared, so changing a default gram length, the
+separator, the filler or the emitted terms makes queries on the field silently
+miss documents in older segments. Make such a change under a new filter name,
+or reindex.
+
 Pairs replace a phrase only when no stage of the field's analyzer puts two
 tokens at one position, which `tokenLocal = true` promises (see above).
 
