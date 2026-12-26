@@ -2579,6 +2579,11 @@ public:
               std::optional<Query::ScorerSupplier::MembershipWork> walkWork;
               std::optional<ExactDomainSortCosts::Rest> walkRest;
               if (!usedBulk && supplier != nullptr && maySkipNoncompetitiveDocs
+                  && fieldCollector->rankedKeys.has_value()) {
+                auto work = walkMembershipWork(*supplier, collectorFilter, seg.maxDoc());
+                fieldCollector->setWalkCard((int64_t)std::max(1.0, work.matches));
+              }
+              if (!usedBulk && supplier != nullptr && maySkipNoncompetitiveDocs
                   && fieldCollector->topCount > 0
                   && fieldCollector->primaryKeys.has_value()) {
                 walkWork = walkMembershipWork(*supplier, collectorFilter,
@@ -2680,7 +2685,7 @@ public:
                     plan.available != Query::ScorerSupplier::BulkAnswer::YES
                     || plan.supportsMatchWindows
                         != Query::ScorerSupplier::BulkAnswer::YES;
-                // A primary pruner's seed windows (a plugin sort key's) fill
+                // Seed windows (a plugin sort key's or a sparse column's) fill
                 // the heap with real matches near the best keys before the
                 // pruned sweep, through the same repositioned product.
                 bool seedWindows = !plannedNo && maySkipNoncompetitiveDocs

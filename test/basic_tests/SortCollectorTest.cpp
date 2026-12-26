@@ -30,6 +30,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <tuple>
 #include <utility>
 
@@ -2550,6 +2551,190 @@ TEST_F(SortCollectorTest, fieldSortConstantCountWithoutCacheIsPerSegment) {
     return resultIds(*req);
   };
   EXPECT_EQ(run(true), run(false));
+}
+
+// A sparse numeric column's zones cover value ranks. Pruning by them must give
+// the order computed here from the values, wherever the docs without a value
+// lie and wherever they sort: at the start, middle and end of a segment, in
+// all of one, in none, and in half of one. A sparse segment holds the best
+// times of either direction.
+TEST_F(SortCollectorTest, sparseNumericPruningMatchesTheValues) {
+  CollectionHelper helper;
+  helper.getIndexWriter()->setMergeFactor(100);
+  constexpr int32_t kDocsPerSeg = 9000;
+  constexpr int32_t kSegments = 4;
+  struct Row {
+    bool alpha = false, live = true, present = false;
+    int64_t time = 0, random = 0, ties = 0;
+  };
+  std::vector<Row> rows;
+  std::vector<std::string> deleted;
+  SplitMix64 r(11);
+  for (int32_t seg = 0; seg < kSegments; seg++) {
+    CollectionHelper::UpdateBuilder batch;
+    for (int32_t i = 0; i < kDocsPerSeg; i++) {
+      Row row;
+      int32_t id = (int32_t)rows.size();
+      row.alpha = r.rint(10) == 0;
+      row.present = seg == 0 ? i >= 700 && i < 8800 && r.rint(100) != 0
+          : seg == 3 ? r.rint(2) == 0 : seg == 2;
+      row.time = 10 * (int64_t)id + (int64_t)r.rint(500);
+      row.random = (int64_t)r.rint(1'000'000);
+      row.ties = (int64_t)r.rint(3);
+      std::string name = std::to_string(id);
+      Doc doc = flatdoc("id", name, "id_s", name, "body_w", row.alpha ? "alpha" : "other",
+                        "group_s", std::to_string(id % 40));
+      if (row.present) {
+        doc.push_back(NameVal{"time_i", row.time});
+        doc.push_back(NameVal{"rand_i", row.random});
+        doc.push_back(NameVal{"ties_i", row.ties});
+      }
+      batch.add(doc);
+      if (seg != 1 && r.rint(50) == 0) {
+        row.live = false;
+        deleted.push_back(name);
+      }
+      rows.push_back(row);
+    }
+    ASSERT_TRUE(helper.submit(batch.commit()).success);
+  }
+  ASSERT_TRUE(helper.deleteByIds(deleted, UpdateMessage::COMMIT).success);
+  ASSERT_EQ((size_t)kSegments, helper.getIndexWriter()->snapshots.readers.getReader()->segments().size());
+
+  struct Shape {
+    std::string_view field;
+    qb::SortDir dir;
+    std::string_view missing;  // "", "_first" or a literal
+    int64_t literal = 0;
+    bool secondary = false;
+    bool collapsed = false;                               // by group_s
+    std::optional<std::pair<int64_t, int64_t>> times{};  // a filter: [first, second)
+  };
+  auto valueOf = [](const Row& row, std::string_view field) {
+    return field == "time_i" ? row.time : field == "rand_i" ? row.random : row.ties;
+  };
+  auto want = [&](const Shape& shape, bool alpha, int32_t limit) {
+    using Key = std::tuple<int, int64_t, int64_t, int32_t>;
+    std::vector<Key> keys;
+    int64_t sign = shape.dir == qb::DESC ? -1 : 1;
+    for (int32_t id = 0; id < (int32_t)rows.size(); id++) {
+      const Row& row = rows[(size_t)id];
+      if (!row.live || (alpha && !row.alpha)) continue;
+      if (shape.times && !(row.present && row.time >= shape.times->first
+                           && row.time < shape.times->second)) continue;
+      int edge = row.present || shape.missing == "literal" ? 0 : shape.missing == "_first" ? -1 : 1;
+      int64_t value = row.present ? valueOf(row, shape.field) : edge == 0 ? shape.literal : 0;
+      // The second clause sorts descending with its missing values last.
+      int64_t second = !shape.secondary ? 0
+          : row.present ? -row.random : std::numeric_limits<int64_t>::max();
+      keys.emplace_back(edge, sign * value, second, id);
+    }
+    if (shape.collapsed) {
+      std::sort(keys.begin(), keys.end());
+      std::set<int32_t> seen;
+      std::erase_if(keys, [&](const Key& key) { return !seen.insert(std::get<3>(key) % 40).second; });
+    }
+    size_t top = std::min((size_t)limit, keys.size());
+    std::partial_sort(keys.begin(), keys.begin() + (ptrdiff_t)top, keys.end());
+    std::vector<std::string> ids;
+    for (size_t i = 0; i < top; i++) ids.push_back(std::to_string(std::get<3>(keys[i])));
+    return ids;
+  };
+  int64_t skipped = 0, seeded = 0;
+  auto run = [&](const Shape& shape, bool alpha, int32_t limit, bool pull) {
+    FieldSortBulkGuard bulkGuard(pull);
+    SortSkipStatsGuard stats;
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("main").topDocs("q").limit(limit).fields({"id_s"});
+    if (alpha) top.matchQuery("body_w", "alpha");
+    else top.allQuery();
+    qb::sort(top, shape.field, shape.dir);
+    if (!shape.missing.empty()) {
+      auto& sorts = std::get<api::TopDocs>(top.rawOp().kind).sort;
+      auto* missing = shape.missing == "literal" ? qb::valI64(top.mr(), shape.literal)
+                                                 : qb::valStr(top.mr(), shape.missing);
+      const_cast<api::SortSpec&>(sorts.back()).missing = missing;
+    }
+    if (shape.secondary) qb::sort(top, "rand_i", qb::DESC);
+    if (shape.times) {
+      top.filter(qb::range(top.mr(), "time_i", qb::valI64(top.mr(), shape.times->first), nullptr,
+                           nullptr, qb::valI64(top.mr(), shape.times->second)));
+    }
+    if (shape.collapsed) {
+      auto* collapse = api::build::allocMessage<api::Collapse>(top.mr());
+      api::build::allocArray(collapse->field, 1, top.mr())[0] = "group_s";
+      std::get<api::TopDocs>(top.rawOp().kind).collapse = collapse;
+    }
+    req->execute(false);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    skipped = SkipStats::fieldSortBlocksSkipped + SkipStats::fieldSortLeavesSkipped;
+    seeded = SkipStats::fieldSortSeedWindowActivations;
+    std::vector<std::string> ids;  // of every batch of a long list
+    for (const auto* response : req->responses) {
+      const auto* list = response->proto.ops.at("q")->docList();
+      const auto* column = list == nullptr ? nullptr : list->columns.find("id_s");
+      if (column == nullptr) continue;
+      for (auto id : std::get<api::ColStr>(column->kind).v) ids.emplace_back(id);
+    }
+    return ids;
+  };
+
+  for (std::string_view field : {"time_i", "rand_i", "ties_i"}) {
+    int64_t middle = field == "time_i" ? 45'000 : field == "rand_i" ? 500'000 : 1;
+    for (qb::SortDir dir : {qb::ASC, qb::DESC}) {
+      for (std::string_view missing : {"", "_first", "literal"}) {
+        for (bool secondary : {false, true}) {
+          Shape shape{field, dir, missing, middle, secondary};
+          for (bool alpha : {false, true}) {
+            for (int32_t limit : {1, 10, 700, 5000}) {
+              for (bool pull : {false, true}) {
+                SCOPED_TRACE(std::format("{} dir={} missing={} secondary={} alpha={} limit={} pull={}",
+                                         field, (int)dir, missing, secondary, alpha, limit, pull));
+                ASSERT_EQ(want(shape, alpha, limit), run(shape, alpha, limit, pull));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Groups, and a range on the sort field (its every match has a value), which
+  // leaves the best leaves of the column outside.
+  for (std::string_view field : {"time_i", "rand_i"}) {
+    for (qb::SortDir dir : {qb::ASC, qb::DESC}) {
+      for (bool collapsed : {false, true}) {
+        for (bool ranged : {false, true}) {
+          for (bool alpha : {false, true}) {
+            for (int32_t limit : {1, 10, 700}) {
+              for (bool pull : {false, true}) {
+                SCOPED_TRACE(std::format("{} dir={} collapsed={} ranged={} alpha={} limit={} pull={}",
+                                         field, (int)dir, collapsed, ranged, alpha, limit, pull));
+                Shape shape{field, dir, "", 0, false, collapsed};
+                if (ranged) shape.times.emplace(20'000, 320'000);
+                ASSERT_EQ(want(shape, alpha, limit), run(shape, alpha, limit, pull));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Either direction of a doc-ordered column skips, and so do ties and values in
+  // random order. The best leaves seed the heap where they are few.
+  for (qb::SortDir dir : {qb::ASC, qb::DESC}) {
+    for (std::string_view field : {"time_i", "rand_i", "ties_i"}) {
+      SCOPED_TRACE(std::format("{} dir={}", field, (int)dir));
+      run({field, dir, ""}, true, 1, false);
+      EXPECT_GT(skipped, 0);
+      for (bool pull : {false, true}) {
+        run({field, dir, ""}, false, 1, pull);
+        EXPECT_GT(skipped, 0);
+        if (field == "time_i") { EXPECT_GT(seeded, 0); }
+      }
+    }
+  }
 }
 
 // Zone-based competitive pruning must return exactly what exhaustive
