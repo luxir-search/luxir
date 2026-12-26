@@ -51,18 +51,15 @@ Oracle::Document doc(std::initializer_list<std::string_view> titles,
 // k1 = 0 makes a word's score its idf, whatever its tf and the field's length.
 Oracle::Query query(std::string_view text, float k1 = 0.0f) {
   Oracle::Query q;
-  std::string plain(text);
-  if (plain.ends_with('*')) {
-    q.unfinished = true;
-    plain.pop_back();
-  }
-  std::string spaces = plain;
+  std::string spaces(text);
   std::ranges::replace(spaces, '-', ' ');
-  for (const auto& token : value(spaces)) q.places.push_back({token.text, token.position});
-  size_t at = 0;
-  for (size_t i = 0; i + 1 < q.places.size(); i++) {
-    at = plain.find(q.places[i].word, at) + q.places[i].word.size();
-    if (plain[at] == '-') q.places[i].next = Oracle::Link::HYPHEN;
+  size_t end = 0;
+  for (auto& token : value(spaces)) {
+    end = text.find(token.text, end) + token.text.size();
+    bool unfinished = token.text.ends_with('*');
+    if (unfinished) token.text.pop_back();
+    auto next = end < text.size() && text[end] == '-' ? Oracle::Link::HYPHEN : Oracle::Link::SPACE;
+    q.places.push_back({std::move(token.text), token.position, next, false, unfinished});
   }
   q.fields.push_back({.name = "title", .bm25 = {k1, 0.75f}});
   return q;
@@ -440,11 +437,15 @@ TEST(TypoOracleTest, wordAtTheCaret) {
   EXPECT_EQ(scores(docs, query("iphonx*")), (Scores{0.2f * u, 0.2f * u, 0.2f * u, 0, 0.2f * u}));
   // Something does: its own. A split does not make them a further edit.
   u = idf(1, 4);
-  EXPECT_EQ(scores({doc({"iphonxa"}), doc({"iphonez"}), doc({"iphonez"}), doc({"iph onx"})},
+  EXPECT_EQ(scores({doc({"iphonxa"}), doc({"iphonez"}), doc({"iphonez"}), doc({"iph onxyz"})},
                    query("iphonx*")), (Scores{u, 0.2f * u, 0.2f * u, 0.5f * u}));
-  // From six letters, and a missing last letter is two edits.
-  EXPECT_EQ(scores(docs, query("iphox*")), (Scores{0, 0, 0, 0, 0}));
-  EXPECT_EQ(scores(docs, query("iphonex*")), (Scores{0, 0.2f * idf(1, 5), 0, 0, 0}));
+  // Explicit lengths apply at the caret. The shorter indexed word is also
+  // eligible as a whole-word correction when nothing begins as typed.
+  u = idf(2, 5);
+  auto five = query("iphox*");
+  five.lengths = std::pair(5, 9);
+  EXPECT_EQ(scores(docs, five), (Scores{0.2f * u, 0.2f * u, 0.2f * u, 0, 0.2f * u}));
+  EXPECT_EQ(scores(docs, query("iphonex*")), (Scores{0.2f * u, 0.2f * u, 0, 0, 0.2f * u}));
   // tf 1, once per document.
   EXPECT_EQ(scores({doc({"ab ac ad"}), doc({"ab x x"})}, query("a*", 1.2f))[0],
             scores({doc({"ab ac ad"}), doc({"ab x x"})}, query("a*", 1.2f))[1]);
@@ -457,6 +458,71 @@ TEST(TypoOracleTest, wordAtTheCaret) {
   // No marks.
   EXPECT_EQ(scores({doc({"wi-fi"})}, query("wifi*")), (Scores{0}));
   EXPECT_EQ(scores({doc({"wi-fi"})}, query("wi fi*")), (Scores{0}));
+}
+
+TEST(TypoOracleTest, caretBeforeFinishedWords) {
+  std::vector docs{doc({"dune messiah novel"}), doc({"dune messiah story"}), doc({"dunebuggy messiah novel"})};
+  EXPECT_EQ(scores(docs, query("dune mess* novel")),
+            (Scores{idf(2, 3) + idf(3, 3) + idf(2, 3), 0, 0}));
+  EXPECT_EQ(scores({doc({"tshirts novel"}), doc({"tshirts story"})}, query("t-shi* novel")),
+            (Scores{idf(2, 2) + idf(1, 2), 0}));
+}
+
+TEST(TypoOracleTest, beginningKeepsOnlyNearestCorrections) {
+  auto q = query("abcdefghij*");
+  std::vector docs{doc({"abcdefghik"}), doc({"abcdefghxk"}), doc({"abcdefghxk"}), doc({"abcdefghijz"})};
+  EXPECT_EQ(scores(docs, q), (Scores{0.2f * idf(1, 4), 0, 0, idf(1, 4)}));
+  docs.pop_back();
+  EXPECT_EQ(scores(docs, q), (Scores{0.2f * idf(1, 3), 0, 0}));
+  // The high-count term beats byte order. Among equal counts the last bytes
+  // lose the 64th slot. All 65 candidates are one substitution away.
+  docs.clear();
+  for (int i = 0; i < 65; i++) docs.push_back(doc({std::format("abcdefghik{:02}", i)}));
+  docs.push_back(docs.back());
+  Oracle oracle(docs, q);
+  const auto& word = oracle.word(0);
+  EXPECT_EQ(word.candidates, 65);
+  EXPECT_EQ(word.spellings.size(), 65u); // the typed beginning and 64 corrections
+  EXPECT_NE(word.find(Kind::CORRECTION, "abcdefghik62"), nullptr);
+  EXPECT_EQ(word.find(Kind::CORRECTION, "abcdefghik63"), nullptr);
+  EXPECT_NE(word.find(Kind::CORRECTION, "abcdefghik64"), nullptr);
+}
+
+TEST(TypoOracleTest, beginningNeedsOneMoreLetterPerEdit) {
+  auto found = [](std::string_view text, std::string_view corrected, bool present,
+                  std::optional<std::pair<int32_t, int32_t>> lengths = {}) {
+    auto q = query(text);
+    q.lengths = lengths;
+    // The longer indexed term can only enter through the beginning reading.
+    std::vector docs{doc({std::string(corrected) + "zzz"})};
+    if (present) docs.push_back(doc({q.places[0].word}));
+    return Oracle(docs, q).match(0).has_value();
+  };
+  EXPECT_FALSE(found("abcd*", "abcx", false));
+  EXPECT_TRUE(found("abcde*", "abcdx", false));
+  EXPECT_FALSE(found("abcde*", "abcdx", true));
+  EXPECT_TRUE(found("abcdef*", "abcdex", true));
+  EXPECT_FALSE(found("abcdefg*", "abcdexx", false));
+  EXPECT_TRUE(found("abcdefgh*", "abcdefxx", false));
+  EXPECT_FALSE(found("abcdefghi*", "abcdefgxx", true));
+  EXPECT_TRUE(found("abcdefghij*", "abcdefghxx", true));
+  EXPECT_TRUE(found("abcd*", "abcx", false, std::pair(4, 5)));
+  EXPECT_TRUE(found("abcde*", "abcdx", false, std::pair(4, 5)));
+  EXPECT_TRUE(found("abcde*", "abcxx", false, std::pair(4, 5)));
+  EXPECT_TRUE(found("abcdef*", "abcdxx", false, std::pair(4, 5)));
+}
+
+TEST(TypoOracleTest, splitAtTheCaret) {
+  auto shortHalf = query("newy*");
+  shortHalf.lengths = std::pair(5, 9);
+  EXPECT_EQ(scores({doc({"new york"})}, shortHalf), (Scores{0}));
+  EXPECT_EQ(scores({doc({"new york"})}, query("newyo*")), (Scores{0.5f * idf(1, 1)}));
+  // The finished split is too rare. The begun split scores one occurrence
+  // at the same length and exact "yo" gets no bonus.
+  auto q = query("newyo*", 1.2f);
+  auto s = scores({doc({"new yo new yo"}), doc({"new york x x"}), doc({"newyo x x x"}), doc({"newyo x x x"})}, q);
+  EXPECT_FLOAT_EQ(s[0], 0.5f * idf(2, 4) / 2.2f);
+  EXPECT_EQ(s[0], s[1]);
 }
 
 TEST(TypoOracleTest, explanation) {

@@ -1,0 +1,959 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Windows of documents side by side, 1 << shift of them in each.
+struct Windows {
+  int32_t base = 0;
+  int32_t end = 0;
+  int shift = 0;
+
+  size_t count() const { return ((size_t)(end - base) + (1u << shift) - 1) >> shift; }
+  size_t of(int32_t doc) const { return (size_t)(doc - base) >> shift; }
+};
+
+// Where a term may have documents, and the most that one of them can score there. A
+// long list tells it by its blocks, or by groups of them. Of a short one, which is
+// a single block, the documents are read.
+class TermOutline {
+public:
+  // Windows are looked at from afar, all of them, and some then from close up.
+  enum Distance { FAR, CLOSE };
+
+private:
+  std::span<int32_t> docs;  // of a short list
+  float highest = 0.0f;     // of any document
+  ImpactsIndex impacts;
+  // For each distance, the first document or block that is not behind the last
+  // windows, and the first group.
+  std::array<int32_t, 2> at = {};
+  std::array<int32_t, 2> group = {};
+
+  template <class LastDoc, class Highest>
+  static void raise(const Windows& windows, int32_t& at, int32_t count, float* to, LastDoc&& lastDoc,
+                    Highest&& highest) {
+    for (int32_t from = windows.base; at < count; at++) {
+      int32_t last = std::min(lastDoc(at), windows.end - 1);
+      float here = highest(at);
+      for (size_t w = windows.of(from); w <= windows.of(last); w++) to[w] = std::max(to[w], here);
+      from = last + 1;
+      if (from == windows.end) break;
+    }
+  }
+
+public:
+  TermOutline(MemPool& pool, const TermsEnum::PostingsState& state, const Similarity::BM25Scorer& bm25,
+              float weight, bool once = false) {
+    if (state.docsEnd == state.docsStart) {
+      docs = pool.make_span<int32_t>(1);
+      docs[0] = state.pulsedDoc;
+      highest = roundedClauseScore(weight * (once ? bm25.score(1.0f, 0) : bm25.highestScore()));
+      return;
+    }
+    auto& list = *pool.make<DocsOnlyEnum>(state);
+    impacts.build(pool, list, bm25, weight, true, once);
+    highest = impacts.globalMaxImpact();
+    if (state.docFreq >= Postings::DOCS_BLOCK_SIZE) return;
+    docs = pool.make_span<int32_t>((size_t)state.docFreq);
+    for (int32_t& doc : docs) doc = list.nextDoc();
+  }
+
+  // Raises the score of each window that may have a document. Windows ascend. A list
+  // with more than mostBlocks is looked at by groups.
+  void raise(const Windows& windows, Distance distance, int64_t mostBlocks, float* to) {
+    int32_t& from = at[distance];
+    if (!docs.empty()) {
+      const int32_t* end = docs.data() + docs.size();
+      const int32_t* doc = screaming::gallopLowerBound((const int32_t*)docs.data() + from, end, windows.base);
+      for (; doc < end && *doc < windows.end; doc++) {
+        float& score = to[windows.of(*doc)];
+        score = std::max(score, highest);
+      }
+      from = (int32_t)(doc - docs.data());
+    } else if (impacts.blockCount() > mostBlocks) {
+      int32_t& first = group[distance];
+      first = impacts.groupContainingFrom(first, windows.base);
+      raise(windows, first, impacts.numGroups(), to, [&](int32_t g) { return impacts.groupLastDoc(g); },
+            [&](int32_t g) { return impacts.maxGroupImpactInRange(g, g); });
+    } else {
+      from = impacts.blockContainingFrom(from, windows.base);
+      raise(windows, from, impacts.blockCount(), to, [&](int32_t b) { return impacts.lastDoc(b); },
+            [&](int32_t b) { return impacts.impact(b); });
+    }
+  }
+};
+
+inline constexpr int32_t PRICE_BATCH = 128;
+
+struct NormMask {
+  std::span<const uint64_t> bits;
+  int32_t start, end;
+
+  uint64_t word(int32_t doc) const {
+    if (doc >= end || doc + 64 <= start) return 0;
+    int32_t offset = doc - start;
+    uint64_t found;
+    if (offset < 0) found = bits.front() << -offset;
+    else {
+      size_t index = (size_t)offset >> 6;
+      int shift = offset & 63;
+      found = bits[index] >> shift;
+      if (shift && index + 1 < bits.size()) found |= bits[index + 1] << (64 - shift);
+    }
+    if (end - doc < 64) found &= ~0ULL >> (64 - (end - doc));
+    return found;
+  }
+};
+
+// Reads the minimum under the intersection without moving a postings cursor.
+// 256 means there is no member. Zero can also be the bound when scalar probes
+// would cost too much, independent of which norm layout the field uses.
+int32_t leastNorm(const NormsReader* norms, const NormMask& candidates, const NormMask& prefix,
+                  int32_t from, int32_t to) {
+  auto bitsAt = [&](int32_t doc) {
+    uint64_t bits = candidates.word(doc) & prefix.word(doc);
+    if (doc < from) bits &= ~0ULL << (from - doc);
+    if (to - doc < 64) bits &= ~0ULL >> (64 - (to - doc));
+    return bits;
+  };
+  int32_t base = from & ~63;
+  if (!norms || norms->isConstant()) {
+    for (int32_t doc = base; doc < to; doc += 64) {
+      if (bitsAt(doc)) return norms ? norms->constantValue() : 0;
+    }
+    return 256;
+  }
+  const auto* flat = norms->flatBase();
+#if defined(__AVX512BW__)
+  if (flat) {
+    __m512i least = _mm512_set1_epi8(-1);
+    uint64_t any = 0;
+    for (int32_t doc = base; doc < to; doc += 64) {
+      uint64_t bits = bitsAt(doc);
+      any |= bits;
+      least = _mm512_min_epu8(least, _mm512_mask_loadu_epi8(_mm512_set1_epi8(-1), bits, flat + doc));
+    }
+    if (!any) return 256;
+    __m256i half = _mm256_min_epu8(_mm512_castsi512_si256(least), _mm512_extracti64x4_epi64(least, 1));
+    __m128i part = _mm_min_epu8(_mm256_castsi256_si128(half), _mm256_extracti128_si256(half, 1));
+    part = _mm_min_epu8(part, _mm_srli_si128(part, 8));
+    part = _mm_min_epu8(part, _mm_srli_si128(part, 4));
+    part = _mm_min_epu8(part, _mm_srli_si128(part, 2));
+    part = _mm_min_epu8(part, _mm_srli_si128(part, 1));
+    return _mm_cvtsi128_si32(part) & 255;
+  }
+#elif defined(__GNUC__) || defined(__clang__)
+  if (flat) {
+    using Bytes = uint8_t __attribute__((vector_size(16)));
+    using Halves = uint64_t __attribute__((vector_size(16)));
+    constexpr Bytes positions{1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    constexpr uint64_t repeat = 0x0101010101010101ULL;
+    Bytes least = (Bytes)Halves{~0ULL, ~0ULL};
+    int32_t tail = 256;
+    bool any = false;
+    for (int32_t doc = base; doc < to; doc += 64) {
+      uint64_t bits = bitsAt(doc);
+      any |= bits != 0;
+      for (int32_t off = 0; bits; bits >>= 16, off += 16) {
+        uint16_t selected = (uint16_t)bits;
+        if (!selected) continue;
+        if (doc + off + 16 > to) {
+          for (; selected; selected &= selected - 1) tail = std::min(tail, (int32_t)flat[doc + off + std::countr_zero(selected)]);
+          break;
+        }
+        auto spread = (Bytes)Halves{(uint8_t)selected * repeat, (selected >> 8) * repeat};
+        auto masked = loadUnaligned<Bytes>(flat + doc + off) | (Bytes)((spread & positions) == Bytes{});
+        auto keep = (Bytes)(least < masked);
+        least = (least & keep) | (masked & ~keep);
+      }
+    }
+    if (!any) return 256;
+    for (int32_t i = 0; i < 16; i++) tail = std::min(tail, (int32_t)least[i]);
+    return tail;
+  }
+#endif
+  if (norms->isPacked()) {
+    int32_t least = 256;
+    for (int32_t doc = base; doc < to && least != 0; doc += 64) {
+      least = std::min(least, norms->minimum(doc, bitsAt(doc)));
+    }
+    return least;
+  }
+  int32_t least = 256;
+  int32_t probes = 0;
+  NormsReader::Iterator iter(*norms);
+  for (int32_t doc = base; doc < to; doc += 64) {
+    uint64_t bits = bitsAt(doc);
+    probes += std::popcount(bits);
+    // Give scalar and rank-addressed reads a bounded share of the cost of
+    // looking at this part, even for masks full of candidates.
+    if (!flat && probes > 2 * ((to - base + 63) / 64)) return 0;
+    for (; bits; bits &= bits - 1) {
+      int32_t at = doc + std::countr_zero(bits);
+      if (flat) least = std::min(least, (int32_t)flat[at]);
+      else {
+        if (iter.docId() < at) iter.advance(at);
+        if (iter.docId() == at) least = std::min(least, (int32_t)iter.value());
+      }
+    }
+    if (least == 0) break;
+  }
+  return least;
+}
+
+// An alternative's bound from its term or from both halves of its phrase.
+class Outline {
+  std::array<TermOutline*, 2> lists = {};
+  struct Lengths {
+    const NormsReader* norms;
+    const Similarity::BM25Scorer* bm25;
+    float base;
+  };
+  Lengths* lengths = nullptr;
+
+public:
+  using Distance = TermOutline::Distance;
+  static constexpr Distance FAR = TermOutline::FAR, CLOSE = TermOutline::CLOSE;
+
+  // Raises the score of each window where a term may have a document.
+  void raise(const TypoWeight::Alternative& a, MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment,
+             const Windows& windows, Distance distance, int64_t mostBlocks, float* to,
+             CompletionStates expansions, const NormMask* candidates) {
+    if (a.completion) {
+      raiseCompletion(a, pool, weight, segment, windows, distance, mostBlocks, to, expansions[a.completion->slot], candidates);
+      return;
+    }
+    bool split = a.phrase != nullptr;
+    if (lists[0] == nullptr) {
+      const auto& bm25 = *a.bm25.at(pool, segment, weight.getField(a.field)).second;
+      for (size_t i = 0; i <= (size_t)split; i++) {
+        auto* info = split ? a.halves[i] : a.info;
+        lists[i] = pool.make<TermOutline>(pool, *info->docsState((size_t)segment.ord), bm25, a.weight);
+      }
+    }
+    if (!split) return lists[0]->raise(windows, distance, mostBlocks, to);
+    // A pair is no more frequent than either word.
+    std::array<float, PRICE_BATCH> halves[2];
+    size_t size = windows.count();
+    for (size_t i = 0; i < 2; i++) {
+      std::fill_n(halves[i].begin(), size, NO_MATCH);
+      lists[i]->raise(windows, distance, mostBlocks, halves[i].data());
+    }
+    for (size_t w = 0; w < size; w++) to[w] = std::max(to[w], std::min(halves[0][w], halves[1][w]));
+  }
+
+private:
+  LUXIR_NOINLINE void raiseCompletion(const TypoWeight::Alternative& a, MemPool& pool, const TypoWeight& weight,
+      IndexReader::Segment& segment, const Windows& windows, Distance distance, int64_t mostBlocks,
+      float* to, const CompletionState& expansion, const NormMask* candidates) {
+    if (!lengths) {
+      auto [norms, bm25] = a.bm25.at(pool, segment, weight.getField(a.field));
+      int32_t shortest = norms && norms->isConstant() ? norms->constantValue() : 0;
+      lengths = pool.make<Lengths>(Lengths{norms, bm25, completionPrice(a.weight, *bm25, shortest)});
+      auto* anchor = a.completion->pairUpper.empty() ? a.info : a.halves[0];
+      if (anchor && anchor->docFreq(segment.ord) > 0) {
+        lists[0] = pool.make<TermOutline>(pool, *anchor->docsState((size_t)segment.ord), *bm25, a.weight, true);
+      }
+    }
+    std::array<float, PRICE_BATCH> whole;
+    size_t size = windows.count();
+    std::fill_n(whole.begin(), size, NO_MATCH);
+    if (lists[0]) lists[0]->raise(windows, distance, mostBlocks, whole.data());
+    bool begunPair = !a.completion->pairUpper.empty();
+    int32_t maxDoc = segment.maxDoc();
+    NormMask set{};
+    const auto* bitSet = expansion.bitSet();
+    const auto* snapshot = expansion.window();
+    if (bitSet) set = {{bitSet->bits().words, (size_t)(maxDoc + 63LL) / 64}, 0, maxDoc};
+    const auto* norms = lengths->norms;
+    for (size_t w = 0; w < size; w++) {
+      float base = lengths->base;
+      if (candidates || (distance == FAR && bitSet)) {
+        int32_t from = windows.base + ((int32_t)w << windows.shift);
+        int32_t end = std::min(windows.end, from + (1 << windows.shift));
+        auto& mask = candidates ? *candidates : set;
+        NormMask prefix = bitSet ? set : mask;
+        if (!bitSet && snapshot && snapshot->covers(std::max(from, mask.start), end - 1)) {
+          prefix = {snapshot->bits, snapshot->start, snapshot->end};
+        }
+        int32_t norm = leastNorm(norms, mask, prefix, from, end);
+        base = norm == 256 ? NO_MATCH : completionPrice(a.weight, *lengths->bm25, norm);
+      }
+      if (begunPair) {
+        to[w] = std::max(to[w], std::min(base, whole[w]));
+      } else {
+        float boosted = roundedClauseScore(std::min(base, whole[w]) * WHOLE_COMPLETION);
+        to[w] = std::max({to[w], base, boosted});
+      }
+    }
+  }
+};
+
+// The scores of documents, some at a time, from cursors of its own, as the scores
+// of a window's documents are wanted only when all of them are known.
+//
+// The reading with the largest factor comes first. What only further ones allow is
+// looked up for the documents alone that can still get a better score by it. To
+// know that, an imagined document that has every spelling at its highest score
+// goes the same way as the others, in the same order. No operation on the way gives
+// less for more, rounding included, so nothing gets a better score by a reading
+// than it does. There is one such document for the segment, and one for each window
+// that is looked at.
+//
+// What an edge needs of its alternatives is the scores of given documents, and
+// the highest one they can give, anywhere or in a window.
+class Prices {
+public:
+  static constexpr int32_t BATCH = PRICE_BATCH;
+  using Floats = std::array<float, BATCH>;
+  // The most that a document can have: with all places by each lane, then with some by
+  // how many it lacks. If enough places are any so many, there is one limit for all.
+  using Limits = std::array<float, std::size(READINGS) + TypoQuery::MAX_OMISSIONS>;
+
+private:
+  struct PairScorer {
+    PhraseQuery::Scorer& phrase;
+    const Similarity::BM25Scorer& bm25;
+    float weight;
+    std::optional<NormsReader::Iterator> norms = {};
+
+    // These may only have both words, in any place.
+    int32_t docId() const { return phrase.approximationDocId(); }
+    int32_t advance(int32_t target) { return phrase.approximationAdvance(target); }
+
+    bool matches() const { return phrase.matches(); }
+    float score() {
+      int64_t norm = 0;
+      if (norms) {
+        norms->advance(docId());
+        norm = norms->value();
+      }
+      return roundedClauseScore(weight * bm25.score((float)phrase.numMatches(), norm));
+    }
+  };
+
+  // The terms of one edge in one field that the same readings allow.
+  struct Row {
+    int32_t field;
+    uint8_t lanes;
+    size_t begin;
+    size_t end;
+    int64_t blocks;      // of the lists of its terms
+    int64_t pairs;       // documents that may have one of its splits
+    Floats* scores;      // the best one of them for each document
+    bool found = false;  // for any document
+  };
+
+  struct Edge {
+    int32_t first;
+    int32_t places;
+    size_t begin;  // of its rows, field by field
+    size_t end;
+    std::array<float, std::size(READINGS)> highest = {};  // by this lane or a later one
+  };
+
+  // A reading that may be the best one for some document of the segment.
+  struct Lane {
+    Reading reading;
+    float factor;
+  };
+
+  // Documents of a batch that a lane is wanted for.
+  struct Wanted {
+    int32_t count = 0;
+    std::array<int32_t, BATCH> docs;
+    std::array<int32_t, BATCH> at;
+
+    void add(int32_t doc, int32_t index) {
+      docs[(size_t)count] = doc;
+      at[(size_t)count++] = index;
+    }
+
+    void set(const int32_t* from, int32_t n) {
+      count = n;
+      std::copy_n(from, n, docs.begin());
+      std::iota(at.begin(), at.begin() + n, 0);
+    }
+
+    // Keeps those that have less than a lane may give them.
+    void narrow(const float* scores, float highest) {
+      int32_t kept = 0;
+      for (int32_t i = 0; i < count; i++) {
+        docs[(size_t)kept] = docs[(size_t)i];
+        at[(size_t)kept] = at[(size_t)i];
+        kept += (int32_t)(scores[at[(size_t)i]] < highest);
+      }
+      count = kept;
+    }
+  };
+
+  struct CandidatePrice {
+    const TypoWeight::Alternative* alternative;
+    TermQuery::Scorer* scorer = nullptr;
+    PairScorer* pairs = nullptr;
+
+    struct CompletionPrice {
+      std::array<float, 256> table;
+      std::optional<NormsReader::Iterator> norms;
+      DocsOnlyEnum* whole = nullptr;
+
+      CompletionPrice(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment,
+                      const TypoWeight::Alternative& a) {
+        auto [lengths, bm25] = a.bm25.at(pool, segment, weight.getField(a.field));
+        if (lengths) norms.emplace(*lengths);
+        for (size_t i = 0; i < table.size(); i++) table[i] = completionPrice(a.weight, *bm25, (int32_t)i);
+        if (a.wholeCount(segment.ord) > 0) whole = pool.make<DocsOnlyEnum>(*a.info->docsState((size_t)segment.ord));
+      }
+
+      float score(int32_t doc) {
+        if (norms) norms->advance(doc);
+        float value = table[norms ? norms->value() : 0];
+        if (!whole) return value;
+        int32_t exact = whole->docId();
+        if (exact < doc) exact = whole->advance(doc);
+        return exact == doc ? roundedClauseScore(value * WHOLE_COMPLETION) : value;
+      }
+
+      int32_t price(const Prices& prices, const TypoWeight::Alternative& a, const Wanted& wanted, float* scores) {
+        auto& expansion = prices.expansions[a.completion->slot];
+        auto offer = [&](int32_t doc, int32_t i) LUXIR_INLINE {
+          float& to = scores[wanted.at[(size_t)i]];
+          to = std::max(to, score(doc));
+        };
+        int32_t last = wanted.docs[(size_t)wanted.count - 1];
+        if (auto* set = expansion.exactSet()) {
+          DocSetProbe(set).intersect(std::span(wanted.docs).first((size_t)wanted.count), offer);
+          return last;
+        }
+        // applyToCandidates can ask for docs beyond the last membership window.
+        if (const auto* window = expansion.window(); window && window->covers(wanted.docs.front(), last)) {
+          for (int32_t i = 0; i < wanted.count; i++) {
+            int32_t doc = wanted.docs[(size_t)i];
+            if (window->has(doc)) offer(doc, i);
+          }
+          return last;
+        }
+        auto* cursor = expansion.priceCursor(prices.pool, prices.weight, prices.segment, *a.completion,
+                                             prices.demand, prices.mode);
+        if (!cursor) return END;
+        int32_t next = cursor->docId();
+        int32_t end = last + 1;
+        for (int32_t i = 0; i < wanted.count; i++) {
+          i = TermQuery::Scorer::leapfrogCandidate(wanted.docs.data(), wanted.count, i, next);
+          if (i == wanted.count) break;
+          int32_t doc = wanted.docs[(size_t)i];
+          if (next < doc) next = cursor->advanceWindow(doc, end);
+          if (next == doc) offer(doc, i);
+        }
+        return next;
+      }
+    };
+
+    CompletionPrice* completion = nullptr;
+
+    int32_t firstUnread(IndexReader::Segment& segment) const {
+      const auto& a = *alternative;
+      return a.phrase || a.completion ? 0 : DocsOnlyEnum::firstDocLowerBound(*a.info->docsState((size_t)segment.ord));
+    }
+
+    void addCost(Row& row, IndexReader::Segment& segment) const {
+      const auto& a = *alternative;
+      if (a.phrase != nullptr) {
+        row.pairs += a.docFreq(segment);
+        for (auto* half : a.halves) row.blocks += half->docsState((size_t)segment.ord)->docFreq / Postings::DOCS_BLOCK_SIZE + 1;
+      } else if (a.completion) {
+        int64_t anchor = a.wholeCount(segment.ord);
+        if (!a.completion->pairUpper.empty()) {
+          anchor = a.halves[0]->docFreq(segment.ord);
+          row.pairs += a.docFreq(segment);
+        }
+        if (anchor > 0) row.blocks += anchor / Postings::DOCS_BLOCK_SIZE + 1;
+      } else {
+        row.blocks += a.docFreq(segment) / Postings::DOCS_BLOCK_SIZE + 1;
+      }
+    }
+
+    float highest(IndexReader::Segment& segment, const TypoWeight& weight) const {
+      if (alternative->completion) {
+        const auto& a = *alternative;
+        const auto* field = weight.getField(a.field).segInfos.at(segment.ord);
+        auto* bm25 = CachedFieldInfo::normFree(*field) ? a.bm25.normFree : a.bm25.scorer;
+        float score = completionPrice(a.weight, *bm25, 0);
+        return a.wholeCount(segment.ord) > 0 ? roundedClauseScore(score * WHOLE_COMPLETION) : score;
+      }
+      return roundedClauseScore(alternative->weight * alternative->bm25.highestScore());
+    }
+
+    [[gnu::noinline]] int32_t priceCompletion(const Prices& prices, const Wanted& wanted, float* scores) {
+      if (!completion) {
+        completion = prices.pool.make<CompletionPrice>(prices.pool, prices.weight, prices.segment, *alternative);
+      }
+      return completion->price(prices, *alternative, wanted, scores);
+    }
+
+    int32_t price(const Prices& prices, const Wanted& wanted, float* scores) {
+      if (alternative->completion) return priceCompletion(prices, wanted, scores);
+      return alternative->phrase != nullptr ? lookUp(openPairs(prices.pool, prices.weight, prices.segment), wanted, scores)
+          : lookUp(open(prices.pool, prices.weight, prices.segment), wanted, scores);
+    }
+
+  private:
+    TermQuery::Scorer& open(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment) {
+      if (scorer != nullptr) return *scorer;
+      const auto& a = *alternative;
+      auto [norms, bm25] = a.bm25.at(pool, segment, weight.getField(a.field));
+      auto* docs = a.info->useDocsEnum<DocsEnumTier::FREQS>(pool, segment);
+      return *(scorer = pool.make<TermQuery::Scorer>(*docs, norms, bm25, a.weight));
+    }
+
+    PairScorer& openPairs(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment) {
+      if (pairs != nullptr) return *pairs;
+      const auto& a = *alternative;
+      auto [norms, bm25] = a.bm25.at(pool, segment, weight.getField(a.field));
+      auto& phrase = *(PhraseQuery::Scorer*)a.phrase->createScorer(pool, segment);
+      pairs = pool.make<PairScorer>(phrase, *bm25, a.weight);
+      if (norms != nullptr) pairs->norms.emplace(*norms);
+      return *pairs;
+    }
+  };
+
+  MemPool& pool;
+  const TypoWeight& weight;
+  IndexReader::Segment& segment;
+  Query::Demand demand;
+  Query::SupplierExecutionMode mode;
+  std::span<CandidatePrice> terms;  // row by row
+  std::span<Outline> outlines;
+  std::span<int32_t> next;   // by term: no unread document is before it
+  std::span<Row> rows;
+  std::span<Edge> edges;
+  std::span<Lane> lanes;
+  Paths paths;
+  PathStates states;
+  Limits highest;             // in the segment
+  std::array<int64_t, 1 << std::size(READINGS)> termsByLanes = {};  // one bit for each lane
+  std::array<int64_t, 1 << std::size(READINGS)> blocksByLanes = {};
+  std::array<int64_t, 1 << std::size(READINGS)> pairsByLanes = {};
+  std::span<Floats> cells;  // of the paths
+  std::span<Floats> parts;  // by edge, the best of all lanes, for documents that lack places
+  // For the scores of one edge.
+  Floats price;  // of one field
+  Floats best;   // of the fields
+  Floats sum;
+  Floats part;
+  Floats read;   // the best paths by one lane
+  Wanted complete;  // documents that have all places, or may have
+  Wanted lacking;   // those that lack some, or may
+  Wanted wanted;    // of both, for one edge
+  float tie;
+  CompletionStates expansions;
+
+  static int32_t probe(TermQuery::Scorer& scorer, int32_t doc) { return scorer.advanceScoredProbe(doc); }
+  static int32_t probe(PairScorer& scorer, int32_t doc) { return scorer.advance(doc); }
+  static bool has(TermQuery::Scorer&) { return true; }
+  static bool has(PairScorer& scorer) { return scorer.matches(); }
+  static float scoreHere(TermQuery::Scorer& scorer) { return scorer.scoreDoc(scorer.docId(), scorer.docsEnum.termFreq()); }
+  static float scoreHere(PairScorer& scorer) { return scorer.score(); }
+
+  // Raises the scores of the wanted documents that a term has, and returns the
+  // document where it then stands.
+  template <class Scorer>
+  static int32_t lookUp(Scorer& scorer, const Wanted& wanted, float* scores) {
+    const int32_t* docs = wanted.docs.data();
+    int32_t n = wanted.count;
+    int32_t doc = scorer.docId();
+    int32_t i = 0;
+    while ((i = TermQuery::Scorer::leapfrogCandidate(docs, n, i, doc)) < n) {
+      if (doc < docs[i]) doc = probe(scorer, docs[i]);
+      if (doc == docs[i] && has(scorer)) {
+        float& to = scores[wanted.at[(size_t)i]];
+        to = std::max(to, scoreHere(scorer));
+      }
+      if (++i == n) break;
+    }
+    return doc;
+  }
+
+  // The best score of each wanted document that has one of the terms.
+  void lookUp(Row& row, const Wanted& wanted, size_t size) {
+    row.found = false;
+    float* scores = row.scores->data();
+    for (size_t t = row.begin; t < row.end; t++) {
+      if (next[t] > wanted.docs[(size_t)wanted.count - 1]) continue;
+      if (!row.found) std::fill_n(scores, size, NO_MATCH);
+      row.found = true;
+      next[t] = terms[t].price(*this, wanted, scores);
+    }
+  }
+
+  // Scores an edge by one reading into part. False if no document has it. Without
+  // wanted documents the rows are taken as they are.
+  bool scoreEdge(const Edge& edge, size_t lane, const Wanted* wanted, size_t size) {
+    bool any = false;
+    for (size_t r = edge.begin; r < edge.end;) {
+      int32_t field = rows[r].field;
+      bool here = false;
+      for (; r < edge.end && rows[r].field == field; r++) {
+        Row& row = rows[r];
+        if (!(row.lanes >> lane & 1)) continue;
+        if (wanted != nullptr && std::countr_zero(row.lanes) == (int)lane) lookUp(row, *wanted, size);
+        if (!row.found) continue;
+        if (!here) std::copy_n(row.scores->begin(), size, price.begin());
+        else for (size_t i = 0; i < size; i++) price[i] = std::max(price[i], (*row.scores)[i]);
+        here = true;
+      }
+      if (!here) continue;
+      if (!any) {
+        std::fill_n(best.begin(), size, NO_MATCH);
+        std::fill_n(sum.begin(), size, 0.0f);
+      }
+      any = true;
+      for (size_t i = 0; i < size; i++) {
+        best[i] = std::max(best[i], price[i]);
+        sum[i] += price[i] > NO_MATCH ? price[i] : 0.0f;
+      }
+    }
+    if (!any) return false;
+    for (size_t i = 0; i < size; i++) {
+      part[i] = best[i] > NO_MATCH ? disMaxScore(best[i], sum[i], tie) : NO_MATCH;
+    }
+    return true;
+  }
+
+  static float times(float factor, float score) {
+    return score > NO_MATCH ? roundedClauseScore(factor * score) : NO_MATCH;
+  }
+
+  // Raises what an edge gives to documents that lack places by its part by a lane.
+  void raisePart(size_t edge, size_t lane, size_t size) {
+    Floats& to = parts[edge];
+    for (size_t i = 0; i < size; i++) to[i] = std::max(to[i], times(lanes[lane].factor, part[i]));
+  }
+
+  // Without joins there is one path, which takes each place that a document has: no
+  // part lowers a score.
+  template <class OpenPart>
+  void addPlaces(float* scores, size_t size, OpenPart&& openPart) {
+    std::array<int32_t, BATCH> covered;
+    std::fill_n(covered.begin(), size, 0);
+    std::fill_n(scores, size, 0.0f);
+    for (const Edge& edge : edges) {
+      const Floats* open = openPart(edge);
+      if (open == nullptr) continue;
+      for (size_t i = 0; i < size; i++) {
+        bool has = (*open)[i] > NO_MATCH;
+        scores[i] += has ? (*open)[i] : 0.0f;
+        covered[i] += has;
+      }
+    }
+    for (size_t i = 0; i < size; i++) scores[i] = covered[i] < (int32_t)paths.required ? NO_MATCH : scores[i];
+  }
+
+  // The best paths of each state, where openPart gives the parts of an edge or null.
+  template <class OpenPart>
+  std::span<const Floats> follow(const PathStates& states, size_t size, OpenPart&& openPart) {
+    struct Ops {
+      size_t size;
+      OpenPart& openPart;
+      const Floats* part = nullptr;
+
+      void begin(Floats& cell, bool any) { std::fill_n(cell.begin(), size, any ? 0.0f : NO_MATCH); }
+      void join(Floats& to, const Floats& from) {
+        for (size_t i = 0; i < size; i++) to[i] = std::max(to[i], from[i]);
+      }
+      bool open(const Edge& edge) { return (part = openPart(edge)) != nullptr; }
+      void take(Floats& to, const Floats& from) {
+        for (size_t i = 0; i < size; i++) to[i] = std::max(to[i], from[i] + (*part)[i]);
+      }
+    };
+    return followPaths(paths, states, cells, std::span<const Edge>(edges), Ops{size, openPart});
+  }
+
+  // The best paths over all places.
+  template <class OpenPart>
+  void scoreComplete(float* scores, size_t size, OpenPart&& openPart) {
+    if (!paths.joins()) return addPlaces(scores, size, openPart);
+    std::copy_n(follow(PathStates(paths.places(), 0, true), size, openPart)[0].begin(), size, scores);
+  }
+
+  const Floats* bestPart(const Edge& edge) const { return &parts[(size_t)(&edge - edges.data())]; }
+
+  // The best paths over enough places, of the best parts.
+  void scoreEnough(float* scores, size_t size) {
+    auto openPart = [this](const Edge& edge) { return bestPart(edge); };
+    if (!paths.joins() && !paths.needs()) return addPlaces(scores, size, openPart);
+    std::span<const Floats> last = follow(states, size, openPart);
+    std::fill_n(scores, size, NO_MATCH);
+    for (size_t s = states.enough(); s < states.count; s++) {
+      for (size_t i = 0; i < size; i++) scores[i] = std::max(scores[i], last[s][i]);
+    }
+  }
+
+  // The limits of documents that have what the rows say, by the wanted lanes.
+  void limitRows(uint32_t wantedLanes, std::span<Floats> limits, size_t size) {
+    for (size_t l = 0; l < limits.size(); l++) std::fill_n(limits[l].begin(), size, NO_MATCH);
+    for (size_t l = 0; l < wholes(); l++) {
+      if (!(wantedLanes >> l & 1)) continue;
+      float* to = limits[l].data();
+      scoreComplete(to, size, [&](const Edge& edge) { return scoreEdge(edge, l, nullptr, size) ? &part : nullptr; });
+      for (size_t i = 0; i < size; i++) to[i] = times(lanes[l].factor, to[i]);
+    }
+    if (wantedLanes >> wholes() == 0) return;
+    for (size_t e = 0; e < edges.size(); e++) {
+      std::fill_n(parts[e].begin(), size, NO_MATCH);
+      for (size_t l = 0; l < lanes.size(); l++) {
+        if (scoreEdge(edges[e], l, nullptr, size)) raisePart(e, l, size);
+      }
+    }
+    if (!paths.all()) return scoreEnough(limits[0].data(), size);
+    std::span<const Floats> last = follow(states, size, [this](const Edge& edge) { return bestPart(edge); });
+    for (size_t k = 1; k <= paths.omissions; k++) {
+      for (size_t i = 0; i < size; i++) limits[wholes() + k - 1][i] = times(OMISSION_FACTORS[k], last[k][i]);
+    }
+  }
+
+  // The scores of the document that has everything at its highest.
+  void imagine() {
+    for (Row& row : rows) {
+      row.found = true;
+      (*row.scores)[0] = NO_MATCH;
+      for (size_t t = row.begin; t < row.end; t++) {
+        float score = terms[t].highest(segment, weight);
+        (*row.scores)[0] = std::max((*row.scores)[0], score);
+      }
+    }
+    std::array<Floats, std::tuple_size_v<Limits>> limits;
+    limitRows((1u << this->limits()) - 1, std::span(limits).first(this->limits()), 1);
+    highest.fill(NO_MATCH);
+    for (size_t l = 0; l < this->limits(); l++) highest[l] = limits[l][0];
+    if (parts.empty()) return;
+    for (Edge& edge : edges) {
+      for (size_t l = lanes.size(); l-- > 0;) {
+        edge.highest[l] = scoreEdge(edge, l, nullptr, 1) ? times(lanes[l].factor, part[0]) : NO_MATCH;
+        if (l + 1 < lanes.size()) edge.highest[l] = std::max(edge.highest[l], edge.highest[l + 1]);
+      }
+    }
+  }
+
+  // The documents that an edge has to be looked up for by a lane: those with all
+  // places that may still have more by it, and of the others those whose part may.
+  const Wanted& wantedFor(size_t edge, size_t lane) {
+    if (lacking.count == 0) return complete;
+    wanted.count = 0;
+    float most = edges[edge].highest[lane];
+    for (int32_t c = 0, l = 0; c < complete.count || l < lacking.count;) {
+      int32_t nextComplete = c < complete.count ? complete.at[(size_t)c] : BATCH;
+      int32_t nextLacking = l < lacking.count ? lacking.at[(size_t)l] : BATCH;
+      int32_t at = std::min(nextComplete, nextLacking);
+      if (nextComplete == at) wanted.add(complete.docs[(size_t)c], at);
+      else if (lane == 0 || parts[edge][(size_t)at] < most) wanted.add(lacking.docs[(size_t)l], at);
+      c += nextComplete == at;
+      l += nextLacking == at;
+    }
+    return wanted;
+  }
+
+  // How many of the limits are lanes, for documents that have all places.
+  size_t wholes() const { return paths.all() ? lanes.size() : 0; }
+
+  // The lanes of whose rows something is wanted: any, if documents may lack places.
+  uint32_t rowsOf(uint32_t wantedLanes) const {
+    return wantedLanes >> wholes() != 0 ? (1u << lanes.size()) - 1 : wantedLanes;
+  }
+
+public:
+  Prices(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, Query::Demand demand,
+         Query::SupplierExecutionMode mode, CompletionStates expansions)
+      : pool(pool), weight(weight), segment(segment), demand(demand), mode(mode), paths(weight.getQuery()),
+        states(paths), tie(weight.getQuery().getTie()), expansions(expansions) {
+    using Alternative = TypoWeight::Alternative;
+    auto allows = [](const Alternative& a, Reading reading) { return (a.readings >> (int)reading & 1) != 0; };
+    std::vector<std::vector<const Alternative*>> present;  // by edge
+    for (const auto& edge : weight.getEdges()) {
+      auto& here = present.emplace_back();
+      for (const auto& a : edge.alternatives) {
+        if (a.docFreq(segment) > 0) here.push_back(&a);
+      }
+      std::ranges::stable_sort(here, {}, [](const Alternative* a) { return std::pair(a->field, a->readings); });
+    }
+    // A reading that allows no more than one with a larger factor is never the
+    // best one, or not the first one.
+    lanes = pool.make_span<Lane>(std::size(READINGS));
+    size_t kept = 0;
+    for (Reading reading : READINGS) {
+      auto allowsMore = [&](const Lane& lane) {
+        return std::ranges::any_of(present, [&](const auto& here) {
+          return std::ranges::any_of(here, [&](const Alternative* a) {
+            return allows(*a, reading) && !allows(*a, lane.reading);
+          });
+        });
+      };
+      if (!std::ranges::all_of(lanes.first(kept), allowsMore)) continue;
+      lanes[kept++] = {reading, READING_FACTORS[(int)reading] * weight.getMultiplier()};
+    }
+    lanes = lanes.first(kept);
+
+    std::vector<CandidatePrice> allTerms;
+    std::vector<Row> allRows;
+    edges = pool.make_span<Edge>(present.size());
+    for (size_t e = 0; e < edges.size(); e++) {
+      size_t begin = allRows.size();
+      uint8_t readings = 0;
+      for (const Alternative* a : present[e]) {
+        if (allRows.size() == begin || allRows.back().field != a->field || readings != a->readings) {
+          readings = a->readings;
+          uint8_t in = 0;
+          for (size_t l = 0; l < kept; l++) in |= (uint8_t)((int)allows(*a, lanes[l].reading) << l);
+          allRows.push_back({.field = a->field, .lanes = in, .begin = allTerms.size(), .end = allTerms.size(),
+                             .blocks = 0, .pairs = 0, .scores = pool.make<Floats>()});
+        }
+        allTerms.emplace_back(a).addCost(allRows.back(), segment);
+        allRows.back().end++;
+      }
+      const auto& from = weight.getEdges()[e];
+      edges[e] = {.first = from.first, .places = from.places, .begin = begin, .end = allRows.size()};
+      paths.reachBack(from.places);
+    }
+    terms = pool.copy_span(std::span(allTerms));
+    rows = pool.copy_span(std::span(allRows));
+    next = pool.make_span<int32_t>(terms.size());
+    std::ranges::transform(terms, next.begin(), [&](const CandidatePrice& term) { return term.firstUnread(segment); });
+    outlines = pool.make_span<Outline>(terms.size());
+    for (uint32_t wantedLanes = 1; wantedLanes < termsByLanes.size(); wantedLanes++) {
+      for (const Row& row : rows) {
+        if (!(row.lanes & wantedLanes)) continue;
+        termsByLanes[wantedLanes] += (int64_t)(row.end - row.begin);
+        blocksByLanes[wantedLanes] += row.blocks;
+        pairsByLanes[wantedLanes] += row.pairs;
+      }
+    }
+    if (paths.joins() || paths.omissions > 0 || paths.needs()) cells = pool.make_span<Floats>(paths.rows * states.count);
+    if (paths.omissible() > 0) parts = pool.make_span<Floats>(edges.size());
+    imagine();
+  }
+
+  void drain() { demand.drains = true; }
+
+  // How many limits there are.
+  size_t limits() const { return wholes() + (paths.all() ? paths.omissions : 1); }
+  // Of any document of the segment.
+  const Limits& getHighest() const { return highest; }
+
+  // The limits by which a document can have its floor or more, as bits: the lanes of
+  // those that have all places, and behind them the numbers of places lacked.
+  uint32_t lanesFrom(const Limits& limits, float floor) const {
+    uint32_t from = 0;
+    for (size_t l = 0; l < this->limits(); l++) from |= (uint32_t)(limits[l] > NO_MATCH && limits[l] >= floor) << l;
+    return from;
+  }
+
+  // What such documents have.
+  Matches::Wanted wantedBy(uint32_t wantedLanes) const {
+    if (!paths.all()) return {ALL_READINGS, paths.omissible()};
+    if (uint32_t most = wantedLanes >> wholes(); most != 0) return {ALL_READINGS, (size_t)std::bit_width(most)};
+    Matches::Wanted wanted;
+    for (; wantedLanes != 0; wantedLanes &= wantedLanes - 1) {
+      wanted.readings |= bitOf(lanes[(size_t)std::countr_zero(wantedLanes)].reading);
+    }
+    return wanted;
+  }
+  // By which readings they may have all places.
+  uint8_t readingsOf(uint32_t wantedLanes) const {
+    return wantedBy(wantedLanes & ((1u << wholes()) - 1)).readings;
+  }
+
+  int64_t countTerms(uint32_t wantedLanes) const { return termsByLanes[rowsOf(wantedLanes)]; }
+  // Of all of their lists that have no more than so many.
+  int64_t countBlocks(uint32_t wantedLanes, int64_t mostBlocks) const {
+    return std::min(blocksByLanes[rowsOf(wantedLanes)], termsByLanes[rowsOf(wantedLanes)] * mostBlocks);
+  }
+  // How many documents at most have a pair of words, whose text has to be read.
+  int64_t countPairs(uint32_t wantedLanes) const { return pairsByLanes[rowsOf(wantedLanes)]; }
+
+  size_t normMasks(bool gathered) const {
+    if (gathered) return expansions.size();
+    return (size_t)std::ranges::count_if(expansions, &CompletionState::bitSet);
+  }
+
+  // The most that a document of each window can have by the wanted lanes. Windows
+  // ascend, those from close up among themselves.
+  void look(const Windows& windows, Outline::Distance distance, uint32_t wantedLanes, int64_t mostBlocks,
+            std::span<Floats> limits, const NormMask* candidates = nullptr) {
+    size_t size = windows.count();
+    assert(size <= BATCH);
+    for (Row& row : rows) {
+      row.found = (row.lanes & rowsOf(wantedLanes)) != 0;
+      if (!row.found) continue;
+      std::fill_n(row.scores->begin(), size, NO_MATCH);
+      for (size_t t = row.begin; t < row.end; t++) {
+        outlines[t].raise(*terms[t].alternative, pool, weight, segment, windows, distance, mostBlocks,
+                          row.scores->data(), expansions, candidates);
+      }
+    }
+    limitRows(wantedLanes, limits, size);
+  }
+
+  // Scores n documents, none of which has more than limits, or says that one does
+  // not match. They ascend, and are behind those of the calls before. A reading that
+  // cannot be the best one, or not give the floor, is not looked at to the end, and
+  // has no more than it then seems to have. omitted says how many places each document
+  // lacks if that is known, which makes it cheaper, or else is told.
+  void score(const int32_t* docs, int32_t n, float* scores, const Limits& limits, float floor = NO_MATCH,
+             uint8_t* omitted = nullptr, bool known = false, Reading* readings = nullptr) {
+    assert(0 < n && n <= BATCH);
+    if (SkipStats::enabled) SkipStats::typoDocsScored += n;
+    size_t size = (size_t)n;
+    bool asks = paths.omissions > 0 && !known;
+    complete.count = lacking.count = 0;
+    if (paths.omissions == 0) {
+      (paths.all() ? complete : lacking).set(docs, n);
+    } else {
+      for (int32_t i = 0; i < n; i++) {
+        bool all = paths.all() && (!known || omitted[i] == 0);
+        if (all) complete.add(docs[i], i);
+        if (!all || asks) lacking.add(docs[i], i);
+      }
+    }
+    if (lacking.count > 0) {
+      for (Floats& part : parts) std::fill_n(part.begin(), size, NO_MATCH);
+    }
+    std::fill_n(scores, size, NO_MATCH);
+    if (asks && omitted != nullptr) std::fill_n(omitted, size, 0);
+    for (size_t l = 0; l < lanes.size(); l++) {
+      if (complete.count > 0) {
+        float most = *std::max_element(limits.begin() + (ptrdiff_t)l, limits.begin() + (ptrdiff_t)wholes());
+        if (l > 0) complete.narrow(scores, most);
+        if (most < floor && !asks) complete.count = 0;
+      }
+      if (complete.count == 0 && lacking.count == 0) break;
+      if (SkipStats::enabled) SkipStats::typoDocsByReading[(int)lanes[l].reading] += complete.count;
+      auto openPart = [&](const Edge& edge) -> const Floats* {
+        size_t e = (size_t)(&edge - edges.data());
+        const Wanted& docs = wantedFor(e, l);
+        if (docs.count == 0 || !scoreEdge(edge, l, &docs, size)) return nullptr;
+        if (lacking.count > 0) raisePart(e, l, size);
+        return &part;
+      };
+      if (complete.count == 0) {
+        for (const Edge& edge : edges) openPart(edge);
+        continue;
+      }
+      scoreComplete(read.data(), size, openPart);
+      for (size_t i = 0; i < size; i++) {
+        float score = times(lanes[l].factor, read[i]);
+        if (readings != nullptr && score > scores[i]) readings[i] = lanes[l].reading;
+        scores[i] = std::max(scores[i], score);
+      }
+      if (asks) lacking.narrow(scores, std::numeric_limits<float>::lowest());
+    }
+    if (lacking.count == 0) return;
+    if (!paths.all()) return scoreEnough(scores, size);
+    std::span<const Floats> last = follow(states, size, [this](const Edge& edge) { return bestPart(edge); });
+    for (int32_t i = 0; i < lacking.count; i++) {
+      size_t at = (size_t)lacking.at[(size_t)i];
+      size_t lacks = known ? omitted[at] : 1;
+      while (asks && lacks < paths.omissions && last[lacks][at] == NO_MATCH) lacks++;
+      scores[at] = times(OMISSION_FACTORS[lacks], last[lacks][at]);
+      if (omitted != nullptr) omitted[at] = (uint8_t)lacks;
+    }
+  }
+};

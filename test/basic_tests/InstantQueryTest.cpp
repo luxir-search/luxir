@@ -7,6 +7,7 @@
 #include <random>
 
 #include "luxir/query/QueryStats.h"
+#include "luxir/query/TypoQuery.h"
 #include "luxir/search/ops/RootOp.h"
 #include "luxir/search/ops/TopDocsReq.h"
 #include "luxir/server/JsonRequest.h"
@@ -35,13 +36,14 @@ protected:
 
   // The list for one query in the form of a request. Unless that says how it relaxes, the
   // list always goes on to every correction, and no word may be missing.
-  LocalReqHandle run(std::string_view json, std::string_view q = {}) {
+  LocalReqHandle run(std::string_view json, std::string_view q = {}, bool completeAtCaret = false) {
     auto req = localReq(searched->getSearchEngine());
     auto& top = req->collection("main").topDocs("q").fields({"id"}).getScores().limit(-1);
     std::string error;
     EXPECT_TRUE(api::read_json(top.rawQuery(), json, top.mr(), &error)) << json << ": " << error;
     if (auto* query = std::get_if<api::InstantQuery>(&top.rawQuery().kind)) {
       if (q.data()) query->q = q;
+      if (!completeAtCaret && !query->prefix) query->prefix.emplace().off = true;
       if (!query->relax) {
         auto& relax = query->relax.emplace();
         relax.below = 1000;
@@ -52,8 +54,8 @@ protected:
     return req;
   }
 
-  LocalReqHandle type(std::string_view q, std::string_view settings = "") {
-    return run(std::format(R"({{"instant_query":{{"fields":["title_un","body_un"]{}}}}})", settings), q);
+  LocalReqHandle type(std::string_view q, std::string_view settings = "", bool completeAtCaret = false) {
+    return run(std::format(R"({{"instant_query":{{"fields":["title_un","body_un"]{}}}}})", settings), q, completeAtCaret);
   }
 
   std::map<std::string, float> scores(LocalReqHandle req) {
@@ -74,6 +76,70 @@ protected:
   }
 };
 
+
+TEST_F(InstantQueryTest, completionFollowsTheCaret) {
+  auto found = [&](std::string_view q, std::string_view settings = "") {
+    return scores(run(std::format(R"({{"instant_query":{{"fields":["title_un"],"typos":false{}}}}})", settings),
+                      q, true));
+  };
+  EXPECT_TRUE(found("blad").contains("1"));
+  EXPECT_TRUE(found("blad", R"(,"caret":99)").contains("1"));
+  EXPECT_TRUE(found("blad ").empty());
+  EXPECT_TRUE(found("blad", R"(,"prefix":false,"caret":4)").empty());
+  EXPECT_TRUE(found("blad runner", R"(,"caret":2)").contains("1"));
+  EXPECT_TRUE(found("blad runner", R"(,"caret":5)").empty());
+  EXPECT_TRUE(scores(run(R"({"instant_query":{"fields":["title_un"],"typos":[4]}})", "ruen", true)).contains("1"));
+  EXPECT_TRUE(scores(run(R"({"instant_query":{"fields":["title_un"]}})", "ruen", true)).empty());
+  helper.indexAll({flatdoc("id", "4", "title_un", "caf\xc3\xa9s runner")}, UpdateMessage::COMMIT);
+  EXPECT_TRUE(found("caf\xc3\xa9 runner", R"(,"caret":4)").contains("4"));
+  EXPECT_TRUE(found("caf\xc3\xa9 runner", R"(,"caret":5)").empty());
+}
+
+TEST_F(InstantQueryTest, completionCanBeDisabledPerField) {
+  helper.indexAll({flatdoc("id", "4", "title_un", "blad", "tag_s", "AB-123"),
+                   flatdoc("id", "5", "body_un", "bladed", "tag_s", "AB-12")}, UpdateMessage::COMMIT);
+  auto found = [&](std::string_view q, std::string_view fields) {
+    return scores(run(std::format(R"({{"instant_query":{{"fields":{},"typos":false}}}})", fields), q, true));
+  };
+  EXPECT_EQ(3u, found("blad", R"(["title_un"])").size());
+  auto hits = found("blad", R"([{"field":"title_un","prefix":false},"body_un"])");
+  EXPECT_FALSE(hits.contains("1"));
+  EXPECT_TRUE(hits.contains("3"));
+  EXPECT_TRUE(hits.contains("4"));
+  EXPECT_TRUE(hits.contains("5"));
+  EXPECT_EQ(2u, found("AB-12", R"(["tag_s"])").size());
+  EXPECT_EQ(1u, found("AB-12", R"([{"field":"tag_s","prefix":false}])").size());
+
+  helper.indexAll({flatdoc("id", "6", "title_un", "ruen"), flatdoc("id", "7", "body_un", "runner")},
+                  UpdateMessage::COMMIT);
+  auto first = scores(run(R"({"instant_query":{"fields":[{"field":"title_un","prefix":false},"body_un"],
+                              "typos":[4],"relax":false}})", "ruen", true));
+  EXPECT_TRUE(first.contains("6"));
+  EXPECT_TRUE(first.contains("7"));
+}
+
+TEST_F(InstantQueryTest, anUnfinishedWordCanSplitOrJoin) {
+  helper.indexAll({flatdoc("id", "4", "title_un", "blade red runners"),
+                   flatdoc("id", "5", "title_un", "blade runners"),
+                   flatdoc("id", "6", "title_un", "bladerust")}, UpdateMessage::COMMIT);
+  auto found = [&](std::string_view q, std::string_view settings = "") {
+    return scores(run(std::format(R"({{"instant_query":{{"fields":["title_un","body_un"]{}}}}})", settings),
+                      q, true));
+  };
+  const auto early = found("bladeru", R"(,"relax":false)");
+  EXPECT_EQ(1u, early.size());
+  EXPECT_TRUE(early.contains("6"));
+  const auto late = found("bladeru");
+  EXPECT_TRUE(late.contains("1"));
+  EXPECT_TRUE(late.contains("5"));
+  EXPECT_FALSE(late.contains("4"));
+  const auto both = found("bladerunner", R"(,"relax":false)");
+  EXPECT_TRUE(both.contains("1"));
+  EXPECT_TRUE(both.contains("5"));
+  EXPECT_FALSE(found("blader", R"(,"relax":false)").contains("1"));
+  EXPECT_TRUE(found("wi f").contains("1"));
+}
+
 TEST_F(InstantQueryTest, everyWordIsNeeded) {
   EXPECT_EQ("13", ids("blade story"));
   EXPECT_EQ("1", ids("blade wifi"));
@@ -92,6 +158,29 @@ TEST_F(InstantQueryTest, everyWordIsNeeded) {
   EXPECT_EQ("", ids("replicnat", R"(,"typos":false)"));
   EXPECT_EQ("1", ids("replicnat"));
   EXPECT_EQ("1", ids("wi-fi", R"(,"typos":false)"));
+}
+
+TEST_F(InstantQueryTest, thousandsAreSpacing) {
+  ASSERT_TRUE(helper.indexAll({
+      flatdoc("id", "a", "title_un", "20,000 leagues"),
+      flatdoc("id", "b", "title_un", "20000 leagues"),
+      flatdoc("id", "c", "title_un", "20 000 leagues"),
+      flatdoc("id", "d", "title_un", "1,001 nights"),
+      flatdoc("id", "e", "title_un", "10,000 bc"),
+      flatdoc("id", "f", "title_un", "1,000,000 stars"),
+      flatdoc("id", "g", "title_un", "3,5 apples"),
+      flatdoc("id", "h", "title_un", "1,2,3 apples"),
+      flatdoc("id", "i", "title_un", "1234,567 apples")}, UpdateMessage::COMMIT).success);
+  constexpr std::string_view spacing = R"(,"typos":[100])";
+  EXPECT_EQ("abc", ids("20000 leagues", spacing));
+  EXPECT_EQ("abc", ids("20,000 leagues", spacing));
+  EXPECT_EQ("abc", ids("20 000 leagues", spacing));
+  EXPECT_EQ("d", ids("1001 nights", spacing));
+  EXPECT_EQ("e", ids("10 000 bc", spacing));
+  EXPECT_EQ("f", ids("1000000 stars", spacing));
+  EXPECT_EQ("", ids("35 apples", spacing));
+  EXPECT_EQ("", ids("123 apples", spacing));
+  EXPECT_EQ("", ids("1234567 apples", spacing));
 }
 
 // With few results the list goes on, first with any correction and without one of the
@@ -131,7 +220,8 @@ TEST_F(InstantQueryTest, fewResultsGoOn) {
 // Only one query of a list can say that it has too few results.
 TEST_F(InstantQueryTest, whereItCanRelax) {
   auto box = [](std::string_view q, std::string_view relax) {
-    return std::format(R"({{"instant_query":{{"q":"{}","fields":["title_un","body_un"]{}{}}}}})", q, relax.empty() ? "" : R"(,"relax":)", relax);
+    return std::format(R"({{"instant_query":{{"q":"{}","fields":["title_un","body_un"],"prefix":false{}{}}}}})",
+                       q, relax.empty() ? "" : R"(,"relax":)", relax);
   };
   // The ids of a list, or its error.
   auto list = [&](const std::string& body) {
@@ -303,6 +393,50 @@ TEST_F(InstantQueryTest, partOfAWordThatExists) {
   }
 }
 
+TEST_F(InstantQueryTest, anUnfinishedSplitWalksBeyondItsSample) {
+  std::vector<Doc> docs;
+  constexpr int32_t n = 36'000;
+  for (int32_t i = 0; i < n; i++) {
+    auto text = i % 13 == 0 ? "blade runner" :
+        i % 11 == 0 ? "blade long runner" : "blade in a long story";
+    docs.push_back(flatdoc("id", std::to_string(100 + i), "title_un", text));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  constexpr auto exact = R"({"match_phrase_prefix":{"field":"title_un","text":"blade ru"}})";
+  constexpr auto split = R"({"instant_query":{"q":"bladeru","fields":["title_un"],"typos":[100]}})";
+  for (auto query : {exact, split}) {
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("main").topDocs("q").limit(0).countLimit();
+    std::string error;
+    ASSERT_TRUE(api::read_json(top.rawQuery(), query, top.mr(), &error)) << error;
+    req->execute();
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(1 + (n + 12) / 13, req->docList()->found);
+  }
+  auto expected = scores(run(exact));
+  auto actual = scores(run(split, {}, true));
+  EXPECT_EQ(expected.size(), actual.size());
+  for (const auto& [id, score] : expected) EXPECT_TRUE(actual.contains(id)) << id;
+
+  // The positional reader in the large segment is forward-only.
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto& segment = *std::ranges::max_element(reader->segments(), {}, [](auto& s) { return s.maxDoc(); });
+  ASSERT_GT(segment.maxDoc(), 32768);
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  std::array places{TypedWords::Place{}};
+  std::array fields{TypedWords::Field{"title_un"}};
+  std::array words{TypedWords::Word{.form = "bladeru", .unfinished = true}};
+  TypedWords typed{places, fields, words};
+  typed.rules.loosest = Reading::SPACING;
+  typed.rules.replaceMissing = false;
+  TypoQuery query(typed, 0.0f, 0);
+  auto* supplier = query.createWeight(context, 0)->scorerSupplier(pool, segment);
+  ASSERT_NE(nullptr, supplier);
+  auto* plan = supplier->resolve(pool, Query::PlanContext::fromLeadCost(n, Query::ExecutionUse::MATCH_WINDOWS));
+  EXPECT_FALSE(plan->supportsReset());
+}
+
 TEST_F(InstantQueryTest, openQuoteIsAPhraseToTheEnd) {
   EXPECT_EQ("1", ids("\"blade runner"));
   EXPECT_EQ("", ids("\"runner blade"));
@@ -311,6 +445,77 @@ TEST_F(InstantQueryTest, openQuoteIsAPhraseToTheEnd) {
   EXPECT_EQ("23", ids("-\"blade runner"));
   EXPECT_EQ("3", ids("(weapons \"the story of) a"));
   EXPECT_EQ("1", ids("runner\" blade"));  // as in simple_query no quote can open there
+}
+
+
+TEST_F(InstantQueryTest, theLastWordOfAnOpenQuoteCanComplete) {
+  helper.indexAll({flatdoc("id", "4", "title_un", "blade red runner"),
+                   flatdoc("id", "5", "title_un", "blade running")},
+                   UpdateMessage::COMMIT);
+  auto found = [&](std::string_view q, std::string_view settings = "") {
+    return scores(run(std::format(R"({{"instant_query":{{"fields":["title_un"]{}}}}})", settings), q, true));
+  };
+  const auto prefix = found("\"blade run");
+  EXPECT_EQ(prefix, found("\"\x02 blade run"));
+  EXPECT_EQ(found("\"blade "), found("\"blade\x03"));
+  EXPECT_EQ(2u, prefix.size());
+  EXPECT_TRUE(prefix.contains("1"));
+  EXPECT_TRUE(prefix.contains("5"));
+  EXPECT_TRUE(found("\"blade rnne").empty());  // no correction inside the phrase
+  EXPECT_TRUE(found("\"bladeru").empty());    // no split inside the phrase
+  EXPECT_EQ(3u, found("\"blade ").size());
+  EXPECT_TRUE(found("\"blade run", R"(,"prefix":false)").empty());
+  EXPECT_TRUE(found("\"blade run\"", R"(,"caret":10)").empty());
+  EXPECT_TRUE(found("\"blade run", R"(,"caret":0)").empty());
+  EXPECT_EQ(found("blad", R"(,"typos":false)"), found("\"blad"));
+  EXPECT_EQ(found("blade", R"(,"typos":false)"), found("\"blade"));
+  auto both = [&](std::string_view q) {
+    return scores(run(R"({"instant_query":{"fields":["title_un^1.3","body_un^0.7"],"tie":0.43,"typos":false}})", q, true));
+  };
+  EXPECT_EQ(both("blad"), both("\"blad"));
+  EXPECT_TRUE(found("\"blade r").contains("1"));
+  std::vector<Doc> docs;
+  for (int i = 0; i < 60; i++) docs.push_back(flatdoc("id", std::to_string(10 + i), "title_un", std::format("other run{:02}", i)));
+  docs.push_back(flatdoc("id", "70", "title_un", "blade runzz"));
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  EXPECT_TRUE(found("\"blade run").contains("70"));
+}
+
+TEST_F(InstantQueryTest, openPhraseAcrossWindowsMatchesAPhrasePrefix) {
+  std::vector<Doc> docs;
+  for (int i = 0; i < 10'000; i++) {
+    auto text = i % 83 == 0 ? "red red fox red red fog" :
+        i % 7 == 0 ? "red red fox" : i % 3 == 0 ? "red fox red" : "red red rock";
+    docs.push_back(flatdoc("id", std::to_string(100 + i), "title_un", text));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  constexpr auto exact = R"({"match_phrase_prefix":{"field":"title_un","text":"red red fo"}})";
+  constexpr auto open = R"({"instant_query":{"fields":["title_un"]}})";
+  EXPECT_EQ(scores(run(exact)), scores(run(open, "\"red red fo", true)));
+  for (int64_t count : {0, -1}) {
+    auto top = [&](bool quoted) {
+      auto req = localReq(helper.getSearchEngine());
+      auto& top = req->collection("main").topDocs("q").fields({"id"}).getScores().limit(10).countLimit(count);
+      std::string error;
+      EXPECT_TRUE(api::read_json(top.rawQuery(), quoted ? open : exact, top.mr(), &error)) << error;
+      if (quoted) std::get<api::InstantQuery>(top.rawQuery().kind).q = "\"red red fo";
+      req->execute();
+      return scores(std::move(req));
+    };
+    EXPECT_EQ(top(false), top(true));
+  }
+}
+
+TEST_F(InstantQueryTest, explicitPrefixOffWinsWhenAFieldIsNamedTwice) {
+  auto with = [&](std::string_view fields, std::string_view text) {
+    return scores(run(std::format(R"({{"instant_query":{{"fields":[{}],"typos":false}}}})", fields), text, true));
+  };
+  EXPECT_TRUE(with(R"("title_un")", "runn").contains("1"));
+  for (auto fields : {R"("title_un",{"field":"title_un","prefix":false})",
+                      R"({"field":"title_un","prefix":false},"title_un")"}) {
+    EXPECT_TRUE(with(fields, "runn").empty());
+    EXPECT_TRUE(with(fields, "runner").contains("1"));
+  }
 }
 
 TEST_F(InstantQueryTest, orderOfTheFieldsIsTheirWeight) {
@@ -343,7 +548,7 @@ TEST_F(InstantQueryTest, explainShowsTheWeights) {
   auto notes = [&](std::string_view q) {
     auto req = localReq(helper.getSearchEngine());
     auto& top = req->collection("main").topDocs("q");
-    EXPECT_TRUE(api::read_json(top.rawQuery(), R"({"instant_query":{"fields":["title_un","body_un"]}})", top.mr()));
+    EXPECT_TRUE(api::read_json(top.rawQuery(), R"({"instant_query":{"fields":["title_un","body_un"],"prefix":false}})", top.mr()));
     std::get<api::InstantQuery>(top.rawQuery().kind).q = q;
     return helper.getSearchEngine().explain(req->rawRequest(), {});
   };
@@ -430,6 +635,7 @@ TEST_F(InstantQueryTest, wrongSettingsAreRefused) {
       {R"("fields":["title_un"],"relax":{"missing":3})", "instant_query: relax.missing must be between 0 and 2 (got 3)"},
       {R"("fields":["title_un"],"relax":{"off":true,"missing":1})", "instant_query 'relax' takes 'off' or what it does, not both"},
       {R"("fields":["title_un"],"analyzer":"nosuch")", "nosuch"},
+      {R"("fields":["title_un"],"caret":-1)", "instant_query 'caret' must not be negative"},
       {R"("fields":["title_un"],"qualifiers":{"a b":{"fields":["tag_s"],"filter":true}})", "instant_query qualifier 'a b'"},
       {R"("fields":["title_un"],"popularity":[{"field":"views_i","reference":5},{"field":"views_i","reference":5}])",
        "instant_query takes only one 'popularity' for now"},
@@ -444,7 +650,7 @@ TEST_F(InstantQueryTest, wrongSettingsAreRefused) {
     EXPECT_FALSE(req->ok()) << settings;
     EXPECT_NE(std::string::npos, req->errorMsg().find(error)) << settings << ": " << req->errorMsg();
   }
-  for (auto unknown : {R"("min_match":1)", R"("caret":3)", R"("prefix":"none")", R"("fill_below":3)"}) {
+  for (auto unknown : {R"("min_match":1)", R"("prefix":"none")", R"("fill_below":3)"}) {
     api::Query query;
     std::pmr::monotonic_buffer_resource arena;
     EXPECT_FALSE(api::read_json(query, std::format(R"({{"instant_query":{{{}}}}})", unknown), arena)) << unknown;
@@ -471,7 +677,7 @@ TEST_F(InstantQueryTest, anyBytesAreAQuery) {
     searched = round % 2 ? &limited : &helper;
     std::string q;
     for (size_t n = rng() % 14; n > 0; n--) q += rng() % 8 ? std::string(PIECES[rng() % std::size(PIECES)]) : std::string(1, (char)rng());
-    auto req = type(q, SETTINGS[rng() % std::size(SETTINGS)]);
+    auto req = type(q, SETTINGS[rng() % std::size(SETTINGS)], round % 3 != 0);
     if (searched == &limited && !req->ok()) {
       ASSERT_EQ("too_many_terms_examined", req->errorCode());
       ASSERT_TRUE(q.contains('*') || q.contains('~')) << testing::PrintToString(q);
@@ -497,7 +703,7 @@ TEST_F(InstantQueryTest, givesUpAWordOnce) {
            {"replicnat runner", 2}, {"(replicnat) story runner", 3}, {"replicnat | weapons story runner", 4}, {"story (blade) runner", 3}}) {
     for (std::string_view settings : {"", R"("sort":"views_i desc",)", R"("collapse":"views_i",)", R"("min_score":0.01,)"}) {
       auto req = localReq(limited.getSearchEngine());
-      parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"{}","fields":["title_un","body_un"]}}}},{}"count_limit":-1}})", q, settings),
+      parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"{}","fields":["title_un","body_un"],"prefix":false}}}},{}"count_limit":-1}})", q, settings),
                         req->rawRequest(), req->mr);
       uint64_t before = uncorrectedWords;
       req->collection("main").execute();

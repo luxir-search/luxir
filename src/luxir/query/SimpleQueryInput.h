@@ -48,6 +48,7 @@ struct SimpleQueryUnit {
   Sign sign = Sign::NONE;
   Slop slopSuffix = Slop::NONE;
   bool minusUnlessNamed = false;   // the '-' of -name:foo is a sign only if the name leads to a field
+  bool openQuote = false;
   int32_t slop = 0;
   std::optional<int32_t> edits{};  // FUZZY: as typed; unset for a bare '~'
   size_t members = 0;              // GROUP: how many of the next units are inside
@@ -66,8 +67,14 @@ struct SimpleQueryUnit {
 inline constexpr int SIMPLE_QUERY_LEVELS = 64;
 
 struct SimpleQueryInput {
+  struct Caret {
+    size_t unit;    // index into units
+    size_t offset;  // unescaped bytes from the start of a WORD's token or a PHRASE's text
+  };
+
   std::string_view raw;
   std::vector<SimpleQueryUnit> units;  // in input order
+  std::optional<Caret> caret;
 };
 
 struct SimpleQuerySyntax {
@@ -83,8 +90,8 @@ struct SimpleQuerySyntax {
 bool typeableName(std::string_view name);
 
 // Strings in the result refer to q where they can and to `arena` where escapes
-// had to be removed.
+// had to be removed. The caret is a byte offset into q.
 SimpleQueryInput parseSimpleQueryInput(std::string_view q, std::pmr::memory_resource& arena,
-                                       SimpleQuerySyntax syntax = {});
+                                       SimpleQuerySyntax syntax = {}, std::optional<size_t> caret = {});
 
 } // namespace luxir

@@ -30,6 +30,9 @@
 #include "luxir/query/PhrasePrefixQuery.h"
 #include "luxir/query/PhraseQuery.h"
 #include "luxir/query/PrefixQuery.h"
+#include "luxir/query/PrefixFrequency.h"
+#include "luxir/query/PrefixPair.h"
+#include "luxir/query/TypoQuery.h"
 #include "luxir/query/RangeFieldQuery.h"
 #include "luxir/query/RescoreQuery.h"
 #include "luxir/query/TermInSetQuery.h"
@@ -47,6 +50,7 @@ void Query::Weight::assertLogicalDomainConsumption() const {
 #endif
 
 TermHeadsSearch& Query::PlanningContext::termHeads() {
+  auto& similarTerms = requestTermHeads ? *requestTermHeads : ownTermHeads;
   if (!similarTerms) similarTerms = std::make_shared<TermHeadsSearch>();
   return *similarTerms;
 }
@@ -403,6 +407,8 @@ std::vector<PhrasePrefixQuery::Expansion> PhrasePrefixQuery::expand(
   // matches can be among the merged first maxExpansions.
   MemPool scratch;
   std::vector<Expansion> found;
+  bool admitted = limitFallback != nullptr;
+  int64_t cap = admitted ? INT64_MAX : maxExpansions;
   for (size_t s = 0; s < context.numSegments(); s++) {
     auto* segFieldInfo = fieldInfo->segInfos.at(s);
     if (segFieldInfo == nullptr) continue;
@@ -420,16 +426,16 @@ std::vector<PhrasePrefixQuery::Expansion> PhrasePrefixQuery::expand(
       }
       unreported = 0;
     };
-    for (int32_t n = 0; n < maxExpansions && prefixEnum.next(); n++) {
-      if (n == budget.maxExpansions()) budget.throwTooManyExpansions(describe());
+    for (int64_t n = 0; n < cap && prefixEnum.next(); n++) {
+      if (!admitted && n == budget.maxExpansions()) budget.throwTooManyExpansions(describe());
       std::string_view term = prefixEnum.termView();
       char* bytes = scratch.alloc(term.size());
       std::copy(term.begin(), term.end(), bytes);
       found.push_back({{bytes, term.size()},
                        {(int64_t) te.docFreq(), (int64_t) te.totalTermFreq()}});
-      if (++unreported == MultiTermBudget::SCAN_SLICE) report();
+      if (!admitted && ++unreported == MultiTermBudget::SCAN_SLICE) report();
     }
-    report();
+    if (!admitted) report();
   }
 
   std::sort(found.begin(), found.end(),
@@ -439,16 +445,16 @@ std::vector<PhrasePrefixQuery::Expansion> PhrasePrefixQuery::expand(
       expansions.back().termStats.add(expansion.termStats);
       continue;
     }
-    if ((int32_t) expansions.size() == maxExpansions) break;
+    if ((int64_t) expansions.size() == cap) break;
     char* bytes = pool.alloc(expansion.term.size());
     std::copy(expansion.term.begin(), expansion.term.end(), bytes);
     expansions.push_back({{bytes, expansion.term.size()}, expansion.termStats});
   }
-  if ((int32_t) expansions.size() > budget.maxExpansions()) {
-    budget.throwTooManyExpansions(describe());
-  }
-  for (const Expansion& expansion : expansions) {
-    if (!budget.chargePostings(expansion.termStats.docFreq)) budget.throwPostings(describe());
+  if (!admitted) {
+    if ((int32_t) expansions.size() > budget.maxExpansions()) budget.throwTooManyExpansions(describe());
+    for (const Expansion& expansion : expansions) {
+      if (!budget.chargePostings(expansion.termStats.docFreq)) budget.throwPostings(describe());
+    }
   }
   return expansions;
 }
@@ -481,21 +487,96 @@ PhrasePrefixQuery::Rewrite PhrasePrefixQuery::rewrite(Context& context) const {
   return {context.pool.make<PhraseQuery>(context.pool, field, slots, positions, slop, anchors, endColumn), last};
 }
 
+Query* PhrasePrefixQuery::mergeOpenWords(MemPool& pool, std::span<Query*> leaves,
+                                         std::span<const float> weights, float tie) {
+  auto oneWord = [](const Query* query) {
+    if (query->getKind() != QueryKind::PHRASE_PREFIX) return false;
+    const auto& leaf = static_cast<const PhrasePrefixQuery&>(*query);
+    return leaf.limitFallback && leaf.terms.empty();
+  };
+  if (!std::ranges::all_of(leaves, oneWord)) return nullptr;
+  auto fields = pool.make_span<TypedWords::Field>(leaves.size());
+  auto words = pool.make_span<TypedWords::Word>(leaves.size());
+  auto exact = pool.make_span<Query*>(leaves.size());
+  size_t groups = 0;
+  for (size_t i = 0; i < leaves.size(); i++) {
+    const auto& leaf = static_cast<const PhrasePrefixQuery&>(*leaves[i]);
+    auto seen = words.first(groups);
+    auto word = std::ranges::find(seen, leaf.prefix, &TypedWords::Word::form);
+    int32_t group = (int32_t)(word - words.begin());
+    if (word == seen.end()) {
+      words[groups++] = {.form = leaf.prefix, .group = group, .unfinished = true};
+    }
+    fields[i] = {.name = leaf.field, .weight = weights[i], .group = group};
+    exact[i] = weights[i] == 1.0f ? leaf.limitFallback : pool.make<BoostQuery>(leaf.limitFallback, weights[i]);
+  }
+  TypedWords typed{pool.make_span<TypedWords::Place>(1), fields, words.first(groups)};
+  typed.rules.loosest = Reading::TYPED;
+  typed.rules.replaceMissing = false;
+  auto* word = pool.make<TypoQuery>(typed, tie, 0);
+  auto* fallback = DisMaxQuery::make(pool, exact, tie);
+  return pool.make<PhrasePrefixQuery>(*word, *fallback);
+}
+
 const PhrasePrefixQuery::Rewrite& PhrasePrefixQuery::logicalRewrite(Context& context) const {
   return context.getOrCreateLogicalPlan<Rewrite>(*this, [&]() {
-    return context.pool.make<Rewrite>(rewrite(context));
+    if (!limitFallback) return context.pool.make<Rewrite>(rewrite(context));
+    auto& reader = context.wholeReader();
+    if (openWord) {
+      const auto& word = static_cast<TypoQuery&>(*openWord);
+      std::vector<PrefixFrequency> frequencies;
+      for (const auto& target : word.getTyped().fields) {
+        auto* query = context.pool.make<PrefixQuery>(target.name, word.getTyped().words[(size_t)target.group].form);
+#ifndef NDEBUG
+        if (context.logicalValidationActive()) query->validateLogical(context.planningContext());
+#endif
+        frequencies.push_back(query->declareFrequency(reader));
+      }
+      return context.pool.make<Rewrite>(
+          Rewrite{PrefixFrequency::collect(frequencies) ? openWord : limitFallback, {}});
+    }
+    auto* query = context.pool.make<PrefixQuery>(field, prefix);
+#ifndef NDEBUG
+    if (context.logicalValidationActive()) query->validateLogical(context.planningContext());
+#endif
+    std::array frequencies{query->declareFrequency(reader)};
+    if (!PrefixFrequency::collect(frequencies)) {
+      return context.pool.make<Rewrite>(Rewrite{limitFallback, {}});
+    }
+    if (terms.empty()) {
+      auto fields = context.pool.make_span<TypedWords::Field>(1);
+      auto words = context.pool.make_span<TypedWords::Word>(1);
+      fields.front().name = field;
+      words.front() = {.form = prefix, .unfinished = true};
+      TypedWords typed{context.pool.make_span<TypedWords::Place>(1), fields, words};
+      typed.rules.loosest = Reading::TYPED;
+      typed.rules.replaceMissing = false;
+      return context.pool.make<Rewrite>(Rewrite{context.pool.make<TypoQuery>(typed, 0.0f, 0), {}});
+    }
+    const auto& frequency = frequencies.front();
+    return context.pool.make<Rewrite>(Rewrite{nullptr, {}, frequency.segments(), frequency.statistics().sum});
   });
 }
 
 Query::Weight* PhrasePrefixQuery::createWeight(
     Context& context, int32_t flags, float multiplier) {
-  Query* rewritten = logicalRewrite(context).query;
+  const auto& plan = logicalRewrite(context);
+  if (auto* rewritten = plan.query) {
 #ifndef NDEBUG
-  if (context.logicalValidationActive()) {
-    rewritten->validateLogical(context.planningContext(), multiplier);
-  }
+    if (context.logicalValidationActive()) rewritten->validateLogical(context.planningContext(), multiplier);
 #endif
-  return context.buildChildWeight(*this, *rewritten, flags, multiplier);
+    return context.buildChildWeight(*this, *rewritten, flags, multiplier);
+  }
+  auto* info = context.getCachedFieldInfo(field);
+  if (!info) {
+    auto* none = context.pool.make<MatchNoDocsQuery>();
+#ifndef NDEBUG
+    if (context.logicalValidationActive()) none->validateLogical(context.planningContext(), multiplier);
+#endif
+    return context.buildChildWeight(*this, *none, flags, multiplier);
+  }
+  return PrefixPair::phraseWeight(context, *this, *info, terms, positions, prefix,
+                                  plan.frequencies, plan.prefixDocFreq, flags, multiplier);
 }
 
 FilteredTermsEnum* PrefixQuery::createFilteredEnum(MemPool& pool, TermsEnum& te) {
@@ -645,7 +726,20 @@ void PhrasePrefixQuery::visitImpl(QueryVisitor& visitor, Context& context, float
     visitor.phrase(field, std::span(&rewritten.prefixTerms, 1), positions, slop, boost);
     return;
   }
-  rewritten.query->visit(visitor, context, boost);
+  if (rewritten.query) {
+    rewritten.query->visit(visitor, context, boost);
+  } else {
+    auto expansions = expand(context, context.pool);
+    if (expansions.empty()) return;
+    std::vector<std::string_view> last;
+    last.reserve(expansions.size());
+    for (const auto& expansion : expansions) last.push_back(expansion.term);
+    std::vector<std::span<const std::string_view>> slots;
+    slots.reserve(terms.size() + 1);
+    for (size_t i = 0; i < terms.size(); i++) slots.push_back(terms.subspan(i, 1));
+    slots.push_back(last);
+    visitor.phrase(field, slots, positions, 0, boost);
+  }
 }
 
 void BooleanQuery::visitImpl(QueryVisitor& visitor, Context& context, float boost) const {

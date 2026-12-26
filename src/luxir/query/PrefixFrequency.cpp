@@ -31,10 +31,10 @@ bool isExpansionLimit(const ResourceExhaustedError& error) {
 }
 
 TermFreqStats scan(IndexReader::Segment& segment, const DecodedFieldRecord& field,
-                  const PrefixQuery& query, MultiTermBudget& budget) {
+                  MultiTermQuery& query, MultiTermBudget& budget) {
   MemPool pool;
   TermsEnum terms(pool, segment.postingsReader(), field);
-  PrefixTermsEnum prefix(terms, query.getPrefix());
+  auto& prefix = *query.createFilteredEnum(pool, terms);
   prefix.setAllowance(budget.scanAllowance());
   TermFreqStats total;
   int64_t pending = 0;
@@ -70,11 +70,10 @@ int64_t PrefixFieldStats::estimate() const {
   return (int64_t)rounded;
 }
 
-PrefixFrequency PrefixQuery::declareFrequency(Context& context) {
+PrefixFrequency MultiTermQuery::declareFrequency(Context& context) {
   if (getMaxExpansions() != 0) throw std::logic_error("frequency requires an uncapped prefix");
   auto& planning = context.planningContext();
   assert(planning.inTermPlanningPhase());
-  assert(!context.hasCatalogRestriction());
   const auto& key = planning.filterKey(*this);
   assert(key);
   return {*this, context, *key};
@@ -101,7 +100,7 @@ bool PrefixFrequency::collect(std::span<const PrefixFrequency> fields, FanoutSco
     std::unique_ptr<PrefixUseStats> stats;
   };
   struct Job {
-    const PrefixQuery& query;
+    MultiTermQuery& query;
     const DecodedFieldRecord& info;
     PrefixUseStats::Segment& out;
     size_t ord;
@@ -112,6 +111,7 @@ bool PrefixFrequency::collect(std::span<const PrefixFrequency> fields, FanoutSco
   std::vector<Job> jobs;
   for (auto& field : fields) {
     field.assertPlanning();
+    assert(!field.context.hasCatalogRestriction());
     poll();
     assert(&field.context.topReader == &context.topReader && &field.context.multiTermBudget() == &budget);
     auto& uses = *field.context.filterUses;
@@ -201,6 +201,10 @@ const PrefixFieldStats& PrefixFrequency::statistics() const {
   return admittedUse().prefixStats->field;
 }
 
+std::span<const PrefixUseStats::Segment> PrefixFrequency::segments() const {
+  return admittedUse().prefixStats->segments;
+}
+
 Query::Weight* PrefixFrequency::createWeight(int32_t flags, float multiplier) const {
   assertPlanning();
   admittedUse();
@@ -216,6 +220,7 @@ bool PrefixFrequency::atMost(std::span<const PrefixFrequency> fields, int64_t th
   if (threshold < 0) return false;
   for (const auto& field : fields) {
     field.assertPlanning();
+    assert(!field.context.hasCatalogRestriction());
     if (field.statistics().lower > threshold) return false;
   }
 

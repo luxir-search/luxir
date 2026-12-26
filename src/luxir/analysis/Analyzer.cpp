@@ -715,6 +715,17 @@ int TokenChain::sourceOffset(int offset, bool isEnd) {
   return offset;
 }
 
+int TokenChain::tokenStartBefore(size_t offset) {
+  head.reset();
+  int start = -1;
+  while (head.incrementToken()) {
+    int next = getToken().startOffset;
+    if ((size_t)sourceOffset(next, false) >= offset) break;
+    start = next;
+  }
+  return start;
+}
+
 // ---------------------------------------------------------------------------
 // Component registry
 
@@ -847,7 +858,7 @@ public:
   bool incrementToken() override {
     int skipped = 0;
     while (source().incrementToken()) {
-      if (!words->contains(token.text)) {
+      if (!words->contains(token.text) || token.startOffset == token.keepStopAt) {
         token.positionIncrement += skipped;
         return true;
       }

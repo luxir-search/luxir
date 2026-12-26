@@ -79,8 +79,17 @@ void FuzzyQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, in
 }
 
 // Which terms the prefix reaches is known only after the dictionary scan.
-void PhrasePrefixQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t, float) const {
-  reads.field(planning, field, TERM_DICTIONARY);
+void PhrasePrefixQuery::declareReads(ReadDeclarer& reads, PlanningContext& planning, int32_t flags,
+                                    float multiplier) const {
+  if (openWord) {
+    openWord->declareReads(reads, planning, flags, multiplier);
+    limitFallback->declareReads(reads, planning, flags, multiplier);
+    return;
+  }
+  reads.field(planning, field, TERM_DICTIONARY | (limitFallback && (flags & NEED_SCORES) ? FIELD_NORMS : 0));
+  if (!limitFallback) return;
+  limitFallback->declareReads(reads, planning, flags, multiplier);
+  for (auto term : terms) reads.term(planning, field, term, TERM_STATS | TERM_DOCS | TERM_POSITIONS);
 }
 
 // A range reads its parts whole where the column's bounds leave it open: the

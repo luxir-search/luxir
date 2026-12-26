@@ -1328,7 +1328,7 @@ private:
       member = parseQualifierNames(argName);
     } else if constexpr (std::is_same_v<T, api::Typos>) {
       member = parseTypos(fn, argName, stops);
-    } else if constexpr (std::is_same_v<T, api::Relax>) {
+    } else if constexpr (std::is_same_v<T, api::Relax> || std::is_same_v<T, api::InstantPrefix>) {
       cur.skipWs();
       if (cur.peek() == '{') parseObject(fn, argName, member);
       else member.off = !parseBoolValue(argName, stops);

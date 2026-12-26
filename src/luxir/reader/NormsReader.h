@@ -227,6 +227,11 @@ public:
     return packedValue(rank);
   }
 
+  // Lowest norm under an aligned word of document bits. Returns 256 for an
+  // empty selection. Missing docs read as zero in doc-addressed layouts and
+  // are ignored in rank-addressed layouts.
+  int32_t minimum(int32_t doc, uint64_t mask) const;
+
   class Iterator {
     const NormsReader& reader;
     screaming::BitSet::Iterator docsIter;

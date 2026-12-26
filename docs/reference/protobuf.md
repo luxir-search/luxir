@@ -162,6 +162,7 @@ defaults and constraints are described in the comments and guides.
 - [`IndexStats`](#message-luxir.indexstats)
 - [`InflightRequestStats`](#message-luxir.inflightrequeststats)
 - [`InstantField`](#message-luxir.instantfield)
+- [`InstantPrefix`](#message-luxir.instantprefix)
 - [`InstantQuery`](#message-luxir.instantquery)
 - [`JemallocStats`](#message-luxir.jemallocstats)
 - [`KnnQuery`](#message-luxir.knnquery)
@@ -1937,12 +1938,25 @@ A request that was running when the previous process died.
 |---|---|---|---|---|
 | <a id="field-luxir.instantfield.field"></a>[`field`](#field-luxir.instantfield.field) | 1 | `string` | singular |  |
 | <a id="field-luxir.instantfield.weight"></a>[`weight`](#field-luxir.instantfield.weight) | 2 | `float` | optional | Must be finite and &gt; 0. Without one see InstantQuery.fields. |
+| <a id="field-luxir.instantfield.prefix"></a>[`prefix`](#field-luxir.instantfield.prefix) | 3 | [`InstantPrefix`](#message-luxir.instantprefix) | singular | With false, the word at the caret is finished in this field. Unset = true. |
+
+<a id="message-luxir.instantprefix"></a>
+
+### luxir.InstantPrefix
+
+In JSON true or false. A present message without fields is true.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.instantprefix.off"></a>[`off`](#field-luxir.instantprefix.off) | 1 | `bool` | singular |  |
 
 <a id="message-luxir.instantquery"></a>
 
 ### luxir.InstantQuery
 
-Input of a search box, with the syntax of SimpleQuery, for a page that shows results while someone types: every word is needed, in any field and also if it is spelled a little differently, and the best field of each word counts. What is typed never adds a warning, and it only fails the request where a prefix or a fuzzy word (r\*, roc~) exceeds the server's limits on expansions. Wrong settings fail it. An empty q, or one without any word, matches every document.<br><br>The last word counts as finished, so \`ultra\` does not find ultrasonic yet.
+Input of a search box, with the syntax of SimpleQuery, for a page that shows results while someone types: every word is needed, in any field and also if it is spelled a little differently, and the best field of each word counts. What is typed never adds a warning, and it only fails the request where a prefix or a fuzzy word (r\*, roc~) exceeds the server's limits on expansions. Wrong settings fail it. An empty q, or one without any word, matches every document.
 
 [Source](../../protos/luxir_types.proto)
 
@@ -1953,10 +1967,12 @@ Input of a search box, with the syntax of SimpleQuery, for a page that shows res
 | <a id="field-luxir.instantquery.operator"></a>[`operator`](#field-luxir.instantquery.operator) | 3 | [`Match.Operator`](#enum-luxir.match.operator) | singular | How adjacent clauses combine. Unset = AND. |
 | <a id="field-luxir.instantquery.qualifiers"></a>[`qualifiers`](#field-luxir.instantquery.qualifiers) | 4 | map&lt;`string`, [`Qualifier`](#message-luxir.qualifier)&gt; | map | As SimpleQuery.qualifiers, with the weights of the fields of each one as in fields. |
 | <a id="field-luxir.instantquery.analyzer"></a>[`analyzer`](#field-luxir.instantquery.analyzer) | 5 | `string` | singular | As SimpleQuery.analyzer. |
-| <a id="field-luxir.instantquery.typos"></a>[`typos`](#field-luxir.instantquery.typos) | 6 | [`Typos`](#message-luxir.typos) | singular | As in SimpleQuery, but unset = true. With false no word is replaced, not even one that no document has; wi-fi still finds wifi and wi fi. |
+| <a id="field-luxir.instantquery.typos"></a>[`typos`](#field-luxir.instantquery.typos) | 6 | [`Typos`](#message-luxir.typos) | singular | As in SimpleQuery, but unset = true. With false no word is replaced, not even one that no document has; wi-fi still finds wifi and wi fi. Explicit lengths apply as given to the word at the caret too. |
 | <a id="field-luxir.instantquery.tie"></a>[`tie`](#field-luxir.instantquery.tie) | 7 | `float` | optional | A word or phrase scores best + tie \* (sum - best) over the fields. Unset = 0. Must be in \[0, 1\]. |
 | <a id="field-luxir.instantquery.popularity"></a>[`popularity`](#field-luxir.instantquery.popularity) | 8 | [`Popularity`](#message-luxir.popularity) | repeated | Raises popular documents. Empty = the text alone decides. More than one is an error for now. |
 | <a id="field-luxir.instantquery.relax"></a>[`relax`](#field-luxir.instantquery.relax) | 9 | [`Relax`](#message-luxir.relax) | singular | How a list finds more when it has few results. Unset = on for the query of a list at the root of the request, or one that it requires. Anywhere else, as in a filter or a subquery, or if the list requires another one that could relax, every correction is allowed at once and no word may be missing. There it is an error to turn it on; with false on all others, one of several can have it. |
+| <a id="field-luxir.instantquery.prefix"></a>[`prefix`](#field-luxir.instantquery.prefix) | 10 | [`InstantPrefix`](#message-luxir.instantprefix) | singular | Complete the word at the caret. Unset = true. |
+| <a id="field-luxir.instantquery.caret"></a>[`caret`](#field-luxir.instantquery.caret) | 11 | `int32` | optional | The caret in Unicode code points from the start of q. Unset or past the end = the end. Must be non-negative. Inside or directly after a word, that whole word can complete. Has no effect when prefix is false. |
 
 <a id="message-luxir.jemallocstats"></a>
 

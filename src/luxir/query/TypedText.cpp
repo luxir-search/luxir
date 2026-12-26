@@ -31,12 +31,15 @@ class Reader {
     int32_t position;
     int32_t first = 0;
     int32_t places = 0;
+    bool unfinished = false;
   };
 
   struct Group {
     int32_t id;
     TermPolicy longTerms;
     TokenChain* chain;                 // none: values are not normalized
+    bool prefix = true;
+    bool prefixValue = false;          // STRING or ID
     bool hyphens = false;              // reads a point inside a word as a hyphen
     int32_t position = 0;              // of the next token, if no filter drops one before it
     std::vector<Token> tokens = {};    // of the unit
@@ -49,6 +52,7 @@ class Reader {
   std::vector<TypedWords::Field> fields;
   std::vector<TypedWords::Place> places;
   std::vector<Word> words;
+  int32_t caretPlace = -1;
 
   std::string_view keep(std::string_view text) { return api::build::arenaStr(arena, text); }
 
@@ -65,7 +69,6 @@ class Reader {
     const luxir::Token& token = chain.getToken();
     PackedTerm::TermBuffer scratch;
     group.tokens.clear();
-    chain.setValue(text);
     chain.reset();
     int32_t end = 0;
     while (chain.tail->incrementToken()) {
@@ -80,6 +83,19 @@ class Reader {
                               start, end, group.position});
     }
     group.position += chain.end();
+    return true;
+  }
+
+  bool analyze(Group& group, std::string_view text, size_t caret) {
+    TokenChain& chain = *group.chain;
+    if (caret == 0 || !group.prefix) {
+      chain.setValue(text);
+      return analyze(group, text);
+    }
+    auto keepStop = chain.keepStopWord(text, caret);
+    if (!analyze(group, text)) return false;
+    auto next = std::ranges::lower_bound(group.tokens, caret, {}, [](const Token& t) { return (size_t)t.start; });
+    if (next != group.tokens.begin() && (next - 1)->kind == Kind::TYPED) (next - 1)->unfinished = true;
     return true;
   }
 
@@ -114,16 +130,17 @@ class Reader {
     chain.normalizeTerm(first);
     bool seam = form.size() > first.size() && form.starts_with(first);
     words.push_back({.form = form, .group = group.id, .first = a.first, .places = a.places + b.places,
-                     .kind = Kind::JOIN, .mark = seam ? (int32_t)first.size() : 0});
+                     .kind = Kind::JOIN, .mark = seam ? (int32_t)first.size() : 0, .unfinished = b.unfinished});
   }
 
   // Places for the tokens of a unit, and the words over them. A barrier stands
   // before it.
-  TypedText::Result add(std::string_view text, bool barrier) {
+  TypedText::Result add(std::string_view text, bool barrier, size_t caret) {
     std::vector<int32_t> starts;
     for (const Group& group : texts) {
       for (const Token& token : group.tokens) starts.push_back(token.start);
     }
+    if (starts.empty() && caret != 0 && std::ranges::any_of(values, &Group::prefixValue)) starts.push_back(0);
     std::ranges::sort(starts);
     starts.erase(std::ranges::unique(starts).begin(), starts.end());
     TypedText::Result unit{.first = (int32_t)places.size(), .places = (int32_t)starts.size()};
@@ -134,12 +151,18 @@ class Reader {
     auto placesBefore = [&](int32_t offset) {
       return (int32_t)(std::ranges::lower_bound(starts, offset) - starts.begin());
     };
+    int32_t atCaret = caret == 0 ? -1 : unit.first + placesBefore((int32_t)caret) - 1;
     std::vector<bool> asTyped(starts.size());  // a word of the text itself begins at the place
     for (Group& group : texts) {
       const Token* before = nullptr;
       for (Token& token : group.tokens) {
         token.first = unit.first + placesBefore(token.start);
         token.places = unit.first + placesBefore(token.end) - token.first;
+        // A different analyzer may have a later token at the caret.
+        if (token.unfinished) {
+          token.unfinished = atCaret < token.first + token.places;
+          if (token.unfinished) caretPlace = atCaret;
+        }
         if (!group.hyphens) asTyped[(size_t)(token.first - unit.first)] = true;
         if (before && before->first + before->places == token.first) {
           auto between = text.substr((size_t)before->end, (size_t)(token.start - before->end));
@@ -147,7 +170,7 @@ class Reader {
         }
         if (!token.form.empty()) {
           words.push_back({.form = token.form, .group = group.id, .first = token.first, .places = token.places,
-                           .kind = token.kind});
+                           .kind = token.kind, .unfinished = token.unfinished});
         }
         before = &token;
       }
@@ -168,21 +191,23 @@ class Reader {
       PackedTerm::TermBuffer scratch;
       auto term = PackedTerm::fitTerm(group.longTerms, value, scratch);
       if (!term) continue;
+      bool unfinished = atCaret >= unit.first && group.prefixValue && !value.empty() && value == *term;
+      if (unfinished) caretPlace = atCaret;
       words.push_back({.form = keep(*term), .group = group.id, .first = unit.first, .places = unit.places,
-                       .kind = Kind::VALUE});
+                       .kind = Kind::VALUE, .unfinished = unfinished});
     }
     return unit;
   }
 
 public:
   Reader(std::span<const ResolvedWeightedField> searched, const Analyzer* named, FieldResolver& resolver,
-         std::pmr::memory_resource& arena) : arena(arena) {
+         std::pmr::memory_resource& arena, bool hasCaret) : arena(arena) {
     auto isText = [](const FieldType& type) { return type.type() == FieldType::TEXT; };
     auto grouped = groupFields(searched, [&](const FieldType& a, const FieldType& b) {
       if (a.type() != b.type() || a.longTerms != b.longTerms) return false;
       if (isText(a)) return named || ((const TextFieldType&)a).analyzesLike((const TextFieldType&)b);
       return a.type() != FieldType::STRING || ((const StrFieldType&)a).normalizesLike((const StrFieldType&)b);
-    });
+    }, hasCaret);
     for (size_t f = 0; f < searched.size(); f++) {
       fields.push_back({keep(searched[f].target->physicalName), searched[f].weight, grouped.group[f]});
     }
@@ -190,7 +215,8 @@ public:
       const auto& field = searched[grouped.first[g]];
       bool text = isText(field.type());
       auto* chain = text ? &resolver.textChain(*field.target, named) : resolver.chain(*field.target);
-      (text ? texts : values).push_back({(int32_t)g, field.type().longTerms, chain});
+      bool prefixValue = field.prefix && (field.type().type() == FieldType::STRING || field.type().type() == FieldType::ID);
+      (text ? texts : values).push_back({(int32_t)g, field.type().longTerms, chain, field.prefix, prefixValue});
     }
   }
 
@@ -210,10 +236,12 @@ public:
     bool barrier = false;
     for (size_t i = 0; i < units.size(); i++) {
       bool apart = !std::ranges::all_of(texts, [&](Group& group) {
-        return analyze(group, group.hyphens ? others[i] : units[i].text);
+        return analyze(group, group.hyphens ? others[i] : units[i].text, units[i].caret);
       });
-      results[i] = apart ? TypedText::Result{.apart = true} : add(units[i].text, barrier);
-      for (int32_t p = 0; p < results[i].places; p++) places[(size_t)(results[i].first + p)].needed = units[i].needed;
+      results[i] = apart ? TypedText::Result{.apart = true} : add(units[i].text, barrier, units[i].caret);
+      if (units[i].needed) {
+        for (int32_t p = 0; p < results[i].places; p++) places[(size_t)(results[i].first + p)].needed = true;
+      }
       // What has no place leaves its barrier to the next one that has.
       if (results[i].places > 0) barrier = false;
       barrier = barrier || apart || units[i].barrier;
@@ -224,7 +252,7 @@ public:
       std::ranges::stable_sort(words, {}, what);
       words.erase(std::ranges::unique(words, {}, what).begin(), words.end());
     }
-    return {{.places = keep(places), .fields = keep(fields), .words = keep(words)}, keep(results)};
+    return {{.places = keep(places), .fields = keep(fields), .words = keep(words)}, keep(results), caretPlace};
   }
 };
 
@@ -232,7 +260,8 @@ public:
 
 TypedText readTypedText(std::span<const TypedText::Unit> units, std::span<const ResolvedWeightedField> fields,
                         const Analyzer* named, FieldResolver& resolver, std::pmr::memory_resource& arena) {
-  return Reader(fields, named, resolver, arena).read(units);
+  return Reader(fields, named, resolver, arena,
+                std::ranges::any_of(units, [](const TypedText::Unit& unit) { return unit.caret != 0; })).read(units);
 }
 
 } // namespace luxir

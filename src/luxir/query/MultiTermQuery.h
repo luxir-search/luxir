@@ -33,6 +33,8 @@ namespace luxir {
 
 // Base for constant-score queries that union postings from multiple terms in
 // one field. Subclasses provide the filtered term iterator.
+class PrefixFrequency;
+
 class MultiTermQuery : public Query {
 protected:
   std::string_view field;
@@ -88,6 +90,7 @@ public:
 
   Weight* createWeight(Context& context, int32_t flags,
                        float multiplier = 1.0f) override;
+  PrefixFrequency declareFrequency(Context& context);
 
   // Iterates set bits of the membership bitset under a constant score.
   class Scorer final : public Query::ConstantScorer {
@@ -388,11 +391,20 @@ public:
 
       // Whether cursors cost at least that for a consumer that will see every
       // window its demand reaches.
-      bool drainPaysGather(const Query::Demand& demand) const {
-        int64_t windows = std::min<int64_t>(
-            demand.candidates, std::min<int64_t>(demand.span, maxDoc) / DocsEnumMeta::L1_DOCS + 1);
-        return windows * (windowPostings() + (int64_t) states.size() * UnionRest::CURSOR_COST)
-            >= gatherCost();
+      bool windowsPayGather(const Query::Demand& demand) const {
+        if (demand.drains) {
+          int64_t windows = std::min<int64_t>(
+              demand.candidates, std::min<int64_t>(demand.span, maxDoc) / DocsEnumMeta::L1_DOCS + 1);
+          return windows * (windowPostings() + (int64_t) states.size() * UnionRest::CURSOR_COST) >= gatherCost();
+        }
+        // A visited window also opens blocks of lists that have a hit in it,
+        // the same work that the running window union charges as it reads.
+        double span = (double)(maxDoc / DocsEnumMeta::L1_DOCS + 1);
+        double active = 0;
+        for (const auto& state : states) active -= std::expm1(-(double)state.docFreq / span);
+        double cost = (double)windowPostings() + (double)states.size() * UnionRest::CURSOR_COST
+            + active * UnionRest::SPAN_BLOCK_COST;
+        return demand.expectedWindows * cost >= (double)gatherCost();
       }
 
       UnionRest rest(bool automatic) {
@@ -611,7 +623,8 @@ public:
       switch (buildContext.multiTermScorerMode) {
         case ScorerMode::AUTO:
         case ScorerMode::FORCE_ORDINAL:
-          if (buildContext.demand.drains && facts.drainPaysGather(buildContext.demand)) {
+          if ((buildContext.demand.drains || buildContext.demand.expectedWindows >= 0)
+              && facts.windowsPayGather(buildContext.demand)) {
             return ExpansionMode::EAGER;
           }
           return chooseAutoMode(
@@ -1042,6 +1055,10 @@ public:
         }
 
       public:
+        DocSet* exactDocSet() const override {
+          return facts.complete ? facts.gathered.get() : nullptr;
+        }
+
         [[gnu::cold]] bool supportsReset() const noexcept override {
           return unscoredResetUse() && !supplier.weight.needsScores()
               && (mode == ExpansionMode::EAGER || mode == ExpansionMode::ORDINAL);

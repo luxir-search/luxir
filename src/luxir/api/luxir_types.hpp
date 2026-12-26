@@ -72,7 +72,7 @@ struct GeoBoxQuery; struct GeoDistanceQuery; struct GeoLatLon; struct GeoRing; s
 struct DisMaxQuery; struct PluginQuery; struct PluginOp;
 struct SparseQuery;
 struct RankFeatureQuery;
-struct MatchPhrasePrefixQuery; struct InstantQuery; struct InstantField; struct Popularity;
+struct MatchPhrasePrefixQuery; struct InstantQuery; struct InstantField; struct InstantPrefix; struct Popularity;
 struct Warning; struct Error;
 struct ExecutionProfile; struct ExecutionProfileOp; struct ExecutionProfilePiece;
 struct TermFilter; struct FieldFacet; struct CompositeFacet; struct CompositeSource; struct CalendarGap; struct RangeFacet; struct QueryBucket; struct QueryFacet;
@@ -1755,16 +1755,20 @@ struct Popularity {
   double reference = 0;
   std::optional<double> strength;
 };
+struct InstantPrefix {
+  bool off = false;
+};
 struct InstantField {
   std::string_view field;
   std::optional<float> weight;
+  std::optional<InstantPrefix> prefix = {};
 };
 struct Relax {
   std::optional<int64_t> below;
   std::optional<int32_t> missing;
   bool off = false;
 };
-struct InstantQuery {                                          // needs Qualifier,Typos,Relax
+struct InstantQuery {                                          // needs Qualifier,Typos,Relax,InstantPrefix
   using Operator = luxir::api::Match_::Operator;
   std::string_view q;
   std::span<const InstantField> fields;
@@ -1774,6 +1778,8 @@ struct InstantQuery {                                          // needs Qualifie
   std::optional<Relax> relax;
   std::optional<Typos> typos;
   std::optional<float> tie;
+  std::optional<int32_t> caret = {};
+  std::optional<InstantPrefix> prefix = {};
   Operator operator_ = Operator::OPERATOR_UNSPECIFIED;
 };
 struct RangeQuery {                                            // needs Val

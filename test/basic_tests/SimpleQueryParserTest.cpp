@@ -106,7 +106,7 @@ public:
       }
       if (!node.words) return;
       const auto& [typed, minMatch, tie, may] = *node.words;
-      auto needed = std::ranges::count_if(typed.places, &TypedWords::Place::needed);
+      auto needed = std::ranges::count_if(typed.places, [](const auto& place) { return place.needed; });
       EXPECT_TRUE(may || needed == 0) << q;
       if (!may) return;
       EXPECT_TRUE(out.empty() && minMatch == 0) << q;
@@ -121,7 +121,7 @@ public:
     return out;
   }
 
-  SimpleQueryResult lower(std::string_view q) {
+  SimpleQueryResult lower(std::string_view q, std::optional<size_t> caret = {}, std::vector<std::string>* notes = nullptr) {
     SimpleQueryOptions opts(CoerceContext{});
     std::vector<api::WeightedField> weighted(fields.size());
     for (size_t i = 0; i < fields.size(); i++) {
@@ -133,11 +133,13 @@ public:
     opts.min_match = minMatch;
     opts.words = words;
     opts.searchBox = searchBox;
+    FieldResolver resolver(*schema, notes);
+    if (notes) opts.fieldResolver = &resolver;
     api::SimpleQuery request;
     std::string error;
     EXPECT_TRUE(api::read_json(request, fmt::format(R"({{"qualifiers":{}}})", qualifiers), arena, &error)) << error;
     opts.qualifiers = request.qualifiers;
-    return parseSimpleQuery(q, opts, arena);
+    return parseSimpleQuery(q, opts, arena, caret);
   }
 
   Parsed parse(std::string_view q) {
@@ -1298,6 +1300,147 @@ TEST_F(SimpleQueryParserTest, unitsKeepTheirPlaceInTheInput) {
   EXPECT_EQ(q.data() + input.units[5].value.start, input.units[5].text.data());
   EXPECT_EQ("site:qux", input.units[7].token);
   EXPECT_EQ(1, input.units[7].edits);
+}
+
+TEST_F(SimpleQueryParserTest, caretInTheInput) {
+  struct Case {
+    std::string_view q;
+    size_t caret;
+    std::string_view value;
+    size_t offset = 0;
+  };
+  for (auto [q, caret, value, offset] : std::initializer_list<Case>{
+           {"ultra", 5, "ultra", 5}, {"ultra ", 6, ""}, {"(ultra)", 7, ""}, {"(ultra)", 6, "ultra", 5},
+           {"\"ultra\"", 7, ""}, {"\"new yor", 8, "new yor", 7}, {"\"new yor ", 9, ""},
+           {"\"new yor today", 8, "new yor today", 7}, {"red ultr", 3, "red", 3}, {"red ultr", 4, ""},
+           {"red\xe3\x80\x80ultr", 6, ""}, {"\xc3\xa9" "clair noir", 2, "\xc3\xa9" "clair", 2},
+           {"name:ultr", 9, "name:ultr", 9}, {"ultr*", 4, ""}, {"ultr~", 4, ""},
+           {"-ultr", 5, "-ultr", 5}, {"red -ultr", 9, ""},
+           {"na\\me:ultr", 8, "name:ultr", 7}, {"\"new y\\or", 8, "new yor", 6}}) {
+    SCOPED_TRACE(q);
+    auto input = parseSimpleQueryInput(q, arena, {.searchBox = true}, caret);
+    if (value.empty()) {
+      EXPECT_FALSE(input.caret);
+      continue;
+    }
+    ASSERT_TRUE(input.caret);
+    const auto& unit = input.units[input.caret->unit];
+    EXPECT_EQ(value, unit.kind == SimpleQueryUnit::Kind::PHRASE ? unit.text : unit.token);
+    EXPECT_EQ(offset, input.caret->offset);
+  }
+  EXPECT_FALSE(parseSimpleQueryInput("ultra", arena, {.searchBox = true}).caret);
+}
+
+TEST_F(SimpleQueryParserTest, unfinishedWords) {
+  api::SchemaDef def;
+  std::string error;
+  ASSERT_TRUE(api::read_json(def, R"({"fields":{
+    "body":{"type":"text","analyzer":{"tokenizer":"unicode_word","filters":["nfkc_cf",{"name":"stop","params":{"words":["the"]}}]}},
+    "whole":{"type":"text","analyzer":{"tokenizer":"whitespace","filters":["lowercase"]}},
+    "count":"int", "sku":"string", "id":"id"}})", arena, &error)) << error;
+  schema = Schema::fromProto(def);
+  searchBox = true;
+  words.emplace();
+  op = Operator::AND;
+  fields = {"body", "whole"};
+  qualifiers = R"({"name":{"fields":["body"]},"tag":{"fields":["sku"],"filter":true},"count":{},"sku":{},"id":{}})";
+  auto active = [&](std::string_view q, std::optional<size_t> caret) {
+    std::vector<std::string_view> forms;
+    auto visit = [&](this auto&& self, const SimpleQueryNode& n) -> void {
+      if (n.words) {
+        for (const auto& w : n.words->typed.words) {
+          if (w.unfinished) forms.push_back(w.form);
+        }
+      }
+      if (n.clauses) {
+        for (auto list : {n.clauses->required, n.clauses->optional, n.clauses->filter, n.clauses->prohibited}) {
+          for (const auto& child : list) self(child);
+        }
+      }
+    };
+    visit(lower(q, caret).root);
+    std::ranges::sort(forms);
+    return forms;
+  };
+  using Forms = std::vector<std::string_view>;
+  for (const auto& [q, expected] : std::initializer_list<std::pair<std::string_view, Forms>>{
+           {"ultra", {"ultra", "ultra"}}, {"ultra ", {}}, {"\"ultra\"", {}}, {"(ultra)", {}},
+           {"red ultr", {"redultr", "redultr", "ultr", "ultr"}},
+           {"c.e. bro", {"bro", "bro", "c.e.bro", "c.ebro", "ebro"}},
+           {"c.e", {"c.e", "c.e", "ce", "e"}}, {"wi-", {"wi", "wi-"}}, {"what?", {"what", "what?"}},
+           {"t-shi", {"shi", "t-shi", "tshi"}}, {"\"new yor", {}},
+           {"name:ultr", {"ultr"}}, {"tag:ultr", {}}, {"-ultr", {"-ultr", "ultr"}}, {"red -ultr", {}},
+           {"ultr*", {}}, {"ultr~", {}}, {"count:196", {}}, {"sku:AB-12", {"AB-12"}}, {"id:AB-12", {"AB-12"}}}) {
+    EXPECT_EQ(expected, active(q, q.size())) << q;
+  }
+  // Same name syntax, now bound as an exact qualifier.
+  qualifiers = R"({"name":{"fields":["sku"],"filter":true}})";
+  EXPECT_EQ(Forms{}, active("name:ultr", 9));
+  EXPECT_EQ(Forms{}, active("messiah dune", {}));
+  EXPECT_EQ((Forms{"messiah", "messiah"}), active("messiah dune", 4));
+  fields = {"body", "sku", "id"};
+  EXPECT_EQ((Forms{"12", "AB-12", "AB-12", "ab12"}), active("AB-12", 5));
+  fields = {"body"};
+  EXPECT_EQ((Forms{"the"}), active("the the", 7)); // the finished stop word is dropped
+  EXPECT_EQ((Forms{"dunethe", "the"}), active("dune the", 8));
+  EXPECT_EQ(Forms{}, active("dune the ", 9));
+  std::vector<std::string> notes;
+  lower("dune mess", 9, &notes);
+  EXPECT_TRUE(std::ranges::any_of(notes, [](const std::string& note) { return note.contains(" dune mess* in "); }));
+
+  auto second = lower("red red", 7);
+  ASSERT_TRUE(second.root.words);
+  const auto& typed = second.root.words->typed;
+  ASSERT_EQ(2u, typed.places.size());
+  EXPECT_FALSE(typed.places[0].needed);
+  EXPECT_TRUE(typed.places[1].needed);
+  ASSERT_GE(typed.words.size(), 2u);
+  auto first = typed.words[0], last = typed.words[1];
+  ASSERT_EQ("red", first.form);
+  ASSERT_EQ("red", last.form);
+  last.first = first.first;
+  EXPECT_FALSE(first.unfinished);
+  EXPECT_TRUE(last.unfinished);
+  EXPECT_NE(first, last);
+  EXPECT_NE(typed, lower("red red").root.words->typed);
+}
+
+TEST_F(SimpleQueryParserTest, caretOnlyProtectsWordsFromOmission) {
+  searchBox = true;
+  words.emplace();
+  using Forms = std::vector<std::string_view>;
+  struct Case {
+    std::string_view text;
+    Operator op;
+    int32_t minMatch;
+    bool mayLack;
+    Forms unfinished;
+  };
+  for (const auto& c : std::initializer_list<Case>{
+           {"red | blu", Operator::AND, 1, false, {"blu"}},
+           {"red blu", Operator::OR, 1, false, {"blu", "redblu"}},
+           {"red blu", Operator::AND, 0, true, {"blu", "redblu"}}}) {
+    op = c.op;
+    for (bool space : {false, true}) {
+      std::string q(c.text);
+      if (space) q += ' ';
+      SCOPED_TRACE(fmt::format("{} '{}'", c.minMatch, q));
+      auto root = lower(q, q.size()).root;
+      ASSERT_TRUE(root.words);
+      EXPECT_EQ(c.minMatch, root.words->min_match);
+      EXPECT_EQ(c.mayLack, root.words->may_lack);
+      const auto& typed = root.words->typed;
+      ASSERT_EQ(2u, typed.places.size());
+      EXPECT_FALSE(typed.places[0].needed);
+      EXPECT_EQ(c.mayLack && !space, typed.places[1].needed);
+      Forms unfinished;
+      for (const auto& word : typed.words) {
+        if (word.unfinished) unfinished.push_back(word.form);
+      }
+      std::ranges::sort(unfinished);
+      EXPECT_EQ(space ? Forms{} : c.unfinished, unfinished);
+    }
+  }
 }
 
 // Plain words of one list are one query where that finds what they find apart.

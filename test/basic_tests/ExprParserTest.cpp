@@ -717,7 +717,11 @@ TEST_F(ExprParserTest, instantQuery) {
   EXPECT_EQ(1, relax("{missing: 1, below: 5}").missing);
   expectContains(parseErr("instant_query(dune, fields=[title], relax=20)"), "expects true or false");
   expectContains(parseErr("instant_query(dune, fields=[title], relax={above: 2})"), "unknown member 'above' in object 'relax'");
-  expectContains(parseErr("instant_query(dune, fields=[title], caret=2)"), "unknown argument 'caret' for instant_query()");
+  const auto& completion = std::get<api::InstantQuery>(
+      parse("instant_query(dune, fields=[title], prefix=false, caret=2)")->kind);
+  ASSERT_TRUE(completion.prefix);
+  EXPECT_TRUE(completion.prefix->off);
+  EXPECT_EQ(2, completion.caret);
 }
 
 TEST_F(ExprParserTest, functionErrors) {

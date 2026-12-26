@@ -113,6 +113,7 @@ public:
   // Stream state, deliberately untouched by clear(). Stop filters reset this
   // per value and accumulate trailing holes when exhaustion reaches them.
   int finalPositionIncrement = 0;
+  int keepStopAt = -1; // tokenizer byte offset of a stop word to retain for a caret
   // Stream state set by Tokenizer::setValue: the start of the tokenizer input
   // for the current value (after char filters), which the offsets index. Valid
   // while the chain analyzes that value.
@@ -521,6 +522,16 @@ public:
     return head.incrementToken();
   }
 
+  // Retain a stop word at the caret while analyzing this value. The guard
+  // restores ordinary stop filtering when the caller finishes reading.
+  auto keepStopWord(std::string_view value, size_t caret) {
+    setValue(value);
+    int start = tokenStartBefore(caret);
+    setValue(value);
+    getToken().keepStopAt = start;
+    return scope_guard([this] { getToken().keepStopAt = -1; });
+  }
+
   // Read once after incrementToken() returns false, before the next value.
   // Chains without stop filters keep this at zero, with no per-token work.
   int end() { return head.getToken().finalPositionIncrement; }
@@ -539,6 +550,7 @@ public:
   int sourceOffset(int offset, bool isEnd);
 
 private:
+  int tokenStartBefore(size_t offset);
   void normalizeCharFilters(std::string& term);
   void setFilteredValue(std::string_view value);
 };

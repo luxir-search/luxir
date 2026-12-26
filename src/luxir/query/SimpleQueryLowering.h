@@ -23,6 +23,8 @@ struct SimpleQueryOptions {
   // every name must resolve to a queryable field.  Scores of a field are
   // multiplied by its weight.
   std::span<const api::WeightedField> fields;
+  std::span<const api::InstantField> instantFields;
+  std::optional<size_t> caret;  // byte offset, for a search box with completion on
   // Arm selection by FieldType.  The schema snapshot is immutable for the
   // request lifetime.
   Schema* schema = nullptr;
@@ -66,6 +68,7 @@ struct SimpleQueryOptions {
 
 struct SimpleQueryClauses;
 struct SimpleQueryWords;
+struct SimpleQueryQuote;
 
 // A query of the input: what one unit searches for, over all of its fields,
 // words that are looked up together, or a list of clauses.  Empty, it says
@@ -74,11 +77,26 @@ struct SimpleQueryNode {
   const api::Query* unit = nullptr;
   const SimpleQueryClauses* clauses = nullptr;
   const SimpleQueryWords* words = nullptr;
+  const SimpleQueryQuote* quote = nullptr;
   // The nested path where one row has to match a unit or words in all their
   // fields together.  Names in the unit are relative to it.
   std::optional<std::string_view> path = {};
 
-  explicit operator bool() const { return unit != nullptr || clauses != nullptr || words != nullptr; }
+  explicit operator bool() const { return unit != nullptr || clauses != nullptr || words != nullptr || quote != nullptr; }
+};
+
+// A quoted leaf whose text ends at the caret. Its fields retain the choice
+// between an exact phrase and an open phrase independently.
+struct SimpleQueryQuote {
+  std::string_view text;
+  std::string_view analyzer;
+  struct Field {
+    const api::Query* exact;
+    std::string_view name;  // relative to the node's nested path
+    float weight;
+  };
+  std::span<const Field> fields;
+  float tie;
 };
 
 // With the names and meanings of api::BooleanQuery.
@@ -127,6 +145,6 @@ struct SimpleQueryResult {
 // The tree refers to q and to the names in the options, which must outlive it.
 // ProtobufQueryParser builds its units like any other query of a request.
 SimpleQueryResult parseSimpleQuery(std::string_view q, const SimpleQueryOptions& options,
-                                   std::pmr::memory_resource& arena);
+                                   std::pmr::memory_resource& arena, std::optional<size_t> caret = {});
 
 } // namespace luxir

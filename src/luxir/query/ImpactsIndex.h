@@ -68,6 +68,7 @@ private:
   const DocsEnumMeta* docsEnum = nullptr;
   const Similarity::TermScorer* simScorer = nullptr;
   float boost = 1.0f;
+  bool tfOne = false;
   bool useFrontierBound = true;
   bool lazyGroupHeaders = false;
   float globalMax = 0.0f;
@@ -94,6 +95,7 @@ private:
   }
 
   float scoreFrontier(const DocsEnumMeta::GroupImpactBounds& header) const {
+    if (tfOne) return scoreImpact(1, header.spanMinNorm);
     if (useFrontierBound && !header.frontierNorms.empty()) {
       return simScorer->scoreFrontier(header.frontierNorms, header.frontierTfBytes,
                                       header.frontierTfWidth, boost);
@@ -148,6 +150,32 @@ private:
     return bound;
   }
 
+  template<bool ONCE>
+  void readGroup(int32_t g, Chunk& chunk) const {
+    DocsEnumMeta::GroupBlockImpactScratch scratch;
+    docsEnum->visitGroupBlockImpacts(
+        g, scratch,
+        [&](int32_t block, int32_t lastDoc, int32_t maxTf, int32_t minNorm,
+            std::span<const int32_t> tfs, std::span<const int32_t> norms,
+            bool frontierSpilled) {
+          assert(block >= 0 && block < chunk.blockCount);
+          chunk.lastDocs[block] = lastDoc;
+          chunk.maxTfs[block] = maxTf;
+          chunk.minNorms[block] = minNorm;
+          if constexpr (ONCE) {
+            chunk.impacts[block] = scoreImpact(1, minNorm);
+          } else if (useFrontierBound && !frontierSpilled && !tfs.empty()) {
+            float maxImpact = 0.0f;
+            for (size_t j = 0; j < tfs.size(); j++) {
+              maxImpact = std::max(maxImpact, scoreImpact(tfs[j], norms[j]));
+            }
+            chunk.impacts[block] = maxImpact;
+          } else {
+            chunk.impacts[block] = scoreImpact(maxTf, minNorm);
+          }
+        });
+  }
+
   const Chunk& ensureGroup(int32_t g) const {
     assert(g >= 0 && g < groupCount);
     if (chunks[g] != nullptr) {
@@ -163,27 +191,8 @@ private:
     chunk->maxTfs = pool->make_arr<int32_t>((size_t) chunk->blockCount);
     chunk->minNorms = pool->make_arr<int32_t>((size_t) chunk->blockCount);
 
-    DocsEnumMeta::GroupBlockImpactScratch scratch;
-    docsEnum->visitGroupBlockImpacts(
-        g, scratch,
-        [&](int32_t block, int32_t lastDoc, int32_t maxTf, int32_t minNorm,
-            std::span<const int32_t> tfs, std::span<const int32_t> norms,
-            bool frontierSpilled) {
-          assert(block >= 0 && block < chunk->blockCount);
-          chunk->lastDocs[block] = lastDoc;
-          chunk->maxTfs[block] = maxTf;
-          chunk->minNorms[block] = minNorm;
-          if (useFrontierBound && !frontierSpilled && !tfs.empty()) {
-            float maxImpact = 0.0f;
-            for (size_t j = 0; j < tfs.size(); j++) {
-              maxImpact = std::max(maxImpact, scoreImpact(tfs[j], norms[j]));
-            }
-            chunk->impacts[block] = maxImpact;
-          } else {
-            chunk->impacts[block] = scoreImpact(maxTf, minNorm);
-          }
-        }
-    );
+    if (tfOne) readGroup<true>(g, *chunk);
+    else readGroup<false>(g, *chunk);
     float running = 0.0f;
     for (int32_t i = chunk->blockCount - 1; i >= 0; i--) {
       running = std::max(running, chunk->impacts[i]);
@@ -197,12 +206,13 @@ public:
   static inline bool forceEagerForTests = false;
 
   void build(MemPool& pool_, DocsEnumMeta& docsEnum_, const Similarity::TermScorer& simScorer_,
-             float boost_, bool useFrontierBound_ = true) {
+             float boost_, bool useFrontierBound_ = true, bool tfOne_ = false) {
     assert(!simScorer_.isFeature() || boost_ >= 0.0f);
     pool = &pool_;
     docsEnum = &docsEnum_;
     simScorer = &simScorer_;
     boost = boost_;
+    tfOne = tfOne_;
     useFrontierBound = useFrontierBound_;
     globalMax = 0.0f;
     count = docsEnum_.numImpactBlocks();
@@ -213,9 +223,15 @@ public:
     unscoredGroups = groupCount;
     lazyGroupHeaders = useFrontierBound && docsEnum_.hasTermImpacts() && !forceEagerForTests;
     if (lazyGroupHeaders || (useFrontierBound && !docsEnum_.hasGroupTable())) {
-      docsEnum_.visitTermImpactFrontier([&](int32_t tf, int32_t norm) {
-        globalMax = std::max(globalMax, scoreImpact(tf, norm));
-      });
+      if (tfOne) {
+        int32_t least = 256;
+        docsEnum_.visitTermImpactFrontier([&](int32_t, int32_t norm) { least = std::min(least, norm); });
+        if (least < 256) globalMax = scoreImpact(1, least);
+      } else {
+        docsEnum_.visitTermImpactFrontier([&](int32_t tf, int32_t norm) {
+          globalMax = std::max(globalMax, scoreImpact(tf, norm));
+        });
+      }
     }
     if (groupCount == 0) return;
 

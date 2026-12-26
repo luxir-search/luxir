@@ -16,6 +16,8 @@
 namespace luxir {
 
 struct SpellingChoice;
+class MultiTermQuery;
+struct BegunSplit;
 
 // How freely a document's words are read, and what that costs its score. A
 // document takes the reading that gives it the best score.
@@ -38,13 +40,14 @@ struct TypedWords {
   // that is inside one word: c.e is that word, or else the words c and e.
   enum class Link : uint8_t { SPACE, MARK, BARRIER, POINT };
 
-  // Whether what stands between two pieces of text is a hyphen, an apostrophe or
-  // a point, alone. The point of a number like 3.5 is none.
+  // Whether what stands between two pieces of text is a hyphen, an apostrophe,
+  // a point outside a decimal, or a comma that groups thousands.
   static bool isMark(std::string_view between, std::string_view before, std::string_view after);
 
   struct Place {
     Link next = Link::SPACE;
-    bool needed = false;  // may not be missing: at the caret, or typed with a sign for it
+    bool needed : 1 = false;  // must match even in a query that allows places to be missing
+    bool caret : 1 = false;   // required because this place is at the caret
 
     bool operator==(const Place&) const = default;
   };
@@ -62,6 +65,7 @@ struct TypedWords {
     int32_t places = 1;
     Kind kind = Kind::TYPED;
     int32_t mark = 0;       // JOIN: bytes of the form before a mark between the two, 0 for no mark
+    bool unfinished = false;
 
     int32_t end() const { return first + places; }
     auto operator<=>(const Word&) const = default;
@@ -98,6 +102,9 @@ struct TypedWords {
     // A word that is nowhere is replaced at no cost, in every reading. Without
     // this and with TYPED the loosest one, documents have the words as typed.
     bool replaceMissing = true;
+    // The first step can correct an absent beginning without opening finished
+    // corrections of words that are already present.
+    bool correctAbsentCaret = false;
 
     bool operator==(const Rules&) const = default;
   };
@@ -123,6 +130,7 @@ struct Spelling {
     SPLIT,       // two words, the second right behind the first
     MARK,        // with one more hyphen, apostrophe or point, or without any
     CORRECTION,  // with other letters
+    COMPLETION,  // every term starting with the written form
   };
 
   // What is known of the documents of a field.
@@ -137,6 +145,7 @@ struct Spelling {
   int32_t group = 0;
   Kind kind = Kind::TYPED;
   uint8_t readings = 0;   // the ones that allow it, one bit each
+  bool caretCorrection = false;
   int32_t edits = 0;
   float discount = 1.0f;  // for being further away than the closest replacement
   int64_t count = 0;      // for choosing: documents in the field that has it in most
@@ -144,6 +153,9 @@ struct Spelling {
   // where it is unseen.
   std::span<const int64_t> docFreq = {};
   std::span<const bool> unseen = {};  // SPLIT: by field
+  std::span<MultiTermQuery* const> prefixes = {};  // COMPLETION: admitted unions by field
+
+  std::span<const BegunSplit> begun = {};  // SPLIT with an unfinished second half, by field
 
   Presence in(size_t field) const {
     return docFreq[field] > 0 ? Presence::SEEN
@@ -217,6 +229,9 @@ struct Spellings {
   // By the last place they cover, then by the first, from the last to the first.
   // None for a join that no reading allows.
   std::span<const Edge> edges = {};
+  bool completionLimited = false;
+  bool hasBeginning = false;
+  bool caretSearched = false;
 
   // Uses the request's allowance for examined dictionary terms. A word whose
   // search it ends has no corrections, rather than some that depend on the

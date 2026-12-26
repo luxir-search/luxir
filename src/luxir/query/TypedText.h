@@ -24,6 +24,7 @@ struct TypedText {
     std::string_view text;  // without syntax: wi-fi, not +wi-fi or "wi-fi"
     bool barrier = false;   // nothing joins it with the unit after it
     bool needed = false;    // no document may lack it
+    size_t caret = 0;       // byte offset into text, 0 when all its words are finished
   };
 
   // What a unit has become. Without a place, no text field has a word for it.
@@ -35,6 +36,7 @@ struct TypedText {
 
   TypedWords words;  // with the rules that are usual
   std::span<const Result> units;
+  int32_t caretPlace = -1;  // place at the caret, if an unfinished word covers it
 };
 
 // named analyzes text instead of the analyzers of the fields, if there is one.

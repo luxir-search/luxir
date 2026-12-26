@@ -231,7 +231,7 @@ private:
       buf.push_back(c);
     }
     if (syntax.searchBox) {
-      return Unit{.kind = Kind::PHRASE, .value = {start, cur.position()}, .text = readSince(start)};
+      return Unit{.kind = Kind::PHRASE, .openQuote = true, .value = {start, cur.position()}, .text = readSince(start)};
     }
     cur.seek(start);
     return std::nullopt;
@@ -388,6 +388,41 @@ private:
   }
 };
 
+std::optional<SimpleQueryInput::Caret> locateCaret(const SimpleQueryInput& input, std::string_view q, size_t caret) {
+  if (caret == 0 || caret > q.size()) return {};
+  Cursor before(q.substr(0, caret));
+  size_t last = caret - 1;
+  while (last > 0 && ((uint8_t)q[last] & 0xc0) == 0x80) last--;
+  before.seek(last);
+  if (before.wsLen()) return {};
+
+  using Kind = SimpleQueryUnit::Kind;
+  for (size_t i = 0; i < input.units.size(); i++) {
+    const auto& unit = input.units[i];
+    if (unit.kind != Kind::WORD && unit.kind != Kind::PHRASE) continue;
+    if (unit.sign == SimpleQueryUnit::Sign::PROHIBITED && !unit.minusUnlessNamed) continue;
+    bool phrase = unit.kind == Kind::PHRASE;
+    size_t start = phrase ? unit.value.start : unit.raw.start + (unit.sign != SimpleQueryUnit::Sign::NONE);
+    if (caret <= start || caret > unit.value.end) continue;
+    size_t offset = caret - start;
+    auto decoded = phrase ? unit.text : unit.token;
+    if (decoded.size() != unit.value.end - start) {
+      // Escapes consume one byte. A quote read as extraneous after name: is
+      // also dropped, in the grammar without open phrases.
+      bool escaped = false;
+      for (size_t at = start; at < caret; at++) {
+        char c = q[at];
+        if (!escaped && (c == '\\' || (!phrase && at == unit.value.start && c == '"' && !unit.head.empty()))) {
+          offset--;
+        }
+        escaped = !escaped && c == '\\';
+      }
+    }
+    if (offset != 0) return SimpleQueryInput::Caret{i, offset};
+  }
+  return {};
+}
+
 } // namespace
 
 bool typeableName(std::string_view name) {
@@ -399,11 +434,14 @@ bool typeableName(std::string_view name) {
   return true;
 }
 
-SimpleQueryInput parseSimpleQueryInput(std::string_view q, std::pmr::memory_resource& arena, SimpleQuerySyntax syntax) {
+SimpleQueryInput parseSimpleQueryInput(std::string_view q, std::pmr::memory_resource& arena,
+                                       SimpleQuerySyntax syntax, std::optional<size_t> caret) {
   std::string buffer;
-  auto input = separateValueMarks(q, buffer);
-  if (!buffer.empty()) input = api::build::arenaStr(arena, input);
-  return {q, InputParser(input, arena, syntax).parse()};
+  auto text = separateValueMarks(q, buffer);  // of the same length, so offsets stay
+  if (!buffer.empty()) text = api::build::arenaStr(arena, text);
+  SimpleQueryInput input{q, InputParser(text, arena, syntax).parse(), {}};
+  if (caret) input.caret = locateCaret(input, text, *caret);
+  return input;
 }
 
 } // namespace luxir

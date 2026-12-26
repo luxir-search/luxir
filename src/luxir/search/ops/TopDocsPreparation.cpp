@@ -312,6 +312,30 @@ bool TopDocsReq::mayLackWords() const {
       && (requirements.needRankedDocs || reportCount);
 }
 
+bool TopDocsReq::hasOwnSegmentState() const {
+  for (auto* source : {weight, variantMembershipWeight, countWeight,
+                       rankingWeight, wholeRankingWeight, boundedCountWeight, wordsWeight}) {
+    if (source && source->hasReleasableSegmentState()) return true;
+  }
+  return std::ranges::any_of(filterWeights, [](const auto* source) {
+           return source->hasReleasableSegmentState();
+         })
+      || wholeMembershipPlan.hasReleasableSegmentState()
+      || exactDomainPlan.hasReleasableSegmentState()
+      || domainVariants.hasReleasableSegmentState();
+}
+
+void TopDocsReq::dropOwnState(IndexReader::Segment& segment) noexcept {
+  for (auto* source : {weight, variantMembershipWeight, countWeight,
+                       rankingWeight, wholeRankingWeight, boundedCountWeight, wordsWeight}) {
+    if (source) source->releaseSegmentState(segment);
+  }
+  for (auto* source : filterWeights) source->releaseSegmentState(segment);
+  wholeMembershipPlan.releaseSegmentState(segment);
+  exactDomainPlan.releaseSegmentState(segment);
+  domainVariants.releaseSegmentState(segment);
+}
+
 void TopDocsReq::declareReads(ReadDeclarer& reads) const {
   assert(sourceSelection);
   const auto& selected = *sourceSelection;
@@ -731,6 +755,7 @@ void TopDocsReq::materialize() {
       remaining -= bound;
     }
   }
+  ownSegmentState = hasOwnSegmentState();
 }
 
 namespace {

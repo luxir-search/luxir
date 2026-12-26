@@ -317,7 +317,8 @@ private:
   template<bool Fit = true>
   int64_t analyzePhraseWords(const ResolvedFieldHandle& target, std::span<const std::string_view> values,
                              std::span<const int32_t> valuePositions,
-                             std::vector<std::string_view>& terms, std::vector<int64_t>& positions) {
+                             std::vector<std::string_view>& terms, std::vector<int64_t>& positions,
+                             bool* endsInWord = nullptr) {
     TokenChain& tc = textChain(target);
     Token& tok = tc.getToken();
     TokenStream& tail = *tc.tail;
@@ -331,13 +332,22 @@ private:
     if (valuePositions.empty()) {
       int64_t pos = -1;  // first token's positionIncrement (>= 1) lands it at >= 0
       for (std::string_view value : values) {
-        tc.setValue(value);
-        tc.reset();
-        while (tail.incrementToken()) {
-          pos += (int64_t) tok.positionIncrement;
-          emit(pos);
+        auto read = [&] {
+          tc.reset();
+          while (tail.incrementToken()) {
+            pos += (int64_t) tok.positionIncrement;
+            emit(pos);
+            if (endsInWord) *endsInWord = tc.sourceOffset(tok.endOffset, true) == (int)value.size();
+          }
+          pos += (int64_t) tc.end();
+        };
+        if (endsInWord) {
+          auto keepStop = tc.keepStopWord(value, value.size());
+          read();
+        } else {
+          tc.setValue(value);
+          read();
         }
-        pos += (int64_t) tc.end();
       }
       return pos + 1;
     } else {
@@ -1460,9 +1470,10 @@ private:
 
   Query* buildPhrasePrefix(const ResolvedFieldHandle& target, std::span<const std::string_view> tokens,
       std::span<const int64_t> positions, int32_t slop, int32_t maxExpansions,
-      PhraseAnchors anchors = {}, std::string_view endColumn = {});
+      PhraseAnchors anchors = {}, std::string_view endColumn = {}, Query* limitFallback = nullptr);
 
 public:
+  Query* createOpenPhrasePrefix(std::string_view field, std::string_view text);
 
   Query* createMarkedPhrase(const ResolvedFieldHandle& target,
                             std::span<const std::string_view> values,

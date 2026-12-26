@@ -1004,7 +1004,11 @@ TEST(JsonDialect, InstantQueryForms) {
   for (auto relax : {"20", R"("true")", "[]", R"({"above":2})", R"({"below":2.5})"}) {
     EXPECT_FALSE(P::read_json(q, std::format(R"({{"instant_query":{{"relax":{}}}}})", relax), mr)) << relax;
   }
+  EXPECT_EQ(R"({"instant_query":{"fields":[{"field":"sku_t","prefix":false}],"prefix":true,"caret":4}})",
+            written(R"({"fields":[{"field":"sku_t","prefix":{"off":true}}],"prefix":{},"caret":4})"));
   EXPECT_FALSE(P::read_json(q, R"({"instant_query":{"fields":[{"field":"title_t","typos":false}]}})", mr));
+  EXPECT_FALSE(P::read_json(q, R"({"simple_query":{"prefix":true}})", mr));
+  EXPECT_FALSE(P::read_json(q, R"({"simple_query":{"caret":4}})", mr));
 }
 
 TEST(JsonDialect, MultiMatchWeightedFields) {

@@ -98,6 +98,27 @@ TEST_F(MultiTermLimitsTest, completeExpansionRejectedAtServerCap) {
   EXPECT_EQ("too_many_expansions", widePattern->errorCode());
 }
 
+TEST_F(MultiTermLimitsTest, openQuoteFallsBackToTheExactPhrase) {
+  LuxirNode node(config(1, 1'000'000));
+  CollectionHelper helper(node);
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "short", "title_un", "red fo"),
+      flatdoc("id", "long", "title_un", "red fox"),
+      flatdoc("id", "other", "title_un", "blue foo")}, UpdateMessage::COMMIT).success);
+  for (auto input : {"fo", "red fo"}) {
+    for (int pass = 0; pass < 2; pass++) {
+      auto req = localReq(helper.getSearchEngine());
+      auto& top = req->collection("main").topDocs("q").fields({"id"}).limit(-1);
+      auto query = std::format(R"({{"instant_query":{{"q":"\"{}","fields":["title_un"]}}}})", input);
+      ASSERT_TRUE(api::read_json(top.rawQuery(), query, top.mr()));
+      req->execute();
+      ASSERT_TRUE(req->ok()) << req->errorMsg();
+      auto docs = req->getDocs();
+      ASSERT_EQ(1u, docs.size());
+      EXPECT_EQ("short", std::get<std::string>(*find(docs.front(), "id")));
+    }
+  }
+}
+
 TEST_F(MultiTermLimitsTest, truncatingPrefixStaysUnderTheCap) {
   // Selecting fewer terms than the server cap fits; the scan budget still applies.
   LuxirNode node(config(10, 1'000'000));

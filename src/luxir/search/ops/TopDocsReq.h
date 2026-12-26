@@ -140,6 +140,10 @@ private:
   bool mayRerouteMainWeight() const;
   bool mayComposeExactCountTopK() const;
   bool mayLackWords() const;
+  bool ownSegmentState = true;  // conservative until materialization completes
+
+  bool hasOwnSegmentState() const;
+  void dropOwnState(IndexReader::Segment& segment) noexcept;
 
 public:
   // Parsed inputs shared by planning and execution.
@@ -644,35 +648,19 @@ public:
   }
   // Not of its sub-operations: after the collection their tasks may be using it.
   void releaseOwnState(IndexReader::Segment& segment) noexcept {
-    if (segmentStateRetained(segment)) return;
-    for (auto* source : {weight, variantMembershipWeight, countWeight,
-                         rankingWeight, wholeRankingWeight, boundedCountWeight, wordsWeight}) {
-      if (source) source->releaseSegmentState(segment);
-    }
-    for (auto* source : filterWeights) source->releaseSegmentState(segment);
-    wholeMembershipPlan.releaseSegmentState(segment);
-    exactDomainPlan.releaseSegmentState(segment);
-    domainVariants.releaseSegmentState(segment);
+    if (ownSegmentState && !segmentStateRetained(segment)) dropOwnState(segment);
   }
   void releaseSegmentState(IndexReader::Segment& segment) noexcept override {
+    bool children = inputDomain || !subOps.empty();
+    if (!ownSegmentState && !children && groupOps.empty()) return;
     if (segmentStateRetained(segment)) return;
-    releaseOwnState(segment);
-    SearchOp::releaseSegmentState(segment);
+    if (ownSegmentState) dropOwnState(segment);
+    if (children) SearchOp::releaseSegmentState(segment);
     for (auto& [name, child] : groupOps) child->releaseSegmentState(segment);
   }
 
   bool facetBucketSharesSegmentState() const override {
-    for (auto* source : {weight, variantMembershipWeight, countWeight,
-                         rankingWeight, wholeRankingWeight, boundedCountWeight, wordsWeight}) {
-      if (source && source->hasReleasableSegmentState()) return true;
-    }
-    return std::ranges::any_of(filterWeights, [](const auto* source) {
-             return source->hasReleasableSegmentState();
-           })
-        || wholeMembershipPlan.hasReleasableSegmentState()
-        || exactDomainPlan.hasReleasableSegmentState()
-        || domainVariants.hasReleasableSegmentState()
-        || SearchOp::facetBucketSharesSegmentState();
+    return hasOwnSegmentState() || SearchOp::facetBucketSharesSegmentState();
   }
 
   bool bucketVariantsNeedCompleteInput(bool selectionInPath = false) const {
@@ -2039,6 +2027,8 @@ public:
     }
 
     void releasePreparedState(IndexReader::Segment& segment) noexcept {
+      if (!preparedWeight && preparedFilterSources.empty() && preparedResetFilterSources.empty()
+          && preparedDomainSources.empty()) return;
       if (thisOp().segmentStateRetained(segment)) return;
       if (preparedWeight) preparedWeight->releaseSegmentState(segment);
       for (const auto* sources : {&preparedFilterSources, &preparedResetFilterSources,

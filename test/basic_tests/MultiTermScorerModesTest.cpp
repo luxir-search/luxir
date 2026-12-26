@@ -417,6 +417,32 @@ TEST_F(MultiTermScorerModesTest, pulsedSparseParity) {
   expectSelectionAndEarlyExit(ti);
 }
 
+TEST_F(MultiTermScorerModesTest, prefixFillsUnalignedWindows) {
+  TestIndex ti;
+  TestField field(ti, "body_w");
+  buildCorpus(field, mixedShapeDocs());
+  auto expected = collectDocs(ti, ScorerMode::FORCE_EAGER, {0, 0});
+  auto& segment = ti.reader->segments()[0];
+  for (auto mode : {ScorerMode::FORCE_WINDOWED, ScorerMode::FORCE_HEAP}) {
+    ScorerModeGuard guard(mode);
+    Query::Context context(ti.pool, *ti.reader);
+    PrefixQuery prefix("body_w", "q");
+    auto* weight = prefix.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING);
+    auto* scorer = weight->createScorer(ti.pool, segment);
+    for (int32_t from = 3; from + 2 < segment.maxDoc();) {
+      int32_t to = std::min(from + 2559, segment.maxDoc() - 1);
+      std::vector<uint64_t> bits((size_t)(to - from + 63) / 64);
+      scorer->fillWindowBits(bits, from, to);
+      for (int32_t doc = from; doc < to; doc++) {
+        int32_t bit = doc - from;
+        EXPECT_EQ(std::ranges::binary_search(expected, doc), (bool)(bits[(size_t)bit / 64] >> (bit & 63) & 1));
+      }
+      EXPECT_EQ(std::ranges::binary_search(expected, to), scorer->advanceWindow(to, to + 1) == to);
+      from = to + 3;
+    }
+  }
+}
+
 // Scored terms of every postings shape (pulsed, headerless tail-only, one
 // full block, full blocks plus a tail), with varied tfs and doc lengths:
 // block-max pruned top-k, alone and in a disjunction, equals exhaustive.
@@ -1281,6 +1307,32 @@ TEST_F(MultiTermScorerModesTest, eagerWindowFillCopiesUnalignedMaskedRange) {
         << "relative=" << relative;
   }
 
+}
+
+TEST_F(MultiTermScorerModesTest, unionFillKeepsFirstDocOfInnerWindow) {
+  constexpr int32_t start = 61;
+  constexpr int32_t boundary = start + DocsEnumMeta::L1_DOCS;
+  constexpr int32_t end = boundary + 67;
+  TestIndex index;
+  TestField field(index, "body_w");
+  buildCorpus(field, {{start, "qalpha"}, {boundary - 1, "qbeta"}, {boundary, "qalpha"},
+                      {boundary + 17, "qbeta"}, {end, "qbeta"}});
+  auto& segment = index.reader->segments().front();
+  auto& postings = segment.postingsReader();
+  TermsEnum terms(index.pool, postings, *postings.fieldInfo("body_w"));
+  ASSERT_TRUE(terms.seek("qalpha"));
+  auto alpha = terms.docsState();
+  ASSERT_TRUE(terms.seek("qbeta"));
+  std::array lists{DocsOnlyEnum(alpha), DocsOnlyEnum(terms.docsState())};
+  std::array<uint64_t, UnionLazyScorer::WINDOW_WORDS> scratch;
+  UnionLazyScorer scorer(lists, scratch, segment.maxDoc(), 1.0f);
+  std::vector<uint64_t> bits((size_t)(end - start + 63) / 64);
+  scorer.fillWindowBits(bits, start, end);
+  for (int32_t doc = start; doc < end; doc++) {
+    int32_t relative = doc - start;
+    bool expected = doc == start || doc == boundary - 1 || doc == boundary || doc == boundary + 17;
+    ASSERT_EQ(expected, (bits[(size_t)relative >> 6] >> (relative & 63) & 1) != 0) << doc;
+  }
 }
 
 // firstDocLowerBound is a lower bound for every term and exact below the

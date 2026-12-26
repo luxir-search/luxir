@@ -619,6 +619,9 @@ public:
     // The consumer sees every window of the span whatever it finds there: no
     // limit and no threshold stops it early.
     bool drains = false;
+    // Expected postings windows visited when another clause supplies the
+    // opportunities. Negative leaves the choice to the consumer's horizon.
+    float expectedWindows = -1;
 
     bool operator==(const Demand&) const = default;
 
@@ -636,6 +639,7 @@ public:
                                     std::max<int64_t>(0, expectedSpan));
       exposed.span = std::min(span, expectedSpan);
       if (expectedCandidates >= 0) exposed.expectedCandidates = expectedCandidates * fraction;
+      if (expectedWindows >= 0) exposed.expectedWindows = (float)(expectedWindows * fraction);
       exposed.sparedWork = sparedWork * fraction;
       return exposed;
     }
@@ -1420,7 +1424,8 @@ public:
     std::vector<api::Warning>* warnings = nullptr;
     bool quiet = false;  // see QuietScope
     std::shared_ptr<QueryPruning> pruning;
-    std::shared_ptr<TermHeadsSearch> similarTerms;  // The request's, or made by termHeads().
+    std::shared_ptr<TermHeadsSearch> ownTermHeads;  // for planning without a request
+    std::shared_ptr<TermHeadsSearch>* requestTermHeads = nullptr;
     std::string_view opName;
     std::vector<std::string>* proofNotes = nullptr;
     ExecutionProfileSink* profiles = nullptr;
@@ -1811,6 +1816,9 @@ public:
     bool hasCatalogRestriction() const noexcept {
       return cachedMembership ? cachedMembership->catalogRestricted() : !consumerSegments.all();
     }
+    // A filter may narrow which segments will score. How frequent words are,
+    // and which spellings that chooses, still describes the whole reader.
+    Context& wholeReader() { return hasCatalogRestriction() ? *create(&arena(), planningContext()) : *this; }
     bool consumesSegment(const IndexReader::Segment& segment) const noexcept {
       return useReads && !useReads->independent ? useReads->use.test((size_t)segment.ord)
                                                  : consumerSegments.test((size_t)segment.ord);
@@ -2659,6 +2667,10 @@ public:
     // Like build(), this borrows the originating supplier graph; keep that
     // graph alive while consulting the plan, including after consumption.
     [[gnu::cold]] virtual bool supportsReset() const noexcept { return false; }
+
+    // Exact membership retained by the resolved plan, possibly only after
+    // build(). A consumer may borrow it for independent candidate probes.
+    virtual DocSet* exactDocSet() const { return nullptr; }
 
     // An optional independent resource. Only consumers that schedule from
     // proofs build it; constructing a scorer does not change its protocols.

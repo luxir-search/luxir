@@ -110,6 +110,25 @@ protected:
     }
   }
 
+  // OR a slice of the current window into a caller's possibly unaligned window.
+  int32_t copyWindow(std::span<uint64_t> out, int32_t base, int32_t from, int32_t to) {
+    int32_t last = docid;
+    for (int32_t at = from; at < to;) {
+      int32_t destination = at - base;
+      int32_t offset = destination & 63;
+      int32_t count = std::min(64 - offset, to - at);
+      int32_t source = at - windowStart;
+      int32_t shift = source & 63;
+      uint64_t bits = windowBits[(size_t)(source >> 6)] >> shift;
+      if (count + shift > 64) bits |= windowBits[(size_t)(source >> 6) + 1] << (64 - shift);
+      bits &= ~0ULL >> (64 - count);
+      out[(size_t)(destination >> 6)] |= bits << offset;
+      if (bits != 0) last = at + 63 - std::countl_zero(bits);
+      at += count;
+    }
+    return last;
+  }
+
   // Seeks the first match at or after target. Windows end at fillEnd, so a
   // membership window decodes only the postings blocks its span covers; with
   // no match before fillEnd, returns a resume point >= fillEnd without moving.
@@ -158,6 +177,22 @@ public:
   }
   int32_t docId() override { return docid; }
 
+  void fillWindowBits(std::span<uint64_t> bits, int32_t start, int32_t end) override {
+    skipCount(SkipStats::countBulkFillCalls);
+    int32_t from = std::max({start, answered, docid});
+    while (from < end) {
+      int32_t first = docid >= from ? docid : seek(from, end);
+      if (first >= end) {
+        answered = first;
+        break;
+      }
+      int32_t to = std::min(windowEnd, end);
+      docid = copyWindow(bits, start, first, to);
+      answered = docid;
+      from = to;
+    }
+  }
+
 protected:
   void resetWindow() {
     docid = windowStart = windowEnd = nextWindowTarget = -1;
@@ -169,6 +204,7 @@ protected:
 template <class Derived>
 class UnionWindowScorer : public WindowScorer<Derived, Query::ConstantScorer> {
   using Window = WindowScorer<Derived, Query::ConstantScorer>;
+
 
 protected:
   UnionRest rest;
@@ -211,6 +247,7 @@ protected:
   }
 
   void exhaust() override { this->maxDoc = 0; }
+
 };
 
 // Retains a live docs cursor for every term and consults all of them each

@@ -405,6 +405,10 @@ TEST_F(SimpleQueryTest, typedTextNeverFails) {
       {"\"quick brown\"", and_, "ac"}, {"t:\"quick brown\"", own, "ac"}, {"f:\"quick brown\"", own, "c"}}) {
     EXPECT_EQ(c.ids, run(std::string(c.q), c.options, true)) << c.q;
   }
+  EXPECT_EQ("c", run("\"quick brown", R"("fields":["tags"])", true, "instant_query"));
+  EXPECT_EQ("", run("\"quick bro", R"("fields":["tags"])", true, "instant_query"));
+  EXPECT_EQ("d", run("\"quick brown", R"("fields":["stored"])", true, "instant_query"));
+  EXPECT_EQ("", run("\"quick bro", R"("fields":["stored"])", true, "instant_query"));
   // Whatever a name leads to, and whatever follows it.
   for (auto name : {"title", "tags", "stored", "sku", "short", "code", "count", "price", "ip", "day", "vec", "at", "attrs",
                     "attrs.a", "attrs.LONG", "sub", "sub.name", "id", "_version_", "none"}) {
@@ -456,6 +460,15 @@ TEST_F(SimpleQueryTest, clausesWithoutAWord) {
     std::ranges::sort(ids);
     EXPECT_EQ(c.ids, ids) << c.q << " " << c.options;
   }
+
+  auto req = localReq(words.getSearchEngine());
+  auto& top = req->collection("words").topDocs("q").fields({"id"}).limit(-1);
+  ASSERT_TRUE(api::read_json(top.rawQuery(), R"({"instant_query":{"q":"\"the","fields":["body"]}})", top.mr(), &error));
+  req->execute();
+  ASSERT_TRUE(req->ok()) << req->errorMsg();
+  auto docs = req->getDocs();
+  ASSERT_EQ(1u, docs.size());
+  EXPECT_EQ("f", std::get<std::string>(*find(docs[0], "id")));
 }
 
 // A key path of a flattened field is a target of its own.
@@ -877,6 +890,7 @@ protected:
     std::vector<Unit> members;
     char sign = ' ';
     bool pipe = false;  // before it
+    bool unfinished = false;
   };
   struct Book { std::string title, kind; int year; };
   // What a unit says of one book.  Only `filter` is the same for all of them.
@@ -888,10 +902,13 @@ protected:
   std::vector<Book> books;
   enum class Names { OWN, SCHEMA, NONE } names = Names::OWN;
   bool all = false;  // the operator is AND
+  bool completes = false, fieldCompletes = false;
   int minMatch = 0;
 
   size_t upTo(size_t n) { return (size_t)rng.rint((uint64_t)n); }
-  static std::string bare(const std::string& text) { return text[0] == '"' ? text.substr(1, text.size() - 2) : text; }
+  static std::string bare(const std::string& text) {
+    return text[0] == '"' ? text.substr(1, text.size() - 1 - text.ends_with('"')) : text;
+  }
 
   std::vector<Unit> level(int depth) {
     std::vector<Unit> units(1 + upTo(4));
@@ -926,15 +943,24 @@ protected:
     return names != Names::NONE && (u.name == "t" || u.name == "k" || u.name == "y" || u.name == "p");
   }
 
-  std::string write(const std::vector<Unit>& units) const {
-    std::string out;
-    for (const Unit& u : units) {
-      if (!out.empty()) out += u.pipe ? " | " : " ";
+  void write(std::vector<Unit>& units, std::string& out, std::vector<std::pair<Unit*, size_t>>& carets,
+             bool excluded = false) const {
+    bool first = true;
+    for (Unit& u : units) {
+      if (!first) out += u.pipe ? " | " : " ";
+      first = false;
       if (u.sign != ' ') out += u.sign;
       if (!u.name.empty()) out += typed(u.name) + ":";
-      out += u.members.empty() ? u.value : "(" + write(u.members) + ")";
+      bool prohibited = excluded || u.sign == '-';
+      if (u.members.empty()) {
+        out += u.value;
+        if (u.value[0] != '"' && !prohibited) carets.emplace_back(&u, out.size());
+      } else {
+        out += '(';
+        write(u.members, out, carets, prohibited);
+        out += ')';
+      }
     }
-    return out;
   }
 
   // In instant_query a '-' before a digit, or at the very beginning, is part of
@@ -953,9 +979,18 @@ protected:
   }
 
   // The words of a text in the title, in order if it is a phrase.
-  bool inTitle(const Book& book, const std::string& text) const {
+  bool inTitle(const Book& book, const std::string& text, bool unfinished) const {
     auto has = [&](const std::string& words) { return (" " + book.title + " ").contains(" " + words + " "); };
-    if (text[0] == '"') return has(bare(text));
+    if (text[0] == '"') {
+      if (unfinished && !text.ends_with('"')) return (" " + book.title + " ").contains(" " + bare(text));
+      return has(bare(text));
+    }
+    if (unfinished && text == "dunemes") return (" " + book.title + " ").contains(" dune mes");
+    if (unfinished && !text.contains(':')) {
+      return std::ranges::any_of(std::views::split(book.title, ' '), [&](auto word) {
+        return std::string_view(word.begin(), word.end()).starts_with(text);
+      });
+    }
     size_t colon = text.find(':');
     if (colon < text.size() - 1 && std::isalpha(text[colon + 1])) return false;  // site:dune is one word
     bool some = false, every = true;
@@ -969,7 +1004,7 @@ protected:
   }
 
   // A value in a field, or if that cannot read it, in the one around the group.
-  Says value(const Book& book, std::span<const std::string> names, const std::string& text) const {
+  Says value(const Book& book, std::span<const std::string> names, const std::string& text, bool atCaret = false) const {
     std::string bare = TypedInputTest::bare(text);
     for (const auto& name : names | std::views::reverse) {
       if (name == "k") return {book.kind == bare, true};
@@ -977,7 +1012,7 @@ protected:
       if (name == "y" && bare.find_first_not_of("-0123456789") == bare.npos) return {std::to_string(book.year) == bare, true};
       if (name == "t") break;
     }
-    return {inTitle(book, text), false};
+    return {inTitle(book, text, atCaret && completes && fieldCompletes), false};
   }
 
   // The parts that a unit is for the level it stands in.
@@ -985,7 +1020,7 @@ protected:
     bool named = this->named(u);
     auto inside = [&]() -> Says {
       if (named) names.push_back(u.name);
-      Says says = u.members.empty() ? value(book, names, u.value) : eval(book, names, u.members, 0);
+      Says says = u.members.empty() ? value(book, names, u.value, u.unfinished) : eval(book, names, u.members, 0);
       if (named) names.pop_back();
       return says;
     };
@@ -1086,14 +1121,49 @@ TEST_F(TypedInputTest, randomInputFollowsTheGuide) {
     // For min_match the engine takes equal clauses together, and typos count the
     // parts of a word.
     minMatch = how == INSTANT ? 0 : (int)upTo(how == TYPOS || repeats(units, texts) ? 2 : 3);
-    std::string q = write(units);
+    completes = how == INSTANT && upTo(2) == 0;
+    fieldCompletes = upTo(2) == 0;
+    Unit& last = units.back();
+    bool open = how == INSTANT && last.members.empty() && last.value[0] == '"'
+        && last.sign != '-' && (last.name.empty() || last.name == "t") && upTo(2) == 0;
+    if (open) {
+      if (last.value.ends_with("messiah\"")) last.value.resize(last.value.size() - 5);
+      else last.value.pop_back();
+      last.unfinished = true;
+    }
+    std::string q;
+    std::vector<std::pair<Unit*, size_t>> carets;
+    write(units, q, carets);
+    std::optional<size_t> caret;
+    if (open) {
+      if (upTo(2) == 0) q.insert(q.rfind('"') + 1, "\x02 ");
+      caret = q.size();
+    } else if (how == INSTANT && !carets.empty()) {
+      auto [at, offset] = carets[upTo(carets.size())];
+      caret = offset;
+      at->unfinished = true;
+      // A short enough word to distinguish a completion from a term.
+      if (at->value == "messiah" && (at->name.empty() || at->name == "t")) {
+        at->value = upTo(2) == 0 ? "mes" : "dunemes";
+        auto start = offset - std::string_view("messiah").size();
+        q.replace(start, std::string_view("messiah").size(), at->value);
+        caret = start + at->value.size();
+      }
+    }
     if (how == INSTANT) readMinus(units);
     std::string_view qualifiers = names == Names::NONE ? "{}" : names == Names::SCHEMA
         ? R"({"*":{"filter":true},"*_un":{},"p":{"fields":["year_i","kind_s"],"filter":true}})"
         : R"({"t":{"fields":["title_un"]},"k":{"fields":["kind_s"],"filter":true},"y":{"fields":["year_i"],"filter":true},
             "p":{"fields":["year_i","kind_s"],"filter":true}})";
     std::string settings = fmt::format(R"("fields":["title_un"],"operator":"{}","qualifiers":{})", all ? "and" : "or", qualifiers);
-    if (how == INSTANT) settings += R"(,"relax":{"below":1000,"missing":0})";
+    if (how == INSTANT) {
+      auto fields = fmt::format(R"({{"field":"title_un","prefix":{}}})", fieldCompletes);
+      settings = fmt::format(R"("fields":[{}],"operator":"{}","qualifiers":{},
+                                "prefix":{},"relax":{{"below":1000,"missing":0}})",
+                             fields, all ? "and" : "or", qualifiers, completes);
+      // A caret at zero when we did not mark a word.
+      fmt::format_to(std::back_inserter(settings), R"(,"caret":{})", caret.value_or(0));
+    }
     else fmt::format_to(std::back_inserter(settings), R"(,"min_match":{})", minMatch);
     if (how != AS_TYPED) settings += R"(,"typos":[100])";  // no word is long enough for a correction
     SCOPED_TRACE(fmt::format("{}: {} {}", q, how == INSTANT ? "instant_query" : "simple_query", settings));

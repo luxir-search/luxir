@@ -23,6 +23,7 @@
 #include <tuple>
 #include <vector>
 
+#include "luxir/index/NormsWriter.h"
 #include "luxir/query/BooleanQuery.h"
 #include "luxir/query/MultiTermQuery.h"
 #include "luxir/query/ParseContext.h"
@@ -30,6 +31,7 @@
 #include "luxir/query/QueryStats.h"
 #include "luxir/query/Spellings.h"
 #include "luxir/query/TypoQuery.h"
+#include "luxir/reader/NormsReader.h"
 #include "luxir/search/FilterCache.h"
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/search/ops/RootOp.h"
@@ -266,20 +268,25 @@ protected:
     TypedWords words;
 
     Typed(const Oracle::Query& q, const Oracle::Rules& rules) {
+      bool hasText = !std::ranges::all_of(q.fields, &Oracle::Field::value);
+      bool hasValues = std::ranges::any_of(q.fields, &Oracle::Field::value);
       for (int32_t i = 0; i < (int32_t)q.places.size(); i++) {
         const auto& p = q.places[(size_t)i];
-        places.push_back({(TypedWords::Link)p.next, p.needed});
-        written.push_back({.form = p.word, .first = i});
-        if (i == 0) continue;
+        places.push_back({(TypedWords::Link)p.next, p.needed, p.caret});
+        if (hasText) written.push_back({.form = p.word, .first = i, .unfinished = p.unfinished});
+        if (hasValues) {
+          written.push_back({.form = p.word, .group = 1, .first = i, .kind = Kind::VALUE, .unfinished = p.unfinished});
+        }
+        if (i == 0 || !hasText) continue;
         const auto& before = q.places[(size_t)i - 1];
         if (before.next == Oracle::Link::BARRIER || before.position + 1 != p.position) continue;
         written.push_back({.form = together.emplace_back(before.word + p.word), .first = i - 1, .places = 2,
-                           .kind = Kind::JOIN, .mark = (int32_t)before.word.size()});
+                           .kind = Kind::JOIN, .mark = (int32_t)before.word.size(), .unfinished = p.unfinished});
       }
-      for (const auto& f : q.fields) fields.push_back({f.name, f.weight});
+      for (const auto& f : q.fields) fields.push_back({f.name, f.weight, (int32_t)f.value});
       words = {places, fields, written, {.lengths = q.lengths, .common = rules.common, .splitCount = rules.splitCount,
                                          .splitShare = rules.splitShare, .loosest = (Reading)q.loosest,
-                                         .replaceMissing = q.replaceMissing}};
+                                         .replaceMissing = q.replaceMissing, .correctAbsentCaret = q.correctAbsentCaret}};
     }
   };
 
@@ -1227,7 +1234,7 @@ std::map<std::string, int64_t> counts(const api::FacetResult& facet) {
 
 std::string describe(const Oracle::Query& q) {
   std::string out = std::format("min_match {} omissions {}:", q.minMatch, q.omissions);
-  for (const auto& p : q.places) out += std::format(" {}{}", p.needed ? "+" : "", p.word);
+  for (const auto& p : q.places) out += std::format(" {}{}{}", p.needed ? "+" : "", p.word, p.unfinished ? "*" : "");
   return out;
 }
 
@@ -1425,7 +1432,9 @@ void TypoToleranceTest::checkLimits(Query::Weight& weight, IndexReader::Segment&
 // Every way to ask a scorer, against the reference's documents, scores and
 // readings of each segment.
 void TypoToleranceTest::checkScorers(const Oracle::Query& q) {
-  Oracle oracle(docs, q, rules());
+  auto referenceRules = rules();
+  referenceRules.caretReplacements = false;
+  Oracle oracle(docs, q, referenceRules);
   Typed typed(q, rules());
   TypoQuery query(typed.words, q.tie, q.minMatch, q.omissions);
   MemPool pool;
@@ -1575,6 +1584,577 @@ void TypoToleranceTest::checkScorers(const Oracle::Query& q) {
       start = end + (int32_t)(rng() % 3 ? 0 : rng() % 200);
     }
     if (HasFailure()) return;
+  }
+}
+
+TEST_F(TypoToleranceTest, completionScorers) {
+  using Mode = MultiTermQuery::Weight::ScorerMode;
+  auto& mode = MultiTermQuery::Weight::scorerModeForTests;
+  SearchOverridesGuard guard(mode);
+  for (auto selected : {Mode::FORCE_EAGER, Mode::FORCE_WINDOWED, Mode::FORCE_HEAP}) {
+    mode = selected;
+    SCOPED_TRACE((int)mode);
+    words.emplace(rng);
+    docs.assign(3 * 512, {});
+    for (auto& doc : docs) {
+      doc.deleted = rng() % 9 == 0;
+      write(doc, "body_w", 8);
+      if (rng() % 3 != 0) write(doc, "title_w", 4);
+      doc.fields["tag_s"] = {{{words->any(rng), 0}}};
+    }
+    indexDocs(512);
+    // Direct scorers compare raw postings. A cached prefix supplies live membership.
+    auto& readers = helper.getIndexWriter()->snapshots.readers;
+    readers.testSetFilterCache(std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0}));
+    reader = readers.getReader();
+    for (auto& doc : docs) doc.deleted = false;
+    for (int i = 0; i < 12; i++) {
+      auto q = randomQuery(2 + rng() % 2);
+      q.fields = {{.name = "body_w", .weight = 1.5f}, {.name = "title_w"},
+                  {.name = "tag_s", .weight = 0.7f, .value = true}};
+      q.tie = i % 2 ? 0.0f : 0.3f;
+      q.loosest = i % 3 == 0 ? Oracle::Reading::TYPED : Oracle::Reading::SPACING;
+      q.replaceMissing = false;
+      size_t caret = i % 2 ? q.places.size() - 1 : q.places.size() - 2;
+      auto& place = q.places[caret];
+      auto text = una::utf8to32u(place.word);
+      place.word = una::utf32to8(text.substr(0, std::min(text.size(), 1 + rng() % 3)));
+      place.unfinished = true;
+      place.needed = q.omissions != 0;
+      SCOPED_TRACE(describe(q));
+      checkScorers(q);
+      ASSERT_FALSE(HasFailure());
+    }
+  }
+  EXPECT_GT(matched, 100u);
+}
+
+TEST_F(TypoToleranceTest, caretCorrectionDistanceAndCounts) {
+  auto add = [&](std::initializer_list<const char*> words) {
+    auto& tokens = docs.emplace_back().fields["body_w"].emplace_back();
+    for (auto word : words) tokens.push_back({word, (int32_t)tokens.size()});
+  };
+  add({"abcdxending"});
+  add({"abcxx"});
+  add({"abcxx"});
+  indexDocs(2);
+  Oracle::Query q{.places = {{.word = "abcde", .unfinished = true}},
+                  .fields = {{.name = "body_w"}}, .lengths = std::pair(4, 5),
+                  .loosest = Oracle::Reading::SPACING, .correctAbsentCaret = true};
+  ASSERT_TRUE(Oracle(docs, q, rules()).match(0).has_value());
+  ASSERT_FALSE(Oracle(docs, q, rules()).match(1).has_value());
+  checkScorers(q);
+
+  docs.clear();
+  for (int n = 0; n < 4; n++) add({"abcdea", "abcdeb"});
+  for (int n = 0; n < 12; n++) add({"abcdxending"});
+  indexDocs(6);
+  q.lengths.reset();
+  q.loosest = Oracle::Reading::CORRECTED;
+  q.correctAbsentCaret = false;
+  ASSERT_TRUE(Oracle(docs, q, rules()).match(4).has_value());
+  checkScorers(q);
+
+  docs.clear();
+  add({"redabcdeword"});
+  add({"red", "abcdxending"});
+  indexDocs(1);
+  q.places = {{"red", 0}, {.word = "abcde", .position = 1, .unfinished = true}};
+  q.loosest = Oracle::Reading::SPACING;
+  q.correctAbsentCaret = true;
+  ASSERT_TRUE(Oracle(docs, q, rules()).match(0).has_value());
+  ASSERT_FALSE(Oracle(docs, q, rules()).match(1).has_value());
+  checkScorers(q);
+}
+
+TEST_F(TypoToleranceTest, completionPricesBeyondTheLastWindow) {
+  using Mode = MultiTermQuery::Weight::ScorerMode;
+  auto& mode = MultiTermQuery::Weight::scorerModeForTests;
+  SearchOverridesGuard guard(mode);
+  mode = Mode::FORCE_WINDOWED;
+  docs.resize(128);
+  for (size_t doc = 0; doc < docs.size(); doc++) {
+    const char* term = doc == 90 ? "thane" : doc == 101 ? "thaw" : "other";
+    docs[doc].fields["body_w"] = {{{term, 0}}};
+  }
+  indexDocs(docs.size());
+  Oracle::Query q{.places = {{.word = "tha", .unfinished = true}},
+                  .fields = {{.name = "body_w"}}, .loosest = Oracle::Reading::TYPED, .replaceMissing = false};
+  Typed typed(q, rules());
+  TypoQuery query(typed.words, q.tie, q.minMatch);
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  auto* weight = query.createWeight(context, Query::NEED_SCORES);
+  auto* scorer = weight->createScorer(pool, reader->segments().front());
+  ASSERT_NE(nullptr, scorer);
+  std::array<uint64_t, DocsEnumMeta::L1_DOCS / 64> bits{};
+  scorer->fillWindowBits(bits, 0, 96);
+  EXPECT_EQ(1ULL << (90 - 64), bits[1]);
+  int32_t candidates[] = {90, 100, 101};
+  float scores[3] = {};
+  ASSERT_EQ(2, scorer->applyToCandidates(candidates, scores, 3, true));
+  EXPECT_EQ(90, candidates[0]);
+  EXPECT_EQ(101, candidates[1]);
+  EXPECT_GT(scores[1], 0.0f);
+}
+
+TEST_F(TypoToleranceTest, correctedBeginningsSkipValueFields) {
+  docs = {{.fields = {{"body_w", {{{"abcdxending", 0}}}}}},
+          {.fields = {{"tag_s", {{{"abcdxending", 0}}}}}},
+          {.fields = {{"tag_s", {{{"abcdehello", 0}}}}}},
+          {.fields = {{"body_w", {{{"abcdx", 0}}}}}},
+          {.fields = {{"tag_s", {{{"abcdx", 0}}}}}},
+          {.fields = {{"tag_s", {{{"abcde", 0}}}}}}};
+  indexDocs(1);
+  Oracle::Query q{.places = {{.word = "abcde", .unfinished = true}},
+                  .fields = {{.name = "body_w"}, {.name = "tag_s", .value = true}},
+                  .lengths = std::pair(4, 6)};
+  Oracle reference(docs, q, rules());
+  EXPECT_TRUE(reference.match(0).has_value());
+  EXPECT_FALSE(reference.match(1).has_value());
+  EXPECT_TRUE(reference.match(2).has_value());
+  checkScorers(q);
+
+  q.places[0].unfinished = false;
+  Oracle finished(docs, q, rules());
+  EXPECT_TRUE(finished.match(3).has_value());
+  EXPECT_FALSE(finished.match(4).has_value());
+  EXPECT_TRUE(finished.match(5).has_value());
+  checkScorers(q);
+}
+
+TEST_F(TypoToleranceTest, randomCaretSplits) {
+  constexpr std::array left{"blade", "sky", "sun", "wind"};
+  constexpr std::array right{"runner", "runners", "running", "runnerup", "road"};
+  for (uint64_t seed : {841u, 4925u, 15311u}) {
+    std::mt19937_64 random(seed);
+    docs.assign(96, {});
+    for (auto& doc : docs) {
+      doc.deleted = random() % 11 == 0;
+      for (auto field : {"body_w", "title_w"}) {
+        auto& tokens = doc.fields[field].emplace_back();
+        for (int j = 0, size = 2 + (int)(random() % 4); j < size; j++) {
+          auto text = random() % 2 == 0 ? left[random() % left.size()] : right[random() % right.size()];
+          tokens.push_back({text, j});
+        }
+      }
+    }
+    indexDocs(32);
+    for (auto lead : left) {
+      for (auto suffix : {"ru", "run", "runner"}) {
+        for (auto reading : {Oracle::Reading::SPACING, Oracle::Reading::CORRECTED}) {
+          auto text = std::string(lead) + suffix;
+          Oracle::Query q{.places = {{.word = text, .unfinished = true}},
+                          .fields = {{.name = "body_w"}, {.name = "title_w", .weight = 0.8f}},
+                          .tie = 0.2f, .lengths = std::pair(100, 100), .loosest = reading};
+          auto expected = Oracle(docs, q, rules()).ranked();
+          bool filtered = reading == Oracle::Reading::CORRECTED;
+          if (filtered) std::erase_if(expected, [](const Oracle::Match& hit) { return hit.doc % 3 == 0; });
+          SCOPED_TRACE(describe(q));
+          Typed typed(q, rules());
+          TypoQuery query(typed.words, q.tie, q.minMatch);
+          numbered = {&query};
+          auto clear = scope_guard([] { numbered.clear(); });
+          auto req = localReq(helper.getSearchEngine());
+          std::string_view filter = filtered ? R"("filter":["cat_s:y"],)" : "";
+          parseQueryRequest(std::format(R"({{"query":{{"numbered_typo":{{"n":0}}}},{}"limit":10,
+                          "count_limit":-1,"fields":["id"],"get_scores":true}})", filter),
+                            req->rawRequest(), req->mr);
+          req->collection("main").execute(-2);
+          ASSERT_OK(req);
+          ASSERT_EQ((int64_t)expected.size(), req->docList()->found);
+          if (expected.empty()) continue;
+          auto ids = std::get<api::ColStr>(req->docList()->columns.at("id").kind).v;
+          auto scores = std::get<api::ColFloat>(req->docList()->columns.at("_score_").kind).v;
+          ASSERT_EQ(std::min(expected.size(), size_t(10)), ids.size());
+          for (size_t i = 0; i < ids.size(); i++) {
+            EXPECT_EQ(std::to_string(expected[i].doc), ids[i]);
+            EXPECT_EQ(std::bit_cast<uint32_t>(expected[i].score), std::bit_cast<uint32_t>(scores[i]));
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(TypoToleranceTest, randomCaretCorrections) {
+  using Mode = MultiTermQuery::Weight::ScorerMode;
+  auto& mode = MultiTermQuery::Weight::scorerModeForTests;
+  SearchOverridesGuard guard(mode);
+  for (auto selected : {Mode::FORCE_EAGER, Mode::FORCE_WINDOWED, Mode::FORCE_HEAP}) {
+    mode = selected;
+    docs.assign(768, {});
+    for (auto& doc : docs) {
+      doc.deleted = rng() % 13 == 0;
+      for (auto field : {"body_w", "title_w"}) {
+        if (rng() % 4 == 0) continue;
+        auto& tokens = doc.fields[field].emplace_back();
+        if (rng() % 3 != 0) tokens.push_back({"pocket", 0});
+        auto term = std::string("abcdefg").substr(0, 4 + rng() % 4);
+        term[rng() % term.size()] = (char)('a' + rng() % 7);
+        if (rng() % 2) term += 'z';
+        tokens.push_back({term, (int32_t)tokens.size()});
+        if (rng() % 3 != 0) tokens.push_back({"atlas", (int32_t)tokens.size()});
+      }
+      doc.fields["tag_s"] = {{{"other", 0}}};
+    }
+    indexDocs(256);
+    auto& readers = helper.getIndexWriter()->snapshots.readers;
+    readers.testSetFilterCache(std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0}));
+    reader = readers.getReader();
+    for (auto& doc : docs) doc.deleted = false;
+    for (int i = 0; i < 7; i++) {
+      auto term = std::string("abcdefghijkl").substr(0, 4 + rng() % 5);
+      if (i % 2) term[rng() % term.size()] = 'x';
+      Oracle::Query q{.places = {{"pocket", 0}, {term, 1, Oracle::Link::SPACE, true, true}, {"atlas", 2}},
+                      .fields = {{.name = "body_w"}, {.name = "title_w", .weight = 0.5f},
+                                 {.name = "tag_s", .value = true}},
+                      .tie = i % 2 ? 0.0f : 0.2f, .omissions = i % 2,
+                      .lengths = std::pair(4, 6)};
+      if (i % 3 == 0) q.places.pop_back();
+      SCOPED_TRACE(describe(q));
+      checkScorers(q);
+      ASSERT_FALSE(HasFailure());
+    }
+  }
+  EXPECT_GT(corrected, 0u);
+}
+
+TEST_F(TypoToleranceTest, caretMayBeMissingOnlyOnAnEmptyList) {
+  docs = {{.fields = {{"body_w", {{{"bound", 0}, {"for", 1}, {"glory", 2}}}}}},
+          {.fields = {{"body_w", {{{"bond", 0}, {"for", 1}, {"glory", 2}}}}}},
+          {.fields = {{"body_w", {{{"bound", 0}, {"for", 1}}}}}}};
+  indexDocs(1);
+  auto run = [&](std::string word, std::optional<int32_t> only, int32_t below) {
+    Oracle::Query q{.places = {{"bound", 0}, {"for", 1},
+                               {.word = std::move(word), .position = 2, .needed = true, .unfinished = true, .caret = true}},
+                    .fields = {{.name = "body_w"}}, .omissions = 1, .omitCaretIfEmpty = true};
+    Typed typed(q, rules());
+    TypoQuery query(typed.words, q.tie, q.minMatch);
+    numbered = {&query};
+    auto clear = scope_guard([] { numbered.clear(); });
+    auto req = localReq(helper.getSearchEngine());
+    auto filter = only ? std::format(R"(["id:{}"])", *only) : "[]";
+    parseQueryRequest(std::format(R"({{"query":{{"numbered_typo":{{"n":0,"below":{},"missing":1}}}},
+                         "filter":{},"limit":10,"count_limit":-1,"get_scores":true,"fields":["id"]}})", below, filter),
+                      req->rawRequest(), req->mr);
+    req->collection("main").execute(-2);
+    if (req->ok()) {
+      auto reference = docs;
+      if (only) for (size_t i = 0; i < reference.size(); i++) reference[i].deleted = (int32_t)i != *only;
+      if (below == 1) {
+        q.loosest = Oracle::Reading::SPACING;
+        q.correctAbsentCaret = true;
+        q.omissions = 0;
+      }
+      Oracle oracle(std::move(reference), q);
+      auto expected = oracle.ranked();
+      EXPECT_EQ(expected.size(), req->docList()->row_count);
+      EXPECT_EQ(oracle.caretWasOmitted(), stepOf(*req).caretOmitted);
+    }
+    return req;
+  };
+  auto first = run("glore", {}, 1);
+  ASSERT_OK(first);
+  EXPECT_EQ(0, stepOf(*first).step);
+  EXPECT_EQ(1, first->docList()->found);
+  EXPECT_FALSE(stepOf(*first).caretOmitted);
+  auto nonempty = run("glor", 0, 5);
+  ASSERT_OK(nonempty);
+  EXPECT_EQ(1, nonempty->docList()->found);
+  EXPECT_FALSE(stepOf(*nonempty).caretOmitted);
+  auto filtered = run("glore", 2, 5);
+  ASSERT_OK(filtered);
+  EXPECT_EQ(1, filtered->docList()->found);
+  EXPECT_TRUE(stepOf(*filtered).caretOmitted);
+  auto absent = run("zz", {}, 5);
+  ASSERT_OK(absent);
+  EXPECT_GT(absent->docList()->found.value_or(0), 0);
+  EXPECT_TRUE(stepOf(*absent).caretOmitted);
+}
+
+TEST_F(TypoToleranceTest, completionOperations) {
+  docs.resize(25);
+  auto add = [&](size_t doc, std::initializer_list<const char*> text) {
+    auto& field = docs[doc].fields["body_w"].emplace_back();
+    for (auto word : text) field.push_back({word, (int32_t)field.size()});
+  };
+  add(0, {"dune", "mess"});
+  add(1, {"dune", "messiah"});
+  add(2, {"messiah"});
+  add(3, {"dune"});
+  add(4, {"dune", "messy"});
+  docs[4].deleted = true;
+  add(5, {"mess", "messiah"});
+  add(6, {"dune", "messiah"});
+  add(24, {"dune", "messenger"});
+  indexDocs(8);
+  Oracle::Query q{.places = {{"dune", 0}, {.word = "mess", .position = 1, .needed = true, .unfinished = true}},
+                  .fields = {{.name = "body_w"}}, .loosest = Oracle::Reading::TYPED, .replaceMissing = false};
+  Typed typed(q, rules());
+  TypoQuery query(typed.words, q.tie, q.minMatch);
+  numbered = {&query};
+  auto clear = scope_guard([] { numbered.clear(); });
+
+  auto run = [&](std::string_view settings) {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(std::format(R"({{"query":{{"numbered_typo":{{"n":0,"below":20,"missing":1}}}},
+      "filter":["body_w:mess*"],"limit":20,"get_scores":true,"fields":["id"],{}}})", settings),
+      req->rawRequest(), req->mr);
+    req->collection("main").execute(-2);
+    return req;
+  };
+  auto exact = run(R"("count_limit":-1,"highlight":{},"document_format":"rows")");
+  ASSERT_OK(exact);
+  ASSERT_EQ(6, exact->docList()->found);
+  EXPECT_EQ(4, exact->docList()->found_complete);
+  EXPECT_GT(stepOf(*exact).step, 0);
+  std::string highlighted;
+  ASSERT_TRUE(api::write_json(*exact->docList(), highlighted));
+  EXPECT_NE(std::string::npos, highlighted.find("<em>mess</em>"));
+  EXPECT_NE(std::string::npos, highlighted.find("<em>messiah</em>"));
+  EXPECT_EQ(6, exact->docList()->row_count);
+  auto sorted = run(R"("sort":"factor_i asc","count_limit":0)");
+  ASSERT_OK(sorted);
+  EXPECT_EQ(6, sorted->docList()->row_count);
+  EXPECT_EQ(0, sorted->docList()->found.value_or(0));
+  auto collapsed = run(R"("collapse":"group_i","count_limit":-1)");
+  ASSERT_OK(collapsed);
+  EXPECT_EQ(5, collapsed->docList()->row_count);
+  auto facet = run(R"("count_limit":-1,"ops":{"cats":{"field_facet":{"field":"cat_s"}}})");
+  ASSERT_OK(facet);
+  const auto* cats = facet->docList()->ops.find("cats");
+  ASSERT_NE(nullptr, cats);
+  EXPECT_EQ((std::map<std::string, int64_t>{{"x", 3}, {"y", 3}}), counts(*(**cats).facetResult()));
+  auto floor = run(R"("min_score":1,"count_limit":-1)");
+  ASSERT_OK(floor);
+  EXPECT_LT(floor->docList()->row_count, exact->docList()->row_count);
+  EXPECT_NO_THROW(helper.getSearchEngine().explain(sorted->rawRequest(), {}));
+}
+
+TEST_F(TypoToleranceTest, completionLimitIsAtomic) {
+  for (auto term : {"mess", "messiah", "messenger", "messy"}) {
+    docs.push_back({.fields = {{"body_w", {{{term, 0}}}}, {"title_w", {{{term, 0}}}}}});
+  }
+  indexDocs(2);
+  Oracle::Query q{.places = {{.word = "mess", .unfinished = true}},
+                  .fields = {{.name = "body_w"}, {.name = "title_w"}},
+                  .loosest = Oracle::Reading::TYPED, .replaceMissing = false};
+  Typed typed(q, rules());
+  FilterCache cache({.minSegmentDocs = 0, .admissionThreshold = 1});
+  ASSERT_TRUE(cache.onReaderPublished(*reader));
+  for (auto [limit, quiet] : {std::pair{7, false}, std::pair{8, false},
+                             std::pair{7, false}, std::pair{7, true}}) {
+    SCOPED_TRACE(limit);
+    SCOPED_TRACE(quiet);
+    MemPool pool;
+    std::vector<api::Warning> warnings;
+    MultiTermBudget budget({.maxPostings = limit});
+    auto uses = std::make_shared<FilterCache::UseRegistry>(&cache, *reader);
+    Query::Context context(pool, *reader, {&budget}, &warnings, {}, uses);
+    Query::PlanningContext::QuietScope planning(context.planningContext(), quiet);
+    TypoQuery query(typed.words, q.tie, q.minMatch);
+    query.validateLogical(context.planningContext());
+    auto* weight = query.createWeight(context, 0);
+    int32_t count = 0;
+    for (auto& segment : reader->segments()) {
+      if (auto* scorer = weight->createScorer(pool, segment)) {
+        while (scorer->next() != DocsEnumMeta::END) count++;
+      }
+    }
+    EXPECT_EQ(limit == 7 ? 1 : 4, count);
+    ASSERT_EQ((size_t)(limit == 7 && !quiet), warnings.size());
+    if (!warnings.empty()) {
+      EXPECT_EQ("typo_tolerance_limited", warnings[0].code);
+    }
+  }
+}
+
+TEST_F(TypoToleranceTest, completionValues) {
+  ASSERT_TRUE(helper.indexAll({
+    flatdoc("id", "AB-123", "tag_s", "ZX-987"),
+    flatdoc("id", "AB-124", "tag_s", "ab-123"),
+    flatdoc("id", "ZZ-123", "tag_s", "AB-124"),
+    flatdoc("id", "AB-12", "tag_s", "AB-12"),
+  }, UpdateMessage::COMMIT).success);
+  auto run = [&](const char* field, bool scored, const char* word = "AB-12") {
+    Oracle::Query q{.places = {{.word = word, .unfinished = true}},
+                    .fields = {{.name = field, .value = true}}};
+    Typed typed(q, rules());
+    TypoQuery query(typed.words, q.tie, q.minMatch);
+    numbered = {&query};
+    auto clear = scope_guard([] { numbered.clear(); });
+    auto req = localReq(helper.getSearchEngine());
+    auto form = scored ? R"({"numbered_typo":{"n":0}})"
+        : R"({"constant_score":{"query":{"numbered_typo":{"n":0}}}})";
+    parseQueryRequest(std::format(R"({{"query":{},"get_scores":true,"count_limit":-1,"fields":["id"]}})", form),
+                      req->rawRequest(), req->mr);
+    req->collection("main").execute(-2);
+    return req;
+  };
+  auto ids = run("id", true);
+  ASSERT_OK(ids);
+  ASSERT_EQ(3, ids->docList()->found);
+  EXPECT_EQ("AB-12", std::get<api::ColStr>(ids->docList()->columns.at("id").kind).v.front());
+  auto tags = run("tag_s", false);
+  ASSERT_OK(tags);
+  EXPECT_EQ(2, tags->docList()->found);
+  auto withoutWhole = run("id", true, "AB-1");
+  ASSERT_OK(withoutWhole);
+  EXPECT_EQ(3, withoutWhole->docList()->found);
+}
+
+TEST_F(TypoToleranceTest, completionBounds) {
+  docs.resize(8 * DocsEnumMeta::L1_DOCS);
+  for (size_t i = 0; i < docs.size(); i++) {
+    auto& body = docs[i].fields["body_w"].emplace_back();
+    body.push_back({i < 24 || i + 1 == docs.size() ? "mess" : "messiah", 0});
+    int32_t length = i < 24 ? 2 : i + 1 == docs.size() ? 1 : 18;
+    for (int32_t n = 1; n < length; n++) body.push_back({"other", n});
+  }
+  indexDocs(docs.size());
+  Oracle::Query q{.places = {{.word = "mess", .unfinished = true}},
+                  .fields = {{.name = "body_w"}}, .loosest = Oracle::Reading::TYPED, .replaceMissing = false};
+  Typed typed(q, rules());
+  TypoQuery query(typed.words, q.tie, q.minMatch);
+  numbered = {&query};
+  auto clear = scope_guard([] { numbered.clear(); });
+  SearchOverridesGuard guard(TypoQuery::lookAheadForTests);
+  TypoQuery::lookAheadForTests = true;
+  SkipStatsScope stats;
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":{"numbered_typo":{"n":0}},"limit":10,"count_limit":0,"fields":["id"]})",
+                    req->rawRequest(), req->mr);
+  req->collection("main").execute(-2);
+  ASSERT_OK(req);
+  ASSERT_EQ(10, req->docList()->row_count);
+  auto ids = std::get<api::ColStr>(req->docList()->columns.at("id").kind).v;
+  EXPECT_EQ(std::to_string(docs.size() - 1), ids.front());
+  EXPECT_LT(SkipStats::typoDocsScored, (int64_t)docs.size() / 2);
+}
+
+TEST_F(TypoToleranceTest, completionLengthBounds) {
+  using Mode = MultiTermQuery::Weight::ScorerMode;
+  auto& mode = MultiTermQuery::Weight::scorerModeForTests;
+  SearchOverridesGuard guard(mode, NormsWriter::rawLayoutsForTests);
+  NormsWriter::rawLayoutsForTests = true;
+  docs.resize(8 * DocsEnumMeta::L1_DOCS);
+  auto writeLength = [&](size_t doc, const char* field, int32_t length, bool matches) {
+    auto& tokens = docs[doc].fields[field].emplace_back();
+    tokens.push_back({matches ? "thane" : "other", 0});
+    for (int32_t n = 1; n < length; n++) tokens.push_back({"other", n});
+  };
+  for (size_t i = 0; i < docs.size(); i++) {
+    int32_t length = i < 18 ? 6 : 17 + (int32_t)(rng() % 12);
+    if (i + 1 == docs.size()) length = 5;
+    writeLength(i, "body_w", length, i < 18 || i + 1 == docs.size() || rng() % 8 != 0);
+    if (i % 32 == 31) writeLength(i, "title_w", i + 65 == docs.size() ? 3 : 25, true);
+  }
+  indexDocs(4 * DocsEnumMeta::L1_DOCS);
+  for (auto& segment : reader->segments()) {
+    auto& postings = segment.postingsReader();
+    ASSERT_TRUE(NormsReader(postings, *postings.fieldInfo("body_w")).isFlat());
+    ASSERT_TRUE(NormsReader(postings, *postings.fieldInfo("title_w")).isSparse());
+  }
+  Oracle::Query q{.places = {{.word = "tha", .unfinished = true}},
+                  .loosest = Oracle::Reading::TYPED, .replaceMissing = false};
+  auto reference = rules();
+  reference.caretReplacements = false;
+  enum Fields { DENSE, MIXED, SPARSE };
+  for (Fields fields : {DENSE, MIXED, SPARSE}) {
+    // Also exercise sparse rank reads without dense candidates in the mask,
+    // even when the few hits cannot yet pay for looking ahead.
+    SearchOverridesGuard look(TypoQuery::lookAheadForTests);
+    TypoQuery::lookAheadForTests = fields == SPARSE;
+    q.fields.clear();
+    if (fields != SPARSE) q.fields.push_back({.name = "body_w"});
+    if (fields != DENSE) q.fields.push_back({.name = "title_w", .weight = 3});
+    auto expected = Oracle(docs, q, reference).ranked();
+    ASSERT_GE(expected.size(), 10u);
+    Typed typed(q, reference);
+    TypoQuery query(typed.words, q.tie, q.minMatch);
+    numbered = {&query};
+    auto clear = scope_guard([] { numbered.clear(); });
+    for (Mode selected : {Mode::FORCE_EAGER, Mode::FORCE_WINDOWED}) {
+      mode = selected;
+      SCOPED_TRACE(std::format("fields={} mode={}", (int)fields, (int)mode));
+      SkipStatsScope stats;
+      auto req = localReq(helper.getSearchEngine());
+      parseQueryRequest(R"({"query":{"numbered_typo":{"n":0}},"limit":10,"count_limit":0,"fields":["id"],"get_scores":true})",
+                        req->rawRequest(), req->mr);
+      req->collection("main").execute(-2);
+      ASSERT_OK(req);
+      ASSERT_EQ(10, req->docList()->row_count);
+      auto ids = std::get<api::ColStr>(req->docList()->columns.at("id").kind).v;
+      auto scores = std::get<api::ColFloat>(req->docList()->columns.at("_score_").kind).v;
+      for (size_t i = 0; i < ids.size(); i++) {
+        EXPECT_EQ(std::to_string(expected[i].doc), ids[i]);
+        EXPECT_EQ(std::bit_cast<uint32_t>(expected[i].score), std::bit_cast<uint32_t>(scores[i]));
+      }
+      EXPECT_GT(SkipStats::typoDocsPassedOver, (int64_t)expected.size() / 2);
+      EXPECT_LT(SkipStats::typoDocsScored, (int64_t)expected.size() / 2);
+    }
+  }
+}
+
+TEST_F(TypoToleranceTest, packedCompletionLengthBounds) {
+  docs.resize(8 * DocsEnumMeta::L1_DOCS);
+  for (size_t i = 0; i < docs.size(); i++) {
+    auto& body = docs[i].fields["body_w"].emplace_back();
+    body.push_back({i % 8 ? "thane" : "other", 0});
+    int32_t length = i < 32 ? 2 : 18;
+    for (int32_t n = 1; n < length; n++) body.push_back({"other", n});
+  }
+  indexDocs(docs.size());
+  auto& postings = reader->segments().front().postingsReader();
+  ASSERT_TRUE(NormsReader(postings, *postings.fieldInfo("body_w")).isPackedByDoc());
+  Oracle::Query q{.places = {{.word = "tha", .unfinished = true}},
+                  .fields = {{.name = "body_w"}}, .loosest = Oracle::Reading::TYPED, .replaceMissing = false};
+  Typed typed(q, rules());
+  TypoQuery query(typed.words, q.tie, q.minMatch);
+  numbered = {&query};
+  auto clear = scope_guard([] { numbered.clear(); });
+  SkipStatsScope stats;
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":{"numbered_typo":{"n":0}},"limit":10,"count_limit":0,"fields":["id"]})",
+                    req->rawRequest(), req->mr);
+  req->collection("main").execute(-2);
+  ASSERT_OK(req);
+  EXPECT_EQ(10, req->docList()->row_count);
+  EXPECT_LT(SkipStats::typoDocsScored, (int64_t)docs.size() / 8) << SkipStats::typoDocsScored;
+}
+
+TEST_F(TypoToleranceTest, thousands) {
+  auto add = [&](std::initializer_list<const char*> words) {
+    auto& tokens = docs.emplace_back().fields["body_w"].emplace_back();
+    for (auto word : words) tokens.push_back({word, (int32_t)tokens.size()});
+  };
+  add({"20,000", "leagues"});
+  add({"20000", "leagues"});
+  add({"20", "000", "leagues"});
+  add({"1,001", "nights"});
+  add({"10,000", "bc"});
+  add({"1,000,000", "stars"});
+  add({"3,5", "apples"});
+  add({"1,2,3", "apples"});
+  add({"1234,567", "apples"});
+  indexDocs(3);
+  for (const Oracle::Query& query : {
+           Oracle::Query{.places = {{"20000"}, {"leagues"}}},
+           Oracle::Query{.places = {{"20,000"}, {"leagues"}}},
+           Oracle::Query{.places = {{"20"}, {"000"}, {"leagues"}}},
+           Oracle::Query{.places = {{"1001"}, {"nights"}}},
+           Oracle::Query{.places = {{"10"}, {"000"}, {"bc"}}},
+           Oracle::Query{.places = {{"1000000"}, {"stars"}}},
+           Oracle::Query{.places = {{"35"}, {"apples"}}},
+           Oracle::Query{.places = {{"123"}, {"apples"}}},
+           Oracle::Query{.places = {{"1234567"}, {"apples"}}},
+       }) {
+    auto q = query;
+    for (size_t i = 0; i < q.places.size(); i++) q.places[i].position = (int32_t)i;
+    q.fields = {{.name = "body_w"}};
+    q.loosest = Oracle::Reading::SPACING;
+    checkScorers(q);
   }
 }
 
@@ -1757,6 +2337,69 @@ void rank(std::vector<Hit>& hits, const std::function<int64_t(size_t)>& field) {
 }
 
 } // namespace
+
+TEST_F(TypoToleranceTest, completionLists) {
+  constexpr auto text = std::to_array({"dune", "dunes", "mess", "messiah", "messenger", "green", "red", "other"});
+  constexpr auto value = std::to_array({"AB-12", "AB-123", "AB-124", "dune", "green", "messiah"});
+  docs.resize(3 * 180);
+  for (auto& doc : docs) {
+    doc.deleted = rng() % 9 == 0;
+    for (auto field : {"body_w", "title_w"}) {
+      auto& tokens = doc.fields[field].emplace_back();
+      for (size_t n = 1 + rng() % 4; n != 0; n--) tokens.push_back({text[rng() % text.size()], (int32_t)tokens.size()});
+    }
+    doc.fields["tag_s"] = {{{value[rng() % value.size()], 0}}};
+  }
+  indexDocs(180);
+  auto reference = rules();
+  reference.caretReplacements = false;
+  for (int i = 0; i < 48; i++) {
+    Oracle::Query q{.places = {{"dune", 0}, {"mess", 1}, {"green", 2}},
+                    .fields = {{.name = "body_w"}, {.name = "title_w", .weight = 1.7f},
+                               {.name = "tag_s", .weight = 0.7f, .value = true}},
+                    .tie = 0.15f, .loosest = Oracle::Reading::TYPED, .replaceMissing = false};
+    size_t caret = 1 + rng() % 2;
+    q.places[caret].word = i % 3 == 0 ? "AB-12" : i % 3 == 1 ? "mess" : "gr";
+    q.places[caret].needed = q.places[caret].unfinished = true;
+    bool filtered = rng() % 2 != 0;
+    int32_t limit = (int32_t)(rng() % 11);
+    int64_t below = i % 2 == 0 ? 1 : (int64_t)docs.size() + 1;
+    auto page = [&](int32_t missing) {
+      q.omissions = missing;
+      auto hits = Oracle(docs, q, reference).ranked();
+      if (filtered) std::erase_if(hits, [](const Oracle::Match& hit) { return hit.doc % 3 == 0; });
+      return hits;
+    };
+    auto hits = page(0);
+    if ((int64_t)hits.size() < below) hits = page(1);
+    SCOPED_TRACE(std::format("{} filtered={} limit={} below={}", describe(q), filtered, limit, below));
+    Typed typed(q, reference);
+    TypoQuery query(typed.words, q.tie, q.minMatch);
+    numbered = {&query};
+    auto clear = scope_guard([] { numbered.clear(); });
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(std::format(R"({{"query":{{"numbered_typo":{{"n":0,"below":{},"missing":1}}}},
+      {}"limit":{},"count_limit":-1,"get_scores":true,"fields":["id"]}})", below, filtered ? R"("filter":["cat_s:y"],)" : "", limit),
+      req->rawRequest(), req->mr);
+    req->collection("main").execute(-2);
+    ASSERT_OK(req);
+    const auto& list = *req->docList();
+    EXPECT_EQ((int64_t)hits.size(), list.found);
+    if (list.found_complete) {
+      EXPECT_EQ(std::ranges::count(hits, 0, &Oracle::Match::lacks), *list.found_complete);
+    }
+    hits.resize(std::min(hits.size(), (size_t)limit));
+    ASSERT_EQ((int32_t)hits.size(), list.row_count);
+    if (hits.empty()) continue;
+    auto ids = std::get<api::ColStr>(list.columns.at("id").kind).v;
+    auto prices = std::get<api::ColFloat>(list.columns.at("_score_").kind).v;
+    for (size_t n = 0; n < hits.size(); n++) {
+      EXPECT_EQ(std::to_string(hits[n].doc), ids[n]);
+      EXPECT_EQ(std::bit_cast<uint32_t>(hits[n].score), std::bit_cast<uint32_t>(prices[n]));
+    }
+    ASSERT_FALSE(HasFailure());
+  }
+}
 
 // Lists of a query that relaxes, whatever is around the query and the list does with its
 // hits. The reference has the documents of each step, of which the first one with enough
@@ -2814,7 +3457,7 @@ TEST_F(TypoToleranceTest, typedTextInSteps) {
         auto req = localReq(helper.getSearchEngine());
         auto& top = req->collection("main").topDocs("q").fields({"id"}).getScores().limit(limit);
         std::string error;
-        EXPECT_TRUE(api::read_json(top.rawQuery(), std::format(R"({{"instant_query":{{"fields":["title_w^2","body_w"],"tie":0.25,
+        EXPECT_TRUE(api::read_json(top.rawQuery(), std::format(R"({{"instant_query":{{"fields":["title_w^2","body_w"],"prefix":false,"tie":0.25,
             "qualifiers":{{"by":{{"fields":["title_w^2","body_w"]}},"in":{{"fields":["title_w^2"]}},"kind":{{"fields":["cat_s"],"filter":true}}}}{}}}}})",
             settings), top.mr(), &error)) << error;
         std::get<api::InstantQuery>(top.rawQuery().kind).q = build::arenaStr(top.mr(), text);
@@ -2928,7 +3571,7 @@ TEST_F(TypoToleranceTest, lineInOtherLists) {
         for (size_t limit = 1; limit <= ids.size() + 1; limit++) {
           SCOPED_TRACE(std::format("{}, {}limit {}, {} segments", q, settings, limit, segments));
           auto req = localReq(helper.getSearchEngine());
-          parseQueryRequest(std::format(R"({{"query":{{"rescore":{{"query":{{"instant_query":{{"q":"{}","fields":["body_w"]}}}},"expr":"points_i"}}}},)"
+          parseQueryRequest(std::format(R"({{"query":{{"rescore":{{"query":{{"instant_query":{{"q":"{}","fields":["body_w"],"prefix":false}}}},"expr":"points_i"}}}},)"
                                         R"("fields":["id"],{}"limit":{}}})", q, settings, limit), req->rawRequest(), req->mr);
           req->collection("main").execute(false);
           ASSERT_OK(req);

@@ -14,12 +14,12 @@ class FanoutScope;
 // including every physical key needed for admission. Segment tasks only run
 // the internal dictionary jobs, which are joined before collect returns.
 class PrefixFrequency {
-  PrefixQuery& query;
+  MultiTermQuery& query;
   Query::Context& context;
   const FilterKey& key;
 
-  friend class PrefixQuery;
-  PrefixFrequency(PrefixQuery& query, Query::Context& context, const FilterKey& key)
+  friend class MultiTermQuery;
+  PrefixFrequency(MultiTermQuery& query, Query::Context& context, const FilterKey& key)
     : query(query), context(context), key(key) {}
 
   void assertPlanning() const;
@@ -29,6 +29,7 @@ public:
   // False means a multi-term limit rejected the word.
   static bool collect(std::span<const PrefixFrequency> fields, FanoutScope* tasks = nullptr);
   const PrefixFieldStats& statistics() const;
+  std::span<const PrefixUseStats::Segment> segments() const;
   static bool atMost(std::span<const PrefixFrequency> fields, int64_t threshold);
 
   // Only weights built through this handle replay the admitted scan without

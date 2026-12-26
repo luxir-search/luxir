@@ -1,0 +1,396 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// What the documents of a window have of the places, from cursors that read no
+// frequencies. The places that fewest documents have are read first, and the others
+// only as far as there still is a document that may match.
+class Matches {
+public:
+  static constexpr int32_t WINDOW_SIZE = DocsEnumMeta::L1_DOCS;
+  using Bits = std::array<uint64_t, WINDOW_SIZE / 64>;
+
+  // The places that documents may have by any of these readings, and how many of them
+  // they may lack.
+  struct Wanted {
+    uint8_t readings = 0;
+    size_t omissible = 0;
+
+    bool operator==(const Wanted&) const = default;
+    bool includes(const Wanted& other) const {
+      return (other.readings & ~readings) == 0 && other.omissible <= omissible;
+    }
+  };
+
+private:
+  struct Reader {
+    const TermsEnum::PostingsState* state;
+    Query::Weight* phrase;
+    DocsOnlyEnum* docs = nullptr;
+    PhraseQuery::Scorer* pairs = nullptr;
+    CompletionState* expansion;
+
+    Reader() = default;
+    Reader(const TypoWeight::Alternative& a, IndexReader::Segment& segment, CompletionStates states)
+        : state(a.phrase == nullptr && !a.completion ? a.info->docsState((size_t)segment.ord) : nullptr),
+          phrase(a.phrase), expansion(a.completion ? &states[a.completion->slot] : nullptr) {
+      if (expansion) expansion->setAlternative(*a.completion);
+    }
+
+    int32_t firstUnread() const { return state != nullptr ? DocsOnlyEnum::firstDocLowerBound(*state) : 0; }
+
+    void reset() {
+      assert(phrase == nullptr);
+      if (docs != nullptr) docs->reset();
+      if (expansion) expansion->reset();
+    }
+
+    // Reads a term's documents of [from, to) and returns the next one.
+    int32_t read(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, const Query::Demand& demand,
+                 Query::SupplierExecutionMode mode, Bits& bits, int32_t base, int32_t from, int32_t to) {
+      if (expansion) return expansion->read(pool, weight, segment, demand, mode, bits, base, from, to);
+      if (phrase != nullptr) {
+        if (pairs == nullptr) pairs = (PhraseQuery::Scorer*)phrase->createScorer(pool, segment);
+        return pairs->membershipScan(from, to, bits.data(), base);
+      }
+      if (state->docsEnd == state->docsStart) {
+        int32_t bit = state->pulsedDoc - base;
+        if (state->pulsedDoc >= from) bits[bit >> 6] |= 1ULL << (bit & 63);
+        return END;
+      }
+      if (docs == nullptr) docs = pool.make<DocsOnlyEnum>(*state);
+      DocsOnlyEnum& list = *docs;
+      int32_t doc = list.docId();
+      if (doc < from) doc = list.advance(from);
+      if (doc >= to) return doc;
+      list.intoBitSet(bits, base, to);
+      // It stops on the last document before to.
+      return list.docId() == END ? END : list.nextDoc();
+    }
+  };
+
+  // The terms of an edge that the same readings allow.
+  struct Group {
+    uint8_t readings;
+    size_t begin;
+    size_t end;
+    int64_t docs;        // that they have, added up
+    Bits* bits;
+    int64_t window = 0;  // the last one it was read for
+    bool any = false;    // whether it may have a document there
+    int32_t next = 0;    // no unread document is before it
+  };
+
+  struct Edge {
+    int32_t first;
+    int32_t places;
+    std::span<Group> groups;
+
+    int32_t end() const { return first + places; }
+  };
+
+  struct Place {
+    std::span<Edge*> edges;  // that cover it
+    bool needed;
+  };
+
+  MemPool& pool;
+  const TypoWeight& weight;
+  IndexReader::Segment& segment;
+  const Query::Demand& demand;
+  Query::SupplierExecutionMode mode;
+  std::span<Reader> terms;
+  std::span<int32_t> next;  // by term: no unread document is before it
+  std::span<Edge> edges;    // ordered as in the weight
+  std::span<Place> typed;   // as in the query
+  // By the readings that are wanted, made for the first window: the one that fewest
+  // documents have first.
+  std::array<std::span<Place>, ALL_READINGS + 1> places = {};
+  Paths paths;
+  PathStates states;
+  std::span<Bits> cells;    // of the paths
+  std::span<Bits> lacking;  // the documents that lack at most so many of the places read so far
+  Bits* covered;
+  Bits* part;
+  // Of the window that was read last.
+  int64_t window = 0;
+  Wanted wanted;
+  size_t words = 0;
+  std::span<const Place> ordered;
+  bool none = false;    // no document of it can match
+  bool joined = false;  // some may have a join
+
+  void read(Group& group, int32_t base, int32_t from, int32_t to) {
+    group.window = window;
+    group.any = false;
+    if (group.next >= to) return;
+    group.next = END;
+    for (size_t t = group.begin; t < group.end; t++) {
+      if (next[t] < to) {
+        if (!group.any) std::fill_n(group.bits->begin(), words, 0);
+        group.any = true;
+        next[t] = terms[t].read(pool, weight, segment, demand, mode, *group.bits, base, from, to);
+      }
+      group.next = std::min(group.next, next[t]);
+    }
+  }
+
+  // Reads what an edge or a place has by the wanted readings, and returns the next
+  // document that has it.
+  int32_t read(Edge& edge, int32_t base, int32_t from, int32_t to) {
+    int32_t after = END;
+    for (Group& group : edge.groups) {
+      if (!(group.readings & wanted.readings)) continue;
+      if (group.window != window) {
+        read(group, base, from, to);
+        joined |= group.any && edge.places > 1;
+      }
+      after = std::min(after, group.next);
+    }
+    return after;
+  }
+  int32_t read(const Place& place, int32_t base, int32_t from, int32_t to) {
+    int32_t after = END;
+    for (Edge* edge : place.edges) after = std::min(after, read(*edge, base, from, to));
+    return after;
+  }
+
+  // These get the number of words by value. The member has the type of what is written, and
+  // would be read again for each word.
+  static void add(Bits& to, const Bits& from, size_t words) {
+    for (size_t w = 0; w < words; w++) to[w] |= from[w];
+  }
+  static void keep(Bits& to, const Bits& from, size_t words) {
+    for (size_t w = 0; w < words; w++) to[w] &= from[w];
+  }
+
+  // Adds what was read of an edge by any of these readings, and says if there is any.
+  bool add(const Edge& edge, uint8_t readings, Bits& to) const {
+    bool any = false;
+    for (const Group& group : edge.groups) {
+      if (group.window != window || !group.any || !(group.readings & readings)) continue;
+      add(to, *group.bits, words);
+      any = true;
+    }
+    return any;
+  }
+
+  // The documents that have a place.
+  void cover(const Place& place, uint8_t readings, Bits& to) const {
+    std::fill_n(to.begin(), words, 0);
+    for (const Edge* edge : place.edges) add(*edge, readings, to);
+  }
+
+  // Shrinks [from, to) to the documents found, false if there are none.
+  bool narrow(const Bits& bits, int32_t base, int32_t& from, int32_t& to) const {
+    size_t first = 0;
+    while (first < words && bits[first] == 0) first++;
+    if (first == words) return false;
+    size_t last = words - 1;
+    while (bits[last] == 0) last--;
+    from = base + (int32_t)(first * 64) + std::countr_zero(bits[first]);
+    to = base + (int32_t)(last * 64) + 64 - std::countl_zero(bits[last]);
+    return true;
+  }
+
+  // The documents of each state that have a path by these readings.
+  std::span<Bits> follow(const PathStates& states, uint8_t readings) {
+    struct Ops {
+      const Matches& m;
+      uint8_t readings;
+
+      void begin(Bits& cell, bool any) { std::fill_n(cell.begin(), m.words, any ? ~0ULL : 0); }
+      void join(Bits& to, const Bits& from) { add(to, from, m.words); }
+      bool open(const Edge& edge) {
+        std::fill_n(m.part->begin(), m.words, 0);
+        return m.add(edge, readings, *m.part);
+      }
+      void take(Bits& to, const Bits& from) {
+        for (size_t w = 0, count = m.words; w < count; w++) to[w] |= from[w] & (*m.part)[w];
+      }
+    };
+    return followPaths(paths, states, cells, std::span<const Edge>(edges), Ops{*this, readings});
+  }
+
+  std::span<const Place> placesBy(uint8_t readings) {
+    std::span<Place>& ordered = places[readings];
+    if (!ordered.empty()) return ordered;
+    std::vector<int64_t> docs(typed.size());
+    for (const Edge& edge : edges) {
+      int64_t inEdge = 0;
+      for (const Group& group : edge.groups) inEdge += group.readings & readings ? group.docs : 0;
+      for (int32_t p = edge.first; p < edge.end(); p++) docs[(size_t)p] += inEdge;
+    }
+    std::vector<size_t> order(typed.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::ranges::stable_sort(order, {}, [&](size_t p) { return docs[p]; });
+    ordered = pool.make_span<Place>(typed.size());
+    std::ranges::transform(order, ordered.begin(), [&](size_t p) { return typed[p]; });
+    return ordered;
+  }
+
+  // Each edge adds itself to its places: there can be a great many of both.
+  void findPlaces() {
+    std::vector<size_t> begin(paths.places() + 1);
+    for (const Edge& edge : edges) {
+      for (int32_t p = edge.first; p < edge.end(); p++) begin[(size_t)p + 1]++;
+    }
+    std::partial_sum(begin.begin(), begin.end(), begin.begin());
+    auto covering = pool.make_span<Edge*>(begin.back());
+    typed = pool.make_span<Place>(paths.places());
+    for (size_t p = 0; p < typed.size(); p++) {
+      typed[p] = {covering.subspan(begin[p], begin[p + 1] - begin[p]), !paths.mayMiss(p)};
+    }
+    for (Edge& edge : edges) {
+      for (int32_t p = edge.first; p < edge.end(); p++) covering[begin[(size_t)p]++] = &edge;
+    }
+  }
+
+public:
+  Matches(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, const Query::Demand& demand,
+          Query::SupplierExecutionMode mode, CompletionStates expansions)
+      : pool(pool), weight(weight), segment(segment), demand(demand), mode(mode), paths(weight.getQuery()), states(paths),
+        covered(pool.make<Bits>()), part(pool.make<Bits>()) {
+    std::vector<Reader> present;
+    edges = pool.make_span<Edge>(weight.getEdges().size());
+    size_t kept = 0;
+    std::vector<const TypoWeight::Alternative*> alternatives;
+    std::vector<Group> groups;
+    for (const TypoWeight::Edge& from : weight.getEdges()) {
+      alternatives.clear();
+      groups.clear();
+      for (const auto& a : from.alternatives) {
+        if (a.docFreq(segment) > 0) alternatives.push_back(&a);
+      }
+      if (alternatives.empty()) continue;
+      std::ranges::stable_sort(alternatives, {}, &TypoWeight::Alternative::readings);
+      for (const auto* a : alternatives) {
+        if (groups.empty() || groups.back().readings != a->readings) {
+          groups.push_back({.readings = a->readings, .begin = present.size(), .end = 0, .docs = 0, .bits = pool.make<Bits>()});
+        }
+        present.emplace_back(*a, segment, expansions);
+        groups.back().end = present.size();
+        groups.back().docs += a->docFreq(segment);
+      }
+      edges[kept++] = {from.first, from.places, pool.copy_span(std::span(groups))};
+      paths.reachBack(from.places);
+    }
+    edges = edges.first(kept);
+    findPlaces();
+    terms = pool.copy_span(std::span(present));
+    next = pool.make_span<int32_t>(terms.size());
+    std::ranges::transform(terms, next.begin(), &Reader::firstUnread);
+    if (paths.joins() || !states.byOmitted) cells = pool.make_span<Bits>(paths.rows * states.count);
+    lacking = pool.make_span<Bits>(states.byOmitted ? states.count : 1);
+  }
+
+  // What a document may have at most.
+  Wanted widest() const { return {ALL_READINGS, paths.omissible()}; }
+
+  // Reads the documents of [from, to) that may be wanted, bit 0 being base, and returns
+  // the first one from which on there may be more: to, or a later one. Windows ascend.
+  int32_t read(Wanted what, int32_t base, int32_t from, int32_t to) {
+    assert(base <= from && from < to && to - base <= WINDOW_SIZE);
+    window++;
+    wanted = what;
+    words = (size_t)(to - base + 63) >> 6;
+    ordered = placesBy(wanted.readings);
+    none = joined = false;
+    // Of so many places a match has one. Behind them, or a needed one, there are only
+    // the documents that have some.
+    size_t leads = wanted.omissible + 1;
+    size_t most = states.byOmitted ? wanted.omissible : 0;
+    if (!states.byOmitted) std::fill_n(lacking[0].begin(), words, 0);
+    bool narrows = false;
+    int32_t after = to;
+    int32_t afterLeads = END;
+    for (size_t p = 0; p < ordered.size(); p++) {
+      if (narrows && !narrow(lacking[most], base, from, to)) {
+        none = true;
+        break;
+      }
+      const Place& place = ordered[p];
+      bool needed = place.needed || wanted.omissible == 0;
+      int32_t next = read(place, base, from, to);
+      if (needed) after = std::max(after, next);
+      if (p < leads) afterLeads = std::min(afterLeads, next);
+      if (p + 1 == leads) after = std::max(after, afterLeads);
+      if (!states.byOmitted) {
+        if (p < leads) for (const Edge* edge : place.edges) add(*edge, wanted.readings, lacking[0]);
+        narrows = p + 1 >= leads;
+        continue;
+      }
+      if (p == 0) {
+        cover(place, wanted.readings, lacking[0]);
+        for (size_t k = 1; k <= most; k++) {
+          if (needed) std::copy_n(lacking[0].begin(), words, lacking[k].begin());
+          else std::fill_n(lacking[k].begin(), words, ~0ULL);
+        }
+      } else {
+        cover(place, wanted.readings, *covered);
+        for (size_t k = most; k > 0; k--) {
+          keep(lacking[k], *covered, words);
+          if (!needed) add(lacking[k], lacking[k - 1], words);
+        }
+        keep(lacking[0], *covered, words);
+      }
+      narrows |= needed || p + 1 >= leads;
+    }
+    return after;
+  }
+
+  // Adds the documents that have all places by one of these readings.
+  void addComplete(uint8_t readings, Bits& to) {
+    if (none) return;
+    readings = weight.widestOf(readings);
+    if (!joined && std::has_single_bit(readings) && readings == weight.widestOf(wanted.readings)) {
+      return add(to, lacking[0], words);
+    }
+    for (; readings != 0; readings &= (uint8_t)(readings - 1)) {
+      uint8_t reading = (uint8_t)(readings & -readings);
+      if (joined) {
+        add(to, follow(PathStates(paths.places(), 0, true), reading)[0], words);
+        continue;
+      }
+      Bits all;
+      all.fill(~0ULL);
+      for (const Place& place : ordered) {
+        cover(place, reading, *covered);
+        keep(all, *covered, words);
+      }
+      add(to, all, words);
+    }
+  }
+
+  // Adds the documents that have as many places as they need, each by any reading.
+  void addEnough(Bits& to) {
+    if (none) return;
+    if (!joined && states.byOmitted) return add(to, lacking[wanted.omissible], words);
+    std::span<const Bits> last = follow(states, wanted.readings);
+    for (size_t s = states.enough(); s < states.count; s++) add(to, last[s], words);
+  }
+
+  // Adds the documents that are not complete, by how many places they lack.
+  void addLacking(const Bits& complete, std::span<Bits, TypoQuery::MAX_OMISSIONS> to) {
+    if (none) return;
+    size_t most = wanted.omissible;
+    std::span<const Bits> reached = lacking;
+    if (joined) reached = follow(PathStates(paths.places() - most, most, true), wanted.readings);
+    for (size_t w = 0, count = words; w < count; w++) {
+      uint64_t left = ~complete[w];
+      for (size_t k = 1; k <= most; k++) {
+        to[k - 1][w] |= reached[k][w] & left;
+        left &= ~reached[k][w];
+      }
+    }
+  }
+
+  void reset() {
+    for (Edge& edge : edges) {
+      for (Group& group : edge.groups) group.next = 0;
+    }
+    for (size_t t = 0; t < terms.size(); t++) {
+      next[t] = terms[t].firstUnread();
+      terms[t].reset();
+    }
+  }
+};

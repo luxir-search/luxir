@@ -72,6 +72,7 @@
 //   or as text: [4,8] or "4,8". Writes use true, false or the list.
 // - Relax reads a canonical object, true or false. Writes use true or false where
 //   the object would set nothing else.
+// - InstantPrefix reads a canonical object, true or false. Writes use a boolean.
 // - The popularity of InstantQuery reads one object or a list. Writes use the
 //   list.
 // - A Query or SearchOp arm key that names a registered plugin query type or
@@ -756,9 +757,11 @@ struct ReadWeightedField {
             util::from_json<V>(value.field, ctx, vit, vend);
           } else if (key == "weight") {
             util::from_json<V>(value.weight, ctx, vit, vend);
+          } else if constexpr (std::is_same_v<Field, luxir::api::InstantField>) {
+            if (key == "prefix") util::from_json<V>(value.prefix, ctx, vit, vend);
+            else ctx.error = error_code::unknown_key;
           } else {
             ctx.error = error_code::unknown_key;
-            return true;
           }
           return bool(ctx.error);
         },
@@ -990,6 +993,27 @@ struct to<JSON, luxir::api::Typos> {
     } else {
       serialize<JSON>::template op<Opts>(value.lengths, std::forward<Args>(args)...);
     }
+  }
+};
+
+template <>
+struct from<JSON, luxir::api::InstantPrefix> {
+  template <auto Opts>
+  static void op(luxir::api::InstantPrefix& value,
+                 hpp_proto::concepts::is_non_owning_context auto& ctx, auto& it, auto& end) {
+    if constexpr (!check_ws_handled(Opts)) {
+      if (skip_ws<Opts>(ctx, it, end)) return;
+    }
+    if (!readSwitch<ws_handled<Opts>()>(value, ctx, it, end, [](auto&&...) { return false; })) {
+      ctx.error = error_code::syntax_error;
+    }
+  }
+};
+template <>
+struct to<JSON, luxir::api::InstantPrefix> {
+  template <auto Opts, class... Args>
+  static void op(const luxir::api::InstantPrefix& value, Args&&... args) noexcept {
+    serialize<JSON>::template op<Opts>(!value.off, std::forward<Args>(args)...);
   }
 };
 

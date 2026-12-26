@@ -41,6 +41,7 @@
 #include "luxir/query/SimpleQueryLowering.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/query/TypoQuery.h"
+#include "luxir/reader/LevenshteinAutomaton.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/search/IndexReader.h"
 #include "luxir/util/Overloaded.h"
@@ -488,6 +489,25 @@ luxir::Query* ProtobufQueryParser::parse(const SimpleQueryNode& node, StepSlot) 
   auto lower = [&]() -> Query* {
     if (node.clauses) return parseBoolean(*node.clauses, {});
     if (node.unit) return parse(*node.unit);
+    if (node.quote) {
+      const auto& quote = *node.quote;
+      QueryBuilder builder(pool, schema, context.coerceContext, context.opName, context.warnings,
+                           &context.fields, context.view.get());
+      builder.useAnalyzer(queryAnalyzer(quote.analyzer));
+      auto clauses = pool.make_span<Query*>(quote.fields.size());
+      auto weights = pool.make_span<float>(clauses.size());
+      for (size_t i = 0; i < clauses.size(); i++) {
+        const auto& field = quote.fields[i];
+        clauses[i] = field.exact ? parse(*field.exact) : builder.createOpenPhrasePrefix(field.name, quote.text);
+        weights[i] = field.weight;
+      }
+      if (clauses.empty()) return builder.matchNoDocs();
+      if (auto* word = PhrasePrefixQuery::mergeOpenWords(pool, clauses, weights, quote.tie)) return word;
+      for (size_t i = 0; i < clauses.size(); i++) {
+        if (weights[i] != 1.0f) clauses[i] = pool.make<luxir::BoostQuery>(clauses[i], weights[i]);
+      }
+      return luxir::DisMaxQuery::make(pool, clauses, quote.tie);
+    }
     const auto& [typed, minMatch, tie, mayLack] = *node.words;
     return relaxing ? relaxing->add(typed, tie, minMatch, mayLack) : pool.make<TypoQuery>(typed, tie, minMatch);
   };
@@ -544,8 +564,8 @@ SimpleQueryOptions ProtobufQueryParser::typedOptions(const Request& request, std
   // happens at build).
   SimpleQueryOptions options(context.coerceContext);
   options.query = query;
-  auto* field = api::build::allocArray(options.fields, request.fields.size(), pool);
-  for (const auto& f : request.fields) *field++ = {f.field, f.weight};
+  if constexpr (std::is_same_v<Request, api::InstantQuery>) options.instantFields = request.fields;
+  else options.fields = request.fields;
   options.schema = &schema;
   options.fieldResolver = &context.fields;
   options.qualifiers = request.qualifiers;
@@ -583,6 +603,10 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
   options.tie = tieOf(iq.tie, options.query, 0.0f);
   options.searchBox = true;
   options.weighByOrder = true;
+  if (iq.caret && *iq.caret < 0) throw RequestError("instant_query 'caret' must not be negative");
+  if (!iq.prefix || !iq.prefix->off) {
+    options.caret = iq.caret ? fuzzy_units::prefixBytes(iq.q, *iq.caret) : iq.q.size();
+  }
   options.words = typoRules(iq.typos.value_or(api::Typos{}), options.query);
   if (iq.typos && iq.typos->off) {
     options.words->loosest = Reading::TYPED;
@@ -631,7 +655,7 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
 // That is safe: its nesting is bounded, and as it holds no query of its own
 // kind, a path from the root of the request gets this allowance at most once.
 luxir::Query* ProtobufQueryParser::parseTyped(std::string_view q, const SimpleQueryOptions& options) {
-  SimpleQueryResult result = luxir::parseSimpleQuery(q, options, pool);
+  SimpleQueryResult result = luxir::parseSimpleQuery(q, options, pool, options.caret);
   for (const auto& w : result.warnings) context.warn(w.code, w.message);
   if (!result.root || (result.silent && options.searchBox)) return nullptr;
   int left = std::exchange(context.nestingBudget, SIMPLE_QUERY_UNIT_NESTING);

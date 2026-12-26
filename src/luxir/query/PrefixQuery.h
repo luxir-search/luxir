@@ -11,8 +11,6 @@
 
 namespace luxir {
 
-class PrefixFrequency;
-
 // Matches documents with a term in `field` starting with `prefix`.  The prefix
 // is used verbatim; an empty prefix matches documents that have at least one
 // indexed term in the field.
@@ -65,8 +63,6 @@ public:
 
   FilteredTermsEnum* createFilteredEnum(MemPool& pool, TermsEnum& te) override;
   bool scansDictionary() const override { return true; }
-
-  PrefixFrequency declareFrequency(Context& context);
 
 protected:
   void visitImpl(QueryVisitor& visitor, Context& context, float boost) const override;

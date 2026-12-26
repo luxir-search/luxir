@@ -102,6 +102,7 @@ class TypoSteps {
   int32_t step;
   SpellingChoice** choice;  // of the next query
   bool goesOn = false;
+  bool mayOmitCaret = false;
 
   TypoSteps(ParseContext& context, const TypoQuery::Relax& relax, ListStep* list, int32_t step);
 

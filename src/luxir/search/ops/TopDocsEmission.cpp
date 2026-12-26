@@ -412,6 +412,7 @@ void TopDocsReq::handOnFirst(CalcBase& calc) {
 
 bool TopDocsReq::endStep(CalcBase& calc) {
   bool few = step->enough > 0 && fewerThan(calc, step->enough);
+  if (step->step == step->withoutCaretFrom) step->caretOmitted = !fewerThan(calc, 1);
   if (stepRun && !stepRun->pieces.empty()) {
     auto& piece = stepRun->pieces.front();
     piece.wire.kind = "step";

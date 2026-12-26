@@ -1225,8 +1225,6 @@ message SimpleQuery {
 // is typed never adds a warning, and it only fails the request where a prefix or
 // a fuzzy word (r*, roc~) exceeds the server's limits on expansions. Wrong
 // settings fail it. An empty q, or one without any word, matches every document.
-//
-// The last word counts as finished, so `ultra` does not find ultrasonic yet.
 message InstantQuery {
   // The raw user input. A quote that is not closed yet is a phrase to the end,
   // and a '-' before a digit, or before a plain word at the very beginning, is
@@ -1252,7 +1250,8 @@ message InstantQuery {
   string analyzer = 5;
 
   // As in SimpleQuery, but unset = true. With false no word is replaced, not even
-  // one that no document has; wi-fi still finds wifi and wi fi.
+  // one that no document has; wi-fi still finds wifi and wi fi. Explicit
+  // lengths apply as given to the word at the caret too.
   Typos typos = 6;
 
   // A word or phrase scores best + tie * (sum - best) over the fields. Unset =
@@ -1269,12 +1268,27 @@ message InstantQuery {
   // every correction is allowed at once and no word may be missing. There it is an
   // error to turn it on; with false on all others, one of several can have it.
   Relax relax = 9;
+
+  // Complete the word at the caret. Unset = true.
+  InstantPrefix prefix = 10;
+
+  // The caret in Unicode code points from the start of q. Unset or past the
+  // end = the end. Must be non-negative. Inside or directly after a word,
+  // that whole word can complete. Has no effect when prefix is false.
+  optional int32 caret = 11;
 }
 
 message InstantField {
   string field = 1;
   // Must be finite and > 0. Without one see InstantQuery.fields.
   optional float weight = 2;
+  // With false, the word at the caret is finished in this field. Unset = true.
+  InstantPrefix prefix = 3;
+}
+
+// In JSON true or false. A present message without fields is true.
+message InstantPrefix {
+  bool off = 1;
 }
 
 // Multiplies the score of its InstantQuery, and of nothing beside that query, by

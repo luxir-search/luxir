@@ -11,6 +11,7 @@
 #include <map>
 #include <span>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_node_map.hpp>
@@ -188,6 +189,7 @@ struct ResolvedWeightedField {
   std::string_view name;  // the spelling that led to the target first
   const ResolvedFieldHandle* target;
   float weight = 1.0f;
+  bool prefix = true;
 
   FieldType& type() const { return *target->fieldType; }
 };
@@ -200,11 +202,13 @@ struct FieldGroups {
 
 // alike(a, b) tells whether two field types belong into one group.
 template <typename Alike>
-FieldGroups groupFields(std::span<const ResolvedWeightedField> fields, Alike&& alike) {
+FieldGroups groupFields(std::span<const ResolvedWeightedField> fields, Alike&& alike, bool splitByPrefix = false) {
   FieldGroups out;
   out.group.reserve(fields.size());
   for (size_t i = 0; i < fields.size(); i++) {
-    auto found = std::ranges::find_if(out.first, [&](size_t j) { return alike(fields[j].type(), fields[i].type()); });
+    auto found = std::ranges::find_if(out.first, [&](size_t j) {
+      return (!splitByPrefix || fields[j].prefix == fields[i].prefix) && alike(fields[j].type(), fields[i].type());
+    });
     out.group.push_back((int32_t)(found - out.first.begin()));
     if (found == out.first.end()) out.first.push_back(i);
   }
@@ -215,9 +219,9 @@ FieldGroups groupFields(std::span<const ResolvedWeightedField> fields, Alike&& a
 // keeps its first place and its largest weight. resolve(name, add) calls
 // add(spelling, target) for each target of one entry; add returns how many
 // distinct targets there are so far.
-template <typename Resolve>
+template <typename Field, typename Resolve>
 std::vector<ResolvedWeightedField> resolveWeightedFields(
-    std::span<const api::WeightedField> requested, std::string_view query, Resolve&& resolve) {
+    std::span<const Field> requested, std::string_view query, Resolve&& resolve) {
   for (const auto& field : requested) {
     if (field.field.empty()) throw std::runtime_error(std::format("{}: empty field name", query));
     float weight = field.weight.value_or(1.0f);
@@ -230,13 +234,16 @@ std::vector<ResolvedWeightedField> resolveWeightedFields(
   boost::unordered_flat_map<std::string_view, size_t, PackedTermHash, PackedTermEqual> seen;
   for (const auto& field : requested) {
     float weight = field.weight.value_or(1.0f);
+    bool prefix = true;
+    if constexpr (std::is_same_v<Field, api::InstantField>) prefix = !field.prefix || !field.prefix->off;
     resolve(field.field, [&](std::string_view name, const ResolvedFieldHandle& target) {
       auto [entry, inserted] = seen.try_emplace(target.physicalName, resolved.size());
       if (inserted) {
-        resolved.push_back({name, &target, weight});
+        resolved.push_back({name, &target, weight, prefix});
       } else {
         auto& first = resolved[entry->second];
         first.weight = std::max(first.weight, weight);
+        if constexpr (std::is_same_v<Field, api::InstantField>) first.prefix &= prefix;
       }
       return resolved.size();
     });
