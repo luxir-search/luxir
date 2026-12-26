@@ -344,7 +344,7 @@ void TopDocsReq::declareReads(ReadDeclarer& reads) const {
     if (mayRerouteMainWeight()) {
       reads.independentRoot(*query, planning, Query::exhaustiveWeightFlags(selected.mainWeightFlags), {WeightRole::EXHAUSTIVE});
     }
-    if (mayComposeExactCountTopK()) {
+    if (mayComposeExactCountTopK() || preparation.splitPositionalRanking) {
       reads.independentRoot(*query, planning, membership, {WeightRole::COMPOSED_COUNT});
       reads.independentRoot(*query, planning, ranking, {WeightRole::COMPOSED_RANKING});
     }
@@ -434,7 +434,17 @@ void TopDocsReq::materialize() {
       && requirements.needRankedDocs && !sortPlan.useFieldSort && collapse == nullptr && diversify == nullptr
       && !preparation.estimateCount
       && (requirements.needsCount() || requirements.needExactDomain);
-  bool exactCountTopK = selected.exactCountTopK && !countsInRanking;
+  // A list that could keep every match has no competitive work to save.
+  int64_t remainingPage = topCount;
+  bool splitPositionalRanking = preparation.splitPositionalRanking
+      && !cacheFirstTopKCount && weight != nullptr
+      && !weight->needsPrepare() && !weight->consumesDomain() && !weight->isConstantScoring()
+      && std::ranges::any_of(view->segments(), [&](auto& segment) {
+           remainingPage -= weight->countShortcut(segment, nullptr).maxMatches;
+           return remainingPage < 0;
+         });
+  countsInRanking &= !splitPositionalRanking;
+  bool exactCountTopK = selected.exactCountTopK && !countsInRanking && !splitPositionalRanking;
   Query::Weight* countWeight = nullptr;
   Query::Weight* rankingWeight = nullptr;
   bool newComposition = exactCountTopK && weight != nullptr && !weight->canComposeExactCountTopK();
@@ -460,13 +470,13 @@ void TopDocsReq::materialize() {
       provedSegments[(size_t)segment.ord] = 1;
     }
   }
-  if (weight != nullptr && mayComposeExactCountTopK() && !countsInRanking
+  if (splitPositionalRanking || (weight != nullptr && mayComposeExactCountTopK() && !countsInRanking
       && !weight->needsPrepare()
       && (weight->canComposeExactCountTopK() || forcedComposition || !provedSegments.empty())
       // A constant-score ranking pass is bounded only when no collector
       // filter can reject its first K matches. Variable-score composition
       // retains its existing filtered candidate route.
-      && (filters.empty() || !weight->isConstantScoring())) {
+      && (filters.empty() || !weight->isConstantScoring()))) {
     int32_t countFlags =
         Query::membershipWeightFlags(requestFlags);
     int32_t rankingFlags =
@@ -502,8 +512,8 @@ void TopDocsReq::materialize() {
   FilterCache::Use* wholeMembershipUse = nullptr;
   bool wholeConstantRanking = false;
   bool pureCount = preparation.pureCountShape && filterWeights.empty();
-  // A count known from before does not tell how many documents have all words, and these
-  // cost more to count apart than all do while ranking.
+  // A cached count cannot give the complete count of a relaxed list.
+  // Use it when the complete count already has its own pass.
   bool wholeTopKCount = !QueryPrep::disableWholeMembershipPlanForTests
       && !(countsInRanking && wordsWeight != nullptr)
       && preparation.exactCountTopKShape
@@ -629,6 +639,7 @@ void TopDocsReq::materialize() {
   this->weight = weight;
   this->variantMembershipWeight = variantMembershipWeight;
   this->countWeight = countWeight;
+  this->splitPositionalRanking = splitPositionalRanking;
   this->rankingWeight = rankingWeight;
   this->wholeRankingWeight = wholeRankingWeight;
   this->wholeConstantRanking = wholeConstantRanking;

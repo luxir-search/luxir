@@ -1178,6 +1178,37 @@ public:
     return used;
   }
 
+  // The segment's joint length ceiling applies before opening text or
+  // positional cursors. The candidate batch then carries only viable rows.
+  int32_t keepCandidateFloors(int32_t* docs, float* scores, std::span<const float> floors,
+                              std::span<float> keptFloors) {
+    if (!joint) prepareJoint();
+    const auto& j = *joint;
+    if (!j.norms.isByDoc()) {
+      std::ranges::copy(floors, keptFloors.begin());
+      return (int32_t)floors.size();
+    }
+    const auto& upper = jointRegion(true, 0, j.codes, NO_MATCH, [&](auto byLane, auto codes) {
+      boundRows((1u << limits()) - 1, byLane, codes.size(), codes);
+    }).byNorm;
+    int32_t count = (int32_t)floors.size();
+    int32_t write = 0;
+    for (int32_t start = 0; start < count; start += BATCH) {
+      uint8_t norms[BATCH];
+      int32_t size = std::min<int32_t>(BATCH, count - start);
+      j.norms.byDocValues(docs + start, size, norms);
+      for (int32_t i = 0; i < size; ++i) {
+        int32_t at = start + i;
+        float floor = floors[(size_t)at];
+        if (upper[norms[i]] < floor) continue;
+        docs[write] = docs[at];
+        scores[write] = scores[at];
+        keptFloors[(size_t)write++] = floor;
+      }
+    }
+    return write;
+  }
+
   void candidateBatch(std::span<const int32_t> docs) {
     parentCandidates = docs;
     for (Field& field : fields) if (field.source) field.source->candidateBatch(docs);

@@ -44,6 +44,7 @@ public:
   }
 
   Query* getChild() const { return child; }
+  bool hasPositionalPrices() const noexcept override { return child->hasPositionalPrices(); }
   float getBoost() const { return boost; }
 
   std::optional<ValueEnvelope> requiredValueEnvelope(

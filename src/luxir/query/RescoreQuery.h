@@ -144,11 +144,15 @@ class RescoreQuery final : public Query {
     }
   };
 
+  static double scalarFactor(const ScalarValueResult& result, ValueType type, int32_t doc);
+  class DocumentFloors;
+
   class Scorer final : public Query::Scorer {
     Query::Scorer* child;
     BoundValueProgram* expression;
     float multiplier;
     float minCompetitiveScore = -std::numeric_limits<float>::infinity();
+    float* documentFloor;
     ScoreBounds shallowBounds;
     int32_t doc = -1;
     int32_t shallowUpTo = -1;
@@ -234,8 +238,8 @@ class RescoreQuery final : public Query {
 
   public:
     Scorer(Query::Scorer* child, BoundValueProgram* expression,
-           float multiplier, bool needsChildScore, bool pruning)
-      : child(child), expression(expression), multiplier(multiplier),
+           float multiplier, bool needsChildScore, bool pruning, float* documentFloor)
+      : child(child), expression(expression), multiplier(multiplier), documentFloor(documentFloor),
         needsChildScore(needsChildScore), pruning(pruning),
         columnWindows(pruning && expression->hasColumnWindows()) {
       expression->boundsForScore(scoreEnvironment(child->getScoreBounds(PostingsReader::END)));
@@ -290,6 +294,7 @@ class RescoreQuery final : public Query {
 
     void setMinCompetitiveScore(float minScore) override {
       minCompetitiveScore = std::max(minCompetitiveScore, minScore);
+      if (documentFloor) *documentFloor = minCompetitiveScore;
     }
 
     float getMaxScore(int32_t upTo) override {
@@ -338,6 +343,7 @@ class RescoreQuery final : public Query {
     bool needsChildScore;
     bool pruning;
     bool tallying;
+    uint32_t batchFactor;
 
     struct BulkState : BulkBuildState {
       BulkPlan childPlan;
@@ -351,6 +357,11 @@ class RescoreQuery final : public Query {
       return context;
     }
 
+    static Query::PlanContext pullChildContext(Query::PlanContext context) {
+      context.scoresAfterMembership = true;
+      return context;
+    }
+
     class Plan final : public Query::ScorerPlan {
       Query::ScorerPlan* childPlan;
       ValueProgram* program;
@@ -359,15 +370,10 @@ class RescoreQuery final : public Query {
       float multiplier;
       bool needsChildScore;
       bool pruning;
+      uint32_t batchFactor;
 
     protected:
-      Query::Scorer* buildScorer(MemPool& targetPool) override {
-        Query::Scorer* childScorer = childPlan->build(targetPool);
-        if (childScorer == nullptr) return nullptr;
-        auto* expression = bindExpression(targetPool, *program, *segment, fieldInfos);
-        return targetPool.make<Scorer>(
-            childScorer, expression, multiplier, needsChildScore, pruning);
-      }
+      Query::Scorer* buildScorer(MemPool& targetPool) override;
 
     public:
       Plan(Supplier& supplier,
@@ -375,12 +381,12 @@ class RescoreQuery final : public Query {
            const Query::ScorerShape& shape, int64_t cost,
            Query::ScorerPlan* childPlan, ValueProgram* program,
            IndexReader::Segment* segment, float multiplier,
-           bool needsChildScore, bool pruning)
+           bool needsChildScore, bool pruning, uint32_t batchFactor)
         : Query::ScorerPlan(
               planContext, shape, cost),
           childPlan(childPlan), program(program), fieldInfos(supplier.fieldInfos), segment(segment),
           multiplier(multiplier), needsChildScore(needsChildScore),
-          pruning(pruning) {}
+          pruning(pruning), batchFactor(batchFactor) {}
     };
 
   public:
@@ -390,7 +396,8 @@ class RescoreQuery final : public Query {
              bool needsChildScore, bool pruning, bool tallying)
       : pool(pool), childSupplier(childSupplier), program(program), fieldInfos(fieldInfos), segment(segment),
         multiplier(multiplier), needsChildScore(needsChildScore),
-        pruning(pruning), tallying(tallying) {}
+        pruning(pruning), tallying(tallying),
+        batchFactor(pruning && needsChildScore && multiplier > 0.0f ? factorNode(*program) : UINT32_MAX) {}
 
     int64_t cost() override { return childSupplier->cost(); }
 
@@ -403,7 +410,7 @@ class RescoreQuery final : public Query {
 
     Query::ScorerShape describeScorer(
         const Query::PlanContext& buildContext) const override {
-      Query::ScorerShape child = childSupplier->describeScorer(buildContext);
+      Query::ScorerShape child = childSupplier->describeScorer(pullChildContext(buildContext));
       return {
         .matchState = child.matchState,
         .directKind = Query::DirectScorerKind::OTHER,
@@ -419,24 +426,28 @@ class RescoreQuery final : public Query {
 
     Query::UnresolvedSupplierCause unresolvedScorerCause(
         const Query::PlanContext& buildContext) const override {
-      return childSupplier->unresolvedScorerCause(buildContext);
+      return childSupplier->unresolvedScorerCause(pullChildContext(buildContext));
     }
 
     bool fillExpansionMemo(
         const Query::PlanContext& buildContext) override {
-      return childSupplier->fillExpansionMemo(buildContext);
+      return childSupplier->fillExpansionMemo(pullChildContext(buildContext));
     }
 
     Query::ScorerPlan* resolve(
         MemPool& planPool,
         const Query::PlanContext& planContext) override {
+      auto childContext = pullChildContext(planContext);
       Query::ScorerPlan* childPlan =
-          childSupplier->resolve(planPool, planContext);
+          childSupplier->resolve(planPool, childContext);
       assert(childPlan != nullptr);
+      // Batching ahead would price matches an enclosing sparse lead never sees.
+      auto factor = batchFactor != UINT32_MAX && planContext.demand.candidates >= childSupplier->cost()
+          ? batchFactor : UINT32_MAX;
       return planPool.make<Plan>(
           *this, planContext, describeScorer(planContext),
           childPlan->cost(), childPlan, program, segment, multiplier,
-          needsChildScore, pruning);
+          needsChildScore, pruning, factor);
     }
 
     Query::PlanContext makePlanContext(
@@ -485,6 +496,9 @@ public:
   Query* getChild() const { return child; }
   ValueProgram& getProgram() const { return *program; }
   bool hasScoreFactor() const { return factorNode(*program) != UINT32_MAX; }
+  bool hasPositionalPrices() const noexcept override {
+    return childNeedsScore(NEED_SCORES) && child->hasPositionalPrices();
+  }
   bool prefersExternalFiltersForTally() const noexcept override {
     return child->getKind() == QueryKind::TYPO && hasScoreFactor();
   }

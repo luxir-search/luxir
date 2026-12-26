@@ -166,7 +166,7 @@ public:
     return isPacked() && byDoc;
   }
 
-  // True when byDocValue(doc) is the norm of every doc in the segment, 0 for
+  // True when byDocValue and byDocValues can read every doc in the segment, 0 for
   // a doc without the field: FLAT, docid-addressed PACKED, and CONSTANT
   // without a docs bitmap.
   bool isByDoc() const noexcept {
@@ -196,14 +196,18 @@ public:
     return packedValue(doc);
   }
 
-  // Bulk norms by docid for CONSTANT and docid-addressed PACKED (FLAT callers
-  // index flatBase() directly); see isByDoc for docs without the field.
+  // Bulk norms by docid for any isByDoc() layout. For CONSTANT with a docs
+  // bitmap, the inputs must all have the field.
   // Scorers decode a block of docs through this once and then read plain
   // bytes, as they do for FLAT: decoding doc by doc inside a scoring loop
   // reloads the layout fields for every doc, since the loop's byte stores may
   // alias them. Kept out of line so that each caller holds one call rather
   // than a loop per code width.
   LUXIR_NOINLINE void byDocValues(const int32_t* docIds, int32_t count, uint8_t* out) const {
+    if (mode == NormsMode::FLAT) {
+      for (int32_t i = 0; i < count; ++i) out[i] = values[docIds[i]];
+      return;
+    }
     if (mode == NormsMode::CONSTANT) {
       std::fill(out, out + count, constant);
       return;

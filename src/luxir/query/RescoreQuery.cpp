@@ -32,42 +32,67 @@ float RescoreQuery::factorCeiling(const ValueBounds& bounds) {
   return ceiling;
 }
 
-class RescoreQuery::BulkScorer final : public luxir::BulkScorer {
-  static LUXIR_INLINE double scalarFactor(const ScalarValueResult& result, ValueType type, int32_t doc) {
-    if (!result.valid) convertResult(ValueResult::missing(ValueType::DOUBLE), 1.0f, doc);
-    return type == ValueType::DOUBLE ? result.doubleValue : (double)result.intValue;
-  }
+inline LUXIR_INLINE double RescoreQuery::scalarFactor(const ScalarValueResult& result, ValueType type, int32_t doc) {
+  if (!result.valid) convertResult(ValueResult::missing(ValueType::DOUBLE), 1.0f, doc);
+  return type == ValueType::DOUBLE ? result.doubleValue : (double)result.intValue;
+}
 
+class RescoreQuery::DocumentFloors final : public ScoreFloorProvider {
+  BoundValueProgram& expression;
+  uint32_t factor;
+  const float& floor;
+  float multiplier;
+  std::span<ScalarValueResult> values;
+
+public:
+  DocumentFloors(BoundValueProgram& expression, uint32_t factor,
+                 const float& floor, float multiplier, std::span<ScalarValueResult> values)
+      : expression(expression), factor(factor), floor(floor), multiplier(multiplier), values(values) {}
+
+  bool floors(std::span<const int32_t> docs, std::span<float> out) override {
+    if (!(floor > 0.0f)) return false;
+    float unboostedFloor = Query::unscaleScoreFloor(floor, multiplier);
+    if (!(unboostedFloor > 0.0f)) return false;
+    ValueType type = expression.program.nodes[factor].type;
+    while (!docs.empty()) {
+      size_t count = std::min(docs.size(), values.size());
+      expression.evalScalarBatch(factor, docs.first(count), values.first(count));
+      for (size_t i = 0; i < count; ++i) {
+        assert(values[i].valid);
+        double value = type == ValueType::DOUBLE ? values[i].doubleValue : (double)values[i].intValue;
+        out[i] = value > 0.0 ? Query::unscaleScoreFloor(unboostedFloor, value)
+                             : std::numeric_limits<float>::infinity();
+      }
+      docs = docs.subspan(count);
+      out = out.subspan(count);
+    }
+    return true;
+  }
+};
+
+Query::Scorer* RescoreQuery::Supplier::Plan::buildScorer(MemPool& pool) {
+  BoundValueProgram* expression = nullptr;
+  float* documentFloor = nullptr;
+  auto makeFloors = [&](Query::Scorer& child) -> ScoreFloorProvider* {
+    expression = bindExpression(pool, *program, *segment, fieldInfos);
+    ScoreBounds input = child.getScoreBounds(PostingsReader::END);
+    ScoreBounds output = outputBounds(expression->boundsForScore(scoreEnvironment(input)), multiplier);
+    if (!std::isfinite(output.lo) || !std::isfinite(output.hi)
+        || factorCeiling(expression->bounds(batchFactor)) < 0.0f) return nullptr;
+    documentFloor = pool.make<float>(-std::numeric_limits<float>::infinity());
+    return pool.make<DocumentFloors>(*expression, batchFactor, *documentFloor, multiplier,
+        pool.make_span<ScalarValueResult>(BoundValueProgram::SCALAR_BLOCK_SIZE));
+  };
+  auto* child = batchFactor == UINT32_MAX ? childPlan->build(pool) : childPlan->build(pool, makeFloors);
+  if (child == nullptr) return nullptr;
+  if (expression == nullptr) expression = bindExpression(pool, *program, *segment, fieldInfos);
+  return pool.make<Scorer>(child, expression, multiplier, needsChildScore, pruning, documentFloor);
+}
+
+class RescoreQuery::BulkScorer final : public luxir::BulkScorer {
   static LUXIR_INLINE float scale(float score, double factor, float multiplier) {
     return (float)((double)score * factor) * multiplier;
   }
-
-  class DocumentFloors final : public ScoreFloorProvider {
-    BulkScorer& scorer;
-
-  public:
-    explicit DocumentFloors(BulkScorer& scorer) : scorer(scorer) {}
-
-    bool floors(std::span<const int32_t> docs, std::span<float> out) override {
-      if (!(scorer.unboostedFloor > 0.0f)) return false;
-      auto& expression = *scorer.expression;
-      ValueType type = expression.program.nodes[scorer.factor].type;
-      while (!docs.empty()) {
-        size_t count = std::min(docs.size(), scorer.factors.size());
-        auto values = scorer.factors.first(count);
-        expression.evalScalarBatch(scorer.factor, docs.first(count), values);
-        for (size_t i = 0; i < count; i++) {
-          double value = scalarFactor(values[i], type, docs[i]);
-          float upper = (float)((double)scorer.segmentMaxScore * value);
-          out[i] = upper < scorer.unboostedFloor ? std::numeric_limits<float>::infinity()
-                                               : Query::unscaleScoreFloor(scorer.unboostedFloor, value);
-        }
-        docs = docs.subspan(count);
-        out = out.subspan(count);
-      }
-      return true;
-    }
-  };
 
   luxir::BulkScorer* child;
   BoundValueProgram* expression;
@@ -78,7 +103,6 @@ class RescoreQuery::BulkScorer final : public luxir::BulkScorer {
   std::span<ScalarValueResult> factors;
   float previousFloor = std::numeric_limits<float>::lowest();
   float translatedFloor = std::numeric_limits<float>::lowest();
-  float unboostedFloor = 0.0f;
   Query::Scorer* boundsScorer;
   float segmentMaxScore;
   int32_t maxDoc;
@@ -224,9 +248,8 @@ class RescoreQuery::BulkScorer final : public luxir::BulkScorer {
     if (floor != previousFloor) {
       previousFloor = floor;
       translatedFloor = std::numeric_limits<float>::lowest();
-      unboostedFloor = 0.0f;
       if (ceiling > 0.0f && floor > 0.0f) {
-        unboostedFloor = Query::unscaleScoreFloor(floor, multiplier);
+        float unboostedFloor = Query::unscaleScoreFloor(floor, multiplier);
         translatedFloor = Query::unscaleScoreFloor(unboostedFloor, constant.value_or(ceiling));
       }
     }
@@ -259,7 +282,8 @@ public:
   }
 
   void tryDocumentFloors(MemPool& pool) {
-    child->attachScoreFloors(pool.make<DocumentFloors>(*this));
+    child->attachScoreFloors(pool.make<DocumentFloors>(
+        *expression, factor, previousFloor, multiplier, factors));
   }
 
   int32_t scoreNextWindow(ScoreWindow& out, DocSet* filter, int32_t min,

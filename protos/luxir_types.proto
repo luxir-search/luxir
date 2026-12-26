@@ -1847,6 +1847,7 @@ message DocList {
   // What `found` counts of the documents that have all words of the query. Set
   // with `found` if others may lack some, and never more. Both are lower bounds
   // with `found_gte`. This is never an estimate: with `found_estimated` it is exact.
+  // Omitted if a bounded tally stops before it finds a document with all words.
   optional sint64 found_complete = 10;
   GroupTable groups = 7; // Collapse only: complete metadata aligned with this batch's rows.
 

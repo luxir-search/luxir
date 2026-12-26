@@ -98,6 +98,7 @@ public:
     bool allowPruning;
     // Score-ranked hits with a count, without grouping or child domains.
     bool exactCountTopKShape;
+    bool splitPositionalRanking;
     // The request is eligible for bounded root top-K counting.
     bool boundedCount;
     // The request can answer a count from whole membership.
@@ -192,6 +193,7 @@ public:
   Query::Weight* variantMembershipWeight = nullptr;
   Query::Weight* countWeight = nullptr;
   Query::Weight* rankingWeight = nullptr;
+  bool splitPositionalRanking = false;
   Query::Weight* wholeRankingWeight = nullptr;
   bool wholeConstantRanking = false;
   bool forcedExactCountTopKComposition = false;
@@ -947,7 +949,10 @@ public:
       auto& list = static_cast<const TopDocsReq&>(op);
       if (!front || !list.reportCount) return {};
       auto* data = front->getData();
-      return data == nullptr ? 0 : list.countsDocuments() ? data->counted : data->found();
+      if (data == nullptr) return 0;
+      int64_t count = list.countsDocuments() ? data->counted : data->found();
+      if (count == 0 && data->tallyIncomplete) return {};
+      return count;
     }
 
     static Query::ScorerPlan* resolvePullScorer(
@@ -1213,8 +1218,7 @@ public:
     }
 
     // Ranks and counts in one pass, with a bulk scorer that counts what it passes over.
-    // Returns how many of those that it counted have all words.
-    int64_t collectTallied(MemPool& pool, int32_t segnum, Query::ScorerSupplier& supplier, DocSet* filter,
+    MatchTally collectTallied(MemPool& pool, int32_t segnum, Query::ScorerSupplier& supplier, DocSet* filter,
                         DocSetBuilder* domain, TopDocsCollector& collector, int32_t maxDoc) {
       auto& op = thisOp();
       BulkScorer* bulk = supplier.buildBulk(pool, supplier.planBulk(Query::ScorerSupplier::BulkUse::SCORED_WINDOWS, {}));
@@ -1228,7 +1232,7 @@ public:
       // Without a count, those that were collected tell whether there are few.
       if (tally.enough >= 0) collector.hitCount = before + tally.matches;
       collector.countIncomplete |= !tally.counts();
-      return tally.complete;
+      return tally;
     }
 
     // This segment's matches added to the request's bounded total with the
@@ -1378,14 +1382,24 @@ public:
     void countThenRankWithoutRescoring(
         MemPool& pool, int32_t segnum,
         Query::ScorerSupplier& countSupplier, const Query::ScorerSupplier::BulkPlan& countPlan,
-        DocSet* collectorFilter, auto& collector, int32_t maxDoc) {
+        DocSet* collectorFilter, auto& collector, int32_t maxDoc, DocSetBuilder* builder = nullptr) {
       int64_t count = QueryPrep::countSegment(
-          pool, countSupplier, countPlan, collectorFilter, maxDoc);
+          pool, countSupplier, countPlan, collectorFilter, maxDoc, builder);
       auto* rankingSupplier = thisOp().rankingWeight->scorerSupplier(
           pool, thisOp().planning.topReader.segments()[segnum]);
       collectKnownCountTopK(
           pool, segnum, count, rankingSupplier, collectorFilter,
           collector, maxDoc, true);
+    }
+
+    void collectWithSeparateMembership(
+        MemPool& pool, IndexReader::Segment& segment, DocSet* filter,
+        DocSetBuilder* builder, auto& collector) {
+      auto* count = thisOp().countWeight->scorerSupplier(pool, segment);
+      if (count == nullptr) return;
+      countThenRankWithoutRescoring(pool, segment.ord, *count,
+          count->planBulk(Query::ExecutionUse::COUNT_WINDOWS, {}), filter,
+          collector, segment.maxDoc(), builder);
     }
 
     bool composeVariableScoreExactCountTopK(
@@ -2098,7 +2112,9 @@ public:
       const auto& op = static_cast<const TopDocsReq&>(this->op);
       return !op.sortPlan.useFieldSort
           && !op.requirements.needExactDomain && op.domainVariants.empty()
-          && op.weight && !op.weight->isConstantScoring() && (op.weight->allowsPruning() || op.tallies)
+          && op.weight && !op.weight->isConstantScoring()
+          && (op.weight->allowsPruning() || op.tallies
+              || (op.splitPositionalRanking && !requiresWholeIndexPrepare))
           && (!op.rankingWeight || op.rankingWeight->allowsPruning())
           && (!op.wholeRankingWeight || op.wholeRankingWeight->allowsPruning())
           && (!op.collapse || (!op.requirements.needsCount() && !disableCollapsePruningForTests));
@@ -2258,6 +2274,7 @@ public:
           if (memberReplay) memberReplay->domains[(size_t)segnum] = domainHandle;
         }
         std::optional<int64_t> complete;  // documents with all words, as soon as something has counted them
+        bool completeTallyIncomplete = false;
         if (collectsFront) complete = collectFront(poolGuard.pool(), segnum, domain, FrontPass::ROWS);
 
         std::optional<DocSetBuilder> builder;
@@ -2592,10 +2609,15 @@ public:
                   poolGuard.pool(), segnum, count, supplier, collectorFilter,
                   *scoreCollector, seg.maxDoc(),
                   op.weight->allowsPruning());
+            } else if (!Collapsed && op.splitPositionalRanking && !requiresWholeIndexPrepare) {
+              assert(!captureSharedRaw && !data->useFieldSort);
+              collectWithSeparateMembership(poolGuard.pool(), seg, collectorFilter, builderPtr, *scoreCollector);
             } else if (op.tallies && !captureSharedRaw) {
               if constexpr (!Collapsed) {
-                complete = collectTallied(poolGuard.pool(), segnum, *supplier, collectorFilter, builderPtr,
-                                          *scoreCollector, seg.maxDoc());
+                auto tally = collectTallied(poolGuard.pool(), segnum, *supplier, collectorFilter, builderPtr,
+                                            *scoreCollector, seg.maxDoc());
+                complete = tally.complete;
+                completeTallyIncomplete = tally.enough >= 0 && !tally.counts();
               }
             } else if (data->useFieldSort) {
               (void)checkedRankingBound(nullptr);
@@ -2977,6 +2999,7 @@ public:
                       : ExactCountTopKRoute::CONSTANT_FIRST_K;
               if (!Collapsed && builderPtr == nullptr
                   && scoreCollector->topCount > 0
+                  && !op.splitPositionalRanking
                   && op.countWeight != nullptr && op.rankingWeight != nullptr) {
                 bool forced = op.forcedExactCountTopKComposition;
                 bool proved = !op.provedDensitySegments.empty()
@@ -3199,6 +3222,7 @@ public:
             }
             std::unique_ptr<ListFront> counts(front->obtain());
             counts->counted += *complete;
+            counts->tallyIncomplete |= completeTallyIncomplete;
             front->release(counts.release());
           }
           if (recordCount) {

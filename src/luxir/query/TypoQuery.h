@@ -80,6 +80,7 @@ public:
   const TypedWords& getTyped() const { return typed; }
   const TypedLayout* getLayout() const { return layout; }
   const TypedProximity* getProximity() const { return proximity; }
+  bool hasPositionalPrices() const noexcept override { return proximity != nullptr; }
   static void requireProximityPositions(IndexReader& reader, std::string_view name);
   static void noteProximity(FieldResolver& resolver, IndexReader& reader, const TypedWords& words,
                             const TypedProximity& proximity);

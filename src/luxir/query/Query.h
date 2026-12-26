@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <cstdint>
 #include <cmath>
 #include <limits>
@@ -436,6 +437,9 @@ public:
   // into a surrounding Boolean would hide that tally from the list.
   virtual bool prefersExternalFiltersForTally() const noexcept { return false; }
 
+  // Positional prices are substantially dearer than membership.
+  virtual bool hasPositionalPrices() const noexcept { return false; }
+
   // For what a user typed, who has not asked for warnings.
   void planQuietly() { quiet = true; }
 
@@ -718,6 +722,8 @@ public:
     bool disableClauseFloorForwardingForTests = false;
     bool disableMandNotTwoPhaseForTests = false;
     bool disableFilteredUnionWandForTests = false;
+    // A parent that consumes membership before testing a score bound.
+    bool scoresAfterMembership = false;
 
     bool operator==(const PlanContext&) const = default;
 
@@ -751,8 +757,7 @@ public:
     // Receiving a floor on this scorer's own score saves work, and a floor
     // that skips nothing has negligible cost. False is always conservative.
     bool competitiveFloorPays = false;
-    // This exact scorer has independent price cursors and can price a batch
-    // after its membership cursor has visited the same documents.
+    // Both candidate-pricing calls can score verified matches behind docId().
     bool scoresVisitedCandidates = false;
 
     bool hasUnknown() const noexcept {
@@ -2578,6 +2583,14 @@ public:
       return advanceWindow(min, max);
     }
 
+    // Apply a required clause with an inclusive floor for its own score
+    // at each candidate. Scorers without early pricing bounds may ignore
+    // the floors. The caller still checks its combined score.
+    virtual int32_t applyToCandidatesWithFloors(int32_t* docs, float* scores,
+                                               std::span<const float> floors) {
+      return applyToCandidates(docs, scores, (int32_t)floors.size(), true);
+    }
+
     // NOTE: no virtual destructor, so subclasses should be made trivially destructible
   };
 
@@ -2651,6 +2664,9 @@ public:
   /// most once and before the segment pool is rewound.
   // NOTE: no virtual destructor; plans are pool-owned and never deleted
   // through this type.
+  // A parent can offer floors for this scorer at construction. The factory
+  // may inspect the unwrapped scorer's bounds and decline the offer.
+  using ScoreFloorFactory = std::function_ref<ScoreFloorProvider*(Scorer&)>;
   class ScorerPlan {
     PlanContext planContext;
     ScorerShape recordedShape;
@@ -2673,6 +2689,9 @@ public:
     }
 
     virtual Scorer* buildScorer(MemPool& targetPool) = 0;
+    virtual Scorer* buildScorer(MemPool& targetPool, ScoreFloorFactory*) {
+      return buildScorer(targetPool);
+    }
     virtual Scorer* buildIndependentScorer(MemPool& targetPool) {
       unused(targetPool);
       return nullptr;
@@ -2721,6 +2740,11 @@ public:
     Scorer* build(MemPool& targetPool) {
       consume();
       return buildScorer(targetPool);
+    }
+
+    Scorer* build(MemPool& targetPool, ScoreFloorFactory factory) {
+      consume();
+      return buildScorer(targetPool, &factory);
     }
 
     Scorer* buildIndependent(MemPool& targetPool) {

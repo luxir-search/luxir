@@ -45,6 +45,7 @@
 
 #include "luxir/query/QueryBuilder.h"
 #include "luxir/query/QueryShape.h"
+#include "luxir/query/TypoQuery.h"
 #include "luxir/query/ExistsQuery.h"
 #include "luxir/query/KnnQuery.h"
 #include "luxir/schema/ValCoerce.h"
@@ -2894,6 +2895,12 @@ public:
     // holds the competitive threshold at lowest until countLimit hits.
     bool boundedCount = exactCountTopKShape
         && placement == TopDocsPlacement::ROOT_OP && requirements.isBounded();
+    bool splitPositionalRanking = requirements.needRankedDocs
+        && (requirements.countLimit < 0 || requirements.needExactDomain)
+        && collapse == nullptr && diversify == nullptr && !parsedSorts.useFieldSort
+        && !topDocsReq.min_score && !estimateCount && !routedFilters
+        && !TypoQuery::exhaustiveProximityForTests
+        && topCount < maxDoc && query->hasPositionalPrices();
     // Competitive-score pruning requires a score-ranked heap. Sub-ops permit
     // pruning because a separate exhaustive windowed pass produces their
     // complete match domain and exact count before the ranking pass. Match-all
@@ -2927,6 +2934,7 @@ public:
             .routedFilters = routedFilters,
             .allowPruning = allowPruning,
             .exactCountTopKShape = exactCountTopKShape,
+            .splitPositionalRanking = splitPositionalRanking,
             .boundedCount = boundedCount,
             .pureCountShape = pureCountShape,
             .estimateCount = estimateCount,

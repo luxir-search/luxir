@@ -80,6 +80,24 @@ inline float competitiveScoreThresholdBisection(uint32_t lo, uint32_t hi,
   return floatFromOrderedBits(hi);
 }
 
+// Invert one rounded binary32 addition. Inverting the adds in reverse
+// order gives the same competitive boundary as the original score sum.
+inline float subtractScoreFloor(float floor, float contribution) {
+  constexpr float inf = std::numeric_limits<float>::infinity();
+  if (contribution == 0.0f) return floor;
+  if (!std::isfinite(contribution) || !std::isfinite(floor)) return -inf;
+  float lower = floor == 0.0f ? -std::numeric_limits<float>::denorm_min()
+      : floatFromOrderedBits(orderedFloatBits(floor) - 1);
+  if (lower == -inf) return -inf;
+  double boundary = ((double)floor + lower) * 0.5;
+  auto reaches = [=](float score) { return score + contribution >= floor; };
+  float candidate = (float)(boundary - contribution);
+  auto bits = orderedFloatBits(candidate);
+  if (!reaches(candidate)) return floatFromOrderedBits(bits + 1);
+  if (candidate == -inf || !reaches(floatFromOrderedBits(bits - 1))) return candidate;
+  return competitiveScoreThresholdBisection(orderedFloatBits(-inf), bits - 1, reaches);
+}
+
 inline float competitiveScoreThresholdReference(float minCompetitiveScore,
                                                 double scoreBoundFactor, double bound) {
   auto canReach = [&](float score) {

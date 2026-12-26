@@ -1979,77 +1979,160 @@ class BooleanQuery::CandidateConjunctionScorer final : public Query::Scorer {
   static constexpr size_t CAPACITY = DocsEnumMeta::L1_DOCS;
   static constexpr int32_t END = PostingsReader::END;
   ConjunctionScorer& body;
-  std::span<Query::Scorer*> after;
   std::span<Query::Scorer*> before;
+  std::span<Query::Scorer*> after;
   Query::Scorer& deferred;
+  ScoreBounds bounds;
+  float deferredMax;
   std::span<int32_t> docs;
   std::span<int32_t> pricedDocs;
   std::span<float> prices;
   std::span<float> trailing;
-  size_t at = 0, size = 0;
+  std::span<float> floors;
+  size_t wanted = 1;
+  size_t at = 0, size = 0, priced = 0;
+  ScoreFloorProvider* parentFloors;
+  bool competitive = false;
   int32_t current = -1;
-  float floor = 0.0f;
-  double othersMax = 0.0;
+  float floor = std::numeric_limits<float>::lowest();
+
+  float totalPrice(float score, size_t original) const {
+    for (float part : trailing.subspan(original * after.size(), after.size())) score += part;
+    return score;
+  }
+
+  void pricePending() {
+    // The consumer may have jumped inside an unpriced run. Price only as
+    // many of its remaining matches as the consumer is now taking.
+    priced = std::min(size, at + wanted);
+    deferred.applyToCandidates(docs.data() + at, prices.data() + at, (int32_t)(priced - at), false);
+    for (size_t i = at; i < priced; ++i) prices[i] = totalPrice(prices[i], i);
+  }
+
+  static float deferredFloor(float minimum, float prefix, std::span<const float> suffix) {
+    for (size_t i = suffix.size(); i > 0; --i) minimum = subtractScoreFloor(minimum, suffix[i - 1]);
+    return subtractScoreFloor(minimum, prefix);
+  }
+
+  size_t translateFloors() {
+    size_t write = 0;
+    for (size_t i = 0; i < size; ++i) {
+      float minimum = floors[i];
+      if (minimum > bounds.hi) continue;
+      auto suffix = trailing.subspan(i * after.size(), after.size());
+      minimum = deferredFloor(minimum, prices[i], suffix);
+      if (minimum > deferredMax) continue;
+      pricedDocs[write] = docs[i];
+      prices[write] = prices[i];
+      floors[write++] = minimum;
+    }
+    return write;
+  }
 
   void refill(int32_t target) {
-    size = at = 0;
+    size = at = priced = 0;
+    const bool local = floor > 0.0f;
     ReadRequestPoll poll;
+    size_t checked = 0;
     for (int32_t doc = body.advance(target); doc != END;) {
       poll();
-      docs[size] = pricedDocs[size] = doc;
       float score = 0.0f;
       for (auto* scorer : before) score += scorer->score();
-      prices[size] = score;
-      for (size_t i = 0; i < after.size(); ++i) trailing[size * after.size() + i] = after[i]->score();
-      if (++size == CAPACITY) break;
+      auto suffix = trailing.subspan(size * after.size(), after.size());
+      for (size_t i = 0; i < after.size(); ++i) suffix[i] = after[i]->score();
+      float minimum = local ? deferredFloor(floor, score, suffix) : floor;
+      if (!local || minimum <= deferredMax) {
+        docs[size] = doc;
+        prices[size] = score;
+        if (local) {
+          pricedDocs[size] = doc;
+          floors[size] = minimum;
+        }
+        ++size;
+      }
+      if (++checked == wanted) break;
       doc = body.next();
     }
     if (size == 0) return;
-    auto kept = (size_t)deferred.applyToCandidates(pricedDocs.data(), prices.data(), (int32_t)size, true);
+    assert(docs[size - 1] <= deferred.docId());
+    size_t toPrice = size;
+    if (!local) {
+      if (!parentFloors || !parentFloors->floors(docs.first(size), floors.first(size))) return;
+      startCompetitive();
+      toPrice = translateFloors();
+    }
+    size_t kept = toPrice == 0 ? 0 : (size_t)deferred.applyToCandidatesWithFloors(
+        pricedDocs.data(), prices.data(), floors.first(toPrice));
     size_t original = 0;
+    size_t write = 0;
     for (size_t i = 0; i < kept; ++i) {
       while (docs[original] != pricedDocs[i]) ++original;
-      for (size_t j = 0; j < after.size(); ++j) prices[i] += trailing[original * after.size() + j];
-      docs[i] = pricedDocs[i];
+      float score = totalPrice(prices[i], original);
+      if (score < floor) continue;
+      docs[write] = pricedDocs[i];
+      prices[write++] = score;
     }
-    size = kept;
+    size = priced = write;
+  }
+
+  void startCompetitive() {
+    competitive = true;
+    wanted = CAPACITY;
   }
 
 public:
-  // Wide conjunctions benefit more from their scored-window bounds than
-  // speculative pricing over many successive candidate batches.
-  static bool admits(int64_t leadCost) { return leadCost <= 8 * (int64_t)CAPACITY; }
-
-  CandidateConjunctionScorer(MemPool& pool, ConjunctionScorer& body,
-      std::span<Query::Scorer*> scoring, size_t index)
-      : body(body), after(scoring.subspan(index + 1)), before(scoring.first(index)), deferred(*scoring[index]),
-        docs(pool.make_span<int32_t>(CAPACITY)), pricedDocs(pool.make_span<int32_t>(CAPACITY)),
-        prices(pool.make_span<float>(CAPACITY)), trailing(pool.make_span<float>(CAPACITY * after.size())) {
-    for (size_t i = 0; i < scoring.size(); ++i) {
-      if (i != index) othersMax += std::max(0.0f, scoring[i]->getMaxScoreForSetup(END));
-    }
+  // Without a collector floor a wide drive would price every candidate,
+  // even when the native exact-count composition can rank separately.
+  static bool admits(bool competitive, int64_t leadCost) {
+    return competitive || leadCost <= 8 * (int64_t)CAPACITY;
   }
 
+  CandidateConjunctionScorer(MemPool& pool, ConjunctionScorer& body,
+      std::span<Query::Scorer*> scoring, size_t index, ScoreFloorProvider* parentFloors)
+      : body(body), before(scoring.first(index)), after(scoring.subspan(index + 1)), deferred(*scoring[index]),
+        bounds(body.getScoreBounds(END)), deferredMax(deferred.getMaxScoreForSetup(END)), docs(pool.make_span<int32_t>(CAPACITY)),
+        pricedDocs(pool.make_span<int32_t>(CAPACITY)), prices(pool.make_span<float>(CAPACITY)),
+        trailing(pool.make_span<float>(CAPACITY * after.size())), floors(pool.make_span<float>(CAPACITY)),
+        parentFloors(parentFloors) {}
+
   int32_t docId() override { return current; }
-  int32_t next() override { return current == END ? END : advance(current + 1); }
+  int32_t next() override {
+    // Sequential collectors open with next(). Candidate probes open with
+    // advance() and keep their initial run of one.
+    if (current < 0 && !competitive) wanted = Postings::DOCS_BLOCK_SIZE;
+    return current == END ? END : advance(current + 1);
+  }
   int32_t advance(int32_t target) override {
     if (current >= target) return current;
     at = (size_t)(screaming::gallopLowerBound(docs.data() + at, docs.data() + size, target) - docs.data());
+    if (!competitive) {
+      if (target > current + 1) wanted = 1;
+      else if (at == size && priced == size && size != 0) wanted = std::min(wanted * 2, CAPACITY);
+    }
     while (at == size) {
       if (body.docId() == END) return current = END;
       refill(std::max(target, body.docId() + 1));
     }
     return current = docs[at];
   }
-  float score() override { return prices[at]; }
+  float score() override {
+    if (at >= priced) pricePending();
+    return prices[at];
+  }
+
+  // The body may already be ahead of the buffered documents.
+  ScoreBounds getScoreBounds(int32_t) override { return bounds; }
+  ScoreBounds refineScoreBounds(int32_t) override { return bounds; }
+  float getMaxScore(int32_t) override { return bounds.hi; }
+  float refineMaxScore(int32_t) override { return bounds.hi; }
+  float getMaxScoreForSetup(int32_t) override { return bounds.hi; }
 
   void setMinCompetitiveScore(float minScore) override {
+    assert(parentFloors == nullptr);
     if (minScore <= floor) return;
     floor = minScore;
+    if (minScore > 0.0f) startCompetitive();
     body.setMinCompetitiveScore(minScore);
-    if (before.empty() && after.empty()) return;  // the body forwarded the exact floor
-    const float child = clauseFloor(floor, othersMax, before.size() + after.size() + 1);
-    if (child > 0.0f) deferred.setMinCompetitiveScore(child);
   }
 };
 
@@ -8667,7 +8750,8 @@ class BooleanQuery::Weight final : public Query::Weight {
   // two-phase clauses itself, so it is not two-phase to its parent.
   static Query::Scorer* composeRequired(
       MemPool& targetPool, const Required& req, bool allowsPruning,
-      bool enableTwoPhase, bool& twoPhase) {
+      bool enableTwoPhase, bool& twoPhase, bool scoresAfterMembership = false,
+      Query::ScoreFloorFactory* floorFactory = nullptr) {
     if (req.all.size() == 1 && req.scoring.size() == 1) {
       twoPhase = req.twoPhase[0] != 0;
       return req.all[0];
@@ -8676,8 +8760,12 @@ class BooleanQuery::Weight final : public Query::Weight {
     auto* body = targetPool.make<BooleanQuery::ConjunctionScorer>(
         targetPool, req.all, req.costs, req.twoPhase, req.scoring,
         allowsPruning, enableTwoPhase);
-    if (req.deferred == SIZE_MAX || !CandidateConjunctionScorer::admits(req.cost)) return body;
-    return targetPool.make<CandidateConjunctionScorer>(targetPool, *body, req.scoring, req.deferred);
+    if (req.deferred == SIZE_MAX) return body;
+    auto* floors = floorFactory ? (*floorFactory)(*body) : nullptr;
+    if (!CandidateConjunctionScorer::admits(floors || (allowsPruning && !scoresAfterMembership), req.cost)) {
+      return body;
+    }
+    return targetPool.make<CandidateConjunctionScorer>(targetPool, *body, req.scoring, req.deferred, floors);
   }
 
   // What a nested conjunction emits, which places it: the conjunction yield
@@ -8842,10 +8930,18 @@ class BooleanQuery::Weight final : public Query::Weight {
       bool externallyDriven,
       bool allowsPruning,
       ScorePolicy scorePolicy,
-      const Query::PlanContext& planContext) {
+      const Query::PlanContext& planContext,
+      Query::ScoreFloorFactory* floorFactory) {
     bool enableTwoPhase = !planContext.disableBooleanTwoPhaseForTests;
     Required req = assembleRequired(targetPool, requiredPlans, requiredLeadCost);
     if (req.unsatisfiable) return nullptr;
+    if (optionalSourceCount != 0 || prohibitedSourceCount != 0 || scorePolicy.kind != ScorePolicy::SUM) {
+      floorFactory = nullptr;
+    }
+    if (req.deferred != SIZE_MAX && planContext.scoresAfterMembership && floorFactory == nullptr
+        && !CandidateConjunctionScorer::admits(false, req.cost)) {
+      req.deferred = SIZE_MAX;
+    }
     bool hasRequired = !req.all.empty();
     bool optionalsConstrain = neededOptionals(minShouldMatch, hasRequired) >= 1;
 
@@ -8983,7 +9079,8 @@ class BooleanQuery::Weight final : public Query::Weight {
       // docs.  A rank-only group is simply absent.
       if (optionalsConstrain && optionalSourceCount != 0) return nullptr;
       bool twoPhase;
-      boolScorer = composeRequired(targetPool, req, allowsPruning, enableTwoPhase, twoPhase);
+      boolScorer = composeRequired(
+          targetPool, req, allowsPruning, enableTwoPhase, twoPhase, planContext.scoresAfterMembership, floorFactory);
     } else if (!optionalsConstrain) {
       // min_match unset with required/filter clauses: optionals rank
       // coincident matches but never decide them.
@@ -9516,6 +9613,10 @@ class BooleanQuery::Weight final : public Query::Weight {
 
     protected:
       Query::Scorer* buildScorer(MemPool& targetPool) override {
+        return buildScorer(targetPool, nullptr);
+      }
+
+      Query::Scorer* buildScorer(MemPool& targetPool, Query::ScoreFloorFactory* floorFactory) override {
         if (requiredUnsatisfiable) return nullptr;
         for (const PullChildPlan& child : prohibited) {
           QueryPrep::recordProhibitedCacheRoute(
@@ -9531,7 +9632,7 @@ class BooleanQuery::Weight final : public Query::Weight {
             supplier.needsScores,
             demand().candidates
                 != std::numeric_limits<int64_t>::max(),
-            supplier.allowsPruning, supplier.scorePolicy, context());
+            supplier.allowsPruning, supplier.scorePolicy, context(), floorFactory);
       }
 
     public:
@@ -11543,7 +11644,10 @@ class BooleanQuery::Weight final : public Query::Weight {
           // a candidate-priced child for any scores. The scored-window lead
           // drive would price before the remaining required clauses match.
           if (needsScores && use == BulkUse::SCORED_WINDOWS &&
-              CandidateConjunctionScorer::admits(planning.plan.leadCost) &&
+              CandidateConjunctionScorer::admits(
+                  allowsPruning && !bulkContext.requireCanonicalWindowScores &&
+                      !bulkContext.expectedConsumption.drains,
+                  planning.plan.leadCost) &&
               std::ranges::any_of(planning.plan.entries, [](const auto& e) { return e.scoring && e.shape.scoresVisitedCandidates; }) &&
               std::ranges::count_if(planning.plan.entries, &PlannedEntry::scoring) <= 2) {
             // Two addends also preserve the native window's score bits when

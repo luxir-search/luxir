@@ -62,6 +62,7 @@ private:
 public:
   const std::unique_ptr<MergeableCollector> hits;
   int64_t counted = 0;  // these documents, in all segments of a list of documents
+  bool tallyIncomplete = false;
 
   explicit ListFront(MergeableCollector* hits) : hits(hits) {}
 
@@ -77,6 +78,7 @@ public:
     if (MergeableCollector::merge(a->hits.get(), b->hits.get()) == b->hits.get()) std::swap(a, b);
     if (b->line) a->addGuarded(b->line->score, b->line->doc);
     a->counted += b->counted;
+    a->tallyIncomplete |= b->tallyIncomplete;
     return a;
   }
 

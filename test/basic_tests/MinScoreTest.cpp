@@ -139,6 +139,9 @@ TEST(MinScoreFloorTest, firstChildThatReachesTheFloor) {
   }
   EXPECT_EQ(-5.0f, MinScoreQuery::childFloor(-inf, -5.0f, 2.0f, true));
   EXPECT_EQ(Query::unscaleScoreFloor(inf, 2.0), MinScoreQuery::childFloor(inf, -5.0f, 2.0f, true));
+  for (double invalid : {-1.0, 0.0, std::numeric_limits<double>::quiet_NaN()}) {
+    EXPECT_EQ(-inf, Query::unscaleScoreFloor(1.0f, invalid));
+  }
 }
 
 TEST_F(MinScoreTest, topDocsExcludesHitsCountsAndFacets) {

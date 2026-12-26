@@ -661,7 +661,8 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
     Prices::Limits gathered = limits;
     bool tryFloors = false;
     if constexpr (positional) {
-      tryFloors = scoreFloors.provider != nullptr && from >= scoreFloors.retry;
+      tryFloors = scoreFloors.provider != nullptr && from >= scoreFloors.retry
+          && !TypoQuery::exhaustiveProximityForTests;
     }
     auto score = [&] {
       bool usedFloors = false;
@@ -786,34 +787,70 @@ public:
     return fillBlock(docs, scores, count, from, std::min(upTo, maxDoc), false);
   }
 
+  template<bool DocFloors>
+  int32_t applyPositionalCandidates(int32_t* docs, float* scores, int32_t size, bool required,
+                                    std::span<const float> floors = {}) requires(positional) {
+    if (size == 0) return 0;
+    if (Signal::observed()) {
+      bool bounded = DocFloors;
+      Signal::emit("positionalCandidateBatch", &size, &bounded);
+    }
+    int32_t past = docs[size - 1] + 1;
+    bool useJoint = DocFloors && prices->hasJoint();
+    auto scratch = prices->candidatePriceBuffer((size_t)size * (useJoint ? 2 : 1));
+    auto found = scratch.first((size_t)size);
+    if constexpr (DocFloors) {
+      if (useJoint) {
+        auto compacted = scratch.last((size_t)size);
+        size = prices->keepCandidateFloors(docs, scores, floors, compacted);
+        floors = compacted.first((size_t)size);
+        if (size == 0) {
+          unvisited = std::max(unvisited, past);
+          return 0;
+        }
+      }
+    }
+    const float coarse = required ? floor : NO_MATCH;
+    {
+      prices->candidateBatch({docs, (size_t)size});
+      auto endBatch = scope_guard([&] { prices->candidateBatch({}); });
+      for (int32_t i = 0; i < size; i += Prices::BATCH) {
+        int32_t n = std::min(size - i, Prices::BATCH);
+        const float* local = nullptr;
+        if constexpr (DocFloors) local = floors.data() + i;
+        prices->template score<DocFloors>(docs + i, n, found.data() + i, highest, coarse, nullptr,
+                                          false, nullptr, local);
+      }
+    }
+    int32_t kept = 0;
+    for (int32_t i = 0; i < size; ++i) {
+      float score = found[(size_t)i];
+      if constexpr (DocFloors) if (score < floors[(size_t)i]) continue;
+      if (score == NO_MATCH) continue;
+      scores[i] += score;
+      if (required) {
+        docs[kept] = docs[i];
+        scores[kept++] = scores[i];
+      }
+    }
+    unvisited = std::max(unvisited, past);
+    return required ? kept : size;
+  }
+
+  int32_t applyToCandidatesWithFloors(int32_t* docs, float* scores, std::span<const float> floors) override {
+    if constexpr (positional) {
+      if (!TypoQuery::exhaustiveProximityForTests) {
+        return applyPositionalCandidates<true>(docs, scores, (int32_t)floors.size(), true, floors);
+      }
+    }
+    return applyToCandidates(docs, scores, (int32_t)floors.size(), true);
+  }
+
   // The scores tell which candidates match, so no window is read for them.
   LUXIR_NO_STACK_PROTECTOR
   int32_t applyToCandidates(int32_t* docs, float* scores, int32_t size, bool required) override {
     if (prices == nullptr) return Query::Scorer::applyToCandidates(docs, scores, size, required);
-    if constexpr (positional) {
-      if (size == 0) return 0;
-      Signal::emit("positionalCandidateBatch", &size);
-      auto found = prices->candidatePriceBuffer((size_t)size);
-      {
-        prices->candidateBatch({docs, (size_t)size});
-        auto endBatch = scope_guard([&] { prices->candidateBatch({}); });
-        for (int32_t i = 0; i < size; i += Prices::BATCH) {
-          int32_t n = std::min(size - i, Prices::BATCH);
-          prices->score(docs + i, n, found.data() + i, highest, required ? floor : NO_MATCH);
-        }
-      }
-      int32_t kept = 0;
-      for (int32_t i = 0; i < size; ++i) {
-        if (found[(size_t)i] == NO_MATCH) continue;
-        scores[i] += found[(size_t)i];
-        if (required) {
-          docs[kept] = docs[i];
-          scores[kept++] = scores[i];
-        }
-      }
-      unvisited = std::max(unvisited, docs[size - 1] + 1);
-      return required ? kept : size;
-    }
+    if constexpr (positional) return applyPositionalCandidates<false>(docs, scores, size, required);
     float found[Prices::BATCH];
     int32_t kept = 0;
     for (int32_t i = 0; i < size; i += Prices::BATCH) {
@@ -1000,6 +1037,7 @@ public:
       .directDocSet = Query::DirectDocSetAccess::UNSUPPORTED,
       .competitiveFloorPays = weight.needsScores(),
       .scoresVisitedCandidates = !TypoQuery::disableCandidateConjunctionsForTests
+          && !TypoQuery::exhaustiveProximityForTests
           && weight.benefitsFromCandidatePrices(segment),
     };
   }

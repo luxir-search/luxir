@@ -1214,6 +1214,11 @@ public:
     return std::ranges::all_of(mandatory, required) && std::ranges::all_of(filter, required);
   }
 
+  bool hasPositionalPrices() const noexcept override {
+    auto positional = [](const Query* child) { return child->hasPositionalPrices(); };
+    return std::ranges::any_of(mandatory, positional) || std::ranges::any_of(optional, positional);
+  }
+
   bool shapeExactDomainIdentity() const {
     return mandatory.empty() && filter.empty() && prohibited.empty() && optional.size() == 1
         && minShouldMatch <= 1 && luxir::exactDomainIdentity(*optional.front());

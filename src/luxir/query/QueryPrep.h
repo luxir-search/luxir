@@ -40,7 +40,7 @@ int64_t countSegment(MemPool& pool, Query::ScorerSupplier* supplier,
                      DocSet* domain, int32_t maxDoc);
 // The same with the supplier's plan for COUNT_WINDOWS already made.
 int64_t countSegment(MemPool& pool, Query::ScorerSupplier& supplier, const Query::ScorerSupplier::BulkPlan& plan,
-                     DocSet* domain, int32_t maxDoc);
+                     DocSet* domain, int32_t maxDoc, DocSetBuilder* builder = nullptr);
 
 // A probe stops before a crossing-leaf walk. Execution may resolve that level
 // too, using the resolver's supplier rather than constructing a composite.

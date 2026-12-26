@@ -9,9 +9,13 @@
 #include <random>
 #include <set>
 
+#include "luxir/index/NormsWriter.h"
 #include "luxir/query/KnnQuery.h"
 #include "luxir/query/QueryStats.h"
 #include "luxir/query/TypoQuery.h"
+#include "luxir/reader/SkipStats.h"
+#include "luxir/search/FilterCache.h"
+#include "luxir/search/SearchOverrides.h"
 #include "luxir/search/ops/RootOp.h"
 #include "luxir/search/ops/TopDocsReq.h"
 #include "luxir/server/JsonRequest.h"
@@ -1605,28 +1609,45 @@ TEST_F(InstantQueryTest, emptySingletonAndDeletedLists) {
   ASSERT_NO_FATAL_FAILURE(check(2, 1, 0));  // The reader can still see the dead postings.
 }
 
-TEST_F(InstantQueryTest, requiredTypedCandidateBatchesPreserveScores) {
+static void checkRequiredTypedCandidateBatches(CollectionHelper& helper, bool raw, int titleLengths) {
+  SCOPED_TRACE(raw);
+  SCOPED_TRACE(titleLengths);
+  SearchOverridesGuard normLayouts(NormsWriter::rawLayoutsForTests);
+  NormsWriter::rawLayoutsForTests = raw;
   helper.clear();
   helper.collection().setSchema(Schema::createDefaultSchema(true));
   auto writer = helper.getIndexWriter();
   writer->setAutomaticMerges(false);
   const std::array titles{"the blade runner", "of the blue moon", "the boy", "blade reunion",
                           "the blade rush", "of the board", "red leaf", "the reindeer"};
+  constexpr int lateTitle = 38001;
   for (int segment = 0; segment < 2; ++segment) {
     std::vector<Doc> docs;
-    for (int i = 0; i < 11217; ++i) {
+    for (int i = 0; i < (segment == 0 ? 39025 : 11217); ++i) {
       auto title = std::format("{} bword{} rword{}", titles[(size_t)i % titles.size()], i % 19, i % 19);
-      docs.push_back(flatdoc("id", std::to_string(segment * 12000 + i),
+      for (int extra = i % titleLengths; extra > 0; --extra) title += " extra";
+      bool highPopularity = segment == 0 && lateTitle < i && i <= lateTitle + 16;
+      if (i == lateTitle || highPopularity) title = "b";
+      docs.push_back(flatdoc("id", std::to_string(segment * 40000 + i),
           "title_name", std::move(title), "author_name", i % 4 == 0 ? "herbert" : "other",
-          "tag_s", i % 3 == 0 ? "yes" : "no", "views_i", i % 19));
+          "tag_s", i % 3 == 0 ? "yes" : "no",
+          "wide_s", segment == 0 && i % 20 != 0 ? "yes" : "no", "views_i", i % 19,
+          "front_i", highPopularity ? 5000 : 0));
+      if (i % 5 != 0) docs.back().push_back({"factor_d", (i % 19) * 0.125});
     }
     ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
   }
   ASSERT_TRUE(helper.deleteById("0", UpdateMessage::COMMIT).success);
-  SearchOverridesGuard guard(TypoQuery::disableCandidateConjunctionsForTests);
+  ASSERT_TRUE(helper.deleteById("1", UpdateMessage::COMMIT).success);
+  SearchOverridesGuard guard(TypoQuery::disableCandidateConjunctionsForTests,
+      TypoQuery::exhaustiveProximityForTests);
   std::atomic<bool> batched = false;
-  Signal::listen("positionalCandidateBatch", [&](void* arg, void*, void*) -> void* {
-    if (*(int32_t*)arg > 128) batched.store(true);
+  std::atomic<bool> floored = false;
+  std::atomic<int64_t> unfloored = 0;
+  Signal::listen("positionalCandidateBatch", [&](void* arg, void* bounded, void*) -> void* {
+    if (*(int32_t*)arg > 1) batched.store(true);
+    if (*(bool*)bounded) floored.store(true);
+    else unfloored += *(int32_t*)arg;
     return nullptr;
   });
   auto unlisten = scope_guard([] { Signal::unlisten("positionalCandidateBatch"); });
@@ -1634,34 +1655,223 @@ TEST_F(InstantQueryTest, requiredTypedCandidateBatchesPreserveScores) {
       "qualifiers":{{"by":{{"fields":["author_name"]}},"kind":{{"fields":["tag_s"],"filter":true}}}},
       "proximity":true,"relax":false{}}}}},"limit":10,"get_scores":true,"fields":["id"],"max_parallel":-2{}}})";
   for (auto q : {"(the | of) b", "by:herbert kind:yes b", "by:herbert blade r"}) {
-    for (int execution : {0, 1, 2, 3}) {
+    for (int execution : {0, 1, 2, 3, 4, 5, 6}) {
       SCOPED_TRACE(q);
       SCOPED_TRACE(execution);
+      const auto extra = std::array{
+          "", R"(,"count_limit":-1)", R"(,"ops":{"tag":{"field_facet":{"field":"tag_s"}}})", "",
+          R"(,"min_score":0.01,"count_limit":-1,"ops":{"tag":{"field_facet":{"field":"tag_s"}}})",
+          R"(,"collapse":"views_i","count_limit":-1,"ops":{"tag":{"field_facet":{"field":"tag_s"}}})",
+          R"(,"sort":"views_i desc","count_limit":-1,"ops":{"tag":{"field_facet":{"field":"tag_s"}}})"};
       auto json = std::format(body, q,
-          execution == 3 ? R"(,"popularity":{"field":"views_i","reference":19})" : "",
-          execution == 1 ? R"(,"count_limit":-1)" : execution == 2 ?
-              R"(,"ops":{"tag":{"field_facet":{"field":"tag_s"}}})" : "");
+          execution == 3 ? R"(,"popularity":{"field":"views_i","reference":19})" : "", extra[execution]);
       TypoQuery::disableCandidateConjunctionsForTests = true;
+      TypoQuery::exhaustiveProximityForTests = execution != 0;
       auto want = runSelectionList(helper, json);
       ASSERT_OK(want);
       ASSERT_GT(want->docList()->row_count, 0);
       TypoQuery::disableCandidateConjunctionsForTests = false;
+      TypoQuery::exhaustiveProximityForTests = false;
       auto got = runSelectionList(helper, json);
       ASSERT_OK(got);
-      expectSameList(*want->docList(), *got->docList(), "tag");
+      expectSameCounts(*want->docList(), *got->docList());
+      expectSameRows(*want->docList(), *got->docList(), "tag");
+      auto* root = static_cast<RootOp::Calc*>(got->rootCalc.get());
+      EXPECT_EQ(execution == 1 || execution == 2,
+                static_cast<const TopDocsReq&>(*root->getOp().subOps.at("q")).splitPositionalRanking);
     }
   }
+  for (int limit : {0, 10}) {
+    SCOPED_TRACE(limit);
+    auto json = std::format(R"({{"query":{{"instant_query":{{"q":"blade blue moon ",
+        "fields":["title_name"],"typos":false,"proximity":true,"relax":{{"below":8000,"missing":1}}}}}},
+        "limit":{},"count_limit":-1,"get_scores":true,"fields":["id"],
+        "ops":{{"tag":{{"field_facet":{{"field":"tag_s","selected":["yes"]}}}}}}}})", limit);
+    TypoQuery::exhaustiveProximityForTests = true;
+    auto exhaustive = runSelectionList(helper, json);
+    TypoQuery::exhaustiveProximityForTests = false;
+    auto competitive = runSelectionList(helper, json);
+    ASSERT_OK(exhaustive);
+    ASSERT_OK(competitive);
+    EXPECT_EQ(selectionStep(*exhaustive), selectionStep(*competitive));
+    expectSameCounts(*exhaustive->docList(), *competitive->docList());
+    expectSameRows(*exhaustive->docList(), *competitive->docList(), "tag");
+  }
   constexpr auto independentFilter = R"({"query":{"instant_query":{"q":"b","fields":["title_name"],
-      "prefix":true,"proximity":true,"relax":false}},"filter":["tag_s:yes"],"limit":10,
+      "prefix":true,"proximity":true,"relax":false}},"filter":["wide_s:yes"],"limit":10,
       "count_limit":0,"get_scores":true,"fields":["id"],"max_parallel":-2})";
   TypoQuery::disableCandidateConjunctionsForTests = true;
   auto want = runSelectionList(helper, independentFilter);
+  // The wide filter has matches only in the first segment. Competitive
+  // pruning can shrink its batches before the child sees them.
+  batched.store(false);
+  floored.store(false);
   TypoQuery::disableCandidateConjunctionsForTests = false;
   auto got = runSelectionList(helper, independentFilter);
   ASSERT_OK(want);
   ASSERT_OK(got);
-  expectSameList(*want->docList(), *got->docList(), "tag");
+  auto ids = std::get<api::ColStr>(want->docList()->columns.at("id").kind).v;
+  ASSERT_FALSE(ids.empty());
+  EXPECT_EQ(ids.front(), std::to_string(lateTitle));
+  expectSameCounts(*want->docList(), *got->docList());
+  expectSameRows(*want->docList(), *got->docList(), "tag");
   EXPECT_TRUE(batched.load());
+  EXPECT_TRUE(floored.load());
+
+  constexpr auto qualified = R"({{"instant_query":{{"q":"kind:yes b","fields":["title_name"],
+      "qualifiers":{{"kind":{{"fields":["wide_s"],"filter":true}}}},
+      "proximity":true,"relax":false{}}}}})";
+  constexpr std::string_view hasFactor = R"(,"filter":[{"exists":{"field":"factor_d"}}])";
+  for (auto [factor, filter] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+           {"", ""}, {"def(factor_d, 0.5)", ""}, {"0.25", ""}, {"0", ""}, {"factor_d", ""}, {"factor_d", hasFactor}}) {
+    SCOPED_TRACE(std::format("{} {}", factor, filter));
+    auto query = factor.empty()
+        ? std::format(qualified, R"(,"popularity":{"field":"factor_d","reference":1})")
+        : std::format(R"({{"rescore":{{"query":{},"expr":"score * {}"}}}})",
+                      std::format(qualified, ""), factor);
+    for (std::string_view complete : {"",
+        R"(,"count_limit":-1,"ops":{"tag":{"field_facet":{"field":"tag_s"}}})"}) {
+      auto request = std::format(R"({{"query":{},"limit":10,"get_scores":true,"fields":["id"],
+          "max_parallel":-2{}{}}})", query, filter, complete);
+      auto run = [&]() {
+        auto req = localReq(helper.getSearchEngine());
+        parseQueryRequest(request, req->rawRequest(), req->mr);
+        req->collection(helper.collection().getId().name).execute();
+        return req;
+      };
+      TypoQuery::disableCandidateConjunctionsForTests = true;
+      TypoQuery::exhaustiveProximityForTests = true;
+      auto exhaustive = run();
+      TypoQuery::disableCandidateConjunctionsForTests = false;
+      TypoQuery::exhaustiveProximityForTests = false;
+      floored.store(false);
+      auto ranked = run();
+      if (factor == "factor_d" && filter.empty()) {
+        EXPECT_FALSE(exhaustive->ok());
+        EXPECT_FALSE(ranked->ok());
+        EXPECT_EQ(exhaustive->errorMsg(), ranked->errorMsg());
+      } else {
+        ASSERT_OK(exhaustive);
+        ASSERT_OK(ranked);
+        expectSameCounts(*exhaustive->docList(), *ranked->docList());
+        expectSameRows(*exhaustive->docList(), *ranked->docList(), "tag");
+        if (factor.empty()) {
+          EXPECT_TRUE(floored.load());
+        }
+      }
+    }
+  }
+  if (raw || titleLengths != 9) return;
+  SearchOverridesGuard fold(disableTopDocsFilterFold);
+  disableTopDocsFilterFold = true;
+  std::string sparse;
+  for (int i = 0; i < 80; ++i) {
+    if (i != 0) sparse += ',';
+    sparse += std::format("\"id:{}\"", i * 200 + 3);
+  }
+  auto compare = [&](const std::string& request) {
+    TypoQuery::disableCandidateConjunctionsForTests = true;
+    TypoQuery::exhaustiveProximityForTests = true;
+    auto exhaustive = runSelectionList(helper, request);
+    TypoQuery::disableCandidateConjunctionsForTests = false;
+    TypoQuery::exhaustiveProximityForTests = false;
+    if (SkipStats::enabled) SkipStats::reset();
+    unfloored.store(0);
+    auto ranked = runSelectionList(helper, request);
+    EXPECT_TRUE(exhaustive->ok());
+    EXPECT_TRUE(ranked->ok());
+    expectSameCounts(*exhaustive->docList(), *ranked->docList());
+    expectSameRows(*exhaustive->docList(), *ranked->docList(), "tag");
+    return ranked;
+  };
+  for (std::string_view popularity : {"", R"(,"popularity":{"field":"views_i","reference":19})"}) {
+    auto query = std::format(qualified, popularity);
+    auto request = std::format(R"({{"query":{},"filter":[{{"boolean":{{"optional":[{}]}}}}],
+        "limit":1000,"count_limit":0,"get_scores":true,"fields":["id"],"max_parallel":-2}})", query, sparse);
+    auto ranked = compare(request);
+    ASSERT_EQ(80, ranked->docList()->row_count);
+    EXPECT_GT(unfloored.load(), 0);
+    EXPECT_LE(unfloored.load(), 160);
+  }
+  for (std::string_view sort : {"", R"(,"sort":"views_i desc")"}) {
+    SCOPED_TRACE(sort);
+    auto request = std::format(R"({{"query":{{"instant_query":{{"q":"kind:yes blade b",
+        "fields":["title_name"],"qualifiers":{{"kind":{{"fields":["wide_s"],"filter":true}}}},
+        "proximity":true,"typos":false,"relax":{{"below":20000,"missing":1}},
+        "popularity":{{"field":"front_i","reference":1,"strength":20}}}}}},"limit":10,"count_limit":0,
+        "get_scores":true,"fields":["id"],"max_parallel":-2{}}})", sort);
+    SkipStatsScope stats;
+    auto ranked = compare(request);
+    ASSERT_GT(selectionStep(*ranked), 0);
+    auto* root = static_cast<RootOp::Calc*>(ranked->rootCalc.get());
+    const auto& top = static_cast<const TopDocsReq&>(*root->getOp().subOps.at("q"));
+    EXPECT_EQ(sort.empty(), top.followsFirstStep());
+    EXPECT_GT(SkipStats::typoFrontDocsScored, 0);
+  }
+  compare(R"({"query":{"boolean":{"optional":[{"instant_query":{"q":"b","fields":["title_name"],
+      "proximity":true,"relax":false}},{"boost":{"query":"title_name:extra","boost":0.301}},
+      {"boost":{"query":"title_name:blade","boost":1.515}}]}},"limit":10,"count_limit":-1,
+      "get_scores":true,"fields":["id"],"max_parallel":-2})");
+}
+
+TEST_F(InstantQueryTest, requiredTypedCandidateBatchesPreserveScores) {
+  ASSERT_NO_FATAL_FAILURE(checkRequiredTypedCandidateBatches(helper, false, 9));
+  ASSERT_NO_FATAL_FAILURE(checkRequiredTypedCandidateBatches(helper, true, 9));
+  ASSERT_NO_FATAL_FAILURE(checkRequiredTypedCandidateBatches(helper, false, 28));
+}
+
+TEST_F(InstantQueryTest, splitRelaxedRankingRecordsCount) {
+  helper.clear();
+  helper.getIndexWriter()->snapshots.readers.filterCache =
+      std::make_shared<FilterCache>(FilterCacheConfig{.minSegmentDocs = 0, .admissionThreshold = 1});
+  std::vector<Doc> docs;
+  for (int i = 0; i < 96; ++i) {
+    std::string title = "other";
+    if (i % 2 == 0) title += " alpha";
+    if (i % 3 == 0) title += " beta";
+    docs.push_back(flatdoc("id", std::to_string(i), "title_name", std::move(title)));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  SkipStatsScope stats;
+  auto result = runSelectionList(helper, R"({"query":{"instant_query":{"q":"alpha beta ",
+      "fields":["title_name"],"typos":false,"proximity":true,"relax":{"below":128,"missing":1}}},
+      "limit":10,"count_limit":-1,"get_scores":true,"fields":["id"],"max_parallel":-2})");
+  ASSERT_OK(result);
+  auto* root = static_cast<RootOp::Calc*>(result->rootCalc.get());
+  const auto& top = static_cast<const TopDocsReq&>(*root->getOp().subOps.at("q"));
+  ASSERT_TRUE(top.splitPositionalRanking);
+  ASSERT_TRUE(top.wholeMembershipPlan.hasCacheUse());
+  EXPECT_GT(selectionStep(*result), 0);
+  EXPECT_EQ(result->docList()->found, 64);
+  EXPECT_EQ(result->docList()->found_complete, 16);
+  EXPECT_GT(SkipStats::canonicalCountFactsRecorded, 0);
+}
+
+TEST_F(InstantQueryTest, incompleteTallyOmitsZeroCompleteCount) {
+  helper.clear();
+  std::vector<Doc> docs;
+  for (int i = 0; i < 384; ++i) {
+    docs.push_back(flatdoc("id", std::to_string(i), "title_name", "alpha", "views_i", i % 17));
+  }
+  docs.push_back(flatdoc("id", "complete", "title_name", "alpha beta", "views_i", 30));
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto run = [&](int limit) {
+    return runSelectionList(helper, std::format(R"({{"query":{{"instant_query":{{
+      "q":"alpha beta ","fields":["title_name"],"typos":false,
+      "relax":{{"below":1000,"missing":1}},"popularity":{{"field":"views_i","reference":20}}
+    }}}},"limit":10,"count_limit":{},"fields":["id"],"max_parallel":-2}})", limit));
+  };
+  auto bounded = run(23);
+  ASSERT_OK(bounded);
+  EXPECT_TRUE(bounded->docList()->found_gte);
+  EXPECT_FALSE(bounded->docList()->found_complete.has_value());
+  auto exact = run(-1);
+  ASSERT_OK(exact);
+  EXPECT_EQ(exact->docList()->found_complete, 1);
+  ASSERT_TRUE(helper.deleteById("complete", UpdateMessage::COMMIT).success);
+  auto none = run(-1);
+  ASSERT_OK(none);
+  EXPECT_EQ(none->docList()->found_complete, 0);
 }
 
 TEST_F(InstantQueryTest, rescoredWindowsMatchPull) {
@@ -1696,18 +1906,21 @@ TEST_F(InstantQueryTest, rescoredWindowsMatchPull) {
   };
   for (const auto& c : std::array{
            Case{"alpha b", R"(,"relax":false)", "", -1, true},
-           Case{"alpha b", R"(,"relax":false,"proximity":true)", "", -1, true},
+           Case{"alpha b", R"(,"relax":false,"proximity":true)", "", -1, false},
            Case{"alpha b", R"(,"relax":false)", R"(,"filter":["keep_i:1"])", 23, true},
-           Case{"alpha beta ", R"(,"operator":"or","relax":false,"proximity":true)", "", -1, true},
+           Case{"alpha beta ", R"(,"operator":"or","relax":false,"proximity":true)", "", -1, false},
            Case{"alpha beta ", R"(,"relax":{"below":4000,"missing":1},"proximity":true)",
-                R"(,"filter":["keep_i:1"],"ops":{"group":{"field_facet":{"field":"group_i"}}})", -1, true},
+                R"(,"filter":["keep_i:1"],"ops":{"group":{"field_facet":{"field":"group_i"}}})", -1, false},
            Case{"alpha beta ", R"(,"relax":{"below":4000,"missing":1},"proximity":true)", "", 23, true},
            Case{"alpha beta ", R"(,"relax":{"below":4000,"missing":1},"proximity":true)",
                 R"(,"filter":["keep_i:1"])", 23, true, false, "f_d", true},
-           Case{"web cam ", R"(,"relax":false,"proximity":true)", "", -1, true},
+           Case{"web cam ", R"(,"relax":false,"proximity":true)", "", -1, false},
            Case{"alpha b", R"(,"relax":false,"proximity":true)", "", -1, false, true},
            Case{"alpha b", R"(,"relax":false)", R"(,"collapse":"group_i")", -1, false},
            Case{"alpha b", R"(,"relax":false,"proximity":true)", R"(,"min_score":0.5)", -1, false},
+           Case{"alpha b", R"(,"relax":false,"proximity":true)",
+                R"(,"filter":["keep_i:1"],"ops":{"group":{"field_facet":{"field":"group_i"}}})",
+                -1, false, false, "-0.0"},
            Case{"alpha b", R"(,"relax":false,"proximity":true)", "", 0, false, false, "(f_d / 7)"},
            Case{"alpha b", R"(,"relax":false)", "", 0, false}}) {
     SCOPED_TRACE(std::format("{} {} {} {} nested={}", c.q, c.box, c.request, c.count, c.nested));
@@ -1726,7 +1939,11 @@ TEST_F(InstantQueryTest, rescoredWindowsMatchPull) {
       req->collection("main").execute(parallel);
       return req;
     };
-    auto want = request(c.factor, true, false);
+    auto want = [&] {
+      SearchOverridesGuard guard(TypoQuery::exhaustiveProximityForTests);
+      TypoQuery::exhaustiveProximityForTests = true;
+      return request(c.factor, c.factor != std::string_view("-0.0"), false);
+    }();
     auto got = request(c.factor, false, true);
     ASSERT_TRUE(want->ok()) << want->errorMsg();
     ASSERT_TRUE(got->ok()) << got->errorMsg();
@@ -1746,7 +1963,6 @@ TEST_F(InstantQueryTest, rescoredWindowsMatchPull) {
       const auto& total = *exact->docList();
       for (const auto* list : {&a, &b}) {
         ASSERT_TRUE(list->found.has_value());
-        EXPECT_EQ(total.found_complete.has_value(), list->found_complete.has_value());
         if (list->found_gte) {
           EXPECT_LE(c.count, *list->found);
           EXPECT_LE(list->found, total.found);

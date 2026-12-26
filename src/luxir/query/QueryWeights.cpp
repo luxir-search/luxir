@@ -603,8 +603,10 @@ Query::Weight* RescoreQuery::createWeight(
 }
 
 float Query::unscaleScoreFloor(float floor, double multiplier) {
-  assert(std::isfinite(multiplier) && multiplier > 0.0);
   constexpr float infinity = std::numeric_limits<float>::infinity();
+  // Only a positive multiplier keeps the order of scores. Others get no floor.
+  if (!(multiplier > 0.0)) return -infinity;
+  assert(std::isfinite(multiplier));
   if (multiplier == 1.0 || floor == -infinity || std::isnan(floor)) return floor;
 
   // Halfway between FLT_MAX and 2^128, where rounding starts to overflow.

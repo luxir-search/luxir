@@ -3762,7 +3762,11 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
         int64_t countLimit = expected.countLimit, found = (int64_t)expected.found, complete = (int64_t)expected.complete;
         ASSERT_EQ(expected.step, stepOf(req, name).step);
         ASSERT_EQ(countLimit != 0, list.found.has_value());
-        ASSERT_EQ(countLimit != 0 && expected.omits, list.found_complete.has_value());
+        bool expectsComplete = countLimit != 0 && expected.omits;
+        // A lower-bound response can omit zero if the tally ran out of budget.
+        if (!expectsComplete || !list.found_gte || expected.completeCounted.value_or(0) > 0) {
+          ASSERT_EQ(expectsComplete, list.found_complete.has_value());
+        }
         if (list.found_estimated) {
           EXPECT_EQ(-2, countLimit);
           EXPECT_LE(list.found_complete.value_or(0), *list.found);
@@ -3770,8 +3774,8 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
         } else if (list.found_gte) {
           EXPECT_GE(found, *list.found);
           EXPECT_LE(list.found_complete.value_or(0), complete);
-          if (expected.completeCounted && list.found_complete) {
-            EXPECT_EQ(*expected.completeCounted, *list.found_complete);
+          if (expectsComplete && expected.completeCounted) {
+            EXPECT_EQ(*expected.completeCounted, list.found_complete.value_or(0));
           }
           EXPECT_LE(list.found_complete.value_or(0), *list.found);
           if (countLimit > 0) {
