@@ -226,6 +226,15 @@ inline bool forceFieldSortBestFirst = false;
 // progress checkpoints only), so the hand-off is reachable on small corpora.
 inline int64_t forceFieldSortWorkCapForTests = 0;
 
+// A/B baseline for sorting a range on the sort field straight off its column.
+// Default false means a field sort whose whole constraint is such a range
+// gathers the best leaves inside it, where that is cheaper than producing the
+// range's matches first.
+inline bool disableFieldSortRangeDomain =
+    std::getenv("LUXIR_DISABLE_FIELD_SORT_RANGE_DOMAIN") != nullptr;
+// Test-only: bypass the price of that route, never its capability.
+inline bool forceFieldSortRangeDomain = false;
+
 // A/B baseline for the seeded two-pass query-driven field-sort driver.
 // Default false means eligible query-driven field sorts fill the heap from
 // the best-bounded leaves first, then sweep the complement.

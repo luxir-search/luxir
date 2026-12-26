@@ -83,6 +83,12 @@ public:
       return lo <= hi && zone.max >= lo && zone.min <= hi;
     }
 
+    // Whether every value of the leaf lies inside the envelope.
+    bool leafWithinValues(int64_t leaf) const {
+      NumBlockZone zone = leaves.leafZone(leaf);
+      return zone.min >= lo && zone.max <= hi;
+    }
+
     // The leaf at `rank` of bound order (boundOrderLeaf), without its bound.
     int64_t leafAt(int64_t rank) const {
       return descending ? leaves.leafByMaxDescending(rank)
@@ -142,6 +148,9 @@ public:
     // keys at or past it, so no leaf bounded before it can be proven out.
     int64_t keyFloor() const { return descending ? ~hi : lo; }
 
+    // The envelope's worst edge as a key.
+    int64_t keyCeiling() const { return descending ? ~lo : hi; }
+
     // Leaves holding no value inside the envelope, on its best side (their
     // every key is before keyFloor, so bound order visits them first) and on
     // its worst side: zones wholly below lo or wholly above hi. With no
@@ -178,6 +187,27 @@ public:
       out.best = descending ? above : below;
       out.worst = descending ? below : above;
       return out;
+    }
+
+    // The leaves bounded before keyFloor that still reach the envelope, in
+    // ascending order: leavesBoundedBefore(keyFloor()) - leavesOutside().best
+    // of them, which `out` is sized for. They are a prefix of the opposite
+    // edge's order and a prefix of bound order, both ending near the envelope's
+    // best edge, where keys that follow doc order have them; the shorter one is
+    // read from that end until all are found.
+    void leavesAcrossFloor(std::span<int64_t> out) const {
+      if (out.empty()) return;
+      int64_t before = leavesBoundedBefore(keyFloor());
+      int64_t reaching = leafCount() - (before - (int64_t)out.size());
+      bool byBound = before <= reaching;
+      size_t found = 0;
+      for (int64_t rank = byBound ? before : reaching; rank-- > 0 && found < out.size();) {
+        int64_t leaf = byBound ? leafAt(rank)
+            : descending ? leaves.leafByMinAscending(rank) : leaves.leafByMaxDescending(rank);
+        if (leafBestKey(leaf) < keyFloor() && leafIntersectsValues(leaf)) out[found++] = leaf;
+      }
+      assert(found == out.size());
+      std::sort(out.begin(), out.end());
     }
 
     // Expected number of the segment's values inside the envelope.

@@ -184,6 +184,9 @@ public:
   std::optional<ColumnRange> columnRange;
   // Every field-sort collector's primaryValues (see sortValueEnvelope).
   std::optional<Query::ValueEnvelope> sortValues;
+  // sortValues is the main query's whole constraint, not only a bound on it,
+  // where each doc holds at most one value of the sort column.
+  bool sortsRange = false;
 
   class CalcBase;
   std::span<ReturnField> emptyRowFields; // Explicit selectors validated without field discovery.
@@ -2015,6 +2018,34 @@ public:
       return (int64_t)PointsReader::OrdinalCursor(points, &range.values, residuals, raw).count();
     }
 
+    // The estimated matches in a segment whose sort is served straight off the
+    // column (ValueRangeSortDomain): the query is a range of the sort field
+    // and nothing else, the column holds one value for every doc, and the
+    // best leaves cost less than producing the range. 0 otherwise.
+    int64_t valueRangeSortCard(const auto& collector,
+                                              IndexReader::Segment& segment, DocSet* domain) {
+      auto& op = thisOp();
+      if (!op.sortsRange || op.weight == nullptr || requiresWholeIndexPrepare
+          || !op.domainVariants.empty() || !output.empty()
+          || collector.topCount <= 0 || collector.needsScores
+          || disableFieldSortPruning || disableFieldSortBestFirst || disableFieldSortRangeDomain
+          || FieldSortCollector::disableKeyGatherForTests
+          || !Query::isCanonicalCountDomain(segment, domain)
+          || (domain != nullptr && domain->type != DocSet::BITSET)) {
+        return 0;
+      }
+      const auto& sortField = op.sortPlan.clauses[0].getSortField();
+      const auto* info = op.view->field(sortField.getFieldName()).at((size_t)segment.ord);
+      const auto* meta = info ? segment.postingsReader().openNumericLeafMeta(*info) : nullptr;
+      if (meta == nullptr) return 0;
+      SegmentKeys keys(*meta, sortField.isReversed(), op.sortValues);
+      double live = domain == nullptr ? 1.0 : (double)domain->card() / segment.maxDoc();
+      int64_t card = std::max<int64_t>(1, std::llround(keys.values() * live));
+      if (keys.values() <= 0
+          || (!forceFieldSortRangeDomain && !collector.rangeSortPays(keys, card))) return 0;
+      return card;
+    }
+
     template <bool Collapsed, bool MetricGroups>
     auto* skipSegment(IndexReader::Segment& seg, DomainHandle& domain, std::vector<std::string> details) {
       auto& op = thisOp();
@@ -2210,10 +2241,17 @@ public:
             }
             return supplier;
           };
+          int64_t rangeSortCard = 0;
+          if constexpr (!Collapsed) {
+            if (data->useFieldSort) rangeSortCard = valueRangeSortCard(*fieldCollector, seg, domain);
+          }
           QueryPrep::WholeMembershipResult wholeMembershipResult;
           // Match-all identity needs no membership fact, but field ranking
           // still needs the plan's constant count to prune with exact totals.
+          // A range served off the column takes a few leaves; without a count
+          // to report, no set is worth probing for or building.
           if (!exactDomain
+              && !(rangeSortCard > 0 && !op.requirements.needsCount())
               && !(matchEverything && (rankFromDocOrder || data->topCount() == 0))
               && !op.wholeMembershipPlan.empty()) {
             wholeMembershipResult = op.wholeMembershipPlan.resolve(
@@ -2236,6 +2274,12 @@ public:
               && op.wholeMembershipPlan.isTopKCount();
           bool wholeFieldSortAvailable = wholeMembershipAvailable
               && op.wholeMembershipPlan.isFieldSort();
+          // Pruning under a count needs the count from elsewhere, and a set
+          // already in hand is the cheaper domain.
+          if (op.requirements.needsCount()
+              && (!wholeFieldSortAvailable || wholeMembershipResult.docs.get() != nullptr)) {
+            rangeSortCard = 0;
+          }
           wholeFallbackSupplierPending =
               !wholeMembershipAvailable && op.wholeMembershipPlan.hasCacheUse();
           // A root, non-prepared filter-only Boolean can expose its one cached
@@ -2376,7 +2420,7 @@ public:
             }
             assert(total >= ranked);
             data->addHits(total - ranked);
-          } else if (wholeFieldSortAvailable
+          } else if (wholeFieldSortAvailable || rangeSortCard > 0
                      || (supplier = obtainMainSupplier()) != nullptr) {
             DocSet* filter = wholeFieldSortAvailable
                     && wholeMembershipResult.docs.get() != nullptr
@@ -2460,7 +2504,7 @@ public:
                         ? routedProduction->domains[0].get() == nullptr
                               ? seg.maxDoc()
                               : routedProduction->domains[0].get()->card()
-                        : supplier->cost();
+                        : rangeSortCard > 0 ? rangeSortCard : supplier->cost();
               if (collectorFilter != nullptr) {
                 sortSourceCost = std::min(sortSourceCost,
                                           (int64_t)collectorFilter->card());
@@ -2474,6 +2518,27 @@ public:
               bool usedBulk = false;
               int64_t fieldHitsBefore = fieldCollector->hitCount;
               Query::ScorerSupplier::BulkScorerContext matchWindowsContext;
+              // A range on the sort field is a domain the column can serve
+              // itself, with no set, scorer or supplier.
+              if constexpr (!Collapsed) {
+                if (rangeSortCard > 0) {
+                  assert(maySkipNoncompetitiveDocs && collectorFilter == domain);
+                  std::optional<typename ActiveFieldCollector::ExpressionBindings> expressionBindings;
+                  if (fieldCollector->hasExpr) {
+                    expressionBindings.emplace(*fieldCollector, poolGuard.pool(), seg);
+                  }
+                  std::span<const uint64_t> words;  // empty = every doc
+                  if (domain != nullptr) {
+                    const FixedBitSet& bits = ((BitDocSet*)domain)->bits();
+                    words = {bits.words, FixedBitSet::sizeInWords(bits.size())};
+                  }
+                  usedBulk = collectTopKValueRange(segnum, words, *fieldCollector, poolGuard.pool());
+                  if (usedBulk) {
+                    skipCount(SkipStats::fieldSortRangeDomains);
+                    fieldCollector->recordSegmentSkipStats(segnum);
+                  }
+                }
+              }
               // Group proof: gathered leaves admit by exact identity before
               // truncation. A leaf loses on a worse bound, or on an equal
               // sole-clause bound when its first doc loses the floor's doc tie.
@@ -2488,7 +2553,7 @@ public:
               // filter-only Boolean over match-all, no other filter or sub-op
               // domain restriction), an explicit collectorFilter under a true
               // match-all weight, or every doc.
-              if (maySkipNoncompetitiveDocs
+              if (!usedBulk && maySkipNoncompetitiveDocs
                   && (!requiresWholeIndexPrepare || wholeFieldSortAvailable)
                   && !fieldCollector->needsScores
                   && fieldCollector->topCount > 0) {

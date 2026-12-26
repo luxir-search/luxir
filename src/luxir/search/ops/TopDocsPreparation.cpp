@@ -39,6 +39,32 @@ bool addToSoleRange(const Query& query, const NumericPredicateQuery*& sole) {
       return false;
   }
 }
+
+// Whether a required query constrains nothing but the values of `field`, each
+// clause to one range; their intersection narrows `range`. It is the docs'
+// constraint only where a doc holds at most one value.
+bool constrainsOnlyRangesOf(const Query& query, std::string_view field,
+                            std::optional<Query::ValueEnvelope>& range) {
+  if (exactDomainIdentity(query)) return true;
+  switch (query.getKind()) {
+    case QueryKind::BOOST:
+      return constrainsOnlyRangesOf(*static_cast<const BoostQuery&>(query).getChild(), field, range);
+    case QueryKind::CONSTANT_SCORE:
+      return constrainsOnlyRangesOf(*static_cast<const ConstantScoreQuery&>(query).getChild(), field, range);
+    case QueryKind::BOOLEAN:
+      return static_cast<const BooleanQuery&>(query).shapeEveryRequiredClause(
+          [&](const Query& clause) { return constrainsOnlyRangesOf(clause, field, range); });
+    case QueryKind::NUMERIC_PREDICATE: {
+      const auto& clause = static_cast<const NumericPredicateQuery&>(query);
+      if (clause.getField() != field || clause.isExactSet() || clause.forcedArm) return false;
+      Query::ValueEnvelope values{clause.getLo(), clause.getHi()};
+      range = range ? range->intersect(values) : values;
+      return true;
+    }
+    default:
+      return false;
+  }
+}
 } // namespace
 
 void declareFilterReads(ReadDeclarer& reads, std::span<ParsedFilter> filters,
@@ -562,6 +588,14 @@ void TopDocsReq::materialize() {
   this->wholeConstantRanking = wholeConstantRanking;
   this->filterWeights = filterWeights;
   sortValues = sortValueEnvelope(sortPlan, query, filters);
+  if (fieldSortCanUseMaskedBestFirst(sortPlan) && filterWeights.empty()) {
+    std::string_view field = sortPlan.clauses[0].getSortField().getFieldName();
+    std::optional<Query::ValueEnvelope> range;
+    if (constrainsOnlyRangesOf(*query, field, range) && range) {
+      sortValues = range;
+      sortsRange = true;
+    }
+  }
 
   auto wholeConsumer = sortPlan.useFieldSort
       ? QueryPrep::WholeMembershipConsumer::FIELD_SORT

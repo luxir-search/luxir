@@ -591,6 +591,102 @@ LUXIR_BENCHMARK_CAPTURE(BM_TwoKeySort, rnd_desc_uid, "rnd_i", qb::DESC, "uid_s",
 LUXIR_BENCHMARK_CAPTURE(BM_TwoKeySort, ties_desc, "ties_i", qb::DESC, nullptr, TwoKeyFilter::NONE);
 LUXIR_BENCHMARK_CAPTURE(BM_TwoKeySort, ties_desc_uid, "ties_i", qb::DESC, "uid_s", TwoKeyFilter::NONE);
 
+// The best ten of a time range over one segment, sorted by that time, as a
+// past window or a resumed page asks for it, each request with new edges, so
+// no cached set serves it. Arg(0) is where the range ends on its best side, in
+// percent of the times; Arg(1) how much of them it holds (0: all the rest).
+enum class TimeOrder { ASCENDING, DESCENDING, JITTERED, RANDOM };
+
+static void BM_TimeRangeSort(benchmark::State& state, TimeOrder order,
+                             qb::SortDir direction, const char* field) {
+  int64_t nDocs = 5'000'000;
+  if (luxir::unit_tests) nDocs = LuxirTest::scaleTestWork(200);
+  std::string collection = std::format("time_range_sort_bm_{}_{}", (int)order, nDocs);
+  CollectionHelper helper(collection);
+  std::vector<int32_t> docsPerSeg{(int32_t)nDocs};
+  bool reused = helper.indexMatchesShape(docsPerSeg);
+  if (!reused) {
+    helper.clear();
+    SchemaBuilder schema;
+    auto& indexed = schema.field("time_pt");
+    indexed.type = luxir::api::FieldDef::FieldClass::INT;
+    indexed.index = luxir::api::FieldDef::IndexMode::RANGE;
+    schema.set(helper.collection());
+    auto iw = helper.getIndexWriter();
+    Inverter& inverter = iw->obtainInverter();
+    Inverter::InputHandler& id = inverter.getIndexHandler("id");
+    Inverter::InputHandler& column = inverter.getIndexHandler("time_i");
+    Inverter::InputHandler& points = inverter.getIndexHandler("time_pt");
+    for (int64_t doc = 0; doc < nDocs; doc++) {
+      SplitMix64 r(doc);
+      int64_t time = order == TimeOrder::RANDOM ? (int64_t)r.rint(10 * nDocs)
+          : order == TimeOrder::DESCENDING ? 10 * (nDocs - doc)
+          : 10 * doc + (order == TimeOrder::JITTERED ? (int64_t)r.rint(100'000) : 0);
+      inverter.startDoc();
+      id.index(inverter, std::to_string(doc));
+      column.index(inverter, time);
+      points.index(inverter, time);
+      inverter.finishDoc();
+    }
+    iw->releaseInverter(inverter, true);
+    helper.commit();
+  }
+
+  bool desc = direction == qb::DESC;
+  int64_t span = 10 * nDocs;
+  int64_t best = desc ? span / 100 * (100 - state.range(0)) : span / 100 * state.range(0);
+  int64_t worst = desc ? best - span / 100 * state.range(1) : best + span / 100 * state.range(1);
+  int64_t shift = 0;
+  auto execute = [&](int64_t moved) -> int64_t {
+    auto req = localReq(LuxirTest::luxirNode->getSearchEngine());
+    req->collection(collection);
+    auto& top = req->topDocs("q").allQuery().limit(10).fields({"id"});
+    auto& mr = top.mr();
+    auto* near = qb::valI64(mr, best + moved);
+    auto* far = state.range(1) == 0 ? nullptr : qb::valI64(mr, worst + moved);
+    top.filter(desc ? qb::range(mr, field, far, nullptr, nullptr, near)
+                    : qb::range(mr, field, nullptr, near, far, nullptr));
+    qb::sort(top, field, direction);
+    req->execute(false);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    int64_t current = 0;
+    for (const auto& batch : req->responses) {
+      const auto* list = batch->proto.ops.at("q")->docList();
+      if (list == nullptr) continue;
+      const auto* ids = list->columns.find("id");
+      if (ids == nullptr) continue;
+      for (const auto& docId : std::get<api::ColStr>(ids->kind).v) {
+        current = current * 31 + java_string_hashcode(docId);
+      }
+    }
+    return current;
+  };
+
+  int64_t fingerprint = execute(0);
+  {
+    SkipStatsScope stats;
+    ASSERT_EQ(fingerprint, execute(0));
+    recordFieldSortCounters(state);
+  }
+  for (auto _ : state) {
+    benchmark::DoNotOptimize(execute(++shift));
+  }
+  state.counters["fp"] = (double)fingerprint;
+  state.counters["reused"] = reused;
+}
+
+#define TIME_RANGE_SORT_CAPTURE(name, ...) \
+  LUXIR_BENCHMARK_CAPTURE(BM_TimeRangeSort, name, __VA_ARGS__) \
+      ->Args({5, 0})->Args({50, 0})->Args({95, 0})->Args({50, 10})->Args({50, 1});
+TIME_RANGE_SORT_CAPTURE(ascending_desc, TimeOrder::ASCENDING, qb::DESC, "time_i")
+TIME_RANGE_SORT_CAPTURE(ascending_desc_points, TimeOrder::ASCENDING, qb::DESC, "time_pt")
+TIME_RANGE_SORT_CAPTURE(ascending_asc_points, TimeOrder::ASCENDING, qb::ASC, "time_pt")
+TIME_RANGE_SORT_CAPTURE(descending_desc_points, TimeOrder::DESCENDING, qb::DESC, "time_pt")
+TIME_RANGE_SORT_CAPTURE(jittered_desc, TimeOrder::JITTERED, qb::DESC, "time_i")
+TIME_RANGE_SORT_CAPTURE(jittered_desc_points, TimeOrder::JITTERED, qb::DESC, "time_pt")
+TIME_RANGE_SORT_CAPTURE(random_desc, TimeOrder::RANDOM, qb::DESC, "time_i")
+TIME_RANGE_SORT_CAPTURE(random_desc_points, TimeOrder::RANDOM, qb::DESC, "time_pt")
+
 // A numeric sort over one segment where some docs have no value: `missing`
 // of every 1000 docs lack the column, whose values either follow doc order or
 // are random. At 0 the column is dense, which is the reference.

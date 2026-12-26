@@ -37,6 +37,7 @@ class FieldCollector : public FieldSortControls {
   int64_t keys[KEY_BUFFER_SIZE];
 
 public:
+  using SegmentKeys = FieldComparator::SegmentKeys;
   [[no_unique_address]] std::conditional_t<Collapsed,
       std::unique_ptr<Admission>, NoCollapseAdmission> groups;
 
@@ -539,15 +540,20 @@ public:
   // heap read as holding the same share of it.
   int64_t predictedVisitFloor(int64_t card, int64_t depth = 0) const {
     assert(primaryKeys.has_value());
-    if (card <= 0 || primaryKeys->values() <= 0) return 0;
+    return predictedVisitFloor(*primaryKeys, card, depth);
+  }
+
+  // The same for a segment not yet bound.
+  int64_t predictedVisitFloor(const FieldComparator::SegmentKeys& keys,
+                              int64_t card, int64_t depth = 0) const {
+    if (card <= 0 || keys.values() <= 0) return 0;
     if (depth <= 0) depth = topCount;
     int64_t bottomKey = heapFull() ? bottomPrimaryKey() : 0;
     int64_t heapSize = (int64_t)pq.size() * depth / topCount;
-    auto bottom = predictBottom(*primaryKeys, card, depth, heapSize,
-                                bottomKey);
+    auto bottom = predictBottom(keys, card, depth, heapSize, bottomKey);
     return bottom.has_value()
-        ? visitFloorAt(*primaryKeys, *bottom, card, depth, clauses.size() == 1)
-        : primaryKeys->leafCount();
+        ? visitFloorAt(keys, *bottom, card, depth, clauses.size() == 1)
+        : keys.leafCount();
   }
 
   // Where a doc-order walk of the current segment meets its best keys: the
@@ -588,8 +594,26 @@ public:
   // bound a per-segment estimate cannot see.
   int64_t leavesWithinBottom() const {
     assert(primaryKeys.has_value());
-    if (!heapFull()) return primaryKeys->leafCount();
-    return primaryKeys->leavesBoundedAtOrBefore(bottomPrimaryKey());
+    return leavesWithinBottom(*primaryKeys);
+  }
+
+  int64_t leavesWithinBottom(const FieldComparator::SegmentKeys& keys) const {
+    if (!heapFull()) return keys.leafCount();
+    return keys.leavesBoundedAtOrBefore(bottomPrimaryKey());
+  }
+
+  // Whether a domain that is exactly the docs inside the envelope of `keys`,
+  // `card` of them, is served off the column (ValueRangeSortDomain) rather
+  // than produced first. Producing costs at least a scanned doc per match, and
+  // the leaves bound order visits inside the envelope cost kRangeLeafCost each.
+  // The floor needs no caution here: domain and key are the same column.
+  bool rangeSortPays(const FieldComparator::SegmentKeys& keys, int64_t card) const {
+    if (card <= 0 || keys.values() <= 0) return false;
+    auto outside = keys.leavesOutside();
+    int64_t visits = std::min({predictedVisitFloor(keys, card), leavesWithinBottom(keys),
+                               keys.leafCount() - outside.worst}) - outside.best;
+    return (double)std::max<int64_t>(0, visits) * ExactDomainSortCosts::kRangeLeafCost
+        < (double)card;
   }
 
   // The current segment, whole, as the field-sort costs read it

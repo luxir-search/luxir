@@ -361,6 +361,9 @@ struct SkipStats {
   static inline int64_t fieldSortDocOrderSweeps = 0;
   static inline int64_t fieldSortSweepLeaves = 0;
   static inline int64_t fieldSortWalkHandOffs = 0;
+  // Segments whose domain was a value range of the sort column, read off the
+  // column with no set or scorer built.
+  static inline int64_t fieldSortRangeDomains = 0;
   // Seeded two-pass query-driven driver: route activations, seed leaves the
   // scorer actually enumerated, seeds the maturing bottom classified away
   // before any postings work, seed-schedule aborts (underfilled heap or a
@@ -729,6 +732,7 @@ struct SkipStats {
     fieldSortSweepLeaves = 0;
     fieldSortDomainScans = 0;
     fieldSortWalkHandOffs = 0;
+    fieldSortRangeDomains = 0;
     fieldSortSeededActivations = 0;
     fieldSortSeedLeaves = 0;
     fieldSortSeedClassifiedOut = 0;
