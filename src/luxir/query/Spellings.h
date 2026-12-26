@@ -84,9 +84,10 @@ struct TypedWords {
     // not split: that costs most, and changes nothing.
     int64_t splitCount = 1000;
     int64_t splitShare = 800;
-    // Of a split about as many documents that have the rarer half are read first.
-    // More are read only until it is certain which split most documents have, and
-    // its frequency is estimated from those.
+    // Of the documents with the rarer half of a split at most about as many are
+    // read, evenly spread: a sixteenth of them first, then a quarter, then all, until
+    // it is certain which split most documents have. If it never is, the estimates
+    // decide. So a split is exact unless both halves are in more documents.
     int64_t splitSample = 32768;
     Reading loosest = Reading::CORRECTED;
     // A word that is nowhere is replaced at no cost, in every reading. Without
@@ -119,6 +120,13 @@ struct Spelling {
     CORRECTION,  // with other letters
   };
 
+  // What is known of the documents of a field.
+  enum class Presence : uint8_t {
+    ABSENT,  // none has it
+    SEEN,
+    UNSEEN,  // SPLIT: some may, but none of those that were read
+  };
+
   std::string_view term;
   std::string_view second = {};  // SPLIT: the other half
   int32_t group = 0;
@@ -127,8 +135,15 @@ struct Spelling {
   int32_t edits = 0;
   float discount = 1.0f;  // for being further away than the closest replacement
   int64_t count = 0;      // for choosing: documents in the field that has it in most
-  std::span<const int64_t> docFreq = {};  // by field, 0 for those of other groups; estimated for a common split
+  // By field, 0 for those of other groups. Estimated for a common split, and 0
+  // where it is unseen.
+  std::span<const int64_t> docFreq = {};
+  std::span<const bool> unseen = {};  // SPLIT: by field
 
+  Presence in(size_t field) const {
+    return docFreq[field] > 0 ? Presence::SEEN
+        : !unseen.empty() && unseen[field] ? Presence::UNSEEN : Presence::ABSENT;
+  }
   bool allowedIn(Reading reading) const { return readings >> (int)reading & 1; }
   // SPLIT: finds the documents. Its scorers are of the class PhraseQuery::Scorer.
   Query::Weight& phrase(Query::Context& context, std::string_view field) const;
@@ -166,8 +181,10 @@ struct Spellings {
     std::span<const int64_t> correctionDocFreq = {};
 
     int32_t end() const { return first + places; }
+    // An unseen split counts as rare.
     int64_t scoredDocFreq(const Spelling& spelling, size_t field) const {
-      return spelling.kind == Spelling::Kind::CORRECTION ? correctionDocFreq[field] : spelling.docFreq[field];
+      return spelling.kind == Spelling::Kind::CORRECTION ? correctionDocFreq[field]
+          : spelling.in(field) == Spelling::Presence::UNSEEN ? 1 : spelling.docFreq[field];
     }
   };
 

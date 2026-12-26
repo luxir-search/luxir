@@ -411,8 +411,19 @@ std::shared_ptr<LiveDocs> LiveDocs::decode(std::shared_ptr<InputFile> file, uint
 }
 
 
-IndexReader::IndexReader(OpenedSnapshot opened, std::shared_ptr<FilterCache> filterCache)
-  : snapshot(std::make_shared<Snapshot>(std::move(opened), std::move(filterCache))),
+namespace {
+
+ReaderCaches inherited(ReaderCaches caches, const ReaderCaches& previous) {
+  if (!caches.filters) caches.filters = previous.filters;
+  if (!caches.termHeads) caches.termHeads = previous.termHeads;
+  return caches;
+}
+
+} // namespace
+
+IndexReader::IndexReader(OpenedSnapshot opened, const IndexReader* previous, ReaderCaches caches)
+  : snapshot(std::make_shared<Snapshot>(std::move(opened),
+                                        previous ? inherited(std::move(caches), previous->snapshot->caches) : std::move(caches))),
     space(snapshot->core->root) {}
 
 IndexReader::IndexReader(std::shared_ptr<Snapshot> snapshot, std::shared_ptr<SpaceState> space)
@@ -435,15 +446,12 @@ std::shared_ptr<IndexReader> IndexReader::view(std::string_view path) {
 }
 
 IndexReader::IndexReader(Directory& dir, const CommitSnapshot& snapshot, IndexReader* previousReader,
-                         std::shared_ptr<FilterCache> filterCache)
+                         ReaderCaches caches)
   : IndexReader(openSnapshot(dir, previousReader, snapshot.schema, snapshot.bytes, snapshot.openCores),
-                filterCache ? std::move(filterCache)
-                    : (previousReader ? previousReader->snapshot->filterCache : nullptr)) {}
+                previousReader, std::move(caches)) {}
 
-IndexReader::IndexReader(Directory& dir, IndexReader* previousReader, std::shared_ptr<FilterCache> filterCache)
-  : IndexReader(openSnapshot(dir, previousReader, nullptr, nullptr),
-                filterCache ? std::move(filterCache)
-                    : (previousReader ? previousReader->snapshot->filterCache : nullptr)) {}
+IndexReader::IndexReader(Directory& dir, IndexReader* previousReader, ReaderCaches caches)
+  : IndexReader(openSnapshot(dir, previousReader, nullptr, nullptr), previousReader, std::move(caches)) {}
 
 IndexReader::OpenedSnapshot IndexReader::openSnapshot(Directory& dir, const IndexReader* previousReader,
                                                 std::shared_ptr<Schema> preferredSchema,

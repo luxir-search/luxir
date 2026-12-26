@@ -238,10 +238,11 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<O
   auto nodeEvents = std::make_shared<NodeCollectionEvents>(replication, commitWaits);
   events = nodeEvents;
   indexRamBudget.setTotalBytes(this->config.index.max_ram_mb * 1024 * 1024);
+  termHeads->setMaxBytes((size_t)this->config.search.fuzzy_tables_max_bytes);
   updateAdmission.setLimits(this->config.ingest.max_inflight_updates, this->config.ingest.max_inflight_update_bytes);
   submissionGate = std::make_shared<UpdateSubmissionGate>(this);
   preWarmTimeZoneDatabase();
-  collections_ = std::make_unique<Collections>(this->config, lifetime, *events, indexRamBudget, indexArena, metrics, this->clock);
+  collections_ = std::make_unique<Collections>(this->config, lifetime, *events, indexRamBudget, indexArena, termHeads, metrics, this->clock);
   {
     // The storage owns the directory now (write lock), so no other process
     // shares the request file.
@@ -333,6 +334,7 @@ LuxirNode::~LuxirNode() {
   }
   scrubber->stop();
   if (follower) follower->stop();
+  termHeads->stop();
   // The data directory lock goes with the members below.
   inflightRegistry->markClean();
 }

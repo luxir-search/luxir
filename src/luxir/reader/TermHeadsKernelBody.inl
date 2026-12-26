@@ -46,8 +46,8 @@ inline LUXIR_INLINE void scanGroup(const Pattern& p, const Vec* codes, const uin
   }
   // The empty beginning of a term is n edits from the pattern.
   Vec best = PREFIX && p.units <= K ? splat((uint8_t)p.units) : far;
-  Vec closest = far;
-  uint64_t open = 0;
+  Vec closest = splat(0);
+  uint64_t open = valid;
   for (int j = 1; j <= depth; j++) {
     Vec unit = load(columns[j - 1] + at);
     Mask ended = equal(unit, padding);
@@ -106,24 +106,37 @@ inline LUXIR_INLINE void scanGroup(const Pattern& p, const Vec* codes, const uin
   if (final | open) emit(at, final & ~open, open, best);
 }
 
-template <int K, bool PREFIX, class Emit>
-inline LUXIR_INLINE void scanLanes(const Pattern& p, const uint8_t* const* columns, int depth, int firstCheck,
+// Returns how many lanes have the pattern's lead. Only those are compared.
+// Without a LEAD, the depth of the matrix is known when this is compiled.
+template <int K, bool PREFIX, bool LEAD, class Emit>
+inline LUXIR_INLINE uint64_t scanLanes(const Pattern& p, const uint8_t* const* columns, int depth, int firstCheck,
                             size_t lanes, Emit&& emit) {
   Vec codes[Pattern::MAX_UNITS];
   for (int i = 0; i < Pattern::MAX_UNITS; i++) codes[i] = splat(p.codes[(size_t)i]);
+  Vec leadCodes[TOP_UNITS];
+  const int lead = LEAD ? p.leadUnits : 0;
+  for (int c = 0; c < lead; c++) leadCodes[c] = splat(p.lead[(size_t)c]);
+  uint64_t compared = LEAD ? 0 : lanes;
+  auto group = [&](const uint8_t* const* from, size_t first, uint64_t valid, auto&& found) LUXIR_INLINE {
+    if constexpr (LEAD) {
+      for (int c = 0; c < lead; c++) valid &= flags(equal(load(from[c] + first), leadCodes[c]));
+      if (!valid) return;
+      compared += (uint64_t)__builtin_popcountll(valid);
+    }
+    scanGroup<K, PREFIX>(p, codes, from + lead, first, depth - lead, firstCheck - lead, valid, found);
+  };
   size_t at = 0;
-  for (; at + W <= lanes; at += W) {
-    scanGroup<K, PREFIX>(p, codes, columns, at, depth, firstCheck, validLanes(W), emit);
-  }
-  if (at == lanes) return;
+  for (; at + W <= lanes; at += W) group(columns, at, validLanes(W), emit);
+  if (at == lanes) return compared;
   uint8_t tail[UNITS][W] = {};
   const uint8_t* tails[UNITS];
   for (int c = 0; c < depth; c++) {
     std::memcpy(tail[c], columns[c] + at, lanes - at);
     tails[c] = tail[c];
   }
-  scanGroup<K, PREFIX>(p, codes, tails, 0, depth, firstCheck, validLanes(lanes - at),
-                       [&](size_t, uint64_t final, uint64_t open, Vec best) { emit(at, final, open, best); });
+  group(tails, 0, validLanes(lanes - at),
+        [&](size_t, uint64_t final, uint64_t open, Vec best) { emit(at, final, open, best); });
+  return compared;
 }
 
 // Collects the heads of open tops into dense columns. The table keeps a top's
@@ -158,14 +171,14 @@ public:
     added += count;
   }
 
-  template <int K, bool PREFIX>
+  template <int K, bool PREFIX, bool LEAD>
   void scan(const Pattern& p, Ranges& out) {
     const uint8_t* from[UNITS];
     for (int c = 0; c < UNITS; c++) from[c] = columns[c];
     size_t piece = 0;
     pieceLane[pieces] = (uint32_t)lanes;
     // Every head here passed the scan of the tops, so none is dead before then.
-    scanLanes<K, PREFIX>(p, from, UNITS, TOP_UNITS + 1, lanes,
+    scanLanes<K, PREFIX, LEAD>(p, from, UNITS, TOP_UNITS + 1, lanes,
                          [&](size_t at, uint64_t final, uint64_t open, Vec best) {
       alignas(64) uint8_t edits[W];
       store(edits, best);
@@ -182,39 +195,45 @@ public:
   }
 };
 
-template <int K, bool PREFIX>
+template <int K, bool PREFIX, bool LEAD>
 uint64_t scan(const Table& table, const Pattern& p, Ranges& tops, Ranges& heads) {
   Batch batch;
   const uint8_t* columns[TOP_UNITS];
-  for (int c = 0; c < TOP_UNITS; c++) columns[c] = table.topCodes + (size_t)c * table.tops;
+  for (int c = 0; c < TOP_UNITS; c++) columns[c] = table.topCodes + (size_t)c * table.tops + table.firstTop;
   auto start = [&](size_t top) {
     uint32_t head;
     std::memcpy(&head, table.topStarts + top * sizeof(head), sizeof(head));
     return head;
   };
-  scanLanes<K, PREFIX>(p, columns, TOP_UNITS, TOP_UNITS - 1, table.tops,
-                       [&](size_t at, uint64_t final, uint64_t open, Vec best) {
+  uint64_t compared = scanLanes<K, PREFIX, LEAD>(p, columns, TOP_UNITS, TOP_UNITS - 1, table.endTop - table.firstTop,
+                                           [&](size_t at, uint64_t final, uint64_t open, Vec best) {
     alignas(64) uint8_t edits[W];
-    if (final) store(edits, best);
+    store(edits, best);
     for (uint64_t left = final | open; left; left &= left - 1) {
       int bit = __builtin_ctzll(left);
-      size_t top = at + ((size_t)bit >> LANE_SHIFT);
+      size_t lane = (size_t)bit >> LANE_SHIFT;
+      size_t top = table.firstTop + at + lane;
       uint32_t head = start(top);
       uint32_t end = start(top + 1);
       if (!((open >> bit) & 1)) {
-        tops.add(head, end, p.exact ? (int32_t)edits[top - at] : Range::UNKNOWN);
+        tops.add(head, end, p.exact ? (int32_t)edits[lane] : Range::UNKNOWN);
         continue;
       }
       while (head < end) {
-        if (batch.full()) batch.template scan<K, PREFIX>(p, heads);
+        if (batch.full()) batch.template scan<K, PREFIX, LEAD>(p, heads);
         uint32_t count = end - head < CHUNK ? end - head : (uint32_t)CHUNK;
         batch.add(table, (uint32_t)top, head, count);
         head += count;
       }
     }
   });
-  batch.template scan<K, PREFIX>(p, heads);
-  return table.tops + batch.added;
+  batch.template scan<K, PREFIX, LEAD>(p, heads);
+  return compared + batch.added;
+}
+
+template <int K, bool PREFIX>
+uint64_t scan(const Table& table, const Pattern& p, Ranges& tops, Ranges& heads) {
+  return p.leadUnits ? scan<K, PREFIX, true>(table, p, tops, heads) : scan<K, PREFIX, false>(table, p, tops, heads);
 }
 
 uint64_t scan(const Table& table, const Pattern& p, Ranges& tops, Ranges& heads) {

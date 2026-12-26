@@ -43,12 +43,13 @@ public:
             && (int)pattern.units().size()
                 <= ((int)PackedTerm::MAX_LEN - (int)prefix.size()) + pattern.maxEdits()) {}
 
-  // Walks only the terms that begin with `run`, which must outlive the walk.
-  // The pattern has no exact lead.
+  // Walks only the terms that begin with `run`, which must outlive the walk and
+  // has at least as many units as the pattern's exact lead.
   FuzzySeekEnum(MemPool& pool, TermsEnum& te, const SimilarPattern& pattern, std::string_view run)
-      : Base(pool, te, run, pattern.automaton(), after(pattern.automaton(), run)),
-        matchable(automaton.canMatch(initialState)) {
-    assert(pattern.exactLead().empty() && run.size() <= PackedTerm::MAX_LEN);
+      : Base(pool, te, run, pattern.automaton(),
+             after(pattern.automaton(), run.substr(std::min(run.size(), pattern.exactLead().size())))),
+        matchable(run.starts_with(pattern.exactLead()) && automaton.canMatch(initialState)) {
+    assert(run.size() <= PackedTerm::MAX_LEN);
   }
 
   // Distance of the current term.

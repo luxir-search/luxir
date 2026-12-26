@@ -76,13 +76,32 @@ struct Extents {
   uint64_t total() const { return codes + starts + samples + topCodes + topStarts + TermHeads::FOOTER_BYTES; }
 };
 
+void write(char* values, size_t index, uint32_t value) { memcpy(values + index * sizeof(value), &value, sizeof(value)); }
+
 } // namespace
 
-void TermHeads::Builder::add(std::string_view term) {
-  addCodes(codesOf(term));
+void TermHeads::Counter::add(std::string_view term) {
+  uint64_t codes = codesOf(term);
+  uint64_t changed = codes ^ last;
+  terms++;
+  heads += changed != 0;
+  tops += (changed & TOP_MASK) != 0;
+  last = codes;
 }
 
-inline void TermHeads::Builder::addCodes(uint64_t codes) {
+size_t TermHeads::Counter::tableBytes() const { return Extents(terms, heads, tops).total(); }
+
+TermHeads::Builder::Builder(const Counter& counted) : counted(counted), table(counted.tableBytes()) {
+  Extents extents(counted.terms, counted.heads, counted.tops);
+  codes = table.data();
+  starts = codes + extents.codes;
+  samples = starts + extents.starts;
+  topCodes = samples + extents.samples;
+  topStarts = topCodes + extents.topCodes;
+}
+
+void TermHeads::Builder::add(std::string_view term) {
+  uint64_t codes = codesOf(term);
   pendingCodes[pending] = codes;
   pendingTerms[pending] = terms++;
   pending += codes != last;
@@ -91,87 +110,47 @@ inline void TermHeads::Builder::addCodes(uint64_t codes) {
 }
 
 void TermHeads::Builder::flushPending() {
-  starts.resize(terms / 64 + 1);
   for (size_t i = 0; i < pending; i++) startHead(pendingCodes[i], pendingTerms[i]);
   pending = 0;
 }
 
 inline void TermHeads::Builder::startHead(uint64_t head, uint32_t term) {
+  assert(headCount < counted.heads);
   bool newTop = (head & TOP_MASK) != lastTop;
   if (newTop || chunkHeads == CHUNK) flushChunk();
   if (newTop) {
-    for (int c = 0; c < TOP_UNITS; c++) topCodes[c].push_back((uint8_t)(head >> (8 * c)));
-    topStarts.push_back(headCount);
+    assert(topCount < counted.tops);
+    for (int c = 0; c < TOP_UNITS; c++) topCodes[(size_t)c * counted.tops + topCount] = (char)(head >> (8 * c));
+    write(topStarts, topCount++, headCount);
     lastTop = head & TOP_MASK;
   }
   for (int c = TOP_UNITS; c < UNITS; c++) chunk[c - TOP_UNITS][chunkHeads] = (uint8_t)(head >> (8 * c));
   chunkHeads++;
-  starts[term / 64] |= 1ull << (term & 63);
-  if (headCount % CHUNK == 0) samples.push_back(term);
+  startAt(term);
   headCount++;
 }
 
+// Marks the start of head `headCount`, which for the last one is the end.
+inline void TermHeads::Builder::startAt(uint32_t term) {
+  starts[term / 8] |= (char)(1 << (term % 8));
+  if (headCount % CHUNK == 0) write(samples, headCount / CHUNK, term);
+}
+
 void TermHeads::Builder::flushChunk() {
-  for (const auto& column : chunk) codes.insert(codes.end(), column, column + chunkHeads);
+  for (const auto& column : chunk) codes = std::copy_n((const char*)column, chunkHeads, codes);
   chunkHeads = 0;
-}
-
-void TermHeads::Builder::append(Builder&& next) {
-  if (next.terms == 0) return;
-  next.flushPending();
-  next.flushChunk();
-  next.topStarts.push_back(next.headCount);
-  uint32_t base = terms;
-  uint32_t top = 0;
-  uint32_t head = 0;
-  for (uint32_t word = 0; word < next.starts.size(); word++) {
-    for (uint64_t bits = next.starts[word]; bits; bits &= bits - 1, head++) {
-      if (head == next.topStarts[top + 1]) top++;
-      uint32_t chunkStart = head - (head - next.topStarts[top]) % CHUNK;
-      uint32_t chunkSize = std::min<uint32_t>(next.topStarts[top + 1] - chunkStart, CHUNK);
-      uint64_t code = 0;
-      for (int c = 0; c < TOP_UNITS; c++) code |= (uint64_t)next.topCodes[c][top] << (8 * c);
-      for (int c = TOP_UNITS; c < UNITS; c++) {
-        size_t at = (size_t)(UNITS - TOP_UNITS) * chunkStart + (size_t)(c - TOP_UNITS) * chunkSize + (head - chunkStart);
-        code |= (uint64_t)(uint8_t)next.codes[at] << (8 * c);
-      }
-      terms = base + word * 64 + (uint32_t)std::countr_zero(bits);
-      addCodes(code);
-    }
-  }
-  terms = base + next.terms;
-}
-
-size_t TermHeads::Builder::sizeInBytes() const {
-  size_t bytes = codes.capacity() + starts.capacity() * sizeof(uint64_t) + samples.capacity() * sizeof(uint32_t)
-      + topStarts.capacity() * sizeof(uint32_t);
-  for (const auto& column : topCodes) bytes += column.capacity();
-  return bytes;
 }
 
 std::vector<char> TermHeads::Builder::finish() {
   flushPending();
   flushChunk();
-  codes.resize(codes.size() + CHUNK);
-  starts.back() |= 1ull << (terms & 63);
-  if (headCount % CHUNK == 0) samples.push_back(terms);
-  auto tops = (uint32_t)topStarts.size();
-  topStarts.push_back(headCount);
-
-  std::vector<char> out = std::move(codes);
-  Extents extents(terms, headCount, tops);
-  out.reserve(extents.total());
-  auto append = [&](const auto& part) {
-    auto bytes = std::as_bytes(std::span(part));
-    out.insert(out.end(), (const char*)bytes.data(), (const char*)bytes.data() + bytes.size());
-  };
-  append(starts);
-  append(samples);
-  for (const auto& column : topCodes) append(column);
-  append(topStarts);
-  append(std::array<uint32_t, 4>{VERSION, terms, headCount, tops});
-  assert(out.size() == extents.total());
-  return out;
+  assert(terms == counted.terms && headCount == counted.heads && topCount == counted.tops);
+  startAt(terms);
+  write(topStarts, topCount, headCount);
+  const uint32_t footer[] = {VERSION, terms, headCount, topCount};
+  static_assert(sizeof(footer) == FOOTER_BYTES);
+  memcpy(table.data() + table.size() - FOOTER_BYTES, footer, FOOTER_BYTES);
+  return std::move(table);
 }
 
 std::optional<TermHeads> TermHeads::parse(std::span<const char> bytes, const heads::Kernel& kernel) {
@@ -190,7 +169,34 @@ std::optional<TermHeads> TermHeads::parse(std::span<const char> bytes, const hea
   view.table.topStarts = (const char*)view.table.topCodes + extents.topCodes;
   view.scan = kernel.scan;
   if (read<uint32_t>(view.table.topStarts, view.table.tops) != view.headCount) return {};
+  view.table.firstTop = 0;
+  view.table.endTop = view.table.tops;
   return view;
+}
+
+TermHeads TermHeads::within(int64_t lo, int64_t hi) const {
+  if (lo == 0 && hi == terms) return *this;
+  TermHeads part = *this;
+  part.table.firstTop = lo < hi ? topOf(lo) : 0;
+  part.table.endTop = lo < hi ? topOf(hi - 1) + 1 : 0;
+  return part;
+}
+
+// The top that holds a term.
+uint32_t TermHeads::topOf(int64_t term) const {
+  auto lastUpTo = [](const char* values, uint32_t count, uint32_t limit) {
+    return screaming::gallopLowerBound(0, count, limit + 1, [&](int64_t i) { return read<uint32_t>(values, (size_t)i); }) - 1;
+  };
+  auto sample = lastUpTo(samples, headCount / CHUNK + 1, (uint32_t)term);
+  uint32_t first = read<uint32_t>(samples, (size_t)sample);
+  // The set bits up to the term, from that of the sampled head on.
+  auto word = (int64_t)first / 64;
+  uint64_t bits = read<uint64_t>(starts, (size_t)word) & (~0ull << (first % 64));
+  int64_t started = 0;
+  for (; word < term / 64; bits = read<uint64_t>(starts, (size_t)++word)) started += std::popcount(bits);
+  started += std::popcount(bits & (~0ull >> (63 - term % 64)));
+  auto head = (uint32_t)(sample * (int64_t)CHUNK + started - 1);
+  return (uint32_t)lastUpTo(table.topStarts, table.tops, head);
 }
 
 int64_t TermHeads::Ordinals::firstTerm(uint32_t target) {
@@ -213,15 +219,23 @@ int64_t TermHeads::Ordinals::firstTerm(uint32_t target) {
 }
 
 uint64_t TermHeads::find(const SimilarPattern& pattern, heads::Ranges& found) const {
-  assert(pattern.exactLead().empty() && pattern.maxEdits() >= 1);
+  assert(helps(pattern));
   heads::Pattern p;
-  auto units = pattern.units();
-  p.units = (int)std::min(units.size(), p.codes.size());
   p.edits = pattern.maxEdits();
   p.prefix = pattern.isPrefix();
   p.swaps = pattern.transpositions();
-  p.exact = std::ranges::all_of(units.first((size_t)p.units), [](uint32_t unit) { return unit < 0x80; });
-  for (size_t i = 0; i < (size_t)p.units; i++) p.codes[i] = codeOf(units[i]);
+  p.exact = true;
+  // Takes the units there is room for. The lead fits.
+  auto take = [&](std::span<const uint32_t> units, auto& codes) {
+    size_t n = std::min(units.size(), codes.size());
+    for (size_t i = 0; i < n; i++) {
+      codes[i] = codeOf(units[i]);
+      p.exact &= units[i] < 0x80;
+    }
+    return (int)n;
+  };
+  p.leadUnits = take(pattern.leadUnits(), p.lead);
+  p.units = take(pattern.units(), p.codes);
   heads::Ranges tops;
   uint64_t compared = scan(table, p, tops, found);
   found.merge(tops);

@@ -1131,6 +1131,12 @@ public:
     void adviseNext(const TermsEnum& terms);
   public:
     Scan(const TermsEnum& terms, uint64_t blockWindow);
+    // The window for each of `scans` side by side: a fraction of the cache,
+    // leaving room for prefetched windows, concurrent builds, point reads and
+    // physical chunk rounding.
+    static uint64_t windowFor(uint64_t cacheBytes, uint64_t scans) {
+      return std::min<uint64_t>(4 << 20, std::bit_floor(cacheBytes / 8 / scans));
+    }
     void adviseFirst(ReadRound& round);
   };
 

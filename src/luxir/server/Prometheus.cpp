@@ -125,6 +125,7 @@ void service(Renderer& r, const api::ServiceStats& s) {
   r.counter("luxir_ingest_delete_ids_total", "Accepted delete IDs, not the number of matching documents removed.", (double)s.delete_ids_accepted);
   for (auto [kind, activity] : {std::pair{"flush", &s.flush}, {"commit", &s.commit}, {"merge_publish", &s.merge_publish},
                                 {"delete_pass", &s.delete_pass}, {"merge", &s.merge}, {"vector_build", &s.vector_build},
+                                {"fuzzy_table_build", &s.fuzzy_table_build},
                                 {"reader_refresh", &s.reader_refresh},
                                 {"reader_wait", &s.reader_wait}})
     r.activity("luxir_background", "luxir_background_duration_seconds", *activity, s.background_duration_bounds,
@@ -216,6 +217,15 @@ void memory(Renderer& r, const api::MemoryStats& m) {
     r.gauge("luxir_field_metadata_objects", "Cached field metadata objects. The live_view part counts child live-doc views and vector rank-liveness views, including those that borrow bitmap words.", (double)count, labels);
     r.gauge("luxir_field_metadata_bytes", "Cached field metadata payload bytes, excluding allocator overhead.", (double)bytes, labels);
   }
+  const auto& t = m.fuzzy_tables;
+  r.gauge("luxir_fuzzy_tables", "Tables in memory for finding similar terms, one for each segment and field that has one.", (double)t.tables);
+  r.gauge("luxir_fuzzy_tables_bytes", "Memory of those tables and of the builds under way.", (double)t.bytes);
+  if (t.max_bytes) r.gauge("luxir_fuzzy_tables_max_bytes", "Limit on that memory; zero means that no tables are built. Absent when unlimited.", (double)*t.max_bytes);
+  r.counter("luxir_fuzzy_tables_refusals_total", "Builds of such tables that found no room.", (double)t.refused);
+  r.counter("luxir_fuzzy_tables_evictions_total", "Tables that gave way to others.", (double)t.evicted);
+  constexpr std::string_view lookups = "Searches of a segment's terms for similar ones, by whether a table was there; fields with few terms, which need none, are not counted.";
+  for (auto [table, count] : {std::pair{"yes", t.lookups_with_table}, {"no", t.lookups_without_table}})
+    r.counter("luxir_fuzzy_tables_lookups_total", lookups, (double)count, PrometheusText::label("table", table));
   r.gauge("luxir_allocator_stats_available", "Whether jemalloc statistics are available.", m.jemalloc.has_value());
   if (!m.jemalloc) return;
   const auto& j = *m.jemalloc;

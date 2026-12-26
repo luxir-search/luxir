@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ReaderManager.h"
+#include "TermHeadsCache.h"
 #include "luxir/reader/OwnershipShape.h"
 #include "luxir/store/Manifest.h"
 #include "luxir/store/OperationReadScope.h"
@@ -30,7 +31,7 @@ std::shared_ptr<IndexReader> ReaderManager::prepare(const CommitSnapshot& snapsh
   // previous reader only lends its segments; publish() swaps under the lock.
   auto previous = indexReader.load(std::memory_order_acquire);
   Signal::emit("indexReaderPreparing", this);
-  auto prepared = std::make_shared<IndexReader>(source, snapshot, previous.get(), filterCache);
+  auto prepared = std::make_shared<IndexReader>(source, snapshot, previous.get(), ReaderCaches{filterCache, termHeads});
   if (auto nanos = nanosSince(started); logs::slow(logs::settings().slowIndexMs, nanos)) {
     LOG_INFO("slow reader prepare: collection='{}' took={:.0f}ms segments={}", logName, logs::millis(nanos),
              prepared->segments().size());
@@ -49,6 +50,8 @@ void ReaderManager::publish(std::shared_ptr<const CommitSnapshot> snapshot, std:
                             bool idle) {
   // Dropped after the lock: the last reference can release many sources.
   std::shared_ptr<IndexReader> released;
+  auto current = snapshot;
+  auto reader = opened;
   std::unique_lock lock(indexReaderMutex, std::defer_lock);
   if (opened) {
     // A durable snapshot still publishes after close(); a closed manager
@@ -72,6 +75,10 @@ void ReaderManager::publish(std::shared_ptr<const CommitSnapshot> snapshot, std:
     lock.unlock();
     readerChanged.notify_all();  // waiters may now have the reader they need
   }
+  if (termHeads) {
+    termHeads->published(*current);
+    if (reader) termHeads->opened(*reader);
+  }
 }
 
 void ReaderManager::testSetFilterCache(std::shared_ptr<FilterCache> cache) {
@@ -89,6 +96,7 @@ void ReaderManager::testReset() {
   published.store(nullptr);
   indexReader.store(nullptr, std::memory_order_release);
   filterCache = std::make_shared<FilterCache>(originalFilterCacheConfig);
+  if (termHeads) termHeads->clear();
   changes++;
   readerChanged.notify_all();
 }
@@ -138,7 +146,7 @@ std::shared_ptr<IndexReader> ReaderManager::openReader(uint64_t freshness_us, Cl
   // their deadline or cancellation, and are counted. A publish() or close()
   // wakes them too.
   std::shared_ptr<IndexReader> reader;
-  std::shared_ptr<FilterCache> cache;
+  ReaderCaches caches;
   uint64_t attempt = 0;
   uint64_t openedAt = 0;  // `changes` when this open began
   MetricScope wait;
@@ -192,7 +200,7 @@ std::shared_ptr<IndexReader> ReaderManager::openReader(uint64_t freshness_us, Cl
     opening = true;
     attempt = ++openAttempts;
     openedAt = changes;
-    cache = filterCache;
+    caches = {filterCache, termHeads};
     wait.finish(MetricOutcome::OK);
   }
   auto finished = scope_guard([this] {
@@ -217,7 +225,7 @@ std::shared_ptr<IndexReader> ReaderManager::openReader(uint64_t freshness_us, Cl
       if (!snapshot) throw ApiError(ErrorKind::UNAVAILABLE, "snapshot_unavailable", "no snapshot installed");
       try {
         Signal::emit("indexReaderOpening", this);
-        return std::make_shared<IndexReader>(dir, *snapshot, previous, cache);
+        return std::make_shared<IndexReader>(dir, *snapshot, previous, caches);
       } catch (...) {
         if (snapshot == published.load()) throw;
       }
@@ -229,6 +237,7 @@ std::shared_ptr<IndexReader> ReaderManager::openReader(uint64_t freshness_us, Cl
     Signal::emit("indexReaderOpened", this);
     // Hints can run ahead of published; the reopen path follows owning state.
     while (published.load()->schema->gen_ > opened->schema()->gen_) opened = openPublished(opened.get());
+    if (caches.termHeads) caches.termHeads->opened(*opened);
   } catch (...) {
     // Recorded before `finished` clears `opening`, so every waiter it wakes
     // sees the failure. A later search opens again.

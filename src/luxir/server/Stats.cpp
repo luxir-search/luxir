@@ -138,6 +138,16 @@ void fillMemoryStats(LuxirNode& node, api::MemoryStats& memory) {
     out.passes = stats.passes;
     out.discarded_chunks = stats.discardedChunks;
   }
+  auto tables = node.getTermHeads().stats();
+  memory.fuzzy_tables = {
+      .tables = tables.tables,
+      .bytes = tables.bytes,
+      .max_bytes = tables.maxBytes == TermHeadsCache::UNLIMITED ? std::nullopt : std::optional(tables.maxBytes),
+      .refused = tables.refused,
+      .evicted = tables.evicted,
+      .lookups_with_table = tables.lookupsWith,
+      .lookups_without_table = tables.lookupsWithout,
+  };
   auto& fields = memory.field_metadata;
   // Keep the exported API names for the field-cache page-pointer arrays.
   fields.directories = fieldMetadataMemory.pagePointerArrays.load(std::memory_order_relaxed);
@@ -295,6 +305,7 @@ void fillServiceStats(LuxirNode& node, api::ServiceStats& dst, std::pmr::memory_
   fillActivity(dst.delete_pass, counts, metricActivity(MetricStage::DELETE_PASS), resource);
   fillActivity(dst.merge, counts, metricActivity(MetricStage::MERGE), resource);
   fillActivity(dst.vector_build, counts, metricActivity(MetricStage::VECTOR_BUILD), resource);
+  fillActivity(dst.fuzzy_table_build, counts, metricActivity(MetricStage::FUZZY_TABLE_BUILD), resource);
   fillActivity(dst.reader_refresh, counts, metricActivity(MetricStage::READER_REFRESH), resource);
   fillActivity(dst.reader_wait, counts, metricActivity(MetricStage::READER_WAIT), resource);
   auto control = node.getControlExecutor().stats();

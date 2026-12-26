@@ -39,12 +39,11 @@ namespace luxir {
 //   top codes    u8[3 * tops]   All first codes, all second, all third.
 //   top starts   u32[tops + 1]  First head of each top, then the head count.
 //   footer       u8 version, u8 zero[3], u32 terms, u32 heads, u32 tops
-// The parts are in the order a writer can complete them: codes go out while
-// terms arrive, and the rest is small.
 class TermHeads {
 public:
   static constexpr uint8_t VERSION = 1;
   static constexpr size_t FOOTER_BYTES = 16;
+  static constexpr uint64_t NONE = ~0ull;  // Not the codes of any term.
 
   // One byte per code point: ASCII as it is, with zero moved out of the way of
   // heads::PADDING, and all others spread over the remaining codes.
@@ -53,21 +52,48 @@ public:
     return (uint8_t)(0x81 + unit % 127);
   }
 
-  // Takes a dictionary's terms in order. Holds the table built so far and the
-  // heads that are not in it yet.
+  // Whether a table helps to find the terms similar to a pattern. Without edits
+  // none is needed. Behind an exact lead longer than a top, a head shows too
+  // little of the rest to do better than a walk. And a lead that ends inside a
+  // code point does not show in the codes, as a term may complete it.
+  static bool helps(const SimilarPattern& pattern) {
+    auto lead = pattern.leadUnits();
+    return pattern.maxEdits() > 0 && lead.size() <= heads::TOP_UNITS
+        && (lead.empty() || !(lead.back() & fuzzy_units::INVALID_UNIT));
+  }
+
+  class Builder;
+
+  // Takes a dictionary's terms in order and tells how large their table is.
+  class Counter {
+    friend class Builder;
+    uint64_t last = NONE;  // Codes of the last term.
+    uint32_t terms = 0;
+    uint32_t heads = 0;
+    uint32_t tops = 0;
+
+  public:
+    void add(std::string_view term);
+    size_t tableBytes() const;
+  };
+
+  // Takes the terms that were counted, in the same order, and writes each part
+  // of the table to its place. So a build never holds more than the table.
   class Builder {
     static constexpr size_t PENDING = 1024;
-    static constexpr uint64_t NONE = ~0ull;  // Not the codes of any term.
 
-    std::vector<char> codes;
-    std::vector<uint64_t> starts;
-    std::vector<uint32_t> samples;
-    std::vector<uint8_t> topCodes[heads::TOP_UNITS];
-    std::vector<uint32_t> topStarts;
+    const Counter counted;
+    std::vector<char> table;
+    char* codes;      // Where the next chunk goes.
+    char* starts;     // The others are where their part begins.
+    char* samples;
+    char* topCodes;
+    char* topStarts;
     uint8_t chunk[heads::UNITS - heads::TOP_UNITS][heads::CHUNK];
     size_t chunkHeads = 0;
     uint64_t lastTop = NONE;
     uint32_t headCount = 0;
+    uint32_t topCount = 0;
 
     // Codes and first terms of the pending heads. A head's codes are in one
     // number, the first in the low byte. Each term is written behind the last
@@ -79,19 +105,14 @@ public:
     uint64_t last = NONE;  // Codes of the last term.
     uint32_t terms = 0;
 
-    void addCodes(uint64_t codes);
     void flushPending();
     void startHead(uint64_t codes, uint32_t term);
     void flushChunk();
+    void startAt(uint32_t term);
 
   public:
+    explicit Builder(const Counter& counted);
     void add(std::string_view term);
-    // Goes on with the terms of `next`, which all sort after these. The result
-    // is the one of a single builder, so parts of a dictionary can be built at
-    // the same time.
-    void append(Builder&& next);
-    uint32_t numTerms() const { return terms; }
-    size_t sizeInBytes() const;
     std::vector<char> finish();
   };
 
@@ -124,6 +145,8 @@ private:
 
   TermHeads() = default;
 
+  uint32_t topOf(int64_t term) const;
+
 public:
   // The table in `bytes`, which must outlive it, or none when they are not one.
   static std::optional<TermHeads> parse(std::span<const char> bytes,
@@ -133,9 +156,13 @@ public:
   uint32_t numHeads() const { return headCount; }
   uint32_t numTops() const { return table.tops; }
 
-  // Adds the heads that can hold a term within the pattern's one or two edits,
-  // in order, and returns how many tops and heads it compared. The pattern has
-  // no exact lead.
+  // This table for searches of only the terms [lo, hi): find() skips the tops
+  // that hold none of them. It may still find heads of other terms.
+  TermHeads within(int64_t lo, int64_t hi) const;
+
+  // Adds the heads that can hold a term within the pattern's distance, in
+  // order, and returns how many tops and heads it compared. Only for patterns
+  // that a table helps with.
   uint64_t find(const SimilarPattern& pattern, heads::Ranges& found) const;
 };
 

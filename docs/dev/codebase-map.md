@@ -133,7 +133,10 @@ locations, browse `src/luxir/<area>/`.
    - `TermHeads` is that table: how a dictionary's terms begin, as columns of bytes that
      `TermHeadsKernel` compares a vector register at a time (`TermHeadsKernelBody.inl` is
      the scan, included once per instruction set). Its builder takes the terms in order.
-     Only tests and benchmarks build one, and callers pass it to `visitSimilar`.
+     The tables are only in memory. A collection's `TermHeadsFields` (`search/`) keeps them by
+     field and segment, with how much each field was searched lately. A reader hands it to
+     each request's `TermHeadsSearch`, as it does the filter cache. The node's `TermHeadsCache`
+     builds the tables and bounds their memory.
    - `DocsEnum` returns the documents for a term found with the `TermsEnum`. Optionally returns term positions for each document.
    - `IntColReader` reads the doc-order numeric column. Numeric field classes
      store an order-preserving encoded int64. End-value ranks in the record

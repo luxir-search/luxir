@@ -22,6 +22,7 @@
 #include "oneapi/tbb/task_arena.h"
 #include "oneapi/tbb/task_scheduler_observer.h"
 #include "luxir/search/SearchEngine.h"
+#include "luxir/search/TermHeadsCache.h"
 #include "luxir/LuxirConfig.h"
 #include "luxir/util/InflightRegistry.h"
 #include "luxir/util/Metrics.h"
@@ -212,6 +213,8 @@ public:
     return indexRamBudget;
   }
 
+  TermHeadsCache& getTermHeads() { return *termHeads; }
+
   // Every transport admits updates through this before submitting them.
   UpdateAdmission& getUpdateAdmission() { return updateAdmission; }
   // For submitUpdate() (UpdateSubmission.h), the in-process update path.
@@ -293,6 +296,7 @@ private:
   ArenaThreadNamer indexThreadNamer{indexArena, "luxir_idx_", 1 + controlThreads + pluginControlThreads, true};
 
   IndexRamBudget indexRamBudget;
+  const std::shared_ptr<TermHeadsCache> termHeads = std::make_shared<TermHeadsCache>(indexArena, metrics);
   // Limits set from the resolved config in the constructor.  Declared ahead
   // of the collections: tickets of messages a closing writer drains release
   // into it.

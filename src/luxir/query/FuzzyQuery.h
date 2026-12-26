@@ -17,6 +17,7 @@
 #include "SimilarTerms.h"
 #include "TermQuery.h"
 #include "luxir/reader/SimilarRanges.h"
+#include "luxir/search/TermHeadsCache.h"
 #include "luxir/util/MemPool.h"
 #include "CatalogPredicates.h"
 
@@ -181,11 +182,11 @@ private:
     for (size_t s = 0; s < nSegs; s++) {
       auto* fieldInfo = cachedFieldInfo.segInfos.at(s);
       if (fieldInfo == nullptr) continue;
-      auto& postingsReader = context.topReader.segments()[s].postingsReader();
-      TermsEnum te(scratch, postingsReader, *fieldInfo);
+      auto& segment = context.topReader.segments()[s];
+      TermsEnum te(scratch, segment.postingsReader(), *fieldInfo);
+      auto table = context.termHeads().find(context.topReader, segment, *fieldInfo, te, pattern);
       int64_t expanded = 0;
-      // Segments hold no TermHeads table, so this walks the dictionary.
-      bool complete = visitSimilar(scratch, te, nullptr, pattern, budget.scanAllowance(),
+      bool complete = visitSimilar(scratch, te, table.get(), pattern, budget.scanAllowance(),
                                    [&](const SimilarRange& range) {
         expanded += range.hi - range.lo;
         if (allTerms && expanded > budget.maxExpansions()) budget.throwTooManyExpansions(describe());

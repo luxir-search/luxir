@@ -40,7 +40,15 @@ class FilterCache;
 class OrdMap;
 class ReadRound;
 class Schema;
+class TermHeadsFields;
 struct CommitSnapshot;
+
+// The caches that a snapshot's readers use. Without one of them the work it
+// would save is done each time.
+struct ReaderCaches {
+  std::shared_ptr<FilterCache> filters = {};
+  std::shared_ptr<TermHeadsFields> termHeads = {};
+};
 
 /// LiveDocs holds the live document bitmap for a segment
 class LiveDocs {
@@ -662,15 +670,15 @@ private:
   struct Snapshot {
     std::shared_ptr<PhysicalCore> core;
     std::shared_ptr<Schema> schema;
-    std::shared_ptr<FilterCache> filterCache;
+    ReaderCaches caches;
     uint64_t commitTime;
     uint64_t indexGen;
     std::mutex viewsMutex;
     std::map<std::string, std::weak_ptr<IndexReader>, std::less<>> views;
 
-    Snapshot(OpenedSnapshot opened, std::shared_ptr<FilterCache> filterCache)
+    Snapshot(OpenedSnapshot opened, ReaderCaches caches)
         : core(std::move(opened.core)), schema(std::move(opened.schema)),
-          filterCache(std::move(filterCache)), commitTime(opened.commitTime), indexGen(opened.indexGen) {}
+          caches(std::move(caches)), commitTime(opened.commitTime), indexGen(opened.indexGen) {}
   };
   const std::shared_ptr<Snapshot> snapshot;
   const std::shared_ptr<SpaceState> space;
@@ -724,7 +732,7 @@ private:
                                std::shared_ptr<const std::vector<std::byte>> manifest,
                                std::span<const std::weak_ptr<SegmentCore>> published = {});
 
-  IndexReader(OpenedSnapshot opened, std::shared_ptr<FilterCache> filterCache);
+  IndexReader(OpenedSnapshot opened, const IndexReader* previous, ReaderCaches caches);
   IndexReader(std::shared_ptr<Snapshot> snapshot, std::shared_ptr<SpaceState> space);
 
 public:
@@ -862,8 +870,10 @@ public:
   }
 
   FilterCache* filterCache() const noexcept {
-    return snapshot->filterCache.get();
+    return snapshot->caches.filters.get();
   }
+
+  TermHeadsFields* termHeads() const noexcept { return snapshot->caches.termHeads.get(); }
 
   // Fields some segment of this reader can project into a
   // DocList: column-backed fields (COLUMN_STORED, any non-BIN type) and the
@@ -894,12 +904,13 @@ public:
   std::span<const std::string> searchableFields();
 
   // Opens a published snapshot, reusing what it shares with previousReader
-  // and the cores its publisher holds open (CommitSnapshot::openCores).
+  // and the cores its publisher holds open (CommitSnapshot::openCores). A
+  // cache that is not given is the one of previousReader.
   IndexReader(Directory& dir, const CommitSnapshot& snapshot, IndexReader* previousReader = nullptr,
-              std::shared_ptr<FilterCache> filterCache = nullptr);
+              ReaderCaches caches = {});
   // Direct tools/tests: the newest durable root, or an empty index.
   explicit IndexReader(Directory& dir, IndexReader* previousReader = nullptr,
-                       std::shared_ptr<FilterCache> filterCache = nullptr);
+                       ReaderCaches caches = {});
 };
 
 }

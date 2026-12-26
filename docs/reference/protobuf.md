@@ -141,6 +141,7 @@ defaults and constraints are described in the comments and guides.
 - [`FollowerStatus`](#message-luxir.followerstatus)
 - [`Fusion`](#message-luxir.fusion)
 - [`FuzzyQuery`](#message-luxir.fuzzyquery)
+- [`FuzzyTablesStats`](#message-luxir.fuzzytablesstats)
 - [`GeoBoxQuery`](#message-luxir.geoboxquery)
 - [`GeoDistanceQuery`](#message-luxir.geodistancequery)
 - [`GeoLatLon`](#message-luxir.geolatlon)
@@ -1550,6 +1551,24 @@ Matches indexed terms within byte-wise Levenshtein distance of \`term\`. TEXT fi
 | <a id="field-luxir.fuzzyquery.rewrite"></a>[`rewrite`](#field-luxir.fuzzyquery.rewrite) | 8 | [`FuzzyRewrite`](#enum-luxir.fuzzyrewrite) | singular | How expanded terms become the query; see FuzzyRewrite. |
 | <a id="field-luxir.fuzzyquery.rewrite_size"></a>[`rewrite_size`](#field-luxir.fuzzyquery.rewrite_size) | 9 | `int32` | singular | Top-terms rewrites: keep at most this many closest terms (Lucene top\_terms\_N). Unset/0 = max\_expansions decides. Negative is rejected. |
 
+<a id="message-luxir.fuzzytablesstats"></a>
+
+### luxir.FuzzyTablesStats
+
+The tables in memory that fuzzy queries find similar terms with, one for each segment and field that needs it. Without its table a search walks the field's terms, which takes longer and finds the same.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.fuzzytablesstats.tables"></a>[`tables`](#field-luxir.fuzzytablesstats.tables) | 1 | `uint64` | singular |  |
+| <a id="field-luxir.fuzzytablesstats.bytes"></a>[`bytes`](#field-luxir.fuzzytablesstats.bytes) | 2 | `uint64` | singular | Of the tables and of the builds under way. |
+| <a id="field-luxir.fuzzytablesstats.max_bytes"></a>[`max_bytes`](#field-luxir.fuzzytablesstats.max_bytes) | 3 | `uint64` | optional | search.fuzzy-tables-max-bytes. Zero: no tables are built. Absent: unlimited. |
+| <a id="field-luxir.fuzzytablesstats.refused"></a>[`refused`](#field-luxir.fuzzytablesstats.refused) | 4 | `uint64` | singular | The rest are totals since the start. ServiceStats.fuzzy\_table\_build has the builds.<br><br>Builds that found no room and no tables that save clearly less. |
+| <a id="field-luxir.fuzzytablesstats.evicted"></a>[`evicted`](#field-luxir.fuzzytablesstats.evicted) | 5 | `uint64` | singular | Tables that gave way to others. |
+| <a id="field-luxir.fuzzytablesstats.lookups_with_table"></a>[`lookups_with_table`](#field-luxir.fuzzytablesstats.lookups_with_table) | 6 | `uint64` | singular | Searches of one segment's terms with a table, and without one where the field has enough terms for it. |
+| <a id="field-luxir.fuzzytablesstats.lookups_without_table"></a>[`lookups_without_table`](#field-luxir.fuzzytablesstats.lookups_without_table) | 7 | `uint64` | singular |  |
+
 <a id="message-luxir.geoboxquery"></a>
 
 ### luxir.GeoBoxQuery
@@ -2105,6 +2124,7 @@ Node memory: Luxir's own budgets and usage, and the process allocator's statisti
 | <a id="field-luxir.memorystats.search_node_request_bytes"></a>[`search_node_request_bytes`](#field-luxir.memorystats.search_node_request_bytes) | 41 | `uint64` | singular | Query memory tracked across all running searches, its node-wide ceiling (zero is unlimited), and the charges that ceiling refused. |
 | <a id="field-luxir.memorystats.search_node_request_limit_bytes"></a>[`search_node_request_limit_bytes`](#field-luxir.memorystats.search_node_request_limit_bytes) | 42 | `uint64` | singular |  |
 | <a id="field-luxir.memorystats.search_node_request_rejected"></a>[`search_node_request_rejected`](#field-luxir.memorystats.search_node_request_rejected) | 43 | `uint64` | singular |  |
+| <a id="field-luxir.memorystats.fuzzy_tables"></a>[`fuzzy_tables`](#field-luxir.memorystats.fuzzy_tables) | 44 | [`FuzzyTablesStats`](#message-luxir.fuzzytablesstats) | singular |  |
 
 <a id="message-luxir.mergepolicydef"></a>
 
@@ -3118,6 +3138,7 @@ Process-wide service counters since start. Counters reset on restart and cache-c
 | <a id="field-luxir.servicestats.delete_pass"></a>[`delete_pass`](#field-luxir.servicestats.delete_pass) | 22 | [`ActivityStats`](#message-luxir.activitystats) | singular | Delete passes, which apply deletes between commits without flushing, syncing or publishing. |
 | <a id="field-luxir.servicestats.merge"></a>[`merge`](#field-luxir.servicestats.merge) | 16 | [`ActivityStats`](#message-luxir.activitystats) | singular |  |
 | <a id="field-luxir.servicestats.vector_build"></a>[`vector_build`](#field-luxir.servicestats.vector_build) | 17 | [`ActivityStats`](#message-luxir.activitystats) | singular |  |
+| <a id="field-luxir.servicestats.fuzzy_table_build"></a>[`fuzzy_table_build`](#field-luxir.servicestats.fuzzy_table_build) | 91 | [`ActivityStats`](#message-luxir.activitystats) | singular | Tables for fuzzy queries. Refused and stopped builds count as cancelled. |
 | <a id="field-luxir.servicestats.reader_refresh"></a>[`reader_refresh`](#field-luxir.servicestats.reader_refresh) | 18 | [`ActivityStats`](#message-luxir.activitystats) | singular | Reader opens: on publication (commits, schema updates, replicated snapshots) and, when that open was skipped or failed, by a search. |
 | <a id="field-luxir.servicestats.reader_wait"></a>[`reader_wait`](#field-luxir.servicestats.reader_wait) | 90 | [`ActivityStats`](#message-luxir.activitystats) | singular | Searches that waited for another thread's reader open because the published reader did not satisfy their freshness\_ms or min\_commit. |
 | <a id="field-luxir.servicestats.control_threads"></a>[`control_threads`](#field-luxir.servicestats.control_threads) | 60 | `uint64` | singular | The control executor (server.control\_threads): administration, schema changes, collection lifecycle, replication transfers and timers, and detailed stats. |

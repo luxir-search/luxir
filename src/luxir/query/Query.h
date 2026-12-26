@@ -51,6 +51,7 @@ namespace luxir {
 class CatalogSummaryView;
 class QueryPruning;
 class ReadDeclarer;
+class TermHeadsSearch;
 
 class FanoutScope;
 class DocSet;
@@ -1384,6 +1385,7 @@ public:
     Limits limits;
     std::vector<api::Warning>* warnings = nullptr;
     std::shared_ptr<QueryPruning> pruning;
+    std::shared_ptr<TermHeadsSearch> similarTerms;  // The request's, or made by termHeads().
     std::string_view opName;
     std::vector<std::string>* proofNotes = nullptr;
     ExecutionProfileSink* profiles = nullptr;
@@ -1438,6 +1440,9 @@ public:
             filterCache, topReader);
       }
     }
+
+    // The searches for similar terms of the request.
+    TermHeadsSearch& termHeads();
 
     ~PlanningContext() {
       if (ownsFilterUses) filterUses->settle(std::uncaught_exceptions() == uncaught);
@@ -1763,6 +1768,8 @@ public:
     MultiTermBudget& multiTermBudget() const noexcept {
       return *limits.multiTermBudget;
     }
+
+    TermHeadsSearch& termHeads() { return planning.termHeads(); }
 
     google::protobuf::Arena& arena() const noexcept {
       return allocationArena;

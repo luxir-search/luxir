@@ -394,6 +394,10 @@ struct SearchConfig {
   // node_request_memory_exceeded. -1 = auto: half of max_ram_mb (the share
   // indexing leaves), or unlimited when max_ram_mb is; 0 = unlimited.
   int64_t node_request_memory_max_bytes = -1;
+  // Memory for the tables that find similar terms (TermHeadsCache), builds
+  // included. -1 = auto: a sixteenth of max_ram_mb, or unlimited when that is;
+  // 0 builds none.
+  int64_t fuzzy_tables_max_bytes = -1;
   // Term-dictionary expansion guards for prefix, wildcard, regex, string
   // range, and fuzzy queries (see MultiTermLimits). Zero is unlimited; a
   // request can never raise or disable them.

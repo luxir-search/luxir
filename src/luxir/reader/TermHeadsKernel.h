@@ -26,12 +26,16 @@ struct Table {
   const uint8_t* topCodes;  // TOP_UNITS columns.
   const char* topStarts;    // First head of each top and the head count, u32.
   uint32_t tops;
+  uint32_t firstTop;        // The tops to scan, up to endTop.
+  uint32_t endTop;
 };
 
 // The part of a pattern that heads can show. Longer patterns are cut.
 struct Pattern {
   static constexpr int MAX_UNITS = UNITS + MAX_EDITS + 1;
-  std::array<uint8_t, MAX_UNITS> codes{};
+  std::array<uint8_t, TOP_UNITS> lead{};  // Codes that a head must begin with.
+  int leadUnits = 0;
+  std::array<uint8_t, MAX_UNITS> codes{};  // The others follow, with edits.
   int units = 0;
   int edits = 0;  // 1 or 2.
   bool prefix = false;
@@ -65,7 +69,7 @@ public:
 };
 
 // Adds the matching heads: whole tops to `tops`, the others to `heads`. Returns
-// how many tops and heads it compared.
+// how many tops and heads it compared, not counting tops with another lead.
 using ScanFn = uint64_t (*)(const Table& table, const Pattern& pattern, Ranges& tops, Ranges& heads);
 
 struct Kernel {

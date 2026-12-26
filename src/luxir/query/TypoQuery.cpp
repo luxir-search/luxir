@@ -135,7 +135,7 @@ public:
       for (size_t f = 0; f < fields.size(); f++) {
         FieldBm25 corrections;
         for (const Spelling& s : edge.spellings) {
-          if (s.docFreq[f] == 0) continue;
+          if (s.in(f) == Spelling::Presence::ABSENT) continue;
           bool split = s.kind == Spelling::Kind::SPLIT;
           if (split && scored) context.bindDeferredFieldNorms(query, *fields[f]);
           Alternative& a = alternatives.emplace_back(Alternative{
@@ -1167,7 +1167,7 @@ void TypoQuery::visitImpl(QueryVisitor& visitor, Context& context, float boost) 
   for (const auto& edge : spellings(context).edges) {
     for (const Spelling& s : edge.spellings) {
       for (size_t f = 0; f < typed.fields.size(); f++) {
-        if (s.docFreq[f] == 0) continue;
+        if (s.in(f) == Spelling::Presence::ABSENT) continue;
         float weight = checkedBoostProduct(boost, typed.fields[f].weight * s.discount);
         if (s.kind != Spelling::Kind::SPLIT) {
           visitor.term(typed.fields[f].name, s.term, weight);

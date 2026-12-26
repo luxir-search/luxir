@@ -35,6 +35,7 @@
 #include "luxir/query/TermInSetQuery.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/query/TermRangeQuery.h"
+#include "luxir/search/TermHeadsCache.h"
 
 namespace luxir {
 
@@ -44,6 +45,11 @@ void Query::Weight::assertLogicalDomainConsumption() const {
       && "Weight consumes a domain absent from its logical query");
 }
 #endif
+
+TermHeadsSearch& Query::PlanningContext::termHeads() {
+  if (!similarTerms) similarTerms = std::make_shared<TermHeadsSearch>();
+  return *similarTerms;
+}
 
 AllQuery::Weight* AllQuery::createWeight(Context& context, int32_t flags,
                                          float multiplier) {

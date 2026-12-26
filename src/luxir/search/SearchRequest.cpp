@@ -11,6 +11,7 @@
 
 #include "SearchEngine.h"
 #include "OwnershipRelation.h"
+#include "TermHeadsCache.h"
 #include "luxir/api/build.h"
 #include "luxir/search/SearchOverrides.h"
 #include "luxir/search/ops/SearchOp.h"
@@ -71,6 +72,7 @@ Query::PlanningContext* SearchRequest::createPlanningContext(IndexReader& view) 
                        .limitedScans = searchConfig.multiterm_max_terms_examined > 0},
       scoped ? scoped->uses : filterUses, &memoryTracker, proto.profile ? this : nullptr);
   planning->pruning = pruning;
+  planning->similarTerms = similarTerms;
   planning->proofNotes = resolvedFields;
   planning->sharedTermFacts = scoped ? &scoped->termFacts : &termFacts;
   planning->termReadCheckpoint = {this, checkTermRead};
@@ -237,6 +239,7 @@ SearchRequest::SearchRequest(SearchEngine& engine, const ReqProto& proto,
           .maxPostings = searchConfig.multiterm_max_postings,
       }),
       pruning(std::make_shared<QueryPruning>()),
+      similarTerms(std::make_shared<TermHeadsSearch>()),
       proto(proto), arena(arena),
       adviceBudget(searchConfig.read_ahead_max_bytes),
       readPins(engine.requestPinBytes()),

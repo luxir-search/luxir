@@ -9,6 +9,7 @@
 #include <map>
 #include <optional>
 #include <random>
+#include <ranges>
 #include <set>
 #include <span>
 #include <string>
@@ -28,13 +29,13 @@ using namespace luxir::test;
 namespace {
 
 // Words of few distinct units, so that random ones are often a few edits apart:
-// ASCII, the control characters 0 and 1, two- to four-byte code points, and
-// bytes that are not UTF-8.
+// ASCII, the control characters 0 and 1, two- to four-byte code points (two of
+// them with the same code), and bytes that are not UTF-8.
 std::string randomWord(std::mt19937& rng, int minUnits, int maxUnits) {
   using namespace std::string_view_literals;
   static constexpr std::string_view UNITS[] = {
-    "a"sv, "a"sv, "b"sv, "b"sv, "c"sv, "\0"sv, "\x01"sv, "\x7f"sv, "\u00e9"sv, "\u0436"sv,
-    "\u65e5"sv, "\U0001f600"sv, "\x80"sv, "\xc3"sv, "\xe6\x97"sv, "\xff"sv,
+    "a"sv, "a"sv, "b"sv, "b"sv, "c"sv, "\0"sv, "\x01"sv, "\x7f"sv, "\u00e9"sv, "\u0168"sv,
+    "\u0436"sv, "\u65e5"sv, "\U0001f600"sv, "\x80"sv, "\xc3"sv, "\xe6\x97"sv, "\xff"sv,
   };
   // Mostly plain words, as in real text.
   size_t choices = rng() % 3 == 0 ? std::size(UNITS) : 5;
@@ -171,14 +172,19 @@ void expectSimilar(MemPool& pool, TermsEnum& te, std::span<const TermHeads> tabl
                    const SimilarPattern& pattern) {
   SCOPED_TRACE(describe(pattern));
   auto expected = bruteForce(pool, te, pattern);
+  auto [lo, hi] = similar::termsWith(te, pattern.exactLead());
   for (int kernel = -1; kernel < (int)tables.size(); kernel++) {
     SCOPED_TRACE(kernel < 0 ? "walk" : heads::supported()[(size_t)kernel].name);
-    std::vector<SimilarRange> found;
-    ASSERT_TRUE(visitSimilar(pool, te, kernel < 0 ? nullptr : &tables[(size_t)kernel], pattern, nullptr,
-                             [&](const SimilarRange& range) {
-      for (int64_t ord = range.lo; ord < range.hi; ord++) found.push_back({ord, ord + 1, range.edits});
-    }));
-    ASSERT_TRUE(found == expected) << found.size() << " terms, not " << expected.size();
+    // Behind an exact lead, a table can be asked for only those terms.
+    for (bool part : {false, true}) {
+      std::optional<TermHeads> table;
+      if (kernel >= 0) table = part ? tables[(size_t)kernel].within(lo, hi) : tables[(size_t)kernel];
+      std::vector<SimilarRange> found;
+      ASSERT_TRUE(visitSimilar(pool, te, table ? &*table : nullptr, pattern, nullptr, [&](const SimilarRange& range) {
+        for (int64_t ord = range.lo; ord < range.hi; ord++) found.push_back({ord, ord + 1, range.edits});
+      }));
+      ASSERT_TRUE(found == expected) << found.size() << " terms, not " << expected.size() << (part ? ", part" : "");
+    }
   }
 
   auto next = expected.begin();
@@ -195,7 +201,7 @@ void expectSimilar(MemPool& pool, TermsEnum& te, std::span<const TermHeads> tabl
 class SimilarTermsTest : public LuxirTest {};
 
 TEST_F(SimilarTermsTest, matchesBruteForce) {
-  std::mt19937 rng(20261222);
+  std::mt19937 rng((uint32_t)rng_seed + 20261222);
   for (size_t size : {1, 2, 7, 31, 32, 33, 63, 64, 65, 300}) {
     auto words = randomVocabulary(rng, size, size % 2 ? 4 : 9);
     Dictionaries dictionaries({words});
@@ -206,7 +212,7 @@ TEST_F(SimilarTermsTest, matchesBruteForce) {
         if (i % 2) text = std::next(words.begin(), (ptrdiff_t)(rng() % words.size()))->substr(0, rng() % 8);
         for (int edits = 0; edits <= 2; edits++) {
           for (int flags = 0; flags < 4; flags++) {
-            for (int exact : {0, 0, 1, 2, 9}) {
+            for (int exact : {0, 1, 2, 3, 4, 9}) {
               auto guard = dictionaries.index.pool.rewindScopeGuard();
               expectSimilar(guard.pool(), te, tables, SimilarPattern(text, edits, flags & 1, flags & 2, exact));
             }
@@ -252,7 +258,7 @@ TEST_F(SimilarTermsTest, longWords) {
 }
 
 TEST_F(SimilarTermsTest, mergesSegmentsBeforeChoosing) {
-  std::mt19937 rng(7);
+  std::mt19937 rng((uint32_t)rng_seed + 7);
   std::vector<std::set<std::string>> segments;
   for (int i = 0; i < 4; i++) segments.push_back(randomVocabulary(rng, 150, 5));
   Dictionaries dictionaries(segments);
@@ -301,16 +307,18 @@ TEST_F(SimilarTermsTest, mergesSegmentsBeforeChoosing) {
 
 // The scan says so when the allowance ends it, and charges the same terms
 // however many it is allowed: some for a scan without matches, and every match.
+// An exact lead saves some.
 TEST_F(SimilarTermsTest, stopsAtTheAllowance) {
-  std::mt19937 rng(11);
+  std::mt19937 rng((uint32_t)rng_seed + 11);
   Dictionaries dictionaries({randomVocabulary(rng, 1000, 9)});
   auto& pool = dictionaries.index.pool;
   dictionaries.eachSegment([&](TermsEnum& te, std::span<const TermHeads> tables) {
     for (std::string_view text : {"ab", "abcabca", "zzzzzz"}) {
       for (int edits = 0; edits <= 2; edits++) {
-        for (int flags = 0; flags < 4; flags++) {
-          const TermHeads* table = flags & 1 ? &tables.back() : nullptr;
-          SimilarPattern pattern(text, edits, flags & 2);
+        int64_t allTerms = 0;
+        for (int flags = 0; flags < 8; flags++) {
+          const TermHeads* table = flags & 2 ? &tables.back() : nullptr;
+          SimilarPattern pattern(text, edits, flags & 4, true, flags & 1);
           SCOPED_TRACE(describe(pattern));
           int64_t matches = 0;
           auto examined = [&](int64_t limit, bool& complete) {
@@ -324,7 +332,12 @@ TEST_F(SimilarTermsTest, stopsAtTheAllowance) {
           int64_t all = examined(1 << 20, complete);
           ASSERT_TRUE(complete);
           EXPECT_GE(all, matches);
-          EXPECT_TRUE(all > 0 || edits == 0);
+          if (flags & 1) {
+            EXPECT_LE(all, allTerms);
+          } else {
+            allTerms = all;
+            EXPECT_TRUE(all > 0 || edits == 0);
+          }
           if (edits == 0 && !pattern.isPrefix()) {
             FuzzySeekEnum walk(pool, te, pattern);
             while (walk.next()) {}
@@ -341,10 +354,65 @@ TEST_F(SimilarTermsTest, stopsAtTheAllowance) {
   });
 }
 
+// Whatever the terms look like, a table does not raise by much what a search is
+// charged: five times at most, and one for every 256 heads that it compares.
+TEST_F(SimilarTermsTest, chargesNotMuchMoreThanTheWalk) {
+  std::mt19937 rng((uint32_t)rng_seed + 29);
+  auto letters = [&](size_t atLeast, size_t atMost, uint32_t count = 26) {
+    std::string out;
+    for (size_t n = atLeast + rng() % (atMost - atLeast + 1); n > 0; n--) out += (char)('a' + rng() % count);
+    return out;
+  };
+  for (int round = 0; round < 12; round++) {
+    // Beginnings with endings: from words that have little in common to a few
+    // long beginnings of all terms, and words of syllables.
+    size_t size = scaleTestWork(20000);
+    size_t beginnings = 1 + rng() % (round % 2 ? 50 : 3000);
+    size_t length = 1 + rng() % 12;
+    uint32_t alphabet = round % 3 ? 26 : 6;
+    int parts = 1 + (int)(rng() % 4);
+    std::vector<std::string> begins;
+    for (size_t i = 0; i < beginnings; i++) begins.push_back(letters(1, length, alphabet));
+    std::set<std::string> words;
+    for (size_t tries = 0; words.size() < size && tries < 3 * size; tries++) {
+      std::string word;
+      for (int part = 0; part < parts; part++) word += begins[rng() % beginnings];
+      words.insert(word + letters(0, 5, alphabet));
+    }
+    Dictionaries dictionaries({words});
+    dictionaries.eachSegment([&](TermsEnum& te, std::span<const TermHeads> tables) {
+      double walks = 0;
+      double searches = 0;
+      for (int i = 0; i < 400; i++) {
+        auto guard = dictionaries.index.pool.rewindScopeGuard();
+        te.seekOrd((int64_t)(rng() % (uint64_t)te.numTerms()));
+        std::string text((std::string_view)te.term());
+        for (size_t n = 1 + rng() % 2; n > 0; n--) text[rng() % text.size()] = (char)('a' + rng() % alphabet);
+        if (i & 1) text.resize(std::max<size_t>(3, text.size() * 2 / 3));
+        SimilarPattern pattern(text, 1 + i / 2 % 2, i & 1, true, i / 4 % 4);
+        auto [lo, hi] = similar::termsWith(te, pattern.exactLead());
+        if (hi - lo < 256) continue;  // is walked
+        auto charged = [&](const TermHeads* table) {
+          Allowance allowance(1 << 30);
+          EXPECT_TRUE(visitSimilar(guard.pool(), te, table, pattern, &allowance, [](const SimilarRange&) {}));
+          return (double)((1 << 30) - allowance.left);
+        };
+        auto part = tables.back().within(lo, hi);
+        double walk = charged(nullptr);
+        double search = charged(&part);
+        walks += walk;
+        searches += search;
+        EXPECT_LE(search, 5 * walk + part.numHeads() / 256 + 4) << describe(pattern);
+      }
+      EXPECT_LE(searches, 1.5 * walks);
+    });
+  }
+}
+
 // Runs of terms that share a head are long enough to be walked, and some of
 // their beginnings end inside a code point that a neighbor completes.
 TEST_F(SimilarTermsTest, longRunsOfOneHead) {
-  std::mt19937 rng(5);
+  std::mt19937 rng((uint32_t)rng_seed + 5);
   std::set<std::string> words;
   for (std::string beginning : {"abcabc", "abcab\xc3", "abcab\u00e9", "abcab\xc3\xff", "\xe6\x97\u65e5\u65e5" "a"}) {
     for (int i = 0; i < 400; i++) words.insert(beginning + randomWord(rng, 0, 8));
@@ -355,15 +423,17 @@ TEST_F(SimilarTermsTest, longRunsOfOneHead) {
       std::string text = *std::next(words.begin(), (ptrdiff_t)(rng() % words.size()));
       text.resize(rng() % (text.size() + 1));
       text += randomWord(rng, 0, 2);
-      auto guard = dictionaries.index.pool.rewindScopeGuard();
-      expectSimilar(guard.pool(), te, tables, SimilarPattern(text, 1 + i % 2, i & 2, i & 4));
+      for (int exact = 0; exact <= 4; exact++) {
+        auto guard = dictionaries.index.pool.rewindScopeGuard();
+        expectSimilar(guard.pool(), te, tables, SimilarPattern(text, 1 + i % 2, i & 2, i & 4, exact));
+      }
     }
   });
 }
 
 // More heads than a kernel compares in one batch, with tops of every size.
 TEST_F(SimilarTermsTest, manyHeads) {
-  std::mt19937 rng(3);
+  std::mt19937 rng((uint32_t)rng_seed + 3);
   auto words = randomVocabulary(rng, scaleTestWork(20000), 9);
   Dictionaries dictionaries({words});
   dictionaries.eachSegment([&](TermsEnum& te, std::span<const TermHeads> tables) {
@@ -382,11 +452,12 @@ TEST_F(SimilarTermsTest, manyHeads) {
     ASSERT_EQ(head, tables[0].numHeads());
     EXPECT_EQ(te.numTerms(), forward.firstTerm(head));
 
-    for (int i = 0; i < 60 && !HasFatalFailure(); i++) {
+    for (int i = 0; i < 80 && !HasFatalFailure(); i++) {
       auto guard = dictionaries.index.pool.rewindScopeGuard();
       std::string text = randomWord(rng, 1, 9);
-      SimilarPattern pattern(text, 1 + i % 2, i & 2, i & 4);
+      SimilarPattern pattern(text, 1 + i % 2, i & 2, i & 4, i / 8 % 5);
       expectSimilar(guard.pool(), te, tables, pattern);
+      if (!TermHeads::helps(pattern)) continue;
       heads::Ranges expected;
       uint64_t compared = tables[0].find(pattern, expected);
       for (const auto& table : tables) {
@@ -399,9 +470,7 @@ TEST_F(SimilarTermsTest, manyHeads) {
 }
 
 TEST_F(SimilarTermsTest, rejectsOtherTables) {
-  TermHeads::Builder builder;
-  for (std::string_view word : {"a", "ab", "b"}) builder.add(word);
-  auto bytes = builder.finish();
+  auto bytes = buildTermHeads(std::vector<std::string>{"a", "ab", "b"});
   EXPECT_TRUE(TermHeads::parse(bytes));
   EXPECT_FALSE(TermHeads::parse(std::span(bytes).first(bytes.size() - 1)));
   EXPECT_FALSE(TermHeads::parse(std::span(bytes).subspan(1)));
@@ -409,7 +478,7 @@ TEST_F(SimilarTermsTest, rejectsOtherTables) {
   bytes[bytes.size() - TermHeads::FOOTER_BYTES]++;
   EXPECT_FALSE(TermHeads::parse(bytes));
 
-  auto empty = TermHeads::Builder().finish();
+  auto empty = buildTermHeads(std::vector<std::string>());
   heads::Ranges none;
   EXPECT_EQ(0, TermHeads::parse(empty).value().find(SimilarPattern("a", 2, true), none));
   EXPECT_TRUE(none.all().empty());
@@ -419,7 +488,7 @@ TEST_F(SimilarTermsTest, rejectsOtherTables) {
 // or a run of terms, and the last ones are fewer.
 TEST_F(SimilarTermsTest, buildsTheDocumentedLayout) {
   std::vector<std::vector<std::string>> dictionaries;
-  std::mt19937 rng(23);
+  std::mt19937 rng((uint32_t)rng_seed + 23);
   for (size_t size : {0, 1, 64, 5000}) {
     auto words = randomVocabulary(rng, size, 9);
     dictionaries.emplace_back(words.begin(), words.end());
@@ -435,40 +504,10 @@ TEST_F(SimilarTermsTest, buildsTheDocumentedLayout) {
     }
   }
   for (const auto& terms : dictionaries) {
-    TermHeads::Builder whole;
-    TermHeads::Builder joined;
-    TermHeads::Builder rest;
-    for (size_t i = 0; i < terms.size(); i++) {
-      // On its own, so that a sanitizer sees a read past the term.
-      std::vector<char> bytes(terms[i].begin(), terms[i].end());
-      std::string_view term(bytes.data(), bytes.size());
-      whole.add(term);
-      (i < terms.size() / 3 ? joined : rest).add(term);
-    }
-    joined.append(std::move(rest));
-    auto table = whole.finish();
+    // Each on its own, so that a sanitizer sees a read past the term.
+    std::vector<std::vector<char>> bytes;
+    for (const auto& term : terms) bytes.emplace_back(term.begin(), term.end());
+    auto table = buildTermHeads(bytes | std::views::transform([](const auto& term) { return std::string_view(term.data(), term.size()); }));
     EXPECT_TRUE(layOut(terms) == std::string_view(table.data(), table.size())) << terms.size() << " terms";
-    EXPECT_TRUE(table == joined.finish()) << terms.size() << " terms";
-  }
-}
-
-// Ranges of a dictionary built apart give the table of the whole one.
-TEST_F(SimilarTermsTest, appendsBuilders) {
-  std::mt19937 rng(17);
-  for (int round = 0; round < 20; round++) {
-    auto words = randomVocabulary(rng, 400, 9);
-    TermHeads::Builder whole;
-    TermHeads::Builder joined;
-    TermHeads::Builder part;
-    for (const auto& word : words) {
-      whole.add(word);
-      if (rng() % 100 == 0) {
-        joined.append(std::move(part));
-        part = {};
-      }
-      part.add(word);
-    }
-    joined.append(std::move(part));
-    EXPECT_EQ(whole.finish(), joined.finish());
   }
 }

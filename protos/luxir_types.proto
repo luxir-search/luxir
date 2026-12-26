@@ -2486,6 +2486,8 @@ message ServiceStats {
   ActivityStats delete_pass = 22;
   ActivityStats merge = 16;
   ActivityStats vector_build = 17;
+  // Tables for fuzzy queries. Refused and stopped builds count as cancelled.
+  ActivityStats fuzzy_table_build = 91;
   // Reader opens: on publication (commits, schema updates, replicated
   // snapshots) and, when that open was skipped or failed, by a search.
   ActivityStats reader_refresh = 18;
@@ -2847,6 +2849,24 @@ message RangeCacheStats {
   uint64 discarded_chunks = 30; // Chunks evicted.
 }
 
+// The tables in memory that fuzzy queries find similar terms with, one for each
+// segment and field that needs it. Without its table a search walks the field's
+// terms, which takes longer and finds the same.
+message FuzzyTablesStats {
+  uint64 tables = 1;
+  uint64 bytes = 2; // Of the tables and of the builds under way.
+  // search.fuzzy-tables-max-bytes. Zero: no tables are built. Absent: unlimited.
+  optional uint64 max_bytes = 3;
+  // The rest are totals since the start. ServiceStats.fuzzy_table_build has the
+  // builds.
+  uint64 refused = 4; // Builds that found no room and no tables that save clearly less.
+  uint64 evicted = 5; // Tables that gave way to others.
+  // Searches of one segment's terms with a table, and without one where the
+  // field has enough terms for it.
+  uint64 lookups_with_table = 6;
+  uint64 lookups_without_table = 7;
+}
+
 // Node memory: Luxir's own budgets and usage, and the process allocator's
 // statistics where the allocator reports them.
 message MemoryStats {
@@ -2875,6 +2895,7 @@ message MemoryStats {
   uint64 search_node_request_bytes = 41;
   uint64 search_node_request_limit_bytes = 42;
   uint64 search_node_request_rejected = 43;
+  FuzzyTablesStats fuzzy_tables = 44;
 }
 
 // Node-wide memory pressure admission. used_bytes excludes reclaimable page

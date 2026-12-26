@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <deque>
@@ -12,6 +13,7 @@
 #include <map>
 #include <optional>
 #include <random>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -28,6 +30,7 @@
 #include "test/LuxirTest.h"
 #include "test/MembershipAsks.h"
 #include "test/SchemaBuilder.h"
+#include "test/TestTermHeads.h"
 #include "test/TypoOracle.h"
 
 using namespace luxir;
@@ -278,9 +281,11 @@ void expectSame(const Oracle& expected, size_t places, const Spellings& actual, 
 } // namespace
 
 TEST_F(TypoToleranceTest, spellings) {
+  SmallTermHeads tables;
   size_t splits = 0, marks = 0, corrections = 0, joins = 0;
-  for (int round = 0; round < 6; round++) {
+  for (int round = 0; round < 8; round++) {
     indexRandom(1 + (size_t)round % 4, 60);
+    if (round >= 4) tables.build(*reader);
     for (int i = 0; i < 40; i++) {
       auto q = randomQuery(1 + rng() % 4);
       Typed typed(q, rules());
@@ -389,6 +394,26 @@ TEST_F(TypoToleranceTest, fieldsWithOtherForms) {
             spell({{"summr", 0, 0}, {"wintr", 0, 1}, {"winters", 1, 1}, {"summrwintr", 0, 0, 2, Kind::JOIN}}));
 }
 
+namespace {
+
+// What a visitor of the query sees.
+std::string visited(const TypoQuery& query, Query::Context& context) {
+  struct : QueryVisitor {
+    std::string seen;
+    void term(std::string_view field, std::string_view text, float boost) override {
+      seen += std::format("{}:{}*{} ", field, text, boost);
+    }
+    void phrase(std::string_view field, std::span<const std::span<const std::string_view>> slots,
+                std::span<const int32_t>, int32_t, float boost) override {
+      seen += std::format("{}:{}+{}*{} ", field, slots[0][0], slots[1][0], boost);
+    }
+  } visitor;
+  query.visit(visitor, context);
+  return visitor.seen;
+}
+
+} // namespace
+
 // Only positions tell that two words are neighbors.
 TEST_F(TypoToleranceTest, twoWordsForOne) {
   SchemaBuilder schema;
@@ -407,107 +432,285 @@ TEST_F(TypoToleranceTest, twoWordsForOne) {
   TypoQuery query({places, fields, words}, 0.0f, 0);
   MemPool pool;
   Query::Context context(pool, *reader);
-  struct : QueryVisitor {
-    std::string seen;
-    void term(std::string_view field, std::string_view text, float boost) override {
-      seen += std::format("{}:{}*{} ", field, text, boost);
-    }
-    void phrase(std::string_view field, std::span<const std::span<const std::string_view>> slots,
-                std::span<const int32_t>, int32_t, float boost) override {
-      seen += std::format("{}:{}+{}*{} ", field, slots[0][0], slots[1][0], boost);
-    }
-  } visitor;
-  query.visit(visitor, context);
-  EXPECT_EQ("plain:newyork*1 body_w:new+york*1 ", visitor.seen);
+  EXPECT_EQ("plain:newyork*1 body_w:new+york*1 ", visited(query, context));
 }
 
-// However little is read first, the split is the one that most documents have.
-TEST_F(TypoToleranceTest, splitsAsIfAllWereCounted) {
-  size_t splits = 0;
-  for (int round = 0; round < 6; round++) {
+namespace {
+
+// The rule for splits, from the texts of all documents by field.
+struct SplitReference {
+  static constexpr int64_t BLOCK = 128;
+  static constexpr int64_t FEW = 16;
+
+  struct Sample {
+    int64_t docs = 0;  // with the rarer half
+    int64_t read = 0;
+    int64_t found = 0;
+
+    int64_t most() const { return found + docs - read; }
+    int64_t estimate() const { return found == 0 ? 0 : (int64_t)((double)found * (double)docs / (double)read); }
+  };
+
+  // Up to 128 documents of a segment that have the rarer half: whether they have both as neighbors.
+  using Block = std::vector<bool>;
+
+  // By field: what each round has seen.
+  using Rounds = std::vector<std::array<Sample, 3>>;
+
+  std::string first, second;  // empty if there is no split
+  Rounds rounds;
+  bool certain = false;       // at the latest from the last round
+  std::vector<Sample> known;  // by field, from the last round that was needed
+
+  static std::vector<std::string> wordsOf(const std::string& text) {
+    std::vector<std::string> words;
+    for (auto word : std::views::split(text, ' ')) words.emplace_back(word.begin(), word.end());
+    return words;
+  }
+
+  static std::vector<Block> blocksOf(const std::vector<std::string>& texts, IndexReader& reader,
+                                     const std::string& first, const std::string& second) {
+    std::vector<Block> blocks;
+    size_t base = 0;
+    for (const auto& segment : reader.segments()) {
+      Block hasFirst, hasSecond;  // the documents with each half: whether as neighbors
+      for (size_t doc = base; doc < base + (size_t)segment.maxDoc(); doc++) {
+        auto words = wordsOf(texts[doc]);
+        bool neighbors = std::ranges::adjacent_find(words, [&](const auto& a, const auto& b) {
+          return a == first && b == second;
+        }) != words.end();
+        if (std::ranges::contains(words, first)) hasFirst.push_back(neighbors);
+        if (std::ranges::contains(words, second)) hasSecond.push_back(neighbors);
+      }
+      base += (size_t)segment.maxDoc();
+      const Block& rarer = hasFirst.size() <= hasSecond.size() ? hasFirst : hasSecond;
+      for (size_t at = 0; at < rarer.size(); at += BLOCK) {
+        blocks.emplace_back(rarer.begin() + (int64_t)at, rarer.begin() + (int64_t)std::min(at + BLOCK, rarer.size()));
+      }
+    }
+    return blocks;
+  }
+
+  static Sample take(const std::vector<Block>& blocks, int64_t parts) {
+    Sample sample;
+    for (const Block& block : blocks) sample.docs += (int64_t)block.size();
+    auto read = [&](const Block& block) {
+      sample.read += (int64_t)block.size();
+      sample.found += std::ranges::count(block, true);
+    };
+    if (sample.docs <= parts * BLOCK) std::ranges::for_each(blocks, read);
+    else for (int64_t i = 0; i < parts; i++) read(blocks[(blocks.size() * (size_t)(3 * i + 1)) / (size_t)(3 * parts)]);
+    return sample;
+  }
+
+  static int64_t largest(const Rounds& rounds, int round, auto of) {
+    int64_t largest = 0;
+    for (const auto& field : rounds) largest = std::max(largest, std::invoke(of, field[(size_t)round]));
+    return largest;
+  }
+
+  SplitReference(const std::vector<std::vector<std::string>>& fields, IndexReader& reader,
+                 const std::string& word, int64_t parts) {
+    int64_t present = 1;
+    for (const auto& texts : fields) {
+      present = std::max<int64_t>(present, std::ranges::count_if(texts, [&](const auto& text) {
+        return std::ranges::contains(wordsOf(text), word);
+      }));
+    }
+    std::vector<Rounds> splits;
+    size_t best = 0;
+    int64_t bestCount = present - 1;
+    for (size_t at = 1; at < word.size(); at++) {
+      Rounds& split = splits.emplace_back();
+      for (const auto& texts : fields) {
+        auto blocks = blocksOf(texts, reader, word.substr(0, at), word.substr(at));
+        split.push_back({take(blocks, parts), take(blocks, 4 * parts), take(blocks, 16 * parts)});
+      }
+      // Only the last estimates count: what is certain before never disagrees with them.
+      int64_t count = largest(split, 2, &Sample::estimate);
+      if (count > bestCount) {
+        best = at;
+        bestCount = count;
+      }
+    }
+    if (best == 0) return;
+    first = word.substr(0, best);
+    second = word.substr(best);
+    rounds = splits[best - 1];
+    for (const auto& field : rounds) known.push_back(field[2]);
+    for (int round = 2; round >= 0; round--) {
+      int64_t least = largest(rounds, round, &Sample::found);
+      bool decided = least >= present;
+      for (size_t at = 1; at < word.size(); at++) {
+        if (at != best) decided = decided && largest(splits[at - 1], round, &Sample::most) < least + (at > best);
+      }
+      if (!decided) break;
+      certain = true;
+      for (size_t f = 0; f < known.size(); f++) {
+        bool all = known[f].read == known[f].docs;
+        if (!all && rounds[f][(size_t)round].found >= FEW) known[f] = rounds[f][(size_t)round];
+      }
+    }
+  }
+};
+
+} // namespace
+
+// Splits are chosen from samples of the documents that have both words, and as
+// if all were counted where there are no more than the samples hold.
+TEST_F(TypoToleranceTest, splitsFromSamples) {
+  size_t splits = 0, guessed = 0;
+  for (int round = 0; round < 5; round++) {
     std::string word;
     for (int i = 0; i < 6; i++) word += "abc"[rng() % 3];
     auto half = [&](size_t at, bool second) { return second ? word.substr(at) : word.substr(0, at); };
-    // Two of the splits are about as frequent, and all halves are common.
+    // Two of the splits are about as frequent, and their halves are common. The
+    // titles have those mostly the wrong way round.
     size_t frequent[] = {1 + rng() % 5, 1 + rng() % 5};
-    std::vector<std::string> bodies(2500);
-    for (std::string& body : bodies) {
-      for (size_t n = 1 + rng() % 4; n > 0; n--) {
-        size_t at = 1 + rng() % 5;
-        if (rng() % 8 == 0) body += half(frequent[rng() % 2], false) + " " + half(at = frequent[rng() % 2], true) + " ";
-        else body += (rng() % 40 == 0 ? word : half(at, rng() % 2 != 0)) + " ";
+    std::vector<std::pair<std::string, std::string>> texts(4000);
+    for (auto& [body, title] : texts) {
+      for (size_t n = 3 + rng() % 4; n > 0; n--) {
+        size_t at = frequent[rng() % 2];
+        if (rng() % 8 == 0) body += half(at, false) + " " + half(at, true) + " ";
+        else body += (rng() % 40 == 0 ? word : half(rng() % 2 == 0 ? at : 1 + rng() % 5, rng() % 2 != 0)) + " ";
       }
+      size_t at = frequent[rng() % 4 == 0];
+      bool right = rng() % 1000 == 0;
+      title = half(at, !right) + " " + half(at, right);
     }
-    if (round % 2 != 0) std::ranges::sort(bodies);
+    if (round % 2 != 0) std::ranges::sort(texts);
     helper.clear();
     helper.getIndexWriter()->setMergeFactor(100);
     std::vector<Doc> segment;
-    for (const std::string& body : bodies) {
-      segment.push_back(flatdoc("body_w", body));
-      if (&body != &bodies.back() && rng() % (round < 2 ? 5000 : 700) != 0) continue;
+    std::vector<std::vector<std::string>> byField(2);
+    for (const auto& text : texts) {
+      const auto& [body, title] = text;
+      byField[0].push_back(body);
+      byField[1].push_back(title);
+      segment.push_back(flatdoc("body_w", body, "title_w", title));
+      if (&text != &texts.back() && rng() % (round < 2 ? 100000 : 700) != 0) continue;
       ASSERT_TRUE(helper.indexAll(segment, UpdateMessage::COMMIT).success);
       segment.clear();
     }
     reader = helper.getIndexWriter()->snapshots.readers.getReader();
-    auto choose = [&](int64_t splitCount, int64_t sample) {
-      std::vector<TypedWords::Place> places(1);
-      std::vector<TypedWords::Field> fields{{"body_w"}};
-      std::vector<TypedWords::Word> words{{word}};
+    std::vector<TypedWords::Place> places(1);
+    std::vector<TypedWords::Field> fields{{"body_w"}, {"title_w"}};
+    std::vector<TypedWords::Word> words{{word}};
+    for (int64_t parts : {1, 2, 3, 100}) {
+      SplitReference expected(byField, *reader, word, parts);
+      SCOPED_TRACE(std::format("{} as {} {}, {} segments, {} parts", word, expected.first, expected.second,
+                               reader->segments().size(), parts));
       MemPool pool;
       Query::Context context(pool, *reader);
-      TypedWords typed{places, fields, words, {.splitCount = splitCount, .splitSample = sample}};
-      auto spellings = Spellings::choose(context, typed).edges[0].spellings;
-      auto split = std::ranges::find(spellings, Spelling::Kind::SPLIT, &Spelling::kind);
-      return split == spellings.end() ? std::pair(std::string(), (int64_t)0)
-          : std::pair(std::string(split->term) + " " + std::string(split->second), split->count);
-    };
-    auto [expected, count] = choose(5000, 1 << 30);
-    splits += !expected.empty();
-    for (int64_t sample : {1, 300, 900}) {
-      SCOPED_TRACE(std::format("{} of {}, {} segments, {} read first", word, count, reader->segments().size(), sample));
-      EXPECT_EQ(expected, choose(5000, sample).first);
+      auto edge = Spellings::choose(context, {places, fields, words, {.splitCount = 5000, .splitSample = parts * 2048}}).edges[0];
+      auto split = std::ranges::find(edge.spellings, Spelling::Kind::SPLIT, &Spelling::kind);
+      ASSERT_EQ(expected.first.empty(), split == edge.spellings.end());
+      if (expected.first.empty()) continue;
+      splits++;
+      guessed += !expected.certain;
+      EXPECT_EQ(expected.first, split->term);
+      EXPECT_EQ(expected.second, split->second);
+      int64_t count = 0;
+      for (size_t f = 0; f < fields.size(); f++) {
+        SCOPED_TRACE(fields[f].name);
+        const auto& known = expected.known[f];
+        EXPECT_EQ(known.found > 0 ? Spelling::Presence::SEEN : known.most() > 0 ? Spelling::Presence::UNSEEN
+                                                                                : Spelling::Presence::ABSENT,
+                  split->in(f));
+        EXPECT_EQ(known.estimate(), split->docFreq[f]);
+        EXPECT_EQ(known.found == 0 && known.most() > 0 ? 1 : known.estimate(), edge.scoredDocFreq(*split, f));
+        count = std::max(count, known.estimate());
+      }
+      EXPECT_EQ(count, split->count);
     }
   }
-  EXPECT_GT(splits, 2u);
+  EXPECT_GT(splits, 5u);
+  EXPECT_GT(guessed, 0u);
 }
 
-// Of two common words only a part of the reader is counted, but if few documents
-// have them next to each other, all of it.
+// Two words that nearly all documents have, but few next to each other. What the
+// samples miss is not made up, and not lost either.
 TEST_F(TypoToleranceTest, twoCommonWordsForOne) {
   int64_t neighbors = 0;
   for (int n : {9000, 6000}) {
     std::vector<Doc> segment;
     for (int i = 0; i < n; i++) {
-      bool neighbor = rng() % 3 == 0;
+      // The first block of the reader has what small samples do not see.
+      bool first = n == 9000 && i == 1;
+      bool neighbor = !first && rng() % 3 == 0;
       neighbors += neighbor;
-      segment.push_back(flatdoc("body_w", std::string(neighbor ? "in the of" : "the in of") + (i % 2500 == 0 ? " the" : "")));
+      segment.push_back(flatdoc("body_w", std::string(neighbor ? "in the of" : "the in of") + (first ? " in" : "")
+                                              + (i % 2500 == 0 ? " the" : ""),
+                                "title_w", first ? "in the" : "the in", "other_w", "in"));
     }
     ASSERT_TRUE(helper.indexAll(segment, UpdateMessage::COMMIT).success);
   }
   reader = helper.getIndexWriter()->snapshots.readers.getReader();
-  auto found = [&](std::string_view word, int64_t sample) {
-    std::vector<TypedWords::Place> places(1);
-    std::vector<TypedWords::Field> fields{{"body_w"}};
+  std::vector<TypedWords::Place> places(1);
+  struct Found {
+    std::vector<Spelling::Presence> in;
+    std::vector<int64_t> docFreq;  // to score with
+    int64_t docs = 0;
+    float first = 0;  // the score of the document with all that is rare
+    std::string visited;
+
+    bool operator==(const Found&) const = default;
+  };
+  auto find = [&](std::string_view word, int64_t sample, std::vector<TypedWords::Field> fields) {
     std::vector<TypedWords::Word> words{{word}};
     TypoQuery query({places, fields, words, {.splitSample = sample}}, 0.0f, 0);
     MemPool pool;
     Query::Context context(pool, *reader);
     query.validateLogical(context.planningContext());
-    auto* weight = query.createWeight(context, 0);
-    int64_t docs = 0;
+    auto* weight = query.createWeight(context, Query::NEED_SCORES);
+    Found found;
     for (auto& segment : reader->segments()) {
-      for (auto* scorer = weight->createScorer(pool, segment); scorer->next() != PostingsReader::END;) docs++;
+      auto* scorer = weight->createScorer(pool, segment);
+      for (int32_t doc; scorer != nullptr && (doc = scorer->next()) != PostingsReader::END; found.docs++) {
+        if (segment.ord == 0 && doc == 1) found.first = scorer->score();
+      }
     }
-    return std::pair(query.spellings(context).edges[0].spellings[1].count, docs);
+    const auto& edge = query.spellings(context).edges[0];
+    for (const Spelling& s : edge.spellings) {
+      if (s.kind != Spelling::Kind::SPLIT) continue;
+      for (size_t f = 0; f < fields.size(); f++) {
+        found.in.push_back(s.in(f));
+        found.docFreq.push_back(edge.scoredDocFreq(s, f));
+      }
+    }
+    found.visited = visited(query, context);
+    return found;
   };
-  for (int64_t sample : {2000, 5000, 100000}) {
+  constexpr int64_t SMALL = 2048, LARGE = 8192, ALL = 32768;
+  for (int64_t sample : {LARGE, ALL}) {
     SCOPED_TRACE(sample);
-    auto [count, docs] = found("inthe", sample);
-    EXPECT_EQ(neighbors, docs);
-    EXPECT_NEAR((double)neighbors, (double)count, sample < 15000 ? 0.15 * (double)neighbors : 0);
-    EXPECT_EQ(count, found("inthe", sample).first);
-    EXPECT_EQ((std::pair<int64_t, int64_t>(7, 7)), found("ofthe", sample));
+    Found inThe = find("inthe", sample, {{"body_w"}});
+    EXPECT_EQ(neighbors, inThe.docs);
+    EXPECT_NEAR((double)neighbors, (double)inThe.docFreq.at(0), sample == LARGE ? 0.3 * (double)neighbors : 0);
+    EXPECT_EQ(inThe, find("inthe", sample, {{"body_w"}}));
   }
+  Found ofThe = find("ofthe", ALL, {{"body_w"}});
+  EXPECT_EQ(7, ofThe.docFreq.at(0));
+  EXPECT_EQ(7, ofThe.docs);
+
+  // A split that was never seen is not taken.
+  EXPECT_TRUE(find("ofin", SMALL, {{"body_w"}}).in.empty());
+  EXPECT_EQ(1, find("ofin", ALL, {{"body_w"}}).docs);
+
+  // One that is taken is looked for wherever it may be.
+  using enum Spelling::Presence;
+  std::vector<TypedWords::Field> fields{{"body_w"}, {"title_w", 3.0f}, {"other_w"}};
+  Found some = find("inthe", SMALL, fields);
+  Found all = find("inthe", ALL, fields);
+  EXPECT_EQ((std::vector{SEEN, UNSEEN, ABSENT}), some.in);
+  EXPECT_EQ((std::vector{SEEN, SEEN, ABSENT}), all.in);
+  EXPECT_EQ(1, some.docFreq[1]);
+  EXPECT_EQ(1, all.docFreq[1]);
+  EXPECT_EQ(neighbors + 1, some.docs);
+  EXPECT_EQ(neighbors + 1, all.docs);
+  EXPECT_GT(some.first, 0.0f);
+  EXPECT_EQ(some.first, all.first);
+  EXPECT_EQ("body_w:in+the*1 title_w:in+the*3 ", some.visited);
 }
 
 // Corrections that win by little or lose by little: they are at most as good as

@@ -34,8 +34,8 @@ private:
 
   std::string_view text;
   std::string_view lead;  // The bytes that must match exactly.
-  std::vector<uint32_t> tail;  // Units after the lead.
-  int leadUnits;
+  std::vector<uint32_t> all;  // Units of the text, the lead's first.
+  size_t leadCount;
   int limit;
   bool beginning;
   bool swaps;
@@ -56,7 +56,7 @@ private:
   // vertical differences of a matrix column, so a unit costs a fixed number of
   // operations whatever the tail's length.
   int wordDistance(std::string_view token) const {
-    int n = (int)tail.size();
+    int n = (int)units().size();
     uint64_t last = 1ull << (n - 1);
     uint64_t up = ~0ull;
     uint64_t down = 0;
@@ -107,10 +107,11 @@ public:
   explicit SimilarPattern(std::string_view text, int maxEdits, bool prefix = false,
                           bool transpositions = true, int exactUnits = 0)
       : text(text), lead(text.substr(0, fuzzy_units::prefixBytes(text, exactUnits))),
-        tail(text.size() - lead.size()), leadUnits(fuzzy_units::count(lead)), limit(maxEdits),
+        all(text.size()), leadCount((size_t)fuzzy_units::count(lead)), limit(maxEdits),
         beginning(prefix), swaps(transpositions) {
     assert(maxEdits >= 0 && maxEdits <= MAX_EDITS);
-    tail.resize((size_t)fuzzy_units::decode(text.substr(lead.size()), tail.data()));
+    all.resize((size_t)fuzzy_units::decode(text, all.data()));
+    auto tail = units();
     if (tail.size() > WORD_UNITS) return;
     for (size_t i = 0; i < tail.size(); i++) {
       uint64_t bit = 1ull << i;
@@ -126,31 +127,33 @@ public:
 
   std::string_view getText() const { return text; }
   std::string_view exactLead() const { return lead; }
-  // The units that edits apply to.
-  std::span<const uint32_t> units() const { return tail; }
+  std::span<const uint32_t> leadUnits() const { return std::span(all).first(leadCount); }
+  // The units after the lead, which edits apply to.
+  std::span<const uint32_t> units() const { return std::span(all).subspan(leadCount); }
   int maxEdits() const { return limit; }
   bool isPrefix() const { return beginning; }
   bool transpositions() const { return swaps; }
 
   // Reads the pattern's units, so it must not outlive the pattern.
   LevenshteinAutomaton automaton() const {
-    return LevenshteinAutomaton(tail, limit, beginning, swaps);
+    return LevenshteinAutomaton(units(), limit, beginning, swaps);
   }
 
   // The token's distance, or none when it is above the pattern's edits.
   std::optional<int> edits(std::string_view token) const {
     if (!token.starts_with(lead)) return {};
     token.remove_prefix(lead.size());
-    int distance = tail.empty() || tail.size() > WORD_UNITS ? automatonDistance(token) : wordDistance(token);
+    size_t n = units().size();
+    int distance = n == 0 || n > WORD_UNITS ? automatonDistance(token) : wordDistance(token);
     return distance <= limit ? std::optional(distance) : std::nullopt;
   }
 
   // How close a term at this distance is, from 0 to 1. One edit matters more
   // in a shorter word. Lengths are in code points, like the distance.
   float similarity(int edits, std::string_view term) const {
-    int length = (int)tail.size();
+    int length = (int)units().size();
     if (!beginning) length = std::min(length, fuzzy_units::count(term.substr(lead.size())));
-    length += leadUnits;
+    length += (int)leadCount;
     return length > 0 ? 1.0f - (float)edits / (float)length : 1.0f;
   }
 };

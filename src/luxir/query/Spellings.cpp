@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <array>
 #include <format>
+#include <functional>
+#include <iterator>
+#include <limits>
 #include <map>
 #include <ranges>
 #include <string>
@@ -18,7 +21,7 @@
 #include "SimilarTerms.h"
 #include "luxir/reader/SimilarRanges.h"
 #include "luxir/reader/SkipStats.h"
-#include "luxir/util/random.h"
+#include "luxir/search/TermHeadsCache.h"
 
 namespace luxir {
 namespace {
@@ -105,14 +108,12 @@ int editsFrom(int letters, std::pair<int32_t, int32_t> lengths) {
   return letters >= lengths.second ? 2 : letters >= lengths.first ? 1 : 0;
 }
 
-// Counts the documents of a field that have a split, as far as that is wanted.
-// The posting blocks of the rarer half, segment after segment, are divided into
-// strata of equal size, and one block is read of each, anywhere in it. To read
-// more the strata are divided. What was read stays part of the sample, until all
-// blocks are. It depends on nothing but the reader and the two words.
+// Counts the documents of a field that have a split, in a sample of those that
+// have the rarer half. Their posting blocks, segment after segment, are divided
+// into equal parts, and of each part the block a third into it is read. That is
+// one of the sample with four times as many parts as well, so samples grow. They
+// depend on nothing but the reader and the two words.
 class SplitCount {
-  static constexpr int64_t BLOCK = Postings::DOCS_BLOCK_SIZE;
-
   // The rarer half in a segment that has both.
   struct Half {
     IndexReader::Segment* segment;
@@ -120,61 +121,48 @@ class SplitCount {
     int64_t firstBlock;
   };
 
-  struct Stratum {
-    int64_t begin;
-    int64_t end;
-    int64_t place;
-    bool isRead = false;
-
-    static Stratum make(int64_t begin, int64_t end) {
-      return {begin, end, begin + SplitMix64((uint64_t)begin * 31 + (uint64_t)end).rint(end - begin)};
-    }
-  };
-
   MemPool* pool;
   Query::Weight* phrase = nullptr;
   std::vector<Half> halves;
-  std::vector<Stratum> strata;
+  std::vector<int64_t> sample;  // the blocks read
   int64_t blocks = 0;
   int64_t docs;  // that have the rarer half
   int64_t read = 0;
   int64_t found = 0;
 
-  void divide(int64_t sample) {
-    std::vector<Stratum> divided;
-    auto into = [&](int64_t begin, int64_t end, int64_t parts, const Stratum* whole) {
-      for (int64_t i = 0; i < parts; i++) {
-        int64_t from = begin + (end - begin) * i / parts;
-        int64_t to = begin + (end - begin) * (i + 1) / parts;
-        if (from == to) continue;
-        bool isRead = whole != nullptr && from <= whole->place && whole->place < to;
-        divided.push_back(isRead ? Stratum{from, to, whole->place, true} : Stratum::make(from, to));
-      }
-    };
-    if (strata.empty()) into(0, blocks, std::clamp<int64_t>(sample / BLOCK, 1, blocks), nullptr);
-    for (const Stratum& stratum : strata) into(stratum.begin, stratum.end, 4, &stratum);
-    strata.swap(divided);
+  void open(Query::Context& context, const Spelling& split, std::string_view field) {
+    phrase = &split.phrase(context, field);
+    CachedFieldInfo& info = *context.getCachedFieldInfo(field);
+    auto* first = context.getCachedTerminfo(info, split.term, TERM_STATS | TERM_DOCS);
+    auto* second = context.getCachedTerminfo(info, split.second, TERM_STATS | TERM_DOCS);
+    docs = 0;
+    for (auto& segment : context.topReader.segments()) {
+      auto* rarer = first->docFreq(segment.ord) <= second->docFreq(segment.ord) ? first : second;
+      if (rarer->docFreq(segment.ord) == 0 || phrase->countShortcut(segment, nullptr).maxMatches == 0) continue;
+      halves.push_back({&segment, rarer->docsState((size_t)segment.ord), blocks});
+      docs += rarer->docFreq(segment.ord);
+      blocks += (rarer->docFreq(segment.ord) + BLOCK - 1) / BLOCK;
+    }
   }
 
-  void readStrata() {
-    size_t h = halves.size();
+  // Forward only.
+  void readBlocks(std::span<const int64_t> places) {
+    size_t h = 0;
     PhraseQuery::Scorer* scorer = nullptr;
     DocsOnlyEnum* postings = nullptr;
     int32_t group = -1;
     std::array<int32_t, DocsEnumMeta::L1_PERIOD + 1> starts;  // of the blocks of the group
-    for (Stratum& stratum : strata) {
-      if (stratum.isRead) continue;
-      stratum.isRead = true;
-      size_t at = h == halves.size() ? 0 : h;
-      while (at + 1 < halves.size() && halves[at + 1].firstBlock <= stratum.place) at++;
+    for (int64_t place : places) {
+      size_t at = h;
+      while (at + 1 < halves.size() && halves[at + 1].firstBlock <= place) at++;
       const Half& half = halves[at];
-      if (at != h) {
+      if (scorer == nullptr || at != h) {
         h = at;
         scorer = (PhraseQuery::Scorer*)phrase->createScorer(*pool, *half.segment);
         postings = nullptr;
         group = -1;
       }
-      int32_t block = (int32_t)(stratum.place - half.firstBlock);
+      int32_t block = (int32_t)(place - half.firstBlock);
       int32_t from = 0;
       int32_t to = half.segment->maxDoc();
       if (half.state->docFreq > BLOCK) {
@@ -196,37 +184,33 @@ class SplitCount {
   }
 
 public:
+  static constexpr int64_t BLOCK = Postings::DOCS_BLOCK_SIZE;
+
   // No more than docs documents have the split. The two words live as long as the
   // request.
   SplitCount(MemPool& pool, int64_t docs) : pool(&pool), docs(docs) {}
 
-  bool complete() const { return read == docs; }
   int64_t least() const { return found; }
   int64_t most() const { return found + docs - read; }
+  // 0 if no document was seen to have it.
   int64_t estimate() const {
-    return read == 0 ? docs : std::clamp((int64_t)((double)found * (double)docs / (double)read), least(), most());
+    return found == 0 ? 0 : std::clamp((int64_t)((double)found * (double)docs / (double)read), least(), most());
   }
 
-  double matching() const { return read == 0 ? 0 : (double)found / (double)read; }
+  // Whether that many blocks can have all documents.
+  bool fits(int64_t parts) const { return docs <= parts * BLOCK; }
 
-  void readMore(Query::Context& context, const Spelling& split, std::string_view field, int64_t sample) {
-    if (phrase == nullptr) {
-      phrase = &split.phrase(context, field);
-      CachedFieldInfo& info = *context.getCachedFieldInfo(field);
-      auto* first = context.getCachedTerminfo(info, split.term, TERM_STATS | TERM_DOCS);
-      auto* second = context.getCachedTerminfo(info, split.second, TERM_STATS | TERM_DOCS);
-      docs = 0;
-      for (auto& segment : context.topReader.segments()) {
-        auto* rarer = first->docFreq(segment.ord) <= second->docFreq(segment.ord) ? first : second;
-        if (rarer->docFreq(segment.ord) == 0 || phrase->countShortcut(segment, nullptr).maxMatches == 0) continue;
-        halves.push_back({&segment, rarer->docsState((size_t)segment.ord), blocks});
-        docs += rarer->docFreq(segment.ord);
-        blocks += (rarer->docFreq(segment.ord) + BLOCK - 1) / BLOCK;
-      }
-      if (blocks == 0) return;
-    }
-    divide(sample);
-    readStrata();
+  // Reads a block of each part, or all blocks if they fit. A later call has the
+  // same number of parts, or a power of four times as many.
+  void readSample(Query::Context& context, const Spelling& split, std::string_view field, int64_t parts) {
+    if (phrase == nullptr) open(context, split, field);
+    if (fits(parts)) parts = blocks;
+    std::vector<int64_t> larger((size_t)parts);
+    for (int64_t i = 0; i < parts; i++) larger[(size_t)i] = (3 * i + 1) * blocks / (3 * parts);
+    std::vector<int64_t> more;
+    std::ranges::set_difference(larger, sample, std::back_inserter(more));
+    readBlocks(more);
+    sample.swap(larger);
   }
 };
 
@@ -238,6 +222,8 @@ class Chooser {
   // One field's terms in one segment.
   struct Dictionary {
     size_t field;
+    const Segment& segment;
+    const DecodedFieldRecord& record;
     TermsEnum* terms;
     bool words;  // else values, which are found only as they are typed
   };
@@ -310,55 +296,45 @@ class Chooser {
     return spell(group, term, docFreq);
   }
 
+  // Splits compare by the documents of the field that has them in most, and the
+  // leftmost of equals is the greatest.
+  using Rank = std::pair<int64_t, int64_t>;
+
   // A division of a word into two, and what is known of its documents by field.
   struct Split {
-    size_t at;  // from left to right
+    int64_t order;  // falls from left to right
     Spelling spelling;
     std::vector<std::pair<size_t, SplitCount>> counts;
 
-    // The largest of any field.
-    int64_t largest(int64_t (SplitCount::*count)() const) const {
+    Rank rank(int64_t (SplitCount::*count)() const) const {
       int64_t largest = 0;
       for (const auto& [field, of] : counts) largest = std::max(largest, (of.*count)());
-      return largest;
+      return {largest, order};
     }
-    int64_t least() const { return largest(&SplitCount::least); }
-    int64_t most() const { return largest(&SplitCount::most); }
-    int64_t estimate() const { return largest(&SplitCount::estimate); }
-    // The share of the documents read that have it.
-    double matching() const {
-      double matching = 0;
-      for (const auto& [field, count] : counts) matching = std::max(matching, count.matching());
-      return matching;
-    }
+    Rank least() const { return rank(&SplitCount::least); }
+    Rank most() const { return rank(&SplitCount::most); }
+    Rank estimate() const { return rank(&SplitCount::estimate); }
   };
 
-  void readMore(Split& split) {
-    std::pair<size_t, SplitCount>* next = nullptr;
-    for (auto& count : split.counts) {
-      if (!count.second.complete() && (next == nullptr || count.second.most() > next->second.most())) next = &count;
-    }
-    next->second.readMore(context, split.spelling, typed.fields[next->first].name, typed.rules.splitSample);
-  }
-
-  // The division that most documents have as two words next to each other, the
-  // leftmost of equals. Fewer than have the word itself are not enough. Which one
-  // it is does not depend on an estimate, only how much is read to be certain.
+  // The division that most documents have as two words next to each other. Fewer
+  // than have the word itself are not enough. Samples grow until that is certain,
+  // which it mostly is soon, and is at the end if they have all documents with the
+  // rarer halves. If not, what they let expect decides.
   void addSplit(size_t group, std::string_view word, int64_t present, uint8_t readings,
                 std::vector<Spelling>& spellings) {
     if (readings == 0) return;
-    static constexpr int64_t FEW = 16;  // too few to estimate from
-    int64_t enough = std::max<int64_t>(present, 1);
+    static constexpr int64_t FEW = 16;  // too few to estimate a frequency from
+    // What a split has to reach. Rises to what is certain of the best one.
+    Rank enough{std::max<int64_t>(present, 1), std::numeric_limits<int64_t>::min()};
     std::vector<Split> splits;
     std::string_view kept = copy(word);
-    auto halves = halvesOf(kept);
-    for (size_t i = 0; i < halves.size(); i++) {
-      auto [first, second] = halves[i];
+    for (auto [first, second] : halvesOf(kept)) {
       Spelling left = lookUp(group, first, false);
-      if (left.count < enough) continue;
+      if (left.count < enough.first) continue;
       Spelling right = lookUp(group, second, false);
-      Split split{.at = i, .spelling = {.term = first, .second = second, .group = (int32_t)group,
-                                        .kind = Spelling::Kind::SPLIT, .readings = readings}, .counts = {}};
+      Split split{.order = -(int64_t)splits.size(),
+                  .spelling = {.term = first, .second = second, .group = (int32_t)group,
+                               .kind = Spelling::Kind::SPLIT, .readings = readings}, .counts = {}};
       for (size_t f = 0; f < left.docFreq.size(); f++) {
         int64_t docs = std::min(left.docFreq[f], right.docFreq[f]);
         if (docs > 0) split.counts.push_back({f, SplitCount(scratch, docs)});
@@ -366,53 +342,36 @@ class Chooser {
       splits.push_back(std::move(split));
     }
 
-    auto beats = [](const Split& a, int64_t count, const Split& b, int64_t other) {
-      return count > other || (count == other && a.at < b.at);
-    };
-    // The one with most, by what is certain, possible or likely.
-    auto leader = [&](int64_t (Split::*count)() const, const Split* but) {
-      Split* leader = nullptr;
-      for (Split& split : splits) {
-        if (&split == but) continue;
-        if (leader == nullptr || beats(split, (split.*count)(), *leader, (leader->*count)())) leader = &split;
-      }
-      return leader;
-    };
-    for (;;) {
+    const int64_t first = std::max<int64_t>(typed.rules.splitSample / SplitCount::BLOCK / 16, 1);
+    const int64_t last = 16 * first;
+    for (int64_t parts = first; parts <= last; parts *= 4) {
       std::erase_if(splits, [&](const Split& split) { return split.most() < enough; });
       if (splits.empty()) return;
-      Split* likely = leader(&Split::least, nullptr);
-      Split* rival = leader(&Split::most, likely);
-      if (likely->least() >= enough && (rival == nullptr || beats(*likely, likely->least(), *rival, rival->most()))) {
-        std::swap(splits[0], *likely);
-        break;
+      bool certain = splits.size() == 1 && splits[0].least() >= enough;
+      // What is read of the greatest ones may be enough to leave out the others.
+      std::ranges::sort(splits, std::ranges::greater(), &Split::most);
+      for (Split& split : splits) {
+        if (split.most() < enough) continue;
+        for (auto& [f, count] : split.counts) {
+          if (certain && count.least() >= FEW && !count.fits(last)) continue;
+          count.readSample(context, split.spelling, typed.fields[f].name, parts);
+        }
+        enough = std::max(enough, split.least());
       }
-      // Each document that is read brings the likely one closer to all others by
-      // its share of matches, or takes one from what the greatest rival can have.
-      likely = leader(&Split::estimate, nullptr);
-      rival = leader(&Split::most, likely);
-      auto open = [](const Split& split) { return split.least() < split.most(); };
-      bool readRival = !open(*likely);
-      if (open(*likely) && likely->least() >= enough && open(*rival)) {
-        auto rivals = std::ranges::count_if(splits, [&](const Split& split) {
-          return &split != likely && !beats(*likely, likely->least(), split, split.most());
-        });
-        readRival = !beats(*likely, likely->estimate(), *rival, rival->most())
-            || likely->matching() * (double)rivals < 1 - rival->matching();
-      }
-      readMore(readRival ? *rival : *likely);
     }
+    Split& best = *std::ranges::max_element(splits, {}, &Split::estimate);
+    if (best.estimate() < enough) return;
 
     auto docFreq = scratch.make_span_zeroed<int64_t>(typed.fields.size());
-    for (auto& [f, count] : splits[0].counts) {
-      while (!count.complete() && count.least() < FEW) {
-        count.readMore(context, splits[0].spelling, typed.fields[f].name, typed.rules.splitSample);
-      }
+    auto unseen = pool.make_span_zeroed<bool>(typed.fields.size());
+    for (const auto& [f, count] : best.counts) {
       docFreq[f] = count.estimate();
+      unseen[f] = count.least() == 0 && count.most() > 0;
     }
-    splits[0].spelling.docFreq = docFreq;
-    splits[0].spelling.count = most(docFreq);
-    add(spellings, splits[0].spelling);
+    best.spelling.docFreq = docFreq;
+    best.spelling.unseen = unseen;
+    best.spelling.count = most(docFreq);
+    add(spellings, best.spelling);
   }
 
   Spelling spell(size_t group, const SimilarTerm& found) {
@@ -426,8 +385,8 @@ class Chooser {
     if (search.reach == 0) return true;
     for (Dictionary& d : groups[group].dictionaries) {
       if (!d.words) continue;
-      // Segments hold no TermHeads table, so this walks the dictionary.
-      if (!visitSimilar(scratch, *d.terms, nullptr, search.pattern, &examined, [&](const SimilarRange& range) {
+      auto table = context.termHeads().find(context.topReader, d.segment, d.record, *d.terms, search.pattern);
+      if (!visitSimilar(scratch, *d.terms, table.get(), search.pattern, &examined, [&](const SimilarRange& range) {
             search.found.add(*d.terms, range, d.field);
           })) {
         return false;
@@ -491,7 +450,7 @@ public:
       for (auto& segment : context.topReader.segments()) {
         const DecodedFieldRecord* record = info->segInfos.at(segment);
         if (record == nullptr) continue;
-        group.dictionaries.push_back({f, readers.make<TermsEnum>(readers, segment.postingsReader(), *record), words});
+        group.dictionaries.push_back({f, segment, *record, readers.make<TermsEnum>(readers, segment.postingsReader(), *record), words});
       }
     }
   }

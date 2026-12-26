@@ -165,6 +165,7 @@ public:
   // prefix/wildcard/regex/range/fuzzy dictionary work.
   MultiTermBudget multiTermBudget;
   std::shared_ptr<QueryPruning> pruning;
+  std::shared_ptr<TermHeadsSearch> similarTerms;  // The same for all query trees.
   const ReqProto& proto;            // borrowed non-owning view over the request bytes
   google::protobuf::Arena& arena;   // engine object allocator (NOT proto storage)
   std::shared_ptr<IndexReader> reader;
