@@ -828,8 +828,8 @@ private:
       any = true;
     }
     if (!any) return false;
-    // As dis_max adds its queries.
-    part.score = times(1.0f - query.tie, best) + times(query.tie, sum);
+    // As dis_max adds its queries, of which one alone stays as it is.
+    part.score = query.fields.size() == 1 ? best : times(1.0f - query.tie, best) + times(query.tie, sum);
     const Spelling& s = *part.spellings[part.field];
     bool movedBoundary = !originalForm(*part.unit, query.fields[part.field]).has_value();
     part.changes = changes(s) + (movedBoundary ? part.unit->places - 1 : 0);

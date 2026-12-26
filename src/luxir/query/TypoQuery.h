@@ -85,7 +85,8 @@ public:
   static void noteProximity(FieldResolver& resolver, IndexReader& reader, const TypedWords& words,
                             const TypedProximity& proximity);
 
-  float getTie() const { return tie; }
+  // One field has nothing to blend, and blended with itself it can round below its own score.
+  float getTie() const { return typed.fields.size() > 1 ? tie : 0.0f; }
   int32_t requiredPlaces() const {
     int32_t n = (int32_t)typed.places.size();
     return minMatch <= 0 ? n : std::clamp(minMatch, needed, n);

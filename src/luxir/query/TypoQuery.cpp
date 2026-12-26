@@ -1140,14 +1140,14 @@ const Spellings& TypoQuery::spellings(Context& context) const {
 
 bool TypoQuery::equalsSameKind(const Query& other) const {
   const auto& rhs = static_cast<const TypoQuery&>(other);
-  return typed == rhs.typed && std::bit_cast<uint32_t>(tie) == std::bit_cast<uint32_t>(rhs.tie)
+  return typed == rhs.typed && std::bit_cast<uint32_t>(getTie()) == std::bit_cast<uint32_t>(rhs.getTie())
       && requiredPlaces() == rhs.requiredPlaces() && getOmissions() == rhs.getOmissions()
       && (layout == rhs.layout || (layout && rhs.layout && *layout == *rhs.layout))
       && (proximity == rhs.proximity || (proximity && rhs.proximity && *proximity == *rhs.proximity));
 }
 
 uint64_t TypoQuery::hashImpl() const {
-  uint64_t value = mixHash(Query::hashImpl(), std::bit_cast<uint32_t>(tie));
+  uint64_t value = mixHash(Query::hashImpl(), std::bit_cast<uint32_t>(getTie()));
   value = mixHash(value, requiredPlaces());
   value = mixHash(value, getOmissions());
   for (const auto& field : typed.fields) value = mixHash(value, field.name);
