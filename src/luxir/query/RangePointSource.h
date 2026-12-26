@@ -46,6 +46,28 @@ struct RangePointSource {
     return column;
   }
 
+  // A column leaf holds whole pairs, and min <= max in each, so its zone runs
+  // from the lowest min to the highest max: a cell bound for both dimensions.
+  static constexpr int32_t ZONE_POINTS = NumColumnFormat::LEAF_ZONE_SIZE / 2;
+  static_assert(NumColumnFormat::LEAF_ZONE_SIZE % 2 == 0);
+
+  static BKDRelation zoneRelation(const NumColumnFormat::LeafMeta& leaves, int64_t leaf, const auto& relation) {
+    auto zone = leaves.leafZone(leaf);
+    return relation.compare(zone.min, zone.max, zone.min, zone.max);
+  }
+
+  // An upper bound on the points in the leaves zoneRelation keeps, from the
+  // leaf visit orders. It keeps a leaf when zone.min <= a and zone.max >= b.
+  // With a >= b those leaves are the ones that meet [b, a], counted exactly.
+  // Otherwise they contain [a, b], so they are among those that meet either end.
+  static uint64_t zonePoints(const NumColumnFormat::LeafMeta& leaves, const auto& box) {
+    int64_t a = std::min(box.hi[0], box.hi[1]);
+    int64_t b = std::max(box.lo[0], box.lo[1]);
+    int64_t outside = a >= b ? leaves.summarizeRange(b, a).outside
+        : std::max(leaves.summarizeRange(a, a).outside, leaves.summarizeRange(b, b).outside);
+    return (uint64_t)(leaves.numValues() - outside) / 2;
+  }
+
   static uint64_t pointCount(const DecodedFieldRecord& info) {
     return (uint64_t)info.numValues / 2;
   }

@@ -452,6 +452,9 @@ struct SkipStats {
   static inline int64_t rangeFieldBKDArms = 0;
   static inline int64_t rangeFieldScanArms = 0;
   static inline int64_t rangeFieldSparseVerifyArms = 0;
+  // Column leaves a range field scan passed over, or accepted whole, by zone.
+  static inline int64_t rangeFieldLeavesSkipped = 0;
+  static inline int64_t rangeFieldLeavesAccepted = 0;
   // Codec skipBlock calls on landing-block traversal only: header-level
   // leaps (skipToBlock over whole blocks) bypass freq planes by byte length
   // without charging this counter, so it undercounts under jumped windows.
@@ -803,6 +806,8 @@ struct SkipStats {
     rangeFieldBKDArms = 0;
     rangeFieldScanArms = 0;
     rangeFieldSparseVerifyArms = 0;
+    rangeFieldLeavesSkipped = 0;
+    rangeFieldLeavesAccepted = 0;
     docsOnlyFreqBlocksSkipped = 0;
     docsOnlyWordProbeAdvances = 0;
     scoredWordProbeAdvances = 0;

@@ -207,6 +207,8 @@ locations, browse `src/luxir/<area>/`.
      cardinality, column decoding, reader traits, pricing, and skip counters.
      All share the `PointsMaterialize` scorer/bitset primitives and keep a
      sparse two-phase column verify for small lead costs.
+     Range fields without points scan the column by leaf zone, skipping or
+     accepting whole leaves.
    - `ProtobufQueryParser` lowers the wire tree (`luxir::api::Query`) via `QueryBuilder`
      (the single place query-time analysis is applied); `ParseContext` carries the
      request pool, schema, warnings sink, and shared nesting budget

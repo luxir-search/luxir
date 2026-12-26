@@ -17,18 +17,73 @@
 
 #include "luxir/query/PointsMaterialize.h"
 #include "luxir/query/Query.h"
+#include "luxir/reader/BKDReader.h"
 #include "luxir/reader/IntColReader.h"
 #include "luxir/reader/SkipStats.h"
 
 namespace luxir {
 
-template <class PointSource, class Relation, class ColIter>
+// A source whose column leaves bound their points (RangePointSource).
+template <class PointSource>
+concept ZonedPointSource = requires { PointSource::ZONE_POINTS; };
+
+// With Zones, a walk of a column with one point per document settles each
+// leaf by its zone first: it passes over leaves that cannot match and
+// accepts leaves that match whole without reading them.
+template <class PointSource, class Relation, class ColIter, bool Zones = false>
 class BKDQueryScorer final : public Query::ConstantScorer {
   IntColReader& reader;
   ColIter iter;
   Relation relation;
   bool multi;
   int32_t docid = -1;
+  // Zones only. The settled leaf ends before document rank leafEnd; selector
+  // finds a rank's document, and is null when every document has a value.
+  int32_t leafEnd = 0;
+  bool leafInside = false;
+  const screaming::BitSet::Selector* selector = nullptr;
+
+  // Leaves a verified candidate may pass over: a lead with few candidates
+  // must not pay for a walk over the zones between them.
+  static constexpr int64_t VERIFY_LEAVES = 16;
+
+  // The first document at or after the iterator's whose leaf can match, or
+  // the first past maxLeaves that cannot, whose own leaf is left unsettled.
+  LUXIR_INLINE int32_t settle(int32_t doc, int64_t maxLeaves = std::numeric_limits<int32_t>::max()) {
+    if constexpr (Zones) {
+      if (doc != PostingsReader::END && iter.rank() >= leafEnd) [[unlikely]] return settleLeaf(doc, maxLeaves);
+    }
+    return doc;
+  }
+
+  LUXIR_NOINLINE int32_t settleLeaf(int32_t doc, int64_t maxLeaves) {
+    if constexpr (Zones) {
+      const auto& leaves = reader.leafMeta();
+      int64_t entered = iter.rank() / PointSource::ZONE_POINTS;
+      for (int64_t leaf = entered; leaf < leaves.numLeafZones(); leaf++) {
+        if (leaf - entered == maxLeaves) {
+          leafInside = false;
+          leafEnd = 0;
+          return advanceToRank(leaf * PointSource::ZONE_POINTS);
+        }
+        auto zone = PointSource::zoneRelation(leaves, leaf, relation);
+        if (zone == BKDRelation::OUTSIDE) {
+          skipCount(SkipStats::rangeFieldLeavesSkipped);
+          continue;
+        }
+        leafInside = zone == BKDRelation::INSIDE;
+        if (leafInside) skipCount(SkipStats::rangeFieldLeavesAccepted);
+        leafEnd = (int32_t)((leaf + 1) * PointSource::ZONE_POINTS);
+        if (leaf == entered) return doc;
+        return advanceToRank(leaf * PointSource::ZONE_POINTS);
+      }
+    }
+    return PostingsReader::END;
+  }
+
+  int32_t advanceToRank(int64_t rank) {
+    return iter.advance(selector == nullptr ? (int32_t)rank : selector->select((int32_t)rank));
+  }
 
   bool pointMatches(std::pair<typename PointSource::PointTraits::Scalar,
                               typename PointSource::PointTraits::Scalar> point) const {
@@ -37,6 +92,9 @@ class BKDQueryScorer final : public Query::ConstantScorer {
 
   bool valueMatches() {
     if (docid == PostingsReader::END) return false;
+    if constexpr (Zones) {
+      if (leafInside) return true;
+    }
     if (!multi) return pointMatches(PointSource::docPoint(iter));
     auto [start, end] = PointSource::pointRanks(reader, iter.rank());
     for (int64_t rank = start; rank < end; rank++) {
@@ -51,12 +109,22 @@ public:
       : Query::ConstantScorer(constantScore), reader(reader), iter(reader),
         relation(relation), multi(!PointSource::onePointPerDoc(reader)) {}
 
+  BKDQueryScorer(MemPool& pool, IntColReader& reader, const Relation& relation,
+                 float constantScore) requires Zones
+      : BKDQueryScorer(reader, relation, constantScore) {
+    assert(!multi);
+    if (const auto* docs = reader.docsReader().bitset()) {
+      selector = pool.make<screaming::BitSet::Selector>(
+          *docs, pool.make_span<int32_t>((size_t)docs->nBuckets + 1));
+    }
+  }
+
   int32_t approximationNext() override {
-    docid = iter.next();
+    docid = settle(iter.next());
     return docid;
   }
   int32_t approximationAdvance(int32_t target) override {
-    docid = iter.advance(target);
+    docid = settle(iter.advance(target), VERIFY_LEAVES);
     return docid;
   }
   int32_t approximationDocId() override { return docid; }
@@ -73,15 +141,15 @@ public:
 
   int32_t next() override {
     for (;;) {
-      docid = iter.next();
+      docid = settle(iter.next());
       if (docid == PostingsReader::END || valueMatches()) return docid;
     }
   }
   int32_t advance(int32_t target) override {
     assert(docid < target);
-    docid = iter.advance(target);
+    docid = settle(iter.advance(target));
     while (docid != PostingsReader::END && !valueMatches()) {
-      docid = iter.next();
+      docid = settle(iter.next());
     }
     return docid;
   }
@@ -339,14 +407,53 @@ public:
       };
     }
 
+    // Whether the estimate counts the leaves a scan enters.
+    bool zoned() const {
+      if constexpr (ZonedPointSource<PointSource>) {
+        return bkd == nullptr && PointSource::onePointPerDoc(reader);
+      }
+      return false;
+    }
+
+    // A walk by zones checks for the end of a leaf at each document, which
+    // costs a few percent when no leaf is settled, as in random order. The
+    // estimate shows the leaves passed over; when it shows few, a full scan
+    // also looks for leaves that match whole. That reads every zone, too much
+    // for a verifier of few candidates.
+    bool useZones(ScorerArm arm) const {
+      if constexpr (ZonedPointSource<PointSource>) {
+        if (!zoned()) return false;
+        if (estimatedCost <= reader.docsWithField() / 8 * 7) return true;
+        if (arm != ScorerArm::SCAN) return false;
+        const auto& leaves = reader.leafMeta();
+        int64_t count = leaves.numLeafZones();
+        int64_t needed = std::max<int64_t>(count / 16, 1);
+        for (int64_t leaf = 0; leaf < count && needed > 0; leaf++) {
+          needed -= PointSource::zoneRelation(leaves, leaf, relation) != BKDRelation::CROSSES;
+        }
+        return needed == 0;
+      }
+      return false;
+    }
+
+    template <class ColIter>
+    Query::Scorer* columnScorer(MemPool& targetPool, ScorerArm arm) const {
+      if constexpr (ZonedPointSource<PointSource>) {
+        if (useZones(arm)) {
+          return targetPool.make<BKDQueryScorer<PointSource, Relation, ColIter, true>>(
+              targetPool, reader, relation, weight.constantScore);
+        }
+      }
+      return targetPool.make<BKDQueryScorer<PointSource, Relation, ColIter>>(
+          reader, relation, weight.constantScore);
+    }
+
     Query::Scorer* buildScorer(
         MemPool& targetPool, ScorerArm arm) const {
       switch (arm) {
         case ScorerArm::SPARSE_VERIFY:
           skipCount(PointSource::sparseVerifyArms);
-          return targetPool.make<
-              BKDQueryScorer<PointSource, Relation, IntColReader::SparseIterator>>(
-                  reader, relation, weight.constantScore);
+          return columnScorer<IntColReader::SparseIterator>(targetPool, arm);
         case ScorerArm::BKD:
           skipCount(PointSource::bkdArms);
           return PointsMaterialize::scorerFor(
@@ -354,9 +461,7 @@ public:
               weight.constantScore);
         case ScorerArm::SCAN:
           skipCount(PointSource::scanArms);
-          return targetPool.make<
-              BKDQueryScorer<PointSource, Relation, IntColReader::Iterator>>(
-                  reader, relation, weight.constantScore);
+          return columnScorer<IntColReader::Iterator>(targetPool, arm);
         case ScorerArm::PREFIX_SCAN:
           return targetPool.make<PointsMaterialize::PointsPrefixScorer>(
               *prefixFill(targetPool), weight.constantScore);
@@ -417,8 +522,10 @@ public:
         MemPool& planPool,
         const Query::PlanContext& planContext) override {
       ScorerArm arm = selectScorerArm(planContext);
-      // Verifying and scanning arms iterate every document with a value.
-      int64_t iterated = arm == ScorerArm::BKD || arm == ScorerArm::PREFIX_SCAN ? cost()
+      // Verifying and scanning arms iterate every document with a value,
+      // except a scan by zones, whose estimate is the leaves it enters.
+      int64_t iterated = arm == ScorerArm::BKD || arm == ScorerArm::PREFIX_SCAN
+              || (arm == ScorerArm::SCAN && zoned()) ? cost()
           : std::max(cost(), (int64_t)reader.docsWithField());
       return planPool.make<Plan>(
           *this, planContext, shapeFor(arm, checkPrice()), iterated, arm);
@@ -509,6 +616,12 @@ public:
       Relation relation = query.makeRelation();
       estimate = bkd->estimateIntersect(relation);
       if (estimate.upperBound == 0) return nullptr;
+    } else if constexpr (ZonedPointSource<PointSource>) {
+      if (PointSource::onePointPerDoc(*reader)) {
+        uint64_t points = PointSource::zonePoints(reader->leafMeta(), query.makeRelation());
+        if (points == 0) return nullptr;
+        estimate = {points, points};
+      }
     }
     return targetPool.make<Supplier>(
         *this, targetPool, segment, *reader, bkd, estimate);
