@@ -45,9 +45,12 @@ public:
     grid = std::min(grid, exponent - 24 + std::countr_zero(bits));
   }
 
+  bool isExact() const {
+    return sum == 0.0 || (exact && sum <= std::ldexp(1.0, grid + 24));
+  }
+
   double upper(double headroom) const {
-    if (sum == 0.0 || (exact && sum <= std::ldexp(1.0, grid + 24))) return sum;
-    return sum * headroom;
+    return isExact() ? sum : sum * headroom;
   }
 };
 

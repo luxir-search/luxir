@@ -5,12 +5,14 @@
 
 #include "luxir/reader/SegmentCore.h"
 #include "luxir/store/OperationReadScope.h"
+#include "luxir/codec/PackedTail.h"
 #include "luxir/codec/StreamVByte.h"
 #include "PostingsReader.h"
 #include "Postings.h"
 #include "PostingsGroupTable.h"
 #include "ReaderErrors.h"
 #include "SkipStats.h"
+#include "TermFreqStats.h"
 #include "TrieReader.h"
 #include "luxir/util/screaming.h"
 
@@ -377,6 +379,75 @@ public:
       if (startingOrd + maxOrdInBlock + 1 >= endOrd || ++termBlockIndex >= numTermBlocks) return;
       readTermBlock();
     }
+  }
+
+  // Whether there is a term block `ahead` blocks after this one and its first
+  // term passes. The enum does not move.
+  template <class F>
+  bool laterBlockStarts(int32_t ahead, F&& passes) const {
+    return ahead < numTermBlocks - termBlockIndex
+        && passes((std::string_view) firstTermForNextBlock(termBlockIndex + ahead));
+  }
+
+  int32_t termsLeftInBlock() const { return maxOrdInBlock - ordInBlock + 1; }
+
+  // Read only the docFreqs of the next count terms, including the current one.
+  // Like addShortLists, advances to the last ordinal without reconstructing
+  // its text. A run of more than one term must finish the block.
+  TermFreqStats readDocFreqs(int32_t count) {
+    assert(count > 0 && count <= termsLeftInBlock());
+    decodeStats();
+    int32_t end = ordInBlock + count;
+    TermFreqStats result{.terms = count};
+    for (; ordInBlock < end; ++ordInBlock) {
+      int32_t freq = (int32_t) docFreqs[(size_t)ordInBlock];
+      result.sum += freq;
+      result.largest = std::max(result.largest, freq);
+    }
+    --ordInBlock;
+    return result;
+  }
+
+  // Sets the docs of the next `count` terms of this block, the current one
+  // first, in a bitset over the segment. A list with full docs blocks is not
+  // read: its state goes to longList. Leaves the enum on the last of the terms,
+  // whose text exists only for a count of 1: past that, only leaving the block
+  // through nextTerm() or a seek is meaningful. Returns the docFreq sum.
+  template <class F>
+  int64_t addShortLists(int32_t count, std::span<uint64_t> bits, F&& longList) {
+    assert(count > 0 && count <= termsLeftInBlock());
+    decodeStats();
+    decodePostings();
+    int32_t end = ordInBlock + count;
+    uint32_t pulsedStride = FieldType::hasPositions(flags) ? 2 : 1;
+    const uint32_t* pulsed = pulsedValues.data() + pulsedStride
+        * (uint32_t) std::popcount(pulsedMask & ((1u << (uint32_t) ordInBlock) - 1));
+    std::array<int32_t, PackedTail::MAX_VALUES> docs;
+    int64_t sumDocFreq = 0;
+    for (int32_t i = ordInBlock; i < end; i++) {
+      uint32_t docFreq = docFreqs[(size_t) i];
+      sumDocFreq += docFreq;
+      if (pulsedMask & (1u << (uint32_t) i)) {
+        uint32_t doc = pulsedBase + *pulsed;
+        pulsed += pulsedStride;
+        bits[doc >> 6] |= 1ULL << (doc & 63);
+        continue;
+      }
+      if (docFreq >= (uint32_t) Postings::DOCS_BLOCK_SIZE) {
+        ordInBlock = i;
+        longList(docsState());
+        continue;
+      }
+      if (!runDocsHeld) [[unlikely]] acquireRunStream(runDocs, run->docs, PartKind::DOCS, runDocsHeld);
+      auto* tail = (const uint8_t*) runDocs.ptr(
+          locOfDocsForTermBlock + (int64_t) (i == 0 ? 0 : docsEnds[(size_t) i - 1]));
+      PackedTail::decodeDocs(tail, PackedTail::readHeader(tail), docFreq, UINT32_MAX, docs.data());
+      for (uint32_t j = 0; j < docFreq; j++) {
+        bits[(uint32_t) docs[j] >> 6] |= 1ULL << (docs[j] & 63);
+      }
+    }
+    ordInBlock = end - 1;
+    return sumDocFreq;
   }
 
   int64_t dictionaryBytes() const {

@@ -2528,6 +2528,9 @@ void collectTopKWindowed(int32_t segnum, BulkScorer* bulk, DocSet* filter,
   }
 
   assert(bulk != nullptr);
+  // Without rounding a threshold needs no margin, so hits that tie at the
+  // largest possible score end the search.
+  if (bulk->scoresInAnyOrder()) rescoring = false;
   // Only a bulk that rescores exactly itself vouches for its windows: a
   // wrapper may forward an inner bulk's window and then change its scores.
   bool trustCanonical = bulk->supportsExactCandidateScoring();

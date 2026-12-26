@@ -1,0 +1,39 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include "PrefixFrequencyStats.h"
+#include "PrefixQuery.h"
+
+namespace luxir {
+
+class FanoutScope;
+
+// Serial planning handles. A batch describes one word on one request reader,
+// including every physical key needed for admission. Segment tasks only run
+// the internal dictionary jobs, which are joined before collect returns.
+class PrefixFrequency {
+  PrefixQuery& query;
+  Query::Context& context;
+  const FilterKey& key;
+
+  friend class PrefixQuery;
+  PrefixFrequency(PrefixQuery& query, Query::Context& context, const FilterKey& key)
+    : query(query), context(context), key(key) {}
+
+  void assertPlanning() const;
+  FilterCache::Use& admittedUse() const;
+
+public:
+  // False means a multi-term limit rejected the word.
+  static bool collect(std::span<const PrefixFrequency> fields, FanoutScope* tasks = nullptr);
+  const PrefixFieldStats& statistics() const;
+  static bool atMost(std::span<const PrefixFrequency> fields, int64_t threshold);
+
+  // Only weights built through this handle replay the admitted scan without
+  // charging the request budget again.
+  Query::Weight* createWeight(int32_t flags, float multiplier = 1) const;
+};
+
+} // namespace luxir

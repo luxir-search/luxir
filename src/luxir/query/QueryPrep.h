@@ -179,21 +179,22 @@ inline std::span<Query::ScorerSupplier*> collectSuppliers(MemPool& targetPool,
   return {suppliers, sources.size()};
 }
 
-// ConstantScorer(0) base: exact zero score, max-score, and score bounds in
-// one place, so any formation's bound math can trust this clause regardless
-// of how it entered the plan. The base's min-competitive exhaust hint stays
-// at its no-op default: a filter clause scores nothing, but its membership
-// still gates the conjunction, so it must never self-exhaust.
+// ConstantScorer base: exact score, max-score, and score bounds in one place,
+// so any formation's bound math can trust this clause regardless of how it
+// entered the plan. A filter clause scores 0, but its membership still gates
+// the conjunction, so only a set that scores ends itself at the
+// min-competitive hint.
 class DocSetScorer final : public Query::ConstantScorer {
   DocSet* docs;
   int32_t maxDoc;
+  int32_t endDoc;  // maxDoc, or 0 once no later doc can compete
   int32_t doc = -1;
   std::span<int32_t> arrDocs;
   int32_t arrIdx = -1;
   int32_t windowArrIdx = 0;
 
   int32_t seekBitSet(int32_t target) {
-    if (target >= maxDoc) {
+    if (target >= endDoc) {
       return doc = PostingsReader::END;
     }
     const auto& bits = ((BitDocSet*) docs)->bits();
@@ -202,15 +203,22 @@ class DocSetScorer final : public Query::ConstantScorer {
         ? PostingsReader::END : found;
   }
 
+protected:
+  [[gnu::cold]] void exhaust() override {
+    if (!(constantScore > 0.0f)) return;
+    endDoc = 0;
+    arrDocs = arrDocs.first(std::min(arrDocs.size(), (size_t) std::max(arrIdx + 1, windowArrIdx)));
+  }
+
 public:
   DocSetScorer(DocSet* docs, int32_t maxDoc, float score = 0.0f)
       : ConstantScorer(score), docs(docs), maxDoc(maxDoc) {
-    if (docs->type == DocSet::ARRAY) {
-      arrDocs = ((ArrDocSet*)docs)->docs();
-    }
+    reset();
   }
 
   [[gnu::cold]] void reset() override {
+    endDoc = maxDoc;
+    if (docs->type == DocSet::ARRAY) arrDocs = ((ArrDocSet*)docs)->docs();
     doc = arrIdx = -1;
     windowArrIdx = 0;
   }
@@ -268,7 +276,7 @@ public:
   void fillWindowBits(std::span<uint64_t> windowBits, int32_t windowStart,
                       int32_t windowEnd) override {
     assert(windowStart >= 0 && windowEnd >= windowStart && windowEnd <= maxDoc);
-    if (windowEnd <= windowStart) return;
+    if (windowEnd <= windowStart || windowStart >= endDoc) return;
     if (docs->type == DocSet::ARRAY) {
       const int32_t* base = arrDocs.data();
       const int32_t* end = base + arrDocs.size();

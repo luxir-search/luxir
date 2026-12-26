@@ -3023,6 +3023,7 @@ public:
                     : Query::ScorerSupplier::BulkUse::SCORED_WINDOWS;
                 Query::ScorerSupplier::BulkScorerContext bulkContext;
                 bulkContext.prefixSpan = prefixSpan;
+                bulkContext.expectedConsumption.drains = builderPtr != nullptr;
                 auto plan = supplier->planBulk(use, bulkContext);
                 if (plan.available != Query::ScorerSupplier::BulkAnswer::YES) {
                   supplier->recordBulkPlanCommitment(

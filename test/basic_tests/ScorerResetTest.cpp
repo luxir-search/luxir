@@ -802,7 +802,7 @@ TEST_F(ScorerResetTest, freshProductsAcrossProtocolsAndEncodings) {
                     Query::PlanContext::MultiTermScorerMode::FORCE_HEAP}) {
     Products lazy(*reader, *prefix, Query::NEED_SCORES | Query::ALLOW_PRUNING);
     auto context = lazy.supplier->makePlanContext(Query::Demand::fromLeadCost(N));
-    context.multiTermScorerModeForTests = mode;
+    context.multiTermScorerMode = mode;
     EXPECT_FALSE(lazy.supplier->resolve(lazy.pool, context)->supportsReset());
   }
 

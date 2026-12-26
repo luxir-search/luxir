@@ -3129,11 +3129,14 @@ TEST_F(SearchEngineTest,
       disabled.getSearchEngine(), disabledCollection);
   WholeFieldSortRun bypass = run(
       enabled.getSearchEngine(), enabledCollection);
-  auto absent = run(enabled.getSearchEngine(), enabledCollection);
-  expectSameWholeFieldSort(off, absent);
-  EXPECT_EQ(2, absent.bypasses);
+  // Its prefix part can be resident first, which makes the whole cheaper to
+  // build, so the request that builds is not a fixed one.
   WholeFieldSortRun build = run(
       enabled.getSearchEngine(), enabledCollection);
+  for (int32_t i = 0; i < 4 && build.builds == 0; i++) {
+    expectSameWholeFieldSort(off, build);
+    build = run(enabled.getSearchEngine(), enabledCollection);
+  }
   WholeFieldSortRun hit = run(
       enabled.getSearchEngine(), enabledCollection);
 

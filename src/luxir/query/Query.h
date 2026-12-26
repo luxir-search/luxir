@@ -166,6 +166,12 @@ public:
     return false;
   }
 
+  // True when every window's scores are the canonical ones, whichever clauses
+  // its threshold leaves out: no order of adding them rounds.
+  virtual bool scoresInAnyOrder() const {
+    return false;
+  }
+
   // Append this scorer's remaining exact docs directly to a builder when it
   // has a docs-only block stream. Returns false without consuming anything
   // when the scorer does not support that protocol.
@@ -610,6 +616,9 @@ public:
     // would align or advance and lead emissions it would skip. A verifier
     // cannot spare it, because it is confirmed after that work.
     double sparedWork = 0;
+    // The consumer sees every window of the span whatever it finds there: no
+    // limit and no threshold stops it early.
+    bool drains = false;
 
     bool operator==(const Demand&) const = default;
 
@@ -669,7 +678,7 @@ public:
     // See BulkScorerContext::prefixSpan.
     int64_t prefixSpan = std::numeric_limits<int64_t>::max();
     MembershipConsumption membershipConsumption = MembershipConsumption::WINDOWS;
-    MultiTermScorerMode multiTermScorerModeForTests =
+    MultiTermScorerMode multiTermScorerMode =
         MultiTermScorerMode::AUTO;
     size_t multiTermMaxLazyStateBytes = 32u << 20;
     bool multiTermDisableDenseFillForTests = false;
@@ -1397,6 +1406,7 @@ public:
 
   private:
     std::unique_ptr<MultiTermBudget> ownedMultiTermBudget;
+    std::unique_ptr<MultiTermBudget> multiTermReplay;
     bool ownsFilterUses = false;
     int uncaught = std::uncaught_exceptions();
 
@@ -1471,6 +1481,12 @@ public:
 
     ~PlanningContext() {
       if (ownsFilterUses) filterUses->settle(std::uncaught_exceptions() == uncaught);
+    }
+
+    MultiTermBudget& admittedMultiTermReplay() {
+      assert(inTermPlanningPhase());
+      if (!multiTermReplay) multiTermReplay = std::make_unique<MultiTermBudget>();
+      return *multiTermReplay;
     }
 
     // Report on every validation visit of a query that introduces a prepare

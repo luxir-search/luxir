@@ -290,6 +290,7 @@ struct SkipStats {
   static inline int64_t multitermExpansions = 0;
   static inline int64_t multitermUnionBuilds = 0;
   static inline int64_t multitermOrdinalVerifies = 0;
+  static inline int64_t prefixProofDocs = 0;
   static inline int64_t sparseFilteredTopKReroutes = 0;
   static inline int64_t sparseFilteredTopKUnionReroutes = 0;
   static inline int64_t sparseFilteredTopKDensityRejects = 0;
@@ -704,6 +705,7 @@ struct SkipStats {
     multitermExpansions = 0;
     multitermUnionBuilds = 0;
     multitermOrdinalVerifies = 0;
+    prefixProofDocs = 0;
     sparseFilteredTopKReroutes = 0;
     sparseFilteredTopKUnionReroutes = 0;
     sparseFilteredTopKDensityRejects = 0;

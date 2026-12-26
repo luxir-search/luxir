@@ -949,6 +949,20 @@ public:
   // Results hold across TOP_10/100/1000/TOP_100_COUNT and cached/uncached
   // filters. /16 places every non-marginal point on its winning side.
   static constexpr int64_t kMandOptScalarFillDensityInverse = 16;
+  // Least matches (maxDoc/this) for a lone clause or the best of several to be
+  // counted for a facet apart from ranking. Two passes over one, 3M docs:
+  //
+  //   matches    lone word    one word, best of two fields
+  //   0.11%      1.25         1.12
+  //   0.35%      1.07         1.17
+  //   0.95%      0.95         1.10
+  //   1.7%       0.92         0.61
+  //   4.4%       0.69         0.52
+  //
+  // The best of two words in one field crosses over at 0.15%. Under a filter
+  // (matches: lists x filter / maxDoc) two passes take 0.7 to 2.2 below 0.6%,
+  // 0.5 to 1.3 from there to 1.5%, and 0.2 to 1.05 above.
+  static constexpr int32_t kCountApartMinDensityInverse = 64;
 
   static bool filterDensityBelow(int64_t cost, int32_t maxDoc,
                                  int64_t densityInverse) noexcept {

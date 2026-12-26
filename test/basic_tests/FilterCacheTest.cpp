@@ -1536,6 +1536,10 @@ TEST(FilterCacheTest, admissionLanesIsolateScanTraffic) {
          FilterCache::AdmissionLane::WHOLE);
   verify(FilterCache::AdmissionLane::WHOLE,
          FilterCache::AdmissionLane::CLAUSE);
+  verify(FilterCache::AdmissionLane::CLAUSE,
+         FilterCache::AdmissionLane::EXPANSION);
+  verify(FilterCache::AdmissionLane::EXPANSION,
+         FilterCache::AdmissionLane::CLAUSE);
 }
 
 TEST(FilterCacheTest, admissionLanePromotionDeduplicatesEachRequest) {
@@ -4689,6 +4693,66 @@ TEST(FilterCacheTest, metadataEntriesHaveSeparateBound) {
   EXPECT_LE(cache.entryCountForTest(), 2u);
 }
 
+// A set the caller keeps is shared, not copied. One the cache refuses leaves
+// nothing in the request, and an execution that cannot switch to a set that
+// came meanwhile does not credit it.
+TEST(FilterCacheTest, sharedOffersAndUnfinishedProbesClaimNothingExtra) {
+  FilterCacheConfig config = testConfig();
+  config.admissionThreshold = 1;
+  FilterCache cache(config);
+  std::array segments{FilterCache::SegmentIdentity{1, 100}};
+  cache.onReaderPublished(1, segments);
+  FilterKey key("shared");
+  std::shared_ptr<DocSet> all = capacityDocs(100, 100);
+  std::shared_ptr<DocSet> some = capacityDocs(100, 50);
+
+  FilterCache::UseRegistry late(cache, 1, segments);
+  auto* lateUse = late.get(key);
+  {
+    FilterCache::UseRegistry request(cache, 1, segments);
+    auto* use = request.get(key);
+    use->offerShared(0, all, 1000);  // The cache keeps no set of every doc.
+    EXPECT_EQ(nullptr, use->rawDocSet(0));
+    EXPECT_EQ(1, all.use_count());
+    EXPECT_EQ(100, use->cardinality(0));
+    use->offerShared(0, some, 1000);
+    EXPECT_EQ(some.get(), use->rawDocSet(0));
+  }
+  auto before = cache.counters();
+  EXPECT_EQ(FilterCache::Probe::Kind::BYPASS,
+            lateUse->probeUnfinished(0, FilterCache::Work::nanoseconds(500), 1).kind());
+  EXPECT_EQ(before.hits, cache.counters().hits);
+  EXPECT_EQ(before.observedCredits, cache.counters().observedCredits);
+  EXPECT_EQ(some.get(), lateUse->look(0)->docSet());
+  cache.validateForTest();
+}
+
+// Entries that hold sets count too: once they fill the bound, the coldest make
+// room, so that a new filter keeps its entry and a hot one its set.
+TEST(FilterCacheTest, entryBoundCountsEntriesWithValues) {
+  FilterCacheConfig config = testConfig();
+  config.admissionThreshold = 1;
+  config.maxMetadataEntries = 20;
+  config.recentWorkEpochs = 16;
+  FilterCache cache(config);
+  std::array segments{FilterCache::SegmentIdentity{1, 100}};
+  cache.onReaderPublished(1, segments);
+  FilterKey hot("hot"), added("added");
+  publishWork(cache, segments, hot, 0);
+  for (int i = 0; i < 100; i++) {
+    publishWork(cache, segments, FilterKey("once-" + std::to_string(i)), 0);
+    EXPECT_LE(cache.entryCountForTest(), 20u);
+    FilterCache::UseRegistry request(cache, 1, segments);
+    EXPECT_EQ(FilterCache::Probe::Kind::HIT, request.get(hot)->probe(0).kind());
+  }
+  for (int i = 0; i < 2; i++) {
+    FilterCache::UseRegistry request(cache, 1, segments);
+    request.get(added);
+  }
+  EXPECT_NE(nullptr, cache.entryIdentityForTest(added));
+  cache.validateForTest();
+}
+
 TEST(FilterCacheTest, metadataBytesAreAccountedAndSweepNonemptyEntries) {
   FilterCacheConfig config = testConfig();
   config.admissionThreshold = 1;
@@ -6047,6 +6111,7 @@ TEST(FilterCacheTest, failedLocalWholeCountReleasesTheClaimWithoutInvestment) {
   EXPECT_EQ(nullptr, result.docs.get());
   EXPECT_EQ(nullptr, use->rawDocSet(0));
   EXPECT_EQ(0u, use->ownedBytesForTest());
+  raw->releaseSegmentState(segment);
   EXPECT_EQ(0u, memory.bytes());
   EXPECT_EQ(before.builds, cache->counters().builds);
   EXPECT_EQ(before.outstandingDebtNanos, cache->counters().outstandingDebtNanos);
@@ -8089,6 +8154,35 @@ TEST(DocSetScorerTest, bitsetAndArrayAdvanceVisitOnlyMembers) {
   };
   check(bitset);
   check(array);
+}
+
+TEST(DocSetScorerTest, onlyAScoredSetEndsWhenItCannotCompete) {
+  constexpr int32_t maxDoc = 300;
+  RAMBitDocSet bits(maxDoc);
+  std::vector<int32_t> members;
+  for (int32_t doc = 0; doc < maxDoc; doc += 7) {
+    bits.mutableBits().set(doc);
+    members.push_back(doc);
+  }
+  ArrDocSet array(std::move(members));
+  for (DocSet* docs : {(DocSet*) &bits, (DocSet*) &array}) {
+    for (float score : {0.0f, 2.0f}) {
+      QueryPrep::DocSetScorer scorer(docs, maxDoc, score);
+      EXPECT_EQ(0, scorer.next());
+      scorer.setMinCompetitiveScore(2.0f);
+      EXPECT_EQ(7, scorer.next());
+      scorer.setMinCompetitiveScore(2.5f);
+      EXPECT_EQ(7, scorer.docId());
+      EXPECT_EQ(score == 0.0f ? 14 : PostingsReader::END, scorer.next());
+      scorer.reset();
+      EXPECT_EQ(21, scorer.advance(20));
+      scorer.setMinCompetitiveScore(2.5f);
+      EXPECT_EQ(score == 0.0f ? 105 : PostingsReader::END, scorer.advance(100));
+      std::array<uint64_t, 2> window{};
+      scorer.fillWindowBits(window, 128, 256);
+      EXPECT_EQ(score == 0.0f, (window[0] | window[1]) != 0);
+    }
+  }
 }
 
 TEST(DocSetScorerTest, bulkScorerCountsAndEmitsBitsetAndArray) {

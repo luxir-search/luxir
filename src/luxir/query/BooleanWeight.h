@@ -641,7 +641,7 @@ class BooleanQuery::MandOptBulkScorer final : public BulkScorer {
 
   Query::Scorer* mand;
   std::span<Query::Scorer*> opts;
-  std::span<int64_t> optCosts;
+  std::span<int64_t> optLeadCosts;
   std::span<float> optWindowMax;
   std::span<int32_t> optOrder;
   std::span<double> optRemainingMax;
@@ -880,10 +880,10 @@ class BooleanQuery::MandOptBulkScorer final : public BulkScorer {
     }
   }
 
-  int64_t liveOptCostSum() const {
+  int64_t liveOptLeadCostSum() const {
     int64_t sum = 0;
     for (int32_t i = 0; i < liveOptCount; i++) {
-      int64_t cost = optCosts[(size_t) optOrder[(size_t) i]];
+      int64_t cost = optLeadCosts[(size_t) optOrder[(size_t) i]];
       if (cost <= 0) {
         continue;
       }
@@ -898,7 +898,7 @@ class BooleanQuery::MandOptBulkScorer final : public BulkScorer {
 
   bool useOptDrivenFill() const {
     return competitiveEnabled() && !canReach(0.0f, (double) mandWindowMax)
-        && liveOptCostSum() < mandCost;
+        && liveOptLeadCostSum() < mandCost;
   }
 
   void applyOptSweeps(ScoreWindow& out) {
@@ -972,7 +972,8 @@ class BooleanQuery::MandOptBulkScorer final : public BulkScorer {
     }
   }
 
-  bool fillOptDrivenCandidates(ScoreWindow& out, DocSet* filter) {
+  // Aligned: 32 bytes off a cache line costs a scored page 1 to 3%.
+  [[gnu::aligned(64)]] bool fillOptDrivenCandidates(ScoreWindow& out, DocSet* filter) {
     skipCount(SkipStats::mandOptBulkOptDrivenWindows);
     prepareOutputWindow(out);
     clearWindowBits();
@@ -1013,6 +1014,16 @@ class BooleanQuery::MandOptBulkScorer final : public BulkScorer {
   }
 
 public:
+  // What it costs to lead with an optional clause of `cost` docs, in
+  // mandatory postings. Leading saves a sweep over the clause, which for a set
+  // only tests bits while the mandatory list is scored in blocks, so a set has
+  // to be far smaller to pay. Measured over sets from 1:30 to 3:2.
+  static int64_t leadCost(int64_t cost, bool set) {
+    int64_t each = set ? 8 : 1;
+    return cost > std::numeric_limits<int64_t>::max() / each
+        ? std::numeric_limits<int64_t>::max() : cost * each;
+  }
+
   [[gnu::cold]] void prepareMembership() override {
     mand->prepareMembership();
     for (auto* scorer : opts) scorer->prepareMembership();
@@ -1033,12 +1044,12 @@ public:
   }
 
   MandOptBulkScorer(luxir::MemPool& pool, Query::Scorer* mand,
-                    std::span<Query::Scorer*> opts, std::span<int64_t> optCosts,
+                    std::span<Query::Scorer*> opts, std::span<int64_t> optLeadCosts,
                     int32_t maxDoc, int64_t mandCost,
                     std::span<const uint8_t> floorPays = {}, bool requiredFloorPays = false)
       : mand(mand),
         opts(opts),
-        optCosts(optCosts),
+        optLeadCosts(optLeadCosts),
         optWindowMax(pool.make_arr<float>(opts.size()), opts.size()),
         optOrder(pool.make_arr<int32_t>(opts.size()), opts.size()),
         optRemainingMax(pool.make_arr<double>(opts.size() + 1), opts.size() + 1),
@@ -6154,6 +6165,7 @@ private:
   double scoreBoundFactor = 1.0;
   float uniformConstant = 0.0f;
   bool exactUniformConstant = false;
+  bool exactSums = false;  // constant scores whose sums never round
   bool disjConjCountPath = false;
   std::span<ClauseFloorTarget> clauseFloors;
 
@@ -7461,6 +7473,15 @@ public:
       clauseMax[i] = optionalUpperBound(
           scorers[i]->getMaxScoreForSetup(PostingsReader::END));
     }
+    FloatSumBound total;
+    exactSums = true;
+    for (size_t i = 0; exactSums && i < scorers.size(); i++) {
+      auto constant = scorers[i]->constantContribution();
+      exactSums = constant.has_value() && *constant >= 0.0f && *constant == clauseMax[i];
+      total.add(clauseMax[i], true);
+    }
+    exactSums = exactSums && total.isExact();
+    if (exactSums) scoreBoundFactor = 1.0;
     clauseFloors = makeClauseFloorTargets(pool, scorers, clauseMax, floorPays);
     sortByClauseMax();
     for (size_t i = 0; i < scorers.size(); i++) {
@@ -7482,6 +7503,10 @@ public:
   // first and its sweeps run from the last non-essential clause down.
   bool supportsExactCandidateScoring() const override {
     return exclusionScorers.empty() && requiredScorers.empty();
+  }
+
+  bool scoresInAnyOrder() const override {
+    return exactUniformConstant || exactSums;
   }
 
   void scoreCandidatesExact(std::span<int32_t> docs,
@@ -7570,7 +7595,7 @@ public:
     }
 
     setupWindow(min, max);
-    out.canonicalScores = nonEssentialAreLeadingClauses();
+    out.canonicalScores = scoresInAnyOrder() || nonEssentialAreLeadingClauses();
     if (splitIndex < scorers.size() && useBs1ForWindow()) {
       if (!prepareFilterWindow(out)) {
         return windowEnd >= max ? PostingsReader::END : windowEnd;
@@ -10216,7 +10241,7 @@ class BooleanQuery::Weight final : public Query::Weight {
         EXACT_FILTERED_MAND_OPT,
         FILTERED_BODY,
         FILTER_ONLY,
-        DELEGATE_FILTERED_CHILD,
+        DELEGATE_CHILD,
       };
 
       Kind kind;
@@ -10273,7 +10298,7 @@ class BooleanQuery::Weight final : public Query::Weight {
     struct MandOptPlan : BooleanBulkBuildState {
       PlannedSupplier mandatory;
       std::span<PlannedSupplier> optional;
-      std::span<int64_t> optionalCosts;
+      std::span<int64_t> optionalLeadCosts;
       int64_t mandatoryCost = 0;
 
       MandOptPlan()
@@ -10362,12 +10387,12 @@ class BooleanQuery::Weight final : public Query::Weight {
         : BooleanBulkBuildState(Kind::FILTER_ONLY) {}
     };
 
-    struct DelegateFilteredChildPlan : BooleanBulkBuildState {
+    struct DelegateChildPlan : BooleanBulkBuildState {
       Query::ScorerSupplier* child = nullptr;
       BulkPlan childPlan;
 
-      DelegateFilteredChildPlan()
-        : BooleanBulkBuildState(Kind::DELEGATE_FILTERED_CHILD) {}
+      DelegateChildPlan()
+        : BooleanBulkBuildState(Kind::DELEGATE_CHILD) {}
     };
 
     struct ConjunctionPlanningResult {
@@ -10453,6 +10478,7 @@ class BooleanQuery::Weight final : public Query::Weight {
       auto context = scorerBuildContext(
           fullDemand.exposedTo(bulkContext.expectedConsumption.span, segment.maxDoc()));
       context.expectedSpan = bulkContext.expectedConsumption.span;
+      context.demand.drains = bulkContext.expectedConsumption.drains;
       return context;
     }
 
@@ -11340,8 +11366,8 @@ class BooleanQuery::Weight final : public Query::Weight {
           return !plan.filters.empty()
               && plan.filters[0].plan.supportsReposition() == BulkAnswer::YES;
         }
-        case BooleanBulkBuildState::Kind::DELEGATE_FILTERED_CHILD:
-          return static_cast<const DelegateFilteredChildPlan&>(state)
+        case BooleanBulkBuildState::Kind::DELEGATE_CHILD:
+          return static_cast<const DelegateChildPlan&>(state)
               .childPlan.supportsReposition() == BulkAnswer::YES;
         case BooleanBulkBuildState::Kind::EXACT_FILTERED_MAND_OPT:
         case BooleanBulkBuildState::Kind::FILTERED_BODY:
@@ -11890,7 +11916,7 @@ class BooleanQuery::Weight final : public Query::Weight {
       }
 
       boost::container::small_vector<PlannedSupplier, 16> optional;
-      boost::container::small_vector<int64_t, 16> optionalCosts;
+      boost::container::small_vector<int64_t, 16> optionalLeadCosts;
       for (auto* supplier : optionalShapeSuppliers) {
         if (supplier == nullptr) {
           continue;
@@ -11906,7 +11932,8 @@ class BooleanQuery::Weight final : public Query::Weight {
           return noBulkPlan();
         }
         optional.push_back({supplier, shape, buildContext});
-        optionalCosts.push_back(cost);
+        optionalLeadCosts.push_back(BooleanQuery::MandOptBulkScorer::leadCost(
+            cost, shape.directDocSet == Query::DirectDocSetAccess::SUPPORTED));
       }
       if (optional.empty()) {
         return noBulkPlan();
@@ -11918,12 +11945,12 @@ class BooleanQuery::Weight final : public Query::Weight {
       state->mandatory.plan = mandSupplier->resolve(pool, buildContext);
       state->mandatoryCost = mandCost;
       state->optional = pool.make_span<PlannedSupplier>(optional.size());
-      state->optionalCosts = pool.make_span<int64_t>(optionalCosts.size());
+      state->optionalLeadCosts = pool.make_span<int64_t>(optionalLeadCosts.size());
       for (size_t i = 0; i < optional.size(); i++) {
         optional[i].plan = optional[i].supplier->resolve(
             pool, buildContext);
         state->optional[i] = optional[i];
-        state->optionalCosts[i] = optionalCosts[i];
+        state->optionalLeadCosts[i] = optionalLeadCosts[i];
       }
       BulkPlan plan = matchWindowBulkPlan();
       plan.buildState = state;
@@ -11944,9 +11971,19 @@ class BooleanQuery::Weight final : public Query::Weight {
         floorPays.push_back(plan.optional[i].plan->shape().competitiveFloorPays);
       }
       return targetPool.make<BooleanQuery::MandOptBulkScorer>(
-          targetPool, mandatory, optional, plan.optionalCosts,
+          targetPool, mandatory, optional, plan.optionalLeadCosts,
           segment.maxDoc(), plan.mandatoryCost, floorPays,
           plan.mandatory.plan->shape().competitiveFloorPays);
+    }
+
+    BulkPlan delegatedBulkPlan(Query::ScorerSupplier* child, const BulkPlan& childPlan) {
+      auto* state = pool.make<DelegateChildPlan>();
+      state->owner = this;
+      state->child = child;
+      state->childPlan = childPlan;
+      BulkPlan plan = childPlan;
+      plan.buildState = state;
+      return plan;
     }
 
     BulkPlan planMaxScoreBulk(BulkUse use,
@@ -11989,6 +12026,26 @@ class BooleanQuery::Weight final : public Query::Weight {
             aggregateClauseCost += cost;
           }
         }
+      }
+      // A scored query that counts windows is ranked in a pass of its own, so
+      // its matches are read twice. The sum of several clauses wins that back
+      // by ranking in windows. A lone clause or the best of several wins it
+      // back by skipping postings, and needs many matches left by the filter.
+      if (needsScores && use == BulkUse::COUNT_WINDOWS
+          && (optional.size() == 1 || scorePolicy.kind != ScorePolicy::SUM)) {
+        // Read again: a prefix knows its cost once it has been described.
+        double matches = (double)pullCost();
+        if (bulkContext.hasFilter()) {
+          matches *= std::min(1.0, (double)bulkContext.filterCost / segment.maxDoc());
+        }
+        if (matches * kCountApartMinDensityInverse < segment.maxDoc()) return noBulkPlan();
+      }
+      if (optional.size() == 1 && !withBulkExclusion) {
+        // The supplier would have been this clause, had the others been known
+        // to match nothing before their terms were looked up.
+        BulkPlan plan = optional[0].supplier->planBulk(use, bulkContext);
+        return plan.available == BulkAnswer::YES
+            ? delegatedBulkPlan(optional[0].supplier, plan) : plan;
       }
       if (optional.size() < 2) {
         return noBulkPlan();
@@ -12425,7 +12482,7 @@ class BooleanQuery::Weight final : public Query::Weight {
           required->bulk, optional);
     }
 
-    BulkPlan planFilteredScoredBulk(BulkUse use) {
+    BulkPlan planFilteredScoredBulk(BulkUse use, const BulkScorerContext& bulkContext) {
       // This route makes its scored body the membership source. A filter-led
       // query with no mandatory clause instead has rank-only optionals, so it
       // must stay on the pull MandOptScorer path.
@@ -12514,18 +12571,13 @@ class BooleanQuery::Weight final : public Query::Weight {
       int64_t bodyCost = bodySupplier->cost();
       BulkScorerContext childContext{
           localFilterCost, filterSuppliers};
+      childContext.expectedConsumption = bulkContext.expectedConsumption;
       BulkPlan bodyPlan = bodySupplier->planBulk(use, childContext);
       if (bodyPlan.available != BulkAnswer::YES) {
         return noBulkPlan();
       }
       if (bodyPlan.consumesFilters == BulkAnswer::YES) {
-        auto* state = pool.make<DelegateFilteredChildPlan>();
-        state->owner = this;
-        state->child = bodySupplier;
-        state->childPlan = bodyPlan;
-        BulkPlan plan = bodyPlan;
-        plan.buildState = state;
-        return plan;
+        return delegatedBulkPlan(bodySupplier, bodyPlan);
       }
       if (bodyPlan.consumesFilters != BulkAnswer::NO
           || bodyPlan.windowFilterConsumption == WindowFilterConsumption::NO) {
@@ -12745,7 +12797,8 @@ class BooleanQuery::Weight final : public Query::Weight {
 
     BulkPlan planBulk(
         BulkUse use, const BulkScorerContext& bulkContext) override {
-      if (scorePolicy.kind != ScorePolicy::SUM) return noBulkPlan();
+      // The bulk scorers add scores up, but matches do not depend on the policy.
+      if (scorePolicy.kind != ScorePolicy::SUM && use != BulkUse::COUNT_WINDOWS) return noBulkPlan();
       if (bulkContext.requireExactRankingScores) {
         BulkPlan plan;
         if (bulkContext.requireLoneScore) {
@@ -12790,13 +12843,7 @@ class BooleanQuery::Weight final : public Query::Weight {
             BulkPlan childPlan = child->planBulk(use, bulkContext);
             if (childPlan.available == BulkAnswer::YES
                 && childPlan.consumesFilters == BulkAnswer::YES) {
-              auto* state = pool.make<DelegateFilteredChildPlan>();
-              state->owner = this;
-              state->child = child;
-              state->childPlan = childPlan;
-              BulkPlan plan = childPlan;
-              plan.buildState = state;
-              return plan;
+              return delegatedBulkPlan(child, childPlan);
             }
           }
         } else if (mandatoryShapeSuppliers.size() >= 2
@@ -12819,7 +12866,7 @@ class BooleanQuery::Weight final : public Query::Weight {
       if (needsScores && !prohibitedSources.empty()) {
         if (!filterSuppliers.empty()
             && !disableFilteredScoredBulkForTests) {
-          BulkPlan filtered = planFilteredScoredBulk(use);
+          BulkPlan filtered = planFilteredScoredBulk(use, bulkContext);
           if (filtered.available == BulkAnswer::YES) return filtered;
         }
         bool maxScoreShape = mandatoryShapeSuppliers.empty()
@@ -12883,13 +12930,7 @@ class BooleanQuery::Weight final : public Query::Weight {
             BulkPlan childPlan = child->planBulk(use, context);
             if (childPlan.available == BulkAnswer::YES
                 && childPlan.consumesFilters == BulkAnswer::YES) {
-              auto* state = pool.make<DelegateFilteredChildPlan>();
-              state->owner = this;
-              state->child = child;
-              state->childPlan = childPlan;
-              BulkPlan plan = childPlan;
-              plan.buildState = state;
-              return plan;
+              return delegatedBulkPlan(child, childPlan);
             }
           }
         }
@@ -12908,7 +12949,7 @@ class BooleanQuery::Weight final : public Query::Weight {
 
       if (needsScores && !filterSuppliers.empty()) {
         return disableFilteredScoredBulkForTests
-            ? noBulkPlan() : planFilteredScoredBulk(use);
+            ? noBulkPlan() : planFilteredScoredBulk(use, bulkContext);
       }
       if (optionalSources.empty() && prohibitedSources.empty()
           && filterSuppliers.empty() && mandatoryShapeSuppliers.size() >= 2) {
@@ -13115,9 +13156,9 @@ class BooleanQuery::Weight final : public Query::Weight {
         case BooleanBulkBuildState::Kind::FILTER_ONLY:
           return buildFilterOnlyBulk(
               targetPool, *static_cast<const FilterOnlyPlan*>(state));
-        case BooleanBulkBuildState::Kind::DELEGATE_FILTERED_CHILD: {
+        case BooleanBulkBuildState::Kind::DELEGATE_CHILD: {
           const auto& delegated =
-              *static_cast<const DelegateFilteredChildPlan*>(state);
+              *static_cast<const DelegateChildPlan*>(state);
           return delegated.child->buildBulk(
               targetPool, delegated.childPlan);
         }

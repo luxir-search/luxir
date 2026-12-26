@@ -852,6 +852,16 @@ public:
     return arrayLimitFor(max);
   }
 
+  // The members of a bitset, few enough for build() to make an array of them.
+  static std::unique_ptr<DocSet> toArray(const FixedBitSet& bits, int32_t card) {
+    int32_t maxDoc = bits.size();
+    assert(card <= arrayLimitFor(maxDoc));
+    DocSetBuilder builder(maxDoc);
+    builder.docs.reserve((size_t) card);
+    builder.addWindowWords(bits.words, 0, maxDoc, card);
+    return builder.build();
+  }
+
   void add(int32_t docid) LUXIR_INLINE {
     #ifndef NDEBUG
     checkMonotonic(docid);

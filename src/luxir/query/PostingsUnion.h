@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <span>
 
 #include "Query.h"
@@ -21,6 +22,39 @@ static_assert(ExpansionStates::CHUNK_SIZE * sizeof(TermsEnum::PostingsState) == 
 // Windowed docs-only unions over a set of terms' postings, shared by
 // multi-term query expansion (MultiTermQuery) and string-sort competitive
 // candidate generation (FieldSortCollector).
+
+// Reads the lists of a union into one bitset over the segment.
+class UnionGatherer {
+public:
+  // Null when the request has no memory for the bitset.
+  virtual const uint64_t* tryGatherAll() = 0;
+
+protected:
+  ~UnionGatherer() = default;
+};
+
+// What a windowed scorer has besides its cursors. How many windows a consumer
+// asks for is not known beforehand (pruning may stop it after the first, or
+// never), so the cursors count what they cost, in postings. Once that reaches
+// the price of gathering, and the windows left could cost twice as much again,
+// the lists are gathered and the cursors go. Near the end they stay: the lists
+// would be read a second time for little.
+struct UnionRest {
+  // Work beyond the postings read: consulting a cursor for a window, and
+  // finding and decoding the blocks of a cursor that has docs there. Cursors
+  // that lie side by side and are all read in order cost less of the latter
+  // than those a heap picks.
+  static constexpr int64_t CURSOR_COST = 4;
+  static constexpr int64_t BLOCK_COST = 150;
+  static constexpr int64_t SPAN_BLOCK_COST = 50;
+
+  const uint64_t* gathered = nullptr;  // Members no cursor holds, over the segment, or null.
+  UnionGatherer* gatherer = nullptr;   // Null keeps the cursors.
+  int64_t gatherCost = std::numeric_limits<int64_t>::max();
+  int64_t windowPostings = 0;          // The cursors' postings in an average window.
+  int64_t spent = 0;                   // By the cursors so far.
+  int64_t windowCost = 0;              // Of the last window.
+};
 
 // Shared skeleton of the windowed scorers: set-bit production out of one
 // L1-sized doc window, refilled forward-only by the derived class.
@@ -48,6 +82,12 @@ protected:
     : Base(baseArgs...), windowBits(windowBits), maxDoc(maxDoc) {
     static_assert((WINDOW_SIZE % 64) == 0);
     assert(windowBits.size() == WINDOW_WORDS);
+  }
+
+  void startWindow(int32_t target, int32_t end) {
+    windowStart = target;
+    windowEnd = (int32_t) std::min<int64_t>(end, (int64_t) target + WINDOW_SIZE);
+    memset(windowBits.data(), 0, windowBits.size_bytes());
   }
 
   int32_t findInWindow(int32_t target) const {
@@ -125,11 +165,50 @@ protected:
   }
 };
 
-// The ones with a constant score.
+// The ones with a constant score, which may give up their cursors for a bitset.
 template <class Derived>
 class UnionWindowScorer : public WindowScorer<Derived, Query::ConstantScorer> {
+  using Window = WindowScorer<Derived, Query::ConstantScorer>;
+
 protected:
-  using WindowScorer<Derived, Query::ConstantScorer>::WindowScorer;
+  UnionRest rest;
+  int32_t gatheredDocs;
+
+  UnionWindowScorer(std::span<uint64_t> windowBits, int32_t maxDoc, float constantScore, const UnionRest& rest)
+    : Window(windowBits, maxDoc, constantScore), rest(rest), gatheredDocs(maxDoc) {}
+
+  FixedBitSet gatheredBits() const {
+    return FixedBitSet((uint64_t*) rest.gathered, gatheredDocs);
+  }
+
+  // True when the lists were gathered now: the bitset has every member from
+  // here on.
+  bool gatherRest(int32_t target) {
+    if (rest.spent < rest.gatherCost
+        || ((this->maxDoc - target) / Window::WINDOW_SIZE + 1) * rest.windowCost < 2 * rest.gatherCost) return false;
+    rest.gatherCost = std::numeric_limits<int64_t>::max();
+    const uint64_t* all = rest.gatherer->tryGatherAll();
+    if (all != nullptr) rest.gathered = all;
+    return all != nullptr;
+  }
+
+  void chargeCursors(size_t consulted, size_t active, int64_t blockCost) {
+    if (rest.gatherer == nullptr) return;
+    rest.windowCost = rest.windowPostings + (int64_t) consulted * UnionRest::CURSOR_COST
+        + (int64_t) active * blockCost;
+    rest.spent += rest.windowCost;
+  }
+
+  void startWindow(int32_t target, int32_t end) {
+    Window::startWindow(target, end);
+    if (rest.gathered != nullptr) gatheredBits().orRange(this->windowBits, this->windowStart, this->windowEnd);
+  }
+
+  // First gathered member past the window, or END.
+  int32_t nextGathered() const {
+    return rest.gathered == nullptr || this->windowEnd >= gatheredDocs
+        ? PostingsReader::END : gatheredBits().nextSetBit(this->windowEnd);
+  }
 
   void exhaust() override { this->maxDoc = 0; }
 };
@@ -143,12 +222,12 @@ class UnionLazyScorer final : public UnionWindowScorer<UnionLazyScorer> {
   std::span<DocsOnlyEnum> docsEnums;
 
   void fillWindow(int32_t target, int32_t end) {
-    windowStart = target;
-    windowEnd = (int32_t) std::min<int64_t>(end, (int64_t) target + WINDOW_SIZE);
+    if (gatherRest(target)) docsEnums = {};
+    startWindow(target, end);
     nextWindowTarget = windowEnd;
-    memset(windowBits.data(), 0, windowBits.size_bytes());
 
     int32_t firstDocAfterWindow = PostingsReader::END;
+    size_t active = 0;
     for (auto& docsEnum : docsEnums) {
       int32_t doc = docsEnum.docId();
       if (doc < windowStart) {
@@ -158,8 +237,10 @@ class UnionLazyScorer final : public UnionWindowScorer<UnionLazyScorer> {
         firstDocAfterWindow = std::min(firstDocAfterWindow, doc);
         continue;
       }
+      active++;
       docsEnum.intoBitSet(windowBits, windowStart, windowEnd);
     }
+    if (!docsEnums.empty()) chargeCursors(docsEnums.size(), active, UnionRest::SPAN_BLOCK_COST);
 
     bool empty = true;
     for (uint64_t bits : windowBits) {
@@ -168,16 +249,16 @@ class UnionLazyScorer final : public UnionWindowScorer<UnionLazyScorer> {
         break;
       }
     }
-    if (empty && firstDocAfterWindow != PostingsReader::END) {
-      nextWindowTarget = firstDocAfterWindow;
+    if (empty) {
+      nextWindowTarget = std::min({firstDocAfterWindow, nextGathered(), maxDoc});
     }
   }
 
 public:
   UnionLazyScorer(std::span<DocsOnlyEnum> docsEnums,
                   std::span<uint64_t> windowBits, int32_t maxDoc,
-                  float constantScore)
-    : UnionWindowScorer<UnionLazyScorer>(windowBits, maxDoc, constantScore),
+                  float constantScore, const UnionRest& rest = {})
+    : UnionWindowScorer<UnionLazyScorer>(windowBits, maxDoc, constantScore, rest),
       docsEnums(docsEnums) {}
 };
 
@@ -228,9 +309,9 @@ class UnionHeapScorer final : public UnionWindowScorer<UnionHeapScorer> {
   }
 
   void fillWindow(int32_t target, int32_t end) {
-    windowStart = target;
-    windowEnd = (int32_t) std::min<int64_t>(end, (int64_t) target + WINDOW_SIZE);
-    memset(windowBits.data(), 0, windowBits.size_bytes());
+    if (gatherRest(target)) heapSize = 0;
+    startWindow(target, end);
+    size_t active = 0;
 
     while (heapSize != 0 && entryDoc(heap[0]) < windowEnd) {
       const uint64_t top = popTop();
@@ -250,6 +331,7 @@ class UnionHeapScorer final : public UnionWindowScorer<UnionHeapScorer> {
         }
         continue;
       }
+      active++;
       DocsOnlyEnum* docsEnum = enums[idx];
       int32_t doc;
       if (docsEnum == nullptr) {
@@ -277,16 +359,17 @@ class UnionHeapScorer final : public UnionWindowScorer<UnionHeapScorer> {
       push(entry(doc, idx));
     }
 
+    if (active != 0) chargeCursors(active, active, UnionRest::BLOCK_COST);
     assert(heapSize == 0 || entryDoc(heap[0]) >= windowEnd);
-    nextWindowTarget = heapSize == 0 ? maxDoc : entryDoc(heap[0]);
+    nextWindowTarget = std::min(heapSize == 0 ? maxDoc : entryDoc(heap[0]), nextGathered());
   }
 
 public:
   UnionHeapScorer(ExpansionStates states,
                   std::span<DocsOnlyEnum*> enums, std::span<uint64_t> heap,
                   std::span<uint64_t> windowBits, MemPool& enumPool,
-                  int32_t maxDoc, float constantScore)
-    : UnionWindowScorer<UnionHeapScorer>(windowBits, maxDoc, constantScore),
+                  int32_t maxDoc, float constantScore, const UnionRest& rest = {})
+    : UnionWindowScorer<UnionHeapScorer>(windowBits, maxDoc, constantScore, rest),
       states(states), enums(enums), heap(heap), enumPool(enumPool) {
     assert(!states.empty());
     assert(states.size() == enums.size());

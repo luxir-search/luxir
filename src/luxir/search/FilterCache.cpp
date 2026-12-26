@@ -13,6 +13,7 @@
 #include <tuple>
 #include <utility>
 
+#include "luxir/query/PrefixFrequencyStats.h"
 #include "luxir/reader/SkipStats.h"
 #include "luxir/search/IndexReader.h"
 #include "luxir/util/Signal.h"
@@ -109,7 +110,7 @@ void FilterCache::recordProduction(uint64_t nanos, int32_t maxDoc) {
       old < 0 ? sample : old + (sample - old) / 8, std::memory_order_relaxed)) {}
 }
 
-FilterCache::SegmentValue::SegmentValue(std::unique_ptr<DocSet> docs,
+FilterCache::SegmentValue::SegmentValue(std::shared_ptr<DocSet> docs,
                                         SegmentIdentity identityForTest,
                                         uint64_t buildCostNanos,
                                         bool claimedBuild)
@@ -532,20 +533,34 @@ std::shared_ptr<const FilterCache::SegmentValue> FilterCache::lookSegmentValue(
   return slot->value.load(std::memory_order_acquire);
 }
 
-std::atomic<int32_t>* FilterCache::Use::cardinalityFact(size_t segmentOrd) const {
+FilterCache::SegmentSlot* FilterCache::Use::segmentSlot(size_t ord) const {
   if (cache == nullptr || !cache->enabled() || scope_ == FilterKeyScope::READER_STABLE
-      || segmentOrd >= slotsByOrd.size()) return nullptr;
-  const auto& slot = slotsByOrd[segmentOrd];
-  const auto& identity = readerSegments[segmentOrd];
+      || ord >= slotsByOrd.size()) return nullptr;
+  auto* slot = slotsByOrd[ord].get();
+  const auto& identity = readerSegments[ord];
   if (slot == nullptr || !slot->active.load(std::memory_order_acquire)
       || slot->segId != identity.segId || slot->maxDoc != identity.maxDoc
       || slot->space != identity.space) return nullptr;
-  return &slot->ledger.rawCardinality;
+  return slot;
+}
+
+std::optional<TermFreqStats> FilterCache::Use::loadPrefixTerms(size_t ord) const {
+  auto* slot = segmentSlot(ord);
+  if (slot == nullptr) return {};
+  std::lock_guard lock(slot->ledger);
+  return slot->prefixTerms;
+}
+
+void FilterCache::Use::storePrefixTerms(size_t ord, const TermFreqStats& terms) {
+  auto* slot = segmentSlot(ord);
+  if (slot == nullptr) return;
+  std::lock_guard lock(slot->ledger);
+  if (!slot->prefixTerms) slot->prefixTerms = terms;
 }
 
 std::optional<int32_t> FilterCache::Use::cardinality(size_t segmentOrd) const {
-  auto* fact = cardinalityFact(segmentOrd);
-  int32_t count = fact ? fact->load(std::memory_order_relaxed) : -1;
+  auto* slot = segmentSlot(segmentOrd);
+  int32_t count = slot ? slot->ledger.rawCardinality.load(std::memory_order_relaxed) : -1;
   return count < 0 ? std::nullopt : std::optional<int32_t>(count);
 }
 
@@ -556,11 +571,11 @@ std::optional<int32_t> FilterCache::Use::acceptedCardinality(size_t segmentOrd) 
 }
 
 bool FilterCache::Use::recordCardinality(size_t segmentOrd, int32_t count) {
-  auto* fact = cardinalityFact(segmentOrd);
-  if (fact == nullptr || count < 0 || count > readerSegments[segmentOrd].maxDoc
-      || fact->load(std::memory_order_relaxed) >= 0) return false;
+  auto* slot = segmentSlot(segmentOrd);
+  if (slot == nullptr || count < 0 || count > slot->maxDoc
+      || slot->ledger.rawCardinality.load(std::memory_order_relaxed) >= 0) return false;
   int32_t unknown = -1;
-  return fact->compare_exchange_strong(unknown, count, std::memory_order_relaxed);
+  return slot->ledger.rawCardinality.compare_exchange_strong(unknown, count, std::memory_order_relaxed);
 }
 
 std::optional<FilterCache::SegmentCandidate> FilterCache::Use::look(size_t segmentOrd) {
@@ -582,7 +597,7 @@ std::optional<FilterCache::SegmentCandidate> FilterCache::Use::look(size_t segme
   return SegmentCandidate(this, segmentOrd, std::move(value));
 }
 
-FilterCache::Probe FilterCache::Use::accept(SegmentCandidate&& candidate, Work work) {
+FilterCache::Probe FilterCache::Use::accept(SegmentCandidate&& candidate, Work work, bool wait) {
   if (candidate.use != this || candidate.segmentOrd >= requestSlotCount) {
     throw std::logic_error("segment candidate belongs to a different filter use");
   }
@@ -590,6 +605,7 @@ FilterCache::Probe FilterCache::Use::accept(SegmentCandidate&& candidate, Work w
   auto& requestSlot = requestSlots[segmentOrd];
   {
     std::unique_lock<std::mutex> lock(requestSlot.mutex);
+    if (!wait && requestSlot.resolving && requestSlot.raw == nullptr) return {};
     requestSlot.accounting.pend(work);
     requestSlot.condition.wait(lock, [&] {
       return !requestSlot.resolving || requestSlot.raw != nullptr;
@@ -618,7 +634,23 @@ FilterCache::Probe FilterCache::Use::accept(SegmentCandidate&& candidate, Work w
   return Probe(Probe::Kind::HIT, nullptr, nullptr, false, raw);
 }
 
+bool FilterCache::Use::takesOffer(size_t segmentOrd) const {
+  return segmentSlot(segmentOrd) != nullptr
+      && allowsSegmentPopulation(readerSegments[segmentOrd].maxDoc)
+      && slotsByOrd[segmentOrd]->value.load(std::memory_order_acquire) == nullptr;
+}
+
 FilterCache::Probe FilterCache::Use::probe(size_t segmentOrd, Work work) {
+  return probe(segmentOrd, work, std::nullopt);
+}
+
+FilterCache::Probe FilterCache::Use::probeUnfinished(
+    size_t segmentOrd, Work work, double remainingNanos) {
+  return probe(segmentOrd, work, std::optional<double>(remainingNanos));
+}
+
+FilterCache::Probe FilterCache::Use::probe(
+    size_t segmentOrd, Work work, std::optional<double> remainingNanos) {
   if (scope_ == FilterKeyScope::READER_STABLE
       || segmentOrd >= readerSegments.size()
       || segmentOrd >= requestSlotCount) {
@@ -628,6 +660,7 @@ FilterCache::Probe FilterCache::Use::probe(size_t segmentOrd, Work work) {
   auto& requestSlot = requestSlots[segmentOrd];
   {
     std::unique_lock<std::mutex> lock(requestSlot.mutex);
+    if (remainingNanos && (requestSlot.resolving || requestSlot.raw != nullptr)) return {};
     requestSlot.accounting.pend(work);
     requestSlot.condition.wait(lock, [&] {
       return !requestSlot.resolving || requestSlot.raw != nullptr;
@@ -657,6 +690,10 @@ FilterCache::Probe FilterCache::Use::probe(size_t segmentOrd, Work work) {
   // borrows the raw pointer and holds no shared_ptr of its own: every
   // refcount change on a hot value is a write all cores contend on.
   auto sharedHit = [&](std::shared_ptr<const SegmentValue> value) {
+    if (remainingNanos) {
+      ordinaryUse(segmentOrd, false);
+      return bypass();
+    }
     DocSet* raw = value->docSet();
     cache->acceptSharedHit(*this, segmentOrd, std::move(value), work);
     releaseRequestClaim(segmentOrd);
@@ -717,7 +754,7 @@ FilterCache::Probe FilterCache::Use::probe(size_t segmentOrd, Work work) {
     slot->ledger.observed = true;
     slot->ledger.wholeQuery = work.isWholeQuery();
   }
-  double production = cache->productionNanos(
+  double production = remainingNanos ? *remainingNanos : cache->productionNanos(
       slot->ledger, slot->maxDoc, !work.isAssumed(), work.isWholeQuery());
   if ((!work.known() && slot->ledger.owed <= 0) || !slot->ledger.canPopulate(production)) {
     deferPopulation(segmentOrd);
@@ -973,6 +1010,12 @@ FilterCache::Use::offerRaw(size_t segmentOrd, std::unique_ptr<DocSet> raw,
                            uint64_t buildCostNanos) {
   return cache->publish(*this, segmentOrd, nullptr, std::move(raw), true,
                         buildCostNanos);
+}
+
+void FilterCache::Use::offerShared(size_t segmentOrd, std::shared_ptr<DocSet> raw,
+                                   uint64_t buildCostNanos, Probe* probe) {
+  cache->publish(*this, segmentOrd, probe, std::move(raw), probe == nullptr,
+                 buildCostNanos, false);
 }
 
 std::shared_ptr<const FilterCache::ReaderValue>
@@ -1392,8 +1435,12 @@ void FilterCache::AdmissionRing::reset() {
 }
 
 FilterCache::AdmissionRing& FilterCache::admissionFor(AdmissionLane lane) {
-  return lane == AdmissionLane::CLAUSE
-      ? clauseAdmission : wholeAdmission;
+  switch (lane) {
+    case AdmissionLane::CLAUSE: return clauseAdmission;
+    case AdmissionLane::WHOLE: return wholeAdmission;
+    case AdmissionLane::EXPANSION: return expansionAdmission;
+  }
+  std::unreachable();
 }
 
 size_t FilterCache::maxEntryBytes(size_t bytes) const {
@@ -1417,7 +1464,9 @@ FilterCache::FilterCache(FilterCacheConfig config)
     clauseAdmission(this->config.admissionHistorySize,
                     this->config.admissionThreshold),
     wholeAdmission(this->config.wholeAdmissionHistorySize,
-                   this->config.admissionThreshold) {
+                   this->config.admissionThreshold),
+    expansionAdmission(this->config.admissionHistorySize,
+                       this->config.admissionThreshold) {
   activeSegments.store(std::make_shared<const ActiveSnapshot>(),
                        std::memory_order_release);
 }
@@ -1861,8 +1910,8 @@ void FilterCache::observeAdmissionLane(Use& use, AdmissionLane lane) {
 }
 
 std::shared_ptr<const FilterCache::SegmentValue> FilterCache::publish(
-    Use& use, size_t segmentOrd, Probe* probe, std::unique_ptr<DocSet> raw,
-    bool byproduct, uint64_t buildCostNanos) {
+    Use& use, size_t segmentOrd, Probe* probe, std::shared_ptr<DocSet> raw,
+    bool byproduct, uint64_t buildCostNanos, bool keepRefused) {
   if (use.scope_ == FilterKeyScope::READER_STABLE) {
     counter.publishRejects.fetch_add(1, std::memory_order_relaxed);
     throw std::logic_error(
@@ -1947,7 +1996,8 @@ std::shared_ptr<const FilterCache::SegmentValue> FilterCache::publish(
     if (claimed && !byproduct && accounting.clauseClaim && attempted) {
       recordProduction(buildCostNanos, identity.maxDoc);
     }
-    use.pinValue(segmentOrd, chosen, chosen == local && !inserted);
+    bool refused = chosen == local && !inserted;
+    if (!refused || keepRefused) use.pinValue(segmentOrd, chosen, refused);
   }
   if (probe != nullptr) probe->releaseClaims();
   if (chosen == local && !inserted && attempted) {
@@ -2389,12 +2439,18 @@ void FilterCache::sweep() {
 
 void FilterCache::sweepMetadata() {
   size_t bytes = budgetBytes();
-  size_t low = lowWatermarkMetadataBytes(bytes);
-  if (entries.size() <= config.maxMetadataEntries
-      && metadataBytes.load(std::memory_order_relaxed)
-          <= maxMetadataBytes(bytes)) {
-    return;
-  }
+  bool overBytes = metadataBytes.load(std::memory_order_relaxed) > maxMetadataBytes(bytes);
+  bool overCount = entries.size() > config.maxMetadataEntries;
+  if (!overBytes && !overCount) return;
+  // An exceeded limit is trimmed to 90%, so that the admissions that follow do
+  // not each start another sweep.
+  size_t bytesLeft = overBytes ? lowWatermarkMetadataBytes(bytes) : std::numeric_limits<size_t>::max();
+  size_t entriesLeft = overCount ? config.maxMetadataEntries - config.maxMetadataEntries / 10
+      : std::numeric_limits<size_t>::max();
+  auto trimmed = [&] {
+    return entries.size() <= entriesLeft
+        && metadataBytes.load(std::memory_order_relaxed) <= bytesLeft;
+  };
   bool removed = false;
   struct Candidate {
     FilterKey key;
@@ -2406,65 +2462,43 @@ void FilterCache::sweepMetadata() {
     candidates.push_back({item.first, item.second,
                           item.second->lastUsed.load(std::memory_order_relaxed)});
   });
+  // The least recently used go. Among too many entries, one with a value counts
+  // as used an activity window later: old entries without one go before it, and
+  // the entry a request has just made goes after the values gone cold.
+  if (!overBytes) {
+    for (auto& candidate : candidates) {
+      if (residentValueCount(*candidate.entry) != 0) candidate.used += config.recentWorkEpochs;
+    }
+  }
   std::sort(candidates.begin(), candidates.end(),
             [](const Candidate& a, const Candidate& b) {
               return a.used < b.used;
             });
   for (const auto& candidate : candidates) {
-    bool overCount = entries.size() > config.maxMetadataEntries;
-    bool overBytes = metadataBytes.load(std::memory_order_relaxed)
-        > low;
-    if (!overCount && !overBytes) break;
-    bool canErase = true;
+    if (trimmed()) break;
     {
       std::lock_guard<std::mutex> lock(candidate.entry->mutex);
       if (!candidate.entry->resident) continue;
-      overCount = entries.size() > config.maxMetadataEntries;
-      overBytes = metadataBytes.load(std::memory_order_relaxed)
-          > low;
-      if (!overCount && !overBytes) break;
-      auto readerValue = candidate.entry->readerValue.load(
-          std::memory_order_acquire);
-      if (readerValue != nullptr && !overBytes) {
-        canErase = false;
+      candidate.entry->resident = false;
+      auto readerValue = detachValue(candidate.entry->readerValue, candidate.entry->ledger);
+      if (readerValue != nullptr) {
+        recordReaderCapacityEviction(readerValue);
+        residentBytes.fetch_sub(readerValue->ramBytesUsed(), std::memory_order_relaxed);
+        counter.evictions.fetch_add(1, std::memory_order_relaxed);
       }
       auto slots = candidate.entry->slots.load(std::memory_order_acquire);
       for (const auto& slot : *slots) {
-        auto value = slot->value.load(std::memory_order_acquire);
-        if (value != nullptr && !overBytes) {
-          canErase = false;
-          break;
-        }
-      }
-      if (canErase) {
-        candidate.entry->resident = false;
-        if (overBytes) {
-          readerValue = detachValue(candidate.entry->readerValue, candidate.entry->ledger);
-          if (readerValue != nullptr) {
-            recordReaderCapacityEviction(readerValue);
-            residentBytes.fetch_sub(readerValue->ramBytesUsed(),
-                                    std::memory_order_relaxed);
-            counter.evictions.fetch_add(1, std::memory_order_relaxed);
-          }
-        }
-        for (const auto& slot : *slots) {
-          slot->active.store(false, std::memory_order_release);
-          if (overBytes) {
-            auto value = detachValue(slot->value, slot->ledger);
-            if (value != nullptr) {
-              recordCapacityEviction(value);
-              residentBytes.fetch_sub(value->ramBytesUsed(),
-                                      std::memory_order_relaxed);
-              counter.evictions.fetch_add(1, std::memory_order_relaxed);
-            }
-          }
+        slot->active.store(false, std::memory_order_release);
+        auto value = detachValue(slot->value, slot->ledger);
+        if (value != nullptr) {
+          recordCapacityEviction(value);
+          residentBytes.fetch_sub(value->ramBytesUsed(), std::memory_order_relaxed);
+          counter.evictions.fetch_add(1, std::memory_order_relaxed);
         }
       }
     }
-    if (canErase) {
-      eraseEntry(candidate.key, candidate.entry);
-      removed = true;
-    }
+    eraseEntry(candidate.key, candidate.entry);
+    removed = true;
   }
   if (removed) {
     std::lock_guard<std::mutex> lock(residentsMutex);
@@ -2516,6 +2550,7 @@ void FilterCache::clear() {
 void FilterCache::resetAdmission() {
   clauseAdmission.reset();
   wholeAdmission.reset();
+  expansionAdmission.reset();
 }
 
 void FilterCache::resetCounters() {
