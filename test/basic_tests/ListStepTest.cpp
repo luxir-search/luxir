@@ -117,22 +117,33 @@ protected:
     return around.replace(around.find('@'), 1, query);
   }
 
-  // The options of a list, all but its query.
-  static std::string randomShape() {
+  struct Shape {
+    std::string list;
+    std::string withoutSelections;
+  };
+
+  // The options of a list, and the options for counting without selections.
+  static Shape randomShape() {
     auto pick = [](std::initializer_list<const char*> choices) { return choices.begin()[rng.rint(choices.size())]; };
+    const char* selected = R"("c":{"field_facet":{"field":"c_s","selected":["c1"]}},"g":{"field_facet":{"field":"g_s","selected":["g1","g2"]}})";
+    const char* routed = R"("filter":[{"query":"n_i:<30","except_ops":["c"]}],)";
+    const char* routedAndOrdinary = R"("filter":["-n_i:3",{"query":"c_s:c0","except_ops":["c"]}],)";
     std::string ops = pick({"", "", R"j("c":{"field_facet":{"field":"c_s"}},"sum":"sum(n_i)")j",
         R"("c":{"field_facet":{"field":"c_s","ops":{"g":{"field_facet":{"field":"g_s"}},"in":{"top_docs":{"limit":2,"fields":["id"]}}}}})",
-        R"("c":{"field_facet":{"field":"c_s","selected":["c1"]}},"g":{"field_facet":{"field":"g_s","selected":["g1","g2"]}})",
+        selected,
         R"("in":{"top_docs":{"query":"n_i:<200","limit":3,"fields":["id"]}})"});
-    return std::format(R"("fields":["id"],"limit":{},"offset":{},{}{}{}{}"ops":{{{}}})",
+    auto shape = std::format(R"("fields":["id"],"limit":{},"offset":{},{}{}{})",
         pick({"0", "1", "10", "40"}), pick({"0", "0", "3"}),
         pick({"", "", R"("count_limit":-1,)", R"("count_limit":1,)", R"("count_limit":-2,)"}),
         pick({"", "", R"("sort":"n_i desc",)", R"("sort":["c_s asc","score desc"],)"}),
         pick({"", "", R"("collapse":"g_s",)", R"("collapse":"h_s",)", R"("diversify":{"field":"c_s","max_per_key":2},)",
-              R"j("collapse":{"field":"h_s","sort":["n desc"],"ops":{"n":"max(n_i)"}},)j"}),
-        ops.starts_with("\"c\"") ? pick({"", R"("filter":["-n_i:3",{"query":"c_s:c0","except_ops":["c"]}],)",
-                                         R"("filter":[{"query":"n_i:<30","except_ops":["c"]}],)"})
-                                  : pick({"", "", R"("filter":["n_i:<17"],)"}), ops);
+              R"j("collapse":{"field":"h_s","sort":["n desc"],"ops":{"n":"max(n_i)"}},)j"}));
+    std::string_view filter = ops.starts_with("\"c\"") ? pick({"", routedAndOrdinary, routed})
+        : pick({"", "", R"("filter":["n_i:<17"],)"});
+    auto list = std::format(R"({}{}"ops":{{{}}})", shape, filter, ops);
+    if (filter == routedAndOrdinary) return {std::move(list), shape + R"("filter":["-n_i:3"])"};
+    if (filter == routed || ops == selected) return {std::move(list), shape + R"("ops":{})"};
+    return {std::move(list), {}};
   }
 
   static LocalReqHandle runOn(CollectionHelper& helper, std::string_view collection, const std::string& ops, int32_t maxParallel = -2) {
@@ -149,10 +160,15 @@ protected:
   }
 
   // The first step with enough results for the list, or the last.
-  int settledStep(const std::vector<std::string>& steps, const std::string& around, const std::string& shape, int enough) {
-    int at = 0;
-    while (at + 1 < (int)steps.size() && count(within(around, stepsQuery(steps, enough, at)), shape) < enough) at++;
-    return at;
+  int settledStep(const std::vector<std::string>& steps, const std::string& around, const Shape& shape, int enough) {
+    int last = (int)steps.size() - 1;
+    for (int at = 0; at < last; ++at) {
+      auto query = within(around, stepsQuery(steps, enough, at));
+      int64_t selected = count(query, shape.list);
+      if (selected >= enough || (selected > 0 && !shape.withoutSelections.empty()
+          && count(query, shape.withoutSelections) >= enough)) return at;
+    }
+    return last;
   }
 
   // The shape with another page.
@@ -226,18 +242,26 @@ protected:
 TEST_F(ListStepTest, tellsExactlyWhetherResultsAreTooFewForAnyPage) {
   for (int i : {2, 15, 18, 100}) helper.deleteById(std::to_string(i), UpdateMessage::COMMIT);
   for (int i = 0; i < 80 * effort; i++) {
-    std::string shape = randomShape(), around = randomArms();
+    auto shape = randomShape();
+    std::string around = randomArms();
     std::string query = std::format("t_w:w{}", sizes[1 + rng.rint(std::size(sizes) - 1)]);
-    int64_t found = count(within(around, std::format("\"{}\"", query)), shape);
+    auto fixed = within(around, std::format("\"{}\"", query));
+    bool selections = !shape.withoutSelections.empty();
+    int64_t selected = count(fixed, shape.list);
+    int64_t found = selections ? count(fixed, shape.withoutSelections) : selected;
     for (int64_t enough : {found, found + 1}) {
       if (enough == 0) continue;
       auto steps = within(around, stepsQuery({query, "n_i:<0"}, (int)enough, -1, rng.rint(2)));
       std::vector<std::string> expected{"step 0"};
-      if (enough > found) {
-        expected = {std::format("step 0: fewer than {} {}", enough, shape.contains("\"collapse\"") ? "groups" : "documents"), "step 1"};
+      if (selections && selected == 0) {
+        expected = {"step 0: none with selections", "step 1"};
+      } else if (enough > found) {
+        expected = {selections ? "step 0: too few without selections"
+            : std::format("step 0: fewer than {} {}", enough, shape.list.contains("\"collapse\"") ? "groups" : "documents"),
+            "step 1"};
       }
       for (int limit : {0, 1, 40}) {
-        auto page = paged(shape, limit, 3 * rng.rint(2));
+        auto page = paged(shape.list, limit, 3 * rng.rint(2));
         EXPECT_EQ(expected, runs(*run(topDocs("q", steps, page), rng.rint(2) ? -1 : -2))) << steps << " " << page;
       }
     }
@@ -250,7 +274,8 @@ TEST_F(ListStepTest, roundsAnswerAsTheStepThatTheCountsSelect) {
     int lists = 1 + rng.rint(3);
     std::string rounds, pinned;
     for (int l = 0; l < lists; l++) {
-      std::string name = std::format("q{}", l), shape = randomShape(), around = randomArms();
+      auto shape = randomShape();
+      std::string name = std::format("q{}", l), around = randomArms();
       std::vector<std::string> steps;
       for (int n = 1 + rng.rint(3); n > 0; n--) {
         steps.push_back(std::format("t_w:w{}", sizes[rng.rint(std::size(sizes))]));
@@ -266,8 +291,8 @@ TEST_F(ListStepTest, roundsAnswerAsTheStepThatTheCountsSelect) {
       };
       bool fixed = beside && !off;
       int settled = fixed ? (int)steps.size() - 1 : settledStep(steps, with(0), shape, enough);
-      rounds += topDocs(name, within(with(off ? 0 : -1), stepsQuery(steps, enough, -1, rng.rint(2))), shape) + ",";
-      pinned += topDocs(name, within(with(off ? 0 : 1), stepsQuery(steps, enough, settled)), shape) + ",";
+      rounds += topDocs(name, within(with(off ? 0 : -1), stepsQuery(steps, enough, -1, rng.rint(2))), shape.list) + ",";
+      pinned += topDocs(name, within(with(off ? 0 : 1), stepsQuery(steps, enough, settled)), shape.list) + ",";
     }
     std::string facet = R"("all":{"field_facet":{"field":"c_s"}})";
     auto expected = results(*run(pinned + facet)), actual = results(*run(rounds + facet, rng.rint(2) ? -1 : -2));
@@ -275,7 +300,7 @@ TEST_F(ListStepTest, roundsAnswerAsTheStepThatTheCountsSelect) {
   }
 }
 
-// The first step finds enough documents for the facet, but not for the list.
+// The unselected domain meets the threshold and the selected list has results.
 TEST_F(ListStepTest, facetsCountWithTheStepOfTheirList) {
   auto query = stepsQuery({"t_w:w21", "t_w:w70"});
   for (auto [filter, selected] : {std::pair(R"("filter":[{"query":"c_s:c0","except_ops":["c"]}],)", ""),
@@ -284,10 +309,13 @@ TEST_F(ListStepTest, facetsCountWithTheStepOfTheirList) {
       auto ops = topDocs("q", query, std::format(R"("limit":{},"fields":["id"],"count_limit":-1,{}"ops":{{"c":{{"field_facet":{{
           "field":"c_s",{}"ops":{{"g":{{"field_facet":{{"field":"g_s","limit":-1}}}}}}}}}}}})", limit, filter, selected));
       auto req = run(ops);
-      EXPECT_EQ((std::vector<std::string>{"step 0: fewer than 20 documents", "step 1"}), runs(*req)) << ops;
-      EXPECT_EQ(24, req->getMatchCount()) << ops;
+      EXPECT_EQ((std::vector<std::string>{"step 0"}), runs(*req)) << ops;
+      EXPECT_EQ((std::vector<std::string>{
+          "op q: step 0 of the query; the next one runs for fewer than 20 documents without selections, or none with them"
+      }), notes(ops));
+      EXPECT_EQ(7, req->getMatchCount()) << ops;
       const auto& facet = *req->docList("q")->ops.at("c")->facetResult();
-      EXPECT_EQ((std::vector<int64_t>{24, 23, 23}), std::vector(facet.counts.begin(), facet.counts.end())) << ops;
+      EXPECT_EQ((std::vector<int64_t>{7, 7, 7}), std::vector(facet.counts.begin(), facet.counts.end())) << ops;
       const auto& nested = std::get<api::ArrVal>(facet.ops.at("g")->kind).v;
       ASSERT_EQ(facet.counts.size(), nested.size());
       for (size_t i = 0; i < nested.size(); i++) {
@@ -307,7 +335,7 @@ TEST_F(ListStepTest, laterStepsKnowTheDocumentsOfTheFirst) {
     for (int doc = 0; doc < segment.maxDoc(); doc++) rows[all.at(rows.size())] = segdoc(segment.ord, doc);
   }
   for (int i = 0; i < 100 * effort; i++) {
-    std::string shape = randomShape(), around = randomArms();
+    std::string shape = randomShape().list, around = randomArms();
     std::string query = std::format("\"t_w:w{}\"", sizes[rng.rint(7)]);
     std::vector<std::string> steps{query.substr(1, query.size() - 2), "n_i:<5", "n_i:<150"};
     auto req = run(topDocs("q", within(around, stepsQuery(steps, 1 + rng.rint(30))), shape), rng.rint(2) ? -1 : -2);

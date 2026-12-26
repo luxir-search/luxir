@@ -1364,8 +1364,9 @@ message Popularity {
 message Relax {
   bool off = 1;  // Only the first step, everywhere. Cannot be combined with the others.
 
-  // The list goes on while it has fewer results than this. Unset = 20. 0 is the
-  // same as off.
+  // The list goes on while it has fewer results than this before facet selections
+  // and filters excluded from a facet's counts, or none with them. Unset = 20.
+  // 0 is the same as off.
   optional int64 below = 2;
 
   // How many words of the whole input a document may lack at most, 0 to 2. Unset =
@@ -2552,8 +2553,8 @@ message StatsResponse {
   // Node scope only. Set when the previous process on this data directory did
   // not shut down cleanly, until a later start follows a clean shutdown.
   UncleanExitStats unclean_exit = 30;
-  // How many times since the process started the corrections of a typed word were
-  // given up because the search reached search.multiterm-max-terms-examined.
+  // How many times since the process started the corrections or completions of a
+  // typed word were given up because the search reached a multi-term limit.
   uint64 uncorrected_words = 31;
 }
 

@@ -3,6 +3,7 @@
 
 #include "TopDocsReq.h"
 #include "CollapsedPage.h"
+#include "luxir/query/AllQuery.h"
 
 namespace luxir {
 namespace {
@@ -389,6 +390,64 @@ bool TopDocsReq::fewerThan(CalcBase& calc, int64_t n) const {
   return data->useFieldSort ? few(*data->fieldCollector) : few(*data->scoreCollector);
 }
 
+bool TopDocsReq::enoughWithoutSelections(std::span<const DomainHandle> domains) const {
+  auto segments = view->segments();
+  std::unique_ptr<Query::Weight::PreparedWeight> prepared;
+  if (stepCountWeight && stepCountWeight->needsPrepare()) {
+    std::vector<DocSet*> live;
+    live.reserve(segments.size());
+    for (auto& seg : segments) live.push_back(seg.liveDocSet());
+    Query::Weight::PrepareContext context{*view, live, req.tg, &record};
+    prepared = stepCountWeight->prepare(context);
+  }
+  auto* keys = diversify ? &diversify->keys : collapse;
+  std::optional<DiversifyPlan> cap;
+  std::optional<DiversifyCounts> counts;
+  std::optional<CollapseKeyReader> keyReader;
+  if (keys) {
+    cap.emplace(*keys, diversify ? diversify->perKey : 1, req.memoryTracker);
+    counts.emplace(*cap);
+    keyReader.emplace(*keys);
+  }
+  int64_t n = 0;
+  for (auto& seg : segments) {
+    req.control.check();
+    DocSet* matches = domains.empty() ? nullptr : domains[(size_t)seg.ord].get(seg);
+    if (!domains.empty() && !keys) {
+      int32_t card = matches ? matches->cachedCard() : seg.numLive();
+      if (card >= 0) {
+        n += card;
+        if (n >= step->enough) return true;
+        continue;
+      }
+    }
+    auto pool = MemPool::threadLocalPoolGuard();
+    Query::Scorer* scorer;
+    if (domains.empty()) {
+      Query::SegmentSource& source = prepared ? static_cast<Query::SegmentSource&>(*prepared) : *stepCountWeight;
+      auto* supplier = source.scorerSupplier(pool.pool(), seg);
+      scorer = supplier ? CalcBase::buildPullScorer(pool.pool(), *supplier) : nullptr;
+    } else if (matches) {
+      if (matches->cachedCard() == 0) continue;
+      scorer = pool.pool().make<QueryPrep::DocSetScorer>(matches, seg.maxDoc());
+    } else scorer = pool.pool().make<AllQuery::Scorer>(seg);
+    if (!scorer) continue;
+    DocSet* live = seg.liveDocSet();
+    if (keyReader) keyReader->setSegment(seg.ord);
+    uint32_t visited = 0;
+    for (int32_t doc = scorer->next(); doc != PostingsReader::END; doc = scorer->next()) {
+      if ((++visited & 4095) == 0) req.control.check();
+      if (live && !live->get(doc)) continue;
+      if (keyReader) {
+        if (const auto* key = keyReader->read(seg.ord, doc)) counts->count(*key);
+        n = counts->documents();
+      } else ++n;
+      if (n >= step->enough) return true;
+    }
+  }
+  return false;
+}
+
 void TopDocsReq::handOnFirst(CalcBase& calc) {
   if (stepDocs.empty() || (forgetFirstDocsForTests && weight != nullptr)) {
     assert(weight != nullptr || countsDocuments());
@@ -412,17 +471,32 @@ void TopDocsReq::handOnFirst(CalcBase& calc) {
 
 bool TopDocsReq::endStep(CalcBase& calc) {
   bool few = step->enough > 0 && fewerThan(calc, step->enough);
+  bool again = few;
+  std::string_view reason;
+  if (preparation.withoutSelections) {
+    auto domains = std::move(calc.stepDomains);
+    // Without a domain consumer, a selection can only remove results.
+    bool empty = view->segments().empty() || fewerThan(calc, 1);
+    again = empty || ((few || logicalConsumesDomain(*preparation.domainQuery))
+        && !enoughWithoutSelections(domains));
+    reason = empty ? "none with selections" : "too few without selections";
+  }
   if (step->step == step->withoutCaretFrom) step->caretOmitted = !fewerThan(calc, 1);
   if (stepRun && !stepRun->pieces.empty()) {
     auto& piece = stepRun->pieces.front();
     piece.wire.kind = "step";
-    piece.details.push_back(few ? std::format("step {}: fewer than {} {}", step->step, step->enough,
-                                              collapse ? "groups" : "documents")
-                                : std::format("step {}", step->step));
+    std::string detail = std::format("step {}", step->step);
+    if (again) detail += reason.empty()
+        ? std::format(": fewer than {} {}", step->enough, collapse ? "groups" : "documents")
+        : std::format(": {}", reason);
+    piece.details.push_back(std::move(detail));
     piece.complete = true;
   }
-  if (!few) return false;
-  if (step->step == 0) handOnFirst(calc);
+  if (!again) return false;
+  if (step->step == 0) {
+    if (!few) stepDocs = {}; // The heap may have retained only part of the first step.
+    handOnFirst(calc);
+  }
   req.runAgain(*step);
   return true;
 }

@@ -7,17 +7,11 @@
 #include <cmath>
 #include <utility>
 
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/util/thread.h"
 
 namespace luxir {
 namespace {
-
-void poll() {
-  if (auto* control = currentReadFrame.caller) {
-    control->check();
-    if (oneapi::tbb::is_current_task_group_canceling()) control->taskCancelled();
-  }
-}
 
 void add(int64_t& total, int64_t value) {
   if (__builtin_add_overflow(total, value, &total)) {
@@ -50,7 +44,7 @@ TermFreqStats scan(IndexReader::Segment& segment, const DecodedFieldRecord& fiel
     total.largest = std::max(total.largest, run.largest);
     pending += run.sum;
     if (budget.getLimits().maxPostings > 0 && pending >= MultiTermBudget::POSTINGS_SLICE) charge();
-    if ((total.terms & 1023) < run.terms) poll();
+    if ((total.terms & 1023) < run.terms) pollReadRequest();
   }
   if (prefix.stoppedAtVisitLimit()) budget.throwTermsExamined(query.describe());
   charge();
@@ -112,7 +106,7 @@ bool PrefixFrequency::collect(std::span<const PrefixFrequency> fields, FanoutSco
   for (auto& field : fields) {
     field.assertPlanning();
     assert(!field.context.hasCatalogRestriction());
-    poll();
+    pollReadRequest();
     assert(&field.context.topReader == &context.topReader && &field.context.multiTermBudget() == &budget);
     auto& uses = *field.context.filterUses;
     assert(&uses == context.filterUses.get());
@@ -141,7 +135,7 @@ bool PrefixFrequency::collect(std::span<const PrefixFrequency> fields, FanoutSco
 
   auto run = [&](size_t i) {
     auto& job = jobs[i];
-    poll();
+    pollReadRequest();
     try {
       job.out.terms = scan(segments[job.ord], job.info, job.query, budget);
     } catch (const ResourceExhaustedError& error) {
@@ -159,7 +153,7 @@ bool PrefixFrequency::collect(std::span<const PrefixFrequency> fields, FanoutSco
   } else {
     for (size_t i = 0; i < jobs.size(); ++i) run(i);
   }
-  poll();
+  pollReadRequest();
   if (std::ranges::any_of(jobs, [](const Job& job) { return !job.done; })) {
     RequestControl fallback;
     (currentReadFrame.caller ? *currentReadFrame.caller : fallback).taskCancelled();
@@ -216,7 +210,7 @@ Query::Weight* PrefixFrequency::createWeight(int32_t flags, float multiplier) co
 }
 
 bool PrefixFrequency::atMost(std::span<const PrefixFrequency> fields, int64_t threshold) {
-  poll();
+  pollReadRequest();
   if (threshold < 0) return false;
   for (const auto& field : fields) {
     field.assertPlanning();
@@ -259,7 +253,7 @@ bool PrefixFrequency::atMost(std::span<const PrefixFrequency> fields, int64_t th
     Weight* weights[2]{};
     auto segments = field.context.topReader.segments();
     for (size_t ord : unknown) {
-      poll();
+      pollReadRequest();
       const int64_t needed = threshold - lower + 1;
       auto& leaf = facts.segments[ord];
       bool full = needed >= gap(ord);
@@ -286,7 +280,7 @@ bool PrefixFrequency::atMost(std::span<const PrefixFrequency> fields, int64_t th
           count = weight->countGathered(segment, plan, use);
         } else if (scorer) {
           while (count < stop && scorer->next() != PostingsReader::END) {
-            if ((++count & 4095) == 0) poll();
+            if ((++count & 4095) == 0) pollReadRequest();
           }
           if (SkipStats::enabled) SkipStats::prefixProofDocs += count;
           if (count == stop) return false;

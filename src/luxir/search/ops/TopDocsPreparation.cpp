@@ -314,7 +314,7 @@ bool TopDocsReq::mayLackWords() const {
 
 bool TopDocsReq::hasOwnSegmentState() const {
   for (auto* source : {weight, variantMembershipWeight, countWeight,
-                       rankingWeight, wholeRankingWeight, boundedCountWeight, wordsWeight}) {
+                       rankingWeight, wholeRankingWeight, boundedCountWeight, stepCountWeight, wordsWeight}) {
     if (source && source->hasReleasableSegmentState()) return true;
   }
   return std::ranges::any_of(filterWeights, [](const auto* source) {
@@ -327,7 +327,7 @@ bool TopDocsReq::hasOwnSegmentState() const {
 
 void TopDocsReq::dropOwnState(IndexReader::Segment& segment) noexcept {
   for (auto* source : {weight, variantMembershipWeight, countWeight,
-                       rankingWeight, wholeRankingWeight, boundedCountWeight, wordsWeight}) {
+                       rankingWeight, wholeRankingWeight, boundedCountWeight, stepCountWeight, wordsWeight}) {
     if (source) source->releaseSegmentState(segment);
   }
   for (auto* source : filterWeights) source->releaseSegmentState(segment);
@@ -368,6 +368,8 @@ void TopDocsReq::declareReads(ReadDeclarer& reads) const {
       reads.independentRoot(*query, planning, membership, {WeightRole::BOUNDED_COUNT});
     }
   }
+  if (preparation.withoutSelections.query)
+    reads.independentRoot(*preparation.withoutSelections.query, planning, membership, {WeightRole::BOUNDED_COUNT});
   if (mayLackWords()) reads.independentRoot(*step->words, planning, membership, {WeightRole::WORDS});
   if (separateFilters) declareFilterReads(reads, filters, planning, selected.requestFlags);
   if (hasOrdinaryExactDomain() && buildsSeparateExactDomain()) {
@@ -754,6 +756,11 @@ void TopDocsReq::materialize() {
       }
       remaining -= bound;
     }
+  }
+  if (preparation.withoutSelections.query) {
+    if (!qcontext) qcontext = Query::Context::create(&req.arena, planning);
+    stepCountWeight = qcontext->createRootWeight(
+        *preparation.withoutSelections.query, Query::membershipWeightFlags(requestFlags), {WeightRole::BOUNDED_COUNT});
   }
   ownSegmentState = hasOwnSegmentState();
 }

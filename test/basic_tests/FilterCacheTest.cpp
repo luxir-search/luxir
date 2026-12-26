@@ -2251,14 +2251,15 @@ TEST(FilterCacheTest, metadataOnlySweepKeepsFittingPayloads) {
   std::array segments{FilterCache::SegmentIdentity{1, 1024}};
   cache.onReaderPublished(1, segments);
   publishWork(cache, segments, FilterKey("resident"), 0);
-  {
+  for (std::string_view key : {"older", "newer"}) {
     FilterCache::UseRegistry request(cache, 1, segments);
-    request.get(FilterKey("metadata-only"));
+    request.get(FilterKey(key));
   }
   cache.sweep();
   EXPECT_EQ(0u, cache.counters().evictions);
   EXPECT_EQ(charge, cache.bytesUsed());
-  EXPECT_EQ(1u, cache.entryCountForTest());
+  EXPECT_EQ(2u, cache.entryCountForTest());
+  EXPECT_EQ(nullptr, cache.entryIdentityForTest(FilterKey("older")));
   cache.validateForTest();
 }
 
@@ -4544,7 +4545,7 @@ TEST(FilterCacheTest, purgeAndMetadataSweepDiscardLedgerGhosts) {
   config.maxEntryBytes = charge + 1;
   config.maxBytes = charge * 2 - 1;
 
-  config.maxMetadataEntries = 2;
+  config.maxMetadataEntries = 1;
   FilterCache cache(config);
   std::array oldSegments{FilterCache::SegmentIdentity{1, 4096}};
   ASSERT_TRUE(cache.onReaderPublished(1, oldSegments));
@@ -4727,29 +4728,28 @@ TEST(FilterCacheTest, sharedOffersAndUnfinishedProbesClaimNothingExtra) {
   cache.validateForTest();
 }
 
-// Entries that hold sets count too: once they fill the bound, the coldest make
-// room, so that a new filter keeps its entry and a hot one its set.
-TEST(FilterCacheTest, entryBoundCountsEntriesWithValues) {
+// The bound on entries is one for those without a set. The others keep their set
+// however many there are, and leave a new filter its entry.
+TEST(FilterCacheTest, entryBoundCountsEntriesWithoutSets) {
   FilterCacheConfig config = testConfig();
   config.admissionThreshold = 1;
   config.maxMetadataEntries = 20;
-  config.recentWorkEpochs = 16;
   FilterCache cache(config);
   std::array segments{FilterCache::SegmentIdentity{1, 100}};
   cache.onReaderPublished(1, segments);
-  FilterKey hot("hot"), added("added");
-  publishWork(cache, segments, hot, 0);
+  auto withSet = [](int i) { return FilterKey("set-" + std::to_string(i)); };
+  for (int i = 0; i < 100; i++) publishWork(cache, segments, withSet(i), 0);
   for (int i = 0; i < 100; i++) {
-    publishWork(cache, segments, FilterKey("once-" + std::to_string(i)), 0);
-    EXPECT_LE(cache.entryCountForTest(), 20u);
-    FilterCache::UseRegistry request(cache, 1, segments);
-    EXPECT_EQ(FilterCache::Probe::Kind::HIT, request.get(hot)->probe(0).kind());
-  }
-  for (int i = 0; i < 2; i++) {
+    FilterKey added("empty-" + std::to_string(i));
     FilterCache::UseRegistry request(cache, 1, segments);
     request.get(added);
+    EXPECT_NE(nullptr, cache.entryIdentityForTest(added));
+    EXPECT_LE(cache.entryCountForTest(), 120u);
   }
-  EXPECT_NE(nullptr, cache.entryIdentityForTest(added));
+  for (int i = 0; i < 100; i++) {
+    FilterCache::UseRegistry request(cache, 1, segments);
+    EXPECT_EQ(FilterCache::Probe::Kind::HIT, request.get(withSet(i))->probe(0).kind());
+  }
   cache.validateForTest();
 }
 

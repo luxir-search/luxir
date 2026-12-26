@@ -3400,7 +3400,8 @@ TEST_F(TypoToleranceTest, listsWithSteps) {
         for (list.step = 0;; list.step++) {
           list.hits = of(list.step, ranked);
           list.found = list.hits.size();
-          if (!goesOn[list.step] || (int64_t)list.found >= below) break;
+          size_t unselected = facetOfAll && list.categories.contains("x") ? list.categories.at("x") : 0;
+          if (!goesOn[list.step] || (list.found > 0 && (int64_t)(list.found + unselected) >= below)) break;
         }
         list.omits = list.step > 0 && mayLack > 0;
         settled[(size_t)list.step]++;

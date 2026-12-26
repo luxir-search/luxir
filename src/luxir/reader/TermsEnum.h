@@ -423,6 +423,7 @@ public:
     const uint32_t* pulsed = pulsedValues.data() + pulsedStride
         * (uint32_t) std::popcount(pulsedMask & ((1u << (uint32_t) ordInBlock) - 1));
     std::array<int32_t, PackedTail::MAX_VALUES> docs;
+    uint64_t docEnd = bits.size() * 64;
     int64_t sumDocFreq = 0;
     for (int32_t i = ordInBlock; i < end; i++) {
       uint32_t docFreq = docFreqs[(size_t) i];
@@ -430,6 +431,7 @@ public:
       if (pulsedMask & (1u << (uint32_t) i)) {
         uint32_t doc = pulsedBase + *pulsed;
         pulsed += pulsedStride;
+        if (doc >= docEnd) [[unlikely]] throw SegmentCorruptError("document of a term outside segment");
         bits[doc >> 6] |= 1ULL << (doc & 63);
         continue;
       }
@@ -442,6 +444,9 @@ public:
       auto* tail = (const uint8_t*) runDocs.ptr(
           locOfDocsForTermBlock + (int64_t) (i == 0 ? 0 : docsEnds[(size_t) i - 1]));
       PackedTail::decodeDocs(tail, PackedTail::readHeader(tail), docFreq, UINT32_MAX, docs.data());
+      uint32_t last = 0;
+      for (uint32_t j = 0; j < docFreq; j++) last = std::max(last, (uint32_t) docs[j]);
+      if (last >= docEnd) [[unlikely]] throw SegmentCorruptError("document of a term outside segment");
       for (uint32_t j = 0; j < docFreq; j++) {
         bits[(uint32_t) docs[j] >> 6] |= 1ULL << (docs[j] & 63);
       }

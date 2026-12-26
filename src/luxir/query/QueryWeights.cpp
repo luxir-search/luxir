@@ -32,6 +32,7 @@
 #include "luxir/query/PrefixQuery.h"
 #include "luxir/query/PrefixFrequency.h"
 #include "luxir/query/PrefixPair.h"
+#include "luxir/query/QueryStats.h"
 #include "luxir/query/TypoQuery.h"
 #include "luxir/query/RangeFieldQuery.h"
 #include "luxir/query/RescoreQuery.h"
@@ -526,6 +527,11 @@ Query* PhrasePrefixQuery::mergeOpenWords(MemPool& pool, std::span<Query*> leaves
 }
 
 const PhrasePrefixQuery::Rewrite& PhrasePrefixQuery::logicalRewrite(Context& context) const {
+  // Beyond a multi-term limit the word is searched as finished.
+  auto finished = [&] {
+    uncorrectedWords.fetch_add(1, std::memory_order_relaxed);
+    return limitFallback;
+  };
   return context.getOrCreateLogicalPlan<Rewrite>(*this, [&]() {
     if (!limitFallback) return context.pool.make<Rewrite>(rewrite(context));
     auto& reader = context.wholeReader();
@@ -540,7 +546,7 @@ const PhrasePrefixQuery::Rewrite& PhrasePrefixQuery::logicalRewrite(Context& con
         frequencies.push_back(query->declareFrequency(reader));
       }
       return context.pool.make<Rewrite>(
-          Rewrite{PrefixFrequency::collect(frequencies) ? openWord : limitFallback, {}});
+          Rewrite{PrefixFrequency::collect(frequencies) ? openWord : finished(), {}});
     }
     auto* query = context.pool.make<PrefixQuery>(field, prefix);
 #ifndef NDEBUG
@@ -548,7 +554,7 @@ const PhrasePrefixQuery::Rewrite& PhrasePrefixQuery::logicalRewrite(Context& con
 #endif
     std::array frequencies{query->declareFrequency(reader)};
     if (!PrefixFrequency::collect(frequencies)) {
-      return context.pool.make<Rewrite>(Rewrite{limitFallback, {}});
+      return context.pool.make<Rewrite>(Rewrite{finished(), {}});
     }
     if (terms.empty()) {
       auto fields = context.pool.make_span<TypedWords::Field>(1);

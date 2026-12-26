@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <ranges>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -2428,6 +2429,40 @@ public:
     return derived;
   }
 
+  Query* foldListFilters(Query* query, std::span<Query*> filters) {
+    if (filters.empty()) return query;
+    auto mandatory = req.requestPool.make_span<Query*>(1);
+    mandatory[0] = query;
+    return req.requestPool.make<BooleanQuery>(
+        mandatory, std::span<Query*>{}, std::span<Query*>{}, filters);
+  }
+
+  TopDocsReq::StepDomain stepDomain(const OpsMap& ops, Query* query,
+      std::span<ParsedFilter> filters, size_t explicitCount, const DomainVariantPlan& variants) {
+    auto selection = [&](size_t i) {
+      if (i >= explicitCount) return true;
+      return std::ranges::any_of(filters[i].exceptOps, [&](std::string_view key) {
+        const auto& kind = (**ops.find(key)).kind;
+        return std::holds_alternative<api::FieldFacet>(kind) || std::holds_alternative<api::RangeFacet>(kind)
+            || std::holds_alternative<api::QueryFacet>(kind) || std::holds_alternative<api::CompositeFacet>(kind);
+      });
+    };
+    auto indexes = std::views::iota(size_t{0}, filters.size());
+    if (std::ranges::none_of(indexes, selection)) return {};
+    for (size_t v = 1; v < variants.variantCount(); ++v) {
+      // A facet can share its match set only if its route drops every selection
+      // and keeps every other filter, with no query reset or added predicates.
+      if (variants.frame(v) == DomainVariantPlan::Frame::INHERIT && variants.extraSources(v).empty()
+          && std::ranges::all_of(indexes, [&](size_t i) { return variants.includesFilter(v, i) != selection(i); })) {
+        return {.variant = v};
+      }
+    }
+    auto kept = req.requestPool.make_span<Query*>(filters.size());
+    size_t n = 0;
+    for (size_t i : indexes) if (!selection(i)) kept[n++] = filters[i].query;
+    return {.query = foldListFilters(query, kept.first(n))};
+  }
+
   std::span<ParsedFilter> appendDerivedFilters(
       std::span<ParsedFilter> explicitFilters,
       std::vector<ParsedFilter> derived) {
@@ -2771,14 +2806,11 @@ public:
         && !disableTopDocsFilterFold
         && !countClauseDisabled;
     if (foldFilters) {
-      auto mandatory = req.requestPool.make_span<Query*>(1);
-      mandatory[0] = query;
       auto filterClauses = req.requestPool.make_span<Query*>(filters.size());
       for (size_t i = 0; i < filters.size(); i++) {
         filterClauses[i] = filters[i].query;
       }
-      query = req.requestPool.make<BooleanQuery>(
-        mandatory, std::span<Query*>{}, std::span<Query*>{}, filterClauses);
+      query = foldListFilters(query, filterClauses);
     }
     // The test-only wrapper must cover the complete effective query. This
     // also leaves the Boolean tree visible to normalization before wrapping.
@@ -2821,6 +2853,13 @@ public:
           domainVariants);
       routedFilters = !domainVariants.empty();
     }
+
+    auto withoutSelections = list && list->enough > 0
+        && (routedFilterSyntax || filters.size() != explicitFilters.size())
+        ? stepDomain(topDocsReq.ops, domainQuery, filters, explicitFilters.size(), domainVariants)
+        : TopDocsReq::StepDomain{};
+    if (withoutSelections.query && withoutSelections.query != query)
+      withoutSelections.query->validateLogical(*planningContext);
 
     // Flags for this request's main query. Filters inherit these after
     // buildFilterWeights clears NEED_SCORES.
@@ -2875,6 +2914,7 @@ public:
         scoreProfile, (requestFlags & Query::NEED_SCORES) != 0,
         TopDocsReq::Preparation{
             .domainQuery = domainQuery,
+            .withoutSelections = withoutSelections,
             .weightFlags = requestFlags & ~Query::NEED_SCORES,
             .placement = placement,
             .foldFilters = foldFilters,
@@ -2893,8 +2933,9 @@ public:
       }
       if (list->enough > 0 && req.resolvedFields) {
         req.resolvedFields->push_back(std::format(
-            "op {}: step {} of the query; the next one runs for fewer than {} {}",
-            name, list->step, list->enough, collapse ? "groups" : "documents"));
+            "op {}: step {} of the query; the next one runs for fewer than {} {}{}",
+            name, list->step, list->enough, collapse ? "groups" : "documents",
+            withoutSelections ? " without selections, or none with them" : ""));
       }
     }
     if (placement != TopDocsPlacement::FUSION_SOURCE) {

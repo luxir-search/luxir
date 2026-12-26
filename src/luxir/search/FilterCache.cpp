@@ -1466,7 +1466,8 @@ FilterCache::FilterCache(FilterCacheConfig config)
     wholeAdmission(this->config.wholeAdmissionHistorySize,
                    this->config.admissionThreshold),
     expansionAdmission(this->config.admissionHistorySize,
-                       this->config.admissionThreshold) {
+                       this->config.admissionThreshold),
+    sweepEntries(this->config.maxMetadataEntries) {
   activeSegments.store(std::make_shared<const ActiveSnapshot>(),
                        std::memory_order_release);
 }
@@ -2238,7 +2239,7 @@ bool FilterCache::onReaderPublished(IndexReader& reader) {
 void FilterCache::maybeSweep() {
   size_t bytes = budgetBytes();
   if (residentBytes.load(std::memory_order_relaxed) > bytes
-      || entries.size() > config.maxMetadataEntries
+      || entries.size() > sweepEntries.load(std::memory_order_relaxed)
       || metadataBytes.load(std::memory_order_relaxed)
           > maxMetadataBytes(bytes)) {
     sweepRequested.store(true, std::memory_order_release);
@@ -2440,45 +2441,41 @@ void FilterCache::sweep() {
 void FilterCache::sweepMetadata() {
   size_t bytes = budgetBytes();
   bool overBytes = metadataBytes.load(std::memory_order_relaxed) > maxMetadataBytes(bytes);
-  bool overCount = entries.size() > config.maxMetadataEntries;
-  if (!overBytes && !overCount) return;
-  // An exceeded limit is trimmed to 90%, so that the admissions that follow do
-  // not each start another sweep.
-  size_t bytesLeft = overBytes ? lowWatermarkMetadataBytes(bytes) : std::numeric_limits<size_t>::max();
-  size_t entriesLeft = overCount ? config.maxMetadataEntries - config.maxMetadataEntries / 10
-      : std::numeric_limits<size_t>::max();
-  auto trimmed = [&] {
-    return entries.size() <= entriesLeft
-        && metadataBytes.load(std::memory_order_relaxed) <= bytesLeft;
-  };
+  if (!overBytes && entries.size() <= sweepEntries.load(std::memory_order_relaxed)) return;
   bool removed = false;
   struct Candidate {
     FilterKey key;
     std::shared_ptr<FilterEntry> entry;
     uint64_t used;
+    bool holdsSet;
   };
   std::vector<Candidate> candidates;
+  size_t empty = 0;
   entries.cvisit_all([&](const auto& item) {
+    bool holdsSet = residentValueCount(*item.second) != 0;
+    empty += !holdsSet;
     candidates.push_back({item.first, item.second,
-                          item.second->lastUsed.load(std::memory_order_relaxed)});
+                          item.second->lastUsed.load(std::memory_order_relaxed), holdsSet});
   });
-  // The least recently used go. Among too many entries, one with a value counts
-  // as used an activity window later: old entries without one go before it, and
-  // the entry a request has just made goes after the values gone cold.
-  if (!overBytes) {
-    for (auto& candidate : candidates) {
-      if (residentValueCount(*candidate.entry) != 0) candidate.used += config.recentWorkEpochs;
-    }
-  }
+  size_t withSet = candidates.size() - empty;
+  // An exceeded limit is trimmed to 90%, so that the admissions that follow do
+  // not each start another sweep.
+  size_t bytesLeft = overBytes ? lowWatermarkMetadataBytes(bytes) : std::numeric_limits<size_t>::max();
+  size_t emptyLeft = empty > config.maxMetadataEntries ? config.maxMetadataEntries - config.maxMetadataEntries / 10
+      : std::numeric_limits<size_t>::max();
   std::sort(candidates.begin(), candidates.end(),
             [](const Candidate& a, const Candidate& b) {
               return a.used < b.used;
             });
   for (const auto& candidate : candidates) {
-    if (trimmed()) break;
+    bool bytesDue = metadataBytes.load(std::memory_order_relaxed) > bytesLeft;
+    if (!bytesDue && empty <= emptyLeft) break;
+    // The least recently used go, those with a set only for their bytes.
+    if (!bytesDue && candidate.holdsSet) continue;
     {
       std::lock_guard<std::mutex> lock(candidate.entry->mutex);
       if (!candidate.entry->resident) continue;
+      if (!bytesDue && residentValueCount(*candidate.entry) != 0) continue;
       candidate.entry->resident = false;
       auto readerValue = detachValue(candidate.entry->readerValue, candidate.entry->ledger);
       if (readerValue != nullptr) {
@@ -2498,8 +2495,10 @@ void FilterCache::sweepMetadata() {
       }
     }
     eraseEntry(candidate.key, candidate.entry);
+    (candidate.holdsSet ? withSet : empty)--;
     removed = true;
   }
+  sweepEntries.store(withSet + config.maxMetadataEntries, std::memory_order_relaxed);
   if (removed) {
     std::lock_guard<std::mutex> lock(residentsMutex);
     residents.clear();

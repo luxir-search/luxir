@@ -6,6 +6,7 @@
 #include <cmath>
 #include <random>
 
+#include "luxir/query/KnnQuery.h"
 #include "luxir/query/QueryStats.h"
 #include "luxir/query/TypoQuery.h"
 #include "luxir/search/ops/RootOp.h"
@@ -14,6 +15,7 @@
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
+#include "test/SchemaBuilder.h"
 #include "test/TestUtils.h"
 
 using namespace luxir;
@@ -746,9 +748,143 @@ TEST_F(InstantQueryTest, planningAddsNoWarning) {
   std::string_view word = R"("q":"replicnat","fields":["body_un"])";
   EXPECT_TRUE(run(std::format(R"({{"instant_query":{{{}}}}})", word))->ok());
   EXPECT_EQ(before + 1, uncorrectedWords);
+  // Behind an open quote it is the completions that are given up.
+  limited.indexAll({flatdoc("id", "5", "body_un", "story ra rb rc")}, UpdateMessage::COMMIT);
+  EXPECT_TRUE(run(R"({"instant_query":{"q":"\"story r","fields":["body_un"],"relax":false}})", {}, true)->ok());
+  EXPECT_EQ(before + 2, uncorrectedWords);
   // The same words of both in one search: each does as it would alone.
   for (auto both : {R"({{"boolean":{{"required":[{{"instant_query":{{{0}}}}},{{"simple_query":{{{0},"typos":true}}}}]}}}})",
                     R"({{"boolean":{{"required":[{{"simple_query":{{{0},"typos":true}}}},{{"instant_query":{{{0}}}}}]}}}})"}) {
     EXPECT_EQ(1u, run(std::vformat(both, std::make_format_args(word)))->respWarnings().size()) << both;
+  }
+}
+
+namespace {
+
+LocalReqHandle runSelectionList(CollectionHelper& helper, std::string_view body) {
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(body, req->rawRequest(), req->mr);
+  req->collection("main").execute();
+  EXPECT_TRUE(req->ok()) << req->errorMsg();
+  return req;
+}
+
+int32_t selectionStep(const LocalReq& req) {
+  auto* root = static_cast<RootOp::Calc*>(req.rootCalc.get());
+  return static_cast<const TopDocsReq&>(*root->getOp().subOps.at("q")).step->step;
+}
+
+} // namespace
+
+TEST_F(InstantQueryTest, relaxWithSelections) {
+  std::mt19937 rng(41239);
+  auto box = [](std::string_view q, std::string_view relax, std::string_view op = "and") {
+    return std::format(R"({{"instant_query":{{"q":"{}","fields":["title_un"],"prefix":false,
+        "typos":false,"relax":{},"operator":"{}"}}}})", q, relax, op);
+  };
+  const std::array fixed = {box("studio red headphones", "false"),
+      std::format(R"({{"boolean":{{"optional":[{},{},{}]}}}})",
+          box("studio red", "false"), box("studio headphones", "false"), box("red headphones", "false")),
+      box("studio red headphones", "false", "or")};
+  std::array<int, 3> steps{};
+  for (int batch = 0; batch < 3; ++batch) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 36; ++i) {
+      docs.push_back(flatdoc("id", std::to_string(batch * 36 + i),
+          "title_un", std::array{"studio red headphones", "studio red", "red headphones",
+                                 "studio headphones", "studio", "red", "headphones"}[rng() % 7],
+          "in_i", (int)(rng() % 3), "brand_i", (int)(rng() % 4), "color_i", (int)(rng() % 4),
+          "group_i", (int)(rng() % 8)));
+    }
+    helper.indexAll(docs, UpdateMessage::COMMIT);
+    for (int trial = 0; trial < 30; ++trial) {
+      const int below = 1 + (int)(rng() % 25);
+      const int tenant = (int)(rng() % 3);
+      const int brand = (int)(rng() % 5);
+      const int color = (int)(rng() % 5);
+      const int64_t countLimit = std::array<int64_t, 4>{-1, 0, 1, -2}[rng() % 4];
+      const int limit = rng() % 2 ? 0 : 3;
+      const bool routed = rng() % 3 == 0;
+      const bool all = rng() % 2;
+      std::string grouping = std::array<std::string, 3>{"", R"(,"collapse":"group_i")",
+          R"(,"diversify":{"field":"group_i","max_per_key":2})"}[rng() % 3];
+      auto request = [&](std::string_view query, bool selected, int size, int64_t count) {
+        std::string filter = routed && selected
+            ? std::format(R"(,{{"query":"brand_i:{}","except_ops":["brand"]}})", brand) : "";
+        std::string brandSelection = !routed && selected ? std::format(R"(,"selected":[{}])", brand) : "";
+        std::string colorSelection = selected && trial % 3 ? std::format(R"(,"selected":[{}])", color) : "";
+        return runSelectionList(helper, std::format(R"({{"query":{},"filter":["in_i:{}"{}],
+            "sort":"group_i desc","limit":{},"count_limit":{}{},"ops":{{
+              "brand":{{"field_facet":{{"field":"brand_i"{},"selection_mode":"{}"}}}},
+              "color":{{"field_facet":{{"field":"color_i"{}}}}}
+            }}}})", query, tenant, filter, size, count, grouping, brandSelection,
+            all && !brandSelection.empty() ? "all" : "any", colorSelection));
+      };
+      int expected = 0;
+      std::optional<LocalReqHandle> shown;
+      for (; expected < 3; ++expected) {
+        shown.emplace(request(fixed[(size_t)expected], true, limit, -1));
+        auto base = request(fixed[(size_t)expected], false, 0, -1);
+        ASSERT_TRUE((*shown)->ok() && base->ok());
+        if (expected == 2 || ((*shown)->getMatchCount() > 0 && base->getMatchCount() >= below)) break;
+      }
+      auto actual = request(box("studio red headphones", std::format(R"({{"below":{}}})", below)),
+                            true, limit, countLimit);
+      ASSERT_TRUE(actual->ok());
+      SCOPED_TRACE(std::format("batch {}, trial {}, below {}", batch, trial, below));
+      EXPECT_EQ(expected, selectionStep(*actual));
+      if (countLimit != 0) {
+        EXPECT_EQ((*shown)->docList()->found, actual->docList()->found);
+      }
+      for (auto name : {"brand", "color"}) {
+        std::string a, b;
+        ASSERT_TRUE(api::write_json(**actual->docList()->ops.find(name), a));
+        ASSERT_TRUE(api::write_json(**(*shown)->docList()->ops.find(name), b));
+        EXPECT_EQ(b, a) << name;
+      }
+      steps[(size_t)expected]++;
+    }
+  }
+  for (int n : steps) EXPECT_GT(n, 0);
+}
+
+TEST_F(InstantQueryTest, relaxWithDomainConsumingQuery) {
+  SchemaBuilder schema;
+  auto& vector = schema.templ("_v");
+  vector.type = api::FieldDef::FieldClass::VECTOR;
+  vector.column = true;
+  vector.metric = api::VectorMetric::L2;
+  schema.set(helper.collection());
+  helper.indexAll({
+      flatdoc("id", "4", "brand_s", "selected", "title_un", "studio headphones", "body_v", std::vector<float>{0.7f, 0.7f}),
+      flatdoc("id", "5", "brand_s", "selected", "title_un", "studio headphones", "body_v", std::vector<float>{0.6f, 0.8f}),
+      flatdoc("id", "6", "brand_s", "other", "title_un", "studio speaker", "body_v", std::vector<float>{1, 0}),
+      flatdoc("id", "7", "brand_s", "other", "title_un", "studio speaker", "body_v", std::vector<float>{0.99f, 0.01f})},
+      UpdateMessage::COMMIT);
+  for (auto [mode, brand, prepares, reason] : {
+           std::tuple{"any", "selected", 4, "too few without selections"},
+           std::tuple{"all", "selected", 3, "too few without selections"},
+           std::tuple{"all", "other", 2, "none with selections"}}) {
+    int64_t prepared = KnnQuery::prepareCallsForTests.load();
+    auto req = runSelectionList(helper, std::format(R"({{"profile":true,"query":{{"boolean":{{"required":[
+        {{"instant_query":{{"q":"studio headphones","fields":["title_un"],"prefix":false,
+            "typos":false,"relax":{{"below":1}}}}}},
+        {{"knn":{{"field":"body_v","query":[1,0],"k":2,"exact":true}}}}
+      ]}}}},"min_score":0.01,"count_limit":-1,"fields":["id"],
+      "ops":{{"brand":{{"field_facet":{{"field":"brand_s","selected":["{}"],"selection_mode":"{}"}}}}}}}})", brand, mode));
+    ASSERT_TRUE(req->ok());
+    EXPECT_EQ(1, selectionStep(*req)) << mode;
+    EXPECT_EQ(2, req->getMatchCount());
+    EXPECT_EQ(prepares, KnnQuery::prepareCallsForTests.load() - prepared) << mode;
+    ASSERT_TRUE(req->responses.back()->proto.profile.has_value());
+    for (const auto& doc : req->getDocs()) {
+      const auto& id = std::get<std::string>(*find(doc, "id"));
+      EXPECT_EQ(brand == std::string_view("selected"), id == "4" || id == "5");
+    }
+    bool explained = false;
+    for (const auto& op : req->responses.back()->proto.profile->ops)
+      for (const auto& piece : op.pieces)
+        for (auto detail : piece.details) explained |= detail.contains(reason);
+    EXPECT_TRUE(explained);
   }
 }

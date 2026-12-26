@@ -60,7 +60,8 @@ struct FilterCacheConfig {
   size_t wholeAdmissionHistorySize = 0;
   uint32_t admissionThreshold = 2;
   uint64_t recentWorkEpochs = 4096;
-  // Entries with and without values; a sweep trims to 90%.
+  // Entries without a set, which only remember that they were asked for. The
+  // others are paid for by their bytes. A sweep trims to 90%.
   size_t maxMetadataEntries = 8192;
   size_t maxMetadataBytes = 0;
   // A metadata sweep started by exceeding maxMetadataBytes trims to this
@@ -929,6 +930,9 @@ private:
   std::atomic<std::shared_ptr<const ActiveSnapshot>> activeSegments;
   std::atomic<size_t> residentBytes{0};
   std::atomic<size_t> metadataBytes{0};
+  // Below this many entries there cannot be too many without a set. Each
+  // metadata sweep adds those that hold one to the bound.
+  std::atomic<size_t> sweepEntries;
   std::atomic<uint64_t> epoch{1};
   // Publication joins the list only after releasing its entry and ledger locks.
   std::mutex residentsMutex;

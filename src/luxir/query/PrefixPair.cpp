@@ -9,6 +9,7 @@
 #include "luxir/reader/FilteredTermsEnum.h"
 #include "luxir/reader/PosEnum.h"
 #include "luxir/reader/NormsReader.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/util/thread.h"
 
 namespace luxir {
@@ -17,13 +18,6 @@ namespace {
 using State = TermsEnum::PostingsState;
 constexpr int32_t END = PostingsReader::END;
 constexpr int32_t WINDOW = DocsEnumMeta::L1_DOCS;
-
-void poll() {
-  if (auto* control = currentReadFrame.caller) {
-    control->check();
-    if (oneapi::tbb::is_current_task_group_canceling()) control->taskCancelled();
-  }
-}
 
 struct Literal {
   DocsPosEnum docs;
@@ -80,7 +74,7 @@ class PhraseWindow {
     PrefixTermsEnum suffix(terms, prefix);
     size_t visited = 0;
     while (suffix.next()) {
-      if ((visited++ & 255) == 0) poll();
+      if ((visited++ & 255) == 0) pollReadRequest();
       auto state = terms.postingsState();
       if (state.pulsedPos >= 0) {
         pulses.push_back({state.pulsedDoc, state.pulsedPos - 1});
@@ -147,7 +141,7 @@ public:
   DocsPosEnum& leadingDocs() const { return lead->docs; }
 
   void clear() {
-    poll();
+    pollReadRequest();
     candidates.clear();
     starts.clear();
     owed.clear();
@@ -228,7 +222,7 @@ public:
         size_t following = entry.link;
         int32_t resume = entry.next;
         if (remaining && resume <= last) {
-          if ((visits++ & 255) == 0) poll();
+          if ((visits++ & 255) == 0) pollReadRequest();
           DocsPosEnum next(*entry.state);
           PosEnum nextPositions(next);
           const int32_t* candidate = candidates.data();

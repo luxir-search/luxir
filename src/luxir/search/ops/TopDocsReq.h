@@ -76,10 +76,17 @@ enum class TopDocsPlacement : uint8_t {
 
 class TopDocsReq : public SearchOp {
 public:
+  struct StepDomain {
+    Query* query = nullptr;
+    size_t variant = 0;
+    explicit operator bool() const { return query || variant; }
+  };
+
   // Carries parsed inputs used only while materializing the TopDocs execution plan.
   struct Preparation {
     // Query before op-level filters fold in, for exact-domain construction.
     Query* domainQuery;
+    StepDomain withoutSelections;
     // Main weight flags other than NEED_SCORES, which is stored on the op.
     int32_t weightFlags;
     TopDocsPlacement placement;
@@ -188,6 +195,7 @@ public:
   // Unscored membership for a bounded count counted apart from ranking (see
   // boundedCountThenCollectTopK); null keeps the held-threshold collection.
   Query::Weight* boundedCountWeight = nullptr;
+  Query::Weight* stepCountWeight = nullptr;
   bool countLimitProven = false;
   // Of ListStep::words, if documents of the list may lack some (see ListFront). Unscored,
   // and its scorers are a TypoQuery::Scorer.
@@ -749,6 +757,9 @@ public:
           }
         }
       }
+      if (op.preparation.withoutSelections.variant) {
+        stepDomains.resize(op.view->segments().size());
+      }
       if (op.wordsWeight != nullptr) {
         front = std::make_unique<AtomicMerger<ListFront>>([this] { return new ListFront(collectorMerger.creator()); },
                                                           [](ListFront* data) { delete data; });
@@ -861,6 +872,7 @@ public:
     std::vector<DomainHandle> output;
     std::vector<std::unique_ptr<Calculator>> subCalcs;
     std::vector<size_t> subCalcVariants;
+    std::vector<DomainHandle> stepDomains;
 
     // Prepared path state. Root delivery already supplies every segment
     // domain at once. A nested streaming parent can still use the per-segment
@@ -3204,6 +3216,10 @@ public:
       if (!output.empty() && !columnRangeCount) {
         output[(size_t)segnum] = canonicalLiveDomain(std::move(output[(size_t)segnum]));
       }
+      if (!stepDomains.empty()) {
+        stepDomains[(size_t)segnum] = skipped ? DomainHandle::empty().scoped(seg)
+            : routedProduction->domains[op.preparation.withoutSelections.variant];
+      }
       auto childDomain = [&](size_t child) {
         DomainHandle newDomain;
         if (routedProduction.has_value()) {
@@ -3382,6 +3398,7 @@ public:
   void fillMetricGroupResponse(CalcBase& calc);
   // Whether what `found` counts is less than `n`. Exact for n <= step->enough.
   bool fewerThan(CalcBase& calc, int64_t n) const;
+  bool enoughWithoutSelections(std::span<const DomainHandle> domains) const;
   // True when the list runs again with the next step and leaves its results out.
   bool endStep(CalcBase& calc);
   // Keeps what tells the later steps of the documents that the list had in step 0.

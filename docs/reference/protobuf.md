@@ -2779,7 +2779,7 @@ How an InstantQuery goes on while its list has few results. In the first step a 
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
 | <a id="field-luxir.relax.off"></a>[`off`](#field-luxir.relax.off) | 1 | `bool` | singular | Only the first step, everywhere. Cannot be combined with the others. |
-| <a id="field-luxir.relax.below"></a>[`below`](#field-luxir.relax.below) | 2 | `int64` | optional | The list goes on while it has fewer results than this. Unset = 20. 0 is the same as off. |
+| <a id="field-luxir.relax.below"></a>[`below`](#field-luxir.relax.below) | 2 | `int64` | optional | The list goes on while it has fewer results than this before facet selections and filters excluded from a facet's counts, or none with them. Unset = 20. 0 is the same as off. |
 | <a id="field-luxir.relax.missing"></a>[`missing`](#field-luxir.relax.missing) | 3 | `int32` | optional | How many words of the whole input a document may lack at most, 0 to 2. Unset = 2. 0 still allows corrections of words that some document has. Words after '+' or a name, in quotes or parentheses, or beside '\|' are never missing, and one of the plain words always stays. |
 
 <a id="message-luxir.renamecollectionrequest"></a>
@@ -3482,7 +3482,7 @@ Which statistics to gather. The node scope (no collection, no tenant) always ret
 | <a id="field-luxir.statsresponse.object_retirement_pending"></a>[`object_retirement_pending`](#field-luxir.statsresponse.object_retirement_pending) | 25 | `uint64` | optional | Node-wide queued, held and in-flight file retirements on a direct bucket writer. |
 | <a id="field-luxir.statsresponse.object_retirement_retrying"></a>[`object_retirement_retrying`](#field-luxir.statsresponse.object_retirement_retrying) | 26 | `uint64` | optional | File retirements on the two retry lists, a subset of object\_retirement\_pending. |
 | <a id="field-luxir.statsresponse.unclean_exit"></a>[`unclean_exit`](#field-luxir.statsresponse.unclean_exit) | 30 | [`UncleanExitStats`](#message-luxir.uncleanexitstats) | singular | Node scope only. Set when the previous process on this data directory did not shut down cleanly, until a later start follows a clean shutdown. |
-| <a id="field-luxir.statsresponse.uncorrected_words"></a>[`uncorrected_words`](#field-luxir.statsresponse.uncorrected_words) | 31 | `uint64` | singular | How many times since the process started the corrections of a typed word were given up because the search reached search.multiterm-max-terms-examined. |
+| <a id="field-luxir.statsresponse.uncorrected_words"></a>[`uncorrected_words`](#field-luxir.statsresponse.uncorrected_words) | 31 | `uint64` | singular | How many times since the process started the corrections or completions of a typed word were given up because the search reached a multi-term limit. |
 
 <a id="message-luxir.statstotals"></a>
 
