@@ -120,7 +120,8 @@ TEST_F(IntColMultiTest, mergeSingleAfterMultiWithDeletes) {
                      : flatdoc("id", "drop_single", "number", 99);
     Doc keep = multi ? flatdoc("id", "multi", "number", vec_i(20, 30))
                      : flatdoc("id", "single", "number", 10);
-    ASSERT_TRUE(helper.indexAll({drop, keep}, UpdateMessage::COMMIT).success);
+    // Committed values would refuse the change to a single-valued field.
+    ASSERT_TRUE(helper.indexAll({drop, keep}, multi ? UpdateMessage::NO_COMMIT : UpdateMessage::COMMIT).success);
   }
   ASSERT_TRUE(helper.deleteById("drop_single", UpdateMessage::COMMIT).success);
   ASSERT_TRUE(helper.deleteById("drop_multi", UpdateMessage::COMMIT).success);

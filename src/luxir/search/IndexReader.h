@@ -433,6 +433,9 @@ public:
     uint8_t segFlags() const;
     // Some segment holds the field as text written without length norms.
     bool hasNormFreeText() const;
+    // Throws if the field is defined as single-valued while some segment holds
+    // a document with several values: single-valued column loads cannot read it.
+    void requireRetrievable(const FieldType& type) const;
     bool operator==(const FieldSegments&) const = default;
   };
 
@@ -459,6 +462,7 @@ private:
     Similarity::FieldStats stats;
     uint8_t segFlags = 0;  // See FieldSegmentFlags.
     bool normFreeText = false;
+    bool severalValues = false;  // Some document has more than one column value.
     FieldType::Type type = FieldType::NONE;
     uint32_t typeParameters = 0;
   };

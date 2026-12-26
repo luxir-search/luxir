@@ -227,14 +227,16 @@ TEST_F(FieldVariantsGenerationTest, removedVariantAndMaterializedTemplateCanBeRe
   {
     LuxirNode node(config());
     CollectionHelper helper(node);
-    auto after = put(helper.collection(), R"({"fields":{"author":{"type":"text","variants":{"s":"text"}}},
+    EXPECT_THROW(put(helper.collection(), R"({"fields":{"author":{"type":"text","variants":{"s":"text"}}}})"), SchemaError);
+    auto after = put(helper.collection(), R"({"fields":{"author":{"type":"text",
+      "variants":{"s":{"type":"string","normalizer":["lowercase"]}}}},
       "templates":{"_name":{"type":"text","analyzer":{"tokenizer":"keyword"}}}})");
     ASSERT_TRUE(helper.index(flatdoc("id", "new", "author", "Le Guin", "city_name", "New York"),
                              UpdateMessage::COMMIT).success);
     auto writer = helper.getIndexWriter();
     auto json = view(*writer);
     auto& rep = json["fields"]["author"]["representations"]["s"];
-    EXPECT_EQ("text", rep["type"].get<std::string>());
+    EXPECT_EQ("string", rep["type"].get<std::string>());
     EXPECT_EQ(after->gen_, rep["introduced_generation"].get<uint64_t>());
     EXPECT_EQ(before, rep["oldest_generation"].get<uint64_t>());
     EXPECT_FALSE(rep["coverage_complete"].get<bool>());

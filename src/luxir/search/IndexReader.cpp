@@ -981,6 +981,9 @@ const IndexReader::FieldTotals& IndexReader::FieldSegments::totals() const {
       fresh->segFlags |= header.segFlags;
       fresh->normFreeText |= header.type == FieldType::TEXT
           && (header.flags & FieldType::INDEX_DOCS) && !header.parts.has(FieldPart::NORMS);
+      // An interval stores its two endpoints as a pair of values.
+      fresh->severalValues |= header.type != FieldType::INTERVAL
+          && header.parts.has(FieldPart::COLUMN) && header.numValues > header.docsWithField;
     }
     if (entry->totals.compare_exchange_strong(totals, fresh.get(),
                                                std::memory_order_release,
@@ -1006,6 +1009,13 @@ uint8_t IndexReader::FieldSegments::segFlags() const {
 
 bool IndexReader::FieldSegments::hasNormFreeText() const {
   return entry && totals().normFreeText;
+}
+
+void IndexReader::FieldSegments::requireRetrievable(const FieldType& type) const {
+  if (!entry || (type.segmentFlags() & FieldType::MULTI_VALUED) || !totals().severalValues) return;
+  throw RequestError(std::format(
+      "Field '{}': schema is single-valued, but segments hold documents with several values", name()),
+      "field_type_mismatch");
 }
 
 void IndexReader::SpaceState::buildFieldNameLists() {

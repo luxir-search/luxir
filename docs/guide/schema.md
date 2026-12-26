@@ -1706,12 +1706,47 @@ field's persisted type or type parameters. This check takes precedence over
 `mixed_string_storage`, which is the error for selected live values in both
 string layouts. The data commit still succeeds.
 
-Schema edits can leave segments with different persisted types or analysis.
-Some vector encoding changes are checked against existing segment data. Date
-unit changes are checked against the previous schema. Removing a field and
-then declaring it again bypasses the date unit check and leaves old indexed
-values in place. To change a field's type or analysis, use a new field or
-variant label and reindex.
+A change to a field's type is refused with `invalid_schema` while committed
+segments hold values the new type cannot read. The error names the field, the
+old type and the new one. The check covers:
+
+- `type`, `scale`, `unit`, and the element type of a range field;
+- `multi` to `false`, when a segment holds a document with several values. A
+  field without a column (`text`, or a `string` with `column: false`) keeps no
+  count of them, so this is refused whenever a segment holds the field as
+  multi-valued, even with one value per document. A field that is only stored
+  is not checked;
+- a vector field's `dims` and `truncate_dims`, when the new stored dimension
+  differs from the one in a segment, and encoding changes to or from `bit`;
+- fields created from a template, variants, and fields inside nested paths;
+- a field dropped earlier and declared again, and a dropped declaration that
+  exposes a template of another type. Dropping a field leaves its indexed
+  values in the segments.
+
+`date` and `local_date` store the same values, so a field can change between
+them (`local_date` always uses `ms`). `unit` cannot change on an existing date
+definition even when no segment holds the field.
+
+To change a type, use a new field or variant label and reindex. Deleted
+documents count until a merge drops their values. Once no committed segment
+holds the field, any type is accepted.
+
+The check does not see documents that are not committed yet, so commit before
+changing a type. If segments of another type do result, queries that use the
+field fail: with `field_type_mismatch` when the segments agree on a type that
+is not the schema's, and with `invalid_request` when they hold different types.
+If a field became single-valued and a segment holds several values for a
+document, retrieving the field fails with `field_type_mismatch`. Changing it
+back to multi-valued is allowed.
+
+Segments record a `string` field and a `flattened` one alike, so only the
+previous schema tells them apart. Dropping the field and declaring it again as
+the other is not refused and gives no error later: queries silently look for
+the wrong terms in the older segments.
+
+Analyzer, normalizer and `long_terms` changes are not checked. Existing
+segments keep the terms they were written with, so queries analyzed the new
+way can miss older documents. Use a new field or variant label and reindex.
 
 ## Limits
 

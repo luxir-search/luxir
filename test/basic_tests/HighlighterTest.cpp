@@ -775,9 +775,11 @@ TEST_F(HighlighterTest, checkpointsFallBackAfterMultiBecomesSingle) {
   body.multi = api::FieldDef::MultiMode::ARRAY;
   schema.set(helper.collection());
   std::string first = "red " + std::string(17000, ' ');
-  ASSERT_TRUE(helper.index(flatdoc("id", "one", "body_w", vecs(first, "blue")), UpdateMessage::COMMIT).success);
+  // Committed values would refuse the change to a single-valued field.
+  ASSERT_TRUE(helper.index(flatdoc("id", "one", "body_w", vecs(first, "blue"))).success);
   body.multi = api::FieldDef::MultiMode::SINGLE;
   schema.set(helper.collection());
+  helper.commit();
 
   for (auto fields : {R"(["id"])", R"(["id","body_w"])"}) {
     SCOPED_TRACE(fields);

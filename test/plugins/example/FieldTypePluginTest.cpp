@@ -246,6 +246,14 @@ TEST_F(FieldTypePluginTest, builtinFieldWithPluginTypeAndDefaultSort) {
 
 // A stored definition whose type is missing loads with a warning, and the
 // field fails the documents that give it a value.
+TEST_F(FieldTypePluginTest, refusedTypeChangeNamesThePluginType) {
+  CollectionHelper helper;
+  setSchema(helper, R"({"fields":{"p":"int"}})");
+  ASSERT_TRUE(add(helper, {R"({"id":"1","p":5})"}).success);
+  auto error = schemaError(helper, PAIR);
+  EXPECT_TRUE(error.contains("from type 'int' to type 'example_pair'")) << error;
+}
+
 TEST_F(FieldTypePluginTest, missingTypeWarnsOnLoad) {
   std::pmr::monotonic_buffer_resource arena;
   auto def = parse(R"({"fields":{"p":{"type":"nope"},"title":{"type":"string"}}})", arena);

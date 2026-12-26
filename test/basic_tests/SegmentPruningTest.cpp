@@ -963,8 +963,9 @@ TEST_F(SegmentPruningTest, mismatchedFieldOffersNoProof) {
     schema.set(helper->collection());
   };
   setValueType(api::FieldDef::FieldClass::INT);
-  ASSERT_TRUE(helper->index(flatdoc("id", "one", "value", 7, "tag_s", "a"), UpdateMessage::COMMIT).success);
+  ASSERT_TRUE(helper->index(flatdoc("id", "one", "value", 7, "tag_s", "a")).success);
   setValueType(api::FieldDef::FieldClass::DATE);
+  helper->commit();
 
   std::string range = R"({"range":{"field":"value","gte":100}})";
   auto withOptional = [&](std::string_view tag) {
