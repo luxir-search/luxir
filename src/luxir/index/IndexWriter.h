@@ -313,6 +313,7 @@ public:
   };
   struct Stats : ReaderManager::SnapshotStats<SegmentStats>, DeletePassStats {
     uint64_t activeMerges = 0;
+    uint64_t vectorOverlayBuilds = 0; // a commit asked to build vector overlays is running, through publication
     uint64_t flushing = 0, idle = 0, indexing = 0;
     uint64_t retainedDeleteBytes = 0;
     uint64_t completedUpdateVersion = 0;

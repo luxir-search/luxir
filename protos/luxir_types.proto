@@ -3081,6 +3081,11 @@ message IndexStats {
   // Writer only: merges started to reclaim the deletes of segments the merge
   // policy no longer merges (MergePolicyDef.deletes_pct_allowed).
   uint64 reclaim_merges = 21;
+  // Writer only: 1 while a commit that was asked to build vector overlays runs,
+  // from its start through its publication, else 0. A client that waits for
+  // background work to settle waits for this and active_merges to reach 0. A
+  // commit still queued is not counted, and a failed build leaves no overlay.
+  uint64 vector_overlay_builds_running = 22;
   // Set by StatsRequest.field_bytes: bytes per field and structure, summed
   // over the segments of the current search snapshot, largest field first.
   repeated FieldBytesStats field_bytes = 24;

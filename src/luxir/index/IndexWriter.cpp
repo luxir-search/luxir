@@ -5962,6 +5962,7 @@ IndexWriter::Stats IndexWriter::stats(bool includeSegments, bool includeFiles) {
     out.schemaGen = schemaGen_;
     out.activeMerges = (uint64_t)outstandingMerges;
     out.reclaimMerges = reclaimMerges;
+    out.vectorOverlayBuilds = inFlightVectorSelectors.empty() ? 0 : 1;
     static_cast<DeletePassStats&>(out) = deletePassStats;
     out.indexLock = indexMutex.countsLocked();
     out.commitPhases = commitPhaseStats;
