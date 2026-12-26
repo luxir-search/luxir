@@ -447,16 +447,16 @@ luxir::Query* ProtobufQueryParser::parseKnn(const luxir::api::KnnQuery& knnQuery
 }
 
 std::span<Query*> ProtobufQueryParser::parseQueryList(
-    std::span<const luxir::api::Query> queries) {
+    std::span<const luxir::api::Query> queries, StepSlot steps) {
   if (queries.empty()) return {};
   auto out = pool.make_span<Query*>(queries.size());
   for (size_t i = 0; i < queries.size(); i++) {
-    out[i] = parse(queries[i]);
+    out[i] = parse(queries[i], steps);
   }
   return out;
 }
 
-luxir::Query* ProtobufQueryParser::parseBoolean(const luxir::api::BooleanQuery& booleanQuery) {
+luxir::Query* ProtobufQueryParser::parseBoolean(const luxir::api::BooleanQuery& booleanQuery, StepSlot steps) {
   int minMatch = booleanQuery.min_match;
   if (minMatch < 0) {
     throw std::runtime_error(std::format("BooleanQuery min_match must not be negative (got {})", minMatch));
@@ -470,7 +470,7 @@ luxir::Query* ProtobufQueryParser::parseBoolean(const luxir::api::BooleanQuery& 
       minMatch = (int)booleanQuery.optional.size();
     }
   }
-  auto required = parseQueryList(booleanQuery.required);
+  auto required = parseQueryList(booleanQuery.required, minMatch == 0 ? steps : StepSlot{});
   auto optional = parseQueryList(booleanQuery.optional);
   auto previousProhibited = context.prohibited;
   auto prohibited = [&] {
@@ -543,7 +543,7 @@ luxir::Query* ProtobufQueryParser::parseSimpleQuery(
 // shows the canonical structured equivalent instead of the opaque string),
 // then lower it through the same path as every other node.
 luxir::Query* ProtobufQueryParser::parseExpr(
-    const luxir::api::ExprQuery& exprQuery, const luxir::api::Query& node) {
+    const luxir::api::ExprQuery& exprQuery, const luxir::api::Query& node, StepSlot steps) {
   if (exprQuery.q.empty()) {
     throw std::runtime_error("expr requires a non-empty query string");
   }
@@ -555,7 +555,7 @@ luxir::Query* ProtobufQueryParser::parseExpr(
   options.nestingBudget = &context.nestingBudget;
   const luxir::api::Query* root = luxir::parseExpr(exprQuery.q, options, pool);
   const_cast<luxir::api::Query&>(node).kind = root->kind;
-  return parse(*root);
+  return parse(*root, steps);
 }
 
 template <class Lower>
@@ -617,16 +617,16 @@ luxir::Query* ProtobufQueryParser::parseToParent(const luxir::api::ToParentQuery
 }
 
 luxir::Query* ProtobufQueryParser::parseConstantScore(
-    const luxir::api::ConstantScoreQuery& constantScoreQuery) {
+    const luxir::api::ConstantScoreQuery& constantScoreQuery, StepSlot steps) {
   if (!constantScoreQuery.query.has_value() ||
       constantScoreQuery.query->kind.index() == 0) {
     throw std::runtime_error("ConstantScoreQuery requires a child query");
   }
   float score = constantScoreQuery.score.has_value() ? *constantScoreQuery.score : 1.0f;
-  return pool.make<luxir::ConstantScoreQuery>(parse(*constantScoreQuery.query), score);
+  return pool.make<luxir::ConstantScoreQuery>(parse(*constantScoreQuery.query, steps), score);
 }
 
-luxir::Query* ProtobufQueryParser::parseBoost(const luxir::api::BoostQuery& boostQuery) {
+luxir::Query* ProtobufQueryParser::parseBoost(const luxir::api::BoostQuery& boostQuery, StepSlot steps) {
   if (!boostQuery.query.has_value() || boostQuery.query->kind.index() == 0) {
     throw std::runtime_error("BoostQuery requires a child query");
   }
@@ -635,7 +635,7 @@ luxir::Query* ProtobufQueryParser::parseBoost(const luxir::api::BoostQuery& boos
     throw std::runtime_error(std::format(
       "BoostQuery boost must be finite and non-negative (got {})", boost));
   }
-  return pool.make<luxir::BoostQuery>(parse(*boostQuery.query), boost);
+  return pool.make<luxir::BoostQuery>(parse(*boostQuery.query, steps), boost);
 }
 
 std::optional<float> ProtobufQueryParser::constantOutput(const ValueProgram& program) {
@@ -662,7 +662,7 @@ bool ProtobufQueryParser::exactlyRepresented(const ValueResult& result, float va
       && (int64_t)value == result.intValue;
 }
 
-luxir::Query* ProtobufQueryParser::parseRescore(const luxir::api::RescoreQuery& rescoreQuery) {
+luxir::Query* ProtobufQueryParser::parseRescore(const luxir::api::RescoreQuery& rescoreQuery, StepSlot steps) {
   if (!rescoreQuery.query.has_value()
       || rescoreQuery.query->kind.index() == 0) {
     throw std::runtime_error("RescoreQuery requires a child query");
@@ -689,7 +689,7 @@ luxir::Query* ProtobufQueryParser::parseRescore(const luxir::api::RescoreQuery& 
       && !std::isfinite(*rescoreQuery.min_score)) {
     throw std::runtime_error("RescoreQuery min_score must be finite");
   }
-  luxir::Query* child = parse(*rescoreQuery.query);
+  luxir::Query* child = parse(*rescoreQuery.query, steps);
   luxir::Query* rescored;
   std::optional<float> constant;
   if (program->root().kind == ValueNodeKind::SCORE) {
@@ -865,10 +865,10 @@ luxir::Query* ProtobufQueryParser::parseRankFeature(const api::RankFeatureQuery&
   return pool.make<TermQuery>(field, dimension, 1.0f, true, fn);
 }
 
-luxir::Query* ProtobufQueryParser::parsePlugin(const luxir::api::PluginQuery& query) {
+luxir::Query* ProtobufQueryParser::parsePlugin(const luxir::api::PluginQuery& query, StepSlot steps) {
   const auto& [name, def] = QueryRegistry::global().require(query.name);
   PluginQueryContext ctx(context, name, ParamReader(name, query.params),
-                         [this](const luxir::api::Query& nested) { return parse(nested); });
+                         [this](const luxir::api::Query& nested) { return parse(nested); }, steps);
   luxir::Query* result;
   try {
     result = def.maker(ctx);
@@ -885,7 +885,26 @@ luxir::Query* ProtobufQueryParser::parsePlugin(const luxir::api::PluginQuery& qu
   return result;
 }
 
-luxir::Query* ProtobufQueryParser::parse(const luxir::api::Query& pquery) {
+Query* StepSlot::build(ParseContext& context, std::string_view type, std::string_view fixedForm,
+                       std::function_ref<Form(ListStep* list)> make) const {
+  if (list) {
+    list->takers++;
+    if (!list->record) list->record = &context.view.owner()->openRecord(list->name);
+    auto [query, enough] = make(list);
+    if (enough > 0 && list->step + 1 >= MAX_STEPS) {
+      throw ApiError(ErrorKind::INTERNAL, "internal",
+                     std::format("query type '{}' has more than {} steps", type, MAX_STEPS));
+    }
+    list->enough = enough;
+    list->query = query;
+    return query;
+  }
+  auto [query, enough] = make(nullptr);
+  if (enough > 0) context.fields.note(std::format("op {}: only {}: {}", context.opName, fixedForm, fixed));
+  return query;
+}
+
+luxir::Query* ProtobufQueryParser::parse(const luxir::api::Query& pquery, StepSlot steps) {
   // The one recursion choke point for structured trees: every nested node
   // passes through here, so the shared budget bounds tree depth no matter
   // which parser (wire, JSON, expr, simple_query) produced the tree.
@@ -910,21 +929,21 @@ luxir::Query* ProtobufQueryParser::parse(const luxir::api::Query& pquery) {
     },
     [&](const luxir::api::FuzzyQuery& f) -> luxir::Query* { return parseLeaf(f, [&](const auto& target) { return parseFuzzy(f, target); }); },
     [&](const luxir::api::SimpleQuery& s) -> luxir::Query* { return parseSimpleQuery(s, pquery); },
-    [&](const luxir::api::ExprQuery& e) -> luxir::Query* { return parseExpr(e, pquery); },
+    [&](const luxir::api::ExprQuery& e) -> luxir::Query* { return parseExpr(e, pquery, steps); },
     [&](bool) -> luxir::Query* { return pool.make<luxir::AllQuery>(); },  // the `all` arm
     [&](const luxir::api::KnnQuery& k) -> luxir::Query* { return parseLeaf(k, [&](const auto& target) { return parseKnn(k, target); }); },
-    [&](const luxir::api::BooleanQuery& b) -> luxir::Query* { return parseBoolean(b); },
-    [&](const luxir::api::ConstantScoreQuery& c) -> luxir::Query* { return parseConstantScore(c); },
+    [&](const luxir::api::BooleanQuery& b) -> luxir::Query* { return parseBoolean(b, steps); },
+    [&](const luxir::api::ConstantScoreQuery& c) -> luxir::Query* { return parseConstantScore(c, steps); },
     [&](const luxir::api::ToParentQuery& q) -> luxir::Query* { return parseToParent(q); },
-    [&](const luxir::api::BoostQuery& b) -> luxir::Query* { return parseBoost(b); },
+    [&](const luxir::api::BoostQuery& b) -> luxir::Query* { return parseBoost(b, steps); },
     [&](const luxir::api::RescoreQuery& r) -> luxir::Query* {
-      return parseRescore(r);
+      return parseRescore(r, steps);
     },
     [&](const luxir::api::MultiMatchQuery& m) -> luxir::Query* { return parseMultiMatch(m); },
     [&](const luxir::api::DisMaxQuery& d) -> luxir::Query* { return parseDisMax(d); },
     [&](const luxir::api::SparseQuery& s) -> luxir::Query* { return parseLeaf(s, [&](const auto& target) { return parseSparse(s, target); }); },
     [&](const luxir::api::RankFeatureQuery& r) -> luxir::Query* { return parseLeaf(r, [&](const auto& target) { return parseRankFeature(r, target); }); },
-    [&](const luxir::api::PluginQuery& p) -> luxir::Query* { return parsePlugin(p); },
+    [&](const luxir::api::PluginQuery& p) -> luxir::Query* { return parsePlugin(p, steps); },
     // Unset oneof selects all documents, same as the explicit `all` arm.
     [&](std::monostate) -> luxir::Query* { return pool.make<luxir::AllQuery>(); },
   }, pquery.kind);

@@ -311,8 +311,7 @@ class TermFactsCache {
   std::vector<std::unique_ptr<ArrDocSet>> windowSets;
   FailedOverlays failedOverlays;
 #ifndef NDEBUG
-  // Thread affinity for today's single-thread planning, set at first binding.
-  // Resumable planning will need serial-stage ownership instead.
+  // The planning thread of the request's round, set at first binding.
   std::thread::id owningThread;
 #endif
 
@@ -355,6 +354,12 @@ public:
   }
   TermFactsCache(const TermFactsCache&) = delete;
   ~TermFactsCache();
+  // This thread plans the next round.
+  void adopt() {
+#ifndef NDEBUG
+    owningThread = std::this_thread::get_id();
+#endif
+  }
 
 #ifndef NDEBUG
   void assertOwner() const {

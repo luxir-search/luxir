@@ -5,6 +5,7 @@
 
 #include <chrono>
 
+#include <algorithm>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -20,13 +21,13 @@
 #include "IndexReader.h"
 #include "luxir/index/CommitSnapshot.h"
 #include "FilterCache.h"
+#include "OpRecord.h"
 #include "RequestMemTracker.h"
 #include "luxir/store/ReadScope.h"
 #include "luxir/store/RequestControl.h"
+#include "luxir/query/ListStep.h"
 #include "luxir/query/Query.h"
-#include "luxir/query/ExecutionWarnings.h"
 #include "luxir/query/MultiTermBudget.h"
-#include "luxir/query/ExecutionProfile.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/util/Clock.h"
 #include "luxir/util/DateTime.h"
@@ -68,7 +69,7 @@ namespace build = luxir::api::build;
 
 // The top-level request for the SearchEngine.
 class Collection;
-class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
+class SearchRequest {
   using Stage = Query::PlanningContext::Stage;
 
   struct MaterializationActions {
@@ -81,15 +82,6 @@ class SearchRequest : public ExecutionWarnings, public ExecutionProfileSink {
     void* owner;
     const MaterializationActions* actions;
   };
-  // The parser appends in execution construction order, including bindings.
-  boost::container::small_vector<MaterializationStep, 1> materializationSteps;
-  // The first unfinished step, including a failed step.
-  size_t materializationCursor = 0;
-  // Published after logical construction and kept through failure cleanup.
-  RootOp* logicalRoot = nullptr;
-  // INACTIVE permits standalone query planning before any op tree is parsed.
-  Stage stage = Stage::INACTIVE;
-  TermReadBatch termReadBatch;
 
   class ReadPins final : public PinAccount {
     std::atomic<uint64_t> retained = 0;
@@ -161,8 +153,8 @@ public:
   const SearchConfig searchConfig;
   RequestMemTracker memoryTracker;
   uint64_t flags = 0;             // effective packed options, resolved during parsing
-  // Shared by every query tree of the request: one allowance for all of its
-  // prefix/wildcard/regex/range/fuzzy dictionary work.
+  // One allowance for all dictionary work of the request; each operation at the
+  // root charges its share (see OpRecord).
   MultiTermBudget multiTermBudget;
   std::shared_ptr<QueryPruning> pruning;
   std::shared_ptr<TermHeadsSearch> similarTerms;  // The same for all query trees.
@@ -193,10 +185,10 @@ public:
   // short-lived and numerous, so NOW belongs here rather than in a parser.
   const int64_t dateMathNowEpochMillis;
   // When the transport received the request; the final response's took_us is
-  // measured from here (stamped in maybeSendFinal, just before reply()).
+  // measured from here (stamped in finish(), just before reply()).
   const std::chrono::steady_clock::time_point startTime;
   // Resolved eagerly from proto.time_zone. Invalid IANA/fixed specifications
-  // retain an error for submitBody to surface as a whole-request failure.
+  // retain an error for the body to surface as a whole-request failure.
   std::optional<TimeZone> timeZone;
   std::string timeZoneError;
   MemPool requestPool;
@@ -211,10 +203,20 @@ public:
   int32_t maxParallel = 0;
   SearchResponse* lastResponse = nullptr;
   std::mutex mutex;
-  // Declared degradations accumulated during parse/build (see ParseContext);
-  // copied onto the FINAL response's SearchResponse.warnings.  Message views
-  // point into requestPool, which outlives response serialization.
-  std::vector<api::Warning> warnings;
+  // What belongs to none of the operations at the root.
+  OpRecord ownRecord{*this, {}, &multiTermBudget};
+  // That of the request itself, then one for each operation at the root and,
+  // behind that of a list with steps, the one that these share.
+  boost::container::small_vector<OpRecord*, 3> records{&ownRecord};
+  // The one that whatever is parsed now belongs to: outside parse(), which alone
+  // changes this, that of the request.
+  OpRecord* record = &ownRecord;
+  // Starts the record of an operation at the root, in place of the one from an
+  // earlier round.
+  OpRecord& openRecord(std::string_view name);
+  // All warnings so far, or those that concern one operation at the root. Under
+  // mutex while tasks run.
+  std::vector<api::Warning> warnings(std::optional<std::string_view> op = {}) const;
   // Log lines about this request (slow search, failure, slow reader refresh),
   // written only after its final reply is sent so a blocked log write never
   // delays the response.
@@ -227,13 +229,6 @@ public:
   std::optional<ErrorInfo> setFailure(ErrorKind fallback, const std::exception_ptr& escape = {},
                                      const std::exception* caught = nullptr);
   void setError(const ErrorInfo& info);
-  // Empty, with no backing allocation, unless an instrumented op observes
-  // proto.profile=true during parsing.
-  std::vector<std::unique_ptr<ExecutionProfileOpState>> executionProfileOps;
-  std::mutex executionProfileMutex;
-  ExecutionProfileOpState* pruningProfile = nullptr;
-  void recordPrunedSegment(ExecutionProfileRun*& run, IndexReader::Segment& segment,
-                           std::vector<std::string> details);
 
   // Transport default for DocList field placement when an op leaves
   // document_format at DEFAULT: gRPC serves COLUMNS; the HTTP/JSON layer sets
@@ -266,7 +261,7 @@ public:
 
   template <auto Run, auto Declare = nullptr, typename Owner>
   void addMaterializationStep(Owner& owner) {
-    assert(stage == Stage::LOGICAL);
+    assert(round.stage == Stage::LOGICAL);
     static constexpr auto actions = [] {
       MaterializationActions result{[](void* object) { (static_cast<Owner*>(object)->*Run)(); }};
       if constexpr (Declare != nullptr) {
@@ -274,7 +269,7 @@ public:
       }
       return result;
     }();
-    materializationSteps.push_back({&owner, &actions});
+    round.materializationSteps.push_back({&owner, &actions});
   }
 
   // Run the logical plan's recorded steps serially with readScope bound.
@@ -288,30 +283,7 @@ public:
   Query::PlanningContext* createPlanningContext(IndexReader& view);
   size_t scopedViewCountForTests() const noexcept { return scopedStates ? scopedStates->size() : 0; }
 
-  ExecutionProfileOpState* addExecutionProfileOp(std::string_view name) {
-    if (!proto.profile) return nullptr;
-    auto state = std::make_unique<ExecutionProfileOpState>(name);
-    auto* result = state.get();
-    std::lock_guard<std::mutex> lock(executionProfileMutex);
-    executionProfileOps.push_back(std::move(state));
-    return result;
-  }
-
-  ExecutionProfileRun* addExecutionProfileRun(ExecutionProfileOpState* opState) {
-    if (opState == nullptr) return nullptr;
-    auto run = std::make_unique<ExecutionProfileRun>(reader->segments().size());
-    auto* result = run.get();
-    std::lock_guard<std::mutex> lock(opState->mutex);
-    opState->runs.push_back(std::move(run));
-    return result;
-  }
-
-  ExecutionProfileRun* addQueryProfile(std::string_view name) override {
-    return addExecutionProfileRun(addExecutionProfileOp(name));
-  }
-
   void fillExecutionProfile(SearchResponse& response);
-  void warnOnce(std::string_view code, std::string_view message) override;
 
   /// Flow-control advice returned by reply().  The response is always accepted
   /// (or dropped, for CANCEL); the status only tells a streaming producer what
@@ -361,14 +333,14 @@ public:
 
   // --- Streaming-emit completion protocol -----------------------------------
   //
-  // A paused emitter outlives submitBody(): its op task returns after parking,
-  // the task group drains, and submitBody reaches its final-response send while
-  // batches remain unproduced.  The final response therefore goes out when BOTH
-  // the request body has finished (bodyDone) AND every registered emit stream
-  // has ended - whichever happens last sends it.
+  // A paused emitter outlives the request body: its op task returns after
+  // parking, the task group drains, and the body ends while batches remain
+  // unproduced.  The final response therefore goes out when BOTH the body has
+  // ended (bodyDone) AND every registered emit stream has ended - whichever
+  // happens last finishes the request.
 
   // Keeps the calculator tree (collector output, getTarget chain) alive for
-  // paused emitters; submitBody moves the root calculator here and done()
+  // paused emitters; the body moves the root calculator here and done()
   // releases it before the arena.  Type-erased so this header does not depend
   // on SearchOp.h; the shared_ptr's deleter runs ~Calculator (virtual).
   std::shared_ptr<void> rootCalc;
@@ -383,22 +355,71 @@ public:
   /// The emitter produced its final batch (or was cancelled).  May send the
   /// final response, which may delete *this* - callers must not touch the
   /// request afterwards.
-  void streamEnded() { maybeSendFinal(true); }
+  void streamEnded();
 
-  /// Called by submitBody in place of directly replying with lastResponse.
-  /// May send the final response, which may delete *this* - callers must not
-  /// touch the request afterwards.
-  void bodyDone() { maybeSendFinal(false); }
+  /// The body has ended and left its results in lastResponse.  True when the
+  /// caller runs the next round.  Otherwise this may have sent the final
+  /// response, which may delete *this* - callers must not touch the request
+  /// afterwards.
+  bool bodyDone();
+
+  /// Ends a request that has no body running, with this error unless it has
+  /// one already.
+  void fail(const ErrorInfo& info) {
+    setError(info);
+    [[maybe_unused]] bool again = bodyDone();
+    assert(!again);
+  }
+
+  // --- Rounds ---------------------------------------------------------------
+  //
+  // A list whose query has a further step, and that found too few documents
+  // for this one, leaves its results out and asks to run again.  When nothing
+  // of the request runs any more, such lists run in a further round: a body of
+  // their own that leaves the other results as they are.
+  void runAgain(ListStep& list) {
+    std::lock_guard<std::mutex> lock(mutex);
+    list.step++;
+    repeats.push_back(&list);
+  }
 
 private:
+  // What the body of a round plans. Each round starts with a new one.
+  struct Round {
+    // The lists of a later round; none in the first.
+    std::vector<ListStep*> lists;
+    // The parser appends in execution construction order, including bindings.
+    boost::container::small_vector<MaterializationStep, 1> materializationSteps;
+    // The first unfinished step, including a failed step.
+    size_t materializationCursor = 0;
+    // Published after logical construction and kept through failure cleanup.
+    RootOp* logicalRoot = nullptr;
+    // INACTIVE permits standalone query planning before any op tree is parsed.
+    Stage stage = Stage::INACTIVE;
+    TermReadBatch termReadBatch;
+  };
+  Round round;
+
   // guarded by mutex:
   int activeStreams = 0;
-  bool finalReady = false;
+  bool bodyEnded = false;
   bool finalSent = false;
+  // The lists of the next round. A failed request has no next round.
+  std::vector<ListStep*> repeats;
 
-  void maybeSendFinal(bool endingStream);
+  // What follows when the body or a stream has ended. Decided under mutex, and
+  // whoever gets another answer than WAIT is alone with the request.
+  enum class Next { WAIT, ROUND, FINISH };
+  Next partEnded(bool stream);
+  // Starts the round of the lists in `repeats`, without their last results.
+  void beginRound();
+  // Fills in the profile and the warnings.
+  void completeFinalResponse() noexcept;
   // Completes the final response, with what the request did.
   void prepareReply();
+  // Sends the final response, or ends the request without one; that may
+  // delete *this*.
+  void finish();
 };
 
 // A response object that can be used to send back results to the client.
@@ -453,20 +474,36 @@ inline void SearchRequest::fillExecutionProfile(SearchResponse& response) {
   profile.pinned_bytes = readPinnedBytes();
   profile.pinned_peak_bytes = readPinnedPeak();
   profile.pin_protection = readScope.protection();
-  auto* outOps = build::allocArray(profile.ops, executionProfileOps.size(), response.mr);
-  for (std::size_t opIndex = 0; opIndex < executionProfileOps.size(); opIndex++) {
-    auto& state = *executionProfileOps[opIndex];
+  struct Op {
+    std::string_view name;
+    std::vector<const ExecutionProfileRun*> runs = {};
+    void add(const std::vector<std::unique_ptr<ExecutionProfileRun>>& of) {
+      for (const auto& run : of) runs.push_back(run.get());
+    }
+  };
+  std::vector<Op> ops;
+  Op pruning{"pruning"};  // One op for the request.
+  for (auto* record : records) {
+    for (const auto& op : record->profileOps) {
+      std::lock_guard<std::mutex> lock(op->mutex);
+      ops.emplace_back(op->name).add(op->runs);
+    }
+    pruning.add(record->pruned);
+  }
+  if (!pruning.runs.empty()) ops.push_back(std::move(pruning));
+  auto* outOps = build::allocArray(profile.ops, ops.size(), response.mr);
+  for (std::size_t opIndex = 0; opIndex < ops.size(); opIndex++) {
+    const auto& op = ops[opIndex];
     auto& outOp = outOps[opIndex];
-    outOp.name = state.name;
+    outOp.name = op.name;
 
-    std::lock_guard<std::mutex> lock(state.mutex);
     std::size_t numPieces = 0;
-    for (const auto& run : state.runs) {
+    for (const auto* run : op.runs) {
       for (const auto& piece : run->pieces) numPieces += piece.complete;
     }
     auto* outPieces = build::allocArray(outOp.pieces, numPieces, response.mr);
     std::size_t pieceIndex = 0;
-    for (const auto& run : state.runs) {
+    for (const auto* run : op.runs) {
       for (const auto& piece : run->pieces) {
         if (!piece.complete) continue;
         outPieces[pieceIndex] = piece.wire;

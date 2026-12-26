@@ -228,6 +228,7 @@ struct OpParseContext {
 
 struct SearchParserImpl {
   SearchRequest& req;
+  const std::span<ListStep* const> repeats;  // The lists of a later round; none in the first.
   ParseView parseView;
   OpParseContext options;
   TopDocsReq* firstQuery = nullptr;
@@ -279,7 +280,7 @@ struct SearchParserImpl {
   using OpsMap = decltype(ReqProto::ops);
 
   void warnOnce(std::string_view code, const std::string& message) {
-    req.warnOnce(code, message);
+    req.record->warnOnce(code, message);
   }
 
   static std::optional<CalendarUnit> calendarUnit(
@@ -330,11 +331,10 @@ public:
 
   const std::shared_ptr<IndexReader>& view() const { return parseView.reader(); }
 
-  explicit SearchParserImpl(SearchRequest& req)
-    : req(req), parseView(*req.schema, req.resolvedFields, &req.reader, &req), maxOpDepth(req.searchConfig.max_op_depth) {
+  SearchParserImpl(SearchRequest& req, std::span<ListStep* const> repeats)
+    : req(req), repeats(repeats), parseView(*req.schema, req.resolvedFields, &req.reader, &req), maxOpDepth(req.searchConfig.max_op_depth) {
   }
 
-  // Every planning context of the request draws on one multi-term budget.
   Query::PlanningContext* createPlanningContext(std::string_view opName) {
     auto* planning = req.createPlanningContext(*view());
     planning->opName = opName;
@@ -457,7 +457,7 @@ public:
 
   ParseContext createParseContext(std::string_view name) {
     ParseContext parseContext{req.requestPool, *req.schema, req.arena,
-        coerceContext(*req.timeZone), name, &req.warnings, &parseView, &req.engine.getNode()};
+        coerceContext(*req.timeZone), name, &req.record->warnings, &parseView, &req.engine.getNode()};
     parseContext.minLiteralPrefix = req.searchConfig.multiterm_min_prefix_length;
     parseContext.collapse = enclosingCollapse;
     parseContext.names = names;
@@ -470,25 +470,49 @@ public:
   }
 
   RootOp* parse() {
+    // A later round plans the domains of its lists once more. The request has
+    // their charge and their report from the first, so these go into a record
+    // that nobody reads. What this work examines is counted nowhere: in each
+    // round at most what one request may.
+    if (!repeats.empty()) req.record = luxir::arenaCreate<OpRecord>(req.arena, req, std::string_view{}, nullptr);
+    auto parsed = scope_guard([&]() noexcept { req.record = req.records.front(); });
     req.flags = RequestFlags::resolve(0, req.proto.flags, req.proto.flags_set);
     options.flags = req.flags;
     RootOp& rootOp = *luxir::arenaCreate<RootOp>(req.arena, req);
     rootOp.parent = nullptr;
     rootOp.flags = options.flags;
 
+    OpsMap ops = req.proto.ops;
+    if (!repeats.empty()) {
+      auto again = req.requestPool.make_span<OpsMap::value_type>(repeats.size());
+      size_t n = 0;
+      for (const auto& entry : lastWins(ops)) {
+        if (stepsOf(entry.first)) again[n++] = {entry.first, *entry.second};
+      }
+      assert(n == again.size());
+      ops = OpsMap(again);
+    }
     auto parseContext = createParseContext("root");
-    ParsedDomains domains = parseChildDomains(req.proto.ops, parseContext);
+    ParsedDomains domains = parseChildDomains(ops, parseContext);
     if (!domains.empty()) {
       rootOp.planning = createPlanningContext("root");
       validateDomainQueries(domains, *rootOp.planning);
       rootOp.domainVariants.begin(0);
       addDomainVariants(
-          req.proto.ops, {}, domains, rootOp.planning,
+          ops, {}, domains, rootOp.planning,
           rootOp.domainVariants);
       req.addMaterializationStep(rootOp);
     }
-    addSubs(rootOp, req.proto.ops, 0, OpsPlacement::REQUEST_ROOT);
+    addSubs(rootOp, ops, 0, OpsPlacement::REQUEST_ROOT);
     return &rootOp;
+  }
+
+  // The steps of a list at the root of the request; null for an operation that
+  // is not in this round.
+  ListStep* stepsOf(std::string_view name) {
+    if (repeats.empty()) return req.requestPool.make<ListStep>(name);
+    auto found = std::ranges::find(repeats, name, &ListStep::name);
+    return found == repeats.end() ? nullptr : *found;
   }
 
   // Op names appear in path-based addressing and URL overlays, so they are
@@ -645,6 +669,7 @@ public:
               || name == "singleton" || name == "missing")) {
         throw RequestError("reserved bucket/group op name: " + std::string(name));
       }
+      if (placement == OpsPlacement::REQUEST_ROOT) req.record = &req.openRecord(name);
       SearchOp* sub;
       auto* nextList = entersList ? currentList : owningList;
       if (nextList && nextList->empty()) nextList = nullptr;
@@ -782,7 +807,8 @@ public:
         // An explicit domain supplies external eligibility, as for nested lists.
         auto topDocsPlacement = depth == 1 && !searchOp.domain
             ? TopDocsPlacement::ROOT_OP : TopDocsPlacement::NESTED_OP;
-        auto* qr = parseTopDocs(name, topDocs, topDocsPlacement);
+        auto* qr = parseTopDocs(name, topDocs, topDocsPlacement, nullptr,
+            depth == 1 ? stepsOf(name) : nullptr);
         parseRowOps(*qr, topDocs.row_ops, topDocs.fields, *listNames.at(&topDocs), depth);
         if (topDocs.collapse) {
           addSubs(*qr, topDocs.ops, depth, OpsPlacement::TOP_DOCS);
@@ -1058,7 +1084,7 @@ public:
                                      context, termFilter.partition, termFilter.num_partitions));
     }
     QueryBuilder builder(req.requestPool, *req.schema, coerceContext(*req.timeZone),
-                         facetName, &req.warnings, &parseView.fields);
+                         facetName, &req.record->warnings, &parseView.fields);
     FacetTermFilterSpec spec;
     // Errors name the term_filter field they came from.
     auto within = [&](std::string_view name, auto&& build) {
@@ -1073,7 +1099,7 @@ public:
     auto compile = [&](std::string_view pattern, bool positive) {
       TermPattern compiled = builder.compileRegexPattern(target, pattern);
       if (compiled.fittedPolicy && !(positive && compiled.fittedPrefix)) {
-        warnIfFittedTermsReachable(*view(), &req.warnings, req.requestPool,
+        warnIfFittedTermsReachable(*view(), &req.record->warnings, req.requestPool,
             target.physicalName, *compiled.fittedPolicy, [&] {
               return compiled.dfa.maxAcceptedLength() >= (int32_t)PackedTerm::MIN_FITTED_LEN;
             });
@@ -1285,7 +1311,7 @@ public:
       }
       after.emplace(sources.size());
       QueryBuilder builder(req.requestPool, *req.schema, coerceContext(*req.timeZone),
-                           facetName, &req.warnings, &parseView.fields);
+                           facetName, &req.record->warnings, &parseView.fields);
       for (size_t i = 0; i < sources.size(); i++) {
         if (coerce::isNull(components[i])) continue;
         auto& bound = (*after)[i];
@@ -1343,7 +1369,7 @@ public:
     // One scalar or a list of values, coerced as the field's query values.
     auto canonicalValues = [&](const ValueSequence& values) {
       QueryBuilder builder(req.requestPool, *req.schema, coerceContext(*req.timeZone),
-                           facetName, &req.warnings, &parseView.fields);
+                           facetName, &req.record->warnings, &parseView.fields);
       return builder.canonicalizeFieldValues(target, values, true);
     };
     // FieldFacet.after: the start-after key of a page in value order. A TEXT
@@ -1388,7 +1414,7 @@ public:
     if (preparedSelected == nullptr && !selectedValues.empty()) {
       CoerceContext selectionContext = coerceContext(*req.timeZone);
       QueryBuilder builder(req.requestPool, *req.schema,
-                           selectionContext, facetName, &req.warnings, &parseView.fields);
+                           selectionContext, facetName, &req.record->warnings, &parseView.fields);
       ownedSelected = builder.canonicalizeFieldValues(
           target, selectedValues, true);
       preparedSelected = &ownedSelected;
@@ -2270,7 +2296,7 @@ public:
         if (selected.empty()) continue;
 
         QueryBuilder builder(req.requestPool, *req.schema,
-                             parseContext.coerceContext, key, &req.warnings, &parseView.fields);
+                             parseContext.coerceContext, key, &req.record->warnings, &parseView.fields);
         CanonicalValueSet canonical = builder.canonicalizeFieldValues(
             parseView.fields.resolveLocal(fieldProto->field, OpClass::VALUE), selected, true);
         FacetReq* facet = createFieldFacetReq(
@@ -2556,9 +2582,11 @@ public:
   // Build a TopDocsReq from a TopDocs proto. Placement is semantic: ordinary
   // TopDocs can serve a canonical-root whole-reader fact, while a Fusion
   // source delivers candidates into a parent-owned domain.
+  // `list` has the step of the query to build; only a list at the root of the request has one.
   TopDocsReq* parseTopDocs(std::string_view name,
                            const luxir::api::TopDocs& topDocsReq,
-                           TopDocsPlacement placement, Query* selectedRows = nullptr) {
+                           TopDocsPlacement placement, Query* selectedRows = nullptr,
+                           ListStep* list = nullptr) {
     if (topDocsReq.highlight) {
       if (placement == TopDocsPlacement::FUSION_SOURCE) {
         throw RequestError("fusion sources cannot highlight; put highlight on fusion");
@@ -2581,15 +2609,17 @@ public:
             || ((options.flags & RequestFlags::ESTIMATE_COUNT) != 0
                 && (!topDocsReq.count_limit.has_value() || countLimit > 0)));
     if (countLimit == -2 || (estimateCount && countLimit == 0)) countLimit = 1;
+    bool reportCount = countLimit != 0;
     // Place the Query in the requestPool since it uses things like string_view that directly reference
     // the request.
+    CollapsePlan* groupKeys = nullptr;
     DiversifyPlan* diversify = nullptr;
     if (topDocsReq.diversify) {
       auto keys = diversifyKeySpec(topDocsReq);
-      auto* resolved = resolveCollapse(keys,
+      groupKeys = resolveCollapse(keys,
           placement != TopDocsPlacement::FUSION_SOURCE && countLimit != 0);
       diversify = luxir::arenaCreate<DiversifyPlan>(req.arena,
-          *resolved, (size_t)*topDocsReq.diversify->max_per_key, req.memoryTracker);
+          *groupKeys, (size_t)*topDocsReq.diversify->max_per_key, req.memoryTracker);
     }
     CollapsePlan* collapse = nullptr;
     if (topDocsReq.collapse) {
@@ -2601,7 +2631,7 @@ public:
                 " require source finalization");
         }
       }
-      collapse = resolveCollapse(*topDocsReq.collapse,
+      collapse = groupKeys = resolveCollapse(*topDocsReq.collapse,
           placement != TopDocsPlacement::FUSION_SOURCE && countLimit != 0);
       enclosingCollapse = collapse;
       // Facets under a collapsed list count groups unless they say otherwise.
@@ -2617,9 +2647,26 @@ public:
     // An absent query selects all documents: the domain is then whatever the
     // filters carve out (browse / filter-only search). Boolean normalization
     // eliminates the match-all when filters fold in beside it.
+    if (list) list->startParse();
+    StepSlot steps = list ? StepSlot{.list = list}
+        : StepSlot{.fixed = placement == TopDocsPlacement::FUSION_SOURCE
+              ? "the list is a source of a fusion" : "the list is not at the root of the request"};
+    auto& warnings = req.record->warnings;
+    size_t warned = warnings.size(), noted = req.resolvedFields ? req.resolvedFields->size() : 0;
     Query* query = topDocsReq.query.has_value()
-      ? parser.parse(*topDocsReq.query)
+      ? parser.parse(*topDocsReq.query, steps)
       : selectedRows ? selectedRows : req.requestPool.make<AllQuery>();
+    if (list && list->takers > 1) {
+      // Which of them would have to find more is not known, so each gets its
+      // fixed form, which need not be its step 0. Names, warnings and notes are
+      // all that a parse leaves behind; weights charge the budget.
+      assert(list->step == 0);
+      list->startParse();
+      names->clear();
+      warnings.resize(warned);
+      if (req.resolvedFields) req.resolvedFields->resize(noted);
+      query = parser.parse(*topDocsReq.query, {.fixed = "the list requires more than one query with steps"});
+    }
     Query* resultQuery = topDocsReq.query || selectedRows ? query : nullptr;
     // A minimum score turns the query's score into part of its membership,
     // so the cut-off wraps the query before filters fold in beside it: every
@@ -2644,9 +2691,21 @@ public:
     int64_t limit = specifiedLimit < 0 ? maxDoc : std::min(specifiedLimit, maxDoc);
     // Keep limit as the page size for request-shape decisions. Fusion source
     // offsets are response-shape fields and do not enlarge candidate pools.
-    int64_t topCount = limit;
+    int64_t pageEnd = limit;
     if (limit > 0 && placement != TopDocsPlacement::FUSION_SOURCE) {
-      topCount = offset >= maxDoc ? maxDoc : offset + std::min(limit, maxDoc - offset);
+      pageEnd = offset >= maxDoc ? maxDoc : offset + std::min(limit, maxDoc - offset);
+    }
+    // Whether the next step runs must be known exactly on every route. A heap
+    // skips nothing before it is full, so one that could hold enough results
+    // tells; without a page, a count does.
+    int64_t topCount = pageEnd;
+    if (list && list->enough > 0) {
+      if (limit > 0) {
+        topCount = std::max(pageEnd, std::min(list->enough, maxDoc));
+      } else if (countLimit == 0) {
+        countLimit = -1;
+        if (groupKeys) groupKeys->getNumber = true;
+      }
     }
 
     if (placement == TopDocsPlacement::FUSION_SOURCE) {
@@ -2811,7 +2870,8 @@ public:
     auto* qr = luxir::arenaCreate<TopDocsReq>(
         req.arena, req, view(), name, topDocsReq, *planningContext,
         query, resultQuery, filters, std::move(domainVariants), requirements,
-        topCount, std::move(parsedSorts), collapse, diversify, std::move(headSort),
+        topCount, pageEnd, reportCount, list,
+        std::move(parsedSorts), collapse, diversify, std::move(headSort),
         scoreProfile, (requestFlags & Query::NEED_SCORES) != 0,
         TopDocsReq::Preparation{
             .domainQuery = domainQuery,
@@ -2826,6 +2886,17 @@ public:
             .estimateCount = estimateCount,
         });
     req.addMaterializationStep(*qr);
+    if (list && list->any()) {
+      qr->stepRun = list->record->addQueryProfile(name);
+      if (list->step == 0 && topCount > 0 && !collapse && !diversify) {
+        qr->stepDocs = req.requestPool.make_span<segdoc>((size_t)std::min(list->enough, maxDoc));
+      }
+      if (list->enough > 0 && req.resolvedFields) {
+        req.resolvedFields->push_back(std::format(
+            "op {}: step {} of the query; the next one runs for fewer than {} {}",
+            name, list->step, list->enough, collapse ? "groups" : "documents"));
+      }
+    }
     if (placement != TopDocsPlacement::FUSION_SOURCE) {
       if (!topDocsReq.decorate.empty()) {
         DecoratorContext::QuerySource source{qr->resultQuery, qr->planning};
@@ -3165,10 +3236,11 @@ ProtobufSearchParser::ProtobufSearchParser(SearchRequest& req) : req(req) {
 }
 
 RootOp* ProtobufSearchParser::parse() {
-  assert(req.stage == SearchRequest::Stage::INACTIVE);
-  req.stage = SearchRequest::Stage::LOGICAL;
-  req.logicalRoot = SearchParserImpl(req).parse();
-  return req.logicalRoot;
+  auto& round = req.round;
+  assert(round.stage == SearchRequest::Stage::INACTIVE);
+  round.stage = SearchRequest::Stage::LOGICAL;
+  round.logicalRoot = SearchParserImpl(req, round.lists).parse();
+  return round.logicalRoot;
 }
 
 } // luxir

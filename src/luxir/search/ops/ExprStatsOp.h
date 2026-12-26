@@ -138,7 +138,7 @@ class ExprStatsOp : public SearchOp {
   void warnFailure(BucketScalar result, uint64_t outputFlags) const {
     if (nativeOutput(outputFlags)) result = integerAggregateOutput(result);
     if (result.failure == AggregateFailure::NONE) return;
-    req.warnOnce("aggregate_eval_failed", fmt::format(
+    record.warnOnce("aggregate_eval_failed", fmt::format(
         "aggregate op '{}' emitted null: {}", name,
         aggregateFailureReason(result.failure)));
   }

@@ -2731,7 +2731,7 @@ TEST_F(AggregateExprTest, runtimeWarningsAreThreadSafeAndDeduplicated) {
   std::array<std::thread, 8> writers;
   for (std::thread& writer : writers) {
     writer = std::thread([&] {
-      req->warnOnce("aggregate_eval_failed", message);
+      req->record->warnOnce("aggregate_eval_failed", message);
     });
   }
   for (std::thread& writer : writers) writer.join();

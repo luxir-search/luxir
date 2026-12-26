@@ -1918,7 +1918,7 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
 // Emission is resumable: each non-final batch goes out via req.reply(), and a
 // PAUSE status (connection over its buffer high-water mark) parks the emitter
 // until the transport drains it (SearchRequest::resumeWhenDrained).  The
-// emitter can therefore outlive submitBody(): it is allocated in the request
+// emitter can therefore outlive the request body: it is allocated in the request
 // arena, and everything its callbacks reference is pinned by req.rootCalc
 // (calculator tree: collector output, getTarget chain) or owned by the
 // callbacks themselves.  That pin covers STREAM emitters only; a
@@ -1993,7 +1993,7 @@ void DocEmitterImpl<GetDocList, GetDoc, GetScore>::produce() {
   // thread with no catch frame, and even on the synchronous first call an
   // escaping exception would leave the stream registered and the final
   // response unsendable.  Record the error on the final response instead
-  // (mirrors submitBody's catch) and end the stream normally.
+  // (as the request body does) and end the stream normally.
   try {
     while (auto* response = produceBatch()) {
       auto status = req.reply(*response);
@@ -2002,7 +2002,9 @@ void DocEmitterImpl<GetDocList, GetDoc, GetScore>::produce() {
         req.resumeWhenDrained([this] { produce(); });
         return;  // An inline resume may have ended the stream and deleted the request.
       }
-      if (status == SearchRequest::ReplyStatus::CANCEL) break;
+      if (status == SearchRequest::ReplyStatus::CANCEL) {
+        throw RequestInterrupted(RequestControl::StopReason::EXTERNAL_STOP);
+      }
     }
   } catch (const RequestInterrupted& stop) {
     req.control.taskFailed(stop);

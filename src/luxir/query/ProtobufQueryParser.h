@@ -8,6 +8,7 @@
 #include <string_view>
 
 #include "luxir/api/luxir_types.hpp"
+#include "luxir/query/ListStep.h"
 
 // Lowers a request-side api::Query tree into the engine's Query tree.
 //
@@ -73,19 +74,19 @@ class ProtobufQueryParser {
   Query* parseGeoPolygon(const luxir::api::GeoPolygonQuery& geoPolygonQuery, const ResolvedFieldHandle& target);
   Query* parseFuzzy(const luxir::api::FuzzyQuery& fuzzyQuery, const ResolvedFieldHandle& target);
   Query* parseKnn(const luxir::api::KnnQuery& knnQuery, const ResolvedFieldHandle& target);
-  std::span<Query*> parseQueryList(std::span<const luxir::api::Query> queries);
-  Query* parseBoolean(const luxir::api::BooleanQuery& booleanQuery);
+  std::span<Query*> parseQueryList(std::span<const luxir::api::Query> queries, StepSlot steps = {});
+  Query* parseBoolean(const luxir::api::BooleanQuery& booleanQuery, StepSlot steps);
   Query* parseSimpleQuery(const luxir::api::SimpleQuery& sq, const luxir::api::Query& node);
-  Query* parseExpr(const luxir::api::ExprQuery& exprQuery, const luxir::api::Query& node);
-  Query* parseConstantScore(const luxir::api::ConstantScoreQuery& constantScoreQuery);
+  Query* parseExpr(const luxir::api::ExprQuery& exprQuery, const luxir::api::Query& node, StepSlot steps);
+  Query* parseConstantScore(const luxir::api::ConstantScoreQuery& constantScoreQuery, StepSlot steps);
   Query* parseToParent(const luxir::api::ToParentQuery& query);
-  Query* parseBoost(const luxir::api::BoostQuery& boostQuery);
-  Query* parseRescore(const luxir::api::RescoreQuery& rescoreQuery);
+  Query* parseBoost(const luxir::api::BoostQuery& boostQuery, StepSlot steps);
+  Query* parseRescore(const luxir::api::RescoreQuery& rescoreQuery, StepSlot steps);
   Query* parseMultiMatch(const luxir::api::MultiMatchQuery& query);
   Query* parseDisMax(const luxir::api::DisMaxQuery& query);
   Query* parseSparse(const luxir::api::SparseQuery& query, const ResolvedFieldHandle& target);
   Query* parseRankFeature(const luxir::api::RankFeatureQuery& query, const ResolvedFieldHandle& target);
-  Query* parsePlugin(const luxir::api::PluginQuery& query);
+  Query* parsePlugin(const luxir::api::PluginQuery& query, StepSlot steps);
 
   template <class Lower> Query* inPath(std::string_view path, RowReduction reduction, Lower&& lower);
   template <class Leaf, class Lower> Query* parseLeaf(const Leaf& leaf, Lower&& lower);
@@ -105,7 +106,7 @@ public:
   // the coercion contract instead (QueryBuilder's Val overloads).
   static std::string_view getString(const luxir::api::Val& val);
 
-  Query* parse(const luxir::api::Query& pquery);
+  Query* parse(const luxir::api::Query& pquery, StepSlot steps = {});
 };
 
 } // luxir

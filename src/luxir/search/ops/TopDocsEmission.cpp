@@ -15,8 +15,8 @@ void emitPage(const CollapsedPageSettings& settings,
   auto getDocList = [&calc](SearchResponse* resp) -> api::DocList& {
     return *calc.slotArm<api::DocList>(resp);
   };
-  DocEmission emission = calc.underBucketSlot() ? DocEmission::FINAL_RESPONSE : DocEmission::STREAM;
-  auto scoreDocs = collector.sort();
+  DocEmission emission = calc.onlyInFinalResponse() ? DocEmission::FINAL_RESPONSE : DocEmission::STREAM;
+  auto scoreDocs = pageRows(collector.sort(), settings.pageEnd);
   constexpr bool metricOrder = requires { collector.key((size_t)0); };
   auto keyAt = [&](size_t slot) -> const CollapseKey& {
     if constexpr (metricOrder) return collector.key(slot);
@@ -199,7 +199,7 @@ void emitPage(const CollapsedPageSettings& settings,
   auto metadata = [&collector, scoreDocs, page, offset, &qr, settings,
                    groupResults = settings.pageGroups, keyAt](
       luxir::api::DocList& list, int64_t begin, int64_t end, std::pmr::memory_resource& mr) {
-    if (settings.collapse.getNumber) list.found_docs = collector.totalHits();
+    if (settings.emitCount) list.found_docs = collector.totalHits();
     auto* groupTable = build::allocMessage<luxir::api::GroupTable>(mr);
     list.groups = groupTable;
     auto& table = *groupTable;
@@ -261,7 +261,7 @@ void emitPage(const CollapsedPageSettings& settings,
 CollapsedPageSettings pageSettings(TopDocsReq& op, TopDocsReq::CalcBase& calc) {
   return {op, *op.collapse, *op.topDocsProto.collapse, op.sortPlan,
       op.headSort, op.groupOps, op.topDocsProto.fields, op.topDocsProto.batch_size,
-      op.topDocsProto.offset, op.requirements.needsCount(), op.topDocsProto.get_scores,
+      op.topDocsProto.offset, op.pageEnd, op.reportCount, op.topDocsProto.get_scores,
       op.topDocsProto.document_format,
       calc.memberReplay ? (calc.preparedWeight
           ? static_cast<Query::SegmentSource*>(calc.preparedWeight.get()) : op.weight) : nullptr,
@@ -285,7 +285,7 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
       docListProto.offset = qr.topDocsProto.offset;
       // found is opt-in (see emitDocsResponse): only populate it when the
       // count was requested, so an empty index matches the non-empty contract.
-      if (qr.requirements.needsCount()) {
+      if (qr.reportCount) {
         docListProto.found = 0;
         if (qr.collapse != nullptr) docListProto.found_docs = 0;
         if (qr.diversify != nullptr) docListProto.found_groups = 0;
@@ -298,7 +298,7 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
     auto getDocList = [&calc](SearchResponse* resp) -> luxir::api::DocList& {
       return *calc.slotArm<luxir::api::DocList>(resp);
     };
-    DocEmission emission = calc.underBucketSlot()
+    DocEmission emission = calc.onlyInFinalResponse()
         ? DocEmission::FINAL_RESPONSE : DocEmission::STREAM;
     auto extra = qr.rowColumns();
 
@@ -311,7 +311,7 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
       else emitPage(settings, calc, *mergeableCollector->groupScoreCollector);
     } else if (mergeableCollector->useFieldSort) {
       auto& collector = *mergeableCollector->fieldCollector;
-      auto sortDocs = collector.sort();
+      auto sortDocs = pageRows(collector.sort(), qr.pageEnd);
       emitDocsResponse(qr.req, *qr.view, qr.flags, getDocList,
         (int64_t)sortDocs.size(),
         [sortDocs](int64_t i) { return sortDocs[i].doc; },
@@ -320,13 +320,13 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
         qr.topDocsProto.fields,
         qr.topDocsProto.batch_size,
         qr.topDocsProto.offset,
-        qr.requirements.needsCount(),
+        qr.reportCount,
         qr.topDocsProto.get_scores,
         qr.topDocsProto.document_format,
         emission, {}, false, false, extra, qr.decorators, &qr.sortPlan);
     } else {
       auto& collector = *mergeableCollector->scoreCollector;
-      auto scoreDocs = collector.sort();
+      auto scoreDocs = pageRows(collector.sort(), qr.pageEnd);
       if (SkipStats::enabled) Signal::emit("topDocsSorted", &scoreDocs);
       // Opening the threshold alone does not invalidate an exhaustive count.
       int64_t found = collector.totalHits();
@@ -349,7 +349,7 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
         qr.topDocsProto.fields,
         qr.topDocsProto.batch_size,
         qr.topDocsProto.offset,
-        qr.requirements.needsCount(),
+        qr.reportCount,
         qr.topDocsProto.get_scores,
         qr.topDocsProto.document_format,
         emission, {}, foundGte, foundEstimated, extra, qr.decorators, &qr.sortPlan);
@@ -362,7 +362,54 @@ void TopDocsReq::fillMetricGroupResponse(CalcBase& calc) {
   else {
     auto& list = *calc.slotArm<api::DocList>(nullptr);
     list.offset = topDocsProto.offset;
-    if (requirements.needsCount()) { list.found = 0; list.found_docs = 0; }
+    if (reportCount) { list.found = 0; list.found_docs = 0; }
   }
+}
+
+bool TopDocsReq::fewerThan(CalcBase& calc, int64_t n) const {
+  if (calc.metricGroups) {
+    auto* groups = calc.metricGroups->merger.getData();
+    return groups && groups->totalGroups() < n;
+  }
+  auto* data = calc.collectorMerger.getData();
+  auto few = [&](auto& collector) {
+    // What a collector skips, uncounted, has a full heap ahead of it.
+    if (topCount > 0) return (int64_t)collector.size() < n;
+    if constexpr (requires { collector.groups->totalGroups(); }) {
+      if (collapse) return collector.groups->totalGroups() < n;
+    }
+    return collector.totalHits() < n;
+  };
+  if (!data) return false;  // An empty index; no step finds more.
+  if (diversify) return data->useFieldSort ? few(*data->diverseFieldCollector) : few(*data->diverseScoreCollector);
+  if (collapse) return data->useFieldSort ? few(*data->groupFieldCollector) : few(*data->groupScoreCollector);
+  return data->useFieldSort ? few(*data->fieldCollector) : few(*data->scoreCollector);
+}
+
+bool TopDocsReq::endStep(CalcBase& calc) {
+  bool few = step->enough > 0 && fewerThan(calc, step->enough);
+  if (stepRun && !stepRun->pieces.empty()) {
+    auto& piece = stepRun->pieces.front();
+    piece.wire.kind = "step";
+    piece.details.push_back(few ? std::format("step {}: fewer than {} {}", step->step, step->enough,
+                                              collapse ? "groups" : "documents")
+                                : std::format("step {}", step->step));
+    piece.complete = true;
+  }
+  if (!few) return false;
+  if (!stepDocs.empty()) {
+    // They are all among the rows, which would have had place for more.
+    auto keep = [&](auto& collector) {
+      auto docs = stepDocs.first((size_t)collector.size());
+      std::ranges::transform(collector.scoreDocs(), docs.begin(), [](const auto& row) { return row.doc; });
+      std::ranges::sort(docs);
+      step->first = docs;
+    };
+    auto* data = calc.collectorMerger.getData();
+    if (data->useFieldSort) keep(*data->fieldCollector);
+    else keep(*data->scoreCollector);
+  }
+  req.runAgain(*step);
+  return true;
 }
 }  // namespace luxir

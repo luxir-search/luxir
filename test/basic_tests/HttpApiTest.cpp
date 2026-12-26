@@ -4339,6 +4339,14 @@ TEST_F(HttpApiTest, docsFormatWarningsForceHeader) {
   EXPECT_NE(std::string::npos, lines[0].find(R"({"_header_":{"warnings":)")) << res.body();
   EXPECT_NE(std::string::npos, lines[0].find("phrase_slop_inapplicable")) << res.body();
   EXPECT_EQ(R"({"id":"w1"})", lines[1]);
+
+  // Each operation has its own on its first header, whichever comes first.
+  res = httpRequest(port(), http::verb::post, "/collections/http_docs_warn/_search?format=docs",
+      R"({"ops":{"a":{"top_docs":{"query":"tag_s:v"}},"b":{"top_docs":{"query":{"simple_query":{"q":"\"v\"~2","fields":["tag_s"]}}}}}})");
+  ASSERT_EQ(200, res.result_int()) << res.body();
+  lines = splitLines(res.body());
+  EXPECT_EQ(1, std::ranges::count(lines, std::string(R"({"_header_":{"op":"a"}})"))) << res.body();
+  EXPECT_EQ(1, std::ranges::count_if(lines, [](const auto& line) { return line.starts_with(R"({"_header_":{"op":"b","warnings":)"); })) << res.body();
 }
 
 // Zero matches: pure mode returns an empty 200 body; with count_limit the body

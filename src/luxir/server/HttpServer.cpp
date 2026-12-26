@@ -5215,7 +5215,7 @@ SearchRequest::ReplyStatus HttpSearchRequest::replyDocs(SearchResponse& response
       std::vector<std::string> outLines;
       for (auto& run : runs) {
         std::string marker;
-        if (!frameDocRun(run, docsState, warnings, marker, jsonOptions)) continue;
+        if (!frameDocRun(run, docsState, warnings(run.op), marker, jsonOptions)) continue;
         if (!marker.empty()) outLines.push_back(std::move(marker));
         if (!run.body.empty()) outLines.push_back(std::move(run.body));
       }

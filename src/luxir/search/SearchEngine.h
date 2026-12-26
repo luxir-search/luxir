@@ -20,7 +20,14 @@ class SearchEngine {
   // Query memory of every running request, against the node-wide ceiling.
   NodeRequestMemory requestMemory;
 
-  void submitBody(SearchRequest& req);
+  // Prepares and executes one round of the request, up to the end of its last
+  // task. Each round counts as a search execution.
+  void runBody(SearchRequest& req);
+  // Runs rounds until the request ends or waits for a stream.
+  void runRounds(SearchRequest& req);
+  // Continues the request after its last stream, on an arena worker.
+  void enqueueRounds(SearchRequest& req);
+  friend class SearchRequest;
   // Runs submit() on an arena worker, isolating its waits.
   void enqueueSubmit(SearchRequest& req, int32_t maxParallel);
   RootOp* prepare(SearchRequest& req);

@@ -102,14 +102,16 @@ TopDocsReq::TopDocsReq(
     std::string_view name, const ReqTopDocs& topDocsProto,
     Query::PlanningContext& planning, Query* query, Query* resultQuery,
     std::span<ParsedFilter> filters, DomainVariantPlan&& domainVariants,
-    CollectionRequirements requirements, int64_t topCount, SortPlan&& sortPlan,
+    CollectionRequirements requirements, int64_t topCount, int64_t pageEnd,
+    bool reportCount, ListStep* step, SortPlan&& sortPlan,
     CollapsePlan* collapse, DiversifyPlan* diversify, std::optional<SortPlan>&& headSort,
     Query::ScoreProfile scoreProfile, bool requestNeedsScores,
     Preparation preparation)
   : SearchOp(req, view, name), preparation(preparation), topDocsProto(topDocsProto),
     planning(planning), query(query), resultQuery(resultQuery), filters(filters),
     domainVariants(std::move(domainVariants)), requirements(requirements),
-    topCount(topCount), sortPlan(std::move(sortPlan)), collapse(collapse),
+    topCount(topCount), pageEnd(pageEnd), reportCount(reportCount), step(step),
+    sortPlan(std::move(sortPlan)), collapse(collapse),
     diversify(diversify), headSort(std::move(headSort)), scoreProfile(scoreProfile),
     requestNeedsScores(requestNeedsScores) {}
 
@@ -346,8 +348,8 @@ void TopDocsReq::materialize() {
   auto* cache = selected.cache;
   auto* cacheFirstMembershipUse = selected.cacheFirstMembershipUse;
   auto residentExactDomainUses = selected.residentExactDomainUses;
-  if (cacheFirstMembershipUse) cacheFirstMembershipUse->replayAcceptedWarnings(req);
-  for (auto* use : residentExactDomainUses) use->replayAcceptedWarnings(req);
+  if (cacheFirstMembershipUse) cacheFirstMembershipUse->replayAcceptedWarnings(record);
+  for (auto* use : residentExactDomainUses) use->replayAcceptedWarnings(record);
   int32_t requestFlags = selected.requestFlags;
   int32_t mainWeightFlags = selected.mainWeightFlags;
   bool exactCountTopK = selected.exactCountTopK;
@@ -736,7 +738,7 @@ template <bool Structural>
 void TopDocsReq::CalcBase::prepareDomains(FanoutScope* tg) {
   auto& op = thisOp();
   auto baseDomains = std::span<DocSet* const>(inputDomainViews.data(), inputDomainViews.size());
-  Query::Weight::PrepareContext baseCtx{*op.view, baseDomains, tg, &op.req};
+  Query::Weight::PrepareContext baseCtx{*op.view, baseDomains, tg, &op.record};
   // The list's own query and filters keep named kNN selections; variants,
   // resets and facet domains below prepare again without.
   baseCtx.keepSelections = true;
@@ -779,7 +781,7 @@ void TopDocsReq::CalcBase::prepareDomains(FanoutScope* tg) {
       }
       Query::Weight::PrepareContext queryCtx{
           *op.view, std::span<DocSet* const>(effectiveDomainViews.data(), effectiveDomainViews.size()),
-          tg, &op.req};
+          tg, &op.record};
       queryCtx.keepSelections = true;
       if (op.wholeMembershipPlan.preparesMainWeight(*op.weight)) {
         preparedWeight = op.wholeMembershipPlan.prepareMainWeight(queryCtx);
@@ -803,7 +805,7 @@ void TopDocsReq::CalcBase::prepareDomains(FanoutScope* tg) {
       }
       Query::Weight::PrepareContext liveCtx{*op.view,
                                             std::span<DocSet* const>(liveDomains.data(), liveDomains.size()),
-                                            tg, &op.req};
+                                            tg, &op.record};
       if (op.domainVariants.needsResetParentFilters()) {
         preparedResetFilterSources = QueryPrep::prepareFilterSources(op.filterWeights, op.filterUses, liveCtx);
         if constexpr (Structural)
@@ -830,7 +832,7 @@ void TopDocsReq::CalcBase::prepareDomains(FanoutScope* tg) {
 
   Query::Weight::PrepareContext queryCtx{
       *op.view, std::span<DocSet* const>(effectiveDomainViews.data(), effectiveDomainViews.size()),
-      tg, &op.req};
+      tg, &op.record};
   queryCtx.keepSelections = true;
   if (op.weight != nullptr && op.wholeMembershipPlan.preparesMainWeight(*op.weight)) {
     preparedWeight = op.wholeMembershipPlan.prepareMainWeight(queryCtx);
@@ -931,7 +933,7 @@ void TopDocsReq::CalcBase::prepareMainVariants(FanoutScope* tg) {
       }
       Query::Weight::PrepareContext context{*op.view,
                                             std::span<DocSet* const>(domainViews.data(), domainViews.size()),
-                                            tg, &op.req};
+                                            tg, &op.record};
       ownedWeight = op.weight->prepare(context);
       variantWeight = ownedWeight.get();
     }
@@ -975,7 +977,7 @@ void TopDocsReq::CalcBase::prepareDomainQueryVariants(std::span<DocSet* const> l
   auto segments = op.view->segments();
   std::vector<DocSet*> readerLive;
   for (auto& segment : segments) readerLive.push_back(segment.liveDocSet());
-  Query::Weight::PrepareContext liveContext{*op.view, readerLive, tg, &op.req};
+  Query::Weight::PrepareContext liveContext{*op.view, readerLive, tg, &op.record};
   preparedDomainSources = op.domainVariants.preparePredicates(liveContext);
   std::vector<size_t> resetExtraSources;
   for (size_t source = 0; source < sourceCount; source++) {
@@ -1051,7 +1053,7 @@ void TopDocsReq::CalcBase::prepareDomainQueryVariants(std::span<DocSet* const> l
     return reserveVariantPreparation<Structural>(segment.maxDoc(),
         "top_docs '" + std::string(op.name) + "' domain source segment " + std::to_string(segment.ord));
   };
-  DomainVariantPlan::ScopedSources scoped(op.domainVariants, *op.view, tg, &op.req, op.req.memoryTracker,
+  DomainVariantPlan::ScopedSources scoped(op.domainVariants, *op.view, tg, &op.record, op.req.memoryTracker,
                                         reserve, Structural);
   for (size_t variant = 1; variant < variantCount; variant++) {
     if (!consumingExtras[variant]) continue;

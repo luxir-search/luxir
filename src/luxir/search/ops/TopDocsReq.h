@@ -14,6 +14,7 @@
 #include "luxir/util/Signal.h"
 #include "FacetExecution.h"
 #include "MetricGroup.h"
+#include "luxir/query/ListStep.h"
 #include "luxir/query/Query.h"
 #include "luxir/query/QueryShape.h"
 #include "luxir/search/SearchOverrides.h"
@@ -148,7 +149,12 @@ public:
   // Logical variant routes with their weights and uses filled in at materialization.
   DomainVariantPlan domainVariants;
   CollectionRequirements requirements;
-  int64_t topCount; // Collection depth (offset + page size, capped by maxDoc).
+  int64_t topCount; // Collection depth: the page end, or enough results for the step.
+  int64_t pageEnd;  // offset + page size, capped by maxDoc.
+  bool reportCount; // The response has the count; otherwise a needed one only decides on the step.
+  ListStep* step;   // Only for a list at the root of the request.
+  ExecutionProfileRun* stepRun = nullptr;
+  std::span<segdoc> stepDocs = {};  // Room for ListStep::first, if the list can tell.
   SortPlan sortPlan;
   CollapsePlan* collapse;
   DiversifyPlan* diversify;
@@ -207,8 +213,8 @@ public:
              std::string_view name, const ReqTopDocs& topDocsProto,
              Query::PlanningContext& planning, Query* query, Query* resultQuery,
              std::span<ParsedFilter> filters, DomainVariantPlan&& domainVariants,
-             CollectionRequirements requirements, int64_t topCount,
-             SortPlan&& sortPlan, CollapsePlan* collapse, DiversifyPlan* diversify,
+             CollectionRequirements requirements, int64_t topCount, int64_t pageEnd,
+             bool reportCount, ListStep* step, SortPlan&& sortPlan, CollapsePlan* collapse, DiversifyPlan* diversify,
              std::optional<SortPlan>&& headSort, Query::ScoreProfile scoreProfile,
              bool requestNeedsScores, Preparation preparation);
 
@@ -620,7 +626,7 @@ public:
   }
   bool enrichGroups() const {
     return collapse != nullptr && (topDocsProto.collapse->get_count || headSort.has_value() || !groupOps.empty())
-        && topCount > topDocsProto.offset;
+        && pageEnd > topDocsProto.offset;
   }
   void releaseSegmentState(IndexReader::Segment& segment) noexcept override {
     if (segmentStateRetained(segment)) return;
@@ -2072,7 +2078,7 @@ public:
       if (!output.empty()) output[ord] = domain;
       if (memberReplay) memberReplay->domains[ord] = domain;
       Signal::emit("searchTopDocsSegmentPruned", this);
-      if (op.req.proto.profile) op.req.recordPrunedSegment(pruningRun, seg, std::move(details));
+      if (op.req.proto.profile) op.record.recordPrunedSegment(pruningRun, seg, std::move(details));
       if constexpr (MetricGroups) return metricGroups->merger.obtain();
       else return collectorMerger.obtain();
     }
@@ -3150,6 +3156,9 @@ public:
     template <bool MetricGroups = false>
     void doneCollecting() {
       auto& op = thisOp();
+      if (op.step && op.step->any()) [[unlikely]] {
+        if (op.endStep(*this)) return;
+      }
       if constexpr (MetricGroups) {
         op.fillMetricGroupResponse(*this);
       } else if (op.rankingSink) {
@@ -3273,12 +3282,17 @@ public:
   // slot the whole list assembles into the final response instead (see
   // DocEmission).  The empty-index case (no segments -> no collector ever
   // obtained) writes an empty DocList (with found=0 only when the count was
-  // requested); submitBody then sends it.
+  // requested); the final response then carries it.
   Calculator* createDiversifyCalculator(Calculator* parent, int64_t slot, int64_t numSlots,
                                        const StructuralConstraint* structural);
   void fillDiversifyResponse(CalcBase& calc, MergeableCollector& collector);
   void fillQueryTopNResponse(CalcBase& calc);
   void fillMetricGroupResponse(CalcBase& calc);
+  // Whether what `found` counts is less than `n`. Exact for n <= step->enough.
+  bool fewerThan(CalcBase& calc, int64_t n) const;
+  // True when the list runs again with the next step and leaves its results out.
+  bool endStep(CalcBase& calc);
+  bool mayRunAgain() const override { return step && step->enough > 0; }
 
 
 };

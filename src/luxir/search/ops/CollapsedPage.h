@@ -10,6 +10,12 @@
 
 namespace luxir {
 
+// The ranked rows up to the end of the page; a list can be collected deeper.
+template <typename Row>
+std::span<Row> pageRows(std::span<Row> rows, int64_t pageEnd) {
+  return rows.first(std::min(rows.size(), (size_t)pageEnd));
+}
+
 // A ranked list supplies its finalized membership and original scores. The
 // source and eligibility handles live through synchronous page execution;
 // response columns and ranked storage remain pinned through streaming.
@@ -23,6 +29,7 @@ struct CollapsedPageSettings {
   std::span<const std::string_view> fields;
   int32_t batchSize;
   int64_t offset;
+  int64_t pageEnd;
   bool emitCount;
   bool getScores;
   api::DocFormat documentFormat;

@@ -806,14 +806,14 @@ bool frameDocRun(const DocRun& run, DocLinesState& state,
   bool firstForOp =
       std::find(state.headeredOps.begin(), state.headeredOps.end(), run.op) ==
       state.headeredOps.end();
-  // Found goes out with the op's first run; request warnings and the request
-  // id with the stream's first header. Degraded execution must not be silent,
+  // Found and the op's warnings go out with its first run, the request id with
+  // the stream's first header. Degraded execution must not be silent,
   // and neither may correlation, so either forces a header even without
   // nonzero count_limit.
   bool haveFound = firstForOp && docs.found.has_value();
   bool haveFoundDocs = firstForOp && docs.found_docs.has_value();
   bool haveFoundGroups = firstForOp && docs.found_groups.has_value();
-  bool haveWarnings = !state.anyHeaderEmitted && !warnings.empty();
+  bool haveWarnings = firstForOp && !warnings.empty();
   bool haveRequestId = !state.anyHeaderEmitted && !state.requestId.empty();
   // Multi-op framing: any change of op needs a marker for attribution.
   bool needMarker = state.multiOp && (firstForOp || run.op != state.currentOp);

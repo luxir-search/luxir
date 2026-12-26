@@ -640,10 +640,16 @@ public:
     friend class FilterCache;
     friend class Use;
     #ifndef NDEBUG
-    std::thread::id owningThread;
+    std::thread::id owningThread;  // The planning thread of the request's round.
     #endif
 
   public:
+    // This thread plans the next round.
+    void adopt() {
+      #ifndef NDEBUG
+      owningThread = std::this_thread::get_id();
+      #endif
+    }
     class SegmentScope {
       UseRegistry& registry;
       size_t segmentOrd;

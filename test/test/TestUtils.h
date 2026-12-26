@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <latch>
 #include <map>
 #include <ranges>
 #include <string>
@@ -379,6 +380,15 @@ inline std::string docsToString(const std::vector<Doc>& docs) {
     result += "  " + docToString(d) + "\n";
   }
   return result;
+}
+
+// Waits for a latch, for a test that then reads what was written before the
+// latch fell. A bare wait() that ends while it still spins takes the count from
+// a load inside libstdc++, where the thread sanitizer misses it; try_wait()
+// loads it here.
+inline void waitForLatch(std::latch& latch) {
+  latch.wait();
+  ASSERT_TRUE(latch.try_wait());
 }
 
 } // luxir::test

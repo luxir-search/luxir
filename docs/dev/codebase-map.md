@@ -83,6 +83,14 @@ locations, browse `src/luxir/<area>/`.
        Logical retrieval discovery is cached per reader and schema identity.
    - `SearchEngine`: Coordinates query parsing, execution, and result collection
      - Implements parallel segment searching using TBB
+     - Runs a request in rounds: a list whose query has a further step
+       (`ListStep`) and that has too few results runs again with it, once
+       nothing of the request runs any more. `SearchRequest::partEnded` decides
+       whether the request waits, goes on or ends
+     - Each operation at the root of a request has an `OpRecord`: its share of
+       the multi-term budget, its warnings and its profile. A list that runs
+       again starts a new one, and `SearchRequest::Round` plans anew. What its
+       steps hand on is in its `ListStep`, which has a record of its own
      - Ordinary preparation is shared with HTTP `?explain=resolved`;
        `?explain=request` only parses and serializes
    - `EmitDocs`: `ReturnField` separates the requested output key from the physical

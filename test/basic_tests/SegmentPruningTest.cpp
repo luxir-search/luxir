@@ -658,6 +658,7 @@ TEST_F(SegmentPruningTest, reportsPruningInProfileAndExplain) {
   req->execute();
   ASSERT_TRUE(req->ok()) << req->errorMsg();
   EXPECT_EQ(3u, req->getDocs("q").size());
+  req->fillExecutionProfile(*req->responses.back());  // The same once more.
   const auto& response = req->responses.back()->proto;
   ASSERT_TRUE(response.profile.has_value());
   const api::ExecutionProfileOp* pruning = nullptr;

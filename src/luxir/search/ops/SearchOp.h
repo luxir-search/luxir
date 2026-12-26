@@ -370,6 +370,7 @@ public:
   std::vector<TopDocsReq*> rowOps;
   std::vector<ExtraColumn> rowColumns();
   SearchRequest& req;
+  OpRecord& record;  // of the operation at the root that this one belongs to
   const std::shared_ptr<IndexReader>& view;
   std::string_view name;
   uint64_t flags = 0; // effective packed options, set by the parser
@@ -384,7 +385,7 @@ public:
   // one has to come before the other.  The parser currently sets subOps and parent
   // after construction, so do not inspect these fields in the constructor.
   SearchOp(SearchRequest& req, const std::shared_ptr<IndexReader>& view, std::string_view name)
-    : segmentStateRetentions(view->segments().size()), req(req), view(view), name(name) {
+    : segmentStateRetentions(view->segments().size()), req(req), record(*req.record), view(view), name(name) {
   }
 
   // Runs once, serially, after construction from parsed, validated inputs and
@@ -489,6 +490,10 @@ public:
     return false;
   }
 
+  // Whether a further round of the request may replace what this operation
+  // and those beneath it found.
+  virtual bool mayRunAgain() const { return false; }
+
   // Resident state retained by one ordinary per-bucket calculator while its
   // segments are fed. Stateless operations keep the default zero estimate.
   virtual size_t facetBucketResidentBytes() const {
@@ -551,11 +556,11 @@ public:
   // Opt an operation into request profiling. Other operations can adopt this
   // hook independently without changing request dispatch or response assembly.
   void enableExecutionProfile() {
-    executionProfile = req.addExecutionProfileOp(name);
+    executionProfile = record.addExecutionProfileOp(name);
   }
 
   ExecutionProfileRun* addExecutionProfileRun() {
-    return req.addExecutionProfileRun(executionProfile);
+    return record.addExecutionProfileRun(executionProfile);
   }
 
   class Calculator {
@@ -681,13 +686,15 @@ public:
       visitor(slotTarget<ArrayArm>(val, mr));
     }
 
-    // True when this calculator or any ancestor fills a facet bucket slot.
-    // Results beneath a bucket assemble into the final response only: an
-    // intermediate response would carry a skeletal path, and bucket bindings
-    // do not outlive their bucket.
-    bool underBucketSlot() const {
-      for (const Calculator* c = this; c != nullptr; c = c->parent) {
-        if (c->slot != -1) return true;
+    // Whether this calculator's documents assemble into the final response
+    // only. That holds in a facet bucket slot and beneath one: an intermediate
+    // response would carry a skeletal path, and bucket bindings do not outlive
+    // their bucket. It also holds beneath a list that may run again, even
+    // when this step turns out to be enough: only the end of the list tells.
+    bool onlyInFinalResponse() const {
+      if (slot != -1) return true;
+      for (const Calculator* c = parent; c != nullptr; c = c->parent) {
+        if (c->slot != -1 || c->op.mayRunAgain()) return true;
       }
       return false;
     }
