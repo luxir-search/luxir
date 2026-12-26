@@ -20,6 +20,7 @@ struct ProximityPlan {
     const Spelling* spelling;
     ClosenessLabel label;
     int32_t changes;
+    bool original;
   };
 
   struct Edge {
@@ -78,7 +79,7 @@ struct ProximityPlan {
       double best = 0.0;
       for (const auto& a : edge.alternatives) {
         double price = (double)a.weight * a.bm25.highestScore();
-        text += a.completion || a.wholeRepair ? (double)WHOLE_COMPLETION * price : price;
+        text += a.wholeAtCaret(a.info != nullptr) ? (double)WHOLE_COMPLETION * price : price;
         const auto& field = plan.fields[(size_t)a.field];
         best = std::max(best, price * (double)field.factor * (double)field.shares.multiple.whole);
       }
@@ -114,14 +115,35 @@ struct ProximityPlan {
     return {};
   }
 
-  static bool original(const TypoQuery& query, const Spellings::Edge& edge, const Spelling& spelling) {
-    const auto& words = query.getTyped().words;
+  enum class Exact : uint8_t { NONE, SPACING, ORIGINAL };
+
+  static Exact exact(const TypoQuery& query, const Spellings::Edge& edge, const Spelling& spelling) {
+    using Kind = Spelling::Kind;
+    if (spelling.edits != 0 || spelling.kind == Kind::CORRECTION || spelling.kind == Kind::MARK) return Exact::NONE;
+    const auto& typed = query.getTyped();
     const auto& layout = *query.getLayout();
-    for (size_t i = 0; i < words.size(); ++i) {
-      const auto& word = words[i];
-      if (word.group == spelling.group && word.first == edge.first && word.places == edge.places
-          && word.form == spelling.term && layout.words[i].origin == TypedLayout::Origin::ORIGINAL) return true;
+    bool split = spelling.kind == Kind::SPLIT;
+    bool join = false;
+    bool space = false;
+    for (size_t i = 0; i < typed.words.size(); ++i) {
+      const auto& word = typed.words[i];
+      if (word.group != spelling.group || word.first != edge.first) continue;
+      auto origin = layout.words[i].origin;
+      if (word.places != edge.places) {
+        // Only the boundary after the first source word disappears in a join.
+        if (word.places < edge.places && origin == TypedLayout::Origin::ORIGINAL) {
+          space |= typed.places[(size_t)word.end() - 1].next == TypedWords::Link::SPACE;
+        }
+        continue;
+      }
+      if (split) {
+        if (origin == TypedLayout::Origin::ORIGINAL && word.form.size() == spelling.term.size() + spelling.second.size()
+            && word.form.starts_with(spelling.term) && word.form.ends_with(spelling.second)) return Exact::SPACING;
+      } else if (word.form == spelling.term) {
+        if (origin == TypedLayout::Origin::ORIGINAL) return Exact::ORIGINAL;
+        join |= origin == TypedLayout::Origin::JOIN;
+      }
     }
-    return false;
+    return join && space ? Exact::SPACING : Exact::NONE;
   }
 };

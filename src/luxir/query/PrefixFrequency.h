@@ -30,6 +30,7 @@ public:
   static bool collect(std::span<const PrefixFrequency> fields, FanoutScope* tasks = nullptr);
   const PrefixFieldStats& statistics() const;
   int64_t estimate() const;
+  int64_t rawDocuments() const;
   std::span<const PrefixUseStats::Segment> segments() const;
   std::pair<int64_t, int64_t> liveBounds(bool hasDeletes) const;
   bool atMost(int64_t threshold) const;

@@ -164,11 +164,11 @@ struct Spelling {
   Kind kind = Kind::TYPED;
   Reading from = Reading::TYPED;  // The strongest reading that allows it.
   int32_t edits = 0;
-  bool wholeRepair = false;  // The text preference for ending at the caret.
+  bool atCaret = false;
   float discount = 1.0f;  // for being further away than the closest replacement
   int64_t count = 0;      // for choosing: documents in the field that has it in most
-  // By field, 0 for those of other groups. Estimated for a common split, and 0
-  // where it is unseen.
+  // By field, 0 for those of other groups. A split's estimate can be raised
+  // to the scoring floor without changing which fields were seen.
   std::span<const int64_t> docFreq = {};
   std::span<const bool> unseen = {};  // SPLIT: by field
   std::span<MultiTermQuery* const> prefixes = {};  // COMPLETION: admitted unions by field
@@ -176,8 +176,8 @@ struct Spelling {
   std::span<const BegunSplit> begun = {};  // SPLIT with an unfinished second half, by field
 
   Presence in(size_t field) const {
-    return docFreq[field] > 0 ? Presence::SEEN
-        : !unseen.empty() && unseen[field] ? Presence::UNSEEN : Presence::ABSENT;
+    return !unseen.empty() && unseen[field] ? Presence::UNSEEN
+        : docFreq[field] > 0 ? Presence::SEEN : Presence::ABSENT;
   }
   bool allowedIn(Reading reading) const { return from <= reading; }
   // SPLIT: finds the documents. Its scorers are of the class PhraseQuery::Scorer.
@@ -237,8 +237,7 @@ struct Spellings {
     int32_t places = 1;
     int64_t candidates = 0;  // corrections there were before the best were kept
     // Group by group the word as written, also if it is nowhere, then its split,
-    // then marks, then corrections from the best to the worst. All of the others
-    // are somewhere.
+    // then marks and the kept corrections. All of the others are somewhere.
     std::span<const Spelling> spellings = {};
     // The shared price per field for whole corrections, including corrected
     // beginnings when the place was absent.
@@ -248,10 +247,11 @@ struct Spellings {
     static bool sharesCorrectionPrice(const Spelling& s) {
       return s.edits > 0 && (s.kind == Spelling::Kind::CORRECTION || s.from == Reading::TYPED);
     }
-    // An unseen split counts as rare.
+    // An unseen split has a minimum scoring frequency of one.
     int64_t scoredDocFreq(const Spelling& spelling, size_t field) const {
       if (sharesCorrectionPrice(spelling)) return correctionDocFreq[field];
-      return spelling.in(field) == Spelling::Presence::UNSEEN ? 1 : spelling.docFreq[field];
+      return spelling.in(field) == Spelling::Presence::UNSEEN ? std::max<int64_t>(1, spelling.docFreq[field])
+                                                            : spelling.docFreq[field];
     }
   };
 

@@ -34,13 +34,13 @@ struct ClosenessLabel {
   std::span<const std::string_view> words;
   CachedTermInfo* firstTerm = nullptr;
   CachedTermInfo* secondTerm = nullptr;
-  bool literal = false;       // the original analyzed token, when its whole term is there
+  bool literal = false;       // the exact spelling, allowing for a join or split
   bool corrected = false;     // corrected prefixes have no exact/finished member
 
   Kinds kinds(bool begun) const {
     const auto whole = literal ? Kind::LITERAL : Kind::FINISHED;
     if (shape == Shape::TERM) return {whole, {}};
-    if (shape == Shape::SPLIT) return {Kind::FINISHED, {}};
+    if (shape == Shape::SPLIT) return {whole, {}};
     return {shape == Shape::TERMS || corrected ? std::nullopt : std::optional(whole),
             begun ? std::optional(Kind::BEGUN) : std::nullopt};
   }

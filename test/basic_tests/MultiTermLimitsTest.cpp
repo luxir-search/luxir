@@ -67,6 +67,21 @@ TEST_F(MultiTermLimitsTest, serverDefaultsMatchBudgetDefaults) {
   EXPECT_EQ(limits.maxPostings, search.multiterm_max_postings);
 }
 
+TEST_F(MultiTermLimitsTest, sharesSeeTheRequestBalance) {
+  MultiTermLimits limits{.maxTermsExamined = 20, .maxPostings = 10};
+  MultiTermBudget request(limits), earlier(limits, &request), later(limits, &request);
+  MultiTermBudget nested(limits, &later);
+  EXPECT_GT(earlier.charge(8), 0);
+  EXPECT_TRUE(earlier.chargePostings(3));
+  EXPECT_EQ(12, nested.remainingTerms());
+  EXPECT_EQ(7, nested.remainingPostings());
+  EXPECT_EQ(0, nested.termsExamined());
+  EXPECT_EQ(0, nested.postingsCharged());
+  earlier.refund();
+  EXPECT_EQ(20, nested.remainingTerms());
+  EXPECT_EQ(10, nested.remainingPostings());
+}
+
 TEST_F(MultiTermLimitsTest, completeExpansionRejectedAtServerCap) {
   LuxirNode node(config(10, 1'000'000));
   CollectionHelper helper(node);

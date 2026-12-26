@@ -80,7 +80,7 @@ public:
     int32_t field;
     Reading from;
     float weight;    // the field's, times the spelling's discount
-    bool wholeRepair;
+    bool atCaret;
     std::array<CachedTermInfo*, 2> halves = {};  // the terms of a pair, for its scores
     FieldBm25 bm25 = {};  // one for all corrections in a field
     Completion* completion = nullptr;
@@ -90,6 +90,8 @@ public:
       if (!completion->pairUpper.empty()) return Kind::BEGUN_SPLIT;
       return info ? Kind::PREFIX : Kind::CORRECTED_PREFIX;
     }
+
+    bool wholeAtCaret(bool exact = false) const { return atCaret && (!completion || exact); }
 
     int32_t wholeCount(int32_t segmentOrd) const {
       return info ? info->docFreq(segmentOrd) : 0;
@@ -184,7 +186,7 @@ public:
                       TERM_STATS | TERM_DOCS | (scored ? FIELD_NORMS : 0) | (positions ? TERM_POSITIONS : 0)),
               .phrase = split ? &s.phrase(context, typedFields[f].name) : nullptr,
               .field = (int32_t)f, .from = s.from, .weight = typedFields[f].weight * s.discount,
-              .wholeRepair = s.wholeRepair});
+              .atCaret = s.atCaret});
           if (completes) {
             auto& prefixQuery = *s.prefixes[f];
 #ifndef NDEBUG
@@ -217,21 +219,23 @@ public:
                 correctedBeginning ? Shape::TERMS : completes ? Shape::PREFIX : Shape::TERM;
             std::span<const std::string_view> terms;
             if (shape == Shape::TERMS) terms = static_cast<TermInSetQuery&>(*s.prefixes[f]).getTerms();
-            bool literal = ((shape == Shape::TERM && s.kind == Spelling::Kind::TYPED)
-                            || shape == Shape::PREFIX) && ProximityPlan::original(query, edge, s);
+            auto exact = ProximityPlan::exact(query, edge, s);
             int32_t changes = s.edits + (s.kind == Spelling::Kind::SPLIT || s.kind == Spelling::Kind::MARK);
             if (geometry[f].origin == TypedLayout::Origin::MARK && s.kind != Spelling::Kind::MARK) ++changes;
             if (geometry[f].origin != TypedLayout::Origin::ORIGINAL) changes += edge.places - 1;
             proximityAlternatives.push_back({&s, {shape, s.term, s.second, terms,
-                s.kind == Spelling::Kind::SPLIT ? a.halves[0] : a.info, a.halves[1], literal, correctedBeginning},
-                changes});
+                s.kind == Spelling::Kind::SPLIT ? a.halves[0] : a.info, a.halves[1],
+                exact != ProximityPlan::Exact::NONE, correctedBeginning},
+                changes, exact == ProximityPlan::Exact::ORIGINAL});
           }
-          bool shared = Spellings::Edge::sharesCorrectionPrice(s);
+          bool shared = !a.completion && Spellings::Edge::sharesCorrectionPrice(s);
           if (shared && corrections) {
             a.bm25 = corrections;
             continue;
           }
-          a.bm25 = FieldBm25::make(pool, *fields[f], {.docFreq = edge.scoredDocFreq(s, f)});
+          auto bm25 = fields[f]->bm25;
+          if (a.completion) bm25.b *= 0.5f;
+          a.bm25 = FieldBm25::make(pool, *fields[f], {.docFreq = edge.scoredDocFreq(s, f)}, Similarity(bm25));
           if (shared) corrections = a.bm25;
         }
       }

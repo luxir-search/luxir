@@ -45,9 +45,9 @@ protected:
 
   // The list for one query in the form of a request. Unless that says how it relaxes, the
   // list always goes on to every correction, and no word may be missing.
-  LocalReqHandle run(std::string_view json, std::string_view q = {}, bool completeAtCaret = false) {
+  LocalReqHandle run(std::string_view json, std::string_view q = {}, bool completeAtCaret = false, int limit = -1) {
     auto req = localReq(searched->getSearchEngine());
-    auto& top = req->collection("main").topDocs("q").fields({"id"}).getScores().limit(-1);
+    auto& top = req->collection("main").topDocs("q").fields({"id"}).getScores().limit(limit);
     std::string error;
     EXPECT_TRUE(api::read_json(top.rawQuery(), json, top.mr(), &error)) << json << ": " << error;
     if (auto* query = std::get_if<api::InstantQuery>(&top.rawQuery().kind)) {
@@ -71,9 +71,13 @@ protected:
     EXPECT_TRUE(req->ok()) << req->errorMsg();
     std::map<std::string, float> out;
     if (!req->ok()) return out;
-    const auto* list = req->docList();
-    for (size_t i = 0; const auto& doc : req->getDocs()) {
-      out[std::get<std::string>(*find(doc, "id"))] = std::get<api::ColFloat>(list->columns.at("_score_").kind).v[i++];
+    for (const auto* response : req->responses) {
+      const auto* op = response->proto.ops.find("q");
+      const auto* list = op ? (**op).docList() : nullptr;
+      if (!list || list->row_count == 0) continue;
+      auto ids = std::get<api::ColStr>(list->columns.at("id").kind).v;
+      auto values = std::get<api::ColFloat>(list->columns.at("_score_").kind).v;
+      for (size_t i = 0; i < ids.size(); ++i) out.emplace(ids[i], values[i]);
     }
     return out;
   }
@@ -125,6 +129,14 @@ TEST_F(InstantQueryTest, completionCanBeDisabledPerField) {
                               "typos":[4],"relax":false}})", "ruen", true));
   EXPECT_TRUE(first.contains("6"));
   EXPECT_FALSE(first.contains("7"));  // The literal in title counts even without completion.
+
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "8", "title_un", "blxding"),
+                               flatdoc("id", "9", "body_un", "blxding")}, UpdateMessage::COMMIT).success);
+  auto repaired = scores(run(R"({"instant_query":{"fields":[{"field":"title_un","prefix":false},"body_un"],
+                                 "typos":[4,7],"proximity":false}})", "blad", true));
+  EXPECT_TRUE(repaired.contains("1"));  // Blade is a whole-word correction in title.
+  EXPECT_FALSE(repaired.contains("8"));
+  EXPECT_TRUE(repaired.contains("9"));
 }
 
 TEST_F(InstantQueryTest, anUnfinishedWordCanSplitOrJoin) {
@@ -148,6 +160,17 @@ TEST_F(InstantQueryTest, anUnfinishedWordCanSplitOrJoin) {
   EXPECT_TRUE(both.contains("5"));
   EXPECT_FALSE(found("blader", R"(,"relax":false)").contains("1"));
   EXPECT_TRUE(found("wi f").contains("1"));
+
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_un", "Blade Runner"),
+                              flatdoc("id", "2", "title_un", "Blade: Trinity"),
+                              flatdoc("id", "3", "title_un", "Blade Runner 2049")}, UpdateMessage::COMMIT).success);
+  constexpr auto first = R"(,"relax":false,"proximity":false)";
+  auto repaired = scores(type("bladeru", first, true));
+  ASSERT_EQ(3u, repaired.size());
+  EXPECT_GT(repaired.at("1"), repaired.at("2"));
+  EXPECT_GT(repaired.at("3"), repaired.at("2"));
+  EXPECT_EQ(scores(type("blade ", first)), scores(type("bladeru ", first, true)));
 }
 
 TEST_F(InstantQueryTest, correctionLimitUsesIndexedCounts) {
@@ -298,7 +321,7 @@ TEST_F(InstantQueryTest, splittingAnExistingBeginningCostsSpacing) {
   auto split = scores(type("madea", R"(,"relax":true)", true));
   auto literal = scores(type("made "));
   ASSERT_EQ(2u, split.size());
-  EXPECT_EQ(literal.at("1") * 0.5f, split.at("1"));
+  EXPECT_FLOAT_EQ((literal.at("1") * 1.1f) * 0.5f, split.at("1"));
   EXPECT_GT(split.at("2"), split.at("1"));
 }
 
@@ -452,6 +475,7 @@ TEST_F(InstantQueryTest, freeFinishedSplitsOfAbsentWords) {
       {"theri ", "the ri", "their", "the solo|solo ri", 2, 0.5f},
       {"theri", "the ri", "theirhouse", "the solo|solo ri", 2, 0.5f, true},
       {"theri", "the ri", "their", "", 4, 1.0f, true, 1.1f},
+      {"theri", "the riot", "their", "", 4, 1.0f, true, 1.1f},
       {"theri ", "the ri", "their", "", 4, 1.0f, false, 1.0f},
       {"nowhere ", "now here", "nowher", "now solo|solo here", 3, 0.5f},
       {"icecream ", "ice cream", "icecreams", "ice solo|solo cream", 2, 0.5f},
@@ -484,11 +508,17 @@ TEST_F(InstantQueryTest, freeFinishedSplitsOfAbsentWords) {
           ? run(R"({"instant_query":{"fields":[{"field":"title_un","typos":false},"body_un"],"relax":false,"proximity":false}})",
                 c.query, c.caret)
           : type(c.query, R"(,"relax":false,"proximity":false)", c.caret));
-      auto witness = scores(type("witness ", R"(,"typos":false,"proximity":false)"));
+      auto witness = scores(type(c.caret ? "witn" : "witness ",
+                                 R"(,"typos":false,"proximity":false)", c.caret));
       ASSERT_EQ((size_t)c.copies + 1, hits.size());
       ASSERT_TRUE(hits.contains("0"));
       ASSERT_TRUE(witness.contains("0"));
-      EXPECT_FLOAT_EQ(witness.at("0") * c.price, hits.at("0"));
+      float pairScore = witness.at("0");
+      if (c.caret && c.pair == "the ri") {
+        auto full = scores(type("witness ", R"(,"typos":false,"proximity":false)"));
+        pairScore = std::max(pairScore, full.at("0") * 1.1f);
+      }
+      EXPECT_FLOAT_EQ(pairScore * c.price, hits.at("0"));
       if (c.repairPrice > 0.0f) {
         auto literal = scores(type(std::format("{} ", c.correction), R"(,"typos":false,"proximity":false)"));
         EXPECT_FLOAT_EQ(literal.at("1") * c.repairPrice, hits.at("1"));
@@ -506,6 +536,259 @@ TEST_F(InstantQueryTest, freeFinishedSplitsOfAbsentWords) {
       }
     }
   }
+
+  const struct {
+    std::string_view query, correction;
+    int written;
+    float splitPrice;
+  } grouped[] = {{"startrek ", "startrec", 0, 1.0f}, {"startrek ", "startrec", 6, 0.5f},
+                 {"startr", "starxr", 0, 1.0f}};
+  for (const auto& c : grouped) {
+    SCOPED_TRACE(std::format("{} written={}", c.query, c.written));
+    helper.clear();
+    std::vector<Doc> docs;
+    auto add = [&](std::string_view field, std::string_view text, int copies) {
+      for (int n = 0; n < copies; ++n) {
+        docs.push_back(flatdoc("id", std::to_string(docs.size()), std::string(field), std::string(text)));
+      }
+    };
+    add("title_un", "star trek witness", 3);
+    add("body_un", "star trek witness", 10);
+    add("body_un", c.correction, 5);
+    add("body_un", "startrek", c.written);
+    for (auto field : {"title_un", "body_un"}) {
+      add(field, "star alone", 24);
+      add(field, "trek alone", 24);
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    auto actual = scores(run(R"({"instant_query":{"fields":[{"field":"title_un","typos":false},"body_un"],
+                                  "relax":false,"proximity":false}})", c.query, true));
+    bool finished = c.query.ends_with(' ');
+    auto exact = scores(type(finished ? "witness " : "witn", R"(,"typos":false,"proximity":false)", !finished));
+    for (auto id : {"0", "3"}) {
+      ASSERT_TRUE(actual.contains(id));
+      EXPECT_FLOAT_EQ(exact.at(id) * c.splitPrice, actual.at(id));
+    }
+    if (c.written == 0) {
+      auto correction = scores(type(std::format("{} ", c.correction), R"(,"typos":false,"proximity":false)"));
+      ASSERT_TRUE(actual.contains("13"));
+      float end = finished ? 1.0f : 1.1f;
+      EXPECT_FLOAT_EQ((correction.at("13") * 0.25f) * end, actual.at("13"));
+    }
+  }
+}
+
+TEST_F(InstantQueryTest, begunSplitChanceUsesTheSuffixRange) {
+  const struct {
+    const char* pair;
+    int corrections;
+    float splitPrice, repairPrice;
+  } cases[] = {
+      // Repetitions and different completions count the same three documents.
+      {"blade runner runner runner witness", 3, 1.0f, 1.0f},
+      {"blade runner running witness", 3, 1.0f, 1.0f},
+      {"blade runner runner runner witness", 2, 1.0f, 0.25f},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(std::format("{} with {} corrections", c.pair, c.corrections));
+    for (int segments : {1, 3}) {
+      helper.clear();
+      helper.getIndexWriter()->setAutomaticMerges(false);
+      std::vector<Doc> docs;
+      auto add = [&](const char* text) {
+        docs.push_back(flatdoc("id", std::to_string(docs.size()), "body_un", text));
+      };
+      for (int i = 0; i < 3; i++) add(c.pair);
+      for (int i = 0; i < c.corrections; i++) add("bladexu marker");
+      for (int i = 0; i < 5; i++) add(i + c.corrections < 3 ? "marker" : "filler");
+      size_t batch = segments == 1 ? docs.size() : (docs.size() + 2) / 3;
+      for (size_t at = 0; at < docs.size(); at += batch) {
+        ASSERT_TRUE(helper.indexAll(std::span(docs).subspan(at, std::min(batch, docs.size() - at)), UpdateMessage::COMMIT).success);
+      }
+      auto found = [&](std::string_view text) {
+        return scores(run(R"({"instant_query":{"fields":["body_un"],"relax":false,"proximity":false}})", text, true));
+      };
+      auto typed = found("bladeru");
+      ASSERT_EQ((size_t)c.corrections + 3, typed.size());
+      EXPECT_FLOAT_EQ(found("witn").at("0") * c.splitPrice, typed.at("0"));
+      // The two-edit repair "blade" keeps the shared correction frequency at three.
+      EXPECT_FLOAT_EQ((found("marker ").at("3") * c.repairPrice) * 1.1f, typed.at("3"));
+    }
+  }
+}
+
+TEST_F(InstantQueryTest, onlyTheLargestFieldCanMakeASplitFree) {
+  helper.clear();
+  std::vector<Doc> docs;
+  auto add = [&](const char* field, const char* value, int copies) {
+    for (int i = 0; i < copies; ++i) {
+      docs.push_back(flatdoc("id", std::to_string(docs.size()), field, value));
+    }
+  };
+  // The 900 adjacent pairs in body fall short of chance. Title's 12 pass.
+  add("body_un", "the thud witness", 900);
+  add("body_un", "the apart thud", 9100);
+  add("title_un", "the thud witness", 12);
+  add("title_un", "the apart thud", 4);
+  add("body_un", "thetx marker", 5);
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+
+  auto found = [&](std::string_view text) {
+    return scores(run(R"({"instant_query":{"fields":[{"field":"title_un","typos":false},"body_un"],
+                          "relax":false,"proximity":false}})", text, true, 1024));
+  };
+  auto actual = found("theth");
+  auto witness = found("witn");
+  auto correction = found("marker ");
+  for (auto id : {"0", "10000"}) {
+    ASSERT_TRUE(actual.contains(id)) << id;
+    EXPECT_FLOAT_EQ(witness.at(id) * 0.5f, actual.at(id));
+  }
+  ASSERT_TRUE(actual.contains("10016"));
+  EXPECT_FLOAT_EQ(correction.at("10016") * 1.1f, actual.at("10016"));
+}
+
+TEST_F(InstantQueryTest, wholeAlternativesAtTheCaretEarnATenth) {
+  auto found = [&](std::string_view q, bool caret) {
+    return scores(type(q, R"(,"proximity":false)", caret));
+  };
+  const struct {
+    const char* typed;
+    const char* repair;
+    const char* exact;
+  } cases[] = {{"dont", "Don't", "don't "}, {"dont", "Dent", "dent "},
+               {"daddys", "Daddy's Home 2", "daddy's "},
+               {"time code", "Timecode", "time code "},
+               {"starwar", "Star War", "starwar "}};
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.typed);
+    helper.clear();
+    bool pair = std::string_view(c.typed) == "starwar";
+    // For the one-token join, keep the same score base with either length normalization.
+    std::vector<Doc> docs{flatdoc("id", "whole", "title_un", c.repair),
+                          flatdoc("id", "longer", "title_un", pair ? "Star Wars" : "unrelated")};
+    if (std::string_view(c.typed) == "dont") {
+      docs.push_back(flatdoc("id", "other", "title_un", std::string_view(c.repair) == "Dent" ? "Don't" : "Dent"));
+    }
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    auto typed = found(c.typed, true);
+    auto exact = found(c.exact, false);
+    ASSERT_TRUE(typed.contains("whole") && exact.contains("whole"));
+    EXPECT_FLOAT_EQ(exact.at("whole") * 1.1f, typed.at("whole"));
+    if (pair) {
+      EXPECT_TRUE(typed.contains("longer"));
+      EXPECT_FALSE(exact.contains("longer"));
+    }
+  }
+
+  helper.clear();
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "1", "title_un", "Maria Stone"),
+                               flatdoc("id", "2", "title_un", "Maria Stonezart")}, UpdateMessage::COMMIT).success);
+  auto names = found("maria stonez", true);
+  auto first = found("maria ", false);
+  auto last = found("stone ", false);
+  ASSERT_TRUE(names.contains("1") && names.contains("2"));
+  EXPECT_FLOAT_EQ(0.2f * (first.at("1") + 1.1f * last.at("1")), names.at("1"));
+  EXPECT_GT(names.at("2"), names.at("1"));
+}
+
+TEST_F(InstantQueryTest, caretCorrectionsShareTheCut) {
+  std::vector<std::string> words;
+  for (size_t i : {1u, 2u, 3u, 4u}) for (char c = 'j'; c <= 'z' && words.size() < 64; ++c) {
+    auto word = std::string("abcdefgh");
+    word[i] = c;
+    words.push_back(std::move(word));
+  }
+  std::ranges::sort(words);
+  for (bool present : {false, true}) {
+    helper.clear();
+    std::vector<Doc> docs;
+    for (const auto& word : words) docs.push_back(flatdoc("id", word, "body_un", word));
+    docs.push_back(flatdoc("id", "beginning1", "body_un", "abjdefghijkl"));
+    docs.push_back(flatdoc("id", "beginning2", "body_un", "abjdefghijkl"));
+    if (present) docs.push_back(flatdoc("id", "literal", "body_un", "abcdefghijk"));
+    ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    auto actual = scores(type("abcdefgh", R"(,"typos":[4,12],"proximity":false)", true));
+    EXPECT_EQ(65u + present, actual.size());
+    EXPECT_TRUE(actual.contains("beginning1"));
+    EXPECT_TRUE(actual.contains("beginning2"));
+    EXPECT_FALSE(actual.contains(words.back()));
+  }
+}
+
+TEST_F(InstantQueryTest, beginningOnlyRepairsKeepTheirExpansionRoom) {
+  LuxirConfig config;
+  config.search.multiterm_max_postings = 5;
+  LuxirNode node(config);
+  CollectionHelper limited(node);
+  searched = &limited;
+  std::vector<Doc> docs;
+  for (int i = 0; i < 8; ++i) docs.push_back(flatdoc("id", std::to_string(i), "body_un", "elephants"));
+  docs.push_back(flatdoc("id", "beginning", "body_un", "elephantiasis"));
+  ASSERT_TRUE(limited.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto actual = scores(type("elephnat", R"(,"typos":[4,7],"proximity":false)", true));
+  EXPECT_EQ(9u, actual.size());
+  EXPECT_TRUE(actual.contains("beginning"));
+}
+
+TEST_F(InstantQueryTest, overlapYieldingToBeginningsUsesTheRequestBudget) {
+  LuxirConfig config;
+  config.search.multiterm_max_postings = 10;
+  LuxirNode node(config);
+  CollectionHelper limited(node);
+  for (auto [repair, steps] : {std::pair("elephantiasis", true), {"blephantiasis", false}}) {
+    SCOPED_TRACE(repair);
+    limited.clear();
+    std::vector<Doc> docs;
+    for (int i = 0; i < 8; ++i) {
+      docs.push_back(flatdoc("id", std::to_string(i), "body_un", "elephants", "tag_s", i < 3 ? "early" : "other"));
+    }
+    docs.push_back(flatdoc("id", "beginning", "body_un", repair));
+    ASSERT_TRUE(limited.indexAll(docs, UpdateMessage::COMMIT).success);
+
+    auto req = localReq(limited.getSearchEngine());
+    auto& earlier = req->collection("main").topDocs("earlier").countLimit();
+    ASSERT_TRUE(api::read_json(earlier.rawQuery(), R"({"instant_query":{"q":"earl","fields":["tag_s"],"typos":false}})",
+                              earlier.mr()));
+    auto& top = req->topDocs("q").fields({"id"}).getScores().countLimit();
+    std::string_view relax = steps ? R"({"below":20,"missing":0})" : "false";
+    ASSERT_TRUE(api::read_json(top.rawQuery(), std::format(R"({{"instant_query":{{"q":"elephnat","fields":["body_un"],
+                "typos":[4,7],"relax":{},"proximity":false}}}})", relax), top.mr()));
+    req->execute();
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    EXPECT_EQ(3, req->getMatchCount("earlier"));
+    EXPECT_EQ(4, req->multiTermBudget.postingsCharged());
+    EXPECT_FALSE(req->hasWarning("typo_tolerance_limited"));  // typed text gives none
+    auto actual = scores(std::move(req));
+    EXPECT_EQ(9u, actual.size());
+    EXPECT_TRUE(actual.contains("beginning"));
+  }
+}
+
+TEST_F(InstantQueryTest, aBegunSplitBelowTheLeftCountFloorDoesNotUseTheBudget) {
+  LuxirConfig config;
+  config.search.multiterm_max_postings = 950;
+  LuxirNode node(config);
+  CollectionHelper limited(node);
+  searched = &limited;
+  std::vector<Doc> docs;
+  for (int i = 0; i < 900; ++i) {
+    docs.push_back(flatdoc("id", std::to_string(i), "title_name", "therm"));
+  }
+  for (int i = 0; i < 100; ++i) {
+    docs.push_back(flatdoc("id", std::to_string(i + 900), "title_name", "th",
+                           "body_un", i < 40 ? "th ermines" : "ermines"));
+  }
+  docs.push_back(flatdoc("id", "repair", "body_un", "therxylophone"));
+  ASSERT_TRUE(limited.indexAll(docs, UpdateMessage::COMMIT).success);
+
+  // Only the literal and corrected beginnings charge their 901 postings.
+  auto req = run(R"({"instant_query":{"fields":[{"field":"title_name","typos":false},"body_un"],
+                     "typos":[5],"proximity":false}})", "therm", true, 1024);
+  EXPECT_EQ(901, req->multiTermBudget.postingsCharged());
+  auto actual = scores(std::move(req));
+  EXPECT_EQ(901u, actual.size());
+  EXPECT_TRUE(actual.contains("repair"));
 }
 
 TEST_F(InstantQueryTest, deadSpellingsDoNotBlockLiveCorrections) {

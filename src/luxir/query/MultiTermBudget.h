@@ -66,6 +66,20 @@ public:
     return postings.load(std::memory_order_relaxed);
   }
 
+  // A share tracks its own charges for refunding. Admission uses the balance
+  // of the budget that enforces the request's limits.
+  int64_t remainingTerms() const noexcept {
+    if (whole) return whole->remainingTerms();
+    return limits.maxTermsExamined > 0 ? std::max<int64_t>(0, limits.maxTermsExamined - termsExamined())
+                                      : std::numeric_limits<int64_t>::max();
+  }
+
+  int64_t remainingPostings() const noexcept {
+    if (whole) return whole->remainingPostings();
+    return limits.maxPostings > 0 ? std::max<int64_t>(0, limits.maxPostings - postingsCharged())
+                                  : std::numeric_limits<int64_t>::max();
+  }
+
   // Work can pass the limit by at most one slice per concurrent scan.
   // A future deadline/cancel poll gets a ~50 us interval.
   static constexpr int64_t SCAN_SLICE = 4096;

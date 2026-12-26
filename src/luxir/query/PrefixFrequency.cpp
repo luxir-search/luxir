@@ -312,6 +312,33 @@ std::span<const PrefixUseStats::Segment> PrefixFrequency::segments() const {
   return admittedUse().prefixStats->segments;
 }
 
+int64_t PrefixFrequency::rawDocuments() const {
+  assertPlanning();
+  auto& use = admittedUse();
+  auto& stats = *use.prefixStats;
+  if (stats.field.lower == stats.field.upper) return stats.field.lower;
+  MultiTermQuery::Weight* weight = nullptr;
+  int64_t documents = 0;
+  for (auto& segment : context.topReader.segments()) {
+    auto ord = (size_t)segment.ord;
+    const auto& leaf = stats.segments[ord];
+    if (leaf.lower() == leaf.upper()) {
+      documents += leaf.lower();
+    } else if (auto known = use.cardinality(ord)) {
+      documents += *known;
+    } else {
+      if (!weight) weight = static_cast<MultiTermQuery::Weight*>(createWeight(0));
+      MemPool scratch;
+      auto release = scope_guard([&] { weight->releaseSegmentState(segment); });
+      auto* supplier = weight->scorerSupplier(scratch, segment, Query::SupplierExecutionMode::RAW_MEMBERSHIP);
+      if (!supplier) continue;
+      auto plan = supplier->makePlanContext(Query::Demand::fromLeadCost(segment.maxDoc()));
+      if (supplier->resolve(scratch, plan)->build(scratch)) documents += weight->countGathered(segment, plan, use);
+    }
+  }
+  return documents;
+}
+
 Query::Weight* PrefixFrequency::createWeight(int32_t flags, float multiplier) const {
   assertPlanning();
   admittedUse();

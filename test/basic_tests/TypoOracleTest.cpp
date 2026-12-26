@@ -787,8 +787,8 @@ TEST(TypoOracleTest, wordAtTheCaret) {
             (Scores{0.5f * idf(1, 2), idf(1, 2)}));
   EXPECT_EQ(scores({doc({"tshirts"})}, query("t shi*")), (Scores{0.5f * idf(1, 1)}));
   // Marks are exact whole forms, even at the caret.
-  EXPECT_EQ(scores({doc({"wi-fi"})}, query("wifi*")), (Scores{idf(1, 1)}));
-  EXPECT_EQ(scores({doc({"wi-fi"})}, query("wi fi*")), (Scores{0.5f * idf(1, 1)}));
+  EXPECT_EQ(scores({doc({"wi-fi"})}, query("wifi*")), (Scores{1.1f * idf(1, 1)}));
+  EXPECT_EQ(scores({doc({"wi-fi"})}, query("wi fi*")), (Scores{0.5f * (1.1f * idf(1, 1))}));
 }
 
 TEST(TypoOracleTest, caretPresenceCountsOnlyLiveLiteralMatches) {
@@ -802,6 +802,24 @@ TEST(TypoOracleTest, caretPresenceCountsOnlyLiveLiteralMatches) {
   EXPECT_EQ(Oracle(docs, q).match(1)->parts.front().spellings[1]->from, Reading::TYPED);
 }
 
+TEST(TypoOracleTest, caretRepairsRespectTheFieldsThatAllowThem) {
+  auto q = query("blad*");
+  q.lengths = std::pair(4, 7);
+  q.fields.push_back({.name = "body", .complete = false});
+  std::vector docs{doc({"bladed"}), doc({}, {"blade"}), doc({}, {"blxding"}), doc({"blxding"})};
+  Oracle mixed(docs, q);
+  EXPECT_TRUE(mixed.match(0));
+  EXPECT_TRUE(mixed.match(1));
+  EXPECT_FALSE(mixed.match(2));
+  EXPECT_TRUE(mixed.match(3));
+
+  q.fields[0].typos = false;
+  Oracle literalTitle(docs, q);
+  EXPECT_TRUE(literalTitle.match(0));
+  EXPECT_TRUE(literalTitle.match(1));
+  EXPECT_FALSE(literalTitle.match(3));
+}
+
 TEST(TypoOracleTest, caretBeforeFinishedWords) {
   std::vector docs{doc({"dune messiah novel"}), doc({"dune messiah story"}), doc({"dunebuggy messiah novel"})};
   EXPECT_EQ(scores(docs, query("dune mess* novel")),
@@ -813,7 +831,8 @@ TEST(TypoOracleTest, caretBeforeFinishedWords) {
 TEST(TypoOracleTest, beginningKeepsOnlyNearestCorrections) {
   auto q = query("abcdefghij*");
   std::vector docs{doc({"abcdefghik"}), doc({"abcdefghxk"}), doc({"abcdefghxk"}), doc({"abcdefghijz"})};
-  EXPECT_EQ(scores(docs, q), (Scores{0.2f * idf(2, 4), 0.2f * (0.25f * idf(2, 4)), 0.2f * (0.25f * idf(2, 4)), idf(1, 4)}));
+  float repaired = 1.1f * idf(2, 4);
+  EXPECT_EQ(scores(docs, q), (Scores{0.2f * repaired, 0.2f * (0.25f * repaired), 0.2f * (0.25f * repaired), idf(1, 4)}));
   docs.pop_back();
   float peak = 1.1f * idf(2, 3);
   EXPECT_EQ(scores(docs, q), (Scores{peak, 0.25f * peak, 0.25f * peak}));
@@ -859,7 +878,7 @@ TEST(TypoOracleTest, splitAtTheCaret) {
   auto shortHalf = query("newy*");
   shortHalf.lengths = std::pair(5, 9);
   EXPECT_EQ(scores({doc({"new york"})}, shortHalf), (Scores{0}));
-  EXPECT_EQ(scores({doc({"new york"})}, query("newyo*")), (Scores{0.5f * idf(1, 1)}));
+  EXPECT_EQ(scores({doc({"new york"})}, query("newyo*")), (Scores{idf(1, 1)}));
   // The finished split is too rare. The begun split scores one occurrence
   // at the same length and exact "yo" gets no bonus.
   auto q = query("newyo*", 1.2f);
@@ -933,6 +952,18 @@ TEST(TypoOracleTest, termFrequencyAndLength) {
   auto q = query("icecream", 1.2f);
   q.closeness = 1.0f;
   EXPECT_FLOAT_EQ(scores(docs, q)[0], 0.43113374f + 0.25f * 0.27628993f);
+}
+
+TEST(TypoOracleTest, onlyCompletionsHalveLengthNormalization) {
+  std::vector docs{doc({"thekil"}), doc({"the kil"}), doc({"the killer of the lost city returns"})};
+  auto actual = scores(docs, query("the kil*", 1.2f));
+  Similarity::FieldStats field{.maxDoc = 3, .docsWithField = 3, .sumTotalTermFreq = 10};
+  auto price = [&](float b, int64_t df, int32_t tf, int32_t length) {
+    return Similarity(1.2f, b).getScorer(1.0f, field, Similarity::TermStats{.docFreq = df})
+        .score((float)tf, SmallFloat::intToByte4(length));
+  };
+  EXPECT_FLOAT_EQ(actual[0], 0.5f * (1.1f * price(0.375f, 1, 1, 1)));
+  EXPECT_FLOAT_EQ(actual[2], price(0.75f, 2, 2, 7) + price(0.375f, 2, 1, 7));
 }
 
 TEST(TypoOracleTest, popularity) {

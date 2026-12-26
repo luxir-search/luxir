@@ -33,6 +33,7 @@ class ProximityPrices : public Prices {
     size_t end;
     float price = 0.0f;
     float literal = NO_MATCH;
+    bool wideLiteral = false;
     bool present() const { return begin != end; }
   };
   struct Prefix {
@@ -409,12 +410,12 @@ class ProximityPrices : public Prices {
     return last[0].text;
   }
 
-  bool hasLiteral(size_t edge, int32_t field, size_t lane, size_t doc) const {
+  bool hasOriginal(size_t edge, int32_t field, size_t lane, size_t doc) const {
     for (size_t r = edges[edge].begin; r < edges[edge].end; ++r) {
       const auto& row = rows[r];
       if (row.field != field || !(row.lanes >> lane & 1)) continue;
       for (size_t t = row.begin; t < row.end; ++t) {
-        if (labels[t]->label.literal && matches[t].docs.test(doc) && matches[t].exact.test(doc)) return true;
+        if (labels[t]->original && matches[t].docs.test(doc) && matches[t].exact.test(doc)) return true;
       }
     }
     return false;
@@ -584,11 +585,12 @@ class ProximityPrices : public Prices {
       while (end < slotBounds.size() && slotBounds[end].geometry.run == first.run) ++end;
       float anywhere = 0.0f, chain = 0.0f, total = 0.0f, literal = 0.0f;
       int64_t width = 1 + (int64_t)first.first;
-      bool complete = true, allLiteral = true;
+      bool complete = true, allLiteral = true, wideLiteral = false;
       for (size_t i = start; i < end; ++i) {
         const auto& slot = slotBounds[i];
         complete &= slot.present();
         allLiteral &= slot.literal != NO_MATCH;
+        wideLiteral |= slot.wideLiteral;
         total = roundedClauseScore(total + slot.price);
         if (!std::isfinite(total)) return std::numeric_limits<float>::infinity();
         if (slot.literal != NO_MATCH) literal = roundedClauseScore(literal + slot.literal);
@@ -608,7 +610,8 @@ class ProximityPrices : public Prices {
       if (shares.whole == shares.start || !allLiteral) continue;
       const auto& run = weight.getQuery().getLayout()->runs[(size_t)first.run];
       width += (int64_t)run.end - 1 - slotBounds[end - 1].geometry.last;
-      if (values.empty() || std::ranges::any_of(values, [&](auto value) {
+      // The single-token width does not describe a run that can use a split.
+      if (wideLiteral || values.empty() || std::ranges::any_of(values, [&](auto value) {
             int64_t size = (int64_t)value.end - value.start;
             return size == width || (frequent && size == width + 1);
           })) {
@@ -657,7 +660,12 @@ class ProximityPrices : public Prices {
               // A posting hit establishes that a sparse row has a norm.
               float price = completionPrice(alternative.weight, *sim, field.length(doc));
               slot.price = std::max(slot.price, price);
-              if (*kind == ClosenessPlace::Kind::LITERAL) slot.literal = std::max(slot.literal, price);
+              // Pair membership does not say whether the second word is exact.
+              bool begunSplit = label.shape == ClosenessLabel::Shape::BEGUN_SPLIT;
+              if (*kind == ClosenessPlace::Kind::LITERAL || (begunSplit && label.literal)) {
+                slot.literal = std::max(slot.literal, price);
+                slot.wideLiteral |= begunSplit || label.shape == ClosenessLabel::Shape::SPLIT;
+              }
               priced.push_back({&label, price});
               singleKinds.push_back(*kind);
             }
@@ -1278,7 +1286,7 @@ public:
         for (const auto& original : originals) {
           if (std::ranges::equal(original.path, chosen)) continue;
           bool literal = std::ranges::any_of(original.fields, [&](int32_t field) {
-            return std::ranges::all_of(original.path, [&](int32_t e) { return hasLiteral((size_t)e, field, l, i); });
+            return std::ranges::all_of(original.path, [&](int32_t e) { return hasOriginal((size_t)e, field, l, i); });
           });
           if (!literal) continue;
           float literalText = 0.0f;

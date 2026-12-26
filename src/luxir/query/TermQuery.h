@@ -56,7 +56,11 @@ struct FieldBm25 {
   // shared is a scorer made before for the same statistics, or null.
   static FieldBm25 make(MemPool& pool, const CachedFieldInfo& field, const Similarity::TermStats& stats,
                         Similarity::BM25Scorer* shared = nullptr) {
-    Similarity similarity(field.bm25);
+    return make(pool, field, stats, Similarity(field.bm25), shared);
+  }
+
+  static FieldBm25 make(MemPool& pool, const CachedFieldInfo& field, const Similarity::TermStats& stats,
+                        Similarity similarity, Similarity::BM25Scorer* shared = nullptr) {
     FieldBm25 made{.scorer = shared};
     // Segments decide norms, as in at(); the schema may no longer list a field
     // that older segments still hold.

@@ -19,7 +19,7 @@ struct TypedScoreBatch {
   }
 
   LUXIR_NOINLINE static void singleton(float* base, const float* whole, size_t size, float* longer, float* exact,
-                                       closeness::Shares shares, float weight, float fieldFactor, float readingFactor) {
+                                       closeness::Shares shares, float weight, float fieldFactor, float readingFactor, bool wholeAtCaret) {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
@@ -31,7 +31,7 @@ struct TypedScoreBatch {
     for (size_t i = 0; i < size; ++i) {
       float literal = std::min(base[i], whole[i]);
       longer[i] = bound(base[i], base[i], shares.start);
-      exact[i] = bound(wholeText(literal, true), literal, shares.whole);
+      exact[i] = bound(wholeText(literal, wholeAtCaret), literal, shares.whole);
       base[i] = std::max(longer[i], exact[i]);
     }
   }
@@ -84,7 +84,7 @@ private:
   std::span<int32_t> docs;  // of a short list
   float highest = 0.0f;     // of any document
   ImpactsIndex impacts;
-  bool wholeRepair;
+  bool boostWhole;
   // For each distance, the first document or block that is not behind the last
   // windows, and the first group.
   std::array<int32_t, 2> at = {};
@@ -104,18 +104,18 @@ private:
 
 public:
   TermOutline(MemPool& pool, const TermsEnum::PostingsState& state, const Similarity::BM25Scorer& bm25,
-              float weight, bool once = false, uint8_t minNorm = 0, bool wholeRepair = false)
-      : wholeRepair(wholeRepair) {
+              float weight, bool once = false, uint8_t minNorm = 0, bool boostWhole = false)
+      : boostWhole(boostWhole) {
     if (state.docsEnd == state.docsStart) {
       docs = pool.make_span<int32_t>(1);
       docs[0] = state.pulsedDoc;
       highest = wholeText(roundedClauseScore(weight * (once ? bm25.score(1.0f, minNorm)
-          : minNorm ? bm25.score((float)std::max<int64_t>(1, state.totalTermFreq), minNorm) : bm25.highestScore())), wholeRepair);
+          : minNorm ? bm25.score((float)std::max<int64_t>(1, state.totalTermFreq), minNorm) : bm25.highestScore())), boostWhole);
       return;
     }
     auto& list = *pool.make<DocsOnlyEnum>(state);
     impacts.build(pool, list, bm25, weight, true, once, minNorm);
-    highest = wholeText(impacts.globalMaxImpact(), wholeRepair);
+    highest = wholeText(impacts.globalMaxImpact(), boostWhole);
     if (state.docFreq >= Postings::DOCS_BLOCK_SIZE) return;
     docs = pool.make_span<int32_t>((size_t)state.docFreq);
     for (int32_t& doc : docs) doc = list.nextDoc();
@@ -137,11 +137,11 @@ public:
       int32_t& first = group[distance];
       first = impacts.groupContainingFrom(first, windows.base);
       raise(windows, first, impacts.numGroups(), to, [&](int32_t g) { return impacts.groupLastDoc(g); },
-            [&](int32_t g) { return wholeText(impacts.maxGroupImpactInRange(g, g), wholeRepair); });
+            [&](int32_t g) { return wholeText(impacts.maxGroupImpactInRange(g, g), boostWhole); });
     } else {
       from = impacts.blockContainingFrom(from, windows.base);
       raise(windows, from, impacts.blockCount(), to, [&](int32_t b) { return impacts.lastDoc(b); },
-            [&](int32_t b) { return wholeText(impacts.impact(b), wholeRepair); });
+            [&](int32_t b) { return wholeText(impacts.impact(b), boostWhole); });
     }
   }
 };
@@ -292,7 +292,7 @@ public:
       const auto& bm25 = *a.bm25.at(pool, segment, weight.getField(a.field)).second;
       for (size_t i = 0; i <= (size_t)split; i++) {
         auto* info = split ? a.halves[i] : a.info;
-        lists[i] = pool.make<TermOutline>(pool, *info->docsState((size_t)segment.ord), bm25, a.weight, false, minNorm, a.wholeRepair);
+        lists[i] = pool.make<TermOutline>(pool, *info->docsState((size_t)segment.ord), bm25, a.weight, false, minNorm, a.wholeAtCaret());
       }
     }
     if (!split) return lists[0]->raise(windows, distance, mostBlocks, to);
@@ -361,12 +361,13 @@ private:
       } else if (begunPair) {
         to[w] = std::max(to[w], std::min(base, whole[w]));
       } else {
-        float boosted = wholeText(std::min(base, whole[w]), true);
+        float boosted = wholeText(std::min(base, whole[w]), a.wholeAtCaret(true));
         to[w] = std::max({to[w], base, boosted});
       }
     }
     if constexpr (Singleton) {
-      TypedScoreBatch::singleton(to, whole.data(), size, longerLimit, exactLimit, shares, weightOfBonus, factor, readingFactor);
+      TypedScoreBatch::singleton(to, whole.data(), size, longerLimit, exactLimit, shares, weightOfBonus, factor,
+                                 readingFactor, a.wholeAtCaret(true));
     }
   }
 };
@@ -504,7 +505,7 @@ private:
           if (exact < doc) exact = whole->advance(doc);
           wholeWord = exact == doc;
         }
-        offer(at, wholeText(value, wholeWord), wholeWord);
+        offer(at, value, wholeWord);
       }
 
       template<class Offer>
@@ -573,7 +574,7 @@ private:
         auto* bm25 = CachedFieldInfo::normFree(*field) ? a.bm25.normFree : a.bm25.scorer;
         if (a.completion) {
           float score = completionPrice(a.weight, *bm25, minNorm);
-          return wholeText(score, a.wholeCount(segment.ord) > 0);
+          return wholeText(score, a.wholeAtCaret(a.wholeCount(segment.ord) > 0));
         }
         auto upper = [&](const CachedTermInfo& term) {
           const auto& state = *term.docsState((size_t)segment.ord);
@@ -591,9 +592,9 @@ private:
           return score;
         };
         float score = a.phrase ? std::min(upper(*a.halves[0]), upper(*a.halves[1])) : upper(*a.info);
-        return wholeText(roundedClauseScore(a.weight * score), a.wholeRepair);
+        return wholeText(roundedClauseScore(a.weight * score), a.wholeAtCaret());
       }
-      return wholeText(roundedClauseScore(a.weight * a.bm25.highestScore()), a.wholeRepair);
+      return wholeText(roundedClauseScore(a.weight * a.bm25.highestScore()), a.wholeAtCaret());
     }
 
     template<class Offer>
@@ -734,9 +735,9 @@ private:
       if (next[t] > wanted.docs[(size_t)wanted.count - 1]) continue;
       if (!row.found) std::fill_n(scores, size, NO_MATCH);
       row.found = true;
-      const bool wholeRepair = terms[t].alternative->wholeRepair;
+      const auto& a = *terms[t].alternative;
       auto offer = [&](int32_t at, float price, bool exact) LUXIR_INLINE {
-        price = wholeText(price, wholeRepair);
+        price = wholeText(price, a.wholeAtCaret(exact));
         capture.hit((size_t)(&row - rows.data()), t, at, price, scores[at], exact);
         scores[at] = std::max(scores[at], price);
       };
@@ -1054,16 +1055,16 @@ private:
             float price;
             if (completion) {
               if (pair && (!first || (*first)[n] == 0)) continue;
-              price = wholeText(bound.one[n], exact);
+              price = wholeText(bound.one[n], a.wholeAtCaret(exact));
             } else {
               if (frequencies[i] == 0) continue;
-              price = wholeText(roundedClauseScore(a.weight * upper[i]), a.wholeRepair);
+              price = wholeText(roundedClauseScore(a.weight * upper[i]), a.wholeAtCaret());
             }
             (*row.scores)[i] = std::max((*row.scores)[i], price);
             if (units) {
               float u = bound.one[n];
               (*units)[i] = std::max((*units)[i], u);
-              if (j.literal[t] && (!completion || exact)) (*literal)[i] = std::max((*literal)[i], u);
+              if (j.literal[t] && (!completion || exact || pair)) (*literal)[i] = std::max((*literal)[i], u);
             }
           }
         }
