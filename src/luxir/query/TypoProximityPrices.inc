@@ -82,6 +82,7 @@ class ProximityPrices : public Prices {
     Windows windows;
     std::array<Floats, KINDS> upper;
     std::array<float, KINDS> factors = {};
+    std::bitset<BATCH> lonePrefix;
     uint8_t active = 0;
   };
 
@@ -111,6 +112,7 @@ class ProximityPrices : public Prices {
   float mostFieldFactor = 0.0f;
   std::array<float, 2> mostWhole = {};
   int32_t singleField = -1;
+  bool prefixWithOthers = false;
   std::span<const Original> originals;
   std::vector<int32_t, MemPool::allocator<int32_t>>& chosen;
   std::vector<int32_t, MemPool::allocator<int32_t>>& challenger;
@@ -1031,6 +1033,9 @@ public:
       int32_t f = terms[0].alternative->field;
       if (plan.edges[0].geometry[(size_t)f].run >= 0) singleField = f;
     }
+    prefixWithOthers = fixedPath && paths.places() == 1 && fields.size() == 1 && tie == 0.0f && terms.size() > 1
+        && rows[0].end == 1 && labels[0]->label.shape == ClosenessLabel::Shape::PREFIX && labels[0]->label.literal
+        && plan.edges[0].geometry[0].run >= 0;
 
     if (singleField >= 0 && terms[0].alternative->wholeCount(segment.ord) > 0) {
       exactLabel = labels[0]->label;
@@ -1052,18 +1057,23 @@ public:
     for (size_t l = 0; l < limits(); ++l) highest[l] = initial[l][0];
   }
 
-  bool groupKinds() const { return kinds && singleField < 0; }
+  bool groupKinds() const { return kinds && singleField < 0 && !prefixWithOthers; }
 
   void look(const Windows& windows, Outline::Distance distance, uint32_t wanted, int64_t mostBlocks,
             std::span<Floats> limits, const NormMask* candidates = nullptr, float floor = 0.0f) {
     pollReadRequest();
     bool collectKinds = kinds && candidates && distance == Outline::CLOSE;
-    bool singleton = singleField >= 0 && wanted != 0;
-    if (collectKinds) kinds->windows = windows;
+    bool mixed = prefixWithOthers && wanted != 0;
+    bool singleton = (singleField >= 0 || mixed) && wanted != 0;
+    if (collectKinds) {
+      kinds->windows = windows;
+      kinds->lonePrefix.reset();
+    }
     if (singleton) {
-      const auto& field = fields[(size_t)singleField];
       const auto& a = *terms[0].alternative;
-      auto& out = limits[0];
+      const auto& field = fields[(size_t)a.field];
+      Floats ceiling;
+      auto& out = mixed ? ceiling : limits[0];
       Floats scratch[2];
       auto* longer = collectKinds ? kinds->upper[0].data() : scratch[0].data();
       auto* exact = collectKinds ? kinds->upper[1].data() : scratch[1].data();
@@ -1071,6 +1081,22 @@ public:
                                   expansions[a.completion->slot], candidates,
                                   field.factor, field.shares.single, plan.weight, lanes[0].factor,
                                   longer, exact);
+      if (mixed) {
+        // Reuse the segment ceiling only where another spelling may match.
+        raiseRows(windows, distance, wanted, mostBlocks, candidates, nullptr, 1);
+        bool trackExact = collectKinds && a.wholeCount(segment.ord) > 0;
+        for (size_t w = 0; w < windows.count(); ++w) {
+          uint32_t other = 0;
+          for (const auto& row : rows.subspan(1)) {
+            if (row.found && (*row.scores)[w] != NO_MATCH) other |= row.lanes;
+          }
+          for (size_t l = 0; l < limits.size(); ++l) {
+            if (wanted >> l & 1) limits[l][w] = other >> l & 1 ? highest[l] : ceiling[w];
+            else limits[l][w] = NO_MATCH;
+          }
+          if (trackExact && other == 0) kinds->lonePrefix.set(w);
+        }
+      }
     } else if (collectKinds) {
       size_t size = windows.count();
       for (auto& upper : kinds->upper) std::fill_n(upper.begin(), size, NO_MATCH);
@@ -1110,12 +1136,15 @@ public:
     kinds->windows.end = 0;
     bool used = false;
     for (size_t i = 0; i < windows.count(); ++i) {
+      if (prefixWithOthers && !kinds->lonePrefix.test(i)) continue;
+      bool prefix = singleField >= 0 || prefixWithOthers;
+      uint8_t active = prefix ? 3 : kinds->active;
       uint8_t allowed = 0;
-      for (uint8_t all = kinds->active; all != 0; all &= (uint8_t)(all - 1)) {
+      for (uint8_t all = active; all != 0; all &= (uint8_t)(all - 1)) {
         int32_t k = std::countr_zero(all);
         if (kinds->upper[(size_t)k][i] >= floor) allowed |= (uint8_t)(1u << k);
       }
-      if (allowed == kinds->active) continue;
+      if (allowed == active) continue;
       used = true;
       int32_t from = std::max(start, windows.base + ((int32_t)i << windows.shift));
       int32_t to = (int32_t)std::min<int64_t>(end, (int64_t)windows.base + ((int64_t)(i + 1) << windows.shift));
@@ -1133,7 +1162,7 @@ public:
         keep([](size_t, int32_t, int32_t, int32_t) { return 0ull; });
         continue;
       }
-      if (singleField < 0) {
+      if (!prefix) {
         keep([&](size_t word, int32_t, int32_t, int32_t) { return matches.kindWord(allowed, word); });
         continue;
       }

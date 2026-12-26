@@ -133,10 +133,10 @@ TEST(TypoOracleTest, freeReplacements) {
   docs.back().deleted = true;
   EXPECT_EQ(scores(docs, q), (Scores{0.5f * (webcam + color), web + web + color, 0, 0}));
 
-  // A split tied with the closest correction costs half.
+  // This split ties the one-edit correction and occurs more than ten times as often as chance.
   docs = {doc({"ice cream"}), doc({"icecreams"}), doc({"icecreamsx"})};
   EXPECT_EQ(scores(docs, query("icecream")),
-            (Scores{0.5f * idf(1, 3), idf(1, 3), 0.25f * idf(1, 3)}));
+            (Scores{idf(1, 3), idf(1, 3), 0.25f * idf(1, 3)}));
   docs[0] = doc({"ice"});
   EXPECT_EQ(scores(docs, query("icecream")), (Scores{0, idf(1, 3), 0.25f * idf(1, 3)}));
   // A marked form and a correction each get their own price.
@@ -297,7 +297,7 @@ TEST(TypoOracleTest, optionalWords) {
   q = query("summer iphonx*");
   q.minMatch = 1;
   EXPECT_EQ(scores({doc({"iphonez"}), doc({"summer"}), doc({"summer iphonez"})}, q),
-            (Scores{0.2f * idf(2, 3), idf(2, 3), idf(2, 3) + 0.2f * idf(2, 3)}));
+            (Scores{idf(2, 3), idf(2, 3), idf(2, 3) + idf(2, 3)}));
 
   // A repeated word counts and scores as often as it was typed.
   q = query("red red blue blue");
@@ -549,6 +549,7 @@ TEST(TypoOracleTest, originalSegmentationAndTypedPositionsBelongToTheField) {
 TEST(TypoOracleTest, linksStartAtTheEndOfASplit) {
   auto q = query("bladeru* movie");
   q.loosest = Reading::SPACING;
+  q.lengths = std::pair(100, 100);
   q.closeness = 1.0f;
   std::vector docs{doc({"blade runner movie"}), doc({"blade", "runner movie"}), doc({"blade running"})};
   Oracle reference(docs, q);
@@ -761,21 +762,21 @@ TEST(TypoOracleTest, wordAtTheCaret) {
   std::vector docs{doc({"iphone"}), doc({"iphones"}), doc({"iphonic"}), doc({"x"})};
   float u = idf(2, 4);
   EXPECT_EQ(scores(docs, query("iphone*")), (Scores{u * 1.1f, u, 0.2f * u, 0}));
-  // Nothing begins like it: the largest frequency of the corrections.
+  // Nothing begins like it. The nearest repairs share the same frequency.
   docs.push_back(doc({"iphone"}));
   u = idf(2, 5);
-  EXPECT_EQ(scores(docs, query("iphonx*")), (Scores{0.2f * u, 0.2f * u, 0.2f * u, 0, 0.2f * u}));
+  EXPECT_EQ(scores(docs, query("iphonx*")), (Scores{1.1f * u, u, u, 0, 1.1f * u}));
   // Something does: its own. A split does not make them a further edit.
   u = idf(1, 4);
   EXPECT_EQ(scores({doc({"iphonxa"}), doc({"iphonez"}), doc({"iphonez"}), doc({"iph onxyz"})},
                    query("iphonx*")), (Scores{u, 0.2f * u, 0.2f * u, 0.5f * u}));
-  // Explicit lengths apply at the caret. The shorter indexed word is also
-  // eligible as a whole-word correction when nothing begins as typed.
+  // Explicit lengths apply at the caret. A repair can qualify as a beginning
+  // even when it is too many edits away as a whole word.
   u = idf(2, 5);
   auto five = query("iphox*");
   five.lengths = std::pair(5, 9);
-  EXPECT_EQ(scores(docs, five), (Scores{0.2f * u, 0.2f * u, 0.2f * u, 0, 0.2f * u}));
-  EXPECT_EQ(scores(docs, query("iphonex*")), (Scores{0.2f * u, 0.2f * u, 0, 0, 0.2f * u}));
+  EXPECT_EQ(scores(docs, five), (Scores{u, u, u, 0, u}));
+  EXPECT_EQ(scores(docs, query("iphonex*")), (Scores{1.1f * u, 1.1f * u, 1.1f * (0.25f * u), 0, 1.1f * u}));
   // tf 1, once per document.
   EXPECT_EQ(scores({doc({"ab ac ad"}), doc({"ab x x"})}, query("a*", 1.2f))[0],
             scores({doc({"ab ac ad"}), doc({"ab x x"})}, query("a*", 1.2f))[1]);
@@ -785,9 +786,20 @@ TEST(TypoOracleTest, wordAtTheCaret) {
   EXPECT_EQ(scores({doc({"ice cream"}), doc({"icecreams"})}, query("icecre*")),
             (Scores{0.5f * idf(1, 2), idf(1, 2)}));
   EXPECT_EQ(scores({doc({"tshirts"})}, query("t shi*")), (Scores{0.5f * idf(1, 1)}));
-  // No marks.
-  EXPECT_EQ(scores({doc({"wi-fi"})}, query("wifi*")), (Scores{0}));
-  EXPECT_EQ(scores({doc({"wi-fi"})}, query("wi fi*")), (Scores{0}));
+  // Marks are exact whole forms, even at the caret.
+  EXPECT_EQ(scores({doc({"wi-fi"})}, query("wifi*")), (Scores{idf(1, 1)}));
+  EXPECT_EQ(scores({doc({"wi-fi"})}, query("wi fi*")), (Scores{0.5f * idf(1, 1)}));
+}
+
+TEST(TypoOracleTest, caretPresenceCountsOnlyLiveLiteralMatches) {
+  auto q = query("blad*");
+  q.fields.push_back({.name = "body", .complete = false});
+  std::vector docs{doc({"blade"}), doc({}, {"glad"})};
+  EXPECT_EQ(Oracle(docs, q).word(0).count, 1);
+  EXPECT_FALSE(Oracle(docs, q).match(1));
+  docs[0].deleted = true;
+  EXPECT_EQ(Oracle(docs, q).word(0).count, 0);
+  EXPECT_EQ(Oracle(docs, q).match(1)->parts.front().spellings[1]->from, Reading::TYPED);
 }
 
 TEST(TypoOracleTest, caretBeforeFinishedWords) {
@@ -801,9 +813,10 @@ TEST(TypoOracleTest, caretBeforeFinishedWords) {
 TEST(TypoOracleTest, beginningKeepsOnlyNearestCorrections) {
   auto q = query("abcdefghij*");
   std::vector docs{doc({"abcdefghik"}), doc({"abcdefghxk"}), doc({"abcdefghxk"}), doc({"abcdefghijz"})};
-  EXPECT_EQ(scores(docs, q), (Scores{0.2f * idf(1, 4), 0, 0, idf(1, 4)}));
+  EXPECT_EQ(scores(docs, q), (Scores{0.2f * idf(2, 4), 0.2f * (0.25f * idf(2, 4)), 0.2f * (0.25f * idf(2, 4)), idf(1, 4)}));
   docs.pop_back();
-  EXPECT_EQ(scores(docs, q), (Scores{0.2f * idf(1, 3), 0, 0}));
+  float peak = 1.1f * idf(2, 3);
+  EXPECT_EQ(scores(docs, q), (Scores{peak, 0.25f * peak, 0.25f * peak}));
   // The high-count term beats byte order. Among equal counts the last bytes
   // lose the 64th slot. All 65 candidates are one substitution away.
   docs.clear();

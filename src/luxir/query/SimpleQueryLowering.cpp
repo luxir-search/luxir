@@ -627,8 +627,10 @@ private:
       }
       proximity = p;
     }
+    int32_t remaining = words.mayLack
+        ? (int32_t)std::ranges::count_if(words.text.words.places, [](const auto& place) { return place.needed; }) : -1;
     *out = {words.text.words, minMatch < words.places() ? minMatch : 0, opts.tie,
-            words.text.layout, proximity, words.mayLack};
+            words.text.layout, proximity, remaining};
     return {.words = out, .path = words.fields().front().target->path};
   }
 
@@ -683,6 +685,17 @@ private:
     return out;
   }
 
+  static bool requiresScoringMatch(const SimpleQueryNode& q) {
+    if (!q.clauses) return q.words || q.quote || (q.unit && !std::holds_alternative<bool>(q.unit->kind)
+        && !std::holds_alternative<api::ExistsQuery>(q.unit->kind)
+        && !std::holds_alternative<api::ConstantScoreQuery>(q.unit->kind));
+    const auto& clauses = *q.clauses;
+    if (std::ranges::any_of(clauses.required, requiresScoringMatch)) return true;
+    int32_t minimum = clauses.required.empty() && clauses.filter.empty() ? std::max(1, clauses.min_match)
+                                                                        : clauses.min_match;
+    return minimum > std::ranges::count_if(clauses.optional, std::not_fn(requiresScoringMatch));
+  }
+
   // Plain words of a list with the same fields and occurrence are looked up
   // together, in the order they are typed: a document may have two of them
   // written as one, and the reading of the whole decides how they score.  A unit
@@ -730,6 +743,19 @@ private:
       words = noted(together.size() < operands.size() ? gather(together, relaxes) : std::move(words));
       if (!clause.required && votes) voting.emplace_back(out.size(), std::move(words));
       out.push_back({!clause.required && votes ? SimpleQueryNode{} : node(words, clause.required ? 0 : 1), clause.required});
+    }
+    for (Clause& clause : out) {
+      if (!clause.q.words || clause.q.words->min_remaining != 0) continue;
+      bool beside = std::ranges::any_of(out, [&](const Clause& other) {
+        return &other != &clause && other.required
+            && (!other.q.words || other.q.words->min_remaining != 0) && requiresScoringMatch(other.q);
+      });
+      if (!beside) {
+        auto* words = api::build::allocMessage<SimpleQueryWords>(arena);
+        *words = *clause.q.words;
+        words->min_remaining = 1;
+        clause.q.words = words;
+      }
     }
     clauses = std::move(out);
     if (!voting.empty()) countPlaces(clauses, voting, filters, minMatch);

@@ -322,125 +322,157 @@ Query::Weight* PrefixFrequency::createWeight(int32_t flags, float multiplier) co
   return query.createWeight(context, flags, multiplier);
 }
 
-bool PrefixFrequency::hasLiveMatch(std::span<const PrefixFrequency> fields) {
-  for (const auto& field : fields) {
-    auto& stats = *field.admittedUse().prefixStats;
-    if (stats.live == 1) return true;
-    if (stats.live == 0) continue;
-    auto segments = field.context.topReader.segments();
-    for (const auto& segment : segments) {
-      const auto& leaf = stats.segments[(size_t)segment.ord];
-      if (leaf.upper() > 0 && leaf.lower() > segment.numDeletes()) {
-        stats.live = 1;
-        return true;
-      }
-    }
-    Query::Weight* weight = nullptr;
-    for (auto& segment : segments) {
-      if (stats.segments[(size_t)segment.ord].upper() == 0 || segment.numLive() == 0) continue;
-      if (!weight) weight = field.createWeight(0);
-      MemPool scratch;
-      auto release = scope_guard([&] { weight->releaseSegmentState(segment); });
-      auto* scorer = weight->createScorer(scratch, segment);
-      if (!scorer) continue;
-      const auto* live = segment.liveDocSet();
-      int32_t examined = 0;
-      for (int32_t doc; (doc = scorer->next()) != PostingsReader::END;) {
-        if (!live || live->get(doc)) {
-          stats.live = 1;
-          return true;
-        }
-        if ((++examined & 4095) == 0) pollReadRequest();
-      }
-    }
-    stats.live = 0;
-  }
-  return false;
+static auto liveBounds(const PrefixUseStats::Segment& leaf, const IndexReader::Segment& segment) {
+  if (leaf.exact >= 0) return std::pair(leaf.exact, leaf.exact);
+  return std::pair(std::max(leaf.witnessed, leaf.lower() - segment.numDeletes()),
+                   std::min(leaf.upper(), segment.numLive()));
 }
 
-bool PrefixFrequency::atMost(std::span<const PrefixFrequency> fields, int64_t threshold) {
+std::pair<int64_t, int64_t> PrefixFrequency::liveBounds(bool hasDeletes) const {
+  auto& facts = *admittedUse().prefixStats;
+  if (!hasDeletes) return {facts.field.lower, facts.field.upper};
+  int64_t lower = 0, upper = 0;
+  for (const auto& segment : context.topReader.segments()) {
+    auto [lo, hi] = luxir::liveBounds(facts.segments[(size_t)segment.ord], segment);
+    lower += lo;
+    upper += hi;
+  }
+  return {lower, upper};
+}
+
+static int32_t witnessPrefix(Query::Context& context, MultiTermQuery& query, IndexReader::Segment& segment,
+                             int32_t needed, int32_t largest) {
+  auto& field = *context.getCachedFieldInfo(query.getField());
+  context.bindDictionaries(field);
+  const auto& record = *field.segInfos.at(segment);
+  MemPool scratch;
+  TermsEnum terms(scratch, segment.postingsReader(), record);
+  auto& accepted = *query.createFilteredEnum(scratch, terms);
+  ReadRequestPoll check;
+  while (accepted.next()) {
+    check();
+    if (needed == 1) {
+      if (context.hasLivePosting(segment, record, terms, segment.numDeletes())) return 1;
+      continue;
+    }
+    // One long list can establish a small lower bound without opening the union.
+    auto run = terms.readDocFreqs(accepted.acceptedRun());
+    if (run.largest != largest) continue;
+    int64_t ord = -1;
+    terms.forEachHeavyInRun(run.terms, largest - 1, [&](int64_t at, int32_t) { ord = at; });
+    terms.seekOrd(ord);
+    DocsOnlyEnum docs(terms.docsState());
+    const auto& live = *segment.liveDocSet();
+    int32_t seen = 0;
+    for (int32_t doc; seen < needed && (doc = docs.nextDoc()) != PostingsReader::END;) {
+      check();
+      seen += live.get(doc);
+    }
+    return seen;
+  }
+  return 0;
+}
+
+bool PrefixFrequency::atMost(int64_t threshold) const {
   pollReadRequest();
-  if (threshold < 0) return false;
-  for (const auto& field : fields) {
-    field.assertPlanning();
-    assert(!field.context.hasCatalogRestriction());
-    if (field.statistics().lower > threshold) return false;
+  assertPlanning();
+  assert(!context.hasCatalogRestriction());
+  auto* admitted = context.filterUses->find(key);
+  assert(admitted && admitted->prefixStats);
+  auto& use = *admitted;
+  auto& facts = *use.prefixStats;
+  auto segments = context.topReader.segments();
+  using Bounds = std::pair<int32_t, int32_t>;
+  std::vector<std::pair<size_t, Bounds>> unknown;
+  int64_t lower = 0, upper = 0;
+  for (auto& segment : segments) {
+    size_t ord = (size_t)segment.ord;
+    auto& leaf = facts.segments[ord];
+    auto [lo, hi] = luxir::liveBounds(leaf, segment);
+    if (lo != hi) {
+      if (segment.numDeletes()) {
+        if (auto* docs = use.effectiveDocSet(ord, context.topReader)) leaf.exact = (int32_t)docs->card();
+      } else if (auto known = use.cardinality(ord)) {
+        leaf.exact = *known;
+      } else if (auto docs = use.look(ord)) {
+        leaf.exact = docs->card();
+      }
+      if (leaf.exact >= 0) lo = hi = leaf.exact;
+      else unknown.push_back({ord, {lo, hi}});
+    }
+    lower += lo;
+    upper += hi;
   }
 
-  std::vector<size_t> unknown;
-  for (const auto& field : fields) {
-    auto& use = field.admittedUse();
-    auto& facts = *use.prefixStats;
-    int64_t lower = facts.field.lower, upper = facts.field.upper;
-    if (upper <= threshold) continue;
-    unknown.clear();
-    auto gap = [&](size_t ord) { return facts.segments[ord].upper() - facts.segments[ord].lower(); };
-    auto account = [&](const PrefixUseStats::Segment& leaf) {
-      assert(leaf.lower() <= leaf.exact && leaf.exact <= leaf.upper());
-      lower += leaf.exact - leaf.lower();
-      upper -= leaf.upper() - leaf.exact;
-    };
-    for (size_t ord = 0; ord < facts.segments.size() && upper > threshold; ++ord) {
+  if (threshold < lower || upper <= threshold) return upper <= threshold;
+  if (threshold == 0) {
+    for (const auto& [ord, bounds] : unknown) {
       auto& leaf = facts.segments[ord];
-      if (gap(ord) == 0) continue;
-      if (leaf.exact < 0) {
-        auto known = use.cardinality(ord);
-        if (!known) {
-          if (auto set = use.look(ord)) known = set->card();
-        }
-        if (known) leaf.exact = *known;
-        else unknown.push_back(ord);
+      if (witnessPrefix(context, query, segments[ord], 1, leaf.terms.largest)) {
+        leaf.witnessed = 1;
+        if (SkipStats::enabled) SkipStats::prefixProofDocs += 1;
+        return false;
       }
-      if (leaf.exact >= 0) account(leaf);
-      if (lower > threshold) return false;
+      leaf.exact = 0;
     }
-    if (upper <= threshold) continue;
-
-    std::ranges::sort(unknown, std::greater{}, gap);
-    using Weight = MultiTermQuery::Weight;
-    using Mode = Weight::ScorerMode;
-    Weight* weights[2]{};
-    auto segments = field.context.topReader.segments();
-    for (size_t ord : unknown) {
-      pollReadRequest();
-      const int64_t needed = threshold - lower + 1;
-      auto& leaf = facts.segments[ord];
-      bool full = needed >= gap(ord);
-      // The field lower bound already includes this segment's lower bound.
-      int32_t stop = full ? leaf.upper() : leaf.lower() + (int32_t)needed;
-      auto*& weight = weights[full];
-      if (!weight) {
-        weight = static_cast<Weight*>(field.createWeight(
-            full ? 0 : Query::NEED_SCORES | Query::ALLOW_PRUNING));
-      }
-      MemPool scratch;
-      auto& segment = segments[ord];
-      auto release = scope_guard([&] { weight->releaseSegmentState(segment); });
-      auto* supplier = weight->scorerSupplier(scratch, segment, Query::SupplierExecutionMode::RAW_MEMBERSHIP);
-      int32_t count = 0;
-      if (supplier) {
-        auto plan = supplier->makePlanContext(Query::Demand::fromLeadCost(stop));
-        if (!full && stop <= DocsEnumMeta::L1_DOCS) {
-          plan.multiTermScorerMode = (size_t)leaf.terms.terms > Weight::MAX_LAZY_TERMS
-              ? Mode::FORCE_HEAP : Mode::FORCE_WINDOWED;
-        }
-        auto* scorer = supplier->resolve(scratch, plan)->build(scratch);
-        if (scorer && full) {
-          count = weight->countGathered(segment, plan, use);
-        } else if (scorer) {
-          while (count < stop && scorer->next() != PostingsReader::END) {
-            if ((++count & 4095) == 0) pollReadRequest();
-          }
-          if (SkipStats::enabled) SkipStats::prefixProofDocs += count;
-          if (count == stop) return false;
-        }
-      }
-      leaf.exact = count;
-      use.recordCardinality(ord, count);
-      account(leaf);
-      if (lower > threshold) return false;
-      if (upper <= threshold) break;
+    return true;
+  }
+  std::ranges::sort(unknown, std::greater{}, [](const auto& segment) {
+    return segment.second.second - segment.second.first;
+  });
+  using Weight = MultiTermQuery::Weight;
+  using Mode = Weight::ScorerMode;
+  Weight* weights[2]{};
+  for (auto [ord, bounds] : unknown) {
+    auto [lo, hi] = bounds;
+    auto& segment = segments[ord];
+    auto& leaf = facts.segments[ord];
+    bool full = threshold - lower + 1 >= hi - lo;
+    int32_t stop = full ? hi : lo + (int32_t)(threshold - lower + 1);
+    if (!full && segment.numDeletes() && leaf.terms.largest >= stop) {
+      int32_t seen = witnessPrefix(context, query, segment, stop, leaf.terms.largest);
+      if (SkipStats::enabled) SkipStats::prefixProofDocs += seen;
+      leaf.witnessed = std::max(leaf.witnessed, seen);
+      if (seen == stop) return false;
     }
+    auto*& weight = weights[full];
+    if (!weight) {
+#ifndef NDEBUG
+      if (context.logicalValidationActive()) query.validateLogical(context.planningContext());
+#endif
+      weight = static_cast<Weight*>(createWeight(full ? 0 : Query::NEED_SCORES | Query::ALLOW_PRUNING));
+    }
+    MemPool scratch;
+    auto release = scope_guard([&] { weight->releaseSegmentState(segment); });
+    auto* supplier = weight->scorerSupplier(scratch, segment, Query::SupplierExecutionMode::RAW_MEMBERSHIP);
+    int32_t count = 0;
+    if (supplier) {
+      auto plan = supplier->makePlanContext(Query::Demand::fromLeadCost(stop));
+      if (!full && stop <= DocsEnumMeta::L1_DOCS) {
+        plan.multiTermScorerMode = (size_t)leaf.terms.terms > Weight::MAX_LAZY_TERMS
+            ? Mode::FORCE_HEAP : Mode::FORCE_WINDOWED;
+      }
+      auto* scorer = supplier->resolve(scratch, plan)->build(scratch);
+      auto* live = segment.liveDocSet();
+      if (scorer && full && !live) {
+        count = weight->countGathered(segment, plan, use);
+      } else if (scorer) {
+        for (int32_t doc; count < stop && (doc = scorer->next()) != PostingsReader::END;) {
+          if (!live || live->get(doc)) ++count;
+          if ((doc & 4095) == 0) pollReadRequest();
+        }
+      }
+      if (SkipStats::enabled) SkipStats::prefixProofDocs += count;
+    }
+    if (count == stop && !full) {
+      leaf.witnessed = count;
+      return false;
+    }
+    leaf.exact = count;
+    if (!segment.numDeletes()) use.recordCardinality(ord, count);
+    lower += count - lo;
+    upper -= hi - count;
+    if (lower > threshold || upper <= threshold) return upper <= threshold;
   }
   return true;
 }

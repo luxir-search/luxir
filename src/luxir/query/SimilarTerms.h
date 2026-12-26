@@ -25,6 +25,7 @@ struct SimilarTerm {
   std::string_view term;
   int edits;
   std::span<Similarity::TermStats> stats;  // By field, summed over the segments added so far.
+  std::span<int64_t> liveLower = {};  // By field, only for readers with deletes.
 
   // Documents in the field that has the term in most.
   int64_t count() const {
@@ -32,6 +33,8 @@ struct SimilarTerm {
     for (const auto& field : stats) most = std::max(most, field.docFreq);
     return most;
   }
+
+  int64_t leastLive() const { return liveLower.empty() ? count() : std::ranges::max(liveLower); }
 };
 
 // Merges the similar terms of a reader's segments, and of the fields searched
@@ -40,14 +43,16 @@ struct SimilarTerm {
 class SimilarTerms {
   MemPool& pool;  // Holds the term bytes and the statistics.
   size_t fields;
+  bool hasDeletes;
   boost::unordered_flat_map<std::string_view, uint32_t, PackedTermHash, PackedTermEqual> index;
   std::vector<SimilarTerm> terms;
 
 public:
-  explicit SimilarTerms(MemPool& pool, size_t fields = 1) : pool(pool), fields(fields) {}
+  explicit SimilarTerms(MemPool& pool, size_t fields = 1, bool hasDeletes = false)
+      : pool(pool), fields(fields), hasDeletes(hasDeletes) {}
 
   // Adds one segment's range (see visitSimilar) and returns its summed docFreq.
-  int64_t add(TermsEnum& te, const SimilarRange& range, size_t field = 0) {
+  int64_t add(TermsEnum& te, const SimilarRange& range, size_t field = 0, int32_t deletes = 0) {
     int64_t docFreqs = 0;
     te.seekOrd(range.lo);
     for (int64_t ord = range.lo; ord < range.hi; ord++) {
@@ -59,10 +64,13 @@ public:
         if (!bytes.empty()) memcpy(copy, bytes.data(), bytes.size());
         std::string_view term(copy, bytes.size());
         found = index.emplace(term, (uint32_t)terms.size()).first;
-        terms.push_back({term, range.edits, pool.make_span_zeroed<Similarity::TermStats>(fields)});
+        terms.push_back({term, range.edits, pool.make_span_zeroed<Similarity::TermStats>(fields),
+                         hasDeletes ? pool.make_span_zeroed<int64_t>(fields) : std::span<int64_t>()});
       }
-      auto& stats = terms[found->second].stats[field];
+      auto& term = terms[found->second];
+      auto& stats = term.stats[field];
       int32_t docFreq = te.docFreq();
+      if (hasDeletes) term.liveLower[field] += std::max(0, docFreq - deletes);
       stats.docFreq += docFreq;
       stats.totalTermFreq += te.totalTermFreq();
       docFreqs += docFreq;
@@ -72,6 +80,7 @@ public:
 
   // In no useful order.
   std::span<const SimilarTerm> all() const { return terms; }
+  std::span<SimilarTerm> all() { return terms; }
 
   // Null if no segment had the term. Not after removeIf() or best().
   const SimilarTerm* find(std::string_view term) const {

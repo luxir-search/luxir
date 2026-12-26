@@ -43,6 +43,10 @@ namespace {
 constexpr int32_t END = PostingsReader::END;
 constexpr float NO_MATCH = -std::numeric_limits<float>::infinity();
 constexpr float WHOLE_COMPLETION = 1.1f;
+
+float wholeText(float score, bool whole) {
+  return whole ? roundedClauseScore(score * WHOLE_COMPLETION) : score;
+}
 constexpr float OMISSION_FACTORS[] = {1.0f, 0.1f, 0.01f};
 static_assert(std::size(OMISSION_FACTORS) == TypoQuery::MAX_OMISSIONS + 1);
 
@@ -76,6 +80,7 @@ public:
     int32_t field;
     Reading from;
     float weight;    // the field's, times the spelling's discount
+    bool wholeRepair;
     std::array<CachedTermInfo*, 2> halves = {};  // the terms of a pair, for its scores
     FieldBm25 bm25 = {};  // one for all corrections in a field
     Completion* completion = nullptr;
@@ -171,13 +176,15 @@ public:
           bool begun = !s.begun.empty();
           bool split = s.kind == Spelling::Kind::SPLIT && !begun;
           bool completes = s.kind == Spelling::Kind::COMPLETION;
+          bool correctedBeginning = completes && s.edits > 0;
           if ((split || completes || begun) && scored) context.bindDeferredFieldNorms(query, *fields[f]);
           Alternative& a = alternatives.emplace_back(Alternative{
-              .info = split || begun || (completes && s.caretCorrection) ? nullptr
+              .info = split || begun || correctedBeginning ? nullptr
                   : context.getDeferredTermInfo(query, *fields[f], s.term,
                       TERM_STATS | TERM_DOCS | (scored ? FIELD_NORMS : 0) | (positions ? TERM_POSITIONS : 0)),
               .phrase = split ? &s.phrase(context, typedFields[f].name) : nullptr,
-              .field = (int32_t)f, .from = s.from, .weight = typedFields[f].weight * s.discount});
+              .field = (int32_t)f, .from = s.from, .weight = typedFields[f].weight * s.discount,
+              .wholeRepair = s.wholeRepair});
           if (completes) {
             auto& prefixQuery = *s.prefixes[f];
 #ifndef NDEBUG
@@ -207,7 +214,7 @@ public:
             proximity->fields[f].hasBegun |= completes || begun;
             using Shape = ClosenessLabel::Shape;
             Shape shape = begun ? Shape::BEGUN_SPLIT : split ? Shape::SPLIT :
-                completes ? s.caretCorrection ? Shape::TERMS : Shape::PREFIX : Shape::TERM;
+                correctedBeginning ? Shape::TERMS : completes ? Shape::PREFIX : Shape::TERM;
             std::span<const std::string_view> terms;
             if (shape == Shape::TERMS) terms = static_cast<TermInSetQuery&>(*s.prefixes[f]).getTerms();
             bool literal = ((shape == Shape::TERM && s.kind == Spelling::Kind::TYPED)
@@ -216,10 +223,10 @@ public:
             if (geometry[f].origin == TypedLayout::Origin::MARK && s.kind != Spelling::Kind::MARK) ++changes;
             if (geometry[f].origin != TypedLayout::Origin::ORIGINAL) changes += edge.places - 1;
             proximityAlternatives.push_back({&s, {shape, s.term, s.second, terms,
-                s.kind == Spelling::Kind::SPLIT ? a.halves[0] : a.info, a.halves[1], literal, s.caretCorrection},
+                s.kind == Spelling::Kind::SPLIT ? a.halves[0] : a.info, a.halves[1], literal, correctedBeginning},
                 changes});
           }
-          bool shared = s.kind == Spelling::Kind::CORRECTION;
+          bool shared = Spellings::Edge::sharesCorrectionPrice(s);
           if (shared && corrections) {
             a.bm25 = corrections;
             continue;
@@ -1216,7 +1223,6 @@ FilterKeyScope TypoQuery::appendFilterKey(FilterKeyBuilder& out, const FilterKey
   out.appendByte((uint8_t)typed.rules.loosest | ((uint8_t)typed.rules.noEdits << 2));
   out.appendBool(typed.rules.replaceMissing);
   if (std::ranges::any_of(typed.words, &TypedWords::Word::unfinished)) {
-    out.appendBool(typed.rules.correctAbsentCaret);
     return FilterKeyScope::UNCACHEABLE;
   }
   // What is left of the request's allowance may decide as well.

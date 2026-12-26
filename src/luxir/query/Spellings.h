@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <compare>
 #include <cstdint>
 #include <optional>
@@ -114,9 +115,6 @@ struct TypedWords {
     // A word that is nowhere is replaced at no cost, in every reading. Without
     // this and with TYPED the loosest one, documents have the words as typed.
     bool replaceMissing = true;
-    // The first step can correct an absent beginning without opening finished
-    // corrections of words that are already present.
-    bool correctAbsentCaret = false;
     NoEdits noEdits = NoEdits::NONE;
 
     bool operator==(const Rules&) const = default;
@@ -165,9 +163,8 @@ struct Spelling {
   int32_t group = 0;
   Kind kind = Kind::TYPED;
   Reading from = Reading::TYPED;  // The strongest reading that allows it.
-  bool caretCorrection = false;
-  bool priceWithCorrections = false;  // An absent word split that did not qualify as free.
   int32_t edits = 0;
+  bool wholeRepair = false;  // The text preference for ending at the caret.
   float discount = 1.0f;  // for being further away than the closest replacement
   int64_t count = 0;      // for choosing: documents in the field that has it in most
   // By field, 0 for those of other groups. Estimated for a common split, and 0
@@ -188,9 +185,8 @@ struct Spelling {
 };
 
 // The spellings of typed words, chosen once for a whole reader: every segment,
-// and hits, counts and facets, have to use the same ones, and the counts that
-// decide are known only after the last segment. Counts include deleted
-// documents, as document frequencies do.
+// and hits, counts and facets, have to use the same ones. Spelling decisions use
+// live counts over the reader. BM25 keeps its raw term and field statistics.
 //
 // Each group of fields has the spellings that its own terms offer. Whether a
 // word is anywhere, how often, and how far its closest replacement is, are
@@ -208,8 +204,9 @@ struct Spelling {
 // a distance that small numbers do not reach by accident. If the rarer word is in
 // more than splitSample documents, that is decided by the largest sample and not by
 // all of them: n is of it, and E in proportion. A merge can change the sample.
-// For a word that is nowhere, a split is free if that chance test passes and
-// the split is more frequent than every nearest correction.
+// For a word that is nowhere, a finished split is free if it passes the chance
+// test and either beats every kept one-edit correction or has the pair in its
+// best field at least ten times as often as chance predicts.
 //
 // Known loss: "thename", which is in 2 documents, is not split into "the name",
 // which is in 59,109, because by chance it would be in 76,440. Letting a split
@@ -223,36 +220,47 @@ struct Spellings {
   // Corrections a word keeps in each group.
   static constexpr size_t MAX_CORRECTIONS = 64;
 
+  struct TermPresence {
+    const TypedWords::Word* word;
+    int64_t lower = 0, upper = 0;
+  };
+
+  struct Presence {
+    int64_t lower = 0, upper = 0;
+    std::span<MultiTermQuery* const> beginnings = {};
+    std::span<TermPresence* const> terms = {};
+  };
+
   // What covers the same neighboring places, in all groups.
   struct Edge {
     int32_t first = 0;
     int32_t places = 1;
-    int64_t count = 0;       // as written in TypedWords
     int64_t candidates = 0;  // corrections there were before the best were kept
     // Group by group the word as written, also if it is nowhere, then its split,
     // then marks, then corrections from the best to the worst. All of the others
     // are somewhere.
     std::span<const Spelling> spellings = {};
-    // By field, what every correction scores with: the largest frequency among
-    // them and the typed word. A misspelling is rare, and must not outscore the
-    // word for it.
+    // The shared price per field for whole corrections, including corrected
+    // beginnings when the place was absent.
     std::span<const int64_t> correctionDocFreq = {};
 
     int32_t end() const { return first + places; }
+    static bool sharesCorrectionPrice(const Spelling& s) {
+      return s.edits > 0 && (s.kind == Spelling::Kind::CORRECTION || s.from == Reading::TYPED);
+    }
     // An unseen split counts as rare.
     int64_t scoredDocFreq(const Spelling& spelling, size_t field) const {
-      if (spelling.kind == Spelling::Kind::CORRECTION) return correctionDocFreq[field];
-      int64_t freq = spelling.in(field) == Spelling::Presence::UNSEEN ? 1 : spelling.docFreq[field];
-      return spelling.priceWithCorrections ? std::max(freq, correctionDocFreq[field]) : freq;
+      if (sharesCorrectionPrice(spelling)) return correctionDocFreq[field];
+      return spelling.in(field) == Spelling::Presence::UNSEEN ? 1 : spelling.docFreq[field];
     }
   };
 
   // By the last place they cover, then by the first, from the last to the first.
   // None for a join that no reading allows.
   std::span<const Edge> edges = {};
+  // The second reading spans points and keeps its own presence.
+  std::span<std::array<Presence, 2>> present = {};
   bool completionLimited = false;
-  bool hasBeginning = false;
-  bool caretSearched = false;
 
   // Uses the request's allowance for examined dictionary terms. A word whose
   // search it ends has no corrections, rather than some that depend on the

@@ -232,6 +232,7 @@ void TopDocsReq::CalcBase::followFirstStep(MergeableCollector& list) {
     asked.erase(matched, asked.end());
   };
   std::ranges::sort(asked, {}, &Asked::doc);
+  size_t before = asked.size();
   bool anyLacks = false;
   visit(0, [&](MemPool& pool, auto& segment) { return (TypoQuery::Scorer*)op.wordsWeight->createScorer(pool, segment); },
         [&](TypoQuery::Scorer& words, Asked&) {
@@ -239,7 +240,7 @@ void TopDocsReq::CalcBase::followFirstStep(MergeableCollector& list) {
     anyLacks |= lacks;
     return !lacks;
   });
-  if (asksRows && !anyLacks) return;
+  if (asksRows && !anyLacks && (!op.step->words->omitEntirely() || asked.size() == before)) return;
 
   auto beside = std::ranges::stable_partition(asked, std::identity(), &Asked::isRow);
   visit((size_t)(beside.begin() - asked.begin()), [&](MemPool& pool, auto& segment) { return createMainScorer(pool, segment); },

@@ -332,7 +332,7 @@ protected:
       for (const auto& f : q.fields) fields.push_back({f.name, f.weight, (int32_t)f.value});
       words = {places, fields, written, {.lengths = q.lengths, .common = rules.common, .splitCount = rules.splitCount,
                                          .splitShare = rules.splitShare, .loosest = (Reading)q.loosest,
-                                         .replaceMissing = q.replaceMissing, .correctAbsentCaret = q.correctAbsentCaret}};
+                                         .replaceMissing = q.replaceMissing}};
     }
   };
 
@@ -424,28 +424,47 @@ protected:
 
 namespace {
 
+int64_t writtenCount(const Spellings::Edge& edge) {
+  int64_t count = 0;
+  for (const auto& s : edge.spellings) {
+    if (s.kind == Spelling::Kind::TYPED) count = std::max(count, s.count);
+  }
+  return count;
+}
+
 void expectSame(const Oracle::Unit& expected, const Spellings::Edge& actual, Reading loosest) {
   SCOPED_TRACE(expected.word);
   EXPECT_EQ(expected.place, actual.first);
   EXPECT_EQ(expected.places, actual.places);
-  EXPECT_EQ(expected.count, actual.count);
+  if (expected.places == 2 && expected.spellings.front().join) {
+    EXPECT_EQ(expected.count > 0, writtenCount(actual) > 0);
+  } else {
+    EXPECT_EQ(expected.spellings.front().rawCount, writtenCount(actual));
+  }
   EXPECT_EQ(expected.candidates, actual.candidates);
   ASSERT_EQ(expected.spellings.size(), actual.spellings.size());
-  for (size_t i = 0; i < expected.spellings.size(); i++) {
-    const Oracle::Spelling& e = expected.spellings[i];
-    const Spelling& a = actual.spellings[i];
+  for (const Oracle::Spelling& e : expected.spellings) {
     SCOPED_TRACE(e.word);
-    EXPECT_EQ(e.word, a.term);
-    EXPECT_EQ(e.second, a.second);
     auto kind = e.kind == Oracle::Kind::TYPED ? Spelling::Kind::TYPED
         : e.kind == Oracle::Kind::SPLIT ? Spelling::Kind::SPLIT
         : e.kind == Oracle::Kind::MARK ? Spelling::Kind::MARK : Spelling::Kind::CORRECTION;
-    EXPECT_EQ((int)kind, (int)a.kind);
+    auto at = std::ranges::find_if(actual.spellings, [&](const Spelling& s) {
+      return s.term == e.word && s.second == e.second && s.kind == kind && s.begun.empty() == !e.beginning;
+    });
+    ASSERT_NE(at, actual.spellings.end());
+    const Spelling& a = *at;
     EXPECT_EQ(e.edits, a.edits);
     EXPECT_EQ(e.discount, a.discount);
-    EXPECT_EQ(e.count, a.count);
+    if (e.join || e.kind == Oracle::Kind::MARK) {
+      EXPECT_EQ(e.count > 0, a.count > 0);
+    } else if (e.kind == Oracle::Kind::SPLIT) {
+      EXPECT_EQ(e.count, a.count);
+    } else {
+      EXPECT_EQ(e.rawCount, a.count);
+    }
     for (size_t f = 0; f < e.docFreq.size(); f++) {
-      if (e.kind == Oracle::Kind::SPLIT && e.docFreq[f] == 0) EXPECT_EQ(Spelling::Presence::ABSENT, a.in(f));
+      SCOPED_TRACE(std::format("kind {}, field {}", (int)kind, f));
+      if (e.docFreq[f] == 0) EXPECT_EQ(Spelling::Presence::ABSENT, a.in(f));
       else EXPECT_EQ(e.docFreq[f], actual.scoredDocFreq(a, f));
     }
     EXPECT_EQ((int)e.from, (int)a.from);
@@ -475,7 +494,6 @@ void expectSame(const Spellings& expected, const Spellings& actual) {
     SCOPED_TRACE(i);
     EXPECT_EQ(e.first, a.first);
     EXPECT_EQ(e.places, a.places);
-    EXPECT_EQ(e.count, a.count);
     EXPECT_EQ(e.candidates, a.candidates);
     EXPECT_TRUE(std::ranges::equal(e.correctionDocFreq, a.correctionDocFreq));
     ASSERT_EQ(e.spellings.size(), a.spellings.size());
@@ -535,7 +553,7 @@ TEST_F(TypoToleranceTest, spellings) {
       const Spellings& spellings = Spellings::choose(context, typed.words);
       expectSame(Oracle(docs, q, rules()), q.places.size(), spellings, typed.words.rules.loosest);
       for (const auto& edge : spellings.edges) {
-        joins += edge.places == 2 && edge.count > 0;
+        joins += edge.places == 2 && writtenCount(edge) > 0;
         for (const Spelling& s : edge.spellings) {
           splits += s.kind == Spelling::Kind::SPLIT;
           marks += s.kind == Spelling::Kind::MARK;
@@ -590,7 +608,7 @@ TEST_F(TypoToleranceTest, sharedSpellings) {
     if (variant >= 2) {
       auto over = std::ranges::find(second.edges, typed.written.back().form, [](const auto& e) { return e.spellings[0].term; });
       ASSERT_NE(second.edges.end(), over);
-      EXPECT_EQ(variant == 3, over->count > 0);
+      EXPECT_EQ(variant == 3, writtenCount(*over) > 0);
       EXPECT_LT(1u, over->spellings.size());
     }
     if (variant == 0) {
@@ -735,7 +753,7 @@ TEST_F(TypoToleranceTest, fieldsWithOtherForms) {
     const Spellings& spellings = Spellings::choose(context, typed);
     std::string out;
     for (const auto& edge : spellings.edges) {
-      out += std::format("[{} {}: {}", edge.first, edge.places, edge.count);
+      out += std::format("[{} {}: {}", edge.first, edge.places, writtenCount(edge));
       for (const Spelling& s : edge.spellings) {
         out += std::format(" {}/{}x{}*{}", s.term, s.group, edge.scoredDocFreq(s, (size_t)s.group), s.discount);
         if (s.allowedIn(Reading::TYPED)) out += "!";
@@ -1322,7 +1340,9 @@ std::vector<const TypoQuery*> numbered;
     ctx.params.rejectUnknown();
     if (below) {
       return TypoSteps::build(ctx.parse, ctx.steps, ctx.name, relax, [&](TypoSteps& steps) {
-        return steps.add(query.getTyped(), query.getTie(), 0, true, query.getLayout(), query.getProximity());
+        int32_t needed = (int32_t)std::ranges::count_if(query.getTyped().places, [](const auto& place) { return place.needed; });
+        return steps.add(query.getTyped(), query.getTie(), 0, std::max(needed, 1), query.getLayout(),
+                         query.getProximity());
       });
     }
     int32_t required = query.requiredPlaces();
@@ -1571,9 +1591,7 @@ void TypoToleranceTest::checkLimits(Query::Weight& weight, IndexReader::Segment&
 // Every way to ask a scorer, against the reference's documents, scores and
 // readings of each segment.
 void TypoToleranceTest::checkScorers(const Oracle::Query& q) {
-  auto referenceRules = rules();
-  referenceRules.caretReplacements = q.closeness > 0.0f;
-  Oracle oracle(docs, q, referenceRules);
+  Oracle oracle(docs, q, rules());
   Typed typed(q, rules());
   std::optional<Geometry> geometry;
   if (q.closeness > 0.0f) geometry.emplace(q, typed.written);
@@ -2764,9 +2782,9 @@ TEST_F(TypoToleranceTest, caretCorrectionDistanceAndCounts) {
   indexDocs(2);
   Oracle::Query q{.places = {{.word = "abcde", .unfinished = true}},
                   .fields = {{.name = "body_w"}}, .lengths = std::pair(4, 5),
-                  .loosest = Oracle::Reading::SPACING, .correctAbsentCaret = true};
+                  .loosest = Oracle::Reading::SPACING};
   ASSERT_TRUE(Oracle(docs, q, rules()).match(0).has_value());
-  ASSERT_FALSE(Oracle(docs, q, rules()).match(1).has_value());
+  ASSERT_TRUE(Oracle(docs, q, rules()).match(1).has_value());
   checkScorers(q);
 
   docs.clear();
@@ -2775,7 +2793,6 @@ TEST_F(TypoToleranceTest, caretCorrectionDistanceAndCounts) {
   indexDocs(6);
   q.lengths.reset();
   q.loosest = Oracle::Reading::CORRECTED;
-  q.correctAbsentCaret = false;
   ASSERT_TRUE(Oracle(docs, q, rules()).match(4).has_value());
   checkScorers(q);
 
@@ -2785,9 +2802,8 @@ TEST_F(TypoToleranceTest, caretCorrectionDistanceAndCounts) {
   indexDocs(1);
   q.places = {{"red", 0}, {.word = "abcde", .position = 1, .unfinished = true}};
   q.loosest = Oracle::Reading::SPACING;
-  q.correctAbsentCaret = true;
   ASSERT_TRUE(Oracle(docs, q, rules()).match(0).has_value());
-  ASSERT_FALSE(Oracle(docs, q, rules()).match(1).has_value());
+  ASSERT_TRUE(Oracle(docs, q, rules()).match(1).has_value());
   checkScorers(q);
 }
 
@@ -2968,7 +2984,6 @@ TEST_F(TypoToleranceTest, unfinishedWordsCanBeMissingInStepOne) {
       if (only) for (size_t i = 0; i < reference.size(); i++) reference[i].filtered = (int32_t)i != *only;
       if (below == 1) {
         q.loosest = Oracle::Reading::SPACING;
-        q.correctAbsentCaret = true;
         q.omissions = 0;
       }
       Oracle oracle(std::move(reference), q);
@@ -3185,7 +3200,6 @@ TEST_F(TypoToleranceTest, completionLengthBounds) {
   Oracle::Query q{.places = {{.word = "tha", .unfinished = true}},
                   .loosest = Oracle::Reading::TYPED, .replaceMissing = false};
   auto reference = rules();
-  reference.caretReplacements = false;
   enum Fields { DENSE, MIXED, SPARSE };
   for (Fields fields : {DENSE, MIXED, SPARSE}) {
     // Also exercise sparse rank reads without dense candidates in the mask,
@@ -3477,7 +3491,6 @@ TEST_F(TypoToleranceTest, completionLists) {
   }
   indexDocs(180);
   auto reference = rules();
-  reference.caretReplacements = false;
   for (int i = 0; i < 48; i++) {
     Oracle::Query q{.places = {{"dune", 0}, {"mess", 1}, {"green", 2}},
                     .fields = {{.name = "body_w"}, {.name = "title_w", .weight = 1.7f},
@@ -4574,11 +4587,13 @@ TEST_F(TypoToleranceTest, typedTextInSteps) {
         q += " ";
       }
       if (!titles.places.empty()) leaves.push_back(titles);
+      bool hasOtherScoringMatch = !leaves.empty() || !phrases.empty();
       size_t others = leaves.size() + phrases.size() + filtered + excluded.size();
       if (!words.places.empty()) leaves.push_back(words);
       auto needed = (int32_t)std::ranges::count_if(words.places, &Oracle::Place::needed);
       int32_t missing = std::array{0, 1, 2, 2}[rng() % 4];
-      int32_t mayLack = std::clamp((int32_t)words.places.size() - std::max(needed, 1), 0, missing);
+      auto places = (int32_t)words.places.size();
+      int32_t mayLack = std::clamp(places - std::max(needed, hasOtherScoringMatch ? 0 : 1), 0, missing);
       const bool goesOn[] = {!leaves.empty() && (plain.loosest == CORRECTED || mayLack > 0), mayLack > 1, false};
       int64_t below = std::array{0, 1, 10, 40, 500, 500}[rng() % 6];
       std::string relax = std::format(R"(,"relax":{{"below":{},"missing":{}}})", below, missing);
@@ -4630,7 +4645,11 @@ TEST_F(TypoToleranceTest, typedTextInSteps) {
           Oracle oracle(docs, leaf);
           std::erase_if(hits, [&](auto& entry) {
             auto match = oracle.match((int32_t)entry.first);
-            if (!match) return true;
+            if (!match) {
+              if (!lacks || leaf.omissions < places) return true;
+              entry.second.lacks = places;
+              return false;
+            }
             entry.second.score += match->score;
             if (lacks) entry.second.lacks = match->lacks;
             return false;

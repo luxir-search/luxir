@@ -78,7 +78,7 @@ struct ProximityPlan {
       double best = 0.0;
       for (const auto& a : edge.alternatives) {
         double price = (double)a.weight * a.bm25.highestScore();
-        text += a.completion ? 1.1 * price : price;
+        text += a.completion || a.wholeRepair ? (double)WHOLE_COMPLETION * price : price;
         const auto& field = plan.fields[(size_t)a.field];
         best = std::max(best, price * (double)field.factor * (double)field.shares.multiple.whole);
       }

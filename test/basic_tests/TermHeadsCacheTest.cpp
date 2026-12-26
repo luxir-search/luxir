@@ -139,12 +139,12 @@ protected:
   }
 
   // Searches one segment. Whether there is a table for it.
-  bool lookUp(std::string_view field, int edits, int prefixLength = 0, size_t ord = 0) {
+  bool lookUp(std::string_view field, int edits, int prefixLength = 0, size_t ord = 0, TermHeadsSearch&& search = {}) {
     auto& segment = reader->segments()[ord];
     auto& info = *segment.postingsReader().fieldInfo(field);
     MemPool pool;
     TermsEnum te(pool, segment.postingsReader(), info);
-    return TermHeadsSearch().find(*reader, segment, info, te, SimilarPattern("abcde", edits, false, true, prefixLength)).get() != nullptr;
+    return search.find(*reader, segment, info, te, SimilarPattern("abcde", edits, false, true, prefixLength)).get() != nullptr;
   }
 
   // One search of all segments. How many have a table.
@@ -537,6 +537,12 @@ TEST_F(TermHeadsCacheTest, smallTablesDoNotEvictLargeOnes) {
   for (size_t ord = 1; ord <= 5; ord++) lookUp("body_w", 1, 0, ord);
   cache.waitIdle();
   EXPECT_EQ(5u, tables());
+  {
+    // This search holds the small ones, so the build that it asks for finds no room.
+    TermHeadsSearch search;
+    EXPECT_FALSE(lookUp("body_w", 1, 0, 0, std::move(search)));
+    cache.waitIdle();
+  }
   EXPECT_FALSE(lookUp("body_w", 1));
   cache.waitIdle();
   EXPECT_TRUE(lookUp("body_w", 1));

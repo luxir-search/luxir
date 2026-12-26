@@ -93,6 +93,8 @@ public:
   int32_t getOmissions() const {
     return std::min(omissions, (int32_t)typed.places.size() - std::max(needed, 1));
   }
+  // The enclosing Boolean query supplies the required scoring match.
+  bool omitEntirely() const { return needed == 0 && omissions >= (int32_t)typed.places.size(); }
 
   // Chosen once per request, for every weight.
   const Spellings& spellings(Context& context) const;
@@ -129,7 +131,7 @@ public:
                       std::function_ref<Query*(TypoSteps& queries)> make);
 
   // See TypoQuery. Documents may lack words of one query only, one that needs all places.
-  Query* add(const TypedWords& typed, float tie, int32_t minMatch, bool mayLack, const TypedLayout* layout = nullptr,
+  Query* add(const TypedWords& typed, float tie, int32_t minMatch, int32_t minRemaining, const TypedLayout* layout = nullptr,
              const TypedProximity* proximity = nullptr);
 };
 

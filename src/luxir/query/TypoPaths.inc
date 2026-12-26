@@ -68,7 +68,7 @@ public:
 
   void add(const Spelling& spelling, const Spellings::Edge& edge, size_t field) {
     size_t e = ranges.size();
-    if (spelling.kind == Spelling::Kind::COMPLETION && spelling.caretCorrection) {
+    if (spelling.kind == Spelling::Kind::COMPLETION && spelling.edits > 0) {
       for (auto term : static_cast<const TermInSetQuery&>(*spelling.prefixes[field]).getTerms()) {
         words.push_back({term, e, false});
       }

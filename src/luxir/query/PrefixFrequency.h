@@ -31,8 +31,9 @@ public:
   const PrefixFieldStats& statistics() const;
   int64_t estimate() const;
   std::span<const PrefixUseStats::Segment> segments() const;
-  static bool hasLiveMatch(std::span<const PrefixFrequency> fields);
-  static bool atMost(std::span<const PrefixFrequency> fields, int64_t threshold);
+  std::pair<int64_t, int64_t> liveBounds(bool hasDeletes) const;
+  bool atMost(int64_t threshold) const;
+  MultiTermQuery* source() const { return &query; }
 
   // Only weights built through this handle replay the admitted scan without
   // charging the request budget again.

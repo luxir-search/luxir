@@ -32,7 +32,8 @@ struct PrefixUseStats {
     TermFreqStats terms;
     std::vector<HeavyTerm> heavy;
     int32_t docsWithField = 0;
-    int32_t exact = -1;
+    int32_t exact = -1;  // live
+    int32_t witnessed = 0;
     bool disjoint = false;
 
     int32_t lower() const { return disjoint ? (int32_t)terms.sum : terms.largest; }
@@ -41,7 +42,6 @@ struct PrefixUseStats {
   std::vector<Segment> segments;
   PrefixFieldStats field;
   int64_t estimate = -1;
-  int8_t live = -1;  // Unknown, no live match, or a live witness.
 
   explicit PrefixUseStats(size_t segmentCount) : segments(segmentCount) {}
 };

@@ -125,7 +125,7 @@ struct SimpleQueryWords {
   float tie = 1.0f;
   const TypedLayout* layout = nullptr;
   const TypedProximity* proximity = nullptr;
-  bool may_lack = false;       // a request that relaxes can find documents without some, but not the needed ones
+  int32_t min_remaining = -1;  // -1 if this clause cannot relax
 };
 
 // How deep the query of a unit can nest: the fields, a weight, and the leaf.  The

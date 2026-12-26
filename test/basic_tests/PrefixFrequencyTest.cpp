@@ -36,7 +36,7 @@ struct Reference {
   PrefixFieldStats stats;
   int64_t count = 0;
 
-  Reference(const Rows& rows, size_t field, std::string_view prefix) {
+  Reference(const Rows& rows, size_t field, std::string_view prefix, std::span<const std::string> deletes) {
     for (const auto& segment : rows) {
       std::map<std::string, int32_t> dfs;
       int32_t n = 0;
@@ -52,7 +52,7 @@ struct Reference {
             matched = true;
           }
         }
-        count += matched;
+        count += matched && !std::ranges::contains(deletes, doc[2].front());
       }
       int32_t sum = 0, largest = 0;
       for (auto& [term, df] : dfs) {
@@ -124,7 +124,7 @@ TEST(PrefixFrequencyTest, randomRawUnionsAndDictionaryFacts) {
       EXPECT_EQ(&fields.front().statistics(), &fields.back().statistics());
       int64_t largest = 0;
       for (size_t i = 0; i < names.size(); ++i) {
-        Reference expected(rows, i, prefix);
+        Reference expected(rows, i, prefix, deletes);
         const auto& got = fields[i].statistics();
         EXPECT_EQ(expected.stats.sum, got.sum);
         EXPECT_EQ(expected.stats.largest, got.largest);
@@ -132,15 +132,14 @@ TEST(PrefixFrequencyTest, randomRawUnionsAndDictionaryFacts) {
         EXPECT_EQ(expected.stats.docsWithField, got.docsWithField);
         EXPECT_EQ(expected.stats.lower, got.lower);
         EXPECT_EQ(expected.stats.upper, got.upper);
-        auto one = std::span(fields).subspan(i, 1);
-        EXPECT_EQ(expected.count <= got.lower, PrefixFrequency::atMost(one, got.lower));
-        EXPECT_FALSE(PrefixFrequency::atMost(one, expected.count - 1));
-        EXPECT_TRUE(PrefixFrequency::atMost(one, expected.count));
-        EXPECT_TRUE(PrefixFrequency::atMost(one, got.upper));
+        EXPECT_EQ(expected.count <= got.lower, fields[i].atMost(got.lower));
+        EXPECT_FALSE(fields[i].atMost(expected.count - 1));
+        EXPECT_TRUE(fields[i].atMost(expected.count));
+        EXPECT_TRUE(fields[i].atMost(got.upper));
         largest = std::max(largest, expected.count);
       }
-      EXPECT_FALSE(PrefixFrequency::atMost(fields, largest - 1));
-      EXPECT_TRUE(PrefixFrequency::atMost(fields, largest));
+      EXPECT_FALSE(std::ranges::all_of(fields, [&](const auto& field) { return field.atMost(largest - 1); }));
+      EXPECT_TRUE(std::ranges::all_of(fields, [&](const auto& field) { return field.atMost(largest); }));
     }
   }
 }
@@ -188,8 +187,8 @@ TEST(PrefixFrequencyTest, keptSetsAndWholeWordLimits) {
     EXPECT_EQ(9, fields[0].statistics().terms);
     EXPECT_EQ(6, fields[1].statistics().sum);
     EXPECT_EQ(phase == 0 ? 18 : 0, context.multiTermBudget().postingsCharged() - beforeCollect);
-    EXPECT_FALSE(PrefixFrequency::atMost(fields, 5));
-    EXPECT_TRUE(PrefixFrequency::atMost(fields, 6));
+    EXPECT_FALSE(fields[0].atMost(5) && fields[1].atMost(5));
+    EXPECT_TRUE(fields[0].atMost(6) && fields[1].atMost(6));
     if (phase == 0) {
       EXPECT_EQ(payload, cache.bytesUsed());
     }
@@ -226,7 +225,7 @@ TEST(PrefixFrequencyTest, keptSetsAndWholeWordLimits) {
         } else {
           admittedCharge = charged;
         }
-        EXPECT_FALSE(PrefixFrequency::atMost(std::span(fields).first(1), 5));
+        EXPECT_FALSE(fields.front().atMost(5));
         EXPECT_EQ(charged, (std::pair{budget.termsExamined(), budget.postingsCharged()}));
         auto* weight = fields[0].createWeight(0);
         EXPECT_EQ(&budget, &context.multiTermBudget());
@@ -294,8 +293,8 @@ TEST(PrefixFrequencyTest, ledgerKeepsRawStatisticsBySegmentIdentity) {
     ASSERT_TRUE(PrefixFrequency::collect(std::span(&handle, 1)));
     EXPECT_EQ(0, context.multiTermBudget().postingsCharged());
     EXPECT_FALSE(context.getFilterUse(query)->look(0).has_value());
-    EXPECT_FALSE(PrefixFrequency::atMost(std::span(&handle, 1), 66));
-    EXPECT_TRUE(PrefixFrequency::atMost(std::span(&handle, 1), 67));
+    EXPECT_FALSE(handle.atMost(65));
+    EXPECT_TRUE(handle.atMost(66));
   }
 
   CollectionHelper::UpdateBuilder merge;
@@ -310,8 +309,8 @@ TEST(PrefixFrequencyTest, ledgerKeepsRawStatisticsBySegmentIdentity) {
   ASSERT_TRUE(PrefixFrequency::collect(std::span(&handle, 1)));
   EXPECT_EQ(163, context.multiTermBudget().postingsCharged());
   EXPECT_EQ(66, handle.statistics().largest);
-  EXPECT_FALSE(PrefixFrequency::atMost(std::span(&handle, 1), 65));
-  EXPECT_TRUE(PrefixFrequency::atMost(std::span(&handle, 1), 66));
+  EXPECT_FALSE(handle.atMost(65));
+  EXPECT_TRUE(handle.atMost(66));
   cache.validateForTest();
 }
 
@@ -354,7 +353,7 @@ TEST(PrefixFrequencyTest, boundedProofVisitsTheWidestSegmentAndStops) {
   auto* use = context.getFilterUse(query, FilterCache::AdmissionLane::EXPANSION);
   {
     SkipStatsScope work;
-    EXPECT_FALSE(PrefixFrequency::atMost(std::span(&handle, 1), 3));
+    EXPECT_FALSE(handle.atMost(3));
     EXPECT_EQ(2, SkipStats::prefixProofDocs);
     EXPECT_EQ(1, SkipStats::multitermExpansions);
     EXPECT_EQ(0, SkipStats::multitermUnionBuilds);
@@ -363,11 +362,11 @@ TEST(PrefixFrequencyTest, boundedProofVisitsTheWidestSegmentAndStops) {
   }
   {
     SkipStatsScope work;
-    EXPECT_TRUE(PrefixFrequency::atMost(std::array{handle, duplicate}, 4504));
+    EXPECT_TRUE(handle.atMost(4504) && duplicate.atMost(4504));
     EXPECT_EQ(1, SkipStats::multitermExpansions);
     EXPECT_FALSE(use->cardinality(0).has_value());
     EXPECT_EQ(4500, use->cardinality(1));
   }
-  EXPECT_TRUE(PrefixFrequency::atMost(std::span(&handle, 1), 4503));
+  EXPECT_TRUE(handle.atMost(4503));
   EXPECT_TRUE(use->look(0).has_value());
 }

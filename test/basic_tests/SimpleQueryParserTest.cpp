@@ -107,8 +107,8 @@ public:
       if (!node.words) return;
       const auto& [typed, minMatch, tie, layout, proximity, may] = *node.words;
       auto needed = std::ranges::count_if(typed.places, [](const auto& place) { return place.needed; });
-      EXPECT_TRUE(may || needed == 0) << q;
-      if (!may) return;
+      EXPECT_TRUE(may >= 0 || needed == 0) << q;
+      if (may < 0) return;
       EXPECT_TRUE(out.empty() && minMatch == 0) << q;
       for (const auto& word : typed.words) {
         if (word.group == 0 && word.kind != TypedWords::Word::Kind::JOIN && !typed.places[(size_t)word.first].needed) {
@@ -1428,7 +1428,7 @@ TEST_F(SimpleQueryParserTest, caretDoesNotChangeOmissionEligibility) {
       auto root = lower(q, q.size()).root;
       ASSERT_TRUE(root.words);
       EXPECT_EQ(c.minMatch, root.words->min_match);
-      EXPECT_EQ(c.mayLack, root.words->may_lack);
+      EXPECT_EQ(c.mayLack, root.words->min_remaining >= 0);
       const auto& typed = root.words->typed;
       ASSERT_EQ(2u, typed.places.size());
       EXPECT_FALSE(typed.places[0].needed);

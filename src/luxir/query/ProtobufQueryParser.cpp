@@ -476,6 +476,19 @@ luxir::Query* ProtobufQueryParser::parseBoolean(const Clauses& booleanQuery, Ste
   }
   auto required = parseQueryList(booleanQuery.required, minMatch == 0 ? steps : StepSlot{});
   auto optional = parseQueryList(booleanQuery.optional);
+  if constexpr (std::same_as<Clauses, SimpleQueryClauses>) {
+    auto omitted = std::ranges::find_if(required, [](const Query* query) {
+      return query->getKind() == QueryKind::TYPO && static_cast<const TypoQuery&>(*query).omitEntirely();
+    });
+    if (omitted != required.end()) {
+      auto scoring = pool.make_span<Query*>(optional.size() + 1);
+      std::ranges::copy(optional, scoring.begin());
+      scoring.back() = *omitted;
+      optional = scoring;
+      std::move(omitted + 1, required.end(), omitted);
+      required = required.first(required.size() - 1);
+    }
+  }
   auto previousProhibited = context.prohibited;
   auto prohibited = [&] {
     context.prohibited = true;
@@ -509,12 +522,12 @@ luxir::Query* ProtobufQueryParser::parse(const SimpleQueryNode& node, StepSlot) 
       }
       return luxir::DisMaxQuery::make(pool, clauses, quote.tie);
     }
-    const auto& [typed, minMatch, tie, layout, proximity, mayLack] = *node.words;
+    const auto& [typed, minMatch, tie, layout, proximity, minRemaining] = *node.words;
     if (proximity && layout && context.fields.explains()) {
       if (auto* reader = context.view.get()) TypoQuery::noteProximity(context.fields, *reader, typed, *proximity);
     }
     const auto* scoring = layout ? proximity : nullptr;
-    return relaxing ? relaxing->add(typed, tie, minMatch, mayLack, layout, scoring)
+    return relaxing ? relaxing->add(typed, tie, minMatch, minRemaining, layout, scoring)
                     : pool.make<TypoQuery>(typed, tie, minMatch, 0, nullptr, layout, scoring);
   };
   bool here = !node.path || *node.path == context.fields.path();
