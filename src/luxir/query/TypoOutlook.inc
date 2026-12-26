@@ -40,7 +40,7 @@ class Outlook {
   bool singlePlace;
   size_t many = FIRST;
   Account far;
-  Account close;
+  std::array<Account, 2> close;  // coarse parts, or word masks for one place
   Windows windows;
   bool looked = false;  // at these windows
   int32_t passed = 0;   // the documents before this one cannot have floor
@@ -79,7 +79,7 @@ class Outlook {
     windows = {.base = doc >> WIDE << WIDE, .shift = WIDE};
     windows.end = (int32_t)std::min<int64_t>(maxDoc, (int64_t)windows.base + ((int64_t)many << WIDE));
     int64_t mostBlocks = (int64_t)expect(maxDoc);
-    looked = affords(far, lanes, expect(windows.end - doc), windows.end - doc, mostBlocks, prices.normMasks(false));
+    looked = affords(far, lanes, expect(windows.end - doc), windows.end - doc, mostBlocks, prices.farMasks());
     if (!looked) return;
     prices.look(windows, Outline::FAR, lanes, mostBlocks, byLimit(wide), nullptr, floor);
     for (size_t w = 0; w < windows.count(); w++) {
@@ -150,23 +150,36 @@ public:
   // Takes a closer look at a window with so many documents to read, and maybe so
   // many matches, if they are enough for it, and says whether it did. What is left
   // has lower limits.
-  bool narrowDown(Window& window, double docs, double matches, float floor, const NormMask* candidates = nullptr) {
+  bool narrowDown(Window& window, double docs, double matches, float floor, GatheredMatches* gathered = nullptr) {
     uint32_t lanes = prices.lanesFrom(window.limits, floor);
     int32_t size = window.end - window.start;
     int64_t mostBlocks = (int64_t)(docs * maxDoc / size);
-    if (!affords(close, lanes, docs, size, mostBlocks, candidates ? prices.normMasks(true) : 0)) return false;
-    // A single completion benefits from smaller masks. With other places
-    // each extra part also makes work for their term and phrase bounds.
-    window.shift = candidates && singlePlace ? WORD : NARROW;
+    size_t masks = gathered ? prices.closeMasks() : 0;
+    bool fine = masks && prices.groupTerms();
+    // A coarse look that saves nothing cannot spend the fine look's budget.
+    if (!affords(close[fine], lanes, docs, size, mostBlocks, masks)) {
+      if (!fine || !affords(close[0], lanes, docs, size, mostBlocks)) return false;
+      fine = false;
+      masks = 0;
+    }
+    window.shift = masks && singlePlace ? WORD : NARROW;
     Windows parts = {.base = window.start >> window.shift << window.shift, .end = window.end, .shift = window.shift};
-    prices.look(parts, Outline::CLOSE, lanes, mostBlocks, byLimit(narrow), candidates, floor);
+    prices.look(parts, Outline::CLOSE, lanes, mostBlocks, byLimit(narrow), masks ? gathered : nullptr, floor);
     window.limits.fill(NO_MATCH);
     for (size_t p = 0; p < parts.count(); p++) {
       Limits limits = limitsOf(narrow, p);
       if (prices.lanesFrom(limits, floor) != 0) raise(window.limits, limits);
       else window.passed[p] = true;
     }
-    close.saved += matches * (double)window.passed.count() / (double)parts.count();
+    if (gathered) {
+      window.forRuns(false, [&](int32_t from, int32_t to) { gathered->clear(from, to); });
+      if (masks || SkipStats::enabled) {
+        int64_t saved = (int64_t)matches - countMatchBits(gathered->bits);
+        if (masks) close[fine].saved += (double)saved;
+        if (SkipStats::enabled) SkipStats::typoDocsPassedOver += saved;
+      }
+    }
+    if (!masks) close[0].saved += matches * (double)window.passed.count() / (double)parts.count();
     return true;
   }
 

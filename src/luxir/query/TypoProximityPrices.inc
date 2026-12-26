@@ -62,6 +62,7 @@ class ProximityPrices : public Prices {
   struct Field {
     ClosenessSource* source = nullptr;
     const NormsReader* norms = nullptr;
+    ValueIntervals<>* ends = nullptr;
     std::optional<NormsReader::Iterator> lengths = {};
     float factor = 0.0f;
     closeness::RunShares shares;
@@ -79,13 +80,38 @@ class ProximityPrices : public Prices {
     }
   };
 
-  static constexpr size_t KINDS = (size_t)TypoWeight::Kind::COUNT;
-  struct KindBounds {
-    Windows windows;
-    std::array<Floats, KINDS> upper;
-    std::array<float, KINDS> factors = {};
-    std::bitset<BATCH> lonePrefix;
-    uint8_t active = 0;
+  enum class Form { PLAIN, TERM, PREFIX };
+
+  struct OnePlaceTerm {
+    float text;
+    float bonus;
+    float highest = NO_MATCH;
+    uint8_t lanes;
+    uint8_t minNorm;
+    Form form;
+    const TermsEnum::PostingsState* spelling = nullptr;
+    DocsOnlyEnum* literal = nullptr;
+    Matches::Bits* literalDocs = nullptr;
+    int64_t wholeEnd = 0;
+    bool lead = false;
+  };
+
+  struct PlacePrices {
+    Floats unit;
+    Floats text;
+  };
+
+  struct PlaceOffer {
+    uint64_t docs;
+    float price;
+    uint8_t lanes;
+    int32_t endTerm = -1;
+  };
+
+  struct PlaceLook {
+    std::span<PlacePrices> prices;
+    std::span<PlaceOffer> texts;
+    std::span<PlaceOffer> bonuses;
   };
 
   struct Shares {
@@ -113,8 +139,9 @@ class ProximityPrices : public Prices {
   std::span<Floats> boundLiterals;
   float mostFieldFactor = 0.0f;
   std::array<float, 2> mostWhole = {};
-  int32_t singleField = -1;
-  bool prefixWithOthers = false;
+  std::span<OnePlaceTerm> onePlace;
+  PlaceLook* placeLook = nullptr;
+  size_t placeMasks = 0;
   std::span<const Original> originals;
   std::vector<int32_t, MemPool::allocator<int32_t>>& chosen;
   std::vector<int32_t, MemPool::allocator<int32_t>>& challenger;
@@ -136,8 +163,6 @@ class ProximityPrices : public Prices {
   bool fixedPath = false;
   bool oneRun = false;
   HitMask beforeFacts;
-  KindBounds* kinds = nullptr;
-  DocsOnlyEnum* whole = nullptr;
   ClosenessLabel exactLabel;
 
   auto partKey(int32_t term) const {
@@ -432,7 +457,9 @@ class ProximityPrices : public Prices {
     auto ceiling = candidateBudget + 1;
     std::vector<int64_t> costs(paths.places());
     auto anchor = [](const TypoWeight::Alternative& alternative) {
-      if (alternative.phrase || alternative.kind() == TypoWeight::Kind::BEGUN_SPLIT) return alternative.halves[0];
+      if (alternative.phrase || (alternative.completion && !alternative.completion->pairUpper.empty())) {
+        return alternative.halves[0];
+      }
       return alternative.completion ? nullptr : alternative.info;
     };
     auto visit = [&](const Edge& edge, auto&& term) {
@@ -551,7 +578,7 @@ class ProximityPrices : public Prices {
 
   int32_t competitiveRange(int32_t from, int32_t to, std::pmr::vector<int32_t>& docs) {
     const auto& a = *terms[0].alternative;
-    const auto& field = fields[(size_t)singleField];
+    const auto& field = fields[(size_t)a.field];
     const auto* norms = field.norms;
     if (!norms || !norms->isByDoc() || norms->isConstant()) return from;
     // The longer occurrences only help with start credit. A literal hit
@@ -605,7 +632,7 @@ class ProximityPrices : public Prices {
                                           planned.begun, planned.hasBegun, planned.frequent, demand.candidates,
                                           plan.wordRows, planned.hasBegun ? positionPostings(f) : 0, plan.memory,
                                           [this](int64_t budget) { return sparsePathMask(budget); },
-                                          singleField < 0 ? ClosenessRangeMask{} :
+                                          !directPrefix() ? ClosenessRangeMask{} :
                                               ClosenessRangeMask([this](int32_t from, int32_t to, auto& docs) {
                                                 return competitiveRange(from, to, docs);
                                               }));
@@ -800,7 +827,7 @@ class ProximityPrices : public Prices {
   }
 
   std::optional<float> singleBonus(int32_t doc, size_t at, float text, float floor, Probe& probe) {
-    size_t f = (size_t)singleField;
+    size_t f = (size_t)terms[0].alternative->field;
     auto& field = fields[f];
     if (field.shares.single.whole == 0.0f) return 0.0f;
     const auto& typed = plan.edges[0].geometry[f];
@@ -855,7 +882,7 @@ class ProximityPrices : public Prices {
     if (floor > 0.0f && closedLimit(text) != std::numeric_limits<float>::infinity()
         && probe.cuts(closedLimit(fromExactText(text, mixed, f, 0.0f)), floor)) return;
     probe.considered = true;
-    auto single = singleField >= 0 ? singleBonus(doc, at, text, floor, probe) : std::optional<float>{};
+    auto single = directPrefix() ? singleBonus(doc, at, text, floor, probe) : std::optional<float>{};
     float b = single ? *single : bonus(path, lane, doc, at, text, mixed, floor, probe);
     float a = fromExactText(text, mixed, f, b);
     if (a > score && reading) *reading = lanes[lane].reading;
@@ -1024,6 +1051,264 @@ class ProximityPrices : public Prices {
     return bounded;
   }
 
+  bool directPrefix() const {
+    return onePlace.size() == 1 && lanes.size() == 1 && onePlace[0].form == Form::PREFIX;
+  }
+
+  void prepareOnePlace() {
+    onePlace = pool.make_span<OnePlaceTerm>(terms.size());
+    std::array<float, std::size(READINGS)> texts{};
+    std::array<float, std::size(READINGS)> bonuses{};
+    for (const Row& row : rows) {
+      size_t f = (size_t)row.field;
+      const auto& field = fields[f];
+      const auto& planned = plan.fields[f];
+      const auto& record = *weight.getField(row.field).segInfos.at(segment.ord);
+      const auto& typed = plan.edges[0].geometry[f];
+      const auto& shares = field.shares.single;
+      for (size_t t = row.begin; t < row.end; ++t) {
+        const auto& a = *terms[t].alternative;
+        const auto& label = labels[t]->label;
+        const auto* sim = CachedFieldInfo::normFree(record) ? a.bm25.normFree : a.bm25.scorer;
+        float bonus = 0.0f;
+        if (typed.run >= 0 && shares.whole > 0.0f) {
+          bonus = closeness::total(plan.weight, field.factor, times(shares.whole, completionPrice(a.weight, *sim, 0)));
+        }
+        auto& term = onePlace[t];
+        term = {.text = terms[t].highest(segment, weight, row.minNorm), .bonus = bonus,
+                .lanes = row.lanes, .minNorm = row.minNorm, .form = Form::PLAIN};
+        if (typed.run >= 0 && label.literal) {
+          if (label.shape == ClosenessLabel::Shape::PREFIX) {
+            term.form = Form::PREFIX;
+            if (a.wholeCount(segment.ord) > 0) term.spelling = a.info->docsState((size_t)segment.ord);
+          } else if (label.shape == ClosenessLabel::Shape::TERM && bonus > 0.0f) {
+            term.form = Form::TERM;
+          }
+        }
+        if ((term.form == Form::TERM || term.spelling) && shares.whole > shares.start && planned.ends
+            && !record.endValueRanks() && record.docsWithField == segment.maxDoc()) {
+          // Stored end positions account for stacks and holes.
+          const auto& run = weight.getQuery().getLayout()->runs[(size_t)typed.run];
+          term.wholeEnd = (int64_t)run.end + typed.first - typed.last;
+          term.lead = planned.frequent && !planned.frequent->words.empty();
+        }
+        placeMasks += (a.completion || term.form == Form::TERM) + (term.spelling != nullptr) + (term.wholeEnd > 0);
+        for (uint32_t lanes = term.lanes; lanes != 0; lanes &= lanes - 1) {
+          size_t l = (size_t)std::countr_zero(lanes);
+          bonuses[l] = std::max(bonuses[l], bonus);
+          texts[l] = std::max(texts[l], term.text);
+        }
+      }
+    }
+    for (size_t t = 0; t < onePlace.size(); ++t) {
+      auto& term = onePlace[t];
+      for (uint32_t available = term.lanes; available != 0; available &= available - 1) {
+        size_t l = (size_t)std::countr_zero(available);
+        float asText = closeness::completeScore(term.text, lanes[l].factor, bonuses[l]);
+        float asBonus = term.bonus > 0.0f ? closeness::completeScore(texts[l], lanes[l].factor, term.bonus) : NO_MATCH;
+        term.highest = std::max({term.highest, asText, asBonus});
+      }
+    }
+    if (directPrefix()) {
+      exactLabel = labels[0]->label;
+      exactLabel.shape = ClosenessLabel::Shape::TERM;
+    }
+  }
+
+  void priceOnePlace(const Windows& windows, Outline::Distance distance, uint32_t wanted,
+                     int64_t mostBlocks, const GatheredMatches* gathered, float floor) {
+    size_t size = windows.count();
+    for (size_t t = 0; t < onePlace.size(); ++t) {
+      auto& prices = placeLook->prices[t];
+      auto& term = onePlace[t];
+      std::fill_n(prices.text.begin(), size, NO_MATCH);
+      if (term.form == Form::PREFIX) std::fill_n(prices.unit.begin(), size, NO_MATCH);
+      // A term can reach the floor as a source of either text or bonus.
+      if (!(wanted & term.lanes) || term.highest < floor) continue;
+      const auto& a = *terms[t].alternative;
+      Matches::Bits selected;
+      NormMask candidates{}, exact{};
+      if (gathered) {
+        const auto* bits = gathered->matches.termBits(t);
+        if (!bits) continue;
+        if (a.completion || term.form == Form::TERM) {
+          for (size_t w = 0; w < gathered->bits.size(); ++w) selected[w] = (*bits)[w] & gathered->bits[w];
+          candidates = gathered->mask(selected);
+        }
+        if (term.spelling) {
+          if (!term.literal) {
+            term.literal = pool.make<DocsOnlyEnum>(*term.spelling);
+            term.literalDocs = pool.make<Matches::Bits>();
+          }
+          auto words = std::span(*term.literalDocs).first(gathered->bits.size());
+          std::ranges::fill(words, 0);
+          term.literal->intoBitSet(words, gathered->start, gathered->end);
+          exact = gathered->mask(words);
+        }
+      }
+      const auto* mask = candidates.bits.empty() ? nullptr : &candidates;
+      if (term.form == Form::PLAIN) {
+        outlines[t].raise(a, pool, weight, segment, windows, distance, mostBlocks,
+                          prices.text.data(), expansions, mask, term.minNorm);
+      } else {
+        const auto* expansion = a.completion ? &expansions[a.completion->slot] : nullptr;
+        outlines[t].raiseTextAndUnit(a, pool, weight, segment, windows, distance, mostBlocks, expansion,
+            mask, exact.bits.empty() ? nullptr : &exact, term.minNorm, prices.unit.data(), prices.text.data());
+      }
+    }
+  }
+
+  float offersForPart(int32_t from, size_t part, uint32_t wanted, const GatheredMatches* gathered,
+                      std::span<PlaceOffer>& texts, std::span<PlaceOffer>& bonuses) const {
+    size_t textSize = 0, bonusSize = 0;
+    float mostText = NO_MATCH;
+    uint64_t candidates = gathered ? gathered->mask().word(from) : ~0ull;
+    if (!candidates) {
+      texts = {};
+      bonuses = {};
+      return mostText;
+    }
+    for (size_t t = 0; t < onePlace.size(); ++t) {
+      const auto& p = placeLook->prices[t];
+      const auto& term = onePlace[t];
+      float text = p.text[part];
+      if (text == NO_MATCH && (term.form != Form::PREFIX || p.unit[part] == NO_MATCH)) continue;
+      uint64_t docs = ~0ull;
+      if (gathered) {
+        const auto* bits = gathered->matches.termBits(t);
+        assert(bits);
+        docs = candidates & gathered->mask(*bits).word(from);
+        if (!docs) continue;
+      }
+      uint8_t use = (uint8_t)(wanted & term.lanes);
+      auto add = [&](float price, float bonus, uint64_t hits) {
+        mostText = std::max(mostText, price);
+        texts[textSize++] = {hits, price, use};
+        if (bonus > 0.0f) bonuses[bonusSize++] = {hits, bonus, use};
+      };
+      const auto& a = *terms[t].alternative;
+      const auto& field = fields[(size_t)a.field];
+      auto wholeBonus = [&](float unit) {
+        return closeness::total(plan.weight, field.factor, times(field.shares.single.whole, unit));
+      };
+      if (term.form == Form::PLAIN) {
+        add(text, std::min(term.bonus, wholeBonus(text)), docs);
+        continue;
+      }
+      float unit = p.unit[part];
+      if (term.form == Form::PREFIX) {
+        uint64_t exact = gathered && term.literalDocs ? gathered->mask(*term.literalDocs).word(from) : 0;
+        uint64_t begun = docs & ~exact;
+        if (begun && unit != NO_MATCH) add(unit, longerBonus(field, unit), begun);
+        if (gathered) docs &= exact;
+      }
+      // The matching term's text impact also bounds its tf-1 price.
+      unit = std::min(unit, text);
+      if (term.form == Form::PREFIX) text = wholeText(unit, a.wholeAtCaret(true));
+      if (!docs || unit == NO_MATCH || text == NO_MATCH) continue;
+      float start = longerBonus(field, unit);
+      add(text, start, docs);
+      float whole = wholeBonus(unit);
+      if (whole > start) bonuses[bonusSize++] = {docs, whole, use, term.wholeEnd > 0 ? (int32_t)t : -1};
+    }
+    texts = texts.first(textSize);
+    bonuses = bonuses.first(bonusSize);
+    return mostText;
+  }
+
+  void boundWholeOffers(std::span<PlaceOffer> bonuses, float mostText, float floor,
+                        int32_t from, int32_t past, bool gathered) {
+    for (auto& offer : bonuses) {
+      if (offer.endTerm < 0) continue;
+      float factor = lanes[(size_t)std::countr_zero(offer.lanes)].factor;
+      if (closeness::completeScore(mostText, factor, offer.price) < floor) continue;
+      size_t t = (size_t)offer.endTerm;
+      const auto& term = onePlace[t];
+      int32_t f = terms[t].alternative->field;
+      auto& field = fields[(size_t)f];
+      if (!field.ends) {
+        const auto& record = *weight.getField(f).segInfos.at(segment.ord);
+        field.ends = pool.make_scoped<ValueIntervals<>>(segment, record, true, -1, demand.candidates);
+      }
+      auto hi = term.wholeEnd + term.lead;
+      if (gathered) {
+        offer.docs = field.ends->keepSingleEnds(from, offer.docs, term.wholeEnd, hi);
+      } else if (!field.ends->mayHaveSingleEnd(from, past, term.wholeEnd, hi)) {
+        offer.docs = 0;
+      }
+    }
+  }
+
+  // Increasing text prices need decreasing bonuses. Walk the bonus offers
+  // once per reading and intersect each text mask with the accumulated donors.
+  uint64_t competitiveOffers(std::span<PlaceOffer> texts, std::span<PlaceOffer> bonuses,
+                            uint32_t wanted, float floor) const {
+    if (texts.empty()) return 0;
+    if (!bonuses.empty()) {
+      std::ranges::sort(texts, {}, &PlaceOffer::price);
+      std::ranges::sort(bonuses, std::greater{}, &PlaceOffer::price);
+    }
+    uint64_t kept = 0;
+    for (; wanted != 0; wanted &= wanted - 1) {
+      size_t l = (size_t)std::countr_zero(wanted);
+      uint32_t bit = 1u << l;
+      float factor = lanes[l].factor;
+      size_t from = 0;
+      uint64_t donors = 0;
+      for (const auto& text : texts) {
+        if (!(text.lanes & bit)) continue;
+        if (closeness::completeScore(text.price, factor, 0.0f) >= floor) {
+          kept |= text.docs;
+          continue;
+        }
+        for (; from < bonuses.size(); ++from) {
+          const auto& bonus = bonuses[from];
+          if (closeness::completeScore(text.price, factor, bonus.price) < floor) break;
+          if (bonus.lanes & bit) donors |= bonus.docs;
+        }
+        kept |= text.docs & donors;
+      }
+    }
+    return kept;
+  }
+
+  void lookOnePlace(const Windows& windows, Outline::Distance distance, uint32_t wanted, int64_t mostBlocks,
+                    std::span<Floats> limits, GatheredMatches* gathered, float floor) {
+    if (!placeLook) {
+      placeLook = pool.make<PlaceLook>(PlaceLook{pool.make_span<PlacePrices>(onePlace.size()),
+          pool.make_span<PlaceOffer>(2 * onePlace.size()), pool.make_span<PlaceOffer>(3 * onePlace.size())});
+    }
+    assert(!gathered || windows.shift == 6);
+    priceOnePlace(windows, distance, wanted, mostBlocks, gathered, floor);
+    float discarded = NO_MATCH;
+    for (const auto& term : onePlace) {
+      if (term.highest < floor) discarded = std::max(discarded, term.highest);
+    }
+    int64_t cuts = 0;
+    for (size_t i = 0; i < windows.count(); ++i) {
+      int32_t from = windows.base + ((int32_t)i << windows.shift);
+      int32_t past = (int32_t)std::min<int64_t>(windows.end, (int64_t)from + (1 << windows.shift));
+      auto texts = placeLook->texts;
+      auto bonuses = placeLook->bonuses;
+      float mostText = offersForPart(from, i, wanted, gathered, texts, bonuses);
+      boundWholeOffers(bonuses, mostText, floor, from, past, gathered != nullptr);
+      bool competitive = false;
+      for (size_t l = 0; l < limits.size(); ++l) {
+        float text = NO_MATCH, bonus = 0.0f;
+        for (const auto& offer : texts) {
+          if (offer.lanes >> l & 1) text = std::max(text, offer.price);
+        }
+        for (const auto& offer : bonuses) {
+          if (offer.docs && (offer.lanes >> l & 1)) bonus = std::max(bonus, offer.price);
+        }
+        limits[l][i] = text == NO_MATCH ? discarded : std::max(discarded, closeness::completeScore(text, lanes[l].factor, bonus));
+        competitive |= limits[l][i] >= floor;
+      }
+      if (gathered && competitive) cuts += gathered->keep(from, competitiveOffers(texts, bonuses, wanted, floor));
+    }
+    if (cuts && SkipStats::enabled) SkipStats::proximityEssentialCuts += cuts;
+  }
+
 public:
   ProximityPrices(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, Query::Demand demand,
                   Query::SupplierExecutionMode mode, CompletionStates expansions)
@@ -1095,28 +1380,8 @@ public:
         return edge.geometry[0].run == run;
       });
     }
-    if (paths.places() == 1 && paths.omissions == 0 && lanes.size() == 1
-        && terms.size() == 1 && tie == 0.0f && labels[0]->label.shape == ClosenessLabel::Shape::PREFIX
-        && labels[0]->label.literal) {
-      int32_t f = terms[0].alternative->field;
-      if (plan.edges[0].geometry[(size_t)f].run >= 0) singleField = f;
-    }
-    prefixWithOthers = fixedPath && paths.places() == 1 && fields.size() == 1 && tie == 0.0f && terms.size() > 1
-        && rows[0].end == 1 && labels[0]->label.shape == ClosenessLabel::Shape::PREFIX && labels[0]->label.literal
-        && plan.edges[0].geometry[0].run >= 0;
-
-    if (singleField >= 0 && terms[0].alternative->wholeCount(segment.ord) > 0) {
-      exactLabel = labels[0]->label;
-      exactLabel.shape = ClosenessLabel::Shape::TERM;
-      kinds = pool.make<KindBounds>();
-      kinds->active = 3;
-    } else if (fixedPath && paths.places() == 1 && fields.size() == 1 && tie == 0.0f && !expansions.empty()) {
-      uint8_t active = 0;
-      for (const auto& term : terms) active |= (uint8_t)(1u << (int)term.alternative->kind());
-      if (std::popcount(active) > 1) {
-        kinds = pool.make<KindBounds>();
-        kinds->active = active;
-      }
+    if (fixedPath && paths.places() == 1 && tie == 0.0f && (mostWhole[0] > 0.0f || !expansions.empty())) {
+      prepareOnePlace();
     }
 
     // The base constructor left each row's segment-wide text ceiling set.
@@ -1125,125 +1390,23 @@ public:
     for (size_t l = 0; l < limits(); ++l) highest[l] = initial[l][0];
   }
 
-  bool groupKinds() const { return kinds && singleField < 0 && !prefixWithOthers; }
+  bool groupTerms() const { return !onePlace.empty(); }
+
+  size_t closeMasks() const { return onePlace.empty() ? Prices::closeMasks() : placeMasks; }
 
   void look(const Windows& windows, Outline::Distance distance, uint32_t wanted, int64_t mostBlocks,
-            std::span<Floats> limits, const NormMask* candidates = nullptr, float floor = 0.0f) {
+            std::span<Floats> limits, GatheredMatches* gathered = nullptr, float floor = 0.0f) {
     pollReadRequest();
-    bool collectKinds = kinds && candidates && distance == Outline::CLOSE;
-    bool mixed = prefixWithOthers && wanted != 0;
-    bool singleton = (singleField >= 0 || mixed) && wanted != 0;
-    if (collectKinds) {
-      kinds->windows = windows;
-      kinds->lonePrefix.reset();
-    }
-    if (singleton) {
-      const auto& a = *terms[0].alternative;
-      const auto& field = fields[(size_t)a.field];
-      Floats ceiling;
-      auto& out = mixed ? ceiling : limits[0];
-      Floats scratch[2];
-      auto* longer = collectKinds ? kinds->upper[0].data() : scratch[0].data();
-      auto* exact = collectKinds ? kinds->upper[1].data() : scratch[1].data();
-      outlines[0].raiseSingleton(a, pool, weight, segment, windows, distance, mostBlocks, out.data(),
-                                  expansions[a.completion->slot], candidates,
-                                  field.factor, field.shares.single, plan.weight, lanes[0].factor,
-                                  longer, exact);
-      if (mixed) {
-        // Reuse the segment ceiling only where another spelling may match.
-        raiseRows(windows, distance, wanted, mostBlocks, candidates, nullptr, 1);
-        bool trackExact = collectKinds && a.wholeCount(segment.ord) > 0;
-        for (size_t w = 0; w < windows.count(); ++w) {
-          uint32_t other = 0;
-          for (const auto& row : rows.subspan(1)) {
-            if (row.found && (*row.scores)[w] != NO_MATCH) other |= row.lanes;
-          }
-          for (size_t l = 0; l < limits.size(); ++l) {
-            if (wanted >> l & 1) limits[l][w] = other >> l & 1 ? highest[l] : ceiling[w];
-            else limits[l][w] = NO_MATCH;
-          }
-          if (trackExact && other == 0) kinds->lonePrefix.set(w);
-        }
-      }
-    } else if (collectKinds) {
-      size_t size = windows.count();
-      for (auto& upper : kinds->upper) std::fill_n(upper.begin(), size, NO_MATCH);
-      kinds->factors.fill(0.0f);
-      raiseRows(windows, distance, wanted, mostBlocks, candidates,
-                [&](TypoWeight::Kind kind, uint8_t allowed, std::span<const float> upper) {
-        size_t k = (size_t)kind;
-        for (size_t i = 0; i < size; ++i) kinds->upper[k][i] = std::max(kinds->upper[k][i], upper[i]);
-        allowed &= (uint8_t)rowsOf(wanted);
-        if (allowed) kinds->factors[k] = std::max(kinds->factors[k], lanes[(size_t)std::countr_zero(allowed)].factor);
-      });
-      for (size_t i = 0; i < size; ++i) {
-        float most = 0.0f;
-        for (auto& upper : kinds->upper) most = std::max(most, upper[i]);
-        // Another kind can supply the singleton bonus. Keep the text
-        // winner whenever its text plus that common ceiling can compete.
-        float bonus = closeness::total(plan.weight, mostFieldFactor, times(mostWhole[0], most));
-        for (size_t k = 0; k < KINDS; ++k) {
-          auto& text = kinds->upper[k][i];
-          if (!std::isfinite(bonus)) text = std::numeric_limits<float>::infinity();
-          else if (text != NO_MATCH) text = closeness::completeScore(text, kinds->factors[k], bonus);
-        }
-      }
+    if (!onePlace.empty()) {
+      lookOnePlace(windows, distance, wanted, mostBlocks, limits, gathered, floor);
     } else {
-      raiseRows(windows, distance, wanted, mostBlocks, candidates);
+      auto candidates = gathered ? gathered->mask() : NormMask{};
+      raiseRows(windows, distance, wanted, mostBlocks, gathered ? &candidates : nullptr);
+      boundRows(wanted, limits, windows.count());
     }
-    if (!singleton) boundRows(wanted, limits, windows.count());
     jointLook(windows, distance, limits, floor, [&](auto byLane, auto codes) {
       boundRows((1u << this->limits()) - 1, byLane, codes.size(), codes);
     });
-  }
-
-  bool keepEssential(std::span<uint64_t> bits, int32_t start, int32_t end, float floor, const Matches& matches) {
-    if (!kinds) return false;
-    auto windows = kinds->windows;
-    if (windows.end != end || windows.base != (start >> windows.shift << windows.shift)) return false;
-    kinds->windows.end = 0;
-    bool used = false;
-    for (size_t i = 0; i < windows.count(); ++i) {
-      if (prefixWithOthers && !kinds->lonePrefix.test(i)) continue;
-      bool prefix = singleField >= 0 || prefixWithOthers;
-      uint8_t active = prefix ? 3 : kinds->active;
-      uint8_t allowed = 0;
-      for (uint8_t all = active; all != 0; all &= (uint8_t)(all - 1)) {
-        int32_t k = std::countr_zero(all);
-        if (kinds->upper[(size_t)k][i] >= floor) allowed |= (uint8_t)(1u << k);
-      }
-      if (allowed == active) continue;
-      used = true;
-      int32_t from = std::max(start, windows.base + ((int32_t)i << windows.shift));
-      int32_t to = (int32_t)std::min<int64_t>(end, (int64_t)windows.base + ((int64_t)(i + 1) << windows.shift));
-      auto keep = [&](auto&& selected) {
-        for (int32_t at = from - start; at < to - start;) {
-          size_t word = (size_t)at >> 6;
-          int32_t shift = at & 63;
-          int32_t count = std::min(64 - shift, to - start - at);
-          uint64_t range = (~0ull >> (64 - count)) << shift;
-          bits[word] &= ~range | selected(word, at, count, shift);
-          at += count;
-        }
-      };
-      if (!allowed) {
-        keep([](size_t, int32_t, int32_t, int32_t) { return 0ull; });
-        continue;
-      }
-      if (!prefix) {
-        keep([&](size_t word, int32_t, int32_t, int32_t) { return matches.kindWord(allowed, word); });
-        continue;
-      }
-      if (!whole) whole = pool.make<DocsOnlyEnum>(*terms[0].alternative->info->docsState((size_t)segment.ord));
-      int32_t doc = whole->docId();
-      if (doc < from) doc = whole->advance(from);
-      keep([&](size_t, int32_t at, int32_t count, int32_t shift) {
-        uint64_t exact = 0;
-        for (; doc < start + at + count; doc = whole->nextDoc()) exact |= 1ull << (shift + doc - start - at);
-        return allowed == 2 ? exact : ~exact;
-      });
-    }
-    return used;
   }
 
   // The segment's joint length ceiling applies before opening text or

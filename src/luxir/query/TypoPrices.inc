@@ -18,24 +18,6 @@ struct TypedScoreBatch {
     }
   }
 
-  LUXIR_NOINLINE static void singleton(float* base, const float* whole, size_t size, float* longer, float* exact,
-                                       closeness::Shares shares, float weight, float fieldFactor, float readingFactor, bool wholeAtCaret) {
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#endif
-    auto bound = [&](float text, float price, float share) {
-      if (text == NO_MATCH) return NO_MATCH;
-      return closeness::completeScore(text, readingFactor,
-                                     closeness::total(weight, fieldFactor, closeness::round(share * price)));
-    };
-    for (size_t i = 0; i < size; ++i) {
-      float literal = std::min(base[i], whole[i]);
-      longer[i] = bound(base[i], base[i], shares.start);
-      exact[i] = bound(wholeText(literal, wholeAtCaret), literal, shares.whole);
-      base[i] = std::max(longer[i], exact[i]);
-    }
-  }
-
   template<class Floor, class Mask>
   LUXIR_NOINLINE static size_t cut(float* text, const float* shares, size_t size, Floor floor, float coarse,
                                   float weight, float fieldFactor, float readingFactor, const Mask& joined) {
@@ -168,6 +150,44 @@ struct NormMask {
   }
 };
 
+struct GatheredMatches {
+  std::span<uint64_t> bits;
+  int32_t start, end;
+  const Matches& matches;
+
+  NormMask mask(std::span<const uint64_t> source) const { return {source.first(bits.size()), start, end}; }
+  NormMask mask() const { return mask(bits); }
+
+  void clear(int32_t from, int32_t to) {
+    for (int32_t at = from - start; at < to - start;) {
+      int32_t n = std::min(64 - (at & 63), to - start - at);
+      bits[(size_t)at >> 6] &= ~(~0ULL >> (64 - n) << (at & 63));
+      at += n;
+    }
+  }
+
+  int32_t keep(int32_t part, uint64_t kept) {
+    uint64_t removed = mask().word(part) & ~kept;
+    if (!removed) return 0;
+    int32_t at = part - start;
+    if (at < 0) {
+      bits.front() &= ~(removed >> -at);
+    } else {
+      size_t word = (size_t)at >> 6;
+      int32_t shift = at & 63;
+      bits[word] &= ~(removed << shift);
+      if (shift && word + 1 < bits.size()) bits[word + 1] &= ~(removed >> (64 - shift));
+    }
+    return std::popcount(removed);
+  }
+};
+
+int64_t countMatchBits(std::span<const uint64_t> bits) {
+  int64_t count = 0;
+  for (uint64_t word : bits) count += std::popcount(word);
+  return count;
+}
+
 // Reads the minimum under the intersection without moving a postings cursor.
 // 256 means there is no member. Zero can also be the bound when scalar probes
 // would cost too much, independent of which norm layout the field uses.
@@ -290,10 +310,7 @@ public:
     bool split = a.phrase != nullptr;
     if (lists[0] == nullptr) {
       const auto& bm25 = *a.bm25.at(pool, segment, weight.getField(a.field)).second;
-      for (size_t i = 0; i <= (size_t)split; i++) {
-        auto* info = split ? a.halves[i] : a.info;
-        lists[i] = pool.make<TermOutline>(pool, *info->docsState((size_t)segment.ord), bm25, a.weight, false, minNorm, a.wholeAtCaret());
-      }
+      openTerms(a, pool, segment.ord, bm25, split, minNorm);
     }
     if (!split) return lists[0]->raise(windows, distance, mostBlocks, to);
     // A pair is no more frequent than either word.
@@ -306,57 +323,98 @@ public:
     for (size_t w = 0; w < size; w++) to[w] = std::max(to[w], std::min(halves[0][w], halves[1][w]));
   }
 
-  void raiseSingleton(const TypoWeight::Alternative& a, MemPool& pool, const TypoWeight& weight,
-                      IndexReader::Segment& segment, const Windows& windows, Distance distance,
-                      int64_t mostBlocks, float* to, const CompletionState& expansion,
-                      const NormMask* candidates, float factor, closeness::Shares shares, float weightOfBonus, float readingFactor,
-                      float* longerLimit, float* exactLimit) {
-    raiseCompletion<true>(a, pool, weight, segment, windows, distance, mostBlocks, to,
-                          expansion, candidates, 0, factor, shares, weightOfBonus, readingFactor, longerLimit, exactLimit);
+  // Keep the text impact and tf-1 price separate for proximity offers.
+  void raiseTextAndUnit(const TypoWeight::Alternative& a, MemPool& pool, const TypoWeight& weight,
+                        IndexReader::Segment& segment, const Windows& windows, Distance distance,
+                        int64_t mostBlocks, const CompletionState* expansion, const NormMask* candidates,
+                        const NormMask* exact, uint8_t minNorm, float* unit, float* text) {
+    if (expansion) {
+      raiseCompletion<true>(a, pool, weight, segment, windows, distance, mostBlocks, unit,
+                            *expansion, candidates, minNorm, text, exact);
+      return;
+    }
+    size_t size = windows.count();
+    std::fill_n(text, size, NO_MATCH);
+    const auto& length = openLengths(a, pool, weight, segment, minNorm);
+    if (!lists[0]) openTerms(a, pool, segment.ord, *length.bm25, false, minNorm);
+    lists[0]->raise(windows, distance, mostBlocks, text);
+    for (size_t w = 0; w < size; ++w) {
+      float upper = length.base;
+      if (candidates) {
+        int32_t from = windows.base + ((int32_t)w << windows.shift);
+        int32_t end = (int32_t)std::min<int64_t>(windows.end, (int64_t)from + (1 << windows.shift));
+        upper = unitBound(a.weight, length, *candidates, *candidates, from, end, minNorm);
+      }
+      unit[w] = upper;
+    }
   }
 
 private:
-  template<bool Singleton = false>
-  LUXIR_NOINLINE void raiseCompletion(const TypoWeight::Alternative& a, MemPool& pool, const TypoWeight& weight,
-      IndexReader::Segment& segment, const Windows& windows, Distance distance, int64_t mostBlocks,
-      float* to, const CompletionState& expansion, const NormMask* candidates,
-      uint8_t minNorm, float factor = 0.0f, closeness::Shares shares = {},
-      float weightOfBonus = 1.0f, float readingFactor = 1.0f,
-      float* longerLimit = nullptr, float* exactLimit = nullptr) {
+  void openTerms(const TypoWeight::Alternative& a, MemPool& pool, int32_t ord,
+                 const Similarity::BM25Scorer& bm25, bool split, uint8_t minNorm) {
+    for (size_t i = 0; i <= (size_t)split; i++) {
+      auto* info = split ? a.halves[i] : a.info;
+      lists[i] = pool.make<TermOutline>(pool, *info->docsState((size_t)ord), bm25, a.weight, false, minNorm, a.wholeAtCaret());
+    }
+  }
+
+  const Lengths& openLengths(const TypoWeight::Alternative& a, MemPool& pool, const TypoWeight& weight,
+                             IndexReader::Segment& segment, uint8_t minNorm) {
     if (!lengths) {
       auto [norms, bm25] = a.bm25.at(pool, segment, weight.getField(a.field));
       int32_t shortest = norms && norms->isConstant() ? norms->constantValue() : 0;
       lengths = pool.make<Lengths>(Lengths{norms, bm25, completionPrice(a.weight, *bm25, std::max(shortest, (int32_t)minNorm))});
+    }
+    return *lengths;
+  }
+
+  static float unitBound(float weight, const Lengths& lengths, const NormMask& candidates,
+                         const NormMask& prefix, int32_t from, int32_t end, uint8_t minNorm) {
+    int32_t norm = leastNorm(lengths.norms, candidates, prefix, from, end);
+    return norm == 256 ? NO_MATCH : completionPrice(weight, *lengths.bm25, std::max(norm, (int32_t)minNorm));
+  }
+
+  template<bool Separate = false>
+  LUXIR_NOINLINE void raiseCompletion(const TypoWeight::Alternative& a, MemPool& pool, const TypoWeight& weight,
+      IndexReader::Segment& segment, const Windows& windows, Distance distance, int64_t mostBlocks,
+      float* to, const CompletionState& expansion, const NormMask* candidates,
+      uint8_t minNorm, float* literal = nullptr, const NormMask* exact = nullptr) {
+    if (!lengths) {
+      const auto& length = openLengths(a, pool, weight, segment, minNorm);
       auto* anchor = a.completion->pairUpper.empty() ? a.info : a.halves[0];
       if (anchor && anchor->docFreq(segment.ord) > 0) {
-        lists[0] = pool.make<TermOutline>(pool, *anchor->docsState((size_t)segment.ord), *bm25, a.weight, true, minNorm);
+        lists[0] = pool.make<TermOutline>(pool, *anchor->docsState((size_t)segment.ord), *length.bm25, a.weight, true, minNorm);
       }
     }
-    std::array<float, PRICE_BATCH> whole;
+    std::array<float, PRICE_BATCH> scratch;
+    float* whole = Separate ? literal : scratch.data();
     size_t size = windows.count();
-    std::fill_n(whole.begin(), size, NO_MATCH);
-    if (lists[0]) lists[0]->raise(windows, distance, mostBlocks, whole.data());
+    std::fill_n(whole, size, NO_MATCH);
+    if (lists[0]) lists[0]->raise(windows, distance, mostBlocks, whole);
     bool begunPair = !a.completion->pairUpper.empty();
     int32_t maxDoc = segment.maxDoc();
     NormMask set{};
     const auto* bitSet = expansion.bitSet();
     const auto* snapshot = expansion.window();
     if (bitSet) set = {{bitSet->bits().words, (size_t)(maxDoc + 63LL) / 64}, 0, maxDoc};
-    const auto* norms = lengths->norms;
     for (size_t w = 0; w < size; w++) {
       float base = lengths->base;
       if (candidates || (distance == FAR && bitSet)) {
         int32_t from = windows.base + ((int32_t)w << windows.shift);
-        int32_t end = std::min(windows.end, from + (1 << windows.shift));
+        int32_t end = (int32_t)std::min<int64_t>(windows.end, (int64_t)from + (1 << windows.shift));
         auto& mask = candidates ? *candidates : set;
         NormMask prefix = bitSet ? set : mask;
         if (!bitSet && snapshot && snapshot->covers(std::max(from, mask.start), end - 1)) {
           prefix = {snapshot->bits, snapshot->start, snapshot->end};
         }
-        int32_t norm = leastNorm(norms, mask, prefix, from, end);
-        base = norm == 256 ? NO_MATCH : completionPrice(a.weight, *lengths->bm25, std::max(norm, (int32_t)minNorm));
+        base = unitBound(a.weight, *lengths, mask, prefix, from, end, minNorm);
+        if constexpr (Separate) {
+          if (exact && whole[w] != NO_MATCH) {
+            whole[w] = std::min(whole[w], unitBound(a.weight, *lengths, mask, *exact, from, end, minNorm));
+          }
+        }
       }
-      if constexpr (Singleton) {
+      if constexpr (Separate) {
         to[w] = base;
       } else if (begunPair) {
         to[w] = std::max(to[w], std::min(base, whole[w]));
@@ -364,10 +422,6 @@ private:
         float boosted = wholeText(std::min(base, whole[w]), a.wholeAtCaret(true));
         to[w] = std::max({to[w], base, boosted});
       }
-    }
-    if constexpr (Singleton) {
-      TypedScoreBatch::singleton(to, whole.data(), size, longerLimit, exactLimit, shares, weightOfBonus, factor,
-                                 readingFactor, a.wholeAtCaret(true));
     }
   }
 };
@@ -1139,7 +1193,7 @@ public:
       for (const auto& a : edge.alternatives) {
         if (a.docFreq(segment) > 0) here.push_back(&a);
       }
-      std::ranges::stable_sort(here, {}, [](const Alternative* a) { return std::pair(a->field, a->from); });
+      std::ranges::stable_sort(here, {}, &Alternative::priceOrder);
     }
     // A reading that allows no more than one with a larger factor is never the
     // best one, or not the first one.
@@ -1241,42 +1295,32 @@ public:
   // How many documents at most have a pair of words, whose text has to be read.
   int64_t countPairs(uint32_t wantedLanes) const { return pairsByLanes[rowsOf(wantedLanes)]; }
 
-  size_t normMasks(bool gathered) const {
-    if (gathered) return expansions.size();
-    return (size_t)std::ranges::count_if(expansions, &CompletionState::bitSet);
-  }
+  size_t farMasks() const { return (size_t)std::ranges::count_if(expansions, &CompletionState::bitSet); }
+  size_t closeMasks() const { return expansions.size(); }
+  bool groupTerms() const { return false; }
 
   // The most that a document of each window can have by the wanted lanes. Windows
   // ascend, those from close up among themselves.
-  template<class Observe = std::nullptr_t>
   void raiseRows(const Windows& windows, Outline::Distance distance, uint32_t wantedLanes,
-                 int64_t mostBlocks, const NormMask* candidates, const Observe& observe = {}, size_t first = 0) {
+                 int64_t mostBlocks, const NormMask* candidates) {
     size_t size = windows.count();
     assert(size <= BATCH);
-    for (Row& row : rows.subspan(first)) {
+    for (Row& row : rows) {
       row.found = (row.lanes & rowsOf(wantedLanes)) != 0;
       if (!row.found) continue;
       std::fill_n(row.scores->begin(), size, NO_MATCH);
       for (size_t t = row.begin; t < row.end; t++) {
         const auto& alternative = *terms[t].alternative;
-        if constexpr (std::is_same_v<Observe, std::nullptr_t>) {
-          outlines[t].raise(alternative, pool, weight, segment, windows, distance, mostBlocks,
-                            row.scores->data(), expansions, candidates, row.minNorm);
-        } else {
-          Floats upper;
-          std::fill_n(upper.begin(), size, NO_MATCH);
-          outlines[t].raise(alternative, pool, weight, segment, windows, distance, mostBlocks,
-                            upper.data(), expansions, candidates, row.minNorm);
-          observe(alternative.kind(), row.lanes, std::span(upper).first(size));
-          for (size_t w = 0; w < size; ++w) (*row.scores)[w] = std::max((*row.scores)[w], upper[w]);
-        }
+        outlines[t].raise(alternative, pool, weight, segment, windows, distance, mostBlocks,
+                          row.scores->data(), expansions, candidates, row.minNorm);
       }
     }
   }
 
   void look(const Windows& windows, Outline::Distance distance, uint32_t wantedLanes, int64_t mostBlocks,
-            std::span<Floats> limits, const NormMask* candidates = nullptr, float floor = 0.0f) {
-    raiseRows(windows, distance, wantedLanes, mostBlocks, candidates);
+            std::span<Floats> limits, GatheredMatches* gathered = nullptr, float floor = 0.0f) {
+    auto candidates = gathered ? gathered->mask() : NormMask{};
+    raiseRows(windows, distance, wantedLanes, mostBlocks, gathered ? &candidates : nullptr);
     limitRows(wantedLanes, limits, windows.count());
     jointLook(windows, distance, limits, floor, [&](auto byLane, auto codes) {
       limitRows((1u << this->limits()) - 1, byLane, codes.size());

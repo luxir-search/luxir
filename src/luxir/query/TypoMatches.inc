@@ -68,10 +68,10 @@ private:
     }
   };
 
-  // The terms of an edge that the same readings allow.
+  // The terms of an edge that the same readings allow, or a single term
+  // when the scorer needs its own candidate mask.
   struct Group {
     uint8_t readings;
-    TypoWeight::Kind kind;
     size_t begin;
     size_t end;
     int64_t docs;        // that they have, added up
@@ -248,7 +248,7 @@ private:
 
 public:
   Matches(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, const Query::Demand& demand,
-          Query::SupplierExecutionMode mode, CompletionStates expansions, bool byKind)
+          Query::SupplierExecutionMode mode, CompletionStates expansions, bool byTerm)
       : pool(pool), weight(weight), segment(segment), demand(demand), mode(mode), paths(weight.getQuery()), states(paths),
         covered(pool.make<Bits>()), part(pool.make<Bits>()) {
     std::vector<Reader> present;
@@ -263,15 +263,14 @@ public:
         if (a.docFreq(segment) > 0) alternatives.push_back(&a);
       }
       if (alternatives.empty()) continue;
-      if (byKind) {
-        std::ranges::stable_sort(alternatives, {}, [](const auto* a) { return std::pair(a->from, a->kind()); });
+      if (byTerm) {
+        std::ranges::stable_sort(alternatives, {}, &TypoWeight::Alternative::priceOrder);
       } else {
         std::ranges::stable_sort(alternatives, {}, &TypoWeight::Alternative::from);
       }
       for (const auto* a : alternatives) {
-        auto kind = byKind ? a->kind() : TypoWeight::Kind::FINISHED;
-        if (groups.empty() || groups.back().readings != allowedFrom(a->from) || groups.back().kind != kind) {
-          groups.push_back({.readings = allowedFrom(a->from), .kind = kind, .begin = present.size(),
+        if (byTerm || groups.empty() || groups.back().readings != allowedFrom(a->from)) {
+          groups.push_back({.readings = allowedFrom(a->from), .begin = present.size(),
                             .end = 0, .docs = 0, .bits = pool.make<Bits>()});
         }
         present.emplace_back(*a, segment, expansions);
@@ -393,15 +392,11 @@ public:
     }
   }
 
-  // One gathered place. The bits include every alternative of the
-  // selected kinds, even where an earlier reading also had the document.
-  uint64_t kindWord(uint8_t kinds, size_t word) const {
-    assert(typed.size() == 1 && edges.size() == 1 && word < words);
-    uint64_t bits = 0;
-    for (const Group& group : edges.front().groups) {
-      if (group.window == window && group.any && (kinds >> (int)group.kind & 1)) bits |= (*group.bits)[word];
-    }
-    return bits;
+  // One gathered place with a group per term, in price order.
+  const Bits* termBits(size_t term) const {
+    assert(typed.size() == 1 && edges.size() == 1);
+    const auto& group = edges.front().groups[term];
+    return group.window == window && group.any ? group.bits : nullptr;
   }
 
   void reset() {

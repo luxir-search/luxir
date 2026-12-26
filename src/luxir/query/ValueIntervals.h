@@ -70,6 +70,45 @@ public:
     return true;
   }
 
+  bool mayHaveSingleEnd(int32_t from, int32_t past, int64_t lo, int64_t hi) const {
+    if (!column || !column->leafBounded()) return true;
+    constexpr int32_t size = NumColumnFormat::LEAF_ZONE_SIZE;
+    for (int64_t leaf = from / size, last = (past - 1) / size; leaf <= last; ++leaf) {
+      auto zone = column->leafMeta().leafZone(leaf);
+      if (zone.min <= hi && zone.max >= lo) return true;
+    }
+    return false;
+  }
+
+  // The two adjacent widths correspond to alignment at the value start
+  // and after an eligible lead. A rank-addressed or multi-value column
+  // cannot answer this using docids.
+  uint64_t keepSingleEnds(int32_t first, uint64_t candidates, int64_t lo, int64_t hi) {
+    if (!column || !column->leafBounded()) return candidates;
+    constexpr int32_t size = NumColumnFormat::LEAF_ZONE_SIZE;
+    uint64_t kept = 0;
+    while (candidates) {
+      int32_t bit = std::countr_zero(candidates);
+      int32_t doc = first + bit;
+      int64_t leaf = doc / size;
+      int32_t count = std::min(64, size - doc % size);
+      uint64_t here = candidates & (~0ull >> (64 - count) << bit);
+      candidates &= ~here;
+      auto zone = column->leafMeta().leafZone(leaf);
+      if (zone.min > hi || zone.max < lo) continue;
+      if (lo <= zone.min && zone.max <= hi) {
+        kept |= here;
+        continue;
+      }
+      for (; here; here &= here - 1) {
+        bit = std::countr_zero(here);
+        auto end = endAt(first + bit);
+        if (lo <= end && end <= hi) kept |= 1ull << bit;
+      }
+    }
+    return kept;
+  }
+
   // Visits the actual value intervals. The width test is exact even if the
   // analysis emitted stacks, stop-word holes, or trailing holes.
   bool visit(int32_t doc, auto&& test) {

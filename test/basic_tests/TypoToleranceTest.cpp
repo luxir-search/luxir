@@ -38,6 +38,7 @@
 #include "luxir/query/TypoQuery.h"
 #include "luxir/query/TypedLayout.h"
 #include "luxir/query/TypedProximity.h"
+#include "luxir/query/ValueIntervals.h"
 #include "luxir/reader/NormsReader.h"
 #include "luxir/search/FilterCache.h"
 #include "luxir/search/SearchOverrides.h"
@@ -1817,6 +1818,11 @@ TEST_F(TypoToleranceTest, proximityScorers) {
     for (auto field : {"title_w", "body_w", "note_w"}) {
       if (rng() % 3 == 0) continue;
       auto& value = docs[i].fields[field].emplace_back();
+      if (i % 2 == 0) {
+        value.push_back({i % 4 == 0 ? "blad" : "blade", 0});
+        if (rng() % 3 == 0) put(i, field, {"blade", "runner"});
+        continue;
+      }
       int32_t position = 0;
       for (size_t n = 2 + rng() % 6; n > 0; --n) {
         value.push_back({terms[rng() % std::size(terms)], position});
@@ -1826,6 +1832,19 @@ TEST_F(TypoToleranceTest, proximityScorers) {
     docs[i].deleted = rng() % 11 == 0;
   }
 
+  size_t cross = docs.size();
+  docs.emplace_back();
+  put(cross, "title_w", {"runner", "runner", "blad"});
+  put(cross, "note_w", {"blad"});
+  put(cross, "note_w", {"runner", "homecoming"});
+  size_t borrow = docs.size();
+  for (size_t i = 0; i < borrow; ++i) {
+    if (!docs[i].intervals.contains("title_w")) put(i, "title_w", {"tulip", "runner"});
+    put(i, "note_w", {"runner", "homecoming"});
+  }
+  docs.emplace_back();
+  put(borrow, "title_w", {"tulip"});
+  put(borrow, "note_w", {"runner", "runner", "tulip"});
   for (size_t segmentSize : {docs.size(), size_t{12}}) {
     ASSERT_NO_FATAL_FAILURE(indexProximityScorers(segmentSize));
     auto* wordRows = reader->wordRows();
@@ -1856,6 +1875,56 @@ TEST_F(TypoToleranceTest, proximityScorers) {
       ASSERT_NO_FATAL_FAILURE(checkScorers(q));
       q.fields[0].begun = !q.fields[0].begun;
       ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      for (bool unfinished : {false, true}) {
+        q.places = {{.word = "blad", .unfinished = unfinished}};
+        q.boost = 1.37f;
+        proximityFields(q);
+        ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      }
+    }
+    for (bool unfinished : {false, true}) {
+      Oracle::Query q{.places = {{.word = "blad", .unfinished = unfinished}},
+                      .fields = {{.name = "title_w"}, {.name = "note_w", .weight = 1.0f / 3}},
+                      .loosest = Oracle::Reading::TYPED, .replaceMissing = false};
+      proximityFields(q);
+      auto score = [&](Oracle::Query query) {
+        return Oracle(docs, std::move(query), rules()).match((int32_t)cross, Oracle::Paths::TEXT_WINNERS, true, true)->score;
+      };
+      auto title = q;
+      title.fields.resize(1);
+      auto note = q;
+      note.fields.erase(note.fields.begin());
+      EXPECT_GT(score(q), std::max(score(title), score(note)));
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      q.fields.push_back({.name = "body_w", .weight = 1.0f / 5});
+      proximityFields(q);
+      q.boost = 1.23f;
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+
+      q.places.front().word = "tulip";
+      q.fields.resize(2);
+      proximityFields(q);
+      title = q;
+      title.fields.resize(1);
+      note = q;
+      note.fields.erase(note.fields.begin());
+      auto match = [&](const Oracle::Query& query) {
+        return Oracle(docs, query, rules()).match((int32_t)borrow, Oracle::Paths::TEXT_WINNERS, true, true).value();
+      };
+      auto titleMatch = match(title);
+      auto noteMatch = match(note);
+      EXPECT_GT(noteMatch.text, titleMatch.text);
+      EXPECT_GT(titleMatch.bonus, noteMatch.bonus);
+      EXPECT_GT(match(q).score, std::max(titleMatch.score, noteMatch.score));
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+
+      q.places.front().word = "poter";
+      q.loosest = Oracle::Reading::CORRECTED;
+      q.lengths = {{4, 8}};
+      size_t before = corrected, total = matched;
+      ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+      EXPECT_GT(corrected, before);
+      EXPECT_GT(matched - total, corrected - before);
     }
     for (size_t repeat = 0; repeat < 30; ++repeat) {
       constexpr ClosenessSource::Route routes[] = {ClosenessSource::Route::AUTO, ClosenessSource::Route::CURSORS,
@@ -2558,20 +2627,30 @@ TEST_F(TypoToleranceTest, proximityCancelsInsideAPositionWalk) {
 }
 
 TEST_F(TypoToleranceTest, proximityPrunedTies) {
-  for (int id = 0; id < 1200; ++id) {
+  constexpr uint32_t leaf = NumColumnFormat::LEAF_ZONE_SIZE;
+  constexpr uint32_t size = 2 * DocsEnumMeta::L1_DOCS + leaf;
+  for (uint32_t id = 0; id < size; ++id) {
     auto& doc = docs.emplace_back();
     auto& values = doc.fields["title_w"];
     if (id < 30) values = {{{"th", 0}}};
     else if (id < 250) values = {{{"theme", 0}}};
-    else if (id % 5 == 0) values = {{{"runner", 0}, {"theme", 1}}};
+    else if (id >= leaf && rng() % 3) {
+      // Same norm as a short winner, in a zone with no eligible end.
+      values = {{{"th", 0}}};
+      doc.intervals["title_w"] = {{0, 3 + (int32_t)(rng() % 2)}};
+    }
     else values = {{{"river", 0}, {"runner", 1}, {"runner", 2}, {"theme", 3}}};
     doc.deleted = id % 97 == 0;
   }
   SearchOverridesGuard guard(TypoQuery::lookAheadForTests, TypoQuery::exhaustiveProximityForTests);
   TypoQuery::lookAheadForTests = true;
-  for (size_t segmentSize : {1200u, 60u}) {
+  for (auto [segmentSize, unfinished] : {std::pair{size, true}, {2 * leaf, true}, {size, false}}) {
     indexDocs(segmentSize, true);
-    Oracle::Query q{.places = {{.word = "th", .unfinished = true}}, .fields = {{.name = "title_w"}},
+    auto& segment = reader->segments().front();
+    const auto* record = segment.segmentCore().spaceReader(reader->path())->fieldInfo("title_w");
+    ValueIntervals<> ends(segment, *record, true, -1, 0);
+    EXPECT_FALSE(ends.mayHaveSingleEnd(leaf, 2 * leaf, 1, 2));
+    Oracle::Query q{.places = {{.word = "th", .unfinished = unfinished}}, .fields = {{.name = "title_w"}},
                     .loosest = Oracle::Reading::TYPED};
     proximityFields(q);
     auto live = docs;
@@ -2581,20 +2660,25 @@ TEST_F(TypoToleranceTest, proximityPrunedTies) {
       TypoQuery::exhaustiveProximityForTests = exhaustive;
       SkipStatsScope stats;
       auto req = localReq(helper.getSearchEngine());
-      parseQueryRequest(R"({"query":{"instant_query":{"q":"th","fields":["title_w"],"proximity":true,
-                         "typos":false,"relax":false}},"filter":["cat_s:y"],
-                         "get_scores":true,"fields":["id"],"limit":10,"count_limit":0})",
+      int32_t limit = exhaustive ? 64 : 10;
+      parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"{}","fields":["title_w"],"proximity":true,
+                         "typos":false,"relax":false}}}},"filter":["cat_s:y"],
+                         "get_scores":true,"fields":["id"],"limit":{},"count_limit":{}}})",
+                        unfinished ? "th" : "th ", limit, exhaustive ? -1 : 0),
                         req->rawRequest(), req->mr);
       req->collection("main").execute(-2);
       ASSERT_OK(req);
       auto ids = std::get<api::ColStr>(req->docList()->columns.at("id").kind).v;
       auto scores = std::get<api::ColFloat>(req->docList()->columns.at("_score_").kind).v;
-      ASSERT_EQ(ids.size(), 10u);
+      ASSERT_EQ(ids.size(), (size_t)limit);
+      if (exhaustive) {
+        EXPECT_EQ(req->docList()->found, (int64_t)expected.size());
+      }
       for (size_t i = 0; i < ids.size(); ++i) {
         EXPECT_EQ(expected[i].doc, std::stoi(std::string(ids[i])));
         EXPECT_EQ(std::bit_cast<uint32_t>(expected[i].score), std::bit_cast<uint32_t>(scores[i]));
       }
-      if (!exhaustive && segmentSize == 1200) {
+      if (!exhaustive && unfinished) {
         EXPECT_GT(SkipStats::typoDocsPassedOver, 0);
       }
     }
@@ -2701,6 +2785,131 @@ TEST_F(TypoToleranceTest, proximityDenseShareBounds) {
   q.places.front().leading = 1;
   q.places.back().trailing = 1;
   ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+  for (bool unfinished : {false, true}) {
+    q.places = {{.word = "x", .unfinished = unfinished}};
+    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+    q.places.front().trailing = 1;
+    ASSERT_NO_FATAL_FAILURE(checkScorers(q));
+  }
+}
+
+TEST_F(TypoToleranceTest, proximitySingletonPassesOver) {
+  std::pmr::monotonic_buffer_resource arena;
+  api::SchemaDef def;
+  ASSERT_TRUE(api::read_json(def, R"({"fields":{
+    "title_name":{"type":"text","endpos":true,"analyzer":{"tokenizer":"whitespace",
+       "filters":[{"name":"stop","params":{"words":["the"]}}]}},
+    "author_names":{"type":"text","endpos":true,"multi":"array"},
+    "series_name":{"type":"text","endpos":true}
+  }})", arena));
+  helper.collection().updateSchema(def, api::SchemaRequest_::Mode::SET);
+  constexpr int32_t size = 32768;
+  std::vector<Doc> indexed;
+  indexed.reserve(size);
+  // A frequent lead lets "red a" earn whole credit. Stop-word holes
+  // give some longer literals a smaller norm than these winners.
+  const char* titles[] = {"amber red orchard and peach pear", "a the the",
+                          "quiet red orchard under morning rain", "a red orchard and peach pear"};
+  for (int32_t i = 0; i < size; ++i) {
+    std::string title = i < 32 || i % 523 == 0 ? "red a" : i % 10 == 0 ? "atlas" : titles[i % 4];
+    std::vector<std::string> authors{i % 5 != 1 ? "a lloyd" : "john dale", "june cole", "mary gray"};
+    indexed.push_back(flatdoc("id", std::to_string(i), "title_name", title, "author_names", std::move(authors),
+                              "series_name", i % 7 ? "a collection" : "short stories"));
+  }
+  ASSERT_TRUE(helper.indexAll(indexed, UpdateMessage::COMMIT, 1).success);
+  ASSERT_EQ(helper.getIndexWriter()->snapshots.readers.getReader()->segments().size(), 1u);
+  SearchOverridesGuard guard(TypoQuery::exhaustiveProximityForTests);
+  auto check = [&](std::string_view q, std::string_view fields, int32_t divisor = 20) {
+    SCOPED_TRACE(std::format("query [{}], fields {}", q, fields));
+    auto run = [&](bool exhaustive, int32_t limit, int32_t count) {
+      TypoQuery::exhaustiveProximityForTests = exhaustive;
+      auto req = localReq(helper.getSearchEngine());
+      parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"{}","fields":{}}}}},
+                        "get_scores":true,"fields":["id"],"limit":{},"count_limit":{}}})",
+                        q, fields, limit, count), req->rawRequest(), req->mr);
+      req->collection("main").execute(-2);
+      return req;
+    };
+    auto counted = run(true, 0, -1);
+    ASSERT_OK(counted);
+    ASSERT_TRUE(counted->docList()->found.has_value());
+    int64_t matched = *counted->docList()->found;
+    auto all = run(true, 10, 0);
+    SkipStatsScope stats;
+    auto pruned = run(false, 10, 0);
+    ASSERT_OK(all);
+    ASSERT_OK(pruned);
+    EXPECT_EQ(all->docList()->found, pruned->docList()->found);
+    EXPECT_EQ(all->docList()->found_complete, pruned->docList()->found_complete);
+    EXPECT_EQ(all->docList()->found_gte, pruned->docList()->found_gte);
+    auto& a = all->docList()->columns;
+    auto& b = pruned->docList()->columns;
+    EXPECT_TRUE(std::ranges::equal(std::get<api::ColStr>(a.at("id").kind).v,
+                                   std::get<api::ColStr>(b.at("id").kind).v));
+    auto before = std::get<api::ColFloat>(a.at("_score_").kind).v;
+    auto after = std::get<api::ColFloat>(b.at("_score_").kind).v;
+    ASSERT_EQ(after.size(), 10u);
+    ASSERT_EQ(before.size(), after.size());
+    for (size_t i = 0; i < after.size(); ++i) {
+      EXPECT_EQ(std::bit_cast<uint32_t>(before[i]), std::bit_cast<uint32_t>(after[i]));
+    }
+    EXPECT_GT(SkipStats::typoDocsPassedOver, matched / 2);
+    EXPECT_LT(SkipStats::typoDocsScored, matched / divisor);
+  };
+  for (auto fields : {R"(["title_name"])", R"(["title_name","series_name"])", R"(["title_name","author_names"])",
+                     R"(["title_name","author_names","series_name"])"}) {
+    for (auto q : {"a", "a "}) ASSERT_NO_FATAL_FAILURE(check(q, fields));
+  }
+
+  api::SchemaDef frequent;
+  ASSERT_TRUE(api::read_json(frequent, R"({"fields":{
+    "title_name":{"type":"text","endpos":true},"author_names":{"type":"text","endpos":true,"multi":"array"}
+  }})", arena));
+  constexpr int32_t frequentSize = 131072;
+  // About seven percent match. Repeated title words give the impact
+  // bound a high text price, but those titles cannot earn whole credit.
+  for (bool titleWinners : {true, false}) {
+    SCOPED_TRACE(titleWinners);
+    helper.clear();
+    helper.collection().updateSchema(frequent, api::SchemaRequest_::Mode::SET);
+    indexed.clear();
+    indexed.reserve(frequentSize);
+    for (int32_t i = 0; i < frequentSize; ++i) {
+      int32_t slot = i % 100;
+      std::string_view title = "travels between the northern hills and the blue shore";
+      if (slot < (titleWinners ? 6 : 7)) {
+        title = i % 3 == 0 ? "fleurs de mer de ville de nuit" : "histoire de voyage de villes et de leur gente";
+      }
+      const char* name = "alice north";
+      if (slot == 6 || (!titleWinners && slot < 2)) name = i % 3 ? "de witt" : "de";
+      std::vector<std::string> authors{name, "jack pearl", "kim rose"};
+      if (i < 20) {
+        if (titleWinners) title = "de";
+        else authors = {"de"};
+      }
+      indexed.push_back(flatdoc("id", std::to_string(i), "title_name", std::string(title),
+                                "author_names", std::move(authors)));
+    }
+    ASSERT_TRUE(helper.indexAll(indexed, UpdateMessage::COMMIT, 1).success);
+    ASSERT_EQ(helper.getIndexWriter()->snapshots.readers.getReader()->segments().size(), 1u);
+    ASSERT_NO_FATAL_FAILURE(check("de ", R"(["title_name","author_names"])", titleWinners ? 20 : 5));
+  }
+
+  helper.clear();
+  helper.collection().updateSchema(def, api::SchemaRequest_::Mode::SET);
+  indexed.clear();
+  // Each wide window has a short-value zone, away from its roughly
+  // twenty matches. The parts can cut the matches with trailing holes.
+  for (int32_t i = 0; i < 2 * size; ++i) {
+    bool shortZone = i % DocsEnumMeta::L1_DOCS < (int32_t)NumColumnFormat::LEAF_ZONE_SIZE;
+    const char* title = "quiet orchard under blue moon";
+    if (i < 16) title = "cinder";
+    else if (shortZone) title = "ember";
+    else if (i % 192 == 0) title = "cinder the the";
+    indexed.push_back(flatdoc("id", std::to_string(i), "title_name", title));
+  }
+  ASSERT_TRUE(helper.indexAll(indexed, UpdateMessage::COMMIT, 1).success);
+  ASSERT_NO_FATAL_FAILURE(check("cinder ", R"(["title_name"])", 2));
 }
 
 TEST_F(TypoToleranceTest, proximityJointLengthsAndShares) {

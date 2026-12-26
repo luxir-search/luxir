@@ -71,8 +71,6 @@ public:
     }
   };
 
-  enum class Kind : uint8_t { FINISHED, PREFIX, CORRECTED_PREFIX, BEGUN_SPLIT, COUNT };
-
   // A term, phrase or completion of one field that stands for an edge.
   struct Alternative {
     CachedTermInfo* info;   // also the whole term of a completion
@@ -85,11 +83,7 @@ public:
     FieldBm25 bm25 = {};  // one for all corrections in a field
     Completion* completion = nullptr;
 
-    Kind kind() const {
-      if (!completion) return Kind::FINISHED;
-      if (!completion->pairUpper.empty()) return Kind::BEGUN_SPLIT;
-      return info ? Kind::PREFIX : Kind::CORRECTED_PREFIX;
-    }
+    auto priceOrder() const { return std::pair(field, from); }
 
     bool wholeAtCaret(bool exact = false) const { return atCaret && (!completion || exact); }
 
@@ -461,9 +455,7 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
 
   Matches& open() {
     if (matches == nullptr) {
-      bool byKind = false;
-      if constexpr (positional) byKind = prices && prices->groupKinds();
-      matches = pool.make<Matches>(pool, weight, segment, demand, mode, expansions, byKind);
+      matches = pool.make<Matches>(pool, weight, segment, demand, mode, expansions, prices && prices->groupTerms());
     }
     return *matches;
   }
@@ -511,9 +503,7 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
   size_t words() const { return (size_t)(windowEnd - windowStart + 63) >> 6; }
 
   int64_t countIn(const Bits& bits) const {
-    int64_t count = 0;
-    for (size_t w = 0; w < words(); w++) count += std::popcount(bits[w]);
-    return count;
+    return countMatchBits(std::span(bits).first(words()));
   }
 
   template <class Fn>
@@ -552,14 +542,6 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
     return 0;
   }
 
-  void clear(int32_t from, int32_t to) {
-    for (int32_t at = from - windowStart; at < to - windowStart;) {
-      int32_t n = std::min(64 - (at & 63), to - windowStart - at);
-      windowBits[(size_t)at >> 6] &= ~(~0ULL >> (64 - n) << (at & 63));
-      at += n;
-    }
-  }
-
   void fillWindow(int32_t target, int32_t end) {
     sorted = true;
     windowSize = target == nextWindowTarget ? std::clamp(windowSize * 4, FIRST_WINDOW, WINDOW_SIZE) : FIRST_WINDOW;
@@ -585,9 +567,7 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
     forFound([this](Bits& bits) { std::fill_n(bits.begin(), words(), 0); });
     int32_t docs = windowEnd - windowStart;
     bool looks = here != 0 && this->looks();
-    bool lengthLook = looks && !expansions.empty();
-    // Documents with a split are found by reading their text, and what is found is
-    // scored. A completion takes its close look once it has the candidate mask.
+    // Look before gathering if we can avoid reading pairs for skipped parts.
     int64_t pairs = looks && !counts ? prices->countPairs(here) : 0;
     bool narrowed = pairs > 0 && outlook->narrowDown(window, (double)pairs * docs / maxDoc, outlook->expect(docs), floor);
     if (narrowed) here = prices->lanesFrom(window.limits, floor);
@@ -618,17 +598,9 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
       if (SkipStats::enabled) SkipStats::typoDocsPassedOver += many - left;
       many = left;
     }
-    NormMask candidates{windowBits.first(words()), windowStart, windowEnd};
-    if (looks && many > 0 && !narrowed
-        && outlook->narrowDown(window, (double)many, (double)many, floor, lengthLook ? &candidates : nullptr)) {
-      window.forRuns(false, [this](int32_t from, int32_t to) { clear(from, to); });
-      if constexpr (positional) {
-        int64_t before = SkipStats::enabled ? countIn(this->window()) : 0;
-        if (lengthLook && prices->keepEssential(windowBits, windowStart, windowEnd, floor, *matches) && SkipStats::enabled) {
-          SkipStats::proximityEssentialCuts += before - countIn(this->window());
-        }
-      }
-      if (SkipStats::enabled) SkipStats::typoDocsPassedOver += many - countIn(this->window());
+    if (!looks || many == 0 || narrowed) return;
+    GatheredMatches gathered{windowBits.first(words()), windowStart, windowEnd, *matches};
+    if (outlook->narrowDown(window, (double)many, (double)many, floor, &gathered)) {
       limits = window.limits;
     }
   }
