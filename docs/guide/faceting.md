@@ -458,8 +458,8 @@ costs the number of pages times the result set.
 
 `term_filter` limits which terms of a string or ID field can become buckets,
 for example an autocomplete over category names or a facet over the values a
-caller is allowed to see. It is not a query filter: every term is still
-counted in the facet's domain, so the counts of the remaining buckets are
+caller is allowed to see. It is not a query filter: the facet's domain keeps
+its documents, so the counts of the remaining buckets are
 exactly what they would be without the filter, and `limit` applies to the
 filtered terms (`limit: 1` with `"prefix": "b"` returns the best `b` term, not
 nothing because an `a` term ranked first).
@@ -492,8 +492,9 @@ query does. Otherwise both regexes test a long value's indexed bytes (an
 and the response carries a `fitted_terms` warning when that can happen.
 
 A `prefix`, the literal start of a `regex`, and the `include` and `exclude`
-lists resolve to ranges of terms once per request, and bucket selection walks
-only those ranges. The rest of a regex, `exclude_regex`, and partitions read
+lists resolve to ranges of terms once per request. Counters and bucket selection
+cover only the span from the first range to the last, widened to the `selected`
+values, so a narrow `prefix` on a high-cardinality field is cheap. The rest of a regex, `exclude_regex`, and partitions read
 each candidate term, so they cost more on a high-cardinality field.
 
 The filter changes only the ordinary buckets:

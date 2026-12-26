@@ -935,6 +935,74 @@ LUXIR_BENCHMARK_CAPTURE(BM_Facet, u100k_s_para,   nDocs, shape, "all", "short_u1
 LUXIR_BENCHMARK_CAPTURE(BM_Facet, u1m_s,          nDocs, shape, "all", "short_u1m_s", false);
 LUXIR_BENCHMARK_CAPTURE(BM_Facet, u1m_s_para,     nDocs, shape, "all", "short_u1m_s", true);
 
+// A facet on one key of a flattened field beside a key of `range(0)` distinct
+// values, none at 0. The facet's own key holds 200 values, one per doc, as the
+// plain string `svc_s` does, which is the reference.
+static void BM_FlattenedKeyFacet(benchmark::State& state, const char* field, const char* query,
+                                 bool metric = false) {
+  luxir::test::TestReadScope reads;
+  int64_t others = unit_tests ? std::min<int64_t>(state.range(0), 100) : state.range(0);
+  constexpr int32_t SEGMENTS = 4;
+  int32_t perSegment = unit_tests ? 50 : 250'000;
+  auto name = "facet_flattened_bm_" + std::to_string(others);
+  CollectionHelper helper(name);
+  std::vector<int32_t> shape(SEGMENTS, perSegment);
+  if (!helper.indexMatchesShape(shape)) {
+    helper.clear();
+    SchemaBuilder schema;
+    schema.field("labels").type = api::FieldDef::FieldClass::FLATTENED;
+    schema.set(helper.collection());
+    helper.getIndexWriter()->setMergeFactor(1000);
+    for (int64_t doc = 0; doc < (int64_t)SEGMENTS * perSegment;) {
+      CollectionHelper::UpdateBuilder update;
+      for (int64_t end = doc + perSegment; doc < end; doc++) {
+        SplitMix64 r((uint64_t)doc);
+        auto svc = r.rint(200), tag = r.rint(100), value = r.rint(1000);
+        auto trace = others ? std::format(R"(,"trace":"{:08x}")", r.rint(others)) : std::string();
+        auto json = std::format(R"({{"id":"{}","svc_s":"svc-{:03}","tag_s":"{}","dec_s":"{}","v_i":{},"labels":{{"svc":"svc-{:03}"{}}}}})",
+                                doc, svc, tag, tag % 10, value, svc, trace);
+        update.addRaw([&](api::Map& out, std::pmr::memory_resource& mr) {
+          ASSERT_TRUE(api::read_json(out, std::string_view(api::build::arenaStr(mr, json)), mr));
+        });
+      }
+      update.commit();
+      auto result = helper.submit(update);
+      ASSERT_TRUE(result.success) << result.error_message;
+    }
+  }
+  std::optional<int64_t> fingerprint;
+  auto body = std::format(R"({{"ops":{{"q":{{"top_docs":{{"query":"{}","limit":0,"ops":{{"f":{{"field_facet":{{"field":"{}","limit":10{}}}}}}}}}}}}}}})",
+                          query, field, metric ? R"json(,"ops":{"m":"avg(v_i)"})json" : "");
+  for (auto _ : state) {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(body, req->rawRequest(), req->mr);
+    req->collection(name);
+    req->execute(false);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    const auto& facet = *req->responses[0]->proto.ops.at("q")->docList()->ops.at("f")->facetResult();
+    const auto& ids = std::get<api::ColStr>(facet.bucket_ids->kind).v;
+    int64_t fp = 0;
+    for (size_t i = 0; i < ids.size(); i++) fp = fp * 31 + java_string_hashcode(ids[i]) + facet.counts[i];
+    if (fingerprint) { ASSERT_EQ(*fingerprint, fp); }
+    fingerprint = fp;
+  }
+  state.counters["fp"] = (double)(*fingerprint & 0xffffff);
+}
+#define FLATTENED_KEY_FACET(name, ...) \
+  LUXIR_BENCHMARK_CAPTURE(BM_FlattenedKeyFacet, name, __VA_ARGS__)->Arg(0)->Arg(10'000)->Arg(1'000'000)
+FLATTENED_KEY_FACET(all, "labels.svc", "*:*");
+FLATTENED_KEY_FACET(all_plain, "svc_s", "*:*");
+FLATTENED_KEY_FACET(most, "labels.svc", "-dec_s:3");
+FLATTENED_KEY_FACET(most_plain, "svc_s", "-dec_s:3");
+FLATTENED_KEY_FACET(tenth, "labels.svc", "dec_s:3");
+FLATTENED_KEY_FACET(tenth_plain, "svc_s", "dec_s:3");
+FLATTENED_KEY_FACET(hundredth, "labels.svc", "tag_s:3");
+FLATTENED_KEY_FACET(hundredth_plain, "svc_s", "tag_s:3");
+FLATTENED_KEY_FACET(tenth_avg, "labels.svc", "dec_s:3", true);
+FLATTENED_KEY_FACET(tenth_avg_plain, "svc_s", "dec_s:3", true);
+#undef FLATTENED_KEY_FACET
+
+
 // term_filter over the 1M-value field (values are 0..999999 in decimal). A
 // prefix and an include list resolve to ord ranges; the general regex and the
 // partition read each competitive term.

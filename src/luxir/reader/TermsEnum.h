@@ -362,15 +362,20 @@ public:
   // The enum is therefore left in a state where only ord-indexed accessors are
   // meaningful: callers must not read term() afterwards, and must re-enter
   // through a seek (every one of which reloads a block) before advancing.
+  // Covers the terms in [firstOrd, endOrd) and reads only their blocks.
   template <class F>
-  void forEachDocFreq(F&& callback) {
-    for (termBlockIndex = 0; termBlockIndex < numTermBlocks; termBlockIndex++) {
-      readTermBlock();
+  void forEachDocFreq(int64_t firstOrd, int64_t endOrd, F&& callback) {
+    if (firstOrd >= endOrd || !seekBlockOf(firstOrd)) return;
+    for (;;) {
       decodeStats();
-      for (int32_t i = 0; i <= maxOrdInBlock; i++) {
+      int32_t first = (int32_t)std::max<int64_t>(firstOrd - startingOrd, 0);
+      int32_t last = (int32_t)std::min<int64_t>(endOrd - 1 - startingOrd, maxOrdInBlock);
+      for (int32_t i = first; i <= last; i++) {
         ordInBlock = i;
         callback(ord(), (int32_t)docFreqs[(size_t)ordInBlock]);
       }
+      if (startingOrd + maxOrdInBlock + 1 >= endOrd || ++termBlockIndex >= numTermBlocks) return;
+      readTermBlock();
     }
   }
 
