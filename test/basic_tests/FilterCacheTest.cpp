@@ -621,6 +621,29 @@ TEST(FilterCacheTest, admissionIsOncePerDistinctKeyPerRequest) {
       << "a claim is not a completed cache build";
 }
 
+// A new key has nothing to look up. An entry, or a reader of another lane in the
+// request, makes it known.
+TEST(FilterCacheTest, newKeysAreNotKnown) {
+  using Lane = FilterCache::AdmissionLane;
+  constexpr auto SCOPE = FilterKeyScope::SEGMENT_STABLE;
+  FilterCache cache(testConfig());
+  std::array segments{FilterCache::SegmentIdentity{1, 100}};
+  ASSERT_TRUE(cache.onReaderPublished(1, segments));
+  FilterKey key("typed");
+
+  FilterCache::UseRegistry first(cache, 1, segments);
+  auto* use = first.get(key, SCOPE, Lane::EXPANSION);
+  EXPECT_EQ(use, first.get(key, SCOPE, Lane::EXPANSION));
+  EXPECT_FALSE(use->known(Lane::EXPANSION));
+  EXPECT_EQ(use, first.get(key, SCOPE, Lane::CLAUSE));
+  EXPECT_TRUE(use->known(Lane::EXPANSION));
+  EXPECT_EQ(0u, cache.entryCountForTest());
+
+  FilterCache::UseRegistry second(cache, 1, segments);
+  EXPECT_TRUE(second.get(key, SCOPE, Lane::EXPANSION)->known(Lane::EXPANSION));
+  EXPECT_EQ(1u, cache.counters().admissions);
+}
+
 // The two flush postures are distinct measurement scenarios: clear() alone
 // keeps admission-lane sightings, so a known key rebuilds immediately.
 // clear() + resetAdmission() restarts the observation ladder (first sighting). dump() reports resident entries
@@ -4738,7 +4761,13 @@ TEST(FilterCacheTest, entryBoundCountsEntriesWithoutSets) {
   std::array segments{FilterCache::SegmentIdentity{1, 100}};
   cache.onReaderPublished(1, segments);
   auto withSet = [](int i) { return FilterKey("set-" + std::to_string(i)); };
+  FilterCache::UseRegistry first(cache, 1, segments);
+  for (int i = 0; i < 20; i++) first.get(FilterKey("first-" + std::to_string(i)));
+  int sweeps = 0;
+  Signal::listen("filterCacheSweepStarted", [&](void*, void*, void*) -> void* { sweeps++; return nullptr; });
   for (int i = 0; i < 100; i++) publishWork(cache, segments, withSet(i), 0);
+  Signal::unlisten("filterCacheSweepStarted");
+  EXPECT_EQ(1, sweeps);  // It leaves room, which entries that get a set do not use up.
   for (int i = 0; i < 100; i++) {
     FilterKey added("empty-" + std::to_string(i));
     FilterCache::UseRegistry request(cache, 1, segments);
@@ -4750,6 +4779,14 @@ TEST(FilterCacheTest, entryBoundCountsEntriesWithoutSets) {
     FilterCache::UseRegistry request(cache, 1, segments);
     EXPECT_EQ(FilterCache::Probe::Kind::HIT, request.get(withSet(i))->probe(0).kind());
   }
+  cache.validateForTest();
+
+  // A merge takes the sets, so the bound holds for all entries.
+  std::array merged{FilterCache::SegmentIdentity{2, 100}};
+  cache.onReaderPublished(2, merged);
+  EXPECT_LE(cache.entryCountForTest(), 20u);
+  cache.validateForTest();
+  cache.clear();
   cache.validateForTest();
 }
 
@@ -8226,6 +8263,33 @@ TEST(DocSetScorerTest, bulkScorerCountsAndEmitsBitsetAndArray) {
 
   check(bitset);
   check(array);
+}
+
+TEST(DocSetScorerTest, bulkWindowsOfABitsetStartAnywhere) {
+  constexpr int32_t windowSize = DocsEnumMeta::L1_DOCS;
+  constexpr int32_t maxDoc = 2 * windowSize + 37;
+  RAMBitDocSet source(maxDoc);
+  for (int32_t doc = 0; doc < maxDoc; doc += 1 + doc % 7) source.mutableBits().set(doc);
+  source.mutableBits().set(maxDoc - 1);
+  for (int32_t min : {0, 1, 63, 64, windowSize - 1, windowSize, windowSize + 70, maxDoc - 38, maxDoc - 1}) {
+    SCOPED_TRACE(min);
+    std::vector<int32_t> expected, docs;
+    for (int32_t doc = min; doc < maxDoc; doc++) if (source.get(doc)) expected.push_back(doc);
+    MemPool pool;
+    DocSetBulkScorer scorer(pool, &source, maxDoc);
+    for (int32_t cursor = min; cursor != PostingsReader::END;) {
+      ScoreWindow window;
+      cursor = scorer.matchNextWindow(window, nullptr, cursor, maxDoc);
+      docs.insert(docs.end(), window.docs.begin(), window.docs.begin() + window.size);
+    }
+    EXPECT_EQ(expected, docs);
+    DocSetBuilder builder(maxDoc);
+    int64_t count = 0;
+    for (int32_t cursor = min; cursor != PostingsReader::END;) {
+      cursor = scorer.countNextWindow(count, &builder, nullptr, cursor, maxDoc);
+    }
+    EXPECT_EQ((int64_t) expected.size(), count);
+  }
 }
 
 TEST(DocSetScorerTest, bulkScorerPreservesSparseWindowsAndDomains) {

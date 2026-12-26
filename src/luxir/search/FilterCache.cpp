@@ -238,7 +238,7 @@ bool FilterCache::Probe::rentDomainOnce() {
   assert(kind_ == Kind::BYPASS);
   // No request slot (a segment outside the Use's reader): every domain rents.
   if (!ownsRequestClaim) return true;
-  auto& slot = requestUse->requestSlots[requestSegmentOrd];
+  auto& slot = requestUse->requestSlotAt(requestSegmentOrd);
   std::lock_guard lock(slot.mutex);
   return !std::exchange(slot.rentedDomain, true);
 }
@@ -290,20 +290,27 @@ FilterCache::Use::Use(FilterCache* cache, FilterKey key,
                       FilterKeyScope scope,
                       std::shared_ptr<FilterEntry> entry,
                       std::vector<std::shared_ptr<SegmentSlot>> slotsByOrd,
-                      std::vector<SegmentIdentity> readerSegments,
-                      uint64_t readerCoreGen, uint64_t readerVersion,
-                      bool admitted, uint8_t observedAdmissionLanes)
+                      std::span<const SegmentIdentity> readerSegments,
+                      uint64_t readerCoreGen, uint64_t readerVersion)
   : cache(cache), key(std::move(key)), scope_(scope), entry(std::move(entry)),
     slotsByOrd(std::move(slotsByOrd)),
-    readerSegments(std::move(readerSegments)), readerCoreGen(readerCoreGen),
-    readerVersion(readerVersion), admitted(admitted),
-    observedAdmissionLanes(observedAdmissionLanes),
+    readerSegments(readerSegments), readerCoreGen(readerCoreGen),
+    readerVersion(readerVersion),
     epoch(cache != nullptr ? cache->nextEpoch() : 0) {
-  requestSlotCount = this->readerSegments.size();
-  requestSlots = std::make_unique<RequestSlot[]>(requestSlotCount);
+}
+
+FilterCache::Use::RequestSlot* FilterCache::Use::makeRequestSlots() {
+  // Segments may run in parallel; the first one's slots serve all.
+  auto created = std::make_unique<RequestSlot[]>(readerSegments.size());
+  RequestSlot* slots = nullptr;
+  if (requestSlots.compare_exchange_strong(slots, created.get(), std::memory_order_acq_rel)) {
+    slots = created.release();
+  }
+  return slots;
 }
 
 FilterCache::Use::~Use() {
+  delete[] requestSlots.load(std::memory_order_acquire);
   if (readerRoutedTracker != nullptr) {
     readerRoutedTracker->release(readerRoutedBytes);
   }
@@ -312,8 +319,8 @@ FilterCache::Use::~Use() {
 void FilterCache::Use::pinValue(
     size_t segmentOrd, std::shared_ptr<const SegmentValue> value,
     bool requestOwned) {
-  if (value == nullptr || segmentOrd >= requestSlotCount) return;
-  auto& requestSlot = requestSlots[segmentOrd];
+  if (value == nullptr || segmentOrd >= readerSegments.size()) return;
+  auto& requestSlot = requestSlotAt(segmentOrd);
   bool alreadyPinned = requestSlot.firstPin == value
       || std::ranges::find(requestSlot.pins, value) != requestSlot.pins.end();
   // Everything that can throw precedes publishing raw: a throw here may
@@ -354,8 +361,8 @@ bool FilterCache::Use::allowsSegmentPopulation(int32_t maxDoc) const {
 }
 
 void FilterCache::Use::releaseRequestClaim(size_t segmentOrd) {
-  if (segmentOrd >= requestSlotCount) return;
-  auto& requestSlot = requestSlots[segmentOrd];
+  if (segmentOrd >= readerSegments.size()) return;
+  auto& requestSlot = requestSlotAt(segmentOrd);
   {
     std::lock_guard<std::mutex> lock(requestSlot.mutex);
     assert(requestSlot.resolving);
@@ -366,7 +373,7 @@ void FilterCache::Use::releaseRequestClaim(size_t segmentOrd) {
 
 void FilterCache::Use::ordinaryUse(size_t segmentOrd, bool populationAllowed) {
   if (cache == nullptr || !cache->enabled()) return;
-  auto& slot = requestSlots[segmentOrd];
+  auto& slot = requestSlotAt(segmentOrd);
   std::lock_guard<std::mutex> lock(slot.mutex);
   if (!slot.accounting.ordinary) {
     slot.accounting.ordinary = true;
@@ -403,7 +410,7 @@ void FilterCache::Use::charge(size_t segmentOrd, Work work) {
   const auto& slot = slotsByOrd[segmentOrd];
   if (slot == nullptr) return;
   std::lock_guard<SegmentSlot> lock(*slot);
-  chargeLedger(slot->ledger, requestSlots[segmentOrd].accounting, requestSlots[segmentOrd].mutex, work);
+  chargeLedger(slot->ledger, requestSlotAt(segmentOrd).accounting, requestSlotAt(segmentOrd).mutex, work);
 }
 
 void FilterCache::Use::chargeReaderStable(Work work) {
@@ -425,8 +432,8 @@ void FilterCache::creditValue(Ledger& ledger, const Value& value, Work work) {
 }
 
 void FilterCache::Use::credit(size_t segmentOrd, Work work) {
-  if (cache == nullptr || segmentOrd >= requestSlotCount) return;
-  auto& slot = requestSlots[segmentOrd];
+  if (cache == nullptr || segmentOrd >= readerSegments.size()) return;
+  auto& slot = requestSlotAt(segmentOrd);
   const SegmentValue* value;
   {
     std::lock_guard<std::mutex> lock(slot.mutex);
@@ -446,7 +453,7 @@ void FilterCache::Use::creditReaderStable(Work work) {
 }
 
 void FilterCache::Use::deferPopulation(size_t segmentOrd, Deferral reason) {
-  auto& slot = requestSlots[segmentOrd];
+  auto& slot = requestSlotAt(segmentOrd);
   std::lock_guard<std::mutex> lock(slot.mutex);
   if (slot.accounting.deferred) return;
   slot.accounting.deferred = true;
@@ -469,7 +476,7 @@ void FilterCache::acceptSharedHit(
     std::shared_ptr<const SegmentValue> value, Work work) {
   const SegmentValue* credited;
   {
-    auto& request = use.requestSlots[segmentOrd];
+    auto& request = use.requestSlotAt(segmentOrd);
     std::lock_guard<std::mutex> lock(request.mutex);
     const auto* served = value.get();
     request.accounting.pend(work);
@@ -597,10 +604,10 @@ bool FilterCache::Use::recordCardinality(size_t segmentOrd, int32_t count) {
 }
 
 std::optional<FilterCache::SegmentCandidate> FilterCache::Use::look(size_t segmentOrd) {
-  if (scope_ == FilterKeyScope::READER_STABLE || segmentOrd >= requestSlotCount) {
+  if (scope_ == FilterKeyScope::READER_STABLE || segmentOrd >= readerSegments.size()) {
     return std::nullopt;
   }
-  auto& requestSlot = requestSlots[segmentOrd];
+  auto& requestSlot = requestSlotAt(segmentOrd);
   {
     std::lock_guard<std::mutex> lock(requestSlot.mutex);
     if (requestSlot.raw != nullptr) {
@@ -616,11 +623,11 @@ std::optional<FilterCache::SegmentCandidate> FilterCache::Use::look(size_t segme
 }
 
 FilterCache::Probe FilterCache::Use::accept(SegmentCandidate&& candidate, Work work, bool wait) {
-  if (candidate.use != this || candidate.segmentOrd >= requestSlotCount) {
+  if (candidate.use != this || candidate.segmentOrd >= readerSegments.size()) {
     throw std::logic_error("segment candidate belongs to a different filter use");
   }
   size_t segmentOrd = candidate.segmentOrd;
-  auto& requestSlot = requestSlots[segmentOrd];
+  auto& requestSlot = requestSlotAt(segmentOrd);
   {
     std::unique_lock<std::mutex> lock(requestSlot.mutex);
     if (!wait && requestSlot.resolving && requestSlot.raw == nullptr) return {};
@@ -670,12 +677,11 @@ FilterCache::Probe FilterCache::Use::probeUnfinished(
 FilterCache::Probe FilterCache::Use::probe(
     size_t segmentOrd, Work work, std::optional<double> remainingNanos) {
   if (scope_ == FilterKeyScope::READER_STABLE
-      || segmentOrd >= readerSegments.size()
-      || segmentOrd >= requestSlotCount) {
+      || segmentOrd >= readerSegments.size()) {
     return {};
   }
 
-  auto& requestSlot = requestSlots[segmentOrd];
+  auto& requestSlot = requestSlotAt(segmentOrd);
   {
     std::unique_lock<std::mutex> lock(requestSlot.mutex);
     if (remainingNanos && (requestSlot.resolving || requestSlot.raw != nullptr)) return {};
@@ -987,13 +993,13 @@ DocSet* FilterCache::Use::adoptOwnedRaw(
     throw std::logic_error(
         "reader-stable live-exact membership cannot use raw ownership");
   }
-  if (segmentOrd >= requestSlotCount || probe.requestUse != this
+  if (segmentOrd >= readerSegments.size() || probe.requestUse != this
       || probe.requestSegmentOrd != segmentOrd || !probe.ownsRequestClaim) {
     throw std::logic_error("owned raw adoption requires the request claim");
   }
 
   raw->card();
-  auto& requestSlot = requestSlots[segmentOrd];
+  auto& requestSlot = requestSlotAt(segmentOrd);
   bool inserted = false;
   bool owned = false;
   DocSet* result;
@@ -1045,8 +1051,8 @@ FilterCache::Use::publishReaderStable(
 }
 
 DocSet* FilterCache::Use::rawDocSet(size_t segmentOrd) {
-  if (segmentOrd >= requestSlotCount) return nullptr;
-  auto& requestSlot = requestSlots[segmentOrd];
+  if (segmentOrd >= readerSegments.size()) return nullptr;
+  auto& requestSlot = requestSlotAt(segmentOrd);
   std::lock_guard<std::mutex> lock(requestSlot.mutex);
   return requestSlot.raw;
 }
@@ -1054,7 +1060,7 @@ DocSet* FilterCache::Use::rawDocSet(size_t segmentOrd) {
 void FilterCache::Use::enableRoutedAccounting(
     size_t segmentOrd, RequestMemTracker& tracker,
     std::string_view detail) {
-  if (segmentOrd >= requestSlotCount) return;
+  if (segmentOrd >= readerSegments.size()) return;
   if (scope_ == FilterKeyScope::READER_STABLE) {
     std::lock_guard<std::mutex> lock(readerStateMutex);
     if (readerRoutedTracker != nullptr
@@ -1073,7 +1079,7 @@ void FilterCache::Use::enableRoutedAccounting(
     }
     return;
   }
-  auto& requestSlot = requestSlots[segmentOrd];
+  auto& requestSlot = requestSlotAt(segmentOrd);
   std::lock_guard<std::mutex> lock(requestSlot.mutex);
   if (requestSlot.routedTracker != nullptr
       && requestSlot.routedTracker != &tracker) {
@@ -1135,7 +1141,7 @@ DocSet* FilterCache::Use::effectiveDocSet(
     }
     return value->docSet(segmentOrd, readerSegments[segmentOrd]);
   }
-  auto& requestSlot = requestSlots[segmentOrd];
+  auto& requestSlot = requestSlotAt(segmentOrd);
   std::lock_guard<std::mutex> lock(requestSlot.mutex);
   DocSet* raw = requestSlot.raw;
   if (raw == nullptr) return nullptr;
@@ -1174,8 +1180,9 @@ DomainHandle FilterCache::Use::effectiveDomain(
 
 size_t FilterCache::Use::ownedBytesForTest() {
   size_t result = 0;
-  for (size_t i = 0; i < requestSlotCount; i++) {
-    auto& requestSlot = requestSlots[i];
+  if (requestSlots.load(std::memory_order_acquire) == nullptr) return result;
+  for (size_t i = 0; i < readerSegments.size(); i++) {
+    auto& requestSlot = requestSlotAt(i);
     std::lock_guard<std::mutex> lock(requestSlot.mutex);
     if (requestSlot.ownedRaw != nullptr) {
       result += requestSlot.ownedRaw->ramBytesUsed();
@@ -1194,9 +1201,9 @@ FilterCache::Work FilterCache::Use::work(size_t segmentOrd) const {
 
 void FilterCache::Use::settle(size_t segmentOrd, uint64_t nanos,
     FineClock::time_point started) {
-  if (cache == nullptr || segmentOrd >= requestSlotCount
+  if (cache == nullptr || requestSlots.load(std::memory_order_acquire) == nullptr
       || segmentOrd >= slotsByOrd.size() || slotsByOrd[segmentOrd] == nullptr) return;
-  auto& request = requestSlots[segmentOrd];
+  auto& request = requestSlotAt(segmentOrd);
   const auto& accounting = request.accounting;
   if (!accounting.pending || accounting.built) return;
   bool served = request.servedValue != nullptr;
@@ -1357,17 +1364,22 @@ FilterCache::Use* FilterCache::UseRegistry::get(const FilterKey& key,
     if (use->cache != nullptr) use->cache->observeAdmissionLane(*use, lane);
     return use;
   }
-  auto use = cache != nullptr && usesSharedFilterCache(scope)
-      ? cache->beginUse(
-          key, scope, readerCoreGen, readerVersion, segments, lane)
-      : std::unique_ptr<Use>(new Use(
-          nullptr, key, scope, nullptr,
-          std::vector<std::shared_ptr<SegmentSlot>>(segments.size()),
-          segments, readerCoreGen, readerVersion, false,
-          (uint8_t)(1U << (uint8_t)lane)));
+  bool shared = cache != nullptr && usesSharedFilterCache(scope);
+  auto use = std::unique_ptr<Use>(new Use(
+      shared ? cache : nullptr, key, scope, nullptr, {}, segments, readerCoreGen, readerVersion));
+  if (shared) {
+    cache->observeAdmissionLane(*use, lane);
+    cache->maybeSweep();
+  } else {
+    use->observedAdmissionLanes = (uint8_t)(1U << (uint8_t)lane);
+  }
+  return keep(std::move(use));
+}
+
+FilterCache::Use* FilterCache::UseRegistry::keep(std::unique_ptr<Use> use) {
   Use* result = use.get();
   result->registry = this;
-  uses.emplace(key, std::move(use));
+  uses.emplace(result->key, std::move(use));
   return result;
 }
 
@@ -1394,10 +1406,7 @@ FilterCache::Use* FilterCache::UseRegistry::acceptExisting(
       || !cache->acceptExisting(*candidate.use, lane, work)) {
     return nullptr;
   }
-  Use* result = candidate.use.get();
-  result->registry = this;
-  uses.emplace(result->key, std::move(candidate.use));
-  return result;
+  return keep(std::move(candidate.use));
 }
 
 void FilterCache::UseRegistry::enableRoutedAccounting(
@@ -1484,8 +1493,7 @@ FilterCache::FilterCache(FilterCacheConfig config)
     wholeAdmission(this->config.wholeAdmissionHistorySize,
                    this->config.admissionThreshold),
     expansionAdmission(this->config.admissionHistorySize,
-                       this->config.admissionThreshold),
-    sweepEntries(this->config.maxMetadataEntries) {
+                       this->config.admissionThreshold) {
   activeSegments.store(std::make_shared<const ActiveSnapshot>(),
                        std::memory_order_release);
 }
@@ -1523,16 +1531,6 @@ uint64_t FilterCache::nextEpoch() {
   return epoch.fetch_add(1, std::memory_order_relaxed);
 }
 
-size_t FilterCache::residentValueCount(const FilterEntry& entry) const {
-  size_t count = entry.readerValue.load(std::memory_order_acquire) == nullptr
-      ? 0 : 1;
-  auto slots = entry.slots.load(std::memory_order_acquire);
-  for (const auto& slot : *slots) {
-    if (slot->value.load(std::memory_order_acquire) != nullptr) count++;
-  }
-  return count;
-}
-
 double FilterCache::effectiveValueBytes(
     const FilterEntry& entry, size_t payloadBytes,
     size_t residentValueCount) const {
@@ -1544,9 +1542,19 @@ double FilterCache::effectiveValueBytes(
       + (double) entry.metadataCharge / (double) residentValueCount;
 }
 
+void FilterCache::chargeValue(FilterEntry& entry, size_t bytes) {
+  residentBytes.fetch_add(bytes, std::memory_order_relaxed);
+  if (entry.values.fetch_add(1, std::memory_order_relaxed) == 0) entriesWithoutSet.fetch_sub(1, std::memory_order_relaxed);
+}
+
+void FilterCache::releaseValue(FilterEntry& entry, size_t bytes) {
+  residentBytes.fetch_sub(bytes, std::memory_order_relaxed);
+  if (entry.values.fetch_sub(1, std::memory_order_relaxed) == 1) entriesWithoutSet.fetch_add(1, std::memory_order_relaxed);
+}
+
 template<class Value>
 std::shared_ptr<const Value> FilterCache::detachValue(
-    std::atomic<std::shared_ptr<const Value>>& source, Ledger& ledger,
+    FilterEntry& entry, std::atomic<std::shared_ptr<const Value>>& source, Ledger& ledger,
     std::shared_ptr<const Value> expected) {
   std::lock_guard<Ledger> lock(ledger);
   if (expected) {
@@ -1560,6 +1568,7 @@ std::shared_ptr<const Value> FilterCache::detachValue(
     // Credits arriving after this fold still repay debt, but no longer affect recency.
     ledger.collectCredit(expected->creditedTotal.load(std::memory_order_relaxed));
     ledger.creditSnapshot = 0;
+    releaseValue(entry, expected->ramBytesUsed());
   }
   return expected;
 }
@@ -1625,6 +1634,7 @@ FilterCache::findOrCreateEntry(const FilterKey& key, FilterKeyScope scope) {
     // Charge before the map publishes the entry. A racing erase can therefore
     // never subtract an entry that has not yet been charged.
     metadataBytes.fetch_add(metadataCharge, std::memory_order_relaxed);
+    entriesWithoutSet.fetch_add(1, std::memory_order_relaxed);
     Signal::emit("filterCacheBeforeInsert", this);
     bool inserted = entries.try_emplace_or_cvisit(
         key, candidate, [&](const auto& item) { result = item.second; });
@@ -1640,6 +1650,7 @@ FilterCache::findOrCreateEntry(const FilterKey& key, FilterKeyScope scope) {
       return result;
     }
     metadataBytes.fetch_sub(metadataCharge, std::memory_order_relaxed);
+    entriesWithoutSet.fetch_sub(1, std::memory_order_relaxed);
   }
 }
 
@@ -1653,6 +1664,7 @@ bool FilterCache::eraseEntry(
     // that transition under the entry mutex before erasing.
     metadataBytes.fetch_sub(entry->metadataCharge + entry->slotsCharge,
                             std::memory_order_relaxed);
+    entriesWithoutSet.fetch_sub(1, std::memory_order_relaxed);
     return true;
   }
   return false;
@@ -1746,21 +1758,6 @@ FilterCache::alignSlots(const std::shared_ptr<FilterEntry>& entry,
   return aligned;
 }
 
-std::unique_ptr<FilterCache::Use> FilterCache::beginUse(
-    const FilterKey& key, FilterKeyScope scope, uint64_t readerCoreGen,
-    uint64_t readerVersion,
-    std::span<const SegmentIdentity> readerSegments, AdmissionLane lane) {
-  assert(usesSharedFilterCache(scope));
-  auto use = std::unique_ptr<Use>(new Use(
-      this, key, scope, nullptr,
-      std::vector<std::shared_ptr<SegmentSlot>>(readerSegments.size()),
-      std::vector<SegmentIdentity>(readerSegments.begin(), readerSegments.end()),
-      readerCoreGen, readerVersion, false, 0));
-  observeAdmissionLane(*use, lane);
-  maybeSweep();
-  return use;
-}
-
 std::unique_ptr<FilterCache::Use> FilterCache::lookupExisting(
     const FilterKey& key, FilterKeyScope scope, uint64_t readerCoreGen,
     uint64_t readerVersion,
@@ -1779,10 +1776,7 @@ std::unique_ptr<FilterCache::Use> FilterCache::lookupExisting(
       return nullptr;
     }
     auto use = std::unique_ptr<Use>(new Use(
-        this, key, scope, entry, {},
-        std::vector<SegmentIdentity>(readerSegments.begin(),
-                                     readerSegments.end()),
-        readerCoreGen, readerVersion, false, 0));
+        this, key, scope, entry, {}, readerSegments, readerCoreGen, readerVersion));
     use->existingReaderCandidate = std::move(value);
     return use;
   }
@@ -1813,10 +1807,7 @@ std::unique_ptr<FilterCache::Use> FilterCache::lookupExisting(
   }
 
   auto use = std::unique_ptr<Use>(new Use(
-      this, key, scope, entry, std::move(aligned),
-      std::vector<SegmentIdentity>(readerSegments.begin(),
-                                   readerSegments.end()),
-      readerCoreGen, readerVersion, false, 0));
+      this, key, scope, entry, std::move(aligned), readerSegments, readerCoreGen, readerVersion));
   use->existingCandidates = std::move(candidates);
   use->existingCounts = countsOnly;
   return use;
@@ -1908,24 +1899,22 @@ void FilterCache::observeAdmissionLane(Use& use, AdmissionLane lane) {
   // observations are retained here and recorded by probeReaderStable only
   // after that gate accepts the request.
   if (use.scope_ == FilterKeyScope::READER_STABLE) return;
+  bool admittedNow = false;
   if (use.key.bytes().size() > maxEntryBytes()) {
     counter.oversizedKeyBypasses.fetch_add(1, std::memory_order_relaxed);
-    return;
+  } else {
+    admittedNow = admissionFor(lane).record(use.key.hash());
   }
-
-  use.admitted = admissionFor(lane).record(use.key.hash()) || use.admitted;
-  auto entry = use.entry != nullptr ? use.entry : findEntry(use.key);
-  if (entry == nullptr && use.admitted) {
-    entry = findOrCreateEntry(use.key, use.scope_);
-  }
+  use.admitted = admittedNow || use.admitted;
+  if (use.entry != nullptr) return;
+  auto entry = findEntry(use.key);
+  if (entry == nullptr && use.admitted) entry = findOrCreateEntry(use.key, use.scope_);
   if (entry == nullptr) return;
   if (entry->scope != use.scope_) {
     throw std::logic_error("FilterCache key reused with different scope");
   }
-  if (use.entry == nullptr) {
-    use.entry = entry;
-    use.slotsByOrd = alignSlots(entry, use.readerSegments);
-  }
+  use.entry = std::move(entry);
+  use.slotsByOrd = alignSlots(use.entry, use.readerSegments);
 }
 
 std::shared_ptr<const FilterCache::SegmentValue> FilterCache::publish(
@@ -1963,7 +1952,7 @@ std::shared_ptr<const FilterCache::SegmentValue> FilterCache::publish(
     if (use.entry->resident && slot->active.load(std::memory_order_acquire)) {
       auto demand = claimed && !byproduct
           ? slot->ledger.productionDemand(probe->requestWork,
-              use.requestSlots[segmentOrd].accounting.charged,
+              use.requestSlotAt(segmentOrd).accounting.charged,
               productionNanos(slot->ledger, slot->maxDoc,
                   !probe->requestWork.isAssumed(), probe->requestWork.isWholeQuery()))
           : Work::nanoseconds(0);
@@ -1991,7 +1980,7 @@ std::shared_ptr<const FilterCache::SegmentValue> FilterCache::publish(
           && local->card() != slot->maxDoc
           && local->ramBytesUsed() <= maxEntryBytes();
       if (valid) {
-        size_t valueCount = residentValueCount(*use.entry) + 1;
+        size_t valueCount = (size_t) use.entry->values.load(std::memory_order_relaxed) + 1;
         double effectiveBytes = effectiveValueBytes(
             *use.entry, local->ramBytesUsed(), valueCount);
         local->residencyBytes = effectiveBytes;
@@ -1999,8 +1988,7 @@ std::shared_ptr<const FilterCache::SegmentValue> FilterCache::publish(
         // Charge before visibility. Eviction detaches with a value CAS and
         // subtracts this exact immutable charge once; readers can pin the
         // value only after the charge is visible.
-        residentBytes.fetch_add(local->ramBytesUsed(),
-                                std::memory_order_relaxed);
+        chargeValue(*use.entry, local->ramBytesUsed());
         slot->value.store(local, std::memory_order_release);
         use.entry->lastUsed.store(local->published, std::memory_order_relaxed);
         inserted = true;
@@ -2008,9 +1996,9 @@ std::shared_ptr<const FilterCache::SegmentValue> FilterCache::publish(
     }
   }
 
-  if (segmentOrd < use.requestSlotCount) {
-    std::lock_guard<std::mutex> lock(use.requestSlots[segmentOrd].mutex);
-    auto& accounting = use.requestSlots[segmentOrd].accounting;
+  if (segmentOrd < use.readerSegments.size()) {
+    std::lock_guard<std::mutex> lock(use.requestSlotAt(segmentOrd).mutex);
+    auto& accounting = use.requestSlotAt(segmentOrd).accounting;
     accounting.built |= claimed && !byproduct;
     if (claimed && !byproduct && accounting.clauseClaim && attempted) {
       recordProduction(buildCostNanos, identity.maxDoc);
@@ -2084,27 +2072,19 @@ FilterCache::publishReaderValue(
           && identitiesMatch
           && local->ramBytesUsed() <= maxEntryBytes();
       if (valid) {
-        size_t valueCount = residentValueCount(*localEntry);
-        if (current == nullptr) valueCount++;
-        valueCount = std::max<size_t>(valueCount, 1);
-        double effectiveBytes = effectiveValueBytes(
-            *localEntry, local->ramBytesUsed(), valueCount);
+        double effectiveBytes = effectiveValueBytes(*localEntry, local->ramBytesUsed(), 1);
         mutableLocal->residencyBytes = effectiveBytes;
         mutableLocal->published = nextEpoch();
         // Charge before visibility. The exchange is the one detach event for
         // any prior whole-reader value; its immutable charge is then retired
         // exactly once. Segment slots are not involved in either operation.
-        residentBytes.fetch_add(local->ramBytesUsed(),
-                                std::memory_order_relaxed);
+        chargeValue(*localEntry, local->ramBytesUsed());
         if (current) {
           localEntry->ledger.collectCredit(current->creditedTotal.load(std::memory_order_relaxed));
           localEntry->ledger.creditSnapshot = 0;
         }
         retired = localEntry->readerValue.exchange(local, std::memory_order_acq_rel);
-        if (retired != nullptr) {
-          residentBytes.fetch_sub(retired->ramBytesUsed(),
-                                  std::memory_order_relaxed);
-        }
+        if (retired != nullptr) releaseValue(*localEntry, retired->ramBytesUsed());
         localEntry->readerValueEverPublished.store(
             true, std::memory_order_relaxed);
         localEntry->lastUsed.store(local->published, std::memory_order_relaxed);
@@ -2187,9 +2167,7 @@ bool FilterCache::onReaderPublished(
         && (readerValue->readerVersion() < readerVersion
             || (readerValue->readerVersion() == readerVersion
                 && !readerSegmentsCurrent))) {
-      if (detachValue(entry->readerValue, entry->ledger, readerValue)) {
-        residentBytes.fetch_sub(readerValue->ramBytesUsed(),
-                                std::memory_order_relaxed);
+      if (detachValue(*entry, entry->readerValue, entry->ledger, readerValue)) {
         counter.readerStableRetires.fetch_add(1,
                                               std::memory_order_relaxed);
       }
@@ -2211,12 +2189,8 @@ bool FilterCache::onReaderPublished(
         kept->push_back(slot);
       }
       if (!active) {
-        auto value = detachValue(slot->value, slot->ledger);
-        if (value != nullptr) {
-          residentBytes.fetch_sub(value->ramBytesUsed(),
-                                  std::memory_order_relaxed);
-          counter.purges.fetch_add(1, std::memory_order_relaxed);
-        }
+        auto value = detachValue(*entry, slot->value, slot->ledger);
+        if (value != nullptr) counter.purges.fetch_add(1, std::memory_order_relaxed);
       }
     }
     if (kept != nullptr) {
@@ -2257,7 +2231,7 @@ bool FilterCache::onReaderPublished(IndexReader& reader) {
 void FilterCache::maybeSweep() {
   size_t bytes = budgetBytes();
   if (residentBytes.load(std::memory_order_relaxed) > bytes
-      || entries.size() > sweepEntries.load(std::memory_order_relaxed)
+      || tooManyEntries()
       || metadataBytes.load(std::memory_order_relaxed)
           > maxMetadataBytes(bytes)) {
     sweepRequested.store(true, std::memory_order_release);
@@ -2316,7 +2290,7 @@ bool FilterCache::capacityAllows(const FilterEntry& entry, Ledger& ledger, size_
     ++end;
   }
   // The sweep evicts in list order, so the value must also rank above what it displaces.
-  outranked *= effectiveValueBytes(entry, bytes, residentValueCount(entry) + 1);
+  outranked *= effectiveValueBytes(entry, bytes, (size_t) entry.values.load(std::memory_order_relaxed) + 1);
   uint64_t sinceRoll = currentEpoch() - lastRefreshEpoch();
   double rate = ledger.rate(sinceRoll, config.recentWorkEpochs);
   if (required <= 0 && rate >= outranked && (rate - victims) * config.recentWorkEpochs > production) {
@@ -2415,20 +2389,19 @@ void FilterCache::sweep() {
           bool detached = false;
           auto it = residents.begin();
           while (it != residents.end() && residentBytes.load(std::memory_order_relaxed) > budgetBytes()) {
-            if (auto slot = it->slot.lock()) {
+            auto entry = it->entry.lock();
+            if (auto slot = it->slot.lock(); slot && entry) {
               if (auto value = it->segment.lock()) {
-                if (detachValue(slot->value, slot->ledger, value)) {
+                if (detachValue(*entry, slot->value, slot->ledger, value)) {
                   recordCapacityEviction(value);
-                  residentBytes.fetch_sub(value->ramBytesUsed(), std::memory_order_relaxed);
                   counter.evictions.fetch_add(1, std::memory_order_relaxed);
                   detached = true;
                 }
               }
-            } else if (auto entry = it->entry.lock()) {
+            } else if (entry) {
               if (auto value = it->reader.lock()) {
-                if (detachValue(entry->readerValue, entry->ledger, value)) {
+                if (detachValue(*entry, entry->readerValue, entry->ledger, value)) {
                   recordReaderCapacityEviction(value);
-                  residentBytes.fetch_sub(value->ramBytesUsed(), std::memory_order_relaxed);
                   counter.evictions.fetch_add(1, std::memory_order_relaxed);
                   detached = true;
                 }
@@ -2459,64 +2432,55 @@ void FilterCache::sweep() {
 void FilterCache::sweepMetadata() {
   size_t bytes = budgetBytes();
   bool overBytes = metadataBytes.load(std::memory_order_relaxed) > maxMetadataBytes(bytes);
-  if (!overBytes && entries.size() <= sweepEntries.load(std::memory_order_relaxed)) return;
+  bool overEntries = tooManyEntries();
+  if (!overBytes && !overEntries) return;
+  // An exceeded limit is trimmed to 90%, so that the admissions that follow do
+  // not each start another sweep.
+  size_t bytesLeft = overBytes ? lowWatermarkMetadataBytes(bytes) : std::numeric_limits<size_t>::max();
+  int64_t entriesLeft = overEntries ? (int64_t) (config.maxMetadataEntries - config.maxMetadataEntries / 10)
+      : std::numeric_limits<int64_t>::max();
   bool removed = false;
   struct Candidate {
     FilterKey key;
     std::shared_ptr<FilterEntry> entry;
     uint64_t used;
-    bool holdsSet;
   };
   std::vector<Candidate> candidates;
-  size_t empty = 0;
   entries.cvisit_all([&](const auto& item) {
-    bool holdsSet = residentValueCount(*item.second) != 0;
-    empty += !holdsSet;
     candidates.push_back({item.first, item.second,
-                          item.second->lastUsed.load(std::memory_order_relaxed), holdsSet});
+                          item.second->lastUsed.load(std::memory_order_relaxed)});
   });
-  size_t withSet = candidates.size() - empty;
-  // An exceeded limit is trimmed to 90%, so that the admissions that follow do
-  // not each start another sweep.
-  size_t bytesLeft = overBytes ? lowWatermarkMetadataBytes(bytes) : std::numeric_limits<size_t>::max();
-  size_t emptyLeft = empty > config.maxMetadataEntries ? config.maxMetadataEntries - config.maxMetadataEntries / 10
-      : std::numeric_limits<size_t>::max();
   std::sort(candidates.begin(), candidates.end(),
             [](const Candidate& a, const Candidate& b) {
               return a.used < b.used;
             });
   for (const auto& candidate : candidates) {
     bool bytesDue = metadataBytes.load(std::memory_order_relaxed) > bytesLeft;
-    if (!bytesDue && empty <= emptyLeft) break;
-    // The least recently used go, those with a set only for their bytes.
-    if (!bytesDue && candidate.holdsSet) continue;
+    if (!bytesDue && entriesWithoutSet.load(std::memory_order_relaxed) <= entriesLeft) break;
     {
       std::lock_guard<std::mutex> lock(candidate.entry->mutex);
       if (!candidate.entry->resident) continue;
-      if (!bytesDue && residentValueCount(*candidate.entry) != 0) continue;
+      // The least recently used go, those with a set only for their bytes.
+      if (!bytesDue && candidate.entry->values.load(std::memory_order_relaxed) != 0) continue;
       candidate.entry->resident = false;
-      auto readerValue = detachValue(candidate.entry->readerValue, candidate.entry->ledger);
+      auto readerValue = detachValue(*candidate.entry, candidate.entry->readerValue, candidate.entry->ledger);
       if (readerValue != nullptr) {
         recordReaderCapacityEviction(readerValue);
-        residentBytes.fetch_sub(readerValue->ramBytesUsed(), std::memory_order_relaxed);
         counter.evictions.fetch_add(1, std::memory_order_relaxed);
       }
       auto slots = candidate.entry->slots.load(std::memory_order_acquire);
       for (const auto& slot : *slots) {
         slot->active.store(false, std::memory_order_release);
-        auto value = detachValue(slot->value, slot->ledger);
+        auto value = detachValue(*candidate.entry, slot->value, slot->ledger);
         if (value != nullptr) {
           recordCapacityEviction(value);
-          residentBytes.fetch_sub(value->ramBytesUsed(), std::memory_order_relaxed);
           counter.evictions.fetch_add(1, std::memory_order_relaxed);
         }
       }
     }
     eraseEntry(candidate.key, candidate.entry);
-    (candidate.holdsSet ? withSet : empty)--;
     removed = true;
   }
-  sweepEntries.store(withSet + config.maxMetadataEntries, std::memory_order_relaxed);
   if (removed) {
     std::lock_guard<std::mutex> lock(residentsMutex);
     residents.clear();
@@ -2528,19 +2492,11 @@ void FilterCache::sweepMetadata() {
 void FilterCache::detachEntry(const std::shared_ptr<FilterEntry>& entry) {
   std::lock_guard<std::mutex> lock(entry->mutex);
   entry->resident = false;
-  auto readerValue = detachValue(entry->readerValue, entry->ledger);
-  if (readerValue != nullptr) {
-    residentBytes.fetch_sub(readerValue->ramBytesUsed(),
-                            std::memory_order_relaxed);
-  }
+  detachValue(*entry, entry->readerValue, entry->ledger);
   auto slots = entry->slots.load(std::memory_order_acquire);
   for (const auto& slot : *slots) {
     slot->active.store(false, std::memory_order_release);
-    auto value = detachValue(slot->value, slot->ledger);
-    if (value != nullptr) {
-      residentBytes.fetch_sub(value->ramBytesUsed(),
-                              std::memory_order_relaxed);
-    }
+    detachValue(*entry, slot->value, slot->ledger);
   }
 }
 
@@ -2610,7 +2566,7 @@ std::vector<FilterCache::EntryDump> FilterCache::dump(size_t limit,
     const FilterKey& key = item.first;
     const std::shared_ptr<FilterEntry>& entry = item.second;
     EntryDump row;
-    size_t valueCount = residentValueCount(*entry) + 1;
+    size_t valueCount = (size_t) entry->values.load(std::memory_order_relaxed) + 1;
     auto addLedger = [&](Ledger& ledger, ValueDump value) {
       std::lock_guard<Ledger> lock(ledger);
       if (!value.resident && !includeGhosts) return;
@@ -2790,6 +2746,7 @@ void FilterCache::validateForTest() {
   };
   size_t expectedResidentBytes = 0;
   size_t expectedMetadataBytes = 0;
+  int64_t expectedWithoutSet = 0;
   auto active = activeSegments.load(std::memory_order_acquire);
   uint64_t currentReaderVersion = publishedReaderVersion.load(
       std::memory_order_acquire);
@@ -2814,6 +2771,13 @@ void FilterCache::validateForTest() {
     }
     expectedMetadataBytes += entry.slotsCharge;
     auto readerValue = entry.readerValue.load(std::memory_order_acquire);
+    int32_t held = (readerValue != nullptr) + (int32_t) std::ranges::count_if(*slots, [](const auto& slot) {
+      return slot->value.load(std::memory_order_acquire) != nullptr;
+    });
+    if (entry.values.load(std::memory_order_relaxed) != held) {
+      throw std::logic_error("FilterCache validation: entry value count mismatch");
+    }
+    expectedWithoutSet += held == 0;
     auto validateLedger = [](Ledger& ledger) {
       std::lock_guard<Ledger> lock(ledger);
       if (!std::isfinite(ledger.work) || ledger.work < 0
@@ -2907,6 +2871,9 @@ void FilterCache::validateForTest() {
       != metadataBytes.load(std::memory_order_relaxed)) {
     throw std::logic_error(
         "FilterCache validation: metadata byte accounting mismatch");
+  }
+  if (expectedWithoutSet != entriesWithoutSet.load(std::memory_order_relaxed)) {
+    throw std::logic_error("FilterCache validation: count of entries without a set mismatch");
   }
 }
 

@@ -963,6 +963,18 @@ public:
   // (matches: lists x filter / maxDoc) two passes take 0.7 to 2.2 below 0.6%,
   // 0.5 to 1.3 from there to 1.5%, and 0.2 to 1.05 above.
   static constexpr int32_t kCountApartMinDensityInverse = 64;
+  // Least matches in an average window for a clause that turns out to be the
+  // only live one to be read by windows. Instructions of that over reading the
+  // matches one at a time, a word in 3M docs:
+  //
+  //   matches per window   count   top 10 and count   top 10
+  //   0.07                 4.3     1.26               1.12
+  //   0.7                  2.7     1.63               1.09
+  //   1                    2.3     1.53               1.05
+  //   2.3                  1.5     1.22               0.87
+  //   6                    0.84    0.80               0.67
+  static constexpr int64_t kLoneMinWindowMatches = 4;
+  static constexpr int64_t kLoneMinPrunedWindowMatches = 2;
 
   static bool filterDensityBelow(int64_t cost, int32_t maxDoc,
                                  int64_t densityInverse) noexcept {

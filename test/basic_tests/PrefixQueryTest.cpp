@@ -945,6 +945,71 @@ TEST(PrefixQueryCacheTest, everyRoleSharesOneSet) {
   SkipStats::enabled = saved;
 }
 
+// Once the cache knows a prefix, segments without any of its words are not
+// asked for them again.
+TEST(PrefixQueryCacheTest, segmentsWithoutWordsAreRemembered) {
+  LuxirNode node;
+  CollectionHelper helper(node);
+  for (int32_t segment = 0; segment < 3; segment++) {
+    ASSERT_TRUE(helper.indexAll({flatdoc("id", std::to_string(segment), "body_w", segment == 1 ? "a some z" : "a z")},
+                                UpdateMessage::COMMIT).success);
+  }
+  auto matches = [&](std::string_view word) {
+    auto req = localReq(node.getSearchEngine());
+    auto& cur = req->collection("main").topDocs("q");
+    cur.rawQuery() = qb::prefix(cur.mr(), "body_w", word);
+    req->execute(false);
+    EXPECT_OK(req);
+    return req->getDocs().size();
+  };
+  auto saved = SkipStats::enabled;
+  for (auto [word, count] : {std::pair("so", 1u), {"nothing", 0u}}) {
+    for (int i = 0; i < 3; i++) {
+      SkipStats::reset();
+      SkipStats::enabled = true;
+      EXPECT_EQ(count, matches(word));
+      SkipStats::enabled = saved;
+      EXPECT_EQ(i < 2 ? 3 : (int) count, SkipStats::multitermExpansions) << word << " " << i;
+    }
+  }
+}
+
+// A clause whose alternatives match nothing in the segment is read by windows
+// only if they hold enough of its matches.
+TEST(PrefixQueryCacheTest, fewMatchesOfTheOnlyLiveClauseArePulled) {
+  LuxirNode node;
+  CollectionHelper helper(node);
+  std::vector<Doc> docs;
+  for (int32_t i = 0; i < 20000; i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "body_w",
+                           i % 4000 == 0 ? "a rare z" : i % 10 == 0 ? "a often z" : "a z"));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  std::optional<bool> pulled;
+  Signal::listen("topDocsCollector", [&](void* payload, void*, void*) -> void* {
+    pulled = static_cast<SkipStats::CollectorSelection*>(payload)->collector == SkipStats::Collector::PULL;
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("topDocsCollector"); });
+  // A prefix asked for again is known to match nothing.
+  std::string prefix = "n";
+  for (auto [word, count] : {std::pair("rare", 5), {"often", 1995}}) {
+    for (int64_t limit : {0, 10}) {
+      prefix += "o";
+      auto req = localReq(node.getSearchEngine());
+      auto& top = req->collection("main").topDocs("q");
+      top.rawQuery() = qb::boolean(top.mr(), {}, {qb::match(top.mr(), "body_w", word), qb::prefix(top.mr(), "body_w", prefix)});
+      top.limit(limit).countLimit();
+      SkipStatsGuard stats;
+      pulled.reset();
+      req->execute(false);
+      EXPECT_OK(req);
+      EXPECT_EQ(count, req->getMatchCount());
+      EXPECT_EQ(count == 5, pulled) << word << " " << limit;
+    }
+  }
+}
+
 // The domain of a facet over alternatives is not collected a doc at a time,
 // whichever way their scores combine and however many of them a segment has
 // words for, unless the segment has few matches.

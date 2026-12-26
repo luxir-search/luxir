@@ -771,7 +771,8 @@ private:
       std::string_view pattern, bool caseInsensitive,
       automaton::ByteDfa (*compile)(std::string_view, automaton::Budget&,
                                   const automaton::CodepointFolder*, bool)) {
-    target.fieldType->requireCapability(FieldType::PATTERN, std::format("{} query", label), target.physicalName);
+    target.fieldType->requireCapability(
+        FieldType::PATTERN, [&] { return std::format("{} query", label); }, target.physicalName);
     checkIndexedField(label, target);
     auto* chain = fields.chain(target);
     FieldCodepointFolder folder(chain);

@@ -350,6 +350,20 @@ TEST_F(DocSetTest, builderAddWindowWordsMasksFinalPartialWord) {
   EXPECT_EQ(collect(*set, 130), (std::vector<int32_t>{3, 4, 66, 67, 71}));
 }
 
+TEST_F(DocSetTest, builderAddWindowWordsPassesOverEmptyWords) {
+  constexpr int32_t maxDoc = 64 * 50 + 3;
+  std::vector<int32_t> expected{0, 1023, 1024, 2048 + 64 * 15 + 63, 64 * 48, maxDoc - 1};
+  std::vector<uint64_t> words((maxDoc + 63) / 64);
+  for (int32_t doc : expected) words[(size_t) doc / 64] |= 1ULL << (doc % 64);
+  words.back() |= 1ULL << 40;  // Beyond the window.
+
+  DocSetBuilder builder(maxDoc);
+  builder.addWindowWords(words.data(), 0, maxDoc, 90);
+  auto set = builder.build();
+  ASSERT_EQ(set->type, DocSet::ARRAY);
+  EXPECT_EQ(collect(*set, maxDoc), expected);
+}
+
 TEST_F(DocSetTest, builderAddWindowWordsPromotesAtAddBoundary) {
   DocSetBuilder builder(96);
   builder.add(1);
@@ -434,6 +448,21 @@ TEST_F(DocSetTest, builderAddRangeAcrossPromotion) {
   for (int32_t doc = 192; doc < 200; doc++) expected.push_back(doc);
   EXPECT_EQ(set->card(), (int32_t)expected.size());
   EXPECT_EQ(collect(*set, 200), expected);
+}
+
+// A thread takes the words that it released, cleared, for a set of about the
+// same size. A set in use keeps its own.
+TEST_F(DocSetTest, releasedWordsAreUsedAgain) {
+  auto set = std::make_unique<RAMBitDocSet>(300000);
+  uint64_t* words = set->mutableBits().words;
+  std::fill_n(words, FixedBitSet::sizeInWords(300000), ~0ULL);
+  set.reset();
+  RAMBitDocSet next(299000), other(299000);
+#ifndef __SANITIZE_ADDRESS__
+  EXPECT_EQ(words, next.bits().words);
+#endif
+  EXPECT_EQ(0, next.card());
+  EXPECT_NE(next.bits().words, other.bits().words);
 }
 
 TEST_F(DocSetTest, lazyCardinalityIsSafeForConcurrentReaders) {

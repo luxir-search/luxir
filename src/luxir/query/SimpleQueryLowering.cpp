@@ -102,6 +102,7 @@ class SimpleQueryLowering {
   std::pmr::memory_resource& arena;
   bool defaultAnd;
   bool captureLayout;
+  bool dropsSilent = true;  // otherwise nobody asks whether a unit says something
   std::span<const Operand> source;
   api::build::SpanBuilder<api::Warning> warnings;
   Scope request;
@@ -154,6 +155,9 @@ public:
   SimpleQueryResult run(std::string_view q, std::optional<size_t> caret) {
     auto input = parseSimpleQueryInput(q, arena, {opts.searchBox}, caret);
     if (opts.searchBox && !input.units.empty()) last = &input.units.back();
+    // Beside the only unit there is nothing that could stand without it.  With a
+    // name, which may be text, it is two.
+    dropsSilent = opts.searchBox || opts.words || input.units.size() != 1 || !input.units[0].head.empty();
     if (input.caret) {
       caretUnit = &input.units[input.caret->unit];
       caretOffset = input.caret->offset;
@@ -188,7 +192,7 @@ private:
         throw std::runtime_error(fmt::format(
             "{} 'fields' entry '{}' is not a queryable text/string/id field: {}", opts.query, f, e.what()));
       }
-      target->fieldType->requireCapability(FieldType::FREE_TEXT, fmt::format("{} fields", opts.query), f);
+      target->fieldType->requireCapability(FieldType::FREE_TEXT, [&] { return fmt::format("{} fields", opts.query); }, f);
       if (!target->fieldType->indexed()) {
         throw std::runtime_error(fmt::format(
             "{} 'fields' entry '{}' is not a queryable text/string/id field", opts.query, f));
@@ -1297,6 +1301,7 @@ private:
   // or fuzzy word is not analyzed when it is searched, so a filter that drops the
   // word does not count: the* can still find theater.
   bool saysNothing(const Binding& binding, Kind kind, std::string_view text) {
+    if (!dropsSilent) return false;
     bool any = false;
     for (const Field& f : binding.fields) {
       if (f.type().type() != FieldType::Type::TEXT) {

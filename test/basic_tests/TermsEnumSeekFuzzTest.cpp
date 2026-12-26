@@ -227,7 +227,13 @@ TEST_F(TermsEnumSeekFuzzTest, ExplicitTermsForwardMergeCrossesBlocksAndGaps) {
   TermsEnum te(guard.pool(), seg->postingsReader(), field.fieldInfo());
   ExplicitTermsEnum selected(te, views);
   std::vector<std::string> actual;
-  while (selected.next()) actual.emplace_back(selected.termView());
+  while (selected.next()) {
+    actual.emplace_back(selected.termView());
+    if (actual.back() == "t064") {
+      EXPECT_FALSE(selected.endsWithin(2));
+      EXPECT_TRUE(selected.endsWithin(3));
+    }
+  }
 
   EXPECT_EQ((std::vector<std::string>{
                 "t000", "t010", "t031", "t032", "t033", "t064", "t066"}),

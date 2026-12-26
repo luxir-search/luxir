@@ -447,7 +447,7 @@ inline const Similarity::FeatureScorer& Similarity::TermScorer::feature() const 
   return static_cast<const FeatureScorer&>(*this);
 }
 
-inline float Similarity::TermScorer::score(int32_t tf, int64_t norm, float boost) const {
+LUXIR_INLINE inline float Similarity::TermScorer::score(int32_t tf, int64_t norm, float boost) const {
   if (isFeature()) return feature().score(tf, boost);
   return boost * bm25().score((float) tf, norm);
 }

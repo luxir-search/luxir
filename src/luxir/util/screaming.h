@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 #include <span>
@@ -15,7 +16,7 @@
 #include <utility>
 #include <assert.h>
 
-#if defined(__BMI2__)
+#if defined(__BMI2__) || defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
@@ -75,6 +76,31 @@ int64_t gallopLowerBound(int64_t lo, int64_t hi, const T& key,
     else end = mid;
   }
   return first;
+}
+
+// Which of the count words from words on, at most 8, are not zero, as a mask.
+// Reads no other word, and costs the same wherever the array starts.
+inline uint32_t nonzeroWords(const uint64_t* words, int32_t count) {
+  assert(count > 0 && count <= 8);
+#if defined(__AVX512F__)
+  auto valid = (__mmask8)(0xffu >> (8 - count));
+  __m512i group = _mm512_maskz_loadu_epi64(valid, words);
+  return _mm512_test_epi64_mask(group, group);
+#else
+#if defined(__AVX2__)
+  if (count == 8) {
+    auto zeros = [&](int32_t at) {
+      __m256i half = _mm256_loadu_si256((const __m256i*)(words + at));
+      return (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(
+          _mm256_cmpeq_epi64(half, _mm256_setzero_si256())));
+    };
+    return 0xffu ^ (zeros(0) | zeros(4) << 4);
+  }
+#endif
+  uint32_t found = 0;
+  for (int32_t i = 0; i < count; i++) found |= (uint32_t)(words[i] != 0) << i;
+  return found;
+#endif
 }
 
 // Design:

@@ -682,6 +682,11 @@ public:
     int64_t expectedSpan = std::numeric_limits<int64_t>::max();
     // See BulkScorerContext::prefixSpan.
     int64_t prefixSpan = std::numeric_limits<int64_t>::max();
+    // Whether others decide with the matches how far the consumer gets: a filter
+    // or another clause that picks from them, or segments that are searched at
+    // the same time and count for the same limit. It can then stop long before
+    // the end of the prefix.
+    bool prefixUncertain = false;
     MembershipConsumption membershipConsumption = MembershipConsumption::WINDOWS;
     MultiTermScorerMode multiTermScorerMode =
         MultiTermScorerMode::AUTO;
@@ -1077,6 +1082,11 @@ public:
     /// to compute; an upper bound is safe. Compound suppliers use it to choose
     /// lead iterators before creating scorers.
     virtual int64_t cost() = 0;
+
+    // The estimate once the work is done that any scorer of this supplier needs
+    // first, such as reading its terms from the dictionary. For a caller that
+    // is about to build one.
+    virtual int64_t settledCost() { return cost(); }
 
     // Cold membership economics, separate from reset availability and from
     // cost(), whose cardinality heuristic serves lead selection. Instructions are used

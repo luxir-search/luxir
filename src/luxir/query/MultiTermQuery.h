@@ -251,6 +251,7 @@ public:
       size_t gatheredCharge = 0;               // Request memory taken for it.
       bool complete = false;
       int64_t statePostings = 0;
+      double active = -1;     // See activeLists().
       int64_t sumDocFreq = 0;
       // What verifying candidates needs, filled from the states on first use:
       // a query that never asks must not pay for it per term.
@@ -262,7 +263,8 @@ public:
       size_t segmentOrd;
       size_t maxLazyStateBytes;
       FilterCache::Use* use = nullptr;  // Shares the gathered set; null when this fill does not.
-      uint64_t nanos = 0;               // Spent on the dictionary and the postings so far.
+      bool timed = false;               // The set may go to the filter cache, which asks for its price.
+      uint64_t nanos = 0;               // Then what the dictionary and the postings took so far.
       Query::MatchState matchState = Query::MatchState::EMPTY;
       ExpansionFacts* next = nullptr;
       RequestMemTracker& memory;
@@ -278,10 +280,24 @@ public:
 
       ~ExpansionFacts() { memory.release(gatheredCharge); }
 
+      FineClock::time_point startTiming() const {
+        return timed ? FineClock::now() : FineClock::time_point{};
+      }
+
+      void stopTiming(FineClock::time_point started) {
+        if (!timed) return;
+        nanos += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+            FineClock::now() - started).count();
+      }
+
       bool tryChargeGathered() {
         size_t bytes = RAMBitDocSet::ramBytesForSize(maxDoc);
         if (gatheredCharge == 0 && memory.tryCharge(bytes)) gatheredCharge = bytes;
         return gatheredCharge != 0;
+      }
+
+      bool hasRoomToGather() const {
+        return gatheredCharge != 0 || memory.hasRoom(RAMBitDocSet::ramBytesForSize(maxDoc));
       }
 
       std::span<uint64_t> gatheredWords() {
@@ -324,7 +340,7 @@ public:
         assert(!gathering.exchange(true));
         auto done = scope_guard([&]() noexcept { gathering = false; });
         #endif
-        auto started = FineClock::now();
+        auto started = startTiming();
         auto words = gatheredWords();
         ReadRequestPoll check;
         for (const auto& state : states) {
@@ -332,25 +348,20 @@ public:
           gatherUnionPostings(state, words, maxDoc);
         }
         complete = true;
-        nanos += elapsedNanos(started);
+        stopTiming(started);
       }
 
-      const uint64_t* gatherAll() {
+      BitDocSet& gatherAll() {
         if (!complete) {
           gatherLists();
           offer();
         }
-        return gathered->bits().words;
+        return *gathered;
       }
 
-      // For a scorer under way, whose cursors can go on without the bitset.
       const uint64_t* tryGatherAll() override {
-        return tryChargeGathered() ? gatherAll() : nullptr;
-      }
-
-      static uint64_t elapsedNanos(FineClock::time_point started) {
-        return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
-            FineClock::now() - started).count();
+        assert(populated);  // Dropped facts would make an empty set.
+        return populated && (complete || tryChargeGathered()) ? gatherAll().bits().words : nullptr;
       }
 
       void offer() {
@@ -360,15 +371,17 @@ public:
       // The filter cache shares the bitset itself. A set that is smaller as an
       // array goes in as one, if the request has the memory to make it.
       void share(FilterCache::Probe* probe = nullptr) {
-        int32_t card = gathered->card();
-        if (card > DocSetBuilder::arrayLimitFor(maxDoc)) {
+        // The lists bound the number of members, mostly well enough.
+        int32_t limit = DocSetBuilder::arrayLimitFor(maxDoc);
+        int32_t most = sumDocFreq <= limit ? (int32_t) sumDocFreq : gathered->card();
+        if (most > limit) {
           use->offerShared(segmentOrd, gathered, nanos, probe);
           return;
         }
-        size_t bytes = DocSetBuilder::estimateBytes(maxDoc, card);
+        size_t bytes = DocSetBuilder::estimateBytes(maxDoc, most);
         if (!memory.tryCharge(bytes)) return;
         auto release = scope_guard([&]() noexcept { memory.release(bytes); });
-        use->offerShared(segmentOrd, DocSetBuilder::toArray(gathered->bits(), card), nanos, probe);
+        use->offerShared(segmentOrd, DocSetBuilder::toArray(gathered->bits(), most), nanos, probe);
       }
 
       // The dictionary was read and its lists were left to cursors, which a
@@ -384,41 +397,80 @@ public:
         share(&probe);
       }
 
-      // Gathering reads every posting of the states once and clears the bitset,
-      // at the price of a posting for each cache line.
+      // Costs in postings. Consulting a cursor for a window, finding and
+      // decoding the block of one that has docs there, taking it from the heap
+      // and back, and gathering a list.
+      static constexpr int64_t CURSOR_COST = 3;
+      static constexpr int64_t BLOCK_COST = 20;
+      static constexpr int64_t HEAP_COST = 40;
+      static constexpr int64_t LIST_COST = 50;
+
+      // Gathering reads every posting of the states once, and clears and
+      // searches the bitset at the price of a posting for two cache lines.
       int64_t gatherCost() const {
-        return statePostings + (int64_t) states.size() * UnionRest::BLOCK_COST
-            + (gathered == nullptr ? maxDoc / 512 : 0);
+        return statePostings + (int64_t) states.size() * LIST_COST + maxDoc / 1024;
       }
 
-      int64_t windowPostings() const { return statePostings / (maxDoc / DocsEnumMeta::L1_DOCS + 1); }
+      // Gathering the lists after so many windows of the cursors, if as many as
+      // leastLeft remain in the segment.
+      struct Gathering {
+        int32_t cursorWindows = 0;
+        int32_t leastLeft = 0;
+      };
 
-      // Whether cursors cost at least that for a consumer that will see every
-      // window its demand reaches.
-      bool windowsPayGather(const Query::Demand& demand) const {
+      // The part of the windows that cost what gathering does by which that
+      // price can be wrong, and for which a consumer that may stop early keeps
+      // the cursors. Measured with optional clauses, some read to the end and
+      // some left early.
+      static constexpr double UNCERTAIN = 0.25;
+
+      // How many lists have docs in an average window.
+      double activeLists() {
+        if (active < 0) {
+          double perWindow = 1.0 / (maxDoc / DocsEnumMeta::L1_DOCS + 1);
+          active = 0;
+          for (const auto& state : states) {
+            // Close to 1 - exp(-x).
+            double x = std::min((double) state.docFreq * perWindow, 3.4);
+            active += 12 * x / (12 + x * (6 + x));
+          }
+        }
+        return active;
+      }
+
+      // A consumer that is certain to read clearly more windows than cost what
+      // gathering does gets the bitset at once: one that reads every window, or
+      // a prefix of the matches alone. What others will read is an estimate
+      // that can be far off, so the cursors serve a part of those windows
+      // first. Where that part is less than a window, in small segments, there
+      // is little to lose. If fewer windows are expected the cursors stay for
+      // twice what they may cost, in case the consumer reads on.
+      Gathering whenToGather(const Query::PlanContext& context, bool heap) {
+        const auto& demand = context.demand;
+        double all = maxDoc / DocsEnumMeta::L1_DOCS + 1;
+        double postings = (double) statePostings / all;
+        double expected = all;
+        bool certain = demand.drains;
         if (demand.drains) {
-          int64_t windows = std::min<int64_t>(
-              demand.candidates, std::min<int64_t>(demand.span, maxDoc) / DocsEnumMeta::L1_DOCS + 1);
-          return windows * (windowPostings() + (int64_t) states.size() * UnionRest::CURSOR_COST) >= gatherCost();
+          expected = (double) (std::min<int64_t>(demand.span, maxDoc) / DocsEnumMeta::L1_DOCS + 1);
+        } else if (demand.expectedWindows >= 0) {
+          expected = demand.expectedWindows;
+        } else if (context.prefixSpan <= maxDoc) {
+          // A window starts at a match.
+          expected = ((double) context.prefixSpan / DocsEnumMeta::L1_DOCS + 1) * postings / (1 + postings);
+          certain = !context.prefixUncertain;
         }
-        // A visited window also opens blocks of lists that have a hit in it,
-        // the same work that the running window union charges as it reads.
-        double span = (double)(maxDoc / DocsEnumMeta::L1_DOCS + 1);
-        double active = 0;
-        for (const auto& state : states) active -= std::expm1(-(double)state.docFreq / span);
-        double cost = (double)windowPostings() + (double)states.size() * UnionRest::CURSOR_COST
-            + active * UnionRest::SPAN_BLOCK_COST;
-        return demand.expectedWindows * cost >= (double)gatherCost();
-      }
-
-      UnionRest rest(bool automatic) {
-        UnionRest rest{.gathered = gathered == nullptr ? nullptr : gathered->bits().words};
-        if (automatic) {
-          rest.gatherer = this;
-          rest.gatherCost = gatherCost();
-          rest.windowPostings = windowPostings();
-        }
-        return rest;
+        expected = std::min(expected, (double) demand.candidates);
+        double lists = heap ? activeLists() * HEAP_COST : (double) states.size() * CURSOR_COST;
+        double window = postings + lists + activeLists() * BLOCK_COST;
+        double worthIt = (double) gatherCost() / window;
+        bool gathers = expected >= worthIt * (1 + UNCERTAIN);
+        if (gathers && certain) return {};
+        double kept = worthIt * (gathers ? UNCERTAIN : 2);
+        // What gathering costs is lost if the consumer stops soon after, so as
+        // much has to be left to win. A sparse union skips windows.
+        double left = 2 * worthIt * (1 + postings) / postings;
+        return {(int32_t) std::min(kept, all), (int32_t) std::min(left, all)};
       }
 
       void drop() noexcept {
@@ -427,6 +479,7 @@ public:
         memory.release(std::exchange(gatheredCharge, 0));
         complete = false;
         statePostings = 0;
+        active = -1;
         statePool.rewind(stateStart, 0);
         populated = false;
       }
@@ -475,7 +528,8 @@ public:
     RequestMemTracker& memoryTracker;
     IndexReader& reader;
     // Membership shared with the filters that name the same terms. Null when
-    // the request names every term itself: looking those up is cheap.
+    // the request names every term itself, as looking those up is cheap, and
+    // for terms that nobody asked for before.
     FilterCache::Use* use = nullptr;
     int32_t expansionCap;
 
@@ -591,7 +645,9 @@ public:
         context.bindDictionaries(*cachedFieldInfo);
         auto* cache = reader.filterCache();
         if (cache != nullptr && cache->enabled() && scorerModeForTests == ScorerMode::AUTO) {
-          use = context.getFilterUse(query, FilterCache::AdmissionLane::EXPANSION);
+          constexpr auto LANE = FilterCache::AdmissionLane::EXPANSION;
+          use = context.planningContext().getFilterUse(query, LANE);
+          if (use != nullptr && !use->known(LANE)) use = nullptr;
         }
       }
       // A disjoint count can supply completeness separately from bounded
@@ -617,29 +673,41 @@ public:
       return ExpansionMode::WINDOWED;
     }
 
-    ExpansionMode chooseMode(
+    struct Choice {
+      ExpansionMode mode;
+      ExpansionFacts::Gathering gathering = {};
+    };
+
+    // A resolved plan takes the memory for a bitset; a description only asks.
+    Choice choose(
         IndexReader::Segment& segment, const Query::PlanContext& buildContext,
-        ExpansionFacts& facts) const {
-      if (facts.complete) return ExpansionMode::EAGER;
+        ExpansionFacts& facts, bool resolves) const {
+      if (facts.complete) return {ExpansionMode::EAGER};
       if (!canUseLazy) {
-        return verifiesOrdinals(segment, buildContext, facts) ? ExpansionMode::ORDINAL : ExpansionMode::EAGER;
+        return {verifiesOrdinals(segment, buildContext, facts) ? ExpansionMode::ORDINAL : ExpansionMode::EAGER};
       }
+      if (facts.states.empty()) return {ExpansionMode::WINDOWED};  // No term matches.
+      constexpr int32_t NEVER = std::numeric_limits<int32_t>::max();
       switch (buildContext.multiTermScorerMode) {
         case ScorerMode::AUTO:
-        case ScorerMode::FORCE_ORDINAL:
-          if ((buildContext.demand.drains || buildContext.demand.expectedWindows >= 0)
-              && facts.windowsPayGather(buildContext.demand)) {
-            return ExpansionMode::EAGER;
-          }
-          return chooseAutoMode(
+        case ScorerMode::FORCE_ORDINAL: {
+          auto mode = chooseAutoMode(
               facts.states.size(),
               buildContext.multiTermMaxLazyStateBytes);
+          auto gathering = facts.whenToGather(buildContext, mode == ExpansionMode::HEAP);
+          // Without the memory for a bitset the cursors do.
+          if (facts.cursorWindows >= gathering.cursorWindows
+              && (resolves ? facts.tryChargeGathered() : facts.hasRoomToGather())) {
+            return {ExpansionMode::EAGER};
+          }
+          return {mode, gathering};
+        }
         case ScorerMode::FORCE_EAGER:
-          return ExpansionMode::EAGER;
+          return {ExpansionMode::EAGER};
         case ScorerMode::FORCE_WINDOWED:
-          return ExpansionMode::WINDOWED;
+          return {ExpansionMode::WINDOWED, {NEVER}};
         case ScorerMode::FORCE_HEAP:
-          return ExpansionMode::HEAP;
+          return {ExpansionMode::HEAP, {NEVER}};
       }
       std::unreachable();
     }
@@ -752,10 +820,13 @@ public:
       return false;
     }
 
-    // sumOnly: the caller reads the docFreq sum, not the membership.
+    // What a caller wants of an expansion: to read the members, the set of them
+    // to keep, or only the sum of the document frequencies.
+    enum class Wants : uint8_t { MEMBERS, SET, SUM };
+
     bool fillExpansionMemo(
         MemPool& scratchPool, IndexReader::Segment& segment,
-        const Query::PlanContext& buildContext, FilterCache::Use* use, bool sumOnly = false) {
+        const Query::PlanContext& buildContext, FilterCache::Use* use, Wants wants) {
       assert(segment.ord >= 0
              && (size_t) segment.ord < expansionMemos.size());
       ExpansionMemo& memo = expansionMemos[(size_t) segment.ord];
@@ -772,7 +843,7 @@ public:
         if (!facts->populated) facts->drop();
       });
 
-      if (use != nullptr && !sumOnly && use->cardinality((size_t) segment.ord) == segment.maxDoc()) {
+      if (use != nullptr && wants != Wants::SUM && use->cardinality((size_t) segment.ord) == segment.maxDoc()) {
         // Every doc has one of the terms; the cache keeps no set for that.
         auto words = facts->gatheredWords();
         std::ranges::fill(words, ~0ULL);
@@ -782,9 +853,10 @@ public:
         facts->matchState = Query::MatchState::NONEMPTY;
         return true;
       }
-      auto started = FineClock::now();
       facts->use = use;
+      facts->timed = use != nullptr || wants == Wants::SET;
       facts->nanos = 0;
+      auto started = facts->startTiming();
       // Setting the docs of a list without a full block costs less than
       // keeping its state, so past a few lists (as many as pay for clearing a
       // bitset) those are gathered as the dictionary is read, and only the
@@ -796,8 +868,9 @@ public:
       size_t maxStates = buildContext.multiTermMaxLazyStateBytes
           / sizeof(TermsEnum::PostingsState);
       size_t startAt = maxStates;
-      bool gathers = canUseLazy ? buildContext.multiTermScorerMode == ScorerMode::AUTO : !ordinalsAddressable(segment);
-      if (!sumOnly && gathers) {
+      bool gathers = canUseLazy ? buildContext.multiTermScorerMode == ScorerMode::AUTO
+          : wants == Wants::SET || !ordinalsAddressable(segment);
+      if (wants != Wants::SUM && gathers) {
         startAt = std::min(maxStates, (size_t) segment.maxDoc() / DOCS_PER_STATE);
       }
       ChunkedArray<TermsEnum::PostingsState> first(facts->statePool, maxStates);
@@ -859,7 +932,7 @@ public:
             out = fenum->terms().docsState();
             return true;
           };
-          auto account = [&](size_t terms, int64_t postings) {
+          auto account = [&](size_t terms, int64_t postings) LUXIR_INLINE {
             check();
             termCount += terms;
             sumDocFreq += postings;
@@ -887,18 +960,16 @@ public:
               }
               if (first.size() < startAt) {
                 first.push_back(state);
-                statePostings += state.docFreq;
                 continue;
               }
               bits = facts->gatheredWords();
-              statePostings = 0;
               for (const auto& retained : first.view()) place(retained);
             }
             place(state);
             if (fenum == nullptr || query.maxExpansions > 0) continue;
             while (fenum->next()) {
               int32_t run = fenum->acceptedRun();
-              account((size_t) run, fenum->terms().addShortLists(run, bits, place));
+              account((size_t) run, fenum->terms().addShortLists(run, bits, segment.maxDoc(), place));
             }
             break;
           }
@@ -913,6 +984,7 @@ public:
 
       if (bits.empty()) {
         facts->states = first.view();
+        statePostings = sumDocFreq;
       } else if (keep) {
         facts->states = kept.view();
       }
@@ -924,8 +996,10 @@ public:
       facts->termCount = termCount;
       facts->matchState = termCount == 0 ? Query::MatchState::EMPTY
                                        : Query::MatchState::NONEMPTY;
-      facts->nanos = ExpansionFacts::elapsedNanos(started);
-      if (use != nullptr && !sumOnly && termCount != 0) {
+      facts->stopTiming(started);
+      if (use != nullptr && termCount == 0) {
+        use->recordCardinality((size_t) segment.ord, 0);
+      } else if (use != nullptr && wants != Wants::SUM) {
         if (facts->complete) facts->offer();
         else facts->invest();
       }
@@ -941,8 +1015,8 @@ public:
 
     ExpansionFacts& expansionFacts(
         MemPool& scratchPool, IndexReader::Segment& segment,
-        const Query::PlanContext& buildContext, FilterCache::Use* use, bool sumOnly = false) {
-      fillExpansionMemo(scratchPool, segment, buildContext, use, sumOnly);
+        const Query::PlanContext& buildContext, FilterCache::Use* use, Wants wants) {
+      fillExpansionMemo(scratchPool, segment, buildContext, use, wants);
       ExpansionFacts* facts = findExpansionFacts(
           expansionMemos[(size_t) segment.ord],
           buildContext.multiTermMaxLazyStateBytes);
@@ -976,26 +1050,27 @@ public:
 
     Query::Scorer* createScorerFromPlan(
         MemPool& targetPool, IndexReader::Segment& segment,
-        ExpansionFacts& facts, ExpansionMode mode, bool automatic) {
+        ExpansionFacts& facts, const Choice& choice) {
       if (facts.matchState == Query::MatchState::EMPTY) return nullptr;
       int32_t maxDoc = segment.maxDoc();
-      if (mode == ExpansionMode::EAGER) {
-        facts.gatherAll();
-        return targetPool.make<MultiTermQuery::Scorer>(facts.gathered->bits(), maxDoc, boost);
+      if (choice.mode == ExpansionMode::ORDINAL) return createOrdinalScorer(targetPool, segment, facts);
+      if (choice.mode == ExpansionMode::EAGER || facts.complete) {
+        return targetPool.make<MultiTermQuery::Scorer>(facts.gatherAll().bits(), maxDoc, boost);
       }
-      if (mode == ExpansionMode::ORDINAL) return createOrdinalScorer(targetPool, segment, facts);
       const ExpansionFacts::States& states = facts.states;
       assert(!states.empty());
-      if (mode == ExpansionMode::HEAP) {
+      UnionRest rest{facts.gathered == nullptr ? nullptr : facts.gathered->bits().words, &facts,
+                     choice.gathering.cursorWindows, choice.gathering.leastLeft};
+      if (choice.mode == ExpansionMode::HEAP) {
         auto enums = targetPool.make_span<DocsOnlyEnum*>(states.size());
         std::fill(enums.begin(), enums.end(), nullptr);
         auto heap = targetPool.make_span<uint64_t>(states.size());
         auto windowBits = targetPool.make_span<uint64_t>(
             (size_t) UnionHeapScorer::WINDOW_WORDS);
         return targetPool.make<UnionHeapScorer>(
-            states, enums, heap, windowBits, targetPool, maxDoc, boost, facts.rest(automatic));
+            states, enums, heap, windowBits, targetPool, maxDoc, boost, rest);
       }
-      if (mode == ExpansionMode::WINDOWED) {
+      if (choice.mode == ExpansionMode::WINDOWED) {
         static_assert(std::is_trivially_destructible_v<DocsOnlyEnum>);
         auto* docsEnums = (DocsOnlyEnum*) targetPool.alloc(
             states.size() * sizeof(DocsOnlyEnum), alignof(DocsOnlyEnum));
@@ -1006,7 +1081,7 @@ public:
         auto windowBits =
             targetPool.make_span<uint64_t>((size_t) UnionLazyScorer::WINDOW_WORDS);
         return targetPool.make<UnionLazyScorer>(
-            std::span(docsEnums, states.size()), windowBits, maxDoc, boost, facts.rest(automatic));
+            std::span(docsEnums, states.size()), windowBits, maxDoc, boost, rest);
       }
       std::unreachable();
     }
@@ -1016,6 +1091,7 @@ public:
       IndexReader::Segment& segment;
       MemPool& scratchPool;
       FilterCache::Use* use;
+      Wants wants;
 
       struct BulkState : BulkBuildState {
         Query::PlanContext context;
@@ -1052,13 +1128,12 @@ public:
       class Plan final : public Query::ScorerPlan {
         Supplier& supplier;
         ExpansionFacts& facts;
-        ExpansionMode mode;
+        Choice choice;
 
       protected:
         Query::Scorer* buildScorer(MemPool& targetPool) override {
           return supplier.weight.createScorerFromPlan(
-              targetPool, supplier.segment, facts, mode,
-              context().multiTermScorerMode == ScorerMode::AUTO);
+              targetPool, supplier.segment, facts, choice);
         }
 
       public:
@@ -1068,20 +1143,20 @@ public:
 
         [[gnu::cold]] bool supportsReset() const noexcept override {
           return unscoredResetUse() && !supplier.weight.needsScores()
-              && (mode == ExpansionMode::EAGER || mode == ExpansionMode::ORDINAL);
+              && (choice.mode == ExpansionMode::EAGER || choice.mode == ExpansionMode::ORDINAL);
         }
 
         Plan(Supplier& supplier, const Query::PlanContext& planContext,
              const Query::ScorerShape& shape, int64_t cost,
-             ExpansionFacts& facts, ExpansionMode mode)
+             ExpansionFacts& facts, const Choice& choice)
           : Query::ScorerPlan(planContext, shape, cost),
-            supplier(supplier), facts(facts), mode(mode) {}
+            supplier(supplier), facts(facts), choice(choice) {}
       };
 
     public:
       Supplier(Weight& weight, IndexReader::Segment& segment,
-               MemPool& scratchPool, FilterCache::Use* use)
-        : weight(weight), segment(segment), scratchPool(scratchPool), use(use) {}
+               MemPool& scratchPool, FilterCache::Use* use, Wants wants)
+        : weight(weight), segment(segment), scratchPool(scratchPool), use(use), wants(wants) {}
 
       int64_t cost() override {
         auto* facts = countedFacts(weight.expansionMemos[(size_t) segment.ord]);
@@ -1089,6 +1164,11 @@ public:
           return segment.maxDoc();
         }
         return std::min<int64_t>(facts->sumDocFreq, segment.maxDoc());
+      }
+
+      int64_t settledCost() override {
+        weight.expansionFacts(scratchPool, segment, Weight::scorerBuildContext(Query::Demand{}), use, wants);
+        return cost();
       }
 
       MembershipWork membershipWork(int32_t maxDoc) override {
@@ -1111,7 +1191,7 @@ public:
           matchState = facts->matchState;
         }
         if (facts != nullptr) {
-          return shapeFor(matchState, weight.chooseMode(segment, buildContext, *facts), buildContext);
+          return shapeFor(matchState, weight.choose(segment, buildContext, *facts, false).mode, buildContext);
         }
         bool eagerGuaranteed = !weight.canUseLazy
             || buildContext.multiTermScorerMode
@@ -1147,19 +1227,19 @@ public:
       bool fillExpansionMemo(
           const Query::PlanContext& buildContext) override {
         return weight.fillExpansionMemo(
-            scratchPool, segment, buildContext, use);
+            scratchPool, segment, buildContext, use, wants);
       }
 
       Query::ScorerPlan* resolve(
           MemPool& planPool,
           const Query::PlanContext& planContext) override {
         ExpansionFacts& facts = weight.expansionFacts(
-            planPool, segment, planContext, use);
-        ExpansionMode mode = weight.chooseMode(segment, planContext, facts);
+            planPool, segment, planContext, use, wants);
+        Choice choice = weight.choose(segment, planContext, facts, true);
         return planPool.make<Plan>(
             *this, planContext,
-            shapeFor(facts.matchState, mode, planContext), cost(),
-            facts, mode);
+            shapeFor(facts.matchState, choice.mode, planContext), cost(),
+            facts, choice);
       }
 
       Query::PlanContext makePlanContext(
@@ -1179,7 +1259,7 @@ public:
           const ExpansionFacts& facts = weight.expansionFacts(
               scratchPool, segment, Weight::scorerBuildContext(
                   Query::Demand::fromLeadCost(
-                      std::numeric_limits<int64_t>::max(), use)), this->use, true);
+                      std::numeric_limits<int64_t>::max(), use)), this->use, Wants::SUM);
           return {BulkAnswer::YES, BulkAnswer::NO, BulkAnswer::NO,
                   BulkAnswer::NO, nullptr, facts.sumDocFreq};
         }
@@ -1211,13 +1291,12 @@ public:
         assert(plan.buildState != nullptr && plan.buildState->owner == this);
         const auto& state = *static_cast<const BulkState*>(plan.buildState);
         ExpansionFacts& facts = weight.expansionFacts(
-            targetPool, segment, state.context, use);
+            targetPool, segment, state.context, use, wants);
         if (facts.matchState == Query::MatchState::EMPTY) {
           return targetPool.make<DocSetBulkScorer>(targetPool, &DocSet::emptyInstance(), 0, weight.boost);
         }
-        facts.gatherAll();
         return targetPool.make<DocSetBulkScorer>(
-            targetPool, facts.gathered.get(), segment.maxDoc(), weight.boost);
+            targetPool, &facts.gatherAll(), segment.maxDoc(), weight.boost);
       }
 
     };
@@ -1251,7 +1330,8 @@ public:
         MemPool& targetPool, IndexReader::Segment& segment,
         Query::SupplierExecutionMode executionMode) override {
       // Raw membership is on its way into the cache already.
-      auto* shared = executionMode == Query::SupplierExecutionMode::RAW_MEMBERSHIP ? nullptr : use;
+      bool raw = executionMode == Query::SupplierExecutionMode::RAW_MEMBERSHIP;
+      auto* shared = raw ? nullptr : use;
       if (shared != nullptr) {
         if (auto resident = shared->look((size_t) segment.ord)) {
           bool hit = shared->accept(std::move(*resident), FilterCache::Work::assumed(), false).kind()
@@ -1259,24 +1339,28 @@ public:
           auto* docs = hit ? shared->effectiveDocSet((size_t) segment.ord, reader) : nullptr;
           if (docs != nullptr) return targetPool.make<QueryPrep::DocSetSupplier>(docs, segment, boost);
         }
+        // An earlier request found none of the terms here.
+        if (shared->cardinality((size_t) segment.ord) == 0) return nullptr;
       }
-      return targetPool.make<Supplier>(*this, segment, targetPool, shared);
+      return targetPool.make<Supplier>(*this, segment, targetPool, shared, raw ? Wants::SET : Wants::MEMBERS);
     }
 
     Query::Scorer* createScorerImpl(
         MemPool& targetPool, IndexReader::Segment& segment) override {
       auto* supplier = scorerSupplier(targetPool, segment);
+      if (supplier == nullptr) return nullptr;
       Query::PlanContext planContext = scorerBuildContext(
           std::numeric_limits<int64_t>::max());
       return supplier->resolve(targetPool, planContext)->build(targetPool);
     }
 
-    // A draining raw consumer can count and offer the already-built union.
+    // A draining raw consumer can count and offer the already-built union, whose
+    // fill was timed because it was raw.
     int32_t countGathered(const IndexReader::Segment& segment, const Query::PlanContext& plan,
                           FilterCache::Use& destination) {
       auto& memo = expansionMemos[(size_t)segment.ord];
       auto* facts = findExpansionFacts(memo, plan.multiTermMaxLazyStateBytes);
-      assert(facts && facts->complete);
+      assert(facts && facts->complete && facts->timed);
       facts->use = &destination;
       facts->offer();
       return facts->gathered->card();

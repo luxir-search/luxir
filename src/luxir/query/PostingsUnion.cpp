@@ -9,13 +9,12 @@
 
 namespace luxir {
 
-void gatherUnionPostings(const TermsEnum::PostingsState& state, std::span<uint64_t> bits, int32_t maxDoc) {
+static constexpr int32_t GATHER_CHUNK = 16 * DocsEnumMeta::L1_DOCS;
+
+LUXIR_NOINLINE static void gatherInChunks(
+    const TermsEnum::PostingsState& state, std::span<uint64_t> bits, int32_t maxDoc) {
+  constexpr int32_t chunk = GATHER_CHUNK;
   DocsOnlyEnum docs(state);
-  constexpr int32_t chunk = 16 * DocsEnumMeta::L1_DOCS;
-  if (state.docFreq <= chunk) {
-    docs.intoBitSet(bits, 0, maxDoc);
-    return;
-  }
   for (int32_t doc = docs.nextDoc(); doc < maxDoc;) {
     pollReadRequest();
     const auto base = doc - doc % chunk;
@@ -23,6 +22,15 @@ void gatherUnionPostings(const TermsEnum::PostingsState& state, std::span<uint64
     docs.intoBitSet(bits.subspan((size_t)base / 64), base, end);
     doc = docs.docId() < end ? docs.advance(end) : docs.docId();
   }
+}
+
+void gatherUnionPostings(const TermsEnum::PostingsState& state, std::span<uint64_t> bits, int32_t maxDoc) {
+  if (state.docFreq > GATHER_CHUNK) {
+    gatherInChunks(state, bits, maxDoc);
+    return;
+  }
+  DocsOnlyEnum docs(state);
+  docs.intoBitSet(bits, 0, maxDoc);
 }
 
 namespace {

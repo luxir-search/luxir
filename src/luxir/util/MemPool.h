@@ -158,6 +158,9 @@ public:
   static constexpr uint32_t BYTE_BLOCK_SHIFT = 22;
   static constexpr uint32_t BYTE_BLOCK_SIZE = 1 << BYTE_BLOCK_SHIFT;
   static constexpr uint32_t BYTE_BLOCK_MASK = BYTE_BLOCK_SIZE - 1;
+  // A rewind keeps no larger block: an idle thread would hold it for good, and
+  // allocating one costs little next to the work that fills it.
+  static constexpr uint32_t MAX_RESERVED_SIZE = 256 << 10;
   // Byte-block addresses pack (bufferIdx << BYTE_BLOCK_SHIFT) | pos into 32 bits,
   // so one pool can hold at most this many blocks (4 GiB at full block size).
   // nextBuffer() throws rather than letting bbAddress() wrap and alias blocks.
@@ -506,10 +509,9 @@ public:
   void _rewind(const save_point &savePoint, uint32_t buffersToSave);
 
   /// Rewinds to the rewindPoint, effectively deallocating all allocations after that point.
-  /// buffersToSave is the number of buffers to hold in reserve for use during subsequent pool expansions.
-  /// If you are going to be repeating some type of work you just did, and hence expect the same order of
-  /// magnitude of memory allocation, consider passing INT_MAX.  Otherwise, 1 may be a good general purpose choice.
-  /// 0 may be better if one has many pools.
+  /// buffersToSave is the number of buffers to hold in reserve for use during subsequent pool expansions,
+  /// the largest ones up to MAX_RESERVED_SIZE first. 1 holds as much as all smaller ones together, so
+  /// repeating the work just done allocates little or nothing. 0 may be better if one has many pools.
   void rewind(const save_point &savePoint, uint32_t buffersToSave = 1) {
 #ifndef MEMPOOL_MALLOC
     // A save point is never before buffer + HEADER_SIZE. One equal to buffer is the end of
@@ -590,6 +592,7 @@ public:
   }
 
   void nextBuffer(size_t size);
+  LUXIR_NOINLINE void addBuffer(size_t size);
   char* backupAlloc(size_t size);
   char* backupAlloc(size_t size, size_t alignment);
 };

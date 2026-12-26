@@ -425,8 +425,9 @@ public:
   // whose text exists only for a count of 1: past that, only leaving the block
   // through nextTerm() or a seek is meaningful. Returns the docFreq sum.
   template <class F>
-  int64_t addShortLists(int32_t count, std::span<uint64_t> bits, F&& longList) {
+  int64_t addShortLists(int32_t count, std::span<uint64_t> bits, int32_t maxDoc, F&& longList) {
     assert(count > 0 && count <= termsLeftInBlock());
+    assert(bits.size() * 64 >= (size_t) maxDoc);
     decodeStats();
     decodePostings();
     int32_t end = ordInBlock + count;
@@ -434,7 +435,6 @@ public:
     const uint32_t* pulsed = pulsedValues.data() + pulsedStride
         * (uint32_t) std::popcount(pulsedMask & ((1u << (uint32_t) ordInBlock) - 1));
     std::array<int32_t, PackedTail::MAX_VALUES> docs;
-    uint64_t docEnd = bits.size() * 64;
     int64_t sumDocFreq = 0;
     for (int32_t i = ordInBlock; i < end; i++) {
       uint32_t docFreq = docFreqs[(size_t) i];
@@ -442,7 +442,7 @@ public:
       if (pulsedMask & (1u << (uint32_t) i)) {
         uint32_t doc = pulsedBase + *pulsed;
         pulsed += pulsedStride;
-        if (doc >= docEnd) [[unlikely]] throw SegmentCorruptError("document of a term outside segment");
+        if (doc >= (uint32_t) maxDoc) [[unlikely]] throw SegmentCorruptError("document of a term outside segment");
         bits[doc >> 6] |= 1ULL << (doc & 63);
         continue;
       }
@@ -457,7 +457,7 @@ public:
       PackedTail::decodeDocs(tail, PackedTail::readHeader(tail), docFreq, UINT32_MAX, docs.data());
       uint32_t last = 0;
       for (uint32_t j = 0; j < docFreq; j++) last = std::max(last, (uint32_t) docs[j]);
-      if (last >= docEnd) [[unlikely]] throw SegmentCorruptError("document of a term outside segment");
+      if (last >= (uint32_t) maxDoc) [[unlikely]] throw SegmentCorruptError("document of a term outside segment");
       for (uint32_t j = 0; j < docFreq; j++) {
         bits[(uint32_t) docs[j] >> 6] |= 1ULL << (docs[j] & 63);
       }

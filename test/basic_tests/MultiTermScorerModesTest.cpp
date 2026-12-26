@@ -7,6 +7,7 @@
 #include <bit>
 #include <cmath>
 #include <deque>
+#include <format>
 #include <limits>
 #include <map>
 #include <string>
@@ -29,6 +30,7 @@
 #include "luxir/query/TermQuery.h"
 #include "luxir/reader/DocsEnum.h"
 #include "luxir/search/Collector.h"
+#include "luxir/search/SearchOverrides.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -785,58 +787,191 @@ TEST_F(MultiTermScorerModesTest, stateBudgetReleasesPoolAtSpill) {
   EXPECT_EQ(PostingsReader::END, retained->next());
 }
 
-// AUTO reads long lists through cursors until those have cost as much as
-// gathering, so a consumer that stops early leaves them ungathered.
+// AUTO gathers the lists at once for a consumer that is known to ask for as
+// many windows as cost the same through cursors. Whatever others say can be
+// wrong, so the cursors serve a number of windows and no more.
 TEST_F(MultiTermScorerModesTest, cursorsGiveWayToTheGatheredUnion) {
+  constexpr int32_t maxDoc = 500000;
+  constexpr int32_t stride = 3500;
   std::map<int32_t, std::string> docs;
-  constexpr int32_t maxDoc = 100000;
-  for (int32_t t = 0; t < 40; t++) {
-    for (int32_t doc = t; doc < maxDoc; doc += 700) append(docs, doc, std::format("qa{}", t));
-    append(docs, 50, std::format("qshort{}", t));
-    for (int32_t doc = t; t < 8 && doc < maxDoc; doc += 700) append(docs, doc, std::format("r{}", t));
+  for (int32_t t = 0; t < 80; t++) {
+    for (int32_t doc = t; doc < maxDoc; doc += stride) append(docs, doc, std::format("q{}", t));
+    for (int32_t doc = t; t < 2 && doc < maxDoc; doc += 8 * stride) append(docs, doc, std::format("r{}", t));
   }
-  append(docs, maxDoc - 1, "other");
+  append(docs, maxDoc - 1, "last");
   TestIndex ti;
   TestField field(ti, "body_w");
   buildCorpus(field, docs);
   auto& segment = ti.reader->segments()[0];
 
   ScorerModeGuard guard(ScorerMode::AUTO);
-  Query::Context context(ti.pool, *ti.reader);
-  PrefixQuery prefix("body_w", "q");
-  auto* weight = (MultiTermQuery::Weight*) prefix.createWeight(
-      context, Query::NEED_SCORES | Query::ALLOW_PRUNING);
-  auto* scorer = weight->createScorer(ti.pool, segment);
-  ASSERT_NE(nullptr, dynamic_cast<UnionLazyScorer*>(scorer));
-  EXPECT_EQ(40u, weight->expansionMemoRetainedStatesForTests(segment));
-  for (int32_t doc = 0; doc < 40; doc++) EXPECT_EQ(doc, scorer->next());
-  EXPECT_EQ(50, scorer->next());
-  EXPECT_FALSE(weight->expansionMemoUsesBitsetForTests(segment));
-  size_t matches = 41;
-  while (scorer->next() != PostingsReader::END) matches++;
-  EXPECT_EQ(docs.size() - 1, matches);
-  EXPECT_TRUE(weight->expansionMemoUsesBitsetForTests(segment));
-  auto* next = weight->createScorer(ti.pool, segment);
-  EXPECT_NE(nullptr, dynamic_cast<MultiTermQuery::Scorer*>(next));
-
-  // Without the memory for a bitset the cursors go on to the end.
-  for (bool fits : {true, false}) {
-    RequestMemTracker tracker(fits ? 0 : 1);
+  enum Gathered { AT_ONCE, LATER, NEVER };
+  auto expectGathered = [&](Gathered expected, std::string_view prefix, std::vector<int32_t> candidates = {},
+                            int64_t prefixSpan = Query::PlanContext{}.prefixSpan, size_t maxBytes = 0,
+                            bool uncertain = false) {
+    SCOPED_TRACE(std::format("{} {} {}", prefix, candidates.size(), prefixSpan));
+    RequestMemTracker memory(maxBytes);
     google::protobuf::Arena arena;
     auto* planning = luxir::arenaCreate<Query::PlanningContext>(
         arena, ti.pool, *ti.reader, Query::PlanningContext::Limits{}, nullptr,
-        FilterKeyContext{}, nullptr, &tracker);
-    PrefixQuery few("body_w", "r");
-    auto* fewWeight = (MultiTermQuery::Weight*) few.createWeight(
+        FilterKeyContext{}, nullptr, &memory);
+    PrefixQuery query("body_w", prefix);
+    auto* weight = (MultiTermQuery::Weight*) query.createWeight(
         *Query::Context::create(&arena, *planning), Query::NEED_SCORES | Query::ALLOW_PRUNING);
-    auto* cursors = fewWeight->createScorer(ti.pool, segment);
-    ASSERT_NE(nullptr, dynamic_cast<UnionLazyScorer*>(cursors));
-    for (int32_t doc = 0; doc < maxDoc; doc++) {
-      if (doc % 700 < 8) { ASSERT_EQ(doc, cursors->next()); }
+    auto* supplier = weight->scorerSupplier(ti.pool, segment);
+    auto context = supplier->makePlanContext(
+        Query::Demand::fromLeadCost(candidates.empty() ? maxDoc : (int64_t) candidates.size()));
+    context.prefixSpan = prefixSpan;
+    context.prefixUncertain = uncertain;
+    supplier->fillExpansionMemo(context);
+    EXPECT_EQ(expected == AT_ONCE ? Query::ClauseShape::DIRECT : Query::ClauseShape::NONE,
+              supplier->describeScorer(context).windowFillClause);
+    EXPECT_EQ(0u, memory.peak());  // A plan that is only described takes none.
+
+    auto* scorer = supplier->resolve(ti.pool, context)->build(ti.pool);
+    if (prefix == "none") {
+      EXPECT_EQ(nullptr, scorer);
+      EXPECT_EQ(0u, memory.peak());
+      return;
     }
-    EXPECT_EQ(PostingsReader::END, cursors->next());
-    EXPECT_EQ(fits, fewWeight->expansionMemoUsesBitsetForTests(segment));
-    EXPECT_EQ(fits ? RAMBitDocSet::ramBytesForSize(maxDoc) : 0, tracker.peak());
+    auto usesBitset = [&]() { return weight->expansionMemoUsesBitsetForTests(segment); };
+    EXPECT_EQ(expected == AT_ONCE, usesBitset());
+    EXPECT_EQ(expected == AT_ONCE, dynamic_cast<UnionLazyScorer*>(scorer) == nullptr);
+    for (int32_t doc : candidates) {
+      auto found = std::ranges::find_if(docs.lower_bound(doc), docs.end(),
+                                        [&](const auto& entry) { return entry.second.contains(prefix); });
+      EXPECT_EQ(found == docs.end() ? PostingsReader::END : found->first, scorer->advance(doc));
+    }
+    for (const auto& [doc, body] : docs) {
+      if (candidates.empty() && body.contains(prefix)) { EXPECT_EQ(doc, scorer->next()); }
+    }
+    if (candidates.empty()) { EXPECT_EQ(PostingsReader::END, scorer->next()); }
+    EXPECT_EQ(expected != NEVER, usesBitset());
+    EXPECT_EQ(expected != NEVER ? RAMBitDocSet::ramBytesForSize(maxDoc) : 0, memory.peak());
+  };
+  expectGathered(AT_ONCE, "q", {}, maxDoc);
+  // Says nothing, or what a filter can make wrong, or too little, and then
+  // reads everything.
+  expectGathered(LATER, "q");
+  expectGathered(LATER, "q", {}, maxDoc, 0, true);
+  expectGathered(LATER, "q", {}, 2 * DocsEnumMeta::L1_DOCS);
+  // Has few docs to look up.
+  expectGathered(NEVER, "q", {1000, 100000, 200000, 300000, 400000}, maxDoc);
+  expectGathered(NEVER, "r", {}, maxDoc);
+  expectGathered(NEVER, "none", {}, maxDoc);
+  // Without the memory for a bitset the cursors do.
+  expectGathered(NEVER, "q", {}, maxDoc, 1);
+  expectGathered(NEVER, "q", {}, maxDoc / 2, 1);
+
+  // Many consumers that look up few docs share the windows.
+  Query::Context context(ti.pool, *ti.reader);
+  PrefixQuery query("body_w", "q");
+  auto* weight = (MultiTermQuery::Weight*) query.createWeight(context, Query::NEED_SCORES | Query::ALLOW_PRUNING);
+  auto* supplier = weight->scorerSupplier(ti.pool, segment);
+  int32_t scorers = 0;
+  for (; !weight->expansionMemoUsesBitsetForTests(segment); scorers++) {
+    ASSERT_LT(scorers, 100);
+    auto planContext = supplier->makePlanContext(Query::Demand::fromLeadCost(5));
+    auto* scorer = supplier->resolve(ti.pool, planContext)->build(ti.pool);
+    for (int32_t doc = 7000; doc < maxDoc; doc += 100 * 1000) EXPECT_EQ(docs.lower_bound(doc)->first, scorer->advance(doc));
+  }
+  EXPECT_GT(scorers, 1);
+}
+
+// The unions of a conjunction are planned with room for the bitset of each, and
+// one of them does not get it.
+TEST_F(MultiTermScorerModesTest, conjunctionWithRoomForOneBitset) {
+  constexpr int32_t maxDoc = 200000;
+  std::vector<Doc> docs;
+  for (int32_t doc = 0; doc < maxDoc; doc++) {
+    std::string body = doc % 3 == 0 ? "other" : "third";
+    if (doc % 7 == 0) body += std::format(" q{}", doc / 7 % 200);
+    if (doc % 5 == 0) body += std::format(" r{}", doc / 5 % 200);
+    docs.push_back(flatdoc("id", std::to_string(doc), "body_w", body));
+  }
+  SearchOverridesGuard guard(forcedRequestMemoryMaxBytes);
+  auto run = [&](bool nested, int32_t bitsets) {
+    forcedRequestMemoryMaxBytes = 0;
+    auto name = std::format("room{}{}", nested, bitsets);
+    CollectionHelper helper(name);
+    EXPECT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    forcedRequestMemoryMaxBytes = (size_t) bitsets * RAMBitDocSet::ramBytesForSize(maxDoc) * 3 / 2;
+    SkipStatsGuard stats;
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection(name).topDocs("q").fields({"id"}).getScores().limit(1000);
+    auto& mr = top.mr();
+    auto other = qb::match(mr, "body_w", "other");
+    auto q = qb::prefix(mr, "body_w", "q");
+    auto r = qb::prefix(mr, "body_w", "r");
+    top.rawQuery() = nested ? qb::boolean(mr, {other, qb::boolean(mr, {}, {q, r})}, {})
+                            : qb::boolean(mr, {other}, {q, r}, {}, {}, 1);
+    req->execute(false);
+    EXPECT_TRUE(req->ok()) << req->toString();
+    EXPECT_EQ(bitsets, SkipStats::multitermUnionBuilds);
+    return req->toString();
+  };
+  for (bool nested : {false, true}) EXPECT_EQ(run(nested, 2), run(nested, 1)) << nested;
+}
+
+// The docs of a small bucket lead the union, however many hits are asked for.
+TEST_F(MultiTermScorerModesTest, smallBucketKeepsTheCursors) {
+  constexpr int32_t maxDoc = 60000;
+  CollectionHelper helper;
+  for (int32_t doc = 0; doc < maxDoc; doc++) {
+    std::string body = doc % 10 == 0 ? "q" + std::to_string(doc / 10 % 20) : "other";
+    if (doc == 400 || doc == 20000 || doc == 20001) body += " rare";
+    helper.index(flatdoc("id", std::to_string(doc), "body_w", body, "cat_s", "a"),
+                 doc == maxDoc - 1 ? UpdateMessage::COMMIT : UpdateMessage::NO_COMMIT);
+  }
+  SkipStatsGuard stats;
+  auto req = localReq(helper.getSearchEngine());
+  auto& all = req->collection("main").topDocs("all").matchQuery("body_w", "rare").limit(0);
+  auto& top = all.facet("cat", "cat_s").topDocs("top").fields({"id"}).limit(1000);
+  top.rawQuery() = qb::prefix(top.mr(), "body_w", "q");
+  req->execute();
+  ASSERT_OK(req);
+  const auto& facet = std::get<api::FacetResult>(req->docList("all")->ops.at("cat")->kind);
+  const auto& tops = std::get<api::ArrVal>(facet.ops.at("top")->kind).v;
+  EXPECT_EQ(2u, std::get<api::ColStr>(tops[0].docList()->columns.find("id")->kind).v.size());
+  EXPECT_EQ(0, SkipStats::multitermUnionBuilds);
+}
+
+// All consumers of an expansion read one set, which is charged once and goes
+// with the segment.
+TEST_F(MultiTermScorerModesTest, consumersShareOneSet) {
+  constexpr int32_t maxDoc = 20000;
+  TestIndex ti;
+  TestField field(ti, "body_w");
+  std::map<int32_t, std::string> docs;
+  for (int32_t doc = 0; doc < maxDoc; doc += 1 + doc % 3) docs[doc] = "q" + std::to_string(doc % 2);
+  docs[maxDoc - 1] = "other";
+  buildCorpus(field, docs);
+  auto& segment = ti.reader->segments()[0];
+
+  RequestMemTracker tracker(0);
+  google::protobuf::Arena arena;
+  auto* planning = luxir::arenaCreate<Query::PlanningContext>(
+      arena, ti.pool, *ti.reader, Query::PlanningContext::Limits{}, nullptr,
+      FilterKeyContext{}, nullptr, &tracker);
+  PrefixQuery prefix("body_w", "q");
+  auto* weight = (MultiTermQuery::Weight*) prefix.createWeight(
+      *Query::Context::create(&arena, *planning), Query::NEED_SCORES);
+  auto read = [&](Query::Scorer* scorer) {
+    auto* eager = dynamic_cast<MultiTermQuery::Scorer*>(scorer);
+    EXPECT_NE(nullptr, eager);
+    for (const auto& [doc, text] : docs) {
+      if (text != "other") { EXPECT_EQ(doc, scorer->next()); }
+    }
+    EXPECT_EQ(PostingsReader::END, scorer->next());
+    return eager->bitWordsForTests();
+  };
+  for (int round = 0; round < 2; round++) {
+    auto* words = read(weight->createScorer(ti.pool, segment));
+    EXPECT_TRUE(weight->expansionMemoUsesBitsetForTests(segment));
+    EXPECT_EQ(words, read(weight->createScorer(ti.pool, segment)));
+    EXPECT_EQ(RAMBitDocSet::ramBytesForSize(maxDoc), tracker.bytes());
+    weight->releaseSegmentState(segment);
+    EXPECT_EQ(0u, tracker.bytes());
   }
 }
 
@@ -876,7 +1011,7 @@ TEST_F(MultiTermScorerModesTest, randomListsMatchTheEagerUnion) {
   }
 }
 
-// A conjunction-driven supplier (finite leadCost) keeps the lazy union;
+// A supplier driven by few candidates keeps the lazy union;
 // unscored and non-pruning contexts stay eager.
 TEST_F(MultiTermScorerModesTest, drivenSupplierSelection) {
   TestIndex ti;
@@ -900,7 +1035,7 @@ TEST_F(MultiTermScorerModesTest, drivenSupplierSelection) {
         weight->scorerSupplier(ti.pool, ctx.topReader.segments()[0]);
     ASSERT_NE(supplier, nullptr);
     auto* scorer = buildScorerForTests(
-        ti.pool, *supplier, 100);  // driven: finite candidates
+        ti.pool, *supplier, 1);
     ASSERT_NE(scorer, nullptr);
     EXPECT_EQ(lazy, dynamic_cast<UnionLazyScorer*>(scorer) != nullptr)
         << "flags=" << flags;

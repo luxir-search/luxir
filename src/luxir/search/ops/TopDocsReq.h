@@ -1001,7 +1001,7 @@ public:
 
     // The documents a constant-scoring first-k drain expects to read before
     // it holds its hits and its bounded count, with matches spread evenly, or
-    // max when it reads the whole segment. An estimate for plans only.
+    // max when it does not stop there. An estimate for plans only.
     int64_t constantPrefixSpan(Query::ScorerSupplier& supplier, DocSet* filter,
                                const auto& collector, int32_t maxDoc) const {
       constexpr int64_t whole = std::numeric_limits<int64_t>::max();
@@ -1010,27 +1010,39 @@ public:
           || collector.topCount <= 0 || !op.weight->isConstantScoring()
           || (op.requirements.needsCount() && !op.boundedCount)
           || TopDocsReq::disableConstantEarlyStopForTests) return whole;
-      double matches = (double)supplier.cost();
+      return expectedPrefixSpan(supplier, filter, std::max(collector.topCount, scoreAccumulator.hitsToPrune()), maxDoc);
+    }
+
+    static int64_t expectedPrefixSpan(Query::ScorerSupplier& supplier, DocSet* filter,
+                                      int64_t needed, int32_t maxDoc) {
+      double matches = (double)supplier.settledCost();
       if (filter != nullptr) matches *= (double)filter->card() / std::max(1, maxDoc);
-      double needed = (double)std::max(collector.topCount, scoreAccumulator.hitsToPrune());
-      return needed >= matches ? whole : (int64_t)std::ceil(needed / matches * maxDoc);
+      return (double)needed >= matches ? maxDoc : (int64_t)std::ceil((double)needed / matches * maxDoc);
     }
 
     static Query::Scorer* buildPrefixPullScorer(
-        MemPool& pool, Query::ScorerSupplier& supplier, int64_t prefixSpan) {
-      auto context = supplier.makePlanContext(Query::Demand::fromLeadCost(
-          std::numeric_limits<int64_t>::max()));
+        MemPool& pool, Query::ScorerSupplier& supplier, DocSet* filter, int64_t prefixSpan, bool sharesLimit,
+        int64_t candidates = std::numeric_limits<int64_t>::max()) {
+      auto demand = Query::Demand::fromLeadCost(candidates);
+      // The docs of an array lead a prefix, those of a bitset are looked up.
+      // Other rankings may read ahead of the filter in batches.
+      if (prefixSpan <= std::numeric_limits<int32_t>::max() && filter != nullptr && filter->type == DocSet::ARRAY) {
+        demand.candidates = std::min<int64_t>(candidates, filter->card());
+      }
+      auto context = supplier.makePlanContext(demand);
       context.prefixSpan = prefixSpan;
+      context.prefixUncertain = filter != nullptr || sharesLimit;
       return supplier.resolve(pool, context)->build(pool);
     }
 
     static Query::Scorer* buildBoundedConstantScorer(
         MemPool& pool, Query::ScorerSupplier& supplier,
-        DocSet* filter, int64_t topCount) {
+        DocSet* filter, int64_t topCount, int32_t maxDoc) {
       int64_t candidates = filter == nullptr
           ? std::min<int64_t>(supplier.cost(), topCount)
           : supplier.cost();
-      return buildPullScorer(pool, supplier, candidates);
+      return buildPrefixPullScorer(
+          pool, supplier, filter, expectedPrefixSpan(supplier, filter, topCount, maxDoc), false, candidates);
     }
 
     Query::Scorer* createMainScorer(MemPool& pool, IndexReader::Segment& seg) {
@@ -1477,7 +1489,7 @@ public:
             pool, thisOp().planning.topReader.segments()[segnum]);
         if (rankingSupplier == nullptr) return false;
         auto* rankingScorer = buildBoundedConstantScorer(
-            pool, *rankingSupplier, collectorFilter, collector.topCount);
+            pool, *rankingSupplier, collectorFilter, collector.topCount, maxDoc);
         if (rankingScorer == nullptr) return false;
         captured = collectFirstKConstant(
             segnum, rankingScorer, collectorFilter, collector,
@@ -2434,7 +2446,7 @@ public:
                   if (rankingSupplier != nullptr) {
                     scorer = buildBoundedConstantScorer(
                         poolGuard.pool(), *rankingSupplier, collectorFilter,
-                        scoreCollector->topCount);
+                        scoreCollector->topCount, seg.maxDoc());
                     if (scorer != nullptr && !constant) constant = scorer->constantContribution();
                   }
                 }
@@ -2496,7 +2508,7 @@ public:
               if (supplier != nullptr) {
                 scorer = buildBoundedConstantScorer(
                     poolGuard.pool(), *supplier, identityDomain,
-                    data->topCount());
+                    data->topCount(), seg.maxDoc());
               } else if (identityDomain != nullptr) {
                 scorer = QueryPrep::createDocSetScorer(
                     poolGuard.pool(), identityDomain, seg,
@@ -3127,8 +3139,11 @@ public:
                 auto* scorer = boundedPull
                     ? buildBoundedConstantScorer(
                           poolGuard.pool(), *supplier, collectorFilter,
-                          Collapsed ? supplier->cost() : scoreCollector->topCount)
-                    : buildPrefixPullScorer(poolGuard.pool(), *supplier, prefixSpan);
+                          Collapsed ? supplier->cost() : scoreCollector->topCount, seg.maxDoc())
+                    : buildPrefixPullScorer(
+                          poolGuard.pool(), *supplier, collectorFilter, prefixSpan,
+                          op.view->segments().size() > 1
+                              && scoreAccumulator.hitsToPrune() > scoreCollector->topCount);
                 if (SkipStats::enabled) SkipStats::collectingSegment = -1;
                 if (scorer != nullptr) {
                   DocSetBuilder* observedCountBuilder = nullptr;

@@ -11,6 +11,7 @@
 #include <memory>
 #include <memory_resource>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "Query.h"
@@ -32,9 +33,12 @@ void gatherUnionPostings(const TermsEnum::PostingsState& state, std::span<uint64
 // multi-term query expansion (MultiTermQuery) and string-sort competitive
 // candidate generation (FieldSortCollector).
 
-// Reads the lists of a union into one bitset over the segment.
+// Reads the lists of a union into one bitset over the segment, for all scorers
+// that share them.
 class UnionGatherer {
 public:
+  int32_t cursorWindows = 0;  // Windows that those filled through cursors.
+
   // Null when the request has no memory for the bitset.
   virtual const uint64_t* tryGatherAll() = 0;
 
@@ -42,27 +46,15 @@ protected:
   ~UnionGatherer() = default;
 };
 
-// What a windowed scorer has besides its cursors. How many windows a consumer
-// asks for is not known beforehand (pruning may stop it after the first, or
-// never), so the cursors count what they cost, in postings. Once that reaches
-// the price of gathering, and the windows left could cost twice as much again,
-// the lists are gathered and the cursors go. Near the end they stay: the lists
-// would be read a second time for little.
+// What a union has besides its cursors, and how long it keeps those. What a
+// consumer was expected to read can be far off in either direction, so once the
+// gatherer counts this many windows it is asked for the bitset, unless fewer
+// than leastLeft remain in the segment.
 struct UnionRest {
-  // Work beyond the postings read: consulting a cursor for a window, and
-  // finding and decoding the blocks of a cursor that has docs there. Cursors
-  // that lie side by side and are all read in order cost less of the latter
-  // than those a heap picks.
-  static constexpr int64_t CURSOR_COST = 4;
-  static constexpr int64_t BLOCK_COST = 150;
-  static constexpr int64_t SPAN_BLOCK_COST = 50;
-
   const uint64_t* gathered = nullptr;  // Members no cursor holds, over the segment, or null.
   UnionGatherer* gatherer = nullptr;   // Null keeps the cursors.
-  int64_t gatherCost = std::numeric_limits<int64_t>::max();
-  int64_t windowPostings = 0;          // The cursors' postings in an average window.
-  int64_t spent = 0;                   // By the cursors so far.
-  int64_t windowCost = 0;              // Of the last window.
+  int32_t cursorWindows = 0;
+  int32_t leastLeft = 0;
 };
 
 // Shared skeleton of the windowed scorers: set-bit production out of one
@@ -209,11 +201,11 @@ protected:
   }
 };
 
-// The ones with a constant score, which may give up their cursors for a bitset.
+// The ones with a constant score. Beside the cursors they can have a bitset of
+// the segment with the members that no cursor holds.
 template <class Derived>
 class UnionWindowScorer : public WindowScorer<Derived, Query::ConstantScorer> {
   using Window = WindowScorer<Derived, Query::ConstantScorer>;
-
 
 protected:
   UnionRest rest;
@@ -226,27 +218,19 @@ protected:
     return FixedBitSet((uint64_t*) rest.gathered, gatheredDocs);
   }
 
-  // True when the lists were gathered now: the bitset has every member from
-  // here on.
-  bool gatherRest(int32_t target) {
-    if (rest.spent < rest.gatherCost
-        || ((this->maxDoc - target) / Window::WINDOW_SIZE + 1) * rest.windowCost < 2 * rest.gatherCost) return false;
-    rest.gatherCost = std::numeric_limits<int64_t>::max();
-    const uint64_t* all = rest.gatherer->tryGatherAll();
-    if (all != nullptr) rest.gathered = all;
-    return all != nullptr;
-  }
-
-  void chargeCursors(size_t consulted, size_t active, int64_t blockCost) {
-    if (rest.gatherer == nullptr) return;
-    rest.windowCost = rest.windowPostings + (int64_t) consulted * UnionRest::CURSOR_COST
-        + (int64_t) active * blockCost;
-    rest.spent += rest.windowCost;
-  }
-
   void startWindow(int32_t target, int32_t end) {
+    if (rest.gatherer != nullptr && rest.gatherer->cursorWindows++ >= rest.cursorWindows) [[unlikely]] gatherLists(target);
     Window::startWindow(target, end);
     if (rest.gathered != nullptr) gatheredBits().orRange(this->windowBits, this->windowStart, this->windowEnd);
+  }
+
+  LUXIR_NOINLINE void gatherLists(int32_t target) {
+    auto* gatherer = std::exchange(rest.gatherer, nullptr);
+    if ((this->maxDoc - target) / Window::WINDOW_SIZE < rest.leastLeft) return;
+    if (const uint64_t* all = gatherer->tryGatherAll()) {
+      rest.gathered = all;
+      static_cast<Derived*>(this)->dropCursors();
+    }
   }
 
   // First gathered member past the window, or END.
@@ -256,7 +240,6 @@ protected:
   }
 
   void exhaust() override { this->maxDoc = 0; }
-
 };
 
 // Retains a live docs cursor for every term and consults all of them each
@@ -264,16 +247,17 @@ protected:
 // block is decoded at most once.
 class UnionLazyScorer final : public UnionWindowScorer<UnionLazyScorer> {
   friend class WindowScorer<UnionLazyScorer, Query::ConstantScorer>;
+  friend class UnionWindowScorer<UnionLazyScorer>;
 
   std::span<DocsOnlyEnum> docsEnums;
 
+  void dropCursors() { docsEnums = {}; }
+
   void fillWindow(int32_t target, int32_t end) {
-    if (gatherRest(target)) docsEnums = {};
     startWindow(target, end);
     nextWindowTarget = windowEnd;
 
     int32_t firstDocAfterWindow = PostingsReader::END;
-    size_t active = 0;
     for (auto& docsEnum : docsEnums) {
       int32_t doc = docsEnum.docId();
       if (doc < windowStart) {
@@ -283,10 +267,8 @@ class UnionLazyScorer final : public UnionWindowScorer<UnionLazyScorer> {
         firstDocAfterWindow = std::min(firstDocAfterWindow, doc);
         continue;
       }
-      active++;
       docsEnum.intoBitSet(windowBits, windowStart, windowEnd);
     }
-    if (!docsEnums.empty()) chargeCursors(docsEnums.size(), active, UnionRest::SPAN_BLOCK_COST);
 
     bool empty = true;
     for (uint64_t bits : windowBits) {
@@ -320,6 +302,7 @@ public:
 // when they reach the frontier. Bounds may only narrow.
 class UnionHeapScorer final : public UnionWindowScorer<UnionHeapScorer> {
   friend class WindowScorer<UnionHeapScorer, Query::ConstantScorer>;
+  friend class UnionWindowScorer<UnionHeapScorer>;
 
   ExpansionStates states;
   std::span<DocsOnlyEnum*> enums;  // per-term cursor, built on activation
@@ -348,6 +331,8 @@ class UnionHeapScorer final : public UnionWindowScorer<UnionHeapScorer> {
     return heap[--heapSize];
   }
 
+  void dropCursors() { heapSize = 0; }
+
   void setWindowBit(int32_t doc) {
     assert(doc >= windowStart && doc < windowEnd);
     const uint32_t index = (uint32_t) (doc - windowStart);
@@ -355,9 +340,7 @@ class UnionHeapScorer final : public UnionWindowScorer<UnionHeapScorer> {
   }
 
   void fillWindow(int32_t target, int32_t end) {
-    if (gatherRest(target)) heapSize = 0;
     startWindow(target, end);
-    size_t active = 0;
 
     while (heapSize != 0 && entryDoc(heap[0]) < windowEnd) {
       const uint64_t top = popTop();
@@ -377,7 +360,6 @@ class UnionHeapScorer final : public UnionWindowScorer<UnionHeapScorer> {
         }
         continue;
       }
-      active++;
       DocsOnlyEnum* docsEnum = enums[idx];
       int32_t doc;
       if (docsEnum == nullptr) {
@@ -405,7 +387,6 @@ class UnionHeapScorer final : public UnionWindowScorer<UnionHeapScorer> {
       push(entry(doc, idx));
     }
 
-    if (active != 0) chargeCursors(active, active, UnionRest::BLOCK_COST);
     assert(heapSize == 0 || entryDoc(heap[0]) >= windowEnd);
     nextWindowTarget = std::min(heapSize == 0 ? maxDoc : entryDoc(heap[0]), nextGathered());
   }

@@ -130,8 +130,15 @@ public:
   // The schema type name in errors; a class sharing a physical type can differ.
   virtual std::string_view typeLabel() const { return typeName(type_); }
   bool supports(uint32_t required) const { return (capabilities() & required) == required; }
-  void requireCapability(uint32_t required, std::string_view operation,
-                         std::string_view fieldName) const;
+  // `operation` names what needs the capability, or makes the name for an error.
+  template <typename Operation>
+  void requireCapability(uint32_t required, const Operation& operation, std::string_view fieldName) const {
+    if (supports(required)) return;
+    if constexpr (std::is_invocable_v<const Operation&>) lacksCapability(required, operation(), fieldName);
+    else lacksCapability(required, operation, fieldName);
+  }
+  [[noreturn]] void lacksCapability(uint32_t required, std::string_view operation,
+                                    std::string_view fieldName) const;
 
   // Physical projection available to index sorting under this configuration.
   enum class KeyProjection { NONE, NUMBER, TERM, HILBERT };

@@ -51,22 +51,21 @@ class DocSetBulkScorer final : public BulkScorer {
     const FixedBitSet& sourceBits = ((BitDocSet*) source)->bits();
     int32_t bitCount = end - min;
     int32_t words = (bitCount + 63) >> 6;
-    int32_t sourceWord = min >> 6;
+    const uint64_t* from = sourceBits.words + (min >> 6);
     int32_t shift = min & 63;
-    int32_t sourceWords = (int32_t) FixedBitSet::sizeInWords(sourceBits.size());
+    if (shift == 0) {
+      std::memcpy(windowBits.data(), from, (size_t) words * sizeof(uint64_t));
+    } else {
+      int32_t available = (int32_t) FixedBitSet::sizeInWords(sourceBits.size()) - (min >> 6);
+      for (int32_t i = 0; i < words; i++) {
+        windowBits[(size_t) i] = from[i] >> shift;
+        if (i + 1 < available) windowBits[(size_t) i] |= from[i + 1] << (64 - shift);
+      }
+    }
+    if ((bitCount & 63) != 0) windowBits[(size_t) words - 1] &= (1ULL << (bitCount & 63)) - 1ULL;
     int32_t wordCard = 0;
-    for (int32_t i = 0; i < words; i++) {
-      uint64_t bits = sourceBits.words[sourceWord + i] >> shift;
-      if (shift != 0 && sourceWord + i + 1 < sourceWords) {
-        bits |= sourceBits.words[sourceWord + i + 1] << (64 - shift);
-      }
-      if (i + 1 == words && (bitCount & 63) != 0) {
-        bits &= (1ULL << (bitCount & 63)) - 1ULL;
-      }
-      windowBits[(size_t) i] = bits;
-      if (computeCard) {
-        wordCard += (int32_t) std::popcount(bits);
-      }
+    for (int32_t i = 0; computeCard && i < words; i++) {
+      wordCard += (int32_t) std::popcount(windowBits[(size_t) i]);
     }
     return wordCard;
   }

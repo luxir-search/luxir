@@ -3,9 +3,11 @@
 
 #pragma once
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstddef>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -268,10 +270,96 @@ public:
 };
 
 
+/// The words of the bitsets that own theirs. A request makes a set for each
+/// segment and drops it soon after, and the heap takes a large one from an arena
+/// under its lock. So a thread keeps the last few that it released, whoever made
+/// them, and takes from those first.
+class BitSetWords {
+  // For all that a thread keeps. It is not trimmed when idle, so the bound is
+  // low; a segment above it (8M docs) costs far more to clear than to allocate.
+#ifdef __SANITIZE_ADDRESS__
+  static constexpr size_t MAX_BYTES = 0;  // Only freed words show a use after their release.
+#else
+  static constexpr size_t MAX_BYTES = 1 << 20;
+#endif
+
+  struct Spare {
+    uint64_t* data;
+    size_t bytes;
+  };
+  // Oldest first. Its destruction with the thread is up to Cleaner, so that a
+  // set released after that still finds it.
+  struct Spares {
+    std::array<Spare, 8> list;
+    size_t size;
+    size_t bytes;
+    bool closed;
+
+    uint64_t* remove(size_t i) {
+      auto spare = list[i];
+      bytes -= spare.bytes;
+      for (size--; i < size; i++) list[i] = list[i + 1];
+      return spare.data;
+    }
+
+    void dropOldest() {
+      size_t size = list[0].bytes;
+      ::operator delete(remove(0), size);
+    }
+  };
+  static inline constinit thread_local Spares spares{};
+
+  struct Cleaner {
+    ~Cleaner() {
+      while (spares.size > 0) spares.dropOldest();
+      spares.closed = true;
+    }
+  };
+
+  // Four sizes for each doubling, as the heap has them too: segments of about
+  // the same size can use each other's.
+  static size_t bytesFor(int32_t nbits) {
+    size_t bytes = std::max<size_t>(FixedBitSet::sizeInWords(nbits) * sizeof(uint64_t), 64);
+    size_t step = std::bit_floor(bytes) / 4;
+    return (bytes + step - 1) & ~(step - 1);
+  }
+
+public:
+  // Cleared.
+  static uint64_t* take(int32_t nbits) {
+    size_t bytes = bytesFor(nbits);
+    uint64_t* data = nullptr;
+    auto& kept = spares;
+    for (size_t i = kept.size; i-- > 0;) {
+      if (kept.list[i].bytes == bytes) {
+        data = kept.remove(i);
+        break;
+      }
+    }
+    if (data == nullptr) data = (uint64_t*) ::operator new(bytes);
+    std::memset(data, 0, FixedBitSet::sizeInWords(nbits) * sizeof(uint64_t));
+    return data;
+  }
+
+  static void give(uint64_t* data, int32_t nbits) noexcept {
+    if (data == nullptr) return;
+    size_t bytes = bytesFor(nbits);
+    auto& kept = spares;
+    if (bytes > MAX_BYTES || kept.closed) {
+      ::operator delete(data, bytes);
+      return;
+    }
+    if (kept.size == 0) static thread_local Cleaner cleaner;
+    while (kept.size == kept.list.size() || kept.bytes + bytes > MAX_BYTES) kept.dropOldest();
+    kept.list[kept.size++] = {data, bytes};
+    kept.bytes += bytes;
+  }
+};
+
 /// BitDocSet owning the DocSet memory.
 class RAMBitDocSet : public BitDocSet {
 public:
-  RAMBitDocSet(int32_t size) : BitDocSet(FixedBitSet(FixedBitSet::allocate(size, false).release(), size)) {}
+  RAMBitDocSet(int32_t size) : BitDocSet(FixedBitSet(BitSetWords::take(size), size)) {}
 
   RAMBitDocSet(RAMBitDocSet&& other) noexcept : BitDocSet(std::move(other.bits_), other.cachedCard()) {
     other.bits_.words = nullptr;
@@ -280,7 +368,7 @@ public:
   RAMBitDocSet& operator=(RAMBitDocSet&& other) = delete;
 
   ~RAMBitDocSet() override {
-    delete[] bits_.words; // free the allocated memory
+    BitSetWords::give(bits_.words, bits_.size());
   }
 
   static size_t ramBytesForSize(int32_t size) {
@@ -784,15 +872,20 @@ class DocSetBuilder {
     }
     int32_t nbits = windowEnd - windowStart;
     int32_t nwords = (nbits + 63) >> 6;
-    for (int32_t wordIdx = 0; wordIdx < nwords && maxDocsToAppend > 0; wordIdx++) {
-      uint64_t word = maskedWindowWord(words[wordIdx], wordIdx, nwords, nbits);
-      while (word != 0 && maxDocsToAppend > 0) {
-        int32_t bit = (int32_t) std::countr_zero(word);
-        docs.emplace_back(windowStart + (wordIdx << 6) + bit);
-        maxDocsToAppend--;
-        word &= word - 1;
+    size_t size = docs.size();
+    docs.resize(size + (size_t) maxDocsToAppend);
+    int32_t* out = docs.data() + size;
+    int32_t* end = out + maxDocsToAppend;
+    for (int32_t from = 0; from < nwords && out != end; from += 8) {
+      uint32_t found = screaming::nonzeroWords(words + from, std::min(8, nwords - from));
+      for (; found != 0; found &= found - 1) {
+        int32_t wordIdx = from + std::countr_zero(found);
+        uint64_t word = maskedWindowWord(words[wordIdx], wordIdx, nwords, nbits);
+        int32_t wordStart = windowStart + (wordIdx << 6);
+        for (; word != 0 && out != end; word &= word - 1) *out++ = wordStart + (int32_t) std::countr_zero(word);
       }
     }
+    docs.resize((size_t) (out - docs.data()));
   }
 
   void orWindowWordsToBits(const uint64_t* words, int32_t windowStart,
@@ -852,13 +945,14 @@ public:
     return arrayLimitFor(max);
   }
 
-  // The members of a bitset, few enough for build() to make an array of them.
-  static std::unique_ptr<DocSet> toArray(const FixedBitSet& bits, int32_t card) {
+  // The members of a bitset, at most `most` and so few enough for build() to
+  // make an array of them.
+  static std::unique_ptr<DocSet> toArray(const FixedBitSet& bits, int32_t most) {
     int32_t maxDoc = bits.size();
-    assert(card <= arrayLimitFor(maxDoc));
+    assert(most <= arrayLimitFor(maxDoc));
     DocSetBuilder builder(maxDoc);
-    builder.docs.reserve((size_t) card);
-    builder.addWindowWords(bits.words, 0, maxDoc, card);
+    builder.docs.reserve((size_t) most);
+    builder.addWindowWords(bits.words, 0, maxDoc, most);
     return builder.build();
   }
 

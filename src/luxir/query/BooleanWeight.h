@@ -9394,6 +9394,7 @@ class BooleanQuery::Weight final : public Query::Weight {
       childContext.demand = demand.horizon == Query::ExecutionUse::PULL
           ? demand : demand.exposedTo(parentContext.expectedSpan, segment.maxDoc());
       childContext.membershipConsumption = Query::MembershipConsumption::WINDOWS;
+      childContext.prefixUncertain = true;
       return childContext;
     }
 
@@ -12042,7 +12043,13 @@ class BooleanQuery::Weight final : public Query::Weight {
       }
       if (optional.size() == 1 && !withBulkExclusion) {
         // The supplier would have been this clause, had the others been known
-        // to match nothing before their terms were looked up.
+        // to match nothing before their terms were looked up. It knows its
+        // count without reading then, which nothing asks it for here, so its
+        // windows have to be worth it.
+        int64_t windows = segment.maxDoc() / DocsEnumMeta::L1_DOCS + 1;
+        if (optional[0].supplier->cost() < windows * (allowsPruning ? kLoneMinPrunedWindowMatches : kLoneMinWindowMatches)) {
+          return noBulkPlan();
+        }
         BulkPlan plan = optional[0].supplier->planBulk(use, bulkContext);
         return plan.available == BulkAnswer::YES
             ? delegatedBulkPlan(optional[0].supplier, plan) : plan;

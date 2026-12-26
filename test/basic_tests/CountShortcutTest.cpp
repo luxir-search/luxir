@@ -715,9 +715,10 @@ TEST_P(CountShortcutTest, multiTermCountSurvivesPayloadRelease) {
       return (Query::ScorerSupplier*)nullptr;
     }));
     auto* supplier = weight->scorerSupplier(pool, segment);
+    auto unions = SkipStats::multitermUnionBuilds;
     auto count = QueryPrep::supplierCount(supplier);
     ASSERT_TRUE(count);
-    EXPECT_EQ(0, SkipStats::multitermUnionBuilds);
+    EXPECT_EQ(unions, SkipStats::multitermUnionBuilds);
     EXPECT_EQ(Query::CountHow::METADATA, ranking->countShortcut(segment, nullptr).how);
     EXPECT_EQ(*count, ranking->countShortcut(segment, nullptr).minMatches);
     EXPECT_EQ(*count, iterated(ranking->scorerSupplier(pool, segment), pool, segment, nullptr));

@@ -334,6 +334,33 @@ TEST_F(MemPoolTest, randRewind) {
   }
 }
 
+#ifndef MEMPOOL_MALLOC
+TEST_F(MemPoolTest, rewindKeepsLargest) {
+  MemPool pool;
+  auto start = pool.getSavePoint();
+  auto work = [&] { for (int i = 0; i < 100; i++) pool.alloc(1000); };
+  work();
+  ASSERT_GT(pool.bufferIdx, 2);
+  char* last = pool.buffer;
+  pool.rewind(start);
+  work();
+  EXPECT_EQ(pool.buffers[1], last);
+  EXPECT_LE(pool.bufferIdx, 2);  // the blocks before the last hold less than it does
+
+  // A block above the cap goes back, and takes the place of none that stays.
+  for (bool first : {true, false}) {
+    pool.rewind(start);
+    char* spare = pool.buffers.back();
+    if (first) pool.alloc(MemPool::MAX_RESERVED_SIZE);
+    work();
+    if (!first) pool.alloc(MemPool::MAX_RESERVED_SIZE);
+    pool.rewind(start);
+    ASSERT_EQ(pool.buffers.size(), 2u);
+    EXPECT_EQ(pool.buffers[1], spare);
+  }
+}
+#endif
+
 TEST_F(MemPoolTest, align) {
   MemPool pool;
 
@@ -430,7 +457,7 @@ TEST_F(MemPoolTest, rewindToFullBlockWithAdjacentNextBlock) {
     uint32_t nextSize = pool.bufferSize(pool.buffers[fullBlock + 1]);
     char* p = pool.alloc(8);
     std::memset(p, 0xff, 8);
-    EXPECT_EQ(end + MemPool::HEADER_SIZE, p);
+    EXPECT_EQ(pool.buffers[fullBlock + 1] + MemPool::HEADER_SIZE, p);
     EXPECT_EQ(nextSize, pool.bufferSize(pool.buffers[fullBlock + 1]));
   }
 }

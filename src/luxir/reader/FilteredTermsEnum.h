@@ -249,6 +249,8 @@ public:
     }
     return finish();
   }
+
+  bool endsWithin(int32_t terms) const override { return end - candidate <= terms; }
 };
 
 } // namespace luxir

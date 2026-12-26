@@ -2077,8 +2077,11 @@ SearchResponse* DocEmitterImpl<GetDocList, GetDoc, GetScore>::produceBatch() {
   }
   if (metadata) metadata(docListProto, batchStart, batchEnd, mr);
 
-  loadDocuments(response, reader, segDocs, fields, docListProto, mr,
-                {flags, fanout, placement, colCap, batchStart, getScores}, getScore, scratch);
+  // Without a row there is nothing that a field could add to. Columns are there even then.
+  if (columnSize > 0 || placement != luxir::api::DocFormat::ROWS) {
+    loadDocuments(response, reader, segDocs, fields, docListProto, mr,
+                  {flags, fanout, placement, colCap, batchStart, getScores}, getScore, scratch);
+  }
 
   req.control.check();
   batchStart = batchEnd;
