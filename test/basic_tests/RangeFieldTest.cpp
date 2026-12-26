@@ -7,7 +7,9 @@
 #include <cstdint>
 #include <cmath>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -323,6 +325,126 @@ TEST_F(RangeFieldTest, pairFlagsCountShortcutAndSparseVerification) {
   for (int32_t doc = scorer->next(); doc != PostingsReader::END; doc = scorer->next()) docs.push_back(doc);
   EXPECT_EQ((std::vector<int32_t>{0, 1, 5}), docs);
   EXPECT_EQ(1, SkipStats::rangeFieldSparseVerifyArms);
+}
+
+// A scan settles column leaves by their zones. Intervals in time order, the
+// last fifth with some open, and a partial last leaf. With gaps, the docs that
+// have a value fill one bitmap bucket densely and spill into the next. In
+// shuffled order no leaf settles, and the scan leaves the zones alone.
+TEST_F(RangeFieldTest, scanSettlesLeavesByZone) {
+  constexpr int64_t OPEN = std::numeric_limits<int64_t>::max();
+  struct Stored { int64_t lo, hi; };
+  for (auto [gaps, shuffled] : {std::pair{false, false}, {true, false}, {false, true}}) {
+    int64_t COUNT = gaps ? 140000 : 5000;
+    helper.clear();
+    schemaBuilder.set(helper.collection());
+    helper.getIndexWriter()->setMergeFactor(1000);
+    std::map<int64_t, Stored> stored;
+    for (int64_t begin : {(int64_t)0, COUNT / 2 + 100}) {
+      CollectionHelper::UpdateBuilder update;
+      for (int64_t i = begin; i < (begin == 0 ? COUNT / 2 + 100 : COUNT); i++) {
+        std::string json = fmt::format(R"({{"id":"{}")", i);
+        // Every third doc has no value, and so has a longer stretch.
+        if (!gaps || (i % 3 != 0 && (i < 1000 || i > 1400))) {
+          int64_t lo = (shuffled ? i * 1987 % COUNT : i) * 10;
+          Stored value{lo, i % 700 == 699 && i > COUNT * 4 / 5 ? OPEN : lo + 25};
+          stored[i] = value;
+          json += fmt::format(R"(,"col":{{"gte":{}{}}})", value.lo,
+                              value.hi == OPEN ? "" : fmt::format(R"(,"lte":{})", value.hi));
+        }
+        json += "}";
+        update.addRaw([&](api::Map& doc, std::pmr::memory_resource& mr) {
+          ASSERT_TRUE(api::read_json(doc, api::build::arenaStr(mr, json), mr));
+        });
+      }
+      update.commit();
+      ASSERT_TRUE(helper.submit(update).success);
+    }
+    auto check = [&](std::string_view state) {
+      using Relation = RangeFieldQuery::Relation;
+      auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+      for (auto [lo, hi] : {std::pair<int64_t, int64_t>{0, 5}, {20000, 20300}, {24000, 34000}, {49990, 60000},
+                            {60000, 70000}, {655000, 656000}, {1399990, 1500000}, {-10, -1}, {0, OPEN}, {12345, 12346}, {6990, 7100}}) {
+        for (auto relation : {Relation::INTERSECTS, Relation::CONTAINS, Relation::WITHIN}) {
+          SCOPED_TRACE(fmt::format("{} gaps={} shuffled={} [{}, {}] relation={}", state, gaps, shuffled, lo, hi, (int)relation));
+          int64_t expected = 0;
+          for (const auto& [doc, value] : stored) {
+            expected += relation == Relation::INTERSECTS ? value.lo <= hi && value.hi >= lo
+                : relation == Relation::CONTAINS ? value.lo <= lo && value.hi >= hi
+                : value.lo >= lo && value.hi <= hi;
+          }
+          int64_t found = 0;
+          for (auto& segment : reader->segments()) {
+            MemPool pool;
+            Query::Context context(pool, *reader);
+            RangeFieldQuery query("col", relation, lo, hi);
+            auto* weight = query.createWeight(context, 0);
+            auto collect = [&](Query::Scorer* scorer, int32_t step) {
+              std::vector<int32_t> docs;
+              if (scorer == nullptr) return docs;
+              for (int32_t doc = scorer->next(); doc != PostingsReader::END;) {
+                docs.push_back(doc);
+                doc = step == 1 ? scorer->next() : doc + step >= segment.maxDoc() ? PostingsReader::END
+                    : scorer->advance(doc + step);
+              }
+              return docs;
+            };
+            auto* full = static_cast<RangeFieldQuery::Weight*>(weight);
+            auto* supplier = weight->scorerSupplier(pool, segment);
+            auto scan = [&](int32_t step) {
+              return collect(weight->createScorer(pool, segment), step);
+            };
+            auto docs = scan(1);
+            EXPECT_EQ(collect(full->createScanScorerForTests(pool, segment), 1), docs);
+            EXPECT_EQ(collect(full->createScanScorerForTests(pool, segment), 300), scan(300));
+            // As a conjunction led by every fourth doc verifies its candidates.
+            auto verify = [&](Query::Scorer* scorer) {
+              std::vector<int32_t> verified;
+              if (scorer == nullptr) return verified;
+              for (int32_t lead = 0, at = -1; lead < segment.maxDoc() && at != PostingsReader::END; lead += 4) {
+                if (at < lead) at = scorer->approximationAdvance(lead);
+                if (at == lead && scorer->matches()) verified.push_back(lead);
+              }
+              return verified;
+            };
+            std::vector<int32_t> led;
+            std::ranges::copy_if(docs, std::back_inserter(led), [](int32_t doc) { return doc % 4 == 0; });
+            EXPECT_EQ(led, verify(weight->createScorer(pool, segment)));
+            // The scan for few candidates reads single documents.
+            if (supplier != nullptr) {
+              auto sparse = [&] { return resolveScorerPlanForTests(pool, *supplier, 0)->build(pool); };
+              EXPECT_EQ(docs, collect(sparse(), 1));
+              EXPECT_EQ(scan(300), collect(sparse(), 300));
+              EXPECT_EQ(led, verify(sparse()));
+            }
+            // No leaf can match, and a narrow query enters few of them.
+            if (hi < 0 && relation != Relation::CONTAINS) { EXPECT_EQ(nullptr, supplier); }
+            if (lo == 20000 && !shuffled) { EXPECT_LE(supplier == nullptr ? 0 : supplier->cost(), 768); }
+            EXPECT_LE((int64_t)docs.size(), supplier == nullptr ? 0 : supplier->cost());
+            auto* live = segment.liveDocSet();
+            for (int32_t doc : docs) found += live == nullptr || live->get(doc);
+          }
+          EXPECT_EQ(expected, found);
+        }
+      }
+      SkipStatsScope stats;
+      EXPECT_FALSE(ids(R"({"range":{"field":"col","gte":10000,"lte":40000}})").empty());
+      EXPECT_EQ(shuffled, SkipStats::rangeFieldLeavesSkipped == 0);
+      EXPECT_EQ(shuffled, SkipStats::rangeFieldLeavesAccepted == 0);
+    };
+    check("flushed");
+    std::vector<std::string> gone;
+    for (int64_t i = 0; i < COUNT; i += 7) {
+      gone.push_back(std::to_string(i));
+      stored.erase(i);
+    }
+    ASSERT_TRUE(helper.deleteByIds(gone, UpdateMessage::COMMIT).success);
+    check("deleted");
+    CollectionHelper::UpdateBuilder merge;
+    merge.commit(true, 1);
+    ASSERT_TRUE(helper.submit(merge).success);
+    check("merged");
+  }
 }
 
 TEST_F(RangeFieldTest, mergeIndexedAndColumnOnlyInputs) {
