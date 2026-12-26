@@ -3566,7 +3566,11 @@ private:
                                                                      bool strings) {
     assert(sortedFields.size() == space.segs.size());
     assert(!(flags & FieldType::INDEX_DOCS));
-    bool multiValued = (flags & FieldType::MULTI_VALUED) != 0;
+    // Strings are written multi-valued when an input is (StrColHandler::writeColumn);
+    // vector columns follow the declared flag.
+    bool multiValued = strings
+        ? std::ranges::any_of(sortedFields, [](const auto* f) { return f && f->record->endValueRanks(); })
+        : (flags & FieldType::MULTI_VALUED) != 0;
     if (strings && !vectors) {
       if (auto dictionary = mergeStrDictionary(space, sortedFields, multiValued)) return dictionary;
     }
