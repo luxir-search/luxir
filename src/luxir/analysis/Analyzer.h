@@ -281,7 +281,8 @@ public:
   WhitespaceTokenizer() : Tokenizer() {
   }
 
-  virtual bool incrementToken() override {
+  // Inlined where the compiler guesses this tokenizer behind the virtual call.
+  LUXIR_INLINE bool incrementToken() override {
     // first reset the token state
     token.clear();
 
