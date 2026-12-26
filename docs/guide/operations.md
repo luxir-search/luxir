@@ -1584,6 +1584,7 @@ With `collections=true`:
 | `luxir_collection_commits_total`, `luxir_collection_commit_seconds_total` | The collection's whole commits by `outcome`, and their summed duration. Kept across writer reopens; reset when the collection is recreated or the node restarts. |
 | `luxir_collection_documents_total`, `luxir_collection_delete_ids_total` | Documents the collection accepted or rejected, and its accepted delete IDs. |
 | `luxir_inverters`, `luxir_merge_tasks` | Busy, idle, and flushing inverters; outstanding merge work includes queued tasks. |
+| `luxir_vector_overlay_builds` | Writer only: 1 while a commit that was asked to build vector overlays runs, through its publication, else 0 (`vector_overlay_builds_running` in stats). |
 | `luxir_filter_cache_*` | Resident/ordinary uses, build attempts, builds, estimated savings, unrepaid evictions and time, ledger deferrals and outstanding debt, assumed/quoted ledger events, admissions, rejections, evictions, purges, bypasses, reader-stable counters, payload/metadata memory, and payload budget. |
 | `luxir_snapshot_pins`, `luxir_snapshot_retained_bytes`, `luxir_snapshot_pin_drops_total` | Current pins, retired files held only by pins, and pins dropped by `reason` (idle, budget). A stats request never expires pins or removes files. |
 

@@ -700,6 +700,7 @@ struct IndexStats {
   uint64_t inverters_flushing = 0;
   uint64_t retained_delete_bytes = 0;
   uint64_t reclaim_merges = 0;
+  uint64_t vector_overlay_builds_running = 0;
   uint64_t writer_epoch = 0;
   uint64_t accepted_update_version = 0;
   uint64_t durable_update_version = 0;
