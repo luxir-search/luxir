@@ -2076,7 +2076,8 @@ TEST_F(StrColTest, dictionarySortSkipsBlocksAndMatchesTheIndexedCopy) {
       auto host = std::format("web-{:03}", (i / 1000 + i % 3) % 300);
       auto flag = i % 10 ? "no" : "yes";
       docs.push_back(flatdoc("id", std::to_string(i), "host_sc", host, "host_s", host,
-                             "flag_sc", flag, "flag_s", flag, "same_sc", "same", "same_s", "same"));
+                             "flag_sc", flag, "flag_s", flag, "same_sc", "same", "same_s", "same",
+                             "host_ssc", host, "flag_ssc", flag, "same_ssc", "same"));
     }
     ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
   }
@@ -2094,22 +2095,125 @@ TEST_F(StrColTest, dictionarySortSkipsBlocksAndMatchesTheIndexedCopy) {
     return std::vector<std::string>(ids.begin(), ids.end());
   };
   for (std::string field : {"host", "flag", "same"}) {
-    for (const auto& column : bytesColumns(helper, field + "_sc")) ASSERT_TRUE(column.dictionary());
+    for (auto suffix : {"_sc", "_ssc"}) {
+      for (const auto& column : bytesColumns(helper, field + suffix)) ASSERT_TRUE(column.dictionary());
+    }
     for (auto dir : {"asc", "desc"}) {
       for (auto more : {"", R"(,"id desc")"}) {
         for (int limit : {1, 25, 100}) {
           auto indexed = top(field + "_s", dir, limit, more);
           EXPECT_EQ((size_t)limit, indexed.size());
           EXPECT_EQ(indexed, top(field + "_sc", dir, limit, more)) << field << " " << dir << more << " " << limit;
+          EXPECT_EQ(indexed, top(field + "_ssc", dir, limit, more)) << field << " " << dir << more << " " << limit;
         }
       }
     }
   }
-  // A sole clause skips the blocks that only tie with the bottom.
-  for (auto field : {"flag_sc", "same_sc"}) {
+  // A sole clause skips the blocks that only tie with the bottom. One value per
+  // doc skips in a field declared multi-valued too.
+  for (auto field : {"flag_sc", "same_sc", "host_ssc", "flag_ssc", "same_ssc"}) {
     SkipStatsScope stats;
     top(field, "asc", 25, "");
     EXPECT_GT(SkipStats::fieldSortBlocksSkipped, 0) << field;
+  }
+}
+
+// A field declared multi-valued stores a segment whose docs hold one value each
+// in the single-valued layout; what it returns does not change.
+TEST_F(StrColTest, declaredMultiLayoutFollowsTheValues) {
+  // `name_ssc` repeats, a dictionary; `uniq_ssc` does not, plain values. Every
+  // fifth doc has neither, and every seventh of those that do has an empty array
+  // instead.
+  using Values = std::map<std::string, std::vector<std::string>>;
+  for (bool multiFirst : {false, true}) {
+    CollectionHelper helper;
+    std::map<std::string, Values> expected;
+    auto add = [&](int from, int count, bool multi) {
+      std::vector<Doc> docs;
+      for (int i = from; i < from + count; i++) {
+        auto id = std::to_string(i);
+        std::vector<std::string> names{std::format("name-{:02}", i % 10)}, uniques{std::format("u{}-{}", i, i * 7919)};
+        if (multi && i % 3 == 0) {
+          names.push_back("other");
+          uniques.push_back(std::format("v{}", i));
+        }
+        if (i % 7 == 0) names.clear(), uniques.clear();
+        auto doc = flatdoc("id", id, "num_i", (int64_t)i);
+        if (i % 5 != 0) {
+          doc.push_back({"name_ssc", names});
+          doc.push_back({"uniq_ssc", uniques});
+          if (!names.empty()) {
+            expected["name_ssc"][id] = names;
+            expected["uniq_ssc"][id] = uniques;
+          }
+        }
+        docs.push_back(doc);
+      }
+      ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+    };
+    auto check = [&](std::vector<bool> ranks) {
+      auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+      ASSERT_EQ(ranks.size(), reader->segments().size());
+      for (auto field : {"name_ssc", "uniq_ssc"}) {
+        SCOPED_TRACE(field);
+        for (size_t i = 0; i < ranks.size(); i++) {
+          const auto* info = reader->segments()[i].postingsReader().fieldInfo(field);
+          ASSERT_TRUE(info && info->bytesColumn());
+          EXPECT_EQ(ranks[i], (bool)info->endValueRanks()) << i;
+          EXPECT_EQ(std::string_view(field) == "name_ssc", info->bytesColumn()->dictionary()) << i;
+        }
+        auto got = fetchValues(helper, field);
+        std::erase_if(got, [](const auto& row) { return row.second.empty(); });
+        EXPECT_EQ(expected[field], got);
+        // Sorted by the least value ascending and the greatest descending.
+        for (bool desc : {false, true}) {
+          std::vector<std::pair<std::string, int>> order;
+          for (const auto& [id, values] : expected[field]) order.emplace_back(desc ? values.back() : values.front(), std::stoi(id));
+          std::ranges::sort(order, [&](const auto& a, const auto& b) {
+            return a.first != b.first ? (a.first < b.first) != desc : a.second < b.second;
+          });
+          auto sorted = localReq(helper.getSearchEngine());
+          parseQueryRequest(std::format(R"({{"query":{{"all":true}},"limit":50,"fields":["id","{}"],"sort":["{} {}","num_i asc"]}})",
+                                        field, field, desc ? "desc" : "asc"), sorted->rawRequest(), sorted->mr);
+          sorted->collection("main").execute(false);
+          ASSERT_OK(sorted);
+          const auto& columns = sorted->docList("q")->columns;
+          // An array per doc, whatever the segment's layout.
+          EXPECT_TRUE(std::holds_alternative<api::ArrArrStr>(columns.at(field).kind));
+          const auto& ids = std::get<api::ColStr>(columns.at("id").kind).v;
+          ASSERT_EQ(50u, ids.size());
+          for (size_t i = 0; i < ids.size(); i++) EXPECT_EQ(std::to_string(order[i].second), ids[i]) << desc << " " << i;
+        }
+        auto req = localReq(helper.getSearchEngine());
+        parseQueryRequest(std::format(R"({{"query":{{"exists":{{"field":"{}"}}}},"limit":3000}})", field),
+                          req->rawRequest(), req->mr);
+        req->collection("main").execute();
+        ASSERT_OK(req);
+        EXPECT_EQ(expected[field].size(), req->getAllDocs().size());
+      }
+    };
+    auto merge = [&] {
+      std::vector<std::string> deletes;
+      for (int i = 0; i < 2000; i += 11) deletes.push_back(std::to_string(i));
+      for (auto& [field, values] : expected) {
+        for (const auto& id : deletes) values.erase(id);
+      }
+      ASSERT_TRUE(helper.deleteByIds(deletes, UpdateMessage::COMMIT).success);
+      CollectionHelper::UpdateBuilder update;
+      ASSERT_TRUE(helper.submit(update.commit(true, 1)).success);
+    };
+    add(0, 1000, false);
+    add(1000, 1000, false);
+    check({false, false});
+    merge();
+    check({false});
+    helper.clear();
+    expected.clear();
+    add(0, 1000, multiFirst);
+    add(1000, 1000, !multiFirst);
+    check({multiFirst, !multiFirst});
+    merge();
+    check({true});
   }
 }
 
