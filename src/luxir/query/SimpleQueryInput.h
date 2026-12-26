@@ -15,10 +15,11 @@ namespace luxir {
 // Forgiving end-user query syntax: Lucene SimpleQueryParser's operators plus
 // Gmail-style fielded terms (field:value, field:"a phrase", field:(a group)).
 //
-// Every input reads as something: unbalanced quotes and parentheses are
-// extraneous characters, mangled decorations are literal text.  Specials are
-// POSITIONAL: '+' '-' '|' act only at a clause boundary, '*' and '~' only as
-// clean trailing suffixes, and a quote opens a phrase only where a value can
+// Every input reads as something: unbalanced parentheses, and quotes unless the
+// syntax says otherwise, are extraneous characters, mangled decorations are
+// literal text.  Specials are POSITIONAL: '+' '-' '|' act only at a clause
+// boundary, '*' and '~' only as clean trailing suffixes, and a quote opens a
+// phrase only where a value can
 // begin (a boundary, after one leading sign, or right after name:) - so can't,
 // say"hi, c++, and a|b are single terms.
 //
@@ -46,6 +47,7 @@ struct SimpleQueryUnit {
   Kind kind;
   Sign sign = Sign::NONE;
   Slop slopSuffix = Slop::NONE;
+  bool minusUnlessNamed = false;   // the '-' of -name:foo is a sign only if the name leads to a field
   int32_t slop = 0;
   std::optional<int32_t> edits{};  // FUZZY: as typed; unset for a bare '~'
   size_t members = 0;              // GROUP: how many of the next units are inside
@@ -68,12 +70,21 @@ struct SimpleQueryInput {
   std::vector<SimpleQueryUnit> units;  // in input order
 };
 
+struct SimpleQuerySyntax {
+  // An opening quote without a partner opens a phrase that goes to the end of
+  // the input, and a '-' before a digit, or at the very beginning, belongs to
+  // the plain word after it.  Otherwise the quote is an extraneous character,
+  // and the '-' a sign.
+  bool searchBox = false;
+};
+
 // Whether a request can define this name: name:value can be typed as it stands,
 // without escapes, and it is no pattern.
 bool typeableName(std::string_view name);
 
 // Strings in the result refer to q where they can and to `arena` where escapes
 // had to be removed.
-SimpleQueryInput parseSimpleQueryInput(std::string_view q, std::pmr::memory_resource& arena);
+SimpleQueryInput parseSimpleQueryInput(std::string_view q, std::pmr::memory_resource& arena,
+                                       SimpleQuerySyntax syntax = {});
 
 } // namespace luxir

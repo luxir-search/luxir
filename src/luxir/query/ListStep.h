@@ -44,7 +44,7 @@ struct ListStep {
   // record of the operation has only what the last step did. Set for a list
   // whose query has steps.
   OpRecord* record = nullptr;
-  // What has been chosen for the typed words, by a query that has some.
+  // What has been chosen for typed words, for each query that has some.
   SpellingChoice* spellings = nullptr;
   // The documents that the list had in step 0, ascending. Unset until that step
   // has ended, and where the list does not have them all: with groups, a cap or

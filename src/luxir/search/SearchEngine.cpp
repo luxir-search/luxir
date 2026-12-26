@@ -79,8 +79,8 @@ std::vector<std::string> SearchEngine::explain(const ReqProto& proto, std::strin
     using SearchRequest::SearchRequest;
     ReplyStatus reply(SearchResponse&) override { return ReplyStatus::OK; }
   };
-  // String parsers splice their expansions into the request. Give preparation
-  // a disposable deep copy so its pool can die without changing caller views.
+  // An expr splices its expansion into the request. Give preparation a
+  // disposable deep copy so its pool can die without changing caller views.
   std::pmr::monotonic_buffer_resource source;
   std::vector<std::byte> encoded;
   ReqProto copy;

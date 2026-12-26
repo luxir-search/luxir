@@ -693,6 +693,7 @@ std::string renderPrometheus(const api::StatsResponse& stats) {
   }
   if (stats.unclean_exit) uncleanExit(r, *stats.unclean_exit);
   r.counter("luxir_multiterm_expansion_refills_total", "Process-wide multi-term expansion refills.", (double)stats.multiterm_expansion_refills);
+  r.counter("luxir_uncorrected_words_total", "Process-wide times that the corrections of a typed word were given up at search.multiterm-max-terms-examined.", (double)stats.uncorrected_words);
   r.gauge("luxir_stats_duration_seconds", "Time gathering this response, excluding serialization and transmission.", stats.duration_seconds);
   return out.str();
 }

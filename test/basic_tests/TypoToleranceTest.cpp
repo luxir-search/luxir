@@ -27,6 +27,7 @@
 #include "luxir/query/MultiTermQuery.h"
 #include "luxir/query/ParseContext.h"
 #include "luxir/query/QueryRegistry.h"
+#include "luxir/query/QueryStats.h"
 #include "luxir/query/Spellings.h"
 #include "luxir/query/TypoQuery.h"
 #include "luxir/search/FilterCache.h"
@@ -431,7 +432,7 @@ TEST_F(TypoToleranceTest, spellings) {
 // The first step corrects only what is nowhere.
 TEST_F(TypoToleranceTest, sharedSpellings) {
   for (auto term : {"summer", "summers", "summer's", "winters", "wintery", "summerwinter", "ice", "cream", "icecreams",
-                    "redblue", "red-blue", "red", "blue"}) {
+                    "redblue", "red-blue", "red", "blue", "red.green", "red.greens"}) {
     docs.push_back({.fields = {{"body_w", {{{term, 0}}}}, {"title_w", {{{term, 0}}}}}});
   }
   docs.push_back({.fields = {{"body_w", {{{"ice", 0}, {"cream", 1}}}}}});
@@ -440,14 +441,21 @@ TEST_F(TypoToleranceTest, sharedSpellings) {
                              {"red", 4, Oracle::Link::HYPHEN}, {"blue", 5}},
                   .fields = {{.name = "body_w"}, {.name = "title_w"}}, .lengths = std::pair(5, 9)};
   Typed typed(q, rules());
-  for (bool separateGroups : {false, true}) {
-    SCOPED_TRACE(separateGroups);
-    if (separateGroups) {
+  for (int variant = 0; variant < 4; variant++) {
+    SCOPED_TRACE(variant);
+    if (variant == 1) {  // two groups
       auto other = typed.written;
       std::ranges::find(other, std::string_view("winter"), &TypedWords::Word::form)->form = "winters";
       for (auto& word : other) word.group = 1;
       typed.written.append_range(other);
       typed.fields[1].group = 1;
+      typed.words.words = typed.written;
+    } else if (variant == 2) {  // a word over a point, which is nowhere
+      typed.places[4].next = TypedWords::Link::POINT;
+      typed.written.push_back({.form = "red.blue", .first = 4, .places = 2});
+      typed.words.words = typed.written;
+    } else if (variant == 3) {  // and one that is somewhere
+      typed.written.back().form = "red.green";
       typed.words.words = typed.written;
     }
     SpellingSteps shared(*reader), fresh(*reader);
@@ -458,7 +466,13 @@ TEST_F(TypoToleranceTest, sharedSpellings) {
     const auto& third = shared.next(typed.words);
     EXPECT_EQ(&second, &third);
     expectSame(fresh.next(typed.words, false), third);
-    if (!separateGroups) {
+    if (variant >= 2) {
+      auto over = std::ranges::find(second.edges, typed.written.back().form, [](const auto& e) { return e.spellings[0].term; });
+      ASSERT_NE(second.edges.end(), over);
+      EXPECT_EQ(variant == 3, over->count > 0);
+      EXPECT_LT(1u, over->spellings.size());
+    }
+    if (variant == 0) {
       expectSame(Oracle(docs, q, rules()), q.places.size(), second);
       q.loosest = Oracle::Reading::SPACING;
       expectSame(Oracle(docs, q, rules()), q.places.size(), first, Reading::SPACING);
@@ -515,6 +529,26 @@ TEST_F(TypoToleranceTest, sharedSpellingAllowance) {
     EXPECT_EQ(examined, shared.budget.termsExamined());
     EXPECT_EQ((size_t)(limitedStep != 0), shared.warnings.all.size());
   }
+}
+
+// Steps that share a choice give up a word once: what is nowhere in the first one, and
+// the others when they are first corrected. Also if it is typed twice.
+TEST_F(TypoToleranceTest, wordsThatStepsGiveUp) {
+  for (auto term : {"summer", "summers", "winters"}) docs.push_back({.fields = {{"body_w", {{{term, 0}}}}}});
+  indexDocs(docs.size());
+  Oracle::Query q{.places = {{"summer", 0}, {"winter", 1}, {"summer", 3}, {"winter", 5}}, .fields = {{.name = "body_w"}}};
+  Typed typed(q, rules());
+  auto givenUp = [&](bool share) {
+    SpellingSteps steps(*reader, 1);
+    std::vector<uint64_t> soFar;
+    for (uint64_t before = uncorrectedWords; soFar.size() < 3;) {
+      steps.next(typed.words, share);
+      soFar.push_back(uncorrectedWords - before);
+    }
+    return soFar;
+  };
+  EXPECT_EQ((std::vector<uint64_t>{1, 2, 2}), givenUp(true));
+  EXPECT_EQ((std::vector<uint64_t>{1, 3, 5}), givenUp(false));
 }
 
 // The cut keeps the closest and most frequent of the whole reader. A limit on
@@ -1086,7 +1120,8 @@ TEST_F(TypoToleranceTest, correctionsThatHardlyWin) {
 TEST_F(TypoToleranceTest, values) {
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "summers", "tag_s", "sumers", "body_w", "sumers winters"),
                                flatdoc("id", "sumners", "tag_s", "wint-er", "body_w", "summer's"),
-                               flatdoc("id", "3", "tag_s", "summers-winter")}, UpdateMessage::COMMIT).success);
+                               flatdoc("id", "3", "tag_s", "summers-winter"),
+                               flatdoc("id", "4", "body_w", "amazon.com com amazin")}, UpdateMessage::COMMIT).success);
   reader = helper.getIndexWriter()->snapshots.readers.getReader();
   std::vector<TypedWords::Place> places{{TypedWords::Link::MARK}, {}};
   std::vector<TypedWords::Field> fields{{"body_w", 1.0f, 0}, {"tag_s", 1.0f, 1}, {"id", 1.0f, 2}};
@@ -1114,6 +1149,13 @@ TEST_F(TypoToleranceTest, values) {
             spell({winter, {"summers-winter", 1, 0, 2, Kind::VALUE}}));
   EXPECT_EQ("[0+1 summers! 0 0 0 summer's 1 0 0 sumers 1 0 0 summers! 0 0 1]",
             spell({{"summers", 0, 0}, {"summers", 2, 0, 1, Kind::VALUE}}));
+
+  // One word over a mark is not corrected, but one over a point as if it had one
+  // place, also if its parts are somewhere.
+  std::vector<TypedWords::Word> parts{{"amazin", 0, 0}, {"com", 0, 1}, {"amazin.com", 0, 0, 2}};
+  EXPECT_EQ("[0+1 amazin! 1 0 0][1+1 com! 1 0 0][0+2 amazin.com! 0 0 0]", spell(parts));
+  places[0].next = TypedWords::Link::POINT;
+  EXPECT_EQ("[0+1 amazin! 1 0 0][1+1 com! 1 0 0][0+2 amazin.com! 0 0 0 amazon.com! 1 0 0]", spell(parts));
 }
 
 namespace {
@@ -1137,7 +1179,11 @@ std::vector<const TypoQuery*> numbered;
     if (below) relax.below = *below;
     relax.missing = (int32_t)ctx.params.getInt("missing", relax.missing);
     ctx.params.rejectUnknown();
-    if (below) return TypoQuery::relaxed(ctx.parse, ctx.steps, ctx.name, query.getTyped(), query.getTie(), relax);
+    if (below) {
+      return TypoSteps::build(ctx.parse, ctx.steps, ctx.name, relax, [&](TypoSteps& steps) {
+        return steps.add(query.getTyped(), query.getTie(), 0, true);
+      });
+    }
     int32_t required = query.requiredPlaces();
     int32_t minMatch = required < (int32_t)query.getTyped().places.size() ? required : 0;
     return ctx.parse.pool.make<TypoQuery>(query.getTyped(), query.getTie(), minMatch);
@@ -2666,6 +2712,235 @@ TEST_F(TypoToleranceTest, stepsOnlyIfAskedFor) {
 }
 
 // The time grows as the text does, and not faster.
+// What is typed into instant_query, with names, signs, quotes, parentheses and pipes around
+// the words that a document may lack, against a reference for each part.
+TEST_F(TypoToleranceTest, typedTextInSteps) {
+  static constexpr std::string_view WORDS[] = {
+      "garden", "summer", "gardens", "winter", "market", "summergarden", "sumer", "winters", "marked", "gardenmarket", "red",
+      "bed", "harvest", "wintre", "harvests", "sumner"};
+  static constexpr std::string_view INPUT[] = {
+      "garden", "summer", "winter", "market", "sumer", "red", "harvest", "gardn", "wintr", "harvset", "markets", "bed"};
+  using enum Oracle::Reading;
+  std::array<size_t, 3> settled = {};  // lists by their last step
+  size_t inFront = 0;  // lists where a document with a better score lacks a word
+  size_t beside = 0;   // those that need more than the words that can be missing
+  for (int round = 0; round < 9; round++) {
+    docs.assign((1 + (size_t)round % 3) * 80, {});
+    for (auto& doc : docs) {
+      doc.deleted = rng() % 8 == 0;
+      for (auto field : {"title_w", "body_w"}) {
+        auto& value = doc.fields[field].emplace_back();
+        for (size_t n = 1 + rng() % 5; n > 0; n--) {
+          value.push_back({std::string(WORDS[std::min(rng() % std::size(WORDS), rng() % std::size(WORDS))]), (int32_t)value.size()});
+        }
+      }
+    }
+    indexDocs(80);
+    auto has = [&](size_t doc, const std::vector<std::string>& text) {
+      return std::ranges::any_of(docs[doc].fields, [&](const auto& field) {
+        return !std::ranges::search(field.second[0], text, {}, &Oracle::Token::text).empty();
+      });
+    };
+    for (int i = 0; i < 80; i++) {
+      std::string settings;
+      Oracle::Query plain{.fields = {{.name = "title_w", .weight = 2}, {.name = "body_w"}}, .tie = 0.25f};
+      if (auto typos = rng() % 4; typos == 0) {
+        settings = R"(,"typos":false)";
+        plain.loosest = TYPED;
+        plain.replaceMissing = false;
+      } else if (typos == 1) {
+        settings = R"(,"typos":[4,7])";
+        plain.lengths = {4, 7};
+      }
+      bool popular = rng() % 2;  // enough to outweigh a word
+      if (popular) settings += R"(,"popularity":{"field":"factor_i","reference":8,"strength":40})";
+
+      auto place = [](Oracle::Query& query, const std::string& word, bool needed = false, bool follows = false) {
+        if (!query.places.empty()) query.places.back().next = follows ? Oracle::Link::SPACE : Oracle::Link::BARRIER;
+        query.places.push_back({.word = word, .position = (int32_t)query.places.size(), .needed = needed});
+      };
+      auto words = plain, titles = plain;  // what the whole input requires
+      titles.fields.pop_back();
+      std::vector<Oracle::Query> leaves;  // and what other queries of words
+      std::vector<std::vector<std::string>> phrases, excluded;
+      bool filtered = false, follows = false;  // the unit before is of `words`, with a space behind it
+      std::string q;
+      std::vector<std::string> left(std::begin(INPUT), std::end(INPUT));
+      std::ranges::shuffle(left, rng);
+      for (size_t units = 1 + rng() % 5; units > 0; units--) {
+        std::string a = left.back(), b = left[left.size() - 2];
+        left.resize(left.size() - 2);
+        bool followed = std::exchange(follows, false);
+        auto kind = rng() % 24;
+        if (kind == 0 && q.empty()) kind = 1;  // a '-' at the very beginning is part of the word
+        switch (kind) {
+          case 0: q += "-" + a; excluded.push_back({a}); break;
+          case 1: q += "+" + a; place(words, a, true); follows = true; break;
+          case 2: q += "by:" + a; place(words, a, true); follows = true; break;
+          case 3: q += "in:" + a; place(titles, a); break;
+          case 4: q += "kind:x"; filtered = true; break;
+          case 5: q += std::format("\"{} {}\"", a, b); phrases.push_back({a, b}); break;
+          case 6: case 7: {
+            q += std::format("{} | {}", a, b);
+            auto& either = leaves.emplace_back(plain);
+            either.minMatch = 1;
+            place(either, a);
+            place(either, b);
+            break;
+          }
+          case 8: {
+            q += std::format("({} {})", a, b);
+            auto& both = leaves.emplace_back(plain);
+            place(both, a);
+            place(both, b, false, true);
+            break;
+          }
+          default: q += a; place(words, a, false, followed); follows = true;
+        }
+        q += " ";
+      }
+      if (!titles.places.empty()) leaves.push_back(titles);
+      size_t others = leaves.size() + phrases.size() + filtered + excluded.size();
+      if (!words.places.empty()) leaves.push_back(words);
+      auto needed = (int32_t)std::ranges::count_if(words.places, &Oracle::Place::needed);
+      int32_t missing = std::array{0, 1, 2, 2}[rng() % 4];
+      int32_t mayLack = std::clamp((int32_t)words.places.size() - std::max(needed, 1), 0, missing);
+      const bool goesOn[] = {!leaves.empty() && (plain.loosest == CORRECTED || mayLack > 0), mayLack > 1, false};
+      int64_t below = std::array{0, 1, 10, 40, 500, 500}[rng() % 6];
+      std::string relax = std::format(R"(,"relax":{{"below":{},"missing":{}}})", below, missing);
+      SCOPED_TRACE(std::format("round {}: {}{}{}", round, q, settings, relax));
+
+      auto run = [&](std::string_view text, const std::string& settings, int limit) {
+        auto req = localReq(helper.getSearchEngine());
+        auto& top = req->collection("main").topDocs("q").fields({"id"}).getScores().limit(limit);
+        std::string error;
+        EXPECT_TRUE(api::read_json(top.rawQuery(), std::format(R"({{"instant_query":{{"fields":["title_w^2","body_w"],"tie":0.25,
+            "qualifiers":{{"by":{{"fields":["title_w^2","body_w"]}},"in":{{"fields":["title_w^2"]}},"kind":{{"fields":["cat_s"],"filter":true}}}}{}}}}})",
+            settings), top.mr(), &error)) << error;
+        std::get<api::InstantQuery>(top.rawQuery().kind).q = build::arenaStr(top.mr(), text);
+        req->execute(false);
+        EXPECT_TRUE(req->ok()) << req->errorMsg();
+        return req;
+      };
+      auto rowsOf = [](const LocalReqHandle& req) {
+        std::vector<std::pair<size_t, float>> rows;
+        for (const auto* batch : req->responses) {
+          const auto* list = batch->proto.ops.at("q")->docList();
+          if (list->row_count == 0) continue;
+          const auto& ids = std::get<api::ColStr>(list->columns.at("id").kind).v;
+          const auto& scores = std::get<api::ColFloat>(list->columns.at("_score_").kind).v;
+          for (size_t r = 0; r < ids.size(); r++) rows.emplace_back(std::stoul(std::string(ids[r])), scores[r]);
+        }
+        return rows;
+      };
+
+      std::map<size_t, Hit> asked;  // what the parts without steps find
+      for (size_t doc = 0; doc < docs.size(); doc++) {
+        if (docs[doc].deleted || (filtered && doc % 3 != 0)) continue;
+        if (std::ranges::any_of(excluded, [&](const auto& text) { return has(doc, text); })) continue;
+        if (!std::ranges::all_of(phrases, [&](const auto& text) { return has(doc, text); })) continue;
+        asked[doc] = {doc, leaves.empty() && phrases.empty() ? 1.0f : 0.0f, 0};
+      }
+      for (const auto& phrase : phrases) {
+        for (auto [doc, score] : rowsOf(run(std::format("\"{} {}\"", phrase[0], phrase[1]), "", -1))) {
+          if (auto hit = asked.find(doc); hit != asked.end()) hit->second.score += score;
+        }
+      }
+      auto ofStep = [&](int32_t step) {
+        auto hits = asked;
+        for (size_t l = 0; l < leaves.size(); l++) {
+          auto leaf = leaves[l];
+          if (step == 0) leaf.loosest = std::min(leaf.loosest, SPACING);
+          bool lacks = l + 1 == leaves.size() && !words.places.empty();
+          if (lacks) leaf.omissions = std::min(step, mayLack);
+          Oracle oracle(docs, leaf);
+          std::erase_if(hits, [&](auto& entry) {
+            auto match = oracle.match((int32_t)entry.first);
+            if (!match) return true;
+            entry.second.score += match->score;
+            if (lacks) entry.second.lacks = match->lacks;
+            return false;
+          });
+        }
+        for (auto& [doc, hit] : hits) {
+          if (popular) hit.score *= (float)(1 + 40 * std::log1p((double)factorOf(doc)) / std::log1p(8.0));
+        }
+        return hits;
+      };
+      const auto first = ofStep(0);
+      auto hits = first;
+      int32_t step = 0;
+      while (goesOn[step] && (int64_t)hits.size() < below) hits = ofStep(++step);
+      settled[(size_t)step]++;
+
+      auto req = run(q, settings + relax, -1);
+      ASSERT_EQ(step, stepOf(*req).step);
+      auto rows = rowsOf(req);
+      ASSERT_EQ(hits.size(), rows.size());
+      // The documents of the first step hold the line that those lacking a word are behind.
+      std::vector<Hit> expected;
+      for (auto [doc, score] : rows) {
+        ASSERT_TRUE(hits.contains(doc)) << doc;
+        ASSERT_NEAR(hits[doc].score, score, 1e-5f * score) << doc;
+        expected.push_back({doc, score, hits[doc].lacks, first.contains(doc)});
+      }
+      rank(expected, {});
+      for (size_t r = 0; r < rows.size(); r++) ASSERT_EQ(expected[r].doc, rows[r].first) << r;
+      bool moved = !std::ranges::is_sorted(rows, std::greater<>(), &std::pair<size_t, float>::second);
+      inFront += moved;
+      beside += moved && others > 0;
+      rows.resize(std::min<size_t>(rows.size(), 5));
+      ASSERT_EQ(rows, rowsOf(run(q, settings + relax, 5)));
+    }
+  }
+  for (size_t of : settled) EXPECT_GT(of, 20u);
+  EXPECT_GT(inFront, 5u);
+  EXPECT_GT(beside, 1u);
+}
+
+// The rule of lineOfTheFirstStep for typed text, whether its words are in one query or in several.
+TEST_F(TypoToleranceTest, lineInOtherLists) {
+  // Only 0 is in the first step, and not the first of its brand; 1 and 4 have all words too.
+  struct Row { const char* body; int points, brand; };
+  const Row rows[] = {{"camera red bag", 5, 1}, {"camra red bag", 3, 3}, {"camera red", 12, 2},
+                      {"camera bag", 7, 3}, {"camra red bag", 10, 1}, {"camera bag", 2, 2}};
+  std::vector<Doc> indexed;
+  for (auto [body, points, brand] : rows) {
+    indexed.push_back(flatdoc("id", std::to_string(indexed.size()), "body_w", body, "points_i", points, "brand_i", brand));
+  }
+  const std::pair<std::string, std::string> cases[] = {
+    {"402315", ""},
+    {"40231", R"("min_score":3,)"},
+    {"243", R"("min_score":6,)"},  // the first step has none
+    {"104532", R"("sort":"points_i asc",)"},
+    {"0432", R"("sort":"points_i asc","min_score":5,)"},
+    {"423", R"("collapse":"brand_i",)"},
+    {"105", R"("sort":"points_i asc","collapse":"brand_i",)"},
+    {"243", R"("collapse":"brand_i","min_score":6,)"},
+  };
+  for (size_t segments : {1, 2}) {
+    helper.clear();
+    for (size_t n = 0, each = indexed.size() / segments; n < segments; n++) {
+      ASSERT_TRUE(helper.indexAll(std::span(indexed).subspan(n * each, each), UpdateMessage::COMMIT).success);
+    }
+    for (auto q : {"camera red bag", "(camera) red bag", "camera | winter red bag"}) {
+      for (const auto& [ids, settings] : cases) {
+        for (size_t limit = 1; limit <= ids.size() + 1; limit++) {
+          SCOPED_TRACE(std::format("{}, {}limit {}, {} segments", q, settings, limit, segments));
+          auto req = localReq(helper.getSearchEngine());
+          parseQueryRequest(std::format(R"({{"query":{{"rescore":{{"query":{{"instant_query":{{"q":"{}","fields":["body_w"]}}}},"expr":"points_i"}}}},)"
+                                        R"("fields":["id"],{}"limit":{}}})", q, settings, limit), req->rawRequest(), req->mr);
+          req->collection("main").execute(false);
+          ASSERT_OK(req);
+          std::string found;
+          for (const auto& doc : req->getDocs()) found += std::get<std::string>(*find(doc, "id"));
+          EXPECT_EQ(ids.substr(0, limit), found);
+        }
+      }
+    }
+  }
+}
+
 TEST_F(TypoToleranceTest, longText) {
   docs = {{.fields = {{"body_w", {{{"blade", 0}, {"runner", 1}}}}}}};
   indexDocs(1);

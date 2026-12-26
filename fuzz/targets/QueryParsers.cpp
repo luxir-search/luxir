@@ -77,19 +77,17 @@ public:
   }
 
   // Nothing that is typed may fail.
-  void search(const api::SimpleQuery& typed) {
+  void search(const api::Query& query) {
     struct Request : SearchRequest {
       using SearchRequest::SearchRequest;
       ReplyStatus reply(SearchResponse& response) override {
         if (!response.proto.error) return ReplyStatus::OK;
-        fprintf(stderr, "simple_query refused its input: %.*s\n", (int)response.proto.error->message.size(),
+        fprintf(stderr, "a query refused its input: %.*s\n", (int)response.proto.error->message.size(),
                 response.proto.error->message.data());
         abort();
       }
       void done() override {}
     };
-    api::Query query;
-    query.kind = typed;
     api::TopDocs top;
     top.query = &query;
     top.count_limit = -1;
@@ -109,19 +107,30 @@ public:
 LUXIR_FUZZ_TARGET(simple_query) {
   static Engine engine;
   static const std::vector<api::WeightedField> fields{{"title", 2.0f}, {"body", {}}, {"tags", {}}, {"sku", {}}};
+  static const std::vector<api::InstantField> byOrder{{"title", {}}, {"body", {}}, {"tags", {}}, {"sku", {}}};
   static const std::vector<api::WeightedField> count{{"count", {}}}, sku{{"sku", {}}, {"rating", {}}};
   static const std::pair<std::string_view, api::Qualifier> any[] = {{"*", {}}};
   static const std::pair<std::string_view, api::Qualifier> own[] = {{"title", {fields}}, {"n", {count, true}}, {"sku", {sku, true}}, {"*t*", {{}, true}}};
-  for (bool all : {false, true}) {
-    api::SimpleQuery typed;
-    typed.q = luxir::fuzz::text(data, size);
-    typed.fields = fields;
-    typed.qualifiers = any;
-    if (all) {
+  for (int kind = 0; kind < 6; kind++) {
+    api::Query query;
+    auto fill = [&](auto& typed, const auto& fields) {
+      typed.q = luxir::fuzz::text(data, size);
+      typed.fields = fields;
+      typed.qualifiers = any;
+      if (kind % 2 == 0) return;
       typed.qualifiers = own;
       typed.operator_ = api::Match_::Operator::AND;
+    };
+    if (kind < 4) {
+      auto& typed = query.kind.emplace<api::SimpleQuery>();
+      fill(typed, fields);
+      if (kind >= 2) typed.typos.emplace();
+    } else {
+      auto& typed = query.kind.emplace<api::InstantQuery>();
+      fill(typed, byOrder);
+      if (kind == 4) typed.relax.emplace().below = 1;
     }
-    engine.search(typed);
+    engine.search(query);
   }
 }
 

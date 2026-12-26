@@ -224,7 +224,7 @@ public:
   virtual ~FieldType() = default;
 
   // Return the basic type of the field.
-  FieldType::Type type() { return type_; }
+  FieldType::Type type() const { return type_; }
 
 
   // The name of the field type (which is not necessarily the name of the field)
@@ -380,6 +380,11 @@ public:
                 std::string_view tokenizer = "whitespace", std::vector<std::string> filters = {});
   void signatureProps(SignatureProps& out) const override;
 
+  // Whether a text has the same terms in a field of the other type.
+  bool analyzesLike(const TextFieldType& other) const {
+    return analyzer_->sameDefinitionAs(*other.analyzer_) && longTerms == other.longTerms;
+  }
+
   std::string_view capabilityRemedy(uint32_t required) const override {
     return (required & (SORT | VALUE_EXPR | COLLAPSE | RANGE_FACET)) ? "use a string variant" : "";
   }
@@ -408,6 +413,13 @@ public:
                std::shared_ptr<const Analyzer> normalizer = {})
     : FieldType(name, FieldType::STRING, flags, true), normalizer(std::move(normalizer)) {}
   void signatureProps(SignatureProps& out) const override;
+
+  // Whether a value is the same term in a field of the other type, apart from its
+  // length limit.
+  bool normalizesLike(const StrFieldType& other) const {
+    if (!normalizer || !other.normalizer) return normalizer == other.normalizer;
+    return normalizer->sameDefinitionAs(*other.normalizer);
+  }
 
   // Hot paths (ingest and query literals) must retain a chain from normalizer->createChain().
   void normalize(std::string& value) const;

@@ -1,18 +1,21 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Parse tests for SimpleQueryParser: (string, schema, options) -> api::Query
-// subtree, no engine.  Structural assertions on the emitted tree.  Behaviors
-// adapted from Lucene's TestSimpleQueryParser where the dialects overlap
-// (operators, negation, precedence, never-fails edge cases), plus the Luxir
-// fielded-term extension and FieldType-directed arm selection.
+// Parse tests for SimpleQueryParser: (string, schema, options) -> query tree,
+// no engine.  Structural assertions on the tree, written as the request it stands
+// for.  Behaviors adapted from Lucene's TestSimpleQueryParser where the dialects
+// overlap (operators, negation, precedence, never-fails edge cases), plus the
+// Luxir fielded-term extension and FieldType-directed arm selection.
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <functional>
 #include <limits>
 #include <memory_resource>
 #include <string>
 
+#include "luxir/api/build.h"
 #include "luxir/api/weighted_field.h"
 #include "luxir/query/SimpleQueryLowering.h"
 #include "luxir/schema/Schema.h"
@@ -32,6 +35,13 @@ public:
   std::string_view qualifiers = R"(["*"])";  // as in a JSON request
   Operator op = Operator::OPERATOR_UNSPECIFIED;
   int32_t minMatch = 0;
+  std::optional<TypedWords::Rules> words;
+  bool searchBox = false;
+
+  struct Parsed {
+    const api::Query* root;  // null = nothing
+    std::span<const api::Warning> warnings;
+  };
 
   SimpleQueryParserTest() {
     // title/body analyzed text; status/url unanalyzed strings; count/rating/
@@ -45,7 +55,73 @@ public:
     schema->fieldTypeMap["created"] = std::make_shared<DateFieldType>("created");
   }
 
-  SimpleQueryResult parse(std::string_view q) {
+  api::Query asRequest(const SimpleQueryNode& node) {
+    if (node.unit) return *node.unit;
+    if (node.words) return shown(*node.words);
+    api::BooleanQuery lists;
+    auto copy = [&](std::span<const SimpleQueryNode> from, std::span<const api::Query>& to) {
+      std::ranges::transform(from, api::build::allocArray(to, from.size(), arena),
+                             [&](const SimpleQueryNode& n) { return asRequest(n); });
+    };
+    copy(node.clauses->required, lists.required);
+    copy(node.clauses->optional, lists.optional);
+    copy(node.clauses->prohibited, lists.prohibited);
+    copy(node.clauses->filter, lists.filter);
+    lists.min_match = node.clauses->min_match;
+    api::Query q;
+    q.kind = lists;
+    return q;
+  }
+
+  // Words that are looked up together, as a match in the field "~": the ones of
+  // the first field, each with the space, mark or barrier after it.
+  api::Query shown(const SimpleQueryWords& words) {
+    std::string text;
+    for (const auto& word : words.typed.words) {
+      if (word.group != 0 || word.kind == TypedWords::Word::Kind::JOIN) continue;
+      text += word.form;
+      text += " -|."[(int)words.typed.places[(size_t)word.end() - 1].next];
+    }
+    text.pop_back();
+    if (words.min_match > 0) text += fmt::format("@{}", words.min_match);
+    auto* val = api::build::allocMessage<api::Val>(arena);
+    val->kind = api::build::arenaStr(arena, text);
+    api::Match match;
+    match.field = "~";
+    match.val = val;
+    api::Query q;
+    q.kind = match;
+    return q;
+  }
+
+  // The words that a document may lack if the request relaxes, in the one query that has
+  // some, and how many it always has.
+  std::string mayLack(std::string_view q) {
+    std::string out;
+    std::function<void(const SimpleQueryNode&)> visit = [&](const SimpleQueryNode& node) {
+      if (node.clauses) {
+        for (auto list : {node.clauses->required, node.clauses->optional, node.clauses->prohibited, node.clauses->filter}) {
+          for (const auto& child : list) visit(child);
+        }
+      }
+      if (!node.words) return;
+      const auto& [typed, minMatch, tie, may] = *node.words;
+      auto needed = std::ranges::count_if(typed.places, &TypedWords::Place::needed);
+      EXPECT_TRUE(may || needed == 0) << q;
+      if (!may) return;
+      EXPECT_TRUE(out.empty() && minMatch == 0) << q;
+      for (const auto& word : typed.words) {
+        if (word.group == 0 && word.kind != TypedWords::Word::Kind::JOIN && !typed.places[(size_t)word.first].needed) {
+          out += std::string(word.form) + " ";
+        }
+      }
+      out += fmt::format("+{}", needed);
+    };
+    visit(lower(q).root);
+    return out;
+  }
+
+  SimpleQueryResult lower(std::string_view q) {
     SimpleQueryOptions opts(CoerceContext{});
     std::vector<api::WeightedField> weighted(fields.size());
     for (size_t i = 0; i < fields.size(); i++) {
@@ -55,11 +131,21 @@ public:
     opts.schema = schema.get();
     opts.operator_ = op;
     opts.min_match = minMatch;
+    opts.words = words;
+    opts.searchBox = searchBox;
     api::SimpleQuery request;
     std::string error;
     EXPECT_TRUE(api::read_json(request, fmt::format(R"({{"qualifiers":{}}})", qualifiers), arena, &error)) << error;
     opts.qualifiers = request.qualifiers;
     return parseSimpleQuery(q, opts, arena);
+  }
+
+  Parsed parse(std::string_view q) {
+    auto result = lower(q);
+    if (!result.root) return {nullptr, result.warnings};
+    auto* root = api::build::allocMessage<api::Query>(arena);
+    *root = asRequest(result.root);
+    return {root, result.warnings};
   }
 
   // --- structural accessors (assert the arm, return it) ---
@@ -77,7 +163,7 @@ public:
     const auto& m = asMatch(q);
     return m.val.has_value() ? m.val->asString() : std::string_view{};
   }
-  static bool hasWarning(const SimpleQueryResult& r, std::string_view code) {
+  static bool hasWarning(const Parsed& r, std::string_view code) {
     for (const auto& w : r.warnings) {
       if (w.code == code) return true;
     }
@@ -108,6 +194,25 @@ public:
     return "(" + clauses.substr(1) + ")";
   }
 };
+
+// '+' and a name need their word, also where it is looked up together with others.
+TEST_F(SimpleQueryParserTest, wordsThatMayBeMissing) {
+  words.emplace();
+  fields = {"title"};
+  qualifiers = R"({"title":{},"b":{"fields":["body"]}})";
+  struct Case { std::string_view q, all, any; };
+  for (const auto& [q, all, any] : std::initializer_list<Case>{
+           {"+red title:blue green large", "green large +2", ""}, {"red large", "red large +0", ""}, {"red", "red +0", ""},
+           {"+red +blue", "", ""}, {"title:red title:blue", "", ""}, {"b:red green", "green +0", ""}, {"red -green", "red +0", ""},
+           {"\"red blue\" green", "green +0", ""}, {"(red blue) green", "green +0", ""}, {"((red blue))", "", ""},
+           {"red | blue green", "green +0", ""}, {"red | +blue green", "green +0", ""}, {"red | blue", "", ""},
+           {"title:(red blue) green", "green +0", ""}, {"+title:red blue", "blue +1", ""}}) {
+    op = Operator::AND;
+    EXPECT_EQ(all, mayLack(q)) << q;
+    op = Operator::OR;
+    EXPECT_EQ(any, mayLack(q)) << q;
+  }
+}
 
 TEST_F(SimpleQueryParserTest, singleTerm) {
   auto r = parse("foo");
@@ -1193,4 +1298,93 @@ TEST_F(SimpleQueryParserTest, unitsKeepTheirPlaceInTheInput) {
   EXPECT_EQ(q.data() + input.units[5].value.start, input.units[5].text.data());
   EXPECT_EQ("site:qux", input.units[7].token);
   EXPECT_EQ(1, input.units[7].edits);
+}
+
+// Plain words of one list are one query where that finds what they find apart.
+// Whatever is typed, ten times as much takes about ten times as long, and by far
+// not a hundred times.
+TEST_F(SimpleQueryParserTest, timeGrowsWithTheInput) {
+  using namespace std::chrono;
+  static constexpr std::string_view PIECES[] = {
+      "-a ", "+a ", "| a ", "a ", "a.", "a-", "a\"", "\"", "\" ", "a:\" ", "(a \" ", "(", ")", ")(", "()", "-(a ", "(a) ", "a~1", "a* ",
+      "\\", ":", "a:", "-1 ", "& ", "f#_t:a ", "f#_s:a-b ", "f#_s:(a) ", "f#: ", "\"a b\" c-d "};  // # is a number
+  fields = {"title", "body", "status"};
+  auto text = [](std::string_view piece, size_t size) {
+    std::string q(size / 3, ' ');
+    for (int i = 0; q.size() < size; i++) {
+      for (char c : piece) c == '#' ? q += std::to_string(i) : q += c;
+    }
+    return q;
+  };
+  auto time = [&](const std::string& q) {
+    arena.release();
+    auto start = steady_clock::now();
+    lower(q);
+    return steady_clock::now() - start;
+  };
+  for (int mode = 0; mode < 3; mode++) {
+    if (mode > 0) words.emplace();
+    searchBox = mode == 2;
+    op = searchBox ? Operator::AND : Operator::OR;
+    minMatch = searchBox ? 0 : 3;
+    for (auto piece : PIECES) {
+      size_t size = piece.contains('#') ? 30000 : 1500;  // lists by name show their second power late
+      auto little = text(piece, size), much = text(piece, 10 * size);
+      double times = 0;
+      for (int again = 0; again == 0 || (times > 30 && again < 5); again++) times = duration<double>(time(much)) / time(little);
+      EXPECT_LT(times, 30) << piece << " mode " << mode;
+    }
+  }
+}
+
+TEST_F(SimpleQueryParserTest, plainWordsAreLookedUpTogether) {
+  api::SchemaDef def;
+  std::string error;
+  ASSERT_TRUE(api::read_json(def, R"({"fields":{"status":"string",
+    "spans":{"type":"text","analyzer":{"tokenizer":"unicode_word","filters":["span2"]}},
+    "body":{"type":"text","analyzer":{"tokenizer":"unicode_word","filters":["nfkc_cf"]}},
+    "title":{"type":"text","analyzer":{"tokenizer":"unicode_word","filters":["nfkc_cf"]}}}})", arena, &error)) << error;
+  schema = Schema::fromProto(def);
+  words.emplace();
+  auto expect = [&](Operator operator_, int32_t min, std::string_view q, std::string_view expected) {
+    op = operator_;
+    minMatch = min;
+    EXPECT_EQ(expected, show(parse(q).root)) << q << " min_match " << min;
+  };
+  constexpr auto AND = Operator::AND, OR = Operator::OR;
+  expect(AND, 0, "a b c", "~:a b c");
+  expect(AND, 0, "a +b c", "~:a|b c");  // nothing joins over a sign
+  expect(AND, 0, "a \"b c\" d", "(+~:a|d +body:\"b c\"~0)");
+  expect(AND, 0, "a -b c", "(+~:a|c -body:b)");
+  expect(AND, 0, "a -(b c) d", "(+~:a|d -(+body:b +body:c))");
+  expect(AND, 0, "a b* c~ d~0 e\\ f", "(+~:a +body:b* +body:c~ +body:d +body:e f)");
+  expect(AND, 0, "rock & roll wi-fi", "~:rock roll wi-fi");
+  expect(AND, 0, "a | b c", "(+~:a|b@1 +~:c)");
+  expect(AND, 0, "a | b", "~:a|b@1");
+  expect(AND, 0, "(a b) | c", "(~:a b ~:c)");
+  expect(AND, 0, "a title:(b c)", "(+~:a +~:b c)");
+  expect(AND, 0, "nosuch:\"a b\" c", "(+~:nosuch|c +body:\"a b\"~0)");
+  // A unit of several places has the operator inside.
+  expect(AND, 0, "wi-fi | a | b c", "(+(~:wi-fi ~:a|b@1) +~:c)");
+  expect(OR, 0, "+wi-fi +a b", "(+~:wi-fi@1 +~:a ~:b)");
+
+  expect(OR, 0, "a b c", "~:a b c@1");
+  expect(OR, 2, "a | b c", "~:a|b c@2");
+  expect(OR, 9, "a b c", "~:a b c");
+  expect(OR, 9, "wi-fi c", "~:wi-fi c@2");  // of two clauses
+  expect(OR, 2, "+a b c", "(+~:a ~:b c@1)");
+  expect(OR, 2, "\"a b\" c", "(body:\"a b\"~0 ~:c @2)");
+  expect(OR, 1, "\"a b\" c d", "(body:\"a b\"~0 ~:c d@1 @1)");
+  expect(OR, 3, "\"a b\" c d", "(body:\"a b\"~0 ~:c d @2)");
+  expect(OR, 2, "\"a b\" c d", "(#((+~:c d@1 +(body:\"a b\"~0 @1)) ~:c d) body:\"a b\"~0 ~:c d@1 @1)");
+  expect(OR, 2, "a b title:c", "(#((+~:a b@1 +(~:c @1)) ~:a b) ~:a b@1 ~:c @1)");
+
+  // A word whose tokens overlap is looked up as it is.
+  fields = {"spans"};
+  expect(AND, 0, "a xb c", "(+spans:xb +~:a|c)");
+  // Without a text field words are values.
+  fields = {"status"};
+  expect(AND, 0, "a b", "(+status:a +status:b)");
+  fields = {"body"};
+  expect(AND, 0, "status:a b", "(+status:a +~:b)");
 }

@@ -40,6 +40,7 @@
 #include "luxir/query/MinScoreQuery.h"
 #include "luxir/query/SimpleQueryLowering.h"
 #include "luxir/query/TermQuery.h"
+#include "luxir/query/TypoQuery.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/search/IndexReader.h"
 #include "luxir/util/Overloaded.h"
@@ -446,8 +447,8 @@ luxir::Query* ProtobufQueryParser::parseKnn(const luxir::api::KnnQuery& knnQuery
     }());
 }
 
-std::span<Query*> ProtobufQueryParser::parseQueryList(
-    std::span<const luxir::api::Query> queries, StepSlot steps) {
+template <class Clause>
+std::span<Query*> ProtobufQueryParser::parseQueryList(std::span<const Clause> queries, StepSlot steps) {
   if (queries.empty()) return {};
   auto out = pool.make_span<Query*>(queries.size());
   for (size_t i = 0; i < queries.size(); i++) {
@@ -456,7 +457,8 @@ std::span<Query*> ProtobufQueryParser::parseQueryList(
   return out;
 }
 
-luxir::Query* ProtobufQueryParser::parseBoolean(const luxir::api::BooleanQuery& booleanQuery, StepSlot steps) {
+template <class Clauses>
+luxir::Query* ProtobufQueryParser::parseBoolean(const Clauses& booleanQuery, StepSlot steps) {
   int minMatch = booleanQuery.min_match;
   if (minMatch < 0) {
     throw std::runtime_error(std::format("BooleanQuery min_match must not be negative (got {})", minMatch));
@@ -482,59 +484,159 @@ luxir::Query* ProtobufQueryParser::parseBoolean(const luxir::api::BooleanQuery& 
   return pool.make<luxir::BooleanQuery>(required, optional, prohibited, filter, minMatch);
 }
 
-luxir::Query* ProtobufQueryParser::parseSimpleQuery(
-    const luxir::api::SimpleQuery& sq, const luxir::api::Query& node) {
-  // Envelope validation errors freely: the never-fails contract covers the
-  // STRING q, not the request shape (request-shape errors are
-  // author-controlled and deterministic).
-  if (sq.fields.empty()) {
-    throw std::runtime_error(
-      "simple_query requires a non-empty 'fields' list (the fields bare words search)");
+luxir::Query* ProtobufQueryParser::parse(const SimpleQueryNode& node, StepSlot) {
+  auto lower = [&]() -> Query* {
+    if (node.clauses) return parseBoolean(*node.clauses, {});
+    if (node.unit) return parse(*node.unit);
+    const auto& [typed, minMatch, tie, mayLack] = *node.words;
+    return relaxing ? relaxing->add(typed, tie, minMatch, mayLack) : pool.make<TypoQuery>(typed, tie, minMatch);
+  };
+  bool here = !node.path || *node.path == context.fields.path();
+  return here ? lower() : inPath(*node.path, {RowReduction::MAXIMUM}, lower);
+}
+
+static float tieOf(std::optional<float> tie, std::string_view label, float defaultValue) {
+  float value = tie.value_or(defaultValue);
+  if (!std::isfinite(value) || value < 0.0f || value > 1.0f) {
+    throw std::runtime_error(std::format(
+        "{} 'tie' must be finite and in [0, 1] (got {})", label, value));
   }
+  return value;
+}
+
+// How words are looked up as `typos` says, which is checked even if it is off.
+static TypedWords::Rules typoRules(const luxir::api::Typos& typos, std::string_view query) {
+  auto lengths = typos.lengths;
+  if (typos.off && !lengths.empty()) {
+    throw std::runtime_error(std::format("{} 'typos' takes 'off' or 'lengths', not both", query));
+  }
+  if (lengths.size() > 2) {
+    throw std::runtime_error(std::format(
+        "{} 'typos' takes one or two lengths, like [4,8]; got {}", query, lengths.size()));
+  }
+  for (int32_t length : lengths) {
+    if (length < 1) {
+      throw std::runtime_error(std::format("{} 'typos' lengths must be >= 1 (got {})", query, length));
+    }
+  }
+  if (lengths.size() == 2 && lengths[1] < lengths[0]) {
+    throw std::runtime_error(std::format(
+        "{} 'typos': the length for two edits must not be below the one for one edit (got [{},{}])",
+        query, lengths[0], lengths[1]));
+  }
+  TypedWords::Rules rules;
+  if (!lengths.empty()) {
+    rules.lengths.emplace(lengths[0], lengths.size() > 1 ? lengths[1] : std::numeric_limits<int32_t>::max());
+  }
+  return rules;
+}
+
+// Envelope validation errors freely: the never-fails contract covers the
+// STRING q, not the request shape (request-shape errors are
+// author-controlled and deterministic).
+template <class Request>
+SimpleQueryOptions ProtobufQueryParser::typedOptions(const Request& request, std::string_view query) {
+  if (request.fields.empty()) {
+    throw std::runtime_error(std::format(
+        "{} requires a non-empty 'fields' list (the fields bare words search)", query));
+  }
+  // The parser is schema-aware (arm selection by FieldType; analysis still
+  // happens at build).
+  SimpleQueryOptions options(context.coerceContext);
+  options.query = query;
+  auto* field = api::build::allocArray(options.fields, request.fields.size(), pool);
+  for (const auto& f : request.fields) *field++ = {f.field, f.weight};
+  options.schema = &schema;
+  options.fieldResolver = &context.fields;
+  options.qualifiers = request.qualifiers;
+  options.operator_ = request.operator_;
+  queryAnalyzer(request.analyzer);  // an unknown name is an error even with no TEXT clause
+  options.analyzer = request.analyzer;
+  options.min_prefix_length = context.minLiteralPrefix;
+  return options;
+}
+
+luxir::Query* ProtobufQueryParser::parseSimpleQuery(const luxir::api::SimpleQuery& sq) {
+  SimpleQueryOptions options = typedOptions(sq, "simple_query");
   if (sq.min_match < 0) {
     throw std::runtime_error("simple_query 'min_match' must not be negative");
   }
-
-  // The parser is schema-aware (arm selection by FieldType; analysis still
-  // happens at build) and applies min_match itself, where user clauses are
-  // distinguishable from per-field expansion.
-  SimpleQueryOptions options(context.coerceContext);
-  options.fields = sq.fields;
-  options.schema = &schema;
-  options.fieldResolver = &context.fields;
-  options.qualifiers = sq.qualifiers;
-  options.operator_ = sq.operator_;
+  // Applied by the lowering, where user clauses are distinguishable from
+  // per-field expansion.
   options.min_match = sq.min_match;
-  queryAnalyzer(sq.analyzer);  // an unknown name is an error even with no TEXT clause
-  options.analyzer = sq.analyzer;
-  options.min_prefix_length = context.minLiteralPrefix;
-
-  SimpleQueryResult result = luxir::parseSimpleQuery(sq.q, options, pool);
-  for (const auto& w : result.warnings) {
-    context.warn(w.code, w.message);
+  if (sq.typos) {
+    auto rules = typoRules(*sq.typos, options.query);
+    if (!sq.typos->off) options.words = rules;
   }
 
-  if (result.root == nullptr) {
-    // Nothing parsed (e.g. all-whitespace q).  There is no structured
-    // match-nothing arm to splice, so the string stays; the warnings
-    // channel declares the degradation.
-    QueryBuilder builder(
-        pool, schema, context.coerceContext, context.opName, context.warnings, &context.fields);
-    return builder.matchNoDocs();
+  if (Query* typed = parseTyped(sq.q, options)) return typed;
+  // nothing parsed (e.g. all-whitespace q)
+  QueryBuilder builder(
+      pool, schema, context.coerceContext, context.opName, context.warnings, &context.fields);
+  return builder.matchNoDocs();
+}
+
+luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQuery& iq, StepSlot steps) {
+  using Operator = luxir::api::Match_::Operator;
+  SimpleQueryOptions options = typedOptions(iq, "instant_query");
+  if (options.operator_ == Operator::OPERATOR_UNSPECIFIED) options.operator_ = Operator::AND;
+  options.tie = tieOf(iq.tie, options.query, 0.0f);
+  options.searchBox = true;
+  options.weighByOrder = true;
+  options.words = typoRules(iq.typos.value_or(api::Typos{}), options.query);
+  if (iq.typos && iq.typos->off) {
+    options.words->loosest = Reading::TYPED;
+    options.words->replaceMissing = false;
   }
-  // Splice the expansion over the simple_query arm, same as expr: both live
-  // in the request storage, so any later serialization of the request shows
-  // the structured equivalent instead of the opaque string.  sq lives
-  // inside node.kind and dies here; everything it fed (options, result) was
-  // copied or points at request/pool bytes that outlive the splice.
-  const_cast<luxir::api::Query&>(node).kind = result.root->kind;
-  // The expansion does not draw on what the request has left, or parentheses
-  // that a user types would fail a request, depending on the queries around it.
-  // That is safe: its nesting is bounded, and as it holds no simple_query of its
-  // own, a path from the root of the request gets this allowance at most once.
-  int left = std::exchange(context.nestingBudget, SIMPLE_QUERY_NESTING);
+  TypoQuery::Relax relax;
+  if (iq.relax) {
+    if (iq.relax->off && (iq.relax->below || iq.relax->missing)) {
+      throw RequestError("instant_query 'relax' takes 'off' or what it does, not both");
+    }
+    relax.below = iq.relax->off ? 0 : iq.relax->below.value_or(relax.below);
+    relax.missing = iq.relax->missing.value_or(relax.missing);
+    if (relax.below != 0 && !steps.list) {
+      throw RequestError(std::format("instant_query 'relax' cannot be on here: {}. It works for one query that the list "
+                                     "of a request requires, with 'relax' false for any other one there. Without it, "
+                                     "every correction is allowed at once", steps.fixed));
+    }
+  }
+  if (iq.popularity.size() > 1) throw RequestError("instant_query takes only one 'popularity' for now");
+  ValueProgram* popularity = iq.popularity.empty() ? nullptr : parsePopularity(iq.popularity.front());
+
+  Query* query = TypoSteps::build(context, steps, options.query, relax, [&](TypoSteps& queries) -> Query* {
+    // Who types has not asked for a syntax, so nothing here adds a warning, now or
+    // when the query is planned.
+    auto* warnings = std::exchange(context.warnings, nullptr);
+    relaxing = &queries;
+    auto restore = scope_guard([&]() noexcept {
+      context.warnings = warnings;
+      relaxing = nullptr;
+    });
+    Query* typed = parseTyped(iq.q, options);
+    if (!typed) return pool.make<luxir::AllQuery>();
+    typed->planQuietly();
+    // Filters and exclusions alone score 0, and popularity could not order that.
+    auto profile = luxir::scoreProfile(*typed);
+    bool scoresNothing = profile.kind != Query::ScoreProfile::Kind::VARIABLE && profile.value == 0.0f;
+    return scoresNothing ? pool.make<luxir::ConstantScoreQuery>(typed, 1.0f) : typed;
+  });
+  return popularity ? rescored(query, popularity) : query;
+}
+
+// The query for typed text, or null if nothing in it says what to search for.
+//
+// What was typed does not draw on what the request has left, or parentheses
+// that a user types would fail a request, depending on the queries around it.
+// That is safe: its nesting is bounded, and as it holds no query of its own
+// kind, a path from the root of the request gets this allowance at most once.
+luxir::Query* ProtobufQueryParser::parseTyped(std::string_view q, const SimpleQueryOptions& options) {
+  SimpleQueryResult result = luxir::parseSimpleQuery(q, options, pool);
+  for (const auto& w : result.warnings) context.warn(w.code, w.message);
+  if (!result.root || (result.silent && options.searchBox)) return nullptr;
+  int left = std::exchange(context.nestingBudget, SIMPLE_QUERY_UNIT_NESTING);
   auto restore = scope_guard([&]() noexcept { context.nestingBudget = left; });
-  return parse(*result.root);
+  return parse(result.root);
 }
 
 // Parse the expr string into an api::Query subtree, splice that expansion
@@ -670,39 +772,70 @@ luxir::Query* ProtobufQueryParser::parseRescore(const luxir::api::RescoreQuery& 
   if (rescoreQuery.expr.empty()) {
     throw std::runtime_error("RescoreQuery requires a non-empty expression");
   }
+  ValueProgram* program = parseScore(rescoreQuery.expr, rescoreQuery.vars);
+  if (rescoreQuery.min_score.has_value()
+      && !std::isfinite(*rescoreQuery.min_score)) {
+    throw std::runtime_error("RescoreQuery min_score must be finite");
+  }
+  luxir::Query* query = rescored(parse(*rescoreQuery.query, steps), program);
+  if (!rescoreQuery.min_score.has_value()) return query;
+  return pool.make<luxir::MinScoreQuery>(query, *rescoreQuery.min_score);
+}
+
+ValueProgram* ProtobufQueryParser::parseScore(
+    std::string_view expr, decltype(luxir::api::RescoreQuery::vars) vars) {
   ValueExprOptions options;
   options.view = &context.view;
   options.schema = &schema;
   options.fieldResolver = &context.fields;
-  options.vars = rescoreQuery.vars;
+  options.vars = vars;
   options.opName = context.opName;
   options.nestingBudget = &context.nestingBudget;
   ValueProgram* program =
-      ValueExprParser(options, context.arena).parse(rescoreQuery.expr, NaturePolicy::NUMBER);
+      ValueExprParser(options, context.arena).parse(expr, NaturePolicy::NUMBER);
   ValueType rootType = program->root().type;
   if (valueArray(rootType) || rootType == ValueType::COLUMN_ONLY) {
     throw std::runtime_error(
         "RescoreQuery expression must produce a scalar numeric value");
   }
+  return program;
+}
 
-  if (rescoreQuery.min_score.has_value()
-      && !std::isfinite(*rescoreQuery.min_score)) {
-    throw std::runtime_error("RescoreQuery min_score must be finite");
+luxir::Query* ProtobufQueryParser::rescored(Query* child, ValueProgram* program) {
+  if (program->root().kind == ValueNodeKind::SCORE) return child;
+  std::optional<float> constant = constantOutput(*program);
+  if (constant.has_value() && exactlyRepresented(*program->constantScalar, *constant)) {
+    return pool.make<luxir::ConstantScoreQuery>(child, *constant);
   }
-  luxir::Query* child = parse(*rescoreQuery.query, steps);
-  luxir::Query* rescored;
-  std::optional<float> constant;
-  if (program->root().kind == ValueNodeKind::SCORE) {
-    rescored = child;
-  } else if (constant = constantOutput(*program);
-             constant.has_value()
-             && exactlyRepresented(*program->constantScalar, *constant)) {
-    rescored = pool.make<luxir::ConstantScoreQuery>(child, *constant);
-  } else {
-    rescored = pool.make<luxir::RescoreQuery>(child, program, constant);
+  return pool.make<luxir::RescoreQuery>(child, program, constant);
+}
+
+ValueProgram* ProtobufQueryParser::parsePopularity(const luxir::api::Popularity& popularity) {
+  auto fail = [](std::string_view what) { throw RequestError(std::format("instant_query popularity {}", what)); };
+  if (popularity.field.empty()) fail("requires a 'field'");
+  if (!std::isfinite(popularity.reference) || popularity.reference <= 0.0) {
+    fail(std::format("requires a finite 'reference' > 0 (got {})", popularity.reference));
   }
-  if (!rescoreQuery.min_score.has_value()) return rescored;
-  return pool.make<luxir::MinScoreQuery>(rescored, *rescoreQuery.min_score);
+  double strength = popularity.strength.value_or(2.0);
+  if (!std::isfinite(strength) || strength < 0.0) {
+    fail(std::format("'strength' must be finite and >= 0 (got {})", strength));
+  }
+  const auto& target = context.fields.resolve(popularity.field, OpClass::VALUE, context.opName);
+  auto type = target.fieldType->type();
+  bool number = type == FieldType::INT || type == FieldType::FLOAT || type == FieldType::DOUBLE || type == FieldType::DECIMAL;
+  if (!number || !target.fieldType->hasColumn()) {
+    fail(std::format("field '{}' must be numeric and have a column", popularity.field));
+  }
+  std::string name;
+  for (char c : popularity.field) {
+    if (c == '"' || c == '\\') name += '\\';
+    name += c;
+  }
+  // Values of rows below the documents are an array too.
+  bool many = target.fieldType->multiValued() || target.path != context.fields.path();
+  auto expr = std::format(R"x(score * (1 + {} * log1p(max(def({}(col("{}")), 0), 0))))x",
+                          strength / std::log1p(popularity.reference), many ? "max" : "", name);
+  return parseScore(api::build::arenaStr(pool, expr), {});
 }
 
 namespace {
@@ -710,15 +843,6 @@ namespace {
 QueryBuilder::Operator builderOperator(luxir::api::Match_::Operator op) {
   return op == luxir::api::Match_::Operator::AND ? QueryBuilder::Operator::AND
                                                   : QueryBuilder::Operator::OR;
-}
-
-float tieOf(std::optional<float> tie, std::string_view label, float defaultValue) {
-  float value = tie.value_or(defaultValue);
-  if (!std::isfinite(value) || value < 0.0f || value > 1.0f) {
-    throw std::runtime_error(std::format(
-        "{} 'tie' must be finite and in [0, 1] (got {})", label, value));
-  }
-  return value;
 }
 
 } // namespace
@@ -927,7 +1051,8 @@ luxir::Query* ProtobufQueryParser::parse(const luxir::api::Query& pquery, StepSl
       return parseLeaf(g, [&](const auto& target) { return parseGeoPolygon(g, target); });
     },
     [&](const luxir::api::FuzzyQuery& f) -> luxir::Query* { return parseLeaf(f, [&](const auto& target) { return parseFuzzy(f, target); }); },
-    [&](const luxir::api::SimpleQuery& s) -> luxir::Query* { return parseSimpleQuery(s, pquery); },
+    [&](const luxir::api::SimpleQuery& s) -> luxir::Query* { return parseSimpleQuery(s); },
+    [&](const luxir::api::InstantQuery& i) -> luxir::Query* { return parseInstantQuery(i, steps); },
     [&](const luxir::api::ExprQuery& e) -> luxir::Query* { return parseExpr(e, pquery, steps); },
     [&](bool) -> luxir::Query* { return pool.make<luxir::AllQuery>(); },  // the `all` arm
     [&](const luxir::api::KnnQuery& k) -> luxir::Query* { return parseLeaf(k, [&](const auto& target) { return parseKnn(k, target); }); },

@@ -1,0 +1,548 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <random>
+
+#include "luxir/query/QueryStats.h"
+#include "luxir/search/ops/RootOp.h"
+#include "luxir/search/ops/TopDocsReq.h"
+#include "luxir/server/JsonRequest.h"
+#include "test/CollectionHelper.h"
+#include "test/LocalReq.h"
+#include "test/LuxirTest.h"
+#include "test/TestUtils.h"
+
+using namespace luxir;
+using namespace luxir::test;
+
+class InstantQueryTest : public LuxirTest {
+protected:
+  CollectionHelper helper{"main"};
+  CollectionHelper* searched = &helper;
+
+  void SetUp() override { index(helper); }
+
+  static void index(CollectionHelper& to) {
+    to.indexAll({
+        flatdoc("id", "1", "title_un", "blade runner", "body_un", "a replicant story with wifi", "views_i", 1000),
+        flatdoc("id", "2", "title_un", "the running man", "body_un", "arnold runs fast", "views_i", 10),
+        flatdoc("id", "3", "title_un", "bladed weapons", "body_un", "the story of a blade", "views_i", -5)},
+        UpdateMessage::COMMIT);
+  }
+
+  // The list for one query in the form of a request. Unless that says how it relaxes, the
+  // list always goes on to every correction, and no word may be missing.
+  LocalReqHandle run(std::string_view json, std::string_view q = {}) {
+    auto req = localReq(searched->getSearchEngine());
+    auto& top = req->collection("main").topDocs("q").fields({"id"}).getScores().limit(-1);
+    std::string error;
+    EXPECT_TRUE(api::read_json(top.rawQuery(), json, top.mr(), &error)) << json << ": " << error;
+    if (auto* query = std::get_if<api::InstantQuery>(&top.rawQuery().kind)) {
+      if (q.data()) query->q = q;
+      if (!query->relax) {
+        auto& relax = query->relax.emplace();
+        relax.below = 1000;
+        relax.missing = 0;
+      }
+    }
+    req->execute();
+    return req;
+  }
+
+  LocalReqHandle type(std::string_view q, std::string_view settings = "") {
+    return run(std::format(R"({{"instant_query":{{"fields":["title_un","body_un"]{}}}}})", settings), q);
+  }
+
+  std::map<std::string, float> scores(LocalReqHandle req) {
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    std::map<std::string, float> out;
+    if (!req->ok()) return out;
+    const auto* list = req->docList();
+    for (size_t i = 0; const auto& doc : req->getDocs()) {
+      out[std::get<std::string>(*find(doc, "id"))] = std::get<api::ColFloat>(list->columns.at("_score_").kind).v[i++];
+    }
+    return out;
+  }
+
+  std::string ids(std::string_view q, std::string_view settings = "") {
+    std::string out;
+    for (const auto& [id, score] : scores(type(q, settings))) out += id;
+    return out;
+  }
+};
+
+TEST_F(InstantQueryTest, everyWordIsNeeded) {
+  EXPECT_EQ("13", ids("blade story"));
+  EXPECT_EQ("1", ids("blade wifi"));
+  EXPECT_EQ("13", ids("blade wifi", R"(,"operator":"or")"));
+  EXPECT_EQ("1", ids("blaed runer"));
+  EXPECT_EQ("", ids("blaed runer", R"(,"typos":[6])"));
+  EXPECT_EQ("2", ids("man -blaed"));
+  EXPECT_EQ("2", ids("run* views_i:10", R"(,"qualifiers":["views_i"])"));
+  EXPECT_EQ("1", ids("by:runner", R"(,"qualifiers":{"by":{"fields":["title_un"]}})"));
+  EXPECT_EQ("", ids("by:story", R"(,"qualifiers":{"by":{"fields":["title_un"]}})"));
+  EXPECT_EQ("1", ids("title_un:runner", R"(,"qualifiers":["title_*"])"));
+  EXPECT_EQ("", ids("title_un:runner"));
+
+  // Without typos no word is replaced, also not one that no document has.
+  EXPECT_EQ("", ids("blaed", R"(,"typos":false)"));
+  EXPECT_EQ("", ids("replicnat", R"(,"typos":false)"));
+  EXPECT_EQ("1", ids("replicnat"));
+  EXPECT_EQ("1", ids("wi-fi", R"(,"typos":false)"));
+}
+
+// With few results the list goes on, first with any correction and without one of the
+// words, then without two.
+TEST_F(InstantQueryTest, fewResultsGoOn) {
+  helper.indexAll({flatdoc("id", "4", "title_un", "wifi story")}, UpdateMessage::COMMIT);
+  auto list = [&](std::string_view q, std::string_view relax) {
+    std::string out;
+    auto req = type(q, std::format(R"(,"relax":{},"qualifiers":{{"by":{{"fields":["title_un","body_un"]}}}})", relax));
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    for (const auto& doc : req->getDocs()) out += std::get<std::string>(*find(doc, "id"));
+    return out;
+  };
+  struct Case { std::string_view q, first, corrected, oneLess, twoLess; };
+  for (const auto& [q, first, corrected, oneLess, twoLess] : std::initializer_list<Case>{
+           {"blade replicant wifi", "1", "1", "1", "134"}, {"blade story wifi", "1", "1", "134", "134"},
+           {"bladed", "3", "31", "31", "31"}, {"blade", "13", "13", "13", "13"}, {"nosuch blade", "", "", "13", "13"},
+           // What has a sign or a name, quotes, parentheses or a pipe stays, and one word.
+           {"+blade story wifi", "1", "1", "13", "13"}, {"by:blade story wifi", "1", "1", "13", "13"},
+           {"+blade +wifi", "1", "1", "1", "1"}, {"by:blade by:wifi", "1", "1", "1", "1"}, {"(blade wifi)", "1", "1", "1", "1"},
+           {"\"blade runner\" wifi", "1", "1", "1", "1"}, {"weapons | man blade wifi", "", "", "3", "3"},
+           {"blade wifi -runner", "", "", "34", "34"}}) {
+    auto sorted = [](std::string ids) { std::ranges::sort(ids); return ids; };
+    auto expect = [&](std::string_view ids, std::string_view relax) {
+      EXPECT_EQ(sorted(std::string(ids)), sorted(list(q, relax))) << q << " " << relax;
+    };
+    expect(first, "false");
+    expect(first, R"({"below":0,"missing":1})");
+    expect(corrected, R"({"missing":0})");
+    expect(oneLess, R"({"missing":1})");
+    for (auto relax : {"true", "{}", R"({"below":20,"missing":2})"}) expect(twoLess, relax);
+    expect(first.empty() ? oneLess : first, R"({"below":1})");
+    EXPECT_TRUE(list(q, "true").starts_with(first)) << q;
+  }
+}
+
+// Only one query of a list can say that it has too few results.
+TEST_F(InstantQueryTest, whereItCanRelax) {
+  auto box = [](std::string_view q, std::string_view relax) {
+    return std::format(R"({{"instant_query":{{"q":"{}","fields":["title_un","body_un"]{}{}}}}})", q, relax.empty() ? "" : R"(,"relax":)", relax);
+  };
+  // The ids of a list, or its error.
+  auto list = [&](const std::string& body) {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(std::format(R"({{{},"fields":["id"]}})", body), req->rawRequest(), req->mr);
+    req->collection("main").execute(false);
+    if (!req->ok()) return std::string(req->errorMsg());
+    std::string out;
+    for (const auto& doc : req->getDocs()) out += std::get<std::string>(*find(doc, "id"));
+    std::ranges::sort(out);
+    return out;
+  };
+  auto refused = [&](const std::string& body, std::string_view why) {
+    auto error = list(body);
+    EXPECT_TRUE(error.contains(std::format("instant_query 'relax' cannot be on here: {}", why))) << body << ": " << error;
+  };
+  for (std::string_view around : {R"("query":{})", R"("query":{{"boolean":{{"required":[{}],"filter":["*:*"]}}}})"}) {
+    auto typed = box("blade wifi", "");
+    EXPECT_EQ("13", list(std::vformat(around, std::make_format_args(typed)))) << around;
+  }
+  for (std::string_view around : {R"("filter":[{}])", R"("query":{{"boolean":{{"optional":[{}]}}}})", R"("query":{{"boolean":{{"filter":[{}]}}}})",
+                                  R"("query":{{"boolean":{{"required":["*:*"],"prohibited":[{}]}}}})"}) {
+    auto with = [&](std::string box) { return std::vformat(around, std::make_format_args(box)); };
+    bool excludes = around.contains("prohibited");
+    EXPECT_EQ(excludes ? "23" : "1", list(with(box("blade wifi", "")))) << around;  // all words
+    EXPECT_EQ(excludes ? "2" : "13", list(with(box("bladed", "")))) << around;      // any correction
+    EXPECT_EQ(excludes ? "12" : "3", list(with(box("bladed", "false")))) << around;
+    for (auto q : {"blade wifi", "", "blade"}) {
+      for (auto relax : {"true", R"({"below":5})", R"({"missing":0})"}) refused(with(box(q, relax)), "steps need a path");
+    }
+  }
+  auto two = [&](std::string first, std::string second) {
+    return std::format(R"("query":{{"boolean":{{"required":[{},{}]}}}})", first, second);
+  };
+  EXPECT_EQ("1", list(two(box("blade wifi", ""), box("blade", ""))));
+  EXPECT_EQ("13", list(two(box("blade wifi", ""), box("blade", "false"))));
+  EXPECT_EQ("13", list(two(box("blade", "false"), box("blade wifi", "true"))));
+  EXPECT_EQ("1", list(two(box("blade wifi", "false"), box("blade", "false"))));
+  for (auto q : {"blade", "\\\"blade\\\"", ""}) {
+    for (auto relax : {"", "true"}) refused(two(box("blade wifi", "true"), box(q, relax)), "the list requires more than one query");
+    refused(two(box(q, ""), box("blade wifi", "true")), "the list requires more than one query");
+  }
+}
+
+// What simple_query finds does not depend on how much there is.
+TEST_F(InstantQueryTest, simpleQueryHasNoSteps) {
+  EXPECT_EQ(2u, scores(run(R"({"simple_query":{"q":"bladed","fields":["title_un","body_un"],"operator":"and","typos":true}})")).size());
+  auto req = run(R"({"simple_query":{"q":"blade wifi","fields":["title_un","body_un"],"operator":"and","typos":true}})");
+  EXPECT_EQ(1, req->docList()->row_count);
+  auto& root = static_cast<RootOp::Calc*>(req->rootCalc.get())->getOp();
+  EXPECT_EQ(0, static_cast<TopDocsReq&>(*root.subOps.at("q")).step->takers);
+}
+
+TEST_F(InstantQueryTest, nothingTypedFindsEverything) {
+  for (auto q : {"", "  ", "&", "\"", "\"&", "()", "-", "+ | -", "\\"}) EXPECT_EQ("123", ids(q)) << q;
+  EXPECT_EQ("1", ids("& runner"));
+  EXPECT_EQ("2", ids("(-blade)"));
+}
+
+TEST_F(InstantQueryTest, minusOfAWord) {
+  helper.indexAll({flatdoc("id", "4", "title_un", "brass fitting 10an", "sku_s", "-10an")}, UpdateMessage::COMMIT);
+  EXPECT_EQ("4", ids("-10an fitting"));
+  EXPECT_EQ("4", ids("fitting -10an"));
+  EXPECT_EQ("4", ids("fitting (-10an)"));
+  EXPECT_EQ("13", ids(" -blade"));
+  // Elsewhere it is a sign, and always before something that only a syntax has.
+  EXPECT_EQ("2", ids("man -blade"));
+  EXPECT_EQ("234", ids("-\"blade runner\""));
+  EXPECT_EQ("234", ids("-title_un:blade", R"(,"qualifiers":["title_un"])"));
+  EXPECT_EQ("", ids("-nosuch:blade"));  // no name, so a word
+  EXPECT_EQ("1234", ids("-nosuch:(blade)"));  // without documents that have both
+  EXPECT_EQ("124", ids("-weap*"));
+  // It belongs to the value of a string.
+  EXPECT_EQ("4", scores(run(R"({"instant_query":{"fields":["sku_s"]}})", "-10an")).begin()->first);
+  EXPECT_TRUE(scores(run(R"({"instant_query":{"fields":["sku_s"]}})", "10an")).empty());
+}
+
+TEST_F(InstantQueryTest, pointInsideAWord) {
+  helper.indexAll({
+      flatdoc("id", "4", "title_un", "c. e. brock"), flatdoc("id", "5", "title_un", "c.e. brock"),
+      flatdoc("id", "6", "title_un", "ce brock"), flatdoc("id", "7", "title_un", "c brock"),
+      flatdoc("id", "8", "title_un", "f.b.i. agent"), flatdoc("id", "9", "title_un", "fbi agent")},
+      UpdateMessage::COMMIT);
+  for (auto typos : {"", R"(,"typos":false)"}) {
+    for (auto q : {"c.e. brock", "c.e brock", "c-e brock"}) EXPECT_EQ("456", ids(q, typos)) << q;
+  }
+  EXPECT_EQ("89", ids("f.b.i agent"));
+  EXPECT_EQ("8", ids("f.b.i agent", R"(,"typos":false)"));
+  // A document counts as much as if only the other one were typed.
+  EXPECT_EQ(scores(type("ce"))["6"], scores(type("c.e"))["6"]);
+  EXPECT_EQ(scores(type("c-e"))["4"], scores(type("c.e"))["4"]);
+
+  // One word over a point is replaced and corrected as any other.
+  helper.indexAll({flatdoc("id", "a", "title_un", "amazon.com"), flatdoc("id", "b", "title_un", "amazin things"),
+                   flatdoc("id", "c", "title_un", "com port")}, UpdateMessage::COMMIT);
+  float exact = scores(type("amazon.com"))["a"];
+  for (auto q : {"amazom.com", "amazin.com"}) {
+    EXPECT_EQ("a", ids(q)) << q;
+    EXPECT_EQ(exact, scores(type(q))["a"]) << q;
+  }
+}
+
+// A point is an apostrophe to an index that has them the other way round, and
+// that one is not read as a hyphen.
+TEST_F(InstantQueryTest, pointIsTheBetterOfTwoReadings) {
+  static constexpr std::string_view WORDS[] = {"c", "e", "ce", "d", "amazon", "amazin", "amazom", "com", "con", "brock", "block"};
+  std::mt19937_64 rng(31);
+  auto word = [&] { return std::string(WORDS[rng() % std::size(WORDS)]); };
+  auto with = [](std::string text, char point, char apostrophe) {
+    for (char& c : text) c = c == '.' ? point : c == '\'' ? apostrophe : c;
+    return text;
+  };
+  std::vector<Doc> docs;
+  for (int i = 0; i < 90; i++) {  // which one list can hold
+    std::string title, body;
+    for (auto* text : {&title, &body}) {
+      for (size_t n = 1 + rng() % 5; n > 0; n--) *text += word() + std::array{"", " ", " ", ".", ".", "-", "'"}[rng() % 7];
+    }
+    // Where only spaces divide, nothing has a hyphen, or the second reading would find it.
+    std::string whole = rng() % 2 ? title : body;
+    std::ranges::replace(whole, '-', '.');
+    docs.push_back(flatdoc("id", std::format("r{}", i), "a_un", title, "b_un", body, "w_wl", whole,
+                           "c_un", with(title, '\'', '.'), "d_un", with(body, '\'', '.'), "x_wl", with(whole, '\'', '.')));
+  }
+  helper.indexAll(docs, UpdateMessage::COMMIT);
+  size_t bothReadings = 0;
+  for (int round = 0; round < 1000; round++) {
+    std::string q = word() + "." + word();
+    if (rng() % 4 == 0) q += "." + word();
+    if (rng() % 3 == 0) q += "-" + word();
+    if (rng() % 3 > 0) q += " " + word();
+    if (rng() % 3 == 0) q = word() + " " + q;
+    std::string settings = std::array{"", R"(,"typos":[3,5])", R"(,"typos":false)"}[rng() % 3];
+    if (rng() % 3 == 0) settings += R"(,"operator":"or")";
+    if (rng() % 2 == 0) settings += R"(,"tie":0.4)";
+    auto of = [&](std::string_view fields, const std::string& text) {
+      return scores(run(std::format(R"({{"instant_query":{{"fields":[{}]{}}}}})", fields, settings), text));
+    };
+    bool wholes = rng() % 2 == 0;
+    std::string_view fields = wholes ? R"("a_un","b_un","w_wl")" : R"("a_un","b_un")";
+    auto expected = of(wholes ? R"("c_un","d_un","x_wl")" : R"("c_un","d_un")", with(q, '\'', '\''));
+    for (const auto& [id, score] : of(fields, with(q, '-', '\''))) {
+      auto [at, only] = expected.try_emplace(id, score);
+      bothReadings += !only;
+      at->second = std::max(at->second, score);
+    }
+    auto actual = of(fields, q);
+    for (const auto& [id, score] : actual) EXPECT_EQ(expected[id], score) << id << ": " << q << settings;
+    ASSERT_EQ(expected.size(), actual.size()) << q << settings;
+    ASSERT_FALSE(HasFailure());
+  }
+  EXPECT_GT(bothReadings, 1000u);
+}
+
+// Where all of it is a word somewhere, each part is as typed, so another word for
+// one of them costs. Over a point it says nothing about any part.
+TEST_F(InstantQueryTest, partOfAWordThatExists) {
+  auto score = [&](std::string whole, std::string_view q) {
+    helper.indexAll({flatdoc("id", "4", "title_un", "kilo lima zebra"), flatdoc("id", "5", "tag_wl", whole)}, UpdateMessage::COMMIT);
+    return scores(run(R"({"instant_query":{"fields":["title_un","tag_wl"]}})", q))["4"];
+  };
+  float nowhere = score("x", "kilo-lima-zebro");
+  float costly = score("kilo-lima-zebro", "kilo-lima-zebro");
+  EXPECT_LT(0, costly);
+  EXPECT_LT(costly, nowhere);
+  for (auto q : {"kilo.lima-zebro", "kilo-lima.zebro", "kilo.lima.zebro"}) {
+    EXPECT_EQ(nowhere, score("x", q)) << q;
+    EXPECT_EQ(nowhere, score(q, q)) << q;
+  }
+}
+
+TEST_F(InstantQueryTest, openQuoteIsAPhraseToTheEnd) {
+  EXPECT_EQ("1", ids("\"blade runner"));
+  EXPECT_EQ("", ids("\"runner blade"));
+  EXPECT_EQ("", ids("\"blaed runner"));
+  EXPECT_EQ("1", ids("story title_un:\"blade runner", R"(,"qualifiers":["title_un"])"));
+  EXPECT_EQ("23", ids("-\"blade runner"));
+  EXPECT_EQ("3", ids("(weapons \"the story of) a"));
+  EXPECT_EQ("1", ids("runner\" blade"));  // as in simple_query no quote can open there
+}
+
+TEST_F(InstantQueryTest, orderOfTheFieldsIsTheirWeight) {
+  helper.indexAll({flatdoc("id", "4", "title_un", "blade", "tag_s", "k"), flatdoc("id", "5", "body_un", "blade", "tag_s", "j"),
+                   flatdoc("id", "6", "title_un", "k", "body_un", "j", "tag_s", "blade")}, UpdateMessage::COMMIT);
+  for (auto q : {"blade", "\"blade\"", "blad*"}) {
+    auto of = [&](std::string_view fields) {
+      return scores(run(std::format(R"({{"instant_query":{{"fields":[{}],"tie":1}}}})", fields), q));
+    };
+    auto named = [&](std::string_view fields) {
+      return scores(type(std::format("by:{}", q), std::format(R"(,"tie":1,"qualifiers":{{"by":{{"fields":[{}]}}}})", fields)));
+    };
+    auto both = [&](std::string_view fields) {
+      auto out = of(fields);
+      EXPECT_EQ(out, named(fields)) << q << fields;
+      return out;
+    };
+    auto ordered = both(R"("body_un","title_un","tag_s")");
+    EXPECT_EQ(5u, ordered.size());
+    EXPECT_EQ(both(R"("body_un^1","title_un^0.33333334","tag_s^0.2")"), ordered);
+    EXPECT_EQ(both(R"("body_un","body_un","title_un","body_un","tag_s")"), ordered);
+    auto written = both(R"("body_un^1","title_un^1","tag_s^3")");
+    EXPECT_EQ(written, both(R"("body_un","title_un","tag_s^3")"));
+    for (auto id : {"4", "6"}) EXPECT_LT(ordered[id], written[id]) << q;
+  }
+}
+
+// Explain says which weights were used, also where the request has none.
+TEST_F(InstantQueryTest, explainShowsTheWeights) {
+  auto notes = [&](std::string_view q) {
+    auto req = localReq(helper.getSearchEngine());
+    auto& top = req->collection("main").topDocs("q");
+    EXPECT_TRUE(api::read_json(top.rawQuery(), R"({"instant_query":{"fields":["title_un","body_un"]}})", top.mr()));
+    std::get<api::InstantQuery>(top.rawQuery().kind).q = q;
+    return helper.getSearchEngine().explain(req->rawRequest(), {});
+  };
+  EXPECT_TRUE(std::ranges::contains(notes("\"blade runner\""), std::string("instant_query fields: title_un^1, body_un^0.33333334")));
+  EXPECT_TRUE(std::ranges::contains(notes("blade wi-fi"), std::string("instant_query typos: blade wi-fi in title_un^1, body_un^0.33333334")));
+}
+
+// The best field and a share of the others, for whatever is typed.
+TEST_F(InstantQueryTest, tieOverTheFields) {
+  for (float tie : {0.0f, 0.3f, 1.0f}) {
+    for (std::string_view word : {"blade", "\"a blade\"", "stor*", "wifi~1"}) {
+      auto expected = scores(run(std::format(
+          R"x({{"expr":{{"q":"dis_max(queries=[boost(title_un:{0}, boost=2), body_un:{0}], tie={1})","vars":{{}}}}}})x",
+          word.starts_with('"') ? "\\\"a blade\\\"" : word, tie)));
+      auto actual = scores(run(std::format(R"({{"instant_query":{{"fields":["title_un^2","body_un"],"tie":{}}}}})", tie), word));
+      ASSERT_EQ(expected.size(), actual.size()) << word;
+      EXPECT_FALSE(actual.empty()) << word;
+      for (const auto& [id, score] : expected) EXPECT_FLOAT_EQ(score, actual[id]) << word << " " << tie << " " << id;
+    }
+  }
+}
+
+// The list stays as it is until the value of a name follows.
+TEST_F(InstantQueryTest, nameWithoutAValueYet) {
+  static constexpr std::string_view NAMES = R"(,"qualifiers":{"title_un":{},"by":{"fields":["title_un"]},"n":{"fields":["views_i"],"filter":true}})";
+  for (auto name : {"title_un:", "by:", "By:", "n:", "n: ", "+by:", "-by:", "by:\"", "by:(", "| by:"}) {
+    EXPECT_EQ("13", ids(std::format("story {}", name), NAMES)) << name;
+    EXPECT_EQ("123", ids(name, NAMES)) << name;
+  }
+  EXPECT_EQ("", ids("by: story", NAMES));  // not the last
+  EXPECT_EQ("13", ids("story blade:", NAMES));  // no name, so a word
+  EXPECT_EQ("", ids("story nosuch:", NAMES));
+  EXPECT_EQ("", ids("story by:"));
+}
+
+TEST_F(InstantQueryTest, popularityOrdersWhatNothingScores) {
+  helper.indexAll({flatdoc("id", "4", "title_un", "x", "tag_s", "k", "views_i", 1000),
+                   flatdoc("id", "5", "title_un", "y", "tag_s", "k", "views_i", 10)}, UpdateMessage::COMMIT);
+  double some = 1 + 2 * std::log1p(10) / std::log1p(1000);
+  for (auto q : {"tag_s:k", "(tag_s:k)", "tag_s:k | tag_s:j", "tag_s:k -blade", "-blade* -running", "(-blade -running)"}) {
+    static constexpr std::string_view NAMES = R"(,"qualifiers":{"tag_s":{"filter":true}})";
+    auto plain = scores(type(q, NAMES));
+    EXPECT_EQ(2u, plain.size()) << q;
+    for (const auto& [id, score] : plain) EXPECT_EQ(1.0f, score) << q;
+    auto popular = scores(type(q, std::format(R"({},"popularity":{{"field":"views_i","reference":1000}})", NAMES)));
+    EXPECT_FLOAT_EQ(3.0f, popular["4"]) << q;
+    EXPECT_FLOAT_EQ((float)some, popular["5"]) << q;
+  }
+}
+
+TEST_F(InstantQueryTest, popularity) {
+  auto text = scores(type("story"));
+  auto expect = [&](std::string_view field, double strength, std::map<std::string, double> values) {
+    auto actual = scores(type("story", std::format(
+        R"(,"popularity":{{"field":"{}","reference":1000,"strength":{}}})", field, strength)));
+    ASSERT_EQ(values.size(), actual.size());
+    for (auto [id, value] : values) {
+      EXPECT_FLOAT_EQ((float)(text[id] * (1 + strength * std::log1p(value) / std::log1p(1000))), actual[id]) << field << id;
+    }
+  };
+  expect("views_i", 2, {{"1", 1000}, {"3", 0}});
+  expect("views_i", 0, {{"1", 0}, {"3", 0}});
+  helper.indexAll({flatdoc("id", "4", "title_un", "story", "sales_is", std::vector<int64_t>{3, 70}, "size_f", 1.5f)},
+                  UpdateMessage::COMMIT);
+  text = scores(type("story"));
+  expect("sales_is", 0.5, {{"1", 0}, {"3", 0}, {"4", 70}});
+  expect("size_f", 1, {{"1", 0}, {"3", 0}, {"4", 1.5}});
+
+  // Unset it is 2, and it orders what nothing was typed for.
+  auto all = scores(type("", R"(,"popularity":{"field":"views_i","reference":1000})"));
+  EXPECT_FLOAT_EQ(3.0f, all["1"]);
+  EXPECT_FLOAT_EQ(1.0f, all["4"]);
+}
+
+TEST_F(InstantQueryTest, wrongSettingsAreRefused) {
+  for (auto [settings, error] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+      {R"("typos":true)", "instant_query requires a non-empty 'fields' list"},
+      {R"("fields":["views_i"])", "views_i"},
+      {R"("fields":["title_*"])", "title_*"},
+      {R"("fields":["title_un^0"])", "instant_query: weight of field 'title_un' must be finite and > 0"},
+      {R"("fields":["title_un"],"tie":1.5)", "instant_query 'tie' must be finite and in [0, 1] (got 1.5)"},
+      {R"("fields":["title_un"],"typos":[4,8,15])", "instant_query 'typos' takes one or two lengths"},
+      {R"("fields":["title_un"],"relax":{"below":-1})", "instant_query: relax.below must not be negative (got -1)"},
+      {R"("fields":["title_un"],"relax":{"missing":3})", "instant_query: relax.missing must be between 0 and 2 (got 3)"},
+      {R"("fields":["title_un"],"relax":{"off":true,"missing":1})", "instant_query 'relax' takes 'off' or what it does, not both"},
+      {R"("fields":["title_un"],"analyzer":"nosuch")", "nosuch"},
+      {R"("fields":["title_un"],"qualifiers":{"a b":{"fields":["tag_s"],"filter":true}})", "instant_query qualifier 'a b'"},
+      {R"("fields":["title_un"],"popularity":[{"field":"views_i","reference":5},{"field":"views_i","reference":5}])",
+       "instant_query takes only one 'popularity' for now"},
+      {R"("fields":["title_un"],"popularity":{"reference":5})", "popularity requires a 'field'"},
+      {R"("fields":["title_un"],"popularity":{"field":"views_i"})", "popularity requires a finite 'reference' > 0"},
+      {R"("fields":["title_un"],"popularity":{"field":"views_i","reference":-1})", "popularity requires a finite 'reference' > 0"},
+      {R"("fields":["title_un"],"popularity":{"field":"views_i","reference":9,"strength":-1})", "'strength' must be finite and >= 0"},
+      {R"("fields":["title_un"],"popularity":{"field":"tag_s","reference":9})", "field 'tag_s' must be numeric and have a column"},
+      {R"("fields":["title_un"],"popularity":{"field":"nosuch","reference":9})", "nosuch"},
+      {R"("fields":["title_un"],"popularity":{"field":"a\")) + ln(views_i","reference":9})", "a\")) + ln(views_i"}}) {
+    auto req = run(std::format(R"({{"instant_query":{{"q":"x",{}}}}})", settings));
+    EXPECT_FALSE(req->ok()) << settings;
+    EXPECT_NE(std::string::npos, req->errorMsg().find(error)) << settings << ": " << req->errorMsg();
+  }
+  for (auto unknown : {R"("min_match":1)", R"("caret":3)", R"("prefix":"none")", R"("fill_below":3)"}) {
+    api::Query query;
+    std::pmr::monotonic_buffer_resource arena;
+    EXPECT_FALSE(api::read_json(query, std::format(R"({{"instant_query":{{{}}}}})", unknown), arena)) << unknown;
+  }
+}
+
+TEST_F(InstantQueryTest, anyBytesAreAQuery) {
+  static constexpr std::string_view PIECES[] = {
+      "blade", "story", "wi-fi", "&", "1000", "-3", "\xff", "caf\xc3\xa9", "title_un:", "views_i:", "nosuch:", "by:", "\"", "\"",
+      "\"a b\"~2", "(", ")", "|", "+", "-", "*", "~", "~9", "\\", ":", "^2", " ", " ", "\t"};
+  static constexpr std::string_view SETTINGS[] = {
+      "", R"(,"typos":false,"tie":0.5,"qualifiers":["*"])", R"(,"operator":"or","typos":[3,5],"qualifiers":{"*":{"filter":true}})",
+      R"(,"qualifiers":{"by":{"fields":["title_un","body_un^2"]},"views_i":{"fields":["views_i"],"filter":true}},"popularity":{"field":"views_i","reference":9})"};
+  // A server with a limit too, which only what is expanded can exceed.
+  LuxirConfig config;
+  config.search.multiterm_max_terms_examined = 12;
+  LuxirNode node(config);
+  CollectionHelper limited(node);
+  index(limited);
+  std::mt19937_64 rng(9);
+  size_t refused = 0;
+  uint64_t uncorrected = uncorrectedWords;
+  for (int round = 0; round < 2000; round++) {
+    searched = round % 2 ? &limited : &helper;
+    std::string q;
+    for (size_t n = rng() % 14; n > 0; n--) q += rng() % 8 ? std::string(PIECES[rng() % std::size(PIECES)]) : std::string(1, (char)rng());
+    auto req = type(q, SETTINGS[rng() % std::size(SETTINGS)]);
+    if (searched == &limited && !req->ok()) {
+      ASSERT_EQ("too_many_terms_examined", req->errorCode());
+      ASSERT_TRUE(q.contains('*') || q.contains('~')) << testing::PrintToString(q);
+      refused++;
+    } else {
+      ASSERT_TRUE(req->ok()) << testing::PrintToString(q) << ": " << req->errorMsg();
+    }
+    ASSERT_TRUE(req->respWarnings().empty()) << testing::PrintToString(q) << ": " << req->respWarnings()[0].message;
+  }
+  EXPECT_GT(refused, 10u);
+  EXPECT_GT(uncorrectedWords, uncorrected + 100);
+}
+
+// A word that is given up counts once in a search, in whichever step that is and whatever
+// else asks for its corrections. Each query of a box has its own words.
+TEST_F(InstantQueryTest, givesUpAWordOnce) {
+  LuxirConfig config;
+  config.search.multiterm_max_terms_examined = 2;
+  LuxirNode node(config);
+  CollectionHelper limited(node);
+  index(limited);
+  for (auto [q, words] : std::initializer_list<std::pair<std::string_view, uint64_t>>{
+           {"replicnat runner", 2}, {"(replicnat) story runner", 3}, {"replicnat | weapons story runner", 4}, {"story (blade) runner", 3}}) {
+    for (std::string_view settings : {"", R"("sort":"views_i desc",)", R"("collapse":"views_i",)", R"("min_score":0.01,)"}) {
+      auto req = localReq(limited.getSearchEngine());
+      parseQueryRequest(std::format(R"({{"query":{{"instant_query":{{"q":"{}","fields":["title_un","body_un"]}}}},{}"count_limit":-1}})", q, settings),
+                        req->rawRequest(), req->mr);
+      uint64_t before = uncorrectedWords;
+      req->collection("main").execute();
+      ASSERT_TRUE(req->ok()) << req->errorMsg();
+      EXPECT_EQ(words, uncorrectedWords - before) << q << " " << settings;
+      EXPECT_TRUE(req->docList()->found_complete.has_value()) << q;  // it came to the steps with less words
+    }
+  }
+}
+
+// Whatever finds out while it is planned that it cannot do all that was asked:
+// simple_query reports it, instant_query does not.
+TEST_F(InstantQueryTest, planningAddsNoWarning) {
+  LuxirConfig config;
+  config.search.multiterm_max_terms_examined = 2;
+  LuxirNode node(config);
+  CollectionHelper limited(node);
+  index(limited);
+  std::string longer(300, 'x');
+  helper.indexAll({flatdoc("id", "4", "tag_s", longer)}, UpdateMessage::COMMIT);
+  for (auto [collection, q, code] : std::initializer_list<std::tuple<CollectionHelper*, std::string, std::string_view>>{
+      {&limited, "replicnat", "typo_tolerance_limited"}, {&helper, longer + "~", "fitted_terms"}}) {
+    searched = collection;
+    for (std::string_view around : {"{}", R"({{"boolean":{{"required":[{}],"filter":[{{"exists":{{"field":"id"}}}}]}}}})"}) {
+      auto warnings = [&](std::string_view query) {
+        auto req = run(std::vformat(around, std::make_format_args(query)));
+        EXPECT_TRUE(req->ok()) << req->errorMsg();
+        std::vector<std::string> codes;
+        for (const auto& w : req->respWarnings()) codes.emplace_back(w.code);
+        return codes;
+      };
+      EXPECT_EQ(std::vector{std::string(code)},
+                warnings(std::format(R"({{"simple_query":{{"q":"{}","fields":["body_un","tag_s"],"typos":true}}}})", q)));
+      EXPECT_TRUE(warnings(std::format(R"({{"instant_query":{{"q":"{}","fields":["body_un","tag_s"]}}}})", q)).empty()) << code;
+    }
+  }
+
+  searched = &limited;
+  uint64_t before = uncorrectedWords;
+  std::string_view word = R"("q":"replicnat","fields":["body_un"])";
+  EXPECT_TRUE(run(std::format(R"({{"instant_query":{{{}}}}})", word))->ok());
+  EXPECT_EQ(before + 1, uncorrectedWords);
+  // The same words of both in one search: each does as it would alone.
+  for (auto both : {R"({{"boolean":{{"required":[{{"instant_query":{{{0}}}}},{{"simple_query":{{{0},"typos":true}}}}]}}}})",
+                    R"({{"boolean":{{"required":[{{"simple_query":{{{0},"typos":true}}}},{{"instant_query":{{{0}}}}}]}}}})"}) {
+    EXPECT_EQ(1u, run(std::vformat(both, std::make_format_args(word)))->respWarnings().size()) << both;
+  }
+}

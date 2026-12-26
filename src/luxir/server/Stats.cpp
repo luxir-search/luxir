@@ -658,6 +658,7 @@ void gatherStats(LuxirNode& node, const api::StatsRequest& request,
   }
   response.multiterm_expansion_refills =
       multitermExpansionRefills.load(std::memory_order_relaxed);
+  response.uncorrected_words = uncorrectedWords.load(std::memory_order_relaxed);
 
   if (!nodeScope || request.collections || files) {
     std::vector<LuxirNode::CollectionEntry> entries;

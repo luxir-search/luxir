@@ -37,6 +37,9 @@ struct ParseContext;
 struct RowReduction;
 struct ValueResult;
 struct ResolvedFieldHandle;
+struct SimpleQueryNode;
+struct SimpleQueryOptions;
+class TypoSteps;
 
 
 // The search REQUEST proto tree is a NON-OWNING concrete view (luxir::api::*) over the
@@ -49,6 +52,7 @@ class ProtobufQueryParser {
   ParseContext& context;
   MemPool& pool;      // = context.pool (the parsed query tree's storage)
   Schema& schema;     // = context.schema
+  TypoSteps* relaxing = nullptr;  // where the typed words of an instant_query go
 
   Query* parseMatch(const luxir::api::Match& matchQuery, const ResolvedFieldHandle& target);
   Query* parseAnyOf(const luxir::api::AnyOfQuery& anyOfQuery, const ResolvedFieldHandle& target);
@@ -74,14 +78,23 @@ class ProtobufQueryParser {
   Query* parseGeoPolygon(const luxir::api::GeoPolygonQuery& geoPolygonQuery, const ResolvedFieldHandle& target);
   Query* parseFuzzy(const luxir::api::FuzzyQuery& fuzzyQuery, const ResolvedFieldHandle& target);
   Query* parseKnn(const luxir::api::KnnQuery& knnQuery, const ResolvedFieldHandle& target);
-  std::span<Query*> parseQueryList(std::span<const luxir::api::Query> queries, StepSlot steps = {});
-  Query* parseBoolean(const luxir::api::BooleanQuery& booleanQuery, StepSlot steps);
-  Query* parseSimpleQuery(const luxir::api::SimpleQuery& sq, const luxir::api::Query& node);
+  template <class Clause> std::span<Query*> parseQueryList(std::span<const Clause> queries, StepSlot steps = {});
+  // Clauses is an api::BooleanQuery or the same lists of simple_query nodes.
+  template <class Clauses> Query* parseBoolean(const Clauses& booleanQuery, StepSlot steps);
+  // Request is a SimpleQuery or an InstantQuery.
+  template <class Request> SimpleQueryOptions typedOptions(const Request& request, std::string_view query);
+  Query* parseSimpleQuery(const luxir::api::SimpleQuery& sq);
+  Query* parseInstantQuery(const luxir::api::InstantQuery& iq, StepSlot steps);
+  Query* parseTyped(std::string_view q, const SimpleQueryOptions& options);
+  Query* parse(const SimpleQueryNode& node, StepSlot = {});
   Query* parseExpr(const luxir::api::ExprQuery& exprQuery, const luxir::api::Query& node, StepSlot steps);
   Query* parseConstantScore(const luxir::api::ConstantScoreQuery& constantScoreQuery, StepSlot steps);
   Query* parseToParent(const luxir::api::ToParentQuery& query);
   Query* parseBoost(const luxir::api::BoostQuery& boostQuery, StepSlot steps);
   Query* parseRescore(const luxir::api::RescoreQuery& rescoreQuery, StepSlot steps);
+  ValueProgram* parseScore(std::string_view expr, decltype(luxir::api::RescoreQuery::vars) vars);
+  Query* rescored(Query* child, ValueProgram* program);
+  ValueProgram* parsePopularity(const luxir::api::Popularity& popularity);
   Query* parseMultiMatch(const luxir::api::MultiMatchQuery& query);
   Query* parseDisMax(const luxir::api::DisMaxQuery& query);
   Query* parseSparse(const luxir::api::SparseQuery& query, const ResolvedFieldHandle& target);

@@ -959,6 +959,54 @@ TEST(JsonDialect, UnknownKeyIsNamed) {
 
 }  // namespace
 
+TEST(JsonDialect, TyposForms) {
+  std::pmr::monotonic_buffer_resource mr;
+  auto query = [](std::string_view typos) { return std::format(R"({{"simple_query":{{"typos":{}}}}})", typos); };
+  for (auto [typos, written] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+           {"true", "true"}, {"false", "false"}, {"[4,8]", "[4,8]"}, {R"("4, 8")", "[4,8]"}, {R"("4")", "[4]"},
+           {"[4,8,15]", "[4,8,15]"}, {"{}", "true"}, {R"({"off":true})", "false"}, {R"({"lengths":[4,8]})", "[4,8]"},
+           {R"( { "off" : false , "lengths" : [ 4 ] } )", "[4]"}}) {
+    P::Query q;
+    std::string out;
+    ASSERT_TRUE(P::read_json(q, query(typos), mr)) << typos;
+    ASSERT_TRUE(P::write_json(q, out));
+    EXPECT_EQ(query(written), out);
+  }
+  for (auto typos : {"[]", R"("")", R"("4,")", R"("4 8")", R"("true")", "4", "[4.5]", "[4", R"({"lengths":4})",
+                     R"({"length":[4]})", R"({"lengths":[4])"}) {
+    P::Query q;
+    EXPECT_FALSE(P::read_json(q, query(typos), mr)) << typos;
+  }
+}
+
+TEST(JsonDialect, InstantQueryForms) {
+  std::pmr::monotonic_buffer_resource mr;
+  auto written = [&](std::string_view json) {
+    P::Query q;
+    std::string out;
+    EXPECT_TRUE(P::read_json(q, std::format(R"({{"instant_query":{}}})", json), mr)) << json;
+    EXPECT_TRUE(P::write_json(q, out));
+    return out;
+  };
+  EXPECT_EQ(R"({"instant_query":{"fields":[{"field":"title_t"},{"field":"body_t","weight":0.5}],"popularity":[{"field":"views_i","reference":9}]}})",
+            written(R"({"fields":["title_t","body_t^0.5"],"popularity":{"field":"views_i","reference":9}})"));
+  for (auto json : {R"({"fields":[{"field":"title_t","weight":2}],"popularity":[{"field":"a_i","reference":9},{"field":"b_i","reference":5}]})",
+                    R"({"q":"dune","typos":[4,8]})"}) {
+    EXPECT_EQ(std::format(R"({{"instant_query":{}}})", json), written(json));
+  }
+  EXPECT_EQ(R"({"instant_query":{"q":"dune"}})", written(R"({"q":"dune","popularity":[]})"));
+  for (auto [relax, as] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+           {"true", "true"}, {"false", "false"}, {"{}", "true"}, {R"({"off":true})", "false"}, {R"({"below":5})", R"({"below":5})"},
+           {R"( { "missing" : 0 } )", R"({"missing":0})"}, {R"({"missing":1,"below":0,"off":false})", R"({"below":0,"missing":1})"}}) {
+    EXPECT_EQ(std::format(R"({{"instant_query":{{"relax":{}}}}})", as), written(std::format(R"({{"relax":{}}})", relax)));
+  }
+  P::Query q;
+  for (auto relax : {"20", R"("true")", "[]", R"({"above":2})", R"({"below":2.5})"}) {
+    EXPECT_FALSE(P::read_json(q, std::format(R"({{"instant_query":{{"relax":{}}}}})", relax), mr)) << relax;
+  }
+  EXPECT_FALSE(P::read_json(q, R"({"instant_query":{"fields":[{"field":"title_t","typos":false}]}})", mr));
+}
+
 TEST(JsonDialect, MultiMatchWeightedFields) {
   std::pmr::monotonic_buffer_resource mr;
   P::Query sugar, object;

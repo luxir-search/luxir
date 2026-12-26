@@ -660,6 +660,66 @@ TEST_F(ExprParserTest, functionVarArgs) {
   EXPECT_EQ("+dune -messiah", sq->q);
 }
 
+TEST_F(ExprParserTest, typosArgument) {
+  api::Val list, text, flag;
+  const int64_t numbers[] = {4, 8};
+  list.kind = api::ArrInt{numbers};
+  text.kind = std::string_view("4,8");
+  flag.kind = false;
+  bindVar("list", list);
+  bindVar("text", text);
+  bindVar("flag", flag);
+  auto typos = [&](std::string_view value) {
+    const auto& query = *parse(fmt::format("simple_query(dune, fields=[title], typos={})", value));
+    return *std::get<api::SimpleQuery>(query.kind).typos;
+  };
+  EXPECT_TRUE(!typos("true").off && typos("true").lengths.empty());
+  EXPECT_TRUE(typos("false").off && typos("$flag").off);
+  for (auto value : {"[4,8]", "\"4,8\"", "$list", "$text", "{lengths: [4,8]}"}) {
+    EXPECT_TRUE(std::ranges::equal(numbers, typos(value).lengths)) << value;
+  }
+  for (auto value : {"[]", "maybe", "\"4,\"", "\"\""}) {
+    expectContains(parseErr(fmt::format("simple_query(dune, fields=[title], typos={})", value)),
+                   "argument 'typos' expects true, false, or one or two lengths, like [4,8]");
+  }
+}
+
+TEST_F(ExprParserTest, instantQuery) {
+  api::Val typed;
+  typed.kind = std::string_view("dune (mess");
+  bindVar("input", typed);
+  const auto& query = std::get<api::InstantQuery>(parse(
+      "instant_query($input, fields=[title^2, body], qualifiers=[title], typos=[4,8], tie=0.1, "
+      "popularity={field: count, reference: 100})")->kind);
+  EXPECT_EQ("dune (mess", query.q);
+  EXPECT_EQ(2u, query.fields.size());
+  EXPECT_EQ(2u, query.typos->lengths.size());
+  EXPECT_EQ(0.1f, query.tie);
+  EXPECT_EQ(2.0f, query.fields[0].weight);
+  EXPECT_FALSE(query.fields[1].weight);
+  EXPECT_TRUE(query.qualifiers.contains("title"));
+  ASSERT_EQ(1u, query.popularity.size());
+  EXPECT_EQ("count", query.popularity[0].field);
+  EXPECT_EQ(100, query.popularity[0].reference);
+  EXPECT_FALSE(query.popularity[0].strength);
+  for (auto [list, entries] : std::initializer_list<std::pair<std::string_view, size_t>>{
+      {"[]", 0}, {"[ ]", 0}, {"[{field: count, reference: 9}]", 1}, {"[{field: count, reference: 9}, {field: rating, reference: 5}]", 2}}) {
+    auto text = fmt::format("instant_query(x, fields=[title], popularity={})", list);
+    EXPECT_EQ(entries, std::get<api::InstantQuery>(parse(text)->kind).popularity.size()) << text;
+  }
+  auto relax = [&](std::string_view value) {
+    return *std::get<api::InstantQuery>(parse(fmt::format("instant_query(x, fields=[title], relax={}, tie=0)", value))->kind).relax;
+  };
+  EXPECT_FALSE(relax("true").off);
+  EXPECT_TRUE(relax("false").off);
+  EXPECT_FALSE(relax("{below: 5}").missing);
+  EXPECT_EQ(5, relax("{below: 5}").below);
+  EXPECT_EQ(1, relax("{missing: 1, below: 5}").missing);
+  expectContains(parseErr("instant_query(dune, fields=[title], relax=20)"), "expects true or false");
+  expectContains(parseErr("instant_query(dune, fields=[title], relax={above: 2})"), "unknown member 'above' in object 'relax'");
+  expectContains(parseErr("instant_query(dune, fields=[title], caret=2)"), "unknown argument 'caret' for instant_query()");
+}
+
 TEST_F(ExprParserTest, functionErrors) {
   expectContains(parseErr("bogus(x)"), "unknown query function 'bogus'");
   expectContains(parseErr("match(x, bogus=1)"), "unknown argument 'bogus' for match()");

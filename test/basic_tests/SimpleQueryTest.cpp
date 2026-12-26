@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <map>
+#include <random>
 #include <ranges>
 #include <set>
 
@@ -365,12 +367,12 @@ TEST_F(SimpleQueryTest, typedTextNeverFails) {
                    flatdoc("id", "d", "title", "qu", "stored", "quick brown"),
                    flatdoc("id", "e", "title", "_version_ 1")}, UpdateMessage::COMMIT);
   std::string lengthy(300, 'x');
-  auto run = [&](std::string q, std::string_view options, bool quiet) {
+  auto run = [&](std::string q, std::string_view options, bool quiet, std::string_view kind = "simple_query") {
     for (size_t at; (at = q.find("LONG")) != std::string::npos;) q.replace(at, 4, lengthy);
     auto req = localReq(strict.getSearchEngine());
     auto& top = req->collection("strict").topDocs("q").fields({"id"}).limit(-1);
-    EXPECT_TRUE(api::read_json(top.rawQuery(), fmt::format(R"({{"simple_query":{{{}}}}})", options), top.mr(), &error)) << error;
-    std::get<api::SimpleQuery>(top.rawQuery().kind).q = build::arenaStr(top.mr(), q);
+    EXPECT_TRUE(api::read_json(top.rawQuery(), fmt::format(R"({{"{}":{{{}}}}})", kind, options), top.mr(), &error)) << error;
+    visit([&](auto& query) { if constexpr (requires { query.q; }) query.q = build::arenaStr(top.mr(), q); }, top.rawQuery().kind);
     req->execute();
     EXPECT_TRUE(req->ok()) << q << ": " << req->errorMsg();
     if (!req->ok()) return std::string("failed");
@@ -409,6 +411,7 @@ TEST_F(SimpleQueryTest, typedTextNeverFails) {
     for (std::string_view value : {"x", "1", "x*", "1*", "xyz*", "x~", "1~1", "*", "\"a b\"", "\"a b\"~2", "\"1\"", "LONG", "LONG*",
                                    "LONG~", "\"LONG a\"", "(x 1 \"a b\" LONG x* xyz~)", "\\*", "\xff", "\"\xff \xe3\""}) {
       run(fmt::format("{}:{} -{}:{}", name, value, name, value), all, false);
+      run(fmt::format("{}:{}", name, value), all, true, "instant_query");
     }
   }
 }
@@ -499,6 +502,303 @@ TEST_F(SimpleQueryTest, envelopeErrors) {
   expectError({"title_un^0"}, "simple_query: weight of field 'title_un' must be finite and > 0 (got 0)");
 }
 
+TEST_F(SimpleQueryTest, typosSetting) {
+  auto run = [&](std::string_view q, std::optional<api::Typos> typos) {
+    auto req = localReq(helper.getSearchEngine());
+    auto& cur = req->collection("main").topDocs("q");
+    cur.simpleQuery(q, {"title_un", "body_un"}).fields({"id"}).limit(-1).withStats();
+    std::get<api::SimpleQuery>(cur.rawQuery().kind).typos = typos;
+    req->execute();
+    return req;
+  };
+  auto error = [&](std::vector<int32_t> lengths, bool off = false) {
+    auto req = run("blade", api::Typos{.lengths = lengths, .off = off});
+    EXPECT_FALSE(req->ok());
+    return req->errorMsg();
+  };
+  EXPECT_NE(std::string::npos, error({4, 8, 15}).find("takes one or two lengths, like [4,8]; got 3"));
+  EXPECT_NE(std::string::npos, error({0}).find("lengths must be >= 1 (got 0)"));
+  EXPECT_NE(std::string::npos, error({4, -1}).find("lengths must be >= 1 (got -1)"));
+  EXPECT_NE(std::string::npos, error({8, 4}).find("must not be below the one for one edit (got [8,4])"));
+  EXPECT_NE(std::string::npos, error({4}, true).find("takes 'off' or 'lengths', not both"));
+
+  // Off is the request without the setting.
+  for (auto q : {"blade story", "+runs -blade", "zzz:blade", "\"blade runner\"", "blad~", ""}) {
+    auto without = run(q, {});
+    auto off = run(q, api::Typos{.lengths = {}, .off = true});
+    ASSERT_TRUE(off->ok()) << off->errorMsg();
+    without->responses[0]->proto.took_us = off->responses[0]->proto.took_us = 0;
+    std::string expected, actual;
+    ASSERT_TRUE(api::write_json(without->responses[0]->proto, expected));
+    ASSERT_TRUE(api::write_json(off->responses[0]->proto, actual));
+    EXPECT_EQ(expected, actual) << q;
+  }
+}
+
+TEST_F(SimpleQueryTest, plainWordsMayBeSpelledDifferently) {
+  auto found = [&](std::string_view q, std::vector<int32_t> lengths = {}) {
+    std::string ids;
+    auto docs = search(q, {"title_un", "body_un", "tag_s"}, [&](api::SimpleQuery& sq) {
+      sq.operator_ = Operator::AND;
+      sq.typos = api::Typos{.lengths = lengths};
+    });
+    for (std::string_view id : {"d1", "d2", "d3"}) if (hasId(docs, id)) ids += id;
+    return ids;
+  };
+  EXPECT_EQ("d1", found("blaed runer"));
+  EXPECT_EQ("d1d3", found("+blaed scifi"));  // bladed is as close
+  EXPECT_EQ("d1d3", found("title_un:blaed"));
+  EXPECT_EQ("d1", found("bladerunner"));
+  EXPECT_EQ("d1d2", found("runer | arnlod"));
+  EXPECT_EQ("d3", found("scifi -blade"));
+  EXPECT_EQ("d1d3", found("scifi -blaed"));
+  EXPECT_EQ("d1d3", found("scifi -(blaed)"));
+  for (auto literal : {"\"blaed\"", "blaed~0", "title_un:\"blaed\"", "tag_s:scfii", "blaed*", "blaed runer | \"x\" \"y\""}) {
+    EXPECT_EQ("", found(literal)) << literal;
+  }
+  EXPECT_EQ("", found("blaed", {6}));
+  EXPECT_EQ("d1d3", found("blaed", {5}));
+  EXPECT_EQ("", found("replacnat", {5}));  // needs two
+  EXPECT_EQ("", found(""));
+
+  auto req = localReq(helper.getSearchEngine());
+  auto& cur = req->collection("main").topDocs("q").simpleQuery("blade -runs wi-fi", {"title_un^2", "body_un"});
+  std::get<api::SimpleQuery>(cur.rawQuery().kind).typos.emplace();
+  auto notes = helper.getSearchEngine().explain(req->rawRequest(), {});
+  EXPECT_TRUE(std::ranges::contains(notes, std::string("simple_query typos: blade wi-fi in title_un^2, body_un^1")));
+}
+
+TEST_F(SimpleQueryTest, typosOverNestedFields) {
+  SchemaBuilder schema;
+  schema.field("items").type = api::FieldDef::FieldClass::NESTED;
+  for (auto name : {"name", "items.text", "items.more"}) schema.field(name).type = api::FieldDef::FieldClass::TEXT;
+  CollectionHelper nested{"nested"};
+  schema.set(nested.collection());
+  CollectionHelper::UpdateBuilder input;
+  input.addRaw([&](auto& doc, auto& arena) {
+    ASSERT_TRUE(api::read_json(doc, R"({"id":"a","items":[{"text":"quick brown"},{"text":"turtle"}]})", arena));
+  });
+  for (auto json : {R"({"id":"b","items":[{"text":"green door","more":"green door"}]})",
+                    R"({"id":"c","items":[{"text":"green door"},{"more":"green door"}]})"}) {
+    input.addRaw([&](auto& doc, auto& arena) { ASSERT_TRUE(api::read_json(doc, json, arena)); });
+  }
+  input.commit();
+  ASSERT_TRUE(nested.submit(input).success);
+  auto run = [&](std::string_view q, std::initializer_list<std::string> fields) {
+    auto req = localReq(nested.getSearchEngine());
+    auto& cur = req->collection("nested").topDocs("q").getScores();
+    auto& sq = std::get<api::SimpleQuery>(cur.simpleQuery(q, fields).fields({"id"}).rawQuery().kind);
+    sq.operator_ = Operator::AND;
+    sq.typos.emplace();
+    req->execute();
+    return req;
+  };
+  // Each word may be in another child, as without typos.
+  for (auto q : {"qiuck turtel", "items.text:qiuck turtle"}) {
+    auto req = run(q, {"items.text", "items.more"});
+    ASSERT_OK(req);
+    EXPECT_EQ(1u, req->getDocs().size()) << q;
+  }
+  // The fields of one row count together, whatever is typed.
+  for (auto q : {"green", "\"green\"", "\"green door\"", "gree*", "green~1"}) {
+    auto req = run(q, {"items.text", "items.more"});
+    ASSERT_OK(req);
+    const auto& score = std::get<api::ColFloat>(req->docList()->columns.at("_score_").kind).v;
+    ASSERT_EQ(2u, score.size()) << q;
+    EXPECT_GT(score[0], 1.2f * score[1]) << q;
+    EXPECT_EQ("b", std::get<std::string>(*find(req->getDocs()[0], "id"))) << q;
+  }
+  EXPECT_NE(std::string::npos, run("a", {"name", "items.text"})->errorMsg().find("mixes nested paths '' and 'items'"));
+}
+
+// Every document that is found without typos is found with them, unless a word is
+// typed twice, which counts twice for min_match. Where no word has another
+// spelling or several places, they are the same with the same score.
+TEST_F(SimpleQueryTest, typosOnlyAddDocuments) {
+  static constexpr std::string_view WORDS[] = {"kilo", "lima", "mike", "nova", "oscar", "papa", "quebec", "romeo", "zulu"};
+  std::mt19937_64 rng(6);
+  auto pick = [&](size_t n) { return (size_t)(rng() % n); };
+  auto words = [&](size_t most) {
+    std::string out;
+    for (size_t n = pick(most + 1); n > 0; n--) out += std::format("{}{}", WORDS[pick(8)], pick(5) == 0 ? "-" : " ");
+    return out + "end";
+  };
+  CollectionHelper random{"random"};
+  for (int doc = 0; doc < 300; doc++) {
+    std::string body = words(6);  // body_wl has kilo-lima as one word, which is a spelling of kilo lima
+    random.index(flatdoc("id", std::to_string(doc), "title_un", words(3), "body_un", body, "body_wl", body,
+                         "tag_s", std::string(WORDS[pick(8)])),
+                 doc % 100 == 99 ? UpdateMessage::COMMIT : UpdateMessage::NO_COMMIT);
+  }
+  using Scores = std::map<std::string, float>;
+  auto run = [&](std::string_view q, bool whole, Operator op, int32_t minMatch, const std::optional<api::Typos>& typos) {
+    auto req = localReq(random.getSearchEngine());
+    auto& cur = req->collection("random").topDocs("q");
+    if (whole) cur.simpleQuery(q, {"title_un^2", "body_un", "body_wl", "tag_s"});
+    else cur.simpleQuery(q, {"title_un^2", "body_un", "tag_s"});
+    auto& sq = std::get<api::SimpleQuery>(cur.fields({"id"}).getScores().limit(-1).rawQuery().kind);
+    sq.operator_ = op;
+    sq.min_match = minMatch;
+    sq.typos = typos;
+    req->execute();
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    Scores out;
+    for (const auto* batch : req->responses) {
+      const auto* list = batch->proto.ops.at("q")->docList();
+      if (!list->columns.contains("id")) continue;  // no document
+      const auto& ids = std::get<api::ColStr>(list->columns.at("id").kind).v;
+      const auto& scores = std::get<api::ColFloat>(list->columns.at("_score_").kind).v;
+      for (size_t i = 0; i < ids.size(); i++) out.emplace(ids[i], scores[i]);
+    }
+    return out;
+  };
+  const int32_t never[] = {100};
+  size_t found = 0, minimums = 0;
+  for (int round = 0; round < 400; round++) {
+    std::vector<std::string_view> left(std::begin(WORDS), std::end(WORDS));
+    std::ranges::shuffle(left, rng);
+    auto word = [&] { auto w = left.back(); left.pop_back(); return w; };
+    std::string q;
+    if (pick(4) == 0) q = "& ";  // nothing, or a word of body_wl
+    bool whole = pick(2) == 0;
+    bool same = !whole;
+    while (left.size() > 3 && (q.size() < 3 || pick(6) != 0)) {
+      static constexpr std::string_view BEFORE[] = {"", "", "", "", "+", "-", "| ", "| ", "title_un:", "tag_s:"};
+      q += BEFORE[pick(std::size(BEFORE))];
+      switch (pick(9)) {
+        case 0: q += std::format("\"{} {}\"", word(), word()); break;
+        case 1: q += std::format("({} {})", word(), word()); break;
+        case 2: q += std::format("({} | {})", word(), word()); break;
+        case 3: q += std::format("{}-{}", word(), word()); same = false; break;
+        default: q += word();
+      }
+      q += ' ';
+    }
+    auto op = pick(2) ? Operator::AND : Operator::OR;
+    int32_t minMatch = (int32_t)pick(5);
+    SCOPED_TRACE(std::format("{} whole={} op={} min_match={}", q, whole, (int)op, minMatch));
+    Scores off = run(q, whole, op, minMatch, {});
+    Scores exact = run(q, whole, op, minMatch, api::Typos{.lengths = never});
+    Scores on = run(q, whole, op, minMatch, api::Typos{});
+    for (const auto& [id, score] : off) {
+      ASSERT_TRUE(exact.contains(id)) << id;
+      ASSERT_TRUE(on.contains(id)) << id;
+      if (same) { ASSERT_NEAR(score, exact.at(id), 1e-5f * std::max(1.0f, score)) << id; }
+    }
+    if (same) { ASSERT_EQ(off.size(), exact.size()); }
+    found += !off.empty();
+    minimums += op == Operator::OR && minMatch > 1 && !off.empty();
+  }
+  EXPECT_GT(found, 200u);
+  EXPECT_GT(minimums, 50u);
+}
+
+// min_match counts each word of a unit that a field splits, also if a document
+// has two of them written as one, and everything else as one clause.
+TEST_F(SimpleQueryTest, minMatchCountsWordsBesideClauses) {
+  static constexpr std::string_view WORDS[] = {"kilo", "lima", "mike", "nova", "oscar", "papa", "quebec", "romeo"};
+  std::mt19937_64 rng(8);
+  auto pick = [&](size_t n) { return (size_t)(rng() % n); };
+  auto shuffled = [&] {
+    std::vector<std::string> words(std::begin(WORDS), std::end(WORDS));
+    std::ranges::shuffle(words, rng);
+    return words;
+  };
+  CollectionHelper random{"random"};
+  std::vector<std::array<std::vector<std::string>, 2>> docs(90);  // title and body, no word twice
+  for (size_t d = 0; d < docs.size(); d++) {
+    auto words = shuffled();
+    for (size_t n = pick(6); words.size() > n;) {
+      std::string word = words.back();
+      words.pop_back();
+      if (pick(3) == 0 && !words.empty()) {
+        word += words.back();
+        words.pop_back();
+      }
+      docs[d][pick(2)].push_back(word);
+    }
+    auto text = [&](size_t field) {
+      std::string out;
+      for (const auto& word : docs[d][field]) out += word + " ";
+      return out;
+    };
+    random.index(flatdoc("id", std::to_string(d), "title_un", text(0), "body_un", text(1)),
+                 d % 30 == 29 ? UpdateMessage::COMMIT : UpdateMessage::NO_COMMIT);
+  }
+  size_t split = 0;
+  for (int round = 0; round < 300; round++) {
+    // Each vote is for a doc that has any of these tokens. Places of a unit or of
+    // neighbors have what is written together in common.
+    std::vector<std::vector<std::string>> votes;
+    auto left = shuffled();
+    auto word = [&] { auto w = left.back(); left.pop_back(); return w; };
+    std::string q;
+    size_t clauses = 0, places = 0, others = 0;
+    bool joins = false, named = false;
+    auto place = [&](const std::string& w) {
+      if (joins) {
+        std::string both = votes.back().front() + w;
+        votes.back().push_back(both);
+        votes.push_back({w, both});
+      } else {
+        votes.push_back({w});
+      }
+      joins = true;
+      places++;
+    };
+    for (size_t n = 1 + pick(5); clauses < n && left.size() > 1; clauses++) {
+      size_t kind = pick(7);
+      if (kind == 0) {
+        auto w = word();
+        q += w + "* ";
+        votes.push_back({w});
+        for (auto next : WORDS) votes.back().push_back(w + std::string(next));
+      } else if (kind == 1 && !std::exchange(named, true)) {
+        auto w = word();
+        q += "title_un:" + w + " ";
+        votes.push_back({"title", w});
+      } else {
+        auto w = word();
+        place(w);
+        q += w;
+        if (kind < 4) {
+          w = word();
+          place(w);
+          q += "-" + w;
+        }
+        q += " ";
+        continue;
+      }
+      joins = false;
+      others++;
+    }
+    auto minMatch = (int32_t)pick(6);
+    size_t needed = std::max<size_t>(1, std::min((size_t)minMatch, clauses));
+    std::set<std::string> expected;
+    for (size_t d = 0; d < docs.size(); d++) {
+      auto has = [&](size_t field, const std::string& token) { return std::ranges::contains(docs[d][field], token); };
+      auto count = std::ranges::count_if(votes, [&](const auto& tokens) {
+        if (tokens[0] == "title") return has(0, tokens[1]);
+        return std::ranges::any_of(tokens, [&](const auto& t) { return has(0, t) || has(1, t); });
+      });
+      if ((size_t)count >= needed) expected.insert(std::to_string(d));
+    }
+    auto req = localReq(random.getSearchEngine());
+    auto& cur = req->collection("random").topDocs("q").simpleQuery(q, {"title_un", "body_un"}).fields({"id"}).limit(-1);
+    auto& sq = std::get<api::SimpleQuery>(cur.rawQuery().kind);
+    const int32_t never[] = {100};
+    sq.typos = api::Typos{.lengths = never};
+    sq.min_match = minMatch;
+    req->execute();
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    std::set<std::string> found;
+    for (const auto& doc : req->getDocs()) found.insert(std::get<std::string>(*find(doc, "id")));
+    ASSERT_EQ(expected, found) << q << " min_match " << minMatch;
+    split += others > 0 && places > 1 && needed > 1 && places + others > clauses;
+  }
+  EXPECT_GT(split, 50u);
+}
+
 TEST_F(SimpleQueryTest, emptyStringMatchesNothing) {
   EXPECT_EQ(0u, search("", {"title_un"}).size());
   EXPECT_EQ(0u, search("+ | -", {"title_un"}).size());
@@ -506,28 +806,6 @@ TEST_F(SimpleQueryTest, emptyStringMatchesNothing) {
 
 TEST_F(SimpleQueryTest, wholeInputStarMatchesAll) {
   EXPECT_EQ(3u, search("*", {"title_un"}).size());
-}
-
-TEST_F(SimpleQueryTest, expansionSplicesIntoRequestTree) {
-  // after execution the simple_query arm has been replaced by its structured
-  // expansion (same request-storage lifetime), so serializing the request
-  // shows the canonical equivalent - the echo-mode contract, same as expr
-  auto req = localReq(helper.getSearchEngine());
-  auto& cur = req->collection("main").topDocs("q");
-  cur.simpleQuery("tag_s:scifi", {"title_un"}).fields({"id"}).limit(-1);
-  req->execute();
-  ASSERT_TRUE(req->ok()) << req->errorMsg();
-  EXPECT_TRUE(std::holds_alternative<luxir::api::Match>(cur.rawQuery().kind));
-
-  // a q that parses to nothing has no structured equivalent to splice; the
-  // string arm stays put and the query matches no documents
-  auto req2 = localReq(helper.getSearchEngine());
-  auto& cur2 = req2->collection("main").topDocs("q");
-  cur2.simpleQuery("+ | -", {"title_un"}).fields({"id"}).limit(-1);
-  req2->execute();
-  ASSERT_TRUE(req2->ok()) << req2->errorMsg();
-  EXPECT_TRUE(std::holds_alternative<luxir::api::SimpleQuery>(cur2.rawQuery().kind));
-  EXPECT_EQ(0u, req2->getDocs().size());
 }
 
 // How deep one part of the input goes changes nothing about the others.
@@ -643,6 +921,11 @@ protected:
     return name == "t" ? "title_un" : name == "k" ? "kind_s" : name == "y" ? "year_i" : name;
   }
 
+  // Whether the name of a unit has a meaning.
+  bool named(const Unit& u) const {
+    return names != Names::NONE && (u.name == "t" || u.name == "k" || u.name == "y" || u.name == "p");
+  }
+
   std::string write(const std::vector<Unit>& units) const {
     std::string out;
     for (const Unit& u : units) {
@@ -654,6 +937,21 @@ protected:
     return out;
   }
 
+  // In instant_query a '-' before a digit, or at the very beginning, is part of
+  // its word.  It still excludes a value or a phrase.
+  void readMinus(std::vector<Unit>& units, bool beginning = true) const {
+    for (Unit& u : units) {
+      if (!u.members.empty()) {
+        readMinus(u.members, false);
+      } else if (u.sign == '-' && u.value[0] != '"' && (u.name.empty() || !named(u))
+                 && (beginning || (u.name.empty() && std::isdigit(u.value[0])))) {
+        u.sign = ' ';
+        (u.name.empty() ? u.value : u.name).insert(0, "-");
+      }
+      beginning = false;
+    }
+  }
+
   // The words of a text in the title, in order if it is a phrase.
   bool inTitle(const Book& book, const std::string& text) const {
     auto has = [&](const std::string& words) { return (" " + book.title + " ").contains(" " + words + " "); };
@@ -661,7 +959,7 @@ protected:
     size_t colon = text.find(':');
     if (colon < text.size() - 1 && std::isalpha(text[colon + 1])) return false;  // site:dune is one word
     bool some = false, every = true;
-    for (auto part : std::views::split(text, ':')) {
+    for (auto part : std::views::split(std::string_view(text).substr(text[0] == '-'), ':')) {
       if (part.empty()) continue;  // after "site:"
       bool found = has(std::string(part.begin(), part.end()));
       some |= found;
@@ -676,7 +974,7 @@ protected:
     for (const auto& name : names | std::views::reverse) {
       if (name == "k") return {book.kind == bare, true};
       if (name == "p") return {book.kind == bare || std::to_string(book.year) == bare, true};
-      if (name == "y" && (bare == "1965" || bare == "2000")) return {book.year == std::stoi(bare), true};
+      if (name == "y" && bare.find_first_not_of("-0123456789") == bare.npos) return {std::to_string(book.year) == bare, true};
       if (name == "t") break;
     }
     return {inTitle(book, text), false};
@@ -684,7 +982,7 @@ protected:
 
   // The parts that a unit is for the level it stands in.
   void add(const Book& book, std::vector<std::string>& names, const Unit& u, bool pipe, std::vector<Part>& parts) const {
-    bool named = this->names != Names::NONE && (u.name == "t" || u.name == "k" || u.name == "y" || u.name == "p");
+    bool named = this->named(u);
     auto inside = [&]() -> Says {
       if (named) names.push_back(u.name);
       Says says = u.members.empty() ? value(book, names, u.value) : eval(book, names, u.members, 0);
@@ -778,14 +1076,27 @@ TEST_F(TypedInputTest, randomInputFollowsTheGuide) {
     docs.push_back(flatdoc("id", std::to_string(i), "title_un", books[i].title, "kind_s", books[i].kind, "year_i", books[i].year));
   }
   ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
-  for (int round = 0; round < 3000; round++) {
+  enum { AS_TYPED, TYPOS, INSTANT };
+  for (int round = 0; round < 6000; round++) {
+    int how = round % 3;
     auto units = level(2);
     names = (Names)upTo(3);
     all = upTo(2) == 0;
     std::set<std::string> texts;
-    minMatch = (int)upTo(repeats(units, texts) ? 2 : 3);  // for min_match the engine takes equal clauses together
+    // For min_match the engine takes equal clauses together, and typos count the
+    // parts of a word.
+    minMatch = how == INSTANT ? 0 : (int)upTo(how == TYPOS || repeats(units, texts) ? 2 : 3);
     std::string q = write(units);
-    SCOPED_TRACE(fmt::format("{}: {} min_match {}", q, all ? "and" : "or", minMatch));
+    if (how == INSTANT) readMinus(units);
+    std::string_view qualifiers = names == Names::NONE ? "{}" : names == Names::SCHEMA
+        ? R"({"*":{"filter":true},"*_un":{},"p":{"fields":["year_i","kind_s"],"filter":true}})"
+        : R"({"t":{"fields":["title_un"]},"k":{"fields":["kind_s"],"filter":true},"y":{"fields":["year_i"],"filter":true},
+            "p":{"fields":["year_i","kind_s"],"filter":true}})";
+    std::string settings = fmt::format(R"("fields":["title_un"],"operator":"{}","qualifiers":{})", all ? "and" : "or", qualifiers);
+    if (how == INSTANT) settings += R"(,"relax":{"below":1000,"missing":0})";
+    else fmt::format_to(std::back_inserter(settings), R"(,"min_match":{})", minMatch);
+    if (how != AS_TYPED) settings += R"(,"typos":[100])";  // no word is long enough for a correction
+    SCOPED_TRACE(fmt::format("{}: {} {}", q, how == INSTANT ? "instant_query" : "simple_query", settings));
     std::vector<size_t> wanted, found;
     std::vector<std::string> around;
     for (size_t i = 0; i < books.size(); i++) {
@@ -794,13 +1105,10 @@ TEST_F(TypedInputTest, randomInputFollowsTheGuide) {
     auto req = localReq(helper.getSearchEngine());
     auto& top = req->collection("typed").topDocs("q").fields({"id"}).limit(-1);
     std::string error;
-    std::string_view qualifiers = names == Names::NONE ? "{}" : names == Names::SCHEMA
-        ? R"({"*":{"filter":true},"*_un":{},"p":{"fields":["year_i","kind_s"],"filter":true}})"
-        : R"({"t":{"fields":["title_un"]},"k":{"fields":["kind_s"],"filter":true},"y":{"fields":["year_i"],"filter":true},
-            "p":{"fields":["year_i","kind_s"],"filter":true}})";
-    ASSERT_TRUE(api::read_json(top.rawQuery(), fmt::format(R"({{"simple_query":{{"fields":["title_un"],"operator":"{}","min_match":{},
-        "qualifiers":{}}}}})", all ? "and" : "or", minMatch, qualifiers), top.mr(), &error)) << error;
-    std::get<api::SimpleQuery>(top.rawQuery().kind).q = q;
+    ASSERT_TRUE(api::read_json(top.rawQuery(), fmt::format(R"({{"{}":{{{}}}}})", how == INSTANT ? "instant_query" : "simple_query", settings),
+                               top.mr(), &error)) << error;
+    if (how == INSTANT) std::get<api::InstantQuery>(top.rawQuery().kind).q = q;
+    else std::get<api::SimpleQuery>(top.rawQuery().kind).q = q;
     req->execute();
     ASSERT_TRUE(req->ok()) << req->errorMsg();
     if (req->docList()->row_count > 0) {

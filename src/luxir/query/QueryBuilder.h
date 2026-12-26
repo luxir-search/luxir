@@ -363,11 +363,8 @@ private:
     }
   }
 
-  // The chain that analyzes TEXT match/phrase input: the query-named
-  // analyzer when one is set, else the field's own.
-  TokenChain& textChain(const ResolvedFieldHandle& target) {
-    return analyzer ? fields.analyzerChain(*analyzer) : *fields.chain(target);
-  }
+  // The chain that analyzes TEXT match/phrase input.
+  TokenChain& textChain(const ResolvedFieldHandle& target) { return fields.textChain(target, analyzer); }
 
   void requireTextForAnalyzer(const ResolvedFieldHandle& target) {
     if (analyzer && target.fieldType->type() != FieldType::TEXT) {
@@ -1288,52 +1285,37 @@ public:
     return pool.make<BooleanQuery>(none, clauses, none, none, k);
   }
 
-  // Fields with the same expanded analyzer definition and long-term policy
-  // share one analysis pass and one BM25F query per term. Group
-  // order follows physical field order, independent of request order and the
-  // query text.
+  // Fields that analyze text alike share one analysis pass and one BM25F query
+  // per term, which has to be the same function in all of them. Group order
+  // follows physical field order, independent of request order and the query text.
   Query* createMultiMatchCombined(std::span<const ResolvedWeightedField> resolved,
                                   std::string_view text, Operator op, int minMatch,
                                   float tie = 1.0f) {
+    auto grouped = groupFields(resolved, [](const FieldType& a, const FieldType& b) {
+      if (a.type() != FieldType::TEXT || b.type() != FieldType::TEXT) return false;
+      const auto& x = (const TextFieldType&)a;
+      const auto& y = (const TextFieldType&)b;
+      return x.analyzesLike(y) && x.bm25.k1 == y.bm25.k1 && x.bm25.b == y.bm25.b;
+    });
     struct Group {
       const ResolvedFieldHandle* target;
       std::span<std::string_view> fields;
       std::span<float> weights;
-      size_t count;
     };
-    auto groups = pool.make_span<Group>(resolved.size());
-    auto groupIndices = pool.make_span<size_t>(resolved.size());
-    size_t numGroups = 0;
-    for (size_t i = 0; i < resolved.size(); i++) {
-      const auto& target = *resolved[i].target;
-      size_t group = numGroups;
-      if (target.fieldType->type() == FieldType::TEXT) {
-        auto* type = (TextFieldType*)target.fieldType;
-        for (group = 0; group < numGroups; group++) {
-          if (groups[group].target->fieldType->type() != FieldType::TEXT) continue;
-          auto* other = (TextFieldType*)groups[group].target->fieldType;
-          if (type->analyzer_->sameDefinitionAs(*other->analyzer_)
-              && type->longTerms == other->longTerms
-              && type->bm25.k1 == other->bm25.k1 && type->bm25.b == other->bm25.b) break;
-        }
+    auto groups = pool.make_span<Group>(grouped.first.size());
+    for (size_t g = 0; g < groups.size(); g++) {
+      size_t size = (size_t)std::ranges::count(grouped.group, (int32_t)g);
+      groups[g] = {resolved[grouped.first[g]].target, pool.make_span<std::string_view>(size),
+                   pool.make_span<float>(size)};
+      size_t count = 0;
+      for (size_t i = grouped.first[g]; count < size; i++) {
+        if (grouped.group[i] != (int32_t)g) continue;
+        groups[g].fields[count] = poolCopy(resolved[i].target->physicalName);
+        groups[g].weights[count++] = resolved[i].weight;
       }
-      if (group == numGroups) groups[numGroups++] = {&target, {}, {}, 0};
-      groupIndices[i] = group;
-      groups[group].count++;
-    }
-    groups = groups.first(numGroups);
-    for (auto& group : groups) {
-      group.fields = pool.make_span<std::string_view>(group.count);
-      group.weights = pool.make_span<float>(group.count);
-      group.count = 0;
-    }
-    for (size_t i = 0; i < resolved.size(); i++) {
-      auto& group = groups[groupIndices[i]];
-      group.fields[group.count] = poolCopy(resolved[i].target->physicalName);
-      group.weights[group.count++] = resolved[i].weight;
     }
 
-    auto optional = pool.make_span<Query*>(numGroups);
+    auto optional = pool.make_span<Query*>(groups.size());
     size_t count = 0;
     for (const auto& group : groups) {
       if (group.target->fieldType->type() != FieldType::TEXT) {

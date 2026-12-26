@@ -545,6 +545,7 @@ message Query {
     SparseQuery sparse = 29;        // sparse dot-product query
     RankFeatureQuery rank_feature = 30; // a function of one sparse_vector dimension
     MatchPhrasePrefixQuery match_phrase_prefix = 31; // phrase whose last word is a prefix
+    InstantQuery instant_query = 32; // search box input, best word by word and tolerant of typos
   }
 }
 
@@ -1173,7 +1174,8 @@ message SimpleQuery {
   // Minimum number of top-level optional clauses that must match (mirrors
   // BooleanQuery.min_match).  Silently inapplicable when the parsed top
   // level cannot honor it (a single clause, required clauses from + or the
-  // AND operator).
+  // AND operator).  With typos, a word that a field splits counts as its parts,
+  // so wi-fi can count as two, and the number is at most that of the clauses.
   int32 min_match = 4;
 
   // The names that name:value syntax may use. Empty = none: every other name is
@@ -1208,9 +1210,126 @@ message SimpleQuery {
   // types are unaffected. Prefix and fuzzy terms keep the field's
   // normalization.
   string analyzer = 6;
+
+  // Also finds plain words spelled a little differently, and words written
+  // together or apart. Quoted text, filters, excluded words and values of
+  // string and id fields are matched as typed. Works best without stemming.
+  // A list of fields with a text field in it cannot mix nested paths then.
+  // Unset = false.
+  Typos typos = 7;
 }
 
-// What a name typed as name:value in a SimpleQuery searches: free text, or with
+// Input of a search box, with the syntax of SimpleQuery, for a page that shows
+// results while someone types: every word is needed, in any field and also if it
+// is spelled a little differently, and the best field of each word counts. What
+// is typed never adds a warning, and it only fails the request where a prefix or
+// a fuzzy word (r*, roc~) exceeds the server's limits on expansions. Wrong
+// settings fail it. An empty q, or one without any word, matches every document.
+//
+// The last word counts as finished, so `ultra` does not find ultrasonic yet.
+message InstantQuery {
+  // The raw user input. A quote that is not closed yet is a phrase to the end,
+  // and a '-' before a digit, or before a plain word at the very beginning, is
+  // part of the word.
+  string q = 1;
+
+  // What words without a name of their own search, as SimpleQuery.fields.
+  // Required and non-empty. If none has a weight, the order says which counts
+  // more: 1, 1/3, 1/5 and so on, so ["title_t", "body_t"] is title_t^1 and
+  // body_t^0.33. Put the most important field first, usually the title. As soon
+  // as one has a weight, those without count 1: ["title_t", "body_t^2"] is 1 and
+  // 2. A list with a text field in it cannot mix nested paths.
+  repeated InstantField fields = 2;
+
+  // How adjacent clauses combine. Unset = AND.
+  Match.Operator operator = 3;
+
+  // As SimpleQuery.qualifiers, with the weights of the fields of each one as in
+  // fields.
+  map<string, Qualifier> qualifiers = 4;
+
+  // As SimpleQuery.analyzer.
+  string analyzer = 5;
+
+  // As in SimpleQuery, but unset = true. With false no word is replaced, not even
+  // one that no document has; wi-fi still finds wifi and wi fi.
+  Typos typos = 6;
+
+  // A word or phrase scores best + tie * (sum - best) over the fields. Unset =
+  // 0. Must be in [0, 1].
+  optional float tie = 7;
+
+  // Raises popular documents. Empty = the text alone decides. More than one is
+  // an error for now.
+  repeated Popularity popularity = 8;
+
+  // How a list finds more when it has few results. Unset = on for the query of a
+  // list at the root of the request, or one that it requires. Anywhere else, as in
+  // a filter or a subquery, or if the list requires another one that could relax,
+  // every correction is allowed at once and no word may be missing. There it is an
+  // error to turn it on; with false on all others, one of several can have it.
+  Relax relax = 9;
+}
+
+message InstantField {
+  string field = 1;
+  // Must be finite and > 0. Without one see InstantQuery.fields.
+  optional float weight = 2;
+}
+
+// Multiplies the score of its InstantQuery, and of nothing beside that query, by
+// 1 + strength * ln(1 + value) / ln(1 + reference), so a document with the
+// reference value has 1 + strength times the score of one without any. It moves
+// documents, and never adds or removes one.
+message Popularity {
+  // Required: a number with a column, such as a count of sales or views. The
+  // largest value of a document counts; none, or one below 0, is 0.
+  string field = 1;
+
+  // Required, > 0: a value that counts as popular. It is not taken from the
+  // index, so that new documents do not move the scores of others.
+  double reference = 2;
+
+  // Unset = 2. Must be finite and >= 0.
+  optional double strength = 3;
+}
+
+// How an InstantQuery goes on while its list has few results. In the first step a
+// document has every word, as typed or with other spaces and marks, and a word is
+// corrected only if no document has it. The second step adds the documents with
+// any correction, or without one of the words, and the third those without two.
+// Documents that lack a word rank behind all that the first step has found. In
+// JSON true, false, or {"below": 20, "missing": 2}. A present message without
+// fields is true.
+message Relax {
+  bool off = 1;  // Only the first step, everywhere. Cannot be combined with the others.
+
+  // The list goes on while it has fewer results than this. Unset = 20. 0 is the
+  // same as off.
+  optional int64 below = 2;
+
+  // How many words of the whole input a document may lack at most, 0 to 2. Unset =
+  // 2. 0 still allows corrections of words that some document has. Words after '+'
+  // or a name, in quotes or parentheses, or beside '|' are never missing, and one
+  // of the plain words always stays.
+  optional int32 missing = 3;
+}
+
+// Typo tolerance for plain words. In JSON true, false, [4,8] or "4,8". A
+// present message without fields is true.
+message Typos {
+  bool off = 1;  // No typo tolerance. Cannot be combined with lengths.
+
+  // Letters from which a word may differ by one edit and by two. One number:
+  // never two edits. Each must be >= 1 and the second not below the first; more
+  // than two are an error. Empty = 5 and 9, and 4 and 7 for a word at least 10
+  // times as frequent as the typed one, or if that is nowhere. Numbers given
+  // here apply exactly.
+  repeated int32 lengths = 2;
+}
+
+// What a name typed as name:value in a SimpleQuery or an InstantQuery searches,
+// both of which are meant wherever this says SimpleQuery: free text, or with
 // filter an exact value. name:(a b) is a group of such values, name:a and name:b,
 // and name:* finds documents with a value in any of the fields.
 message Qualifier {
@@ -2363,6 +2482,9 @@ message StatsResponse {
   // Node scope only. Set when the previous process on this data directory did
   // not shut down cleanly, until a later start follows a clean shutdown.
   UncleanExitStats unclean_exit = 30;
+  // How many times since the process started the corrections of a typed word were
+  // given up because the search reached search.multiterm-max-terms-examined.
+  uint64 uncorrected_words = 31;
 }
 
 // Cumulative duration histogram. counts[i] is the number of observations at or

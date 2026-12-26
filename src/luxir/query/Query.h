@@ -386,6 +386,9 @@ private:
   // Conservative result for this fixed subtree, independent of the planning
   // context and weight flags. Every successful validateLogical overwrites it.
   mutable Preparation preparation = Preparation::UNKNOWN;
+  // Planning this subtree adds no warning to the request. Logical validation
+  // passes it on to every query below.
+  mutable bool quiet = false;
   // Structural hash, computed once by hash(). Only planning reaches it, and
   // planning runs single-threaded per request; a default copy carries it.
   mutable uint64_t cachedHash = 0;
@@ -408,6 +411,9 @@ public:
   // choose a window and need fresh preparation over the reset's complete
   // input. Preparation/caching provenance is a separate property.
   virtual bool recoverableAsPredicate() const noexcept { return false; }
+
+  // For what a user typed, who has not asked for warnings.
+  void planQuietly() { quiet = true; }
 
   void markPlannerGenerated() {
 #ifndef NDEBUG
@@ -1402,6 +1408,7 @@ public:
     FilterKeyContext filterKeyContext;
     Limits limits;
     std::vector<api::Warning>* warnings = nullptr;
+    bool quiet = false;  // see QuietScope
     std::shared_ptr<QueryPruning> pruning;
     std::shared_ptr<TermHeadsSearch> similarTerms;  // The request's, or made by termHeads().
     std::string_view opName;
@@ -1486,7 +1493,10 @@ public:
       auto found = logicalPlans.find(&query);
       if (found != logicalPlans.end()) return *(Plan*) found->second;
 
-      Plan* plan = std::forward<Create>(create)();
+      Plan* plan = [&] {
+        QuietScope scope(*this, query.quiet);
+        return std::forward<Create>(create)();
+      }();
       auto [inserted, created] = logicalPlans.emplace(&query, plan);
       assert(created);
       return *(Plan*) inserted->second;
@@ -1614,6 +1624,26 @@ public:
       }
       return result;
     }
+
+    // No warning reaches the request in here, if a query says so.
+    class QuietScope {
+      PlanningContext& context;
+      bool outer;
+      std::vector<api::Warning>* warnings;
+
+    public:
+      QuietScope(PlanningContext& context, bool quiet)
+          : context(context), outer(context.quiet), warnings(context.warnings) {
+        if (!quiet) return;
+        context.quiet = true;
+        context.warnings = nullptr;
+      }
+      QuietScope(const QuietScope&) = delete;
+      ~QuietScope() {
+        context.quiet = outer;
+        context.warnings = warnings;
+      }
+    };
 
     // code must have static storage duration. Repeats are dropped.
     void warnOnce(std::string_view code, std::string_view message) {
@@ -2753,6 +2783,8 @@ Query::VerificationWork membershipVerificationWork(const Query& query);
 
 inline void Query::validateLogical(
     PlanningContext& context, float multiplier) const {
+  quiet |= context.quiet;
+  PlanningContext::QuietScope scope(context, quiet);
   uint64_t before = context.preparationVisits;
   validateLogicalImpl(context, multiplier);
 #ifndef NDEBUG

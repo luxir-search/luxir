@@ -18,6 +18,7 @@
 #include <fmt/format.h>
 
 #include "luxir/api/build.h"
+#include "luxir/api/typo_lengths.h"
 #include "luxir/api/weighted_field.h"
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/util/Cursor.h"
@@ -1314,14 +1315,23 @@ private:
       member = value;
     } else if constexpr (std::is_same_v<T, std::span<const std::string_view>>) {
       member = parseStringList(argName);
-    } else if constexpr (std::is_same_v<T, std::span<const api::WeightedField>>) {
-      member = parseWeightedFieldList(argName);
+    } else if constexpr (std::is_same_v<T, std::span<const api::WeightedField>> ||
+                         std::is_same_v<T, std::span<const api::InstantField>>) {
+      member = parseWeightedFieldList<typename T::value_type>(argName);
+    } else if constexpr (std::is_same_v<T, std::span<const api::Popularity>>) {
+      member = parseObjects<api::Popularity>(fn, argName);
     } else if constexpr (std::is_same_v<T, std::span<const api::Query>>) {
       member = parseQueryList(argName);
     } else if constexpr (std::is_same_v<T, std::span<const int32_t>>) {
       member = parseIntList(argName);
     } else if constexpr (std::is_same_v<T, api::map_view<std::string_view, api::Qualifier>>) {
       member = parseQualifierNames(argName);
+    } else if constexpr (std::is_same_v<T, api::Typos>) {
+      member = parseTypos(fn, argName, stops);
+    } else if constexpr (std::is_same_v<T, api::Relax>) {
+      cur.skipWs();
+      if (cur.peek() == '{') parseObject(fn, argName, member);
+      else member.off = !parseBoolValue(argName, stops);
     } else if constexpr (std::is_aggregate_v<T>) {
       parseObject(fn, argName, member);
     } else {
@@ -1500,21 +1510,40 @@ private:
     return {arr, vals.size()};
   }
 
-  std::span<const api::WeightedField> parseWeightedFieldList(std::string_view argName) {
+  template <typename Field>
+  std::span<const Field> parseWeightedFieldList(std::string_view argName) {
     size_t pos = cur.position();
     auto entries = parseStringList(argName);
-    if (entries.empty()) return {};
-    api::WeightedField* fields =
-        (api::WeightedField*)mr.allocate(sizeof(api::WeightedField) * entries.size(),
-                                         alignof(api::WeightedField));
-    for (size_t i = 0; i < entries.size(); i++) {
-      auto& field = *new (&fields[i]) api::WeightedField();
-      if (!api::splitWeightedField(entries[i], field.field, field.weight)) {
+    std::span<const Field> fields;
+    auto* field = api::build::allocArray(fields, entries.size(), mr);
+    for (auto entry : entries) {
+      if (!api::splitWeightedField(entry, field->field, field->weight)) {
         fail(pos, fmt::format("argument '{}': invalid weighted field '{}' (expected name or name^weight)",
-                              argName, entries[i]));
+                              argName, entry));
+      }
+      field++;
+    }
+    return fields;
+  }
+
+  // One object or a list of them.
+  template <typename M>
+  std::span<const M> parseObjects(std::string_view fn, std::string_view argName) {
+    cur.skipWs();
+    std::pmr::vector<M> objects(&mr);
+    if (!cur.consume('[')) {
+      parseObject(fn, argName, objects.emplace_back());
+    } else if (cur.skipWs(); !cur.consume(']')) {
+      for (;;) {
+        parseObject(fn, argName, objects.emplace_back());
+        cur.skipWs();
+        if (cur.consume(']')) break;
+        if (!cur.consume(',')) fail(cur.position(), "expected ',' or ']' in list");
       }
     }
-    return {fields, entries.size()};
+    std::span<const M> out;
+    std::ranges::copy(objects, api::build::allocArray(out, objects.size(), mr));
+    return out;
   }
 
   // [title_t, "*_attr"], each an entry without settings, as the list in JSON.
@@ -1570,6 +1599,41 @@ private:
     auto* arr = (int32_t*)mr.allocate(sizeof(int32_t) * vals.size(), alignof(int32_t));
     for (size_t i = 0; i < vals.size(); i++) arr[i] = vals[i];
     return {arr, vals.size()};
+  }
+
+  // true, false, [4,8], "4,8" or {lengths: [4,8]}, as in JSON.
+  api::Typos parseTypos(std::string_view fn, std::string_view argName, std::string_view stops) {
+    cur.skipWs();
+    size_t pos = cur.position();
+    api::Typos typos;
+    if (cur.peek() == '{') {
+      parseObject(fn, argName, typos);
+      return typos;
+    }
+    std::pmr::vector<int32_t> lengths(&mr);
+    bool read = true;
+    if (cur.peek() == '[') {
+      typos.lengths = parseIntList(argName);
+    } else if (cur.peek() == '$') {
+      const auto& value = parseVarRef()->kind;
+      if (const auto* enabled = std::get_if<bool>(&value)) return {.lengths = {}, .off = !*enabled};
+      if (const auto* list = std::get_if<api::ArrInt>(&value)) {
+        read = std::ranges::all_of(list->v, [](int64_t length) { return std::in_range<int32_t>(length); });
+        lengths.assign(list->v.begin(), list->v.end());
+      } else {
+        const auto* text = std::get_if<std::string_view>(&value);
+        read = text && api::splitTypoLengths(*text, lengths);
+      }
+    } else {
+      std::string_view text = parseStringValue(argName, stops);
+      if (text == "true" || text == "false") return {.lengths = {}, .off = text == "false"};
+      read = api::splitTypoLengths(text, lengths);
+    }
+    if (!lengths.empty()) std::ranges::copy(lengths, api::build::allocArray(typos.lengths, lengths.size(), mr));
+    if (!read || typos.lengths.empty()) {
+      fail(pos, fmt::format("argument '{}' expects true, false, or one or two lengths, like [4,8]", argName));
+    }
+    return typos;
   }
 
   // Raw text for the declared positional slot: verbatim bytes to the first

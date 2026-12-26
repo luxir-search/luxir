@@ -27,8 +27,10 @@ class InputParser {
   using Kind = Unit::Kind;
   using Sign = Unit::Sign;
 
+  SimpleQuerySyntax syntax;
   std::pmr::memory_resource& arena;
   Cursor cur;
+  size_t first;  // byte that is no space
 
   // What waits for the unit right after it: a sign, and the name: of a group.
   Sign sign = Sign::NONE;
@@ -49,14 +51,17 @@ class InputParser {
   std::vector<bool> ignored;  // by position: a '(' that nothing closes
 
 public:
-  InputParser(std::string_view q, std::pmr::memory_resource& arena) : arena(arena), cur(q) { units.reserve(8); }
+  InputParser(std::string_view q, std::pmr::memory_resource& arena, SimpleQuerySyntax syntax)
+      : syntax(syntax), arena(arena), cur(q) {
+    cur.skipWs();
+    first = cur.position();
+    units.reserve(8);
+  }
 
   std::vector<Unit> parse() {
     // Input that is exactly "*" (ignoring whitespace) selects everything
     // (Lucene SimpleQueryParser special case).
     Cursor scan = cur;
-    scan.skipWs();
-    size_t first = scan.position();
     bool star = scan.consume('*');
     scan.skipWs();
     if (star && scan.atEnd()) {
@@ -72,7 +77,7 @@ public:
       open.clear();
       units.clear();
       dropWaiting();
-      cur.seek(0);
+      cur.seek(first);
     }
   }
 
@@ -203,8 +208,8 @@ private:
   }
 
   // At an opening quote: the text up to the closing one, with a ~ suffix.  A
-  // quote without a partner is extraneous: the cursor then stands after it, and
-  // what follows reparses as tokens.
+  // quote without a partner has the rest of the input, or is extraneous: the
+  // cursor then stands after it, and what follows reparses as tokens.
   std::optional<Unit> readQuoted() {
     cur.advance();
     size_t start = cur.position();
@@ -224,6 +229,9 @@ private:
       }
       escaped = false;
       buf.push_back(c);
+    }
+    if (syntax.searchBox) {
+      return Unit{.kind = Kind::PHRASE, .value = {start, cur.position()}, .text = readSince(start)};
     }
     cur.seek(start);
     return std::nullopt;
@@ -285,6 +293,12 @@ private:
     return error == std::errc() ? edits : 0;
   }
 
+  // Whether the sign before the token in buf is a '-' of the token itself.
+  bool minusIsText() const {
+    if (!syntax.searchBox || sign != Sign::PROHIBITED) return false;
+    return waitingStart == first || (buf[0] >= '0' && buf[0] <= '9');
+  }
+
   // Returns whether the token says something.  The name: of a group does not
   // yet: it waits for the group.
   bool readToken(int depth) {
@@ -342,12 +356,20 @@ private:
       return false;
     }
 
-    Unit unit{.kind = Kind::WORD, .value = {valueStart, cur.position()}, .token = readSince(start)};
     if (cur.slice(start, cur.position()) == "*:*") {
       // the traditional Lucene/Solr match-all spelling; escaped it is text
       add({.kind = Kind::ALL, .raw = {start, cur.position()}});
       return true;
     }
+    bool minus = !star && !fuzzy && minusIsText();
+    if (minus && headSize == 0) {
+      start = valueStart = waitingStart;
+      buf.insert(buf.begin(), '-');
+      dropWaiting();
+    }
+
+    Unit unit{.kind = Kind::WORD, .minusUnlessNamed = minus && headSize > 0,
+              .value = {valueStart, cur.position()}, .token = readSince(start)};
     if (fuzzy) {
       unit.kind = Kind::FUZZY;
       cur.advance();
@@ -377,11 +399,11 @@ bool typeableName(std::string_view name) {
   return true;
 }
 
-SimpleQueryInput parseSimpleQueryInput(std::string_view q, std::pmr::memory_resource& arena) {
+SimpleQueryInput parseSimpleQueryInput(std::string_view q, std::pmr::memory_resource& arena, SimpleQuerySyntax syntax) {
   std::string buffer;
   auto input = separateValueMarks(q, buffer);
   if (!buffer.empty()) input = api::build::arenaStr(arena, input);
-  return {q, InputParser(input, arena).parse()};
+  return {q, InputParser(input, arena, syntax).parse()};
 }
 
 } // namespace luxir

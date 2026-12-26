@@ -68,11 +68,11 @@ struct Diversify; struct MatchedQueries; struct Collapse; struct GroupComponent;
 struct Fusion; struct RrfFusion; struct LinearFusion; struct SourceNormalization; struct SortSpec; struct Query;
 struct ToParentQuery; struct ExistsQuery; struct ConstantScoreQuery; struct BoostQuery; struct RescoreQuery; struct KnnQuery; struct Match; struct AnyOfQuery; struct Filter; struct BooleanQuery;
 struct PrefixQuery; struct WildcardQuery; struct RegexQuery; struct FuzzyQuery; struct PhraseQuery; struct SimpleQuery; struct RangeQuery;
-struct GeoBoxQuery; struct GeoDistanceQuery; struct GeoLatLon; struct GeoRing; struct GeoPolygon; struct GeoPolygonQuery; struct ExprQuery; struct WeightedField; struct Qualifier; struct PhraseOptions; struct MultiMatchQuery;
+struct GeoBoxQuery; struct GeoDistanceQuery; struct GeoLatLon; struct GeoRing; struct GeoPolygon; struct GeoPolygonQuery; struct ExprQuery; struct WeightedField; struct Qualifier; struct Typos; struct Relax; struct PhraseOptions; struct MultiMatchQuery;
 struct DisMaxQuery; struct PluginQuery; struct PluginOp;
 struct SparseQuery;
 struct RankFeatureQuery;
-struct MatchPhrasePrefixQuery;
+struct MatchPhrasePrefixQuery; struct InstantQuery; struct InstantField; struct Popularity;
 struct Warning; struct Error;
 struct ExecutionProfile; struct ExecutionProfileOp; struct ExecutionProfilePiece;
 struct TermFilter; struct FieldFacet; struct CompositeFacet; struct CompositeSource; struct CalendarGap; struct RangeFacet; struct QueryBucket; struct QueryFacet;
@@ -1157,6 +1157,7 @@ struct StatsResponse {
   std::optional<StatsTotals> totals;
   std::span<const CollectionStats> collections;
   uint64_t multiterm_expansion_refills = 0;
+  uint64_t uncorrected_words = 0;
   std::optional<MemoryStats> memory;
   std::optional<ServiceStats> service;
   std::optional<SystemStats> system;
@@ -1735,14 +1736,45 @@ struct Qualifier {
   std::span<const WeightedField> fields;
   bool filter = false;
 };
-struct SimpleQuery {                                           // needs Qualifier
+struct Typos {
+  std::span<const int32_t> lengths;
+  bool off = false;
+};
+struct SimpleQuery {                                           // needs Qualifier,Typos
   using Operator = luxir::api::Match_::Operator;
   std::string_view q;
   std::span<const WeightedField> fields;
   map_view<std::string_view, Qualifier> qualifiers;
   std::string_view analyzer;
+  std::optional<Typos> typos;
   Operator operator_ = Operator::OPERATOR_UNSPECIFIED;
   int32_t min_match = 0;
+};
+struct Popularity {
+  std::string_view field;
+  double reference = 0;
+  std::optional<double> strength;
+};
+struct InstantField {
+  std::string_view field;
+  std::optional<float> weight;
+};
+struct Relax {
+  std::optional<int64_t> below;
+  std::optional<int32_t> missing;
+  bool off = false;
+};
+struct InstantQuery {                                          // needs Qualifier,Typos,Relax
+  using Operator = luxir::api::Match_::Operator;
+  std::string_view q;
+  std::span<const InstantField> fields;
+  std::string_view analyzer;
+  map_view<std::string_view, Qualifier> qualifiers;
+  std::span<const Popularity> popularity;
+  std::optional<Relax> relax;
+  std::optional<Typos> typos;
+  std::optional<float> tie;
+  Operator operator_ = Operator::OPERATOR_UNSPECIFIED;
 };
 struct RangeQuery {                                            // needs Val
   using Relation = luxir::api::RangeQuery_::Relation;
@@ -1811,7 +1843,7 @@ struct Query {                                                 // needs Match,An
                ConstantScoreQuery, PrefixQuery, FuzzyQuery, SimpleQuery, RangeQuery, ExprQuery,
                GeoBoxQuery, GeoDistanceQuery, BoostQuery, RescoreQuery, WildcardQuery, RegexQuery,
                AnyOfQuery, MultiMatchQuery, GeoPolygonQuery, DisMaxQuery, PluginQuery, ToParentQuery, SparseQuery,
-               RankFeatureQuery, MatchPhrasePrefixQuery>
+               RankFeatureQuery, MatchPhrasePrefixQuery, InstantQuery>
       kind;
 };
 struct UpdateRequest {                                         // needs CommitParams
@@ -1854,10 +1886,10 @@ LUXIR_TD(Fusion) LUXIR_TD(RrfFusion) LUXIR_TD(LinearFusion) LUXIR_TD(SourceNorma
 LUXIR_TD(ExistsQuery)
 LUXIR_TD(ToParentQuery) LUXIR_TD(ConstantScoreQuery) LUXIR_TD(BoostQuery) LUXIR_TD(RescoreQuery) LUXIR_TD(KnnQuery) LUXIR_TD(Match) LUXIR_TD(AnyOfQuery) LUXIR_TD(Filter) LUXIR_TD(BooleanQuery)
 LUXIR_TD(PrefixQuery) LUXIR_TD(WildcardQuery) LUXIR_TD(RegexQuery) LUXIR_TD(FuzzyQuery) LUXIR_TD(PhraseQuery) LUXIR_TD(SimpleQuery) LUXIR_TD(RangeQuery)
-LUXIR_TD(GeoBoxQuery) LUXIR_TD(GeoDistanceQuery) LUXIR_TD(GeoLatLon) LUXIR_TD(GeoRing) LUXIR_TD(GeoPolygon) LUXIR_TD(GeoPolygonQuery) LUXIR_TD(ExprQuery) LUXIR_TD(WeightedField) LUXIR_TD(Qualifier) LUXIR_TD(PhraseOptions) LUXIR_TD(MultiMatchQuery) LUXIR_TD(DisMaxQuery) LUXIR_TD(PluginQuery) LUXIR_TD(PluginOp)
+LUXIR_TD(GeoBoxQuery) LUXIR_TD(GeoDistanceQuery) LUXIR_TD(GeoLatLon) LUXIR_TD(GeoRing) LUXIR_TD(GeoPolygon) LUXIR_TD(GeoPolygonQuery) LUXIR_TD(ExprQuery) LUXIR_TD(WeightedField) LUXIR_TD(Qualifier) LUXIR_TD(Typos) LUXIR_TD(Relax) LUXIR_TD(PhraseOptions) LUXIR_TD(MultiMatchQuery) LUXIR_TD(DisMaxQuery) LUXIR_TD(PluginQuery) LUXIR_TD(PluginOp)
 LUXIR_TD(SparseQuery) LUXIR_TD(RankFeatureQuery) LUXIR_TD(RankFeatureSaturation)
 LUXIR_TD(RankFeatureLog) LUXIR_TD(RankFeatureSigmoid)
-LUXIR_TD(MatchPhrasePrefixQuery)
+LUXIR_TD(MatchPhrasePrefixQuery) LUXIR_TD(InstantQuery) LUXIR_TD(InstantField) LUXIR_TD(Popularity)
 LUXIR_TD(Warning) LUXIR_TD(Error) LUXIR_TD(ExecutionProfile) LUXIR_TD(ExecutionProfileOp)
 LUXIR_TD(ExecutionProfilePiece) LUXIR_TD(TermFilter) LUXIR_TD(FieldFacet) LUXIR_TD(CalendarGap) LUXIR_TD(RangeFacet)
 LUXIR_TD(QueryBucket) LUXIR_TD(QueryFacet)
@@ -1907,10 +1939,10 @@ LUXIR_ENTRY(Query) LUXIR_ENTRY(ExistsQuery) LUXIR_ENTRY(ToParentQuery) LUXIR_ENT
 LUXIR_ENTRY(KnnQuery) LUXIR_ENTRY(Match) LUXIR_ENTRY(AnyOfQuery) LUXIR_ENTRY(Filter) LUXIR_ENTRY(BooleanQuery)
 LUXIR_ENTRY(PrefixQuery) LUXIR_ENTRY(WildcardQuery) LUXIR_ENTRY(RegexQuery) LUXIR_ENTRY(FuzzyQuery) LUXIR_ENTRY(PhraseQuery) LUXIR_ENTRY(SimpleQuery)
 LUXIR_ENTRY(RangeQuery) LUXIR_ENTRY(GeoBoxQuery) LUXIR_ENTRY(GeoDistanceQuery) LUXIR_ENTRY(GeoPolygonQuery) LUXIR_ENTRY(ExprQuery)
-LUXIR_ENTRY(WeightedField) LUXIR_ENTRY(Qualifier) LUXIR_ENTRY(PhraseOptions) LUXIR_ENTRY(MultiMatchQuery) LUXIR_ENTRY(DisMaxQuery) LUXIR_ENTRY(PluginQuery) LUXIR_ENTRY(PluginOp)
+LUXIR_ENTRY(WeightedField) LUXIR_ENTRY(Qualifier) LUXIR_ENTRY(Typos) LUXIR_ENTRY(Relax) LUXIR_ENTRY(PhraseOptions) LUXIR_ENTRY(MultiMatchQuery) LUXIR_ENTRY(DisMaxQuery) LUXIR_ENTRY(PluginQuery) LUXIR_ENTRY(PluginOp)
 LUXIR_ENTRY(SparseQuery) LUXIR_ENTRY(RankFeatureQuery) LUXIR_ENTRY(RankFeatureSaturation)
 LUXIR_ENTRY(RankFeatureLog) LUXIR_ENTRY(RankFeatureSigmoid)
-LUXIR_ENTRY(MatchPhrasePrefixQuery)
+LUXIR_ENTRY(MatchPhrasePrefixQuery) LUXIR_ENTRY(InstantQuery) LUXIR_ENTRY(InstantField) LUXIR_ENTRY(Popularity)
 LUXIR_ENTRY(Warning) LUXIR_ENTRY(Error) LUXIR_ENTRY(ExecutionProfile) LUXIR_ENTRY(ExecutionProfileOp)
 LUXIR_ENTRY(ExecutionProfilePiece) LUXIR_ENTRY(TermFilter) LUXIR_ENTRY(FieldFacet)
 LUXIR_ENTRY(CalendarGap) LUXIR_ENTRY(RangeFacet) LUXIR_ENTRY(QueryBucket) LUXIR_ENTRY(QueryFacet)

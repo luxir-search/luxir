@@ -1995,30 +1995,54 @@ TypoQuery::TypoQuery(const TypedWords& typed, float tie, int32_t minMatch, int32
   }));
 }
 
-Query* TypoQuery::relaxed(ParseContext& context, const StepSlot& steps, std::string_view type, const TypedWords& typed,
-                          float tie, const Relax& relax) {
+TypoSteps::TypoSteps(ParseContext& context, const TypoQuery::Relax& relax, ListStep* list, int32_t step)
+    : context(context), relax(relax), list(list), step(step), choice(list ? &list->spellings : nullptr) {}
+
+Query* TypoSteps::build(ParseContext& context, const StepSlot& steps, std::string_view type, const TypoQuery::Relax& relax,
+                        std::function_ref<Query*(TypoSteps& queries)> make) {
   if (relax.below < 0) throw RequestError(std::format("{}: relax.below must not be negative (got {})", type, relax.below));
-  if (relax.missing < 0 || relax.missing > MAX_OMISSIONS) {
-    throw RequestError(std::format("{}: relax.missing must be between 0 and {} (got {})", type, MAX_OMISSIONS, relax.missing));
+  if (relax.missing < 0 || relax.missing > TypoQuery::MAX_OMISSIONS) {
+    throw RequestError(std::format("{}: relax.missing must be between 0 and {} (got {})", type, TypoQuery::MAX_OMISSIONS,
+                                   relax.missing));
   }
-  auto make = [&](int32_t step, SpellingChoice* choice) {
+  if (relax.below == 0) {
+    TypoSteps first(context, relax, nullptr, 0);
+    return make(first);
+  }
+  return steps.build(context, type, "all words with any correction", [&](ListStep* list) -> StepSlot::Form {
+    TypoSteps queries(context, relax, list, list ? list->step : 1);
+    Query* query = make(queries);
+    return {query, queries.goesOn ? relax.below : 0};
+  });
+}
+
+Query* TypoSteps::add(const TypedWords& typed, float tie, int32_t minMatch, bool mayLack) {
+  assert(!mayLack || minMatch == 0);
+  SpellingChoice* chosen = nullptr;
+  if (list) {
+    if (!*choice) *choice = context.pool.make<SpellingChoice>(list->record->budget, *list->record);
+    chosen = *choice;
+    assert(!chosen->typed || chosen->isFor(typed));
+    choice = &chosen->next;
+  }
+  auto form = [&](int32_t step, int32_t missing) {
     TypedWords ofStep = typed;
     if (step == 0) ofStep.rules.loosest = std::min(typed.rules.loosest, Reading::SPACING);
-    return context.pool.make<TypoQuery>(ofStep, tie, 0, std::min(step, relax.missing), choice);
+    return context.pool.make<TypoQuery>(ofStep, tie, minMatch, std::min(step, missing), chosen);
   };
-  if (relax.below == 0) return make(0, nullptr);
-  return steps.build(context, type, "all words with any correction", [&](ListStep* list) -> StepSlot::Form {
-    if (list && !list->spellings) {
-      list->spellings = context.pool.make<SpellingChoice>(list->record->budget, *list->record);
-    }
-    SpellingChoice* choice = list ? list->spellings : nullptr;
-    int32_t step = list ? list->step : 0;
-    auto* query = make(step, choice);
-    if (list && query->getOmissions() > 0) list->words = query;
-    // A step that cannot find more is left out, and so are those behind it.
-    int64_t enough = query->equals(*make(step + 1, choice)) ? 0 : relax.below;
-    return {list ? query : context.pool.make<TypoQuery>(typed, tie, 0), enough};
-  });
+  int32_t missing = mayLack ? relax.missing : 0;
+  if (!list) {
+    goesOn |= !form(0, missing)->equals(*form(1, missing));
+    return form(step, 0);
+  }
+  auto* query = form(step, missing);
+  // A step that cannot find more is left out, and so are those behind it.
+  goesOn |= !query->equals(*form(step + 1, missing));
+  if (query->getOmissions() > 0) {
+    assert(!list->words);
+    list->words = query;
+  }
+  return query;
 }
 
 const Spellings& TypoQuery::spellings(Context& context) const {

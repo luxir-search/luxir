@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <functional>
 #include <optional>
 
 #include "ListStep.h"
@@ -30,10 +31,10 @@ class TypoQuery final : public Query {
 public:
   static constexpr int32_t MAX_OMISSIONS = 2;
 
-  // What a list does to find more. First it has the documents with all words, and
-  // corrections only of those that are nowhere. While these are fewer than `below`, they are
-  // joined by those with any correction or a word less, and then by those with one less
-  // again, up to `missing`. With `below` 0 it stays with the first.
+  // What a list does to find more, see TypoSteps. First it has the documents with all
+  // words, and corrections only of those that are nowhere. While these are fewer than
+  // `below`, they are joined by those with any correction or a word less, and then by
+  // those with one less again, up to `missing`. With `below` 0 it stays with the first.
   struct Relax {
     int64_t below = 20;
     int32_t missing = MAX_OMISSIONS;
@@ -65,10 +66,6 @@ public:
   // document lack some nevertheless, as many as omissions says. It always has the needed
   // ones, and one at least.
   TypoQuery(const TypedWords& typed, float tie, int32_t minMatch, int32_t omissions = 0, SpellingChoice* choice = nullptr);
-  // The query of a request that relaxes: the step of its list, or where `steps` has none all
-  // words with any correction. A query that does not is just made, and never has steps.
-  static Query* relaxed(ParseContext& context, const StepSlot& steps, std::string_view type, const TypedWords& typed,
-                        float tie, const Relax& relax);
 
   const TypedWords& getTyped() const { return typed; }
   float getTie() const { return tie; }
@@ -92,6 +89,31 @@ public:
   Query::Weight* createWeight(Context& context, int32_t flags, float multiplier = 1.0f) override;
   void visitImpl(QueryVisitor& visitor, Context& context, float boost) const override;
   bool recoverableAsPredicate() const noexcept override { return true; }
+};
+
+// The typo queries of a query that relaxes. They go on together: all are in the step of
+// the list, and there is a next one if any of them has another form there. Each step
+// makes the same ones in the same order.
+class TypoSteps {
+  ParseContext& context;
+  const TypoQuery::Relax& relax;
+  // Null for the first step alone, or if there is no list every correction at once.
+  ListStep* list;
+  int32_t step;
+  SpellingChoice** choice;  // of the next query
+  bool goesOn = false;
+
+  TypoSteps(ParseContext& context, const TypoQuery::Relax& relax, ListStep* list, int32_t step);
+
+public:
+  // The query that `make` builds of the ones it adds: in the step of its list, or all words
+  // with any correction where `steps` has no list. If it does not relax, it is in its first
+  // step everywhere.
+  static Query* build(ParseContext& context, const StepSlot& steps, std::string_view type, const TypoQuery::Relax& relax,
+                      std::function_ref<Query*(TypoSteps& queries)> make);
+
+  // See TypoQuery. Documents may lack words of one query only, one that needs all places.
+  Query* add(const TypedWords& typed, float tie, int32_t minMatch, bool mayLack);
 };
 
 } // namespace luxir

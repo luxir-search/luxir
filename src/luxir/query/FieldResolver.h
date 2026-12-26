@@ -147,6 +147,8 @@ public:
         + "'; the operation must run in that view through Domain 'to'");
   }
 
+  bool explains() const { return explanations != nullptr; }
+
   // Adds a line to ?explain=resolved (a no-op outside explain), e.g. what a
   // plugin query resolved its parameters to. Repeats are dropped.
   void note(std::string text) {
@@ -174,6 +176,12 @@ public:
     }
     return *found->second;
   }
+
+  // What analyzes text for a text field: the analyzer that the request names, or
+  // its own.
+  TokenChain& textChain(const ResolvedFieldHandle& target, const Analyzer* named) {
+    return named ? analyzerChain(*named) : *chain(target);
+  }
 };
 
 struct ResolvedWeightedField {
@@ -183,6 +191,25 @@ struct ResolvedWeightedField {
 
   FieldType& type() const { return *target->fieldType; }
 };
+
+// Fields in groups that one analysis of a text can serve.
+struct FieldGroups {
+  std::vector<int32_t> group;  // of each field
+  std::vector<size_t> first;   // the first field of each group, in the order of the fields
+};
+
+// alike(a, b) tells whether two field types belong into one group.
+template <typename Alike>
+FieldGroups groupFields(std::span<const ResolvedWeightedField> fields, Alike&& alike) {
+  FieldGroups out;
+  out.group.reserve(fields.size());
+  for (size_t i = 0; i < fields.size(); i++) {
+    auto found = std::ranges::find_if(out.first, [&](size_t j) { return alike(fields[j].type(), fields[i].type()); });
+    out.group.push_back((int32_t)(found - out.first.begin()));
+    if (found == out.first.end()) out.first.push_back(i);
+  }
+  return out;
+}
 
 // The weighted fields of `query`, one per physical target. One named twice
 // keeps its first place and its largest weight. resolve(name, add) calls

@@ -4,8 +4,10 @@
 #include "luxir/query/SimpleQueryLowering.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <functional>
+#include <map>
 #include <optional>
 #include <ranges>
 #include <tuple>
@@ -18,7 +20,9 @@
 
 #include "luxir/analysis/AnalysisRegistry.h"
 #include "luxir/api/build.h"
+#include "luxir/query/TypedText.h"
 #include "luxir/schema/FieldPattern.h"
+#include "luxir/util/Cursor.h"
 #include "luxir/util/ApiError.h"
 
 namespace luxir {
@@ -43,18 +47,25 @@ class SimpleQueryLowering {
   struct Scope {
     Binding binding;
     const Scope* outer = nullptr;
+    bool excluded = false;  // inside of -( ... ), where words are only what was typed
   };
 
   struct Lowered {
-    const api::Query* q;  // null says nothing
+    SimpleQueryNode q;
     bool filter = false;  // nothing in it scores: the parentheses of (year:1965) add nothing
     bool silent = false;  // nothing in it says what to search for: "&" in a text field
+    // A plain word that may be spelled differently: what it searches, its text,
+    // and whether a name says so.  q finds it as it is.
+    std::span<const Field> fields{};
+    std::string_view text{};
+    bool named = false;
   };
 
   // A unit of one level that is no exclusion.
   struct Operand : Lowered {
     bool plus = false;         // '+' before it
     bool alternative = false;  // to the operand before it
+    int32_t at = 0;            // one more than the operand before it, unless something divides the two
   };
 
   // One clause list as it is typed: the top level or one group.  Exclusions
@@ -66,15 +77,19 @@ class SimpleQueryLowering {
     bool reaches = false;  // a '|' here would lead back to the last operand
     bool pipe = false;     // a '|' that does stands before the next unit
     bool tied = false;     // the last operand is what follows a name that is text
+    int32_t at = 0;        // of the next operand
   };
 
   using Entry = std::pair<std::string_view, api::Qualifier>;
 
   struct Clause {
-    const api::Query* q;
-    bool required;
+    SimpleQueryNode q;
+    bool required = false;
     bool plus = false;
+    const Operand* operand = nullptr;  // that it is, if it is only one
   };
+  using Clauses = boost::container::small_vector<Clause, 8>;
+  using Filters = boost::container::small_vector<SimpleQueryNode, 4>;
 
   const SimpleQueryOptions& opts;
   const Analyzer* analyzer = nullptr;  // that the request names for its text fields
@@ -84,6 +99,7 @@ class SimpleQueryLowering {
   api::build::SpanBuilder<api::Warning> warnings;
   Scope request;
   boost::unordered_flat_map<std::string, Binding> ownNames;  // by the name in small letters
+  const Unit* unfinished = nullptr;  // the last unit of a search box, which may still be typed
   // The qualifiers without fields, in the order in which they are asked: names
   // before patterns, the longest first, and then in byte order.
   std::vector<const Entry*> schemaNames;
@@ -97,6 +113,9 @@ public:
     if (!opts.fieldResolver) localFields.emplace(*opts.schema);
     if (!opts.analyzer.empty()) analyzer = globalAnalysisRegistry().compiledAnalyzer(opts.analyzer).get();
     request.binding.fields = list(textFields(opts.fields));
+    if (opts.weighByOrder && resolver().explains()) {
+      resolver().note(fmt::format("{} fields:{}", opts.query, weighted(request.binding.fields)));
+    }
     for (const Entry& entry : opts.qualifiers) {
       const auto& [name, qualifier] = entry;
       try {
@@ -110,9 +129,9 @@ public:
         }
         binding = bind(name, qualifier);
       } catch (const RequestError& e) {
-        throw RequestError(fmt::format("simple_query qualifier '{}': {}", name, e.what()), e.code);
+        throw RequestError(fmt::format("{} qualifier '{}': {}", opts.query, name, e.what()), e.code);
       } catch (const std::runtime_error& e) {
-        throw std::runtime_error(fmt::format("simple_query qualifier '{}': {}", name, e.what()));
+        throw std::runtime_error(fmt::format("{} qualifier '{}': {}", opts.query, name, e.what()));
       }
     }
     std::ranges::sort(schemaNames, {}, [&](const Entry* e) {
@@ -122,12 +141,13 @@ public:
   }
 
   SimpleQueryResult run(std::string_view q) {
-    auto input = parseSimpleQueryInput(q, arena);
+    auto input = parseSimpleQueryInput(q, arena, {opts.searchBox});
+    if (opts.searchBox && !input.units.empty()) unfinished = &input.units.back();
     // min_match applies over the top-level USER clauses (never to a leaf's
     // per-field expansion, which is also a BooleanQuery - the shapes are
     // indistinguishable downstream, so the decision lives here).
     Lowered root = lower(input.units, request, opts.min_match);
-    return {root.filter ? withoutScore(root.q) : root.q, warnings.finish()};
+    return {root.filter ? withoutScore(root.q) : root.q, root.silent, warnings.finish()};
   }
 
 private:
@@ -135,22 +155,39 @@ private:
 
   // The fields of a list that free text expands over.
   std::vector<Field> textFields(std::span<const api::WeightedField> requested) {
-    return resolveWeightedFields(requested, "simple_query", [&](std::string_view f, auto&& add) {
+    auto fields = resolveWeightedFields(requested, opts.query, [&](std::string_view f, auto&& add) {
       const ResolvedFieldHandle* target;
       try {
         target = &resolver().resolve(f, OpClass::SEARCH);
       } catch (const RequestError& e) {
         if (e.code == "retrieval_only") throw;
         throw std::runtime_error(fmt::format(
-            "simple_query 'fields' entry '{}' is not a queryable text/string/id field: {}", f, e.what()));
+            "{} 'fields' entry '{}' is not a queryable text/string/id field: {}", opts.query, f, e.what()));
       }
-      target->fieldType->requireCapability(FieldType::FREE_TEXT, "simple_query fields", f);
+      target->fieldType->requireCapability(FieldType::FREE_TEXT, fmt::format("{} fields", opts.query), f);
       if (!target->fieldType->indexed()) {
         throw std::runtime_error(fmt::format(
-            "simple_query 'fields' entry '{}' is not a queryable text/string/id field", f));
+            "{} 'fields' entry '{}' is not a queryable text/string/id field", opts.query, f));
       }
       add(f, *target);
     });
+    if (opts.words && std::ranges::any_of(fields, isText)) {
+      const std::string& path = fields.front().target->path;
+      for (const Field& f : fields) {
+        if (f.target->path == path) continue;
+        throw RequestError(fmt::format("{} mixes nested paths '{}' and '{}' in fields whose words are looked up "
+                                       "together; use explicit to_parent queries", opts.query, path, f.target->path));
+      }
+    }
+    if (opts.weighByOrder) weighByOrder(requested, fields);
+    return fields;
+  }
+
+  // The order of a list says which fields count more, but not if any weight is
+  // written: then the fields without one count 1.
+  static void weighByOrder(std::span<const api::WeightedField> requested, std::vector<Field>& fields) {
+    if (std::ranges::any_of(requested, [](const auto& f) { return f.weight.has_value(); })) return;
+    for (size_t i = 0; i < fields.size(); i++) fields[i].weight = 1.0f / (float)(2 * i + 1);
   }
 
   Binding bind(std::string_view name, const api::Qualifier& qualifier) {
@@ -196,18 +233,21 @@ private:
       switch (unit.kind) {
         case Kind::PIPE:
           level.pipe = level.reaches;
+          level.at++;
           break;
         case Kind::TOO_DEEP:
+          level.at++;
           warn("depth_clamped",
                "parenthesis nesting exceeds the supported depth; deeper parentheses are ignored");
           break;
         case Kind::GROUP: {
-          auto inside = [&](const Scope& s) { return lower(units.subspan(i + 1, unit.members), s, 0); };
           std::optional<Binding> named;
           if (!unit.head.empty()) named = bindingOf(unit.name());
-          if (named) add(level, unit.sign, inside({*named, &scope}));
-          else if (unit.head.empty()) add(level, unit.sign, inside(scope));
-          else addWithTextName(level, unit, scope, [&] { return inside(scope); });
+          Scope inside = named ? Scope{*named, &scope} : scope;
+          inside.excluded = scope.excluded || unit.sign == Sign::PROHIBITED;
+          auto group = [&] { return lower(units.subspan(i + 1, unit.members), inside, 0); };
+          if (named || unit.head.empty()) add(level, unit.sign, group());
+          else addWithTextName(level, unit, scope, group);
           i += unit.members;
           break;
         }
@@ -218,16 +258,17 @@ private:
           break;
       }
     }
-    return finish(level, minMatch);
+    return finish(level, minMatch, &scope == &request);
   }
 
   // Add a unit to its level.  '-' always excludes.  An exclusion is no
   // alternative, but '|' on both sides of it reaches through: `a | -b | c` is
-  // a or c, without b.  A null query (empty group or phrase) just consumes the
+  // a or c, without b.  An empty node (empty group or phrase) just consumes the
   // sign and the '|'.
   void add(Level& level, Sign sign, Lowered unit) {
     bool pipe = std::exchange(level.pipe, false);
-    if (unit.q == nullptr) return;
+    if (!unit.q || sign != Sign::NONE) level.at++;
+    if (!unit.q) return;
     if (sign == Sign::PROHIBITED) {
       level.exclusions.push_back(unit);
       level.reaches = pipe;
@@ -239,7 +280,7 @@ private:
       Lowered& name = level.operands.back();
       name = both(name, phrase);
     }
-    level.operands.push_back({unit, sign == Sign::REQUIRED, pipe});
+    level.operands.push_back({unit, sign == Sign::REQUIRED, pipe, level.at++});
     level.reaches = true;
   }
 
@@ -253,15 +294,25 @@ private:
 
   // Leave out what says nothing, with its sign, but not all that a level holds:
   // the artist "!!!" can be typed.  Alternatives that lose their first stay
-  // alternatives of each other.
+  // alternatives of each other.  Only punctuation leaves nothing that divides the
+  // words around it.
   bool dropSilent(Level& level) {
     auto speaks = [](const Lowered& l) { return !l.silent; };
     if (std::ranges::all_of(level.operands, speaks) && std::ranges::all_of(level.exclusions, speaks)) return false;
     if (std::ranges::none_of(level.operands, speaks) && std::ranges::none_of(level.exclusions, speaks)) return true;
+    auto divides = [&](const Operand& o) {
+      return o.fields.empty() || std::ranges::any_of(o.fields, [&](const Field& f) {
+        return isText(f) && textChain(f).hasWord(o.text);
+      });
+    };
     bool lostFirst = false;
+    int32_t closed = 0;
     for (Operand& o : level.operands) {
-      if (o.silent) lostFirst |= !o.alternative;
-      else if (std::exchange(lostFirst, false)) o.alternative = false;
+      o.at -= closed;
+      if (o.silent) {
+        lostFirst |= !o.alternative;
+        closed += !divides(o);
+      } else if (std::exchange(lostFirst, false)) o.alternative = false;
     }
     auto erase = [&](auto& list) { list.erase(std::ranges::remove_if(list, std::not_fn(speaks)).begin(), list.end()); };
     erase(level.operands);
@@ -280,10 +331,10 @@ private:
   // filters are one filter.  Beside any other alternative a filter adds no
   // score, and the run is a single clause under OR as well: min_match counts
   // what is searched for, so a filter has no vote of its own.
-  Lowered finish(Level& level, int32_t minMatch) {
+  Lowered finish(Level& level, int32_t minMatch, bool whole = false) {
     bool silent = dropSilent(level);
-    boost::container::small_vector<Clause, 8> clauses;
-    boost::container::small_vector<const api::Query*, 4> filters;
+    Clauses clauses;
+    Filters filters;
     auto eachRun = [&](auto&& f) {
       std::span<Operand> operands = level.operands;
       for (size_t i = 0, next; i < operands.size(); i = next) {
@@ -316,12 +367,13 @@ private:
       for (const Operand& o : run) {
         if (satisfied && o.filter && !o.plus) continue;
         if (onlyFilters) filters.push_back(o.q);
-        else clauses.push_back({o.q, !group && (defaultAnd || o.plus), o.plus});
+        else clauses.push_back({o.q, !group && (defaultAnd || o.plus), o.plus, &o});
       }
     });
     if (clauses.empty() && filters.empty() && std::ranges::any_of(level.exclusions, &Lowered::filter)) {
       filters.push_back(matchAll());
     }
+    if (opts.words) gatherWords(clauses, filters, minMatch, whole);
     return {collapse(clauses, filters, level.exclusions, minMatch), clauses.empty() && !filters.empty(), silent};
   }
 
@@ -340,48 +392,210 @@ private:
   // inapplicable, because whether it applies is contingent on what the end user
   // typed and a query writer should not have to know user input to author a
   // warning-free query.
-  const api::Query* collapse(std::span<const Clause> clauses, std::span<const api::Query* const> filters,
-                             std::span<const Lowered> exclusions, int32_t minMatch) {
+  SimpleQueryNode collapse(std::span<const Clause> clauses, std::span<const SimpleQueryNode> filters,
+                           std::span<const Lowered> exclusions, int32_t minMatch) {
     size_t total = clauses.size() + filters.size() + exclusions.size();
-    if (total == 0) return nullptr;
+    if (total == 0) return {};
     if (total == 1 && clauses.size() == 1 && !clauses[0].plus) return clauses[0].q;
     if (total == 1 && filters.size() == 1) return filters[0];
-    api::BooleanQuery bq;
-    auto bucket = [&](bool required, std::span<const api::Query>& out) {
+    SimpleQueryClauses lists;
+    auto bucket = [&](bool required, std::span<const SimpleQueryNode>& out) {
       auto* clause = api::build::allocArray(
           out, (size_t)std::ranges::count(clauses, required, &Clause::required), arena);
       for (const Clause& c : clauses) {
-        if (c.required == required) *clause++ = *c.q;
+        if (c.required == required) *clause++ = c.q;
       }
     };
-    bucket(true, bq.required);
-    bucket(false, bq.optional);
-    auto* filter = api::build::allocArray(bq.filter, filters.size(), arena);
-    for (const api::Query* q : filters) *filter++ = *q;
-    auto* excluded = api::build::allocArray(bq.prohibited, exclusions.size(), arena);
-    for (const Lowered& l : exclusions) *excluded++ = *l.q;
-    if (total == exclusions.size()) bq.required = {matchAll(), 1};  // required and positionally non-scoring
-    if (bq.required.empty() && !bq.optional.empty()) {
-      bq.min_match = filters.empty() ? minMatch : std::max(minMatch, 1);  // the engine clamps to the count
+    bucket(true, lists.required);
+    bucket(false, lists.optional);
+    lists.filter = nodes(filters);
+    lists.prohibited = nodes(exclusions, &Lowered::q);
+    if (total == exclusions.size()) lists.required = nodes(std::array{matchAll()});  // required and positionally non-scoring
+    if (lists.required.empty() && !lists.optional.empty()) {
+      lists.min_match = filters.empty() ? minMatch : std::max(minMatch, 1);  // the engine clamps to the count
     }
-    return node(bq);
+    return node(lists);
   }
 
-  const api::Query* anyOf(std::span<const Operand> operands) {
-    if (operands.size() == 1) return operands[0].q;
-    api::BooleanQuery bq;
-    auto* clause = api::build::allocArray(bq.optional, operands.size(), arena);
-    for (const Operand& o : operands) *clause++ = *o.q;
-    return node(bq);
+  SimpleQueryNode anyOf(std::span<const Operand> operands) {
+    Clauses any;
+    for (const Operand& o : operands) any.push_back({o.q, false, false, &o});
+    Filters filters;
+    int32_t minMatch = 0;
+    if (opts.words) gatherWords(any, filters, minMatch);
+    return collapse(any, filters, {}, minMatch);
   }
 
   // Only a filter list keeps a clause from scoring.
-  const api::Query* withoutScore(const api::Query* q) {
-    const auto* boolean = std::get_if<api::BooleanQuery>(&q->kind);
-    if (boolean && !boolean->filter.empty() && boolean->required.empty() && boolean->optional.empty()) return q;
-    api::BooleanQuery bq;
-    bq.filter = {q, 1};
-    return node(bq);
+  SimpleQueryNode withoutScore(SimpleQueryNode q) {
+    const auto* lists = q.clauses;
+    if (lists && !lists->filter.empty() && lists->required.empty() && lists->optional.empty()) return q;
+    return node({.filter = nodes(std::array{q})});
+  }
+
+  // ---- words that may be spelled differently ----
+
+  // An order in which only the same fields with the same weights are equal.
+  static bool fieldsBefore(std::span<const Field> a, std::span<const Field> b) {
+    return std::ranges::lexicographical_compare(a, b, [](const Field& x, const Field& y) {
+      return std::tie(x.target->physicalName, x.weight) < std::tie(y.target->physicalName, y.weight);
+    });
+  }
+
+  static bool isPlainWord(const Operand* o) { return o && !o->silent && !o->fields.empty(); }
+
+  // Words that are looked up together.
+  struct Gathered {
+    std::vector<const Operand*> operands{};
+    TypedText text{};
+    bool mayLack = false;
+
+    std::span<const Field> fields() const { return operands.front()->fields; }
+    int32_t places() const { return (int32_t)text.words.places.size(); }
+  };
+
+  // If a request may relax the list, a word can be missing that has no '+' and no
+  // name.  That is asked here, as such words can be in one query with others.
+  Gathered gather(std::vector<const Operand*> operands, bool relaxes = false) {
+    auto isFree = [](const Operand* o) { return !o->plus && !o->named; };
+    bool mayLack = relaxes && std::ranges::any_of(operands, isFree);
+    std::vector<TypedText::Unit> units;
+    for (const Operand* o : operands) {
+      if (!units.empty()) units.back().barrier = o->at != operands[units.size() - 1]->at + 1;
+      units.push_back({.text = o->text, .needed = mayLack && !isFree(o)});
+    }
+    Gathered words{.operands = std::move(operands), .mayLack = mayLack};
+    words.text = readTypedText(units, words.fields(), analyzer, resolver(), arena);
+    words.text.words.rules = *opts.words;
+    return words;
+  }
+
+  SimpleQueryNode node(const Gathered& words, int32_t minMatch) {
+    auto* out = api::build::allocMessage<SimpleQueryWords>(arena);
+    *out = {words.text.words, minMatch < words.places() ? minMatch : 0, opts.tie, words.mayLack};
+    return {.words = out, .path = words.fields().front().target->path};
+  }
+
+  // The operator holds for the places of a unit as for the units of a list: with
+  // AND, wi-fi needs both of its places wherever it stands, with OR one.
+  SimpleQueryNode alone(const Operand* operand) { return node(noted(gather({operand})), defaultAnd ? 0 : 1); }
+
+  // Tells ?explain=resolved which words are looked up together.
+  Gathered noted(Gathered words) {
+    if (!resolver().explains()) return words;
+    std::string typed;
+    for (const Operand* o : words.operands) fmt::format_to(std::back_inserter(typed), " {}", o->text);
+    resolver().note(fmt::format("{} {}:{} in{}", opts.query, opts.words->loosest == Reading::CORRECTED ? "typos" : "words",
+                                typed, weighted(words.fields())));
+    return words;
+  }
+
+  static std::string weighted(std::span<const Field> fields) {
+    std::string out;
+    for (const Field& f : fields) {
+      fmt::format_to(std::back_inserter(out), "{} {}^{}", out.empty() ? "" : ",", f.target->physicalName, f.weight);
+    }
+    return out;
+  }
+
+  // Plain words of a list with the same fields and occurrence are looked up
+  // together, in the order they are typed: a document may have two of them
+  // written as one, and the reading of the whole decides how they score.  A unit
+  // of several places is with others only if the list asks of its clauses what
+  // the operator asks of places.  In a nested path each unit is alone, as each
+  // may be in another child.
+  //
+  // minMatch counts places, and every other clause as one.  It is cut to the
+  // number of clauses first, so that a unit of several places asks for no more
+  // than one word does.
+  //
+  // Only what the whole input requires of the document itself can relax: a word
+  // in parentheses or beside a '|' belongs to them.
+  void gatherWords(Clauses& clauses, Filters& filters, int32_t& minMatch, bool whole = false) {
+    minMatch = std::min(minMatch, (int32_t)clauses.size());
+    bool votes = std::ranges::none_of(clauses, &Clause::required);  // or else optional clauses only rank
+    // Anyone can type a name of its own for each word, if a pattern allows them.
+    auto alike = [](const Clause& a, const Clause& b) {
+      return a.required != b.required ? a.required : fieldsBefore(a.operand->fields, b.operand->fields);
+    };
+    std::map<Clause, std::vector<const Operand*>, decltype(alike)> lists;
+    for (const Clause& c : clauses) {
+      if (isPlainWord(c.operand)) lists[c].push_back(c.operand);
+    }
+    Clauses out;
+    std::vector<std::pair<size_t, Gathered>> voting;  // and where in out
+    for (const Clause& clause : clauses) {
+      if (!isPlainWord(clause.operand)) {
+        out.push_back(clause);
+        continue;
+      }
+      const auto& operands = lists[clause];
+      if (operands.front() != clause.operand) continue;
+      bool sameDocument = operands.front()->fields.front().target->path == resolver().path();
+      bool relaxes = whole && clause.required && sameDocument;
+      Gathered words = gather(operands, relaxes);
+      std::vector<const Operand*> together;
+      for (size_t u = 0; u < operands.size(); u++) {
+        const auto& unit = words.text.units[u];
+        if (unit.apart) out.push_back({operands[u]->q, clause.required});
+        else if (sameDocument && (unit.places == 1 || clause.required == defaultAnd)) together.push_back(operands[u]);
+        else out.push_back({alone(operands[u]), clause.required});
+      }
+      if (together.empty()) continue;
+      words = noted(together.size() < operands.size() ? gather(together, relaxes) : std::move(words));
+      if (!clause.required && votes) voting.emplace_back(out.size(), std::move(words));
+      out.push_back({!clause.required && votes ? SimpleQueryNode{} : node(words, clause.required ? 0 : 1), clause.required});
+    }
+    clauses = std::move(out);
+    if (!voting.empty()) countPlaces(clauses, voting, filters, minMatch);
+  }
+
+  // The queries of the words that minMatch counts, and what it is for the clauses
+  // then.  Words without others beside them count for themselves.  Otherwise a
+  // filter has the ways to reach the number, and the clauses only score.
+  void countPlaces(Clauses& clauses, std::span<const std::pair<size_t, Gathered>> voting, Filters& filters,
+                   int32_t& minMatch) {
+    auto placesOf = [](const auto& words) { return words.second.places(); };
+    const auto& most = *std::ranges::max_element(voting, {}, placesOf);
+    int32_t all = (int32_t)(clauses.size() - voting.size());
+    for (const auto& words : voting) all += placesOf(words);
+    auto put = [&](int32_t places) {
+      for (const auto& [at, words] : voting) clauses[at].q = node(words, places);
+    };
+    if (minMatch >= all) {
+      put(0);
+      minMatch = (int32_t)clauses.size();
+      return;
+    }
+    if (clauses.size() == 1) {
+      put(std::max(minMatch, 1));
+      minMatch = 0;
+      return;
+    }
+    put(1);
+    if (minMatch <= 1 || placesOf(most) == 1) return;
+
+    // Only one list of words counts its places here.  The units of another one,
+    // for other fields, are clauses.
+    std::vector<SimpleQueryNode> others;
+    for (size_t i = 0, next = 0; i < clauses.size(); i++) {
+      const auto* words = next < voting.size() && voting[next].first == i ? &voting[next++] : nullptr;
+      if (!words || placesOf(*words) == 1) {
+        others.push_back(clauses[i].q);
+      } else if (words != &most) {
+        for (const Operand* o : words->second.operands) others.push_back(alone(o));
+      }
+    }
+    std::vector<SimpleQueryNode> ways;
+    auto beside = nodes(others);
+    for (int32_t n = std::max(0, minMatch - (int32_t)others.size()); n <= std::min(minMatch, placesOf(most)); n++) {
+      std::vector<SimpleQueryNode> both;
+      if (n > 0) both.push_back(node(most.second, n));
+      if (n < minMatch) both.push_back(node({.optional = beside, .min_match = minMatch - n}));
+      ways.push_back(both.size() == 1 ? both[0] : node({.required = nodes(both)}));
+    }
+    filters.push_back(ways.size() == 1 ? ways[0] : node({.optional = nodes(ways)}));
+    minMatch = 0;
   }
 
   // ---- units ----
@@ -396,7 +610,7 @@ private:
     }
     if (named && !unit.text.empty() && !reads(*named, unit.kind, unit.text)) named.reset();
     auto phrase = [&]() -> Lowered {
-      if (unit.text.empty()) return {nullptr};
+      if (unit.text.empty()) return {};
       const Binding& binding = named ? *named : readerOf(scope, unit.kind, unit.text);
       return quoted(binding, unit);
     };
@@ -410,7 +624,7 @@ private:
   // clauses, but a sign covers both, and under AND they are one alternative
   // beside '|'.
   void addWithTextName(Level& level, const Unit& unit, const Scope& scope, auto&& value) {
-    Lowered head = match(readerOf(scope, Kind::WORD, unit.head), unit.head);
+    Lowered head = word(readerOf(scope, Kind::WORD, unit.head), unit.head, unit, scope);
     Lowered rest = value();
     if (unit.sign != Sign::NONE || (defaultAnd && level.pipe)) {
       add(level, unit.sign, both(head, rest));
@@ -418,10 +632,21 @@ private:
     }
     add(level, Sign::NONE, head);
     add(level, Sign::NONE, rest);
-    level.tied = defaultAnd && rest.q != nullptr;
+    level.tied = defaultAnd && rest.q;
   }
 
   void addWord(Level& level, const Unit& unit, const Scope& scope) {
+    if (&unit == unfinished && unit.kind == Kind::WORD && unit.text.empty() && bindingOf(unit.name())) {
+      add(level, unit.sign, {});  // `shoes brand:`, and the value comes next
+      return;
+    }
+    if (unit.minusUnlessNamed && !bindingOf(unit.name())) {
+      Unit word{.kind = Kind::WORD};
+      word.text = word.token = api::build::arenaStr(arena, fmt::format("-{}", unit.token));
+      addWord(level, word, scope);
+      return;
+    }
+
     // A head that searches nothing leaves the whole token as literal text, and so
     // does a missing value, except in name:* (has a value).  A value that the
     // field cannot read makes a plain word of all that is typed.
@@ -436,7 +661,7 @@ private:
         if (!unit.suffix.empty()) text = api::build::arenaStr(arena, fmt::format("{}{}", text, unit.suffix));
       }
     } else if (!unit.head.empty() && unit.kind == Kind::PREFIX) {
-      if (Lowered exists = hasValue(unit.name()); exists.q != nullptr) {
+      if (Lowered exists = hasValue(unit.name()); exists.q) {
         add(level, unit.sign, exists);
         return;
       }
@@ -470,7 +695,8 @@ private:
         return fuzzy;
       }));
     } else {
-      add(level, unit.sign, match(*binding, text));
+      if (named) level.at++;
+      add(level, unit.sign, unit.kind == Kind::WORD ? word(*binding, text, unit, scope) : match(*binding, text));
     }
   }
 
@@ -500,6 +726,20 @@ private:
     });
   }
 
+  // A word without quotes, '*' and '~'.  One with a space in it is meant as it is.
+  Lowered word(const Binding& binding, std::string_view text, const Unit& unit, const Scope& scope) {
+    Lowered out = match(binding, text);
+    if (!opts.words || scope.excluded || unit.sign == Sign::PROHIBITED || binding.filter) return out;
+    if (std::ranges::none_of(binding.fields, isText)) return out;
+    for (Cursor cur(text); !cur.atEnd(); cur.advance()) {
+      if (cur.wsLen()) return out;
+    }
+    out.fields = binding.fields;
+    out.text = text;
+    out.named = !binding.name.empty();
+    return out;
+  }
+
   // Words, or one exact value: a filter needs all the terms analysis makes of it.
   Lowered match(const Binding& binding, std::string_view text) {
     const api::Val* val = value(text);
@@ -511,8 +751,8 @@ private:
     api::Match match;
     match.field = field.name;
     match.val = val;
-    // the operator shapes analyzed multi-term combination; unanalyzed
-    // STRING/ID matches are single terms, so it would be echo noise there
+    // the operator combines the terms that analysis makes of the text, and
+    // unanalyzed STRING/ID matches are single terms
     if (field.type().type() == FieldType::Type::TEXT) {
       match.operator_ = op;
       match.analyzer = opts.analyzer;
@@ -523,28 +763,52 @@ private:
   // ---- arena emission ----
 
   // Expand a per-field leaf over the fields that can hold the value: one
-  // field emits the leaf directly; several emit a Boolean optional group (scores
-  // sum across fields; a max-scoring dismax alternative is a future engine
-  // question), and so does none, which matches nothing.
+  // field emits the leaf directly; several emit a group that scores as the tie
+  // says, and none a group that matches nothing.
   template <typename Make>
   Lowered perField(const Binding& binding, Kind kind, std::string_view text, Make&& make) {
     auto weighted = [&](const Field& f) {
       api::Query leaf = asQuery(make(f));
       if (f.weight == 1.0f) return leaf;
       api::BoostQuery boost;
-      boost.query = node(leaf);
+      boost.query = message(leaf);
       boost.boost = f.weight;
       return asQuery(boost);
     };
+    auto path = commonPath(binding.fields);
+    size_t outer = resolver().path().size();
+    size_t prefix = path ? path->size() + 1 - (outer > 0 ? outer + 1 : 0) : 0;
     boost::container::small_vector<api::Query, 8> leaves;
-    for (const Field& f : binding.fields) {
-      if (takes(f, text) && holds(f, kind, text)) leaves.push_back(weighted(f));
+    for (Field f : binding.fields) {
+      if (!takes(f, text) || !holds(f, kind, text)) continue;
+      f.name.remove_prefix(prefix);
+      leaves.push_back(weighted(f));
     }
-    bool silent = saysNothing(binding, kind, text);
-    if (leaves.size() == 1) return {node(leaves[0]), binding.filter, silent};
+    SimpleQueryNode q = node(anyField(leaves, binding.filter ? 1.0f : opts.tie));
+    q.path = path;
+    return {q, binding.filter, saysNothing(binding, kind, text)};
+  }
+
+  // Words that are looked up together have their fields in one nested row.  What
+  // stands beside them is no different, if all of its fields are in one path.
+  std::optional<std::string_view> commonPath(std::span<const Field> fields) {
+    const std::string& path = fields.front().target->path;
+    if (!opts.words || path == resolver().path()) return std::nullopt;
+    bool same = std::ranges::all_of(fields, [&](const Field& f) { return f.target->path == path; });
+    return same ? std::optional<std::string_view>(path) : std::nullopt;
+  }
+
+  const api::Query* anyField(std::span<const api::Query> leaves, float tie) {
+    if (leaves.size() == 1) return message(leaves[0]);
+    if (tie != 1.0f && !leaves.empty()) {
+      api::DisMaxQuery best;
+      std::ranges::copy(leaves, api::build::allocArray(best.queries, leaves.size(), arena));
+      best.tie = tie;
+      return message(best);
+    }
     api::BooleanQuery bq;
     std::ranges::copy(leaves, api::build::allocArray(bq.optional, leaves.size(), arena));
-    return {node(bq), binding.filter, silent};
+    return message(bq);
   }
 
   static api::Query asQuery(api::Query q) { return q; }
@@ -556,13 +820,27 @@ private:
   }
 
   template <typename Arm>
-  const api::Query* node(const Arm& arm) {
+  const api::Query* message(const Arm& arm) {
     auto* q = api::build::allocMessage<api::Query>(arena);
     *q = asQuery(arm);
     return q;
   }
 
-  const api::Query* matchAll() { return node(true); }
+  static SimpleQueryNode node(const api::Query* unit) { return {.unit = unit}; }
+  SimpleQueryNode node(const SimpleQueryClauses& lists) {
+    auto* clauses = api::build::allocMessage<SimpleQueryClauses>(arena);
+    *clauses = lists;
+    return {.clauses = clauses};
+  }
+
+  template <typename Range, typename Proj = std::identity>
+  std::span<const SimpleQueryNode> nodes(const Range& from, Proj proj = {}) {
+    std::span<const SimpleQueryNode> out;
+    std::ranges::transform(from, api::build::allocArray(out, std::ranges::size(from), arena), proj);
+    return out;
+  }
+
+  SimpleQueryNode matchAll() { return node(message(true)); }
 
   const api::Val* value(std::string_view text) {
     auto* val = api::build::allocMessage<api::Val>(arena);
@@ -578,6 +856,8 @@ private:
   }
 
   // ---- schema consultation (arm selection only; text stays uninterpreted) ----
+
+  static bool isText(const Field& f) { return f.type().type() == FieldType::Type::TEXT; }
 
   FieldResolver& resolver() {
     return opts.fieldResolver ? *opts.fieldResolver : *localFields;
@@ -649,49 +929,50 @@ private:
   // name:* as a query, or null (degrade to text).
   Lowered hasValue(std::string_view name) {
     if (const Binding* own = ownName(name)) return hasValue(name, *own);
-    if (schemaNames.empty()) return {nullptr};
+    if (schemaNames.empty()) return {};
     auto* target = fieldFor(name, OpClass::EXISTS);
     auto* qualifier = schemaName(name, target);
-    if (!qualifier) return {nullptr};
+    if (!qualifier) return {};
     if (!target) {
       if (!fieldFor(name, OpClass::RETRIEVE)) warnUnknown(name);  // or known, but only to be retrieved
-      return {nullptr};
+      return {};
     }
     if (!recordsPresence(*target)) {
       warnPresence(name);
-      return {nullptr};
+      return {};
     }
-    return {exists(name), qualifier->filter};
+    return {node(message(exists(name))), qualifier->filter};
   }
 
   Lowered hasValue(std::string_view name, const Binding& own) {
     // Which fields a name leads to is a question of its own here: it can be
     // another field that is searched.
     std::vector<std::pair<std::string_view, std::string_view>> seen;
-    std::vector<Operand> any;
+    std::vector<api::Query> any;
     auto add = [&](std::string_view field) {
       auto* target = fieldFor(field, OpClass::EXISTS);
       if (!target || !recordsPresence(*target)) return;
       std::pair<std::string_view, std::string_view> place{target->physicalName, keyPath(*target)};
       if (std::ranges::contains(seen, place)) return;
       seen.push_back(place);
-      any.push_back({{exists(field)}});
+      any.push_back(exists(field));
     };
     for (const auto& f : opts.qualifiers.at(own.name).fields) add(f.field);
     if (any.empty()) {
       warnPresence(name);
-      return {nullptr};
+      return {};
     }
-    if (own.filter) return {anyOf(any), true};
-    api::ConstantScoreQuery one;  // the same score, required or not, however many fields there are
-    one.query = anyOf(any);
-    return {node(one)};
+    const api::Query* one = anyField(any, own.filter ? 1.0f : opts.tie);
+    if (own.filter) return {node(one), true};
+    api::ConstantScoreQuery constant;  // the same score, required or not, however many fields there are
+    constant.query = one;
+    return {node(message(constant))};
   }
 
-  const api::Query* exists(std::string_view field) {
+  static api::Query exists(std::string_view field) {
     api::ExistsQuery exists;
     exists.field = field;
-    return node(exists);
+    return asQuery(exists);
   }
 
   static bool recordsPresence(const ResolvedFieldHandle& target) {
@@ -778,9 +1059,7 @@ private:
   }
 
   // What analyzes words and phrases for a text field.
-  TokenChain& textChain(const Field& f) {
-    return analyzer ? resolver().analyzerChain(*analyzer) : *resolver().chain(*f.target);
-  }
+  TokenChain& textChain(const Field& f) { return resolver().textChain(*f.target, analyzer); }
 
   // Whether a field could have indexed a typed value.  One that rejects long
   // terms has no document with them, and refuses a query for them.

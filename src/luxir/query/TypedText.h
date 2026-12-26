@@ -1,0 +1,45 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstdint>
+#include <memory_resource>
+#include <span>
+#include <string_view>
+
+#include "luxir/query/FieldResolver.h"
+#include "luxir/query/Spellings.h"
+
+namespace luxir {
+
+// What was typed for some fields, one unit after the other, as the words that a
+// TypoQuery looks for. Each unit is analyzed once for every group of fields with
+// equal analysis. A place begins where a word of any group of text fields begins,
+// so wi-fi is two places if one group splits it. A point inside a word is read as
+// a hyphen as well, by the fields that split at one: c.e is one word over two
+// places, and the words c and e.
+struct TypedText {
+  struct Unit {
+    std::string_view text;  // without syntax: wi-fi, not +wi-fi or "wi-fi"
+    bool barrier = false;   // nothing joins it with the unit after it
+    bool needed = false;    // no document may lack it
+  };
+
+  // What a unit has become. Without a place, no text field has a word for it.
+  struct Result {
+    int32_t first = 0;
+    int32_t places = 0;
+    bool apart = false;  // its tokens overlap, so it needs a query of its own
+  };
+
+  TypedWords words;  // with the rules that are usual
+  std::span<const Result> units;
+};
+
+// named analyzes text instead of the analyzers of the fields, if there is one.
+// The result is in the arena.
+TypedText readTypedText(std::span<const TypedText::Unit> units, std::span<const ResolvedWeightedField> fields,
+                        const Analyzer* named, FieldResolver& resolver, std::pmr::memory_resource& arena);
+
+} // namespace luxir

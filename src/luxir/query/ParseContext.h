@@ -70,7 +70,7 @@ struct ParseContext {
   // re-entrant parses mid-walk) debit the same counter, so nesting one
   // parser inside another cannot reset the available depth.  Request-shape
   // limit: deterministic for a given request, so exceeding it errors freely.
-  // Only what a simple_query expands to has an allowance of its own.
+  // Only what is typed into a simple_query has an allowance of its own.
   // The value is a generous default until the limits-config snapshot exists.
   int nestingBudget = 128;
   // Operator rule for unbounded prefix, wildcard, and regex queries; zero is off.

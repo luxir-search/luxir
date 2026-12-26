@@ -34,8 +34,9 @@ inline constexpr float READING_FACTORS[] = {1.0f, 0.5f, 0.2f};
 // over both in a field that does not.
 struct TypedWords {
   // What stands between a place and the next one. Nothing joins across a
-  // barrier: a sign, a pipe, a group, a field name, a quote.
-  enum class Link : uint8_t { SPACE, MARK, BARRIER };
+  // barrier: a sign, a pipe, a group, a field name, a quote. A point is a mark
+  // that is inside one word: c.e is that word, or else the words c and e.
+  enum class Link : uint8_t { SPACE, MARK, BARRIER, POINT };
 
   // Whether what stands between two pieces of text is a hyphen, an apostrophe or
   // a point, alone. The point of a number like 3.5 is none.
@@ -225,9 +226,9 @@ struct Spellings {
   static const Spellings& choose(Query::Context& context, const TypedWords& typed, SpellingChoice* choice = nullptr);
 };
 
-// The list's choice, in the request pool. Lists of one request can run at the
-// same time on one segment, so sharing belongs to the list, never to a request
-// and segment. Only serial planning accesses this data. The typed words and
+// The list's choice for one query, in the request pool. Lists of one request can
+// run at the same time on one segment, so sharing belongs to the list, never to a
+// request and segment. Only serial planning accesses this data. The typed words and
 // spellings already live in the request pool. As all steps of the list use it,
 // what it takes is charged and reported to what stays with the list.
 struct SpellingChoice {
@@ -236,6 +237,10 @@ struct SpellingChoice {
   const TypedWords* typed = nullptr;
   const Spellings* spellings = nullptr;
   const IndexReader* reader = nullptr;
+  SpellingChoice* next = nullptr;  // for the next typo query of the same text
+
+  // Whether it was made for these words, whatever the loosest reading of either.
+  bool isFor(const TypedWords& words) const;
 };
 
 } // namespace luxir

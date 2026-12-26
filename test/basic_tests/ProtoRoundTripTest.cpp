@@ -286,9 +286,9 @@ void roundTripType(const char* nm) {
   X(SearchRequest) X(SearchOp) X(ExprOp) X(TopDocs) X(Fusion) X(RrfFusion) X(LinearFusion) X(SourceNormalization) X(SortSpec)             \
   X(Query) X(ExistsQuery) X(ConstantScoreQuery) X(BoostQuery) X(RescoreQuery) X(KnnQuery) X(Match) X(AnyOfQuery) X(Filter)    \
   X(BooleanQuery) X(PrefixQuery) X(WildcardQuery) X(RegexQuery) X(FuzzyQuery) X(PhraseQuery)       \
-  X(MatchPhrasePrefixQuery)                                                                        \
+  X(MatchPhrasePrefixQuery) X(InstantQuery) X(InstantField) X(Popularity)                                          \
   X(SimpleQuery) X(RangeQuery) X(GeoBoxQuery) X(GeoDistanceQuery) X(ExprQuery) X(Warning)           \
-  X(WeightedField) X(Qualifier) X(PhraseOptions) X(MultiMatchQuery) X(DisMaxQuery)          \
+  X(WeightedField) X(Qualifier) X(Typos) X(Relax) X(PhraseOptions) X(MultiMatchQuery) X(DisMaxQuery)          \
   X(FieldFacet) X(ExecutionProfile) X(ExecutionProfileOp) X(ExecutionProfilePiece)                 \
   X(CalendarGap) X(RangeFacet) X(QueryBucket) X(QueryFacet) X(Domain)                               \
   X(SearchResponse) X(DocList) X(FacetResult) X(CommitParams) X(UpdateRequest)                     \

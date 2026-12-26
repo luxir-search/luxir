@@ -19,6 +19,7 @@
 #include <uni_algo/prop.h>
 
 #include "PhraseQuery.h"
+#include "QueryStats.h"
 #include "SimilarTerms.h"
 #include "luxir/reader/SimilarRanges.h"
 #include "luxir/reader/SkipStats.h"
@@ -250,6 +251,7 @@ class Chooser {
   using Edge = Spellings::Edge;
   using Word = TypedWords::Word;
   using Kind = Word::Kind;
+  using Link = TypedWords::Link;
 
   // One field's terms in one segment.
   struct Dictionary {
@@ -298,6 +300,26 @@ class Chooser {
   std::vector<Group> groups;
   MultiTermBudget& budget;
   Examined examined;
+
+  // The links inside of a word, which are none if it has one place.
+  auto links(const Word& word) const {
+    return typed.places.subspan((size_t)word.first, (size_t)word.places - 1) | std::views::transform(&TypedWords::Place::next);
+  }
+
+  // Whether only points divide it. Then it is looked up as if nothing did.
+  bool whole(const Word& word) const {
+    return std::ranges::all_of(links(word), [](Link link) { return link == Link::POINT; });
+  }
+
+  // Typed as one over a point, so it says nothing about the parts, nor they about it.
+  bool overPoint(const Word& word) const {
+    return word.kind != Kind::JOIN && std::ranges::contains(links(word), Link::POINT);
+  }
+
+  // Written together over a space, not a mark.
+  bool closesSpace(const Word& word) const {
+    return word.kind == Kind::JOIN && std::ranges::contains(links(word), Link::SPACE);
+  }
 
   static int64_t most(std::span<const int64_t> docFreq) {
     return docFreq.empty() ? 0 : std::ranges::max(docFreq);
@@ -491,11 +513,10 @@ public:
   }
 
   // What the words over the same places have. present is how many documents have
-  // one of the typed places, by whatever word.
+  // one of the typed places, by whatever word that says something about these.
   Edge edge(std::span<const Word* const> words, int64_t present, const Edge* earlier) {
     auto guard = scratch.rewindScopeGuard();
     Edge edge{.first = words[0]->first, .places = words[0]->places};
-    bool marked = typed.places[(size_t)edge.first].next == TypedWords::Link::MARK;
     // A word that is nowhere is replaced for free.
     bool free = present == 0 && typed.rules.replaceMissing;
     uint8_t spaced = free ? ALL : SPACED;
@@ -511,7 +532,7 @@ public:
     for (const Word* word : words.first(correctionsKnown ? 0 : words.size())) {
       int always = 0;
       int reach = 0;
-      if (word->kind == Kind::TYPED && word->places == 1 && (corrected & allowed)) {
+      if (word->kind == Kind::TYPED && whole(*word) && (corrected & allowed)) {
         int letters = fuzzy_units::count(word->form);
         always = editsFrom(letters, typed.rules.lengths.value_or(std::pair(5, 9)));
         int ifCommon = typed.rules.lengths ? always : editsFrom(letters, {4, 7});
@@ -527,10 +548,11 @@ public:
         search.found.clear();
         search.reach = 0;
       }
+      uncorrectedWords.fetch_add(1, std::memory_order_relaxed);
       auto message = std::format("'{}' is not corrected: finding its corrections takes more dictionary terms than the {} "
                                  "that one request may examine", words[0]->form, budget.getLimits().maxTermsExamined);
-      if (choice) choice->warnings.warnOnce("typo_tolerance_limited", message);
-      else context.warn("typo_tolerance_limited", message);
+      if (!choice) context.warn("typo_tolerance_limited", message);
+      else if (!context.planningContext().quiet) choice->warnings.warnOnce("typo_tolerance_limited", message);
     }
 
     std::span<int64_t> correctionDocFreq;
@@ -545,7 +567,7 @@ public:
       if (earlier) {
         spellings.insert(spellings.end(), known.begin(), known.end());
       } else {
-        written.readings = word.kind == Kind::JOIN && !marked ? SPACED : ALL;
+        written.readings = closesSpace(word) ? SPACED : ALL;
         add(spellings, written);
       }
       if (correctionsKnown || word.kind == Kind::VALUE) continue;
@@ -563,7 +585,7 @@ public:
         // The retained marks are the ones that are somewhere in these fields.
         marks -= (size_t)std::ranges::count(known, Spelling::Kind::MARK, &Spelling::kind);
       } else if (spaced & allowed) {
-        if (word.places == 1 && present <= splittable) addSplit(group, word.form, present, spaced, spellings);
+        if (whole(word) && present <= splittable) addSplit(group, word.form, present, spaced, spellings);
         marks = spellings.size();
         addMarks(searches[i], group, markedForms(word.form), spaced, spellings);
       }
@@ -602,21 +624,19 @@ public:
   const Spellings& all(const Spellings* earlier) {
     std::vector<const Word*> words;
     for (const Word& word : typed.words) {
-      if (word.kind == Kind::JOIN && typed.places[(size_t)word.first].next != TypedWords::Link::MARK
-          && typed.rules.loosest == Reading::TYPED) {
-        continue;
-      }
+      if (closesSpace(word) && typed.rules.loosest == Reading::TYPED) continue;
       words.push_back(&word);
     }
-    auto placesOf = [](const Word* word) { return std::pair(word->end(), word->places); };
+    auto placesOf = [&](const Word* word) { return std::tuple(word->end(), word->places, overPoint(*word)); };
     std::ranges::stable_sort(words, {}, [&](const Word* word) { return std::pair(placesOf(word), word->group); });
     auto byEdge = words | std::views::chunk_by([&](auto* a, auto* b) { return placesOf(a) == placesOf(b); });
 
     // How many documents have what was typed at a place, in one word or in one
-    // that covers its neighbors too.
-    std::vector<int64_t> present(typed.places.size());
+    // that covers its neighbors too: the second number is for words over a point.
+    std::vector<std::array<int64_t, 2>> present(typed.places.size());
+    auto countAt = [&](const Word& word, int32_t p) -> int64_t& { return present[(size_t)p][overPoint(word)]; };
     auto record = [&](const Word& word, int64_t count) {
-      for (int32_t p = word.first; p < word.end(); p++) present[(size_t)p] = std::max(present[(size_t)p], count);
+      for (int32_t p = word.first; p < word.end(); p++) countAt(word, p) = std::max(countAt(word, p), count);
     };
     if (earlier) {
       size_t at = 0;
@@ -639,18 +659,19 @@ public:
 
     // What is typed twice is looked for once: what may be examined could be used up
     // the second time, and a word then corrected in one place only.
-    std::map<std::tuple<std::vector<Word>, TypedWords::Link, int64_t>, size_t> chosen;
+    std::map<std::tuple<std::vector<Word>, std::vector<Link>, int64_t>, size_t> chosen;
     std::vector<Edge> edges;
     for (auto same : byEdge) {
       const Word& one = *same.front();
-      int64_t count = std::ranges::max(std::span(present).subspan((size_t)one.first, (size_t)one.places));
+      int64_t count = 0;
+      for (int32_t p = one.first; p < one.end(); p++) count = std::max(count, countAt(one, p));
       std::vector<Word> anywhere;
       for (const Word* word : same) {
         anywhere.push_back(*word);
         anywhere.back().first = 0;
       }
       auto [before, fresh] = chosen.try_emplace(
-          {std::move(anywhere), typed.places[(size_t)one.first].next, count}, edges.size());
+          {std::move(anywhere), std::ranges::to<std::vector>(links(one)), count}, edges.size());
       const Edge* kept = earlier ? &earlier->edges[edges.size()] : nullptr;
       edges.push_back(fresh ? edge(std::span(same), count, kept) : edges[before->second]);
       edges.back().first = one.first;
@@ -680,17 +701,20 @@ Query::Weight& Spelling::phrase(Query::Context& context, std::string_view field)
   return *phrase.createWeight(context, 0);
 }
 
+bool SpellingChoice::isFor(const TypedWords& words) const {
+  if (!typed) return false;
+  TypedWords before = *typed;
+  before.rules.loosest = words.rules.loosest;
+  return before == words;
+}
+
 const Spellings& Spellings::choose(Query::Context& context, const TypedWords& typed, SpellingChoice* choice) {
   const Spellings* earlier = nullptr;
-  if (choice && choice->typed) {
+  if (choice && choice->isFor(typed)) {
     assert(choice->reader == &context.topReader);
-    TypedWords before = *choice->typed;
-    Reading loosest = before.rules.loosest;
-    before.rules.loosest = typed.rules.loosest;
-    if (before == typed) {
-      if (loosest == typed.rules.loosest) return *choice->spellings;
-      if (loosest == Reading::SPACING && typed.rules.loosest == Reading::CORRECTED) earlier = choice->spellings;
-    }
+    Reading loosest = choice->typed->rules.loosest;
+    if (loosest == typed.rules.loosest) return *choice->spellings;
+    if (loosest == Reading::SPACING && typed.rules.loosest == Reading::CORRECTED) earlier = choice->spellings;
   }
   const auto& result = Chooser(context, typed, choice).all(earlier);
   if (choice) {
