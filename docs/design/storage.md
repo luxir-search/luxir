@@ -606,13 +606,14 @@ Monotonic sidecars, version and ownership columns and OrdMap columns stay
 FOR.
 
 Readers use a kind's structure rather than decoding where they can. Range
-filters compare FOR residuals, DICT codes and the ALP integers of a block
-without exceptions against bounds mapped into the slot domain once per
-block (`NumBlockInfo::slotComparable`). A RUNS block is not compared in its
+filters compare FOR residuals, DICT codes, ALP integers and patched
+residuals against bounds mapped into the slot domain once per block
+(`NumBlockInfo::slotComparable`); the bits of a block's exceptions, whose
+slots read 0, are then replaced by what their stored values say. Blocks with
+exceptions in a multivalued column decode instead. A RUNS block is not compared in its
 slot domain: its run values are decoded and each run is compared once
 against the value bounds, which settles the block's leaves one compare per
-run (a block whose matching runs are adjacent as one interval). Patched
-blocks decode the values they must check. Zone walks (`walkIntColZones`, used
+run (a block whose matching runs are adjacent as one interval). Zone walks (`walkIntColZones`, used
 by metrics, range facets and date histograms, and int term facets) hand a
 constant block or a RUNS block's runs to the consumer whole, as a value with
 its in-domain count or documents, and a DICT block's values as its
