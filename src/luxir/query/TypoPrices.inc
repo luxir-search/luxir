@@ -42,15 +42,16 @@ private:
 
 public:
   TermOutline(MemPool& pool, const TermsEnum::PostingsState& state, const Similarity::BM25Scorer& bm25,
-              float weight, bool once = false) {
+              float weight, bool once = false, uint8_t minNorm = 0) {
     if (state.docsEnd == state.docsStart) {
       docs = pool.make_span<int32_t>(1);
       docs[0] = state.pulsedDoc;
-      highest = roundedClauseScore(weight * (once ? bm25.score(1.0f, 0) : bm25.highestScore()));
+      highest = roundedClauseScore(weight * (once ? bm25.score(1.0f, minNorm)
+          : minNorm ? bm25.score((float)std::max<int64_t>(1, state.totalTermFreq), minNorm) : bm25.highestScore()));
       return;
     }
     auto& list = *pool.make<DocsOnlyEnum>(state);
-    impacts.build(pool, list, bm25, weight, true, once);
+    impacts.build(pool, list, bm25, weight, true, once, minNorm);
     highest = impacts.globalMaxImpact();
     if (state.docFreq >= Postings::DOCS_BLOCK_SIZE) return;
     docs = pool.make_span<int32_t>((size_t)state.docFreq);
@@ -217,9 +218,10 @@ public:
   // Raises the score of each window where a term may have a document.
   void raise(const TypoWeight::Alternative& a, MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment,
              const Windows& windows, Distance distance, int64_t mostBlocks, float* to,
-             CompletionStates expansions, const NormMask* candidates) {
+             CompletionStates expansions, const NormMask* candidates, uint8_t minNorm) {
     if (a.completion) {
-      raiseCompletion(a, pool, weight, segment, windows, distance, mostBlocks, to, expansions[a.completion->slot], candidates);
+      raiseCompletion(a, pool, weight, segment, windows, distance, mostBlocks, to, expansions[a.completion->slot],
+                      candidates, minNorm);
       return;
     }
     bool split = a.phrase != nullptr;
@@ -227,7 +229,7 @@ public:
       const auto& bm25 = *a.bm25.at(pool, segment, weight.getField(a.field)).second;
       for (size_t i = 0; i <= (size_t)split; i++) {
         auto* info = split ? a.halves[i] : a.info;
-        lists[i] = pool.make<TermOutline>(pool, *info->docsState((size_t)segment.ord), bm25, a.weight);
+        lists[i] = pool.make<TermOutline>(pool, *info->docsState((size_t)segment.ord), bm25, a.weight, false, minNorm);
       }
     }
     if (!split) return lists[0]->raise(windows, distance, mostBlocks, to);
@@ -241,17 +243,29 @@ public:
     for (size_t w = 0; w < size; w++) to[w] = std::max(to[w], std::min(halves[0][w], halves[1][w]));
   }
 
+  void raiseSingleton(const TypoWeight::Alternative& a, MemPool& pool, const TypoWeight& weight,
+                      IndexReader::Segment& segment, const Windows& windows, Distance distance,
+                      int64_t mostBlocks, float* to, const CompletionState& expansion,
+                      const NormMask* candidates, float factor, float start, float literal, float weightOfBonus,
+                      float* longerLimit, float* exactLimit) {
+    raiseCompletion<true>(a, pool, weight, segment, windows, distance, mostBlocks, to,
+                          expansion, candidates, 0, factor, start, literal, weightOfBonus, longerLimit, exactLimit);
+  }
+
 private:
+  template<bool Singleton = false>
   LUXIR_NOINLINE void raiseCompletion(const TypoWeight::Alternative& a, MemPool& pool, const TypoWeight& weight,
       IndexReader::Segment& segment, const Windows& windows, Distance distance, int64_t mostBlocks,
-      float* to, const CompletionState& expansion, const NormMask* candidates) {
+      float* to, const CompletionState& expansion, const NormMask* candidates,
+      uint8_t minNorm, float factor = 0.0f, float start = 0.0f, float literal = 0.0f,
+      float weightOfBonus = 1.0f, float* longerLimit = nullptr, float* exactLimit = nullptr) {
     if (!lengths) {
       auto [norms, bm25] = a.bm25.at(pool, segment, weight.getField(a.field));
       int32_t shortest = norms && norms->isConstant() ? norms->constantValue() : 0;
-      lengths = pool.make<Lengths>(Lengths{norms, bm25, completionPrice(a.weight, *bm25, shortest)});
+      lengths = pool.make<Lengths>(Lengths{norms, bm25, completionPrice(a.weight, *bm25, std::max(shortest, (int32_t)minNorm))});
       auto* anchor = a.completion->pairUpper.empty() ? a.info : a.halves[0];
       if (anchor && anchor->docFreq(segment.ord) > 0) {
-        lists[0] = pool.make<TermOutline>(pool, *anchor->docsState((size_t)segment.ord), *bm25, a.weight, true);
+        lists[0] = pool.make<TermOutline>(pool, *anchor->docsState((size_t)segment.ord), *bm25, a.weight, true, minNorm);
       }
     }
     std::array<float, PRICE_BATCH> whole;
@@ -276,9 +290,23 @@ private:
           prefix = {snapshot->bits, snapshot->start, snapshot->end};
         }
         int32_t norm = leastNorm(norms, mask, prefix, from, end);
-        base = norm == 256 ? NO_MATCH : completionPrice(a.weight, *lengths->bm25, norm);
+        base = norm == 256 ? NO_MATCH : completionPrice(a.weight, *lengths->bm25, std::max(norm, (int32_t)minNorm));
       }
-      if (begunPair) {
+      if constexpr (Singleton) {
+        float exact = std::min(base, whole[w]);
+        auto bound = [&](float text, float price, float share) {
+          if (text == NO_MATCH) return NO_MATCH;
+          // Keep the scorer's binary32 products even in the window loop,
+          // where GCC can contract through a scalar association barrier.
+          volatile float shared = share * price;
+          volatile float weightedField = factor * shared;
+          volatile float bonus = weightOfBonus * weightedField;
+          return roundedClauseScore(text + bonus);
+        };
+        longerLimit[w] = bound(base, base, start);
+        exactLimit[w] = bound(roundedClauseScore(exact * WHOLE_COMPLETION), exact, literal);
+        to[w] = std::max(longerLimit[w], exactLimit[w]);
+      } else if (begunPair) {
         to[w] = std::max(to[w], std::min(base, whole[w]));
       } else {
         float boosted = roundedClauseScore(std::min(base, whole[w]) * WHOLE_COMPLETION);
@@ -301,7 +329,13 @@ private:
 //
 // What an edge needs of its alternatives is the scores of given documents, and
 // the highest one they can give, anywhere or in a window.
+#include "TypoJoint.inc"
+
+class ProximityPrices;
+
 class Prices {
+  friend class ProximityPrices;
+
 public:
   static constexpr int32_t BATCH = PRICE_BATCH;
   using Floats = std::array<float, BATCH>;
@@ -335,6 +369,7 @@ private:
   struct Row {
     int32_t field;
     uint8_t lanes;
+    uint8_t minNorm;
     size_t begin;
     size_t end;
     int64_t blocks;      // of the lists of its terms
@@ -404,20 +439,24 @@ private:
         if (a.wholeCount(segment.ord) > 0) whole = pool.make<DocsOnlyEnum>(*a.info->docsState((size_t)segment.ord));
       }
 
-      float score(int32_t doc) {
+      template<class Offer>
+      void score(int32_t doc, int32_t at, const Offer& offer) {
         if (norms) norms->advance(doc);
         float value = table[norms ? norms->value() : 0];
-        if (!whole) return value;
-        int32_t exact = whole->docId();
-        if (exact < doc) exact = whole->advance(doc);
-        return exact == doc ? roundedClauseScore(value * WHOLE_COMPLETION) : value;
+        bool wholeWord = false;
+        if (whole) {
+          int32_t exact = whole->docId();
+          if (exact < doc) exact = whole->advance(doc);
+          wholeWord = exact == doc;
+        }
+        offer(at, wholeWord ? roundedClauseScore(value * WHOLE_COMPLETION) : value, wholeWord);
       }
 
-      int32_t price(const Prices& prices, const TypoWeight::Alternative& a, const Wanted& wanted, float* scores) {
+      template<class Offer>
+      int32_t price(const Prices& prices, const TypoWeight::Alternative& a, const Wanted& wanted, const Offer& sink) {
         auto& expansion = prices.expansions[a.completion->slot];
         auto offer = [&](int32_t doc, int32_t i) LUXIR_INLINE {
-          float& to = scores[wanted.at[(size_t)i]];
-          to = std::max(to, score(doc));
+          score(doc, wanted.at[(size_t)i], sink);
         };
         int32_t last = wanted.docs[(size_t)wanted.count - 1];
         if (auto* set = expansion.exactSet()) {
@@ -472,28 +511,49 @@ private:
       }
     }
 
-    float highest(IndexReader::Segment& segment, const TypoWeight& weight) const {
-      if (alternative->completion) {
-        const auto& a = *alternative;
+    float highest(IndexReader::Segment& segment, const TypoWeight& weight, uint8_t minNorm) const {
+      const auto& a = *alternative;
+      if (a.completion || minNorm != 0) {
         const auto* field = weight.getField(a.field).segInfos.at(segment.ord);
         auto* bm25 = CachedFieldInfo::normFree(*field) ? a.bm25.normFree : a.bm25.scorer;
-        float score = completionPrice(a.weight, *bm25, 0);
-        return a.wholeCount(segment.ord) > 0 ? roundedClauseScore(score * WHOLE_COMPLETION) : score;
+        if (a.completion) {
+          float score = completionPrice(a.weight, *bm25, minNorm);
+          return a.wholeCount(segment.ord) > 0 ? roundedClauseScore(score * WHOLE_COMPLETION) : score;
+        }
+        auto upper = [&](const CachedTermInfo& term) {
+          const auto& state = *term.docsState((size_t)segment.ord);
+          if (state.docsStart == state.docsEnd) {
+            return bm25->score((float)std::max<int64_t>(1, state.totalTermFreq), minNorm);
+          }
+          DocsOnlyEnum list(state);
+          float score = bm25->highestScore();
+          if (list.hasTermImpacts()) {
+            score = 0.0f;
+            list.visitTermImpactFrontier([&](int32_t tf, int32_t norm) {
+              score = std::max(score, bm25->score((float)tf, std::max(norm, (int32_t)minNorm)));
+            });
+          }
+          return score;
+        };
+        float score = a.phrase ? std::min(upper(*a.halves[0]), upper(*a.halves[1])) : upper(*a.info);
+        return roundedClauseScore(a.weight * score);
       }
-      return roundedClauseScore(alternative->weight * alternative->bm25.highestScore());
+      return roundedClauseScore(a.weight * a.bm25.highestScore());
     }
 
-    [[gnu::noinline]] int32_t priceCompletion(const Prices& prices, const Wanted& wanted, float* scores) {
+    template<class Offer>
+    [[gnu::noinline]] int32_t priceCompletion(const Prices& prices, const Wanted& wanted, const Offer& offer) {
       if (!completion) {
         completion = prices.pool.make<CompletionPrice>(prices.pool, prices.weight, prices.segment, *alternative);
       }
-      return completion->price(prices, *alternative, wanted, scores);
+      return completion->price(prices, *alternative, wanted, offer);
     }
 
-    int32_t price(const Prices& prices, const Wanted& wanted, float* scores) {
-      if (alternative->completion) return priceCompletion(prices, wanted, scores);
-      return alternative->phrase != nullptr ? lookUp(openPairs(prices.pool, prices.weight, prices.segment), wanted, scores)
-          : lookUp(open(prices.pool, prices.weight, prices.segment), wanted, scores);
+    template<class Offer>
+    int32_t price(const Prices& prices, const Wanted& wanted, const Offer& offer) {
+      if (alternative->completion) return priceCompletion(prices, wanted, offer);
+      return alternative->phrase != nullptr ? lookUp(openPairs(prices.pool, prices.weight, prices.segment), wanted, offer)
+          : lookUp(open(prices.pool, prices.weight, prices.segment), wanted, offer);
     }
 
   private:
@@ -529,6 +589,36 @@ private:
   std::span<Lane> lanes;
   Paths paths;
   PathStates states;
+  struct Joint {
+    struct Alternative {
+      JointTerm* first = nullptr;
+      JointTerm* second = nullptr;
+      const Similarity::BM25Scorer* bm25 = nullptr;
+      std::span<const float> one;
+    };
+    struct Region {
+      int32_t from = -1, past = -1;
+      Limits highest;
+      std::array<float, JointTerm::CODES> byNorm;
+    };
+    Joint(const NormsReader& norms, std::span<const uint8_t> codes) : norms(norms), codes(codes) {}
+
+    const NormsReader& norms;
+    std::span<const uint8_t> codes;
+    std::span<JointTerm*> sources;
+    std::span<Alternative> alternatives;
+    std::span<Floats> units;
+    std::span<Floats> literalUnits;
+    std::span<const uint8_t> literal;
+    Region region[2] = {};
+    std::span<std::array<float, JointTerm::CODES>> ahead;
+    Windows aheadWindows;
+    float aheadFloor = 0.0f;
+  };
+  Joint* joint = nullptr;
+  bool jointEnabled = false;
+  std::span<const uint8_t> jointLiteral;
+
   Limits highest;             // in the segment
   std::array<int64_t, 1 << std::size(READINGS)> termsByLanes = {};  // one bit for each lane
   std::array<int64_t, 1 << std::size(READINGS)> blocksByLanes = {};
@@ -547,7 +637,9 @@ private:
   float tie;
   CompletionStates expansions;
 
-  static int32_t probe(TermQuery::Scorer& scorer, int32_t doc) { return scorer.advanceScoredProbe(doc); }
+  static int32_t probe(TermQuery::Scorer& scorer, int32_t doc) LUXIR_INLINE {
+    return scorer.docsEnum.advanceScoredProbe(doc);
+  }
   static int32_t probe(PairScorer& scorer, int32_t doc) { return scorer.advance(doc); }
   static bool has(TermQuery::Scorer&) { return true; }
   static bool has(PairScorer& scorer) { return scorer.matches(); }
@@ -556,8 +648,8 @@ private:
 
   // Raises the scores of the wanted documents that a term has, and returns the
   // document where it then stands.
-  template <class Scorer>
-  static int32_t lookUp(Scorer& scorer, const Wanted& wanted, float* scores) {
+  template <class Scorer, class Offer>
+  static int32_t lookUp(Scorer& scorer, const Wanted& wanted, const Offer& offer) {
     const int32_t* docs = wanted.docs.data();
     int32_t n = wanted.count;
     int32_t doc = scorer.docId();
@@ -565,8 +657,7 @@ private:
     while ((i = TermQuery::Scorer::leapfrogCandidate(docs, n, i, doc)) < n) {
       if (doc < docs[i]) doc = probe(scorer, docs[i]);
       if (doc == docs[i] && has(scorer)) {
-        float& to = scores[wanted.at[(size_t)i]];
-        to = std::max(to, scoreHere(scorer));
+        offer(wanted.at[(size_t)i], scoreHere(scorer), true);
       }
       if (++i == n) break;
     }
@@ -574,20 +665,33 @@ private:
   }
 
   // The best score of each wanted document that has one of the terms.
-  void lookUp(Row& row, const Wanted& wanted, size_t size) {
+  struct TextOnly {
+    void begin(const Edge&, size_t) const {}
+    void hit(size_t, size_t, int32_t, float, float, bool) const {}
+    void seen(size_t, size_t, float) const {}
+  };
+
+  template<class Capture>
+  void lookUp(Row& row, const Wanted& wanted, size_t size, Capture& capture) {
     row.found = false;
     float* scores = row.scores->data();
     for (size_t t = row.begin; t < row.end; t++) {
       if (next[t] > wanted.docs[(size_t)wanted.count - 1]) continue;
       if (!row.found) std::fill_n(scores, size, NO_MATCH);
       row.found = true;
-      next[t] = terms[t].price(*this, wanted, scores);
+      auto offer = [&](int32_t at, float price, bool exact) LUXIR_INLINE {
+        capture.hit((size_t)(&row - rows.data()), t, at, price, scores[at], exact);
+        scores[at] = std::max(scores[at], price);
+      };
+      next[t] = terms[t].price(*this, wanted, offer);
     }
   }
 
   // Scores an edge by one reading into part. False if no document has it. Without
   // wanted documents the rows are taken as they are.
-  bool scoreEdge(const Edge& edge, size_t lane, const Wanted* wanted, size_t size) {
+  template<class Capture = TextOnly>
+  bool scoreEdge(const Edge& edge, size_t lane, const Wanted* wanted, size_t size, Capture&& capture = {}) {
+    capture.begin(edge, size);
     bool any = false;
     for (size_t r = edge.begin; r < edge.end;) {
       int32_t field = rows[r].field;
@@ -595,10 +699,18 @@ private:
       for (; r < edge.end && rows[r].field == field; r++) {
         Row& row = rows[r];
         if (!(row.lanes >> lane & 1)) continue;
-        if (wanted != nullptr && std::countr_zero(row.lanes) == (int)lane) lookUp(row, *wanted, size);
+        if (wanted != nullptr && std::countr_zero(row.lanes) == (int)lane) lookUp(row, *wanted, size, capture);
         if (!row.found) continue;
-        if (!here) std::copy_n(row.scores->begin(), size, price.begin());
-        else for (size_t i = 0; i < size; i++) price[i] = std::max(price[i], (*row.scores)[i]);
+        if constexpr (std::is_same_v<Capture, TextOnly>) {
+          if (!here) std::copy_n(row.scores->begin(), size, price.begin());
+          else for (size_t i = 0; i < size; i++) price[i] = std::max(price[i], (*row.scores)[i]);
+        } else {
+          for (size_t i = 0; i < size; i++) {
+            float value = (*row.scores)[i];
+            capture.seen(r, i, value);
+            price[i] = here ? std::max(price[i], value) : value;
+          }
+        }
         here = true;
       }
       if (!here) continue;
@@ -613,8 +725,12 @@ private:
       }
     }
     if (!any) return false;
-    for (size_t i = 0; i < size; i++) {
-      part[i] = best[i] > NO_MATCH ? disMaxScore(best[i], sum[i], tie) : NO_MATCH;
+    if constexpr (std::is_same_v<Capture, TextOnly>) {
+      for (size_t i = 0; i < size; i++) {
+        part[i] = best[i] > NO_MATCH ? disMaxScore(best[i], sum[i], tie) : NO_MATCH;
+      }
+    } else {
+      capture.mix(part, best, sum, size, tie);
     }
     return true;
   }
@@ -632,7 +748,7 @@ private:
   // Without joins there is one path, which takes each place that a document has: no
   // part lowers a score.
   template <class OpenPart>
-  void addPlaces(float* scores, size_t size, OpenPart&& openPart) {
+  void addPlaces(float* scores, size_t size, size_t required, OpenPart&& openPart) {
     std::array<int32_t, BATCH> covered;
     std::fill_n(covered.begin(), size, 0);
     std::fill_n(scores, size, 0.0f);
@@ -645,7 +761,7 @@ private:
         covered[i] += has;
       }
     }
-    for (size_t i = 0; i < size; i++) scores[i] = covered[i] < (int32_t)paths.required ? NO_MATCH : scores[i];
+    for (size_t i = 0; i < size; i++) scores[i] = covered[i] < (int32_t)required ? NO_MATCH : scores[i];
   }
 
   // The best paths of each state, where openPart gives the parts of an edge or null.
@@ -671,7 +787,7 @@ private:
   // The best paths over all places.
   template <class OpenPart>
   void scoreComplete(float* scores, size_t size, OpenPart&& openPart) {
-    if (!paths.joins()) return addPlaces(scores, size, openPart);
+    if (!paths.joins()) return addPlaces(scores, size, paths.places(), openPart);
     std::copy_n(follow(PathStates(paths.places(), 0, true), size, openPart)[0].begin(), size, scores);
   }
 
@@ -680,7 +796,7 @@ private:
   // The best paths over enough places, of the best parts.
   void scoreEnough(float* scores, size_t size) {
     auto openPart = [this](const Edge& edge) { return bestPart(edge); };
-    if (!paths.joins() && !paths.needs()) return addPlaces(scores, size, openPart);
+    if (!paths.joins() && !paths.needs()) return addPlaces(scores, size, paths.required, openPart);
     std::span<const Floats> last = follow(states, size, openPart);
     std::fill_n(scores, size, NO_MATCH);
     for (size_t s = states.enough(); s < states.count; s++) {
@@ -717,7 +833,7 @@ private:
       row.found = true;
       (*row.scores)[0] = NO_MATCH;
       for (size_t t = row.begin; t < row.end; t++) {
-        float score = terms[t].highest(segment, weight);
+        float score = terms[t].highest(segment, weight, row.minNorm);
         (*row.scores)[0] = std::max((*row.scores)[0], score);
       }
     }
@@ -760,9 +876,205 @@ private:
     return wantedLanes >> wholes() != 0 ? (1u << lanes.size()) - 1 : wantedLanes;
   }
 
+  void enableJoint(std::span<const uint8_t> literal = {}) {
+    if (weight.getQuery().getTyped().fields.size() != 1 || terms.empty()) return;
+    const auto* record = weight.getField(0).segInfos.at(segment.ord);
+    jointEnabled = record && record->norms() && record->type == FieldType::TEXT;
+    jointLiteral = literal;
+  }
+
+  void prepareJoint() {
+    const auto& field = weight.getField(0);
+    const auto* record = field.segInfos.at(segment.ord);
+    const auto& norms = *pool.make<NormsReader>(segment.postingsReader(), *record);
+    auto known = norms.possibleCodes();
+    auto codes = pool.make_span<uint8_t>(known.empty() ? JointTerm::CODES : known.size());
+    if (known.empty()) std::iota(codes.begin(), codes.end(), (uint8_t)0);
+    else {
+      std::ranges::copy(known, codes.begin());
+      std::ranges::sort(codes);
+      codes = codes.first((size_t)(std::ranges::unique(codes).begin() - codes.begin()));
+    }
+    joint = pool.make<Joint>(norms, codes);
+    joint->alternatives = pool.make_span<Joint::Alternative>(terms.size());
+    if (!jointLiteral.empty()) {
+      joint->units = pool.make_span<Floats>(rows.size());
+      joint->literalUnits = pool.make_span<Floats>(rows.size());
+      joint->literal = jointLiteral;
+    }
+    std::vector<std::pair<const CachedTermInfo*, JointTerm*>> readers;
+    auto get = [&](const CachedTermInfo* info) -> JointTerm* {
+      if (!info || info->docFreq(segment.ord) == 0) return nullptr;
+      auto found = std::ranges::find_if(readers, [&](const auto& entry) { return entry.first == info; });
+      if (found != readers.end()) return found->second;
+      auto* source = pool.make<JointTerm>(*info->docsState((size_t)segment.ord), norms, segment.maxDoc());
+      readers.emplace_back(info, source);
+      return source;
+    };
+    for (size_t t = 0; t < terms.size(); ++t) {
+      const auto& a = *terms[t].alternative;
+      auto& bound = joint->alternatives[t];
+      bound.bm25 = a.bm25.scorer;
+      if (a.completion || !jointLiteral.empty()) {
+        auto one = pool.make_span<float>(JointTerm::CODES);
+        for (uint8_t n : codes) one[n] = completionPrice(a.weight, *bound.bm25, n);
+        bound.one = one;
+      }
+      if (a.phrase) {
+        bound.first = get(a.halves[0]);
+        bound.second = get(a.halves[1]);
+      } else {
+        const bool pair = a.completion && !a.completion->pairUpper.empty();
+        bound.first = get(pair ? a.halves[0] : a.info);
+      }
+    }
+    joint->sources = pool.make_span<JointTerm*>(readers.size());
+    std::ranges::transform(readers, joint->sources.begin(), [](const auto& entry) { return entry.second; });
+  }
+
+  template<class Fold>
+  const Joint::Region& jointRegion(bool whole, int32_t doc, std::span<const uint8_t> needed,
+                                  float other, const Fold& fold) {
+    auto& j = *joint;
+    auto& region = j.region[whole];
+    if (region.from <= doc && doc < region.past) return region;
+    region.from = 0;
+    region.past = segment.maxDoc();
+    for (auto* source : j.sources) {
+      const auto& band = source->at(whole, doc);
+      region.from = std::max(region.from, band.from);
+      region.past = std::min(region.past, band.past);
+    }
+    region.highest.fill(other);
+    if (whole) region.byNorm.fill(NO_MATCH);
+    else {
+      region.byNorm = j.region[1].byNorm;
+      for (uint8_t n : needed) region.byNorm[n] = NO_MATCH;
+    }
+    assert(region.from <= doc && doc < region.past);
+    // A code stands for a range of lengths. Use its first length for the
+    // score, and its last length when budgeting tokens for distinct groups.
+    static constexpr auto longest = [] {
+      std::array<int32_t, JointTerm::CODES> result{};
+      for (size_t n = 0; n + 1 < result.size(); ++n) result[n] = SmallFloat::byte4ToInt((uint8_t)(n + 1)) - 1;
+      result.back() = INT32_MAX;
+      return result;
+    }();
+    std::array<Floats, std::tuple_size_v<Limits>> limits;
+    auto lanes = std::span(limits).first(this->limits());
+    for (size_t offset = 0; offset < needed.size(); offset += BATCH) {
+      auto codes = needed.subspan(offset, std::min((size_t)BATCH, needed.size() - offset));
+      for (size_t r = 0; r < rows.size(); ++r) {
+        Row& row = rows[r];
+        row.found = true;
+        std::fill_n(row.scores->begin(), codes.size(), NO_MATCH);
+        Floats* units = j.units.empty() ? nullptr : &j.units[r];
+        Floats* literal = units ? &j.literalUnits[r] : nullptr;
+        if (units) {
+          std::fill_n(units->begin(), codes.size(), 0.0f);
+          std::fill_n(literal->begin(), codes.size(), NO_MATCH);
+        }
+        for (size_t t = row.begin; t < row.end; ++t) {
+          const auto& a = *terms[t].alternative;
+          const auto& bound = j.alternatives[t];
+          const auto* first = bound.first ? &bound.first->at(whole, doc).tf : nullptr;
+          const auto* second = bound.second ? &bound.second->at(whole, doc).tf : nullptr;
+          const bool completion = a.completion != nullptr;
+          const bool pair = completion && !a.completion->pairUpper.empty();
+          std::array<int32_t, BATCH> frequencies;
+          Floats upper;
+          if (!completion) {
+            if (!first) continue;
+            int32_t others = std::max(0, SmallFloat::byte4ToInt(row.minNorm) - 1);
+            for (size_t i = 0; i < codes.size(); ++i) {
+              uint8_t n = codes[i];
+              int32_t tf = second ? std::min((*first)[n], (*second)[n]) : (*first)[n];
+              frequencies[i] = std::min(tf, std::max(0, longest[n] - others));
+            }
+            bound.bm25->scoreBlock(frequencies.data(), codes.data(), 1.0f, upper.data(), (int32_t)codes.size());
+          }
+          for (size_t i = 0; i < codes.size(); ++i) {
+            uint8_t n = codes[i];
+            if (n == 0 || n < row.minNorm) continue;
+            bool exact = completion && !pair && first && (*first)[n] != 0;
+            float price;
+            if (completion) {
+              if (pair && (!first || (*first)[n] == 0)) continue;
+              price = bound.one[n];
+              if (exact) price = roundedClauseScore(price * WHOLE_COMPLETION);
+            } else {
+              if (frequencies[i] == 0) continue;
+              price = roundedClauseScore(a.weight * upper[i]);
+            }
+            (*row.scores)[i] = std::max((*row.scores)[i], price);
+            if (units) {
+              float u = bound.one[n];
+              (*units)[i] = std::max((*units)[i], u);
+              if (j.literal[t] && (!completion || exact)) (*literal)[i] = std::max((*literal)[i], u);
+            }
+          }
+        }
+      }
+      fold(lanes, codes);
+      for (size_t l = 0; l < lanes.size(); ++l) {
+        for (size_t i = 0; i < codes.size(); ++i) {
+          float upper = lanes[l][i];
+          region.byNorm[codes[i]] = std::max(region.byNorm[codes[i]], upper);
+          region.highest[l] = std::max(region.highest[l], upper);
+        }
+      }
+    }
+    return region;
+  }
+
+  template<class Fold>
+  void jointLook(const Windows& windows, Outline::Distance distance, std::span<Floats> limits,
+                 float floor, const Fold& fold) {
+    if (!jointEnabled || distance != Outline::FAR) return;
+    if (!joint) prepareJoint();
+    auto& j = *joint;
+    const auto& bound = jointRegion(true, 0, j.codes, NO_MATCH, fold);
+    // Pay for a local curve only at codes that can still win anywhere in
+    // the segment. The others keep their valid segment-wide upper price.
+    std::array<uint8_t, JointTerm::CODES> codes;
+    size_t used = 0;
+    float other = NO_MATCH;
+    for (uint8_t n : j.codes) {
+      if (bound.byNorm[n] >= floor) codes[used++] = n;
+      else other = std::max(other, bound.byNorm[n]);
+    }
+    if (j.ahead.empty()) j.ahead = pool.make_span<std::array<float, JointTerm::CODES>>(BATCH);
+    j.aheadWindows = windows;
+    j.aheadFloor = floor;
+    for (size_t w = 0; w < windows.count(); ++w) {
+      if (used == 0) {
+        j.ahead[w].fill(NO_MATCH);
+        for (size_t l = 0; l < limits.size(); ++l) limits[l][w] = std::min(limits[l][w], bound.highest[l]);
+        continue;
+      }
+      int32_t from = windows.base + ((int32_t)w << windows.shift);
+      int32_t past = (int32_t)std::min<int64_t>(windows.end, (int64_t)from + (1 << windows.shift));
+      if (std::ranges::none_of(limits, [&](const Floats& lane) { return lane[w] >= floor; })) {
+        j.ahead[w].fill(NO_MATCH);
+        continue;
+      }
+      auto perLane = Limits{};
+      perLane.fill(NO_MATCH);
+      auto& upper = j.ahead[w];
+      upper.fill(NO_MATCH);
+      for (int32_t doc = from; doc < past;) {
+        const auto& region = jointRegion(false, doc, std::span(codes).first(used), other, fold);
+        for (size_t l = 0; l < limits.size(); ++l) perLane[l] = std::max(perLane[l], region.highest[l]);
+        for (size_t n = 0; n < JointTerm::CODES; ++n) upper[n] = std::max(upper[n], region.byNorm[n]);
+        doc = region.past;
+      }
+      for (size_t l = 0; l < limits.size(); ++l) limits[l][w] = std::min(limits[l][w], perLane[l]);
+    }
+  }
+
 public:
   Prices(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, Query::Demand demand,
-         Query::SupplierExecutionMode mode, CompletionStates expansions)
+         Query::SupplierExecutionMode mode, CompletionStates expansions, bool withProximity = false)
       : pool(pool), weight(weight), segment(segment), demand(demand), mode(mode), paths(weight.getQuery()),
         states(paths), tie(weight.getQuery().getTie()), expansions(expansions) {
     using Alternative = TypoWeight::Alternative;
@@ -780,10 +1092,14 @@ public:
     lanes = pool.make_span<Lane>(std::size(READINGS));
     size_t kept = 0;
     for (Reading reading : READINGS) {
+      if (withProximity && std::ranges::none_of(present, [&](const auto& here) {
+            return std::ranges::any_of(here, [&](const Alternative* a) { return allows(*a, reading); });
+          })) continue;
       auto allowsMore = [&](const Lane& lane) {
         return std::ranges::any_of(present, [&](const auto& here) {
           return std::ranges::any_of(here, [&](const Alternative* a) {
-            return allows(*a, reading) && !allows(*a, lane.reading);
+            return withProximity ? allows(*a, reading) != allows(*a, lane.reading)
+                                 : allows(*a, reading) && !allows(*a, lane.reading);
           });
         });
       };
@@ -796,6 +1112,7 @@ public:
     std::vector<Row> allRows;
     edges = pool.make_span<Edge>(present.size());
     for (size_t e = 0; e < edges.size(); e++) {
+      const auto& from = weight.getEdges()[e];
       size_t begin = allRows.size();
       uint8_t readings = 0;
       for (const Alternative* a : present[e]) {
@@ -803,13 +1120,13 @@ public:
           readings = a->readings;
           uint8_t in = 0;
           for (size_t l = 0; l < kept; l++) in |= (uint8_t)((int)allows(*a, lanes[l].reading) << l);
-          allRows.push_back({.field = a->field, .lanes = in, .begin = allTerms.size(), .end = allTerms.size(),
+          allRows.push_back({.field = a->field, .lanes = in, .minNorm = from.minNorm,
+                             .begin = allTerms.size(), .end = allTerms.size(),
                              .blocks = 0, .pairs = 0, .scores = pool.make<Floats>()});
         }
         allTerms.emplace_back(a).addCost(allRows.back(), segment);
         allRows.back().end++;
       }
-      const auto& from = weight.getEdges()[e];
       edges[e] = {.first = from.first, .places = from.places, .begin = begin, .end = allRows.size()};
       paths.reachBack(from.places);
     }
@@ -829,6 +1146,7 @@ public:
     if (paths.joins() || paths.omissions > 0 || paths.needs()) cells = pool.make_span<Floats>(paths.rows * states.count);
     if (paths.omissible() > 0) parts = pool.make_span<Floats>(edges.size());
     imagine();
+    if (!withProximity && paths.places() > 1) enableJoint();
   }
 
   void drain() { demand.drains = true; }
@@ -876,8 +1194,9 @@ public:
 
   // The most that a document of each window can have by the wanted lanes. Windows
   // ascend, those from close up among themselves.
-  void look(const Windows& windows, Outline::Distance distance, uint32_t wantedLanes, int64_t mostBlocks,
-            std::span<Floats> limits, const NormMask* candidates = nullptr) {
+  template<class Observe = std::nullptr_t>
+  void raiseRows(const Windows& windows, Outline::Distance distance, uint32_t wantedLanes,
+                 int64_t mostBlocks, const NormMask* candidates, const Observe& observe = {}) {
     size_t size = windows.count();
     assert(size <= BATCH);
     for (Row& row : rows) {
@@ -885,11 +1204,85 @@ public:
       if (!row.found) continue;
       std::fill_n(row.scores->begin(), size, NO_MATCH);
       for (size_t t = row.begin; t < row.end; t++) {
-        outlines[t].raise(*terms[t].alternative, pool, weight, segment, windows, distance, mostBlocks,
-                          row.scores->data(), expansions, candidates);
+        const auto& alternative = *terms[t].alternative;
+        if constexpr (std::is_same_v<Observe, std::nullptr_t>) {
+          outlines[t].raise(alternative, pool, weight, segment, windows, distance, mostBlocks,
+                            row.scores->data(), expansions, candidates, row.minNorm);
+        } else {
+          Floats upper;
+          std::fill_n(upper.begin(), size, NO_MATCH);
+          outlines[t].raise(alternative, pool, weight, segment, windows, distance, mostBlocks,
+                            upper.data(), expansions, candidates, row.minNorm);
+          observe(alternative.kind(), row.lanes, std::span(upper).first(size));
+          for (size_t w = 0; w < size; ++w) (*row.scores)[w] = std::max((*row.scores)[w], upper[w]);
+        }
       }
     }
-    limitRows(wantedLanes, limits, size);
+  }
+
+  void look(const Windows& windows, Outline::Distance distance, uint32_t wantedLanes, int64_t mostBlocks,
+            std::span<Floats> limits, const NormMask* candidates = nullptr, float floor = 0.0f) {
+    raiseRows(windows, distance, wantedLanes, mostBlocks, candidates);
+    limitRows(wantedLanes, limits, windows.count());
+    jointLook(windows, distance, limits, floor, [&](auto byLane, auto codes) {
+      limitRows((1u << this->limits()) - 1, byLane, codes.size());
+    });
+  }
+
+  bool hasJoint() const { return jointEnabled; }
+
+  void keepJoint(std::span<uint64_t> bits, int32_t from, int32_t past, float floor) {
+    if (!joint) return;
+    auto& j = *joint;
+    auto windows = j.aheadWindows;
+    auto keep = j.ahead;
+    if (keep.empty() || from < windows.base || past > windows.end || j.aheadFloor > floor) return;
+    auto flat = j.norms.flatBase();
+    auto iter = NormsReader::Iterator(j.norms);
+    int32_t count = past - from;
+#if defined(__AVX512VBMI__)
+    size_t tableFor = SIZE_MAX;
+    std::array<uint8_t, JointTerm::CODES> allowedCodes;
+#endif
+    for (size_t word = 0; word < (size_t)(count + 63) / 64; ++word) {
+#if defined(__AVX512VBMI__)
+      int32_t first = from + (int32_t)(word * 64);
+      int32_t last = (int32_t)std::min<int64_t>(past - 1, (int64_t)first + 63);
+      uint64_t mask = bits[word] & (~0ull >> (63 - (last - first)));
+      if (flat && mask && windows.of(first) == windows.of(last)) {
+        size_t which = windows.of(first);
+        if (which != tableFor) {
+          tableFor = which;
+          std::ranges::transform(keep[which], allowedCodes.begin(), [&](float upper) { return (uint8_t)(upper >= floor); });
+        }
+        const auto* table = allowedCodes.data();
+        auto codes = _mm512_maskz_loadu_epi8(mask, flat + first);
+        auto lo = _mm512_permutex2var_epi8(_mm512_loadu_si512(table), codes, _mm512_loadu_si512(table + 64));
+        auto hi = _mm512_permutex2var_epi8(_mm512_loadu_si512(table + 128), codes, _mm512_loadu_si512(table + 192));
+        auto allowed = _mm512_mask_blend_epi8(_mm512_movepi8_mask(codes), lo, hi);
+        bits[word] = mask & _mm512_cmpneq_epi8_mask(allowed, _mm512_setzero_si512());
+        continue;
+      }
+#endif
+      uint64_t kept = 0;
+      for (uint64_t hits = bits[word]; hits; hits &= hits - 1) {
+        int32_t bit = std::countr_zero(hits);
+        int32_t doc = from + (int32_t)(word * 64) + bit;
+        if (doc >= past) break;
+        int32_t n;
+        if (flat) n = flat[doc];
+        else if (j.norms.isByDoc()) n = j.norms.byDocValue(doc);
+        else {
+          if (iter.advance(doc) != doc) {
+            kept |= 1ull << bit;
+            continue;
+          }
+          n = iter.value();
+        }
+        kept |= (uint64_t)(keep[windows.of(doc)][(size_t)n] >= floor) << bit;
+      }
+      bits[word] = kept;
+    }
   }
 
   // Scores n documents, none of which has more than limits, or says that one does

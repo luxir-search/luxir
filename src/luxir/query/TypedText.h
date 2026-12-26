@@ -13,6 +13,8 @@
 
 namespace luxir {
 
+struct TypedLayout;
+
 // What was typed for some fields, one unit after the other, as the words that a
 // TypoQuery looks for. Each unit is analyzed once for every group of fields with
 // equal analysis. A place begins where a word of any group of text fields begins,
@@ -34,14 +36,35 @@ struct TypedText {
     bool apart = false;  // its tokens overlap, so it needs a query of its own
   };
 
+  // Original source order, including silent units between the retained units.
+  // Without a unit ordinal this is a silent input whose increments still count.
+  struct Source {
+    std::string_view text;
+    int32_t unit = -1;
+    bool breakBefore = false;
+    bool pipe = false;
+  };
+
   TypedWords words;  // with the rules that are usual
   std::span<const Result> units;
+  const TypedLayout* layout = nullptr;
   int32_t caretPlace = -1;  // place at the caret, if an unfinished word covers it
 };
 
+struct FieldTypoPolicy {
+  TypedWords::Corrections corrections;
+  std::span<const std::string_view> noEditWords = {};
+};
+
+FieldTypoPolicy fieldTypoPolicy(const api::Typos& typos, std::string_view query);
+
+// With fieldDefaults, group the fields by analysis and effective typo settings.
+// Without it, every group uses the same typo settings.
 // named analyzes text instead of the analyzers of the fields, if there is one.
 // The result is in the arena.
 TypedText readTypedText(std::span<const TypedText::Unit> units, std::span<const ResolvedWeightedField> fields,
-                        const Analyzer* named, FieldResolver& resolver, std::pmr::memory_resource& arena);
+                        const Analyzer* named, FieldResolver& resolver, std::pmr::memory_resource& arena,
+                        std::span<const TypedText::Source> source = {},
+                        std::span<const std::string_view> noEditWords = {}, bool literalOnly = false, const FieldTypoPolicy* fieldDefaults = nullptr);
 
 } // namespace luxir

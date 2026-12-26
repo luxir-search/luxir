@@ -105,7 +105,7 @@ public:
         }
       }
       if (!node.words) return;
-      const auto& [typed, minMatch, tie, may] = *node.words;
+      const auto& [typed, minMatch, tie, layout, proximity, may] = *node.words;
       auto needed = std::ranges::count_if(typed.places, [](const auto& place) { return place.needed; });
       EXPECT_TRUE(may || needed == 0) << q;
       if (!may) return;
@@ -123,7 +123,7 @@ public:
 
   SimpleQueryResult lower(std::string_view q, std::optional<size_t> caret = {}, std::vector<std::string>* notes = nullptr) {
     SimpleQueryOptions opts(CoerceContext{});
-    std::vector<api::WeightedField> weighted(fields.size());
+    std::vector<api::SimpleField> weighted(fields.size());
     for (size_t i = 0; i < fields.size(); i++) {
       EXPECT_TRUE(api::splitWeightedField(fields[i], weighted[i].field, weighted[i].weight)) << fields[i];
     }

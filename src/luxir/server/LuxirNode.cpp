@@ -5,6 +5,7 @@
 #include "CommitWaits.h"
 #include "luxir/util/BackgroundGate.h"
 #include "LuxirNode.h"
+#include "luxir/search/WordRows.h"
 #include "BucketSyncer.h"
 #include "ReplicationFollower.h"
 #include "Scrubber.h"
@@ -208,7 +209,8 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<O
     taskArena(workers + reservedSlots, reservedSlots,
               oneapi::tbb::task_arena::priority::normal, oneapi::tbb::task_arena::leave_policy::fast),
     indexArena(workers + 1 + controlThreads + pluginControlThreads, 1 + controlThreads + pluginControlThreads,
-               oneapi::tbb::task_arena::priority::low) {
+               oneapi::tbb::task_arena::priority::low),
+    wordRows(std::make_shared<WordRowsCache>(indexArena, metrics)) {
   if (this->config.node.id.empty()) this->config.node.id = defaultNodeId(this->config.server, this->config.node.random);
   this->config.node.validate();
   if (!this->config.read_only) lifetime = newUuid();
@@ -239,10 +241,13 @@ LuxirNode::LuxirNode(LuxirConfig config, Mode mode, Now clock, std::shared_ptr<O
   events = nodeEvents;
   indexRamBudget.setTotalBytes(this->config.index.max_ram_mb * 1024 * 1024);
   termHeads->setMaxBytes((size_t)this->config.search.fuzzy_tables_max_bytes);
+  wordRows->setMaxBytes((size_t)this->config.search.word_rows_max_bytes);
+  wordRows->setMaxBytes(0);
   updateAdmission.setLimits(this->config.ingest.max_inflight_updates, this->config.ingest.max_inflight_update_bytes);
   submissionGate = std::make_shared<UpdateSubmissionGate>(this);
   preWarmTimeZoneDatabase();
-  collections_ = std::make_unique<Collections>(this->config, lifetime, *events, indexRamBudget, indexArena, termHeads, metrics, this->clock);
+  collections_ = std::make_unique<Collections>(this->config, lifetime, *events, indexRamBudget, indexArena,
+                                               termHeads, wordRows, metrics, this->clock);
   {
     // The storage owns the directory now (write lock), so no other process
     // shares the request file.
@@ -335,6 +340,7 @@ LuxirNode::~LuxirNode() {
   scrubber->stop();
   if (follower) follower->stop();
   termHeads->stop();
+  wordRows->stop();
   // The data directory lock goes with the members below.
   inflightRegistry->markClean();
 }

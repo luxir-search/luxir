@@ -1,0 +1,525 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "luxir/query/ClosenessSource.h"
+
+#include <algorithm>
+#include <optional>
+#include <tuple>
+
+#include "luxir/query/PostingsUnion.h"
+#include "luxir/query/TermFactsCache.h"
+#include "luxir/query/ValueIntervals.h"
+#include "luxir/reader/FilteredTermsEnum.h"
+#include "luxir/reader/PosEnum.h"
+#include "luxir/store/ReadScopeBinding.h"
+#include "luxir/search/RequestMemTracker.h"
+#include "luxir/search/WordRows.h"
+#include "luxir/util/proto.h"
+#include "luxir/util/thread.h"
+
+namespace luxir {
+namespace {
+
+using Kind = ClosenessPlace::Kind;
+using Label = ClosenessLabel;
+using Shape = Label::Shape;
+constexpr int32_t END = PostingsReader::END;
+
+class PostingClosenessSource final : public ClosenessSource {
+  class Cursor {
+    DocsPosEnum docs;
+    PosEnum positions;
+    std::vector<int32_t, MemPool::allocator<int32_t>>& hits;
+    int32_t read = -1;
+
+  public:
+    Cursor(MemPool& pool, const TermsEnum::PostingsState& state)
+        : docs(state), positions(docs), hits(*pool.make_vec<int32_t>()) {}
+
+    std::span<const int32_t> at(int32_t doc) {
+      if (doc == read) return hits;
+      if (docs.docId() < doc) docs.advance(doc);
+      hits.clear();
+      if (docs.docId() == doc) {
+        positions.startPositions<pollReadRequest>();
+        for (int32_t p = positions.nextPosition(); p < END; p = positions.nextPosition()) {
+          if ((hits.size() & 255) == 0) pollReadRequest();
+          hits.push_back(p);
+        }
+      }
+      read = doc;
+      return hits;
+    }
+  };
+
+  struct Term {
+    std::string_view word;
+    Cursor* cursor;
+  };
+  struct Member {
+    Cursor* cursor;
+    Kind kind;
+  };
+  struct Union {
+    const ClosenessLabel* label;
+    std::span<const Member> members;
+  };
+  static constexpr uint32_t NO_ORDINAL = UINT32_MAX;
+  struct Ordinals {
+    const Label* label;
+    uint32_t left;
+    uint32_t exact;
+    uint32_t first;
+    uint32_t past;
+    std::span<const uint32_t> terms;
+  };
+  struct Walk {
+    const Label* label;
+    ExpansionStates states;
+    uint32_t exact;
+    std::span<const int32_t> mask;
+    size_t maskAt = 0;
+    std::unique_ptr<PositionalUnion> remaining;
+    std::unique_ptr<PositionalUnion> batch;
+    bool considered = false;
+  };
+  struct Extent {
+    int32_t first, last;
+    Kind kind;
+  };
+  struct ReadSlot {
+    const ClosenessLabel* label;
+    std::vector<Extent, MemPool::allocator<Extent>>* places;
+  };
+
+  MemPool& pool;
+  const IndexReader& reader;
+  IndexReader::Segment& segment;
+  const DecodedFieldRecord& field;
+  const IndexReader::FrequentWords* frequent;
+  bool begun;
+  Route route;
+  ClosenessMask mask;
+  WordRowsSearch& rowSearch;
+  double savedPostings;
+  RequestMemResource positionMemory;
+  bool tryRows;
+  std::span<const int32_t> denseEnds;
+  size_t endAt = 0;
+  const WordRows* table = nullptr;
+  bool decoded = false;
+  std::span<const int32_t> candidates;
+  bool competitive = false;
+  std::span<const WordOccurrence> rowWords;
+  std::vector<WordOccurrence, MemPool::allocator<WordOccurrence>>& rowScratch;
+  std::vector<Ordinals, MemPool::allocator<Ordinals>>& ordinalSets;
+  std::vector<Walk> walks;
+  ValueIntervals<nullptr, nullptr, pollReadRequest> boundaries;
+  std::vector<Term, MemPool::allocator<Term>>& cursors;
+  std::vector<Union, MemPool::allocator<Union>>& unions;
+  std::vector<ReadSlot, MemPool::allocator<ReadSlot>>& read;
+  std::vector<ClosenessValue, MemPool::allocator<ClosenessValue>>& ranges;
+  std::optional<TermsEnum> dictionary;
+  int32_t doc = -1;
+  size_t readCount = 0;
+
+  TermsEnum& terms() {
+    if (!dictionary) dictionary.emplace(pool, segment.postingsReader(), field);
+    return *dictionary;
+  }
+
+  template<class Seek>
+  Cursor* open(std::string_view word, Seek seek) {
+    auto at = std::ranges::lower_bound(cursors, word, {}, &Term::word);
+    if (at != cursors.end() && at->word == word) return at->cursor;
+    auto bytes = pool.make_span<char>(word.size());
+    std::ranges::copy(word, bytes.begin());
+    auto state = seek();
+    auto* cursor = state && state->hasPositions ? pool.make<Cursor>(pool, *state) : nullptr;
+    cursors.insert(at, {std::string_view(bytes.data(), bytes.size()), cursor});
+    return cursor;
+  }
+
+  Cursor* literal(std::string_view word, CachedTermInfo* bound) {
+    return open(word, [&]() -> std::optional<TermsEnum::PostingsState> {
+      if (bound) {
+        auto state = bound->boundPostings((size_t)segment.ord);
+        if (state) return *state ? std::optional(**state) : std::nullopt;
+      }
+      auto& te = terms();
+      return te.seek(word) ? std::optional(te.postingsState()) : std::nullopt;
+    });
+  }
+
+  std::span<const Member> expansion(const Label& label) {
+    ReadRequestPoll check;
+    for (const auto& ready : unions) {
+      check();
+      if (ready.label == &label) return ready.members;
+    }
+    auto& members = *pool.make_vec<Member>();
+    bool pair = label.shape == Shape::BEGUN_SPLIT;
+    std::string_view prefix = pair ? label.second : label.term;
+    auto kind = [&](std::string_view term) {
+      if (label.corrected || term != prefix) return Kind::BEGUN;
+      return label.literal ? Kind::LITERAL : Kind::FINISHED;
+    };
+    if (label.shape == Shape::TERMS) {
+      if (begun) for (auto word : label.words) {
+        if ((members.size() & 255) == 0) pollReadRequest();
+        if (auto* cursor = literal(word, nullptr)) members.push_back({cursor, Kind::BEGUN});
+      }
+    } else if (!begun) {
+      if (!label.corrected) if (auto* cursor = literal(prefix, pair ? nullptr : label.firstTerm)) {
+        members.push_back({cursor, kind(prefix)});
+      }
+    } else {
+      MemPool scratch(pool.upstream_resource());
+      TermsEnum dictionary(scratch, segment.postingsReader(), field);
+      PrefixTermsEnum matching(dictionary, prefix);
+      size_t visited = 0;
+      while (matching.next()) {
+        if ((visited++ & 255) == 0) pollReadRequest();
+        auto word = matching.termView();
+        if (auto* cursor = open(word, [&] { return std::optional(dictionary.postingsState()); })) {
+          members.push_back({cursor, kind(word)});
+        }
+      }
+    }
+    return unions.emplace_back(&label, members).members;
+  }
+
+  uint32_t ordinal(std::string_view word) {
+    auto& dictionary = terms();
+    return dictionary.seek(word) ? (uint32_t)dictionary.ord() : NO_ORDINAL;
+  }
+
+  const Ordinals& ordinals(const Label& label) {
+    ReadRequestPoll check;
+    for (const auto& ready : ordinalSets) {
+      check();
+      if (ready.label == &label) return ready;
+    }
+    Ordinals set{&label, NO_ORDINAL, NO_ORDINAL, 0, 0, {}};
+    bool pair = label.shape == Shape::SPLIT || label.shape == Shape::BEGUN_SPLIT;
+    if (pair) set.left = ordinal(label.term);
+    std::string_view word = pair ? label.second : label.term;
+    if (label.shape == Shape::TERMS) {
+      auto& found = *pool.make_vec<uint32_t>();
+      for (auto term : label.words) {
+        pollReadRequest();
+        uint32_t ord = ordinal(term);
+        if (ord != NO_ORDINAL) found.push_back(ord);
+      }
+      std::ranges::sort(found, [&](uint32_t a, uint32_t b) { check(); return a < b; });
+      set.terms = found;
+    } else if (label.shape == Shape::TERM || label.shape == Shape::SPLIT || !begun) {
+      if (!label.corrected) set.exact = ordinal(word);
+    } else {
+      auto& dictionary = terms();
+      if (dictionary.seekCeil(word) && std::string_view(dictionary.term()).starts_with(word)) {
+        set.first = (uint32_t)dictionary.ord();
+        if (dictionary.term() == word && !label.corrected) set.exact = set.first;
+        std::string end(word);
+        while (!end.empty() && (unsigned char)end.back() == 255) end.pop_back();
+        if (!end.empty()) end.back() = (char)((unsigned char)end.back() + 1);
+        set.past = (uint32_t)(!end.empty() && dictionary.seekCeil(end) ? dictionary.ord() : dictionary.numTerms());
+      }
+    }
+    return ordinalSets.emplace_back(set);
+  }
+
+  std::span<const WordOccurrence> readRow() {
+    if (!decoded) {
+      rowScratch.resize(table->capacity(doc));
+      rowWords = table->read(doc, rowScratch);
+      decoded = true;
+    }
+    return rowWords;
+  }
+
+  static Kind kind(const Label& label, bool exact) {
+    return !exact ? Kind::BEGUN : label.literal ? Kind::LITERAL : Kind::FINISHED;
+  }
+
+  void readFromRows(const Label& label, auto& out) {
+    const auto& set = ordinals(label);
+    const auto words = readRow();
+    bool pair = label.shape == Shape::SPLIT || label.shape == Shape::BEGUN_SPLIT;
+    auto wants = [&](uint32_t ord) {
+      return ord == set.exact || (set.first <= ord && ord < set.past)
+          || std::ranges::binary_search(set.terms, ord);
+    };
+    size_t at = 0;
+    for (const auto& word : words) {
+      if ((at++ & 255) == 0) pollReadRequest();
+      if (!wants(word.ordinal)) continue;
+      Kind how = kind(label, word.ordinal == set.exact);
+      if (!pair) {
+        out.push_back({word.first, word.last, how});
+      } else if (word.first > 0) {
+        auto previous = std::ranges::lower_bound(words, word.first - 1, {}, &WordOccurrence::first);
+        ReadRequestPoll check;
+        for (; previous != words.end() && previous->first == word.first - 1; ++previous) {
+          check();
+          if (previous->ordinal == set.left) out.push_back({previous->first, word.last, how});
+        }
+      }
+    }
+  }
+
+  Walk& walk(const Label& label) {
+    ReadRequestPoll check;
+    for (auto& existing : walks) {
+      check();
+      if (existing.label == &label) return existing;
+    }
+    bool pair = label.shape == Shape::BEGUN_SPLIT;
+    std::string_view prefix = pair ? label.second : label.term;
+    auto& te = terms();
+    ChunkedArray<TermsEnum::PostingsState> states(pool, (size_t)te.numTerms());
+    uint32_t exact = NO_ORDINAL;
+    auto add = [&] {
+      if ((states.size() & 255) == 0) pollReadRequest();
+      auto state = te.postingsState();
+      if (state.hasPositions) states.push_back(state);
+    };
+    if (label.shape == Shape::TERMS) {
+      for (auto term : label.words) {
+        pollReadRequest();
+        if (te.seek(term)) add();
+      }
+    } else {
+      PrefixTermsEnum matching(te, prefix);
+      while (matching.next()) {
+        if (!label.corrected && matching.termView() == prefix) exact = (uint32_t)te.ord();
+        add();
+      }
+    }
+    return walks.emplace_back(&label, states.view(), exact, std::span<const int32_t>{}, 0, nullptr, nullptr);
+  }
+
+  void readFromWalk(const Label& label, std::span<const int32_t> left, auto& out) {
+    auto& state = walk(label);
+    // A later batch may have a floor even when the first positional query
+    // did not. The stable mask can then use the text bounds already known
+    // to the consumer. A document outside it still gets an exact batch read.
+    if (competitive && !state.considered) {
+      state.considered = true;
+      if (mask && state.states.size() > 32) state.mask = mask(label);
+    }
+    state.maskAt = (size_t)screaming::gallopLowerBound((int64_t)state.maskAt, (int64_t)state.mask.size(),
+                                                       doc, [&](int64_t i) { return state.mask[(size_t)i]; });
+    bool covered = state.maskAt < state.mask.size() && state.mask[state.maskAt] == doc;
+    auto& positions = covered ? state.remaining : state.batch;
+    if (!positions) {
+      auto access = route == Route::MASKED ? PositionalUnion::Route::MASKED : PositionalUnion::Route::AUTO;
+      const auto docs = covered ? state.mask.subspan(state.maskAt) : candidates;
+      positions = std::make_unique<PositionalUnion>(state.states, docs, access,
+                                                    PositionalUnion::defaultBufferBytes, &positionMemory);
+    }
+    const auto before = positions->stats();
+    const auto matches = positions->read(doc);
+    if (SkipStats::enabled) {
+      SkipStats::proximityUnionWalks += (int64_t)(positions->stats().walks - before.walks);
+      SkipStats::proximityUnionPostings += (int64_t)(positions->stats().postings - before.postings);
+    }
+    ReadRequestPoll check;
+    if (label.shape != Shape::BEGUN_SPLIT) {
+      for (const auto& hit : matches) {
+        check();
+        out.push_back({hit.first, hit.last, kind(label, hit.ordinal == state.exact)});
+      }
+    } else {
+      auto next = left.data();
+      const auto* end = next + left.size();
+      for (const auto& hit : matches) {
+        check();
+        if (next == end) break;
+        next = screaming::gallopLowerBound(next, end, hit.first - 1);
+        if (next != end && *next == hit.first - 1) {
+          out.push_back({*next, hit.last, kind(label, hit.ordinal == state.exact)});
+        }
+      }
+    }
+  }
+
+  std::span<const Extent> readLabel(const Label& label) {
+    ReadRequestPoll check;
+    for (const auto& slot : std::span(read).first(readCount)) {
+      check();
+      if (slot.label == &label) return *slot.places;
+    }
+    if (readCount == read.size()) read.emplace_back(nullptr, pool.make_vec<Extent>());
+    auto& slot = read[readCount++];
+    slot.label = &label;
+    auto& out = *slot.places;
+    out.clear();
+    if (tryRows) {
+      tryRows = false;
+      table = rowSearch.find(reader, segment, field, savedPostings);
+    }
+    if (table) {
+      readFromRows(label, out);
+      return out;
+    }
+    auto append = [&](Cursor* term, Kind kind) {
+      if (!term) return;
+      for (int32_t position : term->at(doc)) {
+        check();
+        out.push_back({position, position, kind});
+      }
+    };
+    if (label.shape == Shape::TERM) {
+      append(literal(label.term, label.firstTerm), label.literal ? Kind::LITERAL : Kind::FINISHED);
+    } else if ((label.shape == Shape::PREFIX || label.shape == Shape::TERMS) && begun && route != Route::CURSORS) {
+      readFromWalk(label, {}, out);
+    } else if (label.shape == Shape::PREFIX || label.shape == Shape::TERMS) {
+      size_t visited = 0;
+      for (const auto& member : expansion(label)) {
+        if ((visited++ & 255) == 0) pollReadRequest();
+        append(member.cursor, member.kind);
+      }
+    } else if (auto* left = literal(label.term, label.firstTerm)) {
+      auto from = left->at(doc);
+      if (from.empty()) return out;
+      auto pair = [&](Cursor* right, Kind kind) {
+        if (!right) return;
+        auto to = right->at(doc);
+        if (to.empty()) return;
+        const int32_t* next = to.data();
+        const int32_t* end = next + to.size();
+        size_t visited = 0;
+        for (int32_t position : from) {
+          if ((visited++ & 255) == 0) pollReadRequest();
+          if (next == end || position >= END - 1) break;
+          next = screaming::gallopLowerBound(next, end, position + 1);
+          if (next != end && *next == position + 1) out.push_back({position, position + 1, kind});
+        }
+      };
+      if (label.shape == Shape::SPLIT) pair(literal(label.second, label.secondTerm), Kind::FINISHED);
+      else if (begun && route != Route::CURSORS) readFromWalk(label, from, out);
+      else {
+        size_t visited = 0;
+        for (const auto& member : expansion(label)) {
+          if ((visited++ & 255) == 0) pollReadRequest();
+          pair(member.cursor, member.kind);
+        }
+      }
+    }
+    return out;
+  }
+
+public:
+  PostingClosenessSource(MemPool& pool, const IndexReader& reader, IndexReader::Segment& segment,
+                         const DecodedFieldRecord& field, bool ends, bool begun, bool hasBegun,
+                         const IndexReader::FrequentWords* frequent, int64_t candidates, WordRowsSearch& rows,
+                         double savedPostings, RequestMemTracker& memory, ClosenessMask mask)
+      : pool(pool), reader(reader), segment(segment), field(field), frequent(frequent), begun(begun), route(routeForTests),
+        mask(std::move(mask)), rowSearch(rows), savedPostings(savedPostings),
+        positionMemory(memory, "closeness positions", "closeness"),
+        tryRows(route == Route::ROWS || (route == Route::AUTO && begun && hasBegun)),
+        rowScratch(*pool.make_vec<WordOccurrence>()), ordinalSets(*pool.make_vec<Ordinals>()),
+        boundaries(segment, field, ends, -1, candidates), cursors(*pool.make_vec<Term>()),
+        unions(*pool.make_vec<Union>()), read(*pool.make_vec<ReadSlot>()), ranges(*pool.make_vec<ClosenessValue>()) {}
+
+  void batch(std::span<const int32_t> docs, bool withFloor) override {
+    candidates = docs;
+    competitive = withFloor;
+    denseEnds = {};
+    endAt = 0;
+    ReadRequestPoll check;
+    for (auto& walk : walks) {
+      check();
+      walk.batch.reset();
+    }
+  }
+
+  bool singleEnds(std::span<int32_t> ends) override {
+    if (!boundaries.singleEnds(candidates, ends)) return false;
+    denseEnds = ends;
+    return true;
+  }
+
+  void row(int32_t target) override {
+    assert(target >= doc);
+    if (target == doc) return;
+    readCount = 0;
+    decoded = false;
+    doc = target;
+    ranges.clear();
+    if (!denseEnds.empty()) {
+      endAt = (size_t)screaming::gallopLowerBound((int64_t)endAt, (int64_t)candidates.size(), doc,
+                                               [&](auto i) { return candidates[(size_t)i]; });
+      assert(endAt < candidates.size() && candidates[endAt] == doc);
+      if (denseEnds[endAt] >= 0) ranges.push_back({0, denseEnds[endAt]});
+      return;
+    }
+    boundaries.visit(doc, [&](int32_t start, int32_t end, bool) {
+      if (end >= start) ranges.push_back({start, end});
+      return decltype(boundaries)::Match{false};
+    });
+  }
+
+  std::span<const ClosenessValue> intervals() override { return ranges; }
+
+  void slot(std::span<const PricedClosenessLabel> labels, Places& out) override {
+    out.clear();
+    ReadRequestPoll check;
+    for (const auto& label : labels) {
+      check();
+      for (const auto extent : readLabel(*label.label)) {
+        check();
+        out.push_back({extent.first, extent.last, label.price, extent.kind});
+      }
+    }
+    std::ranges::sort(out, [&](const auto& a, const auto& b) {
+      check();
+      return std::pair(a.first, a.last) < std::pair(b.first, b.last);
+    });
+  }
+
+  bool frequentLead(int32_t start) override {
+    if (frequent == nullptr) return false;
+    auto local = frequent->inSegment((size_t)segment.ord);
+    if (table) {
+      const auto words = readRow();
+      auto at = std::ranges::lower_bound(words, start, {}, &WordOccurrence::first);
+      ReadRequestPoll check;
+      for (; at != words.end() && at->first == start; ++at) {
+        check();
+        if (std::ranges::binary_search(local, at->ordinal, {}, &IndexReader::FrequentWords::LocalWord::ordinal)) return true;
+      }
+      return false;
+    }
+    size_t visited = 0;
+    for (const auto& hit : local) {
+      if ((visited++ & 255) == 0) pollReadRequest();
+      auto* cursor = open(frequent->words[hit.word].term, [&] {
+        TermsEnum::OrdinalCursor block;
+        terms().seekOrd(hit.ordinal, block);
+        return std::optional(terms().postingsState());
+      });
+      if (cursor) {
+        auto found = cursor->at(doc);
+        if (found.empty()) continue;
+        const auto* next = screaming::gallopLowerBound(found.data(), found.data() + found.size(), start);
+        if (next != found.data() + found.size() && *next == start) return true;
+      }
+    }
+    return false;
+  }
+};
+
+} // namespace
+
+ClosenessSource* postingClosenessSource(google::protobuf::Arena& arena, MemPool& pool,
+    const IndexReader& reader, IndexReader::Segment& segment, const DecodedFieldRecord& field,
+    bool ends, bool begun, bool hasBegun, const IndexReader::FrequentWords* frequent,
+    int64_t candidates, WordRowsSearch& rows, double savedPostings, RequestMemTracker& memory, ClosenessMask mask) {
+  return arenaCreate<PostingClosenessSource>(arena, pool, reader, segment, field, ends, begun,
+                                             hasBegun, frequent, candidates, rows, savedPostings, memory, std::move(mask));
+}
+
+} // namespace luxir

@@ -62,6 +62,8 @@ void expectFrequentWords(IndexReader& reader) {
   auto words = reader.requireFrequentWords("title");
   ASSERT_TRUE(words);
   EXPECT_EQ(words, reader.requireFrequentWords("title"));
+  EXPECT_EQ(words, reader.findFrequentWords("title"));
+  EXPECT_EQ(count, words->valueCount);
   size_t i = 0;
   for (const auto& [term, hits] : expected) {
     int64_t df = 0;
@@ -251,6 +253,7 @@ TEST(FrequentWordsTest, DeletedLegacyRowsStillCountInStatistics) {
   ASSERT_TRUE(helper.deleteById("old", UpdateMessage::COMMIT).success);
   auto before = writer->snapshots.readers.getReader();
   EXPECT_NO_THROW(before->requireValueEnds("title"));
+  EXPECT_EQ(nullptr, before->findFrequentWords("title"));
   try {
     before->requireFrequentWords("title");
     ADD_FAILURE() << "legacy raw contributor accepted";

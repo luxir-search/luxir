@@ -135,6 +135,7 @@ defaults and constraints are described in the comments and guides.
 - [`FieldDefaults`](#message-luxir.fielddefaults)
 - [`FieldFacet`](#message-luxir.fieldfacet)
 - [`FieldMetadataStats`](#message-luxir.fieldmetadatastats)
+- [`FieldProximity`](#message-luxir.fieldproximity)
 - [`FieldVariants`](#message-luxir.fieldvariants)
 - [`FilesystemStats`](#message-luxir.filesystemstats)
 - [`Filter`](#message-luxir.filter)
@@ -192,6 +193,7 @@ defaults and constraints are described in the comments and guides.
 - [`PressureStats`](#message-luxir.pressurestats)
 - [`ProcessIoStats`](#message-luxir.processiostats)
 - [`ProcessStats`](#message-luxir.processstats)
+- [`Proximity`](#message-luxir.proximity)
 - [`Qualifier`](#message-luxir.qualifier)
 - [`Query`](#message-luxir.query)
 - [`QueryBucket`](#message-luxir.querybucket)
@@ -236,6 +238,7 @@ defaults and constraints are described in the comments and guides.
 - [`ServiceStats`](#message-luxir.servicestats)
 - [`ShardCacheControl`](#message-luxir.shardcachecontrol)
 - [`ShardStats`](#message-luxir.shardstats)
+- [`SimpleField`](#message-luxir.simplefield)
 - [`SimpleQuery`](#message-luxir.simplequery)
 - [`SnapshotFreshnessStats`](#message-luxir.snapshotfreshnessstats)
 - [`SortSpec`](#message-luxir.sortspec)
@@ -271,6 +274,7 @@ defaults and constraints are described in the comments and guides.
 - [`Warning`](#message-luxir.warning)
 - [`WeightedField`](#message-luxir.weightedfield)
 - [`WildcardQuery`](#message-luxir.wildcardquery)
+- [`WordRowsStats`](#message-luxir.wordrowsstats)
 
 <a id="message-luxir.activitystats"></a>
 
@@ -1448,6 +1452,22 @@ Cached field metadata payload, excluding allocator overhead and unused hash-tabl
 | <a id="field-luxir.fieldmetadatastats.live_views"></a>[`live_views`](#field-luxir.fieldmetadatastats.live_views) | 10 | `uint64` | singular | Materialized child live-doc views and cached vector rank-liveness views, including views that borrow the live-doc words. |
 | <a id="field-luxir.fieldmetadatastats.live_view_bytes"></a>[`live_view_bytes`](#field-luxir.fieldmetadatastats.live_view_bytes) | 11 | `uint64` | singular | Heap bytes for view metadata and owned bitmaps. Borrowed bitmap words add no bytes. |
 
+<a id="message-luxir.fieldproximity"></a>
+
+### luxir.FieldProximity
+
+In JSON true, false, or an object. Applies to one physical field.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.fieldproximity.off"></a>[`off`](#field-luxir.fieldproximity.off) | 1 | `bool` | singular | Give no proximity bonus in this field. Cannot be combined with settings. |
+| <a id="field-luxir.fieldproximity.factor"></a>[`factor`](#field-luxir.fieldproximity.factor) | 2 | `float` | optional | Multiplier from 0 to 1. Unset derives it from the field's average length. |
+| <a id="field-luxir.fieldproximity.start"></a>[`start`](#field-luxir.fieldproximity.start) | 3 | `float` | optional | Overrides the query's share. Requires value ends. |
+| <a id="field-luxir.fieldproximity.whole"></a>[`whole`](#field-luxir.fieldproximity.whole) | 4 | `float` | optional | Overrides the query's share. Requires value ends. |
+| <a id="field-luxir.fieldproximity.completions"></a>[`completions`](#field-luxir.fieldproximity.completions) | 5 | `bool` | optional | Allow longer completions to contribute to the bonus. Unset follows endpos. |
+
 <a id="message-luxir.fieldvariants"></a>
 
 ### luxir.FieldVariants
@@ -1939,6 +1959,8 @@ A request that was running when the previous process died.
 | <a id="field-luxir.instantfield.field"></a>[`field`](#field-luxir.instantfield.field) | 1 | `string` | singular |  |
 | <a id="field-luxir.instantfield.weight"></a>[`weight`](#field-luxir.instantfield.weight) | 2 | `float` | optional | Must be finite and &gt; 0. Without one see InstantQuery.fields. |
 | <a id="field-luxir.instantfield.prefix"></a>[`prefix`](#field-luxir.instantfield.prefix) | 3 | [`InstantPrefix`](#message-luxir.instantprefix) | singular | With false, the word at the caret is finished in this field. Unset = true. |
+| <a id="field-luxir.instantfield.proximity"></a>[`proximity`](#field-luxir.instantfield.proximity) | 4 | [`FieldProximity`](#message-luxir.fieldproximity) | singular |  |
+| <a id="field-luxir.instantfield.typos"></a>[`typos`](#field-luxir.instantfield.typos) | 5 | [`Typos`](#message-luxir.typos) | singular | As SimpleField.typos. Omitted uses the query's settings. |
 
 <a id="message-luxir.instantprefix"></a>
 
@@ -1973,6 +1995,7 @@ Input of a search box, with the syntax of SimpleQuery, for a page that shows res
 | <a id="field-luxir.instantquery.relax"></a>[`relax`](#field-luxir.instantquery.relax) | 9 | [`Relax`](#message-luxir.relax) | singular | How a list finds more when it has few results. Unset = on for the query of a list at the root of the request, or one that it requires. Anywhere else, as in a filter or a subquery, or if the list requires another one that could relax, every correction is allowed at once and no word may be missing. There it is an error to turn it on; with false on all others, one of several can have it. |
 | <a id="field-luxir.instantquery.prefix"></a>[`prefix`](#field-luxir.instantquery.prefix) | 10 | [`InstantPrefix`](#message-luxir.instantprefix) | singular | Complete the word at the caret. Unset = true. |
 | <a id="field-luxir.instantquery.caret"></a>[`caret`](#field-luxir.instantquery.caret) | 11 | `int32` | optional | The caret in Unicode code points from the start of q. Unset or past the end = the end. Must be non-negative. Inside or directly after a word, that whole word can complete. Has no effect when prefix is false. |
+| <a id="field-luxir.instantquery.proximity"></a>[`proximity`](#field-luxir.instantquery.proximity) | 12 | [`Proximity`](#message-luxir.proximity) | singular | Extra credit for nearby typed words. For now, unset = off. |
 
 <a id="message-luxir.jemallocstats"></a>
 
@@ -2178,6 +2201,7 @@ Node memory: Luxir's own budgets and usage, and the process allocator's statisti
 | <a id="field-luxir.memorystats.search_node_request_limit_bytes"></a>[`search_node_request_limit_bytes`](#field-luxir.memorystats.search_node_request_limit_bytes) | 42 | `uint64` | singular |  |
 | <a id="field-luxir.memorystats.search_node_request_rejected"></a>[`search_node_request_rejected`](#field-luxir.memorystats.search_node_request_rejected) | 43 | `uint64` | singular |  |
 | <a id="field-luxir.memorystats.fuzzy_tables"></a>[`fuzzy_tables`](#field-luxir.memorystats.fuzzy_tables) | 44 | [`FuzzyTablesStats`](#message-luxir.fuzzytablesstats) | singular |  |
+| <a id="field-luxir.memorystats.word_rows"></a>[`word_rows`](#field-luxir.memorystats.word_rows) | 45 | [`WordRowsStats`](#message-luxir.wordrowsstats) | singular |  |
 
 <a id="message-luxir.mergepolicydef"></a>
 
@@ -2447,6 +2471,21 @@ This process's I/O accounting (/proc/self/io).
 | <a id="field-luxir.processstats.max_fds"></a>[`max_fds`](#field-luxir.processstats.max_fds) | 14 | `int64` | singular | soft limit; -1 is unlimited |
 | <a id="field-luxir.processstats.open_fds"></a>[`open_fds`](#field-luxir.processstats.open_fds) | 15 | `uint64` | singular |  |
 | <a id="field-luxir.processstats.start_time_seconds"></a>[`start_time_seconds`](#field-luxir.processstats.start_time_seconds) | 16 | `double` | singular | since the Unix epoch |
+
+<a id="message-luxir.proximity"></a>
+
+### luxir.Proximity
+
+In JSON true, false, or an object. An empty object turns proximity on.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.proximity.off"></a>[`off`](#field-luxir.proximity.off) | 1 | `bool` | singular | Turn off proximity for the query. Cannot be combined with other settings. |
+| <a id="field-luxir.proximity.weight"></a>[`weight`](#field-luxir.proximity.weight) | 2 | `float` | optional | Multiplier on the bonus. Finite and &gt;= 0. Unset = 1. |
+| <a id="field-luxir.proximity.start"></a>[`start`](#field-luxir.proximity.start) | 3 | `float` | optional | Extra share for matching the start of a value. From 0 to 1. Unset = 0.25 in fields with value ends. Query-wide shares apply only in those fields. |
+| <a id="field-luxir.proximity.whole"></a>[`whole`](#field-luxir.proximity.whole) | 4 | `float` | optional | Extra share for matching the whole value. From 0 to 1. Unset = 0.25. |
 
 <a id="message-luxir.qualifier"></a>
 
@@ -3221,6 +3260,7 @@ Process-wide service counters since start. Counters reset on restart and cache-c
 | <a id="field-luxir.servicestats.merge"></a>[`merge`](#field-luxir.servicestats.merge) | 16 | [`ActivityStats`](#message-luxir.activitystats) | singular |  |
 | <a id="field-luxir.servicestats.vector_build"></a>[`vector_build`](#field-luxir.servicestats.vector_build) | 17 | [`ActivityStats`](#message-luxir.activitystats) | singular |  |
 | <a id="field-luxir.servicestats.fuzzy_table_build"></a>[`fuzzy_table_build`](#field-luxir.servicestats.fuzzy_table_build) | 91 | [`ActivityStats`](#message-luxir.activitystats) | singular | Tables for fuzzy queries. Refused and stopped builds count as cancelled. |
+| <a id="field-luxir.servicestats.word_rows_build"></a>[`word_rows_build`](#field-luxir.servicestats.word_rows_build) | 92 | [`ActivityStats`](#message-luxir.activitystats) | singular |  |
 | <a id="field-luxir.servicestats.reader_refresh"></a>[`reader_refresh`](#field-luxir.servicestats.reader_refresh) | 18 | [`ActivityStats`](#message-luxir.activitystats) | singular | Reader opens: on publication (commits, schema updates, replicated snapshots) and, when that open was skipped or failed, by a search. |
 | <a id="field-luxir.servicestats.reader_wait"></a>[`reader_wait`](#field-luxir.servicestats.reader_wait) | 90 | [`ActivityStats`](#message-luxir.activitystats) | singular | Searches that waited for another thread's reader open because the published reader did not satisfy their freshness\_ms or min\_commit. |
 | <a id="field-luxir.servicestats.control_threads"></a>[`control_threads`](#field-luxir.servicestats.control_threads) | 60 | `uint64` | singular | The control executor (server.control\_threads): administration, schema changes, collection lifecycle, replication transfers and timers, and detailed stats. |
@@ -3256,6 +3296,19 @@ Process-wide service counters since start. Counters reset on restart and cache-c
 | <a id="field-luxir.shardstats.shard_id"></a>[`shard_id`](#field-luxir.shardstats.shard_id) | 1 | `uint32` | singular |  |
 | <a id="field-luxir.shardstats.index"></a>[`index`](#field-luxir.shardstats.index) | 2 | [`IndexStats`](#message-luxir.indexstats) | singular |  |
 
+<a id="message-luxir.simplefield"></a>
+
+### luxir.SimpleField
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.simplefield.field"></a>[`field`](#field-luxir.simplefield.field) | 1 | `string` | singular |  |
+| <a id="field-luxir.simplefield.weight"></a>[`weight`](#field-luxir.simplefield.weight) | 2 | `float` | optional | Must be finite and &gt; 0. Unset = 1. |
+| <a id="field-luxir.simplefield.typos"></a>[`typos`](#field-luxir.simplefield.typos) | 3 | [`Typos`](#message-luxir.typos) | singular | Overrides the query's typo settings for this field. False leaves words uncorrected and still allows the query's spacing changes. |
+| <a id="field-luxir.simplefield.proximity"></a>[`proximity`](#field-luxir.simplefield.proximity) | 4 | [`FieldProximity`](#message-luxir.fieldproximity) | singular |  |
+
 <a id="message-luxir.simplequery"></a>
 
 ### luxir.SimpleQuery
@@ -3267,12 +3320,13 @@ Forgiving end-user query for raw search-box input. Malformed query text degrades
 | Field | Number | Type | Cardinality / group | Description |
 |---|---|---|---|---|
 | <a id="field-luxir.simplequery.q"></a>[`q`](#field-luxir.simplequery.q) | 1 | `string` | singular | the raw user input |
-| <a id="field-luxir.simplequery.fields"></a>[`fields`](#field-luxir.simplequery.fields) | 2 | [`WeightedField`](#message-luxir.weightedfield) | repeated | The fields unfielded (bare) terms search; scores sum across fields, each multiplied by its field's weight. A field typed as field:value has weight 1. Duplicate physical targets keep the first place and the largest weight. Required and non-empty, without patterns. Invalid request parameters can cause errors even though malformed q text is tolerated. |
+| <a id="field-luxir.simplequery.fields"></a>[`fields`](#field-luxir.simplequery.fields) | 2 | [`SimpleField`](#message-luxir.simplefield) | repeated | The fields unfielded (bare) terms search; scores sum across fields, each multiplied by its field's weight. A field typed as field:value has weight 1. Duplicate physical targets keep the first place and the largest weight. Required and non-empty, without patterns. Invalid request parameters can cause errors even though malformed q text is tolerated. |
 | <a id="field-luxir.simplequery.operator"></a>[`operator`](#field-luxir.simplequery.operator) | 3 | [`Match.Operator`](#enum-luxir.match.operator) | singular | How adjacent clauses combine. Unset = OR (any clause may match). |
 | <a id="field-luxir.simplequery.min_match"></a>[`min_match`](#field-luxir.simplequery.min_match) | 4 | `int32` | singular | Minimum number of top-level optional clauses that must match (mirrors BooleanQuery.min\_match). Silently inapplicable when the parsed top level cannot honor it (a single clause, required clauses from + or the AND operator). With typos, a word that a field splits counts as its parts, so wi-fi can count as two, and the number is at most that of the clauses. |
 | <a id="field-luxir.simplequery.qualifiers"></a>[`qualifiers`](#field-luxir.simplequery.qualifiers) | 5 | map&lt;`string`, [`Qualifier`](#message-luxir.qualifier)&gt; | map | The names that name:value syntax may use. Empty = none: every other name is literal text, never an error.<br><br>An entry without fields stands for the schema's field with that name, typed as it is written here. The name can be a pattern, in which '\*' matches any characters: "\*" is every queryable field, "\*\_attr" those with that ending. As in other field patterns, names that begin with '\_' and \_\_self are left out, and variants need a pattern with "\_\_". The typed name is compared with the pattern and then looked up, so the field need not exist yet. A flattened field includes its key paths, and a key path only itself. A name that the schema cannot query is no error and stays text when it is typed.<br><br>An entry with fields is a name of the request's own. It can be typed in capital or small ASCII letters, and two must not differ only in that. It must not be empty, start with '+', '-' or '\|', or contain a space, '\*', ':', '"', '(', ')' or '\\'. Its fields are checked with the request, whether q uses it or not.<br><br>For a name with several entries, one of the request's own comes first, then the name itself, then the longest pattern, and of equally long ones the first in byte order.<br><br>In JSON a list of names is short for entries without settings: \["title\_t", "\*\_attr"\] is {"title\_t": {}, "\*\_attr": {}}. An expression takes only such a list. |
 | <a id="field-luxir.simplequery.analyzer"></a>[`analyzer`](#field-luxir.simplequery.analyzer) | 6 | `string` | singular | Analyzes clauses on TEXT fields with this named analyzer instead of each field's; the same names as Match.analyzer. Clauses on other field types are unaffected. Prefix and fuzzy terms keep the field's normalization. |
 | <a id="field-luxir.simplequery.typos"></a>[`typos`](#field-luxir.simplequery.typos) | 7 | [`Typos`](#message-luxir.typos) | singular | Also finds plain words spelled a little differently, and words written together or apart. Quoted text, filters, excluded words and values of string and id fields are matched as typed. Works best without stemming. A list of fields with a text field in it cannot mix nested paths then. Unset = false. |
+| <a id="field-luxir.simplequery.proximity"></a>[`proximity`](#field-luxir.simplequery.proximity) | 8 | [`Proximity`](#message-luxir.proximity) | singular | Extra credit for nearby typed words. Unset = off. |
 
 <a id="message-luxir.snapshotfreshnessstats"></a>
 
@@ -3638,6 +3692,8 @@ Typo tolerance for plain words. In JSON true, false, \[4,8\] or "4,8". A present
 |---|---|---|---|---|
 | <a id="field-luxir.typos.off"></a>[`off`](#field-luxir.typos.off) | 1 | `bool` | singular | No typo tolerance. Cannot be combined with lengths. |
 | <a id="field-luxir.typos.lengths"></a>[`lengths`](#field-luxir.typos.lengths) | 2 | `int32` | repeated | Letters from which a word may differ by one edit and by two. One number: never two edits. Each must be &gt;= 1 and the second not below the first; more than two are an error. Empty = 5 and 9, and 4 and 7 for a word at least 10 times as frequent as the typed one, or if that is nowhere. Numbers given here apply exactly. |
+| <a id="field-luxir.typos.no_edits"></a>[`no_edits`](#field-luxir.typos.no_edits) | 3 | `string` | optional | Unset lets digits change like letters. "digits" forbids inserting, removing, replacing or swapping any Unicode decimal digit in a correction. "digit\_words" disables correction of typed words that contain one. Applies after analysis, including the unfinished word. |
+| <a id="field-luxir.typos.no_edit_words"></a>[`no_edit_words`](#field-luxir.typos.no_edit_words) | 4 | `string` | repeated | Words to leave as typed, analyzed for each field. Neither protection disables exact completions or changes to spacing. |
 
 <a id="message-luxir.uncleanexitstats"></a>
 
@@ -3862,6 +3918,26 @@ Matches an entire indexed term. \`\*\` matches any bytes, \`?\` matches one code
 | <a id="field-luxir.wildcardquery.field"></a>[`field`](#field-luxir.wildcardquery.field) | 1 | `string` | singular |  |
 | <a id="field-luxir.wildcardquery.pattern"></a>[`pattern`](#field-luxir.wildcardquery.pattern) | 2 | `string` | singular |  |
 | <a id="field-luxir.wildcardquery.case_insensitive"></a>[`case_insensitive`](#field-luxir.wildcardquery.case_insensitive) | 3 | `bool` | singular | Literal characters, after field folding, also match their simple Unicode case alternates (lower, upper and title forms). |
+
+<a id="message-luxir.wordrowsstats"></a>
+
+### luxir.WordRowsStats
+
+Cached positional rows used for scoring proximity involving a completion.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.wordrowsstats.tables"></a>[`tables`](#field-luxir.wordrowsstats.tables) | 1 | `uint64` | singular |  |
+| <a id="field-luxir.wordrowsstats.bytes"></a>[`bytes`](#field-luxir.wordrowsstats.bytes) | 2 | `uint64` | singular | Charged tables and builds, including pinned old tables. |
+| <a id="field-luxir.wordrowsstats.max_bytes"></a>[`max_bytes`](#field-luxir.wordrowsstats.max_bytes) | 3 | `uint64` | singular | search.word-rows-max-bytes. Zero disables builds. |
+| <a id="field-luxir.wordrowsstats.ready_bytes"></a>[`ready_bytes`](#field-luxir.wordrowsstats.ready_bytes) | 4 | `uint64` | singular |  |
+| <a id="field-luxir.wordrowsstats.peak_bytes"></a>[`peak_bytes`](#field-luxir.wordrowsstats.peak_bytes) | 5 | `uint64` | singular |  |
+| <a id="field-luxir.wordrowsstats.refused"></a>[`refused`](#field-luxir.wordrowsstats.refused) | 6 | `uint64` | singular |  |
+| <a id="field-luxir.wordrowsstats.evicted"></a>[`evicted`](#field-luxir.wordrowsstats.evicted) | 7 | `uint64` | singular |  |
+| <a id="field-luxir.wordrowsstats.lookups_with_table"></a>[`lookups_with_table`](#field-luxir.wordrowsstats.lookups_with_table) | 8 | `uint64` | singular |  |
+| <a id="field-luxir.wordrowsstats.lookups_without_table"></a>[`lookups_without_table`](#field-luxir.wordrowsstats.lookups_without_table) | 9 | `uint64` | singular |  |
 
 ## Enums
 

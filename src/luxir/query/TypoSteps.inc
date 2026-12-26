@@ -26,7 +26,8 @@ Query* TypoSteps::build(ParseContext& context, const StepSlot& steps, std::strin
   });
 }
 
-Query* TypoSteps::add(const TypedWords& typed, float tie, int32_t minMatch, bool mayLack) {
+Query* TypoSteps::add(const TypedWords& typed, float tie, int32_t minMatch, bool mayLack, const TypedLayout* layout,
+                      const TypedProximity* proximity) {
   assert(!mayLack || minMatch == 0);
   SpellingChoice* chosen = nullptr;
   if (list) {
@@ -50,7 +51,7 @@ Query* TypoSteps::add(const TypedWords& typed, float tie, int32_t minMatch, bool
       }
       ofStep.places = places;
     }
-    return context.pool.make<TypoQuery>(ofStep, tie, minMatch, std::min(step, missing), chosen);
+    return context.pool.make<TypoQuery>(ofStep, tie, minMatch, std::min(step, missing), chosen, layout, proximity);
   };
   int32_t missing = mayLack ? relax.missing : 0;
   auto hasNext = [&](int32_t from) {

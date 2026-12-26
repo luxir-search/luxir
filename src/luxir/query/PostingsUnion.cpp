@@ -1,0 +1,271 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "PostingsUnion.h"
+
+#include "luxir/reader/PosEnum.h"
+#include "luxir/store/ReadScopeBinding.h"
+#include "luxir/util/Signal.h"
+
+namespace luxir {
+
+void gatherUnionPostings(const TermsEnum::PostingsState& state, std::span<uint64_t> bits, int32_t maxDoc) {
+  DocsOnlyEnum docs(state);
+  constexpr int32_t chunk = 16 * DocsEnumMeta::L1_DOCS;
+  if (state.docFreq <= chunk) {
+    docs.intoBitSet(bits, 0, maxDoc);
+    return;
+  }
+  for (int32_t doc = docs.nextDoc(); doc < maxDoc;) {
+    pollReadRequest();
+    const auto base = doc - doc % chunk;
+    const auto end = (int32_t)std::min<int64_t>((int64_t)base + chunk, maxDoc);
+    docs.intoBitSet(bits.subspan((size_t)base / 64), base, end);
+    doc = docs.docId() < end ? docs.advance(end) : docs.docId();
+  }
+}
+
+namespace {
+
+void countPosition(PositionalUnion::Stats& counts) {
+  auto at = counts.positions++;
+  if (!(at & 4095)) {
+    if (at == 4096) Signal::emit("positionalUnionWalk", &counts);
+    pollReadRequest();
+  }
+}
+
+uint32_t occurrenceOrdinal(const TermsEnum::PostingsState& state) {
+  if ((uint64_t)state.termOrdinal >= UINT32_MAX) {
+    throw SegmentCorruptError("term ordinal exceeds the positional union range");
+  }
+  return (uint32_t)state.termOrdinal;
+}
+
+template <class Emit>
+bool visitPulsed(const TermsEnum::PostingsState& state, PositionalUnion::Stats& counts, Emit&& emit) {
+  ++counts.postings;
+  auto ord = occurrenceOrdinal(state);
+  return PosEnum::visitPulsed(state, [&](int32_t pos) {
+    countPosition(counts);
+    return emit(pos, ord);
+  });
+}
+
+} // namespace
+
+struct PositionalUnion::Cursor {
+  DocsPosEnum docs;
+  PosEnum positions;
+  uint32_t ordinal;
+
+  explicit Cursor(const TermsEnum::PostingsState& state)
+      : docs(state), positions(docs), ordinal(occurrenceOrdinal(state)) {}
+
+  template <class Emit>
+  bool visit(Stats& counts, Emit&& emit) {
+    ++counts.postings;
+    positions.startPositions<pollReadRequest>();
+    for (auto pos = positions.nextPosition(); pos != PostingsReader::END; pos = positions.nextPosition()) {
+      countPosition(counts);
+      if (!emit(pos, ordinal)) return false;
+    }
+    return true;
+  }
+};
+
+PositionalUnion::PositionalUnion(ExpansionStates states, std::span<const int32_t> remaining,
+                                 Route route, size_t bufferBytes, std::pmr::memory_resource* memory)
+    : states(states), remaining(remaining), limit(bufferBytes),
+      route(route == Route::AUTO ? (states.size() <= 8 ? Route::CURSORS : Route::MASKED) : route),
+      buckets(memory), row(memory) {}
+
+PositionalUnion::~PositionalUnion() = default;
+
+size_t PositionalUnion::lower(size_t first, size_t past, int32_t target) const {
+  return (size_t)screaming::gallopLowerBound((int64_t)first, (int64_t)past, target,
+      [&](int64_t i) { return remaining[(size_t)i]; });
+}
+
+size_t PositionalUnion::memory() const {
+  return buckets.capacity() * sizeof(Bucket) + bucketBytes + row.capacity() * sizeof(WordOccurrence)
+      + (cursors ? cursors->size() * sizeof(Cursor) : 0);
+}
+
+size_t PositionalUnion::estimateStripe() const {
+  double positions = 0;
+  ReadRequestPoll poll;
+  for (const auto& state : states) {
+    poll();
+    positions += (double)state.totalTermFreq;
+  }
+  // Use an average over document IDs, including those outside the mask.
+  // Allow for bucket capacity and the temporary overlap when a bucket grows.
+  size_t left = remaining.size() - maskIndex;
+  double room = (double)(limit / (3 * sizeof(Hit))) * ((double)remaining.back() + 1);
+  return positions * (double)left <= room ? left : std::max<size_t>(1, (size_t)(room / positions));
+}
+
+void PositionalUnion::clearBuckets() {
+  std::pmr::vector<Bucket>(buckets.get_allocator()).swap(buckets);
+  bucketBytes = released = 0;
+}
+
+bool PositionalUnion::fill(size_t from, size_t past) {
+  clearBuckets();
+  firstWindow = remaining[from] / WINDOW;
+  size_t windows = (size_t)(remaining[past - 1] / WINDOW - firstWindow + 1);
+  if (windows > limit / sizeof(Bucket)) return false;
+  buckets.resize(windows);
+  ++counts.walks;
+  counts.peakBytes = std::max<uint64_t>(counts.peakBytes, memory() + sizeof(Cursor));
+
+  auto append = [&](int32_t doc, int32_t pos, uint32_t ordinal) {
+    auto& bucket = buckets[(size_t)(doc / WINDOW - firstWindow)];
+    if (bucket.size() == bucket.capacity()) {
+      size_t next = std::max<size_t>(16, 2 * bucket.size());
+      auto used = buckets.capacity() * sizeof(Bucket) + bucketBytes;
+      if (used > limit || next > (limit - used) / sizeof(Hit)) return false;
+      counts.peakBytes = std::max<uint64_t>(counts.peakBytes, memory() + next * sizeof(Hit) + sizeof(Cursor));
+      auto before = bucket.capacity();
+      bucket.reserve(next);
+      bucketBytes += (bucket.capacity() - before) * sizeof(Hit);
+    }
+    bucket.push_back({doc, pos, ordinal});
+    return true;
+  };
+  // A pulsed term can intersect the mask before any position decoding.
+  // Other terms seek between masked docs without retaining a cursor.
+  size_t visited = 0;
+  for (const auto& state : states) {
+    if (!(visited++ & 1023)) pollReadRequest();
+    if (state.docsStart == state.docsEnd) {
+      auto at = lower(from, past, state.pulsedDoc);
+      if (at < past && remaining[at] == state.pulsedDoc
+          && !visitPulsed(state, counts, [&](auto pos, auto ord) { return append(state.pulsedDoc, pos, ord); })) {
+        return false;
+      }
+      continue;
+    }
+    Cursor cursor(state);
+    for (auto i = from; i < past;) {
+      if (!(counts.advances++ & 1023)) pollReadRequest();
+      auto doc = cursor.docs.advance(remaining[i]);
+      if (doc == PostingsReader::END) break;
+      i = lower(i, past, doc);
+      if (i == past) break;
+      if (remaining[i] != doc) continue;
+      if (!cursor.visit(counts, [&](auto pos, auto ord) { return append(doc, pos, ord); })) return false;
+      ++i;
+    }
+  }
+  ReadRequestPoll poll;
+  for (auto& bucket : buckets) {
+    poll();
+    std::ranges::sort(bucket, [&](const Hit& a, const Hit& b) {
+      poll();
+      return a < b;
+    });
+  }
+  return true;
+}
+
+void PositionalUnion::direct(int32_t doc, bool retain) {
+  auto emit = [&](int32_t pos, uint32_t ord) {
+    row.push_back({pos, pos, ord});
+    return true;
+  };
+  auto append = [&](Cursor& cursor) {
+    auto found = cursor.docs.docId();
+    if (found < doc) {
+      ++counts.advances;
+      found = cursor.docs.advance(doc);
+    }
+    if (found == doc) cursor.visit(counts, emit);
+  };
+  if (retain && !initializedCursors) {
+    ReadRequestPoll poll;
+    for (const auto& state : states) {
+      poll();
+      if (state.docsStart == state.docsEnd) continue;
+      if (!cursors) cursors.emplace(row.get_allocator().resource());
+      cursors->emplace_back(state);
+    }
+    initializedCursors = true;
+  }
+  size_t next = 0;
+  size_t visited = 0;
+  for (const auto& state : states) {
+    if (!(visited++ & 1023)) pollReadRequest();
+    if (state.docsStart == state.docsEnd) {
+      if (state.pulsedDoc == doc) visitPulsed(state, counts, emit);
+    } else if (retain) {
+      append((*cursors)[next++]);
+    } else {
+      // Even one document can exceed the staging limit.
+      Cursor cursor(state);
+      append(cursor);
+    }
+  }
+  ReadRequestPoll poll;
+  std::ranges::sort(row, [&](const WordOccurrence& a, const WordOccurrence& b) {
+    poll();
+    return a < b;
+  });
+  counts.peakBytes = std::max<uint64_t>(counts.peakBytes, memory() + (retain ? 0 : sizeof(Cursor)));
+}
+
+void PositionalUnion::masked(int32_t doc) {
+  if (maskIndex >= stripeEnd) {
+    auto count = stripeDocs ? std::min(stripeDocs, remaining.size() - maskIndex) : estimateStripe();
+    while (!fill(maskIndex, maskIndex + count)) {
+      if (count == 1) {
+        clearBuckets();
+        stripeEnd = maskIndex + 1;
+        stripeDocs = 0;  // An unbufferable row says nothing about the next one.
+        direct(doc, false);
+        return;
+      }
+      count /= 2;
+    }
+    stripeEnd = maskIndex + count;
+    auto used = buckets.capacity() * sizeof(Bucket) + bucketBytes;
+    stripeDocs = used <= limit / 2 ? 2 * count : count;
+  }
+  auto window = (size_t)(doc / WINDOW - firstWindow);
+  ReadRequestPoll poll;
+  for (; released < window; ++released) {
+    poll();
+    bucketBytes -= buckets[released].capacity() * sizeof(Hit);
+    Bucket(buckets.get_allocator().resource()).swap(buckets[released]);
+  }
+  auto [first, past] = std::ranges::equal_range(buckets[window], doc, {}, &Hit::doc);
+  row.reserve((size_t)(past - first));
+  for (; first != past; ++first) {
+    poll();
+    row.push_back({first->position, first->position, first->ordinal});
+  }
+  counts.peakBytes = std::max<uint64_t>(counts.peakBytes, memory());
+}
+
+std::span<const WordOccurrence> PositionalUnion::read(int32_t doc) {
+  assert(doc >= current);
+  if (doc == current) return row;
+  current = doc;
+  row.clear();
+  if (states.empty()) return row;
+  maskIndex = lower(maskIndex, remaining.size(), doc);
+  if (maskIndex == remaining.size() || remaining[maskIndex] != doc) return row;
+  if (route == Route::CURSORS) direct(doc, true);
+  else masked(doc);
+  // The caller has a private copy of the returned row. Once it passes the
+  // last masked doc in a window the whole underlying bucket is disposable.
+  if (route == Route::MASKED && !buckets.empty()
+      && (maskIndex + 1 == stripeEnd || remaining[maskIndex + 1] / WINDOW != doc / WINDOW)) {
+    bucketBytes -= buckets[released].capacity() * sizeof(Hit);
+    Bucket(buckets.get_allocator().resource()).swap(buckets[released++]);
+  }
+  return row;
+}
+
+} // namespace luxir

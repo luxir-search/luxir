@@ -19,6 +19,7 @@
 
 #include <uni_algo/prop.h>
 
+#include "DigitEdits.h"
 #include "PhraseQuery.h"
 #include "PrefixFrequency.h"
 #include "PrefixPair.h"
@@ -390,6 +391,7 @@ class Chooser {
     std::string_view form;
     int always;  // edits
     int reach;
+    bool protectDigits;
     SimilarPattern pattern;
     SimilarTerms found;
   };
@@ -419,6 +421,12 @@ class Chooser {
   bool caretSplits = false;
   bool begunSplits = false;
   bool beginsAsTyped = false;
+
+  using NoEdits = TypedWords::Rules::NoEdits;
+
+  static bool allowsCorrections(const Word& word, TypedWords::Corrections policy) {
+    return !policy.off && !word.noEdit && (policy.noEdits != NoEdits::DIGIT_WORDS || !hasDecimalDigit(word.form));
+  }
 
   // The links inside of a word, which are none if it has one place.
   auto links(const Word& word) const {
@@ -521,11 +529,13 @@ class Chooser {
   using CaretChoices = std::map<Form, std::vector<CaretTerm>>;
 
   Search caretSearch(const Word& word, bool prefix, bool absent) {
-    int letters = fuzzy_units::count(word.form) - (prefix && !typed.rules.lengths ? 1 : 0);
-    int always = editsFrom(letters, typed.rules.lengths.value_or(std::pair(5, 9)));
-    int reach = typed.rules.lengths ? always : editsFrom(letters, {4, 7});
+    auto policy = typed.corrections((size_t)word.group);
+    int letters = fuzzy_units::count(word.form) - (prefix && !policy.lengths ? 1 : 0);
+    int always = editsFrom(letters, policy.lengths.value_or(std::pair(5, 9)));
+    int reach = policy.lengths ? always : editsFrom(letters, {4, 7});
     if (!prefix && !absent) reach = 0;
-    return {word.form, always, reach, SimilarPattern(word.form, reach, prefix), SimilarTerms(scratch, typed.fields.size())};
+    return {word.form, always, reach, policy.noEdits == NoEdits::DIGITS, SimilarPattern(word.form, reach, prefix),
+            SimilarTerms(scratch, typed.fields.size())};
   }
 
   // Every whole-word match is also in reach of the prefix walk at the same
@@ -542,7 +552,7 @@ class Chooser {
       // when nothing was typed. Even a more frequent distance-two term
       // cannot enter these choices.
       const auto& pattern = closest == 1 && reach > 1 ? narrow : wide;
-      if (!visitDictionary(dictionary, pattern, [&](const SimilarRange& range) {
+      if (!visitDictionary(dictionary, pattern, beginning.protectDigits, [&](const SimilarRange& range) {
         if (range.edits == 0 || range.edits > closest) return;
         auto& terms = *dictionary.terms;
         terms.seekOrd(range.lo);
@@ -555,7 +565,8 @@ class Chooser {
             if (range.edits == 1 && bytes != shorter) closest = 1;
           }
           if (range.edits > whole.reach) continue;
-          auto edits = whole.pattern.edits(bytes);
+          auto edits = whole.protectDigits
+              ? digitPreservingEdits(whole.pattern, bytes) : whole.pattern.edits(bytes);
           if (edits && *edits <= closest && !std::binary_search(marks.begin(), marks.end(), bytes, std::less<>{})) {
             whole.found.add(terms, {ord, ord + 1, *edits}, dictionary.field);
             if (*edits == 1) closest = 1;
@@ -570,7 +581,8 @@ class Chooser {
                        CaretChoices& choices) {
     int closest = SimilarPattern::MAX_EDITS;
     for (const Word& word : tail) {
-      if (!word.unfinished || word.kind != Kind::TYPED || !whole(word)) continue;
+      if (!word.unfinished || word.kind != Kind::TYPED || !whole(word)
+          || !allowsCorrections(word, typed.corrections((size_t)word.group))) continue;
       auto [entry, fresh] = choices.try_emplace({word.group, word.form});
       if (!fresh) continue;
       auto shorter = word.form.substr(0, fuzzy_units::prefixBytes(word.form, fuzzy_units::count(word.form) - 1));
@@ -816,9 +828,31 @@ class Chooser {
   }
 
   template<class Visit>
-  bool visitDictionary(Dictionary& d, const SimilarPattern& pattern, Visit&& visit) {
+  bool visitDictionary(Dictionary& d, const SimilarPattern& pattern, bool protectDigits, Visit&& visit) {
     auto table = context.termHeads().find(context.topReader, d.segment, d.record, *d.terms, pattern);
-    return visitSimilar(scratch, *d.terms, table.get(), pattern, &examined, std::forward<Visit>(visit));
+    if (!protectDigits) {
+      return visitSimilar(scratch, *d.terms, table.get(), pattern, &examined, std::forward<Visit>(visit));
+    }
+    // The usual walk is a superset. Check terms before accumulating choices,
+    // and pass on their legal distance for ranking and the caret's early cut.
+    auto& terms = *d.terms;
+    bool typedDigit = hasDecimalDigit(pattern.getText());
+    return visitSimilar(scratch, terms, table.get(), pattern, &examined, [&](const SimilarRange& range) {
+      if (range.edits == 0) {
+        visit(range);
+        return;
+      }
+      terms.seekOrd(range.lo);
+      for (auto ord = range.lo; ord < range.hi; ++ord) {
+        if (ord != range.lo) terms.nextTerm();
+        auto bytes = (std::string_view)terms.term();
+        auto edits = typedDigit || hasDecimalDigit(bytes)
+            ? digitPreservingEdits(pattern, bytes) : std::optional(range.edits);
+        if (edits) {
+          visit(SimilarRange{ord, ord + 1, *edits});
+        }
+      }
+    });
   }
 
   // Finds all terms within reach, or returns false.
@@ -826,7 +860,7 @@ class Chooser {
     if (search.reach == 0) return true;
     for (Dictionary& d : groups[group].dictionaries) {
       if (!d.words) continue;
-      if (!visitDictionary(d, search.pattern, [&](const SimilarRange& range) {
+      if (!visitDictionary(d, search.pattern, search.protectDigits, [&](const SimilarRange& range) {
             search.found.add(*d.terms, range, d.field);
           })) {
         return false;
@@ -841,7 +875,8 @@ class Chooser {
     for (const std::string& form : forms) {
       // Most forms are one edit away, so a search has already met them.
       const SimilarTerm* near = search.found.find(form);
-      if (near == nullptr && search.reach > 0 && search.pattern.edits(form)) continue;
+      if (near == nullptr && search.reach > 0 && !search.protectDigits
+          && search.pattern.edits(form)) continue;
       Spelling s = near != nullptr ? spell(group, *near) : lookUp(group, form, false);
       if (s.count == 0) continue;
       s.kind = Spelling::Kind::MARK;
@@ -917,14 +952,16 @@ public:
     for (const Word* word : words.first(correctionsKnown ? 0 : words.size())) {
       int always = 0;
       int reach = 0;
-      if (word->kind == Kind::TYPED && (!word->unfinished || completionLimited) && whole(*word) && (corrected & allowed)) {
+      auto policy = typed.corrections((size_t)word->group);
+      if (word->kind == Kind::TYPED && (!word->unfinished || completionLimited) && whole(*word)
+          && (corrected & allowed) && allowsCorrections(*word, policy)) {
         int letters = fuzzy_units::count(word->form);
-        always = editsFrom(letters, typed.rules.lengths.value_or(std::pair(5, 9)));
-        int ifCommon = typed.rules.lengths ? always : editsFrom(letters, {4, 7});
+        always = editsFrom(letters, policy.lengths.value_or(std::pair(5, 9)));
+        int ifCommon = policy.lengths ? always : editsFrom(letters, {4, 7});
         // Do not look for what cannot be frequent enough.
         reach = commonCount > groups[(size_t)word->group].mostDocuments ? always : ifCommon;
       }
-      searches.push_back({word->form, always, reach, SimilarPattern(word->form, reach),
+      searches.push_back({word->form, always, reach, policy.noEdits == NoEdits::DIGITS, SimilarPattern(word->form, reach),
                           SimilarTerms(scratch, typed.fields.size())});
       if (!earlier || reach > 0) complete = complete && run(searches.back(), (size_t)word->group);
     }
@@ -1138,7 +1175,7 @@ bool SpellingChoice::isFor(const TypedWords& words) const {
   TypedWords before = *typed;
   before.rules.loosest = words.rules.loosest;
   before.rules.correctAbsentCaret = words.rules.correctAbsentCaret;
-  return before.rules == words.rules
+  return before.rules == words.rules && std::ranges::equal(before.groupCorrections, words.groupCorrections)
       && std::ranges::equal(before.fields, words.fields) && std::ranges::equal(before.words, words.words)
       && std::ranges::equal(before.places, words.places, [](const auto& a, const auto& b) {
         return a.next == b.next && a.caret == b.caret;

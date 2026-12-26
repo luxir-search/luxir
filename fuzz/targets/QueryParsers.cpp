@@ -107,6 +107,11 @@ public:
 LUXIR_FUZZ_TARGET(simple_query) {
   static Engine engine;
   static const std::vector<api::WeightedField> fields{{"title", 2.0f}, {"body", {}}, {"tags", {}}, {"sku", {}}};
+  static const auto simpleFields = [] {
+    std::vector<api::SimpleField> result;
+    for (const auto& field : fields) result.push_back({field.field, field.weight});
+    return result;
+  }();
   static const std::vector<api::InstantField> byOrder{{"title", {}}, {"body", {}}, {"tags", {}}, {"sku", {}}};
   static const std::vector<api::WeightedField> count{{"count", {}}}, sku{{"sku", {}}, {"rating", {}}};
   static const std::pair<std::string_view, api::Qualifier> any[] = {{"*", {}}};
@@ -123,7 +128,7 @@ LUXIR_FUZZ_TARGET(simple_query) {
     };
     if (kind < 4) {
       auto& typed = query.kind.emplace<api::SimpleQuery>();
-      fill(typed, fields);
+      fill(typed, simpleFields);
       if (kind >= 2) typed.typos.emplace();
     } else {
       auto& typed = query.kind.emplace<api::InstantQuery>();

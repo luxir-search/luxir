@@ -63,7 +63,7 @@
 //   top-docs `sort` takes one clause or a list of them. The object form also
 //   reads `missing` (a bare JSON value) and `mode` (a lowercase mode name).
 //   Writes stay canonical with `expr` because sort expressions are the underlying API.
-// - WeightedField and InstantField read a canonical object or a bare STRING,
+// - WeightedField, SimpleField and InstantField read a canonical object or a bare STRING,
 //   "name" or "name^weight". Writes stay canonical with field and optional weight.
 // - The qualifiers of SimpleQuery and InstantQuery also read as an array of
 //   names, each an entry without settings: ["title_t", "*_attr"] ==
@@ -728,7 +728,7 @@ struct from<JSON, luxir::api::SearchOp> {
   }
 };
 
-// ----- WeightedField, InstantField: canonical object, or name/name^weight string sugar -----
+// ----- WeightedField, SimpleField, InstantField: canonical object, or name/name^weight string sugar -----
 template <class Field>
 struct ReadWeightedField {
   template <auto Opts>
@@ -757,10 +757,25 @@ struct ReadWeightedField {
             util::from_json<V>(value.field, ctx, vit, vend);
           } else if (key == "weight") {
             util::from_json<V>(value.weight, ctx, vit, vend);
-          } else if constexpr (std::is_same_v<Field, luxir::api::InstantField>) {
-            if (key == "prefix") util::from_json<V>(value.prefix, ctx, vit, vend);
-            else ctx.error = error_code::unknown_key;
           } else {
+            if constexpr (requires { value.prefix; }) {
+              if (key == "prefix") {
+                util::from_json<V>(value.prefix, ctx, vit, vend);
+                return bool(ctx.error);
+              }
+            }
+            if constexpr (requires { value.proximity; }) {
+              if (key == "proximity") {
+                util::from_json<V>(value.proximity, ctx, vit, vend);
+                return bool(ctx.error);
+              }
+            }
+            if constexpr (requires { value.typos; }) {
+              if (key == "typos") {
+                util::from_json<V>(value.typos, ctx, vit, vend);
+                return bool(ctx.error);
+              }
+            }
             ctx.error = error_code::unknown_key;
           }
           return bool(ctx.error);
@@ -770,6 +785,8 @@ struct ReadWeightedField {
 };
 template <>
 struct from<JSON, luxir::api::WeightedField> : ReadWeightedField<luxir::api::WeightedField> {};
+template <>
+struct from<JSON, luxir::api::SimpleField> : ReadWeightedField<luxir::api::SimpleField> {};
 template <>
 struct from<JSON, luxir::api::InstantField> : ReadWeightedField<luxir::api::InstantField> {};
 
@@ -963,10 +980,18 @@ struct from<JSON, luxir::api::Typos> {
     }
     static constexpr auto O = ws_handled<Opts>();
     bool isSwitch = readSwitch<O>(value, ctx, it, end, [&](std::string_view key, auto& vit, auto& vend) {
-      if (key != "lengths") return false;
       static constexpr auto V = opening_handled_off<ws_handled_off<Opts>()>();
-      decltype(auto) lengths = ::hpp_proto::detail::as_modifiable(ctx, value.lengths);
-      util::parse_repeated<V>(false, lengths, ctx, vit, vend);
+      if (key == "lengths") {
+        decltype(auto) lengths = ::hpp_proto::detail::as_modifiable(ctx, value.lengths);
+        util::parse_repeated<V>(false, lengths, ctx, vit, vend);
+      } else if (key == "no_edits") {
+        util::from_json<V>(value.no_edits.emplace(), ctx, vit, vend);
+      } else if (key == "no_edit_words") {
+        decltype(auto) words = ::hpp_proto::detail::as_modifiable(ctx, value.no_edit_words);
+        util::parse_repeated<V>(false, words, ctx, vit, vend);
+      } else {
+        return false;
+      }
       return true;
     });
     if (isSwitch) return;
@@ -988,7 +1013,13 @@ template <>
 struct to<JSON, luxir::api::Typos> {
   template <auto Opts, class... Args>
   static void op(const luxir::api::Typos& value, Args&&... args) noexcept {
-    if (value.off || value.lengths.empty()) {
+    if (value.no_edits) {
+      serialize<JSON>::template op<Opts>(glz::obj{"off", value.off, "lengths", value.lengths,
+          "no_edits", *value.no_edits, "no_edit_words", value.no_edit_words}, std::forward<Args>(args)...);
+    } else if (!value.no_edit_words.empty()) {
+      serialize<JSON>::template op<Opts>(glz::obj{"off", value.off, "lengths", value.lengths,
+          "no_edit_words", value.no_edit_words}, std::forward<Args>(args)...);
+    } else if (value.off || value.lengths.empty()) {
       serialize<JSON>::template op<Opts>(!value.off, std::forward<Args>(args)...);
     } else {
       serialize<JSON>::template op<Opts>(value.lengths, std::forward<Args>(args)...);
@@ -1016,6 +1047,33 @@ struct to<JSON, luxir::api::InstantPrefix> {
     serialize<JSON>::template op<Opts>(!value.off, std::forward<Args>(args)...);
   }
 };
+
+template <class Settings>
+struct ReadProximity {
+  template <auto Opts>
+  static void op(Settings& value, hpp_proto::concepts::is_non_owning_context auto& ctx, auto& it, auto& end) {
+    if constexpr (!check_ws_handled(Opts)) {
+      if (skip_ws<Opts>(ctx, it, end)) return;
+    }
+    static constexpr auto O = ws_handled<Opts>();
+    static constexpr auto V = opening_handled_off<ws_handled_off<Opts>()>();
+    if (!readSwitch<O>(value, ctx, it, end, [&](std::string_view key, auto& vit, auto& vend) {
+      if (key == "start") util::from_json<V>(value.start, ctx, vit, vend);
+      else if (key == "whole") util::from_json<V>(value.whole, ctx, vit, vend);
+      else if constexpr (requires { value.weight; }) {
+        if (key != "weight") return false;
+        util::from_json<V>(value.weight, ctx, vit, vend);
+      } else {
+        if (key == "factor") util::from_json<V>(value.factor, ctx, vit, vend);
+        else if (key == "completions") util::from_json<V>(value.completions, ctx, vit, vend);
+        else return false;
+      }
+      return true;
+    })) ctx.error = error_code::syntax_error;
+  }
+};
+template <> struct from<JSON, luxir::api::Proximity> : ReadProximity<luxir::api::Proximity> {};
+template <> struct from<JSON, luxir::api::FieldProximity> : ReadProximity<luxir::api::FieldProximity> {};
 
 // Relax: canonical object, true or false.
 template <>

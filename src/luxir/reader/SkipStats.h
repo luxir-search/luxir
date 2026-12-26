@@ -513,6 +513,13 @@ struct SkipStats {
   static inline std::array<int64_t, 3> typoDocsByReading{};
   static inline int64_t typoDocsPassedOver{};
   static inline int64_t typoDocsScored{};       // by any reading, for a list or its front
+  static inline int64_t proximityPositionDocs{};
+  static inline int64_t proximityTextCuts{};
+  static inline int64_t proximityFactCuts{};
+  static inline int64_t proximitySingletonProofs{};
+  static inline int64_t proximityEssentialCuts{};
+  static inline int64_t proximityUnionWalks{};
+  static inline int64_t proximityUnionPostings{};
   static inline int64_t typoFrontDocsScored{};  // for the front of a list alone
 
   static void reset() {
@@ -520,6 +527,8 @@ struct SkipStats {
     typoDocsByReading = {};
     typoDocsPassedOver = 0;
     typoDocsScored = typoFrontDocsScored = 0;
+    proximityPositionDocs = proximityTextCuts = proximityFactCuts = proximitySingletonProofs = 0;
+    proximityEssentialCuts = proximityUnionWalks = proximityUnionPostings = 0;
     rowOperationRows = rowOperationLeafPlans = 0;
     docBlocksDecoded = 0;
     catalogVisits = 0;

@@ -1,6 +1,7 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "luxir/search/WordRows.h"
 #include "luxir/store/object/ObjectDirectory.h"
 #include "luxir/store/object/ObjectUpload.h"
 #include "luxir/store/object/S3ObjectStore.h"
@@ -147,6 +148,18 @@ void fillMemoryStats(LuxirNode& node, api::MemoryStats& memory) {
       .evicted = tables.evicted,
       .lookups_with_table = tables.lookupsWith,
       .lookups_without_table = tables.lookupsWithout,
+  };
+  const auto rows = node.getWordRows().stats();
+  memory.word_rows = {
+      .tables = rows.tables,
+      .bytes = rows.bytes,
+      .max_bytes = rows.maxBytes,
+      .ready_bytes = rows.readyBytes,
+      .peak_bytes = rows.peakBytes,
+      .refused = rows.refused,
+      .evicted = rows.evicted,
+      .lookups_with_table = rows.lookupsWith,
+      .lookups_without_table = rows.lookupsWithout,
   };
   auto& fields = memory.field_metadata;
   // Keep the exported API names for the field-cache page-pointer arrays.
@@ -306,6 +319,7 @@ void fillServiceStats(LuxirNode& node, api::ServiceStats& dst, std::pmr::memory_
   fillActivity(dst.merge, counts, metricActivity(MetricStage::MERGE), resource);
   fillActivity(dst.vector_build, counts, metricActivity(MetricStage::VECTOR_BUILD), resource);
   fillActivity(dst.fuzzy_table_build, counts, metricActivity(MetricStage::FUZZY_TABLE_BUILD), resource);
+  fillActivity(dst.word_rows_build, counts, metricActivity(MetricStage::WORD_ROWS_BUILD), resource);
   fillActivity(dst.reader_refresh, counts, metricActivity(MetricStage::READER_REFRESH), resource);
   fillActivity(dst.reader_wait, counts, metricActivity(MetricStage::READER_WAIT), resource);
   auto control = node.getControlExecutor().stats();

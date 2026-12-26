@@ -41,6 +41,7 @@
 #include "luxir/query/SimpleQueryLowering.h"
 #include "luxir/query/TermQuery.h"
 #include "luxir/query/TypoQuery.h"
+#include "luxir/query/TypedText.h"
 #include "luxir/reader/LevenshteinAutomaton.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/search/IndexReader.h"
@@ -508,8 +509,13 @@ luxir::Query* ProtobufQueryParser::parse(const SimpleQueryNode& node, StepSlot) 
       }
       return luxir::DisMaxQuery::make(pool, clauses, quote.tie);
     }
-    const auto& [typed, minMatch, tie, mayLack] = *node.words;
-    return relaxing ? relaxing->add(typed, tie, minMatch, mayLack) : pool.make<TypoQuery>(typed, tie, minMatch);
+    const auto& [typed, minMatch, tie, layout, proximity, mayLack] = *node.words;
+    if (proximity && layout && context.fields.explains()) {
+      if (auto* reader = context.view.get()) TypoQuery::noteProximity(context.fields, *reader, typed, *proximity);
+    }
+    const auto* scoring = layout ? proximity : nullptr;
+    return relaxing ? relaxing->add(typed, tie, minMatch, mayLack, layout, scoring)
+                    : pool.make<TypoQuery>(typed, tie, minMatch, 0, nullptr, layout, scoring);
   };
   bool here = !node.path || *node.path == context.fields.path();
   return here ? lower() : inPath(*node.path, {RowReduction::MAXIMUM}, lower);
@@ -524,31 +530,56 @@ static float tieOf(std::optional<float> tie, std::string_view label, float defau
   return value;
 }
 
-// How words are looked up as `typos` says, which is checked even if it is off.
-static TypedWords::Rules typoRules(const luxir::api::Typos& typos, std::string_view query) {
-  auto lengths = typos.lengths;
-  if (typos.off && !lengths.empty()) {
-    throw std::runtime_error(std::format("{} 'typos' takes 'off' or 'lengths', not both", query));
-  }
-  if (lengths.size() > 2) {
-    throw std::runtime_error(std::format(
-        "{} 'typos' takes one or two lengths, like [4,8]; got {}", query, lengths.size()));
-  }
-  for (int32_t length : lengths) {
-    if (length < 1) {
-      throw std::runtime_error(std::format("{} 'typos' lengths must be >= 1 (got {})", query, length));
+// A field can opt into correction even when the query's default is off.
+template <class Request>
+void setTypoOptions(SimpleQueryOptions& options, const Request& request, bool defaultsOn) {
+  FieldTypoPolicy defaults{{.off = !defaultsOn}};
+  if (request.typos) defaults = fieldTypoPolicy(*request.typos, options.query);
+  bool overrideOn = false;
+  bool overrides = false;
+  for (const auto& f : request.fields) {
+    if (f.typos) {
+      auto policy = fieldTypoPolicy(*f.typos, options.query);
+      overrideOn |= !policy.corrections.off;
+      overrides |= policy.corrections != defaults.corrections
+          || !std::ranges::equal(policy.noEditWords, defaults.noEditWords);
     }
   }
-  if (lengths.size() == 2 && lengths[1] < lengths[0]) {
-    throw std::runtime_error(std::format(
-        "{} 'typos': the length for two edits must not be below the one for one edit (got [{},{}])",
-        query, lengths[0], lengths[1]));
+  if (overrides && (overrideOn || !defaults.corrections.off)) options.fieldTypos = defaults;
+  if (defaultsOn || overrideOn || !defaults.corrections.off) {
+    options.words.emplace();
+    if (defaults.corrections.off && !overrideOn) {
+      options.words->loosest = Reading::TYPED;
+      options.words->replaceMissing = false;
+    } else {
+      options.words->lengths = defaults.corrections.lengths;
+      options.words->noEdits = defaults.corrections.noEdits;
+      options.noEditWords = defaults.noEditWords;
+    }
   }
-  TypedWords::Rules rules;
-  if (!lengths.empty()) {
-    rules.lengths.emplace(lengths[0], lengths.size() > 1 ? lengths[1] : std::numeric_limits<int32_t>::max());
+}
+
+// Turn this on once every pruning bound includes the closeness bonus.
+static constexpr bool INSTANT_PROXIMITY_DEFAULT = false;
+
+static std::optional<TypedProximity> proximityOptions(const std::optional<api::Proximity>& settings,
+                                                      std::string_view query, bool enabled) {
+  if (!settings) return enabled ? std::optional(TypedProximity{}) : std::nullopt;
+  const auto& p = *settings;
+  if (p.off && (p.weight || p.start || p.whole)) {
+    throw RequestError(std::format("{} 'proximity' takes 'off' or settings, not both", query));
   }
-  return rules;
+  for (auto value : {p.start, p.whole}) {
+    if (value && !(*value >= 0.0f && *value <= 1.0f)) {
+      throw RequestError(std::format("{} 'proximity' start and whole must be in [0, 1]", query));
+    }
+  }
+  float weight = p.weight.value_or(1.0f);
+  if (!std::isfinite(weight) || weight < 0.0f) {
+    throw RequestError(std::format("{} 'proximity' weight must be finite and >= 0", query));
+  }
+  if (p.off || weight == 0.0f) return std::nullopt;
+  return TypedProximity{weight, p.start, p.whole};
 }
 
 // Envelope validation errors freely: the never-fails contract covers the
@@ -568,6 +599,9 @@ SimpleQueryOptions ProtobufQueryParser::typedOptions(const Request& request, std
   else options.fields = request.fields;
   options.schema = &schema;
   options.fieldResolver = &context.fields;
+  options.proximity = proximityOptions(request.proximity, query,
+      std::is_same_v<Request, api::InstantQuery> && INSTANT_PROXIMITY_DEFAULT);
+  options.reader = context.view.get();
   options.qualifiers = request.qualifiers;
   options.operator_ = request.operator_;
   queryAnalyzer(request.analyzer);  // an unknown name is an error even with no TEXT clause
@@ -584,9 +618,12 @@ luxir::Query* ProtobufQueryParser::parseSimpleQuery(const luxir::api::SimpleQuer
   // Applied by the lowering, where user clauses are distinguishable from
   // per-field expansion.
   options.min_match = sq.min_match;
-  if (sq.typos) {
-    auto rules = typoRules(*sq.typos, options.query);
-    if (!sq.typos->off) options.words = rules;
+  setTypoOptions(options, sq, false);
+  if (options.proximity && !options.words) {
+    options.literalOnly = true;
+    options.words.emplace();
+    options.words->loosest = Reading::TYPED;
+    options.words->replaceMissing = false;
   }
 
   if (Query* typed = parseTyped(sq.q, options)) return typed;
@@ -607,11 +644,7 @@ luxir::Query* ProtobufQueryParser::parseInstantQuery(const luxir::api::InstantQu
   if (!iq.prefix || !iq.prefix->off) {
     options.caret = iq.caret ? fuzzy_units::prefixBytes(iq.q, *iq.caret) : iq.q.size();
   }
-  options.words = typoRules(iq.typos.value_or(api::Typos{}), options.query);
-  if (iq.typos && iq.typos->off) {
-    options.words->loosest = Reading::TYPED;
-    options.words->replaceMissing = false;
-  }
+  setTypoOptions(options, iq, true);
   TypoQuery::Relax relax;
   if (iq.relax) {
     if (iq.relax->off && (iq.relax->below || iq.relax->missing)) {

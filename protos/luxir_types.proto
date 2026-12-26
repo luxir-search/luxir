@@ -1166,7 +1166,7 @@ message SimpleQuery {
   // 1. Duplicate physical targets keep the first place and the largest weight.
   // Required and non-empty, without patterns. Invalid request parameters can
   // cause errors even though malformed q text is tolerated.
-  repeated WeightedField fields = 2;
+  repeated SimpleField fields = 2;
 
   // How adjacent clauses combine.  Unset = OR (any clause may match).
   Match.Operator operator = 3;
@@ -1217,6 +1217,46 @@ message SimpleQuery {
   // A list of fields with a text field in it cannot mix nested paths then.
   // Unset = false.
   Typos typos = 7;
+
+  // Extra credit for nearby typed words. Unset = off.
+  Proximity proximity = 8;
+}
+
+message SimpleField {
+  string field = 1;
+  // Must be finite and > 0. Unset = 1.
+  optional float weight = 2;
+  // Overrides the query's typo settings for this field. False leaves words
+  // uncorrected and still allows the query's spacing changes.
+  Typos typos = 3;
+  FieldProximity proximity = 4;
+}
+
+// In JSON true, false, or an object. An empty object turns proximity on.
+message Proximity {
+  // Turn off proximity for the query. Cannot be combined with other settings.
+  bool off = 1;
+  // Multiplier on the bonus. Finite and >= 0. Unset = 1.
+  optional float weight = 2;
+  // Extra share for matching the start of a value. From 0 to 1. Unset = 0.25
+  // in fields with value ends. Query-wide shares apply only in those fields.
+  optional float start = 3;
+  // Extra share for matching the whole value. From 0 to 1. Unset = 0.25.
+  optional float whole = 4;
+}
+
+// In JSON true, false, or an object. Applies to one physical field.
+message FieldProximity {
+  // Give no proximity bonus in this field. Cannot be combined with settings.
+  bool off = 1;
+  // Multiplier from 0 to 1. Unset derives it from the field's average length.
+  optional float factor = 2;
+  // Overrides the query's share. Requires value ends.
+  optional float start = 3;
+  // Overrides the query's share. Requires value ends.
+  optional float whole = 4;
+  // Allow longer completions to contribute to the bonus. Unset follows endpos.
+  optional bool completions = 5;
 }
 
 // Input of a search box, with the syntax of SimpleQuery, for a page that shows
@@ -1276,6 +1316,9 @@ message InstantQuery {
   // end = the end. Must be non-negative. Inside or directly after a word,
   // that whole word can complete. Has no effect when prefix is false.
   optional int32 caret = 11;
+
+  // Extra credit for nearby typed words. For now, unset = off.
+  Proximity proximity = 12;
 }
 
 message InstantField {
@@ -1284,6 +1327,9 @@ message InstantField {
   optional float weight = 2;
   // With false, the word at the caret is finished in this field. Unset = true.
   InstantPrefix prefix = 3;
+  FieldProximity proximity = 4;
+  // As SimpleField.typos. Omitted uses the query's settings.
+  Typos typos = 5;
 }
 
 // In JSON true or false. A present message without fields is true.
@@ -1340,6 +1386,16 @@ message Typos {
   // times as frequent as the typed one, or if that is nowhere. Numbers given
   // here apply exactly.
   repeated int32 lengths = 2;
+
+  // Unset lets digits change like letters. "digits" forbids inserting,
+  // removing, replacing or swapping any Unicode decimal digit in a
+  // correction. "digit_words" disables correction of typed words that
+  // contain one. Applies after analysis, including the unfinished word.
+  optional string no_edits = 3;
+
+  // Words to leave as typed, analyzed for each field. Neither protection
+  // disables exact completions or changes to spacing.
+  repeated string no_edit_words = 4;
 }
 
 // What a name typed as name:value in a SimpleQuery or an InstantQuery searches,
@@ -2628,6 +2684,7 @@ message ServiceStats {
   ActivityStats vector_build = 17;
   // Tables for fuzzy queries. Refused and stopped builds count as cancelled.
   ActivityStats fuzzy_table_build = 91;
+  ActivityStats word_rows_build = 92;
   // Reader opens: on publication (commits, schema updates, replicated
   // snapshots) and, when that open was skipped or failed, by a search.
   ActivityStats reader_refresh = 18;
@@ -3007,6 +3064,19 @@ message FuzzyTablesStats {
   uint64 lookups_without_table = 7;
 }
 
+// Cached positional rows used for scoring proximity involving a completion.
+message WordRowsStats {
+  uint64 tables = 1;
+  uint64 bytes = 2; // Charged tables and builds, including pinned old tables.
+  uint64 max_bytes = 3; // search.word-rows-max-bytes. Zero disables builds.
+  uint64 ready_bytes = 4;
+  uint64 peak_bytes = 5;
+  uint64 refused = 6;
+  uint64 evicted = 7;
+  uint64 lookups_with_table = 8;
+  uint64 lookups_without_table = 9;
+}
+
 // Node memory: Luxir's own budgets and usage, and the process allocator's
 // statistics where the allocator reports them.
 message MemoryStats {
@@ -3036,6 +3106,7 @@ message MemoryStats {
   uint64 search_node_request_limit_bytes = 42;
   uint64 search_node_request_rejected = 43;
   FuzzyTablesStats fuzzy_tables = 44;
+  WordRowsStats word_rows = 45;
 }
 
 // Node-wide memory pressure admission. used_bytes excludes reclaimable page

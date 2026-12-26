@@ -489,7 +489,7 @@ TEST_F(FieldVariantsQueryTest, simpleQueryDeduplicatesAliases) {
   auto req = run(R"({"query":{"simple_query":{"q":"Le","fields":["author","author__self"]}},"fields":["id"],"limit":-1})");
   EXPECT_EQ((std::vector<std::string>{"a", "c", "d"}), ids(*req));
   auto schema = helper.collection().getSchema();
-  auto lowered = [&](std::vector<api::WeightedField> fields) {
+  auto lowered = [&](std::vector<api::SimpleField> fields) {
     SimpleQueryOptions options(CoerceContext{});
     options.fields = fields;
     options.schema = schema.get();

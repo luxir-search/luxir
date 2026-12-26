@@ -13,6 +13,10 @@
 
 namespace luxir {
 
+struct TypedLayout;
+struct TypedProximity;
+class FieldResolver;
+
 // Documents that have some typed words, or what may stand for them: other
 // spellings, and neighbors written as one word (see Spellings).
 //
@@ -47,10 +51,13 @@ private:
   int32_t omissions;
   int32_t needed;  // places
   SpellingChoice* choice;
+  const TypedLayout* layout;
+  const TypedProximity* proximity;
 
 public:
   // Look for windows to pass over whatever that costs.
   static inline bool lookAheadForTests = false;
+  static inline bool exhaustiveProximityForTests = false;
 
   class Scorer : public Query::Scorer {
   public:
@@ -65,9 +72,17 @@ public:
   // minMatch is how many places have to be covered, or 0 for all of them. Only then may a
   // document lack some nevertheless, as many as omissions says. It always has the needed
   // ones, and one at least.
-  TypoQuery(const TypedWords& typed, float tie, int32_t minMatch, int32_t omissions = 0, SpellingChoice* choice = nullptr);
+  TypoQuery(const TypedWords& typed, float tie, int32_t minMatch, int32_t omissions = 0,
+            SpellingChoice* choice = nullptr, const TypedLayout* layout = nullptr,
+            const TypedProximity* proximity = nullptr);
 
   const TypedWords& getTyped() const { return typed; }
+  const TypedLayout* getLayout() const { return layout; }
+  const TypedProximity* getProximity() const { return proximity; }
+  static void requireProximityPositions(IndexReader& reader, std::string_view name);
+  static void noteProximity(FieldResolver& resolver, IndexReader& reader, const TypedWords& words,
+                            const TypedProximity& proximity);
+
   float getTie() const { return tie; }
   int32_t requiredPlaces() const {
     int32_t n = (int32_t)typed.places.size();
@@ -114,7 +129,8 @@ public:
                       std::function_ref<Query*(TypoSteps& queries)> make);
 
   // See TypoQuery. Documents may lack words of one query only, one that needs all places.
-  Query* add(const TypedWords& typed, float tie, int32_t minMatch, bool mayLack);
+  Query* add(const TypedWords& typed, float tie, int32_t minMatch, bool mayLack, const TypedLayout* layout = nullptr,
+             const TypedProximity* proximity = nullptr);
 };
 
 } // namespace luxir

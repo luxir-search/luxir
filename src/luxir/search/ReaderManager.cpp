@@ -3,6 +3,7 @@
 
 #include "ReaderManager.h"
 #include "TermHeadsCache.h"
+#include "WordRows.h"
 #include "luxir/reader/OwnershipShape.h"
 #include "luxir/store/Manifest.h"
 #include "luxir/store/OperationReadScope.h"
@@ -31,7 +32,7 @@ std::shared_ptr<IndexReader> ReaderManager::prepare(const CommitSnapshot& snapsh
   // previous reader only lends its segments; publish() swaps under the lock.
   auto previous = indexReader.load(std::memory_order_acquire);
   Signal::emit("indexReaderPreparing", this);
-  auto prepared = std::make_shared<IndexReader>(source, snapshot, previous.get(), ReaderCaches{filterCache, termHeads});
+  auto prepared = std::make_shared<IndexReader>(source, snapshot, previous.get(), ReaderCaches{filterCache, termHeads, wordRows});
   if (auto nanos = nanosSince(started); logs::slow(logs::settings().slowIndexMs, nanos)) {
     LOG_INFO("slow reader prepare: collection='{}' took={:.0f}ms segments={}", logName, logs::millis(nanos),
              prepared->segments().size());
@@ -79,6 +80,10 @@ void ReaderManager::publish(std::shared_ptr<const CommitSnapshot> snapshot, std:
     termHeads->published(*current);
     if (reader) termHeads->opened(*reader);
   }
+  if (wordRows) {
+    wordRows->published(*current);
+    if (reader) wordRows->opened(*reader);
+  }
 }
 
 void ReaderManager::testSetFilterCache(std::shared_ptr<FilterCache> cache) {
@@ -97,6 +102,7 @@ void ReaderManager::testReset() {
   indexReader.store(nullptr, std::memory_order_release);
   filterCache = std::make_shared<FilterCache>(originalFilterCacheConfig);
   if (termHeads) termHeads->clear();
+  if (wordRows) wordRows->clear();
   changes++;
   readerChanged.notify_all();
 }
@@ -200,7 +206,7 @@ std::shared_ptr<IndexReader> ReaderManager::openReader(uint64_t freshness_us, Cl
     opening = true;
     attempt = ++openAttempts;
     openedAt = changes;
-    caches = {filterCache, termHeads};
+    caches = {filterCache, termHeads, wordRows};
     wait.finish(MetricOutcome::OK);
   }
   auto finished = scope_guard([this] {
@@ -238,6 +244,7 @@ std::shared_ptr<IndexReader> ReaderManager::openReader(uint64_t freshness_us, Cl
     // Hints can run ahead of published; the reopen path follows owning state.
     while (published.load()->schema->gen_ > opened->schema()->gen_) opened = openPublished(opened.get());
     if (caches.termHeads) caches.termHeads->opened(*opened);
+    if (caches.wordRows) caches.wordRows->opened(*opened);
   } catch (...) {
     // Recorded before `finished` clears `opening`, so every waiter it wakes
     // sees the failure. A later search opens again.

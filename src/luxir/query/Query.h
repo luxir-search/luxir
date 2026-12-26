@@ -52,6 +52,7 @@ class CatalogSummaryView;
 class QueryPruning;
 class ReadDeclarer;
 class TermHeadsSearch;
+class WordRowsSearch;
 
 class FanoutScope;
 class DocSet;
@@ -1426,6 +1427,8 @@ public:
     std::shared_ptr<QueryPruning> pruning;
     std::shared_ptr<TermHeadsSearch> ownTermHeads;  // for planning without a request
     std::shared_ptr<TermHeadsSearch>* requestTermHeads = nullptr;
+    std::shared_ptr<WordRowsSearch> ownWordRows;
+    std::shared_ptr<WordRowsSearch>* requestWordRows = nullptr;
     std::string_view opName;
     std::vector<std::string>* proofNotes = nullptr;
     ExecutionProfileSink* profiles = nullptr;
@@ -1483,6 +1486,7 @@ public:
 
     // The searches for similar terms of the request.
     TermHeadsSearch& termHeads();
+    WordRowsSearch& wordRows();
 
     ~PlanningContext() {
       if (ownsFilterUses) filterUses->settle(std::uncaught_exceptions() == uncaught);

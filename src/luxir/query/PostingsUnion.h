@@ -5,19 +5,28 @@
 
 #include <algorithm>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <limits>
+#include <memory>
+#include <memory_resource>
 #include <span>
+#include <vector>
 
 #include "Query.h"
 #include "luxir/reader/DocsEnum.h"
 #include "luxir/reader/TermsEnum.h"
+#include "luxir/reader/WordOccurrence.h"
+#include "luxir/store/ReadScopeBinding.h"
 #include "luxir/util/ChunkedArray.h"
 
 namespace luxir {
 
 using ExpansionStates = ChunkedArrayView<TermsEnum::PostingsState>;
 static_assert(ExpansionStates::CHUNK_SIZE * sizeof(TermsEnum::PostingsState) == 64 * 1024);
+
+// Full-list gathering can span many windows. Short lists are bounded by df.
+void gatherUnionPostings(const TermsEnum::PostingsState& state, std::span<uint64_t> bits, int32_t maxDoc);
 
 // Windowed docs-only unions over a set of terms' postings, shared by
 // multi-term query expansion (MultiTermQuery) and string-sort competitive
@@ -444,6 +453,75 @@ public:
     if (docid < doc) seek(doc);
     return docid == doc;
   }
+};
+
+// Positional union over unique physical-term states for one slot. Remaining
+// docs are a sorted superset of what the scorer can still ask for. Probes are
+// monotone. No score floor can remove a future doc from this mask.
+class PositionalUnion {
+  struct Cursor;
+  struct Hit {
+    int32_t doc;
+    int32_t position;
+    uint32_t ordinal;
+
+    auto operator<=>(const Hit&) const = default;
+  };
+  using Bucket = std::pmr::vector<Hit>;
+  static constexpr int32_t WINDOW = DocsEnumMeta::L1_DOCS;
+
+public:
+  static constexpr size_t defaultBufferBytes = 16 * 1024 * 1024;
+  enum class Route { AUTO, CURSORS, MASKED };
+  struct Stats {
+    uint64_t walks = 0;
+    uint64_t advances = 0;
+    uint64_t postings = 0;
+    uint64_t positions = 0;
+    uint64_t peakBytes = 0;
+  };
+
+private:
+  ExpansionStates states;
+  std::span<const int32_t> remaining;
+  size_t limit;
+  Route route;
+  Stats counts;
+  int32_t current = -1;
+  size_t maskIndex = 0;
+  size_t stripeEnd = 0;
+  size_t stripeDocs = 0;
+  int32_t firstWindow = 0;
+  size_t released = 0;
+  size_t bucketBytes = 0;
+  std::pmr::vector<Bucket> buckets;
+  std::optional<std::pmr::deque<Cursor>> cursors;
+  bool initializedCursors = false;
+  std::pmr::vector<WordOccurrence> row;
+
+  void clearBuckets();
+
+  size_t lower(size_t first, size_t past, int32_t target) const;
+  size_t estimateStripe() const;
+  size_t memory() const;
+  bool fill(size_t from, size_t past);
+  void direct(int32_t doc, bool retain);
+  void masked(int32_t doc);
+
+public:
+  // Supply an allocation-lifetime request resource to charge bucket storage,
+  // retained cursors, and returned rows, including growth overlap.
+  PositionalUnion(ExpansionStates states, std::span<const int32_t> remaining,
+                  Route route = Route::AUTO, size_t bufferBytes = defaultBufferBytes,
+                  std::pmr::memory_resource* memory = std::pmr::get_default_resource());
+  ~PositionalUnion();
+  PositionalUnion(const PositionalUnion&) = delete;
+  PositionalUnion& operator=(const PositionalUnion&) = delete;
+
+  // Sorted (first, last, ordinal) occurrences until the next read. A single
+  // row of any size is allowed even if its output exceeds the buffer budget.
+  std::span<const WordOccurrence> read(int32_t doc);
+  const Stats& stats() const { return counts; }
 };
 
 } // end namespace

@@ -71,6 +71,7 @@ private:
   // The terms of an edge that the same readings allow.
   struct Group {
     uint8_t readings;
+    TypoWeight::Kind kind;
     size_t begin;
     size_t end;
     int64_t docs;        // that they have, added up
@@ -247,7 +248,7 @@ private:
 
 public:
   Matches(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, const Query::Demand& demand,
-          Query::SupplierExecutionMode mode, CompletionStates expansions)
+          Query::SupplierExecutionMode mode, CompletionStates expansions, bool byKind)
       : pool(pool), weight(weight), segment(segment), demand(demand), mode(mode), paths(weight.getQuery()), states(paths),
         covered(pool.make<Bits>()), part(pool.make<Bits>()) {
     std::vector<Reader> present;
@@ -262,10 +263,16 @@ public:
         if (a.docFreq(segment) > 0) alternatives.push_back(&a);
       }
       if (alternatives.empty()) continue;
-      std::ranges::stable_sort(alternatives, {}, &TypoWeight::Alternative::readings);
+      if (byKind) {
+        std::ranges::stable_sort(alternatives, {}, [](const auto* a) { return std::pair(a->readings, a->kind()); });
+      } else {
+        std::ranges::stable_sort(alternatives, {}, &TypoWeight::Alternative::readings);
+      }
       for (const auto* a : alternatives) {
-        if (groups.empty() || groups.back().readings != a->readings) {
-          groups.push_back({.readings = a->readings, .begin = present.size(), .end = 0, .docs = 0, .bits = pool.make<Bits>()});
+        auto kind = byKind ? a->kind() : TypoWeight::Kind::FINISHED;
+        if (groups.empty() || groups.back().readings != a->readings || groups.back().kind != kind) {
+          groups.push_back({.readings = a->readings, .kind = kind, .begin = present.size(),
+                            .end = 0, .docs = 0, .bits = pool.make<Bits>()});
         }
         present.emplace_back(*a, segment, expansions);
         groups.back().end = present.size();
@@ -382,6 +389,17 @@ public:
         left &= ~reached[k][w];
       }
     }
+  }
+
+  // One gathered place. The bits include every alternative of the
+  // selected kinds, even where an earlier reading also had the document.
+  uint64_t kindWord(uint8_t kinds, size_t word) const {
+    assert(typed.size() == 1 && edges.size() == 1 && word < words);
+    uint64_t bits = 0;
+    for (const Group& group : edges.front().groups) {
+      if (group.window == window && group.any && (kinds >> (int)group.kind & 1)) bits |= (*group.bits)[word];
+    }
+    return bits;
   }
 
   void reset() {

@@ -1113,9 +1113,14 @@ bool hasLiveUnknownEnds(PostingsReader& postings, const DecodedFieldRecord& fiel
 } // namespace
 
 IndexReader::FieldSegments IndexReader::requireValueEnds(std::string_view physicalName) const {
+  return valueEndsSource(physicalName, true);
+}
+
+IndexReader::FieldSegments IndexReader::valueEndsSource(std::string_view physicalName, bool required) const {
   auto* type = snapshot->schema ? snapshot->schema->getFieldTypePtr(physicalName) : nullptr;
   if (!type || type->type() != FieldType::TEXT || !type->hasPositions() || type->isPluginOutput()
       || !static_cast<const TextFieldType&>(*type).endpos) {
+    if (!required) return {};
     throw RequestError(std::format("Field '{}': value ends require positional TEXT with endpos enabled", physicalName),
                        "value_ends_disabled");
   }
@@ -1179,6 +1184,7 @@ IndexReader::FieldSegments IndexReader::requireValueEnds(std::string_view physic
     }
   }
   if (uncovered) {
+    if (!required) return {};
     std::string_view advice = uncovered->positions ? "reindex the field"
         : "reindex into a new collection because this segment lacks indexed positions";
     // Coverage is a property of the reader. Expression parsers wrap
@@ -1196,10 +1202,21 @@ IndexReader::FrequentWords::~FrequentWords() {
 
 std::shared_ptr<const IndexReader::FrequentWords> IndexReader::requireFrequentWords(
     std::string_view physicalName) const {
-  auto source = requireValueEnds(physicalName);
+  return frequentWords(physicalName, true);
+}
+
+std::shared_ptr<const IndexReader::FrequentWords> IndexReader::findFrequentWords(
+    std::string_view physicalName) const {
+  return frequentWords(physicalName, false);
+}
+
+std::shared_ptr<const IndexReader::FrequentWords> IndexReader::frequentWords(
+    std::string_view physicalName, bool required) const {
+  auto source = valueEndsSource(physicalName, required);
   if (!source.exists()) return {};
   const auto& totals = source.totals();
   if (totals.missingFrequentWords >= 0) {
+    if (!required) return {};
     const auto& segment = space->segs[(size_t)totals.missingFrequentWords];
     throw ApiError(ErrorKind::INVALID_REQUEST, "value_ends_incomplete",
         std::format("Field '{}': segment '{}' contributes statistics without a frequent-word summary; "
@@ -1244,6 +1261,12 @@ std::shared_ptr<const IndexReader::FrequentWords> IndexReader::requireFrequentWo
       };
 
       auto result = std::make_shared<FrequentWords>();
+      ReadRequestPoll check;
+      for (size_t i = 0; i < source.size(); ++i) {
+        check();
+        auto* record = source.at(i);
+        if (record && record->valueEnds()) result->valueCount += record->numValues;
+      }
       int64_t docs = totals.stats.docsWithField;
       if (docs <= 1) {
         result->bytes = sizeof(FrequentWords);
@@ -1267,6 +1290,7 @@ std::shared_ptr<const IndexReader::FrequentWords> IndexReader::requireFrequentWo
         TermsEnum terms(pool, postings, *field, TermsEnum::Exact{});
         TermsEnum::OrdinalCursor block;
         forEachFrequentTerm(postings, *field, [&](field_parts::FrequentTerm entry) {
+          check();
           terms.seekOrd(entry.ordinal, block);
           std::string_view key(terms.term());
           auto found = candidates.lower_bound(key);
@@ -1278,17 +1302,15 @@ std::shared_ptr<const IndexReader::FrequentWords> IndexReader::requireFrequentWo
       }
 
       size_t bytes = sizeof(FrequentWords);
-      size_t checked = 0;
       while (!candidates.empty()) {
-        if (!(checked++ & 127) && oneapi::tbb::is_current_task_group_canceling()) {
-          throw RequestInterrupted(RequestControl::StopReason::SCHEDULER_CANCELLED);
-        }
+        check();
         auto node = candidates.extract(candidates.begin());
         auto& term = node.key();
         auto& hits = node.mapped();
         int64_t df = 0;
         int64_t remaining = omittedMax;
         for (const auto& hit : hits) {
+          check();
           df += hit.df;
           remaining -= lookups[hit.segment].omittedMax;
         }
@@ -1296,6 +1318,7 @@ std::shared_ptr<const IndexReader::FrequentWords> IndexReader::requireFrequentWo
         size_t known = 0;
         size_t listed = hits.size();
         for (size_t i = 0; i < source.size(); ++i) {
+          check();
           if (known < listed && hits[known].segment == i) {
             ++known;
             continue;
@@ -1324,13 +1347,17 @@ std::shared_ptr<const IndexReader::FrequentWords> IndexReader::requireFrequentWo
         result->bySegment.resize(source.size());
         for (size_t w = 0; w < result->words.size(); ++w) {
           for (const auto& hit : result->words[w].hits) {
+            check();
             result->bySegment[hit.segment].push_back({hit.ordinal, w});
           }
         }
         bytes += result->bySegment.capacity() * sizeof(std::vector<FrequentWords::LocalWord>);
         for (auto& local : result->bySegment) {
           checkValueEndsCancellation();
-          std::ranges::sort(local, {}, &FrequentWords::LocalWord::ordinal);
+          std::ranges::sort(local, [&](const auto& a, const auto& b) {
+            check();
+            return a.ordinal < b.ordinal;
+          });
           bytes += local.capacity() * sizeof(FrequentWords::LocalWord);
         }
       }

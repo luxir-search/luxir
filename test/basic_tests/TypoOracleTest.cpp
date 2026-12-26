@@ -1,6 +1,8 @@
 // Copyright 2020-2026 Yonik Seeley and Luxir contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include <fstream>
+#include <print>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -259,8 +261,12 @@ TEST(TypoOracleTest, optionalWords) {
   }
   q.closeness = 1.0f;
   EXPECT_EQ(Oracle(docs, q).matches().size(), 1u);
-  q.minMatch = 2;  // it adds nothing where words may be missing
-  EXPECT_EQ(scores(docs, q), (Scores{join, web + shop, join + shop, join}));
+  q.minMatch = 2;  // only the document with a complete path can earn a bonus
+  auto optional = scores(docs, q);
+  EXPECT_EQ(optional[0], join);
+  EXPECT_EQ(optional[1], web + shop);
+  EXPECT_GT(optional[2], join + shop);
+  EXPECT_EQ(optional[3], join);
   q.closeness = 0.0f;
   q.excluded = {"shop"};
   EXPECT_EQ(scores(docs, q), (Scores{join, 0, 0, join}));
@@ -368,7 +374,7 @@ TEST(TypoOracleTest, closeness) {
   q.closeness = 1.0f;
   float u = idf(12, 12);
   float text = u + u;
-  EXPECT_EQ(scores(docs, q), (Scores{text + 1.5f * text, text + 1.25f * text, text + text, text + 0.5f * u,
+  EXPECT_EQ(scores(docs, q), (Scores{text + 1.5f * text, text + 1.25f * text, text + 1.5f * text, text + 0.5f * u,
                                      text + 0.25f * u, text + 0.25f * u, text + 0.25f * u, text + 0.125f * u,
                                      text + 0.125f * u, text, text, text + 1.5f * text}));
   // A removed word is a gap that has to be there.
@@ -387,11 +393,14 @@ TEST(TypoOracleTest, closeness) {
   q.closeness = 1.0f;
   u = idf(3, 3);
   EXPECT_EQ(scores({doc({"summer"}), doc({"summer x"}), doc({"x summer"})}, q),
-            (Scores{u + 0.5f * u, u + 0.25f * u, u}));
+            (Scores{u + 0.5f * u, u + 0.25f * u, u + 0.5f * u}));
   EXPECT_EQ(scores({doc({"sumner"})}, q), (Scores{1.25f * idf(1, 1)}));
   q = query("a b*");
   q.closeness = 1.0f;
   EXPECT_EQ(scores({doc({"bc a"})}, q), (Scores{2 * idf(1, 1)}));
+  auto backwards = query("b* a");
+  backwards.closeness = 1.0f;
+  EXPECT_EQ(scores({doc({"a bc"})}, backwards), (Scores{2 * idf(1, 1)}));
   u = idf(1, 1);
   EXPECT_EQ(scores({doc({"b a"})}, q), (Scores{u + 1.1f * u + 0.25f * u}));
 
@@ -400,6 +409,329 @@ TEST(TypoOracleTest, closeness) {
   q = query("beautiful summer");
   q.closeness = 1.0f;
   EXPECT_EQ(scores(docs, q), (Scores{2 * idf(1, 2), 0}));
+}
+
+TEST(TypoOracleTest, literalTitleSurvivesTheMoreExpensiveAlias) {
+  std::vector docs{doc({"spider man homecoming"}, {"spiderman"}), doc({"spider man", "homecoming"})};
+  auto q = query("spider-man homecoming");
+  q.closeness = 1.0f;
+  q.fields[0].weight = 1.0f / idf(2, 2);
+  q.fields.push_back({.name = "body", .weight = 2.1f / idf(1, 1), .bm25 = {0.0f, 0.75f}});
+  Oracle reference(docs, q);
+
+  auto alone = reference.ranked(Oracle::Paths::TEXT_WINNERS, false);
+  ASSERT_EQ(alone.size(), 2u);
+  EXPECT_EQ(alone.front().doc, 1);
+  EXPECT_FLOAT_EQ(alone.front().score, 4.0f);
+  EXPECT_FLOAT_EQ(alone.back().score, 3.1f);
+  EXPECT_EQ(alone.back().completePaths[0], 2);
+
+  auto safe = reference.ranked();
+  EXPECT_EQ(safe.front().doc, 0);
+  EXPECT_FLOAT_EQ(safe.front().score, 7.5f);
+  EXPECT_EQ(safe.front().score, reference.ranked(Oracle::Paths::EXHAUSTIVE).front().score);
+
+  // Across fields there is still a literal hit for each token. No one
+  // positional field supplies the entire original path.
+  docs[0] = doc({"spider homecoming"}, {"spiderman", "man"});
+  EXPECT_EQ(Oracle(docs, q).match(0)->bonus, Oracle(docs, q).match(0, Oracle::Paths::TEXT_WINNERS, false)->bonus);
+}
+
+TEST(TypoOracleTest, spacingWinsEvenWhenTheTypedReadingPricesMoreEdges) {
+  auto q = query("turn-key installation");
+  q.lengths = {{4, 8}};
+  q.closeness = 1.0f;
+  q.fields[0].weight = 1.5f / idf(2, 3);
+  q.fields.push_back({.name = "body", .weight = 0.8f / idf(2, 2), .bm25 = {0.0f, 0.75f}});
+  q.popularity = Oracle::Popularity{1.0, 1.0};
+  std::vector docs{doc({"turnkey installation"}, {"torn", "key"}),
+                   doc({"turnkey", "installation"}, {"torn", "key"}), doc({"keyinstallation"})};
+  docs[1].popularity = {std::exp2(3.2 / 3.1 - 1) - 1};
+  for (int32_t segment : {0, 1}) {
+    docs[2].segment = segment;
+    Oracle reference(docs, q);
+    auto ranked = reference.ranked();
+    ASSERT_EQ(ranked.size(), 2u);
+    EXPECT_EQ(ranked.front().doc, 0);
+    EXPECT_EQ(ranked.front().parts.front().reading, Reading::SPACING);
+    EXPECT_FLOAT_EQ(ranked.front().score, 3.375f);
+    EXPECT_FLOAT_EQ(ranked.back().score, 3.2f);
+    for (const auto& hit : ranked) {
+      EXPECT_EQ(reference.match(hit.doc)->score, hit.score);
+    }
+    EXPECT_FLOAT_EQ(reference.match(0, Oracle::Paths::EXHAUSTIVE)->score, 6.75f);
+  }
+}
+
+TEST(TypoOracleTest, optionalPathKeepsMixedTextAndItsDiscountedBonus) {
+  auto q = query("harry poter");
+  q.closeness = 1.0f;
+  q.lengths = {{4, 8}};
+  q.minMatch = 1;
+  q.excluded = {"other"};
+  q.fields[0].weight = 1.0f / idf(3, 4);
+  q.popularity = Oracle::Popularity{0.3, 1.0};
+  std::vector docs{doc({"dirty harry"}), doc({"harry", "potter"}), doc({"harry potter"}),
+                   doc({"other potter poter"})};
+  docs[0].popularity = {1.0};
+  auto optional = Oracle(docs, q).ranked();
+  ASSERT_EQ(optional.size(), 3u);
+  EXPECT_EQ(optional.front().doc, 2);
+  EXPECT_FLOAT_EQ(optional.front().score, 1.7f);
+  EXPECT_FLOAT_EQ(optional[1].score, 1.3f);
+  EXPECT_FLOAT_EQ(optional[2].score, 1.2f);
+  q.minMatch = 0;
+  EXPECT_FLOAT_EQ(Oracle(docs, q).ranked().front().score, 0.9f);
+}
+
+TEST(TypoOracleTest, finalRoundingCannotBringBackALosingPrefix) {
+  auto q = query("a-b c");
+  q.loosest = Reading::TYPED;
+  q.closeness = 1.0f;
+  q.fields[0].weight = 0.5f / idf(1, 1);
+  q.fields.push_back({.name = "body", .weight = std::nextafter(1.0f / idf(1, 1), 4.0f),
+                      .bm25 = {0.0f, 0.75f}, .positions = false});
+  q.fields.push_back({.name = "last", .weight = 4.0f / idf(1, 1), .bm25 = {0.0f, 0.75f}, .positions = false});
+  auto text = doc({"a b"}, {"ab"});
+  text.fields["last"] = {value("c")};
+  Oracle reference({text}, q);
+  auto selected = reference.match(0);
+  auto exhaustive = reference.match(0, Oracle::Paths::EXHAUSTIVE);
+  ASSERT_TRUE(selected && exhaustive);
+  EXPECT_EQ(selected->text, exhaustive->text);
+  EXPECT_EQ(selected->parts.front().unit->places, 2);
+  EXPECT_EQ(exhaustive->parts.front().unit->places, 1);
+  EXPECT_GT(exhaustive->score, selected->score);
+}
+
+TEST(TypoOracleTest, leadingWordAndValueHoles) {
+  auto q = query("red");
+  q.closeness = 1.0f;
+  q.fields[0].start = 0.0f;  // whole still counts
+  q.places[0].leading = 1;
+  q.places[0].trailing = 2;
+  std::vector docs(50, doc({"other"}));
+  docs[0] = doc({"the _ red", "the"});
+  docs[0].intervals["title"] = {{0, 5}, {0, 1}};
+  docs[1] = doc({"the"});
+  float u = idf(1, 50);
+  EXPECT_FLOAT_EQ(Oracle(docs, q).match(0)->score, u + 0.25f * u);
+  docs.push_back(doc({"other"}));
+  EXPECT_FLOAT_EQ(Oracle(docs, q).match(0)->score, idf(1, 51));  // exactly 2% in the other documents
+
+  docs.pop_back();
+  docs[0] = doc({"_ _ red", "the"});  // lead in a different value
+  docs[0].intervals["title"] = {{0, 5}, {0, 1}};
+  EXPECT_FLOAT_EQ(Oracle(docs, q).match(0)->score, u);
+  docs[0].fields["title"][0] = value("the _ red");
+  q.places[0].pipe = true;
+  EXPECT_FLOAT_EQ(Oracle(docs, q).match(0)->score, u);
+}
+
+TEST(TypoOracleTest, originalSegmentationAndTypedPositionsBelongToTheField) {
+  auto q = query("a-b c");
+  q.closeness = 1.0f;
+  q.fields[0].weight = 1.0f / idf(1, 1);
+  std::vector docs{doc({"ab c"})};
+  EXPECT_FLOAT_EQ(Oracle(docs, q).match(0)->score, 4.5f);
+  q.fields[0].source = {{0, 2, 0, 0}, {2, 1, 1, 1}};
+  EXPECT_FLOAT_EQ(Oracle(docs, q).match(0)->score, 5.0f);
+
+  q = query("a-b-c d");
+  q.closeness = 1.0f;
+  q.fields[0].weight = 1.0f / idf(1, 1);
+  q.fields[0].source = {{0, 3, 0, 0, "a-b-c"}, {3, 1, 1, 1}};
+  docs = {doc({"a-b-c d"})};
+  Oracle wide(docs, q);
+  ASSERT_TRUE(wide.match(0));
+  EXPECT_EQ(wide.match(0)->completePaths[0], 1);
+  EXPECT_FLOAT_EQ(wide.match(0)->score, 5.0f);
+}
+
+TEST(TypoOracleTest, linksStartAtTheEndOfASplit) {
+  auto q = query("bladeru* movie");
+  q.loosest = Reading::SPACING;
+  q.closeness = 1.0f;
+  std::vector docs{doc({"blade runner movie"}), doc({"blade", "runner movie"}), doc({"blade running"})};
+  Oracle reference(docs, q);
+  auto result = reference.match(0);
+  ASSERT_TRUE(result);
+  EXPECT_FLOAT_EQ(result->bonus, 1.25f * result->text);  // exact gap, no literal whole share
+  EXPECT_FALSE(reference.match(1));
+}
+
+namespace {
+
+struct PathStudy {
+  struct Difference {
+    int64_t scores = 0, first = 0, orderedTen = 0, setOfTen = 0;
+  };
+
+  int64_t requests = 0, priced = 0, ambiguous = 0;
+  std::array<int64_t, 3> complete{}, multiple{};
+  Difference plain, safe, safeguard;
+
+  static std::vector<int32_t> top(const std::vector<Oracle::Match>& hits) {
+    std::vector<int32_t> out;
+    for (const auto& hit : hits | std::views::take(10)) out.push_back(hit.doc);
+    return out;
+  }
+
+  static void compare(Difference& totals, std::vector<int32_t> a, std::vector<int32_t> b,
+                      const std::map<int32_t, float>& scores, const std::vector<Oracle::Match>& hits) {
+    for (const auto& hit : hits) totals.scores += scores.at(hit.doc) != hit.score;
+    totals.first += !a.empty() && a.front() != b.front();
+    totals.orderedTen += a != b;
+    std::ranges::sort(a);
+    std::ranges::sort(b);
+    totals.setOfTen += a != b;
+  }
+
+  void add(const Oracle& reference, std::string_view work = {}, std::span<const std::string> workIds = {}) {
+    auto exhaustive = reference.ranked(Oracle::Paths::EXHAUSTIVE);
+    auto selected = reference.ranked(Oracle::Paths::TEXT_WINNERS, false);
+    auto protectedPaths = reference.ranked();
+    ++requests;
+    ASSERT_EQ(exhaustive.size(), selected.size());
+    ASSERT_EQ(exhaustive.size(), protectedPaths.size());
+    priced += (int64_t)exhaustive.size();
+    std::map<int32_t, float> exact, withSafeguard;
+    for (const auto& hit : exhaustive) {
+      ambiguous += std::ranges::any_of(hit.completePaths, [](uint8_t n) { return n > 1; });
+      for (size_t r = 0; r < complete.size(); r++) {
+        complete[r] += hit.completePaths[r] != 0;
+        multiple[r] += hit.completePaths[r] > 1;
+      }
+      exact.emplace(hit.doc, hit.score);
+    }
+    for (const auto& hit : protectedPaths) withSafeguard.emplace(hit.doc, hit.score);
+    for (const auto& hit : selected) {
+      EXPECT_LE(hit.score, withSafeguard.at(hit.doc));
+      EXPECT_LE(withSafeguard.at(hit.doc), exact.at(hit.doc));
+    }
+    compare(plain, top(exhaustive), top(selected), exact, selected);
+    compare(safe, top(exhaustive), top(protectedPaths), exact, protectedPaths);
+    compare(safeguard, top(protectedPaths), top(selected), withSafeguard, selected);
+    if (!work.empty() && !exhaustive.empty()
+        && (exhaustive.front().doc != selected.front().doc || protectedPaths.front().doc != selected.front().doc)) {
+      auto id = [&](const auto& hits) -> std::string_view { return workIds[(size_t)hits.front().doc]; };
+      std::println("work {} first exhaustive/ordinary/safeguard: {}/{}/{}", work, id(exhaustive),
+                   id(selected), id(protectedPaths));
+    }
+  }
+
+  void print(std::string_view corpus) const {
+    std::println("{}: {} requests, {} priced, {} ambiguous. Lanes {}/{}, {}/{}, {}/{}",
+                 corpus, requests, priced, ambiguous, multiple[0], complete[0], multiple[1], complete[1],
+                 multiple[2], complete[2]);
+    auto difference = [](std::string_view name, const Difference& d) {
+      std::println("{}: scores {}, first {}, ordered ten {}, set of ten {}", name, d.scores, d.first,
+                   d.orderedTen, d.setOfTen);
+    };
+    difference("exhaustive vs text winners", plain);
+    difference("exhaustive vs safeguarded", safe);
+    difference("safeguard effect", safeguard);
+  }
+};
+
+} // namespace
+
+TEST(TypoOracleTest, randomCompletePaths) {
+  PathStudy study;
+  for (uint32_t seed : {20261225u, 148337u, 34937u}) {
+    std::mt19937 rng(seed);
+    const std::string fragments[] = {"mar", "vel", "hard", "ware", "game"};
+    for (int trial = 0; trial < 120; trial++) {
+      std::vector<Oracle::Document> docs(20);
+      auto q = query("mar-vel hard ware game", (rng() & 1) ? 0.0f : 1.2f);
+      q.fields.push_back({.name = "body", .weight = 0.5f + (float)(rng() % 4) * 0.5f});
+      q.closeness = 1.0f;
+      q.minMatch = (int32_t)(rng() % 3);
+      q.tie = (rng() & 1) ? 0.0f : 0.2f;
+      q.places[rng() % q.places.size()].unfinished = (rng() % 3) == 0;
+      if (rng() % 4 == 0) {
+        q.places[2].word = "hardwar";
+        q.places[3].word = "game";
+      }
+      if (rng() % 5 == 0) {
+        q.places[0].pipe = q.places[1].pipe = true;
+        q.places[0].next = q.places[1].next = Oracle::Link::BARRIER;
+      }
+      if (rng() % 6 == 0) {
+        q.places[0].word = "marvel";
+        q.places.erase(q.places.begin() + 1);
+      }
+      for (auto& doc : docs) {
+        doc.segment = (int32_t)(rng() % 3);
+        doc.deleted = (rng() % 17) == 0;
+        for (const auto& field : q.fields) {
+          auto& values = doc.fields[field.name];
+          for (int32_t p = 0; p < (int32_t)std::size(fragments); p++) {
+            uint32_t draw = rng() % 8;
+            if (values.empty() || draw == 0) values.emplace_back();
+            if (draw <= 1) continue;
+            auto& current = values.back();
+            if (draw == 2 && p + 1 < (int32_t)std::size(fragments)) {
+              current.push_back({fragments[p] + fragments[p + 1], p});
+              ++p;
+            } else {
+              if (draw == 3) current.push_back({"noise", p});
+              current.push_back({fragments[p], p});
+            }
+          }
+        }
+      }
+      // A fully literal work beside competing joined and spaced renditions.
+      docs[0] = doc({"mar vel hard ware game"}, {"marvel", "hardware"});
+      study.add(Oracle(docs, q));
+      auto chosen = Oracle(docs, q).matches();
+      q.closeness = 0.0f;
+      auto off = Oracle(docs, q).matches();
+      ASSERT_EQ(chosen.size(), off.size());
+      for (size_t i = 0; i < off.size(); i++) {
+        EXPECT_EQ(chosen[i].doc, off[i].doc);
+        EXPECT_GE(chosen[i].score, off[i].score);
+      }
+    }
+  }
+  EXPECT_GT(study.ambiguous, 0);
+  EXPECT_GT(study.plain.scores, 0);
+  study.print("random");
+}
+
+TEST(TypoOracleTest, replayTitlePaths) {
+  const char* docsPath = std::getenv("LUXIR_TYPO_ORACLE_TITLES");
+  const char* sessionsPath = std::getenv("LUXIR_TYPO_ORACLE_SESSIONS");
+  if (!docsPath || !sessionsPath) GTEST_SKIP() << "Supply analyzed titles and typing requests as TSV";
+  // Titles: work id, normalized title, then any normalized alternate titles.
+  // Requests: target work id, normalized keystroke text with * at the caret.
+  std::ifstream input(docsPath), sessions(sessionsPath);
+  ASSERT_TRUE(input && sessions);
+  std::vector<Oracle::Document> docs;
+  std::vector<std::string> workIds;
+  for (std::string line; std::getline(input, line);) {
+    size_t column = 0;
+    auto& d = docs.emplace_back();
+    for (auto cell : line | std::views::split('	')) {
+      std::string_view text(cell);
+      if (column == 0) workIds.emplace_back(text);
+      else if (!text.empty()) d.fields[column == 1 ? "title" : "body"].push_back(value(text));
+      ++column;
+    }
+  }
+  ASSERT_FALSE(docs.empty());
+  PathStudy study;
+  for (std::string line; std::getline(sessions, line);) {
+    size_t tab = line.find('	');
+    ASSERT_NE(tab, std::string::npos);
+    auto q = query(std::string_view(line).substr(tab + 1), 1.2f);
+    if (q.places.empty()) continue;
+    q.closeness = 1.0f;
+    q.fields.push_back({.name = "body", .weight = 1.0f / 3.0f});
+    study.add(Oracle(docs, q), std::string_view(line).substr(0, tab), workIds);
+  }
+  ASSERT_GT(study.requests, 0);
+  study.print("titles");
 }
 
 TEST(TypoOracleTest, loosestReading) {

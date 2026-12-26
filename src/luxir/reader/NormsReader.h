@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstdint>
 #include <limits>
+#include <span>
 
 #include "DocsReader.h"
 #include "NormsLayout.h"
@@ -151,6 +152,14 @@ public:
 
   bool isPacked() const noexcept {
     return values && mode == NormsMode::PACKED;
+  }
+
+  // The packed dictionary can contain unused entries. Every byte a row
+  // can decode to is present here; flat and sparse streams have no dictionary.
+  std::span<const uint8_t> possibleCodes() const {
+    if (isConstant()) return {&constant, 1};
+    if (isPacked()) return std::span(table).first((size_t)codeMask + 1);
+    return {};
   }
 
   bool isPackedByDoc() const noexcept {

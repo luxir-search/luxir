@@ -41,6 +41,7 @@ class OrdMap;
 class ReadRound;
 class Schema;
 class TermHeadsFields;
+class WordRowsFields;
 struct CommitSnapshot;
 
 // The caches that a snapshot's readers use. Without one of them the work it
@@ -48,6 +49,7 @@ struct CommitSnapshot;
 struct ReaderCaches {
   std::shared_ptr<FilterCache> filters = {};
   std::shared_ptr<TermHeadsFields> termHeads = {};
+  std::shared_ptr<WordRowsFields> wordRows = {};
 };
 
 /// LiveDocs holds the live document bitmap for a segment
@@ -504,6 +506,7 @@ public:
     };
 
     std::vector<Word> words;
+    int64_t valueCount = 0;
 
     FrequentWords() = default;
     FrequentWords(const FrequentWords&) = delete;
@@ -716,6 +719,8 @@ private:
     ~ValueEndsCoverage();
   };
   mutable ValueEndsCoverage valueEndsCoverage;
+  FieldSegments valueEndsSource(std::string_view physicalName, bool required) const;
+  std::shared_ptr<const FrequentWords> frequentWords(std::string_view physicalName, bool required) const;
   OnceFlag retrievableOnce;
   std::vector<RetrievableField> retrievable;
   std::vector<std::unique_ptr<std::string>> retrievableEnds;
@@ -828,6 +833,8 @@ public:
   // Frequent words use the field's raw statistics, including unmerged deletes.
   // Missing summaries for any contributor make this form of value ends incomplete.
   std::shared_ptr<const FrequentWords> requireFrequentWords(std::string_view physicalName) const;
+  // Null if the field or its coverage is absent. Read errors still propagate.
+  std::shared_ptr<const FrequentWords> findFrequentWords(std::string_view physicalName) const;
 
   // BM25 parameters of a physical field in this reader's schema; the defaults
   // when the schema does not list it.
@@ -874,6 +881,7 @@ public:
   }
 
   TermHeadsFields* termHeads() const noexcept { return snapshot->caches.termHeads.get(); }
+  WordRowsFields* wordRows() const noexcept { return snapshot->caches.wordRows.get(); }
 
   // Fields some segment of this reader can project into a
   // DocList: column-backed fields (COLUMN_STORED, any non-BIN type) and the

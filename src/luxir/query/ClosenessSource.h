@@ -1,0 +1,74 @@
+// Copyright 2020-2026 Yonik Seeley and Luxir contributors
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <functional>
+#include <string_view>
+
+#include "luxir/query/Closeness.h"
+#include "luxir/search/IndexReader.h"
+
+namespace luxir {
+
+struct CachedTermInfo;
+class RequestMemTracker;
+class WordRowsSearch;
+
+// An admitted indexed label. A split has a second term; a begun split
+// takes the right term from the beginning. A corrected union uses words.
+struct ClosenessLabel {
+  enum class Shape : uint8_t { TERM, PREFIX, TERMS, SPLIT, BEGUN_SPLIT };
+
+  Shape shape = Shape::TERM;
+  std::string_view term;
+  std::string_view second;
+  std::span<const std::string_view> words;
+  CachedTermInfo* firstTerm = nullptr;
+  CachedTermInfo* secondTerm = nullptr;
+  bool literal = false;       // the original analyzed token, when its whole term is there
+  bool corrected = false;     // corrected prefixes have no exact/finished member
+};
+
+struct PricedClosenessLabel {
+  const ClosenessLabel* label;
+  float price;  // at tf 1, before the reading factor and exact-completion bonus
+};
+
+// One field and segment in one scorer. Batches and their requested rows go
+// forward in docid order; the last row can be used again. A batch can name
+// docs for which no positions will eventually be requested.
+//
+// Routes provide the same absolute, inclusive extents, preserving stacks
+// (including different kinds at one extent), stop-word holes and gaps between
+// values. Splits contribute every adjacent pair, with width one. The slot is
+// sorted by (first,last). The separate [S,E) list includes empty values when
+// covered. Without ends, one open interval represents the field, whose
+// indexed value gaps still prevent cross-value links. A lead probe checks for
+// any globally frequent token exactly at S, in that value, on this row.
+class ClosenessSource {
+public:
+  enum class Route { AUTO, CURSORS, MASKED, ROWS };
+  static inline Route routeForTests = Route::AUTO;
+  using Places = std::vector<ClosenessPlace, MemPool::allocator<ClosenessPlace>>;
+
+  // Before a competitive floor, a miss only asks for the next batch.
+  virtual void batch(std::span<const int32_t> candidates, bool competitive) = 0;
+  // Fills exact E for this batch when every row has one value starting at 0.
+  virtual bool singleEnds(std::span<int32_t> ends) = 0;
+  virtual void row(int32_t doc) = 0;
+  virtual std::span<const ClosenessValue> intervals() = 0;
+  virtual void slot(std::span<const PricedClosenessLabel> labels, Places& out) = 0;
+  virtual bool frequentLead(int32_t start) = 0;
+};
+
+// An optional stable superset of rows in which this label can contribute
+// proximity. A request outside the superset still gets its exact positions.
+using ClosenessMask = std::function<std::span<const int32_t>(const ClosenessLabel&)>;
+
+ClosenessSource* postingClosenessSource(google::protobuf::Arena& arena, MemPool& pool,
+    const IndexReader& reader, IndexReader::Segment& segment, const DecodedFieldRecord& field,
+    bool ends, bool begun, bool hasBegun, const IndexReader::FrequentWords* frequent,
+    int64_t candidates, WordRowsSearch& rows, double savedPostings, RequestMemTracker& memory, ClosenessMask mask);
+
+} // namespace luxir

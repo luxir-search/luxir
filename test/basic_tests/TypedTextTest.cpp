@@ -7,7 +7,11 @@
 #include <vector>
 
 #include "luxir/analysis/AnalysisRegistry.h"
+#include "luxir/query/SimpleQueryLowering.h"
+#include "luxir/query/TypedLayout.h"
 #include "luxir/query/TypedText.h"
+#include "luxir/query/TypoQuery.h"
+#include "luxir/search/FilterKey.h"
 #include "luxir/schema/Schema.h"
 #include "test/LuxirTest.h"
 
@@ -195,4 +199,161 @@ TEST_F(TypedTextTest, wordsAreTheTermsOfAMatch) {
     }
     ASSERT_FALSE(HasFailure()) << show(text);
   }
+}
+
+TEST_F(TypedTextTest, scoringLayoutPreservesDroppedPositionsOnlyInItsGroup) {
+  const CoerceContext coerce;
+  SimpleQueryOptions options(coerce);
+  api::InstantField fields[]{{.field = "stopped", .weight = {}}, {.field = "more", .weight = {}}};
+  options.instantFields = fields;
+  options.schema = schema.get();
+  options.fieldResolver = &resolver;
+  options.words.emplace();
+  options.searchBox = true;
+  options.captureLayout = true;
+
+  auto grouped = parseSimpleQuery("state of art", options, arena).root.words;
+  ASSERT_NE(grouped, nullptr);
+  ASSERT_NE(grouped->layout, nullptr);
+  ASSERT_EQ(grouped->layout->runs.size(), 2u);
+  EXPECT_EQ(grouped->layout->runs[0], (TypedLayout::Run{0, 0, 3, 3}));
+  EXPECT_EQ(grouped->layout->runs[1], (TypedLayout::Run{1, 0, 3, 3}));
+  for (size_t i = 0; i < grouped->typed.words.size(); i++) {
+    const auto& token = grouped->typed.words[i];
+    const auto& position = grouped->layout->words[i];
+    if (token.form == "art") {
+      EXPECT_EQ(position.first, 2);
+    }
+    if (token.form == "of") {
+      EXPECT_EQ(token.group, 1);
+    }
+  }
+
+  options.instantFields = std::span(fields).first(1);
+  auto text = parseSimpleQuery("the state of the art the", options, arena).root.words;
+  ASSERT_NE(text, nullptr);
+  ASSERT_EQ(text->layout->runs.size(), 1u);
+  EXPECT_EQ(text->layout->runs[0], (TypedLayout::Run{0, 0, 2, 6}));
+  ASSERT_EQ(text->layout->words.size(), 2u);
+  EXPECT_EQ(text->layout->words[0], (TypedLayout::Word{0, 1, 1, TypedLayout::Origin::ORIGINAL}));
+  EXPECT_EQ(text->layout->words[1], (TypedLayout::Word{0, 4, 4, TypedLayout::Origin::ORIGINAL}));
+
+  options.captureLayout = false;
+  auto off = parseSimpleQuery("the state of the art the", options, arena).root.words;
+  ASSERT_NE(off, nullptr);
+  EXPECT_EQ(off->layout, nullptr);
+  EXPECT_EQ(off->typed, text->typed);
+}
+
+TEST_F(TypedTextTest, scoringLayoutFollowsOriginalWordsThroughPointDeduplication) {
+  const CoerceContext coerce;
+  SimpleQueryOptions options(coerce);
+  api::InstantField fields[]{{.field = "words", .weight = {}}, {.field = "whole", .weight = {}}};
+  options.instantFields = fields;
+  options.schema = schema.get();
+  options.fieldResolver = &resolver;
+  options.words.emplace();
+  options.searchBox = true;
+  options.captureLayout = true;
+  options.operator_ = api::Match_::Operator::AND;
+  auto root = parseSimpleQuery("c.e. bro", options, arena, 8).root;
+  const auto* text = root.words;
+  ASSERT_NE(text, nullptr);
+  bool original = false, mark = false, join = false, unfinished = false;
+  for (size_t i = 0; i < text->typed.words.size(); i++) {
+    const auto& token = text->typed.words[i];
+    const auto& geometry = text->layout->words[i];
+    if (token.form == "c.e" && token.group == 0) {
+      original = true;
+      EXPECT_EQ(geometry.origin, TypedLayout::Origin::ORIGINAL);
+      EXPECT_EQ(geometry.first, geometry.last);
+    }
+    if (token.form == "e" && token.group == 0) {
+      mark = true;
+      EXPECT_EQ(geometry.origin, TypedLayout::Origin::MARK);
+      EXPECT_EQ(geometry.first, 0);
+    }
+    if (token.first == 0 && token.kind == TypedWords::Word::Kind::JOIN) {
+      join = true;
+      EXPECT_EQ(geometry.origin, TypedLayout::Origin::JOIN);
+      EXPECT_LE(geometry.first, geometry.last);
+    }
+    if (token.form == "bro") {
+      unfinished = true;
+      EXPECT_TRUE(token.unfinished);
+      Spelling completion{.term = "bro", .kind = Spelling::Kind::COMPLETION};
+      EXPECT_EQ(geometry.origin, TypedLayout::Origin::ORIGINAL);
+      EXPECT_EQ(geometry.spelling(completion), TypedLayout::Origin::COMPLETION);
+    }
+  }
+  EXPECT_TRUE(original && mark && join && unfinished);
+  const TypedLayout::Word source{0, 0, 0, TypedLayout::Origin::ORIGINAL};
+  Spelling split{.term = "blade", .second = "runner", .kind = Spelling::Kind::SPLIT};
+  Spelling free{.term = "color", .kind = Spelling::Kind::CORRECTION, .readings = 1};
+  EXPECT_EQ(source.spelling(split), TypedLayout::Origin::SPLIT);
+  EXPECT_EQ(source.spelling(free), TypedLayout::Origin::FREE_CORRECTION);
+}
+
+TEST_F(TypedTextTest, scoringLayoutExcludesBothPipeOperands) {
+  const CoerceContext coerce;
+  SimpleQueryOptions options(coerce);
+  api::InstantField field{.field = "words", .weight = {}};
+  options.instantFields = std::span(&field, 1);
+  options.schema = schema.get();
+  options.fieldResolver = &resolver;
+  options.words.emplace();
+  options.searchBox = true;
+  options.captureLayout = true;
+  auto text = parseSimpleQuery("left red | blue right", options, arena).root.words;
+  ASSERT_NE(text, nullptr);
+  ASSERT_EQ(text->layout->runs.size(), 2u);
+  for (size_t i = 0; i < text->typed.words.size(); i++) {
+    const auto& token = text->typed.words[i];
+    const auto& geometry = text->layout->words[i];
+    if (token.form == "red" || token.form == "blue" || token.kind == TypedWords::Word::Kind::JOIN) {
+      EXPECT_EQ(geometry.run, -1) << token.form;
+    } else {
+      EXPECT_GE(geometry.run, 0) << token.form;
+      EXPECT_EQ(geometry.first, 0);
+    }
+  }
+
+  auto nested = parseSimpleQuery("left | (blue right)", options, arena).root;
+  bool groupFound = false;
+  auto visit = [&](this auto&& visit, const SimpleQueryNode& q) -> void {
+    if (q.clauses) {
+      for (auto list : {q.clauses->required, q.clauses->optional}) {
+        for (const auto& child : list) visit(child);
+      }
+    }
+    if (q.words && std::ranges::any_of(q.words->typed.words, [](const auto& word) { return word.form == "blue"; })) {
+      groupFound = true;
+      EXPECT_EQ(q.words->layout, nullptr);
+    }
+  };
+  visit(nested);
+  EXPECT_TRUE(groupFound);
+}
+
+TEST_F(TypedTextTest, scoringLayoutIsNotPartOfMembership) {
+  auto text = read({{"red"}}, {"words"});
+  const TypedLayout::Run noHole[]{ {0, 0, 1, 1} };
+  const TypedLayout::Run hole[]{ {0, 0, 1, 2} };
+  const TypedLayout::Word red[]{ {0, 0, 0, TypedLayout::Origin::ORIGINAL} };
+  TypedLayout first{noHole, red};
+  TypedLayout second{hole, red};
+  TypoQuery a(text.words, 0.0f, 0, 0, nullptr, &first);
+  TypoQuery b(text.words, 0.0f, 0, 0, nullptr, &second);
+  TypoQuery aCopy(text.words, 0.0f, 0, 0, nullptr, &first);
+  EXPECT_TRUE(a.equals(aCopy));
+  EXPECT_FALSE(a.equals(b));
+  EXPECT_NE(a.hash(), b.hash());
+
+  auto key = [](const TypoQuery& query) {
+    FilterKeyBuilder builder;
+    FilterKeyContext context{};
+    auto scope = query.appendFilterKey(builder, context);
+    return std::move(builder).finishStructural(scope, context);
+  };
+  EXPECT_EQ(key(a), key(b));
 }

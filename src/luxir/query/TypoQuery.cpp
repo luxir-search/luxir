@@ -11,6 +11,7 @@
 #include <format>
 #include <limits>
 #include <numeric>
+#include <ranges>
 #include <stdexcept>
 #include <vector>
 
@@ -18,15 +19,20 @@
 #include <immintrin.h>
 #endif
 
+#include "ClosenessSource.h"
 #include "ImpactsIndex.h"
+#include "ValueIntervals.h"
 #include "ParseContext.h"
 #include "PhraseQuery.h"
 #include "PostingsUnion.h"
 #include "PrefixFrequency.h"
 #include "PrefixPair.h"
+#include "TermInSetQuery.h"
 #include "QueryVisitor.h"
 #include "ReadDeclarer.h"
 #include "TermQuery.h"
+#include "TypedLayout.h"
+#include "TypedProximity.h"
 #include "WindowFillBulkScorer.h"
 #include "luxir/search/OpRecord.h"
 #include "luxir/util/ApiError.h"
@@ -45,6 +51,7 @@ float completionPrice(float weight, const Similarity::BM25Scorer& bm25, int32_t 
 }
 
 #include "TypoPaths.inc"
+#include "TypoProximityPlan.inc"
 
 class TypoWeight final : public Query::Weight {
 public:
@@ -60,6 +67,8 @@ public:
     }
   };
 
+  enum class Kind : uint8_t { FINISHED, PREFIX, CORRECTED_PREFIX, BEGUN_SPLIT, COUNT };
+
   // A term, phrase or completion of one field that stands for an edge.
   struct Alternative {
     CachedTermInfo* info;   // also the whole term of a completion
@@ -70,6 +79,12 @@ public:
     std::array<CachedTermInfo*, 2> halves = {};  // the terms of a pair, for its scores
     FieldBm25 bm25 = {};  // one for all corrections in a field
     Completion* completion = nullptr;
+
+    Kind kind() const {
+      if (!completion) return Kind::FINISHED;
+      if (!completion->pairUpper.empty()) return Kind::BEGUN_SPLIT;
+      return info ? Kind::PREFIX : Kind::CORRECTED_PREFIX;
+    }
 
     int32_t wholeCount(int32_t segmentOrd) const {
       return info ? info->docFreq(segmentOrd) : 0;
@@ -87,6 +102,7 @@ public:
     int32_t first;
     int32_t places;
     std::span<const Alternative> alternatives;
+    uint8_t minNorm = 0;
 
     int32_t end() const { return first + places; }
   };
@@ -96,6 +112,7 @@ private:
   float multiplier;
   std::span<CachedFieldInfo*> fields;
   std::span<const Edge> edges;
+  ProximityPlan* proximity = nullptr;
   size_t completions = 0;
   // For each reading those that allow all that it does.
   std::array<uint8_t, std::size(READINGS)> includedBy = {};
@@ -113,21 +130,54 @@ public:
     std::ranges::transform(typedFields, fields.begin(), [&](const TypedWords::Field& field) {
       return context.getCachedFieldInfo(field.name);
     });
+    if (scored && query.getLayout() && query.getProximity()) {
+      const auto& options = *query.getProximity();
+      auto scoringFields = pool.make_span<ProximityPlan::Field>(fields.size());
+      for (size_t f = 0; f < fields.size(); f++) {
+        if (!fields[f]) continue;
+        std::shared_ptr<const IndexReader::FrequentWords> frequent;
+        scoringFields[f] = ProximityPlan::field(context.topReader, typedFields[f].name, fields[f]->segInfos,
+                                               options, f, frequent);
+        if (frequent) arenaCreate<std::shared_ptr<const IndexReader::FrequentWords>>(context.arena(), std::move(frequent));
+      }
+      if (std::ranges::any_of(scoringFields, [](const auto& f) { return f.factor > 0.0f; })) {
+        auto& planning = context.planningContext();
+        proximity = pool.make<ProximityPlan>(context.arena(), context.topReader, planning.wordRows(),
+                                             planning.memoryTracker, scoringFields,
+                                             std::span<const ProximityPlan::Edge>{}, options.weight);
+      }
+    }
+    std::vector<ProximityPlan::Edge> proximityEdges;
+    std::vector<ProximityPlan::Alternative> proximityAlternatives;
     std::vector<Edge> found;
     std::vector<Alternative> alternatives;
+    MatchLengths lengths;
+    if (scored && fields.size() == 1 && query.requiredPlaces() - query.getOmissions() > 1) {
+      const auto* type = context.topReader.schema()->getFieldTypePtr(typedFields.front().name);
+      if (type && type->type() == FieldType::TEXT) lengths.enable(Paths(query));
+    }
     for (const Spellings::Edge& edge : query.spellings(context).edges) {
       alternatives.clear();
+      proximityAlternatives.clear();
+      std::span<TypedLayout::Word> geometry;
+      if (proximity) {
+        geometry = pool.make_span<TypedLayout::Word>(fields.size());
+        for (size_t f = 0; f < fields.size(); ++f) geometry[f] = ProximityPlan::geometry(query, typedFields[f].group, edge);
+      }
       for (size_t f = 0; f < fields.size(); f++) {
         FieldBm25 corrections;
+        bool positions = proximity && proximity->fields[f].factor > 0.0f;
         for (const Spelling& s : edge.spellings) {
           if (s.in(f) == Spelling::Presence::ABSENT) continue;
+          if (lengths.enabled()) lengths.add(s, edge, f);
           bool begun = !s.begun.empty();
           bool split = s.kind == Spelling::Kind::SPLIT && !begun;
           bool completes = s.kind == Spelling::Kind::COMPLETION;
           if ((split || completes || begun) && scored) context.bindDeferredFieldNorms(query, *fields[f]);
           Alternative& a = alternatives.emplace_back(Alternative{
               .info = split || begun || (completes && s.caretCorrection) ? nullptr
-                  : context.getDeferredTermInfo(query, *fields[f], s.term, TERM_STATS | TERM_DOCS | (scored ? FIELD_NORMS : 0)),
+                  : context.getDeferredTermInfo(query, *fields[f], s.term,
+                      TERM_STATS | TERM_DOCS | (scored ? FIELD_NORMS : 0) | (positions ? TERM_POSITIONS : 0)),
               .phrase = split ? &s.phrase(context, typedFields[f].name) : nullptr,
               .field = (int32_t)f, .readings = s.readings, .weight = typedFields[f].weight * s.discount});
           if (completes) {
@@ -147,11 +197,28 @@ public:
           }
           if (!scored) continue;
           if (begun) {
-            a.halves[0] = context.getDeferredTermInfo(query, *fields[f], s.term, TERM_STATS | TERM_DOCS);
+            a.halves[0] = context.getDeferredTermInfo(query, *fields[f], s.term,
+                                                     TERM_STATS | TERM_DOCS | (positions ? TERM_POSITIONS : 0));
           } else if (split) {
             std::ranges::transform(std::array{s.term, s.second}, a.halves.begin(), [&](std::string_view term) {
-              return context.getCachedTerminfo(*fields[f], term, TERM_STATS | TERM_DOCS);
+              return context.getCachedTerminfo(*fields[f], term,
+                                             TERM_STATS | TERM_DOCS | (positions ? TERM_POSITIONS : 0));
             });
+          }
+          if (proximity) {
+            proximity->fields[f].hasBegun |= completes || begun;
+            using Shape = ClosenessLabel::Shape;
+            Shape shape = begun ? Shape::BEGUN_SPLIT : split ? Shape::SPLIT :
+                completes ? s.caretCorrection ? Shape::TERMS : Shape::PREFIX : Shape::TERM;
+            std::span<const std::string_view> terms;
+            if (shape == Shape::TERMS) terms = static_cast<TermInSetQuery&>(*s.prefixes[f]).getTerms();
+            bool literal = ProximityPlan::original(query, edge, s);
+            int32_t changes = s.edits + (s.kind == Spelling::Kind::SPLIT || s.kind == Spelling::Kind::MARK);
+            if (geometry[f].origin == TypedLayout::Origin::MARK && s.kind != Spelling::Kind::MARK) ++changes;
+            if (geometry[f].origin != TypedLayout::Origin::ORIGINAL) changes += edge.places - 1;
+            proximityAlternatives.push_back({&s, {shape, s.term, s.second, terms,
+                s.kind == Spelling::Kind::SPLIT ? a.halves[0] : a.info, a.halves[1], literal, s.caretCorrection},
+                changes});
           }
           bool shared = s.kind == Spelling::Kind::CORRECTION;
           if (shared && corrections) {
@@ -162,9 +229,25 @@ public:
           if (shared) corrections = a.bm25;
         }
       }
-      if (!alternatives.empty()) found.push_back({edge.first, edge.places, pool.copy_span(std::span(alternatives))});
+      if (alternatives.empty()) continue;
+      if (lengths.enabled()) lengths.end(edge);
+      found.push_back({edge.first, edge.places, pool.copy_span(std::span(alternatives))});
+      if (proximity) {
+        proximityEdges.push_back({pool.copy_span(std::span(proximityAlternatives)), geometry});
+      }
+    }
+    if (lengths.enabled() && !found.empty()) {
+      lengths.order();
+      uint8_t common = lengths.joins() ? 0 : lengths.bound(0);
+      for (size_t e = 0; e < found.size(); ++e) {
+        found[e].minNorm = lengths.joins() ? lengths.bound(e) : common;
+      }
     }
     edges = pool.copy_span(std::span(found));
+    if (proximity) {
+      proximity->edges = pool.copy_span(std::span(proximityEdges));
+      ProximityPlan::validateScoreRange(*proximity, found, multiplier);
+    }
     for (Reading less : READINGS) {
       for (Reading more : READINGS) {
         bool includes = std::ranges::all_of(edges, [&](const Edge& edge) {
@@ -180,6 +263,7 @@ public:
 
   const TypoQuery& getQuery() const { return query; }
   std::span<const Edge> getEdges() const { return edges; }
+  const ProximityPlan* getProximity() const { return proximity; }
 
   // If all places are required, a match has them all by one reading. Of those that
   // are asked for, the ones that allow the most are enough: just one if words may be
@@ -284,11 +368,29 @@ public:
 #include "TypoMatches.inc"
 
 #include "TypoPrices.inc"
+#include "TypoProximityPrices.inc"
 
 #include "TypoOutlook.inc"
 
-class TypoScorer final : public WindowScorer<TypoScorer, TypoQuery::Scorer> {
-  friend class WindowScorer<TypoScorer, TypoQuery::Scorer>;
+template<class Pricing>
+class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Scorer> {
+  using Window = WindowScorer<TypoScorer<Pricing>, TypoQuery::Scorer>;
+  friend Window;
+  using Window::answered;
+  using Window::docid;
+  using Window::findInWindow;
+  using Window::maxDoc;
+  using Window::nextWindowTarget;
+  using Window::resetWindow;
+  using Window::seek;
+  using Window::windowBits;
+  using Window::windowEnd;
+  using Window::windowStart;
+  using Window::WINDOW_SIZE;
+  using Window::WINDOW_WORDS;
+
+  static constexpr bool positional = std::is_same_v<Pricing, ProximityPrices>;
+  using Look = Outlook<Pricing>;
 
   // The first window of a new place is small: a caller that skips along with
   // other clauses wants little of what is there. The next ones grow.
@@ -311,8 +413,8 @@ class TypoScorer final : public WindowScorer<TypoScorer, TypoQuery::Scorer> {
   const bool all;          // places are required, or as many as omissions allow
   const size_t omissions;
   Matches* matches = nullptr;  // made for the first window
-  Prices* prices;      // null if unscored
-  Outlook* outlook;    // the same
+  Pricing* prices;      // null if unscored
+  Look* outlook;    // the same
   Found* found = nullptr;       // null if all matches have all places, and none are counted
   MatchTally* tally = nullptr;
   DocSet* filter = nullptr;     // of the windows, for a caller that takes them whole
@@ -333,7 +435,9 @@ class TypoScorer final : public WindowScorer<TypoScorer, TypoQuery::Scorer> {
 
   Matches& open() {
     if (matches == nullptr) {
-      matches = pool.make<Matches>(pool, weight, segment, demand, mode, expansions);
+      bool byKind = false;
+      if constexpr (positional) byKind = prices && prices->groupKinds();
+      matches = pool.make<Matches>(pool, weight, segment, demand, mode, expansions, byKind);
     }
     return *matches;
   }
@@ -437,7 +541,7 @@ class TypoScorer final : public WindowScorer<TypoScorer, TypoQuery::Scorer> {
     windowEnd = domain.end(filter, target, (int32_t)std::min<int64_t>(end, (int64_t)target + windowSize));
     Matches::Wanted counted = this->counted();
     bool counts = counted.readings != 0;
-    Outlook::Window window{.start = target, .end = windowEnd, .limits = highest};
+    typename Look::Window window{.start = target, .end = windowEnd, .limits = highest};
     uint32_t here = lanes;
     if (looks()) {
       window = outlook->next(target, floor);
@@ -482,10 +586,22 @@ class TypoScorer final : public WindowScorer<TypoScorer, TypoQuery::Scorer> {
     if (prices == nullptr || here == 0) return;
     int64_t many = countIn(this->window());
     outlook->addRead(docs, many);
+    if (looks && prices->hasJoint()) {
+      prices->keepJoint(windowBits, windowStart, windowEnd, floor);
+      int64_t left = countIn(this->window());
+      if (SkipStats::enabled) SkipStats::typoDocsPassedOver += many - left;
+      many = left;
+    }
     NormMask candidates{windowBits.first(words()), windowStart, windowEnd};
     if (looks && many > 0 && !narrowed
         && outlook->narrowDown(window, (double)many, (double)many, floor, lengthLook ? &candidates : nullptr)) {
       window.forRuns(false, [this](int32_t from, int32_t to) { clear(from, to); });
+      if constexpr (positional) {
+        int64_t before = SkipStats::enabled ? countIn(this->window()) : 0;
+        if (lengthLook && prices->keepEssential(windowBits, windowStart, windowEnd, floor, *matches) && SkipStats::enabled) {
+          SkipStats::proximityEssentialCuts += before - countIn(this->window());
+        }
+      }
       if (SkipStats::enabled) SkipStats::typoDocsPassedOver += many - countIn(this->window());
       limits = window.limits;
     }
@@ -519,7 +635,7 @@ class TypoScorer final : public WindowScorer<TypoScorer, TypoQuery::Scorer> {
         from = domain.next(filter, std::max(from, nextWindowTarget));
         if (from >= upTo) break;
         fillWindow(from, upTo);
-        Outlook::raise(gathered, limits);
+        Look::raise(gathered, limits);
       }
       int32_t doc = findInWindow(from);
       if (doc >= upTo) {
@@ -541,12 +657,12 @@ class TypoScorer final : public WindowScorer<TypoScorer, TypoQuery::Scorer> {
   }
 
 public:
-  TypoScorer(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, Prices* prices,
+  TypoScorer(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, Pricing* prices,
              Query::Demand demand, Query::SupplierExecutionMode mode, CompletionStates expansions)
-      : WindowScorer(pool.make_span<uint64_t>((size_t)WINDOW_WORDS), segment.maxDoc()),
+      : Window(pool.make_span<uint64_t>((size_t)WINDOW_WORDS), segment.maxDoc()),
         pool(pool), weight(weight), segment(segment), demand(demand), mode(mode), expansions(expansions), all(Paths(weight.getQuery()).all()),
         omissions((size_t)weight.getQuery().getOmissions()), prices(prices),
-        outlook(prices != nullptr ? pool.make<Outlook>(*prices, segment.maxDoc(),
+        outlook(prices != nullptr ? pool.make<Look>(*prices, segment.maxDoc(),
             weight.getQuery().getTyped().places.size() == 1) : nullptr) {
     if (omissions > 0) found = pool.make<Found>();
     if (prices == nullptr) return;
@@ -555,6 +671,7 @@ public:
   }
 
   void setMinCompetitiveScore(float score) override {
+    if constexpr (positional) if (TypoQuery::exhaustiveProximityForTests) return;
     if (prices == nullptr || score <= floor) return;
     floor = score;
     lanes = prices->lanesFrom(highest, floor);
@@ -586,7 +703,7 @@ public:
     return prices != nullptr ? std::max(0.0f, *std::ranges::max_element(highest)) : 0.0f;
   }
   float getMaxScoreForSetup(int32_t upTo) override { return getMaxScore(upTo); }
-  int32_t advanceShallowForSetup(int32_t target) override { return advanceShallow(target); }
+  int32_t advanceShallowForSetup(int32_t target) override { return this->advanceShallow(target); }
   ScoreBounds getScoreBounds(int32_t upTo) override { return ScoreBounds::nonNegative(getMaxScore(upTo)); }
 
   int32_t next() override {
@@ -711,17 +828,18 @@ public:
 // The matches that can be among the first hits, window by window, and what all windows
 // hold if that is asked for. The scores to reach are known from the hits before, so the
 // first windows have few of them.
+template<class Pricing>
 class TypoBulkScorer final : public BulkScorer {
   static constexpr int32_t MOST = DocsEnumMeta::L1_DOCS;
 
-  TypoScorer& scorer;
+  TypoScorer<Pricing>& scorer;
   int32_t maxDoc;
   int32_t wanted = Postings::DOCS_BLOCK_SIZE;
   std::span<int32_t> docs;
   std::span<float> scores;
 
 public:
-  TypoBulkScorer(MemPool& pool, TypoScorer& scorer, int32_t maxDoc)
+  TypoBulkScorer(MemPool& pool, TypoScorer<Pricing>& scorer, int32_t maxDoc)
       : scorer(scorer), maxDoc(maxDoc), docs(pool.make_span<int32_t>(2 * MOST)), scores(pool.make_span<float>(2 * MOST)) {}
 
   bool attachTally(MatchTally* to) override {
@@ -825,12 +943,15 @@ public:
 
   BulkScorer* buildBulk(MemPool& pool, const BulkPlan& plan) override {
     const auto& state = *static_cast<const BulkState*>(plan.buildState);
-    auto* scorer = (TypoScorer*)weight.buildScorer(pool, segment, state.demand, mode);
+    auto* scorer = weight.buildScorer(pool, segment, state.demand, mode);
     if (scorer == nullptr) return nullptr;
     if (plan.supportsMatchWindows == BulkAnswer::YES) {
       return pool.make<WindowFillBulkScorer>(pool, scorer, segment.maxDoc(), 0.0f);
     }
-    return pool.make<TypoBulkScorer>(pool, *scorer, segment.maxDoc());
+    if (weight.getProximity()) {
+      return pool.make<TypoBulkScorer<ProximityPrices>>(pool, *(TypoScorer<ProximityPrices>*)scorer, segment.maxDoc());
+    }
+    return pool.make<TypoBulkScorer<Prices>>(pool, *(TypoScorer<Prices>*)scorer, segment.maxDoc());
   }
 };
 
@@ -843,8 +964,12 @@ Query::Scorer* TypoWeight::buildScorer(MemPool& pool, IndexReader::Segment& segm
   if (mostMatches(segment) == 0) return nullptr;
   demand.drains |= !needsScores();
   auto expansions = completions ? pool.make_span_zeroed<CompletionState>(completions) : CompletionStates{};
+  if (proximity) {
+    auto* prices = pool.make<ProximityPrices>(pool, *this, segment, demand, mode, expansions);
+    return pool.make<TypoScorer<ProximityPrices>>(pool, *this, segment, prices, demand, mode, expansions);
+  }
   Prices* prices = needsScores() ? pool.make<Prices>(pool, *this, segment, demand, mode, expansions) : nullptr;
-  return pool.make<TypoScorer>(pool, *this, segment, prices, demand, mode, expansions);
+  return pool.make<TypoScorer<Prices>>(pool, *this, segment, prices, demand, mode, expansions);
 }
 
 Query::ScorerSupplier* TypoWeight::scorerSupplierImpl(MemPool& pool, IndexReader::Segment& segment,
@@ -855,9 +980,11 @@ Query::ScorerSupplier* TypoWeight::scorerSupplierImpl(MemPool& pool, IndexReader
 
 } // namespace
 
-TypoQuery::TypoQuery(const TypedWords& typed, float tie, int32_t minMatch, int32_t omissions, SpellingChoice* choice)
+TypoQuery::TypoQuery(const TypedWords& typed, float tie, int32_t minMatch, int32_t omissions, SpellingChoice* choice,
+                     const TypedLayout* layout, const TypedProximity* proximity)
     : Query(QueryKind::TYPO), typed(typed), tie(tie), minMatch(minMatch), omissions(omissions),
-      needed((int32_t)std::ranges::count_if(typed.places, [](const auto& place) { return place.needed; })), choice(choice) {
+      needed((int32_t)std::ranges::count_if(typed.places, [](const auto& place) { return place.needed; })),
+      choice(choice), layout(layout), proximity(proximity) {
   assert(!typed.places.empty());
   assert(typed.rules.splitShare > 0 && typed.rules.splitSample > 0);
   assert(std::ranges::all_of(typed.words, [&](const TypedWords::Word& word) {
@@ -880,7 +1007,9 @@ const Spellings& TypoQuery::spellings(Context& context) const {
 bool TypoQuery::equalsSameKind(const Query& other) const {
   const auto& rhs = static_cast<const TypoQuery&>(other);
   return typed == rhs.typed && std::bit_cast<uint32_t>(tie) == std::bit_cast<uint32_t>(rhs.tie)
-      && requiredPlaces() == rhs.requiredPlaces() && getOmissions() == rhs.getOmissions();
+      && requiredPlaces() == rhs.requiredPlaces() && getOmissions() == rhs.getOmissions()
+      && (layout == rhs.layout || (layout && rhs.layout && *layout == *rhs.layout))
+      && (proximity == rhs.proximity || (proximity && rhs.proximity && *proximity == *rhs.proximity));
 }
 
 uint64_t TypoQuery::hashImpl() const {
@@ -889,7 +1018,56 @@ uint64_t TypoQuery::hashImpl() const {
   value = mixHash(value, getOmissions());
   for (const auto& field : typed.fields) value = mixHash(value, field.name);
   for (const auto& word : typed.words) value = mixHash(value, word.form);
+  if (proximity) {
+    auto hashFloat = [&](std::optional<float> f) {
+      value = mixHash(value, f ? std::bit_cast<uint32_t>(*f == 0.0f ? 0.0f : *f) : UINT32_MAX);
+    };
+    hashFloat(proximity->weight);
+    hashFloat(proximity->start);
+    hashFloat(proximity->whole);
+    for (const auto& field : proximity->fields) {
+      value = mixHash(value, field.off);
+      hashFloat(field.factor);
+      hashFloat(field.start);
+      hashFloat(field.whole);
+      value = mixHash(value, field.completions ? (*field.completions ? 2 : 1) : 0);
+    }
+  }
+  if (layout) {
+    value = mixHash(value, layout->runs.size());
+    for (const auto& run : layout->runs) {
+      value = mixHash(value, run.group);
+      value = mixHash(value, run.firstPlace);
+      value = mixHash(value, run.endPlace);
+      value = mixHash(value, run.end);
+    }
+    for (const auto& word : layout->words) {
+      value = mixHash(value, word.run);
+      value = mixHash(value, word.first);
+      value = mixHash(value, word.last);
+      value = mixHash(value, (uint8_t)word.origin);
+    }
+  }
   return value;
+}
+
+void TypoQuery::requireProximityPositions(IndexReader& reader, std::string_view name) {
+  if (!ProximityPlan::hasPositions(reader.field(name))) {
+    throw RequestError(std::format("Field '{}': proximity requires indexed positions in every contributing segment", name));
+  }
+}
+
+void TypoQuery::noteProximity(FieldResolver& resolver, IndexReader& reader, const TypedWords& words,
+                               const TypedProximity& options) {
+  for (size_t f = 0; f < words.fields.size(); ++f) {
+    auto name = words.fields[f].name;
+    std::shared_ptr<const IndexReader::FrequentWords> frequent;
+    auto field = ProximityPlan::field(reader, name, reader.field(name), options, f, frequent);
+    resolver.note(std::format("Words close together in '{}': weight {}, field factor {}, start share {}, "
+                              "whole share {}, completions {}",
+                              name, options.weight, field.factor, field.start, field.whole,
+                              field.factor > 0.0f && field.begun ? "on" : "off"));
+  }
 }
 
 void TypoQuery::validateLogicalImpl(PlanningContext&, float multiplier) const {
@@ -930,8 +1108,18 @@ FilterKeyScope TypoQuery::appendFilterKey(FilterKeyBuilder& out, const FilterKey
     out.appendInt32(word.group);
     out.appendInt32(word.first);
     out.appendInt32(word.places);
-    out.appendByte((uint8_t)word.kind | (word.unfinished ? 0x80 : 0));
+    out.appendByte((uint8_t)word.kind | (word.unfinished ? 0x80 : 0) | (word.noEdit ? 0x40 : 0));
     out.appendInt32(word.mark);
+  }
+  out.appendSize(typed.groupCorrections.size());
+  for (const auto& policy : typed.groupCorrections) {
+    out.appendBool(policy.off);
+    out.appendByte((uint8_t)policy.noEdits);
+    out.appendBool(policy.lengths.has_value());
+    if (policy.lengths) {
+      out.appendInt32(policy.lengths->first);
+      out.appendInt32(policy.lengths->second);
+    }
   }
   out.appendBool(typed.rules.lengths.has_value());
   if (typed.rules.lengths) {
@@ -942,7 +1130,7 @@ FilterKeyScope TypoQuery::appendFilterKey(FilterKeyBuilder& out, const FilterKey
   out.appendInt64(typed.rules.splitCount);
   out.appendInt64(typed.rules.splitShare);
   out.appendInt64(typed.rules.splitSample);
-  out.appendByte((uint8_t)typed.rules.loosest);
+  out.appendByte((uint8_t)typed.rules.loosest | ((uint8_t)typed.rules.noEdits << 2));
   out.appendBool(typed.rules.replaceMissing);
   if (std::ranges::any_of(typed.words, &TypedWords::Word::unfinished)) {
     out.appendBool(typed.rules.correctAbsentCaret);

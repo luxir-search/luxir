@@ -4,12 +4,14 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -66,11 +68,17 @@ public:
   };
   using Value = std::vector<Token>;  // positions ascend and may have gaps
 
+  struct Interval {
+    int32_t start = 0;
+    int32_t end = 0;  // exclusive
+  };
+
   struct Document {
     std::map<std::string, std::vector<Value>> fields = {};
     std::vector<double> popularity = {};
     bool deleted = false;  // counts in every statistic, matches nothing
     int32_t segment = 0;
+    std::map<std::string, std::vector<Interval>> intervals = {};
   };
 
   // What stands between a typed word and the next one. Nothing joins across a
@@ -84,6 +92,18 @@ public:
     bool needed = false;  // never missing
     bool unfinished = false;
     bool caret = false;   // needed only while the caret word is required
+    bool pipe = false;    // operand of an explicit pipe
+    bool runBreak = false;  // syntax break after this place
+    int32_t leading = 0;    // before the first token of a run
+    int32_t trailing = 0;   // after the last token of a run
+  };
+
+  struct SourceWord {
+    int32_t place = 0;
+    int32_t places = 1;
+    int32_t first = 0;
+    int32_t last = 0;
+    std::string form = {};  // empty uses the covered places written together
   };
 
   struct Field {
@@ -92,6 +112,11 @@ public:
     float closeness = 1.0f;  // b
     Bm25Params bm25 = {};
     bool value = false;
+    bool positions = true;
+    bool begun = true;
+    float start = 0.25f;
+    float whole = 0.25f;
+    std::vector<SourceWord> source = {};  // original analysis, empty = one token per place
   };
 
   struct Popularity {
@@ -99,12 +124,14 @@ public:
     double reference = 1.0;
   };
 
+  enum class Paths { TEXT_WINNERS, EXHAUSTIVE };
+
   struct Query {
     std::vector<Place> places = {};
     std::vector<Field> fields = {};
     std::vector<std::string> excluded = {};
     float tie = 0.0f;
-    float closeness = 0.0f;   // w, 0 is off; counts only if all words are required
+    float closeness = 0.0f;   // w, 0 is off
     int32_t minMatch = 0;     // places a document must cover, 0 for all
     int32_t omissions = 0;    // places it may lack, behind those that have all
     // Letters from which one and two edits are allowed. Unset: 5 and 9, and 4
@@ -115,6 +142,7 @@ public:
     std::optional<Popularity> popularity = {};
     bool correctAbsentCaret = false;
     bool omitCaretIfEmpty = false;
+    float boost = 1.0f;
   };
 
   // Choices that may still change.
@@ -182,28 +210,22 @@ public:
     float bonus = 0.0f;
     // With omissions:
     int32_t lacks = 0;     // places
-    bool guarded = false;  // has all of them in a reading that corrects nothing, which may not be the best one
+    bool guarded = false;  // has all of them in a reading that corrects nothing
+    std::array<uint8_t, 3> completePaths = {};  // per reading, saturated at two
   };
 
 private:
   std::vector<Document> documents;
   Query query;
   Rules rules;
+  std::vector<std::map<std::string, int64_t>> docFreq;
   std::vector<Similarity::FieldStats> stats;  // per searched field
   std::set<std::string> dictionary;           // the words of the searched fields
   std::vector<Unit> singles;                  // by place
   std::vector<std::optional<Unit>> joins;     // by first place
+  std::vector<std::vector<Unit>> wider;       // original analysis covering more than two places
   int64_t typedBeginnings = 0;
   bool omittedCaret = false;
-
-  // A part of an interpretation somewhere in a value.
-  struct Occurrence {
-    int32_t first = 0;
-    int32_t last = 0;
-    float price = 0.0f;    // the spelling's score at tf 1
-    bool literal = false;  // neither corrected nor a longer word than typed
-    bool longer = false;   // goes on after the typed letters, or their correction
-  };
 
   // Rounds a product on its own, so that no compiler fuses it with a sum.
   static float times(float a, float b) { return roundedClauseScore(a * b); }
@@ -216,10 +238,8 @@ private:
     return p.General_Category_Mn() || p.General_Category_Mc() || p.General_Category_Me();
   }
 
-public:
-  // Insertions, deletions, replacements and swaps of two neighbors, no part
-  // edited twice (optimal string alignment), over code points.
-  static int32_t distance(std::u32string_view a, std::u32string_view b) {
+  // Optimal string alignment against every prefix of b, including b itself.
+  static std::vector<int32_t> prefixDistances(std::u32string_view a, std::u32string_view b) {
     std::vector<std::vector<int32_t>> d(a.size() + 1, std::vector<int32_t>(b.size() + 1));
     for (size_t i = 0; i <= a.size(); i++) {
       for (size_t j = 0; j <= b.size(); j++) {
@@ -234,7 +254,14 @@ public:
         }
       }
     }
-    return d[a.size()][b.size()];
+    return std::move(d.back());
+  }
+
+public:
+  // Insertions, deletions, replacements and swaps of two neighbors, no part
+  // edited twice (optimal string alignment), over code points.
+  static int32_t distance(std::u32string_view a, std::u32string_view b) {
+    return prefixDistances(a, b).back();
   }
 
   static int32_t distance(std::string_view a, std::string_view b) {
@@ -246,13 +273,11 @@ public:
   static int32_t beginningDistance(std::string_view beginning, std::string_view word) {
     std::u32string a = codePoints(beginning);
     std::u32string b = codePoints(word);
-    int32_t best = INT32_MAX;
-    for (size_t n = 0; n <= b.size(); n++) {
-      std::u32string_view start = std::u32string_view(b).substr(0, n);
-      bool drops = start == std::u32string_view(a).substr(0, a.size() - 1);
-      best = std::min(best, drops ? 2 : distance(a, start));
+    auto edits = prefixDistances(a, b);
+    if (!a.empty() && std::u32string_view(b).starts_with(std::u32string_view(a).substr(0, a.size() - 1))) {
+      edits[a.size() - 1] = 2;
     }
-    return best;
+    return std::ranges::min(edits);
   }
 
 private:
@@ -303,14 +328,20 @@ private:
   // The document frequencies of a spelling, and its count for decisions: the
   // largest of them.
   void countDocuments(Spelling& s) const {
-    for (const Field& field : query.fields) {
+    for (size_t f = 0; f < query.fields.size(); f++) {
+      const auto& field = query.fields[f];
       if (field.value && (s.kind != Kind::TYPED || s.join)) {
         s.docFreq.push_back(0);
         continue;
       }
-      s.docFreq.push_back(std::ranges::count_if(documents, [&](const Document& doc) {
-        return isIn(doc, field, s);
-      }));
+      if (query.closeness > 0.0f && !s.beginning && s.kind != Kind::SPLIT) {
+        auto found = docFreq[f].find(s.word);
+        s.docFreq.push_back(found == docFreq[f].end() ? 0 : found->second);
+      } else {
+        s.docFreq.push_back(std::ranges::count_if(documents, [&](const Document& doc) {
+          return isIn(doc, field, s);
+        }));
+      }
     }
     s.count = std::ranges::max(s.docFreq);
     if (s.kind == Kind::TYPED && s.beginning) {
@@ -418,6 +449,9 @@ private:
       if (splitReading > query.loosest) return;
       Spelling s{.kind = Kind::SPLIT, .word = utf8(first), .second = utf8(second),
                  .beginning = begun, .once = begun, .from = splitReading};
+      if (!dictionary.contains(s.word)) return;
+      auto secondTerm = dictionary.lower_bound(s.second);
+      if (secondTerm == dictionary.end() || !matches(s, s.second, *secondTerm)) return;
       countDocuments(s);
       if (present > 0) mustBeProvable(s);
       if (s.count < std::max<int64_t>(present, 1)) return;
@@ -517,6 +551,7 @@ private:
     int32_t letters = (int32_t)codePoints(unit.word).size();
     int32_t always = editsFrom(letters, query.lengths.value_or(std::pair(5, 9)));
     int32_t ifCommon = query.lengths ? always : editsFrom(letters, {4, 7});
+    if (ifCommon == 0) return;
     std::vector<Spelling> found;
     for (const std::string& word : dictionary) {
       // A spelling has one distance: what is typed, or differs only by a mark,
@@ -555,6 +590,14 @@ private:
   void addCaretCorrections(Unit& unit) const {
     if (query.loosest != Reading::CORRECTED && (!query.correctAbsentCaret || typedBeginnings != 0)) return;
     const int32_t letters = (int32_t)codePoints(unit.word).size();
+    auto always = [&](bool beginning) {
+      int32_t n = letters - (beginning && !query.lengths ? 1 : 0);
+      return editsFrom(n, query.lengths.value_or(std::pair(5, 9)));
+    };
+    auto reach = [&](bool beginning) {
+      return query.lengths ? always(beginning) : editsFrom(letters - beginning, {4, 7});
+    };
+    if (reach(true) == 0 && (typedBeginnings != 0 || reach(false) == 0)) return;
     std::vector<Spelling> candidates;
     auto marks = typedBeginnings == 0 ? markedForms(unit) : std::set<std::string>();
     int32_t nearest = INT32_MAX;
@@ -562,15 +605,14 @@ private:
       if (word.starts_with(unit.word)) continue;
       for (bool beginning : {false, true}) {
         if (!beginning && (typedBeginnings != 0 || marks.contains(word))) continue;
-        int32_t n = letters - (beginning && !query.lengths ? 1 : 0);
+        int32_t allowed = std::min(nearest, reach(beginning));
+        if (allowed == 0) continue;
         int32_t edits = beginning ? beginningDistance(unit.word, word) : distance(unit.word, word);
-        int32_t always = editsFrom(n, query.lengths.value_or(std::pair(5, 9)));
-        int32_t reach = query.lengths ? always : editsFrom(n, {4, 7});
-        if (edits == 0 || edits > std::min(nearest, reach)) continue;
+        if (edits == 0 || edits > allowed) continue;
         Spelling s{.kind = Kind::CORRECTION, .word = word, .once = beginning, .edits = edits,
                    .from = Reading::CORRECTED};
         countDocuments(s);
-        if (s.count == 0 || (edits > always && s.count < rules.common * typedBeginnings)) continue;
+        if (s.count == 0 || (edits > always(beginning) && s.count < rules.common * typedBeginnings)) continue;
         nearest = edits;
         candidates.push_back(std::move(s));
       }
@@ -651,12 +693,58 @@ private:
     }
     for (Spelling& s : unit.spellings) {
       for (int32_t e = nearest; e < s.edits; e++) s.discount *= FURTHER_EDIT;
-      for (size_t f = 0; f < query.fields.size(); f++) {
-        s.scorers.push_back(Similarity(query.fields[f].bm25)
-            .getScorer(1.0f, stats[f], Similarity::TermStats{.docFreq = s.docFreq[f]}, !query.fields[f].value));
-      }
+      makeScorers(s);
     }
     return unit;
+  }
+
+  void makeScorers(Spelling& s) const {
+    for (size_t f = 0; f < query.fields.size(); f++) {
+      s.scorers.push_back(Similarity(query.fields[f].bm25)
+          .getScorer(1.0f, stats[f], Similarity::TermStats{.docFreq = s.docFreq[f]}, !query.fields[f].value));
+    }
+  }
+
+  // Another analyzer can produce an original token spanning several places.
+  // Its literal belongs to that field and shares the edge with any join over
+  // the same places. One edge can never count as two complete paths.
+  void addOriginals() {
+    wider.resize(singles.size());
+    for (size_t f = 0; f < query.fields.size(); f++) {
+      for (const auto& source : query.fields[f].source) {
+        size_t at = (size_t)source.place;
+        std::string form;
+        bool unfinished = false;
+        for (int32_t i = 0; i < source.places; i++) {
+          const auto& place = query.places[at + (size_t)i];
+          form += place.word;
+          unfinished |= place.unfinished;
+        }
+        Unit edge{.place = source.place, .places = source.places, .word = std::move(form), .unfinished = unfinished};
+        Unit* existing;
+        if (source.places == 1) existing = &singles[at];
+        else if (source.places == 2) {
+          if (!joins[at]) joins[at] = std::move(edge);
+          existing = &*joins[at];
+        } else {
+          auto found = std::ranges::find(wider[at], source.places, &Unit::places);
+          existing = found == wider[at].end() ? &wider[at].emplace_back(std::move(edge)) : &*found;
+        }
+        Spelling literal{.word = source.form.empty() ? existing->word : source.form, .beginning = unfinished,
+                         .once = unfinished};
+        if (std::ranges::any_of(existing->spellings, [&](const Spelling& s) {
+              return s.kind == Kind::TYPED && s.from == Reading::TYPED && s.beginning == literal.beginning
+                  && s.word == literal.word && s.docFreq[f] != 0;
+            })) continue;
+        countDocuments(literal);
+        if (literal.docFreq[f] == 0) continue;
+        for (size_t other = 0; other < literal.docFreq.size(); other++) {
+          if (other != f) literal.docFreq[other] = 0;
+        }
+        makeScorers(literal);
+        existing->spellings.push_back(std::move(literal));
+      }
+    }
   }
 
   static bool allowed(const Spelling& s, Reading reading) {
@@ -692,6 +780,7 @@ private:
     float sum = 0.0f;
     bool any = false;
     for (size_t f = 0; f < query.fields.size(); f++) {
+      if (!edgeInField(*part.unit, query.fields[f])) continue;
       float fieldBest = 0.0f;
       for (const Spelling& s : part.unit->spellings) {
         if (!allowed(s, reading) || s.docFreq[f] == 0) continue;
@@ -724,94 +813,193 @@ private:
     // As dis_max adds its queries.
     part.score = times(1.0f - query.tie, best) + times(query.tie, sum);
     const Spelling& s = *part.spellings[part.field];
-    part.changes = changes(s) + part.unit->places - 1;
+    bool movedBoundary = !originalForm(*part.unit, query.fields[part.field]).has_value();
+    part.changes = changes(s) + (movedBoundary ? part.unit->places - 1 : 0);
     return true;
   }
 
-  // The typed distance from the end of a part to the start of the next.
-  int32_t typedGap(const Part& a, const Part& b) const {
-    return query.places[(size_t)b.unit->place].position
-        - query.places[(size_t)(a.unit->place + a.unit->places - 1)].position;
+  static int32_t end(const Part& part) { return part.unit->place + part.unit->places; }
+
+  bool edgeInField(const Unit& unit, const Field& field) const {
+    if (field.source.empty()) return true;
+    return std::ranges::contains(field.source, unit.place, &SourceWord::place)
+        && std::ranges::any_of(field.source, [&](const SourceWord& word) {
+          return word.place + word.places == unit.place + unit.places;
+        });
   }
 
-  // How far an occurrence of the next part is from where typing puts it, or -1
-  // if both share a word.
-  static int32_t displacement(const Occurrence& a, const Occurrence& b, int32_t gap) {
-    if (b.first > a.last) return std::abs(b.first - a.last - gap);
-    if (b.last < a.first) return std::abs(a.first - b.last - gap);
-    return -1;
-  }
-
-  float link(const Occurrence& a, const Occurrence& b, int32_t gap) const {
-    int32_t c = displacement(a, b, gap);
-    if (c < 0 || c > 7) return 0.0f;
-    float share = c == 0 ? 1.0f : c == 1 ? 0.5f : c <= 3 ? 0.25f : 0.125f;
-    return share * ((a.price + b.price) / 2.0f);
-  }
-
-  using Slots = std::vector<std::vector<Occurrence>>;  // by part
-
-  // The best chain in one direction that goes on from occurrence a of part k. A
-  // half-typed word is not looked for backwards.
-  float bestChain(const std::vector<Part>& parts, const Slots& slots, size_t k, const Occurrence& a,
-                  bool backwards, float sum) const {
-    float best = sum;
-    if (k + 1 == parts.size()) return best;
-    for (const Occurrence& b : slots[k + 1]) {
-      if (backwards ? b.last >= a.first || b.longer : b.first <= a.last) continue;
-      float l = link(a, b, typedGap(parts[k], parts[k + 1]));
-      if (l > 0.0f) best = std::max(best, bestChain(parts, slots, k + 1, b, backwards, sum + l));
+  // A source word is literal only in the analysis that produced it.
+  std::optional<std::string_view> originalForm(const Unit& unit, const Field& field) const {
+    if (field.source.empty()) return unit.places == 1 ? std::optional<std::string_view>(unit.word) : std::nullopt;
+    for (const auto& word : field.source) {
+      if (word.place == unit.place && word.places == unit.places) {
+        return word.form.empty() ? std::string_view(unit.word) : std::string_view(word.form);
+      }
     }
-    return best;
+    return std::nullopt;
   }
 
-  // The best run of all parts, in order with nothing between, that goes on from
-  // occurrence a of part k.
-  float bestRun(const std::vector<Part>& parts, const Slots& slots, const Value& value, size_t k,
-                const Occurrence& a, bool starts, bool literal, float prices) const {
-    if (k + 1 == parts.size()) {
-      bool ends = a.last == value.back().position;
-      float share = parts.size() > 1 ? 1.0f : 0.0f;
-      if (starts) share += 0.25f;
-      if (starts && ends && literal) share += 0.25f;
-      return times(share, prices);
+  int32_t firstPosition(const Part& part, const Field& field) const {
+    for (const auto& word : field.source) {
+      if (word.place <= part.unit->place && part.unit->place < word.place + word.places) return word.first;
     }
+    return query.places[(size_t)part.unit->place].position;
+  }
+
+  int32_t lastPosition(const Part& part, const Field& field) const {
+    for (const auto& word : field.source) {
+      if (word.place < end(part) && end(part) <= word.place + word.places) return word.last;
+    }
+    return query.places[(size_t)end(part) - 1].position;
+  }
+
+  bool eligible(const Part& part) const {
+    for (int32_t p = part.unit->place; p < end(part); p++) {
+      const auto& place = query.places[(size_t)p];
+      if (place.pipe || (p + 1 < end(part) && (place.runBreak || place.next == Link::BARRIER))) return false;
+    }
+    return true;
+  }
+
+  bool continues(const Part& a, const Part& b) const {
+    const auto& last = query.places[(size_t)end(a) - 1];
+    return end(a) == b.unit->place && !last.runBreak && last.next != Link::BARRIER && eligible(b);
+  }
+
+  bool frequentLead(const Value& value, Interval interval, size_t f) const {
+    const int64_t n = stats[f].docsWithField;
+    return n > 1 && std::ranges::any_of(value, [&](const Token& token) {
+      return token.position == interval.start && (docFreq[f].at(token.text) - 1) * 50 > n - 1;
+    });
+  }
+
+public:
+  // A part of an interpretation somewhere in a value.
+  struct Occurrence {
+    int32_t first = 0;
+    int32_t last = 0;
+    float price = 0.0f;    // the spelling's score at tf 1
+    bool literal = false;  // neither corrected nor a longer word than typed
+    bool begun = false;    // longer or a corrected beginning
+  };
+
+  using Slots = std::vector<std::vector<Occurrence>>;
+
+  // The plain Cartesian product, including absent slots. Examine each chosen
+  // tuple for forward and backward chains and for a full exact run.
+  static float occurrenceProduct(const Slots& slots, const std::vector<int32_t>& gaps, Interval interval,
+                                 bool lead, int32_t leading, int32_t trailing, const Field& field) {
+    if (slots.empty()) return 0.0f;
+    // Force each rounding independently of the compiler's contraction policy.
+    auto round = [](float value) {
+      volatile float rounded = value;
+      return rounded;
+    };
+    std::vector<const Occurrence*> chosen;
     float best = 0.0f;
-    for (const Occurrence& b : slots[k + 1]) {
-      if (b.first <= a.last || displacement(a, b, typedGap(parts[k], parts[k + 1])) != 0) continue;
-      best = std::max(best, bestRun(parts, slots, value, k + 1, b, starts, literal && b.literal,
-                                    prices + b.price));
-    }
+    auto evaluate = [&] {
+      float forward = 0.0f;
+      float backward = 0.0f;
+      float exact = 0.0f;
+      bool inOrder = true;
+      bool literal = true;
+      for (size_t k = 0; k < chosen.size(); k++) {
+        const auto* b = chosen[k];
+        const auto* a = k == 0 ? nullptr : chosen[k - 1];
+        if (!b) {
+          inOrder = false;
+          forward = backward = 0.0f;
+          continue;
+        }
+        literal &= b->literal;
+        exact = round(exact + b->price);
+        if (k == 0) continue;
+        int64_t distance = !a ? 0
+            : a->last < b->first ? (int64_t)b->first - a->last
+            : b->last < a->first && !a->begun && !b->begun ? (int64_t)b->last - a->first : 0;
+        const int64_t gap = gaps[k - 1];
+        const int64_t miss = std::abs(std::abs(distance) - gap);
+        inOrder &= distance > 0 && distance <= 100 && distance == gap;
+        if (distance == 0 || std::abs(distance) > 100 || miss > 7) {
+          forward = backward = 0.0f;
+          continue;
+        }
+        float share = miss == 0 ? 1.0f : miss == 1 ? 0.5f : miss <= 3 ? 0.25f : 0.125f;
+        float amount = round(share * round(0.5f * round(a->price + b->price)));
+        forward = distance > 0 ? round(forward + amount) : 0.0f;
+        backward = distance < 0 ? round(backward + amount) : 0.0f;
+        best = std::max({best, forward, round(0.25f * backward)});
+      }
+      if (!inOrder) return;
+      const auto start = (int64_t)chosen.front()->first - leading;
+      const auto stop = (int64_t)chosen.back()->last + 1 + trailing;
+      bool aligned = start == interval.start || (lead && start == (int64_t)interval.start + 1);
+      float share = chosen.size() > 1 ? 1.0f : 0.0f;
+      if (aligned) {
+        share = round(share + field.start);
+        if (literal && stop == interval.end) share = round(share + field.whole);
+      }
+      best = std::max(best, round(share * exact));
+    };
+    auto enumerate = [&](this auto&& enumerate, size_t k) -> void {
+      if (k == slots.size()) return evaluate();
+      if (slots[k].empty()) {
+        chosen.push_back(nullptr);
+        enumerate(k + 1);
+        chosen.pop_back();
+      }
+      for (const auto& hit : slots[k]) {
+        chosen.push_back(&hit);
+        enumerate(k + 1);
+        chosen.pop_back();
+      }
+    };
+    enumerate(0);
     return best;
   }
 
-  float closeness(const Document& doc, Reading reading, const std::vector<Part>& parts) const {
+private:
+  float closeness(const Document& doc, Reading reading, std::span<const Part> parts) const {
     float best = 0.0f;
     for (size_t f = 0; f < query.fields.size(); f++) {
+      const auto& field = query.fields[f];
+      if (field.value || !field.positions || field.closeness == 0.0f) continue;
       float inField = 0.0f;
-      for (const Value& value : valuesOf(doc, query.fields[f])) {
-        Slots slots(parts.size());
-        for (size_t k = 0; k < parts.size(); k++) {
-          for (const Spelling& s : parts[k].unit->spellings) {
-            if (!allowed(s, reading) || s.docFreq[f] == 0) continue;
-            for (const Span& p : findIn(value, s)) {
-              bool corrected = s.kind == Kind::CORRECTION;
-              slots[k].push_back({p.first, p.last, price(doc, f, s, 1, false), p.whole && !corrected,
-                                  parts[k].unit->unfinished && (corrected || !p.whole)});
+      auto intervals = doc.intervals.find(field.name);
+      const auto& values = valuesOf(doc, field);
+      for (size_t v = 0; v < values.size(); v++) {
+        const auto& value = values[v];
+        if (value.empty()) continue;
+        Interval interval = intervals == doc.intervals.end() ? Interval{0, value.back().position + 1}
+                                                             : intervals->second.at(v);
+        bool lead = frequentLead(value, interval, f);
+        for (size_t i = 0; i < parts.size();) {
+          size_t j = i++;
+          if (!eligible(parts[j])) continue;
+          while (i < parts.size() && continues(parts[i - 1], parts[i])) i++;
+          Slots slots(i - j);
+          std::vector<int32_t> gaps;
+          for (size_t k = j; k < i; k++) {
+            if (k > j) gaps.push_back(firstPosition(parts[k], field) - lastPosition(parts[k - 1], field));
+            const auto& unit = *parts[k].unit;
+            if (!edgeInField(unit, field)) continue;
+            auto literalForm = originalForm(unit, field);
+            for (const Spelling& s : unit.spellings) {
+              if (!allowed(s, reading) || s.docFreq[f] == 0) continue;
+              for (const Span& p : findIn(value, s)) {
+                bool literal = p.whole && s.kind == Kind::TYPED && literalForm == s.word;
+                bool begun = (s.beginning && !p.whole) || (s.kind == Kind::CORRECTION && s.once);
+                if (begun && !field.begun) continue;
+                slots[k - j].push_back({p.first, p.last, price(doc, f, s, 1, false), literal, begun});
+              }
             }
           }
-        }
-        for (size_t k = 0; k < parts.size(); k++) {
-          for (const Occurrence& a : slots[k]) {
-            inField = std::max(inField, bestChain(parts, slots, k, a, false, 0.0f));
-            inField = std::max(inField, 0.25f * bestChain(parts, slots, k, a, true, 0.0f));
-            if (k > 0) continue;
-            bool starts = a.first == value.front().position;
-            inField = std::max(inField, bestRun(parts, slots, value, 0, a, starts, a.literal, a.price));
-          }
+          int32_t leading = query.places[(size_t)parts[j].unit->place].leading;
+          int32_t trailing = query.places[(size_t)end(parts[i - 1]) - 1].trailing;
+          inField = std::max(inField, occurrenceProduct(slots, gaps, interval, lead, leading, trailing, field));
         }
       }
-      best = std::max(best, times(query.fields[f].closeness, inField));
+      best = std::max(best, times(field.closeness, inField));
     }
     return times(query.closeness, best);
   }
@@ -858,28 +1046,134 @@ private:
       if (!scorePart(doc, reading, part)) return;
       text += part.score;
     }
-    float bonus = query.closeness > 0.0f ? closeness(doc, reading, parts) : 0.0f;
-    keepBest({.score = times(FACTORS[(size_t)reading], text + bonus), .parts = parts,
-              .text = text, .bonus = bonus, .guarded = query.omissions > 0 && reading != Reading::CORRECTED}, best);
+    keepBest({.score = times(times(query.boost, FACTORS[(size_t)reading]), text), .parts = parts,
+              .text = text, .guarded = query.omissions > 0 && reading != Reading::CORRECTED}, best);
+  }
+
+  std::optional<Part> bestPart(const Document& doc, const Unit& unit) const {
+    std::optional<Part> chosen;
+    for (Reading reading : READINGS) {
+      if (reading > query.loosest) break;
+      Part part{.unit = &unit};
+      if (!scorePart(doc, reading, part)) continue;
+      part.score = times(times(query.boost, FACTORS[(size_t)reading]), part.score);
+      if (!chosen || part.score > chosen->score) chosen = std::move(part);
+    }
+    return chosen;
   }
 
   // The best reading for each part, its factor on the part.
   void factorOnPlaces(const Document& doc, std::vector<Part> parts, int32_t lacks, std::optional<Match>& best) const {
     float text = 0.0f;
     for (Part& part : parts) {
-      std::optional<Part> chosen;
-      for (Reading reading : READINGS) {
-        if (reading > query.loosest) break;
-        if (!scorePart(doc, reading, part)) continue;
-        part.score = times(FACTORS[(size_t)reading], part.score);
-        if (!chosen || part.score > chosen->score) chosen = part;
-      }
+      auto chosen = bestPart(doc, *part.unit);
       if (!chosen) return;
-      part = *chosen;
+      part = std::move(*chosen);
       text += part.score;
     }
     if (query.omissions == 0) lacks = 0;
     keepBest({.score = times(LACKING[lacks], text), .parts = parts, .text = text, .lacks = lacks}, best);
+  }
+
+  struct TextPath {
+    std::vector<Part> parts = {};
+    float text = 0.0f;
+    const TextPath* prefix = nullptr;
+  };
+
+  static bool textWins(const TextPath& a, const TextPath& b) {
+    if (a.text != b.text) return a.text > b.text;
+    auto ties = [](const TextPath& path) {
+      int32_t changes = 0;
+      int32_t split = INT32_MAX;
+      std::vector<std::pair<std::string_view, std::string_view>> words;
+      std::vector<size_t> fields;
+      std::vector<int32_t> edges;
+      for (const Part& part : path.parts) {
+        const Spelling& s = *part.spellings[part.field];
+        changes += part.changes;
+        if (s.kind == Kind::SPLIT) split = std::min(split, part.unit->place);
+        words.emplace_back(s.word, s.second);
+        fields.push_back(part.field);
+        edges.push_back(part.unit->places);  // singles before joins at a place
+      }
+      return std::tuple(changes, split, words, fields, edges);
+    };
+    return ties(a) < ties(b);
+  }
+
+  bool literalPath(const Document& doc, const TextPath& path) const {
+    for (size_t f = 0; f < query.fields.size(); f++) {
+      const auto& field = query.fields[f];
+      if (field.value || !field.positions) continue;
+      if (std::ranges::all_of(path.parts, [&](const Part& p) {
+            auto original = originalForm(*p.unit, field);
+            return original && isIn(doc, field, Spelling{.word = std::string(*original)});
+          })) return true;
+    }
+    return false;
+  }
+
+  void scoreCompletePath(const Document& doc, const TextPath& path, Reading reading,
+                         std::optional<Match>& best) const {
+    float bonus = closeness(doc, reading, path.parts);
+    float factor = times(query.boost, FACTORS[(size_t)reading]);
+    float score = times(factor, roundedClauseScore(path.text + bonus));
+    if (!allRequired()) {
+      float mixed = 0.0f;
+      for (const Part& p : path.parts) {
+        auto part = bestPart(doc, *p.unit);
+        assert(part);  // This edge is already present in reading.
+        mixed = roundedClauseScore(mixed + part->score);
+      }
+      score = std::max(score, roundedClauseScore(mixed + times(factor, bonus)));
+    }
+    keepBest({.score = score, .parts = path.parts, .text = path.text, .bonus = bonus,
+              .guarded = allRequired() && query.omissions > 0 && reading != Reading::CORRECTED}, best);
+  }
+
+  // Enumerate edge paths even through a losing prefix. They are useful for
+  // measuring ambiguity and for the experimental exhaustive competitor. A
+  // losing prefix cannot contribute to the ordinary winner at a later boundary.
+  std::array<uint8_t, 3> scoreComplete(const Document& doc, Paths selection, bool safeguard,
+                                       std::optional<Match>& best) const {
+    std::array<uint8_t, 3> counts{};
+    for (Reading reading : READINGS) {
+      if (reading > query.loosest) break;
+      size_t n = query.places.size();
+      std::vector<std::vector<TextPath>> paths(n + 1);
+      std::vector<const TextPath*> winner(n + 1);
+      paths[0].emplace_back();
+      winner[0] = &paths[0].front();
+      for (size_t i = 0; i <= n; i++) {
+        for (const auto& path : paths[i]) {
+          if (i > 0 && path.prefix == winner[(size_t)path.parts.back().unit->place]
+              && (!winner[i] || textWins(path, *winner[i]))) winner[i] = &path;
+        }
+        if (i == n || paths[i].empty()) continue;
+        auto extend = [&](const Unit& unit) {
+          Part part{.unit = &unit};
+          if (!scorePart(doc, reading, part)) return;
+          for (const auto& path : paths[i]) {
+            auto& next = paths[i + (size_t)unit.places].emplace_back(
+                path.parts, roundedClauseScore(path.text + part.score), &path);
+            next.parts.push_back(part);
+          }
+        };
+        extend(singles[i]);
+        if (joins[i]) extend(*joins[i]);
+        for (const auto& edge : wider[i]) extend(edge);
+      }
+      counts[(size_t)reading] = (uint8_t)std::min<size_t>(paths[n].size(), 2);
+      if (!winner[n]) continue;
+      for (const auto& path : paths[n]) {
+        if (selection == Paths::EXHAUSTIVE || &path == winner[n]
+            || (safeguard && reading == Reading::TYPED && literalPath(doc, path))) {
+          scoreCompletePath(doc, path, reading, best);
+        }
+      }
+    }
+    return counts;
   }
 
   // Where the factors go depends on how many places have to be covered.
@@ -911,22 +1205,30 @@ private:
     };
     take(singles[place]);
     if (joins[place]) take(*joins[place]);
+    for (const auto& edge : wider[place]) take(edge);
   }
 
 public:
-  TypoOracle(std::vector<Document> documents, Query query) : TypoOracle(documents, query, Rules()) {}
+  TypoOracle(std::vector<Document> documents, Query query)
+      : TypoOracle(std::move(documents), std::move(query), Rules()) {}
 
   TypoOracle(std::vector<Document> documents, Query query, Rules rules)
       : documents(std::move(documents)), query(std::move(query)), rules(rules) {
     for (const Field& field : this->query.fields) {
+      auto& counts = docFreq.emplace_back();
       Similarity::FieldStats& s = stats.emplace_back();
       for (const Document& doc : this->documents) {
         s.maxDoc++;
         if (!valuesOf(doc, field).empty()) s.docsWithField++;
+        std::set<std::string_view> terms;
         for (const Value& value : valuesOf(doc, field)) {
           s.sumTotalTermFreq += (int64_t)value.size();
-          for (const Token& token : value) dictionary.insert(token.text);
+          for (const Token& token : value) {
+            dictionary.insert(token.text);
+            if (query.closeness > 0.0f) terms.insert(token.text);
+          }
         }
+        for (auto term : terms) counts[std::string(term)]++;
       }
     }
     size_t n = this->query.places.size();
@@ -957,6 +1259,7 @@ public:
       joins.push_back(neighbors ? std::optional(makeUnit((int32_t)i, 2)) : std::nullopt);
       if (neighbors && joins.back()->spellings.empty()) joins.back().reset();
     }
+    addOriginals();
     if (this->query.correctAbsentCaret && std::ranges::any_of(singles, [](const Unit& unit) {
           return unit.unfinished && unit.candidates > 0;
         })) this->query.loosest = Reading::CORRECTED;
@@ -988,7 +1291,7 @@ public:
     return (float)(1.0 + p.strength * std::log1p(value) / std::log1p(p.reference));
   }
 
-  std::optional<Match> match(int32_t doc) const {
+  std::optional<Match> match(int32_t doc, Paths selection = Paths::TEXT_WINNERS, bool safeguard = true) const {
     const Document& d = documents[(size_t)doc];
     if (d.deleted) return std::nullopt;
     for (const std::string& word : query.excluded) {
@@ -1002,24 +1305,29 @@ public:
     interpret(d, 0, omissible, 0, parts, best);
     for (int32_t lacks = 1; !best && lacks <= query.omissions; lacks++) interpret(d, 0, lacks, 0, parts, best);
     if (!best) return std::nullopt;
+    if (query.closeness > 0.0f && best->lacks == 0) {
+      if (allRequired()) best.reset();
+      auto paths = scoreComplete(d, selection, safeguard, best);
+      best->completePaths = paths;
+    }
     best->doc = doc;
     if (query.popularity) best->score = times(best->score, popularityFactor(*query.popularity, d.popularity));
     return best;
   }
 
   // In document order.
-  std::vector<Match> matches() const {
+  std::vector<Match> matches(Paths selection = Paths::TEXT_WINNERS, bool safeguard = true) const {
     std::vector<Match> out;
     for (size_t i = 0; i < documents.size(); i++) {
-      if (auto m = match((int32_t)i)) out.push_back(*m);
+      if (auto m = match((int32_t)i, selection, safeguard)) out.push_back(*m);
     }
     return out;
   }
 
   // In the order of the hits. By score, but no document that lacks a place comes
   // before the last guarded one.
-  std::vector<Match> ranked() const {
-    std::vector<Match> out = matches();
+  std::vector<Match> ranked(Paths selection = Paths::TEXT_WINNERS, bool safeguard = true) const {
+    std::vector<Match> out = matches(selection, safeguard);
     auto byScore = [](const Match& a, const Match& b) { return a.score > b.score || (a.score == b.score && a.doc < b.doc); };
     std::ranges::sort(out, byScore);
     std::ranges::stable_sort(out, {}, [](const Match& m) { return m.lacks > 0; });

@@ -218,12 +218,12 @@ TEST_F(TermHeadsCacheTest, followsRefresh) {
   EXPECT_TRUE(lookUp("body_w", 1, 0, 2));
   EXPECT_FALSE(lookUp("title_w", 1, 0, 2));
 
-  // They go when the field was not searched for an hour.
+  // An idle field keeps its tables until there is memory pressure.
   auto& snapshot = *readers().snapshot();
   readers().termHeads->published(snapshot);
   EXPECT_EQ(3u, this->tables());
   readers().termHeads->published(snapshot, TermHeadsField::Clock::now() + std::chrono::minutes(61));
-  EXPECT_EQ(0u, this->tables());
+  EXPECT_EQ(3u, this->tables());
 }
 
 // A search on a reader from before the last commit uses the tables there are. It

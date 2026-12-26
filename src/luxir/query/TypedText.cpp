@@ -4,6 +4,9 @@
 #include "luxir/query/TypedText.h"
 
 #include <algorithm>
+#include <format>
+#include <limits>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -12,9 +15,47 @@
 
 #include "luxir/analysis/Analyzer.h"
 #include "luxir/api/build.h"
+#include "luxir/query/TypedLayout.h"
 #include "luxir/schema/FieldType.h"
+#include "luxir/util/ApiError.h"
 
 namespace luxir {
+
+// How words are looked up as `typos` says, which is checked even if it is off.
+FieldTypoPolicy fieldTypoPolicy(const luxir::api::Typos& typos, std::string_view query) {
+  auto lengths = typos.lengths;
+  if (typos.off && !lengths.empty()) {
+    throw std::runtime_error(std::format("{} 'typos' takes 'off' or 'lengths', not both", query));
+  }
+  if (lengths.size() > 2) {
+    throw std::runtime_error(std::format(
+        "{} 'typos' takes one or two lengths, like [4,8]; got {}", query, lengths.size()));
+  }
+  for (int32_t length : lengths) {
+    if (length < 1) {
+      throw std::runtime_error(std::format("{} 'typos' lengths must be >= 1 (got {})", query, length));
+    }
+  }
+  if (lengths.size() == 2 && lengths[1] < lengths[0]) {
+    throw std::runtime_error(std::format(
+        "{} 'typos': the length for two edits must not be below the one for one edit (got [{},{}])",
+        query, lengths[0], lengths[1]));
+  }
+  FieldTypoPolicy policy{{.off = typos.off}, typos.no_edit_words};
+  auto& rules = policy.corrections;
+  if (typos.no_edits) {
+    using Mode = TypedWords::Rules::NoEdits;
+    if (*typos.no_edits == "digits") rules.noEdits = Mode::DIGITS;
+    else if (*typos.no_edits == "digit_words") rules.noEdits = Mode::DIGIT_WORDS;
+    else throw RequestError(std::format("{} 'typos.no_edits' takes 'digits' or 'digit_words'", query));
+  }
+  if (!lengths.empty()) {
+    rules.lengths.emplace(lengths[0], lengths.size() > 1 ? lengths[1] : std::numeric_limits<int32_t>::max());
+  }
+  if (typos.off) return {{.off = true}};
+  return policy;
+}
+
 namespace {
 
 class Reader {
@@ -46,10 +87,26 @@ class Reader {
     std::optional<Token> last = {};    // of the units before
   };
 
+  struct Geometry {
+    struct GroupState {
+      int32_t holes = 0;
+      int32_t origin = 0;  // group.position + holes when the run started
+      int32_t run = -1;
+      std::vector<TypedLayout::Word> tokens;
+      TypedLayout::Word last;
+    };
+    std::vector<GroupState> groups;
+    std::vector<TypedLayout::Run> runs;
+    std::vector<TypedLayout::Word> words;
+    bool newRun = true;
+  };
+
   std::pmr::memory_resource& arena;
   std::vector<Group> texts;
   std::vector<Group> values;
   std::vector<TypedWords::Field> fields;
+  std::vector<TypedWords::Corrections> groupCorrections;
+  std::vector<std::span<const std::string_view>> protection;
   std::vector<TypedWords::Place> places;
   std::vector<Word> words;
   int32_t caretPlace = -1;
@@ -109,21 +166,21 @@ class Reader {
   }
 
   // Two words written together, if that is one word for the group.
-  void join(Group& group, const Token& a, const Token& b) {
-    if (a.position + 1 != b.position || a.first + a.places != b.first) return;
-    if (places[(size_t)b.first - 1].next == Link::BARRIER) return;
+  bool join(Group& group, const Token& a, const Token& b) {
+    if (a.position + 1 != b.position || a.first + a.places != b.first) return false;
+    if (places[(size_t)b.first - 1].next == Link::BARRIER) return false;
     std::string together(a.typed);
     together += b.typed;
     TokenChain& chain = *group.chain;
     const luxir::Token& token = chain.getToken();
     chain.setValue(together);
     chain.reset();
-    if (!chain.tail->incrementToken()) return;
-    if (chain.sourceOffset(token.startOffset, false) != 0) return;
-    if (chain.sourceOffset(token.endOffset, true) != (int)together.size()) return;
-    if (token.text.size() > PackedTerm::MAX_LEN) return;
+    if (!chain.tail->incrementToken()) return false;
+    if (chain.sourceOffset(token.startOffset, false) != 0) return false;
+    if (chain.sourceOffset(token.endOffset, true) != (int)together.size()) return false;
+    if (token.text.size() > PackedTerm::MAX_LEN) return false;
     std::string_view form = keep(token.text);
-    if (chain.tail->incrementToken()) return;
+    if (chain.tail->incrementToken()) return false;
     // A stemmer can change the end of the whole, but where the second word begins
     // is known from what it does not change.
     std::string first(a.typed);
@@ -131,11 +188,13 @@ class Reader {
     bool seam = form.size() > first.size() && form.starts_with(first);
     words.push_back({.form = form, .group = group.id, .first = a.first, .places = a.places + b.places,
                      .kind = Kind::JOIN, .mark = seam ? (int32_t)first.size() : 0, .unfinished = b.unfinished});
+    return true;
   }
 
   // Places for the tokens of a unit, and the words over them. A barrier stands
   // before it.
-  TypedText::Result add(std::string_view text, bool barrier, size_t caret) {
+  template <bool Capture>
+  TypedText::Result add(std::string_view text, bool barrier, size_t caret, Geometry* geometry, bool literalOnly) {
     std::vector<int32_t> starts;
     for (const Group& group : texts) {
       for (const Token& token : group.tokens) starts.push_back(token.start);
@@ -153,6 +212,7 @@ class Reader {
     };
     int32_t atCaret = caret == 0 ? -1 : unit.first + placesBefore((int32_t)caret) - 1;
     std::vector<bool> asTyped(starts.size());  // a word of the text itself begins at the place
+    if constexpr (Capture) positionWords(*geometry);
     for (Group& group : texts) {
       const Token* before = nullptr;
       for (Token& token : group.tokens) {
@@ -171,6 +231,10 @@ class Reader {
         if (!token.form.empty()) {
           words.push_back({.form = token.form, .group = group.id, .first = token.first, .places = token.places,
                            .kind = token.kind, .unfinished = token.unfinished});
+          if constexpr (Capture) {
+            auto& state = geometry->groups[(size_t)(&group - texts.data())];
+            geometry->words.push_back(state.tokens[(size_t)(&token - group.tokens.data())]);
+          }
         }
         before = &token;
       }
@@ -181,7 +245,17 @@ class Reader {
     }
     for (Group& group : texts) {
       for (const Token& token : group.tokens) {
-        if (group.last && group.last->kind == Kind::TYPED && token.kind == Kind::TYPED) join(group, *group.last, token);
+        bool joined = !literalOnly && group.last && group.last->kind == Kind::TYPED && token.kind == Kind::TYPED
+            && join(group, *group.last, token);
+        if constexpr (Capture) {
+          auto& state = geometry->groups[(size_t)(&group - texts.data())];
+          const auto& current = state.tokens[(size_t)(&token - group.tokens.data())];
+          if (joined) {
+            if (current.run < 0 || state.last.run != current.run) geometry->words.emplace_back();
+            else geometry->words.push_back({current.run, state.last.first, current.last, TypedLayout::Origin::JOIN});
+          }
+          state.last = current;
+        }
         group.last = token;
       }
     }
@@ -195,19 +269,21 @@ class Reader {
       if (unfinished) caretPlace = atCaret;
       words.push_back({.form = keep(*term), .group = group.id, .first = unit.first, .places = unit.places,
                        .kind = Kind::VALUE, .unfinished = unfinished});
+      if constexpr (Capture) geometry->words.emplace_back();
     }
     return unit;
   }
 
 public:
   Reader(std::span<const ResolvedWeightedField> searched, const Analyzer* named, FieldResolver& resolver,
-         std::pmr::memory_resource& arena, bool hasCaret) : arena(arena) {
+         std::pmr::memory_resource& arena, bool hasCaret, const FieldTypoPolicy* defaults) : arena(arena) {
     auto isText = [](const FieldType& type) { return type.type() == FieldType::TEXT; };
     auto grouped = groupFields(searched, [&](const FieldType& a, const FieldType& b) {
       if (a.type() != b.type() || a.longTerms != b.longTerms) return false;
       if (isText(a)) return named || ((const TextFieldType&)a).analyzesLike((const TextFieldType&)b);
       return a.type() != FieldType::STRING || ((const StrFieldType&)a).normalizesLike((const StrFieldType&)b);
     }, hasCaret);
+    if (defaults) grouped = groupByPolicy(searched, grouped, *defaults, named, resolver);
     for (size_t f = 0; f < searched.size(); f++) {
       fields.push_back({keep(searched[f].target->physicalName), searched[f].weight, grouped.group[f]});
     }
@@ -220,11 +296,13 @@ public:
     }
   }
 
-  TypedText read(std::span<const TypedText::Unit> units) {
+  template <bool Capture>
+  TypedText read(std::span<const TypedText::Unit> units, std::span<const TypedText::Source> source,
+                 std::span<const std::string_view> noEditWords, bool literalOnly) {
     // Another reading of the whole text by every group, over the same places.
     std::vector<std::string_view> others;
-    for (const auto& unit : units) others.push_back(hyphened(unit.text));
-    bool points = !std::ranges::equal(units, others, {}, &TypedText::Unit::text);
+    if (!literalOnly) for (const auto& unit : units) others.push_back(hyphened(unit.text));
+    bool points = !literalOnly && !std::ranges::equal(units, others, {}, &TypedText::Unit::text);
     if (points) {
       for (size_t g = 0, n = texts.size(); g < n; g++) {
         texts.push_back(texts[g]);
@@ -232,13 +310,30 @@ public:
       }
     }
 
+    std::optional<Geometry> geometry;
+    size_t nextSource = 0;
+    const size_t primary = points ? texts.size() / 2 : texts.size();
+    if constexpr (Capture) geometry.emplace().groups.resize(texts.size());
+
     std::vector<TypedText::Result> results(units.size());
     bool barrier = false;
     for (size_t i = 0; i < units.size(); i++) {
+      if constexpr (Capture) {
+        while (nextSource < source.size() && source[nextSource].unit < 0) {
+          silent(source[nextSource++], *geometry, primary);
+        }
+        assert(nextSource < source.size() && source[nextSource].unit == (int32_t)i);
+        beginSource(source[nextSource], *geometry, primary);
+      }
       bool apart = !std::ranges::all_of(texts, [&](Group& group) {
         return analyze(group, group.hyphens ? others[i] : units[i].text, units[i].caret);
       });
-      results[i] = apart ? TypedText::Result{.apart = true} : add(units[i].text, barrier, units[i].caret);
+      results[i] = apart ? TypedText::Result{.apart = true}
+          : add<Capture>(units[i].text, barrier, units[i].caret, Capture ? &*geometry : nullptr, literalOnly);
+      if constexpr (Capture) {
+        bool pipe = source[nextSource++].pipe;
+        endSource(*geometry, primary, apart || pipe);
+      }
       if (units[i].needed) {
         for (int32_t p = 0; p < results[i].places; p++) places[(size_t)(results[i].first + p)].needed = true;
       }
@@ -246,22 +341,198 @@ public:
       if (results[i].places > 0) barrier = false;
       barrier = barrier || apart || units[i].barrier;
     }
-    if (points) {
+    auto what = [](const Word& word) { return std::tuple(word.group, word.first, word.places, word.kind); };
+    const TypedLayout* layout = nullptr;
+    if constexpr (Capture) {
+      while (nextSource < source.size()) silent(source[nextSource++], *geometry, primary);
+      assert(words.size() == geometry->words.size());
+      if (points) {
+        std::vector<size_t> order(words.size());
+        std::iota(order.begin(), order.end(), size_t{0});
+        std::ranges::stable_sort(order, {}, [&](size_t i) { return what(words[i]); });
+        std::vector<Word> sorted;
+        std::vector<TypedLayout::Word> recorded;
+        for (size_t i : order) {
+          if (!sorted.empty() && what(sorted.back()) == what(words[i])) continue;
+          sorted.push_back(words[i]);
+          recorded.push_back(geometry->words[i]);
+        }
+        words = std::move(sorted);
+        geometry->words = std::move(recorded);
+      }
+      auto* out = api::build::allocMessage<TypedLayout>(arena);
+      *out = {keep(geometry->runs), keep(geometry->words)};
+      layout = out;
+    } else if (points) {
       // What both readings have is as it was typed, which was added first.
-      auto what = [](const Word& word) { return std::tuple(word.group, word.first, word.places, word.kind); };
       std::ranges::stable_sort(words, {}, what);
       words.erase(std::ranges::unique(words, {}, what).begin(), words.end());
     }
-    return {{.places = keep(places), .fields = keep(fields), .words = keep(words)}, keep(results), caretPlace};
+    auto originals = std::span(texts).first(primary);
+    if (!protection.empty() || !noEditWords.empty()) {
+      for (const auto& group : originals) {
+        auto forms = protection.empty() ? analyzedProtection(*group.chain, group.longTerms, noEditWords)
+                                        : protection[(size_t)group.id];
+        if (forms.empty()) continue;
+        for (auto& word : words) {
+          if (word.group == group.id && word.kind == Kind::TYPED) {
+            word.noEdit = std::ranges::binary_search(forms, word.form);
+          }
+        }
+      }
+    }
+    return {{.places = keep(places), .fields = keep(fields), .words = keep(words),
+             .groupCorrections = keep(groupCorrections)}, keep(results), layout, caretPlace};
+  }
+
+private:
+  std::span<const std::string_view> analyzedProtection(TokenChain& chain, TermPolicy policy,
+                                                        std::span<const std::string_view> entries) {
+    const auto& token = chain.getToken();
+    std::vector<std::string_view> forms;
+    PackedTerm::TermBuffer scratch;
+    for (auto entry : entries) {
+      chain.setValue(entry);
+      chain.reset();
+      while (chain.tail->incrementToken()) {
+        if (auto term = PackedTerm::fitTerm(policy, token.text, scratch)) forms.push_back(keep(*term));
+      }
+      chain.end();
+    }
+    std::ranges::sort(forms);
+    forms.erase(std::ranges::unique(forms).begin(), forms.end());
+    return keep(forms);
+  }
+
+  FieldGroups groupByPolicy(std::span<const ResolvedWeightedField> fields, const FieldGroups& analysis,
+                            FieldTypoPolicy defaults, const Analyzer* named, FieldResolver& resolver) {
+    FieldGroups grouped;
+    std::vector<FieldTypoPolicy> raw;
+    std::vector<std::span<const std::string_view>> analyzed;
+    for (size_t f = 0; f < fields.size(); ++f) {
+      const auto& field = fields[f];
+      bool text = field.type().type() == FieldType::TEXT;
+      auto policy = text && field.typos ? fieldTypoPolicy(*field.typos, "field") : defaults;
+      if (policy.corrections.off || !text) policy.noEditWords = {};
+      std::span<const std::string_view> forms;
+      if (!policy.noEditWords.empty()) {
+        size_t same = 0;
+        while (same < f && (analysis.group[same] != analysis.group[f]
+                            || !std::ranges::equal(raw[same].noEditWords, policy.noEditWords))) ++same;
+        forms = same < f ? analyzed[same]
+            : analyzedProtection(resolver.textChain(*field.target, named), field.type().longTerms, policy.noEditWords);
+      }
+      auto match = std::ranges::find_if(grouped.first, [&](size_t rep) {
+        return analysis.group[rep] == analysis.group[f] && raw[rep].corrections == policy.corrections
+            && std::ranges::equal(analyzed[rep], forms);
+      });
+      grouped.group.push_back((int32_t)(match - grouped.first.begin()));
+      if (match == grouped.first.end()) {
+        grouped.first.push_back(f);
+        groupCorrections.push_back(policy.corrections);
+        protection.push_back(forms);
+      }
+      raw.push_back(policy);
+      analyzed.push_back(forms);
+    }
+    // A list override can leave the correction rules identical and change only
+    // the protected words (recorded on the analyzed words themselves).
+    if (!defaults.corrections.off && std::ranges::all_of(groupCorrections, [&](const auto& policy) {
+          return policy == defaults.corrections;
+        })) groupCorrections.clear();
+    return grouped;
+  }
+
+  void positionWords(Geometry& layout) {
+    size_t primary = texts.size();
+    for (size_t i = 0; i < texts.size(); i++) {
+      const Group& group = texts[i];
+      auto& state = layout.groups[i];
+      auto& out = state.tokens;
+      out.clear();
+      if (!group.hyphens) {
+        for (const Token& token : group.tokens) {
+          int32_t position = token.position + state.holes - state.origin - 1;
+          out.push_back(state.run < 0 ? TypedLayout::Word{}
+                    : TypedLayout::Word{state.run, position, position, TypedLayout::Origin::ORIGINAL});
+        }
+        continue;
+      }
+      if (primary == texts.size()) primary = i;
+      const auto& original = texts[i - primary].tokens;
+      const auto& positions = layout.groups[i - primary].tokens;
+      // A point reading changes the spelling of a source word, not where that
+      // word was typed. Project its pieces back to the original token ranges.
+      size_t first = 0;
+      for (const Token& piece : group.tokens) {
+        TypedLayout::Word span;
+        while (first < original.size() && original[first].end <= piece.start) ++first;
+        for (size_t w = first; w < original.size() && original[w].start < piece.end; w++) {
+          if (positions[w].run < 0) continue;
+          if (span.run < 0) span = positions[w];
+          span.last = positions[w].last;
+          span.origin = TypedLayout::Origin::MARK;
+        }
+        out.push_back(span);
+      }
+    }
+  }
+
+  void beginSource(const TypedText::Source& source, Geometry& layout, size_t primary) {
+    if (source.pipe) {
+      for (auto& group : layout.groups) group.run = -1;
+      layout.newRun = true;
+      return;
+    }
+    if (!layout.newRun && !source.breakBefore) return;
+    layout.newRun = false;
+    for (size_t i = 0; i < texts.size(); i++) {
+      auto& state = layout.groups[i];
+      state.origin = texts[i].position + state.holes;
+      if (i >= primary) state.run = layout.groups[i - primary].run;
+      else {
+        state.run = (int32_t)layout.runs.size();
+        layout.runs.push_back({texts[i].id, (int32_t)places.size(), (int32_t)places.size(), 0});
+      }
+    }
+  }
+
+  void endSource(Geometry& layout, size_t primary, bool broken) {
+    layout.newRun |= broken;
+    if (broken) return;
+    for (size_t i = 0; i < primary; i++) {
+      const auto& state = layout.groups[i];
+      auto& run = layout.runs[(size_t)state.run];
+      run.endPlace = (int32_t)places.size();
+      run.end = texts[i].position + state.holes - state.origin;
+    }
+  }
+
+  void silent(const TypedText::Source& source, Geometry& layout, size_t primary) {
+    beginSource(source, layout, primary);
+    if (!source.pipe) {
+      for (size_t i = 0; i < primary; i++) {
+        TokenChain& chain = *texts[i].chain;
+        chain.setValue(source.text);
+        chain.reset();
+        while (chain.tail->incrementToken()) layout.groups[i].holes += chain.getToken().positionIncrement;
+        layout.groups[i].holes += chain.end();
+      }
+    }
+    endSource(layout, primary, source.pipe);
   }
 };
 
 } // namespace
 
 TypedText readTypedText(std::span<const TypedText::Unit> units, std::span<const ResolvedWeightedField> fields,
-                        const Analyzer* named, FieldResolver& resolver, std::pmr::memory_resource& arena) {
-  return Reader(fields, named, resolver, arena,
-                std::ranges::any_of(units, [](const TypedText::Unit& unit) { return unit.caret != 0; })).read(units);
+                        const Analyzer* named, FieldResolver& resolver, std::pmr::memory_resource& arena,
+                        std::span<const TypedText::Source> source, std::span<const std::string_view> noEditWords,
+                        bool literalOnly, const FieldTypoPolicy* fieldDefaults) {
+  Reader reader(fields, named, resolver, arena,
+                std::ranges::any_of(units, [](const TypedText::Unit& unit) { return unit.caret != 0; }), fieldDefaults);
+  if (!source.empty()) return reader.read<true>(units, source, noEditWords, literalOnly);
+  return reader.read<false>(units, {}, noEditWords, literalOnly);
 }
 
 } // namespace luxir

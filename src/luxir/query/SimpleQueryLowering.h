@@ -12,9 +12,13 @@
 #include "luxir/query/FieldResolver.h"
 #include "luxir/query/SimpleQueryInput.h"
 #include "luxir/query/Spellings.h"
+#include "luxir/query/TypedProximity.h"
+#include "luxir/query/TypedText.h"
 #include "luxir/schema/ValCoerce.h"
 
 namespace luxir {
+
+struct TypedLayout;
 
 struct SimpleQueryOptions {
   // The query of the request, as errors call it.
@@ -22,7 +26,7 @@ struct SimpleQueryOptions {
   // The fields unfielded (bare) clauses expand over; must be non-empty and
   // every name must resolve to a queryable field.  Scores of a field are
   // multiplied by its weight.
-  std::span<const api::WeightedField> fields;
+  std::span<const api::SimpleField> fields;
   std::span<const api::InstantField> instantFields;
   std::optional<size_t> caret;  // byte offset, for a search box with completion on
   // Arm selection by FieldType.  The schema snapshot is immutable for the
@@ -57,10 +61,16 @@ struct SimpleQueryOptions {
   // How plain words are looked up together (see TypedText).  Unset = each on its
   // own, as it is typed.
   std::optional<TypedWords::Rules> words;
+  std::span<const std::string_view> noEditWords;
+  std::optional<FieldTypoPolicy> fieldTypos;
   // A clause scores best + tie * (sum - best) over its fields.
   float tie = 1.0f;
   // See SimpleQuerySyntax.
   bool searchBox = false;
+  std::optional<TypedProximity> proximity;
+  IndexReader* reader = nullptr;
+  bool literalOnly = false;
+  bool captureLayout = false;  // internal scoring geometry, also available in resolved explain
 
   explicit SimpleQueryOptions(const CoerceContext& coerceContext)
     : coerceContext(coerceContext) {}
@@ -113,6 +123,8 @@ struct SimpleQueryWords {
   TypedWords typed;
   int32_t min_match = 0;       // places, 0 for all of them
   float tie = 1.0f;
+  const TypedLayout* layout = nullptr;
+  const TypedProximity* proximity = nullptr;
   bool may_lack = false;       // a request that relaxes can find documents without some, but not the needed ones
 };
 

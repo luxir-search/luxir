@@ -39,6 +39,7 @@
 #include "luxir/query/TermQuery.h"
 #include "luxir/query/TermRangeQuery.h"
 #include "luxir/search/TermHeadsCache.h"
+#include "luxir/search/WordRows.h"
 
 namespace luxir {
 
@@ -53,6 +54,12 @@ TermHeadsSearch& Query::PlanningContext::termHeads() {
   auto& similarTerms = requestTermHeads ? *requestTermHeads : ownTermHeads;
   if (!similarTerms) similarTerms = std::make_shared<TermHeadsSearch>();
   return *similarTerms;
+}
+
+WordRowsSearch& Query::PlanningContext::wordRows() {
+  auto& rows = requestWordRows ? *requestWordRows : ownWordRows;
+  if (!rows) rows = std::make_shared<WordRowsSearch>();
+  return *rows;
 }
 
 AllQuery::Weight* AllQuery::createWeight(Context& context, int32_t flags,

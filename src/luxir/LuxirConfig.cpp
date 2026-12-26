@@ -582,6 +582,12 @@ void LuxirConfig::addOptions(CLI::App& app) {
       ->transform(CLI::AsSizeValue(false))
       ->check(CLI::NonNegativeNumber)
       ->default_str("a sixteenth of --max-ram-mb");
+  app.add_option("--search.word-rows-max-bytes",
+                 search.word_rows_max_bytes,
+                 "Node-wide memory for positional word rows and their builds (0 = none are built)")
+      ->transform(CLI::AsSizeValue(false))
+      ->check(CLI::NonNegativeNumber)
+      ->default_str("a sixteenth of --max-ram-mb, or 256MiB");
   app.add_option("--search.multiterm-max-expansions",
                  search.multiterm_max_expansions,
                  "Operator opt-in term cap per segment for prefix/wildcard/regex/range; "
@@ -659,6 +665,10 @@ void LuxirConfig::resolveRamBudgets() {
     // They take one to ten bytes for each distinct term, so this is seldom
     // reached, and then the tables that are used least have to go.
     search.fuzzy_tables_max_bytes = max_ram_mb > 0 ? max_ram_mb * 1024 * 1024 / 16 : INT64_MAX;
+  }
+
+  if (search.word_rows_max_bytes < 0) {
+    search.word_rows_max_bytes = max_ram_mb > 0 ? max_ram_mb * 1024 * 1024 / 16 : 256LL << 20;
   }
 
   if (index.max_inverter_ram_mb < 0) {

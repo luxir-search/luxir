@@ -11,6 +11,7 @@
 // and a small share of the matches read: a query that nothing can be passed over
 // for loses only that share. Without a look windows are taken to have the most that
 // there is in the segment.
+template<class Pricing>
 class Outlook {
   // From afar windows are as wide as those that are read. From close up they are as
   // narrow as a block of a word that is in every other document.
@@ -34,7 +35,7 @@ class Outlook {
     double saved = 0;
   };
 
-  Prices& prices;
+  Pricing& prices;
   int32_t maxDoc;
   bool singlePlace;
   size_t many = FIRST;
@@ -80,7 +81,7 @@ class Outlook {
     int64_t mostBlocks = (int64_t)expect(maxDoc);
     looked = affords(far, lanes, expect(windows.end - doc), windows.end - doc, mostBlocks, prices.normMasks(false));
     if (!looked) return;
-    prices.look(windows, Outline::FAR, lanes, mostBlocks, byLimit(wide));
+    prices.look(windows, Outline::FAR, lanes, mostBlocks, byLimit(wide), nullptr, floor);
     for (size_t w = 0; w < windows.count(); w++) {
       if (prices.lanesFrom(limitsOf(wide, w), floor) == 0) far.saved += expect(1 << WIDE);
     }
@@ -108,7 +109,7 @@ public:
     }
   };
 
-  Outlook(Prices& prices, int32_t maxDoc, bool singlePlace)
+  Outlook(Pricing& prices, int32_t maxDoc, bool singlePlace)
       : prices(prices), maxDoc(maxDoc), singlePlace(singlePlace) {}
 
   // How many matches so many documents have, going by those that were read.
@@ -158,7 +159,7 @@ public:
     // each extra part also makes work for their term and phrase bounds.
     window.shift = candidates && singlePlace ? WORD : NARROW;
     Windows parts = {.base = window.start >> window.shift << window.shift, .end = window.end, .shift = window.shift};
-    prices.look(parts, Outline::CLOSE, lanes, mostBlocks, byLimit(narrow), candidates);
+    prices.look(parts, Outline::CLOSE, lanes, mostBlocks, byLimit(narrow), candidates, floor);
     window.limits.fill(NO_MATCH);
     for (size_t p = 0; p < parts.count(); p++) {
       Limits limits = limitsOf(narrow, p);

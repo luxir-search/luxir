@@ -22,6 +22,102 @@ struct Paths {
   bool needs() const { return std::ranges::any_of(typed, [](const auto& place) { return place.needed; }); }
 };
 
+// A term can pay for several places, and one edge can cover a run of
+// places. Group either sort of overlap before counting distinct tokens.
+// Connected components deliberately overestimate what one token can cover.
+class MatchLengths {
+  struct Word {
+    std::string_view bytes;
+    size_t edge;
+    bool prefix;
+  };
+  std::vector<Word> words;
+  std::vector<std::pair<int32_t, int32_t>> ranges;
+  std::vector<int32_t> groups;
+  std::vector<int32_t> sizes;
+  int32_t required = 0;
+  bool joined = false;
+
+  int32_t root(int32_t place) {
+    while (groups[(size_t)place] >= 0) {
+      int32_t parent = groups[(size_t)place];
+      if (groups[(size_t)parent] >= 0) groups[(size_t)place] = groups[(size_t)parent];
+      place = parent;
+    }
+    return place;
+  }
+
+  void connect(int32_t a, int32_t b) {
+    a = root(a);
+    b = root(b);
+    if (a == b) return;
+    if (groups[(size_t)a] > groups[(size_t)b]) std::swap(a, b);
+    groups[(size_t)a] += groups[(size_t)b];
+    groups[(size_t)b] = a;
+  }
+
+public:
+  void enable(const Paths& paths) {
+    required = (int32_t)(paths.required - paths.omissions);
+    groups.resize(paths.places());
+    sizes.reserve(paths.places());
+  }
+
+  bool enabled() const { return required > 1; }
+  bool joins() const { return joined; }
+
+  void add(const Spelling& spelling, const Spellings::Edge& edge, size_t field) {
+    size_t e = ranges.size();
+    if (spelling.kind == Spelling::Kind::COMPLETION && spelling.caretCorrection) {
+      for (auto term : static_cast<const TermInSetQuery&>(*spelling.prefixes[field]).getTerms()) {
+        words.push_back({term, e, false});
+      }
+    } else {
+      words.push_back({spelling.term, e, spelling.kind == Spelling::Kind::COMPLETION});
+      if (!spelling.second.empty()) words.push_back({spelling.second, e, !spelling.begun.empty()});
+    }
+    joined |= edge.places > 1;
+  }
+
+  void end(const Spellings::Edge& edge) { ranges.emplace_back(edge.first, edge.end()); }
+
+  void order() {
+    std::ranges::sort(words, {}, [](const Word& word) { return std::pair(word.bytes, !word.prefix); });
+  }
+
+  uint8_t bound(size_t forced) {
+    auto eligible = [&](size_t e) {
+      return !joined || e == forced || ranges[e].second <= ranges[forced].first
+          || ranges[e].first >= ranges[forced].second;
+    };
+    std::ranges::fill(groups, -1);
+    for (size_t e = 0; e < ranges.size(); ++e) {
+      if (!eligible(e)) continue;
+      auto [first, end] = ranges[e];
+      for (int32_t p = first + 1; p < end; ++p) connect(first, p);
+    }
+    const Word* cover = nullptr;
+    for (const auto& word : words) {
+      if (!eligible(word.edge)) continue;
+      if (cover && (cover->prefix ? word.bytes.starts_with(cover->bytes) : word.bytes == cover->bytes)) {
+        connect(ranges[cover->edge].first, ranges[word.edge].first);
+      } else {
+        cover = &word;
+      }
+    }
+    sizes.clear();
+    for (int32_t size : groups) if (size < 0) sizes.push_back(-size);
+    std::ranges::sort(sizes, std::greater<>());
+    int32_t covered = 0, tokens = 0;
+    for (int32_t size : sizes) {
+      covered += size;
+      ++tokens;
+      if (covered >= required) break;
+    }
+    return tokens > 1 ? SmallFloat::intToByte4(tokens) : 0;
+  }
+};
+
 // The paths to a place by how many places they leave out or, if it is just asked
 // whether that is few enough and there are fewer states then, by how many they cover.
 struct PathStates {

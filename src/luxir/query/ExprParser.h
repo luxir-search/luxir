@@ -1316,6 +1316,7 @@ private:
     } else if constexpr (std::is_same_v<T, std::span<const std::string_view>>) {
       member = parseStringList(argName);
     } else if constexpr (std::is_same_v<T, std::span<const api::WeightedField>> ||
+                         std::is_same_v<T, std::span<const api::SimpleField>> ||
                          std::is_same_v<T, std::span<const api::InstantField>>) {
       member = parseWeightedFieldList<typename T::value_type>(argName);
     } else if constexpr (std::is_same_v<T, std::span<const api::Popularity>>) {
@@ -1328,7 +1329,8 @@ private:
       member = parseQualifierNames(argName);
     } else if constexpr (std::is_same_v<T, api::Typos>) {
       member = parseTypos(fn, argName, stops);
-    } else if constexpr (std::is_same_v<T, api::Relax> || std::is_same_v<T, api::InstantPrefix>) {
+    } else if constexpr (std::is_same_v<T, api::Relax> || std::is_same_v<T, api::InstantPrefix> ||
+                         std::is_same_v<T, api::Proximity> || std::is_same_v<T, api::FieldProximity>) {
       cur.skipWs();
       if (cur.peek() == '{') parseObject(fn, argName, member);
       else member.off = !parseBoolValue(argName, stops);

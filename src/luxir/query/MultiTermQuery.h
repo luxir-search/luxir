@@ -326,7 +326,11 @@ public:
         #endif
         auto started = FineClock::now();
         auto words = gatheredWords();
-        for (const auto& state : states) DocsOnlyEnum(state).intoBitSet(words, 0, maxDoc);
+        ReadRequestPoll check;
+        for (const auto& state : states) {
+          check();
+          gatherUnionPostings(state, words, maxDoc);
+        }
         complete = true;
         nanos += elapsedNanos(started);
       }
@@ -801,8 +805,10 @@ public:
       std::span<uint64_t> bits;
       bool keep = true;
       int64_t statePostings = 0;
+      ReadRequestPoll check;
       auto gather = [&](const TermsEnum::PostingsState& state) {
-        DocsOnlyEnum(state).intoBitSet(bits, 0, segment.maxDoc());
+        check();
+        gatherUnionPostings(state, bits, segment.maxDoc());
       };
       auto place = [&](const TermsEnum::PostingsState& state) {
         if (keep && state.docFreq >= Postings::DOCS_BLOCK_SIZE) {
@@ -854,6 +860,7 @@ public:
             return true;
           };
           auto account = [&](size_t terms, int64_t postings) {
+            check();
             termCount += terms;
             sumDocFreq += postings;
             if (termCount > (size_t)expansionCap) [[unlikely]] {

@@ -66,6 +66,7 @@ struct TypedWords {
     Kind kind = Kind::TYPED;
     int32_t mark = 0;       // JOIN: bytes of the form before a mark between the two, 0 for no mark
     bool unfinished = false;
+    bool noEdit = false;   // An analyzed no_edit_words entry matched this form.
 
     int32_t end() const { return first + places; }
     auto operator<=>(const Word&) const = default;
@@ -82,7 +83,19 @@ struct TypedWords {
     bool operator==(const Field&) const = default;
   };
 
+  enum class NoEdits : uint8_t { NONE, DIGITS, DIGIT_WORDS };
+
+  struct Corrections {
+    std::optional<std::pair<int32_t, int32_t>> lengths = {};
+    NoEdits noEdits = NoEdits::NONE;
+    bool off = false;
+
+    bool operator==(const Corrections&) const = default;
+  };
+
   struct Rules {
+    using NoEdits = TypedWords::NoEdits;
+
     // Letters from which a word may have one and two edits, exactly. Unset: 5
     // and 9, and 4 and 7 for a term that is `common` times as frequent as the
     // typed word, which any term is if the word is nowhere.
@@ -105,6 +118,7 @@ struct TypedWords {
     // The first step can correct an absent beginning without opening finished
     // corrections of words that are already present.
     bool correctAbsentCaret = false;
+    NoEdits noEdits = NoEdits::NONE;
 
     bool operator==(const Rules&) const = default;
   };
@@ -115,10 +129,17 @@ struct TypedWords {
   // and none where its analysis drops the text.
   std::span<const Word> words;
   Rules rules = {};
+  // Indexed by analysis group when the fields override the query's rules.
+  std::span<const Corrections> groupCorrections = {};
+
+  Corrections corrections(size_t group) const {
+    return groupCorrections.empty() ? Corrections{rules.lengths, rules.noEdits} : groupCorrections[group];
+  }
 
   bool operator==(const TypedWords& other) const {
     return std::ranges::equal(places, other.places) && std::ranges::equal(fields, other.fields)
-        && std::ranges::equal(words, other.words) && rules == other.rules;
+        && std::ranges::equal(words, other.words) && rules == other.rules
+        && std::ranges::equal(groupCorrections, other.groupCorrections);
   }
 };
 

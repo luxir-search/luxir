@@ -74,6 +74,7 @@ Query::PlanningContext* SearchRequest::createPlanningContext(IndexReader& view) 
       scoped ? scoped->uses : filterUses, &memoryTracker, proto.profile ? record : nullptr);
   planning->pruning = pruning;
   planning->requestTermHeads = &similarTerms;
+  planning->requestWordRows = &wordRows;
   planning->proofNotes = resolvedFields;
   planning->sharedTermFacts = scoped ? &scoped->termFacts : &termFacts;
   planning->termReadCheckpoint = {this, checkTermRead};

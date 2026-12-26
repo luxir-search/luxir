@@ -190,6 +190,8 @@ struct ResolvedWeightedField {
   const ResolvedFieldHandle* target;
   float weight = 1.0f;
   bool prefix = true;
+  const api::FieldProximity* proximity = nullptr;
+  const api::Typos* typos = nullptr;
 
   FieldType& type() const { return *target->fieldType; }
 };
@@ -244,6 +246,28 @@ std::vector<ResolvedWeightedField> resolveWeightedFields(
         auto& first = resolved[entry->second];
         first.weight = std::max(first.weight, weight);
         if constexpr (std::is_same_v<Field, api::InstantField>) first.prefix &= prefix;
+      }
+      if constexpr (requires { field.proximity; }) {
+        if (field.proximity) {
+          auto& first = resolved[entry->second];
+          if (first.proximity && *first.proximity != *field.proximity) {
+            throw RequestError(std::format("{}: conflicting 'proximity' settings for field '{}'",
+                                           query, target.physicalName));
+          }
+          first.proximity = &*field.proximity;
+        }
+      }
+      if constexpr (requires { field.typos; }) {
+        if (field.typos) {
+          auto& first = resolved[entry->second];
+          if (first.typos && (first.typos->off != field.typos->off || first.typos->no_edits != field.typos->no_edits
+              || !std::ranges::equal(first.typos->lengths, field.typos->lengths)
+              || !std::ranges::is_permutation(first.typos->no_edit_words, field.typos->no_edit_words))) {
+            throw RequestError(std::format("{}: conflicting 'typos' settings for field '{}'",
+                                           query, target.physicalName));
+          }
+          first.typos = &*field.typos;
+        }
       }
       return resolved.size();
     });

@@ -214,6 +214,7 @@ public:
   }
 
   TermHeadsCache& getTermHeads() { return *termHeads; }
+  WordRowsCache& getWordRows() { return *wordRows; }
 
   // Every transport admits updates through this before submitting them.
   UpdateAdmission& getUpdateAdmission() { return updateAdmission; }
@@ -297,6 +298,7 @@ private:
 
   IndexRamBudget indexRamBudget;
   const std::shared_ptr<TermHeadsCache> termHeads = std::make_shared<TermHeadsCache>(indexArena, metrics);
+  const std::shared_ptr<WordRowsCache> wordRows;
   // Limits set from the resolved config in the constructor.  Declared ahead
   // of the collections: tickets of messages a closing writer drains release
   // into it.
