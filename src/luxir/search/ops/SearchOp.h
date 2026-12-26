@@ -99,16 +99,19 @@ private:
     uint16_t positions[MAX_DOCS];
     int64_t raw[MAX_DOCS];
     uint32_t size = 0;
-    if (iterator != nullptr) {
-      IntColReader::BulkIterator& values = *iterator;
+    auto stage = [&]<bool Ranked>(IntColReader::BulkIterator& values) {
       for (size_t i = 0; i < n; i++) {
         int32_t doc = docs[i];
         if (values.docId() < doc) values.advance(doc);
         if (values.docId() == doc) {
           positions[size] = (uint16_t)i;
-          raw[size++] = values.value();
+          raw[size++] = values.value<Ranked>();
         }
       }
+    };
+    if (iterator != nullptr) {
+      if (reader->multiValued()) stage.template operator()<true>(*iterator);
+      else stage.template operator()<false>(*iterator);
     }
     column.size = size;
     column.dense = size == n;
