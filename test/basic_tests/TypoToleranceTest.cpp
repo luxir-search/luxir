@@ -4607,7 +4607,7 @@ TEST_F(TypoToleranceTest, typedTextInSteps) {
         auto req = localReq(helper.getSearchEngine());
         auto& top = req->collection("main").topDocs("q").fields({"id"}).getScores().limit(limit);
         std::string error;
-        EXPECT_TRUE(api::read_json(top.rawQuery(), std::format(R"({{"instant_query":{{"fields":["title_w^2","body_w"],"prefix":false,"tie":0.25,
+        EXPECT_TRUE(api::read_json(top.rawQuery(), std::format(R"({{"instant_query":{{"fields":["title_w^2","body_w"],"prefix":false,"proximity":false,"tie":0.25,
             "qualifiers":{{"by":{{"fields":["title_w^2","body_w"]}},"in":{{"fields":["title_w^2"]}},"kind":{{"fields":["cat_s"],"filter":true}}}}{}}}}})",
             settings), top.mr(), &error)) << error;
         std::get<api::InstantQuery>(top.rawQuery().kind).q = build::arenaStr(top.mr(), text);

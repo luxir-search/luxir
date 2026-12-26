@@ -1995,7 +1995,7 @@ Input of a search box, with the syntax of SimpleQuery, for a page that shows res
 | <a id="field-luxir.instantquery.relax"></a>[`relax`](#field-luxir.instantquery.relax) | 9 | [`Relax`](#message-luxir.relax) | singular | How a list finds more when it has few results. Unset = on for the query of a list at the root of the request, or one that it requires. Anywhere else, as in a filter or a subquery, or if the list requires another one that could relax, every correction is allowed at once and no word may be missing. There it is an error to turn it on; with false on all others, one of several can have it. |
 | <a id="field-luxir.instantquery.prefix"></a>[`prefix`](#field-luxir.instantquery.prefix) | 10 | [`InstantPrefix`](#message-luxir.instantprefix) | singular | Complete the word at the caret. Unset = true. |
 | <a id="field-luxir.instantquery.caret"></a>[`caret`](#field-luxir.instantquery.caret) | 11 | `int32` | optional | The caret in Unicode code points from the start of q. Unset or past the end = the end. Must be non-negative. Inside or directly after a word, that whole word can complete. Has no effect when prefix is false. |
-| <a id="field-luxir.instantquery.proximity"></a>[`proximity`](#field-luxir.instantquery.proximity) | 12 | [`Proximity`](#message-luxir.proximity) | singular | Extra credit for nearby typed words. For now, unset = off. |
+| <a id="field-luxir.instantquery.proximity"></a>[`proximity`](#field-luxir.instantquery.proximity) | 12 | [`Proximity`](#message-luxir.proximity) | singular | Extra credit for nearby typed words. Unset = on. |
 
 <a id="message-luxir.jemallocstats"></a>
 

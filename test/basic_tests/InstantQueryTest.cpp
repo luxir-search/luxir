@@ -340,7 +340,7 @@ TEST_F(InstantQueryTest, prefixPricesUseReaderTotals) {
     auto req = localReq(from.getSearchEngine());
     auto& top = req->collection(collection).topDocs("q").fields({"id"}).getScores().limit(-1);
     std::string error;
-    auto json = std::format(R"({{"instant_query":{{"q":"{}","fields":["{}"],"relax":true}}}})", q, field);
+    auto json = std::format(R"({{"instant_query":{{"q":"{}","fields":["{}"],"relax":true,"proximity":false}}}})", q, field);
     EXPECT_TRUE(api::read_json(top.rawQuery(), json, top.mr(), &error)) << error;
     req->execute();
     EXPECT_TRUE(req->ok()) << req->errorMsg();
@@ -692,16 +692,17 @@ TEST_F(InstantQueryTest, pointInsideAWord) {
   EXPECT_EQ("89", ids("f.b.i agent"));
   EXPECT_EQ("8", ids("f.b.i agent", R"(,"typos":false)"));
   // A document counts as much as if only the other one were typed.
-  EXPECT_EQ(scores(type("ce"))["6"], scores(type("c.e"))["6"]);
-  EXPECT_EQ(scores(type("c-e"))["4"], scores(type("c.e"))["4"]);
+  auto text = [&](std::string_view q) { return scores(type(q, R"(,"proximity":false)")); };
+  EXPECT_EQ(text("ce")["6"], text("c.e")["6"]);
+  EXPECT_EQ(text("c-e")["4"], text("c.e")["4"]);
 
   // One word over a point is replaced and corrected as any other.
   helper.indexAll({flatdoc("id", "a", "title_un", "amazon.com"), flatdoc("id", "b", "title_un", "amazin things"),
                    flatdoc("id", "c", "title_un", "com port")}, UpdateMessage::COMMIT);
-  float exact = scores(type("amazon.com"))["a"];
+  float exact = text("amazon.com")["a"];
   for (auto q : {"amazom.com", "amazin.com"}) {
     EXPECT_EQ("a", ids(q)) << q;
-    EXPECT_EQ(exact, scores(type(q))["a"]) << q;
+    EXPECT_EQ(exact, text(q)["a"]) << q;
   }
 }
 
@@ -739,7 +740,7 @@ TEST_F(InstantQueryTest, pointIsTheBetterOfTwoReadings) {
     if (rng() % 3 == 0) settings += R"(,"operator":"or")";
     if (rng() % 2 == 0) settings += R"(,"tie":0.4)";
     auto of = [&](std::string_view fields, const std::string& text) {
-      return scores(run(std::format(R"({{"instant_query":{{"fields":[{}]{}}}}})", fields, settings), text));
+      return scores(run(std::format(R"({{"instant_query":{{"fields":[{}],"proximity":false{}}}}})", fields, settings), text));
     };
     bool wholes = rng() % 2 == 0;
     std::string_view fields = wholes ? R"("a_un","b_un","w_wl")" : R"("a_un","b_un")";
@@ -762,7 +763,7 @@ TEST_F(InstantQueryTest, pointIsTheBetterOfTwoReadings) {
 TEST_F(InstantQueryTest, partOfAWordThatExists) {
   auto score = [&](std::string whole, std::string_view q) {
     helper.indexAll({flatdoc("id", "4", "title_un", "kilo lima zebra"), flatdoc("id", "5", "tag_wl", whole)}, UpdateMessage::COMMIT);
-    return scores(run(R"({"instant_query":{"fields":["title_un","tag_wl"]}})", q))["4"];
+    return scores(run(R"({"instant_query":{"fields":["title_un","tag_wl"],"proximity":false}})", q))["4"];
   };
   float nowhere = score("x", "kilo-lima-zebro");
   float costly = score("kilo-lima-zebro", "kilo-lima-zebro");
@@ -1905,9 +1906,9 @@ TEST_F(InstantQueryTest, rescoredWindowsMatchPull) {
     bool boosted = false;
   };
   for (const auto& c : std::array{
-           Case{"alpha b", R"(,"relax":false)", "", -1, true},
+           Case{"alpha b", R"(,"relax":false,"proximity":false)", "", -1, true},
            Case{"alpha b", R"(,"relax":false,"proximity":true)", "", -1, false},
-           Case{"alpha b", R"(,"relax":false)", R"(,"filter":["keep_i:1"])", 23, true},
+           Case{"alpha b", R"(,"relax":false,"proximity":false)", R"(,"filter":["keep_i:1"])", 23, true},
            Case{"alpha beta ", R"(,"operator":"or","relax":false,"proximity":true)", "", -1, false},
            Case{"alpha beta ", R"(,"relax":{"below":4000,"missing":1},"proximity":true)",
                 R"(,"filter":["keep_i:1"],"ops":{"group":{"field_facet":{"field":"group_i"}}})", -1, false},
@@ -1916,13 +1917,13 @@ TEST_F(InstantQueryTest, rescoredWindowsMatchPull) {
                 R"(,"filter":["keep_i:1"])", 23, true, false, "f_d", true},
            Case{"web cam ", R"(,"relax":false,"proximity":true)", "", -1, false},
            Case{"alpha b", R"(,"relax":false,"proximity":true)", "", -1, false, true},
-           Case{"alpha b", R"(,"relax":false)", R"(,"collapse":"group_i")", -1, false},
+           Case{"alpha b", R"(,"relax":false,"proximity":false)", R"(,"collapse":"group_i")", -1, false},
            Case{"alpha b", R"(,"relax":false,"proximity":true)", R"(,"min_score":0.5)", -1, false},
            Case{"alpha b", R"(,"relax":false,"proximity":true)",
                 R"(,"filter":["keep_i:1"],"ops":{"group":{"field_facet":{"field":"group_i"}}})",
                 -1, false, false, "-0.0"},
            Case{"alpha b", R"(,"relax":false,"proximity":true)", "", 0, false, false, "(f_d / 7)"},
-           Case{"alpha b", R"(,"relax":false)", "", 0, false}}) {
+           Case{"alpha b", R"(,"relax":false,"proximity":false)", "", 0, false}}) {
     SCOPED_TRACE(std::format("{} {} {} {} nested={}", c.q, c.box, c.request, c.count, c.nested));
     auto request = [&](std::string_view factor, bool pull, bool parallel, std::optional<int64_t> count = {}) {
       auto req = localReq(helper.getSearchEngine());

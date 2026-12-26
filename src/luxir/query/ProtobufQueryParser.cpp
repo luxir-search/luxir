@@ -572,9 +572,6 @@ void setTypoOptions(SimpleQueryOptions& options, const Request& request, bool de
   }
 }
 
-// Keep opt-in until the relevance and latency gates for the default pass.
-static constexpr bool INSTANT_PROXIMITY_DEFAULT = false;
-
 static std::optional<TypedProximity> proximityOptions(const std::optional<api::Proximity>& settings,
                                                       std::string_view query, bool enabled) {
   if (!settings) return enabled ? std::optional(TypedProximity{}) : std::nullopt;
@@ -613,7 +610,7 @@ SimpleQueryOptions ProtobufQueryParser::typedOptions(const Request& request, std
   options.schema = &schema;
   options.fieldResolver = &context.fields;
   options.proximity = proximityOptions(request.proximity, query,
-      std::is_same_v<Request, api::InstantQuery> && INSTANT_PROXIMITY_DEFAULT);
+      std::is_same_v<Request, api::InstantQuery>);
   options.reader = context.view.get();
   options.qualifiers = request.qualifiers;
   options.operator_ = request.operator_;

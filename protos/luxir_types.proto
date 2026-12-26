@@ -1317,7 +1317,7 @@ message InstantQuery {
   // that whole word can complete. Has no effect when prefix is false.
   optional int32 caret = 11;
 
-  // Extra credit for nearby typed words. For now, unset = off.
+  // Extra credit for nearby typed words. Unset = on.
   Proximity proximity = 12;
 }
 
