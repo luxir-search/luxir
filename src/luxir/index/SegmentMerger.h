@@ -2973,6 +2973,7 @@ private:
       OutputStream& posOut = *rangeStreams[1];
       TextWriter writer(merger.postingsWriter, termsOut, docsOut, posOut);
       writer.startField(space.ordinal, sourceField.name, plan.flags, sourceField.type);
+      if (plan.keepEnds) writer.collectFrequentTerms(preparedNorms.presence.docsWithField);
       if (FieldType::hasNorms(sourceField.type, plan.flags)) {
         writer.setNorms(preparedNorms.textView());
       }
@@ -2997,6 +2998,10 @@ private:
       int64_t sumDocFreq = 0;
       int64_t sumTotalTermFreq = 0;
       uint8_t segFlags = 0;
+      std::optional<TextWriter::FrequentTermsOutput> frequentTerms;
+      if (plan.keepEnds && preparedNorms.presence.docsWithField) {
+        frequentTerms.emplace(merger.postingsWriter, preparedNorms.presence.docsWithField);
+      }
 
       for (auto& outputPtr : outputs) {
         RangeOutput& output = *outputPtr;
@@ -3006,6 +3011,7 @@ private:
           continue;
         }
 
+        if (frequentTerms) TextWriter::checkFrequentOrdinalCount(termOrd + result.nTerms);
         if (!Postings::fitsTermBlocks(blockOrd, result.nBlocks)) {
           throw std::length_error(Postings::TERM_BLOCK_LIMIT_ERROR);
         }
@@ -3026,6 +3032,7 @@ private:
         assert(result.dictionaryBytes == output.termsFile.size());
         termsOut.appendFile(output.termsFile);
         result.appendRuns(runs, (int32_t)termOrd, blockOrd, output.docs, output.positions);
+        if (frequentTerms) frequentTerms->append(result.frequentTerms, termOrd);
         termOrd += result.nTerms;
         blockOrd += result.nBlocks;
         sumDocFreq += result.sumDocFreq;
@@ -3035,6 +3042,7 @@ private:
       }
 
       WrittenTerms written{{termOrd, sumDocFreq, sumTotalTermFreq}, {}, segFlags};
+      if (frequentTerms) written.frequentTerms = frequentTerms->finish();
       if (termOrd == 0) {
         merger.postingsWriter.finishNonemptyStream(std::move(termsStream));
       } else {
@@ -3180,6 +3188,9 @@ private:
     if ((allFlags & FieldType::INDEX_DOCS) && !rebuildTerms) {
       TextWriter textWriter(postingsWriter);
       textWriter.startField(space.ordinal, outputFieldInfo);
+      if (textStorage && batch.plan.keepEnds) {
+        textWriter.collectFrequentTerms(preparedNorms.presence.docsWithField);
+      }
       textWriter.boundMergeTrie();
       if (hasImpactNorms) {
         textWriter.setNorms(preparedNorms.textView());

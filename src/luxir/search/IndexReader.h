@@ -478,6 +478,41 @@ public:
     bool derived;
   };
 
+  struct FrequentWords {
+    struct Hit {
+      uint32_t segment;
+      uint32_t ordinal;
+      uint32_t df;
+      bool operator==(const Hit&) const = default;
+    };
+    struct Word {
+      std::string term;
+      int64_t df;
+      std::vector<Hit> hits;
+    };
+    struct LocalWord {
+      uint32_t ordinal;
+      size_t word;  // Index in words.
+    };
+
+    std::vector<Word> words;
+
+    FrequentWords() = default;
+    FrequentWords(const FrequentWords&) = delete;
+    FrequentWords& operator=(const FrequentWords&) = delete;
+    ~FrequentWords();
+    size_t allocatedBytes() const noexcept { return bytes; }
+    std::span<const LocalWord> inSegment(size_t segment) const {
+      return segment < bySegment.size() ? std::span<const LocalWord>(bySegment[segment])
+                                        : std::span<const LocalWord>{};
+    }
+
+  private:
+    std::vector<std::vector<LocalWord>> bySegment;
+    friend class IndexReader;
+    size_t bytes = 0;
+  };
+
 private:
   friend class ReaderManager;
   friend class FilterCache;
@@ -488,6 +523,8 @@ private:
     bool normFreeText = false;
     FieldType::Type type = FieldType::NONE;
     uint32_t typeParameters = 0;
+    int32_t missingFrequentWords = -1;
+    mutable SharedLazyCell<FrequentWords> frequentWords;
   };
 
   // Positive names, field totals and OrdMaps shared by segment sets on one path
@@ -779,6 +816,10 @@ public:
   // Entry point for operations that require complete TEXT value ends. The
   // returned physical field can be absent when no segment has the source.
   FieldSegments requireValueEnds(std::string_view physicalName) const;
+
+  // Frequent words use the field's raw statistics, including unmerged deletes.
+  // Missing summaries for any contributor make this form of value ends incomplete.
+  std::shared_ptr<const FrequentWords> requireFrequentWords(std::string_view physicalName) const;
 
   // BM25 parameters of a physical field in this reader's schema; the defaults
   // when the schema does not list it.

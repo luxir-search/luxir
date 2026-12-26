@@ -23,6 +23,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <oneapi/tbb/task_group.h>
 #include "luxir/index/TrieBuilder.h"
 #include "luxir/index/IdRange.h"
 #include "luxir/util/MemPool.h"
@@ -955,6 +956,8 @@ public:
     int64_t nTerms = 0;
     int32_t nBlocks = 0;
     uint8_t segFlags = 0;  // Data facts collected while writing this partition.
+    std::unique_ptr<PostingsWriter::StagedRam> frequentRam;
+    std::vector<field_parts::FrequentTerm> frequentTerms;
 
     int64_t indexBytes() const {
       return (int64_t)(termBlockOffsets.capacity() * sizeof(uint64_t)
@@ -976,6 +979,45 @@ public:
             slice(positions, run.positionsStart, next ? next->positionsStart : posBytes)});
       }
     }
+  };
+
+  // Dense summaries use one byte per df and implicit ordinals. Otherwise
+  // write positive deltas between one-based ordinals followed by the dfs.
+  static void checkFrequentOrdinalCount(int64_t terms) {
+    if ((uint64_t)terms > UINT32_MAX) {
+      throw std::length_error("frequent-term summary requires at most 4294967295 dictionary terms per field");
+    }
+  }
+
+  class FrequentTermsOutput {
+    PostingsWriter& writer;
+    PostingsWriter::OutputStreamPtr stream;
+    bool dense;
+    uint32_t previous = 0;
+
+  public:
+    FrequentTermsOutput(PostingsWriter& writer, int32_t docs)
+        : writer(writer), stream(writer.getOutputStream()),
+          dense(field_parts::frequentTermLocalCutoff(docs) == 1) {}
+
+    void append(std::span<const field_parts::FrequentTerm> terms, int64_t base) {
+      size_t checked = 0;
+      for (const auto& term : terms) {
+        if (!(checked++ & 4095) && oneapi::tbb::is_current_task_group_canceling()) {
+          throw std::runtime_error("frequent term write cancelled");
+        }
+        if (dense) {
+          stream->write((char)term.df);
+        } else {
+          auto next = (uint32_t)(base + term.ordinal + 1);
+          stream->writeVint(next - previous);
+          stream->writeVint(term.df);
+          previous = next;
+        }
+      }
+    }
+
+    field_parts::Slice finish() { return writer.finishStream(std::move(stream)); }
   };
 
   // Bytes one term run put in the docs stream, by section, plus term counts
@@ -1139,6 +1181,8 @@ private:
   int64_t sumTotalTermFreq = 0; // updated in endTerm
   int64_t sumDocFreq = 0; // updated in endTerm
   int64_t numTerms;  // Number of terms in completed dictionary blocks.
+  int32_t summaryDocs = 0;
+  int32_t summaryCutoff = INT32_MAX;
   uint8_t segFlags = 0;  // Data facts from the kept terms.
   // A root ID dictionary's membership filter, fed with the hash each term block keeps.
   std::optional<IdFilter::Builder> idFilter;
@@ -1663,6 +1707,14 @@ public:
     startTermBlock();
   }
 
+  void collectFrequentTerms(int32_t docsWithField) {
+    assert(type == FieldType::TEXT && hasPositions && numTerms == 0);
+    if (docsWithField > 0) {
+      summaryDocs = docsWithField;
+      summaryCutoff = field_parts::frequentTermLocalCutoff(docsWithField);
+    }
+  }
+
   // Currently only called for a full block of positions.
   // TODO: move to .cpp unless we template this class... allows for removal of the associated include files
   void flushPositions() {
@@ -2126,6 +2178,20 @@ public:
       termList.pop_back();
       return;
     }
+    if (summaryDocs) checkFrequentOrdinalCount(numTerms + (int64_t)termList.size());
+    if (docfreq >= summaryCutoff) {
+      auto& terms = result.frequentTerms;
+      if (!(terms.size() & 4095) && oneapi::tbb::is_current_task_group_canceling()) {
+        throw std::runtime_error("frequent term collection cancelled");
+      }
+      if (terms.size() == terms.capacity()) {
+        if (!result.frequentRam) result.frequentRam = std::make_unique<PostingsWriter::StagedRam>(postingsWriter);
+        auto capacity = std::max<size_t>(4, terms.capacity() * 2);
+        result.frequentRam->resize((int64_t) (capacity * sizeof(field_parts::FrequentTerm)));
+        terms.reserve(capacity);
+      }
+      terms.push_back({(uint32_t)(numTerms + (int64_t)termList.size() - 1), (uint32_t)docfreq});
+    }
     // Only terms that reach the dictionary can stand in for long values.
     if (PackedTerm::mayBeFitted(std::string_view(termList.back()))) segFlags = FieldSegmentFlags::MAY_HAVE_FITTED;
     // A single-doc term is pulsed: its doc (and its position when it has only
@@ -2324,6 +2390,11 @@ public:
 
     WrittenTerms written{{result.nTerms, result.sumDocFreq, result.sumTotalTermFreq},
                          {}, result.segFlags};
+    if (summaryDocs) {
+      FrequentTermsOutput output(postingsWriter, summaryDocs);
+      output.append(result.frequentTerms, 0);
+      written.frequentTerms = output.finish();
+    }
     if (result.nTerms == 0) {
       assert(result.termBlockOffsets.empty());
       if (type == FieldType::ID && space == SpaceOrdinal::ROOT) {

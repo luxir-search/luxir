@@ -124,6 +124,17 @@ struct ValueEnds {
   bool operator==(const ValueEnds&) const = default;
 };
 
+// A frequent term's zero-based ordinal and raw document frequency.
+struct FrequentTerm {
+  uint32_t ordinal;
+  uint32_t df;
+  bool operator==(const FrequentTerm&) const = default;
+};
+
+inline constexpr int32_t frequentTermLocalCutoff(int32_t docs) noexcept {
+  return docs / 100 + 1;
+}
+
 // DIRECT packs each ordinal less the column's minOrdinal at a fixed width, so
 // a column that never stores zero packs ordinals 1..numTerms in
 // bit_width(numTerms - 1) bits. PREDICTED packs residuals against a

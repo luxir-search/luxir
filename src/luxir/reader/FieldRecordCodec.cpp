@@ -248,6 +248,9 @@ void checkHeader(const Errors& errors, const FieldRecordHeader& header, int32_t 
   if (parts.has(FieldPart::FILTER) && (type != FieldType::ID || !parts.has(FieldPart::TERMS))) {
     errors.invalid("id filter without an id dictionary");
   }
+  if (parts.has(FieldPart::FREQUENT_TERMS) && header.columnKind() != ColumnKind::VALUE_ENDS) {
+    errors.invalid("frequent terms without text value ends");
+  }
 
   auto storage = FieldType::storage(type);
   bool lexical = storage == FieldType::Storage::TERMS || storage == FieldType::Storage::TEXT;
@@ -559,6 +562,14 @@ public:
         extents.add(io, slice);
         if (slice.bytes < IdFilter::HEADER_BYTES) io.invalid("id filter size");
         break;
+      case FieldPart::FREQUENT_TERMS:
+        extents.add(io, slice);
+        if ((uint64_t)header.indexedTotals.numTerms > UINT32_MAX) io.invalid("frequent term ordinal range");
+        if (frequentTermLocalCutoff(header.docsWithField) == 1
+            && slice.bytes != (uint64_t)header.indexedTotals.numTerms) {
+          io.invalid("dense frequent term summary size");
+        }
+        break;
       default: std::unreachable();
     }
   }
@@ -826,7 +837,7 @@ constexpr size_t descriptorBytes() {
 constexpr std::array partBytes{
     descriptorBytes<Terms>(), size_t(0), descriptorBytes<Points>(), descriptorBytes<Norms>(),
     descriptorBytes<Stored>(), descriptorBytes<Slice>(), descriptorBytes<Slice>(), descriptorBytes<Slice>(),
-    descriptorBytes<Slice>()
+    descriptorBytes<Slice>(), descriptorBytes<Slice>()
 };
 static_assert(partBytes.size() == NUM_PARTS);
 
@@ -927,6 +938,8 @@ void outputParts(Writer& out, const IndexFieldInfo& field, PartChecks* checks) {
   if (parts.has(FieldPart::VALUE_RANKS)) outputSlice(out, checks, FieldPart::VALUE_RANKS, field.endValueRanks);
   if (parts.has(FieldPart::OWNERS)) outputSlice(out, checks, FieldPart::OWNERS, field.owners);
   if (parts.has(FieldPart::FILTER)) outputSlice(out, checks, FieldPart::FILTER, field.idFilter);
+  if (parts.has(FieldPart::FREQUENT_TERMS))
+    outputSlice(out, checks, FieldPart::FREQUENT_TERMS, field.frequentTerms);
 }
 
 } // namespace
@@ -1111,6 +1124,7 @@ FieldRecordPtr FieldRecordCodec::decode(std::span<const char> bytes, int32_t max
   if (parts.has(FieldPart::VALUE_RANKS)) read(FieldPart::VALUE_RANKS);
   if (parts.has(FieldPart::OWNERS)) read(FieldPart::OWNERS);
   if (parts.has(FieldPart::FILTER)) read(FieldPart::FILTER);
+  if (parts.has(FieldPart::FREQUENT_TERMS)) read(FieldPart::FREQUENT_TERMS);
   checks.finish(in);
   in.requireEnd();
   return record;

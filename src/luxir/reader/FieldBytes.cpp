@@ -27,6 +27,7 @@ void addField(const DecodedFieldRecord& info, int32_t maxDoc, FieldBytes& out) {
     }
   }
   add(Kind::TERM_INDEX, info.idFilter());
+  add(Kind::TERM_INDEX, info.frequentTerms());
   const auto* ends = info.valueEnds();
   if (const auto* column = ends ? &ends->number : info.numberColumn()) {
     add(Kind::COLUMN, column->blocks());

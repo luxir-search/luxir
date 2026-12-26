@@ -17,6 +17,7 @@ struct WrittenTerms {
   uint8_t segFlags;  // See FieldSegmentFlags.
   field_parts::Bounds bounds = {};
   field_parts::Slice idFilter = {};  // Root ID dictionaries only.
+  field_parts::Slice frequentTerms = {};
 };
 
 // Presence recorded by a finished bitmap writer.
@@ -62,6 +63,7 @@ struct IndexFieldInfo {
   field_parts::Slice endValueRanks;  // Monotonic end rank per doc with the field.
   field_parts::Slice owners;  // Monotonic owner doc per vector value.
   field_parts::Slice idFilter;  // Membership filter over a root ID dictionary.
+  field_parts::Slice frequentTerms;  // Summary of terms above the local cutoff.
 
   void setBounds(field_parts::Bounds value) {
     if (std::holds_alternative<std::monostate>(value)) return;
@@ -80,6 +82,8 @@ struct IndexFieldInfo {
     header.parts.set(FieldPart::TERMS, !terms.location.isNull());
     idFilter = written.idFilter;
     header.parts.set(FieldPart::FILTER, bool(idFilter));
+    frequentTerms = written.frequentTerms;
+    header.parts.set(FieldPart::FREQUENT_TERMS, bool(frequentTerms));
     setBounds(std::move(written.bounds));
   }
 

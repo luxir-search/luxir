@@ -8,11 +8,13 @@
 #include "luxir/index/CommitSnapshot.h"
 #include "luxir/index/LiveDocsWriter.h"
 #include "luxir/reader/FieldMetadataMemory.h"
+#include "luxir/reader/FrequentTerms.h"
 #include "luxir/index/IndexSortEligibility.h"
 #include "luxir/schema/ValueEndsName.h"
 #include "luxir/reader/Postings.h"
 #include "luxir/reader/OwnershipMapper.h"
 #include "luxir/reader/ReaderErrors.h"
+#include "luxir/reader/TermsEnum.h"
 #include "luxir/schema/Schema.h"
 #include "luxir/schema/SchemaCache.h"
 #include "luxir/store/OperationReadScope.h"
@@ -1180,6 +1182,159 @@ IndexReader::FieldSegments IndexReader::requireValueEnds(std::string_view physic
   return source;
 }
 
+IndexReader::FrequentWords::~FrequentWords() {
+  fieldMetadataMemory.nameBytes.fetch_sub(bytes, std::memory_order_relaxed);
+}
+
+std::shared_ptr<const IndexReader::FrequentWords> IndexReader::requireFrequentWords(
+    std::string_view physicalName) const {
+  auto source = requireValueEnds(physicalName);
+  if (!source.exists()) return {};
+  const auto& totals = source.totals();
+  if (totals.missingFrequentWords >= 0) {
+    const auto& segment = space->segs[(size_t)totals.missingFrequentWords];
+    throw ApiError(ErrorKind::INVALID_REQUEST, "value_ends_incomplete",
+        std::format("Field '{}': segment '{}' contributes statistics without a frequent-word summary; "
+                    "rewrite the segment or reindex the field",
+                    physicalName, segment.segmentCore().segmentName()));
+  }
+  checkValueEndsCancellation();
+  auto words = totals.frequentWords.getOrCreate([&] {
+    OperationReadScope operation;
+    return withReadScope(&operation.scope, [&] {
+      struct Lookup {
+        PostingsReader* postings = nullptr;
+        const DecodedFieldRecord* field = nullptr;
+        int32_t omittedMax = 0;
+        std::optional<TermsEnum> terms;
+        std::optional<OperationReadScope> pin;
+        int32_t block = -1;
+        ReadView view;
+
+        bool seek(MemPool& pool, std::string_view term) {
+          if (!terms) {
+            terms.emplace(pool, *postings, *field, TermsEnum::Exact{});
+            auto* descriptor = field->terms();
+            auto offsets = descriptor->blockOffsets(field->termBlockCount());
+            auto trie = field->termTrie();
+            terms->bindRouting(postings->core().slice(offsets, PartKind::TERM_OFFSETS),
+                               postings->core().slice(trie, PartKind::TERM_TRIE));
+          }
+          auto next = terms->routeBlock(term);
+          auto part = terms->blockPart(next);
+          if (next != block) {
+            terms->discardBlock();
+            view = pin.emplace().scope.pin(postings->core().part(part.slice, PartKind::TERM_BLOCKS).whole());
+            block = next;
+          }
+          terms->bindBlock(part, view);
+          bool found = false;
+          terms->probeSortedBlock(1, [&](size_t) { return term; },
+                                  [&](size_t, bool hit) { found = hit; });
+          return found;
+        }
+      };
+
+      auto result = std::make_shared<FrequentWords>();
+      int64_t docs = totals.stats.docsWithField;
+      if (docs <= 1) {
+        result->bytes = sizeof(FrequentWords);
+        fieldMetadataMemory.nameBytes.fetch_add(result->bytes, std::memory_order_relaxed);
+        return result;
+      }
+      int64_t cutoff = (docs - 1) / 50 + 2;
+      MemPool pool;
+      std::map<std::string, std::vector<FrequentWords::Hit>, std::less<>> candidates;
+      std::unique_ptr<Lookup[]> lookups = std::make_unique<Lookup[]>(source.size());
+      int64_t omittedMax = 0;
+      for (size_t i = 0; i < source.size(); ++i) {
+        auto* field = source.at(i);
+        if (!field || !field->terms()) continue;
+        auto& postings = space->segs[i].postingsReader();
+        auto& lookup = lookups[i];
+        lookup.postings = &postings;
+        lookup.field = field;
+        lookup.omittedMax = field_parts::frequentTermLocalCutoff(field->docsWithField) - 1;
+        omittedMax += lookup.omittedMax;
+        TermsEnum terms(pool, postings, *field, TermsEnum::Exact{});
+        TermsEnum::OrdinalCursor block;
+        forEachFrequentTerm(postings, *field, [&](field_parts::FrequentTerm entry) {
+          terms.seekOrd(entry.ordinal, block);
+          std::string_view key(terms.term());
+          auto found = candidates.lower_bound(key);
+          if (found == candidates.end() || found->first != key) {
+            found = candidates.emplace_hint(found, key, std::vector<FrequentWords::Hit>{});
+          }
+          found->second.push_back({(uint32_t)i, entry.ordinal, entry.df});
+        });
+      }
+
+      size_t bytes = sizeof(FrequentWords);
+      size_t checked = 0;
+      while (!candidates.empty()) {
+        if (!(checked++ & 127) && oneapi::tbb::is_current_task_group_canceling()) {
+          throw RequestInterrupted(RequestControl::StopReason::SCHEDULER_CANCELLED);
+        }
+        auto node = candidates.extract(candidates.begin());
+        auto& term = node.key();
+        auto& hits = node.mapped();
+        int64_t df = 0;
+        int64_t remaining = omittedMax;
+        for (const auto& hit : hits) {
+          df += hit.df;
+          remaining -= lookups[hit.segment].omittedMax;
+        }
+        if (df + remaining < cutoff) continue;
+        size_t known = 0;
+        size_t listed = hits.size();
+        for (size_t i = 0; i < source.size(); ++i) {
+          if (known < listed && hits[known].segment == i) {
+            ++known;
+            continue;
+          }
+          auto& lookup = lookups[i];
+          // Dense lists certify absence. Only a sparse list can have omitted this term.
+          if (lookup.omittedMax && lookup.seek(pool, term)) {
+            auto localDF = (uint32_t)lookup.terms->docFreq();
+            if (localDF > (uint32_t)lookup.omittedMax) {
+              auto& postings = *lookup.postings;
+              segmentReadContext(postings.core(), *lookup.field, lookup.field->frequentTerms().location.filenum())
+                  .invalid("frequent-term summary omitted a qualifying term");
+            }
+            df += localDF;
+            hits.push_back({(uint32_t)i, (uint32_t)lookup.terms->ord(), localDF});
+          }
+        }
+        if (df < cutoff) continue;
+        if (hits.size() > listed) std::ranges::sort(hits, {}, &FrequentWords::Hit::segment);
+        bytes += hits.capacity() * sizeof(FrequentWords::Hit);
+        if (term.capacity() > std::string().capacity()) bytes += term.capacity() + 1;
+        result->words.push_back({std::move(term), df, std::move(hits)});
+      }
+      bytes += result->words.capacity() * sizeof(FrequentWords::Word);
+      if (!result->words.empty()) {
+        result->bySegment.resize(source.size());
+        for (size_t w = 0; w < result->words.size(); ++w) {
+          for (const auto& hit : result->words[w].hits) {
+            result->bySegment[hit.segment].push_back({hit.ordinal, w});
+          }
+        }
+        bytes += result->bySegment.capacity() * sizeof(std::vector<FrequentWords::LocalWord>);
+        for (auto& local : result->bySegment) {
+          checkValueEndsCancellation();
+          std::ranges::sort(local, {}, &FrequentWords::LocalWord::ordinal);
+          bytes += local.capacity() * sizeof(FrequentWords::LocalWord);
+        }
+      }
+      result->bytes = bytes;
+      fieldMetadataMemory.nameBytes.fetch_add(bytes, std::memory_order_relaxed);
+      return result;
+    });
+  });
+  checkValueEndsCancellation();
+  return words;
+}
+
 std::shared_ptr<OrdMap> IndexReader::getOrdMap(std::string_view name) {
   auto fields = field(name);
   if (!fields.entry) return {};
@@ -1242,6 +1397,10 @@ const IndexReader::FieldTotals& IndexReader::FieldSegments::totals() const {
         fresh->typeParameters = header.typeParameters;
       }
       fresh->stats.docsWithField += header.docsWithField;
+      if (fresh->missingFrequentWords < 0 && header.docsWithField
+          && !header.parts.has(FieldPart::FREQUENT_TERMS)) {
+        fresh->missingFrequentWords = (int32_t)i;
+      }
       fresh->stats.sumDocFreq += header.indexedTotals.sumDocFreq;
       fresh->stats.sumTotalTermFreq += header.indexedTotals.sumTotalTermFreq;
       fresh->segFlags |= header.segFlags;

@@ -498,6 +498,7 @@ void SegmentCore::listParts(const std::function<bool(std::string_view space, std
     extent(record->normsValues(maxDoc), PartKind::NORMS);
     if (const auto* number = record->numberColumn()) extent(number->blocks(), PartKind::COLUMN);
     if (const auto* ends = record->valueEnds()) {
+      extent(record->frequentTerms(), PartKind::COLUMN);
       extent(ends->number.index(), PartKind::COLUMN_INDEX);
       extent(record->endValueRanks(), PartKind::COLUMN_INDEX);
       extent(ends->number.blocks(), PartKind::COLUMN);

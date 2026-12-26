@@ -30,13 +30,15 @@ namespace luxir {
 //   Norms have a mode and a location, then the region size of a packed layout.
 //   Stored resources have chunk counts and maximum size, codec and chunk limits,
 //   location and three lengths, then first-doc and chunk-offset slices.
-//   The docs bitmap, end value ranks, owners and id filter are standalone slices.
+//   The docs bitmap, end value ranks, owners, id filter and frequent terms are standalone slices.
 // Counts and locations are unsigned varints. Slice locations give a file number
 // and absolute offset, followed by a byte length for a standalone slice.
 
 // The kinds of data a field can have. A record lists which are present.
 // FILTER is the id dictionary's membership filter (IdFilter.h).
-enum class FieldPart : uint8_t { TERMS, COLUMN, POINTS, NORMS, STORED, DOCS, VALUE_RANKS, OWNERS, FILTER, COUNT };
+enum class FieldPart : uint8_t {
+  TERMS, COLUMN, POINTS, NORMS, STORED, DOCS, VALUE_RANKS, OWNERS, FILTER, FREQUENT_TERMS, COUNT
+};
 
 // Tracks which parts a record has.
 class FieldPartSet {
@@ -266,6 +268,9 @@ public:
 
   // Blocks of an ID field's membership filter over its dictionary terms (IdFilter.h).
   field_parts::Slice idFilter() const noexcept { return partSlice(FieldPart::FILTER); }
+
+  // A present slice of length zero certifies an empty summary.
+  field_parts::Slice frequentTerms() const noexcept { return partSlice(FieldPart::FREQUENT_TERMS); }
 
   // Each accessor returns null unless the field has bounds of that kind.
   const field_parts::ScalarBounds* scalarBounds() const noexcept {

@@ -271,6 +271,7 @@ public:
       // Either reduce the resource for these, or share across different fields (in the same thread)
       TextWriter textWriter(inverter.getPostingsWriter());
       textWriter.startField(space, fieldInfo);
+      if constexpr (RecordEnds) textWriter.collectFrequentTerms(docsWithField);
       textWriter.setNorms(preparedNorms.textView());
       for (size_t tnum = 0; tnum < sz; tnum++) {
         auto term = terms[tnum];
