@@ -6,8 +6,12 @@
 #include "luxir/index/Inverter.h"
 #include "luxir/index/PostingsWriter.h"
 #include "luxir/reader/PostingsReader.h"
+#include "luxir/search/SearchOverrides.h"
+#include "luxir/server/JsonRequest.h"
+#include "luxir/server/JsonResponse.h"
 #include "luxir/reader/MonotonicPoints.h"
 #include "gtest/gtest.h"
+#include "test/CanonicalJson.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
@@ -2177,7 +2181,7 @@ TEST_F(IntColTest, denseAfterFlushAndMerge) {
         auto* fieldInfo = segment.postingsReader().fieldInfo(field);
         ASSERT_TRUE(fieldInfo != nullptr);
         IntColReader column(segment.postingsReader(), *fieldInfo);
-        EXPECT_EQ(field == "x_i", column.leafMeta().leafSum(0).has_value());
+        EXPECT_EQ(!fieldInfo->endValueRanks(), column.leafMeta().leafSum(0).has_value());
         EXPECT_EQ(dense[s], column.docsReader().allRows()) << field << " " << s;
         EXPECT_EQ(dense[s], column.docsWithField() == maxDoc) << field;
       }
@@ -2224,6 +2228,100 @@ TEST_F(IntColTest, denseAfterFlushAndMerge) {
                            UpdateMessage::COMMIT).success);
   ASSERT_TRUE(mergeAll());
   expectDense({true}, 18);
+}
+
+// A field declared multi-valued stores leaf sums where every doc holds one value.
+// Flush and merge agree on when, and an aggregate that reads the sums equals one
+// that decodes the values.
+TEST_F(IntColTest, leafSumsFollowTheValues) {
+  constexpr int32_t DOCS = 3 * IntColWriter::BLOCK_SIZE;
+  // Negative values, and sums past 64 bits in one leaf.
+  auto valueOf = [](int64_t i) { return i % 1000 < 700 ? INT64_MAX - i * 7919 : -i * i; };
+  for (bool deletes : {false, true}) {
+    for (int multiSegment : {-1, 0, 1}) {
+      SCOPED_TRACE(std::format("deletes={} multi={}", deletes, multiSegment));
+      CollectionHelper helper("leaf_sums");
+      helper.clear();
+      auto writer = helper.getIndexWriter();
+      writer->setMergeFactor(100);
+      std::map<int64_t, std::vector<int64_t>> expected;
+      for (int segment : {0, 1}) {
+        std::vector<Doc> docs;
+        for (int64_t i = segment * DOCS; i < (segment + 1) * DOCS; i++) {
+          std::vector<int64_t> values{valueOf(i)};
+          if (segment == multiSegment && i % 100 == 0) values.push_back(5);
+          std::vector<int64_t> small{i % 1000 - 300};
+          if (values.size() > 1) small.push_back(5000);
+          docs.push_back(flatdoc("id", std::to_string(i), "x_is", values, "y_is", small));
+          expected[i] = values;
+        }
+        ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+      }
+      if (deletes) {
+        std::vector<std::string> ids;
+        for (int64_t i = 50; i < 2 * DOCS; i += 5000) {
+          ids.push_back(std::to_string(i));
+          expected.erase(i);
+        }
+        ASSERT_TRUE(helper.deleteByIds(ids, UpdateMessage::COMMIT).success);
+      }
+      auto check = [&](std::vector<bool> sums) {
+        auto reader = writer->snapshots.readers.getReader();
+        ASSERT_EQ(sums.size(), reader->segments().size());
+        for (size_t s = 0; s < sums.size(); s++) {
+          auto& postings = reader->segments()[s].postingsReader();
+          IntColReader column(postings, *postings.fieldInfo("x_is"));
+          std::vector<int64_t> values((size_t)column.numValues());
+          IntColReader::SparseValues stored(column);
+          for (size_t i = 0; i < values.size(); i++) values[i] = stored.valueAt((int64_t)i);
+          const auto& leaves = column.leafMeta();
+          for (int64_t leaf = 0; leaf < leaves.numLeafZones(); leaf++) {
+            ASSERT_EQ(sums[s], leaves.leafSum(leaf).has_value()) << s;
+            if (!sums[s]) continue;
+            __int128 total = 0;
+            auto first = (size_t)(leaf * NumColumnFormat::LEAF_ZONE_SIZE);
+            for (size_t i = first; i < std::min(first + (size_t)NumColumnFormat::LEAF_ZONE_SIZE, values.size()); i++) total += values[i];
+            ASSERT_EQ(total, *leaves.leafSum(leaf)) << leaf;
+          }
+        }
+        int64_t total = 0, count = 0;
+        for (const auto& [id, values] : expected) {
+          total += id % 1000 - 300 + (values.size() > 1 ? 5000 : 0);
+          count += (int64_t)values.size();
+        }
+        std::array<std::string, 2> bodies;
+        for (bool walk : {false, true}) {
+          AggregateExecutionStats stats;
+          SearchOverridesGuard guard(aggregateExecutionStatsForTests, disableColumnSummaryAggregatesForTests);
+          aggregateExecutionStatsForTests = &stats;
+          disableColumnSummaryAggregatesForTests = walk;
+          auto req = localReq(helper.getSearchEngine());
+          parseQueryRequest(R"json({"ops":{"sum":"sum(sum(y_is))","avg":"sum(sum(y_is)) / sum(count(y_is))",
+              "big_sum":"sum(sum(x_is))","big_avg":"sum(sum(x_is)) / sum(count(x_is))"}})json", req->rawRequest(), req->mr);
+          req->collection("leaf_sums").execute(false);
+          ASSERT_OK(req);
+          const auto& ops = req->responses[0]->proto.ops;
+          EXPECT_EQ(total, std::get<int64_t>(ops.at("sum")->kind));
+          EXPECT_DOUBLE_EQ((double)total / (double)count, std::get<double>(ops.at("avg")->kind));
+          EXPECT_EQ(!walk && std::ranges::count(sums, true) > 0, stats.summaryLeaves.load() > 0);
+          bodies[walk] = canonicalJsonText(renderSearchResponseBody(req->responses[0]->proto));
+        }
+        EXPECT_EQ(bodies[1], bodies[0]);
+      };
+      bool single = multiSegment < 0;
+      check({multiSegment != 0, multiSegment != 1});
+      int64_t copied = 0;
+      Signal::listen("mergeNumericBlocksCopied", [&](void* blocks, void*, void*) -> void* {
+        copied += *(int64_t*)blocks;
+        return nullptr;
+      });
+      auto cleanup = scope_guard([] { Signal::unlisten("mergeNumericBlocksCopied"); });
+      CollectionHelper::UpdateBuilder merge;
+      ASSERT_TRUE(helper.submit(merge.commit(true, 1)).success);
+      check({single});
+      if (single && !deletes) { EXPECT_GT(copied, 0); }
+    }
+  }
 }
 
 TEST_F(IntColTest, exactLeafSumsFollowTheSketch) {

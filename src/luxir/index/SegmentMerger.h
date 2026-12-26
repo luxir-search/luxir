@@ -1522,11 +1522,11 @@ public:
       return routing + docsWithField * 2 + MergeCostModel::LIGHT_BYTES + rebuiltBytes + reorderBytes;
     }
     if (storage == FieldType::Storage::INT64) {
+      bool hasEndValueRanks = type == FieldType::INTERVAL
+          || std::ranges::any_of(fields, [](const auto& field) { return (bool)field.record->endValueRanks(); });
       rebuiltBytes += NumColumnWriter::indexBufferBytes(numValues, true,
-          IntColWriter::writesLeafSums(type, allFlags));
-      if (type == FieldType::INTERVAL || std::ranges::any_of(fields, [](const auto& field) {
-            return (bool)field.record->endValueRanks();
-          })) {
+          IntColWriter::writesLeafSums(type, hasEndValueRanks));
+      if (hasEndValueRanks) {
         rebuiltBytes += NumColumnWriter::indexBufferBytes(docsWithField, false, false);
       }
     }
@@ -3890,7 +3890,7 @@ private:
       int64_t first = rows.populatedRank();
       int32_t dest = rows.doc();
       if (canCopy && endOut % block == 0 &&
-          first % block == 0 && (!IntColWriter::writesLeafSums(type, field.flags) || input.column.leafMeta().leafSum(first / NumColumnFormat::LEAF_ZONE_SIZE)) &&
+          first % block == 0 && (!IntColWriter::writesLeafSums(type, hasEndValueRanks) || input.column.leafMeta().leafSum(first / NumColumnFormat::LEAF_ZONE_SIZE)) &&
           rows.takeDenseExtent(block)) {
         valuesWriter.copyBlock(input.column, first / block);
         sortedFields[source]->emittedValues += block;
