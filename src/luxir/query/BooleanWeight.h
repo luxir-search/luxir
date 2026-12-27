@@ -14114,6 +14114,17 @@ public:
                         uniformConstantCandidate, executionMode, scorePolicy);
   }
 
+  bool reopensCheaply() const noexcept override {
+    auto cheap = [](std::span<Query::Weight* const> weights) {
+      return std::ranges::all_of(weights, [](auto* weight) { return !weight || weight->reopensCheaply(); });
+    };
+    auto cached = [](std::span<FilterCache::Use* const> uses) {
+      return std::ranges::any_of(uses, [](auto* use) { return use != nullptr; });
+    };
+    return mandatoryCache.empty() && !cached(filterUses) && !cached(prohibitedUses)
+        && cheap(mandatoryWeights) && cheap(optionalWeights) && cheap(prohibitedWeights) && cheap(filterWeights);
+  }
+
   int64_t sparseFilteredTopKCostImpl(
       MemPool& targetPool, IndexReader::Segment& segment) override {
     if (!sparseFilteredTopKEligible) {

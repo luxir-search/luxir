@@ -647,6 +647,49 @@ TEST_F(TaskWorkTest, groupedTasksAndCallerStopOnCancellation) {
   });
 }
 
+// A makeTask with share() builds each published share whole, runs its children
+// from the last down, and stops at a failure or cancellation in any thread.
+TEST_F(TaskWorkTest, sharesAreBuiltWhole) {
+  FanoutGrainGuard grain(50'000);
+  oneapi::tbb::task_arena arena(1);
+  struct Work {
+    FanoutScope& scope;
+    std::array<int, 8>& completed;
+    int failAt;
+    int& built;
+
+    void run(size_t i) const {
+      if ((int)i == failAt) throw std::runtime_error("range failed");
+      completed[i]++;
+      if (i >= 6) taskClockNsForTests.fetch_add(30'000);
+    }
+    auto operator()(size_t i) { return [this, i] { run(i); }; }
+    auto share(size_t begin, size_t end) {
+      built++;
+      return [*this, begin, end] {
+        for (size_t i = end; i-- > begin && !scope.canceled();) run(i);
+      };
+    }
+  };
+  for (int failAt : {-1, 1, 5}) arena.execute([&] {
+    SCOPED_TRACE(failAt);
+    TaskClockGuard clock(0);
+    std::array<int, 8> completed{};
+    int built = 0;
+    auto go = [&] {
+      FanoutScope scope(nullptr, FanoutPolicy::ADAPTIVE);
+      Work work{scope, completed, failAt, built};
+      task_group_fanout(&scope, completed.size(), FanoutKind::EXHAUSTIVE, [](size_t) { return FanoutSize{1, 0}; }, work);
+      scope.join();
+    };
+    if (failAt < 0) go();
+    else EXPECT_THROW(go(), std::exception);
+    EXPECT_EQ(2, built);
+    if (failAt < 0) EXPECT_EQ((std::array<int, 8>{1, 1, 1, 1, 1, 1, 1, 1}), completed);
+    else EXPECT_EQ(0, completed[(size_t)failAt]);
+  });
+}
+
 TEST_F(TaskWorkTest, cancellationUsesTheSuppliedGroupContext) {
   for (auto policy : {FanoutPolicy::EVERY, FanoutPolicy::ADAPTIVE}) {
     FanoutGrainGuard grain(50'000);

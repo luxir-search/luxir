@@ -1037,15 +1037,16 @@ inline int64_t countMatchesWindowed(BulkScorer* bulk, DocSet* filter,
   return count;
 }
 
-// Count a windowed bulk's matches in [min, max). Later calls may count later,
-// disjoint ranges of the same bulk.
+// Count a windowed bulk's matches in [min, max), optionally adding them to
+// builder. Later calls may count later, disjoint ranges of the same bulk.
 inline int64_t countMatchesInRange(BulkScorer* bulk, DocSet* filter,
-                                   int32_t min, int32_t max) {
+                                   int32_t min, int32_t max,
+                                   DocSetBuilder* builder = nullptr) {
   assert(bulk != nullptr);
   int64_t count = 0;
   int32_t cursor = min;
   while (cursor != PostingsReader::END && cursor < max) {
-    int32_t next = bulk->countNextWindow(count, nullptr, filter, cursor, max);
+    int32_t next = bulk->countNextWindow(count, builder, filter, cursor, max);
     if (next == PostingsReader::END) break;
     assert(next > cursor);
     cursor = next;
@@ -1075,18 +1076,15 @@ void visitMatchesInRange(Query::Scorer* scorer, DocSet* filter,
 // Count an unscored pull scorer's matches in [min, max) that filter accepts.
 // Verification stays inside the range, so later calls may count later ranges.
 inline int64_t countMatchesInRange(Query::Scorer* scorer, DocSet* filter,
-                                   int32_t min, int32_t max) {
+                                   int32_t min, int32_t max,
+                                   DocSetBuilder* builder = nullptr) {
   int64_t count = 0;
-  visitMatchesInRange(scorer, filter, min, max, [&](int32_t) { count++; return true; });
+  visitMatchesInRange(scorer, filter, min, max, [&](int32_t doc) {
+    count++;
+    if (builder != nullptr) builder->add(doc);
+    return true;
+  });
   return count;
-}
-
-inline void collectCountWindowed(BulkScorer* bulk, DocSet* filter,
-                                 DocSetBuilder* builder,
-                                 auto& collector, int32_t maxDoc) {
-  assert(bulk != nullptr);
-  assert(collector.topCount == 0);
-  collector.hitCount += countMatchesWindowed(bulk, filter, builder, maxDoc);
 }
 
 enum class ConstantScoreDrain : uint8_t {

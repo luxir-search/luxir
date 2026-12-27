@@ -428,6 +428,8 @@ public:
       return targetPool.make<Supplier>(*this, segment);
     }
 
+    bool reopensCheaply() const noexcept override { return true; }
+
   };
 
   class Scorer final : public Query::Scorer {

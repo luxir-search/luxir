@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 #include <array>
+#include <atomic>
 #include <thread>
 
 #include "test/LuxirTest.h"
@@ -480,6 +481,49 @@ TEST_F(DocSetTest, lazyCardinalityIsSafeForConcurrentReaders) {
   EXPECT_EQ(500, builder.card());
   auto built = builder.build();
   EXPECT_EQ(500, built->cachedCard());
+}
+
+TEST_F(DocSetTest, rangesBuildTheSameSetAsOnePass) {
+  constexpr int32_t maxDoc = 30001;
+  for (int32_t step : {1, 3, 400, maxDoc}) {
+    SCOPED_TRACE(step);
+    DocSetBuilder serial(maxDoc), split(maxDoc);
+    for (int32_t doc = 0; doc < maxDoc; doc += step) serial.add(doc);
+    split.beginRanges();
+    std::atomic<int32_t> card = 0;
+    {
+      std::vector<std::jthread> threads;
+      for (int32_t i = 0; i < 3; i++) {
+        threads.emplace_back([&, i] {
+          auto part = DocSetBuilder::range(split);
+          auto [begin, end] = DomainPart{i, 3}.docs(maxDoc);
+          for (int32_t doc = (begin + step - 1) / step * step; doc < end; doc += step) {
+            part.add(doc);
+            card++;
+          }
+        });
+      }
+    }
+    split.finishRanges(card);
+    auto expected = serial.build(), actual = split.build();
+    EXPECT_EQ(expected->type, actual->type);
+    EXPECT_EQ(expected->card(), actual->card());
+    EXPECT_EQ(collect(*expected, maxDoc), collect(*actual, maxDoc));
+  }
+}
+
+TEST_F(DocSetTest, domainPartsCoverEveryDocOnce) {
+  for (int32_t size : {0, 1, 4096, 4097, 30001}) {
+    for (int32_t count : {1, 3, 7, 20}) {
+      int64_t next = 0;
+      for (int32_t i = 0; i < count; i++) {
+        auto [begin, end] = DomainPart{i, count}.of(size);
+        EXPECT_EQ(next, begin);
+        next = end;
+      }
+      EXPECT_EQ(size, next);
+    }
+  }
 }
 
 }  // namespace luxir::test

@@ -202,7 +202,9 @@ void publishFanoutShare(FanoutScope* tg, size_t begin, size_t end,
       task();
     });
   };
-  if (begin + 1 == end) {
+  if constexpr (requires { makeTask.share(begin, end); }) {
+    publish(withReadFrame(frame, [&] { return makeTask.share(begin, end); }));
+  } else if (begin + 1 == end) {
     publish(makeFanoutTask(frame, makeTask, begin));
   } else {
     std::vector<Task> tasks;
@@ -249,7 +251,10 @@ inline bool fanoutCallerStartsAtBack(const FanoutScope* tg) {
 /// Children are listed so the LAST is what the caller should run first.
 /// sizeOf(i) supplies relative work and extra steal cost in site-local units,
 /// only after credit is earned. makeTask runs on the caller, may read borrowed
-/// state, and returns a callable that owns its captures. Returns shares published.
+/// state, and returns a callable that owns its captures. A makeTask with
+/// share(begin, end) builds each published share whole instead, so that its
+/// children can share state: the callable runs children end - 1 down to begin
+/// and checks for cancellation between them. Returns shares published.
 template <typename SizeOf, typename MakeTask>
 size_t task_group_fanout(FanoutScope* tg, size_t n, FanoutKind kind,
                          SizeOf&& sizeOf, MakeTask&& makeTask) try {

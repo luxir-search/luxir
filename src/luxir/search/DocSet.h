@@ -805,6 +805,40 @@ public:
   }
 };
 
+// Part `index` of `count` consecutive parts of a segment's documents, so that
+// several threads can walk one domain. The parts of a walk cover every document
+// once, in document order. The default is the whole segment.
+struct DomainPart {
+  // Parts hold whole bitset words and whole numeric column blocks.
+  static constexpr int64_t ALIGN = 4096;
+
+  int32_t index = 0;
+  int32_t count = 1;
+
+  bool whole() const { return count == 1; }
+
+  // This part of [0, size).
+  std::pair<int64_t, int64_t> of(int64_t size) const {
+    if (whole()) return {0, size};
+    int64_t step = (size + count * ALIGN - 1) / (count * ALIGN) * ALIGN;
+    return {std::min(size, index * step), std::min(size, (index + 1) * step)};
+  }
+
+  std::pair<int32_t, int32_t> docs(int32_t maxDoc) const {
+    auto [begin, end] = of(maxDoc);
+    return {(int32_t)begin, (int32_t)end};
+  }
+
+  // This part of an array domain's docs.
+  std::span<int32_t> docs(ArrDocSet& domain, int32_t maxDoc) const {
+    auto all = domain.docs();
+    if (whole()) return all;
+    auto [begin, end] = docs(maxDoc);
+    auto first = std::ranges::lower_bound(all, begin);
+    return {first, std::ranges::lower_bound(first, all.end(), end)};
+  }
+};
+
 class DocSetBuilder {
   int32_t bitCard = 0;
   #ifndef NDEBUG
@@ -1082,6 +1116,39 @@ public:
     promoteToBits();
     orWindowWordsToBits(words, windowStart, windowEnd,
                         wordCard - appendBeforePromotion);
+  }
+
+  // Disjoint ranges of the set may be filled at once: beginRanges() on a
+  // builder without docs, then one range(builder) per filling thread, each
+  // adding only docs of its own 64-aligned ranges, then finishRanges() with
+  // the number of docs added. build() gives the same set as adding in order.
+  void beginRanges() {
+    assert(!bits && docs.empty());
+    promoteToBits();
+  }
+
+  static DocSetBuilder range(DocSetBuilder& whole) {
+    assert(whole.bitDocs);
+    DocSetBuilder part(whole.max);
+    part.bits = whole.bits;
+    return part;
+  }
+
+  void finishRanges(int32_t card) {
+    assert(bitDocs && bitCard == 0);
+    if (card > arrayLimit()) {
+      bitCard = card;
+      return;
+    }
+    docs.reserve((size_t) card);
+    for (size_t word = 0; word < FixedBitSet::sizeInWords(max); word++) {
+      for (uint64_t left = bits->words[word]; left != 0; left &= left - 1) {
+        docs.push_back((int32_t) (word * 64) + std::countr_zero(left));
+      }
+    }
+    assert((int32_t) docs.size() == card);
+    bitDocs.reset();
+    bits = nullptr;
   }
 
   std::unique_ptr<DocSet> build() {
