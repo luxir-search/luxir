@@ -27,6 +27,7 @@ class PairDocs {
 
 public:
   ~PairDocs();
+  static std::span<PairDocs> make(Query::Context& context, size_t count);
 
   DocSet* get() const { return made.load(std::memory_order_acquire); }
 
@@ -63,19 +64,72 @@ public:
     int32_t from, to;
   };
 
+  // The documents that a match with the pair can be, for whoever has more to go by: it has one of
+  // so many other places that lead.
+  class Domain {
+  public:
+    static constexpr size_t MOST_LEADS = 3;
+
+    // How many there are at most, for the price of reading them. All of the segment if it cannot
+    // tell them.
+    virtual int64_t most(IndexReader::Segment& segment, size_t leads) const = 0;
+    // Null if the request has no memory for them.
+    virtual DocSet* docs(IndexReader::Segment& segment, size_t leads) = 0;
+
+  protected:
+    ~Domain() = default;
+  };
+
   // How the documents are found, for tests. AUTO keeps those that were counted, and else
   // chooses by the price.
-  enum class Docs { AUTO, WINDOWS, WHOLE };
+  enum class Docs { AUTO, WINDOWS, WHOLE, DOMAIN };
   static inline Docs docsForTests = Docs::AUTO;
 
   // So many positions of the left term are held at a time, or four times as many if that is all.
   static inline size_t mostPositions = 1 << 18;
 
-  // The left term has the given size in the ranges.
+  // The left term has the given size in the ranges. With a domain, only its documents.
   static std::unique_ptr<DocSet> read(IndexReader::Segment& segment, const DecodedFieldRecord& field,
-      std::string_view left, std::string_view right, std::span<const Range> ranges, const PairSize& size);
-  static Query::Weight* weight(Query::Context& context, const Query& owner, CachedFieldInfo& field,
-      std::string_view left, std::string_view right, const CountedSplit& plan);
+      std::string_view left, std::string_view right, std::span<const Range> ranges, const PairSize& size,
+      DocSet* domain = nullptr);
+
+  // Reads a begun split forward, for one consumer: in windows, or all that he can want at once as
+  // soon as that costs less than the windows ahead.
+  class Reader {
+  public:
+    // The documents that have the split, or null as long as windows are cheaper. A match with it
+    // has one of so many other places from now on, and of no more later. Without any the
+    // documents can be all that are left.
+    virtual DocSet* settle(size_t leads) = 0;
+    // The same documents for who reads all their positions, which takes longer than to find the
+    // documents first if there are many in the domain. Null if there are few, or no domain.
+    virtual DocSet* within(size_t leads) = 0;
+    // The documents of [from, to) in ascending order, or those that are possible, which gives the
+    // first one from a document on. The last range can be asked for again.
+    virtual void read(int32_t from, int32_t to, std::function_ref<int32_t(int32_t)> possible,
+                      std::function_ref<void(int32_t)> found) = 0;
+
+  protected:
+    ~Reader() = default;
+  };
+
+  // A begun split of one field, as it was counted. Its readers share the sets that they read.
+  class Split {
+  public:
+    CachedFieldInfo& field;
+    std::string_view left, right;
+    CountedSplit counted;
+    Domain* domain;  // null if there is none
+    RequestMemTracker& memory;
+    std::span<PairDocs> inDomain;  // by segment and leads
+
+    Split(Query::Context& context, CachedFieldInfo& field, std::string_view left, std::string_view right,
+          const CountedSplit& counted, Domain* domain = nullptr);
+
+    // Null if no document has it.
+    Reader* open(MemPool& pool, IndexReader::Segment& segment, const Query::Demand& demand);
+  };
+
   static Query::Weight* phraseWeight(Query::Context& context, const Query& owner, CachedFieldInfo& field,
       std::span<const std::string_view> terms, std::span<const int32_t> positions, std::string_view prefix,
       std::span<const PrefixUseStats::Segment> frequencies, int64_t prefixDocFreq, int32_t flags, float multiplier);

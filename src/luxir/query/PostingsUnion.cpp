@@ -33,6 +33,38 @@ void gatherUnionPostings(const TermsEnum::PostingsState& state, std::span<uint64
   docs.intoBitSet(bits, 0, maxDoc);
 }
 
+ListUnion::ListUnion(int32_t maxDoc, int64_t most)
+    : many(most > bitsetCost(maxDoc) ? std::make_unique<RAMBitDocSet>(maxDoc) : nullptr), maxDoc(maxDoc) {}
+
+std::span<uint64_t> ListUnion::bits() const {
+  return many ? std::span(many->mutableBits().words, FixedBitSet::sizeInWords(maxDoc)) : std::span<uint64_t>{};
+}
+
+void ListUnion::add(const TermsEnum::PostingsState& list) {
+  if (many) return gatherUnionPostings(list, bits(), maxDoc);
+  if (list.docsStart == list.docsEnd) {
+    few.push_back(list.pulsedDoc);
+    return;
+  }
+  DocsOnlyEnum docs(list);
+  for (int32_t doc = docs.next(); doc != PostingsReader::END; doc = docs.next()) few.push_back(doc);
+}
+
+void ListUnion::add(const DocSet& docs) {
+  auto words = bits();
+  docs.forEach([&](int32_t doc) LUXIR_INLINE {
+    if (words.empty()) few.push_back(doc);
+    else words[(size_t)doc >> 6] |= 1ULL << (doc & 63);
+  });
+}
+
+std::unique_ptr<DocSet> ListUnion::build() {
+  if (many) return std::move(many);
+  std::ranges::sort(few);
+  few.erase(std::ranges::unique(few).begin(), few.end());
+  return std::make_unique<ArrDocSet>(std::move(few));
+}
+
 namespace {
 
 void countPosition(PositionalUnion::Stats& counts) {

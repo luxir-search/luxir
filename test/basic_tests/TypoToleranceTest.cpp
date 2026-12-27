@@ -2525,13 +2525,14 @@ TEST_F(TypoToleranceTest, begunSplitsHoweverTheyAreRead) {
       }
     }
     indexProximityScorers(docs.size() / (1 + rng() % 2) + 1);
-    for (auto from : {Docs::AUTO, Docs::WINDOWS, Docs::WHOLE}) {
+    for (auto from : {Docs::AUTO, Docs::WINDOWS, Docs::WHOLE, Docs::DOMAIN}) {
       PrefixPair::docsForTests = from;
-      for (bool old : {false, true}) {
-        Oracle::Query q{.places = {{"bladeru", (int32_t)old, Oracle::Link::SPACE, false, true}},
+      for (int32_t before : {0, 1, 2}) {
+        Oracle::Query q{.places = {{"bladeru", before, Oracle::Link::SPACE, false, true}},
                         .fields = {{.name = "title_w", .weight = 1.4f}, {.name = "body_w"}}, .tie = 0.1f};
-        if (old) q.places.insert(q.places.begin(), {"old", 0});
-        q.omissions = old && round >= 2;
+        if (before > 0) q.places.insert(q.places.begin(), {"old", 0});
+        if (before > 1) q.places.insert(q.places.begin() + 1, {rng() % 2 ? "runner" : "bladerunner", 1});
+        q.omissions = before && round >= 2;
         proximityFields(q);
         SCOPED_TRACE(std::format("round {}, documents {}: {}", round, (int)from, describe(q)));
         checkScorers(q);
@@ -4166,6 +4167,44 @@ TEST_F(TypoToleranceTest, completionBounds) {
   auto ids = std::get<api::ColStr>(req->docList()->columns.at("id").kind).v;
   EXPECT_EQ(std::to_string(docs.size() - 1), ids.front());
   EXPECT_LT(SkipStats::typoDocsScored, (int64_t)docs.size() / 2);
+}
+
+// A split is read in windows until the floor tells whether every match has the rare word. Here only
+// a few have it. The best of the others come last, and what comes first scores almost as much.
+TEST_F(TypoToleranceTest, bestSplitsWithoutTheRareWord) {
+  constexpr size_t BEST = 10, RARE = 12000;
+  docs.resize(5 * RARE);
+  for (size_t i = 0; i < docs.size(); i++) {
+    auto& tokens = docs[i].fields["body_w"].emplace_back();
+    auto add = [&](const char* word) { tokens.push_back({word, (int32_t)tokens.size()}); };
+    if (i % 10 == 0) {
+      if (i % RARE == 0) add("old");
+      while (tokens.size() < 200) add("other");
+    } else {
+      add("blade");
+      add("runner");
+      if (i < docs.size() - BEST - 1) add("other");
+    }
+  }
+  indexDocs(docs.size());
+  Oracle::Query q{.places = {{"old", 0}, {"bladeru", 1, Oracle::Link::SPACE, false, true}}, .fields = {{.name = "body_w"}}, .omissions = 1};
+  Typed typed(q, rules());
+  TypoQuery query(typed.words, q.tie, q.minMatch);
+  numbered = {&query};
+  auto clear = scope_guard([] { numbered.clear(); });
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":{"numbered_typo":{"n":0,"threshold":1000,"max_missing":1}},"limit":10,"count_limit":0,"fields":["id"]})",
+                    req->rawRequest(), req->mr);
+  req->collection("main").execute(-2);
+  ASSERT_OK(req);
+  ASSERT_EQ((int64_t)BEST, req->docList()->row_count);
+  size_t rare = 0;
+  for (auto id : std::get<api::ColStr>(req->docList()->columns.at("id").kind).v) {
+    size_t doc = std::stoul(std::string(id));
+    if (doc % RARE == 0) rare++;
+    else EXPECT_GE(doc, docs.size() - BEST - 1);
+  }
+  EXPECT_EQ(docs.size() / RARE, rare);
 }
 
 TEST_F(TypoToleranceTest, completionLengthBounds) {

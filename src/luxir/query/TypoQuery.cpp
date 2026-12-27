@@ -60,8 +60,10 @@ float completionPrice(float weight, const Similarity::BM25Scorer& bm25, int32_t 
 
 class TypoWeight final : public Query::Weight {
 public:
+  // The terms that begin with a word, or a begun split.
   struct Completion {
-    Query::Weight& source;
+    Query::Weight* source;
+    PrefixPair::Split* split;
     std::span<const PrefixUseStats::Segment> segments;
     int32_t first, end;
     size_t slot;
@@ -127,6 +129,34 @@ public:
     uint8_t minNorm = 0;
 
     int32_t end() const { return first + places; }
+    bool covers(int32_t place) const { return first <= place && place < end(); }
+  };
+
+  // The documents that have one of the places that lead beside an edge. They depend on what this
+  // list allows, so its next step finds its own.
+  class Beside final : public PrefixPair::Domain {
+    const TypoWeight& weight;
+    int32_t first, end;
+    std::span<PairDocs> found;  // by segment and leads
+    RequestMemTracker& memory;
+
+  public:
+    Beside(Query::Context& context, const TypoWeight& weight, const Spellings::Edge& edge)
+        : weight(weight), first(edge.first), end(edge.end()), found(PairDocs::make(context, context.numSegments() * MOST_LEADS)),
+          memory(context.planningContext().memoryTracker) {
+      static_assert(MOST_LEADS == TypoQuery::MAX_OMISSIONS + 1);
+    }
+
+    int64_t most(IndexReader::Segment& segment, size_t count) const override {
+      if (count > MOST_LEADS) return segment.maxDoc();
+      auto leads = weight.leadsBeside(segment, first, end, count);
+      return weight.readable(segment, leads, first, end) ? leads.docs : segment.maxDoc();
+    }
+    DocSet* docs(IndexReader::Segment& segment, size_t count) override {
+      return found[(size_t)segment.ord * MOST_LEADS + count - 1].getOrMake(memory, segment.maxDoc(), [&] {
+        return weight.readLeads(segment, weight.leadsBeside(segment, first, end, count), first, end);
+      });
+    }
   };
 
 private:
@@ -177,6 +207,7 @@ public:
       if (type && type->type() == FieldType::TEXT) lengths.enable(Paths(query));
     }
     for (const Spellings::Edge& edge : query.spellings(context).edges) {
+      Beside* beside = nullptr;
       alternatives.clear();
       proximityAlternatives.clear();
       // Here a word that was typed with a point inside is found in pieces.
@@ -221,11 +252,12 @@ public:
             // Constant-score membership, with access to the lazy supplier
             // arms if scoring will only ask for a small part of the segment.
             auto* source = prefix.createWeight(scored ? Query::NEED_SCORES | Query::ALLOW_PRUNING : 0);
-            a.completion = pool.make<Completion>(Completion{*source, prefix.segments(), edge.first, edge.end(), completions++});
+            a.completion = pool.make<Completion>(Completion{source, nullptr, prefix.segments(), edge.first, edge.end(), completions++});
           } else if (s.begun) {
             auto upper = a.counted->upper;
-            auto* source = PrefixPair::weight(context, query, *fields[f], s.term, s.second, *a.counted);
-            a.completion = pool.make<Completion>(Completion{*source, {}, edge.first, edge.end(), completions++, upper});
+            if (!beside) beside = pool.make<Beside>(context, *this, edge);
+            auto* pair = pool.make<PrefixPair::Split>(context, *fields[f], s.term, s.second, *a.counted, beside);
+            a.completion = pool.make<Completion>(Completion{nullptr, pair, {}, edge.first, edge.end(), completions++, upper});
           }
           if (!scored) continue;
           std::array<CachedTermInfo*, 2> ends = {};  // the terms of a pair, or of a row's first and last letter
@@ -325,7 +357,7 @@ public:
     if (!completions) return;
     for (const Edge& edge : edges) {
       for (const Alternative& a : edge.alternatives) {
-        if (a.completion) a.completion->source.releaseSegmentState(segment);
+        if (a.completion && a.completion->source) a.completion->source->releaseSegmentState(segment);
       }
     }
   }
@@ -338,6 +370,25 @@ public:
       for (int32_t p = edge.first; p < edge.end(); p++) docs[(size_t)p] += inEdge;
     }
     return docs;
+  }
+
+  // The one that fewest documents have comes first.
+  std::vector<int32_t> placesByCost(IndexReader::Segment& segment) const {
+    auto docs = placeCosts(segment);
+    std::vector<int32_t> places(docs.size());
+    std::iota(places.begin(), places.end(), 0);
+    std::ranges::stable_sort(places, {}, [&](int32_t p) { return docs[(size_t)p]; });
+    return places;
+  }
+
+  // Of each edge the first of its places in such an order.
+  std::vector<size_t> ranksOfEdges(std::span<const int32_t> order) const {
+    std::vector<size_t> ranks(order.size()), first(edges.size(), order.size());
+    for (size_t i = 0; i < order.size(); i++) ranks[(size_t)order[i]] = i;
+    for (size_t e = 0; e < edges.size(); e++) {
+      for (int32_t p = edges[e].first; p < edges[e].end(); p++) first[e] = std::min(first[e], ranks[(size_t)p]);
+    }
+    return first;
   }
 
   // How many documents may match in a segment: those of the places that fewest
@@ -353,25 +404,70 @@ public:
     return std::min(most, std::accumulate(docs.begin(), docs.begin() + (ptrdiff_t)paths.omissible() + 1, (int64_t)0));
   }
 
+  // Places beside those of an edge of which every match with it has one. None if there are not
+  // enough of them, or they are in no fewer documents than there are.
+  struct Leads {
+    std::vector<int32_t> places = {};
+    int64_t docs;  // that have them, added up
+  };
+
+  // Such a match has one of the first `count`, or it is known to have a needed one.
+  Leads leadsBeside(IndexReader::Segment& segment, int32_t first, int32_t end, size_t count) const {
+    auto docs = placeCosts(segment);
+    Paths paths(query);
+    Leads leads{.docs = segment.maxDoc()};
+    auto offer = [&](std::span<const int32_t> places) {
+      int64_t sum = 0;
+      for (int32_t p : places) sum += docs[(size_t)p];
+      if (sum < leads.docs) leads = {{places.begin(), places.end()}, sum};
+    };
+    auto others = placesByCost(segment);
+    std::erase_if(others, [&](int32_t p) { return first <= p && p < end; });
+    if (count > 0 && count <= others.size()) offer(std::span(others).first(count));
+    for (const int32_t& p : others) if (!paths.mayMiss((size_t)p)) offer({&p, 1});
+    return leads;
+  }
+
+  // Calls with what stands for one of these places beside the edge, until told to stop.
+  template<class Visit>
+  bool eachLead(const Leads& leads, int32_t first, int32_t end, Visit&& visit) const {
+    for (const Edge& edge : edges) {
+      if (edge.first < end && first < edge.end()) continue;
+      if (!std::ranges::any_of(leads.places, [&](int32_t p) { return edge.covers(p); })) continue;
+      for (const Alternative& a : edge.alternatives) if (!visit(a)) return false;
+    }
+    return true;
+  }
+
+  // Whether they can be read without the terms of a beginning.
+  bool readable(IndexReader::Segment& segment, const Leads& leads, int32_t first, int32_t end) const {
+    return !leads.places.empty() && eachLead(leads, first, end, [&](const Alternative& a) {
+      return !a.completion && (!a.phrase || a.docs(segment.ord) || a.halves[0]);
+    });
+  }
+
+  std::unique_ptr<DocSet> readLeads(IndexReader::Segment& segment, const Leads& leads, int32_t first, int32_t end) const {
+    ListUnion docs(segment.maxDoc(), leads.docs);
+    eachLead(leads, first, end, [&](const Alternative& a) {
+      if (a.docFreq(segment) == 0) return true;
+      if (auto* counted = a.docs(segment.ord)) {
+        docs.add(*counted);
+        return true;
+      }
+      auto* term = a.info;
+      if (a.phrase) term = *std::ranges::min_element(a.halves, {}, [&](auto* half) { return half->docFreq(segment.ord); });
+      docs.add(*term->docsState((size_t)segment.ord));
+      return true;
+    });
+    return docs.build();
+  }
+
   // An alternative already covers its own places. The other places constrain
   // its candidates, including paths that can omit words.
   Query::Demand demandFor(IndexReader::Segment& segment, const Query::Demand& parent,
                           int32_t first, int32_t end) const {
-    auto bounds = placeCosts(segment);
-    Paths paths(query);
     Query::Demand demand = parent;
-    int64_t otherBound = segment.maxDoc();
-    size_t other = 0;
-    for (size_t p = 0; p < bounds.size(); p++) {
-      if ((size_t)first <= p && p < (size_t)end) continue;
-      if (!paths.mayMiss(p)) otherBound = std::min(otherBound, bounds[p]);
-      else bounds[other++] = bounds[p];
-    }
-    if (other > paths.omissible()) {
-      auto least = bounds.begin() + (ptrdiff_t)paths.omissible() + 1;
-      std::partial_sort(bounds.begin(), least, bounds.begin() + (ptrdiff_t)other);
-      otherBound = std::min(otherBound, std::accumulate(bounds.begin(), least, (int64_t)0));
-    }
+    int64_t otherBound = leadsBeside(segment, first, end, Paths(query).omissible() + 1).docs;
     demand.candidates = std::min(demand.candidates, otherBound);
     if (!demand.drains && otherBound < segment.maxDoc()) {
       double windows = (double)((std::min<int64_t>(demand.span, segment.maxDoc()) + DocsEnumMeta::L1_DOCS - 1)
@@ -412,10 +508,8 @@ class DropCheck {
   Pricing& prices;
 
 public:
-  DropCheck(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, Query::SupplierExecutionMode mode,
-            size_t completions)
-      : prices(*pool.make<Pricing>(pool, weight, segment, Query::Demand{}, mode,
-                                   pool.make_span_zeroed<CompletionState>(completions))) {}
+  DropCheck(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, Query::SupplierExecutionMode mode)
+      : prices(*pool.make<Pricing>(pool, weight, segment, Query::Demand{}, mode, completionStates(pool, weight, segment))) {}
 
   // The documents ascend, also from call to call. A provider has a floor for each.
   void check(std::span<const int32_t> docs, ScoreFloorProvider* provider, float floor) {
@@ -517,8 +611,9 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
   double priced = 0;                 // documents, up to then
   bool signposts = true;             // for a caller that skips along with other clauses
   // Each goes through the segment on its own.
-  enum class DroppedBy { PRICE, CEILING, LENGTH, PLACES };
-  std::array<DropCheck<Pricing>*, 4> checks = {};
+  enum class DroppedBy { PRICE, CEILING, LENGTH, PLACES, WINDOW };
+  std::array<DropCheck<Pricing>*, 5> checks = {};
+  int32_t checkedTo = 0;
 
   // The parent whose factors the ceilings know.
   ScoreFloorProvider* factors() const { return provider && provider->hasCeilings() ? provider : nullptr; }
@@ -562,7 +657,7 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
 
   // What is wanted by these lanes, or without scores.
   Matches::Wanted wantedBy(uint32_t lanes) {
-    if (prices == nullptr) return without ? Matches::Wanted{ALL_READINGS, 0} : open().widest();
+    if (prices == nullptr) return without ? Matches::Wanted{ALL_READINGS, 0, 1} : open().widest();
     return lanes == 0 ? Matches::Wanted{} : prices->wantedBy(lanes);
   }
 
@@ -571,27 +666,23 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
     return tally != nullptr && tally->counts() ? open().widest() : Matches::Wanted{};
   }
 
-  static Matches::Wanted both(const Matches::Wanted& a, const Matches::Wanted& b) {
-    size_t omissible = std::max(a.omissible, b.omissible);
-    return {omissible > 0 ? ALL_READINGS : (uint8_t)(a.readings | b.readings), omissible};
+  static Matches::Wanted both(Matches::Wanted a, Matches::Wanted b) {
+    size_t omissible = std::max<size_t>(a.omissible, b.omissible);
+    return {omissible > 0 ? ALL_READINGS : (uint8_t)(a.readings | b.readings), omissible, std::max<size_t>(a.leads, b.leads)};
   }
 
   // Adds the matches of [from, to) to those of the window, in the order that they are
   // asked for: what is wanted for its score, and what else is read.
-  int32_t gather(const Matches::Wanted& read, const Matches::Wanted& wanted, int32_t from, int32_t to) {
-    int32_t after = matches->read(read, from, to);
+  void gather(Matches::Wanted read, Matches::Wanted wanted, int32_t from, int32_t to) {
+    matches->read(read, from, to);
     if (all) matches->addComplete(wanted.readings, window());
     else if (wanted.readings != 0) matches->addEnough(window());
-    if (found == nullptr) return after;
-    if (!all) {
-      matches->addEnough(found->complete);
-      return after;
-    }
+    if (found == nullptr) return;
+    if (!all) return matches->addEnough(found->complete);
     matches->addComplete(read.readings, found->complete);
-    if (omissions == 0) return after;
+    if (omissions == 0) return;
     if (read.omissible > 0) matches->addLacking(found->complete, found->lacking);
     for (size_t k = 0; k < wanted.omissible; k++) addWindow(found->lacking[k]);
-    return after;
   }
 
   void addWindow(const Bits& bits) {
@@ -658,10 +749,15 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
         windowEnd = target + 1;
         nextWindowTarget = window.start;
         if (SkipStats::enabled) SkipStats::typoDocsPassedOver += window.start - target;
+        if (checksDrops()) checkPassed();
         return;
       }
       here = window.start > target ? 0 : prices->lanesFrom(window.limits, floor);
       windowEnd = window.end = std::min(windowEnd, window.start > target ? window.start : window.end);
+    }
+    if (looks()) {
+      highest = prices->getHighest();
+      lanes = prices->lanesFrom(highest, floor);
     }
     forFound([this](Bits& bits) { std::fill_n(bits.begin(), words(), 0); });
     int32_t docs = windowEnd - windowStart;
@@ -672,7 +768,6 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
     if (narrowed) here = prices->lanesFrom(window.limits, floor);
     Matches::Wanted wanted = wantedBy(here);
     Matches::Wanted read = both(wanted, counted);
-    int32_t after = windowEnd;
     [[maybe_unused]] int32_t runs = 1;
     if (ceilings == nullptr && ceilingsPay()) {
       open().divide();
@@ -680,21 +775,22 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
       if constexpr (positional) positions = prices;
       ceilings = pool.make<TextCeilings>(pool, weight, segment, *prices, positions, *matches, factors());
     }
-    open().begin(windowStart, windowEnd);
+    // Further on there may be others that are wanted, if not here.
+    const Matches::Wanted rest = both(wantedBy(lanes), counted);
+    open().begin(windowStart, windowEnd, rest);
     if (window.passed.none()) {
-      after = gather(read, wanted, windowStart, windowEnd);
+      gather(read, wanted, windowStart, windowEnd);
     } else {
       docs = runs = 0;
       window.forRuns(true, [&](int32_t from, int32_t to) {
         runs++;
-        int32_t more = gather(read, wanted, from, to);
-        if (to == windowEnd) after = more;
+        gather(read, wanted, from, to);
         docs += to - from;
       });
     }
-    // Further on there may be others that are wanted, if not here.
-    nextWindowTarget = read.includes(both(wantedBy(lanes), counted)) ? after : windowEnd;
+    nextWindowTarget = matches->nextOf(rest, windowEnd);
     if (filter != nullptr) forFound([this](Bits& bits) { domain.intersect(filter, bits, windowStart, windowEnd); });
+    if (checksDrops() && this->looks()) checkPassed();
     if (counts) addToTally();
     limits = window.limits;
     if (prices == nullptr || here == 0) return;
@@ -774,9 +870,25 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
     checkDropped(by, dropped, provider);
   }
 
+  // Of the documents up to the next window all but those that were gathered.
+  [[gnu::cold]] void checkPassed() {
+    std::vector<int32_t> passed;
+    const int32_t from = std::max(windowStart, checkedTo);
+    checkedTo = std::max(from, std::min(std::max(windowEnd, nextWindowTarget), maxDoc));
+    for (int32_t doc = from; doc < checkedTo; doc++) {
+      if (doc >= windowEnd || !(windowBits[(size_t)(doc - windowStart) >> 6] >> ((doc - windowStart) & 63) & 1)) passed.push_back(doc);
+    }
+    if (filter != nullptr) {
+      std::vector<int32_t> wanted;
+      DocSetProbe(filter).intersect(passed, [&](int32_t doc, int32_t) { wanted.push_back(doc); });
+      passed.swap(wanted);
+    }
+    checkDropped(DroppedBy::WINDOW, passed, nullptr);
+  }
+
   [[gnu::cold]] void checkDropped(DroppedBy by, std::span<const int32_t> docs, ScoreFloorProvider* provider) {
     auto*& check = checks[(size_t)by];
-    if (check == nullptr) check = pool.make<DropCheck<Pricing>>(pool, weight, segment, mode, expansions.size());
+    if (check == nullptr) check = pool.make<DropCheck<Pricing>>(pool, weight, segment, mode);
     check->check(docs, provider, floor);
   }
 
@@ -842,6 +954,8 @@ class TypoScorer final : public WindowScorer<TypoScorer<Pricing>, TypoQuery::Sco
       if (from >= windowEnd) {
         from = domain.next(filter, std::max(from, nextWindowTarget));
         if (from >= upTo) break;
+        // Of a split that is read in windows only the last one is known, so what is in it is priced first.
+        if (filled > done && std::ranges::any_of(expansions, &CompletionState::inWindows)) score();
         fillWindow(from, upTo);
         Look::raise(gathered, limits);
       }
@@ -1072,8 +1186,10 @@ public:
     if (from < limit) {
       windowStart = windowEnd = limit;
       sorted = false;
-      open().begin(start, limit);
-      nextWindowTarget = matches->read(wantedBy(lanes), from, limit);
+      const auto wanted = wantedBy(lanes);
+      open().begin(start, limit, wanted);
+      matches->read(wanted, from, limit);
+      nextWindowTarget = matches->nextOf(wanted, limit);
       Bits& to = *(Bits*)words.data();
       if (all) matches->addComplete(matches->widest().readings, to);
       else matches->addEnough(to);
@@ -1292,7 +1408,7 @@ Query::Scorer* TypoWeight::buildScorer(MemPool& pool, IndexReader::Segment& segm
                                       Query::SupplierExecutionMode mode) {
   if (mostMatches(segment) == 0) return nullptr;
   demand.drains |= !needsScores();
-  auto expansions = completions ? pool.make_span_zeroed<CompletionState>(completions) : CompletionStates{};
+  auto expansions = completionStates(pool, *this, segment);
   if (proximity) {
     auto* prices = pool.make<ProximityPrices>(pool, *this, segment, demand, mode, expansions);
     return pool.make<TypoScorer<ProximityPrices>>(pool, *this, segment, prices, demand, mode, expansions);

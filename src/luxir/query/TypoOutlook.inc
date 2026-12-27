@@ -96,6 +96,7 @@ class Outlook {
     looked = affords(far, lanes, expect(windows.end - doc), windows.end - doc, mostBlocks, prices.farMasks());
     if (!looked) return;
     prices.look(windows, Outline::FAR, lanes, mostBlocks, byLimit(wide), nullptr, floor);
+    if (many == FIRST && prices.mayLack(lanes)) prices.settle();
     for (size_t w = 0; w < windows.count(); w++) {
       if (prices.lanesFrom(limitsOf(wide, w), floor) == 0) far.saved += expect(1 << WIDE);
     }

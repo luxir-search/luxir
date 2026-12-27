@@ -94,7 +94,7 @@ public:
 
   // The positions owed to a document come first, in order.
   void owe(int32_t position) { owed.push_back((uint32_t)position << 1); }
-  void add(int32_t doc) {
+  LUXIR_INLINE void add(int32_t doc) {
     if (owed.size() == starts.back()) return;
     docs.push_back(doc);
     starts.push_back(owed.size());
@@ -241,7 +241,7 @@ public:
         if (doc != wanted) continue;
       }
       if (!all(doc)) continue;
-      if (eligible(doc, lead->docs.termFreq())) {
+      if (eligible(doc)) {
         owePositions(candidates);
         candidates.add(doc);
       }
@@ -370,7 +370,7 @@ class PairScorer final : public WindowScorer<PairScorer, Query::Scorer> {
     }
     candidates.clear();
     nextWindowTarget = std::max(windowEnd, literals.collect(candidates, from, windowEnd, everyDoc,
-        [&](int32_t doc, int32_t tf) { return floor == 0 || bm25->score((float)tf, norm(doc)) >= floor; }));
+        [&](int32_t doc) { return floor == 0 || bm25->score((float)literals.leadingDocs().termFreq(), norm(doc)) >= floor; }));
     suffix.read(candidates);
     candidates.supplied([&](int32_t doc, int32_t tf) {
       int32_t bit = doc - windowStart;
@@ -403,9 +403,6 @@ int64_t suffixCost(const PairSize& pair) {
   return pair.ends.sum + pair.ends.terms * UnionGatherer::LIST_COST;
 }
 
-// Of a bitset over the segment. Two cache lines are a posting.
-int64_t bitsetCost(int32_t maxDoc) { return maxDoc / 1024; }
-
 // The lists that have documents in one of so many equal parts of the segment. Each part opens
 // them again.
 double openedLists(const PairSize& pair, double parts) {
@@ -420,8 +417,17 @@ int64_t positionsAtOnce(const PairSize& pair) {
   return pair.leftPositions > 4 * part ? part : 4 * part;
 }
 
-// Of all positions of the left word.
-int64_t leftFirstCost(const PairSize& pair) {
+// Of finding the left word in so many documents, or in all of its own.
+double advanceCost(const PairSize& pair, double docs) {
+  constexpr double SEARCH = 5;
+  return docs * SEARCH + std::min(docs, (double)pair.leftDocs / Postings::DOCS_BLOCK_SIZE) * UnionGatherer::BLOCK_COST;
+}
+
+// Of all positions of the left word, or of those in a domain.
+int64_t leftFirstCost(const PairSize& pair, int32_t maxDoc, int64_t domain) {
+  if (domain < maxDoc) {
+    return (int64_t)(advanceCost(pair, (double)domain) + (double)domain * pair.leftDocs / maxDoc * SEEK_COST);
+  }
   double parts = 1 + (double)(pair.leftPositions / positionsAtOnce(pair));
   return pair.leftPositions + (int64_t)((parts - 1) * openedLists(pair, parts) * OPEN_COST);
 }
@@ -429,111 +435,98 @@ int64_t leftFirstCost(const PairSize& pair) {
 // Beside a left word that is frequent, the documents of the suffix are found first, and the
 // positions of the word are read in those only, of which there are so many by chance. If there
 // are more, that costs no more than all positions.
-int64_t suffixFirstCost(const PairSize& pair, int32_t maxDoc) {
-  double both = pair.leftDocs * -std::expm1(-(double)pair.ends.sum / maxDoc);
-  return suffixCost(pair) + (int64_t)(both * SEEK_COST) + std::min(pair.ends.sum, bitsetCost(maxDoc));
+int64_t suffixFirstCost(const PairSize& pair, int32_t maxDoc, int64_t domain) {
+  double ends = (double)domain * -std::expm1(-(double)pair.ends.sum / maxDoc);
+  double both = ends * pair.leftDocs / maxDoc;
+  return suffixCost(pair) + (int64_t)(both * SEEK_COST) + std::min(pair.ends.sum, ListUnion::bitsetCost(maxDoc));
 }
 
-bool wholePays(const PairSize& pair, int32_t maxDoc, const Query::Demand& demand) {
-  double all = maxDoc / WINDOW + 1;
+// Of the suffix's positions in the documents that have both words by chance, of so many. About
+// 110 ns each on pages of text.
+double bothCost(const PairSize& pair, int32_t maxDoc, double docs) {
+  constexpr double OPEN_POSITIONS = 25;
+  return docs * ((double)pair.ends.sum / maxDoc) * ((double)pair.leftDocs / maxDoc) * OPEN_POSITIONS;
+}
+
+// Of the suffix lists for candidates in so many documents side by side.
+double endsCost(const PairSize& pair, int32_t maxDoc, int32_t docs) {
+  double parts = (double)maxDoc / docs;
+  return (double)pair.ends.sum / parts + openedLists(pair, parts) * OPEN_COST + bothCost(pair, maxDoc, docs);
+}
+
+double windowCost(const PairSize& pair, int32_t maxDoc) {
+  int32_t docs = std::min(WINDOW, maxDoc);
+  return (double)pair.leftPositions * docs / maxDoc + endsCost(pair, maxDoc, docs);
+}
+
+// The windows into which a reader is expected to look.
+double windowsAhead(int32_t maxDoc, const Query::Demand& demand) {
   double windows = (double)(std::min<int64_t>(demand.span, maxDoc) / WINDOW + 1);
   if (!demand.drains && demand.expectedWindows >= 0) windows = std::min(windows, (double)demand.expectedWindows);
-  windows = std::min(windows, (double)demand.candidates);
-  double window = (double)(pair.leftPositions + pair.ends.sum) / all + openedLists(pair, all) * OPEN_COST;
-  int64_t whole = suffixCost(pair) + std::min(leftFirstCost(pair), suffixFirstCost(pair, maxDoc)) + bitsetCost(maxDoc);
-  return (double)whole <= windows * window;
+  return std::min(windows, (double)demand.candidates);
 }
 
-// The documents of a segment that have a term with the prefix, in order. If they are few, a bitset
-// of a large segment costs more to clear and to search than all lists.
-std::vector<int32_t> readFewEnds(IndexReader::Segment& segment, const DecodedFieldRecord& field, std::string_view prefix) {
-  std::vector<int32_t> docs;
-  SuffixLists::each(segment, field, prefix, [&](const State& state) {
-    if (state.docsStart == state.docsEnd) {
-      docs.push_back(state.pulsedDoc);
-    } else {
-      DocsOnlyEnum list(state);
-      for (int32_t doc = list.next(); doc != END; doc = list.next()) docs.push_back(doc);
-    }
-    return true;
-  });
-  std::ranges::sort(docs);
-  return docs;
+// Of all documents at once, or of all in a domain that is read first.
+int64_t wholeCost(const PairSize& pair, int32_t maxDoc, int64_t domain) {
+  return suffixCost(pair) + std::min(leftFirstCost(pair, maxDoc, domain), suffixFirstCost(pair, maxDoc, domain))
+      + (int64_t)bothCost(pair, maxDoc, (double)domain) + ListUnion::bitsetCost(maxDoc) + (domain < maxDoc ? domain : 0);
 }
 
-std::unique_ptr<RAMBitDocSet> readEnds(IndexReader::Segment& segment, const DecodedFieldRecord& field, std::string_view prefix) {
-  int32_t maxDoc = segment.maxDoc();
-  auto docs = std::make_unique<RAMBitDocSet>(maxDoc);
-  std::span words(docs->mutableBits().words, FixedBitSet::sizeInWords(maxDoc));
+// The documents of a segment that have a term with the prefix.
+std::unique_ptr<DocSet> readEnds(IndexReader::Segment& segment, const DecodedFieldRecord& field, std::string_view prefix, int64_t most) {
+  ListUnion docs(segment.maxDoc(), most);
+  auto words = docs.bits();
+  if (words.empty()) {
+    SuffixLists::each(segment, field, prefix, [&](const State& state) {
+      docs.add(state);
+      return true;
+    });
+    return docs.build();
+  }
   MemPool pool;
   TermsEnum terms(pool, segment.postingsReader(), field);
   PrefixTermsEnum suffix(terms, prefix);
   size_t visited = 0;
   while (suffix.next()) {
     if ((visited++ & 255) == 0) pollReadRequest();
-    terms.addShortLists(suffix.acceptedRun(), words, maxDoc, [&](const State& list) { gatherUnionPostings(list, words, maxDoc); });
+    terms.addShortLists(suffix.acceptedRun(), words, segment.maxDoc(), [&](const State& list) { docs.add(list); });
   }
-  return docs;
+  return docs.build();
 }
 
-class PairWeight final : public Query::Weight {
+class QuoteWeight final : public Query::Weight {
   CachedFieldInfo& field;
-  std::span<const std::string_view> terms;
   std::span<const int32_t> positions;
   std::string_view prefix;
-  CountedSplit plan;
+  std::span<const int32_t> upper;  // by segment, documents with the prefix
   std::span<CachedTermInfo*> literals;
-  RequestMemTracker& memory;
   const Similarity::BM25Scorer* sim = nullptr;
   const Similarity::BM25Scorer* normFree = nullptr;
 
   int64_t cost(IndexReader::Segment& segment) const {
-    int64_t upper = plan.upper[(size_t)segment.ord];
-    for (auto* term : literals) upper = std::min(upper, term ? (int64_t)term->docFreq(segment.ord) : 0);
-    return upper;
-  }
-
-  // Reads all documents of the segment at once if that costs no more than the windows into
-  // which this reader is expected to look. Null if it does not pay.
-  DocSet* whole(IndexReader::Segment& segment, const Query::Demand& demand) const {
-    if (plan.segments.empty()) return nullptr;
-    if (auto* docs = plan.docs(segment.ord)) return docs;
-    auto& pair = plan.segments[(size_t)segment.ord];
-    using Docs = PrefixPair::Docs;
-    if (PrefixPair::docsForTests == Docs::AUTO ? !wholePays(pair.size, segment.maxDoc(), demand)
-        : PrefixPair::docsForTests == Docs::WINDOWS) return nullptr;
-    const auto* record = field.segInfos.at(segment);
-    if (!record || !FieldType::hasPositions(record->flags)) return nullptr;
-    return pair.docs.getOrMake(memory, segment.maxDoc(), [&] {
-      Signal::emit("begunSplitDocs");
-      std::array all{PrefixPair::Range{0, segment.maxDoc()}};
-      return PrefixPair::read(segment, *record, terms.front(), prefix, all, pair.size);
-    });
+    int64_t most = upper[(size_t)segment.ord];
+    for (auto* term : literals) most = std::min(most, term ? (int64_t)term->docFreq(segment.ord) : 0);
+    return most;
   }
 
   class Supplier final : public Query::ScorerSupplier {
-    PairWeight& weight;
+    QuoteWeight& weight;
     IndexReader::Segment& segment;
 
     class Plan final : public Query::ScorerPlan {
       const Supplier& supplier;
-      DocSet* docs = nullptr;
 
       Query::Scorer* buildScorer(MemPool& target) override {
-        docs = supplier.weight.whole(supplier.segment, demand());
-        return docs ? QueryPrep::createDocSetScorer(target, docs, supplier.segment)
-                    : supplier.weight.createScorer(target, supplier.segment);
+        return supplier.weight.createScorer(target, supplier.segment);
       }
 
     public:
-      DocSet* exactDocSet() const override { return docs; }
-
       Plan(const Supplier& supplier, const Query::PlanContext& context, Query::ScorerShape shape, int64_t docs)
         : Query::ScorerPlan(context, shape, docs), supplier(supplier) {}
     };
 
   public:
-    Supplier(PairWeight& weight, IndexReader::Segment& segment) : weight(weight), segment(segment) {}
+    Supplier(QuoteWeight& weight, IndexReader::Segment& segment) : weight(weight), segment(segment) {}
     int64_t cost() override { return weight.cost(segment); }
     Query::ScorerShape describeScorer(const Query::PlanContext& context) const override {
       return {
@@ -557,16 +550,12 @@ class PairWeight final : public Query::Weight {
   };
 
 public:
-  PairWeight(Query::Context& context, const Query& owner, CachedFieldInfo& field,
+  QuoteWeight(Query::Context& context, const Query& owner, CachedFieldInfo& field,
       std::span<const std::string_view> terms, std::span<const int32_t> positions,
-      std::string_view prefix, CountedSplit plan, bool quote, int32_t flags = 0, float multiplier = 1.0f,
-      int64_t prefixDocFreq = 0)
-    : Query::Weight(context, owner, flags),
-      field(field), terms(terms), positions(positions), prefix(prefix), plan(plan),
-      memory(context.planningContext().memoryTracker) {
+      std::string_view prefix, std::span<const int32_t> upper, int64_t prefixDocFreq, int32_t flags, float multiplier)
+    : Query::Weight(context, owner, flags), field(field), positions(positions), prefix(prefix), upper(upper),
+      literals(context.pool.make_span<CachedTermInfo*>(terms.size())) {
     if (!needsScores()) traits |= IS_CONSTANT_SCORING;
-    if (!quote) return;
-    literals = context.pool.make_span<CachedTermInfo*>(terms.size());
     Similarity similarity(field.bm25);
     double idf = 0;
     for (size_t i = 0; i < terms.size(); i++) {
@@ -581,24 +570,14 @@ public:
   }
 
   Query::Scorer* createScorerImpl(MemPool& pool, IndexReader::Segment& segment) override {
-    if (auto* set = plan.docs(segment.ord)) return QueryPrep::createDocSetScorer(pool, set, segment);
     if (cost(segment) == 0) return nullptr;
     const auto* record = field.segInfos.at(segment);
     if (!record || !FieldType::hasPositions(record->flags)) return nullptr;
     boost::container::small_vector<const State*, 8> states;
-    State first;
-    if (literals.empty()) {
-      MemPool scratch;
-      TermsEnum termsEnum(scratch, segment.postingsReader(), *record);
-      if (!termsEnum.seek(terms.front())) return nullptr;
-      first = termsEnum.postingsState();
-      states.push_back(&first);
-    } else {
-      for (auto* literal : literals) {
-        auto state = literal->boundPostings((size_t)segment.ord);
-        if (!state || !*state) return nullptr;
-        states.push_back(*state);
-      }
+    for (auto* literal : literals) {
+      auto state = literal->boundPostings((size_t)segment.ord);
+      if (!state || !*state) return nullptr;
+      states.push_back(*state);
     }
     auto* words = pool.make<Literals>(pool, std::span<const State* const>(states), positions);
     auto* suffix = pool.make<SuffixLists>(pool, segment, *record, prefix);
@@ -615,13 +594,129 @@ public:
 
   Query::ScorerSupplier* scorerSupplierImpl(MemPool& pool, IndexReader::Segment& segment,
                                            Query::SupplierExecutionMode) override {
-    if (auto* set = plan.docs(segment.ord)) return pool.make<QueryPrep::DocSetSupplier>(set, segment);
-    if (cost(segment) == 0) return nullptr;
-    return pool.make<Supplier>(*this, segment);
+    return cost(segment) == 0 ? nullptr : pool.make<Supplier>(*this, segment);
+  }
+};
+
+constexpr std::array<int32_t, 2> SPLIT_POSITIONS{0, 1};
+
+class SplitReader final : public PrefixPair::Reader {
+  // While the documents to read can still become few, windows may take so much of the price of all.
+  static constexpr double WAIT = 0.1;
+  static constexpr double LIST_ENTRY = 10;  // of a list that is made ready for windows
+
+  PrefixPair::Split& split;
+  MemPool& pool;
+  IndexReader::Segment& segment;
+  const DecodedFieldRecord& record;
+  CountedSplit::Segment& pair;
+  DocSet* set = nullptr;
+  bool drains;
+  bool refused = false;  // there was no memory for a set
+  double window;
+  double windows;        // of those that are expected
+  double spent = 0;
+  double all;            // of all documents at once
+  double some = 0;       // of those in the domain
+  double least = 0;      // of those that are left if a match has all places
+  size_t priced = (size_t)-1;  // for so many leads
+
+  // For windows.
+  State state;
+  Literals* literals = nullptr;
+  SuffixLists* suffix = nullptr;
+  Candidates* candidates = nullptr;
+  int32_t passed = 0;  // the documents before it were read
+
+  double domainCost(size_t leads) const {
+    int64_t most = split.domain && leads > 0 ? split.domain->most(segment, leads) : segment.maxDoc();
+    return most < segment.maxDoc() ? (double)wholeCost(pair.size, segment.maxDoc(), most) : all;
+  }
+
+  bool hasDomain(size_t leads) const { return split.domain && leads > 0 && leads <= PrefixPair::Domain::MOST_LEADS; }
+  PairDocs& inDomain(size_t leads) { return split.inDomain[(size_t)segment.ord * PrefixPair::Domain::MOST_LEADS + leads - 1]; }
+
+  DocSet* readSet(size_t leads) {
+    auto* within = leads > 0 ? split.domain->docs(segment, leads) : nullptr;
+    auto& docs = within ? inDomain(leads) : pair.docs;
+    auto* read = docs.getOrMake(split.memory, segment.maxDoc(), [&] {
+      Signal::emit(within ? "begunSplitDomain" : "begunSplitDocs");
+      std::array all{PrefixPair::Range{0, segment.maxDoc()}};
+      return PrefixPair::read(segment, record, split.left, split.right, all, pair.size, within);
+    });
+    refused = read == nullptr;
+    return read;
+  }
+
+public:
+  SplitReader(PrefixPair::Split& split, MemPool& pool, IndexReader::Segment& segment, const DecodedFieldRecord& record,
+              const State& state, const Query::Demand& demand)
+      : split(split), pool(pool), segment(segment), record(record), pair(split.counted.segments[(size_t)segment.ord]),
+        drains(demand.drains), window(windowCost(pair.size, segment.maxDoc())), windows(windowsAhead(segment.maxDoc(), demand) * window),
+        all((double)wholeCost(pair.size, segment.maxDoc(), segment.maxDoc())), state(state) {}
+
+  DocSet* settle(size_t leads) override {
+    if (set || (set = pair.docs.get()) || refused) return set;
+    using Docs = PrefixPair::Docs;
+    auto how = PrefixPair::docsForTests;
+    if (how == Docs::AUTO) {
+      if (hasDomain(leads) && (set = inDomain(leads).get())) return set;
+      if (priced != leads) {
+        some = domainCost(leads);
+        if (priced == (size_t)-1) least = domainCost(1);
+        priced = leads;
+      }
+      double now = std::min(all, some);
+      // Who has gone past what was expected of him goes on for as long again.
+      if (now > std::max(windows - spent, spent)) return nullptr;
+      if (!drains && leads != 1 && least < now / 2 && spent + window < now * WAIT) return nullptr;
+      how = some < all ? Docs::DOMAIN : Docs::WHOLE;
+    }
+    if (how == Docs::WINDOWS) return nullptr;
+    bool within = how == Docs::DOMAIN && split.domain && leads > 0 && split.domain->most(segment, leads) < segment.maxDoc();
+    return set = readSet(within ? leads : 0);
+  }
+
+  DocSet* within(size_t leads) override {
+    if (set || (set = pair.docs.get()) || refused || !hasDomain(leads)) return set;
+    if (auto* docs = inDomain(leads).get()) return docs;
+    int64_t most = split.domain->most(segment, leads);
+    if (most >= segment.maxDoc()) return nullptr;
+    using Docs = PrefixPair::Docs;
+    auto how = PrefixPair::docsForTests;
+    if (how == Docs::AUTO && most > pair.size.ends.terms && domainCost(leads) < all / 2) how = Docs::DOMAIN;
+    return how == Docs::DOMAIN ? readSet(leads) : nullptr;
+  }
+
+  void read(int32_t from, int32_t to, std::function_ref<int32_t(int32_t)> possible,
+            std::function_ref<void(int32_t)> found) override {
+    if (!literals) {
+      std::array states{(const State*)&state};
+      literals = pool.make<Literals>(pool, states, SPLIT_POSITIONS);
+      suffix = pool.make<SuffixLists>(pool, segment, record, split.right);
+      candidates = pool.make<Candidates>(pool, false);
+      spent += LIST_ENTRY * pair.size.ends.terms;
+    }
+    if (from < passed) {
+      candidates->supplied([&](int32_t doc, int32_t) { if (from <= doc && doc < to && possible(doc) == doc) found(doc); });
+      from = passed;
+    }
+    if (from >= to) return;
+    candidates->clear();
+    literals->collect(*candidates, from, to, possible, [](int32_t) { return true; });
+    passed = to;
+    if (candidates->empty()) return;
+    spent += (double)candidates->positions() + endsCost(pair.size, segment.maxDoc(), to - from);
+    suffix->read(*candidates);
+    candidates->supplied([&](int32_t doc, int32_t) { found(doc); });
   }
 };
 
 }  // namespace
+
+std::span<PairDocs> PairDocs::make(Query::Context& context, size_t count) {
+  return {arenaCreate<std::unique_ptr<PairDocs[]>>(context.arena(), std::make_unique<PairDocs[]>(count))->get(), count};
+}
 
 PairDocs::~PairDocs() {
   if (memory) memory->release(charged);
@@ -658,15 +753,15 @@ DocSet* PairDocs::getOrMake(RequestMemTracker& tracker, int32_t maxDoc, std::fun
 // The suffix lists are read in one pass, or in parts if the positions are too many to be held at
 // a time.
 std::unique_ptr<DocSet> PrefixPair::read(IndexReader::Segment& segment, const DecodedFieldRecord& field,
-    std::string_view left, std::string_view right, std::span<const Range> ranges, const PairSize& size) {
-  static constexpr std::array<int32_t, 2> positions{0, 1};
-  DocSetBuilder result(segment.maxDoc());
+    std::string_view left, std::string_view right, std::span<const Range> ranges, const PairSize& size, DocSet* domain) {
+  const int32_t maxDoc = segment.maxDoc();
+  DocSetBuilder result(maxDoc);
   MemPool pool;
   TermsEnum terms(pool, segment.postingsReader(), field);
   if (ranges.empty() || !terms.seek(left)) return result.build();
   const State state = terms.postingsState();
   std::array states{&state};
-  Literals literals(pool, states, positions);
+  Literals literals(pool, states, SPLIT_POSITIONS);
   Candidates candidates(pool, false);
   const auto most = (size_t)positionsAtOnce(size);
   std::optional<SuffixLists> parts;
@@ -690,34 +785,49 @@ std::unique_ptr<DocSet> PrefixPair::read(IndexReader::Segment& segment, const De
     for (auto [from, to] : ranges) {
       while (from < to) {
         auto end = (int32_t)std::min<int64_t>((int64_t)from + WINDOW, to);
-        from = literals.collect(candidates, from, end, following, [](int32_t, int32_t) { return true; });
+        from = literals.collect(candidates, from, end, following, [](int32_t) { return true; });
         if (candidates.positions() >= most) match(false);
       }
     }
   };
-  if (leftFirstCost(size) <= suffixFirstCost(size, segment.maxDoc())) {
+  // The documents in which to look for the left word.
+  std::unique_ptr<DocSet> ends;
+  int64_t docs = domain ? domain->card() : maxDoc;
+  if (suffixFirstCost(size, maxDoc, docs) < leftFirstCost(size, maxDoc, docs)) {
+    ends = readEnds(segment, field, right, size.ends.sum);
+    if (domain) {
+      std::array both{domain, ends.get()};
+      ends = DocSet::intersect(both);
+    }
+    domain = ends.get();
+  }
+  if (!domain) {
     collect(everyDoc);
-  } else if (size.ends.sum <= bitsetCost(segment.maxDoc())) {
-    auto ends = readFewEnds(segment, field, right);
-    collect([&, at = std::as_const(ends).data()](int32_t doc) mutable {
-      const int32_t* end = ends.data() + ends.size();
+  } else if (const auto* few = asArray(domain)) {
+    collect([end = few->docs().data() + few->docs().size(), at = few->docs().data()](int32_t doc) mutable {
       at = screaming::gallopLowerBound(at, end, doc);
       return at == end ? END : *at;
     });
   } else {
-    auto ends = readEnds(segment, field, right);
-    collect([&](int32_t doc) { return ends->bits().nextSetBit(doc); });
+    collect([&bits = ((const BitDocSet*)domain)->bits()](int32_t doc) { return bits.nextSetBit(doc); });
   }
   match(true);
   return result.build();
 }
 
-Query::Weight* PrefixPair::weight(Query::Context& context, const Query& owner, CachedFieldInfo& field,
-    std::string_view left, std::string_view right, const CountedSplit& plan) {
-  static constexpr std::array<int32_t, 2> positions{0, 1};
-  auto terms = context.pool.make_span<std::string_view>(1);
-  terms.front() = left;
-  return context.pool.make<PairWeight>(context, owner, field, terms, positions, right, plan, false);
+PrefixPair::Split::Split(Query::Context& context, CachedFieldInfo& field, std::string_view left, std::string_view right,
+    const CountedSplit& counted, Domain* domain)
+  : field(field), left(left), right(right), counted(counted), domain(domain), memory(context.planningContext().memoryTracker),
+    inDomain(domain ? PairDocs::make(context, context.numSegments() * Domain::MOST_LEADS) : std::span<PairDocs>{}) {}
+
+PrefixPair::Reader* PrefixPair::Split::open(MemPool& pool, IndexReader::Segment& segment, const Query::Demand& demand) {
+  if (counted.upper[(size_t)segment.ord] == 0) return nullptr;
+  const auto* record = field.segInfos.at(segment);
+  if (!record || !FieldType::hasPositions(record->flags)) return nullptr;
+  MemPool scratch;
+  TermsEnum terms(scratch, segment.postingsReader(), *record);
+  if (!terms.seek(left)) return nullptr;
+  return pool.make<SplitReader>(*this, pool, segment, *record, terms.postingsState(), demand);
 }
 
 Query::Weight* PrefixPair::phraseWeight(Query::Context& context, const Query& owner, CachedFieldInfo& field,
@@ -725,8 +835,7 @@ Query::Weight* PrefixPair::phraseWeight(Query::Context& context, const Query& ow
     std::span<const PrefixUseStats::Segment> frequencies, int64_t prefixDocFreq, int32_t flags, float multiplier) {
   auto upper = context.pool.make_span<int32_t>(frequencies.size());
   std::ranges::transform(frequencies, upper.begin(), [](const auto& stats) { return stats.upper(); });
-  return context.pool.make<PairWeight>(context, owner, field, terms, positions, prefix, CountedSplit{upper},
-                                        true, flags, multiplier, prefixDocFreq);
+  return context.pool.make<QuoteWeight>(context, owner, field, terms, positions, prefix, upper, prefixDocFreq, flags, multiplier);
 }
 
 }  // namespace luxir

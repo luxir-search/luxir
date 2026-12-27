@@ -138,7 +138,7 @@ public:
   WordsReader(MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment, bool matched, MatchKey finest,
               const Query::Demand& demand)
       : pool(pool), weight(weight), segment(segment), demand(demand), paths(weight.getQuery()), states(paths) {
-    auto expansions = pool.make_span_zeroed<CompletionState>(weight.getCompletions());
+    auto expansions = completionStates(pool, weight, segment);
     std::vector<Edge> found;
     std::vector<Group> groups;
     std::vector<SpellingDocs> present;

@@ -103,6 +103,8 @@ public:
     for (int32_t& doc : docs) doc = list.nextDoc();
   }
 
+  float most() const { return highest; }
+
   // Raises the score of each window that may have a document. Windows ascend. A list
   // with more than mostBlocks is looked at by groups.
   void raise(const Windows& windows, Distance distance, int64_t mostBlocks, float* to) {
@@ -330,6 +332,12 @@ public:
   using Distance = TermOutline::Distance;
   static constexpr Distance FAR = TermOutline::FAR, CLOSE = TermOutline::CLOSE;
 
+  // Of any document, if the terms were looked at.
+  float highest(const TypoWeight::Alternative& a) const {
+    if (a.completion || !lists[0]) return std::numeric_limits<float>::infinity();
+    return lists[1] ? std::min(lists[0]->most(), lists[1]->most()) : lists[0]->most();
+  }
+
   // Raises the score of each window where a term may have a document.
   void raise(const TypoWeight::Alternative& a, MemPool& pool, const TypoWeight& weight, IndexReader::Segment& segment,
              const Windows& windows, Distance distance, int64_t mostBlocks, float* to,
@@ -429,7 +437,7 @@ private:
     std::fill_n(whole, size, NO_MATCH);
     if (lists[0]) lists[0]->raise(windows, distance, mostBlocks, whole);
     bool begunPair = !a.completion->pairUpper.empty();
-    const auto* docs = begunPair ? asArray(a.docs(segment.ord)) : nullptr;
+    const auto* docs = begunPair ? asArray(expansion.exactSet()) : nullptr;
     auto known = docs ? counted.in(*docs, windows, distance) : std::bitset<PRICE_BATCH>();
     int32_t maxDoc = segment.maxDoc();
     NormMask set{};
@@ -492,8 +500,9 @@ public:
   static constexpr int32_t BATCH = PRICE_BATCH;
   using Floats = std::array<float, BATCH>;
   // The most that a document can have: with all places by each lane, then with some by
-  // how many it lacks. If enough places are any so many, there is one limit for all.
-  using Limits = std::array<float, std::size(READINGS) + TypoQuery::MAX_OMISSIONS>;
+  // how many it lacks, and of those without the first places, that fewest documents have, by how
+  // many. If enough places are any so many, there is one limit for all.
+  using Limits = std::array<float, std::size(READINGS) + 2 * TypoQuery::MAX_OMISSIONS>;
 
 private:
   struct PairScorer {
@@ -535,6 +544,7 @@ private:
     int32_t places;
     size_t begin;  // of its rows, field by field
     size_t end;
+    size_t rank;   // of its places, by how few documents have them: the first one
     std::array<float, std::size(READINGS)> highest = {};  // by this lane or a later one
   };
 
@@ -575,6 +585,7 @@ private:
 
   struct CandidatePrice {
     const TypoWeight::Alternative* alternative;
+    float most = std::numeric_limits<float>::infinity();  // that a document has, as far as known
     TermQuery::Scorer* scorer = nullptr;
     PairScorer* pairs = nullptr;
 
@@ -621,6 +632,11 @@ private:
             int32_t doc = wanted.docs[(size_t)i];
             if (window->has(doc)) offer(doc, i);
           }
+          return last;
+        }
+        if (a.completion->split) {
+          expansion.find(prices.pool, prices.weight, prices.segment, prices.demand,
+                         std::span(wanted.docs).first((size_t)wanted.count), offer);
           return last;
         }
         auto* cursor = expansion.priceCursor(prices.pool, prices.weight, prices.segment, *a.completion,
@@ -983,9 +999,38 @@ private:
       }
     }
     if (!paths.all()) return scoreEnough(limits[0].data(), size);
+    limitLacking(limits, size);
+  }
+
+  // The limits of documents that lack places, from the best parts. Without the first places they
+  // are those of the segment, as long as the others allow as much: that decides early enough
+  // which places lead, and is no work for each window.
+  void limitLacking(std::span<Floats> limits, size_t size) {
     std::span<const Floats> last = follow(states, size, [this](const Edge& edge) { return bestPart(edge); });
-    for (size_t k = 1; k <= paths.omissions; k++) {
-      for (size_t i = 0; i < size; i++) limits[wholes() + k - 1][i] = times(omissionFactors[k], last[k][i]);
+    Floats most;
+    std::fill_n(most.begin(), size, NO_MATCH);
+    for (size_t k = paths.omissions; k > 0; k--) {
+      Floats& limit = limits[wholes() + k - 1];
+      Floats& withoutFirst = limits[wholes() + paths.omissions + k - 1];
+      for (size_t i = 0; i < size; i++) {
+        limit[i] = times(omissionFactors[k], last[k][i]);
+        most[i] = std::max(most[i], limit[i]);
+        withoutFirst[i] = std::min(most[i], highest[wholes() + paths.omissions + k - 1]);
+      }
+    }
+  }
+
+  // The limits of the segment, after those of one row that has everything at its highest.
+  void setHighest(std::span<const Floats> limits) {
+    highest.fill(NO_MATCH);
+    for (size_t l = 0; l < limits.size(); l++) highest[l] = limits[l][0];
+    if (!paths.all()) return;
+    for (size_t first = 1; first <= paths.omissions; first++) {
+      std::span<const Floats> last = follow(states, 1, [&](const Edge& edge) {
+        return edge.rank < first ? nullptr : bestPart(edge);
+      });
+      float& most = highest[wholes() + paths.omissions + first - 1] = NO_MATCH;
+      for (size_t k = first; k <= paths.omissions; k++) most = std::max(most, times(omissionFactors[k], last[k][0]));
     }
   }
 
@@ -995,14 +1040,13 @@ private:
       row.found = true;
       (*row.scores)[0] = NO_MATCH;
       for (size_t t = row.begin; t < row.end; t++) {
-        float score = terms[t].highest(segment, weight, row.minNorm);
-        (*row.scores)[0] = std::max((*row.scores)[0], score);
+        terms[t].most = std::min(terms[t].most, outlines[t].highest(*terms[t].alternative));
+        (*row.scores)[0] = std::max((*row.scores)[0], terms[t].most);
       }
     }
     std::array<Floats, std::tuple_size_v<Limits>> limits;
     limitRows((1u << this->limits()) - 1, std::span(limits).first(this->limits()), 1);
-    highest.fill(NO_MATCH);
-    for (size_t l = 0; l < this->limits(); l++) highest[l] = limits[l][0];
+    setHighest(std::span(limits).first(this->limits()));
     if (parts.empty()) return;
     for (Edge& edge : edges) {
       for (size_t l = lanes.size(); l-- > 0;) {
@@ -1272,6 +1316,7 @@ public:
     }
     lanes = lanes.first(kept);
 
+    const auto ranks = paths.omissions > 0 ? weight.ranksOfEdges(weight.placesByCost(segment)) : std::vector<size_t>(present.size());
     std::vector<CandidatePrice> allTerms;
     std::vector<Row> allRows;
     edges = pool.make_span<Edge>(present.size());
@@ -1289,9 +1334,10 @@ public:
                              .blocks = 0, .pairs = 0, .scores = pool.make<Floats>()});
         }
         allTerms.emplace_back(a).addCost(allRows.back(), segment);
+        allTerms.back().most = allTerms.back().highest(segment, weight, from.minNorm);
         allRows.back().end++;
       }
-      edges[e] = {.first = from.first, .places = from.places, .begin = begin, .end = allRows.size()};
+      edges[e] = {.first = from.first, .places = from.places, .begin = begin, .end = allRows.size(), .rank = ranks[e]};
       paths.reachBack(from.places);
     }
     terms = pool.copy_span(std::span(allTerms));
@@ -1316,12 +1362,17 @@ public:
   void drain() { demand.drains = true; }
 
   // How many limits there are.
-  size_t limits() const { return wholes() + (paths.all() ? paths.omissions : 1); }
+  size_t limits() const { return wholes() + (paths.all() ? 2 * paths.omissions : 1); }
   // Of any document of the segment.
   const Limits& getHighest() const { return highest; }
 
-  // The limits by which a document can have its floor or more, as bits: the lanes of
-  // those that have all places, and behind them the numbers of places lacked.
+  // Whether a document by these lanes may lack a place.
+  bool mayLack(uint32_t wantedLanes) const { return paths.omissions > 0 && wantedLanes >> wholes() != 0; }
+  // What the terms have in the segment is known once they were looked at. The limits are lower
+  // then, and fewer places may lead.
+  void settle() { imagine(); }
+
+  // The limits by which a document can have its floor or more, as bits.
   uint32_t lanesFrom(const Limits& limits, float floor) const {
     uint32_t from = 0;
     for (size_t l = 0; l < this->limits(); l++) from |= (uint32_t)(limits[l] > NO_MATCH && limits[l] >= floor) << l;
@@ -1330,9 +1381,12 @@ public:
 
   // What such documents have.
   Matches::Wanted wantedBy(uint32_t wantedLanes) const {
-    if (!paths.all()) return {ALL_READINGS, paths.omissible()};
-    if (uint32_t most = wantedLanes >> wholes(); most != 0) return {ALL_READINGS, (size_t)std::bit_width(most)};
-    Matches::Wanted wanted;
+    if (!paths.all()) return {ALL_READINGS, paths.omissible(), paths.omissible() + 1};
+    if (uint32_t lacking = wantedLanes >> wholes(); lacking != 0) {
+      const auto most = (size_t)std::bit_width(lacking & ((1u << paths.omissions) - 1));
+      return {ALL_READINGS, most, std::min(most, (size_t)std::countr_one(lacking >> paths.omissions)) + 1};
+    }
+    Matches::Wanted wanted(0, 0, 1);
     for (; wantedLanes != 0; wantedLanes &= wantedLanes - 1) {
       wanted.readings |= bitOf(lanes[(size_t)std::countr_zero(wantedLanes)].reading);
     }

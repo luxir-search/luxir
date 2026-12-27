@@ -10,8 +10,10 @@
 #include "luxir/query/PrefixPair.h"
 #include "luxir/query/PrefixQuery.h"
 #include "luxir/query/TypoQuery.h"
+#include "luxir/server/JsonRequest.h"
 #include "luxir/util/Signal.h"
 #include "test/CollectionHelper.h"
+#include "test/LocalReq.h"
 #include "test/LuxirTest.h"
 #include "test/TestUtils.h"
 
@@ -83,6 +85,18 @@ TEST_F(PrefixPairTest, ranges) {
     auto& field = *context.getCachedFieldInfo("body_w");
     for (auto& segment : reader->segments()) {
       const auto& having = expected[(size_t)segment.ord];
+      std::array<std::unique_ptr<DocSet>, 3> domains;  // all documents, few and many
+      for (size_t d = 1; d < domains.size(); d++) {
+        std::vector<int32_t> docs;
+        for (int32_t doc = 0; doc < segment.maxDoc(); doc++) if (rng() % (d == 1 ? 50 : 3) == 0) docs.push_back(doc);
+        if (d == 1) {
+          domains[d] = std::make_unique<ArrDocSet>(std::move(docs));
+        } else {
+          auto bits = std::make_unique<RAMBitDocSet>(segment.maxDoc());
+          for (int32_t doc : docs) bits->mutableBits().set(doc);
+          domains[d] = std::move(bits);
+        }
+      }
       for (size_t most : {1, 20, 200}) {
         std::vector<int32_t> cuts{0, segment.maxDoc()};
         while (cuts.size() < most) cuts.push_back((int32_t)(rng() % (uint32_t)segment.maxDoc()));
@@ -95,56 +109,75 @@ TEST_F(PrefixPairTest, ranges) {
         }
         // Positions are read first, or after the endings that are said to be few or many.
         for (auto [positions, ends] : {std::pair(0LL, 0LL), {1LL << 30, 1LL << 40}, {1LL << 40, 0}, {1LL << 40, 1 << 20}}) {
-          found.clear();
-          PrefixPair::read(segment, *field.segInfos.at(segment), "left", "ri", ranges, {.ends = {.sum = ends}, .leftPositions = positions})
-              ->forEach([&](int32_t doc) { found.push_back(doc); });
-          EXPECT_EQ(within, found) << "round " << round << ", ranges " << ranges.size() << ", positions " << positions << ", ends " << ends;
+          for (auto& domain : domains) {
+            PairSize size{.ends = {.sum = ends}, .leftDocs = positions ? segment.maxDoc() : 0, .leftPositions = positions};
+            auto wanted = within;
+            if (domain) std::erase_if(wanted, [&](int32_t doc) { return !domain->get(doc); });
+            found.clear();
+            PrefixPair::read(segment, *field.segInfos.at(segment), "left", "ri", ranges, size, domain.get())
+                ->forEach([&](int32_t doc) { found.push_back(doc); });
+            EXPECT_EQ(wanted, found) << "round " << round << ", ranges " << ranges.size() << ", positions " << positions
+                                     << ", ends " << ends << ", domain " << &domain - domains.data();
+          }
         }
       }
     }
   }
 }
 
-TEST_F(PrefixPairTest, windowsAndWhole) {
+// What is possible and the leading places leave few documents of a segment, or many.
+TEST_F(PrefixPairTest, windowsAndSets) {
   using Docs = PrefixPair::Docs;
+  struct Some final : PrefixPair::Domain {
+    std::unique_ptr<DocSet> some;
+    int64_t most(IndexReader::Segment&, size_t) const override { return some->card(); }
+    DocSet* docs(IndexReader::Segment&, size_t) override { return some.get(); }
+  };
   SearchOverridesGuard guard(PrefixPair::docsForTests);
   for (int round = 0; round < 6; round++) {
     index(1 + rng() % 2);
     if (HasFatalFailure()) return;
-    for (auto docs : {Docs::WINDOWS, Docs::WHOLE}) {
+    for (auto docs : {Docs::WINDOWS, Docs::WHOLE, Docs::DOMAIN}) {
       PrefixPair::docsForTests = docs;
-      for (bool suffixFirst : {false, true}) {
-        SCOPED_TRACE(std::format("round {}, whole {}, suffix first {}", round, docs == Docs::WHOLE, suffixFirst));
+      for (auto& segment : reader->segments()) {
+        SCOPED_TRACE(std::format("round {}, documents {}, segment {}", round, (int)docs, segment.ord));
+        const auto& having = expected[(size_t)segment.ord];
         MemPool pool;
         Query::Context context(pool, *reader);
-        PrefixQuery owner("body_w", "ri");
-        std::vector<int32_t> upper;
-        for (auto& segment : reader->segments()) upper.push_back(segment.maxDoc());
+        std::vector<int32_t> upper(reader->segments().size(), segment.maxDoc());
         auto pairs = std::make_unique<CountedSplit::Segment[]>(upper.size());
-        for (size_t s = 0; s < upper.size(); s++) pairs[s].size.leftPositions = suffixFirst ? 1LL << 40 : 0;
-        auto* weight = PrefixPair::weight(context, owner, *context.getCachedFieldInfo("body_w"), "left", "ri",
-                                          {upper, {pairs.get(), upper.size()}});
-        for (auto& segment : reader->segments()) {
-          const auto& having = expected[(size_t)segment.ord];
-          DocSet* shared = nullptr;
-          for (int32_t step : {1, 50, 5000}) {
-            auto* supplier = weight->scorerSupplier(pool, segment);
-            ASSERT_NE(nullptr, supplier);
-            auto* plan = supplier->resolve(pool, supplier->makePlanContext({}));
-            auto* scorer = plan->build(pool);
-            auto* set = supplier->exactDocSet() ? supplier->exactDocSet() : plan->exactDocSet();
-            EXPECT_EQ(docs == Docs::WHOLE, set != nullptr);
+        DocSetBuilder few(segment.maxDoc());
+        for (int32_t doc = 0; doc < segment.maxDoc(); doc++) if (rng() % 4 == 0) few.add(doc);
+        Some domain;
+        domain.some = few.build();
+        PrefixPair::Split split(context, *context.getCachedFieldInfo("body_w"), "left", "ri", {upper, {pairs.get(), upper.size()}}, &domain);
+        const DocSet* shared = nullptr;
+        for (int32_t step : {1, 100, 5000}) {
+          auto* pair = split.open(pool, segment, {});
+          if (!pair) {
+            EXPECT_TRUE(having.empty());
+            break;
+          }
+          std::vector<int32_t> wanted, found;
+          auto have = [&](int32_t doc) { return docs == Docs::WHOLE || domain.some->get(doc); };
+          for (int32_t from = 0, to; from < segment.maxDoc(); from = to + (int32_t)(rng() % (uint32_t)step)) {
+            to = (int32_t)std::min<int64_t>(segment.maxDoc(), (int64_t)from + 1 + (int32_t)(rng() % (uint32_t)step));
+            std::ranges::copy_if(having, std::back_inserter(wanted), [&](int32_t doc) { return from <= doc && doc < to && have(doc); });
+            const DocSet* set = pair->settle(1);
+            ASSERT_EQ(docs == Docs::WINDOWS, set == nullptr);
             EXPECT_TRUE(shared == nullptr || shared == set);
             shared = set;
-            for (int32_t target = 0; target < segment.maxDoc();) {
-              auto at = std::ranges::lower_bound(having, target);
-              int32_t wanted = at == having.end() ? END : *at;
-              int32_t doc = scorer ? scorer->advance(target) : END;
-              ASSERT_EQ(wanted, doc) << "from " << target;
-              if (doc == END) break;
-              target = doc + 1 + (int32_t)(rng() % (uint32_t)step);
+            for (int32_t doc = from; set && doc < to; doc++) if (set->get(doc)) found.push_back(doc);
+            // The last range can be asked for again.
+            for (int times = set ? 0 : 1 + (int)(rng() % 2); times > 0; times--) {
+              std::erase_if(found, [&](int32_t doc) { return doc >= from; });
+              pair->read(from, to, [&](int32_t doc) {
+                while (doc < to && !have(doc)) doc++;
+                return doc;
+              }, [&](int32_t doc) { found.push_back(doc); });
             }
           }
+          EXPECT_EQ(wanted, found) << "step " << step;
         }
       }
     }
@@ -205,23 +238,35 @@ TEST_F(PrefixPairTest, price) {
   auto& segment = reader->segments().front();
   MemPool pool;
   Query::Context context(pool, *reader);
-  PrefixQuery owner("body_w", "ri");
   std::array upper{segment.maxDoc()};
   auto pairs = std::make_unique<CountedSplit::Segment[]>(1);
   pairs[0].size = {.ends = {.sum = 13333, .largest = 13333, .terms = 1}, .leftDocs = 20000, .leftPositions = 20000};
-  auto* weight = PrefixPair::weight(context, owner, *context.getCachedFieldInfo("body_w"), "left", "ri", {upper, {pairs.get(), 1}});
+  PrefixPair::Split split(context, *context.getCachedFieldInfo("body_w"), "left", "ri", {upper, {pairs.get(), 1}});
   auto read = [&](Query::Demand demand) {
-    auto* supplier = weight->scorerSupplier(pool, segment);
-    auto* plan = supplier->resolve(pool, supplier->makePlanContext(demand));
-    plan->build(pool);
+    split.open(pool, segment, demand)->settle(0);
     return pairs[0].docs.get();
   };
   EXPECT_EQ(nullptr, read({.candidates = 2}));
   EXPECT_EQ(nullptr, read({.expectedWindows = 1}));
-  auto* all = read({.drains = true});
+  // Who goes on for longer than was expected reads them, too.
+  auto* reader = split.open(pool, segment, {.expectedWindows = 1});
+  for (int32_t doc = 0; doc < segment.maxDoc() && !reader->settle(0); doc += 100) {
+    reader->read(doc, doc + 100, std::identity{}, [](int32_t) {});
+  }
+  auto* all = pairs[0].docs.get();
   ASSERT_NE(nullptr, all);
   EXPECT_EQ(13333, all->card());
   EXPECT_EQ(all, read({.candidates = 2}));
+
+  // To wait for a smaller domain does not pay if the first window alone takes much of the price of all.
+  struct One final : PrefixPair::Domain {
+    int64_t most(IndexReader::Segment& segment, size_t leads) const override { return leads == 1 ? 1 : segment.maxDoc(); }
+    DocSet* docs(IndexReader::Segment&, size_t) override { return nullptr; }
+  } one;
+  auto again = std::make_unique<CountedSplit::Segment[]>(1);
+  again[0].size = pairs[0].size;
+  PrefixPair::Split waiting(context, *context.getCachedFieldInfo("body_w"), "left", "ri", {upper, {again.get(), 1}}, &one);
+  EXPECT_NE(nullptr, waiting.open(pool, segment, {})->settle(2));
 }
 
 // A pull tells what its lead costs, and beside that how far its consumer expects to get.
@@ -246,5 +291,62 @@ TEST_F(PrefixPairTest, readsWhatIsReached) {
     all = false;
     EXPECT_EQ(1, supplier->resolve(pool, plan)->build(pool)->next());
     EXPECT_EQ(reach > segment.maxDoc(), all);
+  }
+}
+
+// While documents without the rare word are wanted, all with the split would have to be read. Then
+// the first hits have more than that alone.
+TEST_F(PrefixPairTest, waitsForTheFloor) {
+  std::vector<Doc> docs(60000);
+  for (size_t i = 0; i < docs.size(); i++) {
+    docs[i] = flatdoc("id", std::to_string(i), "body_w", std::string(i % 3 ? "left right" : "left") + (i % 500 == 7 ? " rare" : ""));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1).success);
+  std::atomic<int> all = 0, some = 0;
+  Signal::listen("begunSplitDocs", [&](void*, void*, void*) -> void* { all++; return nullptr; });
+  Signal::listen("begunSplitDomain", [&](void*, void*, void*) -> void* { some++; return nullptr; });
+  auto clear = scope_guard([] { Signal::unlisten("begunSplitDocs"); Signal::unlisten("begunSplitDomain"); });
+  auto req = localReq(helper.getSearchEngine());
+  parseQueryRequest(R"({"query":{"instant_query":{"q":"rare leftri","fields":["body_w"]}},"limit":10,"count_limit":0})",
+                    req->rawRequest(), req->mr);
+  req->collection("main").execute(false);
+  ASSERT_OK(req);
+  EXPECT_EQ(10, req->docList()->row_count);
+  EXPECT_EQ(0, all);
+  EXPECT_EQ(1, some);
+}
+
+// Beside a rare word a pair is read in the documents of that word only, and in all of them if that
+// word may lack. A text that finds little is read with both.
+TEST_F(PrefixPairTest, readsWhatMayMatch) {
+  std::vector<Doc> docs(20000);
+  for (size_t i = 0; i < docs.size(); i++) {
+    docs[i] = flatdoc("id", std::to_string(i), "body_w", std::string(i % 3 ? "left right" : "left") + (i % 500 == 7 ? " rare" : ""));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT, 1).success);
+  reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  auto& segment = reader->segments().front();
+  int all = 0, some = 0;
+  Signal::listen("begunSplitDocs", [&](void*, void*, void*) -> void* { all++; return nullptr; });
+  Signal::listen("begunSplitDomain", [&](void*, void*, void*) -> void* { some++; return nullptr; });
+  auto clear = scope_guard([] { Signal::unlisten("begunSplitDocs"); Signal::unlisten("begunSplitDomain"); });
+  std::vector<TypedWords::Place> places(2);
+  std::vector<TypedWords::Field> fields{{"body_w"}};
+  std::vector<TypedWords::Word> words{{.form = "rare"}, {.form = "leftri", .first = 1, .unfinished = true}};
+  MemPool pool;
+  Query::Context context(pool, *reader);
+  for (int32_t omissions : {0, 1}) {
+    TypoQuery query({places, fields, words, {.splitSample = 2048}}, 0.0f, 0, omissions);
+    query.validateLogical(context.planningContext());
+    auto* supplier = query.createWeight(context, 0)->scorerSupplier(pool, segment);
+    ASSERT_NE(nullptr, supplier);
+    auto* scorer = supplier->resolve(pool, supplier->makePlanContext({.drains = true}))->build(pool);
+    int32_t found = 0;
+    for (int32_t doc = scorer->next(); doc != END; doc = scorer->next()) found++;
+    int32_t rare = 0, pairs = 0, both = 0;
+    for (int32_t i = 0; i < 20000; i++) rare += i % 500 == 7, pairs += i % 3 != 0, both += i % 500 == 7 && i % 3 != 0;
+    EXPECT_EQ(omissions ? rare + pairs - both : both, found);
+    EXPECT_EQ(omissions, all);
+    EXPECT_EQ(1, some);
   }
 }

@@ -349,10 +349,14 @@ class ProximityPrices : public Prices {
       }
       return;
     }
-    const auto last = follow(states, n, [&](const Edge& edge) { return bestPart(edge); });
-    for (size_t k = 1; k <= paths.omissions; ++k) {
-      for (size_t i = 0; i < n; ++i) limits[wholes() + k - 1][i] = times(omissionFactors[k], last[k][i]);
-    }
+    limitLacking(limits, n);
+  }
+
+  // In the segment, from what the rows have there.
+  void boundAll() {
+    std::array<Floats, std::tuple_size_v<Limits>> all;
+    boundRows((1u << limits()) - 1, std::span(all).first(limits()), 1);
+    setHighest(std::span(all).first(limits()));
   }
 
   void walk(int32_t end, auto& into) const {
@@ -564,12 +568,16 @@ class ProximityPrices : public Prices {
   }
 
   // The documents with a split, if they are few and known.
-  std::span<const int32_t> splitMask(const ClosenessLabel& label, int64_t candidateBudget) const {
+  std::span<const int32_t> splitMask(const ClosenessLabel& label, int64_t candidateBudget) {
     auto at = std::ranges::find(labels, &label, [](const auto* offered) { return &offered->label; });
     assert(at != labels.end());
-    const auto* set = terms[(size_t)(at - labels.begin())].alternative->docs(segment.ord);
-    if (!set || set->type != DocSet::ARRAY) return {};
-    auto docs = ((const ArrDocSet*)set)->docs();
+    const auto& a = *terms[(size_t)(at - labels.begin())].alternative;
+    std::span<const int32_t> docs;
+    if (a.completion && a.completion->split) {
+      docs = expansions[a.completion->slot].forPositions(pool, weight, segment, demand);
+    } else if (const DocSet* set = a.docs(segment.ord); set && set->type == DocSet::ARRAY) {
+      docs = ((const ArrDocSet*)set)->docs();
+    }
     return (int64_t)docs.size() <= candidateBudget ? docs : std::span<const int32_t>{};
   }
 
@@ -1414,9 +1422,13 @@ public:
     }
 
     // The base constructor left each row's segment-wide text ceiling set.
-    std::array<Floats, std::tuple_size_v<Limits>> initial;
-    boundRows((1u << limits()) - 1, std::span(initial).first(limits()), 1);
-    for (size_t l = 0; l < limits(); ++l) highest[l] = initial[l][0];
+    boundAll();
+  }
+
+  void settle() {
+    if (!onePlace.empty()) return;
+    imagine();
+    boundAll();
   }
 
   bool groupTerms() const { return !onePlace.empty(); }

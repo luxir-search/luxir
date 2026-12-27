@@ -29,6 +29,26 @@ static_assert(ExpansionStates::CHUNK_SIZE * sizeof(TermsEnum::PostingsState) == 
 // Full-list gathering can span many windows. Short lists are bounded by df.
 void gatherUnionPostings(const TermsEnum::PostingsState& state, std::span<uint64_t> bits, int32_t maxDoc);
 
+// The documents of some lists, to go along with another one.
+class ListUnion {
+  std::vector<int32_t> few;
+  std::unique_ptr<RAMBitDocSet> many;
+  int32_t maxDoc;
+
+public:
+  // Of a bitset over the segment, in postings: two cache lines are one.
+  static int64_t bitsetCost(int32_t maxDoc) { return maxDoc / 1024; }
+
+  // The lists have at most so many documents, added up. If those are few, a bitset of a large
+  // segment costs more to clear and to search than all lists.
+  ListUnion(int32_t maxDoc, int64_t most);
+
+  std::span<uint64_t> bits() const;  // empty if they are few
+  void add(const TermsEnum::PostingsState& list);
+  void add(const DocSet& docs);
+  std::unique_ptr<DocSet> build();
+};
+
 // Windowed docs-only unions over a set of terms' postings, shared by
 // multi-term query expansion (MultiTermQuery) and string-sort competitive
 // candidate generation (FieldSortCollector).
